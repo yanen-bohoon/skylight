@@ -52,9 +52,10 @@ export async function helloOnPipe(pipePath, {
 } = {}) {
   const socket = createConnection(pipePath);
   try {
-    // 请求在 connect 回调里发（管道拒绝在连接前写），`data` / 错误 / 超时在**同一次同步**里挂好：
-    // 应答可能在 connect 后面同一轮 I/O 就到，挂在 `await` 之后的一微任务会漏掉它。
-    // 之后只等 `lineSignal`：超时与错误都从这里结算成空行（= 这道门没人应）。
+    // 结构：`data` / 错误 / 超时在**同一次同步**里挂好，请求在 connect 回调里发（管道拒绝在
+    // 连接前写），之后只等 `lineSignal`——超时与错误都从这里结算成空行（= 这道门没人应）。
+    // 这是"请求只能连着发、应答只能连着收"的正确写法，不是为了修某个已知漏包：早先那条
+    // exit 2 用例的 `null` 其实是**赢家还没 listening 就去 hello**，与挂 `data` 的早晚无关。
     let buffered = '';
     let helloDeadline = null;
     let lineResolve = () => {};
@@ -70,10 +71,9 @@ export async function helloOnPipe(pipePath, {
       deliver();
     });
     socket.once('connect', () => {
-      // 请求必须在连接之后发（管道拒绝在连接前写）；应答则从**发出去那一刻**起才可能到，
-      // 可能就在同一个 I/O 轮里——所以 `data` 早已挂好，不等 Promise 微任务。
+      // 请求只能在连接之后发（管道拒绝在连接前写）；`data` 已经挂好，应答多快回来都接得住。
       socket.write(`${JSON.stringify({ v: 1, op: 'hello' })}\n`);
-      // 兜底：应答在这行之前就已经落在缓冲区里（连接与应答同轮到达）。
+      // 兜底：应答在 connect 回调之前就已经落在缓冲区里。
       deliver();
     });
     socket.once('error', () => { clearTimeout(helloDeadline); lineResolve(''); });

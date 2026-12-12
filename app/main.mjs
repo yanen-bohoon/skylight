@@ -56,6 +56,10 @@ const TIMED_OUT = Symbol('shutdown-timeout');
  *
  * 进度一律经 `publish(progress)` 发：调用方（`createHostShutdown`）保证整条 E2 序列共用
  * 一个进度对象，`done` 因此跨 S2/S3 单调不减。
+ *
+ * 时间口径：每个会话的预算在**它轮到时、让出事件循环之前**读一次（`deadline - now()`），之后
+ * 不再重读。假时钟是给 `sleep` 用的，不是让 `now()` 自己跳；先读后让，跳钟的假 sleep 就不会
+ * 把还有时间、close 也正常返回的会话判成超时。
  */
 export async function drainSessions({
   entries,
@@ -76,9 +80,10 @@ export async function drainSessions({
   const abandoned = [];
 
   for (const entry of queue) {
-    // 假 sleep 立即返回时也要让出事件循环，兄弟计时器（withBudget）才轮得到。
-    await yieldTurn();
     const budget = deadline - now();
+    // 让出排在**读预算之后**：跳钟的假 sleep 一让就可能把 `now()` 推过 deadline，先让再读会把
+    // "还有时间、close 也正常返回"的会话误判成超时。让出只为兄弟计时器（withBudget）排上号。
+    await yieldTurn();
     if (budget <= 0) {
       abandoned.push(entry);
       continue;
