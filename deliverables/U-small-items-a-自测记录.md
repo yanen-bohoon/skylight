@@ -3,7 +3,7 @@
 分支：`small-items`（基于 main `c8c248c`）
 工作区：`C:/Users/Administrator/orca/workspaces/dsh-io-workbench/small-items`
 代码提交：`e948134`（本文件的 SHA 由紧随其后的补记提交回填——SHA 自指写不进它自己）
-复评修复：`<见下一条补记提交>`（评审 🟡 的 B1 + 两条顺手的 N1/N4，见 §九）
+复评修复：`7b1ec15`（评审 🟡 的 B1 + 两条顺手的 N1/N4，见 §九）
 未 push、未开 PR。
 
 ## 结论
