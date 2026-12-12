@@ -301,6 +301,36 @@ function callArgsOf(source, open) {
   return '';
 }
 
+/**
+ * Where the statement that starts at `from` ends: the first `;` (or the
+ * enclosing `)` / `]` / `}`) that is not nested inside brackets or a string.
+ *
+ * 用来取「一次调用之后、本条语句之内」的整段文本。按行截断和按定长截断都会漏：
+ * 调用链可以换行，也可以在 `.at(-1)` 之前多挂一跳。
+ */
+function statementEnd(source, from) {
+  let depth = 0;
+  let quote = null;
+  for (let index = from; index < source.length; index += 1) {
+    const char = source[index];
+    if (quote !== null) {
+      if (char === '\\') index += 1;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      continue;
+    }
+    if (char === '(' || char === '[' || char === '{') depth += 1;
+    else if (char === ')' || char === ']' || char === '}') {
+      if (depth === 0) return index;
+      depth -= 1;
+    } else if (char === ';' && depth === 0) return index;
+  }
+  return source.length;
+}
+
 const REGISTRY = '#registry';
 /** 查找方法：必须带 scope。 */
 const REGISTRY_LOOKUPS = Object.freeze(['get', 'ofKind', 'session', 'sessionOfKind', 'entries', 'byKind', 'active']);
@@ -351,13 +381,16 @@ test('architecture: nothing else may answer "which serial session?"', () => {
     for (const match of source.matchAll(bannedName)) offenders.push(`${relOf(file)}: ${match[0]}`);
     // "The latest serial session" may only be asked for in findSerialSession,
     // i.e. never by sorting/plucking `byKind(SESSION_KINDS.SERIAL)` yourself.
-    // 跨行写法（`byKind(` 换行再 `{ scope },` 再 `).at(-1)`）以前能整段溜过去，
-    // 所以先用括号匹配拿到调用本身，再只看它后面接着的链。
+    // 判的是**整条链**，不是紧跟调用的那一段：`.filter(...).at(-1)`、
+    // `.sort(...).slice(-1)[0]` 与跨行写法都是「取最新会话」，中间多挂一跳不能让它
+    // 溜过去。改前（单行匹配）这三类都能拦，改成一个只有行首的判据反而漏，所以这里
+    // 取到语句结尾为止、不再有行/长度锚点。
     for (const match of source.matchAll(/byKind\(\s*SESSION_KINDS\.SERIAL/g)) {
       const open = match.index + match[0].indexOf('(');
       const args = callArgsOf(source, open);
-      const chained = source.slice(open + args.length + 2, open + args.length + 2 + 200).split(';')[0];
-      if (/^\s*\.(?:at|slice)\s*\(\s*-1\s*\)/.test(chained) || /^[^\n]*\[\s*[^\]]*length\s*-\s*1\s*\]/.test(chained)) {
+      const afterCall = open + args.length + 2;
+      const chain = source.slice(afterCall, statementEnd(source, afterCall));
+      if (/\.(?:at|slice)\(\s*-1\s*\)|length\s*-\s*1/.test(chain)) {
         offenders.push(`${relOf(file)}: latest serial session outside findSerialSession`);
       }
     }
@@ -454,9 +487,16 @@ test('architecture: serial open request rules live only in serial-open-options.j
  * 「这个码属于谁」只有一个答案（`host/operation-result.js` 的
  * `ERROR_CODE_FAMILIES`）。RPC 与烧录工具以前各自内联 `code.startsWith('ssh/')`
  * 之类的判断，于是「一次 SSH 终端操作认哪几族」有了第二、第三个版本。
+ *
+ * 守卫的边界写在这里：它只认**字面量前缀**，而且只认 `startsWith` 这一种判法——
+ * 单引号、双引号、无插值的模板串都算，`startsWith` 之外写成变量再比较、正则或
+ * `slice`/`indexOf` 组合的不在它看得见的范围里。要拦的是「把同一句前缀再抄一遍」，
+ * 不是给前端做语法分析；真出现别的判法，评审那一关还在。
  */
 test('architecture: the error-code family boundary lives only in operation-result.js', () => {
   const FAMILY_ENTRIES = ['host/rpc.js', 'host/flash-tool.js'];
+  // 三种引号形态等价：只认单引号等于只拦一种拼法。
+  const INLINE_FAMILY_PREFIX = /startsWith\(\s*(['"`])(ssh|session|device)\/\1\s*\)/g;
   const offenders = [];
   for (const file of FAMILY_ENTRIES) {
     const source = stripJsComments(readFileSync(path.join(ROOT, file), 'utf8'));
@@ -464,8 +504,8 @@ test('architecture: the error-code family boundary lives only in operation-resul
       source.includes('ERROR_CODE_FAMILIES') || source.includes('SSH_TERMINAL_CODE_FAMILIES'),
       `${file} must take its code families from operation-result.js`,
     );
-    for (const family of ['ssh', 'session', 'device']) {
-      if (source.includes(`startsWith('${family}/')`)) offenders.push(`${file}: 又内联了 ${family}/ 前缀判断`);
+    for (const match of source.matchAll(INLINE_FAMILY_PREFIX)) {
+      offenders.push(`${file}: 又内联了 ${match[2]}/ 前缀判断（${match[0]}）`);
     }
   }
   assert.deepEqual(offenders, [], 'import ERROR_CODE_FAMILIES / SSH_TERMINAL_CODE_FAMILIES instead of deciding the family at the call site');
@@ -475,6 +515,12 @@ test('architecture: the error-code family boundary lives only in operation-resul
  * 「等设备」只有一个判定口（`host/device-wait.js`）。三个入口的等待时长与文案
  * 本来就不一样，但「什么状态算不在线」「不在线/超时/歧义各报哪个码」不是三种
  * 说法——它们只能是同一张表。
+ *
+ * 守卫的边界写在这里：它拦的是**写死的码**（`'device/offline'` 这类字面量）。
+ * 谁要是绕成 `const CODE = ...; failure(CODE, ...)` 或从别处 import 一份字符串，
+ * 这条守卫看不见——它治的是「同一个码在三处各抄一遍」这种病，不是「禁止一切间接」。
+ * 「哪些状态算不在线」这一半由 `device-wait.js` 的表负责叫名字，入口里残留的状态
+ * 字面量（帧状态、`state: 'connected'` 这类响应字段）不在这里拦。
  */
 test('architecture: waiting for a device is decided only in device-wait.js', () => {
   const ENTRIES = ['host/session-tool.js', 'host/flash-tool.js', 'host/agent-tool.js'];

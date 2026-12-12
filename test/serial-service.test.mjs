@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
+import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 
 class FakeSession {
   constructor(options, events) {
@@ -916,5 +917,37 @@ test('SerialLogService does not guess another device with the same VID/PID', asy
   assert.equal(resolved, null, 'a different board with the same VID/PID must not be adopted');
   assert.equal(captured.vendorId, '303A');
   assert.equal(captured.productId, '1001');
+  service.dispose();
+});
+
+/**
+ * `service.open()` 里的 `reconnectDelaysMs` 副本（记录 §三 2 申报的唯一行为收紧）。
+ *
+ * 四个入口都先过 `parseSerialOpenOptions`，所以这条副本只在有人绕过入口直调服务时
+ * 可见；正因为看不见，它的码和文案必须与词汇表逐字一致——否则同一段规则就有了
+ * 两个说法。这里不手抄文案，直接拿词汇表那句当期望值。
+ */
+test('SerialLogService: a bad reconnect backoff is refused with the vocabulary code and sentence', async () => {
+  for (const reconnectDelaysMs of [[10, 1.5], [10, '20'], [10, -1], []]) {
+    const vocabulary = parseSerialOpenOptions({ path: 'COM3', baudRate: 115200, reconnectDelaysMs });
+    assert.equal(vocabulary.ok, false, JSON.stringify(reconnectDelaysMs));
+
+    const service = new SerialLogService({ createSession: (options) => new FakeSession(options, []) });
+    await assert.rejects(
+      service.open({ path: 'COM3', baudRate: 115200, reconnectDelaysMs }),
+      (error) => {
+        assert.equal(error.code, 'session/validation-failed', JSON.stringify(reconnectDelaysMs));
+        assert.equal(error.message, vocabulary.message, JSON.stringify(reconnectDelaysMs));
+        return true;
+      },
+    );
+    service.dispose();
+  }
+
+  // 合法值两边都接受：收紧的是「非整数」，不是整条字段。
+  assert.equal(parseSerialOpenOptions({ path: 'COM3', baudRate: 115200, reconnectDelaysMs: [10, 20] }).ok, true);
+  const service = new SerialLogService({ createSession: (options) => new FakeSession(options, []) });
+  const session = await service.open({ path: 'COM3', baudRate: 115200, reconnectDelaysMs: [10, 20] });
+  assert.equal(session.getInfo().path, 'COM3');
   service.dispose();
 });

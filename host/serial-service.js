@@ -432,9 +432,13 @@ export class SerialLogService {
       }
     }
     if (reconnectDelaysMs !== undefined) {
-      if (!Array.isArray(reconnectDelaysMs) || reconnectDelaysMs.length === 0
-        || reconnectDelaysMs.some((delay) => !Number.isInteger(delay) || delay < 0)) {
-        throw new SerialSessionError('session/validation-failed', 'reconnectDelaysMs must be a non-empty array of non-negative integers');
+      // 与 host/serial-open-options.js 同一段规则、同一句话：四个入口都先过词汇表，
+      // 这条副本只在直调 service.open() 时可见，文案不一致就等于规则有两个说法。
+      if (!Array.isArray(reconnectDelaysMs) || reconnectDelaysMs.length === 0) {
+        throw new SerialSessionError('session/validation-failed', 'session/open reconnectDelaysMs must be a non-empty array');
+      }
+      if (reconnectDelaysMs.some((delay) => !Number.isInteger(delay) || delay < 0)) {
+        throw new SerialSessionError('session/validation-failed', 'session/open reconnectDelaysMs must contain non-negative integers');
       }
     }
 

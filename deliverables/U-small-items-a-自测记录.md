@@ -3,6 +3,7 @@
 分支：`small-items`（基于 main `c8c248c`）
 工作区：`C:/Users/Administrator/orca/workspaces/dsh-io-workbench/small-items`
 代码提交：`e948134`（本文件的 SHA 由紧随其后的补记提交回填——SHA 自指写不进它自己）
+复评修复：`<见下一条补记提交>`（评审 🟡 的 B1 + 两条顺手的 N1/N4，见 §九）
 未 push、未开 PR。
 
 ## 结论
@@ -22,7 +23,8 @@
   `serial-service` 的 numbers 措辞订正为 non-negative integers；两处指向已删除 worker
   支路的注释删除/重写；打开词汇表的重复副本改成守卫里的**债务名单**（新副本红、销账也红）。
 
-`npm test`：**969 → 985，全绿**（新增 16 条：`device-wait` 10、`operation-result` 3、`architecture` 3）。
+`npm test`：**969 → 986，全绿**（首轮新增 16 条：`device-wait` 10、`operation-result` 3、
+`architecture` 3；复评再补 1 条 `serial-service`，见 §九）。
 
 ## 一、验收标准逐条自测
 
@@ -32,7 +34,7 @@
 | 2 | A：改前改后行为等价 | 逐码等价表 + RPC 路由级用例 | 通过 | `test/operation-result.test.mjs` 的「判断与四段内联判断逐条一致」（13 个码）与「ssh 终端路由把会话层与传输层的码都原样交给调用方」 |
 | 3 | B：三个入口同一判定、同一码 | 状态表用例 + 三入口三条路径用例 | 通过 | `test/device-wait.test.mjs` 10 条；码与文案逐字对比见 §二 |
 | 4 | B：`waitForDeviceMs=0` / 超时 / 多设备歧义各有用例 | `test/device-wait.test.mjs` | 通过 | 三条路径 × 三个入口（session-tool 的等价三条是「已在线 / 超时 / 歧义+等不了」） |
-| 5 | C1：守卫改允许列表，且能拦住别名与跨行 | 守卫 + 6 条变异红证 | 通过 | §五 M1/M2/M3；改前守卫对跨行写法是**绿**，改后红 |
+| 5 | C1：守卫改允许列表，且能拦住别名、跨行与链上多跳 | 守卫 + 7 条变异红证 | 通过 | §五 M1/M2/M3/M7a/M7b；改前守卫对跨行写法是**绿**，改后红；同行中间多一跳由 M7 证明（首轮判据曾把它漏掉，复评 B1 修好，§九） |
 | 6 | C2：`serial-service.js` 的 numbers 措辞订正 | 读码 + diff | 通过 | `non-negative numbers` → `non-negative integers`，校验同步收紧为 `Number.isInteger`（§三 C2） |
 | 7 | C3：两处过期 worker 注释删除/订正 | `grep -rn worker host/` | 通过 | 仅剩 `operation-result.js` 的 `session/worker-close-timeout` 文案条目（§七 遗留 1） |
 | 8 | C4：加「同一段规则只允许出现一处」的检查 | 新守卫 + 变异红证 | 通过 | `architecture: a serial-open rule has exactly one home`，债务名单三处；M6 红 |
@@ -137,9 +139,15 @@ deviceWaitStatus(state)   // 状态 → 结论
 **改后**：整段形状都是允许列表——`#registry` 只允许两种写法：赋值（字段声明/构造里）与
 `this.#registry.<method>(...)`；方法名必须在 `REGISTRY_LOOKUPS`（必须带 `scope`）或
 `REGISTRY_MUTATORS`（`add`/`remove`/`clear`/`uniqueId`，没有 scope 可带）里，否则直接红。
-「最新串口会话」改为先用括号匹配拿到整个调用，再看它后面的链上有没有 `.at(-1)`。
+「最新串口会话」改为先用括号匹配拿到整个调用，**再从调用结束判到本条语句结尾**
+（`statementEnd()`：配平括号/字符串后的第一个 `;` 或外层闭合），判据
+`/\.(?:at|slice)\(\s*-1\s*\)|length\s*-\s*1/` 对整段生效、没有任何行首或定长锚点。
 
-**变异证据**见 §五 M1–M3；其中 M2 同时用改前判据跑了一遍：改前 0 命中（漏），改后红。
+> 说明（复评 B1）：这块第一次改写时把「整条链」缩成了「紧跟调用的那一段」还加了 `^\s*`
+> 行首锚点，于是 `.filter(...).at(-1)` / `.sort(...).slice(-1)[0]` 从红变绿——这是覆盖
+> 退步，评审已指出，现按上面的「判到语句结尾」修好，M7 两条红证补在 §五。
+
+**变异证据**见 §五 M1–M3 与 M7a/M7b；其中 M2 同时用改前判据跑了一遍：改前 0 命中（漏），改后红。
 
 #### C2 `serial-service.js` 措辞订正
 
@@ -147,6 +155,12 @@ deviceWaitStatus(state)   // 状态 → 结论
 `non-negative numbers`，而实际规则（`host/serial-open-options.js`，四个入口唯一走的那条）
 已经是 `non-negative integers`。订正为整数，并把这句副本的校验同步收紧为
 `Number.isInteger(delay)`，让文案和代码说的是同一件事（§三 申报 2）。
+
+复评后进一步：这条副本拆成「空数组」与「含非整数」两句，且与词汇表**逐字相同**
+（`session/open reconnectDelaysMs must be a non-empty array` /
+`session/open reconnectDelaysMs must contain non-negative integers`）。
+`test/serial-service.test.mjs` 新增一条用例，期望值直接取 `parseSerialOpenOptions().message`
+（不手抄），四种非法输入 + 一种合法输入都钉住（§九 N4）。
 
 #### C3 两处过期注释
 
@@ -177,13 +191,14 @@ M6 证明新增一份会红。
 2. **`serial-service.open()` 的 `reconnectDelaysMs` 副本收紧为非负整数。**
    四个入口（RPC / `session/open` 工具 / CLI 桥 / 面板）全部先过词汇表，已拒绝 `[10, 1.5]`；
    这条副本只在有人绕过入口直接调 `service.open()` 时可见。收紧后直接调用者拿到的仍是
-   `session/validation-failed`，只是文案与词汇表一致（`non-negative integers`）。
+   `session/validation-failed`；文案已与词汇表逐字一致（两条分支各自对上
+   `must be a non-empty array` / `must contain non-negative integers`），用例在 §九 N4。
 3. **`serial_log` 的 `online` 字段在 `getState()` 返回 `undefined` 时由 false 变 true。**
    第 1 条同一口径的边角；`sessionState()` 只在 `getState` 不存在时返回 `null`，返回
    `undefined` 需要会话自己「实现但返回 undefined」，现实不存在。
 
 除此之外没有观察到行为变化：§二 的等价表逐行来自改前代码的路径，§五 的变异全在原地撤销，
-`npm test` 969 → 985 只有新增、没有既有用例被改动或删除。
+`npm test` 969 → 986 只有新增、没有既有用例被改动或删除。
 
 ## 四、新增用例
 
@@ -191,11 +206,12 @@ M6 证明新增一份会红。
 |---|---|---|
 | `test/device-wait.test.mjs`（新） | 10 | 状态表逐档（含 suspended/unknown）；码表取值；flash 的 `waitForDeviceMs=0` / 超时 / 歧义；session-tool 的已在线 / 超时 / 歧义 / 等不了；agent-tool 的歧义与超时状态帧 |
 | `test/operation-result.test.mjs` | +3 | 族表结构；`SSH_TERMINAL_CODE_FAMILIES` 与四段内联判断逐码一致（13 码）；RPC 终端路由原样上报 `session/*`、`ssh/*` |
-| `test/architecture.test.mjs` | +3 守卫、+2 守卫改写 | 错误码族只有一处；等设备判定只有一处；打开规则只有一处（债务名单）；注册表允许列表 + 跨行「最新会话」 |
+| `test/architecture.test.mjs` | +3 守卫、+2 守卫改写 | 错误码族只有一处（三种引号形态）；等设备判定只有一处；打开规则只有一处（债务名单）；注册表允许列表 + 「最新会话」判到语句结尾 |
+| `test/serial-service.test.mjs`（复评 N4） | +1 | `service.open()` 的 `reconnectDelaysMs` 副本：四种非法输入被拒且码/文案与词汇表逐字相同；合法值仍通过 |
 
 既有用例：`test/architecture.test.mjs` 里两条守卫被改写（同名同意图，判据更严：允许列表 +
-跨行匹配），其余既有用例一条未改、未删（`test/` 下只有 `architecture` 与 `operation-result`
-两个文件有 diff）。
+整条链匹配），其余既有用例一条未改、未删（`test/` 下只有 `architecture`、`operation-result`、
+`serial-service` 三个文件有 diff，后两者只有新增）。
 
 ## 五、红-绿与变异证据
 
@@ -248,19 +264,55 @@ M6 证明新增一份会红。
   + 'baudRate must be a positive integer'   （found 里多出 host/session-tool.js）
 ```
 
-绿：每次恢复后 `node --test test/architecture.test.mjs` 21/21 通过；交付时全量 985/985。
+**M7a 同行中间多一跳：`.filter(...).at(-1)`**（复评 B1 的正面用例）
+
+```
+改前（首轮守卫，带 ^\s* 行首锚点）：tests 21 / pass 21 / fail 0 → 绿（漏）
+修后：
+✖ architecture: nothing else may answer "which serial session?"
+  + 'host/serial-service.js: latest serial session outside findSerialSession'
+```
+
+**M7b 同行排序取尾：`.sort(...).slice(-1)[0]`**
+
+```
+改前（首轮守卫）：tests 21 / pass 21 / fail 0 → 绿（漏）
+修后：
+✖ architecture: nothing else may answer "which serial session?"
+  + 'host/serial-service.js: latest serial session outside findSerialSession'
+```
+
+**M8a 族判断写成双引号：`startsWith("session/")`**（复评 N1）
+
+```
+改前（只认单引号）：tests 21 / pass 21 / fail 0 → 绿（漏）
+修后：
+✖ architecture: the error-code family boundary lives only in operation-result.js
+  + 'host/rpc.js: 又内联了 session/ 前缀判断（startsWith("session/")）'
+```
+
+**M8b 族判断写成模板串：``startsWith(`device/`)``**
+
+```
+改前（只认单引号）：tests 21 / pass 21 / fail 0 → 绿（漏）
+修后：
+✖ architecture: the error-code family boundary lives only in operation-result.js
+  + 'host/flash-tool.js: 又内联了 device/ 前缀判断（startsWith(`device/`)）'
+```
+
+绿：每次恢复后 `node --test test/architecture.test.mjs` 21/21 通过；交付时全量 986/986。
 
 ## 六、测试尾部
 
 ```
-ℹ tests 985
+ℹ tests 986
 ℹ suites 0
-ℹ pass 985
+ℹ pass 986
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 92...
+ℹ duration_ms 92051.4
 ```
 
 基线（main `c8c248c`）：`tests 969 / pass 969 / fail 0`。
@@ -272,7 +324,8 @@ M6 证明新增一份会红。
   `host/flash-tool.js`（族 + 等设备判定）、`host/session-tool.js`（等设备判定）、
   `host/agent-tool.js`（等设备判定与码）、`host/serial-service.js`（措辞/整数）、
   `host/serial-open-options.js`（注释）、`host/serial-session.js`（注释）
-- 修改（测试）：`test/architecture.test.mjs`、`test/operation-result.test.mjs`
+- 修改（测试）：`test/architecture.test.mjs`、`test/operation-result.test.mjs`、
+  `test/serial-service.test.mjs`（复评 N4，只新增一条用例）
 - 修改（文档）：`docs/ARCHITECTURE.md`（L0 清单加 `device-wait`；守卫表加三行；
   「新增 RPC 路由」第 4 条写明族表只在一处）
 - 未动：`host/ssh-command-guard.js`、`client.js`、`client-src/`、`host/ssh-connect.js`、
@@ -294,3 +347,64 @@ M6 证明新增一份会红。
 5. `host/ssh-terminal-session.js`、`host/ssh-bootstrap-service.js` 里还有
    `error.code.startsWith('ssh/')`：它们属于 L2/L3 会话层自己的失败归类（不是驱动面在挑族），
    本卡不改；守卫只盯 `rpc` 与 `flash-tool` 两个驱动面入口。
+
+## 九、评审复评（🟡 → 修复记录）
+
+评审结论：A、B 可放行；C 的「最新会话」守卫改写丢了同行的覆盖（B1，阻塞），另两条顺手建议
+（N1 族守卫引号形态、N4 `reconnectDelaysMs` 收紧零用例）由协调者指定在本轮做掉。
+
+### B1（阻塞）：同行中间多一跳从红变绿
+
+- **复现**：在 `host/serial-service.js` 注入
+  `byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE }).filter(...).at(-1)` 与
+  `.sort(...).slice(-1)[0]`，对首轮守卫跑 `node --test --test-isolation=none test/architecture.test.mjs`
+  → **21/21 全绿（漏判）**，与评审探针结论一致。
+- **根因**：首轮把「整条链」实现成了「紧跟调用的那一段」，并加了 `^\s*` 行首锚点 + 200 字符定长
+  截断。中间多一跳后，链首是 `.filter(` / `.sort(`，锚点失配。这不是新需求，是改前单行判据
+  （`byKind(...)[^\n]*` 上无锚点的 `\.at\(-1\)|\.slice\(-1\)|length - 1`）本来就覆盖的那一档。
+- **修法**：新增 `statementEnd(source, from)`（配平括号/方括号/花括号与字符串，取到本条语句的
+  `;` 或外层闭合为止），判据改为「调用结束 → 语句结尾」整段，`/\.(?:at|slice)\(\s*-1\s*\)|length\s*-\s*1/`
+  对整段生效，去掉行首与定长锚点。跨行、同行多跳、排序取尾三种写法同时覆盖（M2 仍红）。
+- **红证**：§五 M7a/M7b（改前绿 → 改后红）。
+
+### N1（顺手）：族守卫只认单引号
+
+- 判据改为 `/startsWith\(\s*(['"`])(ssh|session|device)\/\1\s*\)/g`：单引号、双引号、无插值
+  模板串同一处理，反向引用保证前后引号一致。
+- 红证：§五 M8a/M8b（改前绿 → 改后红）。
+- 边界写进守卫注释：只认「字面量前缀 + `startsWith`」这一种抄法；写成变量再比、正则、
+  `slice`/`indexOf` 组合的看不见——要拦的是「同一句前缀再抄一遍」，不是做语法分析。
+
+### N2 半条（顺手，仅文档/注释）：等设备守卫的边界
+
+- 守卫注释写明它只拦**写死的码**，`const CODE = ...` 这类间接写法会绕过去；「哪些状态算不在线」
+  这一半由 `device-wait.js` 的表叫名字，入口里残留的状态字面量不在这条守卫里。
+- `docs/ARCHITECTURE.md` 对应那行同步改准：不再声称拦「各自写『哪些状态算不在线』」，
+  改成「三个入口各自写死 `device/*` 的码」，并注明状态字面量不在守卫范围。
+- 未加更复杂的检查（协调者明确不要求）。
+
+### N4（顺手）：`service.open` 的 `reconnectDelaysMs` 收紧没有用例
+
+- 这条副本拆成两句（空数组 / 含非整数），并与 `host/serial-open-options.js` **逐字相同**：
+  `session/open reconnectDelaysMs must be a non-empty array` /
+  `session/open reconnectDelaysMs must contain non-negative integers`。
+- `test/serial-service.test.mjs` 新增一条：`[10, 1.5]`、`[10, '20']`、`[10, -1]`、`[]` 四种
+  非法输入在 `service.open()` 被拒，断言 `session/validation-failed` 且
+  `error.message === parseSerialOpenOptions(...).message`（期望值不手抄，直接取词汇表那句）；
+  另断言 `[10, 20]` 两边都接受，证明收紧的是「非整数」而不是整条字段。
+
+### 未做（按「别扩大范围」的指示）
+
+N3（债务名单只认同文）、N5（session-tool 的 `ambiguous` 档只有异常透传用例）、N6（§八 残留清单
+没列 `serial-session.js` 的三处 `startsWith`）、N7（`null → online` 是 fail-open，建议消费点留注）、
+N8（`device/*` 字面量生产者与判定表两份，建议互留交叉引用）、N9（`ensureDeviceOnline` 的
+`info?.state` 兜底是死路）。六条都不是本轮阻塞项，留给下一张卡。
+
+### 复评自测（按评审口径）
+
+- `node --test --test-isolation=none test/architecture.test.mjs` → `tests 21 / pass 21 / fail 0`
+  （B1 改的是判据不是用例，条数不变）。
+- 全量 `npm test` → `tests 986 / pass 986 / fail 0`（985 + N4 的 1 条）。
+- 契约：本轮只动守卫判据、守卫注释、`service.open` 的 `reconnectDelaysMs` 文案（评审 N4 指定
+  与四入口一致）与一条新用例；`client` / `ssh-connect` / `dropped-ledger` / `command-guard`、
+  RPC 路由表、码值、返回形状零改动。
