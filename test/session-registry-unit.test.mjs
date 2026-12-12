@@ -149,3 +149,62 @@ test('SessionRegistry: clear() drops every entry', () => {
   assert.equal(registry.size, 0);
   assert.deepEqual(registry.entries({ scope: GLOBAL }), []);
 });
+
+test('name: setName is idempotent and only touches the name', () => {
+  const registry = new SessionRegistry();
+  const entry = add(registry, 's1');
+  const metaBefore = structuredClone(entry.meta);
+
+  assert.equal(registry.setName('s1', '车间串口'), true);
+  assert.equal(registry.setName('s1', '车间串口'), false);
+  assert.equal(registry.nameOf('s1'), '车间串口');
+  assert.deepEqual(registry.get('s1', { scope: GLOBAL }).meta, metaBefore);
+  assert.equal(Object.isFrozen(registry.get('s1', { scope: GLOBAL })), true);
+  assert.equal(Object.isFrozen(registry.get('s1', { scope: GLOBAL }).meta), false);
+  assert.equal(registry.get('s1', { scope: GLOBAL }), entry);
+  assert.deepEqual(registry.entries({ scope: GLOBAL }).map((e) => e.id), ['s1']);
+  assert.throws(() => registry.setName('s1', ''), TypeError);
+});
+
+test('name: nameOf returns undefined before setName', () => {
+  const registry = new SessionRegistry();
+  assert.equal(registry.nameOf('s1'), undefined);
+  add(registry, 's1');
+  assert.equal(registry.nameOf('s1'), undefined);
+  assert.equal(registry.nameOf('missing'), undefined);
+});
+
+test('fallback name: nextFallbackName is ${endpointBase} #${n} and n never recycles', () => {
+  const registry = new SessionRegistry();
+  assert.equal(registry.nextFallbackName('serial', 'COM3'), 'COM3 #1');
+  assert.equal(registry.nextFallbackName('serial', 'COM3'), 'COM3 #2');
+  assert.equal(registry.nextFallbackName('serial', 'COM3'), 'COM3 #3');
+
+  add(registry, 's2');
+  registry.setName('s2', 'COM3 #2');
+  registry.remove('s2');
+  assert.equal(registry.nextFallbackName('serial', 'COM3'), 'COM3 #4');
+});
+
+test('fallback name: different sessionType or endpointBase gets its own counter', () => {
+  const registry = new SessionRegistry();
+  registry.nextFallbackName('serial', 'COM3');
+  assert.equal(registry.nextFallbackName('ssh', 'COM3'), 'COM3 #1');
+  assert.equal(registry.nextFallbackName('serial', 'COM4'), 'COM4 #1');
+  // 复合键是 "sessionType\0endpointBase"：分隔符让两个参数不会串号
+  assert.equal(registry.nextFallbackName('serial\u0000COM3', 'x'), 'x #1');
+  assert.equal(registry.nextFallbackName('serial\u0000COM3', 'x'), 'x #2');
+  assert.equal(registry.nextFallbackName('serial', 'COM3'), 'COM3 #2');
+  assert.throws(() => registry.nextFallbackName('', 'COM3'), TypeError);
+  assert.throws(() => registry.nextFallbackName('serial', ''), TypeError);
+});
+
+test('has(id) reflects add/remove', () => {
+  const registry = new SessionRegistry();
+  assert.equal(registry.has('s1'), false);
+  add(registry, 's1');
+  assert.equal(registry.has('s1'), true);
+  assert.equal(registry.remove('s1'), true);
+  assert.equal(registry.has('s1'), false);
+  assert.equal(registry.nameOf('s1'), undefined);
+});
