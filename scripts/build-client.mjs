@@ -103,6 +103,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'lib/settings-helpers',
     file: 'client-src/lib/settings-helpers.js',
   }),
+  // 项目键词汇表：壳与主机必须用同一份规则，否则 `uncategorized` 这种键会在两侧漂移。
+  // 它是纯函数、无 import，够得上生成区（手写半边读它就是 p2p 依赖，会被 p2p 守卫拦）。
+  Object.freeze({
+    id: 'host/project-scope',
+    file: 'host/project-scope.js',
+  }),
   Object.freeze({
     id: 'host/stream-paths',
     file: 'host/stream-paths.js',
