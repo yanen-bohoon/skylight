@@ -5,7 +5,7 @@
 - 分支：`test-surface`，从 `main`（`b8ebce2`）切出。
 - 提交：`08ae8dc422a98ebae5db2d67501950962bbc34b3`（中文 commit，未 push、未开 PR）。
 - 五件事全部落地：归档挂接服务/测试共用、流路径单一来源 + 漂移守卫、三处源码正则改行为断言、最新会话守卫改语法结构判定、item 38 两条遗留订正。
-- 全量：`tests 1014 / pass 1011 / fail 3`。3 条失败与改动前 `main` 基线完全相同（WSL 环境项，见 §三）。
+- 全量：Windows Node v24.15.0 **1014/1014 全绿**；WSL 下 1011 过 / 3 条既有环境项（与改动前基线逐条相同，见 §三）。
 
 ## 一、验收标准逐条自测
 
@@ -89,6 +89,21 @@ $ npm test
 2. `serial-cli unit: 启动宿主用的环境把 TEMP/TMP 还原成稳定目录`
 3. `断流判据: 3 秒收不到任何帧就报「中断 N 秒」…`（WSL 计时抖动）
 
+同一份代码换仓库测试的目标语义（Windows Node）：
+
+```
+$ "C:\Program Files\nodejs\node.exe" --test --test-isolation=none "test/*.test.mjs"   （v24.15.0）
+ℹ tests 1014
+ℹ pass 1014
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 97330.22
+```
+
+上述 3 条在 Windows 下所属的两个文件单跑 60/60 通过（`serial-cli-launcher` + `stream-gap-client`）。
+
 分项复跑：`log-persist` 33/33；`architecture + guard-mutations` 27/27；`stream-path-drift` 3/3；`session-view-shape` 4/4；`log-render-budget` 26/26；`encoding + client-src-drift + client-src-isolation` 17/17。
 
 ## 四、变异证据（模拟改坏 → 红）
@@ -128,7 +143,7 @@ $ npm test
 
 ## 六、未覆盖项 / 遗留
 
-1. WSL 下 3 条既有环境失败（§三）仍在；Windows Node 口径未在本环境复跑。
+1. WSL 下 3 条既有环境失败（§三）仍在；Windows Node 全量 1014/1014 已复跑通过。
 2. 最新会话守卫的结构边界：ASI 无分号跨语句、`const i = n.length - 1; arr[i]` 不覆盖；已在 `test/architecture-guards.mjs` 文件头写明原因与最近似覆盖。
 3. 打开规则债务的自动发现只认逐字 `session/open …`；改了前缀或措辞的副本仍依赖既有 needle 登记（`presencePolicy…`、`Number.isInteger(dataBits)` 等）。
 4. `deliverables/U-session-view-自测记录.md` 中的历史测试输出保留为历史，仅订正“当前基线”表述，不改写旧运行记录。
