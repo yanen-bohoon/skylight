@@ -1,7 +1,8 @@
 # 自测记录 · U-32 把「打开 SSH」收进一个连接装配模块
 
-- 分支：`ssh-connect`（从 `serial-scope-funnel` 切出，未 rebase、未 push、未开 PR）
-- 代码提交：`1fa71ea refactor(ssh): 打开 SSH 收进一个连接装配模块，作用域随解析结果下传`
+- 分支：`ssh-connect`（未 push、未开 PR）
+- 代码提交：`a92b5a4 refactor(ssh): 打开 SSH 收进一个连接装配模块，作用域随解析结果下传`
+  （原始提交 `1fa71ea`；已 rebase 到 main `b60eeb9`，详见第八节）
 - 新增入口：`host/ssh-connect.js`（L3）→ `SshConnectService.open(request)`
 
 ## 一、验收标准逐条自测
@@ -148,11 +149,14 @@
 ## 六、未覆盖项 / 遗留问题
 
 1. **开发文档不在这个 worktree 里**：`0428999 chore: keep development docs out of the published repo` 之后 `CONTEXT.md`、`docs/*.md`、`issues/` 都是未跟踪文件，worktree 里一开始没有，而 `manifest.test.mjs`、`architecture.test.mjs` 会读 `docs/ARCHITECTURE.md` 与 `docs/DETAIL.md`。我从主仓原路径把这些未跟踪文件复制进本 worktree（被 `.gitignore` 忽略，**不在提交里**），否则 `npm test` 有 2 条与本次改动无关的红。
-2. **`docs/ARCHITECTURE.md` 需要在主仓侧同步**（未跟踪文件，进不了本卡的提交）：L3 那一行要加 `ssh-connect`；「已接受的决定 #2」要写明已重开、且只搬「打开 SSH」一块。
-3. 档案路径现在把 `maxLines / maxBytes / maxRawBytes / maxRawChunks` 一起传给会话（旧代码在档案分支把这几个上限丢掉了）。这是「两条路径统一形状」的必然结果，没有单独做 UI/压测验证。
+2. **`docs/ARCHITECTURE.md` 需要在主仓侧同步**（未跟踪文件，进不了本卡的提交）。我在本 worktree 的本地补件上改了三处，内容如下，请主仓侧照此落盘：
+   - L0 行补 `write-data`（item 33 新增的 L0 模块，主仓那份文档也还缺，会让 `architecture: the documented L0 list matches the real core` 红）；
+   - L3 行改为 `serial-service` `ssh-profile-service` `ssh-connect`，职责描述加「打开 SSH 的连接装配」；
+   - 「已接受的决定 #2」补一句「已按重开条件执行一次（item 32）：只把「打开 SSH」搬进 `ssh-connect`，串口簿记、烧录窗口、终端 I/O、归档仍留在这里」。
+3. 档案路径现在把 `maxLines / maxBytes / maxRawBytes / maxRawChunks` 一起传给会话（旧代码在档案分支把这几个上限丢掉了）。这是「两条路径统一形状」的必然结果，没有单独做 UI/压测验证；评审已判定为修 bug，提交说明里也单独列了一节（见第八节「不可观测的形状差异」）。
 4. 没有真实 `ssh2` 目标联调：本卡覆盖装配层（假档案服务 + 假会话创建器）与既有假 PTY 端到端；真机行为仍由既有的 `ssh-terminal-real-pty` / 义务验收文档覆盖。
-5. 不是本次范围、未碰：item 31 的 CLI stream / wait-online / `requireScope`（另一张卡）；`client-src`、`client.js`、`scripts`、`locale`；烧录窗口、归档、presence。
-6. 等 item 31 落 main 后本卡要 rebase；本次未 rebase（按要求只基于 `serial-scope-funnel`）。
+5. 不是本次范围、未碰：`client-src`、`client.js`、`scripts`、`locale`；烧录窗口、归档、presence。item 31（串口作用域收口：`GLOBAL_SCOPE` / `requireScope` / CLI `/stream` 作用域门禁 / wait-online 的 `projectKey`）在本卡 rebase 到 main 后原样保留，未改一行。
+6. rebase 已完成：基线从 `8ed5f9f` 换到 `b60eeb9`（item 31 `bf212a3`、item 35 `44725d0`、item 33 `499d7a3`+`b60eeb9`），冲突只在 `index.js`，解法与复核见第八节。
 
 ## 七、最终接缝长什么样
 
@@ -181,3 +185,40 @@ host/serial-cli-bridge.js ssh-open ─┘        │
 旧接缝：档案服务查完档案后**调回**会话服务去建会话。会话服务一看到 `profileId` 就会再次转进档案服务 → 死循环，于是档案服务在参数上盖一个 `profileResolved: true` 让会话服务"别再路由"。这个标志本身就是"顺序被劈成两半"的证据：档案服务既要解析又要建会话，而会话服务还得认识档案服务。
 
 新接缝：解析器**只解析**，拿到的密钥材料与参数交给会话服务**建**；会话服务不认识档案，也就没有"要不要再路由"这个问题。`profileResolved` 不再需要，删掉之后 `test/architecture.test.mjs` 用一条全仓扫描守卫保证它不会以任何形式回来。
+
+## 八、rebase 到 main（`b60eeb9`）的记录
+
+- 起点 `8ed5f9f`（`serial-scope-funnel`）→ 目标 `b60eeb9`（main），落后三个提交：item 31 `bf212a3`、item 35 `44725d0`、item 33 `499d7a3`+`b60eeb9`。
+- `git rebase main` 只有 `index.js` 一处冲突，其余 15 个文件自动合并。解冲突的原则：**保留 main 侧**。
+  - 保留 `import { createSshStorage }` 与 `const storage = createSshStorage({ credentials: ctx.credentials })`，SSH 模块继续从 `storage.archives / secrets / profiles / hostKeys / audit / guardFile` 构造；**没有**恢复 `resolveSshDataDirectory`、`dataDir` 直传或 credentials 三选一分支（item 35 刚删掉的重复）。
+  - 本卡新增的部分只接在 storage 给出的实例上：`new SshBootstrapService({ keyStore, profileStore, hostKeyVerifier, commandRunner, audit: sshAudit })`、`new SshConnectService({ profileService, keyStore, hostKeyVerifier, bootstrapService, sessionCreator: service })`，以及 rpc / CLI / 工具 / index 的接线。
+- 自动合并的一个隐性缺口（解完立刻修）：`host/serial-service.js` 的 import 行被 main 换成 `GLOBAL_SCOPE, requireScope, resolveProjectKey`，而本卡的 `#sshScopeOf()` 仍在用 `resolveScope` —— 已补回 `resolveScope`（否则运行时 `ReferenceError`）。除此之外串口侧没有语义冲突。
+
+逐条复核（rebase 后）：
+
+| 项 | 结果 |
+|---|---|
+| 串口侧 `GLOBAL_SCOPE` / `requireScope` | ✅ 共享词汇在 `host/project-scope.js`，`serial-service.js` 的 157/172/238/321/330… 全部走它 |
+| CLI `GET /stream` 作用域门禁 | ✅ `serial-cli-bridge.js` 的 `handleStream`：按 `dshSessionId` 派生 scope → `findSerialSession({ sessionId, scope })` → 越界 404 `session/not-found` |
+| wait-online 的 `projectKey` | ✅ `session-tool.js`：open 带 `projectKey: scope.projectKey`，wait-online 走同一个 `scope` |
+| `profileResolved` 仍 0 处 | ✅ `host/ test/ scripts/ client-src/ index.js client.js` 全文扫描 0 命中，守卫 (b) 绿 |
+| 四个驱动面仍只走 `SshConnectService.open` | ✅ `rpc.js` / `ssh-tool.js` / `serial-cli-bridge.js` / `index.js` 装配；守卫 (c) 绿 |
+| `index.js` 无 `dataDir` / `resolveSshDataDirectory` 回流 | ✅ 0 命中；`git diff main -- index.js` 只有本卡新增的 32 行 |
+
+- 测试：`npm test` → **972 例全绿**（961 + main 侧 item 33 / item 35 带来的 11 例），`duration_ms 94484.8`。
+- 提交：rebase 后代码提交 `a92b5a4`；本自测记录的补记随其后一条 `docs(ssh):` 提交。
+
+## 九、不可观测的形状差异（评审补记）
+
+评审（非阻塞 4/5）要求把「不可观测的形状差异」写明白，这里一次列全；除最后一条「档案上限透传」外都不可观测：
+
+| 差异 | 旧 | 新 | 可观测性 |
+|---|---|---|---|
+| 直连会话的参数多一个 `origin` | 无 | `origin: resolveSessionOrigin(request)` | 不可观测：`normalizeSessionMeta` 先看 `channel`，四个入口都带 channel；无 channel 时按 origin 分支，值与旧路径同源 |
+| `ssh-tool` 直连不再展开 `executionSessionMeta` | 展开 `{ channel: 'tool', dshSessionId, projectKey }` | 只带 `channel: 'tool'` + `scope`（scope 里已有 dshSessionId / projectKey） | 不可观测：登记字段由 `scope` 承载，`channel` 仍是 `tool` |
+| `rpc` 的 `profileServiceOf` 不再回落 `service.sshProfileService` | `service?.sshProfileService ?? sshProfileService` | 只认注入的 `sshProfileService` | 不可观测：组合根显式注入；`serial-service` 已无该属性（守卫 (a) 正是拦它回来） |
+| `serial-service` 在「只有 `dshSessionId`，既无 `scope` 又无 `projectKey`」时 | 经 `#callerScope(dshSessionId)` 推导 | `#sshScopeOf` 返回 `null`，记录里不写项目 | 不可观测：四个入口都带 `scope`，该组合不可达；这是冻结决定 3「不再二次推导」的必然结果 |
+| 装配层的 `#requireProfiles` 把两样依赖并成一条不可用错误 | 会话服务里只有 `sshProfileService === null` 一条判断 | `ssh/profile-service-unavailable` 一条，覆盖档案服务与 bootstrap | 不可观测：组合根两样都给；评审建议 1 若要拆细属契约收紧 |
+| 档案路径开始透传 `maxLines / maxBytes / maxRawBytes / maxRawChunks` | 静默丢弃 | 与直连同形透传 | **可观测（唯一一条）**：评审判定为修 bug，上限只会收紧缓冲；§六.3 与本提交说明单列 |
+
+评审的非阻塞建议 1/2/3（拆依赖检查、守卫 (c) 补「不许写 `if (profileId)` 路由」、守卫 (a) 补结构性断言）本次未实现：它们属于加固与契约收紧，越过本卡「一个模块、一条路」的范围，留给 owner 决定是否单独开卡。
