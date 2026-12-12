@@ -158,11 +158,11 @@ test('name: setName is idempotent and only touches the name', () => {
   assert.equal(registry.setName('s1', '车间串口'), true);
   assert.equal(registry.setName('s1', '车间串口'), false);
   assert.equal(registry.nameOf('s1'), '车间串口');
-  assert.deepEqual(registry.get('s1').meta, metaBefore);
-  assert.equal(Object.isFrozen(registry.get('s1')), true);
-  assert.equal(Object.isFrozen(registry.get('s1').meta), false);
-  assert.equal(registry.get('s1'), entry);
-  assert.deepEqual(registry.entries().map((e) => e.id), ['s1']);
+  assert.deepEqual(registry.get('s1', { scope: GLOBAL }).meta, metaBefore);
+  assert.equal(Object.isFrozen(registry.get('s1', { scope: GLOBAL })), true);
+  assert.equal(Object.isFrozen(registry.get('s1', { scope: GLOBAL }).meta), false);
+  assert.equal(registry.get('s1', { scope: GLOBAL }), entry);
+  assert.deepEqual(registry.entries({ scope: GLOBAL }).map((e) => e.id), ['s1']);
   assert.throws(() => registry.setName('s1', ''), TypeError);
 });
 
