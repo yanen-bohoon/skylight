@@ -27,6 +27,9 @@ export const SESSION_KINDS = Object.freeze({
 export class SessionRegistry {
   #entries = new Map();
   #fallbackId = 0;
+  // 名字与兜底序号都是运行期内存：entry 与 meta 仍冻结，计数器不挂 meta
+  #names = new Map();
+  #endpointSeq = new Map();
 
   get size() {
     return this.#entries.size;
@@ -106,12 +109,50 @@ export class SessionRegistry {
     return list.length === 0 ? null : list[list.length - 1];
   }
 
+  has(id) {
+    return this.#entries.has(id);
+  }
+
+  /** @returns {string | undefined} 未设名或已随会话删除时为 undefined */
+  nameOf(id) {
+    return this.#names.get(id);
+  }
+
+  /**
+   * 幂等：同名重复调用不产生任何变化；只改名字，entry 与 meta 保持冻结。
+   * @returns {boolean} 名字是否真的变了
+   */
+  setName(id, name) {
+    if (typeof name !== 'string' || name.length === 0) throw new TypeError('SessionRegistry.setName needs a non-empty name');
+    if (this.#names.get(id) === name) return false;
+    this.#names.set(id, name);
+    return true;
+  }
+
+  /**
+   * `${endpointBase} #${n}`，n 按 (sessionType, endpointBase) 各自从 1 单调递增，
+   * 删除不回收（G4）；本方法只发号，存名仍走 setName。
+   * @returns {string}
+   */
+  nextFallbackName(sessionType, endpointBase) {
+    if (typeof sessionType !== 'string' || sessionType.length === 0) throw new TypeError('nextFallbackName needs a non-empty sessionType');
+    if (typeof endpointBase !== 'string' || endpointBase.length === 0) throw new TypeError('nextFallbackName needs a non-empty endpointBase');
+    const key = `${sessionType}\u0000${endpointBase}`;
+    const n = (this.#endpointSeq.get(key) ?? 0) + 1;
+    this.#endpointSeq.set(key, n);
+    return `${endpointBase} #${n}`;
+  }
+
   remove(id) {
+    // 名字随会话消失；#endpointSeq 不动，序号不回收
+    this.#names.delete(id);
     return this.#entries.delete(id);
   }
 
   clear() {
     this.#entries.clear();
+    this.#names.clear();
+    this.#endpointSeq.clear();
   }
 
   /**
