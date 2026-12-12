@@ -1,0 +1,506 @@
+import { randomBytes } from 'node:crypto';
+import { readdir, readFile, rm } from 'node:fs/promises';
+import net from 'node:net';
+import { join } from 'node:path';
+import { JsonFileDocumentStore } from '../host/ssh-storage.js';
+import { failure } from '../host/operation-result.js';
+import { HostEvents } from '../host/host-events.js';
+import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { GLOBAL_SCOPE } from '../host/project-scope.js';
+import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
+import { SessionRegistry } from '../host/session-registry.js';
+import { resolveSshDataDirectory } from '../host/ssh-storage.js';
+import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
+import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
+
+/**
+ * 组合根骨架（U5）：只 `new` 锁 / 服务器占位 / 注册表 / 审计占位，服务先留空。
+ *
+ * 启动顺序写死：先跑 `app/migrate.mjs`（迁移没跑完就对外服务，读到的会是迁移一半的档案），
+ * 再拿锁、写发现文件与 `host.lock.json`、起 HTTP（U10 接），最后置 `running`。
+ * 关闭只有人能触发（§4.3 S2）：`client.kind !== 'shell'` 一律 `host/human-only`。
+ */
+
+/** 到点仍未收尾时的退出原因（§4.3 S4，写死）。 */
+export const SHUTDOWN_TIMEOUT_CODE = 'shutdown-timeout';
+
+/** §4.3 S4 那一行审计的形状（`outcome:'abandoned'`，带 `sessionId` 与 `code:null`）。 */
+function abandonedRow(entry, at) {
+  return {
+    at,
+    sessionId: entry.id,
+    sessionType: entry.kind,
+    project: entry.meta?.projectKey ?? null,
+    action: 'host.shutdown',
+    outcome: 'abandoned',
+    code: null,
+  };
+}
+
+/** 会话在注册表里的打开时刻；读不到就排到最后（它不该挡住更早的会话）。 */
+function openedAtOf(entry) {
+  const info = typeof entry.session?.getInfo === 'function' ? entry.session.getInfo() : null;
+  const value = info?.openedAt ?? entry.meta?.openedAt;
+  return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
+}
+
+/** 到点的标记：`withBudget` 在预算耗尽时返回它，与"关闭成功返回 undefined"区分开。 */
+const TIMED_OUT = Symbol('shutdown-timeout');
+
+/**
+ * S3：按 `openedAt` **逆序**关会话，上限是 S4 的 60s。
+ *
+ * 单会话失败只记 warn + `failed++`，不阻断后面的会话。到点仍未关完的不再重试，也**不改
+ * 任何会话的公开状态**——它们原样留在注册表里，数目由最后一次 E2 给出（M10/N11）。
+ *
+ * 进度一律经 `publish(progress)` 发：调用方（`createHostShutdown`）保证整条 E2 序列共用
+ * 一个进度对象，`done` 因此跨 S2/S3 单调不减。
+ */
+export async function drainSessions({
+  entries,
+  registry,
+  events,
+  total,
+  deadline,
+  publish,
+  now = Date.now,
+  sleep = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); }),
+  warn = () => {},
+}) {
+  const progress = { done: 0, failed: 0 };
+  const emit = () => events.publish('host.stopping', { done: progress.done, total, failed: progress.failed });
+  const report = typeof publish === 'function' ? publish : emit;
+  report({ ...progress });
+  const queue = [...entries].sort((left, right) => openedAtOf(right) - openedAtOf(left));
+  const abandoned = [];
+
+  for (const entry of queue) {
+    const budget = deadline - now();
+    if (budget <= 0) {
+      abandoned.push(entry);
+      continue;
+    }
+    // 每关一个会话发一条 E2：`done` 数的是"尝试过的会话"（成功 + 失败），未关的不计。
+    progress.done += 1;
+    const outcome = await withBudget(budget, () => (
+      typeof entry.session?.close === 'function' ? entry.session.close() : entry.session?.dispose?.()
+    ), sleep);
+    if (outcome !== TIMED_OUT) {
+      // 成功与失败都算"尝试过"：失败只记 warn + failed++，不阻断后面的会话。
+      if (outcome !== undefined) {
+        progress.failed += 1;
+        warn(`[host] 关闭会话 ${entry.id} 失败：${outcome?.code ?? outcome?.message ?? outcome}`);
+      }
+      registry.remove(entry.id);
+      report({ ...progress });
+    } else {
+      // 到点：这个会话没关成，也不出现在 done 里（最后一次 E2 给的 done/total 已在超时路径里发过）。
+      progress.done -= 1;
+      abandoned.push(entry);
+    }
+  }
+
+  // 最后一次 E2 必须报出未关数（E2 是唯一出口，不另发明事件）。
+  if (abandoned.length > 0 || progress.failed > 0) report({ ...progress });
+  return { ...progress, abandoned };
+}
+
+/**
+ * 在 `budget` 毫秒内等一次关闭：成功返回 `undefined`，失败返回抛出的那个错误，到点返回
+ * `TIMED_OUT`。
+ *
+ * 这里刻意不用 `Promise.race([close(), sleep()])`：close 先完成时它的回调排在更早的微任务里，
+ * `sleep` 的 then 后到会用"到点"覆盖掉结果；反过来先建 sleep 又会把一次同拍就能完成的
+ * close 判成超时。计时器（同一个 `sleep`，测试里是假钟）只有真的耗掉预算才算数，
+ * 关闭完成的结果由 `finish` 统一发，谁先谁赢，平手算关闭。
+ */
+function withBudget(budget, work, sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms).unref?.(); })) {
+  let resolveFirst;
+  const settle = new Promise((resolve) => { resolveFirst = resolve; });
+  let done = false;
+  const first = (outcome) => {
+    if (done) return;
+    done = true;
+    resolveFirst(outcome);
+  };
+  // 先起手再起表：反过来的话，一个已在飞行的 sleep 的 then 会排在更早的微任务里，
+  // 把一次同拍就能完成的 close 判成到点。计时器只有真的耗掉预算才算数。
+  // 关闭与计时同时开始，谁先给出结果算谁；sleep 自己从不 reject。
+  Promise.resolve()
+    .then(work)
+    .then(() => first(undefined), (error) => first(error ?? TIMED_OUT));
+  sleep(budget).then(() => first(TIMED_OUT));
+  return settle;
+}
+
+/**
+ * S2–S4 的关闭状态机。
+ *
+ * `request()` 是 `host.shutdown` 的动作面；`run()` 做 S3/S4，把"先发 `host.stopped` 再关
+ * socket"留给调用方——顺序反了壳就收不到 E3（F9 步 5）。
+ */
+export function createHostShutdown({
+  registry,
+  scope = GLOBAL_SCOPE,
+  events,
+  now = Date.now,
+  warn = () => {},
+  recordAbandoned = () => {},
+}) {
+  let stopping = false;
+  const entriesOf = () => registry.entries({ scope });
+  const begin = () => {
+    stopping = true;
+    return { reason: null, total: entriesOf().length, promise: null };
+  };
+  let current = null;
+  let publishing = null;
+
+  /**
+   * 关闭期的 E2 序列必须是一条：S2 的 `{done:0,total}` 和 S3 的每一条共用同一个进度对象，
+   * 否则 `done` 会从 1 跳回 0（壳的进度条倒退）。所以第一个停止事件之后的每条 E2 都从
+   * 这里的 `progress` 发，`begin` 只把 total 定下来。
+   */
+  const publish = () => {
+    publishing ??= { done: 0, failed: 0 };
+    events.publish('host.stopping', { done: publishing.done, total: current.total, failed: publishing.failed });
+  };
+
+  /** §4.4 A `host.shutdown`：`{accepted:true, total:N}`，重复调用 `alreadyStopping`。 */
+  async function request(client = {}, { reason } = {}) {
+    // §4.3 S2 + F9：只有人能关主机。`client.kind` 只用于分类，但这一条恰好靠它分。
+    if (client?.kind !== 'shell') {
+      if (stopping) return failure('host/shutting-down', '主机正在关闭');
+      return failure('host/human-only', '只有人能关闭主机');
+    }
+    if (stopping) return { ok: true, value: { accepted: true, total: entriesOf().length, alreadyStopping: true } };
+    current = begin();
+    current.reason = reason;
+    // S2：先发 `host.stopping{total}`（done=0），客户端立刻看到进度。
+    publish();
+    return { ok: true, value: { accepted: true, total: current.total } };
+  }
+
+  /** S3/S4：跑完整个关闭；并发只有第一次生效（共用同一个 promise）。 */
+  function run({ reason, sleep } = {}) {
+    if (current === null) {
+      current = begin();
+      current.reason = reason;
+      publish();
+    }
+    current.promise ??= perform(current, sleep);
+    return current.promise;
+  }
+
+  async function perform(state, sleep) {
+    const deadline = now() + TIMEOUTS.HOST_SHUTDOWN_MS;
+    const result = await drainSessions({
+      entries: entriesOf(),
+      registry,
+      events,
+      total: state.total,
+      deadline,
+      now,
+      // 进度序列只有一条：S2 发过的那条 `done:0` 与这里每一条共用同一个计数器。
+      publish: (progress) => {
+        publishing = progress;
+        publish();
+      },
+      // 被测逻辑靠 sleep 认"过了多久"：测试推进假钟时，sleep 结束就该看到新时刻；
+      // 真实时钟下两者本来就是同一个时间源。
+      ...(sleep === undefined ? {} : { sleep }),
+      warn,
+    });
+
+    // 到点仍未收尾（M10/N11）：drainSessions 在 S4 上限处停下，过了上限仍未关完就是超时。
+    const timedOut = result.abandoned.length > 0 || now() >= deadline;
+    if (result.abandoned.length > 0) {
+      for (const entry of result.abandoned) recordAbandoned(abandonedRow(entry, now()));
+    }
+    // S4：先发 host.stopped，进程仍 exit 0（超时也是 0）。
+    const reason = stoppedReasonOf(normalizeReason(state.reason), timedOut);
+    events.publish('host.stopped', { reason });
+    return { reason, exitCode: 0, done: result.done, failed: result.failed, abandoned: result.abandoned.length };
+  }
+
+  return {
+    get stopping() { return stopping; },
+    /** `stopping` 期间必须拒绝新的 open（§4.3 S2）。 */
+    get acceptsWrites() { return !stopping; },
+    request,
+    run,
+  };
+}
+
+function normalizeReason(reason) {
+  return typeof reason === 'string' && reason.trim() !== '' ? reason.trim().slice(0, 200) : 'user';
+}
+
+/** E3 的 `reason` 只有三个值（§4.5 E3）；人给的原因只进审计，不穿透到事件。 */
+function stoppedReasonOf(reason, timedOut) {
+  if (timedOut) return SHUTDOWN_TIMEOUT_CODE;
+  return reason === 'fatal' ? 'fatal' : 'shutdown';
+}
+
+/**
+ * 发现文件（§3.7）：`host-<pid>-<token8>.json`，0600、目录 0700、原子写。
+ *
+ * 这是 root token **唯一**的出口；hello 回应里永远没有它。
+ */
+export function createAnnouncement({ directory, token, lock, now = Date.now }) {
+  const file = join(directory, discoveryFileName(process.pid, token));
+  let published = null;
+  return {
+    file,
+    async publish({ url }) {
+      published = {
+        v: 1,
+        pid: process.pid,
+        url,
+        token,
+        startedAt: now(),
+        protocol: PROTOCOL_VERSION,
+        lock,
+      };
+      await writeFileAtomically({
+        path: file,
+        text: JSON.stringify(published),
+        directoryMode: 0o700,
+        fileMode: 0o600,
+      });
+      return published;
+    },
+    async clear() {
+      if (published === null) return;
+      // 只删自己那份：token 与 pid 都对得上才删（半截文件可能是别人正在原子替换的产物）。
+      try {
+        const parsed = JSON.parse(await readFile(file, 'utf8'));
+        if (parsed?.token !== token || parsed?.pid !== process.pid) return;
+      } catch {
+        return;
+      }
+      await rm(file, { force: true });
+    },
+  };
+}
+
+/** S4 的"清租约"：只认本进程 pid 的 `.writing`，别人的和删不掉的都不动。 */
+async function clearOwnLeases(logsDir) {
+  let projects;
+  try {
+    projects = await readdir(logsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const project of projects) {
+    if (!project.isDirectory()) continue;
+    let sessions;
+    try {
+      sessions = await readdir(join(logsDir, project.name), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const session of sessions) {
+      if (!session.isDirectory()) continue;
+      const lease = join(logsDir, project.name, session.name, LEASE_FILE);
+      try {
+        const parsed = JSON.parse(await readFile(lease, 'utf8'));
+        if (parsed?.pid !== process.pid) continue;
+        await rm(lease, { force: true });
+      } catch {
+        // 没有租约 / 半截 / 别人的：都不动。
+      }
+    }
+  }
+}
+
+/** `host-audit.json` 占位：U11 接手环形 2000 条；这里只保证 S4 那一行一定落盘。 */
+async function recordAudit(dataDir, row, now, warn) {
+  try {
+    const store = new JsonFileDocumentStore({ path: join(dataDir, 'host-audit.json') });
+    const document = (await store.read()) ?? { version: 1, entries: [] };
+    const entries = Array.isArray(document.entries) ? [...document.entries] : [];
+    entries.push(row);
+    while (entries.length > 2000) entries.shift();
+    await store.write({ version: document.version ?? 1, entries });
+  } catch (error) {
+    warn(`[host] 审计写入失败：${error?.code ?? error?.message ?? error}`);
+  }
+}
+
+async function defaultListen({ pipe, hello }) {
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('close', () => sockets.delete(socket));
+    let buffered = '';
+    socket.on('data', (chunk) => {
+      buffered += chunk.toString('utf8');
+      const at = buffered.indexOf('\n');
+      if (at < 0) return;
+      const request = buffered.slice(0, at);
+      buffered = buffered.slice(at + 1);
+      let parsed = null;
+      try {
+        parsed = JSON.parse(request);
+      } catch {
+        return;
+      }
+      if (parsed?.v !== 1 || parsed?.op !== 'hello') return;
+      socket.write(`${JSON.stringify(hello())}\n`);
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(pipe, resolve);
+  });
+  return {
+    url: null,
+    close: () => new Promise((resolve) => {
+      for (const socket of sockets) socket.destroy();
+      server.close(() => resolve());
+    }),
+  };
+}
+
+/**
+ * 组合根。
+ *
+ * 所有可换的东西都从参数进来（迁移、拿锁、管道监听、时钟、spawn），所以测试里一次打桩都不
+ * 需要改被测逻辑本身。
+ *
+ * @returns {Promise<object>} 运行期句柄；`acquireError` 有值时 `state === 'error'`。
+ */
+export async function createMainHost({
+  directory = resolveHostDirectory(),
+  env = process.env,
+  dataDir = resolveSshDataDirectory({ env }),
+  logsDir = resolveLogArchiveDirectory({ env }),
+  shellMode = 'never',
+  token = randomBytes(32).toString('base64url'),
+  now = Date.now,
+  migrate,
+  acquire,
+  spawn,
+  listen = defaultListen,
+  probeHealth,
+  readLock,
+  isProcessAlive,
+  hello,
+  warn = (message) => console.warn(message),
+} = {}) {
+  if (shellMode !== 'never' && shellMode !== 'auto') {
+    throw new TypeError('app/main.mjs only knows --shell=never|auto');
+  }
+  const paths = resolveLockPaths({ directory });
+  const host = {
+    state: 'starting',
+    pid: process.pid,
+    startedAt: now(),
+    protocol: PROTOCOL_VERSION,
+    shellMode,
+    token,
+    paths,
+    // 只 new：锁 → 注册表 → 事件 → 审计占位。服务留空（U9/U13 接），HTTP 路由 U10 接。
+    lock: null,
+    registry: new SessionRegistry(),
+    events: new HostEvents({ now }),
+    serial: null,
+    ssh: null,
+    audit: { enabled: false },
+    server: null,
+    url: null,
+    shutdown: null,
+  };
+  host.shutdown = createHostShutdown({
+    registry: host.registry,
+    scope: GLOBAL_SCOPE,
+    events: host.events,
+    now,
+    warn,
+    recordAbandoned: (row) => void recordAudit(dataDir, row, now, warn),
+  });
+
+  // ① 迁移：U6 已落盘的入口，本单元只调用。
+  if (typeof migrate === 'function') {
+    const report = await migrate({ dataDir, logsDir, sshDir: join(dataDir, 'ssh'), warn });
+    for (const message of report?.warnings ?? []) warn(message);
+  }
+
+  // ② 锁：L1–L3。抢不到就什么都不写，把错误原样交回启动器。
+  const acquired = typeof acquire === 'function'
+    ? await acquire({ ...paths })
+    : await acquireInstance({
+      ...paths,
+      now,
+      warn,
+      shellMode,
+      spawn: spawn ?? buildHostSpawn(),
+      ...(probeHealth === undefined ? {} : { probeHealth }),
+      ...(readLock === undefined ? {} : { readLock }),
+      ...(isProcessAlive === undefined ? {} : { isProcessAlive }),
+      ...(hello === undefined ? {} : { hello }),
+    });
+  if (acquired?.ok === false) {
+    host.state = 'error';
+    host.acquireError = acquired.error;
+    return host;
+  }
+
+  const announcement = createAnnouncement({ directory, token, lock: paths.lockFile, now });
+  // 管道监听本身就是锁：先绑上，再写"尸检线索"与发现文件。
+  host.lock = { state: 'bound', mode: acquired?.mode ?? 'spawn', pid: acquired?.pid ?? process.pid };
+  host.server = await listen({
+    pipe: paths.pipe,
+    token,
+    hello: () => helloPayload({ pid: process.pid, discoveryFile: announcement.file, state: host.state, startedAt: host.startedAt }),
+  });
+  host.url = host.server?.url ?? null;
+  await announcement.publish({ url: host.url });
+  await writeLockFile(paths.lockFile, {
+    pid: process.pid,
+    pipe: paths.pipe,
+    discoveryFile: announcement.file,
+    startedAt: host.startedAt,
+  });
+  host.state = 'running';
+  host.events.publish('host.state', { host: { state: 'running', pid: process.pid, startedAt: host.startedAt } });
+
+  /** 本进程的 hello 回应（§4.1）：没有 token。 */
+  host.hello = () => helloPayload({
+    pid: process.pid,
+    discoveryFile: announcement.file,
+    state: host.state,
+    startedAt: host.startedAt,
+  });
+
+  /** S1 的门：只有 `client.kind === 'shell'` 能进 S2（§4.3 S2 / F9）。 */
+  host.requestShutdown = (client, options) => host.shutdown.request(client, options);
+
+  /** S2–S4 → 清发现文件与租约 → 关管道；返回 `{exitCode}`（超时也是 0）。 */
+  host.runShutdown = async (client, options = {}) => {
+    const accepted = await host.shutdown.request(client, options);
+    if (accepted.ok === false) return accepted;
+    const result = await host.shutdown.run(options);
+    // S4：host.stopped 已经在 run() 里发过，这里才关 socket。
+    await closeShared(host, announcement, logsDir, paths.lockFile, warn);
+    return result;
+  };
+
+  host.dispose = () => closeShared(host, announcement, logsDir, paths.lockFile, warn);
+  return host;
+}
+
+async function closeShared(host, announcement, logsDir, lockFile, warn) {
+  if (host.state === 'stopped') return;
+  try {
+    await host.server?.close?.();
+  } catch (error) {
+    warn(`[host] 管道关闭失败：${error?.code ?? error?.message ?? error}`);
+  }
+  await announcement.clear();
+  await clearOwnLeases(logsDir);
+  await rm(lockFile, { force: true });
+  host.state = 'stopped';
+}
