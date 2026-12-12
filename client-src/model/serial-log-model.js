@@ -1,6 +1,5 @@
 import { normalizeLevel, parseEspLogLine, ESP_LEVELS } from '../../host/esp-log.js';
 import { entryVisible, normalizeScopeLevel } from '../../host/project-scope.js';
-import { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from '../../host/stream-paths.js';
 import { textValue } from '../lib/values.js';
 import { normalizeError, errorFromResult, errorFromThrow, normalizePorts } from '../lib/errors.js';
 import { errorMessage, defaultSshDraftStorage } from '../lib/settings-helpers.js';
@@ -96,6 +95,18 @@ function normalizeGuardSnapshot(value) {
  */
 const FROZEN_FRAME_TYPES = new Set(['data', 'event', 'stats', 'dropped']);
 
+/** 模型注入面的键：接缝的三能力（与 `lib/transport.js` 的导出同名，两端认同一个词）。 */
+export const SERIAL_LOG_TRANSPORT_KEYS = Object.freeze(['rpc', 'events', 'stream']);
+
+/**
+ * 传输接缝只要三个能力。缺一个就说明有人又把某条通道单独塞进模型里——那正是 U23
+ * 要收掉的东西，所以在构造处就拒绝，而不是运行时才发现。
+ */
+function hasTransportSeam(value) {
+  return value !== null && typeof value === 'object'
+    && SERIAL_LOG_TRANSPORT_KEYS.every(key => typeof value[key] === 'function');
+}
+
 /** 会话记录面板只对外给一个状态；界面不再从 loading/error/archive 三个字段各推一遍。 */
 function archiveViewStatusOf(archive) {
   const hasLines = Array.isArray(archive?.lines) && archive.lines.length > 0;
@@ -113,7 +124,7 @@ export class SerialLogModel {
   #terminalResize = null;
   #terminalActive = null;
   #lastNotifiedActiveSsh = null;
-  #openWebSocket;
+  #transport;
   #listSessions = null;
   #getCurrentSession = null;
   #settingsStore;
@@ -194,13 +205,13 @@ export class SerialLogModel {
     }
     if (typeof options.openSession !== 'function'
       || typeof options.closeSession !== 'function'
-      || typeof options.openWebSocket !== 'function') {
-      throw new TypeError('SerialLogModel needs session and stream callbacks');
+      || !hasTransportSeam(options.transport)) {
+      throw new TypeError('SerialLogModel needs session callbacks and the transport seam');
     }
     this.#portModel = portModel;
     this.#openSession = options.openSession;
     this.#closeSession = options.closeSession;
-    this.#openWebSocket = options.openWebSocket;
+    this.#transport = options.transport;
     this.#writeSession = typeof options.writeSession === 'function' ? options.writeSession : null;
     this.#sshTerminalOpen = typeof options.sshTerminalOpen === 'function'
       ? options.sshTerminalOpen
@@ -705,10 +716,15 @@ export class SerialLogModel {
     return request;
   }
 
-  /** The same scope, as a stream query string. */
-  #scopeQuery() {
-    const query = this.#projectKey === null ? '' : `&projectKey=${encodeURIComponent(this.#projectKey)}`;
-    return this.#dshSessionId === null ? query : `${query}&dshSessionId=${encodeURIComponent(this.#dshSessionId)}`;
+  /**
+   * 流订阅的作用域，按查询串交给接缝（§4.8 私有快通道与列表同一套作用域）。地址本身
+   * 归 `lib/transport.js`：模型只说"这条会话、这个作用域"，不认识路径与令牌。
+   */
+  #scopeParams() {
+    const params = {};
+    if (this.#projectKey !== null) params.projectKey = this.#projectKey;
+    if (this.#dshSessionId !== null) params.dshSessionId = this.#dshSessionId;
+    return params;
   }
 
   #historyKeyOf(record) {
@@ -969,7 +985,7 @@ export class SerialLogModel {
     const maxLines = Number.isInteger(this.#settings.maxLines)
       ? this.#settings.maxLines
       : SETTINGS_DEFAULTS.maxLines;
-    const transport = info.transport === 'ssh' ? 'ssh' : 'serial';
+    const transport = info.transport === 'ssh' ? info.transport : 'serial';
     const state = info.state ?? 'connected';
     const viewport = new SerialLogViewport();
     const record = {
@@ -1164,8 +1180,11 @@ export class SerialLogModel {
   #attachSocket(record, previous) {
     let socket;
     try {
-      socket = this.#openWebSocket(SERIAL_LOG_STREAM_PATH + '?sessionId=' + encodeURIComponent(record.id)
-        + this.#scopeQuery());
+      // 每会话一条，地址由接缝给（§4.8）：模型只递 id 与作用域，不拼 URL。
+      socket = this.#transport.stream(record.id, {
+        transport: 'serial',
+        query: this.#scopeParams(),
+      }).socket;
     } catch (error) {
       record.error = normalizeError({
         code: 'serialLog/stream-open-failed',
@@ -4397,10 +4416,10 @@ toggleSession = (cardId) => {
     if (this.#disposed || typeof sessionId !== 'string' || sessionId === '') return null;
     // `screen=1` requests the serialized screen snapshot before live bytes
     // and lets the Host skip the legacy raw replay for this subscriber.
-    return this.#openWebSocket(
-      `${SSH_TERMINAL_STREAM_PATH}?sessionId=${encodeURIComponent(sessionId)}&screen=1`
-        + this.#scopeQuery(),
-    );
+    return this.#transport.stream(sessionId, {
+      transport: 'ssh',
+      query: { screen: '1', ...this.#scopeParams() },
+    }).socket;
   };
 
   sendTerminalInput = (sessionId, data) => {

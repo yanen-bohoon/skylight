@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from '../host/stream-paths.js';
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const clientPath = path.join(root, 'client.js');
@@ -226,6 +227,9 @@ export function makeRouter(overrides = {}) {
         return Promise.resolve(result).then(value => withProjectKey(endpoint, value));
       }
       switch (endpoint) {
+        // U23：端口列表现在按冻结动作名请求（§4.4 F `ports.list`），旧端点名保留给
+        // 仍然按旧名字驱动的用例。
+        case 'ports.list':
         case 'serialLog/ports/list':
           return { ok: true, value: { ports: DEFAULT_PORTS } };
         case 'serialLog/session/list':
@@ -308,6 +312,28 @@ export function mixedSessionList() {
   return [...sessionList(['s1', 's2']), sshSession()];
 }
 
+export function socketFor(sessionId, kind, streamOptions) {
+  const query = new URLSearchParams({ sessionId, ...(streamOptions?.query ?? {}) });
+  return `${kind === 'ssh' ? SSH_TERMINAL_STREAM_PATH : SERIAL_LOG_STREAM_PATH}?${query.toString()}`;
+}
+
+/**
+ * 传输接缝的测试实现（U23）：渲染层只经 `lib/transport.js` 拿三条能力，装配处再从
+ * `ctx.connection` 上取它——所以测试把「让流打不开」这件事挂在 `connection.openStream`
+ * 上，就等价于真实壳里桥接拒绝握手。
+ *
+ * 装配处（= 壳）把 `rpc` 接到 `connection.transport` 上，接缝只认这三个键。
+ */
+export function transportSeamOf(connection) {
+  // 接缝的对外签名是 `rpc(action, params, { signal })`（§4.1 信封由接缝自己组），装配处
+  // （= 壳）照这个签名接上；测试把它记成与旧用例同形的 `{channel, endpoint, payload, signal}`。
+  return {
+    rpc: (action, params, options) => connection.rpc.call('/api', action, params, options?.signal),
+    events: options => connection.openEvents?.(options),
+    stream: (sessionId, options) => connection.openStream(sessionId, options),
+  };
+}
+
 export function createHarness(options = {}) {
   const locales = createLocaleService();
   const injections = [];
@@ -331,7 +357,15 @@ export function createHarness(options = {}) {
     openWebSocket(wsPath) {
       return makeSocket(wsPath, calls, sockets);
     },
+    /** 接缝的数据面（§4.8 每会话一条）：与旧 `openWebSocket` 同源，只是由会话 id 寻址。 */
+    openStream(sessionId, streamOptions) {
+      return {
+        socket: makeSocket(socketFor(sessionId, streamOptions?.transport, streamOptions), calls, sockets),
+        close() {},
+      };
+    },
   };
+  connection.transport = transportSeamOf(connection);
 
   const slots = {
     register(slotOptions, component) {

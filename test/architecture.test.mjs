@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { callArgsOf, latestSerialSessionViolations, stripJsComments } from './architecture-guards.mjs';
+import { renderRegion } from '../scripts/build-client.mjs';
 
 /**
  * Structural guards for docs/ARCHITECTURE.md.
@@ -47,6 +48,8 @@ const SHARED_KERNEL = Object.freeze([
   'host/terminal-keys.js',
   'host/project-scope.js',
   'host/stream-paths.js',
+  // U23：传输接缝与壳桥接共读冻结常量（动作名/事件名/信封/端点），见 §2.1 §2.2。
+  'host/protocol.js',
 ]);
 
 const toPosix = (value) => value.split(path.sep).join('/');
@@ -146,6 +149,60 @@ test('architecture: every client-src module is registered in the build REGIONS t
   assert.deepEqual(unregistered, [], 'a module that is not registered never reaches client.js');
 });
 
+/**
+ * U23：传输接缝是 C 层的普通生成区（依据是 `scripts/build-client.mjs` 的 `CLIENT_REGIONS`，
+ * 不是模块自己说了算）。登记了却没人重建 `client.js` 时两半会各跑各的——生成区守卫
+ * （`test/client-src-drift`）发现不了的正是"源码有了、产物没有"这一步。
+ */
+test('REGIONS: client-src/lib/transport.js is registered and client.js is regenerated', () => {
+  const buildScript = readFileSync(path.join(ROOT, 'scripts/build-client.mjs'), 'utf8');
+  const regions = [...buildScript.matchAll(/id: '([^']+)',\s*\n\s*file: '([^']+)'/g)]
+    .map((match) => ({ id: match[1], file: match[2] }));
+  const seam = regions.filter((region) => region.file === 'client-src/lib/transport.js');
+  assert.equal(seam.length, 1, 'client-src/lib/transport.js must be a build region exactly once');
+
+  const bundle = readFileSync(path.join(ROOT, 'client.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.ok(
+    bundle.includes(`    // @client-src:${seam[0].id}\n`),
+    `client.js has no open marker for ${seam[0].id}: run node scripts/build-client.mjs`,
+  );
+  // 重建的判据是体积不是形状：生成区里必须真的装着接缝的实现，而不只是一个空壳。
+  const rendered = renderRegion(readFileSync(path.join(ROOT, seam[0].file), 'utf8'));
+  assert.ok(rendered.length > 40, 'the seam must be a real module, not a stub');
+  for (const line of rendered) {
+    assert.ok(bundle.includes(`${line}\n`), `client.js is stale: missing "${line.trim().slice(0, 60)}"`);
+  }
+});
+
+/**
+ * U23：`host/protocol.js` 是壳、代理、主机、渲染层共读的唯一一份常量表，进 `SHARED_KERNEL`
+ * 是这次唯一的放宽。第二条断言守的是"放宽只有这一格"：`client-src` 对 `host/` 的 import
+ * 恰好是内核全集，且每个都被构建内联——再长出第二个 `host/` 依赖就会红。
+ */
+test('SHARED_KERNEL: host/protocol.js added, client-src imports nothing else from host/', () => {
+  assert.ok(SHARED_KERNEL.includes('host/protocol.js'), 'add host/protocol.js to SHARED_KERNEL');
+
+  const imported = new Set();
+  for (const file of clientFiles()) {
+    for (const spec of importsOf(file)) {
+      if (!spec.startsWith('.')) continue;
+      const target = relOf(path.resolve(path.dirname(file), spec));
+      if (target.startsWith('host/')) imported.add(target);
+    }
+  }
+  // host/ 必须恰好等于内核：多一格就是第二个依赖；少一格说明 import 被剥掉、符号从
+  // 别处借来的（导出下游误判），那种情况这里直接点名。
+  // `host/stream-paths.js` 是唯一例外：`host/protocol.js` 原样转出它，且是唯一入口——
+  // 两边共读同一份路径（§2.1），任何 client-src 模块写的都是 `from '../host/protocol.js'`。
+  const KERNEL_ENTRY = new Set(['host/protocol.js']);
+  const missing = SHARED_KERNEL.filter((modulePath) => !imported.has(modulePath) && ![...KERNEL_ENTRY]
+    .some((entry) => imported.has(entry) && importsOf(path.join(ROOT, entry)).some((spec) => relOf(path.resolve(ROOT, path.dirname(entry), spec)) === modulePath)));
+  assert.deepEqual(missing, [], `these kernel modules are in SHARED_KERNEL but nobody imports them: ${missing.join(', ')}`);
+  const extra = [...imported].filter((modulePath) => !SHARED_KERNEL.includes(modulePath));
+  assert.deepEqual(extra, [], 'client-src reaches host/ only through the shared kernel');
+  assert.ok(imported.has('host/protocol.js'), 'the seam must reach the kernel through host/protocol.js');
+});
+
 test('architecture: host/ never imports scripts/', () => {
   const offenders = [];
   for (const file of hostFiles()) {
@@ -166,6 +223,21 @@ test('architecture: host/ never imports scripts/', () => {
  * their own.
  */
 const AMBIENT_REGION = 'client-src/lib/ui-runtime.js';
+
+/**
+ * U23：生成区里「看起来像这个名字、其实不是这个名字」的用法。
+ *
+ * 守卫按裸词判借名，而会话记录本来就有 `transport` 字段（`record.transport === 'ssh'`），
+ * 于是接缝一旦导出一个叫 `transport` 的函数，这些字段就会记到它头上。这里删掉的是
+ * **属性/键用法**（`.transport`、`{ transport: … }`、`'data-dsl-transport'`），留下的
+ * 才是真引用；任何一处真的把接缝函数当变量用，仍然会被判为"没 import"。
+ */
+const NOT_A_REFERENCE = Object.freeze({
+  'lib/transport': new Set(['transport']),
+  'model/serial-log-history-store': new Set(['transport']),
+  'model/serial-log-device-store': new Set(['transport']),
+  'model/serial-log-model': new Set(['transport']),
+});
 
 const KEYWORDS = new Set(('await async break case catch class const continue debugger default delete do else export ' +
   'extends false finally for from function get if import in instanceof let new null of return set static super switch ' +
@@ -191,6 +263,15 @@ function stripComments(source) {
   return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 }
 
+/**
+ * 生成区之间合法的一次"借名"：`host/protocol.js` 把流路径原样转出（§2.1 要求两边共读同一
+ * 份），所以它引用 `stream-paths` 声明的名字却不 import——名字就在 re-export 那一行上。
+ * 键是**生成区 id**，不是文件路径（符号图的键是 id）。
+ */
+const RE_EXPORTS = Object.freeze({
+  'host/protocol': new Set(['SERIAL_LOG_STREAM_PATH', 'SSH_TERMINAL_STREAM_PATH']),
+});
+
 test('architecture: a client-src module imports every symbol it borrows', () => {
   const regions = clientRegions();
   const owner = new Map();
@@ -213,12 +294,21 @@ test('architecture: a client-src module imports every symbol it borrows', () => 
       .flatMap((match) => match[1].split(',').map((part) => part.trim().split(/\s+as\s+/).pop()))
       .filter(Boolean));
     const local = declaredBy.get(region.id);
-    // `x.y` is a property, `{ x: ... }` is a key — neither is a binding.
-    const masked = text.replace(/\.[A-Za-z_$][\w$]*/g, '.').replace(/([A-Za-z_$][\w$]*)\s*:/g, ':');
+    const notAReference = NOT_A_REFERENCE[region.id] ?? new Set();
+    // `x.y` is a property, `{ x: ... }` is a key — neither is a binding. A field that
+    // shares its name with a seam export (`record.transport`) is the reason the bare-word
+    // pass cannot be taken at face value; those uses are dropped before matching.
+    const masked = text
+      .replace(/[A-Za-z0-9_$-]*-[A-Za-z0-9_$-]*/g, ' ')
+      .replace(/\.[A-Za-z_$][\w$]*/g, '.')
+      .replace(/([A-Za-z_$][\w$]*)\s*:/g, ':')
+      .replace(/^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/gm, ' ');
     for (const match of masked.matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) {
       const name = match[1];
       if (KEYWORDS.has(name) || GLOBALS.has(name) || local.has(name) || imported.has(name)) continue;
       if (ambient.has(name)) continue;
+      if (RE_EXPORTS[region.id]?.has(name)) continue;
+      if (notAReference.has(name)) continue;
       const target = owner.get(name);
       if (target === undefined || target === region.id) continue;
       offenders.push(`${region.file} uses "${name}" from ${target} without importing it`);

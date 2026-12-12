@@ -173,7 +173,7 @@ test('slot registrations stay inside slots.inject and keep the main/right-pane/h
   }
 });
 
-test('models expose the multi-session workbench API and refresh ports through /api', async () => {
+test('models expose the multi-session workbench API and refresh ports through the seam', async () => {
   const booted = boot();
   const { model, logModel } = booted;
   for (const method of [
@@ -185,7 +185,8 @@ test('models expose the multi-session workbench API and refresh ports through /a
     assert.equal(typeof logModel[method], 'function', `${method} must exist`);
   }
   await model.refresh();
-  const listCall = booted.calls.find(call => call.endpoint === 'serialLog/ports/list');
+  // U23：端口列表走冻结动作名（§4.4 F `ports.list`），地址与令牌归接缝，模型只说动作与参数。
+  const listCall = booted.calls.find(call => call.endpoint === 'ports.list');
   assert.equal(listCall.channel, '/api');
   assert.equal(JSON.stringify(listCall.payload), '{}');
   assert.equal(typeof listCall.signal.aborted, 'boolean');

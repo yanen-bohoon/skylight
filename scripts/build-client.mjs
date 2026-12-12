@@ -107,6 +107,16 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'host/stream-paths',
     file: 'host/stream-paths.js',
   }),
+  // U23：渲染层到主机的唯一接缝（`client-src/lib/transport.js`），以及它要读的那份冻结
+  // 常量（`host/protocol.js`，SHARED_KERNEL）。常量表必须内联，接缝才不必自己抄一遍。
+  Object.freeze({
+    id: 'host/protocol',
+    file: 'host/protocol.js',
+  }),
+  Object.freeze({
+    id: 'lib/transport',
+    file: 'client-src/lib/transport.js',
+  }),
   Object.freeze({
     id: 'lib/model-constants',
     file: 'client-src/lib/model-constants.js',
@@ -192,8 +202,16 @@ export const CLIENT_REGIONS = Object.freeze([
 const OPEN = id => `    // @client-src:${id}`;
 const CLOSE = '    // @client-src:end';
 
+/** 单行的再导出（多行 `import { … } from` 走上面的 import 分支，不能被它误伤）。 */
+const RE_EXPORT = /^export\s*\{[^}]*\}\s*from\s*['"][^'"]+['"]\s*;?\s*$/;
+
 /**
  * Strip module syntax and indent for inlining into the Client factory scope.
+ *
+ * 再导出（`export { a, b } from './x.js'`）不是 import：它把本文件没声明的名字交出去。生成区
+ * 共用同一个 factory 作用域，所以只要那个声明模块**也被登记成生成区**（`host/protocol.js`
+ * 对 `host/stream-paths.js` 就是这样），这些名字在内联后就已存在，再导出那一行直接删掉即可。
+ * 不在这里做"继承名字"的判断：`inspectClientBundle` 的借名守卫会替我们检查。
  *
  * @param {string} source
  * @returns {string[]}
@@ -211,6 +229,9 @@ export function renderRegion(source) {
       if (!line.trimEnd().endsWith(';')) inImport = true;
       continue;
     }
+    // 再导出：名字由声明模块的生成区提供（见函数注释），这一行只需消失，不能原样内联
+    // ——剥掉 `export ` 后会剩一句语法错误的 `{ a, b } from …`。
+    if (RE_EXPORT.test(line)) continue;
     const stripped = line.startsWith('export ') ? line.slice('export '.length) : line;
     out.push(stripped === '' ? '' : `    ${stripped}`);
   }

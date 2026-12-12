@@ -326,7 +326,8 @@ test('ambiguous device stays non-terminal, never auto-picks and exposes a refres
   ]);
   const booted = await prepare(boot({ router }));
   const { logModel } = booted;
-  const listsBefore = booted.calls.filter(call => call.endpoint === 'serialLog/ports/list').length;
+  // U23：端口列表走冻结动作名（§4.4 F `ports.list`），不再用旧的端点字符串。
+  const listsBefore = booted.calls.filter(call => call.endpoint === 'ports.list').length;
 
   let snapshot = logModel.getSnapshot();
   let session = sessionById(snapshot, 's-intermittent');
@@ -346,7 +347,7 @@ test('ambiguous device stays non-terminal, never auto-picks and exposes a refres
   refresh.props.onClick();
   await sleeps(10);
   assert.ok(
-    booted.calls.filter(call => call.endpoint === 'serialLog/ports/list').length > listsBefore,
+    booted.calls.filter(call => call.endpoint === 'ports.list').length > listsBefore,
     'ambiguous offers a manual refresh instead of guessing',
   );
   session = sessionById(logModel.getSnapshot(), 's-intermittent');

@@ -1,6 +1,10 @@
 import { EMPTY_SNAPSHOT } from '../lib/snapshots.js';
 import { normalizePorts, normalizeError, errorFromResult, errorFromThrow } from '../lib/errors.js';
 
+/**
+ * 列表自己不认识传输：调用方递进来的是接缝上的 `rpc`，动作名由装配处从冻结契约取
+ * （§4.4 F `ports.list`）——这里不再抄一份字符串，G4 只允许动作名住在 `host/protocol.js`。
+ */
 export class PortListModel {
       #request = null;
       #controller = null;

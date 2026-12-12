@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -103,4 +103,97 @@ test('client-src: no module reads a symbol it neither declares nor imports', asy
   assert.equal(typeof helpers.normalizeSource, 'function');
   assert.equal(typeof values.splitFilterTerms, 'function');
   assert.ok(Array.isArray(helpers.normalizeLines([{ text: 'ok' }])));
+});
+
+/**
+ * U23：模型层与宿主之间只有一条路——`lib/transport.js`。它以前是三条（面板注入的
+ * `openWebSocket`、`ctx.connection.rpc.call('/api', …)`、以及一条取 RPC 的间接引用），
+ * 于是"模型不认识 URL/令牌/宿主"只能靠人记。这里把三条都变成可判定的：
+ *  ① 模型文件不许自己碰 fetch / WebSocket / /api；
+ *  ② 模型只许经接缝的注入面拿传输，不许自己构造一个；
+ *  ③ 手写半把传输交给模型时，交的必须是接缝本身（注入键面就是那份注入面）。
+ */
+const MODEL_ROOT = path.join(sourceRoot, 'model');
+
+function modelFiles() {
+  return readdirSync(MODEL_ROOT).filter(file => file.endsWith('.js')).sort()
+    .map(file => path.join(MODEL_ROOT, file));
+}
+
+function codeOf(file) {
+  return readFileSync(file, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+}
+
+/**
+ * 模块级接缝的单例（`transport()`），没有实现时它是「什么也不能连」的那一份——正是这里
+ * 要的：接口面存在、但模型没有别的路可走。
+ */
+async function seamTransport() {
+  const module = await import(new URL('../client-src/lib/transport.js', import.meta.url));
+  return module.transport();
+}
+
+test('transport: model files only reach the host through lib/transport.js', async () => {
+  const offenders = [];
+  for (const file of modelFiles()) {
+    const relative = path.basename(file);
+    const source = codeOf(file);
+    // ① 一条都不许有：模型自己连宿主的痕迹。
+    for (const [pattern, why] of [
+      [/\bfetch\s*\(/, 'a direct fetch'],
+      [/\bnew\s+WebSocket\b/, 'a directly constructed WebSocket'],
+      [/\bopenWebSocket\b/, 'a host WebSocket handed in outside the seam'],
+      [/connection\s*\.\s*rpc\b/, "a reach into ctx.connection.rpc"],
+      [/'\/api'/, "the Host's RPC channel name"],
+      [/\bWebSocket\s*\(/, 'a WebSocket call'],
+    ]) {
+      if (pattern.test(source)) offenders.push(`${relative}: ${why}`);
+    }
+    // ② 注入面只能从接缝取（把它自己又实现一遍就是第二条路径）。
+    if (/^[ \t]*export[ \t]+(?:async[ \t]+)?function[ \t]+\w*(?:rpc|events|stream)\w*/m.test(source)) {
+      offenders.push(`${relative}: declares its own transport entry point`);
+    }
+  }
+  assert.deepEqual([...new Set(offenders)], [], 'model files reach the host only through client-src/lib/transport.js');
+
+  // 接缝的三能力都在，且模型注入面的键就是这三个名——同一个词两端都认。
+  const seam = await seamTransport();
+  assert.deepEqual(Object.keys(seam).filter(key => ['rpc', 'events', 'stream'].includes(key)).sort(),
+    ['events', 'rpc', 'stream']);
+  for (const name of ['rpc', 'events', 'stream']) {
+    assert.equal(typeof seam[name], 'function', `transport() must expose ${name}()`);
+  }
+  const model = await import(new URL('../client-src/model/serial-log-model.js', import.meta.url));
+  assert.deepEqual([...model.SERIAL_LOG_TRANSPORT_KEYS].sort(), ['events', 'rpc', 'stream'],
+    'the model asks for exactly the seam keys it has to declare');
+});
+
+test('transport: the hand-written half hands the model the seam, not a carrier', () => {
+  // client.js 是构建产物：这里查的是它的手写半（生成区之外），也就是装配处。
+  const raw = readFileSync(path.join(sourceRoot, '..', 'client.js'), 'utf8').replace(/\r\n/g, '\n');
+  const bundle = raw
+    .split('\n')
+    .filter(line => !/^ {4}\/\/ @client-src:/.test(line))
+    .join('\n');
+  // 冻结常量先内联，接缝才读得到它（反过来是 TDZ：`Cannot access before initialization`）。
+  const contractAt = raw.indexOf('    // @client-src:host/protocol\n');
+  const seamAt = raw.indexOf('    // @client-src:lib/transport\n');
+  assert.ok(contractAt >= 0 && seamAt > contractAt, 'host/protocol must be inlined before lib/transport');
+  assert.ok(bundle.includes('new SerialLogModel({'), 'the assembly point must still construct the model by name');
+  const assembly = bundle.slice(bundle.indexOf('new SerialLogModel({'));
+  const seamOption = assembly.slice(0, assembly.indexOf('});'));
+  assert.match(seamOption, /^[ \t]*transport[ \t]*:[ \t]*transportSeam[ \t]*,[ \t]*$/m,
+    'the assembly must pass the seam as `transport`');
+  assert.ok(
+    /const transportSeam = ctx\.connection\.transport \?\? transport\(\);/.test(bundle),
+    'the seam comes from the host bridge on connection.transport, falling back to lib/transport.js',
+  );
+  for (const banned of ['openWebSocket', "rpc.call('/api'", 'rpc.call("/api"']) {
+    assert.ok(!bundle.includes(banned), `client.js still carries ${banned}`);
+  }
+  // 传输只有一个来源：手写半不许再自己调 RPC，也不许去开第二条连接。
+  assert.ok(!/ctx\s*\.\s*connection\s*\.\s*rpc\b/.test(bundle), 'the hand-written half must not call connection.rpc directly');
+  assert.ok(!/ctx\s*\.\s*connection\s*\.\s*openWebSocket\b/.test(bundle), 'no second socket path may remain');
 });

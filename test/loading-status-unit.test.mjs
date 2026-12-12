@@ -136,6 +136,17 @@ test('HistoryBrowserModel: status is idle without a selected archive and error a
 
 // ─── serial-log-model 的会话记录面板：也只有状态 ─────────────────────────────────
 
+/**
+ * 传输接缝（U23）：模型只认 `rpc / events / stream` 三个能力，测试也照这三条供给。
+ * 不需要真连主机时 `stream()` 交回一条不动任何事件的假连接。
+ */
+function createSeam(socket = { addEventListener() {}, close() {} }) {
+  return {
+    rpc: async () => ({ ok: false, error: { code: 'transport/not-connected', message: 'test seam' } }),
+    events: () => ({ socket, close() {} }),
+    stream: () => ({ socket, close() {} }),
+  };
+}
 function createModel(overrides = {}) {
   const portModel = {
     getSnapshot: () => ({
@@ -152,7 +163,7 @@ function createModel(overrides = {}) {
     portModel,
     openSession: async () => ({ ok: true }),
     closeSession: async () => ({ ok: true }),
-    openWebSocket: () => ({ addEventListener() {}, close() {} }),
+    transport: createSeam(),
     settingsStore: new SerialLogSettingsStore(createStorage()),
     historyStore: new SerialLogHistoryStore(createStorage()),
     projectKey: 'io-workbench-default',
