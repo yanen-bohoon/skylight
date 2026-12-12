@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ACTION_NAMES } from './protocol.js';
-import { DEFAULT_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
+import { UNCATEGORIZED_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
 import { originForChannel } from './session-origin.js';
 
 /**
@@ -175,7 +175,7 @@ function normalizeEntry(input) {
   if (!OUTCOMES.includes(input.outcome)) throw invalid(`outcome must be one of ${OUTCOMES.join(', ')}`);
   let project;
   try {
-    project = resolveProjectKey(input.project, DEFAULT_PROJECT_KEY);
+    project = resolveProjectKey(input.project, UNCATEGORIZED_PROJECT_KEY);
   } catch (error) {
     throw invalid(error instanceof Error ? error.message : 'project is invalid');
   }
