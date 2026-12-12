@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogModel } from '../client-src/model/serial-log-model.js';
 import { SerialLogSettingsStore } from '../client-src/model/serial-log-settings-store.js';
@@ -354,7 +354,7 @@ test('SerialLogModel: a deleted device does not come back on the next load', asy
   second.dispose();
 });
 
-// 鈹€鈹€鈹€鈹€ Receive-line throttle 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+// ──── Receive-line throttle ───────────────────────────────────────────────────────
 
 // A stand-in for the per-session stream socket: the model opens streams through
 // `openWebSocket`, and these cases drive frames through it.

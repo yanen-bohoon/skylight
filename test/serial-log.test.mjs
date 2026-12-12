@@ -347,6 +347,9 @@ test('an external session attaches once, reports external state and closes clean
       kind: 'bridge',
       stableId: 'COM7',
       state: 'connected',
+      // 条目自带归属项目：主机的默认项目键是 io-workbench-default，
+      // 没有键的条目按 UNCATEGORIZED_PROJECT_KEY 解析，被本项目的面板判为不可见。
+      projectKey: 'io-workbench-default',
     },
   });
   assert.equal(attached, true);
@@ -357,7 +360,10 @@ test('an external session attaches once, reports external state and closes clean
   assert.ok(booted.sockets[0].path.includes('sessionId=external-1'));
 
   assert.equal(logModel.attachSession({
-    session: { id: 'external-1', path: 'COM7', baudRate: 9600, kind: 'bridge', state: 'connected' },
+    session: {
+      id: 'external-1', path: 'COM7', baudRate: 9600, kind: 'bridge', state: 'connected',
+      projectKey: 'io-workbench-default',
+    },
   }), true);
   assert.equal(booted.sockets.length, 1, 're-attaching the same id must not duplicate the stream');
 
@@ -502,7 +508,10 @@ test('keyboard shortcuts connect, disconnect, focus search, pause, clear and dis
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(logModel.getSnapshot().sessions.length, 0);
 
-  logModel.attachSession({ session: { id: 's1', path: 'COM18', baudRate: 115200, kind: 'native', state: 'connected' } });
+  logModel.attachSession({ session: {
+    id: 's1', path: 'COM18', baudRate: 115200, kind: 'native', state: 'connected',
+    projectKey: 'io-workbench-default',
+  } });
   emitData(booted, 's1', [{ text: 'I (1) app: shortcut', hostTime: Date.now() }]);
   tree = panel(booted);
   section = singleton(byClass(tree, 'dsl-panel'), () => true, 'panel');

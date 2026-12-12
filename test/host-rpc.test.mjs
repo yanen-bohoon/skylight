@@ -12,7 +12,7 @@ import {
   createSerialLogFetchHandler,
   createSerialLogRpcHandler,
 } from '../host/rpc.js';
-import { resolveScope } from '../host/project-scope.js';
+import { UNCATEGORIZED_PROJECT_KEY, resolveScope } from '../host/project-scope.js';
 
 const PORTS = [
   {
@@ -408,14 +408,14 @@ test('session/list returns every open session and reports an empty list without 
 
   assert.deepEqual(await handler('session/list', {}, undefined, {}), {
     ok: true,
-    value: { projectKey: 'io-workbench-default', sessions },
+    value: { projectKey: UNCATEGORIZED_PROJECT_KEY, sessions },
   });
   assert.equal(calls, 1);
 
   const noService = createSerialLogRpcHandler({ catalog: { list: async () => PORTS } });
   assert.deepEqual(await noService('session/list', {}, undefined, {}), {
     ok: true,
-    value: { projectKey: 'io-workbench-default', sessions: [] },
+    value: { projectKey: UNCATEGORIZED_PROJECT_KEY, sessions: [] },
   });
 });
 
@@ -726,14 +726,14 @@ test('session/current returns the active session info or null', async () => {
   assert.deepEqual(present, {
     ok: true,
     value: {
-      projectKey: 'io-workbench-default',
+      projectKey: UNCATEGORIZED_PROJECT_KEY,
       session: { id: 'session-1', path: 'COM3', baudRate: 115200 },
     },
   });
 
   active = null;
   const empty = await handler('session/current', {}, undefined, {});
-  assert.deepEqual(empty, { ok: true, value: { projectKey: 'io-workbench-default', session: null } });
+  assert.deepEqual(empty, { ok: true, value: { projectKey: UNCATEGORIZED_PROJECT_KEY, session: null } });
 });
 
 test('ssh/terminal/open validates and forwards normalized SSH options and returns the session', async () => {

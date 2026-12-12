@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSerialLogFetchHandler, createSerialLogRpcHandler } from '../host/rpc.js';
+import { UNCATEGORIZED_PROJECT_KEY } from '../host/project-scope.js';
 
 function pendingSessionInfo(options) {
   return {
@@ -198,7 +199,7 @@ test('session/list passes intermittent presence fields through unchanged', async
   });
 
   const result = await handler('session/list', {}, undefined, {});
-  assert.deepEqual(result, { ok: true, value: { projectKey: 'io-workbench-default', sessions } });
+  assert.deepEqual(result, { ok: true, value: { projectKey: UNCATEGORIZED_PROJECT_KEY, sessions } });
 });
 
 test('session/open Fetch route accepts intermittent options end to end', async () => {
