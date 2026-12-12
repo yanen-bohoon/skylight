@@ -31,6 +31,8 @@ export const SERVICE_ERROR_PREFIXES = Object.freeze([
   'terminal/',
   'flash/',
   'tool/',
+  'host/',
+  'logs/',
 ]);
 
 /**
@@ -42,12 +44,17 @@ export const SERVICE_ERROR_PREFIXES = Object.freeze([
  * code.startsWith('session/')` in four RPC routes, `startsWith('device/')` in
  * the flash tool), so "which families does one SSH terminal operation accept"
  * had several answers. Entries now pick a family; the boundary lives here.
+ *
+ * `terminal`/`flash`/`tool` have no key on purpose: those families pass through
+ * whole (`SERVICE_ERROR_PREFIXES`) and need no narrowing.
  */
 export const ERROR_CODE_FAMILIES = Object.freeze({
   session: Object.freeze(['session/']),
   ssh: Object.freeze(['ssh/']),
   device: Object.freeze(['device/']),
   port: Object.freeze(['port/']),
+  host: Object.freeze(['host/']),
+  logs: Object.freeze(['logs/']),
 });
 
 /**

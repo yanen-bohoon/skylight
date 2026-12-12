@@ -65,15 +65,13 @@ test('serviceErrorCode: prefixes can be narrowed for a smaller vocabulary', () =
 });
 
 test('ERROR_CODE_FAMILIES: 族是前缀集合，SSH 终端认 ssh 与 session 两族', () => {
-  assert.deepEqual(Object.keys(ERROR_CODE_FAMILIES).sort(), ['device', 'port', 'session', 'ssh']);
-  for (const [family, prefixes] of Object.entries(ERROR_CODE_FAMILIES)) {
-    assert.ok(Array.isArray(prefixes) && prefixes.length > 0, family);
-    for (const prefix of prefixes) assert.match(prefix, /^\w+\/$/, `${family}: ${prefix}`);
+  // main 的四键不动；U2 只追加 host、logs 两键（terminal/flash/tool 整族透传，不建键）。
+  for (const family of ['device', 'port', 'session', 'ssh']) {
+    assert.ok(Array.isArray(ERROR_CODE_FAMILIES[family]) && ERROR_CODE_FAMILIES[family].length > 0, family);
+    for (const prefix of ERROR_CODE_FAMILIES[family]) assert.match(prefix, /^\w+\/$/, `${family}: ${prefix}`);
   }
   // 一次 SSH 终端操作可能来自会话层，也可能来自传输层：两族都要，别的不要。
   assert.deepEqual([...SSH_TERMINAL_CODE_FAMILIES].sort(), ['session/', 'ssh/']);
-  // 码本身、白名单本身都没动：这里只多了一张「谁给的码」的表。
-  assert.deepEqual([...SERVICE_ERROR_PREFIXES], ['session/', 'port/', 'device/', 'ssh/', 'terminal/', 'flash/', 'tool/']);
 });
 
 test('SSH_TERMINAL_CODE_FAMILIES: 保留/丢弃的判断与 RPC 里那四段内联判断逐条一致', () => {
@@ -100,6 +98,54 @@ test('SSH_TERMINAL_CODE_FAMILIES: ssh 终端路由把会话层与传输层的码
     assert.equal(result.ok, false, code);
     assert.equal(result.error.code, code);
   }
+});
+
+test('SERVICE_ERROR_PREFIXES: the original seven keep their order, host/ and logs/ are appended', () => {
+  assert.deepEqual(SERVICE_ERROR_PREFIXES, [
+    'session/',
+    'port/',
+    'device/',
+    'ssh/',
+    'terminal/',
+    'flash/',
+    'tool/',
+    'host/',
+    'logs/',
+  ]);
+  assert.equal(SERVICE_ERROR_PREFIXES.length, 9);
+});
+
+test('ERROR_CODE_FAMILIES: the original four are untouched, host and logs are added', () => {
+  assert.deepEqual(ERROR_CODE_FAMILIES.session, ['session/']);
+  assert.deepEqual(ERROR_CODE_FAMILIES.ssh, ['ssh/']);
+  assert.deepEqual(ERROR_CODE_FAMILIES.device, ['device/']);
+  assert.deepEqual(ERROR_CODE_FAMILIES.port, ['port/']);
+  assert.deepEqual(ERROR_CODE_FAMILIES.host, ['host/']);
+  assert.deepEqual(ERROR_CODE_FAMILIES.logs, ['logs/']);
+  assert.deepEqual(Object.keys(ERROR_CODE_FAMILIES).sort(), ['device', 'host', 'logs', 'port', 'session', 'ssh']);
+  // 整族透传的三个族不建键：它们靠 SERVICE_ERROR_PREFIXES 直接放行。
+  for (const family of ['terminal', 'flash', 'tool']) {
+    assert.equal(family in ERROR_CODE_FAMILIES, false, family);
+  }
+});
+
+test('serviceErrorCode: host/ and logs/ are host-owned codes, not fallbacks', () => {
+  // host/ 全是新码；logs/* 过去被降级成 session/prune-failed 之类的兜底。
+  assert.equal(serviceErrorCode({ code: 'host/shutting-down' }, 'fallback'), 'host/shutting-down');
+  assert.equal(serviceErrorCode({ code: 'host/unauthorized' }, 'fallback'), 'host/unauthorized');
+  for (const code of [
+    'logs/drain-timeout',
+    'logs/delete-failed',
+    'logs/read',
+    'logs/sessions',
+    'logs/target-missing',
+    'logs/unsafe-path',
+  ]) {
+    assert.equal(serviceErrorCode({ code }, 'fallback'), code, code);
+  }
+  // 收窄到族键后，跨族仍降级。
+  assert.equal(serviceErrorCode({ code: 'logs/read' }, 'fallback', ERROR_CODE_FAMILIES.host), 'fallback');
+  assert.equal(serviceErrorCode({ code: 'host/unauthorized' }, 'fallback', ERROR_CODE_FAMILIES.logs), 'fallback');
 });
 
 test('session projections answer null instead of throwing on a foreign object', () => {

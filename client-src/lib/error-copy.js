@@ -42,6 +42,14 @@ export const CONNECTION_ERROR_INFO = Object.freeze({
   'ssh/host-key-verification-failed': { title: 'sshHostKeyFailedTitle', body: 'sshHostKeyFailedBody', action: 'retry' },
   'ssh/profile-not-found': { title: 'sshOpenFailedTitle', body: 'sshOpenFailedBody', action: 'retry' },
   'ssh/bootstrap-cancelled': { title: 'sshOpenFailedTitle', body: 'sshOpenFailedBody', action: 'retry' },
+  // 落盘与清理：这些码过去被降级成 session/* 兜底，现在原样透出，必须自带文案。
+  'logs/drain-timeout': { title: 'errorLogDrainTimeoutTitle', body: 'errorLogDrainTimeoutBody', action: 'retry' },
+  'logs/delete-failed': { title: 'errorLogDeleteFailedTitle', body: 'errorLogDeleteFailedBody', action: 'refresh' },
+  'logs/read': { title: 'errorLogReadFailedTitle', body: 'errorLogReadFailedBody', action: 'retry' },
+  'logs/sessions': { title: 'errorLogSessionsFailedTitle', body: 'errorLogSessionsFailedBody', action: 'refresh' },
+  // 主机进程与准入。其余 host/* 码走通用 code · message 展示，不在这里单列。
+  'host/shutting-down': { title: 'errorHostShuttingDownTitle', body: 'errorHostShuttingDownBody', action: 'retry' },
+  'host/unauthorized': { title: 'errorHostUnauthorizedTitle', body: 'errorHostUnauthorizedBody', action: 'retry' },
 });
 
 export const DEFAULT_CONNECTION_ERROR = Object.freeze({
