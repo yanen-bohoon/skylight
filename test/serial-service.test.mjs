@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
 import { SessionRegistry } from '../host/session-registry.js';
-import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
+import { GLOBAL_SCOPE as GLOBAL, UNCATEGORIZED_PROJECT_KEY } from '../host/project-scope.js';
 import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 
 /** openedAt 是主机时钟，不稳定；其余字段逐字比。 */
@@ -175,7 +175,7 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
       id: 'serial-log-1',
       sessionType: 'serial',
       name: 'COM7 #1',
-      project: 'io-workbench-default',
+      project: UNCATEGORIZED_PROJECT_KEY,
       agent: null,
       openedBy: 'human',
       state: 'open',
@@ -197,7 +197,7 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
       id: 'serial-log-2',
       sessionType: 'serial',
       name: 'COM3 #1',
-      project: 'io-workbench-default',
+      project: UNCATEGORIZED_PROJECT_KEY,
       agent: null,
       openedBy: 'human',
       state: 'open',
@@ -282,7 +282,7 @@ test('SerialLogService: listSessions reports framing and signal values from the 
     id: 'serial-log-1',
     sessionType: 'serial',
     name: 'COM9 #1',
-    project: 'io-workbench-default',
+    project: UNCATEGORIZED_PROJECT_KEY,
     agent: null,
     openedBy: 'human',
     state: 'open',
@@ -770,7 +770,7 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     id: 'ssh-1',
     sessionType: 'ssh',
     name: 'alice@example.com:22 #1',
-    project: 'io-workbench-default',
+    project: UNCATEGORIZED_PROJECT_KEY,
     agent: null,
     openedBy: 'human',
     state: 'open',
@@ -789,7 +789,7 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     id: 'ssh-2',
     sessionType: 'ssh',
     name: 'bob@10.0.0.2:2222 #1',
-    project: 'io-workbench-default',
+    project: UNCATEGORIZED_PROJECT_KEY,
     agent: null,
     openedBy: 'human',
     state: 'open',
