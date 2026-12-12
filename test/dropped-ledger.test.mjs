@@ -257,26 +257,43 @@ test('丢行口径·帧：dropped 帧与快照、stats 都带 archivedLines，dr
 });
 
 test('暂停溢出：真实会话停摆到安全窗口上限，丢的字节只进真丢，归档不涨', async () => {
-  // 5 Mbaud：安全窗口 ≈139 ms，暂停窗口里估算出来的行数都会当场记账。
+  // 5 Mbaud：安全窗口 ≈139 ms，吸收容量 69632 B（500 B/ms × 139 ms ≈ 69500 B）。
+  //
+  // 为什么不再拿「暂停恰好顶到窗口的那一刻」当断言对象：到点会先放行 100 ms 再按回
+  // 来，第一段到点时到达量 69500 B 反而比 69632 B 容量少 132 B——生产公式在这条边界
+  // 上算 0 是**对的**（刚好到窗口 ＝ 还没溢出），能不能算出正数全看 setTimeout 实际
+  // 晚了 0.1 ms 还是 0.9 ms。拿它当被测行为，测的其实是调度抖动（实测 100 次里有
+  // 23 次算出 0）。现在等第二段：这一段区间 ≈250 ms、起点余量 0，到达量 ≈123500 B
+  // 远过 69632 B 容量，溢出是确定发生的，与调度抖动无关。
   const persister = memoryPersister({ accept: true });
   const { session, transport } = await sessionWith({
     id: 'ledger-paused-overflow',
     persister,
     baudRate: 5000000,
   });
-  const frames = [];
-  session.subscribe(frame => frames.push(frame));
+  const overflowFrames = [];
+  session.subscribe(frame => {
+    if (frame.cause === 'read-paused-overflow') overflowFrames.push(frame);
+  });
 
   assert.equal(session.holdReading('slow-consumer'), true, '消费者停摆 → 真的按住了读取');
   assert.equal(transport.paused, true);
-  await waitFor(() => frames.some(frame => frame.cause === 'read-paused-overflow'), 4000);
 
-  const warning = frames.find(frame => frame.cause === 'read-paused-overflow');
+  // 起点余量 0 ⇒ 这一段是从「放行那一刻驱动还满着」起算的，跨过了整个安全窗口。
+  await waitFor(() => overflowFrames.some(frame => frame.freeCapacityBytes === 0), 4000);
+  const warning = overflowFrames.find(frame => frame.freeCapacityBytes === 0);
+
+  assert.equal(warning.intervalMs > warning.safePauseMs, true, '这一段跨过整个安全窗口：溢出是确定的，不是边界抖动');
+  assert.equal(warning.estimatedBytes, Math.max(0, warning.arrivedBytes - warning.readBytes - warning.freeCapacityBytes), '丢字节 = 到达 − 读走 − 起点余量');
+  assert.equal(warning.estimatedBytes > 0, true, '这一段到达量远过容量，必须算出正数');
+  assert.equal(warning.count > 0, true, '算出来的字节要折成行数进真丢');
+
   const health = session.getStats();
+  const accounted = overflowFrames.reduce((sum, frame) => sum + frame.count, 0);
   assert.equal(health.archivedLines, 0, '驱动侧丢的字节没有归档副本，不许算成可补回');
-  assert.equal(health.droppedLines, warning.total, '同一个数：告警帧与会话总账');
-  assert.equal(health.droppedLines > 0, true, '按码率估算出来的行数必须进真丢');
   assert.equal(warning.archivedLines, 0);
+  assert.equal(health.droppedLines, accounted, '同一个数：条条告警帧之和 ＝ 会话总账，不重不漏');
+  assert.equal(health.droppedLines > 0, true, '按码率估算出来的行数必须进真丢');
 
   session.releaseReading('slow-consumer');
   await session.close();
