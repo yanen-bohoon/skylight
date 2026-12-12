@@ -2,20 +2,15 @@ import { randomBytes } from 'node:crypto';
 import { DEFAULT_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
 import { SshStorageError } from './ssh-storage.js';
 import { SshBootstrapService } from './ssh-bootstrap-service.js';
-import { resolveSessionOrigin } from './session-origin.js';
 
 /**
- * Profile-level SSH connection service.
+ * Profile-level SSH lifecycle service: profiles, managed keys, host-key changes
+ * and the audit log.
  *
- * It is the single Host-side seam that turns a project-scoped profile id into
- * either a human PTY or an AI terminal session:
- *  - managed profiles decrypt the private key only inside `withPrivateKey` and
- *    pass the OpenSSH PEM directly to `Ssh2PtyTransport`;
- *  - external profiles keep using the user's `identityFile`;
- *  - both paths share one `HostKeyVerifier` (`dev-auto`), so human and AI
- *    connections cannot diverge into two host-key policies;
- *  - an authentication failure marks the profile `key-missing` and offers the
- *    password reinstallation path instead of retrying forever.
+ * It no longer opens sessions. Turning one request into one terminal — profile,
+ * first install, reinstall or direct — lives in `host/ssh-connect.js`, which
+ * alone talks to the session service. That seam is why this module no longer
+ * holds a session service: nothing here can route back into an open.
  *
  * Nothing returned by this module contains a private key, password, or
  * encrypted key blob.
@@ -42,10 +37,6 @@ function errorMessage(error) {
 
 function invalid(message, details = {}) {
   return new SshProfileServiceError('ssh/profile-invalid', message, details);
-}
-
-function notFound(profileId) {
-  return new SshProfileServiceError('ssh/profile-not-found', `SSH profile ${profileId} does not exist`, { profileId });
 }
 
 function assertService(value, methods, name) {
@@ -189,25 +180,20 @@ export class SshProfileService {
   #profileStore;
   #keyStore;
   #hostKeyVerifier;
-  #sessionService;
   #bootstrap;
   #audit;
   #now;
   #defaultProjectKey;
-  #sessionId;
-  #openingProfiles = new Set();
 
   /**
    * @param {{
    *   profileStore: object,
    *   keyStore: object,
    *   hostKeyVerifier: object,
-   *   sessionService: object,
    *   bootstrapService?: object,
    *   commandRunner?: object | null,
    *   audit?: object | null,
    *   projectKey?: string | null,
-   *   sessionId?: string | null,
    *   now?: () => number,
    * }} options
    */
@@ -215,18 +201,15 @@ export class SshProfileService {
     profileStore,
     keyStore,
     hostKeyVerifier,
-    sessionService,
     bootstrapService = null,
     commandRunner = null,
     audit = null,
     projectKey = null,
-    sessionId = null,
     now = Date.now,
   } = {}) {
     assertService(profileStore, ['list', 'get', 'create', 'update', 'delete', 'touchConnected'], 'SshProfileService profileStore');
     assertService(keyStore, ['getPublicKey', 'withPrivateKey', 'delete', 'markUsed', 'retire'], 'SshProfileService keyStore');
     assertService(hostKeyVerifier, ['verify', 'listChanges'], 'SshProfileService hostKeyVerifier');
-    assertService(sessionService, ['openSshTerminal'], 'SshProfileService sessionService');
     if (bootstrapService !== null) {
       assertService(bootstrapService, ['bootstrap', 'repair', 'rotate'], 'SshProfileService bootstrapService');
     } else {
@@ -244,12 +227,10 @@ export class SshProfileService {
     this.#profileStore = profileStore;
     this.#keyStore = keyStore;
     this.#hostKeyVerifier = hostKeyVerifier;
-    this.#sessionService = sessionService;
     this.#bootstrap = bootstrapService;
     this.#audit = audit;
     this.#now = now;
     this.#defaultProjectKey = typeof projectKey === 'string' && projectKey.trim() !== '' ? projectKey.trim() : null;
-    this.#sessionId = typeof sessionId === 'string' && sessionId.trim() !== '' ? sessionId.trim() : null;
   }
 
   get defaultProjectKey() {
@@ -332,8 +313,9 @@ export class SshProfileService {
   }
 
   /**
-   * Create a profile from RPC/UI fields. Managed profiles normally come from
-   * `bootstrapAndOpen`; direct creation is reserved for imported keys and tests.
+   * Create a profile from RPC/UI fields. Managed profiles normally come from the
+   * first-install path in `host/ssh-connect.js`; direct creation is reserved for
+   * imported keys and tests.
    *
    * @param {{ projectKey?: string, profile?: object }} options
    * @returns {Promise<object>} annotated profile
@@ -428,230 +410,67 @@ export class SshProfileService {
     return this.#audit.list({ projectKey: scope, ...(profileId ? { profileId } : {}), limit });
   }
 
-  #hostVerifierFor({ scope, profile, sessionId }) {
-    let fingerprint = null;
-    let event = null;
-    let error = null;
-    const verify = async (nextFingerprint) => {
-      try {
-        const outcome = await this.#hostKeyVerifier.verify({
-          host: profile.host,
-          port: profile.port,
-          fingerprint: nextFingerprint,
-          policy: profile.hostKeyPolicy === 'strict' ? 'strict' : 'dev-auto',
-          profileId: profile.id,
-          projectKey: scope,
-          sessionId: sessionId ?? this.#sessionId,
-        });
-        fingerprint = nextFingerprint;
-        if (outcome.changed === true) event = outcome.event ?? null;
-        return true;
-      } catch (hostError) {
-        error = hostError;
-        return false;
-      }
-    };
-    return {
-      verify,
-      get fingerprint() {
-        return fingerprint;
-      },
-      get event() {
-        return event;
-      },
-      get error() {
-        return error;
-      },
-    };
-  }
-
   /**
-   * Open one real PTY session for a profile. Used by both the human panel and
-   * the AI `ssh_terminal profileId` path.
+   * 连接成功后的档案记账：keyState、host key 指纹、最近连接时间、密钥用量，
+   * 以及 host key 自动更新的审计事件。全部尽力而为——元数据写失败不能拆掉一条
+   * 已经建立的会话。
    *
-   * @param {{
-   *   projectKey?: string,
-   *   profileId: string,
-   *   origin?: 'human' | 'ai',
-   *   dshSessionId?: string,
-   *   cols?: number,
-   *   rows?: number,
-   *   term?: string,
-   *   connectTimeoutMs?: number,
-   * }} options
-   * @returns {Promise<object>} SshTerminalSession
+   * @param {{ projectKey?: string, profileId: string, hostKeyFingerprint?: string | null, hostKeyEvent?: object | null, keyId?: string | null }} options
    */
-  async openTerminal(options = {}) {
-    const profileId = normalizeProfileId(options?.profileId);
-    if (this.#openingProfiles.has(profileId)) {
-      throw new SshProfileServiceError(
-        'ssh/profile-recursion',
-        `SSH profile ${profileId} open request re-entered itself`,
-        { profileId },
-      );
-    }
-    this.#openingProfiles.add(profileId);
+  async noteConnected({ projectKey, profileId, hostKeyFingerprint = null, hostKeyEvent = null, keyId = null } = {}) {
+    const scope = this.#scope(projectKey);
+    const id = normalizeProfileId(profileId);
     try {
-      return await this.#openTerminal(options);
-    } finally {
-      this.#openingProfiles.delete(profileId);
-    }
-  }
-
-  async #openTerminal(options = {}) {
-    const scope = this.#scope(options.projectKey);
-    const profileId = normalizeProfileId(options.profileId);
-    const profile = await this.#profileStore.get(scope, profileId);
-    if (profile === null) throw notFound(profileId);
-    if (profile.authMode === 'external' && (typeof profile.identityFile !== 'string' || profile.identityFile.length === 0)) {
-      throw invalid('external-key profile has no identityFile', { profileId });
-    }
-
-    const verifier = this.#hostVerifierFor({
-      scope,
-      profile,
-      sessionId: options.dshSessionId ?? null,
-    });
-    const sessionOptions = {
-      host: profile.host,
-      user: profile.user,
-      port: profile.port,
-      hostVerifier: verifier.verify,
-      ...(Number.isInteger(options.cols) ? { cols: options.cols } : {}),
-      ...(Number.isInteger(options.rows) ? { rows: options.rows } : {}),
-      ...(typeof options.term === 'string' ? { term: options.term } : {}),
-      ...(typeof options.name === 'string' && options.name.trim() !== '' ? { name: options.name.trim() } : {}),
-      ...(Number.isInteger(options.connectTimeoutMs) ? { connectTimeoutMs: options.connectTimeoutMs } : {}),
-      profileId: profile.id,
-      // This call is already inside the profile service; the session service
-      // must create the PTY directly instead of routing back into this method.
-      profileResolved: true,
-      origin: resolveSessionOrigin(options),
-      ...(typeof options.dshSessionId === 'string' ? { dshSessionId: options.dshSessionId } : {}),
-    };
-
-    let session = null;
-    try {
-      if (profile.authMode === 'managed') {
-        if (typeof profile.keyId !== 'string' || profile.keyId.length === 0) {
-          await this.#markKeyMissing(scope, profile);
-          throw new SshProfileServiceError('ssh/key-missing', 'Managed key is missing; reinstall it with a one-time password', {
-            profileId: profile.id,
-          });
-        }
-        await this.#keyStore.withPrivateKey(profile.keyId, async (privateKeyPem) => {
-          session = await this.#sessionService.openSshTerminal({
-            ...sessionOptions,
-            privateKey: Buffer.from(privateKeyPem),
-          });
-        });
-      } else {
-        session = await this.#sessionService.openSshTerminal({
-          ...sessionOptions,
-          identityFile: profile.identityFile,
-        });
-      }
-    } catch (error) {
-      if (verifier.error !== null) throw verifier.error;
-      if (error?.code === 'ssh/key-not-authorized' || error?.code === 'ssh/key-missing') {
-        await this.#markKeyMissing(scope, profile);
-        this.#record('ssh/key-not-authorized', {
-          projectKey: scope,
-          profileId: profile.id,
-          host: profile.host,
-          port: profile.port,
-          code: error.code,
-          result: 'failed',
-        });
-      }
-      throw error;
-    }
-
-    const patch = {
-      keyState: 'ready',
-      ...(verifier.fingerprint !== null ? { hostKeyFingerprint: verifier.fingerprint } : {}),
-    };
-    try {
-      await this.#profileStore.update(scope, profile.id, patch);
-      await this.#profileStore.touchConnected(scope, profile.id, this.#now());
+      await this.#profileStore.update(scope, id, {
+        keyState: 'ready',
+        ...(typeof hostKeyFingerprint === 'string' && hostKeyFingerprint !== '' ? { hostKeyFingerprint } : {}),
+      });
+      await this.#profileStore.touchConnected(scope, id, this.#now());
     } catch {
       // A profile metadata update must not tear down an established session.
     }
-    if (profile.authMode === 'managed' && typeof profile.keyId === 'string') {
+    if (typeof keyId === 'string' && keyId !== '') {
       try {
-        await this.#keyStore.markUsed(profile.keyId, this.#now());
+        await this.#keyStore.markUsed(keyId, this.#now());
       } catch {
         // Usage metadata is best-effort.
       }
     }
-    if (verifier.event !== null) {
+    if (hostKeyEvent !== null && typeof hostKeyEvent === 'object') {
       // HostKeyVerifier already persisted the audit event; nothing secret here.
       this.#record('ssh/host-key-auto-updated', {
         projectKey: scope,
-        profileId: profile.id,
-        host: verifier.event.host,
-        port: verifier.event.port,
+        profileId: id,
+        host: hostKeyEvent.host,
+        port: hostKeyEvent.port,
         result: 'auto-accepted',
-        code: verifier.event.type,
+        code: hostKeyEvent.type,
       });
-    }
-    return session;
-  }
-
-  async #markKeyMissing(scope, profile) {
-    try {
-      await this.#profileStore.update(scope, profile.id, { keyState: 'key-missing' });
-    } catch {
-      // Keep the original connection error.
     }
   }
 
   /**
-   * First connection: bootstrap a managed key and immediately open the
-   * session. If opening fails, the just-created profile/key are rolled back so
-   * an unsuccessful first connection leaves no half-built state.
+   * 认证失败后把档案标成 key-missing，并留一条审计。尽力而为——原始连接错误才是
+   * 调用方要看的那条。
    *
-   * @param {object} options
-   * @returns {Promise<{profile: object, session: object}>}
+   * @param {{ projectKey?: string, profileId: string, code?: string, host?: string | null, port?: number | null }} options
    */
-  async bootstrapAndOpen(options = {}) {
-    const scope = this.#scope(options.projectKey);
-    const result = await this.#bootstrap.bootstrap({ ...options, projectKey: scope });
+  async markKeyMissing({ projectKey, profileId, code = 'ssh/key-missing', host = null, port = null } = {}) {
+    const scope = this.#scope(projectKey);
+    const id = normalizeProfileId(profileId);
     try {
-      const session = await this.openTerminal({
-        ...options,
-        projectKey: scope,
-        profileId: result.profile.id,
-      });
-      return {
-        profile: await this.getProfile({ projectKey: scope, profileId: result.profile.id }),
-        session,
-        key: result.key,
-      };
-    } catch (error) {
-      if (typeof this.#bootstrap.cleanupRemoteKey === 'function' && result.key?.publicKey) {
-        try {
-          await this.#bootstrap.cleanupRemoteKey({
-            host: result.profile.host,
-            user: result.profile.user,
-            port: result.profile.port,
-            password: options.password,
-            publicKey: result.key.publicKey,
-          });
-        } catch {
-          // Remote cleanup is best-effort; the local rollback below still runs.
-        }
-      }
-      try {
-        await this.#profileStore.delete(scope, result.profile.id);
-      } catch {
-        // The original first-connection failure is the actionable error.
-      }
-      if (error !== null && typeof error === 'object') {
-        error.details = { ...(error.details ?? {}), bootstrapRolledBack: true };
-      }
-      throw error;
+      await this.#profileStore.update(scope, id, { keyState: 'key-missing' });
+    } catch {
+      // Keep the original connection error.
     }
+    this.#record('ssh/key-not-authorized', {
+      projectKey: scope,
+      profileId: id,
+      host,
+      port,
+      code,
+      result: 'failed',
+    });
   }
 
   /**

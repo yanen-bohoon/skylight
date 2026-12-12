@@ -702,6 +702,8 @@ function validateGuardPatchPayload(payload) {
  * @param {{
  *   catalog?: { list: (options?: { signal?: AbortSignal, peer?: unknown }) => Promise<Array<object>> },
  *   service?: { open: Function, openSsh?: Function, close: Function, listSessions?: Function, write?: Function },
+ *   sshProfileService?: object | null,
+ *   sshConnect?: { open: Function } | null,
  *   logArchive?: { prune: Function, read: Function, listSessions?: Function, settings?: object } | null,
  * }} options
  * @returns {(endpoint: string, payload: unknown, signal: AbortSignal | undefined, peer: unknown) => Promise<object>}
@@ -710,6 +712,7 @@ export function createSerialLogRpcHandler({
   catalog,
   service,
   sshProfileService = null,
+  sshConnect = null,
   resolveCallerScope = null,
   commandGuard = null,
   logArchive = null,
@@ -728,7 +731,7 @@ export function createSerialLogRpcHandler({
   if (catalog === undefined && service === undefined) {
     throw new TypeError('createSerialLogRpcHandler requires a catalog or service');
   }
-  const profileServiceOf = () => service?.sshProfileService ?? sshProfileService;
+  const profileServiceOf = () => sshProfileService;
   const logArchiveOf = () => service?.logArchive ?? logArchive;
 
   return async function handleSerialLogRpc(endpoint, payload, signal, peer) {
@@ -838,11 +841,16 @@ export function createSerialLogRpcHandler({
       case 'ssh/terminal/open': {
         const validation = validateSshOpenPayload(payload);
         if (!validation.ok) return failure(validation.code ?? SSH_VALIDATION_FAILED, validation.message);
-        if (service === undefined || typeof service.openSshTerminal !== 'function') {
+        if (sshConnect === null || typeof sshConnect.open !== 'function') {
           return failure(TERMINAL_OPEN_FAILED, 'No SSH terminal service is available');
         }
         try {
-          const session = await service.openSshTerminal({ ...validation.value, channel: 'panel' });
+          // 作用域在这里解析一次，随请求一起下传：档案按它查、会话按它登记。
+          const session = await sshConnect.open({
+            ...validation.value,
+            channel: 'panel',
+            scope: callerScopeOf(payload),
+          });
           const value = { session: sessionInfo(session) };
           if (session?.profile !== undefined && session.profile !== null) value.profile = session.profile;
           return { ok: true, value };

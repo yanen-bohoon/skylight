@@ -822,7 +822,7 @@ function operationFailure(error, fallback, session, values) {
   return result;
 }
 
-function buildTool({ service, sshProfileService = null }) {
+function buildTool({ service, sshProfileService = null, sshConnect = null }) {
   return {
     name: 'ssh_terminal',
     description: TOOL_DESCRIPTION,
@@ -843,7 +843,7 @@ function buildTool({ service, sshProfileService = null }) {
       const callerScope = resolveScope({ ...executionSessionMeta(exec) });
 
       if (values.action === 'profiles') {
-        const profileService = sshProfileService ?? service?.sshProfileService ?? null;
+        const profileService = sshProfileService;
         if (profileService === null || typeof profileService.list !== 'function') {
           return { ok: true, action: 'profiles', profiles: [], total: 0 };
         }
@@ -870,36 +870,24 @@ function buildTool({ service, sshProfileService = null }) {
       }
 
       if (values.action === 'open') {
-        const profileService = sshProfileService ?? service?.sshProfileService ?? null;
-        if (values.profileId !== null) {
-          if (profileService === null || typeof profileService.openTerminal !== 'function') {
-            return failure('ssh/profile-service-unavailable', 'SSH profile service is unavailable');
-          }
-          const meta = executionSessionMeta(exec);
-          try {
-            const session = await profileService.openTerminal({
-              profileId: values.profileId,
-              channel: 'tool',
-              ...meta.projectKey === undefined ? {} : { projectKey: meta.projectKey },
-              ...meta.dshSessionId === undefined ? {} : { dshSessionId: meta.dshSessionId },
-              ...values.cols === undefined ? {} : { cols: values.cols },
-              ...values.rows === undefined ? {} : { rows: values.rows },
-              ...values.connectTimeoutMs === undefined ? {} : { connectTimeoutMs: values.connectTimeoutMs },
-            });
-            return { ok: true, action: 'open', profileId: values.profileId, session: sessionInfo(session) };
-          } catch (error) {
-            return failure(serviceErrorCode(error, 'ssh/terminal-open-failed'), error instanceof Error ? error.message : String(error));
-          }
-        }
-        if (service === null || typeof service !== 'object' || typeof service.openSshTerminal !== 'function') {
+        if (sshConnect === null || typeof sshConnect.open !== 'function') {
           return failure('ssh/unavailable', 'SSH session service is unavailable');
         }
         try {
-          const session = await service.openSshTerminal({
+          // 一条请求一个入口：profileId、托管密钥、直连的形状判定在装配模块里，
+          // 工具只把作用域和调用方渠道一起带下去。
+          const session = await sshConnect.open({
             ...openOptions(values),
-            ...executionSessionMeta(exec),
+            ...values.profileId === null ? {} : { profileId: values.profileId },
+            channel: 'tool',
+            scope: callerScope,
           });
-          return { ok: true, action: 'open', session: sessionInfo(session) };
+          return {
+            ok: true,
+            action: 'open',
+            ...values.profileId === null ? {} : { profileId: values.profileId },
+            session: sessionInfo(session),
+          };
         } catch (error) {
           return failure(serviceErrorCode(error, 'ssh/terminal-open-failed'), error instanceof Error ? error.message : String(error));
         }
@@ -1237,11 +1225,11 @@ function buildTool({ service, sshProfileService = null }) {
 /**
  * Build the `ssh_terminal` agent tool definition.
  *
- * @param {{ service?: object, sshProfileService?: object }} deps
+ * @param {{ service?: object, sshProfileService?: object, sshConnect?: object }} deps
  * @returns {object}
  */
-export function createSshTerminalTool({ service, sshProfileService = null } = {}) {
-  return buildTool({ service: service ?? null, sshProfileService });
+export function createSshTerminalTool({ service, sshProfileService = null, sshConnect = null } = {}) {
+  return buildTool({ service: service ?? null, sshProfileService, sshConnect });
 }
 
 /**

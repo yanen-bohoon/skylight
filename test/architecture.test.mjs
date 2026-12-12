@@ -388,3 +388,44 @@ test('architecture: the documented L0 list matches the real core', () => {
     .filter((name) => !doc.includes(`\`${name}\``));
   assert.deepEqual(missing, [], 'docs/ARCHITECTURE.md must list every L0 module');
 });
+
+/**
+ * 「打开 SSH」只有一个装配入口（host/ssh-connect.js）。下面三条守卫各盯一段旧接缝，
+ * 任何一个回来都会把顺序重新劈成两半：
+ *  - 会话服务重新认识档案服务 → 它又能自己决定去查档案还是建会话；
+ *  - 那个「已经解析过」的回流标志回来 → 说明解析器又在回调会话服务；
+ *  - 工具自己判 profileId → 同一个打开又有了第二个决策入口。
+ */
+test('architecture: serial-service never references the profile service', () => {
+  const file = path.join(ROOT, 'host/serial-service.js');
+  const source = readFileSync(file, 'utf8');
+  const banned = ['sshProfileService', 'SshProfileService', 'openTerminal', 'bootstrapAndOpen'];
+  const found = banned.filter((name) => source.includes(name));
+  assert.deepEqual(found, [], 'opening a profile belongs to host/ssh-connect.js; the session service builds sessions from resolved parameters');
+  const profileImports = importsOf(file).filter((spec) => /ssh-profile|ssh-bootstrap/.test(spec));
+  assert.deepEqual(profileImports, [], 'no profile module may be reachable from the session service');
+});
+
+test('architecture: the session-service loopback flag is gone from the whole repo', () => {
+  // 拼出来而不是写字面量：这条守卫扫 test/，自己不能成为唯一的命中。
+  const token = 'profile' + 'Resolved';
+  const files = [
+    ...hostFiles(),
+    ...listSource(path.join(ROOT, 'test')),
+    ...scriptFiles(),
+    ...clientFiles(),
+    path.join(ROOT, 'index.js'),
+    path.join(ROOT, 'client.js'),
+  ];
+  const offenders = files.filter((file) => readFileSync(file, 'utf8').includes(token)).map(relOf);
+  assert.deepEqual(offenders, [], 'the resolver must not callback the session service; there is nothing left to mark as already resolved');
+});
+
+test('architecture: ssh-tool opens sessions only through the assembly module', () => {
+  const source = readFileSync(path.join(ROOT, 'host/ssh-tool.js'), 'utf8');
+  const secondDoors = ['openTerminal(', 'openSshTerminal(', 'sshProfileService.open'];
+  const found = secondDoors.filter((needle) => source.includes(needle));
+  assert.deepEqual(found, [], 'the tool must not pick between the profile service and the session service');
+  assert.ok(source.includes('sshConnect.open('), 'every open goes through the one assembly entry');
+  assert.ok(!source.includes('service?.sshProfileService'), 'the session service no longer carries a profile service to reach through');
+});

@@ -238,7 +238,8 @@ test('project scope: an agent cannot attach to another project by omitting the i
 
 test('project scope: an opened session carries the agent project into its meta', async () => {
   const service = createService();
-  const tool = createSshTerminalTool({ service });
+  // 工具只把作用域交给装配模块；这里把装配入口直接接到假会话服务上。
+  const tool = createSshTerminalTool({ service, sshConnect: { open: (options) => service.openSshTerminal(options) } });
 
   const opened = await tool.execute({ action: 'open', host: 'a.example', user: 'dev' }, { projectKey: PROJECT_A });
   assert.equal(opened.ok, true);

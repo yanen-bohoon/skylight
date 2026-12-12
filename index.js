@@ -15,8 +15,9 @@ import { createSerialCliBridge } from './host/serial-cli-bridge.js';
 import { SshKeyStore } from './host/ssh-key-store.js';
 import { SshProfileStore } from './host/ssh-profile-store.js';
 import { HostKeyVerifier } from './host/host-key-verifier.js';
-import { Ssh2CommandRunner } from './host/ssh-bootstrap-service.js';
+import { Ssh2CommandRunner, SshBootstrapService } from './host/ssh-bootstrap-service.js';
 import { SshProfileService, SshAuditLog } from './host/ssh-profile-service.js';
+import { SshConnectService } from './host/ssh-connect.js';
 import { createSshStorage } from './host/ssh-storage.js';
 import { SshCommandGuard } from './host/ssh-command-guard.js';
 import { SshTerminalArchiveStore } from './host/ssh-terminal-archive.js';
@@ -84,16 +85,34 @@ export function apply(ctx) {
   const profileStore = new SshProfileStore({ documentStore: storage.profiles, keyStore });
   const hostKeyVerifier = new HostKeyVerifier({ documentStore: storage.hostKeys });
   const sshAudit = new SshAuditLog({ documentStore: storage.audit });
+  // One bootstrap instance for both halves: the profile service owns the key
+  // lifecycle, the connection assembly calls bootstrap/cleanup during a first
+  // connection.
+  const sshBootstrapService = new SshBootstrapService({
+    keyStore,
+    profileStore,
+    hostKeyVerifier,
+    commandRunner: new Ssh2CommandRunner(),
+    audit: sshAudit,
+  });
   const sshProfileService = new SshProfileService({
     profileStore,
     keyStore,
     hostKeyVerifier,
-    sessionService: service,
-    commandRunner: new Ssh2CommandRunner(),
+    bootstrapService: sshBootstrapService,
     audit: sshAudit,
     projectKey: null,
   });
-  service.setSshProfileService(sshProfileService);
+  // The one door for "open SSH": panel RPC, the agent tool and the CLI bridge
+  // all hand it a request; it resolves profile/first-install/reinstall/direct
+  // and drives the session service with the resolved parameters and scope.
+  const sshConnect = new SshConnectService({
+    profileService: sshProfileService,
+    keyStore,
+    hostKeyVerifier,
+    bootstrapService: sshBootstrapService,
+    sessionCreator: service,
+  });
 
   // Declared before every consumer: the CLI bridge, the RPC handler, both
   // upgrade streams and the serial tools all resolve the caller's project
@@ -101,12 +120,13 @@ export function apply(ctx) {
   const resolveCallerScope = createCallerScopeResolver({ sessions: ctx.sessions });
   service.setCallerScopeResolver(resolveCallerScope);
   const flashTool = createSerialFlashTool({ service, resolveCallerScope });
-  const cliBridge = createSerialCliBridge({ service, flashTool, resolveCallerScope });
+  const cliBridge = createSerialCliBridge({ service, flashTool, sshConnect, resolveCallerScope });
 
   const handler = createSerialLogRpcHandler({
     catalog,
     service,
     sshProfileService,
+    sshConnect,
     resolveCallerScope,
     commandGuard,
     logArchive,
@@ -152,6 +172,6 @@ export function apply(ctx) {
   registerSerialLogTool(ctx, { catalog, service, resolveCallerScope });
   registerSerialSessionTool(ctx, { service, resolveCallerScope });
   registerSerialFlashTool(ctx, { service, resolveCallerScope });
-  registerSshTerminalTool(ctx, { service, sshProfileService });
+  registerSshTerminalTool(ctx, { service, sshProfileService, sshConnect });
 }
 

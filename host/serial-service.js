@@ -1,5 +1,5 @@
 import { SerialSession, SerialSessionError } from './serial-session.js';
-import { GLOBAL_SCOPE, requireScope, resolveProjectKey } from './project-scope.js';
+import { GLOBAL_SCOPE, requireScope, resolveProjectKey, resolveScope } from './project-scope.js';
 import { ChildProcessSerialTransport } from './serial-transport.js';
 import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
@@ -12,7 +12,7 @@ import { Ssh2PtyTransport } from './ssh-pty.js';
  * serial session?"; SSH sessions are addressed by id or through
  * `getActiveSshTerminalSession({ scope })`.
  */
-import { originForChannel, resolveSessionOrigin } from './session-origin.js';
+import { originForChannel } from './session-origin.js';
 
 function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, createdAt } = {}, now = Date.now()) {
   const meta = {};
@@ -104,8 +104,6 @@ export class SerialLogService {
     this.idFactory = idFactory ?? (() => `serial-log-${++this.#nextId}`);
     this.sshIdFactory = sshIdFactory ?? (() => `ssh-${++this.#nextSshId}`);
     this.#now = typeof now === 'function' ? now : Date.now;
-    /** Optional `SshProfileService`; wired by the Host plugin after construction. */
-    this.sshProfileService = null;
     this.#sshArchiveStore = sshArchiveStore ?? null;
   }
 
@@ -120,10 +118,9 @@ export class SerialLogService {
   }
 
   /**
-   * Attach the profile/key service used by `profileId` and `managedKey`
-   * connection requests.
+   * 只给串口会话用：收到一条会话记录要记哪个项目。
    *
-   * @param {object | null} sshProfileService
+   * SSH 不再从这里推导作用域——连接装配模块把解析结果里的 scope 一起带下来。
    */
   setCallerScopeResolver(resolve) {
     this.#callerScope = typeof resolve === 'function' ? resolve : null;
@@ -214,16 +211,18 @@ export class SerialLogService {
     return typeof derived === 'string' && derived !== '' ? derived : projectKey;
   }
 
-  setSshProfileService(sshProfileService) {
-    if (sshProfileService !== null && typeof sshProfileService !== 'object') {
-      throw new TypeError('sshProfileService must be an object or null');
+  /**
+   * SSH 会话登记用的作用域：装配模块已经把解析结果里的 scope 带下来了，这里只补
+   * 一个描述符，**不再**从 dshSessionId 重新推导——那正是档案与会话分落两个项目的
+   * 原因。两样都没给就返回 null：记录里不写项目，读的时候按默认项目处理。
+   */
+  #sshScopeOf(options) {
+    const scope = options.scope;
+    if (scope !== null && typeof scope === 'object' && typeof scope.projectKey === 'string') return scope;
+    if (typeof options.projectKey === 'string' && options.projectKey.trim() !== '') {
+      return resolveScope({ projectKey: options.projectKey, dshSessionId: options.dshSessionId });
     }
-    this.sshProfileService = sshProfileService;
-  }
-
-  #isProfileSshRequest(options) {
-    return (typeof options.profileId === 'string' && options.profileId.trim() !== '')
-      || options.managedKey === true;
+    return null;
   }
 
   /**
@@ -605,9 +604,13 @@ export class SerialLogService {
   }
 
   /**
-   * Open a real SSH terminal session (raw PTY + xterm.js). Sessions live in the
-   * same map as serial sessions so session/list, close, and transcript readers
-   * keep one id space.
+   * Open a real SSH terminal session (raw PTY + xterm.js) from **already-resolved**
+   * parameters. Deciding whether a request is a profile, a first install, a
+   * reinstall or a direct connection belongs to `host/ssh-connect.js`; this method
+   * only builds the session and registers it in the scope it was handed.
+   *
+   * Sessions live in the same map as serial sessions so session/list, close, and
+   * transcript readers keep one id space.
    *
    * @param {{
    *   host: string,
@@ -615,14 +618,21 @@ export class SerialLogService {
    *   port?: number,
    *   identityFile?: string,
    *   password?: string,
+   *   privateKey?: Buffer | string,
+   *   hostVerifier?: (fingerprint: string) => Promise<boolean>,
    *   connectTimeoutMs?: number,
    *   cols?: number,
    *   rows?: number,
+   *   term?: string,
+   *   name?: string,
    *   maxLines?: number,
    *   maxBytes?: number,
    *   maxRawBytes?: number,
    *   maxRawChunks?: number,
    *   origin?: 'human' | 'ai',
+   *   channel?: 'panel' | 'cli' | 'tool',
+   *   profileId?: string,
+   *   scope?: { level: string, projectKey: string },
    *   dshSessionId?: string,
    *   projectKey?: string,
    * }} options
@@ -638,55 +648,7 @@ export class SerialLogService {
         throw new SshTerminalError('ssh/validation-failed', `${name} must be a positive integer`);
       }
     }
-    if (this.#isProfileSshRequest(options) && options.profileResolved !== true) {
-      if (this.sshProfileService === null) {
-        throw new SshTerminalError('ssh/profile-service-unavailable', 'SSH profile service is unavailable');
-      }
-      if (options.managedKey === true && (typeof options.profileId !== 'string' || options.profileId.trim() === '')) {
-        if (typeof options.password !== 'string' || options.password.length === 0) {
-          throw new SshTerminalError('ssh/bootstrap-blocked', 'First-connection key installation requires a one-time password', {
-            reason: 'password-required',
-            blocked: true,
-          });
-        }
-        const bootstrapped = await this.sshProfileService.bootstrapAndOpen({
-          ...options,
-          origin: resolveSessionOrigin(options),
-        });
-        if (bootstrapped.session !== null && typeof bootstrapped.session === 'object') {
-          bootstrapped.session.profile = bootstrapped.profile;
-        }
-        return bootstrapped.session;
-      }
-      if (typeof options.password === 'string' && options.password.length > 0 && options.reinstall !== true) {
-        // A profile connection never accepts a password unless the caller
-        // explicitly requested a reinstallation flow.
-        throw new SshTerminalError('ssh/validation-failed', 'profile connections do not accept a password');
-      }
-      if (options.reinstall === true) {
-        const repaired = await this.sshProfileService.repair({
-          ...options,
-          origin: resolveSessionOrigin(options),
-        });
-        const session = await this.sshProfileService.openTerminal({
-          profileId: options.profileId,
-          projectKey: this.#projectKeyOf(options.projectKey, options.dshSessionId),
-          origin: resolveSessionOrigin(options),
-          dshSessionId: options.dshSessionId,
-          cols: options.cols,
-          rows: options.rows,
-          term: options.term,
-          connectTimeoutMs: options.connectTimeoutMs,
-        });
-        session.profile = repaired;
-        return session;
-      }
-      const session = await this.sshProfileService.openTerminal({
-        ...options,
-        origin: resolveSessionOrigin(options),
-      });
-      return session;
-    }
+    const scope = this.#sshScopeOf(options);
     const normalized = normalizeSshOptions(options);
     const sessionId = this.#uniqueSessionIdFor(this.sshIdFactory);
     const sessionOptions = { id: sessionId, ...normalized };
@@ -698,6 +660,7 @@ export class SerialLogService {
     for (const name of ['maxLines', 'maxBytes', 'maxRawBytes', 'maxRawChunks']) {
       if (options[name] !== undefined) sessionOptions[name] = options[name];
     }
+    if (typeof options.term === 'string' && options.term !== '') sessionOptions.term = options.term;
     if (options.privateKey !== undefined) sessionOptions.privateKey = options.privateKey;
     if (options.hostVerifier !== undefined) sessionOptions.hostVerifier = options.hostVerifier;
     if (typeof options.profileId === 'string' && options.profileId.length > 0) {
@@ -712,8 +675,8 @@ export class SerialLogService {
       meta: normalizeSessionMeta({
         channel: options.channel,
         origin: options.origin,
-        dshSessionId: options.dshSessionId,
-        projectKey: this.#projectKeyOf(options.projectKey, options.dshSessionId),
+        dshSessionId: scope?.dshSessionId ?? options.dshSessionId,
+        projectKey: scope?.projectKey,
         createdAt: options.createdAt,
       }, this.#now),
     });

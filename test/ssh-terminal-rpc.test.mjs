@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSerialLogRpcHandler, createSerialLogFetchHandler } from '../host/rpc.js';
 import { SerialLogService } from '../host/serial-service.js';
+import { SshConnectService } from '../host/ssh-connect.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { waitFor } from './ssh-harness.mjs';
@@ -110,7 +111,13 @@ test('ssh terminal: fake PTY end to end — open, raw in<Tab>, output, snapshot,
     }),
   });
 
-  const handler = createSerialLogRpcHandler({ service });
+  // 直连不需要档案服务，装配模块只用到会话创建器；这里按生产形状把入口接上。
+  const sshConnect = new SshConnectService({
+    keyStore: { async withPrivateKey() { throw new Error('direct opens never read a managed key'); } },
+    hostKeyVerifier: { async verify() { return { changed: false }; } },
+    sessionCreator: service,
+  });
+  const handler = createSerialLogRpcHandler({ service, sshConnect });
   const opened = await handler('ssh/terminal/open', {
     host: 'buildbox.example',
     user: 'dev',
@@ -173,8 +180,9 @@ test('ssh terminal: fake PTY end to end — open, raw in<Tab>, output, snapshot,
 
 test('ssh/terminal/open Fetch route dispatches the short endpoint', async () => {
   const handler = createSerialLogRpcHandler({
-    service: {
-      async openSshTerminal(options) {
+    service: {},
+    sshConnect: {
+      async open(options) {
         return {
           getInfo: () => ({ id: 'ssh-t1', transport: 'ssh', terminal: true, host: options.host, user: options.user, port: 22, cols: 120, rows: 30 }),
         };

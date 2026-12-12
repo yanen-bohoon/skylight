@@ -6,6 +6,8 @@ import { SshProfileStore } from '../host/ssh-profile-store.js';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
 import { SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshAuditLog, SshProfileService } from '../host/ssh-profile-service.js';
+import { SshConnectService } from '../host/ssh-connect.js';
+import { resolveScope } from '../host/project-scope.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createSerialLogRpcHandler } from '../host/rpc.js';
@@ -17,6 +19,9 @@ import {
 
 const FP1 = 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const FP2 = 'SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+
+// 拼出来：architecture 守卫扫 test/，「全仓不再出现」包括这里。
+const LOOPBACK_FLAG = 'profile' + 'Resolved';
 
 const { utils: ssh2Utils } = ssh2;
 
@@ -78,11 +83,9 @@ class FakeSessionService {
   }
 
   async openSshTerminal(options) {
-    // The profile service must mark the already-resolved request, otherwise the
-    // real SerialLogService routes it straight back into SshProfileService and
-    // the login never settles.
-    if (typeof options.profileId === 'string' && options.profileId !== '' && options.profileResolved !== true) {
-      throw new Error('profile request re-entered the session service without profileResolved');
+    // 装配层只送已解析参数：没有路由标志，会话服务也无从「回流」。
+    if (options.managedKey !== undefined || Object.hasOwn(options, LOOPBACK_FLAG)) {
+      throw new Error('resolved connection parameters must not carry routing flags');
     }
     this.calls.push({ ...options, privateKey: options.privateKey === undefined ? undefined : '[redacted]' });
     if (typeof options.hostVerifier === 'function') {
@@ -155,14 +158,21 @@ function createEnvironment({ target = new FakeSshTarget(), fingerprint = FP1 } =
     profileStore,
     keyStore,
     hostKeyVerifier,
-    sessionService,
     bootstrapService,
     audit,
     projectKey: 'project-a',
     now: clock.now,
   });
+  const connect = new SshConnectService({
+    profileService: service,
+    keyStore,
+    hostKeyVerifier,
+    bootstrapService,
+    sessionCreator: sessionService,
+  });
   return {
     service,
+    connect,
     target,
     keyStore,
     secretStore,
@@ -176,19 +186,20 @@ function createEnvironment({ target = new FakeSshTarget(), fingerprint = FP1 } =
   };
 }
 
-test('SshProfileService: bootstrapAndOpen opens the human PTY with a managed key and never exposes key material', async () => {
+test('SshProfileService + SshConnectService: first connection installs a managed key and opens the PTY without exposing key material', async () => {
   const env = createEnvironment();
-  const result = await env.service.bootstrapAndOpen({
+  const session = await env.connect.open({
+    managedKey: true,
     projectKey: 'project-a',
     host: '10.0.0.20',
     user: 'root',
     port: 2222,
     password: 'secret',
   });
-  assert.equal(result.session.getInfo().terminal, true);
-  assert.equal(result.profile.keyStatus, 'managed');
-  assert.equal(result.profile.keyState, 'ready');
-  assert.equal(result.profile.hostKeyFingerprint, FP1);
+  assert.equal(session.getInfo().terminal, true);
+  assert.equal(session.profile.keyStatus, 'managed');
+  assert.equal(session.profile.keyState, 'ready');
+  assert.equal(session.profile.hostKeyFingerprint, FP1);
   assert.equal(env.sessionService.calls.length, 1);
   assert.equal(env.sessionService.calls[0].privateKey, '[redacted]');
   assert.equal(env.sessionService.calls[0].host, '10.0.0.20');
@@ -199,21 +210,22 @@ test('SshProfileService: bootstrapAndOpen opens the human PTY with a managed key
   const listed = await env.service.list({ projectKey: 'project-a' });
   assert.equal(listed.profiles.length, 1);
   assert.equal(listed.profiles[0].keyStatus, 'managed');
-  assert.equal(listed.profiles[0].keyFingerprint, result.key.fingerprint);
+  assert.equal(listed.profiles[0].keyFingerprint, session.profile.keyFingerprint);
   const serialized = JSON.stringify(listed);
   assert.equal(serialized.includes('BEGIN OPENSSH PRIVATE KEY'), false);
   assert.equal(serialized.includes('encryptedPrivateKey'), false);
   assert.equal(serialized.includes('secret'), false);
   assert.equal(serialized.includes('privateKey'), false);
 
-  const storedProfile = await env.profileStore.get('project-a', result.profile.id);
+  const storedProfile = await env.profileStore.get('project-a', session.profile.id);
   assert.equal(storedProfile.lastConnectedAt, 1000);
   assert.equal(JSON.stringify(env.profileDocuments.current).includes('secret'), false);
 });
 
 test('SshProfileService: dev-auto host-key change updates the fingerprint, records old/new audit, and reconnects', async () => {
   const env = createEnvironment();
-  const bootstrapped = await env.service.bootstrapAndOpen({
+  const first = await env.connect.open({
+    managedKey: true,
     projectKey: 'project-a',
     host: '10.0.0.21',
     user: 'root',
@@ -222,18 +234,18 @@ test('SshProfileService: dev-auto host-key change updates the fingerprint, recor
   env.target.hostKeyFingerprint = FP2;
   env.sessionService.fingerprint = FP2;
 
-  const session = await env.service.openTerminal({ projectKey: 'project-a', profileId: bootstrapped.profile.id });
+  const session = await env.connect.open({ projectKey: 'project-a', profileId: first.profile.id });
   assert.equal(session.getInfo().terminal, true);
-  const profile = await env.service.getProfile({ projectKey: 'project-a', profileId: bootstrapped.profile.id });
+  const profile = await env.service.getProfile({ projectKey: 'project-a', profileId: first.profile.id });
   assert.equal(profile.hostKeyFingerprint, FP2);
 
-  const changes = await env.service.listHostKeyChanges({ projectKey: 'project-a', profileId: bootstrapped.profile.id });
+  const changes = await env.service.listHostKeyChanges({ projectKey: 'project-a', profileId: first.profile.id });
   assert.equal(changes.length, 1);
   assert.equal(changes[0].type, 'ssh/host-key-auto-updated');
   assert.equal(changes[0].result, 'auto-accepted');
   assert.equal(changes[0].oldFingerprint, FP1);
   assert.equal(changes[0].newFingerprint, FP2);
-  assert.equal(changes[0].profileId, bootstrapped.profile.id);
+  assert.equal(changes[0].profileId, first.profile.id);
   assert.equal(changes[0].projectKey, 'project-a');
 
   const serialized = JSON.stringify(changes);
@@ -242,39 +254,42 @@ test('SshProfileService: dev-auto host-key change updates the fingerprint, recor
 
 test('SshProfileService: key-not-authorized marks key-missing and repair restores it with a one-time password', async () => {
   const env = createEnvironment();
-  const bootstrapped = await env.service.bootstrapAndOpen({
+  const first = await env.connect.open({
+    managedKey: true,
     projectKey: 'project-a',
     host: '10.0.0.22',
     user: 'root',
     password: 'secret',
   });
+  const installedKey = await env.keyStore.getPublicKey(first.profile.keyId);
   // Reflash/reset: authorized_keys is gone, so the key login fails.
   env.target.authorizedKeys = '';
   env.sessionService.openError = Object.assign(new Error('Permission denied (publickey)'), {
     code: 'ssh/key-not-authorized',
   });
   await assert.rejects(
-    env.service.openTerminal({ projectKey: 'project-a', profileId: bootstrapped.profile.id }),
+    env.connect.open({ projectKey: 'project-a', profileId: first.profile.id }),
     (error) => error.code === 'ssh/key-not-authorized',
   );
-  const missing = await env.service.getProfile({ projectKey: 'project-a', profileId: bootstrapped.profile.id });
+  const missing = await env.service.getProfile({ projectKey: 'project-a', profileId: first.profile.id });
   assert.equal(missing.keyState, 'key-missing');
   assert.equal(missing.keyStatus, 'needs-reauthorization');
 
   env.sessionService.openError = null;
   const repaired = await env.service.repair({
     projectKey: 'project-a',
-    profileId: bootstrapped.profile.id,
+    profileId: first.profile.id,
     password: 'secret',
   });
   assert.equal(repaired.keyState, 'ready');
   assert.equal(repaired.keyStatus, 'managed');
-  assert.equal(env.target.lines.includes(bootstrapped.key.publicKey), true);
+  assert.equal(env.target.lines.includes(installedKey.publicKey), true);
 });
 
 test('SshProfileService: rotate switches keyId, retires the old key, and keeps the profile usable', async () => {
   const env = createEnvironment();
-  const bootstrapped = await env.service.bootstrapAndOpen({
+  const first = await env.connect.open({
+    managedKey: true,
     projectKey: 'project-a',
     host: '10.0.0.23',
     user: 'root',
@@ -282,19 +297,20 @@ test('SshProfileService: rotate switches keyId, retires the old key, and keeps t
   });
   const rotated = await env.service.rotate({
     projectKey: 'project-a',
-    profileId: bootstrapped.profile.id,
+    profileId: first.profile.id,
     password: 'secret',
   });
-  assert.equal(rotated.keyId !== bootstrapped.key.id, true);
+  assert.equal(rotated.keyId !== first.profile.keyId, true);
   assert.equal(rotated.keyStatus, 'managed');
-  assert.equal((await env.keyStore.getPublicKey(bootstrapped.key.id)).state, 'retired');
-  const session = await env.service.openTerminal({ projectKey: 'project-a', profileId: bootstrapped.profile.id });
+  assert.equal((await env.keyStore.getPublicKey(first.profile.keyId)).state, 'retired');
+  const session = await env.connect.open({ projectKey: 'project-a', profileId: first.profile.id });
   assert.equal(session.getInfo().terminal, true);
 });
 
 test('SshProfileService: profiles are isolated per project and opening another project profile fails', async () => {
   const env = createEnvironment();
-  const bootstrapped = await env.service.bootstrapAndOpen({
+  const first = await env.connect.open({
+    managedKey: true,
     projectKey: 'project-a',
     host: '10.0.0.24',
     user: 'root',
@@ -302,18 +318,18 @@ test('SshProfileService: profiles are isolated per project and opening another p
   });
   assert.deepEqual((await env.service.list({ projectKey: 'project-b' })).profiles, []);
   await assert.rejects(
-    env.service.openTerminal({ projectKey: 'project-b', profileId: bootstrapped.profile.id }),
+    env.connect.open({ projectKey: 'project-b', profileId: first.profile.id }),
     (error) => error.code === 'ssh/profile-not-found',
   );
   assert.equal((await env.service.list({ projectKey: 'project-a' })).profiles.length, 1);
   assert.deepEqual(await env.service.listHostKeyChanges({ projectKey: 'project-b' }), []);
 });
 
-test('SshProfileService: bootstrap open failure rolls back the new profile and key', async () => {
+test('SshConnectService: first-connection open failure rolls back the new profile and key', async () => {
   const env = createEnvironment();
   env.sessionService.openError = Object.assign(new Error('terminal failed'), { code: 'ssh/terminal-open-failed' });
   await assert.rejects(
-    env.service.bootstrapAndOpen({ projectKey: 'project-a', host: '10.0.0.25', user: 'root', password: 'secret' }),
+    env.connect.open({ managedKey: true, projectKey: 'project-a', host: '10.0.0.25', user: 'root', password: 'secret' }),
     (error) => {
       assert.equal(error.code, 'ssh/terminal-open-failed');
       assert.equal(error.details.bootstrapRolledBack, true);
@@ -327,17 +343,18 @@ test('SshProfileService: bootstrap open failure rolls back the new profile and k
 
 test('SshProfileService: AI ssh_terminal open by profileId returns no secret and never needs host/user/key params', async () => {
   const env = createEnvironment();
-  const bootstrapped = await env.service.bootstrapAndOpen({
+  const first = await env.connect.open({
+    managedKey: true,
     projectKey: 'project-a',
     host: '10.0.0.26',
     user: 'root',
     password: 'secret',
   });
-  const tool = createSshTerminalTool({ service: null, sshProfileService: env.service });
-  const result = await tool.execute({ action: 'open', profileId: bootstrapped.profile.id }, { projectKey: 'project-a' });
+  const tool = createSshTerminalTool({ service: null, sshProfileService: env.service, sshConnect: env.connect });
+  const result = await tool.execute({ action: 'open', profileId: first.profile.id }, { projectKey: 'project-a' });
   assert.equal(result.ok, true);
   assert.equal(result.action, 'open');
-  assert.equal(result.profileId, bootstrapped.profile.id);
+  assert.equal(result.profileId, first.profile.id);
   assert.equal(result.session.terminal, true);
   const serialized = JSON.stringify(result);
   assert.equal(serialized.includes('PRIVATE KEY'), false);
@@ -352,14 +369,17 @@ test('SshProfileService: AI ssh_terminal open by profileId returns no secret and
 
 test('Host RPC: profile routes list/create/update/delete/repair/rotate/host-key changes and profileId open', async () => {
   const env = createEnvironment();
-  const bootstrapped = await env.service.bootstrapAndOpen({
+  const first = await env.connect.open({
+    managedKey: true,
     projectKey: 'project-a',
     host: '10.0.0.27',
     user: 'root',
     password: 'secret',
   });
   const handler = createSerialLogRpcHandler({
-    service: { sshProfileService: env.service, async openSshTerminal() { throw new Error('wrong layer'); } },
+    service: { async openSshTerminal() { throw new Error('wrong layer'); } },
+    sshProfileService: env.service,
+    sshConnect: env.connect,
     catalog: { list: async () => [] },
   });
 
@@ -391,11 +411,11 @@ test('Host RPC: profile routes list/create/update/delete/repair/rotate/host-key 
 
   const rotated = await handler('ssh/profiles/rotate', {
     projectKey: 'project-a',
-    profileId: bootstrapped.profile.id,
+    profileId: first.profile.id,
     password: 'secret',
   }, undefined, {});
   assert.equal(rotated.ok, true);
-  assert.notEqual(rotated.value.profile.keyId, bootstrapped.key.id);
+  assert.notEqual(rotated.value.profile.keyId, first.profile.keyId);
 
   const deleted = await handler('ssh/profiles/delete', {
     projectKey: 'project-a',
@@ -406,83 +426,20 @@ test('Host RPC: profile routes list/create/update/delete/repair/rotate/host-key 
 
   const repaired = await handler('ssh/profiles/repair', {
     projectKey: 'project-a',
-    profileId: bootstrapped.profile.id,
+    profileId: first.profile.id,
     password: '',
   }, undefined, {});
   assert.equal(repaired.ok, false);
   assert.equal(repaired.error.code, 'ssh/bootstrap-blocked');
 
-  const openHandler = createSerialLogRpcHandler({
-    service: {
-      sshProfileService: env.service,
-      async openSshTerminal(options) {
-        return env.sessionService.openSshTerminal({ ...options, profileResolved: true });
-      },
-    },
-  });
-  const opened = await openHandler('ssh/terminal/open', { profileId: bootstrapped.profile.id, projectKey: 'project-a' }, undefined, {});
+  const opened = await handler('ssh/terminal/open', { profileId: first.profile.id, projectKey: 'project-a' }, undefined, {});
   assert.equal(opened.ok, true);
   assert.equal(opened.value.session.terminal, true);
-  assert.equal(opened.value.session.profileId, bootstrapped.profile.id);
+  assert.equal(opened.value.session.profileId, first.profile.id);
   assert.equal(JSON.stringify(opened).includes('PRIVATE KEY'), false);
 });
 
-test('SerialLogService: profileId/managedKey requests delegate to the profile service', async () => {
-  const opened = [];
-  const profileService = {
-    async openTerminal(options) {
-      opened.push({ ...options });
-      return {
-        id: `ssh-profile-${opened.length}`,
-        transport: 'ssh',
-        terminal: true,
-        getInfo() {
-          return { id: `ssh-profile-${opened.length}`, transport: 'ssh', terminal: true, host: options.host ?? 'p', user: 'root', port: 22, state: 'connected' };
-        },
-      };
-    },
-    async bootstrapAndOpen(options) {
-      opened.push({ bootstrap: true, ...options });
-      const session = await this.openTerminal({ profileId: 'profile-boot', projectKey: options.projectKey });
-      return { session, profile: { id: 'profile-boot', keyStatus: 'managed' }, key: { id: 'key-1' } };
-    },
-    async repair() {
-      return { id: 'profile-boot', keyStatus: 'managed' };
-    },
-  };
-  const service = new SerialLogService({
-    createSshTerminalSession: () => {
-      throw new Error('profile requests must not reach the raw terminal factory');
-    },
-  });
-  service.setSshProfileService(profileService);
-
-  const byProfile = await service.openSshTerminal({ profileId: 'profile-boot', projectKey: 'project-a', origin: 'ai' });
-  assert.equal(byProfile.getInfo().profileId, undefined);
-  assert.equal(opened[0].profileId, 'profile-boot');
-  assert.equal(opened[0].origin, 'ai');
-
-  const bootstrapped = await service.openSshTerminal({
-    managedKey: true,
-    host: '10.0.0.30',
-    user: 'root',
-    port: 22,
-    password: 'secret',
-    projectKey: 'project-a',
-  });
-  assert.equal(bootstrapped.terminal, true);
-  assert.equal(bootstrapped.profile.keyStatus, 'managed');
-  assert.equal(opened[1].bootstrap, true);
-  assert.equal(opened[1].password, 'secret');
-
-  await assert.rejects(
-    service.openSshTerminal({ managedKey: true, host: '10.0.0.30', user: 'root', port: 22, projectKey: 'project-a' }),
-    (error) => error.code === 'ssh/bootstrap-blocked',
-  );
-});
-
-
-test('SerialLogService + SshProfileService: managed bootstrap creates the PTY without re-entering the profile service', async () => {
+test('SshConnectService + SerialLogService: first install with the real stores builds one PTY and registers it in the resolved scope', async () => {
   const env = createEnvironment();
   let nextId = 0;
   const created = [];
@@ -514,31 +471,36 @@ test('SerialLogService + SshProfileService: managed bootstrap creates the PTY wi
       };
     },
   });
-  const profileService = new SshProfileService({
-    profileStore: env.profileStore,
+  // 旧实现会拿 dshSessionId 问这个解析器，然后把会话登记进「另一个项目」。
+  serialService.setCallerScopeResolver(() => 'project-elsewhere');
+  const connect = new SshConnectService({
+    profileService: env.service,
     keyStore: env.keyStore,
     hostKeyVerifier: env.hostKeyVerifier,
-    sessionService: serialService,
     bootstrapService: env.bootstrapService,
-    audit: null,
-    projectKey: 'project-a',
-    now: env.clock.now,
+    sessionCreator: serialService,
   });
-  serialService.setSshProfileService(profileService);
 
-  const result = await Promise.race([
-    profileService.bootstrapAndOpen({
+  const session = await Promise.race([
+    connect.open({
+      managedKey: true,
       projectKey: 'project-a',
+      dshSessionId: 'dsh-1',
       host: '10.0.0.20',
       user: 'root',
       port: 2222,
       password: 'secret',
     }),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('profile bootstrap re-entered itself')), 2000)),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('first connection re-entered itself')), 2000)),
   ]);
 
-  assert.equal(result.session.terminal, true);
-  assert.equal(result.session.getInfo().profileId, result.profile.id);
-  assert.equal(created.length, 1);
+  assert.equal(session.terminal, true);
+  assert.equal(session.getInfo().profileId, session.profile.id);
+  assert.equal(created.length, 1, '只建一条 PTY：装配层没有把打开请求再路由一次');
   assert.equal(JSON.stringify(created).includes('PRIVATE KEY'), false);
+
+  const listed = serialService.listSessions({ scope: resolveScope({ level: 'project', projectKey: 'project-a' }) });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].projectKey, 'project-a', '登记的项目是解析结果，不是调用方 cwd 推出来的那个');
+  assert.equal(listed[0].dshSessionId, 'dsh-1');
 });

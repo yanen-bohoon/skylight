@@ -85,7 +85,8 @@ async function boot() {
   const service = createFakeService();
   // Never touch the live plugin's %TEMP%/dsh-serial-log-cli.json discovery file.
   const discoveryFile = path.join(os.tmpdir(), `dsh-serial-log-cli-test-${randomUUID()}.json`);
-  const bridge = createSerialCliBridge({ service, discoveryFile });
+  const sshConnect = { open: (options) => service.openSshTerminal(options) };
+  const bridge = createSerialCliBridge({ service, sshConnect, discoveryFile });
   const endpoint = await bridge.ready;
   return { service, bridge, endpoint, discoveryFile };
 }

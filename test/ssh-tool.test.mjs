@@ -9,6 +9,7 @@ process.on('exit', () => { try { fs.rmSync(process.env.DSH_SERIAL_CLI_DISCOVERY_
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSshTerminalTool, registerSshTerminalTool } from '../host/ssh-tool.js';
+import { resolveScope } from '../host/project-scope.js';
 
 class FakeSshTerminalSession {
   constructor({
@@ -232,6 +233,8 @@ function createFakeService({ sessions = [], openError = null } = {}) {
       return true;
     },
   };
+  // 打开 SSH 的唯一入口是装配模块；测试里把它的 open 直接接到假会话服务上。
+  service.sshConnect = { open: (options) => service.openSshTerminal(options) };
   return service;
 }
 
@@ -272,9 +275,10 @@ test('ssh_terminal: definition exposes the SSH actions and no local shell action
   assert.equal(typeof tool.output.render, 'function');
 });
 
-test('ssh_terminal open: forwards only supplied options and returns the SSH session info', async () => {
+test('ssh_terminal open: forwards only supplied options plus the caller scope and returns the SSH session info', async () => {
   const service = createFakeService();
-  const tool = createSshTerminalTool({ service });
+  const tool = createSshTerminalTool({ service, sshConnect: service.sshConnect });
+  const scope = resolveScope({});
 
   const minimal = await tool.execute({ action: 'open', host: ' example.com ', user: ' alice ' }, {});
   assert.equal(minimal.ok, true);
@@ -283,6 +287,7 @@ test('ssh_terminal open: forwards only supplied options and returns the SSH sess
     host: 'example.com',
     user: 'alice',
     channel: 'tool',
+    scope,
   }]);
   assert.deepEqual(minimal.session, {
     id: 'ssh-1',
@@ -314,6 +319,7 @@ test('ssh_terminal open: forwards only supplied options and returns the SSH sess
     cols: 100,
     rows: 40,
     channel: 'tool',
+    scope,
   }]);
 });
 
@@ -334,18 +340,15 @@ test('ssh_terminal open: validates required fields and maps service errors', asy
     assert.equal(result.error.code, 'tool/invalid-arguments', JSON.stringify(args));
   }
 
-  const authTool = createSshTerminalTool({
-    service: createFakeService({
-      openError: Object.assign(new Error('Permission denied (publickey)'), { code: 'ssh/auth-failed' }),
-    }),
+  const authService = createFakeService({
+    openError: Object.assign(new Error('Permission denied (publickey)'), { code: 'ssh/auth-failed' }),
   });
+  const authTool = createSshTerminalTool({ service: authService, sshConnect: authService.sshConnect });
   const auth = await authTool.execute({ action: 'open', host: 'h', user: 'u' }, {});
   assert.equal(auth.ok, false);
   assert.equal(auth.error.code, 'ssh/auth-failed');
-
-  const genericTool = createSshTerminalTool({
-    service: createFakeService({ openError: new Error('spawn failed') }),
-  });
+  const genericService = createFakeService({ openError: new Error('spawn failed') });
+  const genericTool = createSshTerminalTool({ service: genericService, sshConnect: genericService.sshConnect });
   const generic = await genericTool.execute({ action: 'open', host: 'h', user: 'u' }, {});
   assert.equal(generic.error.code, 'ssh/terminal-open-failed');
 });

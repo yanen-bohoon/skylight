@@ -295,6 +295,7 @@ function sessionNotFoundCopy(sessionId) {
  * @param {{
  *   service: object,
  *   flashTool?: object | null,
+ *   sshConnect?: { open: Function } | null,
  *   host?: string,
  *   port?: number,
  *   token?: string,
@@ -306,6 +307,7 @@ function sessionNotFoundCopy(sessionId) {
 export function createSerialCliBridge({
   service,
   flashTool = null,
+  sshConnect = null,
   resolveCallerScope = null,
   host = '127.0.0.1',
   port = 0,
@@ -416,31 +418,22 @@ export function createSerialCliBridge({
         return { ok: true, action, session: sessionInfo(session) };
       }
       if (action === 'ssh-open') {
-        if (typeof service.openSshTerminal !== 'function') {
+        if (sshConnect === null || typeof sshConnect.open !== 'function') {
           return failure('ssh/unavailable', 'serial service cannot open an SSH terminal');
         }
         // Same derivation as the RPC funnel: a caller that names a DSH Session
         // gets the project the Host resolves for it, so a session opened from
-        // here lands where the panel will look for it.
-        const dshSessionId = typeof payload.dshSessionId === 'string' && payload.dshSessionId.trim() !== ''
-          ? payload.dshSessionId.trim()
-          : null;
-        const derived = dshSessionId !== null && typeof resolveCallerScope === 'function'
-          ? resolveCallerScope(dshSessionId)
-          : null;
-        const projectKey = typeof derived === 'string' && derived !== ''
-          ? derived
-          : (typeof payload.projectKey === 'string' && payload.projectKey !== '' ? payload.projectKey : undefined);
-        const options = { host: payload.host, user: payload.user, channel: 'cli' };
+        // here lands where the panel will look for it. `scope` is resolved once
+        // above and travels with the request — the assembly layer registers the
+        // session in exactly that project.
+        const options = { host: payload.host, user: payload.user, channel: 'cli', scope };
         const port = Number(payload.port);
         if (Number.isInteger(port) && port > 0) options.port = port;
-        if (dshSessionId !== null) options.dshSessionId = dshSessionId;
-        if (projectKey !== undefined) options.projectKey = projectKey;
         for (const key of ['identityFile', 'password', 'profileId', 'alias']) {
           if (typeof payload[key] === 'string' && payload[key] !== '') options[key] = payload[key];
         }
         if (payload.managedKey === true) options.managedKey = true;
-        const session = await service.openSshTerminal(options);
+        const session = await sshConnect.open(options);
         return { ok: true, action, session: sessionInfo(session) };
       }
       if (action === 'close') {

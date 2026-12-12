@@ -12,6 +12,7 @@ import {
   createSerialLogFetchHandler,
   createSerialLogRpcHandler,
 } from '../host/rpc.js';
+import { resolveScope } from '../host/project-scope.js';
 
 const PORTS = [
   {
@@ -738,8 +739,9 @@ test('session/current returns the active session info or null', async () => {
 test('ssh/terminal/open validates and forwards normalized SSH options and returns the session', async () => {
   let openedOptions;
   const handler = createSerialLogRpcHandler({
-    service: {
-      async openSshTerminal(options) {
+    service: {},
+    sshConnect: {
+      async open(options) {
         openedOptions = options;
         return {
           getInfo: () => ({
@@ -776,6 +778,7 @@ test('ssh/terminal/open validates and forwards normalized SSH options and return
     password: 'secret',
     maxLines: 500,
     channel: 'panel',
+    scope: resolveScope({}),
   });
   assert.deepEqual(result, {
     ok: true,
@@ -796,8 +799,9 @@ test('ssh/terminal/open validates and forwards normalized SSH options and return
 test('ssh/terminal/open rejects malformed hosts, users, ports, identity files, and limits', async () => {
   let called = false;
   const handler = createSerialLogRpcHandler({
-    service: {
-      async openSshTerminal() {
+    service: {},
+    sshConnect: {
+      async open() {
         called = true;
         throw new Error('must not be called');
       },
@@ -835,8 +839,9 @@ test('ssh/terminal/open rejects malformed hosts, users, ports, identity files, a
 
 test('ssh/terminal/open passes through SSH error codes and reports unavailable or unknown failures', async () => {
   const authFailure = createSerialLogRpcHandler({
-    service: {
-      async openSshTerminal() {
+    service: {},
+    sshConnect: {
+      async open() {
         throw Object.assign(new Error('Permission denied (publickey)'), { code: 'ssh/auth-failed' });
       },
     },
@@ -847,8 +852,9 @@ test('ssh/terminal/open passes through SSH error codes and reports unavailable o
   assert.match(auth.error.message, /Permission denied/);
 
   const genericFailure = createSerialLogRpcHandler({
-    service: {
-      async openSshTerminal() {
+    service: {},
+    sshConnect: {
+      async open() {
         throw new Error('spawn failed');
       },
     },
