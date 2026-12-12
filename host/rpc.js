@@ -543,10 +543,9 @@ function validateTerminalInputPayload(payload) {
     return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: 'ssh/terminal/input requires a non-empty sessionId' };
   }
 
-  const encoding = payload.encoding === undefined ? 'utf8' : payload.encoding;
-  const decoded = decodeWriteData({ data: payload.data, encoding });
+  const decoded = decodeWriteData({ data: payload.data, encoding: payload.encoding });
   if (!decoded.ok) return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: decoded.message };
-  return { ok: true, value: { sessionId, data: decoded.bytes, encoding } };
+  return { ok: true, value: { sessionId, data: decoded.bytes } };
 }
 
 function validateTerminalResizePayload(payload) {
@@ -608,7 +607,7 @@ function validateWritePayload(payload) {
     return { ok: false, message: 'session/write requires a non-empty sessionId' };
   }
 
-  const decoded = decodeWriteData({ data: payload.data, encoding: payload.encoding ?? 'utf8' });
+  const decoded = decodeWriteData({ data: payload.data, encoding: payload.encoding });
   if (!decoded.ok) return { ok: false, message: decoded.message };
   return { ok: true, value: { sessionId, data: decoded.bytes } };
 }

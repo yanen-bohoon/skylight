@@ -36,8 +36,11 @@ function reject(code, message) {
  * @param {{ data?: unknown, encoding?: string, maxBytes?: number }} input
  * @returns {{ ok: true, bytes: Buffer } | { ok: false, code: string, message: string }}
  */
-export function decodeWriteData({ data, encoding = 'utf8', maxBytes = MAX_WRITE_BYTES } = {}) {
-  const canonical = CANONICAL_ENCODING[encoding];
+export function decodeWriteData({ data, encoding = null, maxBytes = MAX_WRITE_BYTES } = {}) {
+  // `null` 与 `undefined` 同义：调用方「没给 encoding」，按默认 utf8 走。
+  // 这句话只在这里说一次——入口里各写一遍 `?? 'utf8'` 正是同一份 data 在不同入口
+  // 结论不一的老病（`{ data, encoding: null }` 曾在一半入口被拒、另一半被接受）。
+  const canonical = CANONICAL_ENCODING[encoding ?? 'utf8'];
   if (canonical === undefined) {
     return reject('write/invalid-encoding', `encoding must be one of ${WRITE_ENCODINGS.join(', ')}`);
   }

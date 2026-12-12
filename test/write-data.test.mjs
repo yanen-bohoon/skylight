@@ -21,6 +21,9 @@ const ACCEPTED = [
   { name: 'utf8 默认', input: { data: 'AT\r\n' }, hex: '41540d0a' },
   { name: 'utf8 多字节', input: { data: '欢迎' }, hex: hex(Buffer.from('欢迎', 'utf8')) },
   { name: 'text 是 utf8 的旧名', input: { data: 'AT', encoding: 'text' }, hex: '4154' },
+  // 「没提供 encoding」有两种写法，语义只有一种：都按默认 utf8。
+  { name: 'encoding:null 等于没给', input: { data: 'AT\r\n', encoding: null }, hex: '41540d0a' },
+  { name: 'encoding:undefined 等于没给', input: { data: 'AT\r\n', encoding: undefined }, hex: '41540d0a' },
   { name: 'hex 小写', input: { data: '410a', encoding: 'hex' }, hex: '410a' },
   { name: 'hex 大写', input: { data: 'FFee', encoding: 'hex' }, hex: 'ffee' },
   { name: 'hex 容忍空白', input: { data: ' 41\t0A\n', encoding: 'hex' }, hex: '410a' },
@@ -41,6 +44,7 @@ test('write-data: 四种编码的合法输入解出同一份字节', () => {
 
 const REJECTED = [
   { name: '未知编码', input: { data: 'x', encoding: 'utf16' }, code: 'write/invalid-encoding' },
+  { name: '空字符串编码', input: { data: 'x', encoding: '' }, code: 'write/invalid-encoding' },
   { name: '编码不是字符串', input: { data: 'x', encoding: 7 }, code: 'write/invalid-encoding' },
   { name: 'hex 奇数位', input: { data: 'abc', encoding: 'hex' }, code: 'write/invalid-data' },
   { name: 'hex 非十六进制', input: { data: 'zz', encoding: 'hex' }, code: 'write/invalid-data' },
@@ -97,11 +101,15 @@ const SHARED_CASES = [
   { name: 'hex 带空格', payload: { data: '41 0D 0A', encoding: 'hex' }, hex: '410d0a' },
   { name: 'base64', payload: { data: 'QVQNCg==', encoding: 'base64' }, hex: '41540d0a' },
   { name: '字节数组', payload: { data: [0x41, 0x0d, 0x0a] }, hex: '410d0a' },
+  // 五入口一致性的重点一行：`encoding: null` 以前在 RPC 两个端点上结论相反
+  // （ssh/terminal/input 拒、session/write 收），CLI 与工具也各说一套。
+  { name: 'encoding:null', payload: { data: 'AT\r\n', encoding: null }, hex: '41540d0a' },
 ];
 
 const SHARED_REJECTS = [
   { name: 'hex 奇数位', payload: { data: 'abc', encoding: 'hex' } },
   { name: '未知编码', payload: { data: 'x', encoding: 'utf16' } },
+  { name: '空字符串编码', payload: { data: 'x', encoding: '' } },
   { name: '空 data', payload: { data: '' } },
   { name: '超上限', payload: { data: 'a'.repeat(MAX_WRITE_BYTES + 1) } },
 ];
@@ -169,9 +177,9 @@ async function bootCli(service, discoveryFile) {
   return { bridge, call };
 }
 
-test('write-data: 同一份 data 在四个入口解出同一份字节', async () => {
-  const entries = entriesOf();
-  const cliService = {
+/** CLI 的两个写动作：只记录最终送到会话的字节。 */
+function cliCaptureOf(entries) {
+  return {
     async write(sessionId, data) {
       entries.cliWrite.push(data);
       return { bytesWritten: data.length };
@@ -183,15 +191,21 @@ test('write-data: 同一份 data 在四个入口解出同一份字节', async ()
       },
     }),
   };
+}
+
+function clearCaptures(entries) {
+  for (const captured of [entries.rpcWrite, entries.sshInput, entries.toolWrite, entries.cliWrite, entries.cliSshWrite]) {
+    captured.length = 0;
+  }
+}
+
+test('write-data: 同一份 data 在四个入口解出同一份字节', async () => {
+  const entries = entriesOf();
   const discoveryFile = path.join(os.tmpdir(), `dsh-write-data-${randomUUID()}.json`);
-  const cli = await bootCli(cliService, discoveryFile);
+  const cli = await bootCli(cliCaptureOf(entries), discoveryFile);
   try {
     for (const entry of SHARED_CASES) {
-      entries.rpcWrite.length = 0;
-      entries.sshInput.length = 0;
-      entries.toolWrite.length = 0;
-      entries.cliWrite.length = 0;
-      entries.cliSshWrite.length = 0;
+      clearCaptures(entries);
 
       const { rpcSerial, rpcSsh, toolResult } = await entries.run(entry.payload);
       const cliSerial = await cli.call({ action: 'write', sessionId: 's1', ...entry.payload });
@@ -223,27 +237,11 @@ test('write-data: 同一份 data 在四个入口解出同一份字节', async ()
 
 test('write-data: 同一份非法 data 在四个入口同样被拒', async () => {
   const entries = entriesOf();
-  const cliService = {
-    async write(sessionId, data) {
-      entries.cliWrite.push(data);
-      return { bytesWritten: data.length };
-    },
-    getSshTerminalSession: () => ({
-      async write(data) {
-        entries.cliSshWrite.push(data);
-        return { bytesWritten: data.length };
-      },
-    }),
-  };
   const discoveryFile = path.join(os.tmpdir(), `dsh-write-data-reject-${randomUUID()}.json`);
-  const cli = await bootCli(cliService, discoveryFile);
+  const cli = await bootCli(cliCaptureOf(entries), discoveryFile);
   try {
     for (const entry of SHARED_REJECTS) {
-      entries.rpcWrite.length = 0;
-      entries.sshInput.length = 0;
-      entries.toolWrite.length = 0;
-      entries.cliWrite.length = 0;
-      entries.cliSshWrite.length = 0;
+      clearCaptures(entries);
 
       const { rpcSerial, rpcSsh, toolResult } = await entries.run(entry.payload);
       const cliSerial = await cli.call({ action: 'write', sessionId: 's1', ...entry.payload });
@@ -269,6 +267,43 @@ test('write-data: 同一份非法 data 在四个入口同样被拒', async () =>
         assert.equal(captured.length, 0, `${label} 被拒后不该写到会话（${entry.name}）`);
       }
     }
+  } finally {
+    await cli.bridge.dispose();
+  }
+});
+
+/**
+ * CLI 以前零校验透传：空 data、非法 encoding、奇数位 hex 都会「成功地」写出去。
+ * 解码统一后它必须和其他入口一样被拒，而且回的是 CLI 自己的码与自己那份文案——
+ * 只断言「有 code」等于没断言，所以这里把 code 与文案都钉住。
+ */
+test('write-data: CLI 的非法写入精确回 cli/validation-failed', async () => {
+  const entries = entriesOf();
+  const discoveryFile = path.join(os.tmpdir(), `dsh-write-data-cli-code-${randomUUID()}.json`);
+  const cli = await bootCli(cliCaptureOf(entries), discoveryFile);
+  const cases = [
+    { name: '空 data', payload: { data: '' }, message: /must not be empty/ },
+    { name: '奇数位 hex', payload: { data: 'abc', encoding: 'hex' }, message: /even number of hexadecimal digits/ },
+    { name: '非法 encoding', payload: { data: 'x', encoding: 'utf16' }, message: /encoding must be one of/ },
+    { name: '超上限', payload: { data: 'a'.repeat(MAX_WRITE_BYTES + 1) }, message: /exceeds \d+ bytes/ },
+  ];
+  try {
+    for (const action of ['write', 'ssh-write']) {
+      for (const entry of cases) {
+        clearCaptures(entries);
+        const body = await cli.call({
+          action,
+          sessionId: action === 'write' ? 's1' : 'ssh-1',
+          ...entry.payload,
+        });
+        const label = `CLI ${action} · ${entry.name}`;
+        assert.equal(body.ok, false, `${label}: ${JSON.stringify(body)}`);
+        assert.equal(body.error.code, 'cli/validation-failed', `${label}: ${JSON.stringify(body)}`);
+        assert.match(body.error.message, entry.message, `${label}: 文案应当来自解码器那一份`);
+      }
+    }
+    assert.deepEqual(entries.cliWrite, [], 'CLI write 被拒后不该把原字符串透传出去');
+    assert.deepEqual(entries.cliSshWrite, [], 'CLI ssh-write 被拒后不该写到终端');
   } finally {
     await cli.bridge.dispose();
   }

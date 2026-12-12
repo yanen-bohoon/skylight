@@ -178,7 +178,7 @@ function parseArgs(args = {}) {
   let data;
   if (args.action === 'write') {
     // 解码在这里做：先验 data 再看会话，和改前「hex 先校验、再找会话」的顺序一致。
-    const decoded = decodeWriteData({ data: args.data, encoding: args.encoding ?? 'utf8' });
+    const decoded = decodeWriteData({ data: args.data, encoding: args.encoding });
     if (!decoded.ok) return { ok: false, result: failure('session/validation-failed', decoded.message) };
     data = decoded.bytes;
   }
