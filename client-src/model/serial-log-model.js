@@ -6,10 +6,9 @@ import { errorMessage, defaultSshDraftStorage } from '../lib/settings-helpers.js
 import { DEFAULT_BAUD_RATE, EMPTY_LINES, HISTORY_LINES_PER_SESSION, SETTINGS_DEFAULTS, SETTINGS_KEYS } from '../lib/settings-constants.js';
 import { EMPTY_SERIAL_SNAPSHOT } from '../lib/snapshots.js';
 import { EMPTY_GUARD } from '../lib/snapshots.js';
-import { trimmedScrollTop } from '../lib/log-viewport.js';
 import {
   COPY_TTL_MS, DATA_NOTIFY_INTERVAL_MS, DEFAULT_PRESENCE_POLICY, DEFAULT_RECONNECT_DELAYS_MS, DRAFT_CARD_PREFIX,
-  FREEZE_TIMEOUT_MS, LAYOUTS, LINE_ENDINGS, LOG_ROW_HEIGHT,
+  FREEZE_TIMEOUT_MS, LAYOUTS, LINE_ENDINGS,
   NEW_SESSION_CARD_ID, RESTORED_BANNER_TTL_MS, SEND_MODES, SSH_AUTH_MODES, SSH_DEFAULT_PORT, SSH_DRAFT_CARD_ID,
   SSH_DRAFT_STORAGE_KEY, SSH_LOGIN_DRAFT, SSH_PORT_MAX, SSH_PORT_MIN, SSH_TERMINAL_DEFAULT_COLS,
   SSH_TERMINAL_DEFAULT_ROWS, SSH_TERMINAL_STREAM_PATH, STREAM_SILENT_TIMEOUT_MS,
@@ -24,6 +23,7 @@ import {
   draftSendState, sessionFilterCount,
 } from '../lib/model-normalizers.js';
 import { buildSessionView, lineId, visibleLines, EMPTY_SESSION_VIEW } from './session-view.js';
+import { SerialLogViewport } from './serial-log-viewport.js';
 import { SshProfileModel } from './ssh-profile-model.js';
 import { CardLayoutState } from './card-layout-state.js';
 import { HistoryBrowserModel } from './history-browser-model.js';
@@ -963,7 +963,8 @@ export class SerialLogModel {
       : SETTINGS_DEFAULTS.maxLines;
     const transport = info.transport === 'ssh' ? 'ssh' : 'serial';
     const state = info.state ?? 'connected';
-    return {
+    const viewport = new SerialLogViewport();
+    const record = {
       id: info.id,
       transport,
       path: transport === 'ssh' ? '' : info.path,
@@ -1003,19 +1004,13 @@ export class SerialLogModel {
       paused: false,
       autoScroll: true,
       hexView: false,
-      // 视口渲染只画看得见的行，所以界面必须把「滚到哪、视口多高、行高多少」报
-      // 回来：行高固定，`logScrollTop ÷ 行高` 就是屏幕首行下标。0 表示还没量过。
-      logScrollTop: 0,
-      logViewportHeight: 0,
-      // 行高由界面按真实 DOM 复核，CSS 被覆盖（主题/用户样式）时几何跟着实测值走。
-      logRowHeight: LOG_ROW_HEIGHT,
-      // 环形缓冲满时最老的 k 行被裁掉：视口按 scrollTop 定位，前面少了 k 行就要
-      // 把滚动位置一起往回挪，读者才不会觉得内容自己在动。token 只在真裁掉行时
-      // 递增，面板靠它决定要不要把修正后的位置写回 DOM。
-      logTrimToken: 0,
-      // True while the paint follows the newest line; false once the human
-      // scrolls up. 几何本身只看 scrollTop，这个标志只决定「要不要贴住尾部」。
-      logFollow: true,
+      // 滚动几何归 SerialLogViewport（该滚到哪、行高、裁行 token）。这里只留转发
+      // 读口：视图投影与快照消费者仍按旧字段名读，模型不再自己记第二份。
+      get logScrollTop() { return viewport.scrollTop; },
+      get logViewportHeight() { return viewport.viewportHeight; },
+      get logRowHeight() { return viewport.rowHeight; },
+      get logTrimToken() { return viewport.trimToken; },
+      get logFollow() { return viewport.follow; },
       // 两个数分开存：`droppedLines` 只表示真丢，`archivedLines` 只表示可从
       // 日志文件补回的已归档行（见 serial-session 的账本）。
       droppedLines: 0,
@@ -1080,6 +1075,9 @@ export class SerialLogModel {
       autoReconnect: this.#settings.autoReconnect !== false,
       maxLines,
     };
+    // 视口对象是几何的唯一所有者；不可枚举，免得它混进会话记录的快照/序列化视野。
+    Object.defineProperty(record, 'viewport', { value: viewport });
+    return record;
   }
 
   #mergeRecordInfo(record, info) {
@@ -1311,10 +1309,7 @@ export class SerialLogModel {
       record.pendingLineCount = record.paused ? record.lines.length : 0;
       // 快照整条替换了缓冲：旧的滚动位置可能落在线尾之外，夹回来。（不夹的话渲染
       // 窗口会被夹到尾部、DOM 的滚动条又被浏览器夹回底部，读者被静默弹到底部。）
-      record.logScrollTop = Math.min(
-        record.logScrollTop,
-        Math.max(0, record.lines.length * record.logRowHeight - record.logViewportHeight),
-      );
+      record.viewport.clampToBuffer(record.lines.length);
       // 选中集合跟着新缓冲对账：整条替换是唯一需要全表核对的地方。
       this.#pruneSelection(record);
       this.#applyDropCounts(record, frame);
@@ -3751,8 +3746,7 @@ toggleSession = (cardId) => {
     record.copyStatus = '';
     // A cleared pane starts fresh: leaving this behind would keep a viewport
     // scrolled into a buffer that no longer exists, with no hint in the UI.
-    record.logScrollTop = 0;
-    record.logFollow = true;
+    record.viewport.reset();
     // 清空是用户对“已经发生的丢失”的确认：丢行提示复位，但流基线保留——
     // 否则清空后的下一帧会被当成新基线，把之后的缺口吞掉。
     record.streamGapLines = 0;
@@ -3831,36 +3825,42 @@ toggleSession = (cardId) => {
    * 「画哪几行」必须由真实的滚动位置决定；行高固定，`scrollTop ÷ 行高` 就是屏幕
    * 首行。`following` 只决定新行到达时面板要不要贴住尾部，不决定画哪一段——关掉
    * 「自动滚动」后浏览器不再贴尾，窗口必须跟着 scrollTop 走，否则整屏空白。
+   *
+   * 决策与记账都在会话的视口对象里：传了 element 就由它调注入的测量函数量行高。
    */
   setLogViewport = (sessionId, view = {}) => {
     if (this.#disposed) return;
     const record = this.#target(sessionId);
     if (record === null || view === null || typeof view !== 'object') return;
-    const scrollTop = Number.isFinite(view.scrollTop)
-      ? Math.max(0, Math.round(view.scrollTop))
-      : record.logScrollTop;
-    const height = Number.isFinite(view.height)
-      ? Math.max(0, Math.round(view.height))
-      : record.logViewportHeight;
-    // 行高按真实 DOM 复核：只要和当前值有实质差异就采信（存在 0.01px 的死区，
-    // 免得浮点噪声把几何搓来搓去）。27.4px 这种分数行高必须被采纳——取整会让
-    // 「scrollTop ÷ 行高」系统性偏移（500000px 处差 270 行）。
-    const measured = Number.isFinite(view.rowHeight) && view.rowHeight > 0 ? view.rowHeight : null;
-    const rowHeight = measured !== null && Math.abs(measured - record.logRowHeight) > 0.01
-      ? Math.round(measured * 100) / 100
-      : record.logRowHeight;
-    const following = view.following === undefined ? record.logFollow : view.following === true;
-    if (scrollTop === record.logScrollTop
-      && height === record.logViewportHeight
-      && rowHeight === record.logRowHeight
-      && following === record.logFollow) return;
-    record.logScrollTop = scrollTop;
-    record.logViewportHeight = height;
-    record.logRowHeight = rowHeight;
-    record.logFollow = following;
-    // 滚动每秒几十次，所以只替换这一条会话的视图（#publishSessionView），不重建
-    // 整份快照：2 万行时整份重建要好几毫秒，滚动手感直接归零。
-    this.#publishSessionView(record);
+    // 滚动每秒几十次，只有几何真变了才替换这一条会话的视图（#publishSessionView），
+    // 不重建整份快照：2 万行时整份重建要好几毫秒，滚动手感直接归零。
+    if (record.viewport.report(view)) this.#publishSessionView(record);
+  };
+
+  /**
+   * 面板每次提交后的两个动作：裁行补偿写回 + 跟随时贴尾。
+   *
+   * 面板只把元素交过来，位置由视口对象算、经注入的写回函数落到 DOM；模型不碰
+   * DOM，也不再自己记一份 scrollTop。
+   */
+  syncLogViewport = (sessionId, element) => {
+    if (this.#disposed) return { writtenBack: false, pinned: false };
+    const record = this.#target(sessionId);
+    if (record === null) return { writtenBack: false, pinned: false };
+    return record.viewport.sync(element, {
+      autoScroll: record.autoScroll,
+      paused: record.paused,
+    });
+  };
+
+  /** 「跳到底部」：恢复跟随、写到底部并让结果回到视图（见 SerialLogViewport.jumpToTail）。 */
+  jumpLogToTail = (sessionId, element) => {
+    if (this.#disposed) return false;
+    const record = this.#target(sessionId);
+    if (record === null) return false;
+    const changed = record.viewport.jumpToTail(element);
+    if (changed) this.#publishSessionView(record);
+    return changed;
   };
 
   /**
@@ -3890,14 +3890,10 @@ toggleSession = (cardId) => {
    *
    * 视口是按 `scrollTop ÷ 行高` 定位的：前面少掉 k 行而滚动位置不动，正在读的那
    * 一屏就会每帧上窜 k 行。旧实现靠「锚点行始终是画出来的第一行」天然免疫，视口
-   * 方案必须显式补这一刀，否则洪水下锚定等于没锚。
+   * 方案必须显式补这一刀，否则洪水下锚定等于没锚。补偿与 token 都归视口对象。
    */
   #noteTrimmedFront(record, dropped) {
-    if (!(dropped > 0)) return;
-    if (record.logFollow === false) {
-      record.logScrollTop = trimmedScrollTop(record.logScrollTop, dropped, record.logRowHeight);
-    }
-    record.logTrimToken += 1;
+    record.viewport.noteTrimmed(dropped);
   }
 
   /** 选中集合与缓冲对账（只在整条替换时用：追加路径按裁剪逐条删）。 */

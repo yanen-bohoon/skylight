@@ -8,7 +8,7 @@ import { NO_MODEL, NO_WORKBENCH_MODEL } from '../lib/no-model.js';
 import { PANEL_CSS } from '../lib/panel-css.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
 import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
-import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable, syncLogScrollWriteBacks } from './log-view.js';
+import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
 import { renderTerminalPane, syncPaneActionRows } from './terminal-view.js';
 import { activeSearchInput } from './ui-state.js';
@@ -459,26 +459,16 @@ function SerialLogPanel(props) {
   if (!(logRefs.current instanceof Map)) logRefs.current = new Map();
   if (!(cliRefs.current instanceof Map)) cliRefs.current = new Map();
   if (!(composerRefs.current instanceof Map)) composerRefs.current = new Map();
-  // 贴住尾部：只有「跟随」成立时才把滚动条放到底。判据与渲染共用快照里的
-  // `logFollowing`——渲染按它决定画尾部，这里按它贴尾，两处读同一个派生值，不会
-  // 出现「按跟随画、却没人贴尾」的整屏空白（review B1）。
-  // 用 layout effect：写 scrollTop 必须发生在 paint 之前，否则那一帧先按旧位置画。
+  // 贴尾与裁行补偿都归会话的视口对象：面板只把元素交过去，位置由它算、经注入的
+  // 写回函数落到 DOM。用 layout effect：写 scrollTop 必须发生在 paint 之前，否则
+  // 那一帧先按旧位置画。元素没挂载（后台 pane）时视口对象不消费裁行 token，等它
+  // 挂上来再补。
   useLayoutEffectSafe(() => {
     for (const session of logSnapshot.sessions) {
-      if (!session.logFollowing) continue;
       const element = logRefs.current.get(session.id);
-      if (element !== null && element !== undefined) element.scrollTop = element.scrollHeight;
+      if (element === null || element === undefined) continue;
+      logModel.syncLogViewport(session.id, element);
     }
-    return undefined;
-  }, [logSnapshot.sessions, logSnapshot.panes, logSnapshot.activeSessionId]);
-  // 环形缓冲满时最老的行被裁掉：模型已经把滚动位置往回挪了 k 行，这里负责把它写回
-  // DOM——浏览器不会因为内容变短就动滚动条，不写回来读者那一屏就会每帧上窜。token
-  // 只在真裁掉行时变，平时一次都不写，不和用户自己的滚动抢。
-  const trimTokens = useRefSafe(null);
-  if (!(trimTokens.current instanceof Map)) trimTokens.current = new Map();
-  useLayoutEffectSafe(() => {
-    // 接线只有这一句：决策与写入都在 syncLogScrollWriteBacks 里（可单测）。
-    syncLogScrollWriteBacks(logSnapshot.sessions, logRefs.current, trimTokens.current);
     return undefined;
   }, [logSnapshot.sessions, logSnapshot.panes, logSnapshot.activeSessionId]);
   // 视口高度只能靠观察器：拖分栏、拖窗口、收起侧栏都不产生 scroll 事件，只从

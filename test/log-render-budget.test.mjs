@@ -35,7 +35,7 @@ const FRAME_BUDGET_MS = 8;
 // ui/log-view.js 在 bundle 里从 loader 边界拿 h；单独 import 它时由测试把 h 放进
 // 全局，这样才能对合成会话调渲染函数（client-src-isolation 也是这么单独 import 的）。
 globalThis.h = createElement;
-const { renderLogViewport, applyLogScrollWriteBack, observeLogResize, syncLogScrollWriteBacks } = await import('../client-src/ui/log-view.js');
+const { renderLogViewport, observeLogResize } = await import('../client-src/ui/log-view.js');
 
 const syntheticBooted = boot({ router: makeRouter() });
 syntheticBooted.locales.setActive('zh');
@@ -596,19 +596,36 @@ test('缓冲满 + 上滚 + 洪水：裁行补偿把位置一起往回挪，视�
   }
 });
 
-test('裁行补偿的写回是纯决策 + 一次 DOM 写入（token 没变就不碰滚动条）', () => {
-  const fakeElement = { scrollTop: 1234 };
-  const view = { logTrimToken: 7, logScrollTop: 5400, logFollow: false };
-  // token 相同 → 不写（用户自己的滚动不能被抢）。
-  assert.equal(applyLogScrollWriteBack(fakeElement, 7, view), false);
-  assert.equal(fakeElement.scrollTop, 1234);
-  // token 变了 → 写到模型算好的位置。
-  assert.equal(applyLogScrollWriteBack(fakeElement, 6, view), true);
-  assert.equal(fakeElement.scrollTop, 5400);
-  // 跟随时窗口本来就贴尾，不做补偿。
-  assert.equal(applyLogScrollWriteBack(fakeElement, 6, { ...view, logFollow: true }), false);
-  // 没有元素（还没挂载）→ 不写，也不崩。
-  assert.equal(applyLogScrollWriteBack(null, 6, view), false);
+test('裁行补偿的写回经视口对象落到 DOM：token 没变就不碰滚动条', async () => {
+  const fed = Array.from({ length: 2000 }, (_, index) => lineOf(index));
+  const booted = await floodedSession(fed);
+  scrollTo(booted, { top: 1000 * LOG_ROW_HEIGHT, height: 2000 * LOG_ROW_HEIGHT, client: 400 });
+  assert.equal(sessionById(booted).logFollow, false, 'scrolled up first');
+
+  // 30 行/帧 → 每帧裁掉最老的 30 行：位置往回挪、token 失效，面板把元素交过来写回。
+  emitData(booted, 's1', Array.from({ length: 30 }, (_, index) => ({
+    text: lineOf(2000 + index), hostTime: 2000 + index,
+  })));
+  const element = { scrollTop: 1234 };
+  const result = booted.logModel.syncLogViewport('s1', element);
+  assert.equal(result.writtenBack, true);
+  assert.equal(result.pinned, false);
+  assert.equal(element.scrollTop, sessionById(booted).logScrollTop, '修正后的位置写回 DOM');
+
+  // 同一 token 再来一次 → 不再写（不抢用户自己的滚动）。
+  element.scrollTop = 42;
+  const repeated = booted.logModel.syncLogViewport('s1', element);
+  assert.equal(repeated.writtenBack, false);
+  assert.equal(repeated.pinned, false);
+  assert.equal(element.scrollTop, 42);
+
+  // 元素还没挂载（后台 pane）→ 不消费 token，等挂上来再补。
+  emitData(booted, 's1', Array.from({ length: 30 }, (_, index) => ({
+    text: lineOf(2030 + index), hostTime: 2030 + index,
+  })));
+  assert.equal(booted.logModel.syncLogViewport('s1', null).writtenBack, false);
+  assert.equal(booted.logModel.syncLogViewport('s1', element).writtenBack, true, 'token 留到元素挂载后重试');
+  assert.equal(element.scrollTop, sessionById(booted).logScrollTop);
 
   assert.equal(trimmedScrollTop(5400, 30, LOG_ROW_HEIGHT), 5400 - 30 * 27);
   assert.equal(trimmedScrollTop(100, 30, LOG_ROW_HEIGHT), 0, 'never goes negative');
@@ -1133,31 +1150,14 @@ test('分数行高不被取整：27.4px 下 500000px 处仍是同一行（差 27
   assert.ok(Math.abs(covered - lineCount * rowHeight) < 1, `covered ${covered} vs buffer ${lineCount * rowHeight}`);
 });
 
-test('面板 effect → 写回函数的接线有守门（评审 M10）', () => {
-  // ① 纯函数入口：真写、token 记账、元素缺失时留待重试。
-  const logRefs = new Map();
-  const tokens = new Map();
-  const element = { scrollTop: 100 };
-  logRefs.set('s1', element);
-  const session = { id: 's1', logTrimToken: 3, logScrollTop: 5000, logFollow: false };
-  assert.deepEqual(syncLogScrollWriteBacks([session], logRefs, tokens), ['s1']);
-  assert.equal(element.scrollTop, 5000, 'the corrected position reached the DOM');
-  assert.equal(tokens.get('s1'), 3);
-  // 同一 token 再来一次 → 不再写（不抢用户自己的滚动）。
-  element.scrollTop = 42;
-  assert.deepEqual(syncLogScrollWriteBacks([session], logRefs, tokens), []);
-  assert.equal(element.scrollTop, 42);
-  // 元素还没挂载（后台 pane）→ 不记账，等挂上来再补。
-  logRefs.delete('s1');
-  assert.deepEqual(syncLogScrollWriteBacks([{ ...session, logTrimToken: 4 }], logRefs, tokens), []);
-  assert.equal(tokens.get('s1'), 3, 'token 没记下，下一帧会重试');
-  // ② 面板真的调它：layout effect 里就这一句。
+test('面板 effect 把元素交给视口对象：接线有守门（评审 M10）', () => {
   const panelSource = readFileSync(new URL('../client-src/ui/panel.js', import.meta.url), 'utf8');
   assert.match(
     panelSource,
-    /useLayoutEffectSafe\(\(\) => \{[\s\S]{0,200}?syncLogScrollWriteBacks\(/,
-    '面板的 layout effect 必须调用 syncLogScrollWriteBacks（M10 变异就是删掉这一句）',
+    /useLayoutEffectSafe\(\(\) => \{[\s\S]{0,400}?syncLogViewport\(/,
+    '面板的 layout effect 必须把元素交给视口对象（M10 变异就是删掉这一句）',
   );
+  assert.doesNotMatch(panelSource, /element\.scrollTop\s*=/, '面板不再自己写滚动位置');
 });
 
 test('the plain-line fast path parses exactly like the ANSI/control path', () => {

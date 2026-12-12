@@ -42,15 +42,10 @@ function renderHiddenBelow(t, logModel, session, hiddenBelow, logRefs) {
     'data-dsl-action': 'follow-tail',
     onClick: () => {
       const element = logRefs instanceof Map ? logRefs.get(session.id) : null;
-      if (element !== null && element !== undefined && typeof element.scrollTop === 'number') {
-        // 先放到尾，再把新位置报回去：等浏览器下一次 scroll 事件的话，中间那一帧
-        // 仍按旧位置画（关掉自动滚动时尤其明显）。
-        element.scrollTop = element.scrollHeight;
-        logModel.setLogViewport(session.id, {
-          scrollTop: element.scrollTop,
-          height: element.clientHeight,
-          following: true,
-        });
+      if (element !== null && element !== undefined) {
+        // 视口对象负责「恢复跟随 + 写到底部 + 读回夹过的位置」：等浏览器下一次
+        // scroll 事件的话，中间那一帧仍按旧位置画（关掉自动滚动时尤其明显）。
+        logModel.jumpLogToTail(session.id, element);
         return;
       }
       logModel.setLogViewport(session.id, { following: true });
@@ -71,26 +66,6 @@ function renderSpacer(height, key) {
 }
 
 /**
- * 量一次真实行高。
- *
- * 行高是几何的地基（`scrollTop ÷ 行高 = 首行`）：主题覆盖或用户样式一旦改大
- * `.dsl-log-row` 的高度，常量和 CSS 就不一致，滚动位置会按行累积错位。这里量到
- * 偏差就报给模型，让几何跟着实测值走，而不是相信常量。
- */
-function measureRowHeight(element) {
-  if (element === null || element === undefined || typeof element.querySelector !== 'function') return null;
-  let row = null;
-  try {
-    row = element.querySelector('.dsl-log-row[data-dsl-line]');
-  } catch {
-    return null;
-  }
-  if (row === null || typeof row.getBoundingClientRect !== 'function') return null;
-  const height = row.getBoundingClientRect().height;
-  return Number.isFinite(height) && height > 0 ? height : null;
-}
-
-/**
  * 给日志区挂尺寸观察器；没有 ResizeObserver 的宿主返回 null。
  *
  * 拖分栏、拖窗口、收起侧栏都不产生 scroll 事件——视口高度只能靠它更新，不更新的
@@ -102,48 +77,6 @@ export function observeLogResize(onResize) {
     for (const entry of entries) onResize(entry.target);
   });
   return observer;
-}
-
-/**
- * 把「缓冲裁行后修正过的滚动位置」写回 DOM；返回是否写了。
- *
- * 浏览器不会因为内容变短就动滚动条，模型算好的新位置必须显式写回；但只在真裁掉
- * 行时写（trim token 变了），平时一次都不碰，免得和用户自己的滚动抢。
- */
-export function applyLogScrollWriteBack(element, previousToken, view) {
-  if (view === null || view === undefined || typeof view !== 'object') return false;
-  const token = Number.isFinite(view.logTrimToken) ? view.logTrimToken : 0;
-  const previous = Number.isFinite(previousToken) ? previousToken : 0;
-  if (token === previous) return false;
-  // 跟随时窗口由「贴尾」决定，滚动条本来就要到底，不需要裁行补偿。
-  if (view.logFollow !== false) return false;
-  const target = Number.isFinite(view.logScrollTop) ? Math.max(0, view.logScrollTop) : null;
-  if (target === null) return false;
-  if (element === null || element === undefined || typeof element.scrollTop !== 'number') return false;
-  element.scrollTop = target;
-  return true;
-}
-
-/**
- * 把裁行补偿写回 DOM——面板 layout effect 的整个接线就是这一句。
- *
- * 抽出来是为了可测：harness 不跑 effect，接线本身没法在渲染里验证。这里给出一个
- * 普通函数入口（session 列表 + 元素表 + token 表），用例直接喂假对象。
- *
- * 返回实际写过的 session id。元素还没挂载（后台 pane）时不记账，等它挂上来再补。
- */
-export function syncLogScrollWriteBacks(sessions, logRefs, trimTokens) {
-  const written = [];
-  if (!Array.isArray(sessions) || !(logRefs instanceof Map) || !(trimTokens instanceof Map)) return written;
-  for (const session of sessions) {
-    const previous = trimTokens.get(session.id);
-    if (previous === session.logTrimToken) continue;
-    const element = logRefs.get(session.id);
-    if (element === null || element === undefined) continue;
-    trimTokens.set(session.id, session.logTrimToken);
-    if (applyLogScrollWriteBack(element, previous, session)) written.push(session.id);
-  }
-  return written;
 }
 
 
@@ -677,11 +610,11 @@ export function renderLogViewport({ t, logModel, session, emptyNode, children, l
         const followingNow = !(distance > 24);
         if (element.dataset !== undefined) element.dataset.dslFollow = followingNow ? 'true' : 'false';
         // 视口渲染要知道「现在滚到第几行」才画得动：行高是常数，滚顶 ÷ 行高就是
-        // 屏幕首行（行高按真实 DOM 复核，CSS 被改大也不会错行）。
+        // 屏幕首行。行高由视口对象按元素实测（CSS 被改大也不会错行），这里只上报。
         logModel.setLogViewport(session.id, {
           scrollTop: top,
           height,
-          rowHeight: measureRowHeight(element),
+          element,
           following: followingNow,
         });
       },

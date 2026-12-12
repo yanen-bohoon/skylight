@@ -9,6 +9,7 @@ import {
   DEFAULT_PRESENCE_POLICY, DEFAULT_RECONNECT_DELAYS_MS, EMPTY_SEND_DRAFT, LOG_ROW_HEIGHT,
 } from '../lib/model-constants.js';
 import { isPresenceState, isWriteBlockedState, sessionFilterCount } from '../lib/model-normalizers.js';
+import { followsLogTail } from './serial-log-viewport.js';
 import { DEFAULT_BAUD_RATE, EMPTY_LINES, SETTINGS_DEFAULTS } from '../lib/settings-constants.js';
 
 /**
@@ -151,7 +152,11 @@ export function buildSessionView(record, { portFor, offlineDurationMs }) {
     logFollow: record.logFollow !== false,
     // 「贴不贴住尾部」的唯一判据：面板按它同步滚动条，渲染按它决定画尾部还是按
     // scrollTop 画。两处读同一个派生值，不会出现「按跟随画、却没人贴尾」的空白。
-    logFollowing: record.autoScroll !== false && record.logFollow !== false && record.paused !== true,
+    logFollowing: followsLogTail({
+      autoScroll: record.autoScroll,
+      paused: record.paused,
+      follow: record.logFollow,
+    }),
     // 两个数分开传：`droppedLines` 是真丢，`archivedLines` 是已落盘、可从日志
     // 文件补回的挤出量。界面按 0 省略，但不在视图里改口径（Host 说了算）。
     droppedLines: record.droppedLines,

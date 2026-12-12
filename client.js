@@ -1552,6 +1552,8 @@ window.__ModuleLoader__.load({
       toggleShowLevel: () => {},
       exportText: () => '',
       setLogViewport: () => {},
+      syncLogViewport: () => ({ writtenBack: false, pinned: false }),
+      jumpLogToTail: () => false,
       setRawMode: () => {},
       setParsedMode: () => {},
       setLevels: () => {},
@@ -1697,6 +1699,8 @@ window.__ModuleLoader__.load({
       exportText: () => '',
       exportVisibleText: () => '',
       setLogViewport: () => {},
+      syncLogViewport: () => ({ writtenBack: false, pinned: false }),
+      jumpLogToTail: () => false,
       setRawMode: () => {},
       setParsedMode: () => {},
       setLevels: () => {},
@@ -5114,6 +5118,230 @@ window.__ModuleLoader__.load({
       }
     }
     // @client-src:end
+    // @client-src:model/serial-log-viewport
+    // 串口视口的几何记账：滚到哪、裁行后补多少、行高多少、裁行 token 失没失效。
+    //
+    // 这段只做决策，不碰全局 DOM：行高与滚动位置通过构造时注入的函数测量，滚动位置
+    // 也通过注入的函数写回，所以能脱离浏览器单测。状态按会话一份（模型为每条会话记录
+    // 建一个），面板与 log-view 只上报/调用，不再各算一套。
+
+    /**
+     * 「新行到达时钉不钉住尾部」的唯一判据。
+     *
+     * 面板贴尾、渲染画尾部窗口、串口视口贴尾三处必须同口径：关掉自动滚动只表示
+     * 「别再把我拽到底部」，暂停表示「可见行不再增长」，两者都不等于用户上滚了。
+     */
+    function followsLogTail({ autoScroll, paused, follow } = {}) {
+      return autoScroll !== false && paused !== true && follow !== false;
+    }
+
+    /** 默认量行高：行高是几何地基，主题/用户样式覆盖 CSS 时按真实 DOM 走。 */
+    function measureLogRowHeight(element) {
+      if (element === null || element === undefined || typeof element.querySelector !== 'function') return null;
+      let row = null;
+      try {
+        row = element.querySelector('.dsl-log-row[data-dsl-line]');
+      } catch {
+        return null;
+      }
+      if (row === null || typeof row.getBoundingClientRect !== 'function') return null;
+      const height = row.getBoundingClientRect().height;
+      return Number.isFinite(height) && height > 0 ? height : null;
+    }
+
+    /** 默认读滚动几何：一次性把写回要用的三个数读出来，便于测试替身整体替换。 */
+    function readLogScrollState(element) {
+      if (element === null || element === undefined) return { scrollTop: null, height: null, scrollHeight: null };
+      return {
+        scrollTop: Number.isFinite(element.scrollTop) ? element.scrollTop : null,
+        height: Number.isFinite(element.clientHeight) ? element.clientHeight : null,
+        scrollHeight: Number.isFinite(element.scrollHeight) ? element.scrollHeight : null,
+      };
+    }
+
+    /** 默认写回：不是滚动容器（或还没有位置）时返回 false，让调用方留待重试。 */
+    function writeLogScrollTop(element, top) {
+      if (element === null || element === undefined || typeof element.scrollTop !== 'number') return false;
+      if (!Number.isFinite(top)) return false;
+      element.scrollTop = Math.max(0, top);
+      return true;
+    }
+
+    class SerialLogViewport {
+      #scrollTop = 0;
+      #viewportHeight = 0;
+      #rowHeight = LOG_ROW_HEIGHT;
+      #follow = true;
+      #trimToken = 0;
+      // DOM 上已经反映的裁行 token：只有落后的才需要写回，平时的滚动事件不该被抢。
+      #appliedTrimToken = 0;
+      #measureRowHeight;
+      #readScrollState;
+      #writeScrollTop;
+
+      constructor({ measureRowHeight, readScrollState, writeScrollTop } = {}) {
+        this.#measureRowHeight = typeof measureRowHeight === 'function' ? measureRowHeight : measureLogRowHeight;
+        this.#readScrollState = typeof readScrollState === 'function' ? readScrollState : readLogScrollState;
+        this.#writeScrollTop = typeof writeScrollTop === 'function' ? writeScrollTop : writeLogScrollTop;
+      }
+
+      get scrollTop() {
+        return this.#scrollTop;
+      }
+
+      get viewportHeight() {
+        return this.#viewportHeight;
+      }
+
+      get rowHeight() {
+        return this.#rowHeight;
+      }
+
+      get trimToken() {
+        return this.#trimToken;
+      }
+
+      get follow() {
+        return this.#follow;
+      }
+
+      following({ autoScroll = true, paused = false } = {}) {
+        return followsLogTail({ autoScroll, paused, follow: this.#follow });
+      }
+
+      /**
+       * 界面上报几何：滚到哪、视口多高、行高多少、还在不在跟随。
+       *
+       * 行高按真实 DOM 复核（给了 element 就调注入的测量函数），只要和当前值有实质
+       * 差异就采信——27.4px 这种分数行高必须保留，取整会让 `scrollTop ÷ 行高` 在
+       * 500000px 处系统性偏 270 行。0.01px 死区用来挡浮点噪声。
+       */
+      report(view = {}) {
+        if (view === null || typeof view !== 'object') return false;
+        const scrollTop = Number.isFinite(view.scrollTop)
+          ? Math.max(0, Math.round(view.scrollTop))
+          : this.#scrollTop;
+        const height = Number.isFinite(view.height)
+          ? Math.max(0, Math.round(view.height))
+          : this.#viewportHeight;
+        const measured = this.#measure(view);
+        const rowHeight = measured !== null && Math.abs(measured - this.#rowHeight) > 0.01
+          ? Math.round(measured * 100) / 100
+          : this.#rowHeight;
+        const following = view.following === undefined ? this.#follow : view.following === true;
+        if (scrollTop === this.#scrollTop
+          && height === this.#viewportHeight
+          && rowHeight === this.#rowHeight
+          && following === this.#follow) return false;
+        this.#scrollTop = scrollTop;
+        this.#viewportHeight = height;
+        this.#rowHeight = rowHeight;
+        this.#follow = following;
+        return true;
+      }
+
+      #measure(view) {
+        if (view.element !== null && view.element !== undefined) {
+          try {
+            const measured = this.#measureRowHeight(view.element);
+            if (Number.isFinite(measured) && measured > 0) return measured;
+          } catch {
+            // 量不到就退回上报值/当前值，不能让一帧异常卡死滚动。
+          }
+        }
+        return Number.isFinite(view.rowHeight) && view.rowHeight > 0 ? view.rowHeight : null;
+      }
+
+      /**
+       * 环形缓冲从最老的开始丢 k 行：非跟随时把滚动位置一起往回挪。
+       *
+       * 视口按 `scrollTop ÷ 行高` 定位；前面少掉 k 行而位置不动，正在读的那一屏就会
+       * 每帧上窜 k 行。跟随时位置由贴尾决定，不在这里补偿，但 token 照样递增——面板
+       * 靠它知道 DOM 上的旧位置已作废。
+       */
+      noteTrimmed(dropped) {
+        const rows = Number.isFinite(dropped) && dropped > 0 ? Math.floor(dropped) : 0;
+        if (rows === 0) return false;
+        if (this.#follow === false) {
+          this.#scrollTop = trimmedScrollTop(this.#scrollTop, rows, this.#rowHeight);
+        }
+        this.#trimToken += 1;
+        return true;
+      }
+
+      /** 快照整条替换了缓冲：旧位置可能落在线尾之外，夹回来，别被静默弹到底部。 */
+      clampToBuffer(lineCount) {
+        const count = Number.isFinite(lineCount) && lineCount > 0 ? Math.floor(lineCount) : 0;
+        const max = Math.max(0, count * this.#rowHeight - this.#viewportHeight);
+        const next = Math.min(this.#scrollTop, max);
+        if (next === this.#scrollTop) return false;
+        this.#scrollTop = next;
+        return true;
+      }
+
+      /** 清空：位置回顶、恢复跟随。token 不复位——DOM 上的旧位置仍然作废不了。 */
+      reset() {
+        this.#scrollTop = 0;
+        this.#follow = true;
+      }
+
+      /**
+       * 裁行补偿写回：token 变了、用户又不在尾部时才写一次。
+       *
+       * 元素没挂载（后台 pane）时不消费 token，下一帧元素挂上来会重试。
+       */
+      writeBack(element) {
+        if (element === null || element === undefined) return false;
+        if (this.#trimToken === this.#appliedTrimToken) return false;
+        if (this.#follow !== false) {
+          this.#appliedTrimToken = this.#trimToken;
+          return false;
+        }
+        if (!this.#writeScrollTop(element, this.#scrollTop)) return false;
+        this.#appliedTrimToken = this.#trimToken;
+        return true;
+      }
+
+      /**
+       * 钉住尾部：跟随时把滚动条写到底。目标取内容末尾高度，浏览器会夹到最大位置，
+       * 所以 CSS 行高没来得及实测时也不会停在一屏之前。
+       */
+      pinToTail(element, { autoScroll = true, paused = false } = {}) {
+        if (!this.following({ autoScroll, paused })) return false;
+        return this.#writeScrollTop(element, this.#readScrollState(element).scrollHeight);
+      }
+
+      /**
+       * 面板每次提交后的两个动作：先补裁行写回，再按需贴尾。两者互斥——补偿只在
+       * 上滚时发生，贴尾只在跟随时发生。
+       */
+      sync(element, { autoScroll = true, paused = false } = {}) {
+        return {
+          writtenBack: this.writeBack(element),
+          pinned: this.pinToTail(element, { autoScroll, paused }),
+        };
+      }
+
+      /**
+       * 「跳到底部」：恢复跟随并写到底，再读回浏览器夹过后的真实位置。
+       *
+       * 读回是必要的：自动滚动关着时渲染按 scrollTop 画窗口，模型里的位置不更新就会
+       * 画在旧窗口上；token 也一并消费，等待中的裁行补偿已经不需要了。
+       */
+      jumpToTail(element) {
+        const changed = this.#follow !== true;
+        this.#follow = true;
+        const written = this.#writeScrollTop(element, this.#readScrollState(element).scrollHeight);
+        if (written) {
+          const state = this.#readScrollState(element);
+          if (Number.isFinite(state.scrollTop)) this.#scrollTop = Math.max(0, Math.round(state.scrollTop));
+          if (Number.isFinite(state.height)) this.#viewportHeight = Math.max(0, Math.round(state.height));
+          this.#appliedTrimToken = this.#trimToken;
+        }
+        return changed || written;
+      }
+    }
+    // @client-src:end
     // @client-src:model/session-view
     // The per-session view projection.
     //
@@ -5262,7 +5490,11 @@ window.__ModuleLoader__.load({
         logFollow: record.logFollow !== false,
         // 「贴不贴住尾部」的唯一判据：面板按它同步滚动条，渲染按它决定画尾部还是按
         // scrollTop 画。两处读同一个派生值，不会出现「按跟随画、却没人贴尾」的空白。
-        logFollowing: record.autoScroll !== false && record.logFollow !== false && record.paused !== true,
+        logFollowing: followsLogTail({
+          autoScroll: record.autoScroll,
+          paused: record.paused,
+          follow: record.logFollow,
+        }),
         // 两个数分开传：`droppedLines` 是真丢，`archivedLines` 是已落盘、可从日志
         // 文件补回的挤出量。界面按 0 省略，但不在视图里改口径（Host 说了算）。
         droppedLines: record.droppedLines,
@@ -6342,7 +6574,8 @@ window.__ModuleLoader__.load({
           : SETTINGS_DEFAULTS.maxLines;
         const transport = info.transport === 'ssh' ? 'ssh' : 'serial';
         const state = info.state ?? 'connected';
-        return {
+        const viewport = new SerialLogViewport();
+        const record = {
           id: info.id,
           transport,
           path: transport === 'ssh' ? '' : info.path,
@@ -6382,19 +6615,13 @@ window.__ModuleLoader__.load({
           paused: false,
           autoScroll: true,
           hexView: false,
-          // 视口渲染只画看得见的行，所以界面必须把「滚到哪、视口多高、行高多少」报
-          // 回来：行高固定，`logScrollTop ÷ 行高` 就是屏幕首行下标。0 表示还没量过。
-          logScrollTop: 0,
-          logViewportHeight: 0,
-          // 行高由界面按真实 DOM 复核，CSS 被覆盖（主题/用户样式）时几何跟着实测值走。
-          logRowHeight: LOG_ROW_HEIGHT,
-          // 环形缓冲满时最老的 k 行被裁掉：视口按 scrollTop 定位，前面少了 k 行就要
-          // 把滚动位置一起往回挪，读者才不会觉得内容自己在动。token 只在真裁掉行时
-          // 递增，面板靠它决定要不要把修正后的位置写回 DOM。
-          logTrimToken: 0,
-          // True while the paint follows the newest line; false once the human
-          // scrolls up. 几何本身只看 scrollTop，这个标志只决定「要不要贴住尾部」。
-          logFollow: true,
+          // 滚动几何归 SerialLogViewport（该滚到哪、行高、裁行 token）。这里只留转发
+          // 读口：视图投影与快照消费者仍按旧字段名读，模型不再自己记第二份。
+          get logScrollTop() { return viewport.scrollTop; },
+          get logViewportHeight() { return viewport.viewportHeight; },
+          get logRowHeight() { return viewport.rowHeight; },
+          get logTrimToken() { return viewport.trimToken; },
+          get logFollow() { return viewport.follow; },
           // 两个数分开存：`droppedLines` 只表示真丢，`archivedLines` 只表示可从
           // 日志文件补回的已归档行（见 serial-session 的账本）。
           droppedLines: 0,
@@ -6459,6 +6686,9 @@ window.__ModuleLoader__.load({
           autoReconnect: this.#settings.autoReconnect !== false,
           maxLines,
         };
+        // 视口对象是几何的唯一所有者；不可枚举，免得它混进会话记录的快照/序列化视野。
+        Object.defineProperty(record, 'viewport', { value: viewport });
+        return record;
       }
 
       #mergeRecordInfo(record, info) {
@@ -6690,10 +6920,7 @@ window.__ModuleLoader__.load({
           record.pendingLineCount = record.paused ? record.lines.length : 0;
           // 快照整条替换了缓冲：旧的滚动位置可能落在线尾之外，夹回来。（不夹的话渲染
           // 窗口会被夹到尾部、DOM 的滚动条又被浏览器夹回底部，读者被静默弹到底部。）
-          record.logScrollTop = Math.min(
-            record.logScrollTop,
-            Math.max(0, record.lines.length * record.logRowHeight - record.logViewportHeight),
-          );
+          record.viewport.clampToBuffer(record.lines.length);
           // 选中集合跟着新缓冲对账：整条替换是唯一需要全表核对的地方。
           this.#pruneSelection(record);
           this.#applyDropCounts(record, frame);
@@ -9130,8 +9357,7 @@ window.__ModuleLoader__.load({
         record.copyStatus = '';
         // A cleared pane starts fresh: leaving this behind would keep a viewport
         // scrolled into a buffer that no longer exists, with no hint in the UI.
-        record.logScrollTop = 0;
-        record.logFollow = true;
+        record.viewport.reset();
         // 清空是用户对“已经发生的丢失”的确认：丢行提示复位，但流基线保留——
         // 否则清空后的下一帧会被当成新基线，把之后的缺口吞掉。
         record.streamGapLines = 0;
@@ -9210,36 +9436,42 @@ window.__ModuleLoader__.load({
        * 「画哪几行」必须由真实的滚动位置决定；行高固定，`scrollTop ÷ 行高` 就是屏幕
        * 首行。`following` 只决定新行到达时面板要不要贴住尾部，不决定画哪一段——关掉
        * 「自动滚动」后浏览器不再贴尾，窗口必须跟着 scrollTop 走，否则整屏空白。
+       *
+       * 决策与记账都在会话的视口对象里：传了 element 就由它调注入的测量函数量行高。
        */
       setLogViewport = (sessionId, view = {}) => {
         if (this.#disposed) return;
         const record = this.#target(sessionId);
         if (record === null || view === null || typeof view !== 'object') return;
-        const scrollTop = Number.isFinite(view.scrollTop)
-          ? Math.max(0, Math.round(view.scrollTop))
-          : record.logScrollTop;
-        const height = Number.isFinite(view.height)
-          ? Math.max(0, Math.round(view.height))
-          : record.logViewportHeight;
-        // 行高按真实 DOM 复核：只要和当前值有实质差异就采信（存在 0.01px 的死区，
-        // 免得浮点噪声把几何搓来搓去）。27.4px 这种分数行高必须被采纳——取整会让
-        // 「scrollTop ÷ 行高」系统性偏移（500000px 处差 270 行）。
-        const measured = Number.isFinite(view.rowHeight) && view.rowHeight > 0 ? view.rowHeight : null;
-        const rowHeight = measured !== null && Math.abs(measured - record.logRowHeight) > 0.01
-          ? Math.round(measured * 100) / 100
-          : record.logRowHeight;
-        const following = view.following === undefined ? record.logFollow : view.following === true;
-        if (scrollTop === record.logScrollTop
-          && height === record.logViewportHeight
-          && rowHeight === record.logRowHeight
-          && following === record.logFollow) return;
-        record.logScrollTop = scrollTop;
-        record.logViewportHeight = height;
-        record.logRowHeight = rowHeight;
-        record.logFollow = following;
-        // 滚动每秒几十次，所以只替换这一条会话的视图（#publishSessionView），不重建
-        // 整份快照：2 万行时整份重建要好几毫秒，滚动手感直接归零。
-        this.#publishSessionView(record);
+        // 滚动每秒几十次，只有几何真变了才替换这一条会话的视图（#publishSessionView），
+        // 不重建整份快照：2 万行时整份重建要好几毫秒，滚动手感直接归零。
+        if (record.viewport.report(view)) this.#publishSessionView(record);
+      };
+
+      /**
+       * 面板每次提交后的两个动作：裁行补偿写回 + 跟随时贴尾。
+       *
+       * 面板只把元素交过来，位置由视口对象算、经注入的写回函数落到 DOM；模型不碰
+       * DOM，也不再自己记一份 scrollTop。
+       */
+      syncLogViewport = (sessionId, element) => {
+        if (this.#disposed) return { writtenBack: false, pinned: false };
+        const record = this.#target(sessionId);
+        if (record === null) return { writtenBack: false, pinned: false };
+        return record.viewport.sync(element, {
+          autoScroll: record.autoScroll,
+          paused: record.paused,
+        });
+      };
+
+      /** 「跳到底部」：恢复跟随、写到底部并让结果回到视图（见 SerialLogViewport.jumpToTail）。 */
+      jumpLogToTail = (sessionId, element) => {
+        if (this.#disposed) return false;
+        const record = this.#target(sessionId);
+        if (record === null) return false;
+        const changed = record.viewport.jumpToTail(element);
+        if (changed) this.#publishSessionView(record);
+        return changed;
       };
 
       /**
@@ -9269,14 +9501,10 @@ window.__ModuleLoader__.load({
        *
        * 视口是按 `scrollTop ÷ 行高` 定位的：前面少掉 k 行而滚动位置不动，正在读的那
        * 一屏就会每帧上窜 k 行。旧实现靠「锚点行始终是画出来的第一行」天然免疫，视口
-       * 方案必须显式补这一刀，否则洪水下锚定等于没锚。
+       * 方案必须显式补这一刀，否则洪水下锚定等于没锚。补偿与 token 都归视口对象。
        */
       #noteTrimmedFront(record, dropped) {
-        if (!(dropped > 0)) return;
-        if (record.logFollow === false) {
-          record.logScrollTop = trimmedScrollTop(record.logScrollTop, dropped, record.logRowHeight);
-        }
-        record.logTrimToken += 1;
+        record.viewport.noteTrimmed(dropped);
       }
 
       /** 选中集合与缓冲对账（只在整条替换时用：追加路径按裁剪逐条删）。 */
@@ -12229,15 +12457,10 @@ window.__ModuleLoader__.load({
         'data-dsl-action': 'follow-tail',
         onClick: () => {
           const element = logRefs instanceof Map ? logRefs.get(session.id) : null;
-          if (element !== null && element !== undefined && typeof element.scrollTop === 'number') {
-            // 先放到尾，再把新位置报回去：等浏览器下一次 scroll 事件的话，中间那一帧
-            // 仍按旧位置画（关掉自动滚动时尤其明显）。
-            element.scrollTop = element.scrollHeight;
-            logModel.setLogViewport(session.id, {
-              scrollTop: element.scrollTop,
-              height: element.clientHeight,
-              following: true,
-            });
+          if (element !== null && element !== undefined) {
+            // 视口对象负责「恢复跟随 + 写到底部 + 读回夹过的位置」：等浏览器下一次
+            // scroll 事件的话，中间那一帧仍按旧位置画（关掉自动滚动时尤其明显）。
+            logModel.jumpLogToTail(session.id, element);
             return;
           }
           logModel.setLogViewport(session.id, { following: true });
@@ -12258,26 +12481,6 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 量一次真实行高。
-     *
-     * 行高是几何的地基（`scrollTop ÷ 行高 = 首行`）：主题覆盖或用户样式一旦改大
-     * `.dsl-log-row` 的高度，常量和 CSS 就不一致，滚动位置会按行累积错位。这里量到
-     * 偏差就报给模型，让几何跟着实测值走，而不是相信常量。
-     */
-    function measureRowHeight(element) {
-      if (element === null || element === undefined || typeof element.querySelector !== 'function') return null;
-      let row = null;
-      try {
-        row = element.querySelector('.dsl-log-row[data-dsl-line]');
-      } catch {
-        return null;
-      }
-      if (row === null || typeof row.getBoundingClientRect !== 'function') return null;
-      const height = row.getBoundingClientRect().height;
-      return Number.isFinite(height) && height > 0 ? height : null;
-    }
-
-    /**
      * 给日志区挂尺寸观察器；没有 ResizeObserver 的宿主返回 null。
      *
      * 拖分栏、拖窗口、收起侧栏都不产生 scroll 事件——视口高度只能靠它更新，不更新的
@@ -12289,48 +12492,6 @@ window.__ModuleLoader__.load({
         for (const entry of entries) onResize(entry.target);
       });
       return observer;
-    }
-
-    /**
-     * 把「缓冲裁行后修正过的滚动位置」写回 DOM；返回是否写了。
-     *
-     * 浏览器不会因为内容变短就动滚动条，模型算好的新位置必须显式写回；但只在真裁掉
-     * 行时写（trim token 变了），平时一次都不碰，免得和用户自己的滚动抢。
-     */
-    function applyLogScrollWriteBack(element, previousToken, view) {
-      if (view === null || view === undefined || typeof view !== 'object') return false;
-      const token = Number.isFinite(view.logTrimToken) ? view.logTrimToken : 0;
-      const previous = Number.isFinite(previousToken) ? previousToken : 0;
-      if (token === previous) return false;
-      // 跟随时窗口由「贴尾」决定，滚动条本来就要到底，不需要裁行补偿。
-      if (view.logFollow !== false) return false;
-      const target = Number.isFinite(view.logScrollTop) ? Math.max(0, view.logScrollTop) : null;
-      if (target === null) return false;
-      if (element === null || element === undefined || typeof element.scrollTop !== 'number') return false;
-      element.scrollTop = target;
-      return true;
-    }
-
-    /**
-     * 把裁行补偿写回 DOM——面板 layout effect 的整个接线就是这一句。
-     *
-     * 抽出来是为了可测：harness 不跑 effect，接线本身没法在渲染里验证。这里给出一个
-     * 普通函数入口（session 列表 + 元素表 + token 表），用例直接喂假对象。
-     *
-     * 返回实际写过的 session id。元素还没挂载（后台 pane）时不记账，等它挂上来再补。
-     */
-    function syncLogScrollWriteBacks(sessions, logRefs, trimTokens) {
-      const written = [];
-      if (!Array.isArray(sessions) || !(logRefs instanceof Map) || !(trimTokens instanceof Map)) return written;
-      for (const session of sessions) {
-        const previous = trimTokens.get(session.id);
-        if (previous === session.logTrimToken) continue;
-        const element = logRefs.get(session.id);
-        if (element === null || element === undefined) continue;
-        trimTokens.set(session.id, session.logTrimToken);
-        if (applyLogScrollWriteBack(element, previous, session)) written.push(session.id);
-      }
-      return written;
     }
 
 
@@ -12864,11 +13025,11 @@ window.__ModuleLoader__.load({
             const followingNow = !(distance > 24);
             if (element.dataset !== undefined) element.dataset.dslFollow = followingNow ? 'true' : 'false';
             // 视口渲染要知道「现在滚到第几行」才画得动：行高是常数，滚顶 ÷ 行高就是
-            // 屏幕首行（行高按真实 DOM 复核，CSS 被改大也不会错行）。
+            // 屏幕首行。行高由视口对象按元素实测（CSS 被改大也不会错行），这里只上报。
             logModel.setLogViewport(session.id, {
               scrollTop: top,
               height,
-              rowHeight: measureRowHeight(element),
+              element,
               following: followingNow,
             });
           },
@@ -18205,26 +18366,16 @@ window.__ModuleLoader__.load({
       if (!(logRefs.current instanceof Map)) logRefs.current = new Map();
       if (!(cliRefs.current instanceof Map)) cliRefs.current = new Map();
       if (!(composerRefs.current instanceof Map)) composerRefs.current = new Map();
-      // 贴住尾部：只有「跟随」成立时才把滚动条放到底。判据与渲染共用快照里的
-      // `logFollowing`——渲染按它决定画尾部，这里按它贴尾，两处读同一个派生值，不会
-      // 出现「按跟随画、却没人贴尾」的整屏空白（review B1）。
-      // 用 layout effect：写 scrollTop 必须发生在 paint 之前，否则那一帧先按旧位置画。
+      // 贴尾与裁行补偿都归会话的视口对象：面板只把元素交过去，位置由它算、经注入的
+      // 写回函数落到 DOM。用 layout effect：写 scrollTop 必须发生在 paint 之前，否则
+      // 那一帧先按旧位置画。元素没挂载（后台 pane）时视口对象不消费裁行 token，等它
+      // 挂上来再补。
       useLayoutEffectSafe(() => {
         for (const session of logSnapshot.sessions) {
-          if (!session.logFollowing) continue;
           const element = logRefs.current.get(session.id);
-          if (element !== null && element !== undefined) element.scrollTop = element.scrollHeight;
+          if (element === null || element === undefined) continue;
+          logModel.syncLogViewport(session.id, element);
         }
-        return undefined;
-      }, [logSnapshot.sessions, logSnapshot.panes, logSnapshot.activeSessionId]);
-      // 环形缓冲满时最老的行被裁掉：模型已经把滚动位置往回挪了 k 行，这里负责把它写回
-      // DOM——浏览器不会因为内容变短就动滚动条，不写回来读者那一屏就会每帧上窜。token
-      // 只在真裁掉行时变，平时一次都不写，不和用户自己的滚动抢。
-      const trimTokens = useRefSafe(null);
-      if (!(trimTokens.current instanceof Map)) trimTokens.current = new Map();
-      useLayoutEffectSafe(() => {
-        // 接线只有这一句：决策与写入都在 syncLogScrollWriteBacks 里（可单测）。
-        syncLogScrollWriteBacks(logSnapshot.sessions, logRefs.current, trimTokens.current);
         return undefined;
       }, [logSnapshot.sessions, logSnapshot.panes, logSnapshot.activeSessionId]);
       // 视口高度只能靠观察器：拖分栏、拖窗口、收起侧栏都不产生 scroll 事件，只从

@@ -168,6 +168,10 @@ export const CLIENT_REGIONS = Object.freeze([
     file: 'client-src/model/history-browser-model.js',
   }),
   Object.freeze({
+    id: 'model/serial-log-viewport',
+    file: 'client-src/model/serial-log-viewport.js',
+  }),
+  Object.freeze({
     id: 'model/session-view',
     file: 'client-src/model/session-view.js',
   }),
