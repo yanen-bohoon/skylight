@@ -59,7 +59,6 @@ export class HistoryBrowserModel {
   #hexKeys = new Set();
   /** `{ [directoryName]: entry }`，来自 `logs/sessions`。 */
   #archiveIndex = Object.freeze({});
-  #archiveIndexLoaded = false;
   #archiveIndexError = null;
   #archiveIndexLoading = false;
   /** 在飞的那次 `logs/sessions`：并发调用共享它，而不是各自返回 null。 */
@@ -227,6 +226,18 @@ export class HistoryBrowserModel {
     })));
   }
 
+  /**
+   * 当前会话记录的加载结论：界面只读这一个值。
+   *
+   * 归档索引（`logs/sessions`）的加载/错误与这里是两件事，不混进这个状态：
+   * 索引只是列表行的落盘标记，失败时上面单独有一条横幅，不改变详情面板。
+   */
+  #statusOf() {
+    if (this.#error !== null) return 'error';
+    if (this.#loading) return 'loading';
+    return this.#archive !== null ? 'ready' : 'idle';
+  }
+
   getSnapshot() {
     return Object.freeze({
       historyOpen: this.#open,
@@ -235,19 +246,16 @@ export class HistoryBrowserModel {
         selectedKey: this.#selectedKey,
         entries: Object.freeze(this.#entries()),
         archive: this.#archive,
-        loading: this.#loading,
+        status: this.#statusOf(),
         error: this.#error,
         archiveKey: this.#archiveKey,
         hexKeys: Object.freeze([...this.#hexKeys]),
         logArchiveIndex: this.#archiveIndex,
-        logArchiveLoaded: this.#archiveIndexLoaded,
-        logArchiveLoading: this.#archiveIndexLoading,
         logArchiveError: this.#archiveIndexError,
         prune: this.#prune,
         pruneRunning: this.#pruneRunning,
         // 删除台账（持久化）：刷新/新窗口之后仍能说清「为什么没有这个文件」。
         deletedReasons: Object.freeze(Object.fromEntries(this.#deletedReasons)),
-        deletedLedgerLoaded: this.#deletedReasons.size > 0,
       }),
     });
   }
@@ -369,7 +377,6 @@ export class HistoryBrowserModel {
       this.#archiveIndexLoading = false;
       if (result === null || typeof result !== 'object' || result.ok !== true) {
         const error = result?.error ?? {};
-        this.#archiveIndexLoaded = false;
         this.#archiveIndexError = `${error.code ?? 'serialLog/log-sessions-failed'}: ${error.message ?? ''}`.trim();
         this.#onChange();
         return null;
@@ -398,7 +405,6 @@ export class HistoryBrowserModel {
         }
       }
       this.#archiveIndex = Object.freeze(index);
-      this.#archiveIndexLoaded = true;
       this.#archiveIndexError = null;
       this.#onChange();
       return this.#archiveIndex;

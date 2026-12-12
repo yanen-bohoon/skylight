@@ -50,9 +50,37 @@ export function renderAppbar(t, snapshot, logModel) {
   );
 }
 
+function sshDraftFieldCopy(t, name, authMode) {
+  switch (name) {
+    case 'name':
+      return { label: t('sessionName'), placeholder: t('sessionNamePlaceholder'), options: {} };
+    case 'host':
+      return { label: t('sshHost'), placeholder: t('sshHost'), options: {} };
+    case 'user':
+      return { label: t('sshUser'), placeholder: t('sshUser'), options: {} };
+    case 'port':
+      return {
+        label: t('sshPort'),
+        placeholder: String(SSH_DEFAULT_PORT),
+        options: { min: SSH_PORT_MIN, max: SSH_PORT_MAX, inputMode: 'numeric' },
+      };
+    case 'identityFile':
+      return { label: t('sshIdentityFileOptional'), placeholder: t('sshIdentityPlaceholder'), options: {} };
+    case 'password':
+      return {
+        label: t(authMode === 'managed' ? 'sshPasswordOnce' : 'sshPasswordOptional'),
+        placeholder: t(authMode === 'managed' ? 'sshPasswordOncePlaceholder' : 'sshPasswordPlaceholder'),
+        options: {},
+      };
+    default:
+      return null;
+  }
+}
+
 function renderSshSessionCard(t, logModel, card, canDrag = true) {
   const idBase = `dsl-${sanitizeId(card.cardId)}`;
-  const draft = card.draft === true;
+  // 种类由模型给出，不再靠「有没有 keyStatus」猜。
+  const draft = card.kind === 'ssh-draft';
   const connecting = card.state === 'connecting';
   const disconnecting = card.state === 'disconnecting';
   const online = !draft && (card.state === 'connected' || connecting || disconnecting);
@@ -73,12 +101,14 @@ function renderSshSessionCard(t, logModel, card, canDrag = true) {
     ? t('sshLoginHeading')
     : `${t('sshPort')} ${card.port}`;
   const authMode = draft && SSH_AUTH_MODES.includes(card.authMode) ? card.authMode : 'legacy';
-  const keyStatusLabel = card.keyStatus === undefined || card.keyStatus === ''
+  const keyStatusLabel = draft || card.keyStatus === ''
     ? ''
     : t(sshKeyStatusLabelKey(card.keyStatus));
-  const keyStatusClass = card.keyStatus === 'needs-reauthorization'
-    ? 'dsl-key-status-warn'
-    : (card.keyStatus === 'external' ? 'dsl-key-status-external' : 'dsl-key-status-managed');
+  const keyStatusClass = draft
+    ? ''
+    : (card.keyStatus === 'needs-reauthorization'
+      ? 'dsl-key-status-warn'
+      : (card.keyStatus === 'external' ? 'dsl-key-status-external' : 'dsl-key-status-managed'));
   const hostKeyNoticeNode = card.hostKeyNotice === null || card.hostKeyNotice === undefined
     ? null
     : h('div', {
@@ -168,22 +198,11 @@ function renderSshSessionCard(t, logModel, card, canDrag = true) {
       ], event => logModel.updateSshForm({ authMode: event.target.value, profileId: '' })),
       draftSelect('profileId', t('sshProfile'), card.profileId ?? '', profileChoices,
         event => logModel.selectSshProfile(event.target.value)),
-      draftField('name', t('sessionName'), 'text', t('sessionNamePlaceholder')),
-      draftField('host', t('sshHost'), 'text', t('sshHost')),
-      draftField('user', t('sshUser'), 'text', t('sshUser')),
-      draftField('port', t('sshPort'), 'number', String(SSH_DEFAULT_PORT), {
-        min: SSH_PORT_MIN,
-        max: SSH_PORT_MAX,
-        inputMode: 'numeric',
+      // 字段清单来自模型（`card.fields`），界面只补文案与输入属性。
+      (Array.isArray(card.fields) ? card.fields : []).map(field => {
+        const copy = sshDraftFieldCopy(t, field.name, authMode);
+        return copy === null ? null : draftField(field.name, copy.label, field.type, copy.placeholder, copy.options);
       }),
-      authMode === 'managed' ? null
-        : draftField('identityFile', t('sshIdentityFileOptional'), 'text', t('sshIdentityPlaceholder')),
-      draftField(
-        'password',
-        authMode === 'managed' ? t('sshPasswordOnce') : t('sshPasswordOptional'),
-        'password',
-        authMode === 'managed' ? t('sshPasswordOncePlaceholder') : t('sshPasswordPlaceholder'),
-      ),
       errorNode,
       h('div', { className: 'dsl-ssh-form-actions' },
         h('button', {
@@ -546,17 +565,20 @@ export function beginReorderDrag(event, sessionId, logModel) {
 }
 
 export function renderSessionCard(t, snapshot, portSnapshot, logModel, card, canDrag = true) {
-  if (card.transport === 'new') return renderNewSessionCard(t, logModel, card, portSnapshot);
-  if (card.transport === 'ssh') return renderSshSessionCard(t, logModel, card, canDrag);
+  // 种类由投影给出：新建会话、SSH 草稿、串口草稿/会话各走各的渲染器。
+  if (card.kind === 'new-session') return renderNewSessionCard(t, logModel, card, portSnapshot);
+  if (card.kind === 'ssh-draft') return renderSshSessionCard(t, logModel, card, canDrag);
+  if (card.kind === 'session' && card.transport === 'ssh') return renderSshSessionCard(t, logModel, card, canDrag);
+  if (card.kind !== 'session' && card.kind !== 'draft') return null;
   const idBase = `dsl-${sanitizeId(card.cardId)}`;
-  const sessionCard = card.sessionId !== null;
+  const sessionCard = card.kind === 'session';
   const disabled = sessionCard;
   const connecting = card.state === 'connecting';
   const disconnecting = card.state === 'disconnecting';
   const active = card.active;
   const stateLabel = t(tagKeyForState(card.state));
-  const kind = kindLabel(t, card.kind);
-  const baseName = card.name && card.name !== card.path ? card.name : kind;
+  const portKindLabel = kindLabel(t, card.portKind);
+  const baseName = card.name && card.name !== card.path ? card.name : portKindLabel;
   const presencePolicy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
   const intermittent = presencePolicy === 'intermittent';
   const offlineState = card.state === 'waiting-device' || card.state === 'ambiguous';

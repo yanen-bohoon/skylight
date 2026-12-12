@@ -261,13 +261,26 @@ export class ArchiveViewerModel {
     return this.#settings;
   }
 
+  /**
+   * 对外只给一个加载结论。界面不再同时读 `loading` / `error` / 行数各判一遍，
+   * 四处判断的先后顺序也不会再分叉（以前一处先判 error、一处忽略 error）。
+   *
+   * `eof` 不是加载态，是分页事实（还有没有下一页），翻页控件与测试仍读它。
+   */
+  #statusOf() {
+    if (!this.#open) return 'idle';
+    if (this.#error !== null) return 'error';
+    if (this.#loading) return 'loading';
+    return this.#lines.length === 0 ? 'ready-empty' : 'ready';
+  }
+
   getSnapshot() {
     const filterActive = this.#sourceFilter !== null
       || this.#lineRange.from > 1
       || this.#lineRange.to !== null;
     return Object.freeze({
       open: this.#open,
-      loading: this.#loading,
+      status: this.#statusOf(),
       error: this.#error,
       target: this.#target,
       lines: Object.freeze(this.#lines.slice()),

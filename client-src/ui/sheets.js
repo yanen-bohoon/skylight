@@ -569,14 +569,14 @@ export function renderArchiveSheet(t, snapshot, logModel) {
         archive?.closedAt ? ` · ${new Date(archive.closedAt).toLocaleString()}` : '',
       ),
       h('div', { className: 'dsl-archive-body' },
-        view.loading === true
+        // 一个状态决定这段显示什么，不再按 loading/error/内容各判一遍。
+        view.status === 'loading'
           ? h('div', { className: 'dsl-archive-empty' }, '…')
-          : (view.error !== null && view.error !== undefined
+          : view.status === 'error'
             ? h('div', { className: 'dsl-archive-empty' }, view.error || t('recordUnavailable'))
-            : ((Array.isArray(archive?.lines) && archive.lines.length > 0)
-              || (typeof archive?.ansi === 'string' && archive.ansi.length > 0)
+            : view.status === 'ready'
               ? h(SshTerminalArchiveView, { archive, t })
-              : h('div', { className: 'dsl-archive-empty' }, t('recordEmpty')))),
+              : h('div', { className: 'dsl-archive-empty' }, t('recordEmpty')),
       ),
       h('div', { className: 'dsl-sheet-actions' },
         h('span', { className: 'dsl-spacer' }),
@@ -810,11 +810,13 @@ export function renderHistoryBrowser(t, snapshot, logModel) {
   const rightPane = selected === null
     ? h('div', { className: 'dsl-history-empty' }, t('recordEmpty'))
     : isTerminalEntry
-      ? (browser.loading === true
+      ? (browser.status === 'loading'
         ? h('div', { className: 'dsl-history-empty' }, '…')
-        : (browser.archive !== null && browser.archive !== undefined
-          ? h(SshTerminalArchiveView, { archive: browser.archive, t })
-          : h('div', { className: 'dsl-history-empty' }, browser.error || t('recordEmpty'))))
+        : browser.status === 'error'
+          ? h('div', { className: 'dsl-history-empty' }, browser.error || t('recordEmpty'))
+          : (browser.status === 'ready' && browser.archive !== null && browser.archive !== undefined
+            ? h(SshTerminalArchiveView, { archive: browser.archive, t })
+            : h('div', { className: 'dsl-history-empty' }, t('recordEmpty'))))
       : (transcript !== ''
         ? renderHistorySerialLog(selected, t, isHex(selected.key))
         : h('div', { className: 'dsl-history-empty' }, t('recordEmpty')));
@@ -915,7 +917,7 @@ export function renderLogViewer(t, snapshot, logModel) {
     if (element === null || typeof element !== 'object') return;
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
     if (distance > 48) return;
-    if (view.loading === true || view.eof === true) return;
+    if (view.status === 'loading' || view.eof === true) return;
     void logModel.loadMoreLogLines();
   };
   return h('div', {
@@ -1014,11 +1016,11 @@ export function renderLogViewer(t, snapshot, logModel) {
         'data-dsl-log-viewer-body': 'true',
         onScroll,
       },
-        view.error !== null && view.error !== undefined
+        view.status === 'error'
           ? h('div', { className: 'dsl-archive-empty dsl-sheet-error', 'data-dsl-log-viewer-error': 'true' }, view.error)
           : null,
         lines.length === 0
-          ? h('div', { className: 'dsl-archive-empty' }, view.loading === true ? '…' : t('recordEmpty'))
+          ? h('div', { className: 'dsl-archive-empty' }, view.status === 'loading' ? '…' : t('recordEmpty'))
           : lines.map(line => h('div', {
             key: `log-viewer-${line.index}`,
             className: `dsl-log-row dsl-log-row-source-${line.source}`,
@@ -1038,7 +1040,7 @@ export function renderLogViewer(t, snapshot, logModel) {
           type: 'button',
           className: 'dsl-btn',
           'data-dsl-action': 'log-view-more',
-          disabled: view.eof === true || view.loading === true,
+          disabled: view.eof === true || view.status === 'loading',
           onClick: () => { void logModel.loadMoreLogLines(); },
         }, view.eof === true ? t('logViewerEof') : t('logViewerMore')),
         h('span', { className: 'dsl-spacer' }),

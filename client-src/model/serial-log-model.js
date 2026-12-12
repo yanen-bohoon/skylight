@@ -95,6 +95,13 @@ function normalizeGuardSnapshot(value) {
  */
 const FROZEN_FRAME_TYPES = new Set(['data', 'event', 'stats', 'dropped']);
 
+/** 会话记录面板只对外给一个状态；界面不再从 loading/error/archive 三个字段各推一遍。 */
+function archiveViewStatusOf(archive) {
+  const hasLines = Array.isArray(archive?.lines) && archive.lines.length > 0;
+  const hasAnsi = typeof archive?.ansi === 'string' && archive.ansi.length > 0;
+  return hasLines || hasAnsi ? 'ready' : 'ready-empty';
+}
+
 export class SerialLogModel {
   #portModel;
   #openSession;
@@ -2702,34 +2709,20 @@ export class SerialLogModel {
   #cardForNewSession() {
     const draft = this.#newSessionDraft ?? this.#defaultNewSessionDraft();
     const status = this.#draftStates.get(NEW_SESSION_CARD_ID) ?? null;
+    // 只带新建会话卡自己要渲染的字段：数据位等在提交时才从 `#newSessionDraft`
+    // 读，不需要（也不该）出现在卡片投影里。
     return {
       cardId: NEW_SESSION_CARD_ID,
       sessionId: null,
       transport: 'new',
-      draft: true,
+      kind: 'new-session',
       stage: this.#newSessionStep,
       path: draft.path,
-      name: draft.name || draft.path,
       baudRate: draft.baudRate,
-      kind: draft.kind,
-      stableId: draft.stableId,
       presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
-      absenceTimeoutMs: draft.absenceTimeoutMs ?? 0,
-      reconnectDelaysMs: draft.reconnectDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS,
-      lastSeen: null,
-      offlineSince: null,
-      reconnectAttempt: null,
       state: status?.state ?? 'idle',
-      external: false,
       expanded: true,
       active: this.#activeCardId === NEW_SESSION_CARD_ID,
-      dataBits: draft.dataBits,
-      parity: draft.parity,
-      stopBits: draft.stopBits,
-      flow: draft.flow,
-      rts: draft.rts,
-      dtr: draft.dtr,
-      autoReconnect: draft.autoReconnect,
       error: status?.error ?? null,
     };
   }
@@ -2740,29 +2733,36 @@ export class SerialLogModel {
     const user = textValue(form.user);
     const rawPort = textValue(form.port);
     const port = Number(rawPort);
+    const authMode = SSH_AUTH_MODES.includes(form.authMode) ? form.authMode : 'legacy';
     const state = this.#sshStatus === 'connecting'
       ? 'connecting'
       : (this.#sshStatus === 'error' ? 'error' : 'idle');
+    // 表单有哪些字段是模型的事实：界面只按这份清单渲染，自己不再列字段名。
+    const fields = [
+      { name: 'name', type: 'text' },
+      { name: 'host', type: 'text' },
+      { name: 'user', type: 'text' },
+      { name: 'port', type: 'number' },
+      ...(authMode === 'managed' ? [] : [{ name: 'identityFile', type: 'text' }]),
+      { name: 'password', type: 'password' },
+    ];
     return {
       cardId: SSH_DRAFT_CARD_ID,
       sessionId: null,
       transport: 'ssh',
-      draft: true,
+      kind: 'ssh-draft',
       host,
       user,
       port: Number.isInteger(port) ? port : 0,
       label: textValue(form.name) || (host === '' && user === '' ? '' : `${user}@${host}`),
+      name: textValue(form.name),
       identityFile: textValue(form.identityFile),
       password: typeof form.password === 'string' ? form.password : '',
-      authMode: SSH_AUTH_MODES.includes(form.authMode) ? form.authMode : 'legacy',
+      authMode,
       profileId: textValue(form.profileId),
-      alias: textValue(form.alias),
       sshProfiles: this.#sshProfileModel.profiles,
-      path: '',
-      name: textValue(form.name),
-      kind: 'ssh',
+      fields: Object.freeze(fields.map(field => Object.freeze(field))),
       state,
-      external: false,
       expanded: this.#cardLayout.expandedId === SSH_DRAFT_CARD_ID,
       active: this.#activeCardId === SSH_DRAFT_CARD_ID,
       error: this.#sshError,
@@ -2793,24 +2793,19 @@ export class SerialLogModel {
         cardId: record.id,
         sessionId: record.id,
         transport: 'ssh',
+        kind: 'session',
         host: record.host,
         user: record.user,
         port: record.port,
         label: record.name || record.label,
-        name: record.name || record.label,
         identityFile: record.identityFile,
         profileId: record.profileId ?? '',
         keyStatus: profile?.keyStatus ?? '',
-        keyFingerprint: profile?.keyFingerprint ?? '',
         hostKeyNotice: notice,
-        path: record.name || record.label,
-        kind: 'ssh',
         state: record.state,
         streamFrozen: record.streamFrozen === true,
-        external: record.external,
         origin: record.origin ?? 'unknown',
         dshSessionId: record.dshSessionId ?? '',
-        projectKey: record.projectKey ?? '',
         expanded: this.#cardLayout.expandedId === record.id,
         active: this.#activeSessionId === record.id,
         error: record.error,
@@ -2821,11 +2816,11 @@ export class SerialLogModel {
       cardId: record.id,
       sessionId: record.id,
       transport: 'serial',
-      portId: record.stableId,
+      kind: 'session',
+      portKind: record.kind,
       path: record.path,
       name: port?.name || record.path,
       baudRate: record.baudRate,
-      kind: record.kind,
       stableId: record.stableId,
       presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: Number.isInteger(record.absenceTimeoutMs) ? record.absenceTimeoutMs : 0,
@@ -2843,7 +2838,6 @@ export class SerialLogModel {
       external: record.external,
       origin: record.origin ?? 'unknown',
       dshSessionId: record.dshSessionId ?? '',
-      projectKey: record.projectKey ?? '',
       expanded: this.#cardLayout.expandedId === record.id,
       active: this.#activeSessionId === record.id,
       dataBits: record.dataBits,
@@ -2864,21 +2858,17 @@ export class SerialLogModel {
     return {
       cardId,
       sessionId: null,
-      portId: draft.stableId,
+      transport: 'serial',
+      kind: 'draft',
+      portKind: draft.kind,
       path: draft.path,
       name: draft.name || draft.path,
       baudRate: draft.baudRate,
-      kind: draft.kind,
       stableId: draft.stableId,
       presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: draft.absenceTimeoutMs ?? 0,
       reconnectDelaysMs: draft.reconnectDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS,
-      lastSeen: null,
-      offlineSince: null,
-      reconnectAttempt: null,
-      offlineDurationMs: 0,
       state,
-      external: false,
       expanded: this.#cardLayout.expandedId === cardId,
       active: this.#activeCardId === cardId,
       dataBits: draft.dataBits,
@@ -3279,7 +3269,7 @@ toggleSession = (cardId) => {
     if (sessionId === '') {
       this.#archiveView = {
         open: true,
-        loading: false,
+        status: 'error',
         error: '该历史记录没有可用的会话记录',
         entry,
         archive: null,
@@ -3290,7 +3280,7 @@ toggleSession = (cardId) => {
     if (this.#terminalArchive === null) {
       this.#archiveView = {
         open: true,
-        loading: false,
+        status: 'error',
         error: '当前 Host 不支持会话记录',
         entry,
         archive: null,
@@ -3298,7 +3288,7 @@ toggleSession = (cardId) => {
       this.#publish();
       return null;
     }
-    this.#archiveView = { open: true, loading: true, error: null, entry, archive: null };
+    this.#archiveView = { open: true, status: 'loading', error: null, entry, archive: null };
     this.#publish();
     try {
       const result = await Promise.resolve(this.#terminalArchive({ sessionId }));
@@ -3307,13 +3297,19 @@ toggleSession = (cardId) => {
       if (archive === null || typeof archive !== 'object') {
         this.#archiveView = {
           open: true,
-          loading: false,
+          status: 'error',
           error: '没有找到这次会话的记录',
           entry,
           archive: null,
         };
       } else {
-        this.#archiveView = { open: true, loading: false, error: null, entry, archive };
+        this.#archiveView = {
+          open: true,
+          status: archiveViewStatusOf(archive),
+          error: null,
+          entry,
+          archive,
+        };
       }
       this.#publish();
       return archive;
@@ -3321,7 +3317,7 @@ toggleSession = (cardId) => {
       if (this.#disposed) return null;
       this.#archiveView = {
         open: true,
-        loading: false,
+        status: 'error',
         error: errorMessage(error),
         entry,
         archive: null,

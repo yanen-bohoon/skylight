@@ -1605,7 +1605,7 @@ window.__ModuleLoader__.load({
       archivedHistory: EMPTY_LINES,
       reusableDevices: EMPTY_LINES,
       historyOpen: false,
-      historyBrowser: Object.freeze({ open: false, selectedKey: null, entries: EMPTY_LINES }),
+      historyBrowser: Object.freeze({ open: false, selectedKey: null, entries: EMPTY_LINES, status: 'idle' }),
       archiveView: null,
       activeSessionId: null,
       activeCardId: null,
@@ -4228,13 +4228,26 @@ window.__ModuleLoader__.load({
         return this.#settings;
       }
 
+      /**
+       * 对外只给一个加载结论。界面不再同时读 `loading` / `error` / 行数各判一遍，
+       * 四处判断的先后顺序也不会再分叉（以前一处先判 error、一处忽略 error）。
+       *
+       * `eof` 不是加载态，是分页事实（还有没有下一页），翻页控件与测试仍读它。
+       */
+      #statusOf() {
+        if (!this.#open) return 'idle';
+        if (this.#error !== null) return 'error';
+        if (this.#loading) return 'loading';
+        return this.#lines.length === 0 ? 'ready-empty' : 'ready';
+      }
+
       getSnapshot() {
         const filterActive = this.#sourceFilter !== null
           || this.#lineRange.from > 1
           || this.#lineRange.to !== null;
         return Object.freeze({
           open: this.#open,
-          loading: this.#loading,
+          status: this.#statusOf(),
           error: this.#error,
           target: this.#target,
           lines: Object.freeze(this.#lines.slice()),
@@ -4526,7 +4539,6 @@ window.__ModuleLoader__.load({
       #hexKeys = new Set();
       /** `{ [directoryName]: entry }`，来自 `logs/sessions`。 */
       #archiveIndex = Object.freeze({});
-      #archiveIndexLoaded = false;
       #archiveIndexError = null;
       #archiveIndexLoading = false;
       /** 在飞的那次 `logs/sessions`：并发调用共享它，而不是各自返回 null。 */
@@ -4694,6 +4706,18 @@ window.__ModuleLoader__.load({
         })));
       }
 
+      /**
+       * 当前会话记录的加载结论：界面只读这一个值。
+       *
+       * 归档索引（`logs/sessions`）的加载/错误与这里是两件事，不混进这个状态：
+       * 索引只是列表行的落盘标记，失败时上面单独有一条横幅，不改变详情面板。
+       */
+      #statusOf() {
+        if (this.#error !== null) return 'error';
+        if (this.#loading) return 'loading';
+        return this.#archive !== null ? 'ready' : 'idle';
+      }
+
       getSnapshot() {
         return Object.freeze({
           historyOpen: this.#open,
@@ -4702,19 +4726,16 @@ window.__ModuleLoader__.load({
             selectedKey: this.#selectedKey,
             entries: Object.freeze(this.#entries()),
             archive: this.#archive,
-            loading: this.#loading,
+            status: this.#statusOf(),
             error: this.#error,
             archiveKey: this.#archiveKey,
             hexKeys: Object.freeze([...this.#hexKeys]),
             logArchiveIndex: this.#archiveIndex,
-            logArchiveLoaded: this.#archiveIndexLoaded,
-            logArchiveLoading: this.#archiveIndexLoading,
             logArchiveError: this.#archiveIndexError,
             prune: this.#prune,
             pruneRunning: this.#pruneRunning,
             // 删除台账（持久化）：刷新/新窗口之后仍能说清「为什么没有这个文件」。
             deletedReasons: Object.freeze(Object.fromEntries(this.#deletedReasons)),
-            deletedLedgerLoaded: this.#deletedReasons.size > 0,
           }),
         });
       }
@@ -4836,7 +4857,6 @@ window.__ModuleLoader__.load({
           this.#archiveIndexLoading = false;
           if (result === null || typeof result !== 'object' || result.ok !== true) {
             const error = result?.error ?? {};
-            this.#archiveIndexLoaded = false;
             this.#archiveIndexError = `${error.code ?? 'serialLog/log-sessions-failed'}: ${error.message ?? ''}`.trim();
             this.#onChange();
             return null;
@@ -4865,7 +4885,6 @@ window.__ModuleLoader__.load({
             }
           }
           this.#archiveIndex = Object.freeze(index);
-          this.#archiveIndexLoaded = true;
           this.#archiveIndexError = null;
           this.#onChange();
           return this.#archiveIndex;
@@ -5454,6 +5473,13 @@ window.__ModuleLoader__.load({
      * 也要靠新快照重新定基。
      */
     const FROZEN_FRAME_TYPES = new Set(['data', 'event', 'stats', 'dropped']);
+
+    /** 会话记录面板只对外给一个状态；界面不再从 loading/error/archive 三个字段各推一遍。 */
+    function archiveViewStatusOf(archive) {
+      const hasLines = Array.isArray(archive?.lines) && archive.lines.length > 0;
+      const hasAnsi = typeof archive?.ansi === 'string' && archive.ansi.length > 0;
+      return hasLines || hasAnsi ? 'ready' : 'ready-empty';
+    }
 
     class SerialLogModel {
       #portModel;
@@ -8062,34 +8088,20 @@ window.__ModuleLoader__.load({
       #cardForNewSession() {
         const draft = this.#newSessionDraft ?? this.#defaultNewSessionDraft();
         const status = this.#draftStates.get(NEW_SESSION_CARD_ID) ?? null;
+        // 只带新建会话卡自己要渲染的字段：数据位等在提交时才从 `#newSessionDraft`
+        // 读，不需要（也不该）出现在卡片投影里。
         return {
           cardId: NEW_SESSION_CARD_ID,
           sessionId: null,
           transport: 'new',
-          draft: true,
+          kind: 'new-session',
           stage: this.#newSessionStep,
           path: draft.path,
-          name: draft.name || draft.path,
           baudRate: draft.baudRate,
-          kind: draft.kind,
-          stableId: draft.stableId,
           presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
-          absenceTimeoutMs: draft.absenceTimeoutMs ?? 0,
-          reconnectDelaysMs: draft.reconnectDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS,
-          lastSeen: null,
-          offlineSince: null,
-          reconnectAttempt: null,
           state: status?.state ?? 'idle',
-          external: false,
           expanded: true,
           active: this.#activeCardId === NEW_SESSION_CARD_ID,
-          dataBits: draft.dataBits,
-          parity: draft.parity,
-          stopBits: draft.stopBits,
-          flow: draft.flow,
-          rts: draft.rts,
-          dtr: draft.dtr,
-          autoReconnect: draft.autoReconnect,
           error: status?.error ?? null,
         };
       }
@@ -8100,29 +8112,36 @@ window.__ModuleLoader__.load({
         const user = textValue(form.user);
         const rawPort = textValue(form.port);
         const port = Number(rawPort);
+        const authMode = SSH_AUTH_MODES.includes(form.authMode) ? form.authMode : 'legacy';
         const state = this.#sshStatus === 'connecting'
           ? 'connecting'
           : (this.#sshStatus === 'error' ? 'error' : 'idle');
+        // 表单有哪些字段是模型的事实：界面只按这份清单渲染，自己不再列字段名。
+        const fields = [
+          { name: 'name', type: 'text' },
+          { name: 'host', type: 'text' },
+          { name: 'user', type: 'text' },
+          { name: 'port', type: 'number' },
+          ...(authMode === 'managed' ? [] : [{ name: 'identityFile', type: 'text' }]),
+          { name: 'password', type: 'password' },
+        ];
         return {
           cardId: SSH_DRAFT_CARD_ID,
           sessionId: null,
           transport: 'ssh',
-          draft: true,
+          kind: 'ssh-draft',
           host,
           user,
           port: Number.isInteger(port) ? port : 0,
           label: textValue(form.name) || (host === '' && user === '' ? '' : `${user}@${host}`),
+          name: textValue(form.name),
           identityFile: textValue(form.identityFile),
           password: typeof form.password === 'string' ? form.password : '',
-          authMode: SSH_AUTH_MODES.includes(form.authMode) ? form.authMode : 'legacy',
+          authMode,
           profileId: textValue(form.profileId),
-          alias: textValue(form.alias),
           sshProfiles: this.#sshProfileModel.profiles,
-          path: '',
-          name: textValue(form.name),
-          kind: 'ssh',
+          fields: Object.freeze(fields.map(field => Object.freeze(field))),
           state,
-          external: false,
           expanded: this.#cardLayout.expandedId === SSH_DRAFT_CARD_ID,
           active: this.#activeCardId === SSH_DRAFT_CARD_ID,
           error: this.#sshError,
@@ -8153,24 +8172,19 @@ window.__ModuleLoader__.load({
             cardId: record.id,
             sessionId: record.id,
             transport: 'ssh',
+            kind: 'session',
             host: record.host,
             user: record.user,
             port: record.port,
             label: record.name || record.label,
-            name: record.name || record.label,
             identityFile: record.identityFile,
             profileId: record.profileId ?? '',
             keyStatus: profile?.keyStatus ?? '',
-            keyFingerprint: profile?.keyFingerprint ?? '',
             hostKeyNotice: notice,
-            path: record.name || record.label,
-            kind: 'ssh',
             state: record.state,
             streamFrozen: record.streamFrozen === true,
-            external: record.external,
             origin: record.origin ?? 'unknown',
             dshSessionId: record.dshSessionId ?? '',
-            projectKey: record.projectKey ?? '',
             expanded: this.#cardLayout.expandedId === record.id,
             active: this.#activeSessionId === record.id,
             error: record.error,
@@ -8181,11 +8195,11 @@ window.__ModuleLoader__.load({
           cardId: record.id,
           sessionId: record.id,
           transport: 'serial',
-          portId: record.stableId,
+          kind: 'session',
+          portKind: record.kind,
           path: record.path,
           name: port?.name || record.path,
           baudRate: record.baudRate,
-          kind: record.kind,
           stableId: record.stableId,
           presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: Number.isInteger(record.absenceTimeoutMs) ? record.absenceTimeoutMs : 0,
@@ -8203,7 +8217,6 @@ window.__ModuleLoader__.load({
           external: record.external,
           origin: record.origin ?? 'unknown',
           dshSessionId: record.dshSessionId ?? '',
-          projectKey: record.projectKey ?? '',
           expanded: this.#cardLayout.expandedId === record.id,
           active: this.#activeSessionId === record.id,
           dataBits: record.dataBits,
@@ -8224,21 +8237,17 @@ window.__ModuleLoader__.load({
         return {
           cardId,
           sessionId: null,
-          portId: draft.stableId,
+          transport: 'serial',
+          kind: 'draft',
+          portKind: draft.kind,
           path: draft.path,
           name: draft.name || draft.path,
           baudRate: draft.baudRate,
-          kind: draft.kind,
           stableId: draft.stableId,
           presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: draft.absenceTimeoutMs ?? 0,
           reconnectDelaysMs: draft.reconnectDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS,
-          lastSeen: null,
-          offlineSince: null,
-          reconnectAttempt: null,
-          offlineDurationMs: 0,
           state,
-          external: false,
           expanded: this.#cardLayout.expandedId === cardId,
           active: this.#activeCardId === cardId,
           dataBits: draft.dataBits,
@@ -8639,7 +8648,7 @@ window.__ModuleLoader__.load({
         if (sessionId === '') {
           this.#archiveView = {
             open: true,
-            loading: false,
+            status: 'error',
             error: '该历史记录没有可用的会话记录',
             entry,
             archive: null,
@@ -8650,7 +8659,7 @@ window.__ModuleLoader__.load({
         if (this.#terminalArchive === null) {
           this.#archiveView = {
             open: true,
-            loading: false,
+            status: 'error',
             error: '当前 Host 不支持会话记录',
             entry,
             archive: null,
@@ -8658,7 +8667,7 @@ window.__ModuleLoader__.load({
           this.#publish();
           return null;
         }
-        this.#archiveView = { open: true, loading: true, error: null, entry, archive: null };
+        this.#archiveView = { open: true, status: 'loading', error: null, entry, archive: null };
         this.#publish();
         try {
           const result = await Promise.resolve(this.#terminalArchive({ sessionId }));
@@ -8667,13 +8676,19 @@ window.__ModuleLoader__.load({
           if (archive === null || typeof archive !== 'object') {
             this.#archiveView = {
               open: true,
-              loading: false,
+              status: 'error',
               error: '没有找到这次会话的记录',
               entry,
               archive: null,
             };
           } else {
-            this.#archiveView = { open: true, loading: false, error: null, entry, archive };
+            this.#archiveView = {
+              open: true,
+              status: archiveViewStatusOf(archive),
+              error: null,
+              entry,
+              archive,
+            };
           }
           this.#publish();
           return archive;
@@ -8681,7 +8696,7 @@ window.__ModuleLoader__.load({
           if (this.#disposed) return null;
           this.#archiveView = {
             open: true,
-            loading: false,
+            status: 'error',
             error: errorMessage(error),
             entry,
             archive: null,
@@ -16300,14 +16315,14 @@ window.__ModuleLoader__.load({
             archive?.closedAt ? ` · ${new Date(archive.closedAt).toLocaleString()}` : '',
           ),
           h('div', { className: 'dsl-archive-body' },
-            view.loading === true
+            // 一个状态决定这段显示什么，不再按 loading/error/内容各判一遍。
+            view.status === 'loading'
               ? h('div', { className: 'dsl-archive-empty' }, '…')
-              : (view.error !== null && view.error !== undefined
+              : view.status === 'error'
                 ? h('div', { className: 'dsl-archive-empty' }, view.error || t('recordUnavailable'))
-                : ((Array.isArray(archive?.lines) && archive.lines.length > 0)
-                  || (typeof archive?.ansi === 'string' && archive.ansi.length > 0)
+                : view.status === 'ready'
                   ? h(SshTerminalArchiveView, { archive, t })
-                  : h('div', { className: 'dsl-archive-empty' }, t('recordEmpty')))),
+                  : h('div', { className: 'dsl-archive-empty' }, t('recordEmpty')),
           ),
           h('div', { className: 'dsl-sheet-actions' },
             h('span', { className: 'dsl-spacer' }),
@@ -16541,11 +16556,13 @@ window.__ModuleLoader__.load({
       const rightPane = selected === null
         ? h('div', { className: 'dsl-history-empty' }, t('recordEmpty'))
         : isTerminalEntry
-          ? (browser.loading === true
+          ? (browser.status === 'loading'
             ? h('div', { className: 'dsl-history-empty' }, '…')
-            : (browser.archive !== null && browser.archive !== undefined
-              ? h(SshTerminalArchiveView, { archive: browser.archive, t })
-              : h('div', { className: 'dsl-history-empty' }, browser.error || t('recordEmpty'))))
+            : browser.status === 'error'
+              ? h('div', { className: 'dsl-history-empty' }, browser.error || t('recordEmpty'))
+              : (browser.status === 'ready' && browser.archive !== null && browser.archive !== undefined
+                ? h(SshTerminalArchiveView, { archive: browser.archive, t })
+                : h('div', { className: 'dsl-history-empty' }, t('recordEmpty'))))
           : (transcript !== ''
             ? renderHistorySerialLog(selected, t, isHex(selected.key))
             : h('div', { className: 'dsl-history-empty' }, t('recordEmpty')));
@@ -16646,7 +16663,7 @@ window.__ModuleLoader__.load({
         if (element === null || typeof element !== 'object') return;
         const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
         if (distance > 48) return;
-        if (view.loading === true || view.eof === true) return;
+        if (view.status === 'loading' || view.eof === true) return;
         void logModel.loadMoreLogLines();
       };
       return h('div', {
@@ -16745,11 +16762,11 @@ window.__ModuleLoader__.load({
             'data-dsl-log-viewer-body': 'true',
             onScroll,
           },
-            view.error !== null && view.error !== undefined
+            view.status === 'error'
               ? h('div', { className: 'dsl-archive-empty dsl-sheet-error', 'data-dsl-log-viewer-error': 'true' }, view.error)
               : null,
             lines.length === 0
-              ? h('div', { className: 'dsl-archive-empty' }, view.loading === true ? '…' : t('recordEmpty'))
+              ? h('div', { className: 'dsl-archive-empty' }, view.status === 'loading' ? '…' : t('recordEmpty'))
               : lines.map(line => h('div', {
                 key: `log-viewer-${line.index}`,
                 className: `dsl-log-row dsl-log-row-source-${line.source}`,
@@ -16769,7 +16786,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: 'dsl-btn',
               'data-dsl-action': 'log-view-more',
-              disabled: view.eof === true || view.loading === true,
+              disabled: view.eof === true || view.status === 'loading',
               onClick: () => { void logModel.loadMoreLogLines(); },
             }, view.eof === true ? t('logViewerEof') : t('logViewerMore')),
             h('span', { className: 'dsl-spacer' }),
@@ -16838,9 +16855,37 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function sshDraftFieldCopy(t, name, authMode) {
+      switch (name) {
+        case 'name':
+          return { label: t('sessionName'), placeholder: t('sessionNamePlaceholder'), options: {} };
+        case 'host':
+          return { label: t('sshHost'), placeholder: t('sshHost'), options: {} };
+        case 'user':
+          return { label: t('sshUser'), placeholder: t('sshUser'), options: {} };
+        case 'port':
+          return {
+            label: t('sshPort'),
+            placeholder: String(SSH_DEFAULT_PORT),
+            options: { min: SSH_PORT_MIN, max: SSH_PORT_MAX, inputMode: 'numeric' },
+          };
+        case 'identityFile':
+          return { label: t('sshIdentityFileOptional'), placeholder: t('sshIdentityPlaceholder'), options: {} };
+        case 'password':
+          return {
+            label: t(authMode === 'managed' ? 'sshPasswordOnce' : 'sshPasswordOptional'),
+            placeholder: t(authMode === 'managed' ? 'sshPasswordOncePlaceholder' : 'sshPasswordPlaceholder'),
+            options: {},
+          };
+        default:
+          return null;
+      }
+    }
+
     function renderSshSessionCard(t, logModel, card, canDrag = true) {
       const idBase = `dsl-${sanitizeId(card.cardId)}`;
-      const draft = card.draft === true;
+      // 种类由模型给出，不再靠「有没有 keyStatus」猜。
+      const draft = card.kind === 'ssh-draft';
       const connecting = card.state === 'connecting';
       const disconnecting = card.state === 'disconnecting';
       const online = !draft && (card.state === 'connected' || connecting || disconnecting);
@@ -16861,12 +16906,14 @@ window.__ModuleLoader__.load({
         ? t('sshLoginHeading')
         : `${t('sshPort')} ${card.port}`;
       const authMode = draft && SSH_AUTH_MODES.includes(card.authMode) ? card.authMode : 'legacy';
-      const keyStatusLabel = card.keyStatus === undefined || card.keyStatus === ''
+      const keyStatusLabel = draft || card.keyStatus === ''
         ? ''
         : t(sshKeyStatusLabelKey(card.keyStatus));
-      const keyStatusClass = card.keyStatus === 'needs-reauthorization'
-        ? 'dsl-key-status-warn'
-        : (card.keyStatus === 'external' ? 'dsl-key-status-external' : 'dsl-key-status-managed');
+      const keyStatusClass = draft
+        ? ''
+        : (card.keyStatus === 'needs-reauthorization'
+          ? 'dsl-key-status-warn'
+          : (card.keyStatus === 'external' ? 'dsl-key-status-external' : 'dsl-key-status-managed'));
       const hostKeyNoticeNode = card.hostKeyNotice === null || card.hostKeyNotice === undefined
         ? null
         : h('div', {
@@ -16956,22 +17003,11 @@ window.__ModuleLoader__.load({
           ], event => logModel.updateSshForm({ authMode: event.target.value, profileId: '' })),
           draftSelect('profileId', t('sshProfile'), card.profileId ?? '', profileChoices,
             event => logModel.selectSshProfile(event.target.value)),
-          draftField('name', t('sessionName'), 'text', t('sessionNamePlaceholder')),
-          draftField('host', t('sshHost'), 'text', t('sshHost')),
-          draftField('user', t('sshUser'), 'text', t('sshUser')),
-          draftField('port', t('sshPort'), 'number', String(SSH_DEFAULT_PORT), {
-            min: SSH_PORT_MIN,
-            max: SSH_PORT_MAX,
-            inputMode: 'numeric',
+          // 字段清单来自模型（`card.fields`），界面只补文案与输入属性。
+          (Array.isArray(card.fields) ? card.fields : []).map(field => {
+            const copy = sshDraftFieldCopy(t, field.name, authMode);
+            return copy === null ? null : draftField(field.name, copy.label, field.type, copy.placeholder, copy.options);
           }),
-          authMode === 'managed' ? null
-            : draftField('identityFile', t('sshIdentityFileOptional'), 'text', t('sshIdentityPlaceholder')),
-          draftField(
-            'password',
-            authMode === 'managed' ? t('sshPasswordOnce') : t('sshPasswordOptional'),
-            'password',
-            authMode === 'managed' ? t('sshPasswordOncePlaceholder') : t('sshPasswordPlaceholder'),
-          ),
           errorNode,
           h('div', { className: 'dsl-ssh-form-actions' },
             h('button', {
@@ -17334,17 +17370,20 @@ window.__ModuleLoader__.load({
     }
 
     function renderSessionCard(t, snapshot, portSnapshot, logModel, card, canDrag = true) {
-      if (card.transport === 'new') return renderNewSessionCard(t, logModel, card, portSnapshot);
-      if (card.transport === 'ssh') return renderSshSessionCard(t, logModel, card, canDrag);
+      // 种类由投影给出：新建会话、SSH 草稿、串口草稿/会话各走各的渲染器。
+      if (card.kind === 'new-session') return renderNewSessionCard(t, logModel, card, portSnapshot);
+      if (card.kind === 'ssh-draft') return renderSshSessionCard(t, logModel, card, canDrag);
+      if (card.kind === 'session' && card.transport === 'ssh') return renderSshSessionCard(t, logModel, card, canDrag);
+      if (card.kind !== 'session' && card.kind !== 'draft') return null;
       const idBase = `dsl-${sanitizeId(card.cardId)}`;
-      const sessionCard = card.sessionId !== null;
+      const sessionCard = card.kind === 'session';
       const disabled = sessionCard;
       const connecting = card.state === 'connecting';
       const disconnecting = card.state === 'disconnecting';
       const active = card.active;
       const stateLabel = t(tagKeyForState(card.state));
-      const kind = kindLabel(t, card.kind);
-      const baseName = card.name && card.name !== card.path ? card.name : kind;
+      const portKindLabel = kindLabel(t, card.portKind);
+      const baseName = card.name && card.name !== card.path ? card.name : portKindLabel;
       const presencePolicy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
       const intermittent = presencePolicy === 'intermittent';
       const offlineState = card.state === 'waiting-device' || card.state === 'ambiguous';

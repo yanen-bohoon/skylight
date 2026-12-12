@@ -1293,11 +1293,11 @@ test('the SSH login action opens a draft card in the same list and ssh/terminal/
   let snapshot = booted.logModel.getSnapshot();
   assert.equal(snapshot.sshFormOpen, true);
   assert.equal(snapshot.sessionCards.length, 3, 'two serial sessions plus one SSH draft share the list');
-  const draftCard = snapshot.sessionCards.find(item => item.draft === true);
+  const draftCard = snapshot.sessionCards.find(item => item.kind === 'ssh-draft');
   assert.ok(draftCard);
   assert.equal(draftCard.transport, 'ssh');
   assert.equal(draftCard.expanded, true);
-  assert.equal(snapshot.sessionCards.filter(item => item.draft === true).length, 1);
+  assert.equal(snapshot.sessionCards.filter(item => item.kind === 'ssh-draft').length, 1);
   assert.equal(snapshot.sessions.length, 2, 'a draft SSH card is not an open session');
 
   tree = renderPanel(booted).tree;
@@ -1339,7 +1339,7 @@ test('the SSH login action opens a draft card in the same list and ssh/terminal/
   assert.deepEqual([...snapshot.tabs], ['s1', 's2', 'ssh1']);
   assert.equal(sessionById(snapshot, 'ssh1').transport, 'ssh');
   assert.equal(snapshot.sessionCards.length, 3);
-  assert.equal(snapshot.sessionCards.some(card => card.draft === true), false);
+  assert.equal(snapshot.sessionCards.some(card => card.kind === 'ssh-draft'), false);
   const openedCard = snapshot.sessionCards.find(card => card.sessionId === 'ssh1');
   assert.ok(openedCard);
   assert.equal(openedCard.transport, 'ssh');
@@ -1455,7 +1455,7 @@ test('SSH login validates host/user/port and feature-detects an unavailable rout
   assert.equal(sshCalls, 1);
   snapshot = ready.logModel.getSnapshot();
   assert.equal(snapshot.sshAvailable, false);
-  assert.equal(snapshot.sessionCards.filter(card => card.draft === true).length, 1, 'the failed draft stays in the shared list');
+  assert.equal(snapshot.sessionCards.filter(card => card.kind === 'ssh-draft').length, 1, 'the failed draft stays in the shared list');
   tree = renderPanel(ready).tree;
   assert.match(flattenText(tree), /SSH 登录不可用/);
   assert.match(flattenText(tree), /SSH 登录接口/);

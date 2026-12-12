@@ -39,7 +39,7 @@ test('HistoryBrowserModel: open selects the first entry and loads its archive', 
   const snapshot = model.getSnapshot();
   assert.equal(snapshot.historyOpen, true);
   assert.equal(snapshot.historyBrowser.selectedKey, 'a');
-  assert.equal(snapshot.historyBrowser.loading, false);
+  assert.equal(snapshot.historyBrowser.status, 'ready');
   assert.equal(snapshot.historyBrowser.archive.sessionId, 'session-a');
 });
 
@@ -108,7 +108,7 @@ test('HistoryBrowserModel: a failed archive fetch becomes a readable error, not 
   await Promise.resolve();
 
   const snapshot = model.getSnapshot().historyBrowser;
-  assert.equal(snapshot.loading, false);
+  assert.equal(snapshot.status, 'error');
   assert.equal(snapshot.archive, null);
   assert.equal(typeof snapshot.error, 'string');
 });

@@ -86,7 +86,7 @@ const NO_WORKBENCH_SNAPSHOT = Object.freeze({
   archivedHistory: EMPTY_LINES,
   reusableDevices: EMPTY_LINES,
   historyOpen: false,
-  historyBrowser: Object.freeze({ open: false, selectedKey: null, entries: EMPTY_LINES }),
+  historyBrowser: Object.freeze({ open: false, selectedKey: null, entries: EMPTY_LINES, status: 'idle' }),
   archiveView: null,
   activeSessionId: null,
   activeCardId: null,
