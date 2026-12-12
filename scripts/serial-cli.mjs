@@ -30,8 +30,8 @@ const LAUNCH_POLL_MS = 100;
 const HEALTH_TIMEOUT_MS = 1500;
 const APP_NAME = 'DeepSeek Harness';
 const DISCOVERY_NAME = 'dsh-serial-log-cli.json';
-const KNOWN_ACTIONS = ['status', 'open', 'close', 'read', 'write', 'ssh-open', 'ssh-write', 'tail', 'flash'];
-const USAGE = 'usage: serial-cli.mjs <status|open|close|read|write|ssh-open|ssh-write|tail|flash|host status|open|remember> [--flag value]';
+const KNOWN_ACTIONS = ['status', 'open', 'close', 'read', 'write', 'ssh-open', 'ssh-write', 'ssh-exec', 'tail', 'flash'];
+const USAGE = 'usage: serial-cli.mjs <status|open|close|read|write|ssh-open|ssh-write|ssh-exec|tail|flash|host status|open|remember> [--flag value]';
 const SELF_PATH = fileURLToPath(import.meta.url);
 // 绝对路径：Agent 的 cwd 未必是仓库根，相对路径复制出去就不可执行（评审 S7）。
 const LAUNCH_COMMAND = `node "${SELF_PATH}" host open --app desktop`;
@@ -624,6 +624,10 @@ async function main() {
       action: 'open',
       portPath: flags.port,
       baudRate: flags.baud === undefined ? undefined : Number(flags.baud),
+      // 不传就是 undefined：桥与串口层按「没指定」处理，8-N-1 的既有默认行为不变。
+      dataBits: flags['data-bits'] === undefined ? undefined : Number(flags['data-bits']),
+      stopBits: flags['stop-bits'] === undefined ? undefined : Number(flags['stop-bits']),
+      parity: flags.parity,
       presencePolicy: flags['presence-policy'],
       stableId: flags['stable-id'],
     });
@@ -655,6 +659,8 @@ async function main() {
       action: 'read',
       sessionId: flags.session,
       limit: flags.limit === undefined ? undefined : Number(flags.limit),
+      // 不带 --cursor 就原样留空：窗口取尾部，与既有调用行为逐字一致。
+      cursor: flags.cursor === undefined ? undefined : Number(flags.cursor),
     });
     if (Array.isArray(body.lines)) {
       body.lines = body.lines.map((line) => (
@@ -681,6 +687,17 @@ async function main() {
       action: 'ssh-write',
       sessionId: flags.session,
       data: flags.data,
+      dshSessionId: flags['dsh-session'],
+    });
+    console.log(JSON.stringify(body));
+    return body.ok === true ? 0 : 1;
+  }
+  if (command === 'ssh-exec') {
+    const { body } = await rpc(endpoint, {
+      action: 'ssh-exec',
+      sessionId: flags.session,
+      command: flags.command,
+      timeoutMs: flags.timeout === undefined ? undefined : Number(flags.timeout),
       dshSessionId: flags['dsh-session'],
     });
     console.log(JSON.stringify(body));
