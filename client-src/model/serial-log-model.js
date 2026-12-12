@@ -508,7 +508,10 @@ export class SerialLogModel {
         entries: EMPTY_LINES,
         selectedKey: null,
         archive: null,
-        loading: true,
+        // 切换中只给这一个结论，并清掉上一个 scope 的错误文案；
+        // 不再写回 `loading`，否则快照会同时带着两个加载事实。
+        status: 'loading',
+        error: null,
       }),
     });
     // A macrotask, not a microtask: the conversation switch paints first, then

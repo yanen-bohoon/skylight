@@ -177,6 +177,23 @@ const HISTORY_ENTRY = Object.freeze({
   lines: [HISTORY_LINE],
 });
 
+test('serial-log-model: a project-scope switch republishes historyBrowser with a legal status and no loading key', () => {
+  const model = createModel({ historyStore: seedHistory([HISTORY_ENTRY]) });
+  // setDshSessionId 会清掉旧 projectKey，并走 #publishLight 的轻量快照。
+  model.setDshSessionId('session-2');
+  const { historyBrowser } = model.getSnapshot();
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(historyBrowser, 'loading'),
+    false,
+    'the light publish must not bring the loading boolean back',
+  );
+  assert.ok(
+    ['idle', 'loading', 'ready', 'error'].includes(historyBrowser.status),
+    `status must stay one of the four legal values, got ${historyBrowser.status}`,
+  );
+  model.dispose();
+});
+
 test('serial-log-model: the history record sheet exposes loading/ready/ready-empty/error as one status', async () => {
   const pending = deferred();
   const loadingModel = createModel({

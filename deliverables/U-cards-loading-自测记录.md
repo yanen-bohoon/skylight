@@ -6,8 +6,8 @@
 - 字段按种类收窄：新建会话卡不再携带数据位/校验位等它不渲染的字段；SSH 草稿不再带会话字段；SSH 会话不再带串口字段。原串口卡上的 `kind`（native/bridge）改名为 `portKind`，把 `kind` 让给卡片种类。
 - SSH 草稿的表单字段清单由模型给出（`card.fields`），界面只补文案与输入属性；字段名不再散落在渲染流程里。
 - 加载态收敛：`ArchiveViewerModel`、`HistoryBrowserModel` 与 `serial-log-model` 的会话记录面板各自只对外给一个 `status`；`sheets.js` 四处判断全部改读它；`loading`、`logArchiveLoaded`、`logArchiveLoading`、`deletedLedgerLoaded` 等不再有人读的布尔已删除。
-- 可见行为不变：既有 UI 行为用例全绿，仅 6 条选择器/状态断言随契约迁移，无一条放宽。
-- `node scripts/build-client.mjs` 连续两次幂等；`test/client-src-drift.test.mjs` 7/7 通过；全量 978 条中 975 通过，3 条失败均为基线可复现的环境/时序问题（见 §七）。
+- 可见行为不变：既有 UI 行为用例全绿；6 条选择器/状态断言随契约迁移，场景内等价（第 5 条旧断言在通用情形更宽，见 §五）。
+- `node scripts/build-client.mjs` 连续两次幂等；`test/client-src-drift.test.mjs` 7/7 通过；首轮全量 978 条中 975 通过，3 条失败均为基线可复现的环境/时序问题；复评修复并 rebase 到 main `f2a8056` 后，全量 996 条中 994 通过，仅剩 2 条 WSL TEMP 路径环境差异（见 §七）。
 
 ## 一、验收标准逐条自测
 
@@ -22,7 +22,7 @@
 | 7 | 删掉不再有人读的布尔 | 全仓 grep + 快照键断言 | 通过 | §四、§五 |
 | 8 | 状态用例：空 / 加载中 / 出错 / 有数据 | `test/loading-status-unit.test.mjs`（五态、四态、四态各覆盖） | 通过 | §六 |
 | 9 | 既有 UI 用例全绿，不断言放宽 | 6 条迁移逐条记录（§五）；`test/client.test.mjs` 等 151 条通过 | 通过 | §五、§七 |
-| 10 | 构建两次幂等、全量测试、漂移测试 | 构建两次第二次 `already up to date`；漂移 7/7；全量 975/978 | 通过（3 条为基线既有失败） | §七 |
+| 10 | 构建两次幂等、全量测试、漂移测试 | 构建两次第二次 `already up to date`；漂移 7/7；首轮 975/978，复评修复并 rebase 后 994/996 | 通过（失败均为基线既有环境差异） | §七 |
 | 11 | 红-绿证据 | 先写用例见 11 红，再实现到 20 绿 | 通过 | §六 |
 | 12 | 边界：不动 session-view / 串口滚动 / host / RPC / 文案样式 / 状态库 | `git diff --stat` 仅 6 个源文件 + 2 个测试 + 2 个新测试 + 产物 | 通过 | §八 |
 
@@ -124,7 +124,7 @@
 | 字段 | 删除原因 |
 |---|---|
 | `logViewer.loading`（ArchiveViewerModel） | 由 `status` 取代，仅剩测试曾读旧名 |
-| `historyBrowser.loading` | 由 `status` 取代 |
+| `historyBrowser.loading` | 由 `status` 取代；`setDshSessionId` 的轻量发布也已改为 `status: 'loading'` 并清空 `error`（评审阻塞项 1），不再写回旧字段 |
 | `historyBrowser.logArchiveLoaded` | 无任何读者（模型内部也只写不读，私有字段一并删除） |
 | `historyBrowser.logArchiveLoading` | 无界面读者；模型内部合并并发请求的私有字段保留 |
 | `historyBrowser.deletedLedgerLoaded` | 无任何读者（`deletedReasons` 本身保留） |
@@ -141,7 +141,9 @@
 | 5 | `test/client.test.mjs:1342` | `some(card => card.draft === true) === false` | `some(card => card.kind === 'ssh-draft') === false` | 同上 | 否，等价 |
 | 6 | `test/client.test.mjs:1458` | `filter(card => card.draft === true).length === 1` | `filter(card => card.kind === 'ssh-draft').length === 1` | 同上 | 否，等价 |
 
-其余 UI 用例（含空态、错误、加载中、SSH 开关、串口卡片交互、历史面板、日志查看器）零改动通过。
+第 3–6 条补充：旧的 `draft === true` 标志也命中新建会话卡与串口草稿卡；新的 `kind === 'ssh-draft'` 只匹配 SSH 草稿，范围更窄。这四个用例的场景里不存在其他草稿类卡片，因此结果等价；其中第 5 条（`some(...) === false`）的旧断言在通用情形下更宽，本次只是场景内等价，并非通用等价。
+
+其余既有 UI 用例（SSH 开关、串口卡片交互、历史列表与记录面板的列表/错误渲染等）零改动通过。**空态、错误、加载中这三类分支在 `test/` 下没有既有 UI 用例**（`grep 'dsl-archive-empty|dsl-log-viewer-error|recordEmpty'` 无命中）；它们的可见等价性由评审用 harness 双树对照验证（32 场景，渲染文本 + DOM 属性两份各 345,202 字节逐字节相同），不是由既有用例看守。
 
 ## 六、红-绿证据
 
@@ -182,6 +184,21 @@ $ node --test test/card-kinds-unit.test.mjs test/loading-status-unit.test.mjs te
 - `HistoryBrowserModel`：idle / loading / ready / error 与死布尔删除；
 - 会话记录面板：loading / ready / ready-empty / error。
 
+评审阻塞项修复（轻量快照不再写回 `loading`）：
+
+```
+$ node --test test/loading-status-unit.test.mjs      # 修复前
+✖ serial-log-model: a project-scope switch republishes historyBrowser with a legal status and no loading key
+  AssertionError: the light publish must not bring the loading boolean back
+  true !== false
+ℹ tests 7  ℹ pass 6  ℹ fail 1
+
+$ node --test test/loading-status-unit.test.mjs      # 修复后
+ℹ tests 7  ℹ pass 7  ℹ fail 0
+```
+
+新用例先红后绿；断言为「`setDshSessionId()` 后快照不含 `loading` 键，且 `status` 属于 idle/loading/ready/error」。`setDshSessionId` 的轻量发布改为 `status: 'loading'` 并清空 `error`，快照只剩一个加载结论。
+
 ## 七、构建与全量测试
 
 ```
@@ -196,7 +213,7 @@ $ node --test --test-isolation=none test/client-src-drift.test.mjs
 ℹ tests 7  ℹ pass 7  ℹ fail 0
 ```
 
-全量（`npm test`，`--test-isolation=none`，最终一轮）：
+全量（`npm test`，`--test-isolation=none`，首轮交付）：
 
 ```
 ℹ tests 978  ℹ pass 975  ℹ fail 3
@@ -213,6 +230,27 @@ $ node --test --test-isolation=none test/client-src-drift.test.mjs
 
 另有 `断流判据: 3 秒收不到任何帧...` 与上一条同为真实计时用例：最终一轮它通过，早前负载较高时当前代码与基线代码都曾失败。两条时序用例都在 host 侧，本次改动没有触碰 host 一行。
 
+复评修复后（rebase 到 main `f2a8056`，新增 1 条「切项目后快照无 `loading` 键」用例；main 同期也带来新用例）：
+
+```
+$ node scripts/build-client.mjs          # 改 serial-log-model 后
+client.js rebuilt: model/serial-log-model
+$ node scripts/build-client.mjs          # 复跑
+client.js generated regions already up to date
+
+$ node --test test/loading-status-unit.test.mjs
+ℹ tests 7  ℹ pass 7  ℹ fail 0
+
+$ node --test --test-isolation=none test/client-src-drift.test.mjs
+ℹ tests 7  ℹ pass 7  ℹ fail 0
+
+$ npm test
+ℹ tests 996  ℹ pass 994  ℹ fail 2
+ℹ duration_ms 99578.210743
+```
+
+复评后的 2 条失败就是上表前两条 WSL TEMP 路径环境差异；两条计时用例本轮都通过。
+
 专项回归：
 
 ```
@@ -227,12 +265,12 @@ $ node --test test/client.test.mjs test/log-viewer-ui.test.mjs test/log-viewer.t
 新增：
 
 - `test/card-kinds-unit.test.mjs`（种类 × 必需字段表驱动）
-- `test/loading-status-unit.test.mjs`（加载状态机）
+- `test/loading-status-unit.test.mjs`（加载状态机 + 切项目轻量快照回归）
 - `deliverables/U-cards-loading-自测记录.md`（本文）
 
 修改：
 
-- `client-src/model/serial-log-model.js`：四种投影带 `kind` 并收窄字段；`portKind` 改名；SSH 草稿 `fields`；`#archiveView` 改用 `status`
+- `client-src/model/serial-log-model.js`：四种投影带 `kind` 并收窄字段；`portKind` 改名；SSH 草稿 `fields`；`#archiveView` 改用 `status`；`setDshSessionId` 的轻量快照改 `status: 'loading'` 并清 `error`，不再写回 `loading`
 - `client-src/model/archive-viewer-model.js`：新增 `#statusOf`，快照去掉 `loading`
 - `client-src/model/history-browser-model.js`：新增 `#statusOf`，删除 4 个死布尔
 - `client-src/ui/cards.js`：按 `kind` 分发与判草稿；`portKind` 标签；草稿字段遍历 `card.fields`
@@ -253,4 +291,4 @@ $ node --test test/client.test.mjs test/log-viewer-ui.test.mjs test/log-viewer.t
 2. **`HistoryBrowserModel` 没有 `ready-empty`**：如上文所述，SSH 记录为空时界面渲染的是归档组件自身的空内容，而不是 `recordEmpty` 文案；为了让「空」也有独立状态而改文案会违反「可见行为不变」，故该模型只有 `idle / loading / ready / error` 四态。
 3. **`eof` 保留**：它是分页事实（有没有下一页），不是加载态；`ArchiveViewerModel` 的对外状态只收敛 `loading/error/空/有数据`，翻页控件与既有测试继续读 `eof`。
 4. **`archiveKey`、`reconnectDelaysMs` 等非布尔字段保留**：不在「删掉不再有人读的布尔」的范围内，删除会扩大契约面。
-5. **既有环境/时序失败**：见 §七（最终一轮 3 条），未在本次改动内修复（属于 host 侧与测试环境，超出卡片边界）。
+5. **既有环境/时序失败**：见 §七（首轮 3 条；复评后 2 条），未在本次改动内修复（属于 host 侧与测试环境，超出卡片边界）。
