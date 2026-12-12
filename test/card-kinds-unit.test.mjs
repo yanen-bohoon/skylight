@@ -109,7 +109,11 @@ const CARD_CASES = [
     kind: 'session',
     transport: 'serial',
     prepare: (model) => {
-      model.attachSession({ session: { id: 's1', path: 'COM18', baudRate: 115200, kind: 'native', state: 'connected' } });
+      // 会话带着自己归属的项目：没有键的条目按「默认项目」解析，本模型用的是另一个项目。
+      model.attachSession({ session: {
+        id: 's1', path: 'COM18', baudRate: 115200, kind: 'native', state: 'connected',
+        projectKey: 'io-workbench-default',
+      } });
     },
     required: [
       ...SESSION_FIELDS, 'portKind', 'path', 'name', 'baudRate', 'stableId',
@@ -126,7 +130,10 @@ const CARD_CASES = [
     kind: 'session',
     transport: 'ssh',
     prepare: (model) => {
-      model.attachSession({ session: { id: 'ssh1', transport: 'ssh', host: 'h', user: 'u', port: 22, state: 'connected' } });
+      model.attachSession({ session: {
+        id: 'ssh1', transport: 'ssh', host: 'h', user: 'u', port: 22, state: 'connected',
+        projectKey: 'io-workbench-default',
+      } });
     },
     required: [
       ...SESSION_FIELDS, ...SSH_ONLY, ...SSH_SESSION_ONLY,
@@ -170,7 +177,10 @@ test('cards: every projection carries its kind, and the kind alone selects the s
 
 test('cards: the serial card shows the port kind under portKind, never under kind', async () => {
   const model = createModel();
-  model.attachSession({ session: { id: 's1', path: 'COM18', baudRate: 115200, kind: 'native', state: 'connected' } });
+  model.attachSession({ session: {
+    id: 's1', path: 'COM18', baudRate: 115200, kind: 'native', state: 'connected',
+    projectKey: 'io-workbench-default',
+  } });
   const [card] = cardsOfKind(model, 'session', 'serial');
   assert.equal(card.portKind, 'native');
   assert.equal(card.kind, 'session');

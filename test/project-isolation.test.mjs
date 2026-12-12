@@ -6,7 +6,9 @@ import { createSerialLogTool } from '../host/agent-tool.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { createSerialLogRpcHandler } from '../host/rpc.js';
-import { DEFAULT_PROJECT_KEY, GLOBAL_SCOPE, resolveProjectKey, resolveScope, scopeAllows } from '../host/project-scope.js';
+import {
+  GLOBAL_SCOPE, SCOPE_LEVELS, UNCATEGORIZED_PROJECT_KEY, resolveProjectKey, resolveScope, scopeAllows,
+} from '../host/project-scope.js';
 
 /**
  * Project isolation for both halves.
@@ -121,11 +123,11 @@ async function openSerialIn(service, projectKey, path) {
 }
 
 test('project scope: an absent key means the default project, never "all projects"', () => {
-  assert.equal(resolveProjectKey(undefined), DEFAULT_PROJECT_KEY);
-  assert.equal(resolveProjectKey('   '), DEFAULT_PROJECT_KEY);
+  assert.equal(resolveProjectKey(undefined), UNCATEGORIZED_PROJECT_KEY);
+  assert.equal(resolveProjectKey('   '), UNCATEGORIZED_PROJECT_KEY);
   assert.equal(resolveProjectKey(' project-a '), 'project-a');
 
-  assert.equal(scopeAllows(undefined, DEFAULT_PROJECT_KEY), true, 'a record without a key is in the default project');
+  assert.equal(scopeAllows(undefined, UNCATEGORIZED_PROJECT_KEY), true, 'a record without a key is in the default project');
   assert.equal(scopeAllows(PROJECT_A, PROJECT_A), true);
   assert.equal(scopeAllows(PROJECT_A, PROJECT_B), false);
   assert.equal(scopeAllows(PROJECT_A, undefined), false, 'omitting the key must not widen the view');
@@ -320,6 +322,13 @@ test('project scope: a stream subscription is scoped like any other read', async
   unsubscribe();
 
   await service.dispose();
+});
+
+test('migration: default key renamed, SCOPE_LEVELS still has session', () => {
+  assert.equal(UNCATEGORIZED_PROJECT_KEY, 'uncategorized');
+
+  // 契约 §8.1 v4-G：`session` 明令不许删——主机侧没有生产者不代表要改常量。
+  assert.deepEqual([...SCOPE_LEVELS], ['global', 'project', 'session']);
 });
 
 test('project scope: a serial list only reports the caller project', async () => {
@@ -578,3 +587,4 @@ test('project scope: the serial tools resolve the caller project from the execut
 
   await service.dispose();
 });
+

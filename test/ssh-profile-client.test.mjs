@@ -102,7 +102,8 @@ test('SSH profile list loads managed/external/needs-reauthorization states and a
   assert.equal(snapshot.sshHostKeyNotice.oldFingerprint, HOST_KEY_CHANGE.oldFingerprint);
   assert.equal(snapshot.sshHostKeyNotice.newFingerprint, HOST_KEY_CHANGE.newFingerprint);
 
-  booted.logModel.attachSession(sshSession({ id: 'ssh-profile-1', profileId: 'profile-managed' }));
+  // 会话自带归属项目：没有键的条目按 UNCATEGORIZED_PROJECT_KEY 解析，本项目看不到它。
+  booted.logModel.attachSession(sshSession({ id: 'ssh-profile-1', profileId: 'profile-managed', projectKey: 'io-workbench-default' }));
   const tree = renderPanel(booted).tree;
   const notice = singleton(byClass(tree, 'dsl-ssh-hostkey-notice'), () => true, 'host-key notice');
   assert.match(flattenText(notice), /主机指纹已变化/);

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { DEFAULT_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
+import { UNCATEGORIZED_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
 import { SshStorageError } from './ssh-storage.js';
 import { SshBootstrapService } from './ssh-bootstrap-service.js';
 
@@ -252,7 +252,7 @@ export class SshProfileService {
   }
 
   #scope(projectKey) {
-    return normalizeProjectKey(projectKey, this.#defaultProjectKey ?? DEFAULT_PROJECT_KEY);
+    return normalizeProjectKey(projectKey, this.#defaultProjectKey ?? UNCATEGORIZED_PROJECT_KEY);
   }
 
   async #profileKey(profile) {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_PROJECT_KEY } from '../host/project-scope.js';
+import { UNCATEGORIZED_PROJECT_KEY } from '../host/project-scope.js';
 import {
   boot,
   prepare,
@@ -293,13 +293,17 @@ test('SshTerminalModel: an exited SSH process is not reconnected', async () => {
 
 test('SshTerminalModel: terminal stream requests screen-capable reconnect mode', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: [] } },
+    // 主机回答必带它实际筛选用的项目键；overrides 绕过了 harness 的自动补齐，这里显式给出。
+    'serialLog/session/list': {
+      ok: true,
+      value: { projectKey: UNCATEGORIZED_PROJECT_KEY, sessions: [] },
+    },
   });
   const booted = await prepare(boot({ router }));
   const socket = booted.logModel.openTerminalStream('ssh-terminal-1');
   assert.equal(
     socket.path,
-    '/serialLog/ssh/terminal/stream?sessionId=ssh-terminal-1&screen=1&projectKey=' + DEFAULT_PROJECT_KEY,
+    '/serialLog/ssh/terminal/stream?sessionId=ssh-terminal-1&screen=1&projectKey=' + UNCATEGORIZED_PROJECT_KEY,
     'the stream carries the scope, so the Host can refuse a cross-project id',
   );
 });

@@ -18,8 +18,13 @@ window.__ModuleLoader__.load({
      * their own copy of the rule — with three different sets of checks.
      */
 
-    /** Everything that did not declare a project lands here, never in "all". */
-    const DEFAULT_PROJECT_KEY = 'io-workbench-default';
+    /**
+     * Everything that did not declare a project lands here, never in "all".
+     *
+     * 名字与值按契约 §3.6 写死：旧值 `io-workbench-default` 的落盘痕迹（日志目录名
+     * `a9ddcf91ce0131e2`、SSH 四份档案里的 projectKey）由 `app/migrate.mjs` 一次性搬过来。
+     */
+    const UNCATEGORIZED_PROJECT_KEY = 'uncategorized';
 
     const MAX_PROJECT_KEY_LENGTH = 512;
 
@@ -53,7 +58,7 @@ window.__ModuleLoader__.load({
      * @param {string} [fallback]
      * @returns {string}
      */
-    function resolveProjectKey(value, fallback = DEFAULT_PROJECT_KEY) {
+    function resolveProjectKey(value, fallback = UNCATEGORIZED_PROJECT_KEY) {
       // Absent means "this caller did not say", which is the default project.
       // A wrong *type* is a bug, not an absence: silently defaulting it would
       // change the caller's scope without telling anyone.
@@ -6075,7 +6080,14 @@ window.__ModuleLoader__.load({
                 }
                 const info = normalizeSessionInfo(raw);
                 if (info !== null) serverIds.add(info.id);
-                if (this.#adopt(raw, { external: true, activateOnFirst: true }) !== null) adopted = true;
+                // 条目本身不带 projectKey 时，用它归属的项目补齐——就是这份回答报的键。
+                // 不补的话，#visibleInScope 拿"没有键"去和调用方的键比，两边都落到默认项目上，
+                // 于是只有默认项目键恰好等于 UNCATEGORIZED_PROJECT_KEY 时才看得见（改名就会误杀）。
+                if (this.#adopt(raw, {
+                  external: true,
+                  activateOnFirst: true,
+                  projectKey: value.projectKey,
+                }) !== null) adopted = true;
               }
               // session/list is authoritative. Remove records that the Host no
               // longer reports, otherwise AI-closed / externally-closed

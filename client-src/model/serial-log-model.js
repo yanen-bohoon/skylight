@@ -423,7 +423,14 @@ export class SerialLogModel {
             }
             const info = normalizeSessionInfo(raw);
             if (info !== null) serverIds.add(info.id);
-            if (this.#adopt(raw, { external: true, activateOnFirst: true }) !== null) adopted = true;
+            // 条目本身不带 projectKey 时，用它归属的项目补齐——就是这份回答报的键。
+            // 不补的话，#visibleInScope 拿"没有键"去和调用方的键比，两边都落到默认项目上，
+            // 于是只有默认项目键恰好等于 UNCATEGORIZED_PROJECT_KEY 时才看得见（改名就会误杀）。
+            if (this.#adopt(raw, {
+              external: true,
+              activateOnFirst: true,
+              projectKey: value.projectKey,
+            }) !== null) adopted = true;
           }
           // session/list is authoritative. Remove records that the Host no
           // longer reports, otherwise AI-closed / externally-closed

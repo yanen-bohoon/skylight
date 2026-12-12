@@ -120,7 +120,7 @@ test('SerialLogModel: the history browser hides rows that could never render', (
     { key: 'ssh:no-record', transport: 'ssh', terminal: true, host: 'h', user: 'u', port: 22, archivedAt: 1, lastSessionId: '', lines: [] },
     { key: 'ssh:has-record', transport: 'ssh', terminal: true, host: 'h', user: 'u', port: 22, archivedAt: 1, lastSessionId: 's-9', lines: [] },
   ]);
-  const model = createModel({ historyStore, projectKey: 'io-workbench-default' });
+  const model = createModel({ historyStore, projectKey: 'uncategorized' });
 
   const keys = model.getSnapshot().historyBrowser.entries.map((entry) => entry.key).sort();
   assert.deepEqual(keys, ['serial:with-lines', 'ssh:has-record']);
@@ -242,7 +242,7 @@ test('SerialLogModel: switching sessions re-lists and restores the original proj
   const model = createModel({
     dshSessionId: 'session-a',
     listSessions: async (request) => {
-      const projectKey = projects[request.dshSessionId] ?? 'io-workbench-default';
+      const projectKey = projects[request.dshSessionId] ?? 'uncategorized';
       return {
         ok: true,
         value: {
@@ -324,7 +324,7 @@ test('SerialLogModel: a deleted device does not come back on the next load', asy
     user: 'u',
     port: 22,
     terminal: true,
-    projectKey: 'io-workbench-default',
+    projectKey: 'uncategorized',
     lastSessionId: 'ssh-1',
     lastUsedAt: 10,
     lines: [LINE],
@@ -333,7 +333,7 @@ test('SerialLogModel: a deleted device does not come back on the next load', asy
   const first = createModel({
     historyStore,
     deviceStore: new SerialLogDeviceStore(storage),
-    projectKey: 'io-workbench-default',
+    projectKey: 'uncategorized',
   });
   const device = first.getSnapshot().reusableDevices[0];
   assert.ok(device, 'a fresh device store seeds from existing history');
@@ -344,7 +344,7 @@ test('SerialLogModel: a deleted device does not come back on the next load', asy
   const second = createModel({
     historyStore,
     deviceStore: new SerialLogDeviceStore(storage),
-    projectKey: 'io-workbench-default',
+    projectKey: 'uncategorized',
   });
   assert.deepEqual(
     second.getSnapshot().reusableDevices,
@@ -384,7 +384,7 @@ function attachConnectedSession(model, socket) {
     path: 'COM18',
     baudRate: 115200,
     state: 'connected',
-    projectKey: 'io-workbench-default',
+    projectKey: 'uncategorized',
   }), true);
   socket.message({
     type: 'snapshot',
@@ -396,7 +396,7 @@ function attachConnectedSession(model, socket) {
 
 test('SerialLogModel: a burst repaints once when the 100 ms window ends, and not before', async () => {
   const socket = createStreamSocket();
-  const model = createModel({ projectKey: 'io-workbench-default', openWebSocket: () => socket });
+  const model = createModel({ projectKey: 'uncategorized', openWebSocket: () => socket });
   attachConnectedSession(model, socket);
 
   let notifies = 0;
@@ -444,7 +444,7 @@ test('SerialLogModel: dispose clears the pending repaint timer instead of lettin
 
   try {
     const socket = createStreamSocket();
-    const model = createModel({ projectKey: 'io-workbench-default', openWebSocket: () => socket });
+    const model = createModel({ projectKey: 'uncategorized', openWebSocket: () => socket });
     attachConnectedSession(model, socket);
 
     let notifies = 0;
@@ -485,7 +485,7 @@ test('SerialLogModel: history is scoped to the caller project, never to "all"', 
 
   const anonymous = createModel({
     historyStore,
-    listSessions: async () => ({ ok: true, value: { projectKey: 'io-workbench-default', sessions: [] } }),
+    listSessions: async () => ({ ok: true, value: { projectKey: 'uncategorized', sessions: [] } }),
   });
   assert.deepEqual(
     anonymous.getSnapshot().recentHistory.map((entry) => entry.key),
