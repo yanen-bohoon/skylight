@@ -105,9 +105,9 @@ status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
 - `ssh-exec --session <id> --command <cmd> [--timeout ms]`：在被复用的 SSH 终端会话里执行**一条单行命令**（≤8000 字符，与 `ssh_terminal` 的 exec 同口径），返回 `{stdout, stderr, exitCode, stdoutComplete}`。
   - `exitCode` 是远端退出码；**非零退出不是错误**（`ok:true` + `exitCode:N`），只有超时（`ssh/exec-timeout`）、断线（`ssh/disconnected`）、会话不存在等才是错误。
   - `stderr` **恒为空**：交互式终端只有一屏合并输出，stdout 与 stderr 在屏幕上已经分不开。要真分流得走非 PTY 通道，当前没有。
-  - `stdout` 取自**定长终端屏幕**：exec 用自打的开始/结束标记把本次执行的输出框出来，输出长于屏幕时会被截断；两端标记没能同时出现在屏幕上（长输出滚出 / 标记被命令吞掉）时 `stdoutComplete:false`，此时 `stdout` 只含能确认属于本次执行的那部分，可能为空——绝不把上一条命令的残渣当输出。
+  - `stdout` 取自**定长终端屏幕**：exec 用自打的开始/结束标记把本次执行的输出框出来，输出长于屏幕时会被截断。**两端标记都出现在屏幕上**才 `stdoutComplete:true`；标记不全（长输出把开始标记滚出屏幕、或标记被命令吞掉）时 `stdout:""` + `stdoutComplete:false`——拿不到能证明的区间就留空，绝不把上一条命令的残渣当输出。
   - `--timeout` 是毫秒正整数，默认 10000、上限 600000；非法值返回 `cli/validation-failed`（不静默退回默认）。exec 走 POSIX shell 语法（与既有 sentinel 协议一致），非 POSIX 远端 shell 不支持。
-  - 已知边界：命令以 `#` 注释或 `&` 结尾时，附加在行尾的标记会被 shell 吞掉，此时结果是 `stdoutComplete:false`（不会给出错误内容）；后台/交互式会话请改用 `ssh-write`。
+  - `#` 注释或 `&` 结尾的命令**不支持**（包装后的标记会连同命令一起被吞），而且两种完成模式的表现不同：远端没有 shell integration 时（默认的 sentinel 模式）以 `ssh/exec-timeout` 结束（`&` 更是 `&;` 语法错误、整行不执行），只有 shell-integration 模式才是 `stdoutComplete:false`。后台/交互式输入请改用 `ssh-write`。
 
 #### 宿主没开的时候（退出码 3 / 4）
 
@@ -414,6 +414,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1019 条**（`npm test` 全量）。
+**v0.4.0** · 自动化测试 **1034 条**（`npm test` 全量）。
 
 串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

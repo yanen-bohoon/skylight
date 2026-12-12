@@ -94,19 +94,22 @@ function runCli(space, args) {
 // ---------------------------------------------------------------------------
 
 /**
- * exec 用的 SSH 终端替身。真实终端上「回显 + 输出 + 标记 + 提示符」都在同一屏，这里按同样
- * 的形态回；`shellIntegration` 决定 exec 通道走哪条完成路径：
+ * exec 用的 SSH 终端替身：**按字节流建模**（真实 PTY 打进来的是字节，不是行数组），
+ * `getScreenSnapshot` 才把缓冲切成行、只留最后一屏。这样「输出不以换行结尾」这类形态才
+ * 表达得出来——按行建模时它根本写不出来（复评 C-1 就是这样漏掉的）。
+ *
+ * `shellIntegration` 决定 exec 通道走哪条完成路径：
  *  - false：POSIX sentinel（execCommand 自己在命令尾部追加 `printf … "$?"`）；
  *  - true：OSC 133 完成标记（`command-finished` 帧），**不打印 sentinel 行**——这正是
  *    评审 P0-2 里把旧锚点打穿的那种模式。
  *
  * `behaviour(wire, token)` 由各用例决定：
- *  - `{ output, exitCode }`：正常完成（开始标记 → 输出 → 结束标记）；
+ *  - `{ output, exitCode }`：正常完成（BEGIN → 输出字节 → 前导换行 + END）；
  *  - `silent: true`：打完开始标记就停（超时用）；
  *  - `disconnect: true`：发一个断线帧；
  *  - `noMarkers: true`：一个标记都不打（证明桥不会把屏幕残渣当输出）。
  */
-function createExecTerminal({ id, shellIntegration = false }) {
+function createExecTerminal({ id, shellIntegration = false, rows = 24 }) {
   const listeners = new Set();
   const emit = (frame) => {
     for (const listener of [...listeners]) listener(frame);
@@ -115,16 +118,26 @@ function createExecTerminal({ id, shellIntegration = false }) {
     id,
     shellIntegration,
     writes: [],
-    lines: [],
+    /** 屏幕字节缓冲：远端 shell 打进来的原始字节。 */
+    buffer: '',
     /** 屏幕上已有的「上一条命令的残留」，第一次写入前铺进去。 */
     prelude: [],
-    behaviour: () => ({ output: [], exitCode: 0 }),
+    behaviour: () => ({ output: '', exitCode: 0 }),
     getInfo: () => ({ id: double.id, state: 'connected', transport: 'ssh', terminal: true }),
     getState: () => 'connected',
     getShellIntegrationState: () => (shellIntegration
       ? { supported: true, phase: 'prompt', commandFinished: 0, lastEvent: null }
       : null),
-    getScreenSnapshot: async () => ({ lines: [...double.lines], totalLines: double.lines.length }),
+    /** 当前可见的一屏：按 \n 切行、丢掉游标所在的那个末尾空行、只留最后 rows 行。 */
+    screen() {
+      const lines = double.buffer.split('\n');
+      if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+      return lines.slice(-rows);
+    },
+    getScreenSnapshot: async () => {
+      const lines = double.screen();
+      return { lines, totalLines: lines.length };
+    },
     subscribeOutput(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -132,9 +145,9 @@ function createExecTerminal({ id, shellIntegration = false }) {
     async write(data) {
       const wire = String(data).replace(/\r$/, '');
       double.writes.push(wire);
-      if (double.lines.length === 0) double.lines.push(...double.prelude);
+      if (double.buffer === '' && double.prelude.length > 0) double.buffer += `${double.prelude.join('\n')}\n`;
       // 回显：真实 PTY 把提示符和输入一起打在屏上。
-      double.lines.push(`dev@buildbox:~$ ${wire}`);
+      double.buffer += `dev@buildbox:~$ ${wire}\n`;
       // 标记字面量在线上是拆开引号写的，回显里拼不出连续标记。
       const token = /"__DSH""_SSH_BEGIN_([0-9a-z]+)__"/.exec(wire)?.[1] ?? 'x';
       const begin = `__DSH_SSH_BEGIN_${token}__`;
@@ -144,10 +157,16 @@ function createExecTerminal({ id, shellIntegration = false }) {
         emit({ type: 'state', state: 'disconnected', message: 'link down' });
         return { bytesWritten: wire.length };
       }
-      if (outcome.noMarkers !== true) double.lines.push(begin);
-      double.lines.push(...(outcome.output ?? []));
+      if (outcome.noMarkers !== true) double.buffer += `${begin}\n`;
+      // 原样字节：可以不以换行结尾。
+      double.buffer += outcome.output ?? '';
       if (outcome.silent === true) return { bytesWritten: wire.length };
-      if (outcome.noMarkers !== true) double.lines.push(end);
+      // 结束标记的前导换行必须跟着**线上真实的 printf** 走：替身如果自己硬编一份，
+      // C-1 的修复和变异就都测不到了。`printf '\n%s\n'` → 先换行；`printf '%s\n'` → 不换行。
+      if (outcome.noMarkers !== true) {
+        const endHasLeadingNewline = /printf '(\\n)?%s\\n' "__DSH""_SSH_END_/.exec(wire)?.[1] === '\\n';
+        double.buffer += `${endHasLeadingNewline ? '\n' : ''}${end}\n`;
+      }
       if (shellIntegration) {
         emit({ type: 'shell-integration', marker: 'command-start' });
         emit({ type: 'shell-integration', marker: 'command-finished', exitCode: outcome.exitCode ?? 0 });
@@ -155,7 +174,7 @@ function createExecTerminal({ id, shellIntegration = false }) {
       }
       // POSIX 完成标记：execCommand 追加的 `printf … "$?"` 在真 shell 上会打出这一行。
       const sentinel = /"__DSH""_EXEC_([0-9a-z]+)_"/.exec(wire)?.[1] ?? 'x';
-      double.lines.push(`__DSH_EXEC_${sentinel}_${outcome.exitCode ?? 0}__`);
+      double.buffer += `\n__DSH_EXEC_${sentinel}_${outcome.exitCode ?? 0}__\n`;
       emit({ type: 'output', data: '' });
       return { bytesWritten: wire.length };
     },
@@ -236,7 +255,7 @@ async function withBridge(run) {
 test('ssh-exec: 成功时 CLI 退出码 0，JSON 是 MCP 适配层要的 stdout/stderr/exitCode', async () => {
   await withBridge(async ({ space, service }) => {
     const terminal = service.terminals['ssh-exec-1'];
-    terminal.behaviour = () => ({ output: ['Linux probe 6.1'], exitCode: 0 });
+    terminal.behaviour = () => ({ output: 'Linux probe 6.1\n', exitCode: 0 });
 
     const result = await runCli(space, ['ssh-exec', '--session', 'ssh-exec-1', '--command', 'uname -a']);
 
@@ -265,7 +284,7 @@ test('ssh-exec: shell-integration 完成模式只交本次输出，不带残留/
     const terminal = service.terminals['ssh-exec-si'];
     // 屏幕上已经有一条上一条命令的残留和旧提示符；旧锚点会把它们当成本次 stdout。
     terminal.prelude = ['old output from the previous command', 'dev@buildbox:~$ ls -la'];
-    terminal.behaviour = () => ({ output: ['Linux buildbox 6.1.0', 'uid=0(root) gid=0(root)'], exitCode: 0 });
+    terminal.behaviour = () => ({ output: 'Linux buildbox 6.1.0\nuid=0(root) gid=0(root)\n', exitCode: 0 });
 
     const result = await runCli(space, ['ssh-exec', '--session', 'ssh-exec-si', '--command', 'uname -a']);
 
@@ -277,10 +296,10 @@ test('ssh-exec: shell-integration 完成模式只交本次输出，不带残留/
     assert.equal(body.stdoutComplete, true);
     assert.equal(body.exitCode, 0);
     // 回显行确实进过屏幕（夹具不是空想），只是没被当输出。
-    assert.ok(terminal.lines.some((line) => line.includes('dev@buildbox:~$ printf')));
+    assert.ok(terminal.screen().some((line) => line.includes('dev@buildbox:~$ printf')));
 
     // 同一条路上非零退出也要原样带回。
-    terminal.behaviour = () => ({ output: ['bash: nope: command not found'], exitCode: 127 });
+    terminal.behaviour = () => ({ output: 'bash: nope: command not found\n', exitCode: 127 });
     const failed = JSON.parse((await runCli(space, [
       'ssh-exec', '--session', 'ssh-exec-si', '--command', 'nope',
     ])).stdout);
@@ -294,7 +313,7 @@ test('ssh-exec: 标记没打出来时 stdout 留空并标 stdoutComplete:false�
   await withBridge(async ({ space, service }) => {
     const terminal = service.terminals['ssh-exec-1'];
     terminal.prelude = ['stale prompt line', 'stale output from the previous command'];
-    terminal.behaviour = () => ({ noMarkers: true, output: ['this output cannot be located'], exitCode: 0 });
+    terminal.behaviour = () => ({ noMarkers: true, output: 'this output cannot be located\n', exitCode: 0 });
 
     const result = await runCli(space, ['ssh-exec', '--session', 'ssh-exec-1', '--command', 'uname -a']);
 
@@ -306,7 +325,44 @@ test('ssh-exec: 标记没打出来时 stdout 留空并标 stdoutComplete:false�
   });
 });
 
-test('execOutputText: 只取两端标记之间的行；只有结束标记时标 complete:false', () => {
+test('ssh-exec: 输出不以换行结尾（printf no-newline）时两种完成模式都拿到输出（C-1）', async () => {
+  await withBridge(async ({ space, service }) => {
+    for (const [sessionId, terminal] of Object.entries(service.terminals)) {
+      // 关键点：output 是原始字节，**没有尾换行**——按行建模的替身根本表达不出这种形态。
+      terminal.behaviour = () => ({ output: 'no-newline', exitCode: 0 });
+
+      const result = await runCli(space, [
+        'ssh-exec', '--session', sessionId, '--command', "printf 'no-newline'",
+      ]);
+
+      assert.equal(result.code, 0, sessionId);
+      const body = JSON.parse(result.stdout);
+      assert.equal(body.stdout, 'no-newline', `${sessionId} 的 stdout 不许整段丢`);
+      assert.equal(body.stdoutComplete, true, sessionId);
+      assert.equal(body.exitCode, 0, sessionId);
+    }
+  });
+});
+
+test('ssh-exec: 读一个没有尾换行的文件同样完整交付，且不带屏幕残留（C-1）', async () => {
+  await withBridge(async ({ space, service }) => {
+    for (const [sessionId, terminal] of Object.entries(service.terminals)) {
+      terminal.prelude = ['stale output from the previous command'];
+      terminal.behaviour = () => ({ output: 'file-content', exitCode: 0 });
+
+      const result = await runCli(space, [
+        'ssh-exec', '--session', sessionId, '--command', 'cat no-newline.txt',
+      ]);
+
+      assert.equal(result.code, 0, sessionId);
+      const body = JSON.parse(result.stdout);
+      assert.equal(body.stdout, 'file-content', `${sessionId} 的 stdout 不许整段丢`);
+      assert.equal(body.stdoutComplete, true, sessionId);
+    }
+  });
+});
+
+test('execOutputText: 只取两端标记之间的行；标记不全一律留空（C-3）', () => {
   const markers = { begin: '__DSH_SSH_BEGIN_t1__', end: '__DSH_SSH_END_t1__' };
   const screen = {
     lines: [
@@ -324,10 +380,21 @@ test('execOutputText: 只取两端标记之间的行；只有结束标记时标 
     complete: true,
   });
 
-  // 开始标记被输出挤出屏幕：屏幕上只剩输出尾部 + 结束标记，能确认归属但不完整。
+  // 输出不以换行结尾（C-1）：结束标记带前导换行，所以它落在自己那一行，输出完整交付。
   assert.deepEqual(
-    execOutputText({ lines: ['line 7', 'line 8', '__DSH_SSH_END_t1__', 'dev@buildbox:~$ '] }, markers),
-    { text: 'line 7\nline 8', complete: false },
+    execOutputText({ lines: ['__DSH_SSH_BEGIN_t1__', 'no-newline', '__DSH_SSH_END_t1__'] }, markers),
+    { text: 'no-newline', complete: true },
+  );
+  // 输出以换行结尾：前导换行会多出一个空行，被去掉，两种形态交付的文本一致。
+  assert.deepEqual(
+    execOutputText({ lines: ['__DSH_SSH_BEGIN_t1__', 'no-newline', '', '__DSH_SSH_END_t1__'] }, markers),
+    { text: 'no-newline', complete: true },
+  );
+
+  // 只有结束标记（开始标记从未打印 / 被滚出屏）：不交 END 之前的任何一行（C-3 裁定）。
+  assert.deepEqual(
+    execOutputText({ lines: ['stale prompt', 'stale output', '__DSH_SSH_END_t1__', 'dev@buildbox:~$ '] }, markers),
+    { text: '', complete: false },
   );
 
   // 一个标记都没有：宁可空，也不把残渣当输出。
@@ -359,8 +426,8 @@ test('execOutputText: 只取两端标记之间的行；只有结束标记时标 
 test('ssh-exec: 非零退出不是错误——ok:true + exitCode 原样带回（与 ssh_tool exec 同一口径）', async () => {
   await withBridge(async ({ space, service }) => {
     service.terminals['ssh-exec-1'].behaviour = (wire) => (wire.includes('; false;')
-      ? { output: ['bash: false: not found'], exitCode: 127 }
-      : { output: [], exitCode: 0 });
+      ? { output: 'bash: false: not found\n', exitCode: 127 }
+      : { output: '', exitCode: 0 });
 
     const result = await runCli(space, ['ssh-exec', '--session', 'ssh-exec-1', '--command', 'false']);
 

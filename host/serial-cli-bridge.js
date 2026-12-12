@@ -286,6 +286,10 @@ let execMarkerCounter = 0;
  * 整体失效，会把上一条命令的残留和旧提示符当成本次输出（评审 P0-2）。
  *
  * 标记字面量在线上用拆引号写法，回显里拼不出连续标记，所以只有远端真的执行了 printf 才认。
+ * 结束标记**带前导换行**：命令最后一行不一定以 `\n` 结尾（printf、cat 无尾换行文件），没有它
+ * END 会粘在那行尾部，整行等值判定落空、整段输出就丢了（复评 C-1）。与 buildSentinelCommand
+ * 的 `printf '\n%s%d__\n'` 是同一个写法。
+ *
  * 结束标记之后再用 `(exit $__dsh_rc)` 把用户命令的退出码交还给 shell：否则 exec 通道拿到的
  * `$?` 是最后那个 printf 的 0（sentinel 与 shell-integration 两种完成模式都靠 `$?`）。
  *
@@ -301,7 +305,7 @@ function execMarkerCommand(command) {
   return {
     begin,
     end,
-    command: `printf '%s\\n' ${quoted(begin)}; ${command}; __dsh_rc=$?; printf '%s\\n' ${quoted(end)}; (exit $__dsh_rc)`,
+    command: `printf '%s\\n' ${quoted(begin)}; ${command}; __dsh_rc=$?; printf '\\n%s\\n' ${quoted(end)}; (exit $__dsh_rc)`,
   };
 }
 
@@ -310,10 +314,11 @@ function execMarkerCommand(command) {
  *
  * 终端只有一屏合并输出（stdout 与 stderr 已分不开），这里只回答「这一段屏幕属于本次命令」：
  *  - 两端标记都在：精确区间，`complete:true`；
- *  - 只有结束标记（开始标记滚出屏了）：屏幕上它之前的所有行都是 BEGIN 之后打出来的，只能是
- *    本次输出，但前面被屏幕截掉了，`complete:false`；
- *  - 只有开始标记 / 一个都没有：不猜，stdout 留空，`complete:false`——宁可让调用方看到
- *    「这次没拿到输出」，也不把上一条命令的残渣当输出（评审 P0-2 的底线）。
+ *  - 标记不全（缺 BEGIN 或 END）：不猜，stdout 留空，`complete:false`。
+ *
+ * 为什么「只有 END」也留空（复评 C-3 的裁定）：屏幕上「BEGIN 被长输出滚出屏了」与「BEGIN 从没
+ * 打印出来」长得一模一样，后者会把 END 之前的旧提示符/上一条残留当成本次输出。宁可让调用方
+ * 看到「这次没拿到输出」，也不交残渣；想拿长输出的尾部，缩小命令分次读即可。
  *
  * @param {{lines?: unknown[]} | null} screen
  * @param {{ begin: string, end: string }} markers
@@ -332,10 +337,11 @@ export function execOutputText(screen, markers) {
   const beginAt = at(markers.begin);
   const endAt = at(markers.end, Math.max(0, beginAt));
   if (beginAt >= 0 && endAt > beginAt) {
-    return { text: lines.slice(beginAt + 1, endAt).join('\n'), complete: true };
-  }
-  if (beginAt < 0 && endAt >= 0) {
-    return { text: lines.slice(0, endAt).join('\n'), complete: false };
+    const region = lines.slice(beginAt + 1, endAt);
+    // 结束标记带前导换行：输出本来就以换行结尾时，区间末尾会多一个空行。去掉它，
+    // 「有没有尾换行」就不再影响交付的文本（复评 C-1 的另一半）。
+    if (region.length > 0 && region[region.length - 1] === '') region.pop();
+    return { text: region.join('\n'), complete: true };
   }
   return { text: '', complete: false };
 }
