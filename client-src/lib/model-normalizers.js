@@ -1,7 +1,10 @@
 import { splitFilterTerms, textValue } from './values.js';
 import { normalizeError } from './errors.js';
-import { SESSION_STATE_SET } from './model-constants.js';
-import { DEFAULT_PRESENCE_POLICY, SSH_TERMINAL_DEFAULT_COLS, SSH_TERMINAL_DEFAULT_ROWS } from './model-constants.js';
+import { ESP_LEVELS } from '../../host/esp-log.js';
+import {
+  SESSION_STATE_SET, EMPTY_SEND_DRAFT, DEFAULT_PRESENCE_POLICY,
+  SSH_TERMINAL_DEFAULT_COLS, SSH_TERMINAL_DEFAULT_ROWS,
+} from './model-constants.js';
 import { hostTimeDate } from './model-helpers.js';
 import { DEFAULT_BAUD_RATE } from './settings-constants.js';
 
@@ -12,10 +15,6 @@ export const PRESENCE_STATE_SET = new Set(PRESENCE_STATES);
 
 export const ABSENCE_TIMEOUT_CHOICES_MS = Object.freeze([0, 300000, 1800000]);
 export const PRESENCE_RESTORED_BADGE_MS = 120000;
-
-
-
-export const DEFAULT_CHARSET = 'UTF-8';
 
 export function normalizeSessionState(value) {
   if (typeof value !== 'string') return null;
@@ -331,16 +330,7 @@ export function sessionInfoOf(record) {
 }
 
 export function draftSendState() {
-  return Object.freeze({
-    text: '',
-    mode: 'text',
-    lineEnding: 'CRLF',
-    encoding: DEFAULT_CHARSET,
-    charset: DEFAULT_CHARSET,
-    status: '',
-    error: '',
-    bytesWritten: null,
-  });
+  return EMPTY_SEND_DRAFT;
 }
 
 export function sessionFilterCount(record) {

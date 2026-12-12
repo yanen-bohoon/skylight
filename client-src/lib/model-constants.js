@@ -113,3 +113,21 @@ export const SESSION_STATE_SET = new Set(SESSION_STATES);
 
 export const BAUD_RATES = Object.freeze([9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600]);
 
+export const DEFAULT_CHARSET = 'UTF-8';
+
+/**
+ * 发送草稿的空态。
+ *
+ * 会话记录与「空会话视图」共用同一份冻结默认值：两边各写一份的话，新增一个
+ * 草稿字段时总有一边会漏。
+ */
+export const EMPTY_SEND_DRAFT = Object.freeze({
+  text: '',
+  mode: 'text',
+  lineEnding: 'CRLF',
+  encoding: DEFAULT_CHARSET,
+  charset: DEFAULT_CHARSET,
+  status: '',
+  error: '',
+  bytesWritten: null,
+});

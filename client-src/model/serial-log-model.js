@@ -23,7 +23,7 @@ import {
   isWriteBlockedState, normalizeTerminalInputState, normalizeSshProfile, normalizeSessionInfo, sessionInfoOf,
   draftSendState, sessionFilterCount,
 } from '../lib/model-normalizers.js';
-import { buildSessionView, lineId, visibleLines } from './session-view.js';
+import { buildSessionView, lineId, visibleLines, EMPTY_SESSION_VIEW } from './session-view.js';
 import { SshProfileModel } from './ssh-profile-model.js';
 import { CardLayoutState } from './card-layout-state.js';
 import { HistoryBrowserModel } from './history-browser-model.js';
@@ -4605,67 +4605,10 @@ toggleSession = (cardId) => {
           return (leftIndex < 0 ? Number.MAX_SAFE_INTEGER : leftIndex)
             - (rightIndex < 0 ? Number.MAX_SAFE_INTEGER : rightIndex);
         });
-    const mirror = activeView === null
-      ? {}
-      : {
-        transport: activeView.transport,
-        host: activeView.host,
-        user: activeView.user,
-        port: activeView.port,
-        label: activeView.label,
-        identityFile: activeView.identityFile,
-        terminal: activeView.terminal,
-        cols: activeView.cols,
-        rows: activeView.rows,
-        lines: activeView.lines,
-        visibleLines: activeView.visibleLines,
-        filteredCount: activeView.filteredCount,
-        lineCount: activeView.lineCount,
-        pendingLines: activeView.pendingLines,
-        paused: activeView.paused,
-        autoScroll: activeView.autoScroll,
-      hexView: activeView.hexView === true,
-        droppedLines: activeView.droppedLines,
-        archivedLines: activeView.archivedLines ?? 0,
-        streamGapLines: activeView?.streamGapLines ?? 0,
-        streamSilentMs: activeView?.streamSilentMs ?? 0,
-        streamStateStale: activeView?.streamStateStale === true,
-        streamFrozen: activeView?.streamFrozen === true,
-        frozenSkippedFrames: activeView?.frozenSkippedFrames ?? 0,
-        frozenReconcile: activeView?.frozenReconcile ?? null,
-        closeFailure: activeView?.closeFailure ?? null,
-        bytesPerSecond: activeView.bytesPerSecond,
-        linesPerSecond: activeView.linesPerSecond,
-        rawMode: activeView.rawMode,
-        parsedMode: activeView.parsedMode,
-        levelFilter: activeView.levelFilter,
-        levels: activeView.levels,
-        tagFilter: activeView.tagFilter,
-        tagMode: activeView.tagMode,
-        includeFilter: activeView.includeFilter,
-        excludeFilter: activeView.excludeFilter,
-        search: activeView.search,
-        selectedLineIds: activeView?.selectedLineIds,
-        selectedCount: activeView?.selectedCount,
-        copyStatus: activeView?.copyStatus,
-        externalSessionAttached: activeView?.external,
-        statusMessage: activeView?.statusMessage,
-        error: activeView?.error,
-        presencePolicy: activeView?.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
-        stableId: activeView?.stableId ?? '',
-        lastSeen: activeView?.lastSeen ?? null,
-        offlineSince: activeView?.offlineSince ?? null,
-        reconnectAttempt: activeView?.reconnectAttempt ?? null,
-        offlineDurationMs: activeView?.offlineDurationMs ?? 0,
-        restoredAt: activeView?.restoredAt ?? null,
-        restoredFromPath: activeView?.restoredFromPath ?? '',
-        offlineExpected: activeView?.offlineExpected ?? false,
-        sendDisabled: activeView?.sendDisabled ?? false,
-        flashDisabled: activeView?.flashDisabled ?? false,
-      };
     return {
       ...EMPTY_SERIAL_SNAPSHOT,
-      ...mirror,
+      // 会话字段只有一份：当前会话视图直接展开到顶层，不再逐字段搬运。
+      ...(activeView ?? EMPTY_SESSION_VIEW),
       status: activeRecord?.state ?? 'idle',
       session: sessionInfoOf(activeRecord),
       selectedPort,

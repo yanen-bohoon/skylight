@@ -6,8 +6,11 @@
 
 import { filterLogLines } from '../lib/model-helpers.js';
 import { LOG_ROW_HEIGHT } from '../lib/log-viewport.js';
-import { DEFAULT_PRESENCE_POLICY, DEFAULT_RECONNECT_DELAYS_MS } from '../lib/model-constants.js';
+import {
+  DEFAULT_PRESENCE_POLICY, DEFAULT_RECONNECT_DELAYS_MS, EMPTY_SEND_DRAFT,
+} from '../lib/model-constants.js';
 import { isPresenceState, isWriteBlockedState, sessionFilterCount } from '../lib/model-normalizers.js';
+import { DEFAULT_BAUD_RATE, EMPTY_LINES, SETTINGS_DEFAULTS } from '../lib/settings-constants.js';
 
 /**
  * 过滤条件是否生效。
@@ -165,7 +168,6 @@ export function buildSessionView(record, { portFor, offlineDurationMs }) {
     rawMode: record.rawMode,
     parsedMode: !record.rawMode,
     levelFilter: Object.freeze([...record.levelFilter]),
-    levels: Object.freeze([...record.levelFilter]),
     tagFilter: record.tagFilter,
     tagMode: record.tagMode,
     includeFilter: record.includeFilter,
@@ -174,7 +176,6 @@ export function buildSessionView(record, { portFor, offlineDurationMs }) {
     selectedLineIds,
     selectedCount: selectedLineIds.length,
     copyStatus: record.copyStatus,
-    externalSessionAttached: record.external,
     filterCount: sessionFilterCount(record),
     filtersOpen: record.filtersOpen,
     searchOpen: record.searchOpen,
@@ -192,3 +193,109 @@ export function buildSessionView(record, { portFor, offlineDurationMs }) {
     maxLines: record.maxLines,
   });
 }
+
+/**
+ * 空会话视图：所有默认值的唯一来源。
+ *
+ * 空快照（`EMPTY_SERIAL_SNAPSHOT`）用它复合出会话字段，不再手抄一份字段清单；
+ * 真实会话视图由 `buildSessionView` 产出，两者键集由用例看守。
+ *
+ * `var` 是有意的：client.js 的生成区按文件里的顺序内联，`lib/snapshots` 在
+ * 本模块之前执行，需要先调用这个工厂来复合空快照。函数声明会提升，`var` 的
+ * 绑定也会提升；换成 `const` 缓存会落进 TDZ（构建产物里直接 ReferenceError）。
+ */
+var cachedEmptySessionView;
+
+export function createEmptySessionView() {
+  if (cachedEmptySessionView === undefined) {
+    cachedEmptySessionView = Object.freeze({
+      id: '',
+      transport: 'serial',
+      path: '',
+      name: '',
+      baudRate: DEFAULT_BAUD_RATE,
+      kind: '',
+      stableId: '',
+      presencePolicy: DEFAULT_PRESENCE_POLICY,
+      absenceTimeoutMs: 0,
+      reconnectDelaysMs: DEFAULT_RECONNECT_DELAYS_MS,
+      lastSeen: null,
+      offlineSince: null,
+      reconnectAttempt: null,
+      offlineDurationMs: 0,
+      restoredAt: null,
+      restoredFromPath: '',
+      offlineExpected: false,
+      sendDisabled: false,
+      flashDisabled: false,
+      host: '',
+      user: '',
+      port: 0,
+      label: '',
+      identityFile: '',
+      terminal: false,
+      cols: 0,
+      rows: 0,
+      state: 'idle',
+      status: 'idle',
+      statusMessage: '',
+      streamFrozen: false,
+      frozenSkippedFrames: 0,
+      frozenReconcile: null,
+      closeFailure: null,
+      error: null,
+      external: false,
+      socketOpen: false,
+      lines: EMPTY_LINES,
+      visibleLines: EMPTY_LINES,
+      filteredCount: 0,
+      lineCount: 0,
+      pendingLines: 0,
+      paused: false,
+      autoScroll: true,
+      hexView: false,
+      logScrollTop: 0,
+      logViewportHeight: 0,
+      logRowHeight: LOG_ROW_HEIGHT,
+      logTrimToken: 0,
+      logFollow: true,
+      logFollowing: true,
+      droppedLines: 0,
+      archivedLines: 0,
+      streamGapLines: 0,
+      streamSilentMs: 0,
+      streamStateStale: false,
+      bytesPerSecond: 0,
+      linesPerSecond: 0,
+      rawMode: false,
+      parsedMode: true,
+      levelFilter: EMPTY_LINES,
+      tagFilter: '',
+      tagMode: 'prefix',
+      includeFilter: '',
+      excludeFilter: '',
+      search: '',
+      selectedLineIds: EMPTY_LINES,
+      selectedCount: 0,
+      copyStatus: '',
+      filterCount: 0,
+      filtersOpen: false,
+      searchOpen: false,
+      sendDraft: EMPTY_SEND_DRAFT,
+      sendStatus: '',
+      sendError: '',
+      lastBytesWritten: null,
+      dataBits: 8,
+      parity: 'none',
+      stopBits: 1,
+      flow: 'none',
+      rts: false,
+      dtr: false,
+      autoReconnect: true,
+      maxLines: SETTINGS_DEFAULTS.maxLines,
+    });
+  }
+  return cachedEmptySessionView;
+}
+
+export const EMPTY_SESSION_VIEW = createEmptySessionView();
