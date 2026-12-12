@@ -1,5 +1,9 @@
 // U8 事件总线验收：契约 §4.5 规则 1–6 + E1–E15 形状 + §9.3「事件与动作同源」。
 // 九个用例与功能拆分 U8 的验收逐条对应，测试名一字不差。
+//
+// 值层断言（评审后补强）：只比对键名集合会放过"键对、值错"的漂移，
+// 所以 E1/E5/E2 额外钉死 data 的值来源，E12 钉死 unreadCleared 是数组且不与入参别名。
+// 对应实测：E1 多包一层、E2 failed 恒 0、E12 不浅拷贝这三种变异在此文件内都会红。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -245,14 +249,17 @@ test('ring: 4096 entries or 15 minutes, whichever comes first', () => {
   bus.publish('host.stopping', { done: 3, total: 3, failed: 0 });
   assert.equal(bus.floor, 2, '到点的第 1 条被时间窗口挤出去');
   assert.equal(bus.head, 3);
-  // 环里还剩 seq 2、3：since=2 只补 seq3，since=1 已落环外只发 reset。
+  // 窗口按"当前时刻 − 15 分钟"剪：seq2 落在 t0+15min−1ms，此刻也已过期，环里实际只剩 seq3。
+  // 所以 since=2 只能补到 seq3（reset 帧自身的 seq 也是 3，故 [3, 3]）。
   assert.deepEqual(bus.subscribe({ since: 2 }).map((frame) => frame.seq), [3, 3]);
+  assert.deepEqual(bus.subscribe({ since: 2 }).slice(1).map((frame) => frame.seq), [3], '环里只剩 seq3，补不出 seq2');
   assert.deepEqual(bus.subscribe({ since: 1 }).map((frame) => frame.type), [RESET_EVENT_NAME]);
 
-  // 时间窗口清空之后 since 一律落环外，只发 reset（规则 2）。
+  // 再走满一个窗口：seq3 也过期（本段只发过 3 条），下一帧是 seq4，环里只剩它一条。
   clock.advance(EVENT_REPLAY_WINDOW_MS + 1);
   bus.publish('host.stopping', { done: 4, total: 4, failed: 0 });
-  assert.equal(bus.floor, bus.head, '全过期后环里只剩最新一条');
+  assert.equal(bus.head, 4);
+  assert.equal(bus.floor, bus.head, '全过期后环里只剩最新一条，floor 与 head 重合');
   assert.equal(bus.subscribe({ since: 1 }).length, 1, '过期基线只发 reset');
 });
 
@@ -315,7 +322,7 @@ test('payload: every session event carries the full projection, closed/active/un
   const renamed = bus.publish('session.renamed', { id: 'serial-log-1', name: 'renamed', session: full });
   assert.deepEqual(Object.keys(renamed.data.session).sort(), projectionKeys);
 
-  // E7 / E12 / E13 只表达"移除 / 指针 / 标志"，允许只带 id。
+  // E7 / E12 / E13 只表达"移除 / 指针 / 标志"，规则 5 明确允许只带 id（豁免名单就这三个）。
   const closed = bus.publish('session.closed', { id: 'serial-log-1', state: 'closed', closedAt: 1765500009999 });
   assert.deepEqual(Object.keys(closed.data).sort(), ['closedAt', 'id', 'state']);
   assert.deepEqual(bus.publish('session.active', { activeSessionId: 'serial-log-1', unreadCleared: [] }).data, {
@@ -324,7 +331,24 @@ test('payload: every session event carries the full projection, closed/active/un
   });
   assert.deepEqual(bus.publish('session.unread', { id: 'serial-log-1', unread: true }).data, { id: 'serial-log-1', unread: true });
 
-  // E10 是例外：presence 只是 4 个标量，不必再塞整条投影。
+  // E12 的 unreadCleared 必须是真数组：键名不许换别名，值不许是字符串或 undefined。
+  const clearedSource = ['serial-log-1', 'serial-log-2'];
+  const activeInput = { activeSessionId: 'serial-log-1', unreadCleared: clearedSource };
+  const active = bus.publish('session.active', activeInput);
+  assert.deepEqual(Object.keys(active.data).sort(), ['activeSessionId', 'unreadCleared'], 'E12 的键名与 §4.5 逐字一致，换别名即红');
+  assert.equal(Array.isArray(active.data.unreadCleared), true, 'unreadCleared 必须是数组（会话 id 列表），不是字符串或布尔');
+  assert.deepEqual(active.data.unreadCleared, ['serial-log-1', 'serial-log-2']);
+  assert.equal(typeof active.data.unreadCleared[0], 'string', '数组元素是会话 id 字符串');
+  // 传出去的数组不与入参别名（外部改入参不该改到已发的事件）。
+  assert.notEqual(active.data.unreadCleared, clearedSource, '必须浅拷贝，不能与入参同一个数组');
+  clearedSource.push('serial-log-9');
+  assert.deepEqual(active.data.unreadCleared, ['serial-log-1', 'serial-log-2'], '改入参不能污染已发出的帧');
+  // 数组本身缺失或形状不对要被拒，不能静默发出 undefined。
+  assert.throws(() => bus.publish('session.active', { activeSessionId: null }), /session\.active/);
+
+  // E10 只带 presence 的标量字段——那是 §4.5 表 E10 行点名给出的 data 形状，
+  // 不是规则 5 的豁免类别（豁免只有 closed / active / unread 三个），
+  // 所以这里也不该出现 session 投影键。
   assert.deepEqual(
     Object.keys(bus.publish('session.presence', { id: 'serial-log-1', presence: 'offline' }).data).sort(),
     ['id', 'presence'],
@@ -369,6 +393,42 @@ test('family: all 15 event data shapes match §4.5', () => {
     assert.equal(frame.type, type);
     assert.deepEqual(Object.keys(frame.data).sort(), [...keys].sort(), `${type} 的 data 键与 §4.5 不符`);
   }
+
+  // ---- 值层：键名对不等于值对。{host:{host}} 这种"多包一层"必须红。----
+  // E1：data 恰是 {host: <传进来的 host>}，不许再包一层、不许改名。
+  const hostSnapshot = { state: 'running', pid: 4242, startedAt: 1765500000000, protocol: 2, version: '0.3.0', shell: { attached: true, pid: 9, windowOpen: true } };
+  const hostState = bus.publish('host.state', { host: hostSnapshot });
+  assert.deepEqual(hostState.data, { host: hostSnapshot }, 'E1 的 data 值必须是 {host}，多包一层即红');
+  assert.equal(hostState.data.host.state, 'running');
+  assert.equal(hostState.data.host.pid, 4242);
+  assert.equal(hostState.data.host.host, undefined, '不许出现 host.host 这种多包一层');
+  assert.equal(hostState.data.host.state.state, undefined);
+
+  // E5：data 恰是 {session: 完整投影}——整条搬过去，不是只挑几个字段、也不改包装层。
+  const openedProjection = projectionOf('serial-log-1', { state: 'open', presence: 'online' });
+  const opened = bus.publish('session.opened', { session: openedProjection });
+  assert.deepEqual(opened.data, { session: openedProjection }, 'E5 的 data 值必须是 {session: 完整投影}');
+  assert.deepEqual(opened.data.session, openedProjection, '必须原样透传整条投影，不许挑字段');
+  assert.equal(opened.data.session.session, undefined, '不许出现 session.session 多包一层');
+  assert.deepEqual(Object.keys(opened.data).sort(), ['session'], 'session.opened 的 data 只有 session 一个键');
+
+  // ---- E2：failed 是真数，不是常数。关闭流程 N 个会话里 M 个失败就要等于 M。----
+  // 全成功。
+  const allOk = bus.publish('host.stopping', { done: 3, total: 3, failed: 0 });
+  assert.deepEqual(allOk.data, { done: 3, total: 3, failed: 0 });
+  // 真有失败：3 个里 2 个失败（§4.3 S3「单会话关闭失败不阻断，记 warn，failed++」）。
+  const someFailed = bus.publish('host.stopping', { done: 3, total: 3, failed: 2 });
+  assert.deepEqual(someFailed.data, { done: 3, total: 3, failed: 2 }, 'E2 的 failed 必须等于实际失败数，恒 0 即红');
+  assert.equal(someFailed.data.failed, 2);
+  assert.notEqual(someFailed.data.failed, 0);
+  // 全失败也是一种真实情形：不能靠"恒等于 done 或恒 0"蒙混。
+  const allFailed = bus.publish('host.stopping', { done: 1, total: 4, failed: 1 });
+  assert.equal(allFailed.data.failed, 1);
+  assert.equal(allFailed.data.done, 1);
+  assert.equal(allFailed.data.failed, allFailed.data.done, '本例 done 与 failed 相等，单独一例不足以定值');
+  // 进度中途：done < total、failed < done，三个数各是各的。
+  const midway = bus.publish('host.stopping', { done: 2, total: 5, failed: 1 });
+  assert.deepEqual(midway.data, { done: 2, total: 5, failed: 1 });
 
   // 可选字段：E9 的 cause?、E10 的 lastSeen?/offlineSince?/reconnectAttempt?/reason? 只在给值时出现。
   assert.deepEqual(Object.keys(bus.publish('session.state', { session: projection, cause: 'close-failed' }).data).sort(), ['cause', 'session']);
@@ -433,8 +493,11 @@ test('source: an internal reconnect (connected→reconnecting→connected) emits
   assert.deepEqual([offline.data.presence, online.data.presence], ['offline', 'online']);
   // 两次都必须是 session.presence，且都进入重放环（断线重连的壳能补到）。
   assert.equal(ofType(bus.frames, 'session.presence').length, 2);
-  // 断线重连带旧 since=1 回来：reset 之后补到两条 presence（offline→online 都在）。
+  // 断线重连带旧 since=1 回来（= 已见过 offline 那条）：reset 之后只补 since+1..head，
+  // 即补到一条 presence（online）；offline 那条因为是 since 本身，不重复发。
   assert.deepEqual(bus.subscribe({ since: 1 }).slice(1).map((frame) => frame.data.presence), ['online']);
+  // 若客户端更早断线（since=0，落在 [floor, head] 之外）→ 只发 reset，不带任何回放。
+  assert.deepEqual(bus.subscribe({ since: 0 }).map((frame) => frame.type), [RESET_EVENT_NAME]);
   // T6/T7 是 open→open 自环：只动 presence，state 不变（§3.4 硬规则）。
   assert.equal(bus.frames.every((frame) => frame.type !== 'session.state'), true, 'presence 变化不许伪装成状态迁移');
 });
