@@ -107,6 +107,9 @@ const SPEC_EVENT_NAMES = Object.freeze([
 /** 已随 §8.3 退役、不许回到动作表里的两个端点。 */
 const RETIRED_ACTIONS = Object.freeze(['session/current', 'ssh/terminal/active']);
 
+/** N6：任何一个"读审计"形态的动作名都会命中这里（`*.audit.read`、`audit.list`…）。 */
+const READ_AUDIT_ACTION = /\baudit\.(?:read|list|get|tail|dump|query|history)\b/u;
+
 function listSource(dir) {
   const found = [];
   for (const name of readdirSync(dir)) {
@@ -206,6 +209,31 @@ test('protocol: action names are defined nowhere else', () => {
     }
   }
   assert.deepEqual([...new Set(offenders)], [], '动作名只能定义在 host/protocol.js');
+});
+
+test('audit: no read-audit action exists (still 39)', () => {
+  // N6：审计只由动作写，壳不读审计（G1 只给壳 protocol/operation-result），
+  // 动作面也**不许**为了让谁看审计多长一个动作。三个方向各查一次：
+  // ① 39 个动作里唯一的 audit 是 SSH 域那一个；② 动作表里没有"读审计"形态的名字；
+  // ③ 审计模块记的动作名全部来自冻结表，不自己开门。
+  const auditActions = SPEC_ACTION_NAMES.filter((action) => /audit|history|journal|log\./u.test(action));
+  assert.deepEqual(auditActions, ['ssh.profiles.audit'], 'SSH 域审计本来就有一个动作；多出来的就是读主机审计');
+  assert.equal(READ_AUDIT_ACTION.test(SPEC_ACTION_NAMES.join(' ')), false, '不存在读主机审计的动作名');
+  assert.equal(ACTION_LIST.length, 39, 'N6：不加读审计动作，仍是 39');
+  assert.equal(SPEC_ACTION_NAMES.length, 39);
+
+  // 审计模块自己不开门：它记的动作名必须全部来自冻结表（§4.4），
+  // 多出一个就是 G4 意义上的第 40 个动作。
+  return import('../host/host-audit.js').then((module) => {
+    for (const action of module.HOST_AUDIT_ACTIONS) {
+      assert.ok(SPEC_ACTION_NAMES.includes(action), `${action} 不在 §4.4 的 39 个动作里`);
+    }
+    assert.deepEqual(
+      [...module.HOST_AUDIT_ACTIONS].filter((action) => /read|list|get|tail|dump|query/u.test(action)),
+      [],
+      'N6：审计模块不提供任何读能力',
+    );
+  });
 });
 
 test('protocol: retired endpoints are not action names', () => {
