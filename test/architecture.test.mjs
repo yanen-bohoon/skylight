@@ -275,16 +275,33 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
  * `this.#registry.<method>(...)`。禁用列表拦不住绕行——把注册表别名出去
  * （`const r = this.#registry; r.get(id)`) 就把判断挪到了看不见的地方，而一个
  * 名单里没有的新方法会自动继承「不需要 scope」。所以整段形状都查：解引用必须
- * 是直接点出来的方法调用，查找方法必须带 scope，改写法（`add`/`remove`/`clear`/
- * `uniqueId`）没有 scope 可带，单独列出，免得新方法默默算作「不用 scope」。
+ * 是直接点出来的方法调用，查找方法必须带 scope，而确实带不了 scope 的方法
+ * （改写法、按 id 存取的名字族）单列在 `REGISTRY_SCOPE_EXEMPT` 里显式豁免，
+ * 免得新方法默默算作「不用 scope」。
  *
  * Host-internal "all" is spelled out as `GLOBAL_SCOPE`.
  */
 const REGISTRY = '#registry';
 /** 查找方法：必须带 scope。 */
 const REGISTRY_LOOKUPS = Object.freeze(['get', 'ofKind', 'session', 'sessionOfKind', 'entries', 'byKind', 'active']);
-/** 改写法：没有 scope 可带。两者都不在的方法要先在这里登记。 */
-const REGISTRY_MUTATORS = Object.freeze(['add', 'remove', 'clear', 'uniqueId']);
+/**
+ * 免 scope 检查的方法：**已授权**的方法与没有 scope 可带的改写法。
+ *
+ * 名单里没有的方法一律按「查找」处理并强制带 scope，所以这里每加一个名字都是
+ * 一次显式的豁免声明，不是「顺手放行」。加进这里的前提是：调用方在同一路径上
+ * 已经用带 scope 的查找确认过这个 id 属于自己。
+ */
+const REGISTRY_SCOPE_EXEMPT = Object.freeze([
+  // 改写法：没有 scope 可带（写的是「加一个」还是「删这个 id」）。
+  'add', 'remove', 'clear', 'uniqueId',
+  // 名字与兜底序号是运行期内存、按 id 存取，与 entry/meta 一样不参与作用域过滤
+  // （§3.1 归属说明 B6）。`nameOf(id)` 为什么必须在这里而不是 LOOKUPS：它的签名
+  // 里没有 scope 位，硬塞一个也没人会读，塞了反而让守卫看起来「查过了」。
+  // 它真正的授权点在调用方——`serial-service.listSessions` 先用带 scope 的
+  // `entries({scope})` 滤出条目，再对滤出来的 id 读名字：读得到的 id 一定是
+  // 调用方本来就看得见的那些，所以 nameOf 本身不需要、也没法再判一次作用域。
+  'nameOf', 'setName', 'nextFallbackName',
+]);
 
 test('architecture: every session-registry lookup carries a scope', () => {
   const offenders = [];
@@ -302,11 +319,11 @@ test('architecture: every session-registry lookup carries a scope', () => {
         continue;
       }
       const method = call[1];
-      if (!REGISTRY_LOOKUPS.includes(method) && !REGISTRY_MUTATORS.includes(method)) {
+      if (!REGISTRY_LOOKUPS.includes(method) && !REGISTRY_SCOPE_EXEMPT.includes(method)) {
         offenders.push(`${relOf(file)}: #registry.${method}(...) 不在允许列表里；登记它，并说明要不要 scope`);
         continue;
       }
-      if (REGISTRY_MUTATORS.includes(method)) continue;
+      if (REGISTRY_SCOPE_EXEMPT.includes(method)) continue;
       const args = callArgsOf(source, index + REGISTRY.length + call[0].length - 1);
       if (!/\bscope\b/.test(args)) {
         offenders.push(`${relOf(file)}: #registry.${method}(${args.trim().slice(0, 60)})`);

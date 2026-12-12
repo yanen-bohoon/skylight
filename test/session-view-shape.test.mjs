@@ -8,6 +8,9 @@ import {
 import { EMPTY_SERIAL_SNAPSHOT } from '../client-src/lib/snapshots.js';
 import { EMPTY_LINES } from '../client-src/lib/settings-constants.js';
 import { boot, makeRouter, prepare, sessionList } from './client-harness.mjs';
+import { SerialLogService } from '../host/serial-service.js';
+import { SessionRegistry } from '../host/session-registry.js';
+import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
 
 /**
  * 会话视图的权威性：形状只由 `session-view.js` 定义一次。
@@ -143,6 +146,213 @@ test('getSnapshot 顶层直接展开当前会话视图', async () => {
   assert.equal(snapshot.state, active.state);
   assert.equal('levels' in snapshot, false);
   assert.equal('externalSessionAttached' in snapshot, false);
+});
+
+// ---------------------------------------------------------------------------
+// 主机侧会话投影（契约 §3.1 / §3.5 / §3.7 / §3.8，U9）：11 个冻结字段对串口与
+// SSH 两类条目在同一处合成，`sessionType` 说会话种类、`kind` 说芯片形态。
+// ---------------------------------------------------------------------------
+
+/** §3.1 的 11 个冻结字段。 */
+const FROZEN_FIELDS = [
+  'id',
+  'sessionType',
+  'name',
+  'project',
+  'agent',
+  'openedBy',
+  'openedAt',
+  'state',
+  'active',
+  'unread',
+  'presence',
+];
+
+/** §3.5 的 endpointBase：串口是路径，SSH 是 `user@host:port`。 */
+const SSH_ENDPOINT = 'dev1@10.0.0.5:22';
+
+/** 两个文件共用的假会话：串口只报芯片分类，SSH 只报终端元数据，都不认识 name。 */
+function fakeSerialSession(options, state) {
+  return {
+    getInfo: () => ({ id: options.id, path: options.path, baudRate: options.baudRate, kind: options.kind }),
+    getState: () => state,
+    async open() {},
+    async close() {},
+  };
+}
+
+function fakeSshSession(options, state) {
+  const info = {
+    id: options.id,
+    transport: 'ssh',
+    terminal: true,
+    host: options.host,
+    user: options.user,
+    port: options.port,
+    label: `${options.user}@${options.host}`,
+    cols: 80,
+    rows: 24,
+  };
+  return {
+    getInfo: () => info,
+    getState: () => state,
+    async open() {},
+    async close() {},
+  };
+}
+
+function projectionHarness({ serialState = 'connected', sshState = 'connected', registry = new SessionRegistry() } = {}) {
+  const service = new SerialLogService({
+    createSession: (options) => fakeSerialSession(options, serialState),
+    createSshTerminalSession: (options) => fakeSshSession(options, sshState),
+    registry,
+  });
+  return { service, registry };
+}
+
+/** 一份串口 + 一份 SSH，两者都在调用方作用域里。 */
+async function openBoth(harness, scope = GLOBAL_SCOPE) {
+  const serial = await harness.service.open({ path: 'COM3', baudRate: 115200, kind: 'native', scope });
+  const ssh = await harness.service.openSshTerminal({ host: '10.0.0.5', user: 'dev1', port: 22, scope });
+  return { serial, ssh };
+}
+
+test('projection: 11 frozen fields present on both session types', async () => {
+  const harness = projectionHarness();
+  await openBoth(harness);
+
+  const listed = harness.service.listSessions({ scope: GLOBAL_SCOPE });
+  assert.deepEqual(listed.map((entry) => entry.sessionType), ['serial', 'ssh']);
+  for (const entry of listed) {
+    for (const field of FROZEN_FIELDS) {
+      assert.equal(field in entry, true, `${entry.sessionType} 条目缺 ${field}`);
+    }
+    assert.equal(typeof entry.id, 'string');
+    assert.equal(entry.name.trim().length > 0, true, 'name 永不为空');
+    assert.equal(entry.project, 'io-workbench-default', '未给项目 = 默认项目');
+    assert.equal(entry.agent, null, '未登记的 agent 是 null，不是空串');
+    assert.equal(entry.openedBy, 'human');
+    assert.equal(Number.isInteger(entry.openedAt), true);
+    assert.equal(entry.state, 'open', '公开状态，不是内部 connected');
+    assert.equal(entry.active, false);
+    assert.equal(entry.unread, false);
+    assert.equal(entry.presence, 'online');
+  }
+  // 端点字段照旧在：投影不是把旧字段换掉，而是在上面补齐 11 个字段。
+  assert.equal(listed[0].path, 'COM3');
+  assert.equal(listed[0].baudRate, 115200);
+  assert.equal(listed[1].host, '10.0.0.5');
+  assert.equal(listed[1].label, 'dev1@10.0.0.5');
+
+  // 状态与 presence 跟着 §3.4 的表走，而不是原样透传内部状态名。
+  const cold = projectionHarness({ serialState: 'waiting-device', sshState: 'connecting' });
+  await openBoth(cold);
+  const [serial, ssh] = cold.service.listSessions({ scope: GLOBAL_SCOPE });
+  assert.deepEqual([serial.state, serial.presence], ['open', 'offline'], 'waiting-device 是会话还活着、设备离线');
+  assert.deepEqual([ssh.state, ssh.presence], ['opening', 'online']);
+});
+
+test('projection: serial and ssh entries both carry sessionType and kind as two distinct keys', async () => {
+  const harness = projectionHarness();
+  await openBoth(harness);
+  const [serial, ssh] = harness.service.listSessions({ scope: GLOBAL_SCOPE });
+
+  // 同一个扁平对象里两个键并存，一个都不省、不互相顶替（K1）。
+  for (const entry of [serial, ssh]) {
+    assert.equal('sessionType' in entry, true, 'sessionType 在两类条目上都在');
+    assert.equal('kind' in entry, true, 'kind 在两类条目上都在');
+    assert.equal(entry.sessionType === entry.kind, false, 'sessionType 与 kind 不能是同一个值');
+  }
+  assert.equal(serial.sessionType, 'serial');
+  assert.equal(['native', 'bridge', 'unknown'].includes(serial.kind), true, '串口 kind 仍是芯片分类');
+  assert.equal(serial.kind, 'native');
+  assert.equal(ssh.sessionType, 'ssh', 'SSH 对外叫 ssh，不是 registry 的 ssh-terminal');
+  assert.equal(ssh.kind, 'unknown', 'SSH 没有芯片分类时是 unknown，不是会话种类');
+
+  // 没有芯片分类的串口也必须是三值之一，不会退回成会话种类。
+  const bare = new SerialLogService({ createSession: (options) => fakeSerialSession(options, 'connected') });
+  await bare.open({ path: 'COM4', baudRate: 9600 });
+  assert.equal(bare.listSessions({ scope: GLOBAL_SCOPE })[0].kind, 'unknown');
+});
+
+test('projection: name is never empty, serial entries get registry nameOf', async () => {
+  const harness = projectionHarness();
+  await openBoth(harness);
+
+  // 串口 getInfo() 根本不返回 name（§3.1 读通路 v4-C），名字只能在服务侧合成。
+  const [serial] = harness.service.listSessions({ scope: GLOBAL_SCOPE });
+  assert.equal(serial.name, 'COM3 #1', '串口兜底名是 endpointBase #n，不是空串也不是路径以外的东西');
+  assert.equal(harness.registry.nameOf(serial.id), 'COM3 #1', '兜底名落进了注册表，投影只是读它');
+
+  // 注册表里有名字就原样用注册表的值，不重新派生。
+  harness.registry.setName(serial.id, '车间流量计');
+  assert.equal(harness.service.listSessions({ scope: GLOBAL_SCOPE })[0].name, '车间流量计');
+
+  // 同一 endpointBase 再开一次：序号单调递增，投影里两份都非空且不重名。
+  await harness.service.open({ path: 'COM3', baudRate: 115200, kind: 'native', scope: resolveScope({ level: 'project', projectKey: 'other' }) });
+  const names = harness.service
+    .listSessions({ scope: GLOBAL_SCOPE })
+    .filter((entry) => entry.sessionType === 'serial')
+    .map((entry) => entry.name);
+  assert.deepEqual(names, ['车间流量计', 'COM3 #2']);
+  assert.equal(names.every((name) => name.trim().length > 0), true);
+});
+
+test('projection: SSH fallback is endpointBase #n, the old user@host · id never appears', async () => {
+  const harness = projectionHarness();
+  const ssh = await harness.service.openSshTerminal({ host: '10.0.0.5', user: 'dev1', port: 22, scope: GLOBAL_SCOPE });
+  const { id } = ssh.getInfo();
+  const [entry] = harness.service.listSessions({ scope: GLOBAL_SCOPE });
+
+  assert.equal(entry.name, `${SSH_ENDPOINT} #1`);
+  assert.equal(harness.registry.nameOf(id), `${SSH_ENDPOINT} #1`, '兜底名存进注册表，不是每次现拼');
+
+  const legacy = `dev1@10.0.0.5 · ${id}`;
+  assert.equal(entry.name, `dev1@10.0.0.5:22 #1`, '兜底名是端点 + 序号');
+  assert.equal(entry.label, 'dev1@10.0.0.5', 'label 是端点展示，不被兜底名污染');
+  assert.equal(JSON.stringify(entry).includes(legacy), false, `整份投影里不许再出现 ${legacy}`);
+  assert.equal(entry.name.includes(id), false, '兜底名不含会话 id');
+
+  // n 按 (sessionType, endpointBase) 计数：同一端点第二次是 #2，且不回收。
+  await harness.service.openSshTerminal({ host: '10.0.0.5', user: 'dev1', port: 22, scope: GLOBAL_SCOPE });
+  assert.deepEqual(
+    harness.service.listSessions({ scope: GLOBAL_SCOPE }).map((item) => item.name),
+    [`${SSH_ENDPOINT} #1`, `${SSH_ENDPOINT} #2`],
+  );
+
+  // 打开方给了名字就原样用；空串等于没给，仍走兜底名。
+  const named = await harness.service.openSshTerminal({ host: '10.0.0.5', user: 'dev1', port: 22, name: '生产机', scope: GLOBAL_SCOPE });
+  await harness.service.openSshTerminal({ host: '10.0.0.5', user: 'dev1', port: 22, name: '   ', scope: GLOBAL_SCOPE });
+  const tail = harness.service.listSessions({ scope: GLOBAL_SCOPE }).slice(-2).map((item) => item.name);
+  assert.deepEqual(tail, ['生产机', `${SSH_ENDPOINT} #3`], '空串只表示没给，序号照该端点继续涨');
+  assert.equal(harness.registry.nameOf(named.getInfo().id), '生产机');
+});
+
+test('projection: openedBy maps shell→panel→human, mcp→tool→agent, cli→cli→agent', async () => {
+  // §3.8：打开时的 `client.kind`（shell/mcp/cli）先落成既有 channel，再经
+  // `originForChannel` 得 `meta.origin`（落盘仍是它），出口才翻成 openedBy。
+  const mappings = [
+    { clientKind: 'shell', channel: 'panel', openedBy: 'human' },
+    { clientKind: 'mcp', channel: 'tool', openedBy: 'agent' },
+    { clientKind: 'cli', channel: 'cli', openedBy: 'agent' },
+  ];
+  const harness = projectionHarness();
+  for (const [index, mapping] of mappings.entries()) {
+    // 同一个通道对串口与 SSH 走同一条规则：两类条目都验一遍。
+    await harness.service.open({ path: `COM${10 + index}`, baudRate: 115200, channel: mapping.channel });
+    await harness.service.openSshTerminal({ host: 'h', user: 'u', port: 22, channel: mapping.channel });
+  }
+
+  const listed = harness.service.listSessions({ scope: GLOBAL_SCOPE });
+  assert.deepEqual(
+    listed.map((entry) => [entry.sessionType, entry.openedBy]),
+    mappings.flatMap((mapping) => [['serial', mapping.openedBy], ['ssh', mapping.openedBy]]),
+    'shell→panel→human、mcp→tool→agent、cli→cli→agent，串口与 SSH 一致',
+  );
+  assert.equal(listed.every((entry) => ['human', 'agent'].includes(entry.openedBy)), true);
+  // 内部词 ai/human 不出现在出口；openedBy 不是第二份 origin 字段。
+  assert.equal(listed.some((entry) => entry.openedBy === 'ai'), false, 'ai 只在出口翻译一次');
+  assert.equal(listed.every((entry) => entry.origin === undefined), true, '落盘的 meta.origin 不进投影');
 });
 
 test('没有活动会话时，快照顶层就是空视图', async () => {
