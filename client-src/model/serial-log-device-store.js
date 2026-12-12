@@ -19,7 +19,7 @@ export function normalizeDeviceEntry(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
   const key = textValue(value.key);
   if (key === '') return null;
-  const transport = value.transport === 'ssh' ? 'ssh' : 'serial';
+  const transport = value.transport === 'ssh' ? value.transport : 'serial';
   const entry = {
     key,
     transport,

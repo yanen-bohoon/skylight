@@ -158,12 +158,13 @@ test('断流提示: 重载先保证据再换流，新快照到达才重新定基
   emit(booted, dataFrame({ seq: 2, totalLines: 1001, lines: [line('c')], droppedLines: 1000 }));
   const gapBefore = sessionById(booted.logModel.getSnapshot(), 's1').streamGapLines;
   assert.equal(gapBefore, 1000);
-  const openWebSocket = booted.ctx.connection.openWebSocket;
-  booted.ctx.connection.openWebSocket = () => { throw new Error('handshake failed'); };
+  // 接缝（U23）：模型不再自己开 WebSocket，让流打不开就是把数据面断在接缝上。
+  const openStream = booted.ctx.connection.openStream;
+  booted.ctx.connection.openStream = () => { throw new Error('handshake failed'); };
   try {
     assert.equal(booted.logModel.reloadStream('s1'), false, '开流失败要如实返回 false');
   } finally {
-    booted.ctx.connection.openWebSocket = openWebSocket;
+    booted.ctx.connection.openStream = openStream;
   }
   const failed = sessionById(booted.logModel.getSnapshot(), 's1');
   assert.equal(failed.streamGapLines, 1000, '失败的重载不能抹掉唯一的证据');

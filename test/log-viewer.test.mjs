@@ -59,6 +59,19 @@ async function settle() {
 }
 
 /**
+ * 传输接缝（U23）：模型只认 `rpc / events / stream` 三个能力，测试也照这三条供给。
+ * 日志查看器不走数据面流，所以这里交回一条不动任何事件的假连接。
+ */
+function createSeam() {
+  const socket = { addEventListener() {}, close() {} };
+  return {
+    rpc: async () => ({ ok: false, error: { code: 'transport/not-connected', message: 'test seam' } }),
+    events: () => ({ socket, close() {} }),
+    stream: () => ({ socket, close() {} }),
+  };
+}
+
+/**
  * 用真实 `SerialLogModel` 起一个工作台，RPC 直接打到真实 `SerialLogArchive`。
  *
  * 这是「界面 → 请求参数 → Host 生效」这条链路的完整形状：中间的 `withScope`
@@ -78,7 +91,7 @@ async function bootLogModel({ storage, handler, now = FIXED_NOW, wire = [] }) {
     now: () => now,
     openSession: async () => ({ ok: true }),
     closeSession: async () => ({ ok: true }),
-    openWebSocket: () => ({ addEventListener() {}, removeEventListener() {}, send() {}, close() {} }),
+    transport: createSeam(),
     listLogSessions: payload => handler('logs/sessions', payload, undefined, undefined),
     pruneLogs: (payload) => {
       wire.push({ ...payload });
@@ -999,7 +1012,7 @@ test('item27 · SerialLogModel 接线：logs/sessions、logs/read、logs/prune �
     dshSessionId: 'ds-27',
     openSession: async () => ({ ok: true }),
     closeSession: async () => ({ ok: true }),
-    openWebSocket: () => ({ addEventListener() {}, removeEventListener() {}, send() {}, close() {} }),
+    transport: createSeam(),
     listLogSessions: async (request) => {
       seen.push({ endpoint: 'logs/sessions', request });
       return { ok: true, value: { sessions: [] } };

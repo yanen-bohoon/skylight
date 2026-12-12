@@ -6,7 +6,7 @@ export function normalizeHistoryEntry(value) {
       if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
       const key = textValue(value.key);
       if (key === '') return null;
-      const transport = value.transport === 'ssh' ? 'ssh' : 'serial';
+      const transport = value.transport === 'ssh' ? value.transport : 'serial';
       const origin = value.origin === 'ai' ? 'ai' : (value.origin === 'human' ? 'human' : 'unknown');
       const entry = {
         key,

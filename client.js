@@ -1225,6 +1225,466 @@ window.__ModuleLoader__.load({
       : (initial) => [typeof initial === 'function' ? initial() : initial, () => {}];
     // @client-src:end
 
+    // @client-src:host/protocol
+    /**
+     * 独立主机的协议常量表——冻结契约 §2.1 §2.2 §4.1 §4.4 §4.5 §4.9 的唯一一份可 import 纯数据。
+     *
+     * 三个进程加一个渲染层（主机、stdio 代理、壳主进程、`client-src/lib/transport.js`）
+     * 同时读这一份：动作名、事件名、信封形状、协议版本、端点与超时。谁再抄一份字符串
+     * 常量，一次改名就会在某一半静默失效（连不上、或认不出事件），所以名字只许从这里取。
+     *
+     * L0：只 import L0。
+     */
+
+    // 流路径只存在一份（host/stream-paths.js），这里原样转出——禁止在这里再写字面量。
+
+    /**
+     * 主机对外协议版本，不是 MCP 协议版本。
+     *
+     * v2 的破坏性差异在错误面与字段值（`cli/*` 消失、`serial_open.warnings` 恒空、
+     * `ssh_exec` 变成真实结果），按 §9.2 必须升版本。`/health`、管道 hello、
+     * `host.status` 三处报的都是这一个数。
+     */
+    const PROTOCOL_VERSION = 2;
+
+    /**
+     * MCP `initialize.protocolVersion` 接受的日期串，原样沿用 v0。
+     *
+     * 它和 `PROTOCOL_VERSION` 是两个东西：这里故意是字符串日期，写成数字 2 会让
+     * 所有 agent 的 initialize 失败（§4.7 N2）。
+     */
+    const MCP_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18']);
+
+    /** MCP 面 `initialize.serverInfo.version`；与主机代码版本无关（§4.7）。 */
+    const MCP_SERVER_VERSION = '0.2.0';
+
+    /** 主机 HTTP 端点（§4.1 端点表）。 */
+    const ENDPOINTS = Object.freeze({
+      HEALTH: '/health',
+      RPC: '/rpc',
+      CLIENT_REGISTER: '/client/register',
+      EVENTS: '/events',
+      MCP: '/mcp',
+    });
+
+    /** 监听地址与端口：回环、临时端口，真实端口只出现在发现文件里（§4.1）。 */
+    const HOST_LISTEN_HOST = '127.0.0.1';
+    const HOST_LISTEN_PORT = 0;
+
+    /** `/rpc` 的令牌请求头；WS 不能用自定义头，只能 `?token=`（§4.1）。 */
+    const TOKEN_HEADER = 'x-io-workbench-token';
+    const TOKEN_QUERY = 'token';
+
+    /** `client.kind` 的全部取值；它只用于分类，不隐含任何权限（§4.1）。 */
+    const CLIENT_KINDS = Object.freeze(['shell', 'mcp', 'cli']);
+
+    /** 请求、成功、失败三种信封的键（§4.1、§9.1 第 2 条）。 */
+    const RPC_REQUEST_KEYS = Object.freeze(['action', 'params', 'client']);
+    const RPC_SUCCESS_KEY = 'ok';
+    const RPC_VALUE_KEY = 'value';
+    const RPC_ERROR_KEY = 'error';
+    const RPC_ERROR_KEYS = Object.freeze(['code', 'message']);
+    const RPC_ERROR_OPTIONAL_KEYS = Object.freeze(['details']);
+
+    /** 事件帧信封（§4.5）：一行一帧，`seq` 跨类型全局单调。 */
+    const EVENT_FRAME_KEYS = Object.freeze(['v', 'seq', 'at', 'type', 'data']);
+    const EVENT_FRAME_VERSION = 1;
+    const EVENT_REPLAY_RING_SIZE = 4096;
+    const EVENT_REPLAY_WINDOW_MS = 15 * 60 * 1000;
+    const EVENT_FRAME_MAX_BYTES = 256 * 1024;
+
+    /**
+     * 39 个动作名，按 §4.4 的 A3 + B6 + C5 + D8 + E6 + F11 分族逐字抄。
+     *
+     * G4：动作名只许从这里取，`host/actions.js` 的登记表必须与这张表一一对应。
+     */
+    const ACTION_NAMES = Object.freeze({
+      HOST: Object.freeze(['host.status', 'host.shutdown', 'host.window.show']),
+      SESSIONS: Object.freeze([
+        'sessions.list',
+        'sessions.get',
+        'sessions.activate',
+        'sessions.rename',
+        'sessions.close',
+        'sessions.retry',
+      ]),
+      SERIAL: Object.freeze(['serial.open', 'serial.write', 'serial.read', 'serial.snapshot', 'serial.flash']),
+      SSH: Object.freeze([
+        'ssh.open',
+        'ssh.write',
+        'ssh.exec',
+        'ssh.snapshot',
+        'ssh.read',
+        'ssh.wait',
+        'ssh.interrupt',
+        'ssh.resize',
+      ]),
+      LOGS: Object.freeze(['logs.sessions', 'logs.read', 'logs.prune', 'logs.settings', 'ssh.archive.get', 'ssh.archive.now']),
+      RETIRED: Object.freeze([
+        'ports.list',
+        'ssh.profiles.list',
+        'ssh.profiles.create',
+        'ssh.profiles.update',
+        'ssh.profiles.delete',
+        'ssh.profiles.repair',
+        'ssh.profiles.rotate',
+        'ssh.profiles.audit',
+        'ssh.guard.get',
+        'ssh.guard.set',
+        'ssh.hostkey.changes',
+      ]),
+    });
+
+    /** 39 个动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
+    const ACTION_LIST = Object.freeze(Object.values(ACTION_NAMES).flat());
+
+    /**
+     * 15 个事件名，E1–E15 顺序即 §4.5 表的顺序。
+     *
+     * 首帧恒为 `sessions.reset` 是 /events 的规则，与这张表的顺序无关；表在这里只定名字。
+     */
+    const EVENT_NAMES = Object.freeze([
+      'host.state',
+      'host.stopping',
+      'host.stopped',
+      'session.opening',
+      'session.opened',
+      'session.closing',
+      'session.closed',
+      'session.error',
+      'session.state',
+      'session.presence',
+      'session.renamed',
+      'session.active',
+      'session.unread',
+      'sessions.reset',
+      'logs.pruned',
+    ]);
+
+    /** 首帧事件名（§4.5 规则 2）。 */
+    const RESET_EVENT_NAME = 'sessions.reset';
+
+    /**
+     * 超时与去抖常量，全部来自契约正文。
+     *
+     * 它们以前散在启动器、会话服务、壳里各写一遍；同一件事（等多久算失败）有多个
+     * 数字时，"为什么这次超时了"就没法回答了。
+     */
+    const TIMEOUTS = Object.freeze({
+      /** L1/L2 连接与 hello 各 1.5s（§4.3）。 */
+      PIPE_CONNECT_MS: 1500,
+      PIPE_HELLO_MS: 1500,
+      /** L3/L4 等就绪，到点 `host/start-timeout`（§4.3）；/health 轮询间隔 100ms。 */
+      HOST_START_MS: 60_000,
+      HOST_READY_POLL_MS: 100,
+      /** L5 发现文件缺失但 /health 活着时重读一次（§4.3）。 */
+      DISCOVERY_REREAD_MS: 1000,
+      /** S4 关闭流程上限，到点发 `host.stopped{reason:'shutdown-timeout'}`（§4.3）。 */
+      HOST_SHUTDOWN_MS: 60_000,
+      /** `host.window.show` 的 30s spawn 去抖（§4.4 A）。 */
+      WINDOW_SPAWN_DEBOUNCE_MS: 30_000,
+      /** `serial.read` 的 waitMs 上限（§4.4 C），也是 MCP `serial_read` 的上限。 */
+      SERIAL_READ_WAIT_MAX_MS: 30_000,
+      /** `ssh.wait` 的 timeoutMs 上限（§4.4 D）。 */
+      SSH_WAIT_MAX_MS: 60_000,
+      /** `ssh.exec` 的 maxChars 默认值（§4.4 D 的 stdout 语义段）。 */
+      SSH_EXEC_MAX_CHARS: 64 * 1024,
+    });
+
+    /** 动作层判参数走这唯一一个码，不另写判据（§4.4 通用说明）。 */
+    const VALIDATION_FAILED_CODE = 'session/validation-failed';
+
+    /** 越权专用的码：与绑定作用域冲突时用它，不是参数写错（§4.1 K3）。 */
+    const SCOPE_REQUIRED_CODE = 'session/scope-required';
+    // @client-src:end
+    // @client-src:lib/transport
+    // 流路径与 `host/protocol.js` 同源（它也转出这一份）：再接缝里抄一遍地址就是第二条路由。
+    // `protocol.js` 是再导出，不能当生成区内联，所以这里直接取声明模块。
+
+    /**
+     * 渲染层到主机的**唯一**接缝（冻结契约 a00db21 §2.1 的 C 层、§2.2 的模块表）。
+     *
+     * 模型层只认识三个能力，不再认识 URL、令牌、宿主：
+     *
+     *   rpc(action, params, { signal })      一问一答，信封 `{action, params, client}`（§4.1）
+     *   events({ since })                    `/events` 事件面，首帧恒为 sessions.reset（§4.5）
+     *   stream(sessionId, { transport })     每会话一条私有快通道（§4.8）
+     *
+     * 实现只接手「怎么连」：`transport().connect({url, token})` 给进来一份 `{rpc, events, stream}`
+     * 内核（现由 `shell/bridge.mjs` 提供），信封、首帧校验、`since` 游标、每会话一条连接都在
+     * 这里判。换掉实现（壳主进程转发 / 直连 HTTP）时这三条契约不会各自漂移一份。
+     *
+     * 这个模块要能被 `scripts/build-client.mjs` 内联进 `client.js`，所以不许碰 Node 与宿主：
+     * 不 import `fs`/`ws`，也不读 `window`。
+     */
+
+    /** 数据面按会话只开一条；SSH 终端画面走另一条路径，帧形状归主机，这里只负责选路。 */
+    const STREAM_TRANSPORT = Object.freeze({ serial: 'serial', ssh: 'ssh' });
+
+    /**
+     * 端口列表要调的那个动作（§4.4 F）。
+     *
+     * 按**名字**查而不是按位置取（`RETIRED[0]`）：位置会在常量表扩容或重排时静默指向另一个
+     * 动作——那种错不会红，只会让端口列表收到别人的回包。名字本身也不在接缝里抄一份字面量
+     * （G4 只允许动作名住在 `host/protocol.js`），所以这里在族表里按名字挑。
+     *
+     * 别名（`PROTOCOL_ACTIONS` 而不是 `ACTION_NAMES`）：`host/protocol.js` 没有单独内联，
+     * 内联后的生成区若与它同名，协作的内联顺序会静默压掉这份声明。
+     */
+    const PROTOCOL_ACTIONS = ACTION_NAMES;
+
+    /**
+     * 把契约里的动作名钉成表里的那一个：名字必须出现在某张族表里，否则说明契约里已经没有它了。
+     * 查不到就抛——让它炸在装配处，而不是变成一次静默的错误回包。
+     *
+     * @param {string} action
+     * @returns {string}
+     */
+    function frozenAction(action) {
+      const name = textValue(action);
+      const known = Object.values(PROTOCOL_ACTIONS).some(family => family.includes(name));
+      if (!known) {
+        throw new Error(`transport: ${name || '(empty)'} is not in the frozen action table (§4.4)`);
+      }
+      return name;
+    }
+
+    /** 端口列表要调的动作。按名字在族里挑，不写下标：族表重排、扩容都不会让调用改指向。 */
+    const PORT_LIST_ACTION = frozenAction(
+      (PROTOCOL_ACTIONS.RETIRED ?? []).find(name => name.startsWith('ports') && name.endsWith('.list')),
+    );
+
+    /** 失败信封只有一个形状（§4.1）：`{ok:false, error:{code, message}}`。 */
+    function transportFailure(code, message) {
+      return { ok: false, error: { code, message } };
+    }
+
+    /**
+     * 接缝自己的两个码只覆盖"宿主没接上/答非所问"这一层。领域失败一律原样透传主机的码
+     * （§4.1：400 领域失败，401 `host/unauthorized`，500 `host/internal`），接缝不改写。
+     */
+    const TRANSPORT_CODES = Object.freeze({
+      RPC_FAILED: 'transport/rpc-failed',
+      NOT_CONNECTED: 'transport/not-connected',
+    });
+
+    function errorMessageOf(error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+
+    /** 事件帧一律 JSON 一行一帧（§4.5 信封）；认不出来的帧不参与游标推进。 */
+    function parseFrame(event) {
+      const data = event !== null && typeof event === 'object' ? event.data : event;
+      if (typeof data !== 'string') {
+        return data !== null && typeof data === 'object' && typeof data.type === 'string' ? data : null;
+      }
+      try {
+        const frame = JSON.parse(data);
+        return frame !== null && typeof frame === 'object' && typeof frame.type === 'string' ? frame : null;
+      } catch {
+        return null;
+      }
+    }
+
+    /**
+     * 一份接缝实现的内核形状（`shell/bridge.mjs` 与测试都照它实现）：
+     *
+     *   rpc(action, params, { signal })             → Promise<{ok:true,value}|{ok:false,error}>
+     *   events({since, query})                      → {socket, close?, path?}
+     *   stream({sessionId, transport, query})       → {socket, close?, path?}
+     *
+     * 信封在这里组：实现只拿 `(action, params)` 去发，不负责拼 `{action, params, client}`
+     * ——否则「信封长什么样」会有两份，而它正是契约里最不该各写各的那一步。
+     *
+     * `socket` 按 DOM `WebSocket` 的接口驱动（`addEventListener` / `send` / `close`）——模型层
+     * 早就只认它，Buffer/Blob 的差异由实现抹平。
+     *
+     * 闭包里的每个绑定都取 `seam*` 前缀：生成区共用一个 factory 作用域，而 `architecture`
+     * 的「借名必须 import」守卫按**文件**认名字——叫 `failure`/`current`/`kernel` 会把无关
+     * 模块里同名的局部量记到这个文件头上。
+     */
+    function createTransportSeam(seamKernel) {
+      if (seamKernel === null || typeof seamKernel !== 'object' || typeof seamKernel.connect !== 'function') {
+        throw new TypeError('createTransportSeam needs a kernel with connect({url, token})');
+      }
+      let seamImpl = null;
+      /** `seq` 全局单调（§4.5 规则 1）：断线后从最后一条续接，而不是又回到 0。 */
+      let seamCursor = 0;
+      /** 每个 sessionId 至多一条连接（§4.8）；关掉立刻出表，重连重新开一条。 */
+      const seamCarriers = new Map();
+
+      const seamConnected = () => {
+        if (seamImpl === null) {
+          throw new Error(`${TRANSPORT_CODES.NOT_CONNECTED}: call transport().connect({url, token}) first`);
+        }
+        return seamImpl;
+      };
+
+      // §4.1：信封 `{action, params, client}` 在这里组一次；实现照 `(action, params, options)` 接。
+      // `client.kind` 只用于分类，根令牌在这里等于壳；令牌由实现加在请求头上——接缝不碰它，
+      // 也就不可能把它带进模型或日志。
+      const seamRpc = async (action, params = {}, options = {}) => {
+        const seamSignal = options !== null && typeof options === 'object' ? options.signal : undefined;
+        try {
+          const answer = await seamConnected().rpc(
+            String(action),
+            params !== null && typeof params === 'object' ? params : {},
+            seamSignal ? { signal: seamSignal } : {},
+          );
+          if (answer === null || typeof answer !== 'object' || typeof answer.ok !== 'boolean') {
+            return transportFailure(TRANSPORT_CODES.RPC_FAILED, 'the host answer is not an RPC envelope');
+          }
+          if (answer.ok === true) return { ok: true, value: answer.value };
+          const seamError = answer.error !== null && typeof answer.error === 'object' ? answer.error : {};
+          const mapped = {
+            code: textValue(seamError.code) || TRANSPORT_CODES.RPC_FAILED,
+            message: typeof seamError.message === 'string' ? seamError.message : '',
+          };
+          if (seamError.details !== null && typeof seamError.details === 'object') mapped.details = seamError.details;
+          return { ok: false, error: mapped };
+        } catch (seamError) {
+          // 取消是调用方的决定（断了就断了），不许被包成一次"失败回执"去写进会话状态。
+          if (seamSignal !== undefined && seamSignal.aborted) throw seamError;
+          return transportFailure(TRANSPORT_CODES.RPC_FAILED, errorMessageOf(seamError));
+        }
+      };
+
+      const seamEvents = (options = {}) => {
+        const seamQuery = options !== null && typeof options === 'object' ? options.query ?? {} : {};
+        const explicit = options !== null && typeof options === 'object' ? options.since : undefined;
+        const since = Number.isInteger(explicit) && explicit >= 0 ? explicit : seamCursor;
+        const seamConnection = seamConnected().events({ since, query: { ...seamQuery } });
+        return trackEvents(seamConnection);
+      };
+
+      /**
+       * 游标只能跟着主机真正发过的那一帧走：否则重连会把 `since` 送到主机没发过的位置，
+       * 回放段静默缺一截。首帧不是 `sessions.reset` 就说明对面不是事件面（§4.5 规则 2），
+       * 这条连接立刻关掉，不让壳拿着一条"看着连着、永远收不到 reset"的流继续跑。
+       */
+      const trackEvents = (seamConnection) => {
+        const seamSocket = seamConnection !== null && typeof seamConnection === 'object' ? seamConnection.socket : null;
+        let seamResolveReset;
+        const seamReset = new Promise((resolve) => { seamResolveReset = resolve; });
+        if (seamSocket === null || typeof seamSocket.addEventListener !== 'function') {
+          seamResolveReset(null);
+          return { ...seamConnection, reset: seamReset };
+        }
+        let seamFrames = 0;
+        seamSocket.addEventListener('message', (seamEvent) => {
+          const seamFrame = parseFrame(seamEvent);
+          if (seamFrame === null) return;
+          seamFrames += 1;
+          if (seamFrames === 1) {
+            if (seamFrame.type !== RESET_EVENT_NAME) {
+              seamResolveReset(null);
+              try { seamConnection.close?.(); } catch { /* already gone */ }
+              seamSocket.close?.();
+              return;
+            }
+            seamResolveReset(seamFrame);
+          }
+          if (seamFrame.v !== undefined && seamFrame.v !== EVENT_FRAME_VERSION) return;
+          const head = seamFrame.data !== null && typeof seamFrame.data === 'object' ? seamFrame.data.head : undefined;
+          if (seamFrame.type === RESET_EVENT_NAME && Number.isInteger(head) && head >= 0) {
+            // reset 带的是**当前运行期**的头（§4.5 规则 1：seq 每个运行期从 1 单调递增，重启就
+            // 从头来过）。所以这里直接赋值而不是取 max：取 max 会让主机重启（head 100 → 3）之后
+            // 客户端永远发 101，服务端每次都判"越过头部"只发 reset，重放能力就此丢失。
+            seamCursor = head;
+            return;
+          }
+          if (Number.isInteger(seamFrame.seq) && seamFrame.seq >= 0) {
+            seamCursor = Math.max(seamCursor, seamFrame.seq);
+          }
+        });
+        seamSocket.addEventListener('close', () => seamResolveReset(null));
+        return { ...seamConnection, reset: seamReset };
+      };
+
+      const seamStream = (sessionId, options = {}) => {
+        // §4.8：一条连接订阅一个 sessionId。没有 id 的"全量日志连接"会让背压失去按会话
+        // 隔离的能力，所以它在接缝处就被拒，连不到主机。
+        const seamId = textValue(sessionId);
+        if (seamId === '') {
+          throw new TypeError(
+            'transport: stream(sessionId) takes exactly one sessionId — an all-sessions stream is forbidden (§4.8)',
+          );
+        }
+        const seamOptions = options !== null && typeof options === 'object' ? options : {};
+        const seamKind = textValue(seamOptions.transport) === STREAM_TRANSPORT.ssh
+          ? STREAM_TRANSPORT.ssh
+          : STREAM_TRANSPORT.serial;
+        const seamExisting = seamCarriers.get(seamId);
+        if (seamExisting !== undefined && seamExisting.kind === seamKind) return seamExisting.connection;
+        const seamConnection = seamConnected().stream({
+          sessionId: seamId,
+          transport: seamKind,
+          query: { ...(seamOptions.query ?? {}) },
+        });
+        seamCarriers.set(seamId, { kind: seamKind, connection: seamConnection });
+        const seamSocket = seamConnection !== null && typeof seamConnection === 'object' ? seamConnection.socket : null;
+        if (seamSocket !== null && typeof seamSocket.addEventListener === 'function') {
+          // 一条连接倒下就出表：同会话再取会重新开一条，并由主机重新给 snapshot 基线（§4.8）。
+          const seamDrop = () => {
+            const held = seamCarriers.get(seamId);
+            if (held !== undefined && held.connection === seamConnection) seamCarriers.delete(seamId);
+          };
+          seamSocket.addEventListener('close', seamDrop);
+          seamSocket.addEventListener('error', seamDrop);
+        }
+        return seamConnection;
+      };
+
+      return Object.freeze({
+        /** 壳在启动序列第 3–4 步拿到 `{url, token}`，交给接缝；接缝之外没有第二处知道它们。 */
+        connect(discovery) {
+          seamImpl = seamKernel.connect(discovery);
+        },
+        rpc: seamRpc,
+        events: seamEvents,
+        stream: seamStream,
+        /** 下一次 `events()` 会用的 `since`（不传参时）；调用方只读，不推进。 */
+        since: () => seamCursor,
+        paths: Object.freeze({
+          events: ENDPOINTS.EVENTS,
+          rpc: ENDPOINTS.RPC,
+        }),
+      });
+    }
+
+    /**
+     * 模块级接缝：模型注入的 `transport()` 拿到的就是这一份。
+     *
+     * `hooks` 只在装配处（手写半或测试）给一次，之后所有调用共用同一份实现——第二份实现
+     * 就是第二条传输路径，guard 也拦不住它。没有实现时任何能力都以 `transport/not-connected`
+     * 失败信封作答，模型层不必再判一次"接缝装没装"。
+     */
+    const notConnected = {
+      connect: () => {
+        throw new Error(`${TRANSPORT_CODES.NOT_CONNECTED}: nothing can connect this renderer to a host`);
+      },
+      rpc: () => Promise.resolve(transportFailure(
+        TRANSPORT_CODES.NOT_CONNECTED,
+        'no host bridge is attached; the shell connects the seam before the first action',
+      )),
+      events: () => {
+        throw new Error(`${TRANSPORT_CODES.NOT_CONNECTED}: call transport().connect({url, token}) first`);
+      },
+      stream: () => {
+        throw new Error(`${TRANSPORT_CODES.NOT_CONNECTED}: call transport().connect({url, token}) first`);
+      },
+    };
+
+    let seamStore = null;
+
+    function transport(hooks) {
+      if (hooks !== undefined && hooks !== null) seamStore = createTransportSeam(hooks);
+      if (seamStore === null) seamStore = createTransportSeam(notConnected);
+      return seamStore;
+    }
+    // @client-src:end
+    // @client-src:lib/transport
+    // @client-src:end
     // @client-src:host/stream-paths
     /**
      * WebSocket 路径的唯一定义。Host 注册路由与 Client 拼流地址都从这里取，
@@ -2929,7 +3389,7 @@ window.__ModuleLoader__.load({
           if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
           const key = textValue(value.key);
           if (key === '') return null;
-          const transport = value.transport === 'ssh' ? 'ssh' : 'serial';
+          const transport = value.transport === 'ssh' ? value.transport : 'serial';
           const origin = value.origin === 'ai' ? 'ai' : (value.origin === 'human' ? 'human' : 'unknown');
           const entry = {
             key,
@@ -3088,7 +3548,7 @@ window.__ModuleLoader__.load({
       if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
       const key = textValue(value.key);
       if (key === '') return null;
-      const transport = value.transport === 'ssh' ? 'ssh' : 'serial';
+      const transport = value.transport === 'ssh' ? value.transport : 'serial';
       const entry = {
         key,
         transport,
@@ -3218,6 +3678,10 @@ window.__ModuleLoader__.load({
     /** Pure port-list state store; the panel owns one instance. */
     // @client-src:model/port-list-model
 
+    /**
+     * 列表自己不认识传输：调用方递进来的是接缝上的 `rpc`，动作名由装配处从冻结契约取
+     * （§4.4 F `ports.list`）——这里不再抄一份字符串，G4 只允许动作名住在 `host/protocol.js`。
+     */
     class PortListModel {
           #request = null;
           #controller = null;
@@ -5753,6 +6217,18 @@ window.__ModuleLoader__.load({
      */
     const FROZEN_FRAME_TYPES = new Set(['data', 'event', 'stats', 'dropped']);
 
+    /** 模型注入面的键：接缝的三能力（与 `lib/transport.js` 的导出同名，两端认同一个词）。 */
+    const SERIAL_LOG_TRANSPORT_KEYS = Object.freeze(['rpc', 'events', 'stream']);
+
+    /**
+     * 传输接缝只要三个能力。缺一个就说明有人又把某条通道单独塞进模型里——那正是 U23
+     * 要收掉的东西，所以在构造处就拒绝，而不是运行时才发现。
+     */
+    function hasTransportSeam(value) {
+      return value !== null && typeof value === 'object'
+        && SERIAL_LOG_TRANSPORT_KEYS.every(key => typeof value[key] === 'function');
+    }
+
     /** 会话记录面板只对外给一个状态；界面不再从 loading/error/archive 三个字段各推一遍。 */
     function archiveViewStatusOf(archive) {
       const hasLines = Array.isArray(archive?.lines) && archive.lines.length > 0;
@@ -5770,7 +6246,7 @@ window.__ModuleLoader__.load({
       #terminalResize = null;
       #terminalActive = null;
       #lastNotifiedActiveSsh = null;
-      #openWebSocket;
+      #transport;
       #listSessions = null;
       #getCurrentSession = null;
       #settingsStore;
@@ -5851,13 +6327,13 @@ window.__ModuleLoader__.load({
         }
         if (typeof options.openSession !== 'function'
           || typeof options.closeSession !== 'function'
-          || typeof options.openWebSocket !== 'function') {
-          throw new TypeError('SerialLogModel needs session and stream callbacks');
+          || !hasTransportSeam(options.transport)) {
+          throw new TypeError('SerialLogModel needs session callbacks and the transport seam');
         }
         this.#portModel = portModel;
         this.#openSession = options.openSession;
         this.#closeSession = options.closeSession;
-        this.#openWebSocket = options.openWebSocket;
+        this.#transport = options.transport;
         this.#writeSession = typeof options.writeSession === 'function' ? options.writeSession : null;
         this.#sshTerminalOpen = typeof options.sshTerminalOpen === 'function'
           ? options.sshTerminalOpen
@@ -6362,10 +6838,15 @@ window.__ModuleLoader__.load({
         return request;
       }
 
-      /** The same scope, as a stream query string. */
-      #scopeQuery() {
-        const query = this.#projectKey === null ? '' : `&projectKey=${encodeURIComponent(this.#projectKey)}`;
-        return this.#dshSessionId === null ? query : `${query}&dshSessionId=${encodeURIComponent(this.#dshSessionId)}`;
+      /**
+       * 流订阅的作用域，按查询串交给接缝（§4.8 私有快通道与列表同一套作用域）。地址本身
+       * 归 `lib/transport.js`：模型只说"这条会话、这个作用域"，不认识路径与令牌。
+       */
+      #scopeParams() {
+        const params = {};
+        if (this.#projectKey !== null) params.projectKey = this.#projectKey;
+        if (this.#dshSessionId !== null) params.dshSessionId = this.#dshSessionId;
+        return params;
       }
 
       #historyKeyOf(record) {
@@ -6626,7 +7107,7 @@ window.__ModuleLoader__.load({
         const maxLines = Number.isInteger(this.#settings.maxLines)
           ? this.#settings.maxLines
           : SETTINGS_DEFAULTS.maxLines;
-        const transport = info.transport === 'ssh' ? 'ssh' : 'serial';
+        const transport = info.transport === 'ssh' ? info.transport : 'serial';
         const state = info.state ?? 'connected';
         const viewport = new SerialLogViewport();
         const record = {
@@ -6821,8 +7302,11 @@ window.__ModuleLoader__.load({
       #attachSocket(record, previous) {
         let socket;
         try {
-          socket = this.#openWebSocket(SERIAL_LOG_STREAM_PATH + '?sessionId=' + encodeURIComponent(record.id)
-            + this.#scopeQuery());
+          // 每会话一条，地址由接缝给（§4.8）：模型只递 id 与作用域，不拼 URL。
+          socket = this.#transport.stream(record.id, {
+            transport: 'serial',
+            query: this.#scopeParams(),
+          }).socket;
         } catch (error) {
           record.error = normalizeError({
             code: 'serialLog/stream-open-failed',
@@ -10054,10 +10538,10 @@ window.__ModuleLoader__.load({
         if (this.#disposed || typeof sessionId !== 'string' || sessionId === '') return null;
         // `screen=1` requests the serialized screen snapshot before live bytes
         // and lets the Host skip the legacy raw replay for this subscriber.
-        return this.#openWebSocket(
-          `${SSH_TERMINAL_STREAM_PATH}?sessionId=${encodeURIComponent(sessionId)}&screen=1`
-            + this.#scopeQuery(),
-        );
+        return this.#transport.stream(sessionId, {
+          transport: 'ssh',
+          query: { screen: '1', ...this.#scopeParams() },
+        }).socket;
       };
 
       sendTerminalInput = (sessionId, data) => {
@@ -18575,37 +19059,42 @@ window.__ModuleLoader__.load({
         const settingsStore = new SerialLogSettingsStore();
         const historyStore = new SerialLogHistoryStore();
         const deviceStore = new SerialLogDeviceStore();
+        // U23: the renderer has exactly one road to the host (§4.8). The host (shell / preload)
+        // binds the bridge on connection.transport; the models only know rpc/events/stream.
+        const transportSeam = ctx.connection.transport ?? transport();
+        // The port list action comes from the frozen contract through the seam (G4): its name
+        // lives only in host/protocol.js, which is not inlined into this bundle.
         const portModel = new PortListModel(
-          signal => ctx.connection.rpc.call('/api', 'serialLog/ports/list', {}, signal),
+          signal => transportSeam.rpc(PORT_LIST_ACTION, {}, { signal }),
         );
         const logModel = new SerialLogModel({
           portModel,
           settingsStore,
           historyStore,
           deviceStore,
-          listSessions: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/session/list', request, signal),
-          getCurrentSession: signal => ctx.connection.rpc.call('/api', 'serialLog/session/current', {}, signal),
-          openSession: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/session/open', request, signal),
-          sshTerminalOpen: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/terminal/open', request, signal),
-          sshProfilesList: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/profiles/list', request, signal),
-  guardGet: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/guard/get', request, signal),
-  guardSet: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/guard/set', request, signal),
-          sshProfileUpdate: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/profiles/update', request, signal),
-          sshProfileRepair: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/profiles/repair', request, signal),
-          sshProfileRotate: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/profiles/rotate', request, signal),
-          sshProfileDelete: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/profiles/delete', request, signal),
-          terminalInput: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/terminal/input', request, signal),
-          terminalResize: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/terminal/resize', request, signal),
-          terminalActive: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/terminal/active', request, signal),
-          terminalArchive: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/terminal/archive', request, signal),
-          terminalArchiveNow: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/ssh/terminal/archive-now', request, signal),
-          listLogSessions: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/logs/sessions', request, signal),
-          pruneLogs: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/logs/prune', request, signal),
-          readLogPage: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/logs/read', request, signal),
-          logSettings: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/logs/settings', request, signal),
-          closeSession: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/session/close', request, signal),
-          writeSession: (request, signal) => ctx.connection.rpc.call('/api', 'serialLog/session/write', request, signal),
-          openWebSocket: path => ctx.connection.openWebSocket(path),
+          transport: transportSeam,
+          listSessions: (request, signal) => transportSeam.rpc('serialLog/session/list', request, { signal }),
+          getCurrentSession: signal => transportSeam.rpc('serialLog/session/current', {}, { signal }),
+          openSession: (request, signal) => transportSeam.rpc('serialLog/session/open', request, { signal }),
+          sshTerminalOpen: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/open', request, { signal }),
+          sshProfilesList: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/list', request, { signal }),
+          guardGet: (request, signal) => transportSeam.rpc('serialLog/ssh/guard/get', request, { signal }),
+          guardSet: (request, signal) => transportSeam.rpc('serialLog/ssh/guard/set', request, { signal }),
+          sshProfileUpdate: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/update', request, { signal }),
+          sshProfileRepair: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/repair', request, { signal }),
+          sshProfileRotate: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/rotate', request, { signal }),
+          sshProfileDelete: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/delete', request, { signal }),
+          terminalInput: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/input', request, { signal }),
+          terminalResize: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/resize', request, { signal }),
+          terminalActive: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/active', request, { signal }),
+          terminalArchive: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/archive', request, { signal }),
+          terminalArchiveNow: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/archive-now', request, { signal }),
+          listLogSessions: (request, signal) => transportSeam.rpc('serialLog/logs/sessions', request, { signal }),
+          pruneLogs: (request, signal) => transportSeam.rpc('serialLog/logs/prune', request, { signal }),
+          readLogPage: (request, signal) => transportSeam.rpc('serialLog/logs/read', request, { signal }),
+          logSettings: (request, signal) => transportSeam.rpc('serialLog/logs/settings', request, { signal }),
+          closeSession: (request, signal) => transportSeam.rpc('serialLog/session/close', request, { signal }),
+          writeSession: (request, signal) => transportSeam.rpc('serialLog/session/write', request, { signal }),
         });
         ctx.effect(() => () => {
           logModel.dispose();

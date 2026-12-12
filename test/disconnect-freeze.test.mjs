@@ -493,15 +493,16 @@ test('重开流失败：保留旧流并如实说「刷新未恢复」，不谎�
   const booted = track(t, await prepare(boot({ router: closeTimeoutRouter() })));
   emit(booted, snapshotFrame());
   const oldSocket = socketOf(booted, 's1');
-  const openWebSocket = booted.ctx.connection.openWebSocket;
-  booted.ctx.connection.openWebSocket = () => { throw new Error('handshake refused'); };
+  // 接缝（U23）：模型不再自己开 WebSocket，让流打不开就是把数据面断在接缝上。
+  const openStream = booted.ctx.connection.openStream;
+  booted.ctx.connection.openStream = () => { throw new Error('handshake refused'); };
   let closing;
   try {
     closing = booted.logModel.closeSession('s1');
     emit(booted, dataFrame(['w-1', 'w-2'], { streamSeq: 2, streamLines: 2 }));
     await closing;
   } finally {
-    booted.ctx.connection.openWebSocket = openWebSocket;
+    booted.ctx.connection.openStream = openStream;
   }
 
   const session = sessionById(booted.logModel.getSnapshot(), 's1');

@@ -13,11 +13,11 @@ import {
   singleton,
 } from './client-harness.mjs';
 
-test('PortListModel refreshes ports through the shared /api RPC and normalizes the snapshot', async () => {
+test('PortListModel refreshes ports through the seam action ports.list and normalizes the snapshot', async () => {
   const router = makeRouter();
   const booted = boot({ router });
   await booted.model.refresh();
-  const call = booted.calls.find(item => item.endpoint === 'serialLog/ports/list');
+  const call = booted.calls.find(item => item.endpoint === 'ports.list');
   assert.equal(call.channel, '/api');
   assert.equal(JSON.stringify(call.payload), '{}');
   assert.equal(typeof call.signal.aborted, 'boolean');
@@ -33,7 +33,7 @@ test('PortListModel refreshes ports through the shared /api RPC and normalizes t
 test('PortListModel coalesces refreshes, selects known stable ids and ignores unknown ones', async () => {
   let resolves = 0;
   const router = makeRouter({
-    'serialLog/ports/list': () => {
+    'ports.list': () => {
       resolves += 1;
       return { ok: true, value: { ports: DEFAULT_PORTS } };
     },
@@ -50,7 +50,7 @@ test('PortListModel coalesces refreshes, selects known stable ids and ignores un
 test('PortListModel exposes transport failures and can retry', async () => {
   let attempts = 0;
   const router = makeRouter({
-    'serialLog/ports/list': () => {
+    'ports.list': () => {
       attempts += 1;
       if (attempts === 1) throw new Error('device enumeration failed');
       return { ok: true, value: { ports: DEFAULT_PORTS } };
@@ -86,7 +86,7 @@ test('PortListModel loads on first subscribe and stops notifying after unsubscri
 
 test('the panel starts without session cards or explanatory empty copy', async () => {
   const router = makeRouter({
-    'serialLog/ports/list': { ok: true, value: { ports: [] } },
+    'ports.list': { ok: true, value: { ports: [] } },
   });
   const booted = await prepare(boot({ router }));
   const { tree } = renderPanel(booted, 'en');
@@ -121,7 +121,7 @@ test('discovered ports stay out of the session list until the user creates a ses
 
 test('a port without a friendly name remains selectable in the new-session card', async () => {
   const router = makeRouter({
-    'serialLog/ports/list': { ok: true, value: { ports: [{ path: 'COM9', stableId: 'COM9', kind: 'bridge' }] } },
+    'ports.list': { ok: true, value: { ports: [{ path: 'COM9', stableId: 'COM9', kind: 'bridge' }] } },
   });
   const booted = await prepare(boot({ router }));
   let { tree } = renderPanel(booted, 'zh');
@@ -136,7 +136,7 @@ test('a port without a friendly name remains selectable in the new-session card'
 test('port discovery loading keeps the rail blank', async () => {
   let release;
   const pending = new Promise((resolve) => { release = resolve; });
-  const router = makeRouter({ 'serialLog/ports/list': () => pending });
+  const router = makeRouter({ 'ports.list': () => pending });
   const booted = boot({ router });
   void booted.model.refresh();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -151,7 +151,7 @@ test('port discovery loading keeps the rail blank', async () => {
 test('port discovery failure stays out of the UI and recovers through the model', async () => {
   let attempts = 0;
   const router = makeRouter({
-    'serialLog/ports/list': () => {
+    'ports.list': () => {
       attempts += 1;
       return attempts === 1
         ? { ok: false, error: { code: 'port/list-failed', message: 'catalog unavailable' } }

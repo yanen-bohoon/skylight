@@ -14,6 +14,17 @@ function createStorage() {
   };
 }
 
+/**
+ * 传输接缝（U23）：模型只认 `rpc / events / stream` 三个能力，测试也照这三条供给。
+ * 不需要真连主机时 `stream()` 交回一条不动任何事件的假连接。
+ */
+function createSeam(socket = { addEventListener() {}, close() {} }) {
+  return {
+    rpc: async () => ({ ok: false, error: { code: 'transport/not-connected', message: 'test seam' } }),
+    events: () => ({ socket, close() {} }),
+    stream: () => ({ socket, close() {} }),
+  };
+}
 function createModel(overrides = {}) {
   const portModel = {
     getSnapshot: () => ({
@@ -30,7 +41,7 @@ function createModel(overrides = {}) {
     portModel,
     openSession: async () => ({ ok: true }),
     closeSession: async () => ({ ok: true }),
-    openWebSocket: () => ({ close() {} }),
+    transport: createSeam(),
     settingsStore: new SerialLogSettingsStore(createStorage()),
     historyStore: new SerialLogHistoryStore(createStorage()),
     now: () => 1000,
@@ -38,13 +49,23 @@ function createModel(overrides = {}) {
   });
 }
 
-test('SerialLogModel: requires a port model and session callbacks', () => {
+test('SerialLogModel: requires a port model, session callbacks and the transport seam', () => {
   assert.throws(() => new SerialLogModel(), /port model/);
   assert.throws(
     () => new SerialLogModel({
       portModel: { getSnapshot() {}, subscribe() {} },
     }),
-    /session and stream callbacks/,
+    /transport seam/,
+  );
+  // 只有一条流的手柄不算接缝：`rpc/events/stream` 缺任何一条都在构造处被拒（U23）。
+  assert.throws(
+    () => new SerialLogModel({
+      portModel: { getSnapshot() {}, subscribe() {} },
+      openSession: async () => ({ ok: true }),
+      closeSession: async () => ({ ok: true }),
+      transport: { rpc: async () => ({ ok: true }), stream: () => ({ socket: {} }) },
+    }),
+    /transport seam/,
   );
 });
 
@@ -356,8 +377,8 @@ test('SerialLogModel: a deleted device does not come back on the next load', asy
 
 // ──── Receive-line throttle ───────────────────────────────────────────────────────
 
-// A stand-in for the per-session stream socket: the model opens streams through
-// `openWebSocket`, and these cases drive frames through it.
+// A stand-in for the per-session stream socket: the model opens streams through the
+// transport seam (U23), and these cases drive frames through the socket it hands back.
 function createStreamSocket() {
   const listeners = new Map();
   return {
@@ -396,7 +417,7 @@ function attachConnectedSession(model, socket) {
 
 test('SerialLogModel: a burst repaints once when the 100 ms window ends, and not before', async () => {
   const socket = createStreamSocket();
-  const model = createModel({ projectKey: 'uncategorized', openWebSocket: () => socket });
+  const model = createModel({ projectKey: 'uncategorized', transport: createSeam(socket) });
   attachConnectedSession(model, socket);
 
   let notifies = 0;
@@ -444,7 +465,7 @@ test('SerialLogModel: dispose clears the pending repaint timer instead of lettin
 
   try {
     const socket = createStreamSocket();
-    const model = createModel({ projectKey: 'uncategorized', openWebSocket: () => socket });
+    const model = createModel({ projectKey: 'uncategorized', transport: createSeam(socket) });
     attachConnectedSession(model, socket);
 
     let notifies = 0;
