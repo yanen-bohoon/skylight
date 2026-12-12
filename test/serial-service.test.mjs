@@ -1029,12 +1029,12 @@ test('renameSession: writes through registry.setName and leaves agent/project un
 
   for (const id of ids) {
     assert.equal(service.renameSession(id, ' 车间一号 ', { scope: GLOBAL }), true, '改名返回是否真的变了');
-    assert.equal(registry.nameOf(id), ' 车间一号 ', '名字落在 registry.setName，不带 trim 之外的加工');
-    assert.equal(service.renameSession(id, ' 车间一号 ', { scope: GLOBAL }), false, '同名重复调用是幂等空操作');
+    assert.equal(registry.nameOf(id), '车间一号', '名字落在 registry.setName，存储值是 trim 后的值（§3.5）');
+    assert.equal(service.renameSession(id, '车间一号', { scope: GLOBAL }), false, '同名重复调用是幂等空操作');
   }
 
   for (const entry of service.listSessions({ scope: GLOBAL })) {
-    assert.equal(entry.name, ' 车间一号 ');
+    assert.equal(entry.name, '车间一号');
     // 改名只改名字：人工与 agent 打开的会话都允许改，但 project/agent 一个都不动。
     assert.deepEqual({ project: entry.project, agent: entry.agent }, before[entry.id]);
     assert.equal(entry.openedBy, 'agent', 'openedBy 由通道决定，改名改不动它');
@@ -1081,4 +1081,58 @@ test('renameSession requires a scope: a missing one is refused, never widened', 
   assert.equal(service.renameSession('serial-log-999', 'x', { scope: { level: 'project', projectKey: 'project-b' } }), false);
   assert.equal(service.renameSession(id, '', { scope: GLOBAL }), false, '空名字不是改名，投影仍要非空');
   assert.equal(registry.nameOf(id), '新名字');
+});
+
+/**
+ * §3.5 存储值是「`trim` 后 1–40」：先 trim，再判空、再截断。
+ *
+ * 顺序反过来（先按 40 截再接 trim）会同时错两处：首尾空白一旦占满 40 个位置，
+ * 真正的名字被挤掉；而空白本身又留在名字里，与「先 trim」的存储值不符。
+ */
+test('open: name is trimmed before the 1–40 check', async () => {
+  const cases = [
+    // 首尾空白 + 超长：trim 后 45 个字符，必须截到 40 个真实字符，且两头不带空白。
+    ['  ' + 'X'.repeat(45) + '  ', 'X'.repeat(40)],
+    // 前导空白占掉 4 个位置：先截断就会只剩 36 个字符，先 trim 才能完整留下 36 个。
+    ['    ' + 'Y'.repeat(36), 'Y'.repeat(36)],
+    // 首尾空白 + 未超长：空白不进存储值。
+    ['  hello  ', 'hello'],
+    // 控制字符先去掉，再 trim、再截断。
+    ['\u0007  z\u0001z  ', 'zz'],
+  ];
+
+  for (const [input, expected] of cases) {
+    const registry = new SessionRegistry();
+    const service = new SerialLogService({
+      createSession: (options) => new FakeSession(options, []),
+      registry,
+    });
+    const session = await service.open({ path: 'COM3', baudRate: 115200, name: input });
+    const stored = registry.nameOf(session.getInfo().id);
+    assert.equal(stored, expected, `串口打开：${JSON.stringify(input)}`);
+    assert.equal(stored, stored.trim(), '存储值不带首尾空白');
+    assert.equal(stored.length <= 40, true, '存储值不超过 40');
+    assert.equal(service.listSessions({ scope: GLOBAL })[0].name, expected);
+    await service.dispose();
+  }
+
+  // SSH 打开与人工改名走同一个 cleanName：三处不一致就会有两个「先 trim 后截断」。
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({
+    createSession: (options) => new FakeSession(options, []),
+    createSshTerminalSession: (options) => new FakeSshTerminalSession(options, []),
+    registry,
+  });
+  const padded = '  ' + 'X'.repeat(45) + '  ';
+  const ssh = await service.openSshTerminal({ host: 'h', user: 'u', name: padded, scope: GLOBAL });
+  assert.equal(registry.nameOf(ssh.getInfo().id), 'X'.repeat(40), 'SSH 打开同样先 trim 再截断');
+
+  const serial = await service.open({ path: 'COM4', baudRate: 115200 });
+  assert.equal(service.renameSession(serial.getInfo().id, padded, { scope: GLOBAL }), true);
+  assert.equal(registry.nameOf(serial.getInfo().id), 'X'.repeat(40), '改名同样先 trim 再截断');
+
+  // 纯空白仍只表示「没给」，走兜底名而不是存一个空串。
+  const blank = await service.openSshTerminal({ host: 'h', user: 'u', name: '    ', scope: GLOBAL });
+  assert.equal(registry.nameOf(blank.getInfo().id), 'u@h:22 #1');
+  await service.dispose();
 });

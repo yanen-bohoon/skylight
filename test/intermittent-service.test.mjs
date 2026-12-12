@@ -307,7 +307,11 @@ test('intermittent service: noteDeviceLost keeps a flashing session in waiting-d
 
   await service.noteDeviceLost('烧录期间设备离线', { scope: GLOBAL });
   assert.equal(session.getState(), 'waiting-device');
-  assert.equal(service.listSessions({ scope: GLOBAL })[0].state, 'open', '等设备仍是活着的会话');
+  // 断言公开状态就必须同时断言 presence：§3.4 里「等设备」是 open + offline，
+  // 只看 state 的话，把它错映射成 open + online 也照样绿。
+  const listed = service.listSessions({ scope: GLOBAL })[0];
+  assert.equal(listed.state, 'open', '等设备仍是活着的会话');
+  assert.equal(listed.presence, 'offline', '设备离线才是这一段真正的位移');
   assert.ok(session.getSnapshot().lines.some((line) => line.text === 'flash log stays'));
 
   await service.close(session.getInfo().id, { scope: GLOBAL });

@@ -29,14 +29,18 @@ const MAX_SESSION_NAME_LENGTH = 40;
 const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F]/g;
 
 /**
- * 落到注册表的存储名：去控制字符后取 1–40 字符；空串只表示「没给」。
+ * 落到注册表的存储名：去控制字符 → **trim** → 判空 → 截到 40 字符。
+ *
+ * 顺序不能换（§3.5「`trim` 后 1–40」）：先截断再 trim 时，首尾空白会先占掉
+ * 40 个位置里的若干格，真正的名字被挤掉，而空白本身又留在存储值里。
  *
  * @returns {string | null} null 表示调用方没给名字，主机会补兜底名
  */
 function cleanName(value) {
   if (typeof value !== 'string') return null;
-  const cleaned = value.replace(CONTROL_CHARS, '').slice(0, MAX_SESSION_NAME_LENGTH);
-  return cleaned.trim() === '' ? null : cleaned;
+  const trimmed = value.replace(CONTROL_CHARS, '').trim();
+  if (trimmed === '') return null;
+  return trimmed.slice(0, MAX_SESSION_NAME_LENGTH);
 }
 
 /** `openedBy` 只做一次出口翻译：落盘仍是 `meta.origin` 的 ai/human（§3.8）。 */
