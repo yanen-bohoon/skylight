@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { join } from 'node:path';
@@ -139,18 +140,27 @@ function probeFailure(error) {
  * 只认这里。测试一律传 `directory`，绝不往真实用户目录里写。
  */
 export function resolveHostDirectory({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  return path.join(hostStorageBase({ env, platform, home }), HOST_DIRECTORY_NAME);
+}
+
+/** 安装目录名（§3.7）。 */
+const HOST_DIRECTORY_NAME = 'io-workbench';
+
+/**
+ * 目录的上一级（`%LOCALAPPDATA%` / `$XDG_STATE_HOME`）。SSH 数据与日志目录也挂在它下面，
+ * 所以口径只有这一份：几处各算一遍 `LOCALAPPDATA` 的兜底，迟早会有一处算错。
+ */
+export function hostStorageBase({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
   const configured = typeof env.IO_WORKBENCH_HOME === 'string' ? env.IO_WORKBENCH_HOME.trim() : '';
   if (configured !== '') return configured;
   if (platform === 'win32') {
-    const base = typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
+    return typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
       ? env.LOCALAPPDATA.trim()
       : path.join(home, 'AppData', 'Local');
-    return path.join(base, 'io-workbench');
   }
-  const base = typeof env.XDG_STATE_HOME === 'string' && env.XDG_STATE_HOME.trim() !== ''
+  return typeof env.XDG_STATE_HOME === 'string' && env.XDG_STATE_HOME.trim() !== ''
     ? env.XDG_STATE_HOME.trim()
     : path.join(home, '.local', 'state');
-  return path.join(base, 'io-workbench');
 }
 
 /**
@@ -184,4 +194,58 @@ export function resolveLockPaths({ directory, platform, home, instance } = {}) {
     pipe: pipePathFor({ platform, home, instance }),
     lockFile: join(dir, 'host.lock.json'),
   };
+}
+
+// ---------------------------------------------------------------- 发现文件（U7）
+
+/**
+ * root token 的字节数与最终长度（§4.1 / §6 写死）：32 字节随机 → base64url 43 字符。
+ *
+ * 数字只在这里出现一次：`host/client-registry.js` 直接 import 它，不另写一个 43。
+ */
+export const ROOT_TOKEN_BYTES = 32;
+export const ROOT_TOKEN_LENGTH = 43;
+const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * 每次主机运行生成一把新的 root token。只写在发现文件里，只有壳/启动器读得到（§6）。
+ *
+ * 契约把这件事归 `app/announce.mjs`（它是 root token 的产地）；`host/client-registry.js`
+ * 收下一把既有的令牌去比较，不负责造它——否则"令牌从哪来"就有了两个答案。
+ */
+export function generateRootToken() {
+  return randomBytes(ROOT_TOKEN_BYTES).toString('base64url');
+}
+
+/** 形状校验：不是 43 字符 base64url 的 root token 是装配错误，早抛好过悄悄写进发现文件。 */
+export function assertRootToken(value, name = 'root token') {
+  if (typeof value !== 'string' || !BASE64URL_43.test(value)) {
+    throw new TypeError(`${name} must be ${ROOT_TOKEN_LENGTH} base64url characters`);
+  }
+  return value;
+}
+
+/**
+ * 读一份发现文件（§3.7）。读不懂、缺键、令牌形状不对一律返回 `null`：
+ * 对调用方只有两种含义——"这里没有可用通告"和"有一份通告"，不存在半份。
+ *
+ * @param {string} file
+ * @param {{ fs?: { readFile: Function }, assertToken?: (value: string) => string }} [options]
+ * @returns {Promise<{ v: number, pid: number, url: string, token: string, startedAt?: number, protocol?: number, lock?: string } | null>}
+ */
+export async function readDiscoveryFile(file, { fs = { readFile }, assertToken = assertRootToken } = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(await fs.readFile(file, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (!Number.isInteger(parsed.pid) || typeof parsed.url !== 'string' || parsed.url === '') return null;
+  try {
+    assertToken(parsed.token);
+  } catch {
+    return null;
+  }
+  return parsed;
 }
