@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { SerialLogService } from '../host/serial-service.js';
-import { SerialPortTransport, ChildProcessSerialTransport } from '../host/serial-transport.js';
+import { SerialPortTransport } from '../host/serial-transport.js';
 import { createSerialLogRpcHandler } from '../host/rpc.js';
 import {
   boot,
@@ -36,25 +36,6 @@ function hangingPort() {
     destroy() {},
   });
   return port;
-}
-
-class FakeChild extends EventEmitter {
-  constructor() {
-    super();
-    this.sent = [];
-  }
-
-  send(message) {
-    this.sent.push(message);
-    if (message.type === 'open') queueMicrotask(() => this.emit('message', { type: 'open' }));
-    // 会话开完会设 DTR/RTS，这不是本卡的行为；照常回执，别让它超时。
-    if (message.type === 'setSignals') {
-      queueMicrotask(() => this.emit('message', { type: 'signal-result', id: message.id }));
-    }
-    // close 之后什么都不回：worker 不退出，父进程拿不到句柄。
-  }
-
-  kill() {}
 }
 
 function createHost(transportFactory) {
@@ -154,52 +135,3 @@ test('E2E 驱动握句柄 en：标题/正文是英文，重试可用，整块面
   assert.ok(retryButtonOf(en.notice), '真实路径必须有重试按钮');
 });
 
-// ---------------------------------------------------------------- 读端子进程没退出
-
-async function bootWorkerClose() {
-  return bootWithHost(options => new ChildProcessSerialTransport({
-    ...options,
-    forkImpl: () => new FakeChild(),
-    workerPath: 'worker.mjs',
-    closeTimeoutMs: 20,
-    forceKillTimeoutMs: 20,
-    forceKill: () => {},
-  }));
-}
-
-test('E2E 子进程不退出 zh：自己的 code / 标题 / 正文，且点得动重试', async (t) => {
-  const { booted, service, frames, sessionId } = await bootWorkerClose();
-  t.after(() => { void service.dispose(); booted.logModel.dispose(); });
-
-  const result = await booted.logModel.closeSession(sessionId);
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'session/worker-close-timeout');
-  assert.ok(frames.some(frame => frame.type === 'state' && frame.code === 'session/worker-close-timeout'),
-    '读端进程没退出的帧同样要说得出原因');
-
-  const zh = closeFailedNotice(booted, 'zh');
-  t.diagnostic('zh 子进程不退出渲染：' + zh.text);
-  assert.equal(zh.notice.props['data-dsl-close-failure-code'], 'session/worker-close-timeout');
-  assert.match(zh.text, /子进程仍占用串口/);
-  assert.match(zh.text, /负责读写串口的子进程没有退出/);
-  assert.doesNotMatch(zh.text, /驱动仍握有串口句柄/, '两种原因不许共用一句');
-
-  const before = closeCallsOf(booted).length;
-  retryButtonOf(zh.notice).props.onClick();
-  await new Promise(resolve => setTimeout(resolve, 60));
-  assert.equal(closeCallsOf(booted).length, before + 1);
-});
-
-test('E2E 子进程不退出 en：英文文案，整块面板没有中文', async (t) => {
-  const { booted, service, frames, sessionId } = await bootWorkerClose();
-  t.after(() => { void service.dispose(); booted.logModel.dispose(); });
-
-  await booted.logModel.closeSession(sessionId);
-  const en = closeFailedNotice(booted, 'en');
-  t.diagnostic('en 子进程不退出渲染：' + en.text);
-  assert.ok(frames.some(frame => frame.type === 'state' && frame.code === 'session/worker-close-timeout'),
-    'Host 的 state 帧必须带 code');
-  assert.match(en.text, /serial worker|child process/i);
-  assert.doesNotMatch(en.text, CJK);
-  assert.ok(retryButtonOf(en.notice));
-});

@@ -2,10 +2,9 @@
  * Windows kernel32 access for the serial handle.
  *
  * serialport's own close path can hang on ESP32 native USB while reads are
- * pending or the driver still holds received bytes, and a process exit alone
- * has been observed to leave the handle alive. These helpers are the escape
- * hatches: they reach the same primitives the binding uses (CancelIoEx,
- * CloseHandle, PurgeComm) from JavaScript.
+ * pending or the driver still holds received bytes. This helper is the escape
+ * hatch: it reaches the same primitive the binding uses (PurgeComm, plus
+ * CancelIoEx when the pending read has to be given up) from JavaScript.
  *
  * The koffi module is loaded lazily so non-Windows/test environments do not
  * need the native addon to load.
@@ -31,36 +30,6 @@ function nativeHandleOf({ port, fd }) {
   if (typeof fd === 'number' && fd > 0) return fd;
   const value = port?.port?.fd;
   return typeof value === 'number' && value > 0 ? value : null;
-}
-
-/**
- * Close the native Windows serial handle directly from the worker process.
- * CancelIoEx plus CloseHandle releases it before the worker exits.
- */
-export async function closeNativeSerialHandle({ port, koffiModule, platform = process.platform } = {}) {
-  if (platform !== 'win32') return false;
-  const fd = port?.port?.fd;
-  if (fd === undefined || fd === null || fd === 0) return false;
-
-  try {
-    const kernel32 = await loadKernel32(koffiModule);
-    if (kernel32 === null) return false;
-    const cancelIoEx = kernel32.func('__stdcall', 'CancelIoEx', 'bool', ['void *', 'void *']);
-    const closeHandle = kernel32.func('__stdcall', 'CloseHandle', 'bool', ['void *']);
-
-    try {
-      cancelIoEx(fd, null);
-    } catch {
-      // CancelIoEx can fail when no I/O is pending; CloseHandle is the
-      // operation that actually releases the handle.
-    }
-    const closed = closeHandle(fd);
-    if (closed === false) return false;
-    port.port.fd = null;
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**

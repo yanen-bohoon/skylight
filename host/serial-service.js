@@ -1,6 +1,6 @@
 import { SerialSession, SerialSessionError } from './serial-session.js';
 import { GLOBAL_SCOPE, requireScope, resolveProjectKey, resolveScope } from './project-scope.js';
-import { ChildProcessSerialTransport } from './serial-transport.js';
+import { SerialPortTransport } from './serial-transport.js';
 import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
@@ -92,7 +92,7 @@ export class SerialLogService {
     this.catalog = catalog ?? null;
     this.createSession = createSession ?? sessionFactory ?? ((options) => new SerialSession({
       ...options,
-      transportFactory: transportFactory ?? ((transportOptions) => new ChildProcessSerialTransport(transportOptions)),
+      transportFactory: transportFactory ?? ((transportOptions) => new SerialPortTransport(transportOptions)),
     }));
     this.createSshTerminalSession = createSshTerminalSession
       ?? sshTerminalSessionFactory
