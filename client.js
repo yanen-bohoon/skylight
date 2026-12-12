@@ -1422,14 +1422,37 @@ window.__ModuleLoader__.load({
     const STREAM_TRANSPORT = Object.freeze({ serial: 'serial', ssh: 'ssh' });
 
     /**
-     * 端口列表就是冻结动作 `ports.list`（§4.4 F）。名字只许住在 `host/protocol.js`（G4），
-     * 所以渲染层要调它时从这里取，不在任何别的地方再写一遍字符串。
+     * 端口列表要调的那个动作（§4.4 F）。
+     *
+     * 按**名字**查而不是按位置取（`RETIRED[0]`）：位置会在常量表扩容或重排时静默指向另一个
+     * 动作——那种错不会红，只会让端口列表收到别人的回包。名字本身也不在接缝里抄一份字面量
+     * （G4 只允许动作名住在 `host/protocol.js`），所以这里在族表里按名字挑。
      *
      * 别名（`PROTOCOL_ACTIONS` 而不是 `ACTION_NAMES`）：`host/protocol.js` 没有单独内联，
      * 内联后的生成区若与它同名，协作的内联顺序会静默压掉这份声明。
      */
     const PROTOCOL_ACTIONS = ACTION_NAMES;
-    const PORT_LIST_ACTION = PROTOCOL_ACTIONS.RETIRED[0];
+
+    /**
+     * 把契约里的动作名钉成表里的那一个：名字必须出现在某张族表里，否则说明契约里已经没有它了。
+     * 查不到就抛——让它炸在装配处，而不是变成一次静默的错误回包。
+     *
+     * @param {string} action
+     * @returns {string}
+     */
+    function frozenAction(action) {
+      const name = textValue(action);
+      const known = Object.values(PROTOCOL_ACTIONS).some(family => family.includes(name));
+      if (!known) {
+        throw new Error(`transport: ${name || '(empty)'} is not in the frozen action table (§4.4)`);
+      }
+      return name;
+    }
+
+    /** 端口列表要调的动作。按名字在族里挑，不写下标：族表重排、扩容都不会让调用改指向。 */
+    const PORT_LIST_ACTION = frozenAction(
+      (PROTOCOL_ACTIONS.RETIRED ?? []).find(name => name.startsWith('ports') && name.endsWith('.list')),
+    );
 
     /** 失败信封只有一个形状（§4.1）：`{ok:false, error:{code, message}}`。 */
     function transportFailure(code, message) {
@@ -1562,11 +1585,17 @@ window.__ModuleLoader__.load({
             seamResolveReset(seamFrame);
           }
           if (seamFrame.v !== undefined && seamFrame.v !== EVENT_FRAME_VERSION) return;
+          const head = seamFrame.data !== null && typeof seamFrame.data === 'object' ? seamFrame.data.head : undefined;
+          if (seamFrame.type === RESET_EVENT_NAME && Number.isInteger(head) && head >= 0) {
+            // reset 带的是**当前运行期**的头（§4.5 规则 1：seq 每个运行期从 1 单调递增，重启就
+            // 从头来过）。所以这里直接赋值而不是取 max：取 max 会让主机重启（head 100 → 3）之后
+            // 客户端永远发 101，服务端每次都判"越过头部"只发 reset，重放能力就此丢失。
+            seamCursor = head;
+            return;
+          }
           if (Number.isInteger(seamFrame.seq) && seamFrame.seq >= 0) {
             seamCursor = Math.max(seamCursor, seamFrame.seq);
           }
-          const head = seamFrame.data !== null && typeof seamFrame.data === 'object' ? seamFrame.data.head : undefined;
-          if (Number.isInteger(head) && head >= 0) seamCursor = Math.max(seamCursor, head);
         });
         seamSocket.addEventListener('close', () => seamResolveReset(null));
         return { ...seamConnection, reset: seamReset };

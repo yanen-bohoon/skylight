@@ -6,6 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import {
+  ACTION_LIST,
+  ACTION_NAMES,
   ENDPOINTS,
   EVENT_FRAME_KEYS,
   EVENT_FRAME_VERSION,
@@ -13,7 +15,7 @@ import {
   TOKEN_HEADER,
   TOKEN_QUERY,
 } from '../host/protocol.js';
-import { createTransportSeam } from '../client-src/lib/transport.js';
+import { createTransportSeam, frozenAction, PORT_LIST_ACTION } from '../client-src/lib/transport.js';
 import { createHostBridge } from '../shell/bridge.mjs';
 
 /**
@@ -33,6 +35,9 @@ const SEAM_SOURCES = Object.freeze({
  */
 async function startHost() {
   const seen = { rpc: [], events: [], stream: [], unauthorized: 0 };
+  // 主机的「当前头」：`seq` 每个运行期从 1 单调递增（§4.5 规则 1），进程重启就从头来过。
+  // 测试可以把它拨回去，模拟一次重启（head 100 → 3）。
+  const horizon = { head: 7 };
   const reply = (res, status, body) => {
     res.writeHead(status, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
@@ -81,16 +86,17 @@ async function startHost() {
     }
     if (url.pathname === ENDPOINTS.EVENTS) {
       seen.events.push(Object.fromEntries(url.searchParams));
+      // §4.5 规则 2：首帧恒为 sessions.reset，带全量会话与**当前** head。
       ws.send(JSON.stringify({
         v: EVENT_FRAME_VERSION,
-        seq: 7,
+        seq: horizon.head,
         at: 1,
         type: RESET_EVENT_NAME,
-        data: { sessions: [], projectKey: 'p', head: 7 },
+        data: { sessions: [], projectKey: 'p', head: horizon.head },
       }));
       ws.send(JSON.stringify({
         v: EVENT_FRAME_VERSION,
-        seq: 8,
+        seq: horizon.head + 1,
         at: 2,
         type: 'session.opened',
         data: { session: { id: 's1' } },
@@ -106,6 +112,7 @@ async function startHost() {
     baseUrl: `http://127.0.0.1:${port}`,
     token: 'root-token',
     seen,
+    horizon,
     openSockets: () => wss.clients.size,
     async stop() {
       for (const client of wss.clients) client.terminate();
@@ -218,6 +225,42 @@ test('events: first frame is sessions.reset and since is remembered from head', 
   }
 });
 
+test('events: since follows the reset head when the host restarts', async () => {
+  const host = await startHost();
+  try {
+    const seam = seamOf({ url: host.baseUrl, token: host.token });
+
+    // 第一次连接：主机跑到 head 100，seq 已经走到 101。
+    host.horizon.head = 100;
+    const first = seam.events();
+    await firstFrame(first);
+    assert.equal(seam.since(), 101, 'a live event advances the cursor by its seq');
+
+    // 主机重启：seq 从 1 重来，当前 head 只有 3（§4.5 规则 1、2）。`since` 若只会取 max，
+    // 就会永远停在 101，之后每一次订阅都被服务端当成"越过头部"而只发 reset——重放能力
+    // 就此丢失，而界面上看不出任何异常。
+    host.horizon.head = 3;
+    const second = seam.events();
+    await firstFrame(second);
+    assert.equal(seam.since(), 4, 'a reset replaces the cursor with its own head, not the larger one');
+
+    // 重连必须发 4（新进程 head+1），而不是 101。
+    const third = seam.events();
+    await firstFrame(third);
+    assert.equal(host.seen.events.at(-1).since, '4', 'reconnect resumes from the restarted host, never ahead of it');
+    assert.ok(
+      Number(host.seen.events.at(-1).since) < 101,
+      'sending the pre-restart cursor would make every subscription expire into reset-only',
+    );
+
+    first.close();
+    second.close();
+    third.close();
+  } finally {
+    await host.stop();
+  }
+});
+
 test('stream: one connection per sessionId, no all-sessions stream', async () => {
   const host = await startHost();
   try {
@@ -247,6 +290,32 @@ test('stream: one connection per sessionId, no all-sessions stream', async () =>
   } finally {
     await host.stop();
   }
+});
+
+test('port list: the seam asks for the frozen action by name, not by position', () => {
+  // §4.4 F 的 `ports.list` 是这张卡在动作面里唯一要用的名字。按位置取（`RETIRED[0]`）会在
+  // 常量表扩容或重排时静默指向另一个动作——那种错不会红，只会让端口列表变成别人的回包。
+  assert.equal(PORT_LIST_ACTION, 'ports.list', 'the port list must name ports.list exactly');
+  assert.ok(ACTION_LIST.includes(PORT_LIST_ACTION), 'and it must be one of the 39 frozen actions');
+
+  // 「按名字」的证据：代码里不许再出现"按族表下标取动作"的写法。只看代码——注释里提到
+  // `RETIRED[0]` 正是在说明为什么要避免它。
+  const source = SEAM_SOURCES['client-src/lib/transport.js']
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  assert.ok(
+    !/(RETIRED|HOST|SESSIONS|SERIAL|SSH|LOGS)\s*\[\s*[0-9]+\s*\]/.test(source),
+    'no action may be picked by its index in a family array (§4.4 order is not a contract)',
+  );
+
+  // 族表重排不该改变结果：把 RETIRED 倒过来，按名字挑到的仍是同一个动作。
+  assert.equal(
+    [...ACTION_NAMES.RETIRED].reverse().find(name => name.startsWith('ports') && name.endsWith('.list')),
+    'ports.list',
+    'the name survives a reordered family',
+  );
+  // 表里没有的名字当场炸，而不是变成一次静默的错误回包。
+  assert.throws(() => frozenAction('ports.list.of-nothing'), /not in the frozen action table/);
 });
 
 test('transport seam cites the frozen contract and shares its constants', () => {
