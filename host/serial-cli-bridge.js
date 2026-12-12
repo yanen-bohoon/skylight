@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { errorDetails, failure, operationErrorMessage, sessionInfo } from './operation-result.js';
+import { resolveScope } from './project-scope.js';
 import { writeFileAtomically } from './ssh-storage.js';
 
 /**
@@ -273,6 +274,17 @@ function readBody(request) {
 }
 
 /**
+ * The one sentence the CLI gets for a session it cannot reach.
+ *
+ * It says "may", never "exists in project X": the code stays `session/not-found`
+ * for both an unknown id and another project's id, so the message must not turn
+ * the difference into something a caller can probe. It does say where to go.
+ */
+function sessionNotFoundCopy(sessionId) {
+  return `no serial session ${String(sessionId)} in the current project; it may be closed, or owned by another project — use that project's window`;
+}
+
+/**
  * Local operation proxy for Agent-written background scripts.
  *
  * The plugin owns every serial session; scripts talk to this localhost bridge
@@ -359,6 +371,11 @@ export function createSerialCliBridge({
       if (typeof derived === 'string' && derived !== '') payload.projectKey = derived;
     }
     try {
+      // 一个请求一个作用域：CLI 不新增 --project，没给就是默认项目（不是全部）。
+      const scope = resolveScope({
+        projectKey: payload?.projectKey,
+        dshSessionId: payload?.dshSessionId,
+      });
       if (action === 'status') {
         // `--dsh-session` reports the same key `session/list` filters by and
         // scopes the list the same way, so the CLI sees exactly what the panel
@@ -368,7 +385,7 @@ export function createSerialCliBridge({
           ? resolveCallerScope(dshSessionId)
           : null;
         const sessions = typeof service.listSessions === 'function'
-          ? service.listSessions(projectKey === null ? {} : { projectKey })
+          ? service.listSessions({ scope })
           : [];
         if (dshSessionId === '') return { ok: true, action, sessions };
         return { ok: true, action, sessions, dshSessionId, projectKey };
@@ -390,6 +407,10 @@ export function createSerialCliBridge({
           reconnectDelaysMs: payload.reconnectDelaysMs,
           autoReconnect: payload.autoReconnect,
           channel: 'cli',
+          // 会话要落在调用方项目里，否则 `--dsh-session` 打开的会话随后
+          // `close/read/write --dsh-session` 会被项目隔离挡在门外。
+          ...typeof payload.projectKey === 'string' && payload.projectKey !== '' ? { projectKey: payload.projectKey } : {},
+          ...scope.dshSessionId === null ? {} : { dshSessionId: scope.dshSessionId },
         });
         return { ok: true, action, session: sessionInfo(session) };
       }
@@ -423,14 +444,14 @@ export function createSerialCliBridge({
       }
       if (action === 'close') {
         if (typeof service.close !== 'function') return failure('session/unavailable', 'serial service cannot close');
-        const closed = await service.close(payload.sessionId);
+        const closed = await service.close(payload.sessionId, { scope });
         return closed === false
-          ? failure('session/not-found', `no serial session ${String(payload.sessionId)}`)
+          ? failure('session/not-found', sessionNotFoundCopy(payload.sessionId))
           : { ok: true, action, sessionId: payload.sessionId, closed: true };
       }
       if (action === 'read') {
-        const session = typeof service.getSession === 'function' ? service.getSession(payload.sessionId) : null;
-        if (session === null) return failure('session/not-found', `no serial session ${String(payload.sessionId)}`);
+        const session = typeof service.getSession === 'function' ? service.getSession(payload.sessionId, { scope }) : null;
+        if (session === null) return failure('session/not-found', sessionNotFoundCopy(payload.sessionId));
         const snapshot = typeof session.getSnapshot === 'function' ? session.getSnapshot() : null;
         const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
         const limit = Number.isInteger(payload.limit) && payload.limit > 0 ? Math.min(payload.limit, 5000) : 200;
@@ -445,6 +466,7 @@ export function createSerialCliBridge({
       if (action === 'write') {
         if (typeof service.write !== 'function') return failure('session/unavailable', 'serial service cannot write');
         const result = await service.write(payload.sessionId, payload.data, {
+          scope,
           source: payload.source === 'human' ? 'human' : 'agent',
         });
         return { ok: true, action, sessionId: payload.sessionId, ...result };
@@ -455,10 +477,7 @@ export function createSerialCliBridge({
         if (typeof service.getSshTerminalSession !== 'function') {
           return failure('ssh/unavailable', 'ssh terminal service is unavailable');
         }
-        const projectKey = typeof payload.projectKey === 'string' && payload.projectKey !== ''
-          ? payload.projectKey
-          : undefined;
-        const session = service.getSshTerminalSession(sessionId, projectKey === undefined ? {} : { projectKey });
+        const session = service.getSshTerminalSession(sessionId, { scope });
         if (session === null) return failure('session/not-found', `no SSH terminal session ${sessionId}`);
         const data = typeof payload.data === 'string' ? payload.data : '';
         const result = await session.write(data, {
@@ -473,7 +492,10 @@ export function createSerialCliBridge({
         if (flashTool === null || typeof flashTool.execute !== 'function') {
           return failure('flash/unavailable', 'flash tool is unavailable');
         }
-        const result = await flashTool.execute(payload.arguments ?? payload, {});
+        const result = await flashTool.execute(payload.arguments ?? payload, {
+          projectKey: scope.projectKey,
+          ...scope.dshSessionId === null ? {} : { dshSessionId: scope.dshSessionId },
+        });
         return { ok: result?.ok !== false, action, result };
       }
       return failure('cli/invalid-action', `unknown action ${JSON.stringify(action)}`);

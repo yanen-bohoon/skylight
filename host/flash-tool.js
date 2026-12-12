@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { failure, sessionState } from './operation-result.js';
+import { failure, sessionState, executionScope } from './operation-result.js';
 
 const DEFAULT_BAUD_RATE = 115200;
 const DEFAULT_TIMEOUT_MS = 60000;
@@ -200,8 +200,13 @@ async function ensureDeviceOnline({ session, info, waitForDeviceMs, signal }) {
   return { ok: true };
 }
 
-function activePortPath(service) {
-  const active = typeof service?.getActiveSession === 'function' ? service.getActiveSession() : null;
+/** The active serial session of the caller's project, or null. */
+function findCallerSession(service, scope) {
+  return typeof service?.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
+}
+
+function activePortPath(service, scope) {
+  const active = findCallerSession(service, scope);
   const info = typeof active?.getInfo === 'function' ? active.getInfo() : null;
   return normalizePortPath(info?.path);
 }
@@ -383,10 +388,10 @@ async function readFirmware(fileSystem, firmwarePath) {
   };
 }
 
-async function buildPlan({ args, fileSystem, service }) {
+async function buildPlan({ args, fileSystem, service, scope }) {
   const firmwarePath = args.firmwarePath;
   const offset = args.offset;
-  const port = args.portPath ?? activePortPath(service);
+  const port = args.portPath ?? activePortPath(service, scope);
   if (firmwarePath === null || offset === null || port === null) {
     return {
       ok: false,
@@ -521,18 +526,18 @@ function boundedProcess(result) {
   };
 }
 
-function workflowEvent(service, text, kind) {
+function workflowEvent(service, text, kind, scope) {
   try {
     if (typeof service?.appendWorkflowEvent === 'function') {
-      service.appendWorkflowEvent(text, kind);
+      service.appendWorkflowEvent(text, kind, { scope });
     }
   } catch {
     // Workflow annotations must never break the operation.
   }
 }
 
-async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal }) {
-  const active = typeof service?.getActiveSession === 'function' ? service.getActiveSession() : null;
+async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope }) {
+  const active = findCallerSession(service, scope);
   if (active === null || active === undefined) {
     return failure('session/not-found', '请先在 Serial Log 面板连接设备');
   }
@@ -564,16 +569,16 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         result.ok ? 'success' : 'failure',
       );
       return result;
-    });
+    }, { scope });
   } catch (error) {
     const code = error?.code === 'session/not-found' ? 'session/not-found' : 'flash/probe-failed';
-    workflowEvent(service, `Probe failed: ${error instanceof Error ? error.message : String(error)}`, 'failure');
+    workflowEvent(service, `Probe failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
     return failure(code, error instanceof Error ? error.message : String(error));
   }
 }
 
-async function runFlashOperation({ action, args, service, processRunner, fileSystem, resolveEsptool, exec, startTime, now }) {
-  const active = typeof service?.getActiveSession === 'function' ? service.getActiveSession() : null;
+async function runFlashOperation({ action, args, service, processRunner, fileSystem, resolveEsptool, exec, startTime, now, scope }) {
+  const active = findCallerSession(service, scope);
   if (active === null || active === undefined) {
     return failure('session/not-found', '请先在 Serial Log 面板连接设备');
   }
@@ -585,7 +590,7 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
     signal: exec?.signal,
   });
   if (!online.ok) {
-    workflowEvent(service, `${action} blocked: ${online.result.error.message}`, 'failure');
+    workflowEvent(service, `${action} blocked: ${online.result.error.message}`, 'failure', scope);
     return online.result;
   }
 
@@ -598,9 +603,9 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
 
   let plan = null;
   if (action === 'flash') {
-    const built = await buildPlan({ args: operationArgs, fileSystem, service });
+    const built = await buildPlan({ args: operationArgs, fileSystem, service, scope });
     if (!built.ok) {
-      workflowEvent(service, `Flash plan failed: ${built.result.error.message}`, 'failure');
+      workflowEvent(service, `Flash plan failed: ${built.result.error.message}`, 'failure', scope);
       return built.result;
     }
     plan = built.value;
@@ -608,6 +613,7 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
       service,
       `Flash plan ready: ${plan.firmwarePath} (${plan.size} bytes, SHA-256 ${plan.sha256}) to ${plan.port} at ${plan.offset} with ${plan.chip}.`,
       'plan',
+      scope,
     );
   } else {
     plan = {
@@ -617,12 +623,12 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
       offset: null,
       verify: args.verify,
     };
-    workflowEvent(service, `Erase plan ready: ${port} with ${plan.chip} at ${plan.baudRate} baud.`, 'plan');
+    workflowEvent(service, `Erase plan ready: ${port} with ${plan.chip} at ${plan.baudRate} baud.`, 'plan', scope);
   }
 
   const esptool = await resolveEsptoolSafe(resolveEsptool);
   if (esptool === null) {
-    workflowEvent(service, `${action} failed: esptool is not available.`, 'failure');
+    workflowEvent(service, `${action} failed: esptool is not available.`, 'failure', scope);
     return failure('flash/esptool-missing', 'esptool is not available');
   }
 
@@ -738,7 +744,7 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
       }
 
       return operationResult ?? failure('flash/write-failed', 'Flash operation did not complete');
-    });
+    }, { scope });
   } catch (error) {
     const code = error?.code === 'ENOENT'
       ? 'flash/esptool-missing'
@@ -747,12 +753,12 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
         : typeof error?.code === 'string' && error.code.startsWith('port/')
           ? 'flash/port-busy'
           : 'flash/write-failed';
-    workflowEvent(service, `${action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure');
+    workflowEvent(service, `${action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
     return failure(code, error instanceof Error ? error.message : String(error));
   }
 }
 
-function buildTool({ service, processRunner, fileSystem, resolveEsptool, now }) {
+function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, resolveCallerScope }) {
   return {
     name: 'serial_flash',
     description: TOOL_DESCRIPTION,
@@ -767,10 +773,13 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now }) 
       const parsed = parseArgs(args);
       if (!parsed.ok) return parsed.result;
       const values = parsed.value;
+      // The caller's project, resolved once; flashing never borrows another
+      // project's session — go to that project's window instead.
+      const scope = executionScope(exec, resolveCallerScope);
       const startTime = now();
 
       if (values.action === 'plan') {
-        const active = typeof service?.getActiveSession === 'function' ? service.getActiveSession() : null;
+        const active = findCallerSession(service, scope);
         if (active !== null && active !== undefined) {
           const online = await ensureDeviceOnline({
             session: active,
@@ -780,7 +789,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now }) 
           });
           if (!online.ok) return online.result;
         }
-        const built = await buildPlan({ args: values, fileSystem, service });
+        const built = await buildPlan({ args: values, fileSystem, service, scope });
         if (!built.ok) return built.result;
         return { ok: true, action: 'plan', ...built.value };
       }
@@ -792,6 +801,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now }) 
           processRunner,
           resolveEsptool,
           signal: exec?.signal,
+          scope,
         });
       }
 
@@ -805,6 +815,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now }) 
         exec,
         startTime,
         now,
+        scope,
       });
     },
   };
@@ -927,6 +938,7 @@ function createDefaults(deps = {}) {
  *   fileSystem?: { stat: Function, readFile: Function },
  *   resolveEsptool?: Function,
  *   now?: Function,
+ *   resolveCallerScope?: ((dshSessionId: unknown) => string | null) | null,
  * }} deps
  * @returns {object}
  */
@@ -936,10 +948,12 @@ export function createSerialFlashTool({
   fileSystem,
   resolveEsptool,
   now,
+  resolveCallerScope = null,
 } = {}) {
   const defaults = createDefaults({ processRunner, fileSystem, resolveEsptool, now });
   return buildTool({
     service: service ?? null,
+    resolveCallerScope,
     ...defaults,
   });
 }

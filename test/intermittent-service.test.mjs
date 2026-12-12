@@ -4,6 +4,10 @@ import { SerialLogService } from '../host/serial-service.js';
 import { createSerialLogTool } from '../host/agent-tool.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 class FakeTransport {
   constructor() {
@@ -104,10 +108,10 @@ test('intermittent service: offline open returns a pending session that is activ
 
   assert.equal(session.getState(), 'waiting-device');
   assert.equal(transports.length, 0);
-  assert.equal(service.getActiveSession(), session);
-  assert.equal(service.getSession(id), session);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), session);
+  assert.equal(service.getSession(id, { scope: GLOBAL }), session);
 
-  const listed = service.listSessions()[0];
+  const listed = service.listSessions({ scope: GLOBAL })[0];
   assert.equal(listed.id, id);
   assert.equal(listed.state, 'waiting-device');
   assert.equal(listed.presencePolicy, 'intermittent');
@@ -116,7 +120,7 @@ test('intermittent service: offline open returns a pending session that is activ
   assert.equal(typeof listed.offlineSince, 'number');
   assert.equal(typeof listed.reconnectAttempt, 'number');
 
-  await assert.rejects(service.write(id, 'AT\n'), (error) => error.code === 'device/offline');
+  await assert.rejects(service.write(id, 'AT\n', { scope: GLOBAL }), (error) => error.code === 'device/offline');
 
   await service.dispose();
 });
@@ -131,7 +135,7 @@ test('intermittent service: write while waiting-device never touches the transpo
     reconnectDelaysMs: [1000],
   });
 
-  await assert.rejects(service.write(session.getInfo().id, 'AT\n'), (error) => {
+  await assert.rejects(service.write(session.getInfo().id, 'AT\n', { scope: GLOBAL }), (error) => {
     assert.equal(error.name, 'SerialSessionError');
     assert.equal(error.code, 'device/offline');
     return true;
@@ -167,7 +171,7 @@ test('intermittent service: pending session auto-recovers on a new COM and keeps
   assert.ok(lines.includes('pending log line'));
   assert.ok(lines.includes('设备重新上线，路径 COM18 → COM21'));
 
-  const listed = service.listSessions()[0];
+  const listed = service.listSessions({ scope: GLOBAL })[0];
   assert.equal(listed.state, 'connected');
   assert.equal(listed.path, 'COM21');
   assert.equal(listed.lastSeen, info.lastSeen);
@@ -193,8 +197,8 @@ test('intermittent service: a transport loss keeps the same session and then fol
   transports[0].emitError(new Error('device unplugged'));
 
   assert.equal(session.getState(), 'waiting-device');
-  assert.equal(service.getActiveSession(), session);
-  assert.deepEqual(service.listSessions().map((entry) => entry.id), [id]);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), session);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((entry) => entry.id), [id]);
 
   state.ports = [{ path: 'COM8', stableId: 'svc-stable-3' }];
   await waitFor(() => session.getState() === 'connected' && transports.length === 2);
@@ -224,8 +228,8 @@ test('intermittent service: waitForDeviceMs>0 times out and removes the failed s
     (error) => error.code === 'device/timeout',
   );
 
-  assert.equal(service.getActiveSession(), null);
-  assert.deepEqual(service.listSessions(), []);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), []);
   await service.dispose();
 });
 
@@ -247,7 +251,7 @@ test('intermittent service: multiple matching stable ids reject open as device/a
     }),
     (error) => error.code === 'device/ambiguous',
   );
-  assert.equal(service.getActiveSession(), null);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
   assert.equal(transports.length, 0);
   await service.dispose();
 });
@@ -272,11 +276,11 @@ test('intermittent service: ambiguity after a loss keeps the session and stops g
   transports[0].emitClose();
   await waitFor(() => session.getState() === 'ambiguous');
 
-  assert.equal(service.getActiveSession(), session);
-  const listed = service.listSessions()[0];
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), session);
+  const listed = service.listSessions({ scope: GLOBAL })[0];
   assert.equal(listed.state, 'ambiguous');
   assert.equal(listed.presencePolicy, 'intermittent');
-  await assert.rejects(service.write(session.getInfo().id, 'AT'), (error) => error.code === 'device/ambiguous');
+  await assert.rejects(service.write(session.getInfo().id, 'AT', { scope: GLOBAL }), (error) => error.code === 'device/ambiguous');
 
   const transportsAtAmbiguous = transports.length;
   await new Promise((resolve) => setTimeout(resolve, 40));
@@ -300,13 +304,13 @@ test('intermittent service: noteDeviceLost keeps a flashing session in waiting-d
   await session.suspendForFlash();
   assert.equal(session.getState(), 'flashing');
 
-  await service.noteDeviceLost('烧录期间设备离线');
+  await service.noteDeviceLost('烧录期间设备离线', { scope: GLOBAL });
   assert.equal(session.getState(), 'waiting-device');
-  assert.equal(service.listSessions()[0].state, 'waiting-device');
+  assert.equal(service.listSessions({ scope: GLOBAL })[0].state, 'waiting-device');
   assert.ok(session.getSnapshot().lines.some((line) => line.text === 'flash log stays'));
 
-  await service.close(session.getInfo().id);
-  assert.equal(service.getActiveSession(), null);
+  await service.close(session.getInfo().id, { scope: GLOBAL });
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
   await service.dispose();
 });
 
@@ -441,7 +445,7 @@ test('intermittent service: serial_flash refuses a real waiting-device session w
   assert.equal(result.error.code, 'device/offline');
   assert.equal(processCalls, 0);
   assert.equal(session.getState(), 'waiting-device');
-  assert.equal(service.getActiveSession(), session);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), session);
 
   await service.dispose();
 });
@@ -487,12 +491,12 @@ test('intermittent service: a device lost during a real flash keeps the session 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/device-lost');
   assert.equal(session.getState(), 'waiting-device');
-  assert.equal(service.getActiveSession(), session);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), session);
   assert.equal(transports[0].closed, true, 'suspend releases the transport');
   const lines = session.getSnapshot().lines.map((line) => line.text);
   assert.ok(lines.includes('line before flash'));
   assert.ok(lines.some((line) => line.includes('烧录期间设备离线')));
-  assert.deepEqual(service.listSessions().map((entry) => entry.id), [session.getInfo().id]);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((entry) => entry.id), [session.getInfo().id]);
 
   await service.dispose();
 });
@@ -513,6 +517,6 @@ test('intermittent service: strict sessions reject offline open with port errors
     service.open({ path: 'COM18', baudRate: 115200, stableId: 'strict-stable' }),
     (error) => error.code === 'port/not-found',
   );
-  assert.equal(service.getActiveSession(), null);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
   await service.dispose();
 });

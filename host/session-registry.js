@@ -47,11 +47,24 @@ export class SessionRegistry {
   }
 
   /**
-   * A scope of `undefined` or `null` means "no filter" and is only used inside
-   * the Host. Every caller that can be acting for a project passes a key.
+   * The scope a lookup runs in.
+   *
+   * Omitting it used to mean "no filter", which read as "every project" at
+   * exactly the call sites nobody re-reads. A lookup without a scope is a bug
+   * now; a Host-internal caller that really means every project says so with
+   * `resolveScope({ level: 'global' })`.
    */
+  #scopeOf(scope) {
+    if (scope === null || typeof scope !== 'object' || typeof scope.level !== 'string') {
+      throw new TypeError(
+        "SessionRegistry lookups need a scope descriptor; pass resolveScope({ level: 'global' }) to look across projects",
+      );
+    }
+    return scope;
+  }
+
+  /** @param {Readonly<object>} entry @param {unknown} scope */
   #matches(entry, scope) {
-    if (scope === undefined || scope === null) return true;
     // A string is a project key from an internal caller; a descriptor carries
     // the visibility level and is the form every external caller uses.
     if (typeof scope === 'string') return scopeAllows(entry.meta.projectKey, scope);
@@ -60,8 +73,9 @@ export class SessionRegistry {
 
   /** @returns {Readonly<object> | null} */
   get(id, { scope } = {}) {
+    const resolved = this.#scopeOf(scope);
     const entry = this.#entries.get(id) ?? null;
-    return entry !== null && this.#matches(entry, scope) ? entry : null;
+    return entry !== null && this.#matches(entry, resolved) ? entry : null;
   }
 
   /** The entry when it exists *and* is of `kind`, otherwise null. */
@@ -82,8 +96,8 @@ export class SessionRegistry {
 
   /** Every entry in open order. */
   entries({ scope } = {}) {
-    const all = [...this.#entries.values()];
-    return scope === undefined || scope === null ? all : all.filter((entry) => this.#matches(entry, scope));
+    const resolved = this.#scopeOf(scope);
+    return [...this.#entries.values()].filter((entry) => this.#matches(entry, resolved));
   }
 
   /** Every entry of one kind, in open order. */

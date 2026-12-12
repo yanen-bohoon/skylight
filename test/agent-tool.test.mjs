@@ -62,7 +62,7 @@ class FakeSession {
 }
 
 function createService(session) {
-  return { getActiveSession: () => session };
+  return { findSerialSession: () => session };
 }
 
 function createTool({ session = null, catalog = { list: async () => PORTS }, service } = {}) {
@@ -244,7 +244,7 @@ test('serial_log wait: requires a query, level, or tag', async () => {
 });
 
 test('serial_log: session actions return the connection guidance when no session is active', async () => {
-  const tool = createTool({ session: null, service: { getActiveSession: () => null } });
+  const tool = createTool({ session: null, service: { findSerialSession: () => null } });
 
   for (const action of ['tail', 'search', 'wait']) {
     const result = await tool.execute({ action, query: 'x' }, {});

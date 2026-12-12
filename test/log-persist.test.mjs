@@ -1,4 +1,9 @@
 import { test } from 'node:test';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
+
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1470,7 +1475,7 @@ test('服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾�
     assert.equal(openMeta.kind, 'serial');
     assert.equal(openMeta.closedAt, null);
 
-    assert.equal(await service.close(sessionId), true);
+    assert.equal(await service.close(sessionId, { scope: GLOBAL }), true);
     // 压缩开着：收尾后原文变成 .gz，读取接口透明支持。
     assert.equal(fs.existsSync(path.join(sessionDir, 'lines.ndjson.gz')), true);
     assert.equal(fs.existsSync(path.join(sessionDir, 'lines.ndjson')), false);

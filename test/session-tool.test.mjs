@@ -19,7 +19,6 @@ function createFakeService() {
   });
   return {
     calls,
-    getActiveSession: () => active,
     findSerialSession({ sessionId, stableId } = {}) {
       if (typeof sessionId === 'string' && sessionId !== '') {
         return active !== null && active.getInfo().id === sessionId ? active : null;
@@ -121,7 +120,7 @@ test('serial_session opens another port without closing the existing session', a
   const calls = [];
   const service = {
     calls,
-    getActiveSession: () => null,
+    findSerialSession: ({ sessionId } = {}) => (typeof sessionId === 'string' ? sessions.get(sessionId) ?? null : null),
     getSession: (id) => sessions.get(id) ?? null,
     async open(options) {
       const session = {
@@ -190,7 +189,6 @@ test('serial_session write reuses the active session as source=agent', async () 
     },
   };
   const service = {
-    getActiveSession: () => session,
     findSerialSession: () => session,
   };
   const tool = createSerialSessionTool({ service });
@@ -212,7 +210,6 @@ test('serial_session write accepts hex and rejects malformed hex', async () => {
     },
   };
   const service = {
-    getActiveSession: () => session,
     findSerialSession: () => session,
   };
   const tool = createSerialSessionTool({ service });

@@ -4,6 +4,10 @@ import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh
 import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 class FakeSocket {
   constructor() {
@@ -223,7 +227,7 @@ test('ssh terminal stream: real session + service sends PTY bytes over the binar
   assert.ok(screenFrame, 'a late subscriber also receives the serialized screen snapshot');
   assert.equal(typeof screenFrame.snapshot, 'string');
 
-  await service.close(session.id);
+  await service.close(session.id, { scope: GLOBAL });
   const exitFrame = ws.sent.map((payload) => {
     try {
       return JSON.parse(payload);

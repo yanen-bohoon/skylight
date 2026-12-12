@@ -6,6 +6,10 @@ import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh-terminal-stream.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { fakeReact, loadEntry } from './client-harness.mjs';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -327,7 +331,7 @@ test('SerialLogService + ssh_terminal: stats expose replay limits, replay drops 
   assert.ok(stats.droppedReplayChunks > 0);
   assert.equal(stats.droppedLiveBytes, 0);
 
-  const listed = service.listSessions().find((entry) => entry.id === session.id);
+  const listed = service.listSessions({ scope: GLOBAL }).find((entry) => entry.id === session.id);
   assert.equal(listed.stats.replayMaxBytes, 8 * 1024);
   assert.ok(listed.stats.droppedReplayBytes > 0);
 
@@ -337,7 +341,7 @@ test('SerialLogService + ssh_terminal: stats expose replay limits, replay drops 
   assert.equal(result.stats.replayMaxBytes, 8 * 1024);
   assert.ok(result.stats.droppedReplayBytes > 0);
   assert.equal(result.stats.droppedLiveBytes, 0);
-  await service.close(session.id);
+  await service.close(session.id, { scope: GLOBAL });
 });
 
 test('ssh terminal stream: a slow WebSocket is skipped with visible stats and never blocks the PTY or a fast client', async () => {
@@ -391,7 +395,7 @@ test('ssh terminal stream: a slow WebSocket is skipped with visible stats and ne
   slow.emit('close');
   fast.emit('close');
   h.cleanup();
-  await service.close(session.id);
+  await service.close(session.id, { scope: GLOBAL });
 });
 
 test('ssh terminal stream: two SSH sessions keep independent replay buffers and backpressure counters', async () => {
@@ -446,7 +450,7 @@ test('ssh terminal stream: two SSH sessions keep independent replay buffers and 
   assert.equal(secondStats.droppedLiveFrames, 0);
   assert.ok(secondStats.replayBytes <= 8 * 1024);
 
-  await service.close(first.id);
+  await service.close(first.id, { scope: GLOBAL });
   assert.equal(second.getState(), 'connected', 'closing a noisy session must not close a quiet one');
   assert.equal(fake.transports[1].closed, false);
   fake.transports[1].emitData('B-AFTER-A-CLOSE');
@@ -455,7 +459,7 @@ test('ssh terminal stream: two SSH sessions keep independent replay buffers and 
   slowFirst.emit('close');
   fastSecond.emit('close');
   h.cleanup();
-  await service.close(second.id);
+  await service.close(second.id, { scope: GLOBAL });
 });
 
 test('ssh terminal stream: closing a slow socket unsubscribes and cancels its pending stats timer', async () => {

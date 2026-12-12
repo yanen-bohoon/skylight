@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 class FakeTerminalSession {
   constructor(options) {
@@ -69,7 +73,7 @@ test('SerialLogService: closing a terminal records its transcript for History', 
     origin: 'ai',
   });
   assert.equal(session.id, 'ssh-1');
-  assert.equal(await service.close('ssh-1'), true);
+  assert.equal(await service.close('ssh-1', { scope: GLOBAL }), true);
   assert.equal(session.closed, true);
   assert.equal(records.length, 1);
   assert.equal(records[0].sessionId, 'ssh-1');

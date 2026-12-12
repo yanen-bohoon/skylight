@@ -1,5 +1,5 @@
 import { normalizeSshOptions } from './ssh-options.js';
-import { entryVisible, resolveProjectKey, resolveScope, scopeAllows } from './project-scope.js';
+import { entryVisible, resolveScope } from './project-scope.js';
 import { errorDetails, errorMessage, failure, operationErrorMessage, serviceErrorCode, sessionInfo } from './operation-result.js';
 import { DEFAULT_LOG_READ_MAX_BYTES, MAX_LOG_READ_BYTES, isSafeLogSegment, logSessionBaseName } from './log-archive.js';
 
@@ -300,29 +300,36 @@ function validateOpenPayload(payload) {
   };
 }
 
-/** The visibility a caller acts in: a scope descriptor, or a bare key. */
-function payloadProjectKey(payload) {
-  const projectKey = typeof payload?.projectKey === 'string' && payload.projectKey.trim() !== ''
-    ? payload.projectKey.trim()
-    : undefined;
-  // A caller that named neither a level nor a Session keeps the bare-key form,
-  // so endpoints that never opted into levels behave exactly as before.
-  if (payload?.scopeLevel === undefined && payload?.dshSessionId === undefined) return projectKey;
-  return resolveScope({ level: payload?.scopeLevel, projectKey, dshSessionId: payload?.dshSessionId });
+/**
+ * The scope this request acts in, resolved once from the payload.
+ *
+ * A payload that names nothing lands in the default project — never in "every
+ * project". The panel sends its level and its DSH Session, so a human scope
+ * (`global`, for example) is still something a caller has to say out loud.
+ */
+function callerScopeOf(payload) {
+  return resolveScope({
+    level: payload?.scopeLevel,
+    projectKey: payload?.projectKey,
+    dshSessionId: payload?.dshSessionId,
+  });
 }
 
 /**
- * True when a caller that named a project may not touch this live session.
+ * True when the caller may not touch this live SSH terminal.
  *
- * A caller that did not name one keeps the pre-scoping behaviour: the terminal
- * RPC surface is driven by the panel, which only ever acts on ids it received
- * from its own list. The agent tool is stricter — it always resolves a key.
+ * An unparseable scope counts as "may not": the code stays `session/not-found`,
+ * and a malformed payload can neither widen access nor crash the handler.
  */
-function scopeDeniesSession(service, visibility, sessionId) {
-  if (visibility === undefined) return false;
+function scopeDeniesSession(service, payload, sessionId) {
   if (typeof service?.getSshTerminalSession !== 'function') return false;
-  const options = typeof visibility === 'string' ? { projectKey: visibility } : { scope: visibility };
-  return service.getSshTerminalSession(sessionId, options) === null;
+  let scope;
+  try {
+    scope = callerScopeOf(payload);
+  } catch {
+    return true;
+  }
+  return service.getSshTerminalSession(sessionId, { scope }) === null;
 }
 
 function validateSshOpenPayload(payload) {
@@ -872,7 +879,7 @@ export function createSerialLogRpcHandler({
           // session actually holds it. Presence-only states do not hold a port.
           const holdingStates = new Set(['connected', 'connecting', 'flashing', 'resuming']);
           const busyPaths = new Set(
-            service.listSessions()
+            service.listSessions({ scope: resolveScope({ level: 'global' }) })
               .filter((info) => info && info.transport !== 'ssh' && holdingStates.has(info.state))
               .map((info) => info.path)
               .filter((path) => typeof path === 'string' && path !== ''),
@@ -935,7 +942,7 @@ export function createSerialLogRpcHandler({
         if (service === undefined || typeof service.writeTerminalInput !== 'function') {
           return failure(TERMINAL_INPUT_FAILED, 'No SSH terminal service is available');
         }
-        if (scopeDeniesSession(service, payloadProjectKey(payload), validation.value.sessionId)) {
+        if (scopeDeniesSession(service, payload, validation.value.sessionId)) {
           return failure(NOT_FOUND, `No active SSH terminal session ${validation.value.sessionId}`);
         }
         try {
@@ -959,7 +966,7 @@ export function createSerialLogRpcHandler({
         if (service === undefined || typeof service.resizeTerminal !== 'function') {
           return failure(TERMINAL_RESIZE_FAILED, 'No SSH terminal service is available');
         }
-        if (scopeDeniesSession(service, payloadProjectKey(payload), validation.value.sessionId)) {
+        if (scopeDeniesSession(service, payload, validation.value.sessionId)) {
           return failure(NOT_FOUND, `No active SSH terminal session ${validation.value.sessionId}`);
         }
         try {
@@ -986,11 +993,16 @@ export function createSerialLogRpcHandler({
         if (service === undefined || typeof service.setActiveSshTerminal !== 'function') {
           return failure('ssh/unavailable', 'No SSH terminal service is available');
         }
-        const projectKey = payloadProjectKey(payload);
-        if (scopeDeniesSession(service, projectKey, validation.value.sessionId)) {
+        let scope;
+        try {
+          scope = callerScopeOf(payload);
+        } catch {
           return failure(NOT_FOUND, `No active SSH terminal session ${validation.value.sessionId}`);
         }
-        const active = service.setActiveSshTerminal(validation.value.sessionId, { projectKey });
+        if (scopeDeniesSession(service, payload, validation.value.sessionId)) {
+          return failure(NOT_FOUND, `No active SSH terminal session ${validation.value.sessionId}`);
+        }
+        const active = service.setActiveSshTerminal(validation.value.sessionId, { scope });
         if (active !== true) {
           return failure(NOT_FOUND, `No active SSH terminal session ${validation.value.sessionId}`);
         }
@@ -1003,7 +1015,7 @@ export function createSerialLogRpcHandler({
         if (service === undefined || typeof service.archiveSshTerminal !== 'function') {
           return failure('ssh/archive-unavailable', 'No SSH terminal archive service is available');
         }
-        if (scopeDeniesSession(service, payloadProjectKey(payload), validation.value.sessionId)) {
+        if (scopeDeniesSession(service, payload, validation.value.sessionId)) {
           return failure(NOT_FOUND, `No active SSH terminal session ${validation.value.sessionId}`);
         }
         try {
@@ -1058,11 +1070,12 @@ export function createSerialLogRpcHandler({
           }
           // An archive carries its own project, so the record decides — not the
           // live session, which is already gone by the time anyone reads it.
-          const visibility = payloadProjectKey(payload);
-          const allowed = visibility === undefined
-            || (typeof visibility === 'string'
-              ? scopeAllows(archive.projectKey, visibility)
-              : entryVisible(archive, visibility));
+          let allowed;
+          try {
+            allowed = entryVisible(archive, callerScopeOf(payload));
+          } catch {
+            allowed = false;
+          }
           if (!allowed) {
             return failure('ssh/archive-not-found', `No archived terminal session ${validation.value.sessionId}`);
           }
@@ -1078,9 +1091,22 @@ export function createSerialLogRpcHandler({
         if (service === undefined || typeof service.close !== 'function') {
           return failure(CLOSE_FAILED, 'No serial session service is available');
         }
+        let scope;
         try {
-          const closed = await service.close(validation.value);
+          scope = callerScopeOf(payload);
+        } catch {
+          return failure(VALIDATION_FAILED, 'projectKey must be a non-empty string');
+        }
+        try {
+          const closed = await service.close(validation.value, { scope });
           if (closed === false) {
+            // Out of scope and unknown are the same answer to the caller. The
+            // real reason stays in the log, where it cannot be used as an oracle.
+            const known = typeof service.getSession === 'function'
+              && service.getSession(validation.value, { scope: resolveScope({ level: 'global' }) }) !== null;
+            logger?.warn?.(
+              `[serial-log] session/close not-found: ${known ? 'session belongs to another project' : 'unknown session'} id=${validation.value}`,
+            );
             return failure(NOT_FOUND, `No active session ${validation.value}`);
           }
           return { ok: true, value: { closed: true } };
@@ -1096,16 +1122,19 @@ export function createSerialLogRpcHandler({
       }
 
       case 'session/current': {
-        let projectKey;
+        // Filtered by the caller's project. An empty result is `session: null`:
+        // falling back to another project's session is the leak this fixes.
+        let scope;
         try {
-          projectKey = resolveProjectKey(payload?.projectKey);
+          scope = callerScopeOf(payload);
         } catch {
           return failure(TERMINAL_VALIDATION_FAILED, 'projectKey must be a non-empty string');
         }
-        if (service === undefined || typeof service.getActiveSession !== 'function') {
+        const projectKey = scope.projectKey;
+        if (service === undefined || typeof service.findSerialSession !== 'function') {
           return { ok: true, value: { projectKey, session: null } };
         }
-        const active = service.getActiveSession();
+        const active = service.findSerialSession({ scope });
         return {
           ok: true,
           value: { projectKey, session: active === null || active === undefined ? null : sessionInfo(active) },
@@ -1116,20 +1145,14 @@ export function createSerialLogRpcHandler({
         // Omitting the key means the default project, never "every project".
         // A caller that sends nothing is treated as belonging to the default
         // project, which is what keeps an agent in one project from listing
-        // another's sessions. A null visibility is "the caller named nothing",
-        // not "no filter": treating it as a scope would widen the list to
-        // every project.
-        let options;
-        let projectKey;
+        // another's sessions.
+        let scope;
         try {
-          const visibility = payloadProjectKey(payload);
-          options = visibility === undefined || visibility === null
-            ? { projectKey: resolveProjectKey(payload?.projectKey) }
-            : (typeof visibility === 'string' ? { projectKey: visibility } : { scope: visibility });
-          projectKey = options.scope === undefined ? options.projectKey : options.scope.projectKey;
+          scope = callerScopeOf(payload);
         } catch {
           return failure(TERMINAL_VALIDATION_FAILED, 'projectKey must be a non-empty string');
         }
+        const projectKey = scope.projectKey;
         // The caller's project is a Host fact. The response reports the exact
         // key this list was filtered by, so the panel can scope its local
         // state (history, devices, adopt re-checks) without guessing one.
@@ -1137,7 +1160,7 @@ export function createSerialLogRpcHandler({
           return { ok: true, value: { projectKey, sessions: [] } };
         }
         try {
-          const sessions = service.listSessions(options);
+          const sessions = service.listSessions({ scope });
           return { ok: true, value: { projectKey, sessions: Array.isArray(sessions) ? sessions : [] } };
         } catch (error) {
           return failure(LIST_SESSIONS_FAILED, errorMessage(error));
@@ -1150,8 +1173,14 @@ export function createSerialLogRpcHandler({
         if (service === undefined || typeof service.write !== 'function') {
           return failure(WRITE_FAILED, 'No serial session service is available');
         }
+        let scope;
         try {
-          const result = await service.write(validation.value.sessionId, validation.value.data);
+          scope = callerScopeOf(payload);
+        } catch {
+          return failure(VALIDATION_FAILED, 'projectKey must be a non-empty string');
+        }
+        try {
+          const result = await service.write(validation.value.sessionId, validation.value.data, { scope });
           if (result === false) {
             return failure(NOT_FOUND, `No active session ${validation.value.sessionId}`);
           }

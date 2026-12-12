@@ -67,10 +67,17 @@ function createSessionService({ active = null, sessions = [], found = undefined,
   const calls = [];
   return {
     calls,
-    getActiveSession: () => active,
     getSession: (id) => sessions.find((session) => session.getInfo().id === id) ?? null,
     listSessions: () => sessions.map((session) => session.getInfo()),
-    findSerialSession: found ?? (({ stableId } = {}) => sessions.find((session) => session.getInfo().stableId === stableId) ?? null),
+    findSerialSession: found ?? (({ sessionId, stableId } = {}) => {
+      if (typeof sessionId === 'string' && sessionId !== '') {
+        return sessions.find((session) => session.getInfo().id === sessionId) ?? null;
+      }
+      if (typeof stableId === 'string' && stableId !== '') {
+        return sessions.find((session) => session.getInfo().stableId === stableId) ?? null;
+      }
+      return active;
+    }),
     async open(options) {
       calls.push(options);
       const session = openResult ?? new FakeWaitingSession();
@@ -298,7 +305,7 @@ class FakeLogSession {
 
 function logToolFor(session) {
   return createSerialLogTool({
-    service: { getActiveSession: () => session },
+    service: { findSerialSession: () => session },
     catalog: { list: async () => [] },
   });
 }
@@ -382,7 +389,7 @@ test('serial_log wait fails fast on an ambiguous session', async () => {
 
 test('serial_log still returns connection guidance when no session exists', async () => {
   const tool = createSerialLogTool({
-    service: { getActiveSession: () => null },
+    service: { findSerialSession: () => null },
     catalog: { list: async () => [] },
   });
   const result = await tool.execute({ action: 'tail' }, {});
@@ -429,7 +436,7 @@ function createFlashHarness({ state = 'connected', waitOnline = null } = {}) {
 
   const service = {
     events,
-    getActiveSession: () => session,
+    findSerialSession: () => session,
     appendWorkflowEvent(text, kind) {
       events.push(`workflow:${kind}:${text}`);
     },

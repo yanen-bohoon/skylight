@@ -1,5 +1,6 @@
 import {
   errorDetails,
+  executionScope,
   executionSessionMeta,
   failure,
   operationErrorMessage,
@@ -226,12 +227,12 @@ function openOptionsOf(values) {
   };
 }
 
-async function waitOnline({ service, values, exec }) {
-  let session = service.findSerialSession(values);
+async function waitOnline({ service, values, exec, scope }) {
+  let session = service.findSerialSession({ ...values, scope });
   let created = false;
 
   if (session === null && values.stableId !== undefined && values.presencePolicy !== 'strict' && typeof service.open === 'function') {
-    const active = typeof service.getActiveSession === 'function' ? service.getActiveSession() : null;
+    const active = typeof service.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
     if (active === null || active === undefined) {
       try {
         session = await service.open({
@@ -293,7 +294,7 @@ async function waitOnline({ service, values, exec }) {
   }
 }
 
-export function createSerialSessionTool({ service } = {}) {
+export function createSerialSessionTool({ service, resolveCallerScope = null } = {}) {
   return {
     name: 'serial_session',
     description: TOOL_DESCRIPTION,
@@ -308,12 +309,14 @@ export function createSerialSessionTool({ service } = {}) {
       const parsed = parseArgs(args);
       if (!parsed.ok) return parsed.result;
       const values = parsed.value;
+      // The project this agent is working in; every lookup below is filtered by it.
+      const scope = executionScope(exec, resolveCallerScope);
       if (service === null || typeof service !== 'object') {
         return failure('session/unavailable', 'Serial Log service is unavailable');
       }
 
       if (values.action === 'status') {
-        const active = typeof service.getActiveSession === 'function' ? service.getActiveSession() : null;
+        const active = typeof service.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
         return {
           ok: true,
           action: 'status',
@@ -322,12 +325,12 @@ export function createSerialSessionTool({ service } = {}) {
       }
 
       if (values.action === 'list') {
-        const sessions = typeof service.listSessions === 'function' ? service.listSessions() : [];
+        const sessions = typeof service.listSessions === 'function' ? service.listSessions({ scope }) : [];
         return { ok: true, action: 'list', sessions: Array.isArray(sessions) ? sessions : [] };
       }
 
       if (values.action === 'wait-online') {
-        return waitOnline({ service, values, exec });
+        return waitOnline({ service, values, exec, scope });
       }
 
       if (values.action === 'open') {
@@ -346,7 +349,7 @@ export function createSerialSessionTool({ service } = {}) {
       }
 
       if (values.action === 'write') {
-        const target = service.findSerialSession(values);
+        const target = service.findSerialSession({ ...values, scope });
         if (target === null) {
           return failure('session/not-found', values.sessionId !== undefined
             ? `No serial session ${values.sessionId}`
@@ -379,8 +382,8 @@ export function createSerialSessionTool({ service } = {}) {
       }
 
       const target = values.sessionId !== undefined
-        ? (typeof service.getSession === 'function' ? service.getSession(values.sessionId) : null)
-        : (typeof service.getActiveSession === 'function' ? service.getActiveSession() : null);
+        ? service.findSerialSession({ sessionId: values.sessionId, scope })
+        : service.findSerialSession({ scope });
       if (target === null || target === undefined) {
         return failure('session/not-found', values.sessionId !== undefined
           ? `No serial session ${values.sessionId}`
@@ -391,7 +394,7 @@ export function createSerialSessionTool({ service } = {}) {
       }
       try {
         const id = sessionInfo(target)?.id;
-        const closed = await service.close(id);
+        const closed = await service.close(id, { scope });
         if (closed === false) return failure('session/not-found', `No active session ${String(id)}`);
         return { ok: true, action: 'close', session: null, sessionId: id, closed: true };
       } catch (error) {

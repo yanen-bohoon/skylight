@@ -714,7 +714,7 @@ test('session/current returns the active session info or null', async () => {
   };
   const handler = createSerialLogRpcHandler({
     service: {
-      getActiveSession: () => active,
+      findSerialSession: () => active,
     },
   });
 

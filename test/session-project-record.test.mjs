@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 /** Minimal session the service can register and describe. */
 class FakeSession {
@@ -40,7 +44,7 @@ test('service: a record opened for a caller session carries that caller project'
 
   await service.open({ path: 'COM1', baudRate: 115200, dshSessionId: 's1' });
 
-  const [session] = service.listSessions();
+  const [session] = service.listSessions({ scope: GLOBAL });
   assert.equal(session.projectKey, workspace);
 
   service.dispose();
@@ -52,7 +56,7 @@ test('service: an explicit project key wins over the derived one', async () => {
 
   await service.open({ path: 'COM1', baudRate: 115200, projectKey: 'C:\\work\\b', dshSessionId: 's1' });
 
-  const [session] = service.listSessions();
+  const [session] = service.listSessions({ scope: GLOBAL });
   assert.equal(session.projectKey, 'C:\\work\\b');
 
   service.dispose();
@@ -64,7 +68,7 @@ test('service: an unknown caller records no project rather than a wrong one', as
 
   await service.open({ path: 'COM1', baudRate: 115200, dshSessionId: 'missing' });
 
-  const [session] = service.listSessions();
+  const [session] = service.listSessions({ scope: GLOBAL });
   assert.equal(session.projectKey, undefined);
 
   service.dispose();
@@ -75,7 +79,7 @@ test('service: without a resolver the caller project stays unknown', async () =>
 
   await service.open({ path: 'COM1', baudRate: 115200, dshSessionId: 's1' });
 
-  const [session] = service.listSessions();
+  const [session] = service.listSessions({ scope: GLOBAL });
   assert.equal(session.projectKey, undefined);
 
   service.dispose();

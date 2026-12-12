@@ -53,7 +53,7 @@ function createService() {
     getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200 }),
   };
   const service = {
-    getActiveSession: () => (active ? session : null),
+    findSerialSession: () => (active ? session : null),
     isSuspended: () => suspended,
     async close(id) {
       events.push(`close:${id}`);
@@ -187,7 +187,7 @@ test('serial_flash probe: returns parsed chip information and runs only while su
 });
 
 test('serial_flash probe: refuses to run without an active Host session', async () => {
-  const { tool, process } = createTool({ service: { getActiveSession: () => null } });
+  const { tool, process } = createTool({ service: { findSerialSession: () => null } });
 
   const result = await tool.execute({ action: 'probe', portPath: 'COM7' }, {});
 
@@ -259,7 +259,7 @@ test('serial_flash flash: executes directly without approval, closes/suspends th
 });
 
 test('serial_flash flash: refuses without an active Host session and never opens a port', async () => {
-  const { tool, process } = createTool({ service: { getActiveSession: () => null } });
+  const { tool, process } = createTool({ service: { findSerialSession: () => null } });
 
   const result = await tool.execute({
     action: 'flash',

@@ -13,6 +13,8 @@
  * differ. Only the shared vocabulary lives here.
  */
 
+import { resolveScope } from './project-scope.js';
+
 /**
  * Error-code prefixes the Host owns.
  *
@@ -182,4 +184,23 @@ export function executionSessionMeta(exec = {}) {
     ...dshSessionId === undefined ? {} : { dshSessionId: dshSessionId.trim() },
     ...projectKey === undefined ? {} : { projectKey: projectKey.trim() },
   };
+}
+
+/**
+ * The scope an agent tool acts in.
+ *
+ * The DSH Session is authoritative: the Host resolves its workspace from its own
+ * session store, exactly like the RPC funnel does, so a tool cannot widen or
+ * narrow what the agent sees by declaring a different project. `exec`'s own
+ * project is only the fallback for an execution context with no Session.
+ *
+ * @param {object} [exec] DSH execution context.
+ * @param {((dshSessionId: unknown) => string | null) | null} [resolveCallerScope]
+ * @returns {Readonly<{ level: string, projectKey: string, dshSessionId: string | null }>}
+ */
+export function executionScope(exec = {}, resolveCallerScope = null) {
+  const meta = executionSessionMeta(exec);
+  const derived = typeof resolveCallerScope === 'function' ? resolveCallerScope(meta.dshSessionId) : null;
+  const projectKey = typeof derived === 'string' && derived !== '' ? derived : meta.projectKey;
+  return resolveScope({ projectKey, dshSessionId: meta.dshSessionId });
 }

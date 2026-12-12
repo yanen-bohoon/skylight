@@ -172,7 +172,7 @@ test('serial_session: a terminal/ code from the service reaches the caller', asy
   const session = { getInfo: () => ({ id: 'serial-log-1', state: 'connected' }) };
   const tool = createSerialSessionTool({
     service: {
-      getActiveSession: () => session,
+      findSerialSession: () => session,
       getSession: () => session,
       async close() {
         throw Object.assign(new Error('the agent still holds this terminal'), { code: 'terminal/busy' });

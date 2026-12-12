@@ -1,4 +1,5 @@
 import { readBackpressureTransition, READ_BACKPRESSURE_POLL_MS } from './read-backpressure.js';
+import { resolveScope } from './project-scope.js';
 
 export const SERIAL_LOG_STREAM_PATH = '/serialLog/stream';
 
@@ -147,6 +148,8 @@ export function registerSerialLogStream({
     }
 
     try {
+      // 流也是读：作用域与列表/详情同一套；调用方没给项目就是默认项目。
+      const scope = resolveScope({ projectKey });
       wss.handleUpgrade(request, socket, head, (ws) => {
         let unsubscribe = null;
         let cleanedUp = false;
@@ -160,7 +163,7 @@ export function registerSerialLogStream({
         const pushBackpressure = typeof service.setConsumerBackpressure === 'function'
           ? (stalled) => {
             try {
-              service.setConsumerBackpressure(sessionId, consumerToken, stalled, { projectKey });
+              service.setConsumerBackpressure(sessionId, consumerToken, stalled, { scope });
             } catch {
               // 会话已关或没有回压通道：8 MiB 兜底闸门仍然是最后一道闸。
             }
@@ -285,7 +288,7 @@ export function registerSerialLogStream({
               // 也要走一遍，否则停摆进入 8 MiB 之后再也按不住源头。
               checkWatermark();
             }
-          }, { projectKey });
+          }, { scope });
         } catch {
           closeWithoutSession(ws);
           cleanup();

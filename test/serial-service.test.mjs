@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 class FakeSession {
   constructor(options, events) {
@@ -93,10 +97,10 @@ test('SerialLogService: open assigns unique ids and makes the newest session act
 
   assert.equal(first.options.id, 'serial-log-1');
   assert.equal(second.options.id, 'serial-log-2');
-  assert.equal(service.getActiveSession(), second);
-  assert.equal(service.getSession('serial-log-1'), first);
-  assert.equal(service.getSession('serial-log-2'), second);
-  assert.equal(service.getSession('missing'), null);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), second);
+  assert.equal(service.getSession('serial-log-1', { scope: GLOBAL }), first);
+  assert.equal(service.getSession('serial-log-2', { scope: GLOBAL }), second);
+  assert.equal(service.getSession('missing', { scope: GLOBAL }), null);
   assert.deepEqual(events, ['open:serial-log-1', 'open:serial-log-2']);
 });
 
@@ -117,12 +121,12 @@ test('SerialLogService: refuses a second open of the same serial path', async ()
     },
   );
   assert.equal(first.opened, true);
-  assert.deepEqual(service.listSessions().map((session) => session.id), ['serial-log-1']);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), ['serial-log-1']);
 
-  await service.close('serial-log-1');
+  await service.close('serial-log-1', { scope: GLOBAL });
   const reopened = await service.open({ path: 'COM18', baudRate: 921600, kind: 'native' });
   assert.equal(reopened.opened, true);
-  assert.deepEqual(service.listSessions().map((session) => session.id), ['serial-log-2']);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), ['serial-log-2']);
 });
 
 test('SerialLogService: opening a new session keeps the existing session open', async () => {
@@ -137,8 +141,8 @@ test('SerialLogService: opening a new session keeps the existing session open', 
   assert.equal(first.closed, false);
   assert.equal(first.opened, true);
   assert.equal(second.opened, true);
-  assert.equal(service.getActiveSession(), second);
-  assert.deepEqual(service.listSessions().map((session) => session.id), ['serial-log-1', 'serial-log-2']);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), second);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), ['serial-log-1', 'serial-log-2']);
   assert.deepEqual(events, ['open:serial-log-1', 'open:serial-log-2']);
 });
 
@@ -156,7 +160,7 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
   });
   const second = await service.open({ path: 'COM3', baudRate: 9600, kind: 'bridge' });
 
-  assert.deepEqual(service.listSessions(), [
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), [
     {
       id: 'serial-log-1',
       path: 'COM7',
@@ -186,8 +190,8 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
     },
   ]);
 
-  await service.close(second.getInfo().id);
-  assert.deepEqual(service.listSessions().map((session) => session.id), ['serial-log-1']);
+  await service.close(second.getInfo().id, { scope: GLOBAL });
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), ['serial-log-1']);
 });
 
 test('SerialLogService: open forwards framing and signal options to the session', async () => {
@@ -248,7 +252,7 @@ test('SerialLogService: listSessions reports framing and signal values from the 
   });
 
   await service.open({ path: 'COM9', baudRate: 115200 });
-  assert.deepEqual(service.listSessions(), [{
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), [{
     id: 'serial-log-1',
     path: 'COM9',
     baudRate: 115200,
@@ -272,11 +276,11 @@ test('SerialLogService: close releases only the matching session', async () => {
   const session = await service.open({ path: 'COM1', baudRate: 115200 });
   const id = session.getInfo().id;
 
-  assert.equal(await service.close('missing'), false);
-  assert.equal(await service.close(id), true);
+  assert.equal(await service.close('missing', { scope: GLOBAL }), false);
+  assert.equal(await service.close(id, { scope: GLOBAL }), true);
   assert.equal(session.closed, true);
-  assert.equal(service.getActiveSession(), null);
-  assert.equal(await service.close(id), false);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
+  assert.equal(await service.close(id, { scope: GLOBAL }), false);
 });
 
 test('SerialLogService: two sessions stay open concurrently and closing one leaves the other', async () => {
@@ -288,17 +292,17 @@ test('SerialLogService: two sessions stay open concurrently and closing one leav
   const first = await service.open({ path: 'COM1', baudRate: 115200 });
   const second = await service.open({ path: 'COM2', baudRate: 9600 });
 
-  assert.equal(await service.close(second.getInfo().id), true);
+  assert.equal(await service.close(second.getInfo().id, { scope: GLOBAL }), true);
   assert.equal(second.closed, true);
   assert.equal(first.closed, false);
-  assert.equal(service.getSession(second.getInfo().id), null);
-  assert.equal(service.getSession(first.getInfo().id), first);
-  assert.equal(service.getActiveSession(), first, 'the remaining session becomes active');
-  assert.deepEqual(service.listSessions().map((session) => session.id), [first.getInfo().id]);
+  assert.equal(service.getSession(second.getInfo().id, { scope: GLOBAL }), null);
+  assert.equal(service.getSession(first.getInfo().id, { scope: GLOBAL }), first);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), first, 'the remaining session becomes active');
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), [first.getInfo().id]);
 
-  assert.equal(await service.close(first.getInfo().id), true);
-  assert.equal(service.getActiveSession(), null);
-  assert.deepEqual(service.listSessions(), []);
+  assert.equal(await service.close(first.getInfo().id, { scope: GLOBAL }), true);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), []);
 });
 
 test('SerialLogService: subscribe and write work for any open session', async () => {
@@ -312,7 +316,7 @@ test('SerialLogService: subscribe and write work for any open session', async ()
   const firstId = first.getInfo().id;
 
   const frames = [];
-  const unsubscribe = service.subscribe(firstId, (frame) => frames.push(frame));
+  const unsubscribe = service.subscribe(firstId, (frame) => frames.push(frame), { scope: GLOBAL });
   assert.deepEqual(frames, [
     {
       type: 'snapshot',
@@ -322,15 +326,15 @@ test('SerialLogService: subscribe and write work for any open session', async ()
   ]);
   unsubscribe();
 
-  assert.deepEqual(await service.write(firstId, 'AT\r\n', { source: 'agent' }), { bytesWritten: 4 });
+  assert.deepEqual(await service.write(firstId, 'AT\r\n', { scope: GLOBAL, source: 'agent' }), { bytesWritten: 4 });
   assert.deepEqual(first.writes, [{ data: 'AT\r\n', source: 'agent' }]);
 
   await assert.rejects(
-    service.write('missing', 'AT'),
+    service.write('missing', 'AT', { scope: GLOBAL }),
     (error) => error.code === 'session/not-found',
   );
   assert.throws(
-    () => service.subscribe('missing', () => {}),
+    () => service.subscribe('missing', () => {}, { scope: GLOBAL }),
     (error) => error.code === 'session/not-found',
   );
 });
@@ -388,15 +392,15 @@ test('SerialLogService: real sessions stay independent for RX, TX, list, and dis
   const second = await service.open({ path: 'COM2', baudRate: 9600, kind: 'bridge' });
 
   assert.deepEqual(
-    service.listSessions().map((session) => [session.id, session.path, session.kind, session.state]),
+    service.listSessions({ scope: GLOBAL }).map((session) => [session.id, session.path, session.kind, session.state]),
     [
       [first.getInfo().id, 'COM1', 'native', 'connected'],
       [second.getInfo().id, 'COM2', 'bridge', 'connected'],
     ],
   );
-  assert.equal(service.getActiveSession(), second);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), second);
 
-  await service.write(second.getInfo().id, 'pong\n');
+  await service.write(second.getInfo().id, 'pong\n', { scope: GLOBAL });
   assert.equal(transports[0].writes.length, 0);
   assert.equal(transports[1].writes[0].toString(), 'pong\n');
   assert.deepEqual(second.getSnapshot().lines.map((line) => [line.text, line.source, line.kind]), [
@@ -410,7 +414,7 @@ test('SerialLogService: real sessions stay independent for RX, TX, list, and dis
   await service.dispose();
   assert.equal(transports[0].opened, false);
   assert.equal(transports[1].opened, false);
-  assert.deepEqual(service.listSessions(), []);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), []);
 });
 
 test('SerialLogService: a close timeout keeps the transport available for retry', async () => {
@@ -428,11 +432,11 @@ test('SerialLogService: a close timeout keeps the transport available for retry'
   const session = await service.open({ path: 'COM18', baudRate: 115200 });
   const { id } = session.getInfo();
 
-  await assert.rejects(service.close(id), { code: 'session/close-timeout' });
-  assert.equal(service.getActiveSession(), session);
-  assert.equal(await service.close(id), true);
+  await assert.rejects(service.close(id, { scope: GLOBAL }), { code: 'session/close-timeout' });
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), session);
+  assert.equal(await service.close(id, { scope: GLOBAL }), true);
   assert.equal(closeAttempts, 2);
-  assert.equal(service.getActiveSession(), null);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
 });
 
 test('SerialLogService: subscribe delegates to the active session and reports unknown ids', async () => {
@@ -443,7 +447,7 @@ test('SerialLogService: subscribe delegates to the active session and reports un
 
   const session = await service.open({ path: 'COM1', baudRate: 115200 });
   const frames = [];
-  const unsubscribe = service.subscribe(session.getInfo().id, (frame) => frames.push(frame));
+  const unsubscribe = service.subscribe(session.getInfo().id, (frame) => frames.push(frame), { scope: GLOBAL });
 
   assert.deepEqual(frames, [
     {
@@ -458,7 +462,7 @@ test('SerialLogService: subscribe delegates to the active session and reports un
   ]);
   unsubscribe();
   assert.throws(
-    () => service.subscribe('missing', () => {}),
+    () => service.subscribe('missing', () => {}, { scope: GLOBAL }),
     (error) => error.code === 'session/not-found',
   );
 });
@@ -472,7 +476,7 @@ test('SerialLogService: dispose closes the active session once', async () => {
   const session = await service.open({ path: 'COM1', baudRate: 115200 });
   await service.dispose();
   assert.equal(session.closed, true);
-  assert.equal(service.getActiveSession(), null);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
   await service.dispose();
   assert.deepEqual(events, ['open:serial-log-1', 'close:serial-log-1']);
 });
@@ -489,8 +493,8 @@ test('SerialLogService: dispose closes every open session', async () => {
 
   assert.equal(first.closed, true);
   assert.equal(second.closed, true);
-  assert.equal(service.getActiveSession(), null);
-  assert.deepEqual(service.listSessions(), []);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), []);
   assert.deepEqual(events, [
     'open:serial-log-1',
     'open:serial-log-2',
@@ -515,7 +519,7 @@ test('SerialLogService: open rethrows normalized port errors instead of swallowi
     assert.equal(error.code, 'port/busy');
     return true;
   });
-  assert.equal(service.getActiveSession(), null);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
 });
 
 test('SerialLogService: withFlashSuspended owns suspend, output, workflow events and resume', async () => {
@@ -529,7 +533,7 @@ test('SerialLogService: withFlashSuspended owns suspend, output, workflow events
     flash.output('esptool output');
     flash.event('plan ready', 'plan');
     return { ok: true, action: 'flash' };
-  });
+  }, { scope: GLOBAL });
 
   assert.deepEqual(result, { ok: true, action: 'flash' });
   assert.deepEqual(events, [
@@ -553,7 +557,7 @@ test('SerialLogService: withFlashSuspended resumes when the work throws', async 
   await assert.rejects(
     service.withFlashSuspended('flash', async () => {
       throw new Error('esptool exploded');
-    }),
+    }, { scope: GLOBAL }),
     /esptool exploded/,
   );
   assert.ok(events.includes('suspend:serial-log-1'));
@@ -570,7 +574,7 @@ test('SerialLogService: withFlashSuspended parks a lost device instead of resumi
   await service.withFlashSuspended('flash', async (flash) => {
     flash.markDeviceLost('烧录期间设备离线');
     return { ok: false, error: { code: 'flash/device-lost', message: 'lost' } };
-  });
+  }, { scope: GLOBAL });
 
   assert.equal(events.includes('resume:serial-log-1'), false, 'a lost device must not be resumed');
   assert.ok(events.includes('device-lost:烧录期间设备离线'));
@@ -587,7 +591,7 @@ test('SerialLogService: withFlashSuspended rewrites a successful result when res
     throw new Error('COM7 disappeared');
   };
 
-  const result = await service.withFlashSuspended('flash', async () => ({ ok: true, action: 'flash' }));
+  const result = await service.withFlashSuspended('flash', async () => ({ ok: true, action: 'flash' }), { scope: GLOBAL });
 
   assert.deepEqual(result, {
     ok: false,
@@ -602,7 +606,7 @@ test('SerialLogService: withFlashSuspended fails fast without an active session'
   });
 
   await assert.rejects(
-    service.withFlashSuspended('flash', async () => ({ ok: true })),
+    service.withFlashSuspended('flash', async () => ({ ok: true }), { scope: GLOBAL }),
     (error) => {
       assert.equal(error.code, 'session/not-found');
       return true;
@@ -717,17 +721,17 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
 
   assert.equal(firstSsh.getInfo().id, 'ssh-1');
   assert.equal(secondSsh.getInfo().id, 'ssh-2');
-  assert.equal(service.getSshTerminalSession('ssh-1'), firstSsh);
-  assert.equal(service.getSshTerminalSession('ssh-2'), secondSsh);
-  assert.equal(service.getSshTerminalSession(serial.getInfo().id), null);
-  assert.equal(service.getSession('ssh-2'), secondSsh);
-  assert.equal(service.getActiveSshTerminalSession(), secondSsh);
-  assert.equal(service.setActiveSshTerminal('ssh-1'), true);
-  assert.equal(service.getActiveSshTerminalSession(), firstSsh, 'the panel-selected SSH tab wins over open order');
-  assert.equal(service.setActiveSshTerminal('missing'), false);
-  assert.equal(service.getActiveSession(), serial, 'the latest serial session stays active for serial tools');
-  assert.equal(service.listSessions()[0].transport, undefined, 'serial entries keep their existing shape');
-  assert.deepEqual(service.listSessions()[1], {
+  assert.equal(service.getSshTerminalSession('ssh-1', { scope: GLOBAL }), firstSsh);
+  assert.equal(service.getSshTerminalSession('ssh-2', { scope: GLOBAL }), secondSsh);
+  assert.equal(service.getSshTerminalSession(serial.getInfo().id, { scope: GLOBAL }), null);
+  assert.equal(service.getSession('ssh-2', { scope: GLOBAL }), secondSsh);
+  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), secondSsh);
+  assert.equal(service.setActiveSshTerminal('ssh-1', { scope: GLOBAL }), true);
+  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), firstSsh, 'the panel-selected SSH tab wins over open order');
+  assert.equal(service.setActiveSshTerminal('missing', { scope: GLOBAL }), false);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), serial, 'the latest serial session stays active for serial tools');
+  assert.equal(service.listSessions({ scope: GLOBAL })[0].transport, undefined, 'serial entries keep their existing shape');
+  assert.deepEqual(service.listSessions({ scope: GLOBAL })[1], {
     id: 'ssh-1',
     transport: 'ssh',
     terminal: true,
@@ -737,7 +741,7 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     label: 'alice@example.com',
     state: 'connected',
   });
-  assert.deepEqual(service.listSessions()[2], {
+  assert.deepEqual(service.listSessions({ scope: GLOBAL })[2], {
     id: 'ssh-2',
     transport: 'ssh',
     terminal: true,
@@ -748,10 +752,10 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     state: 'connected',
   });
 
-  assert.equal(await service.close(secondSsh.getInfo().id), true);
+  assert.equal(await service.close(secondSsh.getInfo().id, { scope: GLOBAL }), true);
   assert.equal(secondSsh.closed, true);
-  assert.equal(service.getActiveSession(), serial);
-  assert.equal(service.getActiveSshTerminalSession(), firstSsh);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), serial);
+  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), firstSsh);
 
   await service.dispose();
   assert.equal(serial.closed, true);
@@ -767,17 +771,17 @@ test('SerialLogService: SSH subscriptions and writes reuse the per-session API',
   const id = ssh.getInfo().id;
 
   const frames = [];
-  const unsubscribe = service.subscribe(id, (frame) => frames.push(frame));
+  const unsubscribe = service.subscribe(id, (frame) => frames.push(frame), { scope: GLOBAL });
   assert.equal(frames[0].type, 'snapshot');
   assert.equal(frames[0].session.transport, 'ssh');
   unsubscribe();
 
-  assert.deepEqual(await service.write(id, 'ls\n', { source: 'agent' }), { bytesWritten: 3 });
+  assert.deepEqual(await service.write(id, 'ls\n', { scope: GLOBAL, source: 'agent' }), { bytesWritten: 3 });
   assert.equal(ssh.writes[0].data, 'ls\n');
   assert.equal(ssh.writes[0].source, 'agent');
 
-  await assert.rejects(service.write('missing', 'x'), (error) => error.code === 'session/not-found');
-  assert.throws(() => service.subscribe('missing', () => {}), (error) => error.code === 'session/not-found');
+  await assert.rejects(service.write('missing', 'x', { scope: GLOBAL }), (error) => error.code === 'session/not-found');
+  assert.throws(() => service.subscribe('missing', () => {}, { scope: GLOBAL }), (error) => error.code === 'session/not-found');
   await service.dispose();
 });
 
@@ -814,7 +818,7 @@ test('SerialLogService: onLine forwards data frames only and onSessionEnd fires 
   session.emit({ type: 'data', lines: [{ text: 'new-1' }, { text: 'new-2' }] });
   assert.deepEqual(lines, [`${id}:new-1`, `${id}:new-2`], 'snapshot lines must not be replayed');
 
-  await service.close(id);
+  await service.close(id, { scope: GLOBAL });
   assert.deepEqual(ends, [id]);
 
   offLine();
@@ -837,8 +841,8 @@ test('SerialLogService.write serialises concurrent writes to one session', async
   };
 
   await Promise.all([
-    service.write(session.getInfo().id, 'A'),
-    service.write(session.getInfo().id, 'B'),
+    service.write(session.getInfo().id, 'A', { scope: GLOBAL }),
+    service.write(session.getInfo().id, 'B', { scope: GLOBAL }),
   ]);
 
   assert.deepEqual(order, ['start:A', 'end:A', 'start:B', 'end:B']);

@@ -5,6 +5,10 @@ import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh-terminal-stream.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 function waitFor(predicate, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
@@ -320,14 +324,14 @@ test('SerialLogService: resubscribing to the same session id never creates anoth
   const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', cols: 40, rows: 8 });
   fake.transports[0].emitData('keep-alive');
   const frames = [];
-  const unsubscribe = service.subscribeTerminal(session.id, (frame) => frames.push(frame), { screen: true });
-  const unsubscribeAgain = service.subscribeTerminal(session.id, () => {}, { screen: true });
+  const unsubscribe = service.subscribeTerminal(session.id, (frame) => frames.push(frame), { scope: GLOBAL, screen: true });
+  const unsubscribeAgain = service.subscribeTerminal(session.id, () => {}, { scope: GLOBAL, screen: true });
   await waitFor(() => frames.some((frame) => frame.type === 'screen'));
   assert.equal(fake.transports.length, 1);
   assert.match(frames.find((frame) => frame.type === 'screen').snapshot, /keep-alive/);
   unsubscribe();
   unsubscribeAgain();
-  await service.close(session.id);
+  await service.close(session.id, { scope: GLOBAL });
 });
 
 test('ssh terminal stream: screen-capable reconnect gets the snapshot and no raw replay', async () => {
@@ -361,7 +365,7 @@ test('ssh terminal stream: screen-capable reconnect gets the snapshot and no raw
     .map((payload) => payload.toString('utf8')).join('');
   assert.equal(binary, 'live-only');
   h.cleanup();
-  await h.service.close(h.session.id);
+  await h.service.close(h.session.id, { scope: GLOBAL });
 });
 
 test('ssh terminal stream: legacy subscriber still receives bounded raw replay and ignores the screen frame', async () => {
@@ -387,5 +391,5 @@ test('ssh terminal stream: legacy subscriber still receives bounded raw replay a
     .map((payload) => payload.toString('utf8')).join('');
   assert.equal(binary, 'legacy-replaylegacy-live');
   h.cleanup();
-  await h.service.close(h.session.id);
+  await h.service.close(h.session.id, { scope: GLOBAL });
 });

@@ -4,6 +4,10 @@ import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -44,7 +48,7 @@ test('ssh terminal ownership: human RPC input marks actor human and agent type/k
   assert.equal(state.owner, 'human');
   assert.equal(state.humanActive, true);
   assert.equal(state.active.actor, 'human');
-  const listed = harness.service.listSessions().find((entry) => entry.id === session.id);
+  const listed = harness.service.listSessions({ scope: GLOBAL }).find((entry) => entry.id === session.id);
   assert.equal(listed.input.owner, 'human');
   assert.equal(listed.inputOwner, 'human');
   assert.equal(listed.inputWaiting, 0);

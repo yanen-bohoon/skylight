@@ -256,6 +256,44 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
   );
 });
 
+/**
+ * Every lookup against the session registry is written on one line and names its
+ * scope. A new unscoped lookup is the leak this guard exists for: it would read
+ * as "every project" at exactly the place nobody re-reads.
+ *
+ * Host-internal "all" is spelled out as `resolveScope({ level: 'global' })`.
+ */
+test('architecture: every session-registry lookup carries a scope', () => {
+  const lookup = /#registry\.(?:get|ofKind|session|sessionOfKind|entries|byKind|active)\(([^\n]*)/g;
+  const offenders = [];
+  for (const file of hostFiles()) {
+    const source = readFileSync(file, 'utf8');
+    for (const match of source.matchAll(lookup)) {
+      if (!match[1].includes('scope')) offenders.push(`${relOf(file)}: #registry.${match[1].trim()}`);
+    }
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    "pass a scope descriptor; use resolveScope({ level: 'global' }) where the Host really means every project",
+  );
+});
+
+test('architecture: finding a serial session has exactly one entry', () => {
+  const source = readFileSync(path.join(ROOT, 'host/serial-service.js'), 'utf8');
+  assert.ok(source.includes('findSerialSession('), 'findSerialSession is the serial lookup funnel');
+  assert.ok(
+    !source.includes('getActiveSession'),
+    'a second "which serial session?" entry point is how a lookup forgets its scope; use findSerialSession({ scope })',
+  );
+  const activeSerialLookups = [...source.matchAll(/#registry\.active\(SESSION_KINDS\.SERIAL/g)];
+  assert.equal(
+    activeSerialLookups.length,
+    1,
+    'only findSerialSession may ask the registry for "the latest serial session"',
+  );
+});
+
 test('architecture: the documented L0 list matches the real core', () => {
   const doc = readFileSync(path.join(ROOT, 'docs/ARCHITECTURE.md'), 'utf8');
   const missing = L0_MODULES

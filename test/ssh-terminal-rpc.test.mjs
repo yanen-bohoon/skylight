@@ -5,6 +5,10 @@ import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { waitFor } from './ssh-harness.mjs';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 test('ssh/terminal/input: decodes utf8 and base64 exactly and rejects malformed payloads', async () => {
   const writes = [];
@@ -122,7 +126,7 @@ test('ssh terminal: fake PTY end to end — open, raw in<Tab>, output, snapshot,
   assert.equal(transport.opened, true);
 
   const output = [];
-  const unsubscribe = service.subscribeTerminal(sessionId, (frame) => output.push(frame));
+  const unsubscribe = service.subscribeTerminal(sessionId, (frame) => output.push(frame), { scope: GLOBAL });
   assert.equal(output[0].type, 'ready');
   assert.equal(output[0].rows, 30);
 
@@ -147,7 +151,7 @@ test('ssh terminal: fake PTY end to end — open, raw in<Tab>, output, snapshot,
   assert.equal(transport.writtenText(), 'in\t');
   await waitFor(() => output.filter((frame) => frame.type === 'output').length >= 2);
 
-  const session = service.getSshTerminalSession(sessionId);
+  const session = service.getSshTerminalSession(sessionId, { scope: GLOBAL });
   assert.ok(session);
   const transcript = session.getSnapshot().lines.map((line) => line.text);
   assert.ok(transcript.some((line) => line.includes('init')), `transcript: ${JSON.stringify(transcript)}`);

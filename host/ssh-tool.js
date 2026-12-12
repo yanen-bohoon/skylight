@@ -1,7 +1,7 @@
 import { boundTerminalLines, sanitizeTerminalText, sanitizeTerminalTitle } from './terminal-text.js';
 import { execCommand, isValidRegexSource, waitForTerminal } from './terminal-wait.js';
 import { KEY_NAMES, normalizeKeyName } from './terminal-keys.js';
-import { resolveProjectKey } from './project-scope.js';
+import { resolveScope } from './project-scope.js';
 import {
   executionSessionMeta,
   failure,
@@ -608,10 +608,10 @@ function parseArgs(args = {}) {
   };
 }
 
-function sshSessionInfos(service, projectKey) {
+function sshSessionInfos(service, scope) {
   if (service === null || typeof service !== 'object' || typeof service.listSessions !== 'function') return [];
   try {
-    const sessions = service.listSessions({ projectKey });
+    const sessions = service.listSessions({ scope });
     if (!Array.isArray(sessions)) return [];
     // Terminal sessions are the only SSH sessions, and `list` exposes them
     // to AI through the same id space as serial sessions.
@@ -630,15 +630,15 @@ function sshSessionInfos(service, projectKey) {
  * one function is what keeps project A from reaching a session opened in
  * project B — by id or by "the latest one".
  */
-function resolveSession(service, sessionId, projectKey) {
+function resolveSession(service, sessionId, scope) {
   if (service === null || typeof service !== 'object') return null;
 
   if (sessionId !== null) {
     if (typeof service.getSshTerminalSession === 'function') {
-      const terminal = service.getSshTerminalSession(sessionId, { projectKey });
+      const terminal = service.getSshTerminalSession(sessionId, { scope });
       if (terminal !== null && terminal !== undefined) return terminal;
     }
-    const session = typeof service.getSession === 'function' ? service.getSession(sessionId, { projectKey }) : null;
+    const session = typeof service.getSession === 'function' ? service.getSession(sessionId, { scope }) : null;
     if (session === null || session === undefined) return null;
     const info = sessionInfo(session);
     return info?.transport === 'ssh' ? session : null;
@@ -647,18 +647,18 @@ function resolveSession(service, sessionId, projectKey) {
   // No id: the SSH tab the human is currently showing wins; if the Host has no
   // active hint, fall back to the most recently opened session.
   if (typeof service.getActiveSshTerminalSession === 'function') {
-    const activeTerminal = service.getActiveSshTerminalSession({ projectKey });
+    const activeTerminal = service.getActiveSshTerminalSession({ scope });
     if (activeTerminal !== null && activeTerminal !== undefined) return activeTerminal;
   }
-  const infos = sshSessionInfos(service, projectKey);
+  const infos = sshSessionInfos(service, scope);
   if (infos.length > 0) {
     const id = infos[infos.length - 1].id;
     if (typeof service.getSshTerminalSession === 'function') {
-      const terminal = service.getSshTerminalSession(id, { projectKey });
+      const terminal = service.getSshTerminalSession(id, { scope });
       if (terminal !== null && terminal !== undefined) return terminal;
     }
     if (typeof service.getSession === 'function') {
-      const session = service.getSession(id, { projectKey });
+      const session = service.getSession(id, { scope });
       if (session !== null && session !== undefined) return session;
     }
   }
@@ -840,7 +840,7 @@ function buildTool({ service, sshProfileService = null }) {
       // The project this agent is working in. Resolved to a concrete key, so
       // an agent that does not declare one lands in the default project
       // instead of seeing every project. Every lookup below is filtered by it.
-      const callerScope = resolveProjectKey(executionSessionMeta(exec).projectKey);
+      const callerScope = resolveScope({ ...executionSessionMeta(exec) });
 
       if (values.action === 'profiles') {
         const profileService = sshProfileService ?? service?.sshProfileService ?? null;
@@ -848,7 +848,7 @@ function buildTool({ service, sshProfileService = null }) {
           return { ok: true, action: 'profiles', profiles: [], total: 0 };
         }
         try {
-          const listed = await profileService.list({ projectKey: callerScope });
+          const listed = await profileService.list({ projectKey: callerScope.projectKey });
           const profiles = (Array.isArray(listed?.profiles) ? listed.profiles : []).map((profile) => ({
             id: profile.id,
             alias: profile.alias,
@@ -1221,7 +1221,7 @@ function buildTool({ service, sshProfileService = null }) {
           return failure('ssh/unavailable', 'SSH session service cannot close a session');
         }
         try {
-          const closed = await service.close(id);
+          const closed = await service.close(id, { scope: callerScope });
           if (closed === false) return failure('ssh/not-found', `No active session ${String(id)}`);
           return { ok: true, action: 'close', sessionId: id, closed: true };
         } catch (error) {

@@ -1,3 +1,5 @@
+import { resolveScope } from './project-scope.js';
+
 export const SSH_TERMINAL_STREAM_PATH = '/serialLog/ssh/terminal/stream';
 
 // Raw terminal output is disposable: a slow renderer is skipped instead of
@@ -179,6 +181,8 @@ export function registerSshTerminalStream({
     }
 
     try {
+      // 流也是读：作用域与列表/详情同一套；调用方没给项目就是默认项目。
+      const scope = resolveScope({ projectKey });
       wss.handleUpgrade(request, socket, head, (ws) => {
         let unsubscribe = null;
         let cleanedUp = false;
@@ -311,7 +315,7 @@ export function registerSshTerminalStream({
               return;
             }
             sendJson(ws, frame);
-          }, { screen, projectKey });
+          }, { screen, scope });
         } catch {
           closeWithoutSession(ws);
           cleanup();

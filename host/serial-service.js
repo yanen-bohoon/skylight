@@ -1,5 +1,5 @@
 import { SerialSession, SerialSessionError } from './serial-session.js';
-import { resolveProjectKey } from './project-scope.js';
+import { resolveProjectKey, resolveScope } from './project-scope.js';
 import { ChildProcessSerialTransport } from './serial-transport.js';
 import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
@@ -8,12 +8,32 @@ import { Ssh2PtyTransport } from './ssh-pty.js';
 
 /**
  * Owns every open serial or SSH session for the Host plugin. Sessions are kept
- * in open order. `getActiveSession()` deliberately returns the most recently
- * opened SERIAL session so every existing serial tool and flash workflow keeps
- * its meaning; SSH sessions are addressed by id or through
- * `getActiveSshTerminalSession()`.
+ * in open order. `findSerialSession({ scope })` is the one way to ask "which
+ * serial session?"; SSH sessions are addressed by id or through
+ * `getActiveSshTerminalSession({ scope })`.
  */
 import { originForChannel, resolveSessionOrigin } from './session-origin.js';
+
+/**
+ * Host-internal "every project": the bookkeeping paths manage sessions the Host
+ * already owns (persisting, archiving, presence, teardown) rather than acting
+ * for a caller. It is spelled out at each lookup so an omission cannot read as
+ * "all projects".
+ */
+const GLOBAL_SCOPE = resolveScope({ level: 'global' });
+
+/**
+ * 会话查找必须由调用方先解析作用域再往下传。缺了就是 bug——静默落默认项目
+ * 或落「全部」都是下一次越界事故的起点。
+ */
+function requireScope(scope) {
+  if (scope === null || typeof scope !== 'object' || typeof scope.level !== 'string') {
+    throw new TypeError(
+      "session lookups need a scope descriptor; pass resolveScope({ level: 'global' }) to look across projects",
+    );
+  }
+  return scope;
+}
 
 function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, createdAt } = {}, now = Date.now()) {
   const meta = {};
@@ -158,7 +178,7 @@ export class SerialLogService {
 
   /** 当前打开着写入器的会话 id：清理时绝不删。 */
   listOpenSessionIds() {
-    return this.#registry.entries().map((entry) => entry.id);
+    return this.#registry.entries({ scope: GLOBAL_SCOPE }).map((entry) => entry.id);
   }
 
   /**
@@ -173,7 +193,7 @@ export class SerialLogService {
    */
   async #attachLogPersister(sessionId, session, { path, baudRate }) {
     if (this.#logArchive === null || typeof session.setLinePersister !== 'function') return null;
-    const meta = this.#registry.get(sessionId)?.meta ?? {};
+    const meta = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE })?.meta ?? {};
     const persistToken = 'log-persist';
     let writer;
     try {
@@ -227,20 +247,17 @@ export class SerialLogService {
       || options.managedKey === true;
   }
 
-  /** The most recently opened SERIAL session, or null when none is open. */
-  getActiveSession() {
-    return this.#registry.active(SESSION_KINDS.SERIAL)?.session ?? null;
-  }
-
   /**
-   * Describe every open session in open order. Serial entries keep their
-   * existing framing fields; SSH entries are tagged with `transport: 'ssh'`.
+   * Describe every open session in the caller's scope, in open order. Serial
+   * entries keep their existing framing fields; SSH entries are tagged with
+   * `transport: 'ssh'`.
    *
+   * @param {{ scope: { level: string, projectKey: string } }} options
    * @returns {Array<object>}
    */
-  listSessions({ projectKey, scope } = {}) {
+  listSessions({ scope } = {}) {
     const sessions = [];
-    for (const { kind: sessionKind, session, meta } of this.#registry.entries({ scope: scope ?? projectKey })) {
+    for (const { kind: sessionKind, session, meta } of this.#registry.entries({ scope: requireScope(scope) })) {
       const info = typeof session?.getInfo === 'function' ? session.getInfo() : {};
       const state = typeof session?.getState === 'function' ? session.getState() : null;
       if (sessionKind === SESSION_KINDS.SSH_TERMINAL) {
@@ -319,30 +336,33 @@ export class SerialLogService {
 
   /**
    * @param {string} sessionId
+   * @param {{ scope: { level: string, projectKey: string } }} options
    * @returns {SerialSession | SshTerminalSession | null}
    */
-  getSession(sessionId, { projectKey, scope } = {}) {
-    return this.#registry.session(sessionId, { scope: scope ?? projectKey });
+  getSession(sessionId, { scope } = {}) {
+    return this.#registry.session(sessionId, { scope: requireScope(scope) });
   }
 
   /**
    * @param {string} sessionId
+   * @param {{ scope: { level: string, projectKey: string } }} options
    * @returns {SshTerminalSession | null}
    */
-  getSshTerminalSession(sessionId, { projectKey, scope } = {}) {
-    return this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: scope ?? projectKey });
+  getSshTerminalSession(sessionId, { scope } = {}) {
+    return this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: requireScope(scope) });
   }
 
-  /** The most recently opened SSH terminal session, or null when none is open. */
-  getActiveSshTerminalSession({ projectKey, scope } = {}) {
-    const key = typeof projectKey === 'string' ? projectKey : '';
+  /** The most recently opened SSH terminal session in the caller's scope, or null. */
+  getActiveSshTerminalSession({ scope } = {}) {
+    const resolved = requireScope(scope);
+    const key = resolved.projectKey;
     const preferred = this.#activeSshByProject.get(key);
     if (preferred !== undefined) {
-      const session = this.#registry.sessionOfKind(preferred, SESSION_KINDS.SSH_TERMINAL, { scope: scope ?? projectKey });
+      const session = this.#registry.sessionOfKind(preferred, SESSION_KINDS.SSH_TERMINAL, { scope: resolved });
       if (session !== null) return session;
       this.#activeSshByProject.delete(key);
     }
-    return this.#registry.active(SESSION_KINDS.SSH_TERMINAL, { scope: scope ?? projectKey })?.session ?? null;
+    return this.#registry.active(SESSION_KINDS.SSH_TERMINAL, { scope: resolved })?.session ?? null;
   }
 
   /**
@@ -351,14 +371,15 @@ export class SerialLogService {
    * rather than whichever one happened to open last.
    *
    * @param {string} sessionId
-   * @param {{ projectKey?: string }} [options]
+   * @param {{ scope: { level: string, projectKey: string } }} options
    * @returns {boolean}
    */
-  setActiveSshTerminal(sessionId, { projectKey } = {}) {
+  setActiveSshTerminal(sessionId, { scope } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return false;
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: projectKey });
+    const resolved = requireScope(scope);
+    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: resolved });
     if (session === null) return false;
-    this.#activeSshByProject.set(typeof projectKey === 'string' ? projectKey : '', sessionId);
+    this.#activeSshByProject.set(resolved.projectKey, sessionId);
     return true;
   }
 
@@ -440,7 +461,7 @@ export class SerialLogService {
 
     if (hasPath) {
       const normalizedPath = path.trim().toUpperCase();
-      for (const { session: existing } of this.#registry.byKind(SESSION_KINDS.SERIAL)) {
+      for (const { session: existing } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE })) {
         const info = typeof existing.getInfo === 'function' ? existing.getInfo() : null;
         if (info === null || typeof info.path !== 'string' || info.path.length === 0) continue;
         if (info.path.trim().toUpperCase() !== normalizedPath) continue;
@@ -569,29 +590,36 @@ export class SerialLogService {
   }
 
   /**
-   * Find a serial session by id, stable id, or fall back to the active one.
-   * Used by `serial_session wait-online` to prefer an existing session.
+   * Find a serial session by id, by stable id, or as "the latest one in this
+   * scope". This is the only place that answers "which serial session?", so the
+   * scope cannot be forgotten by one of the callers.
+   *
+   * It never returns an SSH session: a serial action addresses a serial port.
+   *
+   * @param {{ sessionId?: string, stableId?: string, scope: object }} options
+   * @returns {SerialSession | null}
    */
-  findSerialSession({ sessionId, stableId } = {}) {
+  findSerialSession({ sessionId, stableId, scope } = {}) {
+    const resolved = requireScope(scope);
     if (typeof sessionId === 'string' && sessionId.length > 0) {
-      return this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SERIAL);
+      return this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SERIAL, { scope: resolved });
     }
     if (typeof stableId === 'string' && stableId.length > 0) {
-      for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL)) {
+      for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: resolved })) {
         const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
         if (info?.stableId === stableId) return session;
       }
       return null;
     }
-    return this.getActiveSession();
+    return this.#registry.active(SESSION_KINDS.SERIAL, { scope: resolved })?.session ?? null;
   }
 
   /**
    * Report a device loss that happened during a flash operation so an
    * intermittent session can move to waiting-device instead of tearing down.
    */
-  async noteDeviceLost(reason) {
-    const session = this.getActiveSession();
+  async noteDeviceLost(reason, { scope } = {}) {
+    const session = this.findSerialSession({ scope });
     if (session === null) return null;
     if (typeof session.noteDeviceLost === 'function') await session.noteDeviceLost(reason);
     return session;
@@ -725,14 +753,14 @@ export class SerialLogService {
    *
    * @param {string} sessionId
    * @param {(frame: object) => void} listener
-   * @param {{screen?: boolean}} [options] `screen: true` asks for the
-   *   serialized screen frame before live output and skips raw replay.
+   * @param {{scope: object, screen?: boolean}} [options] `screen: true` asks for
+   *   the serialized screen frame before live output and skips raw replay.
    * @returns {() => void}
    */
   subscribeTerminal(sessionId, listener, options = {}) {
     // A stream is a read: the same scope that hides a session from the list must
     // keep its output from being streamed to a caller who guessed the id.
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: options.scope ?? options.projectKey });
+    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: requireScope(options.scope) });
     if (session === null
       || typeof session.subscribeOutput !== 'function') {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
@@ -745,11 +773,13 @@ export class SerialLogService {
    * The values are cumulative for the session lifetime and include replay
    * limits/drops and live output skipped for slow WebSocket consumers.
    *
+   * Host-internal: the id came from a lookup the caller already scoped.
+   *
    * @param {string} sessionId
    * @returns {object}
    */
   getTerminalStats(sessionId) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL);
+    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
@@ -760,12 +790,14 @@ export class SerialLogService {
    * Record live output skipped for one slow terminal WebSocket consumer on the
    * owning session. Other sessions keep independent counters and buffers.
    *
+   * Host-internal, like `getTerminalStats`.
+   *
    * @param {string} sessionId
    * @param {number} bytes
    * @returns {boolean}
    */
   noteTerminalOutputDropped(sessionId, bytes) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL);
+    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
     if (session === null
       || typeof session.noteOutputDropped !== 'function') {
       return false;
@@ -776,12 +808,14 @@ export class SerialLogService {
   /**
    * Read a bounded headless-screen snapshot from one SSH terminal session.
    *
+   * Host-internal: the id came from a lookup the caller already scoped.
+   *
    * @param {string} sessionId
    * @param {{maxRows?: number, maxChars?: number}} [options]
    * @returns {Promise<object>}
    */
   async getTerminalSnapshot(sessionId, options = {}) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL);
+    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError(
         'session/not-found',
@@ -809,7 +843,7 @@ export class SerialLogService {
    * @returns {Promise<{bytesWritten: number}>}
    */
   async writeTerminalInput(sessionId, data, options = {}) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL);
+    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
@@ -829,7 +863,7 @@ export class SerialLogService {
    * @returns {{cols: number, rows: number, changed: boolean}}
    */
   resizeTerminal(sessionId, cols, rows) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL);
+    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
@@ -842,7 +876,7 @@ export class SerialLogService {
    */
   async #buildSshTerminalArchive(session) {
     const info = typeof session.getInfo === 'function' ? (session.getInfo() ?? {}) : {};
-    const meta = this.#registry.get(info.id)?.meta ?? {};
+    const meta = this.#registry.get(info.id, { scope: GLOBAL_SCOPE })?.meta ?? {};
     let snapshot = null;
     let ansi = '';
     try {
@@ -906,7 +940,7 @@ export class SerialLogService {
 
   /** Archive the current terminal session without closing it. */
   async archiveSshTerminal(sessionId) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL);
+    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
@@ -927,13 +961,17 @@ export class SerialLogService {
 
   /**
    * Close the session with `sessionId`. Other sessions stay open. Returns
-   * false when the id is unknown.
+   * false when the id is unknown *or* out of the caller's scope: an out-of-scope
+   * id must look exactly like a guessed id, so the shape is unchanged and no new
+   * error code is invented.
    *
    * @param {string} sessionId
+   * @param {{ scope: object }} options
    * @returns {Promise<boolean>}
    */
-  async close(sessionId) {
-    const entry = this.#registry.get(sessionId);
+  async close(sessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    const entry = this.#registry.get(sessionId, { scope: resolved });
     if (entry === null) return false;
     const { kind, session } = entry;
 
@@ -971,13 +1009,12 @@ export class SerialLogService {
    *
    * @param {string} sessionId
    * @param {(frame: object) => void} listener
+   * @param {{ scope: object }} options
    * @returns {() => void}
    */
-  subscribe(sessionId, listener, { projectKey, scope } = {}) {
-    // A stream is a session's data, so it is scoped like every other read:
-    // omitting the key means the default project, never every project.
-    const resolved = scope ?? resolveProjectKey(projectKey);
-    const session = this.#registry.session(sessionId, { scope: resolved });
+  subscribe(sessionId, listener, { scope } = {}) {
+    // A stream is a session's data, so it is scoped like every other read.
+    const session = this.#registry.session(sessionId, { scope: requireScope(scope) });
     if (session === null) {
       throw new SerialSessionError('session/not-found', `No active session ${sessionId}`);
     }
@@ -994,26 +1031,27 @@ export class SerialLogService {
    * @param {string} sessionId
    * @param {string} consumerToken
    * @param {boolean} stalled
+   * @param {{ scope: object }} options
    * @returns {boolean} 这一次调用是否真的改变了读取状态
    */
-  setConsumerBackpressure(sessionId, consumerToken, stalled, { projectKey, scope } = {}) {
-    const resolved = scope ?? resolveProjectKey(projectKey);
-    const session = this.#registry.session(sessionId, { scope: resolved });
+  setConsumerBackpressure(sessionId, consumerToken, stalled, { scope } = {}) {
+    const session = this.#registry.session(sessionId, { scope: requireScope(scope) });
     if (session === null) return false;
     if (stalled === true) return session.holdReading?.(consumerToken) === true;
     return session.releaseReading?.(consumerToken) === true;
   }
 
   /**
-   * Write bytes to one open session.
+   * Write bytes to one open session. An out-of-scope id fails exactly like an
+   * unknown one: `session/not-found`.
    *
    * @param {string} sessionId
    * @param {string | Buffer | Uint8Array} data
-   * @param {{source?: string}} [options]
+   * @param {{ scope: object, source?: string }} options
    * @returns {Promise<{bytesWritten: number}>}
    */
-  async write(sessionId, data, { source = 'human' } = {}) {
-    const session = this.#registry.session(sessionId);
+  async write(sessionId, data, { scope, source = 'human' } = {}) {
+    const session = this.#registry.session(sessionId, { scope: requireScope(scope) });
     if (session === null) {
       throw new SerialSessionError('session/not-found', `No active session ${sessionId}`);
     }
@@ -1036,9 +1074,9 @@ export class SerialLogService {
     }
   }
 
-  /** Append an AI workflow event to the active session's shared buffer. */
-  appendWorkflowEvent(text, kind) {
-    const session = this.getActiveSession();
+  /** Append an AI workflow event to the active serial session of this scope. */
+  appendWorkflowEvent(text, kind, { scope } = {}) {
+    const session = this.findSerialSession({ scope });
     if (session === null) return;
     session.appendWorkflowEvent(text, kind);
   }
@@ -1060,14 +1098,16 @@ export class SerialLogService {
    *   event: (text: string, kind?: string) => void,
    *   markDeviceLost: (reason?: string) => void,
    * }) => Promise<any>} work
+   * @param {{ scope: object }} options the caller's project; flashing never
+   *   takes over another project's session
    * @returns {Promise<any>} `work`'s result, rewritten to a `flash/resume-failed`
    *   failure when the work succeeded but the session could not be resumed.
    */
-  async withFlashSuspended(label, work) {
+  async withFlashSuspended(label, work, { scope } = {}) {
     const action = typeof label === 'string' && label.trim() !== '' ? label.trim() : 'flash';
     if (typeof work !== 'function') throw new TypeError('withFlashSuspended needs a function to run');
 
-    const session = this.getActiveSession();
+    const session = this.findSerialSession({ scope });
     if (session === null) {
       throw new SerialSessionError('session/not-found', '请先在 Serial Log 面板连接设备');
     }
@@ -1218,7 +1258,7 @@ export class SerialLogService {
     const stableIds = new Set(ports
       .filter(port => port !== null && typeof port === 'object' && typeof port.stableId === 'string')
       .map(port => port.stableId));
-    for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL)) {
+    for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE })) {
       if (typeof session.noteDeviceLost !== 'function') continue;
       const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
       if (info === null || (info.state !== 'connected' && info.state !== 'connecting')) continue;
@@ -1240,7 +1280,7 @@ export class SerialLogService {
       clearInterval(this.#presenceTimer);
       this.#presenceTimer = null;
     }
-    const entries = this.#registry.entries();
+    const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
     this.#registry.clear();
     for (const { id: sessionId, session } of entries) {
       if (typeof sessionId === 'string') {

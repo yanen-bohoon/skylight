@@ -1,5 +1,5 @@
 import { normalizeLevel, parseEspLogLine } from './esp-log.js';
-import { failure, sessionInfo, sessionState, sessionStats, snapshotOf } from './operation-result.js';
+import { executionScope, failure, sessionInfo, sessionState, sessionStats, snapshotOf } from './operation-result.js';
 
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 500;
@@ -191,7 +191,7 @@ function resultBase(session, snapshot) {
   };
 }
 
-function buildTool({ catalog, service }) {
+function buildTool({ catalog, service, resolveCallerScope }) {
   const tool = {
     name: 'serial_log',
     description: TOOL_DESCRIPTION,
@@ -206,6 +206,8 @@ function buildTool({ catalog, service }) {
       const parsed = parseArgs(args);
       if (!parsed.ok) return parsed.result;
       const filters = parsed.value;
+      // The project this agent is working in. Every lookup below is filtered by it.
+      const scope = executionScope(exec, resolveCallerScope);
 
       if (filters.action === 'ports') {
         if (catalog === null || typeof catalog?.list !== 'function') {
@@ -225,7 +227,7 @@ function buildTool({ catalog, service }) {
         }
       }
 
-      const active = typeof service?.getActiveSession === 'function' ? service.getActiveSession() : null;
+      const active = typeof service?.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
       if (active === null) return noSession();
       const info = sessionInfo(active);
       if (filters.portStableId !== null && info?.stableId !== filters.portStableId) {
@@ -473,11 +475,11 @@ function waitForMatch({
 /**
  * Build the read-only `serial_log` agent tool definition.
  *
- * @param {{ catalog?: { list: Function }, service?: { getActiveSession: Function } }} deps
+ * @param {{ catalog?: { list: Function }, service?: object, resolveCallerScope?: Function }} deps
  * @returns {object}
  */
-export function createSerialLogTool({ catalog, service } = {}) {
-  return buildTool({ catalog: catalog ?? null, service: service ?? null });
+export function createSerialLogTool({ catalog, service, resolveCallerScope = null } = {}) {
+  return buildTool({ catalog: catalog ?? null, service: service ?? null, resolveCallerScope });
 }
 
 /**
@@ -486,7 +488,7 @@ export function createSerialLogTool({ catalog, service } = {}) {
  * plugin continues to work.
  *
  * @param {object} ctx
- * @param {{ catalog?: { list: Function }, service?: { getActiveSession: Function } }} deps
+ * @param {{ catalog?: { list: Function }, service?: object, resolveCallerScope?: Function }} deps
  * @returns {unknown}
  */
 export function registerSerialLogTool(ctx, deps = {}) {

@@ -4,6 +4,10 @@ import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
+import { resolveScope } from '../host/project-scope.js';
+
+// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
+const GLOBAL = resolveScope({ level: 'global' });
 
 function createTerminalService(overrides = {}) {
   const fake = createFakeTerminalTransportFactory();
@@ -26,18 +30,18 @@ test('SerialLogService: openSshTerminal lists terminal metadata', async () => {
   assert.equal(session.getInfo().cols, 100);
   assert.equal(session.getInfo().rows, 40);
 
-  const listed = service.listSessions();
+  const listed = service.listSessions({ scope: GLOBAL });
   assert.equal(listed.length, 1);
   assert.equal(listed[0].transport, 'ssh');
   assert.equal(listed[0].terminal, true);
   assert.equal(listed[0].cols, 100);
   assert.equal(listed[0].rows, 40);
 
-  assert.equal(service.getSshTerminalSession(session.id), session);
-  assert.equal(service.getActiveSshTerminalSession(), session);
+  assert.equal(service.getSshTerminalSession(session.id, { scope: GLOBAL }), session);
+  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), session);
 
   const frames = [];
-  const unsubscribe = service.subscribeTerminal(session.id, (frame) => frames.push(frame));
+  const unsubscribe = service.subscribeTerminal(session.id, (frame) => frames.push(frame), { scope: GLOBAL });
   assert.equal(frames[0].type, 'ready');
   fake.transports[0].emitData('prompt$ ');
   assert.ok(frames.some((frame) => frame.type === 'output' && frame.chunk.toString('utf8') === 'prompt$ '));
@@ -48,9 +52,9 @@ test('SerialLogService: openSshTerminal lists terminal metadata', async () => {
   assert.deepEqual(fake.transports[0].resizes, [[132, 43]]);
   unsubscribe();
 
-  assert.equal(await service.close(session.id), true);
+  assert.equal(await service.close(session.id, { scope: GLOBAL }), true);
   assert.equal(fake.transports[0].closed, true);
-  assert.equal(service.getSshTerminalSession(session.id), null);
+  assert.equal(service.getSshTerminalSession(session.id, { scope: GLOBAL }), null);
 });
 
 test('SerialLogService: ssh_terminal list exposes terminal sessions for AI snapshot access', async () => {
@@ -131,9 +135,9 @@ test('SerialLogService: terminal session errors are stable and a failed terminal
     assert.equal(error.code, 'ssh/auth-failed');
     return true;
   });
-  assert.deepEqual(service.listSessions(), []);
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), []);
 
-  assert.throws(() => service.subscribeTerminal('missing', () => {}), (error) => error.code === 'session/not-found');
+  assert.throws(() => service.subscribeTerminal('missing', () => {}, { scope: GLOBAL }), (error) => error.code === 'session/not-found');
   await assert.rejects(service.writeTerminalInput('missing', 'x'), (error) => error.code === 'session/not-found');
   assert.throws(() => service.resizeTerminal('missing', 80, 24), (error) => error.code === 'session/not-found');
 });
