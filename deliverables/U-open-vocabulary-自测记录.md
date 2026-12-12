@@ -1,6 +1,6 @@
 # 自测记录 · U-open-vocabulary 串口打开入参词汇统一（item 34）
 
-分支：`open-vocabulary`（从 main `979fe7a` 切出）
+分支：`open-vocabulary`（基于 main `5beb343`；分支最初切自 `979fe7a`，评审后已 rebase）
 工作区：`/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/open-vocabulary`
 未 push、未开 PR。
 
@@ -15,13 +15,13 @@
 
 | # | 验收标准 | 自测方法 | 结果 | 证据 |
 |---|---|---|---|---|
-| 1 | `serial-open-options.js` 升格为唯一词汇表：校验 + 默认值 + 归一，一个函数产出 service 可直接用的 options；不新建模块 | 读代码 + `test/serial-open-vocabulary.test.mjs` 直接调用 `parseSerialOpenOptions` | 通过 | `parseSerialOpenOptions({path:' COM3 '})` → `{ok:true, options:{baudRate:115200, path:'COM3'}}`；模块无 `fs/net/child_process/npm` import |
+| 1 | `serial-open-options.js` 升格为唯一词汇表：校验 + 默认值 + 归一，一个函数产出 service 可直接用的 options；不新建模块 | 读代码 + `test/serial-open-vocabulary.test.mjs` 直接调用 `parseSerialOpenOptions` | 通过 | 入口层唯一：四个打开入口全部只调 `parseSerialOpenOptions`；服务层直调保护另见 §八#3。`parseSerialOpenOptions({path:' COM3 '})` → `{ok:true, options:{baudRate:115200, path:'COM3'}}`；模块无 `fs/net/child_process/npm` import |
 | 2 | 词汇表是 L0 纯函数，只做形状与取值裁决 | `test/architecture.test.mjs` 的 L0 依赖方向守卫 | 通过 | L0 18 条守卫全绿；`serial-open-options.js` 零 import |
 | 3 | RPC 认的全部字段（含 framing）工具侧也认 | 字段矩阵 17 字段 × 合法/非法/缺省 × 4 入口 | 通过 | 表驱动用例 3/3 绿；7E1 专项用例绿 |
 | 4 | CLI 不加新参数，服务端按同一套规则校验它发来的字段 | `scripts/serial-cli.mjs` 未改；CLI 桥接收词汇表结果 | 通过 | `git diff -- scripts/serial-cli.mjs` 为空；表驱动 CLI 列覆盖合法/非法/缺省 |
 | 5 | 默认值只在词汇表一处（baud 115200 等） | `grep -rn 115200 host/ index.js`；枚举 grep | 通过 | `host/` 中唯一默认值在 `serial-open-options.js:12`，其余是注释里的说明文字；framing 枚举只在词汇表定义，其它模块 import |
 | 6 | RPC 不再强制 baud，缺省取 115200 | 表驱动 `baudRate/omitted` + 既有 RPC 用例 | 通过 | 四入口缺省均落 `baudRate=115200`；`{}` 仍因缺 path 被拒 |
-| 7 | 严格度按 RPC 规则，四入口结论一致 | 表驱动每行比较 `{ok, code, message}` | 通过 | 17×3 行全部一致；拒绝码统一 `session/validation-failed` |
+| 7 | 严格度按最严那套：字段集取 RPC，`reconnectDelaysMs` 取工具旧规则（非负整数） | 表驱动每行比较 `{ok, code, message}`；另测 `[10, 1.5]` | 通过 | 17×3 行全部一致；拒绝码统一 `session/validation-failed`；`[10, 1.5]` 四入口同拒、同文案 |
 | 8 | 错误形状不变，各入口回自己的码，文案由词汇表唯一给出 | 表驱动断言 code 集合 + message 集合大小=1 | 通过 | RPC/工具/CLI 桥均 `session/validation-failed`；消息逐字相同 |
 | 9 | 删除入口里重复的 baud/framing/kind/stableId/reconnectDelays 校验与默认值 | diff + `grep` | 通过 | `rpc.js` 删除 124 行 `validateOpenPayload`；`session-tool.js` 删除本地常量与逐字段校验；bridge 改为词汇表 |
 | 10 | 保留 `createSerialOpenOptions` 拼 serialport 参数的能力 | `test/child-transport.test.mjs` | 通过 | 原用例不改仍绿（含 `{path:'COM18'}` → `baudRate:115200, autoOpen:false`） |
@@ -48,7 +48,7 @@
 | presencePolicy | intermittent | mark | 不输出（服务按 strict） | 枚举 strict/intermittent |
 | absenceTimeoutMs | 500 | -1 / 1.5 | 不输出 | 非负整数 |
 | waitForDeviceMs | 500 | 1.5 | 不输出 | 非负整数 |
-| reconnectDelaysMs | `[10,20]` | `[]` / 含非数字 / 负数 | 不输出 | 非空数组，非负有限数（RPC 规则） |
+| reconnectDelaysMs | `[10,20]` | `[]` / `[10,1.5]` / 含非数字 / 负数 | 不输出 | 非空数组，元素为非负整数（最严口径；RPC 旧规则收小数，现收紧） |
 | maxLines | 500 | 0 / 字符串 | 不输出 | 正整数 |
 | maxBytes | 65536 | `'1024'` | 不输出 | 正整数 |
 | dataBits | 7 | 4 / 9 / `'8'` | 不输出（服务默认 8） | 5/6/7/8 |
@@ -71,7 +71,7 @@
 - `absenceTimeoutMs must be a non-negative integer`
 - `waitForDeviceMs must be a non-negative integer`
 - `reconnectDelaysMs must be a non-empty array`
-- `reconnectDelaysMs must contain non-negative numbers`
+- `reconnectDelaysMs must contain non-negative integers`
 - `maxLines must be a positive integer`
 - `maxBytes must be a positive integer`
 - `dataBits must be 5, 6, 7, or 8`
@@ -88,13 +88,15 @@
 | 1 | RPC `session/open` | 不传 `baudRate` 现在成功，取 115200 | 以前返回 400 `session/validation-failed` |
 | 2 | Agent 工具 `serial_session` | 开始接受 `dataBits/parity/stopBits/flow/rts/dtr/maxLines/maxBytes` | 以前 framing 静默丢弃；现在 AI 能开 7E1 |
 | 3 | CLI 桥 `open` | 非法值现在被拒，回 `session/validation-failed` + HTTP 400 | 以前零校验透传，错误可能落到 `port/open-failed` 或 `cli/failed` |
-| 4 | 四入口 | 拒绝文案统一为词汇表的一套（RPC 原有文案为准） | 工具原来的 `baudRate must be…`、`open requires a non-empty portPath` 等不再出现 |
+| 4 | 四入口 | 拒绝文案统一为词汇表的一套（除 baudRate 一句外与 RPC 旧文案逐字相同） | 其余 19 句与 RPC 旧文案逐字相同；baudRate 一句的变化单列在 #12。工具原来的 `open requires a non-empty portPath` 等不再出现 |
 | 5 | Agent 工具 | `stableId: ''` 现在被拒 | 以前 trim 后当没传，容忍空串；按 RPC 严格度统一 |
-| 6 | Agent 工具 | `reconnectDelaysMs` 接受非负有限数（含小数） | 以前只收整数；按 RPC 规则统一，工具 schema 的 items 由 integer 改为 number |
+| 6 | RPC `session/open` | `reconnectDelaysMs` 收紧为非负整数数组 | RPC 以前收非负有限数（含 `[10, 1.5]`），现在同工具旧规则拒非整数；这是收紧，不是放宽。工具 schema 的 items 保持 `integer`；按冻结决定 4「最严那套」统一 |
 | 7 | Agent 工具 | 非 open 动作不再校验与动作无关的 open 字段 | 例如 `{action:'status', baudRate:0}` 以前报校验错，现在忽略该字段；open 请求本身的严格度不变 |
 | 8 | Agent 工具 wait-online | 仅在可能按设备身份查/建会话时校验 open 字段 | 纯 `sessionId` 查询保持原来的 `session/not-found` 路径；建会话固定 intermittent + waitForDeviceMs=0，走同一词汇表 |
 | 9 | CLI 桥原始 JSON | `kind/waitForDeviceMs/maxLines/maxBytes` 若出现在 payload 中会被校验并下传 | CLI 命令行没有新增参数，`scripts/serial-cli.mjs` 仍只发原来的字段；这是服务端接受集合与 RPC 对齐 |
 | 10 | flash-tool / read-backpressure | 仅把 `115200` 字面量改为 import 词汇表常量 | 无行为变化；用于满足「默认值只有一处」的 grep 约束 |
+| 11 | Agent 工具 wait-online | `presencePolicy:'strict'` 且无 path 时，错误码由 `session/not-found` 变为 `session/validation-failed` | 改前该组合先落到「找不到会话」；改后按打开词汇表先判缺 path。语义更准，保留；这是**错误码变化**（不只是文案），特此申报 |
+| 12 | RPC `session/open` | `baudRate` 非法时文案由 `session/open requires a positive integer baudRate` 改为 `session/open baudRate must be a positive integer` | 文案统一的唯一例外：新句采用工具旧措辞。有客户端按字符串匹配拒绝文案时需注意 |
 
 ## 四、异常场景自测
 
@@ -111,8 +113,10 @@
 | 既有 service.open 直调省略 framing | 仍由 SerialSession 默认 8N1 none | 通过（既有 serial-service 用例未改） |
 | `createSerialOpenOptions({path})` | 仍返回 `baudRate:115200, autoOpen:false` | 通过（既有 child-transport 用例未改） |
 | 词汇表 shape 错误（null/数组） | 拒，`payload must be an object` | 通过 |
+| RPC 发 `reconnectDelaysMs:[10,1.5]` | 拒，`session/validation-failed` + `must contain non-negative integers`；四入口同拒 | 通过（新增表驱动 + 探针） |
+| wait-online + `presencePolicy:'strict'`、无 path | `session/validation-failed`（改前 `session/not-found`；已在 §三#11 申报） | 通过（探针实测 `code=session/validation-failed`） |
 
-## 五、红-绿证据
+## 五、红-绿证据（rebase 前）
 
 ### 红（先写用例，未实现词汇表）
 
@@ -142,7 +146,7 @@ $ node --test test/architecture.test.mjs
 ℹ tests 18  ℹ pass 18  ℹ fail 0
 ```
 
-### 受影响既有用例
+### 受影响既有用例（rebase 后重取）
 
 ```text
 $ node --test test/session-tool.test.mjs test/intermittent-tools.test.mjs \
@@ -151,7 +155,7 @@ $ node --test test/session-tool.test.mjs test/intermittent-tools.test.mjs \
 ℹ tests 148  ℹ pass 148  ℹ fail 0
 ```
 
-### 全量 `npm test`
+### 全量 `npm test`（rebase 前，WSL 实测）
 
 ```text
 ℹ tests 976
@@ -173,6 +177,60 @@ $ node --test test/session-tool.test.mjs test/intermittent-tools.test.mjs \
    Linux/WSL 下期望路径不成立。
 3. 基线（改动前）同一轮是 972 tests / 966 pass / 6 fail；多出的一条
    `断流判据` 是 3.4s 时序抖动，本次已通过。基线另 5 条与本次完全相同。
+
+### rebase 后复测（main `5beb343`）
+
+评审把分支 rebase 到 main `5beb343`，树差只有 `serial-session.js` 补回一行 `import {`（见评审报告 §四）。
+基线数字以 rebase 后的树为准：
+
+```text
+# 协调者 / 评审环境（canonical）
+ℹ tests 992
+ℹ pass 992
+ℹ fail 0
+```
+
+本 WSL 环境用同一命令复跑 rebase 后基线为 `992 tests / 986 pass / 6 fail`，6 条全部是已知环境项或已知抖动，
+与本次代码无关：3 条 `encoding.test.mjs` 的 git 属性用例（worktree `.git` 指针是 Windows 路径）、
+2 条 `serial-cli-launcher.test.mjs` 的 Windows-only TEMP/TMP 用例、1 条 `断流判据` 时序抖动。
+下面「修复后复测」给出最终数字；两套环境数字并列，不混用。
+
+修复 B1/B2 后本环境实测：
+
+```text
+$ node --test --test-isolation=none \
+    test/serial-open-vocabulary.test.mjs test/architecture.test.mjs \
+    test/session-tool.test.mjs test/intermittent-tools.test.mjs \
+    test/host-rpc.test.mjs test/serial-cli-bridge.test.mjs \
+    test/serial-service.test.mjs test/project-isolation.test.mjs \
+    test/child-transport.test.mjs test/flash-tool.test.mjs
+ℹ tests 169
+ℹ pass 169
+ℹ fail 0
+```
+
+其中词汇表用例 3/3、架构守卫 18/18、受影响既有用例 148/148（rebase 后重取）。
+`reconnectDelaysMs:[10,1.5]` 已在四个入口同拒并共用整数文案；`wait-online + strict 无 path`
+探针实测 `session/validation-failed`。
+
+修复后全量 `npm test`（本 WSL 环境，最终一轮）：
+
+```text
+ℹ tests 992
+ℹ suites 0
+ℹ pass 985
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 102137.058412
+```
+
+7 条失败均与本次 diff 无关，且都在已知清单内：5 条稳定环境项（3 条 `encoding` 的 git 属性用例、
+2 条 `serial-cli-launcher` 的 Windows-only TEMP/TMP 用例）＋ 2 条时序抖动
+（`断流判据`，以及评审报告 §六/N9 已定量分析的 `暂停溢出`）。`暂停溢出` 单跑
+`test/dropped-ledger.test.mjs` 为 10/10 全绿；本轮全量并发下才触发。协调者/评审环境
+（无该 WSL 指针与 Windows 语义限制）的 canonical 结果仍是 `992 / 992 / 0`。
 
 ## 六、架构守卫与变异证明
 
@@ -238,13 +296,14 @@ RESTORED_EXIT:0
    `serial-cli-bridge` 用例覆盖的路径。
 3. **服务层仍保留防御性校验**：`serial-service.open()` 对 presencePolicy/path/absence/
    reconnect 的检查是内部不变量，保护直接调用 service 的测试与未来入口；「打开请求」的
-   入口校验已全部收口到词汇表（守卫扫 `host/` 与 `index.js`）。
+   入口校验已全部收口到词汇表（守卫扫 `host/` 与 `index.js`）。此外
+   `serial-service.js:419-437`、`serial-transport.js:636`、`flash-tool.js:125` 各有一处同规则
+   副本，从四个入口不可达、非本卡引入；按协调者裁定本卡不动，另开「守卫盲区」卡处理。
 4. **serial-session / serial-transport 的对象默认值仍在应用侧生效**：默认值常量已只在
    词汇表定义，二者 import 使用；它们不是请求解析器，直接 `service.open()` 的调用者仍
    享受兜底默认（既有行为未变）。
 5. **`index.js` 没有直传 open**：任务里的第四入口条件不成立，已在验收表标注；表驱动
    的第四列因此使用 wait-online 建会话（真实存在的第四条解析路径）。
-6. **本地文档**：`docs/ARCHITECTURE.md`、`docs/DETAIL.md`、`CONTEXT.md` 被 `.gitignore`
-   忽略，从主仓拷贝供测试与阅读；ARCHITECTURE 中 L0 import 例外句已本地更新为三处，
-   但不入本次提交。
+6. **文档已入库**：main `aa6ce5e` 起 `docs/ARCHITECTURE.md`、`docs/DETAIL.md`、`CONTEXT.md`
+   已被跟踪，本分支可直接读取；本次未改这些文件。
 7. **npm ci**：工作区已预置 `node_modules`（`npm ls --depth=0` 九个依赖齐全），未重复安装。

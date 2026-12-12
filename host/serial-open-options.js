@@ -103,8 +103,8 @@ export function parseSerialOpenOptions(request) {
     if (!Array.isArray(reconnectDelaysMs) || reconnectDelaysMs.length === 0) {
       return invalid('session/open reconnectDelaysMs must be a non-empty array');
     }
-    if (reconnectDelaysMs.some((delay) => typeof delay !== 'number' || !Number.isFinite(delay) || delay < 0)) {
-      return invalid('session/open reconnectDelaysMs must contain non-negative numbers');
+    if (reconnectDelaysMs.some((delay) => !Number.isInteger(delay) || delay < 0)) {
+      return invalid('session/open reconnectDelaysMs must contain non-negative integers');
     }
   }
 
