@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -11,7 +12,7 @@ import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { HostEvents } from '../host/host-events.js';
 import { discoveryFileName, probeHostHealth, resolveLockPaths } from '../app/announce.mjs';
-import { acquireInstance, buildHostSpawn, HELLO_RETRY_COUNT, helloPayload as helloResponse } from '../app/lock.mjs';
+import { acquireInstance, buildHostSpawn, HELLO_RETRY_COUNT, helloOnPipe, helloPayload as helloResponse, watchChild } from '../app/lock.mjs';
 import { waitForHost, readDiscovery } from '../app/launch.mjs';
 import { requiresNamedPipe } from './host-lock-pipe-sandbox.mjs';
 import {
@@ -127,16 +128,29 @@ async function fakeHealth(t, { pid = null } = {}) {
   return { url: `http://127.0.0.1:${server.address().port}`, probe: () => probeHostHealth(`http://127.0.0.1:${server.address().port}`) };
 }
 
-/** 假子进程：`exited` 只在给定退出码时结算（真主机会一直活着）。 */
-function fakeChild({ exitCode = null, health = null } = {}) {
-  const stderr = Object.assign(new EventEmitter(), { text: '', setEncoding() { return this; } });
-  return {
-    pid: 4242,
-    stdout: new EventEmitter(),
-    stderr,
-    health,
-    exited: exitCode === null ? new Promise(() => {}) : Promise.resolve({ code: exitCode, signal: null }),
-  };
+/**
+ * 假子进程：只长成真 `ChildProcess` 的样子——`exit` / `close` 事件 + `stderr.on('data')`，
+ * **没有** `exited` / `stderr.text`（那两个在真 ChildProcess 上本来就是 undefined，评审 B1/B2）。
+ * 不退出（默认）就一直活着；给定 `exitCode` 时在下一拍发 `exit` 与 `close`。
+ */
+function fakeChild({ exitCode = null, health = null, emitOn = 'timer' } = {}) {
+  const stderr = Object.assign(new EventEmitter(), {
+    setEncoding() { return this; },
+    write(text) { this.emit('data', text); },
+  });
+  const child = Object.assign(new EventEmitter(), { pid: 4242, stdout: new EventEmitter(), stderr, health });
+  // 真 ChildProcess 永远有 'error' 监听者；普通 EventEmitter 没有时会直接 throw。
+  child.on('error', () => {});
+  if (exitCode !== null) {
+    // 真子进程的退出总是晚于订阅：默认给 5ms，同步场景由用例自己控制时机。
+    const fire = () => {
+      child.exitCode = exitCode; // 真 ChildProcess 也是退出之后才有这个字段
+      child.emit('exit', exitCode, null);
+    };
+    // 'manual'：不自动退出（用例自己决定要不要它活着）。
+    if (emitOn === 'timer') setTimeout(fire, 5);
+  }
+  return child;
 }
 
 /** 同步起一个回 `{ok:true,pid}` 的假 /health，返回它的 url（用完在文件结束前关掉）。 */
@@ -329,7 +343,7 @@ test('lock: takeover needs all three conditions, else host/already-running', asy
       hello: async () => null,
       isProcessAlive: () => false,
       probeHealth: health.probe,
-      spawn: () => fakeChild(),
+      spawn: () => fakeChild({ emitOn: 'never' }),
       settle: async () => ({ ready: true, hello: { pid: 4321, state: 'running', protocol: PROTOCOL_VERSION }, url: health.url, discoveryFile: join(paths.directory, 'host-4321-dddd4444.json') }),
     });
     assert.equal(result.ok, true);
@@ -372,6 +386,7 @@ test('lock: spawn exit 2 means another instance won, attach instead', async (t) 
   const paths = await lockDir(t);
   let spawns = 0;
   let winner = null;
+  // 不注入 settle：走真实的 settleProcess（订阅真 ChildProcess 的 exit/close 事件）。
   const result = await acquireInstance({
     ...paths,
     now: env.now,
@@ -383,14 +398,12 @@ test('lock: spawn exit 2 means another instance won, attach instead', async (t) 
     readLock: async () => ({ value: undefined }),
     spawn: () => {
       spawns += 1;
-      const child = fakeChild({ exitCode: 2 });
-      // 我们的子进程输给了另一个实例：它 exit 2，对方随即把管道监听起来了。
+      // 我们的子进程输给了另一个实例：它 exit 2，对方随即把管道监听起来。
       winner = { v: 1, op: 'hello', ok: true, pid: 6666, state: 'running', protocol: PROTOCOL_VERSION };
-      return child;
+      return fakeChild({ exitCode: 2 });
     },
-    // 等就绪时只看到"子进程 exit 2 且没 ready"。
-    settle: async () => ({ exited: true, code: 2, ready: false }),
     shellMode: 'auto',
+    // 真轮询（100ms）只跑一拍就拿到 exit 2；不改时钟，免得证明不了"事件驱动"。
     warn: env.warn,
   });
   assert.equal(result.ok, true);
@@ -398,6 +411,39 @@ test('lock: spawn exit 2 means another instance won, attach instead', async (t) 
   assert.equal(result.mode, 'attach', 'exit 2 → 回 L1 附着到赢家');
   assert.equal(result.pid, 6666);
   assert.equal(result.attachedAfterExit2, true);
+});
+
+test('lock: the child subscription sees exit and the stderr tail', async () => {
+  // 只测订阅层：不碰 acquireInstance，先证明 watchChild 真的收到 exit 与 stderr。
+  const child = fakeChild({ exitCode: 1 });
+  const scope = watchChild(child);
+  child.stderr.write('boot: starting\n');
+  child.stderr.write('boot: cannot bind COM3\r\n');
+  assert.deepEqual(await scope.exited, { code: 1, signal: null });
+  assert.equal(scope.tail, 'boot: cannot bind COM3');
+});
+
+test('lock: spawn exit 1 is host/start-failed with the stderr tail', async (t) => {
+  const paths = await lockDir(t);
+  // 按协调者指示：exit 分支只认真子进程（评审 B1/B2 的真相在真 ChildProcess 上）。
+  if (!(await spawnUsable())) return skipSpawn(t);
+  const result = await acquireInstance({
+    ...paths,
+    hello: async () => null,
+    isProcessAlive: () => false,
+    probeHealth: async () => ({ state: 'unknown' }),
+    readLock: async () => ({ value: undefined }),
+    spawn: () => nodeSpawn(process.execPath, ['-e', 'process.stderr.write("boot: cannot bind COM3\\n"); process.exit(1)'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    }),
+    shellMode: 'never',
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'host/start-failed', 'exit 1 必须在 60s 之前就报 start-failed');
+  assert.equal(result.error.details.reason, 'exit-1');
+  assert.match(result.error.message, /主机进程初始化失败/);
+  assert.match(result.error.message, /boot: cannot bind COM3$/, 'P12 要显示 stderr 的最后一行');
 });
 
 test('lock: 60s without ready is host/start-timeout', async (t) => {
@@ -410,18 +456,11 @@ test('lock: 60s without ready is host/start-timeout', async (t) => {
     isProcessAlive: () => false,
     probeHealth: async () => ({ state: 'unknown' }),
     readLock: async () => ({ value: undefined }),
+    // 子进程一直活着、从不退出：默认 settleProcess 的预算只有真 sleep 能耗尽。
     spawn: () => fakeChild(),
     shellMode: 'never',
-    // 主机起来了但一直没 ready：每次轮询把假钟推进 100ms，直到越过 deadline。
-    settle: async ({ deadline, sleep }) => {
-      let polls = 0;
-      while (env.now() < deadline) {
-        polls += 1;
-        agentAdvance(env.clock, 100);
-        await sleep(0);
-      }
-      return { exited: false, ready: false, polls };
-    },
+    // 假钟：每次 sleep 立即返回并推进 100ms，60s 预算因此很快烧完（不真等一分钟）。
+    sleep: async (ms) => { env.clock.advance(ms); },
     warn: env.warn,
   });
   assert.equal(result.ok, false);
@@ -434,6 +473,131 @@ test('lock: 60s without ready is host/start-timeout', async (t) => {
 function agentAdvance(clock, ms) {
   clock.advance(ms);
 }
+
+// ------------------------------------------------- 真实子进程（评审 B1/B2 回归）
+
+/** 沙箱禁 spawn（EPERM）时如实 skip；这里是唯一允许提权跑的地方（报告写明口径）。 */
+async function spawnUsable() {
+  const probeChild = nodeSpawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore', windowsHide: true });
+  const outcome = await new Promise((resolve) => {
+    probeChild.once('error', (error) => resolve({ error }));
+    probeChild.once('exit', (code) => resolve({ code }));
+  });
+  return !outcome.error;
+}
+
+function skipSpawn(t) {
+  t.diagnostic('本进程不能 spawn 子进程（沙箱 EPERM），这条用例需要真子进程；无沙箱环境会跑');
+  t.skip('child_process.spawn is unavailable in this sandbox');
+}
+
+/**
+ * 恢复 L1–L3：管道无人应答、没有可解析的线索 → 直接 spawn。返回 acquireInstance 的参数。
+ */
+async function takeoverForSpawn(t, { spawnUser }) {
+  const env = fixture();
+  const paths = await lockDir(t);
+  return {
+    env,
+    paths,
+    args: {
+      ...paths,
+      now: env.now,
+      hello: async () => null,
+      // 真实接管：锁主人已死（pid 不存在），但没有可读线索——条件 3 满足后才会删文件再 spawn。
+      isProcessAlive: () => false,
+      probeHealth: async () => ({ state: 'unknown' }),
+      spawn: spawnUser,
+      shellMode: 'never',
+      warn: env.warn,
+    },
+  };
+}
+
+test('lock: a real child that exits 1 becomes host/start-failed with its stderr tail', async (t) => {
+  if (!(await spawnUsable())) return skipSpawn(t);
+  const { env, args } = await takeoverForSpawn(t, {
+    // 真 host 的形状：`main.mjs --shell=never` 这个位置换成一条 exit(1) 的 node 脚本。
+    spawnUser: buildHostSpawn({
+      entry: ['-e', 'process.stderr.write("real host: cannot bind COM3\\n"); process.exit(1)', '--'],
+      spawn: (node, args_) => nodeSpawn(node, args_, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }),
+    }),
+  });
+  const started = Date.now();
+  const result = await acquireInstance(args);
+  const elapsed = Date.now() - started;
+  assert.equal(result.ok, false, 'exit 1 不是 ready');
+  assert.equal(result.error.code, 'host/start-failed', `真 exit 1 → host/start-failed，实际 ${result.error.code}`);
+  assert.equal(result.error.details.reason, 'exit-1');
+  assert.match(result.error.message, /real host: cannot bind COM3$/, 'stderr 尾行必须来自真实 stderr 流');
+  t.diagnostic(`真 exit 1：${elapsed}ms → ${result.error.code} · ${result.error.message}`);
+  assert.ok(elapsed < 5_000, `必须靠 exit 事件当场结算，而不是 60s 超时（实际 ${elapsed}ms）`);
+  assert.ok(env.now() < 1_000_000 + 60_000, '时钟没有跑到 60s');
+});
+
+test('lock: a real child that exits 2 sends the launcher back to L1 to attach', async (t) => {
+  if (!(await spawnUsable())) return skipSpawn(t);
+  let ourChildExited = false;
+  const { env, args } = await takeoverForSpawn(t, {
+    spawnUser: buildHostSpawn({
+      entry: ['-e', 'process.exit(2)', '--'],
+      spawn: (node, args_) => nodeSpawn(node, args_, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }),
+    }),
+  });
+  const winner = { pid: 6464, state: 'running' };
+  let winnerReady = null;
+  const started = Date.now();
+  const result = await acquireInstance({
+    ...args,
+    // 记录"我们 spawn 的子进程真的退出了"：一旦 exit，赢家立刻开始监听（不等下一次 hello）。
+    spawn: (options) => {
+      const child = args.spawn(options);
+      child.once('exit', () => {
+        ourChildExited = true;
+        void listenPipe({ pipePath: args.pipe, answer: () => helloResponse(winner) }).then((server) => {
+          winnerReady = server;
+          t.after(() => server.close());
+        });
+      });
+      return child;
+    },
+    // hello 只回答"谁在听"：第一次（L1/判死重试）没人；我们的子进程真 exit 2 之后，
+    // 赢家把管道监听起来——回附着到它，绝不 spawn 第二个（契约 L4 的 exit 2 → 回 L1）。
+    hello: async () => {
+      if (!ourChildExited) return null;
+      // 赢家的监听在 exit 事件里就起手了；这里等它就绪（真实启动器同样会重试一拍）。
+      for (let attempt = 0; attempt < 50 && winnerReady === null; attempt += 1) {
+        await new Promise((resolve) => { setTimeout(resolve, 10); });
+      }
+      return winnerReady === null ? null : helloOnPipe(args.pipe);
+    },
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(result.ok, true, JSON.stringify(result.error ?? {}));
+  assert.equal(result.mode, 'attach', `真 exit 2 → 回 L1 附着，实际 ${result.mode}`);
+  assert.equal(result.attachedAfterExit2, true);
+  assert.equal(result.pid, winner.pid);
+  t.diagnostic(`真 exit 2：${elapsed}ms → attach pid=${result.pid}`);
+  assert.ok(elapsed < 5_000, `必须靠 exit 事件当场回 L1，而不是 60s 超时（实际 ${elapsed}ms）`);
+  assert.ok(env.now() < 1_000_000 + 60_000, '时钟没有跑到 60s');
+});
+
+test('lock: an injected settle gets the launcher subscription and reports exit 1', async (t) => {
+  // 组合根在 spawn 之后立刻订阅；注入的 settle 拿到的必须是同一份订阅对象（不是新的布尔形状）。
+  const child = fakeChild({ exitCode: 1 });
+  const seen = [];
+  const result = await acquireInstance({
+    ...(await takeoverForSpawn(t, { spawnUser: () => child })).args,
+    settle: async ({ watched }) => {
+      seen.push(watched !== undefined && typeof watched.exited === 'object');
+      await watched.exited;
+      return { exited: true, ready: false, code: watched.code };
+    },
+  });
+  assert.deepEqual(seen, [true], '注入的 settle 拿到组合根建好的订阅对象');
+  assert.equal(result.error.code, 'host/start-failed');
+  assert.equal(result.error.details.reason, 'exit-1');
+});
 
 // ------------------------------------------------------------------ 关闭（S1–S5）
 
@@ -526,13 +690,14 @@ test('shutdown: 60s cap sends host.stopped{reason:\'shutdown-timeout\'} and stil
   // openedAt 更早的 stuck 排在关闭队列末尾：慢会话不挡住别的会话，最后 60s 预算由它耗尽。
   const stuck = sessionEntry({ id: 'stuck', openedAt: 10 });
   const quick = sessionEntry({ id: 'quick', openedAt: 20 });
-  const { shutdown, events, audit } = shutdownFixture({ entries: [stuck, quick], now: env.now });
+  const { shutdown, events, audit, registry } = shutdownFixture({ entries: [stuck, quick], now: env.now });
   // 两个会话都真的卡死：close 永不返回。quick 先轮到，占掉整个 60s 预算；
   // 到点后 stuck 连尝试的机会都没有——最后一次 E2 是 done:0、total:2。
   stuck.session.close = () => new Promise(() => {});
   quick.session.close = () => new Promise(() => {});
   // 假钟：关闭卡在 60s 上限上，会话的公开状态不许被改写。
   const before = stuck.session.getInfo();
+  const quickBefore = quick.session.getInfo();
   const accepted = await shutdown.request({ kind: 'shell', pid: 1 }, { reason: '用户关窗口' });
   assert.deepEqual(accepted.value, { accepted: true, total: 2 }, 'S2：先报 total');
   assert.equal(shutdown.acceptsWrites, false, 'S2 之后拒绝新的 open');
@@ -544,6 +709,13 @@ test('shutdown: 60s cap sends host.stopped{reason:\'shutdown-timeout\'} and stil
   assert.equal(result.reason, 'shutdown-timeout');
   assert.equal(result.exitCode, 0, '60s 到点仍 exit 0');
   assert.deepEqual(stuck.session.getInfo(), before, '不改任何会话的公开状态（§4.3 M10/N11）');
+  assert.deepEqual(quick.session.getInfo(), quickBefore, '未关的每个会话公开状态都不动（也不发明 closing→error）');
+  // 公开状态面也一样：只有 E2/E3 两种事件，没有任何 session.* 迁移。
+  assert.deepEqual(
+    [...new Set(events.frames.map((frame) => frame.type))].sort(),
+    ['host.stopped', 'host.stopping'],
+    '超时路径不许发 session.error / session.state 之类的迁移',
+  );
 
   assert.deepEqual(dataOf(events, 'host.stopped').at(-1), { reason: 'shutdown-timeout' });
   assert.deepEqual(
@@ -551,6 +723,7 @@ test('shutdown: 60s cap sends host.stopped{reason:\'shutdown-timeout\'} and stil
     { done: 0, total: 2, failed: 0 },
     '未关会话数随最后一次 done/total/failed 给出（done 只数真关掉的）',
   );
+  assert.equal(registry.size, 2, '两个会话都留在注册表里：超时不是"关掉"');
   assert.equal(audit.length, 2, '两个未关会话各一行 abandoned');
   assert.deepEqual(audit.map((row) => row.sessionId), ['quick', 'stuck']);
   for (const row of audit) {
@@ -564,6 +737,38 @@ test('shutdown: 60s cap sends host.stopped{reason:\'shutdown-timeout\'} and stil
       code: null,
     }, '未关会话写一行 abandoned（带 sessionId、code:null）');
   }
+});
+
+test('shutdown: a stalled session is given the whole S4 window before being abandoned', async () => {
+  // 评审 §3.5：上一条用例用假钟证明"到点就收"，这一条用**真实**时钟证明卡死的会话真的
+  // 拿到了 60s 时间窗（不是 0ms 就被判超时），随后按 M10/N11 收尾。
+  const entries = [];
+  const stalled = sessionEntry({ id: 'stalled', openedAt: 10 });
+  stalled.session.close = () => new Promise(() => {}); // 永不返回
+  entries.push(stalled);
+  const registry = new SessionRegistry();
+  for (const entry of entries) registry.add(entry);
+  const events = new HostEvents({ now: Date.now });
+  // 时间窗口本单元内部是 60s：注入一个"只数预算、不提前返回"的 drain 观察者不现实，
+  // 所以这里直接断言真实时长落在 60s 上限附近的下界上——它必须 ≥ 59s 才被判超时。
+  const audit = [];
+  const shutdown = createHostShutdown({
+    registry,
+    scope: GLOBAL_SCOPE,
+    events,
+    now: Date.now,
+    warn: () => {},
+    recordAbandoned: (row) => audit.push(row),
+  });
+  await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  const started = Date.now();
+  const result = await shutdown.run({}); // 真实 sleep
+  const elapsed = Date.now() - started;
+  assert.equal(result.reason, 'shutdown-timeout');
+  assert.ok(elapsed >= 59_000, `卡死会话必须拿到完整的 S4 时间窗，实际 ${elapsed}ms`);
+  assert.deepEqual(audit.map((row) => row.sessionId), ['stalled']);
+  assert.equal(result.exitCode, 0, '到点仍 exit 0');
+  assert.deepEqual(stalled.session.getInfo(), { id: 'stalled', state: 'open', openedAt: 10 }, '公开状态不动');
 });
 
 test('shutdown: a failing session counts as failed and never blocks the rest', async () => {

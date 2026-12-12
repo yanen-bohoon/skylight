@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { join } from 'node:path';
+import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
@@ -75,6 +76,8 @@ export async function drainSessions({
   const abandoned = [];
 
   for (const entry of queue) {
+    // 假 sleep 立即返回时也要让出事件循环，兄弟计时器（withBudget）才轮得到。
+    await yieldTurn();
     const budget = deadline - now();
     if (budget <= 0) {
       abandoned.push(entry);
@@ -123,14 +126,18 @@ function withBudget(budget, work, sleep = (ms) => new Promise((resolve) => { set
     done = true;
     resolveFirst(outcome);
   };
-  // 先起手再起表：反过来的话，一个已在飞行的 sleep 的 then 会排在更早的微任务里，
-  // 把一次同拍就能完成的 close 判成到点。计时器只有真的耗掉预算才算数。
-  // 关闭与计时同时开始，谁先给出结果算谁；sleep 自己从不 reject。
+  // 关闭与计时同时起手，谁先给出结果算谁（平手算关闭）：先起手再起表，否则一个同拍就能
+  // 完成的 close 会被排在更早微任务里的假 sleep 判成到点。
   Promise.resolve()
     .then(work)
     .then(() => first(undefined), (error) => first(error ?? TIMED_OUT));
   sleep(budget).then(() => first(TIMED_OUT));
   return settle;
+}
+
+/** 让出一个宏任务：假 sleep 不做这事，计时器就永远轮不到。 */
+function yieldTurn() {
+  return new Promise((resolve) => { setImmediate(resolve); });
 }
 
 /**
@@ -212,10 +219,12 @@ export function createHostShutdown({
       warn,
     });
 
-    // 到点仍未收尾（M10/N11）：drainSessions 在 S4 上限处停下，过了上限仍未关完就是超时。
-    const timedOut = result.abandoned.length > 0 || now() >= deadline;
-    if (result.abandoned.length > 0) {
-      for (const entry of result.abandoned) recordAbandoned(abandonedRow(entry, now()));
+    // 到点仍未收尾（M10/N11）：只认"还有会话没关完"，不拿时间兜底——会话全关完但刚好
+    // 贴着上限结束，不是超时。
+    const timedOut = result.abandoned.length > 0;
+    if (timedOut) {
+      // 契约要求那一行一定落盘：等完审计再发 E3，进程在 S4 的 exit 0 之前不会漏掉它。
+      for (const entry of result.abandoned) await recordAbandoned(abandonedRow(entry, now()));
     }
     // S4：先发 host.stopped，进程仍 exit 0（超时也是 0）。
     const reason = stoppedReasonOf(normalizeReason(state.reason), timedOut);
@@ -314,15 +323,26 @@ async function clearOwnLeases(logsDir) {
   }
 }
 
-/** `host-audit.json` 占位：U11 接手环形 2000 条；这里只保证 S4 那一行一定落盘。 */
+/**
+ * S4 那一行审计：写进 `host-audit.json`（U11 的字段与环形 2000 条都在 `host/host-audit.js`，
+ * 存储仍由组合根注入 `JsonFileDocumentStore`，0600 + 原子写）。调用方 `await` 它——契约要求
+ * 这行在进程 exit 0 之前一定落盘；写失败只告警，不把"已经发生的关闭"变成失败。
+ */
 async function recordAudit(dataDir, row, now, warn) {
   try {
-    const store = new JsonFileDocumentStore({ path: join(dataDir, 'host-audit.json') });
-    const document = (await store.read()) ?? { version: 1, entries: [] };
-    const entries = Array.isArray(document.entries) ? [...document.entries] : [];
-    entries.push(row);
-    while (entries.length > 2000) entries.shift();
-    await store.write({ version: document.version ?? 1, entries });
+    const log = new HostAuditLog({
+      documentStore: new JsonFileDocumentStore({ path: join(dataDir, HOST_AUDIT_FILENAME) }),
+      now,
+    });
+    await log.record({
+      client: { kind: 'shell', pid: process.pid },
+      sessionId: row.sessionId,
+      sessionType: row.sessionType,
+      ...row.project === null ? {} : { project: row.project },
+      action: row.action,
+      outcome: row.outcome,
+      code: row.code,
+    });
   } catch (error) {
     warn(`[host] 审计写入失败：${error?.code ?? error?.message ?? error}`);
   }
@@ -419,7 +439,7 @@ export async function createMainHost({
     events: host.events,
     now,
     warn,
-    recordAbandoned: (row) => void recordAudit(dataDir, row, now, warn),
+    recordAbandoned: (row) => recordAudit(dataDir, row, now, warn),
   });
 
   // ① 迁移：U6 已落盘的入口，本单元只调用。
