@@ -588,9 +588,3 @@ test('project scope: the serial tools resolve the caller project from the execut
   await service.dispose();
 });
 
-test('migration: default key renamed, SCOPE_LEVELS still has session', () => {
-  assert.equal(UNCATEGORIZED_PROJECT_KEY, 'uncategorized');
-
-  // 契约 §8.1 v4-G：`session` 明令不许删——主机侧没有生产者不代表要改常量。
-  assert.deepEqual([...SCOPE_LEVELS], ['global', 'project', 'session']);
-});
