@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
 import { DEFAULT_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
-import { JsonFileDocumentStore, SshStorageError } from './ssh-storage.js';
+import { SshStorageError } from './ssh-storage.js';
 import { SshBootstrapService } from './ssh-bootstrap-service.js';
 import { resolveSessionOrigin } from './session-origin.js';
 
@@ -106,21 +105,12 @@ export class SshAuditLog {
   #now;
   #maxEvents;
 
-  constructor({ documentStore, dataDir, fileSystem, now = Date.now, maxEvents = MAX_AUDIT_EVENTS } = {}) {
-    if (documentStore !== undefined) {
-      if (documentStore === null || typeof documentStore !== 'object'
-        || typeof documentStore.read !== 'function' || typeof documentStore.write !== 'function') {
-        throw new TypeError('SshAuditLog documentStore must provide read() and write()');
-      }
-      this.#documents = documentStore;
-    } else if (typeof dataDir === 'string' && dataDir.trim().length > 0) {
-      this.#documents = new JsonFileDocumentStore({
-        path: join(dataDir, 'ssh-audit.json'),
-        fs: fileSystem,
-      });
-    } else {
-      throw new TypeError('SshAuditLog requires a documentStore or dataDir');
+  constructor({ documentStore, now = Date.now, maxEvents = MAX_AUDIT_EVENTS } = {}) {
+    if (documentStore === null || typeof documentStore !== 'object'
+      || typeof documentStore.read !== 'function' || typeof documentStore.write !== 'function') {
+      throw new TypeError('SshAuditLog requires a documentStore with read() and write()');
     }
+    this.#documents = documentStore;
     if (typeof now !== 'function') throw new TypeError('SshAuditLog now must be a function');
     this.#now = now;
     this.#maxEvents = Number.isInteger(maxEvents) && maxEvents > 0 ? maxEvents : MAX_AUDIT_EVENTS;

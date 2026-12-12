@@ -1,9 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
 import { projectKeyProblem } from './project-scope.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { normalizeSha256Fingerprint } from './ssh-key-store.js';
-import { JsonFileDocumentStore, SshStorageError } from './ssh-storage.js';
+import { SshStorageError } from './ssh-storage.js';
 
 /**
  * Project-scoped SSH profile store.
@@ -271,29 +270,18 @@ export class SshProfileStore {
 
   /**
    * @param {{
-   *   documentStore?: { read: () => Promise<object | undefined>, write: (value: object) => Promise<void> },
-   *   dataDir?: string,
-   *   fileSystem?: object,
+   *   documentStore: { read: () => Promise<object | undefined>, write: (value: object) => Promise<void> },
    *   keyStore?: object,
    *   now?: () => number,
    *   idFactory?: () => string,
-   * }} [options]
+   * }} options
    */
-  constructor({ documentStore, dataDir, fileSystem, keyStore = null, now = Date.now, idFactory = defaultProfileIdFactory } = {}) {
-    if (documentStore !== undefined) {
-      if (documentStore === null || typeof documentStore !== 'object'
-        || typeof documentStore.read !== 'function' || typeof documentStore.write !== 'function') {
-        throw new TypeError('SshProfileStore documentStore must provide read() and write()');
-      }
-      this.#documents = documentStore;
-    } else if (typeof dataDir === 'string' && dataDir.trim().length > 0) {
-      this.#documents = new JsonFileDocumentStore({
-        path: join(dataDir, 'ssh-profiles.json'),
-        fs: fileSystem,
-      });
-    } else {
-      throw new TypeError('SshProfileStore requires a documentStore or dataDir');
+  constructor({ documentStore, keyStore = null, now = Date.now, idFactory = defaultProfileIdFactory } = {}) {
+    if (documentStore === null || typeof documentStore !== 'object'
+      || typeof documentStore.read !== 'function' || typeof documentStore.write !== 'function') {
+      throw new TypeError('SshProfileStore requires a documentStore with read() and write()');
     }
+    this.#documents = documentStore;
     if (keyStore !== null && typeof keyStore !== 'object') {
       throw new TypeError('keyStore must be an object or null');
     }

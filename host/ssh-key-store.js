@@ -6,8 +6,7 @@ import {
   generateKeyPairSync,
   randomBytes,
 } from 'node:crypto';
-import { join } from 'node:path';
-import { JsonFileSecretStore, SshStorageError } from './ssh-storage.js';
+import { SshStorageError } from './ssh-storage.js';
 
 /**
  * Host-side managed SSH key store.
@@ -33,8 +32,6 @@ const MASTER_KEY_BYTES = 32;
 const GCM_IV_BYTES = 12;
 const GCM_TAG_BYTES = 16;
 const MAX_COMMENT_LENGTH = 256;
-
-const DEFAULT_SCOPE = 'io-workbench';
 
 /** Error with a stable SSH key-store error code. */
 export class SshKeyStoreError extends Error {
@@ -323,111 +320,10 @@ function assertSecretStore(store) {
 }
 
 /**
- * Adapter from the DSH credential service's record API to the opaque
- * `SshKeyStore` secret interface.
- *
- * DSH credential records are durable per-plugin values; the SSH key records are
- * stored as `grant` payloads under `<scope>/<id>`. The payload holds only the
- * opaque serialized value produced by `SshKeyStore` (encrypted for private
- * keys), so the credential file never contains a readable private key.
- */
-export class DshCredentialSecretStore {
-  #credentials;
-  #scope;
-
-  /**
-   * @param {{ readRecord: Function, modifyRecord: Function, deleteRecord: Function, listRecords: Function }} credentials
-   * @param {{ scope?: string }} [options]
-   */
-  constructor(credentials, { scope = DEFAULT_SCOPE } = {}) {
-    if (credentials === null || typeof credentials !== 'object') {
-      throw new TypeError('DshCredentialSecretStore requires a credentials service');
-    }
-    for (const method of ['readRecord', 'modifyRecord', 'deleteRecord', 'listRecords']) {
-      if (typeof credentials[method] !== 'function') {
-        throw new TypeError(`DshCredentialSecretStore requires credentials.${method}()`);
-      }
-    }
-    if (typeof scope !== 'string' || !/^[a-z][a-z0-9-]*$/u.test(scope)) {
-      throw new TypeError('DshCredentialSecretStore scope must be a lowercase identifier');
-    }
-    this.#credentials = credentials;
-    this.#scope = scope;
-  }
-
-  #keyFor(id) {
-    if (typeof id !== 'string' || !/^[a-z][a-z0-9-]*$/u.test(id)) {
-      throw new TypeError('SSH secret id must be a lowercase identifier');
-    }
-    return `${this.#scope}/${id}`;
-  }
-
-  async readSecret(id) {
-    const key = this.#keyFor(id);
-    let record;
-    try {
-      record = await this.#credentials.readRecord(key);
-    } catch {
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH credential storage is unavailable');
-    }
-    if (record === undefined) return undefined;
-    if (record === null || typeof record !== 'object' || record.kind !== 'grant'
-      || record.payload === null || typeof record.payload !== 'object'
-      || typeof record.payload.value !== 'string') {
-      throw new SshStorageError('ssh/storage-corrupt', 'SSH credential record is corrupt');
-    }
-    return record.payload.value;
-  }
-
-  async writeSecret(id, value) {
-    if (typeof value !== 'string' || value.length === 0) {
-      throw new TypeError('SSH secret value must be a non-empty string');
-    }
-    const key = this.#keyFor(id);
-    try {
-      await this.#credentials.modifyRecord(key, async () => ({
-        kind: 'grant',
-        payload: { format: 'io-workbench-ssh-secret-v1', value },
-      }));
-    } catch {
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH credential storage is unavailable');
-    }
-  }
-
-  async deleteSecret(id) {
-    const key = this.#keyFor(id);
-    try {
-      await this.#credentials.deleteRecord(key);
-    } catch {
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH credential storage is unavailable');
-    }
-  }
-
-  async listSecrets() {
-    let records;
-    try {
-      records = await this.#credentials.listRecords();
-    } catch {
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH credential storage is unavailable');
-    }
-    if (!Array.isArray(records)) {
-      throw new SshStorageError('ssh/storage-corrupt', 'SSH credential records are corrupt');
-    }
-    const prefix = `${this.#scope}/`;
-    const ids = [];
-    for (const entry of records) {
-      if (entry === null || typeof entry !== 'object' || typeof entry.key !== 'string') continue;
-      if (entry.key.startsWith(prefix)) ids.push(entry.key.slice(prefix.length));
-    }
-    return ids.sort();
-  }
-}
-
-/**
  * Deep module for managed Ed25519 SSH keys.
  *
  * @example
- * const store = new SshKeyStore({ dataDir: resolveSshDataDirectory() });
+ * const store = new SshKeyStore({ secretStore: createSshStorage().secrets });
  * const key = await store.generateKey({ comment: 'io-workbench-dev-board' });
  * await store.withPrivateKey(key.id, async (pem) => {
  *   // Host-internal use only; never return or log `pem`.
@@ -441,39 +337,20 @@ export class SshKeyStore {
 
   /**
    * @param {{
-   *   secretStore?: object,
-   *   credentials?: object,
-   *   dataDir?: string,
-   *   fileSystem?: object,
-   *   scope?: string,
+   *   secretStore: object,
    *   now?: () => number,
    *   idFactory?: () => string,
    *   generateKeyPair?: () => { publicKey: object, privateKey: object },
-   * }} [options]
+   * }} options
    */
   constructor({
     secretStore,
-    credentials,
-    dataDir,
-    fileSystem,
-    scope = DEFAULT_SCOPE,
     now = Date.now,
     idFactory = defaultKeyIdFactory,
     generateKeyPair = defaultGenerateKeyPair,
   } = {}) {
-    if (secretStore !== undefined) {
-      assertSecretStore(secretStore);
-      this.#store = secretStore;
-    } else if (credentials !== undefined) {
-      this.#store = new DshCredentialSecretStore(credentials, { scope });
-    } else if (typeof dataDir === 'string' && dataDir.trim().length > 0) {
-      this.#store = new JsonFileSecretStore({
-        path: join(dataDir, 'ssh-key-secrets.json'),
-        fs: fileSystem,
-      });
-    } else {
-      throw new TypeError('SshKeyStore requires secretStore, credentials, or dataDir');
-    }
+    assertSecretStore(secretStore);
+    this.#store = secretStore;
     if (typeof now !== 'function') throw new TypeError('now must be a function');
     if (typeof idFactory !== 'function') throw new TypeError('idFactory must be a function');
     if (typeof generateKeyPair !== 'function') throw new TypeError('generateKeyPair must be a function');
@@ -774,5 +651,3 @@ export class SshKeyStore {
     }
   }
 }
-
-export { JsonFileSecretStore, SshStorageError };

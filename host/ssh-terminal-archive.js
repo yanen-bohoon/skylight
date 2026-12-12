@@ -1,6 +1,3 @@
-import { join } from 'node:path';
-import { JsonFileDocumentStore } from './ssh-storage.js';
-
 const VERSION = 1;
 const MAX_ARCHIVES = 20;
 const MAX_ANSI_CHARS = 512 * 1024;
@@ -74,19 +71,12 @@ function normalizeArchive(value) {
 export class SshTerminalArchiveStore {
   #documents;
 
-  constructor({ documentStore, dataDir } = {}) {
-    if (documentStore !== undefined) {
-      if (documentStore === null || typeof documentStore !== 'object'
-        || typeof documentStore.read !== 'function' || typeof documentStore.write !== 'function') {
-        throw new TypeError('SshTerminalArchiveStore documentStore must provide read() and write()');
-      }
-      this.#documents = documentStore;
-      return;
+  constructor({ documentStore } = {}) {
+    if (documentStore === null || typeof documentStore !== 'object'
+      || typeof documentStore.read !== 'function' || typeof documentStore.write !== 'function') {
+      throw new TypeError('SshTerminalArchiveStore requires a documentStore with read() and write()');
     }
-    if (typeof dataDir !== 'string' || dataDir.length === 0) {
-      throw new TypeError('SshTerminalArchiveStore requires a documentStore or dataDir');
-    }
-    this.#documents = new JsonFileDocumentStore({ path: join(dataDir, 'terminal-archives.json') });
+    this.#documents = documentStore;
   }
 
   async #read() {

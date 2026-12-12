@@ -5,11 +5,14 @@ import ssh2 from 'ssh2';
 import {
   DshCredentialSecretStore,
   JsonFileSecretStore,
+  createSshStorage,
+  resolveSshDataDirectory,
+} from '../host/ssh-storage.js';
+import {
   SshKeyStore,
   computeSshFingerprint,
   normalizeSha256Fingerprint,
 } from '../host/ssh-key-store.js';
-import { resolveSshDataDirectory } from '../host/ssh-storage.js';
 import {
   createClock,
   createFakeDshCredentials,
@@ -181,7 +184,7 @@ test('SshKeyStore: decrypt failures and corrupt/missing records return stable co
 test('SshKeyStore: DSH credential store records carry opaque encrypted payloads under valid keys', async () => {
   const credentials = createFakeDshCredentials();
   const store = new SshKeyStore({
-    credentials,
+    secretStore: createSshStorage({ credentials }).secrets,
     idFactory: () => 'key-adapter-1',
     now: createClock(500).now,
   });
@@ -202,7 +205,7 @@ test('SshKeyStore: DSH credential store records carry opaque encrypted payloads 
   assert.equal(await adapter.readSecret('ssh-managed-key-key-adapter-1'), credentials.records.get(
     'io-workbench/ssh-managed-key-key-adapter-1',
   ).payload.value);
-  const reopened = new SshKeyStore({ credentials });
+  const reopened = new SshKeyStore({ secretStore: createSshStorage({ credentials }).secrets });
   assert.equal((await reopened.getPublicKey(key.id)).fingerprint, key.fingerprint);
 });
 
@@ -219,8 +222,7 @@ test('JsonFileSecretStore: fallback uses owner-only atomic writes, round-trips, 
   assert.equal(fileSystem.chmods.at(-1).mode, 0o600);
 
   const keyStore = new SshKeyStore({
-    dataDir: 'fake-dsh-home',
-    fileSystem,
+    secretStore: createSshStorage({ dataDir: 'fake-dsh-home', fileSystem }).secrets,
     idFactory: () => 'key-file-1',
     now: createClock(700).now,
   });
@@ -229,7 +231,9 @@ test('JsonFileSecretStore: fallback uses owner-only atomic writes, round-trips, 
   assert.equal(fileText.includes('BEGIN OPENSSH PRIVATE KEY'), false);
   assert.equal(fileText.includes(key.publicKey.split(' ')[1]), true, 'the public key is not secret and may be stored');
 
-  const reopened = new SshKeyStore({ dataDir: 'fake-dsh-home', fileSystem });
+  const reopened = new SshKeyStore({
+    secretStore: createSshStorage({ dataDir: 'fake-dsh-home', fileSystem }).secrets,
+  });
   assert.equal((await reopened.getPublicKey(key.id)).fingerprint, key.fingerprint);
   await reopened.withPrivateKey(key.id, (pem) => {
     assert.match(pem.toString('utf8'), /^-----BEGIN OPENSSH PRIVATE KEY-----/u);

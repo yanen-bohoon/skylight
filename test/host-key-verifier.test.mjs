@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
-import { SshStorageError } from '../host/ssh-storage.js';
+import { SshStorageError, createSshStorage } from '../host/ssh-storage.js';
 import { createClock, createFakeDocumentStore, createFakeFileSystem } from './ssh-store-harness.mjs';
 
 const FP1 = 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
@@ -151,12 +151,13 @@ test('HostKeyVerifier: missing, malformed, and corrupt fingerprints are explicit
 
 test('HostKeyVerifier: file fallback works through the injected fake file system', async () => {
   const fileSystem = createFakeFileSystem();
-  const verifier = new HostKeyVerifier({ dataDir: 'fake-dsh-home', fileSystem, now: createClock(500).now });
+  const storage = () => createSshStorage({ dataDir: 'fake-dsh-home', fileSystem });
+  const verifier = new HostKeyVerifier({ documentStore: storage().hostKeys, now: createClock(500).now });
   await verifier.verify({ host: 'file.local', fingerprint: FP1 });
   const path = join('fake-dsh-home', 'ssh-host-keys.json');
   const persisted = JSON.parse(fileSystem.files.get(path));
   assert.equal(persisted.hosts['file.local|22'].fingerprint, FP1);
   assert.equal(fileSystem.writes.at(-1).mode, 0o600);
-  const reopened = new HostKeyVerifier({ dataDir: 'fake-dsh-home', fileSystem });
+  const reopened = new HostKeyVerifier({ documentStore: storage().hostKeys });
   assert.equal((await reopened.getFingerprint('file.local')).fingerprint, FP1);
 });

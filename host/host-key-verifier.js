@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
 import { normalizeSha256Fingerprint } from './ssh-key-store.js';
-import { JsonFileDocumentStore, SshStorageError } from './ssh-storage.js';
+import { SshStorageError } from './ssh-storage.js';
 
 /**
  * Host-level host-key verifier implementing the product's global `dev-auto`
@@ -156,27 +155,16 @@ export class HostKeyVerifier {
 
   /**
    * @param {{
-   *   documentStore?: { read: () => Promise<object | undefined>, write: (value: object) => Promise<void> },
-   *   dataDir?: string,
-   *   fileSystem?: object,
+   *   documentStore: { read: () => Promise<object | undefined>, write: (value: object) => Promise<void> },
    *   now?: () => number,
-   * }} [options]
+   * }} options
    */
-  constructor({ documentStore, dataDir, fileSystem, now = Date.now } = {}) {
-    if (documentStore !== undefined) {
-      if (documentStore === null || typeof documentStore !== 'object'
-        || typeof documentStore.read !== 'function' || typeof documentStore.write !== 'function') {
-        throw new TypeError('HostKeyVerifier documentStore must provide read() and write()');
-      }
-      this.#documents = documentStore;
-    } else if (typeof dataDir === 'string' && dataDir.trim().length > 0) {
-      this.#documents = new JsonFileDocumentStore({
-        path: join(dataDir, 'ssh-host-keys.json'),
-        fs: fileSystem,
-      });
-    } else {
-      throw new TypeError('HostKeyVerifier requires a documentStore or dataDir');
+  constructor({ documentStore, now = Date.now } = {}) {
+    if (documentStore === null || typeof documentStore !== 'object'
+      || typeof documentStore.read !== 'function' || typeof documentStore.write !== 'function') {
+      throw new TypeError('HostKeyVerifier requires a documentStore with read() and write()');
     }
+    this.#documents = documentStore;
     if (typeof now !== 'function') throw new TypeError('now must be a function');
     this.#now = now;
   }

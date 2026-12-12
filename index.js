@@ -17,7 +17,7 @@ import { SshProfileStore } from './host/ssh-profile-store.js';
 import { HostKeyVerifier } from './host/host-key-verifier.js';
 import { Ssh2CommandRunner } from './host/ssh-bootstrap-service.js';
 import { SshProfileService, SshAuditLog } from './host/ssh-profile-service.js';
-import { resolveSshDataDirectory } from './host/ssh-storage.js';
+import { createSshStorage } from './host/ssh-storage.js';
 import { SshCommandGuard } from './host/ssh-command-guard.js';
 import { SshTerminalArchiveStore } from './host/ssh-terminal-archive.js';
 import {
@@ -76,25 +76,14 @@ export function apply(ctx) {
   // 低频兜底清理：长期不开面板也不会一直堆。打开页面时的那次由 item 27 的 RPC 发。
   logArchive.startPruneTimer();
 
-  const sshDataDir = resolveSshDataDirectory();
-  const commandGuard = new SshCommandGuard({ dataDir: sshDataDir });
+  const storage = createSshStorage({ credentials: ctx.credentials });
+  const commandGuard = new SshCommandGuard({ file: storage.guardFile });
   service.setCommandGuard(commandGuard);
-  service.setSshArchiveStore(new SshTerminalArchiveStore({ dataDir: sshDataDir }));
-  let keyStore;
-  const credentials = ctx.credentials;
-  if (credentials !== null && typeof credentials === 'object') {
-    try {
-      keyStore = new SshKeyStore({ credentials });
-    } catch {
-      keyStore = null;
-    }
-  }
-  if (keyStore === undefined || keyStore === null) {
-    keyStore = new SshKeyStore({ dataDir: sshDataDir });
-  }
-  const profileStore = new SshProfileStore({ dataDir: sshDataDir, keyStore });
-  const hostKeyVerifier = new HostKeyVerifier({ dataDir: sshDataDir });
-  const sshAudit = new SshAuditLog({ dataDir: sshDataDir });
+  service.setSshArchiveStore(new SshTerminalArchiveStore({ documentStore: storage.archives }));
+  const keyStore = new SshKeyStore({ secretStore: storage.secrets });
+  const profileStore = new SshProfileStore({ documentStore: storage.profiles, keyStore });
+  const hostKeyVerifier = new HostKeyVerifier({ documentStore: storage.hostKeys });
+  const sshAudit = new SshAuditLog({ documentStore: storage.audit });
   const sshProfileService = new SshProfileService({
     profileStore,
     keyStore,

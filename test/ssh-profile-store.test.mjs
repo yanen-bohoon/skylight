@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { SshKeyStore } from '../host/ssh-key-store.js';
 import { SshProfileStore } from '../host/ssh-profile-store.js';
-import { SshStorageError } from '../host/ssh-storage.js';
+import { SshStorageError, createSshStorage } from '../host/ssh-storage.js';
 import {
   createClock,
   createFakeDocumentStore,
@@ -196,9 +196,9 @@ test('SshProfileStore: file fallback round-trips profiles and reports corrupt fi
   const fileSystem = createFakeFileSystem();
   const clock = createClock(1000);
   let next = 0;
+  const storage = () => createSshStorage({ dataDir: 'fake-dsh-home', fileSystem });
   const store = new SshProfileStore({
-    dataDir: 'fake-dsh-home',
-    fileSystem,
+    documentStore: storage().profiles,
     now: clock.now,
     idFactory: () => `profile-file-${++next}`,
   });
@@ -215,7 +215,7 @@ test('SshProfileStore: file fallback round-trips profiles and reports corrupt fi
   assert.equal(fileSystem.writes.at(-1).mode, 0o600);
   assert.equal(JSON.stringify(persisted).includes('PRIVATE KEY'), false);
 
-  const reopened = new SshProfileStore({ dataDir: 'fake-dsh-home', fileSystem });
+  const reopened = new SshProfileStore({ documentStore: storage().profiles });
   assert.deepEqual((await reopened.list('project-file')).map((profile) => profile.id), [created.id]);
 
   fileSystem.files.set(path, '{corrupt');

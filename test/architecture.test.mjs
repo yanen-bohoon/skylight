@@ -356,6 +356,30 @@ test('architecture: nothing else may answer "which serial session?"', () => {
   );
 });
 
+/**
+ * SSH 存储的装配只有一处入口（`host/ssh-storage.js` 的 `createSshStorage`）。
+ * 别的模块一旦自己接 `dataDir`、自己拼文件名、自己“传存储还是传目录”三选一，
+ * 状态到底存在哪就有了第二个答案——文件名散落比逻辑重复更难发现。
+ */
+test('architecture: only ssh-storage.js turns a dataDir into stored state', () => {
+  const STORAGE_ENTRY = 'host/ssh-storage.js';
+  const ASSEMBLY_ONLY = /\bdataDir\b|\bnew\s+JsonFile(?:Document|Secret)Store\b|requires a documentStore or dataDir\b/gu;
+  const offenders = [];
+  for (const file of [...hostFiles(), path.join(ROOT, 'index.js')]) {
+    const relative = relOf(file);
+    if (relative === STORAGE_ENTRY) continue;
+    const source = stripJsComments(readFileSync(file, 'utf8'));
+    for (const match of source.matchAll(ASSEMBLY_ONLY)) {
+      offenders.push(`${relative}: ${match[0]}`);
+    }
+  }
+  assert.deepEqual(
+    [...new Set(offenders)],
+    [],
+    'take the assembled dependency from createSshStorage({ dataDir }) instead of joining a path yourself',
+  );
+});
+
 test('architecture: the documented L0 list matches the real core', () => {
   const doc = readFileSync(path.join(ROOT, 'docs/ARCHITECTURE.md'), 'utf8');
   const missing = L0_MODULES

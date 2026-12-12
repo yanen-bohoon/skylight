@@ -5,7 +5,7 @@
 // `block` (A/B) or `log` (C). Human input never reaches this module: the
 // terminal belongs to the human, and the guard only covers `source: 'agent'`.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 
 export const GUARD_CLASSES = Object.freeze(['A', 'B', 'C']);
 export const GUARD_STATE_VERSION = 1;
@@ -700,10 +700,8 @@ export class SshCommandGuard {
   #file;
   #state;
 
-  constructor({ dataDir, file, state } = {}) {
-    this.#file = typeof file === 'string' && file.trim() !== ''
-      ? file
-      : (typeof dataDir === 'string' && dataDir.trim() !== '' ? join(dataDir, 'command-guard.json') : null);
+  constructor({ file, state } = {}) {
+    this.#file = typeof file === 'string' && file.trim() !== '' ? file : null;
     this.#state = this.#load(state);
   }
 
