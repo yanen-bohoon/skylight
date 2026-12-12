@@ -62,10 +62,27 @@ class FakeTransport {
     this.signals.push(signals);
   }
 
+  /**
+   * 与真实 `SerialPortTransport` 同形：暂停只是让下一次交货车停在驱动里。
+   * 这里的假传输会「照做但仍能读到」，所以暂停窗口里的到达量全靠估算式。
+   */
+  pauseReading() {
+    this.paused = true;
+    this.pauseCount = (this.pauseCount ?? 0) + 1;
+    return true;
+  }
+
+  resumeReading() {
+    this.paused = false;
+    this.resumeCount = (this.resumeCount ?? 0) + 1;
+  }
+
   emitData(chunk) {
     this.dataListener?.(chunk);
   }
 }
+
+const sleep = ms => new Promise(resolve => { setTimeout(resolve, ms); });
 
 /**
  * 最小写入器：只回答「这批收下没有」。`accept` 与 `reject` 对应真实写入器的
@@ -101,12 +118,12 @@ async function waitFor(predicate, timeoutMs = 2000) {
   throw new Error('condition not met in time');
 }
 
-async function sessionWith({ id, persister, maxLines, statsIntervalMs }) {
+async function sessionWith({ id, persister, maxLines, statsIntervalMs, baudRate }) {
   const transport = new FakeTransport();
   const session = new SerialSession({
     id,
     path: 'COM30',
-    baudRate: 115200,
+    baudRate: baudRate ?? 115200,
     transport,
     maxLines,
     ...statsIntervalMs === undefined ? {} : { statsIntervalMs },
@@ -237,4 +254,55 @@ test('丢行口径·帧：dropped 帧与快照、stats 都带 archivedLines，dr
   assert.equal(stats.archivedLines, 1);
 
   await session.close();
+});
+
+test('暂停溢出：真实会话停摆到安全窗口上限，丢的字节只进真丢，归档不涨', async () => {
+  // 5 Mbaud：安全窗口 ≈139 ms，暂停窗口里估算出来的行数都会当场记账。
+  const persister = memoryPersister({ accept: true });
+  const { session, transport } = await sessionWith({
+    id: 'ledger-paused-overflow',
+    persister,
+    baudRate: 5000000,
+  });
+  const frames = [];
+  session.subscribe(frame => frames.push(frame));
+
+  assert.equal(session.holdReading('slow-consumer'), true, '消费者停摆 → 真的按住了读取');
+  assert.equal(transport.paused, true);
+  await waitFor(() => frames.some(frame => frame.cause === 'read-paused-overflow'), 4000);
+
+  const warning = frames.find(frame => frame.cause === 'read-paused-overflow');
+  const health = session.getStats();
+  assert.equal(health.archivedLines, 0, '驱动侧丢的字节没有归档副本，不许算成可补回');
+  assert.equal(health.droppedLines, warning.total, '同一个数：告警帧与会话总账');
+  assert.equal(health.droppedLines > 0, true, '按码率估算出来的行数必须进真丢');
+  assert.equal(warning.archivedLines, 0);
+
+  session.releaseReading('slow-consumer');
+  await session.close();
+});
+
+test('暂停中关闭：驱动里被清空的尾巴只进真丢，归档不涨', async () => {
+  const persister = memoryPersister({ accept: true });
+  const { session } = await sessionWith({
+    id: 'ledger-paused-close',
+    persister,
+    baudRate: 5000000,
+  });
+  const frames = [];
+  session.subscribe(frame => frames.push(frame));
+
+  assert.equal(session.holdReading('slow-consumer'), true);
+  // 让暂停时长确定大于 0（估算才有正数），又远不到安全窗口上限。
+  await sleep(20);
+  const before = session.getStats();
+  await session.close();
+
+  const purge = frames.find(frame => frame.cause === 'close-while-paused');
+  assert.ok(purge, '暂停中关闭必须留下一条记账，不许静默');
+  assert.equal(purge.count > 0, true, '至少要记一行');
+  assert.equal(purge.archivedLines, before.archivedLines, '告警帧里的归档数就是当时的数');
+  const after = session.getStats();
+  assert.equal(after.archivedLines, before.archivedLines, '清空的尾巴没有归档副本');
+  assert.equal(after.droppedLines, before.droppedLines + purge.count, '只加真丢，且只加这一笔');
 });

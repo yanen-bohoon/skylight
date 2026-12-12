@@ -314,6 +314,63 @@ test('失败回退·路径二（快照也缺）: 缺口只认 Host 的 droppedLi
   assert.equal(byClass(pane, 'dsl-presence-frozen-unshown').length, 0);
 });
 
+test('失败回退·归档挤出（行都在）: droppedLines 不动、archivedLines 涨，对账落 recovered 而非 missing', async (t) => {
+  // 口径收窄后 `droppedLines` 只是真丢，冻结对账拿它当判据会变松：这是被申报的
+  // 行为变化，用例把「新口径下这里不是 missing」钉住，免得被当成回归改回去。
+  const booted = track(t, await prepare(boot({ router: closeTimeoutRouter() })));
+  emit(booted, snapshotFrame([line('base')], { archivedLines: 0 }));
+  const closing = booted.logModel.closeSession('s1');
+  for (let frame = 0; frame < 3; frame += 1) {
+    emit(booted, dataFrame([`a-${frame}-0`, `a-${frame}-1`], {
+      streamSeq: frame + 2,
+      streamLines: (frame + 1) * 2,
+    }));
+  }
+  await closing;
+
+  // 冻结窗口里的行都被挤出、但都先落了盘：真丢还是 0，归档涨到 30。
+  emit(booted, snapshotFrame(
+    [line('base'), ...Array.from({ length: 6 }, (_, index) => line(`a-${index}`))],
+    { archivedLines: 30, streamLines: 7 },
+  ));
+  const reconciled = sessionById(booted.logModel.getSnapshot(), 's1');
+  assert.equal(reconciled.droppedLines, 0, '归档挤出不许抬高真丢');
+  assert.equal(reconciled.archivedLines, 30);
+  assert.equal(reconciled.frozenReconcile, 'recovered', '行都在快照里，结论与真丢无关');
+
+  const pane = paneOf(renderPanel(booted).tree);
+  assert.equal(byClass(pane, 'dsl-presence-frozen-unshown').length, 0, '补回来了连「可能有」都不用说');
+  const lost = byClass(pane, 'dsl-presence-stream-lost')[0];
+  assert.equal(lost.props['data-dsl-stream-archived-lines'], 30);
+  assert.equal(lost.props['data-dsl-stream-lost-lines'], 0);
+});
+
+test('失败回退·只有归档在涨且快照也缺: 决断不了是 unknown，不是 missing', async (t) => {
+  const booted = track(t, await prepare(boot({ router: closeTimeoutRouter() })));
+  emit(booted, snapshotFrame([line('base')]));
+  const closing = booted.logModel.closeSession('s1');
+  for (let frame = 0; frame < 3; frame += 1) {
+    emit(booted, dataFrame([`b-${frame}-0`, `b-${frame}-1`], {
+      streamSeq: frame + 2,
+      streamLines: (frame + 1) * 2,
+    }));
+  }
+  await closing;
+
+  // 快照只有 1 行，冻结窗口是 6 行；host 报的 30 行全是「已归档」，真丢增量为 0。
+  emit(booted, snapshotFrame([line('kept')], { archivedLines: 30, streamLines: 1 }));
+  const reconciled = sessionById(booted.logModel.getSnapshot(), 's1');
+  assert.equal(reconciled.droppedLines, 0);
+  assert.equal(reconciled.archivedLines, 30);
+  assert.equal(reconciled.frozenReconcile, 'unknown', '归档这半本账不能替真丢下结论');
+
+  const pane = paneOf(renderPanel(booted).tree);
+  const hint = byClass(pane, 'dsl-presence-frozen-unshown');
+  assert.equal(hint.length, 1);
+  assert.match(flattenText(hint[0]), /可能有未显示的数据/);
+  assert.doesNotMatch(flattenText(hint[0]), /\d/, '说不清就不许带数字');
+});
+
 test('失败回退·路径三（决断不了）: 只说不含数字的「可能有未显示的数据」', async (t) => {
   const booted = track(t, await prepare(boot({ router: closeTimeoutRouter() })));
   emit(booted, snapshotFrame([line('base')]));
