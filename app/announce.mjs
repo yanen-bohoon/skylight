@@ -1,0 +1,187 @@
+import { createHash } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { join } from 'node:path';
+import { writeFileAtomically } from '../host/ssh-storage.js';
+
+/**
+ * 发现、存活与原子写——四个纯函数按契约 §8.1 从 `host/serial-cli-bridge.js` **原样搬来**，
+ * 逻辑一个字没改（`isProcessAlive` / `probeHostHealth` 及其私有判据、`resolveStableDiscoveryDirectory`
+ * 的路径口径）。原文件本轮不删（U38 退役），新代码一律从这里 import。
+ *
+ * 另外补上契约 §4.1 / §3.7 的路径与线索文件：管道名、`host.lock.json`、发现文件。
+ * 它们只是拼字符串与读写一份 JSON，不含任何"谁活着"的判断——那种判断只有一处。
+ */
+
+export { writeFileAtomically };
+
+// ---------------------------------------------------------------- 逐字搬运开始
+
+/**
+ * 接头文件的固定目录：与临时目录策略无关。
+ *
+ * 工人的 TEMP 被沙箱重定向到会话私有目录，宿主如果按 os.tmpdir() 写，两边看到的
+ * 就不是同一份文件——「宿主明明开着，工人报没开」。所以宿主写用户目录、命令行优先
+ * 读它。Windows 用 %LOCALAPPDATA%；其它平台是「先找标准目录 $XDG_RUNTIME_DIR、
+ * 找不到再退化 ~/.local/state」这一类做法（不是 ssh-storage 那套 DSH_HOME，两个模块
+ * 的落点本来就不同，别混）。
+ */
+export function resolveStableDiscoveryDirectory({
+  env = process.env,
+  platform = process.platform,
+  home = os.homedir(),
+} = {}) {
+  if (platform === 'win32') {
+    const configured = typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
+    const base = configured !== '' ? configured : path.join(home, 'AppData', 'Local');
+    return path.join(base, 'dsh-serial-log');
+  }
+  const runtime = typeof env.XDG_RUNTIME_DIR === 'string' ? env.XDG_RUNTIME_DIR.trim() : '';
+  const base = runtime !== '' ? runtime : path.join(home, '.local', 'state');
+  return path.join(base, 'dsh-serial-log');
+}
+
+/**
+ * 进程还在吗。EPERM 表示「存在但没权限打开」，和命令行同一个口径：只有 ESRCH 才是
+ * 真的不存在。命令行侧只把 /health 当判据，这里仍需要它——先花几微秒排除已死的 pid，
+ * 再决定要不要去打 /health。
+ */
+export function isProcessAlive(pid, kill = process.kill) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+/**
+ * 宿主的 /health 免 token。三态，因为「没回」和「没人」是两件事：
+ *
+ * - `alive`：端点应了，且回了 `{ok:true, pid}`——它说 pid 是谁，就是谁在服务。
+ * - `dead`：**确认那个人不是我们的宿主**，或者**确实没有端点在听**：HTTP 答了但不是
+ *   我们的 /health（非 2xx、body 不是 JSON、形状不对），或者连接被拒（`ECONNREFUSED`）、
+ *   主机/网络不可达、名字解析不到、URL 本身非法。残留文件里的 pid 被无关进程复用
+ *   时走的就是这一类。
+ * - `unknown`：问了没回（超时/中止），或者认不出来的错误。拿不到证据，既不能证明
+ *   活着也不能证明死了。
+ *
+ * 认不出来的错误也归 `unknown`：宁可多问一次（命令行回退到 pid 存活这条旁证），
+ * 也不要因为一次意外错误就断定宿主没开、再开一个窗口。
+ */
+export async function probeHostHealth(url, { timeoutMs = DISCOVERY_HEALTH_TIMEOUT_MS } = {}) {
+  let response;
+  try {
+    response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(timeoutMs) });
+  } catch (error) {
+    return probeFailure(error);
+  }
+  // 端口答了就说明「有人在那里」，下面的判断都是确定事实：答的不是我们的 /health
+  // （旧端口被别的服务占了、或者复用了）——那不是我们的宿主，判死。
+  if (!response.ok) return { state: 'dead' };
+  let body;
+  try {
+    body = await response.json();
+  } catch (error) {
+    // 读到一半超时仍然只是「拿不到证据」；解析失败才是「答的不是我们的 /health」。
+    return isProbeTimeout(error) ? { state: 'unknown' } : { state: 'dead' };
+  }
+  return body?.ok === true && Number.isInteger(body.pid)
+    ? { state: 'alive', pid: body.pid }
+    : { state: 'dead' };
+}
+
+// ---------------------------------------------------------------- 逐字搬运结束
+
+/** 与命令行同一个超时口径：判「别人还活着」不能比命令行更急。 */
+const DISCOVERY_HEALTH_TIMEOUT_MS = 1500;
+
+/**
+ * 这几类失败说明「问过了，确实没有人」；其余（含超时）都是「拿不到证据」。
+ *
+ * 清单里保留的是各平台/各层实际会出现的确定性失败：`ECONNREFUSED`（没人听）、
+ * `EHOSTUNREACH`/`ENETUNREACH`/`ENOTFOUND`（连不上/解析不到）、`ERR_INVALID_URL`
+ * （`http://%` 这种真的非法 URL）、`ECONNRESET`/`ECONNABORTED`（其它层抛出的重置）。
+ * 注意两个别照抄：① 对端接了就砍连接，undici 抛的是 `UND_ERR_SOCKET`，**不在**名单里
+ * → 归 unknown；② 空 host 的 `http://` 抛的是 `TimeoutError` → 也是 unknown。
+ */
+const DEAD_PROBE_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EADDRNOTAVAIL',
+  'ERR_INVALID_URL',
+]);
+
+/** 超时/中止：问了没回，不代表没人。 */
+function isProbeTimeout(error) {
+  const name = typeof error?.name === 'string' ? error.name : '';
+  return name === 'TimeoutError' || name === 'AbortError';
+}
+
+function probeFailure(error) {
+  if (isProbeTimeout(error)) return { state: 'unknown' };
+  const code = error?.cause?.code ?? error?.code;
+  if (typeof code === 'string' && DEAD_PROBE_CODES.has(code)) return { state: 'dead' };
+  // fetch 对「不允许连接的端口」只给 message，没有 code。
+  if (error?.cause?.message === 'bad port') return { state: 'dead' };
+  return { state: 'unknown' };
+}
+
+/**
+ * 安装目录里那份运行时数据（§3.7 `%LOCALAPPDATA%\io-workbench\`）。
+ *
+ * 与老 CLI 的接头目录（`dsh-serial-log`）是两个落点：那份是过渡期的兼容副本，新主机
+ * 只认这里。测试一律传 `directory`，绝不往真实用户目录里写。
+ */
+export function resolveHostDirectory({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  const configured = typeof env.IO_WORKBENCH_HOME === 'string' ? env.IO_WORKBENCH_HOME.trim() : '';
+  if (configured !== '') return configured;
+  if (platform === 'win32') {
+    const base = typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
+      ? env.LOCALAPPDATA.trim()
+      : path.join(home, 'AppData', 'Local');
+    return path.join(base, 'io-workbench');
+  }
+  const base = typeof env.XDG_STATE_HOME === 'string' && env.XDG_STATE_HOME.trim() !== ''
+    ? env.XDG_STATE_HOME.trim()
+    : path.join(home, '.local', 'state');
+  return path.join(base, 'io-workbench');
+}
+
+/**
+ * 管道名（§4.1）：`\\.\pipe\io-workbench.<sha256(homedir)[:12]>`。
+ *
+ * 管道本身**就是**锁（§4.3 锁定规则），所以它必须按操作系统用户区分——同名管道在两个
+ * 用户之间会撞车；用 homedir 的哈希而不是用户名，是因为用户名大小写与域名写法不唯一。
+ *
+ * `instance` 缺省为空 = 契约里那个名字。它只给测试用：一条命名管道在同一台机器上只能被
+ * 监听一次，同机并行跑的几组用例互不相干地抢同一个名字没有意义。
+ */
+export function pipePathFor({ platform = process.platform, home = os.homedir(), instance = '' } = {}) {
+  const id = createHash('sha256').update(home, 'utf8').digest('hex').slice(0, 12);
+  const suffix = instance === '' ? '' : `.${instance}`;
+  return platform === 'win32'
+    ? `\\\\.\\pipe\\io-workbench.${id}${suffix}`
+    : path.join(os.tmpdir(), `io-workbench.${id}${suffix}.sock`);
+}
+
+/** 发现文件名（§3.7）：`host-<pid>-<token8>.json`。 */
+export function discoveryFileName(pid, token) {
+  const suffix = String(token).replace(/[^0-9a-z]/gi, '').slice(0, 8).toLowerCase() || 'anon';
+  return `host-${pid}-${suffix}.json`;
+}
+
+/** §3.7 全部落点：测试只换 `directory` 与 `instance`，其余由契约公式推出。 */
+export function resolveLockPaths({ directory, platform, home, instance } = {}) {
+  const dir = directory ?? resolveHostDirectory();
+  return {
+    directory: dir,
+    pipe: pipePathFor({ platform, home, instance }),
+    lockFile: join(dir, 'host.lock.json'),
+  };
+}
