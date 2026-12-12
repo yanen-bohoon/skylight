@@ -62,6 +62,8 @@
 
 ## 三、测试尾部
 
+> 这里是 item 41 交付时的运行记录；评审修复（B1/N1–N6）后的数字见 §七。
+
 改动前基线（同一 worktree、同一命令）：
 
 ```
@@ -143,7 +145,40 @@ $ "C:\Program Files\nodejs\node.exe" --test --test-isolation=none "test/*.test.m
 
 ## 六、未覆盖项 / 遗留
 
-1. WSL 下 3 条既有环境失败（§三）仍在；Windows Node 全量 1014/1014 已复跑通过。
-2. 最新会话守卫的结构边界：ASI 无分号跨语句、`const i = n.length - 1; arr[i]` 不覆盖；已在 `test/architecture-guards.mjs` 文件头写明原因与最近似覆盖。
-3. 打开规则债务的自动发现只认逐字 `session/open …`；改了前缀或措辞的副本仍依赖既有 needle 登记（`presencePolicy…`、`Number.isInteger(dataBits)` 等）。
+1. WSL 下既有环境失败：本次复跑为 2 条（§七），Windows Node 1018/1018 全绿。
+2. 最新会话守卫的结构边界（与 `test/architecture-guards.mjs` 文件头同步维护）：
+   - **已覆盖**：直接链/跨行链/括号内联/变量中转；`.at(-1)`、`.at(- 1)`、`?.at?.(-1)`；`.at(x.length - 1)`（同语句或经变量）；`.slice(-1)`、单参数 `.slice(x.length - 1)`；`arr[arr.length - 1]` 下标；`.pop()`、`.findLast(...)`、`.reverse()[0]` / `.toReversed()[0]` / `.reverse().at(0)`。
+   - **未覆盖**：无分号 ASI 的跨语句写法（仓库统一分号）；先算下标 `const i = n.length - 1; arr[i]`（需要数据流，最近的 `arr[arr.length - 1]` 已拦）；`[...byKind(…)].at(-1)`、`Array.from(byKind(…)).at(-1)`（后缀链在容器边界断开）；`.at(getList().length - 1)`（参数里再套函数调用）；`.slice(0).at(-1)` 这类多绕一步的链。
+3. 打开规则债务的自动发现只认逐字 `session/open …`；改前缀或措辞的副本仍依赖既有 needle 登记（`presencePolicy…`、`Number.isInteger(dataBits)` 等）。另外 `serial-open-options.js:98/113` 是模板串（`session/open ${name} …`），反向发现的正则抓不到，属已知边界。
 4. `deliverables/U-session-view-自测记录.md` 中的历史测试输出保留为历史，仅订正“当前基线”表述，不改写旧运行记录。
+
+## 七、复评修复（B1 + N1–N6）
+
+- 代码提交：`7a2f582ef7b857f359c6cad84ca43db06d6e16f3`（中文 commit，未 push、未开 PR）。
+- **B1（阻塞）**：`test/architecture-guards.mjs` 不再让一条判据同时管“下标”和“at 参数”，拆成每种写法一条判据（at 参数 / slice 单参数 / `[]` 下标 / pop / findLast / reverse 分开）。收紧下标后，`.at(x.length - 1)` 仍必须红。
+- B1 红证（同一段源码，改前 `08ae8dc` vs 修复后）：
+
+  ```
+  const src = 'class Demo { run(scope, list) { return this.#registry.byKind(SESSION_KINDS.SERIAL, { scope }).at(list.length - 1); } }';
+  before(08ae8dc): 0   // 绿——评审实测的回退
+  after(fix):      1   // 红——恢复覆盖
+  ```
+
+  自动化红证在 `test/architecture-guard-mutations.test.mjs` 的 B1 用例（同语句 `.at(list.length - 1)`、变量中转、单参数 `.slice(list.length - 1)` 三条都必须报 1）。
+- **N1**：`- 1`（减号后有空白）已覆盖；`.at(- 1)`、`.at( - 1 )`、`.slice(- 1)[0]` 三条用例。
+- **N2**：`pop()`、`findLast(...)`、`reverse()[0]` 已纳入判定，另覆盖 `toReversed()[0]`、`reverse().at(0)`；同时钉住 `findLastIndex` 不误伤（它返回下标，不是会话）。
+- **N3**：边界清单补全，见 §六第 2 条；`test/architecture-guards.mjs` 文件头同文维护。
+- **N4**：`docs/ARCHITECTURE.md` 的 L3 行补登 `log-persister`（依赖方向本就合规，这次让文档与代码一致）。
+- **N5**：漂移守卫扫描目录从 `host/ client-src/` 扩到 `host/ client-src/ scripts/`，并把 `listSource` 扩到 `.js`/`.mjs`（原实现只收 `.js`，只加目录仍扫不到两个 bench 的 `.mjs`）。红证：临时放 `scripts/probe-review-n5.mjs` 写一个 `'/serialLog/stream'` → 守卫红 1 条；探针已删。
+- **N6**：`attachLogPersister` 增加可注入的 `now` 兜底时钟；服务改为传 `createdAt: sessionMeta.createdAt` + `now: this.#now`，兜底逻辑只留共享模块一处。新增聚焦用例（`test/log-persist.test.mjs` 最后一条）断言：
+  - 队列满 → `holdReading('log-persist')`，排空 → `releaseReading('log-persist')`；
+  - `onFailure` 的 `lostLines` 原样上报，缺省补 0；
+  - `setLinePersister` 的 `appendLines`/`stats` 确实委托给 writer；
+  - 未传 `createdAt` 时使用注入时钟（`FIXED_NOW`），不读墙钟。
+  另：100k 行用例原本就通过真归档触发过回压（断言 `getReadBackpressure().holds` 与排空后 `holdCount === 0`），这次补的是共享函数分支本身的聚焦用例。
+- 复跑（同一 worktree）：
+  - WSL `npm test`：`tests 1018 / pass 1016 / fail 2`，2 条均为既有 serial-cli TEMP/TMP 环境项（上一轮的断流计时抖动本轮通过）。
+  - Windows Node v24.15.0 全量：`tests 1018 / pass 1018 / fail 0`，`duration_ms 95310.43`。
+  - 分项：`architecture + guard-mutations` 30/30；`stream-path-drift` 3/3；`log-persist` 34/34。
+- 新增 4 条用例 = 变异守卫 3 条（B1/N1/N2）+ 共享挂接聚焦 1 条；原 1014 → 1018。
+- 涉及文件：`test/architecture-guards.mjs`、`test/architecture-guard-mutations.test.mjs`、`test/stream-path-drift.test.mjs`、`test/log-persist.test.mjs`、`host/log-persister.js`、`host/serial-service.js`、`docs/ARCHITECTURE.md`。
