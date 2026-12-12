@@ -399,8 +399,7 @@ test('ssh-connect: 会话按解析出的 scope 登记，不再从 dshSessionId �
   assert.equal(session, undefined, '会话不许落进调用方 cwd 推出来的项目');
   const fromA = service.listSessions({ scope: SCOPE_A });
   assert.equal(fromA.length, 1);
-  assert.equal(fromA[0].projectKey, 'project-a');
-  assert.equal(fromA[0].dshSessionId, 'dsh-1');
+  assert.equal(fromA[0].project, 'project-a', '落盘键是 projectKey，投影只出 project（§3.1）');
 });
 
 test('ssh-connect: 没有装配档案服务时 profile 请求报 ssh/profile-service-unavailable', async () => {

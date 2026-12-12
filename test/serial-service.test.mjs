@@ -1,13 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
+import { SessionRegistry } from '../host/session-registry.js';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 
+/** openedAt 是主机时钟，不稳定；其余字段逐字比。 */
+function strip(entry) {
+  const { openedAt, ...rest } = entry;
+  assert.equal(Number.isInteger(openedAt), true, 'openedAt 是主机时钟，投影里永不为空');
+  return rest;
+}
+
 class FakeSession {
-  constructor(options, events) {
+  constructor(options, events, { reportsKind = false } = {}) {
     this.options = options;
     this.events = events;
+    this.reportsKind = reportsKind;
     this.kind = options.kind ?? 'unknown';
     this.state = 'disconnected';
     this.closed = false;
@@ -34,6 +43,8 @@ class FakeSession {
       id: this.options.id,
       path: this.options.path,
       baudRate: this.options.baudRate,
+      // 真实 SerialSession.getInfo() 会报芯片分类；别的用例比较原始快照帧，按需打开。
+      ...this.reportsKind ? { kind: this.kind } : {},
       ...this.options.stableId === undefined ? {} : { stableId: this.options.stableId },
     };
   }
@@ -147,7 +158,7 @@ test('SerialLogService: opening a new session keeps the existing session open', 
 test('SerialLogService: listSessions reports id, path, baudRate, kind, state, and stableId', async () => {
   const events = [];
   const service = new SerialLogService({
-    createSession: (options) => new FakeSession(options, events),
+    createSession: (options) => new FakeSession(options, events, { reportsKind: true }),
   });
 
   await service.open({
@@ -158,13 +169,22 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
   });
   const second = await service.open({ path: 'COM3', baudRate: 9600, kind: 'bridge' });
 
-  assert.deepEqual(service.listSessions({ scope: GLOBAL }), [
+  // 投影里 state 是公开状态（§3.4），名字在打开时已落进注册表（§3.5）。
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map(strip), [
     {
       id: 'serial-log-1',
+      sessionType: 'serial',
+      name: 'COM7 #1',
+      project: 'io-workbench-default',
+      agent: null,
+      openedBy: 'human',
+      state: 'open',
+      active: false,
+      unread: false,
+      presence: 'online',
       path: 'COM7',
       baudRate: 115200,
       kind: 'native',
-      state: 'connected',
       dataBits: 8,
       parity: 'none',
       stopBits: 1,
@@ -175,10 +195,18 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
     },
     {
       id: 'serial-log-2',
+      sessionType: 'serial',
+      name: 'COM3 #1',
+      project: 'io-workbench-default',
+      agent: null,
+      openedBy: 'human',
+      state: 'open',
+      active: false,
+      unread: false,
+      presence: 'online',
       path: 'COM3',
       baudRate: 9600,
       kind: 'bridge',
-      state: 'connected',
       dataBits: 8,
       parity: 'none',
       stopBits: 1,
@@ -250,12 +278,20 @@ test('SerialLogService: listSessions reports framing and signal values from the 
   });
 
   await service.open({ path: 'COM9', baudRate: 115200 });
-  assert.deepEqual(service.listSessions({ scope: GLOBAL }), [{
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map(strip), [{
     id: 'serial-log-1',
+    sessionType: 'serial',
+    name: 'COM9 #1',
+    project: 'io-workbench-default',
+    agent: null,
+    openedBy: 'human',
+    state: 'open',
+    active: false,
+    unread: false,
+    presence: 'online',
     path: 'COM9',
     baudRate: 115200,
     kind: 'native',
-    state: 'connected',
     dataBits: 7,
     parity: 'odd',
     stopBits: 2,
@@ -392,8 +428,8 @@ test('SerialLogService: real sessions stay independent for RX, TX, list, and dis
   assert.deepEqual(
     service.listSessions({ scope: GLOBAL }).map((session) => [session.id, session.path, session.kind, session.state]),
     [
-      [first.getInfo().id, 'COM1', 'native', 'connected'],
-      [second.getInfo().id, 'COM2', 'bridge', 'connected'],
+      [first.getInfo().id, 'COM1', 'native', 'open'],
+      [second.getInfo().id, 'COM2', 'bridge', 'open'],
     ],
   );
   assert.equal(service.findSerialSession({ scope: GLOBAL }), second);
@@ -729,25 +765,44 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
   assert.equal(service.setActiveSshTerminal('missing', { scope: GLOBAL }), false);
   assert.equal(service.findSerialSession({ scope: GLOBAL }), serial, 'the latest serial session stays active for serial tools');
   assert.equal(service.listSessions({ scope: GLOBAL })[0].transport, undefined, 'serial entries keep their existing shape');
-  assert.deepEqual(service.listSessions({ scope: GLOBAL })[1], {
+  // 两类条目都有 11 个冻结字段：SSH 也有 kind（=unknown，没有芯片分类）与 sessionType（=ssh）。
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map(strip)[1], {
     id: 'ssh-1',
+    sessionType: 'ssh',
+    name: 'alice@example.com:22 #1',
+    project: 'io-workbench-default',
+    agent: null,
+    openedBy: 'human',
+    state: 'open',
+    active: false,
+    unread: false,
+    presence: 'online',
     transport: 'ssh',
+    kind: 'unknown',
     terminal: true,
     host: 'example.com',
     user: 'alice',
     port: 22,
     label: 'alice@example.com',
-    state: 'connected',
   });
-  assert.deepEqual(service.listSessions({ scope: GLOBAL })[2], {
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }).map(strip)[2], {
     id: 'ssh-2',
+    sessionType: 'ssh',
+    name: 'bob@10.0.0.2:2222 #1',
+    project: 'io-workbench-default',
+    agent: null,
+    openedBy: 'human',
+    state: 'open',
+    active: false,
+    unread: false,
+    presence: 'online',
     transport: 'ssh',
+    kind: 'unknown',
     terminal: true,
     host: '10.0.0.2',
     user: 'bob',
     port: 2222,
     label: 'bob@10.0.0.2',
-    state: 'connected',
   });
 
   assert.equal(await service.close(secondSsh.getInfo().id, { scope: GLOBAL }), true);
@@ -950,4 +1005,80 @@ test('SerialLogService: a bad reconnect backoff is refused with the vocabulary c
   const session = await service.open({ path: 'COM3', baudRate: 115200, reconnectDelaysMs: [10, 20] });
   assert.equal(session.getInfo().path, 'COM3');
   service.dispose();
+});
+
+test('renameSession: writes through registry.setName and leaves agent/project untouched', async () => {
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({
+    // 这份假会话报芯片分类（kind），用来证明改名不动 kind，也不动 project/agent。
+    createSession: (options) => ({
+      getInfo: () => ({ id: options.id, path: options.path, baudRate: options.baudRate, kind: 'native' }),
+      getState: () => 'connected',
+      async open() {},
+      async close() {},
+    }),
+    createSshTerminalSession: (options) => new FakeSshTerminalSession(options, []),
+    registry,
+  });
+  const serial = await service.open({ path: 'COM3', baudRate: 115200, kind: 'native', projectKey: 'project-a', channel: 'tool' });
+  const agentOpened = await service.openSshTerminal({ host: 'h', user: 'u', projectKey: 'project-a', channel: 'tool' });
+  const ids = [serial.getInfo().id, agentOpened.getInfo().id];
+  const before = Object.fromEntries(
+    service.listSessions({ scope: GLOBAL }).map((entry) => [entry.id, { project: entry.project, agent: entry.agent }]),
+  );
+
+  for (const id of ids) {
+    assert.equal(service.renameSession(id, ' 车间一号 ', { scope: GLOBAL }), true, '改名返回是否真的变了');
+    assert.equal(registry.nameOf(id), ' 车间一号 ', '名字落在 registry.setName，不带 trim 之外的加工');
+    assert.equal(service.renameSession(id, ' 车间一号 ', { scope: GLOBAL }), false, '同名重复调用是幂等空操作');
+  }
+
+  for (const entry of service.listSessions({ scope: GLOBAL })) {
+    assert.equal(entry.name, ' 车间一号 ');
+    // 改名只改名字：人工与 agent 打开的会话都允许改，但 project/agent 一个都不动。
+    assert.deepEqual({ project: entry.project, agent: entry.agent }, before[entry.id]);
+    assert.equal(entry.openedBy, 'agent', 'openedBy 由通道决定，改名改不动它');
+  }
+  // 账号归属仍按项目隔离：改名没有把会话挪到别的项目。
+  assert.equal(service.listSessions({ scope: GLOBAL }).every((entry) => entry.project === 'project-a'), true);
+});
+
+test('listSessions without scope throws (main behavior preserved)', async () => {
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({
+    createSession: (options) => new FakeSession(options, []),
+    createSshTerminalSession: (options) => new FakeSshTerminalSession(options, []),
+    registry,
+  });
+  await service.open({ path: 'COM3', baudRate: 115200 });
+  await service.openSshTerminal({ host: 'h', user: 'u' });
+
+  // 省略 scope 不是「所有项目」：有人真这么读，那就是越权读取，必须抛。
+  assert.throws(() => service.listSessions(), TypeError);
+  assert.throws(() => service.listSessions({}), TypeError);
+  assert.throws(() => service.listSessions({ scope: null }), TypeError);
+  assert.throws(() => service.listSessions({ scope: 'project-a' }), TypeError, '裸字符串不算作用域描述符');
+  assert.equal(service.listSessions({ scope: GLOBAL }).length, 2, '写了 scope 才读得到');
+  assert.equal(service.listSessions({ scope: { level: 'project', projectKey: 'project-z' } }).length, 0, '作用域真的在过滤');
+});
+
+test('renameSession requires a scope: a missing one is refused, never widened', async () => {
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({
+    createSession: (options) => new FakeSession(options, []),
+    registry,
+  });
+  const session = await service.open({ path: 'COM3', baudRate: 115200 });
+  const id = session.getInfo().id;
+
+  assert.throws(() => service.renameSession(id, '新名字'), TypeError);
+  assert.equal(registry.nameOf(id), 'COM3 #1', '拒绝的改名不留痕');
+  assert.equal(service.renameSession(id, '新名字', { scope: GLOBAL }), true);
+  assert.equal(registry.nameOf(id), '新名字');
+
+  // 名单外/不存在的 id 与「猜的 id」同形：false，不抛，不泄露会话是否存在。
+  assert.equal(service.renameSession('serial-log-999', 'x', { scope: GLOBAL }), false);
+  assert.equal(service.renameSession('serial-log-999', 'x', { scope: { level: 'project', projectKey: 'project-b' } }), false);
+  assert.equal(service.renameSession(id, '', { scope: GLOBAL }), false, '空名字不是改名，投影仍要非空');
+  assert.equal(registry.nameOf(id), '新名字');
 });

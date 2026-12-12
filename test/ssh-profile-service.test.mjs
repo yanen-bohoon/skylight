@@ -501,6 +501,5 @@ test('SshConnectService + SerialLogService: first install with the real stores b
 
   const listed = serialService.listSessions({ scope: resolveScope({ level: 'project', projectKey: 'project-a' }) });
   assert.equal(listed.length, 1);
-  assert.equal(listed[0].projectKey, 'project-a', '登记的项目是解析结果，不是调用方 cwd 推出来的那个');
-  assert.equal(listed[0].dshSessionId, 'dsh-1');
+  assert.equal(listed[0].project, 'project-a', '登记的项目是解析结果，不是调用方 cwd 推出来的那个');
 });

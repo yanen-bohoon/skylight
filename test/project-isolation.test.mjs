@@ -246,7 +246,7 @@ test('project scope: an opened session carries the agent project into its meta',
 
   const listed = service.listSessions({ scope: scopeOf(PROJECT_A) });
   assert.equal(listed.length, 1);
-  assert.equal(listed[0].projectKey, PROJECT_A);
+  assert.equal(listed[0].project, PROJECT_A, '投影只出 project，落盘键仍叫 projectKey');
 
   assert.deepEqual(service.listSessions({ scope: scopeOf(PROJECT_B) }), []);
 

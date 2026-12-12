@@ -5,8 +5,9 @@ import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
-import { DATA_BITS_VALUES } from './serial-open-options.js';
+import { DATA_BITS_VALUES, SERIAL_KINDS } from './serial-open-options.js';
 import { attachLogPersister } from './log-persister.js';
+import { INTERNAL_STATES, presenceOf, publicStateOf } from './session-state.js';
 
 /**
  * Owns every open serial or SSH session for the Host plugin. Sessions are kept
@@ -15,6 +16,40 @@ import { attachLogPersister } from './log-persister.js';
  * `getActiveSshTerminalSession({ scope })`.
  */
 import { originForChannel } from './session-origin.js';
+
+// 已冻结的会话投影（§3.1）。`sessionType` 说的是会话种类，`kind` 说的是芯片形态：
+// 同一个扁平对象里两个键并存、互不顶替，所以这张表只按 sessionType 分支。
+const SESSION_TYPE_OF_KIND = Object.freeze({
+  [SESSION_KINDS.SERIAL]: 'serial',
+  [SESSION_KINDS.SSH_TERMINAL]: 'ssh',
+});
+const MAX_SESSION_NAME_LENGTH = 40;
+// 名字来自调用方与兜底名，进投影前统一去掉 C0/C1 控制字符与 U+007F（§3.1）。
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F]/g;
+
+/**
+ * 落到注册表的存储名：去控制字符后取 1–40 字符；空串只表示「没给」。
+ *
+ * @returns {string | null} null 表示调用方没给名字，主机会补兜底名
+ */
+function cleanName(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(CONTROL_CHARS, '').slice(0, MAX_SESSION_NAME_LENGTH);
+  return cleaned.trim() === '' ? null : cleaned;
+}
+
+/** `openedBy` 只做一次出口翻译：落盘仍是 `meta.origin` 的 ai/human（§3.8）。 */
+function openedByOf(origin) {
+  return origin === 'ai' ? 'agent' : 'human';
+}
+
+/** §3.4：公开状态与 presence 都由同一张表派生，这里只补「还没连上」时的 online。 */
+function publicStateFields(sessionType, internal) {
+  // 内部状态是字符串（connected/waiting-device…），不是数字：先认表，认不出才是还在开。
+  if (!INTERNAL_STATES[sessionType]?.includes(internal)) return { state: 'opening', presence: 'online' };
+  return { state: publicStateOf(sessionType, internal), presence: presenceOf(sessionType, internal) };
+}
 
 function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, createdAt } = {}, now = Date.now()) {
   const meta = {};
@@ -62,6 +97,7 @@ export class SerialLogService {
     catalog,
     now,
     sshArchiveStore,
+    registry,
   } = {}) {
     if (createSession !== undefined && typeof createSession !== 'function') {
       throw new TypeError('createSession must be a function');
@@ -90,6 +126,9 @@ export class SerialLogService {
         || typeof sshArchiveStore.get !== 'function')) {
       throw new TypeError('sshArchiveStore must provide record() and get()');
     }
+    if (registry !== undefined && registry !== null && typeof registry.nameOf !== 'function') {
+      throw new TypeError('registry must provide nameOf()');
+    }
 
     this.catalog = catalog ?? null;
     this.createSession = createSession ?? sessionFactory ?? ((options) => new SerialSession({
@@ -107,6 +146,8 @@ export class SerialLogService {
     this.sshIdFactory = sshIdFactory ?? (() => `ssh-${++this.#nextSshId}`);
     this.#now = typeof now === 'function' ? now : Date.now;
     this.#sshArchiveStore = sshArchiveStore ?? null;
+    // 装配时注入同一个注册表：名字与兜底序号都要与 ID 分配看见同一份登记（§8.1 v4-B）。
+    if (registry !== undefined && registry !== null) this.#registry = registry;
   }
 
   /** Attach the persistent archive used when a terminal session closes. */
@@ -182,9 +223,28 @@ export class SerialLogService {
   }
 
   /**
-   * Describe every open session in the caller's scope, in open order. Serial
-   * entries keep their existing framing fields; SSH entries are tagged with
-   * `transport: 'ssh'`.
+   * 会话名字的唯一出口：注册表里有就用注册表的值，没有就补 §3.5 的
+   * `${endpointBase} #${n}` 并经 `setName` 存下。投影只读这里，不现拼兜底名，
+   * 所以同一会话每次列出的名字都一致，`main` 的 `${user}@${host} · ${id}` 不再出现。
+   */
+  #nameOf(id, sessionType, endpointBase) {
+    const stored = this.#registry.nameOf(id);
+    if (typeof stored === 'string' && stored.trim() !== '') return stored;
+    return this.#assignFallbackName(id, sessionType, endpointBase);
+  }
+
+  /** 发兜底名并存下。打开时补一次（§3.5），投影时兜底一次（读旧档案/外部登记）。 */
+  #assignFallbackName(id, sessionType, endpointBase) {
+    const fallback = this.#registry.nextFallbackName(sessionType, endpointBase);
+    this.#registry.setName(id, fallback);
+    return fallback;
+  }
+
+  /**
+   * Describe every open session in the caller's scope, in open order.
+   *
+   * 两类条目在这里走**同一条**投影出口（契约 §3.1）：11 个冻结字段先由
+   * `#projectSession` 合成一次，再并上各自的端点字段。端点只写一次，不复制两份投影。
    *
    * @param {{ scope: { level: string, projectKey: string } }} options
    * @returns {Array<object>}
@@ -194,78 +254,131 @@ export class SerialLogService {
     for (const { kind: sessionKind, session, meta } of this.#registry.entries({ scope: requireScope(scope) })) {
       const info = typeof session?.getInfo === 'function' ? session.getInfo() : {};
       const state = typeof session?.getState === 'function' ? session.getState() : null;
-      if (sessionKind === SESSION_KINDS.SSH_TERMINAL) {
-        sessions.push({
-          id: info.id,
-          ...meta,
-          transport: 'ssh',
-          host: info.host,
-          user: info.user,
-          port: info.port,
-          ...typeof info.name === 'string' && info.name !== '' ? { name: info.name } : {},
-          label: info.label ?? `${info.user}@${info.host}`,
-          state: state ?? info.state ?? null,
-          ...info.terminal === true ? { terminal: true } : {},
-          ...info.terminal === true && Number.isInteger(info.cols) ? { cols: info.cols } : {},
-          ...info.terminal === true && Number.isInteger(info.rows) ? { rows: info.rows } : {},
-          ...info.terminal === true && typeof info.altScreen === 'boolean' ? { altScreen: info.altScreen } : {},
-          ...info.terminal === true && typeof info.title === 'string' ? { title: info.title } : {},
-          ...info.terminal === true && info.cursor !== null && typeof info.cursor === 'object'
-            && Number.isInteger(info.cursor.x) && Number.isInteger(info.cursor.y)
-            ? { cursor: { x: info.cursor.x, y: info.cursor.y } }
-            : {},
-          ...info.terminal === true && info.input !== null && typeof info.input === 'object'
-            ? { input: info.input }
-            : {},
-          ...info.terminal === true && (info.inputOwner === 'human' || info.inputOwner === 'agent')
-            ? { inputOwner: info.inputOwner }
-            : {},
-          ...info.terminal === true && Number.isInteger(info.inputWaiting)
-            ? { inputWaiting: info.inputWaiting }
-            : {},
-          // Bounded-buffer evidence is part of the public session description:
-          // replay limits, cumulative replay drops and slow-client drops.
-          ...info.terminal === true && info.stats !== null && typeof info.stats === 'object'
-            ? { stats: { ...info.stats } }
-            : {},
-          ...info.error !== undefined ? { error: info.error } : {},
-          ...typeof info.identityFile === 'string' && info.identityFile.length > 0
-            ? { identityFile: info.identityFile }
-            : {},
-          ...typeof info.profileId === 'string' && info.profileId.length > 0
-            ? { profileId: info.profileId }
-            : {},
-        });
-        continue;
-      }
-      const kind = info.kind ?? session?.kind ?? 'unknown';
+      const sessionType = SESSION_TYPE_OF_KIND[sessionKind] ?? 'serial';
+      const endpointFields = sessionType === 'ssh' ? this.#sshEndpointFields(info) : this.#serialEndpointFields(info);
+      // transport 保留原字段：壳按它分流条目，端与 11 个冻结字段是两套词。
+      if (sessionType === 'ssh') endpointFields.transport = 'ssh';
+      const { endpointBase, ...endpoint } = endpointFields;
       sessions.push({
-        id: info.id,
-        ...meta,
-        path: info.path,
-        baudRate: info.baudRate,
-        kind,
-        state,
-        dataBits: DATA_BITS_VALUES.includes(info.dataBits) ? info.dataBits : 8,
-        parity: info.parity === 'even' || info.parity === 'odd' ? info.parity : 'none',
-        stopBits: info.stopBits === 2 ? 2 : 1,
-        flow: info.flow === 'rtscts' ? 'rtscts' : 'none',
-        rts: info.rts === true,
-        dtr: info.dtr === true,
-        ...typeof info.stableId === 'string' && info.stableId.length > 0 ? { stableId: info.stableId } : {},
-        ...info.presencePolicy === 'intermittent' || info.presencePolicy === 'strict'
-          ? { presencePolicy: info.presencePolicy }
-          : {},
-        ...info.presencePolicy === 'intermittent'
-          ? {
-              lastSeen: Number.isFinite(info.lastSeen) ? info.lastSeen : null,
-              offlineSince: Number.isFinite(info.offlineSince) ? info.offlineSince : null,
-              reconnectAttempt: Number.isInteger(info.reconnectAttempt) ? info.reconnectAttempt : 0,
-            }
-          : {},
+        ...this.#projectSession({ sessionType, info, meta, state, endpointBase }),
+        ...endpoint,
       });
     }
     return sessions;
+  }
+
+  /**
+   * 会话投影的唯一实现：11 个冻结字段在这里合成一次，两类条目共用。
+   *
+   * `name` 走 `#nameOf`（注册表优先、兜底名存进注册表），所以投影里永不为空。
+   * `sessionType` 与端点里的 `kind` 是两套词，分别由本方法和端点方法给出，互不顶替。
+   */
+  #projectSession({ sessionType, info, meta, state, endpointBase }) {
+    return {
+      id: info.id,
+      sessionType,
+      name: this.#nameOf(info.id, sessionType, endpointBase),
+      project: resolveProjectKey(meta.projectKey),
+      agent: meta.agent ?? null,
+      openedBy: openedByOf(meta.origin),
+      // openedAt 是主机时钟（§3.1），登记时没记就当场补一个，投影里永不为空。
+      openedAt: Number.isFinite(meta.createdAt) ? meta.createdAt : this.#now(),
+      ...publicStateFields(sessionType, state ?? info.state),
+      active: false,
+      unread: false,
+    };
+  }
+
+  /** 串口端点：帧参数与前缀设备，`kind` 仍是芯片分类（`native`/`bridge`/`unknown`）。 */
+  #serialEndpointFields(info) {
+    const deviceKind = SERIAL_KINDS.includes(info.kind) ? info.kind : 'unknown';
+    return {
+      path: info.path,
+      baudRate: info.baudRate,
+      // §3.8：kind 保留原名，v0 已经把它送到过 MCP；会话种类因此改叫 sessionType。
+      kind: deviceKind,
+      dataBits: DATA_BITS_VALUES.includes(info.dataBits) ? info.dataBits : 8,
+      parity: info.parity === 'even' || info.parity === 'odd' ? info.parity : 'none',
+      stopBits: info.stopBits === 2 ? 2 : 1,
+      flow: info.flow === 'rtscts' ? 'rtscts' : 'none',
+      rts: info.rts === true,
+      dtr: info.dtr === true,
+      endpointBase: typeof info.path === 'string' && info.path !== '' ? info.path : 'serial',
+      ...typeof info.stableId === 'string' && info.stableId.length > 0 ? { stableId: info.stableId } : {},
+      ...info.presencePolicy === 'intermittent' || info.presencePolicy === 'strict'
+        ? { presencePolicy: info.presencePolicy }
+        : {},
+      ...info.presencePolicy === 'intermittent'
+        ? {
+            lastSeen: Number.isFinite(info.lastSeen) ? info.lastSeen : null,
+            offlineSince: Number.isFinite(info.offlineSince) ? info.offlineSince : null,
+            reconnectAttempt: Number.isInteger(info.reconnectAttempt) ? info.reconnectAttempt : 0,
+          }
+        : {},
+    };
+  }
+
+  /** SSH 端点：连接身份、终端尺寸与回放统计。SSH 没有芯片分类，`kind` 恒为 unknown。 */
+  #sshEndpointFields(info) {
+    const connection = info.port ?? 22;
+    return {
+      host: info.host,
+      user: info.user,
+      port: connection,
+      label: info.label ?? `${info.user}@${info.host}`,
+      kind: 'unknown',
+      endpointBase: `${info.user ?? ''}@${info.host ?? ''}:${connection}`,
+      ...info.terminal === true ? { terminal: true } : {},
+      ...info.terminal === true && Number.isInteger(info.cols) ? { cols: info.cols } : {},
+      ...info.terminal === true && Number.isInteger(info.rows) ? { rows: info.rows } : {},
+      ...info.terminal === true && typeof info.altScreen === 'boolean' ? { altScreen: info.altScreen } : {},
+      ...info.terminal === true && typeof info.title === 'string' ? { title: info.title } : {},
+      ...info.terminal === true && info.cursor !== null && typeof info.cursor === 'object'
+        && Number.isInteger(info.cursor.x) && Number.isInteger(info.cursor.y)
+        ? { cursor: { x: info.cursor.x, y: info.cursor.y } }
+        : {},
+      ...info.terminal === true && info.input !== null && typeof info.input === 'object'
+        ? { input: info.input }
+        : {},
+      ...info.terminal === true && (info.inputOwner === 'human' || info.inputOwner === 'agent')
+        ? { inputOwner: info.inputOwner }
+        : {},
+      ...info.terminal === true && Number.isInteger(info.inputWaiting)
+        ? { inputWaiting: info.inputWaiting }
+        : {},
+      // Bounded-buffer evidence is part of the public session description:
+      // replay limits, cumulative replay drops and slow-client drops.
+      ...info.terminal === true && info.stats !== null && typeof info.stats === 'object'
+        ? { stats: { ...info.stats } }
+        : {},
+      ...info.error !== undefined ? { error: info.error } : {},
+      ...typeof info.identityFile === 'string' && info.identityFile.length > 0
+        ? { identityFile: info.identityFile }
+        : {},
+      ...typeof info.profileId === 'string' && info.profileId.length > 0
+        ? { profileId: info.profileId }
+        : {},
+    };
+  }
+
+  /**
+   * 人工改名（`sessions.rename` 只调它，§8.1）：**只**改名字，`agent`/`project`
+   * 不动。`scope` 由调用方给，缺了就按 `main` 既有行为抛，不默认成全机。
+   *
+   * 作用域外的 id 与不存在的 id 同形返回 false；空名字不是改名，因为投影里
+   * `name` 永不为空（§3.5）。
+   *
+   * @param {string} sessionId
+   * @param {string} name
+   * @param {{ scope: { level: string, projectKey: string } }} options
+   * @returns {boolean} 名字是否真的变了
+   */
+  renameSession(sessionId, name, { scope } = {}) {
+    const resolved = requireScope(scope);
+    const stored = cleanName(name);
+    if (stored === null) return false;
+    if (this.#registry.get(sessionId, { scope: resolved }) === null) return false;
+    return this.#registry.setName(sessionId, stored);
   }
 
   /**
@@ -369,6 +482,8 @@ export class SerialLogService {
     dshSessionId,
     projectKey,
     createdAt,
+    name,
+    scope,
   } = {}) {
     if (presencePolicy !== undefined && presencePolicy !== 'strict' && presencePolicy !== 'intermittent') {
       throw new SerialSessionError('session/validation-failed', "presencePolicy must be 'strict' or 'intermittent'");
@@ -399,7 +514,12 @@ export class SerialLogService {
 
     if (hasPath) {
       const normalizedPath = path.trim().toUpperCase();
-      for (const { session: existing } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE })) {
+      // 同一端口不许开两次。给了 scope 就按它比：调用方看不见的会话不能变成一条
+      // 会泄露存在的错误；没给 scope 保持全机判定（既有行为）。
+      const guardScope = scope !== null && typeof scope === 'object' && typeof scope.level === 'string'
+        ? scope
+        : GLOBAL_SCOPE;
+      for (const { session: existing } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: guardScope })) {
         const info = typeof existing.getInfo === 'function' ? existing.getInfo() : null;
         if (info === null || typeof info.path !== 'string' || info.path.length === 0) continue;
         if (info.path.trim().toUpperCase() !== normalizedPath) continue;
@@ -504,6 +624,10 @@ export class SerialLogService {
       session,
       meta: sessionMeta,
     });
+    // 串口也一样：给了名字就存进注册表，没给就按 §3.5 在打开时补 `${path} #${n}`。
+    const requestedName = cleanName(name);
+    if (requestedName !== null) this.#registry.setName(sessionId, requestedName);
+    else this.#assignFallbackName(sessionId, 'serial', sessionOptions.path || 'serial');
 
     try {
       // 先挂落盘，再开端口：打开瞬间的 boot log 也必须进文件。
@@ -618,12 +742,11 @@ export class SerialLogService {
     const scope = this.#sshScopeOf(options);
     const normalized = normalizeSshOptions(options);
     const sessionId = this.#uniqueSessionIdFor(this.sshIdFactory);
+    // §3.5：打开方给的名字去掉控制字符后存进注册表；没给就不在这里现拼兜底名，
+    // 投影时由 #nameOf 补 `${user}@${host}:${port} #${n}`——旧的 `${user}@${host} · ${id}` 退役。
+    const requestedName = cleanName(options.name);
     const sessionOptions = { id: sessionId, ...normalized };
-    if (typeof options.name === 'string' && options.name.trim() !== '') {
-      sessionOptions.name = options.name.trim();
-    } else {
-      sessionOptions.name = `${normalized.user}@${normalized.host} · ${sessionId}`;
-    }
+    if (requestedName !== null) sessionOptions.name = requestedName;
     for (const name of ['maxLines', 'maxBytes', 'maxRawBytes', 'maxRawChunks']) {
       if (options[name] !== undefined) sessionOptions[name] = options[name];
     }
@@ -647,6 +770,10 @@ export class SerialLogService {
         createdAt: options.createdAt,
       }, this.#now),
     });
+    // 打开方给的名字存进注册表（§3.5 存储值是 1–40），投影与改名读同一份；
+    // 没给就在打开时补 `${user}@${host}:${port} #${n}`，不等到第一次列表才发号。
+    if (requestedName !== null) this.#registry.setName(sessionId, requestedName);
+    else this.#assignFallbackName(sessionId, 'ssh', `${normalized.user}@${normalized.host}:${normalized.port ?? 22}`);
 
     try {
       await session.open();

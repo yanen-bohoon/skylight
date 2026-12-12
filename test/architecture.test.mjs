@@ -284,7 +284,13 @@ const REGISTRY = '#registry';
 /** 查找方法：必须带 scope。 */
 const REGISTRY_LOOKUPS = Object.freeze(['get', 'ofKind', 'session', 'sessionOfKind', 'entries', 'byKind', 'active']);
 /** 改写法：没有 scope 可带。两者都不在的方法要先在这里登记。 */
-const REGISTRY_MUTATORS = Object.freeze(['add', 'remove', 'clear', 'uniqueId']);
+const REGISTRY_MUTATORS = Object.freeze([
+  'add', 'remove', 'clear', 'uniqueId',
+  // 名字与兜底序号是运行期内存、按 id 存取，与 entry/meta 一样不参与作用域过滤
+  // （§3.1 归属说明 B6）。要 scope 的是「这个 id 属于调用方吗」，那一问我由调用方
+  // 带着 scope 调 get/sessionOfKind 回答；授权之后这里只读已授权的 id。
+  'nameOf', 'setName', 'nextFallbackName',
+]);
 
 test('architecture: every session-registry lookup carries a scope', () => {
   const offenders = [];

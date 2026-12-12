@@ -110,7 +110,9 @@ test('intermittent service: offline open returns a pending session that is activ
 
   const listed = service.listSessions({ scope: GLOBAL })[0];
   assert.equal(listed.id, id);
-  assert.equal(listed.state, 'waiting-device');
+  // §3.4：等设备是「会话还活着、设备离线」，投影里是 open + offline，不是内部状态名。
+  assert.equal(listed.state, 'open');
+  assert.equal(listed.presence, 'offline');
   assert.equal(listed.presencePolicy, 'intermittent');
   assert.equal(listed.stableId, 'svc-stable-1');
   assert.equal(listed.lastSeen, null);
@@ -169,7 +171,8 @@ test('intermittent service: pending session auto-recovers on a new COM and keeps
   assert.ok(lines.includes('设备重新上线，路径 COM18 → COM21'));
 
   const listed = service.listSessions({ scope: GLOBAL })[0];
-  assert.equal(listed.state, 'connected');
+  assert.equal(listed.state, 'open');
+  assert.equal(listed.presence, 'online');
   assert.equal(listed.path, 'COM21');
   assert.equal(listed.lastSeen, info.lastSeen);
   assert.equal(listed.offlineSince, null);
@@ -275,7 +278,8 @@ test('intermittent service: ambiguity after a loss keeps the session and stops g
 
   assert.equal(service.findSerialSession({ scope: GLOBAL }), session);
   const listed = service.listSessions({ scope: GLOBAL })[0];
-  assert.equal(listed.state, 'ambiguous');
+  assert.equal(listed.state, 'open');
+  assert.equal(listed.presence, 'ambiguous', '歧义是设备状态，会话本身还开着');
   assert.equal(listed.presencePolicy, 'intermittent');
   await assert.rejects(service.write(session.getInfo().id, 'AT', { scope: GLOBAL }), (error) => error.code === 'device/ambiguous');
 
@@ -303,7 +307,7 @@ test('intermittent service: noteDeviceLost keeps a flashing session in waiting-d
 
   await service.noteDeviceLost('烧录期间设备离线', { scope: GLOBAL });
   assert.equal(session.getState(), 'waiting-device');
-  assert.equal(service.listSessions({ scope: GLOBAL })[0].state, 'waiting-device');
+  assert.equal(service.listSessions({ scope: GLOBAL })[0].state, 'open', '等设备仍是活着的会话');
   assert.ok(session.getSnapshot().lines.some((line) => line.text === 'flash log stays'));
 
   await service.close(session.getInfo().id, { scope: GLOBAL });
