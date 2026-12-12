@@ -93,10 +93,21 @@ Agent 不需要、也不能另开一个 COM 口或第二条 SSH 连接：所有�
 `scripts/serial-cli.mjs` 通过 `127.0.0.1` 上带 token 的本地 JSON-RPC 代理执行操作，适合 Agent 的后台脚本，不产生聊天通知：
 
 ```text
-status  open  ssh-open  ssh-write  close  read  write  tail  flash
+status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
 ```
 
 所有动作由插件 Host 进程执行，脚本不直接打开 COM 口。
+
+三处参数口径：
+
+- `open --data-bits/--stop-bits/--parity`：**转成数字后**透传给宿主（不给就是既有的 8-N-1，三个键不进请求）；非数字或越界（如 `--data-bits abc` / `9`）由 Host 按打开参数裁决拒收为 `session/validation-failed`，不会静默回落。
+- `read --cursor <行号>`：游标是**当前缓冲内的绝对行号**，接上一次返回的 `nextCursor` 续读；`dropped` 是「这次因窗口起点前移而少给的行数」，与快照里累计溢出的 `droppedLines` 不是同一个含义；游标越界（会话重开 / 缓冲清空）按最新窗口重新定基。
+- `ssh-exec --session <id> --command <cmd> [--timeout ms]`：在被复用的 SSH 终端会话里执行**一条单行命令**（≤8000 字符，与 `ssh_terminal` 的 exec 同口径），返回 `{stdout, stderr, exitCode, stdoutComplete}`。
+  - `exitCode` 是远端退出码；**非零退出不是错误**（`ok:true` + `exitCode:N`），只有超时（`ssh/exec-timeout`）、断线（`ssh/disconnected`）、会话不存在等才是错误。
+  - `stderr` **恒为空**：交互式终端只有一屏合并输出，stdout 与 stderr 在屏幕上已经分不开。要真分流得走非 PTY 通道，当前没有。
+  - `stdout` 取自**定长终端屏幕**：exec 用自打的开始/结束标记把本次执行的输出框出来，输出长于屏幕时会被截断；两端标记没能同时出现在屏幕上（长输出滚出 / 标记被命令吞掉）时 `stdoutComplete:false`，此时 `stdout` 只含能确认属于本次执行的那部分，可能为空——绝不把上一条命令的残渣当输出。
+  - `--timeout` 是毫秒正整数，默认 10000、上限 600000；非法值返回 `cli/validation-failed`（不静默退回默认）。exec 走 POSIX shell 语法（与既有 sentinel 协议一致），非 POSIX 远端 shell 不支持。
+  - 已知边界：命令以 `#` 注释或 `&` 结尾时，附加在行尾的标记会被 shell 吞掉，此时结果是 `stdoutComplete:false`（不会给出错误内容）；后台/交互式会话请改用 `ssh-write`。
 
 #### 宿主没开的时候（退出码 3 / 4）
 
@@ -403,6 +414,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **791 条**（`npm test` 全量）。
+**v0.4.0** · 自动化测试 **1019 条**（`npm test` 全量）。
 
 串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

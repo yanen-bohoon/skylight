@@ -8,6 +8,8 @@ import { resolveScope } from './project-scope.js';
 import { writeFileAtomically } from './ssh-storage.js';
 import { decodeWriteData } from './write-data.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
+import { DEFAULT_EXEC_TIMEOUT_MS, execCommand } from './terminal-wait.js';
+import { sanitizeTerminalText } from './terminal-text.js';
 
 /**
  * 接头文件的固定目录：与临时目录策略无关。
@@ -247,6 +249,97 @@ export function stripAnsi(text) {
   return typeof text === 'string' ? text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '') : text;
 }
 
+// ssh-exec 的入参裁决与 ssh_tool 的 exec 同口径（单行、8000 字符）：多行命令下 `; 标记`
+// 只挂在最后一行，退出码只反映最后一行，与其让调用方误读，不如明确拒收。
+const MAX_EXEC_COMMAND_CHARS = 8000;
+// 与 ssh_tool 的 exec 同值：默认 10 秒、上限 10 分钟。
+const MAX_EXEC_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * `--timeout`（毫秒）的裁决。非法值不静默回退：调用方要能看出自己给错了，
+ * 与 `ssh_tool` 对同类输入直接报参数错误的做法对齐。
+ *
+ * @param {unknown} raw
+ * @returns {{ ok: true, timeoutMs: number } | { ok: false, message: string }}
+ */
+function execTimeout(raw) {
+  // 只有「没给」才是默认值。`null` 也按非法处理：CLI 把非数字转成 NaN 后 JSON 里就是 null，
+  // 静默退回默认会让调用方永远看不出自己的参数写错了。
+  if (raw === undefined) return { ok: true, timeoutMs: DEFAULT_EXEC_TIMEOUT_MS };
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    return { ok: false, message: '--timeout must be a positive integer in milliseconds' };
+  }
+  if (value > MAX_EXEC_TIMEOUT_MS) {
+    return { ok: false, message: `--timeout must not exceed ${MAX_EXEC_TIMEOUT_MS}ms` };
+  }
+  return { ok: true, timeoutMs: value };
+}
+
+let execMarkerCounter = 0;
+
+/**
+ * 把一次 exec 包进「开始/结束标记」区间，让 stdout 从此有确定的边界。
+ *
+ * 为什么必须自己打标记，而不是拿回显行或 sentinel 行当锚点：回显会被终端折行，且
+ * shell-integration 完成模式（远端 shell 发过 OSC 133/633 后）根本不打 sentinel——旧锚点
+ * 整体失效，会把上一条命令的残留和旧提示符当成本次输出（评审 P0-2）。
+ *
+ * 标记字面量在线上用拆引号写法，回显里拼不出连续标记，所以只有远端真的执行了 printf 才认。
+ * 结束标记之后再用 `(exit $__dsh_rc)` 把用户命令的退出码交还给 shell：否则 exec 通道拿到的
+ * `$?` 是最后那个 printf 的 0（sentinel 与 shell-integration 两种完成模式都靠 `$?`）。
+ *
+ * @param {string} command
+ * @returns {{ begin: string, end: string, command: string }}
+ */
+function execMarkerCommand(command) {
+  execMarkerCounter += 1;
+  const token = `dsh${Date.now().toString(36)}${execMarkerCounter.toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const begin = `__DSH_SSH_BEGIN_${token}__`;
+  const end = `__DSH_SSH_END_${token}__`;
+  const quoted = (marker) => `"${marker.slice(0, 5)}""${marker.slice(5)}"`;
+  return {
+    begin,
+    end,
+    command: `printf '%s\\n' ${quoted(begin)}; ${command}; __dsh_rc=$?; printf '%s\\n' ${quoted(end)}; (exit $__dsh_rc)`,
+  };
+}
+
+/**
+ * 从屏幕文本里按本次 exec 的开始/结束标记切出 stdout。
+ *
+ * 终端只有一屏合并输出（stdout 与 stderr 已分不开），这里只回答「这一段屏幕属于本次命令」：
+ *  - 两端标记都在：精确区间，`complete:true`；
+ *  - 只有结束标记（开始标记滚出屏了）：屏幕上它之前的所有行都是 BEGIN 之后打出来的，只能是
+ *    本次输出，但前面被屏幕截掉了，`complete:false`；
+ *  - 只有开始标记 / 一个都没有：不猜，stdout 留空，`complete:false`——宁可让调用方看到
+ *    「这次没拿到输出」，也不把上一条命令的残渣当输出（评审 P0-2 的底线）。
+ *
+ * @param {{lines?: unknown[]} | null} screen
+ * @param {{ begin: string, end: string }} markers
+ * @returns {{ text: string, complete: boolean }}
+ */
+export function execOutputText(screen, markers) {
+  const lines = Array.isArray(screen?.lines)
+    ? screen.lines.map((line) => sanitizeTerminalText(typeof line === 'string' ? line : String(line ?? '')))
+    : [];
+  const at = (marker, from = 0) => {
+    for (let index = from; index < lines.length; index += 1) {
+      if (lines[index].trim() === marker) return index;
+    }
+    return -1;
+  };
+  const beginAt = at(markers.begin);
+  const endAt = at(markers.end, Math.max(0, beginAt));
+  if (beginAt >= 0 && endAt > beginAt) {
+    return { text: lines.slice(beginAt + 1, endAt).join('\n'), complete: true };
+  }
+  if (beginAt < 0 && endAt >= 0) {
+    return { text: lines.slice(0, endAt).join('\n'), complete: false };
+  }
+  return { text: '', complete: false };
+}
+
 function sendJson(response, status, payload) {
   const body = JSON.stringify(payload);
   response.writeHead(status, {
@@ -459,12 +552,27 @@ export function createSerialCliBridge({
         const snapshot = typeof session.getSnapshot === 'function' ? session.getSnapshot() : null;
         const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
         const limit = Number.isInteger(payload.limit) && payload.limit > 0 ? Math.min(payload.limit, 5000) : 200;
+        // 游标是**当前缓冲内的绝对行号**（0 起）：窗口永远是最新 limit 行，游标只决定从哪一行
+        // 开始交付；被窗口挤掉的那段用 dropped 报出去。不值得另存服务端偏移：缓冲被清空或会话
+        // 重开时行号本来就会重新定基，这一条口径与 MCP 适配层 v0 现算的窗口起点完全一致。
+        const windowStart = Math.max(0, lines.length - limit);
+        // 越界（缓冲被清空 / 会话重开）按最新窗口重新定基，与适配层 `cursor <= total ? cursor
+        // : windowStart` 同义：不钉在末尾、不报错、也不倒退。
+        const asked = Number.isInteger(payload.cursor) && payload.cursor >= 0 && payload.cursor <= lines.length
+          ? payload.cursor
+          : windowStart;
+        const from = Math.max(asked, windowStart);
+        const window = lines.slice(from);
+        const dropped = Math.max(0, windowStart - asked);
         return {
           ok: true,
           action,
           sessionId: payload.sessionId,
           totalLines: lines.length,
-          lines: lines.slice(-limit),
+          cursor: from,
+          nextCursor: from + window.length,
+          ...dropped > 0 ? { dropped } : {},
+          lines: window,
         };
       }
       if (action === 'write') {
@@ -496,6 +604,46 @@ export function createSerialCliBridge({
           transcriptText: typeof payload.data === 'string' ? payload.data : undefined,
         });
         return { ok: true, action, sessionId, bytesWritten: result?.bytesWritten ?? decoded.bytes.length };
+      }
+      if (action === 'ssh-exec') {
+        const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+        if (sessionId === '') return failure('cli/validation-failed', 'ssh-exec requires a sessionId');
+        const command = typeof payload.command === 'string' ? payload.command.trim() : '';
+        if (command === '') return failure('cli/validation-failed', 'ssh-exec requires a non-empty command');
+        if (command.length > MAX_EXEC_COMMAND_CHARS) {
+          return failure('cli/validation-failed', `ssh-exec command must be at most ${MAX_EXEC_COMMAND_CHARS} characters`);
+        }
+        if (/[\r\n]/.test(command)) {
+          return failure('cli/validation-failed', 'ssh-exec command must be a single line; use ssh-write for interactive input');
+        }
+        const timeout = execTimeout(payload.timeoutMs);
+        if (!timeout.ok) return failure('cli/validation-failed', timeout.message);
+        if (typeof service.getSshTerminalSession !== 'function') {
+          return failure('ssh/unavailable', 'ssh terminal service is unavailable');
+        }
+        // 作用域在请求入口就解析好了（与 main 的 ssh-write/read/open 同一套），取会话必须
+        // 带上它：main 的 getSshTerminalSession 对 undefined scope 直接抛 TypeError。
+        const session = service.getSshTerminalSession(sessionId, { scope });
+        if (session === null) return failure('session/not-found', `no SSH terminal session ${sessionId}`);
+        // 复用 ssh_tool 的 exec 通道：租约、命令守卫、标记协议、超时与断线都在那里收口，
+        // 桥只负责把结果翻成 JSON。超时是 ssh/exec-timeout、断线是 ssh/disconnected，
+        // 由下面的统一 catch 原样带走 code，命令行侧形态稳定。
+        const markers = execMarkerCommand(command);
+        const outcome = await execCommand({ session, command: markers.command, timeoutMs: timeout.timeoutMs });
+        const output = execOutputText(outcome.screen, markers);
+        return {
+          ok: true,
+          action,
+          sessionId,
+          stdout: output.text,
+          // 终端屏幕上 stdout 与 stderr 已经合并，这里不假装能分开（README 有说明）。
+          stderr: '',
+          // 标记不全（输出太长滚出屏幕 / 标记被命令吞掉）时 stdout 只含能确认属于本次的部分；
+          // 拿不到区间就留空，绝不把上一条命令的残渣当 stdout。
+          stdoutComplete: output.complete,
+          exitCode: outcome.exitCode,
+          completion: outcome.completion,
+        };
       }
       if (action === 'flash') {
         if (flashTool === null || typeof flashTool.execute !== 'function') {
