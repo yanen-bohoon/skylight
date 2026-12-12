@@ -8,6 +8,7 @@ import {
   sessionInfo,
   sessionState,
 } from './operation-result.js';
+import { DEVICE_WAIT_CODES, DEVICE_WAIT_STATUS, deviceWaitStatus } from './device-wait.js';
 import { decodeWriteData, WRITE_ENCODINGS } from './write-data.js';
 import {
   DATA_BITS_VALUES,
@@ -266,11 +267,12 @@ async function waitOnline({ service, values, exec, scope }) {
     session: sessionInfo(session),
   };
 
-  if (sessionState(session) === 'connected') {
+  if (deviceWaitStatus(sessionState(session)) === DEVICE_WAIT_STATUS.online) {
     return { ...base, online: true, timeout: false, state: 'connected' };
   }
   if (typeof session.waitForOnline !== 'function') {
-    return failure('device/offline', '当前会话不支持等待设备上线', { state: sessionState(session), session: sessionInfo(session) });
+    // 码不跟着 flash 一起改：这条路径一直报 device/offline，本卡只搬判定。
+    return failure(DEVICE_WAIT_CODES.offline, '当前会话不支持等待设备上线', { state: sessionState(session), session: sessionInfo(session) });
   }
 
   try {
@@ -285,7 +287,7 @@ async function waitOnline({ service, values, exec, scope }) {
     };
   } catch (error) {
     return failure(
-      serviceErrorCode(error, 'device/timeout'),
+      serviceErrorCode(error, DEVICE_WAIT_CODES.timeout),
       error instanceof Error ? error.message : String(error),
       { state: sessionState(session), session: sessionInfo(session) },
     );

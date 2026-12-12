@@ -14,7 +14,7 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 
 | 层 | 职责 | 允许依赖 | 模块 |
 |---|---|---|---|
-| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` |
+| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` |
 | **L1 适配器** | 把外部世界翻译成 L0 的形状 | L0 与其他 L1 | `serial-transport` `serial-native-close` `port-catalog` `ssh-pty` `ssh-storage` `ssh-key-store` `ssh-profile-store` `ssh-bootstrap-service` `host-key-verifier` `ssh-terminal-archive` `terminal-screen` |
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect`；会话集合本身由 `session-registry` 承担 |
@@ -113,7 +113,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 1. `host/rpc.js` 的 `SERIAL_LOG_ROUTES` 加 `{ path, method, endpoint }`——路由表同时驱动 fetch 注册和分发。
 2. 同一个 switch 里加 `case '<endpoint>'`。
 3. 真正的动作写在 `SerialLogService` 或它注入的服务里；RPC 只做校验和转发。
-4. 新错误码要么落在 `operation-result.js` 的 `SERVICE_ERROR_PREFIXES` 覆盖范围内，要么像 `ssh/` 那样单独成族。
+4. 新错误码要么落在 `operation-result.js` 的 `SERVICE_ERROR_PREFIXES` 覆盖范围内，要么像 `ssh/` 那样单独成族——「这个码属于哪族」只写在同文件的 `ERROR_CODE_FAMILIES` 里，入口不要自己判前缀。
 5. **人类可见的错误码必须同时加进 `client.js` 的错误表**，否则会退化成通用横幅。
 
 ### 新增一个 WebSocket 流
@@ -180,7 +180,10 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 | 生成区 seam | `scripts/build-client.mjs` | 生成区读手写半 |
 | 共享块漂移 | `test/esp-log-drift.test.mjs` | `@esp-log` 块与 `host/esp-log.js` 不一致 |
 | 生成区隔离 | `test/client-src-isolation.test.mjs` | 生成区模块不能独立 `import`（`ui-runtime` 豁免）；区域间越权借用由 `architecture.test.mjs` 的依赖图检查拦 |
-| 会话查找必须带 scope | `test/architecture.test.mjs` | 注册表查找漏传 scope、绕过唯一解引用入口、第二个「找活动串口会话」入口 |
+| 会话查找必须带 scope | `test/architecture.test.mjs` | 注册表查找漏传 scope、`#registry` 的别名/括号/未登记方法、第二个「找活动串口会话」入口（含跨行取最后一个） |
+| 错误码族只有一处 | `test/architecture.test.mjs` | `rpc` / `flash-tool` 内联 `startsWith('ssh/')` 之类的族判断（族表在 `operation-result.js`） |
+| 等设备只有一个判定口 | `test/architecture.test.mjs` | 三个入口各自写「哪些状态算不在线」并各自写死 `device/*` 的码（判定在 `device-wait.js`） |
+| 打开规则只有一处 | `test/architecture.test.mjs` | 打开词汇表之外的第二份同规则校验（现存三份副本记在守卫的债务名单里，删一份要销账） |
 | 作用域规则只有一份 | `test/architecture.test.mjs` | `requireScope` 之外的重复校验、同一条报错文案出现两次 |
 | SSH 打开只有一个入口 | `test/architecture.test.mjs` | `serial-service` 又引用档案服务、`ssh-tool` 自己判 profileId、`profileResolved` 回流标志复活 |
 | SSH 存储装配只有一处 | `test/architecture.test.mjs` | `dataDir`、路径拼接或 credentials 三选一在 `ssh-storage.js` 之外出现 |

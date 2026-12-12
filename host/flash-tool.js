@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { failure, sessionState, executionScope } from './operation-result.js';
+import { ERROR_CODE_FAMILIES, failure, serviceErrorCode, sessionState, executionScope } from './operation-result.js';
+import { DEVICE_WAIT_CODES, DEVICE_WAIT_STATUS, deviceWaitStatus } from './device-wait.js';
 import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
 
 const DEFAULT_TIMEOUT_MS = 60000;
@@ -156,43 +157,43 @@ function parseArgs(args = {}) {
  * session may be awaited for `waitForDeviceMs`; after a successful wait the
  * returned port reflects the new COM path.
  *
+ * 判定（什么状态算不在线/歧义）与码都在 `device-wait.js`；这里只决定等多久和
+ * 烧录这一侧的文案。
+ *
  * @returns {Promise<{ok: boolean, result?: object}>}
  */
 async function ensureDeviceOnline({ session, info, waitForDeviceMs, signal }) {
   if (session === null || session === undefined) return { ok: true };
   const state = sessionState(session) ?? (typeof info?.state === 'string' ? info.state : null);
-  if (state === null || state === 'connected') return { ok: true };
-  if (state === 'ambiguous') {
+  const status = deviceWaitStatus(state);
+  if (status === DEVICE_WAIT_STATUS.ambiguous) {
     return {
       ok: false,
-      result: failure('device/ambiguous', '多个串口匹配该设备，请人工选择端口后再烧录', { state }),
+      result: failure(DEVICE_WAIT_CODES.ambiguous, '多个串口匹配该设备，请人工选择端口后再烧录', { state }),
     };
   }
-  if (state !== 'waiting-device' && state !== 'connecting' && state !== 'reconnecting' && state !== 'error') {
-    return { ok: true };
-  }
+  // 只有「离线但等得回来」才需要等：烧录窗口自己挂起物理通道（suspended），
+  // 未知状态也照旧直接继续，否则烧录会在自己的窗口里等自己。
+  if (status !== DEVICE_WAIT_STATUS.offline) return { ok: true };
 
-  const offline = failure(
-    'device/offline',
-    '设备离线，等待唤醒后才能烧录',
-    { state },
-  );
-  if (!Number.isInteger(waitForDeviceMs) || waitForDeviceMs <= 0) return { ok: false, result: offline };
+  if (!Number.isInteger(waitForDeviceMs) || waitForDeviceMs <= 0) {
+    return { ok: false, result: failure(DEVICE_WAIT_CODES.offline, '设备离线，等待唤醒后才能烧录', { state }) };
+  }
   if (typeof session.waitForOnline !== 'function') {
-    return { ok: false, result: failure('device/timeout', '当前会话不支持等待设备上线', { state }) };
+    return { ok: false, result: failure(DEVICE_WAIT_CODES.timeout, '当前会话不支持等待设备上线', { state }) };
   }
 
   let waited;
   try {
     waited = await session.waitForOnline({ timeoutMs: waitForDeviceMs, signal });
   } catch (error) {
-    const code = typeof error?.code === 'string' && error.code.startsWith('device/') ? error.code : 'device/offline';
+    const code = serviceErrorCode(error, DEVICE_WAIT_CODES.offline, ERROR_CODE_FAMILIES.device);
     return { ok: false, result: failure(code, error instanceof Error ? error.message : String(error), { state: sessionState(session) }) };
   }
   if (waited?.online !== true) {
     return {
       ok: false,
-      result: failure('device/timeout', `设备在 ${waitForDeviceMs}ms 内未上线`, {
+      result: failure(DEVICE_WAIT_CODES.timeout, `设备在 ${waitForDeviceMs}ms 内未上线`, {
         state: waited?.state ?? sessionState(session),
       }),
     };

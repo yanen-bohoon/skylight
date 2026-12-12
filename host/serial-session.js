@@ -698,8 +698,8 @@ export class SerialSession {
         ? error.code
         : WRITE_FAILED;
       if (code === 'session/write-timeout') {
-        // The worker stopped answering. Release it so the COM port is not held
-        // by a zombie process, and move the session to a recoverable state.
+        // 写入超时说明传输层没有应答。放开 transport，免得 COM 句柄停在一个
+        // 不会再有读写的会话上，并把会话挪到可恢复状态。
         try {
           await this.#releaseTransport();
         } catch {

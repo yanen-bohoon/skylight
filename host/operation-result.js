@@ -33,6 +33,36 @@ export const SERVICE_ERROR_PREFIXES = Object.freeze([
   'tool/',
 ]);
 
+/**
+ * Error code → family.
+ *
+ * `SERVICE_ERROR_PREFIXES` answers "which codes are the Host's own"; this table
+ * answers "who gave this code". Both answers used to be spelled out inline at
+ * every entry that wanted to keep a code (`code.startsWith('ssh/') ||
+ * code.startsWith('session/')` in four RPC routes, `startsWith('device/')` in
+ * the flash tool), so "which families does one SSH terminal operation accept"
+ * had several answers. Entries now pick a family; the boundary lives here.
+ */
+export const ERROR_CODE_FAMILIES = Object.freeze({
+  session: Object.freeze(['session/']),
+  ssh: Object.freeze(['ssh/']),
+  device: Object.freeze(['device/']),
+  port: Object.freeze(['port/']),
+});
+
+/**
+ * The families one SSH terminal operation can receive.
+ *
+ * Both layers speak: the session layer reports `session/*` (close timeouts,
+ * unknown ids) and the transport reports `ssh/*` (auth, host key). Both are
+ * worth surfacing verbatim, and which two those are is a fact about the SSH
+ * terminal, not about any single route — so it is composed here once.
+ */
+export const SSH_TERMINAL_CODE_FAMILIES = Object.freeze([
+  ...ERROR_CODE_FAMILIES.ssh,
+  ...ERROR_CODE_FAMILIES.session,
+]);
+
 /** The message of a thrown value, without assuming it is an `Error`. */
 export function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);

@@ -1,6 +1,15 @@
 import { normalizeSshOptions } from './ssh-options.js';
 import { GLOBAL_SCOPE, entryVisible, resolveScope } from './project-scope.js';
-import { errorDetails, errorMessage, failure, operationErrorMessage, serviceErrorCode, sessionInfo } from './operation-result.js';
+import {
+  ERROR_CODE_FAMILIES,
+  SSH_TERMINAL_CODE_FAMILIES,
+  errorDetails,
+  errorMessage,
+  failure,
+  operationErrorMessage,
+  serviceErrorCode,
+  sessionInfo,
+} from './operation-result.js';
 import { DEFAULT_LOG_READ_MAX_BYTES, MAX_LOG_READ_BYTES, isSafeLogSegment, logSessionBaseName } from './log-archive.js';
 import { decodeWriteData } from './write-data.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
@@ -737,11 +746,7 @@ export function createSerialLogRpcHandler({
           if (session?.profile !== undefined && session.profile !== null) value.profile = session.profile;
           return { ok: true, value };
         } catch (error) {
-          const code = typeof error?.code === 'string'
-            && (error.code.startsWith('ssh/') || error.code.startsWith('session/'))
-            ? error.code
-            : TERMINAL_OPEN_FAILED;
-          return failure(code, errorMessage(error));
+          return failure(serviceErrorCode(error, TERMINAL_OPEN_FAILED, SSH_TERMINAL_CODE_FAMILIES), errorMessage(error));
         }
       }
 
@@ -761,11 +766,7 @@ export function createSerialLogRpcHandler({
             : validation.value.data.length;
           return { ok: true, value: { bytesWritten } };
         } catch (error) {
-          const code = typeof error?.code === 'string'
-            && (error.code.startsWith('ssh/') || error.code.startsWith('session/'))
-            ? error.code
-            : TERMINAL_INPUT_FAILED;
-          return failure(code, errorMessage(error));
+          return failure(serviceErrorCode(error, TERMINAL_INPUT_FAILED, SSH_TERMINAL_CODE_FAMILIES), errorMessage(error));
         }
       }
 
@@ -788,11 +789,7 @@ export function createSerialLogRpcHandler({
             },
           };
         } catch (error) {
-          const code = typeof error?.code === 'string'
-            && (error.code.startsWith('ssh/') || error.code.startsWith('session/'))
-            ? error.code
-            : TERMINAL_RESIZE_FAILED;
-          return failure(code, errorMessage(error));
+          return failure(serviceErrorCode(error, TERMINAL_RESIZE_FAILED, SSH_TERMINAL_CODE_FAMILIES), errorMessage(error));
         }
       }
 
@@ -839,9 +836,8 @@ export function createSerialLogRpcHandler({
             },
           };
         } catch (error) {
-          const code = typeof error?.code === 'string' && error.code.startsWith('ssh/')
-            ? error.code
-            : 'ssh/archive-failed';
+          // 存档失败只认 ssh/ 一族：别的码是宿主自己的，报出来会误导成传输问题。
+          const code = serviceErrorCode(error, 'ssh/archive-failed', ERROR_CODE_FAMILIES.ssh);
           return failure(code, errorMessage(error));
         }
       }

@@ -29,6 +29,7 @@ const L0_MODULES = Object.freeze([
   'host/terminal-input-arbiter.js',
   'host/serial-open-options.js',
   'host/write-data.js',
+  'host/device-wait.js',
 ]);
 
 /**
@@ -261,10 +262,14 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
 
 /**
  * Every lookup against the session registry is written as one direct call whose
- * argument list names its scope. Two bypasses a name-based guard would miss are
- * covered on purpose: aliasing the registry (`const r = this.#registry`) moves
- * the check out of sight, and a multi-line argument list hides it on a later
- * line — so the arguments are read with a paren matcher, not a single-line regex.
+ * argument list names its scope.
+ *
+ * 这条规则是**允许列表**，不是禁用列表：唯一合法写法就是
+ * `this.#registry.<method>(...)`。禁用列表拦不住绕行——把注册表别名出去
+ * （`const r = this.#registry; r.get(id)`) 就把判断挪到了看不见的地方，而一个
+ * 名单里没有的新方法会自动继承「不需要 scope」。所以整段形状都查：解引用必须
+ * 是直接点出来的方法调用，查找方法必须带 scope，改写法（`add`/`remove`/`clear`/
+ * `uniqueId`）没有 scope 可带，单独列出，免得新方法默默算作「不用 scope」。
  *
  * Host-internal "all" is spelled out as `GLOBAL_SCOPE`.
  */
@@ -296,21 +301,36 @@ function callArgsOf(source, open) {
   return '';
 }
 
+const REGISTRY = '#registry';
+/** 查找方法：必须带 scope。 */
+const REGISTRY_LOOKUPS = Object.freeze(['get', 'ofKind', 'session', 'sessionOfKind', 'entries', 'byKind', 'active']);
+/** 改写法：没有 scope 可带。两者都不在的方法要先在这里登记。 */
+const REGISTRY_MUTATORS = Object.freeze(['add', 'remove', 'clear', 'uniqueId']);
+
 test('architecture: every session-registry lookup carries a scope', () => {
   const offenders = [];
   for (const file of hostFiles()) {
     const source = stripJsComments(readFileSync(file, 'utf8'));
-    // `#registry` may only be dereferenced as `#registry.method(...)`. An alias
-    // like `const r = this.#registry` is how a scope check gets moved away from
-    // the one place this guard can see.
-    for (const match of source.matchAll(/#registry(?!\s*=[^=])(?!\.[A-Za-z]+\()/g)) {
-      void match;
-      offenders.push(`${relOf(file)}: #registry is dereferenced somewhere other than #registry.method(...)`);
-    }
-    for (const match of source.matchAll(/#registry\.(get|ofKind|session|sessionOfKind|entries|byKind|active)\(/g)) {
-      const args = callArgsOf(source, match.index + match[0].length - 1);
+    for (let index = source.indexOf(REGISTRY); index !== -1; index = source.indexOf(REGISTRY, index + 1)) {
+      const owner = source.slice(Math.max(0, index - 'this.'.length), index);
+      const rest = source.slice(index + REGISTRY.length);
+      // 允许列表里的非调用写法只有赋值：字段声明 `#registry = new SessionRegistry()`
+      // 和构造里的 `this.#registry = ...`。别名（读）不在这条里。
+      if (/^\s*=(?!=)/.test(rest)) continue;
+      const call = owner === 'this.' ? /^\s*\.([A-Za-z]+)\s*\(/.exec(rest) : null;
+      if (call === null) {
+        offenders.push(`${relOf(file)}: #registry 只能写成 this.#registry.<method>(...)，别名/括号/二级属性都不在允许列表里`);
+        continue;
+      }
+      const method = call[1];
+      if (!REGISTRY_LOOKUPS.includes(method) && !REGISTRY_MUTATORS.includes(method)) {
+        offenders.push(`${relOf(file)}: #registry.${method}(...) 不在允许列表里；登记它，并说明要不要 scope`);
+        continue;
+      }
+      if (REGISTRY_MUTATORS.includes(method)) continue;
+      const args = callArgsOf(source, index + REGISTRY.length + call[0].length - 1);
       if (!/\bscope\b/.test(args)) {
-        offenders.push(`${relOf(file)}: #registry.${match[1]}(${args.trim().slice(0, 60)})`);
+        offenders.push(`${relOf(file)}: #registry.${method}(${args.trim().slice(0, 60)})`);
       }
     }
   }
@@ -331,8 +351,13 @@ test('architecture: nothing else may answer "which serial session?"', () => {
     for (const match of source.matchAll(bannedName)) offenders.push(`${relOf(file)}: ${match[0]}`);
     // "The latest serial session" may only be asked for in findSerialSession,
     // i.e. never by sorting/plucking `byKind(SESSION_KINDS.SERIAL)` yourself.
-    for (const match of source.matchAll(/byKind\(SESSION_KINDS\.SERIAL[^\n]*/g)) {
-      if (/\.at\(-1\)|\.slice\(-1\)|length\s*-\s*1/.test(match[0])) {
+    // 跨行写法（`byKind(` 换行再 `{ scope },` 再 `).at(-1)`）以前能整段溜过去，
+    // 所以先用括号匹配拿到调用本身，再只看它后面接着的链。
+    for (const match of source.matchAll(/byKind\(\s*SESSION_KINDS\.SERIAL/g)) {
+      const open = match.index + match[0].indexOf('(');
+      const args = callArgsOf(source, open);
+      const chained = source.slice(open + args.length + 2, open + args.length + 2 + 200).split(';')[0];
+      if (/^\s*\.(?:at|slice)\s*\(\s*-1\s*\)/.test(chained) || /^[^\n]*\[\s*[^\]]*length\s*-\s*1\s*\]/.test(chained)) {
         offenders.push(`${relOf(file)}: latest serial session outside findSerialSession`);
       }
     }
@@ -422,6 +447,80 @@ test('architecture: serial open request rules live only in serial-open-options.j
     offenders,
     [],
     'import the default/enums from host/serial-open-options.js instead of restating the open request',
+  );
+});
+
+/**
+ * 「这个码属于谁」只有一个答案（`host/operation-result.js` 的
+ * `ERROR_CODE_FAMILIES`）。RPC 与烧录工具以前各自内联 `code.startsWith('ssh/')`
+ * 之类的判断，于是「一次 SSH 终端操作认哪几族」有了第二、第三个版本。
+ */
+test('architecture: the error-code family boundary lives only in operation-result.js', () => {
+  const FAMILY_ENTRIES = ['host/rpc.js', 'host/flash-tool.js'];
+  const offenders = [];
+  for (const file of FAMILY_ENTRIES) {
+    const source = stripJsComments(readFileSync(path.join(ROOT, file), 'utf8'));
+    assert.ok(
+      source.includes('ERROR_CODE_FAMILIES') || source.includes('SSH_TERMINAL_CODE_FAMILIES'),
+      `${file} must take its code families from operation-result.js`,
+    );
+    for (const family of ['ssh', 'session', 'device']) {
+      if (source.includes(`startsWith('${family}/')`)) offenders.push(`${file}: 又内联了 ${family}/ 前缀判断`);
+    }
+  }
+  assert.deepEqual(offenders, [], 'import ERROR_CODE_FAMILIES / SSH_TERMINAL_CODE_FAMILIES instead of deciding the family at the call site');
+});
+
+/**
+ * 「等设备」只有一个判定口（`host/device-wait.js`）。三个入口的等待时长与文案
+ * 本来就不一样，但「什么状态算不在线」「不在线/超时/歧义各报哪个码」不是三种
+ * 说法——它们只能是同一张表。
+ */
+test('architecture: waiting for a device is decided only in device-wait.js', () => {
+  const ENTRIES = ['host/session-tool.js', 'host/flash-tool.js', 'host/agent-tool.js'];
+  const offenders = [];
+  for (const file of ENTRIES) {
+    const source = stripJsComments(readFileSync(path.join(ROOT, file), 'utf8'));
+    assert.ok(source.includes("from './device-wait.js'"), `${file} must use the one device-wait verdict`);
+    for (const code of ['device/offline', 'device/timeout', 'device/ambiguous']) {
+      if (source.includes(`'${code}'`)) offenders.push(`${file}: 又写死了 ${code}`);
+    }
+  }
+  assert.deepEqual(offenders, [], 'import DEVICE_WAIT_CODES / deviceWaitStatus instead of restating the verdict and the code');
+});
+
+/**
+ * 打开请求的规则只有一处（`host/serial-open-options.js`）。四个入口已经全部走词汇表，
+ * 但会话服务、传输层与烧录工具里仍各留着一份同规则副本：四个入口都到不了，也不是
+ * 本卡引入的。删掉它们要连带改调用契约，另开卡——所以这里记的是**债**，不是「无债」：
+ * 名单之外的第二份会红，销掉一份也要在这里销账，「还剩几份」不能只靠人记。
+ */
+const KNOWN_OPEN_RULE_COPIES = Object.freeze({
+  'host/serial-service.js': Object.freeze([
+    "presencePolicy must be 'strict' or 'intermittent'",
+    'session/open requires a non-empty path',
+  ]),
+  'host/serial-transport.js': Object.freeze(['Number.isInteger(dataBits)']),
+  'host/flash-tool.js': Object.freeze(['baudRate must be a positive integer']),
+});
+
+test('architecture: a serial-open rule has exactly one home', () => {
+  const signatures = new Set(Object.values(KNOWN_OPEN_RULE_COPIES).flat());
+  const found = {};
+  for (const file of hostFiles()) {
+    const relative = relOf(file);
+    if (relative === 'host/serial-open-options.js') continue;
+    const source = readFileSync(file, 'utf8');
+    const hits = [...signatures].filter((needle) => source.includes(needle)).sort();
+    if (hits.length > 0) found[relative] = hits;
+  }
+  const declared = Object.fromEntries(
+    Object.entries(KNOWN_OPEN_RULE_COPIES).map(([file, needles]) => [file, [...needles].sort()]),
+  );
+  assert.deepEqual(
+    found,
+    declared,
+    '删掉副本要在这里销账；新出现的一份说明规则又长出了第二个家',
   );
 });
 

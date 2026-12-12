@@ -433,8 +433,8 @@ export class SerialLogService {
     }
     if (reconnectDelaysMs !== undefined) {
       if (!Array.isArray(reconnectDelaysMs) || reconnectDelaysMs.length === 0
-        || reconnectDelaysMs.some((delay) => typeof delay !== 'number' || !Number.isFinite(delay) || delay < 0)) {
-        throw new SerialSessionError('session/validation-failed', 'reconnectDelaysMs must be a non-empty array of non-negative numbers');
+        || reconnectDelaysMs.some((delay) => !Number.isInteger(delay) || delay < 0)) {
+        throw new SerialSessionError('session/validation-failed', 'reconnectDelaysMs must be a non-empty array of non-negative integers');
       }
     }
 

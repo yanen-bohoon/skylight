@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ERROR_CODE_FAMILIES,
   SERVICE_ERROR_PREFIXES,
+  SSH_TERMINAL_CODE_FAMILIES,
   errorMessage,
   executionSessionMeta,
   operationErrorMessage,
@@ -12,6 +14,7 @@ import {
   sessionStats,
   snapshotOf,
 } from '../host/operation-result.js';
+import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 
@@ -59,6 +62,44 @@ test('serviceErrorCode: prefixes can be narrowed for a smaller vocabulary', () =
   const sshOnly = Object.freeze(['ssh/']);
   assert.equal(serviceErrorCode({ code: 'ssh/key-missing' }, 'fallback', sshOnly), 'ssh/key-missing');
   assert.equal(serviceErrorCode({ code: 'session/not-found' }, 'fallback', sshOnly), 'fallback');
+});
+
+test('ERROR_CODE_FAMILIES: 族是前缀集合，SSH 终端认 ssh 与 session 两族', () => {
+  assert.deepEqual(Object.keys(ERROR_CODE_FAMILIES).sort(), ['device', 'port', 'session', 'ssh']);
+  for (const [family, prefixes] of Object.entries(ERROR_CODE_FAMILIES)) {
+    assert.ok(Array.isArray(prefixes) && prefixes.length > 0, family);
+    for (const prefix of prefixes) assert.match(prefix, /^\w+\/$/, `${family}: ${prefix}`);
+  }
+  // 一次 SSH 终端操作可能来自会话层，也可能来自传输层：两族都要，别的不要。
+  assert.deepEqual([...SSH_TERMINAL_CODE_FAMILIES].sort(), ['session/', 'ssh/']);
+  // 码本身、白名单本身都没动：这里只多了一张「谁给的码」的表。
+  assert.deepEqual([...SERVICE_ERROR_PREFIXES], ['session/', 'port/', 'device/', 'ssh/', 'terminal/', 'flash/', 'tool/']);
+});
+
+test('SSH_TERMINAL_CODE_FAMILIES: 保留/丢弃的判断与 RPC 里那四段内联判断逐条一致', () => {
+  const codes = ['ssh/auth-failed', 'ssh/host-key-verification-failed', 'session/closed', 'session/not-found',
+    'device/offline', 'port/not-found', 'flash/device-lost', 'ENOENT', '', 'ssh/', 42, undefined, null];
+  for (const code of codes) {
+    // 改前：`typeof code === 'string' && (code.startsWith('ssh/') || code.startsWith('session/'))`
+    const before = typeof code === 'string' && (code.startsWith('ssh/') || code.startsWith('session/'));
+    const after = serviceErrorCode({ code }, 'fallback', SSH_TERMINAL_CODE_FAMILIES);
+    assert.equal(after !== 'fallback', before, String(code));
+  }
+});
+
+test('SSH_TERMINAL_CODE_FAMILIES: ssh 终端路由把会话层与传输层的码都原样交给调用方', async () => {
+  for (const code of ['session/closed', 'ssh/auth-failed']) {
+    const handler = createSerialLogRpcHandler({
+      service: {
+        async writeTerminalInput() {
+          throw Object.assign(new Error(`boom ${code}`), { code });
+        },
+      },
+    });
+    const result = await handler('ssh/terminal/input', { sessionId: 'ssh-terminal-1', data: 'x' }, undefined, {});
+    assert.equal(result.ok, false, code);
+    assert.equal(result.error.code, code);
+  }
 });
 
 test('session projections answer null instead of throwing on a foreign object', () => {

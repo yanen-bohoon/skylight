@@ -159,8 +159,8 @@ export function parseSerialOpenOptions(request) {
 
 /**
  * Build serialport open options from the framing values shared by the Host
- * session, the worker, and the direct transport. Omitted values are left out
- * so serialport can apply its own defaults.
+ * session and the direct transport. Omitted values are left out so serialport
+ * can apply its own defaults.
  *
  * @param {{
  *   path: string,

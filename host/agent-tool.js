@@ -1,5 +1,6 @@
 import { normalizeLevel, parseEspLogLine } from './esp-log.js';
 import { executionScope, failure, sessionInfo, sessionState, sessionStats, snapshotOf } from './operation-result.js';
+import { DEVICE_WAIT_CODES, DEVICE_WAIT_STATUS, deviceWaitStatus } from './device-wait.js';
 
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 500;
@@ -185,7 +186,7 @@ function resultBase(session, snapshot) {
   return {
     session: sessionInfo(session),
     state,
-    online: state === null ? true : state === 'connected',
+    online: deviceWaitStatus(state) === DEVICE_WAIT_STATUS.online,
     droppedLines: typeof snapshot?.droppedLines === 'number' ? snapshot.droppedLines : 0,
     // 只是加字段：既有 `droppedLines` 仍然是「真丢」这个数。
     archivedLines: typeof snapshot?.archivedLines === 'number' ? snapshot.archivedLines : 0,
@@ -278,10 +279,12 @@ function buildTool({ catalog, service, resolveCallerScope }) {
         }
 
         const stateNow = sessionState(active);
-        if (stateNow === 'ambiguous') {
-          return failure('device/ambiguous', '多个串口匹配该设备，请人工选择端口后再等待');
+        if (deviceWaitStatus(stateNow) === DEVICE_WAIT_STATUS.ambiguous) {
+          return failure(DEVICE_WAIT_CODES.ambiguous, '多个串口匹配该设备，请人工选择端口后再等待');
         }
-        const waitForOnlineFirst = filters.waitForDevice && stateNow !== null && stateNow !== 'connected';
+        // 只有「已经在线」才敢立刻用缓冲里的行作答；离线、歧义、烧录窗口里都不算。
+        const waitForOnlineFirst = filters.waitForDevice
+          && deviceWaitStatus(stateNow) !== DEVICE_WAIT_STATUS.online;
         const initial = waitForOnlineFirst
           ? []
           : lines
@@ -370,7 +373,7 @@ function waitForMatch({
     let settled = false;
     let unsubscribe = null;
     let timer = null;
-    let online = !waitForDevice || sessionState(session) === null || sessionState(session) === 'connected';
+    let online = !waitForDevice || deviceWaitStatus(sessionState(session)) === DEVICE_WAIT_STATUS.online;
 
     const cleanup = () => {
       if (timer !== null) {
@@ -410,11 +413,11 @@ function waitForMatch({
           return;
         }
         if (frame.state === 'ambiguous') {
-          finish(failure('device/ambiguous', frame.message ?? '多个设备匹配，需人工选择端口'));
+          finish(failure(DEVICE_WAIT_CODES.ambiguous, frame.message ?? '多个设备匹配，需人工选择端口'));
           return;
         }
-        if (frame.state === 'error' && frame.code === 'device/timeout') {
-          finish(failure('device/timeout', frame.message ?? '设备离线超时'));
+        if (frame.state === 'error' && frame.code === DEVICE_WAIT_CODES.timeout) {
+          finish(failure(DEVICE_WAIT_CODES.timeout, frame.message ?? '设备离线超时'));
           return;
         }
         if (waitForDevice && frame.state === 'connected') {
