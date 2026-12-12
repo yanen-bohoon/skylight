@@ -1889,3 +1889,57 @@ test('小页（P2-3）：maxBytes 小于一行时只返回一整行，不放大�
     cleanup(directory);
   }
 });
+
+test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底时钟可注入', async () => {
+  const events = [];
+  let opened;
+  const writer = {
+    appendLines: (lines) => events.push(['append', lines.length]),
+    stats: () => ({ appendedLines: 3 }),
+  };
+  const session = {
+    setLinePersister: (persister) => {
+      events.push(['persister', typeof persister.appendLines, typeof persister.stats]);
+      persister.appendLines(['a', 'b']);
+      events.push(['stats', persister.stats().appendedLines]);
+    },
+    holdReading: (token) => events.push(['hold', token]),
+    releaseReading: (token) => events.push(['release', token]),
+    notePersistFailure: (failure, lostLines) => events.push(['failure', failure.code, lostLines]),
+  };
+  const archive = {
+    openSession: async (options) => {
+      opened = options;
+      return writer;
+    },
+  };
+
+  const attached = await attachLogPersister({
+    archive,
+    session,
+    sessionId: 'serial-bp',
+    projectKey: 'proj-bp',
+    path: 'COM18',
+    baudRate: 115200,
+    now: () => FIXED_NOW,
+  });
+
+  assert.equal(attached, writer);
+  assert.equal(opened.createdAt, FIXED_NOW, '没给 createdAt 时必须用注入的时钟，不许读墙钟');
+
+  // 队列满/排空是同一条回压分支的两侧：token 必须与串口读取那边一致。
+  opened.onBackpressure(true);
+  opened.onBackpressure(false);
+  opened.onFailure({ code: 'logs/write-failed', message: 'disk full', lostLines: 7 });
+  opened.onFailure({ code: 'logs/fsync-failed', message: 'sync' });
+
+  assert.deepEqual(events, [
+    ['persister', 'function', 'function'],
+    ['append', 2],
+    ['stats', 3],
+    ['hold', 'log-persist'],
+    ['release', 'log-persist'],
+    ['failure', 'logs/write-failed', 7],
+    ['failure', 'logs/fsync-failed', 0],
+  ]);
+});

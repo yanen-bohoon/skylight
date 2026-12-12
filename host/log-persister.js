@@ -17,6 +17,7 @@
  *   path?: string,
  *   baudRate?: number,
  *   createdAt?: number,
+ *   now?: () => number,
  * }} options
  * @returns {Promise<object | null>} 写入器；没有归档或挂接失败时为 null
  */
@@ -28,6 +29,8 @@ export async function attachLogPersister({
   path,
   baudRate,
   createdAt,
+  // 兜底时钟注入：服务传自己的 `#now`，测试不依赖真实时间。
+  now = Date.now,
 }) {
   if (archive === null || archive === undefined || typeof session?.setLinePersister !== 'function') return null;
   const persistToken = 'log-persist';
@@ -39,7 +42,7 @@ export async function attachLogPersister({
       kind: 'serial',
       path: typeof path === 'string' ? path : '',
       baudRate,
-      createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
+      createdAt: Number.isFinite(createdAt) ? createdAt : now(),
       // 队列满时按住串口读（复用既有源头回压），一行不丢；排空后放开。
       onBackpressure: (stalled) => {
         if (stalled === true) session.holdReading?.(persistToken);

@@ -3,17 +3,30 @@
  *
  * 判定"别处又在取最新串口会话"时，靠正则扫一行已经两次漏判（括号包一层、
  * 拆成两条语句）。这里改成按语法结构走：括号配平找到调用真正的结束位置，
- * 再顺着后缀链/变量用法找 `at(-1)`、`slice(-1)`、`arr[arr.length - 1]`。
- * `length - 1` 只在**用作下标**时才算，避免把 `slice(0, n - 1)` 这类合法用法
- * 一起误伤。
+ * 再顺着后缀链/变量用法看它有没有落到"最后一个元素"。
  *
- * 边界：
+ * 每种写法一条判据，互不代管（B1：上一版把 `length - 1` 收成"只当下标"，
+ * 连带把同语句的 `.at(list.length - 1)` 也放过了；两种位置必须分开判）。
+ *
+ * 已覆盖（都会红）：
+ * - 直接链/跨行链/括号内联/变量中转（`(…).at(-1)`、`const l = …; l.at(-1)`）；
+ * - `.at(-1)`、`.at(- 1)`、`?.at?.(-1)`；
+ * - `.at(x.length - 1)`（同语句或经变量都算，参数里不套函数调用）；
+ * - `.slice(-1)`、单参数 `.slice(x.length - 1)`（`slice(0, n - 1)` 不算）；
+ * - `arr[arr.length - 1]` 这类把 `length - 1` 用作下标的写法；
+ * - `.pop()`、`.findLast(...)`、`.reverse()[0]` / `.toReversed()[0]` /
+ *   `.reverse().at(0)`。
+ *
+ * 未覆盖（做不到或代价不成比例，别默认它会红）：
  * - 语句边界按仓库风格的 `;` 判断。无分号的 ASI 写法（`const list = byKind(...)`
- *   换行直接 `return list.at(-1)`）不在这条守卫的射程内——当前仓库没有这种风格。
- * - `length - 1` 只在同一个下标表达式里才算（`list[list.length - 1]`）。先算
- *   `const i = list.length - 1; list[i]` 需要数据流分析，结构上做不到；最近的
- *   近似写法已经拦住，`slice(0, n - 1)` 这类合法用法不再误伤。
- * 括号内联、跨行链、变量中转都已覆盖。
+ *   换行直接 `return list.at(-1)`）不在射程内——当前仓库统一分号。
+ * - 先算下标再索引：`const i = list.length - 1; list[i]` 需要数据流分析，
+ *   结构上做不到；最近的 `list[list.length - 1]` 已拦。
+ * - 先把调用结果包进别的容器再取最后：`[...byKind(…)].at(-1)`、
+ *   `Array.from(byKind(…)).at(-1)`——后缀链在 `]` / 外层 `)` 处就断了。
+ * - `.at()` 参数里再套函数调用（`.at(getList().length - 1)`）：参数文本按
+ *   `[^()]*` 取，跨不过内层括号；写成变量即可覆盖。
+ * - `.slice(0).at(-1)` 这类在中间多绕一步的链：不在枚举集内，按需再加。
  */
 
 /** 去掉块注释与行注释（保留字符串里的 `//`）。 */
@@ -121,12 +134,27 @@ function postfixEnd(source, from) {
   return index;
 }
 
+// 一种写法一条判据：at 的参数、slice 的参数、下标、pop、findLast、reverse。
+// `length - 1` 作为 at/slice 的参数同样是"最后一个元素"，不能因为收窄下标
+// 判据把它一起丢掉（B1）。
+const AT_LAST = /(?:\?\.|\.)\s*at\s*(?:\?\.)?\s*\(\s*(?:-\s*1|[^()]*\.\s*length\s*-\s*1)\s*\)/;
+// slice 单参数 `x.length - 1` 取最后一个；`slice(0, x.length - 1)` 是"去掉最后一个"，
+// 逗号把两者分开。
+const SLICE_LAST = /(?:\?\.|\.)\s*slice\s*(?:\?\.)?\s*\(\s*(?:-\s*1|[^,()]*\.\s*length\s*-\s*1)\s*\)/;
+const INDEX_LAST = /\[\s*[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*\s*\.\s*length\s*-\s*1\s*\]/;
+const POP_LAST = /(?:\?\.|\.)\s*pop\s*(?:\?\.)?\s*\(\s*\)/;
+// findLast 后面必须直接是调用括号；`findLastIndex` 返回的是下标，不算。
+const FIND_LAST = /(?:\?\.|\.)\s*findLast\s*(?:\?\.)?\s*\(/;
+const REVERSE_FIRST = /(?:\?\.|\.)\s*(?:reverse|toReversed)\s*\(\s*\)\s*(?:\[\s*0\s*\]|\.\s*at\s*\(\s*0\s*\))/;
+
 /** 取最后一个元素的结构写法。 */
 function isLatestIdiom(text) {
-  // `.at(-1)` / `.at (-1)` / `.slice(-1)` / `?.at(-1)` / `at?.(-1)`
-  if (/(?:\?\.|\.)\s*(?:at|slice)\s*(?:\?\.)?\s*\(\s*-1\s*\)/.test(text)) return true;
-  // 只认"用作下标"的 `arr[arr.length - 1]`；裸的 `length - 1` 不再算。
-  return /\[\s*[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*\s*\.\s*length\s*-\s*1\s*\]/.test(text);
+  return AT_LAST.test(text)
+    || SLICE_LAST.test(text)
+    || INDEX_LAST.test(text)
+    || POP_LAST.test(text)
+    || FIND_LAST.test(text)
+    || REVERSE_FIRST.test(text);
 }
 
 /** 语句结束位置：括号/字符串之外的第一个 `;`，或收住本层的 `)` `]` `}`。 */

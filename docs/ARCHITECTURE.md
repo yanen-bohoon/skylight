@@ -17,7 +17,7 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 | **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` `stream-paths` |
 | **L1 适配器** | 把外部世界翻译成 L0 的形状 | L0 与其他 L1 | `serial-transport` `serial-native-close` `port-catalog` `ssh-pty` `ssh-storage` `ssh-key-store` `ssh-profile-store` `ssh-bootstrap-service` `host-key-verifier` `ssh-terminal-archive` `terminal-screen` |
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
-| **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect`；会话集合本身由 `session-registry` 承担 |
+| **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配、串口会话的归档挂接 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect` `log-persister`；会话集合本身由 `session-registry` 承担 |
 | **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `rpc` `stream` `ssh-terminal-stream` `xterm-assets` `serial-cli-bridge` `agent-tool` `session-tool` `flash-tool` `ssh-tool` |
 | **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `index.js` |
 | **C Client 半** | 状态层 + 界面，只通过 RPC / WebSocket 说话 | L0 的共享部分 | `client-src/lib/`（纯函数与常量）、`client-src/model/`（状态）、`client-src/ui/`（呈现）、`client.js`（外壳 + 组合根，44 个生成区） |

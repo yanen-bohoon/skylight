@@ -10,8 +10,8 @@ import { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from '../host/stream
  * 再写一遍，都会在用户看不见的地方各连各的地址：Host 注册了一条路由、Client
  * 连另一条，测试若也各写一份就一起绿。
  *
- * 这条守卫盯的是「改错一侧」：Host 源码、Client 源码或生成后的 client.js 任一
- * 处出现第二个流路径字面量，都会红。
+ * 这条守卫盯的是「改错一侧」：Host 源码、Client 源码、构建/基准脚本或生成后
+ * 的 client.js 任一处在 `stream-paths.js` 之外出现流路径字面量，都会红。
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SOURCE = 'host/stream-paths.js';
@@ -23,14 +23,14 @@ function listSource(dir) {
   for (const name of readdirSync(dir)) {
     const full = path.join(dir, name);
     if (statSync(full).isDirectory()) found.push(...listSource(full));
-    else if (name.endsWith('.js')) found.push(full);
+    else if (/\.(?:js|mjs)$/.test(name)) found.push(full);
   }
   return found;
 }
 
 test('流路径字面量只出现在 host/stream-paths.js（两半都不许再抄一份）', () => {
   const offenders = [];
-  for (const dir of ['host', 'client-src']) {
+  for (const dir of ['host', 'client-src', 'scripts']) {
     for (const file of listSource(path.join(ROOT, dir))) {
       const relative = path.relative(ROOT, file).split(path.sep).join('/');
       if (relative === SOURCE) continue;

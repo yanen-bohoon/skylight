@@ -514,7 +514,8 @@ export class SerialLogService {
         projectKey: resolveProjectKey(sessionMeta.projectKey),
         path: sessionOptions.path,
         baudRate,
-        createdAt: Number.isFinite(sessionMeta.createdAt) ? sessionMeta.createdAt : this.#now(),
+        createdAt: sessionMeta.createdAt,
+        now: this.#now,
       });
       await session.open();
       this.#attachLineTap(sessionId, session);
