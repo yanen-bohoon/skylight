@@ -32,6 +32,9 @@ const sleepOf = (ms) => new Promise((resolve) => { const timer = setTimeout(reso
  * 让出一次事件循环：用**计时器**轮，不用 `setImmediate`——在 I/O 回调链里 `setImmediate` 与
  * 微任务处在同一轮，子进程的 `exit` 与兄弟计时器（`sleep`）都可能被饿死；计时器一定排到
  * 后面那一轮。
+ *
+ * 这里刻意**不** `unref`：让出的这一轮正是等子进程 `exit` 的那一轮，计时器若被 unref，
+ * 事件循环在"没有别的活"时可能直接退出，退出事件就永远轮不到派发。
  */
 function yieldTurn() {
   return new Promise((resolve) => { setTimeout(resolve, 0); });
@@ -49,23 +52,39 @@ export async function helloOnPipe(pipePath, {
 } = {}) {
   const socket = createConnection(pipePath);
   try {
+    // 请求在 connect 回调里发（管道拒绝在连接前写），`data` / 错误 / 超时在**同一次同步**里挂好：
+    // 应答可能在 connect 后面同一轮 I/O 就到，挂在 `await` 之后的一微任务会漏掉它。
+    // 之后只等 `lineSignal`：超时与错误都从这里结算成空行（= 这道门没人应）。
+    let buffered = '';
+    let helloDeadline = null;
+    let lineResolve = () => {};
+    const lineSignal = new Promise((resolve) => { lineResolve = resolve; });
+    const deliver = () => {
+      const at = buffered.indexOf('\n');
+      if (at < 0) return;
+      clearTimeout(helloDeadline);
+      lineResolve(buffered.slice(0, at));
+    };
+    socket.on('data', (chunk) => {
+      buffered += chunk.toString('utf8');
+      deliver();
+    });
+    socket.once('connect', () => {
+      // 请求必须在连接之后发（管道拒绝在连接前写）；应答则从**发出去那一刻**起才可能到，
+      // 可能就在同一个 I/O 轮里——所以 `data` 早已挂好，不等 Promise 微任务。
+      socket.write(`${JSON.stringify({ v: 1, op: 'hello' })}\n`);
+      // 兜底：应答在这行之前就已经落在缓冲区里（连接与应答同轮到达）。
+      deliver();
+    });
+    socket.once('error', () => { clearTimeout(helloDeadline); lineResolve(''); });
+    socket.once('end', () => { clearTimeout(helloDeadline); lineResolve(''); });
+    helloDeadline = setTimeout(() => lineResolve(''), helloTimeoutMs);
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('connect timeout')), connectTimeoutMs);
       socket.once('connect', () => { clearTimeout(timer); resolve(); });
       socket.once('error', (error) => { clearTimeout(timer); reject(error); });
     });
-    const line = await new Promise((resolve, reject) => {
-      let buffered = '';
-      const timer = setTimeout(() => resolve(''), helloTimeoutMs);
-      socket.on('data', (chunk) => {
-        buffered += chunk.toString('utf8');
-        const at = buffered.indexOf('\n');
-        if (at < 0) return;
-        clearTimeout(timer);
-        resolve(buffered.slice(0, at));
-      });
-      socket.once('error', (error) => { clearTimeout(timer); reject(error); });
-    });
+    const line = await lineSignal;
     if (line === '') return null;
     const reply = JSON.parse(line);
     // 只认 v1 的 hello 形状：别的形状不是我们的管道主人（可能是别人的管道被复用了）。
@@ -225,7 +244,8 @@ function exitCodeOf(exit) {
 const STDERR_TAIL_CHARS = 4096;
 
 /**
- * 订阅"我 spawn 的那个子进程"的真实生命周期（§4.3 L4 的"进程提前退出"）。
+ * 订阅"我 spawn 的那个子进程"的真实生命周期（§4.3 L4 的"进程提前退出"）。返回
+ * `{exited, code, tail}`：`exited` 只结算一次，`code` / `tail` 在回调那一刻就已写好。
  *
  * 只认 Node `ChildProcess` 的公开事件：`exit` 给退出码，`close` 在该进程的 stdio 也关了之后
  * 才发；`exit` 先到时不等 `close`（stderr 用 `data` 边到边攒）。监听在**第一次 await 之前**
@@ -256,15 +276,17 @@ export function watchChild(child) {
   };
   // `error` 事件只有真 ChildProcess（spawn 失败）才有；测试夹具用的是普通 EventEmitter，
   // 给它挂 `error` 监听会把 `emit('error')` 的默认抛错语义改成静默忽略，不能这么做。
+  // 判据用 `spawnfile`（真 ChildProcess 独有）——不能用 `pid`：夹具里 `pid` 是 4242 这种假值。
   const isChildProcess = typeof child?.on === 'function' && typeof child?.spawnfile === 'string';
-  if (child === null || typeof child !== 'object' || typeof child.once !== 'function') {
-    // 不是 ChildProcess（测试夹具）：没有事件可等，只有 `exitCode` 这一个"确定死了"的形状。
-    if (Number.isInteger(child?.exitCode)) record(child.exitCode);
-  } else {
+  const canEmit = typeof child?.once === 'function';
+  if (canEmit) {
     child.once('exit', (code) => record(code));
     child.once('close', (code) => record(code));
     if (isChildProcess) child.once('error', () => record(null));
   }
+  // 订阅之前它就已经退出了（`exitCode` 只在退出之后才有）：这个形状也要结算，否则永远等不到事件。
+  // 真 ChildProcess 的退出事件是异步派发的，挂上监听就不会漏；这条只兜住"拿到手就已经死了"。
+  if (Number.isInteger(child?.exitCode)) record(child.exitCode);
 
   return {
     exited: exitSignal,
@@ -278,30 +300,36 @@ export function watchChild(child) {
 /**
  * 等我们的子进程：要么提前退出（exit 1 / exit 2 / 被信号杀掉 / spawn 失败），要么 60s 到点。
  *
- * `watch` 默认 `watchChild`；组合根把同一份订阅传进来（注入 `settle` 时也一样），返回值是
- * 订阅对象（`{exited, code, tail}`）而不是 `{exited: 布尔}`。
+ * 只认**一份**订阅：组合根在 spawn 之后立刻挂的 `watched`，没有才自己 `watchChild`。订阅对象
+ * 只建一次，所以不会出现"第二次 `once('exit')` 挂得比事件晚、永远等不到"的双重订阅（评审 B1）。
+ *
+ * 退出靠事件；60s 上限靠**真实** `sleep` 的累计量，不看注入的 `now()`：注入的时钟与注入的
+ * sleep 本来就不必一致（评审 §3.4 的死循环隐患就是靠 `then(() => deadline - now())` 判预算）。
  */
-export async function settleProcess({ child, watch = watchChild, watched, deadline, now = Date.now, sleep = sleepOf }) {
-  // `watched` 是组合根在 spawn 之后立刻挂上的那一份订阅；没有才自己订阅。**不许再订阅一次**：
-  // 第二次 `watch` 挂 `once('exit')` 的时机已经晚于事件，永远等不到（评审 B1 就是这么丢的）。
+export function settleProcess({ child, watch = watchChild, watched, deadline, now = Date.now, sleep = sleepOf }) {
   const scope = watched ?? watch(child);
-  process.stderr.write('SP1 code=' + scope.code + '\n');
   const exited = scope.exited.then(() => ({ exited: true, ready: false, code: scope.code }));
-  // 轮询间隔由 `sleep` 决定（契约 100ms）；每轮都让出事件循环，真子进程的 exit 事件与
-  // 兄弟计时器都轮得到。注入的 `sleep` 若立即返回，这里仍然每轮让出一次，不会空转。
-  // 让出用计时器（不是 setImmediate：它与微任务同轮，会让兄弟计时器与子进程事件饿死）。
-  const turn = () => new Promise((resolve) => { setTimeout(resolve, 0); });
-  process.stderr.write('SP2 entering loop\n');
-  while (now() < deadline) {
-    process.stderr.write('SP3 iter code=' + scope.code + '\n');
-    const slept = await Promise.race([
-      exited,
-      sleep(Math.min(TIMEOUTS.HOST_READY_POLL_MS, Math.max(1, deadline - now()))).then(() => null),
-    ]);
-    if (slept !== null) return slept;
-    await turn();
-  }
-  return { exited: false, ready: false };
+  if (scope.code !== null) return Promise.resolve({ exited: true, ready: false, code: scope.code });
+  let spent = 0;
+  // 额度按调用那一刻的时钟算：`now` 可以是被注入的假钟，deadline 与它是同一套刻度。
+  const budget = Math.max(0, deadline - now());
+  const tick = () => Math.max(0, Math.min(TIMEOUTS.HOST_READY_POLL_MS, budget - spent));
+  const run = async () => {
+    for (;;) {
+      const ms = tick();
+      // 额度耗尽也要先看一眼"是不是刚好退出了"：到点与退出同拍时，退出说了算。
+      if (ms <= 0) {
+        // `exited` 永远不会 resolve 成 null，所以 ?? 只兜住"让出一轮后还没退出"。
+        return (await Promise.race([exited, yieldTurn().then(() => null)])) ?? { exited: false, ready: false };
+      }
+      spent += ms;
+      const slept = await Promise.race([exited, sleep(ms).then(() => null)]);
+      if (slept !== null) return slept;
+      // 注入的 sleep 若立即返回，这里每轮都让出一次：子进程的 exit 只在 I/O 阶段派发。
+      await yieldTurn();
+    }
+  };
+  return run();
 }
 
 /**
@@ -351,15 +379,29 @@ export async function acquireInstance({
   }
 
   const child = spawn({ shellMode, cwd });
-  process.stderr.write('SPA child pid=' + child.pid + '\n');
-  // 订阅在 spawn 返回后立刻挂上：子进程可能在任何时刻退出。
+  // 订阅在 spawn 返回后、任何 await 之前同步挂上：子进程可能在任何时刻退出，晚一步就丢事件。
+  // 这是**唯一**一份订阅——settle 只拿它，`watch` 也交出它，生产路径上没有第二份。
   const watched = watchChild(child);
-  process.stderr.write('SPB subscribed\n');
-  const deadline = now() + TIMEOUTS.HOST_START_MS;
-  process.stderr.write('SPC calling settle\n');
-  const settled = await (settleOverride ?? settleProcess)({ child, watched, watch: () => watched, deadline, now, sleep });
-  process.stderr.write('SPD settled ' + JSON.stringify(settled) + '\n');
+  try {
+    const deadline = now() + TIMEOUTS.HOST_START_MS;
+    const settled = await (settleOverride ?? settleProcess)({ child, watched, watch: () => watched, deadline, now, sleep });
+    return finishSpawn({ pipe, probe, child, watched, settled, deadline, now, sleep, hello, probeHealth, mustRegister });
+  } catch (error) {
+    // 启动器半路抛错（注入的 settle/sleep/hello 出错）：子进程不能留成孤儿占住锁。
+    killIfAlive(child);
+    throw error;
+  }
+}
+
+/** 启动器已 spawn 出子进程之后的那一段：exit 2/1/信号 → 回 L1 或报错，否则 L4 等就绪。 */
+async function finishSpawn({ pipe, probe, child, watched, settled, deadline, now, sleep, hello, probeHealth, mustRegister }) {
+  const attach = (answer, extra = {}) => ({ ok: true, mode: 'attach', hello: answer, pid: answer.pid, ...extra });
   const exitCode = exitCodeOf(settled);
+  if (settled.exited === true) {
+    // 失败分支不再留子进程：能走到这里说明它已经退出，但注入的 settle 可能只是"声称"退出；
+    // 只对还在跑的 ChildProcess 补一刀 kill，不影响真退出码与 stderr 尾行。
+    if (exitCode !== 2) killIfAlive(child);
+  }
 
   // L2 之后管道上仍可能是同一台主机（比如别人刚把服务起来）：exit 2 之前和之后都要看。
   if (exitCode === 2) {
@@ -434,6 +476,22 @@ export async function acquireInstance({
     hello: ready.hello,
     discovery: ready.discovery ?? null,
   };
+}
+
+/**
+ * 启动失败时补一刀：真 `ChildProcess` 还活着（`exitCode === null`、没有 `killed`）才 kill。
+ *
+ * 只用于"已经判成失败"的收尾与启动器自身抛错的兜底；退出码与 stderr 尾行都已经从订阅里取到，
+ * kill 不会改变它们（`watchChild` 的 `record` 只认第一次）。
+ */
+function killIfAlive(child) {
+  if (typeof child?.kill !== 'function') return;
+  if (child.exitCode !== null || child.signalCode !== null || child.killed === true) return;
+  try {
+    child.kill();
+  } catch {
+    // 它本来就已经死了：没有可补救的。
+  }
 }
 
 /**

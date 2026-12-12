@@ -133,7 +133,7 @@ async function fakeHealth(t, { pid = null } = {}) {
  * **没有** `exited` / `stderr.text`（那两个在真 ChildProcess 上本来就是 undefined，评审 B1/B2）。
  * 不退出（默认）就一直活着；给定 `exitCode` 时在下一拍发 `exit` 与 `close`。
  */
-function fakeChild({ exitCode = null, health = null, emitOn = 'timer' } = {}) {
+function fakeChild({ exitCode = null, health = null, emitOn = 'timer', exitDelayMs = 5 } = {}) {
   const stderr = Object.assign(new EventEmitter(), {
     setEncoding() { return this; },
     write(text) { this.emit('data', text); },
@@ -148,7 +148,7 @@ function fakeChild({ exitCode = null, health = null, emitOn = 'timer' } = {}) {
       child.emit('exit', exitCode, null);
     };
     // 'manual'：不自动退出（用例自己决定要不要它活着）。
-    if (emitOn === 'timer') setTimeout(fire, 5);
+    if (emitOn === 'timer') setTimeout(fire, exitDelayMs);
   }
   return child;
 }
@@ -536,6 +536,9 @@ test('lock: a real child that exits 1 becomes host/start-failed with its stderr 
 });
 
 test('lock: a real child that exits 2 sends the launcher back to L1 to attach', async (t) => {
+  // 赢家用**真命名管道**：监听起来（`listening` 事件）之后才算就绪，L1 的 hello 一定能拿到应答。
+  // 不用固定 sleep 抢时序：赢家的"已就绪"是一个 Promise，hello 等的是它，不是时钟。
+  if (!(await requiresNamedPipe())) return skipPipe(t);
   if (!(await spawnUsable())) return skipSpawn(t);
   let ourChildExited = false;
   const { env, args } = await takeoverForSpawn(t, {
@@ -545,30 +548,26 @@ test('lock: a real child that exits 2 sends the launcher back to L1 to attach', 
     }),
   });
   const winner = { pid: 6464, state: 'running' };
+  let startWinner = null;
+  const winnerListening = new Promise((resolve) => { startWinner = resolve; });
   let winnerReady = null;
   const started = Date.now();
   const result = await acquireInstance({
     ...args,
-    // 记录"我们 spawn 的子进程真的退出了"：一旦 exit，赢家立刻开始监听（不等下一次 hello）。
+    // 我们 spawn 的子进程一旦真退出，赢家立刻开始监听；监听完成的那个 Promise 交给 hello 等。
     spawn: (options) => {
       const child = args.spawn(options);
       child.once('exit', () => {
         ourChildExited = true;
-        void listenPipe({ pipePath: args.pipe, answer: () => helloResponse(winner) }).then((server) => {
-          winnerReady = server;
-          t.after(() => server.close());
-        });
+        startWinner(winnerListeningFor(t, args.pipe, winner));
       });
       return child;
     },
-    // hello 只回答"谁在听"：第一次（L1/判死重试）没人；我们的子进程真 exit 2 之后，
-    // 赢家把管道监听起来——回附着到它，绝不 spawn 第二个（契约 L4 的 exit 2 → 回 L1）。
+    // 第一次（L1/判死重试）管道上没人；我们的子进程真 exit 2 之后，赢家把管道监听起来——
+    // `exit 2` 分支里那次 hello 等的是"赢家 listening 了"，因此必然拿到应答，回 L1 附着。
     hello: async () => {
       if (!ourChildExited) return null;
-      // 赢家的监听在 exit 事件里就起手了；这里等它就绪（真实启动器同样会重试一拍）。
-      for (let attempt = 0; attempt < 50 && winnerReady === null; attempt += 1) {
-        await new Promise((resolve) => { setTimeout(resolve, 10); });
-      }
+      winnerReady ??= await winnerListening;
       return winnerReady === null ? null : helloOnPipe(args.pipe);
     },
   });
@@ -582,21 +581,88 @@ test('lock: a real child that exits 2 sends the launcher back to L1 to attach', 
   assert.ok(env.now() < 1_000_000 + 60_000, '时钟没有跑到 60s');
 });
 
-test('lock: an injected settle gets the launcher subscription and reports exit 1', async (t) => {
-  // 组合根在 spawn 之后立刻订阅；注入的 settle 拿到的必须是同一份订阅对象（不是新的布尔形状）。
-  const child = fakeChild({ exitCode: 1 });
-  const seen = [];
+test('lock: spawn exit 2 goes back to L1 and attaches to the winner that is listening', async (t) => {
+  // 最小口径（假子进程，不需要 spawn 权限）：`watched.exited` 真结算成 code 2 之后，启动器必须
+  // 回 L1 发 hello，而那条 hello 必须打到**已经在 listening** 的真管道上并拿到应答。
+  if (!(await requiresNamedPipe())) return skipPipe(t);
+  const paths = await lockDir(t);
+  const winner = { pid: 6666, state: 'running' };
+  // 赢家先起手，但**在我们 spawn 之后**才 listening 完成：L1 与判死重试都还看不到它，
+  // exit 2 分支那次 hello 等的是"listening 了"这个 Promise，于是必然拿到应答。
+  let listening = null;
+  const hellosBeforeListening = [];
+  const result = await acquireInstance({
+    ...paths,
+    hello: async (pipe) => {
+      if (listening === null || listening.done !== true) {
+        hellosBeforeListening.push(1);
+        return null;
+      }
+      return helloOnPipe(pipe);
+    },
+    isProcessAlive: () => false,
+    probeHealth: async () => ({ state: 'unknown' }),
+    readLock: async () => ({ value: undefined }),
+    spawn: () => {
+      listening = { done: false };
+      void winnerListeningFor(t, paths.pipe, winner).then(() => { listening.done = true; });
+      // 子进程 20ms 后真发 exit 2（走生产 settleProcess，不注入）；赢家彼时多半还没 listening。
+      return fakeChild({ exitCode: 2, exitDelayMs: 20 });
+    },
+    shellMode: 'never',
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.error ?? {}));
+  assert.equal(result.mode, 'attach', `exit 2 → attach，实际 ${result.mode}`);
+  assert.equal(result.attachedAfterExit2, true);
+  assert.equal(result.pid, winner.pid);
+  assert.ok(hellosBeforeListening.length >= 1, 'L1 那次 hello 确实发生在赢家 listening 之前');
+});
+
+/**
+ * 真命名管道上的"赢家"：`listenPipe` 的 `listening` 事件到了才算就绪（等于生产的 `/health` 应了）。
+ * 返回的 Promise 在监听完成时结算成那条管道的 close 句柄；用例结束后由 `t.after` 关掉。
+ */
+async function winnerListeningFor(t, pipe, answer) {
+  const started = await listenPipe({ pipePath: pipe, answer: () => helloResponse(answer) });
+  t.after(() => started.close());
+  return started;
+}
+
+test('lock: a fake child process takes the real subscription path and reports exit 1', async (t) => {
+  // 把"注入 settle"那条改成**真实订阅路径**：不注入 settle，走生产 `settleProcess` + `watchChild`，
+  // 事件由假 ChildProcess 真发出（`exit` 事件在下一次宏任务里来，晚于组合根的订阅）。
+  // 时钟跟着轮询走：生产 `settleProcess` 的 60s 额度按传入的 `now` 刻度计（契约的时间口径）。
+  const env = fixture();
+  const child = fakeChild({ exitCode: 1, exitDelayMs: 5 });
   const result = await acquireInstance({
     ...(await takeoverForSpawn(t, { spawnUser: () => child })).args,
-    settle: async ({ watched }) => {
-      seen.push(watched !== undefined && typeof watched.exited === 'object');
-      await watched.exited;
-      return { exited: true, ready: false, code: watched.code };
-    },
+    now: env.now,
+    sleep: async (ms) => { env.clock.advance(ms); },
   });
-  assert.deepEqual(seen, [true], '注入的 settle 拿到组合根建好的订阅对象');
+  assert.equal(result.ok, false);
   assert.equal(result.error.code, 'host/start-failed');
   assert.equal(result.error.details.reason, 'exit-1');
+  assert.equal(child.listenerCount('exit'), 1, '只挂一份 exit 订阅：没有双重订阅');
+  assert.equal(child.listenerCount('close'), 1, '只挂一份 close 订阅');
+});
+
+test('lock: a child that emits nothing exits 1 with the stderr tail on the real path', async (t) => {
+  // 真 stderr 流（ps1 → stdout 管道）也不注入 settle：证明 `watchChild` 的 `data` 攒尾行在
+  // 生产路径上可用，且 P12 只显示最后一行。
+  if (!(await spawnUsable())) return skipSpawn(t);
+  const { args } = await takeoverForSpawn(t, {
+    spawnUser: buildHostSpawn({
+      entry: ['-e', 'process.stderr.write("line one\\nline two: cannot bind COM3\\n"); process.exit(1)', '--'],
+      spawn: (node, args_) => nodeSpawn(node, args_, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }),
+    }),
+  });
+  const started = Date.now();
+  const result = await acquireInstance(args);
+  const elapsed = Date.now() - started;
+  assert.equal(result.error.code, 'host/start-failed', `实际 ${JSON.stringify(result)}`);
+  assert.match(result.error.message, /line two: cannot bind COM3$/, '尾行是倒数第一行，不是整段 stderr');
+  t.diagnostic(`真 stderr 尾行：${elapsed}ms → ${result.error.message}`);
+  assert.ok(elapsed < 5_000);
 });
 
 // ------------------------------------------------------------------ 关闭（S1–S5）
