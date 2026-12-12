@@ -1,0 +1,171 @@
+/**
+ * 独立主机的协议常量表——冻结契约 §2.1 §2.2 §4.1 §4.4 §4.5 §4.9 的唯一一份可 import 纯数据。
+ *
+ * 三个进程加一个渲染层（主机、stdio 代理、壳主进程、`client-src/lib/transport.js`）
+ * 同时读这一份：动作名、事件名、信封形状、协议版本、端点与超时。谁再抄一份字符串
+ * 常量，一次改名就会在某一半静默失效（连不上、或认不出事件），所以名字只许从这里取。
+ *
+ * L0：只 import L0。
+ */
+
+// 流路径只存在一份（host/stream-paths.js），这里原样转出——禁止在这里再写字面量。
+export { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from './stream-paths.js';
+
+/**
+ * 主机对外协议版本，不是 MCP 协议版本。
+ *
+ * v2 的破坏性差异在错误面与字段值（`cli/*` 消失、`serial_open.warnings` 恒空、
+ * `ssh_exec` 变成真实结果），按 §9.2 必须升版本。`/health`、管道 hello、
+ * `host.status` 三处报的都是这一个数。
+ */
+export const PROTOCOL_VERSION = 2;
+
+/**
+ * MCP `initialize.protocolVersion` 接受的日期串，原样沿用 v0。
+ *
+ * 它和 `PROTOCOL_VERSION` 是两个东西：这里故意是字符串日期，写成数字 2 会让
+ * 所有 agent 的 initialize 失败（§4.7 N2）。
+ */
+export const MCP_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18']);
+
+/** MCP 面 `initialize.serverInfo.version`；与主机代码版本无关（§4.7）。 */
+export const MCP_SERVER_VERSION = '0.2.0';
+
+/** 主机 HTTP 端点（§4.1 端点表）。 */
+export const ENDPOINTS = Object.freeze({
+  HEALTH: '/health',
+  RPC: '/rpc',
+  CLIENT_REGISTER: '/client/register',
+  EVENTS: '/events',
+  MCP: '/mcp',
+});
+
+/** 监听地址与端口：回环、临时端口，真实端口只出现在发现文件里（§4.1）。 */
+export const HOST_LISTEN_HOST = '127.0.0.1';
+export const HOST_LISTEN_PORT = 0;
+
+/** `/rpc` 的令牌请求头；WS 不能用自定义头，只能 `?token=`（§4.1）。 */
+export const TOKEN_HEADER = 'x-io-workbench-token';
+export const TOKEN_QUERY = 'token';
+
+/** `client.kind` 的全部取值；它只用于分类，不隐含任何权限（§4.1）。 */
+export const CLIENT_KINDS = Object.freeze(['shell', 'mcp', 'cli']);
+
+/** 请求、成功、失败三种信封的键（§4.1、§9.1 第 2 条）。 */
+export const RPC_REQUEST_KEYS = Object.freeze(['action', 'params', 'client']);
+export const RPC_SUCCESS_KEY = 'ok';
+export const RPC_VALUE_KEY = 'value';
+export const RPC_ERROR_KEY = 'error';
+export const RPC_ERROR_KEYS = Object.freeze(['code', 'message']);
+export const RPC_ERROR_OPTIONAL_KEYS = Object.freeze(['details']);
+
+/** 事件帧信封（§4.5）：一行一帧，`seq` 跨类型全局单调。 */
+export const EVENT_FRAME_KEYS = Object.freeze(['v', 'seq', 'at', 'type', 'data']);
+export const EVENT_FRAME_VERSION = 1;
+export const EVENT_REPLAY_RING_SIZE = 4096;
+export const EVENT_REPLAY_WINDOW_MS = 15 * 60 * 1000;
+export const EVENT_FRAME_MAX_BYTES = 256 * 1024;
+
+/**
+ * 39 个动作名，按 §4.4 的 A3 + B6 + C5 + D8 + E6 + F11 分族逐字抄。
+ *
+ * G4：动作名只许从这里取，`host/actions.js` 的登记表必须与这张表一一对应。
+ */
+export const ACTION_NAMES = Object.freeze({
+  HOST: Object.freeze(['host.status', 'host.shutdown', 'host.window.show']),
+  SESSIONS: Object.freeze([
+    'sessions.list',
+    'sessions.get',
+    'sessions.activate',
+    'sessions.rename',
+    'sessions.close',
+    'sessions.retry',
+  ]),
+  SERIAL: Object.freeze(['serial.open', 'serial.write', 'serial.read', 'serial.snapshot', 'serial.flash']),
+  SSH: Object.freeze([
+    'ssh.open',
+    'ssh.write',
+    'ssh.exec',
+    'ssh.snapshot',
+    'ssh.read',
+    'ssh.wait',
+    'ssh.interrupt',
+    'ssh.resize',
+  ]),
+  LOGS: Object.freeze(['logs.sessions', 'logs.read', 'logs.prune', 'logs.settings', 'ssh.archive.get', 'ssh.archive.now']),
+  RETIRED: Object.freeze([
+    'ports.list',
+    'ssh.profiles.list',
+    'ssh.profiles.create',
+    'ssh.profiles.update',
+    'ssh.profiles.delete',
+    'ssh.profiles.repair',
+    'ssh.profiles.rotate',
+    'ssh.profiles.audit',
+    'ssh.guard.get',
+    'ssh.guard.set',
+    'ssh.hostkey.changes',
+  ]),
+});
+
+/** 39 个动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
+export const ACTION_LIST = Object.freeze(Object.values(ACTION_NAMES).flat());
+
+/**
+ * 15 个事件名，E1–E15 顺序即 §4.5 表的顺序。
+ *
+ * 首帧恒为 `sessions.reset` 是 /events 的规则，与这张表的顺序无关；表在这里只定名字。
+ */
+export const EVENT_NAMES = Object.freeze([
+  'host.state',
+  'host.stopping',
+  'host.stopped',
+  'session.opening',
+  'session.opened',
+  'session.closing',
+  'session.closed',
+  'session.error',
+  'session.state',
+  'session.presence',
+  'session.renamed',
+  'session.active',
+  'session.unread',
+  'sessions.reset',
+  'logs.pruned',
+]);
+
+/** 首帧事件名（§4.5 规则 2）。 */
+export const RESET_EVENT_NAME = 'sessions.reset';
+
+/**
+ * 超时与去抖常量，全部来自契约正文。
+ *
+ * 它们以前散在启动器、会话服务、壳里各写一遍；同一件事（等多久算失败）有多个
+ * 数字时，"为什么这次超时了"就没法回答了。
+ */
+export const TIMEOUTS = Object.freeze({
+  /** L1/L2 连接与 hello 各 1.5s（§4.3）。 */
+  PIPE_CONNECT_MS: 1500,
+  PIPE_HELLO_MS: 1500,
+  /** L3/L4 等就绪，到点 `host/start-timeout`（§4.3）；/health 轮询间隔 100ms。 */
+  HOST_START_MS: 60_000,
+  HOST_READY_POLL_MS: 100,
+  /** L5 发现文件缺失但 /health 活着时重读一次（§4.3）。 */
+  DISCOVERY_REREAD_MS: 1000,
+  /** S4 关闭流程上限，到点发 `host.stopped{reason:'shutdown-timeout'}`（§4.3）。 */
+  HOST_SHUTDOWN_MS: 60_000,
+  /** `host.window.show` 的 30s spawn 去抖（§4.4 A）。 */
+  WINDOW_SPAWN_DEBOUNCE_MS: 30_000,
+  /** `serial.read` 的 waitMs 上限（§4.4 C），也是 MCP `serial_read` 的上限。 */
+  SERIAL_READ_WAIT_MAX_MS: 30_000,
+  /** `ssh.wait` 的 timeoutMs 上限（§4.4 D）。 */
+  SSH_WAIT_MAX_MS: 60_000,
+  /** `ssh.exec` 的 maxChars 默认值（§4.4 D 的 stdout 语义段）。 */
+  SSH_EXEC_MAX_CHARS: 64 * 1024,
+});
+
+/** 动作层判参数走这唯一一个码，不另写判据（§4.4 通用说明）。 */
+export const VALIDATION_FAILED_CODE = 'session/validation-failed';
+
+/** 越权专用的码：与绑定作用域冲突时用它，不是参数写错（§4.1 K3）。 */
+export const SCOPE_REQUIRED_CODE = 'session/scope-required';
