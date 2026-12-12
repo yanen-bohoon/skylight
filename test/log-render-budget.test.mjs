@@ -7,8 +7,9 @@ import {
   renderPanel, sessionList, textOf,
 } from './client-harness.mjs';
 import {
-  LOG_OVERSCAN_ROWS, LOG_ROW_HEIGHT, LOG_FALLBACK_VIEWPORT_ROWS, computeLogViewport, trimmedScrollTop,
+  LOG_OVERSCAN_ROWS, LOG_FALLBACK_VIEWPORT_ROWS, computeLogViewport, trimmedScrollTop,
 } from '../client-src/lib/log-viewport.js';
+import { LOG_ROW_HEIGHT } from '../client-src/lib/model-constants.js';
 import { buildLogCopyText, copyRangeFromSelection, logSelectionText } from '../client-src/lib/log-copy.js';
 import { buildSessionView, visibleLines } from '../client-src/model/session-view.js';
 import { parseAnsiSegments } from '../client-src/lib/model-helpers.js';

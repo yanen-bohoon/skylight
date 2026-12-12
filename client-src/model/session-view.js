@@ -5,9 +5,8 @@
 // the offline clock — arrive as injected functions.
 
 import { filterLogLines } from '../lib/model-helpers.js';
-import { LOG_ROW_HEIGHT } from '../lib/log-viewport.js';
 import {
-  DEFAULT_PRESENCE_POLICY, DEFAULT_RECONNECT_DELAYS_MS, EMPTY_SEND_DRAFT,
+  DEFAULT_PRESENCE_POLICY, DEFAULT_RECONNECT_DELAYS_MS, EMPTY_SEND_DRAFT, LOG_ROW_HEIGHT,
 } from '../lib/model-constants.js';
 import { isPresenceState, isWriteBlockedState, sessionFilterCount } from '../lib/model-normalizers.js';
 import { DEFAULT_BAUD_RATE, EMPTY_LINES, SETTINGS_DEFAULTS } from '../lib/settings-constants.js';

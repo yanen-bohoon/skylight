@@ -4,14 +4,8 @@
 // 一处，是因为「画多少行」必须能脱离面板被测——缓冲 2 万行时成本还应该是一屏，
 // 这条承诺只能靠在纯函数上量。
 
-/**
- * 一行的固定高度（px）。
- *
- * 视口渲染靠「scrollTop ÷ 行高 = 首行下标」把滚动条对到行上，所以行高必须是
- * 常数，CSS 里用同一个变量把 `.dsl-log-virtual > .dsl-log-row` 钉成这个高度。
- * 27 = 12px × 1.65 行高 + 上下 3px 内边距 + 1px 分隔线。
- */
-export const LOG_ROW_HEIGHT = 27;
+// 行高常量放在叶子模块 model-constants，避免 lib/snapshots 依赖本区的初始化顺序。
+import { LOG_ROW_HEIGHT } from './model-constants.js';
 
 /**
  * 可视区上下各多画几行。

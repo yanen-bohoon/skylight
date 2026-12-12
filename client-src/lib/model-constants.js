@@ -131,3 +131,16 @@ export const EMPTY_SEND_DRAFT = Object.freeze({
   error: '',
   bytesWritten: null,
 });
+
+/**
+ * 一行日志的固定高度（px）。
+ *
+ * 视口渲染靠「scrollTop ÷ 行高 = 首行下标」把滚动条对到行上，所以行高必须是
+ * 常数，CSS 里用同一个变量把 `.dsl-log-virtual > .dsl-log-row` 钉成这个高度。
+ * 27 = 12px × 1.65 行高 + 上下 3px 内边距 + 1px 分隔线。
+ *
+ * 放在这个叶子模块，是因为 `lib/snapshots` 在模块初始化时就要复合空会话视图，
+ * 而 `lib/log-viewport` 的生成区天然排在 `lib/snapshots` 之后；常量留在这里，
+ * 两边都能在初始化阶段安全读到，不再依赖生成区的先后顺序。
+ */
+export const LOG_ROW_HEIGHT = 27;

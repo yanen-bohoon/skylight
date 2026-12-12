@@ -201,12 +201,13 @@ return {
 
 i18n 字典里遗留的 `externalSessionAttached` 文案键未删除（不改文案是硬约束；它是字典键，不是会话字段，没有界面引用）。
 
-### 3.5 生成区顺序说明
+### 3.5 初始化顺序：不再依赖生成区先后
 
-`client-src/lib/snapshots.js` 在模块初始化时就要复合空视图，而 `client.js` 的生成区按文件内顺序执行。为此：
+`client-src/lib/snapshots.js` 在模块初始化时就要复合空视图，所以空视图工厂读到的常量必须在那一刻已经初始化。做法是把行高常量放进最早执行的叶子模块：
 
-- 把无依赖的 `lib/log-viewport` 生成区移到 `lib/snapshots` 之前（`client.js` 中 marker 从 2197 行移到 1466 行）；
-- `createEmptySessionView` 用 `var cachedEmptySessionView` 做缓存绑定：函数声明与 `var` 都会提升，`lib/snapshots` 才能在本模块生成区之前调用工厂；若用 `const` 缓存会落入 TDZ，构建产物会直接 `ReferenceError`。这一点在源码注释里写明。
+- `LOG_ROW_HEIGHT` 从 `client-src/lib/log-viewport.js` 搬到 `client-src/lib/model-constants.js`（该区天然排在 `lib/snapshots` 之前，且自身无 import）；`log-viewport.js`、`session-view.js`、`serial-log-model.js` 改为从叶子 import。
+- `client.js` 的生成区顺序恢复为 main 的自然顺序，不再手工前移任何区块。
+- `createEmptySessionView` 仍用 `var cachedEmptySessionView` 做缓存绑定：`lib/snapshots` 会在 `model/session-view` 生成区之前调用这个提升的函数，若用 `const` 缓存会落入 TDZ；这一点与行高常量无关，源码注释里写明。
 
 ## 四、测试迁移逐条
 
@@ -321,11 +322,13 @@ WSL 下只在 rebase 前跑过同一条命令（rebase 后未重跑；Windows �
 |---|---|
 | `client-src/model/session-view.js` | 新增 `createEmptySessionView` / `EMPTY_SESSION_VIEW`；删除 `levels`、`externalSessionAttached` |
 | `client-src/lib/snapshots.js` | `EMPTY_SERIAL_SNAPSHOT` 改为复合空视图，删除 60 行手抄字段 |
-| `client-src/model/serial-log-model.js` | 删除 `mirror`，顶层直接展开当前视图；新增 `EMPTY_SESSION_VIEW` import |
-| `client-src/lib/model-constants.js` | 新增 `DEFAULT_CHARSET`、`EMPTY_SEND_DRAFT`（视图与记录共用的空发送草稿） |
+| `client-src/model/serial-log-model.js` | 删除 `mirror`，顶层直接展开当前视图；新增 `EMPTY_SESSION_VIEW` import；`LOG_ROW_HEIGHT` 改从 `model-constants` import |
+| `client-src/lib/model-constants.js` | 新增 `DEFAULT_CHARSET`、`EMPTY_SEND_DRAFT`；rebase 后新增 `archivedLines` 默认值所需的空视图；评审修复时迁入 `LOG_ROW_HEIGHT`（叶子位置解耦初始化顺序） |
+| `client-src/lib/log-viewport.js` | `LOG_ROW_HEIGHT` 搬出到 `model-constants`，本模块改为 import（视口计算逻辑未动） |
 | `client-src/lib/model-normalizers.js` | `draftSendState()` 复用 `EMPTY_SEND_DRAFT`；补 `ESP_LEVELS` import |
-| `client.js` | 重新构建；`lib/log-viewport` 生成区移到 `lib/snapshots` 之前 |
+| `client.js` | 重新构建；生成区顺序恢复为 main 的自然顺序（不再手工前移） |
 | `test/session-view-shape.test.mjs` | 新增 4 条形状契约用例 |
+| `test/log-render-budget.test.mjs` | 仅改 `LOG_ROW_HEIGHT` 的 import 路径，断言未动 |
 
 未新增依赖、未改 `client-src/ui/`、未改 host、未改样式与文案。
 
@@ -335,7 +338,7 @@ WSL 下只在 rebase 前跑过同一条命令（rebase 后未重跑；Windows �
 2. `sessionCards` 的卡片投影仍由 `#cardForSession` 自己构造字段（item 39 的边界），本次不碰。
 3. `status` 与 `state` 在视图里仍是两个同名字段（值恒等）。任务点名的同义字段对只有 `levelFilter/levels` 与 `external/externalSessionAttached`，本次未扩大范围；如后续要收敛，可单独开卡。
 4. `filteredCount`、`parsedMode`、`statusMessage`、`flashDisabled`、`linesPerSecond`（UI 侧）等字段目前没有消费点，但它们是视图既有字段，本次不删（删字段会改变视图契约，超出本卡）。
-5. 生成区顺序是一个隐性约束：`createEmptySessionView` 的 `var` 缓存依赖“函数声明提升 + snapshots 先于 session-view 执行”。若将来重排生成区，需要同步检查 `client.js` 的 marker 顺序与这段注释。
+5. `createEmptySessionView` 的 `var` 缓存仍依赖「函数声明提升 + `lib/snapshots` 先于 `model/session-view` 生成区执行」（`lib/snapshots` 反向 import `model/session-view` 的既有结构，评审 N3）。行高常量的跨生成区依赖已经拆除；这条 hoisting 约束在源码注释里写明，属既知结构，不在本卡扩大范围。
 6. WSL 下 2 条 Windows-only 用例失败是仓库既有环境差异，不是本次改动引入；rebase 前 Windows Node 全量 976/976，rebase 后 992/992（见 §九）。
 
 ## 八、环境与基线
@@ -370,3 +373,32 @@ $ node --test --test-isolation=none "test/*.test.mjs"   （Windows Node）
 
 item 37 的客户端账本用例（`test/dropped-ledger-client.test.mjs`，4 条）与冻结对账用例全部通过，确认两个口径未被合并回退：
 `session.archivedLines`（已归档、可补回）与 `session.droppedLines`（真丢）都从视图读出，面板的两个数不变。
+
+## 十、评审阻塞项 B1：拆掉初始化顺序依赖
+
+选了第一条路（消除依赖），没有加顺序断言。理由：`LOG_ROW_HEIGHT` 只是一个纯数值常量，不依赖 `log-viewport` 的任何运行时状态；把它放进最早的叶子模块 `lib/model-constants.js`，`lib/snapshots` 的初始化就不再碰 `log-viewport`，顺序约束连根拔掉，比用一条用例把手工区块位置钉死更彻底。
+
+改动：
+
+- `LOG_ROW_HEIGHT` 连同「27px 怎么来的」注释搬进 `client-src/lib/model-constants.js`；
+- `client-src/lib/log-viewport.js`、`client-src/model/session-view.js`、`client-src/model/serial-log-model.js` 改为从 `model-constants` import；
+- `client.js` 不再手工搬区块：先取 main 的 `client.js`，跑 `node scripts/build-client.mjs` 让生成区按源码重写，生成区顺序回到 main 的自然顺序。
+
+验证：
+
+```
+$ node scripts/build-client.mjs      # 连续两次
+client.js generated regions already up to date
+client.js generated regions already up to date
+$ git status --short client.js        # 空
+
+$ diff <(main 的生成区顺序) <(当前生成区顺序)   # 空
+$ diff <(main 的手写半) <(当前手写半)           # 空（255 行）
+
+$ node --test --test-isolation=none test/client-src-drift.test.mjs        → pass 7 / fail 0
+$ node --test --test-isolation=none "test/*.test.mjs"（Windows Node）     → tests 992 / pass 992 / fail 0
+```
+
+「顺序依赖已消失」的直接证据：现在的 `client.js` 就是**当初会 boot 失败的自然顺序**（`lib/log-viewport` 在 `lib/snapshots` 之后），而所有 boot 用例（`test/session-view-shape.test.mjs` 等）与全量 992 条都通过——不再出现 `Cannot access 'LOG_ROW_HEIGHT' before initialization`。
+
+界面渲染对照（复跑评审的同 harness 方法，场景为两条会话 + data/dropped/stats/state 帧）：main 的 `client.js` 与本分支的 `client.js` 渲染文本逐字相同，`zh 475` / `en 753` 字符（场景细节与评审脚本略有差异，故字符数与 442/726 不同；同一场景下两边完全一致）。
