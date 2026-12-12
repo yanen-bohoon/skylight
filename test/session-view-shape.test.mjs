@@ -10,7 +10,7 @@ import { EMPTY_LINES } from '../client-src/lib/settings-constants.js';
 import { boot, makeRouter, prepare, sessionList } from './client-harness.mjs';
 import { SerialLogService } from '../host/serial-service.js';
 import { SessionRegistry } from '../host/session-registry.js';
-import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
+import { GLOBAL_SCOPE, UNCATEGORIZED_PROJECT_KEY, resolveScope } from '../host/project-scope.js';
 
 /**
  * 会话视图的权威性：形状只由 `session-view.js` 定义一次。
@@ -229,7 +229,7 @@ test('projection: 11 frozen fields present on both session types', async () => {
     }
     assert.equal(typeof entry.id, 'string');
     assert.equal(entry.name.trim().length > 0, true, 'name 永不为空');
-    assert.equal(entry.project, 'io-workbench-default', '未给项目 = 默认项目');
+    assert.equal(entry.project, UNCATEGORIZED_PROJECT_KEY, '未给项目 = 默认（未分类）项目，取自契约常量而非字面量');
     assert.equal(entry.agent, null, '未登记的 agent 是 null，不是空串');
     assert.equal(entry.openedBy, 'human');
     assert.equal(Number.isInteger(entry.openedAt), true);
