@@ -187,6 +187,8 @@ function resultBase(session, snapshot) {
     state,
     online: state === null ? true : state === 'connected',
     droppedLines: typeof snapshot?.droppedLines === 'number' ? snapshot.droppedLines : 0,
+    // 只是加字段：既有 `droppedLines` 仍然是「真丢」这个数。
+    archivedLines: typeof snapshot?.archivedLines === 'number' ? snapshot.archivedLines : 0,
     stats: sessionStats(session),
   };
 }

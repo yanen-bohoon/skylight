@@ -150,7 +150,10 @@ export function buildSessionView(record, { portFor, offlineDurationMs }) {
     // 「贴不贴住尾部」的唯一判据：面板按它同步滚动条，渲染按它决定画尾部还是按
     // scrollTop 画。两处读同一个派生值，不会出现「按跟随画、却没人贴尾」的空白。
     logFollowing: record.autoScroll !== false && record.logFollow !== false && record.paused !== true,
+    // 两个数分开传：`droppedLines` 是真丢，`archivedLines` 是已落盘、可从日志
+    // 文件补回的挤出量。界面按 0 省略，但不在视图里改口径（Host 说了算）。
     droppedLines: record.droppedLines,
+    archivedLines: record.archivedLines ?? 0,
     // 这条连接因 Host 背压丢掉的行数（见 serial-log-model 的流记账）。
     streamGapLines: record.streamGapLines ?? 0,
     // 是否已经「一段时间没有任何帧」：丢行与断流是两种语义，界面要分开显示。

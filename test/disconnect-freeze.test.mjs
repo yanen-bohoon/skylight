@@ -309,7 +309,7 @@ test('失败回退·路径二（快照也缺）: 缺口只认 Host 的 droppedLi
   const lost = byClass(pane, 'dsl-presence-stream-lost');
   assert.equal(lost.length, 1, 'Host 的丢行卡是唯一带数字的提示');
   assert.equal(lost[0].props['data-dsl-stream-lost-lines'], 30);
-  assert.match(flattenText(lost[0]), /30 行不可恢复/);
+  assert.match(flattenText(lost[0]), /真丢 30 行/);
   assert.equal(byClass(pane, 'dsl-presence-stream-gap').length, 0, '没有「已丢弃 N 行」这种双报');
   assert.equal(byClass(pane, 'dsl-presence-frozen-unshown').length, 0);
 });

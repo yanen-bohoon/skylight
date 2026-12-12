@@ -143,6 +143,7 @@ test('SerialSession: open publishes connecting then connected and disables DTR/R
       session: { id: 's1', path: 'COM3', baudRate: 115200 },
       lines: [],
       droppedLines: 0,
+      archivedLines: 0,
     },
     { type: 'state', state: 'connecting' },
     { type: 'state', state: 'connected' },
@@ -163,6 +164,7 @@ test('SerialSession: open publishes connecting then connected and disables DTR/R
     session: { id: 's1', path: 'COM3', baudRate: 115200 },
     lines: [],
     droppedLines: 0,
+    archivedLines: 0,
   });
 });
 
@@ -186,6 +188,7 @@ test('SerialSession: data frames carry assembled lines and subscriber snapshots 
       session: { id: 's2', path: 'COM4', baudRate: 9600 },
       lines: [],
       droppedLines: 0,
+      archivedLines: 0,
     },
     {
       type: 'data',
@@ -1161,7 +1164,10 @@ test('SerialSession: bounded buffer emits dropped frames and snapshots include d
   const dataFrame = frames.find((frame) => frame.type === 'data');
   assert.deepEqual(dataFrame.lines.map((entry) => entry.text), ['one', 'two', 'three']);
   const droppedFrame = frames.find((frame) => frame.type === 'dropped');
-  assert.deepEqual(droppedFrame, { type: 'dropped', count: 1, total: 1 });
+  // 没有落盘：挤出的那一行既没进归档，就只能算真丢；归档数恒为 0。
+  assert.deepEqual(droppedFrame, {
+    type: 'dropped', count: 1, total: 1, archivedLines: 0,
+  });
 
   const snapshot = [];
   session.subscribe((frame) => snapshot.push(frame));
@@ -1173,6 +1179,7 @@ test('SerialSession: bounded buffer emits dropped frames and snapshots include d
     currentBufferLines: 2,
     currentBufferBytes: 8,
     droppedLines: 1,
+    archivedLines: 0,
   });
 
   await session.close();

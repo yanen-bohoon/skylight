@@ -1,6 +1,11 @@
 import { LineAssembler } from './line-assembler.js';
 import { LogRingBuffer } from './log-ring-buffer.js';
 import { ReadBackpressureGate, PAUSED_READ_CAPACITY_BYTES, readBytesPerSecond, safeReadPauseMs } from './read-backpressure.js';
+import {
+  DroppedLineLedger,
+  DROPPED_LEDGER_ARCHIVED,
+  DROPPED_LEDGER_LOST,
+} from './dropped-ledger.js';
 
 const OPEN_FAILED = 'port/open-failed';
 const CLOSE_FAILED = 'session/close-failed';
@@ -204,12 +209,9 @@ export class SerialSession {
   // 从传输层读进来的**原始字节**（含还没成行的半行）。`#totalBytes` 只数已装配
   // 成行的字节，用它判「暂停期间有没有读到东西」会把半行漏掉。
   #receivedBytes = 0;
-  // 暂停太久、驱动缓冲吃不下之后「估计」丢掉的字节换来的行数。真实字节数操作
-  // 系统不会透出来，所以这笔账只能按码率推算，并如实标成估算。
-  #readOverflowLines = 0;
-  // 暂停中关闭会话：close 会 purge 驱动里已收到、还没交出的字节（既有
-  // close-rx-abort 语义），这笔同样只能估算，单独记账。
-  #readPurgedLines = 0;
+  // 丢行账本：两种口径都只在这里累加与查询。顺序是口径的一半——先落盘、
+  // 再进环（见 #appendLines），所以归档数只在「挤出且已落盘」时结算。
+  #ledger = new DroppedLineLedger();
   // 最近一段已经记过账的暂停段号（同一段暂停不重复记账）。
   #accountedEpisodeId = 0;
   // 估算「暂停期间到达了多少字节」的基准：优先用暂停前的实测吞吐（USB CDC 的
@@ -247,9 +249,6 @@ export class SerialSession {
   // 就同步入队，界面订不订阅、消费快不快都不影响它。
   #linePersister = null;
   #enqueuedLines = 0;
-  // 落盘失败的行数：它们最终只活在内存环形缓冲里，重载就没了，所以照实算进
-  // dropped 总账，不许看起来像「都记下来了」。
-  #persistRejectedLines = 0;
   #persistFailure = null;
   #persistFailureAnnounced = false;
 
@@ -387,12 +386,14 @@ export class SerialSession {
 
   getStats() {
     const buffer = this.#buffer.getStats();
+    const figure = this.#dropFigure(buffer.droppedLines);
     return {
       totalBytes: this.#totalBytes,
       totalLines: this.#totalLines,
       currentBufferLines: buffer.lines,
       currentBufferBytes: buffer.bytes,
-      droppedLines: this.#droppedLinesTotal(buffer.droppedLines),
+      droppedLines: figure.droppedLines,
+      archivedLines: figure.archivedLines,
     };
   }
 
@@ -434,7 +435,7 @@ export class SerialSession {
       acceptedLines: Number.isInteger(writer?.linesAccepted) ? writer.linesAccepted : this.#enqueuedLines,
       persistedLines: Number.isInteger(writer?.linesPersisted) ? writer.linesPersisted : 0,
       durableLines: Number.isInteger(writer?.linesDurable) ? writer.linesDurable : 0,
-      rejectedLines: this.#persistRejectedLines,
+      rejectedLines: this.#ledger.persistLost,
       queuedBytes: Number.isInteger(writer?.queuedBytes) ? writer.queuedBytes : 0,
       maxQueuedBytes: Number.isInteger(writer?.maxQueuedBytes) ? writer.maxQueuedBytes : 0,
       fsyncIntervalMs: Number.isInteger(writer?.fsyncIntervalMs) ? writer.fsyncIntervalMs : 0,
@@ -466,18 +467,20 @@ export class SerialSession {
     if (this.#persistFailure === null) this.#persistFailure = { code, message };
     const count = Number.isInteger(lines) && lines > 0 ? lines : 0;
     // 写入器报来的 `lostLines` 是「到目前为止一共丢了多少」的权威值（累加计数），
-    // 所以这里取较大值而不是相加：相加会把同一批行算两遍（评审的 4001 vs 4000）。
-    if (count > this.#persistRejectedLines) this.#persistRejectedLines = count;
+    // 所以账本按地板累加而不是相加：相加会把同一批行算两遍（评审的 4001 vs 4000）。
+    this.#ledger.notePersistLost(count);
     if (this.#persistFailureAnnounced) return;
     this.#persistFailureAnnounced = true;
     // 先送掉已攒的界面帧，保证 dropped 帧排在它讲的那些行之后。
     this.#flushDataFrame();
+    const figure = this.#dropFigure();
     this.#emit({
       type: 'dropped',
       cause: 'persist-failed',
       code,
       count,
-      total: this.#droppedLinesTotal(),
+      total: figure.droppedLines,
+      archivedLines: figure.archivedLines,
       message: `日志落盘失败，已停止写盘：${message}`,
     });
   }
@@ -1140,12 +1143,15 @@ export class SerialSession {
     const freeBytes = Math.max(0, Math.round(freeCapacityBytes));
     const lostBytes = Math.max(0, arrivedBytes - readBytes - freeBytes);
     const estimatedLines = lostBytes > 0 ? this.#linesForBytes(lostBytes) : 0;
-    this.#readOverflowLines += estimatedLines;
+    // 暂停溢出丢的是驱动里的字节：没有归档副本，只能算真丢。
+    this.#ledger.lose(estimatedLines);
     const estimateNote = `（估算基准 ${Math.round(bytesPerSecond)} B/s、实测平均行长 ${this.#averageLineBytes().toFixed(1)} B）`;
+    const figure = this.#dropFigure();
     this.#emit({
       type: 'dropped',
       count: estimatedLines,
-      total: this.#droppedLinesTotal(),
+      total: figure.droppedLines,
+      archivedLines: figure.archivedLines,
       cause: 'read-paused-overflow',
       estimated: true,
       // 到点先放行是这个事件的语义本身：看到这条的人要知道「已经救回来了」，
@@ -1206,12 +1212,15 @@ export class SerialSession {
     );
     const quantity = estimatedBytes > 0 ? 'estimated' : 'unknown';
     const lines = quantity === 'estimated' ? this.#linesForBytes(estimatedBytes) : 1;
-    this.#readPurgedLines += lines;
+    // 暂停期间被清空/丢弃的字节没有归档副本：真丢。
+    this.#ledger.lose(lines);
     const label = PAUSED_DISCARD_LABELS[cause] ?? '丢弃';
+    const figure = this.#dropFigure();
     const frame = {
       type: 'dropped',
       count: lines,
-      total: this.#droppedLinesTotal(),
+      total: figure.droppedLines,
+      archivedLines: figure.archivedLines,
       cause,
       estimated: true,
       // `estimated` 只说「这不是实测值」；能不能给出数看 `quantity`：
@@ -1252,9 +1261,28 @@ export class SerialSession {
     return Math.max(1, Math.ceil(Math.max(0, bytes) / this.#averageLineBytes()));
   }
 
-  /** 丢行总账：环形缓冲挤出 + 读取暂停溢出 + 暂停中关闭 purge + 落盘失败，都「重载也补不回」。 */
-  #droppedLinesTotal(bufferDroppedLines = this.#buffer.getStats().droppedLines) {
-    return bufferDroppedLines + this.#readOverflowLines + this.#readPurgedLines + this.#persistRejectedLines;
+  /**
+   * 两个数：已归档（可从日志文件补回）与真丢（重载也补不回）。
+   *
+   * 口径不在这里挑，账本也只在这里结算：把环形缓冲的累计挤出量交给账本，
+   * 它按「先落盘、再进环」定下的顺序把每一行分到两个数之一。
+   */
+  #dropFigure(bufferDroppedLines = this.#buffer.getStats().droppedLines) {
+    this.#ledger.evict(bufferDroppedLines);
+    return {
+      archivedLines: this.#ledger.archived,
+      droppedLines: this.#ledger.dropped,
+    };
+  }
+
+  /**
+   * 这一批行的累计丢失按“至少这么多”记进账本，绝不重复相加。
+   *
+   * `reported: true` 的行已经由写入器的 `onFailure` 报过（那时 `lines` 是累计值）；
+   * 其余由这里按增量补，保持与会话旧口径一致的 4001 / 4000 那条线。
+   */
+  #raisePersistLost(lines) {
+    this.#ledger.notePersistLost(this.#ledger.persistLost + lines);
   }
 
   /**
@@ -1282,15 +1310,20 @@ export class SerialSession {
     } catch (error) {
       rejected = lines.length;
       // 走到这里说明写入器连「拒绝」都抛了：它没记过这一批，会话侧自己记。
-      if (this.#persistFailureAnnounced) this.#persistRejectedLines += rejected;
+      this.#ledger.decide(DROPPED_LEDGER_LOST, rejected);
+      if (this.#persistFailureAnnounced) this.#raisePersistLost(rejected);
       else this.notePersistFailure({ code: 'logs/write-failed', message: errorMessage(error) }, rejected);
       return;
     }
     this.#enqueuedLines += accepted;
+    // 已经交给归档写入器的行，挤出时算「可补回」；被拒的行挤出时什么都不加，
+    // 因为它们的真丢在下面就已经记了（一笔一行，不许两头各算一次）。
+    this.#ledger.decide(DROPPED_LEDGER_ARCHIVED, accepted);
+    this.#ledger.decide(DROPPED_LEDGER_LOST, rejected);
     if (rejected <= 0) return;
     // 写入器已经把这一批算进 `linesLost` 并通过 onFailure 报过来了：不许再加一次。
     if (reported) return;
-    if (this.#persistFailureAnnounced) this.#persistRejectedLines += rejected;
+    if (this.#persistFailureAnnounced) this.#raisePersistLost(rejected);
     else this.notePersistFailure(this.#persistFailure ?? { code: 'logs/write-failed', message: '日志落盘失败' }, rejected);
   }
 
@@ -1766,10 +1799,14 @@ export class SerialSession {
       this.#emit(frame);
     }
     if (dropped > 0) {
+      // count 是「这一下被挤出多少行」这个事实；total 只报真丢。被挤出但已归档
+      // 的行去 archivedLines，不许被说成丢了。
+      const figure = this.#dropFigure();
       this.#emit({
         type: 'dropped',
         count: dropped,
-        total: this.#droppedLinesTotal(),
+        total: figure.droppedLines,
+        archivedLines: figure.archivedLines,
       });
     }
   }
@@ -1821,10 +1858,12 @@ export class SerialSession {
       this.#emit(frame);
     }
     if (dropped > 0) {
+      const figure = this.#dropFigure();
       this.#emit({
         type: 'dropped',
         count: dropped,
-        total: this.#droppedLinesTotal(),
+        total: figure.droppedLines,
+        archivedLines: figure.archivedLines,
       });
     }
   }
@@ -1842,8 +1881,11 @@ export class SerialSession {
         baudRate: this.baudRate,
       },
       lines,
-      droppedLines: this.#droppedLinesTotal(snapshot.droppedLines),
     };
+    // 同一帧里给出两个数，客户端不必再自己维护第二本账。
+    const figure = this.#dropFigure(snapshot.droppedLines);
+    frame.droppedLines = figure.droppedLines;
+    frame.archivedLines = figure.archivedLines;
     return frame;
   }
 
@@ -1886,13 +1928,15 @@ export class SerialSession {
     this.#statsLastReceivedBytes = this.#receivedBytes;
     if (elapsed > 0) this.#observedBytesPerSecond = Math.round(receivedBytes / elapsed);
 
+    const figure = this.#dropFigure();
     this.#emit({
       type: 'stats',
       bytesPerSecond,
       linesPerSecond,
       totalBytes: this.#totalBytes,
       totalLines: this.#totalLines,
-      droppedLines: this.#droppedLinesTotal(),
+      droppedLines: figure.droppedLines,
+      archivedLines: figure.archivedLines,
     });
   }
 

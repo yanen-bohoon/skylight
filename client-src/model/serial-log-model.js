@@ -1006,7 +1006,10 @@ export class SerialLogModel {
       // True while the paint follows the newest line; false once the human
       // scrolls up. 几何本身只看 scrollTop，这个标志只决定「要不要贴住尾部」。
       logFollow: true,
+      // 两个数分开存：`droppedLines` 只表示真丢，`archivedLines` 只表示可从
+      // 日志文件补回的已归档行（见 serial-session 的账本）。
       droppedLines: 0,
+      archivedLines: 0,
       // 流连续性基线（见 #trackStreamAccounting）：当前 WebSocket 的累计计数，
       // 以及这条连接因 Host 背压丢掉的行数。换连接时由快照重新定基。
       streamSeq: null,
@@ -1304,8 +1307,7 @@ export class SerialLogModel {
       );
       // 选中集合跟着新缓冲对账：整条替换是唯一需要全表核对的地方。
       this.#pruneSelection(record);
-      const dropped = Number(frame.droppedLines);
-      if (Number.isFinite(dropped)) record.droppedLines = Math.max(0, Math.round(dropped));
+      this.#applyDropCounts(record, frame);
       this.#trackStreamAccounting(record, frame, 0);
       // 冻结窗口有没有丢，靠这一帧对账（不折回、不猜数字）；结论只决定界面
       // 说什么，「已丢弃 N 行」这类数字永远只来自 Host 自己的账。
@@ -1338,6 +1340,8 @@ export class SerialLogModel {
       record.droppedLines = Number.isFinite(total)
         ? Math.max(0, Math.round(total))
         : record.droppedLines + (Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0);
+      // 被挤出但已归档的行在另一条线上报：两者不是同一个口径的和。
+      this.#applyArchivedCount(record, frame);
       // A full buffer drops lines on every receiving frame, so this counter
       // rides along with the throttled repaint instead of forcing its own.
       this.#publish({ throttle: true });
@@ -1347,10 +1351,9 @@ export class SerialLogModel {
     if (frame.type === 'stats') {
       const bytesPerSecond = Number(frame.bytesPerSecond);
       const linesPerSecond = Number(frame.linesPerSecond);
-      const droppedLines = Number(frame.droppedLines);
       if (Number.isFinite(bytesPerSecond)) record.bytesPerSecond = Math.max(0, bytesPerSecond);
       if (Number.isFinite(linesPerSecond)) record.linesPerSecond = Math.max(0, linesPerSecond);
-      if (Number.isFinite(droppedLines)) record.droppedLines = Math.max(0, Math.round(droppedLines));
+      this.#applyDropCounts(record, frame);
       this.#trackStreamAccounting(record, frame, 0);
       this.#publish();
       return;
@@ -1462,6 +1465,22 @@ export class SerialLogModel {
       }
       this.#publish();
     }
+  }
+
+  /**
+   * Host 的两个数只是加字段：`droppedLines`（真丢）与 `archivedLines`
+   * （已归档、可从日志文件补回）。缺 `archivedLines` 的旧 Host 保持原值，
+   * 客户端不再自己推一遍口径。
+   */
+  #applyDropCounts(record, frame) {
+    const dropped = Number(frame.droppedLines);
+    if (Number.isFinite(dropped)) record.droppedLines = Math.max(0, Math.round(dropped));
+    this.#applyArchivedCount(record, frame);
+  }
+
+  #applyArchivedCount(record, frame) {
+    const archived = Number(frame.archivedLines);
+    if (Number.isFinite(archived)) record.archivedLines = Math.max(0, Math.round(archived));
   }
 
   /**
@@ -4607,6 +4626,7 @@ toggleSession = (cardId) => {
         autoScroll: activeView.autoScroll,
       hexView: activeView.hexView === true,
         droppedLines: activeView.droppedLines,
+        archivedLines: activeView.archivedLines ?? 0,
         streamGapLines: activeView?.streamGapLines ?? 0,
         streamSilentMs: activeView?.streamSilentMs ?? 0,
         streamStateStale: activeView?.streamStateStale === true,

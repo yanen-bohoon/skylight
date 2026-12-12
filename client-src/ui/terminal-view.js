@@ -465,21 +465,31 @@ export function renderTerminalPane({
       streamRecoveryButton(),
     )
     : null;
-  // `droppedLines` 是 Host 环形缓冲的累计溢出（既有字段）：这些行重载也补不回，
-  // 所以它单独成一条，重载后仍然在原地可见（评审 S1）。
+  // 环形缓冲挤出的行有两种去向：已归档（日志文件里还有）与真丢（重载也补不回）。
+  // 两个数都显示；是 0 的那一个不提；都为 0 时整条不出现（与今天一样，不制造噪声）。
   const streamLostLines = Math.max(0, Math.round(Number(session.droppedLines) || 0));
-  const streamLostNode = streamLostLines > 0
+  const streamArchivedLines = Math.max(0, Math.round(Number(session.archivedLines) || 0));
+  const titleKey = streamLostLines > 0 && streamArchivedLines > 0
+    ? 'streamLostTitleBoth'
+    : (streamArchivedLines > 0 ? 'streamLostTitleArchived' : 'streamLostTitle');
+  const streamLostNode = streamLostLines > 0 || streamArchivedLines > 0
     ? h('div', {
       className: 'dsl-presence dsl-presence-stream-lost',
       role: 'status',
       'aria-live': 'polite',
       'data-dsl-stream-lost': session.id,
       'data-dsl-stream-lost-lines': streamLostLines,
+      'data-dsl-stream-archived-lines': streamArchivedLines,
       'data-dsl-session-id': session.id,
     },
       h('span', { className: 'dsl-dot dsl-dot-amber' }),
       h('div', { className: 'dsl-presence-main' },
-        h('b', null, t('streamLostTitle', { count: streamLostLines })),
+        h('b', null, t(titleKey, {
+          // 只有一种数时文案里的 `{count}` 就是它；两个都在时走 Both 那两个占位。
+          count: streamLostLines > 0 ? streamLostLines : streamArchivedLines,
+          dropped: streamLostLines,
+          archived: streamArchivedLines,
+        })),
         h('span', { className: 'dsl-presence-sub' }, t('streamLostBody')),
       ),
     )

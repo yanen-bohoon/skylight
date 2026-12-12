@@ -1,4 +1,5 @@
 import { readBackpressureTransition, READ_BACKPRESSURE_POLL_MS } from './read-backpressure.js';
+import { DroppedLineLedger } from './dropped-ledger.js';
 import { resolveScope } from './project-scope.js';
 
 export const SERIAL_LOG_STREAM_PATH = '/serialLog/stream';
@@ -239,12 +240,14 @@ export function registerSerialLogStream({
         let streamSeq = 0;
         let streamLines = 0;
         let streamDroppedFrames = 0;
-        let streamDroppedLines = 0;
+        // 丢行账本（L0）：本连接被背压吞掉的帧里那些行是「真丢」——它们既没到
+        // 界面，也不能靠重载从这条流补回。从同一本账派生，不另留一个计数器。
+        const streamLedger = new DroppedLineLedger();
         const accountingOf = () => ({
           streamSeq,
           streamLines,
           streamDroppedFrames,
-          streamDroppedLines,
+          streamDroppedLines: streamLedger.dropped,
         });
 
         try {
@@ -274,7 +277,7 @@ export function registerSerialLogStream({
                 // 消费者停摆：丢掉这一帧，但先把它带的行数记进账，
                 // 恢复后送达的任意一帧都会把缺口一并带给客户端。
                 streamDroppedFrames += 1;
-                streamDroppedLines += frameLineCount(frame);
+                streamLedger.lose(frameLineCount(frame));
                 return;
               }
               // Counters ride the existing frames; no extra frame and no extra

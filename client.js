@@ -347,8 +347,10 @@ window.__ModuleLoader__.load({
       streamGapAction: '重新加载会话',
       streamSilentTitle: '数据流已中断 {seconds} 秒（收不到 Host 任何帧）',
       streamSilentBody: '日志、状态与速率都停在最后一帧上，等待不会自己恢复；连接或消费端可能已卡死。',
-      streamLostTitle: 'Host 缓冲已溢出：{count} 行不可恢复',
-      streamLostBody: '这些行已被 Host 的环形缓冲挤出，重新加载会话也补不回；客户端已经收到的行不受影响。',
+      streamLostTitle: 'Host 缓冲：真丢 {count} 行（重载补不回）',
+      streamLostTitleArchived: 'Host 缓冲：已归档 {count} 行（可从日志文件补回）',
+      streamLostTitleBoth: 'Host 缓冲：已归档 {archived} 行 / 真丢 {dropped} 行',
+      streamLostBody: '已归档的行还在日志文件里；真丢的行重载也补不回。客户端已经收到的行不受影响。',
       streamStateStaleHint: '期间有状态帧被丢弃，状态与错误原因可能不同步。',
       timeUnavailable: '--:--:--.---',
       disconnectToSwitch: '请先断开连接再切换端口。',
@@ -839,8 +841,10 @@ window.__ModuleLoader__.load({
       streamGapAction: 'Reload session',
       streamSilentTitle: 'Stream silent for {seconds}s (no frames from the Host)',
       streamSilentBody: 'Log, state and rate are frozen at the last frame; waiting cannot recover this. The link or the consumer may be stuck.',
-      streamLostTitle: 'Host buffer overflowed: {count} lines are unrecoverable',
-      streamLostBody: 'Those lines were evicted from the Host ring buffer, so reloading cannot bring them back; lines this pane already received are unaffected.',
+      streamLostTitle: 'Host buffer: {count} line(s) truly lost (a reload cannot bring them back)',
+      streamLostTitleArchived: 'Host buffer: {count} line(s) archived (recoverable from the log file)',
+      streamLostTitleBoth: 'Host buffer: {archived} line(s) archived / {dropped} truly lost',
+      streamLostBody: 'Archived lines are still in the log file; truly lost lines cannot come back after a reload. Lines this pane already received are unaffected.',
       streamStateStaleHint: 'State frames were dropped, so state and error details may be out of sync.',
       timeUnavailable: '--:--:--.---',
       disconnectToSwitch: 'Disconnect before switching ports.',
@@ -1475,6 +1479,7 @@ window.__ModuleLoader__.load({
           paused: false,
           autoScroll: true,
           droppedLines: 0,
+          archivedLines: 0,
           streamGapLines: 0,
           streamSilentMs: 0,
           streamStateStale: false,
@@ -5279,7 +5284,10 @@ window.__ModuleLoader__.load({
         // 「贴不贴住尾部」的唯一判据：面板按它同步滚动条，渲染按它决定画尾部还是按
         // scrollTop 画。两处读同一个派生值，不会出现「按跟随画、却没人贴尾」的空白。
         logFollowing: record.autoScroll !== false && record.logFollow !== false && record.paused !== true,
+        // 两个数分开传：`droppedLines` 是真丢，`archivedLines` 是已落盘、可从日志
+        // 文件补回的挤出量。界面按 0 省略，但不在视图里改口径（Host 说了算）。
         droppedLines: record.droppedLines,
+        archivedLines: record.archivedLines ?? 0,
         // 这条连接因 Host 背压丢掉的行数（见 serial-log-model 的流记账）。
         streamGapLines: record.streamGapLines ?? 0,
         // 是否已经「一段时间没有任何帧」：丢行与断流是两种语义，界面要分开显示。
@@ -6294,7 +6302,10 @@ window.__ModuleLoader__.load({
           // True while the paint follows the newest line; false once the human
           // scrolls up. 几何本身只看 scrollTop，这个标志只决定「要不要贴住尾部」。
           logFollow: true,
+          // 两个数分开存：`droppedLines` 只表示真丢，`archivedLines` 只表示可从
+          // 日志文件补回的已归档行（见 serial-session 的账本）。
           droppedLines: 0,
+          archivedLines: 0,
           // 流连续性基线（见 #trackStreamAccounting）：当前 WebSocket 的累计计数，
           // 以及这条连接因 Host 背压丢掉的行数。换连接时由快照重新定基。
           streamSeq: null,
@@ -6592,8 +6603,7 @@ window.__ModuleLoader__.load({
           );
           // 选中集合跟着新缓冲对账：整条替换是唯一需要全表核对的地方。
           this.#pruneSelection(record);
-          const dropped = Number(frame.droppedLines);
-          if (Number.isFinite(dropped)) record.droppedLines = Math.max(0, Math.round(dropped));
+          this.#applyDropCounts(record, frame);
           this.#trackStreamAccounting(record, frame, 0);
           // 冻结窗口有没有丢，靠这一帧对账（不折回、不猜数字）；结论只决定界面
           // 说什么，「已丢弃 N 行」这类数字永远只来自 Host 自己的账。
@@ -6626,6 +6636,8 @@ window.__ModuleLoader__.load({
           record.droppedLines = Number.isFinite(total)
             ? Math.max(0, Math.round(total))
             : record.droppedLines + (Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0);
+          // 被挤出但已归档的行在另一条线上报：两者不是同一个口径的和。
+          this.#applyArchivedCount(record, frame);
           // A full buffer drops lines on every receiving frame, so this counter
           // rides along with the throttled repaint instead of forcing its own.
           this.#publish({ throttle: true });
@@ -6635,10 +6647,9 @@ window.__ModuleLoader__.load({
         if (frame.type === 'stats') {
           const bytesPerSecond = Number(frame.bytesPerSecond);
           const linesPerSecond = Number(frame.linesPerSecond);
-          const droppedLines = Number(frame.droppedLines);
           if (Number.isFinite(bytesPerSecond)) record.bytesPerSecond = Math.max(0, bytesPerSecond);
           if (Number.isFinite(linesPerSecond)) record.linesPerSecond = Math.max(0, linesPerSecond);
-          if (Number.isFinite(droppedLines)) record.droppedLines = Math.max(0, Math.round(droppedLines));
+          this.#applyDropCounts(record, frame);
           this.#trackStreamAccounting(record, frame, 0);
           this.#publish();
           return;
@@ -6750,6 +6761,22 @@ window.__ModuleLoader__.load({
           }
           this.#publish();
         }
+      }
+
+      /**
+       * Host 的两个数只是加字段：`droppedLines`（真丢）与 `archivedLines`
+       * （已归档、可从日志文件补回）。缺 `archivedLines` 的旧 Host 保持原值，
+       * 客户端不再自己推一遍口径。
+       */
+      #applyDropCounts(record, frame) {
+        const dropped = Number(frame.droppedLines);
+        if (Number.isFinite(dropped)) record.droppedLines = Math.max(0, Math.round(dropped));
+        this.#applyArchivedCount(record, frame);
+      }
+
+      #applyArchivedCount(record, frame) {
+        const archived = Number(frame.archivedLines);
+        if (Number.isFinite(archived)) record.archivedLines = Math.max(0, Math.round(archived));
       }
 
       /**
@@ -9895,6 +9922,7 @@ window.__ModuleLoader__.load({
             autoScroll: activeView.autoScroll,
           hexView: activeView.hexView === true,
             droppedLines: activeView.droppedLines,
+            archivedLines: activeView.archivedLines ?? 0,
             streamGapLines: activeView?.streamGapLines ?? 0,
             streamSilentMs: activeView?.streamSilentMs ?? 0,
             streamStateStale: activeView?.streamStateStale === true,
@@ -15272,21 +15300,31 @@ window.__ModuleLoader__.load({
           streamRecoveryButton(),
         )
         : null;
-      // `droppedLines` 是 Host 环形缓冲的累计溢出（既有字段）：这些行重载也补不回，
-      // 所以它单独成一条，重载后仍然在原地可见（评审 S1）。
+      // 环形缓冲挤出的行有两种去向：已归档（日志文件里还有）与真丢（重载也补不回）。
+      // 两个数都显示；是 0 的那一个不提；都为 0 时整条不出现（与今天一样，不制造噪声）。
       const streamLostLines = Math.max(0, Math.round(Number(session.droppedLines) || 0));
-      const streamLostNode = streamLostLines > 0
+      const streamArchivedLines = Math.max(0, Math.round(Number(session.archivedLines) || 0));
+      const titleKey = streamLostLines > 0 && streamArchivedLines > 0
+        ? 'streamLostTitleBoth'
+        : (streamArchivedLines > 0 ? 'streamLostTitleArchived' : 'streamLostTitle');
+      const streamLostNode = streamLostLines > 0 || streamArchivedLines > 0
         ? h('div', {
           className: 'dsl-presence dsl-presence-stream-lost',
           role: 'status',
           'aria-live': 'polite',
           'data-dsl-stream-lost': session.id,
           'data-dsl-stream-lost-lines': streamLostLines,
+          'data-dsl-stream-archived-lines': streamArchivedLines,
           'data-dsl-session-id': session.id,
         },
           h('span', { className: 'dsl-dot dsl-dot-amber' }),
           h('div', { className: 'dsl-presence-main' },
-            h('b', null, t('streamLostTitle', { count: streamLostLines })),
+            h('b', null, t(titleKey, {
+              // 只有一种数时文案里的 `{count}` 就是它；两个都在时走 Both 那两个占位。
+              count: streamLostLines > 0 ? streamLostLines : streamArchivedLines,
+              dropped: streamLostLines,
+              archived: streamArchivedLines,
+            })),
             h('span', { className: 'dsl-presence-sub' }, t('streamLostBody')),
           ),
         )

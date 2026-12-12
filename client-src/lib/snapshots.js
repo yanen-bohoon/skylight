@@ -30,6 +30,7 @@ export const EMPTY_SERIAL_SNAPSHOT = Object.freeze({
       paused: false,
       autoScroll: true,
       droppedLines: 0,
+      archivedLines: 0,
       streamGapLines: 0,
       streamSilentMs: 0,
       streamStateStale: false,

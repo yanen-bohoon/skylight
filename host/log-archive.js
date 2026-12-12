@@ -6,6 +6,7 @@ import * as nodeFsSync from 'node:fs';
 import { gzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { resolveSshDataDirectory } from './ssh-storage.js';
+import { DroppedLineLedger } from './dropped-ledger.js';
 
 /**
  * 串口会话日志落盘 + 保留期清理 + 容量治理。
@@ -560,7 +561,8 @@ export class SessionLogWriter {
   #linesAccepted = 0;
   #linesPersisted = 0;
   #linesDurable = 0;
-  #linesRejected = 0;
+  // 被拒的行是真丢：同一本账，写入器自己不再留第二套。
+  #ledger = new DroppedLineLedger();
   #bytesQueued = 0;
   #bytesWritten = 0;
   #lastVerifyAt = 0;
@@ -633,8 +635,8 @@ export class SessionLogWriter {
       linesAccepted: this.#linesAccepted,
       linesPersisted: this.#linesPersisted,
       linesDurable: this.#linesDurable,
-      linesRejected: this.#linesRejected,
-      linesLost: pending + this.#linesRejected,
+      linesRejected: this.#ledger.dropped,
+      linesLost: pending + this.#ledger.dropped,
       bytesQueued: this.#bytesQueued,
       bytesWritten: this.#bytesWritten,
       queuedBytes: this.#queuedBytes,
@@ -689,7 +691,7 @@ export class SessionLogWriter {
   appendLines(lines) {
     if (!Array.isArray(lines) || lines.length === 0) return { accepted: 0, rejected: 0 };
     if (this.#closed || this.#failed !== null || this.#handle === null) {
-      this.#linesRejected += lines.length;
+      this.#ledger.lose(lines.length);
       // reported:false —— 这次拒绝**没有**进 onFailure 的 lostLines，会话侧要自己补记。
       return { accepted: 0, rejected: lines.length, reported: false };
     }
@@ -697,7 +699,7 @@ export class SessionLogWriter {
     // 别的进程把会话目录删掉时，早一秒发现就少丢一行；steady state 下不付这个
     // 系统调用（在途批次由 #drainLoop 每 100ms 核一次）。
     if (this.#queue.length === 0 && !this.#draining && !this.#targetExistsSync()) {
-      this.#linesRejected += lines.length;
+      this.#ledger.lose(lines.length);
       this.#reportFailure(
         Object.assign(new Error(`log file ${this.#filePath} is gone`), { code: 'ENOENT' }),
         'logs/target-missing',
@@ -717,7 +719,7 @@ export class SessionLogWriter {
     // 队列不许无限涨。到顶就把这一批明确拒掉并记进 linesLost，同时发一次告警——
     // 这比 OOM 诚实，也比「假装收下」诚实。
     if (this.#queuedBytes + bytes > MAX_PERSIST_QUEUE_BYTES) {
-      this.#linesRejected += lines.length;
+      this.#ledger.lose(lines.length);
       // 只有触发这次告警的那一批算进上报的 `lostLines`；之后被拒的批次由会话侧
       // 按 `reported:false` 自己补记（否则会话总账会比写入器少）。
       let reported = false;
@@ -728,7 +730,7 @@ export class SessionLogWriter {
           this.#onFailure?.({
             code: 'logs/queue-overflow',
             message: `写队列已达硬上限 ${MAX_PERSIST_QUEUE_BYTES} 字节，回压仍不够，新行将被丢弃`,
-            lostLines: Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#linesRejected,
+            lostLines: Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#ledger.dropped,
           });
         } catch {
           // 上报失败不该反过来把写入路径弄坏。
@@ -765,7 +767,7 @@ export class SessionLogWriter {
       // 些行记进 linesLost，所以它必须和 `linesLost` 对得上。早先这里报的是
       // `#queue.length`，在途批次已经被取走，于是出现过「说 0 行、实际丢 3 行」。
       const pendingLines = Math.max(0, this.#linesAccepted - this.#linesPersisted);
-      const linesLost = pendingLines + this.#linesRejected;
+      const linesLost = pendingLines + this.#ledger.dropped;
       throw new SerialLogArchiveError(
         'logs/drain-timeout',
         `flush timed out after ${this.#drainTimeoutMs}ms with ${pendingLines} lines not yet written`,
@@ -1124,7 +1126,7 @@ export class SessionLogWriter {
 
   #reportFailure(error, code) {
     if (this.#failed !== null) return;
-    const lostLines = Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#linesRejected;
+    const lostLines = Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#ledger.dropped;
     const failure = { code, message: errorMessageOf(error), lostLines };
     this.#failed = failure;
     this.#queue = [];

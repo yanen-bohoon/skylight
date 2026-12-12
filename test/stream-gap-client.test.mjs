@@ -274,7 +274,9 @@ test('缓冲溢出: droppedLines 在日志区可见，重载也不会假装补�
   const lostNotices = byClass(pane, 'dsl-presence-stream-lost');
   assert.equal(lostNotices.length, 1, '永久丢失必须在日志区可见');
   assert.equal(lostNotices[0].props['data-dsl-stream-lost-lines'], 500);
-  assert.match(flattenText(lostNotices[0]), /500 行不可恢复/);
+  // 口径改名：droppedLines 现在是「真丢」那一半，归档数不在这里出现（这里是 0）。
+  assert.match(flattenText(lostNotices[0]), /真丢 500 行/);
+  assert.equal(lostNotices[0].props['data-dsl-stream-archived-lines'], 0);
 
   // 再重载一次（droppedLines 不变）：累计丢弃数继续显示，不会因为“重载过”而消失。
   emit(booted, { ...snapshotFrame('s1', [line('kept')]), droppedLines: 500 });
