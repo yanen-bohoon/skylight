@@ -16,7 +16,8 @@ import { originForChannel } from './session-origin.js';
  *    经 `originForChannel` 推出；`clientKind` 是来源细分。于是 CLI 打开的是
  *    `actor:'agent'` + `clientKind:'cli'`，不存在第二套 ai/agent 词汇。
  *  - 审计是"事后才读"的东西：token、密码、串口数据、整条 SSH 命令都不许进文件。
- *    这里按**键名 + 形状**挡（见 `sanitizeDetails`），不指望每个调用方自己记得脱敏。
+ *    `details` 因此是**白名单**（`HOST_AUDIT_DETAIL_KEYS`），不是"列举敏感键"的黑名单：
+ *    前者漏记一条，后者漏一次机密。SSH 命令无论长短都只留「长度 + 摘要」。
  *
  * L3：只 import L0。
  */
@@ -84,18 +85,20 @@ const MAX_CLIENT_NAME = 128;
 const MAX_SESSION_ID = 200;
 const MAX_CODE = 128;
 const MAX_TEXT = 256;
-const MAX_DETAIL_KEYS = 16;
-const MAX_DETAIL_DEPTH = 2;
-const MAX_DETAIL_ARRAY = 32;
+const MAX_DETAIL_TEXT = 256;
 
 /**
- * 不许进审计的键：凭据与内容本身。命中就整键丢弃（不写 `[redacted]` 占位——键的
- * 存在本身就是调用方要记录机密这件事）。`command` 单列，由下面的摘要规则处理。
+ * `details` 的**白名单**：只收契约真正点名要的那几样。
+ *
+ * §6 守卫行要求「规则名、命中命令摘要、`actor`」——`rule` / `usage` 是规则名与用途，
+ * `command` 进来后只会被换成摘要；`bytesWritten` / `port` / `reason` 是分项统计与原因，
+ * 不含内容。名单之外的键**一律丢弃**，不论它看起来像不像机密。
+ *
+ * 这里刻意不是黑名单：评审实测 `passphrase`（不含 `password` 的字面）与 `identityFile`
+ * （不以 `key` 结尾）从"枚举敏感键名"的缝里漏了明文口令与私钥路径。白名单的失败方向
+ * 是"少记了一条"，黑名单的失败方向是"漏了一次机密"——审计这种事后才读的东西只能选前者。
  */
-const FORBIDDEN_DETAIL_KEY = /token|passw|secret|credential|payload|content|data|output|stdout|stderr|text|key(?:blob|material)?$/iu;
-
-/** 摘要只在"倒出来比命令本身小"时才用：再短就原样留，摘要是给长命令用的。 */
-const COMMAND_DIGEST_MIN_CHARS = 32;
+export const HOST_AUDIT_DETAIL_KEYS = Object.freeze(['rule', 'usage', 'command', 'bytesWritten', 'port', 'reason']);
 
 const HOST_AUDIT_ERROR_CODE = 'host/validation-failed';
 
@@ -193,49 +196,34 @@ function normalizeEntry(input) {
 }
 
 /**
- * 只留"事后看得懂、又不会把机密倒出来"的部分：标量原样（脱敏 SSH 命令），命令换成
- * 摘要，内容/凭据类键整键丢弃，数组按长度截断。深度有上限，免得 details 变成一份文件。
+ * 按白名单组装 `details`。名单外的键整键丢弃（不写占位符）；`command` 无论长短都只留
+ * 「长度 + 摘要」，所以明文的完整 SSH 命令没有任何一条路径能进文件。
+ *
+ * 嵌套对象与数组也不再递归：白名单里全是标量，深处的东西没有一条能让它进文件的路。
  */
-function sanitizeDetails(details, depth = 0) {
+function sanitizeDetails(details) {
   if (details === null || typeof details !== 'object' || Array.isArray(details)) {
     throw invalid('audit details must be an object');
   }
-  if (depth > MAX_DETAIL_DEPTH) return null;
   const out = {};
-  let kept = 0;
-  for (const [key, value] of Object.entries(details)) {
-    if (kept >= MAX_DETAIL_KEYS) break;
+  for (const key of HOST_AUDIT_DETAIL_KEYS) {
+    const value = details[key];
     if (value === undefined || value === null) continue;
-    if (typeof key !== 'string' || key.length === 0 || key.length > 64) continue;
     if (key === 'command') {
       const command = typeof value === 'string' ? value : '';
-      if (command.length < 1) continue;
+      if (command.length === 0) continue;
       out.commandChars = command.length;
-      if (command.length > COMMAND_DIGEST_MIN_CHARS) out.commandDigest = hostAuditCommandDigest(command);
-      else out.command = command;
+      out.commandDigest = hostAuditCommandDigest(command);
       continue;
     }
-    if (FORBIDDEN_DETAIL_KEY.test(key)) continue;
-    if (Array.isArray(value)) {
-      const keptItems = value
-        .filter((item) => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
-        .slice(0, MAX_DETAIL_ARRAY);
-      if (keptItems.length > 0) {
-        out[key] = keptItems;
-        kept += 1;
-      }
+    if (typeof value === 'string') {
+      const text = value.trim();
+      if (text.length > 0) out[key] = text.length <= MAX_DETAIL_TEXT ? text : text.slice(0, MAX_DETAIL_TEXT);
       continue;
     }
-    if (typeof value === 'object') {
-      const nested = sanitizeDetails(value, depth + 1);
-      if (nested !== null && Object.keys(nested).length > 0) {
-        out[key] = nested;
-        kept += 1;
-      }
-      continue;
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      out[key] = value;
     }
-    out[key] = value;
-    kept += 1;
   }
   return out;
 }

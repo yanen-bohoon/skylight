@@ -8,6 +8,7 @@ import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { ACTION_LIST } from '../host/protocol.js';
 import {
   HOST_AUDIT_ACTIONS,
+  HOST_AUDIT_DETAIL_KEYS,
   HOST_AUDIT_FIELDS,
   HOST_AUDIT_FILENAME,
   HOST_AUDIT_RING_SIZE,
@@ -45,6 +46,14 @@ const SPEC_RING_SIZE = 2000;
 
 /** 契约声明的文件名与目录（§3.7 布局）。 */
 const SPEC_FILENAME = 'host-audit.json';
+
+/**
+ * 0600 是 POSIX 概念：Windows 上 `stat` 只从只读位合成 mode（恒为 666），
+ * `chmod` 也只动只读位。与其让断言"整段不执行却显示 ✔"，不如显式 skip——
+ * 报告里 skipped 数字会如实说明这台机器没验过权限位。
+ */
+const SKIP_0600_ON_WINDOWS = 'POSIX file mode only: Windows stat reports 666 and chmod only toggles the read-only bit; '
+  + 'owner-only access there comes from writeFileAtomically(mode 0600) + the user profile ACL';
 
 /**
  * `client.kind` → 审计 `actor`。§6：`actor` = 对外 `openedBy`，走
@@ -283,14 +292,132 @@ test('audit: never contains token, password, serial payload or full ssh command'
     assert.equal(blocked.actor, 'agent');
     assert.equal(blocked.clientKind, 'mcp');
 
-    // 命令短到没法藏东西时就整条留下：摘要只在"倒出来比命令本身小"时才用。
+    // 命令短到没法藏东西时**也**只留摘要：契约是"绝不写完整 SSH 命令"，没有长度例外。
     const short = await audit.record(serialEntry(MCP_CLIENT, { action: 'ssh.exec', details: { command: 'ls -la' } }));
-    assert.equal(short.details.command, 'ls -la');
-    assert.equal(Object.hasOwn(short.details, 'commandDigest'), false);
+    assert.equal(Object.hasOwn(short.details, 'command'), false);
+    assert.equal(short.details.commandDigest, hostAuditCommandDigest('ls -la'));
+    assert.equal(short.details.commandChars, 'ls -la'.length);
   });
 });
 
-test('audit: file is 0600', async () => {
+/**
+ * 评审 🔴 的回归固钉：`passphrase` 不含 `password` 的字面，`identityFile` 也不以 `key`
+ * 结尾——按"枚举敏感键名"的黑名单去挡，漏一个就漏一次。这条用例喂的正是评审实测
+ * 会原样落盘的那两个键。
+ */
+test('audit: passphrase and identityFile never land in the file', async () => {
+  const passphrase = 'hunter2';
+  const identityFile = 'C:/keys/id_ed25519';
+  const privateKeyPath = 'C:/Users/Administrator/.ssh/id_rsa';
+
+  await withAuditDirectory('credentials', async ({ file, store }) => {
+    const audit = new HostAuditLog({ documentStore: store, now: createClock().now });
+
+    const entry = await audit.record(serialEntry(MCP_CLIENT, {
+      action: 'ssh.open',
+      sessionType: 'ssh',
+      details: {
+        passphrase,
+        identityFile,
+        privateKeyPath,
+        // 同一行里混一个应当留住的统计量：白名单不能把 details 整体倒掉。
+        port: 22,
+      },
+    }));
+
+    const text = await readFile(file, 'utf8');
+    for (const [name, secret] of [
+      ['passphrase', passphrase],
+      ['identityFile', identityFile],
+      ['privateKeyPath', privateKeyPath],
+    ]) {
+      assert.equal(text.includes(secret), false, `审计文件里出现了 ${name}`);
+      assert.equal(Object.hasOwn(entry.details, name), false, `details.${name} 键本身就不许存在`);
+    }
+    // 没被连坐：非机密统计量还在。
+    assert.deepEqual(entry.details, { port: 22 });
+  });
+});
+
+/**
+ * 评审遗留 #4：短命令没有"短到可以明文"的特例。`curl -d @-` 这类短命令带出去
+ * 同样是完整 SSH 命令，一律只留「长度 + sha256 前 12 位」。
+ */
+test('audit: a short ssh command is still only a summary', async () => {
+  // 三条都不到 32 字符，其中两条本身就是"能带出数据的短命令"。`id` 只用来测
+  // 它自己的条目：短到 2 个字符的词会撞上 `commandDigest` 之类的键名，逐词搜索对它没意义。
+  const shortCommands = ['ls -la', 'curl -d @- x', 'id'];
+
+  await withAuditDirectory('short', async ({ file, store }) => {
+    const audit = new HostAuditLog({ documentStore: store, now: createClock().now });
+
+    for (const command of shortCommands) {
+      const entry = await audit.record(serialEntry(MCP_CLIENT, {
+        action: 'ssh.exec',
+        details: { command },
+      }));
+      assert.equal(Object.hasOwn(entry.details, 'command'), false, `裸命令 "${command}" 不许出现在 details 里`);
+      assert.equal(entry.details.commandDigest, hostAuditCommandDigest(command));
+      assert.equal(entry.details.commandChars, command.length);
+      // 20 个字符以上的短命令还留有词边界，逐词断言比整串搜索更狠。
+      for (const word of command.split(/\s+/u)) {
+        if (word.length < 3) continue;
+        assert.equal(JSON.stringify(entry.details).includes(word), false, `details 里残留了命令片段 "${word}"`);
+      }
+    }
+
+    // 落盘那份也一样：三种长度都没有明文。短到 2 个字符的命令（`id`）与键名不可区分，
+    // 只在数值字段里搜"整串命令"，靠上面的逐条 details 断言保证它已被摘要。
+    const text = await readFile(file, 'utf8');
+    for (const command of shortCommands.filter((item) => item.length > 4)) {
+      assert.equal(text.includes(command), false, `审计文件里出现了完整命令 "${command}"`);
+    }
+    assert.equal(text.includes('"command":"id"'), false, '短命令也是摘要形态，裸命令键不存在');
+    const document = await readDocument(file);
+    assert.deepEqual(
+      document.entries.map((item) => Object.keys(item.details).sort()),
+      shortCommands.map(() => ['commandChars', 'commandDigest']),
+      'details 只有这两个键，且每次都是摘要形态',
+    );
+  });
+});
+
+/**
+ * 白名单，不是黑名单：details 只收契约真正需要的键。这条按"一组真实会被调用的
+ * 键名"试，任何一个不在白名单里都必须整键丢弃——包括没有人枚举过的名字。
+ */
+test('audit: details is a whitelist, unknown keys are dropped', async () => {
+  assert.deepEqual(HOST_AUDIT_DETAIL_KEYS, ['rule', 'usage', 'command', 'bytesWritten', 'port', 'reason'], '§6 守卫行 + 分项统计');
+  assert.ok(Object.isFrozen(HOST_AUDIT_DETAIL_KEYS));
+
+  await withAuditDirectory('whitelist', async ({ store }) => {
+    const audit = new HostAuditLog({ documentStore: store, now: createClock().now });
+    const entry = await audit.record(serialEntry(MCP_CLIENT, {
+      action: 'ssh.write',
+      outcome: 'blocked',
+      details: {
+        rule: 'A1',
+        usage: '清空根目录',
+        command: 'rm -rf /',
+        bytesWritten: 0,
+        // 下面这些既不在白名单里，也不该被"猜"出来要挡：白名单只认名单内的键。
+        traceId: 'trace-abc',
+        userAgent: 'dsh/0.3.0',
+        serverBanner: 'SSH-2.0-OpenSSH_9.6',
+      },
+    }));
+    assert.deepEqual(
+      Object.keys(entry.details).sort(),
+      ['bytesWritten', 'commandChars', 'commandDigest', 'rule', 'usage'],
+      '白名单内的键留下（command 换成摘要），名单外的三个键整键丢弃',
+    );
+    assert.equal(entry.details.rule, 'A1');
+    assert.equal(entry.details.usage, '清空根目录');
+    assert.equal(entry.details.bytesWritten, 0);
+  });
+});
+
+test('audit: file is 0600', { skip: process.platform === 'win32' ? SKIP_0600_ON_WINDOWS : false }, async () => {
   assert.equal(HOST_AUDIT_FILENAME, SPEC_FILENAME, '§3.7：文件名写死 host-audit.json');
   assert.equal(HOST_AUDIT_RING_SIZE, SPEC_RING_SIZE);
 
@@ -300,13 +427,8 @@ test('audit: file is 0600', async () => {
 
     const info = await stat(file);
     assert.equal(info.isFile(), true);
-    // Windows 上没有 POSIX mode（Node 从只读位合成一个），这一半只在类 Unix 上断言；
-    // Windows 的对应保证是"文件落在当前用户 profile 下、继承用户 ACL"，由 ssh-storage 的
-    // writeFileAtomically 的 mkdir/chmod 兜底。
-    if (process.platform !== 'win32') {
-      assert.equal(info.mode & 0o777, 0o600, `审计文件必须是 0600，实际 ${(info.mode & 0o777).toString(8)}`);
-      assert.equal((await stat(directory)).mode & 0o077, 0, '目录不向组/其他用户开放');
-    }
+    assert.equal(info.mode & 0o777, 0o600, `审计文件必须是 0600，实际 ${(info.mode & 0o777).toString(8)}`);
+    assert.equal((await stat(directory)).mode & 0o077, 0, '目录不向组/其他用户开放');
   });
 });
 
