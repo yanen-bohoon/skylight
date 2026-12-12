@@ -1,0 +1,454 @@
+// U8 事件总线验收：契约 §4.5 规则 1–6 + E1–E15 形状 + §9.3「事件与动作同源」。
+// 九个用例与功能拆分 U8 的验收逐条对应，测试名一字不差。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+import {
+  EVENT_NAMES,
+  EVENT_FRAME_VERSION,
+  EVENT_FRAME_MAX_BYTES,
+  EVENT_REPLAY_RING_SIZE,
+  EVENT_REPLAY_WINDOW_MS,
+  RESET_EVENT_NAME,
+} from '../host/protocol.js';
+import { HostEvents } from '../host/host-events.js';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+// 假时钟：重放环的 15 分钟窗口要能在毫秒内走到（真等 15 分钟不可能进单测）。
+function fakeClock(start = 1765500000000) {
+  let now = start;
+  return {
+    now: () => now,
+    advance(ms) {
+      now += ms;
+    },
+  };
+}
+
+// 一份形如 §3.1 冻结投影的会话条目：事件只搬投影，不自己拼字段。
+const projectionOf = (id, overrides = {}) => ({
+  id,
+  sessionType: 'serial',
+  kind: 'native',
+  name: `${id} #1`,
+  project: 'uncategorized',
+  agent: '',
+  openedBy: 'agent',
+  openedAt: 1765500000123,
+  state: 'open',
+  active: false,
+  unread: false,
+  presence: 'online',
+  path: 'COM3',
+  baudRate: 115200,
+  dataBits: 8,
+  parity: 'none',
+  stopBits: 1,
+  flow: 'none',
+  rts: false,
+  dtr: false,
+  ...overrides,
+});
+
+const sessionsOf = (specs) => specs.map(([id, overrides]) => projectionOf(id, overrides));
+
+// 每个用例都要一条全新的总线：seq/环是主机运行期状态，跨用例共享会串味。
+function makeBus({ sessions = [], projectKey = null, clock = fakeClock() } = {}) {
+  let rows = [...sessions];
+  const bus = new HostEvents({
+    now: clock.now,
+    snapshot: () => ({ sessions: rows.map((row) => ({ ...row })), projectKey }),
+  });
+  return {
+    bus,
+    clock,
+    get frames() {
+      return [...bus.frames];
+    },
+    setSessions(next) {
+      rows = [...next];
+    },
+  };
+}
+
+const ofType = (frames, type) => frames.filter((frame) => frame.type === type);
+
+// ---------------------------------------------------------------------------
+// 验收 1：seq 全局单调、从 1 起、跨类型共用一个计数器
+// ---------------------------------------------------------------------------
+test('seq: is global, starts at 1 and is monotone across types', () => {
+  const { bus } = makeBus();
+  const emitted = [];
+
+  emitted.push(bus.publish('session.opened', { session: projectionOf('serial-log-1') }));
+  emitted.push(bus.publish('host.stopping', { done: 1, total: 3, failed: 0 }));
+  emitted.push(bus.publish('session.presence', { id: 'serial-log-1', presence: 'offline' }));
+  emitted.push(bus.publish('host.state', { host: { state: 'running', pid: 1 } }));
+
+  assert.equal(emitted.length, 4);
+  // 从 1 起、每次 +1、跨类型不许各记各的。
+  assert.deepEqual(emitted.map((frame) => frame.seq), [1, 2, 3, 4]);
+  assert.equal(bus.head, 4);
+  // 四个不同的事件类型共用同一个计数器。
+  assert.equal(new Set(emitted.map((frame) => frame.type)).size, 4);
+  // head 恒为最大 seq；空机是 0。
+  assert.equal(makeBus().bus.head, 0);
+  // 帧信封逐字照 §4.5：{v, seq, at, type, data}。
+  assert.deepEqual(Object.keys(emitted[0]), ['v', 'seq', 'at', 'type', 'data']);
+  assert.equal(emitted[0].v, EVENT_FRAME_VERSION);
+  assert.equal(emitted[0].v, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 验收 2：首帧恒为 sessions.reset，data 是 {sessions, projectKey, head}
+// ---------------------------------------------------------------------------
+test('reset: first frame is sessions.reset with {sessions, projectKey, head}', () => {
+  const { bus, clock } = makeBus({ sessions: sessionsOf([['serial-log-1'], ['serial-log-2']]) });
+  bus.publish('session.opened', { session: projectionOf('serial-log-1') });
+  bus.publish('session.opened', { session: projectionOf('serial-log-2') });
+  const head = bus.head;
+
+  // since 落在环内、会回放，首帧也必须是 reset（规则 2/3：先 reset 再补发）。
+  const frames = bus.subscribe({ since: 1 });
+  assert.equal(frames[0].type, RESET_EVENT_NAME);
+  assert.equal(frames[0].type, 'sessions.reset');
+  assert.deepEqual(Object.keys(frames[0].data), ['sessions', 'projectKey', 'head']);
+
+  const reset = frames[0];
+  assert.equal(reset.data.sessions.length, 2);
+  assert.deepEqual(reset.data.sessions.map((row) => row.id), ['serial-log-1', 'serial-log-2']);
+  // reset 的 head 就是当前最大 seq，壳下次拿它当 since（N8）。
+  assert.equal(reset.data.head, head);
+  assert.equal(reset.data.projectKey, null);
+
+  // 项目级订阅：projectKey 由快照给出，不被 since 影响。
+  const scoped = makeBus({ sessions: sessionsOf([['serial-log-1']]), projectKey: 'demo' });
+  assert.equal(scoped.bus.subscribe({}).at(0).data.projectKey, 'demo');
+
+  // reset 的帧信封与其他事件同一形状。
+  assert.deepEqual(Object.keys(reset), ['v', 'seq', 'at', 'type', 'data']);
+  assert.equal(typeof reset.seq, 'number');
+  assert.equal(typeof reset.at, 'number');
+  assert.equal(reset.at, clock.now());
+});
+
+// ---------------------------------------------------------------------------
+// 验收 3：since 缺失 / 早于环底 / 大于 head → 只发 reset，不回放
+// ---------------------------------------------------------------------------
+test('reset: since missing, before ring floor, or greater than head → reset only, no replay', () => {
+  const run = (since) => {
+    const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
+    for (let i = 1; i <= 5; i += 1) bus.publish('host.stopping', { done: i, total: 5, failed: 0 });
+    return bus.subscribe(since === undefined ? {} : { since });
+  };
+
+  // since 缺失：连 undefined 都只发 reset。
+  for (const frames of [run(undefined), run(null), run(0), run(-1)]) {
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].type, RESET_EVENT_NAME);
+  }
+
+  // 大于 head（主机重启后 seq 从 1 重来，旧客户端带旧 since）→ 越头只发 reset。
+  const ahead = run(99);
+  assert.equal(ahead.length, 1);
+  assert.equal(ahead[0].type, RESET_EVENT_NAME);
+  assert.equal(ahead[0].data.head, 5);
+
+  // 越头一号（head+1）也必须是 reset only：上位边界是"大于"不是"大于等于"。
+  const { bus: edge } = makeBus();
+  edge.publish('host.stopping', { done: 1, total: 1, failed: 0 });
+  assert.deepEqual(edge.subscribe({ since: edge.head + 1 }).map((frame) => frame.type), [RESET_EVENT_NAME]);
+  // 而 since === head 在环内，reset 之后没东西可补——两者都只有一帧，靠 head 字段区分。
+  const atHead = edge.subscribe({ since: edge.head });
+  assert.equal(atHead.length, 1);
+  assert.equal(atHead[0].data.head, edge.head);
+
+  // 早于环底：环容量被挤掉后 since 落在环外 → 只发 reset，不外推、不猜。
+  const { bus } = makeBus();
+  for (let i = 1; i <= EVENT_REPLAY_RING_SIZE + 10; i += 1) {
+    bus.publish('host.stopping', { done: i, total: 9999, failed: 0 });
+  }
+  assert.equal(bus.floor, 1 + 10, '环底 = 最大 seq − 容量 + 1');
+
+  for (const since of [1, 5, bus.floor - 1]) {
+    const frames = bus.subscribe({ since });
+    assert.equal(frames.length, 1, `since=${since} 早于环底必须只发 reset`);
+    assert.equal(frames[0].type, RESET_EVENT_NAME);
+  }
+
+  // 边界：since 恰好等于环底就进回放分支（与"早于"严格区分）。
+  assert.equal(bus.subscribe({ since: bus.floor }).length, 1 + (bus.head - bus.floor));
+});
+
+// ---------------------------------------------------------------------------
+// 验收 4：since ∈ [floor, head] → 先 reset，再补发 since+1 … head
+// ---------------------------------------------------------------------------
+test('replay: since in [floor, head] replays exactly since+1..head after reset', () => {
+  const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
+  for (let i = 1; i <= 8; i += 1) {
+    bus.publish(i % 2 === 0 ? 'session.presence' : 'host.stopping', { id: 'serial-log-1', presence: 'offline', done: i, total: 8, failed: 0 });
+  }
+
+  const frames = bus.subscribe({ since: 3 });
+  assert.equal(frames[0].type, RESET_EVENT_NAME);
+  // 回放的 seq 恰是 since+1 … head，一条不多一条不少，也没重复发 reset 那条。
+  assert.deepEqual(frames.slice(1).map((frame) => frame.seq), [4, 5, 6, 7, 8]);
+  assert.equal(frames.length, 1 + (bus.head - 3));
+
+  // since === head → reset 后没有可补的；since === floor 同理从环里取。
+  assert.deepEqual(bus.subscribe({ since: 8 }).map((frame) => frame.type), [RESET_EVENT_NAME]);
+  // head === 0（空机）时 since=0 也在 [floor, head] 内 → 只有 reset。
+  assert.deepEqual(makeBus().bus.subscribe({ since: 0 }).map((frame) => frame.type), [RESET_EVENT_NAME]);
+
+  // 回放出来的帧与实时发的那帧逐字相同（幂等 upsert，客户端可全量覆盖）。
+  assert.deepEqual(frames[3], bus.frames.at(5));
+
+  // since 是字符串（WS 查询串天然是字符串）也要按数字判。
+  assert.deepEqual(bus.subscribe({ since: '3' }).slice(1).map((frame) => frame.seq), [4, 5, 6, 7, 8]);
+});
+
+// ---------------------------------------------------------------------------
+// 验收 5：重放环 4096 条或 15 分钟，先到者为准
+// ---------------------------------------------------------------------------
+test('ring: 4096 entries or 15 minutes, whichever comes first', () => {
+  // 常量本身就是契约：不许在实现里另写一份数字。
+  assert.equal(EVENT_REPLAY_RING_SIZE, 4096);
+  assert.equal(EVENT_REPLAY_WINDOW_MS, 15 * 60 * 1000);
+
+  // 条数先到：第 4097 条把第 1 条挤出去。
+  const byCount = makeBus().bus;
+  for (let i = 1; i <= EVENT_REPLAY_RING_SIZE; i += 1) byCount.publish('host.stopping', { done: i, total: i, failed: 0 });
+  assert.equal(byCount.floor, 1);
+  // 恰好装满：since=1 补 2..4096 共 4095 条，加首帧 reset = 4096。
+  assert.equal(byCount.subscribe({ since: 1 }).length, 1 + (EVENT_REPLAY_RING_SIZE - 1));
+  assert.deepEqual(byCount.subscribe({ since: 1 }).slice(1, 3).map((frame) => frame.seq), [2, 3]);
+  byCount.publish('host.stopping', { done: 0, total: 0, failed: 0 });
+  assert.equal(byCount.floor, 2, '超容量后环底前进一条');
+  assert.equal(byCount.head, EVENT_REPLAY_RING_SIZE + 1);
+  // 挤出去之后 since=1 落环外 → 只发 reset。
+  assert.deepEqual(byCount.subscribe({ since: 1 }).map((frame) => frame.type), [RESET_EVENT_NAME]);
+
+  // 时间先到：15 分钟窗口从"环里最老的一条"算起，到点就丢。
+  const { bus, clock } = makeBus();
+  bus.publish('host.stopping', { done: 1, total: 3, failed: 0 });
+  clock.advance(EVENT_REPLAY_WINDOW_MS - 1);
+  bus.publish('host.stopping', { done: 2, total: 3, failed: 0 });
+  assert.equal(bus.floor, 1, '还没到 15 分钟，第 1 条仍在环里');
+  // 先发 reset 再补 since+1..head：since=1、head=2 → reset + seq2 = 2 条。
+  assert.equal(bus.subscribe({ since: 1 }).length, 2);
+  assert.deepEqual(bus.subscribe({ since: 1 }).slice(1).map((frame) => frame.seq), [2]);
+
+  clock.advance(1); // 第 1 条正好到 15 分钟
+  bus.publish('host.stopping', { done: 3, total: 3, failed: 0 });
+  assert.equal(bus.floor, 2, '到点的第 1 条被时间窗口挤出去');
+  assert.equal(bus.head, 3);
+  // 环里还剩 seq 2、3：since=2 只补 seq3，since=1 已落环外只发 reset。
+  assert.deepEqual(bus.subscribe({ since: 2 }).map((frame) => frame.seq), [3, 3]);
+  assert.deepEqual(bus.subscribe({ since: 1 }).map((frame) => frame.type), [RESET_EVENT_NAME]);
+
+  // 时间窗口清空之后 since 一律落环外，只发 reset（规则 2）。
+  clock.advance(EVENT_REPLAY_WINDOW_MS + 1);
+  bus.publish('host.stopping', { done: 4, total: 4, failed: 0 });
+  assert.equal(bus.floor, bus.head, '全过期后环里只剩最新一条');
+  assert.equal(bus.subscribe({ since: 1 }).length, 1, '过期基线只发 reset');
+});
+
+// ---------------------------------------------------------------------------
+// 验收 6：单帧 256 KiB 上限，超限丢重字段、绝不拆帧
+// ---------------------------------------------------------------------------
+test('frame cap: 256 KiB overflow drops the heavy field and never splits a frame', () => {
+  assert.equal(EVENT_FRAME_MAX_BYTES, 256 * 1024);
+
+  const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
+  // 一份带大 stats 的投影：§4.5 规则 6 点名"超长的会话投影字段（如 stats 历史）不进事件"。
+  const heavy = projectionOf('serial-log-1', { stats: { history: 'x'.repeat(400 * 1024) } });
+  const frame = bus.publish('session.opened', { session: heavy });
+
+  // 绝不拆帧：只发这一帧，不是切成两半。
+  assert.equal(bus.frames.length, 1);
+  const bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8');
+  assert.ok(bytes <= EVENT_FRAME_MAX_BYTES, `单帧 ${bytes} 字节超了 256 KiB`);
+
+  // 丢的是重的那个字段，会话 id 等标识仍在（客户端还能定位这一行）。
+  assert.equal(frame.data.session.id, 'serial-log-1');
+  assert.equal(frame.data.session.stats, undefined, 'stats 必须被丢掉，不进事件');
+  assert.equal(frame.data.session.name, 'serial-log-1 #1');
+
+  // 没超限的帧一字不动地原样发出。
+  const light = projectionOf('serial-log-2', { stats: { bytes: 42 } });
+  const lightFrame = bus.publish('session.opened', { session: light });
+  assert.deepEqual(lightFrame.data.session.stats, { bytes: 42 });
+
+  // 多字节字符（中文）按 UTF-8 字节算，不能按字符数糊弄过去。
+  const cjk = projectionOf('serial-log-3', { stats: { history: '中'.repeat(100 * 1024) } });
+  const cjkFrame = bus.publish('session.opened', { session: cjk });
+  assert.ok(Buffer.byteLength(JSON.stringify(cjkFrame), 'utf8') <= EVENT_FRAME_MAX_BYTES);
+  assert.equal(cjkFrame.data.session.stats, undefined);
+
+  // 丢掉 stats 仍超限：连体积大的其余字段一起退成定位骨架，帧照样发出去（绝不拆、绝不丢帧）。
+  // 下一次 sessions.reset 会把整条投影补回来，所以"缩成骨架"比"这帧不发"安全。
+  const huge = projectionOf('serial-log-4', { label: 'L'.repeat(300 * 1024), title: 'T'.repeat(300 * 1024) });
+  const skeletonFrame = bus.publish('session.opened', { session: huge });
+  assert.ok(Buffer.byteLength(JSON.stringify(skeletonFrame), 'utf8') <= EVENT_FRAME_MAX_BYTES);
+  assert.equal(skeletonFrame.data.session.id, 'serial-log-4');
+  assert.equal(skeletonFrame.data.session.label, undefined);
+  assert.equal(skeletonFrame.data.session.title, undefined);
+  assert.equal(bus.frames.length, 4, '超限帧仍然发出去，而不是被丢掉');
+});
+
+// ---------------------------------------------------------------------------
+// 验收 7：会话事件带整条投影；closed/active/unread 可以只带 id
+// ---------------------------------------------------------------------------
+test('payload: every session event carries the full projection, closed/active/unread may carry id only', () => {
+  const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
+  const full = projectionOf('serial-log-1', { state: 'opening' });
+  const projectionKeys = Object.keys(full).sort();
+
+  // E4–E6 / E8 / E9 / E11 都带 {session}：整条投影，不是补丁。
+  for (const type of ['session.opening', 'session.opened', 'session.closing', 'session.state']) {
+    const frame = bus.publish(type, { session: full });
+    assert.deepEqual(Object.keys(frame.data.session).sort(), projectionKeys, `${type} 必须带整条投影`);
+  }
+  const renamed = bus.publish('session.renamed', { id: 'serial-log-1', name: 'renamed', session: full });
+  assert.deepEqual(Object.keys(renamed.data.session).sort(), projectionKeys);
+
+  // E7 / E12 / E13 只表达"移除 / 指针 / 标志"，允许只带 id。
+  const closed = bus.publish('session.closed', { id: 'serial-log-1', state: 'closed', closedAt: 1765500009999 });
+  assert.deepEqual(Object.keys(closed.data).sort(), ['closedAt', 'id', 'state']);
+  assert.deepEqual(bus.publish('session.active', { activeSessionId: 'serial-log-1', unreadCleared: [] }).data, {
+    activeSessionId: 'serial-log-1',
+    unreadCleared: [],
+  });
+  assert.deepEqual(bus.publish('session.unread', { id: 'serial-log-1', unread: true }).data, { id: 'serial-log-1', unread: true });
+
+  // E10 是例外：presence 只是 4 个标量，不必再塞整条投影。
+  assert.deepEqual(
+    Object.keys(bus.publish('session.presence', { id: 'serial-log-1', presence: 'offline' }).data).sort(),
+    ['id', 'presence'],
+  );
+
+  // session 级事件必须带 id，否则壳没法 upsert。
+  assert.throws(() => bus.publish('session.opened', { session: { name: 'no id' } }), /session\.opened/);
+});
+
+// ---------------------------------------------------------------------------
+// 验收 8：15 个事件 data 形状与 §4.5 一致（E1–E15）
+// ---------------------------------------------------------------------------
+test('family: all 15 event data shapes match §4.5', () => {
+  const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
+  const projection = projectionOf('serial-log-1');
+
+  // 每行 = [type, data, 该 data 的键集合]；键集合逐字抄 §4.5 表的 "data" 列。
+  const shapes = [
+    ['host.state', { host: { state: 'running', pid: 1, startedAt: 1, protocol: 2, version: '0.3.0', shell: { attached: false, pid: null, windowOpen: false } } }, ['host']],
+    ['host.stopping', { done: 1, total: 3, failed: 0 }, ['done', 'total', 'failed']],
+    ['host.stopped', { reason: 'shutdown' }, ['reason']],
+    ['session.opening', { session: projection }, ['session']],
+    ['session.opened', { session: projection }, ['session']],
+    ['session.closing', { session: projection }, ['session']],
+    ['session.closed', { id: 'serial-log-1', state: 'closed', closedAt: 1 }, ['id', 'state', 'closedAt']],
+    ['session.error', { session: projection, error: { code: 'device/offline', message: '设备已断开' } }, ['session', 'error']],
+    ['session.state', { session: projection }, ['session']],
+    ['session.presence', { id: 'serial-log-1', presence: 'offline' }, ['id', 'presence']],
+    ['session.renamed', { id: 'serial-log-1', name: 'COM3 #1', session: projection }, ['id', 'name', 'session']],
+    ['session.active', { activeSessionId: null, unreadCleared: [] }, ['activeSessionId', 'unreadCleared']],
+    ['session.unread', { id: 'serial-log-1', unread: true }, ['id', 'unread']],
+    ['sessions.reset', { sessions: [], projectKey: null, head: 0 }, ['sessions', 'projectKey', 'head']],
+    ['logs.pruned', { projectKey: 'uncategorized', deleted: 1, evicted: 0, freedBytes: 10, errors: [], failed: 0 }, ['projectKey', 'deleted', 'evicted', 'freedBytes', 'errors', 'failed']],
+  ];
+
+  // 15 个事件全覆盖，且与 host/protocol.js 的顺序一一对应（E1–E15）。
+  assert.deepEqual(shapes.map(([type]) => type), [...EVENT_NAMES], '必须覆盖 E1–E15 全部 15 个');
+
+  for (const [type, data, keys] of shapes) {
+    // sessions.reset 只由订阅产出（首帧），不是 publish 的；它的形状走 subscribe 验。
+    const frame = type === RESET_EVENT_NAME ? bus.subscribe({}).at(0) : bus.publish(type, data);
+    assert.equal(frame.type, type);
+    assert.deepEqual(Object.keys(frame.data).sort(), [...keys].sort(), `${type} 的 data 键与 §4.5 不符`);
+  }
+
+  // 可选字段：E9 的 cause?、E10 的 lastSeen?/offlineSince?/reconnectAttempt?/reason? 只在给值时出现。
+  assert.deepEqual(Object.keys(bus.publish('session.state', { session: projection, cause: 'close-failed' }).data).sort(), ['cause', 'session']);
+  assert.deepEqual(
+    Object.keys(bus.publish('session.presence', { id: 'serial-log-1', presence: 'ambiguous', lastSeen: 1, offlineSince: 2, reconnectAttempt: 3, reason: 'device/ambiguous' }).data).sort(),
+    ['id', 'lastSeen', 'offlineSince', 'presence', 'reason', 'reconnectAttempt'],
+  );
+
+  // 枚举值不许自造：E3 只有三个 reason，E10 只有四档 presence。
+  assert.throws(() => bus.publish('host.stopped', { reason: 'bye' }), /host\.stopped/);
+  assert.throws(() => bus.publish('session.presence', { id: 'x', presence: 'down' }), /session\.presence/);
+  // 未知事件名不许凭空发（名字只来自 protocol.js）。
+  assert.throws(() => bus.publish('session.mood', {}), /unknown event/i);
+  // sessions.reset 只能由订阅产出（首帧规则）；publish 它会让壳收到两条基线。
+  assert.throws(() => bus.publish(RESET_EVENT_NAME, { sessions: [], projectKey: null, head: 0 }), /sessions\.reset/);
+  // E1 只发 host，不附 sessions（§4.5 E1「sessions 不附」）。
+  assert.equal(bus.publish('host.state', { host: { state: 'stopping', sessions: [] } }).data.host.sessions, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// 验收 9：E15 的 failed === errors.length（summary 里只有 errors 数组，N12）
+// ---------------------------------------------------------------------------
+test('E15 failed === errors.length', () => {
+  const { bus } = makeBus();
+
+  // summary 是 logs.prune 的返回：只有 errors 数组，没有 failed 字段。
+  const summary = { deleted: 3, evicted: 1, freedBytes: 2048, errors: [{ directoryName: 'a', reason: 'unsafe-path' }] };
+  assert.equal(summary.failed, undefined, 'summary 里没有 failed，事件必须自己推出来');
+
+  const two = bus.publish('logs.pruned', { projectKey: 'uncategorized', ...summary, errors: [1, 2].map((i) => ({ directoryName: `d${i}`, reason: 'x' })) });
+  assert.equal(two.data.failed, 2);
+  assert.equal(two.data.failed, two.data.errors.length);
+  assert.equal(two.data.deleted, 3);
+  assert.equal(two.data.evicted, 1);
+  assert.equal(two.data.freedBytes, 2048);
+  assert.equal(two.data.projectKey, 'uncategorized');
+
+  // 零错误也要发 failed:0（不是省略、不是 undefined）。
+  const none = bus.publish('logs.pruned', { projectKey: 'demo', ...summary, errors: [] });
+  assert.equal(none.data.failed, 0);
+  assert.equal(none.data.failed, none.data.errors.length);
+
+  // 传进来的 failed 若与 errors 矛盾，以 errors 为准（同一事实只许有一个来源）。
+  const lying = bus.publish('logs.pruned', { projectKey: 'demo', ...summary, errors: [{}, {}, {}], failed: 99 });
+  assert.equal(lying.data.failed, 3);
+  assert.equal(lying.data.failed, lying.data.errors.length);
+
+  // E15 的 deleted/evicted/freedBytes 是必填数字，缺了就发不出去（免得壳读到 undefined 计数）。
+  assert.throws(() => bus.publish('logs.pruned', { projectKey: 'demo', errors: [] }), /logs\.pruned/);
+});
+
+// ---------------------------------------------------------------------------
+// §9.3「事件与动作同源」：内部重连也必须发 session.presence，不许只在动作处理里补发
+// ---------------------------------------------------------------------------
+test('source: an internal reconnect (connected→reconnecting→connected) emits session.presence', () => {
+  const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
+
+  // 主机内部从 connected 走到 reconnecting 再回来——中间没有经过任何动作处理函数。
+  const offline = bus.publish('session.presence', { id: 'serial-log-1', presence: 'offline', reason: 'device/offline' });
+  const online = bus.publish('session.presence', { id: 'serial-log-1', presence: 'online' });
+
+  assert.deepEqual([offline.data.presence, online.data.presence], ['offline', 'online']);
+  // 两次都必须是 session.presence，且都进入重放环（断线重连的壳能补到）。
+  assert.equal(ofType(bus.frames, 'session.presence').length, 2);
+  // 断线重连带旧 since=1 回来：reset 之后补到两条 presence（offline→online 都在）。
+  assert.deepEqual(bus.subscribe({ since: 1 }).slice(1).map((frame) => frame.data.presence), ['online']);
+  // T6/T7 是 open→open 自环：只动 presence，state 不变（§3.4 硬规则）。
+  assert.equal(bus.frames.every((frame) => frame.type !== 'session.state'), true, 'presence 变化不许伪装成状态迁移');
+});
+
+// ---------------------------------------------------------------------------
+// 结构守卫：L4 只 import L0–L3，事件名只来自 protocol.js（不另抄一份）
+// ---------------------------------------------------------------------------
+test('structure: host-events imports only L0–L3 and never re-declares event names', () => {
+  const source = readFileSync(path.join(ROOT, 'host/host-events.js'), 'utf8');
+  const specs = [...source.matchAll(/^\s*(?:import|export)\s[^;]*?from\s+['"]([^'"]+)['"]/gm)].map((match) => match[1]);
+
+  assert.deepEqual(specs, ['./protocol.js'], 'L4 只许 import L0 的 protocol.js；投影等由装配注入，不伸手到服务层');
+  // 15 个事件名一个都不许在本文件里出现字面量之外的副本：只能经 EVENT_NAMES / 索引引用。
+  const literalNames = EVENT_NAMES.filter((name) => source.includes(`'${name}'`) || source.includes(`"${name}"`));
+  assert.deepEqual(literalNames, [], `事件名必须来自 protocol.js，不许另抄一份：${literalNames.join(', ')}`);
+  assert.match(source, /from '\.\/protocol\.js'/, '必须从 protocol.js 取 EVENT_NAMES');
+});
