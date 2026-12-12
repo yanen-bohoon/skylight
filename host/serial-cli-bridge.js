@@ -7,6 +7,7 @@ import { errorDetails, failure, operationErrorMessage, sessionInfo } from './ope
 import { resolveScope } from './project-scope.js';
 import { writeFileAtomically } from './ssh-storage.js';
 import { decodeWriteData } from './write-data.js';
+import { parseSerialOpenOptions } from './serial-open-options.js';
 
 /**
  * 接头文件的固定目录：与临时目录策略无关。
@@ -395,20 +396,29 @@ export function createSerialCliBridge({
       }
       if (action === 'open') {
         if (typeof service.open !== 'function') return failure('session/unavailable', 'serial service cannot open');
-        const session = await service.open({
+        // CLI 不加新参数；但服务端收到的字段和 RPC/工具按同一套词汇表裁决。
+        const validation = parseSerialOpenOptions({
           path: payload.portPath,
           baudRate: payload.baudRate,
+          kind: payload.kind,
+          stableId: payload.stableId,
+          autoReconnect: payload.autoReconnect,
+          presencePolicy: payload.presencePolicy,
+          absenceTimeoutMs: payload.absenceTimeoutMs,
+          waitForDeviceMs: payload.waitForDeviceMs,
+          reconnectDelaysMs: payload.reconnectDelaysMs,
+          maxLines: payload.maxLines,
+          maxBytes: payload.maxBytes,
           dataBits: payload.dataBits,
           parity: payload.parity,
           stopBits: payload.stopBits,
           flow: payload.flow,
           rts: payload.rts,
           dtr: payload.dtr,
-          stableId: payload.stableId,
-          presencePolicy: payload.presencePolicy,
-          absenceTimeoutMs: payload.absenceTimeoutMs,
-          reconnectDelaysMs: payload.reconnectDelaysMs,
-          autoReconnect: payload.autoReconnect,
+        });
+        if (!validation.ok) return failure('session/validation-failed', validation.message);
+        const session = await service.open({
+          ...validation.options,
           channel: 'cli',
           // 会话要落在调用方项目里，否则 `--dsh-session` 打开的会话随后
           // `close/read/write --dsh-session` 会被项目隔离挡在门外。

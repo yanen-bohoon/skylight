@@ -1,4 +1,163 @@
 /**
+ * The one vocabulary for opening a serial port.
+ *
+ * The panel RPC, the agent session tool, the CLI bridge and the transports used
+ * to carry four drifting copies of "what may be passed when opening a port".
+ * `parseSerialOpenOptions` is now the only place that validates and normalizes a
+ * request; `createSerialOpenOptions` turns the accepted values into serialport
+ * options. This module is L0: no fs/net/child_process, no npm packages — shape
+ * and value adjudication only.
+ */
+
+export const DEFAULT_BAUD_RATE = 115200;
+export const DEFAULT_DATA_BITS = 8;
+export const DEFAULT_PARITY = 'none';
+export const DEFAULT_STOP_BITS = 1;
+export const DEFAULT_FLOW = 'none';
+export const DEFAULT_RECONNECT_DELAYS_MS = Object.freeze([250, 500, 1000, 2000, 5000, 10000]);
+export const SERIAL_KINDS = Object.freeze(['native', 'bridge', 'unknown']);
+export const PRESENCE_POLICIES = Object.freeze(['strict', 'intermittent']);
+export const DATA_BITS_VALUES = Object.freeze([5, 6, 7, 8]);
+export const PARITY_VALUES = Object.freeze(['none', 'even', 'odd']);
+export const STOP_BITS_VALUES = Object.freeze([1, 2]);
+export const FLOW_VALUES = Object.freeze(['none', 'rtscts']);
+
+function invalid(message) {
+  return { ok: false, message };
+}
+
+/**
+ * Validate one open request and return options the service can take directly.
+ *
+ * Optional fields are emitted only when supplied, so changing the entry point
+ * cannot change the observable shape of the session. baudRate is the one
+ * defaulted field: 115200 lives here, nowhere else.
+ *
+ * @param {unknown} request
+ * @returns {{ ok: true, options: object } | { ok: false, message: string }}
+ */
+export function parseSerialOpenOptions(request) {
+  if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+    return invalid('session/open payload must be an object');
+  }
+
+  const {
+    path,
+    baudRate,
+    kind,
+    stableId,
+    autoReconnect,
+    presencePolicy,
+    absenceTimeoutMs,
+    waitForDeviceMs,
+    reconnectDelaysMs,
+    maxLines,
+    maxBytes,
+    dataBits,
+    parity,
+    stopBits,
+    flow,
+    rts,
+    dtr,
+  } = request;
+
+  if (presencePolicy !== undefined && !PRESENCE_POLICIES.includes(presencePolicy)) {
+    return invalid('session/open presencePolicy must be strict or intermittent');
+  }
+  const normalizedPath = typeof path === 'string' ? path.trim() : '';
+  if (normalizedPath.length === 0 && presencePolicy !== 'intermittent') {
+    return invalid('session/open requires a non-empty path');
+  }
+
+  const normalizedBaudRate = baudRate === undefined ? DEFAULT_BAUD_RATE : baudRate;
+  if (!Number.isInteger(normalizedBaudRate) || normalizedBaudRate <= 0) {
+    return invalid('session/open baudRate must be a positive integer');
+  }
+
+  if (kind !== undefined && !SERIAL_KINDS.includes(kind)) {
+    return invalid('session/open kind must be native, bridge, or unknown');
+  }
+
+  let normalizedStableId;
+  if (stableId !== undefined) {
+    if (typeof stableId !== 'string' || stableId.trim().length === 0) {
+      return invalid('session/open stableId must be a non-empty string');
+    }
+    normalizedStableId = stableId.trim();
+  }
+  if (presencePolicy === 'intermittent' && normalizedStableId === undefined) {
+    return invalid('session/open intermittent presencePolicy requires a stableId');
+  }
+
+  if (autoReconnect !== undefined && typeof autoReconnect !== 'boolean') {
+    return invalid('session/open autoReconnect must be a boolean');
+  }
+
+  for (const [name, value] of [['absenceTimeoutMs', absenceTimeoutMs], ['waitForDeviceMs', waitForDeviceMs]]) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+      return invalid(`session/open ${name} must be a non-negative integer`);
+    }
+  }
+
+  if (reconnectDelaysMs !== undefined) {
+    if (!Array.isArray(reconnectDelaysMs) || reconnectDelaysMs.length === 0) {
+      return invalid('session/open reconnectDelaysMs must be a non-empty array');
+    }
+    if (reconnectDelaysMs.some((delay) => typeof delay !== 'number' || !Number.isFinite(delay) || delay < 0)) {
+      return invalid('session/open reconnectDelaysMs must contain non-negative numbers');
+    }
+  }
+
+  for (const [name, value] of [['maxLines', maxLines], ['maxBytes', maxBytes]]) {
+    if (value !== undefined && (!Number.isInteger(value) || value <= 0)) {
+      return invalid(`session/open ${name} must be a positive integer`);
+    }
+  }
+
+  if (dataBits !== undefined && !DATA_BITS_VALUES.includes(dataBits)) {
+    return invalid('session/open dataBits must be 5, 6, 7, or 8');
+  }
+  if (parity !== undefined && !PARITY_VALUES.includes(parity)) {
+    return invalid('session/open parity must be none, even, or odd');
+  }
+  if (stopBits !== undefined && !STOP_BITS_VALUES.includes(stopBits)) {
+    return invalid('session/open stopBits must be 1 or 2');
+  }
+  if (flow !== undefined && !FLOW_VALUES.includes(flow)) {
+    return invalid('session/open flow must be none or rtscts');
+  }
+  if (rts !== undefined && typeof rts !== 'boolean') {
+    return invalid('session/open rts must be a boolean');
+  }
+  if (dtr !== undefined && typeof dtr !== 'boolean') {
+    return invalid('session/open dtr must be a boolean');
+  }
+
+  return {
+    ok: true,
+    options: {
+      baudRate: normalizedBaudRate,
+      ...normalizedPath.length === 0 ? {} : { path: normalizedPath },
+      ...kind === undefined ? {} : { kind },
+      ...normalizedStableId === undefined ? {} : { stableId: normalizedStableId },
+      ...autoReconnect === undefined ? {} : { autoReconnect },
+      ...presencePolicy === undefined ? {} : { presencePolicy },
+      ...absenceTimeoutMs === undefined ? {} : { absenceTimeoutMs },
+      ...waitForDeviceMs === undefined ? {} : { waitForDeviceMs },
+      ...reconnectDelaysMs === undefined ? {} : { reconnectDelaysMs: [...reconnectDelaysMs] },
+      ...maxLines === undefined ? {} : { maxLines },
+      ...maxBytes === undefined ? {} : { maxBytes },
+      ...dataBits === undefined ? {} : { dataBits },
+      ...parity === undefined ? {} : { parity },
+      ...stopBits === undefined ? {} : { stopBits },
+      ...flow === undefined ? {} : { flow },
+      ...rts === undefined ? {} : { rts },
+      ...dtr === undefined ? {} : { dtr },
+    },
+  };
+}
+
+/**
  * Build serialport open options from the framing values shared by the Host
  * session, the worker, and the direct transport. Omitted values are left out
  * so serialport can apply its own defaults.
@@ -15,7 +174,7 @@
  */
 export function createSerialOpenOptions({
   path,
-  baudRate = 115200,
+  baudRate = DEFAULT_BAUD_RATE,
   dataBits,
   parity,
   stopBits,

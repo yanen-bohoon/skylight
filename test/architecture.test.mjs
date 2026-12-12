@@ -380,6 +380,51 @@ test('architecture: only ssh-storage.js turns a dataDir into stored state', () =
   );
 });
 
+/**
+ * 打开串口的入参只有一个词汇表（`host/serial-open-options.js`）：校验、默认值、
+ * 归一与 framing 枚举都在那里。入口一旦自己再写一份 `115200` 或枚举数组，规则
+ * 就会重新漂移；下面同时正向要求三个适配器真的调用词汇表。
+ */
+test('architecture: serial open request rules live only in serial-open-options.js', () => {
+  const VOCABULARY = 'host/serial-open-options.js';
+  const ENTRY_FILES = ['host/rpc.js', 'host/session-tool.js', 'host/serial-cli-bridge.js'];
+  for (const file of ENTRY_FILES) {
+    const source = readFileSync(path.join(ROOT, file), 'utf8');
+    assert.ok(
+      source.includes("from './serial-open-options.js'"),
+      `${file} must import the one open vocabulary`,
+    );
+    assert.ok(
+      source.includes('parseSerialOpenOptions('),
+      `${file} must validate open requests through parseSerialOpenOptions`,
+    );
+  }
+
+  const banned = [
+    [/\b115200\b/, 'a second baud default'],
+    [/\[\s*5\s*,\s*6\s*,\s*7\s*,\s*8\s*\]/, 'a second dataBits enum'],
+    [/\[\s*'none'\s*,\s*'even'\s*,\s*'odd'\s*\]/, 'a second parity enum'],
+    [/\[\s*'none'\s*,\s*'rtscts'\s*\]/, 'a second flow enum'],
+    [/\[\s*'native'\s*,\s*'bridge'\s*,\s*'unknown'\s*\]/, 'a second kind enum'],
+    [/\[\s*'strict'\s*,\s*'intermittent'\s*\]/, 'a second presencePolicy enum'],
+  ];
+  const offenders = [];
+  for (const file of [...hostFiles(), path.join(ROOT, 'index.js')]) {
+    const relative = relOf(file);
+    if (relative === VOCABULARY) continue;
+    const source = stripJsComments(readFileSync(file, 'utf8'));
+    for (const [pattern, reason] of banned) {
+      const match = source.match(pattern);
+      if (match !== null) offenders.push(`${relative}: ${reason} (${match[0]})`);
+    }
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    'import the default/enums from host/serial-open-options.js instead of restating the open request',
+  );
+});
+
 test('architecture: the documented L0 list matches the real core', () => {
   const doc = readFileSync(path.join(ROOT, 'docs/ARCHITECTURE.md'), 'utf8');
   const missing = L0_MODULES

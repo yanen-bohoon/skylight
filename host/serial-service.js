@@ -5,6 +5,7 @@ import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
+import { DATA_BITS_VALUES } from './serial-open-options.js';
 
 /**
  * Owns every open serial or SSH session for the Host plugin. Sessions are kept
@@ -290,7 +291,7 @@ export class SerialLogService {
         baudRate: info.baudRate,
         kind,
         state,
-        dataBits: [5, 6, 7, 8].includes(info.dataBits) ? info.dataBits : 8,
+        dataBits: DATA_BITS_VALUES.includes(info.dataBits) ? info.dataBits : 8,
         parity: info.parity === 'even' || info.parity === 'odd' ? info.parity : 'none',
         stopBits: info.stopBits === 2 ? 2 : 1,
         flow: info.flow === 'rtscts' ? 'rtscts' : 'none',

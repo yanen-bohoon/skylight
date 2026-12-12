@@ -6,6 +6,19 @@ import {
   DROPPED_LEDGER_ARCHIVED,
   DROPPED_LEDGER_LOST,
 } from './dropped-ledger.js';
+import {
+  DATA_BITS_VALUES,
+  DEFAULT_BAUD_RATE,
+  DEFAULT_DATA_BITS,
+  DEFAULT_FLOW,
+  DEFAULT_PARITY,
+  DEFAULT_RECONNECT_DELAYS_MS,
+  DEFAULT_STOP_BITS,
+  FLOW_VALUES,
+  PARITY_VALUES,
+  PRESENCE_POLICIES,
+  STOP_BITS_VALUES,
+} from './serial-open-options.js';
 
 const OPEN_FAILED = 'port/open-failed';
 const CLOSE_FAILED = 'session/close-failed';
@@ -14,8 +27,6 @@ const WRITE_FAILED = 'session/write-failed';
 const DEVICE_OFFLINE = 'device/offline';
 const DEVICE_TIMEOUT = 'device/timeout';
 const DEVICE_AMBIGUOUS = 'device/ambiguous';
-const DEFAULT_RECONNECT_DELAYS = [250, 500, 1000, 2000, 5000, 10000];
-const PRESENCE_POLICIES = ['strict', 'intermittent'];
 const OPEN_STATES = ['connecting', 'connected', 'reconnecting', 'flashing', 'resuming', 'waiting-device', 'ambiguous'];
 const TRANSIENT_OPEN_CODES = ['port/not-found', 'port/open-failed', 'device/offline'];
 const DEVICE_REAPPEAR_EVENT_KIND = 'presence';
@@ -31,10 +42,6 @@ const MAX_PENDING_DATA_LINES = 2000;
 const MAX_PENDING_DATA_BYTES = 256 * 1024;
 const DEFAULT_PANEL_SNAPSHOT_MAX_LINES = 2000;
 const DEFAULT_PANEL_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
-const DEFAULT_DATA_BITS = 8;
-const DEFAULT_PARITY = 'none';
-const DEFAULT_STOP_BITS = 1;
-const DEFAULT_FLOW = 'none';
 
 // 暂停中被丢掉驱动尾巴的三条路径。三条都记账，cause 各自可分辨。
 const PAUSED_DISCARD_LABELS = Object.freeze({
@@ -42,10 +49,6 @@ const PAUSED_DISCARD_LABELS = Object.freeze({
   'suspend-while-paused': '烧录挂起',
   'lost-while-paused': '端口丢失',
 });
-
-const DATA_BITS_VALUES = [5, 6, 7, 8];
-const PARITY_VALUES = ['none', 'even', 'odd'];
-const FLOW_VALUES = ['none', 'rtscts'];
 
 function normalizeDataBits(value) {
   return DATA_BITS_VALUES.includes(value) ? value : DEFAULT_DATA_BITS;
@@ -56,7 +59,7 @@ function normalizeParity(value) {
 }
 
 function normalizeStopBits(value) {
-  return value === 2 ? 2 : DEFAULT_STOP_BITS;
+  return STOP_BITS_VALUES.includes(value) ? value : DEFAULT_STOP_BITS;
 }
 
 function normalizeFlow(value) {
@@ -142,9 +145,9 @@ function splitWriteLines(buffer) {
 }
 
 function normalizeReconnectDelays(value) {
-  if (!Array.isArray(value)) return [...DEFAULT_RECONNECT_DELAYS];
+  if (!Array.isArray(value)) return [...DEFAULT_RECONNECT_DELAYS_MS];
   const delays = value.filter((delay) => typeof delay === 'number' && Number.isFinite(delay) && delay >= 0);
-  return delays.length > 0 ? delays : [...DEFAULT_RECONNECT_DELAYS];
+  return delays.length > 0 ? delays : [...DEFAULT_RECONNECT_DELAYS_MS];
 }
 
 /**
@@ -226,7 +229,7 @@ export class SerialSession {
   #autoReconnect = false;
   #stableId = null;
   #resolvePort = null;
-  #reconnectDelaysMs = [...DEFAULT_RECONNECT_DELAYS];
+  #reconnectDelaysMs = [...DEFAULT_RECONNECT_DELAYS_MS];
   #writeTimeoutMs = 5000;
   #reconnectTimer = null;
   #reconnectGeneration = 0;
@@ -255,7 +258,7 @@ export class SerialSession {
   constructor({
     id,
     path,
-    baudRate = 115200,
+    baudRate = DEFAULT_BAUD_RATE,
     kind = 'unknown',
     chip = null,
     vendorId = null,
@@ -271,7 +274,7 @@ export class SerialSession {
     autoReconnect = false,
     stableId,
     resolvePort,
-    reconnectDelaysMs = DEFAULT_RECONNECT_DELAYS,
+    reconnectDelaysMs = DEFAULT_RECONNECT_DELAYS_MS,
     writeTimeoutMs = 5000,
     presencePolicy,
     absenceTimeoutMs = 0,

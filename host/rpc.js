@@ -3,6 +3,7 @@ import { GLOBAL_SCOPE, entryVisible, resolveScope } from './project-scope.js';
 import { errorDetails, errorMessage, failure, operationErrorMessage, serviceErrorCode, sessionInfo } from './operation-result.js';
 import { DEFAULT_LOG_READ_MAX_BYTES, MAX_LOG_READ_BYTES, isSafeLogSegment, logSessionBaseName } from './log-archive.js';
 import { decodeWriteData } from './write-data.js';
+import { parseSerialOpenOptions } from './serial-open-options.js';
 
 const LIST_FAILED = 'port/list-failed';
 const OPEN_FAILED = 'session/open-failed';
@@ -18,10 +19,6 @@ const TERMINAL_VALIDATION_FAILED = 'ssh/validation-failed';
 const TERMINAL_INPUT_FAILED = 'ssh/terminal-input-failed';
 const TERMINAL_RESIZE_FAILED = 'ssh/terminal-resize-failed';
 const TERMINAL_OPEN_FAILED = 'ssh/terminal-open-failed';
-const DATA_BITS_VALUES = [5, 6, 7, 8];
-const PARITY_VALUES = ['none', 'even', 'odd'];
-const FLOW_VALUES = ['none', 'rtscts'];
-const PRESENCE_POLICIES = ['strict', 'intermittent'];
 /** Profile endpoints speak only `ssh/`; anything else becomes a profile failure. */
 const SSH_PROFILE_ERROR_PREFIXES = Object.freeze(['ssh/']);
 
@@ -182,121 +179,6 @@ function sessionMetaOf(payload) {
     meta.projectKey = payload.projectKey.trim();
   }
   return meta;
-}
-
-function validateOpenPayload(payload) {
-  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
-    return { ok: false, message: 'session/open payload must be an object' };
-  }
-
-  const path = typeof payload.path === 'string' ? payload.path.trim() : '';
-  if (payload.presencePolicy !== undefined && !PRESENCE_POLICIES.includes(payload.presencePolicy)) {
-    return { ok: false, message: 'session/open presencePolicy must be strict or intermittent' };
-  }
-  const presencePolicy = payload.presencePolicy;
-  if (path.length === 0 && presencePolicy !== 'intermittent') {
-    return { ok: false, message: 'session/open requires a non-empty path' };
-  }
-
-  if (!Number.isInteger(payload.baudRate) || payload.baudRate <= 0) {
-    return { ok: false, message: 'session/open requires a positive integer baudRate' };
-  }
-
-  if (
-    payload.kind !== undefined
-    && payload.kind !== 'native'
-    && payload.kind !== 'bridge'
-    && payload.kind !== 'unknown'
-  ) {
-    return { ok: false, message: 'session/open kind must be native, bridge, or unknown' };
-  }
-
-  const stableId = payload.stableId === undefined ? '' : (typeof payload.stableId === 'string' ? payload.stableId.trim() : '');
-  if (payload.stableId !== undefined && (typeof payload.stableId !== 'string' || stableId.length === 0)) {
-    return { ok: false, message: 'session/open stableId must be a non-empty string' };
-  }
-  if (presencePolicy === 'intermittent' && stableId.length === 0) {
-    return { ok: false, message: 'session/open intermittent presencePolicy requires a stableId' };
-  }
-
-  if (payload.autoReconnect !== undefined && typeof payload.autoReconnect !== 'boolean') {
-    return { ok: false, message: 'session/open autoReconnect must be a boolean' };
-  }
-
-  if (payload.absenceTimeoutMs !== undefined && (!Number.isInteger(payload.absenceTimeoutMs) || payload.absenceTimeoutMs < 0)) {
-    return { ok: false, message: 'session/open absenceTimeoutMs must be a non-negative integer' };
-  }
-
-  if (payload.waitForDeviceMs !== undefined && (!Number.isInteger(payload.waitForDeviceMs) || payload.waitForDeviceMs < 0)) {
-    return { ok: false, message: 'session/open waitForDeviceMs must be a non-negative integer' };
-  }
-
-  if (payload.reconnectDelaysMs !== undefined) {
-    if (!Array.isArray(payload.reconnectDelaysMs) || payload.reconnectDelaysMs.length === 0) {
-      return { ok: false, message: 'session/open reconnectDelaysMs must be a non-empty array' };
-    }
-    for (const delay of payload.reconnectDelaysMs) {
-      if (typeof delay !== 'number' || !Number.isFinite(delay) || delay < 0) {
-        return { ok: false, message: 'session/open reconnectDelaysMs must contain non-negative numbers' };
-      }
-    }
-  }
-
-  if (payload.maxLines !== undefined && (!Number.isInteger(payload.maxLines) || payload.maxLines <= 0)) {
-    return { ok: false, message: 'session/open maxLines must be a positive integer' };
-  }
-
-  if (payload.maxBytes !== undefined && (!Number.isInteger(payload.maxBytes) || payload.maxBytes <= 0)) {
-    return { ok: false, message: 'session/open maxBytes must be a positive integer' };
-  }
-
-  if (payload.dataBits !== undefined && !DATA_BITS_VALUES.includes(payload.dataBits)) {
-    return { ok: false, message: 'session/open dataBits must be 5, 6, 7, or 8' };
-  }
-
-  if (payload.parity !== undefined && !PARITY_VALUES.includes(payload.parity)) {
-    return { ok: false, message: 'session/open parity must be none, even, or odd' };
-  }
-
-  if (payload.stopBits !== undefined && payload.stopBits !== 1 && payload.stopBits !== 2) {
-    return { ok: false, message: 'session/open stopBits must be 1 or 2' };
-  }
-
-  if (payload.flow !== undefined && !FLOW_VALUES.includes(payload.flow)) {
-    return { ok: false, message: 'session/open flow must be none or rtscts' };
-  }
-
-  if (payload.rts !== undefined && typeof payload.rts !== 'boolean') {
-    return { ok: false, message: 'session/open rts must be a boolean' };
-  }
-
-  if (payload.dtr !== undefined && typeof payload.dtr !== 'boolean') {
-    return { ok: false, message: 'session/open dtr must be a boolean' };
-  }
-
-  return {
-    ok: true,
-    value: {
-      ...sessionMetaOf(payload),
-      ...path.length === 0 ? {} : { path },
-      baudRate: payload.baudRate,
-      ...payload.kind === undefined ? {} : { kind: payload.kind },
-      ...payload.stableId === undefined ? {} : { stableId },
-      ...payload.autoReconnect === undefined ? {} : { autoReconnect: payload.autoReconnect },
-      ...payload.maxLines === undefined ? {} : { maxLines: payload.maxLines },
-      ...payload.maxBytes === undefined ? {} : { maxBytes: payload.maxBytes },
-      ...payload.dataBits === undefined ? {} : { dataBits: payload.dataBits },
-      ...payload.parity === undefined ? {} : { parity: payload.parity },
-      ...payload.stopBits === undefined ? {} : { stopBits: payload.stopBits },
-      ...payload.flow === undefined ? {} : { flow: payload.flow },
-      ...payload.rts === undefined ? {} : { rts: payload.rts },
-      ...payload.dtr === undefined ? {} : { dtr: payload.dtr },
-      ...presencePolicy === undefined ? {} : { presencePolicy },
-      ...payload.absenceTimeoutMs === undefined ? {} : { absenceTimeoutMs: payload.absenceTimeoutMs },
-      ...payload.waitForDeviceMs === undefined ? {} : { waitForDeviceMs: payload.waitForDeviceMs },
-      ...payload.reconnectDelaysMs === undefined ? {} : { reconnectDelaysMs: [...payload.reconnectDelaysMs] },
-    },
-  };
 }
 
 /**
@@ -825,13 +707,13 @@ export function createSerialLogRpcHandler({
           logger?.warn?.(`[serial-log] session/open failed: code=${code} cause=${details?.cause ?? 'unknown'}`);
           return failure(code, errorMessage(error), { details });
         };
-        const validation = validateOpenPayload(payload);
+        const validation = parseSerialOpenOptions(payload);
         if (!validation.ok) return failure(VALIDATION_FAILED, validation.message);
         if (service === undefined || typeof service.open !== 'function') {
           return failure(OPEN_FAILED, 'No serial session service is available');
         }
         try {
-          const session = await service.open(validation.value);
+          const session = await service.open({ ...validation.options, ...sessionMetaOf(payload) });
           return { ok: true, value: { session: sessionInfo(session) } };
         } catch (error) {
           return openFailure(error);

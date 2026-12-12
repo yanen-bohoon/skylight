@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { failure, sessionState, executionScope } from './operation-result.js';
+import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
 
-const DEFAULT_BAUD_RATE = 115200;
 const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_OUTPUT_BYTES = 8 * 1024;
 const ACTION_VALUES = ['probe', 'plan', 'flash', 'erase'];
@@ -39,7 +39,7 @@ const PARAMETERS = {
     baudRate: {
       type: 'integer',
       default: DEFAULT_BAUD_RATE,
-      description: 'Serial baud rate used by esptool. Defaults to 115200.',
+      description: `Serial baud rate used by esptool. Defaults to ${DEFAULT_BAUD_RATE}.`,
     },
     verify: {
       type: 'boolean',

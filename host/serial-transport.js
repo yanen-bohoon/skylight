@@ -1,5 +1,5 @@
 import { SerialPort as NativeSerialPort } from 'serialport';
-import { createSerialOpenOptions } from './serial-open-options.js';
+import { DEFAULT_BAUD_RATE, createSerialOpenOptions } from './serial-open-options.js';
 import { purgeNativeSerialInput } from './serial-native-close.js';
 
 // Caps the pre-close receive purge: a wedged driver must not turn the purge
@@ -158,7 +158,7 @@ export class SerialPortTransport extends SerialTransport {
 
   constructor({
     path,
-    baudRate = 115200,
+    baudRate = DEFAULT_BAUD_RATE,
     dataBits,
     parity,
     stopBits,

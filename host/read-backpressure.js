@@ -16,6 +16,8 @@
  * - 轮询 100 ms：`bufferedAmount` 只在 socket 排空时下降，不发帧就没人来查，
  *   所以暂停期间必须自己定时看。
  */
+import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
+
 const FRAME_BYTES = 256 * 1024;
 
 export const READ_BACKPRESSURE_HIGH_WATERMARK_BYTES = 4 * FRAME_BYTES;
@@ -52,7 +54,7 @@ export const READ_SAFE_WINDOW_RELEASE_MS = 100;
 
 /** 8N1：每字节 10 bit。 */
 export function readBytesPerSecond(baudRate) {
-  const rate = Number.isFinite(baudRate) && baudRate > 0 ? baudRate : 115200;
+  const rate = Number.isFinite(baudRate) && baudRate > 0 ? baudRate : DEFAULT_BAUD_RATE;
   return rate / 10;
 }
 

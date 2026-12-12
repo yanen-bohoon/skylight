@@ -9,11 +9,18 @@ import {
   sessionState,
 } from './operation-result.js';
 import { decodeWriteData, WRITE_ENCODINGS } from './write-data.js';
+import {
+  DATA_BITS_VALUES,
+  DEFAULT_BAUD_RATE,
+  FLOW_VALUES,
+  PARITY_VALUES,
+  PRESENCE_POLICIES,
+  SERIAL_KINDS,
+  STOP_BITS_VALUES,
+  parseSerialOpenOptions,
+} from './serial-open-options.js';
 
-const DEFAULT_BAUD_RATE = 115200;
 const ACTIONS = ['open', 'close', 'status', 'list', 'wait-online', 'write'];
-const KINDS = ['native', 'bridge', 'unknown'];
-const PRESENCE_POLICIES = ['strict', 'intermittent'];
 const DEFAULT_WAIT_ONLINE_MS = 60000;
 const MIN_WAIT_ONLINE_MS = 1000;
 const MAX_WAIT_ONLINE_MS = 2 * 60 * 60 * 1000;
@@ -37,11 +44,11 @@ const PARAMETERS = {
     baudRate: {
       type: 'integer',
       default: DEFAULT_BAUD_RATE,
-      description: 'Baud rate used when opening the port. Defaults to 115200.',
+      description: `Baud rate used when opening the port. Defaults to ${DEFAULT_BAUD_RATE}.`,
     },
     kind: {
       type: 'string',
-      enum: KINDS,
+      enum: SERIAL_KINDS,
       description: 'Optional port kind: native, bridge, or unknown.',
     },
     stableId: {
@@ -64,13 +71,51 @@ const PARAMETERS = {
     },
     reconnectDelaysMs: {
       type: 'array',
-      items: { type: 'integer', minimum: 0 },
+      items: { type: 'number', minimum: 0 },
       description: 'Backoff delays for intermittent device discovery. Defaults to [250,500,1000,2000,5000,10000].',
     },
     waitForDeviceMs: {
       type: 'integer',
       minimum: 0,
       description: 'How long open waits for the device to appear. 0 returns a pending waiting-device session for intermittent devices.',
+    },
+    maxLines: {
+      type: 'integer',
+      minimum: 1,
+      description: 'Maximum log lines kept by the session buffer.',
+    },
+    maxBytes: {
+      type: 'integer',
+      minimum: 1,
+      description: 'Maximum log bytes kept by the session buffer.',
+    },
+    dataBits: {
+      type: 'integer',
+      enum: DATA_BITS_VALUES,
+      description: 'Serial data bits: 5, 6, 7, or 8. Defaults to 8.',
+    },
+    parity: {
+      type: 'string',
+      enum: PARITY_VALUES,
+      description: 'Serial parity: none, even, or odd. Defaults to none.',
+    },
+    stopBits: {
+      type: 'integer',
+      enum: STOP_BITS_VALUES,
+      description: 'Serial stop bits: 1 or 2. Defaults to 1.',
+    },
+    flow: {
+      type: 'string',
+      enum: FLOW_VALUES,
+      description: 'Flow control: none or rtscts. Defaults to none.',
+    },
+    rts: {
+      type: 'boolean',
+      description: 'Initial RTS (request-to-send) line state.',
+    },
+    dtr: {
+      type: 'boolean',
+      description: 'Initial DTR (data-terminal-ready) line state.',
     },
     sessionId: {
       type: 'string',
@@ -101,14 +146,6 @@ const OUTPUT_SCHEMA = {
   properties: {},
 };
 
-function normalizeReconnectDelays(value) {
-  if (!Array.isArray(value) || value.length === 0) return null;
-  for (const delay of value) {
-    if (!Number.isInteger(delay) || delay < 0) return null;
-  }
-  return [...value];
-}
-
 function parseArgs(args = {}) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
     return { ok: false, result: failure('session/validation-failed', 'arguments must be an object') };
@@ -116,52 +153,41 @@ function parseArgs(args = {}) {
   if (!ACTIONS.includes(args.action)) {
     return { ok: false, result: failure('session/validation-failed', `action must be one of ${ACTIONS.join(', ')}`) };
   }
-  if (args.portPath !== undefined && typeof args.portPath !== 'string') {
-    return { ok: false, result: failure('session/validation-failed', 'portPath must be a string') };
-  }
   if (args.sessionId !== undefined && typeof args.sessionId !== 'string') {
     return { ok: false, result: failure('session/validation-failed', 'sessionId must be a string') };
   }
-  const portPath = typeof args.portPath === 'string' ? args.portPath.trim() : '';
-  if (args.presencePolicy !== undefined && !PRESENCE_POLICIES.includes(args.presencePolicy)) {
-    return { ok: false, result: failure('session/validation-failed', `presencePolicy must be one of ${PRESENCE_POLICIES.join(', ')}`) };
-  }
-  const baudRate = args.baudRate === undefined ? DEFAULT_BAUD_RATE : args.baudRate;
-  if (!Number.isInteger(baudRate) || baudRate <= 0) {
-    return { ok: false, result: failure('session/validation-failed', 'baudRate must be a positive integer') };
-  }
-  if (args.kind !== undefined && !KINDS.includes(args.kind)) {
-    return { ok: false, result: failure('session/validation-failed', `kind must be one of ${KINDS.join(', ')}`) };
-  }
-  if (args.stableId !== undefined && typeof args.stableId !== 'string') {
-    return { ok: false, result: failure('session/validation-failed', 'stableId must be a string') };
-  }
-  if (args.autoReconnect !== undefined && typeof args.autoReconnect !== 'boolean') {
-    return { ok: false, result: failure('session/validation-failed', 'autoReconnect must be a boolean') };
-  }
-  if (args.absenceTimeoutMs !== undefined && (!Number.isInteger(args.absenceTimeoutMs) || args.absenceTimeoutMs < 0)) {
-    return { ok: false, result: failure('session/validation-failed', 'absenceTimeoutMs must be a non-negative integer') };
-  }
-  if (args.waitForDeviceMs !== undefined && (!Number.isInteger(args.waitForDeviceMs) || args.waitForDeviceMs < 0)) {
-    return { ok: false, result: failure('session/validation-failed', 'waitForDeviceMs must be a non-negative integer') };
-  }
-  let reconnectDelaysMs;
-  if (args.reconnectDelaysMs !== undefined) {
-    reconnectDelaysMs = normalizeReconnectDelays(args.reconnectDelaysMs);
-    if (reconnectDelaysMs === null) {
-      return { ok: false, result: failure('session/validation-failed', 'reconnectDelaysMs must be a non-empty array of non-negative integers') };
-    }
-  }
 
-  const stableId = typeof args.stableId === 'string' && args.stableId.trim() !== '' ? args.stableId.trim() : undefined;
-
-  if (args.action === 'open') {
-    if (args.presencePolicy === 'intermittent' && stableId === undefined) {
-      return { ok: false, result: failure('session/validation-failed', 'intermittent presencePolicy requires a stableId') };
-    }
-    if (args.presencePolicy !== 'intermittent' && portPath.length === 0) {
-      return { ok: false, result: failure('session/validation-failed', 'open requires a non-empty portPath') };
-    }
+  // open 的全部入参只由词汇表裁决；wait-online 只有在可能按设备身份查/建会话时
+  // 才走同一套规则，纯 sessionId 查询不该因为没给 path 被拒。
+  const openRequest = {
+    path: args.portPath,
+    baudRate: args.baudRate,
+    kind: args.kind,
+    stableId: args.stableId,
+    autoReconnect: args.autoReconnect,
+    presencePolicy: args.presencePolicy,
+    absenceTimeoutMs: args.absenceTimeoutMs,
+    waitForDeviceMs: args.waitForDeviceMs,
+    reconnectDelaysMs: args.reconnectDelaysMs,
+    maxLines: args.maxLines,
+    maxBytes: args.maxBytes,
+    dataBits: args.dataBits,
+    parity: args.parity,
+    stopBits: args.stopBits,
+    flow: args.flow,
+    rts: args.rts,
+    dtr: args.dtr,
+  };
+  const validatesOpen = args.action === 'open'
+    || (args.action === 'wait-online' && (args.presencePolicy !== undefined || args.stableId !== undefined));
+  let open;
+  if (validatesOpen) {
+    const request = args.action === 'wait-online' && args.presencePolicy === undefined
+      ? { ...openRequest, presencePolicy: 'intermittent' }
+      : openRequest;
+    const validation = parseSerialOpenOptions(request);
+    if (!validation.ok) return { ok: false, result: failure('session/validation-failed', validation.message) };
+    open = validation.options;
   }
 
   let timeoutMs = DEFAULT_WAIT_ONLINE_MS;
@@ -187,15 +213,7 @@ function parseArgs(args = {}) {
     ok: true,
     value: {
       action: args.action,
-      portPath,
-      baudRate,
-      kind: args.kind,
-      stableId,
-      autoReconnect: args.autoReconnect,
-      presencePolicy: args.presencePolicy,
-      absenceTimeoutMs: args.absenceTimeoutMs,
-      reconnectDelaysMs,
-      waitForDeviceMs: args.waitForDeviceMs,
+      open,
       sessionId: typeof args.sessionId === 'string' && args.sessionId.trim() !== '' ? args.sessionId.trim() : undefined,
       timeoutMs,
       data,
@@ -203,41 +221,27 @@ function parseArgs(args = {}) {
   };
 }
 
-function openOptionsOf(values) {
-  return {
-    ...values.portPath.length === 0 ? {} : { path: values.portPath },
-    baudRate: values.baudRate,
-    ...values.kind === undefined ? {} : { kind: values.kind },
-    ...values.stableId === undefined ? {} : { stableId: values.stableId },
-    ...values.autoReconnect === undefined ? {} : { autoReconnect: values.autoReconnect },
-    ...values.presencePolicy === undefined ? {} : { presencePolicy: values.presencePolicy },
-    ...values.absenceTimeoutMs === undefined ? {} : { absenceTimeoutMs: values.absenceTimeoutMs },
-    ...values.reconnectDelaysMs === undefined ? {} : { reconnectDelaysMs: values.reconnectDelaysMs },
-    ...values.waitForDeviceMs === undefined ? {} : { waitForDeviceMs: values.waitForDeviceMs },
-  };
-}
-
 async function waitOnline({ service, values, exec, scope }) {
-  let session = service.findSerialSession({ ...values, scope });
+  let session = service.findSerialSession({ sessionId: values.sessionId, ...values.open, scope });
   let created = false;
 
-  if (session === null && values.stableId !== undefined && values.presencePolicy !== 'strict' && typeof service.open === 'function') {
+  if (session === null && values.open?.stableId !== undefined && values.open.presencePolicy !== 'strict' && typeof service.open === 'function') {
     const active = typeof service.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
     if (active === null || active === undefined) {
+      // 建会话也只有一套规则：wait-online 固定 intermittent、不等待设备。
+      const validation = parseSerialOpenOptions({
+        ...values.open,
+        presencePolicy: 'intermittent',
+        waitForDeviceMs: 0,
+      });
+      if (!validation.ok) return failure('session/validation-failed', validation.message);
       try {
         session = await service.open({
-          ...values.portPath.length === 0 ? {} : { path: values.portPath },
-          baudRate: values.baudRate,
-          ...values.kind === undefined ? {} : { kind: values.kind },
-          stableId: values.stableId,
-          presencePolicy: 'intermittent',
-          waitForDeviceMs: 0,
+          ...validation.options,
           // 落点要跟着调用方项目走：否则自己开的会话落在默认项目，随后
           // status/write 被隔离挡住，再调一次 wait-online 还会重复开门。
           projectKey: scope.projectKey,
           ...scope.dshSessionId === null ? {} : { dshSessionId: scope.dshSessionId },
-          ...values.absenceTimeoutMs === undefined ? {} : { absenceTimeoutMs: values.absenceTimeoutMs },
-          ...values.reconnectDelaysMs === undefined ? {} : { reconnectDelaysMs: values.reconnectDelaysMs },
         });
         created = true;
       } catch (error) {
@@ -333,7 +337,7 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
         }
         try {
           const session = await service.open({
-            ...openOptionsOf(values),
+            ...values.open,
             ...executionSessionMeta(exec),
           });
           return { ok: true, action: 'open', session: sessionInfo(session) };
