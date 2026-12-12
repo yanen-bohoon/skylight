@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { errorDetails, failure, operationErrorMessage, sessionInfo } from './operation-result.js';
 import { resolveScope } from './project-scope.js';
 import { writeFileAtomically } from './ssh-storage.js';
+import { decodeWriteData } from './write-data.js';
 
 /**
  * 接头文件的固定目录：与临时目录策略无关。
@@ -465,7 +466,10 @@ export function createSerialCliBridge({
       }
       if (action === 'write') {
         if (typeof service.write !== 'function') return failure('session/unavailable', 'serial service cannot write');
-        const result = await service.write(payload.sessionId, payload.data, {
+        // CLI 以前把 data 原样透传：没有上限、hex 也不校验。现在和 RPC/工具走同一份解码。
+        const decoded = decodeWriteData({ data: payload.data, encoding: payload.encoding });
+        if (!decoded.ok) return failure('cli/validation-failed', decoded.message);
+        const result = await service.write(payload.sessionId, decoded.bytes, {
           scope,
           source: payload.source === 'human' ? 'human' : 'agent',
         });
@@ -479,14 +483,16 @@ export function createSerialCliBridge({
         }
         const session = service.getSshTerminalSession(sessionId, { scope });
         if (session === null) return failure('session/not-found', `no SSH terminal session ${sessionId}`);
-        const data = typeof payload.data === 'string' ? payload.data : '';
-        const result = await session.write(data, {
+        const decoded = decodeWriteData({ data: payload.data, encoding: payload.encoding });
+        if (!decoded.ok) return failure('cli/validation-failed', decoded.message);
+        const result = await session.write(decoded.bytes, {
           source: 'agent',
           actor: 'agent',
           kind: 'input',
-          transcriptText: data,
+          // 转录里的那一行仍是调用方自己写的那句 data，和改前逐字相同。
+          transcriptText: typeof payload.data === 'string' ? payload.data : undefined,
         });
-        return { ok: true, action, sessionId, bytesWritten: result?.bytesWritten ?? data.length };
+        return { ok: true, action, sessionId, bytesWritten: result?.bytesWritten ?? decoded.bytes.length };
       }
       if (action === 'flash') {
         if (flashTool === null || typeof flashTool.execute !== 'function') {

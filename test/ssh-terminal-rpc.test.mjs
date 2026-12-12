@@ -7,7 +7,7 @@ import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { waitFor } from './ssh-harness.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
-test('ssh/terminal/input: decodes utf8 and base64 exactly and rejects malformed payloads', async () => {
+test('ssh/terminal/input: decodes utf8, base64 and hex exactly and rejects malformed payloads', async () => {
   const writes = [];
   const handler = createSerialLogRpcHandler({
     service: {
@@ -33,12 +33,17 @@ test('ssh/terminal/input: decodes utf8 and base64 exactly and rejects malformed 
   assert.deepEqual(base64, { ok: true, value: { bytesWritten: 2 } });
   assert.deepEqual([...writes[1].data], [0x03, 0x04]);
 
+  // 解码统一后 hex 也走同一个解码器（以前这个入口只有 utf8/base64）。
+  const hex = await handler('ssh/terminal/input', { sessionId: 'ssh-1', data: '03 04', encoding: 'hex' }, undefined, {});
+  assert.deepEqual(hex, { ok: true, value: { bytesWritten: 2 } });
+  assert.deepEqual([...writes[2].data], [0x03, 0x04]);
+
   const invalid = [
     null,
     {},
     { sessionId: '', data: 'x' },
     { sessionId: 's', data: '' },
-    { sessionId: 's', data: 'x', encoding: 'hex' },
+    { sessionId: 's', data: '0g', encoding: 'hex' },
     { sessionId: 's', data: '@@@@', encoding: 'base64' },
     { sessionId: 's', data: [256] },
     { sessionId: 's', data: 42 },

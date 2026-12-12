@@ -8,6 +8,7 @@ import {
   sessionInfo,
   sessionState,
 } from './operation-result.js';
+import { decodeWriteData, WRITE_ENCODINGS } from './write-data.js';
 
 const DEFAULT_BAUD_RATE = 115200;
 const ACTIONS = ['open', 'close', 'status', 'list', 'wait-online', 'write'];
@@ -77,13 +78,13 @@ const PARAMETERS = {
     },
     data: {
       type: 'string',
-      description: 'Data to send with action=write. Text by default, or hex bytes when encoding=hex.',
+      description: 'Data to send with action=write. Text by default, or bytes when encoding=hex/base64.',
     },
     encoding: {
       type: 'string',
-      enum: ['text', 'hex'],
-      default: 'text',
-      description: 'How to interpret data for action=write. Defaults to text (UTF-8).',
+      enum: WRITE_ENCODINGS,
+      default: 'utf8',
+      description: 'How to interpret data for action=write. text is the old name for utf8 (the default); hex tolerates whitespace.',
     },
     timeoutMs: {
       type: 'integer',
@@ -175,21 +176,11 @@ function parseArgs(args = {}) {
   }
 
   let data;
-  let encoding = 'text';
   if (args.action === 'write') {
-    if (typeof args.data !== 'string' || args.data.length === 0) {
-      return { ok: false, result: failure('session/validation-failed', 'write requires a non-empty data string') };
-    }
-    data = args.data;
-    if (args.encoding !== undefined) {
-      if (args.encoding !== 'text' && args.encoding !== 'hex') {
-        return { ok: false, result: failure('session/validation-failed', 'encoding must be text or hex') };
-      }
-      encoding = args.encoding;
-    }
-    if (encoding === 'hex' && !/^([0-9a-fA-F]{2})+$/.test(data.replace(/\s+/g, ''))) {
-      return { ok: false, result: failure('session/validation-failed', 'hex data must be an even number of hex digits') };
-    }
+    // 解码在这里做：先验 data 再看会话，和改前「hex 先校验、再找会话」的顺序一致。
+    const decoded = decodeWriteData({ data: args.data, encoding: args.encoding ?? 'utf8' });
+    if (!decoded.ok) return { ok: false, result: failure('session/validation-failed', decoded.message) };
+    data = decoded.bytes;
   }
 
   return {
@@ -208,7 +199,6 @@ function parseArgs(args = {}) {
       sessionId: typeof args.sessionId === 'string' && args.sessionId.trim() !== '' ? args.sessionId.trim() : undefined,
       timeoutMs,
       data,
-      encoding,
     },
   };
 }
@@ -362,12 +352,7 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
         if (typeof target.write !== 'function') {
           return failure('session/unavailable', 'Serial session cannot write');
         }
-        let buffer;
-        if (values.encoding === 'hex') {
-          buffer = Buffer.from(values.data.replace(/\s+/g, ''), 'hex');
-        } else {
-          buffer = Buffer.from(values.data, 'utf8');
-        }
+        const buffer = values.data;
         try {
           const result = await target.write(buffer, { source: 'agent' });
           return {

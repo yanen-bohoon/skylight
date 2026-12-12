@@ -477,13 +477,16 @@ test('session/write decodes utf8, hex, base64, and byte arrays before delegating
     { ok: true, value: { bytesWritten: 4 } },
   );
   await handler('session/write', { sessionId: 's1', data: '410a', encoding: 'hex' }, undefined, {});
+  // 空白容忍来自工具侧那份更宽的实现：解码统一后 RPC 也认。
+  await handler('session/write', { sessionId: 's1', data: '41 0A', encoding: 'hex' }, undefined, {});
   await handler('session/write', { sessionId: 's1', data: 'QVQ=', encoding: 'base64' }, undefined, {});
   await handler('session/write', { sessionId: 's1', data: [0x41, 0x42, 0x43] }, undefined, {});
   await handler('session/write', { sessionId: 's1', data: '欢迎' }, undefined, {});
 
-  assert.deepEqual(writes.map((entry) => entry.sessionId), ['s1', 's1', 's1', 's1', 's1']);
+  assert.deepEqual(writes.map((entry) => entry.sessionId), ['s1', 's1', 's1', 's1', 's1', 's1']);
   assert.deepEqual(writes.map((entry) => entry.data.toString('hex')), [
     Buffer.from('AT\r\n').toString('hex'),
+    '410a',
     '410a',
     Buffer.from('QVQ=', 'base64').toString('hex'),
     '414243',

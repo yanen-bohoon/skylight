@@ -2,6 +2,7 @@ import { normalizeSshOptions } from './ssh-options.js';
 import { GLOBAL_SCOPE, entryVisible, resolveScope } from './project-scope.js';
 import { errorDetails, errorMessage, failure, operationErrorMessage, serviceErrorCode, sessionInfo } from './operation-result.js';
 import { DEFAULT_LOG_READ_MAX_BYTES, MAX_LOG_READ_BYTES, isSafeLogSegment, logSessionBaseName } from './log-archive.js';
+import { decodeWriteData } from './write-data.js';
 
 const LIST_FAILED = 'port/list-failed';
 const OPEN_FAILED = 'session/open-failed';
@@ -17,8 +18,6 @@ const TERMINAL_VALIDATION_FAILED = 'ssh/validation-failed';
 const TERMINAL_INPUT_FAILED = 'ssh/terminal-input-failed';
 const TERMINAL_RESIZE_FAILED = 'ssh/terminal-resize-failed';
 const TERMINAL_OPEN_FAILED = 'ssh/terminal-open-failed';
-const MAX_WRITE_BYTES = 1024 * 1024;
-const WRITE_ENCODINGS = ['utf8', 'hex', 'base64'];
 const DATA_BITS_VALUES = [5, 6, 7, 8];
 const PARITY_VALUES = ['none', 'even', 'odd'];
 const FLOW_VALUES = ['none', 'rtscts'];
@@ -545,45 +544,9 @@ function validateTerminalInputPayload(payload) {
   }
 
   const encoding = payload.encoding === undefined ? 'utf8' : payload.encoding;
-  if (encoding !== 'utf8' && encoding !== 'base64') {
-    return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: 'ssh/terminal/input encoding must be utf8 or base64' };
-  }
-
-  const data = payload.data;
-  let buffer;
-  if (typeof data === 'string') {
-    if (data.length === 0) {
-      return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: 'ssh/terminal/input requires non-empty data' };
-    }
-    if (encoding === 'base64') {
-      if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-        return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: 'ssh/terminal/input base64 data is invalid' };
-      }
-      buffer = Buffer.from(data, 'base64');
-    } else {
-      buffer = Buffer.from(data, 'utf8');
-    }
-  } else if (Array.isArray(data)) {
-    if (data.length === 0) {
-      return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: 'ssh/terminal/input requires non-empty data' };
-    }
-    for (const byte of data) {
-      if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
-        return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: 'ssh/terminal/input byte values must be 0-255' };
-      }
-    }
-    buffer = Buffer.from(data);
-  } else {
-    return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: 'ssh/terminal/input data must be a string or byte array' };
-  }
-
-  if (buffer.length === 0) {
-    return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: 'ssh/terminal/input requires non-empty data' };
-  }
-  if (buffer.length > MAX_WRITE_BYTES) {
-    return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: `ssh/terminal/input data exceeds ${MAX_WRITE_BYTES} bytes` };
-  }
-  return { ok: true, value: { sessionId, data: buffer, encoding } };
+  const decoded = decodeWriteData({ data: payload.data, encoding });
+  if (!decoded.ok) return { ok: false, code: TERMINAL_VALIDATION_FAILED, message: decoded.message };
+  return { ok: true, value: { sessionId, data: decoded.bytes, encoding } };
 }
 
 function validateTerminalResizePayload(payload) {
@@ -645,52 +608,9 @@ function validateWritePayload(payload) {
     return { ok: false, message: 'session/write requires a non-empty sessionId' };
   }
 
-  const encoding = payload.encoding ?? 'utf8';
-  if (!WRITE_ENCODINGS.includes(encoding)) {
-    return { ok: false, message: 'session/write encoding must be utf8, hex, or base64' };
-  }
-
-  const data = payload.data;
-  let buffer;
-  if (typeof data === 'string') {
-    if (data.length === 0) {
-      return { ok: false, message: 'session/write requires non-empty data' };
-    }
-    if (encoding === 'hex') {
-      if (data.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(data)) {
-        return { ok: false, message: 'session/write hex data must be an even-length hexadecimal string' };
-      }
-      buffer = Buffer.from(data, 'hex');
-    } else if (encoding === 'base64') {
-      if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-        return { ok: false, message: 'session/write base64 data is invalid' };
-      }
-      buffer = Buffer.from(data, 'base64');
-    } else {
-      buffer = Buffer.from(data, 'utf8');
-    }
-  } else if (Array.isArray(data)) {
-    if (data.length === 0) {
-      return { ok: false, message: 'session/write requires non-empty data' };
-    }
-    for (const byte of data) {
-      if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
-        return { ok: false, message: 'session/write byte values must be integers from 0 to 255' };
-      }
-    }
-    buffer = Buffer.from(data);
-  } else {
-    return { ok: false, message: 'session/write data must be a string or an array of byte values' };
-  }
-
-  if (buffer.length === 0) {
-    return { ok: false, message: 'session/write requires non-empty data' };
-  }
-  if (buffer.length > MAX_WRITE_BYTES) {
-    return { ok: false, message: `session/write data exceeds ${MAX_WRITE_BYTES} bytes` };
-  }
-
-  return { ok: true, value: { sessionId, data: buffer } };
+  const decoded = decodeWriteData({ data: payload.data, encoding: payload.encoding ?? 'utf8' });
+  if (!decoded.ok) return { ok: false, message: decoded.message };
+  return { ok: true, value: { sessionId, data: decoded.bytes } };
 }
 
 /**

@@ -29,6 +29,7 @@ const L0_MODULES = Object.freeze([
   'host/terminal-input-arbiter.js',
   'host/data-batcher.js',
   'host/serial-open-options.js',
+  'host/write-data.js',
 ]);
 
 /**

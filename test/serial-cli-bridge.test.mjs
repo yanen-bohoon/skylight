@@ -147,7 +147,10 @@ test('serial CLI bridge: ssh-write records agent input on the shared terminal', 
     });
     assert.equal(result.body.ok, true);
     assert.equal(result.body.bytesWritten, 9);
-    assert.equal(service.sshWrites[0].data, 'uname -a\r');
+    // 解码统一后 CLI 交给终端会话的是字节（`session.write` 本来两种都收）；
+    // 转录文案仍是调用方写的那句 data。
+    assert.deepEqual(service.sshWrites[0].data, Buffer.from('uname -a\r', 'utf8'));
+    assert.equal(service.sshWrites[0].options.transcriptText, 'uname -a\r');
     assert.equal(service.sshWrites[0].options.source, 'agent');
     assert.equal(service.sshWrites[0].options.actor, 'agent');
 
