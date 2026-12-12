@@ -1,6 +1,7 @@
 import { resolveScope } from './project-scope.js';
+import { SSH_TERMINAL_STREAM_PATH } from './stream-paths.js';
 
-export const SSH_TERMINAL_STREAM_PATH = '/serialLog/ssh/terminal/stream';
+export { SSH_TERMINAL_STREAM_PATH };
 
 // Raw terminal output is disposable: a slow renderer is skipped instead of
 // making the Host retain WebSocket frames without bound. Reconnect/subscribe

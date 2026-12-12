@@ -6,6 +6,7 @@ import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
 import { DATA_BITS_VALUES } from './serial-open-options.js';
+import { attachLogPersister } from './log-persister.js';
 
 /**
  * Owns every open serial or SSH session for the Host plugin. Sessions are kept
@@ -156,52 +157,6 @@ export class SerialLogService {
   /** 当前打开着写入器的会话 id：清理时绝不删。 */
   listOpenSessionIds() {
     return this.#registry.entries({ scope: GLOBAL_SCOPE }).map((entry) => entry.id);
-  }
-
-  /**
-   * 给一条会话挂写入器。
-   *
-   * **在 `session.open()` 之前挂**：端口一打开设备就会吐 boot log，那时候写队列
-   * 必须已经在（否则「最想留住的几十行」落在窗口外，而且还静默）。写入器只知道
-   * 打开前的端口参数，open 成功后再用它解析出的真实路径补一次 meta。
-   *
-   * 打不开日志文件同样是「落盘失败」，必须如实上报；但会话本身照常可用——这条
-   * 选择与理由写在 `SerialSession.notePersistFailure` 和自测记录里。
-   */
-  async #attachLogPersister(sessionId, session, { path, baudRate }) {
-    if (this.#logArchive === null || typeof session.setLinePersister !== 'function') return null;
-    const meta = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE })?.meta ?? {};
-    const persistToken = 'log-persist';
-    let writer;
-    try {
-      writer = await this.#logArchive.openSession({
-        sessionId,
-        projectKey: resolveProjectKey(meta.projectKey),
-        kind: 'serial',
-        path: typeof path === 'string' ? path : '',
-        baudRate,
-        createdAt: Number.isFinite(meta.createdAt) ? meta.createdAt : this.#now(),
-        // 队列满时按住串口读（复用既有源头回压），一行不丢；排空后放开。
-        onBackpressure: (stalled) => {
-          if (stalled === true) session.holdReading?.(persistToken);
-          else session.releaseReading?.(persistToken);
-        },
-        onFailure: (failure) => {
-          session.notePersistFailure?.(failure, failure?.lostLines ?? 0);
-        },
-      });
-    } catch (error) {
-      session.notePersistFailure?.({
-        code: 'logs/open-failed',
-        message: error instanceof Error ? error.message : String(error),
-      }, 0);
-      return null;
-    }
-    session.setLinePersister({
-      appendLines: (lines) => writer.appendLines(lines),
-      stats: () => writer.stats(),
-    });
-    return writer;
   }
 
   /** The project to record for a session, or undefined when it cannot be known. */
@@ -536,24 +491,30 @@ export class SerialLogService {
     if (waitForDeviceMs !== undefined) sessionOptions.waitForDeviceMs = waitForDeviceMs;
 
     const session = this.createSession(sessionOptions);
+    const sessionMeta = normalizeSessionMeta({
+      channel,
+      origin,
+      dshSessionId,
+      projectKey: this.#projectKeyOf(projectKey, dshSessionId),
+      createdAt,
+    }, this.#now);
     this.#registry.add({
       id: sessionId,
       kind: SESSION_KINDS.SERIAL,
       session,
-      meta: normalizeSessionMeta({
-        channel,
-        origin,
-        dshSessionId,
-        projectKey: this.#projectKeyOf(projectKey, dshSessionId),
-        createdAt,
-      }, this.#now),
+      meta: sessionMeta,
     });
 
     try {
       // 先挂落盘，再开端口：打开瞬间的 boot log 也必须进文件。
-      const writer = await this.#attachLogPersister(sessionId, session, {
+      const writer = await attachLogPersister({
+        archive: this.#logArchive,
+        session,
+        sessionId,
+        projectKey: resolveProjectKey(sessionMeta.projectKey),
         path: sessionOptions.path,
         baudRate,
+        createdAt: Number.isFinite(sessionMeta.createdAt) ? sessionMeta.createdAt : this.#now(),
       });
       await session.open();
       this.#attachLineTap(sessionId, session);

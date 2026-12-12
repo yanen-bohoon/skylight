@@ -1,5 +1,8 @@
 # 自测记录 · U-session-view 会话视图收成一份权威投影（item 38）
 
+> 订正（item 41，2026-12-12）：main 全量已从本文写作时的 992 增至 **1005** 条。
+> 下文出现的 992 都是 item 38 当时的运行口径，不再是当前基线；当前口径见 §八的订正行。
+
 ## 〇、结论
 
 `client-src/model/session-view.js` 现在是会话形状的唯一权威：
@@ -292,6 +295,7 @@ $ node --test --test-isolation=none "test/*.test.mjs"   （Windows Node v24.15.0
 ```
 
 992 = main 的 988（item 38 时的 972 + item 37 新增 16 条丢行账本用例）+ 本卡 4 条形状用例。
+（历史口径；当前 main 已是 1005 条，见文首与 §八订正。）
 
 WSL 下只在 rebase 前跑过同一条命令（rebase 后未重跑；Windows 全量已覆盖）：
 
@@ -339,12 +343,13 @@ WSL 下只在 rebase 前跑过同一条命令（rebase 后未重跑；Windows �
 3. `status` 与 `state` 在视图里仍是两个同名字段（值恒等）。任务点名的同义字段对只有 `levelFilter/levels` 与 `external/externalSessionAttached`，本次未扩大范围；如后续要收敛，可单独开卡。
 4. `filteredCount`、`parsedMode`、`statusMessage`、`flashDisabled`、`linesPerSecond`（UI 侧）等字段目前没有消费点，但它们是视图既有字段，本次不删（删字段会改变视图契约，超出本卡）。
 5. `createEmptySessionView` 的 `var` 缓存仍依赖「函数声明提升 + `lib/snapshots` 先于 `model/session-view` 生成区执行」（`lib/snapshots` 反向 import `model/session-view` 的既有结构，评审 N3）。行高常量的跨生成区依赖已经拆除；这条 hoisting 约束在源码注释里写明，属既知结构，不在本卡扩大范围。
-6. WSL 下 2 条 Windows-only 用例失败是仓库既有环境差异，不是本次改动引入；rebase 前 Windows Node 全量 976/976，rebase 后 992/992（见 §九）。
+6. WSL 下 2 条 Windows-only 用例失败是仓库既有环境差异，不是本次改动引入；rebase 前 Windows Node 全量 976/976，rebase 后 992/992（历史记录；当前 main 1005，见文首订正）。
 
 ## 八、环境与基线
 
 - worktree 从 `main`（979fe7a）切出，分支 `session-view`；`node_modules` 已存在，无需 `npm ci`；`docs/`、`CONTEXT.md` 已存在（gitignore 的本地文档）。
 - worktree 的 `.git` 文件原本是 Windows 绝对路径（`C:/…`），WSL 下 git 无法解析；已改成本地相对路径（`gitdir: ../../../../Documents/projects/dsh-io-workbench/.git/worktrees/session-view`），Windows 与 WSL 都能用。这是 worktree 元数据，不入库。
+- 订正（item 41，2026-12-12）：当前 main 全量为 1005 条；本 WSL 环境实测 1002 过 / 3 挂（均为既有环境项：2 条 Windows-only TEMP 用例 + 1 条断流计时抖动）。下文其余 992 是 item 38 当时的基线。
 - 基线全量（WSL）：972 条，966 过 6 挂（3 条 `.gitattributes` 由上述 `.git` 问题导致，修好后通过；2 条 Windows-only；1 条并行负载下偶发）。本次改动后（WSL）：976 条，974 过 2 挂（仅 Windows-only）；Windows：976/976。
 
 ## 九、评审前 rebase 到 main（5beb343）
@@ -399,6 +404,6 @@ $ node --test --test-isolation=none test/client-src-drift.test.mjs        → pa
 $ node --test --test-isolation=none "test/*.test.mjs"（Windows Node）     → tests 992 / pass 992 / fail 0
 ```
 
-「顺序依赖已消失」的直接证据：现在的 `client.js` 就是**当初会 boot 失败的自然顺序**（`lib/log-viewport` 在 `lib/snapshots` 之后），而所有 boot 用例（`test/session-view-shape.test.mjs` 等）与全量 992 条都通过——不再出现 `Cannot access 'LOG_ROW_HEIGHT' before initialization`。
+「顺序依赖已消失」的直接证据：现在的 `client.js` 就是**当初会 boot 失败的自然顺序**（`lib/log-viewport` 在 `lib/snapshots` 之后），而所有 boot 用例（`test/session-view-shape.test.mjs` 等）与当时的全量 992 条都通过（当前 main 1005）——不再出现 `Cannot access 'LOG_ROW_HEIGHT' before initialization`。
 
 界面渲染对照（复跑评审的同 harness 方法，场景为两条会话 + data/dropped/stats/state 帧）：main 的 `client.js` 与本分支的 `client.js` 渲染文本逐字相同，`zh 475` / `en 753` 字符（场景细节与评审脚本略有差异，故字符数与 442/726 不同；同一场景下两边完全一致）。

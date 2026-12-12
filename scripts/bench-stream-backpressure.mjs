@@ -6,6 +6,7 @@
 //
 //   node scripts/bench-stream-backpressure.mjs
 import { registerSerialLogStream } from '../host/stream.js';
+import { SERIAL_LOG_STREAM_PATH } from '../host/stream-paths.js';
 import { boot, byClass, flattenText, makeRouter, prepare, renderPanel, sessionList } from '../test/client-harness.mjs';
 
 // 0.65 MB/s 这一档（见 README 表：约 12.9 s 触顶）：帧小一点，客户端解析不成为
@@ -110,7 +111,7 @@ async function main() {
   const client = await openClientStream();
   const host = createHostStream(payload => client.socket.message(payload));
   const route = host.routes[0];
-  await route.handler({ url: '/serialLog/stream?sessionId=s1' }, { write() {}, once() {}, destroy() {} }, Buffer.alloc(0));
+  await route.handler({ url: `${SERIAL_LOG_STREAM_PATH}?sessionId=s1` }, { write() {}, once() {}, destroy() {} }, Buffer.alloc(0));
   const ws = host.socket();
   const subscription = host.subscriptions[0];
 
@@ -228,7 +229,7 @@ async function main() {
   const clientNormal = await openClientStream();
   const normal = createHostStream(payload => clientNormal.socket.message(payload));
   await normal.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=s1' },
+    { url: `${SERIAL_LOG_STREAM_PATH}?sessionId=s1` },
     { write() {}, once() {}, destroy() {} },
     Buffer.alloc(0),
   );
@@ -270,7 +271,7 @@ async function main() {
   const clientSilent = await openClientStream();
   const silent = createHostStream(payload => clientSilent.socket.message(payload));
   await silent.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=s1' },
+    { url: `${SERIAL_LOG_STREAM_PATH}?sessionId=s1` },
     { write() {}, once() {}, destroy() {} },
     Buffer.alloc(0),
   );

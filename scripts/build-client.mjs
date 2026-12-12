@@ -104,6 +104,10 @@ export const CLIENT_REGIONS = Object.freeze([
     file: 'client-src/lib/settings-helpers.js',
   }),
   Object.freeze({
+    id: 'host/stream-paths',
+    file: 'host/stream-paths.js',
+  }),
+  Object.freeze({
     id: 'lib/model-constants',
     file: 'client-src/lib/model-constants.js',
   }),

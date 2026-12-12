@@ -410,9 +410,10 @@ export function createHarness(options = {}) {
 export function boot(options = {}) {
   const loaded = loadEntry(options.storage ?? null);
   assert.equal(typeof loaded.entry.factory, 'function');
+  const react = options.react ?? fakeReact;
   const plugin = loaded.entry.factory((id) => {
     assert.equal(id, 'react');
-    return fakeReact;
+    return react;
   });
   const harness = createHarness(options);
   plugin.apply(harness.ctx);

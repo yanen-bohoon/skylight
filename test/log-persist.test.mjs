@@ -13,6 +13,7 @@ import { gunzipSync } from 'node:zlib';
 
 import { SerialSession } from '../host/serial-session.js';
 import { SerialLogService } from '../host/serial-service.js';
+import { attachLogPersister } from '../host/log-persister.js';
 import { createSerialLogRpcHandler, SERIAL_LOG_ROUTES } from '../host/rpc.js';
 import {
   DEFAULT_FSYNC_INTERVAL_MS,
@@ -169,28 +170,6 @@ class BootTransport extends FakeTransport {
     this.opened = true;
     this.emitData('BOOT: first\nBOOT: second\n');
   }
-}
-
-/** 把会话和归档接起来，和服务里的接法保持一致（含回压与失败上报）。 */
-async function attachPersister(archive, session, { sessionId, projectKey, createdAt = FIXED_NOW }) {
-  const writer = await archive.openSession({
-    sessionId,
-    projectKey,
-    kind: 'serial',
-    path: 'COM18',
-    baudRate: 115200,
-    createdAt,
-    onBackpressure: (stalled) => {
-      if (stalled === true) session.holdReading('log-persist');
-      else session.releaseReading('log-persist');
-    },
-    onFailure: (failure) => session.notePersistFailure(failure, failure?.lostLines ?? 0),
-  });
-  session.setLinePersister({
-    appendLines: (lines) => writer.appendLines(lines),
-    stats: () => writer.stats(),
-  });
-  return writer;
 }
 
 /** 真实文件系统的可替换视图：只有 `open()` 会被用例换掉。 */
@@ -434,7 +413,15 @@ test('落盘不依赖界面：一行不订阅也把 10 万行写全，droppedLin
   try {
     await session.open();
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 50 });
-    const writer = await attachPersister(archive, session, { sessionId: 'serial-log-1', projectKey: 'proj-100k' });
+    const writer = await attachLogPersister({
+      archive,
+      session,
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-100k',
+      path: 'COM18',
+      baudRate: 115200,
+      createdAt: FIXED_NOW,
+    });
 
     // 关键：整条链路一个订阅者都没有。界面消费置零，数据也必须一行不少。
     const total = 100000;
@@ -703,7 +690,15 @@ test('落盘失败不静默：cause=persist-failed 如实上报，会话继续�
       fileSystem: fsWithWriteFailure('ENOSPC'),
       compressOnClose: false,
     });
-    const writer = await attachPersister(archive, session, { sessionId: 'serial-log-1', projectKey: 'proj-full' });
+    const writer = await attachLogPersister({
+      archive,
+      session,
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-full',
+      path: 'COM18',
+      baudRate: 115200,
+      createdAt: FIXED_NOW,
+    });
 
     transport.emitData('first line\nsecond line\n');
     await writer.flush();
@@ -741,7 +736,15 @@ test('目录被外部删掉：写入不许再报 accepted，必须失败并把�
     const frames = [];
     session.subscribe((frame) => frames.push(frame));
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
-    const writer = await attachPersister(archive, session, { sessionId: 'serial-log-1', projectKey: 'proj-gone' });
+    const writer = await attachLogPersister({
+      archive,
+      session,
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-gone',
+      path: 'COM18',
+      baudRate: 115200,
+      createdAt: FIXED_NOW,
+    });
     transport.emitData('before\n');
     await writer.flush();
 
@@ -781,17 +784,25 @@ test('日志目录不可写：打开失败也按 persist-failed 上报，会话�
       throw error;
     };
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fileSystem: deniedFs });
-    await assert.rejects(
-      () => archive.openSession({ sessionId: 'serial-log-1', projectKey: 'proj-denied' }),
-      (error) => error.code === 'EACCES',
-    );
 
-    // 服务侧的选择：把打开失败当落盘失败上报，会话照常收行（端口没用坏）。
-    session.notePersistFailure({ code: 'logs/open-failed', message: 'EACCES: permission denied' }, 0);
+    // 走服务与测试共用的挂接入口：打开失败必须由它自己吞下并上报
+    // （`logs/open-failed` 分支曾因为测试手抄挂接过程而完全没被执行到）。
+    const writer = await attachLogPersister({
+      archive,
+      session,
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-denied',
+      path: 'COM18',
+      baudRate: 115200,
+      createdAt: FIXED_NOW,
+    });
+    assert.equal(writer, null, '打不开日志文件时挂接必须返回 null，而不是把异常抛给打开流程');
     transport.emitData('still works\n');
     session.flushPendingData();
     const dropped = frames.find((frame) => frame.type === 'dropped' && frame.cause === 'persist-failed');
     assert.equal(dropped.code, 'logs/open-failed');
+    assert.match(dropped.message, /EACCES: permission denied/);
+    assert.equal(session.getPersistenceStats().failure.code, 'logs/open-failed');
     assert.equal(session.getState(), 'connected');
     await session.close();
   } finally {
@@ -1736,7 +1747,15 @@ test('总账一致（P2-1）：首批被拒的行只算一次，会话与写入�
     const transport = new FakeTransport();
     const session = new SerialSession({ id: 'serial-log-1', path: 'COM18', baudRate: 115200, transport });
     await session.open();
-    const writer = await attachPersister(archive, session, { sessionId: 'serial-log-1', projectKey: 'proj-ledger' });
+    const writer = await attachLogPersister({
+      archive,
+      session,
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-ledger',
+      path: 'COM18',
+      baudRate: 115200,
+      createdAt: FIXED_NOW,
+    });
     transport.emitData('one\ntwo\n');
     await writer.flush();
     fs.rmSync(writer.directory, { recursive: true, force: true });
@@ -1766,7 +1785,15 @@ test('总账一致（P2-1）：首批被拒的行只算一次，会话与写入�
     const transport = new FakeTransport();
     const session = new SerialSession({ id: 'serial-log-1', path: 'COM18', baudRate: 115200, transport });
     await session.open();
-    const writer = await attachPersister(archive, session, { sessionId: 'serial-log-1', projectKey: 'proj-ledger2' });
+    const writer = await attachLogPersister({
+      archive,
+      session,
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-ledger2',
+      path: 'COM18',
+      baudRate: 115200,
+      createdAt: FIXED_NOW,
+    });
     for (let round = 0; round < 80; round += 1) {
       let chunk = '';
       for (let index = 0; index < 2000; index += 1) chunk += `fill-${round}-${index}-${'q'.repeat(60)}\n`;

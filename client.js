@@ -1196,6 +1196,18 @@ window.__ModuleLoader__.load({
       : (initial) => [typeof initial === 'function' ? initial() : initial, () => {}];
     // @client-src:end
 
+    // @client-src:host/stream-paths
+    /**
+     * WebSocket 路径的唯一定义。Host 注册路由与 Client 拼流地址都从这里取，
+     * 任何一半都不许再写一份字面量——路径写错一侧不会报错，只会静默连不上。
+     *
+     * L0：没有 import，也不认识外部世界。
+     */
+    const SERIAL_LOG_STREAM_PATH = '/serialLog/stream';
+
+    const SSH_TERMINAL_STREAM_PATH = '/serialLog/ssh/terminal/stream';
+    // @client-src:end
+
     // @client-src:lib/model-constants
     // Session, SSH and card constants consumed by the Client state models.
 
@@ -1226,8 +1238,6 @@ window.__ModuleLoader__.load({
         });
 
     const SSH_DRAFT_STORAGE_KEY = 'dsh.serial-log.ssh-draft.v1';
-
-    const SSH_TERMINAL_STREAM_PATH = '/serialLog/ssh/terminal/stream';
 
     const SSH_TERMINAL_DEFAULT_COLS = 120;
 
@@ -6767,7 +6777,7 @@ window.__ModuleLoader__.load({
       #attachSocket(record, previous) {
         let socket;
         try {
-          socket = this.#openWebSocket('/serialLog/stream?sessionId=' + encodeURIComponent(record.id)
+          socket = this.#openWebSocket(SERIAL_LOG_STREAM_PATH + '?sessionId=' + encodeURIComponent(record.id)
             + this.#scopeQuery());
         } catch (error) {
           record.error = normalizeError({

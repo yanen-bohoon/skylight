@@ -889,7 +889,8 @@ test('the narrow layout drops a collapsed rail and keeps the terminal card full 
 // 起 + 过滤 + 三个图标按钮），overflow:hidden 于是把「暂停」「清空」裁到卡片外（实测
 // right=336 / 361）。修复是「极窄容器下允许换行」，所以断言两半：① 窄容器里这一排必须能
 // 换成多行且高度跟随；② 三个动作按钮绑成一组，换行时整组一起走，不会只剩一个掉到下一行。
-// 两条都读 client-src 源码，不碰 client.js 产物；最后再用渲染树确认产物真的这么渲染。
+// ① 只能读 panel-css 源码（CSS 不在测试里求值）；② 走渲染树断言按钮真的同组——不再读
+// terminal-view.js 的源码字面量，删掉真实分组会红，注释里写一行同样的类名不会。
 test('a very narrow pane lets its action row wrap instead of clipping the icon buttons', async () => {
   // 阈值区间来自实测（无头 Edge、单栏、zh、卡片 ≤560px 的窄度量集）：359px 容器里这一排
   // 单行需要 359.33px（差 0.33px 被裁），360px 是第一个能单行装下的容器但余量为 0。
@@ -911,15 +912,6 @@ test('a very narrow pane lets its action row wrap instead of clipping the icon b
     + `${WRAP_THRESHOLD_MIN}px a 359.33px single line still clips the icon buttons, above `
     + `${WRAP_THRESHOLD_MAX}px panes that already fit get wrapped for nothing`,
   );
-
-  const viewSource = readFileSync(new URL('../client-src/ui/terminal-view.js', import.meta.url), 'utf8');
-  const groupStart = viewSource.indexOf("className: 'dsl-pane-action-group'");
-  assert.notEqual(groupStart, -1, 'the three pane action buttons must render inside one group');
-  const groupSource = viewSource.slice(groupStart, viewSource.indexOf('\n      ),', groupStart));
-  for (const action of ['copy-log', 'pause', 'clear']) {
-    assert.match(groupSource, new RegExp(`actionButton\\(\\s*'${action}'`),
-      `a wrapped row must carry ${action} with the group, not leave it behind on its own line`);
-  }
 
   const router = makeRouter({
     'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },

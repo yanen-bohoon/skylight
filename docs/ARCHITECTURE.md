@@ -14,13 +14,13 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 
 | 层 | 职责 | 允许依赖 | 模块 |
 |---|---|---|---|
-| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` |
+| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` `stream-paths` |
 | **L1 适配器** | 把外部世界翻译成 L0 的形状 | L0 与其他 L1 | `serial-transport` `serial-native-close` `port-catalog` `ssh-pty` `ssh-storage` `ssh-key-store` `ssh-profile-store` `ssh-bootstrap-service` `host-key-verifier` `ssh-terminal-archive` `terminal-screen` |
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect`；会话集合本身由 `session-registry` 承担 |
 | **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `rpc` `stream` `ssh-terminal-stream` `xterm-assets` `serial-cli-bridge` `agent-tool` `session-tool` `flash-tool` `ssh-tool` |
 | **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `index.js` |
-| **C Client 半** | 状态层 + 界面，只通过 RPC / WebSocket 说话 | L0 的共享部分 | `client-src/lib/`（纯函数与常量）、`client-src/model/`（状态）、`client-src/ui/`（呈现）、`client.js`（外壳 + 组合根，43 个生成区） |
+| **C Client 半** | 状态层 + 界面，只通过 RPC / WebSocket 说话 | L0 的共享部分 | `client-src/lib/`（纯函数与常量）、`client-src/model/`（状态）、`client-src/ui/`（呈现）、`client.js`（外壳 + 组合根，44 个生成区） |
 
 L0 大约 2,600 行，是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日志长什么样、错误长什么样、终端屏幕怎么算"。换掉 `serialport` 或 `ssh2` 时 L0 一行都不用改。模块绝大多数**零 import**；目前只有两处例外：`terminal-wait` 调 `terminal-text`，`operation-result` 调 `project-scope`。
 
@@ -76,7 +76,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 | 通道 | 适用 | 一致性保证 | 例子 |
 |---|---|---|---|
 | **逐字块** | 必须字节级一致，不能被重排或缩进 | `scripts/sync-esp-log.mjs` 复制 + `test/esp-log-drift.test.mjs` 哈希比对 | `host/esp-log.js` → `client.js` 的 `@esp-log:generated` 块 |
-| **生成区** | 只需逻辑一致，可以被剥 `import`、剥 `export`、重缩进 | `scripts/build-client.mjs` 的 `REGIONS` 登记 + seam guard | `client-src/**` 全部；`host/terminal-keys.js`；`host/project-scope.js` |
+| **生成区** | 只需逻辑一致，可以被剥 `import`、剥 `export`、重缩进 | `scripts/build-client.mjs` 的 `REGIONS` 登记 + seam guard | `client-src/**` 全部；`host/terminal-keys.js`；`host/project-scope.js`；`host/stream-paths.js` |
 
 选哪条：**有漂移哈希测试用逐字块，否则用生成区。** 新增生成区必须同时改 `REGIONS` 和本文的清单。
 
@@ -90,7 +90,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 
 ### 生成区之间也必须 import
 
-43 个生成区共享一个工厂作用域，所以 `ui/cards` 不写 import 也能读到 `ui/log-view` 的函数——编译器不会拦，`renderRegion` 也照样工作。这正是耦合能悄悄长出来的地方。
+44 个生成区共享一个工厂作用域，所以 `ui/cards` 不写 import 也能读到 `ui/log-view` 的函数——编译器不会拦，`renderRegion` 也照样工作。这正是耦合能悄悄长出来的地方。
 
 规则：**借用的每个符号都要 import。** 构建时 `renderRegion` 会剥掉 import 行，所以它对产物没有任何影响；它的价值是让依赖图可读、让模块能独立 `import` 进测试。`test/architecture.test.mjs` 会重算依赖图，缺 import 就失败。
 

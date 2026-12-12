@@ -1,0 +1,64 @@
+/**
+ * 会话 ↔ 日志归档的挂接。服务与测试共用这一段，测试不再手抄一遍挂接过程
+ * （手抄的那份曾漏掉 `logs/open-failed` 分支，等于没穿过接口）。
+ *
+ * **调用方必须在 `session.open()` 之前调用**：端口一打开设备就会吐 boot log，
+ * 那时候写队列必须已经在（否则「最想留住的几十行」落在窗口外，而且还静默）。
+ * 打不开日志文件同样是「落盘失败」，必须如实上报；但会话本身照常可用——这条
+ * 选择与理由写在 `SerialSession.notePersistFailure`。
+ */
+
+/**
+ * @param {{
+ *   archive: object | null,
+ *   session: object,
+ *   sessionId: string,
+ *   projectKey: string,
+ *   path?: string,
+ *   baudRate?: number,
+ *   createdAt?: number,
+ * }} options
+ * @returns {Promise<object | null>} 写入器；没有归档或挂接失败时为 null
+ */
+export async function attachLogPersister({
+  archive,
+  session,
+  sessionId,
+  projectKey,
+  path,
+  baudRate,
+  createdAt,
+}) {
+  if (archive === null || archive === undefined || typeof session?.setLinePersister !== 'function') return null;
+  const persistToken = 'log-persist';
+  let writer;
+  try {
+    writer = await archive.openSession({
+      sessionId,
+      projectKey,
+      kind: 'serial',
+      path: typeof path === 'string' ? path : '',
+      baudRate,
+      createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
+      // 队列满时按住串口读（复用既有源头回压），一行不丢；排空后放开。
+      onBackpressure: (stalled) => {
+        if (stalled === true) session.holdReading?.(persistToken);
+        else session.releaseReading?.(persistToken);
+      },
+      onFailure: (failure) => {
+        session.notePersistFailure?.(failure, failure?.lostLines ?? 0);
+      },
+    });
+  } catch (error) {
+    session.notePersistFailure?.({
+      code: 'logs/open-failed',
+      message: error instanceof Error ? error.message : String(error),
+    }, 0);
+    return null;
+  }
+  session.setLinePersister({
+    appendLines: (lines) => writer.appendLines(lines),
+    stats: () => writer.stats(),
+  });
+  return writer;
+}

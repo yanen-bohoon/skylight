@@ -1150,14 +1150,71 @@ test('分数行高不被取整：27.4px 下 500000px 处仍是同一行（差 27
   assert.ok(Math.abs(covered - lineCount * rowHeight) < 1, `covered ${covered} vs buffer ${lineCount * rowHeight}`);
 });
 
-test('面板 effect 把元素交给视口对象：接线有守门（评审 M10）', () => {
-  const panelSource = readFileSync(new URL('../client-src/ui/panel.js', import.meta.url), 'utf8');
-  assert.match(
-    panelSource,
-    /useLayoutEffectSafe\(\(\) => \{[\s\S]{0,400}?syncLogViewport\(/,
-    '面板的 layout effect 必须把元素交给视口对象（M10 变异就是删掉这一句）',
+/**
+ * 会跑 layout effect 的 React 替身。默认 harness 的 fakeReact 没有 effect，
+ * 而「面板把元素交给视口对象」正发生在 layout effect 里；ref 回调也按 React
+ * 的提交顺序在元素创建时调用，effect 才能拿到真正挂上去的元素。
+ */
+function createEffectfulReact() {
+  const layoutEffects = [];
+  const scrollWrites = [];
+  return {
+    scrollWrites,
+    createElement(type, props, ...children) {
+      const resolved = { ...(props ?? {}) };
+      if (typeof resolved.ref === 'function') {
+        resolved.ref({
+          __stub: true,
+          get scrollTop() { return 0; },
+          set scrollTop(value) { scrollWrites.push(value); },
+        });
+      }
+      return { type, props: { ...resolved, children: children.flat(Infinity) } };
+    },
+    useSyncExternalStore(_subscribe, getSnapshot) {
+      return getSnapshot();
+    },
+    useRef(initial) {
+      return { current: initial ?? null };
+    },
+    useEffect() {},
+    useLayoutEffect(callback) {
+      layoutEffects.push(callback);
+    },
+    flushLayoutEffects() {
+      for (const callback of layoutEffects.splice(0)) callback();
+    },
+  };
+}
+
+test('面板 effect 把元素交给视口对象：跑真实调用，删掉接线就红（评审 M10）', async () => {
+  const react = createEffectfulReact();
+  const booted = await prepare(boot({
+    react,
+    router: makeRouter({
+      'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    }),
+  }));
+  const calls = [];
+  const originalSync = booted.logModel.syncLogViewport;
+  // 只记录、不转交：这样元素上的 scrollTop 写入就只可能来自面板自己。
+  booted.logModel.syncLogViewport = (sessionId, element) => {
+    calls.push({ sessionId, element });
+    return { writtenBack: false, pinned: false };
+  };
+  try {
+    renderPanel(booted);
+    react.flushLayoutEffects();
+  } finally {
+    booted.logModel.syncLogViewport = originalSync;
+  }
+  assert.deepEqual(
+    calls.map((call) => call.sessionId),
+    ['s1'],
+    '挂载的日志元素必须交给视口对象；删掉这句调用，calls 就是空的',
   );
-  assert.doesNotMatch(panelSource, /element\.scrollTop\s*=/, '面板不再自己写滚动位置');
+  for (const call of calls) assert.equal(call.element.__stub, true, '交过去的是真实挂载的元素');
+  assert.deepEqual(react.scrollWrites, [], '面板不再自己写 scrollTop（位置由视口对象算）');
 });
 
 test('the plain-line fast path parses exactly like the ANSI/control path', () => {

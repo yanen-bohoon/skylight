@@ -1,5 +1,6 @@
 import { normalizeLevel, parseEspLogLine, ESP_LEVELS } from '../../host/esp-log.js';
 import { entryVisible, normalizeScopeLevel } from '../../host/project-scope.js';
+import { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from '../../host/stream-paths.js';
 import { textValue } from '../lib/values.js';
 import { normalizeError, errorFromResult, errorFromThrow, normalizePorts } from '../lib/errors.js';
 import { errorMessage, defaultSshDraftStorage } from '../lib/settings-helpers.js';
@@ -11,7 +12,7 @@ import {
   FREEZE_TIMEOUT_MS, LAYOUTS, LINE_ENDINGS,
   NEW_SESSION_CARD_ID, RESTORED_BANNER_TTL_MS, SEND_MODES, SSH_AUTH_MODES, SSH_DEFAULT_PORT, SSH_DRAFT_CARD_ID,
   SSH_DRAFT_STORAGE_KEY, SSH_LOGIN_DRAFT, SSH_PORT_MAX, SSH_PORT_MIN, SSH_TERMINAL_DEFAULT_COLS,
-  SSH_TERMINAL_DEFAULT_ROWS, SSH_TERMINAL_STREAM_PATH, STREAM_SILENT_TIMEOUT_MS,
+  SSH_TERMINAL_DEFAULT_ROWS, STREAM_SILENT_TIMEOUT_MS,
 } from '../lib/model-constants.js';
 import {
   capLines, filterLogLines, formatHostTime, hostTimeDate, isAsciiText, normalizeLine,
@@ -1156,7 +1157,7 @@ export class SerialLogModel {
   #attachSocket(record, previous) {
     let socket;
     try {
-      socket = this.#openWebSocket('/serialLog/stream?sessionId=' + encodeURIComponent(record.id)
+      socket = this.#openWebSocket(SERIAL_LOG_STREAM_PATH + '?sessionId=' + encodeURIComponent(record.id)
         + this.#scopeQuery());
     } catch (error) {
       record.error = normalizeError({

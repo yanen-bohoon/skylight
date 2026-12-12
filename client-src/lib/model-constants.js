@@ -28,8 +28,6 @@ export const SSH_LOGIN_DRAFT = Object.freeze({
 
 export const SSH_DRAFT_STORAGE_KEY = 'dsh.serial-log.ssh-draft.v1';
 
-export const SSH_TERMINAL_STREAM_PATH = '/serialLog/ssh/terminal/stream';
-
 export const SSH_TERMINAL_DEFAULT_COLS = 120;
 
 export const SSH_TERMINAL_DEFAULT_ROWS = 30;

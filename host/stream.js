@@ -1,8 +1,9 @@
 import { readBackpressureTransition, READ_BACKPRESSURE_POLL_MS } from './read-backpressure.js';
 import { DroppedLineLedger } from './dropped-ledger.js';
 import { resolveScope } from './project-scope.js';
+import { SERIAL_LOG_STREAM_PATH } from './stream-paths.js';
 
-export const SERIAL_LOG_STREAM_PATH = '/serialLog/stream';
+export { SERIAL_LOG_STREAM_PATH };
 
 // A slow renderer must not make the Host retain unlimited WebSocket frames.
 // Data frames are disposable because a fresh subscriber gets a snapshot of the

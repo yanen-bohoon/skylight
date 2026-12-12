@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SSH_FAILURE_CODES, classifySsh2Error } from '../host/ssh-failure.js';
+import { CONNECTION_ERROR_INFO } from '../client-src/lib/error-copy.js';
 
 test('classifySsh2Error: a rejected password is auth-failed, a rejected key is repairable', () => {
   const rejected = Object.assign(new Error('All configured authentication methods failed'), {
@@ -40,19 +41,14 @@ test('classifySsh2Error: a name that did not resolve is host-not-found, a dead p
   assert.equal(classifySsh2Error(undefined), SSH_FAILURE_CODES.CONNECTION_FAILED);
 });
 
-test('every canonical code is one the Client error table knows', async () => {
-  const { readFileSync } = await import('node:fs');
-  const path = await import('node:path');
-  const { fileURLToPath } = await import('node:url');
-
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const client = readFileSync(path.join(root, 'client.js'), 'utf8');
-
+test('every canonical code is one the Client error table knows', () => {
+  // 从模块取文案表，而不是在 client.js 文本里找 `'code': {`：删掉真实的表项
+  // 会让这里红，而注释里写一行同样的字面量不会再骗过测试。
   for (const code of Object.values(SSH_FAILURE_CODES)) {
     assert.equal(
-      client.includes(`'${code}': {`),
+      Object.prototype.hasOwnProperty.call(CONNECTION_ERROR_INFO, code),
       true,
-      `${code} has no entry in the Client error table, so it would render as the generic banner`,
+      `${code} has no entry in CONNECTION_ERROR_INFO, so it would render as the generic banner`,
     );
   }
 });

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { callArgsOf, latestSerialSessionViolations, stripJsComments } from './architecture-guards.mjs';
 
 /**
  * Structural guards for docs/ARCHITECTURE.md.
@@ -30,6 +31,7 @@ const L0_MODULES = Object.freeze([
   'host/serial-open-options.js',
   'host/write-data.js',
   'host/device-wait.js',
+  'host/stream-paths.js',
 ]);
 
 /**
@@ -40,7 +42,12 @@ const L0_MODULES = Object.freeze([
  * module the Client reaches into: the build inlines it into `client.js`, so the
  * import is stripped exactly like a `client-src` one.
  */
-const SHARED_KERNEL = Object.freeze(['host/esp-log.js', 'host/terminal-keys.js', 'host/project-scope.js']);
+const SHARED_KERNEL = Object.freeze([
+  'host/esp-log.js',
+  'host/terminal-keys.js',
+  'host/project-scope.js',
+  'host/stream-paths.js',
+]);
 
 const toPosix = (value) => value.split(path.sep).join('/');
 const relOf = (absolute) => toPosix(path.relative(ROOT, absolute));
@@ -273,64 +280,6 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
  *
  * Host-internal "all" is spelled out as `GLOBAL_SCOPE`.
  */
-const stripJsComments = (source) => source
-  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
-
-/** The argument text of the call whose '(' sits at `open`, parens balanced. */
-function callArgsOf(source, open) {
-  let depth = 0;
-  let quote = null;
-  for (let index = open; index < source.length; index += 1) {
-    const char = source[index];
-    if (quote !== null) {
-      if (char === '\\') index += 1;
-      else if (char === quote) quote = null;
-      continue;
-    }
-    if (char === "'" || char === '"' || char === '`') {
-      quote = char;
-      continue;
-    }
-    if (char === '(') depth += 1;
-    else if (char === ')') {
-      depth -= 1;
-      if (depth === 0) return source.slice(open + 1, index);
-    }
-  }
-  return '';
-}
-
-/**
- * Where the statement that starts at `from` ends: the first `;` (or the
- * enclosing `)` / `]` / `}`) that is not nested inside brackets or a string.
- *
- * 用来取「一次调用之后、本条语句之内」的整段文本。按行截断和按定长截断都会漏：
- * 调用链可以换行，也可以在 `.at(-1)` 之前多挂一跳。
- */
-function statementEnd(source, from) {
-  let depth = 0;
-  let quote = null;
-  for (let index = from; index < source.length; index += 1) {
-    const char = source[index];
-    if (quote !== null) {
-      if (char === '\\') index += 1;
-      else if (char === quote) quote = null;
-      continue;
-    }
-    if (char === "'" || char === '"' || char === '`') {
-      quote = char;
-      continue;
-    }
-    if (char === '(' || char === '[' || char === '{') depth += 1;
-    else if (char === ')' || char === ']' || char === '}') {
-      if (depth === 0) return index;
-      depth -= 1;
-    } else if (char === ';' && depth === 0) return index;
-  }
-  return source.length;
-}
-
 const REGISTRY = '#registry';
 /** 查找方法：必须带 scope。 */
 const REGISTRY_LOOKUPS = Object.freeze(['get', 'ofKind', 'session', 'sessionOfKind', 'entries', 'byKind', 'active']);
@@ -381,18 +330,11 @@ test('architecture: nothing else may answer "which serial session?"', () => {
     for (const match of source.matchAll(bannedName)) offenders.push(`${relOf(file)}: ${match[0]}`);
     // "The latest serial session" may only be asked for in findSerialSession,
     // i.e. never by sorting/plucking `byKind(SESSION_KINDS.SERIAL)` yourself.
-    // 判的是**整条链**，不是紧跟调用的那一段：`.filter(...).at(-1)`、
-    // `.sort(...).slice(-1)[0]` 与跨行写法都是「取最新会话」，中间多挂一跳不能让它
-    // 溜过去。改前（单行匹配）这三类都能拦，改成一个只有行首的判据反而漏，所以这里
-    // 取到语句结尾为止、不再有行/长度锚点。
-    for (const match of source.matchAll(/byKind\(\s*SESSION_KINDS\.SERIAL/g)) {
-      const open = match.index + match[0].indexOf('(');
-      const args = callArgsOf(source, open);
-      const afterCall = open + args.length + 2;
-      const chain = source.slice(afterCall, statementEnd(source, afterCall));
-      if (/\.(?:at|slice)\(\s*-1\s*\)|length\s*-\s*1/.test(chain)) {
-        offenders.push(`${relOf(file)}: latest serial session outside findSerialSession`);
-      }
+    // 判定按语法结构走（test/architecture-guards.mjs）：括号包一层、拆成两条
+    // 语句、`.at (-1)` 带空格都算；`length - 1` 只在**用作下标**时才算，不再把
+    // `slice(0, n - 1)` 这类合法用法一起误伤。
+    for (const violation of latestSerialSessionViolations(source)) {
+      offenders.push(`${relOf(file)}: ${violation}`);
     }
   }
   const serialService = readFileSync(path.join(ROOT, 'host/serial-service.js'), 'utf8');
@@ -545,20 +487,35 @@ const KNOWN_OPEN_RULE_COPIES = Object.freeze({
   'host/serial-service.js': Object.freeze([
     "presencePolicy must be 'strict' or 'intermittent'",
     'session/open requires a non-empty path',
+    'session/open reconnectDelaysMs must be a non-empty array',
+    'session/open reconnectDelaysMs must contain non-negative integers',
   ]),
   'host/serial-transport.js': Object.freeze(['Number.isInteger(dataBits)']),
   'host/flash-tool.js': Object.freeze(['baudRate must be a positive integer']),
 });
 
 test('architecture: a serial-open rule has exactly one home', () => {
+  const VOCABULARY = 'host/serial-open-options.js';
   const signatures = new Set(Object.values(KNOWN_OPEN_RULE_COPIES).flat());
+  const vocabularySource = readFileSync(path.join(ROOT, VOCABULARY), 'utf8');
+  // 词汇表里的固定文案。债务名单驱动不了"新抄一句"——名单里没有的句子
+  // 永远不会被搜到，所以逐字副本单独由词汇表反向发现，未登记就红。
+  const vocabularyMessages = [...new Set(
+    [...vocabularySource.matchAll(/(['"])(session\/open [^'"\n]+)\1/g)].map((match) => match[2]),
+  )];
   const found = {};
+  const unregistered = [];
   for (const file of hostFiles()) {
     const relative = relOf(file);
-    if (relative === 'host/serial-open-options.js') continue;
+    if (relative === VOCABULARY) continue;
     const source = readFileSync(file, 'utf8');
     const hits = [...signatures].filter((needle) => source.includes(needle)).sort();
     if (hits.length > 0) found[relative] = hits;
+    for (const message of vocabularyMessages) {
+      if (!signatures.has(message) && (source.includes(`'${message}'`) || source.includes(`"${message}"`))) {
+        unregistered.push(`${relative}: ${message}`);
+      }
+    }
   }
   const declared = Object.fromEntries(
     Object.entries(KNOWN_OPEN_RULE_COPIES).map(([file, needles]) => [file, [...needles].sort()]),
@@ -567,6 +524,11 @@ test('architecture: a serial-open rule has exactly one home', () => {
     found,
     declared,
     '删掉副本要在这里销账；新出现的一份说明规则又长出了第二个家',
+  );
+  assert.deepEqual(
+    unregistered,
+    [],
+    '词汇表里的文案被逐字抄到了别处：先登记进 KNOWN_OPEN_RULE_COPIES，或改为 import 规则',
   );
 });
 

@@ -9,6 +9,7 @@
 import { SerialSession } from '../host/serial-session.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { registerSerialLogStream } from '../host/stream.js';
+import { SERIAL_LOG_STREAM_PATH } from '../host/stream-paths.js';
 import {
   READ_BACKPRESSURE_HIGH_WATERMARK_BYTES,
   READ_BACKPRESSURE_LOW_WATERMARK_BYTES,
@@ -194,7 +195,7 @@ registerSerialLogStream({
   watermarkPollMs: 20,
 });
 await routes[0].handler(
-  { url: `/serialLog/stream?sessionId=${session.id}` },
+  { url: `${SERIAL_LOG_STREAM_PATH}?sessionId=${session.id}` },
   { write() {}, once() {}, destroy() {} },
   Buffer.alloc(0),
 );

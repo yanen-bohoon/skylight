@@ -128,7 +128,15 @@ test('getSnapshot 顶层直接展开当前会话视图', async () => {
   const snapshot = booted.logModel.getSnapshot();
   const active = snapshot.sessions.find(item => item.id === snapshot.activeSessionId);
   assert.ok(active, '有活动会话');
-  for (const key of ['lines', 'visibleLines', 'levelFilter', 'selectedLineIds', 'sendDraft']) {
+  // 不抽查几个键：快照顶层必须展开**整份**当前视图，键集合与空视图完全一致。
+  const viewKeys = Object.keys(EMPTY_SESSION_VIEW);
+  assert.deepEqual(Object.keys(active).sort(), [...viewKeys].sort(), '会话视图与空视图键集完全一致');
+  assert.deepEqual(
+    Object.keys(snapshot).filter(key => viewKeys.includes(key)).sort(),
+    [...viewKeys].sort(),
+    '快照顶层必须覆盖当前视图的全部字段（少一个就是第二份手抄字段表）',
+  );
+  for (const key of viewKeys) {
     assert.equal(snapshot[key], active[key], `snapshot.${key} 必须是当前视图的字段`);
   }
   assert.equal(snapshot.external, active.external);
@@ -143,6 +151,13 @@ test('没有活动会话时，快照顶层就是空视图', async () => {
   }));
   const snapshot = booted.logModel.getSnapshot();
   assert.equal(snapshot.sessions.length, 0);
+  // 空态也必须是整份视图，而不是少了字段的近似物。
+  const viewKeys = Object.keys(EMPTY_SESSION_VIEW);
+  assert.deepEqual(
+    Object.keys(snapshot).filter(key => viewKeys.includes(key)).sort(),
+    [...viewKeys].sort(),
+    '空快照要展开空视图的全部字段',
+  );
   // 快照来自 bundle 内部的空视图，与上面测试直接 import 的源码模块不是同一个
   // realm；这里核对「空快照的会话字段互相是同一个对象」，即确实从一份空视图展开。
   assert.equal(snapshot.lines, snapshot.visibleLines);
