@@ -1,5 +1,5 @@
 import { normalizeSshOptions } from './ssh-options.js';
-import { entryVisible, resolveScope } from './project-scope.js';
+import { GLOBAL_SCOPE, entryVisible, resolveScope } from './project-scope.js';
 import { errorDetails, errorMessage, failure, operationErrorMessage, serviceErrorCode, sessionInfo } from './operation-result.js';
 import { DEFAULT_LOG_READ_MAX_BYTES, MAX_LOG_READ_BYTES, isSafeLogSegment, logSessionBaseName } from './log-archive.js';
 
@@ -879,7 +879,7 @@ export function createSerialLogRpcHandler({
           // session actually holds it. Presence-only states do not hold a port.
           const holdingStates = new Set(['connected', 'connecting', 'flashing', 'resuming']);
           const busyPaths = new Set(
-            service.listSessions({ scope: resolveScope({ level: 'global' }) })
+            service.listSessions({ scope: GLOBAL_SCOPE })
               .filter((info) => info && info.transport !== 'ssh' && holdingStates.has(info.state))
               .map((info) => info.path)
               .filter((path) => typeof path === 'string' && path !== ''),
@@ -1103,7 +1103,7 @@ export function createSerialLogRpcHandler({
             // Out of scope and unknown are the same answer to the caller. The
             // real reason stays in the log, where it cannot be used as an oracle.
             const known = typeof service.getSession === 'function'
-              && service.getSession(validation.value, { scope: resolveScope({ level: 'global' }) }) !== null;
+              && service.getSession(validation.value, { scope: GLOBAL_SCOPE }) !== null;
             logger?.warn?.(
               `[serial-log] session/close not-found: ${known ? 'session belongs to another project' : 'unknown session'} id=${validation.value}`,
             );

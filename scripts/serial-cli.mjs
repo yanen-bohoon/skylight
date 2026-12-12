@@ -560,6 +560,11 @@ async function tail(endpoint, flags) {
     timeoutMs: String(tailTimeout(flags.timeout)),
     maxMatches: String(flags.max ?? 1),
   });
+  // `--dsh-session` 本来就有；不给它就是默认项目（不是全部）。读通道和 status
+  // 一样按同一套作用域过滤，猜一个别项目的 sessionId 读不到内容。
+  if (typeof flags['dsh-session'] === 'string' && flags['dsh-session'] !== '') {
+    params.set('dshSessionId', flags['dsh-session']);
+  }
   const response = await fetch(`${endpoint.url}/stream?${params.toString()}`, {
     headers: { 'x-serial-log-token': endpoint.token },
   });

@@ -1,4 +1,4 @@
-import { entryVisible, scopeAllows } from './project-scope.js';
+import { entryVisible, requireScope } from './project-scope.js';
 
 /**
  * The one place that knows which sessions are open.
@@ -47,33 +47,23 @@ export class SessionRegistry {
   }
 
   /**
-   * The scope a lookup runs in.
+   * Does this entry belong to the lookup's scope?
    *
-   * Omitting it used to mean "no filter", which read as "every project" at
-   * exactly the call sites nobody re-reads. A lookup without a scope is a bug
-   * now; a Host-internal caller that really means every project says so with
-   * `resolveScope({ level: 'global' })`.
+   * `scope` is always a descriptor here: the lookup methods run it through
+   * `requireScope` first, so a bare project key is refused rather than
+   * silently accepted at the one place that would then hide the leak.
+   *
+   * @param {Readonly<object>} entry
+   * @param {{ level: string, projectKey: string }} scope
+   * @returns {boolean}
    */
-  #scopeOf(scope) {
-    if (scope === null || typeof scope !== 'object' || typeof scope.level !== 'string') {
-      throw new TypeError(
-        "SessionRegistry lookups need a scope descriptor; pass resolveScope({ level: 'global' }) to look across projects",
-      );
-    }
-    return scope;
-  }
-
-  /** @param {Readonly<object>} entry @param {unknown} scope */
   #matches(entry, scope) {
-    // A string is a project key from an internal caller; a descriptor carries
-    // the visibility level and is the form every external caller uses.
-    if (typeof scope === 'string') return scopeAllows(entry.meta.projectKey, scope);
     return entryVisible(entry.meta, scope);
   }
 
   /** @returns {Readonly<object> | null} */
   get(id, { scope } = {}) {
-    const resolved = this.#scopeOf(scope);
+    const resolved = requireScope(scope);
     const entry = this.#entries.get(id) ?? null;
     return entry !== null && this.#matches(entry, resolved) ? entry : null;
   }
@@ -96,7 +86,7 @@ export class SessionRegistry {
 
   /** Every entry in open order. */
   entries({ scope } = {}) {
-    const resolved = this.#scopeOf(scope);
+    const resolved = requireScope(scope);
     return [...this.#entries.values()].filter((entry) => this.#matches(entry, resolved));
   }
 

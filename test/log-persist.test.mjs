@@ -1,8 +1,5 @@
 import { test } from 'node:test';
-import { resolveScope } from '../host/project-scope.js';
-
-// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
-const GLOBAL = resolveScope({ level: 'global' });
+import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

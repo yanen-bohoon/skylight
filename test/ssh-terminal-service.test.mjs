@@ -4,10 +4,7 @@ import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
-import { resolveScope } from '../host/project-scope.js';
-
-// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
-const GLOBAL = resolveScope({ level: 'global' });
+import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
 function createTerminalService(overrides = {}) {
   const fake = createFakeTerminalTransportFactory();

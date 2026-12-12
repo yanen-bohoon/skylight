@@ -6,7 +6,7 @@ import { createSerialLogTool } from '../host/agent-tool.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { createSerialLogRpcHandler } from '../host/rpc.js';
-import { DEFAULT_PROJECT_KEY, resolveProjectKey, resolveScope, scopeAllows } from '../host/project-scope.js';
+import { DEFAULT_PROJECT_KEY, GLOBAL_SCOPE, resolveProjectKey, resolveScope, scopeAllows } from '../host/project-scope.js';
 
 /**
  * Project isolation for both halves.
@@ -71,10 +71,18 @@ function fakeSerialSession(options, events) {
   const session = {
     async open() {},
     async close() { events.push(`close:${options.id}`); },
-    getInfo: () => ({ id: options.id, path: options.path, baudRate: options.baudRate ?? 115200, kind: 'native' }),
+    getInfo: () => ({
+      id: options.id,
+      path: options.path,
+      baudRate: options.baudRate ?? 115200,
+      kind: 'native',
+      ...options.stableId === undefined ? {} : { stableId: options.stableId },
+    }),
     getState: () => 'connected',
     subscribe: () => () => {},
     getSnapshot: () => ({ lines: [{ text: `boot ${options.id}` }] }),
+    // wait-online 用它判断「设备已经在线」；假会话始终在线，用例只关心落点。
+    async waitForOnline() { return { online: true, state: 'connected' }; },
     async write(data) {
       events.push(`write:${options.id}`);
       return { bytesWritten: Buffer.byteLength(String(data)) };
@@ -107,7 +115,6 @@ function createSerialService() {
 }
 
 const scopeOf = (projectKey) => resolveScope({ level: 'project', projectKey });
-const GLOBAL_SCOPE = resolveScope({ level: 'global' });
 
 async function openSerialIn(service, projectKey, path) {
   return service.open({ path, baudRate: 115200, projectKey });
@@ -458,6 +465,62 @@ test('project scope: RPC close cannot close an SSH terminal of another project',
 
   const allowed = await handler('session/close', { sessionId: idB, projectKey: PROJECT_B }, undefined, {});
   assert.equal(allowed.ok, true);
+
+  await service.dispose();
+});
+
+test('project scope: a serial stream subscription is scoped like any other read', async () => {
+  const { service } = createSerialService();
+  await openSerialIn(service, PROJECT_A, 'COM1');
+  const b = await openSerialIn(service, PROJECT_B, 'COM2');
+  const idB = b.getInfo().id;
+  const isNotFound = (error) => error?.code === 'session/not-found';
+
+  assert.throws(
+    () => service.subscribe(idB, () => {}, { scope: scopeOf(PROJECT_A) }),
+    isNotFound,
+    'a guessed serial id must not open a stream across projects',
+  );
+
+  const unsubscribe = service.subscribe(idB, () => {}, { scope: scopeOf(PROJECT_B) });
+  assert.equal(typeof unsubscribe, 'function', 'the owning project can still stream its serial lines');
+  unsubscribe();
+
+  await service.dispose();
+});
+
+test('project scope: wait-online lands the new session in the caller project', async () => {
+  const { service } = createSerialService();
+  const resolveCallerScope = (dshSessionId) => (dshSessionId === 'dsh-a' ? PROJECT_A : null);
+  const tool = createSerialSessionTool({ service, resolveCallerScope });
+  const exec = { session: { id: 'dsh-a' } };
+
+  const first = await tool.execute(
+    { action: 'wait-online', presencePolicy: 'intermittent', stableId: 'stable-a' },
+    exec,
+  );
+  assert.equal(first.ok, true);
+  assert.equal(first.created, true);
+  const id = first.session.id;
+  assert.deepEqual(
+    service.listSessions({ scope: scopeOf(PROJECT_A) }).map((entry) => entry.id),
+    [id],
+    'the session the agent opened is visible in the agent project',
+  );
+  assert.equal(service.listSessions({ scope: scopeOf('project-c') }).length, 0);
+
+  const status = await tool.execute({ action: 'status' }, exec);
+  assert.equal(status.session?.id, id, 'status sees the session wait-online just opened');
+  const written = await tool.execute({ action: 'write', data: 'x' }, exec);
+  assert.equal(written.ok, true, 'write can reach the session wait-online just opened');
+
+  const second = await tool.execute(
+    { action: 'wait-online', presencePolicy: 'intermittent', stableId: 'stable-a' },
+    exec,
+  );
+  assert.equal(second.created, false, 'a second wait-online reuses the session instead of opening another');
+  assert.equal(second.session.id, id);
+  assert.equal(service.listSessions({ scope: scopeOf(PROJECT_A) }).length, 1);
 
   await service.dispose();
 });

@@ -4,10 +4,7 @@ import { SerialLogService } from '../host/serial-service.js';
 import { createSerialLogTool } from '../host/agent-tool.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
-import { resolveScope } from '../host/project-scope.js';
-
-// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
-const GLOBAL = resolveScope({ level: 'global' });
+import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
 class FakeTransport {
   constructor() {

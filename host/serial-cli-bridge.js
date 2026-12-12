@@ -538,6 +538,31 @@ export function createSerialCliBridge({
       return;
     }
 
+    // The read path is a read: `tail` used to subscribe to every serial line in
+    // the Host and filter by id, so a guessed id in another project still
+    // streamed that project's content. The scope is derived exactly like /rpc,
+    // and the session has to be found inside it before any subscription exists.
+    let scope;
+    try {
+      const dshSessionId = url.searchParams.get('dshSessionId') ?? '';
+      const derived = typeof resolveCallerScope === 'function' ? resolveCallerScope(dshSessionId) : null;
+      const namedKey = url.searchParams.get('projectKey');
+      scope = resolveScope({
+        projectKey: typeof derived === 'string' && derived !== '' ? derived : namedKey ?? undefined,
+        dshSessionId,
+      });
+    } catch (error) {
+      sendJson(response, 400, failure('cli/invalid-argument', error instanceof Error ? error.message : String(error)));
+      return;
+    }
+    const target = typeof service.findSerialSession === 'function'
+      ? service.findSerialSession({ sessionId, scope })
+      : (typeof service.getSession === 'function' ? service.getSession(sessionId, { scope }) : null);
+    if (target === null || target === undefined) {
+      sendJson(response, 404, failure('session/not-found', sessionNotFoundCopy(sessionId)));
+      return;
+    }
+
     response.writeHead(200, {
       'content-type': 'application/x-ndjson; charset=utf-8',
       'cache-control': 'no-store',

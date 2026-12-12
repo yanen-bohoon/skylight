@@ -6,10 +6,7 @@ import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh-terminal-stream.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { fakeReact, loadEntry } from './client-harness.mjs';
-import { resolveScope } from '../host/project-scope.js';
-
-// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
-const GLOBAL = resolveScope({ level: 'global' });
+import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

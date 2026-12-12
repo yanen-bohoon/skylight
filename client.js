@@ -115,6 +115,32 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The one "every project" scope. Host-internal bookkeeping writes it out at the
+     * call site, so an omission cannot read as "all projects" and there is exactly
+     * one spelling of the intent.
+     */
+    const GLOBAL_SCOPE = resolveScope({ level: 'global' });
+
+    /**
+     * The scope a session lookup runs in, or a `TypeError`.
+     *
+     * Omitting a scope used to mean "no filter"; that is the shape that reads as
+     * "every project" at exactly the call sites nobody re-reads. Host-internal
+     * callers that really mean every project pass `GLOBAL_SCOPE`.
+     *
+     * @param {unknown} scope
+     * @returns {Readonly<{ level: string, projectKey: string, dshSessionId: string | null }>}
+     */
+    function requireScope(scope) {
+      if (scope === null || typeof scope !== 'object' || typeof scope.level !== 'string') {
+        throw new TypeError(
+          "session lookups need a scope descriptor; pass GLOBAL_SCOPE (resolveScope({ level: 'global' })) to look across projects",
+        );
+      }
+      return scope;
+    }
+
+    /**
      * Does a record belong to the caller's scope?
      *
      * `global` answers yes without looking at the record. `session` requires an

@@ -242,6 +242,10 @@ async function waitOnline({ service, values, exec, scope }) {
           stableId: values.stableId,
           presencePolicy: 'intermittent',
           waitForDeviceMs: 0,
+          // 落点要跟着调用方项目走：否则自己开的会话落在默认项目，随后
+          // status/write 被隔离挡住，再调一次 wait-online 还会重复开门。
+          projectKey: scope.projectKey,
+          ...scope.dshSessionId === null ? {} : { dshSessionId: scope.dshSessionId },
           ...values.absenceTimeoutMs === undefined ? {} : { absenceTimeoutMs: values.absenceTimeoutMs },
           ...values.reconnectDelaysMs === undefined ? {} : { reconnectDelaysMs: values.reconnectDelaysMs },
         });

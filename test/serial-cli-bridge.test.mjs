@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createSerialCliBridge, stripAnsi } from '../host/serial-cli-bridge.js';
+import { SerialLogService } from '../host/serial-service.js';
 
 function createFakeService() {
   const sessions = new Map();
@@ -216,6 +217,84 @@ test('serial CLI bridge: stream rejects a zero or permanent timeout', async () =
     void service;
   } finally {
     await bridge.dispose();
+  }
+});
+
+/**
+ * `tail` 是读通道：它必须和 /rpc 走同一套作用域，否则「列表挡住了、猜个 id
+ * 照样能读到行内容」。
+ */
+function createScopedSerialService() {
+  let next = 0;
+  const service = new SerialLogService({
+    createSession: (options) => {
+      const listeners = new Set();
+      const session = {
+        async open() {},
+        async close() {},
+        getInfo: () => ({
+          id: options.id,
+          path: options.path,
+          baudRate: options.baudRate ?? 115200,
+          kind: 'native',
+          state: 'connected',
+        }),
+        getState: () => 'connected',
+        getSnapshot: () => ({ lines: [] }),
+        subscribe(listener) {
+          listeners.add(listener);
+          listener({ type: 'snapshot', session: session.getInfo(), lines: [] });
+          return () => listeners.delete(listener);
+        },
+        async write() { return { bytesWritten: 1 }; },
+        emit(text) {
+          for (const listener of [...listeners]) listener({ type: 'data', lines: [{ text }] });
+        },
+      };
+      return session;
+    },
+    idFactory: () => `serial-${++next}`,
+  });
+  return service;
+}
+
+test('serial CLI bridge: tail only streams sessions of the caller project', async () => {
+  const service = createScopedSerialService();
+  const discoveryFile = path.join(os.tmpdir(), `dsh-serial-log-cli-test-${randomUUID()}.json`);
+  const bridge = createSerialCliBridge({
+    service,
+    discoveryFile,
+    resolveCallerScope: (dshSessionId) => ({ 'dsh-a': 'project-a', 'dsh-b': 'project-b' })[dshSessionId] ?? null,
+  });
+  const endpoint = await bridge.ready;
+  try {
+    const a = await service.open({ path: 'COM1', baudRate: 115200, projectKey: 'project-a' });
+    await service.open({ path: 'COM2', baudRate: 115200, projectKey: 'project-b' });
+    const id = a.getInfo().id;
+    const query = new URLSearchParams({ sessionId: id, pattern: 'SECRET', timeoutMs: '5000' });
+    const headers = { 'x-serial-log-token': endpoint.token };
+
+    // 另一个项目的 caller：一帧都不该拿到。
+    const cross = await fetch(`${endpoint.url}/stream?${query}&dshSessionId=dsh-b`, { headers });
+    assert.equal(cross.status, 404);
+    const denied = await cross.json();
+    assert.equal(denied.error.code, 'session/not-found');
+
+    // 没声明项目的 caller：默认项目，同样读不到别的项目。
+    const unscoped = await fetch(`${endpoint.url}/stream?${query}`, { headers });
+    assert.equal(unscoped.status, 404);
+    assert.equal((await unscoped.json()).error.code, 'session/not-found');
+
+    // 本项目：照常出帧。
+    const own = await fetch(`${endpoint.url}/stream?${query}&dshSessionId=dsh-a`, { headers });
+    assert.equal(own.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    a.emit('SECRET-LINE-OF-PROJECT-A');
+    const frames = (await own.text()).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    assert.ok(frames.some((frame) => frame.type === 'match' && frame.line.text === 'SECRET-LINE-OF-PROJECT-A'));
+  } finally {
+    await bridge.dispose();
+    await service.dispose();
   }
 });
 

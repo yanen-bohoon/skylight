@@ -4,10 +4,7 @@ import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh
 import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
-import { resolveScope } from '../host/project-scope.js';
-
-// 显式作用域：Host 内部看全部就得这么写，缺 scope 是 TypeError。
-const GLOBAL = resolveScope({ level: 'global' });
+import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
 class FakeSocket {
   constructor() {

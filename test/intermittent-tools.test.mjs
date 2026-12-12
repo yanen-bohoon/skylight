@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialLogTool } from '../host/agent-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
+import { DEFAULT_PROJECT_KEY } from '../host/project-scope.js';
 
 const FIRMWARE = Buffer.from('intermittent-firmware');
 
@@ -185,6 +186,9 @@ test('serial_session wait-online opens a pending session when only a stableId is
     stableId: 'tool-stable',
     presencePolicy: 'intermittent',
     waitForDeviceMs: 0,
+    // A session opened by wait-online must land in the caller's project; an
+    // execution context with no project is the default project, never none.
+    projectKey: DEFAULT_PROJECT_KEY,
   }]);
 });
 

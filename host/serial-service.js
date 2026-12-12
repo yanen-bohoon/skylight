@@ -1,5 +1,5 @@
 import { SerialSession, SerialSessionError } from './serial-session.js';
-import { resolveProjectKey, resolveScope } from './project-scope.js';
+import { GLOBAL_SCOPE, requireScope, resolveProjectKey } from './project-scope.js';
 import { ChildProcessSerialTransport } from './serial-transport.js';
 import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
@@ -13,27 +13,6 @@ import { Ssh2PtyTransport } from './ssh-pty.js';
  * `getActiveSshTerminalSession({ scope })`.
  */
 import { originForChannel, resolveSessionOrigin } from './session-origin.js';
-
-/**
- * Host-internal "every project": the bookkeeping paths manage sessions the Host
- * already owns (persisting, archiving, presence, teardown) rather than acting
- * for a caller. It is spelled out at each lookup so an omission cannot read as
- * "all projects".
- */
-const GLOBAL_SCOPE = resolveScope({ level: 'global' });
-
-/**
- * 会话查找必须由调用方先解析作用域再往下传。缺了就是 bug——静默落默认项目
- * 或落「全部」都是下一次越界事故的起点。
- */
-function requireScope(scope) {
-  if (scope === null || typeof scope !== 'object' || typeof scope.level !== 'string') {
-    throw new TypeError(
-      "session lookups need a scope descriptor; pass resolveScope({ level: 'global' }) to look across projects",
-    );
-  }
-  return scope;
-}
 
 function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, createdAt } = {}, now = Date.now()) {
   const meta = {};

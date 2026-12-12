@@ -233,11 +233,14 @@ test('architecture: the project-scope rule lives only in project-scope.js', () =
     const source = readFileSync(file, 'utf8');
     if (source.includes("'io-workbench-default'")) offenders.push(`${relative} repeats DEFAULT_PROJECT_KEY`);
     if (source.includes('RESERVED_PROJECT_KEYS')) offenders.push(`${relative} repeats the reserved-key set`);
+    // The "a lookup needs a scope" rule has one sentence and one implementation;
+    // a second copy in another module is how the two drift apart.
+    if (source.includes('lookups need a scope descriptor')) offenders.push(`${relative} repeats the scope-required rule`);
   }
   assert.deepEqual(
     offenders,
     [],
-    'import from host/project-scope.js instead of restating what a project key is',
+    'import from host/project-scope.js instead of restating what a project key or a scope is',
   );
 });
 
@@ -257,40 +260,99 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
 });
 
 /**
- * Every lookup against the session registry is written on one line and names its
- * scope. A new unscoped lookup is the leak this guard exists for: it would read
- * as "every project" at exactly the place nobody re-reads.
+ * Every lookup against the session registry is written as one direct call whose
+ * argument list names its scope. Two bypasses a name-based guard would miss are
+ * covered on purpose: aliasing the registry (`const r = this.#registry`) moves
+ * the check out of sight, and a multi-line argument list hides it on a later
+ * line — so the arguments are read with a paren matcher, not a single-line regex.
  *
- * Host-internal "all" is spelled out as `resolveScope({ level: 'global' })`.
+ * Host-internal "all" is spelled out as `GLOBAL_SCOPE`.
  */
+const stripJsComments = (source) => source
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+
+/** The argument text of the call whose '(' sits at `open`, parens balanced. */
+function callArgsOf(source, open) {
+  let depth = 0;
+  let quote = null;
+  for (let index = open; index < source.length; index += 1) {
+    const char = source[index];
+    if (quote !== null) {
+      if (char === '\\') index += 1;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      continue;
+    }
+    if (char === '(') depth += 1;
+    else if (char === ')') {
+      depth -= 1;
+      if (depth === 0) return source.slice(open + 1, index);
+    }
+  }
+  return '';
+}
+
 test('architecture: every session-registry lookup carries a scope', () => {
-  const lookup = /#registry\.(?:get|ofKind|session|sessionOfKind|entries|byKind|active)\(([^\n]*)/g;
   const offenders = [];
   for (const file of hostFiles()) {
-    const source = readFileSync(file, 'utf8');
-    for (const match of source.matchAll(lookup)) {
-      if (!match[1].includes('scope')) offenders.push(`${relOf(file)}: #registry.${match[1].trim()}`);
+    const source = stripJsComments(readFileSync(file, 'utf8'));
+    // `#registry` may only be dereferenced as `#registry.method(...)`. An alias
+    // like `const r = this.#registry` is how a scope check gets moved away from
+    // the one place this guard can see.
+    for (const match of source.matchAll(/#registry(?!\s*=[^=])(?!\.[A-Za-z]+\()/g)) {
+      void match;
+      offenders.push(`${relOf(file)}: #registry is dereferenced somewhere other than #registry.method(...)`);
+    }
+    for (const match of source.matchAll(/#registry\.(get|ofKind|session|sessionOfKind|entries|byKind|active)\(/g)) {
+      const args = callArgsOf(source, match.index + match[0].length - 1);
+      if (!/\bscope\b/.test(args)) {
+        offenders.push(`${relOf(file)}: #registry.${match[1]}(${args.trim().slice(0, 60)})`);
+      }
     }
   }
   assert.deepEqual(
-    offenders,
+    [...new Set(offenders)],
     [],
-    "pass a scope descriptor; use resolveScope({ level: 'global' }) where the Host really means every project",
+    "pass a scope descriptor; use GLOBAL_SCOPE where the Host really means every project",
   );
 });
 
-test('architecture: finding a serial session has exactly one entry', () => {
-  const source = readFileSync(path.join(ROOT, 'host/serial-service.js'), 'utf8');
-  assert.ok(source.includes('findSerialSession('), 'findSerialSession is the serial lookup funnel');
+test('architecture: nothing else may answer "which serial session?"', () => {
+  const bannedName = /\b\w*Active\w*Serial\w*\b|\b\w*Serial\w*Active\w*\b/g;
+  const offenders = [];
+  for (const file of hostFiles()) {
+    const source = stripJsComments(readFileSync(file, 'utf8'));
+    // A differently named helper is the bypass a name-specific guard misses;
+    // any identifier mixing "Active" and "Serial" is a second entry point.
+    for (const match of source.matchAll(bannedName)) offenders.push(`${relOf(file)}: ${match[0]}`);
+    // "The latest serial session" may only be asked for in findSerialSession,
+    // i.e. never by sorting/plucking `byKind(SESSION_KINDS.SERIAL)` yourself.
+    for (const match of source.matchAll(/byKind\(SESSION_KINDS\.SERIAL[^\n]*/g)) {
+      if (/\.at\(-1\)|\.slice\(-1\)|length\s*-\s*1/.test(match[0])) {
+        offenders.push(`${relOf(file)}: latest serial session outside findSerialSession`);
+      }
+    }
+  }
+  const serialService = readFileSync(path.join(ROOT, 'host/serial-service.js'), 'utf8');
+  assert.ok(serialService.includes('findSerialSession('), 'findSerialSession is the serial lookup funnel');
   assert.ok(
-    !source.includes('getActiveSession'),
+    !serialService.includes('getActiveSession'),
     'a second "which serial session?" entry point is how a lookup forgets its scope; use findSerialSession({ scope })',
   );
-  const activeSerialLookups = [...source.matchAll(/#registry\.active\(SESSION_KINDS\.SERIAL/g)];
+  const latestSerialLookups = [...serialService.matchAll(/#registry\.active\(SESSION_KINDS\.SERIAL/g)];
   assert.equal(
-    activeSerialLookups.length,
+    latestSerialLookups.length,
     1,
     'only findSerialSession may ask the registry for "the latest serial session"',
+  );
+  assert.deepEqual(
+    [...new Set(offenders)],
+    [],
+    'findSerialSession({ scope }) is the one way to ask; delete the second helper or sorting',
   );
 });
 

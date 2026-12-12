@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SessionRegistry, SESSION_KINDS } from '../host/session-registry.js';
-import { resolveScope } from '../host/project-scope.js';
+import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
 
 const fakeSession = (id) => ({ id, getInfo: () => ({ id }) });
 
 // Every lookup names its scope. "All projects" is a scope you write out, never
 // an omission: the registry throws on a missing one.
-const GLOBAL = resolveScope({ level: 'global' });
+const GLOBAL = GLOBAL_SCOPE;
 
 const add = (registry, id, kind = SESSION_KINDS.SERIAL) => registry.add({
   id,
