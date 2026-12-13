@@ -2,6 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as face from '../host/mcp-face.js';
 import * as protocol from '../host/protocol.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { createHostServer } from '../host/host-server.js';
+import { failure } from '../host/operation-result.js';
 
 /**
  * MCP 面（契约 §4.7、§9.1 第 8 条、§9.3「MCP 面不变」）的唯一一份定义。
@@ -250,4 +254,108 @@ test('init: serverInfo.version is 0.2.0 and protocolVersion stays a date string'
   assert.equal(typeof protocol.PROTOCOL_VERSION, 'number');
   assert.deepEqual([...face.PROTOCOL_VERSIONS], [...protocol.MCP_PROTOCOL_VERSIONS]);
   assert.deepEqual(init.capabilities, { tools: { listChanged: false } });
+});
+
+/* ─────────────────────────── 主机 `POST /mcp`（U21） ─────────────────────────── */
+
+/** 43 字符 base64url 的假 root token（与 `app/announce.mjs` 生成的一致）。 */
+const HTTP_ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 23 + 7) & 0xff)).toString('base64url');
+
+/** 空会话服务：`serial_status` / `sessions.list` 不需要真设备。 */
+const emptySessions = () => ({ listSessions: () => [], getSession: () => null, getState: () => null, getStats: () => null });
+
+/** 真 HTTP 的 `/mcp`：注册表与分派器按生产形状装配，只有服务是空桩。 */
+async function startMcpHost(t) {
+  const clients = new ClientRegistry({ rootToken: HTTP_ROOT_TOKEN });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: emptySessions() } });
+  const host = createHostServer({ dispatcher, clientRegistry: clients });
+  const port = await host.listen();
+  t.after(() => host.close());
+  return `http://127.0.0.1:${port}${protocol.ENDPOINTS.MCP}`;
+}
+
+/** 一次 `/mcp` 调用；`NO_TOKEN` 表示故意不带令牌（`undefined` 会触发默认参数）。 */
+const NO_TOKEN = Symbol('no token');
+function postMcp(url, message, token = HTTP_ROOT_TOKEN) {
+  const suffix = token === NO_TOKEN ? '' : `?${protocol.TOKEN_QUERY}=${encodeURIComponent(token)}`;
+  return fetch(`${url}${suffix}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: typeof message === 'string' ? message : JSON.stringify(message),
+  });
+}
+
+test('http: /mcp answers tools/list identically to the proxy', async (t) => {
+  const url = await startMcpHost(t);
+  const response = await postMcp(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.jsonrpc, '2.0');
+  assert.equal(body.id, 1);
+  // stdio 代理把 `face.TOOLS` 原样交出去；HTTP 这一份必须与它逐字相等（名字、必填、枚举一个不差）。
+  assert.deepEqual(body.result.tools, face.TOOLS);
+  assert.deepEqual(body.result.tools.map((tool) => tool.name), [...face.TOOL_NAMES]);
+  assert.ok(!body.result.tools.some((tool) => tool.name === 'serial.flash'), 'serial.flash 不是 MCP 工具');
+});
+
+test('http: /mcp without a token answers host/unauthorized with HTTP 401, and so does a wrong token', async (t) => {
+  const url = await startMcpHost(t);
+  for (const token of [NO_TOKEN, 'x'.repeat(43)]) {
+    const response = await postMcp(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, token);
+    assert.equal(response.status, 401);
+    const body = await response.json();
+    assert.equal(body.error.code, 'host/unauthorized');
+    assert.ok(!JSON.stringify(body).includes(HTTP_ROOT_TOKEN), '令牌绝不出现在错误里');
+  }
+});
+
+test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t) => {
+  const url = await startMcpHost(t);
+
+  // ① 协议错误：未知工具在 stdio 与 HTTP 都是 -32602（工具名不落适配层）。
+  const unknownTool = await (await postMcp(url, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'serial_flash', arguments: {} },
+  })).json();
+  assert.equal(unknownTool.error.code, -32602);
+
+  // ② 工具参数错：两条路径都由工具层（mcp-face.argumentProblem）出 `tool/invalid-arguments`，载荷逐字相等。
+  const args = { sessionId: 'serial-1' };
+  const tool = face.TOOLS.find((entry) => entry.name === 'serial_write');
+  const problem = face.argumentProblem(tool.inputSchema, args);
+  const stdio = face.mcpResult(failure('tool/invalid-arguments', `${tool.name}: ${problem}`), tool.name);
+  const http = await (await postMcp(url, {
+    jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'serial_write', arguments: args },
+  })).json();
+  assert.equal(http.result.isError, true);
+  assert.deepEqual(JSON.parse(http.result.content[0].text), JSON.parse(stdio.content[0].text));
+  assert.equal(JSON.parse(http.result.content[0].text).error.code, 'tool/invalid-arguments');
+
+  // ③ 未知方法同 stdio：-32601（通知类方法不在此列，它们被静默吸收）。
+  const unknownMethod = await (await postMcp(url, {
+    jsonrpc: '2.0', id: 4, method: 'resources/list',
+  })).json();
+  assert.equal(unknownMethod.error.code, -32601);
+});
+
+test('http: tools/call runs through the host action dispatcher', async (t) => {
+  const url = await startMcpHost(t);
+  const response = await postMcp(url, {
+    jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'serial_status', arguments: {} },
+  });
+  const body = await response.json();
+  const payload = JSON.parse(body.result.content[0].text);
+  assert.equal(payload.ok, true, 'serial_status 走的是 host.status 动作，不是 /mcp 自己的实现');
+  assert.deepEqual(payload.sessions, []);
+  assert.equal(payload.host.protocol, protocol.PROTOCOL_VERSION);
+  assert.equal(body.result.isError, undefined);
+});
+
+test('http: initialize answers with the mcp-face initializeResult', async (t) => {
+  const url = await startMcpHost(t);
+  const requested = '2024-11-05';
+  const body = await (await postMcp(url, {
+    jsonrpc: '2.0', id: 6, method: 'initialize', params: { protocolVersion: requested },
+  })).json();
+  assert.deepEqual(body.result, face.initializeResult({ protocolVersion: requested }));
+  assert.equal(body.result.serverInfo.version, '0.2.0');
 });

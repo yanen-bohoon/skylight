@@ -2,9 +2,9 @@
  * 主机自己的 HTTP/WS 服务器（§4.1 端点表）。
  *
  * 只做传输：监听 `127.0.0.1` 的临时端口（内核分配，实际端口只出现在发现文件里）、解析请求、
- * 挑令牌、把动作交给 `host/actions.js` 的分派器，再把结果包成 §4.1 的信封。路由知识只有四条：
- * `/health` 免 token、`/rpc` 要 token、`/client/register` 只认 root token、`/events` 是 WS upgrade
- * （`?token=`）。业务判断一律不在这里。
+ * 挑令牌、把动作交给 `host/actions.js` 的分派器，再把结果包成 §4.1 的信封。路由知识只有五条：
+ * `/health` 免 token、`/rpc` 要 token、`/mcp` 要 token（`?token=`）、`/client/register` 只认
+ * root token、`/events` 是 WS upgrade（`?token=`）。业务判断一律不在这里。
  *
  * `clientTokenOf(req)` 是**本文件内的纯读取辅助函数**（§4.1 v5-3）：只提取、不校验、不查表、
  * 不抛越权错，缺失返回 `undefined`。校验与解析交给 `client-registry.scopeOf()`，那是唯一授权点。
@@ -26,6 +26,13 @@ import {
   VALIDATION_FAILED_CODE,
 } from './protocol.js';
 import { failure, operationErrorMessage } from './operation-result.js';
+import {
+  argumentProblem,
+  initializeResult,
+  mcpResult,
+  rpcRequest,
+  TOOLS,
+} from './mcp-face.js';
 import { resolveProjectKey } from './project-scope.js';
 import { registerSerialLogStream } from './stream.js';
 import { registerSshTerminalStream } from './ssh-terminal-stream.js';
@@ -36,6 +43,16 @@ export const STATUS_BAD_REQUEST = 400;
 export const STATUS_UNAUTHORIZED = 401;
 export const STATUS_NOT_FOUND = 404;
 export const STATUS_INTERNAL = 500;
+
+/** `/mcp` 的通知（无 id）没有响应体：stdio 代理同款"静默吸收"，HTTP 用 204 收尾。 */
+const STATUS_NO_CONTENT = 204;
+
+/** JSON-RPC 2.0 协议错误码：与 stdio 代理逐字一致；工具参数错不走这里（由 `mcp-face` 出）。 */
+const JSONRPC_PARSE_ERROR = -32700;
+const JSONRPC_INVALID_REQUEST = -32600;
+const JSONRPC_METHOD_NOT_FOUND = -32601;
+const JSONRPC_INVALID_PARAMS = -32602;
+const JSONRPC_INTERNAL_ERROR = -32603;
 
 /** 令牌不对的码（`client-registry.scopeOf` 的同一个码）。 */
 const UNAUTHORIZED_CODE = 'host/unauthorized';
@@ -109,6 +126,10 @@ export function hostVersion() {
 
 /** 令牌不对的固定文案：不带任何令牌片段（§6 安全复核）。 */
 const unauthorizedFailure = () => failure(UNAUTHORIZED_CODE, 'token is missing, unknown, or revoked');
+
+/** 一条 JSON-RPC 响应：成功带 `result`，协议错误带 `error`（与 stdio 代理逐字同形）。 */
+const mcpReply = (id, result) => ({ jsonrpc: '2.0', id, result });
+const mcpProtocolError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
 /** 路径部分；坏 URL 按 `/` 处理（交给下面的 404）。 */
 function pathnameOf(request) {
@@ -286,6 +307,100 @@ export function createHostServer({
     return sendJson(response, actionHttpStatus(result), result);
   }
 
+  /* ── `/mcp`：JSON-RPC over HTTP，一问一答（§4.1、§4.7） ── */
+
+  /**
+   * 一条 JSON-RPC 消息 → 一条响应；stdio 代理会静默吸收的通知返回 null。
+   *
+   * 方法与工具面全部取自 `host/mcp-face.js`（与 stdio 代理同一份定义）。工具参数只由那里的
+   * `argumentProblem` 判一次；工具调用交给主机分派器（与 `/rpc` 同一条路），这里不另做校验。
+   */
+  async function answerMcpMessage(message, token) {
+    if (message === null || typeof message !== 'object' || Array.isArray(message)) {
+      return mcpProtocolError(null, JSONRPC_INVALID_REQUEST, 'invalid request');
+    }
+    const isRequest = Object.hasOwn(message, 'id');
+    const { id, method, params } = message;
+    if (typeof method !== 'string') {
+      return isRequest ? mcpProtocolError(id, JSONRPC_INVALID_REQUEST, 'invalid request: missing method') : null;
+    }
+    switch (method) {
+      case 'initialize':
+        return mcpReply(id, initializeResult(params));
+      case 'ping':
+        return mcpReply(id, {});
+      case 'tools/list':
+        return mcpReply(id, { tools: TOOLS });
+      case 'tools/call':
+        return callMcpTool(id, params, token);
+      default:
+        // 通知类方法（initialized / cancelled / progress）一律静默吸收，未知请求才报 -32601。
+        return isRequest && !method.startsWith('notifications/')
+          ? mcpProtocolError(id, JSONRPC_METHOD_NOT_FOUND, `unknown method ${method}`)
+          : null;
+    }
+  }
+
+  /** 一次工具调用：结果与错误形状由 `mcp-face` 的 `mcpResult` 统一（与 stdio 代理逐字一致）。 */
+  async function callMcpTool(id, params, token) {
+    const args = params?.arguments ?? {};
+    const tool = TOOLS.find((entry) => entry.name === params?.name);
+    if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
+    const problem = argumentProblem(tool.inputSchema, args);
+    if (problem !== null) {
+      // 工具层判的参数错不落主机：码固定 `tool/invalid-arguments`，与 stdio 代理同一条路。
+      return mcpReply(id, mcpResult(failure('tool/invalid-arguments', `${tool.name}: ${problem}`), tool.name));
+    }
+    if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
+      // 主机内部缺陷也必须以错误收场，绝不回一个假的 ok。
+      return mcpReply(id, mcpResult(failure(INTERNAL, '动作面尚未装配'), tool.name));
+    }
+    try {
+      const result = await dispatcher.dispatch(
+        { ...rpcRequest(tool.name, args), client: { kind: 'mcp' } },
+        { token },
+      );
+      return mcpReply(id, mcpResult(result, tool.name));
+    } catch (error) {
+      // 分派器自己抛了（连信封都没拼出来）：与 stdio 的未捕获异常同码 -32603。
+      return mcpProtocolError(id, JSONRPC_INTERNAL_ERROR, operationErrorMessage(error));
+    }
+  }
+
+  /**
+   * `/mcp`：令牌只从 `clientTokenOf` 提取，校验交给唯一授权点 `scopeOf`（缺失/不符 → 401）。
+   * 请求体就是分帧：一条消息进、一条响应出；通知没有响应体，回 204。
+   */
+  async function handleMcp(request, response) {
+    const token = clientTokenOf(request);
+    if (scopeOfToken(token) === null) {
+      return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
+    }
+
+    let raw;
+    try {
+      raw = await readBody(request);
+    } catch (error) {
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
+    }
+
+    let message;
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      // 与 stdio 相同：解析失败是 JSON-RPC 的 -32700，不是 HTTP 的领域失败。
+      return sendJson(response, STATUS_OK, mcpProtocolError(null, JSONRPC_PARSE_ERROR, 'parse error'));
+    }
+
+    const answer = await answerMcpMessage(message, token);
+    if (answer === null) {
+      response.writeHead(STATUS_NO_CONTENT, { connection: 'close' });
+      response.end();
+      return null;
+    }
+    return sendJson(response, STATUS_OK, answer);
+  }
+
   async function handleRegister(request, response) {
     const token = clientTokenOf(request);
     // 注册只验 root token（§4.1 K3 第 5 条）：用唯一授权点判，不自己比字符串。
@@ -438,8 +553,9 @@ export function createHostServer({
     const pathname = pathnameOf(request);
     if (request.method === 'GET' && pathname === ENDPOINTS.HEALTH) return handleHealth(response);
     if (request.method === 'POST' && pathname === ENDPOINTS.RPC) return handleRpc(request, response);
+    if (request.method === 'POST' && pathname === ENDPOINTS.MCP) return handleMcp(request, response);
     if (request.method === 'POST' && pathname === ENDPOINTS.CLIENT_REGISTER) return handleRegister(request, response);
-    // `/mcp` 由 U21 接；`/events` 与两条流是 upgrade，不走这里。
+    // `/events` 与两条流是 upgrade，不走这里。
     return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, `没有这个路由：${request.method} ${pathname}`));
   }
 

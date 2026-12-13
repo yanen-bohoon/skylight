@@ -89,6 +89,26 @@ export class SerialLogService {
   #presenceTimer = null;
   // 落盘归档：行在装配出来的那一刻就进它的写队列，和界面订阅无关。
   #logArchive = null;
+  // 事件总线（可选）：状态迁移只在真实迁移点发，动作层不补发（§4.5「事件与动作同源」）。
+  #events = null;
+  /**
+   * `closingFor`（§3.4 表尾 / S9）：受理关闭之后、关闭完成之前置位，读口据此报 `closing`。
+   * 值记的是"关闭前那一个公开状态"——T11 回滚要回到它，T11b 则固定落到 `error`。
+   */
+  #closingFor = new Map();
+  /** 打开在飞的会话 id（T1 受理 → T2/T3 落地）：读口报 `opening`，不报 `closed`。 */
+  #openingFor = new Set();
+  /**
+   * T11 回滚：关闭失败之后，会话自己会落成 `error`，但契约说的是"回到关闭前状态
+   * （`open` 或 `error`）"——所以受理时记下关闭前状态，失败后由它接管读口。
+   */
+  #rollbackFor = new Map();
+  /**
+   * 写动作单飞（§4.1 通则 2）：同一个 `sessionId` 上的 `close`/`retry`/`rename` 同时只跑一个，
+   * 重复请求挂到在飞的那次上、共用其结果。键是裸 `sessionId`——跨动作也要互斥，
+   * 所以不能按 (项目, 动作) 分开记。
+   */
+  #inflight = new Map();
 
   constructor({
     createSession,
@@ -199,6 +219,175 @@ export class SerialLogService {
     return this.#logArchive;
   }
 
+  /**
+   * 事件总线（`host/host-events.js` 的 `HostEvents`，由组合根注入）。
+   *
+   * **事件与动作同源**（§4.5 末段）：T1/T2/T3/T10 由**服务**在真实迁移点发出，动作层不许
+   * 自己补发——一次内部重连（`connected→reconnecting→connected`）不经过任何动作，只有挂在
+   * 服务上才发得出来。发事件是通知，不是结果：总线缺席就静默跳过。
+   *
+   * @param {{ publish: Function } | null} events
+   */
+  setEvents(events) {
+    this.#events = events !== null && typeof events === 'object' && typeof events.publish === 'function' ? events : null;
+  }
+
+  /** 投影的单条出口（`listSessions` 的同一条路），事件只带这一份形状，不另拼。 */
+  #projectionOf(sessionId) {
+    return this.listSessions({ scope: GLOBAL_SCOPE }).find((entry) => entry.id === sessionId) ?? null;
+  }
+
+  /**
+   * 发一条迁移事件。形状错（缺 session 等）是总线自己的编程错误，这里吞掉——
+   * 一条事件画不出来，不该让已经打开的端口 / 已经关掉的会话跟着失败。
+   */
+  #publish(type, data) {
+    if (this.#events === null) return;
+    try {
+      this.#events.publish(type, data);
+    } catch {
+      // 见上：通知失败不回滚已经发生的状态迁移。
+    }
+  }
+
+  /**
+   * 一个会话当前的公开状态与 presence。**`closingFor` 在这里生效**（§3.4 表尾）：
+   * 置位期间状态一律是 `closing`，presence 保持原样（"关闭中"不改设备在线与否）。
+   *
+   * 状态是会话自己的（`getState()` 的内部状态过 §3.4 表），不是动作层拼出来的——
+   * 所以 `sessions.get`、`sessions.list`、`rename` 的拒因读到的都是同一个值。
+   */
+  #stateFieldsOf(sessionId, sessionType, internal) {
+    if (this.#closingFor.has(sessionId)) {
+      return { ...publicStateFields(sessionType, internal), state: 'closing' };
+    }
+    // §4.2 T11：关闭失败后回到关闭前那一个公开状态（会话对象自己已经成了 `error`，
+    // 但契约要的是回滚，不是"顺带把设备状态也算进去"）。
+    const rolledBack = this.#rollbackFor.get(sessionId);
+    if (rolledBack !== undefined) {
+      return { ...publicStateFields(sessionType, internal), state: rolledBack };
+    }
+    // §4.2 T1：受理之后、`session.open()` 真的开始之前，会话的内部状态还是 `disconnected`，
+    // 过 §3.4 表会得到 **`closed`（终态）**——读口就会说"这条已经关了"。所以打开在飞期间
+    // 直接报 `opening`，不让"还没开始连"被读成"已经关掉"。
+    if (this.#openingFor.has(sessionId)) {
+      return { ...publicStateFields(sessionType, internal), state: 'opening', presence: 'online' };
+    }
+    return publicStateFields(sessionType, internal);
+  }
+
+  /** 一个会话的内部状态（`getState()`）；拿不到就是 `null`。 */
+  #internalStateOf(session) {
+    return typeof session?.getState === 'function' ? session.getState() : null;
+  }
+
+  /** 一个会话当前对外的公开状态；不在注册表里就是 `null`（与"没有这条"同义）。 */
+  #publicStateOf(sessionId) {
+    return this.#projectionOf(sessionId)?.state ?? null;
+  }
+
+  /**
+   * 写动作单飞（§4.1 通则 2）：同一 `sessionId` 上并发到达的第二次**直接加入**在飞的那次，
+   * 共用同一个 Promise、同一个结果——不叠副作用，也不叠加速度。
+   *
+   * 键是裸 `sessionId`：`close`/`retry`/`rename` 必须**跨动作**互斥（评审 B2 的实证：
+   * 两套各自单飞时，close 在飞期间来的 retry 会把 `session.close()` 跑两次）。
+   */
+  #once(sessionId, run) {
+    const joined = this.#inflight.get(sessionId);
+    if (joined !== undefined) return joined;
+    let flight;
+    try {
+      flight = Promise.resolve(run());
+    } catch (error) {
+      flight = Promise.reject(error);
+    }
+    const settled = flight.finally(() => {
+      if (this.#inflight.get(sessionId) === settled) this.#inflight.delete(sessionId);
+    });
+    this.#inflight.set(sessionId, settled);
+    return settled;
+  }
+
+  /** 这条会话上是否有在飞的写动作（close/retry/rename 之一）。 */
+  isWriting(sessionId) {
+    return this.#inflight.has(sessionId);
+  }
+
+  /** 当前处于 `closing`（已受理关闭、尚未完成）的会话 id；读口与测试共用同一份事实。 */
+  get closingSessionIds() {
+    return [...this.#closingFor.keys()];
+  }
+
+  /**
+   * T1：打开**受理**即进 `opening`（§4.2：id 此时已分配、`openedAt` 已定）。
+   *
+   * 这条必须在 `session.open()` **之前**发：慢开 15s 期间壳要有"打开中"那一行；
+   * 打开失败时 T1 → T3 也成对。之前放在打开成功之后，等于"opening 只在已打开时才发"。
+   */
+  #announceOpening(sessionId) {
+    // 重新进 `opening` = 又发生了一次真实迁移，T11 的回滚标记就此失效。
+    this.#rollbackFor.delete(sessionId);
+    this.#openingFor.add(sessionId);
+    const projection = this.#projectionOf(sessionId);
+    if (projection === null) return;
+    // `presence` 用"还没连上"的那一档（§3.4 `connecting` → `opening`/`online` 之前）。
+    // 会话此刻的内部状态可能是 `disconnected`（刚建出来），过表会得到 `closed`——
+    // 那是**终态**，拿来当"打开中"就是给壳发了一条"它已经关掉了"。
+    this.#publish('session.opening', { session: { ...projection, state: 'opening', presence: 'online' } });
+  }
+
+  /** T2：连上之后进 `open`（`presence: online`）。 */
+  #announceOpened(sessionId) {
+    // T2 落地：打开不再在飞，读口回到会话自己的内部状态（此时是 `connected` → `open`）。
+    this.#openingFor.delete(sessionId);
+    const projection = this.#projectionOf(sessionId);
+    if (projection === null || projection.state !== 'open') return;
+    this.#publish('session.opened', { session: projection });
+  }
+
+  /**
+   * T3 / T11b：进 `error` 并发 `session.error{code,message}`。
+   *
+   * 两处共用一个函数是因为**事件形状相同**；区别只在调用点（打开失败 vs 关闭失败）
+   * 和错误码（调用方给），不另抄一份 builder。
+   */
+  #announceError(sessionId, error, fallbackCode = 'session/open-failed') {
+    // 打开不再在飞：读口要报会话自己的 `error`，不是 `opening`。
+    this.#openingFor.delete(sessionId);
+    const projection = this.#projectionOf(sessionId);
+    if (projection === null) return;
+    const code = typeof error?.code === 'string' && error.code !== '' ? error.code : fallbackCode;
+    const message = typeof error?.message === 'string' && error.message !== '' ? error.message : code;
+    this.#publish('session.error', { session: { ...projection, state: 'error' }, error: { code, message } });
+  }
+
+  /**
+   * T4 / T8 / T8b：受理关闭，置 `closingFor` 并进 `closing`。
+   *
+   * 起点可以是 `opening`（T4）、`open`（T8）或 `error`（T8b）——三条边都在 §4.2 的合法边表里，
+   * 判据交给 `checkTransition`，服务不自己列状态名。返回关闭前的公开状态（T11 回滚要用）。
+   *
+   * @returns {'opening'|'open'|'error'|null} 关闭前状态；`null` 表示这条不能关
+   */
+  #beginClosing(sessionId) {
+    const projection = this.#projectionOf(sessionId);
+    if (projection === null) return null;
+    const from = projection.state === 'closing' ? (this.#closingFor.get(sessionId) ?? null) : projection.state;
+    if (from === null) return null;
+    // 已经在 `closing` 的再受理一次不是新迁移（自环），保持同一个"关闭前状态"。
+    if (this.#closingFor.has(sessionId)) return from;
+    this.#closingFor.set(sessionId, from);
+    const closing = this.#projectionOf(sessionId);
+    if (closing !== null) this.#publish('session.closing', { session: closing });
+    return from;
+  }
+
+  /** 关闭结束后清掉 `closingFor`（成功移除与失败回滚都要走它）。 */
+  #endClosing(sessionId) {
+    this.#closingFor.delete(sessionId);
+  }
+
   /** 当前打开着写入器的会话 id：清理时绝不删。 */
   listOpenSessionIds() {
     return this.#registry.entries({ scope: GLOBAL_SCOPE }).map((entry) => entry.id);
@@ -287,7 +476,9 @@ export class SerialLogService {
       openedBy: openedByOf(meta.origin),
       // openedAt 是主机时钟（§3.1），登记时没记就当场补一个，投影里永不为空。
       openedAt: Number.isFinite(meta.createdAt) ? meta.createdAt : this.#now(),
-      ...publicStateFields(sessionType, state ?? info.state),
+      // §3.4 表尾：`closingFor` 置位期间状态就是 `closing`，presence 不变。
+      // 这是投影的唯一位置——读口（sessions.get / list / rename 的拒因）全都看得到。
+      ...this.#stateFieldsOf(info.id, sessionType, state ?? info.state),
       active: false,
       unread: false,
     };
@@ -382,7 +573,18 @@ export class SerialLogService {
     const stored = cleanName(name);
     if (stored === null) return false;
     if (this.#registry.get(sessionId, { scope: resolved }) === null) return false;
-    return this.#registry.setName(sessionId, stored);
+    // S9（拆分卡 §3.4）：`closing` 中禁止改名。判据与读口同一份事实（`#closingFor`），
+    // 不是动作层猜的——之前动作层比较投影状态，而那个 `closing` 从来不存在。
+    if (this.#closingFor.has(sessionId)) return false;
+    const changed = this.#registry.setName(sessionId, stored);
+    if (changed === false) return false;
+    // E11（§4.5）：名字**真的变了**才发；同名重复是幂等成功，不发（§4.4 B）。
+    // 真实迁移点在 `registry.setName` 这一处，所以事件也从这里发，动作层只转发结果。
+    const projection = this.#projectionOf(sessionId);
+    if (projection !== null) {
+      this.#publish('session.renamed', { id: sessionId, name: projection.name, session: projection });
+    }
+    return true;
   }
 
   /**
@@ -633,6 +835,10 @@ export class SerialLogService {
     if (requestedName !== null) this.#registry.setName(sessionId, requestedName);
     else this.#assignFallbackName(sessionId, 'serial', sessionOptions.path || 'serial');
 
+    // T1（（无）→ opening）：**受理即发**——id 已分配、名字已定、投影已经能拼出来了。
+    // 放在 `session.open()` 之前，慢开期间壳就有"打开中"那一行；失败时 T1 → T3 成对。
+    this.#announceOpening(sessionId);
+
     try {
       // 先挂落盘，再开端口：打开瞬间的 boot log 也必须进文件。
       const writer = await attachLogPersister({
@@ -653,12 +859,20 @@ export class SerialLogService {
       if (writer !== null && typeof writer.updateMeta === 'function') {
         await writer.updateMeta({ path: info.path ?? sessionOptions.path, baudRate: info.baudRate ?? baudRate });
       }
+      // T2（opening → open）：端口真的开了。
+      this.#announceOpened(sessionId);
       return session;
     } catch (error) {
+      // T3：先把失败投影发出去、**再**移除——移除之后事件里就没有这条会话可带了。
+      this.#announceError(sessionId, error);
+      this.#endClosing(sessionId);
       this.#registry.remove(sessionId);
       // 打开失败：写入器要收尾，否则它会留在活动表里、永远挡着清理。
       await this.#closeLogPersister(sessionId);
       throw error;
+    } finally {
+      // 无论成败，这条打开都不再在飞（`#announceError` 里已清一次，这里是兜底）。
+      this.#openingFor.delete(sessionId);
     }
   }
 
@@ -1011,9 +1225,31 @@ export class SerialLogService {
    */
   async close(sessionId, { scope } = {}) {
     const resolved = requireScope(scope);
-    const entry = this.#registry.get(sessionId, { scope: resolved });
+    // 单飞（§4.1 通则 2）：并发的第二次加入在飞的那次，共用结果——不叠新增关闭。
+    return this.#once(sessionId, () => this.#closeOnce(sessionId, resolved));
+  }
+
+  /**
+   * 真正执行一次关闭。**只在 `#once` 的闸内被调用**，所以这里看到的就是唯一那次迁移。
+   *
+   * 迁移分三段，每段都在服务自己的迁移点发事件：
+   *  ① 受理 → T4/T8/T8b：置 `closingFor`，读口看到 `closing`，发 `session.closing`；
+   *  ② 成功 → T10：移除注册表，发 `session.closed`；
+   *  ③ 失败 → T11（关前是 open/error）回滚到关闭前状态并发 `session.state`；
+   *           T11b（关前是 opening）没有可回的状态，固定落到 `error` 且码为
+   *           `session/close-failed`，发 `session.error`（§4.2 表两行）。
+   */
+  async #closeOnce(sessionId, scope) {
+    const entry = this.#registry.get(sessionId, { scope });
     if (entry === null) return false;
     const { kind, session } = entry;
+
+    const from = this.#beginClosing(sessionId);
+    if (from === null) return false;
+    // T4：受理关闭就是"取消在飞的打开"——`closingFor` 已经接管读口，打开标记让位。
+    // 同时清掉上一次 T11 的回滚标记：这一次的起点由 `#beginClosing` 重新记。
+    this.#openingFor.delete(sessionId);
+    this.#rollbackFor.delete(sessionId);
 
     let archive = null;
     if (kind === SESSION_KINDS.SSH_TERMINAL) {
@@ -1023,10 +1259,31 @@ export class SerialLogService {
         archive = null;
       }
     }
-    await session.close();
-    // 关闭顺序是硬要求：先让会话把尾巴行刷进写队列（session.close 里的 #flush），
-    // 再排空队列 + fsync + 关文件，最后才记 closedAt。
-    await this.#closeLogPersister(sessionId);
+    try {
+      await session.close();
+      // 关闭顺序是硬要求：先让会话把尾巴行刷进写队列（session.close 里的 #flush），
+      // 再排空队列 + fsync + 关文件，最后才记 closedAt。
+      await this.#closeLogPersister(sessionId);
+    } catch (error) {
+      this.#endClosing(sessionId);
+      if (from === 'opening') {
+        // T11b：打开被取消且关闭失败——没有"关闭前状态"可回，固定落 error。
+        const failed = new SerialSessionError('session/close-failed', '打开被取消，且关闭失败');
+        this.#announceError(sessionId, failed, 'session/close-failed');
+      } else {
+        // T11：回到关闭前状态（open 或 error）。事件带 cause，壳据此回滚那一行。
+        this.#rollbackFor.set(sessionId, from);
+        const projection = this.#projectionOf(sessionId);
+        if (projection !== null) {
+          this.#publish('session.state', {
+            session: projection,
+            cause: typeof error?.code === 'string' && error.code !== '' ? error.code : 'session/close-failed',
+          });
+        }
+      }
+      throw error;
+    }
+
     if (archive !== null && this.#sshArchiveStore !== null) {
       try {
         await this.#sshArchiveStore.record(archive);
@@ -1034,13 +1291,54 @@ export class SerialLogService {
         // Archiving is best effort; closing the live session must still succeed.
       }
     }
+    // T10（closing → closed）：移除之后投影就拼不出来了，所以发完这条再清 `closingFor`。
+    const closedAt = this.#now();
     this.#registry.remove(sessionId);
     for (const [key, activeId] of this.#activeSshByProject) {
       if (activeId === sessionId) this.#activeSshByProject.delete(key);
     }
     this.#detachLineTap(sessionId);
     this.#emitSessionEnd(sessionId);
+    this.#endClosing(sessionId);
+    this.#openingFor.delete(sessionId);
+    this.#rollbackFor.delete(sessionId);
+    this.#publish('session.closed', { id: sessionId, state: 'closed', closedAt });
     return true;
+  }
+
+  /**
+   * `sessions.retry` 的服务侧实现（§4.2 T9）：**同一 id、同一缓冲、同一名字地就地重开**。
+   *
+   * 之前动作层做的是"关掉旧会话 + 按端点新开一条"：新 id、新兜底名、空缓冲，事件流里还会
+   * 出现 `opening→closed` 这条非法边（I1）。T9 的语义是 `session.open()` 就地重来——
+   * `SerialSession.open()` 从 `error` 态可以直接再走一遍，注册表里的条目原样不动。
+   *
+   * @returns {Promise<object|null>} 重开后的会话对象；不在作用域内或不是 `error` 态时 `null`
+   */
+  async retry(sessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    return this.#once(sessionId, () => this.#retryOnce(sessionId, resolved));
+  }
+
+  async #retryOnce(sessionId, scope) {
+    const entry = this.#registry.get(sessionId, { scope });
+    if (entry === null) return null;
+    const { session } = entry;
+    // I4/I6（§4.2）：只接受 `error` 起点；`open`/`closing`/`opening` 一律拒（调用方回 validation）。
+    const projection = this.#projectionOf(sessionId);
+    if (projection === null || projection.state !== 'error') return null;
+
+    // T9（error → opening）：受理即发，与 T1 同一个"打开中"语义。
+    this.#announceOpening(sessionId);
+    try {
+      await session.open();
+    } catch (error) {
+      // 重开失败 = 另一条 T3：id/名字/缓冲都还在，只是又落回 error。
+      this.#announceError(sessionId, error);
+      throw error;
+    }
+    this.#announceOpened(sessionId);
+    return session;
   }
 
   /**

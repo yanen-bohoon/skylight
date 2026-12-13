@@ -86,6 +86,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'ui/cards',
     file: 'client-src/ui/cards.js',
   }),
+  // U27：P4 行内改名（编辑器 + 极小的 pending 表）。`ui/tree` 的行组件把编辑器挂在名称格上，
+  // 所以它必须排在 `ui/tree` 之前——生成区共用一个 factory 作用域，运行期看到的只有先后顺序。
+  Object.freeze({
+    id: 'ui/rename',
+    file: 'client-src/ui/rename.js',
+  }),
   // U25：P1 会话树（三层树 + 未分类 + 聚合徽标）。它在 `ui/panel` 之前登记：
   // 面板的生成区读 `createSessionTreeView`，两边共用一个 factory 作用域。
   Object.freeze({
@@ -229,6 +235,13 @@ export const CLIENT_REGIONS = Object.freeze([
   Object.freeze({
     id: 'model/optimistic-ops',
     file: 'client-src/model/optimistic-ops.js',
+  }),
+  // U28：关闭会话（P5 乐观）。它 import U31 的乐观引擎，而 `ui/tree`（更早的生成区）引用
+  // 它的导出——引用都只在函数体里，区域表把它放在 `model/optimistic-ops` 之后，
+  // 它自己的顶层常量（`OPTIMISTIC_*`）才不会在求值顺序上踩 TDZ。
+  Object.freeze({
+    id: 'ui/close',
+    file: 'client-src/ui/close.js',
   }),
 ]);
 

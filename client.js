@@ -18741,6 +18741,629 @@ window.__ModuleLoader__.load({
     }
     // @client-src:end
 
+    // @client-src:ui/rename
+    // U27 P4 行内改名：纯逻辑（本文件中段）+ 行内编辑器渲染（`renderRenameEditor`）。
+    //
+    // 改名是本卡唯一的写操作，只走一条路：接缝的 `rpc` 发 `sessions.rename`，参数只有
+    // `{sessionId, name}`（§4.4 B）。组件自己不订阅事件、不新增状态层——pending 只有一份
+    // 极小的本地表（U31 的通用乐观引擎合并后由它取代，这里不另造第二套）。
+    //
+    // 契约钉子（改任何一条都要先改 U-standalone-host-tech-spec，§9.2）：
+    // - §4.4 B `sessions.rename`：`trim` 后 1–40、去控制字符、允许重名；**空串/纯空白拒绝**
+    //   ——与「打开时空串=缺省」（§4.4 C）不同，这是本卡第一风险。壳一律不发空名，也不把
+    //   空名当"沿用原名"。
+    // - §4.5 E11 `session.renamed {id, name, session}`：回执成功或它先到者清 pending。
+    // - UI §9.2：3s 无回执/回执失败 → 回滚原名 + danger 左竖条 + toast + 原因（4s）。
+    // - UI §4.5：Enter/失焦提交；Esc 取消（不发请求）；保存中再次 Enter 忽略；closing 不可编辑。
+
+    /**
+     * 动作名只从冻结族表里取：名字只许住在 `host/protocol.js`（G4），在壳里再写一份
+     * 就是第 40 个"定义点"。按族内后缀挑，不按下标、也不写字面量（族表重排时下标会
+     * 静默指向别的动作；字面量则会被 `architecture` 的 G4 守卫判成第二份冻结表）。
+     */
+    const RENAME_ACTION = (() => {
+      const name = (ACTION_NAMES.SESSIONS ?? []).find((entry) => entry.endsWith('.rename'));
+      if (name === undefined) throw new Error('rename: the frozen table (§4.4 B) has no session rename action');
+      return name;
+    })();
+
+    /** §4.4 B：`name` 的长度区间（trim 后按字符数）。 */
+    const RENAME_NAME_MIN = 1;
+    const RENAME_NAME_MAX = 40;
+
+    /** UI §9.2：3s 只是"还没对账"的界，到点即回滚（不是"再等等"）。 */
+    const RENAME_TIMEOUT_MS = 3_000;
+    /** toast 停留时间（4s，UI §9.2 失败回滚一列）。 */
+    const RENAME_TOAST_MS = 4_000;
+
+    /** UI §4.5 / §9.2 的固定文案，逐条照抄规格，不在这里另造说法。 */
+    const RENAME_TEXT = Object.freeze({
+      menu: '重命名',
+      placeholder: '名称（1–40 个字符）',
+      emptyHint: '名称不能为空',
+      tooLongHint: `最多 ${RENAME_NAME_MAX} 个字符`,
+      closingTooltip: '关闭中',
+      failed: '改名失败，已恢复原名',
+      noReason: '主机没有回执',
+      // §6.1 按钮文案：`S.btn.retry` / `S.btn.dismiss`。
+      retry: '重试',
+      dismiss: '知道了',
+    });
+
+    /**
+     * 名称的取值规则：trim + 去控制字符，然后判 1–40（§4.4 B）。
+     *
+     * 与 `new-session.js` 的 `normalizeSessionName` 是**两条规则**，不是同一条的两种写法：
+     * 打开时空结果表示"没给名字"（主机填兜底名），改名时空结果必须拒绝。所以这里不调它，
+     * 免得两张卡的语义在共用函数里混成一条（拆分卡 U27 的「风险」一栏）。
+     *
+     * @param {unknown} value
+     * @returns {{ ok: true, name: string } | { ok: false, hint: string }}
+     */
+    function normalizeRenameName(value) {
+      if (typeof value !== 'string') return { ok: false, hint: RENAME_TEXT.emptyHint };
+      // 控制字符先剥再 trim：纯控制字符的输入剥完就是空串，必须与纯空白同判。
+      let stripped = '';
+      for (const char of value) {
+        const code = char.codePointAt(0);
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) continue;
+        stripped += char;
+      }
+      const name = stripped.trim();
+      if (name.length < RENAME_NAME_MIN) return { ok: false, hint: RENAME_TEXT.emptyHint };
+      if (name.length > RENAME_NAME_MAX) return { ok: false, hint: RENAME_TEXT.tooLongHint };
+      return { ok: true, name };
+    }
+
+    /** closing 是终态前的一瞬：改名与 close 单飞，关闭中一律不可编辑（§4.4 B、UI §4.2）。 */
+    function canRenameSession(entry) {
+      return entry !== null && typeof entry === 'object' && textValue(entry.id) !== '' && entry.state !== 'closing';
+    }
+
+    /**
+     * 一个会话行当前该显示什么名字、带什么视觉（UI §4.5 / §11.4 的四态）。
+     *
+     * `rename` 是 pending 记录（`null` = 没在改名）：
+     * - 编辑中：仍是原名（输入框里才是草稿）；
+     * - 保存中：**新名立即显示** + 1px accent 虚线底——这是乐观落地，不是等回执才改；
+     * - 回滚后：原名 + danger 左竖条（保留到下一次操作，UI §9.1 第 3 条）。
+     *
+     * 主机先把名字改了（回执/事件已落到投影）而 pending 还在时，以主机那份为准：不改的话
+     * 行上会一直显示 pending 的新名，3s 到点还会把主机的正确值"回滚"回旧名。
+     *
+     * @returns {{ name: string, pending: boolean, failed: boolean }}
+     */
+    function renameDisplayOf(entry, rename = null) {
+      const name = entry !== null && typeof entry === 'object' ? textValue(entry.name) : '';
+      if (rename === null || typeof rename !== 'object') return Object.freeze({ name, pending: false, failed: false });
+      if (rename.pending === true) {
+        const target = textValue(rename.name);
+        return Object.freeze({
+          name: target === '' || name === target ? name : target,
+          // 主机投影已经是目标名 = 这条 pending 已被事件对账掉（只差清虚线那一帧）。
+          pending: target === '' || name !== target,
+          failed: false,
+        });
+      }
+      return Object.freeze({ name, pending: false, failed: rename.failed === true });
+    }
+
+    /**
+     * 可用性判据：closing 不可编辑；**编辑中或保存中**都不许再开一个编辑器
+     * （UI §4.5「重复提交」/ §9.3「同一会话同时只允许 1 个 pending 写操作」）。
+     *
+     * `rename` 传编辑器快照（`{editing, pending}`）或 `null`；过去只认 `rename.state`，
+     * 而调用点传的是 pending 记录（没有 `state`），于是保存中经 ⋯/F2 还能再开一个输入框
+     * ——Enter 被 `submit` 的 pending 守卫吞掉，看起来像"点了没反应"（评审 N3）。
+     */
+    function canBeginRename(entry, rename = null) {
+      if (!canRenameSession(entry)) return false;
+      if (rename === null || typeof rename !== 'object') return true;
+      if (rename.state === 'editing' || rename.state === 'saving') return false;
+      const sessionId = textValue(entry?.id);
+      if (rename.editing !== null && typeof rename.editing === 'object'
+        && textValue(rename.editing.sessionId) === sessionId) return false;
+      const pending = rename.pending !== null && typeof rename.pending === 'object' ? rename.pending[sessionId] : undefined;
+      return pending === undefined;
+    }
+
+    /**
+     * 键盘入口判定：F2 在**没有修饰键**时打开行内改名；焦点在输入框/终端/标签页时不劫持
+     * （UI §2 第 4 条）。`target` 是事件目标（DOM 元素或测试里的 `{tagName, contentEditable}`）。
+     */
+    function isRenameKey(e) {
+      if (e === null || typeof e !== 'object') return false;
+      if (e.key !== 'F2') return false;
+      if (e.altKey === true || e.ctrlKey === true || e.metaKey === true) return false;
+      return !isTypingTarget(e.target);
+    }
+
+    function isTypingTarget(target) {
+      if (target === null || typeof target !== 'object') return false;
+      if (target.isContentEditable === true) return true;
+      const inside = target.closest;
+      if (typeof inside === 'function'
+        && inside.call(target, 'input, textarea, select, [contenteditable="true"], .xterm, .sh-tab, [data-sh-tab]') !== null) {
+        return true;
+      }
+      const tag = textValue(target.tagName);
+      return tag !== '' && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(tag.toUpperCase());
+    }
+
+    /**
+     * 一次改名提交。**只有两条失败路径**：校验失败（`reason='validation'`，不发请求）与
+     * 回执 `ok:false`（`reason='rpc'`）。3s 超时不在这里——它由编辑器的计时器判（见
+     * `createRenameEditor` 的 `expire`），因为"回执晚到"与"根本没回执"在接缝上是同一件事。
+     *
+     * 参数只有 `{sessionId, name}`：`project`/`agent` 不是参数（K3，它们来自令牌）。
+     */
+    async function commitRename(connection, { sessionId, name } = {}) {
+      const id = textValue(sessionId);
+      if (id === '') return Object.freeze({ ok: false, reason: 'validation', hint: RENAME_TEXT.emptyHint });
+      const cleaned = normalizeRenameName(name);
+      if (!cleaned.ok) return Object.freeze({ ok: false, reason: 'validation', hint: cleaned.hint });
+      if (connection === null || typeof connection !== 'object' || typeof connection.rpc !== 'function') {
+        throw new TypeError('commitRename needs the renderer-to-host connection seam');
+      }
+      let result;
+      try {
+        result = await connection.rpc(RENAME_ACTION, { sessionId: id, name: cleaned.name });
+      } catch (error) {
+        return Object.freeze({
+          ok: false,
+          reason: 'rpc',
+          error: Object.freeze({ code: 'connection/rpc-failed', message: renameErrorMessageOf(error) }),
+        });
+      }
+      if (result === null || typeof result !== 'object' || result.ok !== true) {
+        const error = result !== null && typeof result === 'object' && result.error !== null && typeof result.error === 'object'
+          ? result.error
+          : {};
+        return Object.freeze({
+          ok: false,
+          reason: 'rpc',
+          error: Object.freeze({
+            code: textValue(error.code) || 'session/rename-failed',
+            message: typeof error.message === 'string' ? error.message : '',
+          }),
+        });
+      }
+      const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
+      return Object.freeze({
+        ok: true,
+        reason: '',
+        name: cleaned.name,
+        // 回执里的整条投影就是主机那份事实（§4.4 B `{session}`）；没有就由树按 id 覆盖名字。
+        session: value.session !== null && typeof value.session === 'object' ? value.session : null,
+      });
+    }
+
+    /** 原因行：`code · message`（UI §4.4 / §11.4 的 toast 写法）；缺码就只给消息。 */
+    function renameReasonOf(error) {
+      if (error === null || typeof error !== 'object') return textValue(error);
+      const code = textValue(error.code);
+      const message = typeof error.message === 'string' ? error.message : '';
+      if (message === '') return code;
+      return code === '' ? message : `${code} · ${message}`;
+    }
+
+    function renameErrorMessageOf(error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+
+    function renameScheduleOf(options) {
+      const set = typeof options?.setTimeout === 'function' ? options.setTimeout : setTimeout;
+      const clear = typeof options?.clearTimeout === 'function' ? options.clearTimeout : clearTimeout;
+      return { set, clear };
+    }
+
+    /**
+     * 本卡的最小本地 pending 表（**不是**第二个通用乐观引擎，U33 统一）。
+     *
+     * 一张 `sessionId → 记录` 的表就够：同一会话同时只允许 1 个 pending 写操作（UI §9.3），
+     * 记录里只有目标名、原名与一个 timeout 句柄。三个出口都会落到同一次 `settle`：
+     * 回执成功、E11 先到、3s 超时。
+     */
+    function createRenameEditor(connection, options = {}) {
+      const schedule = renameScheduleOf(options);
+      const now = typeof options?.now === 'function' ? options.now : () => Date.now();
+      const listeners = new Set();
+      const timers = new Map();
+      const toasts = new Map();
+      let seq = 0;
+
+      const snapshot = {
+        editing: null,
+        pending: Object.freeze({}),
+        failed: Object.freeze({}),
+        toasts: Object.freeze([]),
+      };
+
+      const publish = (patch) => {
+        Object.assign(snapshot, patch);
+        for (const listener of [...listeners]) listener(snapshot);
+      };
+
+      const clearTimer = (key) => {
+        const timer = timers.get(key);
+        if (timer !== undefined) schedule.clear(timer);
+        timers.delete(key);
+      };
+
+      /** 3s 到点仍然没有回执/事件：按失败处理（回滚 + toast），不无限等。 */
+      const expire = (id, opId) => {
+        const current = snapshot.pending[id];
+        if (current === undefined || current.opId !== opId) return;
+        settle(id, { ok: false, error: { code: 'session/rename-timeout', message: RENAME_TEXT.noReason } });
+      };
+
+      const toast = (text, reason, failed, sessionId = '') => {
+        seq += 1;
+        const toastId = `rename-${seq}`;
+        const next = [...snapshot.toasts, Object.freeze({ id: toastId, text, reason, failed, sessionId })];
+        publish({ toasts: Object.freeze(next) });
+        const timer = schedule.set(() => {
+          toasts.delete(toastId);
+          publish({ toasts: Object.freeze(snapshot.toasts.filter((item) => item.id !== toastId)) });
+        }, RENAME_TOAST_MS);
+        toasts.set(toastId, timer);
+        return toastId;
+      };
+
+      /**
+       * 三出口共用的一次结算：pending 出表，成功清虚线，失败回滚 + danger 竖条 + toast。
+       *
+       * 成功时把 `result.session` 原样交回调用方——**回执就是主机那份事实**（§4.4 B `{session}`），
+       * 调用方必须拿它落地（UI §9.3「回执成功 → 用回执数据落地」）。只清 pending 等 E11 是不行的：
+       * 生产 E11 由主机事件接线负责，没接上时行会永久停在旧名。
+       */
+      const settle = (id, result) => {
+        const current = snapshot.pending[id];
+        if (current === undefined) return null;
+        clearTimer(id);
+        const { [id]: _gone, ...rest } = snapshot.pending;
+        if (result?.ok === true) {
+          const { [id]: _cleared, ...failedRest } = snapshot.failed;
+          publish({ pending: Object.freeze(rest), failed: Object.freeze(failedRest) });
+          const session = result.session !== null && typeof result.session === 'object' ? result.session : null;
+          return Object.freeze({ ok: true, sessionId: id, name: session?.name !== undefined ? textValue(session.name) : current.name, session });
+        }
+        const reason = renameReasonOf(result?.error);
+        publish({
+          pending: Object.freeze(rest),
+          failed: Object.freeze({ ...snapshot.failed, [id]: Object.freeze({ reason, at: now() }) }),
+        });
+        // 「重试」要能重新打开同一行的编辑器，所以失败 toast 必须记住是哪个会话。
+        toast(RENAME_TEXT.failed, reason || RENAME_TEXT.noReason, true, id);
+        return Object.freeze({ ok: false, sessionId: id, name: current.name, previous: current.previous, reason });
+      };
+
+      const controller = {
+        subscribe(listener) {
+          if (typeof listener !== 'function') return () => {};
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+        getSnapshot: () => snapshot,
+
+        /** 进入编辑：草稿初值是当前名字（UI §4.5：原值全选由渲染层做）。 */
+        begin(id, value = '') {
+          const sessionId = textValue(id);
+          if (sessionId === '') return null;
+          const editing = Object.freeze({
+            sessionId,
+            draft: typeof value === 'string' ? value : textValue(value),
+            hint: '',
+            key: `rename-${(seq += 1)}`,
+          });
+          publish({ editing });
+          return editing;
+        },
+
+        /** 输入：只改草稿并清掉上一次的行内提示。 */
+        input(value) {
+          if (snapshot.editing === null) return;
+          publish({ editing: Object.freeze({ ...snapshot.editing, draft: String(value ?? ''), hint: '' }) });
+        },
+
+        /**
+         * Esc：只关编辑器，**不发请求**（UI §4.5）。
+         */
+        cancel() {
+          if (snapshot.editing === null) return;
+          publish({ editing: null });
+        },
+
+        /** 输入为空时 Enter 不提交，只给行内提示，编辑不退出（UI §4.5「校验失败」）。 */
+        reject(hint) {
+          if (snapshot.editing === null) return;
+          publish({ editing: Object.freeze({ ...snapshot.editing, hint }) });
+        },
+
+        /**
+         * Enter / 失焦 = 提交。保存中再次提交**直接忽略**：不叠加请求（UI §4.5）。
+         * 返回 `null` 表示这次什么都没发，调用方据此不期待任何回执。
+         */
+        async submit(entry, draft) {
+          const sessionId = textValue(entry?.id);
+          if (sessionId === '') return null;
+          // 同一会话同时只允许 1 个 pending 写操作（UI §9.3）：保存中再提交**忽略**，不叠加请求。
+          if (snapshot.pending[sessionId] !== undefined) return null;
+          const cleaned = normalizeRenameName(draft);
+          if (!cleaned.ok) {
+            controller.reject(cleaned.hint);
+            return Object.freeze({ ok: false, reason: 'validation', hint: cleaned.hint });
+          }
+          const previous = textValue(entry?.name);
+          // 同名不是写操作：不发请求，编辑器直接关（主机那边同名也是幂等成功，见 host-contract）。
+          if (cleaned.name === previous) {
+            publish({ editing: null });
+            return Object.freeze({ ok: true, reason: 'unchanged', name: cleaned.name });
+          }
+          seq += 1;
+          const opId = `rename-${seq}`;
+          // 乐观：新名立即显示 + 虚线底，输入框消失（UI §4.5「保存中」）。
+          publish({
+            editing: null,
+            pending: Object.freeze({
+              ...snapshot.pending,
+              [sessionId]: Object.freeze({ sessionId, name: cleaned.name, previous, opId }),
+            }),
+            failed: Object.freeze(Object.fromEntries(Object.entries(snapshot.failed).filter(([key]) => key !== sessionId))),
+          });
+          const timer = schedule.set(() => expire(sessionId, opId), RENAME_TIMEOUT_MS);
+          timers.set(sessionId, timer);
+          const result = await commitRename(connection, { sessionId, name: cleaned.name });
+          // 回执晚于超时 / 晚于事件：那次结算已经做过了，迟到的回执只作废，不再结算一次。
+          if (snapshot.pending[sessionId]?.opId !== opId) return Object.freeze(result);
+          return settle(sessionId, result);
+        },
+
+        /**
+         * E11 `session.renamed {id, name}` 先到：清 pending 虚线（与回执成功同一出口）。
+         * 主机是唯一事实，所以这里只认 id，不比对名字。
+         */
+        event(id, name = '') {
+          const sessionId = textValue(id);
+          if (sessionId === '') return null;
+          if (snapshot.editing !== null && snapshot.editing.sessionId === sessionId) {
+            // 别的窗口改了同一个会话：编辑器让位给主机事实，免得以旧值覆盖。
+            publish({ editing: null });
+          }
+          return settle(sessionId, { ok: true, name });
+        },
+
+        /** 回执失败的手工结算（面板显式转错时用；与 `submit` 内那条同一出口）。 */
+        fail(id, error) {
+          const sessionId = textValue(id);
+          if (sessionId === '') return null;
+          return settle(sessionId, { ok: false, error });
+        },
+
+        /** 关掉 toast（用户点「知道了」）。 */
+        dismissToast(toastId) {
+          if (textValue(toastId) === '') return;
+          const timer = toasts.get(toastId);
+          if (timer !== undefined) schedule.clear(timer);
+          toasts.delete(toastId);
+          publish({ toasts: Object.freeze(snapshot.toasts.filter((item) => item.id !== toastId)) });
+        },
+
+        /** 点击行 = 用户下一次操作：清掉该行的失败竖条（UI §9.4「保留到该行下一次被点击」）。 */
+        clearFailed(id) {
+          const sessionId = textValue(id);
+          if (sessionId === '' || snapshot.failed[sessionId] === undefined) return;
+          const { [sessionId]: _gone, ...rest } = snapshot.failed;
+          publish({ failed: Object.freeze(rest) });
+        },
+
+        dispose() {
+          for (const timer of timers.values()) schedule.clear(timer);
+          timers.clear();
+          for (const timer of toasts.values()) schedule.clear(timer);
+          toasts.clear();
+          listeners.clear();
+        },
+      };
+
+      return controller;
+    }
+
+    // ---------------------------------------------------------------------------
+    // 渲染：行内编辑器与 toast
+    // ---------------------------------------------------------------------------
+
+    /** UI §4.5：输入框宽 160–240px、高 22px（这里取上限 240，名称 40 字符才装得下）。 */
+    const RENAME_STYLE = Object.freeze({
+      input: {
+        width: '240px',
+        minWidth: '160px',
+        maxWidth: '240px',
+        height: '22px',
+        padding: '0 6px',
+        border: '1px dashed var(--sh-accent)',
+        borderRadius: '4px',
+        background: 'var(--sh-bg-1)',
+        color: 'var(--sh-text-1)',
+        font: 'inherit',
+      },
+      hint: { color: 'var(--sh-danger)', font: 'var(--sh-font-11)', flex: '0 0 auto' },
+      name: { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      // 保存中：1px accent 虚线底边（不是边框、不是背景——名字还是可读的）。
+      pending: { borderBottom: '1px dashed var(--sh-accent)' },
+      // 失败横幅（§9.4）：底部居中、宽 ≤ 420、--sh-shadow-3、停留 4s。
+      toast: {
+        width: '420px',
+        maxWidth: 'calc(100vw - 32px)',
+        padding: '8px 12px',
+        borderRadius: '8px',
+        background: 'var(--sh-bg-2)',
+        color: 'var(--sh-text-1)',
+        boxShadow: 'var(--sh-shadow-3)',
+        font: 'var(--sh-font-12)',
+        pointerEvents: 'auto',
+      },
+      // 容器只负责定位：底部居中、z-toast=40、不挡其它点击。
+      toasts: {
+        position: 'fixed',
+        left: '50%',
+        bottom: '16px',
+        transform: 'translateX(-50%)',
+        zIndex: '40',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+        alignItems: 'center',
+        pointerEvents: 'none',
+      },
+    });
+
+    /**
+     * 行内编辑器（UI §4.5）：原地替换节点文本。
+     *
+     * 输入框出现即**全选**（UI §4.5「输入框全选」）：`autoFocus` 只负责聚焦，全选靠挂载后的
+     * `select()`——输入框的 ref 记在这里，由 `selectActiveRenameInput()` 在树重画后调用一次
+     * （与 `ui-state.js` 的 `activeSearchInput` 同一手法，不额外引状态层）。
+     *
+     * 这里只负责形状与四个键：Enter 提交、Esc 取消（不发请求）、失焦提交、空值 Enter 提示。
+     */
+    let activeRenameInput = null;
+
+    /**
+     * 树每次重画后调用：把刚挂上的行内输入框全选。
+     *
+     * 只在本帧新出现（`pendingSelect` 为真）时 select，不在每次重画里抢用户的选区。
+     */
+    function selectActiveRenameInput() {
+      const element = activeRenameInput;
+      activeRenameInput = null;
+      if (element === null || typeof element !== 'object') return false;
+      if (typeof element.focus === 'function') element.focus();
+      if (typeof element.select === 'function') element.select();
+      return true;
+    }
+
+    function renderRenameEditor(h, rename, handlers = {}) {
+      const actions = {
+        onInput: typeof handlers.onInput === 'function' ? handlers.onInput : () => {},
+        onSubmit: typeof handlers.onSubmit === 'function' ? handlers.onSubmit : () => {},
+        onCancel: typeof handlers.onCancel === 'function' ? handlers.onCancel : () => {},
+      };
+      if (rename === null || typeof rename !== 'object') return null;
+      const keyDown = (event) => {
+        if (event === null || typeof event !== 'object') return;
+        if (event.key === 'Enter') {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          actions.onSubmit(rename.draft);
+          return;
+        }
+        if (event.key === 'Escape') {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          if (typeof event.stopPropagation === 'function') event.stopPropagation();
+          actions.onCancel();
+        }
+      };
+      return h('input', {
+        key: rename.key,
+        type: 'text',
+        className: 'sh-tree-rename-input',
+        'aria-label': RENAME_TEXT.placeholder,
+        placeholder: RENAME_TEXT.placeholder,
+        // 41 字符以上由 `normalizeRenameName` 拒（主机口径一致），这里不设 maxLength 把输入吃掉。
+        value: rename.draft,
+        autoFocus: true,
+        ref: (element) => {
+          // 只在"这一帧刚挂上一个新输入框"时记它；卸载（null）时清掉，免得对着死节点全选。
+          activeRenameInput = element;
+        },
+        style: RENAME_STYLE.input,
+        'data-sh-rename-input': rename.sessionId,
+        onInput: (event) => {
+          const target = event !== null && typeof event === 'object' ? event.target : null;
+          actions.onInput(target !== null && typeof target === 'object' ? target.value : '');
+        },
+        onKeyDown: keyDown,
+        // 失焦 = 提交（UI §4.5）。Esc 已先关掉编辑器，那时这里看到的是 null，不会再发一次。
+        onBlur: () => actions.onSubmit(rename.draft),
+        // 点输入框不许冒泡到行上（单击选中、双击改名）。
+        onClick: (event) => {
+          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+        },
+        onDoubleClick: (event) => {
+          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+        },
+      });
+    }
+
+    /** 行内提示（空名 Enter）：12px danger，附在编辑器后面，不挡住行本身。 */
+    function renderRenameHint(h, rename) {
+      if (rename === null || typeof rename !== 'object' || textValue(rename.hint) === '') return null;
+      return h('span', {
+        key: 'rename-hint',
+        className: 'sh-tree-rename-hint',
+        'data-sh-rename-hint': rename.sessionId,
+        style: RENAME_STYLE.hint,
+      }, rename.hint);
+    }
+
+    /**
+     * 失败 toast（UI §9.1 第 3 条 / §9.4「失败横幅」）：底部居中、宽 ≤ 420、`--sh-shadow-3`、
+     * `aria-live="polite"`，含标题 + 原因 + 动作（`重试` / `知道了`），停留 4s。
+     *
+     * 两个动作都必须**真的有用**：`知道了` 只关掉提示；`重试` 重新打开该行的编辑器
+     * （原名已在回滚时复原，重试 = 再来一次，不叠加任何 pending）。
+     */
+    function renderRenameToasts(h, toasts, handlers = {}) {
+      const list = Array.isArray(toasts) ? toasts : [];
+      if (list.length === 0) return null;
+      const onDismiss = typeof handlers.onDismiss === 'function' ? handlers.onDismiss : () => {};
+      const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
+      const buttonStyle = {
+        marginLeft: '8px',
+        border: 'none',
+        background: 'transparent',
+        color: 'var(--sh-accent)',
+        cursor: 'pointer',
+        font: 'inherit',
+      };
+      return h('div', {
+        key: 'rename-toasts',
+        className: 'sh-tree-toasts',
+        // §9.4 失败横幅：底部居中、层叠 z-toast(40)。
+        style: RENAME_STYLE.toasts,
+      },
+        ...list.map((item) => h('div', {
+          key: item.id,
+          className: item.failed === true ? 'sh-tree-toast sh-tree-toast-failed' : 'sh-tree-toast',
+          role: 'status',
+          'aria-live': 'polite',
+          'data-sh-rename-toast': item.id,
+          style: RENAME_STYLE.toast,
+        },
+          h('span', { key: 'text', className: 'sh-tree-toast-text' }, item.text),
+          item.reason === '' ? null : h('span', { key: 'reason', className: 'sh-tree-toast-reason', 'data-sh-rename-reason': item.reason }, ` · ${item.reason}`),
+          // 重试只在有回滚目标（`sessionId`）时才给：它重新打开同一行的编辑器。
+          onRetry !== null && textValue(item.sessionId) !== ''
+            ? h('button', {
+              key: 'retry',
+              type: 'button',
+              className: 'sh-tree-toast-retry',
+              'data-sh-rename-retry': item.sessionId,
+              style: buttonStyle,
+              onClick: () => onRetry(item.sessionId),
+            }, RENAME_TEXT.retry)
+            : null,
+          h('button', {
+            key: 'dismiss',
+            type: 'button',
+            className: 'sh-tree-toast-dismiss',
+            'data-sh-rename-dismiss': item.id,
+            style: buttonStyle,
+            onClick: () => onDismiss(item.id),
+          }, RENAME_TEXT.dismiss))));
+    }
+    // @client-src:end
+
     // @client-src:ui/tree
     // P1 会话树：模型（纯函数）+ 渲染（`renderSessionTree`）。
     //
@@ -18758,8 +19381,9 @@ window.__ModuleLoader__.load({
      */
     const TREE_ACTIVATE_ACTION = Object.freeze(ACTION_NAMES.SESSIONS)
       .find((name) => name.endsWith('.activate'));
-    /** 树要认的事件名同样只取常量表的那几个（§4.5 E7/E12/E13/E14）。 */
+    /** 树要认的事件名同样只取常量表的那几个（§4.5 E7/E11/E12/E13/E14）。 */
     const EVENT_CLOSED = EVENT_NAMES.find((name) => name === 'session.closed');
+    const EVENT_RENAMED = EVENT_NAMES.find((name) => name === 'session.renamed');
     const EVENT_ACTIVE = EVENT_NAMES.find((name) => name === 'session.active');
     const EVENT_UNREAD = EVENT_NAMES.find((name) => name === 'session.unread');
 
@@ -19200,6 +19824,16 @@ window.__ModuleLoader__.load({
         if (typeof data.unread !== 'boolean') return list;
         return patchSession(list, data.id, { unread: data.unread });
       }
+      if (frame.type === EVENT_RENAMED) {
+        // E11 `{id, name, session}`：带整条投影就 upsert，只带 id+name 就按 id 改名字
+        // ——别的窗口改名的同步全靠这一帧，丢了它就只剩本窗口的本地 pending（§4.5 E11）。
+        const session = sessionFromFrame(frame);
+        if (session !== null && session !== undefined && typeof session.name === 'string') {
+          return mergeSessionProjection(list, session);
+        }
+        if (typeof data.name !== 'string') return list;
+        return patchSession(list, data.id, { name: data.name });
+      }
       const session = sessionFromFrame(frame);
       if (session === null) return list;
       return mergeSessionProjection(list, session);
@@ -19223,11 +19857,19 @@ window.__ModuleLoader__.load({
      * 那份投影上——壳不自己维护未读。`agent{name,project,attachedAt}` 不进 RPC（§3.3），
      * 所以这里不传 `agents` 表，agent 的 attach 时间按名下最早 openedAt 聚合。
      *
+     * U27：行内改名（P4）只用一个极小的本地 pending 编辑器（`createRenameEditor`），与接缝
+     * 同一个 `connectionSeam`；它自己按 3s/回执/E11 三个出口结算，不再加第二套状态层。
+     *
      * 钩子由装配处给：`React`（壳里是 `lib/ui-runtime` 那一份）与 `render`（React.createElement）。
      * 用注入而不是 import，是因为本模块必须能在 `client.js` 之外单独 import（client-src 隔离守卫），
      * 而 `lib/ui-runtime` 是唯一的加载器边界（它会 `require('react')`）。
+     *
+     * `rename` 选项（测试注入）：给了就用它当编辑器，不再按接缝新建——测试要假时钟推进 3s 超时。
+     *
+     * U28：关闭（P5）同样给一个可注入的 `close` 控制器（包 U31 的乐观引擎），生产里按接缝新建；
+     * 30s「关闭未确认」到点由引擎的信号推过来，这里订阅它换一次重画。
      */
-    function createSessionTreeView({ React, render }) {
+    function createSessionTreeView({ React, render, rename = null, close = null }) {
       const useEffect = typeof React.useEffect === 'function' ? React.useEffect : () => {};
       const useState = typeof React.useState === 'function' ? React.useState : (initial) => [
         typeof initial === 'function' ? initial() : initial,
@@ -19242,6 +19884,16 @@ window.__ModuleLoader__.load({
         const [memory] = useState(() => treeMemoryOf(localStorageOf()));
         // 展开记忆不进 React 状态（它住在 localStorage）；每次切换就重画一次。
         const [expansionTick, setExpansionTick] = useState(0);
+        const [renameEditor] = useState(() => (
+          rename ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
+            ? createRenameEditor(treeSeam)
+            : null)
+        ));
+        const [closeController] = useState(() => (
+          close ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
+            ? createCloseController(treeSeam)
+            : null)
+        ));
 
         useEffect(() => {
           if (treeSeam === null || typeof treeSeam !== 'object' || typeof treeSeam.events !== 'function') return undefined;
@@ -19266,6 +19918,14 @@ window.__ModuleLoader__.load({
               return;
             }
             if (first) first = false;
+            // U27：E11 先到也算对账成功（§4.5 E11「去 pending 虚线」），与回执同一出口。
+            if (frame.type === EVENT_RENAMED && renameEditor !== null) {
+              const renamed = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+              // 编辑器快照变了树必须重画一次：它不住在 React 状态里（那是 U31 的事）。
+              if (renameEditor.event(renamed.id, renamed.name) !== null) setExpansionTick((value) => value + 1);
+            }
+            // U28：E7/E9（以及整树基线里消失）清关闭 pending——行移除/恢复由 applyTreeFrame 落。
+            if (closeController !== null && closeController.event(frame)) setExpansionTick((value) => value + 1);
             // 帧语义全在 applyTreeFrame 里（E13 只带 id 也必须落点），这里只让 React 换一份状态。
             setSessions((list) => applyTreeFrame(list, frame));
           };
@@ -19276,6 +19936,12 @@ window.__ModuleLoader__.load({
             if (typeof socket.close === 'function') socket.close();
           };
         }, [treeSeam]);
+
+        // U28：关闭的三个异步出口（回执、E7/E9、30s 信号）都不在渲染里——订阅控制器换重画。
+        useEffect(() => {
+          if (closeController === null) return undefined;
+          return closeController.subscribe(() => setExpansionTick((value) => value + 1));
+        }, [closeController]);
 
         const onSelect = (sessionId) => {
           // 选中即已读：只发动作，清零由主机的 E12/E13 回来（§3.1）。
@@ -19297,9 +19963,124 @@ window.__ModuleLoader__.load({
           if (typeof props.onNewSession === 'function') props.onNewSession(sessions.slice());
         };
         const activeId = sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.active === true)?.id ?? null;
+        const renameState = renameEditor === null ? null : renameEditor.getSnapshot();
+        // 编辑器出现的那一帧（`editing.key` 变化）之后把输入框全选一次（UI §4.5「输入框全选」）。
+        // 放在 effect 里而不是渲染中：ref 挂上 DOM 之后才有 focus/select 可言。
+        useEffect(() => {
+          if (renameState?.editing === null || renameState?.editing === undefined) return undefined;
+          selectActiveRenameInput();
+          return undefined;
+        }, [renameState === null ? '' : renameState.editing?.key ?? '']);
         return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
-          renderTreeSnapshot(render, sessions, memory, { onSelect, onToggle, onNewBranch, onNewSession, hostRunning: props.hostRunning }),
+          renderTreeSnapshot(render, sessions, memory, {
+            onSelect,
+            onToggle,
+            onNewBranch,
+            onNewSession,
+            hostRunning: props.hostRunning,
+            ...renameHandlers(renameEditor, () => sessions, setExpansionTick, (session) => {
+              // 回执/事件带回的整条投影按 id 并进树（与会话事件同一条 upsert，§4.5 规则 5）。
+              setSessions((list) => mergeSessionProjection(list, session));
+            }),
+            ...closeHandlers(closeController, () => sessions, setExpansionTick, (sessionId) => {
+              // 回执成功（或 in-flight 的 not-found）：会话已从主机消失，行本地移除（E7 幂等覆盖）。
+              setSessions((list) => list.filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== sessionId));
+            }),
+          }),
         );
+      };
+    }
+
+    /**
+     * U27 的接线：三个入口（双击 / ⋯ / F2）都落到 `begin`，回执/超时/事件由编辑器自己结算；
+     * 每次结算都要让树重画一次（编辑器快照不住在 React 状态里，那是 U31 的事）。
+     *
+     * `land` 是"把回执/事件里的整条投影落到树上"的唯一出口（UI §9.3「回执成功 → 用回执数据
+     * 落地」）：ack 的 `{session}` 与 E11 的 `session` 都走它，所以行上的名字不再依赖 E11 是否
+     * 已由主机接线发出。
+     */
+    function renameHandlers(renameEditor, sessionsOf, bump, land) {
+      if (renameEditor === null) return { rename: null };
+      const entryOf = (sessionId) => {
+        const list = sessionsOf();
+        return list.find((entry) => entry !== null && typeof entry === 'object' && entry.id === sessionId) ?? null;
+      };
+      // 保存中（存在 pending）与编辑中都由 `canBeginRename` 挡掉——传整份编辑器快照，
+      // 不再靠调用点各传一个字段（评审 N3：过去 ⋯/F2 传 null，保存中能再开一个输入框）。
+      const onRename = (sessionId, name) => {
+        const entry = entryOf(sessionId);
+        if (!canBeginRename(entry, renameEditor.getSnapshot())) return;
+        renameEditor.begin(sessionId, name);
+        bump((value) => value + 1);
+      };
+      // 提交是异步的（回执/超时/事件都会改那一份快照）：每个出口都要让树重画一次。
+      const submit = (sessionId, draft) => {
+        const entry = entryOf(sessionId);
+        const done = (result) => {
+          // 回执成功就把它带回的整条投影落地，再重画（顺序不能反：先改数据再画）。
+          if (result !== null && typeof result === 'object' && result.ok === true && result.session !== null) {
+            land(result.session);
+          }
+          bump((value) => value + 1);
+        };
+        const outcome = renameEditor.submit(entry, draft);
+        bump((value) => value + 1);
+        if (outcome !== null && typeof outcome?.then === 'function') void outcome.then(done, () => bump((value) => value + 1));
+      };
+      const rename = renameEditor.getSnapshot();
+      return {
+        rename,
+        onRename,
+        onClearFailed: (sessionId) => { renameEditor.clearFailed(sessionId); bump((n) => n + 1); },
+        onDismissToast: (toastId) => { renameEditor.dismissToast(toastId); bump((n) => n + 1); },
+        // 「重试」= 重新打开该行的编辑器（失败时名字已回滚，重试就是再来一次）。
+        onRetryToast: (sessionId) => {
+          const entry = entryOf(sessionId);
+          if (!canBeginRename(entry, renameEditor.getSnapshot())) return;
+          renameEditor.dismissToast(renameEditor.getSnapshot().toasts.find((item) => item.sessionId === sessionId)?.id ?? '');
+          renameEditor.begin(sessionId, entry?.name ?? '');
+          bump((n) => n + 1);
+        },
+        renameActions: {
+          onInput: (value) => { renameEditor.input(value); bump((n) => n + 1); },
+          onSubmit: (draft) => submit(rename.editing === null ? '' : rename.editing.sessionId, draft),
+          onCancel: () => { renameEditor.cancel(); bump((n) => n + 1); },
+        },
+      };
+    }
+
+    /**
+     * U28 的接线：行尾 × 只发一次 `sessions.close`（单飞由控制器里的引擎挡）；
+     * 回执成功 / in-flight `session/not-found` → `remove(sessionId)` 把行从树里移除（E7 幂等）；
+     * 30s 信号与失败回执的重画由 `createSessionTreeView` 里的订阅兜住，这里的 bump 只是即时反馈。
+     */
+    function closeHandlers(closeController, sessionsOf, bump, remove) {
+      if (closeController === null) return { close: null };
+      const entryOf = (sessionId) => {
+        const list = sessionsOf();
+        return list.find((entry) => entry !== null && typeof entry === 'object' && entry.id === sessionId) ?? null;
+      };
+      const runClose = (sessionId) => {
+        const entry = entryOf(sessionId);
+        if (entry === null) return;
+        void closeController.close(entry).then((outcome) => {
+          if (outcome !== null && outcome.removed === true) remove(outcome.sessionId);
+          bump((value) => value + 1);
+        });
+        bump((value) => value + 1);
+      };
+      return {
+        close: closeController.getSnapshot(),
+        onCloseSession: runClose,
+        onCloseClearFailed: (sessionId) => { closeController.clearFailed(sessionId); bump((n) => n + 1); },
+        onCloseDismissToast: (toastId) => { closeController.dismissToast(toastId); bump((n) => n + 1); },
+        // 「重试」：关掉当前 toast 后对同一行再关一次（行已原位恢复，重试 = 再来一次）。
+        onCloseRetryToast: (sessionId) => {
+          const snapshot = closeController.getSnapshot();
+          closeController.dismissToast(snapshot.toasts.find((item) => item.sessionId === sessionId)?.id ?? '');
+          bump((n) => n + 1);
+          runClose(sessionId);
+        },
       };
     }
 
@@ -19332,6 +20113,9 @@ window.__ModuleLoader__.load({
       },
     });
 
+    /** 保存中的名称格：1px accent 虚线底边（UI §4.5 / §9.2「行内立即显示新名 + 1px accent 虚线底」）。 */
+    const RENAME_PENDING_STYLE = Object.freeze({ borderBottom: '1px dashed var(--sh-accent)' });
+
     /** 会话行的状态点颜色（§4.2 状态）：打开中黄、关闭中灰、错误红、其余绿。 */
     function sessionDotColor(state) {
       if (state === 'opening') return 'var(--sh-warn)';
@@ -19344,7 +20128,7 @@ window.__ModuleLoader__.load({
       return openedBy === 'human' ? '人工' : 'AI';
     }
 
-    function rowButton(h, { node, className, height, indent, selected, expanded, expandable, onClick, children }) {
+    function rowButton(h, { node, className, height, indent, selected, expanded, expandable, onClick, onDoubleClick, onKeyDown, style, children }) {
       return h('div', {
         className,
         // 树语义由每个节点自己的 `aria-expanded` 表达；普通行不冒充 treeitem
@@ -19358,19 +20142,41 @@ window.__ModuleLoader__.load({
           paddingLeft: `${indent}px`,
           ...(selected ? TREE_STYLE.selected : {}),
           ...(node.empty === true ? { color: 'var(--sh-text-3)', font: 'var(--sh-font-12)' } : {}),
+          ...(style ?? {}),
         },
-        onClick: onClick,
+        tabIndex: onKeyDown === undefined ? undefined : 0,
+        onClick,
         // 会话行双击给 P4 行内改名用（UI §4.2）；展开/折叠只认单击，别让双击顺带收起来。
-        onDoubleClick: undefined,
+        onDoubleClick,
+        onKeyDown,
       }, ...children);
     }
 
+    /**
+     * 一个会话行（U25 行组件 + U27 的行内改名挂接）。
+     *
+     * 改名只改**节点文本那一格**：`● COM3 · 115200（` + 名称 + `）`。所以行内编辑器落在
+     * 原来那一段名称格（`sh-tree-label`）的位置上，端点前缀与来源徽标都不动（UI §4.5）。
+     */
     function renderSessionRow(h, node, handlers) {
       const classes = ['sh-tree-row', 'sh-tree-session'];
       if (node.active) classes.push('sh-tree-selected');
       if (node.state === 'opening') classes.push('sh-tree-opening');
       if (node.state === 'closing') classes.push('sh-tree-closing');
       if (node.state === 'error') classes.push('sh-tree-error');
+      const rename = handlers.rename ?? null;
+      const editing = rename !== null && rename.editing !== null && rename.editing.sessionId === node.id ? rename.editing : null;
+      const pending = editing === null && rename !== null ? (rename.pending[node.id] ?? null) : null;
+      const failed = rename !== null && rename.failed[node.id] !== undefined;
+      // U28：关闭中（40% 灰 + pill）、30s 未确认（灰字 + title）、失败（danger 竖条）。
+      const close = handlers.close ?? null;
+      const closePending = close !== null && close.pending[node.id] !== undefined;
+      const closeUnconfirmed = close !== null && close.unconfirmed[node.id] !== undefined;
+      const closeFailed = close !== null && close.failed[node.id] !== undefined;
+      // 编辑中显示原名（草稿只在输入框里）；保存中才把 pending 记录交给显示层算虚线。
+      const shown = renameDisplayOf(node.session, pending === null ? null : { pending: true, name: pending.name });
+      // 三个入口共用一个判据：传整份编辑器快照，保存中/编辑中一律不开（评审 N3）。
+      const canOpen = editing === null && canBeginRename(node.session, rename);
       return rowButton(h, {
         node,
         className: classes.join(' '),
@@ -19378,10 +20184,35 @@ window.__ModuleLoader__.load({
         indent: 36,
         selected: node.active,
         expandable: false,
-        onClick: () => handlers.onSelect(node.id),
+        // 点击行 = 选中，同时清掉改名/关闭的失败竖条（UI §9.4「保留到该行下一次被点击」）。
+        onClick: () => {
+          handlers.onSelect(node.id);
+          if (failed) handlers.onClearFailed(node.id);
+          if (closeFailed) handlers.onCloseClearFailed(node.id);
+        },
+        // 双击名称 = 行内改名入口（UI §4.2 / §4.5）；closing 的行与保存中的行不打开编辑器。
+        onDoubleClick: canOpen ? () => handlers.onRename(node.id, shown.name) : undefined,
+        onKeyDown: (event) => {
+          if (!isRenameKey(event)) return;
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          if (!canOpen) return;
+          handlers.onRename(node.id, shown.name);
+        },
+        // 失败的会话行留一条 danger 左竖条，直到下一次操作（UI §9.1 第 3 条）；
+        // 关闭中的行整行 40% 不透明（UI §4.6 / §11.3 ②——行保留，只置灰）。
+        style: {
+          ...((failed || closeFailed) ? { boxShadow: 'inset 2px 0 0 var(--sh-danger)' } : {}),
+          ...(closePending ? { opacity: '0.4' } : {}),
+        },
         children: [
           h('span', { key: 'dot', className: 'sh-tree-dot', style: { ...TREE_STYLE.sessionDot, background: sessionDotColor(node.state) } }),
-          h('span', { key: 'label', className: 'sh-tree-label', title: node.label, style: TREE_STYLE.label }, node.label),
+          editing === null
+            ? renderSessionLabel(h, node, shown)
+            : renderSessionLabelEditing(h, node, editing, handlers),
+          editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
+          // U28：关闭中 pill 与 30s 灰字都占名称格之后的位置（UI §11.3 ② / ⑤）。
+          closePending ? renderClosingPill(h, node.id) : null,
+          closeUnconfirmed ? renderUnconfirmedHint(h, node.id) : null,
           // 未分类分支没有 agent 层，agent 名只能落在行上（UI §1.3）；有 agent 层时行上的
           // agent 已由上层写出来，不再重复一遍。agent 为空（投影里 agent 为 null）就不画徽标。
           node.agent !== '' && handlers.showAgentBadge === true
@@ -19395,8 +20226,68 @@ window.__ModuleLoader__.load({
             : null,
           h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy)),
           node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
+          // 行尾 ⋯：菜单里第一项是「重命名」（UI §4.2 / §4.5）。closing 时禁用并给 tooltip；
+          // 关闭中的乐观行同样不可点菜单（UI §4.6「中」：40% 不透明，不可点菜单）。
+          h('button', {
+            key: 'menu',
+            type: 'button',
+            className: 'sh-tree-menu',
+            'aria-label': `${shown.name} 菜单`,
+            'data-sh-tree-menu': node.nodeKey,
+            // closing 是终态路径，禁用；保存中只是暂时不可开（不给 disabled，否则整行看上去变灰）。
+            disabled: !canRenameSession(node.session) || closePending,
+            title: canRenameSession(node.session) ? undefined : RENAME_TEXT.closingTooltip,
+            style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
+            onClick: (event) => {
+              // 行点击是选中，⋯ 只处理自己的事：不让一次点击同时做两件事。
+              if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+              if (!canOpen) return;
+              handlers.onRename(node.id, shown.name);
+            },
+          }, '⋯'),
+          // U28：行尾 × = 关闭会话（无二次确认，UI §4.6）；关闭中禁用（单飞，不叠加请求）。
+          h('button', {
+            key: 'close',
+            type: 'button',
+            className: 'sh-tree-close',
+            'aria-label': CLOSE_TEXT.action,
+            title: CLOSE_TEXT.action,
+            'data-sh-tree-close': node.id,
+            disabled: closePending || !canCloseSession(node.session),
+            style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
+            onClick: (event) => {
+              if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+              if (closePending || !canCloseSession(node.session)) return;
+              handlers.onCloseSession(node.id);
+            },
+          }, '×'),
         ],
       });
+    }
+
+    /** 静态名称格：保存中挂 1px accent 虚线底边，其余原样（UI §4.5「成功 → 虚线消失」）。 */
+    function renderSessionLabel(h, node, shown) {
+      const prefix = `${node.endpointLabel}（${shown.name}）`;
+      return h('span', {
+        key: 'label',
+        className: 'sh-tree-label',
+        title: prefix,
+        'data-sh-rename-state': shown.pending ? 'pending' : (shown.failed ? 'failed' : 'idle'),
+        style: { ...TREE_STYLE.label, ...(shown.pending ? RENAME_PENDING_STYLE : {}) },
+      }, prefix);
+    }
+
+    /** 编辑中的名称格：端点前缀保留，括号里换成输入框（UI §4.5 编辑态）。 */
+    function renderSessionLabelEditing(h, node, editing, handlers) {
+      return h('span', {
+        key: 'label',
+        className: 'sh-tree-label sh-tree-label-editing',
+        'data-sh-rename-state': 'editing',
+        style: { ...TREE_STYLE.label, display: 'flex', alignItems: 'center', gap: '2px' },
+      },
+        h('span', { key: 'prefix', className: 'sh-tree-label-prefix' }, `${node.endpointLabel}（`),
+        renderRenameEditor(h, editing, handlers.renameActions ?? {}),
+        h('span', { key: 'suffix', className: 'sh-tree-label-suffix' }, '）'));
     }
 
     function renderAgentRow(h, node, handlers) {
@@ -19441,7 +20332,11 @@ window.__ModuleLoader__.load({
      * 画树（UI §4.2）。`handlers` 给的几个回调之外，这里不认识任何东西：
      * `onToggle(nodeKey)` 展开/折叠（本地即时）、`onSelect(id)` 选中会话、
      * `onNewBranch(project, agent)` 分支「在此新建」（U26 借枝入口）、
-     * `onNewSession()` 树头 [+ 新建] / 空态按钮（U26 无具体起点的入口）、`onMenu(node)` 行尾 ⋯。
+     * `onNewSession()` 树头 [+ 新建] / 空态按钮（U26 无具体起点的入口）、`onMenu(node)` 行尾 ⋯、
+     * `onRename(id, name)` 双击/F2/⋯ 打开行内改名（U27）。
+     *
+     * `rename` 是 U27 编辑器的快照（`null` = 没有改名能力，例如纯模型测试）：行内编辑器、
+     * 虚线底边、danger 竖条与 toast 都从它读。
      */
     function renderSessionTree(h, tree, handlers = {}) {
       const noop = () => {};
@@ -19451,6 +20346,19 @@ window.__ModuleLoader__.load({
         onNewBranch: typeof handlers.onNewBranch === 'function' ? handlers.onNewBranch : noop,
         onNewSession: typeof handlers.onNewSession === 'function' ? handlers.onNewSession : noop,
         onMenu: typeof handlers.onMenu === 'function' ? handlers.onMenu : noop,
+        onRename: typeof handlers.onRename === 'function' ? handlers.onRename : noop,
+        // 点击行清掉改名/关闭失败竖条（UI §9.4「保留到该行下一次被点击」）、toast 的动作。
+        onClearFailed: typeof handlers.onClearFailed === 'function' ? handlers.onClearFailed : noop,
+        onDismissToast: typeof handlers.onDismissToast === 'function' ? handlers.onDismissToast : noop,
+        onRetryToast: typeof handlers.onRetryToast === 'function' ? handlers.onRetryToast : null,
+        // U28：关闭会话（行尾 ×）与失败 toast 的两个动作。
+        onCloseSession: typeof handlers.onCloseSession === 'function' ? handlers.onCloseSession : noop,
+        onCloseClearFailed: typeof handlers.onCloseClearFailed === 'function' ? handlers.onCloseClearFailed : noop,
+        onCloseDismissToast: typeof handlers.onCloseDismissToast === 'function' ? handlers.onCloseDismissToast : noop,
+        onCloseRetryToast: typeof handlers.onCloseRetryToast === 'function' ? handlers.onCloseRetryToast : null,
+        rename: handlers.rename ?? null,
+        renameActions: handlers.renameActions ?? {},
+        close: handlers.close ?? null,
       };
       const rows = [];
       // 树头（UI §4.2）：标题 + [+ 新建] + [历史]。主机未运行时入口禁用（UI §4.4「主机未运行」）。
@@ -19556,7 +20464,14 @@ window.__ModuleLoader__.load({
         'aria-label': '会话',
         'data-sh-tree': 'true',
         style: { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` },
-      }, ...rows);
+      }, ...rows, renderRenameToasts(h, bound.rename?.toasts, {
+        onDismiss: bound.onDismissToast,
+        onRetry: bound.onRetryToast,
+      }),
+      renderCloseToasts(h, bound.close?.toasts, {
+        onDismiss: bound.onCloseDismissToast,
+        onRetry: bound.onCloseRetryToast,
+      }));
     }
     // @client-src:end
 
@@ -21744,6 +22659,9 @@ window.__ModuleLoader__.load({
      * U25：P1 会话树组件。钩子从面板注入（面板已在生成区里，`h`/`React` 直接可用），
      * `ui/tree` 因此不 import 加载器边界，能单独 import（client-src 隔离守卫）。
      * 延迟到第一次渲染才建：模块求值时的 import 会被构建剥掉，在 bundle 外调用会读到未定义的名字。
+     *
+     * U27：行内改名（P4）由树自己按接缝建编辑器并挂到行上，面板只把接缝递给树——
+     * 不再是 `ui/tree` 的第二条写入路径（改名也只经 `connectionSeam.rpc`）。
      */
     let shellTreeView = null;
 
@@ -22516,6 +23434,379 @@ window.__ModuleLoader__.load({
         if (signal.resolve) this.#ops.delete(opId);
         for (const listener of [...this.#listeners]) listener(signal);
       }
+    }
+    // @client-src:end
+
+    // @client-src:ui/close
+    // U28 P5 关闭会话（无弹层，乐观）：纯逻辑（`createCloseController`）+ 渲染（pill / 灰字 / toast）。
+    //
+    // 关闭只走一条路：接缝的 `rpc` 发 `sessions.close`，参数只有 `{sessionId}`（§4.4 B）。
+    // pending 不自己造状态机——U31 的通用乐观引擎（`model/optimistic-ops.js`）已经把
+    // 单飞、30s「关闭未确认」、E7/E9 清 pending、会话消失=成功都定了，这里只做三件事：
+    //   1. 把引擎的信号翻成界面状态（pending 40% 灰 + pill、unconfirmed 灰字、failed 竖条）；
+    //   2. 把失败回执翻成 toast（`code · message` 原文，不翻译）；
+    //   3. 回执成功就把行交给调用方移除（E7 幂等覆盖）。
+    //
+    // 契约钉子（改任何一条都要先改 U-standalone-host-tech-spec，§9.2）：
+    // - §4.4 B `sessions.close`：单飞，并发的第二次挂到在飞那次上；成功后再调
+    //   `session/not-found`（已不在注册表）——**在飞期间收到 `session/not-found` 视为成功**
+    //   （会话已经没了 ≈ 关完了），不弹失败。
+    // - §4.5 E7 `session.closed {id, state:'closed', closedAt}`：行移除；E9 `session.state`
+    //   回滚成原状态：这一轮作废，pending 静默清掉（行由事件投影自己恢复原位）。
+    // - UI §4.6 / §11.3：无二次确认；行保留置灰 40% + pill「关闭中」；30s 未确认 →
+    //   恢复可点 + 行内灰字「关闭未确认」（`title` 说明）；失败 → 原位置恢复 + 2px danger
+    //   左竖条 + toast「关闭失败，会话已恢复 · 原因：code · message」[重试][知道了]。
+    // - UI §9.5：禁止「点完就把行删掉、失败了再凭记忆插回来」——行必须保留到回执/事件。
+
+    /**
+     * 动作名只从冻结族表里取（G4）：按族内后缀挑，不写下标、不写字面量——与
+     * `optimistic-ops.js` 的 `ACTION_OF` 是同一条规则的两侧，不是两份冻结表。
+     */
+    const CLOSE_ACTION = (() => {
+      const name = (ACTION_NAMES.SESSIONS ?? []).find((entry) => entry.endsWith('.close'));
+      if (name === undefined) throw new Error('close: the frozen table (§4.4 B) has no session close action');
+      return name;
+    })();
+
+    /** UI §9.2：30s 无回执 → 「关闭未确认」（恢复可点，不是失败）。数字只从引擎的超时表取。 */
+    const CLOSE_TIMEOUT_MS = OPTIMISTIC_TIMEOUTS_MS.close;
+    /** 失败 toast 停留时间（与 UI §9.2 改名失败 toast 同一档 4s）。 */
+    const CLOSE_TOAST_MS = 4_000;
+
+    /** UI §6.1 / §7.7 的固定文案，逐条照抄规格，不在这里另造说法。 */
+    const CLOSE_TEXT = Object.freeze({
+      action: '关闭会话',
+      pill: '关闭中',
+      unconfirmed: '关闭未确认',
+      unconfirmedTitle: '关闭未确认，会话可能仍在运行',
+      failed: '关闭失败，会话已恢复',
+      noReason: '主机没有回执',
+      retry: '重试',
+      dismiss: '知道了',
+    });
+
+    /** closing（已在关）不可再发一次 close——引擎单飞会挡，这里先给按钮态用。 */
+    function canCloseSession(entry) {
+      return entry !== null && typeof entry === 'object' && textValue(entry.id) !== '' && entry.state !== 'closing';
+    }
+
+    /** 原因行：`code · message`（UI §4.4 / §11.3 的 toast 写法）；缺码就只给消息。 */
+    function closeReasonOf(error) {
+      if (error === null || typeof error !== 'object') return textValue(error);
+      const code = textValue(error.code);
+      const message = typeof error.message === 'string' ? error.message : '';
+      if (message === '') return code;
+      return code === '' ? message : `${code} · ${message}`;
+    }
+
+    /** `session/not-found` 在关闭在飞时出现 = 会话已经没了，按成功收尾（§4.4 B 单飞脚注）。 */
+    function isNotFound(error) {
+      return error !== null && typeof error === 'object' && textValue(error.code) === 'session/not-found';
+    }
+
+    /**
+     * 关闭控制器：一棵树一个，包着 U31 的 `OptimisticOps`。
+     *
+     * 快照四张表，键都是 sessionId：
+     * - `pending`：关闭中（40% 灰 + pill，行不可再点关闭）；
+     * - `unconfirmed`：30s 到点仍未对账（行恢复可点 + 灰字「关闭未确认」）；
+     * - `failed`：失败回执（danger 竖条，保留到该行下一次被点击）；
+     * - `toasts`：失败 toast（文本 + 原因 + 重试目标）。
+     *
+     * 计时器走注入（`options.timers`），测试推进假表，绝不真等 30 秒。
+     */
+    function createCloseController(connection, options = {}) {
+      const now = typeof options.now === 'function' ? options.now : () => Date.now();
+      const schedule = options.timers ?? {
+        set: (callback, ms) => setTimeout(callback, ms),
+        clear: (handle) => clearTimeout(handle),
+      };
+      const ops = new OptimisticOps({ now, timers: schedule, bootId: 'close' });
+      const listeners = new Set();
+      const toastTimers = new Map();
+      let seq = 0;
+
+      const snapshot = {
+        pending: Object.freeze({}),
+        unconfirmed: Object.freeze({}),
+        failed: Object.freeze({}),
+        toasts: Object.freeze([]),
+      };
+
+      const publish = (patch) => {
+        Object.assign(snapshot, patch);
+        for (const listener of [...listeners]) listener(snapshot);
+      };
+
+      const toast = (text, reason, sessionId = '') => {
+        seq += 1;
+        const toastId = `close-${seq}`;
+        const next = [...snapshot.toasts, Object.freeze({ id: toastId, text, reason, failed: true, sessionId })];
+        publish({ toasts: Object.freeze(next) });
+        const handle = schedule.set(() => {
+          toastTimers.delete(toastId);
+          publish({ toasts: Object.freeze(snapshot.toasts.filter((item) => item.id !== toastId)) });
+        }, CLOSE_TOAST_MS);
+        toastTimers.set(toastId, handle);
+        return toastId;
+      };
+
+      const dropPending = (sessionId) => {
+        if (snapshot.pending[sessionId] === undefined) return false;
+        const { [sessionId]: _gone, ...rest } = snapshot.pending;
+        publish({ pending: Object.freeze(rest) });
+        return true;
+      };
+
+      /** 引擎的超时信号：这里只认 30s「关闭未确认」（resolve 档，引擎已把这轮结束掉）。 */
+      ops.watch((signal) => {
+        if (signal.code !== OPTIMISTIC_SIGNAL.CLOSE_UNCONFIRMED.code) return;
+        const sessionId = textValue(signal.sessionId);
+        if (sessionId === '' || snapshot.pending[sessionId] === undefined) return;
+        const { [sessionId]: _gone, ...pendingRest } = snapshot.pending;
+        const { [sessionId]: _old, ...unconfirmedRest } = snapshot.unconfirmed;
+        publish({
+          pending: Object.freeze(pendingRest),
+          unconfirmed: Object.freeze({
+            ...unconfirmedRest,
+            [sessionId]: Object.freeze({ sessionId, at: now() }),
+          }),
+        });
+      });
+
+      const controller = {
+        subscribe(listener) {
+          if (typeof listener !== 'function') return () => {};
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+        getSnapshot: () => snapshot,
+
+        /**
+         * 点 × = 关闭。单飞由引擎挡（重复点击拿回在飞那一个，不叠加请求）。
+         * 返回 Promise：`{ ok, removed, sessionId, reason }`——`removed:true` 表示会话已从
+         * 主机消失（回执成功或 `session/not-found`），调用方据此把行从树里移除（E7 幂等）。
+         */
+        async close(entry) {
+          const sessionId = textValue(entry?.id);
+          if (sessionId === '') return null;
+          if (connection === null || typeof connection !== 'object' || typeof connection.rpc !== 'function') {
+            throw new TypeError('createCloseController needs the renderer-to-host connection seam');
+          }
+          const began = ops.begin(OPTIMISTIC_OP.CLOSE, { action: CLOSE_ACTION, sessionId });
+          if (began.ok !== true) {
+            // busy：同一会话的第二次点击回到在飞那一个，不发第二个请求（§4.4 B 单飞）。
+            return null;
+          }
+          const { [sessionId]: _oldHint, ...unconfirmedRest } = snapshot.unconfirmed;
+          const { [sessionId]: _oldFail, ...failedRest } = snapshot.failed;
+          publish({
+            pending: Object.freeze({ ...snapshot.pending, [sessionId]: Object.freeze({ sessionId, opId: began.op.opId }) }),
+            unconfirmed: Object.freeze(unconfirmedRest),
+            failed: Object.freeze(failedRest),
+          });
+          let result;
+          try {
+            result = await connection.rpc(CLOSE_ACTION, { sessionId });
+          } catch (error) {
+            result = { ok: false, error: { code: 'connection/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+          }
+          // 引擎记账：回执先到就清（30s 计时器一起撤）；事件先清过也只做幂等覆盖。
+          ops.settle(began.op.opId, result);
+          const succeeded = result !== null && typeof result === 'object' && result.ok === true;
+          const error = result !== null && typeof result === 'object' && result.error !== null && typeof result.error === 'object'
+            ? result.error
+            : null;
+          if (succeeded || isNotFound(error)) {
+            dropPending(sessionId);
+            return Object.freeze({ ok: true, removed: true, sessionId, reason: '' });
+          }
+          dropPending(sessionId);
+          const reason = closeReasonOf(error) || CLOSE_TEXT.noReason;
+          publish({
+            failed: Object.freeze({ ...snapshot.failed, [sessionId]: Object.freeze({ reason, at: now() }) }),
+          });
+          toast(CLOSE_TEXT.failed, reason, sessionId);
+          return Object.freeze({ ok: false, removed: false, sessionId, reason });
+        },
+
+        /**
+         * 主机事件帧（E7/E9/…）：只清 pending，不替事件画树——行移除/恢复由
+         * `applyTreeFrame` 落投影。返回 true 表示快照变了，调用方重画一次。
+         */
+        event(frame) {
+          const { cleared } = ops.observe(frame);
+          if (cleared.length === 0) return false;
+          let changed = false;
+          const pending = { ...snapshot.pending };
+          for (const op of cleared) {
+            if (op.kind !== OPTIMISTIC_OP.CLOSE) continue;
+            const sessionId = textValue(op.sessionId);
+            if (sessionId !== '' && pending[sessionId] !== undefined) {
+              delete pending[sessionId];
+              changed = true;
+            }
+          }
+          if (changed) publish({ pending: Object.freeze(pending) });
+          return changed;
+        },
+
+        /** 点行 = 用户下一次操作：清掉该行的失败竖条（UI §9.4「保留到该行下一次被点击」）。 */
+        clearFailed(sessionId) {
+          const id = textValue(sessionId);
+          if (id === '' || snapshot.failed[id] === undefined) return;
+          const { [id]: _gone, ...rest } = snapshot.failed;
+          publish({ failed: Object.freeze(rest) });
+        },
+
+        /** 关掉 toast（用户点「知道了」）。 */
+        dismissToast(toastId) {
+          if (textValue(toastId) === '') return;
+          const handle = toastTimers.get(toastId);
+          if (handle !== undefined) schedule.clear(handle);
+          toastTimers.delete(toastId);
+          publish({ toasts: Object.freeze(snapshot.toasts.filter((item) => item.id !== toastId)) });
+        },
+
+        /** 与主机断开时全部清掉（引擎的 pending 与界面的三张表一起）。 */
+        reset() {
+          ops.reset();
+          for (const handle of toastTimers.values()) schedule.clear(handle);
+          toastTimers.clear();
+          publish({
+            pending: Object.freeze({}),
+            unconfirmed: Object.freeze({}),
+            failed: Object.freeze({}),
+            toasts: Object.freeze([]),
+          });
+        },
+
+        dispose() {
+          ops.reset();
+          for (const handle of toastTimers.values()) schedule.clear(handle);
+          toastTimers.clear();
+          listeners.clear();
+        },
+      };
+
+      return controller;
+    }
+
+    // ---------------------------------------------------------------------------
+    // 渲染：pill / 灰字 / toast
+    // ---------------------------------------------------------------------------
+
+    const CLOSE_STYLE = Object.freeze({
+      // pill「关闭中」：与 agent 徽标同一档（11px、圆角 pill、--sh-bg-3 底，UI §1.3 / §7.4）。
+      pill: {
+        flex: '0 0 auto',
+        padding: '0 6px',
+        borderRadius: '999px',
+        background: 'var(--sh-bg-3)',
+        color: 'var(--sh-text-2)',
+        font: 'var(--sh-font-11)',
+      },
+      // 30s 灰字「关闭未确认」：行内、非 danger（只是没对账，不是失败），title 给说明。
+      unconfirmed: { flex: '0 0 auto', color: 'var(--sh-text-3)', font: 'var(--sh-font-11)' },
+      // 失败 toast（§9.4）：底部居中、宽 ≤ 420、--sh-shadow-3、停留 4s。
+      toast: {
+        width: '420px',
+        maxWidth: 'calc(100vw - 32px)',
+        padding: '8px 12px',
+        borderRadius: '8px',
+        background: 'var(--sh-bg-2)',
+        color: 'var(--sh-text-1)',
+        boxShadow: 'var(--sh-shadow-3)',
+        font: 'var(--sh-font-12)',
+        pointerEvents: 'auto',
+      },
+      toasts: {
+        position: 'fixed',
+        left: '50%',
+        bottom: '16px',
+        transform: 'translateX(-50%)',
+        zIndex: '40',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+        alignItems: 'center',
+        pointerEvents: 'none',
+      },
+    });
+
+    /** 关闭中 pill（UI §4.6「中」：40% 不透明 + pill「关闭中」）。 */
+    function renderClosingPill(h, sessionId) {
+      return h('span', {
+        key: 'close-pill',
+        className: 'sh-tree-close-pill',
+        'data-sh-close-pill': sessionId,
+        style: CLOSE_STYLE.pill,
+      }, CLOSE_TEXT.pill);
+    }
+
+    /** 30s 灰字「关闭未确认」：title 给说明（UI §11.3 ⑤）。 */
+    function renderUnconfirmedHint(h, sessionId) {
+      return h('span', {
+        key: 'close-unconfirmed',
+        className: 'sh-tree-close-unconfirmed',
+        'data-sh-close-unconfirmed': sessionId,
+        title: CLOSE_TEXT.unconfirmedTitle,
+        style: CLOSE_STYLE.unconfirmed,
+      }, CLOSE_TEXT.unconfirmed);
+    }
+
+    /**
+     * 失败 toast（UI §11.3 ④）：「关闭失败，会话已恢复 · 原因：code · message」+ [重试][知道了]。
+     *
+     * `重试` 必须真的有用：dismiss 当前 toast 后对该行**再发一次关闭**（行已原位恢复，
+     * 重试就是再来一次，不叠加任何 pending）。
+     */
+    function renderCloseToasts(h, toasts, handlers = {}) {
+      const list = Array.isArray(toasts) ? toasts : [];
+      if (list.length === 0) return null;
+      const onDismiss = typeof handlers.onDismiss === 'function' ? handlers.onDismiss : () => {};
+      const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
+      const buttonStyle = {
+        marginLeft: '8px',
+        border: 'none',
+        background: 'transparent',
+        color: 'var(--sh-accent)',
+        cursor: 'pointer',
+        font: 'inherit',
+      };
+      return h('div', {
+        key: 'close-toasts',
+        className: 'sh-tree-toasts',
+        style: CLOSE_STYLE.toasts,
+      },
+        ...list.map((item) => h('div', {
+          key: item.id,
+          className: 'sh-tree-toast sh-tree-toast-failed',
+          role: 'status',
+          'aria-live': 'polite',
+          'data-sh-close-toast': item.id,
+          style: CLOSE_STYLE.toast,
+        },
+          h('span', { key: 'text', className: 'sh-tree-toast-text' }, item.text),
+          item.reason === '' ? null : h('span', { key: 'reason', className: 'sh-tree-toast-reason', 'data-sh-close-reason': item.reason }, ` · 原因：${item.reason}`),
+          onRetry !== null && textValue(item.sessionId) !== ''
+            ? h('button', {
+              key: 'retry',
+              type: 'button',
+              className: 'sh-tree-toast-retry',
+              'data-sh-close-retry': item.sessionId,
+              style: buttonStyle,
+              onClick: () => onRetry(item.sessionId),
+            }, CLOSE_TEXT.retry)
+            : null,
+          h('button', {
+            key: 'dismiss',
+            type: 'button',
+            className: 'sh-tree-toast-dismiss',
+            'data-sh-close-dismiss': item.id,
+            style: buttonStyle,
+            onClick: () => onDismiss(item.id),
+          }, CLOSE_TEXT.dismiss))));
     }
     // @client-src:end
 

@@ -10,6 +10,26 @@
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { ACTION_NAMES, EVENT_NAMES, RESET_EVENT_NAME } from '../../host/protocol.js';
 import { textValue } from '../lib/values.js';
+import {
+  RENAME_TEXT,
+  canBeginRename,
+  canRenameSession,
+  createRenameEditor,
+  isRenameKey,
+  renameDisplayOf,
+  renderRenameEditor,
+  renderRenameHint,
+  renderRenameToasts,
+  selectActiveRenameInput,
+} from './rename.js';
+import {
+  CLOSE_TEXT,
+  canCloseSession,
+  createCloseController,
+  renderClosingPill,
+  renderCloseToasts,
+  renderUnconfirmedHint,
+} from './close.js';
 
 /**
  * 选区写操作 = 会话族里的激活动作（§4.4 B）。按族内名字后缀挑，不写动作名字面量：
@@ -17,8 +37,9 @@ import { textValue } from '../lib/values.js';
  */
 export const TREE_ACTIVATE_ACTION = Object.freeze(ACTION_NAMES.SESSIONS)
   .find((name) => name.endsWith('.activate'));
-/** 树要认的事件名同样只取常量表的那几个（§4.5 E7/E12/E13/E14）。 */
+/** 树要认的事件名同样只取常量表的那几个（§4.5 E7/E11/E12/E13/E14）。 */
 const EVENT_CLOSED = EVENT_NAMES.find((name) => name === 'session.closed');
+const EVENT_RENAMED = EVENT_NAMES.find((name) => name === 'session.renamed');
 const EVENT_ACTIVE = EVENT_NAMES.find((name) => name === 'session.active');
 const EVENT_UNREAD = EVENT_NAMES.find((name) => name === 'session.unread');
 
@@ -459,6 +480,16 @@ export function applyTreeFrame(sessions, frame) {
     if (typeof data.unread !== 'boolean') return list;
     return patchSession(list, data.id, { unread: data.unread });
   }
+  if (frame.type === EVENT_RENAMED) {
+    // E11 `{id, name, session}`：带整条投影就 upsert，只带 id+name 就按 id 改名字
+    // ——别的窗口改名的同步全靠这一帧，丢了它就只剩本窗口的本地 pending（§4.5 E11）。
+    const session = sessionFromFrame(frame);
+    if (session !== null && session !== undefined && typeof session.name === 'string') {
+      return mergeSessionProjection(list, session);
+    }
+    if (typeof data.name !== 'string') return list;
+    return patchSession(list, data.id, { name: data.name });
+  }
   const session = sessionFromFrame(frame);
   if (session === null) return list;
   return mergeSessionProjection(list, session);
@@ -482,11 +513,19 @@ function localStorageOf() {
  * 那份投影上——壳不自己维护未读。`agent{name,project,attachedAt}` 不进 RPC（§3.3），
  * 所以这里不传 `agents` 表，agent 的 attach 时间按名下最早 openedAt 聚合。
  *
+ * U27：行内改名（P4）只用一个极小的本地 pending 编辑器（`createRenameEditor`），与接缝
+ * 同一个 `connectionSeam`；它自己按 3s/回执/E11 三个出口结算，不再加第二套状态层。
+ *
  * 钩子由装配处给：`React`（壳里是 `lib/ui-runtime` 那一份）与 `render`（React.createElement）。
  * 用注入而不是 import，是因为本模块必须能在 `client.js` 之外单独 import（client-src 隔离守卫），
  * 而 `lib/ui-runtime` 是唯一的加载器边界（它会 `require('react')`）。
+ *
+ * `rename` 选项（测试注入）：给了就用它当编辑器，不再按接缝新建——测试要假时钟推进 3s 超时。
+ *
+ * U28：关闭（P5）同样给一个可注入的 `close` 控制器（包 U31 的乐观引擎），生产里按接缝新建；
+ * 30s「关闭未确认」到点由引擎的信号推过来，这里订阅它换一次重画。
  */
-export function createSessionTreeView({ React, render }) {
+export function createSessionTreeView({ React, render, rename = null, close = null }) {
   const useEffect = typeof React.useEffect === 'function' ? React.useEffect : () => {};
   const useState = typeof React.useState === 'function' ? React.useState : (initial) => [
     typeof initial === 'function' ? initial() : initial,
@@ -501,6 +540,16 @@ export function createSessionTreeView({ React, render }) {
     const [memory] = useState(() => treeMemoryOf(localStorageOf()));
     // 展开记忆不进 React 状态（它住在 localStorage）；每次切换就重画一次。
     const [expansionTick, setExpansionTick] = useState(0);
+    const [renameEditor] = useState(() => (
+      rename ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
+        ? createRenameEditor(treeSeam)
+        : null)
+    ));
+    const [closeController] = useState(() => (
+      close ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
+        ? createCloseController(treeSeam)
+        : null)
+    ));
 
     useEffect(() => {
       if (treeSeam === null || typeof treeSeam !== 'object' || typeof treeSeam.events !== 'function') return undefined;
@@ -525,6 +574,14 @@ export function createSessionTreeView({ React, render }) {
           return;
         }
         if (first) first = false;
+        // U27：E11 先到也算对账成功（§4.5 E11「去 pending 虚线」），与回执同一出口。
+        if (frame.type === EVENT_RENAMED && renameEditor !== null) {
+          const renamed = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+          // 编辑器快照变了树必须重画一次：它不住在 React 状态里（那是 U31 的事）。
+          if (renameEditor.event(renamed.id, renamed.name) !== null) setExpansionTick((value) => value + 1);
+        }
+        // U28：E7/E9（以及整树基线里消失）清关闭 pending——行移除/恢复由 applyTreeFrame 落。
+        if (closeController !== null && closeController.event(frame)) setExpansionTick((value) => value + 1);
         // 帧语义全在 applyTreeFrame 里（E13 只带 id 也必须落点），这里只让 React 换一份状态。
         setSessions((list) => applyTreeFrame(list, frame));
       };
@@ -535,6 +592,12 @@ export function createSessionTreeView({ React, render }) {
         if (typeof socket.close === 'function') socket.close();
       };
     }, [treeSeam]);
+
+    // U28：关闭的三个异步出口（回执、E7/E9、30s 信号）都不在渲染里——订阅控制器换重画。
+    useEffect(() => {
+      if (closeController === null) return undefined;
+      return closeController.subscribe(() => setExpansionTick((value) => value + 1));
+    }, [closeController]);
 
     const onSelect = (sessionId) => {
       // 选中即已读：只发动作，清零由主机的 E12/E13 回来（§3.1）。
@@ -556,9 +619,124 @@ export function createSessionTreeView({ React, render }) {
       if (typeof props.onNewSession === 'function') props.onNewSession(sessions.slice());
     };
     const activeId = sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.active === true)?.id ?? null;
+    const renameState = renameEditor === null ? null : renameEditor.getSnapshot();
+    // 编辑器出现的那一帧（`editing.key` 变化）之后把输入框全选一次（UI §4.5「输入框全选」）。
+    // 放在 effect 里而不是渲染中：ref 挂上 DOM 之后才有 focus/select 可言。
+    useEffect(() => {
+      if (renameState?.editing === null || renameState?.editing === undefined) return undefined;
+      selectActiveRenameInput();
+      return undefined;
+    }, [renameState === null ? '' : renameState.editing?.key ?? '']);
     return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
-      renderTreeSnapshot(render, sessions, memory, { onSelect, onToggle, onNewBranch, onNewSession, hostRunning: props.hostRunning }),
+      renderTreeSnapshot(render, sessions, memory, {
+        onSelect,
+        onToggle,
+        onNewBranch,
+        onNewSession,
+        hostRunning: props.hostRunning,
+        ...renameHandlers(renameEditor, () => sessions, setExpansionTick, (session) => {
+          // 回执/事件带回的整条投影按 id 并进树（与会话事件同一条 upsert，§4.5 规则 5）。
+          setSessions((list) => mergeSessionProjection(list, session));
+        }),
+        ...closeHandlers(closeController, () => sessions, setExpansionTick, (sessionId) => {
+          // 回执成功（或 in-flight 的 not-found）：会话已从主机消失，行本地移除（E7 幂等覆盖）。
+          setSessions((list) => list.filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== sessionId));
+        }),
+      }),
     );
+  };
+}
+
+/**
+ * U27 的接线：三个入口（双击 / ⋯ / F2）都落到 `begin`，回执/超时/事件由编辑器自己结算；
+ * 每次结算都要让树重画一次（编辑器快照不住在 React 状态里，那是 U31 的事）。
+ *
+ * `land` 是"把回执/事件里的整条投影落到树上"的唯一出口（UI §9.3「回执成功 → 用回执数据
+ * 落地」）：ack 的 `{session}` 与 E11 的 `session` 都走它，所以行上的名字不再依赖 E11 是否
+ * 已由主机接线发出。
+ */
+function renameHandlers(renameEditor, sessionsOf, bump, land) {
+  if (renameEditor === null) return { rename: null };
+  const entryOf = (sessionId) => {
+    const list = sessionsOf();
+    return list.find((entry) => entry !== null && typeof entry === 'object' && entry.id === sessionId) ?? null;
+  };
+  // 保存中（存在 pending）与编辑中都由 `canBeginRename` 挡掉——传整份编辑器快照，
+  // 不再靠调用点各传一个字段（评审 N3：过去 ⋯/F2 传 null，保存中能再开一个输入框）。
+  const onRename = (sessionId, name) => {
+    const entry = entryOf(sessionId);
+    if (!canBeginRename(entry, renameEditor.getSnapshot())) return;
+    renameEditor.begin(sessionId, name);
+    bump((value) => value + 1);
+  };
+  // 提交是异步的（回执/超时/事件都会改那一份快照）：每个出口都要让树重画一次。
+  const submit = (sessionId, draft) => {
+    const entry = entryOf(sessionId);
+    const done = (result) => {
+      // 回执成功就把它带回的整条投影落地，再重画（顺序不能反：先改数据再画）。
+      if (result !== null && typeof result === 'object' && result.ok === true && result.session !== null) {
+        land(result.session);
+      }
+      bump((value) => value + 1);
+    };
+    const outcome = renameEditor.submit(entry, draft);
+    bump((value) => value + 1);
+    if (outcome !== null && typeof outcome?.then === 'function') void outcome.then(done, () => bump((value) => value + 1));
+  };
+  const rename = renameEditor.getSnapshot();
+  return {
+    rename,
+    onRename,
+    onClearFailed: (sessionId) => { renameEditor.clearFailed(sessionId); bump((n) => n + 1); },
+    onDismissToast: (toastId) => { renameEditor.dismissToast(toastId); bump((n) => n + 1); },
+    // 「重试」= 重新打开该行的编辑器（失败时名字已回滚，重试就是再来一次）。
+    onRetryToast: (sessionId) => {
+      const entry = entryOf(sessionId);
+      if (!canBeginRename(entry, renameEditor.getSnapshot())) return;
+      renameEditor.dismissToast(renameEditor.getSnapshot().toasts.find((item) => item.sessionId === sessionId)?.id ?? '');
+      renameEditor.begin(sessionId, entry?.name ?? '');
+      bump((n) => n + 1);
+    },
+    renameActions: {
+      onInput: (value) => { renameEditor.input(value); bump((n) => n + 1); },
+      onSubmit: (draft) => submit(rename.editing === null ? '' : rename.editing.sessionId, draft),
+      onCancel: () => { renameEditor.cancel(); bump((n) => n + 1); },
+    },
+  };
+}
+
+/**
+ * U28 的接线：行尾 × 只发一次 `sessions.close`（单飞由控制器里的引擎挡）；
+ * 回执成功 / in-flight `session/not-found` → `remove(sessionId)` 把行从树里移除（E7 幂等）；
+ * 30s 信号与失败回执的重画由 `createSessionTreeView` 里的订阅兜住，这里的 bump 只是即时反馈。
+ */
+function closeHandlers(closeController, sessionsOf, bump, remove) {
+  if (closeController === null) return { close: null };
+  const entryOf = (sessionId) => {
+    const list = sessionsOf();
+    return list.find((entry) => entry !== null && typeof entry === 'object' && entry.id === sessionId) ?? null;
+  };
+  const runClose = (sessionId) => {
+    const entry = entryOf(sessionId);
+    if (entry === null) return;
+    void closeController.close(entry).then((outcome) => {
+      if (outcome !== null && outcome.removed === true) remove(outcome.sessionId);
+      bump((value) => value + 1);
+    });
+    bump((value) => value + 1);
+  };
+  return {
+    close: closeController.getSnapshot(),
+    onCloseSession: runClose,
+    onCloseClearFailed: (sessionId) => { closeController.clearFailed(sessionId); bump((n) => n + 1); },
+    onCloseDismissToast: (toastId) => { closeController.dismissToast(toastId); bump((n) => n + 1); },
+    // 「重试」：关掉当前 toast 后对同一行再关一次（行已原位恢复，重试 = 再来一次）。
+    onCloseRetryToast: (sessionId) => {
+      const snapshot = closeController.getSnapshot();
+      closeController.dismissToast(snapshot.toasts.find((item) => item.sessionId === sessionId)?.id ?? '');
+      bump((n) => n + 1);
+      runClose(sessionId);
+    },
   };
 }
 
@@ -591,6 +769,9 @@ const TREE_STYLE = Object.freeze({
   },
 });
 
+/** 保存中的名称格：1px accent 虚线底边（UI §4.5 / §9.2「行内立即显示新名 + 1px accent 虚线底」）。 */
+const RENAME_PENDING_STYLE = Object.freeze({ borderBottom: '1px dashed var(--sh-accent)' });
+
 /** 会话行的状态点颜色（§4.2 状态）：打开中黄、关闭中灰、错误红、其余绿。 */
 function sessionDotColor(state) {
   if (state === 'opening') return 'var(--sh-warn)';
@@ -603,7 +784,7 @@ function sourceBadge(openedBy) {
   return openedBy === 'human' ? '人工' : 'AI';
 }
 
-function rowButton(h, { node, className, height, indent, selected, expanded, expandable, onClick, children }) {
+function rowButton(h, { node, className, height, indent, selected, expanded, expandable, onClick, onDoubleClick, onKeyDown, style, children }) {
   return h('div', {
     className,
     // 树语义由每个节点自己的 `aria-expanded` 表达；普通行不冒充 treeitem
@@ -617,19 +798,41 @@ function rowButton(h, { node, className, height, indent, selected, expanded, exp
       paddingLeft: `${indent}px`,
       ...(selected ? TREE_STYLE.selected : {}),
       ...(node.empty === true ? { color: 'var(--sh-text-3)', font: 'var(--sh-font-12)' } : {}),
+      ...(style ?? {}),
     },
-    onClick: onClick,
+    tabIndex: onKeyDown === undefined ? undefined : 0,
+    onClick,
     // 会话行双击给 P4 行内改名用（UI §4.2）；展开/折叠只认单击，别让双击顺带收起来。
-    onDoubleClick: undefined,
+    onDoubleClick,
+    onKeyDown,
   }, ...children);
 }
 
+/**
+ * 一个会话行（U25 行组件 + U27 的行内改名挂接）。
+ *
+ * 改名只改**节点文本那一格**：`● COM3 · 115200（` + 名称 + `）`。所以行内编辑器落在
+ * 原来那一段名称格（`sh-tree-label`）的位置上，端点前缀与来源徽标都不动（UI §4.5）。
+ */
 function renderSessionRow(h, node, handlers) {
   const classes = ['sh-tree-row', 'sh-tree-session'];
   if (node.active) classes.push('sh-tree-selected');
   if (node.state === 'opening') classes.push('sh-tree-opening');
   if (node.state === 'closing') classes.push('sh-tree-closing');
   if (node.state === 'error') classes.push('sh-tree-error');
+  const rename = handlers.rename ?? null;
+  const editing = rename !== null && rename.editing !== null && rename.editing.sessionId === node.id ? rename.editing : null;
+  const pending = editing === null && rename !== null ? (rename.pending[node.id] ?? null) : null;
+  const failed = rename !== null && rename.failed[node.id] !== undefined;
+  // U28：关闭中（40% 灰 + pill）、30s 未确认（灰字 + title）、失败（danger 竖条）。
+  const close = handlers.close ?? null;
+  const closePending = close !== null && close.pending[node.id] !== undefined;
+  const closeUnconfirmed = close !== null && close.unconfirmed[node.id] !== undefined;
+  const closeFailed = close !== null && close.failed[node.id] !== undefined;
+  // 编辑中显示原名（草稿只在输入框里）；保存中才把 pending 记录交给显示层算虚线。
+  const shown = renameDisplayOf(node.session, pending === null ? null : { pending: true, name: pending.name });
+  // 三个入口共用一个判据：传整份编辑器快照，保存中/编辑中一律不开（评审 N3）。
+  const canOpen = editing === null && canBeginRename(node.session, rename);
   return rowButton(h, {
     node,
     className: classes.join(' '),
@@ -637,10 +840,35 @@ function renderSessionRow(h, node, handlers) {
     indent: 36,
     selected: node.active,
     expandable: false,
-    onClick: () => handlers.onSelect(node.id),
+    // 点击行 = 选中，同时清掉改名/关闭的失败竖条（UI §9.4「保留到该行下一次被点击」）。
+    onClick: () => {
+      handlers.onSelect(node.id);
+      if (failed) handlers.onClearFailed(node.id);
+      if (closeFailed) handlers.onCloseClearFailed(node.id);
+    },
+    // 双击名称 = 行内改名入口（UI §4.2 / §4.5）；closing 的行与保存中的行不打开编辑器。
+    onDoubleClick: canOpen ? () => handlers.onRename(node.id, shown.name) : undefined,
+    onKeyDown: (event) => {
+      if (!isRenameKey(event)) return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (!canOpen) return;
+      handlers.onRename(node.id, shown.name);
+    },
+    // 失败的会话行留一条 danger 左竖条，直到下一次操作（UI §9.1 第 3 条）；
+    // 关闭中的行整行 40% 不透明（UI §4.6 / §11.3 ②——行保留，只置灰）。
+    style: {
+      ...((failed || closeFailed) ? { boxShadow: 'inset 2px 0 0 var(--sh-danger)' } : {}),
+      ...(closePending ? { opacity: '0.4' } : {}),
+    },
     children: [
       h('span', { key: 'dot', className: 'sh-tree-dot', style: { ...TREE_STYLE.sessionDot, background: sessionDotColor(node.state) } }),
-      h('span', { key: 'label', className: 'sh-tree-label', title: node.label, style: TREE_STYLE.label }, node.label),
+      editing === null
+        ? renderSessionLabel(h, node, shown)
+        : renderSessionLabelEditing(h, node, editing, handlers),
+      editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
+      // U28：关闭中 pill 与 30s 灰字都占名称格之后的位置（UI §11.3 ② / ⑤）。
+      closePending ? renderClosingPill(h, node.id) : null,
+      closeUnconfirmed ? renderUnconfirmedHint(h, node.id) : null,
       // 未分类分支没有 agent 层，agent 名只能落在行上（UI §1.3）；有 agent 层时行上的
       // agent 已由上层写出来，不再重复一遍。agent 为空（投影里 agent 为 null）就不画徽标。
       node.agent !== '' && handlers.showAgentBadge === true
@@ -654,8 +882,68 @@ function renderSessionRow(h, node, handlers) {
         : null,
       h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy)),
       node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
+      // 行尾 ⋯：菜单里第一项是「重命名」（UI §4.2 / §4.5）。closing 时禁用并给 tooltip；
+      // 关闭中的乐观行同样不可点菜单（UI §4.6「中」：40% 不透明，不可点菜单）。
+      h('button', {
+        key: 'menu',
+        type: 'button',
+        className: 'sh-tree-menu',
+        'aria-label': `${shown.name} 菜单`,
+        'data-sh-tree-menu': node.nodeKey,
+        // closing 是终态路径，禁用；保存中只是暂时不可开（不给 disabled，否则整行看上去变灰）。
+        disabled: !canRenameSession(node.session) || closePending,
+        title: canRenameSession(node.session) ? undefined : RENAME_TEXT.closingTooltip,
+        style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
+        onClick: (event) => {
+          // 行点击是选中，⋯ 只处理自己的事：不让一次点击同时做两件事。
+          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+          if (!canOpen) return;
+          handlers.onRename(node.id, shown.name);
+        },
+      }, '⋯'),
+      // U28：行尾 × = 关闭会话（无二次确认，UI §4.6）；关闭中禁用（单飞，不叠加请求）。
+      h('button', {
+        key: 'close',
+        type: 'button',
+        className: 'sh-tree-close',
+        'aria-label': CLOSE_TEXT.action,
+        title: CLOSE_TEXT.action,
+        'data-sh-tree-close': node.id,
+        disabled: closePending || !canCloseSession(node.session),
+        style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
+        onClick: (event) => {
+          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+          if (closePending || !canCloseSession(node.session)) return;
+          handlers.onCloseSession(node.id);
+        },
+      }, '×'),
     ],
   });
+}
+
+/** 静态名称格：保存中挂 1px accent 虚线底边，其余原样（UI §4.5「成功 → 虚线消失」）。 */
+function renderSessionLabel(h, node, shown) {
+  const prefix = `${node.endpointLabel}（${shown.name}）`;
+  return h('span', {
+    key: 'label',
+    className: 'sh-tree-label',
+    title: prefix,
+    'data-sh-rename-state': shown.pending ? 'pending' : (shown.failed ? 'failed' : 'idle'),
+    style: { ...TREE_STYLE.label, ...(shown.pending ? RENAME_PENDING_STYLE : {}) },
+  }, prefix);
+}
+
+/** 编辑中的名称格：端点前缀保留，括号里换成输入框（UI §4.5 编辑态）。 */
+function renderSessionLabelEditing(h, node, editing, handlers) {
+  return h('span', {
+    key: 'label',
+    className: 'sh-tree-label sh-tree-label-editing',
+    'data-sh-rename-state': 'editing',
+    style: { ...TREE_STYLE.label, display: 'flex', alignItems: 'center', gap: '2px' },
+  },
+    h('span', { key: 'prefix', className: 'sh-tree-label-prefix' }, `${node.endpointLabel}（`),
+    renderRenameEditor(h, editing, handlers.renameActions ?? {}),
+    h('span', { key: 'suffix', className: 'sh-tree-label-suffix' }, '）'));
 }
 
 function renderAgentRow(h, node, handlers) {
@@ -700,7 +988,11 @@ function renderEmptyAgentRow(h, node, handlers) {
  * 画树（UI §4.2）。`handlers` 给的几个回调之外，这里不认识任何东西：
  * `onToggle(nodeKey)` 展开/折叠（本地即时）、`onSelect(id)` 选中会话、
  * `onNewBranch(project, agent)` 分支「在此新建」（U26 借枝入口）、
- * `onNewSession()` 树头 [+ 新建] / 空态按钮（U26 无具体起点的入口）、`onMenu(node)` 行尾 ⋯。
+ * `onNewSession()` 树头 [+ 新建] / 空态按钮（U26 无具体起点的入口）、`onMenu(node)` 行尾 ⋯、
+ * `onRename(id, name)` 双击/F2/⋯ 打开行内改名（U27）。
+ *
+ * `rename` 是 U27 编辑器的快照（`null` = 没有改名能力，例如纯模型测试）：行内编辑器、
+ * 虚线底边、danger 竖条与 toast 都从它读。
  */
 export function renderSessionTree(h, tree, handlers = {}) {
   const noop = () => {};
@@ -710,6 +1002,19 @@ export function renderSessionTree(h, tree, handlers = {}) {
     onNewBranch: typeof handlers.onNewBranch === 'function' ? handlers.onNewBranch : noop,
     onNewSession: typeof handlers.onNewSession === 'function' ? handlers.onNewSession : noop,
     onMenu: typeof handlers.onMenu === 'function' ? handlers.onMenu : noop,
+    onRename: typeof handlers.onRename === 'function' ? handlers.onRename : noop,
+    // 点击行清掉改名/关闭失败竖条（UI §9.4「保留到该行下一次被点击」）、toast 的动作。
+    onClearFailed: typeof handlers.onClearFailed === 'function' ? handlers.onClearFailed : noop,
+    onDismissToast: typeof handlers.onDismissToast === 'function' ? handlers.onDismissToast : noop,
+    onRetryToast: typeof handlers.onRetryToast === 'function' ? handlers.onRetryToast : null,
+    // U28：关闭会话（行尾 ×）与失败 toast 的两个动作。
+    onCloseSession: typeof handlers.onCloseSession === 'function' ? handlers.onCloseSession : noop,
+    onCloseClearFailed: typeof handlers.onCloseClearFailed === 'function' ? handlers.onCloseClearFailed : noop,
+    onCloseDismissToast: typeof handlers.onCloseDismissToast === 'function' ? handlers.onCloseDismissToast : noop,
+    onCloseRetryToast: typeof handlers.onCloseRetryToast === 'function' ? handlers.onCloseRetryToast : null,
+    rename: handlers.rename ?? null,
+    renameActions: handlers.renameActions ?? {},
+    close: handlers.close ?? null,
   };
   const rows = [];
   // 树头（UI §4.2）：标题 + [+ 新建] + [历史]。主机未运行时入口禁用（UI §4.4「主机未运行」）。
@@ -815,5 +1120,12 @@ export function renderSessionTree(h, tree, handlers = {}) {
     'aria-label': '会话',
     'data-sh-tree': 'true',
     style: { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` },
-  }, ...rows);
+  }, ...rows, renderRenameToasts(h, bound.rename?.toasts, {
+    onDismiss: bound.onDismissToast,
+    onRetry: bound.onRetryToast,
+  }),
+  renderCloseToasts(h, bound.close?.toasts, {
+    onDismiss: bound.onCloseDismissToast,
+    onRetry: bound.onCloseRetryToast,
+  }));
 }
