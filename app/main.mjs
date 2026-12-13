@@ -491,7 +491,11 @@ export async function createMainHost({
   // ③ 真实服务（§2.1 L5）：缺省装配 `app/services.mjs`（生产就是它），测试可换替身或显式
   //    `services: null`（U5 的启动顺序用例只看迁移/锁与占位）。这里**不造 null 占位**：
   //    `services: null` 是测试明确要的"没有服务"，不是生产的默认。
-  const wired = typeof services === 'function' ? services({ warn, now, env, dataDir, logsDir }) : (services ?? null);
+  // 事件总线先造好再装配服务：状态迁移由服务在自己的迁移点发出（§4.5「事件与动作同源」），
+  // 所以它必须比服务先生效，不能等服务建完再补挂。
+  const wired = typeof services === 'function'
+    ? services({ warn, now, env, dataDir, logsDir, events: host.events })
+    : (services ?? null);
   if (wired !== null) {
     host.services = wired;
     host.serial = wired.sessions ?? null;
@@ -517,6 +521,8 @@ export async function createMainHost({
     clientRegistry: clients,
     services: wired ?? {},
     bindings: {
+      // 动作自己没有服务可挂的那几条事件（`session.closing` / `session.active`）走这条总线。
+      events: host.events,
       hostStatus: () => ({ ...http.bindings.hostStatus(), version: hostVersion() }),
       // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 对非 shell
       // 客户端已经给 `host/human-only`，关闭中再来的给 `host/shutting-down`——都由 U5 判。
