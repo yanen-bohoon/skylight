@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -44,6 +45,15 @@ import { HostEvents } from '../host/host-events.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { screenPayload } from '../host/ssh-tool.js';
+// U18 的验收用例走**真**归档与**真**档案服务：pass-through 的键必须由生产实现给出，
+// 用一个桩自证"我抄了我自己"证明不了契约（§4.4 E / F：字段名照抄 `main`）。
+import { SerialLogArchive } from '../host/log-archive.js';
+import { SshAuditLog, SshProfileService } from '../host/ssh-profile-service.js';
+import { SshProfileStore } from '../host/ssh-profile-store.js';
+import { SshKeyStore } from '../host/ssh-key-store.js';
+import { HostKeyVerifier } from '../host/host-key-verifier.js';
+import { SshBootstrapService } from '../host/ssh-bootstrap-service.js';
+import { createClock, createFakeDocumentStore, createFakeSecretStore } from './ssh-store-harness.mjs';
 
 /**
  * 冻结契约（a00db21）↔ `host/protocol.js` / `host/actions.js` / `host/host-server.js` 的逐项核对。
@@ -1786,4 +1796,273 @@ test('ssh.snapshot: shape equals screenPayload including maxRows/maxChars', asyn
   assert.ok(value.lines.length <= 2, JSON.stringify(value.lines));
   assert.ok(value.lines.join('\n').length <= 40, JSON.stringify(value.lines));
   assert.equal(value.lineCount, value.lines.length);
+});
+
+// ---------------------------------------------------------------------------
+// U18：`logs.*` / `ssh.archive.*` / `ssh.profiles.*` / `ssh.guard.*` / `ssh.hostkey.changes`
+// （§4.4 E 全节 + F 全节）。
+//
+// 这一组只补"动作面 ↔ 生产服务"之间的语义缺口：动作层是薄接线，键名与形状必须与
+// `SerialLogArchive.prune()` / `SshProfileService.*` 逐字一致，所以用**真**实现
+// （临时 logs 根 + 假存储的档案服务）而不是"自己抄一份期望值"的桩。
+// ---------------------------------------------------------------------------
+
+const U18_NOW = Date.parse('2025-03-10T08:00:00.000Z');
+const U18_DAY_MS = 24 * 60 * 60 * 1000;
+
+/** 临时 logs 根：用例自建自清，不碰用户的 `~/.dsh`。 */
+function tempLogsDir(label) {
+  return mkdtempSync(path.join(os.tmpdir(), `dsh-u18-${label}-`));
+}
+
+/**
+ * 在真归档里落一条**已收尾且已超期**的会话目录，返回目录路径（清理的输入）。
+ *
+ * `closedAt` 写回过去：保留期判据读的是 `meta.json`，不是文件 mtime。
+ */
+async function seedClosedLogSession(archive, { projectKey, sessionId, closedDaysAgo = 10 }) {
+  const createdAt = U18_NOW - (closedDaysAgo + 1) * U18_DAY_MS;
+  const writer = await archive.openSession({ sessionId, projectKey, kind: 'serial', createdAt });
+  writer.appendLines([{ text: 'boot', hostTime: createdAt }]);
+  await writer.close();
+  const metaPath = path.join(writer.directory, 'meta.json');
+  const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+  writeFileSync(metaPath, `${JSON.stringify({ ...meta, closedAt: U18_NOW - closedDaysAgo * U18_DAY_MS })}\n`);
+  return writer.directory;
+}
+
+/** 只装 logs 的装配：会话服务给空的一份，活动会话名单也由它给（清理的活动名单由服务注入）。 */
+function logsAssembly(archive) {
+  return assembly({ services: { sessions: { ...emptySessions(), listOpenSessionIds: () => [] }, logs: { archive } } });
+}
+
+/** 一次动作请求（`/rpc` 信封）：`client.kind` 只作分类，权限由令牌定。 */
+function callAction({ dispatcher }, action, params, token = ROOT_TOKEN) {
+  return dispatcher.dispatch({ action, params, client: { kind: 'shell', pid: 1 } }, { token });
+}
+
+/**
+ * 真档案服务 + 假存储。
+ *
+ * `document` / `auditDocument` 给了就让存储层从一份**坏文档**起步——好让
+ * `ssh/profile-store-*` / `ssh/audit-*` 真的从生产代码里抛出来，而不是用例编一个码。
+ */
+function profileFixture({ document = undefined, auditDocument = undefined } = {}) {
+  const clock = createClock(1000);
+  const keyStore = new SshKeyStore({ secretStore: createFakeSecretStore(), now: clock.now });
+  const profileStore = new SshProfileStore({
+    documentStore: createFakeDocumentStore(document),
+    keyStore,
+    now: clock.now,
+  });
+  const hostKeyVerifier = new HostKeyVerifier({ documentStore: createFakeDocumentStore(), now: clock.now });
+  const audit = new SshAuditLog({ documentStore: createFakeDocumentStore(auditDocument), now: clock.now });
+  const bootstrapService = new SshBootstrapService({
+    keyStore,
+    profileStore,
+    hostKeyVerifier,
+    commandRunner: { run: async () => ({ code: 0, stdout: '', stderr: '' }) },
+    audit,
+    now: clock.now,
+  });
+  const profiles = new SshProfileService({
+    profileStore,
+    keyStore,
+    hostKeyVerifier,
+    bootstrapService,
+    audit,
+    projectKey: null,
+    now: clock.now,
+  });
+  return { clock, keyStore, profileStore, hostKeyVerifier, audit, bootstrapService, profiles };
+}
+
+test('logs.prune: summary keys equal SerialLogArchive.prune() and contain no projects/failed', async () => {
+  const directory = tempLogsDir('prune-keys');
+  try {
+    const archive = new SerialLogArchive({ directory, now: () => U18_NOW, compressOnClose: false });
+    await seedClosedLogSession(archive, { projectKey: 'uncategorized', sessionId: 'serial-log-1' });
+    // dryRun 只报不删：同一份目录可以先后被"直接调用"和"动作"各数一遍，两边输入逐字段相同。
+    const direct = await archive.prune({ projectKey: 'uncategorized', days: 3, dryRun: true });
+    const result = await callAction(logsAssembly(archive), 'logs.prune', { days: 3, dryRun: true });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    assert.deepEqual(
+      Object.keys(result.value).sort(),
+      Object.keys(direct).sort(),
+      '§4.4 E：summary 的键与 SerialLogArchive.prune() 逐字一致',
+    );
+    assert.equal(Object.hasOwn(result.value, 'projects'), false, '返回里没有 projects（那是 pruneAllProjects() 的定时汇总）');
+    assert.equal(Object.hasOwn(result.value, 'failed'), false, '返回里没有 failed（E15 的 failed = errors.length，不是 summary 字段）');
+    assert.deepEqual(result.value, direct, 'dryRun 下整份 summary 与直接调用逐字相同');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('logs.prune: dryRun counts but deletes nothing', async () => {
+  const directory = tempLogsDir('prune-dry-run');
+  try {
+    const archive = new SerialLogArchive({ directory, now: () => U18_NOW, compressOnClose: false });
+    const sessionDir = await seedClosedLogSession(archive, { projectKey: 'uncategorized', sessionId: 'serial-log-1' });
+    const assemblyResult = logsAssembly(archive);
+
+    const dry = await callAction(assemblyResult, 'logs.prune', { days: 3, dryRun: true });
+    assert.equal(dry.ok, true, JSON.stringify(dry.error));
+    assert.equal(dry.value.dryRun, true);
+    assert.equal(dry.value.deleted, 1, 'dryRun 也要计数（只报不删不是"不报"）');
+    assert.equal(dry.value.removed.length, dry.value.deleted, 'dryRun 的 removed 列"将会删"的目录');
+    assert.deepEqual(dry.value.removed, [{ directoryName: 'serial-log-1', reason: 'retention' }]);
+    assert.ok(dry.value.freedBytes > 0, 'dryRun 也要报"将释放"的字节');
+    assert.equal(existsSync(sessionDir), true, 'dryRun 一个目录都不许删');
+
+    const real = await callAction(assemblyResult, 'logs.prune', { days: 3 });
+    assert.equal(real.ok, true, JSON.stringify(real.error));
+    assert.equal(real.value.dryRun, false);
+    assert.equal(real.value.deleted, 1);
+    assert.equal(real.value.freedBytes, dry.value.freedBytes, '两次报的待释放字节一致');
+    assert.equal(existsSync(sessionDir), false, '真跑要删掉超期目录');
+
+    // 幂等：删干净后再报 0，不报错。
+    const again = await callAction(assemblyResult, 'logs.prune', { days: 3 });
+    assert.equal(again.ok, true, JSON.stringify(again.error));
+    assert.equal(again.value.deleted, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('logs.settings: value is wrapped in {settings}', async () => {
+  const directory = tempLogsDir('settings');
+  try {
+    const archive = new SerialLogArchive({
+      directory,
+      now: () => U18_NOW,
+      retentionDays: 7,
+      maxProjectBytes: 4096,
+      compressOnClose: false,
+    });
+    const result = await callAction(logsAssembly(archive), 'logs.settings', {});
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    assert.deepEqual(Object.keys(result.value), ['settings'], 'B7：value 必须包一层 settings（壳与 main 的 rpc 读的都是 value.settings）');
+    assert.deepEqual(result.value.settings, archive.settings, 'settings 就是生效值的只读快照');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('ssh.profiles.list: returns profiles + hostKeyChanges + hostKeyPolicy', async () => {
+  const fixture = profileFixture();
+  await fixture.profileStore.create('project-a', {
+    alias: '温控板',
+    host: '10.0.0.28',
+    user: 'root',
+    port: 2222,
+    authMode: 'external',
+    identityFile: 'C:\\keys\\id_ed25519',
+  });
+  const result = await callAction(
+    assembly({ services: { sessions: emptySessions(), profiles: fixture.profiles } }),
+    'ssh.profiles.list',
+    { projectKey: 'project-a' },
+  );
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.deepEqual(Object.keys(result.value).sort(), ['hostKeyChanges', 'hostKeyPolicy', 'profiles'], 'K2：main 的三个键原样，不另包一层');
+  assert.deepEqual(result.value, await fixture.profiles.list({ projectKey: 'project-a' }), '与档案服务的输出逐字相同');
+  assert.equal(result.value.hostKeyPolicy, 'dev-auto');
+  assert.deepEqual(result.value.hostKeyChanges, []);
+  assert.equal(result.value.profiles.length, 1);
+  assert.equal(result.value.profiles[0].keyStatus, 'external');
+});
+
+test('ssh.profiles.delete: returns id, deleted, keyId, keyCleanup, keyDeleted, keyRetained', async () => {
+  const fixture = profileFixture();
+  const created = await fixture.profileStore.create('project-a', {
+    alias: 'board',
+    host: '10.0.0.29',
+    user: 'root',
+    authMode: 'external',
+    identityFile: 'C:\\keys\\id_ed25519',
+  });
+  const assemblyResult = assembly({ services: { sessions: emptySessions(), profiles: fixture.profiles } });
+
+  const result = await callAction(assemblyResult, 'ssh.profiles.delete', { projectKey: 'project-a', profileId: created.id });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.deepEqual(
+    Object.keys(result.value).sort(),
+    ['deleted', 'id', 'keyCleanup', 'keyDeleted', 'keyId', 'keyRetained'],
+    'K2：键就是 profileStore.delete() 原样（参数叫 profileId，返回键叫 id）',
+  );
+  assert.equal(result.value.id, created.id, '返回的是 id，不是 profileId');
+  assert.equal(result.value.deleted, true);
+  assert.equal(result.value.keyId, null);
+  assert.equal(result.value.keyCleanup, 'skipped');
+  assert.equal(result.value.keyDeleted, false);
+  assert.equal(result.value.keyRetained, false);
+
+  const again = await callAction(assemblyResult, 'ssh.profiles.delete', { projectKey: 'project-a', profileId: created.id });
+  assert.equal(again.ok, false);
+  assert.equal(again.error.code, 'ssh/profile-not-found', '再删一次就是 not-found（不假装成功）');
+});
+
+test('ssh.profiles.audit: returns events', async () => {
+  const fixture = profileFixture();
+  await fixture.audit.record({ type: 'ssh/profile-created', projectKey: 'uncategorized', profileId: 'profile-a', result: 'succeeded' });
+  await fixture.audit.record({ type: 'ssh/profile-deleted', projectKey: 'uncategorized', profileId: 'profile-a', result: 'succeeded' });
+  const result = await callAction(
+    assembly({ services: { sessions: emptySessions(), profiles: fixture.profiles } }),
+    'ssh.profiles.audit',
+    {},
+  );
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.deepEqual(Object.keys(result.value), ['events'], 'K2：返回只有 events（不是 audits / entries）');
+  assert.equal(result.value.events.length, 2);
+  assert.deepEqual(
+    result.value.events.map((event) => event.type),
+    ['ssh/profile-deleted', 'ssh/profile-created'],
+    'limit 默认 100、新→旧',
+  );
+  assert.deepEqual(result.value, { events: await fixture.profiles.listAudit({ projectKey: 'uncategorized' }) });
+});
+
+test('ssh.profiles.*: no action rewrites ssh/profile-store-* into ssh/profile-operation-failed', async () => {
+  // ① 真存储层从坏文档里抛 `ssh/profile-store-corrupt`（`SshProfileStore#load` 的判据）。
+  //    `ssh/` 是唯一那根粗前缀：任何 `ssh/*` 都原样透出，只有**不带前缀**的底噪才落 fallback。
+  const corrupt = profileFixture({ document: { version: 999, projects: {} } });
+  const corruptAssembly = assembly({ services: { sessions: emptySessions(), profiles: corrupt.profiles } });
+  for (const [action, params] of [
+    ['ssh.profiles.list', {}],
+    // create 的字段先过词汇表：给一份**合法**字段，好让它走到存储层的读文档那一步。
+    ['ssh.profiles.create', { profile: { host: '10.0.0.5', user: 'root', authMode: 'external', identityFile: 'id' } }],
+    ['ssh.profiles.update', { profileId: 'profile-a', patch: {} }],
+    ['ssh.profiles.delete', { profileId: 'profile-a' }],
+  ]) {
+    const result = await callAction(corruptAssembly, action, params);
+    assert.equal(result.ok, false, `${action} 坏文档必须失败`);
+    assert.equal(
+      result.error.code,
+      'ssh/profile-store-corrupt',
+      `${action}：ssh/* 必须原样透出，收窄成 ssh/profile-operation-failed 就是换码（§9.2 第 3 条）`,
+    );
+  }
+
+  // ② 审计那一份坏文档同理：`ssh/audit-*` 族也不许被改写。
+  const badAudit = profileFixture({ auditDocument: { version: 999, events: [] } });
+  const auditResult = await callAction(
+    assembly({ services: { sessions: emptySessions(), profiles: badAudit.profiles } }),
+    'ssh.profiles.audit',
+    {},
+  );
+  assert.equal(auditResult.ok, false);
+  assert.equal(auditResult.error.code, 'ssh/audit-corrupt');
+
+  // ③ 不带任何前缀的错误才是唯一 fallback。
+  const bare = { list: async () => { throw new Error('boom'); } };
+  const bareResult = await callAction(assembly({ services: { sessions: emptySessions(), profiles: bare } }), 'ssh.profiles.list', {});
+  assert.equal(bareResult.ok, false);
+  assert.equal(bareResult.error.code, 'ssh/profile-operation-failed');
+
+  // ④ 风险②：动作面不许凭空多造 `ssh/profile-list-failed` 的来源——它只在
+  //    `host/ssh-tool.js` 的 fallback 那一处（main 的唯一来源），动作层没有第二处。
+  const actionSource = stripComments(readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8'));
+  assert.equal(actionSource.includes('profile-list-failed'), false, '动作面不产出 ssh/profile-list-failed');
 });

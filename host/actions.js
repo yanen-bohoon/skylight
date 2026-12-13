@@ -94,8 +94,17 @@ const nonEmptyString = (value, label) => (
 
 const optionalString = (value, label) => (value === undefined || typeof value === 'string' ? null : `${label} 必须是字符串`);
 
-const optionalNonEmptyString = (value, label) => (
-  value === undefined || (typeof value === 'string' && value.trim() !== '') ? null : `${label} 必须是非空字符串`
+/**
+ * 可选 `projectKey`（§4.4 F：它只是提示，K3）。
+ *
+ * `main` 的 `profileProjectKey()` 把 `null` 当"没给"（调用方 JSON 里缺省常被序列化成 null），
+ * 空串/纯空白仍是形状错。只有日志清理那一行把空串也算"没给"（§4.4 E v4-D 写死），
+ * 所以它用自己那份判据，不在这里放宽。
+ */
+const optionalProjectKey = (value, label) => (
+  value === undefined || value === null || (typeof value === 'string' && value.trim() !== '')
+    ? null
+    : `${label} 必须是非空字符串`
 );
 
 const optionalInteger = (value, label) => (value === undefined || Number.isInteger(value) ? null : `${label} 必须是整数`);
@@ -479,7 +488,7 @@ const P_SSH_RESIZE = {
 };
 
 const P_LOGS_SESSIONS = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
 };
 const P_LOGS_READ = {
   sessionId: (p) => (isSafeLogSegment(p?.sessionId) ? null : 'sessionId 必须是不含路径分隔符的日志会话段'),
@@ -504,7 +513,13 @@ const P_LOGS_PRUNE = {
     ? null
     : 'maxBytes 必须是非负整数（0 表示本次不做容量淘汰）'),
   dryRun: (p) => optionalBoolean(p?.dryRun, 'dryRun'),
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  // §4.4 E（v4-D 写死）：缺省 / null / 空串 / 纯空白都算"没给"——落 `uncategorized`，
+  // 不是参数错。它与上面 `optionalProjectKey` 只差"空串算不算没给"这一条，所以各写各的判据。
+  projectKey: (p) => (
+    p?.projectKey === undefined || p?.projectKey === null || typeof p.projectKey === 'string'
+      ? null
+      : 'projectKey 必须是非空字符串'
+  ),
 };
 const P_LOGS_SETTINGS = {};
 const P_SSH_ARCHIVE_GET = {
@@ -517,34 +532,34 @@ const P_SSH_ARCHIVE_NOW = {
 // F 表：字段名照抄 `main:host/rpc.js` 的 validate*Payload。
 const P_PORTS_LIST = {};
 const P_SSH_PROFILES_LIST = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
 };
 const P_SSH_PROFILES_CREATE = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
   profile: (p) => (p?.profile === undefined || isPlainObject(p.profile) ? null : 'profile 必须是一个对象'),
   fields: (p) => (p?.fields === undefined || isPlainObject(p.fields) ? null : 'fields 必须是一个对象'),
 };
 const P_SSH_PROFILES_UPDATE = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
   profileId: (p) => profileIdProblem(p?.profileId),
   patch: (p) => (isPlainObject(p?.patch) ? null : 'patch 必须是一个对象'),
 };
 const P_SSH_PROFILES_DELETE = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
   profileId: (p) => profileIdProblem(p?.profileId),
 };
 const P_SSH_PROFILES_REPAIR = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
   profileId: (p) => profileIdProblem(p?.profileId),
   password: (p) => optionalString(p?.password, 'password'),
 };
 const P_SSH_PROFILES_ROTATE = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
   profileId: (p) => profileIdProblem(p?.profileId),
   password: (p) => optionalString(p?.password, 'password'),
 };
 const P_SSH_PROFILES_AUDIT = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
   profileId: (p) => (p?.profileId === undefined ? null : profileIdProblem(p.profileId)),
   limit: (p) => optionalLimitProblem(p?.limit),
 };
@@ -564,7 +579,7 @@ const P_SSH_GUARD_SET = {
     : 'custom 必须是不超过 200 字的非空字符串数组'),
 };
 const P_SSH_HOSTKEY_CHANGES = {
-  projectKey: (p) => optionalNonEmptyString(p?.projectKey, 'projectKey'),
+  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
   profileId: (p) => (p?.profileId === undefined ? null : profileIdProblem(p.profileId)),
   limit: (p) => optionalLimitProblem(p?.limit),
 };
@@ -1731,6 +1746,10 @@ export function createActionDispatcher({
 /**
  * 提示只从 `params.scope` 的 `level`/`projectKey` 与 `params.projectKey` 取（存在时）；
  * 它只作比对提示：形状（含 Δ1 的级别白名单）由参数表判，与绑定值的冲突由 `authorize()` 判。
+ *
+ * `params.projectKey` 的空串 / 纯空白**不是**"要另一个项目"，按"没给"处理（§4.4 E v4-D：
+ * 日志清理的三形状同义），否则一句无心的 `''` 会被授权点读成越权。非字符串到不了这里——
+ * 参数表先拒；形状判据仍只有那一处。
  */
 function hintOf(params) {
   if (!isPlainObject(params)) return {};
@@ -1738,8 +1757,11 @@ function hintOf(params) {
   const hint = {};
   if (scope.level !== undefined) hint.level = scope.level;
   if (scope.projectKey !== undefined) hint.projectKey = scope.projectKey;
+  const projectKey = typeof params.projectKey === 'string' && params.projectKey.trim() !== ''
+    ? params.projectKey
+    : undefined;
   return {
     ...Object.keys(hint).length === 0 ? {} : { scope: hint },
-    ...params.projectKey === undefined ? {} : { projectKey: params.projectKey },
+    ...projectKey === undefined ? {} : { projectKey },
   };
 }
