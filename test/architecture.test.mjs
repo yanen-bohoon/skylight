@@ -86,6 +86,8 @@ const clientFiles = () => listSource(path.join(ROOT, 'client-src'));
 const scriptFiles = () => listSource(path.join(ROOT, 'scripts'));
 /** U24：壳的四个文件（§2.1）。G1 守的是这半边的依赖方向。 */
 const shellFiles = () => listSource(path.join(ROOT, 'shell'));
+/** U20：stdio 代理（§2.1）。G2 守的是这半边不许绕过动作面。 */
+const mcpFiles = () => listSource(path.join(ROOT, 'mcp'));
 
 test('architecture: host/ never imports client-src/', () => {
   const offenders = [];
@@ -688,6 +690,34 @@ test('shell/ never imports serialport, ssh2, koffi or host/*-transport*', () => 
     }
   }
   assert.deepEqual(offenders, [], 'a device path in the shell is a second session path (F10/G1)');
+});
+
+/**
+ * G2（§2.3）：stdio 代理是客户端，只许读工具面与两张纯数据表。代理一旦能 import 一个
+ * 服务模块，就绕过动作面直接碰设备——`host/mcp-face.js` 是它认识主机的唯一入口。
+ * `app/` 不在守卫里：`app/lock.mjs` / `app/launch.mjs` / `app/announce.mjs` 是“拉主机”的
+ * 共用实现（§5），壳与代理都等它，不算第二条设备路径。
+ */
+const MCP_HOST_IMPORTS = Object.freeze(['host/mcp-face.js', 'host/protocol.js', 'host/operation-result.js']);
+
+test('mcp/ imports only mcp-face, protocol and operation-result (G2)', () => {
+  const files = mcpFiles();
+  assert.ok(files.length > 0, 'mcp/ must contain the stdio proxy');
+  const offenders = [];
+  for (const file of files) {
+    for (const spec of importsOf(file)) {
+      if (!spec.startsWith('.')) continue;
+      const target = relOf(path.resolve(path.dirname(file), spec));
+      if (target.startsWith('host/') && !MCP_HOST_IMPORTS.includes(target)) {
+        offenders.push(`${relOf(file)} -> ${target}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    `the proxy reaches the host through the action surface; only ${MCP_HOST_IMPORTS.join(', ')} may be imported directly`,
+  );
 });
 
 test('architecture: the documented L0 list matches the real core', () => {
