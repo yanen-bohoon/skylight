@@ -738,6 +738,9 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     const onSelect = (sessionId) => {
       // 选中即已读：只发动作，清零由主机的 E12/E13 回来（§3.1）。
       void activateTreeSession(treeSeam, sessionId);
+      // U36 B9：壳里会话页要跟着树的选中切 pane（写主机仍是上面那一条 `sessions.activate`；
+      // 这里只是本地让日志模型把「当前会话」落到同一行，插件模式不传这个回调，行为不变）。
+      if (typeof props.onActivate === 'function') props.onActivate(sessionId);
     };
     const onToggle = (nodeKey) => {
       const tree = buildSessionTree(sessions, { expanded: memory });

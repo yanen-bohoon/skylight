@@ -92,6 +92,17 @@ test('tokens: no literal color outside --sh-* in shell styles', () => {
   assert.deepEqual(offenders, [], `shell styles may only colour through --sh-* tokens:\n${offenders.join('\n')}`);
 });
 
+test('tokens: the bridge lands concrete values, never a self-referential var (U36 B1)', () => {
+  const declarations = [...SHELL_TOKEN_CSS.matchAll(/^\s*(--[a-zA-Z0-9-]+)\s*:\s*([^;]+);/gm)]
+    .map(match => [match[1], match[2].trim()]);
+  assert.ok(declarations.length > 0, 'the bridge must declare tokens');
+
+  // 自定义属性在自己值里引用自己 = 循环引用；CSS 会把整条声明作废（真窗口里就是全空）。
+  // 跨令牌引用（例如阴影引用 --sh-border-2）是合法的，不属于 B1 的那种自引用。
+  const selfRefs = declarations.filter(([name, value]) => value.includes(`var(${name})`) || value.includes(`var(${name} `) || value.includes(`var(${name},`));
+  assert.deepEqual(selfRefs, [], `self-referential token declarations resolve to nothing: ${selfRefs.map(([name]) => name).join(', ')}`);
+});
+
 test('tokens: shell/window.html declares the §7 token set from shell/tokens.mjs', () => {
   const html = read(WINDOW_HTML);
   const declared = new Map([...html.matchAll(/^\s*(--sh-[a-zA-Z0-9-]+)\s*:\s*(.+?);\s*$/gm)].map(m => [m[1], m[2]]));

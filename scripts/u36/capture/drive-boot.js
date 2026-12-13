@@ -54,9 +54,31 @@
     return { socket: socket, close: function close() { socket.close(); } };
   }
 
+  // U36 B3 的驱动页镜像：启动失败走与生产 preload 同一条 `io-workbench:host-failed`
+  // 通道；主进程（截图驱动）在页面加载完成后投递，这里补发给晚订阅的渲染层。
+  var lastHostFailure = null;
+  var hostFailureListeners = [];
+  bridge.onChannel('io-workbench:host-failed', function onHostFailure(message) {
+    lastHostFailure = message !== null && typeof message === 'object'
+      ? Object.freeze({ code: typeof message.code === 'string' ? message.code : '', message: typeof message.message === 'string' ? message.message : '' })
+      : Object.freeze({ code: '', message: '' });
+    hostFailureListeners.slice().forEach(function call(listener) { listener(lastHostFailure); });
+  });
+
   window.ioWorkbench = Object.freeze({
     connect: function connect() {
       return Object.freeze({
+        /**
+         * 与 `shell/preload.mjs` 的 `onHostFailed` 同一形状：已有那一条先补发一次。
+         */
+        onHostFailed: function onHostFailed(listener) {
+          if (typeof listener !== 'function') return function off() {};
+          if (lastHostFailure !== null) listener(lastHostFailure);
+          hostFailureListeners.push(listener);
+          return function off() {
+            hostFailureListeners = hostFailureListeners.filter(function keep(item) { return item !== listener; });
+          };
+        },
         rpc: function rpc(action, params, options) {
           return bridge.rpc(action, params, { signal: options === undefined || options.signal === undefined ? null : true });
         },

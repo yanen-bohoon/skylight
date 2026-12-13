@@ -30,6 +30,8 @@
   var MOUNT_TARGETS = {
     main: '#sh-content-slot',
     'shell.sidebar.tree': '#sh-tree-slot',
+    // U36 B11：P13 设备区在侧栏下层有自己的落点（高 180、可拖 120–320）。
+    'shell.sidebar.devices': '#sh-device-slot',
     'shell.quit': '#sh-quit-slot',
   };
 

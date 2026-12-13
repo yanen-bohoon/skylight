@@ -458,7 +458,9 @@ const RENAME_STYLE = Object.freeze({
     width: '420px',
     maxWidth: 'calc(100vw - 32px)',
     padding: '8px 12px',
-    borderRadius: '8px',
+    // UI §10 硬检查②：P4 的浮层（失败 toast）与其它弹层同一圆角 --sh-radius-5（16）。
+    // 行内输入框仍属 C13（不是弹层），保留自己的小圆角。
+    borderRadius: 'var(--sh-radius-5)',
     background: 'var(--sh-bg-2)',
     color: 'var(--sh-text-1)',
     boxShadow: 'var(--sh-shadow-3)',

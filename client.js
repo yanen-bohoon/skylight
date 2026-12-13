@@ -7103,6 +7103,20 @@ window.__ModuleLoader__.load({
       }
 
       /**
+       * U36 B10：P9 的「未分类」分组。
+       *
+       * 未分类桶不属于任何项目——树里它常驻显示（§1.6），历史面板也必须能给出这一组
+       * （§4.10），否则壳里这个分组永远是空的。只在 `project` 级把未分类记录补回**浏览器
+       * 投影**：`recentHistory` 等其它消费者仍按项目作用域（保持既有「不把默认桶算作本项目」
+       * 的断言）；`session` 级不外溢。补进来的记录在末尾，同一对象引用，不会重复。
+       */
+      #uncategorizedHistoryForBrowser() {
+        if (normalizeScopeLevel(this.#settings.scopeLevel) !== 'project') return [];
+        const scoped = this.#visibleHistory();
+        return this.#historyEntries().filter(entry => isUncategorizedEntry(entry) && !scoped.includes(entry));
+      }
+
+      /**
        * An entry that can never produce a detail pane does not belong in the
        * history list. This gate is deliberately on the browser projection, not on
        * `#visibleHistory()`: the rail's reusable-device list reads the same
@@ -7120,7 +7134,7 @@ window.__ModuleLoader__.load({
 
       /** History browser shows closed sessions only; a live session is not history. */
       #historyBrowserEntries() {
-        return this.#visibleHistory().filter(entry =>
+        return [...this.#visibleHistory(), ...this.#uncategorizedHistoryForBrowser()].filter(entry =>
           this.#historyIsDisplayable(entry)
           && (entry.archivedAt !== null
             || (entry.lastSessionId !== '' && !this.#sessions.has(entry.lastSessionId))));
@@ -11235,6 +11249,18 @@ window.__ModuleLoader__.load({
       font-family: var(--dsl-font-ui);
       font-size: 13px;
       line-height: 1.45;
+    }
+    /* U36 B7：容器查询的包含块只能在内容这一层。挂在 .dsl-panel 上时它会成为 fixed 的
+       包含块，P6/P12 的卡片就以内容区为参照落到内容区底部；浮层本体因此留在这一层外面。 */
+    .dsl-panel-inner {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      min-width: 0;
+      min-height: 0;
+      overflow: auto;
       container-type: inline-size;
       container-name: dsl;
     }
@@ -12663,6 +12689,10 @@ window.__ModuleLoader__.load({
       padding: 1px 8px;
     }
     .dsl-history-log .dsl-log-msg { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+    /* U36 B10：P10 查看器的行是「一行一条、nowrap 省略号、DOM 里全文」（§4.11）。查看器沿用了
+       dsl-history-log 的容器类，上面那条 pre-wrap 会盖掉 .dsl-log-clip（同特异性、后出现），
+       于是长行被折成两行。这里用更高的特异性把查看器的行恢复成省略号。 */
+    .dsl-log-viewer-body .dsl-log-msg.dsl-log-clip { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     /* Device output reads green, matching the RX marker in the live view. */
     .dsl-history-log .dsl-log-msg-rx { color: var(--dsl-success-ink); }
     /* ──── 落盘状态与只读查看器（item 27）─────────────────────────────────────── */
@@ -19377,7 +19407,9 @@ window.__ModuleLoader__.load({
         width: '420px',
         maxWidth: 'calc(100vw - 32px)',
         padding: '8px 12px',
-        borderRadius: '8px',
+        // UI §10 硬检查②：P4 的浮层（失败 toast）与其它弹层同一圆角 --sh-radius-5（16）。
+        // 行内输入框仍属 C13（不是弹层），保留自己的小圆角。
+        borderRadius: 'var(--sh-radius-5)',
         background: 'var(--sh-bg-2)',
         color: 'var(--sh-text-1)',
         boxShadow: 'var(--sh-shadow-3)',
@@ -20258,6 +20290,9 @@ window.__ModuleLoader__.load({
         const onSelect = (sessionId) => {
           // 选中即已读：只发动作，清零由主机的 E12/E13 回来（§3.1）。
           void activateTreeSession(treeSeam, sessionId);
+          // U36 B9：壳里会话页要跟着树的选中切 pane（写主机仍是上面那一条 `sessions.activate`；
+          // 这里只是本地让日志模型把「当前会话」落到同一行，插件模式不传这个回调，行为不变）。
+          if (typeof props.onActivate === 'function') props.onActivate(sessionId);
         };
         const onToggle = (nodeKey) => {
           const tree = buildSessionTree(sessions, { expanded: memory });
@@ -22552,6 +22587,9 @@ window.__ModuleLoader__.load({
       reason: (line) => `原因：${line}`,
       p12Title: '主机已停止',
       p12Body: '串口与 SSH 由主机提供；主机停止后这些会话已全部断开。',
+      // UI §4.13 启动失败态：标题与副文逐字来自规格那一段，不与崩溃态混用。
+      p12StartTitle: '主机启动失败',
+      p12StartBody: '串口与 SSH 由主机提供；主机未启动时无法打开会话。',
       p12Timeout: '退出超时：主机未在 60 秒内停止',
       p12Retry: '重试',
       p12Exit: '退出',
@@ -22658,6 +22696,9 @@ window.__ModuleLoader__.load({
         errorLine: '',
         failedName: '',
         stoppedReason: '',
+        // U36 B3：这次 P12 是「主机启动失败」（主进程经 `host-failed` 交过来的码与消息），
+        // 不是退出/崩溃。区别只影响标题、副文与「关不关窗」——码与消息照原样显示。
+        startFailed: false,
         // 主机已收下这一次退出：弹层此后只前进不后退（UI §4.7「遮罩不可点」）。
         accepted: false,
       });
@@ -22723,19 +22764,49 @@ window.__ModuleLoader__.load({
          * ⏻ 与 × 的入口：两处都调它，所以两处必然是同一个确认（F9 步 1）。
          * `error/stopped` 直接进 P12——那时候没有"退出"可确认（F9 步 1 的异常分支）。
          */
-        open({ entry = SHUTDOWN_ENTRY.power, sessions = null, hostState = null } = {}) {
+        open({ entry = SHUTDOWN_ENTRY.power, sessions = null, hostState = null, error = null } = {}) {
           // 退出中**不可关闭**：弹层只前进不后退（UI §4.7「遮罩不可点」）。
           if (snapshot.phase === SHUTDOWN_PHASE.stopping || snapshot.accepted === true) return snapshot;
           if (sessions !== null) controller.setSessions(sessions);
           if (hostState !== null && textValue(hostState) !== '') publish({ hostState: textValue(hostState) });
           const state = snapshot.hostState;
           if (state === 'error' || state === 'stopped') {
-            settle({ phase: SHUTDOWN_PHASE.stopped, entry, stoppedReason: state === 'error' ? 'fatal' : 'shutdown' });
+            const failure = error !== null && typeof error === 'object' && textValue(error.code) !== ''
+              ? { error, errorLine: messageOf(error) }
+              : {};
+            settle({ phase: SHUTDOWN_PHASE.stopped, entry, stoppedReason: state === 'error' ? 'fatal' : 'shutdown', startFailed: false, ...failure });
             return snapshot;
           }
           // ⏻ 在 `starting` 时禁用（F9 步 1）；× 仍可开弹层（剪断范围此时通常是空的）。
           if (entry === SHUTDOWN_ENTRY.power && state === 'starting') return snapshot;
-          settle({ phase: SHUTDOWN_PHASE.confirm, entry, done: 0, total: 0, failed: 0, accepted: false, stoppedReason: '', ...resetFailure });
+          settle({ phase: SHUTDOWN_PHASE.confirm, entry, done: 0, total: 0, failed: 0, accepted: false, stoppedReason: '', startFailed: false, ...resetFailure });
+          return snapshot;
+        },
+
+        /**
+         * U36 B3：主进程报「主机没起来」（`host/start-failed` 等失败信封）。
+         *
+         * 这是 P12 的启动失败态，**不是**退出：标题写「主机启动失败」、副文写主机没起来的
+         * 后果，`code · message` 原样显示。窗口**不关**（`closeRequest` 对它返回 null）——
+         * 退出失败时人还要看原因、按 [重试] 或 [退出]。
+         */
+        startFailed(error) {
+          const failure = error !== null && typeof error === 'object'
+            ? Object.freeze({
+              code: textValue(error.code),
+              message: typeof error.message === 'string' ? error.message : '',
+            })
+            : null;
+          settle({
+            hostState: 'error',
+            phase: SHUTDOWN_PHASE.stopped,
+            entry: SHUTDOWN_ENTRY.power,
+            stoppedReason: 'fatal',
+            accepted: false,
+            startFailed: true,
+            error: failure,
+            errorLine: messageOf(failure),
+          });
           return snapshot;
         },
 
@@ -22836,8 +22907,15 @@ window.__ModuleLoader__.load({
           return snapshot;
         },
 
-        /** 装配处读它决定窗口要不要关：只有 `host.stopped` 之后才有值（F9 步 5）。 */
-        closeRequest: () => (snapshot.phase === SHUTDOWN_PHASE.stopped ? { reason: snapshot.stoppedReason === '' ? 'shutdown' : snapshot.stoppedReason } : null),
+        /**
+         * 装配处读它决定窗口要不要关：只有 `host.stopped` 之后才有值（F9 步 5）。
+         *
+         * U36 B3：启动失败时主机从来就没起来，窗口必须留着画 P12（否则码与消息没处显示），
+         * 所以这一态不请求关窗。
+         */
+        closeRequest: () => (snapshot.phase === SHUTDOWN_PHASE.stopped && snapshot.startFailed !== true
+          ? { reason: snapshot.stoppedReason === '' ? 'shutdown' : snapshot.stoppedReason }
+          : null),
 
         dispose() {
           clearPending();
@@ -22870,7 +22948,8 @@ window.__ModuleLoader__.load({
         background: 'var(--sh-bg-1)',
         color: 'var(--sh-text-1)',
         border: '.5px solid var(--sh-border-2)',
-        borderRadius: '10px',
+        // UI §10 硬检查②：弹层卡片一律 --sh-radius-5（16）。写令牌名，不写 10px。
+        borderRadius: 'var(--sh-radius-5)',
         font: 'var(--sh-font-13)',
       },
       cardP12: { width: '420px' },
@@ -22919,6 +22998,8 @@ window.__ModuleLoader__.load({
 
     function renderP12(h, snapshot, actions, phase) {
       const timedOut = phase === SHUTDOWN_PHASE.timeout;
+      // U36 B3：启动失败与「主机已停止」共用一张卡，只有标题/副文不同（UI §4.13）。
+      const startFailed = snapshot.startFailed === true && !timedOut;
       // 超时与"主机自己报的 shutdown-timeout"是同一件事（§4.3 S4：到点主机也这么收尾）。
       const reason = timedOut || snapshot.stoppedReason === 'shutdown-timeout' ? SHUTDOWN_TEXT.p12Timeout : '';
       // UI §4.13：`{code} · {message}` 用等宽位原样放错误码与消息。退出超时由壳自己判断（主机还没
@@ -22929,15 +23010,19 @@ window.__ModuleLoader__.load({
         : messageOf(snapshot.error);
       return h('div', {
         className: 'sh-quit-overlay sh-p12-overlay',
+        // U36 B7：P12 以前**没有** overlay 样式（P6 有），于是它成了 `.dsl-panel` 里的一个普通
+        // flex 子项——卡片被挤到内容区右上角。整页浮层必须自己带 fixed 定位，才以视口居中。
+        style: STYLE.overlay,
         'data-sh-p12': timedOut ? 'timeout' : 'stopped',
         'data-sh-p12-reason': timedOut ? 'timeout' : (snapshot.stoppedReason ?? ''),
+        'data-sh-p12-start-failed': startFailed ? 'true' : undefined,
         'data-sh-p12-code-value': codeLine,
       },
-      h('div', { key: 'card', className: 'sh-dialog', role: 'alertdialog', 'aria-label': SHUTDOWN_TEXT.p12Title, style: { ...STYLE.card, ...STYLE.cardP12 } },
+      h('div', { key: 'card', className: 'sh-dialog', role: 'alertdialog', 'aria-label': startFailed ? SHUTDOWN_TEXT.p12StartTitle : SHUTDOWN_TEXT.p12Title, style: { ...STYLE.card, ...STYLE.cardP12 } },
         h('div', { key: 'icon', style: { textAlign: 'center', padding: '14px 0 0', font: '28px/1' } }, '⚠'),
-        h('div', { key: 'title', style: { ...STYLE.head, textAlign: 'center' }, 'data-sh-p12-title': 'true' }, SHUTDOWN_TEXT.p12Title),
+        h('div', { key: 'title', style: { ...STYLE.head, textAlign: 'center' }, 'data-sh-p12-title': 'true' }, startFailed ? SHUTDOWN_TEXT.p12StartTitle : SHUTDOWN_TEXT.p12Title),
         h('div', { key: 'body', style: STYLE.body },
-          h('div', { key: 'b' }, SHUTDOWN_TEXT.p12Body),
+          h('div', { key: 'b' }, startFailed ? SHUTDOWN_TEXT.p12StartBody : SHUTDOWN_TEXT.p12Body),
           reason === '' ? null : h('div', {
             key: 'r',
             'data-sh-p12-reason-text': 'true',
@@ -23113,12 +23198,30 @@ window.__ModuleLoader__.load({
 
         /** 顶栏 ⏻：`starting` 禁用（F9 步 1），`error/stopped` 直接进 P12。 */
         enter(entry = SHUTDOWN_ENTRY.power) {
+          // 启动失败已经停在 P12：再点 ⏻ 不许把「主机启动失败」换成退出确认（码与消息会丢）。
+          if (model.getSnapshot().startFailed === true) return model.getSnapshot();
           if (entry === SHUTDOWN_ENTRY.power && model.getSnapshot().hostState === 'starting') return model.getSnapshot();
           return model.open({ entry });
         },
 
         /** 窗口 × 的入口（主进程序经 `io-workbench:window` 交过来）。 */
         windowClose,
+
+        /**
+         * U36 B3：订阅主进程序发来的**启动失败**（`host/start-failed` → P12）。
+         *
+         * preload 会把已经到的那一帧补发一次，所以订阅晚一拍也拿得到；没有这条通道时
+         * 返回空清理函数，行为与之前一致。
+         */
+        subscribeHostFailure() {
+          if (windowBridge === null || typeof windowBridge !== 'object' || typeof windowBridge.onHostFailed !== 'function') {
+            return () => {};
+          }
+          const off = windowBridge.onHostFailed((failure) => {
+            model.startFailed(failure ?? null);
+          });
+          return typeof off === 'function' ? off : () => {};
+        },
 
         /** 订阅主进程序发来的窗口事件（只有一条：窗口 × 决定进 P6）。 */
         subscribeWindow() {
@@ -23228,6 +23331,9 @@ window.__ModuleLoader__.load({
      * workbench is a long-lived panel, so it has to read that instead of keeping
      * the session id it was injected with.
      */
+    /** E12：主机广播的「当前会话」事件（U36 B9 让壳的会话页也消费它）。名字只从冻结表取。 */
+    const SHELL_EVENT_ACTIVE = EVENT_NAMES.find((name) => name === 'session.active');
+
     function selectActiveSessionId(state) {
       const byId = state !== null && typeof state === 'object'
         && state.byId !== null && typeof state.byId === 'object'
@@ -23244,52 +23350,81 @@ window.__ModuleLoader__.load({
       return null;
     }
 
+    /** P13 的一条设备行（复用路径 / 占用中禁用 / 删除）；壳侧栏与会话页 rail 共用这一份。 */
+    function renderDeviceRow(t, logModel, entry) {
+      const endpoint = entry.transport === 'ssh'
+        ? `${entry.user}@${entry.host}:${entry.port}`
+        : (entry.currentPath || entry.stableId);
+      const deviceTitle = entry.transport === 'ssh'
+        ? (entry.deviceLabel || endpoint)
+        : deviceTitleForSerial(entry);
+      const busy = entry.transport !== 'ssh' && entry.inUse === true;
+      return h('div', {
+        key: entry.key,
+        className: 'dsl-reusable-item',
+        'data-dsl-reusable-key': entry.key,
+        'data-dsl-device-key': entry.key,
+        'data-dsl-reusable-connected': busy ? 'true' : undefined,
+      },
+        h('span', { className: busy ? 'dsl-dot' : 'dsl-dot dsl-dot-gray' }),
+        h('div', { className: 'dsl-reusable-main' },
+          h('b', null, deviceTitle),
+          h('span', null, entry.transport === 'ssh'
+            ? (deviceTitle === endpoint ? 'SSH' : endpoint)
+            : endpoint),
+        ),
+        h('div', { className: 'dsl-reusable-actions' },
+          h('button', {
+            type: 'button',
+            className: 'dsl-btn dsl-small',
+            'data-dsl-action': 'reusable-connect',
+            disabled: busy,
+            'aria-disabled': busy ? 'true' : undefined,
+            onClick: () => {
+              void logModel.startHistorySession(entry.key);
+            },
+          }, busy ? t('stateConnected') : t('connectDevice')),
+          h('button', {
+            type: 'button',
+            className: 'dsl-btn dsl-small',
+            'data-dsl-action': 'reusable-delete',
+            onClick: () => { void logModel.deleteDeviceRecord(entry.key); },
+          }, t('deleteShort')),
+        ),
+      );
+    }
+
+    /**
+     * 设备列表（UI §4.14）：会话页 rail 的 devices pane 与壳侧栏的 P13 槽画同一份。
+     *
+     * `options.fill` 只换一条 flex：壳侧栏的设备槽自己有固定高度，pane 必须填满它，
+     * 不能沿用 rail 里的 50% 分配。
+     */
+    function renderDevicesPane(t, reusableDevices, logModel, options = {}) {
+      const list = Array.isArray(reusableDevices) ? reusableDevices : [];
+      const fill = options !== null && typeof options === 'object' && options.fill === true;
+      return h('div', {
+        className: fill ? 'dsl-rail-pane sh-device-pane' : 'dsl-rail-pane',
+        'data-dsl-pane': 'devices',
+        ...(fill ? { style: { flex: '1 1 auto' } } : {}),
+      },
+        h('div', { className: 'dsl-rail-pane-head' },
+          h('span', { className: 'dsl-rail-subtitle' }, t('reusableDevices')),
+        ),
+        h('div', { className: 'dsl-rail-scroll', 'data-dsl-scroll': 'devices' },
+          list.length === 0
+            ? h('div', { className: 'dsl-history-empty' }, t('noDevices'))
+            : h('div', { className: 'dsl-reusable-list' },
+              list.map((entry) => renderDeviceRow(t, logModel, entry)),
+            ),
+        ),
+      );
+    }
+
     function renderRail(t, snapshot, portSnapshot, logModel) {
       const cards = snapshot.sessionCards;
       const canDragCards = cards.every(card => card.expanded !== true);
       const reusableDevices = Array.isArray(snapshot.reusableDevices) ? snapshot.reusableDevices : [];
-      const renderDeviceRow = (entry) => {
-        const endpoint = entry.transport === 'ssh'
-          ? `${entry.user}@${entry.host}:${entry.port}`
-          : (entry.currentPath || entry.stableId);
-        const deviceTitle = entry.transport === 'ssh'
-          ? (entry.deviceLabel || endpoint)
-          : deviceTitleForSerial(entry);
-        const busy = entry.transport !== 'ssh' && entry.inUse === true;
-        return h('div', {
-          key: entry.key,
-          className: 'dsl-reusable-item',
-          'data-dsl-reusable-key': entry.key,
-          'data-dsl-device-key': entry.key,
-          'data-dsl-reusable-connected': busy ? 'true' : undefined,
-        },
-          h('span', { className: busy ? 'dsl-dot' : 'dsl-dot dsl-dot-gray' }),
-          h('div', { className: 'dsl-reusable-main' },
-            h('b', null, deviceTitle),
-            h('span', null, entry.transport === 'ssh'
-              ? (deviceTitle === endpoint ? 'SSH' : endpoint)
-              : endpoint),
-          ),
-          h('div', { className: 'dsl-reusable-actions' },
-            h('button', {
-              type: 'button',
-              className: 'dsl-btn dsl-small',
-              'data-dsl-action': 'reusable-connect',
-              disabled: busy,
-              'aria-disabled': busy ? 'true' : undefined,
-              onClick: () => {
-                void logModel.startHistorySession(entry.key);
-              },
-            }, busy ? t('stateConnected') : t('connectDevice')),
-            h('button', {
-              type: 'button',
-              className: 'dsl-btn dsl-small',
-              'data-dsl-action': 'reusable-delete',
-              onClick: () => { void logModel.deleteDeviceRecord(entry.key); },
-            }, t('deleteShort')),
-          ),
-        );
-      };
       const startSplitDrag = (event) => {
         if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') {
           event.preventDefault();
@@ -23339,18 +23474,7 @@ window.__ModuleLoader__.load({
           }, PlusGlyph({ size: 12 }), h('span', null, t('newSessionShort'))),
         ),
         h('div', { className: 'dsl-rail-body' },
-          h('div', { className: 'dsl-rail-pane', 'data-dsl-pane': 'devices' },
-            h('div', { className: 'dsl-rail-pane-head' },
-              h('span', { className: 'dsl-rail-subtitle' }, t('reusableDevices')),
-            ),
-            h('div', { className: 'dsl-rail-scroll', 'data-dsl-scroll': 'devices' },
-              reusableDevices.length === 0
-                ? h('div', { className: 'dsl-history-empty' }, t('noDevices'))
-                : h('div', { className: 'dsl-reusable-list' },
-                  reusableDevices.map(renderDeviceRow),
-                ),
-            ),
-          ),
+          renderDevicesPane(t, reusableDevices, logModel),
           h('div', {
             className: 'dsl-rail-splitter',
             'data-dsl-splitter': 'true',
@@ -23736,6 +23860,19 @@ window.__ModuleLoader__.load({
         if (wiring !== null) wiring.connect();
         return undefined;
       }, [wiring]);
+      /**
+       * U36 B9：E12 `session.active` 的真实消费。主机广播「当前会话」（别的窗口/agent 选中）
+       * 时，壳的会话页也得切过去——树只改自己的 `active` 标记，不驱动 P2 的 pane。
+       */
+      useEffectSafe(() => {
+        if (wiring === null || typeof wiring.onFrame !== 'function') return undefined;
+        return wiring.onFrame((frame) => {
+          if (frame === null || typeof frame !== 'object' || frame.type !== SHELL_EVENT_ACTIVE) return;
+          const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+          const session = data.session !== null && typeof data.session === 'object' ? data.session : {};
+          if (session.active === true && typeof session.id === 'string' && session.id !== '') logModel.activateSession(session.id);
+        });
+      }, [wiring, logModel]);
       const view = shellViewOf(wiringSnapshot);
       return shellSessionTree(treeSeam, {
         shellWiring: wiring,
@@ -23744,6 +23881,9 @@ window.__ModuleLoader__.load({
         skeleton: view.skeleton,
         readOnly: view.readOnly,
         hostRunning: view.hostRunning,
+        // U36 B9：壳里点树行 = 把该会话落成日志模型的当前会话（P2 立即切 pane / 渲染 xterm），
+        // 写主机仍走树里那一条 `sessions.activate`，不新增第二条写入路径。
+        onActivate: (sessionId) => { logModel.activateSession(sessionId); },
         // N3（U26 L2）：乐观 opening 行有渲染消费者（树内先画后确认）。
         optimistic: newSessionSnapshot !== null && Array.isArray(newSessionSnapshot.optimistic)
           ? newSessionSnapshot.optimistic
@@ -23763,6 +23903,67 @@ window.__ModuleLoader__.load({
           void logModel.refreshLogArchive();
         },
       });
+    }
+
+    /**
+     * U36 B11：壳侧栏的 P13 设备区槽（`shell.sidebar.devices` → `#sh-device-slot`）。
+     *
+     * 列表、空态、占用判定与行内 [连接] 全部复用会话页 rail 的 devices pane（同一份
+     * `reusableDevices` 投影、同一条 `startHistorySession` 路径）；壳这一侧只补 §4.14 的
+     * 高度：基准 180px，分割条把整个槽拖到 120–320。
+     */
+    function ShellDevicesSlot(props) {
+      const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : FALLBACK_TRANSLATE;
+      const logModel = props !== null && typeof props === 'object'
+        && props.logModel !== null && typeof props.logModel === 'object'
+        && typeof props.logModel.subscribe === 'function'
+        ? props.logModel
+        : NO_WORKBENCH_MODEL;
+      const portModel = props !== null && typeof props === 'object'
+        && props.model !== null && typeof props.model === 'object'
+        && typeof props.model.subscribe === 'function'
+        ? props.model
+        : NO_MODEL;
+      const useSync = shellUseSync();
+      const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+      if (useSync !== null) useSync(portModel.subscribe, portModel.getSnapshot);
+      const devices = Array.isArray(logSnapshot.reusableDevices) ? logSnapshot.reusableDevices : [];
+      /**
+       * 拖动分割条：槽（`.sh-devices`，挂载点本身）的高度就是 §4.14 的那个尺寸。
+       * 拖动方向按「往上长」算（设备区在侧栏底部），夹在 120–320。
+       */
+      const startDrag = (event) => {
+        if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') event.preventDefault();
+        const grip = event !== null && typeof event === 'object' ? event.currentTarget : null;
+        const slot = grip !== null && grip !== undefined ? grip.parentElement?.parentElement ?? null : null;
+        if (slot === null || typeof slot.getBoundingClientRect !== 'function' || typeof document === 'undefined') return;
+        const bottom = slot.getBoundingClientRect().bottom;
+        const move = (moveEvent) => {
+          const next = Math.min(320, Math.max(120, bottom - moveEvent.clientY));
+          slot.style.height = `${next}px`;
+        };
+        const up = () => {
+          document.removeEventListener('mousemove', move);
+          document.removeEventListener('mouseup', up);
+        };
+        document.addEventListener('mousemove', move);
+        document.addEventListener('mouseup', up);
+      };
+      return h('div', {
+        className: 'sh-device-pane',
+        'data-sh-devices-mounted': 'true',
+        style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: '0' },
+      },
+        h('div', {
+          key: 'grip',
+          className: 'sh-device-grip',
+          title: t('resizeRail'),
+          'data-sh-device-grip': 'true',
+          // 颜色由 window.html 的 .sh-device-splitter 给；这里只管尺寸与光标（同一份外观）。
+          style: { flex: 'none', height: 'var(--sh-space-3)', cursor: 'row-resize' },
+          onMouseDown: startDrag,
+        }),
+        renderDevicesPane(t, devices, logModel, { fill: true }));
     }
 
     /**
@@ -23912,6 +24113,11 @@ window.__ModuleLoader__.load({
         // 窗口 × 的入口由主进程交过来（同一个 P6 状态机）。
         if (quittingSurface === null) return undefined;
         return quittingSurface.subscribeWindow();
+      }, [quittingSurface]);
+      useEffectSafe(() => {
+        // U36 B3：主进程报「主机没起来」时进 P12（启动失败），码与消息由那条通道带来。
+        if (quittingSurface === null) return undefined;
+        return quittingSurface.subscribeHostFailure();
       }, [quittingSurface]);
       useEffectSafe(() => {
         // Let the conversation switch paint before the workbench re-scopes itself.
@@ -24079,6 +24285,10 @@ window.__ModuleLoader__.load({
         shellSeam === null ? null : h('style', null, SHELL_TOKEN_CSS),
         // U29：只读态与顶栏 ⏻ 的两条样式（跟在令牌桥之后：它读的是 `--dsw-*`，得先有值）。
         h('style', null, QUIT_CSS),
+        // U36 B7：容器查询（`container-type: inline-size`）会给 fixed 定位建立包含块——挂在
+        // `.dsl-panel` 上时 P6/P12 的卡片以内容区（而不是视口）为包含块，落到内容区底部。
+        // 把容器下移到这一层，浮层本体留在它外面：其余弹层的行为不变，关主机那张卡回到视口居中。
+        h('div', { className: 'dsl-panel-inner' },
         h('div', { className: appClasses.join(' ') },
           renderAppbar(t, logSnapshot, logModel),
           // U29：P0 顶栏 ⏻（UI §4.1 / F9 步 1）。`starting` 禁用；`error/stopped` 进 P12，不开 P6。
@@ -24124,6 +24334,8 @@ window.__ModuleLoader__.load({
                 // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
                 onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
                 onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
+                // U36 B9：与壳侧栏树同一份激活（这里只是同一条装配的另一种挂载方式）。
+                onActivate: (sessionId) => { logModel.activateSession(sessionId); },
                 // U30：未分类 ⋯ 的两条接线——「打开归档」= 历史面板只看未分类组（P9 过滤）；
                 // 「清空日志与归档」可不可点还差一个树外事实：历史里有没有未分类记录
                 // （判据在模型层 `hasUncategorizedEntries`，与 P9 分组同一份口径，U30 N5）。
@@ -24184,9 +24396,11 @@ window.__ModuleLoader__.load({
           renderArchiveSheet(t, logSnapshot, logModel),
           renderHistoryBrowser(t, logSnapshot, logModel),
           renderLogViewer(t, logSnapshot, logModel),
-          // U29：P6 / P12 是整页浮层，和上面几个弹层同一处挂载（退出中它自己挡掉关闭）。
-          quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),
+          ),
         ),
+        // U29：P6 / P12 是整页浮层，挂在 `.dsl-panel-inner` **之外**（U36 B7：视口才是它的
+        // 包含块，卡片才会居中）；谁打开都画在同一处，退出中它自己挡掉关闭。
+        quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),
       );
     }
 
@@ -25450,7 +25664,8 @@ window.__ModuleLoader__.load({
         background: 'var(--sh-bg-1)',
         color: 'var(--sh-text-1)',
         border: '.5px solid var(--sh-border-2)',
-        borderRadius: '10px',
+        // UI §10 硬检查②：弹层卡片一律 --sh-radius-5（16）。
+        borderRadius: 'var(--sh-radius-5)',
         font: 'var(--sh-font-13)',
       },
       head: { padding: '14px 16px 10px', font: 'var(--sh-font-14-strong)' },
@@ -25874,6 +26089,15 @@ window.__ModuleLoader__.load({
             locale: NS,
             inject: () => ({ t, model: portModel, logModel, ...shellOnly }),
           }, ShellSidebarTreeSlot)), 'serial-log: shell sidebar tree');
+          // U36 B11：P13 设备区（侧栏下层，高 180 / 可拖 120–320）复用同一份 devices pane。
+          ctx.effect(() => ctx.slots.inject('shell.sidebar.devices', () => ctx.slots.register({
+            name: 'shell.sidebar.devices',
+            key: 'serial-log-devices',
+            locale: NS,
+            // 与 `main` 槽同一份注入：面板在这条路径上用的是自己的英文兜底词典，设备区
+            // 跟它一致（不把槽的 identity `t` 传进来，否则会画出 i18n 键名）。
+            inject: () => ({ model: portModel, logModel, ...shellOnly }),
+          }, ShellDevicesSlot)), 'serial-log: shell sidebar devices');
           ctx.effect(() => ctx.slots.inject('shell.quit', () => ctx.slots.register({
             name: 'shell.quit',
             key: 'serial-log-quit',

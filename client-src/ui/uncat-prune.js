@@ -425,7 +425,8 @@ const UNCAT_PRUNE_STYLE = Object.freeze({
     background: 'var(--sh-bg-1)',
     color: 'var(--sh-text-1)',
     border: '.5px solid var(--sh-border-2)',
-    borderRadius: '10px',
+    // UI §10 硬检查②：弹层卡片一律 --sh-radius-5（16）。
+    borderRadius: 'var(--sh-radius-5)',
     font: 'var(--sh-font-13)',
   },
   head: { padding: '14px 16px 10px', font: 'var(--sh-font-14-strong)' },

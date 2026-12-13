@@ -45,7 +45,34 @@ function createChannel(channel) {
   return { socket, close: () => socket.close() };
 }
 
+/**
+ * U36 B3：启动失败（主进程的 `HOST_FAILED_CHANNEL`，载荷 `{code, message}`）。
+ *
+ * 只留最后一帧：主进程在窗口 `did-finish-load` 之后才发，而渲染层的 effect 订阅可能晚
+ * 一拍——补发这一条，P12 的 `code · message` 才不会因时序永远为空。
+ */
+const hostFailureListeners = new Set();
+let lastHostFailure = null;
+ipcRenderer.on('io-workbench:host-failed', (_event, message) => {
+  lastHostFailure = message !== null && typeof message === 'object'
+    ? Object.freeze({ code: typeof message.code === 'string' ? message.code : '', message: typeof message.message === 'string' ? message.message : '' })
+    : Object.freeze({ code: '', message: '' });
+  for (const listener of [...hostFailureListeners]) listener(lastHostFailure);
+});
+
 const kernel = Object.freeze({
+  /**
+   * U36 B3：启动失败（`host/start-failed`）只有这一条本地通道能到 P12。
+   *
+   * 主进程在窗口加载完成后才发；React 的 effect 订阅可能晚一拍，所以这里**留最后一条**，
+   * 订阅时先把已经到的那条补给它——否则 P12 的 `code · message` 会因时序永远为空。
+   */
+  onHostFailed(listener) {
+    if (typeof listener !== 'function') return () => {};
+    if (lastHostFailure !== null) listener(lastHostFailure);
+    hostFailureListeners.add(listener);
+    return () => hostFailureListeners.delete(listener);
+  },
   connect: () => Object.freeze({
     rpc: (action, params, options) => ipcRenderer.invoke('io-workbench:rpc', action, params, {
       signal: options?.signal === undefined ? null : true,

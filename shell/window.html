@@ -173,7 +173,25 @@
       font: var(--sh-font-12-strong);
     }
     .sh-sidebar-body { flex: 1; min-height: 0; overflow: auto; }
-    .sh-section-title { margin: var(--sh-space-5) 0 var(--sh-space-3); color: var(--sh-text-3); font: var(--sh-font-11); }
+    /* P13 设备区（UI §4.14）：侧栏下层常驻，基准高 180px，分割条可拖到 120–320。
+       它自己不吃滚动——树在上半段滚，设备列表在固定高度里滚。 */
+    .sh-device-splitter {
+      flex: none;
+      height: var(--sh-space-3);
+      margin: 0 calc(-1 * var(--sh-space-5));
+      background: var(--sh-border-1);
+      cursor: row-resize;
+    }
+    .sh-devices {
+      display: flex;
+      flex-direction: column;
+      flex: none;
+      height: 180px;
+      min-height: 120px;
+      max-height: 320px;
+      min-width: 0;
+      overflow: hidden;
+    }
     /* 内容区是沿用页面的挂载点：底色取窗底色，页面自己画的面板只换外框、内部照旧。 */
     .sh-content {
       position: relative;
@@ -218,7 +236,10 @@
       <div class="sh-sidebar-body" id="sh-tree-slot" data-sh-tree-mount="true">
         <div class="sh-skeleton"><span></span><span></span><span></span><span></span><span></span><span></span></div>
       </div>
-      <div class="sh-section-title">设备</div>
+      <div class="sh-device-splitter" id="sh-device-splitter" title="拖动调整设备区高度" data-sh-device-splitter="true"></div>
+      <!-- P13 设备区（U36 B11）：与树同一个侧栏，但落在自己的槽里；列表复用会话页那份
+           devices pane（空态 / 占用 / 行内 [连接]），这里只给高度与分割条。 -->
+      <div class="sh-devices" id="sh-device-slot" data-sh-device-mount="true"></div>
     </aside>
     <main class="sh-content" id="sh-content-slot">
       <div class="sh-placeholder" id="sh-content-placeholder">正在启动主机…</div>

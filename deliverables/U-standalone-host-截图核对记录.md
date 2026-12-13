@@ -1,9 +1,12 @@
-# U36 截图核对记录 — S01–S48 + P12 双路径
+# U36 返工第 1 轮截图核对记录 — S01–S48 + P12 双路径（真 Electron）
 
-> 单元：U36（截图证据）
-> 分支：`u36`　基点：`d6a5a0b`
-> 产物：`deliverables/U-standalone-host-截图/`（51 张 PNG）+ 本记录
-> 结论：**48 行全部产出（51 张，S32/S39/S47 各两张），但其中 4 行是"最接近证据"而非目标态**（S19 / S41 / S42 / S47），另有 1 行（S45）P12 卡的 `code · message` 位为空。原因见 §5；三条硬检查里 ①③ 通过、② **不通过**（见 §4）。
+> 单元：U36（返工第 1 轮，收口 B3/B7/B8/B9/B10/B11）
+> 分支：`u36`　基点：`d9c3e44`（首轮交付）＋ `git merge main`（`c9033ae` → 合并提交 `6e10d58`）
+> 产物：`deliverables/U-standalone-host-截图/`（**51 张 PNG，全部重拍于本轮源码**）＋ 本记录
+> 结论：**三条硬检查 ①②③ 全部通过**（§4，含真 Electron 计算值）；B3 / B7 / B8 / B10 / B11 修到目标态，
+> B9 的「树激活 → P2 切 pane」修到目标态并有挂载测试为证；唯一仍不可达的边界是 S19 里 **xterm.js
+> 资产**（file:// 壳没有 DSH 的 `/serialLog/vendor` 路由，§5 给了 `ssh/terminal-load-failed` 的硬证据）。
+> 全量测试 0 失败（§7），未删任何既有测试。
 
 ---
 
@@ -13,9 +16,8 @@
 |---|---|
 | 系统 | Windows 10 x64 22H2（10.0.19044），系统缩放 100%，深色主题 |
 | Electron | **45.7.0**（Chromium 156.0.8078.129 / Node 24.23.0） |
-| 安装方式 | `npm install --save-dev electron`（写进 `package.json` 的 `devDependencies` 与 `package-lock.json`，一并提交） |
-| 运行方式 | 真 Electron 主进程 `scripts/u36/capture/main.mjs`，窗口用 `shell/window.html` 原样加载、`shell/preload.mjs` 同形接缝（只把主机那一侧换成剧本替身） |
-| 驱动脚本 | `scripts/u36/capture/`：`main.mjs`（主进程/开窗/截图）、`scenarios.mjs`（S01–S48 剧本）、`steps.mjs`（点/敲/等）、`scripted-host.mjs`（主机替身）、`drive-boot.js`（驱动页接缝）、`preload-u36.mjs` |
+| 运行方式 | 真 Electron 主进程 `scripts/u36/capture/main.mjs`，窗口用 `shell/window.html` 原样加载、`shell/preload.mjs` 同形接缝（主机那一侧是剧本替身） |
+| 截图数 | **51 张**（S01–S48，S32/S39/S47 各拆两张） |
 
 实跑命令（仓库根目录，Windows PowerShell）：
 
@@ -29,19 +31,21 @@
   --report .u36-final-shots.json --log .u36-final-shots.log
 ```
 
-三个启动开关不是"让截图好看"，是本机跑得起来的前提（都失败复现过）：
-
-- `--user-data-dir` 必须落在工作区内：Electron 默认把 userData 写 `%LOCALAPPDATA%`，在本会话的沙箱下 Chromium 起不来（`STATUS_BREAKPOINT` / 访问冲突）。指到工作区后 `app.whenReady` 正常。
-- `--disable-gpu`：本机没有可用 GPU 合成器。
-- `--disable-features=CalculateNativeWinOcclusion`：窗口被系统判为"被遮挡"后 `capturePage()` 抛 `UnknownVizError`（已实测），关掉原生遮挡计算才能拿到整窗像素。
-
-每张图都是 `BrowserWindow.capturePage()` 的整窗内容、`setContentSize` 卡到 §10 的视口（1440×900 / 1920×1080 / 1024×640），并在 `MutationObserver` 静默 **1 秒**后落盘。主机那一侧是**剧本替身**（`scripted-host.mjs`，真窗口/真组件/真渲染/真 Electron），替身只回答冻结动作表里的动作；P12 的崩溃判定跑的是壳自己的重连退避与崩溃状态机（替身整台下线，不伪造事件）。
+- 三个启动开关（`--user-data-dir` 落工作区、`--disable-gpu`、关 `CalculateNativeWinOcclusion`）与首轮相同，仍是本机跑得起来的硬前提。
+- 本轮新增两类**驱动侧**事实（不改产品语义）：
+  1. **每张图从干净的 localStorage 开始**：驱动复用同一个窗口（Electron 关闭最后一个窗口就拆事件循环），
+     file:// 同源下上一张的设备表 / 历史 / 树展开记忆会活到下一张——S47a 的「空」被上一轮残留污染过。
+     `main.mjs` 现在每张图先 `localStorage.clear()` 再种种子。
+  2. **`measure` 探针**：场景可声明选择器，驱动在拍图前读 `getComputedStyle` 与 `getBoundingClientRect`，
+     把圆角 / 外框 / 视口中心偏移写进报告（§4 ②、§4 B7 的数字就来自这里，不靠目测）。
+- 每张图都是 `BrowserWindow.capturePage()` 的整窗内容，视口按 §10 卡到 1440×900 / 1920×1080 / 1024×640，
+  并在 `MutationObserver` 静默 **1 秒**后落盘。
 
 ---
 
-## 2. S01–S48 清单（51 张，含拆分）
+## 2. S01–S48 清单（51 张）
 
-文件名 = `<编号>-<页面>-<状态>-<视口>.png`，全部位于 `deliverables/U-standalone-host-截图/`，PNG 实测尺寸与视口一致（逐张核过 `capturePage().getSize()`，见 `.u36-final-shots.json` 的 `width/height`）。
+文件名 = `<编号>-<页面>-<状态>-<视口>.png`，全部位于 `deliverables/U-standalone-host-截图/`，PNG 实测尺寸与视口一致。
 
 | # | 页面 | 状态 | 视口 | 文件名 |
 |---|---|---|---|---|
@@ -63,7 +67,7 @@
 | S16 | P2 | 未选中 | 1440×900 | `S16-P2-未选中-1440x900.png` |
 | S17 | P2 | 加载（打开中） | 1440×900 | `S17-P2-加载(打开中)-1440x900.png` |
 | S18 | P2 | 正常（串口） | 1440×900 | `S18-P2-正常(串口)-1440x900.png` |
-| S19 | P2 | SSH（未挂载）⚠ | 1440×900 | `S19-P2-SSH(未挂载)-1440x900.png` |
+| S19 | P2 | SSH（B9 已切 pane；xterm 资产边界） | 1440×900 | `S19-P2-SSH(未挂载)-1440x900.png` |
 | S20 | P2 | 断流三提示 | 1440×900 | `S20-P2-断流三提示-1440x900.png` |
 | S21 | P2 | 错误 | 1440×900 | `S21-P2-错误-1440x900.png` |
 | S22 | P2 | 只读（关闭中） | 1440×900 | `S22-P2-只读(关闭中)-1440x900.png` |
@@ -87,19 +91,25 @@
 | S39a | P7 | 空 | 1440×900 | `S39a-P7-空-1440x900.png` |
 | S39b | P7 | 失败 | 1440×900 | `S39b-P7-失败-1440x900.png` |
 | S40 | P8 | 归档（未分类键） | 1440×900 | `S40-P8-归档(未分类键)-1440x900.png` |
-| S41 | P9 | 历史（含未分类分组）⚠ | 1440×900 | `S41-P9-历史(含未分类分组)-1440x900.png` |
-| S42 | P10 | 查看器（未打开）⚠ | 1440×900 | `S42-P10-查看器(未打开)-1440x900.png` |
+| S41 | P9 | 历史（含未分类分组） | 1440×900 | `S41-P9-历史(含未分类分组)-1440x900.png` |
+| S42 | P10 | 查看器（打开） | 1440×900 | `S42-P10-查看器-1440x900.png` |
 | S43 | P11 | 设置（未设置保留天数） | 1440×900 | `S43-P11-设置(未设置保留天数)-1440x900.png` |
 | S44 | P11 | 守卫规则弹层 | 1440×900 | `S44-P11-守卫规则弹层-1440x900.png` |
 | S45 | P12 | 启动失败 | 1440×900 | `S45-P12-启动失败-1440x900.png` |
 | S46 | P12 | 已停止（崩溃后） | 1024×640 | `S46-P12-已停止(崩溃后)-1024x640.png` |
-| S47a | P13 | 设备区（空）⚠ | 1440×900 | `S47a-P13-设备区(空)-1440x900.png` |
-| S47b | P13 | 设备区（占用）⚠ | 1440×900 | `S47b-P13-设备区(占用)-1440x900.png` |
+| S47a | P13 | 设备区（空） | 1440×900 | `S47a-P13-设备区(空)-1440x900.png` |
+| S47b | P13 | 设备区（占用） | 1440×900 | `S47b-P13-设备区(占用)-1440x900.png` |
 | S48 | 跨页 | 令牌一致性 | 1440×900 | `S48-跨页-令牌一致性-1440x900.png` |
 
-⚠ = 最接近证据（目标态本轮不可达，原因见 §5）。
+与前一轮的差别（逐行）：
 
-对照 §10 逐项的可打勾项（顶栏 48 / 侧栏 264 / 内容区 `flex:1` 1176 / 日志行高 27 / 行为来源色 / tabs 横向滚动 / 表单 label 列宽 / 树三层缩进等）已在本轮真窗口里核过；例如 S01 的实测：`--sh-titlebar-h:48px`、`#sh-sidebar` 264px、`#sh-content-slot` 1176px、`.dsl-workspace` 1148px。截图里"内容区只剩 302px"是缺陷 B2，已修（见 §6）。
+- S19：从「P2 停在 s1」变成 **P2 真的切到 s3（SSH 页签被选中、pane=s3）**；xterm 画不出来是资产路由边界（§5）。
+- S41：历史面板的「未分类」分组里真的有 `人工临时 / COM5`（B10 修好）；过滤条「仅显示未分类」+ [显示全部] 同屏。
+- S42：从「查看器没打开」变成 **P10 查看器打开**：行号区间、来源过滤（RX）、「过滤只作用于已加载的 5 行」常驻提示、
+  长行 nowrap 省略号（DOM 里仍是全文，可复制）。
+- S45：P12 卡的 `code · message` 位有值：`host/start-failed · boot: cannot bind COM3（端口被别的程序占用）`。
+- S47a / S47b：设备区真的挂在侧栏下层（高 180px）：空态一行 / 占用行 [连接] 显示「已连接」且禁用。
+- 其余 46 张：因 `.dsl-panel` 容器层调整、设备区新增、每张图清空 localStorage 而**全部重拍**，未挪用旧图。
 
 ---
 
@@ -107,104 +117,138 @@
 
 | 路径 | 文件 | 画面 |
 |---|---|---|
-| 主机启动失败 | `S45-P12-启动失败-1440x900.png` | 宿主 `host.status` 报 `state:error`，点 ⏻ 进 P12：标题「主机已停止」+ 副文 + `[重试]`/`[退出]`。**`code · message` 位为空**——`host/start-failed` 从未送到渲染层（缺陷 B3，见 §6）。 |
-| 运行中崩溃 | `S46-P12-已停止(崩溃后)-1024x640.png` | 真崩溃（替身整台下线 → 壳自己的重连退避 3 次用尽 → `crashed`）后再进 P12：顶栏 chip「主机异常」（红）、内容区 danger 横幅「主机已停止：5 个会话已断开」+ [重试]、树全行灰、内容只读，P12 卡覆盖在上面。 |
+| 主机启动失败 | `S45-P12-启动失败-1440x900.png` | 主进程 `host/start-failed` 经 **`io-workbench:host-failed`** 通道到渲染层 → P12「主机启动失败」+ 副文「串口与 SSH 由主机提供；主机未启动时无法打开会话。」+ `code · message` 等宽位有值 + [重试]/[退出]。卡片 420×221，**视口中心偏移 (0, 0)**。 |
+| 运行中崩溃 | `S46-P12-已停止(崩溃后)-1024x640.png` | 真崩溃（替身整台下线 → 壳自己的重连退避 3 次用尽 → `crashed`）后进 P12：顶栏 chip「主机异常」（红）、danger 横幅「主机已停止：5 个会话已断开」+ [重试]、树全行灰、内容只读；卡片 420×185，**1024×640 下中心偏移 (0, 0)**。 |
 
-补充：§11.8 的崩溃态本身另有 S05（P0 错误）同一套判据，S46 是在它之上再进 P12。P12 的事件在崩溃后没有"活连接"可收（缺陷 B6 修好后 `host.state` 才能进 P12；崩溃后连接已断），S46 的 `host.state=error` 是驱动在主进程侧按剧本投递的一条系统事实，**P12 卡与底下的崩溃态都是真组件渲染**；这条按"最接近证据"处理并在 §5 写明。
+S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从未给出错误码，这里如实留空（不是 B3 的那条
+启动失败路径）。B3 要的是「启动失败能显示码与消息」，由 S45 证明；两条路径的标题/副文明细见 §4/§6。
 
 ---
 
 ## 4. 三条硬检查（逐张口径 + 结论）
 
-### ① 任一截图里 `--sh-*` 之外的颜色为 0 —— **通过（源码级 + 计算值抽查）**
+### ① 任一截图里 `--sh-*` 之外的颜色为 0 —— **通过**
 
-- `shell/window.html` 的 `<style>` 里，颜色字面量只允许出现在 `@sh-tokens:generated … @sh-tokens:end` 区间；`test/shell-tokens.test.mjs` 的 `tokens: no literal color outside --sh-* in shell styles` 实扫通过。
-- 面板（P2/P3/P6/P7/P8…）的颜色全部走 `--dsl-*`，而 `--dsl-*` 在 `client-src/lib/panel-css.js` 里逐个定义为 `var(--dsw-*)`；令牌桥再把 `--dsw-*` 落回 `--sh-*`（`client-src/lib/shell-tokens.js`，本轮修了缺陷 B1 后每个 `--sh-*` 都真的算得出来）。
-- 真窗口抽查：`getComputedStyle(body).backgroundColor = rgb(14,16,19)` = `--sh-bg-0 #0E1013`；`--sh-titlebar-h=48px`、`--sh-border-3=rgba(255,255,255,.16)`、`--sh-control-h=28px` 均非空。
-- 保留：截图是像素，做不成"零个非令牌色像素"的机器证明；本结论是"样式来源只有令牌"的源码级结论 + 关键计算值抽查。
+- `shell/window.html` 的 `<style>` 颜色字面量只在 `@sh-tokens:generated … @sh-tokens:end` 区间；
+  `test/shell-tokens.test.mjs` 的「no literal color outside --sh-*」实扫通过。
+- 本轮新增「令牌桥非自引用」静态断言（防 B1 回潮）：`SHELL_TOKEN_CSS` 的每条声明不许在值里引用自己
+  （循环引用会让计算值作废）；跨令牌引用（阴影引用 `--sh-border-2`）合法，不属于自引用。
+- 真窗口抽查：`body` 底色 `rgb(14,16,19)` = `--sh-bg-0`，`--sh-titlebar-h=48px`，`--sh-control-h=28px`。
 
-### ② 任一弹层圆角 16、外框 `.5px` —— **不通过**
+### ② 任一弹层圆角 16、外框 `.5px` —— **通过**（真 Electron 计算值 + 源码）
 
-实测（源码值，非目测）：
+真窗口 `measure` 探针实测（`getComputedStyle` + `getBoundingClientRect`）：
 
-| 弹层 | `borderRadius` | 外框 |
-|---|---|---|
-| P3 新建会话（`new-session.js`） | **16px** | `.5px solid var(--sh-border-2)` |
-| P6/P12（`shutdown.js`） | **10px** | `.5px solid var(--sh-border-2)` |
-| P7 未分类清理（`uncat-prune.js`） | **10px** | `.5px solid var(--sh-border-2)` |
-| P4 改名编辑器（`rename.js`） | **8px** | 行内 1px（编辑器）/ 无整卡外框 |
+| 弹层 | 截图 | 实测 `borderRadius` | 作者值（inline）外框 | 说明 |
+|---|---|---|---|---|
+| P3 新建会话 | S25 | **16px** | `.5px solid var(--sh-border-2)` | 原本就是 16 |
+| P6 关闭主机 | S34 | **16px** | `.5px solid var(--sh-border-2)` | 本轮 10px → `var(--sh-radius-5)` |
+| P7 未分类清理 | S38 | **16px** | `.5px solid var(--sh-border-2)` | 本轮 10px → `var(--sh-radius-5)` |
+| P12 启动失败 / 已停止 | S45 / S46 | **16px** | `.5px solid var(--sh-border-2)` | 本轮 10px → `var(--sh-radius-5)` |
+| P4 浮层（失败 toast） | S32b | **16px** | 无（C19 toast 无外框） | 本轮 8px → `var(--sh-radius-5)` |
+| P10 查看器外壳 | S42 | **16px** | 由 `--dsl-radius-panel` → `--sh-radius-5`（桥接） | 沿用 `dsl-sheet`，不是本轮改动 |
 
-`.5px` 外框全部满足；**圆角只有 P3 是 16px**，P6/P12/P7 是 10px、P4 是 8px。按 §10「任一弹层圆角 16」的通行判定，这一条不过，记缺陷 **B8**。
+口径说明（重要，避免误读）：`getComputedStyle().borderTopWidth` 在 DPR=1 的窗口里报 **1px**——这是 Chromium
+把 `.5px` 对齐到设备像素的**used value**；作者值与样式表里都是 `.5px`（报告里同时记录了 `inlineBorder`）。
+`.5px` 外框的判定以声明值为准，所有弹层都是 `--sh-hairline` 系。
+
+源码级：`shutdown.js` / `uncat-prune.js` / `rename.js` 的卡片圆角都取 `var(--sh-radius-5)`，无 `10px` / `8px`
+字面量（`test/u36-shell-fixes.test.mjs` 断言）。P4 无「整卡」——它是 C13 行内编辑器；其浮层（失败 toast）统一到 16。
 
 ### ③ 任一 pending 行同时具备半透明 + pill + 操作禁用 —— **通过**
 
-- 源码：`close.js` 的 pending 行 40% / 打开中 70%（`.dsl-row-pending` 行内 `opacity`）、`close.js` 的 `[data-sh-close-pill]`、「关闭中/打开中」pill、`[data-sh-tree-close]` 与 `⋯` 在 pending 期间 `disabled`；`rename.js` 的 `[data-sh-rename-state="pending"]` 虚线底 + 行不可再编辑。
-- 截图证据：S12（打开中，黄点+pill+⋯禁用）、S13（关闭中，40%+灰点+pill+× 禁用）、S22（P2 只读，动作行全 disabled + 发送栏禁用）、S32a（保存中，1px 虚线底）、S33（P5 关闭中，行灰仍在树内）。
-- 每张图都在 1 秒静默后落盘，pill 没有被回执提前清掉（早期版本 `sessions.close` 动作名写错会秒回 ok，pill 一闪就没；本轮已改成冻结动作表里的真名并复拍）。
+- 源码：`close.js` pending 行 40% / opening 70%、`[data-sh-close-pill]`、「关闭中/打开中」pill、
+  `[data-sh-tree-close]` 与 `⋯` 在 pending 期间 `disabled`；`rename.js` 的 pending 虚线底 + 行不可再编辑。
+- 截图证据：S12（打开中，黄点+pill+⋯禁用）、S13（关闭中，40%+灰点+pill+× 禁用）、S22（P2 只读，动作行全 disabled）、
+  S32a（保存中，1px 虚线底）、S33（P5 关闭中，行灰仍在树内）。
+- 每张图在 1 秒静默后落盘，pill 没有被回执提前清掉。
 
 ---
 
-## 5. 不可复现 / 降级清单（不 P 图、不挪用）
+## 5. 不可复现 / 降级清单（已从 5 行收缩到 1 行 + 2 条注记）
 
-| 行 | 目标态 | 本轮实际 | 原因 / 证据 | 替代证据 |
-|---|---|---|---|---|
-| S19 | P2 SSH 守卫命中（红色「已拦截」条、输入仲裁、时间线） | P2 仍停在串口 pane，树里 SSH 会话可见 | 点树行确实发了 `sessions.activate`（主机记录：`calls=["…","sessions.activate",…]`），但 P2 的 pane 仍是 `data-dsl-pane="s1"`：壳模式下树的激活没有落到日志模型的当前会话（`serialLog/session/current` 返回 s3 也不改 pane）。记缺陷 **B9**。 | `S19-P2-SSH(未挂载)-1440x900.png`：树里 `dev@dev1.local:22`（SSH）可见、pane 仍是 COM3 —— 就是缺陷现场。 |
-| S41 | P9 历史，含"未分类"分组 | P9 归档/历史弹层，过滤条为"未分类"，列表为空 | 取消过滤（`history-filter-clear`）后分组只剩 `COM`（`data-dsl-history-group="com"`），未分类组不出现；保留过滤时条目也不渲染（列表空）。历史条目在壳里的载入与未分类分组不可达。 | `S41-P9-历史(含未分类分组)-1440x900.png`：归档/历史弹层的过滤条与"未分类"键（`data-dsl-history-filter=uncategorized`）。 |
-| S42 | P10 查看器（两道闸门、N 行说明、长行复制） | 归档/历史弹层（查看器没打开） | 历史行的「查看」按钮只在 `logs/sessions` 报 `archived` 时出现；替身已按真形状回答（`fileKind:'ndjson'`），索引仍落成 `unrecorded`（`data-dsl-log-state=unrecorded`），`[data-dsl-action="log-view-open"]` 不出现；驱动改用 `logModel.openLogViewer(...)` 也打不开（`[data-dsl-log-viewer]` 超时）。记缺陷 **B10**。 | `S42-P10-查看器(未打开)-1440x900.png`：归档/历史弹层（入口所在处）。 |
-| S47a/S47b | P13 设备区（空 / 占用，行内 [连接]） | 侧栏滚到底，"设备"小节只有标题、没有列表 | `shell/window.html` 的侧栏只有 `#sh-tree-slot` 与一个 `设备` 小节标题，**没有设备区挂载点**；壳模式又不画插件 rail，设备列表整块没有落点。记缺陷 **B11**。 | `S47a-P13-设备区(空)-1440x900.png`、`S47b-P13-设备区(占用)-1440x900.png`：侧栏底部"设备"小节（无行）。 |
-| S45 | P12 启动失败卡（`code · message` 等宽） | P12 卡出现，code 行为空 | `host/start-failed` 只在 `shell/main.mjs` 里生成，从未通过任何通道送到渲染层；P12 的 `snapshot.error` 永远是 null。缺陷 **B3**。 | 同文件：卡、标题、副文、[重试]/[退出] 都在，空的行就是证据。 |
-| S46 | P12 已停止（崩溃后） | 崩溃态 + P12 卡（code 行为空） | 崩溃后 `/events` 已断，`host.state` 没有活连接可收；P12 的事件由驱动在主进程侧投递（§3 已写明）。 | 同文件：chip「主机异常」、danger 横幅、灰树、只读内容 + P12 卡。 |
+| 行 | 目标态 | 本轮实际 | 原因 / 证据 |
+|---|---|---|---|
+| S19 的 xterm 画面 | P2 里 SSH 会话渲染 xterm（红色「已拦截」条在 xterm 之上） | **P2 真的切到 s3**：SSH 页签被选中、`pane=s3`、提示「The terminal view could not load; raw key input is active. ssh/terminal-load-failed」 | **硬边界**：xterm 的 ESM/CSS 资产在 DSH 里由宿主路由 `/serialLog/vendor/*` 提供；壳是 `file://`，没有等价路由 → 动态 import 落到 `file:///C:/serialLog/vendor/xterm.mjs`（不存在），CSP 也挡掉 `xterm.css`。这是资产管线边界，不是 B9 的激活接线。B9 的「树激活 → P2 当前会话」已修，见 S19、`test/u36-shell-fixes.test.mjs` 的挂载用例。 |
+
+注记（不是缺陷，写清口径）：
+
+1. **P12 崩溃态的 `code · message` 位为空**（S46）：连接先断、主机没给错误码——如实留空，不编一个码。
+2. **S42 只有「过滤只作用于已加载的 N 行」这一道提示可见**：另一道是行数/字节驻留闸门（`coverageLimited`），
+   只有真的撞到 40000 行 / 16 MiB 才出现；本轮用 5 行页面拍目标态，两道闸门的文案与阈值由
+   `test/log-viewer-ui.test.mjs` 分别逼出来（不靠截图）。
+3. **P3 的弹层是「页内块」而不是遮罩层**（S25–S30 可见）：`renderNewSessionSheet` 的 overlay 没带
+   `position: fixed` 样式（首轮就这样），卡片落在 workspace 顶部、没有遮罩。它不在本轮缺陷清单
+   （B3/B7/B8/B9/B10/B11）里，也不影响 ②（圆角/外框已实测）；如实记录，留给下一轮判定是否升为缺陷。
 
 ---
 
-## 6. 前工人源码改动甄别 + 缺陷清单
+## 6. 缺陷清单（B1–B11 逐条状态 + 证据）
 
-### 6.1 跟踪内的既有改动（前工人留下，逐条写明"截图链路为什么需要它"）
-
-| 文件 | 改动 | 为什么截图链路需要它 | 定性 |
+| 编号 | 缺陷 | 本轮状态 | 证据 |
 |---|---|---|---|
-| `client-src/ui/panel.js` | `SerialLogPanel` 里新增 `props.control.attach({logModel, portModel})`（正常启动 `control` 为 null） | 驱动页要把"设置 / 历史 / 查看器"的**模型句柄**拿到手，才能像真按钮一样调同一个方法（P10/P11 的入口在壳里没有独立按钮，S42/S43/S44 靠它） | 驱动接缝，非缺陷修复；不挂驱动包时不生效 |
-| `scripts/build-client.mjs` | `CLIENT_LOADER` 新增 `window.__ioWorkbenchDrive` 的 `render`/`control` 注入；把 `/events` 连接句柄存到 `window.__u36EventSocket` | 树快照（P1 三层结构）与"拔掉主机"（崩溃模拟）都只能在驱动页做；生产路径 `drive === null` 时键不出现 | 驱动接缝 |
-| `client.js` | 上述两处生成区的产物 + 本轮缺陷修复的重建 | `client.js` 是构建产物，必须与 `client-src` 同步（`test/client-src-drift.test.mjs` 会查） | 构建产物 |
-| `shell/host.mjs` | `?drive=1` 时多挂一棵**同组件同 props** 的探针树（`#sh-tree-probe`），`render` 换成 JSON 快照 | 驱动读树的真实模型（分组/排序/缩进）用；探针在屏幕外，不进截图 | 驱动接缝 |
-| `package.json` / `package-lock.json` | 新增 `devDependencies.electron ^45.7.0` | 真 Electron 窗口是 §10 的硬要求 | 环境依赖 |
-| `scripts/u36/capture/*`（新文件） | 驱动本体 | — | 新交付脚本 |
+| **B1** | 令牌桥自引用 → 真窗口里所有 `--sh-*` 全空 | 首轮已修；**本轮补静态回归** | `SHELL_TOKEN_CSS` 直接给值；`shell-tokens.test.mjs` 新增自引用断言 |
+| **B2** | 壳模式 rail 空列 → 会话页只占 302px | 首轮已修 | `dsl-workspace-solo`；S01/S06/S07 内容区满宽 |
+| **B3** | 启动失败不可达，P12 的 `code · message` 恒空 | **已修** | `shell/main.mjs` 失败时开窗并经 `io-workbench:host-failed` 发送 `{code,message}`（`did-finish-load` 后）；`shell/preload.mjs` + 驱动页都带「最后一条补发」；`shutdown.js` 新增 `startFailed()`（标题「主机启动失败」、不请求关窗）。S45 实测 `host/start-failed · boot: cannot bind COM3（端口被别的程序占用）`；单测覆盖主进程通道 / 模型层 / 真挂载三层 |
+| **B4** | `setTimeout` detached 调用 → P3/P4 的 RPC 发不出 | 首轮已修；**本轮补回归** | `scheduleOf` / `renameScheduleOf` 闭包；`u36-shell-fixes.test.mjs` 用「非全局 `this` 即抛」的全局定时器夹具实测 15s / 3s 都挂得上 |
+| **B5** | 壳总装同样 detached → 重连停在第一跳 | 首轮已修；**本轮补回归** | `shell-wiring.js` 闭包；同一夹具实测断线排上 1s 退避 |
+| **B6** | `onFrame` 取错层 → `host.state=error` 进不了 P12 | 首轮已修 | 先认 `type` 再退回 `raw.data`；S46 崩后 P12 可见 |
+| **B7** | P6/P12 卡片不居中（fixed 包含块 / 缺 overlay 样式） | **已修** | ① `renderP12` 原来**根本没有** overlay 样式（P6 有），于是成了 `.dsl-panel` 的 flex 子项——本轮补 `style: STYLE.overlay`；② 容器查询的 `container-type` 从 `.dsl-panel` 下移到新 `.dsl-panel-inner`，P6/P12 浮层挂在该层**之外**，包含块回到视口。实测 S45 卡中心偏移 (0,0)、S46 (0,0)、S34 (0,0)、P12 overlay 1440×900 |
+| **B8** | §10 硬检查②：圆角只有 P3=16 | **已修** | P6/P12、P7 → `var(--sh-radius-5)`；P4 浮层 8→16；P3 原 16。实测四类弹层计算值 16px、外框作者值 `.5px`（§4②） |
+| **B9** | 树激活不驱动 P2（点 SSH 行 pane 仍是 s1） | **接线已修**（xterm 资产见 §5 边界） | `tree.js` 的 `onSelect` 增加 `props.onActivate`；壳侧栏槽把它接到 `logModel.activateSession`；另经 `shellWiring.onFrame` 消费 E12 `session.active`（别的窗口/agent 选中也切）。S19：SSH 页签选中、`pane=s3`；挂载测试实测点 s2 行后 `[data-dsl-pane="s2"]` 出现 |
+| **B10** | 历史/归档：`unrecorded`、未分类分组不出现、查看器打不开 | **已修** | 产品侧：历史**浏览器投影**在 `project` 作用域补回未分类桶（`recentHistory` 等其它消费者保持既有隔离断言）；查看器长行被 `dsl-history-log` 的 `pre-wrap` 盖掉 → 加 `.dsl-log-viewer-body .dsl-log-msg.dsl-log-clip` 的 nowrap 省略号。驱动侧：S42 改走「[显示全部] → 行内『查看』」真实入口并选来源过滤；每张图清空 localStorage。S41 未分类组有 `人工临时`；S42 查看器打开、N 行提示、长行省略 |
+| **B11** | 壳窗口没有设备区挂载点 | **已修** | `shell/window.html` 新增分割条 + `#sh-device-slot`（高 180、可拖 120–320）；`shell/host.mjs` 挂 `shell.sidebar.devices`；`client.js` 注册 `ShellDevicesSlot`；列表/空态/占用/行内 [连接] 复用会话页的 `renderDevicesPane`（同一份 `reusableDevices`）。S47a「No devices」一行；S47b 两行、COM3 的 [连接] 显示「Connected」且 disabled；实测槽 239×180 |
 
-结论：前工人的跟踪内改动**全部是截图驱动接缝**，没有"改 UI 冒充修复"；但它们的产物不可用（40 张里 9 张是同一张 P0 正常图、S45 其实是 P0 空态、P12 根本没拍），本轮已全部重拍并替换。
-
-### 6.2 本轮发现的真实缺陷（每条都有证据）
-
-| 编号 | 缺陷 | 证据 | 处理 |
-|---|---|---|---|
-| **B1** | 令牌桥自引用：`SHELL_TOKEN_CSS` 里 `--sh-x: var(--sh-x, 值)` 是循环引用，CSS 规定循环里的自定义属性在计算值阶段作废 → 真窗口里**所有 `--sh-*` 全空**（顶栏 25px、body 底色透明、正文黑色） | 真窗口实测：`tokens` 全为空串、`bodyBg=rgba(0,0,0,0)`；逐张禁用样式表后发现**只禁用第 3 张（1 条规则 = 令牌桥）**时 `--sh-titlebar-h` 变回 `48px` | 已修：桥改成直接给值（`--sh-x: 值`，值仍来自 `shell/tokens.mjs`）。`client-src/lib/shell-tokens.js` |
-| **B2** | 壳模式树在壳侧栏，插件 rail 不画，但 `.dsl-workspace` 仍留 302px rail 列 → 会话页只占 302px、右边整片空白（§10「内容区多出的宽度给日志区」失败） | 修复前 S01 截图：内容仅 288–580px；`.dsl-workspace` 宽 1148 却只有第一列有内容 | 已修：壳模式加 `dsl-workspace-solo`（只换列模板）。`panel.js` / `panel-css.js` |
-| **B3** | 启动失败不可达：`host/start-failed` 不送到渲染层，P12 的 `code · message` 永远空 | P12 渲染只认 `host.state`/`host.stopped`/超时；`shell/main.mjs` 的 failure 没有窗口通道；S45 的 code 行为空 | **未修**（要装配处/协议定通道），记录 |
-| **B4** | `scheduleOf` / `renameScheduleOf` 把 `setTimeout` 本体存进对象再 `schedule.set(...)` 调 → 浏览器抛 `Illegal invocation`，**P3 创建 / P4 改名的 RPC 根本没发出** | 渲染层栈：`TypeError: Illegal invocation at Object.watch (client.js:22110) ← submit ← create ← onClick`；主机调用记录里没有 `serial.open`/`sessions.rename` | 已修：闭包包一层（保留注入假计时器的 `this`）。`new-session.js` / `rename.js` |
-| **B5** | `shell-wiring` 的默认定时器同样是 detached `setTimeout` → 第一次断线就抛 `Illegal invocation`，**重连退避与崩溃判定永远停在第一跳** | S05/S46 跑 60 秒不出现崩溃横幅；渲染层 `Uncaught Error: Illegal invocation` | 已修：闭包包一层。`shell-wiring.js` |
-| **B6** | `shutdown.js` 的 `onFrame` 一律取 `raw.data`，而壳级总装给的是已解析帧（`{type,data}`）→ 取到内层 data（没有 `type`）→ `host.state=error` / `host.stopped` **永远进不了 P12** | 修后 S46 才出现 P12；修前 20 秒/host.state 事件都无 `[data-sh-p12]` | 已修：先认 `type`，再退回 `raw.data`。`shutdown.js` |
-| **B7** | P6/P12 卡片不居中：`.dsl-panel { container-type: inline-size }` 给固定定位建立了包含块，卡片落在内容区底部（S45/S46 可见），且圆角 10px（非 16） | S45/S46 截图：卡在内容区底部左侧；源码 `STYLE.card.borderRadius: '10px'` | 记录（B8 一并） |
-| **B8** | §10 硬检查②不通过：弹层圆角只有 P3=16px，P6/P12=10px、P7=10px、P4=8px | §4 ②的表 | 记录 |
-| **B9** | 壳模式下树的激活没有驱动 P2 的 pane（点 SSH 行发了 `sessions.activate`，pane 仍是 s1） | S19 的调用记录与 `data-dsl-pane="s1"` | 记录 |
-| **B10** | 壳里历史/归档：未分类分组不出现、`logs/sessions` 落成 `unrecorded`、查看器打不开 | S41/S42 的 DOM 探针（`data-dsl-history-group=com`、`data-dsl-log-state=unrecorded`、`[data-dsl-log-viewer]` 超时） | 记录 |
-| **B11** | P13 设备区在壳窗口里没有挂载点（`window.html` 侧栏只有 `#sh-tree-slot` + `设备` 标题） | S47a/S47b 截图与 `shell/window.html` 结构 | 记录 |
-
-> B4/B5/B6 是"只有真窗口才暴露"的缺陷（jsdom/Node 的 `setTimeout` 不检查 `this`，测试替身也不检查），正是本单元存在的意义。修复只动了这三处 + B1/B2，均为最小改动，未改任何 UI 契约/文案/令牌值。
+> B4/B5/B6 仍是「只有真窗口才暴露」的缺陷类别；本轮给 B4/B5 补了可判定的定时器夹具，避免它们再悄悄回来。
 
 ---
 
 ## 7. 全量回归（Windows）
 
-`npm test`（`node --test --test-isolation=none "test/*.test.mjs"`）：
+`npm test`（`node --test --test-isolation=none "test/*.test.mjs"`），**无沙箱的宿主会话**：
 
-- **tests 1408 / pass 1407 / fail 0 / skipped 1 / cancelled 0**，`exit=0`，耗时 186.8s。
-- 唯一 skipped 是 `audit: file is 0600`（POSIX 文件模式，Windows 上 stat 报 666、chmod 只有只读位；用例自带跳过说明，非本轮改动）。
-- 本轮改动的三处源码（B1/B2/B4/B5/B6）都在这套全量里跑过；没有删除或跳过任何既有测试。
-- 备注：这套用例里有一条 `lock: …` 需要真命名管道，在**工作区沙箱**里会挂起/失败（日志会写"本进程连不上命名管道（沙箱禁止）"）；上表数字是在无沙箱的宿主会话里跑出来的（与 CI 口径一致）。
+- **tests 1452 / pass 1447 / fail 0 / skipped 5 / cancelled 0**，`exit=0`，耗时约 188s。
+- 基线（合并 main 后、本轮改动前）：**1440 / 1435 / 0 / 5**。本轮新增 **12 条**测试（下方 §9），无删除、无跳过、
+  无放宽既有断言。
+- 5 条 skipped 与首轮同源（POSIX 文件模式 / 平台条件），不是本轮改动。
+- 说明：这套用例里的 `lock:` 组需要真命名管道与真子进程，在**工作区沙箱**里会 `spawn EPERM`；上表数字来自
+  无沙箱会话（与 CI 口径一致）。
+
+构建与守卫：
+
+- `node scripts/build-client.mjs`：**零 diff**（构建产物与源码一致；运行后 `git status` 无变化）。
+- `git diff --diff-filter=D c9033ae..HEAD -- test/`：**空**（没有删除任何既有测试）。
+- `client-src` 每个模块仍可独立 import；`inspectClientBundle` 的借用者守卫通过。
 
 ---
 
 ## 8. 复跑与清理
 
-- 复跑：直接执行 §1 的命令；`--only S01,S02` 可只拍指定行。驱动每次会写几份临时页到 `shell/`（`drive-u36-*.html`、`drive-boot.js`、`drive-seed.html`），它们是 `window.html` 的逐字副本，已在 `.gitignore` 里按文件名忽略，跑完 `git status` 仍干净。
-- 本次清理：`.dbg3.txt`、`.e2e/`、`.electron-cache/`、`.npm-cache/`、`.slice.mjs`、`.u36-probe/`、`.u36-*` 运行产物、`shell/drive-u36-*.html`、`shell/drive-boot.*`、`shell/drive-seed.html`、上一轮的 `.u36-shots/`（已被 `deliverables/` 的新图取代）。
-- 截图清单与每张的步骤/调用记录：`.u36-final-shots.json` / `.u36-final-shots.log`（运行产物，不入库；本记录的 §2 已把结论落盘）。
+- 复跑：直接执行 §1 的命令；`--only S01,S02` 只拍指定行。驱动每次写临时页到 `shell/`（`drive-u36-*.html`、
+  `drive-boot.js`、`drive-seed.html`），已在 `.gitignore` 里按文件名忽略，跑完 `git status` 仍干净。
+- 本轮清理：`.u36-probe/`、`.u36-shots/`、`.u36-*.json/.log`、`shell/drive-u36-*.html`、`shell/drive-boot.*`、
+  `shell/drive-seed.html`；上一轮的 `S42-P10-查看器(未打开)-*.png` 已删除（新文件名为 `S42-P10-查看器-*.png`）。
+- 截图清单、每张的步骤/调用记录与计算值：`.u36-final-shots.json` / `.u36-final-shots.log`（运行产物，不入库；
+  结论已落盘到本记录）。
+
+---
+
+## 9. 本轮新增回归测试（12 条，`test/` 下）
+
+| 文件 | 用例 | 守的缺陷 |
+|---|---|---|
+| `test/u36-shell-fixes.test.mjs` | B4 new-session 默认定时器闭包（15s 真的挂上） | B4 |
+| 同上 | B4 rename 默认定时器闭包（3s 真的挂上） | B4 |
+| 同上 | B5 shell-wiring 默认退避闭包（断线排上 1s） | B5 |
+| 同上 | B8 四个文件无 10px/8px 卡片圆角、卡片取 `--sh-radius-5` | B8 |
+| 同上 | B8 渲染出的 P6 卡片圆角 = `var(--sh-radius-5)`、外框 `.5px` | B8 |
+| 同上 | B3 主进程：失败也开窗并把 `{code,message}` 发到 `host-failed`；`--shell=never` 不开窗 | B3 |
+| 同上 | B3 模型层：`startFailed` → 标题「主机启动失败」+ `code · message` + 不请求关窗 | B3 |
+| 同上 | B10 项目作用域下历史投影给出未分类桶，其它项目仍隔离 | B10 |
+| 同上 | B9 真挂载：点树行后 P2 切到该会话 | B9 |
+| 同上 | B11 真挂载：设备区挂载点、空态一行、占用行 [连接] 禁用 | B11 |
+| 同上 | B3 真挂载：`host-failed` 到渲染层后 P12 显示 `code · message` | B3 |
+| `test/shell-tokens.test.mjs` | 令牌桥非自引用（B1）静态断言 | B1 |
+
+另：`test/u36-shell-fixes.test.mjs` 的挂载层用**真 React UMD + 真 `shell/host.mjs` + 真 `client.js` + jsdom**，
+与 `shell-mount.test.mjs` 同一套真挂载，不是叉形替身。

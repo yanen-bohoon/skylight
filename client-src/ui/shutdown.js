@@ -76,6 +76,9 @@ export const SHUTDOWN_TEXT = Object.freeze({
   reason: (line) => `原因：${line}`,
   p12Title: '主机已停止',
   p12Body: '串口与 SSH 由主机提供；主机停止后这些会话已全部断开。',
+  // UI §4.13 启动失败态：标题与副文逐字来自规格那一段，不与崩溃态混用。
+  p12StartTitle: '主机启动失败',
+  p12StartBody: '串口与 SSH 由主机提供；主机未启动时无法打开会话。',
   p12Timeout: '退出超时：主机未在 60 秒内停止',
   p12Retry: '重试',
   p12Exit: '退出',
@@ -182,6 +185,9 @@ export function createShutdownController({ rpc, setTimeout: setTimer = setTimeou
     errorLine: '',
     failedName: '',
     stoppedReason: '',
+    // U36 B3：这次 P12 是「主机启动失败」（主进程经 `host-failed` 交过来的码与消息），
+    // 不是退出/崩溃。区别只影响标题、副文与「关不关窗」——码与消息照原样显示。
+    startFailed: false,
     // 主机已收下这一次退出：弹层此后只前进不后退（UI §4.7「遮罩不可点」）。
     accepted: false,
   });
@@ -247,19 +253,49 @@ export function createShutdownController({ rpc, setTimeout: setTimer = setTimeou
      * ⏻ 与 × 的入口：两处都调它，所以两处必然是同一个确认（F9 步 1）。
      * `error/stopped` 直接进 P12——那时候没有"退出"可确认（F9 步 1 的异常分支）。
      */
-    open({ entry = SHUTDOWN_ENTRY.power, sessions = null, hostState = null } = {}) {
+    open({ entry = SHUTDOWN_ENTRY.power, sessions = null, hostState = null, error = null } = {}) {
       // 退出中**不可关闭**：弹层只前进不后退（UI §4.7「遮罩不可点」）。
       if (snapshot.phase === SHUTDOWN_PHASE.stopping || snapshot.accepted === true) return snapshot;
       if (sessions !== null) controller.setSessions(sessions);
       if (hostState !== null && textValue(hostState) !== '') publish({ hostState: textValue(hostState) });
       const state = snapshot.hostState;
       if (state === 'error' || state === 'stopped') {
-        settle({ phase: SHUTDOWN_PHASE.stopped, entry, stoppedReason: state === 'error' ? 'fatal' : 'shutdown' });
+        const failure = error !== null && typeof error === 'object' && textValue(error.code) !== ''
+          ? { error, errorLine: messageOf(error) }
+          : {};
+        settle({ phase: SHUTDOWN_PHASE.stopped, entry, stoppedReason: state === 'error' ? 'fatal' : 'shutdown', startFailed: false, ...failure });
         return snapshot;
       }
       // ⏻ 在 `starting` 时禁用（F9 步 1）；× 仍可开弹层（剪断范围此时通常是空的）。
       if (entry === SHUTDOWN_ENTRY.power && state === 'starting') return snapshot;
-      settle({ phase: SHUTDOWN_PHASE.confirm, entry, done: 0, total: 0, failed: 0, accepted: false, stoppedReason: '', ...resetFailure });
+      settle({ phase: SHUTDOWN_PHASE.confirm, entry, done: 0, total: 0, failed: 0, accepted: false, stoppedReason: '', startFailed: false, ...resetFailure });
+      return snapshot;
+    },
+
+    /**
+     * U36 B3：主进程报「主机没起来」（`host/start-failed` 等失败信封）。
+     *
+     * 这是 P12 的启动失败态，**不是**退出：标题写「主机启动失败」、副文写主机没起来的
+     * 后果，`code · message` 原样显示。窗口**不关**（`closeRequest` 对它返回 null）——
+     * 退出失败时人还要看原因、按 [重试] 或 [退出]。
+     */
+    startFailed(error) {
+      const failure = error !== null && typeof error === 'object'
+        ? Object.freeze({
+          code: textValue(error.code),
+          message: typeof error.message === 'string' ? error.message : '',
+        })
+        : null;
+      settle({
+        hostState: 'error',
+        phase: SHUTDOWN_PHASE.stopped,
+        entry: SHUTDOWN_ENTRY.power,
+        stoppedReason: 'fatal',
+        accepted: false,
+        startFailed: true,
+        error: failure,
+        errorLine: messageOf(failure),
+      });
       return snapshot;
     },
 
@@ -360,8 +396,15 @@ export function createShutdownController({ rpc, setTimeout: setTimer = setTimeou
       return snapshot;
     },
 
-    /** 装配处读它决定窗口要不要关：只有 `host.stopped` 之后才有值（F9 步 5）。 */
-    closeRequest: () => (snapshot.phase === SHUTDOWN_PHASE.stopped ? { reason: snapshot.stoppedReason === '' ? 'shutdown' : snapshot.stoppedReason } : null),
+    /**
+     * 装配处读它决定窗口要不要关：只有 `host.stopped` 之后才有值（F9 步 5）。
+     *
+     * U36 B3：启动失败时主机从来就没起来，窗口必须留着画 P12（否则码与消息没处显示），
+     * 所以这一态不请求关窗。
+     */
+    closeRequest: () => (snapshot.phase === SHUTDOWN_PHASE.stopped && snapshot.startFailed !== true
+      ? { reason: snapshot.stoppedReason === '' ? 'shutdown' : snapshot.stoppedReason }
+      : null),
 
     dispose() {
       clearPending();
@@ -394,7 +437,8 @@ const STYLE = Object.freeze({
     background: 'var(--sh-bg-1)',
     color: 'var(--sh-text-1)',
     border: '.5px solid var(--sh-border-2)',
-    borderRadius: '10px',
+    // UI §10 硬检查②：弹层卡片一律 --sh-radius-5（16）。写令牌名，不写 10px。
+    borderRadius: 'var(--sh-radius-5)',
     font: 'var(--sh-font-13)',
   },
   cardP12: { width: '420px' },
@@ -443,6 +487,8 @@ const STYLE = Object.freeze({
 
 function renderP12(h, snapshot, actions, phase) {
   const timedOut = phase === SHUTDOWN_PHASE.timeout;
+  // U36 B3：启动失败与「主机已停止」共用一张卡，只有标题/副文不同（UI §4.13）。
+  const startFailed = snapshot.startFailed === true && !timedOut;
   // 超时与"主机自己报的 shutdown-timeout"是同一件事（§4.3 S4：到点主机也这么收尾）。
   const reason = timedOut || snapshot.stoppedReason === 'shutdown-timeout' ? SHUTDOWN_TEXT.p12Timeout : '';
   // UI §4.13：`{code} · {message}` 用等宽位原样放错误码与消息。退出超时由壳自己判断（主机还没
@@ -453,15 +499,19 @@ function renderP12(h, snapshot, actions, phase) {
     : messageOf(snapshot.error);
   return h('div', {
     className: 'sh-quit-overlay sh-p12-overlay',
+    // U36 B7：P12 以前**没有** overlay 样式（P6 有），于是它成了 `.dsl-panel` 里的一个普通
+    // flex 子项——卡片被挤到内容区右上角。整页浮层必须自己带 fixed 定位，才以视口居中。
+    style: STYLE.overlay,
     'data-sh-p12': timedOut ? 'timeout' : 'stopped',
     'data-sh-p12-reason': timedOut ? 'timeout' : (snapshot.stoppedReason ?? ''),
+    'data-sh-p12-start-failed': startFailed ? 'true' : undefined,
     'data-sh-p12-code-value': codeLine,
   },
-  h('div', { key: 'card', className: 'sh-dialog', role: 'alertdialog', 'aria-label': SHUTDOWN_TEXT.p12Title, style: { ...STYLE.card, ...STYLE.cardP12 } },
+  h('div', { key: 'card', className: 'sh-dialog', role: 'alertdialog', 'aria-label': startFailed ? SHUTDOWN_TEXT.p12StartTitle : SHUTDOWN_TEXT.p12Title, style: { ...STYLE.card, ...STYLE.cardP12 } },
     h('div', { key: 'icon', style: { textAlign: 'center', padding: '14px 0 0', font: '28px/1' } }, '⚠'),
-    h('div', { key: 'title', style: { ...STYLE.head, textAlign: 'center' }, 'data-sh-p12-title': 'true' }, SHUTDOWN_TEXT.p12Title),
+    h('div', { key: 'title', style: { ...STYLE.head, textAlign: 'center' }, 'data-sh-p12-title': 'true' }, startFailed ? SHUTDOWN_TEXT.p12StartTitle : SHUTDOWN_TEXT.p12Title),
     h('div', { key: 'body', style: STYLE.body },
-      h('div', { key: 'b' }, SHUTDOWN_TEXT.p12Body),
+      h('div', { key: 'b' }, startFailed ? SHUTDOWN_TEXT.p12StartBody : SHUTDOWN_TEXT.p12Body),
       reason === '' ? null : h('div', {
         key: 'r',
         'data-sh-p12-reason-text': 'true',
@@ -637,12 +687,30 @@ export function createShutdownSurface({
 
     /** 顶栏 ⏻：`starting` 禁用（F9 步 1），`error/stopped` 直接进 P12。 */
     enter(entry = SHUTDOWN_ENTRY.power) {
+      // 启动失败已经停在 P12：再点 ⏻ 不许把「主机启动失败」换成退出确认（码与消息会丢）。
+      if (model.getSnapshot().startFailed === true) return model.getSnapshot();
       if (entry === SHUTDOWN_ENTRY.power && model.getSnapshot().hostState === 'starting') return model.getSnapshot();
       return model.open({ entry });
     },
 
     /** 窗口 × 的入口（主进程序经 `io-workbench:window` 交过来）。 */
     windowClose,
+
+    /**
+     * U36 B3：订阅主进程序发来的**启动失败**（`host/start-failed` → P12）。
+     *
+     * preload 会把已经到的那一帧补发一次，所以订阅晚一拍也拿得到；没有这条通道时
+     * 返回空清理函数，行为与之前一致。
+     */
+    subscribeHostFailure() {
+      if (windowBridge === null || typeof windowBridge !== 'object' || typeof windowBridge.onHostFailed !== 'function') {
+        return () => {};
+      }
+      const off = windowBridge.onHostFailed((failure) => {
+        model.startFailed(failure ?? null);
+      });
+      return typeof off === 'function' ? off : () => {};
+    },
 
     /** 订阅主进程序发来的窗口事件（只有一条：窗口 × 决定进 P6）。 */
     subscribeWindow() {

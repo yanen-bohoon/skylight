@@ -8,6 +8,7 @@ import { NO_MODEL, NO_WORKBENCH_MODEL } from '../lib/no-model.js';
 import { PANEL_CSS } from '../lib/panel-css.js';
 import { SHELL_TOKEN_CSS } from '../lib/shell-tokens.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
+import { EVENT_NAMES } from '../../host/protocol.js';
 import { hasUncategorizedEntries } from '../model/history-browser-model.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
 import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
@@ -27,6 +28,9 @@ import { activeSearchInput } from './ui-state.js';
  * workbench is a long-lived panel, so it has to read that instead of keeping
  * the session id it was injected with.
  */
+/** E12：主机广播的「当前会话」事件（U36 B9 让壳的会话页也消费它）。名字只从冻结表取。 */
+const SHELL_EVENT_ACTIVE = EVENT_NAMES.find((name) => name === 'session.active');
+
 function selectActiveSessionId(state) {
   const byId = state !== null && typeof state === 'object'
     && state.byId !== null && typeof state.byId === 'object'
@@ -43,52 +47,81 @@ function selectActiveSessionId(state) {
   return null;
 }
 
+/** P13 的一条设备行（复用路径 / 占用中禁用 / 删除）；壳侧栏与会话页 rail 共用这一份。 */
+export function renderDeviceRow(t, logModel, entry) {
+  const endpoint = entry.transport === 'ssh'
+    ? `${entry.user}@${entry.host}:${entry.port}`
+    : (entry.currentPath || entry.stableId);
+  const deviceTitle = entry.transport === 'ssh'
+    ? (entry.deviceLabel || endpoint)
+    : deviceTitleForSerial(entry);
+  const busy = entry.transport !== 'ssh' && entry.inUse === true;
+  return h('div', {
+    key: entry.key,
+    className: 'dsl-reusable-item',
+    'data-dsl-reusable-key': entry.key,
+    'data-dsl-device-key': entry.key,
+    'data-dsl-reusable-connected': busy ? 'true' : undefined,
+  },
+    h('span', { className: busy ? 'dsl-dot' : 'dsl-dot dsl-dot-gray' }),
+    h('div', { className: 'dsl-reusable-main' },
+      h('b', null, deviceTitle),
+      h('span', null, entry.transport === 'ssh'
+        ? (deviceTitle === endpoint ? 'SSH' : endpoint)
+        : endpoint),
+    ),
+    h('div', { className: 'dsl-reusable-actions' },
+      h('button', {
+        type: 'button',
+        className: 'dsl-btn dsl-small',
+        'data-dsl-action': 'reusable-connect',
+        disabled: busy,
+        'aria-disabled': busy ? 'true' : undefined,
+        onClick: () => {
+          void logModel.startHistorySession(entry.key);
+        },
+      }, busy ? t('stateConnected') : t('connectDevice')),
+      h('button', {
+        type: 'button',
+        className: 'dsl-btn dsl-small',
+        'data-dsl-action': 'reusable-delete',
+        onClick: () => { void logModel.deleteDeviceRecord(entry.key); },
+      }, t('deleteShort')),
+    ),
+  );
+}
+
+/**
+ * 设备列表（UI §4.14）：会话页 rail 的 devices pane 与壳侧栏的 P13 槽画同一份。
+ *
+ * `options.fill` 只换一条 flex：壳侧栏的设备槽自己有固定高度，pane 必须填满它，
+ * 不能沿用 rail 里的 50% 分配。
+ */
+export function renderDevicesPane(t, reusableDevices, logModel, options = {}) {
+  const list = Array.isArray(reusableDevices) ? reusableDevices : [];
+  const fill = options !== null && typeof options === 'object' && options.fill === true;
+  return h('div', {
+    className: fill ? 'dsl-rail-pane sh-device-pane' : 'dsl-rail-pane',
+    'data-dsl-pane': 'devices',
+    ...(fill ? { style: { flex: '1 1 auto' } } : {}),
+  },
+    h('div', { className: 'dsl-rail-pane-head' },
+      h('span', { className: 'dsl-rail-subtitle' }, t('reusableDevices')),
+    ),
+    h('div', { className: 'dsl-rail-scroll', 'data-dsl-scroll': 'devices' },
+      list.length === 0
+        ? h('div', { className: 'dsl-history-empty' }, t('noDevices'))
+        : h('div', { className: 'dsl-reusable-list' },
+          list.map((entry) => renderDeviceRow(t, logModel, entry)),
+        ),
+    ),
+  );
+}
+
 function renderRail(t, snapshot, portSnapshot, logModel) {
   const cards = snapshot.sessionCards;
   const canDragCards = cards.every(card => card.expanded !== true);
   const reusableDevices = Array.isArray(snapshot.reusableDevices) ? snapshot.reusableDevices : [];
-  const renderDeviceRow = (entry) => {
-    const endpoint = entry.transport === 'ssh'
-      ? `${entry.user}@${entry.host}:${entry.port}`
-      : (entry.currentPath || entry.stableId);
-    const deviceTitle = entry.transport === 'ssh'
-      ? (entry.deviceLabel || endpoint)
-      : deviceTitleForSerial(entry);
-    const busy = entry.transport !== 'ssh' && entry.inUse === true;
-    return h('div', {
-      key: entry.key,
-      className: 'dsl-reusable-item',
-      'data-dsl-reusable-key': entry.key,
-      'data-dsl-device-key': entry.key,
-      'data-dsl-reusable-connected': busy ? 'true' : undefined,
-    },
-      h('span', { className: busy ? 'dsl-dot' : 'dsl-dot dsl-dot-gray' }),
-      h('div', { className: 'dsl-reusable-main' },
-        h('b', null, deviceTitle),
-        h('span', null, entry.transport === 'ssh'
-          ? (deviceTitle === endpoint ? 'SSH' : endpoint)
-          : endpoint),
-      ),
-      h('div', { className: 'dsl-reusable-actions' },
-        h('button', {
-          type: 'button',
-          className: 'dsl-btn dsl-small',
-          'data-dsl-action': 'reusable-connect',
-          disabled: busy,
-          'aria-disabled': busy ? 'true' : undefined,
-          onClick: () => {
-            void logModel.startHistorySession(entry.key);
-          },
-        }, busy ? t('stateConnected') : t('connectDevice')),
-        h('button', {
-          type: 'button',
-          className: 'dsl-btn dsl-small',
-          'data-dsl-action': 'reusable-delete',
-          onClick: () => { void logModel.deleteDeviceRecord(entry.key); },
-        }, t('deleteShort')),
-      ),
-    );
-  };
   const startSplitDrag = (event) => {
     if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') {
       event.preventDefault();
@@ -138,18 +171,7 @@ function renderRail(t, snapshot, portSnapshot, logModel) {
       }, PlusGlyph({ size: 12 }), h('span', null, t('newSessionShort'))),
     ),
     h('div', { className: 'dsl-rail-body' },
-      h('div', { className: 'dsl-rail-pane', 'data-dsl-pane': 'devices' },
-        h('div', { className: 'dsl-rail-pane-head' },
-          h('span', { className: 'dsl-rail-subtitle' }, t('reusableDevices')),
-        ),
-        h('div', { className: 'dsl-rail-scroll', 'data-dsl-scroll': 'devices' },
-          reusableDevices.length === 0
-            ? h('div', { className: 'dsl-history-empty' }, t('noDevices'))
-            : h('div', { className: 'dsl-reusable-list' },
-              reusableDevices.map(renderDeviceRow),
-            ),
-        ),
-      ),
+      renderDevicesPane(t, reusableDevices, logModel),
       h('div', {
         className: 'dsl-rail-splitter',
         'data-dsl-splitter': 'true',
@@ -535,6 +557,19 @@ function ShellSidebarTreeSlot(props) {
     if (wiring !== null) wiring.connect();
     return undefined;
   }, [wiring]);
+  /**
+   * U36 B9：E12 `session.active` 的真实消费。主机广播「当前会话」（别的窗口/agent 选中）
+   * 时，壳的会话页也得切过去——树只改自己的 `active` 标记，不驱动 P2 的 pane。
+   */
+  useEffectSafe(() => {
+    if (wiring === null || typeof wiring.onFrame !== 'function') return undefined;
+    return wiring.onFrame((frame) => {
+      if (frame === null || typeof frame !== 'object' || frame.type !== SHELL_EVENT_ACTIVE) return;
+      const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+      const session = data.session !== null && typeof data.session === 'object' ? data.session : {};
+      if (session.active === true && typeof session.id === 'string' && session.id !== '') logModel.activateSession(session.id);
+    });
+  }, [wiring, logModel]);
   const view = shellViewOf(wiringSnapshot);
   return shellSessionTree(treeSeam, {
     shellWiring: wiring,
@@ -543,6 +578,9 @@ function ShellSidebarTreeSlot(props) {
     skeleton: view.skeleton,
     readOnly: view.readOnly,
     hostRunning: view.hostRunning,
+    // U36 B9：壳里点树行 = 把该会话落成日志模型的当前会话（P2 立即切 pane / 渲染 xterm），
+    // 写主机仍走树里那一条 `sessions.activate`，不新增第二条写入路径。
+    onActivate: (sessionId) => { logModel.activateSession(sessionId); },
     // N3（U26 L2）：乐观 opening 行有渲染消费者（树内先画后确认）。
     optimistic: newSessionSnapshot !== null && Array.isArray(newSessionSnapshot.optimistic)
       ? newSessionSnapshot.optimistic
@@ -562,6 +600,67 @@ function ShellSidebarTreeSlot(props) {
       void logModel.refreshLogArchive();
     },
   });
+}
+
+/**
+ * U36 B11：壳侧栏的 P13 设备区槽（`shell.sidebar.devices` → `#sh-device-slot`）。
+ *
+ * 列表、空态、占用判定与行内 [连接] 全部复用会话页 rail 的 devices pane（同一份
+ * `reusableDevices` 投影、同一条 `startHistorySession` 路径）；壳这一侧只补 §4.14 的
+ * 高度：基准 180px，分割条把整个槽拖到 120–320。
+ */
+export function ShellDevicesSlot(props) {
+  const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : FALLBACK_TRANSLATE;
+  const logModel = props !== null && typeof props === 'object'
+    && props.logModel !== null && typeof props.logModel === 'object'
+    && typeof props.logModel.subscribe === 'function'
+    ? props.logModel
+    : NO_WORKBENCH_MODEL;
+  const portModel = props !== null && typeof props === 'object'
+    && props.model !== null && typeof props.model === 'object'
+    && typeof props.model.subscribe === 'function'
+    ? props.model
+    : NO_MODEL;
+  const useSync = shellUseSync();
+  const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+  if (useSync !== null) useSync(portModel.subscribe, portModel.getSnapshot);
+  const devices = Array.isArray(logSnapshot.reusableDevices) ? logSnapshot.reusableDevices : [];
+  /**
+   * 拖动分割条：槽（`.sh-devices`，挂载点本身）的高度就是 §4.14 的那个尺寸。
+   * 拖动方向按「往上长」算（设备区在侧栏底部），夹在 120–320。
+   */
+  const startDrag = (event) => {
+    if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') event.preventDefault();
+    const grip = event !== null && typeof event === 'object' ? event.currentTarget : null;
+    const slot = grip !== null && grip !== undefined ? grip.parentElement?.parentElement ?? null : null;
+    if (slot === null || typeof slot.getBoundingClientRect !== 'function' || typeof document === 'undefined') return;
+    const bottom = slot.getBoundingClientRect().bottom;
+    const move = (moveEvent) => {
+      const next = Math.min(320, Math.max(120, bottom - moveEvent.clientY));
+      slot.style.height = `${next}px`;
+    };
+    const up = () => {
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+    };
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  };
+  return h('div', {
+    className: 'sh-device-pane',
+    'data-sh-devices-mounted': 'true',
+    style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: '0' },
+  },
+    h('div', {
+      key: 'grip',
+      className: 'sh-device-grip',
+      title: t('resizeRail'),
+      'data-sh-device-grip': 'true',
+      // 颜色由 window.html 的 .sh-device-splitter 给；这里只管尺寸与光标（同一份外观）。
+      style: { flex: 'none', height: 'var(--sh-space-3)', cursor: 'row-resize' },
+      onMouseDown: startDrag,
+    }),
+    renderDevicesPane(t, devices, logModel, { fill: true }));
 }
 
 /**
@@ -711,6 +810,11 @@ function SerialLogPanel(props) {
     // 窗口 × 的入口由主进程交过来（同一个 P6 状态机）。
     if (quittingSurface === null) return undefined;
     return quittingSurface.subscribeWindow();
+  }, [quittingSurface]);
+  useEffectSafe(() => {
+    // U36 B3：主进程报「主机没起来」时进 P12（启动失败），码与消息由那条通道带来。
+    if (quittingSurface === null) return undefined;
+    return quittingSurface.subscribeHostFailure();
   }, [quittingSurface]);
   useEffectSafe(() => {
     // Let the conversation switch paint before the workbench re-scopes itself.
@@ -878,6 +982,10 @@ function SerialLogPanel(props) {
     shellSeam === null ? null : h('style', null, SHELL_TOKEN_CSS),
     // U29：只读态与顶栏 ⏻ 的两条样式（跟在令牌桥之后：它读的是 `--dsw-*`，得先有值）。
     h('style', null, QUIT_CSS),
+    // U36 B7：容器查询（`container-type: inline-size`）会给 fixed 定位建立包含块——挂在
+    // `.dsl-panel` 上时 P6/P12 的卡片以内容区（而不是视口）为包含块，落到内容区底部。
+    // 把容器下移到这一层，浮层本体留在它外面：其余弹层的行为不变，关主机那张卡回到视口居中。
+    h('div', { className: 'dsl-panel-inner' },
     h('div', { className: appClasses.join(' ') },
       renderAppbar(t, logSnapshot, logModel),
       // U29：P0 顶栏 ⏻（UI §4.1 / F9 步 1）。`starting` 禁用；`error/stopped` 进 P12，不开 P6。
@@ -923,6 +1031,8 @@ function SerialLogPanel(props) {
             // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
             onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
             onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
+            // U36 B9：与壳侧栏树同一份激活（这里只是同一条装配的另一种挂载方式）。
+            onActivate: (sessionId) => { logModel.activateSession(sessionId); },
             // U30：未分类 ⋯ 的两条接线——「打开归档」= 历史面板只看未分类组（P9 过滤）；
             // 「清空日志与归档」可不可点还差一个树外事实：历史里有没有未分类记录
             // （判据在模型层 `hasUncategorizedEntries`，与 P9 分组同一份口径，U30 N5）。
@@ -983,9 +1093,11 @@ function SerialLogPanel(props) {
       renderArchiveSheet(t, logSnapshot, logModel),
       renderHistoryBrowser(t, logSnapshot, logModel),
       renderLogViewer(t, logSnapshot, logModel),
-      // U29：P6 / P12 是整页浮层，和上面几个弹层同一处挂载（退出中它自己挡掉关闭）。
-      quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),
+      ),
     ),
+    // U29：P6 / P12 是整页浮层，挂在 `.dsl-panel-inner` **之外**（U36 B7：视口才是它的
+    // 包含块，卡片才会居中）；谁打开都画在同一处，退出中它自己挡掉关闭。
+    quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),
   );
 }
 

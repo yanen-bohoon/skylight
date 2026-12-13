@@ -66,6 +66,15 @@ export const WINDOW_COMMAND_CHANNEL = 'io-workbench:window-command';
 export const WINDOW_COMMANDS = Object.freeze({ MINIMIZE: 'minimize', CLOSE: 'close' });
 
 /**
+ * U36 B3：启动失败只有一条通道能把它送到 P12（`io-workbench:host-failed`，主进程 → 渲染层）。
+ *
+ * 为什么必须有它：`host/start-failed` 只在主进程里产生（`ensureHost` 的失败信封），而 P12 的
+ * `{code} · {message}` 位读的是渲染层拿到的错误。没有这条通道时，主机没起来的窗口只有一片
+ * 「正在启动主机…」——码与消息永远为空。载荷逐字就是失败信封的 `{code, message}`，不加工。
+ */
+export const HOST_FAILED_CHANNEL = 'io-workbench:host-failed';
+
+/**
  * `/rpc` 转发只认冻结信封的键（§4.1 `{action, params, client}`）。渲染层经 preload 会把
  * 通道原语一起带过来（`signal` / `window`），那些**不进**主机——否则一条本地通道的键就成了
  * payload 的一部分。
@@ -578,8 +587,48 @@ export async function createElectronShell({
     carrier.socket.addEventListener('close', (frame) => event.sender.send(channel, { close: true, code: frame.code }));
   });
 
-  await shell.launch();
+  await shell.launch().then(async (launched) => {
+    // U36 B3：主机没起来时窗口也要开——P12（启动失败）是唯一说得清原因的界面，
+    // 它需要 `{code, message}`；没有窗口这条事实就永远到不了人眼前。
+    if (launched !== null && typeof launched === 'object' && launched.ok === false) {
+      await deliverHostFailure(shell, launched.error ?? null);
+    }
+  });
   return Object.freeze({ ...shell, electron: api });
+}
+
+/**
+ * U36 B3：把启动失败信封送到渲染层（P12 的 `code · message` 唯一来源）。
+ *
+ * 仍守着 §4.3 的壳开关：`--shell=never` 是主机拉起的壳，绝不再开第二个窗口；只有
+ * `--shell=auto`（人双击那个）才为失败开窗。窗口加载完成后才发（`did-finish-load`），
+ * 早发会落在一个还没有 preload 的文档上。
+ */
+export async function deliverHostFailure(shell, error) {
+  if (shell.shellMode !== 'auto') return null;
+  const opened = await shell.windowShow();
+  if (opened !== null && typeof opened === 'object' && opened.ok === false) return null;
+  const live = shell.window();
+  const target = live !== null && typeof live === 'object' && live.window !== undefined ? live.window : live;
+  const webContents = target !== null && typeof target === 'object' ? target.webContents : null;
+  if (webContents === null || webContents === undefined || typeof webContents.send !== 'function') return null;
+  const payload = Object.freeze({
+    code: typeof error?.code === 'string' && error.code !== '' ? error.code : 'host/start-failed',
+    message: typeof error?.message === 'string' ? error.message : String(error?.message ?? ''),
+  });
+  const send = () => {
+    try {
+      webContents.send(HOST_FAILED_CHANNEL, payload);
+    } catch {
+      // 窗口在加载完成前被关掉：没有 P12 可画，也不该让主进程崩。
+    }
+  };
+  if (typeof webContents.isLoading === 'function' && webContents.isLoading() === true) {
+    webContents.once('did-finish-load', send);
+  } else {
+    send();
+  }
+  return payload;
 }
 
 // 直接 `electron shell/main.mjs` 时才是入口：被测试 import 时不装配任何东西。

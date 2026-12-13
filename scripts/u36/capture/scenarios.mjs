@@ -34,7 +34,7 @@ const session = (overrides) => ({
 const NORMAL = [
   session({ id: 's1', name: '烧录-温控板', agent: 'Claude Code', openedAt: 5_000, active: true }),
   session({ id: 's2', name: '抓日志', agent: 'Claude Code', path: 'COM4', openedAt: 4_000 }),
-  session({ id: 's3', name: 'dev1', sessionType: 'ssh', terminal: true, cols: 100, rows: 30, user: 'dev', host: 'dev1.local', port: 22, path: '', baudRate: 0, agent: 'Orca 机器人', openedAt: 3_000 }),
+  session({ id: 's3', name: 'dev1', sessionType: 'ssh', transport: 'ssh', terminal: true, cols: 100, rows: 30, user: 'dev', host: 'dev1.local', port: 22, path: '', baudRate: 0, agent: 'Orca 机器人', openedAt: 3_000 }),
   session({ id: 's4', name: '采集', project: 'm2m-web-agent', projectKey: 'm2m-web-agent', agent: 'Codex', path: 'COM7', openedAt: 2_000, unread: true }),
   session({ id: 's5', name: '人工临时', project: '', projectKey: '', agent: '', openedBy: 'human', path: 'COM5', openedAt: 1_500 }),
 ];
@@ -346,8 +346,10 @@ export const SCENARIOS = [
     }),
     seeds: [['io-workbench.shell.session-tree.expanded', { 'a:dsh-io-workbench/Orca 机器人': { expanded: true }, 'p:dsh-io-workbench': { expanded: true } }]],
     streams: (id) => (id === 's3' ? [sshReady(NORMAL[2]), sshScreen()] : []),
-    steps: [until('[data-sh-tree-row="s:s3"]', 20_000), wait(1_000)],
-    expect: ['红色「已拦截」条在 xterm 之上不遮画面', '输入仲裁状态可见', '输入事件时间线不超 1 行高'],
+    // U36 B9：壳模式下点树行要驱动 P2——点 SSH 会话即切 pane。
+    steps: [until('[data-sh-tree-row="s:s3"]', 20_000), click('[data-sh-tree-row="s:s3"]'),
+      until('[data-dsl-pane="s3"]', 20_000), wait(1_500)],
+    expect: ['点树行后 P2 切到该 SSH 会话（B9）', 'SSH 页签在顶部被选中', 'xterm 资产在 file:// 壳里没有 vendor 路由 → 原生按键兜底（记录 §5）'],
   },
   {
     id: 'S20', page: 'P2', state: '断流三提示', viewport: '1440x900', needs: 'scripted',
@@ -403,6 +405,7 @@ export const SCENARIOS = [
     sessions: NORMAL, script: baseScript(),
     steps: [click('[data-sh-tree-action="new-session"]'), until('[data-sh-new-sheet]')],
     expect: ['分支行 sticky', '两张选择卡等宽等高', '表单 label 左对齐列宽一致'],
+    measure: ['.sh-dialog'],
   },
   {
     id: 'S26', page: 'P3', state: 'SSH 表单', viewport: '1440x900', needs: 'scripted',
@@ -469,6 +472,7 @@ export const SCENARIOS = [
       type('[data-sh-rename-input="s1"]', '烧录-温控板-2'), press('[data-sh-rename-input="s1"]', 'Enter'),
       until('[data-sh-rename-toast]')],
     expect: ['回滚后左竖条 2px danger', 'Toast 不遮该行'],
+    measure: ['[data-sh-rename-toast]'],
   },
   {
     id: 'S33', page: 'P5', state: '关闭中', viewport: '1440x900', needs: 'scripted',
@@ -481,6 +485,7 @@ export const SCENARIOS = [
     sessions: NORMAL, script: baseScript(),
     steps: [click('#sh-power'), until('[data-sh-quit-sheet="confirm"]')],
     expect: ['清单分组（项目／agent）+ 每行徽标', '[退出主机] danger，[取消] secondary'],
+    measure: ['.sh-dialog'],
   },
   {
     id: 'S35', page: 'P6', state: 'agent 在用 + 烧录中', viewport: '1440x900', needs: 'scripted',
@@ -506,6 +511,7 @@ export const SCENARIOS = [
     steps: [click('[data-sh-tree-menu="p:uncategorized"]'), until('[data-sh-uncat-menu]'),
       click('[data-sh-uncat-menu-item="prune"]'), until('[data-sh-uncat-body="ready"]')],
     expect: ['统计句含会话数与大小', '[清空] danger', '正文写清「不关闭会话」'],
+    measure: ['[data-sh-uncat-prune]'],
   },
   {
     id: 'S39a', page: 'P7', state: '空', viewport: '1440x900', needs: 'scripted',
@@ -545,11 +551,12 @@ export const SCENARIOS = [
     sessions: NORMAL, script: baseScript(), seeds: [['dsh.serial-log.session-history.v1', HISTORY]],
     steps: [click('[data-sh-tree-menu="p:uncategorized"]'), until('[data-sh-uncat-menu]'),
       click('[data-sh-uncat-menu-item="archive"]'), until('[data-dsl-history-filter]'),
-      wait(800)],
+      // U36 B10：「未分类」桶与树同口径，分组里必须真的有 h3 这一条。
+      until('[data-dsl-history-entry="h3"]', 20_000), wait(600)],
     expect: ['分组头 11px', '未分类分组与树节点同名'],
   },
   {
-    id: 'S42', page: 'P10', state: '查看器（未打开）', viewport: '1440x900', needs: 'scripted',
+    id: 'S42', page: 'P10', state: '查看器', viewport: '1440x900', needs: 'scripted',
     sessions: NORMAL,
     script: baseScript({
       // 落盘索引读的是 SerialLogModel 的接缝动作名（`serialLog/logs/sessions`）。
@@ -563,10 +570,18 @@ export const SCENARIOS = [
       'serialLog/logs/read': viewerReply,
     }),
     seeds: [['dsh.serial-log.session-history.v1', HISTORY]],
+    // U36 B10：P10 的入口是历史行上的「查看」按钮（行状态 `archived` 才出现）。带过滤进场
+    // 先看未分类组，再点 [显示全部] 回到分组列表，点 h1 落盘行的「查看」打开查看器。
     steps: [click('[data-sh-tree-menu="p:uncategorized"]'), until('[data-sh-uncat-menu]'),
       click('[data-sh-uncat-menu-item="archive"]'), until('[data-dsl-history-filter]'),
-      wait(1_000)],
+      click('[data-dsl-history-filter-clear]'), until('[data-dsl-history-group="com"]', 20_000),
+      until('[data-dsl-action="log-view-open"]', 20_000),
+      click('[data-dsl-action="log-view-open"]'), until('[data-dsl-log-viewer]', 20_000),
+      // 「过滤只作用于已加载的 N 行」是过滤生效才出现的常驻说明：选一个来源让它现身。
+      { kind: 'change', selector: '#dsl-log-viewer-source', value: 'rx' },
+      until('[data-dsl-log-viewer-filter-scope]', 20_000), wait(600)],
     expect: ['两道闸门提示文案完整', '「过滤只作用于已加载的 N 行」常驻', '长行省略但可复制全文'],
+    measure: ['[data-dsl-log-viewer]'],
   },
   {
     id: 'S43', page: 'P11', state: '设置（未设置保留天数）', viewport: '1440x900', needs: 'scripted',
@@ -584,10 +599,13 @@ export const SCENARIOS = [
   {
     id: 'S45', page: 'P12', state: '启动失败', viewport: '1440x900', needs: 'scripted',
     sessions: NORMAL,
-    // 主机起不来：`host.status` 直接报 error（真实壳的 host/start-failed 没送到渲染层，见记录 B3）。
-    script: baseScript({ 'host.status': () => ok({ host: { state: 'error', pid: 0 }, sessions: NORMAL }) }),
-    steps: [click('#sh-power'), until('[data-sh-p12]', 20_000)],
+    // U36 B3：走主进程的真实通道（`io-workbench:host-failed`）——主机没起来时把失败信封
+    // 送到渲染层，P12 的 `code · message` 才有值。不再靠 `host.status` 假造 error 态。
+    script: baseScript(),
+    hostFailure: { code: 'host/start-failed', message: 'boot: cannot bind COM3（端口被别的程序占用）' },
+    steps: [until('[data-sh-p12]', 20_000)],
     expect: ['卡片 420 居中', '`code · message` 等宽', '[重试] primary / [退出] secondary'],
+    measure: ['.sh-dialog', '[data-sh-p12]'],
   },
   {
     id: 'S46', page: 'P12', state: '已停止（崩溃后）', viewport: '1024x640', needs: 'scripted',
@@ -596,18 +614,28 @@ export const SCENARIOS = [
     crashAfterEvents: true,
     steps: [until('[data-sh-p12]', 20_000), wait(6_000)],
     expect: ['标题与副文均可见', '断开会话数写进副文'],
+    measure: ['.sh-dialog'],
   },
   {
     id: 'S47a', page: 'P13', state: '设备区（空）', viewport: '1440x900', needs: 'scripted',
-    sessions: NORMAL, script: baseScript(),
-    steps: [evaluate('(document.querySelector(\'.sh-sidebar\').scrollTop = 99999, { ok: true })')],
+    // 设备表会记住每条见过的会话（模型层的既有行为）：要看「空」态就不能有会话/历史。
+    sessions: [], script: baseScript({
+      'sessions.list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+      'serialLog/session/list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+    }),
+    steps: [until('[data-sh-devices-mounted]', 20_000), wait(600)],
     expect: ['空态一行'],
+    measure: ['#sh-device-slot', '#sh-device-slot [data-dsl-pane="devices"]'],
   },
   {
     id: 'S47b', page: 'P13', state: '设备区（占用）', viewport: '1440x900', needs: 'scripted',
-    sessions: NORMAL, script: baseScript(), seeds: [['dsh.serial-log.devices.v1', DEVICES]],
-    steps: [evaluate('(document.querySelector(\'.sh-sidebar\').scrollTop = 99999, { ok: true })')],
+    sessions: [], script: baseScript({
+      'sessions.list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+      'serialLog/session/list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+    }), seeds: [['dsh.serial-log.devices.v1', DEVICES]],
+    steps: [until('[data-dsl-device-key]', 20_000), wait(600)],
     expect: ['占用行 [连接] 显示「已连接」且禁用'],
+    measure: ['#sh-device-slot', '#sh-device-slot [data-dsl-pane="devices"]'],
   },
   {
     id: 'S48', page: '跨页', state: '令牌一致性', viewport: '1440x900', needs: 'scripted',

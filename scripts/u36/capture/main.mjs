@@ -99,13 +99,30 @@ async function seedStorage(window, pairs) {
     return pairs.map(([key]) => key);
   })()`;
   // 还没导航过时源是 about:blank（不能写 localStorage）：先落一个同目录的空白页。
+  await ensureSeedOrigin(window);
+  return run(window, script);
+}
+
+/** 确保当前文档是一个能写 localStorage 的 file:// 页面（同一目录、同一源）。 */
+async function ensureSeedOrigin(window) {
   if (window.webContents.getURL() === '' || window.webContents.getURL().startsWith('about:')) {
     await window.loadFile(at('shell/drive-seed.html')).catch(async () => {
       await writeFile(at('shell/drive-seed.html'), '<!doctype html><meta charset="utf-8"><title>seed</title>');
       await window.loadFile(at('shell/drive-seed.html'));
     });
   }
-  return run(window, script);
+}
+
+/**
+ * 每张图从干净的 localStorage 开始。
+ *
+ * 驱动一直用**同一个窗口**（Electron 最后窗口关掉就拆事件循环），file:// 同源下上一张的
+ * 设备表 / 历史 / 树展开记忆会活到下一张：S47a 的「空」会被 S47b 的种子污染。种子是每张
+ * 图自己的前置条件，所以先清空再种。
+ */
+async function clearStorage(window) {
+  await ensureSeedOrigin(window);
+  await run(window, '(() => { localStorage.clear(); return true; })()').catch(() => {});
 }
 
 /**
@@ -197,6 +214,47 @@ async function shoot(window, file) {
   return { file, width: size.width, height: size.height };
 }
 
+/**
+ * 真窗口的计算值探针（硬检查②、B7 居中、B11 尺寸）。
+ *
+ * 截图只能"看"，这里把判定要的数字直接量出来：圆角/外框取 `getComputedStyle`，居中取
+ * 卡片中心与视口中心的偏移。场景里的 `measure` 是选择器数组，结果原样进报告。
+ */
+async function measure(window, selectors) {
+  if (!Array.isArray(selectors) || selectors.length === 0) return null;
+  return run(window, `(() => {
+    const out = {};
+    for (const selector of ${JSON.stringify(selectors)}) {
+      const node = document.querySelector(selector);
+      if (node === null) { out[selector] = null; continue; }
+      const style = getComputedStyle(node);
+      const rect = node.getBoundingClientRect();
+      out[selector] = {
+        borderRadius: style.borderRadius,
+        borderWidth: style.borderTopWidth,
+        borderStyle: style.borderTopStyle,
+        inlineBorder: node.style?.border ?? null,
+        inlineRadius: node.style?.borderRadius ?? null,
+        position: style.position,
+        parentChain: (() => {
+          const chain = [];
+          for (let node2 = node.parentElement; node2 !== null && chain.length < 6; node2 = node2.parentElement) {
+            chain.push(node2.tagName.toLowerCase() + (node2.id === '' ? '' : '#' + node2.id) + (node2.className === '' ? '' : '.' + String(node2.className).split(/\\s+/).join('.')));
+          }
+          return chain;
+        })(),
+        rect: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        centerDelta: {
+          x: Math.round((rect.left + rect.right) / 2 - window.innerWidth / 2),
+          y: Math.round((rect.top + rect.bottom) / 2 - window.innerHeight / 2),
+        },
+      };
+    }
+    return out;
+  })()`);
+}
+
 function viewportOf(scenario) {
   const [width, height] = scenario.viewport.split('x').map((value) => Number.parseInt(value, 10));
   return { width, height };
@@ -211,12 +269,19 @@ async function captureScenario(scenario, window, index) {
     streams: scenario.streams ?? null,
   });
   try {
+    // 每张图自己的前置条件：先清掉上一张留下的 localStorage（设备表 / 历史 / 展开记忆）。
+    await clearStorage(window);
     // 先种数据（localStorage）再导航：P8/P9/P13 的列表来源在浏览器存储里，种晚一帧
     // 就会先画出空表再跳一次。
     if (Array.isArray(scenario.seeds) && scenario.seeds.length > 0) {
       await seedStorage(window, scenario.seeds);
     }
     await loadDrive(window, viewportOf(scenario), index);
+    // B3：主机启动失败的真实通道（主进程 → 渲染层 `io-workbench:host-failed`）。
+    // 驱动页与生产 preload 同形地接这一条；窗口加载完成后才投递（与 shell/main.mjs 一致）。
+    if (scenario.hostFailure !== null && typeof scenario.hostFailure === 'object') {
+      window.webContents.send('io-workbench:host-failed', scenario.hostFailure);
+    }
     // "运行中崩溃"：树/面板已经拿到首帧之后整台替身下线（连监听一起关），
     // 之后的重连退避、重试上限与崩溃判定全由壳自己跑。
     if (scenario.crashBeforeSteps === true) {
@@ -254,7 +319,8 @@ async function captureScenario(scenario, window, index) {
       await host.crash();
     }
     await settle(window);
-    return { ok: true, steps, calls: host.calls.map((entry) => entry.action) };
+    const measures = await measure(window, scenario.measure).catch(() => null);
+    return { ok: true, steps, calls: host.calls.map((entry) => entry.action), measures };
   } finally {
     const finished = host;
     host = null;
@@ -287,7 +353,7 @@ async function main() {
         continue;
       }
       const shot = await shoot(window, join(at(OUT), fileNameOf(scenario)));
-      records.push({ id: scenario.id, ok: true, ...shot, viewport: scenario.viewport, page: scenario.page, state: scenario.state, needs: scenario.needs, steps: result.steps, calls: result.calls });
+      records.push({ id: scenario.id, ok: true, ...shot, viewport: scenario.viewport, page: scenario.page, state: scenario.state, needs: scenario.needs, steps: result.steps, calls: result.calls, measures: result.measures });
       say(`✓ ${scenario.id} → ${fileNameOf(scenario)} (${shot.width}×${shot.height})`);
     } catch (error) {
       records.push({ id: scenario.id, ok: false, reason: String(error?.message ?? error) });

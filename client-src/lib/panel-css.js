@@ -75,6 +75,18 @@ export const PANEL_CSS = `.dsl-panel {
   font-family: var(--dsl-font-ui);
   font-size: 13px;
   line-height: 1.45;
+}
+/* U36 B7：容器查询的包含块只能在内容这一层。挂在 .dsl-panel 上时它会成为 fixed 的
+   包含块，P6/P12 的卡片就以内容区为参照落到内容区底部；浮层本体因此留在这一层外面。 */
+.dsl-panel-inner {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
   container-type: inline-size;
   container-name: dsl;
 }
@@ -1503,6 +1515,10 @@ export const PANEL_CSS = `.dsl-panel {
   padding: 1px 8px;
 }
 .dsl-history-log .dsl-log-msg { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* U36 B10：P10 查看器的行是「一行一条、nowrap 省略号、DOM 里全文」（§4.11）。查看器沿用了
+   dsl-history-log 的容器类，上面那条 pre-wrap 会盖掉 .dsl-log-clip（同特异性、后出现），
+   于是长行被折成两行。这里用更高的特异性把查看器的行恢复成省略号。 */
+.dsl-log-viewer-body .dsl-log-msg.dsl-log-clip { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Device output reads green, matching the RX marker in the live view. */
 .dsl-history-log .dsl-log-msg-rx { color: var(--dsl-success-ink); }
 /* ──── 落盘状态与只读查看器（item 27）─────────────────────────────────────── */

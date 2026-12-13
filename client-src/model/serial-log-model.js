@@ -26,7 +26,7 @@ import { buildSessionView, lineId, visibleLines, EMPTY_SESSION_VIEW } from './se
 import { SerialLogViewport } from './serial-log-viewport.js';
 import { SshProfileModel } from './ssh-profile-model.js';
 import { CardLayoutState } from './card-layout-state.js';
-import { HistoryBrowserModel } from './history-browser-model.js';
+import { HistoryBrowserModel, isUncategorizedEntry } from './history-browser-model.js';
 import { ArchiveViewerModel } from './archive-viewer-model.js';
 import { SerialLogDeviceStore } from './serial-log-device-store.js';
 import { SerialLogHistoryStore } from './serial-log-history-store.js';
@@ -759,6 +759,20 @@ export class SerialLogModel {
   }
 
   /**
+   * U36 B10：P9 的「未分类」分组。
+   *
+   * 未分类桶不属于任何项目——树里它常驻显示（§1.6），历史面板也必须能给出这一组
+   * （§4.10），否则壳里这个分组永远是空的。只在 `project` 级把未分类记录补回**浏览器
+   * 投影**：`recentHistory` 等其它消费者仍按项目作用域（保持既有「不把默认桶算作本项目」
+   * 的断言）；`session` 级不外溢。补进来的记录在末尾，同一对象引用，不会重复。
+   */
+  #uncategorizedHistoryForBrowser() {
+    if (normalizeScopeLevel(this.#settings.scopeLevel) !== 'project') return [];
+    const scoped = this.#visibleHistory();
+    return this.#historyEntries().filter(entry => isUncategorizedEntry(entry) && !scoped.includes(entry));
+  }
+
+  /**
    * An entry that can never produce a detail pane does not belong in the
    * history list. This gate is deliberately on the browser projection, not on
    * `#visibleHistory()`: the rail's reusable-device list reads the same
@@ -776,7 +790,7 @@ export class SerialLogModel {
 
   /** History browser shows closed sessions only; a live session is not history. */
   #historyBrowserEntries() {
-    return this.#visibleHistory().filter(entry =>
+    return [...this.#visibleHistory(), ...this.#uncategorizedHistoryForBrowser()].filter(entry =>
       this.#historyIsDisplayable(entry)
       && (entry.archivedAt !== null
         || (entry.lastSessionId !== '' && !this.#sessions.has(entry.lastSessionId))));
