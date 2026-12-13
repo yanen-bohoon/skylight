@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClientRegistry, clientTokenOf } from '../host/client-registry.js';
 import { createHostServer } from '../host/host-server.js';
 import { ENDPOINTS, SCOPE_REQUIRED_CODE, TOKEN_HEADER } from '../host/protocol.js';
 import { createActionDispatcher } from '../host/actions.js';
+import { SerialLogArchive } from '../host/log-archive.js';
 
 /**
  * U7 契约 §4.1 K3 + §9.1 第 12 条：payload 里的 `scope`/`projectKey` **只是提示**。
@@ -280,5 +282,109 @@ test('mcp: token bound to A passing projectKey B sees only A and gets session/sc
   // ④ 对照：root token（壳）看得到两条——上面对 A 的"只看得到一条"不是服务空的假象。
   const shell = await postRpc(base, clients.rootToken, 'host.status', {});
   assert.equal(shell.body.value.sessions.length, 2);
+});
+
+/* ────────── U18：`logs.prune` 的作用域（§9.3 ③④，v4-D 写死「永不为 global」） ────────── */
+
+const PRUNE_NOW = Date.parse('2025-03-10T08:00:00.000Z');
+const PRUNE_DAY_MS = 24 * 60 * 60 * 1000;
+
+/** 在真归档里落一条已收尾且超期的会话目录（保留期判据读 `meta.json` 的 `closedAt`）。 */
+async function seedPrunableDir(archive, { projectKey, sessionId, closedDaysAgo = 10 }) {
+  const createdAt = PRUNE_NOW - (closedDaysAgo + 1) * PRUNE_DAY_MS;
+  const writer = await archive.openSession({ sessionId, projectKey, kind: 'serial', createdAt });
+  writer.appendLines([{ text: 'boot', hostTime: createdAt }]);
+  await writer.close();
+  const metaPath = path.join(writer.directory, 'meta.json');
+  const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+  writeFileSync(metaPath, `${JSON.stringify({ ...meta, closedAt: PRUNE_NOW - closedDaysAgo * PRUNE_DAY_MS })}\n`);
+  return writer.directory;
+}
+
+/** 只装 logs 的动作面：活动会话名单由会话服务注入（动作层不猜"哪些还开着"）。 */
+function pruneDispatcher(archive, registry) {
+  return createActionDispatcher({
+    clientRegistry: registry,
+    services: {
+      sessions: { listSessions: () => [], listOpenSessionIds: () => [] },
+      logs: { archive },
+    },
+  });
+}
+
+const callPrune = (dispatcher, token, params) => dispatcher.dispatch(
+  actionRequest('logs.prune', params, token),
+  { token },
+);
+
+test('prune: project token cannot prune another project', async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dsh-u18-scope-prune-'));
+  try {
+    const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
+    const ownDir = await seedPrunableDir(archive, { projectKey: 'C:/work/a', sessionId: 'serial-log-a' });
+    const otherDir = await seedPrunableDir(archive, { projectKey: 'C:/work/b', sessionId: 'serial-log-b' });
+    const { registry, token } = registered('C:/work/a');
+    const dispatcher = pruneDispatcher(archive, registry);
+
+    // ① 提示写别的项目：越权（不是参数错），一个目录都不许动、也不许走到服务层。
+    for (const params of [
+      { days: 3, projectKey: 'C:/work/b' },
+      { days: 3, scope: { level: 'project', projectKey: 'C:/work/b' } },
+    ]) {
+      const denied = await callPrune(dispatcher, token, params);
+      assert.equal(denied.ok, false, JSON.stringify(params));
+      assert.equal(denied.error.code, SCOPE_REQUIRED_CODE, JSON.stringify(params));
+      assert.equal(existsSync(ownDir), true, '越权请求不许先删自己的再报错');
+      assert.equal(existsSync(otherDir), true, '越权请求一个目录都不许动');
+    }
+
+    // ② 不给提示：只清令牌绑定的项目，别人的目录一个不动（作用域永不为 global）。
+    const allowed = await callPrune(dispatcher, token, { days: 3 });
+    assert.equal(allowed.ok, true, JSON.stringify(allowed.error));
+    assert.equal(allowed.value.deleted, 1);
+    assert.equal(existsSync(ownDir), false, '绑定项目的超期目录要删');
+    assert.equal(existsSync(otherDir), true, '别的项目一个目录都不许动');
+
+    // ③ 提示写自己那个项目：放行（与缺省同义，不构成加宽）。
+    const same = await callPrune(dispatcher, token, { days: 3, projectKey: 'C:/work/a' });
+    assert.equal(same.ok, true, JSON.stringify(same.error));
+    assert.equal(same.value.deleted, 0, '已经清干净，再清就是 0 而不是报错');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('prune: root token without projectKey prunes uncategorized only', async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dsh-u18-scope-root-'));
+  try {
+    const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
+    const uncategorizedDir = await seedPrunableDir(archive, { projectKey: 'uncategorized', sessionId: 'serial-log-u' });
+    const otherDir = await seedPrunableDir(archive, { projectKey: 'C:/work/b', sessionId: 'serial-log-b' });
+    const { registry } = registered('C:/work/a');
+    const rootTokenValue = registry.rootToken;
+    const dispatcher = pruneDispatcher(archive, registry);
+
+    // 缺省 / null / 空串 / 纯空白都是「没给」（§4.4 E v4-D 写死）：都落 uncategorized，都不是参数错。
+    for (const params of [
+      { days: 3 },
+      { days: 3, projectKey: null },
+      { days: 3, projectKey: '' },
+      { days: 3, projectKey: '   ' },
+    ]) {
+      const result = await callPrune(dispatcher, rootTokenValue, params);
+      assert.equal(result.ok, true, `${JSON.stringify(params)} 必须成功，实际 ${JSON.stringify(result.error)}`);
+      assert.equal(result.value.dryRun, false);
+    }
+    assert.equal(existsSync(uncategorizedDir), false, 'uncategorized 的超期目录要删');
+    assert.equal(existsSync(otherDir), true, '缺省 projectKey 绝不升成 global：别的项目一个目录都不动');
+
+    // 壳要清别的项目必须**显式**传 projectKey，一次只清一个项目——没有"清全部"的路径。
+    const explicit = await callPrune(dispatcher, rootTokenValue, { days: 3, projectKey: 'C:/work/b' });
+    assert.equal(explicit.ok, true, JSON.stringify(explicit.error));
+    assert.equal(explicit.value.deleted, 1);
+    assert.equal(existsSync(otherDir), false, '显式指定才清那一个项目');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 

@@ -10,7 +10,8 @@ import { SshConnectService } from '../host/ssh-connect.js';
 import { resolveScope } from '../host/project-scope.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { createActionDispatcher } from '../host/actions.js';
 import {
   createClock,
   createFakeDocumentStore,
@@ -367,7 +368,29 @@ test('SshProfileService: AI ssh_terminal open by profileId returns no secret and
   assert.equal(missing.error.code, 'ssh/profile-not-found');
 });
 
-test('Host RPC: profile routes list/create/update/delete/repair/rotate/host-key changes and profileId open', async () => {
+/**
+ * 档案七个动作走**动作面**（`host/actions.js` 的 39 个之一）而不是旧的 RPC 路由：
+ * 端点随 §8.3 退役，字段名与语义不变，断言逐条保留。
+ *
+ * 项目级令牌绑定在 `project-a`：`projectKey` 只是提示，与绑定值同向才能过授权点。
+ */
+const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 11 + 3) & 0xff)).toString('base64url');
+
+function actionSurface(env) {
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const token = clients.register({ kind: 'mcp', projectKey: 'project-a', agent: 'u18', pid: 4242 }).token;
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { sessions: { listSessions: () => [] }, profiles: env.service, ssh: env.connect },
+  });
+  const call = (action, params) => dispatcher.dispatch(
+    { action, params, client: { kind: 'mcp', pid: 4242 } },
+    { token },
+  );
+  return { call, clients, token };
+}
+
+test('Host actions: profile routes list/create/update/delete/repair/rotate/host-key changes and profileId open', async () => {
   const env = createEnvironment();
   const first = await env.connect.open({
     managedKey: true,
@@ -376,63 +399,58 @@ test('Host RPC: profile routes list/create/update/delete/repair/rotate/host-key 
     user: 'root',
     password: 'secret',
   });
-  const handler = createSerialLogRpcHandler({
-    service: { async openSshTerminal() { throw new Error('wrong layer'); } },
-    sshProfileService: env.service,
-    sshConnect: env.connect,
-    catalog: { list: async () => [] },
-  });
+  const { call } = actionSurface(env);
 
-  const listed = await handler('ssh/profiles/list', { projectKey: 'project-a' }, undefined, {});
+  const listed = await call('ssh.profiles.list', { projectKey: 'project-a' });
   assert.equal(listed.ok, true);
   assert.equal(listed.value.profiles.length, 1);
   assert.equal(listed.value.profiles[0].keyStatus, 'managed');
 
-  const listedWithoutProject = await handler('ssh/profiles/list', { projectKey: null }, undefined, {});
+  const listedWithoutProject = await call('ssh.profiles.list', { projectKey: null });
   assert.equal(listedWithoutProject.ok, true, 'a client without a project key still lists the default scope');
 
-  const created = await handler('ssh/profiles/create', {
+  const created = await call('ssh.profiles.create', {
     projectKey: 'project-a',
     profile: { alias: 'external board', host: '10.0.0.28', user: 'root', authMode: 'external', identityFile: 'C:\\keys\\id_ed25519' },
-  }, undefined, {});
+  });
   assert.equal(created.ok, true);
   assert.equal(created.value.profile.keyStatus, 'external');
 
-  const updated = await handler('ssh/profiles/update', {
+  const updated = await call('ssh.profiles.update', {
     projectKey: 'project-a',
     profileId: created.value.profile.id,
     patch: { alias: 'renamed board' },
-  }, undefined, {});
+  });
   assert.equal(updated.value.profile.alias, 'renamed board');
 
-  const changes = await handler('ssh/host-key/changes', { projectKey: 'project-a' }, undefined, {});
+  const changes = await call('ssh.hostkey.changes', { projectKey: 'project-a' });
   assert.equal(changes.ok, true);
   assert.deepEqual(changes.value.changes, []);
 
-  const rotated = await handler('ssh/profiles/rotate', {
+  const rotated = await call('ssh.profiles.rotate', {
     projectKey: 'project-a',
     profileId: first.profile.id,
     password: 'secret',
-  }, undefined, {});
+  });
   assert.equal(rotated.ok, true);
   assert.notEqual(rotated.value.profile.keyId, first.profile.keyId);
 
-  const deleted = await handler('ssh/profiles/delete', {
+  const deleted = await call('ssh.profiles.delete', {
     projectKey: 'project-a',
     profileId: created.value.profile.id,
-  }, undefined, {});
+  });
   assert.equal(deleted.ok, true);
   assert.equal(deleted.value.deleted, true);
 
-  const repaired = await handler('ssh/profiles/repair', {
+  const repaired = await call('ssh.profiles.repair', {
     projectKey: 'project-a',
     profileId: first.profile.id,
     password: '',
-  }, undefined, {});
+  });
   assert.equal(repaired.ok, false);
   assert.equal(repaired.error.code, 'ssh/bootstrap-blocked');
 
-  const opened = await handler('ssh/terminal/open', { profileId: first.profile.id, projectKey: 'project-a' }, undefined, {});
+  const opened = await call('ssh.open', { profileId: first.profile.id, projectKey: 'project-a' });
   assert.equal(opened.ok, true);
   assert.equal(opened.value.session.terminal, true);
   assert.equal(opened.value.session.profileId, first.profile.id);
