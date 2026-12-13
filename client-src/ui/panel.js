@@ -6,6 +6,7 @@
 import { NEW_SESSION_CARD_ID } from '../lib/model-constants.js';
 import { NO_MODEL, NO_WORKBENCH_MODEL } from '../lib/no-model.js';
 import { PANEL_CSS } from '../lib/panel-css.js';
+import { SHELL_TOKEN_CSS } from '../lib/shell-tokens.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
 import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
@@ -593,6 +594,9 @@ function SerialLogPanel(props) {
     onKeyDown: event => handlePanelKeyDown(event, t, logModel, logSnapshot),
   },
     h('style', null, PANEL_CSS),
+    // U32：令牌桥（UI §7.5）。紧跟面板样式，`--dsw-*` 落在壳令牌上；壳外（DSH 宿主自己给
+    // --dsw-*）不挂，免得把宿主的主题抢掉。`--dsl-*` 的唯一来源仍是上面的 PANEL_CSS。
+    shellSeam === null ? null : h('style', null, SHELL_TOKEN_CSS),
     h('div', { className: appClasses.join(' ') },
       renderAppbar(t, logSnapshot, logModel),
       h('div', { className: 'dsl-workspace' },

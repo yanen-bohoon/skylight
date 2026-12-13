@@ -6,21 +6,98 @@
   <title>dsh-io-workbench</title>
   <!--
     P0 窗口骨架（UI 规格 §1.1 / §4.1 窗口框架）：顶栏 48 + 侧栏 264 + 内容区。
-    只做骨架：树（P1）与各页面归 U25–U33，令牌桥归 U32。颜色一律取 §7.1 的 --sh-* 令牌。
+    只换外框：树（P1）与各页面归 U25–U33。颜色与尺寸一律走 §7 的 --sh-* 令牌——
+    这份样式块里**不许出现颜色字面量**（#hex / rgb( / hsl(），令牌只在下面那一块声明。
+    令牌桥（§7.5，client-src/lib/shell-tokens.js 由 client.js 加载）把 --dsw-* 落到同一套
+    --sh-* 上，沿用页面才在壳里解析得到颜色。
   -->
   <style>
-    :root {
+    .sh-root {
+    /* @sh-tokens:generated — 摘自 shell/tokens.mjs（UI 规格 §7），勿手改。 */
       --sh-bg-0: #0E1013;
       --sh-bg-1: #14161B;
       --sh-bg-2: #1A1D24;
+      --sh-bg-3: #22262F;
+      --sh-bg-4: #2A2F3A;
       --sh-text-1: #E7E9EC;
       --sh-text-2: #A4AAB5;
       --sh-text-3: #7C8290;
+      --sh-text-on-accent: #FFFFFF;
       --sh-accent: #4C8DFF;
+      --sh-accent-hover: #6BA1FF;
+      --sh-accent-soft: rgba(76,141,255,.14);
       --sh-success: #35C08A;
+      --sh-success-ink: #6FD9AF;
+      --sh-success-soft: rgba(53,192,138,.14);
       --sh-warn: #E0A02A;
+      --sh-warn-ink: #EFC060;
+      --sh-warn-soft: rgba(224,160,42,.14);
+      --sh-danger: #F2555A;
+      --sh-danger-ink: #FF8A8E;
+      --sh-danger-soft: rgba(242,85,90,.14);
+      --sh-agent: #A78BFA;
+      --sh-agent-soft: rgba(167,139,250,.14);
+      --sh-human: #E5A54B;
+      --sh-human-soft: rgba(229,165,75,.14);
       --sh-border-1: rgba(255,255,255,.06);
       --sh-border-2: rgba(255,255,255,.10);
+      --sh-border-3: rgba(255,255,255,.16);
+      --sh-focus: rgba(76,141,255,.55);
+      --sh-scrim: rgba(0,0,0,.55);
+      --sh-font-11: 500 11px/16px var(--sh-font-ui);
+      --sh-font-12: 400 12px/18px var(--sh-font-ui);
+      --sh-font-12-strong: 500 12px/18px var(--sh-font-ui);
+      --sh-font-13: 400 13px/20px var(--sh-font-ui);
+      --sh-font-13-strong: 500 13px/20px var(--sh-font-ui);
+      --sh-font-14-strong: 500 14px/22px var(--sh-font-ui);
+      --sh-font-16-strong: 600 16px/24px var(--sh-font-ui);
+      --sh-font-mono-12: 500 12px/18px var(--sh-font-mono);
+      --sh-font-mono-11: 400 11px/16px var(--sh-font-mono);
+      --sh-font-ui: "Inter","HarmonyOS Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+      --sh-font-mono: "Cascadia Mono","JetBrains Mono",Consolas,ui-monospace,monospace;
+      --sh-space-1: 2px;
+      --sh-space-2: 4px;
+      --sh-space-3: 6px;
+      --sh-space-4: 8px;
+      --sh-space-5: 12px;
+      --sh-space-6: 16px;
+      --sh-space-7: 20px;
+      --sh-space-8: 24px;
+      --sh-space-9: 32px;
+      --sh-radius-1: 4px;
+      --sh-radius-2: 6px;
+      --sh-radius-3: 8px;
+      --sh-radius-4: 12px;
+      --sh-radius-5: 16px;
+      --sh-radius-pill: 999px;
+      --sh-shadow-1: 0 8px 24px rgba(0,0,0,.35), inset 0 0 0 .5px var(--sh-border-2);
+      --sh-shadow-2: 0 24px 64px rgba(0,0,0,.55), inset 0 0 0 .5px var(--sh-border-2);
+      --sh-shadow-3: 0 12px 32px rgba(0,0,0,.45);
+      --sh-hairline: .5px;
+      --sh-dur-1: 80ms;
+      --sh-dur-2: 120ms;
+      --sh-dur-3: 180ms;
+      --sh-dur-4: 240ms;
+      --sh-ease-out: cubic-bezier(.2,.8,.2,1);
+      --sh-ease-in-out: cubic-bezier(.4,0,.2,1);
+      --sh-titlebar-h: 48px;
+      --sh-tabbar-h: 36px;
+      --sh-actionrow-h: 32px;
+      --sh-sidebar-w: 264px;
+      --sh-sidebar-header-h: 40px;
+      --sh-row-project: 28px;
+      --sh-row-agent: 26px;
+      --sh-row-session: 26px;
+      --sh-indent: 14px;
+      --sh-icon-1: 12px;
+      --sh-icon-2: 14px;
+      --sh-icon-3: 16px;
+      --sh-control-h: 28px;
+      --sh-z-menu: 20;
+      --sh-z-dialog: 30;
+      --sh-z-toast: 40;
+    /* @sh-tokens:end */
+      color-scheme: dark;
     }
     * { box-sizing: border-box; }
     html, body { height: 100%; margin: 0; }
@@ -29,19 +106,20 @@
       flex-direction: column;
       background: var(--sh-bg-0);
       color: var(--sh-text-1);
-      font: 400 13px/20px system-ui, "Microsoft YaHei", sans-serif;
+      font: var(--sh-font-13);
       overflow: hidden;
     }
+    :focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 2px; }
     /* 顶栏自绘、可拖动；按钮区域必须 no-drag，否则点不动（UI §4.1 拖动标题栏）。 */
     .sh-topbar {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: var(--sh-space-5);
       flex: none;
-      height: 48px;
-      padding: 0 12px;
+      height: var(--sh-titlebar-h);
+      padding: 0 var(--sh-space-5);
       background: var(--sh-bg-1);
-      border-bottom: .5px solid var(--sh-border-1);
+      border-bottom: var(--sh-hairline) solid var(--sh-border-1);
       -webkit-app-region: drag;
     }
     .sh-topbar button, .sh-topbar .sh-chip { -webkit-app-region: no-drag; }
@@ -49,54 +127,74 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 28px;
-      height: 28px;
+      width: var(--sh-control-h);
+      height: var(--sh-control-h);
       padding: 0;
-      border: .5px solid var(--sh-border-2);
-      border-radius: 8px;
+      border: var(--sh-hairline) solid var(--sh-border-3);
+      border-radius: var(--sh-radius-3);
       background: var(--sh-bg-2);
       color: var(--sh-text-2);
       font: inherit;
       cursor: pointer;
+      transition: background var(--sh-dur-1) var(--sh-ease-out), color var(--sh-dur-1) var(--sh-ease-out);
     }
-    .sh-icon-btn:hover { color: var(--sh-text-1); }
-    .sh-brand { color: var(--sh-text-1); font-weight: 500; }
+    .sh-icon-btn:hover { color: var(--sh-text-1); background: var(--sh-bg-4); }
+    .sh-brand { color: var(--sh-text-1); font: var(--sh-font-13-strong); }
     .sh-diamond { color: var(--sh-accent); }
     .sh-chip {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: var(--sh-space-3);
       color: var(--sh-text-2);
-      font-size: 12px;
+      font: var(--sh-font-12);
     }
-    .sh-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--sh-warn); }
+    .sh-chip-dot { width: var(--sh-space-3); height: var(--sh-space-3); border-radius: var(--sh-radius-pill); background: var(--sh-warn); }
     .sh-chip[data-host-state="running"] .sh-chip-dot { background: var(--sh-success); }
+    .sh-chip[data-host-state="error"] .sh-chip-dot { background: var(--sh-danger); }
     .sh-spacer { flex: 1; }
     .sh-main { display: flex; flex: 1; min-height: 0; }
     .sh-sidebar {
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: var(--sh-space-4);
       flex: none;
-      width: 264px;
-      padding: 10px 10px 0;
+      width: var(--sh-sidebar-w);
+      padding: var(--sh-space-5) var(--sh-space-5) 0;
       background: var(--sh-bg-1);
-      border-right: .5px solid var(--sh-border-1);
+      border-right: var(--sh-hairline) solid var(--sh-border-1);
+      transition: width var(--sh-dur-4) var(--sh-ease-in-out);
     }
-    .sh-sidebar-head { display: flex; align-items: center; gap: 8px; color: var(--sh-text-2); font-size: 12px; }
+    .sh-sidebar-head {
+      display: flex;
+      align-items: center;
+      gap: var(--sh-space-4);
+      height: var(--sh-sidebar-header-h);
+      color: var(--sh-text-2);
+      font: var(--sh-font-12-strong);
+    }
     .sh-sidebar-body { flex: 1; min-height: 0; overflow: auto; }
-    .sh-section-title { margin: 10px 0 6px; color: var(--sh-text-3); font-size: 11px; }
+    .sh-section-title { margin: var(--sh-space-5) 0 var(--sh-space-3); color: var(--sh-text-3); font: var(--sh-font-11); }
+    /* 内容区是沿用页面的挂载点：底色取窗底色，页面自己画的面板只换外框、内部照旧。 */
     .sh-content {
+      position: relative;
       display: flex;
       align-items: center;
       justify-content: center;
       flex: 1;
       min-width: 0;
       background: var(--sh-bg-0);
+      border-radius: var(--sh-radius-3);
+      overflow: hidden;
     }
-    .sh-placeholder { color: var(--sh-text-3); font-size: 12px; text-align: center; }
-    .sh-skeleton { display: grid; gap: 8px; width: 180px; }
-    .sh-skeleton span { height: 10px; border-radius: 3px; background: var(--sh-bg-2); }
+    .sh-placeholder { color: var(--sh-text-3); font: var(--sh-font-12); text-align: center; }
+    .sh-skeleton { display: grid; gap: var(--sh-space-4); width: 180px; }
+    .sh-skeleton span { height: 10px; border-radius: var(--sh-radius-1); background: var(--sh-bg-2); }
+    /* 弹层遮罩与层级：沿用页面自己的 sheet 只改这两处（§7.4 的 z 阶梯）。 */
+    .sh-scrim { position: fixed; inset: 0; z-index: var(--sh-z-dialog); background: var(--sh-scrim); }
+    .sh-toast { z-index: var(--sh-z-toast); }
+    @media (prefers-reduced-motion: reduce) {
+      .sh-root *, .sh-root *::before, .sh-root *::after { transition-duration: .001ms !important; }
+    }
   </style>
 </head>
 <body class="sh-root" data-host-state="starting">
@@ -122,6 +220,10 @@
       <div class="sh-placeholder" id="sh-content-placeholder">正在启动主机…</div>
     </main>
   </div>
+  <!--
+    client.js 挪到 </body> 之后：它现在带着令牌桥的样式（§7.5），早于文档结尾执行时
+    document.body 还不存在，桥会挂不上去。放在最后仍早于 DOMContentLoaded，骨架不会闪。
+  -->
   <script src="../client.js"></script>
 </body>
 </html>
