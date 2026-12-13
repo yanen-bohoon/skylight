@@ -643,6 +643,16 @@ export function renderShellStatusBanner(h, view, handlers = {}) {
 
 function SerialLogPanel(props) {
   const t = props && typeof props.t === 'function' ? props.t : FALLBACK_TRANSLATE;
+  // U36 截图驱动：驱动包给的控制台句柄（只有驱动页给；正常启动这里是 null）。
+  // 它拿的是**模型本身**，所以驱动点「设置 / 历史 / 查看器」时走的是与真按钮同一个方法。
+  if (props !== null && typeof props === 'object' && props.control !== null && typeof props.control === 'object'
+    && typeof props.control.attach === 'function') {
+    try {
+      props.control.attach({ logModel: props.logModel, portModel: props.model });
+    } catch {
+      // 驱动句柄挂不上不影响面板本身。
+    }
+  }
   const portModel = props && props.model
     && typeof props.model.subscribe === 'function'
     && typeof props.model.getSnapshot === 'function'
@@ -848,6 +858,10 @@ function SerialLogPanel(props) {
   const appClasses = ['dsl-app'];
   if (logSnapshot.railCollapsed === true) appClasses.push('dsl-sidebar-collapsed');
   if (logSnapshot.sendMode === 'cli') appClasses.push('dsl-send-cli');
+  // U36 缺陷 B2：壳模式树在壳侧栏（`shell.sidebar.tree`），这里不画 rail。`.dsl-workspace`
+  // 的两列模板仍留着 302px 的 rail 列，空列会让会话页只占那 302px、右边整片空白。
+  // 加一个「没有 rail」的类，只换列模板（DSH 路径不出这个类，行为不变）。
+  const workspaceClasses = shellTreeSeparate ? 'dsl-workspace dsl-workspace-solo' : 'dsl-workspace';
   // 退出中：整块不透明 55% 且不吃指针事件（UI §4.1 P0「只读」）；弹层浮在上面，它的按钮仍可点。
   if (quitting) appClasses.push('dsl-quitting');
   return h('section', {
@@ -895,7 +909,7 @@ function SerialLogPanel(props) {
         : renderShellStatusBanner(h, shellView, {
           onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
         }),
-      h('div', { className: 'dsl-workspace' },
+      h('div', { className: workspaceClasses },
         // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
         // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
         // U33 B1：壳模式树挂到 `shell.sidebar.tree` 槽，会话页这里不重复画。

@@ -210,8 +210,14 @@ function renameErrorMessageOf(error) {
 }
 
 function renameScheduleOf(options) {
-  const set = typeof options?.setTimeout === 'function' ? options.setTimeout : setTimeout;
-  const clear = typeof options?.clearTimeout === 'function' ? options.clearTimeout : clearTimeout;
+  // U36 缺陷 B4：同 new-session——定时器必须用闭包调，detached `setTimeout` 在浏览器里
+  // 抛 `Illegal invocation`，提交与 toast 都走不到。
+  const set = typeof options?.setTimeout === 'function'
+    ? (callback, ms, ...rest) => options.setTimeout(callback, ms, ...rest)
+    : (callback, ms) => setTimeout(callback, ms);
+  const clear = typeof options?.clearTimeout === 'function'
+    ? (handle) => options.clearTimeout(handle)
+    : (handle) => clearTimeout(handle);
   return { set, clear };
 }
 

@@ -30,3 +30,30 @@ id_ed25519
 Thumbs.db
 .vscode/
 .idea/
+
+# U36 截图驱动的运行产物与缓存（脚本在 scripts/u36/capture/，成品在 deliverables/）
+.electron-cache/
+.npm-cache/
+.u36-probe/
+.u36-shots/
+.u36-shots.json
+.u36-shots.log
+.u36-final-shots/
+.u36-final-shots.json
+.u36-final-shots.log
+.u36-check/
+.u36-check.json
+.u36-check.log
+.u36-diag/
+.u36-diag.json
+.u36-diag.log
+.u36-last.json
+.u36-last.log
+.u36-err.txt
+.u36-out.txt
+# 驱动页：window.html 的逐字副本 + boot 脚本，每次运行由 main.mjs 重写
+shell/drive-u36-*.html
+shell/drive-boot.js
+shell/drive-boot.mjs
+shell/drive-seed.html
+

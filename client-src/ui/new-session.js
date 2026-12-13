@@ -520,8 +520,15 @@ export function errorLineOf(error) {
 
 /** 计时器由装配处注入（测试里换成手动推进的假表）；不注入就是页面上的那两个。 */
 function scheduleOf(options) {
-  const set = typeof options?.setTimeout === 'function' ? options.setTimeout : setTimeout;
-  const clear = typeof options?.clearTimeout === 'function' ? options.clearTimeout : clearTimeout;
+  // U36 缺陷 B4：不能把 `setTimeout` 本体塞进对象再以 `schedule.set(...)` 调——浏览器里
+  // 定时器方法脱离 `window` 调用会抛 `Illegal invocation`（Node 的测试替身不检查这一点）。
+  // 注入的假计时器同样要走闭包，保留 `options` 的 `this`。
+  const set = typeof options?.setTimeout === 'function'
+    ? (callback, ms, ...rest) => options.setTimeout(callback, ms, ...rest)
+    : (callback, ms) => setTimeout(callback, ms);
+  const clear = typeof options?.clearTimeout === 'function'
+    ? (handle) => options.clearTimeout(handle)
+    : (handle) => clearTimeout(handle);
   return { set, clear };
 }
 

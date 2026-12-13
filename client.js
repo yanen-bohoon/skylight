@@ -49,6 +49,21 @@
     // kernel 是接缝内核（preload 的 connect 结果）；装配处（手写半）用它建
     // lib/transport 那份 seam（信封、首帧、游标、每会话一条都在那里判）。
     const shellImpl = shellMode ? seam.connect() : undefined;
+    // U36 截图驱动：驱动页把一份驱动包挂在这里（视口内渲染并交回树快照）。
+    // 它只多给一个 render 给树的槽，别的槽 props 逐字不变；正常启动时这里是 null。
+    const drive = window.__ioWorkbenchDrive !== null && typeof window.__ioWorkbenchDrive === 'object'
+      ? window.__ioWorkbenchDrive
+      : null;
+    // 驱动要"拔掉主机"时用的是壳自己那条 /events（断开后重连、崩溃判定照常跑），
+    // 所以在这一层把连接留住；正常启动时这个键不存在。
+    if (drive !== null && shellMode && shellImpl !== null && typeof shellImpl === 'object') {
+      const opened = shellImpl.events;
+      shellImpl.events = function drivenEvents(options) {
+        const connection = opened.call(shellImpl, options);
+        window.__u36EventSocket = connection !== null && typeof connection === 'object' ? connection : null;
+        return connection;
+      };
+    }
     const shellConnection = {
       transport: shellImpl,
       kernel: shellMode ? { connect: () => shellImpl } : undefined,
@@ -70,6 +85,8 @@
       windowBridge: shellImpl ?? null,
       shellChrome: shellHost !== null && typeof shellHost === 'object' ? shellHost.chrome ?? null : null,
       shell: shellMode && shellHost !== null && typeof shellHost === 'object',
+      // 驱动只补一个 render（树槽据此把同一份组件画成快照）与一个控制台句柄；没有驱动包时键不出现。
+      ...(drive === null ? {} : { render: drive.render, control: drive.control }),
     });
   }
 
@@ -11288,6 +11305,8 @@ window.__ModuleLoader__.load({
       transition: grid-template-columns .18s ease;
     }
     .dsl-sidebar-collapsed .dsl-workspace { grid-template-columns: 0 minmax(0, 1fr); }
+    /* 壳模式：rail 画在壳侧栏，这里只剩会话页 → 不要留 302px 的空列（U36 缺陷 B2）。 */
+    .dsl-workspace-solo { grid-template-columns: minmax(0, 1fr); }
     /* 窄宽度下 rail 与终端区叠成一列（见下方 @container），收起时必须把 rail 移出布局：
        只归零列宽的话，它仍占着 auto 那一行，把终端区挤到窗口底部。 */
     .dsl-sidebar-collapsed .dsl-rail { visibility: hidden; opacity: 0; overflow: hidden; padding: 0; }
@@ -13169,8 +13188,14 @@ window.__ModuleLoader__.load({
      */
     const SHELL_TOKEN_CSS = [
       '.sh-root {',
-      // 每个 --sh-* 都带一条同名兜底：只加载桥也能自洽，不依赖 window.html 里那份声明。
-      ...Object.entries(SHELL_TOKENS).map(([token, value]) => `  ${token}: var(${token}, ${value});`),
+      // 每个 --sh-* 直接给值：只加载桥也能自洽，不依赖 window.html 里那份声明。
+      //
+      // U36 缺陷 B1：这里原来是 `--sh-x: var(--sh-x, 值)`，自定义属性在自己值里引用自己
+      // 是循环引用，CSS 规定循环里的自定义属性在计算值阶段作废（等于没声明）。桥的规则
+      // 排在 window.html 之后，于是把 window.html 那份真声明全部覆盖成空——真窗口里
+      // 所有 --sh-* 都算不出来（顶栏 25px、body 底色透明、正文黑色）。改成直接给值；
+      // 值与 shell/tokens.mjs 同源，window.html 那份因此与桥逐字相同。
+      ...Object.entries(SHELL_TOKENS).map(([token, value]) => `  ${token}: ${value};`),
       renderTokenBridge(),
       '}',
     ].join('\n');
@@ -19104,8 +19129,14 @@ window.__ModuleLoader__.load({
     }
 
     function renameScheduleOf(options) {
-      const set = typeof options?.setTimeout === 'function' ? options.setTimeout : setTimeout;
-      const clear = typeof options?.clearTimeout === 'function' ? options.clearTimeout : clearTimeout;
+      // U36 缺陷 B4：同 new-session——定时器必须用闭包调，detached `setTimeout` 在浏览器里
+      // 抛 `Illegal invocation`，提交与 toast 都走不到。
+      const set = typeof options?.setTimeout === 'function'
+        ? (callback, ms, ...rest) => options.setTimeout(callback, ms, ...rest)
+        : (callback, ms) => setTimeout(callback, ms);
+      const clear = typeof options?.clearTimeout === 'function'
+        ? (handle) => options.clearTimeout(handle)
+        : (handle) => clearTimeout(handle);
       return { set, clear };
     }
 
@@ -21096,7 +21127,10 @@ window.__ModuleLoader__.load({
     } = {}) {
       const wiringTimers = timers !== null && typeof timers === 'object' && typeof timers.set === 'function'
         ? timers
-        : { set: setTimeout, clear: clearTimeout };
+        // U36 缺陷 B5：`setTimeout` 本体存进对象再 `timers.set(...)` 调用会抛
+        // `Illegal invocation`（浏览器要求定时器的 this 是 window），退避定时器起不来
+        // → 重连/崩溃判定永远停在第一跳。用闭包包一层。
+        : { set: (callback, ms) => setTimeout(callback, ms), clear: (handle) => clearTimeout(handle) };
       // 生成区共用一个 factory 作用域，这里的局部名全部带 `wiring` 前缀，
       // 免得与其它生成区里同名的局部量在借名守卫那里撞车。
       let wiringStarted = false;
@@ -21865,8 +21899,15 @@ window.__ModuleLoader__.load({
 
     /** 计时器由装配处注入（测试里换成手动推进的假表）；不注入就是页面上的那两个。 */
     function scheduleOf(options) {
-      const set = typeof options?.setTimeout === 'function' ? options.setTimeout : setTimeout;
-      const clear = typeof options?.clearTimeout === 'function' ? options.clearTimeout : clearTimeout;
+      // U36 缺陷 B4：不能把 `setTimeout` 本体塞进对象再以 `schedule.set(...)` 调——浏览器里
+      // 定时器方法脱离 `window` 调用会抛 `Illegal invocation`（Node 的测试替身不检查这一点）。
+      // 注入的假计时器同样要走闭包，保留 `options` 的 `this`。
+      const set = typeof options?.setTimeout === 'function'
+        ? (callback, ms, ...rest) => options.setTimeout(callback, ms, ...rest)
+        : (callback, ms) => setTimeout(callback, ms);
+      const clear = typeof options?.clearTimeout === 'function'
+        ? (handle) => options.clearTimeout(handle)
+        : (handle) => clearTimeout(handle);
       return { set, clear };
     }
 
@@ -23124,7 +23165,12 @@ window.__ModuleLoader__.load({
             return () => {};
           }
           const onFrame = (raw) => {
-            let frame = raw !== null && typeof raw === 'object' ? raw.data ?? raw : null;
+            // U36 缺陷 B6：两个来源形状不同——socket 给 `{data: "JSON 文本"}`，壳级总装已经把
+            // 帧解析好直接给 `{type, data}`。原来一律取 `raw.data` 会把总装那条解成内层 data
+            // （没有 `type`），于是 host.state=error / host.stopped 永远进不了 P12。
+            let frame = null;
+            if (raw !== null && typeof raw === 'object' && typeof raw.type === 'string') frame = raw;
+            else if (raw !== null && typeof raw === 'object') frame = raw.data ?? raw;
             if (typeof frame === 'string') {
               try {
                 frame = JSON.parse(frame);
@@ -23798,6 +23844,16 @@ window.__ModuleLoader__.load({
 
     function SerialLogPanel(props) {
       const t = props && typeof props.t === 'function' ? props.t : FALLBACK_TRANSLATE;
+      // U36 截图驱动：驱动包给的控制台句柄（只有驱动页给；正常启动这里是 null）。
+      // 它拿的是**模型本身**，所以驱动点「设置 / 历史 / 查看器」时走的是与真按钮同一个方法。
+      if (props !== null && typeof props === 'object' && props.control !== null && typeof props.control === 'object'
+        && typeof props.control.attach === 'function') {
+        try {
+          props.control.attach({ logModel: props.logModel, portModel: props.model });
+        } catch {
+          // 驱动句柄挂不上不影响面板本身。
+        }
+      }
       const portModel = props && props.model
         && typeof props.model.subscribe === 'function'
         && typeof props.model.getSnapshot === 'function'
@@ -24003,6 +24059,10 @@ window.__ModuleLoader__.load({
       const appClasses = ['dsl-app'];
       if (logSnapshot.railCollapsed === true) appClasses.push('dsl-sidebar-collapsed');
       if (logSnapshot.sendMode === 'cli') appClasses.push('dsl-send-cli');
+      // U36 缺陷 B2：壳模式树在壳侧栏（`shell.sidebar.tree`），这里不画 rail。`.dsl-workspace`
+      // 的两列模板仍留着 302px 的 rail 列，空列会让会话页只占那 302px、右边整片空白。
+      // 加一个「没有 rail」的类，只换列模板（DSH 路径不出这个类，行为不变）。
+      const workspaceClasses = shellTreeSeparate ? 'dsl-workspace dsl-workspace-solo' : 'dsl-workspace';
       // 退出中：整块不透明 55% 且不吃指针事件（UI §4.1 P0「只读」）；弹层浮在上面，它的按钮仍可点。
       if (quitting) appClasses.push('dsl-quitting');
       return h('section', {
@@ -24050,7 +24110,7 @@ window.__ModuleLoader__.load({
             : renderShellStatusBanner(h, shellView, {
               onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
             }),
-          h('div', { className: 'dsl-workspace' },
+          h('div', { className: workspaceClasses },
             // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
             // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
             // U33 B1：壳模式树挂到 `shell.sidebar.tree` 槽，会话页这里不重复画。

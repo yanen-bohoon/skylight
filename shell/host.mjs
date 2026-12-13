@@ -36,6 +36,16 @@
   var roots = new Map();
   var currentMount = null;
 
+  /**
+   * 截图驱动（U36）：`?drive=1` 时多挂一棵**同一份插件、同一个槽**的树，落点是一个隐藏
+   * 探针节点（`#sh-tree-probe`），用来在真窗口里读出树模型（`buildSessionTree` 的分组/排序/
+   * 缩进结果）。它不改任何被测状态：props 与真槽逐字同源，`render` 换成 JSON 快照。
+   *
+   * 只在驱动页存在；正常启动（没有这个查询串）时 `probe` 是 null，下面一律不生效。
+   */
+  var probe = window.__ioWorkbenchDriveProbe === true;
+  var probeRoots = new Map();
+
   function hostOf(selector) {
     if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
     return document.querySelector(selector);
@@ -67,6 +77,7 @@
       var props = typeof opts.inject === 'function' ? opts.inject() : {};
       root.render(React.createElement(Component, props));
       roots.set(name, root);
+      if (probe) mountProbe(name, Component, props);
       return function unmount() {
         if (roots.get(name) === root) roots.delete(name);
         try { root.unmount(); } catch (error) { /* 窗口关闭时根可能已卸载 */ }
@@ -86,6 +97,43 @@
       }
     },
   };
+
+  /**
+   * 把同一份组件用 `render → 普通对象` 再画一次，结果写成 JSON 交给驱动读。
+   *
+   * 只给树的槽挂（`shell.sidebar.tree`）：会话页/退出键的树形状驱动用不到，挂了也是白算。
+   * 探针节点 `position:fixed;left:-10000px`，不参与布局，也不会被 `capturePage` 看见。
+   */
+  function mountProbe(name, Component, props) {
+    if (name !== 'shell.sidebar.tree' || Component === null || typeof Component !== 'function') return;
+    var host = hostOf('#sh-tree-probe');
+    if (host === null) return;
+    var collect = function collect(type, given, ...children) {
+      var key = type !== null && typeof type === 'object' && typeof type.type === 'string' ? type.type : type;
+      var own = given !== null && typeof given === 'object' ? given : {};
+      var out = { t: typeof key === 'string' ? key : String(key), p: {}, c: [] };
+      var names = Object.keys(own);
+      for (var index = 0; index < names.length; index += 1) {
+        var field = names[index];
+        if (field === 'children' || field === 'ref' || typeof own[field] === 'function') continue;
+        out.p[field] = own[field];
+      }
+      var flat = children.length === 1 && Array.isArray(children[0]) ? children[0] : children;
+      out.c = flat.reduce(function flatten(list, child) {
+        if (child === null || child === undefined || child === false) return list;
+        if (Array.isArray(child)) return child.reduce(flatten, list);
+        list.push(child);
+        return list;
+      }, []);
+      return out;
+    };
+    var root = probeRoots.get(name);
+    if (root === undefined) {
+      root = ReactDOM.createRoot(host);
+      probeRoots.set(name, root);
+    }
+    root.render(React.createElement(Component, Object.assign({}, props, { render: collect })));
+  }
 
   window.ioWorkbenchShell = Object.freeze({ slots: slots, chrome: chrome });
 })();

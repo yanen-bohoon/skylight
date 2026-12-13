@@ -142,7 +142,10 @@ export function createShellWiring({
 } = {}) {
   const wiringTimers = timers !== null && typeof timers === 'object' && typeof timers.set === 'function'
     ? timers
-    : { set: setTimeout, clear: clearTimeout };
+    // U36 缺陷 B5：`setTimeout` 本体存进对象再 `timers.set(...)` 调用会抛
+    // `Illegal invocation`（浏览器要求定时器的 this 是 window），退避定时器起不来
+    // → 重连/崩溃判定永远停在第一跳。用闭包包一层。
+    : { set: (callback, ms) => setTimeout(callback, ms), clear: (handle) => clearTimeout(handle) };
   // 生成区共用一个 factory 作用域，这里的局部名全部带 `wiring` 前缀，
   // 免得与其它生成区里同名的局部量在借名守卫那里撞车。
   let wiringStarted = false;

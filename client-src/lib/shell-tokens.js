@@ -93,8 +93,14 @@ function renderTokenBridge() {
  */
 export const SHELL_TOKEN_CSS = [
   '.sh-root {',
-  // 每个 --sh-* 都带一条同名兜底：只加载桥也能自洽，不依赖 window.html 里那份声明。
-  ...Object.entries(SHELL_TOKENS).map(([token, value]) => `  ${token}: var(${token}, ${value});`),
+  // 每个 --sh-* 直接给值：只加载桥也能自洽，不依赖 window.html 里那份声明。
+  //
+  // U36 缺陷 B1：这里原来是 `--sh-x: var(--sh-x, 值)`，自定义属性在自己值里引用自己
+  // 是循环引用，CSS 规定循环里的自定义属性在计算值阶段作废（等于没声明）。桥的规则
+  // 排在 window.html 之后，于是把 window.html 那份真声明全部覆盖成空——真窗口里
+  // 所有 --sh-* 都算不出来（顶栏 25px、body 底色透明、正文黑色）。改成直接给值；
+  // 值与 shell/tokens.mjs 同源，window.html 那份因此与桥逐字相同。
+  ...Object.entries(SHELL_TOKENS).map(([token, value]) => `  ${token}: ${value};`),
   renderTokenBridge(),
   '}',
 ].join('\n');

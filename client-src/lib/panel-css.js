@@ -145,6 +145,8 @@ export const PANEL_CSS = `.dsl-panel {
   transition: grid-template-columns .18s ease;
 }
 .dsl-sidebar-collapsed .dsl-workspace { grid-template-columns: 0 minmax(0, 1fr); }
+/* 壳模式：rail 画在壳侧栏，这里只剩会话页 → 不要留 302px 的空列（U36 缺陷 B2）。 */
+.dsl-workspace-solo { grid-template-columns: minmax(0, 1fr); }
 /* 窄宽度下 rail 与终端区叠成一列（见下方 @container），收起时必须把 rail 移出布局：
    只归零列宽的话，它仍占着 auto 那一行，把终端区挤到窗口底部。 */
 .dsl-sidebar-collapsed .dsl-rail { visibility: hidden; opacity: 0; overflow: hidden; padding: 0; }

@@ -321,6 +321,21 @@ export const CLIENT_LOADER = String.raw`(function installShellLoader() {
     // kernel 是接缝内核（preload 的 connect 结果）；装配处（手写半）用它建
     // lib/transport 那份 seam（信封、首帧、游标、每会话一条都在那里判）。
     const shellImpl = shellMode ? seam.connect() : undefined;
+    // U36 截图驱动：驱动页把一份驱动包挂在这里（视口内渲染并交回树快照）。
+    // 它只多给一个 render 给树的槽，别的槽 props 逐字不变；正常启动时这里是 null。
+    const drive = window.__ioWorkbenchDrive !== null && typeof window.__ioWorkbenchDrive === 'object'
+      ? window.__ioWorkbenchDrive
+      : null;
+    // 驱动要"拔掉主机"时用的是壳自己那条 /events（断开后重连、崩溃判定照常跑），
+    // 所以在这一层把连接留住；正常启动时这个键不存在。
+    if (drive !== null && shellMode && shellImpl !== null && typeof shellImpl === 'object') {
+      const opened = shellImpl.events;
+      shellImpl.events = function drivenEvents(options) {
+        const connection = opened.call(shellImpl, options);
+        window.__u36EventSocket = connection !== null && typeof connection === 'object' ? connection : null;
+        return connection;
+      };
+    }
     const shellConnection = {
       transport: shellImpl,
       kernel: shellMode ? { connect: () => shellImpl } : undefined,
@@ -342,6 +357,8 @@ export const CLIENT_LOADER = String.raw`(function installShellLoader() {
       windowBridge: shellImpl ?? null,
       shellChrome: shellHost !== null && typeof shellHost === 'object' ? shellHost.chrome ?? null : null,
       shell: shellMode && shellHost !== null && typeof shellHost === 'object',
+      // 驱动只补一个 render（树槽据此把同一份组件画成快照）与一个控制台句柄；没有驱动包时键不出现。
+      ...(drive === null ? {} : { render: drive.render, control: drive.control }),
     });
   }
 

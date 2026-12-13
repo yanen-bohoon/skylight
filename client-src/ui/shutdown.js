@@ -689,7 +689,12 @@ export function createShutdownSurface({
         return () => {};
       }
       const onFrame = (raw) => {
-        let frame = raw !== null && typeof raw === 'object' ? raw.data ?? raw : null;
+        // U36 缺陷 B6：两个来源形状不同——socket 给 `{data: "JSON 文本"}`，壳级总装已经把
+        // 帧解析好直接给 `{type, data}`。原来一律取 `raw.data` 会把总装那条解成内层 data
+        // （没有 `type`），于是 host.state=error / host.stopped 永远进不了 P12。
+        let frame = null;
+        if (raw !== null && typeof raw === 'object' && typeof raw.type === 'string') frame = raw;
+        else if (raw !== null && typeof raw === 'object') frame = raw.data ?? raw;
         if (typeof frame === 'string') {
           try {
             frame = JSON.parse(frame);
