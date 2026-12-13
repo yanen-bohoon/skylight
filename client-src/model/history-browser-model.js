@@ -1,4 +1,5 @@
-import { ArchiveViewerModel } from './archive-viewer-model.js';
+import { ArchiveViewerModel, archiveKeyLabel } from './archive-viewer-model.js';
+import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 
 /**
  * 删除原因。三种是 Host 真能分辨的（`logs/prune` 的 `removed[].reason` 原样照抄），
@@ -24,6 +25,44 @@ export function baseSessionIdOf(directoryName) {
   if (typeof directoryName !== 'string') return '';
   const match = /^(.+?)~[0-9]{1,3}$/u.exec(directoryName);
   return match === null ? directoryName : match[1];
+}
+
+/**
+ * P9 历史的分组（U30，UI §4.10）：「未分类」一组 + COM / SSH 两组。
+ *
+ * 分组与名称只在模型层拼一次，界面照抄——「未分类」的显示名来自 `archiveKeyLabel`，
+ * 绝不把原始键名 `uncategorized` 画出去。`uncategorized` 键的记录进「未分类」组，
+ * 排序与其它分组一致；**过滤只影响分组可见性，不影响删除语义**（删行仍走原来的按
+ * key 删除）。`filter` 给 `UNCATEGORIZED_PROJECT_KEY` 时只返回「未分类」一组。
+ */
+export function historyGroupsOf(entries, filter = null) {
+  const list = Array.isArray(entries) ? entries.filter(entry => entry !== null && typeof entry === 'object') : [];
+  // 与树的口径一致（`projectKeyOf`）：空键 = 没有项目 = 未分类，不是第三种分组。
+  const inUncategorized = entry => entry.projectKey === UNCATEGORIZED_PROJECT_KEY
+    || typeof entry.projectKey !== 'string' || entry.projectKey === '';
+  const uncategorized = list.filter(inUncategorized);
+  const rest = list.filter(entry => !inUncategorized(entry));
+  const groups = Object.freeze([
+    Object.freeze({
+      key: UNCATEGORIZED_PROJECT_KEY,
+      label: archiveKeyLabel(UNCATEGORIZED_PROJECT_KEY),
+      entries: Object.freeze(uncategorized),
+    }),
+    Object.freeze({
+      key: 'com',
+      label: 'COM',
+      entries: Object.freeze(rest.filter(entry => entry.transport !== 'ssh')),
+    }),
+    Object.freeze({
+      key: 'ssh',
+      label: 'SSH',
+      entries: Object.freeze(rest.filter(entry => entry.transport === 'ssh')),
+    }),
+  ]);
+  if (filter === UNCATEGORIZED_PROJECT_KEY) {
+    return Object.freeze([groups.find(group => group.key === UNCATEGORIZED_PROJECT_KEY)]);
+  }
+  return groups;
 }
 
 /**
@@ -75,6 +114,8 @@ export class HistoryBrowserModel {
   #now;
   #prune = null;
   #pruneRunning = false;
+  /** P9 的分组过滤（U30）：`UNCATEGORIZED_PROJECT_KEY` = 只显示「未分类」，null = 全部。 */
+  #projectFilter = null;
 
   constructor({
     entries = null,
@@ -254,6 +295,8 @@ export class HistoryBrowserModel {
         logArchiveError: this.#archiveIndexError,
         prune: this.#prune,
         pruneRunning: this.#pruneRunning,
+        // U30：P9 的分组过滤条只认这一个值（null = 没有过滤）。
+        filter: this.#projectFilter,
         // 删除台账（持久化）：刷新/新窗口之后仍能说清「为什么没有这个文件」。
         deletedReasons: Object.freeze(Object.fromEntries(this.#deletedReasons)),
       }),
@@ -266,8 +309,14 @@ export class HistoryBrowserModel {
     this.#onChange();
   }
 
-  open() {
+  /**
+   * 打开历史面板（U30 起可带 `projectFilter`：`uncategorized` = 只显示「未分类」组，
+   * 未分类 ⋯「打开归档」从这里进入）。过滤只影响分组可见性，不影响删除语义。
+   */
+  open({ projectFilter } = {}) {
     if (this.#disposed) return;
+    if (projectFilter === undefined || projectFilter === null) this.#projectFilter = null;
+    else if (typeof projectFilter === 'string' && projectFilter !== '') this.#projectFilter = projectFilter;
     const entries = this.#entries();
     const selectedKey = entries.some(entry => entry.key === this.#selectedKey)
       ? this.#selectedKey
@@ -280,6 +329,18 @@ export class HistoryBrowserModel {
     void this.runPrune();
     const selected = entries.find(entry => entry.key === selectedKey) ?? null;
     if (selected !== null) void this.#load(selected);
+  }
+
+  /** P9 的分组（U30）：名称与切分住在模型层，界面照抄。 */
+  historyGroups() {
+    return historyGroupsOf(this.#entries(), this.#projectFilter);
+  }
+
+  /** [显示全部]（U30）：清掉分组过滤，删除语义不受影响。 */
+  clearProjectFilter() {
+    if (this.#disposed || this.#projectFilter === null) return;
+    this.#projectFilter = null;
+    this.#onChange();
   }
 
   close() {

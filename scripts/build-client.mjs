@@ -92,6 +92,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'ui/rename',
     file: 'client-src/ui/rename.js',
   }),
+  // U30：P7 未分类清理（控制器 + 弹层）。`ui/tree` 读它的控制器与渲染，且它自己读
+  // `ui/sheets` 的 `formatByteSize`，所以夹在两者之间。
+  Object.freeze({
+    id: 'ui/uncat-prune',
+    file: 'client-src/ui/uncat-prune.js',
+  }),
   // U25：P1 会话树（三层树 + 未分类 + 聚合徽标）。它在 `ui/panel` 之前登记：
   // 面板的生成区读 `createSessionTreeView`，两边共用一个 factory 作用域。
   Object.freeze({

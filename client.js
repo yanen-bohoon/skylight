@@ -4609,6 +4609,17 @@ window.__ModuleLoader__.load({
     /** 分页读的来源标签，与 `lines.ndjson` 的 `s` 字段一一对应。 */
     const VIEWER_SOURCES = Object.freeze(['rx', 'tx', 'flash', 'sys']);
 
+    /**
+     * 归档键的显示名（U30，UI §4.8/§4.9/§4.10）。
+     *
+     * `uncategorized` 是投影里的项目键（§3.6），不是给人看的词：凡是把它显示出来的地方
+     * （P7 弹层、P8 归档、P9 历史的分组头与过滤条）一律显示「未分类」，与树节点同名，
+     * **绝不显示原始键名**。其它键原样返回——它们本来就是项目名。
+     */
+    function archiveKeyLabel(projectKey) {
+      return projectKey === UNCATEGORIZED_PROJECT_KEY ? '未分类' : projectKey;
+    }
+
     function textOf(value) {
       return typeof value === 'string' ? value : '';
     }
@@ -5105,6 +5116,44 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * P9 历史的分组（U30，UI §4.10）：「未分类」一组 + COM / SSH 两组。
+     *
+     * 分组与名称只在模型层拼一次，界面照抄——「未分类」的显示名来自 `archiveKeyLabel`，
+     * 绝不把原始键名 `uncategorized` 画出去。`uncategorized` 键的记录进「未分类」组，
+     * 排序与其它分组一致；**过滤只影响分组可见性，不影响删除语义**（删行仍走原来的按
+     * key 删除）。`filter` 给 `UNCATEGORIZED_PROJECT_KEY` 时只返回「未分类」一组。
+     */
+    function historyGroupsOf(entries, filter = null) {
+      const list = Array.isArray(entries) ? entries.filter(entry => entry !== null && typeof entry === 'object') : [];
+      // 与树的口径一致（`projectKeyOf`）：空键 = 没有项目 = 未分类，不是第三种分组。
+      const inUncategorized = entry => entry.projectKey === UNCATEGORIZED_PROJECT_KEY
+        || typeof entry.projectKey !== 'string' || entry.projectKey === '';
+      const uncategorized = list.filter(inUncategorized);
+      const rest = list.filter(entry => !inUncategorized(entry));
+      const groups = Object.freeze([
+        Object.freeze({
+          key: UNCATEGORIZED_PROJECT_KEY,
+          label: archiveKeyLabel(UNCATEGORIZED_PROJECT_KEY),
+          entries: Object.freeze(uncategorized),
+        }),
+        Object.freeze({
+          key: 'com',
+          label: 'COM',
+          entries: Object.freeze(rest.filter(entry => entry.transport !== 'ssh')),
+        }),
+        Object.freeze({
+          key: 'ssh',
+          label: 'SSH',
+          entries: Object.freeze(rest.filter(entry => entry.transport === 'ssh')),
+        }),
+      ]);
+      if (filter === UNCATEGORIZED_PROJECT_KEY) {
+        return Object.freeze([groups.find(group => group.key === UNCATEGORIZED_PROJECT_KEY)]);
+      }
+      return groups;
+    }
+
+    /**
      * The history browser: which recorded session row is selected, the archived
      * transcript for it, and (item 27) what the Host has on disk for it.
      *
@@ -5153,6 +5202,8 @@ window.__ModuleLoader__.load({
       #now;
       #prune = null;
       #pruneRunning = false;
+      /** P9 的分组过滤（U30）：`UNCATEGORIZED_PROJECT_KEY` = 只显示「未分类」，null = 全部。 */
+      #projectFilter = null;
 
       constructor({
         entries = null,
@@ -5332,6 +5383,8 @@ window.__ModuleLoader__.load({
             logArchiveError: this.#archiveIndexError,
             prune: this.#prune,
             pruneRunning: this.#pruneRunning,
+            // U30：P9 的分组过滤条只认这一个值（null = 没有过滤）。
+            filter: this.#projectFilter,
             // 删除台账（持久化）：刷新/新窗口之后仍能说清「为什么没有这个文件」。
             deletedReasons: Object.freeze(Object.fromEntries(this.#deletedReasons)),
           }),
@@ -5344,8 +5397,14 @@ window.__ModuleLoader__.load({
         this.#onChange();
       }
 
-      open() {
+      /**
+       * 打开历史面板（U30 起可带 `projectFilter`：`uncategorized` = 只显示「未分类」组，
+       * 未分类 ⋯「打开归档」从这里进入）。过滤只影响分组可见性，不影响删除语义。
+       */
+      open({ projectFilter } = {}) {
         if (this.#disposed) return;
+        if (projectFilter === undefined || projectFilter === null) this.#projectFilter = null;
+        else if (typeof projectFilter === 'string' && projectFilter !== '') this.#projectFilter = projectFilter;
         const entries = this.#entries();
         const selectedKey = entries.some(entry => entry.key === this.#selectedKey)
           ? this.#selectedKey
@@ -5358,6 +5417,18 @@ window.__ModuleLoader__.load({
         void this.runPrune();
         const selected = entries.find(entry => entry.key === selectedKey) ?? null;
         if (selected !== null) void this.#load(selected);
+      }
+
+      /** P9 的分组（U30）：名称与切分住在模型层，界面照抄。 */
+      historyGroups() {
+        return historyGroupsOf(this.#entries(), this.#projectFilter);
+      }
+
+      /** [显示全部]（U30）：清掉分组过滤，删除语义不受影响。 */
+      clearProjectFilter() {
+        if (this.#disposed || this.#projectFilter === null) return;
+        this.#projectFilter = null;
+        this.#onChange();
       }
 
       close() {
@@ -9284,7 +9355,13 @@ window.__ModuleLoader__.load({
       // ──── History and archive ─────────────────────────────────────────────────────────
       toggleHistory = () => this.#historyBrowserModel.toggle();
 
-      openHistoryBrowser = () => this.#historyBrowserModel.open();
+      openHistoryBrowser = (options) => this.#historyBrowserModel.open(options);
+
+      /** P9 的分组（U30）：切分与显示名住在 HistoryBrowserModel，界面不自己拼。 */
+      historyGroups = () => this.#historyBrowserModel.historyGroups();
+
+      /** P9 过滤条的 [显示全部]（U30）：只清分组过滤，不动删除语义。 */
+      clearHistoryProjectFilter = () => this.#historyBrowserModel.clearProjectFilter();
 
       closeHistoryBrowser = () => this.#historyBrowserModel.close();
 
@@ -17590,12 +17667,26 @@ window.__ModuleLoader__.load({
               t('logStatusUnavailable', { message: browser.logArchiveError })),
           h('div', { className: 'dsl-history-layout' },
             h('div', { className: 'dsl-history-list' },
+              // U30：P9 过滤条——「打开归档」带 `filter` 进来时只显示那一组（UI §4.10）。
+              browser.filter === null || browser.filter === undefined
+                ? null
+                : h('div', {
+                  className: 'dsl-history-filter-bar',
+                  'data-dsl-history-filter': browser.filter,
+                  style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', font: 'var(--sh-font-12)', color: 'var(--sh-text-2)' },
+                },
+                  h('span', null, `仅显示 ${archiveKeyLabel(browser.filter)}`),
+                  h('button', {
+                    type: 'button',
+                    className: 'dsl-btn dsl-history-filter-clear',
+                    'data-dsl-history-filter-clear': 'true',
+                    onClick: () => logModel.clearHistoryProjectFilter?.(),
+                  }, '显示全部')),
               entries.length === 0
                 ? h('div', { className: 'dsl-history-empty' }, t('noArchivedSessions'))
-                : [
-                  renderHistoryGroup('COM', entries.filter(entry => entry.transport !== 'ssh')),
-                  renderHistoryGroup('SSH', entries.filter(entry => entry.transport === 'ssh')),
-                ],
+                // 分组与「未分类」显示名只在模型层拼（`historyGroupsOf`），界面照抄。
+                : (typeof logModel.historyGroups === 'function' ? logModel.historyGroups() : historyGroupsOf(entries, browser.filter))
+                  .map(group => renderHistoryGroup(group.label, group.entries)),
             ),
             h('div', { className: 'dsl-history-detail' },
               h('div', { className: 'dsl-history-detail-head' },
@@ -19364,6 +19455,7 @@ window.__ModuleLoader__.load({
     }
     // @client-src:end
 
+
     // @client-src:ui/tree
     // P1 会话树：模型（纯函数）+ 渲染（`renderSessionTree`）。
     //
@@ -19374,6 +19466,7 @@ window.__ModuleLoader__.load({
     // 唯一写操作是选中会话：发动作表里的激活动作（参数 `{sessionId}`，§4.4 B）。`active`/`unread`
     // 归主机（§3.1）：树里只有一处在改它们——`applyTreeFrame` 照抄主机事件 E12/E13 给的值，
     // 点击那一刻什么都不改。
+    // U30：未分类行 ⋯ 菜单 + P7 清理弹层（控制器包 U31 乐观引擎，E15/回执/10s 三出口）。
 
     /**
      * 选区写操作 = 会话族里的激活动作（§4.4 B）。按族内名字后缀挑，不写动作名字面量：
@@ -19869,7 +19962,7 @@ window.__ModuleLoader__.load({
      * U28：关闭（P5）同样给一个可注入的 `close` 控制器（包 U31 的乐观引擎），生产里按接缝新建；
      * 30s「关闭未确认」到点由引擎的信号推过来，这里订阅它换一次重画。
      */
-    function createSessionTreeView({ React, render, rename = null, close = null }) {
+    function createSessionTreeView({ React, render, rename = null, close = null, uncatPrune = null }) {
       const useEffect = typeof React.useEffect === 'function' ? React.useEffect : () => {};
       const useState = typeof React.useState === 'function' ? React.useState : (initial) => [
         typeof initial === 'function' ? initial() : initial,
@@ -19892,6 +19985,12 @@ window.__ModuleLoader__.load({
         const [closeController] = useState(() => (
           close ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
             ? createCloseController(treeSeam)
+            : null)
+        ));
+        // U30：未分类清理控制器同样可注入（测试走假乐观引擎），生产里按接缝新建。
+        const [uncatController] = useState(() => (
+          uncatPrune ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
+            ? createUncatPruneController(treeSeam)
             : null)
         ));
 
@@ -19926,6 +20025,8 @@ window.__ModuleLoader__.load({
             }
             // U28：E7/E9（以及整树基线里消失）清关闭 pending——行移除/恢复由 applyTreeFrame 落。
             if (closeController !== null && closeController.event(frame)) setExpansionTick((value) => value + 1);
+            // U30：E15 `logs.pruned` 结算清空 pending（§4.4 E15 与回执同出口，先到先赢）。
+            if (uncatController !== null && uncatController.event(frame)) setExpansionTick((value) => value + 1);
             // 帧语义全在 applyTreeFrame 里（E13 只带 id 也必须落点），这里只让 React 换一份状态。
             setSessions((list) => applyTreeFrame(list, frame));
           };
@@ -19942,6 +20043,12 @@ window.__ModuleLoader__.load({
           if (closeController === null) return undefined;
           return closeController.subscribe(() => setExpansionTick((value) => value + 1));
         }, [closeController]);
+
+        // U30：清空的异步出口（回执、E15、10s 信号）同样走订阅换重画。
+        useEffect(() => {
+          if (uncatController === null) return undefined;
+          return uncatController.subscribe(() => setExpansionTick((value) => value + 1));
+        }, [uncatController]);
 
         const onSelect = (sessionId) => {
           // 选中即已读：只发动作，清零由主机的 E12/E13 回来（§3.1）。
@@ -19986,6 +20093,7 @@ window.__ModuleLoader__.load({
               // 回执成功（或 in-flight 的 not-found）：会话已从主机消失，行本地移除（E7 幂等覆盖）。
               setSessions((list) => list.filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== sessionId));
             }),
+            ...uncatPruneHandlers(uncatController, props, setExpansionTick),
           }),
         );
       };
@@ -20081,6 +20189,32 @@ window.__ModuleLoader__.load({
           bump((n) => n + 1);
           runClose(sessionId);
         },
+      };
+    }
+
+    /**
+     * U30 的接线：未分类行 ⋯ 只开/关菜单与弹层，真正的 rpc（dryRun 统计、execute）都在控制器里。
+     * `onOpenUncatArchive` 由外层接线（手写半把它指到归档浏览器），树自己不知道归档入口在哪。
+     */
+    function uncatPruneHandlers(uncatController, props, bump) {
+      if (uncatController === null) return { uncat: null };
+      return {
+        uncat: uncatController.getSnapshot(),
+        // 「清空」可点与否还差一个树外事实：归档里有没有未分类归档可清（树只看得见活动会话）。
+        uncatHasArchive: props !== null && typeof props === 'object' && props.uncatHasArchive === true,
+        // 树里的 ⋯ 是菜单开关，不是删除入口（P7 弹层才是，UI §4.8）。
+        onUncatMenu: () => { uncatController.toggleMenu(); bump((n) => n + 1); },
+        onUncatCloseMenu: () => { uncatController.closeMenu(); bump((n) => n + 1); },
+        onUncatPrune: () => { void uncatController.openConfirm(); bump((n) => n + 1); },
+        onUncatOpenArchive: () => {
+          uncatController.closeMenu();
+          bump((n) => n + 1);
+          if (typeof props.onOpenUncatArchive === 'function') props.onOpenUncatArchive();
+        },
+        onUncatCancel: () => { uncatController.close(); bump((n) => n + 1); },
+        onUncatConfirm: () => { void uncatController.prune(); bump((n) => n + 1); },
+        onUncatRetry: () => { void uncatController.retry(); bump((n) => n + 1); },
+        onUncatDismissToast: (toastId) => { uncatController.dismissToast(toastId); bump((n) => n + 1); },
       };
     }
 
@@ -20356,6 +20490,17 @@ window.__ModuleLoader__.load({
         onCloseClearFailed: typeof handlers.onCloseClearFailed === 'function' ? handlers.onCloseClearFailed : noop,
         onCloseDismissToast: typeof handlers.onCloseDismissToast === 'function' ? handlers.onCloseDismissToast : noop,
         onCloseRetryToast: typeof handlers.onCloseRetryToast === 'function' ? handlers.onCloseRetryToast : null,
+        // U30：未分类 ⋯ 菜单与 P7 弹层的动作。
+        onUncatMenu: typeof handlers.onUncatMenu === 'function' ? handlers.onUncatMenu : noop,
+        onUncatCloseMenu: typeof handlers.onUncatCloseMenu === 'function' ? handlers.onUncatCloseMenu : noop,
+        onUncatPrune: typeof handlers.onUncatPrune === 'function' ? handlers.onUncatPrune : noop,
+        onUncatOpenArchive: typeof handlers.onUncatOpenArchive === 'function' ? handlers.onUncatOpenArchive : noop,
+        onUncatCancel: typeof handlers.onUncatCancel === 'function' ? handlers.onUncatCancel : noop,
+        onUncatConfirm: typeof handlers.onUncatConfirm === 'function' ? handlers.onUncatConfirm : noop,
+        onUncatRetry: typeof handlers.onUncatRetry === 'function' ? handlers.onUncatRetry : noop,
+        onUncatDismissToast: typeof handlers.onUncatDismissToast === 'function' ? handlers.onUncatDismissToast : noop,
+        uncat: handlers.uncat ?? null,
+        uncatHasArchive: handlers.uncatHasArchive === true,
         rename: handlers.rename ?? null,
         renameActions: handlers.renameActions ?? {},
         close: handlers.close ?? null,
@@ -20424,11 +20569,22 @@ window.__ModuleLoader__.load({
               onClick: (event) => {
                 // 行点击是展开/折叠，⋯ 只开菜单：不让一次点击同时做两件事。
                 if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-                bound.onMenu(node);
+                // U30：未分类行的 ⋯ 打开清空菜单；项目行仍走 onMenu（菜单语义由接线方定）。
+                if (node.type === 'uncategorized') bound.onUncatMenu();
+                else bound.onMenu(node);
               },
             }, '⋯'),
           ],
         }));
+        // U30：未分类行下方的清空菜单（开着的唯一一份；点菜单项走控制器，弹层随后由快照接管）。
+        if (node.type === 'uncategorized' && bound.uncat !== null && bound.uncat.menuOpen) {
+          rows.push(renderUncatMenu(h, {
+            canPrune: node.count > 0 || bound.uncatHasArchive === true,
+            hostRunning,
+            onPrune: bound.onUncatPrune,
+            onOpenArchive: bound.onUncatOpenArchive,
+          }));
+        }
         // 项目下无 agent、未分类为空：一行固定的空态文案（§1.3 / §6.6）。
         if (node.expanded && node.empty) {
           rows.push(h('div', {
@@ -20471,6 +20627,15 @@ window.__ModuleLoader__.load({
       renderCloseToasts(h, bound.close?.toasts, {
         onDismiss: bound.onCloseDismissToast,
         onRetry: bound.onCloseRetryToast,
+      }),
+      // U30：P7 弹层与 toast 画在树输出末尾（遮罩自身 fixed，落点不影响布局）。
+      renderUncatPruneSheet(h, bound.uncat, {
+        onCancel: bound.onUncatCancel,
+        onPrune: bound.onUncatConfirm,
+        onRetry: bound.onUncatRetry,
+      }),
+      renderUncatPruneToasts(h, bound.uncat?.toasts, {
+        onDismiss: bound.onUncatDismissToast,
       }));
     }
     // @client-src:end
@@ -22939,6 +23104,17 @@ window.__ModuleLoader__.load({
                 // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
                 onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
                 onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
+                // U30：未分类 ⋯ 的两条接线——「打开归档」= 历史面板只看未分类组（P9 过滤）；
+                // 「清空日志与归档」可不可点还差一个树外事实：历史里有没有未分类记录。
+                onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
+                uncatHasArchive: (Array.isArray(logSnapshot.historyBrowser?.entries)
+                  ? logSnapshot.historyBrowser.entries
+                  : []
+                ).some(entry => entry !== null && typeof entry === 'object'
+                  && (entry.projectKey === UNCATEGORIZED_PROJECT_KEY
+                    || typeof entry.projectKey !== 'string' || entry.projectKey === '')),
+                hostRunning: quittingSnapshot !== null && typeof quittingSnapshot === 'object'
+                  && quittingSnapshot.hostState === 'running',
               }),
             // 弹层是整页浮层：挂在标签区之后、面板之内，任何入口打开都画在同一处。
             shellNewSession !== null && shellNewSession.getSnapshot().open === true
@@ -23807,6 +23983,674 @@ window.__ModuleLoader__.load({
             style: buttonStyle,
             onClick: () => onDismiss(item.id),
           }, CLOSE_TEXT.dismiss))));
+    }
+    // @client-src:end
+
+    // @client-src:ui/uncat-prune
+    // U30 P7 未分类清理（清空日志与归档，不关会话）：控制器 + 弹层渲染。
+    //
+    // 只走一条路：接缝的 `rpc` 发 `logs.prune`，统计与执行共用同一个动作——统计是
+    // `dryRun:true` 的那次（只计数不删，§4.4 E）；执行**永不带 dryRun**，参数只有
+    // `{projectKey:'uncategorized'}`（v4-D：本动作没有任何一条路径能清全部项目）。
+    //
+    // pending 不自己造状态机：U31 的通用乐观引擎已经把单飞、10s 恢复信号、E15 清 pending
+    // 定了，这里只做三件事：
+    //   1. dryRun 统计 → 弹层正文（N 个会话 / 共 X MB）与空态判据；
+    //   2. 点 [清空] → 计数与归档列表**本地先归零**（§9.2「清空未分类」行），回执/E15/超时
+    //      三个出口里先到者收尾：成功关弹层 + toast「已清空未分类」；失败/超时恢复计数与
+    //      列表 + toast「清空失败」；部分失败保留成功部分、错误条列出失败目录数；
+    //   3. ⋯ 菜单（清空日志与归档 / 打开归档）与 4s toast 的渲染。
+    //
+    // 契约钉子（改任何一条都要先改 U-standalone-host-tech-spec，§9.2）：
+    // - §4.4 E `logs.prune`：作用域永不为 global；root token 缺省 `projectKey` = `uncategorized`；
+    //   返回 `prune()` summary 原样（无 `projects`/`failed` 字段，M9/N15）。
+    // - §4.5 E15 `logs.pruned {projectKey, deleted, evicted, freedBytes, errors, failed}`：
+    //   `failed === errors.length`（N12）；与回执先到者清 pending，后到者幂等覆盖。
+    // - UI §4.8/§9.2：清空未分类 10s 无回执 → 计数与列表恢复 + toast；统计失败弹层保持
+    //   「统计失败」+ [重试]；无内容「没有可清理的内容」+ [清空] 禁用；清理中「正在清空…」。
+    // - G7（§4.4 E 脚注）：清理只删已收尾会话目录，**绝不关运行中的会话**——树行不动。
+
+    /** 动作名只从冻结族表里取（G4）：按族内后缀挑，不写第 40 个字面量定义点。 */
+    const UNCAT_PRUNE_ACTION = (() => {
+      const name = (ACTION_NAMES.LOGS ?? []).find((entry) => entry.endsWith('.prune'));
+      if (name === undefined) throw new Error('uncat-prune: the frozen table (§4.4 E) has no logs prune action');
+      return name;
+    })();
+
+    /** UI §9.2：清空未分类 10s 无回执 → 恢复计数与列表。数字只从引擎的超时表取。 */
+    const UNCAT_PRUNE_TIMEOUT_MS = OPTIMISTIC_TIMEOUTS_MS.prune;
+    /** toast 停留时间：与关闭/改名失败 toast 同一档 4s。 */
+    const UNCAT_PRUNE_TOAST_MS = 4_000;
+
+    /** UI §4.8 / §6 的固定文案，逐条照抄规格，不在这里另造说法。 */
+    const UNCAT_PRUNE_TEXT = Object.freeze({
+      menuPrune: '清空日志与归档',
+      menuOpenArchive: '打开归档',
+      menuEmptyTooltip: '没有可清理的内容',
+      menuHostNotRunning: '主机未运行',
+      title: '清空未分类的日志与归档？',
+      loading: '统计读取中…',
+      statsError: '统计失败',
+      empty: '没有可清理的内容',
+      cancel: '取消',
+      confirm: '清空',
+      pruning: '正在清空…',
+      retry: '重试',
+      failed: '清空失败',
+      successToast: '已清空未分类',
+      /** 弹层正文（UI §4.8）：N 与 X 来自 dryRun 统计；后半句点明不关会话。 */
+      body(sessions, size) {
+        return `将删除 ${sessions} 个会话的日志与会话归档（共 ${size}）。树里的会话行不会因此关闭。`;
+      },
+      /** 部分失败（S.err.purgePartial）：保留成功部分，错误条列出失败目录数。 */
+      partial(done, failed) {
+        return `已清空 ${done} 个，${failed} 个目录失败`;
+      },
+    });
+
+    /** 回执/E15 都可能带错误对象：统一成 `{code, message}`，缺的给空串。 */
+    function errorOf(error) {
+      if (error === null || typeof error !== 'object') return null;
+      return Object.freeze({
+        code: textValue(error.code),
+        message: typeof error.message === 'string' ? error.message : '',
+      });
+    }
+
+    function rpcFailureOf(error) {
+      return Object.freeze({
+        code: 'connection/rpc-failed',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    /**
+     * 未分类清理控制器：一棵树一个，包着 U31 的 `OptimisticOps`。
+     *
+     * 快照字段：
+     * - `menuOpen` / `open`：⋯ 菜单与 P7 弹层的可见性；
+     * - `status`：`idle|loading|ready|empty|stats-error|pruning|failed|partial`（UI §4.8 状态表）；
+     * - `stats`：dryRun 统计 `{sessions, bytes}`（弹层正文用，不随乐观归零）；
+     * - `counters` / `archiveCleared`：**乐观面**——点 [清空] 后先归零（§9.2「清空未分类」），
+     *   失败/超时恢复；成功后保持归零（真值）。外部表面（计数徽标、归档列表）读这两个；
+     * - `error` / `done` / `failedDirs`：失败原因与部分失败计数；
+     * - `toasts`：4s toast（成功「已清空未分类」/ 失败「清空失败」/ 部分失败列计数）。
+     *
+     * 计时器走注入（`options.timers`），测试推进假表，绝不真等 10 秒。
+     */
+    function createUncatPruneController(connection, options = {}) {
+      const now = typeof options.now === 'function' ? options.now : () => Date.now();
+      const schedule = options.timers ?? {
+        set: (callback, ms) => setTimeout(callback, ms),
+        clear: (handle) => clearTimeout(handle),
+      };
+      const ops = new OptimisticOps({ now, timers: schedule, bootId: 'uncat-prune' });
+      const listeners = new Set();
+      const toastTimers = new Map();
+      let toastSeq = 0;
+      let statsSeq = 0;
+      // prune 的轮次守卫：E15 与回执先到者收尾（`finalRound`），后到者只做幂等覆盖；
+      // 10s 超时也定格本轮——恢复之后迟到的事实不许再把界面拽回「已清空」。
+      let round = 0;
+      let finalRound = 0;
+
+      const snapshot = {
+        menuOpen: false,
+        open: false,
+        status: 'idle',
+        stats: null,
+        error: null,
+        done: 0,
+        failedDirs: 0,
+        zeroed: false,
+        counters: Object.freeze({ sessions: 0, bytes: 0 }),
+        archiveCleared: false,
+        toasts: Object.freeze([]),
+      };
+
+      const publish = (patch) => {
+        Object.assign(snapshot, patch);
+        // 乐观面每次随 `zeroed`/`stats` 重算：外部表面只读，不算。
+        snapshot.counters = Object.freeze(snapshot.zeroed
+          ? { sessions: 0, bytes: 0 }
+          : (snapshot.stats ?? { sessions: 0, bytes: 0 }));
+        snapshot.archiveCleared = snapshot.zeroed;
+        for (const listener of [...listeners]) listener(snapshot);
+      };
+
+      const toast = (text) => {
+        toastSeq += 1;
+        const toastId = `uncat-prune-${toastSeq}`;
+        publish({ toasts: Object.freeze([...snapshot.toasts, Object.freeze({ id: toastId, text })]) });
+        const handle = schedule.set(() => {
+          toastTimers.delete(toastId);
+          publish({ toasts: Object.freeze(snapshot.toasts.filter((item) => item.id !== toastId)) });
+        }, UNCAT_PRUNE_TOAST_MS);
+        toastTimers.set(toastId, handle);
+      };
+
+      /** dryRun 统计（§4.4 E）：只计数不删；`deleted` 为 0 就是「没有可清理的内容」。 */
+      const loadStats = async () => {
+        const token = ++statsSeq;
+        let result;
+        try {
+          result = await connection.rpc(UNCAT_PRUNE_ACTION, { projectKey: OPTIMISTIC_PROJECT_KEY, dryRun: true });
+        } catch (error) {
+          result = { ok: false, error: rpcFailureOf(error) };
+        }
+        // 弹层已关或已被更新的一次统计顶掉：这份迟到的回答不落地。
+        if (token !== statsSeq || !snapshot.open) return;
+        if (result !== null && typeof result === 'object' && result.ok === true) {
+          const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
+          const sessions = Number.isInteger(value.deleted) ? value.deleted : 0;
+          const bytes = Number.isFinite(value.freedBytes) ? value.freedBytes : 0;
+          const stats = Object.freeze({ sessions, bytes });
+          if (sessions <= 0) {
+            publish({ status: 'empty', stats, zeroed: false, error: null });
+            return;
+          }
+          publish({ status: 'ready', stats, zeroed: false, error: null, failedDirs: 0, done: 0 });
+          return;
+        }
+        publish({ status: 'stats-error', error: errorOf(result?.error) ?? { code: '', message: '' } });
+      };
+
+      /**
+       * 一轮清理的收尾（回执与 E15 共用）。成功 → 关弹层 + toast；失败 → 恢复计数与列表；
+       * 部分失败 → 保留成功部分（不回退 zeroed），错误条列出失败目录数。
+       */
+      const finishPrune = (token, outcome) => {
+        if (token !== round || finalRound === token) return;
+        finalRound = token;
+        if (outcome !== null && typeof outcome === 'object' && outcome.ok === true) {
+          const value = outcome.value !== null && typeof outcome.value === 'object' ? outcome.value : {};
+          const failedDirs = Array.isArray(value.errors) ? value.errors.length : 0;
+          const done = Number.isInteger(value.deleted) ? value.deleted : 0;
+          if (failedDirs > 0) {
+            // 部分失败（S.err.purgePartial）：成功删掉的不回滚，只报失败的那部分。
+            publish({ status: 'partial', failedDirs, done });
+            toast(UNCAT_PRUNE_TEXT.partial(done, failedDirs));
+            return;
+          }
+          publish({ open: false, status: 'idle', error: null, failedDirs: 0, done: 0 });
+          toast(UNCAT_PRUNE_TEXT.successToast);
+          return;
+        }
+        // 失败：计数与列表恢复（§9.2 失败回滚）+ toast「清空失败」+ 弹层 danger 错误条。
+        publish({ status: 'failed', zeroed: false, error: errorOf(outcome?.error) ?? { code: '', message: '' } });
+        toast(UNCAT_PRUNE_TEXT.failed);
+      };
+
+      // 10s 恢复信号（引擎已把这轮 resolve 掉）：计数与列表恢复 + toast；本轮定格，
+      // 迟到的回执/E15 不再改界面。
+      ops.watch((signal) => {
+        if (signal.code !== OPTIMISTIC_SIGNAL.PRUNE_RESTORE.code) return;
+        if (finalRound === round) return;
+        finalRound = round;
+        if (!snapshot.zeroed) return;
+        publish({ status: snapshot.open ? 'ready' : snapshot.status, zeroed: false });
+        toast(UNCAT_PRUNE_TEXT.failed);
+      });
+
+      const controller = {
+        subscribe(listener) {
+          if (typeof listener !== 'function') return () => {};
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+        getSnapshot: () => snapshot,
+
+        /** 未分类行 ⋯：开/关菜单。 */
+        toggleMenu() {
+          publish({ menuOpen: !snapshot.menuOpen });
+        },
+        closeMenu() {
+          if (snapshot.menuOpen) publish({ menuOpen: false });
+        },
+
+        /** ⋯「清空日志与归档」：开弹层并读 dryRun 统计（UI §4.8 入口）。 */
+        openConfirm() {
+          if (connection === null || typeof connection !== 'object' || typeof connection.rpc !== 'function') {
+            throw new TypeError('createUncatPruneController needs the renderer-to-host connection seam');
+          }
+          if (snapshot.open && (snapshot.status === 'loading' || snapshot.status === 'pruning')) return;
+          publish({ open: true, menuOpen: false, status: 'loading', error: null, failedDirs: 0, done: 0 });
+          return loadStats();
+        },
+
+        /** [取消] / Esc / 点遮罩：只关弹层；在飞的那轮交给回执/E15/超时对账（单一对账源）。 */
+        close() {
+          if (!snapshot.open) return;
+          publish({ open: false, menuOpen: false });
+        },
+
+        /** [清空]：执行 `logs.prune {projectKey:'uncategorized'}`，单飞由引擎挡。 */
+        async prune() {
+          if (!snapshot.open) return;
+          if (snapshot.status !== 'ready' && snapshot.status !== 'failed' && snapshot.status !== 'partial') return;
+          if (connection === null || typeof connection !== 'object' || typeof connection.rpc !== 'function') {
+            throw new TypeError('createUncatPruneController needs the renderer-to-host connection seam');
+          }
+          const began = ops.begin(OPTIMISTIC_OP.PRUNE, { action: UNCAT_PRUNE_ACTION, projectKey: OPTIMISTIC_PROJECT_KEY });
+          if (began.ok !== true) return;
+          const token = ++round;
+          // 乐观先行（§9.2「清空未分类」）：计数归零、归档列表本地清空；正文仍用统计值。
+          publish({ status: 'pruning', zeroed: true, error: null, failedDirs: 0, done: 0 });
+          let result;
+          try {
+            result = await connection.rpc(UNCAT_PRUNE_ACTION, { projectKey: OPTIMISTIC_PROJECT_KEY });
+          } catch (error) {
+            result = { ok: false, error: rpcFailureOf(error) };
+          }
+          // 引擎记账：回执先到就清（10s 计时器一起撤）；E15 先清过也只做幂等覆盖。
+          ops.settle(began.op.opId, result);
+          finishPrune(token, result);
+        },
+
+        /** 失败后的 [重试]：统计失败重读统计；清理失败/部分失败再清一次（fresh round）。 */
+        retry() {
+          if (snapshot.status === 'stats-error') {
+            publish({ status: 'loading', error: null });
+            return loadStats();
+          }
+          if (snapshot.status === 'failed' || snapshot.status === 'partial') {
+            return controller.prune();
+          }
+          return undefined;
+        },
+
+        /**
+         * 主机事件帧（E15）：先到者清 pending 并按事件数据收尾；后到的回执幂等覆盖。
+         * 返回 true 表示快照变了，调用方重画一次。
+         */
+        event(frame) {
+          const { cleared } = ops.observe(frame);
+          if (cleared.length === 0) return false;
+          let changed = false;
+          for (const op of cleared) {
+            if (op.kind !== OPTIMISTIC_OP.PRUNE) continue;
+            const data = frame !== null && typeof frame === 'object' && frame.data !== null && typeof frame.data === 'object'
+              ? frame.data
+              : {};
+            const errors = Array.isArray(data.errors) ? data.errors : [];
+            finishPrune(round, {
+              ok: true,
+              value: {
+                deleted: Number.isInteger(data.deleted) ? data.deleted : 0,
+                errors,
+              },
+            });
+            changed = true;
+          }
+          return changed;
+        },
+
+        dismissToast(toastId) {
+          if (textValue(toastId) === '') return;
+          const handle = toastTimers.get(toastId);
+          if (handle !== undefined) schedule.clear(handle);
+          toastTimers.delete(toastId);
+          publish({ toasts: Object.freeze(snapshot.toasts.filter((item) => item.id !== toastId)) });
+        },
+
+        /** 与主机断开时全部清掉（pending、菜单、弹层与 toast 一起）。 */
+        reset() {
+          ops.reset();
+          for (const handle of toastTimers.values()) schedule.clear(handle);
+          toastTimers.clear();
+          publish({
+            menuOpen: false,
+            open: false,
+            status: 'idle',
+            stats: null,
+            error: null,
+            done: 0,
+            failedDirs: 0,
+            zeroed: false,
+            toasts: Object.freeze([]),
+          });
+        },
+
+        dispose() {
+          ops.reset();
+          for (const handle of toastTimers.values()) schedule.clear(handle);
+          toastTimers.clear();
+          listeners.clear();
+        },
+      };
+
+      return controller;
+    }
+
+    // ---------------------------------------------------------------------------
+    // 渲染：⋯ 菜单 / P7 弹层 / toast（`h` 由装配处注入）
+    // ---------------------------------------------------------------------------
+
+    const UNCAT_PRUNE_STYLE = Object.freeze({
+      menu: {
+        display: 'flex',
+        flexDirection: 'column',
+        margin: '0 8px 2px',
+        padding: '4px',
+        borderRadius: '8px',
+        background: 'var(--sh-bg-2)',
+        border: '.5px solid var(--sh-border-2)',
+      },
+      menuItem: {
+        display: 'flex',
+        alignItems: 'center',
+        padding: '5px 10px',
+        border: 'none',
+        borderRadius: '6px',
+        background: 'transparent',
+        color: 'var(--sh-text-1)',
+        font: 'var(--sh-font-12)',
+        textAlign: 'left',
+        cursor: 'pointer',
+        width: '100%',
+      },
+      menuItemDisabled: { color: 'var(--sh-text-3)', cursor: 'not-allowed' },
+      overlay: {
+        position: 'fixed',
+        inset: '0',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'rgba(0,0,0,.48)',
+      },
+      card: {
+        width: '400px',
+        display: 'flex',
+        flexDirection: 'column',
+        background: 'var(--sh-bg-1)',
+        color: 'var(--sh-text-1)',
+        border: '.5px solid var(--sh-border-2)',
+        borderRadius: '10px',
+        font: 'var(--sh-font-13)',
+      },
+      head: { padding: '14px 16px 10px', font: 'var(--sh-font-14-strong)' },
+      body: { padding: '0 16px 12px', color: 'var(--sh-text-2)', font: 'var(--sh-font-12)' },
+      danger: {
+        margin: '8px 16px 0',
+        padding: '8px 10px',
+        borderRadius: '6px',
+        background: 'rgba(224,74,74,.12)',
+        border: '.5px solid var(--sh-danger)',
+        color: 'var(--sh-danger)',
+        font: 'var(--sh-font-12)',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+      },
+      dangerRetry: {
+        border: 'none',
+        background: 'transparent',
+        color: 'var(--sh-danger)',
+        cursor: 'pointer',
+        font: 'inherit',
+        padding: '0',
+      },
+      foot: {
+        display: 'flex',
+        justifyContent: 'flex-end',
+        gap: '8px',
+        padding: '12px 16px',
+        borderTop: '.5px solid var(--sh-border-1)',
+      },
+      button: {
+        padding: '5px 14px',
+        borderRadius: '6px',
+        border: '.5px solid var(--sh-border-2)',
+        background: 'var(--sh-bg-2)',
+        color: 'var(--sh-text-1)',
+        cursor: 'pointer',
+        font: 'var(--sh-font-12)',
+      },
+      buttonDanger: {
+        background: 'var(--sh-danger)',
+        borderColor: 'var(--sh-danger)',
+        color: '#FFFFFF',
+      },
+      buttonDisabled: { opacity: '.5', cursor: 'not-allowed' },
+      pill: {
+        flex: '0 0 auto',
+        padding: '0 6px',
+        borderRadius: '999px',
+        background: 'var(--sh-bg-3)',
+        color: 'var(--sh-text-2)',
+        font: 'var(--sh-font-11)',
+      },
+      toasts: {
+        position: 'fixed',
+        left: '50%',
+        bottom: '16px',
+        transform: 'translateX(-50%)',
+        zIndex: '40',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+        alignItems: 'center',
+        pointerEvents: 'none',
+      },
+      toast: {
+        width: '420px',
+        maxWidth: 'calc(100vw - 32px)',
+        padding: '8px 12px',
+        borderRadius: '8px',
+        background: 'var(--sh-bg-2)',
+        color: 'var(--sh-text-1)',
+        boxShadow: 'var(--sh-shadow-3)',
+        font: 'var(--sh-font-12)',
+        pointerEvents: 'auto',
+      },
+    });
+
+    /**
+     * 未分类行 ⋯ 的下拉菜单（UI §2 树 ⋯ 菜单）：「清空日志与归档」+「打开归档」。
+     *
+     * 第一项在「未分类无会话且无归档」时禁用并给 tooltip「没有可清理的内容」；主机非
+     * running 时两项都禁用（UI §8 P7 行「无权限 / 不可用」列）。
+     */
+    function renderUncatMenu(h, { canPrune = false, hostRunning = true, onPrune, onOpenArchive }) {
+      const pruneDisabled = !hostRunning || !canPrune;
+      const archiveDisabled = !hostRunning;
+      return h('div', {
+        key: 'sh-uncat-menu',
+        className: 'sh-uncat-menu',
+        'data-sh-uncat-menu': 'true',
+        style: UNCAT_PRUNE_STYLE.menu,
+      },
+        h('button', {
+          key: 'prune',
+          type: 'button',
+          className: 'sh-uncat-menu-item',
+          'data-sh-uncat-menu-item': 'prune',
+          disabled: pruneDisabled,
+          title: !hostRunning ? UNCAT_PRUNE_TEXT.menuHostNotRunning : (canPrune ? undefined : UNCAT_PRUNE_TEXT.menuEmptyTooltip),
+          style: { ...UNCAT_PRUNE_STYLE.menuItem, ...(pruneDisabled ? UNCAT_PRUNE_STYLE.menuItemDisabled : {}) },
+          onClick: () => {
+            if (pruneDisabled) return;
+            if (typeof onPrune === 'function') onPrune();
+          },
+        }, UNCAT_PRUNE_TEXT.menuPrune),
+        h('button', {
+          key: 'archive',
+          type: 'button',
+          className: 'sh-uncat-menu-item',
+          'data-sh-uncat-menu-item': 'archive',
+          disabled: archiveDisabled,
+          title: hostRunning ? undefined : UNCAT_PRUNE_TEXT.menuHostNotRunning,
+          style: { ...UNCAT_PRUNE_STYLE.menuItem, ...(archiveDisabled ? UNCAT_PRUNE_STYLE.menuItemDisabled : {}) },
+          onClick: () => {
+            if (archiveDisabled) return;
+            if (typeof onOpenArchive === 'function') onOpenArchive();
+          },
+        }, UNCAT_PRUNE_TEXT.menuOpenArchive));
+    }
+
+    /**
+     * P7 弹层（UI §4.8，400px）。六个状态：统计加载中 / 默认 / 无内容 / 清理中 /
+     * 失败（danger 错误条：码 + 消息 + 失败目录数 + [重试]）/ 部分失败（错误条列失败目录数）。
+     *
+     * `handlers`：`onCancel` / `onPrune` / `onRetry` / `onDismissToast`。
+     */
+    function renderUncatPruneSheet(h, snapshot, handlers = {}) {
+      if (snapshot === null || typeof snapshot !== 'object' || snapshot.open !== true) return null;
+      const onCancel = typeof handlers.onCancel === 'function' ? handlers.onCancel : null;
+      const onPrune = typeof handlers.onPrune === 'function' ? handlers.onPrune : null;
+      const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
+      const status = snapshot.status;
+      const stats = snapshot.stats ?? { sessions: 0, bytes: 0 };
+      const pruning = status === 'pruning';
+      const confirmDisabled = status !== 'ready';
+      const error = snapshot.error ?? null;
+
+      const bodyText = status === 'loading'
+        ? UNCAT_PRUNE_TEXT.loading
+        : status === 'empty'
+          ? UNCAT_PRUNE_TEXT.empty
+          // 正文用统计值（清理中也不改口）：乐观归零只作用于外部计数与归档列表。
+          : UNCAT_PRUNE_TEXT.body(stats.sessions, formatByteSize(stats.bytes));
+
+      // 错误条三态：统计失败 / 清理失败（码 + 消息）/ 部分失败（成功数 + 失败目录数）。
+      let errorBar = null;
+      if (status === 'stats-error') {
+        errorBar = h('div', {
+          key: 'error',
+          className: 'sh-uncat-error',
+          'data-sh-uncat-error': 'stats',
+          style: UNCAT_PRUNE_STYLE.danger,
+        },
+          h('span', { key: 'text' }, `${UNCAT_PRUNE_TEXT.statsError}${error !== null && error.message !== '' ? ` · ${error.message}` : ''}`),
+          onRetry !== null ? h('button', {
+            key: 'retry',
+            type: 'button',
+            'data-sh-uncat-retry': 'stats',
+            style: UNCAT_PRUNE_STYLE.dangerRetry,
+            onClick: () => onRetry(),
+          }, UNCAT_PRUNE_TEXT.retry) : null);
+      } else if (status === 'failed') {
+        const reason = error === null ? '' : [error.code, error.message].filter((part) => part !== '').join(' · ');
+        errorBar = h('div', {
+          key: 'error',
+          className: 'sh-uncat-error',
+          'data-sh-uncat-error': 'failed',
+          style: UNCAT_PRUNE_STYLE.danger,
+        },
+          h('span', { key: 'text' }, reason === '' ? UNCAT_PRUNE_TEXT.failed : `${UNCAT_PRUNE_TEXT.failed} · ${reason}`),
+          onRetry !== null ? h('button', {
+            key: 'retry',
+            type: 'button',
+            'data-sh-uncat-retry': 'prune',
+            style: UNCAT_PRUNE_STYLE.dangerRetry,
+            onClick: () => onRetry(),
+          }, UNCAT_PRUNE_TEXT.retry) : null);
+      } else if (status === 'partial') {
+        errorBar = h('div', {
+          key: 'error',
+          className: 'sh-uncat-error',
+          'data-sh-uncat-error': 'partial',
+          style: UNCAT_PRUNE_STYLE.danger,
+        },
+          h('span', { key: 'text' }, UNCAT_PRUNE_TEXT.partial(snapshot.done, snapshot.failedDirs)),
+          onRetry !== null ? h('button', {
+            key: 'retry',
+            type: 'button',
+            'data-sh-uncat-retry': 'prune',
+            style: UNCAT_PRUNE_STYLE.dangerRetry,
+            onClick: () => onRetry(),
+          }, UNCAT_PRUNE_TEXT.retry) : null);
+      }
+
+      return h('div', {
+        key: 'sh-uncat-prune-overlay',
+        className: 'sh-uncat-prune-overlay',
+        'data-sh-uncat-prune-overlay': 'true',
+        style: UNCAT_PRUNE_STYLE.overlay,
+        onClick: () => {
+          if (onCancel !== null) onCancel();
+        },
+      },
+        h('div', {
+          key: 'card',
+          className: 'sh-uncat-prune',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': UNCAT_PRUNE_TEXT.title,
+          'data-sh-uncat-prune': status,
+          style: UNCAT_PRUNE_STYLE.card,
+          onClick: (event) => {
+            // 点遮罩 = 取消；点卡片本身不冒泡成取消。
+            if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+          },
+        },
+          h('div', { key: 'head', className: 'sh-uncat-prune-head', style: UNCAT_PRUNE_STYLE.head }, UNCAT_PRUNE_TEXT.title),
+          h('div', {
+            key: 'body',
+            className: 'sh-uncat-prune-body',
+            'data-sh-uncat-body': status,
+            style: UNCAT_PRUNE_STYLE.body,
+          },
+            h('span', { key: 'text' }, bodyText),
+            // 清理中 pill（UI §9.1 三件套之一）：「正在清空…」。
+            pruning ? h('span', {
+              key: 'pill',
+              className: 'sh-uncat-pruning-pill',
+              'data-sh-uncat-pruning': 'true',
+              style: UNCAT_PRUNE_STYLE.pill,
+            }, UNCAT_PRUNE_TEXT.pruning) : null),
+          errorBar,
+          h('div', { key: 'foot', className: 'sh-uncat-prune-foot', style: UNCAT_PRUNE_STYLE.foot },
+            h('button', {
+              key: 'cancel',
+              type: 'button',
+              className: 'sh-btn',
+              'data-sh-uncat-cancel': 'true',
+              disabled: pruning,
+              style: { ...UNCAT_PRUNE_STYLE.button, ...(pruning ? UNCAT_PRUNE_STYLE.buttonDisabled : {}) },
+              onClick: () => {
+                if (onCancel !== null) onCancel();
+              },
+            }, UNCAT_PRUNE_TEXT.cancel),
+            h('button', {
+              key: 'confirm',
+              type: 'button',
+              className: 'sh-btn sh-uncat-confirm',
+              'data-sh-uncat-confirm': 'true',
+              // 无内容/统计未到/清理中都不能再点（UI §4.8 状态表）；失败/部分失败的重试走错误条。
+              disabled: confirmDisabled,
+              style: {
+                ...UNCAT_PRUNE_STYLE.button,
+                ...UNCAT_PRUNE_STYLE.buttonDanger,
+                ...(confirmDisabled ? UNCAT_PRUNE_STYLE.buttonDisabled : {}),
+              },
+              onClick: () => {
+                if (confirmDisabled || onPrune === null) return;
+                onPrune();
+              },
+            }, pruning ? UNCAT_PRUNE_TEXT.pruning : UNCAT_PRUNE_TEXT.confirm))));
+    }
+
+    /** 4s toast（成功「已清空未分类」/ 失败「清空失败」/ 部分失败列计数）。 */
+    function renderUncatPruneToasts(h, toasts, handlers = {}) {
+      const list = Array.isArray(toasts) ? toasts : [];
+      if (list.length === 0) return null;
+      const onDismiss = typeof handlers.onDismiss === 'function' ? handlers.onDismiss : () => {};
+      return h('div', {
+        key: 'sh-uncat-toasts',
+        className: 'sh-uncat-toasts',
+        style: UNCAT_PRUNE_STYLE.toasts,
+      },
+        ...list.map((item) => h('div', {
+          key: item.id,
+          className: 'sh-uncat-toast',
+          role: 'status',
+          'aria-live': 'polite',
+          'data-sh-uncat-toast': item.id,
+          'data-sh-uncat-toast-text': item.text,
+          style: UNCAT_PRUNE_STYLE.toast,
+          onClick: () => onDismiss(item.id),
+        }, item.text)));
     }
     // @client-src:end
 

@@ -3079,7 +3079,13 @@ toggleSession = (cardId) => {
   // ──── History and archive ─────────────────────────────────────────────────────────
   toggleHistory = () => this.#historyBrowserModel.toggle();
 
-  openHistoryBrowser = () => this.#historyBrowserModel.open();
+  openHistoryBrowser = (options) => this.#historyBrowserModel.open(options);
+
+  /** P9 的分组（U30）：切分与显示名住在 HistoryBrowserModel，界面不自己拼。 */
+  historyGroups = () => this.#historyBrowserModel.historyGroups();
+
+  /** P9 过滤条的 [显示全部]（U30）：只清分组过滤，不动删除语义。 */
+  clearHistoryProjectFilter = () => this.#historyBrowserModel.clearProjectFilter();
 
   closeHistoryBrowser = () => this.#historyBrowserModel.close();
 

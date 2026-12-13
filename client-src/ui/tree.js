@@ -30,6 +30,13 @@ import {
   renderCloseToasts,
   renderUnconfirmedHint,
 } from './close.js';
+// U30：未分类行 ⋯ 菜单 + P7 清理弹层（控制器包 U31 乐观引擎，E15/回执/10s 三出口）。
+import {
+  createUncatPruneController,
+  renderUncatMenu,
+  renderUncatPruneSheet,
+  renderUncatPruneToasts,
+} from './uncat-prune.js';
 
 /**
  * 选区写操作 = 会话族里的激活动作（§4.4 B）。按族内名字后缀挑，不写动作名字面量：
@@ -525,7 +532,7 @@ function localStorageOf() {
  * U28：关闭（P5）同样给一个可注入的 `close` 控制器（包 U31 的乐观引擎），生产里按接缝新建；
  * 30s「关闭未确认」到点由引擎的信号推过来，这里订阅它换一次重画。
  */
-export function createSessionTreeView({ React, render, rename = null, close = null }) {
+export function createSessionTreeView({ React, render, rename = null, close = null, uncatPrune = null }) {
   const useEffect = typeof React.useEffect === 'function' ? React.useEffect : () => {};
   const useState = typeof React.useState === 'function' ? React.useState : (initial) => [
     typeof initial === 'function' ? initial() : initial,
@@ -548,6 +555,12 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     const [closeController] = useState(() => (
       close ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
         ? createCloseController(treeSeam)
+        : null)
+    ));
+    // U30：未分类清理控制器同样可注入（测试走假乐观引擎），生产里按接缝新建。
+    const [uncatController] = useState(() => (
+      uncatPrune ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
+        ? createUncatPruneController(treeSeam)
         : null)
     ));
 
@@ -582,6 +595,8 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
         }
         // U28：E7/E9（以及整树基线里消失）清关闭 pending——行移除/恢复由 applyTreeFrame 落。
         if (closeController !== null && closeController.event(frame)) setExpansionTick((value) => value + 1);
+        // U30：E15 `logs.pruned` 结算清空 pending（§4.4 E15 与回执同出口，先到先赢）。
+        if (uncatController !== null && uncatController.event(frame)) setExpansionTick((value) => value + 1);
         // 帧语义全在 applyTreeFrame 里（E13 只带 id 也必须落点），这里只让 React 换一份状态。
         setSessions((list) => applyTreeFrame(list, frame));
       };
@@ -598,6 +613,12 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
       if (closeController === null) return undefined;
       return closeController.subscribe(() => setExpansionTick((value) => value + 1));
     }, [closeController]);
+
+    // U30：清空的异步出口（回执、E15、10s 信号）同样走订阅换重画。
+    useEffect(() => {
+      if (uncatController === null) return undefined;
+      return uncatController.subscribe(() => setExpansionTick((value) => value + 1));
+    }, [uncatController]);
 
     const onSelect = (sessionId) => {
       // 选中即已读：只发动作，清零由主机的 E12/E13 回来（§3.1）。
@@ -642,6 +663,7 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
           // 回执成功（或 in-flight 的 not-found）：会话已从主机消失，行本地移除（E7 幂等覆盖）。
           setSessions((list) => list.filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== sessionId));
         }),
+        ...uncatPruneHandlers(uncatController, props, setExpansionTick),
       }),
     );
   };
@@ -737,6 +759,32 @@ function closeHandlers(closeController, sessionsOf, bump, remove) {
       bump((n) => n + 1);
       runClose(sessionId);
     },
+  };
+}
+
+/**
+ * U30 的接线：未分类行 ⋯ 只开/关菜单与弹层，真正的 rpc（dryRun 统计、execute）都在控制器里。
+ * `onOpenUncatArchive` 由外层接线（手写半把它指到归档浏览器），树自己不知道归档入口在哪。
+ */
+function uncatPruneHandlers(uncatController, props, bump) {
+  if (uncatController === null) return { uncat: null };
+  return {
+    uncat: uncatController.getSnapshot(),
+    // 「清空」可点与否还差一个树外事实：归档里有没有未分类归档可清（树只看得见活动会话）。
+    uncatHasArchive: props !== null && typeof props === 'object' && props.uncatHasArchive === true,
+    // 树里的 ⋯ 是菜单开关，不是删除入口（P7 弹层才是，UI §4.8）。
+    onUncatMenu: () => { uncatController.toggleMenu(); bump((n) => n + 1); },
+    onUncatCloseMenu: () => { uncatController.closeMenu(); bump((n) => n + 1); },
+    onUncatPrune: () => { void uncatController.openConfirm(); bump((n) => n + 1); },
+    onUncatOpenArchive: () => {
+      uncatController.closeMenu();
+      bump((n) => n + 1);
+      if (typeof props.onOpenUncatArchive === 'function') props.onOpenUncatArchive();
+    },
+    onUncatCancel: () => { uncatController.close(); bump((n) => n + 1); },
+    onUncatConfirm: () => { void uncatController.prune(); bump((n) => n + 1); },
+    onUncatRetry: () => { void uncatController.retry(); bump((n) => n + 1); },
+    onUncatDismissToast: (toastId) => { uncatController.dismissToast(toastId); bump((n) => n + 1); },
   };
 }
 
@@ -1012,6 +1060,17 @@ export function renderSessionTree(h, tree, handlers = {}) {
     onCloseClearFailed: typeof handlers.onCloseClearFailed === 'function' ? handlers.onCloseClearFailed : noop,
     onCloseDismissToast: typeof handlers.onCloseDismissToast === 'function' ? handlers.onCloseDismissToast : noop,
     onCloseRetryToast: typeof handlers.onCloseRetryToast === 'function' ? handlers.onCloseRetryToast : null,
+    // U30：未分类 ⋯ 菜单与 P7 弹层的动作。
+    onUncatMenu: typeof handlers.onUncatMenu === 'function' ? handlers.onUncatMenu : noop,
+    onUncatCloseMenu: typeof handlers.onUncatCloseMenu === 'function' ? handlers.onUncatCloseMenu : noop,
+    onUncatPrune: typeof handlers.onUncatPrune === 'function' ? handlers.onUncatPrune : noop,
+    onUncatOpenArchive: typeof handlers.onUncatOpenArchive === 'function' ? handlers.onUncatOpenArchive : noop,
+    onUncatCancel: typeof handlers.onUncatCancel === 'function' ? handlers.onUncatCancel : noop,
+    onUncatConfirm: typeof handlers.onUncatConfirm === 'function' ? handlers.onUncatConfirm : noop,
+    onUncatRetry: typeof handlers.onUncatRetry === 'function' ? handlers.onUncatRetry : noop,
+    onUncatDismissToast: typeof handlers.onUncatDismissToast === 'function' ? handlers.onUncatDismissToast : noop,
+    uncat: handlers.uncat ?? null,
+    uncatHasArchive: handlers.uncatHasArchive === true,
     rename: handlers.rename ?? null,
     renameActions: handlers.renameActions ?? {},
     close: handlers.close ?? null,
@@ -1080,11 +1139,22 @@ export function renderSessionTree(h, tree, handlers = {}) {
           onClick: (event) => {
             // 行点击是展开/折叠，⋯ 只开菜单：不让一次点击同时做两件事。
             if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-            bound.onMenu(node);
+            // U30：未分类行的 ⋯ 打开清空菜单；项目行仍走 onMenu（菜单语义由接线方定）。
+            if (node.type === 'uncategorized') bound.onUncatMenu();
+            else bound.onMenu(node);
           },
         }, '⋯'),
       ],
     }));
+    // U30：未分类行下方的清空菜单（开着的唯一一份；点菜单项走控制器，弹层随后由快照接管）。
+    if (node.type === 'uncategorized' && bound.uncat !== null && bound.uncat.menuOpen) {
+      rows.push(renderUncatMenu(h, {
+        canPrune: node.count > 0 || bound.uncatHasArchive === true,
+        hostRunning,
+        onPrune: bound.onUncatPrune,
+        onOpenArchive: bound.onUncatOpenArchive,
+      }));
+    }
     // 项目下无 agent、未分类为空：一行固定的空态文案（§1.3 / §6.6）。
     if (node.expanded && node.empty) {
       rows.push(h('div', {
@@ -1127,5 +1197,14 @@ export function renderSessionTree(h, tree, handlers = {}) {
   renderCloseToasts(h, bound.close?.toasts, {
     onDismiss: bound.onCloseDismissToast,
     onRetry: bound.onCloseRetryToast,
+  }),
+  // U30：P7 弹层与 toast 画在树输出末尾（遮罩自身 fixed，落点不影响布局）。
+  renderUncatPruneSheet(h, bound.uncat, {
+    onCancel: bound.onUncatCancel,
+    onPrune: bound.onUncatConfirm,
+    onRetry: bound.onUncatRetry,
+  }),
+  renderUncatPruneToasts(h, bound.uncat?.toasts, {
+    onDismiss: bound.onUncatDismissToast,
   }));
 }

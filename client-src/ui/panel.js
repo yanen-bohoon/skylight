@@ -7,6 +7,7 @@ import { NEW_SESSION_CARD_ID } from '../lib/model-constants.js';
 import { NO_MODEL, NO_WORKBENCH_MODEL } from '../lib/no-model.js';
 import { PANEL_CSS } from '../lib/panel-css.js';
 import { SHELL_TOKEN_CSS } from '../lib/shell-tokens.js';
+import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
 import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
@@ -698,6 +699,17 @@ function SerialLogPanel(props) {
             // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
             onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
             onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
+            // U30：未分类 ⋯ 的两条接线——「打开归档」= 历史面板只看未分类组（P9 过滤）；
+            // 「清空日志与归档」可不可点还差一个树外事实：历史里有没有未分类记录。
+            onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
+            uncatHasArchive: (Array.isArray(logSnapshot.historyBrowser?.entries)
+              ? logSnapshot.historyBrowser.entries
+              : []
+            ).some(entry => entry !== null && typeof entry === 'object'
+              && (entry.projectKey === UNCATEGORIZED_PROJECT_KEY
+                || typeof entry.projectKey !== 'string' || entry.projectKey === '')),
+            hostRunning: quittingSnapshot !== null && typeof quittingSnapshot === 'object'
+              && quittingSnapshot.hostState === 'running',
           }),
         // 弹层是整页浮层：挂在标签区之后、面板之内，任何入口打开都画在同一处。
         shellNewSession !== null && shellNewSession.getSnapshot().open === true
