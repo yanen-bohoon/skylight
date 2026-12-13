@@ -479,7 +479,6 @@ export const SCENARIOS = [
       };
     })()`), wait(400)],
     expect: ['顶部黄条', '`flash` 来源行标记', '串口暂停期间发送栏禁用'],
-    expect: ['顶部黄条', '`flash` 来源行标记', '串口暂停期间发送栏禁用'],
     measure: ['[data-dsl-presence="flashing"]', '.dsl-term-composer'],
   },
   {
