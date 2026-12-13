@@ -3,6 +3,8 @@
 > 单元：U36（返工第 1 轮，收口 B3/B7/B8/B9/B10/B11）
 > 分支：`u36`　基点：`d9c3e44`（首轮交付）＋ `git merge main`（`c9033ae` → 合并提交 `6e10d58`）
 > 产物：`deliverables/U-standalone-host-截图/`（**51 张 PNG，全部重拍于本轮源码**）＋ 本记录
+> 本轮提交：**`a9e160d`**（壳/客户端/驱动修复 + 51 张 PNG + 回归测试，70 files changed）；本记录与
+> commit 号的补记在紧随其后的 docs 提交里（`git log -1`）。合并 main 的提交是 `6e10d58`。
 > 结论：**三条硬检查 ①②③ 全部通过**（§4，含真 Electron 计算值）；B3 / B7 / B8 / B10 / B11 修到目标态，
 > B9 的「树激活 → P2 切 pane」修到目标态并有挂载测试为证；唯一仍不可达的边界是 S19 里 **xterm.js
 > 资产**（file:// 壳没有 DSH 的 `/serialLog/vendor` 路由，§5 给了 `ssh/terminal-load-failed` 的硬证据）。
