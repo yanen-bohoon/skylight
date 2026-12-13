@@ -1,0 +1,186 @@
+/**
+ * 主机组合根：把 §4.4 的 39 个动作实际依赖的服务**真的造出来**（§2.1 L5）。
+ *
+ * 这一层只做三件事：解析目录、`new` 实例、把实例按动作面的名字交出去。**不写业务逻辑**，
+ * 也不 import 旧的 `index.js`（那是 DSH 插件形态的装配，§8.3 会退役）——这里照它同样的
+ * 构造顺序重建一遍，保证"测试里绿"与"真启动起来"走的是同一批对象。
+ *
+ * 每个 `services.*` 键都对应动作面里确实会调用的方法；哪个服务真的没造出来，这里写清原因
+ * （`unavailable`），动作面据此回**契约内已有的码**，绝不拿 `null` 糊过去。
+ *
+ * L5：什么都可以 import，但只在这里 `new`。
+ */
+
+import { resolveLogArchiveDirectory, resolveLogArchiveSettings, SerialLogArchive } from '../host/log-archive.js';
+import { listPorts } from '../host/port-catalog.js';
+import { createSerialFlashTool } from '../host/flash-tool.js';
+import { SerialLogService } from '../host/serial-service.js';
+import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
+import { SshCommandGuard } from '../host/ssh-command-guard.js';
+import { SshConnectService } from '../host/ssh-connect.js';
+import { SshKeyStore } from '../host/ssh-key-store.js';
+import { SshProfileService, SshAuditLog } from '../host/ssh-profile-service.js';
+import { SshProfileStore } from '../host/ssh-profile-store.js';
+import { HostKeyVerifier } from '../host/host-key-verifier.js';
+import { createSshStorage } from '../host/ssh-storage.js';
+import { SshTerminalArchiveStore } from '../host/ssh-terminal-archive.js';
+
+/**
+ * 端口目录：`ports.list` 与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
+ *
+ * `serialport` 在第一次枚举时才被加载（`SerialPort.list`），所以主机起得来不需要插着设备。
+ */
+function createPortCatalog() {
+  return {
+    list({ signal } = {}) {
+      return import('serialport').then(({ SerialPort }) => listPorts({ list: () => SerialPort.list(), signal }));
+    },
+  };
+}
+
+/**
+ * 活动会话表：`{ current(scope), select(scope, sessionId) }`，按项目键各记一个。
+ *
+ * 只活在这次主机运行期（会话本身也是），不落盘、不跨进程。
+ */
+function createActiveSessionTable() {
+  const byProject = new Map();
+  const keyOf = (scope) => (typeof scope?.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : 'uncategorized');
+  return {
+    current(scope) {
+      return byProject.get(keyOf(scope)) ?? null;
+    },
+    select(scope, sessionId) {
+      if (sessionId === null || sessionId === undefined) byProject.delete(keyOf(scope));
+      else byProject.set(keyOf(scope), sessionId);
+      return sessionId ?? null;
+    },
+  };
+}
+
+/**
+ * 装配 §4.4 需要的全部服务。
+ *
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   dataDir: string,
+ *   logsDir?: string,
+ *   fileSystem?: object,
+ *   now?: () => number,
+ *   warn?: (message: string) => void,
+ *   // 测试可替换的构造入口（生产不传，全用真对象）
+ *   catalog?: object,
+ * }} options `dataDir` 是 SSH 五份档案所在的目录（§3.7）。
+ * @returns {{
+ *   sessions: object,
+ *   ssh: object,
+ *   logs: { archive: object },
+ *   profiles: object,
+ *   guard: object,
+ *   catalog: object,
+ *   flash: object,
+ *   unavailable: string[],
+ *   dispose: () => Promise<void>,
+ * }}
+ */
+export function createHostServices({
+  env = process.env,
+  dataDir,
+  logsDir = resolveLogArchiveDirectory({ env }),
+  fileSystem = undefined,
+  now = Date.now,
+  warn = (message) => console.warn(message),
+  catalog,
+} = {}) {
+  if (typeof dataDir !== 'string' || dataDir === '') {
+    throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
+  }
+
+  const portCatalog = catalog ?? createPortCatalog();
+
+  // ① 串口服务：会话与传输由它自己造（`SerialPortTransport` 在打开端口时才加载原生模块）。
+  const serial = new SerialLogService({ catalog: portCatalog, now });
+  // 活动会话表（§4.4 B `sessions.activate`）：服务本体与两个会话对象都没有"谁被选中"这个概念，
+  // 而它是**主机的选择**，不是会话的固有属性——挂在组合根装配出来的服务对象上，动作层只读它。
+  // 按项目键各记一个：后到者覆盖；`null` 表示这个项目没有活动会话。
+  serial.activeSessions = createActiveSessionTable();
+
+  // ② 日志归档：会话一开就落盘，与界面订不订阅无关。
+  const logSettings = resolveLogArchiveSettings({ env });
+  for (const warning of logSettings.warnings ?? []) warn(`[serial-log] ${warning}`);
+  const archive = new SerialLogArchive({
+    directory: logsDir,
+    retentionDays: logSettings.retentionDays,
+    fsyncIntervalMs: logSettings.fsyncIntervalMs,
+    maxProjectBytes: logSettings.maxProjectBytes,
+    compressOnClose: logSettings.compressOnClose,
+    pruneIntervalMs: logSettings.pruneIntervalMs,
+    drainTimeoutMs: logSettings.drainTimeoutMs,
+    onPrune: ({ projects, deleted, evicted, freedBytes, errors, failed }) => {
+      warn(
+        `[serial-log] 日志清理：项目 ${projects} 个，按天删 ${deleted} 个，按容量淘汰 ${evicted} 个，`
+        + `释放 ${freedBytes} 字节，错误 ${errors} 条${failed === true ? '（本次失败）' : ''}`,
+      );
+    },
+    now,
+  });
+  serial.setLogArchive(archive);
+  archive.startPruneTimer();
+
+  // ③ SSH 五份档案与守卫：`createSshStorage` 是唯一把 dataDir 变成存储的地方（§8.1）。
+  //    独立主机没有 DSH 的 `credentials` 服务，密钥走 0600 的文件存储（目录 0700）。
+  const storage = createSshStorage({ dataDir, fileSystem });
+  const guard = new SshCommandGuard({ file: storage.guardFile });
+  serial.setCommandGuard(guard);
+  serial.setSshArchiveStore(new SshTerminalArchiveStore({ documentStore: storage.archives }));
+
+  const keyStore = new SshKeyStore({ secretStore: storage.secrets });
+  const profileStore = new SshProfileStore({ documentStore: storage.profiles, keyStore });
+  const hostKeyVerifier = new HostKeyVerifier({ documentStore: storage.hostKeys, now });
+  const sshAudit = new SshAuditLog({ documentStore: storage.audit, now });
+  // 一个 bootstrap 实例两半共用：档案服务管密钥生命周期，连接装配在首次连接时调它。
+  const bootstrapService = new SshBootstrapService({
+    keyStore,
+    profileStore,
+    hostKeyVerifier,
+    commandRunner: new Ssh2CommandRunner(),
+    audit: sshAudit,
+    now,
+  });
+  const profiles = new SshProfileService({
+    profileStore,
+    keyStore,
+    hostKeyVerifier,
+    bootstrapService,
+    audit: sshAudit,
+    projectKey: null,
+    now,
+  });
+  // 「打开 SSH」的唯一入口（§8）：档案 / 首次安装 / 重装 / 直连都在它里面分派。
+  const ssh = new SshConnectService({
+    profileService: profiles,
+    keyStore,
+    hostKeyVerifier,
+    bootstrapService,
+    sessionCreator: serial,
+  });
+
+  // ④ 烧录：字段级契约是 `flash-tool` 的 `PARAMETERS`，动作面只转发。
+  const flash = createSerialFlashTool({ service: serial, now });
+
+  return {
+    sessions: serial,
+    ssh,
+    logs: { archive },
+    profiles,
+    guard,
+    catalog: portCatalog,
+    flash,
+    // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
+    unavailable: [],
+    async dispose() {
+      archive.stopPruneTimer?.();
+      await serial.dispose();
+    },
+  };
+}

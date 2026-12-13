@@ -6,6 +6,7 @@ import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
 import { createHostServer, hostVersion } from '../host/host-server.js';
+import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
@@ -414,6 +415,8 @@ export async function createMainHost({
   listen = defaultListen,
   /** 动作面的 HTTP 服务器（U10）：缺省 `createHostServer`，测试可换桩。 */
   createServer,
+  /** 真实服务装配（`app/services.mjs`）：缺省就是生产装配，测试可整体替换成替身。 */
+  services = createHostServices,
   probeHealth,
   readLock,
   isProcessAlive,
@@ -485,13 +488,26 @@ export async function createMainHost({
 
   const announcement = createAnnouncement({ directory, token, lock: paths.lockFile, now });
 
-  // ③ 动作面 + HTTP 服务器（U10）：先建好、先监听，再宣告 URL。
-  //    服务此刻还是空占位（处理器缺席的动作回 host/internal）；U13–U18 往 `services` 注入即可，
-  //    不必再动本文件。
+  // ③ 真实服务（§2.1 L5）：缺省装配 `app/services.mjs`（生产就是它），测试可换替身或显式
+  //    `services: null`（U5 的启动顺序用例只看迁移/锁与占位）。这里**不造 null 占位**：
+  //    `services: null` 是测试明确要的"没有服务"，不是生产的默认。
+  const wired = typeof services === 'function' ? services({ warn, now, env, dataDir, logsDir }) : (services ?? null);
+  if (wired !== null) {
+    host.services = wired;
+    host.serial = wired.sessions ?? null;
+    host.logArchive = wired.logs?.archive ?? null;
+    host.profiles = wired.profiles ?? null;
+    host.commandGuard = wired.guard ?? null;
+    host.ssh = wired.ssh ?? null;
+    for (const missing of wired.unavailable ?? []) warn(`[host] 服务未装配：${missing}`);
+  }
+
+  // ④ 动作面 + HTTP 服务器：先接好服务、再监听，最后才宣告 URL。
+  //    `/events` 要读会话投影，`/serialLog/stream` 要订阅会话，所以 `service` 传同一个会话服务。
   const http = createServer === undefined
     ? createHostServer({
       clientRegistry: clients,
-      service: null,
+      service: wired?.sessions ?? null,
       events: host.events,
       host: () => ({ state: host.state, pid: process.pid, startedAt: host.startedAt, version: hostVersion() }),
       log: warn,
@@ -499,12 +515,7 @@ export async function createMainHost({
     : createServer({ clientRegistry: clients, events: host.events, now });
   host.dispatcher = createActionDispatcher({
     clientRegistry: clients,
-    services: {
-      sessions: host.serial,
-      logs: { archive: host.logArchive ?? null },
-      profiles: host.profiles ?? null,
-      guard: host.commandGuard ?? null,
-    },
+    services: wired ?? {},
     bindings: {
       hostStatus: () => ({ ...http.bindings.hostStatus(), version: hostVersion() }),
       // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 对非 shell
@@ -572,6 +583,12 @@ async function closeShared(host, announcement, logsDir, lockFile, warn) {
     await host.server?.close?.();
   } catch (error) {
     warn(`[host] 管道关闭失败：${error?.code ?? error?.message ?? error}`);
+  }
+  // 服务最后收尾：会话先关完（S3 已经做过），这里放掉归档定时器与订阅。
+  try {
+    await host.services?.dispose?.();
+  } catch (error) {
+    warn(`[host] 服务收尾失败：${error?.code ?? error?.message ?? error}`);
   }
   await announcement.clear();
   await clearOwnLeases(logsDir);

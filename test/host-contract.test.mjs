@@ -709,16 +709,22 @@ test('scope: registrations call authorize/scopeOf once per request and never fil
       services: { sessions: sessionService, logs: { archive }, profiles: profileService, host: {} },
     });
 
-    // 每个请求只**解析**一次作用域：数一数唯一授权点 `scopeOf` 被问了几次
-    // （`authorize` 内部会再问一次 `scopeOf`，那不算第二次解析）。
-    let resolved = 0;
-    const scopeOf = clients.scopeOf.bind(clients);
-    clients.scopeOf = (token) => { resolved += 1; return scopeOf(token); };
+    // 每个请求只**解析**一次作用域：数一数唯一授权点 `scopeOf` 被问了几次。
+    // 带提示的请求也必须只有一次——提示只在这一条解析里比对，不另起一次 `authorize`。
+    for (const [label, extra] of [['无提示', {}], ['带 scope 提示', { scope: { level: 'project', projectKey: 'C:/work/a' } }], ['带 projectKey 提示', { projectKey: 'C:/work/a' }]]) {
+      let resolved = 0;
+      const scopeOf = clients.scopeOf.bind(clients);
+      clients.scopeOf = (token) => { resolved += 1; return scopeOf(token); };
+      const body = { action, params: { ...params, ...extra }, client: { kind: 'mcp', pid: 4242 } };
+      const result = await dispatcher.dispatch(body, { token: projectToken });
+      clients.scopeOf = scopeOf;
+      assert.equal(result.ok, true, `${action}（${label}）必须成功，实际 ${JSON.stringify(result.error)}`);
+      assert.equal(resolved, 1, `${action}（${label}）每个请求只解析一次作用域（K6），实际 ${resolved}`);
+    }
 
     const body = { action, params, client: { kind: 'mcp', pid: 4242 } };
     const result = await dispatcher.dispatch(body, { token: projectToken });
     assert.equal(result.ok, true, `${action} 必须成功，实际 ${JSON.stringify(result.error)}`);
-    assert.equal(resolved, 1, `${action} 每个请求只解析一次作用域（K6），实际 ${resolved}`);
 
     // 作用域是**令牌绑定值**，原样交给服务；没有第二条过滤路径。
     assert.ok(seenScopes.length > 0, `${action} 必须把解析出的作用域交给服务`);
@@ -727,7 +733,8 @@ test('scope: registrations call authorize/scopeOf once per request and never fil
       assert.notEqual(scope.level, 'global', `${action} 不许自己升成 global`);
     }
     if (action === 'sessions.list') {
-      assert.equal(listCalls, 1, 'listSessions 只调用一次：动作层没有第二遍');
+      // 上面 3 次（无提示 + 两种提示）+ 这里 1 次，每次请求都只调一次 listSessions。
+      assert.equal(listCalls, 4, 'listSessions 每次请求只调用一次：动作层没有第二遍');
       assert.equal(result.value.sessions.length, 1, '返回的就是服务按 scope 给的那一份，没有事后过滤');
       assert.equal(result.value.projectKey, 'C:/work/a');
     }

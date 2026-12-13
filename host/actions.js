@@ -52,6 +52,7 @@ import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './termina
 import { entryVisible, GLOBAL_SCOPE, resolveProjectKey } from './project-scope.js';
 import { decodeWriteData } from './write-data.js';
 import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
+import { TOKEN_LENGTH } from './client-registry.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -61,6 +62,12 @@ const INTERNAL = 'host/internal';
 
 /** §4.4 F：`main` 的 `profileServiceErrorCode()` 用同一根粗前缀（陷阱一）。 */
 const SSH_PROFILE_ERROR_PREFIXES = Object.freeze(['ssh/']);
+
+/**
+ * 令牌形状（§4.1：43 字符 base64url）。长度来自 `host/client-registry.js` 的 `TOKEN_LENGTH`，
+ * 这里只判"看起来像不像一块令牌"，**不判它是不是有效的**——那仍是 `scopeOf`/`authorize` 的事。
+ */
+const TOKEN_SHAPE = new RegExp(`^[A-Za-z0-9_-]{${TOKEN_LENGTH}}$`);
 
 /** 授权点只可能给这两种码：令牌不对（`host/unauthorized`）与越权（`session/scope-required`）。 */
 const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUIRED_CODE]);
@@ -667,33 +674,34 @@ function runHostWindowShow(ctx) {
 /**
  * `sessions.activate`（§4.4 B）：单机唯一 active，后到者覆盖；`sessionId: null` 表示没有活动会话。
  *
- * 活动会话由各会话对象上的 `activate`/`deactivate` 表达（`listSessions` 投影里的 `active`
- * 是只读派生），这里只做"先撤旧的、再立新的"，不自己维护第二张活动表。
+ * **依赖（评审与 U10 补查）**：`SerialLogService` / 两个会话对象上都没有 `activate`/`deactivate`，
+ * 投影里的 `active` 恒为 `false`。活动会话是"主机的选择"，不是会话的固有属性，所以由组合根在
+ * **会话服务对象**上挂一个 `activeSessions` 小对象（`app/services.mjs` 装配）：按项目键记住
+ * 当前活动会话 id。动作层只调用它，**自己不存任何状态**。
  */
 function runSessionsActivate(ctx) {
   const service = ctx.services.sessions;
-  if (service === null || typeof service?.listSessions !== 'function') {
-    return failure('session/list-failed', '会话服务不可用');
-  }
+  const active = service?.activeSessions;
+  if (typeof active?.select !== 'function') return failure('session/list-failed', '会话服务不可用');
   const target = ctx.params.sessionId ?? null;
-  if (target !== null) {
-    const sessionType = sessionTypeOf(ctx.services, target, ctx.scope);
-    if (sessionType === null) return notFound(target);
-    const session = sessionOf(ctx.services, target, ctx.scope, sessionType);
-    if (session === null) return notFound(target);
-  }
+  if (target !== null && sessionTypeOf(ctx.services, target, ctx.scope) === null) return notFound(target);
+  const previous = active.current(ctx.scope);
   const unreadCleared = [];
-  for (const entry of service.listSessions({ scope: ctx.scope })) {
-    if (entry?.active !== true) continue;
-    const session = sessionOf(ctx.services, entry.id, ctx.scope, entry.sessionType);
-    session?.deactivate?.();
-    for (const cleared of session?.clearUnread?.(false) ?? []) unreadCleared.push(cleared);
+  if (previous !== null && previous !== target) {
+    const session = sessionOf(ctx.services, previous, ctx.scope, sessionTypeOf(ctx.services, previous, ctx.scope));
+    for (const cleared of clearUnreadOf(session)) unreadCleared.push(cleared);
   }
-  if (target !== null) {
-    const session = sessionOf(ctx.services, target, ctx.scope, sessionTypeOf(ctx.services, target, ctx.scope));
-    for (const cleared of session?.activate?.() ?? []) unreadCleared.push(cleared);
-  }
+  active.select(ctx.scope, target);
   return ok({ activeSessionId: target, unreadCleared });
+}
+
+/**
+ * 清掉一个会话的未读标记。会话对象没有 `clearUnread` 时**什么都不做**（未读由 U13 接），
+ * 不假装清过、也不抛。
+ */
+function clearUnreadOf(session) {
+  if (typeof session?.clearUnread !== 'function') return [];
+  return session.clearUnread();
 }
 
 /**
@@ -733,24 +741,78 @@ async function runSessionsClose(ctx) {
   return ok({ sessionId, closed: true });
 }
 
-/** `sessions.retry`（§4.4 B）：只对 `error` 态有效（`main` 的既有语义）。 */
+/**
+ * `sessions.retry`（§4.4 B）：只对 `error` 态有效；单飞——同一会话同时只跑一次。
+ *
+ * **依赖（评审与 U10 补查）**：两个会话对象都没有 `retry()`。重试 = "关掉这条 error 会话、
+ * 按它自己的端点重开一条"，这就是会话对象已有的 `close()` + 服务已有的 `open()` /
+ * `openSshTerminal()`，不需要在服务侧造新方法。重试只在这里组合一次：
+ * 新会话用同一个作用域重新登记，旧 id 不保留（与"关闭后不在注册表"同一个语义）。
+ */
 async function runSessionsRetry(ctx) {
   const { sessionId } = ctx.params;
-  const sessionType = sessionTypeOf(ctx.services, sessionId, ctx.scope);
-  if (sessionType === null) return notFound(sessionId);
-  const session = sessionOf(ctx.services, sessionId, ctx.scope, sessionType);
+  const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
+  if (projection === null) return notFound(sessionId);
+  const session = sessionOf(ctx.services, sessionId, ctx.scope, projection.sessionType);
   if (session === null) return notFound(sessionId);
-  if (typeof session.retry !== 'function') return validationFailure('sessions.retry 只对 error 态的会话有效');
-  if (typeof session.getState === 'function' && session.getState() !== 'error') {
-    return validationFailure('sessions.retry 只对 error 态的会话有效');
+  // 状态判定用同一张映射表（`host/session-state.js` 的公开状态），不自己认内部状态名。
+  if (projection.state !== 'error') return validationFailure('sessions.retry 只对 error 态的会话有效');
+  const service = ctx.services.sessions;
+  const info = sessionInfo(session) ?? {};
+  // 同一会话的重试单飞：并发的第二次挂到在飞的那次上，不叠开第二条会话。
+  const inflight = RETRY_INFLIGHT.get(`${ctx.scope.projectKey ?? '<global>'}\u0000${sessionId}`);
+  if (inflight !== undefined) {
+    await inflight;
+    return ok({ session: sessionProjection(ctx.services, sessionId, ctx.scope) ?? null });
   }
+  const run = (async () => {
+    await service.close(sessionId, { scope: ctx.scope });
+    if (projection.sessionType === 'ssh') {
+      const connect = ctx.services.ssh;
+      if (connect === null || typeof connect?.open !== 'function') {
+        return failure('ssh/terminal-open-failed', 'No SSH terminal service is available');
+      }
+      return ok({ session: openedSession(ctx, await connect.open({
+        host: info.host,
+        user: info.user,
+        port: info.port,
+        ...info.profileId === undefined ? {} : { profileId: info.profileId },
+        ...info.identityFile === undefined ? {} : { identityFile: info.identityFile },
+        ...info.cols === undefined ? {} : { cols: info.cols },
+        ...info.rows === undefined ? {} : { rows: info.rows },
+        channel: channelOf(ctx.client.kind),
+        scope: ctx.scope,
+      })) });
+    }
+    const reopened = await service.open({
+      path: info.path,
+      baudRate: info.baudRate,
+      dataBits: info.dataBits,
+      parity: info.parity,
+      stopBits: info.stopBits,
+      flow: info.flow,
+      rts: info.rts,
+      dtr: info.dtr,
+      ...info.stableId === undefined ? {} : { stableId: info.stableId },
+      ...info.presencePolicy === undefined ? {} : { presencePolicy: info.presencePolicy },
+      channel: channelOf(ctx.client.kind),
+      ...info.name === undefined ? {} : { name: info.name },
+      ...ctx.scope.level === 'project' ? { projectKey: ctx.scope.projectKey } : {},
+    });
+    return ok({ session: openedSession(ctx, reopened) });
+  })();
+  RETRY_INFLIGHT.set(`${ctx.scope.projectKey ?? '<global>'}\u0000${sessionId}`, run);
   try {
-    await session.retry();
+    return await run;
   } catch (error) {
-    return serviceFailure(error, 'session/close-failed');
+    return serviceFailure(error, projection.sessionType === 'ssh' ? 'ssh/terminal-open-failed' : 'session/open-failed');
+  } finally {
+    RETRY_INFLIGHT.delete(`${ctx.scope.projectKey ?? '<global>'}\u0000${sessionId}`);
   }
-  return ok({ session: sessionProjection(ctx.services, sessionId, ctx.scope) });
 }
+
+/** 同一 (项目, 会话) 的在飞重试：并发的第二次共用结果，不叠副作用（§4.1 通则 2）。 */
+const RETRY_INFLIGHT = new Map();
 
 /** `serial.open`（§4.4 C）：打开词汇表走 `parseSerialOpenOptions`，动作层只多可选 `name`。 */
 async function runSerialOpen(ctx) {
@@ -766,9 +828,7 @@ async function runSerialOpen(ctx) {
       channel: channelOf(ctx.client.kind),
       // K3：project / agent 来自令牌记录，不从 params 取。
       ...ctx.scope.level === 'project' ? { projectKey: ctx.scope.projectKey } : {},
-      ...ctx.authorized.record?.agent === null || ctx.authorized.record?.agent === undefined
-        ? {}
-        : { agent: ctx.authorized.record.agent },
+      ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
       ...ctx.params.name === undefined ? {} : { name: ctx.params.name },
     });
     return ok({ session: openedSession(ctx, session) });
@@ -890,9 +950,7 @@ async function runSshOpen(ctx) {
     ...ctx.params,
     channel: channelOf(ctx.client.kind),
     scope: ctx.scope,
-    ...ctx.authorized.record?.agent === null || ctx.authorized.record?.agent === undefined
-      ? {}
-      : { agent: ctx.authorized.record.agent },
+    ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
   };
   try {
     const session = await connect.open(request);
@@ -1131,13 +1189,21 @@ async function runSshArchiveNow(ctx) {
   }
 }
 
-/** `ports.list`（§4.4 F）：`inUse` 判据不变——只有真正占着端口的四种状态才算。 */
+/**
+ * `ports.list`（§4.4 F）：`inUse` 判据不变——只有真正占着端口的四种状态才算。
+ *
+ * **为什么这里读全机**（评审复核项 2，记录在案）：`inUse` 回答的是"这个 COM 口现在被**本机**
+ * 的哪个会话占着"，是物理事实；另外 `serial.open` 的 `session/already-active` 判定本来也是
+ * 全机的（`host/serial-service.js` 的 `open` 用 `GLOBAL_SCOPE` 查占口）。而端口列表本身是
+ * 主机硬件清单、不含任何会话内容——所以这里返回的只有 `{path, inUse}`，不夹带项目、名字或
+ * 端点；调用方拿不到别的项目的任何东西，**不构成越权**。会话内容（`sessions.list`、
+ * `host.status`、`logs.*`）仍一律用令牌现取的作用域。
+ */
 async function runPortsList(ctx) {
   const catalog = ctx.services.catalog;
   if (catalog === null || typeof catalog?.list !== 'function') return failure('port/list-failed', 'No port catalog is available');
   const ports = await catalog.list({ signal: ctx.signal, peer: null });
   const holdingStates = new Set(['connected', 'connecting', 'flashing', 'resuming']);
-  // 占口是主机事实：读全机会话不经过动作层的 scope（这是端口占用判定，不是"调用方看得见什么"）。
   const sessions = typeof ctx.services.sessions?.listSessions === 'function'
     ? ctx.services.sessions.listSessions({ scope: GLOBAL_SCOPE })
     : [];
@@ -1195,6 +1261,15 @@ function channelOf(kind) {
   return 'tool';
 }
 
+/**
+ * 打开会话时写进 `meta.agent` 的身份：来自**令牌记录**（`/client/register` 时给的 `agent`），
+ * 不从 `params` 取（K3）。root token（壳）没有记录，返回 `null`。
+ */
+function clientAgent(ctx) {
+  const agent = ctx.clientRecord?.agent;
+  return typeof agent === 'string' && agent !== '' ? agent : null;
+}
+
 /** §3.5：名字 trim 后 1–40、去 C0/C1 控制字符与 U+007F；空串/纯空白是 `null`（拒绝）。 */
 function cleanName(value) {
   if (typeof value !== 'string') return null;
@@ -1246,7 +1321,7 @@ function runHostStatus(ctx) {
         windowOpen: reported?.shell?.windowOpen === true,
       },
     },
-    sessions: Array.isArray(listed) ? listed : [],
+    sessions: Array.isArray(listed) ? withActive(service, ctx.scope, listed) : [],
   });
 }
 
@@ -1260,8 +1335,20 @@ function runSessionsList(ctx) {
   return ok({
     // 解析后真正用的键：项目级 = 绑定键，壳 global = null（不是"全机列表"的借口）。
     projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
-    sessions: Array.isArray(sessions) ? sessions : [],
+    sessions: withActive(service, ctx.scope, sessions),
   });
+}
+
+/**
+ * 投影里的 `active`：服务给的是常量 `false`，"谁是这个项目的活动会话"由 `sessions.activate`
+ * 记在动作层的活动表里。这里只**补这一个布尔**，不增删条目、不重排——`listSessions` 仍是
+ * 唯一数据源，过滤仍在服务侧（陷阱二不破）。
+ */
+function withActive(service, scope, sessions) {
+  if (!Array.isArray(sessions)) return [];
+  const active = typeof service?.activeSessions?.current === 'function' ? service.activeSessions.current(scope) : null;
+  if (active === null || active === undefined) return sessions;
+  return sessions.map((entry) => (entry?.id === active ? { ...entry, active: true } : entry));
 }
 
 /** `sessions.get`（§4.4 B）：投影取自 `listSessions({scope})`，`stats` 按需附上。 */
@@ -1299,13 +1386,14 @@ function runLogsSettings(ctx) {
 }
 
 /** `ssh.profiles.list`（§4.4 F，K2）：`{profiles, hostKeyChanges, hostKeyPolicy}` 原样。 */
-function runProfilesList(ctx) {
+/** `ssh.profiles.list`（§4.4 F，K2）：`{profiles, hostKeyChanges, hostKeyPolicy}` 原样（异步服务，必须 await）。 */
+async function runProfilesList(ctx) {
   const service = ctx.services.profiles;
   if (service === null || typeof service?.list !== 'function') {
     return failure('ssh/profile-service-unavailable', 'SSH 档案服务不可用');
   }
   try {
-    return ok(service.list(profileValues(ctx)));
+    return ok(await service.list(profileValues(ctx)));
   } catch (error) {
     return profileFailure(error);
   }
@@ -1334,10 +1422,12 @@ export function createActionDispatcher({
   }
   const rows = new Map(BOUND.map((row) => [row.action, row]));
 
-  const context = (row, body, scope, client) => ({
+  const context = (row, body, scope, client, clientRecord) => ({
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
     client,
+    // 令牌记录（`/client/register` 时定死）：只用来取 `agent` 身份，不是第二份作用域。
+    clientRecord: clientRecord ?? null,
     scope,
     services,
     bindings,
@@ -1357,15 +1447,9 @@ export function createActionDispatcher({
     const request = isPlainObject(body) ? body : {};
     const client = isPlainObject(request.client) ? request.client : {};
 
-    // ① 作用域只现取一次（K6）：令牌是唯一来源，解析结果既作鉴权判定又原样交给服务。
-    //    令牌先于一切参数（含 `client.kind`）：没有令牌的调用方不该从错误文案里读出参数规则。
-    let scope;
-    try {
-      scope = clientRegistry.authorize(token, {}).scope;
-    } catch (error) {
-      return authorizeFailure(error);
-    }
-    if (scope === null || typeof scope !== 'object') {
+    // ① 令牌先于一切（含参数）：没有令牌的调用方不该从错误文案里读出参数规则。
+    //    这里只做**形状**判断（§4.1：43 字符 base64url），真正的解析在第 ⑤ 步、只做一次。
+    if (typeof token !== 'string' || !TOKEN_SHAPE.test(token)) {
       return failure('host/unauthorized', 'token is missing, unknown, or revoked');
     }
 
@@ -1374,33 +1458,36 @@ export function createActionDispatcher({
       return failure(VALIDATION_FAILED_CODE, `client.kind 必须是 ${CLIENT_KINDS.join(' / ')} 之一`);
     }
 
-    // ② 39 个之外的请求是主机侧的问题，不是参数错。
+    // ③ 39 个之外的请求是主机侧的问题，不是参数错。
     const row = typeof request.action === 'string' ? rows.get(request.action) : undefined;
     if (row === undefined) return failure(INTERNAL, `未知动作 ${String(request.action)}`);
 
-    // ③ 参数形状：只有一个码（B1）。Δ1 的级别白名单在这里，所以 `level:'session'` 先报形状错，
-    //    不会被下一步的越权码盖住（"显式拒绝"与"级别不对"是两件事，壳要能分开排查）。
+    // ④ 参数形状：只有一个码（B1）。Δ1 的级别白名单在这里，所以 `level:'session'` 先报形状错，
+    //    不会被越权码盖住（"显式拒绝"与"级别不对"是两件事，壳要能分开排查）。
     const problem = parseParams(row, request.params);
     if (problem !== null) return validationFailure(problem);
 
-    // ④ 提示只是提示：与绑定值冲突才是越权。`authorize` 会再解析一次——
-    //    那一条路径只在"提示真的带东西"时才走，普通请求一次都不多。
-    const hint = hintOf(request.params);
-    if (hint.scope !== undefined || hint.projectKey !== undefined) {
-      try {
-        clientRegistry.authorize(token, hint);
-      } catch (error) {
-        return authorizeFailure(error);
-      }
+    // ⑤ 作用域**只在这一次现取**（K6）：带着（已验过形状的）提示问唯一授权点，它的返回值既是
+    //    鉴权判定结果、也原样交给服务方法。提示与绑定值冲突在这里一次性判成
+    //    `session/scope-required`；没有第二次解析，也不由动作层另拼 `{level, projectKey}`。
+    let authorized;
+    try {
+      authorized = clientRegistry.authorize(token, hintOf(request.params));
+    } catch (error) {
+      return authorizeFailure(error);
+    }
+    const { scope, record } = authorized ?? {};
+    if (scope === null || typeof scope !== 'object') {
+      return failure('host/unauthorized', 'token is missing, unknown, or revoked');
     }
 
-    // ⑤ 处理器：缺席不假装成功；抛出来的才是主机内部异常。
+    // ⑥ 处理器：缺席不假装成功；抛出来的才是主机内部异常。
     //
     // 处理器返回的失败信封已经过 `serviceErrorCode()` 那一层包装（服务码如实透出），原样交回；
     // 一个**抛出去**的异常说明连结果都没拼出来，按 `host/internal` 报（500），不冒充领域失败。
     if (row.run === null) return unwired(row.action);
     try {
-      const result = await row.run(context(row, request, scope, client));
+      const result = await row.run(context(row, request, scope, client, record));
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         return failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }
