@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ClientRegistry, clientTokenOf } from '../host/client-registry.js';
 import { SCOPE_REQUIRED_CODE, TOKEN_HEADER } from '../host/protocol.js';
+import { createActionDispatcher } from '../host/actions.js';
 
 /**
  * U7 契约 §4.1 K3 + §9.1 第 12 条：payload 里的 `scope`/`projectKey` **只是提示**。
@@ -96,3 +100,90 @@ test('scope: the action entry point reads the token off the request and resolves
   assert.equal(clientTokenOf(requestWith('not-a-real-token', { header: false })), 'not-a-real-token');
   assert.throws(() => registry.scopeOf('not-a-real-token'), (error) => error.code === 'host/unauthorized');
 });
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+/** 动作面的一条请求（`/rpc` 信封）：令牌与请求体分开给，和线上一致。 */
+const actionRequest = (action, params, token) => ({
+  action,
+  params,
+  client: { kind: 'shell', pid: 9 },
+  token,
+});
+
+/**
+ * K6 装配断言（§3.1 v4-B / 陷阱二）：`host.status`、`sessions.list`、`serial_status`
+ * 三个读口都走 `listSessions({scope})`，作用域是**本次令牌现取**的那一个，
+ * 动作层不缓存、不自拼、不事后过滤。
+ */
+test('scope: assembly: host.status, sessions.list and serial_status all call listSessions({scope}) and never post-filter', async () => {
+  // `serial_status`（MCP 工具 1）映射到 `host.status`（§4.7 D1）：两者是同一个读口。
+  for (const action of ['host.status', 'sessions.list']) {
+    const clients = new ClientRegistry({ rootToken: rootToken() });
+    const projectToken = clients.register({ kind: 'mcp', projectKey: 'C:/work/a', agent: 'u10', pid: 7 }).token;
+    const seen = [];
+    const listed = [
+      { id: 'serial-log-1', project: 'C:/work/a', sessionType: 'serial', state: 'open' },
+      { id: 'serial-log-2', project: 'C:/work/b', sessionType: 'serial', state: 'open' },
+    ];
+    const service = {
+      // 服务侧按 scope 筛：动作层拿到的永远已经是本项目那一份。
+      listSessions: ({ scope } = {}) => {
+        seen.push(scope);
+        return scope.level === 'global' ? listed : listed.filter((entry) => entry.project === scope.projectKey);
+      },
+      findSerialSession: () => null,
+    };
+    const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service, host: {} } });
+
+    // ① 项目级令牌：只看到自己那个项目，两个项目各一条、返回 1 条。
+    const projectResult = await dispatcher.dispatch(actionRequest(action, {}, projectToken), { token: projectToken });
+    assert.equal(projectResult.ok, true, JSON.stringify(projectResult.error));
+    assert.equal(seen.length, 1, `${action}：listSessions 只被调用一次`);
+    assert.deepEqual({ ...seen[0] }, { level: 'project', projectKey: 'C:/work/a' }, `${action}：传下去的是令牌绑定的作用域`);
+    const sessions = action === 'host.status' ? projectResult.value.sessions : projectResult.value.sessions;
+    assert.equal(sessions.length, 1, `${action}：返回的就是服务给的那一份（没有第二遍过滤，也没有漏筛）`);
+    assert.equal(sessions[0].project, 'C:/work/a');
+
+    // ② root token（壳）：global 是令牌给的，不是动作层自拼的；两条都回来。
+    seen.length = 0;
+    const rootResult = await dispatcher.dispatch(actionRequest(action, {}, clients.rootToken), { token: clients.rootToken });
+    assert.equal(rootResult.ok, true, JSON.stringify(rootResult.error));
+    assert.deepEqual({ ...seen[0] }, { level: 'global' }, `${action}：壳的作用域同样来自令牌`);
+    assert.equal((action === 'host.status' ? rootResult.value.sessions : rootResult.value.sessions).length, 2);
+
+    // ③ 提示冲突是越权（session/scope-required），而且一次都不碰服务。
+    seen.length = 0;
+    const denied = await dispatcher.dispatch(
+      actionRequest(action, { projectKey: 'C:/work/b' }, projectToken),
+      { token: projectToken },
+    );
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error.code, SCOPE_REQUIRED_CODE);
+    assert.equal(seen.length, 0, `${action}：越权请求不许走到服务层`);
+  }
+});
+
+test('scope: assembly: the action layer never filters arrays and never caches a scope', () => {
+  // 结构断言（陷阱二的三条禁止）：去注释后，动作层里不许出现"拿全量再筛"或全局作用域常量。
+  const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  for (const banned of ['scopeLevel', 'dshSessionId']) {
+    assert.equal(source.includes(banned), false, `host/actions.js 不许出现 ${banned}：作用域只由令牌现取`);
+  }
+  // `GLOBAL_SCOPE` 只许出现在**端口占用判定**那一处：那是主机事实（谁占着 COM 口），
+  // 不是"调用方看得见什么"；读会话的动作一律用令牌现取的那个 scope。
+  const globalUses = source.split('\n').filter((line) => line.includes('GLOBAL_SCOPE') && !line.startsWith('import '));
+  assert.equal(globalUses.length, 1, 'GLOBAL_SCOPE 只许用在 ports.list 的占用判定');
+  assert.ok(globalUses[0].includes('listSessions({ scope: GLOBAL_SCOPE })'), '唯一那处是端口占用判定（读全机的"谁占着口"）');
+  // 唯一允许的 `.filter(` 是 `serial.read` 按行号游标挑行（那是分页，不是项目过滤）。
+  for (const line of source.split('\n').filter((text) => text.includes('.filter('))) {
+    assert.ok(line.includes('line.seq >= from'), `动作层不许对服务返回的数组做二次过滤：${line.trim()}`);
+  }
+  assert.equal(/resolveScope\(/.test(source), false, '动作层不自己拼 {level, projectKey}');
+  // 作用域只在一处现取：请求入口调过 `authorize`（`scopeOf` 只在注册表内部被问，动作层不自己解）。
+  assert.ok(source.includes('clientRegistry.authorize('), '请求入口必须经唯一授权点 take 作用域');
+  assert.equal(source.includes('.scopeOf('), false, '动作层不另调 scopeOf：那是第二条判据');
+});
+

@@ -12835,6 +12835,213 @@ window.__ModuleLoader__.load({
     }
     `;
     // @client-src:end
+    // @client-src:shell/tokens
+    // 壳的设计令牌（UI 规格 §7，壳自有）。
+    //
+    // 挂在 `.sh-root` 上、只此一份：`shell/window.html` 用它画外框，令牌桥
+    // （`client-src/lib/shell-tokens.js`）用它给沿用页面的 `--dsw-*` 取值。
+    // 值逐字取自 §7.1–§7.4，**不许**读任何 DSH 注入的变量——壳里没有 DSH。
+
+    /** §7.1 颜色（语义命名，深色单主题）。 */
+    const SHELL_TOKENS = Object.freeze({
+      /* 底色与文字 */
+      '--sh-bg-0': '#0E1013',
+      '--sh-bg-1': '#14161B',
+      '--sh-bg-2': '#1A1D24',
+      '--sh-bg-3': '#22262F',
+      '--sh-bg-4': '#2A2F3A',
+      '--sh-text-1': '#E7E9EC',
+      '--sh-text-2': '#A4AAB5',
+      '--sh-text-3': '#7C8290',
+      '--sh-text-on-accent': '#FFFFFF',
+      /* 强调 / 状态 */
+      '--sh-accent': '#4C8DFF',
+      '--sh-accent-hover': '#6BA1FF',
+      '--sh-accent-soft': 'rgba(76,141,255,.14)',
+      '--sh-success': '#35C08A',
+      '--sh-success-ink': '#6FD9AF',
+      '--sh-success-soft': 'rgba(53,192,138,.14)',
+      '--sh-warn': '#E0A02A',
+      '--sh-warn-ink': '#EFC060',
+      '--sh-warn-soft': 'rgba(224,160,42,.14)',
+      '--sh-danger': '#F2555A',
+      '--sh-danger-ink': '#FF8A8E',
+      '--sh-danger-soft': 'rgba(242,85,90,.14)',
+      /* 来源徽标（agent 紫 / 人工琥珀） */
+      '--sh-agent': '#A78BFA',
+      '--sh-agent-soft': 'rgba(167,139,250,.14)',
+      '--sh-human': '#E5A54B',
+      '--sh-human-soft': 'rgba(229,165,75,.14)',
+      /* 线、focus、遮罩 */
+      '--sh-border-1': 'rgba(255,255,255,.06)',
+      '--sh-border-2': 'rgba(255,255,255,.10)',
+      '--sh-border-3': 'rgba(255,255,255,.16)',
+      '--sh-focus': 'rgba(76,141,255,.55)',
+      '--sh-scrim': 'rgba(0,0,0,.55)',
+
+      /* §7.2 字号阶梯（复合 `font` 值，含字族引用） */
+      '--sh-font-11': '500 11px/16px var(--sh-font-ui)',
+      '--sh-font-12': '400 12px/18px var(--sh-font-ui)',
+      '--sh-font-12-strong': '500 12px/18px var(--sh-font-ui)',
+      '--sh-font-13': '400 13px/20px var(--sh-font-ui)',
+      '--sh-font-13-strong': '500 13px/20px var(--sh-font-ui)',
+      '--sh-font-14-strong': '500 14px/22px var(--sh-font-ui)',
+      '--sh-font-16-strong': '600 16px/24px var(--sh-font-ui)',
+      '--sh-font-mono-12': '500 12px/18px var(--sh-font-mono)',
+      '--sh-font-mono-11': '400 11px/16px var(--sh-font-mono)',
+      '--sh-font-ui': '"Inter","HarmonyOS Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif',
+      '--sh-font-mono': '"Cascadia Mono","JetBrains Mono",Consolas,ui-monospace,monospace',
+
+      /* §7.3 间距（2 4 6 8 12 16 20 24 32，序号即阶梯位） */
+      '--sh-space-1': '2px',
+      '--sh-space-2': '4px',
+      '--sh-space-3': '6px',
+      '--sh-space-4': '8px',
+      '--sh-space-5': '12px',
+      '--sh-space-6': '16px',
+      '--sh-space-7': '20px',
+      '--sh-space-8': '24px',
+      '--sh-space-9': '32px',
+      /* §7.3 圆角（4 6 8 12 16） */
+      '--sh-radius-1': '4px',
+      '--sh-radius-2': '6px',
+      '--sh-radius-3': '8px',
+      '--sh-radius-4': '12px',
+      '--sh-radius-5': '16px',
+      '--sh-radius-pill': '999px',
+      /* §7.3 阴影 / 发丝线 */
+      '--sh-shadow-1': '0 8px 24px rgba(0,0,0,.35), inset 0 0 0 .5px var(--sh-border-2)',
+      '--sh-shadow-2': '0 24px 64px rgba(0,0,0,.55), inset 0 0 0 .5px var(--sh-border-2)',
+      '--sh-shadow-3': '0 12px 32px rgba(0,0,0,.45)',
+      '--sh-hairline': '.5px',
+      /* §7.3 动效 */
+      '--sh-dur-1': '80ms',
+      '--sh-dur-2': '120ms',
+      '--sh-dur-3': '180ms',
+      '--sh-dur-4': '240ms',
+      '--sh-ease-out': 'cubic-bezier(.2,.8,.2,1)',
+      '--sh-ease-in-out': 'cubic-bezier(.4,0,.2,1)',
+
+      /* §7.4 布局常量 */
+      '--sh-titlebar-h': '48px',
+      '--sh-tabbar-h': '36px',
+      '--sh-actionrow-h': '32px',
+      '--sh-sidebar-w': '264px',
+      '--sh-sidebar-header-h': '40px',
+      '--sh-row-project': '28px',
+      '--sh-row-agent': '26px',
+      '--sh-row-session': '26px',
+      '--sh-indent': '14px',
+      '--sh-icon-1': '12px',
+      '--sh-icon-2': '14px',
+      '--sh-icon-3': '16px',
+      '--sh-control-h': '28px',
+      '--sh-z-menu': '20',
+      '--sh-z-dialog': '30',
+      '--sh-z-toast': '40',
+    });
+    // @client-src:end
+    // @client-src:lib/shell-tokens
+    // 令牌桥（UI 规格 §7.5）：让沿用的插件页面跟着壳的色板走，且不改插件一个字。
+    //
+    // 沿用的 14 个区块（pane / 日志墙 / 标签页 / 弹层）消费的是 `--dsl-*`，而
+    // `client-src/lib/panel-css.js` 把每个 `--dsl-*` 定义成 `var(--dsw-*)`（DSH 宿主变量）。
+    // 壳里没有 DSH 注入，那些 `--dsw-*` 会解析为空 → 底色透明、文字继承默认色，页面当场塌。
+    // 所以桥必须自己把 `--dsw-*` 一一定义出来，值全部落到壳令牌：**桥是取值方，不是转发方**。
+
+
+    /**
+     * §7.5 表的 `--dsw-*` 一行行照抄：左键是插件要的变量，右键是它的壳令牌。
+     * 单条来源（`panel-css.js` 的 `--dsl-*` 定义）由测试按文件实测，不在这里重抄。
+     */
+    const BRIDGE_TABLE = Object.freeze([
+      ['--dsw-alias-bg-base', '--sh-bg-0'],
+      ['--dsw-alias-bg-layer-1', '--sh-bg-1'],
+      ['--dsw-alias-bg-layer-2', '--sh-bg-2'],
+      ['--dsw-alias-bg-layer-3', '--sh-bg-3'],
+      // 这一条必须由桥给值：插件里 `--dsl-ai-soft` 的唯一兜底就是 bg-primary，DSH 里它已失效，
+      // 桥不给值 → `color-mix(...)` 拿不到底 → 计算的 `background` 无效 → AI 徽标底色透明。
+      ['--dsw-alias-bg-primary', '--sh-bg-1'],
+      ['--dsw-alias-label-primary', '--sh-text-1'],
+      ['--dsw-alias-label-secondary', '--sh-text-2'],
+      ['--dsw-alias-label-tertiary', '--sh-text-3'],
+      ['--dsw-alias-label-on-color', '--sh-text-on-accent'],
+      ['--dsw-alias-border-l1', '--sh-border-1'],
+      ['--dsw-alias-border-l2', '--sh-border-2'],
+      ['--dsw-alias-border-l3', '--sh-border-3'],
+      ['--dsw-alias-border-l4', '--sh-border-3'],
+      ['--dsw-alias-state-business-primary', '--sh-accent'],
+      ['--dsw-alias-button-primary-hover', '--sh-accent-hover'],
+      ['--dsw-alias-state-success-primary', '--sh-success'],
+      ['--dsw-alias-state-warn-primary', '--sh-warn'],
+      ['--dsw-alias-state-error-primary', '--sh-danger'],
+      ['--dsw-alias-interactive-bg-hover', '--sh-bg-2'],
+      ['--dsw-alias-json-tree-keyword', '--sh-agent'],
+      // 圆角：§7.5 的 4/6/8/12/16/16/16 即 --sh-radius-1…5、radius-5、radius-5。
+      ['--dsw-radius-xs', '--sh-radius-1'],
+      ['--dsw-radius-sm', '--sh-radius-3'],
+      ['--dsw-radius-md', '--sh-radius-4'],
+      ['--dsw-radius-lg', '--sh-radius-5'],
+      ['--dsw-radius-xl', '--sh-radius-5'],
+      ['--dsw-radius-panel', '--sh-radius-5'],
+      ['--dsw-elevation-soft', '--sh-shadow-1'],
+      ['--dsw-elevation-panel', '--sh-shadow-2'],
+      ['--dsw-elevation-prominent', '--sh-shadow-2'],
+      ['--dsw-font-family', '--sh-font-ui'],
+      ['--ds-font-family-code', '--sh-font-mono'],
+      // 6 个字体复合 token（UI-TYPOGRAPHY 在用，名字取自 docs/UI-TYPOGRAPHY.md 的阶梯表，§7.5 的
+      // 映射顺序是 14-strong / 16-strong / 14-strong / 13-strong / 12-strong / 11；空状态标题与
+      // 产品名共用 s-strong-14，所以这里只有 5 个名字，第 6 个条件由 xxxs-strong-11 补齐）：
+      ['--dsw-font-s-strong-14', '--sh-font-14-strong'],
+      ['--dsw-font-base-strong-16', '--sh-font-16-strong'],
+      ['--dsw-font-xs-strong-13', '--sh-font-13-strong'],
+      ['--dsw-font-xxs-strong-12', '--sh-font-12-strong'],
+      ['--dsw-font-xxxs-strong-11', '--sh-font-11'],
+      // 插件实际在用、但 §7.5 表未列的一条（`ui/log-view.js` 的告警文字）：桥的目标是
+      // "壳内所有 --dsw-* 都有值"，它落在同义的警告色上。
+      ['--dsw-alias-state-warning-primary', '--sh-warn'],
+    ]);
+
+    /**
+     * 只有这两处需要显式覆盖（§7.5 末行）：其余 `--dsl-*` 由上面的 `--dsw-*` 自动解析。
+     *   - 日志行高沿用现有 27px（§7.2 里 `--sh-font-mono-11` 也写的是 27px 行高）；
+     *   - 主按钮文字恒为白，不走别名——别名在浅色主题里会跟着翻。
+     */
+    const EXPLICIT_DSL = Object.freeze({
+      '--dsl-log-row-h': '27px',
+      '--dsl-on-primary': '#FFFFFF',
+    });
+
+    /** 壳令牌名单（测试用它核对"壳令牌一个不少"）。 */
+    const SHELL_TOKEN_NAMES = Object.freeze(Object.keys(SHELL_TOKENS));
+
+    /** 桥表所有左侧（`--dsw-*` / `--ds-font-*`）到壳令牌的映射，供测试与渲染共用。 */
+    const TOKEN_BRIDGE = Object.freeze(Object.fromEntries(BRIDGE_TABLE));
+
+    /** 把桥表渲染成一段声明体。 */
+    function renderTokenBridge() {
+      const lines = [];
+      for (const [token, target] of BRIDGE_TABLE) {
+        const value = SHELL_TOKENS[target];
+        if (typeof value !== 'string') throw new Error(`token bridge: ${token} maps to unknown ${target}`);
+        lines.push(`  ${token}: ${value};`);
+      }
+      for (const [token, value] of Object.entries(EXPLICIT_DSL)) lines.push(`  ${token}: ${value};`);
+      return lines.join('\n');
+    }
+
+    /**
+     * 桥的 CSS：`.sh-root` 上的 `--sh-*`（壳自己画外框用）+ `--dsw-*` / `--dsl-*`（沿用页面用）。
+     * 同一份根上两层一起声明，插件页面无论挂多深都继承得到。
+     */
+    const SHELL_TOKEN_CSS = [
+      '.sh-root {',
+      // 每个 --sh-* 都带一条同名兜底：只加载桥也能自洽，不依赖 window.html 里那份声明。
+      ...Object.entries(SHELL_TOKENS).map(([token, value]) => `  ${token}: var(${token}, ${value});`),
+      renderTokenBridge(),
+      '}',
+    ].join('\n');
+    // @client-src:end
 
     // @client-src:ui/glyphs
     // Presentational SVG glyphs for the panel chrome.
@@ -21776,6 +21983,10 @@ window.__ModuleLoader__.load({
         onKeyDown: event => handlePanelKeyDown(event, t, logModel, logSnapshot),
       },
         h('style', null, PANEL_CSS),
+        // U32：令牌桥（UI §7.5）。紧跟面板样式，`--dsw-*` 落在壳令牌上；壳外（DSH 宿主自己给
+        // --dsw-*）不挂，免得把宿主的主题抢掉。`--dsl-*` 的唯一来源仍是上面的 PANEL_CSS。
+        shellSeam === null ? null : h('style', null, SHELL_TOKEN_CSS),
+        // U29：只读态与顶栏 ⏻ 的两条样式（跟在令牌桥之后：它读的是 `--dsw-*`，得先有值）。
         h('style', null, QUIT_CSS),
         h('div', { className: appClasses.join(' ') },
           renderAppbar(t, logSnapshot, logModel),

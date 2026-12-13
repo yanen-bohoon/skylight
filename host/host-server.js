@@ -1,0 +1,539 @@
+/**
+ * 主机自己的 HTTP/WS 服务器（§4.1 端点表）。
+ *
+ * 只做传输：监听 `127.0.0.1` 的临时端口（内核分配，实际端口只出现在发现文件里）、解析请求、
+ * 挑令牌、把动作交给 `host/actions.js` 的分派器，再把结果包成 §4.1 的信封。路由知识只有四条：
+ * `/health` 免 token、`/rpc` 要 token、`/client/register` 只认 root token、`/events` 是 WS upgrade
+ * （`?token=`）。业务判断一律不在这里。
+ *
+ * `clientTokenOf(req)` 是**本文件内的纯读取辅助函数**（§4.1 v5-3）：只提取、不校验、不查表、
+ * 不抛越权错，缺失返回 `undefined`。校验与解析交给 `client-registry.scopeOf()`，那是唯一授权点。
+ *
+ * L4：只 import L0–L3（外加 `ws` 这一个传输库，与 `host/stream.js` 的挂载方式相同）。
+ */
+
+import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ENDPOINTS,
+  HOST_LISTEN_HOST,
+  HOST_LISTEN_PORT,
+  PROTOCOL_VERSION,
+  TOKEN_HEADER,
+  TOKEN_QUERY,
+  VALIDATION_FAILED_CODE,
+} from './protocol.js';
+import { failure, operationErrorMessage } from './operation-result.js';
+import { resolveProjectKey } from './project-scope.js';
+import { registerSerialLogStream } from './stream.js';
+import { registerSshTerminalStream } from './ssh-terminal-stream.js';
+
+/** HTTP 状态（§4.1）：成功 200 / 领域失败 400 / 令牌不对 401 / 主机内部异常 500。 */
+export const STATUS_OK = 200;
+export const STATUS_BAD_REQUEST = 400;
+export const STATUS_UNAUTHORIZED = 401;
+export const STATUS_NOT_FOUND = 404;
+export const STATUS_INTERNAL = 500;
+
+/** 令牌不对的码（`client-registry.scopeOf` 的同一个码）。 */
+const UNAUTHORIZED_CODE = 'host/unauthorized';
+
+/** 主机侧"这不是客户端的问题"的码（与 `host/actions.js` 一致）。 */
+const INTERNAL = 'host/internal';
+
+/** 请求体上限：`/rpc` 与 `/client/register` 都是小的 JSON 文档。 */
+const MAX_BODY_BYTES = 1024 * 1024;
+
+/** `/client/register` 只接受这两种 kind（§4.1 端点表；`shell` 用 root token，不注册）。 */
+const REGISTRABLE_KINDS = Object.freeze(['mcp', 'cli']);
+
+/* ─────────────────────────── 纯读取与状态映射 ─────────────────────────── */
+
+/**
+ * 一次请求自带的原始令牌，**只提取、不校验、不查表、不抛**（§4.1 v5-3）。
+ *
+ * `/rpc`/`/client/register` 取请求头；`/events`（浏览器不能给 WS 设自定义头）取 `?token=`。
+ * 缺失、类型不对、URL 解析失败一律 `undefined`——"这块令牌行不行"不是这个函数的职责。
+ *
+ * @param {{ headers?: object, url?: unknown } | null | undefined} request
+ * @returns {string | undefined}
+ */
+export function clientTokenOf(request) {
+  const headers = request?.headers;
+  let header;
+  if (typeof headers?.get === 'function') header = headers.get(TOKEN_HEADER);
+  else if (headers !== null && typeof headers === 'object') {
+    header = Object.entries(headers).find(([name]) => name.toLowerCase() === TOKEN_HEADER)?.[1];
+  }
+  // 数组（Node 对重复头给数组）不是一块令牌：不猜、不拼。
+  if (typeof header === 'string' && header !== '') return header;
+
+  const url = request?.url;
+  if (typeof url === 'string' || url instanceof URL) {
+    try {
+      const query = new URL(String(url), 'http://127.0.0.1').searchParams.get(TOKEN_QUERY);
+      if (typeof query === 'string' && query !== '') return query;
+    } catch {
+      // 非法 URL 就是"没带令牌"，不是错误。
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 动作结果 → HTTP 状态（§4.1）。
+ *
+ * `host/unauthorized` 是令牌不对（401）；`host/internal` 是主机自己的缺陷（500）；其余失败都是
+ * 领域失败（400）——参数错、越权、"找不到会话"这些答案是调用方该处理的。
+ */
+export function actionHttpStatus(result) {
+  if (result?.ok === true) return STATUS_OK;
+  const code = result?.error?.code;
+  if (code === UNAUTHORIZED_CODE) return STATUS_UNAUTHORIZED;
+  if (code === INTERNAL) return STATUS_INTERNAL;
+  return STATUS_BAD_REQUEST;
+}
+
+/** 主机代码版本（`package.json`），只用于诊断，不参与判定（§3.2）。 */
+export function hostVersion() {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const manifest = JSON.parse(readFileSync(path.join(here, '..', 'package.json'), 'utf8'));
+    return typeof manifest?.version === 'string' ? manifest.version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/** 令牌不对的固定文案：不带任何令牌片段（§6 安全复核）。 */
+const unauthorizedFailure = () => failure(UNAUTHORIZED_CODE, 'token is missing, unknown, or revoked');
+
+/** 路径部分；坏 URL 按 `/` 处理（交给下面的 404）。 */
+function pathnameOf(request) {
+  try {
+    return new URL(request?.url ?? '/', 'http://127.0.0.1').pathname;
+  } catch {
+    return '/';
+  }
+}
+
+/** 以小写 JSON 回一条响应；回环、一问一答，一律关连接。 */
+function sendJson(response, status, body) {
+  const text = JSON.stringify(body);
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+    connection: 'close',
+  });
+  response.end(text);
+}
+
+/** 读满一个请求体；超上限按参数问题拒（由路由兜成 400）。 */
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    request.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error('请求体过大'), { code: VALIDATION_FAILED_CODE }));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    request.on('error', reject);
+  });
+}
+
+/** `/events` 握手查询串 → 订阅参数（§4.1）；非法值一律 `undefined`，由 U8 按"缺省"处理。 */
+function eventsQueryOf(request) {
+  try {
+    const params = new URL(request?.url ?? '/', 'http://127.0.0.1').searchParams;
+    const integer = (value) => (value !== null && /^\d+$/.test(value) ? Number(value) : undefined);
+    const text = (value) => (value !== null && value !== '' ? value : undefined);
+    return {
+      since: integer(params.get('since')),
+      client: text(params.get('client')),
+      shellPid: integer(params.get('shellPid')),
+      window: params.get('window') === 'open' ? 'open' : params.get('window') === 'hidden' ? 'hidden' : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** 拒绝一次 upgrade：WS 握手阶段没有 JSON body，只能写一行状态行再销毁 socket。 */
+function rejectUpgrade(socket, status) {
+  const reason = status === STATUS_UNAUTHORIZED
+    ? 'Unauthorized'
+    : status === STATUS_NOT_FOUND ? 'Not Found' : 'Forbidden';
+  try {
+    socket.write?.(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  } finally {
+    socket.destroy?.();
+  }
+}
+
+/* ─────────────────────────── 服务器 ─────────────────────────── */
+
+/**
+ * 建主机服务器。组合根（`app/main.mjs`）只负责起与关，端口由内核分配。
+ *
+ * @param {{
+ *   dispatcher?: object | null,      动作分派器（`host/actions.js`）；缺席时 /rpc 一律 500
+ *   clientRegistry?: object | null,  令牌 → 作用域的绑定表（/client/register 与鉴权都用它）
+ *   service?: object | null,         会话服务（两条流的订阅方）
+ *   events?: object | null,          U8 事件总线（`subscribe({since})` 给首帧 reset + 回放）
+ *   WebSocketServer?: Function | null `ws` 的 WebSocketServer（默认懒加载）
+ *   host?: (() => object) | object,  宿主状态读取器（`state` / `pid` / `startedAt`）
+ *   version?: string,                主机代码版本（缺省读 package.json）
+ *   listenHost?: string, port?: number 监听地址与端口（默认 127.0.0.1:0）
+ *   now?: () => number,              启动时刻
+ *   log?: (message: string) => void, 诊断出口
+ * }} [options]
+ */
+export function createHostServer({
+  dispatcher = null,
+  clientRegistry = null,
+  service = null,
+  events = null,
+  WebSocketServer = null,
+  host = () => ({}),
+  version = null,
+  listenHost = HOST_LISTEN_HOST,
+  port = HOST_LISTEN_PORT,
+  now = Date.now,
+  log = (message) => console.warn(message),
+} = {}) {
+  const startedAt = now();
+  const codeVersion = version ?? hostVersion();
+  const sockets = new Set();
+  // 挂上来的 upgrade 路由：`/events` 是本文件的，两条流是传输层自己的。
+  const upgradeRoutes = new Map();
+  let streamDisposers = [];
+  // 壳自报的连接（§3.2 `shell`）：attached = 至少一条 `client=shell` 的 /events 连接在。
+  const shellConnections = new Set();
+  let attachedShell = null;
+  let hostState = 'starting';
+  let server = null;
+  let listening = null;
+  let wsServer = null;
+
+  /* ── 宿主状态 ── */
+
+  function hostSnapshot() {
+    const reported = typeof host === 'function' ? host() : host;
+    return {
+      state: typeof reported?.state === 'string' ? reported.state : hostState,
+      pid: Number.isInteger(reported?.pid) ? reported.pid : process.pid,
+      startedAt: Number.isFinite(reported?.startedAt) ? reported.startedAt : startedAt,
+    };
+  }
+
+  /** `shell` 三字段（§3.2）：`attached` 由连接数定，`pid`/`windowOpen` 由壳在握手时自报。 */
+  function shellStatus() {
+    return {
+      attached: shellConnections.size > 0,
+      pid: Number.isInteger(attachedShell?.pid) ? attachedShell.pid : null,
+      windowOpen: attachedShell?.windowOpen === true,
+    };
+  }
+
+  /* ── 鉴权（唯一授权点：client-registry） ── */
+
+  /** `clientTokenOf` 之后的一步：只问注册表，不自己比字符串、不查第二次。 */
+  function scopeOfToken(token) {
+    try {
+      return clientRegistry?.scopeOf?.(token) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /* ── 四个路由 ── */
+
+  function handleHealth(response) {
+    const snapshot = hostSnapshot();
+    sendJson(response, STATUS_OK, {
+      ok: true,
+      pid: snapshot.pid,
+      state: snapshot.state,
+      startedAt: snapshot.startedAt,
+      protocol: PROTOCOL_VERSION,
+      version: codeVersion,
+    });
+  }
+
+  async function handleRpc(request, response) {
+    const token = clientTokenOf(request);
+    let body;
+    try {
+      const raw = await readBody(request);
+      body = raw === '' ? {} : JSON.parse(raw);
+    } catch {
+      // 非法 JSON 是请求形状问题；先看令牌，免得无令牌的调用方从错误里读出参数规则。
+      if (token === undefined) return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '请求体不是合法的 JSON'));
+    }
+    if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
+      return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
+    }
+    const result = await dispatcher.dispatch(body, { token });
+    return sendJson(response, actionHttpStatus(result), result);
+  }
+
+  async function handleRegister(request, response) {
+    const token = clientTokenOf(request);
+    // 注册只验 root token（§4.1 K3 第 5 条）：用唯一授权点判，不自己比字符串。
+    const scope = scopeOfToken(token);
+    if (scope === null || scope.level !== 'global') {
+      return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
+    }
+
+    let body;
+    try {
+      body = JSON.parse(await readBody(request));
+    } catch {
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '请求体不是合法的 JSON'));
+    }
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '注册请求体必须是一个对象'));
+    }
+    if (!REGISTRABLE_KINDS.includes(body.kind)) {
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, `kind 必须是 ${REGISTRABLE_KINDS.join(' 或 ')}`));
+    }
+    if (body.agent !== undefined && body.agent !== null && typeof body.agent !== 'string') {
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, 'agent 必须是字符串'));
+    }
+    if (body.pid !== undefined && body.pid !== null && !Number.isInteger(body.pid)) {
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, 'pid 必须是整数'));
+    }
+    // U7 裁定 A：端点层的 `project?` 别名成 `projectKey`（`register()` 入参保持 projectKey）。
+    // 缺省落 `uncategorized`——"没给"不是"全部项目"，也不是错误。
+    let projectKey;
+    try {
+      projectKey = resolveProjectKey(body.projectKey ?? body.project);
+    } catch (error) {
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
+    }
+    try {
+      const registered = clientRegistry.register({
+        kind: body.kind,
+        projectKey,
+        agent: body.agent ?? null,
+        pid: body.pid ?? null,
+      });
+      // 响应只有这三件：令牌绝不回显在错误里，也不带进别的字段。
+      return sendJson(response, STATUS_OK, {
+        clientId: registered.clientId,
+        token: registered.token,
+        scope: { level: 'project', projectKey },
+      });
+    } catch (error) {
+      return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, operationErrorMessage(error)));
+    }
+  }
+
+  /** `/events`：WS upgrade，`?token=` 鉴权；首帧 reset 与回放由 U8 的 `subscribe()` 保证。 */
+  async function handleEventsUpgrade(request, socket, head) {
+    const scope = scopeOfToken(clientTokenOf(request));
+    if (scope === null) return rejectUpgrade(socket, STATUS_UNAUTHORIZED);
+    if (events === null || typeof events?.subscribe !== 'function') return rejectUpgrade(socket, STATUS_INTERNAL);
+
+    const query = eventsQueryOf(request);
+    wsServer ??= new (await loadWebSocketServer(WebSocketServer))({ noServer: true });
+    wsServer.handleUpgrade(request, socket, head, (ws) => {
+      // 壳自报 `client=shell&shellPid=<pid>&window=open|hidden`：主机只记录、不遥控窗口。
+      const isShell = query.client === 'shell';
+      if (isShell) {
+        shellConnections.add(ws);
+        if (Number.isInteger(query.shellPid) || query.window !== undefined) {
+          attachedShell = { pid: query.shellPid ?? null, windowOpen: query.window === 'open' };
+        }
+      }
+      const cleanup = () => {
+        if (!isShell) return;
+        shellConnections.delete(ws);
+        if (shellConnections.size === 0) attachedShell = null;
+      };
+      ws.on?.('close', cleanup);
+      ws.on?.('error', cleanup);
+      // 订阅参数原样透传；首帧 `sessions.reset`、回放窗口、256 KiB 截断都是 U8 的事。
+      for (const frame of events.subscribe({ since: query.since, scope })) {
+        try {
+          ws.send(JSON.stringify(frame));
+        } catch {
+          // 对端已经走了：close/error 会收尾。
+          break;
+        }
+      }
+    });
+  }
+
+  /* ── upgrade 分发 ── */
+
+  /** 传输层要的 `webServer.registerUpgrade` 形状（`host/stream.js` / `ssh-terminal-stream.js` 的契约）。 */
+  const webServerAdapter = {
+    registerUpgrade: ({ path: routePath, handler }) => {
+      upgradeRoutes.set(routePath, handler);
+      return () => {
+        if (upgradeRoutes.get(routePath) === handler) upgradeRoutes.delete(routePath);
+      };
+    },
+  };
+
+  /**
+   * 把两条既有流挂到本服务器上：它们**原样工作**，只把"鉴权"接到同一把令牌上
+   * （`clientTokenOf` → `scopeOf`）。流也是读，作用域由令牌给，查询串里的 key 不生效。
+   */
+  function mountStreams(WebSocketServerClass) {
+    if (service === null || typeof service !== 'object') return [];
+    const connection = {
+      async admitConnection(request) {
+        const scope = scopeOfToken(clientTokenOf(request));
+        if (scope === null) return { rejection: STATUS_UNAUTHORIZED };
+        return { peer: null, release: () => {} };
+      },
+    };
+    const disposers = [];
+    if (typeof service.subscribe === 'function') {
+      disposers.push(registerSerialLogStream({
+        webServer: webServerAdapter,
+        connection,
+        service,
+        WebSocketServer: WebSocketServerClass,
+        resolveCallerScope: () => undefined,
+      }));
+    }
+    if (typeof service.subscribeTerminal === 'function') {
+      disposers.push(registerSshTerminalStream({
+        webServer: webServerAdapter,
+        connection,
+        service,
+        WebSocketServer: WebSocketServerClass,
+        resolveCallerScope: () => undefined,
+      }));
+    }
+    return disposers;
+  }
+
+  async function onUpgrade(request, socket, head) {
+    const route = upgradeRoutes.get(pathnameOf(request));
+    if (route === undefined) return rejectUpgrade(socket, STATUS_NOT_FOUND);
+    try {
+      await route(request, socket, head);
+    } catch (error) {
+      log(`[host] upgrade 处理失败：${operationErrorMessage(error)}`);
+      rejectUpgrade(socket, STATUS_INTERNAL);
+    }
+  }
+
+  /* ── 路由 ── */
+
+  async function route(request, response) {
+    const pathname = pathnameOf(request);
+    if (request.method === 'GET' && pathname === ENDPOINTS.HEALTH) return handleHealth(response);
+    if (request.method === 'POST' && pathname === ENDPOINTS.RPC) return handleRpc(request, response);
+    if (request.method === 'POST' && pathname === ENDPOINTS.CLIENT_REGISTER) return handleRegister(request, response);
+    // `/mcp` 由 U21 接；`/events` 与两条流是 upgrade，不走这里。
+    return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, `没有这个路由：${request.method} ${pathname}`));
+  }
+
+  /* ── 起 / 关 ── */
+
+  /** 起监听：`127.0.0.1:0`，返回内核分配的端口（只进发现文件，§4.1）。幂等。 */
+  async function listen() {
+    if (server !== null) return listening;
+    const WebSocketServerClass = await loadWebSocketServer(WebSocketServer);
+    streamDisposers = mountStreams(WebSocketServerClass);
+    upgradeRoutes.set(ENDPOINTS.EVENTS, handleEventsUpgrade);
+
+    const created = http.createServer((request, response) => {
+      route(request, response).catch((error) => {
+        try {
+          sendJson(response, STATUS_INTERNAL, failure(INTERNAL, operationErrorMessage(error)));
+        } catch {
+          // 对端已经走了。
+        }
+      });
+    });
+    server = created;
+    created.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    created.on('upgrade', (request, socket, head) => { void onUpgrade(request, socket, head); });
+    created.on('clientError', (_error, socket) => socket.destroy?.());
+
+    await new Promise((resolve, reject) => {
+      created.once('error', reject);
+      created.listen(port, listenHost, resolve);
+    });
+    listening = created.address().port;
+    // 监听器不拖住进程：进程什么时候退由 S4 决定，不是"还有一条连接"。
+    created.unref?.();
+    return listening;
+  }
+
+  /** 关服务器：先撤传输路由，再断连接，最后 close。幂等。 */
+  async function close() {
+    for (const dispose of streamDisposers) {
+      try {
+        dispose();
+      } catch {
+        // 关不掉的传输层不许挡住关主机。
+      }
+    }
+    streamDisposers = [];
+    upgradeRoutes.clear();
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+    shellConnections.clear();
+    attachedShell = null;
+    if (server === null) return;
+    const closing = server;
+    server = null;
+    await new Promise((resolve) => {
+      closing.close?.(() => resolve());
+      // 已经 destroy 的 socket 不会再回调；兜一层，别把关闭流程挂住。
+      setTimeout(resolve, 1000).unref?.();
+    });
+    listening = null;
+  }
+
+  return {
+    get port() { return listening; },
+    get url() { return listening === null ? null : `http://${listenHost}:${listening}`; },
+    listen,
+    close,
+    /**
+     * 补上分派器（组合根先起服务器、后建分派器时用）。
+     *
+     * `/rpc` 在**第一次请求之前**装好即可：服务器在 `listen()` 之后才受理，这里早于它。
+     */
+    attach({ dispatcher: wired } = {}) {
+      if (wired !== null && wired !== undefined) dispatcher = wired;
+    },
+    /** 宿主状态机（U5 写）：`starting` / `running` / `stopping` / `stopped`。 */
+    setState(state) { hostState = state; },
+    shellStatus,
+    /** 给分派器用的宿主绑定（`host.status` 的 `shell` 与宿主三字段）。 */
+    bindings: {
+      shellStatus,
+      hostStatus: () => ({ ...hostSnapshot(), shell: shellStatus() }),
+    },
+    /** 供测试与诊断观察：当前挂载的 upgrade 路由。 */
+    upgradePaths: () => [...upgradeRoutes.keys()],
+  };
+
+  /** `ws` 只在真起服务器时才加载：单测分派器不需要它。 */
+  async function loadWebSocketServer(explicit) {
+    if (typeof explicit === 'function') return explicit;
+    const module = await import('ws');
+    return module.WebSocketServer ?? module.default?.WebSocketServer;
+  }
+}

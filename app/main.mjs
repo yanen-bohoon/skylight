@@ -3,6 +3,10 @@ import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { join } from 'node:path';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
+import { createHostServer, hostVersion } from '../host/host-server.js';
+import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
@@ -409,6 +413,10 @@ export async function createMainHost({
   acquire,
   spawn,
   listen = defaultListen,
+  /** 动作面的 HTTP 服务器（U10）：缺省 `createHostServer`，测试可换桩。 */
+  createServer,
+  /** 真实服务装配（`app/services.mjs`）：缺省就是生产装配，测试可整体替换成替身。 */
+  services = createHostServices,
   probeHealth,
   readLock,
   isProcessAlive,
@@ -419,6 +427,8 @@ export async function createMainHost({
     throw new TypeError('app/main.mjs only knows --shell=never|auto');
   }
   const paths = resolveLockPaths({ directory });
+  // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
+  const clients = new DefaultClientRegistry({ rootToken: token, now });
   const host = {
     state: 'starting',
     pid: process.pid,
@@ -427,10 +437,13 @@ export async function createMainHost({
     shellMode,
     token,
     paths,
-    // 只 new：锁 → 注册表 → 事件 → 审计占位。服务留空（U9/U13 接），HTTP 路由 U10 接。
+    // 只 new：锁 → 注册表（会话）→ 注册表（令牌）→ 事件 → 动作面 → HTTP 服务器。
+    // 服务留空占位（U9/U13 接），动作面先把 39 个名字与信封立起来。
     lock: null,
     registry: new SessionRegistry(),
+    clients,
     events: new HostEvents({ now }),
+    dispatcher: null,
     serial: null,
     ssh: null,
     audit: { enabled: false },
@@ -474,6 +487,47 @@ export async function createMainHost({
   }
 
   const announcement = createAnnouncement({ directory, token, lock: paths.lockFile, now });
+
+  // ③ 真实服务（§2.1 L5）：缺省装配 `app/services.mjs`（生产就是它），测试可换替身或显式
+  //    `services: null`（U5 的启动顺序用例只看迁移/锁与占位）。这里**不造 null 占位**：
+  //    `services: null` 是测试明确要的"没有服务"，不是生产的默认。
+  const wired = typeof services === 'function' ? services({ warn, now, env, dataDir, logsDir }) : (services ?? null);
+  if (wired !== null) {
+    host.services = wired;
+    host.serial = wired.sessions ?? null;
+    host.logArchive = wired.logs?.archive ?? null;
+    host.profiles = wired.profiles ?? null;
+    host.commandGuard = wired.guard ?? null;
+    host.ssh = wired.ssh ?? null;
+    for (const missing of wired.unavailable ?? []) warn(`[host] 服务未装配：${missing}`);
+  }
+
+  // ④ 动作面 + HTTP 服务器：先接好服务、再监听，最后才宣告 URL。
+  //    `/events` 要读会话投影，`/serialLog/stream` 要订阅会话，所以 `service` 传同一个会话服务。
+  const http = createServer === undefined
+    ? createHostServer({
+      clientRegistry: clients,
+      service: wired?.sessions ?? null,
+      events: host.events,
+      host: () => ({ state: host.state, pid: process.pid, startedAt: host.startedAt, version: hostVersion() }),
+      log: warn,
+    })
+    : createServer({ clientRegistry: clients, events: host.events, now });
+  host.dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: wired ?? {},
+    bindings: {
+      hostStatus: () => ({ ...http.bindings.hostStatus(), version: hostVersion() }),
+      // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 对非 shell
+      // 客户端已经给 `host/human-only`，关闭中再来的给 `host/shutting-down`——都由 U5 判。
+      shutdown: ({ client, reason }) => host.shutdown.request(client, { reason }),
+    },
+    now,
+  });
+  http.attach?.({ dispatcher: host.dispatcher });
+  host.http = http;
+  host.httpPort = await http.listen();
+
   // 管道监听本身就是锁：先绑上，再写"尸检线索"与发现文件。
   host.lock = { state: 'bound', mode: acquired?.mode ?? 'spawn', pid: acquired?.pid ?? process.pid };
   host.server = await listen({
@@ -519,10 +573,22 @@ export async function createMainHost({
 
 async function closeShared(host, announcement, logsDir, lockFile, warn) {
   if (host.state === 'stopped') return;
+  // 先关对外入口（HTTP + WS），再关管道：客户端先看到"连不上"，而不是半开的连接。
+  try {
+    await host.http?.close?.();
+  } catch (error) {
+    warn(`[host] HTTP 关闭失败：${error?.code ?? error?.message ?? error}`);
+  }
   try {
     await host.server?.close?.();
   } catch (error) {
     warn(`[host] 管道关闭失败：${error?.code ?? error?.message ?? error}`);
+  }
+  // 服务最后收尾：会话先关完（S3 已经做过），这里放掉归档定时器与订阅。
+  try {
+    await host.services?.dispose?.();
+  } catch (error) {
+    warn(`[host] 服务收尾失败：${error?.code ?? error?.message ?? error}`);
   }
   await announcement.clear();
   await clearOwnLeases(logsDir);
