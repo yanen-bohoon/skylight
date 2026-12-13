@@ -236,6 +236,13 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'model/optimistic-ops',
     file: 'client-src/model/optimistic-ops.js',
   }),
+  // U28：关闭会话（P5 乐观）。它 import U31 的乐观引擎，而 `ui/tree`（更早的生成区）引用
+  // 它的导出——引用都只在函数体里，区域表把它放在 `model/optimistic-ops` 之后，
+  // 它自己的顶层常量（`OPTIMISTIC_*`）才不会在求值顺序上踩 TDZ。
+  Object.freeze({
+    id: 'ui/close',
+    file: 'client-src/ui/close.js',
+  }),
 ]);
 
 const OPEN = id => `    // @client-src:${id}`;
