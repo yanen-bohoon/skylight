@@ -12835,6 +12835,213 @@ window.__ModuleLoader__.load({
     }
     `;
     // @client-src:end
+    // @client-src:shell/tokens
+    // 壳的设计令牌（UI 规格 §7，壳自有）。
+    //
+    // 挂在 `.sh-root` 上、只此一份：`shell/window.html` 用它画外框，令牌桥
+    // （`client-src/lib/shell-tokens.js`）用它给沿用页面的 `--dsw-*` 取值。
+    // 值逐字取自 §7.1–§7.4，**不许**读任何 DSH 注入的变量——壳里没有 DSH。
+
+    /** §7.1 颜色（语义命名，深色单主题）。 */
+    const SHELL_TOKENS = Object.freeze({
+      /* 底色与文字 */
+      '--sh-bg-0': '#0E1013',
+      '--sh-bg-1': '#14161B',
+      '--sh-bg-2': '#1A1D24',
+      '--sh-bg-3': '#22262F',
+      '--sh-bg-4': '#2A2F3A',
+      '--sh-text-1': '#E7E9EC',
+      '--sh-text-2': '#A4AAB5',
+      '--sh-text-3': '#7C8290',
+      '--sh-text-on-accent': '#FFFFFF',
+      /* 强调 / 状态 */
+      '--sh-accent': '#4C8DFF',
+      '--sh-accent-hover': '#6BA1FF',
+      '--sh-accent-soft': 'rgba(76,141,255,.14)',
+      '--sh-success': '#35C08A',
+      '--sh-success-ink': '#6FD9AF',
+      '--sh-success-soft': 'rgba(53,192,138,.14)',
+      '--sh-warn': '#E0A02A',
+      '--sh-warn-ink': '#EFC060',
+      '--sh-warn-soft': 'rgba(224,160,42,.14)',
+      '--sh-danger': '#F2555A',
+      '--sh-danger-ink': '#FF8A8E',
+      '--sh-danger-soft': 'rgba(242,85,90,.14)',
+      /* 来源徽标（agent 紫 / 人工琥珀） */
+      '--sh-agent': '#A78BFA',
+      '--sh-agent-soft': 'rgba(167,139,250,.14)',
+      '--sh-human': '#E5A54B',
+      '--sh-human-soft': 'rgba(229,165,75,.14)',
+      /* 线、focus、遮罩 */
+      '--sh-border-1': 'rgba(255,255,255,.06)',
+      '--sh-border-2': 'rgba(255,255,255,.10)',
+      '--sh-border-3': 'rgba(255,255,255,.16)',
+      '--sh-focus': 'rgba(76,141,255,.55)',
+      '--sh-scrim': 'rgba(0,0,0,.55)',
+
+      /* §7.2 字号阶梯（复合 `font` 值，含字族引用） */
+      '--sh-font-11': '500 11px/16px var(--sh-font-ui)',
+      '--sh-font-12': '400 12px/18px var(--sh-font-ui)',
+      '--sh-font-12-strong': '500 12px/18px var(--sh-font-ui)',
+      '--sh-font-13': '400 13px/20px var(--sh-font-ui)',
+      '--sh-font-13-strong': '500 13px/20px var(--sh-font-ui)',
+      '--sh-font-14-strong': '500 14px/22px var(--sh-font-ui)',
+      '--sh-font-16-strong': '600 16px/24px var(--sh-font-ui)',
+      '--sh-font-mono-12': '500 12px/18px var(--sh-font-mono)',
+      '--sh-font-mono-11': '400 11px/16px var(--sh-font-mono)',
+      '--sh-font-ui': '"Inter","HarmonyOS Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif',
+      '--sh-font-mono': '"Cascadia Mono","JetBrains Mono",Consolas,ui-monospace,monospace',
+
+      /* §7.3 间距（2 4 6 8 12 16 20 24 32，序号即阶梯位） */
+      '--sh-space-1': '2px',
+      '--sh-space-2': '4px',
+      '--sh-space-3': '6px',
+      '--sh-space-4': '8px',
+      '--sh-space-5': '12px',
+      '--sh-space-6': '16px',
+      '--sh-space-7': '20px',
+      '--sh-space-8': '24px',
+      '--sh-space-9': '32px',
+      /* §7.3 圆角（4 6 8 12 16） */
+      '--sh-radius-1': '4px',
+      '--sh-radius-2': '6px',
+      '--sh-radius-3': '8px',
+      '--sh-radius-4': '12px',
+      '--sh-radius-5': '16px',
+      '--sh-radius-pill': '999px',
+      /* §7.3 阴影 / 发丝线 */
+      '--sh-shadow-1': '0 8px 24px rgba(0,0,0,.35), inset 0 0 0 .5px var(--sh-border-2)',
+      '--sh-shadow-2': '0 24px 64px rgba(0,0,0,.55), inset 0 0 0 .5px var(--sh-border-2)',
+      '--sh-shadow-3': '0 12px 32px rgba(0,0,0,.45)',
+      '--sh-hairline': '.5px',
+      /* §7.3 动效 */
+      '--sh-dur-1': '80ms',
+      '--sh-dur-2': '120ms',
+      '--sh-dur-3': '180ms',
+      '--sh-dur-4': '240ms',
+      '--sh-ease-out': 'cubic-bezier(.2,.8,.2,1)',
+      '--sh-ease-in-out': 'cubic-bezier(.4,0,.2,1)',
+
+      /* §7.4 布局常量 */
+      '--sh-titlebar-h': '48px',
+      '--sh-tabbar-h': '36px',
+      '--sh-actionrow-h': '32px',
+      '--sh-sidebar-w': '264px',
+      '--sh-sidebar-header-h': '40px',
+      '--sh-row-project': '28px',
+      '--sh-row-agent': '26px',
+      '--sh-row-session': '26px',
+      '--sh-indent': '14px',
+      '--sh-icon-1': '12px',
+      '--sh-icon-2': '14px',
+      '--sh-icon-3': '16px',
+      '--sh-control-h': '28px',
+      '--sh-z-menu': '20',
+      '--sh-z-dialog': '30',
+      '--sh-z-toast': '40',
+    });
+    // @client-src:end
+    // @client-src:lib/shell-tokens
+    // 令牌桥（UI 规格 §7.5）：让沿用的插件页面跟着壳的色板走，且不改插件一个字。
+    //
+    // 沿用的 14 个区块（pane / 日志墙 / 标签页 / 弹层）消费的是 `--dsl-*`，而
+    // `client-src/lib/panel-css.js` 把每个 `--dsl-*` 定义成 `var(--dsw-*)`（DSH 宿主变量）。
+    // 壳里没有 DSH 注入，那些 `--dsw-*` 会解析为空 → 底色透明、文字继承默认色，页面当场塌。
+    // 所以桥必须自己把 `--dsw-*` 一一定义出来，值全部落到壳令牌：**桥是取值方，不是转发方**。
+
+
+    /**
+     * §7.5 表的 `--dsw-*` 一行行照抄：左键是插件要的变量，右键是它的壳令牌。
+     * 单条来源（`panel-css.js` 的 `--dsl-*` 定义）由测试按文件实测，不在这里重抄。
+     */
+    const BRIDGE_TABLE = Object.freeze([
+      ['--dsw-alias-bg-base', '--sh-bg-0'],
+      ['--dsw-alias-bg-layer-1', '--sh-bg-1'],
+      ['--dsw-alias-bg-layer-2', '--sh-bg-2'],
+      ['--dsw-alias-bg-layer-3', '--sh-bg-3'],
+      // 这一条必须由桥给值：插件里 `--dsl-ai-soft` 的唯一兜底就是 bg-primary，DSH 里它已失效，
+      // 桥不给值 → `color-mix(...)` 拿不到底 → 计算的 `background` 无效 → AI 徽标底色透明。
+      ['--dsw-alias-bg-primary', '--sh-bg-1'],
+      ['--dsw-alias-label-primary', '--sh-text-1'],
+      ['--dsw-alias-label-secondary', '--sh-text-2'],
+      ['--dsw-alias-label-tertiary', '--sh-text-3'],
+      ['--dsw-alias-label-on-color', '--sh-text-on-accent'],
+      ['--dsw-alias-border-l1', '--sh-border-1'],
+      ['--dsw-alias-border-l2', '--sh-border-2'],
+      ['--dsw-alias-border-l3', '--sh-border-3'],
+      ['--dsw-alias-border-l4', '--sh-border-3'],
+      ['--dsw-alias-state-business-primary', '--sh-accent'],
+      ['--dsw-alias-button-primary-hover', '--sh-accent-hover'],
+      ['--dsw-alias-state-success-primary', '--sh-success'],
+      ['--dsw-alias-state-warn-primary', '--sh-warn'],
+      ['--dsw-alias-state-error-primary', '--sh-danger'],
+      ['--dsw-alias-interactive-bg-hover', '--sh-bg-2'],
+      ['--dsw-alias-json-tree-keyword', '--sh-agent'],
+      // 圆角：§7.5 的 4/6/8/12/16/16/16 即 --sh-radius-1…5、radius-5、radius-5。
+      ['--dsw-radius-xs', '--sh-radius-1'],
+      ['--dsw-radius-sm', '--sh-radius-3'],
+      ['--dsw-radius-md', '--sh-radius-4'],
+      ['--dsw-radius-lg', '--sh-radius-5'],
+      ['--dsw-radius-xl', '--sh-radius-5'],
+      ['--dsw-radius-panel', '--sh-radius-5'],
+      ['--dsw-elevation-soft', '--sh-shadow-1'],
+      ['--dsw-elevation-panel', '--sh-shadow-2'],
+      ['--dsw-elevation-prominent', '--sh-shadow-2'],
+      ['--dsw-font-family', '--sh-font-ui'],
+      ['--ds-font-family-code', '--sh-font-mono'],
+      // 6 个字体复合 token（UI-TYPOGRAPHY 在用，名字取自 docs/UI-TYPOGRAPHY.md 的阶梯表，§7.5 的
+      // 映射顺序是 14-strong / 16-strong / 14-strong / 13-strong / 12-strong / 11；空状态标题与
+      // 产品名共用 s-strong-14，所以这里只有 5 个名字，第 6 个条件由 xxxs-strong-11 补齐）：
+      ['--dsw-font-s-strong-14', '--sh-font-14-strong'],
+      ['--dsw-font-base-strong-16', '--sh-font-16-strong'],
+      ['--dsw-font-xs-strong-13', '--sh-font-13-strong'],
+      ['--dsw-font-xxs-strong-12', '--sh-font-12-strong'],
+      ['--dsw-font-xxxs-strong-11', '--sh-font-11'],
+      // 插件实际在用、但 §7.5 表未列的一条（`ui/log-view.js` 的告警文字）：桥的目标是
+      // "壳内所有 --dsw-* 都有值"，它落在同义的警告色上。
+      ['--dsw-alias-state-warning-primary', '--sh-warn'],
+    ]);
+
+    /**
+     * 只有这两处需要显式覆盖（§7.5 末行）：其余 `--dsl-*` 由上面的 `--dsw-*` 自动解析。
+     *   - 日志行高沿用现有 27px（§7.2 里 `--sh-font-mono-11` 也写的是 27px 行高）；
+     *   - 主按钮文字恒为白，不走别名——别名在浅色主题里会跟着翻。
+     */
+    const EXPLICIT_DSL = Object.freeze({
+      '--dsl-log-row-h': '27px',
+      '--dsl-on-primary': '#FFFFFF',
+    });
+
+    /** 壳令牌名单（测试用它核对"壳令牌一个不少"）。 */
+    const SHELL_TOKEN_NAMES = Object.freeze(Object.keys(SHELL_TOKENS));
+
+    /** 桥表所有左侧（`--dsw-*` / `--ds-font-*`）到壳令牌的映射，供测试与渲染共用。 */
+    const TOKEN_BRIDGE = Object.freeze(Object.fromEntries(BRIDGE_TABLE));
+
+    /** 把桥表渲染成一段声明体。 */
+    function renderTokenBridge() {
+      const lines = [];
+      for (const [token, target] of BRIDGE_TABLE) {
+        const value = SHELL_TOKENS[target];
+        if (typeof value !== 'string') throw new Error(`token bridge: ${token} maps to unknown ${target}`);
+        lines.push(`  ${token}: ${value};`);
+      }
+      for (const [token, value] of Object.entries(EXPLICIT_DSL)) lines.push(`  ${token}: ${value};`);
+      return lines.join('\n');
+    }
+
+    /**
+     * 桥的 CSS：`.sh-root` 上的 `--sh-*`（壳自己画外框用）+ `--dsw-*` / `--dsl-*`（沿用页面用）。
+     * 同一份根上两层一起声明，插件页面无论挂多深都继承得到。
+     */
+    const SHELL_TOKEN_CSS = [
+      '.sh-root {',
+      // 每个 --sh-* 都带一条同名兜底：只加载桥也能自洽，不依赖 window.html 里那份声明。
+      ...Object.entries(SHELL_TOKENS).map(([token, value]) => `  ${token}: var(${token}, ${value});`),
+      renderTokenBridge(),
+      '}',
+    ].join('\n');
+    // @client-src:end
 
     // @client-src:ui/glyphs
     // Presentational SVG glyphs for the panel chrome.
@@ -20402,6 +20609,733 @@ window.__ModuleLoader__.load({
     }
     // @client-src:end
 
+    // @client-src:ui/shutdown
+    // U29 关主机：P6 确认弹层 + 退出中状态机 + P12 停止态。
+    //
+    // 一条状态机、两个入口：顶栏 ⏻ 与窗口 ×（契约 §4.3 S1 / A7 修订）进的是**同一个**确认弹层，
+    // 「退出主机」之后一起走到 `host.stopping` → `host.stopped`，或者 60s 无回执停到 P12。
+    //
+    // 契约钉子（改任何一条都要先改 U-standalone-host-tech-spec，§9.2）：
+    // - §4.3 S1–S5：关主机只有一个出口——`host.shutdown`；剪断范围 `state ∈ opening/open/closing`。
+    // - §4.4 A：`host.shutdown{reason}`；`client.kind` 由壳的令牌/通道决定，渲染层**不传也不伪造**
+    //   ——它没有能力（K3：权限只由令牌定），传了也只是把 "shell" 抄进 payload。
+    // - §4.5 E1/E2/E3：进度只来自 `host.stopping{done,total,failed}`，收尾只来自 `host.stopped`。
+    // - UI §4.7 / F9 / §4.13：60s 无 `host.stopped` → P12「主机已停止」+ 原因「退出超时」。
+    //
+    // 为什么窗口 × 不能静默关：主机是独立进程，静默关窗只会让主机的剪断流程没人看进度，
+    // 一个正在烧录的会话要么被剪断（没人确认），要么留成孤儿进程（没人收尾）。所以 × 与 ⏻
+    // 走同一条路，人工确认之后仍由主机自己关（S4），壳里没有本地杀进程的出口。
+
+    /**
+     * §4.4 A：动作名只从冻结动作表取（G4），壳里不另写一份字面量。
+     * 按后缀挑而不是按下标：HOST 族只有三个名字，重排时下标会静默指向另一个动作。
+     */
+    function frozenHostAction(suffix) {
+      const name = ACTION_NAMES.HOST.find((action) => action.endsWith(suffix));
+      if (name === undefined) throw new Error(`ui/shutdown: no host${suffix} action in the frozen table (§4.4 A)`);
+      return name;
+    }
+    const HOST_SHUTDOWN_ACTION = frozenHostAction('.shutdown');
+    const HOST_STATUS_ACTION = frozenHostAction('.status');
+
+    /** §4.5 E1/E2/E3：三个主机事件的名字也只从冻结表取（顺序即 E1–E3）。 */
+    const HOST_EVENT = Object.freeze({
+      state: EVENT_NAMES[0],
+      stopping: EVENT_NAMES[1],
+      stopped: EVENT_NAMES[2],
+    });
+
+    /** §4.3 S4/S5：60s 既是**主机**的收尾上限，也是壳等 `host.stopped` 的上限。 */
+    const SHUTDOWN_TIMEOUT_MS = TIMEOUTS.HOST_SHUTDOWN_MS;
+
+    /**
+     * 剪断范围（UI §4.7）：`closed` 不计。用白名单而不是"排除 closed"——主机将来多一个状态时，
+     * 新状态默认**不**进剪断清单（少报一个，好过多报一个让人以为会丢）。
+     */
+    const CUT_STATES = Object.freeze(['opening', 'open', 'closing']);
+
+    /** 两个入口在 §4.3 S1 里是同一条路；测试与日志按这个键区分"谁点的"。 */
+    const SHUTDOWN_ENTRY = Object.freeze({ power: 'power', windowClose: 'window-close' });
+
+    /** P6 的六个状态（UI §4.7「状态」表）+ 未开。 */
+    const SHUTDOWN_PHASE = Object.freeze({
+      idle: 'idle',
+      confirm: 'confirm',
+      stopping: 'stopping',
+      stoppingFailed: 'stopping-failed',
+      stopped: 'stopped',
+      timeout: 'timeout',
+    });
+
+    /** UI §4.7 / §4.13 的固定文案；逐条照抄规格，不在这里另造说法。 */
+    const SHUTDOWN_TEXT = Object.freeze({
+      title: '退出主机？',
+      lead: '退出后所有会话会被剪断，正在进行的烧录与租约立即中断。',
+      cutListTitle: '将被剪断的会话',
+      empty: '当前没有会话',
+      cancel: '取消',
+      quit: '退出主机',
+      retry: '重试',
+      agentInUse: 'Agent 在用',
+      flashing: '烧录中',
+      flashingNote: '正在进行的烧录会被中断。',
+      // 进度文案自己拼 done/total：两个数都是主机给的，原样落进去（UI §4.7「正在退出…（done/total）」）。
+      progress: (done, total) => `正在退出…（${done}/${total}）`,
+      quitFailed: (name) => `退出失败：${name} 未能关闭`,
+      reason: (line) => `原因：${line}`,
+      p12Title: '主机已停止',
+      p12Body: '串口与 SSH 由主机提供；主机停止后这些会话已全部断开。',
+      p12Timeout: '退出超时：主机未在 60 秒内停止',
+      p12Retry: '重试',
+      p12Exit: '退出',
+    });
+
+    function listOf(sessions) {
+      return Array.isArray(sessions) ? sessions.filter((entry) => entry !== null && typeof entry === 'object') : [];
+    }
+
+    /**
+     * 会话行的显示名：`displayName` 优先，没有才用 `name`。空名会读成「退出失败： 未能关闭」
+     * （哪里都没错），所以最后退到 id。
+     */
+    function cutNameOf(session) {
+      const display = textValue(session?.displayName);
+      if (display !== '') return display;
+      const name = textValue(session?.name);
+      return name === '' ? textValue(session?.id) : name;
+    }
+
+    /** 会话行里那串"地址 · 参数"（UI §4.7 清单的第二段）。 */
+    function endpointOf(session) {
+      const path = textValue(session?.path);
+      const baud = Number.isInteger(session?.baudRate) ? String(session.baudRate) : '';
+      if (path !== '') return baud === '' ? path : `${path} · ${baud}`;
+      return textValue(session?.host);
+    }
+
+    /**
+     * P6 清单 + 计数（纯函数）：只收剪断范围内的会话，按 项目 ／ agent 分组（UI §4.7）。
+     *
+     * 分组是规格，不是排版；组内按 `openedAt` 升序，和主机 S3 的关闭顺序（`openedAt` 逆序）反着，
+     * 但用户看的是"先开的在上面"，与树一致。
+     */
+    function cutListOf(sessions) {
+      const cut = listOf(sessions)
+        .filter((session) => CUT_STATES.includes(session.state))
+        .sort((left, right) => (Number(left.openedAt) || 0) - (Number(right.openedAt) || 0));
+      const groups = [];
+      const byKey = new Map();
+      let agentCount = 0;
+      let flashingCount = 0;
+      for (const session of cut) {
+        const project = textValue(session.project) === '' ? UNCATEGORIZED_PROJECT_KEY : textValue(session.project);
+        const agent = textValue(session.agent);
+        const key = `${project}\u0000${agent}`;
+        let group = byKey.get(key);
+        if (group === undefined) {
+          group = { key, project, agent, rows: [] };
+          byKey.set(key, group);
+          groups.push(group);
+        }
+        // UI §4.7：警告条数的是「openedBy=agent 且 open」——`opening`/`closing` 的 agent 已经
+        // 不在决定什么了，把它们算进去只会让人以为还能拦得住。
+        const agentInUse = session.openedBy === 'agent' && session.state === 'open';
+        if (agentInUse) agentCount += 1;
+        const flashing = session.sessionType === 'serial' && session.flashing === true;
+        if (flashing) flashingCount += 1;
+        group.rows.push(Object.freeze({
+          id: textValue(session.id),
+          name: cutNameOf(session),
+          state: session.state,
+          openedBy: session.openedBy,
+          endpoint: endpointOf(session),
+          agentInUse,
+          flashing,
+        }));
+      }
+      return Object.freeze({
+        groups: Object.freeze(groups.map((group) => Object.freeze({ ...group, rows: Object.freeze(group.rows) }))),
+        count: cut.length,
+        agentCount,
+        flashingCount,
+      });
+    }
+
+    /** `code · message`（§6.1 第 4 条）：原因原样给，不在这里翻译。 */
+    function messageOf(error) {
+      if (error === null || typeof error !== 'object') return '';
+      const code = textValue(error.code);
+      const message = typeof error.message === 'string' ? error.message : '';
+      if (code === '') return message;
+      return message === '' ? code : `${code} · ${message}`;
+    }
+
+    /**
+     * 退出中状态机（UI §4.7「退出中」「退出失败」；F9 步 4/5）。
+     *
+     * 只有四个输入能动它：打开（⏻ / ×）、取消、发起退出、事件帧。计时器由装配处注入
+     * （测试用假钟）；到 60s 仍没有 `host.stopped` 就停到 P12——**不重发** `host.shutdown`
+     * （S4 到点由主机自己收尾，壳只负责别再等）。
+     */
+    function createShutdownController({ rpc, setTimeout: setTimer = setTimeout, clearTimeout: clearTimer = clearTimeout } = {}) {
+      let snapshot = Object.freeze({
+        phase: SHUTDOWN_PHASE.idle,
+        entry: null,
+        sessions: Object.freeze([]),
+        cut: cutListOf([]),
+        hostState: 'running',
+        done: 0,
+        total: 0,
+        failed: 0,
+        error: null,
+        errorLine: '',
+        failedName: '',
+        stoppedReason: '',
+        // 主机已收下这一次退出：弹层此后只前进不后退（UI §4.7「遮罩不可点」）。
+        accepted: false,
+      });
+      const listeners = new Set();
+      // 计时器的"号"是装配处给的（浏览器里是数字、Node 里是对象），只用来取消；`unref` 只有在
+      // 它真的是对象时才有，所以照实际交回的东西判，而不是照号判。
+      let timer = null;
+
+      const publish = (patch) => {
+        snapshot = Object.freeze({ ...snapshot, ...patch });
+        for (const listener of [...listeners]) {
+          try {
+            listener(snapshot);
+          } catch {
+            // 一个订阅者炸了不能拖住下一次点击。
+          }
+        }
+      };
+
+      const clearPending = () => {
+        if (timer === null) return;
+        if (typeof clearTimer === 'function') clearTimer(timer);
+        timer = null;
+      };
+
+      const arm = () => {
+        clearPending();
+        // 0/负数 = 不超时（只给测试用，用来证明"这条用例靠的是真的计时器"）。
+        if (!(SHUTDOWN_TIMEOUT_MS > 0)) return;
+        timer = setTimer(() => {
+          timer = null;
+          // 到点还没收到 `host.stopped`：停在 P12 停止态（F9 步 5），不假装"已退出"。
+          if (snapshot.phase === SHUTDOWN_PHASE.stopping) publish({ phase: SHUTDOWN_PHASE.timeout });
+        }, SHUTDOWN_TIMEOUT_MS);
+        // 不该让一个空转的计时器吊着进程（浏览器里没有 unref，只在它有的时候调）。
+        if (timer !== null && typeof timer === 'object' && typeof timer.unref === 'function') timer.unref();
+      };
+
+      const settle = (next) => {
+        clearPending();
+        publish(next);
+      };
+
+      const resetFailure = { error: null, errorLine: '', failedName: '' };
+
+      const controller = {
+        getSnapshot: () => snapshot,
+
+        subscribe(listener) {
+          if (typeof listener !== 'function') return () => {};
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+
+        /** 会话投影（树 / `sessions.reset` 给的那一份）：P6 只认它算剪断范围。 */
+        setSessions(sessions) {
+          const list = Object.freeze(listOf(sessions));
+          publish({ sessions: list, cut: cutListOf(list) });
+          return list;
+        },
+
+        /**
+         * ⏻ 与 × 的入口：两处都调它，所以两处必然是同一个确认（F9 步 1）。
+         * `error/stopped` 直接进 P12——那时候没有"退出"可确认（F9 步 1 的异常分支）。
+         */
+        open({ entry = SHUTDOWN_ENTRY.power, sessions = null, hostState = null } = {}) {
+          // 退出中**不可关闭**：弹层只前进不后退（UI §4.7「遮罩不可点」）。
+          if (snapshot.phase === SHUTDOWN_PHASE.stopping || snapshot.accepted === true) return snapshot;
+          if (sessions !== null) controller.setSessions(sessions);
+          if (hostState !== null && textValue(hostState) !== '') publish({ hostState: textValue(hostState) });
+          const state = snapshot.hostState;
+          if (state === 'error' || state === 'stopped') {
+            settle({ phase: SHUTDOWN_PHASE.stopped, entry, stoppedReason: state === 'error' ? 'fatal' : 'shutdown' });
+            return snapshot;
+          }
+          // ⏻ 在 `starting` 时禁用（F9 步 1）；× 仍可开弹层（剪断范围此时通常是空的）。
+          if (entry === SHUTDOWN_ENTRY.power && state === 'starting') return snapshot;
+          settle({ phase: SHUTDOWN_PHASE.confirm, entry, done: 0, total: 0, failed: 0, accepted: false, stoppedReason: '', ...resetFailure });
+          return snapshot;
+        },
+
+        /** [取消] / Esc / 点遮罩：关弹层，**不发任何请求**，也不改变任何会话。 */
+        cancel() {
+          if (snapshot.phase !== SHUTDOWN_PHASE.confirm) return snapshot;
+          settle({ phase: SHUTDOWN_PHASE.idle, entry: null, ...resetFailure });
+          return snapshot;
+        },
+
+        /**
+         * [退出主机] / 失败后 [重试]：唯一的关机出口。参数只有 `reason`（§4.4 A）；
+         * `client.kind` **不在这里**——它由壳的令牌/通道决定，渲染层没有能力伪造（§4.1 K3）。
+         */
+        async requestShutdown() {
+          if (snapshot.phase !== SHUTDOWN_PHASE.confirm && snapshot.phase !== SHUTDOWN_PHASE.stoppingFailed) {
+            return snapshot;
+          }
+          const total = snapshot.cut.count;
+          publish({ phase: SHUTDOWN_PHASE.stopping, done: 0, total, failed: 0, accepted: true, ...resetFailure });
+          arm();
+          let answer;
+          try {
+            answer = await rpc(HOST_SHUTDOWN_ACTION, { reason: 'shell-quit' });
+          } catch (error) {
+            answer = { ok: false, error: { code: 'host/not-running', message: error?.message ?? String(error) } };
+          }
+          // 回执回来之前可能已经超时：那时弹层已经停在 P12，回执不能再把它拽回来。
+          if (snapshot.phase !== SHUTDOWN_PHASE.stopping) return snapshot;
+          if (answer !== null && typeof answer === 'object' && answer.ok === true) {
+            const value = answer.value !== null && typeof answer.value === 'object' ? answer.value : {};
+            // `alreadyStopping` 不是失败：另一个窗口已经点了退出，等它的进度即可（§4.4 A）。
+            publish({ total: Number.isInteger(value.total) && value.total >= 0 ? value.total : total });
+            return snapshot;
+          }
+          // 主机没收下（`host/human-only` / `host/shutting-down` / 连不上）：停在弹层里给原因与 [重试]。
+          settle({
+            phase: SHUTDOWN_PHASE.stoppingFailed,
+            accepted: false,
+            error: answer?.error ?? null,
+            errorLine: messageOf(answer?.error),
+          });
+          return snapshot;
+        },
+
+        /** `/events` 一帧（§4.5 E1/E2/E3）。返回是否消费了这一帧（订阅方据此跳过重画）。 */
+        onEvent(frame) {
+          if (frame === null || typeof frame !== 'object' || typeof frame.type !== 'string') return false;
+          const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+          if (frame.type === HOST_EVENT.state) {
+            const next = textValue(data.host?.state);
+            if (next === '') return false;
+            // E1 `running→stopping` 是"主机收下了"的第二个证据（回执可能丢）。
+            if (next === 'error' || next === 'stopped') {
+              settle({ hostState: next, phase: SHUTDOWN_PHASE.stopped, stoppedReason: next === 'error' ? 'fatal' : 'shutdown' });
+              return true;
+            }
+            publish({ hostState: next });
+            return true;
+          }
+          if (frame.type === HOST_EVENT.stopping) {
+            // E2 只在退出中改状态：没点退出就收到进度，说明别的入口在关主机，弹层不该自己跳进去。
+            if (snapshot.phase !== SHUTDOWN_PHASE.stopping) return true;
+            const done = Number.isInteger(data.done) && data.done > 0 ? data.done : 0;
+            const total = Number.isInteger(data.total) && data.total > 0 ? data.total : snapshot.total;
+            const failed = Number.isInteger(data.failed) && data.failed > 0 ? data.failed : 0;
+            publish({ done, total, failed });
+            return true;
+          }
+          if (frame.type === HOST_EVENT.stopped) {
+            // E3：收尾了。弹层关、窗口交给装配处关（F9 步 5）；原因落进 P12 的副文。
+            settle({
+              phase: SHUTDOWN_PHASE.stopped,
+              hostState: 'stopped',
+              accepted: true,
+              stoppedReason: textValue(data.reason) === '' ? 'shutdown' : textValue(data.reason),
+            });
+            return true;
+          }
+          return false;
+        },
+
+        /**
+         * 某一会话关不下去（E8 `session.error` 或关闭回执失败）：弹层内 danger 错误条 + 原因（F9 步 4）。
+         * 记下名字是为了「退出失败：{name} 未能关闭」有话说。
+         */
+        failSession(sessionId, error) {
+          if (snapshot.phase !== SHUTDOWN_PHASE.stopping) return snapshot;
+          const id = textValue(sessionId);
+          const row = snapshot.cut.groups.flatMap((group) => group.rows).find((entry) => entry.id === id);
+          settle({
+            phase: SHUTDOWN_PHASE.stoppingFailed,
+            accepted: true,
+            failedName: row !== undefined ? row.name : id,
+            error: error ?? null,
+            errorLine: messageOf(error),
+          });
+          return snapshot;
+        },
+
+        /** 装配处读它决定窗口要不要关：只有 `host.stopped` 之后才有值（F9 步 5）。 */
+        closeRequest: () => (snapshot.phase === SHUTDOWN_PHASE.stopped ? { reason: snapshot.stoppedReason === '' ? 'shutdown' : snapshot.stoppedReason } : null),
+
+        dispose() {
+          clearPending();
+          listeners.clear();
+        },
+      };
+      return Object.freeze(controller);
+    }
+
+    // ---------------------------------------------------------------------------
+    // 渲染（`h` 由装配处注入；测试里换成元素字面量，读的就是这份数据，不碰 DOM）
+    // ---------------------------------------------------------------------------
+
+    const STYLE = Object.freeze({
+      overlay: {
+        position: 'fixed',
+        inset: '0',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'rgba(0,0,0,.48)',
+      },
+      // 退出中遮罩不可点（UI §4.7）：光标也表明"只能等"。
+      overlayLocked: { cursor: 'progress' },
+      card: {
+        width: '440px',
+        maxHeight: '80vh',
+        display: 'flex',
+        flexDirection: 'column',
+        background: 'var(--sh-bg-1)',
+        color: 'var(--sh-text-1)',
+        border: '.5px solid var(--sh-border-2)',
+        borderRadius: '10px',
+        font: 'var(--sh-font-13)',
+      },
+      cardP12: { width: '420px' },
+      head: { padding: '14px 16px 10px', font: 'var(--sh-font-16-strong)' },
+      warn: {
+        margin: '0 16px 8px',
+        padding: '6px 10px',
+        borderRadius: '6px',
+        background: 'rgba(224,160,42,.14)',
+        border: '.5px solid var(--sh-warn)',
+        color: 'var(--sh-warn)',
+        font: 'var(--sh-font-12)',
+      },
+      body: { padding: '0 16px 12px', overflow: 'auto', color: 'var(--sh-text-2)', font: 'var(--sh-font-12)' },
+      groupTitle: { margin: '10px 0 4px', color: 'var(--sh-text-3)', font: 'var(--sh-font-11)' },
+      row: { display: 'flex', alignItems: 'center', gap: '6px', padding: '3px 0' },
+      rowName: { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--sh-text-1)' },
+      rowEndpoint: { flex: '0 0 auto', color: 'var(--sh-text-3)' },
+      badgeAgent: {
+        flex: '0 0 auto',
+        padding: '0 6px',
+        borderRadius: '999px',
+        background: 'rgba(76,141,255,.16)',
+        color: 'var(--sh-accent)',
+        font: 'var(--sh-font-11)',
+      },
+      badgeFlash: {
+        flex: '0 0 auto',
+        padding: '0 6px',
+        borderRadius: '999px',
+        background: 'rgba(224,160,42,.16)',
+        color: 'var(--sh-warn)',
+        font: 'var(--sh-font-11)',
+      },
+      danger: {
+        margin: '8px 16px 0',
+        padding: '8px 10px',
+        borderRadius: '6px',
+        background: 'rgba(224,74,74,.12)',
+        border: '.5px solid var(--sh-danger)',
+        color: 'var(--sh-danger)',
+        font: 'var(--sh-font-12)',
+      },
+      foot: { display: 'flex', justifyContent: 'flex-end', gap: '8px', padding: '12px 16px', borderTop: '.5px solid var(--sh-border-1)' },
+    });
+
+    function renderP12(h, snapshot, actions, phase) {
+      const timedOut = phase === SHUTDOWN_PHASE.timeout;
+      // 超时与"主机自己报的 shutdown-timeout"是同一件事（§4.3 S4：到点主机也这么收尾）。
+      const reason = timedOut || snapshot.stoppedReason === 'shutdown-timeout' ? SHUTDOWN_TEXT.p12Timeout : '';
+      // UI §4.13：`{code} · {message}` 用等宽位原样放错误码与消息。退出超时由壳自己判断（主机还没
+      // 给出错误），所以这里写的是 §4.5 E3 冻结的停止原因 —— 不新造一个 §4.6 之外的宿主错误码。
+      const stopReasonOf = () => (timedOut ? 'shutdown-timeout' : (snapshot.stoppedReason === '' ? 'shutdown' : snapshot.stoppedReason));
+      const codeLine = timedOut
+        ? `${stopReasonOf()} · ${SHUTDOWN_TEXT.p12Timeout}`
+        : messageOf(snapshot.error);
+      return h('div', {
+        className: 'sh-quit-overlay sh-p12-overlay',
+        'data-sh-p12': timedOut ? 'timeout' : 'stopped',
+        'data-sh-p12-reason': timedOut ? 'timeout' : (snapshot.stoppedReason ?? ''),
+        'data-sh-p12-code-value': codeLine,
+      },
+      h('div', { key: 'card', className: 'sh-dialog', role: 'alertdialog', 'aria-label': SHUTDOWN_TEXT.p12Title, style: { ...STYLE.card, ...STYLE.cardP12 } },
+        h('div', { key: 'icon', style: { textAlign: 'center', padding: '14px 0 0', font: '28px/1' } }, '⚠'),
+        h('div', { key: 'title', style: { ...STYLE.head, textAlign: 'center' }, 'data-sh-p12-title': 'true' }, SHUTDOWN_TEXT.p12Title),
+        h('div', { key: 'body', style: STYLE.body },
+          h('div', { key: 'b' }, SHUTDOWN_TEXT.p12Body),
+          reason === '' ? null : h('div', {
+            key: 'r',
+            'data-sh-p12-reason-text': 'true',
+            style: { marginTop: '6px', color: 'var(--sh-text-1)' },
+          }, reason),
+          // UI §4.13 的 `{code} · {message}` 位：位置常在，值可以是错误码或停止原因。
+          h('div', {
+            key: 'code',
+            'data-sh-p12-code': 'true',
+            // 等宽体：错误码和消息要能一眼抄走，不被比例字体揉花。
+            style: { marginTop: '8px', padding: '6px 8px', borderRadius: '6px', background: 'var(--sh-bg-2)', font: 'var(--sh-font-12-mono, 12px/18px ui-monospace, monospace)', wordBreak: 'break-all' },
+          }, codeLine),
+        ),
+        h('div', { key: 'foot', style: STYLE.foot },
+          typeof actions.retry === 'function'
+            ? h('button', { key: 'retry', type: 'button', className: 'sh-btn', 'data-sh-p12-action': 'retry', onClick: () => actions.retry() }, SHUTDOWN_TEXT.p12Retry)
+            : null,
+          // [退出] 永远可用（UI §8 状态矩阵 P12 行）：它是应用自己的退出口，不依赖主机。
+          h('button', { key: 'exit', type: 'button', className: 'sh-btn', 'data-sh-p12-action': 'exit', onClick: () => actions.dismiss?.() }, SHUTDOWN_TEXT.p12Exit),
+        ),
+      ));
+    }
+
+    /**
+     * 画弹层（UI §4.7）。六个状态共用两张卡：P6（`confirm` / `stopping` / `stopping-failed`）
+     * 与 P12（`stopped` / `timeout`）。
+     *
+     * `actions`：`cancel` / `quit` / `retry` / `dismiss`（P12 的 [退出]）。
+     */
+    function renderShutdownSheet(snapshot, context = {}) {
+      const h = typeof context.h === 'function'
+        ? context.h
+        : (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat(Infinity) } });
+      const actions = context.actions !== null && typeof context.actions === 'object' ? context.actions : {};
+      const phase = snapshot?.phase ?? SHUTDOWN_PHASE.idle;
+      if (phase === SHUTDOWN_PHASE.idle) return null;
+      if (phase === SHUTDOWN_PHASE.stopped || phase === SHUTDOWN_PHASE.timeout) return renderP12(h, snapshot, actions, phase);
+
+      const cut = snapshot.cut ?? cutListOf([]);
+      const stopping = phase === SHUTDOWN_PHASE.stopping || phase === SHUTDOWN_PHASE.stoppingFailed;
+      const failed = phase === SHUTDOWN_PHASE.stoppingFailed;
+      const body = [h('div', { key: 'lead' }, SHUTDOWN_TEXT.lead)];
+
+      if (cut.count > 0) {
+        body.push(h('div', { key: 'cut-title', style: STYLE.groupTitle }, `${SHUTDOWN_TEXT.cutListTitle}（${cut.count}）`));
+        for (const group of cut.groups) {
+          body.push(h('div', {
+            key: `g:${group.key}`,
+            'data-sh-quit-group': group.key,
+            style: STYLE.groupTitle,
+          }, `${group.project} ／ ${group.agent === '' ? '—' : group.agent}`));
+          for (const row of group.rows) {
+            body.push(h('div', {
+              key: `r:${group.key}:${row.id}`,
+              'data-sh-quit-row': row.id,
+              'data-sh-quit-state': row.state,
+              'data-sh-quit-opened-by': row.openedBy,
+              style: STYLE.row,
+            },
+            h('span', { key: 'n', style: STYLE.rowName, title: row.name }, row.name),
+            h('span', { key: 'e', style: STYLE.rowEndpoint }, row.endpoint),
+            row.agentInUse ? h('span', { key: 'a', 'data-sh-quit-agent': row.id, style: STYLE.badgeAgent }, SHUTDOWN_TEXT.agentInUse) : null,
+            row.flashing ? h('span', { key: 'f', 'data-sh-quit-flash': row.id, style: STYLE.badgeFlash }, SHUTDOWN_TEXT.flashing) : null));
+          }
+        }
+      } else {
+        // 无会话：清单区一行「当前没有会话」，[退出主机] 直接可点（UI §4.7「无会话」）。
+        body.push(h('div', { key: 'empty', 'data-sh-quit-empty': 'true', style: { padding: '4px 0' } }, SHUTDOWN_TEXT.empty));
+      }
+      if (cut.flashingCount > 0) {
+        body.push(h('div', { key: 'flash-note', 'data-sh-quit-flash-note': 'true', style: { marginTop: '8px' } }, SHUTDOWN_TEXT.flashingNote));
+      }
+
+      const children = [h('div', { key: 'head', style: STYLE.head }, SHUTDOWN_TEXT.title)];
+      if (cut.agentCount > 0) {
+        // F9 步 3：warning 条在标题下、清单上；同一批行打「Agent 在用」徽标。
+        children.push(h('div', {
+          key: 'warn',
+          role: 'status',
+          'data-sh-quit-warning': String(cut.agentCount),
+          style: STYLE.warn,
+        }, `有 ${cut.agentCount} 个 Agent 会话正在使用，退出会剪断它们`));
+      }
+      children.push(h('div', { key: 'body', style: STYLE.body }, ...body));
+      if (failed) {
+        // F9 步 4：弹层内 danger 错误条 + 原因；[重试][取消] 并存。
+        children.push(h('div', { key: 'error', role: 'alert', 'data-sh-quit-error': 'true', style: STYLE.danger },
+          h('div', { key: 't' }, SHUTDOWN_TEXT.quitFailed(snapshot.failedName === '' ? '会话' : snapshot.failedName)),
+          snapshot.errorLine === '' ? null : h('div', { key: 'r', 'data-sh-quit-error-reason': 'true' }, SHUTDOWN_TEXT.reason(snapshot.errorLine)),
+          // failed 计数来自最后一帧 E2（N11）；非零就写在错误条里，别让人以为只有这一条出错。
+          snapshot.failed > 0 ? h('div', { key: 'f', 'data-sh-quit-failed-count': String(snapshot.failed) }, `共 ${snapshot.failed} 个会话未能关闭`) : null));
+      }
+      children.push(h('div', { key: 'foot', style: STYLE.foot },
+        // 退出中弹层不可关闭（UI §4.7）：连 [取消] 也不给，失败态才把它放回来。
+        stopping && !failed
+          ? null
+          : h('button', { key: 'cancel', type: 'button', className: 'sh-btn', 'data-sh-quit-action': 'cancel', onClick: () => actions.cancel?.() }, SHUTDOWN_TEXT.cancel),
+        h('button', {
+          key: 'quit',
+          type: 'button',
+          className: 'sh-btn sh-btn-danger',
+          'data-sh-quit-action': failed ? 'retry' : 'quit',
+          // 退出中不发第二发：主机对重复调用只回 `alreadyStopping`，按钮再可点就是骗人。
+          disabled: stopping && !failed,
+          onClick: () => (failed ? actions.retry?.() : actions.quit?.()),
+        }, failed ? SHUTDOWN_TEXT.retry : (stopping ? SHUTDOWN_TEXT.progress(snapshot.done, snapshot.total) : SHUTDOWN_TEXT.quit))));
+
+      return h('div', {
+        className: 'sh-quit-overlay',
+        'data-sh-quit-sheet': phase,
+        'data-sh-quit-entry': snapshot.entry ?? '',
+        // 退出中遮罩不可点（UI §4.7）；平时点遮罩 = 取消（UI §4.7「操作」）。
+        style: stopping ? { ...STYLE.overlay, ...STYLE.overlayLocked } : STYLE.overlay,
+        onClick: (event) => {
+          if (stopping) return;
+          // 只有点遮罩本体才算取消，点卡片里任何地方都不关。
+          if (event?.target !== event?.currentTarget) return;
+          actions.cancel?.();
+        },
+        onKeyDown: (event) => {
+          if (stopping || event?.key !== 'Escape') return;
+          event.preventDefault?.();
+          actions.cancel?.();
+        },
+      },
+      h('div', { key: 'card', className: 'sh-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': SHUTDOWN_TEXT.title, style: STYLE.card }, ...children));
+    }
+
+    // ---------------------------------------------------------------------------
+    // 壳里的那一份：把状态机绑到 P0 的两件事（顶栏 ⏻ 与 P0 只读）
+    // ---------------------------------------------------------------------------
+
+    /**
+     * 页面上的单例。`connectionSeam` 就是 `lib/transport.js` 那一份（U23），壳里由面板注入。
+     *
+     * 窗口 × 与顶栏 ⏻ 进的是**同一个** `model.open`（F9 步 1 / §4.3 S1）：主进程把 × 决定成
+     * 「连主机一起关」之后，经 `windowBridge.onWindowEvent` 把同一个入口交过来——所以两处不可能
+     * 分叉成"两种关窗"。
+     *
+     * 为什么不在渲染层自己拼 `host.status`：P0 只读要的是**主机说的**状态，不是壳猜的；
+     * 剪断范围也必须是主机的会话投影，否则弹层会数错人。
+     */
+    function createShutdownSurface({
+      connectionSeam = null,
+      windowBridge = null,
+      onCloseRequest = () => {},
+      onWindowCommand = () => {},
+    } = {}) {
+      const kernel = connectionSeam !== null && typeof connectionSeam === 'object'
+        && typeof connectionSeam.rpc === 'function' && typeof connectionSeam.events === 'function'
+        ? connectionSeam
+        : { rpc: async () => ({ ok: false, error: { code: 'host/not-running', message: '主机还没起来，没有可用的连接' } }), events: () => null };
+      const model = createShutdownController({ rpc: (action, params) => kernel.rpc(action, params, {}) });
+      let unsubscribeHost = null;
+      let closing = false;
+      // `host.stopped` 之后窗口才关（F9 步 5）；关一次就够，别在每一帧上重复调。
+      model.subscribe(() => {
+        if (closing) return;
+        const request = model.closeRequest();
+        if (request === null) return;
+        closing = true;
+        onCloseRequest(request);
+      });
+
+      /** 窗口 × 的「一起关」：进的是与 ⏻ 同一个确认（入口名只决定 `entry` 字段）。 */
+      const windowClose = () => {
+        model.open({ entry: SHUTDOWN_ENTRY.windowClose });
+        return model.getSnapshot();
+      };
+
+      return Object.freeze({
+        model,
+
+        /** 顶栏 ⏻：`starting` 禁用（F9 步 1），`error/stopped` 直接进 P12。 */
+        enter(entry = SHUTDOWN_ENTRY.power) {
+          if (entry === SHUTDOWN_ENTRY.power && model.getSnapshot().hostState === 'starting') return model.getSnapshot();
+          return model.open({ entry });
+        },
+
+        /** 窗口 × 的入口（主进程序经 `io-workbench:window` 交过来）。 */
+        windowClose,
+
+        /** 订阅主进程序发来的窗口事件（只有一条：窗口 × 决定进 P6）。 */
+        subscribeWindow() {
+          if (windowBridge === null || typeof windowBridge !== 'object' || typeof windowBridge.onWindowEvent !== 'function') {
+            return () => {};
+          }
+          return windowBridge.onWindowEvent((message) => {
+            if (message === null || typeof message !== 'object' || message.action !== 'open-shutdown-confirm') return;
+            windowClose();
+          });
+        },
+
+        /** P12 的 [退出] / P6 收起：只走本机窗口命令，**不**碰主机（关主机只有 `host.shutdown`）。 */
+        minimize() {
+          onWindowCommand('minimize');
+        },
+
+        dismiss() {
+          onWindowCommand('close');
+        },
+
+        /** 首次可用时问一次主机：`host.status` 的 `sessions` 就是剪断范围的来源（§4.4 A）。 */
+        async refresh() {
+          const answer = await kernel.rpc(HOST_STATUS_ACTION, {}, {});
+          if (answer === null || typeof answer !== 'object' || answer.ok !== true) return model.getSnapshot();
+          const value = answer.value !== null && typeof answer.value === 'object' ? answer.value : {};
+          const sessions = Array.isArray(value.sessions) ? value.sessions : [];
+          model.setSessions(sessions);
+          return model.open({ sessions, hostState: textValue(value.host?.state) || null });
+        },
+
+        /**
+         * 订阅 `/events`：首帧 `sessions.reset` 把会话整体交进来（剪断范围的唯一数据源），
+         * E1–E3 进状态机，E8 `session.error` 在退出中点亮失败行。
+         */
+        subscribeEvents() {
+          if (unsubscribeHost !== null) return unsubscribeHost;
+          const connection = kernel.events({ since: 0, query: { client: 'shell' } });
+          const socket = connection !== null && typeof connection === 'object' ? connection.socket : null;
+          if (socket === null || typeof socket.addEventListener !== 'function') return () => {};
+          let first = true;
+          const onFrame = (raw) => {
+            let frame = raw !== null && typeof raw === 'object' ? raw.data ?? raw : null;
+            if (typeof frame === 'string') {
+              try {
+                frame = JSON.parse(frame);
+              } catch {
+                return;
+              }
+            }
+            if (frame === null || typeof frame !== 'object' || typeof frame.type !== 'string') return;
+            // 首帧必须是 reset（§4.5 规则 2）：它带的是**全部**会话，正是剪断范围。
+            if (first) {
+              first = false;
+              if (frame.type === RESET_EVENT_NAME) {
+                const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+                model.setSessions(Array.isArray(data.sessions) ? data.sessions : []);
+                return;
+              }
+            }
+            if (frame.type === 'session.error') {
+              const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+              model.failSession(data.session?.id ?? data.id, data.error ?? null);
+              return;
+            }
+            model.onEvent(frame);
+          };
+          socket.addEventListener('message', onFrame);
+          unsubscribeHost = () => {
+            if (typeof socket.removeEventListener === 'function') socket.removeEventListener('message', onFrame);
+            if (typeof connection.close === 'function') connection.close();
+            if (typeof socket.close === 'function') socket.close();
+            unsubscribeHost = null;
+          };
+          return unsubscribeHost;
+        },
+
+        dispose() {
+          if (unsubscribeHost !== null) unsubscribeHost();
+          model.dispose();
+        },
+      });
+    }
+    // @client-src:end
     // @client-src:ui/panel
     // The workbench shell: rail, tab strip, terminal area, and the panel component.
     //
@@ -20840,6 +21774,30 @@ window.__ModuleLoader__.load({
       return shellNewSession;
     }
 
+    /**
+     * U29：P6 关闭主机的装配（模块级一份）。⏻ 与窗口 × 进的是**同一份**状态机——窗口 × 由
+     * `shell/main.mjs`（U24 钩子）决定成「一起关」之后，经 preload 的 `io-workbench:window`
+     * 通道把同一个入口交过来。
+     *
+     * 两个本机出口都走 preload 的窗口命令，**不走** `/rpc`：关窗口与最小化不是主机动作。
+     */
+    let shellShutdown = null;
+
+    function shellShutdownSurface(connectionSeam, windowBridge) {
+      if (shellShutdown !== null) return shellShutdown;
+      const windowCommand = windowBridge !== null && typeof windowBridge.windowCommand === 'function'
+        ? (command) => windowBridge.windowCommand(command)
+        : () => {};
+      shellShutdown = createShutdownSurface({
+        connectionSeam,
+        windowBridge,
+        // `host.stopped` 之后才走到这里（F9 步 5）：那是关窗口，不是杀主机。
+        onCloseRequest: () => windowCommand('close'),
+        onWindowCommand: windowCommand,
+      });
+      return shellShutdown;
+    }
+
     function SerialLogPanel(props) {
       const t = props && typeof props.t === 'function' ? props.t : FALLBACK_TRANSLATE;
       const portModel = props && props.model
@@ -20870,6 +21828,33 @@ window.__ModuleLoader__.load({
         : (props && typeof props.dshSessionId === 'string' && props.dshSessionId !== ''
           ? props.dshSessionId
           : null);
+      // U29：有了接缝才有关主机的界面——没有接缝时 ⏻ 整个不渲染（连"假退出"都不会有）。
+      const quittingSeam = shellSeam !== null && typeof shellSeam.rpc === 'function' ? shellSeam : null;
+      // 窗口 × 与窗口动作走 preload 的本地通道（U29）：主进程把 × 决定成「一起关」时经它开 P6。
+      const windowBridge = props !== null && typeof props === 'object'
+        && props.windowBridge !== null && typeof props.windowBridge === 'object'
+        && typeof props.windowBridge.onWindowEvent === 'function'
+        ? props.windowBridge
+        : null;
+      const quittingSurface = quittingSeam === null ? null : shellShutdownSurface(quittingSeam, windowBridge);
+      const quitActions = quittingSurface === null ? null : {
+        cancel: () => quittingSurface.model.cancel(),
+        quit: () => { void quittingSurface.model.requestShutdown(); },
+        // 失败后的 [重试]：同一个出口重新发起（从剩余会话继续由主机负责）。
+        retry: () => { void quittingSurface.model.requestShutdown(); },
+        // P12 的 [退出]：应用自己的退出口，走本机窗口命令，不碰主机。
+        dismiss: () => quittingSurface.dismiss(),
+      };
+      useEffectSafe(() => {
+        // 事件面只在挂了关主机界面时才订阅：首帧 `sessions.reset` 就是剪断范围。
+        if (quittingSurface === null) return undefined;
+        return quittingSurface.subscribeEvents();
+      }, [quittingSurface]);
+      useEffectSafe(() => {
+        // 窗口 × 的入口由主进程交过来（同一个 P6 状态机）。
+        if (quittingSurface === null) return undefined;
+        return quittingSurface.subscribeWindow();
+      }, [quittingSurface]);
       useEffectSafe(() => {
         // Let the conversation switch paint before the workbench re-scopes itself.
         // Doing this in the effect body made the panel's list refresh compete with
@@ -20888,6 +21873,14 @@ window.__ModuleLoader__.load({
         : null;
       const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
       const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+      // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
+      const quittingModel = quittingSurface === null ? null : quittingSurface.model;
+      const quittingSnapshot = useSync !== null && quittingModel !== null
+        ? useSync(quittingModel.subscribe, quittingModel.getSnapshot)
+        : (quittingModel === null ? null : quittingModel.getSnapshot());
+      // 退出中：P0 整体只读 + 顶栏「正在退出」（UI §4.7 / §8 状态矩阵 P0 行）。
+      const quitting = quittingSnapshot !== null
+        && (quittingSnapshot.phase === SHUTDOWN_PHASE.stopping || quittingSnapshot.phase === SHUTDOWN_PHASE.stoppingFailed);
       const logRefs = useRefSafe(null);
       const cliRefs = useRefSafe(null);
       const composerRefs = useRefSafe(null);
@@ -20979,16 +21972,46 @@ window.__ModuleLoader__.load({
       const appClasses = ['dsl-app'];
       if (logSnapshot.railCollapsed === true) appClasses.push('dsl-sidebar-collapsed');
       if (logSnapshot.sendMode === 'cli') appClasses.push('dsl-send-cli');
+      // 退出中：整块不透明 55% 且不吃指针事件（UI §4.1 P0「只读」）；弹层浮在上面，它的按钮仍可点。
+      if (quitting) appClasses.push('dsl-quitting');
       return h('section', {
         className: 'dsl-panel',
         'aria-label': t('title'),
         'data-dsl-send-mode': logSnapshot.sendMode,
+        'data-dsl-quitting': quitting ? 'true' : undefined,
         ref: node => { panelRootRef.current = node; },
         onKeyDown: event => handlePanelKeyDown(event, t, logModel, logSnapshot),
       },
         h('style', null, PANEL_CSS),
+        // U32：令牌桥（UI §7.5）。紧跟面板样式，`--dsw-*` 落在壳令牌上；壳外（DSH 宿主自己给
+        // --dsw-*）不挂，免得把宿主的主题抢掉。`--dsl-*` 的唯一来源仍是上面的 PANEL_CSS。
+        shellSeam === null ? null : h('style', null, SHELL_TOKEN_CSS),
+        // U29：只读态与顶栏 ⏻ 的两条样式（跟在令牌桥之后：它读的是 `--dsw-*`，得先有值）。
+        h('style', null, QUIT_CSS),
         h('div', { className: appClasses.join(' ') },
           renderAppbar(t, logSnapshot, logModel),
+          // U29：P0 顶栏 ⏻（UI §4.1 / F9 步 1）。`starting` 禁用；`error/stopped` 进 P12，不开 P6。
+          quittingSurface === null
+            ? null
+            : h('div', { className: 'dsl-quit-bar' },
+              quitting
+                ? h('span', { className: 'dsl-quit-banner', role: 'status', 'data-dsl-quit-banner': 'true' }, QUITTING_BANNER)
+                : null,
+              h('button', {
+                type: 'button',
+                className: 'dsl-header-button dsl-quit-power',
+                title: quittingSnapshot.hostState === 'starting' ? '正在启动' : '退出主机',
+                'aria-label': '退出主机',
+                'data-dsl-quit-power': 'true',
+                'data-dsl-quit-host-state': quittingSnapshot.hostState,
+                disabled: quitting,
+                onClick: () => {
+                  void quittingSurface.refresh().then(() => {
+                    // 有会话时 `refresh` 已经把它们交给了弹层；无会话时也照样开弹层（UI §4.7「无会话」）。
+                    quittingSurface.enter('power');
+                  });
+                },
+              }, '⏻')),
           h('div', { className: 'dsl-workspace' },
             // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
             // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
@@ -21037,9 +22060,21 @@ window.__ModuleLoader__.load({
           renderArchiveSheet(t, logSnapshot, logModel),
           renderHistoryBrowser(t, logSnapshot, logModel),
           renderLogViewer(t, logSnapshot, logModel),
+          // U29：P6 / P12 是整页浮层，和上面几个弹层同一处挂载（退出中它自己挡掉关闭）。
+          quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),
         ),
       );
     }
+
+    /** P0 顶栏「正在退出」（UI §4.1 只读行 / §8 状态矩阵）；与 P6 的进度文案分开，不抢词。 */
+    const QUITTING_BANNER = '正在退出';
+
+    /** U29：只读态与顶栏 ⏻ 的两条样式（其余都在 `shutdown.js` 的行内样式里）。 */
+    const QUIT_CSS = `
+    .dsl-quit-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .dsl-quit-banner { color: var(--dsw-alias-state-warn-primary); font-size: 12px; }
+    .dsl-app.dsl-quitting { opacity: .55; pointer-events: none; }
+    `;
 
     const HEADER_CSS = `
     .dsl-header-button {

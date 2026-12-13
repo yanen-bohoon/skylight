@@ -23,6 +23,17 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'lib/panel-css',
     file: 'client-src/lib/panel-css.js',
   }),
+  // U32：令牌桥（UI §7.5）。它把 `--dsw-*` 落到壳令牌，值来自 `shell/tokens.mjs`；
+  // 插件的 `--dsl-*` 仍只由 `lib/panel-css` 定义。壳令牌的**唯一来源**是 `shell/tokens.mjs`
+  // ——`shell/window.html` 的声明区是它的生成物，所以它必须自己也是生成区，壳与桥才不会两处漂移。
+  Object.freeze({
+    id: 'shell/tokens',
+    file: 'shell/tokens.mjs',
+  }),
+  Object.freeze({
+    id: 'lib/shell-tokens',
+    file: 'client-src/lib/shell-tokens.js',
+  }),
   Object.freeze({
     id: 'lib/no-model',
     file: 'client-src/lib/no-model.js',
@@ -86,6 +97,12 @@ export const CLIENT_REGIONS = Object.freeze([
   Object.freeze({
     id: 'ui/new-session',
     file: 'client-src/ui/new-session.js',
+  }),
+  // U29：P6 关闭主机确认 + 退出中状态机 + P12 停止态。面板的生成区读它的
+  // `createShutdownSurface` / `renderShutdownSheet`，所以排在 `ui/panel` 之前。
+  Object.freeze({
+    id: 'ui/shutdown',
+    file: 'client-src/ui/shutdown.js',
   }),
   Object.freeze({
     id: 'ui/panel',
