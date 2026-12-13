@@ -3,6 +3,9 @@ import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { join } from 'node:path';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
+import { createHostServer, hostVersion } from '../host/host-server.js';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
@@ -409,6 +412,8 @@ export async function createMainHost({
   acquire,
   spawn,
   listen = defaultListen,
+  /** 动作面的 HTTP 服务器（U10）：缺省 `createHostServer`，测试可换桩。 */
+  createServer,
   probeHealth,
   readLock,
   isProcessAlive,
@@ -419,6 +424,8 @@ export async function createMainHost({
     throw new TypeError('app/main.mjs only knows --shell=never|auto');
   }
   const paths = resolveLockPaths({ directory });
+  // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
+  const clients = new DefaultClientRegistry({ rootToken: token, now });
   const host = {
     state: 'starting',
     pid: process.pid,
@@ -427,10 +434,13 @@ export async function createMainHost({
     shellMode,
     token,
     paths,
-    // 只 new：锁 → 注册表 → 事件 → 审计占位。服务留空（U9/U13 接），HTTP 路由 U10 接。
+    // 只 new：锁 → 注册表（会话）→ 注册表（令牌）→ 事件 → 动作面 → HTTP 服务器。
+    // 服务留空占位（U9/U13 接），动作面先把 39 个名字与信封立起来。
     lock: null,
     registry: new SessionRegistry(),
+    clients,
     events: new HostEvents({ now }),
+    dispatcher: null,
     serial: null,
     ssh: null,
     audit: { enabled: false },
@@ -474,6 +484,34 @@ export async function createMainHost({
   }
 
   const announcement = createAnnouncement({ directory, token, lock: paths.lockFile, now });
+
+  // ③ 动作面 + HTTP 服务器（U10）：先建好、先监听，再宣告 URL。
+  //    服务此刻还是空占位（处理器缺席的动作回 host/internal）；U13–U18 往 `services` 注入即可，
+  //    不必再动本文件。
+  const http = createServer === undefined
+    ? createHostServer({
+      clientRegistry: clients,
+      service: null,
+      events: host.events,
+      host: () => ({ state: host.state, pid: process.pid, startedAt: host.startedAt, version: hostVersion() }),
+      log: warn,
+    })
+    : createServer({ clientRegistry: clients, events: host.events, now });
+  host.dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: {
+      sessions: host.serial,
+      logs: { archive: host.logArchive ?? null },
+      profiles: host.profiles ?? null,
+      guard: host.commandGuard ?? null,
+    },
+    bindings: { hostStatus: () => ({ ...http.bindings.hostStatus(), version: hostVersion() }) },
+    now,
+  });
+  http.attach?.({ dispatcher: host.dispatcher });
+  host.http = http;
+  host.httpPort = await http.listen();
+
   // 管道监听本身就是锁：先绑上，再写"尸检线索"与发现文件。
   host.lock = { state: 'bound', mode: acquired?.mode ?? 'spawn', pid: acquired?.pid ?? process.pid };
   host.server = await listen({
@@ -519,6 +557,12 @@ export async function createMainHost({
 
 async function closeShared(host, announcement, logsDir, lockFile, warn) {
   if (host.state === 'stopped') return;
+  // 先关对外入口（HTTP + WS），再关管道：客户端先看到"连不上"，而不是半开的连接。
+  try {
+    await host.http?.close?.();
+  } catch (error) {
+    warn(`[host] HTTP 关闭失败：${error?.code ?? error?.message ?? error}`);
+  }
   try {
     await host.server?.close?.();
   } catch (error) {

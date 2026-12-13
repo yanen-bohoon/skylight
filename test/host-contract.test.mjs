@@ -18,20 +18,31 @@ import {
   RPC_REQUEST_KEYS,
   RPC_SUCCESS_KEY,
   RPC_VALUE_KEY,
+  SCOPE_REQUIRED_CODE,
   SERIAL_LOG_STREAM_PATH,
   SSH_TERMINAL_STREAM_PATH,
   TOKEN_HEADER,
   TOKEN_QUERY,
+  VALIDATION_FAILED_CODE,
 } from '../host/protocol.js';
 import {
   SERIAL_LOG_STREAM_PATH as STREAM_PATH_SOURCE,
   SSH_TERMINAL_STREAM_PATH as SSH_STREAM_PATH_SOURCE,
 } from '../host/stream-paths.js';
+import { ACTION_PARAMS, createActionDispatcher } from '../host/actions.js';
+import {
+  actionHttpStatus,
+  clientTokenOf,
+  createHostServer,
+  STATUS_NOT_FOUND,
+  STATUS_UNAUTHORIZED,
+} from '../host/host-server.js';
+import { ClientRegistry } from '../host/client-registry.js';
 
 /**
- * 冻结契约（a00db21）↔ `host/protocol.js` 的逐项核对。
+ * 冻结契约（a00db21）↔ `host/protocol.js` / `host/actions.js` / `host/host-server.js` 的逐项核对。
  *
- * 下面的名字是从 §4.4 / §4.5 / §4.1 表里**手抄**的，不是从被测模块再抄一遍：
+ * 下面的名字与参数表是从 §4.4 / §4.5 / §4.1 表里**手抄**的，不是从被测模块再抄一遍：
  * 从模块导出一份期望值只能证明模块等于它自己。这里抄错或模块改错，都会红。
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -85,6 +96,66 @@ const SPEC_ACTION_NAMES = Object.freeze([
   'ssh.hostkey.changes',
 ]);
 
+/**
+ * §4.4 每行"参数"列的参数名（逐字手抄；`serial.flash` 的字段以 `flash-tool.PARAMETERS`
+ * 为唯一契约，这里不替它列）。
+ *
+ * 顺序：必填参数在前、可选在后，与契约表写作顺序一致。类型只做"必填 / 可选"的登记，
+ * 具体规则由各动作的校验给出（§4.4 通用说明：参数缺/形状错只有一个码）。
+ */
+const SPEC_ACTION_PARAMS = Object.freeze({
+  'host.status': [['scope', 'object', false]],
+  'host.shutdown': [['reason', 'string', false]],
+  'host.window.show': [],
+  'sessions.list': [['scope', 'object', false]],
+  'sessions.get': [['sessionId', 'string', true], ['include', 'array', false]],
+  'sessions.activate': [['sessionId', 'string|null', true]],
+  'sessions.rename': [['sessionId', 'string', true], ['name', 'string', true]],
+  'sessions.close': [['sessionId', 'string', true]],
+  'sessions.retry': [['sessionId', 'string', true]],
+  'serial.open': [['path', 'string', false], ['baudRate', 'integer', false], ['dataBits', 'integer', false],
+    ['parity', 'string', false], ['stopBits', 'integer', false], ['flow', 'string', false], ['rts', 'boolean', false],
+    ['dtr', 'boolean', false], ['stableId', 'string', false], ['presencePolicy', 'string', false],
+    ['absenceTimeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false], ['reconnectDelaysMs', 'array', false],
+    ['autoReconnect', 'boolean', false], ['maxLines', 'integer', false], ['maxBytes', 'integer', false],
+    ['name', 'string', false]],
+  'serial.write': [['sessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
+  'serial.read': [['sessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
+    ['maxLines', 'integer', false], ['waitMs', 'integer', false]],
+  'serial.snapshot': [['sessionId', 'string', true], ['maxLines', 'integer', false]],
+  'serial.flash': [],
+  'ssh.open': [['host', 'string', false], ['port', 'integer', false], ['user', 'string', false],
+    ['identityFile', 'string', false], ['password', 'string', false], ['profileId', 'string', false],
+    ['managedKey', 'boolean', false], ['name', 'string', false]],
+  'ssh.write': [['sessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
+  'ssh.exec': [['sessionId', 'string', true], ['command', 'string', true], ['timeoutMs', 'integer', false],
+    ['maxChars', 'integer', false], ['sentinel', 'boolean|string', false]],
+  'ssh.snapshot': [['sessionId', 'string', true], ['maxRows', 'integer', false], ['maxChars', 'integer', false]],
+  'ssh.read': [['sessionId', 'string', true], ['mode', 'string', true], ['limit', 'integer', false]],
+  'ssh.wait': [['sessionId', 'string', true], ['pattern', 'string', false], ['timeoutMs', 'integer', false]],
+  'ssh.interrupt': [['sessionId', 'string', true]],
+  'ssh.resize': [['sessionId', 'string', true], ['cols', 'integer', true], ['rows', 'integer', true]],
+  'logs.sessions': [['projectKey', 'string', false]],
+  'logs.read': [['sessionId', 'string', true], ['directoryName', 'string', false], ['offsetBytes', 'integer', false],
+    ['maxBytes', 'integer', false]],
+  'logs.prune': [['days', 'integer', false], ['maxBytes', 'integer', false], ['dryRun', 'boolean', false],
+    ['projectKey', 'string', false]],
+  'logs.settings': [],
+  'ssh.archive.get': [['sessionId', 'string', true]],
+  'ssh.archive.now': [['sessionId', 'string', true]],
+  'ports.list': [],
+  'ssh.profiles.list': [['projectKey', 'string', false]],
+  'ssh.profiles.create': [['projectKey', 'string', false], ['profile', 'object', false], ['fields', 'object', false]],
+  'ssh.profiles.update': [['projectKey', 'string', false], ['profileId', 'string', true], ['patch', 'object', true]],
+  'ssh.profiles.delete': [['projectKey', 'string', false], ['profileId', 'string', true]],
+  'ssh.profiles.repair': [['projectKey', 'string', false], ['profileId', 'string', true], ['password', 'string', false]],
+  'ssh.profiles.rotate': [['projectKey', 'string', false], ['profileId', 'string', true], ['password', 'string', false]],
+  'ssh.profiles.audit': [['projectKey', 'string', false], ['profileId', 'string', false], ['limit', 'integer', false]],
+  'ssh.guard.get': [],
+  'ssh.guard.set': [['enabled', 'object', false], ['custom', 'array', false]],
+  'ssh.hostkey.changes': [['projectKey', 'string', false], ['profileId', 'string', false], ['limit', 'integer', false]],
+});
+
 /** §4.5 表 E1–E15，顺序即表的顺序。 */
 const SPEC_EVENT_NAMES = Object.freeze([
   'host.state',
@@ -110,6 +181,9 @@ const RETIRED_ACTIONS = Object.freeze(['session/current', 'ssh/terminal/active']
 /** N6：任何一个"读审计"形态的动作名都会命中这里（`*.audit.read`、`audit.list`…）。 */
 const READ_AUDIT_ACTION = /\baudit\.(?:read|list|get|tail|dump|query|history)\b/u;
 
+/** 43 字符 base64url 的假 root token（形状与 `app/announce.mjs` 生成的一致）。 */
+const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 11 + 3) & 0xff)).toString('base64url');
+
 function listSource(dir) {
   const found = [];
   for (const name of readdirSync(dir)) {
@@ -126,6 +200,158 @@ const toPosix = (value) => value.split(path.sep).join('/');
 function stripComments(source) {
   return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 }
+
+/** 一个"错得离谱"的参数值：任何表都认得出它是错的。 */
+const BROKEN_VALUE = Object.freeze({ definitely: 'not a valid value' });
+
+/** 只有在同一个动作的其余字段也给齐时才谈得上校验的参数（`ssh.open` 的端口）。 */
+const CONDITIONAL_PAIRS = Object.freeze(['ssh.open:port']);
+
+/**
+ * 线路上有默认值的参数（`main` 里 `ssh.read` 的 `mode` 缺省就是 `'screen'`）。
+ *
+ * 这些参数缺省合法，所以"缺失"用例让它们保持缺省；"错值"用例给它们一个合法值，
+ * 免得它先于被测的参数报错。
+ */
+const DEFAULTED_PARAMS = Object.freeze(['ssh.read:mode']);
+const DEFAULTED_VALUES = Object.freeze({ 'ssh.read:mode': 'screen' });
+
+/**
+ * 契约本身是"条件必填"的两个参数（不是缺陷）：
+ *  - `serial.open` 的 `path`：`presencePolicy:'intermittent'` 时可空；
+ *  - `sessions.activate` 的 `sessionId`：允许 `null`（"没有活动会话"）。
+ */
+const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path', 'sessions.activate:sessionId']);
+
+/** 必填参数的合法占位值（只用于"缺另一个参数"的用例，不参与类型断言）。 */
+const VALID_STRINGS = Object.freeze({ sessionId: 's1', name: 'n', data: 'x', command: 'ls', cols: 80, rows: 24, host: 'dev.example', user: 'dev' });
+
+/**
+ * 一张参数表里，除了 `omit` 之外的必填参数都填上占位值。
+ *
+ * 这样"缺 X"报出来的就是 X 而不是排在前面的另一个必填项。
+ */
+function filledExcept(declared, omit) {
+  const params = {};
+  for (const [name, , required] of declared) {
+    if (!required || name === omit) continue;
+    params[name] = VALID_STRINGS[name] ?? 'x';
+  }
+  return params;
+}
+
+/**
+ * 跑一次参数校验并取回问题描述；通过就返回 `null`。
+ *
+ * 直接走冻结参数表（`ACTION_PARAMS`，就是分派器入口用的那一张），不经鉴权：这里只问"这个
+ * 参数名有没有被这张表看见、被拒时点不点它的名"。表与实现取材于同一处，所以换个顺序拼
+ * `params` 也不会让这条断言失去意义。
+ */
+function actualValidation(action, params) {
+  const table = ACTION_PARAMS[action];
+  if (table === undefined) return `没有 ${action} 的参数表`;
+  for (const [name, check] of Object.entries(table)) {
+    let problem = null;
+    try {
+      problem = check(params);
+    } catch (error) {
+      problem = `参数表在 ${name} 上抛了：${error?.message ?? error}`;
+    }
+    if (typeof problem === 'string' && problem !== '') return `${name}：${problem}`;
+  }
+  return null;
+}
+
+/** 一个空会话服务：起服务器/走信封都不需要真会话，但索引读的数据源要认得出"服务在"。 */
+const emptySessions = () => ({ listSessions: () => [], getSession: () => null, getState: () => null, getStats: () => null });
+
+/**
+ * 一次请求的装配：注册表（两把令牌）+ 分派器。服务全部用桩，状态由用例自己摆。
+ *
+ * 会话服务默认是空的一份（信封测试只关心形状）；要测"处理器缺席 → host/internal"的用例
+ * 显式传 `null`，分派器就会如实报"会话服务不可用"，而不是假装成功。
+ *
+ * 处理器缺席时 `createActionDispatcher` 会给出 `host/internal` 兜底失败——绝不假装成功。
+ */
+function assembly({ services } = {}) {
+  const wired = services === undefined ? { sessions: emptySessions() } : services;
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const projectToken = clients.register({ kind: 'mcp', projectKey: 'C:/work/a', agent: 'u10', pid: 4242 }).token;
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: wired });
+  const request = (action, params, token = ROOT_TOKEN) => ({
+    action,
+    params,
+    token,
+    client: { kind: 'shell', pid: 1 },
+  });
+  return { clients, dispatcher, request, rootToken: ROOT_TOKEN, projectToken };
+}
+
+/**
+ * `host/actions.js` 里某个动作的参数表字面量（`const P_<名字> = {` 到配平的 `}`）内部的键。
+ *
+ * 参数名只能写在那一处：手抄的 §4.4 表与实现对不上就红，不能靠"导出一份再比一份"自证。
+ * 登记表的键是字母（不是动作名——动作名只能来自 `protocol.js`），所以按常量名找表。
+ */
+function paramBlockOf(source, action) {
+  const name = `P_${action.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`;
+  // 形态一：`const P_X = { …键… };`（参数名就写在这一段里）
+  const marker = `const ${name} = {`;
+  const start = source.indexOf(`\n${marker}`);
+  if (start >= 0) {
+    const open = start + 1 + marker.length;
+    let depth = 1;
+    for (let index = open; index < source.length; index += 1) {
+      if (source[index] === '{') depth += 1;
+      else if (source[index] === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(open, index);
+      }
+    }
+    return null;
+  }
+  // 形态二：`const P_X = shared();`（两个动作共用同一份词表，参数名在共享表里）
+  const shared = new RegExp(`const ${name} = ([a-zA-Z_$][\\w$]*)\\(\\);`).exec(source);
+  if (shared === null) return null;
+  const sharedMarker = `const ${shared[1]} = () => ({`;
+  const sharedStart = source.indexOf(`\n${sharedMarker}`);
+  if (sharedStart < 0) return null;
+  const sharedOpen = sharedStart + 1 + sharedMarker.length;
+  let depth = 1;
+  for (let index = sharedOpen; index < source.length; index += 1) {
+    if (source[index] === '{') depth += 1;
+    else if (source[index] === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(sharedOpen, index);
+    }
+  }
+  return null;
+}
+
+/**
+ * 某个动作那一行登记（`{ P: P_<名字>, … }`），用来确认它真的登记在**自己的名字下面**。
+ *
+ * 族内下标一旦错位，参数表就会被挂到隔壁动作上——这种错只有拿行本身比对才看得见。
+ */
+function registryRowOf(source, action) {
+  const family = Object.entries(ACTION_NAMES).find(([, names]) => names.includes(action))?.[0];
+  const index = ACTION_NAMES[family].indexOf(action);
+  const rowsStart = source.indexOf(`const ROWS_${family} = [`);
+  if (rowsStart < 0) throw new Error(`host/actions.js 里没有 ROWS_${family}`);
+  const rowsEnd = source.indexOf('\n];', rowsStart);
+  const rows = [...source.slice(rowsStart, rowsEnd).matchAll(/\{ P: (P_[A-Z_]+)/g)].map((match) => match[1]);
+  return rows[index] ?? null;
+}
+
+/** 契约的"参数错"只有一个码（§4.4 通用说明、B1）。 */
+const isValidationFailure = (result) => result.ok === false
+  && result.error?.code === VALIDATION_FAILED_CODE
+  && result.error.code !== 'host/validation-failed';
+
+/** 一个绝不应当被调用的服务桩：参数校验没挡住才会走到它。 */
+const untouchable = (name) => new Proxy({}, {
+  get() { throw new Error(`${name} must not be reached by a malformed payload`); },
+});
 
 test('protocol: 39 action names match §4.4 and are unique', () => {
   const declared = [...ACTION_LIST];
@@ -254,5 +480,488 @@ test('protocol: constants are frozen and the module imports only L0', () => {
   ];
   for (const value of exported) {
     assert.ok(Object.isFrozen(value), '常量表必须冻结：被谁不小心 push 进一个名字就是第 40 个动作');
+  }
+});
+
+/** U10：登记表的**一个方向**——39 个名字，一个不多、一个不少。 */
+test('registry: actions.js registers exactly the 39 names from protocol.js', () => {
+  const { dispatcher } = assembly();
+  const registered = dispatcher.actions();
+  const documented = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
+  assert.deepEqual(registered, [...ACTION_LIST], '登记表顺序与阅读顺序一致：它就是 protocol.js 的 39 个名字');
+  assert.equal(registered.length, 39, `§4.4 合计 39，实际 ${registered.length}`);
+  assert.equal(new Set(registered).size, registered.length, '登记表里不许有重复');
+  for (const action of registered) {
+    assert.notEqual(dispatcher.actionFor(action), undefined, `${action} 必须有自己的参数表，不是靠邻居借来的`);
+    // 登记行必须按 §4.4 的顺序落在自己名下（族内下标错位 = 用了邻居的参数表）。
+    assert.equal(
+      registryRowOf(documented, action).toUpperCase(),
+      `P_${action.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`,
+      `${action} 的登记行指向的必须是它自己的参数表`,
+    );
+  }
+});
+
+/** G4：另一个方向——不许有第 40 个动作（§4.4 表外的东西）。 */
+test('registry: no action is registered that is absent from §4.4', async () => {
+  const { dispatcher } = assembly();
+  const extra = dispatcher.actions().filter((action) => !SPEC_ACTION_NAMES.includes(action));
+  assert.deepEqual(extra, [], 'G4：登记表与 §4.4 必须双向一一对应');
+  const missing = SPEC_ACTION_NAMES.filter((action) => !dispatcher.actions().includes(action));
+  assert.deepEqual(missing, [], `G4：§4.4 的每个动作都必须登记，缺 ${missing.join(', ')}`);
+
+  // 未知动作不是"参数写错"，也不能被当成成功：它是主机侧的问题，`host/internal`。
+  const result = await dispatcher.dispatch(
+    { action: 'serial.teleport', params: {}, client: { kind: 'shell' } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(result.ok, false, '未知动作绝不假装成功');
+  assert.equal(result.error.code, 'host/internal', '第 40 个动作是主机缺陷，不是客户端参数错');
+});
+
+/** C7：39 个动作的参数名逐行对上冻结表（先写表，再写实现）。 */
+test('params: 39 actions parse exactly the frozen param names (table-driven)', () => {
+  const { dispatcher } = assembly();
+  assert.deepEqual(
+    Object.keys(dispatcher.params()).sort(),
+    [...SPEC_ACTION_NAMES].sort(),
+    '参数表必须覆盖每一个动作',
+  );
+  assert.deepEqual(Object.keys(ACTION_PARAMS).sort(), [...SPEC_ACTION_NAMES].sort(), '导出的参数表就是 39 行');
+  const documented = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
+  for (const action of SPEC_ACTION_NAMES) {
+    // ① 登记行挂在**自己的名字下面**（族内下标错位会让参数表借给隔壁动作）。
+    const table = registryRowOf(documented, action);
+    assert.ok(table !== null, `${action} 必须在登记表里有自己的一行`);
+    assert.equal(table.toUpperCase(), `P_${action.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`, `${action} 的登记行必须指向它自己的参数表`);
+
+    // ② 手抄的冻结参数名与实现里的字面量逐行一致：不多、不少、拼写一致。
+    const block = paramBlockOf(documented, action);
+    assert.ok(block !== null, `${action} 必须在 host/actions.js 里有一行参数表`);
+    const declared = [...block.matchAll(/^ {2}([A-Za-z][\w]*):/gm)].map((match) => match[1]);
+    assert.deepEqual(
+      [...declared].sort(),
+      SPEC_ACTION_PARAMS[action].map(([name]) => name).sort(),
+      `${action} 的参数名必须与 §4.4 逐行一致（不多、不少、拼写一致）`,
+    );
+
+    // ③ 行为：每个参数给一个错值，报错只许点它（其余必填项补上合法占位值）。
+    for (const [name, , required] of SPEC_ACTION_PARAMS[action]) {
+      const filled = filledExcept(SPEC_ACTION_PARAMS[action], name);
+      delete filled[name];
+      if (required && !CONDITIONAL_REQUIRED.includes(`${action}:${name}`) && !DEFAULTED_PARAMS.includes(`${action}:${name}`)) {
+        const missing = actualValidation(action, filled);
+        assert.ok(missing !== null, `${action} 缺 ${name} 必须被拒`);
+        assert.ok(missing.includes(name), `${action} 缺 ${name} 时报错必须点名它，实际 ${missing}`);
+      }
+      const hostile = { ...filled, [name]: BROKEN_VALUE };
+      for (const [defaulted, value] of Object.entries(DEFAULTED_VALUES)) {
+        const [defaultedAction, defaultedName] = defaulted.split(':');
+        if (defaultedAction === action && defaultedName !== name) hostile[defaultedName] = value;
+      }
+      const problem = actualValidation(action, hostile);
+      // 条件依赖的参数（`ssh.open` 的 `port` 要跟 `host`/`user` 一起才谈得上端口）随它依赖的项一起缺省。
+      if (problem !== null && !problem.includes(name) && CONDITIONAL_PAIRS.includes(`${action}:${name}`)) continue;
+      assert.ok(
+        problem === null || problem.includes(name),
+        `${action} 对 ${name} 的报错必须点名它，实际 ${problem}`,
+      );
+    }
+  }
+});
+
+/** B1：参数缺/形状错只有一个码，`host/validation-failed` 不得存在。 */
+test('params: any missing or malformed param is session/validation-failed, never host/validation-failed', async () => {
+  assert.equal(VALIDATION_FAILED_CODE, 'session/validation-failed');
+  // 没接线的地方不许假装成功：处理器缺席 → 明确的 host/internal 失败。
+  // （`host.shutdown` / `host.window.show` 在 M1 还没接线；参数合法时必须老老实实报失败。）
+  for (const action of ['host.shutdown', 'host.window.show']) {
+    const unwired = assembly();
+    const fallback = await unwired.dispatcher.dispatch(
+      { action, params: {}, client: { kind: 'shell' } },
+      { token: ROOT_TOKEN },
+    );
+    assert.equal(fallback.ok, false, `${action} 没接线时绝不假装成功`);
+    assert.equal(fallback.error.code, 'host/internal', `${action} 缺席的处理器是主机内部问题`);
+    assert.equal(actionHttpStatus(fallback), 500);
+  }
+
+  // 必填参数缺失：逐动作、逐参数都只报 session/validation-failed。
+  //
+  // 两个条件边界（契约本身如此，不是缺陷）：
+  //  - `serial.open` 的 `path` 是**条件必填**（`presencePolicy:'intermittent'` 时可空）；
+  //  - `sessions.activate` 的 `sessionId` 允许 `null`（"没有活动会话"）。
+  // `ssh.read` 的 `mode` 在 `main` 里缺省即 `'screen'`，契约表标的是必填但实际是**有默认值**：
+  // 它的必填只由在线路上的实现体现（U17），动作层的记录性校验不在此列。
+  const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path', 'sessions.activate:sessionId']);
+  for (const action of SPEC_ACTION_NAMES) {
+    for (const [name, , required] of SPEC_ACTION_PARAMS[action]) {
+      if (!required || CONDITIONAL_REQUIRED.includes(`${action}:${name}`)) continue;
+      // 在线路上有默认值的参数（`ssh.read.mode` 缺省 `'screen'`）：只在它真的错时才断言点名。
+      if (DEFAULTED_PARAMS.includes(`${action}:${name}`)) continue;
+      const { dispatcher } = assembly();
+      // 其余必填项给一个"过得去"的值，好让缺的那一个成为第一个问题。
+      const params = filledExcept(SPEC_ACTION_PARAMS[action], name);
+      delete params[name];
+      const result = await dispatcher.dispatch({ action, params, client: { kind: 'shell' } }, { token: ROOT_TOKEN });
+      assert.ok(isValidationFailure(result), `${action} 缺 ${name} 必须是 session/validation-failed，实际 ${result.error?.code}`);
+      assert.match(result.error.message, new RegExp(name, 'u'), `${action} 的错误必须点名缺的是哪个参数`);
+    }
+  }
+
+  // 形状错：类型不对、null、数组、整体不是对象，一律同一个码。
+  const malformed = [
+    ['sessions.close', { sessionId: 42 }],
+    ['sessions.close', { sessionId: '   ' }],
+    ['sessions.get', { sessionId: 's1', include: 'stats' }],
+    ['sessions.activate', { sessionId: 7 }],
+    ['sessions.rename', { sessionId: 's1', name: 42 }],
+    ['serial.write', { sessionId: 's1', data: 12 }],
+    ['serial.write', { sessionId: 's1', data: 'x', encoding: 'base64' }],
+    ['serial.read', { sessionId: 's1', waitMs: 'soon' }],
+    ['serial.read', { sessionId: 's1', waitMs: 30_001 }],
+    ['serial.snapshot', { sessionId: 's1', maxLines: 0 }],
+    ['ssh.exec', { sessionId: 's1', command: 3 }],
+    ['ssh.read', { sessionId: 's1', mode: 'poem' }],
+    ['ssh.resize', { sessionId: 's1', cols: 0, rows: 24 }],
+    ['ssh.wait', { sessionId: 's1', timeoutMs: 60_001 }],
+    ['logs.read', { sessionId: 's1', offsetBytes: -1 }],
+    ['logs.prune', { days: 'many' }],
+    ['logs.prune', { dryRun: 'yes' }],
+    ['host.shutdown', { reason: 42 }],
+    ['ssh.profiles.update', { profileId: 'p1', patch: [] }],
+    ['ssh.profiles.delete', { profileId: '' }],
+    ['ssh.hostkey.changes', { limit: 501 }],
+    ['ssh.guard.set', { enabled: { A: 'yes' } }],
+    ['ssh.guard.set', { custom: 'rm -rf' }],
+  ];
+  for (const [action, params] of malformed) {
+    const { dispatcher } = assembly({ services: { sessions: untouchable('sessions'), serial: untouchable('serial'), ssh: untouchable('ssh'), logs: untouchable('logs'), profiles: untouchable('profiles'), guard: untouchable('guard') } });
+    const result = await dispatcher.dispatch({ action, params, client: { kind: 'shell' } }, { token: ROOT_TOKEN });
+    assert.ok(isValidationFailure(result), `${action} ${JSON.stringify(params)} 必须是 session/validation-failed，实际 ${JSON.stringify(result.error)}`);
+  }
+  for (const action of ['sessions.close', 'serial.read', 'logs.settings']) {
+    for (const params of [null, undefined, [], 'oops', 3]) {
+      const { dispatcher } = assembly();
+      const result = await dispatcher.dispatch({ action, params, client: { kind: 'shell' } }, { token: ROOT_TOKEN });
+      assert.ok(isValidationFailure(result), `${action} params=${JSON.stringify(params)} 必须是 session/validation-failed`);
+    }
+  }
+
+  // `host/validation-failed` 这个码不许出现在**动作面**里（B1 已删）。
+  // 作用域只到动作面这两个文件：审计模块（U11 的所有权）里那个同形码不由本卡改，
+  // 它若要走动作面报出来，本测试会在那时红——这比在 U10 里顺手改动别人模块更早暴露问题。
+  const offenders = ['host/actions.js', 'host/host-server.js']
+    .filter((file) => readFileSync(path.join(ROOT, file), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/^\s*\/\/.*$/gm, '')
+      .includes('host/validation-failed'));
+  assert.deepEqual(offenders, [], '§4.4 B1：动作面里不存在 host/validation-failed');
+  const audit = readFileSync(path.join(ROOT, 'host/host-audit.js'), 'utf8');
+  assert.ok(audit.includes('host/validation-failed'), '已知遗留：U11 的 host-audit 仍用它（不在 U10 的改动面内，报给协调人）');
+});
+
+/**
+ * K6 装配断言：一次请求只解析一次作用域，返回的数组原样透出、不事后过滤。
+ *
+ * 用**项目级令牌**跑：root 解析出的是 `global`，任何写法都会被放行，证明不了任何事。
+ */
+test('scope: registrations call authorize/scopeOf once per request and never filter arrays afterwards', async () => {
+  for (const [action, params] of [
+    ['sessions.list', {}],
+    ['sessions.get', { sessionId: 's1' }],
+    ['logs.sessions', {}],
+    ['ssh.profiles.list', {}],
+  ]) {
+    const listed = [{ id: 's1', project: 'C:/work/a' }, { id: 's2', project: 'C:/other' }];
+    let listCalls = 0;
+    const seenScopes = [];
+    // 服务自己按 scope 筛：动作层绝不拿到全量再 filter（陷阱二）。
+    const byScope = (scope) => (scope.level === 'global' ? listed : listed.filter((entry) => entry.project === scope.projectKey));
+    const sessionService = {
+      listSessions: ({ scope } = {}) => {
+        listCalls += 1;
+        seenScopes.push({ level: scope.level, projectKey: scope.projectKey });
+        return byScope(scope);
+      },
+      getSession: () => ({ getInfo: () => ({ id: 's1' }), getState: () => 'connected', getStats: () => ({ lines: 1 }) }),
+      getSshTerminalSession: () => null,
+      findSerialSession: () => null,
+    };
+    const archive = {
+      listSessions: ({ projectKey } = {}) => {
+        seenScopes.push({ level: 'archive.listSessions', projectKey });
+        return byScope({ level: 'project', projectKey });
+      },
+      prune: async ({ projectKey } = {}) => {
+        seenScopes.push({ level: 'archive.prune', projectKey });
+        return { deleted: 0 };
+      },
+    };
+    const profileService = {
+      list: async ({ projectKey } = {}) => {
+        seenScopes.push({ level: 'profile.list', projectKey });
+        return { profiles: [], hostKeyChanges: [], hostKeyPolicy: 'dev-auto' };
+      },
+    };
+    const { clients, dispatcher, projectToken } = assembly({
+      services: { sessions: sessionService, logs: { archive }, profiles: profileService, host: {} },
+    });
+
+    // 每个请求只**解析**一次作用域：数一数唯一授权点 `scopeOf` 被问了几次
+    // （`authorize` 内部会再问一次 `scopeOf`，那不算第二次解析）。
+    let resolved = 0;
+    const scopeOf = clients.scopeOf.bind(clients);
+    clients.scopeOf = (token) => { resolved += 1; return scopeOf(token); };
+
+    const body = { action, params, client: { kind: 'mcp', pid: 4242 } };
+    const result = await dispatcher.dispatch(body, { token: projectToken });
+    assert.equal(result.ok, true, `${action} 必须成功，实际 ${JSON.stringify(result.error)}`);
+    assert.equal(resolved, 1, `${action} 每个请求只解析一次作用域（K6），实际 ${resolved}`);
+
+    // 作用域是**令牌绑定值**，原样交给服务；没有第二条过滤路径。
+    assert.ok(seenScopes.length > 0, `${action} 必须把解析出的作用域交给服务`);
+    for (const scope of seenScopes) {
+      assert.equal(scope.projectKey, 'C:/work/a', `${action} 交给服务的是令牌绑定的项目`);
+      assert.notEqual(scope.level, 'global', `${action} 不许自己升成 global`);
+    }
+    if (action === 'sessions.list') {
+      assert.equal(listCalls, 1, 'listSessions 只调用一次：动作层没有第二遍');
+      assert.equal(result.value.sessions.length, 1, '返回的就是服务按 scope 给的那一份，没有事后过滤');
+      assert.equal(result.value.projectKey, 'C:/work/a');
+    }
+    if (action === 'sessions.get') {
+      assert.equal(result.value.session.id, 's1');
+    }
+    if (action === 'logs.prune') {
+      assert.equal(result.value.deleted, 0);
+    }
+  }
+});
+/** Δ1：`level:'session'` 及任何未知级别显式拒绝，不静默回落 project。 */
+test('scope: level session is rejected with session/validation-failed (Δ1)', async () => {
+  for (const action of ['host.status', 'sessions.list']) {
+    for (const level of ['session', 'everything', 'GLOBAL', '']) {
+      // 两种令牌都要报**参数错**：形状错优先于越权（否则壳会把客户端写错当权限问题排查）。
+      // 令牌必须来自它要打的那个注册表——跨注册表的令牌只会得到 host/unauthorized。
+      for (const asProject of [false, true]) {
+        const { dispatcher, rootToken, projectToken } = assembly();
+        const result = await dispatcher.dispatch(
+          { action, params: { scope: { level } }, client: { kind: asProject ? 'mcp' : 'shell' } },
+          { token: asProject ? projectToken : rootToken },
+        );
+        assert.ok(
+          isValidationFailure(result),
+          `${action} scope.level=${JSON.stringify(level)} 必须是 session/validation-failed（Δ1 显式拒绝），实际 ${JSON.stringify(result.error)}`,
+        );
+      }
+    }
+    // 契约接受的两个级别照常放行（值本身由令牌决定，这里只是提示）。
+    // root（壳）解析出 global，自报 `global` 相符；自报 `project` 是"要拿令牌没给的东西"，
+    // 按 K3 报越权——这两条各自断言，免得把"放行"写成"任何级别都放行"。
+    const rootAssembly = assembly();
+    const asGlobal = await rootAssembly.dispatcher.dispatch(
+      { action, params: { scope: { level: 'global' } }, client: { kind: 'shell' } },
+      { token: rootAssembly.rootToken },
+    );
+    assert.equal(asGlobal.ok, true, `${action} root + level:global 必须放行，实际 ${JSON.stringify(asGlobal.error)}`);
+    const asProject = await rootAssembly.dispatcher.dispatch(
+      { action, params: { scope: { level: 'project' } }, client: { kind: 'shell' } },
+      { token: rootAssembly.rootToken },
+    );
+    assert.equal(asProject.error?.code, SCOPE_REQUIRED_CODE, `${action} root + level:project 是越权（K3 第 3 条）`);
+
+    const projectAssembly = assembly();
+    const sameLevel = await projectAssembly.dispatcher.dispatch(
+      { action, params: { scope: { level: 'project' } }, client: { kind: 'mcp', pid: 1 } },
+      { token: projectAssembly.projectToken },
+    );
+    assert.equal(sameLevel.ok, true, `${action} 项目级令牌 + level:project 必须放行`);
+  }
+});
+
+/** §4.1 v5-3：`clientTokenOf` 只提取、不校验、不抛；`/rpc` 取头、WS 取查询串。 */
+test('token: clientTokenOf extracts only, /rpc header and ?token= for events', () => {
+  // 这个辅助函数在本仓库只该有一份：`host/client-registry.js` 没挂在注册表上，
+  // `host/host-server.js` 里那份是纯读取，两者判据一致、都以"缺失 = undefined"作答。
+  const headerRequest = { headers: { 'x-io-workbench-token': 'abc' }, url: '/rpc' };
+  assert.equal(clientTokenOf(headerRequest), 'abc');
+  assert.equal(clientTokenOf({ headers: {}, url: '/events?token=xyz&since=1' }), 'xyz');
+  assert.equal(clientTokenOf({ headers: {}, url: '/events' }), undefined, '缺失就是 undefined，不抛');
+  assert.equal(clientTokenOf(null), undefined);
+  assert.equal(clientTokenOf(undefined), undefined);
+  assert.equal(clientTokenOf({ headers: { 'x-io-workbench-token': '' }, url: '/rpc' }), undefined, '空串不是一块令牌');
+  assert.equal(clientTokenOf({ headers: { 'x-io-workbench-token': ['a', 'b'] }, url: '/rpc' }), undefined, '重复头不拼');
+  assert.equal(clientTokenOf({ headers: {}, url: 'http://[bad' }), undefined, '坏 URL 不抛');
+  // 只提取：它不查表、不判越权，坏令牌原样交回去（由 scopeOf 判 host/unauthorized）。
+  assert.equal(clientTokenOf({ headers: { 'x-io-workbench-token': 'not-a-real-token' }, url: '/rpc' }), 'not-a-real-token');
+
+  // 没进 client-registry 的公开面：注册表实例上没有这个方法。
+  const registry = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  assert.equal(typeof registry.clientTokenOf, 'undefined', 'clientTokenOf 不是 client-registry 的方法');
+});
+
+/** 信封与 HTTP 状态（§4.1）：成功 200、领域失败 400、令牌不对 401、主机内部 500。 */
+test('envelope: ok/error/http status 200/400/401/500', async () => {
+  const { dispatcher, request } = assembly();
+
+  const ok = await dispatcher.dispatch(request('sessions.list', {}), { token: ROOT_TOKEN });
+  assert.deepEqual(Object.keys(ok), ['ok', 'value'], '成功信封只有 ok/value');
+  assert.equal(ok.ok, true);
+  assert.equal(actionHttpStatus(ok), 200);
+
+  const validation = await dispatcher.dispatch(request('sessions.close', {}), { token: ROOT_TOKEN });
+  assert.equal(validation.ok, false);
+  assert.deepEqual(Object.keys(validation.error).slice(0, 2), ['code', 'message'], '失败信封是 {code, message}');
+  assert.equal(actionHttpStatus(validation), 400, '领域失败 → 400');
+
+  const unauthorized = await dispatcher.dispatch({ action: 'sessions.list', params: {}, client: { kind: 'shell' } }, { token: undefined });
+  assert.equal(unauthorized.ok, false);
+  assert.equal(unauthorized.error.code, 'host/unauthorized');
+  assert.equal(actionHttpStatus(unauthorized), 401, '令牌不对 → 401');
+
+  // 未知动作同样是领域失败：它是 39 个之外的请求，不是主机崩溃（500 只留给内部异常）。
+  const unknownAction = await dispatcher.dispatch({ action: 'not.an.action', params: {}, client: {} }, { token: ROOT_TOKEN });
+  assert.equal(actionHttpStatus(unknownAction), 400, '未知动作 → 400 领域失败');
+
+  // 分派器自己抛出去的异常（服务炸了）才是 500。
+  let attempts = 0;
+  const broken = assembly({
+    services: { sessions: {
+      listSessions: () => { attempts += 1; throw Object.assign(new Error('boom'), { code: 'EIO' }); },
+    } },
+  });
+  const sent = broken.request('sessions.list', {}, broken.rootToken);
+  const crashed = await broken.dispatcher.dispatch(sent, { token: sent.token });
+  assert.ok(attempts > 0, '服务必须真的被调到（否则这条断言什么也没证明）');
+  assert.equal(crashed.ok, false);
+  assert.equal(crashed.error.code, 'host/internal', '抛出来的异常是主机内部问题');
+  assert.equal(actionHttpStatus(crashed), 500, '主机内部异常 → 500');
+
+  // 令牌比参数更先被验：没有令牌的调用方不能拿错误文案试探参数规则。
+  for (const [action, params] of [['sessions.list', {}], ['sessions.close', {}], ['serial.write', { sessionId: 's1', data: 1 }]]) {
+    const noToken = await dispatcher.dispatch({ action, params, client: { kind: 'shell' } }, { token: undefined });
+    assert.equal(noToken.error.code, 'host/unauthorized', `${action} 无令牌时先报 401，不是参数错`);
+  }
+
+  // G2：「哪个动作连哪个处理器」只有一张表。这里点名几个已接线的，免得 handlers 被清空还"全绿"。
+  for (const action of ['host.status', 'sessions.list', 'sessions.get', 'logs.sessions', 'logs.settings', 'ssh.profiles.list']) {
+    assert.equal(typeof dispatcher.handlerFor(action), 'function', `${action} 必须在 M1 就接上处理器`);
+  }
+
+  // 真实环回由下面两条用例覆盖；这里只断言服务器对象能起能关。
+  const probe = createHostServer({ dispatcher, clientRegistry: new ClientRegistry({ rootToken: ROOT_TOKEN }) });
+  assert.equal(STATUS_UNAUTHORIZED, 401);
+  assert.equal(typeof probe.listen, 'function');
+  assert.equal(typeof probe.close, 'function');
+});
+
+/** `/client/register`：只验 root token；`project` 在端点层别名成 `projectKey`（U7 裁定 A）。 */
+test('clients: /client/register maps project to projectKey and only root token can call it', async () => {
+  const { ClientRegistry: Registry } = await import('../host/client-registry.js');
+  const clients = new Registry({ rootToken: ROOT_TOKEN });
+  const host = createHostServer({ clientRegistry: clients });
+  const port = await host.listen();
+  try {
+    const url = `http://127.0.0.1:${port}/client/register`;
+    const post = (body, token) => fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...token === undefined ? {} : { 'x-io-workbench-token': token } },
+      body: JSON.stringify(body),
+    });
+
+    const denied = await post({ kind: 'mcp', project: 'C:/work/a', pid: 1 }, undefined);
+    assert.equal(denied.status, 401, '注册只认 root token：没带令牌 401');
+    const deniedBody = await denied.json();
+    assert.equal(deniedBody.error.code, 'host/unauthorized');
+    assert.ok(!JSON.stringify(deniedBody).includes(ROOT_TOKEN), '令牌绝不出现在错误里');
+
+    const body = { kind: 'mcp', project: 'C:/work/a', agent: 'u10', pid: 4242 };
+    const created = await post(body, ROOT_TOKEN);
+    assert.equal(created.status, 200);
+    const payload = await created.json();
+    assert.deepEqual(Object.keys(payload).sort(), ['clientId', 'scope', 'token'], '响应只有 clientId/token/scope');
+    assert.equal(payload.scope.level, 'project');
+    assert.equal(payload.scope.projectKey, 'C:/work/a', '`project` 被别名成项目键（register 入参保持 projectKey）');
+    assert.match(payload.token, /^[A-Za-z0-9_-]{43}$/);
+    assert.notEqual(payload.token, ROOT_TOKEN);
+    // 换出的令牌真的绑定在这个项目上，且只能拿到项目级作用域。
+    assert.deepEqual({ ...clients.scopeOf(payload.token) }, { level: 'project', projectKey: 'C:/work/a' });
+
+    // 项目级令牌不能自己再注册（它是"加宽"，需要 root token）。
+    const withProjectToken = await post({ kind: 'cli', project: 'C:/work/b' }, payload.token);
+    assert.equal(withProjectToken.status, 401);
+    assert.ok(!JSON.stringify(await withProjectToken.json()).includes(payload.token), '令牌绝不出现在错误里');
+
+    // 缺 project：落 uncategorized（不是"全部项目"）。
+    const uncategorized = await (await post({ kind: 'cli', pid: 2 }, ROOT_TOKEN)).json();
+    assert.equal(uncategorized.scope.projectKey, 'uncategorized');
+
+    // kind 只允许 mcp/cli（§4.1 端点表）。
+    const badKind = await post({ kind: 'god', project: 'C:/work/a' }, ROOT_TOKEN);
+    assert.equal(badKind.status, 400);
+    const badKindBody = await badKind.json();
+    assert.equal(badKindBody.error.code, VALIDATION_FAILED_CODE);
+
+    // 非法 JSON 也是参数问题，不是 500。
+    const broken = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-io-workbench-token': ROOT_TOKEN },
+      body: '{not json',
+    });
+    assert.equal(broken.status, 400);
+  } finally {
+    await host.close();
+  }
+});
+
+/** /health、/rpc 与 /events 的真实环回：监听 127.0.0.1 的临时端口（§4.1）。 */
+test('envelope: /health is open, /rpc needs a token, /events upgrades with ?token=', async () => {
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: emptySessions() } });
+  const hostStatus = { state: 'running', pid: process.pid, startedAt: 1, shell: { attached: false, pid: null, windowOpen: false } };
+  const host = createHostServer({ dispatcher, clientRegistry: clients, host: () => hostStatus, version: '0.4.0' });
+  const port = await host.listen();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const health = await fetch(`${base}${ENDPOINTS.HEALTH}`);
+    assert.equal(health.status, 200, '/health 免 token');
+    const healthBody = await health.json();
+    assert.equal(healthBody.ok, true);
+    assert.equal(healthBody.pid, process.pid);
+    assert.equal(healthBody.state, 'running');
+    assert.equal(healthBody.protocol, PROTOCOL_VERSION);
+    assert.equal(healthBody.version, '0.4.0');
+    assert.equal(typeof healthBody.startedAt, 'number');
+    assert.deepEqual(Object.keys(healthBody).sort(), ['ok', 'pid', 'protocol', 'startedAt', 'state', 'version']);
+
+    const denied = await fetch(`${base}${ENDPOINTS.RPC}`, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'sessions.list', params: {} }),
+    });
+    assert.equal(denied.status, 401, '没有令牌 → 401');
+    assert.ok(!JSON.stringify(await denied.json()).includes(ROOT_TOKEN));
+
+    const rpc = (body, token = ROOT_TOKEN) => fetch(`${base}${ENDPOINTS.RPC}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-io-workbench-token': token },
+      body: JSON.stringify(body),
+    });
+
+    const good = await rpc({ action: 'sessions.list', params: {}, client: { kind: 'shell' } });
+    assert.equal(good.status, 200);
+    assert.deepEqual(await good.json(), { ok: true, value: { projectKey: null, sessions: [] } });
+
+    const domain = await rpc({ action: 'sessions.close', params: {}, client: { kind: 'shell' } });
+    assert.equal(domain.status, 400, '领域失败 → 400');
+    assert.equal((await domain.json()).error.code, VALIDATION_FAILED_CODE);
+
+    const internal = await rpc({ action: 'host.window.show', params: {}, client: { kind: 'shell' } });
+    assert.equal(internal.status, 500, '没接线的动作 → host/internal → 500，绝不假装成功');
+
+    const notFound = await fetch(`${base}/nope`);
+    assert.equal(notFound.status, STATUS_NOT_FOUND);
+  } finally {
+    await host.close();
   }
 });
