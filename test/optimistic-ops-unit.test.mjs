@@ -17,8 +17,9 @@ const RETRY_ACTION = actionOf('SESSIONS', '.retry');
 const RENAME_ACTION = actionOf('SESSIONS', '.rename');
 const SERIAL_OPEN = actionOf('SERIAL', '.open');
 const SSH_OPEN = actionOf('SSH', '.open');
-const SHUTDOWN_ACTION = actionOf('HOST', '.shutdown');
 const PRUNE_ACTION = actionOf('LOGS', '.prune');
+// 关主机刻意不带动作名：引擎不持有它（U29 的 shell-shutdown 守卫要求 client-src 里除
+// ui/shutdown.js 外任何模块都不提那个名字）。"整机只一条"由槽保证，与动作名无关。
 
 /**
  * 注入的假时钟与假计时器：超时是这一层唯一的时间来源，推进 `advance()` 就走到点，
@@ -119,8 +120,8 @@ test('pending: one pending write per session id, duplicates ignored', () => {
   assert.equal(openC.ok, true, '另一个端点可以是另一次新建');
 
   // 关主机是整机一条。
-  const shutdown = ops.begin(OPTIMISTIC_OP.SHUTDOWN, { action: SHUTDOWN_ACTION });
-  const shutdownAgain = ops.begin(OPTIMISTIC_OP.SHUTDOWN, { action: SHUTDOWN_ACTION });
+  const shutdown = ops.begin(OPTIMISTIC_OP.SHUTDOWN, {});
+  const shutdownAgain = ops.begin(OPTIMISTIC_OP.SHUTDOWN, {});
   assert.equal(shutdown.ok, true);
   assert.equal(shutdownAgain.reason, 'busy');
   assert.equal(shutdownAgain.op.opId, shutdown.op.opId);
@@ -193,7 +194,7 @@ test('pending: concurrent pendings on different targets settle independently', (
   const close = ops.begin(OPTIMISTIC_OP.CLOSE, { action: CLOSE_ACTION, sessionId: 'a' });
   const rename = ops.begin(OPTIMISTIC_OP.RENAME, { action: RENAME_ACTION, sessionId: 'b', fields: { name: 'B' } });
   const retry = ops.begin(OPTIMISTIC_OP.RETRY, { action: RETRY_ACTION, sessionId: 'c' });
-  const shutdown = ops.begin(OPTIMISTIC_OP.SHUTDOWN, { action: SHUTDOWN_ACTION });
+  const shutdown = ops.begin(OPTIMISTIC_OP.SHUTDOWN, {});
   assert.equal(ops.size, 4);
   assert.equal(clock.armed(), 4);
 
@@ -324,7 +325,7 @@ test('pending: 15s open keeps the hint and never marks failure; 30s close marks 
   assert.equal(rename.ops.size, 0);
 
   const shutdown = engine();
-  shutdown.ops.begin(OPTIMISTIC_OP.SHUTDOWN, { action: SHUTDOWN_ACTION });
+  shutdown.ops.begin(OPTIMISTIC_OP.SHUTDOWN, {});
   shutdown.clock.advance(OPTIMISTIC_TIMEOUTS_MS.shutdown);
   assert.equal(shutdown.signals.length, 1);
   assert.equal(shutdown.signals[0].action, OPTIMISTIC_TIMEOUT.TIMEOUT, '60s → 壳落 P12');
@@ -461,7 +462,7 @@ test('pending: operations outside the optimistic table are refused', () => {
   assert.equal(ops.begin(OPTIMISTIC_OP.CLOSE, { action: CLOSE_ACTION, sessionId: 'a' }).ok, true);
   assert.equal(ops.begin(OPTIMISTIC_OP.RETRY, { action: RETRY_ACTION, sessionId: 'b' }).ok, true);
   assert.equal(ops.begin(OPTIMISTIC_OP.RENAME, { action: RENAME_ACTION, sessionId: 'c' }).ok, true);
-  assert.equal(ops.begin(OPTIMISTIC_OP.SHUTDOWN, { action: SHUTDOWN_ACTION }).ok, true);
+  assert.equal(ops.begin(OPTIMISTIC_OP.SHUTDOWN, {}).ok, true);
   assert.equal(ops.begin(OPTIMISTIC_OP.PRUNE, { action: PRUNE_ACTION, projectKey: 'p1' }).ok, true);
   assert.equal(ops.size, 7);
 });

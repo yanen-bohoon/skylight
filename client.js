@@ -22196,18 +22196,23 @@ window.__ModuleLoader__.load({
      * 每个 kind 只认一个动作名（§4.4 的动作面）。这一张表就是"乐观范围"的唯一落地点：
      * 归档/历史/日志查看器/设置读取都不在里面，`begin` 不会替它们开一轮 pending。
      * 会话类三个的判据与主机一致（§4.4 B），打开类是 §4.4 C/D 的两个 open。
+     *
+     * 关主机刻意不写动作名：那一轮按 kind 判重与计超时，引擎从不自己拼关机动作。这是 U29 的
+     * `test/shell-shutdown.test.mjs` 定的边界——模型层连那个动作名都不许提（模型层替 agent 关机
+     * 正是它要拦的事），调用点只许在 `ui/shutdown.js`。
      */
     const ACTION_OF = Object.freeze({
       [OPTIMISTIC_OP.OPEN]: protocolAction('SERIAL', '.open'),
       [OPTIMISTIC_OP.RETRY]: protocolAction('SESSIONS', '.retry'),
       [OPTIMISTIC_OP.CLOSE]: protocolAction('SESSIONS', '.close'),
       [OPTIMISTIC_OP.RENAME]: protocolAction('SESSIONS', '.rename'),
-      [OPTIMISTIC_OP.SHUTDOWN]: protocolAction('HOST', '.shutdown'),
       [OPTIMISTIC_OP.PRUNE]: protocolAction('LOGS', '.prune'),
     });
 
     /** `serial.open` 与 `ssh.open` 是同一类乐观操作（§4.8 乐观表里"新建会话"一行）。 */
     function actionFits(kind, action) {
+      // 关主机不看动作名：引擎不持有那个名字（见上面 ACTION_OF 的说明），"整机只一条"由槽保证。
+      if (kind === OPTIMISTIC_OP.SHUTDOWN) return action === '';
       if (kind === OPTIMISTIC_OP.OPEN) return action === ACTION_OF[OPTIMISTIC_OP.OPEN] || action === protocolAction('SSH', '.open');
       return ACTION_OF[kind] === action;
     }
@@ -22384,8 +22389,7 @@ window.__ModuleLoader__.load({
         return Object.freeze({ ok: true, op, reason: '' });
       }
 
-      /** 从冻结族表里取这个 kind 对应的动作名，省得装配处（U33）再抄一遍字面量。 */
-      static actionOf(kind) {
+      /** 从冻结族表里取这个 kind 对应的动作名，省得装配处（U33）再抄一遍字面量。 */  static actionOf(kind) {
         return ACTION_OF[kind] ?? '';
       }
 
