@@ -747,6 +747,10 @@ function clearUnreadOf(session) {
 /**
  * `sessions.rename`（§4.4 B）：`trim` 后 1–40、去控制字符、允许重名、**空串/纯空白拒绝**
  * （与"打开时空串=缺省"不同）；只写 `name`——`agent`/`project` 不动（服务内部走 `registry.setName`）。
+ *
+ * 成功后发 E11 `session.renamed`（§4.5：`{id, name, session}`，壳据此去 pending 虚线并在
+ * 其它窗口同步）。**同名重复不发**——`renameSession` 的返回值直接就是
+ * `registry.setName` 的"名字是否真的变了"，幂等就判在这一点上（§4.4 B）。
  */
 function runSessionsRename(ctx) {
   const { sessionId, name } = ctx.params;
@@ -765,6 +769,8 @@ function runSessionsRename(ctx) {
   if (changed === false && sessionProjection(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
   const session = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (session === null) return notFound(sessionId);
+  // 只有名字**真的变了**才发事件：同名重复是幂等成功（§4.4 B），不该让壳再同步一次。
+  if (changed === true) emitEvent(ctx, 'session.renamed', { id: sessionId, name: session.name, session });
   return ok({ session });
 }
 

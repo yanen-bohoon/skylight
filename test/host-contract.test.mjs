@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import {
   CLIENT_KINDS,
   ENDPOINTS,
   EVENT_FRAME_KEYS,
+  EVENT_FRAME_VERSION,
   EVENT_NAMES,
   MCP_PROTOCOL_VERSIONS,
   PROTOCOL_VERSION,
@@ -39,6 +40,9 @@ import {
 } from '../host/host-server.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { parseSerialOpenOptions } from '../host/serial-open-options.js';
+import { HostEvents } from '../host/host-events.js';
+import { SerialLogService } from '../host/serial-service.js';
+import { SessionRegistry } from '../host/session-registry.js';
 
 /**
  * 冻结契约（a00db21）↔ `host/protocol.js` / `host/actions.js` / `host/host-server.js` 的逐项核对。
@@ -708,6 +712,102 @@ test('serial.open: project and agent are rejected as params', async () => {
   const projectOptions = capturedOptions();
   assert.equal('project' in projectOptions, false, '项目级令牌下 project 仍不来自 params');
   assert.equal(projectOptions.projectKey, 'C:/work/a', 'projectKey 来自令牌记录，不是 params.project');
+});
+
+/**
+ * §4.5 E11：改名成功必须由**生产接线**发出 `session.renamed`，同名重复不发（§4.4 B 幂等）。
+ *
+ * 这里用的是**真 `HostEvents`**（不是自称会 emit 的桩）：订阅者拿到的帧必须是总线自己
+ * 编号、自己过 256 KiB 上限、自己发出去的那一条——`seq`/`v`/`type`/`data` 全都由总线填。
+ */
+test('sessions.rename: emits E11 session.renamed from the real bus, and not on an idempotent repeat', async () => {
+  const bus = new HostEvents({ now: () => 1765500000000 });
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({
+    createSession: (options) => {
+      let state = 'disconnected';
+      return {
+        async open() { state = 'connected'; return this; },
+        async close() { state = 'disconnected'; },
+        getInfo: () => ({ id: options.id, path: options.path, baudRate: options.baudRate }),
+        getState: () => state,
+      };
+    },
+    registry,
+  });
+  // 会话由真服务自己开出来（投影、名字、注册表全是真的），这里不手搓条目。
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { sessions: service },
+    bindings: { events: bus },
+  });
+  const call = (action, params) => dispatcher.dispatch(
+    { action, params, client: { kind: 'shell', pid: 1 } },
+    { token: ROOT_TOKEN },
+  );
+
+  // `bus.frames` 是总线自己按 seq 记下的全部帧（`subscribe({since})` 受 15 分钟重放窗约束，
+  // 这里要的是"rename 这一次到底发了什么"，所以按 seq 切片读全量记录）。
+  const framesSince = (seq) => bus.frames.filter((frame) => frame.seq > seq);
+
+  const opened = await call('serial.open', { path: 'COM3' });
+  assert.equal(opened.ok, true, JSON.stringify(opened.error));
+  const sessionId = opened.value.session.id;
+  const beforeRename = bus.head;
+
+  const renamed = await call('sessions.rename', { sessionId, name: '  my board  ' });
+  assert.equal(renamed.ok, true, JSON.stringify(renamed.error));
+  assert.equal(renamed.value.session.name, 'my board', 'trim 后的名字进投影');
+
+  // ① 订阅者真的收到了 E11，且形状逐字是 §4.5 的 {id, name, session}。
+  const afterRename = framesSince(beforeRename).filter((frame) => frame.type === 'session.renamed');
+  assert.equal(afterRename.length, 1, `rename 成功必须恰好发一条 session.renamed，实际 ${afterRename.length}`);
+  const frame = afterRename[0];
+  assert.deepEqual(Object.keys(frame.data).sort(), ['id', 'name', 'session'], 'E11 的 data 只有这三个键');
+  assert.equal(frame.data.id, sessionId);
+  assert.equal(frame.data.name, 'my board');
+  assert.equal(frame.data.session.id, sessionId, 'session 是整条投影');
+  assert.equal(frame.data.session.name, 'my board');
+  // 帧是总线填的：这三样只可能来自总线自己。
+  assert.equal(frame.type, 'session.renamed');
+  assert.equal(frame.v, EVENT_FRAME_VERSION);
+  assert.equal(frame.seq, bus.head, '它是最后一条，seq 等于总线头');
+  assert.equal(frame.at, 1765500000000, 'at 取自注入的主机时钟');
+
+  // ② 同名重复（changed=false）是幂等成功，**不发**事件。
+  const headBeforeRepeat = bus.head;
+  const repeated = await call('sessions.rename', { sessionId, name: 'my board' });
+  assert.equal(repeated.ok, true, `同名重复必须成功：${JSON.stringify(repeated.error)}`);
+  assert.deepEqual(repeated.value.session.name, 'my board');
+  assert.equal(bus.head, headBeforeRepeat, '同名重复不许让总线前进');
+  assert.deepEqual(
+    framesSince(headBeforeRepeat).filter((f) => f.type === 'session.renamed'),
+    [],
+    '同名重复不许发 E11',
+  );
+
+  // ③ 再改一次不同的名字：又发一条（不是"只发一次"的缓存）。
+  const headBeforeSecond = bus.head;
+  const again = await call('sessions.rename', { sessionId, name: 'second' });
+  assert.equal(again.ok, true, JSON.stringify(again.error));
+  const secondFrames = framesSince(headBeforeSecond).filter((f) => f.type === 'session.renamed');
+  assert.equal(secondFrames.length, 1);
+  assert.equal(secondFrames[0].data.name, 'second');
+
+  // ④ 被拒的改名不发事件（参数错先挡住，根本走不到服务）。
+  const headBeforeBad = bus.head;
+  const rejected = await call('sessions.rename', { sessionId, name: '   ' });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, VALIDATION_FAILED_CODE);
+  assert.equal(bus.head, headBeforeBad, '被拒的改名不发事件');
+
+  // ⑤ 不存在的会话不发事件。
+  const headBeforeMissing = bus.head;
+  const missing = await call('sessions.rename', { sessionId: 'nope', name: 'x' });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'session/not-found');
+  assert.equal(bus.head, headBeforeMissing, 'not-found 不发事件');
 });
 
 /** B1：参数缺/形状错只有一个码，`host/validation-failed` 不得存在。 */
