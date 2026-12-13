@@ -47,6 +47,41 @@ const SESSIONS_LIST_ACTION = 'sessions.list';
 export const SHELL_FAILED_CODE = 'host/shell-failed';
 
 /**
+ * 窗口 × 与顶栏 ⏻ 的入口名。U29：两处进的是渲染层**同一个** P6 状态机，所以入口名
+ * 和渲染层（`client-src/ui/shutdown.js` 的 `SHUTDOWN_ENTRY`）必须是同一组字符串。
+ */
+export const WINDOW_ENTRY = Object.freeze({ POWER: 'power', WINDOW_CLOSE: 'window-close' });
+
+/**
+ * 壳主进程与渲染层之间的两条**窗口**通道（U29）。
+ *
+ * - `io-workbench:window`（主进程 → 渲染层）：窗口 × 需要进 P6 时，主进程序发这条事件，
+ *   渲染层用**同一个**状态机打开确认。窗口 × 因此不是一个本地出口：`'shutdown'` 之外的三条
+ *   出口（直接关 / 收起 / 取消）照样由 `createCloseRouter` 决定。
+ * - `io-workbench:window-command`（渲染层 → 主进程）：渲染层自己的动作（最小化、真关窗）。
+ *   它不是 `/rpc`：不携带任何主机动作名，也**不是**关主机的路——关主机只有 `host.shutdown`。
+ */
+export const WINDOW_CHANNEL = 'io-workbench:window';
+export const WINDOW_COMMAND_CHANNEL = 'io-workbench:window-command';
+export const WINDOW_COMMANDS = Object.freeze({ MINIMIZE: 'minimize', CLOSE: 'close' });
+
+/**
+ * `/rpc` 转发只认冻结信封的键（§4.1 `{action, params, client}`）。渲染层经 preload 会把
+ * 通道原语一起带过来（`signal` / `window`），那些**不进**主机——否则一条本地通道的键就成了
+ * payload 的一部分。
+ */
+const RPC_ENVELOPE_KEYS = Object.freeze(['action', 'params', 'client']);
+
+export function rpcRequestFrom(options) {
+  const source = options !== null && typeof options === 'object' ? options : {};
+  const request = {};
+  for (const key of RPC_ENVELOPE_KEYS) {
+    if (source[key] !== undefined) request[key] = source[key];
+  }
+  return request;
+}
+
+/**
  * 命令行里的壳开关。出现别的值就在装配期报错——静默当成 `auto` 会让"`never` 里冒出第二个
  * 窗口"变成一次没人注意的行为变化（§4.3 只认两个值）。
  *
@@ -103,8 +138,12 @@ export function createShellBridge({ bridge, url, token }) {
 
 /**
  * 窗口 × 的路由（§4.3 S1 / UI §4.1 / A7）：无 agent 在用时直接关；有 agent 在用时三选一
- * （收起 / 连主机一起关 / 取消）。**只有人选了"连主机一起关"才关机**，而且关机也走
- * `host.shutdown`（S2），不是在本地杀进程——壳里根本没有杀进程的出口。
+ * （收起 / 连主机一起关 / 取消）。
+ *
+ * 选「连主机一起关」时**不在这里发** `host.shutdown`：它要先进同一个 P6 确认 → 退出中状态机
+ * （进度、P0 只读、60s 超时都由渲染层那份状态机管）。所以路由器只把决定交出去（`shutdownHost`），
+ * 由壳的渲染通道打开 P6；真正的 `host.shutdown` 由那一条路发出，`client.kind` 仍由壳通道定。
+ * 这条路仍然**没有** "kill" 这种出口——本地杀进程永远不会出现。
  */
 export function createCloseRouter({ agentSessions, askNative, shutdownHost, warn = () => {} }) {
   const decide = async () => {
@@ -119,10 +158,11 @@ export function createCloseRouter({ agentSessions, askNative, shutdownHost, warn
       return WINDOW_ROUTES.CANCEL;
     }
     if (choice === WINDOW_ROUTES.SHUTDOWN) {
-      // `client.kind:'shell'` 是 S2 的判据：主机会对别的 kind 回 `host/human-only`。
-      const answer = await shutdownHost({ reason: 'window-close', client: { kind: 'shell' } });
-      if (answer !== null && typeof answer === 'object' && answer.ok === false) {
-        warn(`[shell] host.shutdown 被拒：${answer.error?.code ?? 'unknown'}`);
+      // 交给渲染层的 P6：它进的是与 ⏻ 同一个确认与退出中状态机（S1 的"人选了一起关才进 S2"）。
+      const opened = await shutdownHost({ entry: WINDOW_ENTRY.WINDOW_CLOSE });
+      if (opened !== true) {
+        // 打不开确认（窗口没了 / 还没加载完）就**不能**替人关主机：留在原地并说清楚。
+        warn('[shell] 窗口 × 选了一起关，但渲染层的退出确认没打开；主机没有被动过');
       }
       return WINDOW_ROUTES.SHUTDOWN;
     }
@@ -316,7 +356,16 @@ export function createShellHost({
       return sessions.filter((session) => session?.openedBy === 'agent').length;
     },
     askNative: (ask) => (typeof showWindow === 'function' ? showWindow(ask) : WINDOW_ROUTES.CANCEL),
-    shutdownHost: (request) => callHost(HOST_SHUTDOWN_ACTION, request),
+    // 窗口 × 选「连主机一起关」：交到渲染层的 P6（与 ⏻ 同一个状态机），不在这里发 host.shutdown。
+    shutdownHost: ({ entry }) => {
+      const liveWindow = windowAlive() ? window : null;
+      const sender = liveWindow !== null && liveWindow.events !== null && typeof liveWindow.events === 'object'
+        ? liveWindow.events
+        : null;
+      if (sender === null || typeof sender.send !== 'function') return false;
+      sender.send(WINDOW_CHANNEL, { action: 'open-shutdown-confirm', entry });
+      return true;
+    },
   });
 
   const windowShow = createWindowShow({
@@ -466,6 +515,8 @@ export async function createElectronShell({
       window.on('closed', () => { windowOpen = false; });
       // 窗口 × 走 P6：先问路由，`close` 才真关；`shutdown` 交给主机，`cancel` 什么都不做。
       let allowed = false;
+      // 窗口 × 走 P6：先问路由，`close` 才真关；`minimize` 收起；`shutdown` 已在路由里交给
+      // 渲染层的 P6（与 ⏻ 同一个状态机），这里只把窗口留在原地等它；`cancel` 什么都不做。
       window.on('close', (event) => {
         if (allowed) return;
         event.preventDefault();
@@ -475,6 +526,9 @@ export async function createElectronShell({
             window.close();
           } else if (route === WINDOW_ROUTES.MINIMIZE) {
             window.minimize();
+          } else if (route === WINDOW_ROUTES.SHUTDOWN) {
+            // 渲染层已经打开了同一个确认：窗口留在原地，等它走完退出中 → `host.stopped` 再关。
+            warn('[shell] 窗口 × 选了「连主机一起关」：已交给渲染层的退出确认，等 host.stopped 后关窗');
           }
         });
       });
@@ -484,6 +538,8 @@ export async function createElectronShell({
         show: () => window.show(),
         isAlive: () => window.isDestroyed?.() !== true,
         close: () => window.close(),
+        // 窗口 × 需要进 P6 时，主进程序往这一头发（U29 的 `io-workbench:window`）。
+        events: { send: (channel, payload) => { if (!window.isDestroyed?.()) window.webContents.send(channel, payload); } },
       };
     }),
   });
@@ -491,9 +547,24 @@ export async function createElectronShell({
   ipcMain.handle('io-workbench:host', () => (ready === null ? null : { url: ready.url, pid: ready.pid }));
   ipcMain.handle('io-workbench:events-query', () => shell.eventsQuery());
   // 渲染层唯一的主机入口：根令牌不出主进程，`/rpc` 在这里转发（`shell/preload.mjs` 只转发）。
-  ipcMain.handle('io-workbench:rpc', (_event, action, params) => {
+  // 只认冻结信封的三个键（§4.1）：preload 的通道原语（`signal` / `window`）不进主机。
+  ipcMain.handle('io-workbench:rpc', (_event, action, params, options) => {
     if (ready === null) return failure('host/not-running', '主机还没起来');
-    return shell.bridge().connect({ url: ready.url, token: ready.token }).rpc(action, params, {});
+    const request = rpcRequestFrom(options);
+    return shell.bridge().connect({ url: ready.url, token: ready.token })
+      .rpc(request.action ?? action, request.params ?? params, request.client === undefined ? {} : { client: request.client });
+  });
+  /**
+   * 渲染层自己的窗口动作（U29）：**不是**关主机的路，也不携带任何主机动作名。
+   * 关主机只有 `host.shutdown`（`/rpc`），这里只有最小化与真关窗。
+   */
+  ipcMain.on(WINDOW_COMMAND_CHANNEL, (_event, command) => {
+    const liveWindow = shell.window();
+    const target = liveWindow !== null && typeof liveWindow === 'object' ? liveWindow.window ?? liveWindow : null;
+    if (target === null) return;
+    const name = command !== null && typeof command === 'object' ? command.command : command;
+    if (name === WINDOW_COMMANDS.MINIMIZE) target.minimize?.();
+    else if (name === WINDOW_COMMANDS.CLOSE) target.close?.();
   });
   /** `/events` 与两条数据面流：主进程连，帧按文本转给 preload（接缝只认 DOM 的字符串帧）。 */
   ipcMain.on('io-workbench:subscribe', (event, request) => {

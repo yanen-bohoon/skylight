@@ -60,6 +60,21 @@ const kernel = Object.freeze({
       ipcRenderer.send('io-workbench:subscribe', { kind: 'stream', ...options });
       return createChannel(channel);
     },
+    /**
+     * U29：窗口 × 与渲染层窗口动作的**本地**通道，与主机无关。
+     *
+     * `onWindowEvent` 收主进程发来的 "open-shutdown-confirm"（窗口 × 需要进 P6 时）；
+     * `windowCommand` 只有最小化与真关窗两件事——关主机不在这里，只有 `host.shutdown`。
+     */
+    onWindowEvent(listener) {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_event, message) => listener(message);
+      ipcRenderer.on('io-workbench:window', handler);
+      return () => ipcRenderer.removeListener('io-workbench:window', handler);
+    },
+    windowCommand(command) {
+      ipcRenderer.send('io-workbench:window-command', { command });
+    },
   }),
 });
 

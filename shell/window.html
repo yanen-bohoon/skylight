@@ -205,7 +205,11 @@
     <span class="sh-spacer"></span>
     <button type="button" class="sh-icon-btn" title="布局" aria-label="布局">⧉</button>
     <button type="button" class="sh-icon-btn" title="设置" aria-label="设置">⚙</button>
-    <button type="button" class="sh-icon-btn" id="sh-power" title="退出主机" aria-label="退出主机">⏻</button>
+    <!-- U29：P6 关闭主机的挂载点。窗口 × 与这里的 ⏻ 进的是同一个确认（主进程经
+         `io-workbench:window` 把 × 交过来），按钮点击由 ui/panel 装配。 -->
+    <div class="sh-quit-mount" id="sh-quit-slot" data-sh-quit-mount="true">
+      <button type="button" class="sh-icon-btn" id="sh-power" title="退出主机" aria-label="退出主机">⏻</button>
+    </div>
   </header>
   <div class="sh-main">
     <aside class="sh-sidebar" id="sh-sidebar" data-dsl-shell-sidebar="true">
