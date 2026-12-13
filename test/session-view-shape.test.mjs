@@ -11,6 +11,7 @@ import { boot, makeRouter, prepare, sessionList } from './client-harness.mjs';
 import { SerialLogService } from '../host/serial-service.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { GLOBAL_SCOPE, UNCATEGORIZED_PROJECT_KEY, resolveScope } from '../host/project-scope.js';
+import { buildSessionTree } from '../client-src/ui/tree.js';
 
 /**
  * 会话视图的权威性：形状只由 `session-view.js` 定义一次。
@@ -353,6 +354,133 @@ test('projection: openedBy maps shell→panel→human, mcp→tool→agent, cli�
   // 内部词 ai/human 不出现在出口；openedBy 不是第二份 origin 字段。
   assert.equal(listed.some((entry) => entry.openedBy === 'ai'), false, 'ai 只在出口翻译一次');
   assert.equal(listed.every((entry) => entry.origin === undefined), true, '落盘的 meta.origin 不进投影');
+});
+
+// ---------------------------------------------------------------------------
+// U25 会话树（P1）：树只读 §3.1 的冻结投影。分组与排序用的字段必须是投影里本来就有的
+// 那几个；壳算出来的只有 displayName / endpointLabel / nodeKey / branchKey 这些展示派生量。
+// ---------------------------------------------------------------------------
+
+/** §3.1 的 11 个冻结字段 + 端点字段；树不许要求其中之外的任何东西。 */
+const TREE_INPUT_FIELDS = [...FROZEN_FIELDS, 'path', 'baudRate', 'host', 'port', 'user'];
+
+function projectedSession(overrides = {}) {
+  return {
+    id: 'p1',
+    sessionType: 'serial',
+    name: 'COM3 #1',
+    project: 'dsh-io-workbench',
+    agent: 'Claude Code',
+    openedBy: 'agent',
+    openedAt: 2000,
+    state: 'open',
+    active: false,
+    unread: true,
+    presence: 'online',
+    path: 'COM3',
+    baudRate: 115200,
+    ...overrides,
+  };
+}
+
+test('tree: project/agent/session aggregation uses only frozen session fields', async () => {
+  // 同一份数据用真主机服务的投影再走一遍：树在真投影上也一样分组（不只有手工构造的形状）。
+  const harness = projectionHarness();
+  await openBoth(harness);
+  const hostListed = harness.service.listSessions({ scope: GLOBAL_SCOPE });
+  // 真投影里没有 `project` 之外的任何分组信息（§3.3：agent 不是实体）。
+  for (const entry of hostListed) {
+    assert.deepEqual(Object.keys(entry).filter((key) => ['agents', 'agentNode', 'children'].includes(key)), []);
+  }
+  const hostTree = buildSessionTree(hostListed);
+  // 未给项目 → 主机填 `uncategorized`：落在未分类，而不是冒出一个叫 uncategorized 的项目。
+  const [serialProjection, sshProjection] = hostListed;
+  assert.deepEqual(hostTree.projects, []);
+  assert.deepEqual(
+    hostTree.uncategorized.sessions.map((node) => node.id),
+    [serialProjection.id, sshProjection.id].sort((left, right) => (
+      (hostListed.find((entry) => entry.id === right)?.openedAt ?? 0) - (hostListed.find((entry) => entry.id === left)?.openedAt ?? 0)
+    )),
+    '未分类直接挂会话、按 openedAt 倒序',
+  );
+  for (const node of hostTree.uncategorized.sessions) {
+    assert.equal(node.session.name.trim().length > 0, true, '真投影的 name 永不为空');
+    assert.equal(node.displayName, node.session.name, '真投影的 name 原样显示，壳不拼兜底名');
+  }
+
+  const projected = [
+    projectedSession({ id: 'a', project: 'dsh-io-workbench', agent: 'Claude Code', openedAt: 3000 }),
+    projectedSession({ id: 'b', project: 'dsh-io-workbench', agent: 'Orca 机器人 · 刘照鑫', openedAt: 2000 }),
+    projectedSession({ id: 'c', project: 'other-project', agent: 'Claude Code', openedAt: 1000 }),
+    projectedSession({ id: 'd', sessionType: 'ssh', name: 'dev1@10.0.0.5:22 #1', project: 'dsh-io-workbench', agent: 'Claude Code', openedAt: 4000, path: '', host: '10.0.0.5', port: 22, user: 'dev1' }),
+  ];
+  const tree = buildSessionTree(projected);
+
+  assert.deepEqual(tree.projects.map((node) => node.project), ['dsh-io-workbench', 'other-project']);
+  const project = tree.projects[0];
+  assert.deepEqual(project.agents.map((node) => node.agent), ['Claude Code', 'Orca 机器人 · 刘照鑫'], 'agent 层按 session.agent 聚合，没有第二份 agent 表');
+  assert.deepEqual(project.agents[0].sessions.map((node) => node.id), ['d', 'a'], '同一 agent 名下按 openedAt 倒序');
+  assert.equal(project.count, 3, '项目计数 = 名下会话数');
+
+  // 树为每行算出的派生量全部是 §4.0.2 那张表的四项，没有第五项。
+  for (const node of tree.flat) {
+    const derived = Object.keys(node).filter((key) => ['displayName', 'endpointLabel', 'branchKey', 'nodeKey'].includes(key));
+    if (node.type === 'session') {
+      assert.deepEqual(derived.sort(), ['branchKey', 'displayName', 'endpointLabel', 'nodeKey']);
+      assert.deepEqual(Object.keys(node).filter((key) => TREE_INPUT_FIELDS.includes(key)), [], '会话行不复制冻结字段，只引用原始投影');
+      for (const field of ['active', 'unread', 'state', 'name']) {
+        assert.equal(node[field], node.session[field], `${field} 是投影的原值，不是壳算的`);
+      }
+    } else {
+      assert.deepEqual(derived.sort(), ['nodeKey'], '项目 / agent 行只有 nodeKey');
+    }
+  }
+
+  // 分组只用了 project / agent / openedAt / active / unread / state / sessionType 与端点字段：
+  // 改掉任何别的键都不影响树的形状。
+  const untouched = projected.map((entry) => Object.fromEntries(Object.entries(entry).filter(([key]) => TREE_INPUT_FIELDS.includes(key))));
+  assert.equal(Object.keys(untouched[0]).every((key) => TREE_INPUT_FIELDS.includes(key)), true);
+  assert.deepEqual(
+    buildSessionTree(untouched).projects.map((node) => node.project),
+    tree.projects.map((node) => node.project),
+    '只留冻结字段与端点字段，树形状不变',
+  );
+});
+
+test('tree: uncategorized is always last and has no agent level', () => {
+  const projected = [
+    projectedSession({ id: 'u1', project: '', agent: 'Claude Code', openedAt: 9000 }),
+    projectedSession({ id: 'p1', project: 'zeta', agent: 'Claude Code', openedAt: 100 }),
+    projectedSession({ id: 'u2', project: null, agent: '', openedAt: 8000 }),
+    projectedSession({ id: 'p2', project: 'alpha', agent: 'Agent B', openedAt: 5000 }),
+  ];
+  const tree = buildSessionTree(projected);
+
+  // 顶层 = 项目（最近活动倒序）+ 未分类（固定末位，即便它最新）。
+  assert.deepEqual(tree.projects.map((node) => node.project), ['alpha', 'zeta']);
+  // 行序的最后一条是未分类行或它的会话行（未分类常展开）。
+  assert.equal(tree.flat.at(-1).project, UNCATEGORIZED_PROJECT_KEY);
+  assert.equal(tree.flat.find((node) => node.type === 'uncategorized').nodeKey, 'p:uncategorized', '未分类的 nodeKey 走项目格式、落在专用键上');
+
+  // 未分类直接挂会话：没有 agent 节点，agent 名只作为行上的字段。
+  const uncategorized = tree.uncategorized;
+  assert.equal('agents' in uncategorized, false);
+  assert.deepEqual(uncategorized.sessions.map((node) => node.id), ['u1', 'u2'], '按 openedAt 倒序');
+  assert.equal(uncategorized.sessions[0].agent, 'Claude Code');
+  assert.equal(uncategorized.sessions[1].agent, '', '投影里 agent 是 null / 空串时不编造一个 agent 层');
+  assert.equal(uncategorized.project, UNCATEGORIZED_PROJECT_KEY);
+  assert.equal(uncategorized.count, 2);
+
+  // 未分类永远存在、永远末位（UI §1.6），空时也一样。
+  const noUncategorized = buildSessionTree([projectedSession({ id: 'p1', project: 'alpha' })]);
+  assert.deepEqual(noUncategorized.projects.map((node) => node.project), ['alpha']);
+  assert.equal(noUncategorized.flat.at(-1).type, 'uncategorized', '未分类空时也只是那一行');
+  assert.equal(noUncategorized.uncategorized.empty, true);
+
+  // 项目的空白名同样落未分类（契约：空 project = 未分类），不会冒出一个叫 "" 的项目。
+  const blank = buildSessionTree([projectedSession({ id: 'x', project: '   ' })]);
+  assert.deepEqual(blank.projects, []);
+  assert.equal(blank.uncategorized.sessions.length, 1);
 });
 
 test('没有活动会话时，快照顶层就是空视图', async () => {
