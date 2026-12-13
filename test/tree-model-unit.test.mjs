@@ -5,12 +5,15 @@ import path from 'node:path';
 import {
   TREE_MEMORY_KEY,
   activateTreeSession,
+  agentNodeKey,
+  applyTreeFrame,
   branchKeyOf,
   buildSessionTree,
   collapseTree,
   endpointLabelOf,
   expandTree,
   nextTreeSelection,
+  renderSessionTree,
   treeDisplayName,
   treeMemoryOf,
 } from '../client-src/ui/tree.js';
@@ -177,8 +180,10 @@ test('tree: selecting a session clears unread via sessions.activate', async () =
   const { seam, calls } = recordingSeam();
 
   const result = await activateTreeSession(seam, 's2');
-  assert.deepEqual(calls, [{ action: 'sessions.activate', params: { id: 's2' } }],
-    '选中只发 sessions.activate，且参数里只有会话 id（project/agent 不是参数）');
+  // 参数名按冻结契约 §4.4 B 的 `{sessionId: string|null}`，不是 `{id}`：主机按契约解参，
+  // 名字错了会在接线那一刻变成 session/not-found。
+  assert.deepEqual(calls, [{ action: 'sessions.activate', params: { sessionId: 's2' } }],
+    '选中只发 sessions.activate，参数是 {sessionId}（project/agent 不是参数）');
   assert.equal(result.ok, true);
   assert.deepEqual(result.value.unreadCleared, ['s2'], '清零是主机的回答，不是壳自己算的');
 
@@ -211,6 +216,97 @@ test('tree: selecting a session clears unread via sessions.activate', async () =
   assert.equal(nextTreeSelection(ordered, 's1', 1), 's2');
   assert.equal(nextTreeSelection(ordered, 'u1', 1), 'u1', '到底不动');
 });
+
+// ---------------------------------------------------------------------------
+// E12 / E13：事件帧进树（§4.5 规则 5：这两类只带 id；E13 带 `{id, unread}`）。
+// ---------------------------------------------------------------------------
+
+const UP_FRAME = (type, data) => ({ v: 1, seq: 1, at: 0, type, data });
+
+test('tree: E13 session.unread sets the row dot and a later select clears it via E12', () => {
+  const base = [
+    session({ id: 's1', project: 'p', agent: 'A', openedAt: 2000 }),
+    session({ id: 's2', project: 'p', agent: 'A', openedAt: 1000 }),
+  ];
+  const dots = (tree) => ({
+    project: tree.projects[0].unread,
+    agent: tree.projects[0].agents[0].unread,
+    row: tree.projects[0].agents[0].sessions.find((row) => row.id === 's2').unread,
+  });
+
+  // ① 设备输出到达而该会话非 active：E13 `{id, unread:true}` 只带 id，也必须实时落点。
+  const raised = applyTreeFrame(base, UP_FRAME('session.unread', { id: 's2', unread: true }));
+  assert.deepEqual(dots(buildSessionTree(raised)), { project: true, agent: true, row: true },
+    'E13 未读 → 行上蓝点，项目与 agent 聚合点同时亮');
+  // 只动目标会话：别的行、别的字段都原样（帧不带整条投影，不许把别的字段清空）。
+  assert.deepEqual(
+    raised.map((entry) => [entry.id, entry.unread, entry.state, entry.name]),
+    [['s1', false, 'open', 'COM3 #1'], ['s2', true, 'open', 'COM3 #1']],
+  );
+
+  // ② 选中 → 只发 sessions.activate；蓝点不在这里消失（清零是主机的事，§3.1）。
+  const { seam, calls } = recordingSeam({ ok: true, value: { activeSessionId: 's2', unreadCleared: ['s2'] } });
+  const selecting = activateTreeSession(seam, 's2');
+  assert.deepEqual(calls.map((call) => [call.action, call.params]), [['sessions.activate', { sessionId: 's2' }]]);
+  assert.equal(dots(buildSessionTree(raised)).row, true, '点击那一刻未读还在（主机没回话）');
+
+  // ③ 主机回 E12：`{activeSessionId, unreadCleared}` → 该行选中；unreadCleared 里的会话
+  //    清零（E12 的同一帧就能灭点，不必再等一条 E13）。
+  return selecting.then((answer) => {
+    let next = applyTreeFrame(raised, UP_FRAME('session.active', answer.value));
+    assert.deepEqual(
+      buildSessionTree(next).projects[0].agents[0].sessions.map((row) => [row.id, row.active, row.unread]),
+      [['s1', false, false], ['s2', true, false]],
+      'E12 挪选中指针 + 按 unreadCleared 清零',
+    );
+    assert.deepEqual(dots(buildSessionTree(next)), { project: false, agent: false, row: false },
+      'E12 一到，行点与项目/agent 聚合点同时灭');
+    // E13 `{id, unread:false}` 单独到达是同一结果的另一条路（主机重连回放里可能只有它）。
+    const replayed = applyTreeFrame(raised, UP_FRAME('session.unread', { id: 's2', unread: false }));
+    assert.deepEqual(dots(buildSessionTree(replayed)), { project: false, agent: false, row: false },
+      '清零后行点与聚合点全灭');
+
+    // ④ 再收到一条新的 E13 `{id, unread:true}` 会重新点亮（未读是主机说了算的当前值）。
+    const relit = applyTreeFrame(replayed, UP_FRAME('session.unread', { id: 's2', unread: true }));
+    assert.deepEqual(dots(buildSessionTree(relit)), { project: true, agent: true, row: true });
+
+    // ⑤ 未知 id 的 E13 不许凭空造出一条会话；没有 unread 布尔值的 E13 不猜。
+    const ghost = applyTreeFrame(base, UP_FRAME('session.unread', { id: 'nope', unread: true }));
+    assert.deepEqual(ghost.map((entry) => entry.id), ['s1', 's2'], 'E13 不改树的成员');
+    assert.equal(applyTreeFrame(base, UP_FRAME('session.unread', { id: 's2' })).at(1).unread, false,
+      '没有 unread 布尔值的 E13 不猜');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 未分类不分 agent 层，但 agent 名以行内徽标显示（UI §1.3）；没有 agent 就不画徽标。
+// ---------------------------------------------------------------------------
+
+test('tree: uncategorized rows show the agent inline badge and omit it when empty', () => {
+  // 最小的元素记录器：只关心 type/props/children，与 React 无关。
+  let nextKey = 0;
+  const render = (type, props, ...children) => ({ key: nextKey++, type, props: props ?? {}, children: children.flat(Infinity) });
+  const walk = (node, out = []) => {
+    if (node === null || typeof node !== 'object') return out;
+    out.push(node);
+    for (const child of node.children) walk(child, out);
+    return out;
+  };
+  const tree = buildSessionTree([
+    session({ id: 'u1', project: '', agent: 'Claude Code', openedAt: 2000 }),
+    session({ id: 'u2', project: '', agent: '', openedAt: 1000 }),
+  ]);
+  const rendered = renderSessionTree(render, tree, { onSelect: () => {}, onToggle: () => {} });
+  const badges = walk(rendered).filter((node) => node.props['data-sh-tree-agent'] !== undefined);
+
+  assert.deepEqual(badges.map((node) => node.props['data-sh-tree-agent']), ['Claude Code'],
+    '只有带 agent 的未分类会话画行内徽标（agent 为空的会话不画）');
+  assert.deepEqual(badges[0].children, ['Claude Code'], '徽标文本就是投影里的 agent 名，不加修饰');
+  // 行内徽标不是第二个 agent 层：未分类行依旧没有 agents 键、会话列表也不多出节点。
+  assert.equal('agents' in tree.uncategorized, false);
+  assert.deepEqual(tree.uncategorized.sessions.map((node) => node.id), ['u1', 'u2']);
+});
+
 
 // ---------------------------------------------------------------------------
 // closed 不进树（§3.4 硬规则 ①；UI §1.3）。

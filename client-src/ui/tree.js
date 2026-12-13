@@ -4,8 +4,9 @@
 // 不新建状态层（U25 卡：状态层走 U23）。数据来源只有 §3.1 的会话投影：agent 不是实体
 // （§3.3），它的 `attachedAt` 由名下最早的 `openedAt` 聚合而来。
 //
-// 唯一写操作是选中会话：发动作表里的激活动作，`unread` 清零由主机事件 E12 回来
-// （§3.1：active/unread 由主机拥有）。壳里没有任何一处直接改这两个字段。
+// 唯一写操作是选中会话：发动作表里的激活动作（参数 `{sessionId}`，§4.4 B）。`active`/`unread`
+// 归主机（§3.1）：树里只有一处在改它们——`applyTreeFrame` 照抄主机事件 E12/E13 给的值，
+// 点击那一刻什么都不改。
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { ACTION_NAMES, EVENT_NAMES, RESET_EVENT_NAME } from '../../host/protocol.js';
 import { textValue } from '../lib/values.js';
@@ -16,9 +17,10 @@ import { textValue } from '../lib/values.js';
  */
 export const TREE_ACTIVATE_ACTION = Object.freeze(ACTION_NAMES.SESSIONS)
   .find((name) => name.endsWith('.activate'));
-/** 树要认的事件名同样只取常量表的那几个（§4.5 E7/E12/E14）。 */
+/** 树要认的事件名同样只取常量表的那几个（§4.5 E7/E12/E13/E14）。 */
 const EVENT_CLOSED = EVENT_NAMES.find((name) => name === 'session.closed');
 const EVENT_ACTIVE = EVENT_NAMES.find((name) => name === 'session.active');
+const EVENT_UNREAD = EVENT_NAMES.find((name) => name === 'session.unread');
 
 /** 未分类的固定文案（UI §1.6 / §6.6）与行内固定文案（UI §1.3 / §4.2）。 */
 const TREE_TEXT = Object.freeze({
@@ -370,8 +372,8 @@ export function nextTreeSelection(order, currentId, delta) {
 /**
  * 选中会话：唯一的写操作，且只写主机（§3.1）。
  *
- * 再抛给 `connection.rpc`。不经过接缝模块导出的动作名校验：那个名字与该模块的同名导出
- * 同名导出撞上生成区借用者守卫（它按裸词判），而动作名本来就只从 `host/protocol.js` 取。
+ * 参数名按冻结契约 §4.4 B 写死为 `{sessionId: string|null}`，与主机解参一字不差；
+ * 动作名仍从 `host/protocol.js` 的族表里取，不写字面量。
  *
  * 选中即已读：只发动作，`unread` 清零由主机的 E12/E13 回来（§3.1）。
  */
@@ -381,7 +383,7 @@ export async function activateTreeSession(connection, sessionId) {
   if (connection === null || typeof connection !== 'object' || typeof connection.rpc !== 'function') {
     throw new TypeError('activateTreeSession needs the renderer-to-host connection seam');
   }
-  return connection.rpc(TREE_ACTIVATE_ACTION, { id });
+  return connection.rpc(TREE_ACTIVATE_ACTION, { sessionId: id });
 }
 
 // ---------------------------------------------------------------------------
@@ -410,6 +412,53 @@ function sessionFromFrame(frame) {
 function sessionsFromReset(frame) {
   const data = frame !== null && typeof frame === 'object' ? frame.data : null;
   return data !== null && typeof data === 'object' && Array.isArray(data.sessions) ? data.sessions : [];
+}
+
+/** 按 id 改一条会话的个别字段；id 不在树里就原样返回（事件不许凭空造会话）。 */
+function patchSession(list, id, patch) {
+  if (typeof id !== 'string' || id === '') return list;
+  return list.map((entry) => (entry !== null && typeof entry === 'object' && entry.id === id
+    ? { ...entry, ...patch }
+    : entry));
+}
+
+/**
+ * 一帧事件 → 新会话列表（纯函数，不碰 React）。
+ *
+ * 帧的语义只按 §4.5 的 E12/E13/E14 与 E7/E9 来：与会话有关的帧都幂等 upsert 整条投影，
+ * 而 E7 `session.closed`、E12 `session.active`、E13 `session.unread` 允许只带 id。尤其 E13
+ * `{id, unread}` 只带 id——必须专门按 id 改 `unread`，否则它会被当成"无关帧"丢掉，
+ * 未读点就只能等下一次带整条投影的事件才亮（评审 N1）。
+ *
+ * 首帧必须先是 `sessions.reset`：不是它就不拿别的帧当基线（§4.5 规则 2）。
+ * 返回同一份列表表示这一帧不改树（调用方可以据此跳过重画）。
+ */
+export function applyTreeFrame(sessions, frame) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  if (frame === null || typeof frame !== 'object' || typeof frame.type !== 'string') return list;
+  const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+  if (frame.type === RESET_EVENT_NAME) return sessionsFromReset(frame);
+  if (frame.type === EVENT_CLOSED) {
+    return list.filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== data.id);
+  }
+  if (frame.type === EVENT_ACTIVE) {
+    // E12 `{activeSessionId, unreadCleared}`：选中指针与清零都由主机给（§4.0.1：active 归主机）。
+    const cleared = new Set(Array.isArray(data.unreadCleared) ? data.unreadCleared : []);
+    return list.map((entry) => {
+      if (entry === null || typeof entry !== 'object') return entry;
+      const next = { ...entry, active: entry.id === data.activeSessionId };
+      if (cleared.has(entry.id)) next.unread = false;
+      return next;
+    });
+  }
+  if (frame.type === EVENT_UNREAD) {
+    // E13 `{id, unread}`：只带 id 的一帧也要落到对应会话上；没有布尔值就不猜。
+    if (typeof data.unread !== 'boolean') return list;
+    return patchSession(list, data.id, { unread: data.unread });
+  }
+  const session = sessionFromFrame(frame);
+  if (session === null) return list;
+  return mergeSessionProjection(list, session);
 }
 
 function renderTreeSnapshot(h, sessions, memory, handlers) {
@@ -467,31 +516,13 @@ export function createSessionTreeView({ React, render }) {
         if (frame === null || typeof frame !== 'object' || typeof frame.type !== 'string') return;
         // 首帧必须是 reset（§4.5 规则 2）：不是它说明对面不是事件面，接缝已经关掉这条连接，
         // 这里不拿别的帧当基线。
-        if (frame.type === RESET_EVENT_NAME) {
-          if (first) first = false;
-          setSessions(sessionsFromReset(frame));
-          return;
-        }
-        if (first) {
+        if (first && frame.type !== RESET_EVENT_NAME) {
           first = false;
           return;
         }
-        if (frame.type === EVENT_CLOSED) {
-          const data = frame.data ?? {};
-          setSessions((list) => list.filter((entry) => entry !== null && entry.id !== data.id));
-          return;
-        }
-        if (frame.type === EVENT_ACTIVE) {
-          const data = frame.data ?? {};
-          // E12 `{activeSessionId, unreadCleared}`：选中指针与清零都由主机给。
-          setSessions((list) => list.map((entry) => (entry === null || typeof entry !== 'object'
-            ? entry
-            : { ...entry, active: entry.id === data.activeSessionId })));
-          return;
-        }
-        const session = sessionFromFrame(frame);
-        if (session === null) return;
-        setSessions((list) => mergeSessionProjection(list, session));
+        if (first) first = false;
+        // 帧语义全在 applyTreeFrame 里（E13 只带 id 也必须落点），这里只让 React 换一份状态。
+        setSessions((list) => applyTreeFrame(list, frame));
       };
       socket.addEventListener('message', onFrame);
       return () => {
@@ -531,6 +562,19 @@ const TREE_STYLE = Object.freeze({
   unreadDot: { width: '6px', height: '6px', borderRadius: '50%', background: 'var(--sh-accent)', flex: '0 0 auto' },
   selected: { background: 'var(--sh-bg-3)', boxShadow: 'inset 2px 0 0 var(--sh-accent)' },
   sessionDot: { width: '6px', height: '6px', borderRadius: '50%', flex: '0 0 auto' },
+  // agent 行内徽标（UI §1.3）：11px、圆角 pill、--sh-bg-3 底，与来源徽标同一档大小。
+  agentBadge: {
+    flex: '0 0 auto',
+    maxWidth: '96px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    padding: '0 6px',
+    borderRadius: '999px',
+    background: 'var(--sh-bg-3)',
+    color: 'var(--sh-text-2)',
+    font: 'var(--sh-font-11)',
+  },
 });
 
 /** 会话行的状态点颜色（§4.2 状态）：打开中黄、关闭中灰、错误红、其余绿。 */
@@ -583,6 +627,17 @@ function renderSessionRow(h, node, handlers) {
     children: [
       h('span', { key: 'dot', className: 'sh-tree-dot', style: { ...TREE_STYLE.sessionDot, background: sessionDotColor(node.state) } }),
       h('span', { key: 'label', className: 'sh-tree-label', title: node.label, style: TREE_STYLE.label }, node.label),
+      // 未分类分支没有 agent 层，agent 名只能落在行上（UI §1.3）；有 agent 层时行上的
+      // agent 已由上层写出来，不再重复一遍。agent 为空（投影里 agent 为 null）就不画徽标。
+      node.agent !== '' && handlers.showAgentBadge === true
+        ? h('span', {
+          key: 'agent',
+          className: 'sh-tree-agent-badge',
+          'data-sh-tree-agent': node.agent,
+          title: node.agent,
+          style: TREE_STYLE.agentBadge,
+        }, node.agent)
+        : null,
       h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy)),
       node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
     ],
@@ -641,17 +696,22 @@ export function renderSessionTree(h, tree, handlers = {}) {
     onMenu: typeof handlers.onMenu === 'function' ? handlers.onMenu : noop,
   };
   const rows = [];
+  // 共享行序里会话行不带"属于哪一层"的信息，所以按「当前是否在未分类行之下」推一次；
+  // 只有未分类之下的会话行才画 agent 行内徽标（§1.3）。
+  let underUncategorized = false;
   for (const node of tree.flat) {
     if (node.type === 'session') {
-      rows.push(renderSessionRow(h, node, bound));
+      rows.push(renderSessionRow(h, node, { ...bound, showAgentBadge: underUncategorized }));
       continue;
     }
     if (node.type === 'agent') {
+      underUncategorized = false;
       rows.push(renderAgentRow(h, node, bound));
       // agent 展开但无会话：一行「还没有会话 · [+ 在此新建]」（§1.3 / §4.2）。
       if (node.expanded && node.empty) rows.push(renderEmptyAgentRow(h, node, bound));
       continue;
     }
+    underUncategorized = node.type === 'uncategorized';
     const classes = ['sh-tree-row', node.type === 'uncategorized' ? 'sh-tree-uncategorized' : 'sh-tree-project'];
     if (node.active) classes.push('sh-tree-selected');
     rows.push(rowButton(h, {
