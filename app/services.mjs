@@ -14,6 +14,7 @@
 import { resolveLogArchiveDirectory, resolveLogArchiveSettings, SerialLogArchive } from '../host/log-archive.js';
 import { listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
+import { HostAuditLog } from '../host/host-audit.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -79,6 +80,7 @@ function createActiveSessionTable() {
  *   guard: object,
  *   catalog: object,
  *   flash: object,
+ *   audit: object,
  *   unavailable: string[],
  *   dispose: () => Promise<void>,
  * }}
@@ -129,6 +131,8 @@ export function createHostServices({
 
   // ③ SSH 五份档案与守卫：`createSshStorage` 是唯一把 dataDir 变成存储的地方（§8.1）。
   //    独立主机没有 DSH 的 `credentials` 服务，密钥走 0600 的文件存储（目录 0700）。
+  //    `host-audit.json` 由同一个根给出（`hostAudit` 槽位），但**不是** SSH 域那份：
+  //    两份审计不重叠（§6），所以各开各的文件。
   const storage = createSshStorage({ dataDir, fileSystem });
   const guard = new SshCommandGuard({ file: storage.guardFile });
   serial.setCommandGuard(guard);
@@ -168,6 +172,10 @@ export function createHostServices({
   // ④ 烧录：字段级契约是 `flash-tool` 的 `PARAMETERS`，动作面只转发。
   const flash = createSerialFlashTool({ service: serial, now });
 
+  // ⑤ 主机级审计（§6）：动作面每写一次烧录就落一行（`host-audit.json`，0600 + 环形 2000 条）。
+  //    `session/scope-required` 由动作层先拒，未接线/参数错都不写——审计只记"真发生过的动作"。
+  const hostAudit = new HostAuditLog({ documentStore: storage.hostAudit, now });
+
   return {
     sessions: serial,
     ssh,
@@ -176,6 +184,7 @@ export function createHostServices({
     guard,
     catalog: portCatalog,
     flash,
+    audit: hostAudit,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {

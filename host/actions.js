@@ -47,6 +47,8 @@ import {
   SSH_TERMINAL_CODE_FAMILIES,
 } from './operation-result.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
+// 字段级契约跟着 flash-tool 走（§4.4 C）：动作层读它的 PARAMETERS，不另写一张表。
+import { PARAMETERS as FLASH_PARAMETERS } from './flash-tool.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
 import { entryVisible, GLOBAL_SCOPE, resolveProjectKey } from './project-scope.js';
@@ -366,8 +368,34 @@ const P_SERIAL_SNAPSHOT = {
     ? null
     : 'maxLines 必须是正整数'),
 };
-// 字段级契约是 `host/flash-tool.js` 的 `PARAMETERS`，动作层不复制一份（§4.4 C）。
-const P_SERIAL_FLASH = {};
+/**
+ * 字段级契约是 `host/flash-tool.js` 的 `PARAMETERS`，动作层不复制一份、也不另解释（§4.4 C）。
+ *
+ * 每个键刻意写成一行（而不是 `Object.fromEntries` 循环）：C7 的表驱动守则按"源码里
+ * 每个参数一行"逐行核对 §4.4，循环生成的表它看不见，等于给动作面开了一条绕过守则的路。
+ * 值一律 `() => null`：校验由 flash-tool 自己做，动作面只登记"这些字段我收"。
+ */
+const P_SERIAL_FLASH = {
+  action: () => null,
+  portPath: () => null,
+  firmwarePath: () => null,
+  offset: () => null,
+  expectedChip: () => null,
+  baudRate: () => null,
+  verify: () => null,
+  timeoutMs: () => null,
+  waitForDeviceMs: () => null,
+};
+
+// 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
+if (Object.keys(P_SERIAL_FLASH).some((name) => !(name in FLASH_PARAMETERS.properties))) {
+  throw new TypeError('host/actions.js 的 serial.flash 参数表收了 PARAMETERS 之外的字');
+}
+for (const name of Object.keys(FLASH_PARAMETERS.properties)) {
+  if (!(name in P_SERIAL_FLASH)) {
+    throw new TypeError(`host/actions.js 的 serial.flash 参数表漏了 PARAMETERS 的字段 ${name}`);
+  }
+}
 
 /**
  * `ssh.open`：直连要 `host` + `user`；给了 `profileId` 时连接字段由档案补。
@@ -922,22 +950,80 @@ function runSerialSnapshot(ctx) {
 /**
  * `serial.flash`（§4.4 C）：字段级契约是 `host/flash-tool.js` 的 `PARAMETERS`，
  * 参数原样交给它的 `execute`，结果原样返回（不在这里重新拼一遍烧录语义）。
+ *
+ * §4.4 的"返回"列写的就是「现有 `flash-tool.execute` 结果原样」：成功与失败同形
+ * （`{ok, ...}` / `{ok:false,error}`），所以这里既不包 `{value}`、也不重造失败信封——
+ * 再包一层就是动作面自造的第二套烧录结果。只有"根本没接上烧录面"才补 `flash/unavailable`。
  */
 async function runSerialFlash(ctx) {
   const tool = ctx.services.flash;
   if (tool === null || typeof tool?.execute !== 'function') {
     return failure('flash/unavailable', '烧录面不可用');
   }
-  const result = await tool.execute(ctx.params, {
-    scope: ctx.scope,
-    signal: ctx.signal,
-  });
-  // 烧录工具有自己的信封（`failure(code, message, extra)`）；成功的形状原样透出。
-  if (result !== null && typeof result === 'object' && typeof result.ok === 'boolean') return result;
-  if (result !== null && typeof result === 'object' && typeof result.error?.code === 'string') {
-    return failure(result.error.code, operationErrorMessage(result.error));
+  let result;
+  try {
+    result = await tool.execute(ctx.params, {
+      scope: ctx.scope,
+      signal: ctx.signal,
+    });
+  } catch (error) {
+    // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
+    await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
+    throw error;
   }
-  return ok(result);
+  await recordFlashAudit(ctx, result);
+  return result;
+}
+
+/** 烧录失败的码取工具自己给的那一个；成功没有码（`null`）。 */
+function flashResultCode(result) {
+  const code = result?.ok === false ? result?.error?.code : null;
+  return typeof code === 'string' && code !== '' ? code : null;
+}
+
+/**
+ * 烧录那一行审计（§6：打开/关闭/改名/agent 写入/烧录/退出主机 + 守卫命中）。
+ *
+ * 只写"发生了什么"，不写"烧了什么"：固件路径、偏移、端口都不进文件（`details` 留空），
+ * 命中哪台设备的线索留给会话日志。审计失败**不改变返回**——动作已经发生，
+ * 写盘坏了也不能把它翻成失败（`recordBestEffort` 的约定），所以这里不 try/catch 抛错以外的分支。
+ *
+ * `sessionId` 取这次烧录挂载的那个会话（有就填），让"谁在哪个会话上烧的"可追。
+ */
+async function recordFlashAudit(ctx, result) {
+  const audit = ctx.services.audit;
+  if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
+  const code = flashResultCode(result);
+  const failed = result?.ok === false;
+  await audit.recordBestEffort({
+    client: {
+      kind: ctx.client.kind,
+      pid: Number.isInteger(ctx.client.pid) ? ctx.client.pid : process.pid,
+      ...typeof ctx.client.name === 'string' && ctx.client.name.trim() !== '' ? { name: ctx.client.name } : {},
+    },
+    // 烧录动作本身没有 sessionId 参数（它是 flash-tool 的字段级契约），只能记本项目的活动会话：
+    // 拿不到就记动作名，不编一个假 id。
+    sessionId: activeSerialSessionId(ctx) ?? ctx.action,
+    sessionType: 'serial',
+    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
+    action: ctx.action,
+    outcome: failed ? 'failed' : 'succeeded',
+    code,
+    details: {},
+  });
+}
+
+/** 本项目当前的活动串口会话 id（只读、只给审计用；没有就返回 `null`）。 */
+function activeSerialSessionId(ctx) {
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.findSerialSession !== 'function') return null;
+  try {
+    const session = service.findSerialSession({ scope: ctx.scope });
+    const id = session?.getInfo?.()?.id ?? session?.id;
+    return typeof id === 'string' && id.trim() !== '' ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 /** `ssh.open`（§4.4 D）：档案 / 托管密钥 / 直连四种请求走 `sshConnect.open` 这一条装配入口。 */

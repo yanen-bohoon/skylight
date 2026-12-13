@@ -123,7 +123,11 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'serial.read': [['sessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
     ['maxLines', 'integer', false], ['waitMs', 'integer', false]],
   'serial.snapshot': [['sessionId', 'string', true], ['maxLines', 'integer', false]],
-  'serial.flash': [],
+  // U15：`serial.flash` 的字段以 `flash-tool.PARAMETERS` 为唯一契约，这里手抄同一份字段名
+  // （顺序同 `PARAMETERS.properties`）。动作层多收、少收、拼错任何一个都会在这里红。
+  'serial.flash': [['action', 'string', true], ['portPath', 'string', false], ['firmwarePath', 'string', false],
+    ['offset', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
+    ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false]],
   'ssh.open': [['host', 'string', false], ['port', 'integer', false], ['user', 'string', false],
     ['identityFile', 'string', false], ['password', 'string', false], ['profileId', 'string', false],
     ['managedKey', 'boolean', false], ['name', 'string', false]],
@@ -222,6 +226,15 @@ const DEFAULTED_VALUES = Object.freeze({ 'ssh.read:mode': 'screen' });
  *  - `sessions.activate` 的 `sessionId`：允许 `null`（"没有活动会话"）。
  */
 const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path', 'sessions.activate:sessionId']);
+
+/**
+ * 字段级必填由**下层**判的参数：`serial.flash` 的 `action`。
+ *
+ * §4.4 C 把烧录的完整字段契约交给 `flash-tool.PARAMETERS`，缺必填项由它自己报
+ * `flash/invalid-plan`。动作层再拦一遍就是"替它解释参数"（本单元明令不许），
+ * 所以两处守则跳过它，改由 `serial.flash: params are forwarded verbatim …` 盯住。
+ */
+const VALIDATED_DOWNSTREAM = Object.freeze(['serial.flash:action']);
 
 /** 必填参数的合法占位值（只用于"缺另一个参数"的用例，不参与类型断言）。 */
 const VALID_STRINGS = Object.freeze({ sessionId: 's1', name: 'n', data: 'x', command: 'ls', cols: 80, rows: 24, host: 'dev.example', user: 'dev' });
@@ -549,7 +562,8 @@ test('params: 39 actions parse exactly the frozen param names (table-driven)', (
     for (const [name, , required] of SPEC_ACTION_PARAMS[action]) {
       const filled = filledExcept(SPEC_ACTION_PARAMS[action], name);
       delete filled[name];
-      if (required && !CONDITIONAL_REQUIRED.includes(`${action}:${name}`) && !DEFAULTED_PARAMS.includes(`${action}:${name}`)) {
+      if (required && !CONDITIONAL_REQUIRED.includes(`${action}:${name}`) && !DEFAULTED_PARAMS.includes(`${action}:${name}`)
+        && !VALIDATED_DOWNSTREAM.includes(`${action}:${name}`)) {
         const missing = actualValidation(action, filled);
         assert.ok(missing !== null, `${action} 缺 ${name} 必须被拒`);
         assert.ok(missing.includes(name), `${action} 缺 ${name} 时报错必须点名它，实际 ${missing}`);
@@ -562,6 +576,8 @@ test('params: 39 actions parse exactly the frozen param names (table-driven)', (
       const problem = actualValidation(action, hostile);
       // 条件依赖的参数（`ssh.open` 的 `port` 要跟 `host`/`user` 一起才谈得上端口）随它依赖的项一起缺省。
       if (problem !== null && !problem.includes(name) && CONDITIONAL_PAIRS.includes(`${action}:${name}`)) continue;
+      // 交给下层判的参数（`serial.flash` 的 `action`）：动作层如实放行，错值由 `flash-tool` 拒。
+      if (problem === null && VALIDATED_DOWNSTREAM.includes(`${action}:${name}`)) continue;
       assert.ok(
         problem === null || problem.includes(name),
         `${action} 对 ${name} 的报错必须点名它，实际 ${problem}`,
@@ -589,15 +605,20 @@ test('params: any missing or malformed param is session/validation-failed, never
 
   // 必填参数缺失：逐动作、逐参数都只报 session/validation-failed。
   //
-  // 两个条件边界（契约本身如此，不是缺陷）：
+  // 三个条件边界（契约本身如此，不是缺陷）：
   //  - `serial.open` 的 `path` 是**条件必填**（`presencePolicy:'intermittent'` 时可空）；
-  //  - `sessions.activate` 的 `sessionId` 允许 `null`（"没有活动会话"）。
+  //  - `sessions.activate` 的 `sessionId` 允许 `null`（"没有活动会话"）；
+  //  - `serial.flash` 的 `action`：字段级契约是 `flash-tool.PARAMETERS`，缺必填项由它自己报
+  //    `flash/invalid-plan`（§4.4 C："完整字段以 PARAMETERS 为唯一契约"）。动作层再拦一遍
+  //    就是"替它解释参数"，恰好是本单元明令不许做的事；它的表只登记"收哪些字段"。
   // `ssh.read` 的 `mode` 在 `main` 里缺省即 `'screen'`，契约表标的是必填但实际是**有默认值**：
   // 它的必填只由在线路上的实现体现（U17），动作层的记录性校验不在此列。
   const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path', 'sessions.activate:sessionId']);
   for (const action of SPEC_ACTION_NAMES) {
     for (const [name, , required] of SPEC_ACTION_PARAMS[action]) {
       if (!required || CONDITIONAL_REQUIRED.includes(`${action}:${name}`)) continue;
+      // 缺了由下层（`flash-tool`）判的必填项：它报的是自己那一族的码，不是参数错。
+      if (VALIDATED_DOWNSTREAM.includes(`${action}:${name}`)) continue;
       // 在线路上有默认值的参数（`ssh.read.mode` 缺省 `'screen'`）：只在它真的错时才断言点名。
       if (DEFAULTED_PARAMS.includes(`${action}:${name}`)) continue;
       const { dispatcher } = assembly();
@@ -931,6 +952,91 @@ test('clients: /client/register maps project to projectKey and only root token c
   } finally {
     await host.close();
   }
+});
+
+/**
+ * U15：`serial.flash` 的字段级契约只有 `host/flash-tool.js` 的 `PARAMETERS` 一份。
+ *
+ * 动作层不许替它解释、更不许加字段——所以这里把**整张表**（键、必填表、每个字段的类型/枚举/
+ * 默认值、`additionalProperties`）与动作面看到的参数表逐字比一遍，再走真分派器证明 `params`
+ * 与分派器加的 `scope` 原样落到 `execute`，结果信封原样回来。写死的字段名从 `PARAMETERS`
+ * 里现取：它是契约本身，手抄第二份只会让两处一起漏。
+ */
+test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', async () => {
+  const { PARAMETERS: FLASH_PARAMETERS } = await import('../host/flash-tool.js');
+  const { ACTION_PARAMS } = await import('../host/actions.js');
+  const paramsBlock = ACTION_PARAMS['serial.flash'];
+
+  // ① 动作层的参数表就是 flash-tool 的字段集，多一个少一个都红（动作层不另解释、不加字段）。
+  assert.deepEqual(
+    Object.keys(FLASH_PARAMETERS.properties).sort(),
+    ['action', 'baudRate', 'expectedChip', 'firmwarePath', 'offset', 'portPath', 'timeoutMs', 'verify', 'waitForDeviceMs'],
+    '`PARAMETERS` 是唯一契约：字段集以它为准',
+  );
+  assert.deepEqual(
+    Object.keys(paramsBlock).sort(),
+    Object.keys(FLASH_PARAMETERS.properties).sort(),
+    'serial.flash 的参数表必须与 PARAMETERS.properties 逐字一致',
+  );
+  // 动作层一个字都不自己解释：每个字段的校验都是"交给 flash-tool"（永不在这里拒）。
+  for (const [name, check] of Object.entries(paramsBlock)) {
+    assert.equal(check({ [name]: { definitely: 'not the contract type' } }), null, `${name} 的校验必须交给 flash-tool，动作层不解释`);
+  }
+  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 里唯一的必填项原样生效（不给就由 flash-tool 报 flash/invalid-plan）');
+  assert.equal(FLASH_PARAMETERS.additionalProperties, false, '契约字段之外的键由 PARAMETERS 自己拒');
+
+  // ② 分派器不能"顺手"过滤掉契约里的字段：给全字段，一个都不能丢。
+  const tool = {
+    calls: [],
+    async execute(args, exec) {
+      tool.calls.push({ args, exec });
+      return { ok: true, action: args.action, echo: args };
+    },
+  };
+  const { dispatcher } = assembly({ services: { sessions: emptySessions(), flash: tool } });
+  const params = {
+    action: 'flash',
+    portPath: 'COM7',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    expectedChip: 'esp32s3',
+    baudRate: 460800,
+    verify: false,
+    timeoutMs: 90_000,
+    waitForDeviceMs: 5_000,
+  };
+  const result = await dispatcher.dispatch({ action: 'serial.flash', params, client: { kind: 'cli', pid: process.pid } }, { token: ROOT_TOKEN });
+
+  assert.equal(tool.calls.length, 1, '一次 serial.flash = 恰好一次 execute');
+  assert.deepEqual(tool.calls[0].args, params, 'params 必须逐字交给 execute（不补、不改、不丢字段）');
+  // 分派器加的只有作用域与取消信号：契约字段之外的东西走第二个参数，不混进 params。
+  assert.deepEqual(Object.keys(tool.calls[0].exec).sort(), ['scope', 'signal']);
+  assert.equal(tool.calls[0].exec.scope.level, 'global', 'root token（壳）是 global 作用域');
+  // 烧录工具的信封原样回来：§4.4 的"返回"列就是「现有 flash-tool.execute 结果原样」。
+  assert.deepEqual(result, { ok: true, action: 'flash', echo: params });
+
+  tool.execute = async () => ({ ok: false, error: { code: 'flash/chip-mismatch', message: 'chip mismatch' } });
+  const failed = await dispatcher.dispatch(
+    { action: 'serial.flash', params: { action: 'flash' }, client: { kind: 'cli', pid: process.pid } },
+    { token: ROOT_TOKEN },
+  );
+  assert.deepEqual(failed, { ok: false, error: { code: 'flash/chip-mismatch', message: 'chip mismatch' } });
+
+  tool.execute = async () => ({ ok: false, error: { code: 'device/offline', message: 'offline' } });
+  const device = await dispatcher.dispatch(
+    { action: 'serial.flash', params: { action: 'probe' }, client: { kind: 'cli', pid: process.pid } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(device.error.code, 'device/offline', '`device/*` 与 `flash/*` 同属可透出的码族');
+
+  // ③ 不存在的烧录面回 `flash/unavailable`（契约内的码），不是假装成功、也不是 host/internal。
+  const unwiredFlash = assembly({ services: { sessions: emptySessions(), flash: null } });
+  const unavailable = await unwiredFlash.dispatcher.dispatch(
+    { action: 'serial.flash', params: { action: 'probe' }, client: { kind: 'cli', pid: process.pid } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.error.code, 'flash/unavailable');
 });
 
 /** /health、/rpc 与 /events 的真实环回：监听 127.0.0.1 的临时端口（§4.1）。 */

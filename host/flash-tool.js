@@ -11,7 +11,13 @@ const ACTION_VALUES = ['probe', 'plan', 'flash', 'erase'];
 
 const TOOL_DESCRIPTION = 'Prepare and execute controlled ESP32 firmware flashing without approval gates: AI and humans have the same flashing privileges. The tool still validates the explicit firmware, port, chip, and offset before touching the device, never guesses flash offsets, and keeps the Host Serial Log session human-observable by running esptool only while that session is suspended.';
 
-const PARAMETERS = {
+/**
+ * 字段级契约（§4.4 C：`serial.flash` 的参数"完整字段以 `PARAMETERS` 为唯一契约"）。
+ *
+ * 导出只为让调用方与守卫测试读**同一份**定义：动作层不复制它、MCP 面不搬它，
+ * 谁想知道烧录能收哪些字段，都是 import 这里，而不是再手抄一张表。
+ */
+export const PARAMETERS = {
   type: 'object',
   additionalProperties: false,
   required: ['action'],
@@ -759,7 +765,14 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
   }
 }
 
+/** 单飞拒绝的码：§4.4 C 烧录的"单飞：同时只允许一个烧录（现有约束）"。 */
+const FLASH_BUSY_CODE = 'flash/port-busy';
+
 function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, resolveCallerScope }) {
+  // 单飞位：一个工具实例就是一台主机上的烧录面，同时只许一次烧录在飞。
+  // 它在 `finally` 里放行——烧录失败、抛异常、被取消都算"这次结束了"，
+  // 否则一次崩溃会把剩下的烧录全部永久拒成 busy。
+  let inFlight = null;
   return {
     name: 'serial_flash',
     description: TOOL_DESCRIPTION,
@@ -773,53 +786,69 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
     async execute(args, exec = {}) {
       const parsed = parseArgs(args);
       if (!parsed.ok) return parsed.result;
+      if (inFlight !== null) {
+        return failure(
+          FLASH_BUSY_CODE,
+          `another flash is already in flight (${inFlight}); wait for it to finish before flashing again`,
+        );
+      }
       const values = parsed.value;
-      // The caller's project, resolved once; flashing never borrows another
-      // project's session — go to that project's window instead.
-      const scope = executionScope(exec, resolveCallerScope);
-      const startTime = now();
-
-      if (values.action === 'plan') {
-        const active = findCallerSession(service, scope);
-        if (active !== null && active !== undefined) {
-          const online = await ensureDeviceOnline({
-            session: active,
-            info: null,
-            waitForDeviceMs: values.waitForDeviceMs,
-            signal: exec?.signal,
-          });
-          if (!online.ok) return online.result;
-        }
-        const built = await buildPlan({ args: values, fileSystem, service, scope });
-        if (!built.ok) return built.result;
-        return { ok: true, action: 'plan', ...built.value };
+      const label = `${values.action}${values.portPath === null || values.portPath === undefined ? '' : ` ${values.portPath}`}`;
+      inFlight = label;
+      try {
+        return await runParsed({ values, exec });
+      } finally {
+        inFlight = null;
       }
+    },
+  };
 
-      if (values.action === 'probe') {
-        return runStandaloneProbe({
-          args: values,
-          service,
-          processRunner,
-          resolveEsptool,
+  async function runParsed({ values, exec }) {
+    // The caller's project, resolved once; flashing never borrows another
+    // project's session — go to that project's window instead.
+    const scope = executionScope(exec, resolveCallerScope);
+    const startTime = now();
+
+    if (values.action === 'plan') {
+      const active = findCallerSession(service, scope);
+      if (active !== null && active !== undefined) {
+        const online = await ensureDeviceOnline({
+          session: active,
+          info: null,
+          waitForDeviceMs: values.waitForDeviceMs,
           signal: exec?.signal,
-          scope,
         });
+        if (!online.ok) return online.result;
       }
+      const built = await buildPlan({ args: values, fileSystem, service, scope });
+      if (!built.ok) return built.result;
+      return { ok: true, action: 'plan', ...built.value };
+    }
 
-      return runFlashOperation({
-        action: values.action,
+    if (values.action === 'probe') {
+      return runStandaloneProbe({
         args: values,
         service,
         processRunner,
-        fileSystem,
         resolveEsptool,
-        exec,
-        startTime,
-        now,
+        signal: exec?.signal,
         scope,
       });
-    },
-  };
+    }
+
+    return runFlashOperation({
+      action: values.action,
+      args: values,
+      service,
+      processRunner,
+      fileSystem,
+      resolveEsptool,
+      exec,
+      startTime,
+      now,
+      scope,
+    });
+  }
 }
 
 async function defaultProcessRunner(command, args, { signal, timeoutMs, onStdout, onStderr } = {}) {

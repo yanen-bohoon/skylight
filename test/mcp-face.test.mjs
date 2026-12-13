@@ -196,6 +196,36 @@ test('errors: host/start-failed never appears in an MCP result and host-launch-f
   assert.doesNotMatch(JSON.stringify(rpcError), /host-launch-failed/);
 });
 
+test('tools: exactly 9, serial.flash is not among them', () => {
+  // U7 不批 + R8 + §5 不做清单：MCP 面**永不开第 10 个工具**。烧录的消费方是 CLI
+  // （`serial-cli flash` → `serial.flash`）与壳（只读状态），不是任何 agent。
+  assert.equal(face.TOOLS.length, 9, 'MCP 面冻结在 9 个工具，第 10 个就是违约');
+  assert.equal(face.TOOL_NAMES.length, 9);
+  assert.deepEqual([...face.TOOL_NAMES], TOOL_NAMES, '9 个名字仍是 v0 那一份，顺序不变');
+
+  // ① 名字层面：没有任何烧录/刷写形态的工具名。
+  const flashing = /flash|firmware|esptool|burn/i;
+  assert.deepEqual(face.TOOL_NAMES.filter((name) => flashing.test(name)), [], 'MCP 面不许出现烧录工具名');
+  assert.deepEqual(face.TOOLS.map((tool) => tool.name).filter((name) => flashing.test(name)), []);
+
+  // ② 动作层面：9 个工具映射到的动作里没有 `serial.flash`（拿冻结表的真名字比，不写字面量）。
+  const flashAction = protocol.ACTION_NAMES.SERIAL[4];
+  assert.deepEqual(
+    Object.values(face.TOOL_ACTIONS).filter((action) => action === flashAction),
+    [],
+    'serial.flash 只能由动作面/CLI 消费，MCP 面永远映射不到它',
+  );
+  assert.deepEqual({ ...face.TOOL_ACTIONS }, TOOL_ACTIONS);
+
+  // ③ 参数层面：没有任何工具把烧录字段搬进自己的 inputSchema。
+  const flashFieldNames = ['action', 'portPath', 'firmwarePath', 'offset', 'expectedChip'];
+  for (const tool of face.TOOLS) {
+    for (const field of flashFieldNames) {
+      assert.ok(!Object.hasOwn(tool.inputSchema.properties, field), `${tool.name} 不许带烧录字段 ${field}`);
+    }
+  }
+});
+
 test('serial_open: warnings is present and always empty', () => {
   const opened = face.mcpResult({ ok: true, value: { sessionId: 'serial-1', sessionType: 'serial', path: 'COM7', warnings: ['x'] } });
   const payload = JSON.parse(opened.content[0].text);
