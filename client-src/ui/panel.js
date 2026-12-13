@@ -418,6 +418,9 @@ function handlePanelKeyDown(event, t, logModel, snapshot) {
  * U25：P1 会话树组件。钩子从面板注入（面板已在生成区里，`h`/`React` 直接可用），
  * `ui/tree` 因此不 import 加载器边界，能单独 import（client-src 隔离守卫）。
  * 延迟到第一次渲染才建：模块求值时的 import 会被构建剥掉，在 bundle 外调用会读到未定义的名字。
+ *
+ * U27：行内改名（P4）由树自己按接缝建编辑器并挂到行上，面板只把接缝递给树——
+ * 不再是 `ui/tree` 的第二条写入路径（改名也只经 `connectionSeam.rpc`）。
  */
 let shellTreeView = null;
 
