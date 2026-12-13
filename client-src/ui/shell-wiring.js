@@ -6,8 +6,9 @@
 //   经 `applyTreeFrame` 落到会话投影上——树只挂监听，不再自己开连接；
 // - 断线自动重连（`since` 由接缝的游标续接，§4.5 规则 3），超过上限进崩溃态：
 //   横幅点名被断开的会话 + [重试]（UI §11.8）；§4.3 硬规则——崩溃后**不**自动恢复会话，
-//   流全部关闭，重试只重连事件面；
-// - `openStream(sessionId)` 按需开每会话流，行没了（E7 / reset 不含）就跟着关。
+//   重试只重连事件面；
+// - 每会话流的唯一所有者是 `model/serial-log-model`（记录被采用时开、移除/dispose 时关，
+//   既有背压路径）。总装**不**再维护第二份流账本（B4 单一所有者）。
 //
 // 事件名与首帧规则只从 `host/protocol.js` 取（G4）；这里不新增任何动作、事件或错误码。
 import { EVENT_NAMES, RESET_EVENT_NAME } from '../../host/protocol.js';
@@ -33,9 +34,82 @@ export const SHELL_WIRING_PHASE = Object.freeze({
   open: 'open',
   empty: 'empty',
   reconnecting: 'reconnecting',
+  // 断线与重连的渲染相同（顶栏/横幅「正在重连（N/3）」）；保留这个名字给状态表用。
+  disconnected: 'disconnected',
   crashed: 'crashed',
   hostStopped: 'host-stopped',
 });
+
+/** UI §8 顶栏 chip 的四种点色（data-host-state）。 */
+export const SHELL_CHIP = Object.freeze({
+  starting: 'starting',
+  running: 'running',
+  reconnecting: 'reconnecting',
+  error: 'error',
+  stopped: 'stopped',
+});
+
+/** §8 / §11.8 的固定文案：chip、重连进度、崩溃横幅。 */
+export const SHELL_STATUS_TEXT = Object.freeze({
+  starting: '正在启动主机…',
+  running: '运行中',
+  reconnecting: (attempt, max) => `正在重连（${attempt}/${max}）`,
+  error: '主机异常',
+  stopped: '已停止',
+});
+
+/**
+ * 一份总装快照 → 一副画面（UI §8 状态矩阵的唯一映射）。
+ *
+ * 消费方（树/面板/顶栏 chip）都只读这份结果，不各自判 `status` 组合：
+ * - `loading` → 树 6 行骨架、chip「正在启动主机…」、`hostRunning:false`；
+ * - `reconnecting` / `disconnected` → chip 与横幅「正在重连（N/3）」；
+ * - `crashed` → chip「主机异常」、横幅 + [重试]、整树只读、全部写操作禁用；
+ * - `host-stopped` → chip「已停止」、P0 只读（P12 由 U29 弹层画）。
+ */
+export function shellViewOf(snapshot) {
+  const snap = snapshot !== null && typeof snapshot === 'object' ? snapshot : {};
+  const phase = textValue(snap.phase) || SHELL_WIRING_PHASE.loading;
+  const attempt = Number.isInteger(snap.reconnectAttempt) ? snap.reconnectAttempt : 0;
+  const max = Number.isInteger(snap.maxReconnectAttempts) ? snap.maxReconnectAttempts : SHELL_WIRING_DEFAULTS.maxReconnectAttempts;
+  const reconnecting = phase === SHELL_WIRING_PHASE.reconnecting || phase === SHELL_WIRING_PHASE.disconnected;
+  const crashed = phase === SHELL_WIRING_PHASE.crashed;
+  const stopped = phase === SHELL_WIRING_PHASE.hostStopped;
+  let chipState = SHELL_CHIP.running;
+  let chipLabel = SHELL_STATUS_TEXT.running;
+  if (phase === SHELL_WIRING_PHASE.loading) {
+    chipState = SHELL_CHIP.starting;
+    chipLabel = SHELL_STATUS_TEXT.starting;
+  } else if (reconnecting) {
+    chipState = SHELL_CHIP.reconnecting;
+    chipLabel = SHELL_STATUS_TEXT.reconnecting(attempt, max);
+  } else if (crashed) {
+    chipState = SHELL_CHIP.error;
+    chipLabel = SHELL_STATUS_TEXT.error;
+  } else if (stopped) {
+    chipState = SHELL_CHIP.stopped;
+    chipLabel = SHELL_STATUS_TEXT.stopped;
+  }
+  const banner = reconnecting
+    ? SHELL_STATUS_TEXT.reconnecting(attempt, max)
+    : (crashed ? (textValue(snap.banner) || SHELL_WIRING_TEXT.banner(0)) : null);
+  return Object.freeze({
+    phase,
+    attempt,
+    max,
+    chipState,
+    chipLabel,
+    banner,
+    // 崩溃横幅带 [重试]；重连横幅只是进度，不提供第二个出口。
+    showRetry: crashed,
+    bannerKind: reconnecting ? 'reconnect' : (crashed ? 'crash' : null),
+    droppedSessions: Array.isArray(snap.droppedSessions) ? snap.droppedSessions : Object.freeze([]),
+    // UI §11.8：崩溃与主机停止都让 P0 只读（树灰点、全部写操作禁用）。
+    readOnly: crashed || stopped,
+    skeleton: phase === SHELL_WIRING_PHASE.loading,
+    hostRunning: !crashed && !stopped && phase !== SHELL_WIRING_PHASE.loading,
+  });
+}
 
 /** 重连节奏（§4.3 连接策略）：线性退避 `delay × 第几次`，默认三次后停机报崩溃。 */
 export const SHELL_WIRING_DEFAULTS = Object.freeze({
@@ -54,7 +128,7 @@ export const SHELL_WIRING_TEXT = Object.freeze({
  *
  * `connectionSeam` 是 `lib/transport.js` 的接缝；`timers` 是 `{set, clear}`（测试注入
  * 假时钟）。快照经 `subscribe`/`getSnapshot` 暴露（useSyncExternalStore 直接可用）：
- * `{ status, phase, reconnectAttempt, hostStopped, banner, sessions, droppedSessions, streamIds }`。
+ * `{ status, phase, reconnectAttempt, maxReconnectAttempts, hostStopped, banner, sessions, droppedSessions }`。
  *
  * 树经 `onConnection((connection, baseline) => …)` 挂上同一条连接：打开时 `baseline`
  * 为 null（reset 还没到），reset 已过时是那一帧——晚订阅者也能拿到基线，不依赖
@@ -89,7 +163,6 @@ export function createShellWiring({
   const wiringListeners = new Set();
   const wiringConnectionSubscribers = new Set();
   const wiringFrameHooks = new Set();
-  const wiringStreams = new Map();
   let wiringSnapshot = null;
 
   const wiringPhase = () => {
@@ -105,11 +178,11 @@ export function createShellWiring({
       status: wiringStatus,
       phase: wiringPhase(),
       reconnectAttempt: wiringReconnectAttempt,
+      maxReconnectAttempts,
       hostStopped: wiringHostStopped,
       banner: wiringBanner,
       sessions: wiringSessions,
       droppedSessions: Object.freeze([...wiringDropped]),
-      streamIds: Object.freeze([...wiringStreams.keys()]),
     });
     for (const listener of [...wiringListeners]) {
       try {
@@ -138,37 +211,7 @@ export function createShellWiring({
     }
   };
 
-  const wiringCloseStreamEntry = (sessionId, entry) => {
-    wiringStreams.delete(sessionId);
-    if (entry !== null && typeof entry === 'object') {
-      if (entry.connection !== null && typeof entry.connection === 'object' && typeof entry.connection.close === 'function') {
-        try { entry.connection.close(); } catch { /* already gone */ }
-      }
-      if (entry.socket !== null && typeof entry.socket === 'object' && typeof entry.socket.close === 'function') {
-        try { entry.socket.close(); } catch { /* already gone */ }
-      }
-    }
-  };
-
-  const wiringCloseAllStreams = () => {
-    for (const [id, entry] of [...wiringStreams]) wiringCloseStreamEntry(id, entry);
-  };
-
-  /** 行没了（E7 / reset 不含它）→ 它的流跟着关；别的会话的流不动。 */
-  const wiringReconcileStreams = () => {
-    const live = new Set(wiringSessions
-      .filter((entry) => entry !== null && typeof entry === 'object' && typeof entry.id === 'string')
-      .map((entry) => entry.id));
-    let changed = false;
-    for (const [id, entry] of [...wiringStreams]) {
-      if (live.has(id)) continue;
-      wiringCloseStreamEntry(id, entry);
-      changed = true;
-    }
-    return changed;
-  };
-
-  /** 崩溃态（UI §11.8）：横幅点名、流全关、停在 crashed 等 [重试]。 */
+  /** 崩溃态（UI §11.8）：横幅点名、停在 crashed 等 [重试]。 */
   const wiringCrash = () => {
     wiringClearTimer();
     wiringDropped = wiringSessions
@@ -178,7 +221,6 @@ export function createShellWiring({
         return Object.freeze({ id: textValue(entry.id), name: name === '' ? textValue(entry.id) : name });
       });
     wiringBanner = SHELL_WIRING_TEXT.banner(wiringDropped.length);
-    wiringCloseAllStreams();
     wiringConnectionAlive = false;
     wiringStatus = SHELL_WIRING_STATUS.crashed;
     wiringPublish();
@@ -232,7 +274,6 @@ export function createShellWiring({
       }
     }
     wiringSessions = Object.freeze(applyTreeFrame(wiringSessions, frame));
-    wiringReconcileStreams();
     wiringPublish();
   };
 
@@ -301,9 +342,11 @@ export function createShellWiring({
     onConnection(subscriber) {
       if (typeof subscriber !== 'function') return () => {};
       wiringConnectionSubscribers.add(subscriber);
-      if (wiringConnectionAlive && wiringConnection !== null) {
+      // B1：连接已经打开（哪怕 reset 还没到）也要立刻把 socket 交出去——壳里树槽可能比
+      // 面板的 effect 晚一步挂载，只等「下一次 open」会让它永远收不到首帧 reset。
+      if (wiringConnection !== null && wiringStatus !== SHELL_WIRING_STATUS.crashed && !wiringHostStopped) {
         try {
-          subscriber(wiringConnection, wiringResetFrame);
+          subscriber(wiringConnection, wiringConnectionAlive ? wiringResetFrame : null);
         } catch {
           // 晚订阅者炸了不影响别的订阅者。
         }
@@ -316,45 +359,6 @@ export function createShellWiring({
       if (typeof hook !== 'function') return () => {};
       wiringFrameHooks.add(hook);
       return () => wiringFrameHooks.delete(hook);
-    },
-
-    /** 按需开每会话流（§4.8 一会话一条）：接缝按 id 去重，这里再记一份以便行没了跟着关。 */
-    openStream(sessionId, options = {}) {
-      const wiringId = textValue(sessionId);
-      if (wiringId === '') return null;
-      const held = wiringStreams.get(wiringId);
-      if (held !== undefined) return held.connection;
-      let wiringStreamConnection = null;
-      try {
-        wiringStreamConnection = connectionSeam.stream(wiringId, options);
-      } catch {
-        return null;
-      }
-      const wiringStreamSocket = wiringStreamConnection !== null && typeof wiringStreamConnection === 'object'
-        ? wiringStreamConnection.socket
-        : null;
-      wiringStreams.set(wiringId, { connection: wiringStreamConnection, socket: wiringStreamSocket });
-      if (wiringStreamSocket !== null && typeof wiringStreamSocket.addEventListener === 'function') {
-        const wiringDrop = () => {
-          const entry = wiringStreams.get(wiringId);
-          if (entry !== undefined && entry.connection === wiringStreamConnection) {
-            wiringStreams.delete(wiringId);
-            wiringPublish();
-          }
-        };
-        wiringStreamSocket.addEventListener('close', wiringDrop);
-        wiringStreamSocket.addEventListener('error', wiringDrop);
-      }
-      wiringPublish();
-      return wiringStreamConnection;
-    },
-
-    closeStream(sessionId) {
-      const wiringId = textValue(sessionId);
-      const entry = wiringStreams.get(wiringId);
-      if (entry === undefined) return;
-      wiringCloseStreamEntry(wiringId, entry);
-      wiringPublish();
     },
 
     subscribe(listener) {
@@ -379,7 +383,6 @@ export function createShellWiring({
       if (wiringSocket !== null && typeof wiringSocket.close === 'function') {
         try { wiringSocket.close(); } catch { /* already gone */ }
       }
-      wiringCloseAllStreams();
       wiringConnectionAlive = false;
       wiringListeners.clear();
       wiringConnectionSubscribers.clear();

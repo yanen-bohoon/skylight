@@ -322,24 +322,28 @@ test('prune: failure keeps the sheet retryable, toasts 清空失败, and does no
   const badgeBefore = uncatBadgeOf(tree.container.refresh());
   assert.equal(badgeBefore, '1', '未分类徽标 = 会话数（1 个会话）');
 
-  // 点 [清空]：弹层进「正在清空…」，正文不改口（统计仍来自 dryRun）。
+  // 点 [清空]：弹层进「正在清空…」；owner 裁定（U30 N1）：统计先归零（乐观）。
   clickConfirm(tree.container.refresh());
   let snapshot = tree.controller.getSnapshot();
   assert.equal(snapshot.status, 'pruning');
+  assert.deepEqual(snapshot.stats, { sessions: 0, bytes: 0 }, '清理中弹层统计乐观归零');
   const pruningSheet = sheetOf(tree.container.refresh());
   assert.equal(pruningSheet.props['data-sh-uncat-prune'], 'pruning');
-  assert.match(textOf(pruningSheet), /将删除 3 个会话的日志与会话归档/, '正文不改口');
+  assert.match(textOf(pruningSheet), /将删除 0 个会话的日志与会话归档（共 0 B）/, '清理中正文归零');
 
-  // 失败回执：danger 错误条 + toast「清空失败」；成功通知（onPruned）不许发。
+  // 失败回执：danger 错误条 + toast「清空失败」；成功通知（onPruned）不许发；
+  // owner 裁定（U30 N1）：统计恢复成 dryRun 的值。
   connection.resolve(1, { ok: false, error: { code: 'logs/prune-failed', message: '磁盘只读' } });
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
   snapshot = tree.controller.getSnapshot();
   assert.equal(snapshot.status, 'failed');
+  assert.deepEqual(snapshot.stats, { sessions: 3, bytes: 4096 }, '失败恢复统计');
   assert.equal(prunedCalls, 0, '失败不通知刷新归档索引');
 
   let component = tree.container.refresh();
+  assert.match(textOf(sheetOf(component)), /将删除 3 个会话的日志与会话归档/, '失败后正文恢复');
   const errorBar = errorBarOf(component);
   assert.ok(errorBar, '必须有 danger 错误条');
   assert.equal(errorBar.props['data-sh-uncat-error'], 'failed');
@@ -717,4 +721,49 @@ test('prune: after 10s without an ack the sheet turns retryable and a late ack i
   assert.equal(after.includes(UNCAT_PRUNE_TEXT.successToast), false, '迟到成功不再弹「已清空未分类」');
   // owner 裁定 U30 N1：徽标从头到尾都是会话数。
   assert.equal(uncatBadgeOf(tree.container.refresh()), '1', '超时路徽标仍是会话数 1');
+});
+
+// ---------------------------------------------------------------------------
+// 13. owner 裁定（U30 N1）：清理开始/失败恢复通知装配处；树徽标始终是会话数
+// ---------------------------------------------------------------------------
+
+test('prune: the tree notifies optimistic start/restore while the session-count badge stays put', async () => {
+  const connection = deferredConnection();
+  let starts = 0;
+  let restores = 0;
+  const tree = mountUncatTree({
+    rpc: connection.rpc,
+    sessions: [projection()],
+    // 生产路径：控制器由树自己创建，`onPruneStart/Restore` 从 props 读最新一份。
+    injectController: false,
+    viewProps: {
+      onUncatPruneStart: () => { starts += 1; },
+      onUncatPruneRestore: () => { restores += 1; },
+    },
+  });
+
+  await openReadySheet(tree, connection, { deleted: 3, freedBytes: 4096 });
+  assert.equal(uncatBadgeOf(tree.container.refresh()), '1');
+
+  clickConfirm(tree.container.refresh());
+  assert.equal(starts, 1, '清理开始通知一次（归档列表本地清空）');
+  assert.equal(uncatBadgeOf(tree.container.refresh()), '1', '清理中树徽标仍是会话数');
+
+  connection.resolve(1, { ok: false, error: { code: 'logs/prune-failed', message: '磁盘只读' } });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(restores, 1, '失败恢复通知一次（归档列表恢复）');
+  assert.equal(uncatBadgeOf(tree.container.refresh()), '1', '失败后树徽标仍是会话数');
+
+  // 成功一轮（重试）：只走 onPruned（刷新归档索引），不再走 restore。
+  const errorBar = errorBarOf(tree.container.refresh());
+  walk(errorBar).find((item) => item.props?.['data-sh-uncat-retry'] === 'prune').props.onClick();
+  await Promise.resolve();
+  connection.resolve(2, { ok: true, value: { deleted: 3, errors: [] } });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(restores, 1, '成功不再调用 restore');
+  assert.equal(uncatBadgeOf(tree.container.refresh()), '1');
 });

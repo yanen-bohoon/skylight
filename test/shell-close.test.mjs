@@ -608,3 +608,89 @@ test('close: closing sessions cannot be closed again and the reason is code · m
   assert.equal(closeButtonOf(component, 'closing1').props.disabled, true, 'closing 行 × 禁用');
   assert.equal(closeButtonOf(component, 'open1').props.disabled, false, 'open 行 × 可点');
 });
+
+// ---------------------------------------------------------------------------
+// 8. N2（U28 N3）：pending 按 opId 收敛，上一轮的迟到回执不许清这一轮
+// ---------------------------------------------------------------------------
+
+test('close: an old round ack does not clear the new round pending (opId, N2)', async () => {
+  const connection = deferredConnection();
+  const clock = fakeClock();
+  const controller = createCloseController(connection, { now: clock.now, timers: clock.timers });
+  const entry = projection();
+
+  const first = controller.close(entry);
+  assert.equal(connection.calls.length, 1);
+  const firstOpId = controller.getSnapshot().pending.s1?.opId;
+  assert.ok(firstOpId, '第一轮有 pending opId');
+
+  // 30s：第一轮「关闭未确认」，pending 被摘掉、行恢复可点。
+  clock.advance(CLOSE_TIMEOUT_MS);
+  assert.equal(controller.getSnapshot().pending.s1, undefined);
+  assert.ok(controller.getSnapshot().unconfirmed.s1);
+
+  // 第二轮（同一会话同一个入口）：换一个新 opId。
+  const second = controller.close(entry);
+  assert.equal(connection.calls.length, 2);
+  const secondOpId = controller.getSnapshot().pending.s1?.opId;
+  assert.ok(secondOpId && secondOpId !== firstOpId, '第二轮是新的 opId');
+
+  // 第一轮的迟到成功回执：不许摘掉第二轮的 40% 灰 / pill。
+  connection.resolve(0, { ok: true, value: {} });
+  assert.equal((await first).ok, true, '旧的一轮自己按成功收尾');
+  assert.equal(controller.getSnapshot().pending.s1?.opId, secondOpId, '新一轮 pending 仍在');
+
+  // 第二轮自己的回执才收敛。
+  connection.resolve(1, { ok: true, value: {} });
+  await second;
+  assert.equal(controller.getSnapshot().pending.s1, undefined);
+});
+
+test('close: the same opId rule covers the row menu 关闭会话 path', async () => {
+  const connection = deferredConnection();
+  const tree = mountCloseTree({ rpc: connection.rpc, sessions: visible([projection()]) });
+
+  const openMenu = () => {
+    const component = tree.container.refresh();
+    const menu = menuOf(component, 's1');
+    assert.ok(menu, '行尾 ⋯ 必须在');
+    menu.props.onClick({ stopPropagation() {} });
+    const opened = tree.container.refresh();
+    const item = sessionMenuItemOf(opened, 's1', 'close');
+    assert.ok(item, '⋯ 菜单里必须有「关闭会话」');
+    item.props.onClick({ stopPropagation() {} });
+    return tree.container.refresh();
+  };
+
+  // 第一轮：⋯ → 关闭会话。
+  let component = openMenu();
+  assert.equal(connection.calls.length, 1);
+  const firstOpId = tree.controller.getSnapshot().pending.s1?.opId;
+  assert.ok(pillOf(component, 's1'), '第一轮 pill 在');
+
+  // 30s 未确认 → 第二轮再走同一菜单。
+  tree.clock.advance(CLOSE_TIMEOUT_MS);
+  component = openMenu();
+  assert.equal(connection.calls.length, 2);
+  const secondOpId = tree.controller.getSnapshot().pending.s1?.opId;
+  assert.ok(secondOpId && secondOpId !== firstOpId, '菜单路径也换新 opId');
+  assert.ok(pillOf(component, 's1'));
+
+  // 第一轮迟到成功回执：第二轮 pill 不许被摘掉。
+  connection.resolve(0, { ok: true, value: {} });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  component = tree.container.refresh();
+  assert.equal(tree.controller.getSnapshot().pending.s1?.opId, secondOpId, '新一轮 pending 仍在');
+  assert.ok(pillOf(component, 's1'), '第二轮 pill 仍在');
+
+  // 第二轮回执才收敛。
+  connection.resolve(1, { ok: true, value: {} });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  component = tree.container.refresh();
+  assert.equal(tree.controller.getSnapshot().pending.s1, undefined);
+  assert.equal(pillOf(component, 's1'), null);
+});

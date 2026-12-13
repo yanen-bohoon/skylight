@@ -12,6 +12,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EVENT_NAMES, RESET_EVENT_NAME } from '../host/protocol.js';
 import { createTransportSeam } from '../client-src/lib/transport.js';
+import { SerialLogModel } from '../client-src/model/serial-log-model.js';
+import { SerialLogSettingsStore } from '../client-src/model/serial-log-settings-store.js';
+import { SerialLogHistoryStore } from '../client-src/model/serial-log-history-store.js';
 import { createSessionTreeView } from '../client-src/ui/tree.js';
 import {
   SHELL_WIRING_PHASE,
@@ -313,31 +316,79 @@ test('since: after a reconnect since is taken from the last head', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. stream：每会话一条 ws，按需开、行没了跟着关
+// 3. stream：单一所有者是 `serial-log-model`——每会话一条 ws，行没了/dispose 跟着关
 // ---------------------------------------------------------------------------
 
-test('stream: one ws per session id opened on demand and closed with the row', () => {
-  const harness = wiredHarness();
-  harness.wiring.connect();
-  harness.host.eventsSockets[0].emit(resetFrame(visible([
-    projection(),
-    projection({ id: 's2', name: 'COM4 #1', path: 'COM4', openedAt: 900 }),
-  ]), 2));
+function createStorage() {
+  const map = new Map();
+  return {
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, String(value)),
+    removeItem: (key) => map.delete(key),
+  };
+}
 
-  // 同一个 id 开两次：只有一条 ws（接缝按 id 去重，总装自己也记一份）。
-  harness.wiring.openStream('s1');
-  harness.wiring.openStream('s1');
-  harness.wiring.openStream('s2');
+/**
+ * B4 单一所有者：流的开/关只在 `serial-log-model` 里。总装（shell-wiring）不再维护
+ * 第二份流账本，所以验收直接用真模型 + 真接缝踩生产路径。
+ */
+function streamHarness() {
+  const host = fakeHost();
+  const seam = createTransportSeam(host.kernel);
+  seam.connect({ url: 'http://127.0.0.1:1', token: 'test-token' });
+  let sessions = [];
+  const portModel = {
+    getSnapshot: () => ({ status: 'ready', ports: [], error: null, selectedStableId: null, lastUpdated: null }),
+    subscribe: () => () => {},
+    refresh: () => {},
+  };
+  const model = new SerialLogModel({
+    portModel,
+    openSession: async () => ({ ok: true }),
+    closeSession: async () => ({ ok: true }),
+    transport: seam,
+    listSessions: async () => ({ ok: true, value: { projectKey: 'dsh-io-workbench', sessions } }),
+    settingsStore: new SerialLogSettingsStore(createStorage()),
+    historyStore: new SerialLogHistoryStore(createStorage()),
+    now: () => 1000,
+  });
+  return {
+    host,
+    model,
+    setSessions(next) { sessions = next; },
+  };
+}
+
+test('stream: one ws per session id opened on demand and closed with the row', async () => {
+  const harness = streamHarness();
+  harness.setSessions([
+    projection({ transport: 'serial', state: 'connected' }),
+    projection({ id: 's2', name: 'COM4 #1', path: 'COM4', openedAt: 900, transport: 'serial', state: 'connected' }),
+  ]);
+  await harness.model.refreshSessions();
+  // 每个被采用的会话恰好一条 ws；重复刷新不为同一个 id 再开一条。
   assert.deepEqual(harness.host.streamCalls.map((call) => call.sessionId), ['s1', 's2']);
-  assert.deepEqual(harness.wiring.getSnapshot().streamIds, ['s1', 's2']);
+  await harness.model.refreshSessions();
+  assert.deepEqual(harness.host.streamCalls.map((call) => call.sessionId), ['s1', 's2']);
 
-  // E7：s1 关了，行没了 → 它的 ws 跟着关；s2 的不动。
-  harness.host.eventsSockets[0].emit({ type: E7, seq: 3, data: { id: 's1', state: 'closed', closedAt: 2000 } });
+  // 会话从主机列表消失（行移除）：它的 ws 跟着关；别的会话的不动。
+  harness.setSessions([
+    projection({ id: 's2', name: 'COM4 #1', path: 'COM4', openedAt: 900, transport: 'serial', state: 'connected' }),
+  ]);
+  await harness.model.refreshSessions();
   assert.equal(harness.host.streamSockets[0].closed, true, '行没了它的 ws 关掉');
   assert.equal(harness.host.streamSockets[1].closed, false, '别的会话的 ws 不动');
   assert.equal(harness.host.streamCalls.length, 2, '不为关行再开新的 ws');
-  assert.deepEqual(harness.wiring.getSnapshot().streamIds, ['s2']);
-  assert.deepEqual(harness.wiring.getSnapshot().sessions.map((entry) => entry.id), ['s2']);
+
+  // 崩溃/断流后不自动重开：流自己断了就置空，下一次成功基线之前不偷偷开新流。
+  harness.host.streamSockets[1].close();
+  await Promise.resolve();
+  assert.equal(harness.host.streamCalls.length, 2, '断流不自动重开（§4.3 不自动恢复会话）');
+
+  // dispose：所有还活着的流一起关。
+  harness.model.dispose();
+  assert.equal(harness.host.streamSockets[1].closed, true, 'dispose 关掉剩下的 ws');
+  assert.equal(harness.host.streamCalls.length, 2);
 });
 
 // ---------------------------------------------------------------------------
@@ -351,9 +402,8 @@ test('restore: after a host crash no session is auto-reopened, banner names the 
     projection({ id: 's1', name: 'COM3 温控' }),
     projection({ id: 's2', name: 'SSH 网关', sessionType: 'ssh', kind: 'ssh', host: 'gw.local', port: 22, user: 'op', path: undefined, baudRate: undefined }),
   ]), 3));
-  harness.wiring.openStream('s1');
-  harness.wiring.openStream('s2');
-  assert.equal(harness.host.streamCalls.length, 2);
+  // B4：总装不再有流账本（没有 openStream/streamIds）；流的唯一所有者是 serial-log-model，
+  // 这里只验收事件面与横幅——崩溃不自动重开会话由模型自身的采用/移除路径保证。
 
   // 断两次（上限 1）：第一次重连，第二次崩溃。
   harness.host.eventsSockets[0].close();
@@ -367,10 +417,7 @@ test('restore: after a host crash no session is auto-reopened, banner names the 
   assert.equal(crashed.banner, SHELL_WIRING_TEXT.banner(2), '横幅带被断开的会话数');
   assert.equal(crashed.banner, '主机已停止：2 个会话已断开');
   assert.deepEqual(crashed.droppedSessions.map((entry) => entry.name), ['COM3 温控', 'SSH 网关']);
-  // 崩溃把每会话流全关——§4.3 硬规则：不恢复会话。
-  assert.equal(harness.host.streamSockets[0].closed, true);
-  assert.equal(harness.host.streamSockets[1].closed, true);
-  assert.deepEqual(crashed.streamIds, []);
+  assert.equal(crashed.streamIds, undefined, 'B4：总装快照里不再有流账本');
 
   // [重试] 只重连事件面；reset 空基线之后也没有任何会话被自动重开。
   harness.wiring.retry();
@@ -381,8 +428,6 @@ test('restore: after a host crash no session is auto-reopened, banner names the 
   assert.deepEqual(restored.sessions, []);
   assert.equal(restored.banner, null);
   assert.deepEqual(restored.droppedSessions, []);
-  assert.equal(harness.host.streamCalls.length, 2, '重试后不自动重开任何会话流');
-  assert.equal(harness.host.streamSockets[0].closed, true);
-  assert.equal(harness.host.streamSockets[1].closed, true);
+  assert.equal(harness.host.streamCalls.length, 0, '事件面重试不碰任何会话流');
   assert.equal(restored.phase, SHELL_WIRING_PHASE.empty);
 });

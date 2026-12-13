@@ -170,3 +170,36 @@ test('HistoryBrowserModel: a transport failure keeps the entry', async () => {
   assert.deepEqual(missing, [], 'a flaky RPC must not delete someone history');
   assert.equal(typeof model.getSnapshot().historyBrowser.error, 'string');
 });
+
+// ---------------------------------------------------------------------------
+// owner 裁定（U30 N1）：清空未分类期间归档列表本地清空 / 失败恢复
+// ---------------------------------------------------------------------------
+
+test('HistoryBrowserModel: uncategorized archive rows are cleared optimistically and restored', async () => {
+  const uncatEntry = { key: 'serial:u', transport: 'serial', lastSessionId: 'uncat-1', projectKey: 'uncategorized' };
+  const projectEntry = { key: 'serial:p', transport: 'serial', lastSessionId: 'proj-1', projectKey: 'proj' };
+  const model = new HistoryBrowserModel({
+    entries: () => [uncatEntry, projectEntry],
+    listLogSessions: async () => ({
+      ok: true,
+      value: {
+        sessions: [
+          { directoryName: 'uncat-1', sessionId: 'uncat-1', fileKind: 'ndjson', bytes: 10 },
+          { directoryName: 'proj-1', sessionId: 'proj-1', fileKind: 'ndjson', bytes: 20 },
+        ],
+      },
+    }),
+  });
+  await model.refreshLogArchive();
+  assert.equal(model.archiveRowsFor(uncatEntry).length, 1, '清空前未分类有落盘行');
+  assert.equal(model.archiveRowsFor(projectEntry).length, 1);
+
+  model.beginUncatArchiveClear();
+  assert.equal(model.getSnapshot().historyBrowser.uncatArchiveClearing, true, '乐观面可见');
+  assert.equal(model.archiveRowsFor(uncatEntry).length, 0, '未分类归档列表本地清空');
+  assert.equal(model.archiveRowsFor(projectEntry).length, 1, '别的项目不受影响');
+
+  model.endUncatArchiveClear();
+  assert.equal(model.getSnapshot().historyBrowser.uncatArchiveClearing, false);
+  assert.equal(model.archiveRowsFor(uncatEntry).length, 1, '失败/超时恢复列表');
+});

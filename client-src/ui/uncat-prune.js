@@ -9,9 +9,9 @@
 //   1. dryRun 统计 → 弹层正文（N 个会话 / 共 X MB）与空态判据；
 //   2. 点 [清空] → `logs.prune` 发出去，回执/E15/超时三个出口里先到者收尾：成功关弹层 +
 //      toast「已清空未分类」，并经 `options.onPruned` 通知装配处刷新归档索引（owner 裁定
-//      U30 N1：树徽标就是会话数，清空日志/归档不改变它；这里**没有** counters/archiveCleared
-//      乐观面——它们曾是无消费者的死路径，已按裁定删除）；失败/超时恢复弹层态 + toast
-//      「清空失败」；部分失败保留成功部分、错误条列出失败目录数；
+//      U30 N1：树徽标就是会话数，清空日志/归档不改变它；弹层统计在清理中乐观归零、失败/
+//      超时恢复，归档列表同理由 `onPruneStart`/`onPruneRestore` 本地清空/恢复）；失败/超时
+//      恢复弹层态 + toast「清空失败」；部分失败保留成功部分、错误条列出失败目录数；
 //   3. ⋯ 菜单（清空日志与归档 / 打开归档）与 4s toast 的渲染。
 //
 // 契约钉子（改任何一条都要先改 U-standalone-host-tech-spec，§9.2）：
@@ -93,9 +93,8 @@ function rpcFailureOf(error) {
  * 快照字段：
  * - `menuOpen` / `open`：⋯ 菜单与 P7 弹层的可见性；
  * - `status`：`idle|loading|ready|empty|stats-error|pruning|failed|partial`（UI §4.8 状态表）；
- * - `stats`：dryRun 统计 `{sessions, bytes}`（弹层正文用；owner 裁定 U30 N1 之后这是
- *   唯一的「计数」——P7 弹层另显「将删 N 个会话的日志/归档、共 X MB」，树徽标仍读会话数，
- *   所以这里**不再有** counters/archiveCleared 乐观面）；
+ * - `stats`：dryRun 统计 `{sessions, bytes}`（弹层正文用；owner 裁定 U30 N1：清理中乐观
+ *   归零、失败/超时恢复；树徽标仍读会话数，不读清理统计）；
  * - `error` / `done` / `failedDirs`：失败原因与部分失败计数；
  * - `toasts`：4s toast（成功「已清空未分类」/ 失败「清空失败」/ 部分失败列计数）。
  *
@@ -113,6 +112,10 @@ export function createUncatPruneController(connection, options = {}) {
     clear: (handle) => clearTimeout(handle),
   };
   const onPruned = typeof options.onPruned === 'function' ? options.onPruned : null;
+  // owner 裁定（U30 N1）：清空开始时把弹层统计乐观归零、归档列表本地清掉；
+  // 失败/超时恢复（成功由 `onPruned` 刷新真值后由装配处 end）。
+  const onPruneStart = typeof options.onPruneStart === 'function' ? options.onPruneStart : null;
+  const onPruneRestore = typeof options.onPruneRestore === 'function' ? options.onPruneRestore : null;
   const ops = new OptimisticOps({ now, timers: schedule, bootId: 'uncat-prune' });
   const listeners = new Set();
   const toastTimers = new Map();
@@ -122,6 +125,8 @@ export function createUncatPruneController(connection, options = {}) {
   // 10s 超时也定格本轮——恢复之后迟到的事实不许再把界面拽回「已清空」。
   let round = 0;
   let finalRound = 0;
+  /** 本轮清理前的统计：失败/超时恢复弹层正文用（成功则不需要）。 */
+  let statsBefore = null;
 
   const snapshot = {
     menuOpen: false,
@@ -189,6 +194,17 @@ export function createUncatPruneController(connection, options = {}) {
     }
   };
 
+  /** 失败/超时恢复乐观面：弹层统计还原、归档列表还原（成功走 `notifyPruned` 的真值刷新）。 */
+  const notifyRestore = () => {
+    statsBefore = null;
+    if (onPruneRestore === null) return;
+    try {
+      onPruneRestore();
+    } catch {
+      // 同 notifyPruned：恢复通知失败不拦收尾。
+    }
+  };
+
   const finishPrune = (token, outcome) => {
     if (token !== round || finalRound === token) return;
     finalRound = token;
@@ -198,9 +214,11 @@ export function createUncatPruneController(connection, options = {}) {
       const done = Number.isInteger(value.deleted) ? value.deleted : 0;
       if (failedDirs > 0) {
         // 部分失败（S.err.purgePartial）：成功删掉的不回滚，只报失败的那部分。
-        publish({ status: 'partial', failedDirs, done });
+        // owner 裁定（U30 N1）：统计与归档列表恢复（失败的部分还留在盘上）。
+        publish({ status: 'partial', failedDirs, done, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
         toast(UNCAT_PRUNE_TEXT.partial(done, failedDirs));
         notifyPruned();
+        notifyRestore();
         return;
       }
       publish({ open: false, status: 'idle', error: null, failedDirs: 0, done: 0 });
@@ -209,8 +227,9 @@ export function createUncatPruneController(connection, options = {}) {
       return;
     }
     // 失败：弹层态恢复（§9.2 失败回滚）+ toast「清空失败」+ 弹层 danger 错误条。
-    publish({ status: 'failed', error: errorOf(outcome?.error) ?? { code: '', message: '' } });
+    publish({ status: 'failed', error: errorOf(outcome?.error) ?? { code: '', message: '' }, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
     toast(UNCAT_PRUNE_TEXT.failed);
+    notifyRestore();
   };
 
   // 10s 恢复信号（引擎已把这轮 resolve 掉）：弹层态恢复 + toast；本轮定格，
@@ -219,8 +238,10 @@ export function createUncatPruneController(connection, options = {}) {
     if (signal.code !== OPTIMISTIC_SIGNAL.PRUNE_RESTORE.code) return;
     if (finalRound === round) return;
     finalRound = round;
-    publish({ status: snapshot.open ? 'ready' : snapshot.status });
+    // owner 裁定（U30 N1）：10s 没回执 → 统计与归档列表恢复（乐观面只活到信号为止）。
+    publish({ status: snapshot.open ? 'ready' : snapshot.status, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
     toast(UNCAT_PRUNE_TEXT.failed);
+    notifyRestore();
   });
 
   const controller = {
@@ -265,9 +286,17 @@ export function createUncatPruneController(connection, options = {}) {
       const began = ops.begin(OPTIMISTIC_OP.PRUNE, { action: UNCAT_PRUNE_ACTION, projectKey: OPTIMISTIC_PROJECT_KEY });
       if (began.ok !== true) return;
       const token = ++round;
-      // 状态先行（§9.2「清空未分类」）：弹层进「正在清空…」；owner 裁定（U30 N1）没有
-      // counters/archiveCleared 乐观面——树徽标就是会话数，弹层统计也不改口。
-      publish({ status: 'pruning', error: null, failedDirs: 0, done: 0 });
+      // 状态先行（§9.2「清空未分类」）：弹层进「正在清空…」；owner 裁定（U30 N1）：
+      // 弹层统计先归零（乐观），归档列表本地清掉，失败/超时再恢复；树徽标是会话数，全程不动。
+      statsBefore = snapshot.stats;
+      publish({ status: 'pruning', error: null, failedDirs: 0, done: 0, stats: Object.freeze({ sessions: 0, bytes: 0 }) });
+      if (onPruneStart !== null) {
+        try {
+          onPruneStart();
+        } catch {
+          // 乐观面挂不上不影响清理本身（结算仍会走回执/E15/超时）。
+        }
+      }
       let result;
       try {
         result = await connection.rpc(UNCAT_PRUNE_ACTION, { projectKey: OPTIMISTIC_PROJECT_KEY });
@@ -544,7 +573,7 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
       // 不是「真的没有可删的内容」，不许落回「将删除 0 个会话…」那句话。
       : status === 'stats-error'
         ? UNCAT_PRUNE_TEXT.statsError
-        // 正文用统计值（清理中也不改口）：乐观归零只作用于外部计数与归档列表。
+        // owner 裁定（U30 N1）：清理中统计先归零（乐观），失败/超时恢复；成功直接关弹层。
         : UNCAT_PRUNE_TEXT.body(stats.sessions, formatByteSize(stats.bytes));
 
   // 错误条三态：统计失败 / 清理失败（码 + 消息）/ 部分失败（成功数 + 失败目录数）。
