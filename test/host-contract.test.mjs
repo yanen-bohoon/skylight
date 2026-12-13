@@ -574,7 +574,8 @@ test('params: 39 actions parse exactly the frozen param names (table-driven)', (
 test('params: any missing or malformed param is session/validation-failed, never host/validation-failed', async () => {
   assert.equal(VALIDATION_FAILED_CODE, 'session/validation-failed');
   // 没接线的地方不许假装成功：处理器缺席 → 明确的 host/internal 失败。
-  // （`host.shutdown` / `host.window.show` 在 M1 还没接线；参数合法时必须老老实实报失败。）
+  // 这里用**参数合法但确实没有绑定**的动作（关闭流程 / 起窗都要组合根注入）；
+  // 真实主机里它们要么接好、要么如实报 host/internal，绝不会静默成功。
   for (const action of ['host.shutdown', 'host.window.show']) {
     const unwired = assembly();
     const fallback = await unwired.dispatcher.dispatch(
@@ -957,7 +958,7 @@ test('envelope: /health is open, /rpc needs a token, /events upgrades with ?toke
     assert.equal((await domain.json()).error.code, VALIDATION_FAILED_CODE);
 
     const internal = await rpc({ action: 'host.window.show', params: {}, client: { kind: 'shell' } });
-    assert.equal(internal.status, 500, '没接线的动作 → host/internal → 500，绝不假装成功');
+    assert.equal(internal.status, 500, '没有绑定起窗能力 → host/internal → 500，绝不假装成功');
 
     const notFound = await fetch(`${base}/nope`);
     assert.equal(notFound.status, STATUS_NOT_FOUND);

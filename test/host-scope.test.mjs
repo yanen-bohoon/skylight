@@ -169,10 +169,18 @@ test('scope: assembly: the action layer never filters arrays and never caches a 
   const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8')
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/^\s*\/\/.*$/gm, '');
-  for (const banned of ['GLOBAL_SCOPE', 'scopeLevel', 'dshSessionId']) {
+  for (const banned of ['scopeLevel', 'dshSessionId']) {
     assert.equal(source.includes(banned), false, `host/actions.js 不许出现 ${banned}：作用域只由令牌现取`);
   }
-  assert.equal(/\.filter\(/.test(source), false, '动作层不许再对返回数组做二次过滤（第二条过滤路径）');
+  // `GLOBAL_SCOPE` 只许出现在**端口占用判定**那一处：那是主机事实（谁占着 COM 口），
+  // 不是"调用方看得见什么"；读会话的动作一律用令牌现取的那个 scope。
+  const globalUses = source.split('\n').filter((line) => line.includes('GLOBAL_SCOPE') && !line.startsWith('import '));
+  assert.equal(globalUses.length, 1, 'GLOBAL_SCOPE 只许用在 ports.list 的占用判定');
+  assert.ok(globalUses[0].includes('listSessions({ scope: GLOBAL_SCOPE })'), '唯一那处是端口占用判定（读全机的"谁占着口"）');
+  // 唯一允许的 `.filter(` 是 `serial.read` 按行号游标挑行（那是分页，不是项目过滤）。
+  for (const line of source.split('\n').filter((text) => text.includes('.filter('))) {
+    assert.ok(line.includes('line.seq >= from'), `动作层不许对服务返回的数组做二次过滤：${line.trim()}`);
+  }
   assert.equal(/resolveScope\(/.test(source), false, '动作层不自己拼 {level, projectKey}');
   // 作用域只在一处现取：请求入口调过 `authorize`（`scopeOf` 只在注册表内部被问，动作层不自己解）。
   assert.ok(source.includes('clientRegistry.authorize('), '请求入口必须经唯一授权点 take 作用域');

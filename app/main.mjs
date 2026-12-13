@@ -505,7 +505,12 @@ export async function createMainHost({
       profiles: host.profiles ?? null,
       guard: host.commandGuard ?? null,
     },
-    bindings: { hostStatus: () => ({ ...http.bindings.hostStatus(), version: hostVersion() }) },
+    bindings: {
+      hostStatus: () => ({ ...http.bindings.hostStatus(), version: hostVersion() }),
+      // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 对非 shell
+      // 客户端已经给 `host/human-only`，关闭中再来的给 `host/shutting-down`——都由 U5 判。
+      shutdown: ({ client, reason }) => host.shutdown.request(client, { reason }),
+    },
     now,
   });
   http.attach?.({ dispatcher: host.dispatcher });

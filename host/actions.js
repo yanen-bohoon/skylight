@@ -36,16 +36,22 @@ import {
   MAX_LOG_READ_BYTES,
 } from './log-archive.js';
 import {
+  ERROR_CODE_FAMILIES,
   errorDetails,
   errorMessage,
   failure,
   operationErrorMessage,
   serviceErrorCode,
+  sessionInfo,
   sessionStats,
+  SSH_TERMINAL_CODE_FAMILIES,
 } from './operation-result.js';
-import { resolveProjectKey } from './project-scope.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
+import { normalizeSshOptions } from './ssh-options.js';
+import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
+import { entryVisible, GLOBAL_SCOPE, resolveProjectKey } from './project-scope.js';
 import { decodeWriteData } from './write-data.js';
+import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -86,7 +92,7 @@ const profileIdProblem = (value) => nonEmptyString(value, 'profileId');
 /**
  * `serial.write` / `ssh.write` 共用的写入表：`data` 的解码走 `decodeWriteData`（一个词表，不另写一套）。
  *
- * `encoding` 不行、或 `data` 不是这个编码能解的字符串，都在参数层就是 `session/validation-failed`。
+ * 表里的 `data` 检查就是解码器的结论——编码名、字节数上限、空写入都由它裁。
  */
 const writeParams = () => ({
   sessionId: (p) => sessionIdProblem(p?.sessionId),
@@ -95,14 +101,14 @@ const writeParams = () => ({
     return decoded.ok ? null : decoded.message;
   },
   encoding: (p) => {
-    if (p?.encoding === undefined || p.encoding === null) return null;
-    if (typeof p.encoding !== 'string') return 'encoding 必须是字符串';
-    // 词表只认这四种（`host/write-data.js` 的解码器就是这一份）。
-    return ['utf8', 'hex', 'ascii', 'base64'].includes(p.encoding.toLowerCase())
-      ? null
-      : "encoding 必须是 'utf8' | 'hex' | 'ascii' | 'base64'";
+    if (p.encoding === undefined || p.encoding === null) return null;
+    const decoded = decodeWriteData({ data: 'x', encoding: p.encoding });
+    return decoded.ok ? null : decoded.message;
   },
 });
+
+/** 写入时交给服务的字节（解码器已经验过，这里只取结果）。 */
+const writeBytes = (params) => decodeWriteData({ data: params.data, encoding: params.encoding }).bytes;
 
 /** 1–500 的整数（`ssh.profiles.audit` / `ssh.hostkey.changes` 的 `limit`，`main` 的原边界）。 */
 const optionalLimitProblem = (value) => (
@@ -191,6 +197,59 @@ function sessionOf(services, sessionId, scope, sessionType) {
 
 /** 会话种类取自投影（`sessionType`）；不在自己作用域里的会话回 `null`（与"不存在"同形）。 */
 const sessionTypeOf = (services, sessionId, scope) => sessionProjection(services, sessionId, scope)?.sessionType ?? null;
+
+/** 打开类动作的返回：经 `listSessions({scope})` 取单条投影（§4.4 C 末段）；取不到就退回服务给的 info。 */
+function openedSession(ctx, session) {
+  const info = sessionInfo(session);
+  const id = info?.id;
+  const projection = typeof id === 'string' ? sessionProjection(ctx.services, id, ctx.scope) : null;
+  if (projection !== null) return projection;
+  return info;
+}
+
+/** 会话不在自己作用域里（与不存在同形）：包成 `session/not-found`，不区分"别人的"与"没有的"。 */
+function notFound(sessionId) {
+  return failure('session/not-found', `No active session ${sessionId}`);
+}
+
+/** 按投影的 `sessionType` 解析会话对象；找不到就 `null`。 */
+function resolveSession(ctx, sessionId) {
+  const sessionType = sessionTypeOf(ctx.services, sessionId, ctx.scope);
+  if (sessionType === null) return null;
+  return sessionOf(ctx.services, sessionId, ctx.scope, sessionType);
+}
+
+/**
+ * SSH 动作的会话对象：它必须是 SSH 终端（`getSshTerminalSession`），串口会话在这里也是 `not-found`。
+ * 守卫边界（§4.4 D）：动作层只转发，判命令是 `SshTerminalSession` + `host/ssh-command-guard.js` 的事。
+ */
+function resolveSshSession(ctx, sessionId) {
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.getSshTerminalSession !== 'function') return null;
+  return service.getSshTerminalSession(sessionId, { scope: ctx.scope });
+}
+
+/** SSH 终端屏幕快照 → §4.4 D `ssh.snapshot` 的形状（与 `host/ssh-tool.js` 的 `screenPayload` 同义）。 */
+function screenPayload(snapshot, options = {}) {
+  return {
+    cols: Number.isInteger(snapshot?.cols) ? snapshot.cols : null,
+    rows: Number.isInteger(snapshot?.rows) ? snapshot.rows : null,
+    cursor: { x: Number.isInteger(snapshot?.cursor?.x) ? snapshot.cursor.x : 0, y: Number.isInteger(snapshot?.cursor?.y) ? snapshot.cursor.y : 0 },
+    altScreen: snapshot?.altScreen === true,
+    title: typeof snapshot?.title === 'string' ? snapshot.title : '',
+    lines: Array.isArray(snapshot?.lines) ? snapshot.lines.map((line) => String(line ?? '')) : [],
+    lineCount: Array.isArray(snapshot?.lines) ? snapshot.lines.length : 0,
+    totalLines: Number.isInteger(snapshot?.totalLines) ? snapshot.totalLines : 0,
+    truncated: snapshot?.truncated === true,
+    truncatedRows: Number.isInteger(snapshot?.truncatedRows) ? snapshot.truncatedRows : 0,
+    truncatedChars: snapshot?.truncatedChars === true,
+    ...options.maxRows === undefined ? {} : { maxRows: options.maxRows },
+    ...options.maxChars === undefined ? {} : { maxChars: options.maxChars },
+  };
+}
+
+/** 回退给失败信封的码族：SSH 终端动作只认 `ssh/*` + `session/*`（`main` 的同一份组合）。 */
+const sshCode = (error, fallback) => serviceErrorCode(error, fallback, SSH_TERMINAL_CODE_FAMILIES);
 
 /**
  * `logs.*` / `ssh.profiles.*` 的项目键：项目级令牌只能用绑定项目；root（壳）可指定，
@@ -467,59 +526,59 @@ const P_SSH_HOSTKEY_CHANGES = {
  */
 const ROWS_HOST = [
   { P: P_HOST_STATUS, needsObject: true, run: runHostStatus },
-  { P: P_HOST_SHUTDOWN, needsObject: true, run: null },
-  { P: P_HOST_WINDOW_SHOW, needsObject: true, run: null },
+  { P: P_HOST_SHUTDOWN, needsObject: true, run: runHostShutdown },
+  { P: P_HOST_WINDOW_SHOW, needsObject: true, run: runHostWindowShow },
 ];
 
 const ROWS_SESSIONS = [
   { P: P_SESSIONS_LIST, needsObject: true, run: runSessionsList },
   { P: P_SESSIONS_GET, needsObject: true, run: runSessionsGet },
-  { P: P_SESSIONS_ACTIVATE, needsObject: true, run: null },
-  { P: P_SESSIONS_RENAME, needsObject: true, run: null },
-  { P: P_SESSIONS_CLOSE, needsObject: true, run: null },
-  { P: P_SESSIONS_RETRY, needsObject: true, run: null },
+  { P: P_SESSIONS_ACTIVATE, needsObject: true, run: runSessionsActivate },
+  { P: P_SESSIONS_RENAME, needsObject: true, run: runSessionsRename },
+  { P: P_SESSIONS_CLOSE, needsObject: true, run: runSessionsClose },
+  { P: P_SESSIONS_RETRY, needsObject: true, run: runSessionsRetry },
 ];
 
 const ROWS_SERIAL = [
-  { P: P_SERIAL_OPEN, needsObject: true, run: null },
-  { P: P_SERIAL_WRITE, needsObject: true, run: null },
-  { P: P_SERIAL_READ, needsObject: true, run: null },
-  { P: P_SERIAL_SNAPSHOT, needsObject: true, run: null },
-  { P: P_SERIAL_FLASH, needsObject: true, run: null },
+  { P: P_SERIAL_OPEN, needsObject: true, run: runSerialOpen },
+  { P: P_SERIAL_WRITE, needsObject: true, run: runSerialWrite },
+  { P: P_SERIAL_READ, needsObject: true, run: runSerialRead },
+  { P: P_SERIAL_SNAPSHOT, needsObject: true, run: runSerialSnapshot },
+  { P: P_SERIAL_FLASH, needsObject: true, run: runSerialFlash },
 ];
 
 const ROWS_SSH = [
-  { P: P_SSH_OPEN, needsObject: true, run: null },
-  { P: P_SSH_WRITE, needsObject: true, run: null },
-  { P: P_SSH_EXEC, needsObject: true, run: null },
-  { P: P_SSH_SNAPSHOT, needsObject: true, run: null },
-  { P: P_SSH_READ, needsObject: true, run: null },
-  { P: P_SSH_WAIT, needsObject: true, run: null },
-  { P: P_SSH_INTERRUPT, needsObject: true, run: null },
-  { P: P_SSH_RESIZE, needsObject: true, run: null },
+  { P: P_SSH_OPEN, needsObject: true, run: runSshOpen },
+  { P: P_SSH_WRITE, needsObject: true, run: runSshWrite },
+  { P: P_SSH_EXEC, needsObject: true, run: runSshExec },
+  { P: P_SSH_SNAPSHOT, needsObject: true, run: runSshSnapshot },
+  { P: P_SSH_READ, needsObject: true, run: runSshRead },
+  { P: P_SSH_WAIT, needsObject: true, run: runSshWait },
+  { P: P_SSH_INTERRUPT, needsObject: true, run: runSshInterrupt },
+  { P: P_SSH_RESIZE, needsObject: true, run: runSshResize },
 ];
 
 const ROWS_LOGS = [
   { P: P_LOGS_SESSIONS, needsObject: true, run: runLogsSessions },
-  { P: P_LOGS_READ, needsObject: true, run: null },
-  { P: P_LOGS_PRUNE, needsObject: true, run: null },
+  { P: P_LOGS_READ, needsObject: true, run: runLogsRead },
+  { P: P_LOGS_PRUNE, needsObject: true, run: runLogsPrune },
   { P: P_LOGS_SETTINGS, needsObject: true, run: runLogsSettings },
-  { P: P_SSH_ARCHIVE_GET, needsObject: true, run: null },
-  { P: P_SSH_ARCHIVE_NOW, needsObject: true, run: null },
+  { P: P_SSH_ARCHIVE_GET, needsObject: true, run: runSshArchiveGet },
+  { P: P_SSH_ARCHIVE_NOW, needsObject: true, run: runSshArchiveNow },
 ];
 
 const ROWS_RETIRED = [
-  { P: P_PORTS_LIST, needsObject: true, run: null },
+  { P: P_PORTS_LIST, needsObject: true, run: runPortsList },
   { P: P_SSH_PROFILES_LIST, needsObject: true, run: runProfilesList },
-  { P: P_SSH_PROFILES_CREATE, needsObject: true, run: null },
-  { P: P_SSH_PROFILES_UPDATE, needsObject: true, run: null },
-  { P: P_SSH_PROFILES_DELETE, needsObject: true, run: null },
-  { P: P_SSH_PROFILES_REPAIR, needsObject: true, run: null },
-  { P: P_SSH_PROFILES_ROTATE, needsObject: true, run: null },
-  { P: P_SSH_PROFILES_AUDIT, needsObject: true, run: null },
-  { P: P_SSH_GUARD_GET, needsObject: true, run: null },
-  { P: P_SSH_GUARD_SET, needsObject: true, run: null },
-  { P: P_SSH_HOSTKEY_CHANGES, needsObject: true, run: null },
+  { P: P_SSH_PROFILES_CREATE, needsObject: true, run: (ctx) => profileCall(ctx, 'create', 'profile') },
+  { P: P_SSH_PROFILES_UPDATE, needsObject: true, run: (ctx) => profileCall(ctx, 'update', 'profile') },
+  { P: P_SSH_PROFILES_DELETE, needsObject: true, run: (ctx) => profileCall(ctx, 'delete', null) },
+  { P: P_SSH_PROFILES_REPAIR, needsObject: true, run: (ctx) => profileCall(ctx, 'repair', 'profile') },
+  { P: P_SSH_PROFILES_ROTATE, needsObject: true, run: (ctx) => profileCall(ctx, 'rotate', 'profile') },
+  { P: P_SSH_PROFILES_AUDIT, needsObject: true, run: (ctx) => profileCall(ctx, 'listAudit', 'events') },
+  { P: P_SSH_GUARD_GET, needsObject: true, run: runGuardGet },
+  { P: P_SSH_GUARD_SET, needsObject: true, run: runGuardSet },
+  { P: P_SSH_HOSTKEY_CHANGES, needsObject: true, run: (ctx) => profileCall(ctx, 'listHostKeyChanges', 'changes') },
 ];
 
 /**
@@ -528,12 +587,12 @@ const ROWS_RETIRED = [
  * 一族里行数对不上就当场炸（模块加载期），不会等到线上某个动作悄悄落到隔壁的动作上。
  */
 const BOUND = Object.entries({ HOST: ROWS_HOST, SESSIONS: ROWS_SESSIONS, SERIAL: ROWS_SERIAL, SSH: ROWS_SSH, LOGS: ROWS_LOGS, RETIRED: ROWS_RETIRED })
-  .flatMap(([family, rows]) => {
+  .flatMap(([family, rowsOfFamily]) => {
     const names = ACTION_NAMES[family];
-    if (!Array.isArray(names) || names.length !== rows.length) {
-      throw new TypeError(`host/actions.js 的 ${family} 族有 ${rows?.length} 行，protocol.js 有 ${names?.length} 个动作`);
+    if (!Array.isArray(names) || names.length !== rowsOfFamily.length) {
+      throw new TypeError(`host/actions.js 的 ${family} 族有 ${rowsOfFamily?.length} 行，protocol.js 有 ${names?.length} 个动作`);
     }
-    return rows.map((row, index) => ({ action: names[index], ...row }));
+    return rowsOfFamily.map((row, index) => ({ action: names[index], ...row }));
   });
 
 if (BOUND.length !== ACTION_LIST.length) {
@@ -543,7 +602,606 @@ if (BOUND.length !== ACTION_LIST.length) {
 /** 39 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
 export const ACTION_PARAMS = Object.freeze(Object.fromEntries(BOUND.map(({ action, P }) => [action, Object.freeze(P)])));
 
-/* ─────────────────────────── 处理器 ─────────────────────────── */
+/**
+ * 处理器名册：登记表的 `run:` 与实现之间只这一层。
+ *
+ * 键是名字（动作名只能来自 `protocol.js`，不在这里出现），值就是下面各 `function run*` 的声明。
+ */
+const HANDLER_NAMES = Object.freeze({
+  runHostShutdown,
+  runHostWindowShow,
+  runSessionsActivate,
+  runSessionsRename,
+  runSessionsClose,
+  runSessionsRetry,
+  runSerialOpen,
+  runSerialWrite,
+  runSerialRead,
+  runSerialSnapshot,
+  runSerialFlash,
+  runSshOpen,
+  runSshWrite,
+  runSshExec,
+  runSshSnapshot,
+  runSshRead,
+  runSshWait,
+  runSshInterrupt,
+  runSshResize,
+  runLogsRead,
+  runLogsPrune,
+  runSshArchiveGet,
+  runSshArchiveNow,
+  runPortsList,
+  runGuardGet,
+  runGuardSet,
+});
+
+
+/* ─────────────────────────── 处理器实现（M2–M10） ─────────────────────────── */
+
+/**
+ * 动作处理里**不写**内联前缀判断：判族只经 `serviceErrorCode()` / `sshCode()`，
+ * 两者都用 `host/operation-result.js` 的族表（现有架构守卫拦内联前缀）。
+ */
+
+/** `host.shutdown`：动作面只是 S2 的入口，关闭流程仍由组合根注入的 `shutdown` 跑（U5）。 */
+function runHostShutdown(ctx) {
+  const shutdown = ctx.bindings.shutdown;
+  // 没装配关闭流程 = 主机内部问题（不是"关机中"，也不是参数错）：如实报 host/internal。
+  if (typeof shutdown !== 'function') return failure(INTERNAL, '主机的关闭流程尚未装配');
+  return shutdown({ client: ctx.client, reason: ctx.params.reason });
+}
+
+/** `host.window.show`：只登记"该起一个壳"，真正 spawn 由组合根注入（30s 去抖在那边，§4.4 A）。 */
+function runHostWindowShow(ctx) {
+  const show = ctx.bindings.show;
+  if (typeof show !== 'function') return failure(INTERNAL, '当前主机不能拉起壳（--shell=never）');
+  const shown = show();
+  return ok({
+    open: shown?.open === true,
+    spawned: shown?.spawned === true,
+    attached: shown?.attached === true,
+  });
+}
+
+/**
+ * `sessions.activate`（§4.4 B）：单机唯一 active，后到者覆盖；`sessionId: null` 表示没有活动会话。
+ *
+ * 活动会话由各会话对象上的 `activate`/`deactivate` 表达（`listSessions` 投影里的 `active`
+ * 是只读派生），这里只做"先撤旧的、再立新的"，不自己维护第二张活动表。
+ */
+function runSessionsActivate(ctx) {
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.listSessions !== 'function') {
+    return failure('session/list-failed', '会话服务不可用');
+  }
+  const target = ctx.params.sessionId ?? null;
+  if (target !== null) {
+    const sessionType = sessionTypeOf(ctx.services, target, ctx.scope);
+    if (sessionType === null) return notFound(target);
+    const session = sessionOf(ctx.services, target, ctx.scope, sessionType);
+    if (session === null) return notFound(target);
+  }
+  const unreadCleared = [];
+  for (const entry of service.listSessions({ scope: ctx.scope })) {
+    if (entry?.active !== true) continue;
+    const session = sessionOf(ctx.services, entry.id, ctx.scope, entry.sessionType);
+    session?.deactivate?.();
+    for (const cleared of session?.clearUnread?.(false) ?? []) unreadCleared.push(cleared);
+  }
+  if (target !== null) {
+    const session = sessionOf(ctx.services, target, ctx.scope, sessionTypeOf(ctx.services, target, ctx.scope));
+    for (const cleared of session?.activate?.() ?? []) unreadCleared.push(cleared);
+  }
+  return ok({ activeSessionId: target, unreadCleared });
+}
+
+/**
+ * `sessions.rename`（§4.4 B）：`trim` 后 1–40、去控制字符、允许重名、**空串/纯空白拒绝**
+ * （与"打开时空串=缺省"不同）；只写 `name`——`agent`/`project` 不动（服务内部走 `registry.setName`）。
+ */
+function runSessionsRename(ctx) {
+  const { sessionId, name } = ctx.params;
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.renameSession !== 'function') {
+    return failure('session/list-failed', '会话服务不可用');
+  }
+  const cleaned = cleanName(name);
+  if (cleaned === null) return validationFailure('name：改名后的名字必须是 1–40 个字符');
+  const sessionType = sessionTypeOf(ctx.services, sessionId, ctx.scope);
+  if (sessionType === null) return notFound(sessionId);
+  // 关闭中禁止改名（与 close 单飞）：`closingFor` 置位的会话拒掉。
+  const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
+  if (projection?.state === 'closing') return validationFailure('name：会话正在关闭，不能改名');
+  const changed = service.renameSession(sessionId, cleaned, { scope: ctx.scope });
+  if (changed === false && sessionProjection(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
+  const session = sessionProjection(ctx.services, sessionId, ctx.scope);
+  if (session === null) return notFound(sessionId);
+  return ok({ session });
+}
+
+/** `sessions.close`（§4.4 B）：成功后会话已不在注册表，再调即 `session/not-found`。 */
+async function runSessionsClose(ctx) {
+  const { sessionId } = ctx.params;
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.close !== 'function') {
+    return failure('session/close-failed', '会话服务不可用');
+  }
+  if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
+  const closed = await service.close(sessionId, { scope: ctx.scope });
+  if (closed === false) return notFound(sessionId);
+  return ok({ sessionId, closed: true });
+}
+
+/** `sessions.retry`（§4.4 B）：只对 `error` 态有效（`main` 的既有语义）。 */
+async function runSessionsRetry(ctx) {
+  const { sessionId } = ctx.params;
+  const sessionType = sessionTypeOf(ctx.services, sessionId, ctx.scope);
+  if (sessionType === null) return notFound(sessionId);
+  const session = sessionOf(ctx.services, sessionId, ctx.scope, sessionType);
+  if (session === null) return notFound(sessionId);
+  if (typeof session.retry !== 'function') return validationFailure('sessions.retry 只对 error 态的会话有效');
+  if (typeof session.getState === 'function' && session.getState() !== 'error') {
+    return validationFailure('sessions.retry 只对 error 态的会话有效');
+  }
+  try {
+    await session.retry();
+  } catch (error) {
+    return serviceFailure(error, 'session/close-failed');
+  }
+  return ok({ session: sessionProjection(ctx.services, sessionId, ctx.scope) });
+}
+
+/** `serial.open`（§4.4 C）：打开词汇表走 `parseSerialOpenOptions`，动作层只多可选 `name`。 */
+async function runSerialOpen(ctx) {
+  const parsed = parseSerialOpenOptions(ctx.params);
+  if (!parsed.ok) return validationFailure(parsed.message);
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.open !== 'function') {
+    return failure('session/open-failed', 'No serial session service is available');
+  }
+  try {
+    const session = await service.open({
+      ...parsed.options,
+      channel: channelOf(ctx.client.kind),
+      // K3：project / agent 来自令牌记录，不从 params 取。
+      ...ctx.scope.level === 'project' ? { projectKey: ctx.scope.projectKey } : {},
+      ...ctx.authorized.record?.agent === null || ctx.authorized.record?.agent === undefined
+        ? {}
+        : { agent: ctx.authorized.record.agent },
+      ...ctx.params.name === undefined ? {} : { name: ctx.params.name },
+    });
+    return ok({ session: openedSession(ctx, session) });
+  } catch (error) {
+    return serviceFailure(error, 'session/open-failed');
+  }
+}
+
+/** `serial.write`（§4.4 C）：数据解码只有 `decodeWriteData` 一份；同一会话写串行由服务保证。 */
+async function runSerialWrite(ctx) {
+  const { sessionId } = ctx.params;
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.write !== 'function') return failure('session/write-failed', '会话服务不可用');
+  if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
+  try {
+    const result = await service.write(sessionId, writeBytes(ctx.params), { scope: ctx.scope });
+    if (result === false) return notFound(sessionId);
+    const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
+    return ok({ sessionId, bytesWritten });
+  } catch (error) {
+    return serviceFailure(error, 'session/write-failed');
+  }
+}
+
+/**
+ * `serial.read`（§4.4 C）：游标是**会话内绝对行号**（从 1 起）；`dropped` 是"被缓冲挤掉的行数"。
+ *
+ * 游标换算只在 `host/log-ring-buffer.js` 的账本上进行；这里不自己数行。
+ */
+async function runSerialRead(ctx) {
+  const { sessionId, cursor, maxBytes, maxLines, waitMs } = ctx.params;
+  if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
+  const session = resolveSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
+  const startedAt = ctx.now();
+  const readOnce = () => {
+    const snapshot = typeof session.getSnapshot === 'function' ? session.getSnapshot() : null;
+    const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
+    const from = Number.isInteger(cursor) && cursor >= 1 ? cursor : 1;
+    // 快照里的行号是绝对行号；没有就按"最后 N 行的第一个"折算（不倒退）。
+    const absolute = lines.map((line, index) => ({
+      text: typeof line?.text === 'string' ? line.text : String(line ?? ''),
+      seq: Number.isInteger(line?.seq) ? line.seq : index + 1,
+    }));
+    const visible = absolute.filter((line) => line.seq >= from);
+    const limited = maxLines === undefined ? visible : visible.slice(0, maxLines);
+    const totalLines = absolute.length === 0
+      ? from - 1
+      : Math.max(...absolute.map((line) => line.seq));
+    let text = limited.map((line) => line.text).join('\n');
+    if (Number.isInteger(maxBytes) && maxBytes > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
+      text = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
+    }
+    return {
+      text,
+      nextCursor: limited.length === 0 ? from : limited[limited.length - 1].seq + 1,
+      lineCount: limited.length,
+      totalLines,
+      // 快照自称被挤掉的行数（整数，缺省 0）；不是布尔。
+      dropped: Number.isInteger(snapshot?.droppedLines) ? snapshot.droppedLines : 0,
+    };
+  };
+
+  let value = readOnce();
+  // `waitMs`：只等到有新行，或者到点返回当前结果（到点不是错，`session/aborted` 留给"等的时候被关"）。
+  if (Number.isInteger(waitMs) && waitMs > 0 && value.lineCount === 0) {
+    const deadline = startedAt + waitMs;
+    while (ctx.now() < deadline) {
+      if (typeof session.getState === 'function' && ['disconnected', 'error'].includes(session.getState())) {
+        return failure('session/aborted', `会话 ${sessionId} 在等待期间结束了`);
+      }
+      await new Promise((resolve) => { const timer = setTimeout(resolve, 25); timer.unref?.(); });
+      value = readOnce();
+      if (value.lineCount > 0) break;
+    }
+  }
+  return ok(value);
+}
+
+/** `serial.snapshot`（§4.4 C）：行对象原样透传，只按 `maxLines` 截尾；不另立 `source`/`kind` 口径。 */
+function runSerialSnapshot(ctx) {
+  const { sessionId, maxLines } = ctx.params;
+  if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
+  const session = resolveSession(ctx, sessionId);
+  const snapshot = session?.getSnapshot?.() ?? null;
+  const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
+  const selected = Number.isInteger(maxLines) && maxLines > 0 ? lines.slice(-maxLines) : lines;
+  return ok({ lines: selected, stats: sessionStats(session) ?? {} });
+}
+
+/**
+ * `serial.flash`（§4.4 C）：字段级契约是 `host/flash-tool.js` 的 `PARAMETERS`，
+ * 参数原样交给它的 `execute`，结果原样返回（不在这里重新拼一遍烧录语义）。
+ */
+async function runSerialFlash(ctx) {
+  const tool = ctx.services.flash;
+  if (tool === null || typeof tool?.execute !== 'function') {
+    return failure('flash/unavailable', '烧录面不可用');
+  }
+  const result = await tool.execute(ctx.params, {
+    scope: ctx.scope,
+    signal: ctx.signal,
+  });
+  // 烧录工具有自己的信封（`failure(code, message, extra)`）；成功的形状原样透出。
+  if (result !== null && typeof result === 'object' && typeof result.ok === 'boolean') return result;
+  if (result !== null && typeof result === 'object' && typeof result.error?.code === 'string') {
+    return failure(result.error.code, operationErrorMessage(result.error));
+  }
+  return ok(result);
+}
+
+/** `ssh.open`（§4.4 D）：档案 / 托管密钥 / 直连四种请求走 `sshConnect.open` 这一条装配入口。 */
+async function runSshOpen(ctx) {
+  const connect = ctx.services.ssh;
+  if (connect === null || typeof connect?.open !== 'function') {
+    return failure('ssh/terminal-open-failed', 'No SSH terminal service is available');
+  }
+  const request = {
+    ...ctx.params,
+    channel: channelOf(ctx.client.kind),
+    scope: ctx.scope,
+    ...ctx.authorized.record?.agent === null || ctx.authorized.record?.agent === undefined
+      ? {}
+      : { agent: ctx.authorized.record.agent },
+  };
+  try {
+    const session = await connect.open(request);
+    return ok({ session: openedSession(ctx, session), ...session?.profile === undefined ? {} : { profile: session.profile } });
+  } catch (error) {
+    return failure(sshCode(error, 'ssh/terminal-open-failed'), errorMessage(error));
+  }
+}
+
+/** `ssh.write`（§4.4 D）：输入仲裁（`TerminalInputArbiter`）与命令守卫都在会话对象里，这里只转发。 */
+async function runSshWrite(ctx) {
+  const { sessionId } = ctx.params;
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.writeTerminalInput !== 'function') {
+    return failure('ssh/terminal-write-failed', 'No SSH terminal service is available');
+  }
+  if (resolveSshSession(ctx, sessionId) === null) return notFound(sessionId);
+  try {
+    const result = await service.writeTerminalInput(sessionId, writeBytes(ctx.params), { source: 'human' });
+    const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
+    return ok({ bytesWritten });
+  } catch (error) {
+    return failure(sshCode(error, 'ssh/terminal-write-failed'), errorMessage(error));
+  }
+}
+
+/**
+ * `ssh.exec`（§4.4 D）：PTY 合并流——`stderr` 恒空、`stdout` 是命令区间的屏幕增量；
+ * 退出码未知时 `exitCodeKnown:false` / `exitCode:null`。单飞由会话的 agent 租约保证。
+ */
+async function runSshExec(ctx) {
+  const { sessionId, command } = ctx.params;
+  const session = resolveSshSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
+  const maxChars = ctx.params.maxChars ?? TIMEOUTS.SSH_EXEC_MAX_CHARS;
+  try {
+    const outcome = await execCommand({
+      session,
+      command,
+      timeoutMs: ctx.params.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
+      sentinel: ctx.params.sentinel,
+      maxRows: DEFAULT_MAX_ROWS,
+      maxChars,
+      signal: ctx.signal,
+    });
+    const screen = screenPayload(outcome.screen, { maxChars });
+    return ok({
+      stdout: screen.lines.join('\n'),
+      stderr: '',
+      exitCode: Number.isInteger(outcome.exitCode) ? outcome.exitCode : null,
+      exitCodeKnown: outcome.exitCodeKnown === true,
+      completion: outcome.completion,
+      screen,
+    });
+  } catch (error) {
+    return failure(sshCode(error, 'ssh/exec-failed'), errorMessage(error));
+  }
+}
+
+/** `ssh.snapshot`（§4.4 D，M11）：形状与 `host/ssh-tool.js` 的 `screenPayload` 一致。 */
+async function runSshSnapshot(ctx) {
+  const { sessionId, maxRows, maxChars } = ctx.params;
+  const session = resolveSshSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
+  if (typeof session.getScreenSnapshot !== 'function') {
+    return failure('ssh/screen-unavailable', `会话 ${sessionId} 没有终端屏幕`);
+  }
+  try {
+    const snapshot = await session.getScreenSnapshot({ maxRows, maxChars });
+    return ok(screenPayload(snapshot, { maxRows, maxChars }));
+  } catch (error) {
+    return failure(sshCode(error, 'ssh/snapshot-failed'), errorMessage(error));
+  }
+}
+
+/** `ssh.read`（§4.4 D）：`screen` 读可见屏幕，`transcript` 读行日志。 */
+async function runSshRead(ctx) {
+  const { sessionId, limit } = ctx.params;
+  const mode = ctx.params.mode ?? 'screen';
+  const session = resolveSshSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
+  const maxLines = Number.isInteger(limit) ? limit : DEFAULT_MAX_ROWS;
+  try {
+    if (mode === 'transcript') {
+      const snapshot = typeof session.getSnapshot === 'function' ? session.getSnapshot() : null;
+      const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
+      const text = lines.map((line) => (typeof line?.text === 'string' ? line.text : String(line ?? '')))
+        .slice(-maxLines)
+        .join('\n');
+      return ok({ mode: 'transcript', text, truncated: lines.length > maxLines });
+    }
+    if (typeof session.getScreenSnapshot !== 'function') {
+      return failure('ssh/screen-unavailable', `会话 ${sessionId} 没有终端屏幕`);
+    }
+    const snapshot = await session.getScreenSnapshot({ maxRows: maxLines });
+    const screen = screenPayload(snapshot, { maxRows: maxLines });
+    return ok({ mode: 'screen', text: screen.lines.join('\n'), truncated: screen.truncated });
+  } catch (error) {
+    return failure(sshCode(error, 'ssh/read-failed'), errorMessage(error));
+  }
+}
+
+/** `ssh.wait`（§4.4 D）：等屏幕出现 `pattern`（正则）；到点是 `ssh/wait-timeout`，不是成功。 */
+async function runSshWait(ctx) {
+  const { sessionId, pattern } = ctx.params;
+  const session = resolveSshSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
+  const startedAt = ctx.now();
+  try {
+    const outcome = await waitForTerminal({
+      session,
+      screenRegex: pattern ?? null,
+      idleMs: pattern === undefined ? 250 : null,
+      timeoutMs: ctx.params.timeoutMs ?? TIMEOUTS.SSH_WAIT_MAX_MS,
+      maxRows: DEFAULT_MAX_ROWS,
+      maxChars: DEFAULT_MAX_CHARS,
+      signal: ctx.signal,
+    });
+    const screen = screenPayload(outcome.screen, { maxChars: DEFAULT_MAX_CHARS });
+    return ok({ matched: true, text: screen.lines.join('\n'), elapsedMs: ctx.now() - startedAt });
+  } catch (error) {
+    return failure(sshCode(error, 'ssh/wait-failed'), errorMessage(error), { details: errorDetails(error) });
+  }
+}
+
+/** `ssh.interrupt`（§4.4 D）：发一次 Ctrl+C 字节；不幂等。 */
+async function runSshInterrupt(ctx) {
+  const { sessionId } = ctx.params;
+  const session = resolveSshSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
+  try {
+    await session.write(Buffer.from([0x03]), { source: 'human', kind: 'key', keys: ['Ctrl+C'], control: true });
+    return ok({ ctrlC: true });
+  } catch (error) {
+    return failure(sshCode(error, 'ssh/interrupt-failed'), errorMessage(error));
+  }
+}
+
+/** `ssh.resize`（§4.4 D）：同尺寸无副作用（会话对象自己判）。 */
+function runSshResize(ctx) {
+  const { sessionId, cols, rows } = ctx.params;
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.resizeTerminal !== 'function') {
+    return failure('ssh/resize-failed', 'No SSH terminal service is available');
+  }
+  if (resolveSshSession(ctx, sessionId) === null) return notFound(sessionId);
+  try {
+    const result = service.resizeTerminal(sessionId, cols, rows);
+    return ok({
+      cols: Number.isInteger(result?.cols) ? result.cols : cols,
+      rows: Number.isInteger(result?.rows) ? result.rows : rows,
+    });
+  } catch (error) {
+    return failure(sshCode(error, 'ssh/resize-failed'), errorMessage(error));
+  }
+}
+
+/** `logs.read`（§4.4 E）：按 `offsetBytes` 分页读，不整份入内存；作用域来自令牌。 */
+async function runLogsRead(ctx) {
+  const archive = ctx.services.logs?.archive;
+  if (archive === null || typeof archive?.read !== 'function') {
+    return failure('session/log-archive-unavailable', '日志归档不可用');
+  }
+  try {
+    return ok(await archive.read({
+      projectKey: projectKeyOf(ctx),
+      sessionId: ctx.params.sessionId,
+      ...ctx.params.directoryName === undefined ? {} : { directoryName: ctx.params.directoryName },
+      ...ctx.params.offsetBytes === undefined ? {} : { offsetBytes: ctx.params.offsetBytes },
+      ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
+    }));
+  } catch (error) {
+    return serviceFailure(error, 'logs/read');
+  }
+}
+
+/**
+ * `logs.prune`（§4.4 E，v4-D 写死）：作用域**永不为 global**——项目级令牌只能是绑定项目；
+ * root 未给 `projectKey` 落 `uncategorized`。`pruneAllProjects()` 只由定时清理调用，不是本动作。
+ */
+async function runLogsPrune(ctx) {
+  const archive = ctx.services.logs?.archive;
+  if (archive === null || typeof archive?.prune !== 'function') {
+    return failure('session/log-archive-unavailable', '日志归档不可用');
+  }
+  const projectKey = projectKeyOf(ctx);
+  return ok(await archive.prune({
+    projectKey,
+    ...ctx.params.days === undefined ? {} : { days: ctx.params.days },
+    ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
+    dryRun: ctx.params.dryRun === true,
+    // 活动会话由服务给：动作层不许猜"哪些还开着"。
+    activeSessionIds: typeof ctx.services.sessions?.listOpenSessionIds === 'function'
+      ? ctx.services.sessions.listOpenSessionIds()
+      : [],
+  }));
+}
+
+/** `ssh.archive.get`（§4.4 E）：可见性按**归档记录自己的 `projectKey`** 判，不看活动会话。 */
+async function runSshArchiveGet(ctx) {
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.getSshTerminalArchive !== 'function') {
+    return failure('ssh/archive-unavailable', 'No SSH terminal archive service is available');
+  }
+  const { sessionId } = ctx.params;
+  let archive;
+  try {
+    archive = await service.getSshTerminalArchive(sessionId);
+  } catch (error) {
+    return failure('ssh/archive-failed', errorMessage(error));
+  }
+  if (archive === null || archive === undefined) return failure('ssh/archive-not-found', `没有会话 ${sessionId} 的归档`);
+  if (!entryVisible(archive, ctx.scope)) return failure('ssh/archive-not-found', `没有会话 ${sessionId} 的归档`);
+  return ok({ archive });
+}
+
+/** `ssh.archive.now`（§4.4 E，N16）：只写归档记录、**不关闭会话**；内容按当次屏幕重建。 */
+async function runSshArchiveNow(ctx) {
+  const { sessionId } = ctx.params;
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.archiveSshTerminal !== 'function') {
+    return failure('ssh/archive-unavailable', 'No SSH terminal archive service is available');
+  }
+  if (resolveSshSession(ctx, sessionId) === null) return notFound(sessionId);
+  try {
+    const archive = await service.archiveSshTerminal(sessionId);
+    return ok({
+      archived: true,
+      sessionId,
+      name: typeof archive?.name === 'string' ? archive.name : '',
+      lines: Array.isArray(archive?.lines) ? archive.lines.length : 0,
+    });
+  } catch (error) {
+    // 存档失败只认 ssh/ 一族：别的码是宿主自己的，报出来会误导成传输问题。
+    return failure(serviceErrorCode(error, 'ssh/archive-failed', ERROR_CODE_FAMILIES.ssh), errorMessage(error));
+  }
+}
+
+/** `ports.list`（§4.4 F）：`inUse` 判据不变——只有真正占着端口的四种状态才算。 */
+async function runPortsList(ctx) {
+  const catalog = ctx.services.catalog;
+  if (catalog === null || typeof catalog?.list !== 'function') return failure('port/list-failed', 'No port catalog is available');
+  const ports = await catalog.list({ signal: ctx.signal, peer: null });
+  const holdingStates = new Set(['connected', 'connecting', 'flashing', 'resuming']);
+  // 占口是主机事实：读全机会话不经过动作层的 scope（这是端口占用判定，不是"调用方看得见什么"）。
+  const sessions = typeof ctx.services.sessions?.listSessions === 'function'
+    ? ctx.services.sessions.listSessions({ scope: GLOBAL_SCOPE })
+    : [];
+  const busy = new Set();
+  for (const info of Array.isArray(sessions) ? sessions : []) {
+    if (info?.transport === 'ssh' || !holdingStates.has(info?.state)) continue;
+    if (typeof info.path === 'string' && info.path !== '') busy.add(info.path);
+  }
+  return ok({ ports: (Array.isArray(ports) ? ports : []).map((port) => ({ ...port, inUse: busy.has(port.path) })) });
+}
+
+/** `ssh.guard.get`（§4.4 F）：守卫快照原样。 */
+function runGuardGet(ctx) {
+  const guard = ctx.services.guard;
+  if (guard === null || typeof guard?.snapshot !== 'function') return failure('ssh/guard-unavailable', 'SSH 命令守卫不可用');
+  return ok({ guard: guard.snapshot() });
+}
+
+/** `ssh.guard.set`（§4.4 F）：整份覆盖，未给的类保持原值（`host/ssh-command-guard.js` 的 `update`）。 */
+function runGuardSet(ctx) {
+  const guard = ctx.services.guard;
+  if (guard === null || typeof guard?.update !== 'function') return failure('ssh/guard-unavailable', 'SSH 命令守卫不可用');
+  const patch = {};
+  if (ctx.params.enabled !== undefined) patch.enabled = ctx.params.enabled;
+  if (ctx.params.custom !== undefined) patch.custom = ctx.params.custom;
+  try {
+    return ok({ guard: guard.update(patch) });
+  } catch (error) {
+    return failure('ssh/guard-save-failed', errorMessage(error));
+  }
+}
+
+/**
+ * 档案类动作的公共壳（§4.4 F）：服务缺席一个码、抛错一个包装、返回键一个形状。
+ *
+ * 错误判据只有一个：`profileServiceErrorCode()` 的 `ssh/` 粗前缀 + 一处 fallback（陷阱一）。
+ */
+async function profileCall(ctx, _label, method, key) {
+  const service = ctx.services.profiles;
+  if (service === null || typeof service?.[method] !== 'function') {
+    return failure('ssh/profile-service-unavailable', 'SSH 档案服务不可用');
+  }
+  try {
+    const values = await service[method](profileValues(ctx));
+    return key === null ? ok(values) : ok({ [key]: values });
+  } catch (error) {
+    return profileFailure(error);
+  }
+}
+
+/** 客户端种类 → 会话元数据里的 channel（`host/session-origin.js` 的既有映射）。 */
+function channelOf(kind) {
+  if (kind === 'shell') return 'panel';
+  if (kind === 'cli') return 'cli';
+  return 'tool';
+}
+
+/** §3.5：名字 trim 后 1–40、去 C0/C1 控制字符与 U+007F；空串/纯空白是 `null`（拒绝）。 */
+function cleanName(value) {
+  if (typeof value !== 'string') return null;
+  const stripped = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
+  if (stripped === '' || stripped.length > 40) return null;
+  return stripped;
+}
 
 /**
  * 一次动作的完整参数校验：整体形状 + 逐个参数（顺序与 §4.4 表一致，只报第一个问题）。
