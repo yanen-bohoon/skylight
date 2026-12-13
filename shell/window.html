@@ -107,7 +107,10 @@
     <span class="sh-spacer"></span>
     <button type="button" class="sh-icon-btn" title="布局" aria-label="布局">⧉</button>
     <button type="button" class="sh-icon-btn" title="设置" aria-label="设置">⚙</button>
-    <button type="button" class="sh-icon-btn" id="sh-power" title="退出主机" aria-label="退出主机">⏻</button>
+    <!-- U29：P6 关闭主机（⏻ 与窗口 × 同一个确认）的挂载点；按钮由 ui/shutdown 装配处接管。 -->
+    <div class="sh-quit-mount" id="sh-quit-slot" data-sh-quit-mount="true">
+      <button type="button" class="sh-icon-btn" id="sh-power" title="退出主机" aria-label="退出主机">⏻</button>
+    </div>
   </header>
   <div class="sh-main">
     <aside class="sh-sidebar" id="sh-sidebar" data-dsl-shell-sidebar="true">

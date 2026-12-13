@@ -11,6 +11,7 @@ import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
 import { createNewSessionController, renderNewSessionSheet } from './new-session.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
+import { createShutdownSurface, renderShutdownSheet, SHUTDOWN_PHASE, SHUTDOWN_TEXT } from './shutdown.js';
 import { renderTerminalPane, syncPaneActionRows } from './terminal-view.js';
 import { createSessionTreeView } from './tree.js';
 import { activeSearchInput } from './ui-state.js';
@@ -446,6 +447,19 @@ function openShellNewSession(connectionSeam, start = null) {
   return shellNewSession;
 }
 
+/**
+ * U29：P6 关闭主机的装配（模块级一份）。⏻ 与窗口 × 进的是**同一份**状态机——窗口 × 由
+ * `shell/main.mjs`（U24 钩子）拦下来后调 `open`，与 ⏻ 完全同一条路；这里只做 ⏻ 的挂载。
+ *
+ * `closeWindow` 由壳注入（有 `window.close` 才给）：`host.stopped` 之后才调它（F9 步 5）。
+ */
+let shellShutdown = null;
+
+function shellShutdownSurface(connectionSeam, closeWindow) {
+  if (shellShutdown === null) shellShutdown = createShutdownSurface({ connectionSeam, onCloseRequest: () => closeWindow?.() });
+  return shellShutdown;
+}
+
 function SerialLogPanel(props) {
   const t = props && typeof props.t === 'function' ? props.t : FALLBACK_TRANSLATE;
   const portModel = props && props.model
@@ -476,6 +490,17 @@ function SerialLogPanel(props) {
     : (props && typeof props.dshSessionId === 'string' && props.dshSessionId !== ''
       ? props.dshSessionId
       : null);
+  // U29：有了接缝才有关主机的界面——没有接缝时 ⏻ 不会假装退出（P6 照样能开，但发不出请求）。
+  const quittingSeam = shellSeam !== null && typeof shellSeam.rpc === 'function' ? shellSeam : null;
+  const quittingSurface = quittingSeam === null ? null : shellShutdownSurface(quittingSeam, () => {
+    // `host.stopped` 之后才走到这里（F9 步 5）：壳里 `window.close` 是窗口关闭，不是杀主机。
+    if (typeof window !== 'undefined' && typeof window.close === 'function') window.close();
+  });
+  useEffectSafe(() => {
+    // 事件面只在挂了关主机界面时才订阅：首帧 `sessions.reset` 就是剪断范围。
+    if (quittingSurface === null) return undefined;
+    return quittingSurface.subscribeEvents();
+  }, [quittingSurface]);
   useEffectSafe(() => {
     // Let the conversation switch paint before the workbench re-scopes itself.
     // Doing this in the effect body made the panel's list refresh compete with
@@ -494,6 +519,14 @@ function SerialLogPanel(props) {
     : null;
   const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
   const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+  // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
+  const quittingModel = quittingSurface === null ? null : quittingSurface.model;
+  const quittingSnapshot = useSync !== null && quittingModel !== null
+    ? useSync(quittingModel.subscribe, quittingModel.getSnapshot)
+    : (quittingModel === null ? null : quittingModel.getSnapshot());
+  // 退出中：P0 整体只读 + 顶栏「正在退出」（UI §4.7 / §8 状态矩阵 P0 行）。
+  const quitting = quittingSnapshot !== null
+    && (quittingSnapshot.phase === SHUTDOWN_PHASE.stopping || quittingSnapshot.phase === SHUTDOWN_PHASE.stoppingFailed);
   const logRefs = useRefSafe(null);
   const cliRefs = useRefSafe(null);
   const composerRefs = useRefSafe(null);
@@ -585,16 +618,47 @@ function SerialLogPanel(props) {
   const appClasses = ['dsl-app'];
   if (logSnapshot.railCollapsed === true) appClasses.push('dsl-sidebar-collapsed');
   if (logSnapshot.sendMode === 'cli') appClasses.push('dsl-send-cli');
+  // 退出中：整块不透明 55% 且不吃指针事件（UI §4.1 P0「只读」）；弹层浮在上面，它的按钮仍可点。
+  if (quitting) appClasses.push('dsl-quitting');
+  const quitActions = {
+    cancel: () => quittingModel.cancel(),
+    quit: () => { void quittingModel.requestShutdown(); },
+    retry: () => { void quittingModel.requestShutdown(); },
+  };
   return h('section', {
     className: 'dsl-panel',
     'aria-label': t('title'),
     'data-dsl-send-mode': logSnapshot.sendMode,
+    'data-dsl-quitting': quitting ? 'true' : undefined,
     ref: node => { panelRootRef.current = node; },
     onKeyDown: event => handlePanelKeyDown(event, t, logModel, logSnapshot),
   },
     h('style', null, PANEL_CSS),
+    h('style', null, QUIT_CSS),
     h('div', { className: appClasses.join(' ') },
       renderAppbar(t, logSnapshot, logModel),
+      // U29：P0 顶栏 ⏻（UI §4.1 / F9 步 1）。`starting` 禁用；`error/stopped` 进 P12，不开 P6。
+      quittingSurface === null
+        ? null
+        : h('div', { className: 'dsl-quit-bar' },
+          quitting
+            ? h('span', { className: 'dsl-quit-banner', role: 'status', 'data-dsl-quit-banner': 'true' }, QUITTING_BANNER)
+            : null,
+          h('button', {
+            type: 'button',
+            className: 'dsl-header-button dsl-quit-power',
+            title: quittingSnapshot.hostState === 'starting' ? '正在启动' : '退出主机',
+            'aria-label': '退出主机',
+            'data-dsl-quit-power': 'true',
+            'data-dsl-quit-host-state': quittingSnapshot.hostState,
+            disabled: quitting,
+            onClick: () => {
+              void quittingSurface.refresh().then(() => {
+                // 有会话时 `refresh` 已经把它们交给了弹层；无会话时也照样开弹层（UI §4.7「无会话」）。
+                quittingSurface.enter('power');
+              });
+            },
+          }, '⏻')),
       h('div', { className: 'dsl-workspace' },
         // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
         // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
@@ -643,9 +707,21 @@ function SerialLogPanel(props) {
       renderArchiveSheet(t, logSnapshot, logModel),
       renderHistoryBrowser(t, logSnapshot, logModel),
       renderLogViewer(t, logSnapshot, logModel),
+      // U29：P6 / P12 是整页浮层，和上面几个弹层同一处挂载（退出中它自己挡掉关闭）。
+      quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),
     ),
   );
 }
+
+/** P0 顶栏「正在退出」（UI §4.1 只读行 / §8 状态矩阵）；与 P6 的进度文案分开，不抢词。 */
+const QUITTING_BANNER = '正在退出';
+
+/** U29：只读态与顶栏 ⏻ 的两条样式（其余都在 `shutdown.js` 的行内样式里）。 */
+const QUIT_CSS = `
+.dsl-quit-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.dsl-quit-banner { color: var(--dsw-alias-state-warn-primary); font-size: 12px; }
+.dsl-app.dsl-quitting { opacity: .55; pointer-events: none; }
+`;
 
 const HEADER_CSS = `
 .dsl-header-button {

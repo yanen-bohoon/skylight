@@ -87,6 +87,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'ui/new-session',
     file: 'client-src/ui/new-session.js',
   }),
+  // U29：P6 关闭主机确认 + 退出中状态机 + P12 停止态。面板的生成区读它的
+  // `createShutdownSurface` / `renderShutdownSheet`，所以排在 `ui/panel` 之前。
+  Object.freeze({
+    id: 'ui/shutdown',
+    file: 'client-src/ui/shutdown.js',
+  }),
   Object.freeze({
     id: 'ui/panel',
     file: 'client-src/ui/panel.js',
