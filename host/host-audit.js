@@ -100,20 +100,24 @@ const MAX_DETAIL_TEXT = 256;
  */
 export const HOST_AUDIT_DETAIL_KEYS = Object.freeze(['rule', 'usage', 'command', 'bytesWritten', 'port', 'reason']);
 
-const HOST_AUDIT_ERROR_CODE = 'host/validation-failed';
-
-/** 审计错误：`host/` 族（§4.6），写盘失败不改变已经发生的动作。 */
+/**
+ * 审计存储错误：**内部错误，没有 `code`**。
+ *
+ * §4.6 的 host 码表是冻结的，写盘失败不在表里，所以它不能带码——带了就等于给 `/rpc`
+ * 信封开了一个表外的口子。动作层必须捕获它并只记日志：写盘失败不改变已经发生的动作，
+ * 绝不把它放进 `/rpc` 信封。
+ */
 export class HostAuditError extends Error {
-  constructor(code, message, details = {}) {
+  constructor(message, details = {}) {
     super(message);
     this.name = 'HostAuditError';
-    this.code = code;
     this.details = details;
   }
 }
 
+/** 审计入参非法是程序员错误，不是契约错误码：抛 `TypeError`，不带 `code`。 */
 function invalid(message) {
-  return new HostAuditError(HOST_AUDIT_ERROR_CODE, message);
+  return new TypeError(message);
 }
 
 /**
@@ -254,7 +258,7 @@ function emptyDocument() {
 
 function assertDocumentShape(document) {
   if (document.version !== DOCUMENT_VERSION || !Array.isArray(document.entries)) {
-    throw new HostAuditError('host/audit-corrupt', 'Host audit storage is corrupt');
+    throw new HostAuditError('Host audit storage is corrupt');
   }
   return { version: DOCUMENT_VERSION, entries: document.entries.slice(-HOST_AUDIT_RING_SIZE) };
 }
@@ -289,7 +293,7 @@ export class HostAuditLog {
     try {
       document = await this.#documents.read();
     } catch {
-      throw new HostAuditError('host/audit-unavailable', 'Host audit storage is unavailable');
+      throw new HostAuditError('Host audit storage is unavailable');
     }
     return document === undefined ? emptyDocument() : assertDocumentShape(document);
   }
@@ -316,7 +320,7 @@ export class HostAuditLog {
       try {
         await this.#documents.write(document);
       } catch {
-        throw new HostAuditError('host/audit-unavailable', 'Host audit storage is unavailable');
+        throw new HostAuditError('Host audit storage is unavailable');
       }
       return { ...entry };
     };
