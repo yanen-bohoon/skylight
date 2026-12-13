@@ -9,6 +9,7 @@ import { PANEL_CSS } from '../lib/panel-css.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
 import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
+import { createNewSessionController, renderNewSessionSheet } from './new-session.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
 import { renderTerminalPane, syncPaneActionRows } from './terminal-view.js';
 import { createSessionTreeView } from './tree.js';
@@ -418,9 +419,31 @@ function handlePanelKeyDown(event, t, logModel, snapshot) {
  */
 let shellTreeView = null;
 
-function shellSessionTree(connectionSeam) {
+function shellSessionTree(connectionSeam, props = {}) {
   if (shellTreeView === null) shellTreeView = createSessionTreeView({ React, render: h });
-  return shellTreeView({ connectionSeam });
+  return shellTreeView({ connectionSeam, ...props });
+}
+
+/**
+ * U26：P3 新建会话的装配（模块级一份，和树一样延迟创建）。
+ *
+ * 弹层自己不订阅树：树快照由 U25 那一份经 `rememberTree` 递进来，提交走同一条接缝
+ * （`connectionSeam.rpc`，信封由 U23 组），所以这里只做接线——入口 → `open`、创建 →
+ * `submit`、回执 → `markReply`。乐观行与「打开中」提示由树行承接。
+ */
+let shellNewSession = null;
+let shellNewSessionTree = [];
+
+function rememberTree(sessions) {
+  shellNewSessionTree = Array.isArray(sessions) ? sessions : [];
+  return shellNewSessionTree;
+}
+
+function openShellNewSession(connectionSeam, start = null) {
+  if (shellNewSession === null) shellNewSession = createNewSessionController(connectionSeam);
+  // 分支「在此新建」带自己的分支；树头 [+ 新建] 没有起点，弹层默认取树当前选区（UI §1.5）。
+  shellNewSession.open({ tree: shellNewSessionTree, preselect: start === null ? null : `${start.project}／${start.agent}` });
+  return shellNewSession;
 }
 
 function SerialLogPanel(props) {
@@ -577,7 +600,38 @@ function SerialLogPanel(props) {
         // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
         shellSeam === null
           ? renderRail(t, logSnapshot, portSnapshot, logModel)
-          : shellSessionTree(shellSeam),
+          : shellSessionTree(shellSeam, {
+            // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
+            onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
+            onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
+          }),
+        // 弹层是整页浮层：挂在标签区之后、面板之内，任何入口打开都画在同一处。
+        shellNewSession !== null && shellNewSession.getSnapshot().open === true
+          ? renderNewSessionSheet(shellNewSession.getSnapshot(), {
+            h,
+            ports: portSnapshot.ports,
+            profiles: logSnapshot.sshProfiles ?? [],
+            actions: {
+              setField: (key, value) => shellNewSession.setField(key, value),
+              setBranch: (value) => shellNewSession.setBranch(value),
+              setType: (type) => shellNewSession.setType(type),
+              cancel: () => shellNewSession.close(),
+              refreshPorts: () => { void portModel.refresh(); },
+              toggleAdvanced: () => {},
+              create: () => {
+                void shellNewSession.submit({ ports: portSnapshot.ports }).then((result) => {
+                  // 失败：弹层自己保留错误条（不关），树上那条乐观行就地转错。
+                  if (result.ok !== true && result.entry !== undefined) {
+                    shellNewSession.markReply(result.entry.opId, { state: 'error', error: result.error });
+                  } else if (result.ok === true && result.entry !== undefined) {
+                    // 成功了就清 pending（事件面随后把乐观行换成真行）。
+                    shellNewSession.markReply(result.entry.opId, { state: 'open' });
+                  }
+                });
+              },
+            },
+          })
+          : null,
         renderTerminal(t, logSnapshot, portSnapshot, logModel, focusSearch, {
           logRefs: logRefs.current,
           cliRefs: cliRefs.current,
