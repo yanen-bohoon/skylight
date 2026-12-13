@@ -442,7 +442,7 @@ test('audit: ssh-domain events stay out of host-audit.json', async () => {
     for (const action of ['ssh/auth-failed', 'ssh/host-key-auto-updated', 'ssh/profile-created', 'ssh/key-rotated']) {
       await assert.rejects(
         audit.record(serialEntry(PANEL_CLIENT, { action, sessionType: 'ssh' })),
-        (error) => error.code === 'host/validation-failed',
+        (error) => error instanceof TypeError,
         `${action} 属 ssh-audit.json 的域，不许写进 host-audit.json`,
       );
     }

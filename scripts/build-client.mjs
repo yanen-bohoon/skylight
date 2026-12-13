@@ -75,6 +75,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'ui/cards',
     file: 'client-src/ui/cards.js',
   }),
+  // U25：P1 会话树（三层树 + 未分类 + 聚合徽标）。它在 `ui/panel` 之前登记：
+  // 面板的生成区读 `createSessionTreeView`，两边共用一个 factory 作用域。
+  Object.freeze({
+    id: 'ui/tree',
+    file: 'client-src/ui/tree.js',
+  }),
   Object.freeze({
     id: 'ui/panel',
     file: 'client-src/ui/panel.js',
