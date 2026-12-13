@@ -186,8 +186,15 @@ test('transport: the hand-written half hands the model the seam, not a carrier',
   const seamOption = assembly.slice(0, assembly.indexOf('});'));
   assert.match(seamOption, /^[ \t]*transport[ \t]*:[ \t]*transportSeam[ \t]*,[ \t]*$/m,
     'the assembly must pass the seam as `transport`');
+  // 壳模式（U33 B1/B4）：从 preload 的 `connect()` 内核建 **lib/transport 那份 seam**
+  // （信封、首帧、游标、每会话一条都在那里判），不是把内核原样递给模型。
   assert.ok(
-    /const transportSeam = ctx\.connection\.transport \?\? transport\(\);/.test(bundle),
+    /transportSeam = transport\(ctx\.connection\.kernel\);\s*\n\s*transportSeam\.connect\(\);/.test(bundle),
+    'the shell seam is rebuilt from the preload kernel through lib/transport.js',
+  );
+  // DSH 宿主：接缝来自 host bridge 的 connection.transport，回退到 lib/transport.js。
+  assert.ok(
+    /transportSeam = ctx\.connection\.transport \?\? transport\(\);/.test(bundle),
     'the seam comes from the host bridge on connection.transport, falling back to lib/transport.js',
   );
   for (const banned of ['openWebSocket', "rpc.call('/api'", 'rpc.call("/api"']) {

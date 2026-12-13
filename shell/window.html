@@ -227,7 +227,15 @@
   <!--
     client.js 挪到 </body> 之后：它现在带着令牌桥的样式（§7.5），早于文档结尾执行时
     document.body 还不存在，桥会挂不上去。放在最后仍早于 DOMContentLoaded，骨架不会闪。
+
+    U33 B1：React 与壳侧宿主脚本先于 client.js 加载。宿主脚本（host.mjs）实现真的
+    slots.inject/register，把树 / 会话页 / 退出控件挂到下面的三个槽；client.js 只经
+    window.ioWorkbench 把接缝与 slots 交下去，自己不碰 DOM。vendor/ 里的 UMD 产物
+    是自包含的（react + react-dom production build），页面不需要打包器或外网。
   -->
+  <script src="vendor/react.production.min.js"></script>
+  <script src="vendor/react-dom.production.min.js"></script>
+  <script src="host.mjs"></script>
   <script src="../client.js"></script>
 </body>
 </html>

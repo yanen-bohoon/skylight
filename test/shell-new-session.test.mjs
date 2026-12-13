@@ -381,6 +381,84 @@ test('new: type cards keep their own field values', () => {
 });
 
 // ---------------------------------------------------------------------------
+// U33 收口（U26 评审遗留）：高级折叠项、opId 唯一、缺席超时文案、元组预选
+// ---------------------------------------------------------------------------
+
+test('new: toggleAdvanced really opens the six advanced serial fields (U26 L1)', () => {
+  const model = createNewSessionController(fakeConnection());
+  model.open({ tree: [projection()] });
+  model.setType('serial');
+  // 初始收起：数据位不可见。
+  let tree = renderNewSessionSheet(model.getSnapshot(), { h, ports: ports('COM3') });
+  assert.equal(findNode(tree, (node) => node.props?.['data-sh-new-field'] === 'dataBits'), null, '高级项默认折叠');
+  assert.equal(model.getSnapshot().advanced, false);
+
+  // 开关真的翻快照，渲染跟着出高级项。
+  model.toggleAdvanced();
+  assert.equal(model.getSnapshot().advanced, true);
+  tree = renderNewSessionSheet(model.getSnapshot(), { h, ports: ports('COM3') });
+  const advancedKeys = ['dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr'];
+  for (const key of advancedKeys) {
+    assert.ok(findNode(tree, (node) => node.props?.['data-sh-new-field'] === key), `高级项 ${key} 展开后可见`);
+  }
+  // 展开标记同步给无障碍。
+  const toggle = findNode(tree, (node) => node.props?.['data-sh-new-action'] === 'toggle-advanced');
+  assert.equal(toggle.props['aria-expanded'], 'true');
+
+  // 再关回去；每次打开弹层也回到收起。
+  model.toggleAdvanced();
+  assert.equal(model.getSnapshot().advanced, false);
+  model.toggleAdvanced();
+  model.open({ tree: [projection()] });
+  assert.equal(model.getSnapshot().advanced, false, '重新打开弹层高级项回到收起');
+});
+
+test('new: two opens of the same endpoint get distinct opIds (U26 L2)', async () => {
+  const model = createNewSessionController(fakeConnection());
+  model.open({ tree: [projection()] });
+  model.setType('serial');
+  model.setField('path', 'COM3');
+  const first = await model.submit({ ports: ports('COM3') });
+  assert.equal(first.ok, true);
+  // 第一次成功后弹层关了；第二次是重新打开后的又一轮新建——opId 不许复用
+  //（watch/markReply 都按它定位乐观行）。
+  model.open({ tree: [projection()] });
+  model.setType('serial');
+  model.setField('path', 'COM3');
+  const second = await model.submit({ ports: ports('COM3') });
+  assert.equal(second.ok, true);
+  assert.notEqual(second.entry.opId, first.entry.opId, '同一端点两次新建的 opId 互不相同');
+  assert.equal(model.getSnapshot().optimistic.length, 2, '两条乐观行都在');
+});
+
+test('new: the absence timeout error has its own copy (U26 L4)', () => {
+  // 缺席超时给的不是稳定 ID 那句「间歇设备必须填写稳定 ID」。
+  const broken = validateNewSession(serialForm({ presencePolicy: 'intermittent', stableId: 'usb-1', absenceTimeoutMs: 'not-a-number' }), { ports: ports('COM3') });
+  assert.equal(broken.ok, false);
+  assert.equal(broken.fields.absenceTimeoutMs, NEW_SESSION_TEXT.errors.absenceTimeoutMs);
+  assert.notEqual(broken.fields.absenceTimeoutMs, NEW_SESSION_TEXT.errors.stableId, '不再错用稳定 ID 文案');
+  // 合法值（下拉档位）不报。
+  const fine = validateNewSession(serialForm({ presencePolicy: 'intermittent', stableId: 'usb-1', absenceTimeoutMs: 600000 }), { ports: ports('COM3') });
+  assert.equal(fine.fields.absenceTimeoutMs, undefined);
+});
+
+test('new: a {project, agent} tuple preselects the branch even when names contain ／ (U26 L5.2)', () => {
+  const tree = [
+    projection({ project: 'a／b', agent: 'c／d', id: 'slash', name: 'COM7 #1' }),
+  ];
+  // 旧的字符串写法：`replace('／', '/')` 只换第一个斜杠，全串半角的调用方失配
+  // 回落未分类——这就是 L5.2。
+  const byString = createNewSessionController(fakeConnection());
+  byString.open({ tree, preselect: 'a/b/c/d' });
+  assert.equal(byString.getSnapshot().form.project, '', '字符串写法失配回落未分类（旧行为）');
+  // 元组写法：按 {project, agent} 精确匹配，不再拼/拆分隔符。
+  const byTuple = createNewSessionController(fakeConnection());
+  byTuple.open({ tree, preselect: { project: 'a／b', agent: 'c／d' } });
+  assert.equal(byTuple.getSnapshot().form.project, 'a／b');
+  assert.equal(byTuple.getSnapshot().form.agent, 'c／d');
+});
+
+// ---------------------------------------------------------------------------
 // 渲染：元素字面量当数据读（不碰 DOM）
 // ---------------------------------------------------------------------------
 

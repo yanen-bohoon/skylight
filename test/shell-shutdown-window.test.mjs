@@ -112,9 +112,11 @@ function session(overrides = {}) {
 function fakeSeam({ sessions = [], hostState = 'running' } = {}) {
   const calls = [];
   const listeners = new Set();
+  let eventSubscriptions = 0;
   return {
     calls,
     frames: [],
+    get eventSubscriptions() { return eventSubscriptions; },
     push(frame) {
       for (const listener of [...listeners]) listener({ data: JSON.stringify(frame) });
     },
@@ -127,6 +129,7 @@ function fakeSeam({ sessions = [], hostState = 'running' } = {}) {
       return Promise.resolve({ ok: true, value: { host: { state: hostState }, sessions } });
     },
     events() {
+      eventSubscriptions += 1;
       return {
         socket: {
           addEventListener: (_type, listener) => listeners.add(listener),
@@ -134,6 +137,29 @@ function fakeSeam({ sessions = [], hostState = 'running' } = {}) {
         },
         close() {},
       };
+    },
+  };
+}
+
+/**
+ * B2：关主机界面不再自己开 `/events`——它吃总装转发的同一批帧。
+ * 这份 source 就是生产里 `shell-wiring` 提供的 `{ onFrame, onConnection }` 形状。
+ */
+function framesSource() {
+  const listeners = new Set();
+  return {
+    onFrame(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    onConnection(listener) {
+      const entry = (connection, baseline) => listener(connection, baseline);
+      listeners.add(entry);
+      return () => listeners.delete(entry);
+    },
+    push(frame) {
+      // 与真 socket 同形：`{data: JSON.stringify(frame)}`（onFrame 先解 data 再 JSON.parse）。
+      for (const listener of [...listeners]) listener({ data: JSON.stringify(frame) });
     },
   };
 }
@@ -174,6 +200,7 @@ function wireShell({ choices = [], sessions = [], seam = fakeSeam({ sessions }) 
     onCloseRequest: (request) => closed.push(request),
     onWindowCommand: (command) => sent.push(command),
   });
+  const frames = framesSource();
   surface.subscribeWindow();
   const host = createShellHost({
     argv: ['electron', '.', '--shell=auto'],
@@ -197,7 +224,7 @@ function wireShell({ choices = [], sessions = [], seam = fakeSeam({ sessions }) 
     },
     warn: () => {},
   });
-  return { host, surface, seam, sent, closed, received };
+  return { host, surface, seam, sent, closed, received, frames };
 }
 
 /** `routeClose()` 要主机就绪（`sessions.list` 得先能发出去）：真读一份落盘的发现文件。 */
@@ -217,7 +244,7 @@ async function readyShell(options) {
 // ---------------------------------------------------------------------------
 
 test('rework: window x reaches P6 and the production path really sends host.shutdown', async () => {
-  const { host, surface, seam, closed } = await readyShell({ choices: ['shutdown'], sessions: [session()] });
+  const { host, surface, seam, closed, frames } = await readyShell({ choices: ['shutdown'], sessions: [session()] });
 
   // 主进程侧：窗口 × 问路由 → 人选了「一起关」→ 不是关窗、也不是卡在原地。
   assert.equal(await host.routeClose(), WINDOW_ROUTES.SHUTDOWN);
@@ -225,9 +252,10 @@ test('rework: window x reaches P6 and the production path really sends host.shut
   let snapshot = surface.model.getSnapshot();
   assert.equal(snapshot.phase, SHUTDOWN_PHASE.confirm, '窗口 × 进了 P6 确认');
   assert.equal(snapshot.entry, SHUTDOWN_ENTRY.windowClose);
-  // 剪断清单来自事件面首帧 `sessions.reset`（生产里在面板挂载时就订阅了）。
-  surface.subscribeEvents();
-  seam.push({ v: 1, seq: 1, at: 1, type: 'sessions.reset', data: { sessions: [session()], projectKey: null, head: 1 } });
+  // 剪断清单来自总装转发的首帧 `sessions.reset`（B2：关主机界面不再自己开 /events）。
+  surface.subscribeEvents(frames);
+  assert.equal(seam.eventSubscriptions, 0, '关主机界面不自己开第二条 /events');
+  frames.push({ v: 1, seq: 1, at: 1, type: 'sessions.reset', data: { sessions: [session()], projectKey: null, head: 1 } });
   assert.equal(surface.model.getSnapshot().cut.count, 1, '剪断清单来自主机会话');
 
   // 人点 [退出主机]：生产路径发出 host.shutdown（不带 client.kind，S2 的判据由壳通道定）。
@@ -306,10 +334,11 @@ test('rework: the window channel carries no host action and the shell still has 
 
 test('rework: the renderer receives the window-close entry from the main process channel', async () => {
   // 主进程只发一种消息：让渲染层打开同一个确认。
-  const { host, surface, received, seam } = await readyShell({ choices: ['shutdown'], sessions: [session()] });
-  // 面板挂载时就订阅事件面（首帧 reset 给剪断范围）。
-  surface.subscribeEvents();
-  seam.push({ v: 1, seq: 1, at: 1, type: 'sessions.reset', data: { sessions: [session()], projectKey: null, head: 1 } });
+  const { host, surface, received, seam, frames } = await readyShell({ choices: ['shutdown'], sessions: [session()] });
+  // 面板挂载时就订阅总装转发的事件面（首帧 reset 给剪断范围）。
+  surface.subscribeEvents(frames);
+  frames.push({ v: 1, seq: 1, at: 1, type: 'sessions.reset', data: { sessions: [session()], projectKey: null, head: 1 } });
+  assert.equal(seam.eventSubscriptions, 0, '整壳只有总装那一条 /events（B2）');
   // 真实路径：窗口 × → 主进程路由 → 窗口通道 → 渲染层同一个 open。
   assert.equal(await host.routeClose(), WINDOW_ROUTES.SHUTDOWN);
   assert.equal(received[0].channel, WINDOW_CHANNEL);

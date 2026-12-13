@@ -334,6 +334,7 @@ export function renderTerminalPane({
   composerRefs,
   hidden = false,
   order = undefined,
+  readOnly = false,
 }) {
   const activate = () => {
     if (!active) logModel.activateSession(session.id);
@@ -342,7 +343,8 @@ export function renderTerminalPane({
   const isTerminal = isSsh && session.terminal === true;
   const paneSendMode = isSsh ? 'cli' : sendMode;
   const sendError = sendErrorLabel(t, session);
-  const sendBlocked = session.sendDisabled === true;
+  // B3：崩溃/主机停止时 P0 只读——发送与断连等写操作一律禁用（不只是看起来点了没反应）。
+  const sendBlocked = session.sendDisabled === true || readOnly === true;
   const blockedTitle = action => (session.state === 'ambiguous'
     ? t('presenceAmbiguousBlocked')
     : t('offlineActionBlocked', { action }));
@@ -407,6 +409,7 @@ export function renderTerminalPane({
       className: 'dsl-btn dsl-small',
       'data-dsl-action': 'retry',
       'data-dsl-session-id': session.id,
+      disabled: readOnly === true,
       onClick: () => { void logModel.retrySession(session.id); },
     }, t('retry')),
   );
@@ -618,6 +621,7 @@ export function renderTerminalPane({
           className: 'dsl-btn dsl-small',
           'data-dsl-action': 'refresh-ports',
           'data-dsl-session-id': session.id,
+          disabled: readOnly === true,
           onClick: () => { void logModel.refreshPorts(); },
         }, RefreshGlyph({ size: 13 }), ' ', t('refreshPorts')),
       );
@@ -877,10 +881,11 @@ export function renderTerminalPane({
           'pause',
           `${session.paused ? t('resume') : t('pause')} ${session.path}`,
           session.paused ? h(PlayGlyph, { size: 14 }) : h(PauseGlyph, { size: 14 }),
-          { onClick: () => logModel.togglePause(session.id), pressed: session.paused },
+          { onClick: () => logModel.togglePause(session.id), pressed: session.paused, disabled: readOnly === true },
         ),
         actionButton('clear', `${t('clear')} ${session.path}`, h(ClearGlyph, { size: 14 }), {
           onClick: () => logModel.clear(session.id),
+          disabled: readOnly === true,
         }),
       ),
     ),

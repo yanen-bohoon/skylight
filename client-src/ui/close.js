@@ -114,18 +114,27 @@ export function createCloseController(connection, options = {}) {
     return toastId;
   };
 
-  const dropPending = (sessionId) => {
-    if (snapshot.pending[sessionId] === undefined) return false;
+  // N2（U28 N3）：pending 的收敛必须按 opId——同一会话上一轮的迟到回执/事件不许
+  // 清掉这一轮（第二轮点击会换一个新 opId，槽里只留最新的那一轮）。
+  const isCurrentRound = (sessionId, opId) => {
+    const current = snapshot.pending[sessionId];
+    return current !== undefined && current.opId === opId;
+  };
+
+  const dropPending = (sessionId, opId) => {
+    if (!isCurrentRound(sessionId, opId)) return false;
     const { [sessionId]: _gone, ...rest } = snapshot.pending;
     publish({ pending: Object.freeze(rest) });
     return true;
   };
 
   /** 引擎的超时信号：这里只认 30s「关闭未确认」（resolve 档，引擎已把这轮结束掉）。 */
-  ops.watch((signal) => {
+  const unwatchOps = ops.watch((signal) => {
     if (signal.code !== OPTIMISTIC_SIGNAL.CLOSE_UNCONFIRMED.code) return;
     const sessionId = textValue(signal.sessionId);
     if (sessionId === '' || snapshot.pending[sessionId] === undefined) return;
+    // 上一轮的超时信号迟到：pending 里已经是新一轮（opId 不同）时不许动它。
+    if (textValue(signal.opId) !== '' && snapshot.pending[sessionId].opId !== signal.opId) return;
     const { [sessionId]: _gone, ...pendingRest } = snapshot.pending;
     const { [sessionId]: _old, ...unconfirmedRest } = snapshot.unconfirmed;
     publish({
@@ -181,16 +190,21 @@ export function createCloseController(connection, options = {}) {
         ? result.error
         : null;
       if (succeeded || isNotFound(error)) {
-        dropPending(sessionId);
-        return Object.freeze({ ok: true, removed: true, sessionId, reason: '' });
+        // N2：旧一轮的成功回执照样算它自己收尾，但不许删掉新一轮还在关的行。
+        const current = isCurrentRound(sessionId, began.op.opId);
+        dropPending(sessionId, began.op.opId);
+        return Object.freeze({ ok: true, removed: true, sessionId, reason: '', stale: !current });
       }
-      dropPending(sessionId);
-      const reason = closeReasonOf(error) || CLOSE_TEXT.noReason;
-      publish({
-        failed: Object.freeze({ ...snapshot.failed, [sessionId]: Object.freeze({ reason, at: now() }) }),
-      });
-      toast(CLOSE_TEXT.failed, reason, sessionId);
-      return Object.freeze({ ok: false, removed: false, sessionId, reason });
+      // 迟到的失败回执：只有它仍是当前一轮时才恢复行、弹 toast（N2）。
+      if (dropPending(sessionId, began.op.opId)) {
+        const reason = closeReasonOf(error) || CLOSE_TEXT.noReason;
+        publish({
+          failed: Object.freeze({ ...snapshot.failed, [sessionId]: Object.freeze({ reason, at: now() }) }),
+        });
+        toast(CLOSE_TEXT.failed, reason, sessionId);
+        return Object.freeze({ ok: false, removed: false, sessionId, reason });
+      }
+      return Object.freeze({ ok: false, removed: false, sessionId, reason: closeReasonOf(error) || CLOSE_TEXT.noReason, stale: true });
     },
 
     /**
@@ -205,7 +219,8 @@ export function createCloseController(connection, options = {}) {
       for (const op of cleared) {
         if (op.kind !== OPTIMISTIC_OP.CLOSE) continue;
         const sessionId = textValue(op.sessionId);
-        if (sessionId !== '' && pending[sessionId] !== undefined) {
+        // N2：事件清 pending 也只清它自己那一轮（旧 E7/E9 不许把新一轮的 40% 灰摘掉）。
+        if (sessionId !== '' && pending[sessionId] !== undefined && pending[sessionId].opId === op.opId) {
           delete pending[sessionId];
           changed = true;
         }
@@ -245,6 +260,7 @@ export function createCloseController(connection, options = {}) {
     },
 
     dispose() {
+      unwatchOps();
       ops.reset();
       for (const handle of toastTimers.values()) schedule.clear(handle);
       toastTimers.clear();

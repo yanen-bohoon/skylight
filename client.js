@@ -44,8 +44,17 @@
   function shellStart(entry) {
     const plugin = entry.factory(requireFor(window.requireForIoWorkbench));
     const seam = window.ioWorkbench;
+    const shellMode = seam !== null && typeof seam === 'object' && typeof seam.connect === 'function';
     // 渲染层到主机的唯一接缝：模型只认 rpc/events/stream，壳主进程决定它们怎么走。
-    const shellConnection = { transport: typeof seam?.connect === 'function' ? seam.connect() : undefined };
+    // kernel 是接缝内核（preload 的 connect 结果）；装配处（手写半）用它建
+    // lib/transport 那份 seam（信封、首帧、游标、每会话一条都在那里判）。
+    const shellImpl = shellMode ? seam.connect() : undefined;
+    const shellConnection = {
+      transport: shellImpl,
+      kernel: shellMode ? { connect: () => shellImpl } : undefined,
+    };
+    // 壳侧宿主脚本（shell/host.mjs）实现真的 slots 与顶栏 chip；没有它就不是壳路径。
+    const shellHost = window.ioWorkbenchShell;
     if (typeof plugin?.apply !== 'function') return;
     plugin.apply({
       effect(register) {
@@ -53,9 +62,14 @@
       },
       locale: { bind: () => (key) => key, register: () => {} },
       connection: shellConnection,
-      slots: { inject() {}, register: () => ({}) },
+      slots: shellHost !== null && typeof shellHost === 'object' && shellHost.slots !== null && typeof shellHost.slots === 'object'
+        ? shellHost.slots
+        : { inject() {}, register: () => ({}) },
       sidebarRight: { openTab: () => {} },
       sidebarRightTabs: { register: () => ({}) },
+      windowBridge: shellImpl ?? null,
+      shellChrome: shellHost !== null && typeof shellHost === 'object' ? shellHost.chrome ?? null : null,
+      shell: shellMode && shellHost !== null && typeof shellHost === 'object',
     });
   }
 
@@ -5116,6 +5130,22 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 「未分类」判据（U30 N5 抽出）：空键/缺键 = 未分类，与树同口径。
+     * 菜单启用（有没有可清理的未分类历史）与分组（`historyGroupsOf`）共用这一份，
+     * 不许在界面层再写一遍。
+     */
+    function isUncategorizedEntry(entry) {
+      return entry !== null && typeof entry === 'object'
+        && (entry.projectKey === UNCATEGORIZED_PROJECT_KEY
+          || typeof entry.projectKey !== 'string' || entry.projectKey === '');
+    }
+
+    /** 历史里有没有未分类记录（未分类 ⋯ 菜单第一项的启用判据）。 */
+    function hasUncategorizedEntries(entries) {
+      return (Array.isArray(entries) ? entries : []).some(isUncategorizedEntry);
+    }
+
+    /**
      * P9 历史的分组（U30，UI §4.10）：「未分类」一组 + COM / SSH 两组。
      *
      * 分组与名称只在模型层拼一次，界面照抄——「未分类」的显示名来自 `archiveKeyLabel`，
@@ -5126,10 +5156,8 @@ window.__ModuleLoader__.load({
     function historyGroupsOf(entries, filter = null) {
       const list = Array.isArray(entries) ? entries.filter(entry => entry !== null && typeof entry === 'object') : [];
       // 与树的口径一致（`projectKeyOf`）：空键 = 没有项目 = 未分类，不是第三种分组。
-      const inUncategorized = entry => entry.projectKey === UNCATEGORIZED_PROJECT_KEY
-        || typeof entry.projectKey !== 'string' || entry.projectKey === '';
-      const uncategorized = list.filter(inUncategorized);
-      const rest = list.filter(entry => !inUncategorized(entry));
+      const uncategorized = list.filter(isUncategorizedEntry);
+      const rest = list.filter(entry => !isUncategorizedEntry(entry));
       const groups = Object.freeze([
         Object.freeze({
           key: UNCATEGORIZED_PROJECT_KEY,
@@ -5204,6 +5232,8 @@ window.__ModuleLoader__.load({
       #pruneRunning = false;
       /** P9 的分组过滤（U30）：`UNCATEGORIZED_PROJECT_KEY` = 只显示「未分类」，null = 全部。 */
       #projectFilter = null;
+      /** owner 裁定（U30 N1）：清空未分类期间，归档列表里的未分类行先本地清掉、失败/超时再恢复。 */
+      #uncatArchiveClearing = false;
 
       constructor({
         entries = null,
@@ -5322,6 +5352,9 @@ window.__ModuleLoader__.load({
        */
       archiveRowsFor(entry) {
         if (entry === null || entry === undefined || entry.transport === 'ssh') return Object.freeze([]);
+        // owner 裁定（U30 N1）：清空未分类这一轮在飞时，未分类的落盘行先乐观清掉；
+        // 回执/E15 成功由装配处刷新索引后恢复为真值，失败/超时由 `endUncatArchiveClear` 恢复。
+        if (this.#uncatArchiveClearing && isUncategorizedEntry(entry)) return Object.freeze([]);
         const sessionId = typeof entry.lastSessionId === 'string' ? entry.lastSessionId.trim() : '';
         if (sessionId === '') return Object.freeze([]);
         const matches = Object.values(this.#archiveIndex)
@@ -5385,6 +5418,8 @@ window.__ModuleLoader__.load({
             pruneRunning: this.#pruneRunning,
             // U30：P9 的分组过滤条只认这一个值（null = 没有过滤）。
             filter: this.#projectFilter,
+            // owner 裁定（U30 N1）：未分类清理在飞时归档列表已本地清掉（供界面给禁用/空态）。
+            uncatArchiveClearing: this.#uncatArchiveClearing,
             // 删除台账（持久化）：刷新/新窗口之后仍能说清「为什么没有这个文件」。
             deletedReasons: Object.freeze(Object.fromEntries(this.#deletedReasons)),
           }),
@@ -5506,6 +5541,22 @@ window.__ModuleLoader__.load({
       }
 
       // ──── 落盘日志（item 27）────────────────────────────────────────────────────
+
+      /**
+       * owner 裁定（U30 N1）：清空未分类的乐观面。开始 → 未分类归档行本地清空；
+       * 成功收尾（回执/E15 先到）由装配处刷新索引后 end；失败/超时也要 end 恢复。
+       */
+      beginUncatArchiveClear() {
+        if (this.#disposed || this.#uncatArchiveClearing) return;
+        this.#uncatArchiveClearing = true;
+        this.#onChange();
+      }
+
+      endUncatArchiveClear() {
+        if (this.#disposed || !this.#uncatArchiveClearing) return;
+        this.#uncatArchiveClearing = false;
+        this.#onChange();
+      }
 
       /** 一次 `logs/sessions`：本项目所有会话目录及其文件状态。 */
       async refreshLogArchive() {
@@ -9385,6 +9436,11 @@ window.__ModuleLoader__.load({
       refreshLogSettings = () => this.#historyBrowserModel.settingsSource.refreshSettings();
 
       refreshLogArchive = () => this.#historyBrowserModel.refreshLogArchive();
+
+      /** owner 裁定（U30 N1）：清空未分类期间的归档列表乐观清空 / 恢复。 */
+      beginUncatArchiveClear = () => this.#historyBrowserModel.beginUncatArchiveClear();
+
+      endUncatArchiveClear = () => this.#historyBrowserModel.endUncatArchiveClear();
 
       pruneLogArchive = () => this.#historyBrowserModel.runPrune();
 
@@ -16260,6 +16316,7 @@ window.__ModuleLoader__.load({
       composerRefs,
       hidden = false,
       order = undefined,
+      readOnly = false,
     }) {
       const activate = () => {
         if (!active) logModel.activateSession(session.id);
@@ -16268,7 +16325,8 @@ window.__ModuleLoader__.load({
       const isTerminal = isSsh && session.terminal === true;
       const paneSendMode = isSsh ? 'cli' : sendMode;
       const sendError = sendErrorLabel(t, session);
-      const sendBlocked = session.sendDisabled === true;
+      // B3：崩溃/主机停止时 P0 只读——发送与断连等写操作一律禁用（不只是看起来点了没反应）。
+      const sendBlocked = session.sendDisabled === true || readOnly === true;
       const blockedTitle = action => (session.state === 'ambiguous'
         ? t('presenceAmbiguousBlocked')
         : t('offlineActionBlocked', { action }));
@@ -16333,6 +16391,7 @@ window.__ModuleLoader__.load({
           className: 'dsl-btn dsl-small',
           'data-dsl-action': 'retry',
           'data-dsl-session-id': session.id,
+          disabled: readOnly === true,
           onClick: () => { void logModel.retrySession(session.id); },
         }, t('retry')),
       );
@@ -16544,6 +16603,7 @@ window.__ModuleLoader__.load({
               className: 'dsl-btn dsl-small',
               'data-dsl-action': 'refresh-ports',
               'data-dsl-session-id': session.id,
+              disabled: readOnly === true,
               onClick: () => { void logModel.refreshPorts(); },
             }, RefreshGlyph({ size: 13 }), ' ', t('refreshPorts')),
           );
@@ -16803,10 +16863,11 @@ window.__ModuleLoader__.load({
               'pause',
               `${session.paused ? t('resume') : t('pause')} ${session.path}`,
               session.paused ? h(PlayGlyph, { size: 14 }) : h(PauseGlyph, { size: 14 }),
-              { onClick: () => logModel.togglePause(session.id), pressed: session.paused },
+              { onClick: () => logModel.togglePause(session.id), pressed: session.paused, disabled: readOnly === true },
             ),
             actionButton('clear', `${t('clear')} ${session.path}`, h(ClearGlyph, { size: 14 }), {
               onClick: () => logModel.clear(session.id),
+              disabled: readOnly === true,
             }),
           ),
         ),
@@ -19157,9 +19218,7 @@ window.__ModuleLoader__.load({
           publish({ editing: Object.freeze({ ...snapshot.editing, draft: String(value ?? ''), hint: '' }) });
         },
 
-        /**
-         * Esc：只关编辑器，**不发请求**（UI §4.5）。
-         */
+        /** Esc：只关编辑器，**不发请求**（UI §4.5）。 */
         cancel() {
           if (snapshot.editing === null) return;
           publish({ editing: null });
@@ -19649,6 +19708,9 @@ window.__ModuleLoader__.load({
         unread: entry.unread === true,
         openedBy: textValue(entry.openedBy),
         openedAt: openedAtOf(entry),
+        // N3：乐观行的「打开中 · hint」与失败原因也要跟着节点走，否则渲染层读到 undefined。
+        hint: textValue(entry.hint),
+        reason: textValue(entry.reason),
       });
     }
 
@@ -19937,6 +19999,50 @@ window.__ModuleLoader__.load({
       return renderSessionTree(h, tree, handlers);
     }
 
+    /**
+     * N3（U26 L2）：把新建弹层的乐观行并进树投影（UI §9.1「先画后确认」）。
+     *
+     * 只并 `opening` / `error`：`open` 表示回执已到，真行由事件面投影接管，再画一条就是
+     * 重复行。同 project+agent+name 的真行已经出现时也跳过（ack 比事件先到时的一帧窗口）。
+     * id 用 opId：真行是主机分配的 id，两者不会互相覆盖。
+     */
+    function mergeOptimisticRows(sessions, optimistic) {
+      const list = Array.isArray(sessions) ? sessions : [];
+      const rows = Array.isArray(optimistic) ? optimistic : [];
+      if (rows.length === 0) return list;
+      const realKeys = new Set(list.map((entry) => (
+        `${projectOf(entry)}\u0000${agentOf(entry)}\u0000${treeDisplayName(entry)}`
+      )));
+      const extra = [];
+      for (const row of rows) {
+        if (row === null || typeof row !== 'object' || row.state === 'open') continue;
+        const key = `${projectOf(row)}\u0000${agentOf(row)}\u0000${treeDisplayName(row)}`;
+        if (realKeys.has(key)) continue;
+        extra.push({
+          id: textValue(row.opId),
+          name: treeDisplayName(row),
+          project: projectOf(row),
+          agent: agentOf(row),
+          state: row.state === 'error' ? 'error' : 'opening',
+          openedBy: textValue(row.openedBy) === 'ai' ? 'ai' : 'human',
+          sessionType: row.sessionType === 'ssh' ? 'ssh' : 'serial',
+          path: textValue(row.path),
+          baudRate: Number.isInteger(row.baudRate) ? row.baudRate : 0,
+          host: textValue(row.host),
+          port: Number.isInteger(row.port) ? row.port : 22,
+          user: textValue(row.user),
+          // 刚发起的行排在同项目最前；真实排序只认主机给的 openedAt。
+          openedAt: Number.MAX_SAFE_INTEGER - extra.length,
+          active: false,
+          unread: false,
+          failed: row.failed === true,
+          hint: textValue(row.hint),
+          reason: textValue(row.reason),
+        });
+      }
+      return extra.length === 0 ? list : [...list, ...extra];
+    }
+
     /** 展开记忆的落点：页面上是 localStorage；没有它（单测里 import 本模块）就退成内存表。 */
     function localStorageOf() {
       return typeof localStorage === 'undefined' ? null : localStorage;
@@ -19961,6 +20067,9 @@ window.__ModuleLoader__.load({
      *
      * U28：关闭（P5）同样给一个可注入的 `close` 控制器（包 U31 的乐观引擎），生产里按接缝新建；
      * 30s「关闭未确认」到点由引擎的信号推过来，这里订阅它换一次重画。
+     *
+     * U33：`shellWiring`（`ui/shell-wiring` 的总装）在场时树共享它的 /events 连接，不再自开；
+     * 没有时退回独立路径（自开一条，断线不重连——重连归总装）。
      */
     function createSessionTreeView({ React, render, rename = null, close = null, uncatPrune = null }) {
       const useEffect = typeof React.useEffect === 'function' ? React.useEffect : () => {};
@@ -19973,10 +20082,25 @@ window.__ModuleLoader__.load({
         // 属性名不叫 `seam`：`client.js` 手写半在加载器外壳里有一个同名局部量，生成区借用者守卫
         // 按名字判（`x.seam` 也会命中），所以两边都用 `connectionSeam` 这个不与手写半重名的键。
         const treeSeam = props !== null && typeof props === 'object' ? props.connectionSeam : null;
+        // U33：壳级事件面总装（`ui/shell-wiring` 那一份）。给了它，树就不再自己开 /events，
+        // 只挂总装递进来的同一条连接——断线重连、崩溃横幅、[重试] 都归总装。
+        const shellWiring = props !== null && typeof props === 'object' ? props.shellWiring : null;
+        // U33 B3：画面相位由总装的 `shellViewOf` 递进来（树不自己判状态组合）。
+        const readOnly = props !== null && typeof props === 'object' && props.readOnly === true;
+        const skeleton = props !== null && typeof props === 'object' && props.skeleton === true;
+        // N3（U26 L2）：新建弹层提交后先落一条乐观 opening 行——必须在树里看得见（§9.1 先画后确认）。
+        const optimistic = props !== null && typeof props === 'object' && Array.isArray(props.optimistic)
+          ? props.optimistic
+          : [];
         const [sessions, setSessions] = useState(() => []);
         const [memory] = useState(() => treeMemoryOf(localStorageOf()));
         // 展开记忆不进 React 状态（它住在 localStorage）；每次切换就重画一次。
         const [expansionTick, setExpansionTick] = useState(0);
+        // U28 收口：会话行 ⋯ 菜单（重命名 / 关闭会话）一次只开一份，记的是行 id。
+        const [sessionMenuId, setSessionMenuId] = useState(null);
+        const onSessionMenu = (sessionId) => {
+          setSessionMenuId((current) => (current === sessionId ? null : sessionId));
+        };
         const [renameEditor] = useState(() => (
           rename ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
             ? createRenameEditor(treeSeam)
@@ -19988,17 +20112,40 @@ window.__ModuleLoader__.load({
             : null)
         ));
         // U30：未分类清理控制器同样可注入（测试走假乐观引擎），生产里按接缝新建。
+        // owner 裁定（U30 N1）：清空成功（回执或 E15 先到，含部分失败）由 `onPruned` 通知
+        // 装配处刷新归档索引。控制器只在挂载时建一次而 props 每帧都换——用一只稳定的夹子
+        // （useState 建一次的普通对象）让回调永远读最新的 props。
+        const [latestProps] = useState(() => ({ current: props }));
+        latestProps.current = props;
         const [uncatController] = useState(() => (
           uncatPrune ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
-            ? createUncatPruneController(treeSeam)
+            ? createUncatPruneController(treeSeam, {
+              onPruned: () => {
+                const handler = latestProps.current !== null && typeof latestProps.current === 'object'
+                  && typeof latestProps.current.onUncatPruned === 'function' ? latestProps.current.onUncatPruned : null;
+                if (handler !== null) handler();
+              },
+              // owner 裁定（U30 N1）：清理开始/失败超时由装配处同步乐观面（弹层统计归零已在
+              // 控制器里；归档列表的本地清空/恢复在这里递给模型层）。
+              onPruneStart: () => {
+                const handler = latestProps.current !== null && typeof latestProps.current === 'object'
+                  && typeof latestProps.current.onUncatPruneStart === 'function' ? latestProps.current.onUncatPruneStart : null;
+                if (handler !== null) handler();
+              },
+              onPruneRestore: () => {
+                const handler = latestProps.current !== null && typeof latestProps.current === 'object'
+                  && typeof latestProps.current.onUncatPruneRestore === 'function' ? latestProps.current.onUncatPruneRestore : null;
+                if (handler !== null) handler();
+              },
+            })
             : null)
         ));
 
-        useEffect(() => {
-          if (treeSeam === null || typeof treeSeam !== 'object' || typeof treeSeam.events !== 'function') return undefined;
-          const connection = treeSeam.events({ since: 0, query: { client: 'shell' } });
+        // 一条事件连接上的树侧监听（U33 抽出来的公共半）：挂在谁开的连接上都一样，
+        // 收尾只摘自己的监听器——连接的开关归开它的一方（总装或下面的独立路径）。
+        const attachEvents = (connection) => {
           const socket = connection !== null && typeof connection === 'object' ? connection.socket : null;
-          if (socket === null || typeof socket.addEventListener !== 'function') return undefined;
+          if (socket === null || typeof socket.addEventListener !== 'function') return () => {};
           let first = true;
           const onFrame = (raw) => {
             let frame = raw !== null && typeof raw === 'object' ? raw.data ?? raw : null;
@@ -20033,10 +20180,37 @@ window.__ModuleLoader__.load({
           socket.addEventListener('message', onFrame);
           return () => {
             if (typeof socket.removeEventListener === 'function') socket.removeEventListener('message', onFrame);
-            if (typeof connection.close === 'function') connection.close();
-            if (typeof socket.close === 'function') socket.close();
           };
-        }, [treeSeam]);
+        };
+
+        useEffect(() => {
+          // U33：总装在场就共享它的连接（连重开它都会重新递进来，基线帧也一并补上），
+          // 树不自己开 /events，也不关总装的连接。
+          if (shellWiring !== null && typeof shellWiring === 'object' && typeof shellWiring.onConnection === 'function') {
+            let detach = () => {};
+            const unsubscribe = shellWiring.onConnection((connection, baseline) => {
+              detach();
+              detach = attachEvents(connection);
+              if (baseline !== null && baseline !== undefined) {
+                setSessions((list) => applyTreeFrame(list, baseline));
+              }
+            });
+            return () => {
+              unsubscribe();
+              detach();
+            };
+          }
+          if (treeSeam === null || typeof treeSeam !== 'object' || typeof treeSeam.events !== 'function') return undefined;
+          // 独立路径（无总装）：不传 since，接缝自己的游标从 0 起步、断线续接（§4.5 规则 3）。
+          const connection = treeSeam.events({ query: { client: 'shell' } });
+          const detach = attachEvents(connection);
+          return () => {
+            detach();
+            if (typeof connection.close === 'function') connection.close();
+            const socket = connection !== null && typeof connection === 'object' ? connection.socket : null;
+            if (socket !== null && typeof socket.close === 'function') socket.close();
+          };
+        }, [treeSeam, shellWiring]);
 
         // U28：关闭的三个异步出口（回执、E7/E9、30s 信号）都不在渲染里——订阅控制器换重画。
         useEffect(() => {
@@ -20070,6 +20244,8 @@ window.__ModuleLoader__.load({
           if (typeof props.onNewSession === 'function') props.onNewSession(sessions.slice());
         };
         const activeId = sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.active === true)?.id ?? null;
+        // N3：乐观行（opening/error）并进树；真行一到（同 project+agent+name）就由它接管。
+        const displaySessions = mergeOptimisticRows(sessions, optimistic);
         const renameState = renameEditor === null ? null : renameEditor.getSnapshot();
         // 编辑器出现的那一帧（`editing.key` 变化）之后把输入框全选一次（UI §4.5「输入框全选」）。
         // 放在 effect 里而不是渲染中：ref 挂上 DOM 之后才有 focus/select 可言。
@@ -20079,12 +20255,15 @@ window.__ModuleLoader__.load({
           return undefined;
         }, [renameState === null ? '' : renameState.editing?.key ?? '']);
         return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
-          renderTreeSnapshot(render, sessions, memory, {
+          renderTreeSnapshot(render, displaySessions, memory, {
             onSelect,
             onToggle,
             onNewBranch,
             onNewSession,
             hostRunning: props.hostRunning,
+            // B3：loading 时画 6 行骨架；crashed/host-stopped 时整树只读。
+            skeleton,
+            readOnly,
             ...renameHandlers(renameEditor, () => sessions, setExpansionTick, (session) => {
               // 回执/事件带回的整条投影按 id 并进树（与会话事件同一条 upsert，§4.5 规则 5）。
               setSessions((list) => mergeSessionProjection(list, session));
@@ -20094,6 +20273,8 @@ window.__ModuleLoader__.load({
               setSessions((list) => list.filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== sessionId));
             }),
             ...uncatPruneHandlers(uncatController, props, setExpansionTick),
+            sessionMenuId,
+            onSessionMenu,
           }),
         );
       };
@@ -20172,7 +20353,8 @@ window.__ModuleLoader__.load({
         const entry = entryOf(sessionId);
         if (entry === null) return;
         void closeController.close(entry).then((outcome) => {
-          if (outcome !== null && outcome.removed === true) remove(outcome.sessionId);
+          // N2：上一轮的迟到成功回执不删行、也不摘这一轮的 pending（stale 只用于单飞对账）。
+          if (outcome !== null && outcome.removed === true && outcome.stale !== true) remove(outcome.sessionId);
           bump((value) => value + 1);
         });
         bump((value) => value + 1);
@@ -20232,6 +20414,18 @@ window.__ModuleLoader__.load({
       unreadDot: { width: '6px', height: '6px', borderRadius: '50%', background: 'var(--sh-accent)', flex: '0 0 auto' },
       selected: { background: 'var(--sh-bg-3)', boxShadow: 'inset 2px 0 0 var(--sh-accent)' },
       sessionDot: { width: '6px', height: '6px', borderRadius: '50%', flex: '0 0 auto' },
+      // N3：乐观 opening 行的「打开中」pill（§9.1 三件套之一）。
+      pill: {
+        flex: '0 0 auto',
+        maxWidth: '120px',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+        padding: '0 6px',
+        borderRadius: '999px',
+        background: 'var(--sh-bg-3)',
+        font: 'var(--sh-font-11)',
+      },
       // agent 行内徽标（UI §1.3）：11px、圆角 pill、--sh-bg-3 底，与来源徽标同一档大小。
       agentBadge: {
         flex: '0 0 auto',
@@ -20298,6 +20492,8 @@ window.__ModuleLoader__.load({
       if (node.state === 'opening') classes.push('sh-tree-opening');
       if (node.state === 'closing') classes.push('sh-tree-closing');
       if (node.state === 'error') classes.push('sh-tree-error');
+      // B3：crashed/host-stopped → 整树只读（灰点、菜单/关闭禁用）；行本身仍可见。
+      const readOnly = handlers.readOnly === true;
       const rename = handlers.rename ?? null;
       const editing = rename !== null && rename.editing !== null && rename.editing.sessionId === node.id ? rename.editing : null;
       const pending = editing === null && rename !== null ? (rename.pending[node.id] ?? null) : null;
@@ -20309,8 +20505,8 @@ window.__ModuleLoader__.load({
       const closeFailed = close !== null && close.failed[node.id] !== undefined;
       // 编辑中显示原名（草稿只在输入框里）；保存中才把 pending 记录交给显示层算虚线。
       const shown = renameDisplayOf(node.session, pending === null ? null : { pending: true, name: pending.name });
-      // 三个入口共用一个判据：传整份编辑器快照，保存中/编辑中一律不开（评审 N3）。
-      const canOpen = editing === null && canBeginRename(node.session, rename);
+      // 三个入口共用一个判据：传整份编辑器快照，保存中/编辑中一律不开（评审 N3）；只读时也不开。
+      const canOpen = !readOnly && editing === null && canBeginRename(node.session, rename);
       return rowButton(h, {
         node,
         className: classes.join(' '),
@@ -20324,8 +20520,8 @@ window.__ModuleLoader__.load({
           if (failed) handlers.onClearFailed(node.id);
           if (closeFailed) handlers.onCloseClearFailed(node.id);
         },
-        // 双击名称 = 行内改名入口（UI §4.2 / §4.5）；closing 的行与保存中的行不打开编辑器。
-        onDoubleClick: canOpen ? () => handlers.onRename(node.id, shown.name) : undefined,
+        // 双击名称格 = 行内改名入口（UI §4.2 / §4.5，U27 收口 N6③：双击只认名称文本，
+        // 不再挂在整行上——点徽标、点行尾按钮都不算）。closing 与保存中的行不打开编辑器。
         onKeyDown: (event) => {
           if (!isRenameKey(event)) return;
           if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -20337,16 +20533,42 @@ window.__ModuleLoader__.load({
         style: {
           ...((failed || closeFailed) ? { boxShadow: 'inset 2px 0 0 var(--sh-danger)' } : {}),
           ...(closePending ? { opacity: '0.4' } : {}),
+          // N3：乐观 opening 行 70% 不透明——还没被主机确认（§9.1 三件套）。
+          ...(node.state === 'opening' ? { opacity: '0.7' } : {}),
         },
         children: [
-          h('span', { key: 'dot', className: 'sh-tree-dot', style: { ...TREE_STYLE.sessionDot, background: sessionDotColor(node.state) } }),
+          h('span', {
+            key: 'dot',
+            className: 'sh-tree-dot',
+            // B3：只读时点一律灰（不再用绿/黄暗示还能操作）。
+            style: { ...TREE_STYLE.sessionDot, background: readOnly ? 'var(--sh-border-3)' : sessionDotColor(node.state) },
+          }),
           editing === null
-            ? renderSessionLabel(h, node, shown)
+            ? renderSessionLabel(h, node, shown, canOpen ? () => handlers.onRename(node.id, shown.name) : undefined)
             : renderSessionLabelEditing(h, node, editing, handlers),
           editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
           // U28：关闭中 pill 与 30s 灰字都占名称格之后的位置（UI §11.3 ② / ⑤）。
           closePending ? renderClosingPill(h, node.id) : null,
           closeUnconfirmed ? renderUnconfirmedHint(h, node.id) : null,
+          // N3（U26 L2）：乐观行必须看得见——「打开中」pill；15s 后 hint 变成「仍在打开…」。
+          node.state === 'opening'
+            ? h('span', {
+              key: 'opening',
+              className: 'sh-tree-open-pill',
+              'data-sh-tree-opening': node.id,
+              title: node.hint === '' ? undefined : node.hint,
+              style: { ...TREE_STYLE.pill, color: 'var(--sh-warn)' },
+            }, node.hint === '' ? '打开中' : `打开中 · ${node.hint}`)
+            : null,
+          node.state === 'error' && node.reason !== ''
+            ? h('span', {
+              key: 'open-error',
+              className: 'sh-tree-open-error',
+              'data-sh-tree-open-error': node.id,
+              title: node.reason,
+              style: { ...TREE_STYLE.pill, color: 'var(--sh-danger)' },
+            }, node.reason)
+            : null,
           // 未分类分支没有 agent 层，agent 名只能落在行上（UI §1.3）；有 agent 层时行上的
           // agent 已由上层写出来，不再重复一遍。agent 为空（投影里 agent 为 null）就不画徽标。
           node.agent !== '' && handlers.showAgentBadge === true
@@ -20360,23 +20582,23 @@ window.__ModuleLoader__.load({
             : null,
           h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy)),
           node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
-          // 行尾 ⋯：菜单里第一项是「重命名」（UI §4.2 / §4.5）。closing 时禁用并给 tooltip；
-          // 关闭中的乐观行同样不可点菜单（UI §4.6「中」：40% 不透明，不可点菜单）。
+          // 行尾 ⋯：打开行菜单（重命名 / 关闭会话，UI §4.2 / §4.5 / §4.6，U28 收口 N1）。
+          // closing 时禁用并给 tooltip；关闭中的乐观行同样不可点菜单（UI §4.6「中」）。
           h('button', {
             key: 'menu',
             type: 'button',
             className: 'sh-tree-menu',
             'aria-label': `${shown.name} 菜单`,
             'data-sh-tree-menu': node.nodeKey,
-            // closing 是终态路径，禁用；保存中只是暂时不可开（不给 disabled，否则整行看上去变灰）。
-            disabled: !canRenameSession(node.session) || closePending,
+            // closing 是终态路径，禁用；菜单项内部再按 canOpen / canClose 各自判；只读整行禁用。
+            disabled: readOnly || !canRenameSession(node.session) || closePending,
             title: canRenameSession(node.session) ? undefined : RENAME_TEXT.closingTooltip,
             style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
             onClick: (event) => {
               // 行点击是选中，⋯ 只处理自己的事：不让一次点击同时做两件事。
               if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-              if (!canOpen) return;
-              handlers.onRename(node.id, shown.name);
+              if (readOnly || !canRenameSession(node.session) || closePending) return;
+              handlers.onSessionMenu(node.id);
             },
           }, '⋯'),
           // U28：行尾 × = 关闭会话（无二次确认，UI §4.6）；关闭中禁用（单飞，不叠加请求）。
@@ -20387,11 +20609,11 @@ window.__ModuleLoader__.load({
             'aria-label': CLOSE_TEXT.action,
             title: CLOSE_TEXT.action,
             'data-sh-tree-close': node.id,
-            disabled: closePending || !canCloseSession(node.session),
+            disabled: readOnly || closePending || !canCloseSession(node.session),
             style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
             onClick: (event) => {
               if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-              if (closePending || !canCloseSession(node.session)) return;
+              if (readOnly || closePending || !canCloseSession(node.session)) return;
               handlers.onCloseSession(node.id);
             },
           }, '×'),
@@ -20400,13 +20622,15 @@ window.__ModuleLoader__.load({
     }
 
     /** 静态名称格：保存中挂 1px accent 虚线底边，其余原样（UI §4.5「成功 → 虚线消失」）。 */
-    function renderSessionLabel(h, node, shown) {
+    function renderSessionLabel(h, node, shown, onDoubleClick = undefined) {
       const prefix = `${node.endpointLabel}（${shown.name}）`;
       return h('span', {
         key: 'label',
         className: 'sh-tree-label',
         title: prefix,
         'data-sh-rename-state': shown.pending ? 'pending' : (shown.failed ? 'failed' : 'idle'),
+        // U27 收口 N6③：双击改名只认名称文本；`undefined` = 该行当前不可开（closing/保存中）。
+        onDoubleClick,
         style: { ...TREE_STYLE.label, ...(shown.pending ? RENAME_PENDING_STYLE : {}) },
       }, prefix);
     }
@@ -20422,6 +20646,62 @@ window.__ModuleLoader__.load({
         h('span', { key: 'prefix', className: 'sh-tree-label-prefix' }, `${node.endpointLabel}（`),
         renderRenameEditor(h, editing, handlers.renameActions ?? {}),
         h('span', { key: 'suffix', className: 'sh-tree-label-suffix' }, '）'));
+    }
+
+    /**
+     * 会话行 ⋯ 菜单（U28 收口 N1）：两项——「重命名」（U27 的入口之一）与「关闭会话」
+     * （UI §4.6 与行尾 × 同一条路）。菜单项的禁用判据与行内入口共用同一套谓词，
+     * 不在菜单里另写一份状态机。
+     */
+    function renderSessionMenu(h, node, handlers) {
+      const shown = renameDisplayOf(node.session, null);
+      const readOnly = handlers.readOnly === true;
+      const canRename = !readOnly && canBeginRename(node.session, handlers.rename);
+      const closePending = handlers.close !== null && handlers.close !== undefined
+        && typeof handlers.close.pending === 'object'
+        && handlers.close.pending[node.id] !== undefined;
+      const canClose = !readOnly && canCloseSession(node.session) && !closePending;
+      const menuItem = (key, label, enabled, onClick) => h('button', {
+        key,
+        type: 'button',
+        className: 'sh-tree-session-menu-item',
+        'data-sh-tree-session-menu-item': key,
+        disabled: !enabled,
+        style: {
+          display: 'block',
+          width: '100%',
+          padding: '4px 12px',
+          border: 'none',
+          background: 'transparent',
+          color: enabled ? 'var(--sh-text-1)' : 'var(--sh-text-3)',
+          cursor: enabled ? 'pointer' : 'not-allowed',
+          font: 'var(--sh-font-12)',
+          textAlign: 'left',
+        },
+        onClick: (event) => {
+          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+          if (!enabled) return;
+          handlers.onSessionMenu(node.id);
+          onClick();
+        },
+      }, label);
+      return h('div', {
+        key: `${node.nodeKey}:session-menu`,
+        className: 'sh-tree-session-menu',
+        'data-sh-tree-session-menu': node.id,
+        style: {
+          marginLeft: '36px',
+          background: 'var(--sh-bg-2)',
+          border: '1px solid var(--sh-border-2)',
+          borderRadius: '6px',
+          boxShadow: 'var(--sh-shadow-2)',
+          padding: '4px 0',
+          display: 'flex',
+          flexDirection: 'column',
+        },
+      },
+        menuItem('rename', RENAME_TEXT.menu, canRename, () => handlers.onRename(node.id, shown.name)),
+        menuItem('close', CLOSE_TEXT.action, canClose, () => handlers.onCloseSession(node.id)));
     }
 
     function renderAgentRow(h, node, handlers) {
@@ -20485,6 +20765,9 @@ window.__ModuleLoader__.load({
         onClearFailed: typeof handlers.onClearFailed === 'function' ? handlers.onClearFailed : noop,
         onDismissToast: typeof handlers.onDismissToast === 'function' ? handlers.onDismissToast : noop,
         onRetryToast: typeof handlers.onRetryToast === 'function' ? handlers.onRetryToast : null,
+        // U28 收口：会话行 ⋯ 菜单（重命名 / 关闭会话）一次只开一份。
+        sessionMenuId: handlers.sessionMenuId ?? null,
+        onSessionMenu: typeof handlers.onSessionMenu === 'function' ? handlers.onSessionMenu : noop,
         // U28：关闭会话（行尾 ×）与失败 toast 的两个动作。
         onCloseSession: typeof handlers.onCloseSession === 'function' ? handlers.onCloseSession : noop,
         onCloseClearFailed: typeof handlers.onCloseClearFailed === 'function' ? handlers.onCloseClearFailed : noop,
@@ -20504,10 +20787,15 @@ window.__ModuleLoader__.load({
         rename: handlers.rename ?? null,
         renameActions: handlers.renameActions ?? {},
         close: handlers.close ?? null,
+        // B3：整树只读（行按钮、菜单项、新建入口一起禁用）。
+        readOnly: handlers.readOnly === true,
+        skeleton: handlers.skeleton === true,
       };
       const rows = [];
-      // 树头（UI §4.2）：标题 + [+ 新建] + [历史]。主机未运行时入口禁用（UI §4.4「主机未运行」）。
-      const hostRunning = handlers.hostRunning !== false;
+      // 树头（UI §4.2）：标题 + [+ 新建] + [历史]。主机未运行或整树只读时入口禁用
+      // （UI §4.4「主机未运行」/ §11.8 崩溃只读）。
+      const readOnly = bound.readOnly;
+      const hostRunning = handlers.hostRunning !== false && !readOnly;
       rows.push(h('div', {
         key: 'sh-tree-head',
         className: 'sh-tree-head',
@@ -20526,12 +20814,35 @@ window.__ModuleLoader__.load({
           onClick: () => bound.onNewSession(),
         }, TREE_TEXT.newSession),
       ));
+      // B3：首帧基线未到（loading/connecting）画 6 行骨架，不落空态卡（空态只属于 `empty`）。
+      if (bound.skeleton) {
+        for (let index = 0; index < 6; index += 1) {
+          rows.push(h('div', {
+            key: `sh-tree-skeleton-${index}`,
+            className: 'sh-tree-skeleton-row',
+            'data-sh-tree-skeleton-row': String(index),
+            style: { height: `${TREE_METRICS.sessionRow}px`, paddingLeft: '36px', display: 'flex', alignItems: 'center', gap: '8px' },
+          },
+            h('span', { key: 'dot', style: { width: '6px', height: '6px', borderRadius: '50%', background: 'var(--sh-border-3)', flex: '0 0 auto' } }),
+            h('span', { key: 'bar', style: { height: '8px', width: `${64 + (index % 3) * 18}px`, borderRadius: '4px', background: 'var(--sh-bg-3)' } })));
+        }
+        return h('div', {
+          className: 'sh-tree',
+          role: 'tree',
+          'aria-label': '会话',
+          'data-sh-tree': 'true',
+          'data-sh-tree-skeleton': 'true',
+          style: { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` },
+        }, ...rows);
+      }
       // 共享行序里会话行不带"属于哪一层"的信息，所以按「当前是否在未分类行之下」推一次；
       // 只有未分类之下的会话行才画 agent 行内徽标（§1.3）。
       let underUncategorized = false;
       for (const node of tree.flat) {
         if (node.type === 'session') {
           rows.push(renderSessionRow(h, node, { ...bound, showAgentBadge: underUncategorized }));
+          // U28 收口 N1：⋯ 打开的行菜单（开着的那一份），紧跟在它的行下面。
+          if (bound.sessionMenuId === node.id) rows.push(renderSessionMenu(h, node, bound));
           continue;
         }
         if (node.type === 'agent') {
@@ -20565,10 +20876,12 @@ window.__ModuleLoader__.load({
               className: 'sh-tree-menu',
               'aria-label': `${node.label} 菜单`,
               'data-sh-tree-menu': node.nodeKey,
+              disabled: readOnly,
               style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
               onClick: (event) => {
                 // 行点击是展开/折叠，⋯ 只开菜单：不让一次点击同时做两件事。
                 if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+                if (readOnly) return;
                 // U30：未分类行的 ⋯ 打开清空菜单；项目行仍走 onMenu（菜单语义由接线方定）。
                 if (node.type === 'uncategorized') bound.onUncatMenu();
                 else bound.onMenu(node);
@@ -20609,6 +20922,7 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'sh-tree-empty-new',
             'data-sh-tree-action': 'new-session-empty',
+            disabled: readOnly,
             style: { justifySelf: 'start', border: 'none', background: 'transparent', color: 'var(--sh-accent)', cursor: 'pointer', font: 'inherit', padding: '0' },
             onClick: () => bound.onNewSession(),
           }, TREE_TEXT.newSessionAction),
@@ -20640,6 +20954,398 @@ window.__ModuleLoader__.load({
     }
     // @client-src:end
 
+    // @client-src:ui/shell-wiring
+    // U33：壳的事件面总装——一条 /events 连接把「连接状态 → 树 → 每会话流」整段接起来。
+    //
+    // 之前每个界面自己开 /events（树一条、关主机界面一条），断了各自沉默；主机崩了以后
+    // 树停在最后一帧、没有横幅、没有 [重试]。这个模块把「壳对事件面」收敛成一份状态机：
+    // - 一条 /events 连接（`lib/transport.js` 那份接缝），`sessions.reset` 落基线，之后每帧
+    //   经 `applyTreeFrame` 落到会话投影上——树只挂监听，不再自己开连接；
+    // - 断线自动重连（`since` 由接缝的游标续接，§4.5 规则 3），超过上限进崩溃态：
+    //   横幅点名被断开的会话 + [重试]（UI §11.8）；§4.3 硬规则——崩溃后**不**自动恢复会话，
+    //   重试只重连事件面；
+    // - 每会话流的唯一所有者是 `model/serial-log-model`（记录被采用时开、移除/dispose 时关，
+    //   既有背压路径）。总装**不**再维护第二份流账本（B4 单一所有者）。
+    //
+    // 事件名与首帧规则只从 `host/protocol.js` 取（G4）；这里不新增任何动作、事件或错误码。
+
+    /** §4.5 E3：主机收尾事件。按名字从冻结表取，不抄字面量。 */
+    const HOST_STOPPED_EVENT = EVENT_NAMES.find((name) => name === 'host.stopped');
+
+    /** 连接状态机的六个状态（UI §8 状态矩阵的连接行 + §11.8 崩溃态）。 */
+    const SHELL_WIRING_STATUS = Object.freeze({
+      idle: 'idle',
+      connecting: 'connecting',
+      connected: 'connected',
+      reconnecting: 'reconnecting',
+      crashed: 'crashed',
+      stopped: 'stopped',
+    });
+
+    /** UI §8 状态矩阵要的「画面相位」：订阅方拿它选 P0 骨架/空态/横幅，不重复判状态组合。 */
+    const SHELL_WIRING_PHASE = Object.freeze({
+      loading: 'loading',
+      open: 'open',
+      empty: 'empty',
+      reconnecting: 'reconnecting',
+      // 断线与重连的渲染相同（顶栏/横幅「正在重连（N/3）」）；保留这个名字给状态表用。
+      disconnected: 'disconnected',
+      crashed: 'crashed',
+      hostStopped: 'host-stopped',
+    });
+
+    /** UI §8 顶栏 chip 的四种点色（data-host-state）。 */
+    const SHELL_CHIP = Object.freeze({
+      starting: 'starting',
+      running: 'running',
+      reconnecting: 'reconnecting',
+      error: 'error',
+      stopped: 'stopped',
+    });
+
+    /** §8 / §11.8 的固定文案：chip、重连进度、崩溃横幅。 */
+    const SHELL_STATUS_TEXT = Object.freeze({
+      starting: '正在启动主机…',
+      running: '运行中',
+      reconnecting: (attempt, max) => `正在重连（${attempt}/${max}）`,
+      error: '主机异常',
+      stopped: '已停止',
+    });
+
+    /**
+     * 一份总装快照 → 一副画面（UI §8 状态矩阵的唯一映射）。
+     *
+     * 消费方（树/面板/顶栏 chip）都只读这份结果，不各自判 `status` 组合：
+     * - `loading` → 树 6 行骨架、chip「正在启动主机…」、`hostRunning:false`；
+     * - `reconnecting` / `disconnected` → chip 与横幅「正在重连（N/3）」；
+     * - `crashed` → chip「主机异常」、横幅 + [重试]、整树只读、全部写操作禁用；
+     * - `host-stopped` → chip「已停止」、P0 只读（P12 由 U29 弹层画）。
+     */
+    function shellViewOf(snapshot) {
+      const snap = snapshot !== null && typeof snapshot === 'object' ? snapshot : {};
+      const phase = textValue(snap.phase) || SHELL_WIRING_PHASE.loading;
+      const attempt = Number.isInteger(snap.reconnectAttempt) ? snap.reconnectAttempt : 0;
+      const max = Number.isInteger(snap.maxReconnectAttempts) ? snap.maxReconnectAttempts : SHELL_WIRING_DEFAULTS.maxReconnectAttempts;
+      const reconnecting = phase === SHELL_WIRING_PHASE.reconnecting || phase === SHELL_WIRING_PHASE.disconnected;
+      const crashed = phase === SHELL_WIRING_PHASE.crashed;
+      const stopped = phase === SHELL_WIRING_PHASE.hostStopped;
+      let chipState = SHELL_CHIP.running;
+      let chipLabel = SHELL_STATUS_TEXT.running;
+      if (phase === SHELL_WIRING_PHASE.loading) {
+        chipState = SHELL_CHIP.starting;
+        chipLabel = SHELL_STATUS_TEXT.starting;
+      } else if (reconnecting) {
+        chipState = SHELL_CHIP.reconnecting;
+        chipLabel = SHELL_STATUS_TEXT.reconnecting(attempt, max);
+      } else if (crashed) {
+        chipState = SHELL_CHIP.error;
+        chipLabel = SHELL_STATUS_TEXT.error;
+      } else if (stopped) {
+        chipState = SHELL_CHIP.stopped;
+        chipLabel = SHELL_STATUS_TEXT.stopped;
+      }
+      const banner = reconnecting
+        ? SHELL_STATUS_TEXT.reconnecting(attempt, max)
+        : (crashed ? (textValue(snap.banner) || SHELL_WIRING_TEXT.banner(0)) : null);
+      return Object.freeze({
+        phase,
+        attempt,
+        max,
+        chipState,
+        chipLabel,
+        banner,
+        // 崩溃横幅带 [重试]；重连横幅只是进度，不提供第二个出口。
+        showRetry: crashed,
+        bannerKind: reconnecting ? 'reconnect' : (crashed ? 'crash' : null),
+        droppedSessions: Array.isArray(snap.droppedSessions) ? snap.droppedSessions : Object.freeze([]),
+        // UI §11.8：崩溃与主机停止都让 P0 只读（树灰点、全部写操作禁用）。
+        readOnly: crashed || stopped,
+        skeleton: phase === SHELL_WIRING_PHASE.loading,
+        hostRunning: !crashed && !stopped && phase !== SHELL_WIRING_PHASE.loading,
+      });
+    }
+
+    /** 重连节奏（§4.3 连接策略）：线性退避 `delay × 第几次`，默认三次后停机报崩溃。 */
+    const SHELL_WIRING_DEFAULTS = Object.freeze({
+      reconnectDelayMs: 1000,
+      maxReconnectAttempts: 3,
+    });
+
+    /** §11.8 横幅文案：会话数 > 1 才带计数，其余不凑「1 个」。 */
+    const SHELL_WIRING_TEXT = Object.freeze({
+      banner: (count) => (count > 1 ? `主机已停止：${count} 个会话已断开` : '主机已停止'),
+      retry: '重试',
+    });
+
+    /**
+     * 一份壳级事件面总装。
+     *
+     * `connectionSeam` 是 `lib/transport.js` 的接缝；`timers` 是 `{set, clear}`（测试注入
+     * 假时钟）。快照经 `subscribe`/`getSnapshot` 暴露（useSyncExternalStore 直接可用）：
+     * `{ status, phase, reconnectAttempt, maxReconnectAttempts, hostStopped, banner, sessions, droppedSessions }`。
+     *
+     * 树经 `onConnection((connection, baseline) => …)` 挂上同一条连接：打开时 `baseline`
+     * 为 null（reset 还没到），reset 已过时是那一帧——晚订阅者也能拿到基线，不依赖
+     * React 的 effect 先后顺序。
+     */
+    function createShellWiring({
+      connectionSeam,
+      timers = null,
+      reconnectDelayMs = SHELL_WIRING_DEFAULTS.reconnectDelayMs,
+      maxReconnectAttempts = SHELL_WIRING_DEFAULTS.maxReconnectAttempts,
+    } = {}) {
+      const wiringTimers = timers !== null && typeof timers === 'object' && typeof timers.set === 'function'
+        ? timers
+        : { set: setTimeout, clear: clearTimeout };
+      // 生成区共用一个 factory 作用域，这里的局部名全部带 `wiring` 前缀，
+      // 免得与其它生成区里同名的局部量在借名守卫那里撞车。
+      let wiringStarted = false;
+      let wiringDisposed = false;
+      let wiringStatus = SHELL_WIRING_STATUS.idle;
+      let wiringReconnectAttempt = 0;
+      let wiringBaseline = false;
+      let wiringResetOnConnection = false;
+      let wiringHostStopped = false;
+      let wiringBanner = null;
+      let wiringDropped = [];
+      let wiringSessions = Object.freeze([]);
+      let wiringResetFrame = null;
+      let wiringConnection = null;
+      let wiringSocket = null;
+      let wiringConnectionAlive = false;
+      let wiringTimer = null;
+      const wiringListeners = new Set();
+      const wiringConnectionSubscribers = new Set();
+      const wiringFrameHooks = new Set();
+      let wiringSnapshot = null;
+
+      const wiringPhase = () => {
+        if (wiringStatus === SHELL_WIRING_STATUS.crashed) return SHELL_WIRING_PHASE.crashed;
+        if (wiringHostStopped || wiringStatus === SHELL_WIRING_STATUS.stopped) return SHELL_WIRING_PHASE.hostStopped;
+        if (wiringStatus === SHELL_WIRING_STATUS.reconnecting) return SHELL_WIRING_PHASE.reconnecting;
+        if (!wiringBaseline) return SHELL_WIRING_PHASE.loading;
+        return wiringSessions.length === 0 ? SHELL_WIRING_PHASE.empty : SHELL_WIRING_PHASE.open;
+      };
+
+      const wiringPublish = () => {
+        wiringSnapshot = Object.freeze({
+          status: wiringStatus,
+          phase: wiringPhase(),
+          reconnectAttempt: wiringReconnectAttempt,
+          maxReconnectAttempts,
+          hostStopped: wiringHostStopped,
+          banner: wiringBanner,
+          sessions: wiringSessions,
+          droppedSessions: Object.freeze([...wiringDropped]),
+        });
+        for (const listener of [...wiringListeners]) {
+          try {
+            listener(wiringSnapshot);
+          } catch {
+            // 一个订阅者炸了不能拖住事件面。
+          }
+        }
+      };
+
+      const wiringClearTimer = () => {
+        if (wiringTimer === null) return;
+        wiringTimers.clear(wiringTimer);
+        wiringTimer = null;
+      };
+
+      const wiringArmTimer = (delay) => {
+        wiringClearTimer();
+        wiringTimer = wiringTimers.set(() => {
+          wiringTimer = null;
+          if (wiringDisposed || wiringStatus !== SHELL_WIRING_STATUS.reconnecting) return;
+          wiringOpen();
+        }, delay);
+        if (wiringTimer !== null && typeof wiringTimer === 'object' && typeof wiringTimer.unref === 'function') {
+          wiringTimer.unref();
+        }
+      };
+
+      /** 崩溃态（UI §11.8）：横幅点名、停在 crashed 等 [重试]。 */
+      const wiringCrash = () => {
+        wiringClearTimer();
+        wiringDropped = wiringSessions
+          .filter((entry) => entry !== null && typeof entry === 'object' && typeof entry.id === 'string')
+          .map((entry) => {
+            const name = textValue(entry.name);
+            return Object.freeze({ id: textValue(entry.id), name: name === '' ? textValue(entry.id) : name });
+          });
+        wiringBanner = SHELL_WIRING_TEXT.banner(wiringDropped.length);
+        wiringConnectionAlive = false;
+        wiringStatus = SHELL_WIRING_STATUS.crashed;
+        wiringPublish();
+      };
+
+      const wiringScheduleReconnect = () => {
+        wiringReconnectAttempt += 1;
+        if (wiringReconnectAttempt > maxReconnectAttempts) {
+          wiringCrash();
+          return;
+        }
+        wiringStatus = SHELL_WIRING_STATUS.reconnecting;
+        wiringArmTimer((reconnectDelayMs > 0 ? reconnectDelayMs : 1) * wiringReconnectAttempt);
+        wiringPublish();
+      };
+
+      const wiringOnFrame = (raw) => {
+        let frame = raw !== null && typeof raw === 'object' ? raw.data ?? raw : null;
+        if (typeof frame === 'string') {
+          try {
+            frame = JSON.parse(frame);
+          } catch {
+            return;
+          }
+        }
+        if (frame === null || typeof frame !== 'object' || typeof frame.type !== 'string') return;
+        // 每条连接的首帧必须是 reset（§4.5 规则 2）：不是它说明对面不是事件面，接缝已经把
+        // 这条连接关掉，close 处理器会安排重连——这里不拿别的帧当基线。重连的新连接也要
+        // 重新等它自己的 reset，才会从 reconnecting 落回 connected。
+        if (!wiringResetOnConnection) {
+          if (frame.type !== RESET_EVENT_NAME) return;
+          wiringResetOnConnection = true;
+          wiringBaseline = true;
+          wiringReconnectAttempt = 0;
+          wiringStatus = SHELL_WIRING_STATUS.connected;
+          wiringBanner = null;
+          wiringDropped = [];
+          wiringResetFrame = frame;
+          wiringConnectionAlive = true;
+        }
+        if (frame.type === HOST_STOPPED_EVENT) {
+          // §4.5 E3：主机收尾。状态机进停止态，之后 socket 关掉也不再重连。
+          wiringHostStopped = true;
+          wiringStatus = SHELL_WIRING_STATUS.stopped;
+        }
+        for (const hook of [...wiringFrameHooks]) {
+          try {
+            hook(frame);
+          } catch {
+            // 钩子炸了不拖住事件落地。
+          }
+        }
+        wiringSessions = Object.freeze(applyTreeFrame(wiringSessions, frame));
+        wiringPublish();
+      };
+
+      const wiringOnClose = () => {
+        if (wiringDisposed) return;
+        wiringConnectionAlive = false;
+        if (wiringHostStopped || wiringStatus === SHELL_WIRING_STATUS.stopped) {
+          wiringPublish();
+          return;
+        }
+        if (wiringStatus === SHELL_WIRING_STATUS.crashed) return;
+        wiringScheduleReconnect();
+      };
+
+      /** 开（或重开）事件面：通知订阅者挂监听，reset 由 `wiringOnFrame` 统一落。 */
+      const wiringOpen = () => {
+        wiringClearTimer();
+        if (wiringStatus !== SHELL_WIRING_STATUS.reconnecting) {
+          wiringStatus = SHELL_WIRING_STATUS.connecting;
+        }
+        wiringResetOnConnection = false;
+        wiringConnectionAlive = false;
+        try {
+          wiringConnection = connectionSeam.events({ query: { client: 'shell' } });
+        } catch {
+          wiringScheduleReconnect();
+          return;
+        }
+        wiringSocket = wiringConnection !== null && typeof wiringConnection === 'object'
+          ? wiringConnection.socket
+          : null;
+        if (wiringSocket === null || typeof wiringSocket.addEventListener !== 'function') {
+          wiringScheduleReconnect();
+          return;
+        }
+        wiringSocket.addEventListener('message', wiringOnFrame);
+        wiringSocket.addEventListener('close', wiringOnClose);
+        for (const subscriber of [...wiringConnectionSubscribers]) {
+          try {
+            subscriber(wiringConnection, null);
+          } catch {
+            // 同上：一个订阅者炸了不拖住别的。
+          }
+        }
+        wiringPublish();
+      };
+
+      wiringPublish();
+
+      return Object.freeze({
+        /** 壳启动后调一次（幂等）：真正开连接。崩溃后不重复开——[重试] 是唯一出口。 */
+        connect() {
+          if (wiringStarted || wiringDisposed) return;
+          wiringStarted = true;
+          wiringOpen();
+        },
+
+        /** §11.8 [重试]：只在崩溃态可点；重连事件面，不恢复会话（§4.3 硬规则）。 */
+        retry() {
+          if (wiringDisposed || wiringStatus !== SHELL_WIRING_STATUS.crashed) return;
+          wiringReconnectAttempt = 0;
+          wiringOpen();
+        },
+
+        /** 树（或别的共享方）挂同一条连接：打开时 `baseline` 为 null，reset 已过时是那一帧。 */
+        onConnection(subscriber) {
+          if (typeof subscriber !== 'function') return () => {};
+          wiringConnectionSubscribers.add(subscriber);
+          // B1：连接已经打开（哪怕 reset 还没到）也要立刻把 socket 交出去——壳里树槽可能比
+          // 面板的 effect 晚一步挂载，只等「下一次 open」会让它永远收不到首帧 reset。
+          if (wiringConnection !== null && wiringStatus !== SHELL_WIRING_STATUS.crashed && !wiringHostStopped) {
+            try {
+              subscriber(wiringConnection, wiringConnectionAlive ? wiringResetFrame : null);
+            } catch {
+              // 晚订阅者炸了不影响别的订阅者。
+            }
+          }
+          return () => wiringConnectionSubscribers.delete(subscriber);
+        },
+
+        /** 每帧先于落地的钩子（重命名/关闭/清理这些控制器的 `event(frame)` 入口）。 */
+        onFrame(hook) {
+          if (typeof hook !== 'function') return () => {};
+          wiringFrameHooks.add(hook);
+          return () => wiringFrameHooks.delete(hook);
+        },
+
+        subscribe(listener) {
+          if (typeof listener !== 'function') return () => {};
+          wiringListeners.add(listener);
+          return () => wiringListeners.delete(listener);
+        },
+
+        getSnapshot: () => wiringSnapshot,
+
+        dispose() {
+          if (wiringDisposed) return;
+          wiringDisposed = true;
+          wiringClearTimer();
+          if (wiringSocket !== null && typeof wiringSocket.removeEventListener === 'function') {
+            wiringSocket.removeEventListener('message', wiringOnFrame);
+            wiringSocket.removeEventListener('close', wiringOnClose);
+          }
+          if (wiringConnection !== null && typeof wiringConnection === 'object' && typeof wiringConnection.close === 'function') {
+            try { wiringConnection.close(); } catch { /* already gone */ }
+          }
+          if (wiringSocket !== null && typeof wiringSocket.close === 'function') {
+            try { wiringSocket.close(); } catch { /* already gone */ }
+          }
+          wiringConnectionAlive = false;
+          wiringListeners.clear();
+          wiringConnectionSubscribers.clear();
+          wiringFrameHooks.clear();
+          wiringPublish();
+        },
+      });
+    }
+    // @client-src:end
     // @client-src:ui/new-session
     // U26 P3 新建会话：纯逻辑（本文件中段）+ 渲染（`renderNewSessionSheet`）。
     //
@@ -20722,6 +21428,8 @@ window.__ModuleLoader__.load({
         name: '最多 40 个字符',
         baudRate: '请选择波特率',
         type: '请选择会话类型',
+        // U26 L4：缺席超时的错误文案不再错用稳定 ID 那句（下拉出错的兜底，正常流走不到）。
+        absenceTimeoutMs: '缺席超时不合法',
       }),
     });
 
@@ -20938,7 +21646,7 @@ window.__ModuleLoader__.load({
           problems.stableId = NEW_SESSION_TEXT.errors.stableId;
         }
         const absence = intOf(source.absenceTimeoutMs);
-        if (absence === null || absence < 0) problems.absenceTimeoutMs = NEW_SESSION_TEXT.errors.stableId;
+        if (absence === null || absence < 0) problems.absenceTimeoutMs = NEW_SESSION_TEXT.errors.absenceTimeoutMs;
       }
 
       if (source.type === 'ssh') {
@@ -21035,7 +21743,12 @@ window.__ModuleLoader__.load({
      *
      * `id` 是**本地 opId**，不是会话 id——主机分配 id 之前壳没有第二个标识可用；事件到了由
      * 树按 id 覆盖，这面旗只负责"谁提出了它"（U31 的对账引擎照它清理）。
+     *
+     * opId 带单调序号（U26 L2）：同一端点连开两次是两次独立的新建，`setBranch`/`watch`/
+     * `markReply` 都按 opId 定位，端点文字做 id 会互相覆盖。
      */
+    let optimisticEntrySeq = 0;
+
     function optimisticEntryOf(form, tree = []) {
       const source = form !== null && typeof form === 'object' ? form : DEFAULT_NEW_SESSION_FORM;
       const project = textValue(source.project);
@@ -21045,9 +21758,10 @@ window.__ModuleLoader__.load({
         ? `${textValue(source.user).trim()}@${textValue(source.host).trim()}:${intOf(source.port) ?? SSH_DEFAULT_PORT}`
         : `${textValue(source.path)} · ${intOf(source.baudRate) ?? ''}`.trim();
       const name = normalizeSessionName(source.name) || fallbackNameOf(source, tree);
+      optimisticEntrySeq += 1;
       return Object.freeze({
         type: 'optimistic-open',
-        opId: `new:${textValue(source.type)}:${endpointLabel}`,
+        opId: `new:${optimisticEntrySeq}:${textValue(source.type)}:${endpointLabel}`,
         sessionType: source.type === 'ssh' ? 'ssh' : 'serial',
         name,
         project: project === '' ? NEW_SESSION_TEXT.uncategorized : project,
@@ -21168,6 +21882,8 @@ window.__ModuleLoader__.load({
       let snapshot = Object.freeze({
         open: false,
         submitting: false,
+        // U26 L1：高级折叠项的真实开关（数据位/校验/停止位/流控/RTS/DTR），默认收起。
+        advanced: false,
         form: DEFAULT_NEW_SESSION_FORM,
         drafts: Object.freeze({ serial: Object.freeze(draftSubsetOf(DEFAULT_NEW_SESSION_FORM, SERIAL_DRAFT_KEYS)), ssh: Object.freeze(draftSubsetOf(DEFAULT_NEW_SESSION_FORM, SSH_DRAFT_KEYS)) }),
         branches: Object.freeze(branchOptionsOf([])),
@@ -21244,11 +21960,17 @@ window.__ModuleLoader__.load({
         open(context = {}) {
           const tree = Array.isArray(context.tree) ? context.tree : [];
           const branches = branchOptionsOf(tree);
-          const preselect = context.preselect !== undefined && context.preselect !== null
-            // `／` 是显示用的全角分隔符；调用方给 `项目/agent`（半角）也认，免得两边各记一种写法。
-            ? branches.find((option) => option.value === textValue(context.preselect)
-              || option.value.replace('／', '/') === textValue(context.preselect))
-            : undefined;
+          // U26 L5.2：借枝预选按 {project, agent} 二元组匹配（项目名里含全角斜杠也不会失配）；
+          // 旧的字符串写法（`项目／agent`，半角也认）继续收，免得两个调用方各记一种口径。
+          const preselectTuple = context.preselect !== null && typeof context.preselect === 'object'
+            ? { project: textValue(context.preselect.project), agent: textValue(context.preselect.agent) }
+            : null;
+          const preselect = preselectTuple !== null
+            ? branches.find((option) => option.project === preselectTuple.project && option.agent === preselectTuple.agent)
+            : context.preselect !== undefined && context.preselect !== null
+              ? branches.find((option) => option.value === textValue(context.preselect)
+                || option.value.replace('／', '/') === textValue(context.preselect))
+              : undefined;
           const chosen = preselect ?? defaultBranchOf(branches, context.selection ?? null);
           const project = chosen !== undefined && !chosen.uncategorized ? chosen.project : '';
           const agent = chosen !== undefined && !chosen.uncategorized ? chosen.agent : '';
@@ -21264,6 +21986,8 @@ window.__ModuleLoader__.load({
           publish({
             open: true,
             submitting: false,
+            // 每次打开高级项都回到收起（U26 L1）：上一轮的展开不跨轮记忆。
+            advanced: false,
             tree,
             branches,
             form,
@@ -21305,6 +22029,12 @@ window.__ModuleLoader__.load({
         setBranch(value) {
           const branch = parseBranchValue(value);
           publish({ form: Object.freeze({ ...formValuesOf(snapshot.form), project: branch.project, agent: branch.agent }) });
+        },
+
+        /** 高级折叠项开关（U26 L1）：只翻可见性，不碰表单值——默认值仍是 8/N/1/none。 */
+        toggleAdvanced() {
+          publish({ advanced: snapshot.advanced !== true });
+          return snapshot.advanced;
         },
 
         setField(key, value) {
@@ -21462,6 +22192,20 @@ window.__ModuleLoader__.load({
       return form.project === '' ? '' : `${form.project}／${form.agent}`;
     }
 
+    /** 布尔开关（RTS/DTR，§4.4 C）：值走 boolOf，change 带回 target.checked。 */
+    function checkboxOf(h, snapshot, actions, key) {
+      return h('input', {
+        key,
+        id: `sh-new-${key}`,
+        type: 'checkbox',
+        className: 'sh-checkbox',
+        checked: snapshot.form[key] === true,
+        disabled: snapshot.submitting === true,
+        'data-sh-new-checkbox': key,
+        onChange: (event) => actions.setField(key, event?.target?.checked === true),
+      });
+    }
+
     function renderSerialForm(h, snapshot, actions, context) {
       const ports = Array.isArray(context.ports) ? context.ports : [];
       const form = snapshot.form;
@@ -21526,13 +22270,15 @@ window.__ModuleLoader__.load({
           })
           : null,
       ];
-      // 高级项默认折叠（UI §4.4「高级展开」：避免首屏噪声）。
+      // 高级项默认折叠（UI §4.4「高级展开」：避免首屏噪声）。RTS/DTR 是开关（boolOf 收值）。
       const advanced = advancedOpen
         ? [
           fieldRow(h, { key: 'dataBits', label: '数据位', control: selectOf(h, snapshot, actions, 'dataBits', [5, 6, 7, 8].map((n) => ({ value: n, label: String(n) }))) }),
           fieldRow(h, { key: 'parity', label: '校验', control: selectOf(h, snapshot, actions, 'parity', ['none', 'even', 'odd'].map((v) => ({ value: v, label: v }))) }),
           fieldRow(h, { key: 'stopBits', label: '停止位', control: selectOf(h, snapshot, actions, 'stopBits', [1, 2].map((n) => ({ value: n, label: String(n) }))) }),
           fieldRow(h, { key: 'flow', label: '流控', control: selectOf(h, snapshot, actions, 'flow', ['none', 'rtscts'].map((v) => ({ value: v, label: v }))) }),
+          fieldRow(h, { key: 'rts', label: 'RTS', control: checkboxOf(h, snapshot, actions, 'rts') }),
+          fieldRow(h, { key: 'dtr', label: 'DTR', control: checkboxOf(h, snapshot, actions, 'dtr') }),
         ]
         : [];
       return h('div', { key: 'serial', style: { display: 'grid', gap: '10px' } },
@@ -22364,15 +23110,19 @@ window.__ModuleLoader__.load({
         },
 
         /**
-         * 订阅 `/events`：首帧 `sessions.reset` 把会话整体交进来（剪断范围的唯一数据源），
-         * E1–E3 进状态机，E8 `session.error` 在退出中点亮失败行。
+         * 订阅事件面：U33 B2 起**不再自开连接**，改吃壳级总装（`ui/shell-wiring`）转发的同一批帧
+         * ——整个壳只允许一条 `/events`（§4.5 规则 2/3）。`source` 是总装（`onConnection` 给基线、
+         * `onFrame` 给之后的每一帧）。
+         *
+         * 首帧 `sessions.reset` 把会话整体交进来（剪断范围的唯一数据源），E1–E3 进状态机，
+         * E8 `session.error` 在退出中点亮失败行。
          */
-        subscribeEvents() {
+        subscribeEvents(source = null) {
           if (unsubscribeHost !== null) return unsubscribeHost;
-          const connection = kernel.events({ since: 0, query: { client: 'shell' } });
-          const socket = connection !== null && typeof connection === 'object' ? connection.socket : null;
-          if (socket === null || typeof socket.addEventListener !== 'function') return () => {};
-          let first = true;
+          if (source === null || typeof source !== 'object'
+            || (typeof source.onFrame !== 'function' && typeof source.onConnection !== 'function')) {
+            return () => {};
+          }
           const onFrame = (raw) => {
             let frame = raw !== null && typeof raw === 'object' ? raw.data ?? raw : null;
             if (typeof frame === 'string') {
@@ -22383,14 +23133,11 @@ window.__ModuleLoader__.load({
               }
             }
             if (frame === null || typeof frame !== 'object' || typeof frame.type !== 'string') return;
-            // 首帧必须是 reset（§4.5 规则 2）：它带的是**全部**会话，正是剪断范围。
-            if (first) {
-              first = false;
-              if (frame.type === RESET_EVENT_NAME) {
-                const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
-                model.setSessions(Array.isArray(data.sessions) ? data.sessions : []);
-                return;
-              }
+            // 每条连接的首帧恒为 reset（§4.5 规则 2）；重连后的 reset 同样是新的剪断范围。
+            if (frame.type === RESET_EVENT_NAME) {
+              const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+              model.setSessions(Array.isArray(data.sessions) ? data.sessions : []);
+              return;
             }
             if (frame.type === 'session.error') {
               const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
@@ -22399,11 +23146,16 @@ window.__ModuleLoader__.load({
             }
             model.onEvent(frame);
           };
-          socket.addEventListener('message', onFrame);
+          const offFrame = typeof source.onFrame === 'function' ? source.onFrame(onFrame) : () => {};
+          // 晚订阅者（总装已过 reset）由 `onConnection` 的 baseline 补上同一帧。
+          const offConnection = typeof source.onConnection === 'function'
+            ? source.onConnection((_connection, baseline) => {
+              if (baseline !== null && baseline !== undefined) onFrame(baseline);
+            })
+            : () => {};
           unsubscribeHost = () => {
-            if (typeof socket.removeEventListener === 'function') socket.removeEventListener('message', onFrame);
-            if (typeof connection.close === 'function') connection.close();
-            if (typeof socket.close === 'function') socket.close();
+            offFrame();
+            offConnection();
             unsubscribeHost = null;
           };
           return unsubscribeHost;
@@ -22582,7 +23334,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function renderTabs(t, snapshot, logModel, tabScrollRef = null) {
+    function renderTabs(t, snapshot, logModel, tabScrollRef = null, readOnly = false) {
       const sessions = snapshot.sessions;
       if (sessions.length === 0) return null;
       const tabs = snapshot.tabs
@@ -22662,7 +23414,8 @@ window.__ModuleLoader__.load({
                   ? t('closeTab', { path: session.path })
                   : `${t('closeTab', { path: session.path })} · ${connectionErrorInfo(t, session.error.code).title}`,
                 'aria-label': t('closeTab', { path: session.path }),
-                disabled: session.state === 'disconnecting',
+                // B3：崩溃/已停止时整屏只读，标签上的 × 也是写操作。
+                disabled: session.state === 'disconnecting' || readOnly === true,
                 'data-dsl-action': 'close-tab',
                 'data-dsl-session-id': session.id,
                 onClick: event => {
@@ -22676,13 +23429,14 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function renderTerminalEmpty(t, snapshot, logModel) {
+    function renderTerminalEmpty(t, snapshot, logModel, readOnly = false) {
       return h('div', { className: 'dsl-terminal-empty' },
         h('div', { className: 'dsl-terminal-empty-art', 'aria-hidden': true }, TerminalGlyph({ size: 44 })),
         h('button', {
           type: 'button',
           className: 'dsl-terminal-empty-action',
           'data-dsl-action': 'new-session-empty-terminal',
+          disabled: readOnly === true,
           onClick: () => logModel.openNewSession(),
         },
           PlusGlyph({ size: 14 }),
@@ -22692,7 +23446,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef) {
+    function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false) {
       const sessions = snapshot.panes
         .map(id => snapshot.sessions.find(session => session.id === id) ?? null)
         .filter(session => session !== null);
@@ -22714,6 +23468,7 @@ window.__ModuleLoader__.load({
         cliRefs: refs.cliRefs,
         composerRefs: refs.composerRefs,
         order: orderOf.get(session.id),
+        readOnly,
       });
       const paneNodes = [
         ...terminalSessions.map(session => renderTerminalPane({
@@ -22725,9 +23480,9 @@ window.__ModuleLoader__.load({
           .map(session => renderTerminalPane(paneProps(session))),
       ];
       return h('main', { className: 'dsl-terminal-card' },
-        renderTabs(t, snapshot, logModel, tabScrollRef),
+        renderTabs(t, snapshot, logModel, tabScrollRef, readOnly),
         sessions.length === 0
-          ? renderTerminalEmpty(t, snapshot, logModel)
+          ? renderTerminalEmpty(t, snapshot, logModel, readOnly)
           : h('div', {
             className: 'dsl-split-area',
             'data-layout': snapshot.layout,
@@ -22845,16 +23600,23 @@ window.__ModuleLoader__.load({
     let shellNewSession = null;
     let shellNewSessionTree = [];
 
+    /** U26 L1：弹层与面板共享一份控制器（模块级延迟创建）；面板用 useSync 订阅它的快照。 */
+    function shellNewSessionOf(connectionSeam) {
+      if (shellNewSession === null) shellNewSession = createNewSessionController(connectionSeam);
+      return shellNewSession;
+    }
+
     function rememberTree(sessions) {
       shellNewSessionTree = Array.isArray(sessions) ? sessions : [];
       return shellNewSessionTree;
     }
 
     function openShellNewSession(connectionSeam, start = null) {
-      if (shellNewSession === null) shellNewSession = createNewSessionController(connectionSeam);
-      // 分支「在此新建」带自己的分支；树头 [+ 新建] 没有起点，弹层默认取树当前选区（UI §1.5）。
-      shellNewSession.open({ tree: shellNewSessionTree, preselect: start === null ? null : `${start.project}／${start.agent}` });
-      return shellNewSession;
+      const model = shellNewSessionOf(connectionSeam);
+      // 分支「在此新建」带自己的分支（U26 L5.2：按 {project, agent} 二元组传，不拼 `／` 字符串）；
+      // 树头 [+ 新建] 没有起点，弹层默认取树当前选区（UI §1.5）。
+      model.open({ tree: shellNewSessionTree, preselect: start === null ? null : { project: start.project, agent: start.agent } });
+      return model;
     }
 
     /**
@@ -22879,6 +23641,159 @@ window.__ModuleLoader__.load({
         onWindowCommand: windowCommand,
       });
       return shellShutdown;
+    }
+
+    /**
+     * U33：壳级事件面总装（模块级一份，和树/弹层一样延迟创建）。
+     *
+     * 一条 /events 连接同时喂树（经 `shellWiring` 递给 `shellSessionTree`）、断线重连与
+     * 崩溃横幅（§11.8）。树不再自开连接；关主机界面那份订阅是它自己的（U29 不动）。
+     */
+    let shellEventsWiring = null;
+
+    function shellWiringOf(connectionSeam) {
+      if (shellEventsWiring === null) shellEventsWiring = createShellWiring({ connectionSeam });
+      return shellEventsWiring;
+    }
+
+    /** 壳里没有宿主 React hooks 时的最小兜底（与面板其余部分同一套 useSync 用法）。 */
+    function shellUseSync() {
+      return typeof React.useSyncExternalStore === 'function' ? React.useSyncExternalStore : null;
+    }
+
+    /**
+     * U33 B1：壳侧栏树槽（`shell.sidebar.tree`）。壳模式下树不再画在会话页里，而是独立挂到
+     * `#sh-tree-slot`；它共享总装的那条 `/events`，并消费 B3 的画面状态（骨架/只读）与
+     * U26 的乐观 opening 行（先画后确认）。
+     */
+    function ShellSidebarTreeSlot(props) {
+      const treeSeam = props !== null && typeof props === 'object'
+        && props.connectionSeam !== null && typeof props.connectionSeam === 'object'
+        && typeof props.connectionSeam.events === 'function'
+        ? props.connectionSeam
+        : null;
+      const logModel = props !== null && typeof props === 'object'
+        && props.logModel !== null && typeof props.logModel === 'object'
+        ? props.logModel
+        : NO_WORKBENCH_MODEL;
+      const useSync = shellUseSync();
+      const wiring = treeSeam === null ? null : shellWiringOf(treeSeam);
+      const wiringSnapshot = useSync !== null && wiring !== null
+        ? useSync(wiring.subscribe, wiring.getSnapshot)
+        : null;
+      const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+      const newSessionModel = treeSeam === null ? null : shellNewSessionOf(treeSeam);
+      const newSessionSnapshot = useSync !== null && newSessionModel !== null
+        ? useSync(newSessionModel.subscribe, newSessionModel.getSnapshot)
+        : null;
+      useEffectSafe(() => {
+        if (wiring !== null) wiring.connect();
+        return undefined;
+      }, [wiring]);
+      const view = shellViewOf(wiringSnapshot);
+      return shellSessionTree(treeSeam, {
+        shellWiring: wiring,
+        // B3：loading/connecting 画 6 行骨架；crashed/host-stopped 整树只读。
+        phase: view.phase,
+        skeleton: view.skeleton,
+        readOnly: view.readOnly,
+        hostRunning: view.hostRunning,
+        // N3（U26 L2）：乐观 opening 行有渲染消费者（树内先画后确认）。
+        optimistic: newSessionSnapshot !== null && Array.isArray(newSessionSnapshot.optimistic)
+          ? newSessionSnapshot.optimistic
+          : [],
+        // U26：三个入口都落到同一个弹层；面板（会话页槽）负责把它画出来。
+        onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(treeSeam); },
+        onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, start); },
+        // U30：未分类 ⋯ 的两条接线（同上，判据唯一来源在模型层）。
+        onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
+        uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
+        // owner 裁定（U30 N1）：清理开始/失败恢复本地归档列表；成功（回执/E15 先到，含
+        // 部分失败）结束乐观面并刷新 P9 归档索引。树徽标仍读会话数，不读清理统计。
+        onUncatPruneStart: () => { if (typeof logModel.beginUncatArchiveClear === 'function') logModel.beginUncatArchiveClear(); },
+        onUncatPruneRestore: () => { if (typeof logModel.endUncatArchiveClear === 'function') logModel.endUncatArchiveClear(); },
+        onUncatPruned: () => {
+          if (typeof logModel.endUncatArchiveClear === 'function') logModel.endUncatArchiveClear();
+          void logModel.refreshLogArchive();
+        },
+      });
+    }
+
+    /**
+     * U33 B1：顶栏退出控件槽（`shell.quit` → `#sh-quit-slot`）。它只画 ⏻；P6/P12 弹层仍由
+     * 面板（会话页槽）渲染——两个槽共享同一个模块级关主机状态机，所以点这里弹层会出现在
+     * 内容区，而不是第二套确认。
+     */
+    function ShellQuitControl(props) {
+      const quitSeam = props !== null && typeof props === 'object'
+        && props.connectionSeam !== null && typeof props.connectionSeam === 'object'
+        && typeof props.connectionSeam.rpc === 'function'
+        ? props.connectionSeam
+        : null;
+      const surface = quitSeam === null ? null : shellShutdownSurface(quitSeam, props?.windowBridge ?? null);
+      const useSync = shellUseSync();
+      const snapshot = surface === null
+        ? null
+        : (useSync !== null ? useSync(surface.model.subscribe, surface.model.getSnapshot) : surface.model.getSnapshot());
+      const quitting = snapshot !== null
+        && (snapshot.phase === SHUTDOWN_PHASE.stopping || snapshot.phase === SHUTDOWN_PHASE.stoppingFailed);
+      return h('button', {
+        type: 'button',
+        className: 'sh-icon-btn',
+        id: 'sh-power',
+        title: snapshot !== null && snapshot.hostState === 'starting' ? '正在启动' : '退出主机',
+        'aria-label': '退出主机',
+        'data-dsl-quit-power': 'true',
+        'data-dsl-quit-host-state': snapshot === null ? undefined : snapshot.hostState,
+        disabled: surface === null || quitting || (snapshot !== null && snapshot.hostState === 'starting'),
+        onClick: () => {
+          if (surface === null) return;
+          void surface.refresh().then(() => surface.enter('power'));
+        },
+      }, '⏻');
+    }
+
+    /**
+     * U33 B3：壳级状态横幅（重连 / 崩溃）。纯渲染函数，供面板与状态表用例共用：
+     * - `reconnect` → 「正在重连（N/3）」，无第二个出口；
+     * - `crash` → danger 横幅 + 被断开的会话名 + [重试]（只重连事件面，§4.3）。
+     */
+    function renderShellStatusBanner(h, view, handlers = {}) {
+      if (view === null || typeof view !== 'object' || view.banner === null || view.banner === undefined) return null;
+      const crash = view.bannerKind === 'crash';
+      const dropped = Array.isArray(view.droppedSessions) ? view.droppedSessions : [];
+      const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
+      return h('div', {
+        role: 'alert',
+        className: crash ? 'dsl-crash-banner' : 'dsl-reconnect-banner',
+        'data-sh-crash-banner': crash ? String(dropped.length) : undefined,
+        'data-sh-reconnect-banner': crash ? undefined : `${view.attempt}/${view.max}`,
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          padding: '6px 12px',
+          background: crash ? 'rgba(224,74,74,.12)' : 'rgba(224,160,42,.12)',
+          border: `.5px solid ${crash ? 'var(--sh-danger)' : 'var(--sh-warn)'}`,
+          color: crash ? 'var(--sh-danger)' : 'var(--sh-warn)',
+          font: 'var(--sh-font-12)',
+        },
+      },
+        h('span', { key: 'text' }, view.banner),
+        crash && dropped.length > 0
+          ? h('span', { key: 'names', 'data-sh-crash-sessions': 'true', style: { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            dropped.map((entry) => entry.name).join('、'))
+          : null,
+        crash && onRetry !== null
+          ? h('button', {
+            key: 'retry',
+            type: 'button',
+            className: 'sh-btn',
+            'data-sh-crash-retry': 'true',
+            onClick: () => onRetry(),
+          }, SHELL_WIRING_TEXT.retry)
+          : null,
+      );
     }
 
     function SerialLogPanel(props) {
@@ -22920,6 +23835,15 @@ window.__ModuleLoader__.load({
         ? props.windowBridge
         : null;
       const quittingSurface = quittingSeam === null ? null : shellShutdownSurface(quittingSeam, windowBridge);
+      // U33 B1：壳三段式挂载时树与退出键在别处（`shell.sidebar.tree` / `shell.quit` 槽），
+      // 面板只负责内容区的会话页与 P6/P12 弹层。DSH 路径两个标志都不给，行为不变。
+      const shellTreeSeparate = props !== null && typeof props === 'object' && props.shellTreeSeparate === true;
+      const shellQuitSeparate = props !== null && typeof props === 'object' && props.shellQuitSeparate === true;
+      const shellChrome = props !== null && typeof props === 'object'
+        && props.shellChrome !== null && typeof props.shellChrome === 'object'
+        && typeof props.shellChrome.setHostChip === 'function'
+        ? props.shellChrome
+        : null;
       const quitActions = quittingSurface === null ? null : {
         cancel: () => quittingSurface.model.cancel(),
         quit: () => { void quittingSurface.model.requestShutdown(); },
@@ -22928,11 +23852,6 @@ window.__ModuleLoader__.load({
         // P12 的 [退出]：应用自己的退出口，走本机窗口命令，不碰主机。
         dismiss: () => quittingSurface.dismiss(),
       };
-      useEffectSafe(() => {
-        // 事件面只在挂了关主机界面时才订阅：首帧 `sessions.reset` 就是剪断范围。
-        if (quittingSurface === null) return undefined;
-        return quittingSurface.subscribeEvents();
-      }, [quittingSurface]);
       useEffectSafe(() => {
         // 窗口 × 的入口由主进程交过来（同一个 P6 状态机）。
         if (quittingSurface === null) return undefined;
@@ -22964,6 +23883,35 @@ window.__ModuleLoader__.load({
       // 退出中：P0 整体只读 + 顶栏「正在退出」（UI §4.7 / §8 状态矩阵 P0 行）。
       const quitting = quittingSnapshot !== null
         && (quittingSnapshot.phase === SHUTDOWN_PHASE.stopping || quittingSnapshot.phase === SHUTDOWN_PHASE.stoppingFailed);
+      // U33：壳级事件面总装——一条 /events 喂树、断线重连、崩溃横幅（§11.8）。
+      const eventsWiring = shellSeam === null ? null : shellWiringOf(shellSeam);
+      const wiringSnapshot = useSync !== null && eventsWiring !== null
+        ? useSync(eventsWiring.subscribe, eventsWiring.getSnapshot)
+        : null;
+      // U26 L1：新建会话弹层的快照也走 useSync——弹层里的每次敲键/展开高级项都要重画。
+      const shellNewSessionModel = shellSeam === null ? null : shellNewSessionOf(shellSeam);
+      const newSessionSnapshot = useSync !== null && shellNewSessionModel !== null
+        ? useSync(shellNewSessionModel.subscribe, shellNewSessionModel.getSnapshot)
+        : null;
+      // U33 B3：一份快照 → 一副画面（骨架 / 重连 / 崩溃 / 只读），面板与树不各自判状态组合。
+      const shellView = shellViewOf(wiringSnapshot);
+      useEffectSafe(() => {
+        // 幂等：只开一次；断线由它自己重连，崩溃后 [重试] 是唯一出口。
+        if (eventsWiring === null) return undefined;
+        eventsWiring.connect();
+        return undefined;
+      }, [eventsWiring]);
+      useEffectSafe(() => {
+        // B2：U29 关主机界面改吃总装转发的同一批帧（整个壳只有一条 /events）。
+        if (quittingSurface === null || eventsWiring === null) return undefined;
+        return quittingSurface.subscribeEvents(eventsWiring);
+      }, [quittingSurface, eventsWiring]);
+      useEffectSafe(() => {
+        // B3：顶栏 chip 由接线状态驱动，不许永远停在「正在启动主机…」。
+        if (shellChrome === null || shellSeam === null) return undefined;
+        shellChrome.setHostChip(shellView.chipState, shellView.chipLabel);
+        return undefined;
+      }, [shellChrome, shellSeam, shellView.chipState, shellView.chipLabel]);
       const logRefs = useRefSafe(null);
       const cliRefs = useRefSafe(null);
       const composerRefs = useRefSafe(null);
@@ -23074,7 +24022,8 @@ window.__ModuleLoader__.load({
         h('div', { className: appClasses.join(' ') },
           renderAppbar(t, logSnapshot, logModel),
           // U29：P0 顶栏 ⏻（UI §4.1 / F9 步 1）。`starting` 禁用；`error/stopped` 进 P12，不开 P6。
-          quittingSurface === null
+          // U33 B1：壳三段式挂载时 ⏻ 在 `shell.quit` 槽，这里不再画第二个。
+          quittingSurface === null || shellQuitSeparate
             ? null
             : h('div', { className: 'dsl-quit-bar' },
               quitting
@@ -23095,59 +24044,80 @@ window.__ModuleLoader__.load({
                   });
                 },
               }, '⏻')),
+          // U33 B3：壳级状态横幅（重连 N/3、崩溃点名 + [重试]）与树共用一份 `shellView`。
+          shellSeam === null
+            ? null
+            : renderShellStatusBanner(h, shellView, {
+              onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
+            }),
           h('div', { className: 'dsl-workspace' },
             // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
             // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
+            // U33 B1：壳模式树挂到 `shell.sidebar.tree` 槽，会话页这里不重复画。
             shellSeam === null
               ? renderRail(t, logSnapshot, portSnapshot, logModel)
-              : shellSessionTree(shellSeam, {
+              : (shellTreeSeparate
+                ? null
+                : shellSessionTree(shellSeam, {
+                // U33：树共享总装的那条 /events 连接（重连/基线都由它递进来），不再自开。
+                shellWiring: eventsWiring,
                 // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
                 onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
                 onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
                 // U30：未分类 ⋯ 的两条接线——「打开归档」= 历史面板只看未分类组（P9 过滤）；
-                // 「清空日志与归档」可不可点还差一个树外事实：历史里有没有未分类记录。
+                // 「清空日志与归档」可不可点还差一个树外事实：历史里有没有未分类记录
+                // （判据在模型层 `hasUncategorizedEntries`，与 P9 分组同一份口径，U30 N5）。
                 onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
-                uncatHasArchive: (Array.isArray(logSnapshot.historyBrowser?.entries)
-                  ? logSnapshot.historyBrowser.entries
-                  : []
-                ).some(entry => entry !== null && typeof entry === 'object'
-                  && (entry.projectKey === UNCATEGORIZED_PROJECT_KEY
-                    || typeof entry.projectKey !== 'string' || entry.projectKey === '')),
-                hostRunning: quittingSnapshot !== null && typeof quittingSnapshot === 'object'
-                  && quittingSnapshot.hostState === 'running',
-              }),
+                uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
+                // owner 裁定（U30 N1）：清空成功（回执/E15 先到）刷新 P9 归档索引（落盘状态）；
+                // 树徽标仍读会话数，不读清理统计。
+                onUncatPruned: () => { void logModel.refreshLogArchive(); },
+                phase: shellView.phase,
+                skeleton: shellView.skeleton,
+                readOnly: shellView.readOnly,
+                optimistic: newSessionSnapshot !== null && Array.isArray(newSessionSnapshot.optimistic)
+                  ? newSessionSnapshot.optimistic
+                  : [],
+                hostRunning: shellView.hostRunning,
+              })),
             // 弹层是整页浮层：挂在标签区之后、面板之内，任何入口打开都画在同一处。
-            shellNewSession !== null && shellNewSession.getSnapshot().open === true
-              ? renderNewSessionSheet(shellNewSession.getSnapshot(), {
+            // U26 L1：快照来自 useSync 的订阅（上面 newSessionSnapshot），敲键/展开高级项都会重画。
+            newSessionSnapshot !== null && newSessionSnapshot.open === true
+              ? renderNewSessionSheet(newSessionSnapshot, {
                 h,
                 ports: portSnapshot.ports,
                 profiles: logSnapshot.sshProfiles ?? [],
                 actions: {
-                  setField: (key, value) => shellNewSession.setField(key, value),
-                  setBranch: (value) => shellNewSession.setBranch(value),
-                  setType: (type) => shellNewSession.setType(type),
-                  cancel: () => shellNewSession.close(),
+                  setField: (key, value) => shellNewSessionModel.setField(key, value),
+                  setBranch: (value) => shellNewSessionModel.setBranch(value),
+                  setType: (type) => shellNewSessionModel.setType(type),
+                  cancel: () => shellNewSessionModel.close(),
                   refreshPorts: () => { void portModel.refresh(); },
-                  toggleAdvanced: () => {},
+                  toggleAdvanced: () => { shellNewSessionModel.toggleAdvanced(); },
                   create: () => {
-                    void shellNewSession.submit({ ports: portSnapshot.ports }).then((result) => {
+                    void shellNewSessionModel.submit({ ports: portSnapshot.ports }).then((result) => {
                       // 失败：弹层自己保留错误条（不关），树上那条乐观行就地转错。
                       if (result.ok !== true && result.entry !== undefined) {
-                        shellNewSession.markReply(result.entry.opId, { state: 'error', error: result.error });
+                        shellNewSessionModel.markReply(result.entry.opId, { state: 'error', error: result.error });
                       } else if (result.ok === true && result.entry !== undefined) {
                         // 成功了就清 pending（事件面随后把乐观行换成真行）。
-                        shellNewSession.markReply(result.entry.opId, { state: 'open' });
+                        shellNewSessionModel.markReply(result.entry.opId, { state: 'open' });
                       }
                     });
                   },
                 },
               })
               : null,
-            renderTerminal(t, logSnapshot, portSnapshot, logModel, focusSearch, {
-              logRefs: logRefs.current,
-              cliRefs: cliRefs.current,
-              composerRefs: composerRefs.current,
-            }, tabScrollRef),
+            // B3：首帧基线还没到（loading）且一条会话都没有时，内容区画「正在启动主机…」，
+            // 不先闪一张空态卡（空态只属于 `empty`：主机在、只是没有会话）。
+            shellSeam !== null && shellView.skeleton && logSnapshot.sessions.length === 0
+              ? h('main', { className: 'dsl-terminal-card', 'data-sh-content-loading': 'true' },
+                h('div', { className: 'dsl-terminal-empty' }, SHELL_STATUS_TEXT.starting))
+              : renderTerminal(t, logSnapshot, portSnapshot, logModel, focusSearch, {
+                logRefs: logRefs.current,
+                cliRefs: cliRefs.current,
+                composerRefs: composerRefs.current,
+              }, tabScrollRef, shellSeam !== null && shellView.readOnly),
           ),
           renderSettingsSheet(t, logSnapshot, logModel),
           renderFilterSheet(t, logSnapshot, logModel),
@@ -23727,18 +24697,27 @@ window.__ModuleLoader__.load({
         return toastId;
       };
 
-      const dropPending = (sessionId) => {
-        if (snapshot.pending[sessionId] === undefined) return false;
+      // N2（U28 N3）：pending 的收敛必须按 opId——同一会话上一轮的迟到回执/事件不许
+      // 清掉这一轮（第二轮点击会换一个新 opId，槽里只留最新的那一轮）。
+      const isCurrentRound = (sessionId, opId) => {
+        const current = snapshot.pending[sessionId];
+        return current !== undefined && current.opId === opId;
+      };
+
+      const dropPending = (sessionId, opId) => {
+        if (!isCurrentRound(sessionId, opId)) return false;
         const { [sessionId]: _gone, ...rest } = snapshot.pending;
         publish({ pending: Object.freeze(rest) });
         return true;
       };
 
       /** 引擎的超时信号：这里只认 30s「关闭未确认」（resolve 档，引擎已把这轮结束掉）。 */
-      ops.watch((signal) => {
+      const unwatchOps = ops.watch((signal) => {
         if (signal.code !== OPTIMISTIC_SIGNAL.CLOSE_UNCONFIRMED.code) return;
         const sessionId = textValue(signal.sessionId);
         if (sessionId === '' || snapshot.pending[sessionId] === undefined) return;
+        // 上一轮的超时信号迟到：pending 里已经是新一轮（opId 不同）时不许动它。
+        if (textValue(signal.opId) !== '' && snapshot.pending[sessionId].opId !== signal.opId) return;
         const { [sessionId]: _gone, ...pendingRest } = snapshot.pending;
         const { [sessionId]: _old, ...unconfirmedRest } = snapshot.unconfirmed;
         publish({
@@ -23794,16 +24773,21 @@ window.__ModuleLoader__.load({
             ? result.error
             : null;
           if (succeeded || isNotFound(error)) {
-            dropPending(sessionId);
-            return Object.freeze({ ok: true, removed: true, sessionId, reason: '' });
+            // N2：旧一轮的成功回执照样算它自己收尾，但不许删掉新一轮还在关的行。
+            const current = isCurrentRound(sessionId, began.op.opId);
+            dropPending(sessionId, began.op.opId);
+            return Object.freeze({ ok: true, removed: true, sessionId, reason: '', stale: !current });
           }
-          dropPending(sessionId);
-          const reason = closeReasonOf(error) || CLOSE_TEXT.noReason;
-          publish({
-            failed: Object.freeze({ ...snapshot.failed, [sessionId]: Object.freeze({ reason, at: now() }) }),
-          });
-          toast(CLOSE_TEXT.failed, reason, sessionId);
-          return Object.freeze({ ok: false, removed: false, sessionId, reason });
+          // 迟到的失败回执：只有它仍是当前一轮时才恢复行、弹 toast（N2）。
+          if (dropPending(sessionId, began.op.opId)) {
+            const reason = closeReasonOf(error) || CLOSE_TEXT.noReason;
+            publish({
+              failed: Object.freeze({ ...snapshot.failed, [sessionId]: Object.freeze({ reason, at: now() }) }),
+            });
+            toast(CLOSE_TEXT.failed, reason, sessionId);
+            return Object.freeze({ ok: false, removed: false, sessionId, reason });
+          }
+          return Object.freeze({ ok: false, removed: false, sessionId, reason: closeReasonOf(error) || CLOSE_TEXT.noReason, stale: true });
         },
 
         /**
@@ -23818,7 +24802,8 @@ window.__ModuleLoader__.load({
           for (const op of cleared) {
             if (op.kind !== OPTIMISTIC_OP.CLOSE) continue;
             const sessionId = textValue(op.sessionId);
-            if (sessionId !== '' && pending[sessionId] !== undefined) {
+            // N2：事件清 pending 也只清它自己那一轮（旧 E7/E9 不许把新一轮的 40% 灰摘掉）。
+            if (sessionId !== '' && pending[sessionId] !== undefined && pending[sessionId].opId === op.opId) {
               delete pending[sessionId];
               changed = true;
             }
@@ -23858,6 +24843,7 @@ window.__ModuleLoader__.load({
         },
 
         dispose() {
+          unwatchOps();
           ops.reset();
           for (const handle of toastTimers.values()) schedule.clear(handle);
           toastTimers.clear();
@@ -23996,9 +24982,11 @@ window.__ModuleLoader__.load({
     // pending 不自己造状态机：U31 的通用乐观引擎已经把单飞、10s 恢复信号、E15 清 pending
     // 定了，这里只做三件事：
     //   1. dryRun 统计 → 弹层正文（N 个会话 / 共 X MB）与空态判据；
-    //   2. 点 [清空] → 计数与归档列表**本地先归零**（§9.2「清空未分类」行），回执/E15/超时
-    //      三个出口里先到者收尾：成功关弹层 + toast「已清空未分类」；失败/超时恢复计数与
-    //      列表 + toast「清空失败」；部分失败保留成功部分、错误条列出失败目录数；
+    //   2. 点 [清空] → `logs.prune` 发出去，回执/E15/超时三个出口里先到者收尾：成功关弹层 +
+    //      toast「已清空未分类」，并经 `options.onPruned` 通知装配处刷新归档索引（owner 裁定
+    //      U30 N1：树徽标就是会话数，清空日志/归档不改变它；弹层统计在清理中乐观归零、失败/
+    //      超时恢复，归档列表同理由 `onPruneStart`/`onPruneRestore` 本地清空/恢复）；失败/超时
+    //      恢复弹层态 + toast「清空失败」；部分失败保留成功部分、错误条列出失败目录数；
     //   3. ⋯ 菜单（清空日志与归档 / 打开归档）与 4s toast 的渲染。
     //
     // 契约钉子（改任何一条都要先改 U-standalone-host-tech-spec，§9.2）：
@@ -24070,11 +25058,15 @@ window.__ModuleLoader__.load({
      * 快照字段：
      * - `menuOpen` / `open`：⋯ 菜单与 P7 弹层的可见性；
      * - `status`：`idle|loading|ready|empty|stats-error|pruning|failed|partial`（UI §4.8 状态表）；
-     * - `stats`：dryRun 统计 `{sessions, bytes}`（弹层正文用，不随乐观归零）；
-     * - `counters` / `archiveCleared`：**乐观面**——点 [清空] 后先归零（§9.2「清空未分类」），
-     *   失败/超时恢复；成功后保持归零（真值）。外部表面（计数徽标、归档列表）读这两个；
+     * - `stats`：dryRun 统计 `{sessions, bytes}`（弹层正文用；owner 裁定 U30 N1：清理中乐观
+     *   归零、失败/超时恢复；树徽标仍读会话数，不读清理统计）；
      * - `error` / `done` / `failedDirs`：失败原因与部分失败计数；
      * - `toasts`：4s toast（成功「已清空未分类」/ 失败「清空失败」/ 部分失败列计数）。
+     *
+     * `options.onPruned`：一轮清理成功收尾（回执或 E15 先到者，含部分失败——盘上确实删了
+     * 东西）时调一次；装配处用它刷新 P9 归档索引（`logModel.refreshLogArchive()`）。
+     * 回执与 E15 都汇进 `finishPrune`，先到者定格轮次，所以一轮恰好一次；回调抛异常不影响
+     * 收尾（结算与 toast 先落地）。
      *
      * 计时器走注入（`options.timers`），测试推进假表，绝不真等 10 秒。
      */
@@ -24084,6 +25076,11 @@ window.__ModuleLoader__.load({
         set: (callback, ms) => setTimeout(callback, ms),
         clear: (handle) => clearTimeout(handle),
       };
+      const onPruned = typeof options.onPruned === 'function' ? options.onPruned : null;
+      // owner 裁定（U30 N1）：清空开始时把弹层统计乐观归零、归档列表本地清掉；
+      // 失败/超时恢复（成功由 `onPruned` 刷新真值后由装配处 end）。
+      const onPruneStart = typeof options.onPruneStart === 'function' ? options.onPruneStart : null;
+      const onPruneRestore = typeof options.onPruneRestore === 'function' ? options.onPruneRestore : null;
       const ops = new OptimisticOps({ now, timers: schedule, bootId: 'uncat-prune' });
       const listeners = new Set();
       const toastTimers = new Map();
@@ -24093,6 +25090,8 @@ window.__ModuleLoader__.load({
       // 10s 超时也定格本轮——恢复之后迟到的事实不许再把界面拽回「已清空」。
       let round = 0;
       let finalRound = 0;
+      /** 本轮清理前的统计：失败/超时恢复弹层正文用（成功则不需要）。 */
+      let statsBefore = null;
 
       const snapshot = {
         menuOpen: false,
@@ -24102,19 +25101,11 @@ window.__ModuleLoader__.load({
         error: null,
         done: 0,
         failedDirs: 0,
-        zeroed: false,
-        counters: Object.freeze({ sessions: 0, bytes: 0 }),
-        archiveCleared: false,
         toasts: Object.freeze([]),
       };
 
       const publish = (patch) => {
         Object.assign(snapshot, patch);
-        // 乐观面每次随 `zeroed`/`stats` 重算：外部表面只读，不算。
-        snapshot.counters = Object.freeze(snapshot.zeroed
-          ? { sessions: 0, bytes: 0 }
-          : (snapshot.stats ?? { sessions: 0, bytes: 0 }));
-        snapshot.archiveCleared = snapshot.zeroed;
         for (const listener of [...listeners]) listener(snapshot);
       };
 
@@ -24146,19 +25137,39 @@ window.__ModuleLoader__.load({
           const bytes = Number.isFinite(value.freedBytes) ? value.freedBytes : 0;
           const stats = Object.freeze({ sessions, bytes });
           if (sessions <= 0) {
-            publish({ status: 'empty', stats, zeroed: false, error: null });
+            publish({ status: 'empty', stats, error: null });
             return;
           }
-          publish({ status: 'ready', stats, zeroed: false, error: null, failedDirs: 0, done: 0 });
+          publish({ status: 'ready', stats, error: null, failedDirs: 0, done: 0 });
           return;
         }
         publish({ status: 'stats-error', error: errorOf(result?.error) ?? { code: '', message: '' } });
       };
 
       /**
-       * 一轮清理的收尾（回执与 E15 共用）。成功 → 关弹层 + toast；失败 → 恢复计数与列表；
-       * 部分失败 → 保留成功部分（不回退 zeroed），错误条列出失败目录数。
+       * 一轮清理的收尾（回执与 E15 共用）。成功 → 关弹层 + toast + `onPruned` 通知装配处
+       * 刷新归档索引（owner 裁定 U30 N1；部分失败也删了东西，同样通知）；失败 → 恢复弹层态。
        */
+      const notifyPruned = () => {
+        if (onPruned === null) return;
+        try {
+          onPruned();
+        } catch {
+          // 通知失败不拦收尾：结算与 toast 已经落地，刷新归档的下一次打开也会重读。
+        }
+      };
+
+      /** 失败/超时恢复乐观面：弹层统计还原、归档列表还原（成功走 `notifyPruned` 的真值刷新）。 */
+      const notifyRestore = () => {
+        statsBefore = null;
+        if (onPruneRestore === null) return;
+        try {
+          onPruneRestore();
+        } catch {
+          // 同 notifyPruned：恢复通知失败不拦收尾。
+        }
+      };
+
       const finishPrune = (token, outcome) => {
         if (token !== round || finalRound === token) return;
         finalRound = token;
@@ -24168,28 +25179,34 @@ window.__ModuleLoader__.load({
           const done = Number.isInteger(value.deleted) ? value.deleted : 0;
           if (failedDirs > 0) {
             // 部分失败（S.err.purgePartial）：成功删掉的不回滚，只报失败的那部分。
-            publish({ status: 'partial', failedDirs, done });
+            // owner 裁定（U30 N1）：统计与归档列表恢复（失败的部分还留在盘上）。
+            publish({ status: 'partial', failedDirs, done, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
             toast(UNCAT_PRUNE_TEXT.partial(done, failedDirs));
+            notifyPruned();
+            notifyRestore();
             return;
           }
           publish({ open: false, status: 'idle', error: null, failedDirs: 0, done: 0 });
           toast(UNCAT_PRUNE_TEXT.successToast);
+          notifyPruned();
           return;
         }
-        // 失败：计数与列表恢复（§9.2 失败回滚）+ toast「清空失败」+ 弹层 danger 错误条。
-        publish({ status: 'failed', zeroed: false, error: errorOf(outcome?.error) ?? { code: '', message: '' } });
+        // 失败：弹层态恢复（§9.2 失败回滚）+ toast「清空失败」+ 弹层 danger 错误条。
+        publish({ status: 'failed', error: errorOf(outcome?.error) ?? { code: '', message: '' }, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
         toast(UNCAT_PRUNE_TEXT.failed);
+        notifyRestore();
       };
 
-      // 10s 恢复信号（引擎已把这轮 resolve 掉）：计数与列表恢复 + toast；本轮定格，
+      // 10s 恢复信号（引擎已把这轮 resolve 掉）：弹层态恢复 + toast；本轮定格，
       // 迟到的回执/E15 不再改界面。
       ops.watch((signal) => {
         if (signal.code !== OPTIMISTIC_SIGNAL.PRUNE_RESTORE.code) return;
         if (finalRound === round) return;
         finalRound = round;
-        if (!snapshot.zeroed) return;
-        publish({ status: snapshot.open ? 'ready' : snapshot.status, zeroed: false });
+        // owner 裁定（U30 N1）：10s 没回执 → 统计与归档列表恢复（乐观面只活到信号为止）。
+        publish({ status: snapshot.open ? 'ready' : snapshot.status, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
         toast(UNCAT_PRUNE_TEXT.failed);
+        notifyRestore();
       });
 
       const controller = {
@@ -24234,8 +25251,17 @@ window.__ModuleLoader__.load({
           const began = ops.begin(OPTIMISTIC_OP.PRUNE, { action: UNCAT_PRUNE_ACTION, projectKey: OPTIMISTIC_PROJECT_KEY });
           if (began.ok !== true) return;
           const token = ++round;
-          // 乐观先行（§9.2「清空未分类」）：计数归零、归档列表本地清空；正文仍用统计值。
-          publish({ status: 'pruning', zeroed: true, error: null, failedDirs: 0, done: 0 });
+          // 状态先行（§9.2「清空未分类」）：弹层进「正在清空…」；owner 裁定（U30 N1）：
+          // 弹层统计先归零（乐观），归档列表本地清掉，失败/超时再恢复；树徽标是会话数，全程不动。
+          statsBefore = snapshot.stats;
+          publish({ status: 'pruning', error: null, failedDirs: 0, done: 0, stats: Object.freeze({ sessions: 0, bytes: 0 }) });
+          if (onPruneStart !== null) {
+            try {
+              onPruneStart();
+            } catch {
+              // 乐观面挂不上不影响清理本身（结算仍会走回执/E15/超时）。
+            }
+          }
           let result;
           try {
             result = await connection.rpc(UNCAT_PRUNE_ACTION, { projectKey: OPTIMISTIC_PROJECT_KEY });
@@ -24306,7 +25332,6 @@ window.__ModuleLoader__.load({
             error: null,
             done: 0,
             failedDirs: 0,
-            zeroed: false,
             toasts: Object.freeze([]),
           });
         },
@@ -24509,8 +25534,12 @@ window.__ModuleLoader__.load({
         ? UNCAT_PRUNE_TEXT.loading
         : status === 'empty'
           ? UNCAT_PRUNE_TEXT.empty
-          // 正文用统计值（清理中也不改口）：乐观归零只作用于外部计数与归档列表。
-          : UNCAT_PRUNE_TEXT.body(stats.sessions, formatByteSize(stats.bytes));
+          // 统计失败正文只显示「统计失败」（U30 N2）：零计数是从未取到统计，
+          // 不是「真的没有可删的内容」，不许落回「将删除 0 个会话…」那句话。
+          : status === 'stats-error'
+            ? UNCAT_PRUNE_TEXT.statsError
+            // owner 裁定（U30 N1）：清理中统计先归零（乐观），失败/超时恢复；成功直接关弹层。
+            : UNCAT_PRUNE_TEXT.body(stats.sessions, formatByteSize(stats.bytes));
 
       // 错误条三态：统计失败 / 清理失败（码 + 消息）/ 部分失败（成功数 + 失败目录数）。
       let errorBar = null;
@@ -24568,6 +25597,8 @@ window.__ModuleLoader__.load({
         'data-sh-uncat-prune-overlay': 'true',
         style: UNCAT_PRUNE_STYLE.overlay,
         onClick: () => {
+          // 清理中点遮罩不关弹层（U30 N4）：与 [取消] 禁用同口径——回执/超时仍会结算。
+          if (pruning) return;
           if (onCancel !== null) onCancel();
         },
       },
@@ -24674,9 +25705,20 @@ window.__ModuleLoader__.load({
         const settingsStore = new SerialLogSettingsStore();
         const historyStore = new SerialLogHistoryStore();
         const deviceStore = new SerialLogDeviceStore();
-        // U23: the renderer has exactly one road to the host (§4.8). The host (shell / preload)
+        // U33 B1：壳由页面上的宿主脚本（shell/host.mjs）提供真 slots；DSH 宿主没有这个键。
+        const shellMode = ctx.shell === true;
+        // U23: the renderer has exactly one road to the host (搂4.8). The host (shell / preload)
         // binds the bridge on connection.transport; the models only know rpc/events/stream.
-        const transportSeam = ctx.connection.transport ?? transport();
+        // 壳里必须经过 `lib/transport` 的 seam（首帧校验、since 游标、每会话一条都在那里判）；
+        // DSH 宿主给的是它自己装配好的 seam，原样用。
+        let transportSeam;
+        if (shellMode && ctx.connection !== null && typeof ctx.connection === 'object'
+          && ctx.connection.kernel !== null && typeof ctx.connection.kernel === 'object') {
+          transportSeam = transport(ctx.connection.kernel);
+          transportSeam.connect();
+        } else {
+          transportSeam = ctx.connection.transport ?? transport();
+        }
         // The port list action comes from the frozen contract through the seam (G4): its name
         // lives only in host/protocol.js, which is not inlined into this bundle.
         const portModel = new PortListModel(
@@ -24744,12 +25786,41 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({}),
         }, SerialLogTabTitle)), 'serial-log: sidebar-right tab title');
+        // U33 B1：壳里三段式挂载——树 / 会话页 / 退出控件各占一个槽。面板不再画树与自己的
+        // 退出键，只画 P2 会话页；树与退出键由下面两个壳专用槽注册到宿主脚本的挂载点。
+        const shellOnly = shellMode
+          ? { connectionSeam: transportSeam, windowBridge: ctx.windowBridge ?? null }
+          : null;
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: 'serial-log',
           locale: NS,
-          inject: () => ({ model: portModel, logModel }),
+          inject: () => ({
+            model: portModel,
+            logModel,
+            // 壳里把接缝与顶栏 chrome 一起交给面板；DSH 路径保持原来的最小注入。
+            ...(shellOnly !== null ? {
+              ...shellOnly,
+              shellChrome: ctx.shellChrome ?? null,
+              shellTreeSeparate: true,
+              shellQuitSeparate: true,
+            } : {}),
+          }),
         }, SerialLogPanel)), 'serial-log: global panel');
+        if (shellMode) {
+          ctx.effect(() => ctx.slots.inject('shell.sidebar.tree', () => ctx.slots.register({
+            name: 'shell.sidebar.tree',
+            key: 'serial-log-tree',
+            locale: NS,
+            inject: () => ({ t, model: portModel, logModel, ...shellOnly }),
+          }, ShellSidebarTreeSlot)), 'serial-log: shell sidebar tree');
+          ctx.effect(() => ctx.slots.inject('shell.quit', () => ctx.slots.register({
+            name: 'shell.quit',
+            key: 'serial-log-quit',
+            locale: NS,
+            inject: () => ({ ...shellOnly }),
+          }, ShellQuitControl)), 'serial-log: shell quit control');
+        }
         ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
           name: 'sidebar.right.pane.tab',
           key: TAB_ID,

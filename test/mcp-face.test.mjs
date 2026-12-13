@@ -264,14 +264,15 @@ const HTTP_ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (in
 /** 空会话服务：`serial_status` / `sessions.list` 不需要真设备。 */
 const emptySessions = () => ({ listSessions: () => [], getSession: () => null, getState: () => null, getStats: () => null });
 
-/** 真 HTTP 的 `/mcp`：注册表与分派器按生产形状装配，只有服务是空桩。 */
+/** 真 HTTP 的 `/mcp`：注册表与分派器按生产形状装配，只有服务是空桩。
+ *  返回 `{ url, dispatcher }`——U21 N1 的对照用例需要拿同一个分派器直接出参照载荷。 */
 async function startMcpHost(t) {
   const clients = new ClientRegistry({ rootToken: HTTP_ROOT_TOKEN });
   const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: emptySessions() } });
   const host = createHostServer({ dispatcher, clientRegistry: clients });
   const port = await host.listen();
   t.after(() => host.close());
-  return `http://127.0.0.1:${port}${protocol.ENDPOINTS.MCP}`;
+  return { url: `http://127.0.0.1:${port}${protocol.ENDPOINTS.MCP}`, dispatcher };
 }
 
 /** 一次 `/mcp` 调用；`NO_TOKEN` 表示故意不带令牌（`undefined` 会触发默认参数）。 */
@@ -286,7 +287,7 @@ function postMcp(url, message, token = HTTP_ROOT_TOKEN) {
 }
 
 test('http: /mcp answers tools/list identically to the proxy', async (t) => {
-  const url = await startMcpHost(t);
+  const { url } = await startMcpHost(t);
   const response = await postMcp(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
   assert.equal(response.status, 200);
   const body = await response.json();
@@ -299,7 +300,7 @@ test('http: /mcp answers tools/list identically to the proxy', async (t) => {
 });
 
 test('http: /mcp without a token answers host/unauthorized with HTTP 401, and so does a wrong token', async (t) => {
-  const url = await startMcpHost(t);
+  const { url } = await startMcpHost(t);
   for (const token of [NO_TOKEN, 'x'.repeat(43)]) {
     const response = await postMcp(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, token);
     assert.equal(response.status, 401);
@@ -310,7 +311,7 @@ test('http: /mcp without a token answers host/unauthorized with HTTP 401, and so
 });
 
 test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t) => {
-  const url = await startMcpHost(t);
+  const { url } = await startMcpHost(t);
 
   // ① 协议错误：未知工具在 stdio 与 HTTP 都是 -32602（工具名不落适配层）。
   const unknownTool = await (await postMcp(url, {
@@ -338,7 +339,7 @@ test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t
 });
 
 test('http: tools/call runs through the host action dispatcher', async (t) => {
-  const url = await startMcpHost(t);
+  const { url } = await startMcpHost(t);
   const response = await postMcp(url, {
     jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'serial_status', arguments: {} },
   });
@@ -351,11 +352,36 @@ test('http: tools/call runs through the host action dispatcher', async (t) => {
 });
 
 test('http: initialize answers with the mcp-face initializeResult', async (t) => {
-  const url = await startMcpHost(t);
+  const { url } = await startMcpHost(t);
   const requested = '2024-11-05';
   const body = await (await postMcp(url, {
     jsonrpc: '2.0', id: 6, method: 'initialize', params: { protocolVersion: requested },
   })).json();
   assert.deepEqual(body.result, face.initializeResult({ protocolVersion: requested }));
   assert.equal(body.result.serverInfo.version, '0.2.0');
+});
+
+// U21 N1：主机域错误必须有常驻用例——`/mcp` 的载荷与 `face.mcpResult(dispatcher 结果)`
+// 逐字相等，缺口才不会随重构漂移。`serial_write` 打不存在的会话是最低成本的主机域失败。
+test('http: a host-domain error through /mcp is byte-identical to face.mcpResult of the dispatcher result', async (t) => {
+  const { url, dispatcher } = await startMcpHost(t);
+  const args = { sessionId: 'serial-404', text: 'ping' };
+  // 同一个分派器先走一遍参照路径：这就是 stdio 面将会拿到的载荷。
+  const dispatchResult = await dispatcher.dispatch(
+    { ...face.rpcRequest('serial_write', args), client: { kind: 'mcp' } },
+    { token: HTTP_ROOT_TOKEN },
+  );
+  assert.equal(dispatchResult.ok, false, '空会话服务下 serial_write 必然失败，先自证参照物是失败结果');
+  const stdio = face.mcpResult(dispatchResult, 'serial_write');
+
+  const body = await (await postMcp(url, {
+    jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'serial_write', arguments: args },
+  })).json();
+  assert.equal(body.result.isError, true, '主机域错误也是 isError:true，不是 JSON-RPC error');
+  assert.equal(body.result.content[0].text, stdio.content[0].text, '/mcp 与 stdio 参照载荷逐字相等');
+  const payload = JSON.parse(body.result.content[0].text);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, dispatchResult.error.code, 'error.code 来自动作层，与分派器同源');
+  assert.equal(typeof payload.error.code, 'string');
+  assert.ok(payload.error.code.startsWith('session/'), `主机域错误码应在 session/ 域，实得 ${payload.error.code}`);
 });

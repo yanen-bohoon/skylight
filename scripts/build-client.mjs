@@ -104,6 +104,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'ui/tree',
     file: 'client-src/ui/tree.js',
   }),
+  // U33：壳级事件面总装。它读 `ui/tree` 的 `applyTreeFrame`（真实 import，构建时剥掉），
+  // 所以排在 `ui/tree` 之后、`ui/panel` 之前——面板读 `createShellWiring`。
+  Object.freeze({
+    id: 'ui/shell-wiring',
+    file: 'client-src/ui/shell-wiring.js',
+  }),
   // U26：P3 新建会话（弹层 + 乐观提交）。读 `model/port-list-model` 与 `model/ssh-profile-model`
   // 的那两份列表，所以排在这两个之后——生成区共用一个 factory 作用域，顺序只是可读性。
   Object.freeze({
@@ -310,8 +316,17 @@ export const CLIENT_LOADER = String.raw`(function installShellLoader() {
   function shellStart(entry) {
     const plugin = entry.factory(requireFor(window.requireForIoWorkbench));
     const seam = window.ioWorkbench;
+    const shellMode = seam !== null && typeof seam === 'object' && typeof seam.connect === 'function';
     // 渲染层到主机的唯一接缝：模型只认 rpc/events/stream，壳主进程决定它们怎么走。
-    const shellConnection = { transport: typeof seam?.connect === 'function' ? seam.connect() : undefined };
+    // kernel 是接缝内核（preload 的 connect 结果）；装配处（手写半）用它建
+    // lib/transport 那份 seam（信封、首帧、游标、每会话一条都在那里判）。
+    const shellImpl = shellMode ? seam.connect() : undefined;
+    const shellConnection = {
+      transport: shellImpl,
+      kernel: shellMode ? { connect: () => shellImpl } : undefined,
+    };
+    // 壳侧宿主脚本（shell/host.mjs）实现真的 slots 与顶栏 chip；没有它就不是壳路径。
+    const shellHost = window.ioWorkbenchShell;
     if (typeof plugin?.apply !== 'function') return;
     plugin.apply({
       effect(register) {
@@ -319,9 +334,14 @@ export const CLIENT_LOADER = String.raw`(function installShellLoader() {
       },
       locale: { bind: () => (key) => key, register: () => {} },
       connection: shellConnection,
-      slots: { inject() {}, register: () => ({}) },
+      slots: shellHost !== null && typeof shellHost === 'object' && shellHost.slots !== null && typeof shellHost.slots === 'object'
+        ? shellHost.slots
+        : { inject() {}, register: () => ({}) },
       sidebarRight: { openTab: () => {} },
       sidebarRightTabs: { register: () => ({}) },
+      windowBridge: shellImpl ?? null,
+      shellChrome: shellHost !== null && typeof shellHost === 'object' ? shellHost.chrome ?? null : null,
+      shell: shellMode && shellHost !== null && typeof shellHost === 'object',
     });
   }
 

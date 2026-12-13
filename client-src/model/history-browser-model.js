@@ -28,6 +28,22 @@ export function baseSessionIdOf(directoryName) {
 }
 
 /**
+ * 「未分类」判据（U30 N5 抽出）：空键/缺键 = 未分类，与树同口径。
+ * 菜单启用（有没有可清理的未分类历史）与分组（`historyGroupsOf`）共用这一份，
+ * 不许在界面层再写一遍。
+ */
+export function isUncategorizedEntry(entry) {
+  return entry !== null && typeof entry === 'object'
+    && (entry.projectKey === UNCATEGORIZED_PROJECT_KEY
+      || typeof entry.projectKey !== 'string' || entry.projectKey === '');
+}
+
+/** 历史里有没有未分类记录（未分类 ⋯ 菜单第一项的启用判据）。 */
+export function hasUncategorizedEntries(entries) {
+  return (Array.isArray(entries) ? entries : []).some(isUncategorizedEntry);
+}
+
+/**
  * P9 历史的分组（U30，UI §4.10）：「未分类」一组 + COM / SSH 两组。
  *
  * 分组与名称只在模型层拼一次，界面照抄——「未分类」的显示名来自 `archiveKeyLabel`，
@@ -38,10 +54,8 @@ export function baseSessionIdOf(directoryName) {
 export function historyGroupsOf(entries, filter = null) {
   const list = Array.isArray(entries) ? entries.filter(entry => entry !== null && typeof entry === 'object') : [];
   // 与树的口径一致（`projectKeyOf`）：空键 = 没有项目 = 未分类，不是第三种分组。
-  const inUncategorized = entry => entry.projectKey === UNCATEGORIZED_PROJECT_KEY
-    || typeof entry.projectKey !== 'string' || entry.projectKey === '';
-  const uncategorized = list.filter(inUncategorized);
-  const rest = list.filter(entry => !inUncategorized(entry));
+  const uncategorized = list.filter(isUncategorizedEntry);
+  const rest = list.filter(entry => !isUncategorizedEntry(entry));
   const groups = Object.freeze([
     Object.freeze({
       key: UNCATEGORIZED_PROJECT_KEY,
@@ -116,6 +130,8 @@ export class HistoryBrowserModel {
   #pruneRunning = false;
   /** P9 的分组过滤（U30）：`UNCATEGORIZED_PROJECT_KEY` = 只显示「未分类」，null = 全部。 */
   #projectFilter = null;
+  /** owner 裁定（U30 N1）：清空未分类期间，归档列表里的未分类行先本地清掉、失败/超时再恢复。 */
+  #uncatArchiveClearing = false;
 
   constructor({
     entries = null,
@@ -234,6 +250,9 @@ export class HistoryBrowserModel {
    */
   archiveRowsFor(entry) {
     if (entry === null || entry === undefined || entry.transport === 'ssh') return Object.freeze([]);
+    // owner 裁定（U30 N1）：清空未分类这一轮在飞时，未分类的落盘行先乐观清掉；
+    // 回执/E15 成功由装配处刷新索引后恢复为真值，失败/超时由 `endUncatArchiveClear` 恢复。
+    if (this.#uncatArchiveClearing && isUncategorizedEntry(entry)) return Object.freeze([]);
     const sessionId = typeof entry.lastSessionId === 'string' ? entry.lastSessionId.trim() : '';
     if (sessionId === '') return Object.freeze([]);
     const matches = Object.values(this.#archiveIndex)
@@ -297,6 +316,8 @@ export class HistoryBrowserModel {
         pruneRunning: this.#pruneRunning,
         // U30：P9 的分组过滤条只认这一个值（null = 没有过滤）。
         filter: this.#projectFilter,
+        // owner 裁定（U30 N1）：未分类清理在飞时归档列表已本地清掉（供界面给禁用/空态）。
+        uncatArchiveClearing: this.#uncatArchiveClearing,
         // 删除台账（持久化）：刷新/新窗口之后仍能说清「为什么没有这个文件」。
         deletedReasons: Object.freeze(Object.fromEntries(this.#deletedReasons)),
       }),
@@ -418,6 +439,22 @@ export class HistoryBrowserModel {
   }
 
   // ──── 落盘日志（item 27）────────────────────────────────────────────────────
+
+  /**
+   * owner 裁定（U30 N1）：清空未分类的乐观面。开始 → 未分类归档行本地清空；
+   * 成功收尾（回执/E15 先到）由装配处刷新索引后 end；失败/超时也要 end 恢复。
+   */
+  beginUncatArchiveClear() {
+    if (this.#disposed || this.#uncatArchiveClearing) return;
+    this.#uncatArchiveClearing = true;
+    this.#onChange();
+  }
+
+  endUncatArchiveClear() {
+    if (this.#disposed || !this.#uncatArchiveClearing) return;
+    this.#uncatArchiveClearing = false;
+    this.#onChange();
+  }
 
   /** 一次 `logs/sessions`：本项目所有会话目录及其文件状态。 */
   async refreshLogArchive() {

@@ -324,9 +324,7 @@ export function createRenameEditor(connection, options = {}) {
       publish({ editing: Object.freeze({ ...snapshot.editing, draft: String(value ?? ''), hint: '' }) });
     },
 
-    /**
-     * Esc：只关编辑器，**不发请求**（UI §4.5）。
-     */
+    /** Esc：只关编辑器，**不发请求**（UI §4.5）。 */
     cancel() {
       if (snapshot.editing === null) return;
       publish({ editing: null });

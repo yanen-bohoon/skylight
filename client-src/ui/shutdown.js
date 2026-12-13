@@ -675,15 +675,19 @@ export function createShutdownSurface({
     },
 
     /**
-     * 订阅 `/events`：首帧 `sessions.reset` 把会话整体交进来（剪断范围的唯一数据源），
-     * E1–E3 进状态机，E8 `session.error` 在退出中点亮失败行。
+     * 订阅事件面：U33 B2 起**不再自开连接**，改吃壳级总装（`ui/shell-wiring`）转发的同一批帧
+     * ——整个壳只允许一条 `/events`（§4.5 规则 2/3）。`source` 是总装（`onConnection` 给基线、
+     * `onFrame` 给之后的每一帧）。
+     *
+     * 首帧 `sessions.reset` 把会话整体交进来（剪断范围的唯一数据源），E1–E3 进状态机，
+     * E8 `session.error` 在退出中点亮失败行。
      */
-    subscribeEvents() {
+    subscribeEvents(source = null) {
       if (unsubscribeHost !== null) return unsubscribeHost;
-      const connection = kernel.events({ since: 0, query: { client: 'shell' } });
-      const socket = connection !== null && typeof connection === 'object' ? connection.socket : null;
-      if (socket === null || typeof socket.addEventListener !== 'function') return () => {};
-      let first = true;
+      if (source === null || typeof source !== 'object'
+        || (typeof source.onFrame !== 'function' && typeof source.onConnection !== 'function')) {
+        return () => {};
+      }
       const onFrame = (raw) => {
         let frame = raw !== null && typeof raw === 'object' ? raw.data ?? raw : null;
         if (typeof frame === 'string') {
@@ -694,14 +698,11 @@ export function createShutdownSurface({
           }
         }
         if (frame === null || typeof frame !== 'object' || typeof frame.type !== 'string') return;
-        // 首帧必须是 reset（§4.5 规则 2）：它带的是**全部**会话，正是剪断范围。
-        if (first) {
-          first = false;
-          if (frame.type === RESET_EVENT_NAME) {
-            const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
-            model.setSessions(Array.isArray(data.sessions) ? data.sessions : []);
-            return;
-          }
+        // 每条连接的首帧恒为 reset（§4.5 规则 2）；重连后的 reset 同样是新的剪断范围。
+        if (frame.type === RESET_EVENT_NAME) {
+          const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+          model.setSessions(Array.isArray(data.sessions) ? data.sessions : []);
+          return;
         }
         if (frame.type === 'session.error') {
           const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
@@ -710,11 +711,16 @@ export function createShutdownSurface({
         }
         model.onEvent(frame);
       };
-      socket.addEventListener('message', onFrame);
+      const offFrame = typeof source.onFrame === 'function' ? source.onFrame(onFrame) : () => {};
+      // 晚订阅者（总装已过 reset）由 `onConnection` 的 baseline 补上同一帧。
+      const offConnection = typeof source.onConnection === 'function'
+        ? source.onConnection((_connection, baseline) => {
+          if (baseline !== null && baseline !== undefined) onFrame(baseline);
+        })
+        : () => {};
       unsubscribeHost = () => {
-        if (typeof socket.removeEventListener === 'function') socket.removeEventListener('message', onFrame);
-        if (typeof connection.close === 'function') connection.close();
-        if (typeof socket.close === 'function') socket.close();
+        offFrame();
+        offConnection();
         unsubscribeHost = null;
       };
       return unsubscribeHost;

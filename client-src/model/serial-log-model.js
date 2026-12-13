@@ -3110,6 +3110,11 @@ toggleSession = (cardId) => {
 
   refreshLogArchive = () => this.#historyBrowserModel.refreshLogArchive();
 
+  /** owner 裁定（U30 N1）：清空未分类期间的归档列表乐观清空 / 恢复。 */
+  beginUncatArchiveClear = () => this.#historyBrowserModel.beginUncatArchiveClear();
+
+  endUncatArchiveClear = () => this.#historyBrowserModel.endUncatArchiveClear();
+
   pruneLogArchive = () => this.#historyBrowserModel.runPrune();
 
   openLogViewer = (row) => this.#historyBrowserModel.openLogViewer(row);
