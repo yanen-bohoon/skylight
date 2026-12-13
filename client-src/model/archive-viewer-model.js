@@ -15,6 +15,7 @@
  * 字节切，按行号或来源裁剪都得先知道每行是什么，那等于整份读一遍。代价写在这里：
  * 过滤看得见的是「已加载的行」，翻页继续按同一条件筛。
  */
+import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 
 /** 一次分页请求的默认字节数：与 Host 的默认页一致（256 KiB）。 */
 export const DEFAULT_VIEWER_PAGE_BYTES = 256 * 1024;
@@ -43,6 +44,17 @@ export const VIEWER_BYTES_PER_CHAR = 2;
 
 /** 分页读的来源标签，与 `lines.ndjson` 的 `s` 字段一一对应。 */
 export const VIEWER_SOURCES = Object.freeze(['rx', 'tx', 'flash', 'sys']);
+
+/**
+ * 归档键的显示名（U30，UI §4.8/§4.9/§4.10）。
+ *
+ * `uncategorized` 是投影里的项目键（§3.6），不是给人看的词：凡是把它显示出来的地方
+ * （P7 弹层、P8 归档、P9 历史的分组头与过滤条）一律显示「未分类」，与树节点同名，
+ * **绝不显示原始键名**。其它键原样返回——它们本来就是项目名。
+ */
+export function archiveKeyLabel(projectKey) {
+  return projectKey === UNCATEGORIZED_PROJECT_KEY ? '未分类' : projectKey;
+}
 
 function textOf(value) {
   return typeof value === 'string' ? value : '';

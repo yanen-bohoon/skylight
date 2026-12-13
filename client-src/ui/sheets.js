@@ -4,7 +4,8 @@
 // never mutate the model directly; the handlers they build call it.
 import { formatHostTime, parseAnsiSegments } from '../lib/model-helpers.js';
 import { SETTINGS_DEFAULTS } from '../lib/settings-constants.js';
-import { VIEWER_SOURCES } from '../model/archive-viewer-model.js';
+import { VIEWER_SOURCES, archiveKeyLabel } from '../model/archive-viewer-model.js';
+import { historyGroupsOf } from '../model/history-browser-model.js';
 import { sshAttributionColors } from '../model/ssh-terminal-viewport.js';
 import { CloseGlyph, FilterGlyph, HistoryGlyph, SettingsGlyph } from './glyphs.js';
 import { formatHexBytes, renderAnsiText } from './log-view.js';
@@ -852,12 +853,26 @@ export function renderHistoryBrowser(t, snapshot, logModel) {
           t('logStatusUnavailable', { message: browser.logArchiveError })),
       h('div', { className: 'dsl-history-layout' },
         h('div', { className: 'dsl-history-list' },
+          // U30：P9 过滤条——「打开归档」带 `filter` 进来时只显示那一组（UI §4.10）。
+          browser.filter === null || browser.filter === undefined
+            ? null
+            : h('div', {
+              className: 'dsl-history-filter-bar',
+              'data-dsl-history-filter': browser.filter,
+              style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', font: 'var(--sh-font-12)', color: 'var(--sh-text-2)' },
+            },
+              h('span', null, `仅显示 ${archiveKeyLabel(browser.filter)}`),
+              h('button', {
+                type: 'button',
+                className: 'dsl-btn dsl-history-filter-clear',
+                'data-dsl-history-filter-clear': 'true',
+                onClick: () => logModel.clearHistoryProjectFilter?.(),
+              }, '显示全部')),
           entries.length === 0
             ? h('div', { className: 'dsl-history-empty' }, t('noArchivedSessions'))
-            : [
-              renderHistoryGroup('COM', entries.filter(entry => entry.transport !== 'ssh')),
-              renderHistoryGroup('SSH', entries.filter(entry => entry.transport === 'ssh')),
-            ],
+            // 分组与「未分类」显示名只在模型层拼（`historyGroupsOf`），界面照抄。
+            : (typeof logModel.historyGroups === 'function' ? logModel.historyGroups() : historyGroupsOf(entries, browser.filter))
+              .map(group => renderHistoryGroup(group.label, group.entries)),
         ),
         h('div', { className: 'dsl-history-detail' },
           h('div', { className: 'dsl-history-detail-head' },
