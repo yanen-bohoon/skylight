@@ -1,0 +1,517 @@
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { failure } from '../host/operation-result.js';
+import { ACTION_NAMES, TIMEOUTS } from '../host/protocol.js';
+import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/announce.mjs';
+import { readDiscovery, waitForHost } from '../app/launch.mjs';
+import { acquireInstance, buildHostSpawn, helloOnPipe, readLockFile } from '../app/lock.mjs';
+import { createHostBridge } from './bridge.mjs';
+
+/**
+ * 桌面壳的主进程（冻结契约 a00db21 §1、§2.1、§4.3、§4.8）。
+ *
+ * 只做三件事：发现/拉起主机 → 开窗 → 转发。**启动逻辑一行都不复制**：L1–L5 住在
+ * `app/lock.mjs`（管道即锁、接管前提、spawn）与 `app/launch.mjs`（就绪三证、发现文件）里，
+ * 壳只按顺序调它们。壳自己回答两个壳专属的问题：这一次该不该开窗（`--shell=never|auto`），
+ * 以及窗口 × 走到 P6 的哪一步。
+ *
+ * Electron 是**注入**的（默认 `import('electron')`）：本单元不安装它，所以所有 Electron 调用
+ * 都收在 `createElectronShell` 一个函数里，测试给假模块。
+ */
+
+/** §4.3：`app/main.mjs` 只认一个壳开关，默认 `auto`。 */
+export const SHELL_MODES = Object.freeze(['never', 'auto']);
+
+/** P6 的四个去处（UI §4.1 窗口 ×、§4.3 S1）。**没有** "kill" 这种出口。 */
+export const WINDOW_ROUTES = Object.freeze({
+  CLOSE: 'close',
+  MINIMIZE: 'minimize',
+  SHUTDOWN: 'shutdown',
+  CANCEL: 'cancel',
+});
+
+/**
+ * §4.4 A：动作名只从冻结动作表的 HOST 族取（G4），壳里不另写一份字面量表。
+ * 认不出名字就抛——说明契约里已经没有这个动作，让它炸在装配处，而不是发一条没人认得的请求。
+ */
+const actionNamed = (name) => {
+  const found = ACTION_NAMES.HOST.find((action) => action === name);
+  if (found === undefined) throw new Error(`shell/main.mjs: ${name} is not in the frozen host action table (§4.4 A)`);
+  return found;
+};
+/** `host.window.show`：主机叫窗的入口（`--shell=auto` 之后的那一次 spawn 由服务端完成）。 */
+export const WINDOW_SHOW_ACTION = actionNamed('host.window.show');
+const HOST_SHUTDOWN_ACTION = actionNamed('host.shutdown');
+/** 数"有没有 agent 在用"：§4.8 订阅表里唯一的会话列表动作。 */
+const SESSIONS_LIST_ACTION = 'sessions.list';
+
+export const SHELL_FAILED_CODE = 'host/shell-failed';
+
+/**
+ * 命令行里的壳开关。出现别的值就在装配期报错——静默当成 `auto` 会让"`never` 里冒出第二个
+ * 窗口"变成一次没人注意的行为变化（§4.3 只认两个值）。
+ *
+ * @param {string[]} argv
+ * @returns {'never'|'auto'}
+ */
+export function shellModeFrom(argv = []) {
+  let mode = 'auto';
+  for (const arg of argv) {
+    if (typeof arg !== 'string' || !arg.startsWith('--shell=')) continue;
+    const value = arg.slice('--shell='.length);
+    if (!SHELL_MODES.includes(value)) {
+      throw new TypeError(`shell/main.mjs only knows --shell=never|auto (got --shell=${value})`);
+    }
+    mode = value;
+  }
+  return mode;
+}
+
+/**
+ * §4.1 `/events` 查询串里的壳那两个键：`?shellPid=<pid>&window=open|hidden`。
+ * `since` 与 `client=shell` 由传输接缝与 `shell/bridge.mjs` 加，壳只带这两个。
+ *
+ * @param {{ shellState: () => { pid: number|null, windowOpen: boolean } }} options
+ * @returns {{ shellPid: number, window: 'open'|'hidden' }}
+ */
+export function eventsQuery({ shellState }) {
+  const state = shellState();
+  return {
+    // shellPid 是**主机**进程的 pid（§4.3 `host/shell.pid`）：主机用它认"哪个壳在看"。
+    shellPid: Number.isInteger(state.pid) ? state.pid : process.pid,
+    window: state.windowOpen === true ? 'open' : 'hidden',
+  };
+}
+
+/**
+ * 渲染层的传输内核：把 `shell/bridge.mjs` 绑上壳拿到的 `{url, token}`。
+ *
+ * `client-src/lib/transport.js` 只认这个形状（`connect({url, token})` 交出 `{rpc, events, stream}`），
+ * 根令牌因此只出现在这一处——渲染层换不了实现，也就换不掉第二条路。
+ */
+export function createShellBridge({ bridge, url, token }) {
+  if (bridge === null || typeof bridge !== 'object' || typeof bridge.connect !== 'function') {
+    throw new TypeError('createShellBridge needs shell/bridge.mjs createHostBridge(...)');
+  }
+  return Object.freeze({
+    connect: (discovery) => bridge.connect(
+      discovery !== null && typeof discovery === 'object' && discovery.url !== undefined
+        ? { url: discovery.url, token: discovery.token }
+        : { url, token },
+    ),
+  });
+}
+
+/**
+ * 窗口 × 的路由（§4.3 S1 / UI §4.1 / A7）：无 agent 在用时直接关；有 agent 在用时三选一
+ * （收起 / 连主机一起关 / 取消）。**只有人选了"连主机一起关"才关机**，而且关机也走
+ * `host.shutdown`（S2），不是在本地杀进程——壳里根本没有杀进程的出口。
+ */
+export function createCloseRouter({ agentSessions, askNative, shutdownHost, warn = () => {} }) {
+  const decide = async () => {
+    const busy = await countOf(agentSessions, warn);
+    if (busy === 0) return WINDOW_ROUTES.CLOSE;
+    let choice;
+    try {
+      choice = await askNative({ choiceSet: [WINDOW_ROUTES.MINIMIZE, WINDOW_ROUTES.SHUTDOWN, WINDOW_ROUTES.CANCEL] });
+    } catch (error) {
+      // 弹不出来 = 没人做过决定：取消，绝不替人"顺手关掉"。
+      warn(`[shell] 关闭确认弹层失败，按取消处理：${error?.message ?? error}`);
+      return WINDOW_ROUTES.CANCEL;
+    }
+    if (choice === WINDOW_ROUTES.SHUTDOWN) {
+      // `client.kind:'shell'` 是 S2 的判据：主机会对别的 kind 回 `host/human-only`。
+      const answer = await shutdownHost({ reason: 'window-close', client: { kind: 'shell' } });
+      if (answer !== null && typeof answer === 'object' && answer.ok === false) {
+        warn(`[shell] host.shutdown 被拒：${answer.error?.code ?? 'unknown'}`);
+      }
+      return WINDOW_ROUTES.SHUTDOWN;
+    }
+    return choice === WINDOW_ROUTES.MINIMIZE ? WINDOW_ROUTES.MINIMIZE : WINDOW_ROUTES.CANCEL;
+  };
+  return Object.freeze({
+    route: decide,
+    /** 顶栏 ⏻ 与窗口 × 是同一个确认（UI §4.1：关闭 = P6，等同 ⏻）。 */
+    routePower: decide,
+  });
+}
+
+async function countOf(agentSessions, warn) {
+  try {
+    const value = await agentSessions();
+    return Number.isInteger(value) && value > 0 ? value : 0;
+  } catch (error) {
+    // 数不出来就按"有人在用"处理：多问一次，好过替人把 agent 的端口剪断。
+    warn(`[shell] 查不到 agent 会话数，按有人用处理：${error?.message ?? error}`);
+    return 1;
+  }
+}
+
+/**
+ * `host.window.show` 的去抖（§4.3 表末两行）：已 attached → 只回 `spawned:false` 并置前
+ * （壳自己置前，主机不遥控窗口，所以这里**不 spawn**）；未 attached 且距上次 spawn **超过
+ * 30s** → spawn 一次；30s 内重复调用只回 `spawned:false`。spawn 失败 → `host/shell-failed`，
+ * 并且**这次也算一次 spawn**，否则每次点击都快重试一遍刚失败的拉起。
+ *
+ * 「窗口已开」的判据是 `attached()`（壳自己看得见的那个窗口），**不是** `shellState().windowOpen`：
+ * 后者是壳报给主机的状态，用它的返回值判会让第一次`window.show`就得出"已经开着"。
+ *
+ * @param {{
+ *   shellState: () => { attached: boolean, pid: number|null, windowOpen: boolean },
+ *   spawnShell: (options: object) => Promise<{ show?: Function }>,
+ *   now?: () => number,
+ *   debounceMs?: number,
+ *   attached?: () => boolean,
+ *   liveWindow?: () => ({ focus?: () => void } | null),
+ *   warn?: (message: string) => void,
+ * }} options
+ */
+export function createWindowShow({
+  shellState,
+  spawnShell,
+  now = Date.now,
+  debounceMs = TIMEOUTS.WINDOW_SPAWN_DEBOUNCE_MS,
+  attached = () => false,
+  liveWindow = () => null,
+  warn = () => {},
+}) {
+  let lastSpawnAt = null;
+  const answer = (spawned) => ({ ok: true, value: { ...shellState(), spawned } });
+  return Object.freeze({
+    async show() {
+      // 已 attached（或壳自己的窗口已经开着）：置前一次，`spawned:false`——这里不许再拉一个窗口。
+      if (shellState().attached === true || attached() === true) {
+        liveWindow()?.focus?.();
+        return answer(false);
+      }
+      const at = now();
+      if (lastSpawnAt !== null && at - lastSpawnAt < debounceMs) return answer(false);
+      lastSpawnAt = at;
+      try {
+        const shell = await spawnShell({ reason: 'window-show' });
+        shell?.show?.();
+        return answer(true);
+      } catch (error) {
+        warn(`[shell] 窗口拉起失败：${error?.message ?? error}`);
+        return failure(SHELL_FAILED_CODE, `窗口拉起失败：${error?.message ?? error}`);
+      }
+    },
+    lastSpawnAt: () => lastSpawnAt,
+  });
+}
+
+/**
+ * §4.8 启动序列的第 1–4 步，全部是调用而不是实现：
+ *
+ *   1–2  `app/lock.mjs` 的 `acquireInstance`（L1 管道 hello → L2 判死 → L3 spawn → L4 就绪）
+ *   3    `app/launch.mjs` 的发现文件（`{url, token}`，root token 只有壳持有）
+ *   4    `waitForHost` 再校验一次 pid/protocol（§4.8 第 4 步）
+ *
+ * 壳拉主机一律 `--shell=never`（§4.3 L3）：主机 ready 之后绝不再 spawn 一个壳。
+ */
+export async function ensureHost({
+  pipe,
+  lockFile,
+  now = Date.now,
+  sleep,
+  warn = () => {},
+  hello = helloOnPipe,
+  readLock = readLockFile,
+  probeHealth = probeHostHealth,
+}) {
+  const acquired = await acquireInstance({
+    pipe,
+    lockFile,
+    now,
+    warn,
+    shellMode: 'never',
+    spawn: buildHostSpawn(),
+    hello,
+    readLock,
+    probeHealth,
+    ...(sleep === undefined ? {} : { sleep }),
+  });
+  if (acquired.ok === false) return acquired;
+  const discoveryFile = typeof acquired.hello?.discoveryFile === 'string' && acquired.hello.discoveryFile !== ''
+    ? acquired.hello.discoveryFile
+    : null;
+  // 附着分支只回 `{hello, pid}`：地址要从 hello 指的发现文件（第 3 步）读，不能拿空串去问 /health。
+  const discovery = acquired.discovery ?? (discoveryFile === null
+    ? null
+    : await readDiscovery(discoveryFile, { attempts: 2, ...(sleep === undefined ? {} : { sleep }) }));
+  const checked = await waitForHost({
+    url: acquired.url ?? discovery?.url ?? '',
+    hello: acquired.hello,
+    ...(discoveryFile === null ? {} : { discoveryFile }),
+    probeHealth,
+    ...(sleep === undefined ? {} : { sleep }),
+  });
+  if (checked.ok === false) return checked;
+  const live = discovery ?? checked.discovery;
+  if (live === null || live === undefined || typeof live.url !== 'string' || typeof live.token !== 'string') {
+    return failure('host/start-failed', '主机回应正常，但发现文件缺失（起来了却没发通告）', {
+      details: { reason: 'no-discovery' },
+    });
+  }
+  return { ok: true, mode: acquired.mode, pid: acquired.pid, url: live.url, token: live.token, discovery: live };
+}
+
+/**
+ * 壳主进程的组合根。
+ *
+ * 外部世界全部注入（管道 hello、/health、发现文件、桥接、窗口、时钟），所以测试不用改被测
+ * 逻辑；生产路径不给的都用真实现。
+ */
+export function createShellHost({
+  argv = process.argv,
+  directory = resolveHostDirectory(),
+  pipe,
+  lockFile,
+  now = Date.now,
+  sleep,
+  warn = (message) => console.warn(message),
+  hello,
+  readLock,
+  probeHealth,
+  resolveHost,
+  bridge = createHostBridge({}),
+  spawnShell,
+  showWindow,
+  shellStateProvider,
+}) {
+  const shellMode = shellModeFrom(argv);
+  const paths = resolveLockPaths({ directory });
+  const pipePath = pipe ?? paths.pipe;
+  const lockPath = lockFile ?? paths.lockFile;
+  /**
+   * §4.3 `host/shell{attached,pid,windowOpen}`：主机自己的字段，壳只读它来去抖与拼查询串。
+   * `shellStateProvider` 只给真 Electron 用（窗口的存活由它说了算），测试走 `setHostShellState`。
+   */
+  let shellState = shellStateProvider === undefined
+    ? Object.freeze({ attached: false, pid: null, windowOpen: false })
+    : shellStateProvider;
+  const readState = () => (typeof shellState === 'function' ? shellState() : shellState);
+  let window = null;
+  let ready = null;
+  let launching = null;
+  let launched = null;
+
+  const windowAlive = () => window !== null && (typeof window.isAlive !== 'function' || window.isAlive() !== false);
+  const markWindow = (next) => {
+    window = next;
+    // 状态由外部给（真 Electron）时，窗口与否归那个 provider 说，壳不覆盖它。
+    if (typeof shellState !== 'function') shellState = Object.freeze({ ...shellState, windowOpen: windowAlive() });
+  };
+  const kernel = () => createShellBridge({ bridge, url: ready?.url, token: ready?.token });
+  const callHost = async (action, params) => {
+    if (ready === null) return failure('host/not-running', '主机还没起来，没有可用的连接');
+    return kernel().connect({ url: ready.url, token: ready.token }).rpc(action, params, {});
+  };
+
+  const router = () => createCloseRouter({
+    warn,
+    agentSessions: async () => {
+      const answer = await callHost(SESSIONS_LIST_ACTION, {});
+      if (answer.ok !== true) return 0;
+      const sessions = Array.isArray(answer.value?.sessions) ? answer.value.sessions : [];
+      return sessions.filter((session) => session?.openedBy === 'agent').length;
+    },
+    askNative: (ask) => (typeof showWindow === 'function' ? showWindow(ask) : WINDOW_ROUTES.CANCEL),
+    shutdownHost: (request) => callHost(HOST_SHUTDOWN_ACTION, request),
+  });
+
+  const windowShow = createWindowShow({
+    now,
+    warn,
+    debounceMs: TIMEOUTS.WINDOW_SPAWN_DEBOUNCE_MS,
+    shellState: readState,
+    attached: windowAlive,
+    liveWindow: () => (windowAlive() ? window : null),
+    spawnShell: async (options) => {
+      // 壳永远是 `--shell=never` 拉起来的那一个：开窗不改变壳开关，主机不因此再拉一个壳。
+      const shell = await spawnShell({ shellMode: 'never', mode: shellMode, ...options });
+      markWindow(shell);
+      return shell;
+    },
+  });
+
+  const resolve = resolveHost ?? (() => ensureHost({
+    pipe: pipePath,
+    lockFile: lockPath,
+    now,
+    sleep,
+    warn,
+    hello,
+    readLock,
+    probeHealth,
+  }));
+
+  return Object.freeze({
+    shellMode,
+    ready: () => ready,
+    shellState: readState,
+    /** 主机报的 `host/shell{attached,pid,windowOpen}`（或测试里的初值）：壳只读它。 */
+    setHostShellState(next) {
+      if (next === null || typeof next !== 'object') return shellState;
+      shellState = Object.freeze({
+        attached: next.attached === true,
+        pid: Number.isInteger(next.pid) ? next.pid : null,
+        windowOpen: next.windowOpen === true,
+      });
+      return shellState;
+    },
+    async launch() {
+      // 启动只跑一次：主机已经在跑时再来一个调用者，回的是这一次的结果，不是第二次启动。
+      if (launched !== null) return launched;
+      if (launching !== null) return launching;
+      launching = (async () => {
+        const acquired = await resolve();
+        if (acquired?.ok === false) return acquired;
+        ready = acquired;
+        if (typeof shellState !== 'function') shellState = Object.freeze({ ...shellState, pid: acquired.pid });
+        // 人双击壳：主机由壳拉（`--shell=never`），主机绝不再 spawn 壳（否则双壳，§4.3）。
+        if (shellMode === 'never') {
+          return { ok: true, mode: acquired.mode, pid: acquired.pid, url: acquired.url, shell: 'never' };
+        }
+        // §4.3 M7：主机 ready 之后 spawn 一次；已 attached 或「壳自己的窗口已经开着」才跳过。
+        // `windowOpen` 不参与判断：它是壳报给主机的状态，拿它判会让每个新主进程都以为窗口已有。
+        const skip = readState().attached === true || windowAlive() === true;
+        if (skip) {
+          return { ok: true, mode: acquired.mode, pid: acquired.pid, url: acquired.url, shell: 'skipped' };
+        }
+        const opened = await windowShow.show();
+        if (opened.ok === false) return opened;
+        if (typeof shellState !== 'function') shellState = Object.freeze({ ...shellState, attached: true });
+        return { ok: true, mode: acquired.mode, pid: acquired.pid, url: acquired.url, shell: 'spawned' };
+      })();
+      launched = launching;
+      return launching;
+    },
+    /** 主机侧的 `host.window.show`（§4.3 去抖）。 */
+    windowShow: () => windowShow.show(),
+    eventsQuery: () => eventsQuery({ shellState: readState }),
+    bridge: kernel,
+    routeClose: () => router().route(),
+    routePower: () => router().routePower(),
+    shutdown: (reason = 'window-close') => callHost(HOST_SHUTDOWN_ACTION, { reason, client: { kind: 'shell' } }),
+    window: () => window,
+  });
+}
+
+// ------------------------------------------------------- Electron（唯一一处，U36 才装它）
+
+/** §4.8 启动序列第 5 步：`/events?since=0&client=shell&shellPid=<pid>&window=open`。 */
+export const EVENTS_SINCE = 0;
+
+/**
+ * 真 Electron 的壳：开窗、窗口钩子、IPC 握手。本单元不安装 Electron——缺了就抛一条说清
+ * "缺什么、谁负责装"的错误，而不是一句 `MODULE_NOT_FOUND`。
+ *
+ * 渲染进程拿到的是**主机的 `{url, pid}`**：根令牌不出主进程，`/rpc` 与 `/events` 由 preload
+ * 经 `io-workbench:rpc` / `io-workbench:events` 转发（`shell/preload.mjs`）。窗口 × 先问路由：
+ * `close` 才真关，`shutdown` 交给主机（S2），`cancel` 什么都不做——绝不静默杀进程。
+ */
+export async function createElectronShell({
+  electron,
+  argv = process.argv,
+  showConfirm,
+  launchHost,
+  spawnShell,
+} = {}) {
+  const api = electron ?? await import('electron').catch(() => {
+    throw new Error(
+      'shell/main.mjs needs Electron, and this build has none installed. Install it in the packaging step '
+      + '(U36) and start the app with `electron shell/main.mjs`; tests inject a fake electron module instead.',
+    );
+  });
+  const { app, BrowserWindow, ipcMain } = api;
+  let ready = null;
+  let windowOpen = false;
+  const live = () => ({ attached: windowOpen, pid: ready?.pid ?? null, windowOpen });
+
+  await app.whenReady().catch(() => {});
+  app.requestSingleInstanceLock?.();
+  app.setAppUserModelId?.('local.dsh-io-workbench');
+
+  const shell = createShellHost({
+    argv,
+    showWindow: showConfirm,
+    // 主机状态由壳自己记：`/events` 的 `shellPid/window` 与 `host.window.show` 的去抖都读它。
+    shellStateProvider: live,
+    // 冒烟/测试注入用的两个口子：生产时都不给，走下面的真实现。
+    resolveHost: launchHost ?? (async () => {
+      const paths = resolveLockPaths({ directory: resolveHostDirectory() });
+      const found = await ensureHost({ pipe: paths.pipe, lockFile: paths.lockFile });
+      if (found.ok === true) ready = found;
+      return found;
+    }),
+    spawnShell: spawnShell ?? (async () => {
+      const window = new BrowserWindow({
+        width: 1440,
+        height: 900,
+        minWidth: 1024,
+        minHeight: 640,
+        backgroundColor: '#0E1013',
+        show: false,
+        title: 'dsh-io-workbench',
+        webPreferences: {
+          preload: fileURLToPath(new URL('./preload.mjs', import.meta.url)),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: false,
+        },
+      });
+      windowOpen = true;
+      window.setMenuBarVisibility?.(false);
+      window.once('ready-to-show', () => window.show());
+      window.on('closed', () => { windowOpen = false; });
+      // 窗口 × 走 P6：先问路由，`close` 才真关；`shutdown` 交给主机，`cancel` 什么都不做。
+      let allowed = false;
+      window.on('close', (event) => {
+        if (allowed) return;
+        event.preventDefault();
+        void shell.routeClose().then((route) => {
+          if (route === WINDOW_ROUTES.CLOSE) {
+            allowed = true;
+            window.close();
+          } else if (route === WINDOW_ROUTES.MINIMIZE) {
+            window.minimize();
+          }
+        });
+      });
+      void window.loadFile(fileURLToPath(new URL('./window.html', import.meta.url)));
+      return {
+        window,
+        show: () => window.show(),
+        isAlive: () => window.isDestroyed?.() !== true,
+        close: () => window.close(),
+      };
+    }),
+  });
+
+  ipcMain.handle('io-workbench:host', () => (ready === null ? null : { url: ready.url, pid: ready.pid }));
+  ipcMain.handle('io-workbench:events-query', () => shell.eventsQuery());
+  // 渲染层唯一的主机入口：根令牌不出主进程，`/rpc` 在这里转发（`shell/preload.mjs` 只转发）。
+  ipcMain.handle('io-workbench:rpc', (_event, action, params) => {
+    if (ready === null) return failure('host/not-running', '主机还没起来');
+    return shell.bridge().connect({ url: ready.url, token: ready.token }).rpc(action, params, {});
+  });
+  /** `/events` 与两条数据面流：主进程连，帧按文本转给 preload（接缝只认 DOM 的字符串帧）。 */
+  ipcMain.on('io-workbench:subscribe', (event, request) => {
+    if (ready === null || request === null || typeof request !== 'object') return;
+    const bound = createHostBridge({ url: ready.url, token: ready.token }).connect({ url: ready.url, token: ready.token });
+    const channel = request.kind === 'stream' ? `io-workbench:stream:${request.sessionId ?? ''}` : 'io-workbench:events';
+    const carrier = request.kind === 'stream'
+      ? bound.stream({ sessionId: request.sessionId, transport: request.transport, query: request.query })
+      : bound.events({ since: request.since ?? EVENTS_SINCE, query: request.query ?? shell.eventsQuery() });
+    carrier.socket.addEventListener('message', (frame) => event.sender.send(channel, frame.data));
+    carrier.socket.addEventListener('close', (frame) => event.sender.send(channel, { close: true, code: frame.code }));
+  });
+
+  await shell.launch();
+  return Object.freeze({ ...shell, electron: api });
+}
+
+// 直接 `electron shell/main.mjs` 时才是入口：被测试 import 时不装配任何东西。
+const invokedDirectly = process.argv[1] !== undefined
+  && pathToFileURL(process.argv[1]).href === import.meta.url;
+if (invokedDirectly) await createElectronShell({ argv: process.argv });
