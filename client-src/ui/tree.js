@@ -569,9 +569,20 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
         : null)
     ));
     // U30：未分类清理控制器同样可注入（测试走假乐观引擎），生产里按接缝新建。
+    // owner 裁定（U30 N1）：清空成功（回执或 E15 先到，含部分失败）由 `onPruned` 通知
+    // 装配处刷新归档索引。控制器只在挂载时建一次而 props 每帧都换——用一只稳定的夹子
+    // （useState 建一次的普通对象）让回调永远读最新的 props。
+    const [latestProps] = useState(() => ({ current: props }));
+    latestProps.current = props;
     const [uncatController] = useState(() => (
       uncatPrune ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
-        ? createUncatPruneController(treeSeam)
+        ? createUncatPruneController(treeSeam, {
+          onPruned: () => {
+            const handler = latestProps.current !== null && typeof latestProps.current === 'object'
+              && typeof latestProps.current.onUncatPruned === 'function' ? latestProps.current.onUncatPruned : null;
+            if (handler !== null) handler();
+          },
+        })
         : null)
     ));
 

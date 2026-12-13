@@ -3,10 +3,14 @@
 // 这份用例守的是**契约与交互**（拆分卡 U30 的验收行 + UI §4.8 / §9.2）：
 // - dryRun 统计与执行共用 `logs.prune`：统计带 `{projectKey:'uncategorized', dryRun:true}`，
 //   执行的 wire body **只有** `{projectKey:'uncategorized'}`（v4-D：没有任何路径能清全部项目）；
-// - 点 [清空] 后计数与归档列表本地先归零（§9.2「清空未分类」），正文仍用统计值；
-// - 失败回执 → 计数与归档列表恢复 + danger 错误条 + toast「清空失败」；
-// - 部分失败（S.err.purgePartial）→ 保留成功部分，错误条列出失败目录数；
-// - 10s 无回执 → 恢复信号把计数与列表放回去，迟到的回执不许再把界面拽回「已清空」；
+// - owner 裁定（U30 N1，选项 1）：未分类树徽标 = 会话数，清空日志/归档**不改变**它；
+//   P7 弹层自己显示「将删 N 个会话的日志/归档、共 X MB」（dryRun 统计）。旧实现里
+//   `counters`/`archiveCleared` 乐观面没有消费者，按裁定删除；
+// - 一轮清理成功收尾（回执或 E15 `logs.pruned` 先到者，含部分失败——盘上确实删了东西）
+//   调一次 `onPruned`：装配处用它刷新 P9 归档索引（`logModel.refreshLogArchive()`）；
+// - 失败回执 → danger 错误条 + toast「清空失败」；部分失败（S.err.purgePartial）→
+//   保留成功部分，错误条列出失败目录数；
+// - 10s 无回执 → 恢复信号把弹层态放回去，迟到的回执不许再把界面拽回「已清空」；
 // - 统计为 0 → 「没有可清理的内容」+ [清空] 禁用；清理中单飞。
 //
 // 与 `shell-close.test.mjs` 同一套假件：能重画的假 React、记监听器的假 socket、
@@ -204,15 +208,25 @@ const errorBarOf = (node) => walk(node).find((item) => item.props?.['data-sh-unc
 /**
  * 把树挂起来：未分类清理控制器带注入的假时钟（10s 恢复信号与 4s toast 都在毫秒内走到），
  * 会话落在未分类分支（`project: ''`），⋯ 菜单与 P7 弹层都能真的点。
+ *
+ * `controllerOptions`：并进控制器 options（`onPruned` 间谍走这里）。
+ * `injectController: false`：不注入控制器，让树自己按接缝建（真计时器）——测树的
+ * `onUncatPruned` 接线（owner 裁定 U30 N1 的收尾通知）时用；用完把 toast 点掉收表。
  */
-function mountUncatTree({ rpc, sessions }) {
+function mountUncatTree({ rpc, sessions, viewProps = {}, controllerOptions = {}, injectController = true }) {
   const clock = fakeClock();
   const events = fakeEvents();
   const seam = { rpc, events: () => events.connection };
-  const controller = createUncatPruneController(seam, { now: clock.now, timers: clock.timers });
+  const controller = injectController
+    ? createUncatPruneController(seam, { now: clock.now, timers: clock.timers, ...controllerOptions })
+    : null;
   const fake = createFakeReact();
-  const View = createSessionTreeView({ React: fake.React, render, uncatPrune: controller });
-  const props = { connectionSeam: seam };
+  const View = createSessionTreeView({
+    React: fake.React,
+    render,
+    ...(controller !== null ? { uncatPrune: controller } : {}),
+  });
+  const props = { connectionSeam: seam, ...viewProps };
 
   const renderTree = () => {
     fake.reset();
@@ -251,6 +265,17 @@ const clickConfirm = (node) => {
   button.props.onClick();
 };
 
+/**
+ * 未分类行右侧的徽标文本（owner 裁定 U30 N1：就是**会话数**，清空日志/归档不改变它；
+ * P7 弹层里的「将删 N 个会话…共 X MB」是另一回事，不许混进徽标）。
+ */
+const uncatBadgeOf = (node) => {
+  const row = walk(node).find((item) => item.props?.['data-sh-tree-row'] === 'p:uncategorized') ?? null;
+  if (row === null) return null;
+  const badge = walk(row).find((item) => item.props?.className === 'sh-tree-count') ?? null;
+  return badge === null ? null : textOf(badge);
+};
+
 // ---------------------------------------------------------------------------
 // 1. 验收：请求只带 projectKey uncategorized（dryRun 统计 + 执行两条 wire body）
 // ---------------------------------------------------------------------------
@@ -281,38 +306,38 @@ test('prune: the request carries projectKey uncategorized from the tree context'
 });
 
 // ---------------------------------------------------------------------------
-// 2. 验收：失败 → 计数与归档列表恢复
+// 2. 验收：失败 → 弹层恢复可重试态（不通知刷新），toast「清空失败」
 // ---------------------------------------------------------------------------
 
-test('prune: counters and archive list restore on failure', async () => {
+test('prune: failure keeps the sheet retryable, toasts 清空失败, and does not notify pruned listeners', async () => {
   const connection = deferredConnection();
-  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+  let prunedCalls = 0;
+  const tree = mountUncatTree({
+    rpc: connection.rpc,
+    sessions: [projection()],
+    controllerOptions: { onPruned: () => { prunedCalls += 1; } },
+  });
 
   await openReadySheet(tree, connection, { deleted: 3, freedBytes: 4096 });
-  let snapshot = tree.controller.getSnapshot();
-  assert.deepEqual(snapshot.counters, { sessions: 3, bytes: 4096 }, '统计落地后的计数');
-  assert.equal(snapshot.archiveCleared, false);
+  const badgeBefore = uncatBadgeOf(tree.container.refresh());
+  assert.equal(badgeBefore, '1', '未分类徽标 = 会话数（1 个会话）');
 
-  // 点 [清空]：乐观先行——计数与归档列表本地归零（§9.2），正文仍用统计值。
+  // 点 [清空]：弹层进「正在清空…」，正文不改口（统计仍来自 dryRun）。
   clickConfirm(tree.container.refresh());
-  snapshot = tree.controller.getSnapshot();
-  assert.equal(snapshot.zeroed, true, '清理中计数已归零');
-  assert.deepEqual(snapshot.counters, { sessions: 0, bytes: 0 });
-  assert.equal(snapshot.archiveCleared, true, '归档列表本地清空');
+  let snapshot = tree.controller.getSnapshot();
+  assert.equal(snapshot.status, 'pruning');
   const pruningSheet = sheetOf(tree.container.refresh());
   assert.equal(pruningSheet.props['data-sh-uncat-prune'], 'pruning');
   assert.match(textOf(pruningSheet), /将删除 3 个会话的日志与会话归档/, '正文不改口');
 
-  // 失败回执：计数与列表恢复 + danger 错误条 + toast「清空失败」。
+  // 失败回执：danger 错误条 + toast「清空失败」；成功通知（onPruned）不许发。
   connection.resolve(1, { ok: false, error: { code: 'logs/prune-failed', message: '磁盘只读' } });
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
   snapshot = tree.controller.getSnapshot();
   assert.equal(snapshot.status, 'failed');
-  assert.equal(snapshot.zeroed, false, '失败回滚乐观面');
-  assert.deepEqual(snapshot.counters, { sessions: 3, bytes: 4096 }, '计数恢复');
-  assert.equal(snapshot.archiveCleared, false, '归档列表恢复');
+  assert.equal(prunedCalls, 0, '失败不通知刷新归档索引');
 
   let component = tree.container.refresh();
   const errorBar = errorBarOf(component);
@@ -337,6 +362,7 @@ test('prune: counters and archive list restore on failure', async () => {
   component = tree.container.refresh();
   assert.equal(sheetOf(component), null, '重试成功关弹层');
   assert.equal(toastsOf(component).map((item) => item.props['data-sh-uncat-toast-text']).includes(UNCAT_PRUNE_TEXT.successToast), true);
+  assert.equal(prunedCalls, 1, '重试成功才通知一次');
 });
 
 // ---------------------------------------------------------------------------
@@ -345,7 +371,12 @@ test('prune: counters and archive list restore on failure', async () => {
 
 test('prune: partial failure shows the failed directory count', async () => {
   const connection = deferredConnection();
-  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+  let prunedCalls = 0;
+  const tree = mountUncatTree({
+    rpc: connection.rpc,
+    sessions: [projection()],
+    controllerOptions: { onPruned: () => { prunedCalls += 1; } },
+  });
 
   await openReadySheet(tree, connection, { deleted: 4, freedBytes: 8192 });
   clickConfirm(tree.container.refresh());
@@ -369,7 +400,8 @@ test('prune: partial failure shows the failed directory count', async () => {
   assert.equal(snapshot.status, 'partial');
   assert.equal(snapshot.done, 4);
   assert.equal(snapshot.failedDirs, 2);
-  assert.equal(snapshot.zeroed, true, '成功部分保留，不回滚');
+  // 部分失败也删了东西：归档索引照刷（owner 裁定 U30 N1 的收尾通知）。
+  assert.equal(prunedCalls, 1, '部分失败同样通知刷新归档索引');
 
   const component = tree.container.refresh();
   const errorBar = errorBarOf(component);
@@ -433,12 +465,17 @@ test('prune: while pruning a second confirm is disabled and sends nothing', asyn
 });
 
 // ---------------------------------------------------------------------------
-// 6. 成功：关弹层 + 计数保持归零 + toast「已清空未分类」
+// 6. 成功：关弹层 + toast「已清空未分类」+ 通知刷新归档索引；树徽标不动
 // ---------------------------------------------------------------------------
 
-test('prune: success closes the sheet, keeps the counters zero and toasts 已清空未分类', async () => {
+test('prune: success closes the sheet, keeps the session-count badge, and notifies pruned listeners once', async () => {
   const connection = deferredConnection();
-  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+  let prunedCalls = 0;
+  const tree = mountUncatTree({
+    rpc: connection.rpc,
+    sessions: [projection()],
+    controllerOptions: { onPruned: () => { prunedCalls += 1; } },
+  });
 
   await openReadySheet(tree, connection, { deleted: 2, freedBytes: 2048 });
   clickConfirm(tree.container.refresh());
@@ -450,8 +487,7 @@ test('prune: success closes the sheet, keeps the counters zero and toasts 已清
   const snapshot = tree.controller.getSnapshot();
   assert.equal(snapshot.open, false, '成功关弹层');
   assert.equal(snapshot.status, 'idle');
-  assert.equal(snapshot.zeroed, true, '计数保持归零（真值）');
-  assert.deepEqual(snapshot.counters, { sessions: 0, bytes: 0 });
+  assert.equal(prunedCalls, 1, '成功收尾通知一次刷新归档索引');
 
   const component = tree.container.refresh();
   assert.equal(overlayOf(component), null, '遮罩消失');
@@ -460,6 +496,8 @@ test('prune: success closes the sheet, keeps the counters zero and toasts 已清
   assert.equal(toasts[0].props['data-sh-uncat-toast-text'], UNCAT_PRUNE_TEXT.successToast);
   // 树里的会话行不动（G7：清理绝不关运行中的会话）。
   assert.ok(walk(component).find((item) => item.props?.['data-sh-tree-row'] === 's:s1'), '会话行保留');
+  // owner 裁定 U30 N1：未分类徽标 = 会话数，清空日志/归档不改变它。
+  assert.equal(uncatBadgeOf(component), '1', '清空后未分类徽标仍是会话数 1');
 });
 
 // ---------------------------------------------------------------------------
@@ -468,13 +506,18 @@ test('prune: success closes the sheet, keeps the counters zero and toasts 已清
 
 test('prune: E15 logs.pruned arriving first settles the round and the late ack is idempotent', async () => {
   const connection = deferredConnection();
-  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+  let prunedCalls = 0;
+  const tree = mountUncatTree({
+    rpc: connection.rpc,
+    sessions: [projection()],
+    controllerOptions: { onPruned: () => { prunedCalls += 1; } },
+  });
 
   await openReadySheet(tree, connection, { deleted: 2, freedBytes: 2048 });
   clickConfirm(tree.container.refresh());
   assert.equal(tree.controller.getSnapshot().status, 'pruning');
 
-  // 回执还没到，主机先推 E15：弹层关、计数保持归零、toast「已清空未分类」。
+  // 回执还没到，主机先推 E15：弹层关、toast「已清空未分类」、通知刷新归档索引。
   tree.events.emit({
     type: 'logs.pruned',
     seq: 2,
@@ -483,19 +526,18 @@ test('prune: E15 logs.pruned arriving first settles the round and the late ack i
   let snapshot = tree.controller.getSnapshot();
   assert.equal(snapshot.open, false, 'E15 先到关弹层');
   assert.equal(snapshot.status, 'idle');
-  assert.equal(snapshot.zeroed, true, '计数保持归零（真值）');
-  assert.deepEqual(snapshot.counters, { sessions: 0, bytes: 0 });
+  assert.equal(prunedCalls, 1, 'E15 收尾也通知刷新归档索引');
   let toasts = toastsOf(tree.container.refresh());
   assert.equal(toasts.map((item) => item.props['data-sh-uncat-toast-text']).includes(UNCAT_PRUNE_TEXT.successToast), true);
 
-  // 迟到的成功回执：幂等覆盖，不再弹第二次、不改变界面。
+  // 迟到的成功回执：幂等覆盖，不再通知、不再弹第二次、不改变界面。
   connection.resolve(1, { ok: true, value: { deleted: 2, errors: [] } });
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
   snapshot = tree.controller.getSnapshot();
   assert.equal(snapshot.status, 'idle', '迟到回执幂等覆盖');
-  assert.equal(snapshot.zeroed, true);
+  assert.equal(prunedCalls, 1, '迟到回执不再通知');
   toasts = toastsOf(tree.container.refresh());
   assert.equal(toasts.filter((item) => item.props['data-sh-uncat-toast-text'] === UNCAT_PRUNE_TEXT.successToast).length, 1, '成功 toast 只有一份');
 });
@@ -506,7 +548,12 @@ test('prune: E15 logs.pruned arriving first settles the round and the late ack i
 
 test('prune: E15 with errors settles as partial with the failed directory count', async () => {
   const connection = deferredConnection();
-  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+  let prunedCalls = 0;
+  const tree = mountUncatTree({
+    rpc: connection.rpc,
+    sessions: [projection()],
+    controllerOptions: { onPruned: () => { prunedCalls += 1; } },
+  });
 
   await openReadySheet(tree, connection, { deleted: 3, freedBytes: 3072 });
   clickConfirm(tree.container.refresh());
@@ -527,7 +574,8 @@ test('prune: E15 with errors settles as partial with the failed directory count'
   assert.equal(snapshot.status, 'partial');
   assert.equal(snapshot.done, 3);
   assert.equal(snapshot.failedDirs, 1, 'failedDirs = errors.length（§4.5 E15）');
-  assert.equal(snapshot.zeroed, true, '成功部分保留');
+  // 部分失败也删了东西：归档索引照刷（owner 裁定 U30 N1 的收尾通知）。
+  assert.equal(prunedCalls, 1, '部分失败同样通知刷新归档索引');
   const component = tree.container.refresh();
   const errorBar = errorBarOf(component);
   assert.equal(errorBar.props['data-sh-uncat-error'], 'partial');
@@ -589,30 +637,71 @@ test('prune: clicking the overlay while pruning does not close the sheet', async
 });
 
 // ---------------------------------------------------------------------------
-// 7. 10s 无回执：恢复计数与列表，迟到的回执不许再改界面
+// 6f. owner 裁定 U30 N1：树自建控制器的收尾接到 props.onUncatPruned（刷 P9 归档索引）
 // ---------------------------------------------------------------------------
 
-test('prune: after 10s without an ack the counters restore and a late ack is ignored', async () => {
+test('prune: the tree forwards its own controller settlement to onUncatPruned', async () => {
   const connection = deferredConnection();
-  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+  const pruned = [];
+  // 不注入控制器：让树按接缝自建（真计时器），测的是树自己的 onUncatPruned 接线
+  // （生产里这一下就是装配处的 logModel.refreshLogArchive()，P9 归档索引）。
+  const tree = mountUncatTree({
+    rpc: connection.rpc,
+    sessions: [projection()],
+    injectController: false,
+    viewProps: { onUncatPruned: () => { pruned.push(1); } },
+  });
+
+  await openReadySheet(tree, connection, { deleted: 2, freedBytes: 2048 });
+  clickConfirm(tree.container.refresh());
+
+  // E15 先到（无回执）：树自建的控制器收尾，装配侧的 onUncatPruned 被调。
+  tree.events.emit({
+    type: 'logs.pruned',
+    seq: 2,
+    data: { projectKey: UNCATEGORIZED, deleted: 2, evicted: 0, freedBytes: 2048, errors: [], failed: 0 },
+  });
+  assert.equal(pruned.length, 1, '树自建控制器收尾调 props.onUncatPruned');
+  assert.equal(uncatBadgeOf(tree.container.refresh()), '1', '徽标仍是会话数 1');
+
+  // 收表：树自建的控制器用真计时器，把带 4s 定时器的 toast 点掉，别挂住事件表。
+  const toast = toastsOf(tree.container.refresh())[0];
+  assert.ok(toast, '成功 toast 在');
+  toast.props.onClick();
+  assert.equal(toastsOf(tree.container.refresh()).length, 0, 'toast 已关');
+});
+
+// ---------------------------------------------------------------------------
+// 7. 10s 无回执：弹层回可重试态，迟到的回执不许再改界面
+// ---------------------------------------------------------------------------
+
+test('prune: after 10s without an ack the sheet turns retryable and a late ack is ignored', async () => {
+  const connection = deferredConnection();
+  let prunedCalls = 0;
+  const tree = mountUncatTree({
+    rpc: connection.rpc,
+    sessions: [projection()],
+    controllerOptions: { onPruned: () => { prunedCalls += 1; } },
+  });
 
   await openReadySheet(tree, connection, { deleted: 5, freedBytes: 5120 });
   clickConfirm(tree.container.refresh());
   let snapshot = tree.controller.getSnapshot();
-  assert.equal(snapshot.zeroed, true);
+  assert.equal(snapshot.status, 'pruning');
 
   // 差 1ms 也不许提前恢复。
   tree.clock.advance(UNCAT_PRUNE_TIMEOUT_MS - 1);
   snapshot = tree.controller.getSnapshot();
-  assert.equal(snapshot.zeroed, true, '不到 10s 计数不许动');
+  assert.equal(snapshot.status, 'pruning', '不到 10s 弹层不许动');
 
-  // 10s 到点：恢复信号把计数与列表放回去 + toast「清空失败」。
+  // 10s 到点：恢复信号把弹层放回可重试态（stats 不改口）+ toast「清空失败」；
+  // 超时不算清空成功，不通知刷新归档索引。
   tree.clock.advance(1);
   snapshot = tree.controller.getSnapshot();
-  assert.equal(snapshot.zeroed, false, '10s 恢复乐观面');
-  assert.deepEqual(snapshot.counters, { sessions: 5, bytes: 5120 });
-  assert.equal(snapshot.archiveCleared, false);
-  const component = tree.container.refresh();
+  assert.equal(snapshot.status, 'ready', '10s 恢复可重试态');
+  assert.deepEqual(snapshot.stats, { sessions: 5, bytes: 5120 }, '统计不改口');
+  assert.equal(prunedCalls, 0, '超时不通知刷新归档索引');
+  let component = tree.container.refresh();
   assert.equal(toastsOf(component).map((item) => item.props['data-sh-uncat-toast-text']).includes(UNCAT_PRUNE_TEXT.failed), true);
 
   // 迟到的成功回执：不许再把界面拽回「已清空」。
@@ -621,8 +710,11 @@ test('prune: after 10s without an ack the counters restore and a late ack is ign
   await Promise.resolve();
   await Promise.resolve();
   snapshot = tree.controller.getSnapshot();
-  assert.equal(snapshot.zeroed, false, '迟到的回执被忽略');
-  assert.deepEqual(snapshot.counters, { sessions: 5, bytes: 5120 });
+  assert.equal(snapshot.status, 'ready', '迟到的回执被忽略');
+  assert.equal(snapshot.open, true, '弹层仍在');
+  assert.equal(prunedCalls, 0, '迟到回执不通知');
   const after = toastsOf(tree.container.refresh()).map((item) => item.props['data-sh-uncat-toast-text']);
   assert.equal(after.includes(UNCAT_PRUNE_TEXT.successToast), false, '迟到成功不再弹「已清空未分类」');
+  // owner 裁定 U30 N1：徽标从头到尾都是会话数。
+  assert.equal(uncatBadgeOf(tree.container.refresh()), '1', '超时路徽标仍是会话数 1');
 });

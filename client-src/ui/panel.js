@@ -774,6 +774,9 @@ function SerialLogPanel(props) {
             // （判据在模型层 `hasUncategorizedEntries`，与 P9 分组同一份口径，U30 N5）。
             onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
             uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
+            // owner 裁定（U30 N1）：清空成功（回执/E15 先到）刷新 P9 归档索引（落盘状态）；
+            // 树徽标仍读会话数，不读清理统计。
+            onUncatPruned: () => { void logModel.refreshLogArchive(); },
             hostRunning: quittingSnapshot !== null && typeof quittingSnapshot === 'object'
               && quittingSnapshot.hostState === 'running',
           }),

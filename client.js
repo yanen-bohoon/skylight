@@ -20011,9 +20011,20 @@ window.__ModuleLoader__.load({
             : null)
         ));
         // U30：未分类清理控制器同样可注入（测试走假乐观引擎），生产里按接缝新建。
+        // owner 裁定（U30 N1）：清空成功（回执或 E15 先到，含部分失败）由 `onPruned` 通知
+        // 装配处刷新归档索引。控制器只在挂载时建一次而 props 每帧都换——用一只稳定的夹子
+        // （useState 建一次的普通对象）让回调永远读最新的 props。
+        const [latestProps] = useState(() => ({ current: props }));
+        latestProps.current = props;
         const [uncatController] = useState(() => (
           uncatPrune ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
-            ? createUncatPruneController(treeSeam)
+            ? createUncatPruneController(treeSeam, {
+              onPruned: () => {
+                const handler = latestProps.current !== null && typeof latestProps.current === 'object'
+                  && typeof latestProps.current.onUncatPruned === 'function' ? latestProps.current.onUncatPruned : null;
+                if (handler !== null) handler();
+              },
+            })
             : null)
         ));
 
@@ -23720,6 +23731,9 @@ window.__ModuleLoader__.load({
                 // （判据在模型层 `hasUncategorizedEntries`，与 P9 分组同一份口径，U30 N5）。
                 onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
                 uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
+                // owner 裁定（U30 N1）：清空成功（回执/E15 先到）刷新 P9 归档索引（落盘状态）；
+                // 树徽标仍读会话数，不读清理统计。
+                onUncatPruned: () => { void logModel.refreshLogArchive(); },
                 hostRunning: quittingSnapshot !== null && typeof quittingSnapshot === 'object'
                   && quittingSnapshot.hostState === 'running',
               }),
@@ -24605,9 +24619,11 @@ window.__ModuleLoader__.load({
     // pending 不自己造状态机：U31 的通用乐观引擎已经把单飞、10s 恢复信号、E15 清 pending
     // 定了，这里只做三件事：
     //   1. dryRun 统计 → 弹层正文（N 个会话 / 共 X MB）与空态判据；
-    //   2. 点 [清空] → 计数与归档列表**本地先归零**（§9.2「清空未分类」行），回执/E15/超时
-    //      三个出口里先到者收尾：成功关弹层 + toast「已清空未分类」；失败/超时恢复计数与
-    //      列表 + toast「清空失败」；部分失败保留成功部分、错误条列出失败目录数；
+    //   2. 点 [清空] → `logs.prune` 发出去，回执/E15/超时三个出口里先到者收尾：成功关弹层 +
+    //      toast「已清空未分类」，并经 `options.onPruned` 通知装配处刷新归档索引（owner 裁定
+    //      U30 N1：树徽标就是会话数，清空日志/归档不改变它；这里**没有** counters/archiveCleared
+    //      乐观面——它们曾是无消费者的死路径，已按裁定删除）；失败/超时恢复弹层态 + toast
+    //      「清空失败」；部分失败保留成功部分、错误条列出失败目录数；
     //   3. ⋯ 菜单（清空日志与归档 / 打开归档）与 4s toast 的渲染。
     //
     // 契约钉子（改任何一条都要先改 U-standalone-host-tech-spec，§9.2）：
@@ -24679,11 +24695,16 @@ window.__ModuleLoader__.load({
      * 快照字段：
      * - `menuOpen` / `open`：⋯ 菜单与 P7 弹层的可见性；
      * - `status`：`idle|loading|ready|empty|stats-error|pruning|failed|partial`（UI §4.8 状态表）；
-     * - `stats`：dryRun 统计 `{sessions, bytes}`（弹层正文用，不随乐观归零）；
-     * - `counters` / `archiveCleared`：**乐观面**——点 [清空] 后先归零（§9.2「清空未分类」），
-     *   失败/超时恢复；成功后保持归零（真值）。外部表面（计数徽标、归档列表）读这两个；
+     * - `stats`：dryRun 统计 `{sessions, bytes}`（弹层正文用；owner 裁定 U30 N1 之后这是
+     *   唯一的「计数」——P7 弹层另显「将删 N 个会话的日志/归档、共 X MB」，树徽标仍读会话数，
+     *   所以这里**不再有** counters/archiveCleared 乐观面）；
      * - `error` / `done` / `failedDirs`：失败原因与部分失败计数；
      * - `toasts`：4s toast（成功「已清空未分类」/ 失败「清空失败」/ 部分失败列计数）。
+     *
+     * `options.onPruned`：一轮清理成功收尾（回执或 E15 先到者，含部分失败——盘上确实删了
+     * 东西）时调一次；装配处用它刷新 P9 归档索引（`logModel.refreshLogArchive()`）。
+     * 回执与 E15 都汇进 `finishPrune`，先到者定格轮次，所以一轮恰好一次；回调抛异常不影响
+     * 收尾（结算与 toast 先落地）。
      *
      * 计时器走注入（`options.timers`），测试推进假表，绝不真等 10 秒。
      */
@@ -24693,6 +24714,7 @@ window.__ModuleLoader__.load({
         set: (callback, ms) => setTimeout(callback, ms),
         clear: (handle) => clearTimeout(handle),
       };
+      const onPruned = typeof options.onPruned === 'function' ? options.onPruned : null;
       const ops = new OptimisticOps({ now, timers: schedule, bootId: 'uncat-prune' });
       const listeners = new Set();
       const toastTimers = new Map();
@@ -24711,19 +24733,11 @@ window.__ModuleLoader__.load({
         error: null,
         done: 0,
         failedDirs: 0,
-        zeroed: false,
-        counters: Object.freeze({ sessions: 0, bytes: 0 }),
-        archiveCleared: false,
         toasts: Object.freeze([]),
       };
 
       const publish = (patch) => {
         Object.assign(snapshot, patch);
-        // 乐观面每次随 `zeroed`/`stats` 重算：外部表面只读，不算。
-        snapshot.counters = Object.freeze(snapshot.zeroed
-          ? { sessions: 0, bytes: 0 }
-          : (snapshot.stats ?? { sessions: 0, bytes: 0 }));
-        snapshot.archiveCleared = snapshot.zeroed;
         for (const listener of [...listeners]) listener(snapshot);
       };
 
@@ -24755,19 +24769,28 @@ window.__ModuleLoader__.load({
           const bytes = Number.isFinite(value.freedBytes) ? value.freedBytes : 0;
           const stats = Object.freeze({ sessions, bytes });
           if (sessions <= 0) {
-            publish({ status: 'empty', stats, zeroed: false, error: null });
+            publish({ status: 'empty', stats, error: null });
             return;
           }
-          publish({ status: 'ready', stats, zeroed: false, error: null, failedDirs: 0, done: 0 });
+          publish({ status: 'ready', stats, error: null, failedDirs: 0, done: 0 });
           return;
         }
         publish({ status: 'stats-error', error: errorOf(result?.error) ?? { code: '', message: '' } });
       };
 
       /**
-       * 一轮清理的收尾（回执与 E15 共用）。成功 → 关弹层 + toast；失败 → 恢复计数与列表；
-       * 部分失败 → 保留成功部分（不回退 zeroed），错误条列出失败目录数。
+       * 一轮清理的收尾（回执与 E15 共用）。成功 → 关弹层 + toast + `onPruned` 通知装配处
+       * 刷新归档索引（owner 裁定 U30 N1；部分失败也删了东西，同样通知）；失败 → 恢复弹层态。
        */
+      const notifyPruned = () => {
+        if (onPruned === null) return;
+        try {
+          onPruned();
+        } catch {
+          // 通知失败不拦收尾：结算与 toast 已经落地，刷新归档的下一次打开也会重读。
+        }
+      };
+
       const finishPrune = (token, outcome) => {
         if (token !== round || finalRound === token) return;
         finalRound = token;
@@ -24779,25 +24802,26 @@ window.__ModuleLoader__.load({
             // 部分失败（S.err.purgePartial）：成功删掉的不回滚，只报失败的那部分。
             publish({ status: 'partial', failedDirs, done });
             toast(UNCAT_PRUNE_TEXT.partial(done, failedDirs));
+            notifyPruned();
             return;
           }
           publish({ open: false, status: 'idle', error: null, failedDirs: 0, done: 0 });
           toast(UNCAT_PRUNE_TEXT.successToast);
+          notifyPruned();
           return;
         }
-        // 失败：计数与列表恢复（§9.2 失败回滚）+ toast「清空失败」+ 弹层 danger 错误条。
-        publish({ status: 'failed', zeroed: false, error: errorOf(outcome?.error) ?? { code: '', message: '' } });
+        // 失败：弹层态恢复（§9.2 失败回滚）+ toast「清空失败」+ 弹层 danger 错误条。
+        publish({ status: 'failed', error: errorOf(outcome?.error) ?? { code: '', message: '' } });
         toast(UNCAT_PRUNE_TEXT.failed);
       };
 
-      // 10s 恢复信号（引擎已把这轮 resolve 掉）：计数与列表恢复 + toast；本轮定格，
+      // 10s 恢复信号（引擎已把这轮 resolve 掉）：弹层态恢复 + toast；本轮定格，
       // 迟到的回执/E15 不再改界面。
       ops.watch((signal) => {
         if (signal.code !== OPTIMISTIC_SIGNAL.PRUNE_RESTORE.code) return;
         if (finalRound === round) return;
         finalRound = round;
-        if (!snapshot.zeroed) return;
-        publish({ status: snapshot.open ? 'ready' : snapshot.status, zeroed: false });
+        publish({ status: snapshot.open ? 'ready' : snapshot.status });
         toast(UNCAT_PRUNE_TEXT.failed);
       });
 
@@ -24843,8 +24867,9 @@ window.__ModuleLoader__.load({
           const began = ops.begin(OPTIMISTIC_OP.PRUNE, { action: UNCAT_PRUNE_ACTION, projectKey: OPTIMISTIC_PROJECT_KEY });
           if (began.ok !== true) return;
           const token = ++round;
-          // 乐观先行（§9.2「清空未分类」）：计数归零、归档列表本地清空；正文仍用统计值。
-          publish({ status: 'pruning', zeroed: true, error: null, failedDirs: 0, done: 0 });
+          // 状态先行（§9.2「清空未分类」）：弹层进「正在清空…」；owner 裁定（U30 N1）没有
+          // counters/archiveCleared 乐观面——树徽标就是会话数，弹层统计也不改口。
+          publish({ status: 'pruning', error: null, failedDirs: 0, done: 0 });
           let result;
           try {
             result = await connection.rpc(UNCAT_PRUNE_ACTION, { projectKey: OPTIMISTIC_PROJECT_KEY });
@@ -24915,7 +24940,6 @@ window.__ModuleLoader__.load({
             error: null,
             done: 0,
             failedDirs: 0,
-            zeroed: false,
             toasts: Object.freeze([]),
           });
         },
