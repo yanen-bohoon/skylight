@@ -2,6 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
+import { SerialLogService } from '../host/serial-service.js';
+import { SshConnectService } from '../host/ssh-connect.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { ClientRegistry } from '../host/client-registry.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 
 function makeSession({ enabled = { A: true, B: false, C: false, custom: false } } = {}) {
@@ -75,4 +79,50 @@ test('SshTerminalSession guard: C-class matches are logged and still written', a
   assert.equal(transport.writes.at(-1).toString('utf8'), 'cat ~/.ssh/id_ed25519\n');
   assert.equal(guard.snapshot().counts.C1, 1);
   await session.close();
+});
+
+/**
+ * U16：`ssh.write` 的动作层验收——agent 写命中规则时，`terminal/command-blocked`
+ * 原样回到调用方（§4.6 M2），命令一个字节都不进 PTY。守卫是真的，路由走真分派器。
+ */
+test('guard: an agent ssh.write that matches a rule returns terminal/command-blocked and never reaches the pty', async () => {
+  const GUARD_ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 17 + 11) & 0xff)).toString('base64url');
+  const guard = new SshCommandGuard({ state: { enabled: { A: true, B: false, C: false, custom: false }, custom: [], counts: {} } });
+  const fake = createFakeTerminalTransportFactory();
+  const service = new SerialLogService({
+    createSshTerminalSession: (options) => new SshTerminalSession({ ...options, transportFactory: fake.factory }),
+  });
+  service.setCommandGuard(guard);
+  const sshConnect = new SshConnectService({
+    keyStore: { async withPrivateKey() { throw new Error('direct opens never read a managed key'); } },
+    hostKeyVerifier: { async verify() { return { changed: false }; } },
+    sessionCreator: service,
+  });
+  const clients = new ClientRegistry({ rootToken: GUARD_ROOT_TOKEN });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { sessions: service, ssh: sshConnect },
+  });
+  const request = (action, params, kind = 'mcp') => ({ action, params, client: { kind, pid: 1 } });
+  const opened = await dispatcher.dispatch(
+    request('ssh.open', { host: 'buildbox.example', user: 'dev' }),
+    { token: GUARD_ROOT_TOKEN },
+  );
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const sessionId = opened.value.session.id;
+  const transport = fake.transports[0];
+
+  const blocked = await dispatcher.dispatch(
+    request('ssh.write', { sessionId, data: 'rm -rf /\n' }),
+    { token: GUARD_ROOT_TOKEN },
+  );
+  assert.equal(blocked.ok, false, '命中规则的 agent 写必须失败');
+  assert.equal(blocked.error.code, 'terminal/command-blocked', '守卫码原样透传（§4.6 M2），不改写');
+  assert.equal(blocked.error.details.rule.id, 'A1', '命中的规则随 details 带出');
+  assert.deepEqual(
+    transport.writes.map((buffer) => buffer.toString('utf8')),
+    ['\u0003'],
+    '命令一个字节都不进 PTY（只剩清行的那一次 Ctrl+C）',
+  );
+  assert.equal(guard.snapshot().counts.A1, 1, '命中计数落在守卫自己身上');
 });

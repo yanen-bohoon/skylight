@@ -319,6 +319,33 @@ function capturedOptions() {
   return lastOpenOptions;
 }
 
+/** 上一次 `sshOpenCaptureService()` 的 `ssh.open(request)` 收到的请求对象。 */
+let lastSshOpenRequest = null;
+
+/**
+ * 只记录 `ssh.open` 交给装配层什么的服务桩：断言表里的键真的交下去了、
+ * 而 `project`/`agent` 真的没有从 `params` 走进来（K3）。
+ */
+function sshOpenCaptureService() {
+  lastSshOpenRequest = null;
+  return {
+    async open(request) {
+      lastSshOpenRequest = request;
+      return {
+        getInfo: () => ({
+          id: 'ssh-t1',
+          transport: 'ssh',
+          terminal: true,
+          host: request.host,
+          user: request.user,
+          port: request.port ?? 22,
+        }),
+        getState: () => 'connected',
+      };
+    },
+  };
+}
+
 /**
  * `host/actions.js` 里某个动作的参数表字面量（`const P_<名字> = {` 到配平的 `}`）内部的键。
  *
@@ -712,6 +739,77 @@ test('serial.open: project and agent are rejected as params', async () => {
   const projectOptions = capturedOptions();
   assert.equal('project' in projectOptions, false, '项目级令牌下 project 仍不来自 params');
   assert.equal(projectOptions.projectKey, 'C:/work/a', 'projectKey 来自令牌记录，不是 params.project');
+});
+
+/**
+ * §4.4 D：`ssh.open` 的参数就是那一行（host/port/user/identityFile/password/
+ * profileId/managedKey/name）；`name` 可选、可空（空 = 默认名）；`project`/`agent`
+ * 不是参数，传了也不会混进装配请求（K3）。
+ */
+test('ssh.open: params match §4.4 D, name optional, no project/agent', async () => {
+  // ① 参数表逐字等于 §4.4 D 的那一行，一个不多一个不少。
+  assert.deepEqual(
+    Object.keys(ACTION_PARAMS['ssh.open']),
+    ['host', 'port', 'user', 'identityFile', 'password', 'profileId', 'managedKey', 'name'],
+    'ssh.open 的参数只能是 §4.4 D 的那八个键',
+  );
+  assert.equal('project' in ACTION_PARAMS['ssh.open'], false, 'project 不是打开参数');
+  assert.equal('agent' in ACTION_PARAMS['ssh.open'], false, 'agent 不是打开参数');
+
+  // ② 成功路径：表里认识的键交下去；params 里塞的 project/agent 进不了请求对象。
+  const { dispatcher } = assembly({ services: { ssh: sshOpenCaptureService() } });
+  const named = await dispatcher.dispatch(
+    {
+      action: 'ssh.open',
+      params: {
+        host: 'buildbox.example',
+        user: 'dev',
+        port: 2222,
+        name: '  box  ',
+        project: 'C:/leak',
+        agent: 'someone-else',
+      },
+      client: { kind: 'shell' },
+    },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(named.ok, true, JSON.stringify(named.error));
+  const request = lastSshOpenRequest;
+  assert.equal(request.host, 'buildbox.example');
+  assert.equal(request.user, 'dev');
+  assert.equal(request.port, 2222);
+  assert.equal(request.name, '  box  ', 'name 原样交给装配层（清洗是它的事）');
+  assert.equal(request.channel, 'panel', 'channel 由 client.kind 推出');
+  assert.deepEqual(request.scope, { level: 'global' }, 'root token 是全局作用域（§9.2 的 scope 对象）');
+  assert.equal('project' in request, false, 'params.project 不许进装配请求');
+  assert.equal('agent' in request, false, 'root token（壳）没有 agent，params.agent 不许变成身份');
+
+  // ③ name 缺省与空串都合法：缺省不硬塞键，空串原样交下去（空 = 默认名）。
+  const unnamed = await dispatcher.dispatch(
+    { action: 'ssh.open', params: { host: 'buildbox.example', user: 'dev' }, client: { kind: 'shell' } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(unnamed.ok, true, JSON.stringify(unnamed.error));
+  assert.equal('name' in lastSshOpenRequest, false, '缺省 name 不硬塞进请求');
+  const emptyNamed = await dispatcher.dispatch(
+    { action: 'ssh.open', params: { host: 'buildbox.example', user: 'dev', name: '' }, client: { kind: 'shell' } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(emptyNamed.ok, true, JSON.stringify(emptyNamed.error));
+  assert.equal(lastSshOpenRequest.name, '', '空 name 合法（空 = 默认名）');
+
+  // ④ name 的非法形状（非字符串 / 超 40）只有"参数错"一个码；纯空白同空串一样合法。
+  for (const badName of [42, 'x'.repeat(41)]) {
+    const result = await dispatcher.dispatch(
+      { action: 'ssh.open', params: { host: 'buildbox.example', user: 'dev', name: badName }, client: { kind: 'shell' } },
+      { token: ROOT_TOKEN },
+    );
+    assert.equal(
+      isValidationFailure(result),
+      true,
+      `name=${JSON.stringify(badName)} 必须报参数错，实际 ${JSON.stringify(result)}`,
+    );
+  }
 });
 
 /**
@@ -1424,4 +1522,100 @@ test('sessions.rename: same name returns ok and emits no event', async () => {
   assert.equal(emitted[0].data.id, sessionId);
   assert.equal(emitted[0].data.name, '温控板-2');
   assert.equal(emitted[0].data.session.name, '温控板-2', 'E11 带的是改名后的整条投影');
+});
+
+/** U14：给真 `SerialLogService` 供一块假串口（只开/关/收/写，不碰系统端口）。 */
+class ReadContractTransport {
+  constructor() {
+    this.dataListener = null;
+    this.writes = [];
+  }
+
+  async open() {}
+
+  async close() {}
+
+  onData(listener) {
+    this.dataListener = listener;
+    return () => {
+      this.dataListener = null;
+    };
+  }
+
+  onError() {
+    return () => {};
+  }
+
+  onClose() {
+    return () => {};
+  }
+
+  async setSignals() {}
+
+  async write(data) {
+    this.writes.push(data);
+    return { bytesWritten: data.length };
+  }
+
+  emitData(chunk) {
+    this.dataListener?.(chunk);
+  }
+}
+
+test('serial.read: returns text/nextCursor/lineCount/totalLines and dropped as an integer', async () => {
+  const transports = [];
+  const service = new SerialLogService({
+    transportFactory: () => {
+      const transport = new ReadContractTransport();
+      transports.push(transport);
+      return transport;
+    },
+  });
+  const { dispatcher, request } = assembly({ services: { sessions: service } });
+
+  const opened = await dispatcher.dispatch(request('serial.open', { path: 'COM3', baudRate: 115200 }), { token: ROOT_TOKEN });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const sessionId = opened.value.session.id;
+  transports[0].emitData('one\ntwo\nthree\n');
+
+  // 收行经合并定时器落账：轮询到 3 行为止，避免对实现内部的时序做假设。
+  let read = null;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    read = await dispatcher.dispatch(request('serial.read', { sessionId, cursor: 2 }), { token: ROOT_TOKEN });
+    assert.equal(read.ok, true, JSON.stringify(read));
+    if (read.value.totalLines === 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(read.value.totalLines, 3, 'totalLines 是会话累计行数，不是窗口行数');
+
+  const { text, nextCursor, lineCount, totalLines, dropped } = read.value;
+  assert.equal(text, 'two\nthree', 'cursor=2 从第 2 行起交付');
+  assert.equal(nextCursor, 4, 'nextCursor 是最后交付行的下一行（绝对行号）');
+  assert.equal(lineCount, 2);
+  assert.equal(totalLines, 3);
+  // dropped 是整数（缺省 0），不是布尔——§4.4 C 写死的口径。
+  assert.equal(Number.isInteger(dropped), true, `dropped 必须是整数，实际 ${typeof dropped}`);
+  assert.equal(dropped, 0, '起点在窗口内时没有行被挤掉');
+  assert.equal(typeof dropped, 'number');
+
+  // 缺省 cursor 从第 1 行读：仍回到同一口径（幂等，同 cursor 同结果）。
+  const fromStart = await dispatcher.dispatch(request('serial.read', { sessionId }), { token: ROOT_TOKEN });
+  assert.equal(fromStart.ok, true, JSON.stringify(fromStart));
+  assert.equal(fromStart.value.text, 'one\ntwo\nthree');
+  assert.equal(fromStart.value.nextCursor, 4);
+  assert.equal(fromStart.value.lineCount, 3);
+  assert.equal(fromStart.value.dropped, 0);
+});
+
+test('serial.read: waitMs above 30000 is rejected', async () => {
+  // 参数表先挡：30001 是形状错，只有 session/validation-failed 一个码。
+  const { dispatcher, request } = assembly();
+  const rejected = await dispatcher.dispatch(request('serial.read', { sessionId: 's1', waitMs: 30_001 }), { token: ROOT_TOKEN });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, VALIDATION_FAILED_CODE, `超上限必须回参数错，实际 ${rejected.error?.code}`);
+
+  // 边界另一侧：30000 本身合法——它因为会话不存在而 not-found，而不是参数错。
+  const boundary = await dispatcher.dispatch(request('serial.read', { sessionId: 's1', waitMs: 30_000 }), { token: ROOT_TOKEN });
+  assert.equal(boundary.ok, false);
+  assert.equal(boundary.error.code, 'session/not-found', '30000 在界内，走到会话解析才失败');
 });

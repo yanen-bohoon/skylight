@@ -400,7 +400,9 @@ const P_SSH_OPEN = {
   password: (p) => optionalString(p?.password, 'password'),
   profileId: (p) => (p?.profileId === undefined ? null : profileIdProblem(p.profileId)),
   managedKey: (p) => optionalBoolean(p?.managedKey, 'managedKey'),
-  name: (p) => optionalString(p?.name, 'name'),
+  // §3.5：打开时的 `name` 与 `serial.open` 同一判据（openNameProblem）——trim 后 0–40、
+  // 去控制字符，空串/纯空白 = 缺省（服务侧落兜底名），不是只查"必须是字符串"。
+  name: (p) => openNameProblem(p?.name),
 };
 
 /**
@@ -901,9 +903,12 @@ async function runSerialWrite(ctx) {
 }
 
 /**
- * `serial.read`（§4.4 C）：游标是**会话内绝对行号**（从 1 起）；`dropped` 是"被缓冲挤掉的行数"。
+ * `serial.read`（§4.4 C）：游标是**会话内绝对行号**（从 1 起）；`dropped` 是"本次请求起点之前
+ * 已被缓冲挤掉的行数"（整数，缺省即 0，不是布尔）。
  *
- * 游标换算只在 `host/log-ring-buffer.js` 的账本上进行；这里不自己数行。
+ * 行对象本身不带行号：绝对行号只能由会话账本的两样事实相减得出——`getStats().totalLines`
+ * （开流以来累计）与快照窗口的行数。旧实现拿窗口内下标当行号，缓冲一滚动游标就整体倒退，
+ * 这里改成只信账本，不在动作层另数一遍行。
  */
 async function runSerialRead(ctx) {
   const { sessionId, cursor, maxBytes, maxLines, waitMs } = ctx.params;
@@ -912,19 +917,20 @@ async function runSerialRead(ctx) {
   if (session === null) return notFound(sessionId);
   const startedAt = ctx.now();
   const readOnce = () => {
+    const stats = typeof session.getStats === 'function' ? session.getStats() : null;
     const snapshot = typeof session.getSnapshot === 'function' ? session.getSnapshot() : null;
     const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
+    // 窗口首行的绝对行号：`totalLines - 窗口行数 + 1`（空窗口时 = totalLines + 1）。
+    // 没有账本的会话对象（测试桩）按 1 起折算，与"整个窗口就是全部历史"同义。
+    const totalLines = Number.isInteger(stats?.totalLines) ? stats.totalLines : lines.length;
+    const firstSeq = totalLines - lines.length + 1;
     const from = Number.isInteger(cursor) && cursor >= 1 ? cursor : 1;
-    // 快照里的行号是绝对行号；没有就按"最后 N 行的第一个"折算（不倒退）。
     const absolute = lines.map((line, index) => ({
       text: typeof line?.text === 'string' ? line.text : String(line ?? ''),
-      seq: Number.isInteger(line?.seq) ? line.seq : index + 1,
+      seq: firstSeq + index,
     }));
     const visible = absolute.filter((line) => line.seq >= from);
     const limited = maxLines === undefined ? visible : visible.slice(0, maxLines);
-    const totalLines = absolute.length === 0
-      ? from - 1
-      : Math.max(...absolute.map((line) => line.seq));
     let text = limited.map((line) => line.text).join('\n');
     if (Number.isInteger(maxBytes) && maxBytes > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
       text = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
@@ -934,8 +940,8 @@ async function runSerialRead(ctx) {
       nextCursor: limited.length === 0 ? from : limited[limited.length - 1].seq + 1,
       lineCount: limited.length,
       totalLines,
-      // 快照自称被挤掉的行数（整数，缺省 0）；不是布尔。
-      dropped: Number.isInteger(snapshot?.droppedLines) ? snapshot.droppedLines : 0,
+      // 请求起点落在窗口之前的行数：被挤掉的那段如实报数，起点在窗口内就是 0。
+      dropped: Math.max(0, firstSeq - from),
     };
   };
 
@@ -987,14 +993,27 @@ async function runSerialFlash(ctx) {
   return ok(result);
 }
 
-/** `ssh.open`（§4.4 D）：档案 / 托管密钥 / 直连四种请求走 `sshConnect.open` 这一条装配入口。 */
+/**
+ * `ssh.open`（§4.4 D）：档案 / 托管密钥 / 直连四种请求走 `sshConnect.open` 这一条装配入口。
+ *
+ * K3：`project` / `agent` 不是参数——请求对象只从参数表认识的键里挑，`...ctx.params`
+ * 会把调用方伪造的 `agent`/`project` 一并带进装配层，这里不许整包透传。
+ */
 async function runSshOpen(ctx) {
   const connect = ctx.services.ssh;
   if (connect === null || typeof connect?.open !== 'function') {
     return failure('ssh/terminal-open-failed', 'No SSH terminal service is available');
   }
+  const { host, port, user, identityFile, password, profileId, managedKey, name } = ctx.params;
   const request = {
-    ...ctx.params,
+    ...host === undefined ? {} : { host },
+    ...port === undefined ? {} : { port },
+    ...user === undefined ? {} : { user },
+    ...identityFile === undefined ? {} : { identityFile },
+    ...password === undefined ? {} : { password },
+    ...profileId === undefined ? {} : { profileId },
+    ...managedKey === undefined ? {} : { managedKey },
+    ...name === undefined ? {} : { name },
     channel: channelOf(ctx.client.kind),
     scope: ctx.scope,
     ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
@@ -1007,20 +1026,42 @@ async function runSshOpen(ctx) {
   }
 }
 
-/** `ssh.write`（§4.4 D）：输入仲裁（`TerminalInputArbiter`）与命令守卫都在会话对象里，这里只转发。 */
+/**
+ * `ssh.write`（§4.4 D）：按调用方身份走两条路，输入仲裁（`TerminalInputArbiter`）与
+ * 命令守卫都在会话对象里（M12 无旁路——动作层不许自己判命令，也不许先写再提示）。
+ *
+ * - 壳（`client.kind === 'shell'`，人工面板）：走 `service.writeTerminalInput`——
+ *   服务里写死 `source/actor = human`，仲裁里人类字节恒赢。
+ * - 其余（mcp / cli，agent 侧）：直写 `session.write(..., {source:'agent'})`——
+ *   走仲裁租约 + 命令守卫；守卫命中即 `terminal/command-blocked`，一个字节都不进 PTY。
+ */
 async function runSshWrite(ctx) {
   const { sessionId } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.writeTerminalInput !== 'function') {
     return failure('ssh/terminal-write-failed', 'No SSH terminal service is available');
   }
-  if (resolveSshSession(ctx, sessionId) === null) return notFound(sessionId);
+  const session = resolveSshSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
+  const bytes = writeBytes(ctx.params);
   try {
-    const result = await service.writeTerminalInput(sessionId, writeBytes(ctx.params), { source: 'human' });
-    const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
+    let result;
+    if (ctx.client.kind === 'shell') {
+      result = await service.writeTerminalInput(sessionId, bytes);
+    } else {
+      result = await session.write(bytes, { source: 'agent', actor: 'agent', kind: 'input', operation: 'write' });
+    }
+    const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : bytes.length;
     return ok({ bytesWritten });
   } catch (error) {
-    return failure(sshCode(error, 'ssh/terminal-write-failed'), errorMessage(error));
+    // terminal/*（仲裁的 busy、守卫的 command-blocked）整族透传（§4.6 M2），
+    // ssh/session 两族本来就在默认前缀清单里；守卫的 details（规则、提示）原样带出，
+    // 与 `host/ssh-tool.js` 的 `operationFailure` 同一口径。
+    return failure(
+      serviceErrorCode(error, 'ssh/terminal-write-failed'),
+      operationErrorMessage(error),
+      error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
+    );
   }
 }
 
@@ -1123,16 +1164,31 @@ async function runSshWait(ctx) {
   }
 }
 
-/** `ssh.interrupt`（§4.4 D）：发一次 Ctrl+C 字节；不幂等。 */
+/**
+ * `ssh.interrupt`（§4.4 D）：发一次 0x03（Ctrl+C）字节；不幂等。
+ *
+ * 与 `ssh.write` 同一套身份路由：agent 侧带 `control:true`（可取消自己在飞的租约排队），
+ * 人工侧走 `writeHuman`（人类恒赢）。键名走 `terminal-keys` 的既有词汇，不另造。
+ */
 async function runSshInterrupt(ctx) {
   const { sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
+  const agentSide = ctx.client.kind !== 'shell';
   try {
-    await session.write(Buffer.from([0x03]), { source: 'human', kind: 'key', keys: ['Ctrl+C'], control: true });
+    await session.write(Buffer.from([0x03]), {
+      ...agentSide ? { source: 'agent', actor: 'agent', transcriptText: '[AI] keys Ctrl+C' } : { source: 'human' },
+      kind: 'key',
+      keys: ['Ctrl+C'],
+      control: true,
+    });
     return ok({ ctrlC: true });
   } catch (error) {
-    return failure(sshCode(error, 'ssh/interrupt-failed'), errorMessage(error));
+    return failure(
+      serviceErrorCode(error, 'ssh/interrupt-failed'),
+      operationErrorMessage(error),
+      error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
+    );
   }
 }
 
