@@ -11,11 +11,18 @@
  * `app/launch.mjs`（就绪三证 / 发现文件）里（§5 写明这是壳与代理共用的唯一实现）。代理只把
  * 壳开关写成 `--shell=auto`：主机 ready 后由主机自己 spawn 壳，代理**不调** `host.window.show`
  * （N5：避免“壳还没 attach 又 spawn 一个”的双壳竞态）。
+ *
+ * U22（§4.1 K3 / §6）：代理**不**拿发现文件里的 root token 直连。第一次要用主机时，用 root
+ * token 调一次 `POST /client/register {kind:'mcp', project, agent, pid}` 换出**项目级令牌**，
+ * 此后每个 `/rpc` 都带它（注册一次，不每调用注册）；作用域从此由这把令牌定，`project`/`agent`
+ * 只从身份解析来（`--project` > `DSH_IO_WORKBENCH_PROJECT` > 代理自身 cwd，`--agent-name` >
+ * `DSH_AGENT_NAME` > MCP `clientInfo.name`），工具参数与 `/rpc` 的 `params` 里都不出现。
  */
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { errorMessage, failure } from '../host/operation-result.js';
-import { ENDPOINTS, PROTOCOL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
+import { ENDPOINTS, PROTOCOL_VERSION } from '../host/protocol.js';
+import { createHostClient } from './host-client.mjs';
 import {
   TOOLS,
   argumentProblem,
@@ -39,6 +46,55 @@ const LAUNCH_ATTEMPTED_MESSAGE = '已尝试启动主机但没有成功；请把�
 
 /** 启动失败的对外文案（v4-H：MCP 面说“已尝试启动但失败”，不是“没开”）。 */
 const LAUNCH_FAILED_PREFIX = '已尝试启动主机但失败：';
+
+/**
+ * 身份字段（§4.7 K3）：工具参数里塞进来的这几个名字一律丢弃，绝不进 `/rpc` 的 `params`。
+ *
+ * 作用域由令牌定，`params.projectKey` / `params.scope` 在主机侧只是"提示"，与绑定值冲突会被
+ * 判成 `session/scope-required`——所以代理根本不发它们，而不是发了再祈祷主机忽略。
+ */
+const IDENTITY_ARGUMENTS = Object.freeze(['project', 'projectKey', 'agent', 'scope']);
+
+/** 一个旗标的值：`--name value` 与 `--name=value` 两种写法都认，取第一个。 */
+function flagValue(argv, name) {
+  const list = Array.isArray(argv) ? argv : [];
+  const assigned = `${name}=`;
+  for (let index = 0; index < list.length; index += 1) {
+    const token = list[index];
+    if (typeof token !== 'string') continue;
+    if (token === name) return typeof list[index + 1] === 'string' ? list[index + 1] : null;
+    if (token.startsWith(assigned)) return token.slice(assigned.length);
+  }
+  return null;
+}
+
+/** 非空字符串（trim 后）才算"给了"；空白等于没给——空白项目键会把所有会话推进同一个桶。 */
+const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+
+/**
+ * `project` 的解析顺序（§4.7 写死）：`--project` > `DSH_IO_WORKBENCH_PROJECT` > 代理自身 cwd。
+ *
+ * 只 trim、不做路径规范化：主机按**逐字**比较项目键（K3 第 2 条），把 `C:/work/a` 改写成
+ * `C:\work\a` 就等于换了一个项目。
+ *
+ * @param {{ flag?: string | null, env?: object, cwd?: string }} [options]
+ * @returns {string}
+ */
+export function resolveProject({ flag, env = {}, cwd = process.cwd() } = {}) {
+  return textOf(flag) ?? textOf(env.DSH_IO_WORKBENCH_PROJECT) ?? textOf(cwd) ?? String(cwd ?? '');
+}
+
+/**
+ * `agent` 的解析顺序（§4.7 写死）：`--agent-name` > `DSH_AGENT_NAME` > MCP `clientInfo.name`。
+ *
+ * 三档都没有就返回 null：注册记录里的 agent 留在空（"不知道"不等于编一个名字）。
+ *
+ * @param {{ flag?: string | null, env?: object, clientInfoName?: unknown }} [options]
+ * @returns {string | null}
+ */
+export function resolveAgent({ flag, env = {}, clientInfoName } = {}) {
+  return textOf(flag) ?? textOf(env.DSH_AGENT_NAME) ?? textOf(clientInfoName);
+}
 
 /**
  * `/health` 的探活：pid 说明“是谁在服务”，protocol 说明“是不是这一代主机”。
@@ -93,6 +149,13 @@ const linkOf = ({ url, token, pid, protocol }) => ({ url, token, pid, protocol }
  *   sleep?: Function,
  *   warn?: (message: string) => void,
  *   fetchImpl?: Function,
+ *   client?: object,          主机 HTTP 客户端（默认 createHostClient；测试注入用）
+ *   project?: string,         `--project` 的显式值（缺省从 argv 取）
+ *   agent?: string,           `--agent-name` 的显式值（缺省从 argv 取）
+ *   argv?: string[],          旗标来源（默认 process.argv.slice(2)）
+ *   env?: object,             环境变量来源（默认 process.env）
+ *   cwd?: string,             project 的最后一档（默认 process.cwd()）
+ *   pid?: number,             注册记录里的 pid（默认 process.pid）
  * }} [options]
  */
 export function createHostLink({
@@ -109,12 +172,28 @@ export function createHostLink({
   sleep,
   warn = (message) => process.stderr.write(`${message}\n`),
   fetchImpl = fetch,
+  client = createHostClient({ fetchImpl, warn }),
+  project,
+  agent,
+  argv = process.argv.slice(2),
+  env = process.env,
+  cwd = process.cwd(),
+  pid = process.pid,
 } = {}) {
   const paths = resolveLockPaths({ directory });
   const pipePath = pipe ?? paths.pipe;
   const lockPath = lockFile ?? paths.lockFile;
 
+  /** 身份解析顺序写死（§4.7）：一条链接只解一次，工具参数不影响它。 */
+  const projectKey = resolveProject({ flag: project ?? flagValue(argv, '--project'), env, cwd });
+  const agentFlag = agent ?? flagValue(argv, '--agent-name');
+  /** MCP `initialize.clientInfo.name`：agent 的最后一档，initialize 到了才知道。 */
+  let clientName = null;
+
   let link = null;
+  /** 注册换出的项目级令牌 `{url, token}`：一条连接只换一次（§4.7），主机换了就作废。 */
+  let granted = null;
+  let registerInFlight = null;
   let launched = false;
   let launchInFlight = null;
   let connectedOnce = false;
@@ -122,6 +201,44 @@ export function createHostLink({
   const optionsFor = (extra) => ({ ...extra, ...(sleep === undefined ? {} : { sleep }) });
 
   const notRunning = () => failure('host-not-running', NOT_RUNNING_MESSAGE);
+
+  /**
+   * 换项目级令牌：同一条连接只调一次 `/client/register`（§4.7"注册一次、不每调用注册"）。
+   *
+   * 并发调用共享同一次注册：两个 tools/call 同时到达也只换一把令牌。
+   */
+  function ensureProjectToken(target) {
+    if (granted !== null && granted.url === target.url) return Promise.resolve({ ok: true, token: granted.token });
+    if (registerInFlight !== null) return registerInFlight;
+    registerInFlight = client.register({
+      url: target.url,
+      rootToken: target.token,
+      project: projectKey,
+      agent: resolveAgent({ flag: agentFlag, env, clientInfoName: clientName }),
+      pid,
+    }).then((registered) => {
+      if (registered.ok !== true) {
+        warn(`[mcp] /client/register 被拒：${registered.error?.code} ${registered.error?.message ?? ''}`);
+        return registered;
+      }
+      granted = { url: target.url, token: registered.token };
+      return registered;
+    }).finally(() => {
+      registerInFlight = null;
+    });
+    return registerInFlight;
+  }
+
+  /** 清掉"这一台主机上的一切"：连接与它换出的令牌一起作废（主机重启即两把都失效）。 */
+  function forget() {
+    link = null;
+    granted = null;
+  }
+
+  /** 主机回的 `host/unauthorized`：信封里的码，或 401 无信封被客户端归一成的同一个码。 */
+  const tokenExpired = (outcome) => (outcome.kind === 'refused'
+    ? outcome.error?.code === 'host/unauthorized'
+    : outcome.result?.ok === false && outcome.result?.error?.code === 'host/unauthorized');
 
   /**
    * 只读发现：管道 hello（L1）→ 发现文件（L5）→ 就绪三证（L4）。
@@ -295,33 +412,48 @@ export function createHostLink({
   }
 
   /**
-   * 一次 `/rpc`。只有“连不上/回的不是契约信封”算连接失败（`unreachable`）；主机回了
-   * `{ok:false,error}` 就是领域结果，原样交给 MCP 面映射，不触发拉起。
+   * 一次尝试：拿连接 → 拿项目级令牌 → `POST /rpc`。
+   *
+   * 失败统一成三种 `kind`：`refused`（本层拒绝：没主机/注册被拒）、`unreachable`（主机死了）、
+   * `response`（主机回了契约信封，领域结果）。
    */
-  async function postRpc(target, action, params) {
-    let response;
-    try {
-      response = await fetchImpl(`${target.url}${ENDPOINTS.RPC}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', [TOKEN_HEADER]: target.token },
-        // §4.1 信封；`kind:'mcp'` 只用于分类，权限仍由令牌决定（K3）。
-        body: JSON.stringify({ action, params, client: { kind: 'mcp', pid: process.pid } }),
-      });
-    } catch (error) {
-      warn(`[mcp] /rpc 连不上：${errorMessage(error)}`);
-      return { kind: 'unreachable' };
+  async function attempt(toolName, request) {
+    const target = toolName === 'serial_status' ? await ensureLiveLink() : await ensureLink();
+    if (target.ok !== true) return { kind: 'refused', error: target.error };
+    const pass = await ensureProjectToken(target);
+    if (pass.ok !== true) return { kind: 'refused', error: pass.error };
+    return client.rpc({ url: target.url, token: pass.token }, request.action, request.params);
+  }
+
+  /**
+   * 一次工具调用落到主机。
+   *
+   * `host/unauthorized` 说明主机重启过——两把令牌全失效（§4.1）。这时清缓存、**重读发现文件**
+   * 拿新 root token、重新注册，再试一次；只重试一次，绝不进循环（U20 评审 N2 的接手点）。
+   *
+   * @param {string} toolName
+   * @param {{ action: string, params: object }} request
+   * @param {boolean} [retried]
+   */
+  async function exchange(toolName, request, retried = false) {
+    const outcome = await attempt(toolName, request);
+    if (outcome.kind === 'unreachable') {
+      // 主机在拿连接之后死掉：清缓存，但绝不第二次拉起（R9）。
+      forget();
+      return notRunning();
     }
-    let body = null;
-    try {
-      body = await response.json();
-    } catch {
-      body = null;
+    const result = outcome.kind === 'refused' ? { ok: false, error: outcome.error } : outcome.result;
+    if (!tokenExpired(outcome) || retried) return result;
+    forget();
+    const found = await discover();
+    if (found === null) {
+      warn('[mcp] 令牌失效，但重读发现文件没有找回主机');
+      return result;
     }
-    if (body !== null && typeof body === 'object' && typeof body.ok === 'boolean') {
-      return { kind: 'response', result: body };
-    }
-    warn(`[mcp] /rpc 回了非契约信封（HTTP ${response.status}）`);
-    return { kind: 'unreachable' };
+    link = found;
+    connectedOnce = true;
+    warn(`[mcp] 令牌失效（主机重启过），已重读发现文件并重新注册（pid ${found.pid}）`);
+    return exchange(toolName, request, true);
   }
 
   return Object.freeze({
@@ -333,31 +465,36 @@ export function createHostLink({
      * @param {Record<string, unknown>} [args]
      */
     async callTool(toolName, args = {}) {
-      const request = rpcRequest(toolName, args);
-      if (toolName === 'serial_status') {
-        const live = await ensureLiveLink();
-        if (live.ok !== true) return live;
-        const outcome = await postRpc(live, request.action, request.params);
-        if (outcome.kind === 'unreachable') return notRunning();
-        if (outcome.result.ok !== true) return outcome.result;
-        const value = outcome.result.value !== null && typeof outcome.result.value === 'object' ? outcome.result.value : {};
-        // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由上面的 /health 探活担保。
-        return {
-          ok: true,
-          value: { host: { running: true }, sessions: Array.isArray(value.sessions) ? value.sessions : [] },
-        };
-      }
-      const ensured = await ensureLink();
-      if (ensured.ok !== true) return ensured;
-      const outcome = await postRpc(ensured, request.action, request.params);
-      if (outcome.kind === 'response') return outcome.result;
-      // 主机在拿连接之后死掉：清缓存，但绝不第二次拉起（R9）。
-      link = null;
-      return notRunning();
+      const request = rpcRequest(toolName, withoutIdentity(args));
+      const result = await exchange(toolName, request);
+      if (toolName !== 'serial_status' || result.ok !== true) return result;
+      const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
+      // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
+      return {
+        ok: true,
+        value: { host: { running: true }, sessions: Array.isArray(value.sessions) ? value.sessions : [] },
+      };
+    },
+    /** MCP `initialize.clientInfo`：agent 身份的最后一档（§4.7），第一次工具调用前到达。 */
+    noteClientInfo(info) {
+      const name = textOf(info?.name);
+      if (name !== null) clientName = name;
     },
     /** 供测试与诊断观察：这一次进程是否已经尝试过拉起。 */
     launched: () => launched,
   });
+}
+
+/**
+ * 丢掉工具参数里的身份字段（§4.7 K3）：身份由令牌注入，参数里带进来的 `project`/`agent`
+ * 只会被主机当成越权提示。其余参数原样交给 `rpcRequest` 做 §4.7 的映射。
+ *
+ * @param {unknown} args
+ */
+function withoutIdentity(args) {
+  const params = args !== null && typeof args === 'object' ? { ...args } : {};
+  for (const name of IDENTITY_ARGUMENTS) delete params[name];
+  return params;
 }
 
 const reply = (id, result) => ({ jsonrpc: '2.0', id, result });
@@ -395,6 +532,8 @@ export function createMcpServer({ host } = {}) {
     if (typeof method !== 'string') return isRequest ? rpcError(id, -32600, 'invalid request: missing method') : null;
     switch (method) {
       case 'initialize':
+        // `clientInfo.name` 是 agent 身份的最后一档（§4.7：flag > env > clientInfo.name）。
+        host.noteClientInfo?.(params?.clientInfo);
         return reply(id, initializeResult(params));
       case 'ping':
         return isRequest ? reply(id, {}) : null;
