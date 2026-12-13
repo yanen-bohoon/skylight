@@ -436,6 +436,86 @@ test('serial_flash: maps timeout and process failures to distinct error codes', 
   assert.equal(busy.error.code, 'flash/port-busy');
 });
 
+test('flash: only one flash in flight per host', async () => {
+  // 两个烧录同时打到同一台主机：esptool 只有一把端口，"后到的那个"必须先被挡下，
+  // 而不是各自把会话挂起/恢复一次——那样第一个烧录的半截状态会被第二个的 resume 打翻。
+  let release = null;
+  let entered = null;
+  const inEsptool = new Promise((resolve) => { entered = resolve; });
+  // 第一次进 esptool 后挂住；放行之后的下一次（单飞已放行）立刻返回。
+  let held = true;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const processRunner = async () => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    if (held) {
+      entered();
+      await new Promise((resolve) => { release = resolve; });
+    }
+    inFlight -= 1;
+    return { exitCode: 0, stdout: 'wrote firmware', stderr: '' };
+  };
+  const { service, events } = createService();
+  const tool = createSerialFlashTool({
+    service,
+    processRunner,
+    fileSystem: createFileSystem(),
+    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
+    now: () => 1000,
+  });
+
+  const first = tool.execute({ action: 'flash', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' }, {});
+  // 等第一次真的进到 esptool（不是还在参数解析或建计划里）。
+  await inEsptool;
+  // 第二个必须**立刻**有结论。单飞被去掉时它会和第一个一起挂在这个 runner 上，
+  // 所以这里给一个明确的"没被挡住"信号，而不是让变异体把整份文件拖成永远不结束。
+  const NOT_BLOCKED = Symbol('second flash was not rejected');
+  let timer = null;
+  const bounded = Promise.race([
+    tool.execute({ action: 'flash', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' }, {}),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(NOT_BLOCKED), 1000); }),
+  ]);
+  let second;
+  try {
+    second = await bounded;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    // 断言失败也必须放行，否则待决的 `first` 会让整份文件挂住（挂住比报红更难查）。
+    held = false;
+    release();
+  }
+  assert.notEqual(second, NOT_BLOCKED, '在飞时第二个烧录必须立刻被拒，不是和第一个一起并行跑');
+  const firstResult = await first;
+
+  // 第二个立刻被拒：码在契约的 flash/* 族里，且没有第二次 suspend/resume。
+  assert.equal(second.ok, false, '在飞时第二个烧录必须被拒，不是排队也不是并行');
+  assert.match(second.error.code, /^flash\//u, `拒绝必须落在 flash/* 族，实际 ${second.error?.code}`);
+  assert.equal(events.filter((event) => event === 'suspend').length, 1, '第二个烧录不许再去挂起同一个会话');
+
+  assert.equal(firstResult.ok, true, '第一个烧录原样完成');
+  assert.equal(maxInFlight, 1, 'esptool 同时只许有一个在跑');
+
+  // 前一次结束后，单飞放行：下一次烧录照常进得去（不是"一次之后永远卡住"）。
+  const again = await tool.execute({ action: 'erase', portPath: 'COM7' }, {});
+  assert.equal(again.ok, true, '在飞的那次结束后，下一烧录必须照常进行');
+  assert.equal(events.filter((event) => event === 'suspend').length, 2);
+
+  // 失败的烧录同样释放单飞位（finally 语义）：抛异常的那次不许把主机锁死。
+  const throwing = createSerialFlashTool({
+    service: createService().service,
+    processRunner: async () => { throw new Error('spawn exploded'); },
+    fileSystem: createFileSystem(),
+    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
+    now: () => 1000,
+  });
+  const crashed = await throwing.execute({ action: 'probe', portPath: 'COM7' }, {});
+  assert.equal(crashed.ok, false);
+  const recovered = await throwing.execute({ action: 'probe', portPath: 'COM7' }, {});
+  assert.equal(recovered.ok, false, '第二次仍然走到 esptool（没被上一次的异常永久锁死）');
+  assert.notEqual(recovered.error.code, 'flash/busy');
+});
+
 test('serial_flash: flash output and AI timeline share the serial buffer visible to serial_log', async () => {
   class SessionTransport {
     constructor() {

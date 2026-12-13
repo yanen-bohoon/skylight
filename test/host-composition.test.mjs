@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -324,6 +324,36 @@ test('composition: profiles, guard and log settings are real files, not placehol
 
   // 数据目录真的被用起来了（真文件而不是 null 占位）。
   assert.ok(path.isAbsolute(root));
+});
+
+/**
+ * U15：烧录那一行审计必须由**生产组合根**装出来。
+ *
+ * 上一个评审已经吃过"单测全绿、组合根注入 null"的亏，所以这里不注入任何替身：
+ * 只断言 `services.audit` 是真的 `HostAuditLog`，且它写的就是 dataDir 下的 `host-audit.json`
+ * ——与 `ssh-audit.json` 分开，两份审计不重叠（§6）。
+ */
+test('composition: the flash audit log is real and lives in host-audit.json, not ssh-audit.json', async (t) => {
+  const { services, root } = await startHost(t);
+
+  assert.equal(typeof services.audit?.recordBestEffort, 'function', '动作面靠 services.audit.recordBestEffort 写烧录那一行');
+  assert.equal(typeof services.audit.record, 'function');
+  assert.notEqual(services.audit, services.profiles, '主机审计与 SSH 档案服务是两份东西');
+
+  // 真写一行，看它落在哪个文件上。
+  await services.audit.record({
+    client: { kind: 'cli', pid: process.pid },
+    sessionId: 'serial.flash',
+    sessionType: 'serial',
+    action: 'serial.flash',
+    outcome: 'failed',
+    code: 'flash/chip-mismatch',
+  });
+  const auditFile = path.join(root, 'data', 'host-audit.json');
+  const document = JSON.parse(await readFile(auditFile, 'utf8'));
+  assert.deepEqual(document.entries.map((entry) => entry.action), ['serial.flash'], '烧录那一行写在 host-audit.json');
+  assert.equal(document.entries[0].code, 'flash/chip-mismatch');
+  await assert.rejects(readFile(path.join(root, 'data', 'ssh-audit.json'), 'utf8'), 'SSH 域审计没有吃到这一行');
 });
 
 test('composition: activity selection and async service results survive the real wiring', async (t) => {

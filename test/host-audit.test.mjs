@@ -462,6 +462,82 @@ test('audit: ssh-domain events stay out of host-audit.json', async () => {
 });
 
 /**
+ * U15 + §6：烧录也要在主机级审计里留**一行**。
+ *
+ * `serial.flash` 是动作面里唯一"动设备写操作"的动作，却在 U10 的薄接线里只转发了结果、
+ * 没有落审计。这条用例走真分派器 + 真 `HostAuditLog` + 真文件：一次烧录恰好一行，
+ * 字段与 §6 一致，且 `details` 只留白名单里的东西（固件路径之类不进文件）。
+ */
+test('audit: a flash writes one host-audit row', async () => {
+  const { createActionDispatcher } = await import('../host/actions.js');
+  const { ClientRegistry } = await import('../host/client-registry.js');
+
+  await withAuditDirectory('flash', async ({ file, store }) => {
+    const clock = createClock();
+    const audit = new HostAuditLog({ documentStore: store, now: clock.now });
+    let flashCalls = 0;
+    const flash = {
+      async execute(args) {
+        flashCalls += 1;
+        // 烧录工具自己的信封原样带出去；审计由动作面在它返回之后补。
+        return args.action === 'plan'
+          ? { ok: true, action: 'plan' }
+          : { ok: false, error: { code: 'flash/chip-mismatch', message: 'chip mismatch' } };
+      },
+    };
+    const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 17 + 5) & 0xff)).toString('base64url');
+    const clients = new ClientRegistry({ rootToken });
+    const dispatcher = createActionDispatcher({
+      clientRegistry: clients,
+      services: { sessions: { listSessions: () => [] }, flash, audit },
+    });
+
+    const dispatch = (params) => dispatcher.dispatch(
+      { action: 'serial.flash', params, client: { kind: 'cli', pid: 4242, name: 'serial-cli' } },
+      { token: rootToken },
+    );
+
+    const succeeded = await dispatch({ action: 'plan', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
+    assert.equal(succeeded.ok, true, JSON.stringify(succeeded));
+
+    const failed = await dispatch({ action: 'flash', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.error.code, 'flash/chip-mismatch');
+
+    // 结论不能改变返回：审计是"事后才读"的东西，写失败也不许让烧录变成失败。
+    assert.equal(flashCalls, 2, '两次动作，两次 execute');
+
+    const document = await readDocument(file);
+    const rows = document.entries.filter((entry) => entry.action === 'serial.flash');
+    assert.equal(rows.length, 2, `一次烧录恰好一行审计，实际 ${rows.length} 行`);
+    // 每次烧录各一行，且顺序与调用一致。
+    assert.deepEqual(rows.map((row) => row.outcome), ['succeeded', 'failed']);
+    assert.deepEqual(rows.map((row) => row.code), [null, 'flash/chip-mismatch']);
+
+    const [first] = rows;
+    // §6 字段：CLI 发起的烧录是 actor:'agent' + clientKind:'cli'（channel 由 client.kind 唯一决定）。
+    assert.equal(first.actor, 'agent');
+    assert.equal(first.clientKind, 'cli');
+    assert.equal(first.clientPid, 4242);
+    assert.equal(first.clientName, 'serial-cli');
+    assert.equal(first.sessionType, 'serial');
+    assert.equal(first.at, clock.now());
+    // 白名单：固件路径、偏移、端口号之类的内容一个都不进文件。
+    assert.deepEqual(Object.keys(first.details), [], '烧录 details 只留白名单里的键（本行一个都没有）');
+    const text = await readFile(file, 'utf8');
+    for (const secret of ['C:\\firmware.bin', 'firmware.bin']) {
+      assert.equal(text.includes(secret), false, `固件路径不许进审计：${secret}`);
+    }
+
+    // 参数整体不是对象的那次不算一次烧录：没执行，也就不该留痕冒充"谁烧了固件"。
+    const rejected = await dispatch('not-an-object');
+    assert.equal(rejected.error.code, 'session/validation-failed');
+    assert.equal(flashCalls, 2, '参数错在动作面就被拦住，绝不落到 flash-tool');
+    assert.equal((await readDocument(file)).entries.length, 2, '被拒的调用不写审计');
+  });
+});
+
+/**
  * N6：审计模块自己的动作词汇只能是 §4.4 里已经存在的动作名（它记的是"谁做了什么"，
  * 不是又开了一扇门）。
  */

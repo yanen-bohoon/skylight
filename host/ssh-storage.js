@@ -480,6 +480,7 @@ function createSecretStore({ dir, fileSystem, credentials, scope }) {
  *   profiles: object,
  *   hostKeys: object,
  *   audit: object,
+ *   hostAudit: object,
  *   archives: object,
  *   secrets: object,
  * }}
@@ -502,6 +503,8 @@ export function createSshStorage({
     profiles: documentAt('profiles', 'ssh-profiles.json'),
     hostKeys: documentAt('hostKeys', 'ssh-host-keys.json'),
     audit: documentAt('audit', 'ssh-audit.json'),
+    // 主机级审计（§6 `host-audit.json`）：与 SSH 域审计同目录、不同文件、不同槽位。
+    hostAudit: documentAt('hostAudit', 'host-audit.json'),
     archives: documentAt('archives', 'terminal-archives.json'),
     secrets: secretStore ?? createSecretStore({ dir, fileSystem, credentials, scope }),
   };
