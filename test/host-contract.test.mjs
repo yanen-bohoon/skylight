@@ -736,6 +736,9 @@ test('sessions.rename: emits E11 session.renamed from the real bus, and not on a
     },
     registry,
   });
+  // E11 的发出点在服务里（`renameSession` 的 `registry.setName` 处），所以总线挂**服务**上；
+  // dispatcher 不给 `bindings.events`——这正是"动作层不发迁移事件"的证据：rename 照样要发。
+  service.setEvents(bus);
   // 会话由真服务自己开出来（投影、名字、注册表全是真的），这里不手搓条目。
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,

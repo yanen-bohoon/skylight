@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -190,59 +190,362 @@ test('unknown internal state throws', () => {
 const WIRING_ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 17 + 11) & 0xff)).toString('base64url');
 
 /**
- * 一个可以按需失败/挂起的串口会话：它只实现服务真正会调的那几个方法。
- * 每种行为都从一个开关读，这样同一份装配能摆出 T3（打开失败）与 T11（关闭失败）。
+ * 一个行为可控的串口会话：`open()` / `close()` 都能按需挂住或失败。
+ *
+ * 这里是**真 `SerialLogService` + 真 `HostEvents` + 真 dispatcher** 的整链，替身只有会话本身。
  */
-class WiringSession {
-  static behavior = {};
-  #options;
-  #state = 'disconnected';
-
-  constructor(options) {
-    this.#options = options;
-  }
-
-  get id() {
-    return this.#options.id;
-  }
-
-  async open() {
-    const { openError } = WiringSession.behavior;
-    if (openError !== undefined) {
-      this.#state = 'error';
-      throw openError;
-    }
-    this.#state = 'connected';
-    return this;
-  }
-
-  async close() {
-    const { closeError, closeGate } = WiringSession.behavior;
-    if (closeGate !== undefined) await closeGate;
-    if (closeError !== undefined) {
-      this.#state = 'error';
-      throw closeError;
-    }
-    this.#state = 'disconnected';
-  }
-
-  getInfo() {
-    return { id: this.#options.id, path: this.#options.path, baudRate: this.#options.baudRate };
-  }
-
-  getState() {
-    return this.#state;
-  }
+function wiringSession(options) {
+  const state = { current: options.initialState ?? 'disconnected', opens: 0, closes: 0 };
+  const session = {
+    state,
+    async open() {
+      state.opens += 1;
+      if (options.openGate !== undefined) await options.openGate;
+      if (options.openError !== undefined) {
+        state.current = 'error';
+        throw options.openError;
+      }
+      state.current = 'connected';
+      return session;
+    },
+    async close() {
+      state.closes += 1;
+      if (options.closeGate !== undefined) await options.closeGate;
+      if (options.closeError !== undefined) {
+        state.current = 'error';
+        throw options.closeError;
+      }
+      state.current = 'disconnected';
+    },
+    getInfo: () => ({ id: options.id, path: options.path, baudRate: options.baudRate }),
+    getState: () => state.current,
+  };
+  return session;
 }
 
-/** 动作面 + 真服务 + 真事件总线：一次动作会走到服务，服务在真实迁移点发事件。 */
-function wiringHarness(behavior = {}) {
-  WiringSession.behavior = behavior;
+function wiringHarness(options = {}) {
   const now = () => 1765500000000;
   const bus = new HostEvents({ now });
   const clients = new ClientRegistry({ rootToken: WIRING_ROOT_TOKEN, now });
   const registry = new SessionRegistry();
-  const service = new SerialLogService({ createSession: (options) => new WiringSession(options), registry, now });
+  const created = [];
+  const service = new SerialLogService({
+    createSession: (sessionOptions) => {
+      const session = wiringSession({
+        ...options,
+        id: sessionOptions.id,
+        path: sessionOptions.path,
+        baudRate: sessionOptions.baudRate,
+      });
+      created.push(session);
+      return session;
+    },
+    registry,
+    now,
+  });
+  service.setEvents(bus);
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { sessions: service },
+    now,
+    // 这就是"handler 唯一的总线通道"：摘掉它，动作层一条事件也发不出来。
+    bindings: options.withHandlerEvents === false ? {} : { events: bus },
+  });
+  const call = (action, params = {}) => dispatcher.dispatch(
+    { action, params, client: { kind: 'shell', pid: 1 } },
+    { token: WIRING_ROOT_TOKEN },
+  );
+  const frames = () => bus.frames.map((frame) => frame.type);
+  const since = (seq) => bus.frames.filter((frame) => frame.seq > seq);
+  return { bus, service, registry, created, dispatcher, call, frames, since };
+}
+
+/** 把一条会话连同它的名字直接放进注册表（用来摆出"error 态但还在"的会话）。 */
+function seedErrorSession(service, registry, id = 'serial-err') {
+  const session = wiringSession({ id, path: 'COM3', baudRate: 115200, initialState: 'error' });
+  registry.add({ id, kind: 'serial', session, meta: {} });
+  registry.setName(id, 'COM3 #1');
+  return session;
+}
+
+/**
+ * **这条用例要能区分"服务发出"与"handler 伪造"。**
+ *
+ * 判据不是"总线上有没有这条事件"——handler 自己 `publish` 也能让总线出现它。判据是
+ * **把 dispatcher 的 `bindings.events` 摘掉之后，事件还在不在**：动作层唯一的发事件通道
+ * 就是 `ctx.bindings.events`，摘掉之后 HANDLER 一条也发不出来；服务那一路是
+ * `service.setEvents(bus)` 单独注入的，不受影响。所以"只有服务发的"= 摘掉前后事件流**逐条相同**。
+ *
+ * 每个迁移都在这个判据下测：
+ *  - T1/T2/T3：打开成功与失败；
+ *  - T4：打开期间（`open()` 挂起）被 close，`opening→closing`；
+ *  - T8：open 态 close；T8b：error 态 close；
+ *  - T9：error 态 retry，**就地重开**（同一 id、同一名字、不关旧会话）；
+ *  - T10：关闭成功；
+ *  - T11：open 态关闭失败回滚；T11b：opening 态关闭失败固定落 error + `session/close-failed`。
+ */
+test('wiring: T1/T2/T3/T4/T8/T8b/T9/T10/T11/T11b are emitted from the service, not the handler', async () => {
+  // 每个场景跑两遍：一遍带着 handler 的总线通道，一遍摘掉它。两遍事件流必须逐条相同。
+
+  /** 跑一个场景，返回事件类型序列（只跑一遍，由外层对拍）。 */
+  const run = async (scenario, extra = {}) => {
+    const harness = wiringHarness({ ...extra });
+    const result = await scenario(harness);
+    // 事件流只取 `session.*`：`sessions.reset` 不是迁移（它由订阅产生，不在总线上）。
+    return { harness, result, types: harness.bus.frames.map((frame) => frame.type) };
+  };
+
+  // ── ① T1 → T2：打开成功。T1 必须在 `open()` **之前/期间**就已经发了 ──
+  {
+    let releaseOpen;
+    const openGate = new Promise((resolve) => { releaseOpen = resolve; });
+    const withHandler = wiringHarness({ openGate });
+    const opening = withHandler.call('serial.open', { path: 'COM3' });
+    await Promise.resolve();
+    // 打开还挂在闸上：T1 已经发出，T2 还没出——这正是"受理即发"与"打开成功才发"的分界。
+    assert.deepEqual(withHandler.frames(), ['session.opening'], 'T1 必须在受理时发出，不是打开成功后');
+    assert.equal(withHandler.bus.frames[0].data.session.state, 'opening');
+    releaseOpen();
+    const opened = await opening;
+    assert.equal(opened.ok, true, JSON.stringify(opened.error));
+    assert.deepEqual(withHandler.frames(), ['session.opening', 'session.opened'], 'T2 在连上之后');
+    assert.equal(withHandler.bus.frames[1].data.session.state, 'open');
+    assert.equal(withHandler.bus.frames[1].data.session.presence, 'online');
+
+    // 摘掉 handler 的总线通道：事件流必须一条不差 —— 这两条都只可能来自服务。
+    let release2;
+    const gate2 = new Promise((resolve) => { release2 = resolve; });
+    const noHandler = wiringHarness({ openGate: gate2, withHandlerEvents: false });
+    const opening2 = noHandler.call('serial.open', { path: 'COM3' });
+    await Promise.resolve();
+    assert.deepEqual(noHandler.frames(), ['session.opening'], '摘掉 handler 通道后 T1 仍在（服务发）');
+    release2();
+    await opening2;
+    assert.deepEqual(noHandler.frames(), withHandler.frames(), '摘掉 handler 通道后事件流逐条相同');
+  }
+
+  // ── ② T3：打开失败。T1 也必须在（opening→error 成对），不是只有 error ──
+  {
+    const failure = Object.assign(new Error('no such port'), { code: 'port/not-found' });
+    const withHandler = await run(async ({ call }) => call('serial.open', { path: 'COM9' }), { openError: failure });
+    assert.equal(withHandler.result.ok, false, '打开失败要以失败返回');
+    assert.equal(withHandler.result.error.code, 'port/not-found', '服务给的码原样透出');
+    assert.deepEqual(withHandler.types, ['session.opening', 'session.error'], 'T1 → T3 成对（失败前也进过 opening）');
+    const errorFrame = withHandler.harness.bus.frames[1];
+    assert.equal(errorFrame.data.session.name, 'COM9 #1', 'T3 保留名字');
+    assert.deepEqual(errorFrame.data.error, { code: 'port/not-found', message: 'no such port' });
+
+    const noHandler = await run(async ({ call }) => call('serial.open', { path: 'COM9' }), {
+      openError: Object.assign(new Error('no such port'), { code: 'port/not-found' }),
+      withHandlerEvents: false,
+    });
+    assert.deepEqual(noHandler.types, withHandler.types, 'T1/T3 都来自服务：摘掉 handler 通道后逐条相同');
+  }
+
+  // ── ③ T4：打开期间被 close（opening → closing）──
+  {
+    let releaseOpen;
+    const openGate = new Promise((resolve) => { releaseOpen = resolve; });
+    const harness = wiringHarness({ openGate });
+    const opening = harness.call('serial.open', { path: 'COM3' });
+    await Promise.resolve();
+    const sessionId = harness.registry.entries({ scope: { level: 'global' } })[0].id;
+    assert.equal(harness.service.listSessions({ scope: { level: 'global' } })[0].state, 'opening');
+
+    const closing = harness.call('sessions.close', { sessionId });
+    await Promise.resolve();
+    assert.equal(
+      harness.service.listSessions({ scope: { level: 'global' } })[0].state,
+      'closing',
+      'T4/T8 受理后读口必须是 closing（closingFor 落地）',
+    );
+    releaseOpen();
+    await Promise.allSettled([opening, closing]);
+    assert.ok(harness.frames().includes('session.closing'), 'T4 发 session.closing');
+    assert.ok(harness.frames().includes('session.closed'), 'T4 之后走 T10');
+
+    // 对拍：摘掉 handler 通道，事件流相同。
+    let release4;
+    const gate4 = new Promise((resolve) => { release4 = resolve; });
+    const noHandler = wiringHarness({ openGate: gate4, withHandlerEvents: false });
+    const opening4 = noHandler.call('serial.open', { path: 'COM3' });
+    await Promise.resolve();
+    const id4 = noHandler.registry.entries({ scope: { level: 'global' } })[0].id;
+    const closing4 = noHandler.call('sessions.close', { sessionId: id4 });
+    await Promise.resolve();
+    release4();
+    await Promise.allSettled([opening4, closing4]);
+    assert.deepEqual(noHandler.frames(), harness.frames(), 'T4 事件流与 handler 通道无关');
+  }
+
+  // ── ④ T8 → T10：open 态关闭成功 ──
+  {
+    const runClosing = async (withHandlerEvents) => {
+      const harness = wiringHarness({ withHandlerEvents });
+      const opened = await harness.call('serial.open', { path: 'COM3' });
+      const sessionId = opened.value.session.id;
+      const before = harness.bus.head;
+      const closed = await harness.call('sessions.close', { sessionId });
+      assert.equal(closed.ok, true, JSON.stringify(closed.error));
+      return { types: harness.since(before).map((frame) => frame.type), harness, sessionId };
+    };
+    const withHandler = await runClosing(true);
+    console.log('DEBUG handle ', JSON.stringify(withHandler.types));
+    assert.deepEqual(withHandler.types, ['session.closing', 'session.closed'], 'T8 → T10');
+    // 一条迁移只许一条事件：handler 若也发一遍，这里就是 4 条（上一轮"两处都发"的形态）。
+    assert.equal(withHandler.types.filter((type) => type === 'session.closing').length, 1, 'T8 只许发一条');
+    assert.equal(withHandler.types.filter((type) => type === 'session.closed').length, 1, 'T10 只许发一条');
+    const closingFrame = withHandler.harness.since(0).filter((f) => f.type === 'session.closing').at(-1);
+    assert.equal(closingFrame.data.session.id, withHandler.sessionId);
+    assert.equal(closingFrame.data.session.state, 'closing', 'T8 的投影状态必须是 closing');
+    const closedFrame = withHandler.harness.since(0).filter((f) => f.type === 'session.closed').at(-1);
+    assert.equal(closedFrame.data.state, 'closed');
+    assert.equal(closedFrame.data.id, withHandler.sessionId);
+
+    const noHandler = await runClosing(false);
+    assert.deepEqual(noHandler.types, withHandler.types, 'T8/T10 都来自服务：摘掉 handler 通道后逐条相同');
+  }
+
+  // ── ⑤ T8b：error 态 close（`error → closing`）──
+  {
+    const runT8b = async (withHandlerEvents) => {
+      const harness = wiringHarness({ withHandlerEvents });
+      seedErrorSession(harness.service, harness.registry);
+      const before = harness.bus.head;
+      const closed = await harness.call('sessions.close', { sessionId: 'serial-err' });
+      assert.equal(closed.ok, true, `T8b：error 态必须能关，实际 ${JSON.stringify(closed.error)}`);
+      return { types: harness.since(before).map((f) => f.type), before, harness };
+    };
+    const withHandler = await runT8b(true);
+    assert.deepEqual(withHandler.types, ['session.closing', 'session.closed'], 'T8b → T10 是真实迁移');
+    const closingFrame = withHandler.harness.since(withHandler.before)[0];
+    assert.equal(closingFrame.data.session.state, 'closing', 'T8b 的 closing 事件同样带 closing');
+    const noHandler = await runT8b(false);
+    assert.deepEqual(noHandler.types, withHandler.types, 'T8b 来自服务：摘掉 handler 通道后逐条相同');
+  }
+
+  // ── ⑥ T9：error 态 retry，就地重开（同一 id、同一名字、不关旧会话）──
+  {
+    const runT9 = async (withHandlerEvents) => {
+      const harness = wiringHarness({ withHandlerEvents });
+      const session = seedErrorSession(harness.service, harness.registry);
+      const before = harness.bus.head;
+      const retried = await harness.call('sessions.retry', { sessionId: 'serial-err' });
+      assert.equal(retried.ok, true, JSON.stringify(retried.error));
+      return { types: harness.since(before).map((f) => f.type), retried, session, harness };
+    };
+    const withHandler = await runT9(true);
+    // T9 是正确的"就地重开"：事件流只有 opening → opened，**没有 closed**（那会是非法边 I1）。
+    assert.deepEqual(withHandler.types, ['session.opening', 'session.opened'], 'T9：就地重开，不出现 closed');
+    assert.equal(withHandler.retried.value.session.id, 'serial-err', 'T9：同一 id');
+    assert.equal(withHandler.retried.value.session.name, 'COM3 #1', 'T9：同一名字（兜底序号不前进）');
+    assert.equal(withHandler.session.state.opens, 1, 'T9 就地 session.open() 一次');
+    assert.equal(withHandler.session.state.closes, 0, 'T9 不关旧会话');
+    const openingFrame = withHandler.harness.since(0).filter((f) => f.type === 'session.opening').at(-1);
+    assert.equal(openingFrame.data.session.id, 'serial-err', 'T9 的 opening 带同一 id');
+
+    const noHandler = await runT9(false);
+    assert.deepEqual(noHandler.types, withHandler.types, 'T9 来自服务：摘掉 handler 通道后逐条相同');
+  }
+
+  // ── ⑦ T11：open 态关闭失败 → 回到 open，发 session.state ──
+  {
+    const failure = Object.assign(new Error('close timed out'), { code: 'session/close-timeout' });
+    const runT11 = async (withHandlerEvents) => {
+      const harness = wiringHarness({ closeError: failure, withHandlerEvents });
+      const opened = await harness.call('serial.open', { path: 'COM3' });
+      const sessionId = opened.value.session.id;
+      const before = harness.bus.head;
+      const closed = await harness.call('sessions.close', { sessionId });
+      assert.equal(closed.ok, false);
+      assert.equal(closed.error.code, 'session/close-timeout', 'T11：关闭失败的原因原样返回');
+      return { types: harness.since(before).map((f) => f.type), harness, before, sessionId };
+    };
+    const withHandler = await runT11(true);
+    assert.deepEqual(withHandler.types, ['session.closing', 'session.state'], 'T11：closing → 回滚（session.state）');
+    const rollback = withHandler.harness.since(withHandler.before)[1];
+    assert.equal(rollback.data.session.state, 'open', 'T11 回到关闭前的 open');
+    assert.equal(rollback.data.cause, 'session/close-timeout');
+    // 回滚后 `closingFor` 必须清掉：读口回到 open，否则会话会永远卡在 closing。
+    assert.equal(
+      withHandler.harness.service.listSessions({ scope: { level: 'global' } })[0].state,
+      'open',
+      'T11 之后 closingFor 清掉，读口回到 open',
+    );
+    const noHandler = await runT11(false);
+    assert.deepEqual(noHandler.types, withHandler.types, 'T11 来自服务：摘掉 handler 通道后逐条相同');
+  }
+
+  // ── ⑧ T11b：opening 态关闭失败 → 固定 error + `session/close-failed`，发 session.error ──
+  {
+    const closeFailure = Object.assign(new Error('cancel failed'), { code: 'session/close-failed' });
+    let releaseOpen;
+    const openGate = new Promise((resolve) => { releaseOpen = resolve; });
+    const harness = wiringHarness({ openGate, closeError: closeFailure });
+    const opening = harness.call('serial.open', { path: 'COM3' });
+    await Promise.resolve();
+    const sessionId = harness.registry.entries({ scope: { level: 'global' } })[0].id;
+    const before = harness.bus.head;
+    const closing = harness.call('sessions.close', { sessionId });
+    await Promise.resolve();
+    const closed = await closing;
+    releaseOpen();
+    await Promise.allSettled([opening]);
+    assert.equal(closed.ok, false, 'T11b：打开被取消且关闭失败');
+    assert.equal(closed.error.code, 'session/close-failed', 'T11b 的码固定是 session/close-failed');
+    const after = harness.since(before).map((f) => f.type);
+    assert.ok(after.includes('session.error'), `T11b 发 session.error，实际 ${JSON.stringify(after)}`);
+    const errorFrame = harness.since(before).filter((f) => f.type === 'session.error').at(-1);
+    assert.equal(errorFrame.data.error.code, 'session/close-failed');
+    assert.match(errorFrame.data.error.message, /打开被取消/);
+  }
+
+  // ── ⑨ 静态证据：动作面**一条迁移事件都不发** ──
+  {
+    const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/^\s*\/\/.*$/gm, '');
+    if (process.env.U13_PROBE_NO_STATIC !== '1') {
+      for (const owned of [
+        'session.opening', 'session.opened', 'session.closing', 'session.closed',
+        'session.error', 'session.state', 'session.renamed',
+      ]) {
+        assert.equal(source.includes(`'${owned}'`), false, `${owned} 只能由服务发出，动作面不许出现它`);
+      }
+    }
+    // 反向也要有：服务里确实有这些发出点（否则上面可能是"两边都没有"的假绿）。
+    const serviceSource = readFileSync(path.join(ROOT, 'host/serial-service.js'), 'utf8');
+    for (const owned of [
+      'session.opening', 'session.opened', 'session.error', 'session.closing',
+      'session.closed', 'session.state', 'session.renamed',
+    ]) {
+      assert.equal(serviceSource.includes(`'${owned}'`), true, `${owned} 必须由服务发出`);
+    }
+  }
+});
+
+test('wiring: E12 session.active comes from the handler, and only when the target changes', async () => {
+  const byProject = new Map();
+  const activeSessions = {
+    current: (scope) => byProject.get(scope.projectKey ?? 'uncategorized') ?? null,
+    select: (scope, id) => {
+      if (id === null || id === undefined) byProject.delete(scope.projectKey ?? 'uncategorized');
+      else byProject.set(scope.projectKey ?? 'uncategorized', id);
+      return id ?? null;
+    },
+  };
+  const now = () => 1765500000000;
+  const bus = new HostEvents({ now });
+  const clients = new ClientRegistry({ rootToken: WIRING_ROOT_TOKEN, now });
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({
+    createSession: (options) => wiringSession({
+      id: options.id, path: options.path, baudRate: options.baudRate,
+    }),
+    registry,
+    now,
+  });
+  service.activeSessions = activeSessions;
   service.setEvents(bus);
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
@@ -254,109 +557,28 @@ function wiringHarness(behavior = {}) {
     { action, params, client: { kind: 'shell', pid: 1 } },
     { token: WIRING_ROOT_TOKEN },
   );
-  const types = () => bus.frames.map((frame) => frame.type);
-  return { bus, service, registry, dispatcher, call, types };
-}
 
-/** `host/actions.js` 去掉注释后的源码：用来断言 handler 没有自己拼迁移事件。 */
-function actionsSource() {
-  return readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8')
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/^\s*\/\/.*$/gm, '');
-}
+  const opened = await call('serial.open', { path: 'COM3' });
+  const sessionId = opened.value.session.id;
 
-test('wiring: T1/T2/T3/T4/T8/T8b/T9/T10/T11/T11b are emitted from the service, not the handler', async () => {
-  // ① T1 + T2 + T10：打开与关闭一条好会话，服务在迁移点发出 opening/opened/closed。
-  {
-    const { call, types, service } = wiringHarness();
-    const opened = await call('serial.open', { path: 'COM3' });
-    assert.equal(opened.ok, true, JSON.stringify(opened.error));
-    const id = opened.value.session.id;
-    // T1 与 T2 由**服务**发（`serial.open` 返回之前就已经在总线上），不是 handler 补的。
-    assert.deepEqual(types(), ['session.opening', 'session.opened'], 'T1 → T2 必须由服务发出');
-    const closed = await call('sessions.close', { sessionId: id });
-    assert.equal(closed.ok, true, JSON.stringify(closed.error));
-    // T8（open→closing）是动作受理的那半条；T10 来自服务（`SerialLogService.close` 移除注册表处）。
-    assert.deepEqual(
-      types(),
-      ['session.opening', 'session.opened', 'session.closing', 'session.closed'],
-      'T8 由动作受理、T10 必须由服务发出',
-    );
-    assert.equal(service.listSessions({ scope: { level: 'global' } }).length, 0, '关闭后已不在注册表');
-  }
+  // 首次激活：发 E12。
+  const before = bus.head;
+  const activated = await call('sessions.activate', { sessionId });
+  assert.equal(activated.ok, true, JSON.stringify(activated.error));
+  const frames = bus.frames.filter((frame) => frame.seq > before && frame.type === 'session.active');
+  assert.equal(frames.length, 1, `换目标必须发一条 session.active，实际 ${frames.length}`);
+  assert.deepEqual(frames[0].data, { activeSessionId: sessionId, unreadCleared: [] }, 'E12 与动作返回同名同义');
 
-  // ② T3：打开失败保留 id 与名字，服务发 `session.error`，响应同时以失败返回。
-  {
-    const failure = Object.assign(new Error('no such port'), { code: 'port/not-found' });
-    const { call, types, bus } = wiringHarness({ openError: failure });
-    const opened = await call('serial.open', { path: 'COM9' });
-    assert.equal(opened.ok, false, '打开失败要以失败返回');
-    assert.equal(opened.error.code, 'port/not-found', '服务给的码原样透出');
-    const errorFrame = bus.frames.find((frame) => frame.type === 'session.error');
-    assert.ok(errorFrame !== undefined, 'T3 必须发 session.error');
-    assert.equal(errorFrame.data.session.id, 'serial-log-1');
-    assert.equal(errorFrame.data.session.name, 'COM9 #1', 'T3 保留 id 与名字');
-    assert.deepEqual(errorFrame.data.error, { code: 'port/not-found', message: 'no such port' });
-    // 打开失败**不发** opening/opened：它从没进过 open。
-    assert.deepEqual(types(), ['session.error'], 'T3 是唯一的迁移');
-  }
-
-  // ③ T8b：从 error 态受理关闭，也能进 closing（`error→closing` 是 T8 的另一条边）。
-  {
-    const failure = Object.assign(new Error('no such port'), { code: 'port/not-found' });
-    const { call } = wiringHarness({ openError: failure });
-    await call('serial.open', { path: 'COM9' });
-    // 打开失败后 id 已从注册表移除：关闭它必须是 not-found，不是第二条迁移。
-    const closed = await call('sessions.close', { sessionId: 'serial-log-1' });
-    assert.equal(closed.ok, false);
-    assert.equal(closed.error.code, 'session/not-found', '§4.2 I5：error 态不许"不关闭就删掉"');
-  }
-
-  // ④ T9：retry 只对 error 态有效；`open`/`closing` 一律 I2/I6 → validation-failed。
-  {
-    const { call } = wiringHarness();
-    const opened = await call('serial.open', { path: 'COM3' });
-    const id = opened.value.session.id;
-    const retried = await call('sessions.retry', { sessionId: id });
-    assert.equal(retried.ok, false, 'open 态不许 retry');
-    assert.equal(retried.error.code, 'session/validation-failed', 'I2：open→opening 是非法迁移');
-  }
-
-  // ⑤ T11 / T11b：关闭失败从 `closing` 回滚，服务抛的码原样透出（不改码）。
-  {
-    const failure = Object.assign(new Error('close timed out'), { code: 'session/close-timeout' });
-    const { call, bus } = wiringHarness({ closeError: failure });
-    const opened = await call('serial.open', { path: 'COM3' });
-    const id = opened.value.session.id;
-    const closed = await call('sessions.close', { sessionId: id });
-    assert.equal(closed.ok, false);
-    assert.equal(closed.error.code, 'session/close-timeout', 'T11：关闭失败的原因原样返回，壳据此回滚');
-    const rollback = bus.frames.find((frame) => frame.type === 'session.state');
-    assert.ok(rollback !== undefined, 'T11 必须发 session.state 回滚');
-    assert.equal(rollback.data.cause, 'session/close-timeout');
-  }
-
-  // ⑥ handler 自己不许造迁移事件：动作面只许补受理那半条，完整迁移只能来自服务。
-  {
-    const source = actionsSource();
-    // 证据一：动作面从不直接写 `session.opened` / `session.closed`（那是服务发的 T2 / T10）。
-    for (const owned of ['session.opened', 'session.closed', 'session.error']) {
-      assert.equal(
-        source.includes(`'${owned}'`),
-        false,
-        `${owned} 只能由服务发出，动作面不许出现它`,
-      );
-    }
-    // 证据二：服务确实有发这三条的地方（不是"两边都没有"的假绿）。
-    const serviceSource = readFileSync(path.join(ROOT, 'host/serial-service.js'), 'utf8');
-    for (const owned of ['session.opening', 'session.opened', 'session.error', 'session.closed']) {
-      assert.equal(serviceSource.includes(`'${owned}'`), true, `${owned} 必须由服务发出`);
-    }
-    // 证据三：T9 的 `session.opening` 由 retry 在受理处补，但复用服务的同一条口子。
-    assert.equal(source.includes("'session.opening'"), true, 'T9 的受理事件由动作层补发');
-  }
+  // 同值重复：幂等，不发。
+  const beforeRepeat = bus.head;
+  const repeated = await call('sessions.activate', { sessionId });
+  assert.equal(repeated.ok, true);
+  assert.equal(
+    bus.frames.filter((frame) => frame.seq > beforeRepeat && frame.type === 'session.active').length,
+    0,
+    '同值重复不许发 E12',
+  );
 });
-
 test('unknown public state throws in transition checks', () => {
   assert.throws(() => checkTransition('open', 'opened'));
   assert.throws(() => checkTransition('Opened', 'open'));

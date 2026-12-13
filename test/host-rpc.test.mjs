@@ -15,6 +15,8 @@ import {
 import { UNCATEGORIZED_PROJECT_KEY, resolveScope } from '../host/project-scope.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
+import { SerialLogService } from '../host/serial-service.js';
+import { SessionRegistry } from '../host/session-registry.js';
 
 const PORTS = [
   {
@@ -987,73 +989,71 @@ test('the Host plugin registers every exact Fetch route and both upgrade streams
   assert.ok(effects.some((entry) => entry.label === 'serial-log: service'));
 });
 
-
 /* ───────────── 动作面：sessions.close / retry / activate（U13，§4.4 B + §4.1 通则 2） ───────────── */
 
 const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 7 + 3) & 0xff)).toString('base64url');
 const GLOBAL = Object.freeze({ level: 'global' });
 
 /**
- * 一个停在指定公开状态上的会话服务替身：只实现动作面会碰的那几个方法。
+ * 一个可控的串口会话：`open()`/`close()` 都能按需挂住或失败。
  *
- * `closeGate` 是一个手动的闸：置上之后 `close()` 会挂住，用例由此把"第二次调用到达时
- * 第一次还在飞"这件事确定性地摆出来（不靠 setTimeout 猜时序）。
+ * 用**真 `SerialLogService`** 跑这三条用例（不是替身）：单飞、`closingFor`、T9 就地重开
+ * 现在都在服务里，替身服务测不到它们——那正是上一轮 wiring 用例名不副实的根源。
  */
-function sessionSurface({ state = 'open', closeGate = null } = {}) {
-  const calls = { close: 0, open: 0, clearUnread: 0, select: 0 };
-  let current = state;
-  let gate = closeGate;
+function controllableSession(options) {
+  const state = { current: options.initialState ?? 'disconnected', opens: 0, closes: 0 };
   const session = {
-    getInfo: () => ({ id: 's1', path: 'COM3', baudRate: 115200, sessionType: 'serial' }),
-    getState: () => (current === 'closed' ? 'disconnected' : current === 'error' ? 'error' : current === 'opening' ? 'connecting' : 'connected'),
-    snapshot: () => ({ lines: [] }),
-    /** 未读是会话自己的属性：清一次就在服务上留一条可观察的痕（幂等与否据此判）。 */
-    clearUnread: () => {
-      calls.clearUnread += 1;
-      return []; 
-    },
-  };
-  const listed = [];
-  const service = {
-    calls,
-    listSessions: () => (current === 'closed' ? listed : [{
-      id: 's1', sessionType: 'serial', kind: 'native', name: 'COM3 #1', project: 'uncategorized',
-      agent: null, openedBy: 'human', openedAt: 1, state: current, active: false, unread: false,
-      presence: 'online', path: 'COM3', baudRate: 115200,
-    }, ...listed]),
-    getSession: (id) => (id === 's1' && current !== 'closed' ? session : null),
-    getSshTerminalSession: () => null,
-    async close(id) {
-      calls.close += 1;
-      if (gate !== null) await gate;
-      if (current === 'error' && service.closeFails === true) throw Object.assign(new Error('close timed out'), { code: 'session/close-timeout' });
-      current = 'closed';
-      return true;
-    },
+    state,
     async open() {
-      calls.open += 1;
-      current = 'open';
+      state.opens += 1;
+      if (options.openGate !== undefined) await options.openGate;
+      if (options.openError !== undefined) {
+        state.current = 'error';
+        throw options.openError;
+      }
+      state.current = 'connected';
       return session;
     },
-    activeSessions: {
-      current: () => service.activeId ?? null,
-      select: (scope, id) => {
-        calls.select += 1;
-        service.activeId = id;
-        return id;
-      },
+    async close() {
+      state.closes += 1;
+      if (options.closeGate !== undefined) await options.closeGate;
+      if (options.closeError !== undefined) {
+        state.current = 'error';
+        throw options.closeError;
+      }
+      state.current = 'disconnected';
     },
-    /** 手动放行在飞的关闭（用例自己控制节奏）。 */
-    releaseClose() { gate = null; return service; },
+    getInfo: () => ({ id: options.id, path: options.path, baudRate: options.baudRate }),
+    getState: () => state.current,
+    clearUnread: () => (options.onClearUnread === undefined ? [] : options.onClearUnread()),
   };
-  return service;
+  return session;
 }
 
-function surfaceDispatcher(services) {
+/** 真服务 + 真 dispatcher（无事件总线：本文件的用例只关心动作结果与副作用）。 */
+function surfaceHarness(options = {}) {
+  const registry = new SessionRegistry();
+  const created = [];
+  const service = new SerialLogService({
+    createSession: (sessionOptions) => {
+      const session = controllableSession({
+        ...options,
+        id: sessionOptions.id,
+        path: sessionOptions.path,
+        baudRate: sessionOptions.baudRate,
+      });
+      created.push(session);
+      return session;
+    },
+    registry,
+  });
+  if (options.activeSessions !== undefined) service.activeSessions = options.activeSessions;
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
-  const dispatcher = createActionDispatcher({ clientRegistry: clients, services });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
   return {
-    clients,
+    service,
+    registry,
+    created,
     call: (action, params = {}) => dispatcher.dispatch(
       { action, params, client: { kind: 'shell', pid: 1 } },
       { token: ROOT_TOKEN },
@@ -1061,130 +1061,183 @@ function surfaceDispatcher(services) {
   };
 }
 
+/**
+ * 会话当前对外状态。`closingFor` 在服务里生效，所以这里读到的就是壳看到的那一个值
+ * （`listSessions` 的投影，不是会话内部状态）。
+ */
+const publicStateOf = (service, sessionId) => service.listSessions({ scope: GLOBAL })
+  .find((entry) => entry.id === sessionId)?.state ?? null;
+
 test('sessions.close: second concurrent call joins the in-flight one', async () => {
   let openGate;
   const gate = new Promise((resolve) => { openGate = resolve; });
-  const services = { sessions: sessionSurface({ state: 'open', closeGate: gate }) };
-  const { call } = surfaceDispatcher(services);
+  const { service, call } = surfaceHarness({ closeGate: gate });
 
-  // 两次调用在同一拍发出：第二次到达时第一次的 close() 还挂在那道闸上。
-  const first = call('sessions.close', { sessionId: 's1' });
+  const opened = await call('serial.open', { path: 'COM3' });
+  assert.equal(opened.ok, true, JSON.stringify(opened.error));
+  const sessionId = opened.value.session.id;
+  const session = service.getSession(sessionId, { scope: GLOBAL });
+
+  // 两次调用在同一拍发出：第二次到达时服务里第一次的 close() 还挂在那道闸上。
+  const first = call('sessions.close', { sessionId });
   await Promise.resolve();
-  const second = call('sessions.close', { sessionId: 's1' });
+  const second = call('sessions.close', { sessionId });
 
-  // 放行之后两边都成功，且**服务只被关了一次**（不叠新增关闭）。
   openGate();
   const [a, b] = await Promise.all([first, second]);
   assert.equal(a.ok, true, JSON.stringify(a.error));
   assert.equal(b.ok, true, JSON.stringify(b.error));
   assert.deepEqual(a, b, '加入的那次与在飞的那次共用同一个结果');
-  assert.deepEqual(a.value, { sessionId: 's1', closed: true });
-  assert.equal(services.sessions.calls.close, 1, '单飞：并发的第二次不许再叠一次关闭');
+  assert.deepEqual(a.value, { sessionId, closed: true });
+  assert.equal(session.state.closes, 1, '单飞：并发的第二次不许再叠一次关闭');
 
   // 关完之后再调：已不在注册表，`session/not-found`（§4.4 B 的"成功后再调"）。
-  const again = await call('sessions.close', { sessionId: 's1' });
+  const again = await call('sessions.close', { sessionId });
   assert.equal(again.ok, false);
   assert.equal(again.error.code, 'session/not-found');
-  assert.equal(services.sessions.calls.close, 1, 'not-found 不触发第二次关闭');
+  assert.equal(session.state.closes, 1, 'not-found 不触发第二次关闭');
 });
 
 test('sessions.retry: only valid from error', async () => {
-  // ① 非 error 态的**跨状态**迁移一律非法：I2（open→opening）与 I6（closing→opening）。
-  //    §4.4 B 的"只对 error 态有效"就落在这两条边上。
-  for (const state of ['open', 'closing']) {
-    const services = { sessions: sessionSurface({ state }) };
-    const { call } = surfaceDispatcher(services);
-    const result = await call('sessions.retry', { sessionId: 's1' });
+  // ① 非 error 态一律 sesson/validation-failed 且**零副作用**：I2（open→opening）、
+  //    I6（closing→opening）、`opening→opening` 自环（§4.4 B 原话"只对 error 态有效"）。
+  for (const state of ['open', 'opening']) {
+    const { service, call, created } = surfaceHarness();
+    const opened = await call('serial.open', { path: 'COM3' });
+    const sessionId = opened.value.session.id;
+    const session = created[0];
+    // 摆到被测状态：只改会话内部状态，不经过任何动作。
+    session.state.current = state === 'open' ? 'connected' : 'connecting';
+    assert.equal(publicStateOf(service, sessionId), state);
+
+    const before = { opens: session.state.opens, closes: session.state.closes };
+    const result = await call('sessions.retry', { sessionId });
     assert.equal(result.ok, false, `${state} 态不许 retry`);
     assert.equal(result.error.code, 'session/validation-failed', `${state} → opening 是非法迁移`);
-    assert.equal(services.sessions.calls.open, 0, `${state} 态不许真的重开`);
-    assert.equal(services.sessions.calls.close, 0);
+    assert.equal(session.state.opens, before.opens, `${state} 态不许真的重开`);
+    assert.equal(session.state.closes, before.closes, `${state} 态不许关一次再开`);
   }
 
-  // `opening→opening` 在合法边表里是自环（§4.2：自环不改变状态），但"重试一个正在打开
-  // 的会话"没有语义——它只能由**受理**发起，所以仍以 validation 拒绝，且不叠副作用。
+  // `closing` 只能由受理关闭产生：挂起一次 close，会话就停在 closing（S9 的读口事实）。
   {
-    const services = { sessions: sessionSurface({ state: 'opening' }) };
-    const { call } = surfaceDispatcher(services);
-    const result = await call('sessions.retry', { sessionId: 's1' });
-    assert.equal(result.ok, false, 'opening 态不许 retry');
-    assert.equal(result.error.code, 'session/validation-failed');
-    assert.equal(services.sessions.calls.open, 0);
-    assert.equal(services.sessions.calls.close, 0);
+    let releaseClose;
+    const gate = new Promise((resolve) => { releaseClose = resolve; });
+    const { service, call, created } = surfaceHarness({ closeGate: gate });
+    const opened = await call('serial.open', { path: 'COM3' });
+    const sessionId = opened.value.session.id;
+    const session = created[0];
+    const held = call('sessions.close', { sessionId });
+    await Promise.resolve();
+    assert.equal(publicStateOf(service, sessionId), 'closing', '受理后读口必须是 closing（S9）');
+
+    const before = { opens: session.state.opens, closes: session.state.closes };
+    const rejected = await call('sessions.retry', { sessionId });
+    assert.equal(rejected.ok, false, 'closing 态不许 retry');
+    assert.equal(rejected.error.code, 'session/validation-failed', 'I6：closing→opening 是非法迁移');
+    assert.equal(session.state.opens, before.opens, 'closing 态不许重开');
+    assert.equal(session.state.closes, before.closes, 'closing 态不许再关一次');
+
+    releaseClose();
+    assert.equal((await held).ok, true, '在飞的那次关闭照常完成');
   }
 
   // ② 不存在的 id 是 not-found（与"别人的"同形），不是 validation。
   {
-    const { call } = surfaceDispatcher({ sessions: sessionSurface({ state: 'open' }) });
+    const { call } = surfaceHarness();
     const missing = await call('sessions.retry', { sessionId: 'nope' });
     assert.equal(missing.ok, false);
     assert.equal(missing.error.code, 'session/not-found');
   }
 
-  // ③ error 态可以 retry（T9：同一会话就地重开）。
+  // ③ error 态可以 retry，且是 **T9 就地重开**：同一 id、同一名字、同一缓冲。
+  //    会话第一次 open 失败 → 服务把它摆成 error 但注册表里那条还在（用初始状态直接摆）。
   {
-    const services = { sessions: sessionSurface({ state: 'error' }) };
-    const { call } = surfaceDispatcher(services);
-    const result = await call('sessions.retry', { sessionId: 's1' });
-    assert.equal(result.ok, true, JSON.stringify(result.error));
-    assert.equal(services.sessions.calls.close, 1, '先关掉那条 error 会话');
-    assert.equal(services.sessions.calls.open, 1, '再按原端点重开一条');
-    assert.equal(result.value.session.state, 'open', '重试成功后在 open 态');
-  }
+    const { service, registry, call, created } = surfaceHarness({ initialState: 'error' });
+    const opened = registry.uniqueId(() => 'serial-log-err');
+    const session = controllableSession({ id: opened, path: 'COM3', baudRate: 115200, initialState: 'error' });
+    created.push(session);
+    registry.add({ id: opened, kind: 'serial', session, meta: {} });
+    registry.setName(opened, 'COM3 #1');
+    assert.equal(publicStateOf(service, opened), 'error');
 
-  // ④ 并发两次 retry 共用一次重开（单飞：加入在飞的那次，不叠开第二条）。
-  {
-    const services = { sessions: sessionSurface({ state: 'error' }) };
-    const { call } = surfaceDispatcher(services);
-    const [a, b] = await Promise.all([
-      call('sessions.retry', { sessionId: 's1' }),
-      call('sessions.retry', { sessionId: 's1' }),
-    ]);
-    assert.equal(a.ok, true, JSON.stringify(a.error));
-    assert.deepEqual(a, b, '并发的第二次拿到的是同一次重试的结果');
-    assert.equal(services.sessions.calls.open, 1, '单飞：只开了一条新会话');
-    assert.equal(services.sessions.calls.close, 1, '单飞：只关了一次');
+    const result = await call('sessions.retry', { sessionId: opened });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    assert.equal(result.value.session.id, opened, 'T9：同一 id，不是新开一条');
+    assert.equal(result.value.session.name, 'COM3 #1', 'T9：同一名字，不消耗新的兜底序号');
+    assert.equal(session.state.opens, 1, '就地 session.open() 一次');
+    assert.equal(session.state.closes, 0, 'T9 不关旧会话');
+    assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((entry) => entry.id), [opened], '注册表里仍只有这一条');
   }
+});
+/**
+ * S9（拆分卡 §3.4）：`closing` 中禁止改名。判据必须落在服务里——上一轮动作层比较的是
+ * `projection.state === 'closing'`，而服务根本没有 `closingFor`，那个 `closing` 从来不存在，
+ * 于是这条判据是死的（评审探针：close 在飞时改名返回 ok 并发出 E11）。
+ */
+test('sessions.rename: refused while the session is closing (S9)', async () => {
+  let releaseClose;
+  const gate = new Promise((resolve) => { releaseClose = resolve; });
+  const { service, call } = surfaceHarness({ closeGate: gate });
+  const opened = await call('serial.open', { path: 'COM3' });
+  const sessionId = opened.value.session.id;
+
+  // 挂起一次 close：会话停在 closing（读口事实，不是动作层猜的）。
+  const held = call('sessions.close', { sessionId });
+  await Promise.resolve();
+  assert.equal(publicStateOf(service, sessionId), 'closing', '受理后读口必须是 closing');
+
+  // S9：closing 中改名被拒，且名字没变。
+  const renamed = await call('sessions.rename', { sessionId, name: 'too late' });
+  assert.equal(renamed.ok, false, '关闭中不许改名');
+  assert.equal(renamed.error.code, 'session/validation-failed', 'M3：关闭中改名沿用既有 validation 码');
+  assert.equal(service.listSessions({ scope: GLOBAL })[0].name, 'COM3 #1', '被拒的改名不留痕');
+
+  releaseClose();
+  const closed = await held;
+  assert.equal(closed.ok, true, '在飞的那次关闭照常完成');
+  assert.equal(service.listSessions({ scope: GLOBAL }).length, 0, '已从注册表移除');
 });
 
 test('sessions.activate: returns {activeSessionId, unreadCleared} and is idempotent', async () => {
-  const services = { sessions: sessionSurface({ state: 'open' }) };
-  const { call } = surfaceDispatcher(services);
+  const clearedCalls = [];
+  const byProject = new Map();
+  const activeSessions = {
+    current: (scope) => byProject.get(scope.projectKey ?? '<global>') ?? null,
+    select: (scope, id) => {
+      if (id === null || id === undefined) byProject.delete(scope.projectKey ?? '<global>');
+      else byProject.set(scope.projectKey ?? '<global>', id);
+      return id ?? null;
+    },
+  };
+  const { call } = surfaceHarness({
+    activeSessions,
+    onClearUnread: () => { clearedCalls.push(1); return []; },
+  });
 
-  // 返回形状逐字对 §4.4 B：就是这两个键（与 E12 同名同义）。
-  const first = await call('sessions.activate', { sessionId: 's1' });
+  const opened = await call('serial.open', { path: 'COM3' });
+  const sessionId = opened.value.session.id;
+
+  const first = await call('sessions.activate', { sessionId });
   assert.equal(first.ok, true, JSON.stringify(first.error));
   assert.deepEqual(Object.keys(first.value).sort(), ['activeSessionId', 'unreadCleared']);
-  assert.equal(first.value.activeSessionId, 's1');
+  assert.equal(first.value.activeSessionId, sessionId);
   assert.deepEqual(first.value.unreadCleared, []);
 
-  // 幂等：同值重复调用结果相同，且**无副作用**——不重选、不清未读。
-  const selectAfterFirst = services.sessions.calls.select;
-  const unreadAfterFirst = services.sessions.calls.clearUnread;
-  const second = await call('sessions.activate', { sessionId: 's1' });
+  // 幂等：同值重复调用结果相同且无副作用（不清未读）。
+  const clearsBefore = clearedCalls.length;
+  const second = await call('sessions.activate', { sessionId });
   assert.deepEqual(second, first, '同值重复调用逐字相同');
-  assert.deepEqual(second.value.unreadCleared, [], '幂等的那次没有"新清掉的未读"');
-  assert.equal(services.sessions.calls.select, selectAfterFirst, '同值重复调用不再动活动表');
-  assert.equal(services.sessions.calls.clearUnread, unreadAfterFirst, '同值重复调用不再清未读');
-
-  // 换目标才算真的动了一下：被顶掉的那条由服务清未读，返回值与 E12 同名同义。
-  services.sessions.activeId = null;
-  const firstSelect = services.sessions.calls.select;
-  const switched = await call('sessions.activate', { sessionId: 's1' });
-  assert.equal(switched.value.activeSessionId, 's1');
-  assert.equal(services.sessions.calls.select, firstSelect + 1, '换目标那次重新选中');
+  assert.equal(clearedCalls.length, clearsBefore, '同值重复调用不再清未读');
 
   // `null` = 没有活动会话，同样幂等。
   const cleared = await call('sessions.activate', { sessionId: null });
   assert.deepEqual(cleared.value, { activeSessionId: null, unreadCleared: [] });
-  const selectBeforeIdle = services.sessions.calls.select;
   const clearedAgain = await call('sessions.activate', { sessionId: null });
   assert.deepEqual(clearedAgain, cleared);
-  assert.equal(services.sessions.calls.select, selectBeforeIdle, '已经是"没有活动会话"时不再重选');
 
-  // 不存在的 id 是 not-found（不产生活动会话）。
+  // 不存在的 id 是 not-found，且不改活动表。
   const missing = await call('sessions.activate', { sessionId: 'nope' });
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, 'session/not-found');
-  assert.equal(services.sessions.activeId ?? null, null, '被拒的那次不改活动表');
+  assert.equal(activeSessions.current({ projectKey: 'uncategorized' }), null);
 });

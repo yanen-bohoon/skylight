@@ -717,10 +717,12 @@ function runSessionsActivate(ctx) {
 /**
  * 发一条事件：`bindings.events` 是组合根注入的 `HostEvents`（`app/main.mjs` 已 new 好）。
  *
- * 分工是硬要求（§4.5「事件与动作同源」）：**完整的状态迁移由服务发**——T1/T2/T3 在
- * `SerialLogService.open` 的真实迁移点，T10 在 `close` 移除注册表处。动作层只补它自己
- * 受理的那半条：T8/T8b 的 `session.closing`、T9 的 `session.opening`、T11 的回滚，
- * 以及 E12 `session.active`（活动会话是动作的选择，服务上根本没有这个概念）。
+ * 分工是硬要求（§4.5「事件与动作同源」）：**状态迁移全部由服务发**——T1/T2/T3/T9 在
+ * `SerialLogService.open`/`retry` 的迁移点，T4/T8/T8b 在 `#beginClosing`，T10 在移除注册表处，
+ * T11/T11b 在关闭失败分支，E11 在 `renameSession` 的 `registry.setName`。**动作层一条迁移都不发。**
+ *
+ * 这里只剩 E12 `session.active`：活动会话是**主机的选择**（组合根装配的 `activeSessions` 表），
+ * 服务上根本没有这个概念，也没有对应的"迁移"可言，所以它归动作层。
  *
  * 事件是"通知"，不是结果：总线缺席或不认这个帧就让动作照常返回——把一次成功的关闭
  * 变成 500，比漏一条事件更糟。
@@ -746,11 +748,13 @@ function clearUnreadOf(session) {
 
 /**
  * `sessions.rename`（§4.4 B）：`trim` 后 1–40、去控制字符、允许重名、**空串/纯空白拒绝**
- * （与"打开时空串=缺省"不同）；只写 `name`——`agent`/`project` 不动（服务内部走 `registry.setName`）。
+ * （与"打开时空串=缺省"不同）；只写 `name`——`agent`/`project` 不动。
  *
- * 成功后发 E11 `session.renamed`（§4.5：`{id, name, session}`，壳据此去 pending 虚线并在
- * 其它窗口同步）。**同名重复不发**——`renameSession` 的返回值直接就是
- * `registry.setName` 的"名字是否真的变了"，幂等就判在这一点上（§4.4 B）。
+ * **E11 由服务发**（§4.5 同源）：真实迁移点是 `registry.setName`，服务在 `renameSession` 里
+ * 判"名字真的变了"并 publish。这里只把结论翻译成动作结果，**不造事件**。
+ *
+ * S9（`closing` 中禁止改名）同样判在服务里：读口与服务共用同一份 `closingFor`，
+ * 动作层之前比较投影状态的写法在服务没有 `closingFor` 时是死判据。
  */
 function runSessionsRename(ctx) {
   const { sessionId, name } = ctx.params;
@@ -760,26 +764,33 @@ function runSessionsRename(ctx) {
   }
   const cleaned = cleanName(name);
   if (cleaned === null) return validationFailure('name：改名后的名字必须是 1–40 个字符');
-  const sessionType = sessionTypeOf(ctx.services, sessionId, ctx.scope);
-  if (sessionType === null) return notFound(sessionId);
-  // 关闭中禁止改名（与 close 单飞）：`closingFor` 置位的会话拒掉。
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
-  if (projection?.state === 'closing') return validationFailure('name：会话正在关闭，不能改名');
+  if (projection === null) return notFound(sessionId);
   const changed = service.renameSession(sessionId, cleaned, { scope: ctx.scope });
-  if (changed === false && sessionProjection(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
   const session = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (session === null) return notFound(sessionId);
-  // 只有名字**真的变了**才发事件：同名重复是幂等成功（§4.4 B），不该让壳再同步一次。
-  if (changed === true) emitEvent(ctx, 'session.renamed', { id: sessionId, name: session.name, session });
+  // 服务拒绝的两条原因要分开报：关闭中是 S9（validation），同名重复是幂等成功。
+  if (changed === false && session.name !== cleaned) {
+    if (session.state === 'closing' || sessionStateOf(ctx.services, sessionId, ctx.scope) === 'closing') {
+      return validationFailure('name：会话正在关闭，不能改名');
+    }
+    return validationFailure('name：改名失败');
+  }
   return ok({ session });
 }
 
+/** 投影里的公开状态（`closing` 也在这条路上，读口与服务同一份事实）。 */
+function sessionStateOf(services, sessionId, scope) {
+  return sessionProjection(services, sessionId, scope)?.state ?? null;
+}
+
 /**
- * `sessions.close`（§4.4 B"单飞"）：同一会话同时只允许一个在飞的关闭，并发的第二次
- * **挂到在飞的那次上、共用其结果**——不叠新增关闭、也不叠加速度（§4.1 通则 2）。
+ * `sessions.close`（§4.4 B"单飞"）：状态迁移与单飞都在服务里（§4.1 通则 2）。
  *
- * 受理即置 `closingFor`（T8/T8b）：状态迁移用服务自己的那两张表算，动作层不认内部状态名。
- * 关闭成功（T10）、关闭失败回滚（T11）由服务在真实迁移点发，这里只在受理时发 `session.closing`。
+ * **动作层不发任何事件**（§4.5「事件与动作同源」）：T4/T8/T8b 的 `session.closing` 在
+ * `SerialLogService#beginClosing`（受理即置 `closingFor`）、T10 的 `session.closed` 在移除
+ * 注册表处、T11/T11b 在失败回滚分支——全都在服务自己的迁移点。
+ * 并发的第二次由服务的 `#once` 加入在飞那次，共用结果。
  */
 async function runSessionsClose(ctx) {
   const { sessionId } = ctx.params;
@@ -789,132 +800,53 @@ async function runSessionsClose(ctx) {
   }
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (projection === null) return notFound(sessionId);
-
-  // T8（open→closing）/ T8b（error→closing）：合法边表里没有这条边就是非法状态，如实拒掉。
-  // `closed` 不是边——它连表都进不来，上面已经回成 not-found。
+  // I10 / I1–I3：表里没有这条边就是非法状态，如实拒掉（`closing` 自环不算新迁移）。
   const verdict = checkTransition(projection.state, closingState(projection.state));
   if (verdict.ok === false) {
     return validationFailure(`sessions.close 不能从 ${projection.state} 状态受理`);
   }
-
-  const key = inflightKey(ctx.scope, sessionId);
-  const joined = CLOSE_INFLIGHT.get(key);
-  if (joined !== undefined) return joined;
-
-  // 受理即置 `closingFor`（§3.4）：投影在这一刻变为 `closing`，之后的读取方据此置灰。
-  emitEvent(ctx, 'session.closing', { session: { ...projection, state: 'closing' } });
-
-  const run = (async () => {
-    try {
-      const closed = await service.close(sessionId, { scope: ctx.scope });
-      if (closed === false) return notFound(sessionId);
-      return ok({ sessionId, closed: true });
-    } catch (error) {
-      // T11：关闭失败回到关闭前状态（open 或 error）。服务抛的码原样透出
-      // （`session/close-timeout` / `session/close-failed`），动作层不改码。
-      const code = serviceErrorCode(error, 'session/close-failed', ERROR_CODE_FAMILIES.session);
-      emitEvent(ctx, 'session.state', { session: sessionProjection(ctx.services, sessionId, ctx.scope) ?? null, cause: code });
-      return failure(code, errorMessage(error));
-    }
-  })();
-  CLOSE_INFLIGHT.set(key, run);
   try {
-    return await run;
-  } finally {
-    CLOSE_INFLIGHT.delete(key);
+    const closed = await service.close(sessionId, { scope: ctx.scope });
+    // 服务里的 `closingFor` 可能在排队期间被另一条写动作拿走了：那时它回 false。
+    if (closed === false) return notFound(sessionId);
+    return ok({ sessionId, closed: true });
+  } catch (error) {
+    // T11 / T11b 的事件已由服务发过；这里只把码原样交回（`session/close-timeout` 等不变）。
+    return failure(serviceErrorCode(error, 'session/close-failed', ERROR_CODE_FAMILIES.session), errorMessage(error));
   }
 }
 
-/** 在飞关闭的键：同一 (项目, 会话) 只跑一次；`global` 也有自己的那一格。 */
-const inflightKey = (scope, sessionId) => `${scope.level === 'project' ? scope.projectKey : '<global>'}\u0000${sessionId}`;
-
-/** 同一 (项目, 会话) 的在飞关闭：并发的第二次共用结果，不叠副作用（§4.1 通则 2）。 */
-const CLOSE_INFLIGHT = new Map();
-
 /**
- * `sessions.retry`（§4.4 B）：只对 `error` 态有效；单飞——同一会话同时只跑一次。
+ * `sessions.retry`（§4.4 B）：只对 `error` 态有效；T9 是**就地重开**（同一 id、同一缓冲、
+ * 同一名字），由服务的 `retry()` 在真实迁移点发 `session.opening` / `session.opened`。
  *
- * **依赖（评审与 U10 补查）**：两个会话对象都没有 `retry()`。重试 = "关掉这条 error 会话、
- * 按它自己的端点重开一条"，这就是会话对象已有的 `close()` + 服务已有的 `open()` /
- * `openSshTerminal()`，不需要在服务侧造新方法。重试只在这里组合一次：
- * 新会话用同一个作用域重新登记，旧 id 不保留（与"关闭后不在注册表"同一个语义）。
+ * 之前这里是"关掉旧会话 + 按端点新开一条"：换了 id、换了兜底名、缓冲清空，事件流里还会
+ * 出现 `opening→closed` 这条非法边（I1）。契约的 T9 不是这个意思，已改。
  */
 async function runSessionsRetry(ctx) {
   const { sessionId } = ctx.params;
-  const key = inflightKey(ctx.scope, sessionId);
-
-  // 单飞（§4.4 B / §4.1 通则 2）：并发的第二次**挂到在飞的那次上、共用其结果**。
-  // 先查在飞表再查状态——在飞的那次已经把旧会话拿掉了，此时再按 `error` 判会把
-  // "加入"误判成 `session/not-found`。加入方拿到的是同一次重试的结果，不是自己再开一条。
-  const joined = RETRY_INFLIGHT.get(key);
-  if (joined !== undefined) return joined;
-
+  const service = ctx.services.sessions;
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (projection === null) return notFound(sessionId);
-  const session = sessionOf(ctx.services, sessionId, ctx.scope, projection.sessionType);
-  if (session === null) return notFound(sessionId);
-  // I2/I4/I6（§4.2）：合法边表里 `error` 只能去 `closing`（T8b）与 `opening`（T9）。
-  //
-  // 但**边表不够**：`opening→opening` 是自环（表里合法），而"重试一条正在打开的会话"
-  // 没有语义——§4.4 B 的原话是"只对 `error` 态有效"，所以这里显式钉住起点是 `error`。
-  // 两条判据一起用：起点给语义，边表给"这条边真的存在"。
+  if (typeof service?.retry !== 'function') {
+    return failure('session/open-failed', '会话服务不可用');
+  }
+  // I4/I6：只接受 `error` 起点（边表里 `opening→opening` 是自环，单靠边表会放过）。
   const verdict = checkTransition(projection.state, 'opening');
   if (projection.state !== 'error' || verdict.ok === false) {
     return validationFailure(`sessions.retry 只对 error 态的会话有效（当前 ${projection.state}）`);
   }
-  const service = ctx.services.sessions;
-  const info = sessionInfo(session) ?? {};
-  const run = (async () => {
-    // T9 的受理：同一 id 重新进 `opening`（`session.opening` 由服务在重开时发出）。
-    emitEvent(ctx, 'session.opening', { session: { ...projection, state: 'opening' } });
-    await service.close(sessionId, { scope: ctx.scope });
-    if (projection.sessionType === 'ssh') {
-      const connect = ctx.services.ssh;
-      if (connect === null || typeof connect?.open !== 'function') {
-        return failure('ssh/terminal-open-failed', 'No SSH terminal service is available');
-      }
-      return ok({ session: openedSession(ctx, await connect.open({
-        host: info.host,
-        user: info.user,
-        port: info.port,
-        ...info.profileId === undefined ? {} : { profileId: info.profileId },
-        ...info.identityFile === undefined ? {} : { identityFile: info.identityFile },
-        ...info.cols === undefined ? {} : { cols: info.cols },
-        ...info.rows === undefined ? {} : { rows: info.rows },
-        channel: channelOf(ctx.client.kind),
-        scope: ctx.scope,
-      })) });
-    }
-    const reopened = await service.open({
-      path: info.path,
-      baudRate: info.baudRate,
-      dataBits: info.dataBits,
-      parity: info.parity,
-      stopBits: info.stopBits,
-      flow: info.flow,
-      rts: info.rts,
-      dtr: info.dtr,
-      ...info.stableId === undefined ? {} : { stableId: info.stableId },
-      ...info.presencePolicy === undefined ? {} : { presencePolicy: info.presencePolicy },
-      channel: channelOf(ctx.client.kind),
-      ...info.name === undefined ? {} : { name: info.name },
-      ...ctx.scope.level === 'project' ? { projectKey: ctx.scope.projectKey } : {},
-    });
-    return ok({ session: openedSession(ctx, reopened) });
-  })()
-    // 失败也要落成信封再进在飞表：加入方拿到的是同一个结果，不是又一次未处理的拒绝。
-    .catch((error) => serviceFailure(error, projection.sessionType === 'ssh' ? 'ssh/terminal-open-failed' : 'session/open-failed'));
-  RETRY_INFLIGHT.set(key, run);
   try {
-    return await run;
-  } finally {
-    RETRY_INFLIGHT.delete(key);
+    const reopened = await service.retry(sessionId, { scope: ctx.scope });
+    if (reopened === null) {
+      // 服务判定不可重试（并发中状态变了）：与边表同义的参数错。
+      return validationFailure('sessions.retry 只对 error 态的会话有效');
+    }
+    return ok({ session: openedSession(ctx, reopened) });
+  } catch (error) {
+    return serviceFailure(error, 'session/open-failed');
   }
 }
-
-/** 同一 (项目, 会话) 的在飞重试：并发的第二次共用结果，不叠副作用（§4.1 通则 2）。 */
-const RETRY_INFLIGHT = new Map();
-
 /**
  * `serial.open`（§4.4 C）：打开词汇表走 `parseSerialOpenOptions`，动作层只多可选 `name`。
  *
