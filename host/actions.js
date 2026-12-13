@@ -400,7 +400,9 @@ const P_SSH_OPEN = {
   password: (p) => optionalString(p?.password, 'password'),
   profileId: (p) => (p?.profileId === undefined ? null : profileIdProblem(p.profileId)),
   managedKey: (p) => optionalBoolean(p?.managedKey, 'managedKey'),
-  name: (p) => optionalString(p?.name, 'name'),
+  // §3.5：打开时的 `name` 与 `serial.open` 同一判据（openNameProblem）——trim 后 0–40、
+  // 去控制字符，空串/纯空白 = 缺省（服务侧落兜底名），不是只查"必须是字符串"。
+  name: (p) => openNameProblem(p?.name),
 };
 
 /**
@@ -991,14 +993,27 @@ async function runSerialFlash(ctx) {
   return ok(result);
 }
 
-/** `ssh.open`（§4.4 D）：档案 / 托管密钥 / 直连四种请求走 `sshConnect.open` 这一条装配入口。 */
+/**
+ * `ssh.open`（§4.4 D）：档案 / 托管密钥 / 直连四种请求走 `sshConnect.open` 这一条装配入口。
+ *
+ * K3：`project` / `agent` 不是参数——请求对象只从参数表认识的键里挑，`...ctx.params`
+ * 会把调用方伪造的 `agent`/`project` 一并带进装配层，这里不许整包透传。
+ */
 async function runSshOpen(ctx) {
   const connect = ctx.services.ssh;
   if (connect === null || typeof connect?.open !== 'function') {
     return failure('ssh/terminal-open-failed', 'No SSH terminal service is available');
   }
+  const { host, port, user, identityFile, password, profileId, managedKey, name } = ctx.params;
   const request = {
-    ...ctx.params,
+    ...host === undefined ? {} : { host },
+    ...port === undefined ? {} : { port },
+    ...user === undefined ? {} : { user },
+    ...identityFile === undefined ? {} : { identityFile },
+    ...password === undefined ? {} : { password },
+    ...profileId === undefined ? {} : { profileId },
+    ...managedKey === undefined ? {} : { managedKey },
+    ...name === undefined ? {} : { name },
     channel: channelOf(ctx.client.kind),
     scope: ctx.scope,
     ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
@@ -1011,20 +1026,42 @@ async function runSshOpen(ctx) {
   }
 }
 
-/** `ssh.write`（§4.4 D）：输入仲裁（`TerminalInputArbiter`）与命令守卫都在会话对象里，这里只转发。 */
+/**
+ * `ssh.write`（§4.4 D）：按调用方身份走两条路，输入仲裁（`TerminalInputArbiter`）与
+ * 命令守卫都在会话对象里（M12 无旁路——动作层不许自己判命令，也不许先写再提示）。
+ *
+ * - 壳（`client.kind === 'shell'`，人工面板）：走 `service.writeTerminalInput`——
+ *   服务里写死 `source/actor = human`，仲裁里人类字节恒赢。
+ * - 其余（mcp / cli，agent 侧）：直写 `session.write(..., {source:'agent'})`——
+ *   走仲裁租约 + 命令守卫；守卫命中即 `terminal/command-blocked`，一个字节都不进 PTY。
+ */
 async function runSshWrite(ctx) {
   const { sessionId } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.writeTerminalInput !== 'function') {
     return failure('ssh/terminal-write-failed', 'No SSH terminal service is available');
   }
-  if (resolveSshSession(ctx, sessionId) === null) return notFound(sessionId);
+  const session = resolveSshSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
+  const bytes = writeBytes(ctx.params);
   try {
-    const result = await service.writeTerminalInput(sessionId, writeBytes(ctx.params), { source: 'human' });
-    const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
+    let result;
+    if (ctx.client.kind === 'shell') {
+      result = await service.writeTerminalInput(sessionId, bytes);
+    } else {
+      result = await session.write(bytes, { source: 'agent', actor: 'agent', kind: 'input', operation: 'write' });
+    }
+    const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : bytes.length;
     return ok({ bytesWritten });
   } catch (error) {
-    return failure(sshCode(error, 'ssh/terminal-write-failed'), errorMessage(error));
+    // terminal/*（仲裁的 busy、守卫的 command-blocked）整族透传（§4.6 M2），
+    // ssh/session 两族本来就在默认前缀清单里；守卫的 details（规则、提示）原样带出，
+    // 与 `host/ssh-tool.js` 的 `operationFailure` 同一口径。
+    return failure(
+      serviceErrorCode(error, 'ssh/terminal-write-failed'),
+      operationErrorMessage(error),
+      error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
+    );
   }
 }
 
@@ -1127,16 +1164,31 @@ async function runSshWait(ctx) {
   }
 }
 
-/** `ssh.interrupt`（§4.4 D）：发一次 Ctrl+C 字节；不幂等。 */
+/**
+ * `ssh.interrupt`（§4.4 D）：发一次 0x03（Ctrl+C）字节；不幂等。
+ *
+ * 与 `ssh.write` 同一套身份路由：agent 侧带 `control:true`（可取消自己在飞的租约排队），
+ * 人工侧走 `writeHuman`（人类恒赢）。键名走 `terminal-keys` 的既有词汇，不另造。
+ */
 async function runSshInterrupt(ctx) {
   const { sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
+  const agentSide = ctx.client.kind !== 'shell';
   try {
-    await session.write(Buffer.from([0x03]), { source: 'human', kind: 'key', keys: ['Ctrl+C'], control: true });
+    await session.write(Buffer.from([0x03]), {
+      ...agentSide ? { source: 'agent', actor: 'agent', transcriptText: '[AI] keys Ctrl+C' } : { source: 'human' },
+      kind: 'key',
+      keys: ['Ctrl+C'],
+      control: true,
+    });
     return ok({ ctrlC: true });
   } catch (error) {
-    return failure(sshCode(error, 'ssh/interrupt-failed'), errorMessage(error));
+    return failure(
+      serviceErrorCode(error, 'ssh/interrupt-failed'),
+      operationErrorMessage(error),
+      error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
+    );
   }
 }
 

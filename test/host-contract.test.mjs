@@ -319,6 +319,33 @@ function capturedOptions() {
   return lastOpenOptions;
 }
 
+/** 上一次 `sshOpenCaptureService()` 的 `ssh.open(request)` 收到的请求对象。 */
+let lastSshOpenRequest = null;
+
+/**
+ * 只记录 `ssh.open` 交给装配层什么的服务桩：断言表里的键真的交下去了、
+ * 而 `project`/`agent` 真的没有从 `params` 走进来（K3）。
+ */
+function sshOpenCaptureService() {
+  lastSshOpenRequest = null;
+  return {
+    async open(request) {
+      lastSshOpenRequest = request;
+      return {
+        getInfo: () => ({
+          id: 'ssh-t1',
+          transport: 'ssh',
+          terminal: true,
+          host: request.host,
+          user: request.user,
+          port: request.port ?? 22,
+        }),
+        getState: () => 'connected',
+      };
+    },
+  };
+}
+
 /**
  * `host/actions.js` 里某个动作的参数表字面量（`const P_<名字> = {` 到配平的 `}`）内部的键。
  *
@@ -712,6 +739,77 @@ test('serial.open: project and agent are rejected as params', async () => {
   const projectOptions = capturedOptions();
   assert.equal('project' in projectOptions, false, '项目级令牌下 project 仍不来自 params');
   assert.equal(projectOptions.projectKey, 'C:/work/a', 'projectKey 来自令牌记录，不是 params.project');
+});
+
+/**
+ * §4.4 D：`ssh.open` 的参数就是那一行（host/port/user/identityFile/password/
+ * profileId/managedKey/name）；`name` 可选、可空（空 = 默认名）；`project`/`agent`
+ * 不是参数，传了也不会混进装配请求（K3）。
+ */
+test('ssh.open: params match §4.4 D, name optional, no project/agent', async () => {
+  // ① 参数表逐字等于 §4.4 D 的那一行，一个不多一个不少。
+  assert.deepEqual(
+    Object.keys(ACTION_PARAMS['ssh.open']),
+    ['host', 'port', 'user', 'identityFile', 'password', 'profileId', 'managedKey', 'name'],
+    'ssh.open 的参数只能是 §4.4 D 的那八个键',
+  );
+  assert.equal('project' in ACTION_PARAMS['ssh.open'], false, 'project 不是打开参数');
+  assert.equal('agent' in ACTION_PARAMS['ssh.open'], false, 'agent 不是打开参数');
+
+  // ② 成功路径：表里认识的键交下去；params 里塞的 project/agent 进不了请求对象。
+  const { dispatcher } = assembly({ services: { ssh: sshOpenCaptureService() } });
+  const named = await dispatcher.dispatch(
+    {
+      action: 'ssh.open',
+      params: {
+        host: 'buildbox.example',
+        user: 'dev',
+        port: 2222,
+        name: '  box  ',
+        project: 'C:/leak',
+        agent: 'someone-else',
+      },
+      client: { kind: 'shell' },
+    },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(named.ok, true, JSON.stringify(named.error));
+  const request = lastSshOpenRequest;
+  assert.equal(request.host, 'buildbox.example');
+  assert.equal(request.user, 'dev');
+  assert.equal(request.port, 2222);
+  assert.equal(request.name, '  box  ', 'name 原样交给装配层（清洗是它的事）');
+  assert.equal(request.channel, 'panel', 'channel 由 client.kind 推出');
+  assert.deepEqual(request.scope, { level: 'global' }, 'root token 是全局作用域（§9.2 的 scope 对象）');
+  assert.equal('project' in request, false, 'params.project 不许进装配请求');
+  assert.equal('agent' in request, false, 'root token（壳）没有 agent，params.agent 不许变成身份');
+
+  // ③ name 缺省与空串都合法：缺省不硬塞键，空串原样交下去（空 = 默认名）。
+  const unnamed = await dispatcher.dispatch(
+    { action: 'ssh.open', params: { host: 'buildbox.example', user: 'dev' }, client: { kind: 'shell' } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(unnamed.ok, true, JSON.stringify(unnamed.error));
+  assert.equal('name' in lastSshOpenRequest, false, '缺省 name 不硬塞进请求');
+  const emptyNamed = await dispatcher.dispatch(
+    { action: 'ssh.open', params: { host: 'buildbox.example', user: 'dev', name: '' }, client: { kind: 'shell' } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(emptyNamed.ok, true, JSON.stringify(emptyNamed.error));
+  assert.equal(lastSshOpenRequest.name, '', '空 name 合法（空 = 默认名）');
+
+  // ④ name 的非法形状（非字符串 / 超 40）只有"参数错"一个码；纯空白同空串一样合法。
+  for (const badName of [42, 'x'.repeat(41)]) {
+    const result = await dispatcher.dispatch(
+      { action: 'ssh.open', params: { host: 'buildbox.example', user: 'dev', name: badName }, client: { kind: 'shell' } },
+      { token: ROOT_TOKEN },
+    );
+    assert.equal(
+      isValidationFailure(result),
+      true,
+      `name=${JSON.stringify(badName)} 必须报参数错，实际 ${JSON.stringify(result)}`,
+    );
+  }
 });
 
 /**
