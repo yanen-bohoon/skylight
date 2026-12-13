@@ -898,6 +898,9 @@ test('main: migration runs before the lock and before any route', async (t) => {
   const host = await createMainHost({
     ...root,
     shellMode: 'never',
+    // U10：本用例只看启动顺序（迁移 → 锁 → 路由），服务装配由 host-composition 把关，
+    // 这里显式不要服务（`null` 是测试的明确选择，不是生产的默认占位）。
+    services: null,
     migrate: async ({ dataDir }) => { order.push('migrate'); return { skipped: true, warnings: [], dataDir }; },
     acquire: async () => { order.push('lock'); return { ok: true, mode: 'spawn', pid: 1 }; },
     spawnShell: () => assert.fail('--shell=never 不许起壳'),
@@ -909,9 +912,9 @@ test('main: migration runs before the lock and before any route', async (t) => {
   assert.equal(host.state, 'running');
   assert.equal(host.lock.state, 'bound', '锁是第一个绑上的东西：管道监听起来才算');
   assert.ok(host.registry instanceof SessionRegistry);
-  assert.equal(host.serial, null, '服务留空占位');
+  assert.equal(host.serial, null, '本用例显式不装配服务');
   assert.equal(host.audit.enabled, false, '审计留空占位');
-  assert.equal(typeof host.server?.close, 'function', '服务器是可关的占位（路由 U10 接）');
+  assert.equal(typeof host.server?.close, 'function', '管道服务器可关');
   assert.equal(typeof host.events.publish, 'function');
 });
 
