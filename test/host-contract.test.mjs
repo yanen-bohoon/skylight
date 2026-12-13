@@ -985,6 +985,27 @@ test('envelope: /health is open, /rpc needs a token, /events upgrades with ?toke
   }
 });
 
+/**
+ * §4.3 L4 三证之一：hello 报的主机 protocol 与客户端不同就拒绝，并把两个版本都写进 message。
+ *
+ * 这是既有实现的护栏测试（U21 验收）：`waitForHost` 不为它改动，只用一条用例保证
+ * "协议不同"不会被顺手放宽成"先探 /health 再说"。
+ */
+test('protocol mismatch is rejected with host/protocol-mismatch and both versions in the message', async () => {
+  const { waitForHost } = await import('../app/launch.mjs');
+  const hostProtocol = PROTOCOL_VERSION + 1;
+  const result = await waitForHost({
+    hello: { state: 'running', pid: 4242, protocol: hostProtocol },
+    // 协议不同时不该走到 /health：这个桩一旦被调用就让用例失败。
+    probeHealth: async () => { throw new Error('protocol 不同时不应探测 /health'); },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'host/protocol-mismatch');
+  assert.ok(result.error.message.includes(String(PROTOCOL_VERSION)), 'message 里必须有启动器要的版本');
+  assert.ok(result.error.message.includes(String(hostProtocol)), 'message 里必须有主机报的版本');
+  assert.deepEqual(result.error.details, { reason: 'protocol-mismatch', protocol: hostProtocol, expected: PROTOCOL_VERSION });
+});
+
 // ---------------------------------------------------------------------------
 // U27：`sessions.rename`（§4.4 B）的两条行为用例。
 //
