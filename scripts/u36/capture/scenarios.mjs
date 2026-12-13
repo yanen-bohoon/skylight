@@ -348,8 +348,8 @@ export const SCENARIOS = [
     streams: (id) => (id === 's3' ? [sshReady(NORMAL[2]), sshScreen()] : []),
     // U36 B9：壳模式下点树行要驱动 P2——点 SSH 会话即切 pane。
     steps: [until('[data-sh-tree-row="s:s3"]', 20_000), click('[data-sh-tree-row="s:s3"]'),
-      until('[data-dsl-pane="s3"]', 20_000), wait(1_500)],
-    expect: ['点树行后 P2 切到该 SSH 会话（B9）', 'SSH 页签在顶部被选中', 'xterm 资产在 file:// 壳里没有 vendor 路由 → 原生按键兜底（记录 §5）'],
+      until('[data-dsl-pane="s3"]', 20_000), until('[data-dsl-terminal-session="s3"] .xterm-screen', 20_000), wait(1_500)],
+    expect: ['红色「已拦截」条在 xterm 之上不遮画面', 'SSH 会话点开即渲染 xterm（同源 vendored 资产）', '输入仲裁状态可见'],
   },
   {
     id: 'S20', page: 'P2', state: '断流三提示', viewport: '1440x900', needs: 'scripted',

@@ -62,6 +62,12 @@ ipcRenderer.on('io-workbench:host-failed', (_event, message) => {
 
 const kernel = Object.freeze({
   /**
+   * U36：xterm 资产的同源基址。DSH 宿主有 `/serialLog/vendor/*` 路由，standalone 壳没有
+   * HTTP 源，只能从随仓库交付的 `shell/vendor/xterm/` 同源加载（CSP connect-src 仍是 none）。
+   * 渲染层（`ssh-terminal-viewport-constants.js`）把它拼到四个资产路径上；插件路径不变。
+   */
+  assets: Object.freeze({ vendorBase: './vendor/xterm' }),
+  /**
    * U36 B3：启动失败（`host/start-failed`）只有这一条本地通道能到 P12。
    *
    * 主进程在窗口加载完成后才发；React 的 effect 订阅可能晚一拍，所以这里**留最后一条**，

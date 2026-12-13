@@ -5,7 +5,7 @@
 // forwards input through `logModel`.
 import { keyEventToBytes } from '../../host/terminal-keys.js';
 import { errorMessage } from '../lib/settings-helpers.js';
-import { XTERM_STYLESHEET_PATH } from '../lib/ssh-terminal-viewport-constants.js';
+import { xtermAssetPath } from '../lib/ssh-terminal-viewport-constants.js';
 import { isDshDarkTheme } from '../lib/theme.js';
 import { SshTerminalModel } from '../model/ssh-terminal-model.js';
 import { SshTerminalViewport } from '../model/ssh-terminal-viewport.js';
@@ -249,7 +249,8 @@ function SshTerminalView({ t, session, logModel, loadXterm = defaultLoadXterm })
       ? snapshot.input.waiting.length
       : 0,
   },
-    h('link', { rel: 'stylesheet', href: XTERM_STYLESHEET_PATH }),
+    // U36：与 import() 同一基址（插件 = Host 路由；壳 = 同源 shell/vendor/xterm）。
+    h('link', { rel: 'stylesheet', href: xtermAssetPath('xterm.css') }),
     h('style', null, SSH_TERMINAL_CSS),
     showBanner
       ? h('div', { className: 'dsl-ssh-terminal-banner', role: 'alert' },

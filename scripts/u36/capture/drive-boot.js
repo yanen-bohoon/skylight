@@ -66,6 +66,8 @@
   });
 
   window.ioWorkbench = Object.freeze({
+    // U36：与 `shell/preload.mjs` 同一条资产接缝——驱动页也在 shell/ 目录下，同源相对路径一致。
+    assets: Object.freeze({ vendorBase: './vendor/xterm' }),
     connect: function connect() {
       return Object.freeze({
         /**

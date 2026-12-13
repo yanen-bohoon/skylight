@@ -20,6 +20,17 @@
     throw new Error('shell/host.mjs: React and ReactDOM UMD builds must load before this script');
   }
 
+  // U36：xterm 资产的同源基址。权威来源是 preload 的 kernel（`window.ioWorkbench.assets`），
+  // 这里只给旧 preload 兜底——动态 import 与 <link> 读的是同一个基址。
+  var shellSeam = window.ioWorkbench;
+  if (shellSeam !== null && typeof shellSeam === 'object' && shellSeam.assets === undefined) {
+    try {
+      shellSeam.assets = Object.freeze({ vendorBase: './vendor/xterm' });
+    } catch (error) {
+      // contextBridge 对象不可扩展：preload 才是接缝，不因为兜底把整页带塌。
+    }
+  }
+
   // client.js 的加载器外壳从这里取 React：装了真 React 就不走叉形兜底。
   window.requireForIoWorkbench = function requireForIoWorkbench(id) {
     if (id === 'react') return React;

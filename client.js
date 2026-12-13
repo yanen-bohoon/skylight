@@ -2029,12 +2029,54 @@ window.__ModuleLoader__.load({
       activeMatchColorOverviewRuler: '#f6c453',
     });
 
-    // Vendored xterm.js assets served by the Host (`host/xterm-assets.js`).
+    // Vendored xterm.js assets. In DSH the Host serves them at `/serialLog/vendor/*`
+    // (`host/xterm-assets.js`); the standalone shell has no HTTP origin, so it ships
+    // a same-origin copy under `shell/vendor/xterm/` and injects that base through
+    // the shell seam (`window.ioWorkbench.assets.vendorBase`). Plugin paths must not
+    // change — U36.
 
-    const XTERM_MODULE_PATH = '/serialLog/vendor/xterm.mjs';
-    const XTERM_FIT_MODULE_PATH = '/serialLog/vendor/addon-fit.mjs';
-    const XTERM_SEARCH_MODULE_PATH = '/serialLog/vendor/addon-search.mjs';
-    const XTERM_STYLESHEET_PATH = '/serialLog/vendor/xterm.css';
+    const XTERM_VENDOR_BASE = '/serialLog/vendor';
+
+    /**
+     * The base every xterm asset path is derived from.
+     *
+     * Shell: the preload kernel injects `assets.vendorBase` as a document-relative
+     * path (`./vendor/xterm`). It is turned into an **absolute** URL here because
+     * the same string feeds two resolvers: dynamic `import()` resolves against the
+     * script that calls it (`client.js` at the repo root), while the stylesheet
+     * `link` element resolves against the document (`shell/window.html`). Absolutes
+     * make both agree without a second base. Plugin/DSH: no injection, the Host's
+     * exact route stays the default and is used verbatim.
+     */
+    function xtermVendorBase() {
+      const shellWire = typeof window !== 'undefined' && window.ioWorkbench !== null && typeof window.ioWorkbench === 'object'
+        ? window.ioWorkbench
+        : null;
+      const injected = shellWire !== null && shellWire.assets !== null && typeof shellWire.assets === 'object'
+        ? shellWire.assets.vendorBase
+        : '';
+      const base = typeof injected === 'string' ? injected.trim() : '';
+      if (base === '') return XTERM_VENDOR_BASE;
+      if (typeof document === 'undefined' || typeof document.baseURI !== 'string' || document.baseURI === '') return base;
+      try {
+        return new URL(base, document.baseURI).href.replace(/\/+$/u, '');
+      } catch {
+        return base;
+      }
+    }
+
+    /** One asset path from the same base (the stylesheet link and every `import()` read this). */
+    function xtermAssetPath(fileName) {
+      const file = typeof fileName === 'string' ? fileName.replace(/^\/+/u, '') : '';
+      return `${xtermVendorBase()}/${file}`;
+    }
+
+    // Plugin defaults (the Host's exact routes); kept as constants so the frozen
+    // plugin path stays visible and greppable.
+    const XTERM_MODULE_PATH = `${XTERM_VENDOR_BASE}/xterm.mjs`;
+    const XTERM_FIT_MODULE_PATH = `${XTERM_VENDOR_BASE}/addon-fit.mjs`;
+    const XTERM_SEARCH_MODULE_PATH = `${XTERM_VENDOR_BASE}/addon-search.mjs`;
+    const XTERM_STYLESHEET_PATH = `${XTERM_VENDOR_BASE}/xterm.css`;
     // @client-src:end
 
 
@@ -14609,11 +14651,13 @@ window.__ModuleLoader__.load({
     function defaultLoadXterm() {
       if (xtermModulePromise === null) {
         xtermModulePromise = Promise.all([
-          import(XTERM_MODULE_PATH),
-          import(XTERM_FIT_MODULE_PATH),
+          // U36：路径从同一基址派生——DSH 走 Host 的 /serialLog/vendor，壳走 preload 注入的
+          // 同源 ./vendor/xterm（standalone 没有 HTTP 源）。
+          import(xtermAssetPath('xterm.mjs')),
+          import(xtermAssetPath('addon-fit.mjs')),
           // Search is an enhancement: an older Host without the vendor route
           // must not take the whole terminal view down.
-          import(XTERM_SEARCH_MODULE_PATH).catch(() => null),
+          import(xtermAssetPath('addon-search.mjs')).catch(() => null),
         ]).then(([xterm, fitModule, searchModule]) => {
           const Terminal = xterm.Terminal ?? xterm.default?.Terminal;
           const FitAddon = fitModule.FitAddon ?? fitModule.default?.FitAddon;
@@ -16286,7 +16330,8 @@ window.__ModuleLoader__.load({
           ? snapshot.input.waiting.length
           : 0,
       },
-        h('link', { rel: 'stylesheet', href: XTERM_STYLESHEET_PATH }),
+        // U36：与 import() 同一基址（插件 = Host 路由；壳 = 同源 shell/vendor/xterm）。
+        h('link', { rel: 'stylesheet', href: xtermAssetPath('xterm.css') }),
         h('style', null, SSH_TERMINAL_CSS),
         showBanner
           ? h('div', { className: 'dsl-ssh-terminal-banner', role: 'alert' },

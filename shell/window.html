@@ -2,7 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
+  <!-- U36：`style-src` 补 `'self'` —— SSH 页的 xterm.css 是同源文件（shell/vendor/xterm/），
+       只有 'unsafe-inline' 时外链样式会被 CSP 挡掉。脚本仍是 'self'，连接仍是 'none'，没有远程源。 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
   <title>dsh-io-workbench</title>
   <!--
     P0 窗口骨架（UI 规格 §1.1 / §4.1 窗口框架）：顶栏 48 + 侧栏 264 + 内容区。

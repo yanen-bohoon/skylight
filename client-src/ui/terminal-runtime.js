@@ -3,7 +3,7 @@
 // The only place that touches the vendored xterm modules and the browser
 // clipboard. `SshTerminalView` receives `loadXterm` from here.
 import { SSH_TERMINAL_SCROLLBACK } from '../lib/settings-constants.js';
-import { XTERM_FIT_MODULE_PATH, XTERM_MODULE_PATH, XTERM_SEARCH_MODULE_PATH } from '../lib/ssh-terminal-viewport-constants.js';
+import { xtermAssetPath } from '../lib/ssh-terminal-viewport-constants.js';
 
 let xtermModulePromise = null;
 
@@ -144,11 +144,13 @@ export function createSshTerminalOptions(terminalTheme = null) {
 export function defaultLoadXterm() {
   if (xtermModulePromise === null) {
     xtermModulePromise = Promise.all([
-      import(XTERM_MODULE_PATH),
-      import(XTERM_FIT_MODULE_PATH),
+      // U36：路径从同一基址派生——DSH 走 Host 的 /serialLog/vendor，壳走 preload 注入的
+      // 同源 ./vendor/xterm（standalone 没有 HTTP 源）。
+      import(xtermAssetPath('xterm.mjs')),
+      import(xtermAssetPath('addon-fit.mjs')),
       // Search is an enhancement: an older Host without the vendor route
       // must not take the whole terminal view down.
-      import(XTERM_SEARCH_MODULE_PATH).catch(() => null),
+      import(xtermAssetPath('addon-search.mjs')).catch(() => null),
     ]).then(([xterm, fitModule, searchModule]) => {
       const Terminal = xterm.Terminal ?? xterm.default?.Terminal;
       const FitAddon = fitModule.FitAddon ?? fitModule.default?.FitAddon;

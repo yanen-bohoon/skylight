@@ -18,5 +18,8 @@ package-lock.json text eol=lf
 icon.svg text eol=lf
 # U33 返工：壳内 vendor 的 React 许可证是纯文本（.js 已由 *.js 钉住），按文本钉，编码守卫才不红。
 shell/vendor/LICENSE.* text eol=lf
+# U36：壳内自带的 xterm 资产（.mjs 已由 *.mjs 钉住；CSS 与许可证是新增文本扩展名）。
+*.css text eol=lf
+shell/vendor/xterm/LICENSE* text eol=lf
 # 两张 png 是仓库里唯一的真二进制：binary = -text -diff -merge，git 不再对它做行尾转换或文本 diff。
 *.png binary

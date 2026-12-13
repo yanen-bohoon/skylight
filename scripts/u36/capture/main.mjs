@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, session } from 'electron';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -330,6 +330,9 @@ async function captureScenario(scenario, window, index) {
 
 async function main() {
   await mkdir(at(OUT), { recursive: true });
+  // 同一个 user-data-dir 跨多次运行会缓存 `../client.js`：代码改了但页面还跑旧脚本，
+  // 截图看起来"没变化"（U36 收尾踩过）。缓存不是被测事实，开拍前清掉。
+  await session.defaultSession.clearCache().catch(() => {});
   const wanted = SCENARIOS.filter((scenario) => ONLY.length === 0 || ONLY.includes(scenario.id));
   say(`wanted ${wanted.length}: ${wanted.map((row) => row.id).join(',')}`);
   const records = [];

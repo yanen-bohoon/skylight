@@ -5,10 +5,12 @@
 > 产物：`deliverables/U-standalone-host-截图/`（**51 张 PNG，全部重拍于本轮源码**）＋ 本记录
 > 本轮提交：**`a9e160d`**（壳/客户端/驱动修复 + 51 张 PNG + 回归测试，70 files changed）；本记录与
 > commit 号的补记在紧随其后的 docs 提交里（`git log -1`）。合并 main 的提交是 `6e10d58`。
+> 收尾（同一轮，§10）：**S19 的 xterm 资产已落地**——壳从同源 `shell/vendor/xterm/` 加载，
+> `ssh/terminal-load-failed` 不再出现；对应提交见 §10 末（`git log -1`）。
 > 结论：**三条硬检查 ①②③ 全部通过**（§4，含真 Electron 计算值）；B3 / B7 / B8 / B10 / B11 修到目标态，
-> B9 的「树激活 → P2 切 pane」修到目标态并有挂载测试为证；唯一仍不可达的边界是 S19 里 **xterm.js
-> 资产**（file:// 壳没有 DSH 的 `/serialLog/vendor` 路由，§5 给了 `ssh/terminal-load-failed` 的硬证据）。
-> 全量测试 0 失败（§7），未删任何既有测试。
+> B9 的「树激活 → P2 切 pane → xterm 渲染」全部修到目标态（挂载测试 + S19 复拍为证），**没有遗留的
+> 不可达边界**（原 §5 的 xterm 一条已由同源资产关闭）。
+> 全量测试 0 失败（§7/§10），未删任何既有测试。
 
 ---
 
@@ -40,6 +42,8 @@
      `main.mjs` 现在每张图先 `localStorage.clear()` 再种种子。
   2. **`measure` 探针**：场景可声明选择器，驱动在拍图前读 `getComputedStyle` 与 `getBoundingClientRect`，
      把圆角 / 外框 / 视口中心偏移写进报告（§4 ②、§4 B7 的数字就来自这里，不靠目测）。
+  3. **开拍前清一次 Chromium 缓存**（`session.defaultSession.clearCache()`）：同一个 `--user-data-dir`
+     跨运行会缓存 `../client.js`，代码改了页面还跑旧脚本——U36 收尾实测踩到过（§10）。
 - 每张图都是 `BrowserWindow.capturePage()` 的整窗内容，视口按 §10 卡到 1440×900 / 1920×1080 / 1024×640，
   并在 `MutationObserver` 静默 **1 秒**后落盘。
 
@@ -69,7 +73,7 @@
 | S16 | P2 | 未选中 | 1440×900 | `S16-P2-未选中-1440x900.png` |
 | S17 | P2 | 加载（打开中） | 1440×900 | `S17-P2-加载(打开中)-1440x900.png` |
 | S18 | P2 | 正常（串口） | 1440×900 | `S18-P2-正常(串口)-1440x900.png` |
-| S19 | P2 | SSH（B9 已切 pane；xterm 资产边界） | 1440×900 | `S19-P2-SSH(未挂载)-1440x900.png` |
+| S19 | P2 | SSH（xterm 渲染 + 守卫条） | 1440×900 | `S19-P2-SSH(未挂载)-1440x900.png` |
 | S20 | P2 | 断流三提示 | 1440×900 | `S20-P2-断流三提示-1440x900.png` |
 | S21 | P2 | 错误 | 1440×900 | `S21-P2-错误-1440x900.png` |
 | S22 | P2 | 只读（关闭中） | 1440×900 | `S22-P2-只读(关闭中)-1440x900.png` |
@@ -105,13 +109,18 @@
 
 与前一轮的差别（逐行）：
 
-- S19：从「P2 停在 s1」变成 **P2 真的切到 s3（SSH 页签被选中、pane=s3）**；xterm 画不出来是资产路由边界（§5）。
+- S19：从「P2 停在 s1」变成 **P2 切到 s3（SSH 页签被选中、pane=s3）且 xterm 真的渲染**：屏幕上是
+  `$ uptime / $ ls /srv / $ tail -f …` 的会话内容，红色「Blocked reboot — B 类：重启主机」守卫条在
+  xterm 之上不遮画面；`ssh/terminal-load-failed` 不再出现（资产来自同源 `shell/vendor/xterm/`，§10）。
 - S41：历史面板的「未分类」分组里真的有 `人工临时 / COM5`（B10 修好）；过滤条「仅显示未分类」+ [显示全部] 同屏。
 - S42：从「查看器没打开」变成 **P10 查看器打开**：行号区间、来源过滤（RX）、「过滤只作用于已加载的 5 行」常驻提示、
   长行 nowrap 省略号（DOM 里仍是全文，可复制）。
 - S45：P12 卡的 `code · message` 位有值：`host/start-failed · boot: cannot bind COM3（端口被别的程序占用）`。
 - S47a / S47b：设备区真的挂在侧栏下层（高 180px）：空态一行 / 占用行 [连接] 显示「已连接」且禁用。
 - 其余 46 张：因 `.dsl-panel` 容器层调整、设备区新增、每张图清空 localStorage 而**全部重拍**，未挪用旧图。
+- 同轮收尾（§10）：整套 51 张又跑了一遍（51/51 通过，验证新 CSP 不影响任何页面），**只替换 S19**
+  ——其余 50 张的可见状态与本轮改动前一致（改动只在 CSP 头、资产基址与驱动缓存清理，都不可见），
+  不拿运行时间戳噪声去污染二进制 diff。
 
 ---
 
@@ -167,11 +176,10 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 
 ---
 
-## 5. 不可复现 / 降级清单（已从 5 行收缩到 1 行 + 2 条注记）
+## 5. 不可复现 / 降级清单（**已清空；只剩 3 条口径注记**）
 
-| 行 | 目标态 | 本轮实际 | 原因 / 证据 |
-|---|---|---|---|
-| S19 的 xterm 画面 | P2 里 SSH 会话渲染 xterm（红色「已拦截」条在 xterm 之上） | **P2 真的切到 s3**：SSH 页签被选中、`pane=s3`、提示「The terminal view could not load; raw key input is active. ssh/terminal-load-failed」 | **硬边界**：xterm 的 ESM/CSS 资产在 DSH 里由宿主路由 `/serialLog/vendor/*` 提供；壳是 `file://`，没有等价路由 → 动态 import 落到 `file:///C:/serialLog/vendor/xterm.mjs`（不存在），CSP 也挡掉 `xterm.css`。这是资产管线边界，不是 B9 的激活接线。B9 的「树激活 → P2 当前会话」已修，见 S19、`test/u36-shell-fixes.test.mjs` 的挂载用例。 |
+原「S19 的 xterm 画面」一行已删除：同源资产落地后 S19 在真 Electron 里渲染出 xterm 与守卫条
+（证据与实测见 §10）。当前没有任何「目标态不可达」的行。
 
 注记（不是缺陷，写清口径）：
 
@@ -197,7 +205,7 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 | **B6** | `onFrame` 取错层 → `host.state=error` 进不了 P12 | 首轮已修 | 先认 `type` 再退回 `raw.data`；S46 崩后 P12 可见 |
 | **B7** | P6/P12 卡片不居中（fixed 包含块 / 缺 overlay 样式） | **已修** | ① `renderP12` 原来**根本没有** overlay 样式（P6 有），于是成了 `.dsl-panel` 的 flex 子项——本轮补 `style: STYLE.overlay`；② 容器查询的 `container-type` 从 `.dsl-panel` 下移到新 `.dsl-panel-inner`，P6/P12 浮层挂在该层**之外**，包含块回到视口。实测 S45 卡中心偏移 (0,0)、S46 (0,0)、S34 (0,0)、P12 overlay 1440×900 |
 | **B8** | §10 硬检查②：圆角只有 P3=16 | **已修** | P6/P12、P7 → `var(--sh-radius-5)`；P4 浮层 8→16；P3 原 16。实测四类弹层计算值 16px、外框作者值 `.5px`（§4②） |
-| **B9** | 树激活不驱动 P2（点 SSH 行 pane 仍是 s1） | **接线已修**（xterm 资产见 §5 边界） | `tree.js` 的 `onSelect` 增加 `props.onActivate`；壳侧栏槽把它接到 `logModel.activateSession`；另经 `shellWiring.onFrame` 消费 E12 `session.active`（别的窗口/agent 选中也切）。S19：SSH 页签选中、`pane=s3`；挂载测试实测点 s2 行后 `[data-dsl-pane="s2"]` 出现 |
+| **B9** | 树激活不驱动 P2（点 SSH 行 pane 仍是 s1） | **已修（含 xterm 渲染）** | `tree.js` 的 `onSelect` 增加 `props.onActivate`；壳侧栏槽把它接到 `logModel.activateSession`；另经 `shellWiring.onFrame` 消费 E12 `session.active`（别的窗口/agent 选中也切）。S19：SSH 页签选中、`pane=s3`，**xterm 画面与红色守卫条都在**（同源资产，见 §10）；挂载测试实测点 s2 行后 `[data-dsl-pane="s2"]` 出现 |
 | **B10** | 历史/归档：`unrecorded`、未分类分组不出现、查看器打不开 | **已修** | 产品侧：历史**浏览器投影**在 `project` 作用域补回未分类桶（`recentHistory` 等其它消费者保持既有隔离断言）；查看器长行被 `dsl-history-log` 的 `pre-wrap` 盖掉 → 加 `.dsl-log-viewer-body .dsl-log-msg.dsl-log-clip` 的 nowrap 省略号。驱动侧：S42 改走「[显示全部] → 行内『查看』」真实入口并选来源过滤；每张图清空 localStorage。S41 未分类组有 `人工临时`；S42 查看器打开、N 行提示、长行省略 |
 | **B11** | 壳窗口没有设备区挂载点 | **已修** | `shell/window.html` 新增分割条 + `#sh-device-slot`（高 180、可拖 120–320）；`shell/host.mjs` 挂 `shell.sidebar.devices`；`client.js` 注册 `ShellDevicesSlot`；列表/空态/占用/行内 [连接] 复用会话页的 `renderDevicesPane`（同一份 `reusableDevices`）。S47a「No devices」一行；S47b 两行、COM3 的 [连接] 显示「Connected」且 disabled；实测槽 239×180 |
 
@@ -209,9 +217,9 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 
 `npm test`（`node --test --test-isolation=none "test/*.test.mjs"`），**无沙箱的宿主会话**：
 
-- **tests 1452 / pass 1447 / fail 0 / skipped 5 / cancelled 0**，`exit=0`，耗时约 188s。
-- 基线（合并 main 后、本轮改动前）：**1440 / 1435 / 0 / 5**。本轮新增 **12 条**测试（下方 §9），无删除、无跳过、
-  无放宽既有断言。
+- **tests 1457 / pass 1452 / fail 0 / skipped 5 / cancelled 0**，`exit=0`，耗时约 188s。
+- 基线（合并 main 后、本轮改动前）：**1440 / 1435 / 0 / 5**。本轮新增 **17 条**测试（§9 的 12 条 +
+  §10 的 5 条 xterm 资产），无删除、无跳过、无放宽既有断言。
 - 5 条 skipped 与首轮同源（POSIX 文件模式 / 平台条件），不是本轮改动。
 - 说明：这套用例里的 `lock:` 组需要真命名管道与真子进程，在**工作区沙箱**里会 `spawn EPERM`；上表数字来自
   无沙箱会话（与 CI 口径一致）。
@@ -235,7 +243,7 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 
 ---
 
-## 9. 本轮新增回归测试（12 条，`test/` 下）
+## 9. 本轮新增回归测试（17 条，`test/` 下）
 
 | 文件 | 用例 | 守的缺陷 |
 |---|---|---|
@@ -251,6 +259,63 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 | 同上 | B11 真挂载：设备区挂载点、空态一行、占用行 [连接] 禁用 | B11 |
 | 同上 | B3 真挂载：`host-failed` 到渲染层后 P12 显示 `code · message` | B3 |
 | `test/shell-tokens.test.mjs` | 令牌桥非自引用（B1）静态断言 | B1 |
+| `test/u36-shell-xterm.test.mjs` | 插件路径仍是 `/serialLog/vendor/*`（未注入） | B9 收尾 |
+| 同上 | 壳基址解析成同源绝对 URL（import 与 link 共用） | B9 收尾 |
+| 同上 | 四个 vendored 文件存在、与安装包逐字节一致、ESM 真导出 Terminal/FitAddon/SearchAddon | B9 收尾 |
+| 同上 | CSP 只放宽同源样式：`style-src 'self'`、`script-src 'self'`、`connect-src 'none'`、无远程源 | B9 收尾 |
+| 同上 | 三处接缝（preload/host/驱动页）提供同一个 `vendorBase` | B9 收尾 |
 
 另：`test/u36-shell-fixes.test.mjs` 的挂载层用**真 React UMD + 真 `shell/host.mjs` + 真 `client.js` + jsdom**，
 与 `shell-mount.test.mjs` 同一套真挂载，不是叉形替身。
+
+---
+
+## 10. 同轮收尾：S19 壳内 xterm 资产落地（关闭最后一个缺口）
+
+### 10.1 资产（随仓库提交，附上游许可证）
+
+| 文件 | 字节 | 来源 |
+|---|---|---|
+| `shell/vendor/xterm/xterm.mjs` | 344,970 | `@xterm/xterm@6.0.0/lib/xterm.mjs` |
+| `shell/vendor/xterm/xterm.css` | 7,112 | `@xterm/xterm@6.0.0/css/xterm.css` |
+| `shell/vendor/xterm/addon-fit.mjs` | 1,967 | `@xterm/addon-fit/lib/addon-fit.mjs` |
+| `shell/vendor/xterm/addon-search.mjs` | 39,031 | `@xterm/addon-search/lib/addon-search.mjs` |
+| `LICENSE` / `LICENSE.addon-fit` / `LICENSE.addon-search` | 1,261 / 1,103 / 1,103 | 三个包的上游 MIT 许可证 |
+
+与 `host/xterm-assets.js` 的四个精确路由是**同一份 npm 包的两个出口**：`test/u36-shell-xterm.test.mjs`
+逐字节比对，包一升级而 vendor 没跟就会红。走同源文件，不跨源 HTTP（壳 CSP `connect-src 'none'` 不动）。
+
+### 10.2 基址接缝（插件路径一个字没改）
+
+- `window.ioWorkbench.assets.vendorBase = './vendor/xterm'`：**权威**在 `shell/preload.mjs` 的 kernel；
+  `shell/host.mjs` 给旧 preload 兜底；截图驱动页（`drive-boot.js`）同形注入。
+- `client-src/lib/ssh-terminal-viewport-constants.js` 的 `xtermVendorBase()` 把它按 `document.baseURI`
+  解析成**同源绝对 URL**。为什么必须绝对：同一个基址要喂两个解析器——动态 `import()` 按**脚本**
+  （`client.js` 在仓库根）解析，样式 `link` 按**文档**（`shell/window.html`）解析；相对路径会分裂成
+  `u36/vendor/…` 与 `shell/shell/vendor/…` 两个错地址（本轮实测踩过）。
+- `terminal-runtime.js` 的三个 `import()` 与 `terminal-view.js` 的样式 `link` 都从 `xtermAssetPath()` 取；
+  插件（无注入）仍是 `/serialLog/vendor/xterm.mjs|addon-fit.mjs|addon-search.mjs|xterm.css`，行为不变。
+- `shell/window.html` CSP：`style-src 'self' 'unsafe-inline'`（外链 xterm.css 需要 `'self'`）；
+  `script-src 'self'`、`connect-src 'none'` 原样，**没有**任何远程源，也没有 `webSecurity:false`。
+
+### 10.3 真 Electron 证据（S19，1440×900）
+
+- `.xterm-screen` 实测 **1115×660**、`display:block`；`document.styleSheets` 里能查到
+  `file:///…/shell/vendor/xterm/xterm.css` → 样式真的生效（不再是「无 CSS 的裸文本」）。
+- 画面是 SSH 会话内容（`$ uptime` / `$ ls /srv` / `$ tail -f /srv/logs/app.log` … `[14:32:09] INFO healthz ok`），
+  红色「Blocked reboot — B 类：重启主机」守卫条在 xterm 之上不遮画面。
+- 渲染层不再出现 `ssh/terminal-load-failed`，也没有 CSP violation；只有 Electron 自带的
+  dev-mode security warning（与资产无关）。
+- 驱动侧修了一个会让「代码改了图没变」的坑：同一个 `--user-data-dir` 跨运行会缓存 `../client.js`，
+  `main.mjs` 现在开拍前 `session.defaultSession.clearCache()`（§1）。
+- 复拍：整套 **51/51** 又跑了一遍（验证新 CSP 不影响任何页面），**只替换 S19 这一张**；其余 50 张的
+  可见状态不变（改动只在 CSP 头、资产基址与驱动缓存清理，均不可见）。
+
+### 10.4 回归（`test/u36-shell-xterm.test.mjs`，5 条）
+
+壳基址解析到 `shell/vendor/xterm/*`（绝对 URL）/ 插件仍是 `/serialLog/vendor/*`、四个 vendored 文件存在
+且与安装包逐字节一致并真能 `import()` 出 `Terminal/FitAddon/SearchAddon`、CSP 只放宽同源样式（脚本仍
+`'self'`、连接仍 `'none'`、无远程源）、三处接缝同基址。全量数字见 §7。
+
+> 收尾提交：`<HASH>`（资产 + 基址接缝 + CSP + 测试 + S19 复拍 + 本记录）；本记录的补记在紧随其后的
+> docs 提交里（`git log -1`）。
