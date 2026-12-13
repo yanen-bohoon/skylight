@@ -56,6 +56,15 @@ import { entryVisible, GLOBAL_SCOPE, resolveProjectKey } from './project-scope.j
 import { decodeWriteData } from './write-data.js';
 import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
 import { TOKEN_LENGTH } from './client-registry.js';
+// 屏幕快照的形状只有一个实现（§4.4 D / M11）：动作面复用工具面的 `screenPayload`。
+import { screenPayload } from './ssh-tool.js';
+import {
+  guardBlockAfter,
+  guardNoticeCount,
+  recordGuardBlock,
+  GUARD_BLOCKED_CODE,
+  GUARD_HINT,
+} from './ssh-guard-audit.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -239,23 +248,12 @@ function resolveSshSession(ctx, sessionId) {
   return service.getSshTerminalSession(sessionId, { scope: ctx.scope });
 }
 
-/** SSH 终端屏幕快照 → §4.4 D `ssh.snapshot` 的形状（与 `host/ssh-tool.js` 的 `screenPayload` 同义）。 */
-function screenPayload(snapshot, options = {}) {
-  return {
-    cols: Number.isInteger(snapshot?.cols) ? snapshot.cols : null,
-    rows: Number.isInteger(snapshot?.rows) ? snapshot.rows : null,
-    cursor: { x: Number.isInteger(snapshot?.cursor?.x) ? snapshot.cursor.x : 0, y: Number.isInteger(snapshot?.cursor?.y) ? snapshot.cursor.y : 0 },
-    altScreen: snapshot?.altScreen === true,
-    title: typeof snapshot?.title === 'string' ? snapshot.title : '',
-    lines: Array.isArray(snapshot?.lines) ? snapshot.lines.map((line) => String(line ?? '')) : [],
-    lineCount: Array.isArray(snapshot?.lines) ? snapshot.lines.length : 0,
-    totalLines: Number.isInteger(snapshot?.totalLines) ? snapshot.totalLines : 0,
-    truncated: snapshot?.truncated === true,
-    truncatedRows: Number.isInteger(snapshot?.truncatedRows) ? snapshot.truncatedRows : 0,
-    truncatedChars: snapshot?.truncatedChars === true,
-    ...options.maxRows === undefined ? {} : { maxRows: options.maxRows },
-    ...options.maxChars === undefined ? {} : { maxChars: options.maxChars },
-  };
+/** SSH 终端屏幕快照 → §4.4 D `ssh.snapshot` 的形状：直接复用工具面的 `screenPayload`。 */
+function snapshotPayload(session, snapshot, options = {}) {
+  return screenPayload(session, snapshot, {
+    maxRows: options.maxRows ?? DEFAULT_MAX_ROWS,
+    maxChars: options.maxChars ?? DEFAULT_MAX_CHARS,
+  });
 }
 
 /** 回退给失败信封的码族：SSH 终端动作只认 `ssh/*` + `session/*`（`main` 的同一份组合）。 */
@@ -1140,6 +1138,16 @@ async function runSshWrite(ctx) {
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : bytes.length;
     return ok({ bytesWritten });
   } catch (error) {
+    // 守卫命中：码与 details 原样透出（§4.6 M2），并补一行主机级审计（§6 守卫行）。
+    // 判命令仍是会话 + `ssh-command-guard.js` 的事，这里只记它已经给出的结论。
+    if (error?.code === GUARD_BLOCKED_CODE) {
+      await recordGuardBlock(ctx, {
+        action: ctx.action,
+        sessionId,
+        rule: error.details?.rule,
+        command: error.details?.command,
+      });
+    }
     // terminal/*（仲裁的 busy、守卫的 command-blocked）整族透传（§4.6 M2），
     // ssh/session 两族本来就在默认前缀清单里；守卫的 details（规则、提示）原样带出，
     // 与 `host/ssh-tool.js` 的 `operationFailure` 同一口径。
@@ -1160,18 +1168,23 @@ async function runSshExec(ctx) {
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
   const maxChars = ctx.params.maxChars ?? TIMEOUTS.SSH_EXEC_MAX_CHARS;
+  // 守卫是否命中由会话自己的迁移点记下（动作层不判命令）；先数一下，跑完只看增量。
+  const noticesBefore = guardNoticeCount(session);
   try {
     const outcome = await execCommand({
       session,
       command,
       timeoutMs: ctx.params.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
-      sentinel: ctx.params.sentinel,
+      sentinel: ctx.params.sentinel !== false,
+      sentinelText: typeof ctx.params.sentinel === 'string' ? ctx.params.sentinel : null,
       maxRows: DEFAULT_MAX_ROWS,
       maxChars,
       signal: ctx.signal,
     });
-    const screen = screenPayload(outcome.screen, { maxChars });
+    const screen = snapshotPayload(session, outcome.screen, { maxChars });
     return ok({
+      // PTY 合并流：stdout 就是这份有界屏幕的行，stderr 恒为空字符串（§4.4 D）。
+      // 动作层不许按标记区间重拼 stdout——那套区间逻辑只属于 `serial-cli-bridge.js`。
       stdout: screen.lines.join('\n'),
       stderr: '',
       exitCode: Number.isInteger(outcome.exitCode) ? outcome.exitCode : null,
@@ -1180,21 +1193,35 @@ async function runSshExec(ctx) {
       screen,
     });
   } catch (error) {
-    return failure(sshCode(error, 'ssh/exec-failed'), errorMessage(error));
+    // 守卫命中会把这次写折成“取消”，所以「被拦」只能从会话记下的那条结论读出来。
+    const blocked = guardBlockAfter(session, noticesBefore);
+    if (blocked !== null) {
+      await recordGuardBlock(ctx, { action: ctx.action, sessionId, rule: blocked, command });
+      return failure(GUARD_BLOCKED_CODE, `Blocked by ${blocked.id}: ${blocked.title}`, {
+        details: { rule: blocked, command, hint: GUARD_HINT },
+      });
+    }
+    return failure(
+      serviceErrorCode(error, 'ssh/exec-failed'),
+      operationErrorMessage(error),
+      error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
+    );
   }
 }
 
-/** `ssh.snapshot`（§4.4 D，M11）：形状与 `host/ssh-tool.js` 的 `screenPayload` 一致。 */
+/** `ssh.snapshot`（§4.4 D，M11/N14）：形状就是工具面的 `screenPayload`，`maxRows`/`maxChars` 透传。 */
 async function runSshSnapshot(ctx) {
-  const { sessionId, maxRows, maxChars } = ctx.params;
+  const { sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
   if (typeof session.getScreenSnapshot !== 'function') {
     return failure('ssh/screen-unavailable', `会话 ${sessionId} 没有终端屏幕`);
   }
+  const maxRows = ctx.params.maxRows ?? DEFAULT_MAX_ROWS;
+  const maxChars = ctx.params.maxChars ?? DEFAULT_MAX_CHARS;
   try {
     const snapshot = await session.getScreenSnapshot({ maxRows, maxChars });
-    return ok(screenPayload(snapshot, { maxRows, maxChars }));
+    return ok(snapshotPayload(session, snapshot, { maxRows, maxChars }));
   } catch (error) {
     return failure(sshCode(error, 'ssh/snapshot-failed'), errorMessage(error));
   }
@@ -1219,8 +1246,8 @@ async function runSshRead(ctx) {
     if (typeof session.getScreenSnapshot !== 'function') {
       return failure('ssh/screen-unavailable', `会话 ${sessionId} 没有终端屏幕`);
     }
-    const snapshot = await session.getScreenSnapshot({ maxRows: maxLines });
-    const screen = screenPayload(snapshot, { maxRows: maxLines });
+    const snapshot = await session.getScreenSnapshot({ maxRows: maxLines, maxChars: DEFAULT_MAX_CHARS });
+    const screen = snapshotPayload(session, snapshot, { maxRows: maxLines });
     return ok({ mode: 'screen', text: screen.lines.join('\n'), truncated: screen.truncated });
   } catch (error) {
     return failure(sshCode(error, 'ssh/read-failed'), errorMessage(error));
@@ -1243,7 +1270,7 @@ async function runSshWait(ctx) {
       maxChars: DEFAULT_MAX_CHARS,
       signal: ctx.signal,
     });
-    const screen = screenPayload(outcome.screen, { maxChars: DEFAULT_MAX_CHARS });
+    const screen = snapshotPayload(session, outcome.screen, { maxChars: DEFAULT_MAX_CHARS });
     return ok({ matched: true, text: screen.lines.join('\n'), elapsedMs: ctx.now() - startedAt });
   } catch (error) {
     return failure(sshCode(error, 'ssh/wait-failed'), errorMessage(error), { details: errorDetails(error) });

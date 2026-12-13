@@ -271,7 +271,7 @@ function normalizeCursor(snapshot) {
  * because a session (or test double) may return a larger raw screen. This
  * payload is reused by snapshot/read and by wait/exec results.
  */
-function screenPayload(session, snapshot, values) {
+export function screenPayload(session, snapshot, values) {
   const info = sessionInfo(session);
   const maxRows = values.maxRows ?? values.limit;
   const screenLines = Array.isArray(snapshot?.lines)

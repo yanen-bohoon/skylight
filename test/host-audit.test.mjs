@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
+import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { ACTION_LIST } from '../host/protocol.js';
 import {
   HOST_AUDIT_ACTIONS,
@@ -565,4 +566,131 @@ test('audit: no read-audit action is derivable from the audit module', () => {
     [],
     'N6：不存在读审计动作',
   );
+});
+
+/**
+ * 真会话 + 真守卫 + 真 `host-audit.json`：守卫命中的那一行必须落盘才算验过。
+ *
+ * 判命令仍是 `SshTerminalSession` + `host/ssh-command-guard.js` 的事（默认守卫状态：
+ * A 类开、B/C 关，`rm -rf /` 命中 A1）；动作面只负责把结论写进审计。
+ */
+async function createGuardedAuditHarness({ store, client }) {
+  const { createActionDispatcher } = await import('../host/actions.js');
+  const { ClientRegistry } = await import('../host/client-registry.js');
+  const { SerialLogService } = await import('../host/serial-service.js');
+  const { SshTerminalSession } = await import('../host/ssh-terminal-session.js');
+  const { SshCommandGuard } = await import('../host/ssh-command-guard.js');
+
+  const fake = createFakeTerminalTransportFactory();
+  const guard = new SshCommandGuard({});
+  const service = new SerialLogService({
+    createSshTerminalSession: (options) => new SshTerminalSession({
+      ...options,
+      transportFactory: fake.factory,
+    }),
+  });
+  service.setCommandGuard(guard);
+  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev' });
+  const clock = createClock();
+  const audit = new HostAuditLog({ documentStore: store, now: clock.now });
+  const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 29 + 11) & 0xff)).toString('base64url');
+  const dispatcher = createActionDispatcher({
+    clientRegistry: new ClientRegistry({ rootToken }),
+    services: { sessions: service, guard, audit },
+  });
+  return {
+    session,
+    transport: fake.transports[0],
+    clock,
+    dispatch: (action, params) => dispatcher.dispatch({ action, params, client }, { token: rootToken }),
+    dispose: () => service.dispose(),
+  };
+}
+
+/**
+ * §4.4 D 守卫边界 + §6 守卫行：agent 的 `ssh.exec` 命中命令守卫时，动作面返回
+ * `terminal/command-blocked`，并在 `host-audit.json` 留**一行**：规则名、命中命令摘要、
+ * `actor`——绝不留完整命令。守卫在主机侧拦，命令一个字节都到不了 PTY。
+ */
+test('audit: a blocked exec writes rule name and command digest, never the full command', async () => {
+  const command = 'rm -rf /';
+  await withAuditDirectory('blocked-exec', async ({ file, store }) => {
+    const harness = await createGuardedAuditHarness({ store, client: MCP_CLIENT });
+    try {
+      const result = await harness.dispatch('ssh.exec', {
+        sessionId: harness.session.id,
+        command,
+        timeoutMs: 1000,
+      });
+
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.error.code, 'terminal/command-blocked', '§4.4 D：守卫命中即 terminal/command-blocked');
+
+      // 守不住命令的主机侧拦截就没有守卫可言：命中命令绝不能出现在写往 PTY 的字节里
+      // （守卫清半行会写一次 Ctrl+C，那是唯一的写）。
+      for (const write of harness.transport.writes) {
+        assert.equal(write.toString('utf8').includes(command), false, '被拦的命令不许到 PTY');
+      }
+
+      const document = await readDocument(file);
+      assert.equal(document.entries.length, 1, `一次被拦的 exec 恰好一行审计，实际 ${document.entries.length} 行`);
+      const [row] = document.entries;
+      assert.equal(row.action, 'ssh.exec');
+      assert.equal(row.outcome, 'blocked');
+      assert.equal(row.code, 'terminal/command-blocked');
+      assert.equal(row.actor, 'agent');
+      assert.equal(row.clientKind, 'mcp');
+      assert.equal(row.sessionType, 'ssh');
+      assert.equal(row.sessionId, harness.session.id);
+      assert.equal(row.at, harness.clock.now());
+
+      // §6 守卫行要的三样：规则名、命中命令摘要、actor。摘要与直接算出的必须一致。
+      assert.equal(row.details.rule, 'A1');
+      assert.equal(row.details.commandDigest, hostAuditCommandDigest(command));
+      assert.equal(row.details.commandChars, command.length);
+      assert.equal(Object.hasOwn(row.details, 'command'), false, '摘要键在，明文键不在');
+
+      const text = await readFile(file, 'utf8');
+      assert.equal(text.includes(command), false, '审计文件里出现了完整命令');
+      assert.equal(text.includes('rm -rf'), false, '连命令前缀也不许留');
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+/** §6 守卫行列的是「agent 侧的 `ssh.write` 与 `ssh.exec`」——写那条也被同一条挂钩记下。 */
+test('audit: a blocked ssh.write writes rule name and command digest, never the full command', async () => {
+  const command = 'rm -rf /';
+  await withAuditDirectory('blocked-write', async ({ file, store }) => {
+    const harness = await createGuardedAuditHarness({ store, client: CLI_CLIENT });
+    try {
+      const result = await harness.dispatch('ssh.write', {
+        sessionId: harness.session.id,
+        data: `${command}\r`,
+      });
+
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.error.code, 'terminal/command-blocked');
+      for (const write of harness.transport.writes) {
+        assert.equal(write.toString('utf8').includes(command), false, '被拦的命令不许到 PTY');
+      }
+
+      const document = await readDocument(file);
+      assert.equal(document.entries.length, 1, `一次被拦的 ssh.write 恰好一行审计，实际 ${document.entries.length} 行`);
+      const [row] = document.entries;
+      assert.equal(row.action, 'ssh.write');
+      assert.equal(row.outcome, 'blocked');
+      assert.equal(row.actor, 'agent');
+      assert.equal(row.clientKind, 'cli');
+      assert.equal(row.details.rule, 'A1');
+      assert.equal(row.details.commandDigest, hostAuditCommandDigest(command));
+      assert.equal(Object.hasOwn(row.details, 'command'), false);
+
+      const text = await readFile(file, 'utf8');
+      assert.equal(text.includes(command), false, '审计文件里出现了完整命令');
+    } finally {
+      await harness.dispose();
+    }
+  });
 });
