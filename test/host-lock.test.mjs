@@ -7,7 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PROTOCOL_VERSION } from '../host/protocol.js';
+import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { HostEvents } from '../host/host-events.js';
@@ -193,7 +193,7 @@ async function lockDir(t) {
   return resolveLockPaths({ directory: root, instance: `u5-${process.pid}-${instanceSeq}` });
 }
 
-test('lock: a live hello means never spawn a second host', async (t) => {
+test('hello: a live answer means never spawn a second host', async (t) => {
   if (!(await requiresNamedPipe())) return skipPipe(t);
   const env = fixture();
   const paths = await lockDir(t);
@@ -215,7 +215,7 @@ test('lock: a live hello means never spawn a second host', async (t) => {
   assert.equal(result.hello.state, 'running');
 });
 
-test('lock: pid dead is takeable after one hello retry', async (t) => {
+test('takeover: dead pid is takeable after exactly one hello retry', async (t) => {
   const env = fixture();
   const paths = await lockDir(t);
   // 锁主人（pid 9001）留下线索与发现文件后死了；管道上没有任何人。
@@ -263,7 +263,7 @@ test('lock: pid dead is takeable after one hello retry', async (t) => {
   assert.equal(result.takeover, true);
   await childHealth?.close();
 });
-test('lock: takeover needs all three conditions, else host/already-running', async (t) => {
+test('takeover: all three conditions or host/already-running', async (t) => {
   if (!(await requiresNamedPipe())) return skipPipe(t);
   const env = fixture();
   const base = {
@@ -352,7 +352,7 @@ test('lock: takeover needs all three conditions, else host/already-running', asy
   }
 });
 
-test('lock: hello never returns the token', async (t) => {
+test('hello: never returns the token', async (t) => {
   if (!(await requiresNamedPipe())) return skipPipe(t);
   const env = fixture();
   const paths = await lockDir(t);
@@ -381,7 +381,7 @@ test('lock: hello never returns the token', async (t) => {
   assert.match(acquired.hello.discoveryFile, /host-777-a1b2c3d4\.json$/, '只给"通告文件在哪"');
 });
 
-test('lock: spawn exit 2 means another instance won, attach instead', async (t) => {
+test('spawn: exit 2 means another instance won the lock, attach instead', async (t) => {
   const env = fixture();
   const paths = await lockDir(t);
   let spawns = 0;
@@ -423,7 +423,7 @@ test('lock: the child subscription sees exit and the stderr tail', async () => {
   assert.equal(scope.tail, 'boot: cannot bind COM3');
 });
 
-test('lock: spawn exit 1 is host/start-failed with the stderr tail', async (t) => {
+test('exit 1 is host/start-failed with the stderr tail', async (t) => {
   const paths = await lockDir(t);
   // 按协调者指示：exit 分支只认真子进程（评审 B1/B2 的真相在真 ChildProcess 上）。
   if (!(await spawnUsable())) return skipSpawn(t);
@@ -446,7 +446,7 @@ test('lock: spawn exit 1 is host/start-failed with the stderr tail', async (t) =
   assert.match(result.error.message, /boot: cannot bind COM3$/, 'P12 要显示 stderr 的最后一行');
 });
 
-test('lock: 60s without ready is host/start-timeout', async (t) => {
+test('ready: 60s without ready is host/start-timeout', async (t) => {
   const env = fixture();
   const paths = await lockDir(t);
   const result = await acquireInstance({
@@ -699,7 +699,7 @@ function shutdownFixture({ entries = [], now = () => 1_000_000, warn = () => {} 
 const framesOf = (events) => events.frames.filter((frame) => frame.type === 'host.stopping' || frame.type === 'host.stopped');
 const dataOf = (events, type) => events.frames.filter((frame) => frame.type === type).map((frame) => frame.data);
 
-test('shutdown: S2 rejects agent clients with host/human-only', async () => {
+test('shutdown: S2 requires kind shell, otherwise host/human-only', async () => {
   const env = fixture();
   const { shutdown, events } = shutdownFixture({ now: env.now });
   for (const kind of ['mcp', 'cli']) {
@@ -751,7 +751,7 @@ test('shutdown: sessions close in reverse openedAt order and E2 totals are monot
   assert.equal(lifecycle.at(-1), 'host.stopped', '先发 host.stopped 再关 socket');
 });
 
-test('shutdown: 60s cap sends host.stopped{reason:\'shutdown-timeout\'} and still exits 0', async () => {
+test('shutdown: 60s cap sends reason shutdown-timeout, keeps public states unchanged, audits abandoned', async () => {
   const env = fixture();
   // openedAt 更早的 stuck 排在关闭队列末尾：慢会话不挡住别的会话，最后 60s 预算由它耗尽。
   const stuck = sessionEntry({ id: 'stuck', openedAt: 10 });
@@ -918,7 +918,8 @@ test('main: migration runs before the lock and before any route', async (t) => {
   assert.equal(typeof host.events.publish, 'function');
 });
 
-test('main: host.lock.json is a post-mortem clue only', async (t) => {
+test('lock file: deleted on normal exit, kept on crash, always parseable JSON', async (t) => {
+  // 正常退出：`createMainHost` 的收尾删锁与发现文件。
   const root = await mainRoot(t);
   const paths = resolveLockPaths({ directory: root.directory });
   const host = await createMainHost({
@@ -930,13 +931,53 @@ test('main: host.lock.json is a post-mortem clue only', async (t) => {
     warn: () => {},
   });
   t.after(() => host.dispose());
+  // 锁文件是事后线索：`{v,pid,pipe,discoveryFile,startedAt}`，任何时候都能解析。
   const lock = JSON.parse(readFileSync(paths.lockFile, 'utf8'));
   assert.deepEqual(Object.keys(lock).sort(), ['discoveryFile', 'pid', 'pipe', 'startedAt', 'v']);
   assert.equal(lock.v, 1);
   assert.equal(lock.pid, process.pid);
   assert.equal(lock.pipe, paths.pipe);
   assert.match(lock.discoveryFile, /host-\d+-[0-9a-z]+\.json$/, '线索里指向本进程那份发现文件');
+  const result = await host.runShutdown({ kind: 'shell' }, { reason: 'user', sleep: async () => {} });
+  assert.equal(result.exitCode, 0);
+  assert.equal(existsSync(paths.lockFile), false, '正常退出删 host.lock.json');
+  assert.equal(existsSync(lock.discoveryFile), false, '正常退出清发现文件');
 
+  // 崩溃（没有走任何收尾）：锁文件留着，且仍是可解析的 JSON——下一任接管靠它判死。
+  if (!(await spawnUsable())) return skipSpawn(t);
+  const crashLock = join(root.directory, 'crash.lock.json');
+  const script = `import { writeLockFile } from ${JSON.stringify(new URL('../app/lock.mjs', import.meta.url).href)};
+await writeLockFile(${JSON.stringify(crashLock)}, { pid: process.pid, pipe: 'crash-pipe', discoveryFile: 'crash.json', startedAt: 1 });
+process.exit(7);`;
+  const child = nodeSpawn(process.execPath, ['--input-type=module', '-e', script], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const code = await new Promise((resolve) => child.once('exit', resolve));
+  assert.equal(code, 7, '崩溃用例的子进程以非零码退出（没有执行收尾）');
+  const crashed = JSON.parse(readFileSync(crashLock, 'utf8'));
+  assert.equal(crashed.v, 1);
+  assert.equal(crashed.pipe, 'crash-pipe');
+  assert.notEqual(crashed.pid, process.pid, '锁里是崩溃进程自己的 pid');
+  assert.equal(typeof crashed.startedAt, 'number');
+  if (process.platform !== 'win32') {
+    const { statSync } = await import('node:fs');
+    assert.equal(statSync(crashLock).mode & 0o777, 0o600, '锁文件 0600（同发现文件）');
+  }
+});
+
+test('shutdown: S4 sends host/stopped before closing sockets and exits 0', async (t) => {
+  const root = await mainRoot(t);
+  const paths = resolveLockPaths({ directory: root.directory });
+  const host = await createMainHost({
+    ...root,
+    shellMode: 'auto',
+    migrate: async () => ({ skipped: true, warnings: [] }),
+    acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
+    listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
+    warn: () => {},
+  });
+  t.after(() => host.dispose());
   const emitted = [];
   const publish = host.events.publish.bind(host.events);
   // 记录"发 E3"与"关 socket"的先后：壳要靠 E3 关窗口（S5）。
@@ -946,10 +987,41 @@ test('main: host.lock.json is a post-mortem clue only', async (t) => {
   host.server.close = async () => { closedAt = emitted.length; await innerClose(); };
   const result = await host.runShutdown({ kind: 'shell' }, { reason: 'user', sleep: async () => {} });
   assert.equal(result.exitCode, 0);
-  assert.equal(existsSync(paths.lockFile), false, '正常退出删 host.lock.json');
-  assert.equal(existsSync(lock.discoveryFile), false, '正常退出清发现文件');
   assert.equal(emitted.at(-1), 'host.stopped', '先发 host.stopped');
   assert.equal(closedAt, emitted.length, '再关 socket');
+  assert.equal(existsSync(paths.lockFile), false);
+});
+
+test('ready: waiting means hello running plus /health same pid and protocol', async (t) => {
+  // L3/L4：ready 三证缺一不可——hello.state='running'、/health 报同一个 pid、protocol 相同。
+  const root = await mkdtemp(join(tmpdir(), 'u5-ready-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const token = token43(11);
+  const health = await fakeHealth(t, { pid: 2468 });
+  const discoveryFile = join(root, 'host-2468-eeee5555.json');
+  await writeFile(discoveryFile, JSON.stringify({ v: 1, pid: 2468, url: health.url, token, protocol: PROTOCOL_VERSION }));
+  const hello = { pid: 2468, state: 'running', protocol: PROTOCOL_VERSION };
+  const base = { url: health.url, discoveryFile, mustRegister: true, sleep: async () => {} };
+
+  const ready = await waitForHost({ ...base, hello });
+  assert.equal(ready.ok, true, '/health 同 pid + hello running + protocol 相同 → ready');
+  assert.equal(ready.discovery.token, token);
+
+  // 缺证 1：hello 还没说 running。
+  const starting = await waitForHost({ ...base, hello: { ...hello, state: 'starting' } });
+  assert.equal(starting.ok, false);
+  assert.equal(starting.error.details.reason, 'not-running');
+
+  // 缺证 2：protocol 不是启动器要的那一版。
+  const mismatched = await waitForHost({ ...base, hello: { ...hello, protocol: PROTOCOL_VERSION + 1 } });
+  assert.equal(mismatched.ok, false);
+  assert.equal(mismatched.error.code, 'host/protocol-mismatch');
+
+  // 缺证 3：/health 报的是另一个 pid（两个主机，不是一个）。
+  const healthOther = await fakeHealth(t, { pid: 9753 });
+  const otherPid = await waitForHost({ ...base, url: healthOther.url, hello });
+  assert.equal(otherPid.ok, false);
+  assert.equal(otherPid.error.details.reason, 'pid-mismatch');
 });
 
 test('launch: discovery file carries the root token and a live /health', async (t) => {
@@ -998,13 +1070,15 @@ test('launch: discovery file carries the root token and a live /health', async (
   assert.equal(ready.discovery.token, token, 'root token 只从发现文件拿（L5）');
 
   // 发现文件缺失但 /health 活着：等 1s 重读，仍缺 → host/start-failed（"起来了但没发通告"）。
+  const waits = [];
   const missing = await waitForHost({
     url: health.url,
     hello,
     mustRegister: true,
     discoveryFile: join(root.directory, 'nope.json'),
-    sleep: async () => {},
+    sleep: async (ms) => { waits.push(ms); },
   });
+  assert.deepEqual(waits, [TIMEOUTS.DISCOVERY_REREAD_MS], '缺失时按契约重读一次，间隔 1s（不是零延迟的两次读）');
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, 'host/start-failed');
   assert.match(missing.error.message, /通告/);

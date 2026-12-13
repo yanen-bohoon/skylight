@@ -32,6 +32,7 @@ import {
   SSH_TERMINAL_STREAM_PATH as SSH_STREAM_PATH_SOURCE,
 } from '../host/stream-paths.js';
 import { ACTION_PARAMS, createActionDispatcher } from '../host/actions.js';
+import { ERROR_CODE_FAMILIES, SERVICE_ERROR_PREFIXES } from '../host/operation-result.js';
 import {
   actionHttpStatus,
   clientTokenOf,
@@ -481,7 +482,7 @@ test('protocol: envelope keys and failure shape', () => {
   assert.equal(TOKEN_QUERY, 'token');
 });
 
-test('protocol: PROTOCOL_VERSION is 2 and MCP protocolVersion is a date string', () => {
+test('protocol: PROTOCOL_VERSION is 2', () => {
   assert.equal(PROTOCOL_VERSION, 2);
   assert.ok(Array.isArray(MCP_PROTOCOL_VERSIONS), 'MCP 协议版本是日期串列表，不是单个数字');
   assert.ok(MCP_PROTOCOL_VERSIONS.length > 0);
@@ -494,6 +495,46 @@ test('protocol: PROTOCOL_VERSION is 2 and MCP protocolVersion is a date string',
   const source = stripComments(readFileSync(path.join(ROOT, 'host/protocol.js'), 'utf8'));
   const numericTwos = [...source.matchAll(/(?<![\w./'"-])2(?![\w./'"-])/g)].map((match) => match[0]);
   assert.equal(numericTwos.length, 1, `host/protocol.js 里只许有一处独立整数 2（PROTOCOL_VERSION），实际 ${numericTwos.length} 处`);
+});
+
+/** §4.6：前缀清单是"哪些码算宿主自己的"，v2 在 `main` 的 7 个之后补 `host/`、`logs/`。 */
+test('errors: SERVICE_ERROR_PREFIXES is exactly the 9 frozen prefixes in order', () => {
+  assert.deepEqual([...SERVICE_ERROR_PREFIXES], [
+    'session/', 'port/', 'device/', 'ssh/', 'terminal/', 'flash/', 'tool/', 'host/', 'logs/',
+  ], 'main 的 7 个保序，v2 只追加 host/ 与 logs/；cli/ 不进主机前缀清单');
+});
+
+/** §4.6：族表只新增 host/logs 两个键；terminal/flash/tool 整族透传，不建键。 */
+test('errors: ERROR_CODE_FAMILIES has exactly 6 keys', () => {
+  assert.deepEqual(Object.keys(ERROR_CODE_FAMILIES).sort(), ['device', 'host', 'logs', 'port', 'session', 'ssh']);
+  assert.deepEqual(ERROR_CODE_FAMILIES.host, ['host/']);
+  assert.deepEqual(ERROR_CODE_FAMILIES.logs, ['logs/']);
+  for (const family of ['session', 'ssh', 'device', 'port']) {
+    assert.deepEqual(ERROR_CODE_FAMILIES[family], [`${family}/`], 'main 的四个键一个字都不改');
+  }
+});
+
+/** §4.6：v2 的 9 个新码全在 host/ 族；此外只有主机内部的 host/internal（500），不得再长新码。 */
+test('errors: the 9 host/* codes are the full new set', () => {
+  const frozen = [
+    'not-running', 'start-failed', 'start-timeout', 'already-running', 'shutting-down',
+    'human-only', 'unauthorized', 'shell-failed', 'protocol-mismatch',
+  ];
+  // 从真实产品源码里收码（去注释），不是把表再抄一遍：谁在动作面/组合根/代理里凭空造第 10 个
+  // host/* 码，这里就红。`host/internal` 是主机缺陷的 500 兜底，不在 §4.6 的 9 个契约码里。
+  const found = new Set();
+  for (const file of [
+    ...listSource(path.join(ROOT, 'host')),
+    ...listSource(path.join(ROOT, 'app')),
+    ...listSource(path.join(ROOT, 'mcp')),
+    ...listSource(path.join(ROOT, 'shell')),
+    ...listSource(path.join(ROOT, 'client-src')),
+    path.join(ROOT, 'index.js'),
+  ]) {
+    const text = stripComments(readFileSync(file, 'utf8'));
+    for (const match of text.matchAll(/'host\/([a-z][a-z-]*)'/g)) found.add(match[1]);
+  }
+  assert.deepEqual([...found].sort(), [...frozen, 'internal'].sort(), 'host/ 族 = 9 个契约码 + internal 兜底，一个不多一个不少');
 });
 
 test('protocol: stream paths come from stream-paths.js', () => {
@@ -586,7 +627,7 @@ test('registry: actions.js registers exactly the 39 names from protocol.js', () 
 });
 
 /** G4：另一个方向——不许有第 40 个动作（§4.4 表外的东西）。 */
-test('registry: no action is registered that is absent from §4.4', async () => {
+test('registry: actions.js registry equals the §4.4 list, both directions (G4)', async () => {
   const { dispatcher } = assembly();
   const extra = dispatcher.actions().filter((action) => !SPEC_ACTION_NAMES.includes(action));
   assert.deepEqual(extra, [], 'G4：登记表与 §4.4 必须双向一一对应');
@@ -656,6 +697,195 @@ test('params: 39 actions parse exactly the frozen param names (table-driven)', (
   }
 });
 
+/** §4.4 "返回 value" 列：逐动作手抄的键集合（不是从实现再抄一份）。 */
+const SPEC_ACTION_RETURNS = Object.freeze({
+  'host.status': ['host', 'sessions'],
+  'host.shutdown': ['accepted', 'total'],
+  'host.window.show': ['open', 'spawned', 'attached'],
+  'sessions.list': ['projectKey', 'sessions'],
+  'sessions.get': ['session'],
+  'sessions.activate': ['activeSessionId', 'unreadCleared'],
+  'sessions.rename': ['session'],
+  'sessions.close': ['sessionId', 'closed'],
+  'sessions.retry': ['session'],
+  'serial.open': ['session'],
+  'serial.write': ['sessionId', 'bytesWritten'],
+  'serial.read': ['text', 'nextCursor', 'lineCount', 'totalLines', 'dropped'],
+  'serial.snapshot': ['lines', 'stats'],
+  'serial.flash': null, // 现有 flash-tool.execute 结果原样
+  'ssh.open': ['session'],
+  'ssh.write': ['bytesWritten'],
+  'ssh.exec': ['stdout', 'stderr', 'exitCode', 'exitCodeKnown', 'completion', 'screen'],
+  'ssh.snapshot': ['cols', 'rows', 'cursor', 'altScreen', 'title', 'lines', 'lineCount', 'totalLines',
+    'truncated', 'truncatedRows', 'truncatedChars', 'maxRows', 'maxChars'],
+  'ssh.read': ['mode', 'text', 'truncated'],
+  'ssh.wait': ['matched', 'text', 'elapsedMs'],
+  'ssh.interrupt': ['ctrlC'],
+  'ssh.resize': ['cols', 'rows'],
+  'logs.sessions': ['sessions'],
+  'logs.read': null, // archive.read(…) 原样
+  'logs.prune': null, // SerialLogArchive.prune() summary 原样
+  'logs.settings': ['settings'],
+  'ssh.archive.get': ['archive'],
+  'ssh.archive.now': ['archived', 'sessionId', 'name', 'lines'],
+  'ports.list': ['ports'],
+  'ssh.profiles.list': ['profiles', 'hostKeyChanges', 'hostKeyPolicy'],
+  'ssh.profiles.create': ['profile'],
+  'ssh.profiles.update': ['profile'],
+  'ssh.profiles.delete': ['id', 'deleted', 'keyId', 'keyCleanup', 'keyDeleted', 'keyRetained'],
+  'ssh.profiles.repair': ['profile'],
+  'ssh.profiles.rotate': ['profile'],
+  'ssh.profiles.audit': ['events'],
+  'ssh.guard.get': ['guard'],
+  'ssh.guard.set': ['guard'],
+  'ssh.hostkey.changes': ['changes'],
+});
+
+const RETURN_PARAMS = Object.freeze({
+  'host.shutdown': { reason: 'user' },
+  'sessions.get': { sessionId: 's1' },
+  'sessions.activate': { sessionId: 's1' },
+  'sessions.rename': { sessionId: 's1', name: 'n' },
+  'sessions.close': { sessionId: 's1' },
+  'sessions.retry': { sessionId: 's1' },
+  'serial.open': { path: 'COM3' },
+  'serial.write': { sessionId: 's1', data: 'x' },
+  'serial.read': { sessionId: 's1' },
+  'serial.snapshot': { sessionId: 's1' },
+  'serial.flash': { action: 'probe', portPath: 'COM3' },
+  'ssh.open': { host: 'dev.example', user: 'dev' },
+  'ssh.write': { sessionId: 's1', data: 'x' },
+  'ssh.exec': { sessionId: 's1', command: 'ls', sentinel: false },
+  'ssh.snapshot': { sessionId: 's1' },
+  'ssh.read': { sessionId: 's1', mode: 'screen' },
+  'ssh.wait': { sessionId: 's1', pattern: 'ready' },
+  'ssh.interrupt': { sessionId: 's1' },
+  'ssh.resize': { sessionId: 's1', cols: 80, rows: 24 },
+  'logs.read': { sessionId: 's1' },
+  'logs.prune': { days: 1, dryRun: true },
+  'ssh.archive.get': { sessionId: 's1' },
+  'ssh.archive.now': { sessionId: 's1' },
+  'ssh.profiles.update': { profileId: 'p1', patch: { name: 'n' } },
+  'ssh.profiles.delete': { profileId: 'p1' },
+  'ssh.profiles.repair': { profileId: 'p1' },
+  'ssh.profiles.rotate': { profileId: 'p1' },
+});
+
+/** 一次成功动作的装配：真分派器 + 只回答契约形状的服务替身（替身只提供数据，不重演动作逻辑）。 */
+function returnShapeAssembly(action) {
+  const sessionType = action.startsWith('ssh.') ? 'ssh' : 'serial';
+  const state = action === 'sessions.retry' ? 'error' : 'open';
+  const projection = {
+    id: 's1', sessionType, kind: 'native', name: 's1 #1', project: 'uncategorized', agent: '',
+    openedBy: 'agent', openedAt: 1, state, active: false, unread: false, presence: 'online',
+    path: 'COM3', baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, flow: 'none', rts: false, dtr: false,
+    ...sessionType === 'ssh' ? { host: 'dev.example', user: 'dev', port: 22 } : {},
+  };
+  const screen = {
+    cols: 80, rows: 24, cursor: { x: 0, y: 0 }, altScreen: false, title: '',
+    // 最后一行同时满足 exec 的默认提示符与 wait 的 pattern。
+    lines: ['ready $ '], lineCount: 1, totalLines: 1, truncated: false, truncatedRows: 0, truncatedChars: false,
+  };
+  const serialSession = {
+    getInfo: () => ({ id: 's1', path: 'COM3', baudRate: 115200, state: 'connected' }),
+    getStats: () => ({ totalLines: 1, bytes: 6 }),
+    getSnapshot: () => ({ lines: [{ text: 'hello' }] }),
+    getState: () => 'connected',
+    async write() { return { bytesWritten: 1 }; },
+  };
+  const sshSession = {
+    id: 's1',
+    getState: () => 'connected',
+    getInfo: () => ({ id: 's1', cols: 80, rows: 24, host: 'dev.example', user: 'dev', port: 22 }),
+    getShellIntegrationState: () => null,
+    getSnapshot: () => ({ lines: [{ text: 'hello' }] }),
+    getScreenSnapshot: async () => screen,
+    subscribeOutput(handler) { queueMicrotask(() => handler({ type: 'output' })); return () => {}; },
+    async write() { return { bytesWritten: 1 }; },
+    getBlockedNotices: () => [],
+    getBlockedNoticeSeq: () => 0,
+  };
+  let active = null;
+  const pruneSummary = {
+    scanned: 0, deleted: 0, keptActive: 0, keptUnfinished: 0, keptRetained: 0, crashed: 0, evicted: 0,
+    removed: [], freedBytes: 0, projectBytes: 0, capacityBytes: 0, overCapacityBytes: 0, errors: [],
+    days: 1, dryRun: true,
+  };
+  const services = {
+    sessions: {
+      listSessions: () => [{ ...projection }],
+      listOpenSessionIds: () => [],
+      getSession: () => serialSession,
+      getSshTerminalSession: () => sshSession,
+      findSerialSession: () => null,
+      async open() { return { getInfo: () => ({ id: 's1', path: 'COM3', baudRate: 115200 }) }; },
+      async write() { return { bytesWritten: 1 }; },
+      async retry() { return { getInfo: () => ({ id: 's1', path: 'COM3' }) }; },
+      async close() { return true; },
+      renameSession: () => true,
+      activeSessions: { current: () => active, select: (_scope, value) => { active = value; } },
+      async writeTerminalInput() { return { bytesWritten: 1 }; },
+      resizeTerminal: () => ({ cols: 80, rows: 24 }),
+      async getSshTerminalArchive() { return { sessionId: 's1', projectKey: 'uncategorized', name: 'box' }; },
+      async archiveSshTerminal() { return { name: 'box', lines: ['a', 'b'] }; },
+    },
+    ssh: { async open() { return { getInfo: () => ({ id: 's1' }) }; } },
+    flash: { async execute() { return { ok: true, action: 'probe', chip: 'esp32' }; } },
+    audit: { async recordBestEffort() {} },
+    logs: {
+      archive: {
+        listSessions: () => [{ id: 'log1' }],
+        settings: { retainDays: 7 },
+        async read() { return { lines: ['x'], nextOffset: 1, truncated: false }; },
+        async prune() { return pruneSummary; },
+      },
+    },
+    profiles: {
+      async list() { return { profiles: [], hostKeyChanges: [], hostKeyPolicy: 'dev-auto' }; },
+      async create() { return { id: 'p1' }; },
+      async update() { return { id: 'p1' }; },
+      async delete() { return { id: 'p1', deleted: true, keyId: null, keyCleanup: 'none', keyDeleted: false, keyRetained: false }; },
+      async repair() { return { id: 'p1' }; },
+      async rotate() { return { id: 'p1' }; },
+      async listAudit() { return []; },
+      async listHostKeyChanges() { return []; },
+    },
+    guard: { snapshot: () => ({ A: true }), update: () => ({ A: true }) },
+    catalog: { async list() { return [{ path: 'COM3' }]; } },
+  };
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services,
+    bindings: {
+      hostStatus: () => ({ state: 'running', pid: 1, startedAt: 1, version: '0.4.0' }),
+      shutdown: async () => ({ ok: true, value: { accepted: true, total: 0 } }),
+      show: () => ({ open: true, spawned: false, attached: true }),
+    },
+  });
+  return { dispatcher, expected: SPEC_ACTION_RETURNS[action], services };
+}
+
+/** C8：39 个动作的 `value` 键逐一对上 §4.4 的"返回"列（表驱动）。 */
+test('returns: value keys match the frozen return shape per action (table-driven)', async () => {
+  assert.deepEqual(Object.keys(SPEC_ACTION_RETURNS).sort(), [...SPEC_ACTION_NAMES].sort(), '每个动作都要有返回形状登记');
+  for (const action of SPEC_ACTION_NAMES) {
+    const { dispatcher, expected } = returnShapeAssembly(action);
+    const result = await dispatcher.dispatch(
+      { action, params: RETURN_PARAMS[action] ?? {}, client: { kind: 'shell', pid: 1 } },
+      { token: ROOT_TOKEN },
+    );
+    assert.equal(result.ok, true, `${action} 必须成功：${JSON.stringify(result.error)}`);
+    if (expected === null) {
+      // 原样透传的动作：`serial.flash` 直接把 `flash-tool.execute` 的结果当信封交回（不另包 value），
+      // `logs.read` / `logs.prune` 由处理器包成 `{ok, value}`。这里只断言动作成功，字段归服务契约。
+      assert.equal(result.ok, true, `${action} 必须成功`);
+      continue;
+    }
+    assert.deepEqual(Object.keys(result.value).sort(), [...expected].sort(), `${action} 的 value 键必须与 §4.4 一致`);
+  }
+});
+
 /**
  * §4.4 C：`serial.open` 的词汇表是 `parseSerialOpenOptions` **一个字段都不改**，动作层只多
  * 一个可选 `name`（U1）。这张表是那一行的逐字复述，比对的另一头是动作面的参数表 + 词表本身。
@@ -668,7 +898,7 @@ const SERIAL_OPEN_SPEC_PARAMS = Object.freeze([
 /** `parseSerialOpenOptions` 认得的键（词表自己那一份，不许被动作层加宽）。 */
 const SLEEP_NO_SLEEP = Object.freeze([...SERIAL_OPEN_SPEC_PARAMS]);
 
-test('serial.open: params match §4.4 C exactly, name is the only added key', async () => {
+test('open: name is the only added open param; project and agent are not params', async () => {
   const table = ACTION_PARAMS['serial.open'];
   const declared = Object.keys(table);
   // ① 动作面的参数表 = 词汇表的键 + `name`，顺序与 §4.4 C 表一致，一个不多一个不少。
@@ -939,7 +1169,7 @@ test('sessions.rename: emits E11 session.renamed from the real bus, and not on a
 });
 
 /** B1：参数缺/形状错只有一个码，`host/validation-failed` 不得存在。 */
-test('params: any missing or malformed param is session/validation-failed, never host/validation-failed', async () => {
+test('validation: any bad param is session/validation-failed, host/validation-failed never exists', async () => {
   assert.equal(VALIDATION_FAILED_CODE, 'session/validation-failed');
   // 没接线的地方不许假装成功：处理器缺席 → 明确的 host/internal 失败。
   // 这里用**参数合法但确实没有绑定**的动作（关闭流程 / 起窗都要组合根注入）；
@@ -1172,7 +1402,7 @@ test('scope: level session is rejected with session/validation-failed (Δ1)', as
 });
 
 /** §4.1 v5-3：`clientTokenOf` 只提取、不校验、不抛；`/rpc` 取头、WS 取查询串。 */
-test('token: clientTokenOf extracts only, /rpc header and ?token= for events', () => {
+test('token: clientTokenOf extracts only, /rpc header and ?token= for events and mcp', () => {
   // 这个辅助函数在本仓库只该有一份：`host/client-registry.js` 没挂在注册表上，
   // `host/host-server.js` 里那份是纯读取，两者判据一致、都以"缺失 = undefined"作答。
   const headerRequest = { headers: { 'x-io-workbench-token': 'abc' }, url: '/rpc' };
@@ -1448,7 +1678,7 @@ test('envelope: /health is open, /rpc needs a token, /events upgrades with ?toke
  * 这是既有实现的护栏测试（U21 验收）：`waitForHost` 不为它改动，只用一条用例保证
  * "协议不同"不会被顺手放宽成"先探 /health 再说"。
  */
-test('protocol mismatch is rejected with host/protocol-mismatch and both versions in the message', async () => {
+test('protocol: version mismatch is host/protocol-mismatch with both versions in the message', async () => {
   const { waitForHost } = await import('../app/launch.mjs');
   const hostProtocol = PROTOCOL_VERSION + 1;
   const result = await waitForHost({
@@ -1950,7 +2180,7 @@ test('logs.settings: value is wrapped in {settings}', async () => {
   }
 });
 
-test('ssh.profiles.list: returns profiles + hostKeyChanges + hostKeyPolicy', async () => {
+test('ssh.profiles.list/delete/audit: return keys equal main', async () => {
   const fixture = profileFixture();
   await fixture.profileStore.create('project-a', {
     alias: '温控板',
@@ -1972,9 +2202,10 @@ test('ssh.profiles.list: returns profiles + hostKeyChanges + hostKeyPolicy', asy
   assert.deepEqual(result.value.hostKeyChanges, []);
   assert.equal(result.value.profiles.length, 1);
   assert.equal(result.value.profiles[0].keyStatus, 'external');
-});
 
-test('ssh.profiles.delete: returns id, deleted, keyId, keyCleanup, keyDeleted, keyRetained', async () => {
+  // ---- delete：返回键就是 profileStore.delete() 原样（参数叫 profileId，返回键叫 id）。----
+  {
+
   const fixture = profileFixture();
   const created = await fixture.profileStore.create('project-a', {
     alias: 'board',
@@ -2002,9 +2233,11 @@ test('ssh.profiles.delete: returns id, deleted, keyId, keyCleanup, keyDeleted, k
   const again = await callAction(assemblyResult, 'ssh.profiles.delete', { projectKey: 'project-a', profileId: created.id });
   assert.equal(again.ok, false);
   assert.equal(again.error.code, 'ssh/profile-not-found', '再删一次就是 not-found（不假装成功）');
-});
 
-test('ssh.profiles.audit: returns events', async () => {
+  }
+  // ---- audit：返回只有 events（不是 audits / entries）。----
+  {
+
   const fixture = profileFixture();
   await fixture.audit.record({ type: 'ssh/profile-created', projectKey: 'uncategorized', profileId: 'profile-a', result: 'succeeded' });
   await fixture.audit.record({ type: 'ssh/profile-deleted', projectKey: 'uncategorized', profileId: 'profile-a', result: 'succeeded' });
@@ -2022,6 +2255,7 @@ test('ssh.profiles.audit: returns events', async () => {
     'limit 默认 100、新→旧',
   );
   assert.deepEqual(result.value, { events: await fixture.profiles.listAudit({ projectKey: 'uncategorized' }) });
+  }
 });
 
 test('ssh.profiles.*: no action rewrites ssh/profile-store-* into ssh/profile-operation-failed', async () => {

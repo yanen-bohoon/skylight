@@ -6,6 +6,7 @@ import { ACTION_PARAMS } from '../host/actions.js';
 import { ACTION_LIST, EVENT_NAMES } from '../host/protocol.js';
 import {
   compositionRootViolations,
+  importSpecifiers,
   layerViolations,
   latestSerialSessionViolations,
   mcpHostImportViolations,
@@ -264,6 +265,34 @@ test('G3 不误伤：组合根里的三处 new 与散文里提到的类名都绿
     compositionRootViolations("const key = 'SerialLogService';\nexport const handle = module[key];", 'host/stream.js').length,
     1,
     '整串等于类名就是动态取类',
+  );
+});
+
+test('G3 变异：已登记的债按构造次数比对，多一处或少一处都红', () => {
+  const once = "import { SessionRegistry } from './session-registry.js';\nexport class SerialLogService {}\n#registry = new SessionRegistry();";
+  assert.deepEqual(compositionRootViolations(once, 'host/serial-service.js'), [], '登记 ×1、实际 ×1 必须绿');
+  const twice = `${once}\nconst rogue = new SessionRegistry();`;
+  const offenders = compositionRootViolations(twice, 'host/serial-service.js');
+  assert.ok(offenders.length > 0, '文件内多构造一处 = 债的次数对不上，必须红');
+  assert.match(offenders.join('\n'), /×2，登记 ×1/);
+  const zero = "import { SessionRegistry } from './session-registry.js';\nexport class SerialLogService {}\n";
+  assert.ok(compositionRootViolations(zero, 'host/serial-service.js').length > 0, '构造点被删掉 = 该销账，必须红');
+});
+
+test('解码器边界：说明符外层多包一层括号也要剥掉', () => {
+  for (const source of [
+    "await import(('../host/serial-service.js'));",
+    "const x = require((\"../host/serial-service.js\"));",
+    "await import(new URL(('file:///srv/host/serial-service.js')));",
+  ]) {
+    assert.ok(
+      importSpecifiers(source).some((specifier) => specifier.includes('serial-service.js')),
+      `说明符没剥掉外层括号：${source}`,
+    );
+  }
+  assert.ok(
+    mcpHostImportViolations("await import(('../host/serial-service.js'));", 'mcp/proxy.mjs').length > 0,
+    'G2 判据同样看到剥括号后的说明符',
   );
 });
 

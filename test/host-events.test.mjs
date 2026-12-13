@@ -18,6 +18,11 @@ import {
   RESET_EVENT_NAME,
 } from '../host/protocol.js';
 import { HostEvents } from '../host/host-events.js';
+import { SerialLogService } from '../host/serial-service.js';
+import { SerialSession } from '../host/serial-session.js';
+import { SessionRegistry } from '../host/session-registry.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { createActionDispatcher } from '../host/actions.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -83,7 +88,7 @@ const ofType = (frames, type) => frames.filter((frame) => frame.type === type);
 // ---------------------------------------------------------------------------
 // 验收 1：seq 全局单调、从 1 起、跨类型共用一个计数器
 // ---------------------------------------------------------------------------
-test('seq: is global, starts at 1 and is monotone across types', () => {
+test('seq: global, monotone, starts at 1 per host run; head is the max', () => {
   const { bus } = makeBus();
   const emitted = [];
 
@@ -142,7 +147,7 @@ test('reset: first frame is sessions.reset with {sessions, projectKey, head}', (
 // ---------------------------------------------------------------------------
 // 验收 3：since 缺失 / 早于环底 / 大于 head → 只发 reset，不回放
 // ---------------------------------------------------------------------------
-test('reset: since missing, before ring floor, or greater than head → reset only, no replay', () => {
+test('reset: since missing or since > head sends only sessions.reset', () => {
   const run = (since) => {
     const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
     for (let i = 1; i <= 5; i += 1) bus.publish('host.stopping', { done: i, total: 5, failed: 0 });
@@ -169,8 +174,10 @@ test('reset: since missing, before ring floor, or greater than head → reset on
   const atHead = edge.subscribe({ since: edge.head });
   assert.equal(atHead.length, 1);
   assert.equal(atHead[0].data.head, edge.head);
+});
 
-  // 早于环底：环容量被挤掉后 since 落在环外 → 只发 reset，不外推、不猜。
+test('reset: since earlier than the ring floor sends only sessions.reset', () => {
+  // 环容量被挤掉后 since 落在环外 → 只发 reset，不外推、不猜。
   const { bus } = makeBus();
   for (let i = 1; i <= EVENT_REPLAY_RING_SIZE + 10; i += 1) {
     bus.publish('host.stopping', { done: i, total: 9999, failed: 0 });
@@ -190,7 +197,7 @@ test('reset: since missing, before ring floor, or greater than head → reset on
 // ---------------------------------------------------------------------------
 // 验收 4：since ∈ [floor, head] → 先 reset，再补发 since+1 … head
 // ---------------------------------------------------------------------------
-test('replay: since in [floor, head] replays exactly since+1..head after reset', () => {
+test('replay: since inside [floor, head] sends reset then exactly since+1..head', () => {
   const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
   for (let i = 1; i <= 8; i += 1) {
     bus.publish(i % 2 === 0 ? 'session.presence' : 'host.stopping', { id: 'serial-log-1', presence: 'offline', done: i, total: 8, failed: 0 });
@@ -217,7 +224,7 @@ test('replay: since in [floor, head] replays exactly since+1..head after reset',
 // ---------------------------------------------------------------------------
 // 验收 5：重放环 4096 条或 15 分钟，先到者为准
 // ---------------------------------------------------------------------------
-test('ring: 4096 entries or 15 minutes, whichever comes first', () => {
+test('ring: 4096 entries or 15 minutes', () => {
   // 常量本身就是契约：不许在实现里另写一份数字。
   assert.equal(EVENT_REPLAY_RING_SIZE, 4096);
   assert.equal(EVENT_REPLAY_WINDOW_MS, 15 * 60 * 1000);
@@ -266,8 +273,16 @@ test('ring: 4096 entries or 15 minutes, whichever comes first', () => {
 // ---------------------------------------------------------------------------
 // 验收 6：单帧 256 KiB 上限，超限丢重字段、绝不拆帧
 // ---------------------------------------------------------------------------
-test('frame cap: 256 KiB overflow drops the heavy field and never splits a frame', () => {
+test('boundary: no log line ever appears on /events and no frame exceeds 256 KiB', () => {
   assert.equal(EVENT_FRAME_MAX_BYTES, 256 * 1024);
+
+  // §4.5 规则 6 / §4.8：日志行只走 /rpc 的读口，`/events` 一条也不带。
+  // 判据用总线自己的门：不属于 E1–E15 的名字 publish 直接拒。
+  const { bus: lineBus } = makeBus();
+  for (const type of ['logs.line', 'session.line', 'serial.line', 'log.line']) {
+    assert.throws(() => lineBus.publish(type, {}), /unknown event/i, `${type} 不是事件：日志行不许上 /events`);
+  }
+  assert.equal(EVENT_NAMES.some((name) => name.includes('line')), false, '15 个事件里没有日志行事件');
 
   const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
   // 一份带大 stats 的投影：§4.5 规则 6 点名"超长的会话投影字段（如 stats 历史）不进事件"。
@@ -309,7 +324,7 @@ test('frame cap: 256 KiB overflow drops the heavy field and never splits a frame
 // ---------------------------------------------------------------------------
 // 验收 7：会话事件带整条投影；closed/active/unread 可以只带 id
 // ---------------------------------------------------------------------------
-test('payload: every session event carries the full projection, closed/active/unread may carry id only', () => {
+test('payload: session events carry the whole projection; closed/active/unread may carry id only', () => {
   const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
   const full = projectionOf('serial-log-1', { state: 'opening' });
   const projectionKeys = Object.keys(full).sort();
@@ -483,23 +498,222 @@ test('E15 failed === errors.length', () => {
 // ---------------------------------------------------------------------------
 // §9.3「事件与动作同源」：内部重连也必须发 session.presence，不许只在动作处理里补发
 // ---------------------------------------------------------------------------
-test('source: an internal reconnect (connected→reconnecting→connected) emits session.presence', () => {
-  const { bus } = makeBus({ sessions: sessionsOf([['serial-log-1']]) });
 
-  // 主机内部从 connected 走到 reconnecting 再回来——中间没有经过任何动作处理函数。
-  const offline = bus.publish('session.presence', { id: 'serial-log-1', presence: 'offline', reason: 'device/offline' });
-  const online = bus.publish('session.presence', { id: 'serial-log-1', presence: 'online' });
+/** 串口会话可控的传输层：开/关/错误都能由用例驱动，重连时每次拿一个新的。 */
+class FakeTransport {
+  constructor() {
+    this.opened = false;
+    this.closed = false;
+    this.dataListener = null;
+    this.errorListener = null;
+    this.closeListener = null;
+  }
 
-  assert.deepEqual([offline.data.presence, online.data.presence], ['offline', 'online']);
-  // 两次都必须是 session.presence，且都进入重放环（断线重连的壳能补到）。
-  assert.equal(ofType(bus.frames, 'session.presence').length, 2);
-  // 断线重连带旧 since=1 回来（= 已见过 offline 那条）：reset 之后只补 since+1..head，
-  // 即补到一条 presence（online）；offline 那条因为是 since 本身，不重复发。
-  assert.deepEqual(bus.subscribe({ since: 1 }).slice(1).map((frame) => frame.data.presence), ['online']);
-  // 若客户端更早断线（since=0，落在 [floor, head] 之外）→ 只发 reset，不带任何回放。
+  async open() {
+    this.opened = true;
+  }
+
+  async close() {
+    this.closed = true;
+    this.closeListener?.();
+  }
+
+  onData(listener) {
+    this.dataListener = listener;
+    return () => { this.dataListener = null; };
+  }
+
+  onError(listener) {
+    this.errorListener = listener;
+    return () => { this.errorListener = null; };
+  }
+
+  onClose(listener) {
+    this.closeListener = listener;
+    return () => { this.closeListener = null; };
+  }
+
+  async setSignals() {}
+
+  async write(data) {
+    return { bytesWritten: data.length };
+  }
+}
+
+async function waitFor(predicate, timeoutMs = 1000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('timed out waiting for condition');
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+/**
+ * H1 的整链：真 `SerialLogService`（`setEvents(bus)`）+ 真 `SerialSession` + 假传输层。
+ * 事件必须由服务在会话自己的迁移点发出——这里没有任何 `bus.publish` 的迁移调用。
+ */
+function realSerialHarness({ resolvePort, transport = null }) {
+  const transports = [];
+  const bus = new HostEvents({ now: () => 1765500000000 });
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({
+    registry,
+    now: () => 1765500000000,
+    createSession: (options) => new SerialSession({
+      ...options,
+      // 服务给 intermittent 的 resolvePort 走 catalog；用例换成完全可控的发现结果。
+      resolvePort,
+      ...transport === null
+        ? {
+            transportFactory: () => {
+              const created = new FakeTransport();
+              transports.push(created);
+              return created;
+            },
+          }
+        : { transport },
+    }),
+  });
+  service.setEvents(bus);
+  return { bus, service, transports };
+}
+
+test('source: an internal reconnect (connected→reconnecting→connected) emits session.presence', async () => {
+  // intermittent 设备丢掉时走 `connected → waiting-device → connected`（同样是 open 自环、
+  // 只有 presence 从 online 变 offline 再回来）。发现循环故意落空一轮，证明同一 presence
+  // 不会因为重试而重复发。
+  let lost = false;
+  let attemptsAfterLoss = 0;
+  const { bus, service } = realSerialHarness({
+    resolvePort: async () => {
+      if (!lost) return { path: 'COM3' };
+      attemptsAfterLoss += 1;
+      return attemptsAfterLoss >= 2 ? { path: 'COM3' } : null;
+    },
+  });
+  const session = await service.open({
+    path: 'COM3',
+    baudRate: 115200,
+    stableId: 'usb-stable-h1',
+    presencePolicy: 'intermittent',
+    absenceTimeoutMs: 0,
+    waitForDeviceMs: 0,
+    reconnectDelaysMs: [10, 10, 10],
+  });
+  const openedSeq = bus.frames.find((frame) => frame.type === 'session.opened').seq;
+
+  // 内部设备丢失：没有经过任何动作处理函数，服务自己从会话的状态帧接手。
+  lost = true;
+  await session.noteDeviceLost('设备已断开');
+  await waitFor(() => session.getState() === 'connected');
+  assert.ok(attemptsAfterLoss >= 2, '重连至少经历一轮落空的发现扫描');
+
+  const after = bus.frames.filter((frame) => frame.seq > openedSeq);
+  // 恰好两条 session.presence：落空那一轮没有多出一条 offline（去重），也没有 15 个事件之外的伪装。
+  assert.deepEqual(after.map((frame) => frame.type), ['session.presence', 'session.presence']);
+  assert.deepEqual(after.map((frame) => frame.data.presence), ['offline', 'online']);
+  assert.equal(ofType(bus.frames, 'session.presence').length, 2, '整轮只有这两条 presence');
+  assert.equal(after.some((frame) => frame.type === 'session.state'), false, 'presence 变化不许伪装成状态迁移');
+  // 两条都进重放环：断线重连带旧 since 回来能补到。
+  assert.deepEqual(
+    bus.subscribe({ since: openedSeq }).slice(1).map((frame) => frame.data.presence),
+    ['offline', 'online'],
+  );
+  // 更早断线（since=0，落在 [floor, head] 之外）→ 只发 reset，不带任何回放。
   assert.deepEqual(bus.subscribe({ since: 0 }).map((frame) => frame.type), [RESET_EVENT_NAME]);
-  // T6/T7 是 open→open 自环：只动 presence，state 不变（§3.4 硬规则）。
-  assert.equal(bus.frames.every((frame) => frame.type !== 'session.state'), true, 'presence 变化不许伪装成状态迁移');
+
+  await session.close();
+});
+
+test('T5: a strict device loss is published by the service as session.error, not presence', async () => {
+  const { bus, service } = realSerialHarness({ resolvePort: null, transport: new FakeTransport() });
+  const session = await service.open({ path: 'COM8', baudRate: 115200 });
+  const openedSeq = bus.frames.find((frame) => frame.type === 'session.opened').seq;
+
+  const state = await session.noteDeviceLost('设备已断开');
+  assert.equal(state, 'error', 'strict 会话丢了设备就是 error');
+
+  const after = bus.frames.filter((frame) => frame.seq > openedSeq);
+  assert.deepEqual(after.map((frame) => frame.type), ['session.error'], 'T5 只发一条 session.error');
+  const frame = after[0];
+  assert.equal(frame.data.session.id, session.getInfo().id);
+  assert.equal(frame.data.session.state, 'error');
+  assert.equal(frame.data.error.code, 'device/offline');
+  assert.equal(frame.data.error.message, '设备已断开');
+  assert.equal(bus.frames.some((entry) => entry.type === 'session.presence'), false, 'T5 不许伪装成 presence');
+
+  await session.close();
+});
+
+test('presence: repeated frames with the same presence publish one session.presence', async () => {
+  // 真实重复来源：烧录挂起 `flashing → resuming`（§3.4 两行都是 open/suspended）。
+  // 去重前会发两条 suspended；去重后只在进入挂起时发一条，回到 connected 时发 online。
+  const { bus, service } = realSerialHarness({ resolvePort: async () => ({ path: 'COM3' }) });
+  const session = await service.open({
+    path: 'COM3',
+    baudRate: 115200,
+    stableId: 'usb-stable-dedupe',
+    presencePolicy: 'intermittent',
+    absenceTimeoutMs: 0,
+    waitForDeviceMs: 0,
+    reconnectDelaysMs: [10],
+  });
+  const openedSeq = bus.frames.find((frame) => frame.type === 'session.opened').seq;
+
+  await session.suspendForFlash();
+  await session.resumeAfterFlash();
+  assert.equal(session.getState(), 'connected');
+
+  const after = bus.frames.filter((frame) => frame.seq > openedSeq);
+  assert.deepEqual(after.map((frame) => frame.type), ['session.presence', 'session.presence']);
+  assert.deepEqual(after.map((frame) => frame.data.presence), ['suspended', 'online'], '相同 presence 的重复帧只发一次');
+
+  await session.close();
+});
+
+// ---------------------------------------------------------------------------
+// §4.5 末段：handler 一条迁移都不发——把它的总线通道摘掉，事件流仍逐条相同
+// ---------------------------------------------------------------------------
+test('source: no event is emitted from inside an action handler that the service did not produce', async () => {
+  const token = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 13 + 5) & 0xff)).toString('base64url');
+  const fakeSession = (id, path, baudRate) => {
+    let state = 'disconnected';
+    const session = {
+      async open() { state = 'connected'; return session; },
+      async close() { state = 'disconnected'; },
+      getInfo: () => ({ id, path, baudRate }),
+      getState: () => state,
+    };
+    return session;
+  };
+  /** 真服务 + 真总线 + 真分派器；`withHandlerEvents` 决定 handler 有没有 `ctx.bindings.events`。 */
+  const run = async (withHandlerEvents) => {
+    const now = () => 1765500000000;
+    const bus = new HostEvents({ now });
+    const registry = new SessionRegistry();
+    const service = new SerialLogService({
+      createSession: (options) => fakeSession(options.id, options.path, options.baudRate),
+      registry,
+      now,
+    });
+    service.setEvents(bus);
+    const dispatcher = createActionDispatcher({
+      clientRegistry: new ClientRegistry({ rootToken: token, now }),
+      services: { sessions: service },
+      bindings: withHandlerEvents ? { events: bus } : {},
+      now,
+    });
+    const result = await dispatcher.dispatch(
+      { action: 'serial.open', params: { path: 'COM3' }, client: { kind: 'shell', pid: 1 } },
+      { token },
+    );
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    return bus.frames.map((frame) => frame.type);
+  };
+
+  const withHandler = await run(true);
+  assert.deepEqual(withHandler, ['session.opening', 'session.opened'], '真实迁移点只来自服务');
+  assert.deepEqual(await run(false), withHandler, '摘掉 handler 的总线通道后事件流逐条相同：handler 没有补发');
 });
 
 // ---------------------------------------------------------------------------
