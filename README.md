@@ -141,6 +141,8 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 `host remember` 不带 `--yes` 只记路径、仍然每次先问；带 `--yes` 才写 `askBeforeLaunch:false`（此后宿主没开就静默启动，只在 stderr 留一行说明），所以 `--yes` 只在 owner 明确说过「以后不用问」时才许带。`--ask always` 改回每次都问。`--path` 必须指向已存在、CLI 能启动的类型（`.exe`/`.cmd`/`.bat`/`.mjs`/`.js`），否则退出码 64，绝不写一条「记住了但用不了」的偏好。
 
+**`host open` 现在拉的是哪个宿主（现状口径）**：仍然是**DSH 桌面端**，`--app` 只有 `desktop` 一个取值，可执行文件按「偏好 `appPath` → `DSH_SERIAL_APP_PATH` → 卸载项 → 开始菜单」逐级找。独立主机的启动实现已经落在 `app/launch.mjs`（壳与 stdio 代理都走它），但 CLI 还没改指过来——改指是退役项（U38），在它落地之前，`host open` 不会拉起 `app/main.mjs`，`launchCommand` 里也不会出现它。
+
 记住的选择写在 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`，里面只有 app / appPath / askBeforeLaunch / 时间，没有 token、没有 URL。
 
 **怎么判断宿主在不在**：按候选顺序（见下）**逐个**读接头文件，每读到一份就打一次免 token 的 `GET /health`，结果分三态，**第一个判活的候选就是宿主**，某份是死文件就继续试下一个，绝不因为「读到一份文件」或「读到一份死文件」就下结论：
@@ -272,7 +274,26 @@ Host 在 `bufferedAmount > 8 MiB` 时为保护自己而丢弃**除快照外**的
 - **丢 `state` 帧不重放，但不再假装无事**：2 s 的 `serialLog/session/list` 轮询只兜底 `state` 本身，不兜底被丢帧里的 `message`/`code`（串口的 list 条目不携带 error）。所以客户端用 `streamDroppedFrames` 增量识别「有非计数帧被丢」，并在丢行提示里明写「状态与错误原因可能不同步」；一帧完整 `state` 到达即解除。这样不扩 RPC 契约，也不用猜状态。`event`/`dropped` 帧同样不占 `streamSeq`，丢它们不会误报缺口。
 
 
-## 安装
+## 安装与启动
+
+仓库里现在有两种跑法。**独立主机**是目标形态（Batch 4 集成验收中），**DSH 插件**是仍在的旧形态（`index.js`，按 §8.3 退役）。
+
+### 独立主机（目标形态）
+
+```powershell
+# 主机：一个进程拥有串口 / SSH / 日志 / 审计，对外只开回环 HTTP + WS
+node app/main.mjs
+
+# stdio 代理：MCP 客户端用，工具面只有 9 个工具，全部打到主机的 POST /rpc
+node mcp/proxy.mjs
+```
+
+- 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\io-workbench\`），令牌不进命令参数。
+- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（39 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（9 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`。
+- 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
+- 壳 `shell/main.mjs` 是 Electron 形态（发现/拉起主机 → 开窗 → 转发）。**Electron 运行时尚不在 `package.json` 里**（打包步骤 U36），所以现在能直接起的是主机与代理；缺 Electron 时壳会抛一条说明原因的错，而不是静默失败。
+
+### DSH 插件形态（退役中）
 
 **前置条件**
 
@@ -353,10 +374,10 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-pane
 
 ## 架构
 
-- **Host 半**（`host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、RPC、Agent 工具、CLI 代理。
-- **Client 半**（`client-src/` → 构建进单文件 `client.js`）只做展示与交互：工作台面板、卡片、终端视图、历史浏览器、设置。
-- 六层分层（L0 纯函数核心 → L5 组合根 + Client），三条硬规则由 `test/architecture.test.mjs` 执行：`host/` 不得 import `client-src/`；`client-src/` 只能 import 共享内核白名单；L0 不得 import npm / Node 内置 / 适配器。
-- 两半共享的纯模块走“生成区”：`scripts/build-client.mjs` 把 `client-src/**` 内联进 `client.js` 的标记区；`scripts/sync-esp-log.mjs` 把 `host/esp-log.js` 内联并做哈希漂移检查。
+- **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（39 个动作）、事件面（15 个事件）、主机审计、MCP 工具面。
+- **客户端**两侧：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）、渲染层 `client-src/` → 构建进单文件 `client.js`（只做展示与交互）；壳 `shell/`（Electron）负责发现/拉起主机、开窗、转发。
+- 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「五个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/`、`shell/`、`client-src/` 只能按允许列表依赖，例外逐条登记。守卫 G1（壳隔离）、G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
+- 两半共享的纯模块走“生成区”：`scripts/build-client.mjs` 把 `client-src/**` 与 `host/protocol.js` 等白名单模块内联进 `client.js` 的标记区；`scripts/sync-esp-log.mjs` 把 `host/esp-log.js` 内联并做哈希漂移检查。
 - 构建产物的编码与行尾已钉死：`scripts/build-client.mjs` 按 UTF-8 / LF 显式写出 `client.js`；`.gitattributes` 把**全部**被跟踪文件按类型分开钉住——179 个文本文件 `text eol=lf`（`*.js`、`*.mjs`、`*.md`、`locale/*.json` 按通配全仓匹配，`index.js`、`host/**`、`test/**`、`client-src/**` 都在内，再逐条点名 `.gitattributes`、`.gitignore`、`cordis.patch.yml`、`package.json`、`package-lock.json`、`icon.svg`），2 张 png 标 `binary`。这里**不写** `* text=auto`：实测上了它同样是 0 个文件变更、同样要全仓重新检出，却把「哪个是二进制」交给 git 的内容嗅探；改成 `test/encoding.test.mjs` 的守卫去堵「新增文件类型忘了钉」——用 `git check-attr` 批量断言每个文本文件 `text=set` 且 `eol=lf`、每个二进制 `text`/`diff` 都是 `unset`，并用 `git ls-files --eol` 断言仓库里存的行尾是纯 LF（连单 CR 也算），忘了钉就是 `npm test` 红。字节层面另有断言守 `client.js` 工作副本无 BOM、无 NUL、无 CRLF、无孤立 CR。
 - `.gitattributes` 的改动只对**下一次检出**生效：已经存在的旧工作副本不会被自动改写，每台机器/每个工作区要把**还停在 CRLF 的工作副本先删掉再检出**（本卡钉住的是这 5 个：`.gitignore`、`cordis.patch.yml`、`icon.svg`、`package.json`、`package-lock.json`；更早的检出里可能不止这 5 个，下面的命令会自己列全）。注意：单独跑 `git checkout -- <文件>` **不会生效**（`git checkout -f --`、`git restore --`、`git checkout-index -f --` 同样不会）——归一化后工作副本与索引内容等价，git 认为不需要重写文件；实测 `icon.svg` 是 607 字节，删掉再检出才落成 601 字节，差的正是 6 个 CRLF 的 `\r`。可直接复制（PowerShell，每个检出各跑一次，先确认列出的文件上没有你自己的未提交改动）：
   `git ls-files --eol | Select-String 'w/crlf' | ForEach-Object { $_.Line.Split([char]9)[1] } | ForEach-Object { Remove-Item -LiteralPath $_; git checkout -- $_ }`
@@ -414,6 +435,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1034 条**（`npm test` 全量）。
+**v0.4.0** · 自动化测试 **1377 条**（`npm test` 全量；其中 1 条 `0600` 权限用例在 Windows 上按平台跳过）。
 
 串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。
