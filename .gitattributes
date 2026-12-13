@@ -16,5 +16,7 @@ package-lock.json text eol=lf
 # icon.svg 是 6 行纯文本 XML（607 字节、无 NUL、严格 UTF-8 可解），按文本钉才能让图标改动出可读 diff；
 # 把真文本标成 binary 等于让评审看不见它怎么改的。
 icon.svg text eol=lf
+# U33 返工：壳内 vendor 的 React 许可证是纯文本（.js 已由 *.js 钉住），按文本钉，编码守卫才不红。
+shell/vendor/LICENSE.* text eol=lf
 # 两张 png 是仓库里唯一的真二进制：binary = -text -diff -merge，git 不再对它做行尾转换或文本 diff。
 *.png binary
