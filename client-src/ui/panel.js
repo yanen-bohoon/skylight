@@ -11,6 +11,7 @@ import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
 import { renderTerminalPane, syncPaneActionRows } from './terminal-view.js';
+import { createSessionTreeView } from './tree.js';
 import { activeSearchInput } from './ui-state.js';
 
 /**
@@ -410,6 +411,18 @@ function handlePanelKeyDown(event, t, logModel, snapshot) {
   return false;
 }
 
+/**
+ * U25：P1 会话树组件。钩子从面板注入（面板已在生成区里，`h`/`React` 直接可用），
+ * `ui/tree` 因此不 import 加载器边界，能单独 import（client-src 隔离守卫）。
+ * 延迟到第一次渲染才建：模块求值时的 import 会被构建剥掉，在 bundle 外调用会读到未定义的名字。
+ */
+let shellTreeView = null;
+
+function shellSessionTree(connectionSeam) {
+  if (shellTreeView === null) shellTreeView = createSessionTreeView({ React, render: h });
+  return shellTreeView({ connectionSeam });
+}
+
 function SerialLogPanel(props) {
   const t = props && typeof props.t === 'function' ? props.t : FALLBACK_TRANSLATE;
   const portModel = props && props.model
@@ -428,6 +441,13 @@ function SerialLogPanel(props) {
   // cannot keep the session id it was born with, or switching away and back
   // leaves it scoped to the conversation it last saw.
   const useSessionsProp = props && typeof props.useSessions === 'function' ? props.useSessions : null;
+  // U25：壳把传输接缝（`lib/transport.js` 那一份）作为 `connectionSeam` 传进来；有它才画会话树。
+  // 属性名不叫 `seam`：手写半的加载器外壳里有同名局部量，借用者守卫会误判（见 ui/tree）。
+  const shellSeam = props !== null && typeof props === 'object'
+    && props.connectionSeam !== null && typeof props.connectionSeam === 'object'
+    && typeof props.connectionSeam.events === 'function'
+    ? props.connectionSeam
+    : null;
   const activeSessionId = useSessionsProp !== null
     ? useSessionsProp(selectActiveSessionId)
     : (props && typeof props.dshSessionId === 'string' && props.dshSessionId !== ''
@@ -553,7 +573,11 @@ function SerialLogPanel(props) {
     h('div', { className: appClasses.join(' ') },
       renderAppbar(t, logSnapshot, logModel),
       h('div', { className: 'dsl-workspace' },
-        renderRail(t, logSnapshot, portSnapshot, logModel),
+        // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
+        // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
+        shellSeam === null
+          ? renderRail(t, logSnapshot, portSnapshot, logModel)
+          : shellSessionTree(shellSeam),
         renderTerminal(t, logSnapshot, portSnapshot, logModel, focusSearch, {
           logRefs: logRefs.current,
           cliRefs: cliRefs.current,

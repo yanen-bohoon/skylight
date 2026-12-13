@@ -112,8 +112,8 @@
   <div class="sh-main">
     <aside class="sh-sidebar" id="sh-sidebar" data-dsl-shell-sidebar="true">
       <div class="sh-sidebar-head"><span>会话</span><span class="sh-spacer"></span><span>[历史]</span><span>[+]</span></div>
-      <!-- P1 会话树归 U25：这里只留骨架与"空"的占位，别在这一步先画树。 -->
-      <div class="sh-sidebar-body" id="sh-tree-slot">
+      <!-- P1 会话树（U25）：树自己订阅 /events 并渲染，挂载点只认这个 id；空态由树自己画。 -->
+      <div class="sh-sidebar-body" id="sh-tree-slot" data-sh-tree-mount="true">
         <div class="sh-skeleton"><span></span><span></span><span></span><span></span><span></span><span></span></div>
       </div>
       <div class="sh-section-title">设备</div>
