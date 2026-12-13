@@ -38,6 +38,7 @@ import {
   STATUS_UNAUTHORIZED,
 } from '../host/host-server.js';
 import { ClientRegistry } from '../host/client-registry.js';
+import { HostEvents } from '../host/host-events.js';
 
 /**
  * 冻结契约（a00db21）↔ `host/protocol.js` / `host/actions.js` / `host/host-server.js` 的逐项核对。
@@ -982,4 +983,182 @@ test('envelope: /health is open, /rpc needs a token, /events upgrades with ?toke
   } finally {
     await host.close();
   }
+});
+
+// ---------------------------------------------------------------------------
+// U27：`sessions.rename`（§4.4 B）的两条行为用例。
+//
+// 这两条走的是**真分派器**（U10 的 `createActionDispatcher`）+ 一份会话桩：桩照
+// `SerialLogService` 的**对外形状**写（`open` 按 §3.5 在没给名字时落兜底名、`renameSession`
+// 只改 `name`），但它是桩，不是生产服务——所以它们证明的是**动作面与契约的行为**，
+// 不证明服务层的实现。
+//
+// 生产侧的两件事不在本卡范围（见评审 N2）：
+//   ① 真兜底名在 U9 的 `SerialLogService`（本卡只按 §3.5 的规则验动作面把它传下去、
+//      并把 `{session}` 原样回给调用方）；
+//   ② 生产 E11 `session.renamed` 的发射归主机事件接线（U13）：服务层目前不持有事件总线。
+// ---------------------------------------------------------------------------
+
+/**
+ * 一份照 `SerialLogService` **对外形状**写的会话桩：名与投影由它自己存（服务层是唯一的合成处）。
+ *
+ * `events` 给了就按"服务层在真实迁移点发事件"的形状发——这正是生产要接线的地方，
+ * 桩只是把那条形状演示出来，不宣称生产已经这么做。
+ */
+function renameFixture({ events = null } = {}) {
+  const rows = new Map();
+  let seq = 0;
+  const projectionOf = (id) => {
+    const row = rows.get(id);
+    return row === undefined ? null : {
+      id: row.id,
+      sessionType: 'serial',
+      kind: 'native',
+      name: row.name,
+      project: 'uncategorized',
+      agent: '',
+      openedBy: 'human',
+      openedAt: row.openedAt,
+      state: row.state,
+      active: false,
+      unread: false,
+      presence: 'online',
+      path: row.path,
+      baudRate: row.baudRate,
+    };
+  };
+  const service = {
+    listSessions: () => [...rows.keys()].map(projectionOf),
+    getSession: (id) => (rows.has(id) ? projectionOf(id) : null),
+    getState: () => null,
+    getStats: () => null,
+    // §3.5：打开方没给名字（含空串/纯空白）→ 主机在 `registry.add` 之前填兜底名
+    // `${endpointBase} #${n}`；给了名字就 trim + 去控制字符后原样存。
+    async open(options = {}) {
+      seq += 1;
+      const id = `serial-log-${seq}`;
+      const cleaned = typeof options.name === 'string' ? options.name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim() : '';
+      rows.set(id, {
+        id,
+        path: options.path ?? 'COM3',
+        baudRate: options.baudRate ?? 115200,
+        state: 'open',
+        openedAt: 1765500000000 + seq,
+        name: cleaned === '' ? `${options.path ?? 'COM3'} #${seq}` : cleaned,
+      });
+      events?.publish('session.opened', { session: projectionOf(id) });
+      // 服务把会话对象交回来（`openedSession` 经 `getInfo()` 取 id，再去投影里补全整条）。
+      return { getInfo: () => projectionOf(id), getState: () => 'open' };
+    },
+    // §4.4 B：只写 `name`——`agent`/`project` 不动；作用域外的 id 与不存在的 id 同形 false。
+    // 名字真的变了才发 E11（「同名重复调用返回成功且不发事件」是服务层的事，§4.4 B「幂等」）。
+    renameSession(id, name) {
+      const row = rows.get(id);
+      if (row === undefined) return false;
+      const cleaned = typeof name === 'string' ? name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim() : '';
+      if (cleaned === '') return false;
+      if (cleaned === row.name) return true;
+      row.name = cleaned;
+      events?.publish('session.renamed', { id, name: cleaned, session: projectionOf(id) });
+      return true;
+    },
+  };
+  return { service, rows };
+}
+
+/** 分派器 + 真事件总线：`dispatch` 走 U10 那一份，事件面是 `HostEvents`。 */
+function renameAssembly({ bus = null } = {}) {
+  const { service, rows } = renameFixture({ events: bus });
+  const assemblyResult = assembly({ services: { sessions: service } });
+  return { ...assemblyResult, service, rows };
+}
+
+test('sessions.rename: empty name is rejected but empty at open means fallback', async () => {
+  const { dispatcher, request } = renameAssembly();
+
+  // ① 打开时空 `name` = 缺省：主机落兜底名，且非空（§3.5 / §4.4 C）。
+  const opened = await dispatcher.dispatch(request('serial.open', { path: 'COM3', baudRate: 115200, name: '' }), { token: ROOT_TOKEN });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const openedName = opened.value.session.name;
+  assert.equal(typeof openedName, 'string');
+  assert.notEqual(openedName, '', '打开时空串 → 落兜底名，不是空名');
+  assert.equal(openedName, 'COM3 #1', '兜底名形如 `${endpointBase} #${n}`');
+  const sessionId = opened.value.session.id;
+
+  // 纯空白同样是"没给"：打开时不拒绝。
+  const blankOpened = await dispatcher.dispatch(request('serial.open', { path: 'COM4', baudRate: 115200, name: '   ' }), { token: ROOT_TOKEN });
+  assert.equal(blankOpened.ok, true, '打开时纯空白 = 缺省，不是参数错');
+  assert.equal(blankOpened.value.session.name, 'COM4 #2', '纯空白也落兜底名');
+
+  // ② 改名时空串/纯空白 = **拒绝**（§4.4 B 明写两者不同）。
+  for (const empty of ['', '   ', '\u0000\u0001', '\u0000 \u0001']) {
+    const rejected = await dispatcher.dispatch(request('sessions.rename', { sessionId, name: empty }), { token: ROOT_TOKEN });
+    assert.equal(rejected.ok, false, `空名 ${JSON.stringify(empty)} 必须被拒`);
+    assert.equal(rejected.error.code, VALIDATION_FAILED_CODE, '码只有 session/validation-failed');
+    assert.equal(rejected.error.code, 'session/validation-failed');
+    assert.notEqual(rejected.error.code, 'host/validation-failed');
+  }
+  // 被拒之后名字原样没动。
+  const listed = await dispatcher.dispatch(request('sessions.list', {}), { token: ROOT_TOKEN });
+  assert.equal(listed.value.sessions.find((entry) => entry.id === sessionId).name, 'COM3 #1', '拒绝的改名不许改到名字');
+
+  // ③ 正常改名：`{session}` 回来，名字是 trim 后那份；`agent`/`project` 不动。
+  const renamed = await dispatcher.dispatch(request('sessions.rename', { sessionId, name: '  烧录-温控板  ' }), { token: ROOT_TOKEN });
+  assert.equal(renamed.ok, true, JSON.stringify(renamed));
+  assert.equal(renamed.value.session.name, '烧录-温控板');
+  assert.equal(renamed.value.session.project, 'uncategorized', '改名不动 project');
+  assert.equal(renamed.value.session.agent, '', '改名不动 agent');
+});
+
+/**
+ * §4.4 B「幂等：同名重复调用返回成功且不发事件」。
+ *
+ * **这条只证明动作面的那一半**：`sessions.rename` 在同名时照样回 `ok({session})`，而动作层
+ * （`host/actions.js`）**自己不 publish 任何事件**——§4.5 末段「事件与动作同源」规定事件只由
+ * 服务层在真实迁移点发，动作层补发就是第二条事实源。所以这里断言的是：
+ *   ① 同名两次都 `ok` 且投影的 `name` 没变；
+ *   ② 动作面跑完之后，事件总线上**没有**多出 E11（动作层确实没补发）。
+ *
+ * 桩服务的 `renameSession` 与生产同形：名字没变就不发事件；名字真变了才发。因此下面的
+ * 反向锚点（换名 → 恰好 1 条 E11）只说明"总线上确实能出现 E11"，**不说明生产已经接线**：
+ * 生产里 `SerialLogService.renameSession` 目前不持有事件总线，真正的 E11 发射由主机事件
+ * 接线（U13）负责，本卡不改 `host/` 生产代码。壳侧对 E11 帧的处理另由
+ * `test/shell-rename.test.mjs › rename: E11 session.renamed arriving first clears pending`
+ * 与 `applyTreeFrame` 的 E11 分支覆盖。
+ */
+test('sessions.rename: same name returns ok and emits no event', async () => {
+  // 真事件总线只做记录：谁 publish 了、publish 了什么，都落在 `bus.frames` 上。
+  const bus = new HostEvents({ snapshot: () => ({ sessions: [], projectKey: null }) });
+  const { dispatcher, request } = renameAssembly({ bus });
+
+  const opened = await dispatcher.dispatch(request('serial.open', { path: 'COM3', baudRate: 115200, name: '温控板' }), { token: ROOT_TOKEN });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const sessionId = opened.value.session.id;
+  assert.equal(opened.value.session.name, '温控板');
+  // 打开会话会发 E1/E5 之类的帧；从"改名前"这一格开始看，只关心 rename 之后的增量。
+  const before = bus.frames.length;
+
+  // 同名：动作层回 ok（幂等），名字原样。
+  const same = await dispatcher.dispatch(request('sessions.rename', { sessionId, name: '温控板' }), { token: ROOT_TOKEN });
+  assert.equal(same.ok, true, JSON.stringify(same));
+  assert.equal(same.value.session.name, '温控板');
+  // 带首尾空白也算同名（trim 之后一样），同样回 ok。
+  const sameAgain = await dispatcher.dispatch(request('sessions.rename', { sessionId, name: '  温控板  ' }), { token: ROOT_TOKEN });
+  assert.equal(sameAgain.ok, true);
+  assert.equal(sameAgain.value.session.name, '温控板');
+
+  // ② 动作层不补发：同名两次之后，总线上一帧 E11 都没有。
+  const published = bus.frames.slice(before).filter((frame) => frame.type === 'session.renamed');
+  assert.deepEqual(published, [], '同名重复调用返回成功，且动作层不发事件（§4.4 B「幂等」）');
+
+  // 反向锚点：换一个名字时，服务层（桩，与生产同形）会发 E11 —— 说明这张总线确实能录到 E11，
+  // 上面那条"没有事件"不是因为它一直录不到东西。
+  const changed = await dispatcher.dispatch(request('sessions.rename', { sessionId, name: '温控板-2' }), { token: ROOT_TOKEN });
+  assert.equal(changed.ok, true, JSON.stringify(changed));
+  const emitted = bus.frames.filter((frame) => frame.type === 'session.renamed');
+  assert.equal(emitted.length, 1, '换名时服务层发一条 E11（形状按 §4.5 E11）');
+  assert.deepEqual(Object.keys(emitted[0].data).sort(), ['id', 'name', 'session'], 'E11 数据键是 {id, name, session}');
+  assert.equal(emitted[0].data.id, sessionId);
+  assert.equal(emitted[0].data.name, '温控板-2');
+  assert.equal(emitted[0].data.session.name, '温控板-2', 'E11 带的是改名后的整条投影');
 });
