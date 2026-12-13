@@ -19,7 +19,7 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配、串口会话的归档挂接、主机级审计 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect` `log-persister` `host-audit`；会话集合本身由 `session-registry` 承担 |
 | **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `rpc` `stream` `ssh-terminal-stream` `xterm-assets` `serial-cli-bridge` `agent-tool` `session-tool` `flash-tool` `ssh-tool` `host-events` `actions` `host-server` `mcp-face` `client-registry` |
-| **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `app/` 的 `main.mjs` / `launch.mjs` / `lock.mjs` / `announce.mjs` / `migrate.mjs` / `services.mjs`；`index.js` 是 DSH 插件形态的旧组合根，**退役中**（§8.3） |
+| **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `app/` 的 `main.mjs` / `launch.mjs` / `lock.mjs` / `announce.mjs` / `migrate.mjs` / `services.mjs`；`index.js` 是 DSH 插件形态的旧组合根，**保留**（owner 2026-12-13 取消退役） |
 | **C Client 半** | 状态层 + 界面，只通过传输接缝说话 | L0 的共享部分 | `client-src/lib/`（纯函数、常量、`transport.js` 接缝）、`client-src/model/`（状态）、`client-src/ui/`（呈现）、`client.js`（外壳 + 组合根，44 个生成区） |
 
 `app/`、`mcp/`、`shell/` 是三个**顶层目录**，它们不在 `host/` 的 L0–L4 里，而是各自一个进程（见下一节）。`host/`、`mcp/`、`shell/`、`client-src/` 与 `app/` 一起构成五个交付目录；`docs/`、`scripts/`、`test/` 与根文件不在这张分层表里。
@@ -94,7 +94,7 @@ L0 大约 2,800 行，是**稳定核心**：它不含任何"怎么连设备"的�
                    └────────────┘
 ```
 
-`shell/` 与 `mcp/` 是**客户端进程**，不在这张金字塔里：它们只许读两张纯数据表（`host/protocol.js`、`host/operation-result.js`），其余一律走动作面 / 事件面、`shell/bridge.mjs` 与 `app/` 的启动实现。`index.js` 是 DSH 插件形态的旧组合根，退役中（§8.3）——它一天不删，`app/` 就一天不是"唯一"的组合根，所以守卫把它记在债上。
+`shell/` 与 `mcp/` 是**客户端进程**，不在这张金字塔里：它们只许读两张纯数据表（`host/protocol.js`、`host/operation-result.js`），其余一律走动作面 / 事件面、`shell/bridge.mjs` 与 `app/` 的启动实现。`index.js` 是 DSH 插件形态的旧组合根，保留（owner 2026-12-13 取消 U38 退役）——守卫照旧把它纳入扫描集。
 
 五条硬规则，`test/architecture.test.mjs` 会检查：
 

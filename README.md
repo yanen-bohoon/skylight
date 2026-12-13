@@ -276,7 +276,7 @@ Host 在 `bufferedAmount > 8 MiB` 时为保护自己而丢弃**除快照外**的
 
 ## 安装与启动
 
-仓库里现在有两种跑法。**独立主机**是目标形态（Batch 4 集成验收中），**DSH 插件**是仍在的旧形态（`index.js`，按 §8.3 退役）。
+仓库里现在有两种跑法。**独立主机**是目标形态，**DSH 插件**是保留的旧形态（`index.js`；owner 2026-12-13 决定取消退役，DSH 桌面端内置这条路保留）。
 
 ### 独立主机（目标形态）
 
@@ -291,9 +291,9 @@ node mcp/proxy.mjs
 - 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\io-workbench\`），令牌不进命令参数。
 - 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（39 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（9 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
-- 壳 `shell/main.mjs` 是 Electron 形态（发现/拉起主机 → 开窗 → 转发）。**Electron 运行时尚不在 `package.json` 里**（打包步骤 U36），所以现在能直接起的是主机与代理；缺 Electron 时壳会抛一条说明原因的错，而不是静默失败。
+- 壳 `shell/main.mjs` 是 Electron 形态（发现/拉起主机 → 开窗 → 转发）。Electron 已在 `devDependencies`（`npm install` 后 `npx electron shell/main.mjs` 即可开壳）；缺 Electron 时壳会抛一条说明原因的错，而不是静默失败。
 
-### DSH 插件形态（退役中）
+### DSH 插件形态（保留）
 
 **前置条件**
 
