@@ -104,6 +104,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'ui/tree',
     file: 'client-src/ui/tree.js',
   }),
+  // U33：壳级事件面总装。它读 `ui/tree` 的 `applyTreeFrame`（真实 import，构建时剥掉），
+  // 所以排在 `ui/tree` 之后、`ui/panel` 之前——面板读 `createShellWiring`。
+  Object.freeze({
+    id: 'ui/shell-wiring',
+    file: 'client-src/ui/shell-wiring.js',
+  }),
   // U26：P3 新建会话（弹层 + 乐观提交）。读 `model/port-list-model` 与 `model/ssh-profile-model`
   // 的那两份列表，所以排在这两个之后——生成区共用一个 factory 作用域，顺序只是可读性。
   Object.freeze({

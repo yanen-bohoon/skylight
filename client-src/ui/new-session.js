@@ -83,6 +83,8 @@ export const NEW_SESSION_TEXT = Object.freeze({
     name: '最多 40 个字符',
     baudRate: '请选择波特率',
     type: '请选择会话类型',
+    // U26 L4：缺席超时的错误文案不再错用稳定 ID 那句（下拉出错的兜底，正常流走不到）。
+    absenceTimeoutMs: '缺席超时不合法',
   }),
 });
 
@@ -299,7 +301,7 @@ export function validateNewSession(form, context = {}) {
       problems.stableId = NEW_SESSION_TEXT.errors.stableId;
     }
     const absence = intOf(source.absenceTimeoutMs);
-    if (absence === null || absence < 0) problems.absenceTimeoutMs = NEW_SESSION_TEXT.errors.stableId;
+    if (absence === null || absence < 0) problems.absenceTimeoutMs = NEW_SESSION_TEXT.errors.absenceTimeoutMs;
   }
 
   if (source.type === 'ssh') {
@@ -396,7 +398,12 @@ export function openRequestOf(form) {
  *
  * `id` 是**本地 opId**，不是会话 id——主机分配 id 之前壳没有第二个标识可用；事件到了由
  * 树按 id 覆盖，这面旗只负责"谁提出了它"（U31 的对账引擎照它清理）。
+ *
+ * opId 带单调序号（U26 L2）：同一端点连开两次是两次独立的新建，`setBranch`/`watch`/
+ * `markReply` 都按 opId 定位，端点文字做 id 会互相覆盖。
  */
+let optimisticEntrySeq = 0;
+
 export function optimisticEntryOf(form, tree = []) {
   const source = form !== null && typeof form === 'object' ? form : DEFAULT_NEW_SESSION_FORM;
   const project = textValue(source.project);
@@ -406,9 +413,10 @@ export function optimisticEntryOf(form, tree = []) {
     ? `${textValue(source.user).trim()}@${textValue(source.host).trim()}:${intOf(source.port) ?? SSH_DEFAULT_PORT}`
     : `${textValue(source.path)} · ${intOf(source.baudRate) ?? ''}`.trim();
   const name = normalizeSessionName(source.name) || fallbackNameOf(source, tree);
+  optimisticEntrySeq += 1;
   return Object.freeze({
     type: 'optimistic-open',
-    opId: `new:${textValue(source.type)}:${endpointLabel}`,
+    opId: `new:${optimisticEntrySeq}:${textValue(source.type)}:${endpointLabel}`,
     sessionType: source.type === 'ssh' ? 'ssh' : 'serial',
     name,
     project: project === '' ? NEW_SESSION_TEXT.uncategorized : project,
@@ -529,6 +537,8 @@ export function createNewSessionController(connection, options = {}) {
   let snapshot = Object.freeze({
     open: false,
     submitting: false,
+    // U26 L1：高级折叠项的真实开关（数据位/校验/停止位/流控/RTS/DTR），默认收起。
+    advanced: false,
     form: DEFAULT_NEW_SESSION_FORM,
     drafts: Object.freeze({ serial: Object.freeze(draftSubsetOf(DEFAULT_NEW_SESSION_FORM, SERIAL_DRAFT_KEYS)), ssh: Object.freeze(draftSubsetOf(DEFAULT_NEW_SESSION_FORM, SSH_DRAFT_KEYS)) }),
     branches: Object.freeze(branchOptionsOf([])),
@@ -605,11 +615,17 @@ export function createNewSessionController(connection, options = {}) {
     open(context = {}) {
       const tree = Array.isArray(context.tree) ? context.tree : [];
       const branches = branchOptionsOf(tree);
-      const preselect = context.preselect !== undefined && context.preselect !== null
-        // `／` 是显示用的全角分隔符；调用方给 `项目/agent`（半角）也认，免得两边各记一种写法。
-        ? branches.find((option) => option.value === textValue(context.preselect)
-          || option.value.replace('／', '/') === textValue(context.preselect))
-        : undefined;
+      // U26 L5.2：借枝预选按 {project, agent} 二元组匹配（项目名里含全角斜杠也不会失配）；
+      // 旧的字符串写法（`项目／agent`，半角也认）继续收，免得两个调用方各记一种口径。
+      const preselectTuple = context.preselect !== null && typeof context.preselect === 'object'
+        ? { project: textValue(context.preselect.project), agent: textValue(context.preselect.agent) }
+        : null;
+      const preselect = preselectTuple !== null
+        ? branches.find((option) => option.project === preselectTuple.project && option.agent === preselectTuple.agent)
+        : context.preselect !== undefined && context.preselect !== null
+          ? branches.find((option) => option.value === textValue(context.preselect)
+            || option.value.replace('／', '/') === textValue(context.preselect))
+          : undefined;
       const chosen = preselect ?? defaultBranchOf(branches, context.selection ?? null);
       const project = chosen !== undefined && !chosen.uncategorized ? chosen.project : '';
       const agent = chosen !== undefined && !chosen.uncategorized ? chosen.agent : '';
@@ -625,6 +641,8 @@ export function createNewSessionController(connection, options = {}) {
       publish({
         open: true,
         submitting: false,
+        // 每次打开高级项都回到收起（U26 L1）：上一轮的展开不跨轮记忆。
+        advanced: false,
         tree,
         branches,
         form,
@@ -666,6 +684,12 @@ export function createNewSessionController(connection, options = {}) {
     setBranch(value) {
       const branch = parseBranchValue(value);
       publish({ form: Object.freeze({ ...formValuesOf(snapshot.form), project: branch.project, agent: branch.agent }) });
+    },
+
+    /** 高级折叠项开关（U26 L1）：只翻可见性，不碰表单值——默认值仍是 8/N/1/none。 */
+    toggleAdvanced() {
+      publish({ advanced: snapshot.advanced !== true });
+      return snapshot.advanced;
     },
 
     setField(key, value) {
@@ -823,6 +847,20 @@ function branchValueOf(form) {
   return form.project === '' ? '' : `${form.project}／${form.agent}`;
 }
 
+/** 布尔开关（RTS/DTR，§4.4 C）：值走 boolOf，change 带回 target.checked。 */
+function checkboxOf(h, snapshot, actions, key) {
+  return h('input', {
+    key,
+    id: `sh-new-${key}`,
+    type: 'checkbox',
+    className: 'sh-checkbox',
+    checked: snapshot.form[key] === true,
+    disabled: snapshot.submitting === true,
+    'data-sh-new-checkbox': key,
+    onChange: (event) => actions.setField(key, event?.target?.checked === true),
+  });
+}
+
 function renderSerialForm(h, snapshot, actions, context) {
   const ports = Array.isArray(context.ports) ? context.ports : [];
   const form = snapshot.form;
@@ -887,13 +925,15 @@ function renderSerialForm(h, snapshot, actions, context) {
       })
       : null,
   ];
-  // 高级项默认折叠（UI §4.4「高级展开」：避免首屏噪声）。
+  // 高级项默认折叠（UI §4.4「高级展开」：避免首屏噪声）。RTS/DTR 是开关（boolOf 收值）。
   const advanced = advancedOpen
     ? [
       fieldRow(h, { key: 'dataBits', label: '数据位', control: selectOf(h, snapshot, actions, 'dataBits', [5, 6, 7, 8].map((n) => ({ value: n, label: String(n) }))) }),
       fieldRow(h, { key: 'parity', label: '校验', control: selectOf(h, snapshot, actions, 'parity', ['none', 'even', 'odd'].map((v) => ({ value: v, label: v }))) }),
       fieldRow(h, { key: 'stopBits', label: '停止位', control: selectOf(h, snapshot, actions, 'stopBits', [1, 2].map((n) => ({ value: n, label: String(n) }))) }),
       fieldRow(h, { key: 'flow', label: '流控', control: selectOf(h, snapshot, actions, 'flow', ['none', 'rtscts'].map((v) => ({ value: v, label: v }))) }),
+      fieldRow(h, { key: 'rts', label: 'RTS', control: checkboxOf(h, snapshot, actions, 'rts') }),
+      fieldRow(h, { key: 'dtr', label: 'DTR', control: checkboxOf(h, snapshot, actions, 'dtr') }),
     ]
     : [];
   return h('div', { key: 'serial', style: { display: 'grid', gap: '10px' } },

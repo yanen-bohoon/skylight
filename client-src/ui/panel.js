@@ -8,12 +8,14 @@ import { NO_MODEL, NO_WORKBENCH_MODEL } from '../lib/no-model.js';
 import { PANEL_CSS } from '../lib/panel-css.js';
 import { SHELL_TOKEN_CSS } from '../lib/shell-tokens.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
+import { hasUncategorizedEntries } from '../model/history-browser-model.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
 import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
 import { createNewSessionController, renderNewSessionSheet } from './new-session.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
 import { createShutdownSurface, renderShutdownSheet, SHUTDOWN_PHASE, SHUTDOWN_TEXT } from './shutdown.js';
+import { createShellWiring, SHELL_WIRING_TEXT } from './shell-wiring.js';
 import { renderTerminalPane, syncPaneActionRows } from './terminal-view.js';
 import { createSessionTreeView } from './tree.js';
 import { activeSearchInput } from './ui-state.js';
@@ -440,16 +442,23 @@ function shellSessionTree(connectionSeam, props = {}) {
 let shellNewSession = null;
 let shellNewSessionTree = [];
 
+/** U26 L1：弹层与面板共享一份控制器（模块级延迟创建）；面板用 useSync 订阅它的快照。 */
+function shellNewSessionOf(connectionSeam) {
+  if (shellNewSession === null) shellNewSession = createNewSessionController(connectionSeam);
+  return shellNewSession;
+}
+
 function rememberTree(sessions) {
   shellNewSessionTree = Array.isArray(sessions) ? sessions : [];
   return shellNewSessionTree;
 }
 
 function openShellNewSession(connectionSeam, start = null) {
-  if (shellNewSession === null) shellNewSession = createNewSessionController(connectionSeam);
-  // 分支「在此新建」带自己的分支；树头 [+ 新建] 没有起点，弹层默认取树当前选区（UI §1.5）。
-  shellNewSession.open({ tree: shellNewSessionTree, preselect: start === null ? null : `${start.project}／${start.agent}` });
-  return shellNewSession;
+  const model = shellNewSessionOf(connectionSeam);
+  // 分支「在此新建」带自己的分支（U26 L5.2：按 {project, agent} 二元组传，不拼 `／` 字符串）；
+  // 树头 [+ 新建] 没有起点，弹层默认取树当前选区（UI §1.5）。
+  model.open({ tree: shellNewSessionTree, preselect: start === null ? null : { project: start.project, agent: start.agent } });
+  return model;
 }
 
 /**
@@ -474,6 +483,19 @@ function shellShutdownSurface(connectionSeam, windowBridge) {
     onWindowCommand: windowCommand,
   });
   return shellShutdown;
+}
+
+/**
+ * U33：壳级事件面总装（模块级一份，和树/弹层一样延迟创建）。
+ *
+ * 一条 /events 连接同时喂树（经 `shellWiring` 递给 `shellSessionTree`）、断线重连与
+ * 崩溃横幅（§11.8）。树不再自开连接；关主机界面那份订阅是它自己的（U29 不动）。
+ */
+let shellEventsWiring = null;
+
+function shellWiringOf(connectionSeam) {
+  if (shellEventsWiring === null) shellEventsWiring = createShellWiring({ connectionSeam });
+  return shellEventsWiring;
 }
 
 function SerialLogPanel(props) {
@@ -559,6 +581,22 @@ function SerialLogPanel(props) {
   // 退出中：P0 整体只读 + 顶栏「正在退出」（UI §4.7 / §8 状态矩阵 P0 行）。
   const quitting = quittingSnapshot !== null
     && (quittingSnapshot.phase === SHUTDOWN_PHASE.stopping || quittingSnapshot.phase === SHUTDOWN_PHASE.stoppingFailed);
+  // U33：壳级事件面总装——一条 /events 喂树、断线重连、崩溃横幅（§11.8）。
+  const eventsWiring = shellSeam === null ? null : shellWiringOf(shellSeam);
+  const wiringSnapshot = useSync !== null && eventsWiring !== null
+    ? useSync(eventsWiring.subscribe, eventsWiring.getSnapshot)
+    : null;
+  // U26 L1：新建会话弹层的快照也走 useSync——弹层里的每次敲键/展开高级项都要重画。
+  const shellNewSessionModel = shellSeam === null ? null : shellNewSessionOf(shellSeam);
+  const newSessionSnapshot = useSync !== null && shellNewSessionModel !== null
+    ? useSync(shellNewSessionModel.subscribe, shellNewSessionModel.getSnapshot)
+    : null;
+  useEffectSafe(() => {
+    // 幂等：只开一次；断线由它自己重连，崩溃后 [重试] 是唯一出口。
+    if (eventsWiring === null) return undefined;
+    eventsWiring.connect();
+    return undefined;
+  }, [eventsWiring]);
   const logRefs = useRefSafe(null);
   const cliRefs = useRefSafe(null);
   const composerRefs = useRefSafe(null);
@@ -690,48 +728,77 @@ function SerialLogPanel(props) {
               });
             },
           }, '⏻')),
+      // U33：主机崩溃横幅（UI §11.8）：点名被断开的会话 + [重试]（只重连事件面，§4.3）。
+      wiringSnapshot !== null && wiringSnapshot.banner !== null
+        ? h('div', {
+          role: 'alert',
+          className: 'dsl-crash-banner',
+          'data-sh-crash-banner': String(wiringSnapshot.droppedSessions.length),
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '6px 12px',
+            background: 'rgba(224,74,74,.12)',
+            border: '.5px solid var(--sh-danger)',
+            color: 'var(--sh-danger)',
+            font: 'var(--sh-font-12)',
+          },
+        },
+          h('span', { key: 'text' }, wiringSnapshot.banner),
+          wiringSnapshot.droppedSessions.length > 0
+            ? h('span', { key: 'names', 'data-sh-crash-sessions': 'true', style: { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+              wiringSnapshot.droppedSessions.map((entry) => entry.name).join('、'))
+            : null,
+          h('button', {
+            key: 'retry',
+            type: 'button',
+            className: 'sh-btn',
+            'data-sh-crash-retry': 'true',
+            onClick: () => eventsWiring.retry(),
+          }, SHELL_WIRING_TEXT.retry))
+        : null,
       h('div', { className: 'dsl-workspace' },
         // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
         // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
         shellSeam === null
           ? renderRail(t, logSnapshot, portSnapshot, logModel)
           : shellSessionTree(shellSeam, {
+            // U33：树共享总装的那条 /events 连接（重连/基线都由它递进来），不再自开。
+            shellWiring: eventsWiring,
             // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
             onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
             onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
             // U30：未分类 ⋯ 的两条接线——「打开归档」= 历史面板只看未分类组（P9 过滤）；
-            // 「清空日志与归档」可不可点还差一个树外事实：历史里有没有未分类记录。
+            // 「清空日志与归档」可不可点还差一个树外事实：历史里有没有未分类记录
+            // （判据在模型层 `hasUncategorizedEntries`，与 P9 分组同一份口径，U30 N5）。
             onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
-            uncatHasArchive: (Array.isArray(logSnapshot.historyBrowser?.entries)
-              ? logSnapshot.historyBrowser.entries
-              : []
-            ).some(entry => entry !== null && typeof entry === 'object'
-              && (entry.projectKey === UNCATEGORIZED_PROJECT_KEY
-                || typeof entry.projectKey !== 'string' || entry.projectKey === '')),
+            uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
             hostRunning: quittingSnapshot !== null && typeof quittingSnapshot === 'object'
               && quittingSnapshot.hostState === 'running',
           }),
         // 弹层是整页浮层：挂在标签区之后、面板之内，任何入口打开都画在同一处。
-        shellNewSession !== null && shellNewSession.getSnapshot().open === true
-          ? renderNewSessionSheet(shellNewSession.getSnapshot(), {
+        // U26 L1：快照来自 useSync 的订阅（上面 newSessionSnapshot），敲键/展开高级项都会重画。
+        newSessionSnapshot !== null && newSessionSnapshot.open === true
+          ? renderNewSessionSheet(newSessionSnapshot, {
             h,
             ports: portSnapshot.ports,
             profiles: logSnapshot.sshProfiles ?? [],
             actions: {
-              setField: (key, value) => shellNewSession.setField(key, value),
-              setBranch: (value) => shellNewSession.setBranch(value),
-              setType: (type) => shellNewSession.setType(type),
-              cancel: () => shellNewSession.close(),
+              setField: (key, value) => shellNewSessionModel.setField(key, value),
+              setBranch: (value) => shellNewSessionModel.setBranch(value),
+              setType: (type) => shellNewSessionModel.setType(type),
+              cancel: () => shellNewSessionModel.close(),
               refreshPorts: () => { void portModel.refresh(); },
-              toggleAdvanced: () => {},
+              toggleAdvanced: () => { shellNewSessionModel.toggleAdvanced(); },
               create: () => {
-                void shellNewSession.submit({ ports: portSnapshot.ports }).then((result) => {
+                void shellNewSessionModel.submit({ ports: portSnapshot.ports }).then((result) => {
                   // 失败：弹层自己保留错误条（不关），树上那条乐观行就地转错。
                   if (result.ok !== true && result.entry !== undefined) {
-                    shellNewSession.markReply(result.entry.opId, { state: 'error', error: result.error });
+                    shellNewSessionModel.markReply(result.entry.opId, { state: 'error', error: result.error });
                   } else if (result.ok === true && result.entry !== undefined) {
                     // 成功了就清 pending（事件面随后把乐观行换成真行）。
-                    shellNewSession.markReply(result.entry.opId, { state: 'open' });
+                    shellNewSessionModel.markReply(result.entry.opId, { state: 'open' });
                   }
                 });
               },

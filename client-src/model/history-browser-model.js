@@ -28,6 +28,22 @@ export function baseSessionIdOf(directoryName) {
 }
 
 /**
+ * 「未分类」判据（U30 N5 抽出）：空键/缺键 = 未分类，与树同口径。
+ * 菜单启用（有没有可清理的未分类历史）与分组（`historyGroupsOf`）共用这一份，
+ * 不许在界面层再写一遍。
+ */
+export function isUncategorizedEntry(entry) {
+  return entry !== null && typeof entry === 'object'
+    && (entry.projectKey === UNCATEGORIZED_PROJECT_KEY
+      || typeof entry.projectKey !== 'string' || entry.projectKey === '');
+}
+
+/** 历史里有没有未分类记录（未分类 ⋯ 菜单第一项的启用判据）。 */
+export function hasUncategorizedEntries(entries) {
+  return (Array.isArray(entries) ? entries : []).some(isUncategorizedEntry);
+}
+
+/**
  * P9 历史的分组（U30，UI §4.10）：「未分类」一组 + COM / SSH 两组。
  *
  * 分组与名称只在模型层拼一次，界面照抄——「未分类」的显示名来自 `archiveKeyLabel`，
@@ -38,10 +54,8 @@ export function baseSessionIdOf(directoryName) {
 export function historyGroupsOf(entries, filter = null) {
   const list = Array.isArray(entries) ? entries.filter(entry => entry !== null && typeof entry === 'object') : [];
   // 与树的口径一致（`projectKeyOf`）：空键 = 没有项目 = 未分类，不是第三种分组。
-  const inUncategorized = entry => entry.projectKey === UNCATEGORIZED_PROJECT_KEY
-    || typeof entry.projectKey !== 'string' || entry.projectKey === '';
-  const uncategorized = list.filter(inUncategorized);
-  const rest = list.filter(entry => !inUncategorized(entry));
+  const uncategorized = list.filter(isUncategorizedEntry);
+  const rest = list.filter(entry => !isUncategorizedEntry(entry));
   const groups = Object.freeze([
     Object.freeze({
       key: UNCATEGORIZED_PROJECT_KEY,

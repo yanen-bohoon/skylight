@@ -531,6 +531,9 @@ function localStorageOf() {
  *
  * U28：关闭（P5）同样给一个可注入的 `close` 控制器（包 U31 的乐观引擎），生产里按接缝新建；
  * 30s「关闭未确认」到点由引擎的信号推过来，这里订阅它换一次重画。
+ *
+ * U33：`shellWiring`（`ui/shell-wiring` 的总装）在场时树共享它的 /events 连接，不再自开；
+ * 没有时退回独立路径（自开一条，断线不重连——重连归总装）。
  */
 export function createSessionTreeView({ React, render, rename = null, close = null, uncatPrune = null }) {
   const useEffect = typeof React.useEffect === 'function' ? React.useEffect : () => {};
@@ -543,10 +546,18 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     // 属性名不叫 `seam`：`client.js` 手写半在加载器外壳里有一个同名局部量，生成区借用者守卫
     // 按名字判（`x.seam` 也会命中），所以两边都用 `connectionSeam` 这个不与手写半重名的键。
     const treeSeam = props !== null && typeof props === 'object' ? props.connectionSeam : null;
+    // U33：壳级事件面总装（`ui/shell-wiring` 那一份）。给了它，树就不再自己开 /events，
+    // 只挂总装递进来的同一条连接——断线重连、崩溃横幅、[重试] 都归总装。
+    const shellWiring = props !== null && typeof props === 'object' ? props.shellWiring : null;
     const [sessions, setSessions] = useState(() => []);
     const [memory] = useState(() => treeMemoryOf(localStorageOf()));
     // 展开记忆不进 React 状态（它住在 localStorage）；每次切换就重画一次。
     const [expansionTick, setExpansionTick] = useState(0);
+    // U28 收口：会话行 ⋯ 菜单（重命名 / 关闭会话）一次只开一份，记的是行 id。
+    const [sessionMenuId, setSessionMenuId] = useState(null);
+    const onSessionMenu = (sessionId) => {
+      setSessionMenuId((current) => (current === sessionId ? null : sessionId));
+    };
     const [renameEditor] = useState(() => (
       rename ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
         ? createRenameEditor(treeSeam)
@@ -564,11 +575,11 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
         : null)
     ));
 
-    useEffect(() => {
-      if (treeSeam === null || typeof treeSeam !== 'object' || typeof treeSeam.events !== 'function') return undefined;
-      const connection = treeSeam.events({ since: 0, query: { client: 'shell' } });
+    // 一条事件连接上的树侧监听（U33 抽出来的公共半）：挂在谁开的连接上都一样，
+    // 收尾只摘自己的监听器——连接的开关归开它的一方（总装或下面的独立路径）。
+    const attachEvents = (connection) => {
       const socket = connection !== null && typeof connection === 'object' ? connection.socket : null;
-      if (socket === null || typeof socket.addEventListener !== 'function') return undefined;
+      if (socket === null || typeof socket.addEventListener !== 'function') return () => {};
       let first = true;
       const onFrame = (raw) => {
         let frame = raw !== null && typeof raw === 'object' ? raw.data ?? raw : null;
@@ -603,10 +614,37 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
       socket.addEventListener('message', onFrame);
       return () => {
         if (typeof socket.removeEventListener === 'function') socket.removeEventListener('message', onFrame);
-        if (typeof connection.close === 'function') connection.close();
-        if (typeof socket.close === 'function') socket.close();
       };
-    }, [treeSeam]);
+    };
+
+    useEffect(() => {
+      // U33：总装在场就共享它的连接（连重开它都会重新递进来，基线帧也一并补上），
+      // 树不自己开 /events，也不关总装的连接。
+      if (shellWiring !== null && typeof shellWiring === 'object' && typeof shellWiring.onConnection === 'function') {
+        let detach = () => {};
+        const unsubscribe = shellWiring.onConnection((connection, baseline) => {
+          detach();
+          detach = attachEvents(connection);
+          if (baseline !== null && baseline !== undefined) {
+            setSessions((list) => applyTreeFrame(list, baseline));
+          }
+        });
+        return () => {
+          unsubscribe();
+          detach();
+        };
+      }
+      if (treeSeam === null || typeof treeSeam !== 'object' || typeof treeSeam.events !== 'function') return undefined;
+      // 独立路径（无总装）：不传 since，接缝自己的游标从 0 起步、断线续接（§4.5 规则 3）。
+      const connection = treeSeam.events({ query: { client: 'shell' } });
+      const detach = attachEvents(connection);
+      return () => {
+        detach();
+        if (typeof connection.close === 'function') connection.close();
+        const socket = connection !== null && typeof connection === 'object' ? connection.socket : null;
+        if (socket !== null && typeof socket.close === 'function') socket.close();
+      };
+    }, [treeSeam, shellWiring]);
 
     // U28：关闭的三个异步出口（回执、E7/E9、30s 信号）都不在渲染里——订阅控制器换重画。
     useEffect(() => {
@@ -664,6 +702,8 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
           setSessions((list) => list.filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== sessionId));
         }),
         ...uncatPruneHandlers(uncatController, props, setExpansionTick),
+        sessionMenuId,
+        onSessionMenu,
       }),
     );
   };
@@ -894,8 +934,8 @@ function renderSessionRow(h, node, handlers) {
       if (failed) handlers.onClearFailed(node.id);
       if (closeFailed) handlers.onCloseClearFailed(node.id);
     },
-    // 双击名称 = 行内改名入口（UI §4.2 / §4.5）；closing 的行与保存中的行不打开编辑器。
-    onDoubleClick: canOpen ? () => handlers.onRename(node.id, shown.name) : undefined,
+    // 双击名称格 = 行内改名入口（UI §4.2 / §4.5，U27 收口 N6③：双击只认名称文本，
+    // 不再挂在整行上——点徽标、点行尾按钮都不算）。closing 与保存中的行不打开编辑器。
     onKeyDown: (event) => {
       if (!isRenameKey(event)) return;
       if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -911,7 +951,7 @@ function renderSessionRow(h, node, handlers) {
     children: [
       h('span', { key: 'dot', className: 'sh-tree-dot', style: { ...TREE_STYLE.sessionDot, background: sessionDotColor(node.state) } }),
       editing === null
-        ? renderSessionLabel(h, node, shown)
+        ? renderSessionLabel(h, node, shown, canOpen ? () => handlers.onRename(node.id, shown.name) : undefined)
         : renderSessionLabelEditing(h, node, editing, handlers),
       editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
       // U28：关闭中 pill 与 30s 灰字都占名称格之后的位置（UI §11.3 ② / ⑤）。
@@ -930,23 +970,23 @@ function renderSessionRow(h, node, handlers) {
         : null,
       h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy)),
       node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
-      // 行尾 ⋯：菜单里第一项是「重命名」（UI §4.2 / §4.5）。closing 时禁用并给 tooltip；
-      // 关闭中的乐观行同样不可点菜单（UI §4.6「中」：40% 不透明，不可点菜单）。
+      // 行尾 ⋯：打开行菜单（重命名 / 关闭会话，UI §4.2 / §4.5 / §4.6，U28 收口 N1）。
+      // closing 时禁用并给 tooltip；关闭中的乐观行同样不可点菜单（UI §4.6「中」）。
       h('button', {
         key: 'menu',
         type: 'button',
         className: 'sh-tree-menu',
         'aria-label': `${shown.name} 菜单`,
         'data-sh-tree-menu': node.nodeKey,
-        // closing 是终态路径，禁用；保存中只是暂时不可开（不给 disabled，否则整行看上去变灰）。
+        // closing 是终态路径，禁用；菜单项内部再按 canOpen / canClose 各自判。
         disabled: !canRenameSession(node.session) || closePending,
         title: canRenameSession(node.session) ? undefined : RENAME_TEXT.closingTooltip,
         style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
         onClick: (event) => {
           // 行点击是选中，⋯ 只处理自己的事：不让一次点击同时做两件事。
           if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-          if (!canOpen) return;
-          handlers.onRename(node.id, shown.name);
+          if (!canRenameSession(node.session) || closePending) return;
+          handlers.onSessionMenu(node.id);
         },
       }, '⋯'),
       // U28：行尾 × = 关闭会话（无二次确认，UI §4.6）；关闭中禁用（单飞，不叠加请求）。
@@ -970,13 +1010,15 @@ function renderSessionRow(h, node, handlers) {
 }
 
 /** 静态名称格：保存中挂 1px accent 虚线底边，其余原样（UI §4.5「成功 → 虚线消失」）。 */
-function renderSessionLabel(h, node, shown) {
+function renderSessionLabel(h, node, shown, onDoubleClick = undefined) {
   const prefix = `${node.endpointLabel}（${shown.name}）`;
   return h('span', {
     key: 'label',
     className: 'sh-tree-label',
     title: prefix,
     'data-sh-rename-state': shown.pending ? 'pending' : (shown.failed ? 'failed' : 'idle'),
+    // U27 收口 N6③：双击改名只认名称文本；`undefined` = 该行当前不可开（closing/保存中）。
+    onDoubleClick,
     style: { ...TREE_STYLE.label, ...(shown.pending ? RENAME_PENDING_STYLE : {}) },
   }, prefix);
 }
@@ -992,6 +1034,61 @@ function renderSessionLabelEditing(h, node, editing, handlers) {
     h('span', { key: 'prefix', className: 'sh-tree-label-prefix' }, `${node.endpointLabel}（`),
     renderRenameEditor(h, editing, handlers.renameActions ?? {}),
     h('span', { key: 'suffix', className: 'sh-tree-label-suffix' }, '）'));
+}
+
+/**
+ * 会话行 ⋯ 菜单（U28 收口 N1）：两项——「重命名」（U27 的入口之一）与「关闭会话」
+ * （UI §4.6 与行尾 × 同一条路）。菜单项的禁用判据与行内入口共用同一套谓词，
+ * 不在菜单里另写一份状态机。
+ */
+function renderSessionMenu(h, node, handlers) {
+  const shown = renameDisplayOf(node.session, null);
+  const canRename = canBeginRename(node.session, handlers.rename);
+  const closePending = handlers.close !== null && handlers.close !== undefined
+    && typeof handlers.close.pending === 'object'
+    && handlers.close.pending[node.id] !== undefined;
+  const canClose = canCloseSession(node.session) && !closePending;
+  const menuItem = (key, label, enabled, onClick) => h('button', {
+    key,
+    type: 'button',
+    className: 'sh-tree-session-menu-item',
+    'data-sh-tree-session-menu-item': key,
+    disabled: !enabled,
+    style: {
+      display: 'block',
+      width: '100%',
+      padding: '4px 12px',
+      border: 'none',
+      background: 'transparent',
+      color: enabled ? 'var(--sh-text-1)' : 'var(--sh-text-3)',
+      cursor: enabled ? 'pointer' : 'not-allowed',
+      font: 'var(--sh-font-12)',
+      textAlign: 'left',
+    },
+    onClick: (event) => {
+      if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+      if (!enabled) return;
+      handlers.onSessionMenu(node.id);
+      onClick();
+    },
+  }, label);
+  return h('div', {
+    key: `${node.nodeKey}:session-menu`,
+    className: 'sh-tree-session-menu',
+    'data-sh-tree-session-menu': node.id,
+    style: {
+      marginLeft: '36px',
+      background: 'var(--sh-bg-2)',
+      border: '1px solid var(--sh-border-2)',
+      borderRadius: '6px',
+      boxShadow: 'var(--sh-shadow-2)',
+      padding: '4px 0',
+      display: 'flex',
+      flexDirection: 'column',
+    },
+  },
+    menuItem('rename', RENAME_TEXT.menu, canRename, () => handlers.onRename(node.id, shown.name)),
+    menuItem('close', CLOSE_TEXT.action, canClose, () => handlers.onCloseSession(node.id)));
 }
 
 function renderAgentRow(h, node, handlers) {
@@ -1055,6 +1152,9 @@ export function renderSessionTree(h, tree, handlers = {}) {
     onClearFailed: typeof handlers.onClearFailed === 'function' ? handlers.onClearFailed : noop,
     onDismissToast: typeof handlers.onDismissToast === 'function' ? handlers.onDismissToast : noop,
     onRetryToast: typeof handlers.onRetryToast === 'function' ? handlers.onRetryToast : null,
+    // U28 收口：会话行 ⋯ 菜单（重命名 / 关闭会话）一次只开一份。
+    sessionMenuId: handlers.sessionMenuId ?? null,
+    onSessionMenu: typeof handlers.onSessionMenu === 'function' ? handlers.onSessionMenu : noop,
     // U28：关闭会话（行尾 ×）与失败 toast 的两个动作。
     onCloseSession: typeof handlers.onCloseSession === 'function' ? handlers.onCloseSession : noop,
     onCloseClearFailed: typeof handlers.onCloseClearFailed === 'function' ? handlers.onCloseClearFailed : noop,
@@ -1102,6 +1202,8 @@ export function renderSessionTree(h, tree, handlers = {}) {
   for (const node of tree.flat) {
     if (node.type === 'session') {
       rows.push(renderSessionRow(h, node, { ...bound, showAgentBadge: underUncategorized }));
+      // U28 收口 N1：⋯ 打开的行菜单（开着的那一份），紧跟在它的行下面。
+      if (bound.sessionMenuId === node.id) rows.push(renderSessionMenu(h, node, bound));
       continue;
     }
     if (node.type === 'agent') {

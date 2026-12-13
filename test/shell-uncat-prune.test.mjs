@@ -463,6 +463,132 @@ test('prune: success closes the sheet, keeps the counters zero and toasts 已清
 });
 
 // ---------------------------------------------------------------------------
+// 6b. U30 N6 补测：E15 `logs.pruned` 先到（无回执）也收尾；迟到回执幂等
+// ---------------------------------------------------------------------------
+
+test('prune: E15 logs.pruned arriving first settles the round and the late ack is idempotent', async () => {
+  const connection = deferredConnection();
+  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+
+  await openReadySheet(tree, connection, { deleted: 2, freedBytes: 2048 });
+  clickConfirm(tree.container.refresh());
+  assert.equal(tree.controller.getSnapshot().status, 'pruning');
+
+  // 回执还没到，主机先推 E15：弹层关、计数保持归零、toast「已清空未分类」。
+  tree.events.emit({
+    type: 'logs.pruned',
+    seq: 2,
+    data: { projectKey: UNCATEGORIZED, deleted: 2, evicted: 0, freedBytes: 2048, errors: [], failed: 0 },
+  });
+  let snapshot = tree.controller.getSnapshot();
+  assert.equal(snapshot.open, false, 'E15 先到关弹层');
+  assert.equal(snapshot.status, 'idle');
+  assert.equal(snapshot.zeroed, true, '计数保持归零（真值）');
+  assert.deepEqual(snapshot.counters, { sessions: 0, bytes: 0 });
+  let toasts = toastsOf(tree.container.refresh());
+  assert.equal(toasts.map((item) => item.props['data-sh-uncat-toast-text']).includes(UNCAT_PRUNE_TEXT.successToast), true);
+
+  // 迟到的成功回执：幂等覆盖，不再弹第二次、不改变界面。
+  connection.resolve(1, { ok: true, value: { deleted: 2, errors: [] } });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  snapshot = tree.controller.getSnapshot();
+  assert.equal(snapshot.status, 'idle', '迟到回执幂等覆盖');
+  assert.equal(snapshot.zeroed, true);
+  toasts = toastsOf(tree.container.refresh());
+  assert.equal(toasts.filter((item) => item.props['data-sh-uncat-toast-text'] === UNCAT_PRUNE_TEXT.successToast).length, 1, '成功 toast 只有一份');
+});
+
+// ---------------------------------------------------------------------------
+// 6c. U30 N6 补测：E15 带 errors → 部分失败（failedDirs = errors.length）
+// ---------------------------------------------------------------------------
+
+test('prune: E15 with errors settles as partial with the failed directory count', async () => {
+  const connection = deferredConnection();
+  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+
+  await openReadySheet(tree, connection, { deleted: 3, freedBytes: 3072 });
+  clickConfirm(tree.container.refresh());
+
+  tree.events.emit({
+    type: 'logs.pruned',
+    seq: 2,
+    data: {
+      projectKey: UNCATEGORIZED,
+      deleted: 3,
+      evicted: 0,
+      freedBytes: 3072,
+      errors: [{ directoryName: 's8', message: 'EBUSY' }],
+      failed: 1,
+    },
+  });
+  const snapshot = tree.controller.getSnapshot();
+  assert.equal(snapshot.status, 'partial');
+  assert.equal(snapshot.done, 3);
+  assert.equal(snapshot.failedDirs, 1, 'failedDirs = errors.length（§4.5 E15）');
+  assert.equal(snapshot.zeroed, true, '成功部分保留');
+  const component = tree.container.refresh();
+  const errorBar = errorBarOf(component);
+  assert.equal(errorBar.props['data-sh-uncat-error'], 'partial');
+  assert.equal(textOf(walk(errorBar).find((item) => item.type === 'span')), UNCAT_PRUNE_TEXT.partial(3, 1));
+});
+
+// ---------------------------------------------------------------------------
+// 6d. U30 N2：统计失败正文只显示「统计失败」，不落回「将删除 0 个会话…」
+// ---------------------------------------------------------------------------
+
+test('prune: a stats error shows only 统计失败 not 将删除 0 个会话', async () => {
+  const connection = deferredConnection();
+  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+
+  uncatMenuButtonOf(tree.container.refresh()).props.onClick({ stopPropagation() {} });
+  walk(uncatMenuOf(tree.container.refresh()))
+    .find((item) => item.props?.['data-sh-uncat-menu-item'] === 'prune').props.onClick();
+  connection.resolve(0, { ok: false, error: { code: 'logs/stats-failed', message: '读盘失败' } });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const sheet = sheetOf(tree.container.refresh());
+  assert.ok(sheet, '统计失败弹层仍开着');
+  assert.equal(sheet.props['data-sh-uncat-prune'], 'stats-error');
+  const body = walk(sheet).find((item) => item.props?.['data-sh-uncat-body'] !== undefined);
+  assert.equal(textOf(body), UNCAT_PRUNE_TEXT.statsError, '正文只有「统计失败」');
+  assert.doesNotMatch(textOf(body), /将删除 0 个会话/, '不许落回零计数删除句');
+  // 错误条带原因 + [重试] 重读统计。
+  const errorBar = errorBarOf(tree.container.refresh());
+  assert.equal(errorBar.props['data-sh-uncat-error'], 'stats');
+  assert.match(textOf(errorBar), /读盘失败/);
+  walk(errorBar).find((item) => item.props?.['data-sh-uncat-retry'] === 'stats').props.onClick();
+  assert.equal(connection.calls.length, 2, '重试重读 dryRun 统计');
+});
+
+// ---------------------------------------------------------------------------
+// 6e. U30 N4：清理中点遮罩不关弹层（与 [取消] 禁用同口径）
+// ---------------------------------------------------------------------------
+
+test('prune: clicking the overlay while pruning does not close the sheet', async () => {
+  const connection = deferredConnection();
+  const tree = mountUncatTree({ rpc: connection.rpc, sessions: [projection()] });
+
+  await openReadySheet(tree, connection, { deleted: 2, freedBytes: 2048 });
+  clickConfirm(tree.container.refresh());
+  const overlay = overlayOf(tree.container.refresh());
+  assert.ok(overlay, '遮罩在');
+  overlay.props.onClick();
+  assert.equal(tree.controller.getSnapshot().open, true, '清理中点遮罩不关弹层');
+
+  // 回执照常结算：E15 到达才关。
+  tree.events.emit({
+    type: 'logs.pruned',
+    seq: 2,
+    data: { projectKey: UNCATEGORIZED, deleted: 2, evicted: 0, freedBytes: 2048, errors: [], failed: 0 },
+  });
+  assert.equal(tree.controller.getSnapshot().open, false, 'E15 正常收尾关弹层');
+});
+
+// ---------------------------------------------------------------------------
 // 7. 10s 无回执：恢复计数与列表，迟到的回执不许再改界面
 // ---------------------------------------------------------------------------
 

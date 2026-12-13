@@ -122,7 +122,7 @@ export function createCloseController(connection, options = {}) {
   };
 
   /** 引擎的超时信号：这里只认 30s「关闭未确认」（resolve 档，引擎已把这轮结束掉）。 */
-  ops.watch((signal) => {
+  const unwatchOps = ops.watch((signal) => {
     if (signal.code !== OPTIMISTIC_SIGNAL.CLOSE_UNCONFIRMED.code) return;
     const sessionId = textValue(signal.sessionId);
     if (sessionId === '' || snapshot.pending[sessionId] === undefined) return;
@@ -245,6 +245,7 @@ export function createCloseController(connection, options = {}) {
     },
 
     dispose() {
+      unwatchOps();
       ops.reset();
       for (const handle of toastTimers.values()) schedule.clear(handle);
       toastTimers.clear();

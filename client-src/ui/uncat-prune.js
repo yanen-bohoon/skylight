@@ -530,8 +530,12 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
     ? UNCAT_PRUNE_TEXT.loading
     : status === 'empty'
       ? UNCAT_PRUNE_TEXT.empty
-      // 正文用统计值（清理中也不改口）：乐观归零只作用于外部计数与归档列表。
-      : UNCAT_PRUNE_TEXT.body(stats.sessions, formatByteSize(stats.bytes));
+      // 统计失败正文只显示「统计失败」（U30 N2）：零计数是从未取到统计，
+      // 不是「真的没有可删的内容」，不许落回「将删除 0 个会话…」那句话。
+      : status === 'stats-error'
+        ? UNCAT_PRUNE_TEXT.statsError
+        // 正文用统计值（清理中也不改口）：乐观归零只作用于外部计数与归档列表。
+        : UNCAT_PRUNE_TEXT.body(stats.sessions, formatByteSize(stats.bytes));
 
   // 错误条三态：统计失败 / 清理失败（码 + 消息）/ 部分失败（成功数 + 失败目录数）。
   let errorBar = null;
@@ -589,6 +593,8 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
     'data-sh-uncat-prune-overlay': 'true',
     style: UNCAT_PRUNE_STYLE.overlay,
     onClick: () => {
+      // 清理中点遮罩不关弹层（U30 N4）：与 [取消] 禁用同口径——回执/超时仍会结算。
+      if (pruning) return;
       if (onCancel !== null) onCancel();
     },
   },

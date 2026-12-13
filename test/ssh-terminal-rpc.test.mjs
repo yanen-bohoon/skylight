@@ -240,6 +240,8 @@ async function sshActionFixture({ humanIdleMs } = {}) {
     services: { sessions: service, ssh: sshConnect },
   });
   const request = (action, params, kind = 'mcp') => ({ action, params, client: { kind, pid: 1 } });
+  // 注意：这里传的 cols/rows 会被动作层丢弃（§4.4 D 只转发 8 键），会话尺寸走默认 120×30——
+  // 数值相同纯属巧合，断言（同尺寸无副作用、换尺寸才下发）不依赖这两个参数生效。
   const opened = await dispatcher.dispatch(
     request('ssh.open', { host: 'buildbox.example', user: 'dev', cols: 120, rows: 30 }),
     { token: SSH_ACTION_ROOT_TOKEN },

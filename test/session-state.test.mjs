@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -390,7 +390,6 @@ test('wiring: T1/T2/T3/T4/T8/T8b/T9/T10/T11/T11b are emitted from the service, n
       return { types: harness.since(before).map((frame) => frame.type), harness, sessionId };
     };
     const withHandler = await runClosing(true);
-    console.log('DEBUG handle ', JSON.stringify(withHandler.types));
     assert.deepEqual(withHandler.types, ['session.closing', 'session.closed'], 'T8 → T10');
     // 一条迁移只许一条事件：handler 若也发一遍，这里就是 4 条（上一轮"两处都发"的形态）。
     assert.equal(withHandler.types.filter((type) => type === 'session.closing').length, 1, 'T8 只许发一条');
@@ -505,13 +504,12 @@ test('wiring: T1/T2/T3/T4/T8/T8b/T9/T10/T11/T11b are emitted from the service, n
     const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/^\s*\/\/.*$/gm, '');
-    if (process.env.U13_PROBE_NO_STATIC !== '1') {
-      for (const owned of [
-        'session.opening', 'session.opened', 'session.closing', 'session.closed',
-        'session.error', 'session.state', 'session.renamed',
-      ]) {
-        assert.equal(source.includes(`'${owned}'`), false, `${owned} 只能由服务发出，动作面不许出现它`);
-      }
+    // 静态断言不可跳过：不允许用环境变量绕过。
+    for (const owned of [
+      'session.opening', 'session.opened', 'session.closing', 'session.closed',
+      'session.error', 'session.state', 'session.renamed',
+    ]) {
+      assert.equal(source.includes(`'${owned}'`), false, `${owned} 只能由服务发出，动作面不许出现它`);
     }
     // 反向也要有：服务里确实有这些发出点（否则上面可能是"两边都没有"的假绿）。
     const serviceSource = readFileSync(path.join(ROOT, 'host/serial-service.js'), 'utf8');

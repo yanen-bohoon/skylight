@@ -206,6 +206,9 @@ const textOf = (node) => walk(node)
 const rowOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-tree-row'] === `s:${sessionId}`) ?? null;
 const closeButtonOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-tree-close'] === sessionId) ?? null;
 const menuOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-tree-menu'] === `s:${sessionId}`) ?? null;
+// U28 收口 N1：⋯ 打开的行菜单与其中的「关闭会话」项。
+const sessionMenuOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-tree-session-menu'] === sessionId) ?? null;
+const sessionMenuItemOf = (node, sessionId, key) => walk(node).find((item) => item.props?.['data-sh-tree-session-menu-item'] === key) ?? null;
 const pillOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-close-pill'] === sessionId) ?? null;
 const unconfirmedOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-close-unconfirmed'] === sessionId) ?? null;
 const closeToasts = (node) => walk(node).filter((item) => item.props?.['data-sh-close-toast'] !== undefined);
@@ -294,6 +297,36 @@ test('close: the row stays in the tree at 40% with a pill until the ack or event
   assert.equal(rowOf(component, 's1'), null, '成功回执后行出树');
   assert.equal(closeToasts(component).length, 0, '成功不弹 toast');
   assert.equal(Object.keys(tree.controller.getSnapshot().pending).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 1b. U28 收口 N1：⋯ 行菜单里的「关闭会话」与行尾 × 同一条路
+// ---------------------------------------------------------------------------
+
+test('close: the row menu item 关闭会话 sends the same single close request', () => {
+  const connection = deferredConnection();
+  const tree = mountCloseTree({ rpc: connection.rpc, sessions: visible([projection()]) });
+
+  // ⋯ 打开行菜单：里面必须有「关闭会话」这一项（UI §4.6）。
+  menuOf(tree.container.refresh(), 's1').props.onClick({ stopPropagation() {} });
+  const component = tree.container.refresh();
+  assert.ok(sessionMenuOf(component, 's1'), '⋯ 打开行菜单');
+  const closeItem = sessionMenuItemOf(component, 's1', 'close');
+  assert.ok(closeItem, '菜单里有「关闭会话」项');
+  assert.equal(textOf(closeItem), CLOSE_TEXT.action, '菜单项文案与 × 同源');
+  assert.equal(closeItem.props.disabled, false, '可点');
+
+  // 点它：与点 × 同一条路——一次请求、wire body 只有 {sessionId}。
+  closeItem.props.onClick({ stopPropagation() {} });
+  assert.equal(connection.calls.length, 1);
+  assert.equal(connection.calls[0].action, SESSIONS_CLOSE);
+  assert.deepEqual(connection.calls[0].params, { sessionId: 's1' });
+
+  // 关闭中：行菜单整份收起（⋯ 菜单项随 closePending 禁用），× 与 ⋯ 都不再可点。
+  const closing = tree.container.refresh();
+  assert.equal(sessionMenuOf(closing, 's1'), null, '发起关闭后菜单收起');
+  assert.equal(closeButtonOf(closing, 's1').props.disabled, true);
+  assert.equal(menuOf(closing, 's1').props.disabled, true, '关闭中 ⋯ 菜单不可点（UI §4.6「中」）');
 });
 
 // ---------------------------------------------------------------------------
