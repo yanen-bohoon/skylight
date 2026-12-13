@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { SshCommandGuard } from '../host/ssh-command-guard.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 
 function delay(ms) {
@@ -391,6 +394,177 @@ test('ssh_terminal wait/exec: validate new conditions and reject legacy line-log
     assert.equal(result.error.code, 'ssh/screen-unavailable', JSON.stringify(args));
   }
   assert.deepEqual(legacyWrites, []);
+
+  await session.dispose();
+});
+
+/* ───────────────── 动作面（`ssh.exec`，§4.4 D 后四个动作） ───────────────── */
+
+/**
+ * 同一条真 `SshTerminalSession`（假传输），但请求从动作面（`host/actions.js`）发出。
+ *
+ * `ssh.exec` 的返回形状与守卫边界都在动作面：工具面只证明工具自己的行为，动作面
+ * 必须自己验一遍 `stdout`/`stderr`/`exitCodeKnown` 与租约。
+ */
+async function createActionHarness({ cols = 80, rows = 24 } = {}) {
+  const fake = createFakeTerminalTransportFactory();
+  const guard = new SshCommandGuard({ state: { enabled: { A: true } } });
+  const service = new SerialLogService({
+    createSshTerminalSession: (options) => new SshTerminalSession({
+      ...options,
+      transportFactory: fake.factory,
+    }),
+  });
+  service.setCommandGuard(guard);
+  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', cols, rows });
+  const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 13 + 7) & 0xff)).toString('base64url');
+  const clients = new ClientRegistry({ rootToken });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service, guard } });
+  const call = (action, params) => dispatcher.dispatch(
+    { action, params, client: { kind: 'mcp', pid: 4242, name: 'u17-agent' } },
+    { token: rootToken },
+  );
+  return { fake, service, session, transport: fake.transports[0], call };
+}
+
+test('exec: stderr is always the empty string and stdout is the bounded screen delta', async () => {
+  const { session, transport, call } = await createActionHarness();
+  // 远端有 shell integration：动作面照 `ssh-tool` 的 exec 一样用 D 标记收尾，
+  // stdout 因此只看屏幕，不需要（也不许）在动作层重拼标记区间。
+  transport.emitData('\x1b]133;A\x07dev@buildbox:~$ ');
+  assert.equal(session.getShellIntegrationState().supported, true);
+
+  transport.afterWrite = (buffer, fakeTransport) => {
+    if (buffer.toString('utf8') !== 'printf "alpha\\nbravo"\r') return;
+    fakeTransport.emitData('printf "alpha\\nbravo"\r\n');
+    fakeTransport.emitData('alpha\r\nbravo\r\n');
+    fakeTransport.emitData(`${'LONG-OUTPUT-'.repeat(40)}\r\n`);
+    fakeTransport.emitData('\x1b]133;D;0\x07\x1b]133;A\x07dev@buildbox:~$ ');
+  };
+
+  const result = await call('ssh.exec', {
+    sessionId: session.id,
+    command: 'printf "alpha\\nbravo"',
+    timeoutMs: 1000,
+    maxChars: 120,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const value = result.value;
+
+  // PTY 是合并流：stderr 恒为空字符串，这一点靠 `stdout` 一份屏幕去兑现（MCP D6）。
+  assert.equal(value.stderr, '');
+  assert.equal(typeof value.stdout, 'string');
+  assert.equal(value.exitCode, 0);
+  assert.equal(value.exitCodeKnown, true);
+  assert.equal(value.completion, 'shell-integration');
+
+  // stdout 就是同一份有界屏幕的行：动作层自己再拼一份（标记区间、前缀、装饰）就会红。
+  assert.equal(value.stdout, value.screen.lines.join('\n'));
+  assert.ok(value.stdout.length <= 120, `stdout 必须有界（maxChars=120），实际 ${value.stdout.length}`);
+  assert.equal(value.screen.maxChars, 120);
+  assert.equal(value.screen.lineCount, value.screen.lines.length);
+  assert.equal(value.screen.truncated, true);
+  assert.equal(value.stdout.includes('\u001b'), false, '控制序列必须已被清掉');
+  // 边界按“最新在下面”保留：提示符还在，超宽行只留尾部。
+  assert.equal(value.stdout.trimEnd().endsWith('$'), true, JSON.stringify(value.screen.lines));
+
+  await session.dispose();
+});
+
+test('exec: unknown exit code reports exitCodeKnown false and exitCode null', async () => {
+  const { session, transport, call } = await createActionHarness();
+  // 没有 shell integration 的远端、显式不要 sentinel：只能以提示符收尾，退出码就是未知。
+  transport.afterWrite = (buffer, fakeTransport) => {
+    if (buffer.toString('utf8') !== 'echo done\r') return;
+    fakeTransport.emitData('echo done\r\ndone\r\nroot@buildbox:~# ');
+  };
+
+  const result = await call('ssh.exec', {
+    sessionId: session.id,
+    command: 'echo done',
+    sentinel: false,
+    timeoutMs: 1000,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const value = result.value;
+  assert.equal(value.exitCode, null, '未知退出码必须是 null，不是 0');
+  assert.equal(value.exitCodeKnown, false);
+  assert.equal(value.completion, 'prompt');
+  assert.equal(value.stderr, '');
+  assert.ok(value.stdout.includes('done'), JSON.stringify(value.screen.lines));
+
+  await session.dispose();
+});
+
+test('exec: a string sentinel is the custom POSIX token, not a boolean', async () => {
+  const { session, transport, call } = await createActionHarness();
+  // 参数表允许 `sentinel` 是布尔值或哨兵串（与 `ssh-tool` 的 exec 同一条词表）：
+  // 串就是自定义 token，不是"又一个 true"。
+  transport.afterWrite = (buffer, fakeTransport) => {
+    const text = buffer.toString('utf8');
+    if (!text.includes('printf')) return;
+    fakeTransport.emitData(`${text}\r\n`);
+    fakeTransport.emitData('sentinel-output\r\n');
+    fakeTransport.emitData('__DSH_EXEC_u17tok_5__\r\ndev@buildbox:~$ ');
+  };
+
+  const result = await call('ssh.exec', {
+    sessionId: session.id,
+    command: 'false',
+    sentinel: 'u17tok',
+    timeoutMs: 1000,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.value.completion, 'sentinel');
+  assert.equal(result.value.exitCode, 5, '自定义哨兵串后面的退出码必须读出来');
+  assert.equal(result.value.exitCodeKnown, true);
+  assert.ok(result.value.stdout.includes('sentinel-output'), JSON.stringify(result.value.screen.lines));
+  // 包装行里必须真的回显这个 token（随机会被 sentinel 参数顶掉）。
+  assert.ok(
+    transport.writes[0].toString('utf8').includes('EXEC_u17tok_'),
+    transport.writes[0].toString('utf8'),
+  );
+
+  await session.dispose();
+});
+
+test('exec: a second exec on the same session waits for the lease', async () => {  const { session, transport, call } = await createActionHarness();
+  transport.emitData('\x1b]133;A\x07dev@buildbox:~$ ');
+  transport.afterWrite = (buffer, fakeTransport) => {
+    const text = buffer.toString('utf8');
+    if (text === 'sleep 0.2\r') {
+      setTimeout(() => {
+        fakeTransport.emitData('sleep 0.2\r\n\x1b]133;D;0\x07\x1b]133;A\x07dev@buildbox:~$ ');
+      }, 120);
+      return;
+    }
+    if (text === 'echo two\r') {
+      fakeTransport.emitData('echo two\r\necho-two\r\n\x1b]133;D;0\x07\x1b]133;A\x07dev@buildbox:~$ ');
+    }
+  };
+
+  const first = call('ssh.exec', { sessionId: session.id, command: 'sleep 0.2', timeoutMs: 3000 });
+  assert.equal(await waitUntil(() => transport.writes.length === 1), true);
+
+  const second = call('ssh.exec', { sessionId: session.id, command: 'echo two', timeoutMs: 3000 });
+  await delay(40);
+  assert.equal(
+    transport.writes.length,
+    1,
+    '第二次 exec 必须排在第一个的租约后面，不许插进正在跑的命令',
+  );
+  assert.equal(
+    await Promise.race([second.then(() => 'settled'), delay(10).then(() => 'waiting')]),
+    'waiting',
+  );
+
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.equal(firstResult.ok, true, JSON.stringify(firstResult));
+  assert.equal(secondResult.ok, true, JSON.stringify(secondResult));
+  assert.equal(firstResult.value.exitCode, 0);
+  assert.equal(secondResult.value.exitCode, 0);
+  assert.equal(transport.writes.length, 2);
+  assert.match(transport.writes[1].toString('utf8'), /^echo two\r$/u);
 
   await session.dispose();
 });

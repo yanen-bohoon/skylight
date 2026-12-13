@@ -44,6 +44,7 @@ import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 import { HostEvents } from '../host/host-events.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SessionRegistry } from '../host/session-registry.js';
+import { screenPayload } from '../host/ssh-tool.js';
 // U18 的验收用例走**真**归档与**真**档案服务：pass-through 的键必须由生产实现给出，
 // 用一个桩自证"我抄了我自己"证明不了契约（§4.4 E / F：字段名照抄 `main`）。
 import { SerialLogArchive } from '../host/log-archive.js';
@@ -1734,6 +1735,67 @@ test('serial.read: waitMs above 30000 is rejected', async () => {
   const boundary = await dispatcher.dispatch(request('serial.read', { sessionId: 's1', waitMs: 30_000 }), { token: ROOT_TOKEN });
   assert.equal(boundary.ok, false);
   assert.equal(boundary.error.code, 'session/not-found', '30000 在界内，走到会话解析才失败');
+});
+
+/**
+ * §4.4 D / M11 / N14：`ssh.snapshot` 的值就是 `host/ssh-tool.js` 的 `screenPayload` 形状，
+ * 可选 `maxRows?` / `maxChars?` 同名透传。这里把同一份屏幕喂给两个面：
+ * 动作层自己再拼一个"差不多"的快照（少键、不设界）就会与工具面分叉，当场红。
+ */
+test('ssh.snapshot: shape equals screenPayload including maxRows/maxChars', async () => {
+  const rawSnapshot = {
+    cols: 120,
+    rows: 30,
+    cursor: { x: 9, y: 3 },
+    altScreen: false,
+    title: 'buildbox',
+    lines: [
+      'old session residue',
+      'dev@buildbox:~$ uname -a',
+      'Linux buildbox 6.1.0',
+      'dev@buildbox:~$ ',
+    ],
+    totalLines: 4,
+    truncated: false,
+    truncatedRows: 0,
+    truncatedChars: false,
+  };
+  const session = {
+    getInfo: () => ({ id: 'ssh-snap', transport: 'ssh', terminal: true, cols: 120, rows: 30 }),
+    // 会话故意不设界：有界化是 `screenPayload` 的责任，动作层不许假手于会话。
+    async getScreenSnapshot() {
+      return { ...rawSnapshot, lines: [...rawSnapshot.lines] };
+    },
+  };
+  const { dispatcher } = assembly({
+    services: {
+      sessions: {
+        listSessions: () => [],
+        getSshTerminalSession: (id) => (id === 'ssh-snap' ? session : null),
+      },
+    },
+  });
+
+  const result = await dispatcher.dispatch({
+    action: 'ssh.snapshot',
+    params: { sessionId: 'ssh-snap', maxRows: 2, maxChars: 40 },
+    client: { kind: 'mcp', pid: 4242 },
+  }, { token: ROOT_TOKEN });
+  assert.equal(result.ok, true, JSON.stringify(result));
+
+  const value = result.value;
+  // 手抄的 §4.4 D 形状 + M11/N14 的 maxRows/maxChars（13 个键，一个不多一个不少）。
+  assert.deepEqual(Object.keys(value).sort(), [
+    'altScreen', 'cols', 'cursor', 'lineCount', 'lines', 'maxChars', 'maxRows',
+    'rows', 'title', 'totalLines', 'truncated', 'truncatedChars', 'truncatedRows',
+  ].sort());
+  // 同一份输入交给工具面的同一个函数：结果必须逐字相等（一份实现，两个面）。
+  assert.deepEqual(value, screenPayload(session, rawSnapshot, { maxRows: 2, maxChars: 40 }));
+  assert.equal(value.maxRows, 2, 'maxRows 同名透传');
+  assert.equal(value.maxChars, 40, 'maxChars 同名透传');
+  assert.ok(value.lines.length <= 2, JSON.stringify(value.lines));
+  assert.ok(value.lines.join('\n').length <= 40, JSON.stringify(value.lines));
+  assert.equal(value.lineCount, value.lines.length);
 });
 
 // ---------------------------------------------------------------------------

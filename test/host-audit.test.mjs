@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
+import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { ACTION_LIST } from '../host/protocol.js';
 import {
   HOST_AUDIT_ACTIONS,
@@ -565,4 +566,363 @@ test('audit: no read-audit action is derivable from the audit module', () => {
     [],
     'N6：不存在读审计动作',
   );
+});
+
+/**
+ * 真会话 + 真守卫 + 真 `host-audit.json`：守卫命中的那一行必须落盘才算验过。
+ *
+ * 判命令仍是 `SshTerminalSession` + `host/ssh-command-guard.js` 的事（默认守卫状态：
+ * A 类开、B/C 关，`rm -rf /` 命中 A1）；动作面只负责把结论写进审计。
+ */
+async function createGuardedAuditHarness({ store, client }) {
+  const { createActionDispatcher } = await import('../host/actions.js');
+  const { ClientRegistry } = await import('../host/client-registry.js');
+  const { SerialLogService } = await import('../host/serial-service.js');
+  const { SshTerminalSession } = await import('../host/ssh-terminal-session.js');
+  const { SshCommandGuard } = await import('../host/ssh-command-guard.js');
+
+  const fake = createFakeTerminalTransportFactory();
+  const guard = new SshCommandGuard({});
+  const service = new SerialLogService({
+    createSshTerminalSession: (options) => new SshTerminalSession({
+      ...options,
+      transportFactory: fake.factory,
+    }),
+  });
+  service.setCommandGuard(guard);
+  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev' });
+  const clock = createClock();
+  const audit = new HostAuditLog({ documentStore: store, now: clock.now });
+  const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 29 + 11) & 0xff)).toString('base64url');
+  const dispatcher = createActionDispatcher({
+    clientRegistry: new ClientRegistry({ rootToken }),
+    services: { sessions: service, guard, audit },
+  });
+  return {
+    session,
+    transport: fake.transports[0],
+    clock,
+    // 第三个参数只给"同一会话上换一种身份再写一次"的用例（agent 行 vs 人类零行）。
+    dispatch: (action, params, clientOverride = client) => dispatcher.dispatch(
+      { action, params, client: clientOverride },
+      { token: rootToken },
+    ),
+    dispose: () => service.dispose(),
+  };
+}
+
+/**
+ * §4.4 D 守卫边界 + §6 守卫行：agent 的 `ssh.exec` 命中命令守卫时，动作面返回
+ * `terminal/command-blocked`，并在 `host-audit.json` 留**一行**：规则名、命中命令摘要、
+ * `actor`——绝不留完整命令。守卫在主机侧拦，命令一个字节都到不了 PTY。
+ */
+test('audit: a blocked exec writes rule name and command digest, never the full command', async () => {
+  const command = 'rm -rf /';
+  await withAuditDirectory('blocked-exec', async ({ file, store }) => {
+    const harness = await createGuardedAuditHarness({ store, client: MCP_CLIENT });
+    try {
+      const result = await harness.dispatch('ssh.exec', {
+        sessionId: harness.session.id,
+        command,
+        timeoutMs: 1000,
+      });
+
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.error.code, 'terminal/command-blocked', '§4.4 D：守卫命中即 terminal/command-blocked');
+
+      // 守不住命令的主机侧拦截就没有守卫可言：命中命令绝不能出现在写往 PTY 的字节里
+      // （守卫清半行会写一次 Ctrl+C，那是唯一的写）。
+      for (const write of harness.transport.writes) {
+        assert.equal(write.toString('utf8').includes(command), false, '被拦的命令不许到 PTY');
+      }
+
+      const document = await readDocument(file);
+      assert.equal(document.entries.length, 1, `一次被拦的 exec 恰好一行审计，实际 ${document.entries.length} 行`);
+      const [row] = document.entries;
+      assert.equal(row.action, 'ssh.exec');
+      assert.equal(row.outcome, 'blocked');
+      assert.equal(row.code, 'terminal/command-blocked');
+      assert.equal(row.actor, 'agent');
+      assert.equal(row.clientKind, 'mcp');
+      assert.equal(row.sessionType, 'ssh');
+      assert.equal(row.sessionId, harness.session.id);
+      assert.equal(row.at, harness.clock.now());
+
+      // §6 守卫行要的三样：规则名、命中命令摘要、actor。摘要与直接算出的必须一致。
+      assert.equal(row.details.rule, 'A1');
+      assert.equal(row.details.commandDigest, hostAuditCommandDigest(command));
+      assert.equal(row.details.commandChars, command.length);
+      assert.equal(Object.hasOwn(row.details, 'command'), false, '摘要键在，明文键不在');
+
+      const text = await readFile(file, 'utf8');
+      assert.equal(text.includes(command), false, '审计文件里出现了完整命令');
+      assert.equal(text.includes('rm -rf'), false, '连命令前缀也不许留');
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+/** §6 守卫行列的是「agent 侧的 `ssh.write` 与 `ssh.exec`」——写那条也被同一条挂钩记下。 */
+test('audit: a blocked ssh.write writes rule name and command digest, never the full command', async () => {
+  const command = 'rm -rf /';
+  await withAuditDirectory('blocked-write', async ({ file, store }) => {
+    const harness = await createGuardedAuditHarness({ store, client: CLI_CLIENT });
+    try {
+      const result = await harness.dispatch('ssh.write', {
+        sessionId: harness.session.id,
+        data: `${command}\r`,
+      });
+
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.error.code, 'terminal/command-blocked');
+      for (const write of harness.transport.writes) {
+        assert.equal(write.toString('utf8').includes(command), false, '被拦的命令不许到 PTY');
+      }
+
+      const document = await readDocument(file);
+      assert.equal(document.entries.length, 1, `一次被拦的 ssh.write 恰好一行审计，实际 ${document.entries.length} 行`);
+      const [row] = document.entries;
+      assert.equal(row.action, 'ssh.write');
+      assert.equal(row.outcome, 'blocked');
+      assert.equal(row.actor, 'agent');
+      assert.equal(row.clientKind, 'cli');
+      assert.equal(row.details.rule, 'A1');
+      assert.equal(row.details.commandDigest, hostAuditCommandDigest(command));
+      assert.equal(Object.hasOwn(row.details, 'command'), false);
+      // 守卫命中不叠加成功行：被拦的那次只留这一行。
+      assert.deepEqual(document.entries.map((entry) => entry.outcome), ['blocked'], '守卫命中不写 succeeded 行');
+
+      const text = await readFile(file, 'utf8');
+      assert.equal(text.includes(command), false, '审计文件里出现了完整命令');
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+/**
+ * §4.4 D 守卫边界 + §6 守卫行：`#blockedNotices` 是上限 20 条的环，环满后长度恒为 20，
+ * 所以"本次动作是否新增了守卫命中"不能按长度判。先灌满 20 条再拦一次仍是命中：
+ * 错误码必须是 `terminal/command-blocked`，且 `host-audit.json` 一次不少。
+ *
+ * 否则攻击者先灌 20 条无害被拦命令占满环，之后每次被拦尝试都不落审计（守卫边界失效）。
+ */
+test('audit: a blocked exec stays blocked and audited after the notice ring is full', async () => {
+  const command = 'rm -rf /';
+  await withAuditDirectory('blocked-ring', async ({ file, store }) => {
+    const harness = await createGuardedAuditHarness({ store, client: MCP_CLIENT });
+    try {
+      // 环上限 20：第 21 次命中会把环灌满并开始挤掉最早的一条，长度从此不再增长。
+      const rounds = 21;
+      for (let round = 1; round <= rounds; round += 1) {
+        const result = await harness.dispatch('ssh.exec', {
+          sessionId: harness.session.id,
+          command,
+          timeoutMs: 1000,
+        });
+        assert.equal(result.ok, false, `第 ${round} 次被拦仍必须失败：${JSON.stringify(result)}`);
+        assert.equal(
+          result.error.code,
+          'terminal/command-blocked',
+          `第 ${round} 次被拦必须回守卫的契约错误码，实际 ${result.error.code}`,
+        );
+        assert.equal(result.error.details?.rule?.id, 'A1', `第 ${round} 次带规则名`);
+      }
+
+      // 环仍是 20 条（上限不改，只影响回放），但命中序号是 21：两件事互相独立。
+      assert.equal(harness.session.getBlockedNotices().length, 20, 'notice 环上限仍是 20');
+      assert.equal(harness.session.getBlockedNoticeSeq(), rounds, '命中序号单调递增，不随环裁剪回退');
+
+      const document = await readDocument(file);
+      assert.equal(document.entries.length, rounds, `每次命中一行审计，实际 ${document.entries.length} 行`);
+      for (const row of document.entries) {
+        assert.equal(row.action, 'ssh.exec');
+        assert.equal(row.outcome, 'blocked');
+        assert.equal(row.code, 'terminal/command-blocked');
+        assert.equal(row.actor, 'agent');
+        assert.equal(row.details.rule, 'A1');
+        assert.equal(row.details.commandDigest, hostAuditCommandDigest(command));
+      }
+      const text = await readFile(file, 'utf8');
+      assert.equal(text.includes(command), false, '审计文件里出现了完整命令');
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+/**
+ * 没有序号口的测试桩：仍按 `getBlockedNotices()` 的长度判增量（兼容回退）。
+ * 生产路径一律走序号，这里只钉住"旧桩不因为多了一个读数口就整体失效"。
+ */
+test('audit: guard detection still falls back to the notice count for a session without a sequence port', async () => {
+  const { guardBlockAfter, guardNoticeMark } = await import('../host/ssh-guard-audit.js');
+  const rule = { id: 'A1', class: 'A', title: 'recursive delete', usage: 'rm -rf /' };
+  const stub = {
+    notices: [],
+    getBlockedNotices() { return this.notices; },
+  };
+
+  const before = guardNoticeMark(stub);
+  assert.equal(before.seq, null, '没有 getBlockedNoticeSeq() 时退回长度游标');
+  assert.equal(guardBlockAfter(stub, before), null, '还没有命中时不报命中');
+
+  stub.notices = [{ text: 'rm -rf /', rule, at: 1 }];
+  assert.equal(guardBlockAfter(stub, before)?.id, 'A1', '长度增长即命中，规则取末条');
+  assert.equal(guardBlockAfter(stub, guardNoticeMark(stub)), null, '没有新增就不重复判定');
+});
+
+/** 真串口服务的假传输：只开/关/收/写，不碰系统端口（与设备无关）。 */
+class AuditSerialTransport {
+  constructor() {
+    this.dataListener = null;
+    this.writes = [];
+  }
+
+  async open() {}
+
+  async close() {}
+
+  onData(listener) {
+    this.dataListener = listener;
+    return () => {
+      this.dataListener = null;
+    };
+  }
+
+  onError() {
+    return () => {};
+  }
+
+  onClose() {
+    return () => {};
+  }
+
+  async setSignals() {}
+
+  async write(data) {
+    this.writes.push(data);
+    return { bytesWritten: data.length };
+  }
+}
+
+/**
+ * §6：agent（mcp/cli）的 `serial.write` 成功后落**一行**，形状照 `recordFlashAudit`；
+ * 壳（人类面板）的同类写不算「agent 写入」，零行。串口数据本身绝不出现在文件里。
+ */
+test('audit: an agent serial.write writes one succeeded row and no serial payload', async () => {
+  const { createActionDispatcher } = await import('../host/actions.js');
+  const { ClientRegistry } = await import('../host/client-registry.js');
+  const { SerialLogService } = await import('../host/serial-service.js');
+
+  await withAuditDirectory('agent-serial-write', async ({ file, store }) => {
+    const transports = [];
+    const service = new SerialLogService({
+      transportFactory: () => {
+        const transport = new AuditSerialTransport();
+        transports.push(transport);
+        return transport;
+      },
+    });
+    const clock = createClock();
+    const audit = new HostAuditLog({ documentStore: store, now: clock.now });
+    const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 7 + 3) & 0xff)).toString('base64url');
+    const dispatcher = createActionDispatcher({
+      clientRegistry: new ClientRegistry({ rootToken }),
+      services: { sessions: service, audit },
+    });
+    const dispatch = (action, params, client) => dispatcher.dispatch({ action, params, client }, { token: rootToken });
+
+    try {
+      const opened = await dispatch('serial.open', { path: 'COM3', baudRate: 115200 }, MCP_CLIENT);
+      assert.equal(opened.ok, true, JSON.stringify(opened));
+      const sessionId = opened.value.session.id;
+
+      const agentWrite = await dispatch('serial.write', { sessionId, data: 'AT+RST\r' }, MCP_CLIENT);
+      assert.equal(agentWrite.ok, true, JSON.stringify(agentWrite));
+      // 人类面板写同一会话：不属于 §6 的「agent 写入」。
+      const humanWrite = await dispatch('serial.write', { sessionId, data: 'AT+GMR\r' }, PANEL_CLIENT);
+      assert.equal(humanWrite.ok, true, JSON.stringify(humanWrite));
+
+      const document = await readDocument(file);
+      const rows = document.entries.filter((entry) => entry.action === 'serial.write');
+      assert.equal(rows.length, 1, `agent 写一次恰好一行，人类写零行；实际 ${rows.length} 行`);
+      const [row] = rows;
+      assert.equal(row.outcome, 'succeeded');
+      assert.equal(row.code, null);
+      assert.equal(row.actor, 'agent');
+      assert.equal(row.clientKind, 'mcp');
+      assert.equal(row.clientPid, 4343);
+      assert.equal(row.clientName, 'dsh-agent');
+      assert.equal(row.sessionType, 'serial');
+      assert.equal(row.sessionId, sessionId);
+      assert.equal(row.at, clock.now());
+      assert.deepEqual(row.details, {}, '写入内容不进审计');
+
+      const text = await readFile(file, 'utf8');
+      for (const data of ['AT+RST', 'AT+GMR']) {
+        assert.equal(text.includes(data), false, `串口数据不许进审计：${data}`);
+      }
+    } finally {
+      await service.dispose();
+    }
+  });
+});
+
+/**
+ * §6：`ssh.write` 与 `ssh.exec` 成功后各落一行；壳（人类）的 `ssh.write` 零行；
+ * 守卫命中的那一次只有守卫那一行（不叠加成功行）。三条路径共用动作面同一处 helper。
+ */
+test('audit: agent ssh.write and ssh.exec each write one succeeded row, the shell writes none', async () => {
+  await withAuditDirectory('agent-ssh-write', async ({ file, store }) => {
+    const harness = await createGuardedAuditHarness({ store, client: CLI_CLIENT });
+    try {
+      const sessionId = harness.session.id;
+
+      const write = await harness.dispatch('ssh.write', { sessionId, data: 'echo hi\r' });
+      assert.equal(write.ok, true, JSON.stringify(write));
+
+      // 成功 exec 走 shell integration 的 D 标记收尾（与动作面 exec 用例同一套假 PTY 手法）：
+      // 先让远端"报"一次 prompt 标记，会话才按 shell-integration 收尾。
+      harness.transport.emitData('\x1b]133;A\x07dev@buildbox:~$ ');
+      harness.transport.afterWrite = (buffer, transport) => {
+        if (buffer.toString('utf8') !== 'uname -a\r') return;
+        transport.emitData('uname -a\r\nLinux buildbox 6.1.0\r\n');
+        transport.emitData('\x1b]133;D;0\x07\x1b]133;A\x07dev@buildbox:~$ ');
+      };
+      const exec = await harness.dispatch('ssh.exec', { sessionId, command: 'uname -a', timeoutMs: 1000 });
+      assert.equal(exec.ok, true, JSON.stringify(exec));
+
+      // 人类在同一个会话上写：`client.kind === 'shell'`，不算「agent 写入」。
+      const human = await harness.dispatch('ssh.write', { sessionId, data: 'ls\r' }, PANEL_CLIENT);
+      assert.equal(human.ok, true, JSON.stringify(human));
+
+      const document = await readDocument(file);
+      assert.deepEqual(
+        document.entries.map((entry) => [entry.action, entry.outcome]),
+        [['ssh.write', 'succeeded'], ['ssh.exec', 'succeeded']],
+        'agent 的 ssh.write 与 ssh.exec 各一行，人类写零行',
+      );
+      const [writeRow, execRow] = document.entries;
+      assert.equal(writeRow.action, 'ssh.write');
+      assert.equal(writeRow.actor, 'agent');
+      assert.equal(writeRow.clientKind, 'cli');
+      assert.equal(writeRow.clientName, 'serial-cli');
+      assert.equal(writeRow.sessionType, 'ssh');
+      assert.equal(writeRow.sessionId, sessionId);
+      assert.equal(writeRow.code, null);
+      assert.deepEqual(writeRow.details, {}, 'written bytes 不进审计');
+      assert.equal(execRow.action, 'ssh.exec');
+      assert.equal(execRow.actor, 'agent');
+      assert.equal(execRow.code, null);
+      assert.deepEqual(execRow.details, {}, '命令全文不进审计');
+
+      const text = await readFile(file, 'utf8');
+      assert.equal(text.includes('echo hi'), false, 'ssh.write 的字节不许进审计');
+      assert.equal(text.includes('uname -a'), false, 'ssh.exec 的命令不许进审计');
+    } finally {
+      await harness.dispose();
+    }
+  });
 });
