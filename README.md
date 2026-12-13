@@ -435,6 +435,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1434 条**（`npm test` 全量；其中 1 条 `0600` 权限用例在 Windows 上按平台跳过）。
+**v0.4.0** · 自动化测试 **1440 条**（`npm test` 全量；其中 5 条按平台/环境跳过：4 条 `@real-device`/`@real-ssh` 真实设备环境用例 + 1 条 `0600` 权限用例）。
 
 串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

@@ -104,6 +104,11 @@ export class SerialLogService {
    */
   #rollbackFor = new Map();
   /**
+   * 最后已发布的公开投影（唯一维护点是 `#publish`）：presence 去重与「T5/T6/T7
+   * 只从 open 出发」的判定都读这一份，不另立第二份状态真相。
+   */
+  #publishedStates = new Map();
+  /**
    * 写动作单飞（§4.1 通则 2）：同一个 `sessionId` 上的 `close`/`retry`/`rename` 同时只跑一个，
    * 重复请求挂到在飞的那次上、共用其结果。键是裸 `sessionId`——跨动作也要互斥，
    * 所以不能按 (项目, 动作) 分开记。
@@ -247,6 +252,22 @@ export class SerialLogService {
       this.#events.publish(type, data);
     } catch {
       // 见上：通知失败不回滚已经发生的状态迁移。
+      return;
+    }
+    // 最后已发布投影（唯一闸口）：只有总线真的收下才更新，记录才与壳看到的一致。
+    // `session.presence` 的 data 没有 session（E10），只动 presence；`session.closed`
+    // 表达移除，删掉记录；其余带整条投影的事件（opening/opened/closing/error/state/
+    // renamed）都从 `data.session` 取同一份状态。
+    if (type === 'session.closed') {
+      this.#publishedStates.delete(data?.id);
+    } else if (type === 'session.presence') {
+      const published = this.#publishedStates.get(data?.id);
+      if (published !== undefined) published.presence = data.presence;
+    } else if (typeof data?.session?.id === 'string') {
+      this.#publishedStates.set(data.session.id, {
+        state: data.session.state,
+        presence: data.session.presence,
+      });
     }
   }
 
@@ -279,6 +300,40 @@ export class SerialLogService {
   /** 一个会话的内部状态（`getState()`）；拿不到就是 `null`。 */
   #internalStateOf(session) {
     return typeof session?.getState === 'function' ? session.getState() : null;
+  }
+
+  /**
+   * 串口会话的内部状态帧 → T5/T6/T7 的事件（§4.5 末段「事件与动作同源」）。
+   *
+   * 只接**最后已发布公开状态是 `open`** 的迁移：`opening→*`、`closing→*` 由
+   * `#announce*`/关闭路径显式发，这里再发一遍就是第二条事件路径。presence 相同即跳过——
+   * 重连循环会重复报同一个 presence，壳只该收到一次变化。
+   */
+  #onSessionState(sessionId, frame) {
+    const published = this.#publishedStates.get(sessionId);
+    if (published === undefined || published.state !== 'open') return;
+    // 公开投影走与读口同一张表：`openingFor/closingFor/rollbackFor` 的覆盖自然生效。
+    const next = this.#stateFieldsOf(sessionId, SESSION_TYPE_OF_KIND[SESSION_KINDS.SERIAL], frame.state);
+    if (next.state === 'open') {
+      if (next.presence === published.presence) return;
+      const data = { id: sessionId, presence: next.presence };
+      if (frame.code !== undefined) data.reason = frame.code;
+      for (const key of ['lastSeen', 'offlineSince', 'reconnectAttempt']) {
+        if (frame[key] !== undefined) data[key] = frame[key];
+      }
+      this.#publish('session.presence', data);
+      return;
+    }
+    // T5（strict 设备消失/写失败）：会话已落成 `error`，投影此刻就是 error。
+    if (next.state === 'error' && frame.state === 'error') {
+      const projection = this.#projectionOf(sessionId);
+      if (projection === null) return;
+      const code = frame.code ?? 'device/offline';
+      this.#publish('session.error', {
+        session: projection,
+        error: { code, message: frame.message ?? code },
+      });
+    }
   }
 
   /** 一个会话当前对外的公开状态；不在注册表里就是 `null`（与"没有这条"同义）。 */
@@ -1549,8 +1604,14 @@ export class SerialLogService {
 
   #attachLineTap(sessionId, session) {
     if (typeof session.subscribe !== 'function') return;
+    // 状态帧与日志行共用这一个订阅（单接缝、单摘除路径）：再挂第二个订阅只会让
+    // 每帧多走一遍回调，也让「关闭成功/dispose 摘除」出现第二份容易漏掉的状态。
     const off = session.subscribe((frame) => {
       if (frame === null || typeof frame !== 'object') return;
+      if (frame.type === 'state') {
+        this.#onSessionState(sessionId, frame);
+        return;
+      }
       if (frame.type !== 'data') return;
       const lines = Array.isArray(frame.lines) ? frame.lines : [];
       for (const line of lines) this.#emitLine(sessionId, line);
