@@ -7,6 +7,11 @@ import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialCliBridge } from '../host/serial-cli-bridge.js';
 import { parseSerialOpenOptions } from '../host/serial-open-options.js';
+import { SerialLogService } from '../host/serial-service.js';
+import { SessionRegistry } from '../host/session-registry.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { GLOBAL_SCOPE } from '../host/project-scope.js';
 
 /**
  * 打开串口只该有一套词汇：同一份入参在 RPC、Agent 工具、wait-online 建会话和
@@ -233,6 +238,121 @@ test('serial open: the same input gets the same verdict at all four entry points
       assert.equal(messages.size, 1, `${label}: one rejection sentence, got ${JSON.stringify([...messages])}`);
     }
   });
+});
+
+/* ─────────── §3.5 名字：动作面 → 真服务 → 注册表，一路看到的必须是同一个值 ─────────── */
+
+const VOCAB_ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 29 + 5) & 0xff)).toString('base64url');
+
+/** 一个不碰真串口的会话：只需要 getInfo/getState，`name` 的存法全在服务与注册表那两层。 */
+class NameOnlySession {
+  constructor(options) {
+    this.options = options;
+    this.state = 'disconnected';
+  }
+
+  async open() {
+    this.state = 'connected';
+    return this;
+  }
+
+  async close() {
+    this.state = 'disconnected';
+  }
+
+  getInfo() {
+    return { id: this.options.id, path: this.options.path, baudRate: this.options.baudRate };
+  }
+
+  getState() {
+    return this.state;
+  }
+}
+
+/** 动作面 + 真 `SerialLogService` + 真 `SessionRegistry`：名字经过的每一层都是真的。 */
+function nameHarness() {
+  const clients = new ClientRegistry({ rootToken: VOCAB_ROOT_TOKEN });
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({ createSession: (options) => new NameOnlySession(options), registry });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
+  const open = (params) => dispatcher.dispatch(
+    { action: 'serial.open', params, client: { kind: 'shell', pid: 1 } },
+    { token: VOCAB_ROOT_TOKEN },
+  );
+  const names = () => service.listSessions({ scope: GLOBAL_SCOPE }).map((entry) => entry.name);
+  return { dispatcher, service, registry, open, names };
+}
+
+test('open: name is trimmed, control chars stripped, empty means fallback', async () => {
+  const cases = [
+    // trim：首尾空白不进存储值，也不进投影。
+    ['  my board  ', 'my board'],
+    // 控制字符先去掉、再 trim：BEL/STX 夹在中间与两头都一样不留。
+    ['\u0007my\u0001board\u001f', 'myboard'],
+    [' \u0000\u0007 ', null],
+    // 空串与纯空白 = 没给名字（**不是**"名叫空"），走兜底名。
+    ['', null],
+    ['   ', null],
+    ['\u0000\u0007\u001b', null],
+    [undefined, null],
+  ];
+  for (const [input, expected] of cases) {
+    const { open, names, service } = nameHarness();
+    const result = await open({ path: 'COM3', ...input === undefined ? {} : { name: input } });
+    assert.equal(result.ok, true, `name=${JSON.stringify(input)} 必须被接受：${JSON.stringify(result.error)}`);
+    const projected = result.value.session.name;
+    assert.equal(projected, expected ?? service.listSessions({ scope: GLOBAL_SCOPE })[0].name,
+      `name=${JSON.stringify(input)} 的投影名`);
+    if (expected === null) {
+      assert.equal(projected, 'COM3 #1', `空 name 由主机补兜底名，实际 ${projected}`);
+    }
+    assert.deepEqual(names(), [projected], '投影里只有一个名字，动作返回与列表逐字相同');
+    assert.equal(projected, projected.trim(), '名字不带首尾空白');
+    assert.equal(projected.length > 0, true, '§3.5：投影里 name 永不为空');
+  }
+
+  // 超过 40 是参数错：不静默截断（截断会让调用方以为存的就是它给的那一串）。
+  const { open } = nameHarness();
+  const tooLong = await open({ path: 'COM3', name: 'x'.repeat(41) });
+  assert.equal(tooLong.ok, false, '41 字符必须被拒');
+  assert.equal(tooLong.error.code, VALIDATION_CODE);
+  assert.match(tooLong.error.message, /name/);
+
+  // name 不进 parseSerialOpenOptions（§4.4 C）：词表认不出它，也不会把它带进串口参数。
+  assert.deepEqual(
+    { ...parseSerialOpenOptions({ path: 'COM3', name: 'x' }).options, name: undefined },
+    { ...parseSerialOpenOptions({ path: 'COM3' }).options, name: undefined },
+    'name 是动作层唯一的附加键，词汇表本身不看它',
+  );
+});
+
+test('open: fallback name is COM3 #1 then COM3 #2 with no recycle', async () => {
+  const { open, names, dispatcher } = nameHarness();
+
+  const first = await open({ path: 'COM3' });
+  assert.equal(first.value.session.name, 'COM3 #1', '首次兜底名从 1 开始');
+
+  // 序号按 (sessionType, endpointBase) 各自计数：别的端口从自己的 #1 起。
+  const other = await open({ path: 'COM7' });
+  assert.equal(other.value.session.name, 'COM7 #1', '别的端点有自己的计数器');
+
+  // 关掉 #1 再开同一端口：序号**不回收**（G4），下一个是 #2，不是 #1。
+  const closed = await dispatcher.dispatch(
+    { action: 'sessions.close', params: { sessionId: first.value.session.id }, client: { kind: 'shell', pid: 1 } },
+    { token: VOCAB_ROOT_TOKEN },
+  );
+  assert.equal(closed.ok, true, JSON.stringify(closed.error));
+  assert.deepEqual(names().sort(), ['COM7 #1'], '关掉的那条已不在列表');
+
+  const second = await open({ path: 'COM3', name: '   ' });
+  assert.equal(second.value.session.name, 'COM3 #2', '删除不回收：关掉 #1 之后是 #2（纯空白 name 走兜底）');
+  assert.deepEqual(names().sort(), ['COM3 #2', 'COM7 #1']);
+
+  // 同一端口第二次打开必然是 `session/already-active`：不做去重、也不顶掉在飞的那条（§4.1 通则 3）。
+  const duplicate = await open({ path: 'COM3' });
+  assert.equal(duplicate.ok, false, '同端口重复打开不许成功');
+  assert.equal(duplicate.error.code, 'session/already-active');
+  assert.deepEqual(names().sort(), ['COM3 #2', 'COM7 #1'], '被拒的那次没有消耗序号、也没多出一条会话');
 });
 
 test('serial open: the agent tool now accepts full 7E1 framing', async () => {

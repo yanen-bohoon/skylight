@@ -68,6 +68,8 @@ function createActiveSessionTable() {
  *   fileSystem?: object,
  *   now?: () => number,
  *   warn?: (message: string) => void,
+ *   // 事件总线（`HostEvents`）：状态迁移由服务在自己的迁移点发出（§4.5「事件与动作同源」）。
+ *   events?: object | null,
  *   // 测试可替换的构造入口（生产不传，全用真对象）
  *   catalog?: object,
  * }} options `dataDir` 是 SSH 五份档案所在的目录（§3.7）。
@@ -91,6 +93,7 @@ export function createHostServices({
   now = Date.now,
   warn = (message) => console.warn(message),
   catalog,
+  events = null,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -104,6 +107,11 @@ export function createHostServices({
   // 而它是**主机的选择**，不是会话的固有属性——挂在组合根装配出来的服务对象上，动作层只读它。
   // 按项目键各记一个：后到者覆盖；`null` 表示这个项目没有活动会话。
   serial.activeSessions = createActiveSessionTable();
+
+  // 事件与动作同源（§4.5）：T1/T2/T3/T10 由服务在真实迁移点发出，动作层只补动作自己
+  // 受理的那半条（`session.closing` / `session.opening` / `session.active`）。
+  // 总线缺席时服务静默不发，不假装成功。
+  serial.setEvents(events ?? null);
 
   // ② 日志归档：会话一开就落盘，与界面订不订阅无关。
   const logSettings = resolveLogArchiveSettings({ env });

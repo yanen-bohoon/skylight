@@ -38,6 +38,7 @@ import {
   STATUS_UNAUTHORIZED,
 } from '../host/host-server.js';
 import { ClientRegistry } from '../host/client-registry.js';
+import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 
 /**
  * 冻结契约（a00db21）↔ `host/protocol.js` / `host/actions.js` / `host/host-server.js` 的逐项核对。
@@ -285,6 +286,33 @@ function assembly({ services } = {}) {
     client: { kind: 'shell', pid: 1 },
   });
   return { clients, dispatcher, request, rootToken: ROOT_TOKEN, projectToken };
+}
+
+/** 上一次 `openCaptureService()` 装配的会话服务收到的 `service.open(options)`。 */
+let lastOpenOptions = null;
+
+/**
+ * 一个只记录"动作层交给服务什么"的会话服务：用来断言 `name` 真的交下去了、
+ * 而 `project`/`agent` 真的没有从 `params` 走进来。
+ */
+function openCaptureService() {
+  lastOpenOptions = null;
+  return {
+    listSessions: () => [],
+    getSession: () => null,
+    async open(options) {
+      lastOpenOptions = options;
+      return {
+        getInfo: () => ({ id: 'serial-log-1', path: options.path, baudRate: options.baudRate }),
+        getState: () => 'connected',
+      };
+    },
+  };
+}
+
+function capturedOptions() {
+  assert.notEqual(lastOpenOptions, null, 'service.open 必须被调用');
+  return lastOpenOptions;
 }
 
 /**
@@ -568,6 +596,118 @@ test('params: 39 actions parse exactly the frozen param names (table-driven)', (
       );
     }
   }
+});
+
+/**
+ * §4.4 C：`serial.open` 的词汇表是 `parseSerialOpenOptions` **一个字段都不改**，动作层只多
+ * 一个可选 `name`（U1）。这张表是那一行的逐字复述，比对的另一头是动作面的参数表 + 词表本身。
+ */
+const SERIAL_OPEN_SPEC_PARAMS = Object.freeze([
+  'path', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr',
+  'stableId', 'presencePolicy', 'absenceTimeoutMs', 'waitForDeviceMs', 'reconnectDelaysMs',
+  'autoReconnect', 'maxLines', 'maxBytes',
+]);
+/** `parseSerialOpenOptions` 认得的键（词表自己那一份，不许被动作层加宽）。 */
+const SLEEP_NO_SLEEP = Object.freeze([...SERIAL_OPEN_SPEC_PARAMS]);
+
+test('serial.open: params match §4.4 C exactly, name is the only added key', async () => {
+  const table = ACTION_PARAMS['serial.open'];
+  const declared = Object.keys(table);
+  // ① 动作面的参数表 = 词汇表的键 + `name`，顺序与 §4.4 C 表一致，一个不多一个不少。
+  assert.deepEqual(
+    declared,
+    [...SERIAL_OPEN_SPEC_PARAMS, 'name'],
+    'serial.open 的参数只能是词汇表的那些键加上唯一新增的 name',
+  );
+  assert.equal(declared.length, SERIAL_OPEN_SPEC_PARAMS.length + 1, '只多一个键');
+
+  // ② `name` **不进** `parseSerialOpenOptions`：词表完全不认识它，也就不会把它当串口参数。
+  const withName = parseSerialOpenOptions({ path: 'COM3', baudRate: 9600, name: 'board' });
+  const withoutName = parseSerialOpenOptions({ path: 'COM3', baudRate: 9600 });
+  assert.deepEqual(withName, withoutName, '§4.4 C：name 不进 parseSerialOpenOptions，结果逐字相同');
+  assert.equal('name' in withName.options, false, '词表不许把 name 混进串口参数');
+
+  // ③ 词表认得 §4.4 C 的每一个键：全给上时，输出的键集合与契约那一行相等（谁在词表里
+  //    偷偷加键，或漏掉一个键，这里都会红）。
+  const everyField = {
+    path: 'COM3',
+    baudRate: 9600,
+    dataBits: 7,
+    parity: 'even',
+    stopBits: 2,
+    flow: 'rtscts',
+    rts: true,
+    dtr: true,
+    stableId: 'usb-1',
+    presencePolicy: 'intermittent',
+    absenceTimeoutMs: 500,
+    waitForDeviceMs: 500,
+    reconnectDelaysMs: [10],
+    autoReconnect: false,
+    maxLines: 100,
+    maxBytes: 1024,
+  };
+  const full = parseSerialOpenOptions(everyField);
+  assert.equal(full.ok, true, full.message);
+  assert.deepEqual(
+    Object.keys(full.options).sort(),
+    [...SLEEP_NO_SLEEP].sort(),
+    '词表认得的键就是 §4.4 C 的那一批（不多、不少）',
+  );
+
+  // ④ 行为：动作面的 `name` 只影响名字，不影响其它任何一个串口参数。
+  const { dispatcher } = assembly({ services: { sessions: openCaptureService() } });
+  const result = await dispatcher.dispatch(
+    { action: 'serial.open', params: { path: 'COM3', baudRate: 9600, name: '  board  ' }, client: { kind: 'shell' } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  const options = capturedOptions();
+  assert.equal('name' in options, true, 'name 要交到服务手里（由服务存进注册表）');
+  // 除 name / channel / projectKey / agent 外，服务收到的串口参数与词表结论逐字相同。
+  const { name: _name, channel: _channel, projectKey: _project, agent: _agent, ...serialOptions } = options;
+  assert.deepEqual(serialOptions, parseSerialOpenOptions({ path: 'COM3', baudRate: 9600 }).options, 'name 不污染串口参数');
+});
+
+test('serial.open: project and agent are rejected as params', async () => {
+  // ① 参数表里没有这两个键：传了也不会被"看见"，更不会被当成授权。
+  //    （`path`/`name` 之外的字面量一个都不许加，所以这里直接查表而非查源码。）
+  const table = ACTION_PARAMS['serial.open'];
+  assert.equal('project' in table, false, '§4.4 C：project 不是打开参数');
+  assert.equal('agent' in table, false, '§4.4 C：agent 不是打开参数');
+
+  // ② 传了「提示忽略」：动作仍成功，但服务**收不到** params 里的 project / agent。
+  const { dispatcher } = assembly({ services: { sessions: openCaptureService() } });
+  const result = await dispatcher.dispatch(
+    {
+      action: 'serial.open',
+      params: { path: 'COM3', project: 'C:/leak', agent: 'someone-else' },
+      client: { kind: 'shell' },
+    },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(result.ok, true, `传了 project/agent 不该让打开失败：${JSON.stringify(result.error)}`);
+  const options = capturedOptions();
+  assert.equal('agent' in options, false, '壳（root token）没有 agent，params.agent 不许变成身份');
+  assert.equal('project' in options, false, 'project 由令牌绑定，不从 params 取');
+  assert.equal('projectKey' in options, false, 'root token 是 global，不绑任何项目键');
+
+  // ③ 也不产生授权：项目级令牌传别的项目，仍是 session/scope-required（越权码，不是参数错）。
+  const projectAssembly = assembly({ services: { sessions: openCaptureService() } });
+  const escalated = await projectAssembly.dispatcher.dispatch(
+    {
+      action: 'serial.open',
+      params: { path: 'COM3', project: 'C:/somewhere-else' },
+      client: { kind: 'mcp' },
+    },
+    { token: projectAssembly.projectToken },
+  );
+  // K3：`project` 不在 params 的提示集合里（只有 scope/projectKey 参与提示比对），
+  // 所以它既不加宽也不报错——真正被忽略的证据是下面的服务入参。
+  assert.equal(escalated.ok, true, `params.project 只是噪声，不参与授权：${JSON.stringify(escalated.error)}`);
+  const projectOptions = capturedOptions();
+  assert.equal('project' in projectOptions, false, '项目级令牌下 project 仍不来自 params');
+  assert.equal(projectOptions.projectKey, 'C:/work/a', 'projectKey 来自令牌记录，不是 params.project');
 });
 
 /** B1：参数缺/形状错只有一个码，`host/validation-failed` 不得存在。 */

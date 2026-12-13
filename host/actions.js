@@ -47,6 +47,7 @@ import {
   SSH_TERMINAL_CODE_FAMILIES,
 } from './operation-result.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
+import { checkTransition, closingState } from './session-state.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
 import { entryVisible, GLOBAL_SCOPE, resolveProjectKey } from './project-scope.js';
@@ -289,6 +290,21 @@ const serialOpenProblem = (params) => {
 };
 
 /**
+ * `serial.open` 的可选 `name`（§4.4 C / §3.5）：`trim` 后 **0–40**、去控制字符。
+ *
+ * 与改名的 `cleanName`（1–40、空串拒绝）只差一个下界：打开时空串/纯空白**不是错**，
+ * 它表示"没给名字"，由主机的 `nextFallbackName` 填兜底。超过 40 则像 `ssh.open` 的
+ * `name` 一样是参数错——不静默截断，否则调用方以为存进去的是它给的那一串。
+ */
+const openNameProblem = (value) => {
+  if (value === undefined) return null;
+  if (typeof value !== 'string') return 'name 必须是字符串';
+  if (value.length > 40) return 'name 必须是 0–40 个字符';
+  const cleaned = stripControlChars(value).trim();
+  return cleaned.length > 40 ? 'name 必须是 0–40 个字符' : null;
+};
+
+/**
  * 冻结参数表：键即 §4.4 "参数"列的参数名，值是该行的校验（返回问题描述或 `null`）。
  *
  * 每个动作只写一份：`ACTION_PARAMS[action]` 就是分派器入口用的那一张，不另建副本。
@@ -347,7 +363,8 @@ const P_SERIAL_OPEN = {
   maxLines: () => serialOpenProblem,
   maxBytes: () => serialOpenProblem,
   // §3.5：打开时的 `name` 可选，空串/纯空白 = 缺省（由主机填兜底名）。
-  name: (p) => optionalString(p?.name, 'name'),
+  // 它**不进** `parseSerialOpenOptions`（§4.4 C 明令），校验只在 `openNameProblem` 一处。
+  name: (p) => openNameProblem(p?.name),
 };
 const P_SERIAL_WRITE = writeParams();
 const P_SERIAL_READ = {
@@ -685,14 +702,37 @@ function runSessionsActivate(ctx) {
   if (typeof active?.select !== 'function') return failure('session/list-failed', '会话服务不可用');
   const target = ctx.params.sessionId ?? null;
   if (target !== null && sessionTypeOf(ctx.services, target, ctx.scope) === null) return notFound(target);
-  const previous = active.current(ctx.scope);
-  const unreadCleared = [];
-  if (previous !== null && previous !== target) {
-    const session = sessionOf(ctx.services, previous, ctx.scope, sessionTypeOf(ctx.services, previous, ctx.scope));
-    for (const cleared of clearUnreadOf(session)) unreadCleared.push(cleared);
-  }
+  const previous = active.current(ctx.scope) ?? null;
+  // 幂等（§4.4 B）：同值重复调用无副作用——不清未读、不发事件、不动表。
+  if (previous === target) return ok({ activeSessionId: target, unreadCleared: [] });
+  // 清未读的对象是**被顶掉的**那条（`unreadCleared` 与 E12 同名同义）。
+  // 那一条可能已经关掉（id 还在活动表里但注册表里没有）：这时没有可清的对象，
+  // 它绝不能变成 `session/not-found`——激活的是 target，不是 previous。
+  const unreadCleared = sessionTypeOf(ctx.services, previous, ctx.scope) === null ? [] : clearUnreadOf(sessionOf(ctx.services, previous, ctx.scope, sessionTypeOf(ctx.services, previous, ctx.scope)));
   active.select(ctx.scope, target);
-  return ok({ activeSessionId: target, unreadCleared });
+  emitEvent(ctx, 'session.active', { activeSessionId: target, unreadCleared: [...unreadCleared] });
+  return ok({ activeSessionId: target, unreadCleared: [...unreadCleared] });
+}
+
+/**
+ * 发一条事件：`bindings.events` 是组合根注入的 `HostEvents`（`app/main.mjs` 已 new 好）。
+ *
+ * 分工是硬要求（§4.5「事件与动作同源」）：**完整的状态迁移由服务发**——T1/T2/T3 在
+ * `SerialLogService.open` 的真实迁移点，T10 在 `close` 移除注册表处。动作层只补它自己
+ * 受理的那半条：T8/T8b 的 `session.closing`、T9 的 `session.opening`、T11 的回滚，
+ * 以及 E12 `session.active`（活动会话是动作的选择，服务上根本没有这个概念）。
+ *
+ * 事件是"通知"，不是结果：总线缺席或不认这个帧就让动作照常返回——把一次成功的关闭
+ * 变成 500，比漏一条事件更糟。
+ */
+function emitEvent(ctx, type, data) {
+  const events = ctx.bindings.events;
+  if (events === null || typeof events?.publish !== 'function') return null;
+  try {
+    return events.publish(type, data);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -728,18 +768,62 @@ function runSessionsRename(ctx) {
   return ok({ session });
 }
 
-/** `sessions.close`（§4.4 B）：成功后会话已不在注册表，再调即 `session/not-found`。 */
+/**
+ * `sessions.close`（§4.4 B"单飞"）：同一会话同时只允许一个在飞的关闭，并发的第二次
+ * **挂到在飞的那次上、共用其结果**——不叠新增关闭、也不叠加速度（§4.1 通则 2）。
+ *
+ * 受理即置 `closingFor`（T8/T8b）：状态迁移用服务自己的那两张表算，动作层不认内部状态名。
+ * 关闭成功（T10）、关闭失败回滚（T11）由服务在真实迁移点发，这里只在受理时发 `session.closing`。
+ */
 async function runSessionsClose(ctx) {
   const { sessionId } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.close !== 'function') {
     return failure('session/close-failed', '会话服务不可用');
   }
-  if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
-  const closed = await service.close(sessionId, { scope: ctx.scope });
-  if (closed === false) return notFound(sessionId);
-  return ok({ sessionId, closed: true });
+  const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
+  if (projection === null) return notFound(sessionId);
+
+  // T8（open→closing）/ T8b（error→closing）：合法边表里没有这条边就是非法状态，如实拒掉。
+  // `closed` 不是边——它连表都进不来，上面已经回成 not-found。
+  const verdict = checkTransition(projection.state, closingState(projection.state));
+  if (verdict.ok === false) {
+    return validationFailure(`sessions.close 不能从 ${projection.state} 状态受理`);
+  }
+
+  const key = inflightKey(ctx.scope, sessionId);
+  const joined = CLOSE_INFLIGHT.get(key);
+  if (joined !== undefined) return joined;
+
+  // 受理即置 `closingFor`（§3.4）：投影在这一刻变为 `closing`，之后的读取方据此置灰。
+  emitEvent(ctx, 'session.closing', { session: { ...projection, state: 'closing' } });
+
+  const run = (async () => {
+    try {
+      const closed = await service.close(sessionId, { scope: ctx.scope });
+      if (closed === false) return notFound(sessionId);
+      return ok({ sessionId, closed: true });
+    } catch (error) {
+      // T11：关闭失败回到关闭前状态（open 或 error）。服务抛的码原样透出
+      // （`session/close-timeout` / `session/close-failed`），动作层不改码。
+      const code = serviceErrorCode(error, 'session/close-failed', ERROR_CODE_FAMILIES.session);
+      emitEvent(ctx, 'session.state', { session: sessionProjection(ctx.services, sessionId, ctx.scope) ?? null, cause: code });
+      return failure(code, errorMessage(error));
+    }
+  })();
+  CLOSE_INFLIGHT.set(key, run);
+  try {
+    return await run;
+  } finally {
+    CLOSE_INFLIGHT.delete(key);
+  }
 }
+
+/** 在飞关闭的键：同一 (项目, 会话) 只跑一次；`global` 也有自己的那一格。 */
+const inflightKey = (scope, sessionId) => `${scope.level === 'project' ? scope.projectKey : '<global>'}\u0000${sessionId}`;
+
+/** 同一 (项目, 会话) 的在飞关闭：并发的第二次共用结果，不叠副作用（§4.1 通则 2）。 */
+const CLOSE_INFLIGHT = new Map();
 
 /**
  * `sessions.retry`（§4.4 B）：只对 `error` 态有效；单飞——同一会话同时只跑一次。
@@ -751,21 +835,32 @@ async function runSessionsClose(ctx) {
  */
 async function runSessionsRetry(ctx) {
   const { sessionId } = ctx.params;
+  const key = inflightKey(ctx.scope, sessionId);
+
+  // 单飞（§4.4 B / §4.1 通则 2）：并发的第二次**挂到在飞的那次上、共用其结果**。
+  // 先查在飞表再查状态——在飞的那次已经把旧会话拿掉了，此时再按 `error` 判会把
+  // "加入"误判成 `session/not-found`。加入方拿到的是同一次重试的结果，不是自己再开一条。
+  const joined = RETRY_INFLIGHT.get(key);
+  if (joined !== undefined) return joined;
+
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (projection === null) return notFound(sessionId);
   const session = sessionOf(ctx.services, sessionId, ctx.scope, projection.sessionType);
   if (session === null) return notFound(sessionId);
-  // 状态判定用同一张映射表（`host/session-state.js` 的公开状态），不自己认内部状态名。
-  if (projection.state !== 'error') return validationFailure('sessions.retry 只对 error 态的会话有效');
+  // I2/I4/I6（§4.2）：合法边表里 `error` 只能去 `closing`（T8b）与 `opening`（T9）。
+  //
+  // 但**边表不够**：`opening→opening` 是自环（表里合法），而"重试一条正在打开的会话"
+  // 没有语义——§4.4 B 的原话是"只对 `error` 态有效"，所以这里显式钉住起点是 `error`。
+  // 两条判据一起用：起点给语义，边表给"这条边真的存在"。
+  const verdict = checkTransition(projection.state, 'opening');
+  if (projection.state !== 'error' || verdict.ok === false) {
+    return validationFailure(`sessions.retry 只对 error 态的会话有效（当前 ${projection.state}）`);
+  }
   const service = ctx.services.sessions;
   const info = sessionInfo(session) ?? {};
-  // 同一会话的重试单飞：并发的第二次挂到在飞的那次上，不叠开第二条会话。
-  const inflight = RETRY_INFLIGHT.get(`${ctx.scope.projectKey ?? '<global>'}\u0000${sessionId}`);
-  if (inflight !== undefined) {
-    await inflight;
-    return ok({ session: sessionProjection(ctx.services, sessionId, ctx.scope) ?? null });
-  }
   const run = (async () => {
+    // T9 的受理：同一 id 重新进 `opening`（`session.opening` 由服务在重开时发出）。
+    emitEvent(ctx, 'session.opening', { session: { ...projection, state: 'opening' } });
     await service.close(sessionId, { scope: ctx.scope });
     if (projection.sessionType === 'ssh') {
       const connect = ctx.services.ssh;
@@ -800,21 +895,32 @@ async function runSessionsRetry(ctx) {
       ...ctx.scope.level === 'project' ? { projectKey: ctx.scope.projectKey } : {},
     });
     return ok({ session: openedSession(ctx, reopened) });
-  })();
-  RETRY_INFLIGHT.set(`${ctx.scope.projectKey ?? '<global>'}\u0000${sessionId}`, run);
+  })()
+    // 失败也要落成信封再进在飞表：加入方拿到的是同一个结果，不是又一次未处理的拒绝。
+    .catch((error) => serviceFailure(error, projection.sessionType === 'ssh' ? 'ssh/terminal-open-failed' : 'session/open-failed'));
+  RETRY_INFLIGHT.set(key, run);
   try {
     return await run;
-  } catch (error) {
-    return serviceFailure(error, projection.sessionType === 'ssh' ? 'ssh/terminal-open-failed' : 'session/open-failed');
   } finally {
-    RETRY_INFLIGHT.delete(`${ctx.scope.projectKey ?? '<global>'}\u0000${sessionId}`);
+    RETRY_INFLIGHT.delete(key);
   }
 }
 
 /** 同一 (项目, 会话) 的在飞重试：并发的第二次共用结果，不叠副作用（§4.1 通则 2）。 */
 const RETRY_INFLIGHT = new Map();
 
-/** `serial.open`（§4.4 C）：打开词汇表走 `parseSerialOpenOptions`，动作层只多可选 `name`。 */
+/**
+ * `serial.open`（§4.4 C）：打开词汇表走 `parseSerialOpenOptions`，动作层只多可选 `name`。
+ *
+ * **不幂等**（§4.1 通则 3）：同一物理端口第二次打开必然是 `port/busy`，这里不做去重——
+ * 去重会把"物理上已经占用"这件事藏起来。
+ *
+ * `name` 由动作层交下去后就地交给服务：**过校验的原串**（服务自己 `trim`/去控制字符/
+ * 空串回落到兜底名，§3.5）。空串与纯空白在这里是合法输入，表示"没给名字"。
+ *
+ * `project` / `agent` **不是参数**（K3）：它们来自令牌记录，`params` 里给了也进不了
+ * `service.open`——传了按"提示忽略"处理，不产生任何授权。
+ */
 async function runSerialOpen(ctx) {
   const parsed = parseSerialOpenOptions(ctx.params);
   if (!parsed.ok) return validationFailure(parsed.message);
@@ -831,6 +937,9 @@ async function runSerialOpen(ctx) {
       ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
       ...ctx.params.name === undefined ? {} : { name: ctx.params.name },
     });
+    // T1/T2 **不在这里发**：`SerialLogService.open` 在 `session.open()` 成功之后、按同一份
+    // 投影依次发 `session.opening` / `session.opened`（`#announceOpened`）。handler 补发就是
+    // 第二条迁移路径——内部重连不经过 handler，那条路径会永远缺事件。
     return ok({ session: openedSession(ctx, session) });
   } catch (error) {
     return serviceFailure(error, 'session/open-failed');
@@ -1271,10 +1380,13 @@ function clientAgent(ctx) {
   return typeof agent === 'string' && agent !== '' ? agent : null;
 }
 
-/** §3.5：名字 trim 后 1–40、去 C0/C1 控制字符与 U+007F；空串/纯空白是 `null`（拒绝）。 */
+/** §3.5：去 C0/C1 控制字符与 U+007F。打开与改名共用一个判据，不写两份正则。 */
+const stripControlChars = (value) => value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+
+/** §3.5：名字 trim 后 1–40、去控制字符；空串/纯空白是 `null`（拒绝）。 */
 function cleanName(value) {
   if (typeof value !== 'string') return null;
-  const stripped = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
+  const stripped = stripControlChars(value).trim();
   if (stripped === '' || stripped.length > 40) return null;
   return stripped;
 }

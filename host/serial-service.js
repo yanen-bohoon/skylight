@@ -89,6 +89,8 @@ export class SerialLogService {
   #presenceTimer = null;
   // 落盘归档：行在装配出来的那一刻就进它的写队列，和界面订阅无关。
   #logArchive = null;
+  // 事件总线（可选）：状态迁移只在真实迁移点发，动作层不补发（§4.5「事件与动作同源」）。
+  #events = null;
 
   constructor({
     createSession,
@@ -197,6 +199,57 @@ export class SerialLogService {
   /** 落盘归档（未挂时是 null）；RPC 的 prune/read 直接用它。 */
   get logArchive() {
     return this.#logArchive;
+  }
+
+  /**
+   * 事件总线（`host/host-events.js` 的 `HostEvents`，由组合根注入）。
+   *
+   * **事件与动作同源**（§4.5 末段）：T1/T2/T3/T10 由**服务**在真实迁移点发出，动作层不许
+   * 自己补发——一次内部重连（`connected→reconnecting→connected`）不经过任何动作，只有挂在
+   * 服务上才发得出来。发事件是通知，不是结果：总线缺席就静默跳过。
+   *
+   * @param {{ publish: Function } | null} events
+   */
+  setEvents(events) {
+    this.#events = events !== null && typeof events === 'object' && typeof events.publish === 'function' ? events : null;
+  }
+
+  /** 投影的单条出口（`listSessions` 的同一条路），事件只带这一份形状，不另拼。 */
+  #projectionOf(sessionId) {
+    return this.listSessions({ scope: GLOBAL_SCOPE }).find((entry) => entry.id === sessionId) ?? null;
+  }
+
+  /**
+   * 发一条迁移事件。形状错（缺 session 等）是总线自己的编程错误，这里吞掉——
+   * 一条事件画不出来，不该让已经打开的端口 / 已经关掉的会话跟着失败。
+   */
+  #publish(type, data) {
+    if (this.#events === null) return;
+    try {
+      this.#events.publish(type, data);
+    } catch {
+      // 见上：通知失败不回滚已经发生的状态迁移。
+    }
+  }
+
+  /** T1 → T2：打开受理后进 `opening`，连上再进 `open`（`presence: online`）。 */
+  #announceOpened(sessionId) {
+    const opening = this.#projectionOf(sessionId);
+    if (opening === null) return;
+    this.#publish('session.opening', { session: { ...opening, state: 'opening' } });
+    const opened = this.#projectionOf(sessionId);
+    if (opened !== null && opened.state === 'open') this.#publish('session.opened', { session: opened });
+  }
+
+  /** T3：打开失败也保留 id、名字与空缓冲——投影还在，只是状态是 `error`。 */
+  #announceError(sessionId, error) {
+    const projection = this.#projectionOf(sessionId);
+    if (projection === null) return;
+    const code = typeof error?.code === 'string' && error.code !== '' ? error.code : 'session/open-failed';
+    this.#publish('session.error', {
+      session: { ...projection, state: 'error' },
+      error: { code, message: typeof error?.message === 'string' ? error.message : code },
+    });
   }
 
   /** 当前打开着写入器的会话 id：清理时绝不删。 */
@@ -653,8 +706,12 @@ export class SerialLogService {
       if (writer !== null && typeof writer.updateMeta === 'function') {
         await writer.updateMeta({ path: info.path ?? sessionOptions.path, baudRate: info.baudRate ?? baudRate });
       }
+      // T1 → T2：注册表里已有这条会话、端口已开，此刻才发 `session.opening` / `session.opened`。
+      this.#announceOpened(sessionId);
       return session;
     } catch (error) {
+      // T3：先把失败投影发出去、**再**移除——移除之后事件里就没有这条会话可带了。
+      this.#announceError(sessionId, error);
       this.#registry.remove(sessionId);
       // 打开失败：写入器要收尾，否则它会留在活动表里、永远挡着清理。
       await this.#closeLogPersister(sessionId);
@@ -1034,12 +1091,16 @@ export class SerialLogService {
         // Archiving is best effort; closing the live session must still succeed.
       }
     }
+    // T10（closing → closed）：投影只能在移除**之前**取，移除之后就再也拼不出来了。
+    // `closedAt` 用同一份时钟，壳按它判"这条是刚被关掉的"。
+    const closedAt = this.#now();
     this.#registry.remove(sessionId);
     for (const [key, activeId] of this.#activeSshByProject) {
       if (activeId === sessionId) this.#activeSshByProject.delete(key);
     }
     this.#detachLineTap(sessionId);
     this.#emitSessionEnd(sessionId);
+    this.#publish('session.closed', { id: sessionId, state: 'closed', closedAt });
     return true;
   }
 
