@@ -60,7 +60,7 @@ import { TOKEN_LENGTH } from './client-registry.js';
 import { screenPayload } from './ssh-tool.js';
 import {
   guardBlockAfter,
-  guardNoticeCount,
+  guardNoticeMark,
   recordGuardBlock,
   GUARD_BLOCKED_CODE,
   GUARD_HINT,
@@ -937,6 +937,8 @@ async function runSerialWrite(ctx) {
     const result = await service.write(sessionId, writeBytes(ctx.params), { scope: ctx.scope });
     if (result === false) return notFound(sessionId);
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
+    // §6：agent 发起的串口写入成功后落一行主机级审计（数据本身不进文件）。
+    await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'serial' });
     return ok({ sessionId, bytesWritten });
   } catch (error) {
     return serviceFailure(error, 'session/write-failed');
@@ -1062,11 +1064,7 @@ async function recordFlashAudit(ctx, result) {
   const code = flashResultCode(result);
   const failed = result?.ok === false;
   await audit.recordBestEffort({
-    client: {
-      kind: ctx.client.kind,
-      pid: Number.isInteger(ctx.client.pid) ? ctx.client.pid : process.pid,
-      ...typeof ctx.client.name === 'string' && ctx.client.name.trim() !== '' ? { name: ctx.client.name } : {},
-    },
+    client: auditClient(ctx),
     // 烧录动作本身没有 sessionId 参数（它是 flash-tool 的字段级契约），只能记本项目的活动会话：
     // 拿不到就记动作名，不编一个假 id。
     sessionId: activeSerialSessionId(ctx) ?? ctx.action,
@@ -1077,6 +1075,39 @@ async function recordFlashAudit(ctx, result) {
     code,
     details: {},
   });
+}
+
+/**
+ * §6：agent 写入（`client.kind` 为 `mcp`/`cli`）成功后落一行主机级审计。
+ *
+ * 三条写路径（`serial.write` / `ssh.write` / `ssh.exec`）共用这一处实现，不许各抄一份。
+ * 壳（`client.kind === 'shell'`）是人类操作，不属于 §6 的「agent 写入」这一类，不写。
+ * 只记"谁在哪台会话上做了什么"：命令全文、串口数据、密码、令牌都不进 `details`（留空）；
+ * 守卫命中已由 `recordGuardBlock` 记过，成功行不叠加。
+ */
+async function recordAgentWriteAudit(ctx, { sessionId, sessionType }) {
+  if (ctx.client.kind === 'shell') return null;
+  const audit = ctx.services.audit;
+  if (audit === null || typeof audit?.recordBestEffort !== 'function') return null;
+  return audit.recordBestEffort({
+    client: auditClient(ctx),
+    sessionId,
+    sessionType,
+    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
+    action: ctx.action,
+    outcome: 'succeeded',
+    code: null,
+    details: {},
+  });
+}
+
+/** 审计行里的 `client`（§6 字段：kind/pid/name，name 空就不写这条键）。 */
+function auditClient(ctx) {
+  return {
+    kind: ctx.client.kind,
+    pid: Number.isInteger(ctx.client.pid) ? ctx.client.pid : process.pid,
+    ...typeof ctx.client.name === 'string' && ctx.client.name.trim() !== '' ? { name: ctx.client.name } : {},
+  };
 }
 
 /** 本项目当前的活动串口会话 id（只读、只给审计用；没有就返回 `null`）。 */
@@ -1151,6 +1182,8 @@ async function runSshWrite(ctx) {
       result = await session.write(bytes, { source: 'agent', actor: 'agent', kind: 'input', operation: 'write' });
     }
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : bytes.length;
+    // §6：agent 写入成功落一行；守卫命中在上面已由 `recordGuardBlock` 记过，两行不叠加。
+    await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'ssh' });
     return ok({ bytesWritten });
   } catch (error) {
     // 守卫命中：码与 details 原样透出（§4.6 M2），并补一行主机级审计（§6 守卫行）。
@@ -1183,8 +1216,9 @@ async function runSshExec(ctx) {
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
   const maxChars = ctx.params.maxChars ?? TIMEOUTS.SSH_EXEC_MAX_CHARS;
-  // 守卫是否命中由会话自己的迁移点记下（动作层不判命令）；先数一下，跑完只看增量。
-  const noticesBefore = guardNoticeCount(session);
+  // 守卫是否命中由会话自己的迁移点记下（动作层不判命令）；先取游标，跑完只看增量。
+  // 游标是单调序号，不是 `getBlockedNotices()` 的长度：环满 20 条后长度不再增长。
+  const noticesBefore = guardNoticeMark(session);
   try {
     const outcome = await execCommand({
       session,
@@ -1197,6 +1231,8 @@ async function runSshExec(ctx) {
       signal: ctx.signal,
     });
     const screen = snapshotPayload(session, outcome.screen, { maxChars });
+    // §6：agent 的 exec 成功落一行（命令全文不进文件——`details` 留空）。
+    await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'ssh' });
     return ok({
       // PTY 合并流：stdout 就是这份有界屏幕的行，stderr 恒为空字符串（§4.4 D）。
       // 动作层不许按标记区间重拼 stdout——那套区间逻辑只属于 `serial-cli-bridge.js`。

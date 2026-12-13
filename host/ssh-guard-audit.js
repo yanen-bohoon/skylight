@@ -26,11 +26,32 @@ export function guardNoticeCount(session) {
 }
 
 /**
+ * 本次动作开始前的命中游标。
+ *
+ * 生产路径取会话的**单调序号**（`getBlockedNoticeSeq()`，环裁剪不回退）；只有没有这个
+ * 读数口的测试桩才退回环长度——那种桩的 notices 一旦到 20 条就判不出增量了。
+ */
+export function guardNoticeMark(session) {
+  if (typeof session?.getBlockedNoticeSeq === 'function') {
+    try {
+      const seq = session.getBlockedNoticeSeq();
+      if (Number.isInteger(seq) && seq >= 0) return { seq, count: null };
+    } catch {
+      // 读数口自己抛错时按"没有序号口"处理，与旧桩同口径。
+    }
+  }
+  return { seq: null, count: guardNoticeCount(session) };
+}
+
+/**
  * 本次动作期间新增的守卫命中那条规则；没有就 `null`。
  *
  * `ssh.exec` 的写会被会话折成取消（守卫清半行会先发 Ctrl+C），错误码不是
  * `terminal/command-blocked`；守卫在自己迁移点记下的 notice 是"这是被拦"的唯一
  * 事实来源，所以动作层读它，而不是另判一遍命令。
+ *
+ * 增量按序号判，不按环长度：`#blockedNotices` 满 20 条后长度恒为 20，用它判增量会让
+ * 第 21 次起的命中读成"没命中"（§4.4 D 守卫边界）。
  */
 export function guardBlockAfter(session, before) {
   if (typeof session?.getBlockedNotices !== 'function') return null;
@@ -40,7 +61,12 @@ export function guardBlockAfter(session, before) {
   } catch {
     return null;
   }
-  if (!Array.isArray(notices) || notices.length <= before) return null;
+  if (!Array.isArray(notices) || notices.length === 0) return null;
+  const current = guardNoticeMark(session);
+  const advanced = current.seq === null
+    ? notices.length > (Number.isInteger(before?.count) ? before.count : 0)
+    : Number.isInteger(before?.seq) && current.seq > before.seq;
+  if (!advanced) return null;
   const rule = notices[notices.length - 1]?.rule;
   return rule !== null && typeof rule === 'object' && typeof rule.id === 'string' && rule.id !== ''
     ? rule

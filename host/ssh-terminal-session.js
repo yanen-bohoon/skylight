@@ -197,6 +197,9 @@ export class SshTerminalSession {
   #agentCommandLine = '';
   #commandGuard = null;
   #blockedNotices = [];
+  // 命中序号是"是否被拦"的唯一增量口径：`#blockedNotices` 环满 20 条后长度不再增长，
+  // 拿长度判增量会在第 21 次起把"命中"读成"没命中"（守卫边界失效）。序号只增不减。
+  #blockedNoticeSeq = 0;
   #inputEvents = [];
   #droppedLiveBytes = 0;
   #droppedLiveFrames = 0;
@@ -448,6 +451,18 @@ export class SshTerminalSession {
       rule: { ...notice.rule },
       at: notice.at,
     }));
+  }
+
+  /**
+   * Monotonic count of guard blocks recorded on this session.
+   *
+   * It never retreats when `getBlockedNotices()` trims its 20-entry ring, so "did
+   * this action add a block?" can be answered without looking at the ring length.
+   *
+   * @returns {number}
+   */
+  getBlockedNoticeSeq() {
+    return this.#blockedNoticeSeq;
   }
 
   /**
@@ -1374,6 +1389,8 @@ export class SshTerminalSession {
       at,
     });
     if (this.#blockedNotices.length > 20) this.#blockedNotices.splice(0, this.#blockedNotices.length - 20);
+    // 序号在裁剪之后自增也照样只增不减：环的上限只影响回放/去重，不影响"命中过"。
+    this.#blockedNoticeSeq += 1;
     this.#appendTranscript([{
       text,
       hostTime: at,
