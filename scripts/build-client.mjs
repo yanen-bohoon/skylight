@@ -232,6 +232,10 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'model/ssh-terminal-model',
     file: 'client-src/model/ssh-terminal-model.js',
   }),
+  Object.freeze({
+    id: 'model/optimistic-ops',
+    file: 'client-src/model/optimistic-ops.js',
+  }),
 ]);
 
 const OPEN = id => `    // @client-src:${id}`;
