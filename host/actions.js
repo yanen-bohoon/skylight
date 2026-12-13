@@ -901,9 +901,12 @@ async function runSerialWrite(ctx) {
 }
 
 /**
- * `serial.read`（§4.4 C）：游标是**会话内绝对行号**（从 1 起）；`dropped` 是"被缓冲挤掉的行数"。
+ * `serial.read`（§4.4 C）：游标是**会话内绝对行号**（从 1 起）；`dropped` 是"本次请求起点之前
+ * 已被缓冲挤掉的行数"（整数，缺省即 0，不是布尔）。
  *
- * 游标换算只在 `host/log-ring-buffer.js` 的账本上进行；这里不自己数行。
+ * 行对象本身不带行号：绝对行号只能由会话账本的两样事实相减得出——`getStats().totalLines`
+ * （开流以来累计）与快照窗口的行数。旧实现拿窗口内下标当行号，缓冲一滚动游标就整体倒退，
+ * 这里改成只信账本，不在动作层另数一遍行。
  */
 async function runSerialRead(ctx) {
   const { sessionId, cursor, maxBytes, maxLines, waitMs } = ctx.params;
@@ -912,19 +915,20 @@ async function runSerialRead(ctx) {
   if (session === null) return notFound(sessionId);
   const startedAt = ctx.now();
   const readOnce = () => {
+    const stats = typeof session.getStats === 'function' ? session.getStats() : null;
     const snapshot = typeof session.getSnapshot === 'function' ? session.getSnapshot() : null;
     const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
+    // 窗口首行的绝对行号：`totalLines - 窗口行数 + 1`（空窗口时 = totalLines + 1）。
+    // 没有账本的会话对象（测试桩）按 1 起折算，与"整个窗口就是全部历史"同义。
+    const totalLines = Number.isInteger(stats?.totalLines) ? stats.totalLines : lines.length;
+    const firstSeq = totalLines - lines.length + 1;
     const from = Number.isInteger(cursor) && cursor >= 1 ? cursor : 1;
-    // 快照里的行号是绝对行号；没有就按"最后 N 行的第一个"折算（不倒退）。
     const absolute = lines.map((line, index) => ({
       text: typeof line?.text === 'string' ? line.text : String(line ?? ''),
-      seq: Number.isInteger(line?.seq) ? line.seq : index + 1,
+      seq: firstSeq + index,
     }));
     const visible = absolute.filter((line) => line.seq >= from);
     const limited = maxLines === undefined ? visible : visible.slice(0, maxLines);
-    const totalLines = absolute.length === 0
-      ? from - 1
-      : Math.max(...absolute.map((line) => line.seq));
     let text = limited.map((line) => line.text).join('\n');
     if (Number.isInteger(maxBytes) && maxBytes > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
       text = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
@@ -934,8 +938,8 @@ async function runSerialRead(ctx) {
       nextCursor: limited.length === 0 ? from : limited[limited.length - 1].seq + 1,
       lineCount: limited.length,
       totalLines,
-      // 快照自称被挤掉的行数（整数，缺省 0）；不是布尔。
-      dropped: Number.isInteger(snapshot?.droppedLines) ? snapshot.droppedLines : 0,
+      // 请求起点落在窗口之前的行数：被挤掉的那段如实报数，起点在窗口内就是 0。
+      dropped: Math.max(0, firstSeq - from),
     };
   };
 

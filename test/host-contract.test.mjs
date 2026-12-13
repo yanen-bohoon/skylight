@@ -1425,3 +1425,99 @@ test('sessions.rename: same name returns ok and emits no event', async () => {
   assert.equal(emitted[0].data.name, '温控板-2');
   assert.equal(emitted[0].data.session.name, '温控板-2', 'E11 带的是改名后的整条投影');
 });
+
+/** U14：给真 `SerialLogService` 供一块假串口（只开/关/收/写，不碰系统端口）。 */
+class ReadContractTransport {
+  constructor() {
+    this.dataListener = null;
+    this.writes = [];
+  }
+
+  async open() {}
+
+  async close() {}
+
+  onData(listener) {
+    this.dataListener = listener;
+    return () => {
+      this.dataListener = null;
+    };
+  }
+
+  onError() {
+    return () => {};
+  }
+
+  onClose() {
+    return () => {};
+  }
+
+  async setSignals() {}
+
+  async write(data) {
+    this.writes.push(data);
+    return { bytesWritten: data.length };
+  }
+
+  emitData(chunk) {
+    this.dataListener?.(chunk);
+  }
+}
+
+test('serial.read: returns text/nextCursor/lineCount/totalLines and dropped as an integer', async () => {
+  const transports = [];
+  const service = new SerialLogService({
+    transportFactory: () => {
+      const transport = new ReadContractTransport();
+      transports.push(transport);
+      return transport;
+    },
+  });
+  const { dispatcher, request } = assembly({ services: { sessions: service } });
+
+  const opened = await dispatcher.dispatch(request('serial.open', { path: 'COM3', baudRate: 115200 }), { token: ROOT_TOKEN });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const sessionId = opened.value.session.id;
+  transports[0].emitData('one\ntwo\nthree\n');
+
+  // 收行经合并定时器落账：轮询到 3 行为止，避免对实现内部的时序做假设。
+  let read = null;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    read = await dispatcher.dispatch(request('serial.read', { sessionId, cursor: 2 }), { token: ROOT_TOKEN });
+    assert.equal(read.ok, true, JSON.stringify(read));
+    if (read.value.totalLines === 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(read.value.totalLines, 3, 'totalLines 是会话累计行数，不是窗口行数');
+
+  const { text, nextCursor, lineCount, totalLines, dropped } = read.value;
+  assert.equal(text, 'two\nthree', 'cursor=2 从第 2 行起交付');
+  assert.equal(nextCursor, 4, 'nextCursor 是最后交付行的下一行（绝对行号）');
+  assert.equal(lineCount, 2);
+  assert.equal(totalLines, 3);
+  // dropped 是整数（缺省 0），不是布尔——§4.4 C 写死的口径。
+  assert.equal(Number.isInteger(dropped), true, `dropped 必须是整数，实际 ${typeof dropped}`);
+  assert.equal(dropped, 0, '起点在窗口内时没有行被挤掉');
+  assert.equal(typeof dropped, 'number');
+
+  // 缺省 cursor 从第 1 行读：仍回到同一口径（幂等，同 cursor 同结果）。
+  const fromStart = await dispatcher.dispatch(request('serial.read', { sessionId }), { token: ROOT_TOKEN });
+  assert.equal(fromStart.ok, true, JSON.stringify(fromStart));
+  assert.equal(fromStart.value.text, 'one\ntwo\nthree');
+  assert.equal(fromStart.value.nextCursor, 4);
+  assert.equal(fromStart.value.lineCount, 3);
+  assert.equal(fromStart.value.dropped, 0);
+});
+
+test('serial.read: waitMs above 30000 is rejected', async () => {
+  // 参数表先挡：30001 是形状错，只有 session/validation-failed 一个码。
+  const { dispatcher, request } = assembly();
+  const rejected = await dispatcher.dispatch(request('serial.read', { sessionId: 's1', waitMs: 30_001 }), { token: ROOT_TOKEN });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, VALIDATION_FAILED_CODE, `超上限必须回参数错，实际 ${rejected.error?.code}`);
+
+  // 边界另一侧：30000 本身合法——它因为会话不存在而 not-found，而不是参数错。
+  const boundary = await dispatcher.dispatch(request('serial.read', { sessionId: 's1', waitMs: 30_000 }), { token: ROOT_TOKEN });
+  assert.equal(boundary.ok, false);
+  assert.equal(boundary.error.code, 'session/not-found', '30000 在界内，走到会话解析才失败');
+});

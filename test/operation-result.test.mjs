@@ -17,6 +17,10 @@ import {
 import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { SerialLogService } from '../host/serial-service.js';
+import { GLOBAL_SCOPE } from '../host/project-scope.js';
 
 test('operationErrorMessage: the close timeout carries user-facing copy, other codes stay raw', () => {
   const timeout = Object.assign(new Error('Serial port close timed out; the operating system still holds the handle'), {
@@ -272,4 +276,85 @@ test('serial_session: a terminal/ code from the service reaches the caller', asy
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'terminal/busy');
+});
+
+/**
+ * U14：`serial.snapshot` 的行对象**原样透传**（§4.4 C）——动作层不重拼 `source`/`kind`，
+ * 只按 `maxLines` 截尾。真 `SerialLogService` + 真 `SerialSession` + 假串口。
+ */
+const SNAPSHOT_ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 5 + 9) & 0xff)).toString('base64url');
+
+class SnapshotTransport {
+  constructor() {
+    this.dataListener = null;
+  }
+
+  async open() {}
+
+  async close() {}
+
+  onData(listener) {
+    this.dataListener = listener;
+    return () => {
+      this.dataListener = null;
+    };
+  }
+
+  onError() {
+    return () => {};
+  }
+
+  onClose() {
+    return () => {};
+  }
+
+  async setSignals() {}
+
+  async write() {
+    return { bytesWritten: 0 };
+  }
+
+  emitData(chunk) {
+    this.dataListener?.(chunk);
+  }
+}
+
+test('serial.snapshot: line objects pass through untouched', async () => {
+  const transports = [];
+  const service = new SerialLogService({
+    transportFactory: () => {
+      const transport = new SnapshotTransport();
+      transports.push(transport);
+      return transport;
+    },
+  });
+  const clients = new ClientRegistry({ rootToken: SNAPSHOT_ROOT_TOKEN });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
+  const request = (action, params) => ({ action, params, client: { kind: 'shell', pid: 1 } });
+
+  const opened = await dispatcher.dispatch(request('serial.open', { path: 'COM3', baudRate: 115200 }), { token: SNAPSHOT_ROOT_TOKEN });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const sessionId = opened.value.session.id;
+  transports[0].emitData('alpha\nbeta\ngamma\n');
+
+  // 收行经合并定时器落账：轮询到 3 行为止。
+  let snapshot = null;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    snapshot = await dispatcher.dispatch(request('serial.snapshot', { sessionId }), { token: SNAPSHOT_ROOT_TOKEN });
+    assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
+    if (snapshot.value.lines.length === 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  const session = service.getSession(sessionId, { scope: GLOBAL_SCOPE });
+  assert.notEqual(session, null);
+  // 行对象逐字段与账本一致：动作层没有改名、没有增删字段、没有另立 source/kind 口径。
+  assert.deepEqual(snapshot.value.lines, session.getSnapshot().lines);
+  assert.equal(snapshot.value.lines.length, 3);
+  assert.deepEqual(snapshot.value.stats, session.getStats(), 'stats 也原样带出');
+
+  // `maxLines` 只截尾：取最后 2 行，行对象本身仍原样。
+  const tailed = await dispatcher.dispatch(request('serial.snapshot', { sessionId, maxLines: 2 }), { token: SNAPSHOT_ROOT_TOKEN });
+  assert.equal(tailed.ok, true, JSON.stringify(tailed));
+  assert.deepEqual(tailed.value.lines, snapshot.value.lines.slice(-2), 'maxLines 截尾，不改变行对象');
 });

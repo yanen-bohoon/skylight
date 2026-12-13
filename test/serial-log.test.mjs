@@ -15,6 +15,9 @@ import {
   sessionList,
   singleton,
 } from './client-harness.mjs';
+import { createActionDispatcher } from '../host/actions.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { SerialLogService } from '../host/serial-service.js';
 
 function singleSession(overrides = {}) {
   return makeRouter({
@@ -561,4 +564,127 @@ test('the settings sheet saves values and reports the saved state', async () => 
   const stored = JSON.parse(booted.storage.getItem('dsh.serial-log.settings.v1'));
   assert.equal(stored.maxLines, 5000);
   assert.match(flattenText(tree), /设置/);
+});
+
+/**
+ * U14：`serial.read` 的游标口径（§4.4 C）。
+ *
+ * 下面两条走**真 `SerialLogService` + 真 `SerialSession` + 假串口**：游标换算依赖
+ * `getStats().totalLines` 与快照窗口相减，桩会话给不出这个事实，只能用真账本。
+ */
+const READ_ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 7 + 5) & 0xff)).toString('base64url');
+
+class ReadSemanticsTransport {
+  constructor() {
+    this.dataListener = null;
+  }
+
+  async open() {}
+
+  async close() {}
+
+  onData(listener) {
+    this.dataListener = listener;
+    return () => {
+      this.dataListener = null;
+    };
+  }
+
+  onError() {
+    return () => {};
+  }
+
+  onClose() {
+    return () => {};
+  }
+
+  async setSignals() {}
+
+  async write() {
+    return { bytesWritten: 0 };
+  }
+
+  emitData(chunk) {
+    this.dataListener?.(chunk);
+  }
+}
+
+/** 开一个带小缓冲的真会话，返回分派器与那块假串口。 */
+async function readSemanticsFixture(maxLines) {
+  const transports = [];
+  const service = new SerialLogService({
+    transportFactory: () => {
+      const transport = new ReadSemanticsTransport();
+      transports.push(transport);
+      return transport;
+    },
+  });
+  const clients = new ClientRegistry({ rootToken: READ_ROOT_TOKEN });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
+  const request = (action, params) => ({ action, params, client: { kind: 'shell', pid: 1 } });
+  const opened = await dispatcher.dispatch(request('serial.open', { path: 'COM3', baudRate: 115200, maxLines }), { token: READ_ROOT_TOKEN });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  return { dispatcher, request, transport: transports[0], sessionId: opened.value.session.id };
+}
+
+/** 收行经合并定时器落账：轮询到累计 totalLines 行为止。 */
+async function readUntil(dispatcher, request, sessionId, params, totalLines) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const read = await dispatcher.dispatch(request('serial.read', { sessionId, ...params }), { token: READ_ROOT_TOKEN });
+    assert.equal(read.ok, true, JSON.stringify(read));
+    if (read.value.totalLines >= totalLines) return read.value;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`serial.read 没等到 ${totalLines} 行`);
+}
+
+test('read: cursor is an absolute line number and never goes backwards', async () => {
+  // 缓冲只留 3 行：第 1、2 行随后被挤掉，绝对行号仍从 totalLines 那本账推。
+  const { dispatcher, request, transport, sessionId } = await readSemanticsFixture(3);
+  transport.emitData('l1\nl2\nl3\nl4\nl5\n');
+
+  let value = await readUntil(dispatcher, request, sessionId, { cursor: 1 }, 5);
+  assert.equal(value.text, 'l3\nl4\nl5', 'cursor=1 时前两行已被挤掉，只交付窗口内剩余');
+  assert.equal(value.nextCursor, 6, 'nextCursor 是绝对行号 6，不是窗口内下标');
+  assert.equal(value.totalLines, 5);
+  const firstNextCursor = value.nextCursor;
+
+  value = await readUntil(dispatcher, request, sessionId, { cursor: 4 }, 5);
+  assert.equal(value.text, 'l4\nl5');
+  assert.equal(value.nextCursor, 6, '同一点的 nextCursor 稳定（幂等）');
+
+  // 游标越过生产末端：空交付，nextCursor 不低于请求的起点（不倒退、不报错）。
+  value = await readUntil(dispatcher, request, sessionId, { cursor: 99 }, 5);
+  assert.equal(value.text, '');
+  assert.equal(value.lineCount, 0);
+  assert.equal(value.nextCursor, 99, '空交付时 nextCursor 停在请求起点，不许倒退');
+
+  // 再来两行：窗口整体前移一行，旧的绝对行号不重排。
+  transport.emitData('l6\nl7\n');
+  value = await readUntil(dispatcher, request, sessionId, { cursor: firstNextCursor }, 7);
+  assert.equal(value.text, 'l6\nl7', '从上次的 nextCursor 续读，接到的是新行');
+  assert.equal(value.nextCursor, 8);
+  assert.ok(value.nextCursor >= firstNextCursor, '游标只前进');
+});
+
+test('read: dropped reports the number of buffer-evicted lines, defaulting to 0', async () => {
+  // 缓冲只留 2 行：读起点落在窗口之前时，被挤掉的行数如实报出。
+  const { dispatcher, request, transport, sessionId } = await readSemanticsFixture(2);
+  transport.emitData('l1\nl2\nl3\nl4\n');
+
+  let value = await readUntil(dispatcher, request, sessionId, { cursor: 1 }, 4);
+  assert.equal(value.dropped, 2, '起点=1、窗口从 3 起：挤掉的就是 2 行');
+  assert.equal(Number.isInteger(value.dropped), true, `dropped 是整数，实际 ${typeof value.dropped}`);
+  assert.notEqual(value.dropped, true);
+  assert.notEqual(value.dropped, false);
+  assert.equal(typeof value.dropped, 'number');
+
+  // 起点就在窗口内：没有行被挤掉，dropped 回到缺省 0（仍是整数，不是布尔）。
+  value = await readUntil(dispatcher, request, sessionId, { cursor: 3 }, 4);
+  assert.equal(value.dropped, 0, '缺省即 0');
+  assert.equal(Number.isInteger(value.dropped), true);
+
+  // 缺省 cursor（=1）与显式 cursor:1 同结果（幂等）。
+  value = await readUntil(dispatcher, request, sessionId, {}, 4);
+  assert.equal(value.dropped, 2);
 });
