@@ -81,6 +81,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'ui/tree',
     file: 'client-src/ui/tree.js',
   }),
+  // U26：P3 新建会话（弹层 + 乐观提交）。读 `model/port-list-model` 与 `model/ssh-profile-model`
+  // 的那两份列表，所以排在这两个之后——生成区共用一个 factory 作用域，顺序只是可读性。
+  Object.freeze({
+    id: 'ui/new-session',
+    file: 'client-src/ui/new-session.js',
+  }),
   Object.freeze({
     id: 'ui/panel',
     file: 'client-src/ui/panel.js',

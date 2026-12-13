@@ -31,6 +31,9 @@ const TREE_TEXT = Object.freeze({
   emptyUncategorized: '没有未分类的会话',
   emptyTree: '还没有会话',
   emptyTreeBody: 'Agent 打开会话时会自动出现在这里',
+  newSession: '+ 新建会话',
+  newSessionAction: '新建会话',
+  hostNotRunning: '主机未运行，无法新建会话',
 });
 
 /** 树宽与行高（UI §4.2 / §7.4）：渲染与样式共用一份，免得两边各写一个数。 */
@@ -462,7 +465,8 @@ export function applyTreeFrame(sessions, frame) {
 }
 
 function renderTreeSnapshot(h, sessions, memory, handlers) {
-  return renderSessionTree(h, buildSessionTree(sessions, { expanded: memory }), handlers);
+  const tree = buildSessionTree(sessions, { expanded: memory });
+  return renderSessionTree(h, tree, handlers);
 }
 
 /** 展开记忆的落点：页面上是 localStorage；没有它（单测里 import 本模块）就退成内存表。 */
@@ -542,8 +546,18 @@ export function createSessionTreeView({ React, render }) {
       else expandTree(memory, tree, nodeKey);
       setExpansionTick((value) => value + 1);
     };
-    return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick) },
-      renderTreeSnapshot(render, sessions, memory, { onSelect, onToggle }),
+    // U26：分支「在此新建」把它自己的分支交给弹层（借枝目标 = 交互起点，不是默认取选区）。
+    // 组件不 ferry 弹层状态：只把「谁点的、当前树长什么样」交出去，弹层自己记一份草稿。
+    const onNewBranch = (project, agent) => {
+      if (typeof props.onNewBranch === 'function') props.onNewBranch({ project, agent }, sessions.slice());
+    };
+    // 树头 [+ 新建] 与空态「新建会话」：没有更具体的起点，弹层自己取当前选区。
+    const onNewSession = () => {
+      if (typeof props.onNewSession === 'function') props.onNewSession(sessions.slice());
+    };
+    const activeId = sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.active === true)?.id ?? null;
+    return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
+      renderTreeSnapshot(render, sessions, memory, { onSelect, onToggle, onNewBranch, onNewSession, hostRunning: props.hostRunning }),
     );
   };
 }
@@ -683,9 +697,10 @@ function renderEmptyAgentRow(h, node, handlers) {
 }
 
 /**
- * 画树（UI §4.2）。`handlers` 给的四个回调之外，这里不认识任何东西：
+ * 画树（UI §4.2）。`handlers` 给的几个回调之外，这里不认识任何东西：
  * `onToggle(nodeKey)` 展开/折叠（本地即时）、`onSelect(id)` 选中会话、
- * `onNewBranch(project, agent)` 分支「在此新建」、`onMenu(node)` 行尾 ⋯。
+ * `onNewBranch(project, agent)` 分支「在此新建」（U26 借枝入口）、
+ * `onNewSession()` 树头 [+ 新建] / 空态按钮（U26 无具体起点的入口）、`onMenu(node)` 行尾 ⋯。
  */
 export function renderSessionTree(h, tree, handlers = {}) {
   const noop = () => {};
@@ -693,9 +708,30 @@ export function renderSessionTree(h, tree, handlers = {}) {
     onToggle: typeof handlers.onToggle === 'function' ? handlers.onToggle : noop,
     onSelect: typeof handlers.onSelect === 'function' ? handlers.onSelect : noop,
     onNewBranch: typeof handlers.onNewBranch === 'function' ? handlers.onNewBranch : noop,
+    onNewSession: typeof handlers.onNewSession === 'function' ? handlers.onNewSession : noop,
     onMenu: typeof handlers.onMenu === 'function' ? handlers.onMenu : noop,
   };
   const rows = [];
+  // 树头（UI §4.2）：标题 + [+ 新建] + [历史]。主机未运行时入口禁用（UI §4.4「主机未运行」）。
+  const hostRunning = handlers.hostRunning !== false;
+  rows.push(h('div', {
+    key: 'sh-tree-head',
+    className: 'sh-tree-head',
+    style: { display: 'flex', alignItems: 'center', gap: '6px', height: `${TREE_METRICS.header}px`, padding: '0 8px' },
+  },
+    h('span', { key: 'title', style: { flex: '1', color: 'var(--sh-text-2)' } }, '会话'),
+    h('button', {
+      key: 'new',
+      type: 'button',
+      className: 'sh-tree-new',
+      title: hostRunning ? TREE_TEXT.newSession : TREE_TEXT.hostNotRunning,
+      'aria-label': TREE_TEXT.newSession,
+      'data-sh-tree-action': 'new-session',
+      disabled: !hostRunning,
+      style: { border: 'none', background: 'transparent', color: hostRunning ? 'var(--sh-accent)' : 'var(--sh-text-3)', cursor: hostRunning ? 'pointer' : 'not-allowed', font: 'inherit' },
+      onClick: () => bound.onNewSession(),
+    }, TREE_TEXT.newSession),
+  ));
   // 共享行序里会话行不带"属于哪一层"的信息，所以按「当前是否在未分类行之下」推一次；
   // 只有未分类之下的会话行才画 agent 行内徽标（§1.3）。
   let underUncategorized = false;
@@ -763,6 +799,14 @@ export function renderSessionTree(h, tree, handlers = {}) {
     },
       h('span', { key: 'title', style: { font: 'var(--sh-font-14-strong)', color: 'var(--sh-text-1)' } }, tree.emptyTitle),
       h('span', { key: 'body' }, tree.emptyBody),
+      h('button', {
+        key: 'new',
+        type: 'button',
+        className: 'sh-tree-empty-new',
+        'data-sh-tree-action': 'new-session-empty',
+        style: { justifySelf: 'start', border: 'none', background: 'transparent', color: 'var(--sh-accent)', cursor: 'pointer', font: 'inherit', padding: '0' },
+        onClick: () => bound.onNewSession(),
+      }, TREE_TEXT.newSessionAction),
     ));
   }
   return h('div', {
