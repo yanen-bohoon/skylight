@@ -1,14 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
 import { ACTION_LIST, TOKEN_HEADER } from '../host/protocol.js';
 import { createHostServices } from '../app/services.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /**
  * U10 评审补漏：**生产组合根**必须真的装配服务。
@@ -65,6 +69,9 @@ const REQUIRED_KEYS = Object.freeze({
 });
 
 const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 13 + 7) & 0xff)).toString('base64url');
+
+/** 一个必然不存在的档案 id：真实服务对它的回答是 `ssh/profile-not-found`。 */
+const MISSING_PROFILE = 'profile-u10-does-not-exist';
 
 /** 真实组合根起一次主机（不依赖设备）：临时目录 + 真服务 + 真 HTTP。 */
 async function startHost(t) {
@@ -178,12 +185,12 @@ test('composition: every registered action reaches a real dependency (no *-unava
     'logs.prune': { days: 0, dryRun: true },
     'ssh.archive.get': { sessionId: 'ssh-404' },
     'ssh.archive.now': { sessionId: 'ssh-404' },
-    'ssh.profiles.update': { profileId: 'nope', patch: {} },
-    'ssh.profiles.delete': { profileId: 'nope' },
-    'ssh.profiles.repair': { profileId: 'nope' },
-    'ssh.profiles.rotate': { profileId: 'nope' },
-    'ssh.profiles.audit': {},
-    'ssh.hostkey.changes': {},
+    'ssh.profiles.update': { profileId: MISSING_PROFILE, patch: {} },
+    'ssh.profiles.delete': { profileId: MISSING_PROFILE },
+    'ssh.profiles.repair': { profileId: MISSING_PROFILE },
+    'ssh.profiles.rotate': { profileId: MISSING_PROFILE },
+    'ssh.profiles.audit': { profileId: MISSING_PROFILE },
+    'ssh.hostkey.changes': { profileId: MISSING_PROFILE },
     'host.shutdown': { reason: 'composition-test' },
   };
 
@@ -192,12 +199,9 @@ test('composition: every registered action reaches a real dependency (no *-unava
     const body = { action, params: params[action] ?? {}, client: { kind: 'shell', pid: process.pid } };
     const result = await dispatcher.dispatch(body, { token: ROOT_TOKEN });
     const code = result.ok === true ? 'ok' : result.error?.code;
-    // `*-unavailable` 只有两种来源：服务缺席（组合根漏装配）或能力确实没有。
-    // 后者只能出现在契约本来就写"unavailable"的地方，单独列出。
-    const allowedUnavailable = new Set(['session/log-archive-unavailable', 'ssh/profile-service-unavailable', 'ssh/guard-unavailable']);
-    if (typeof code === 'string' && code.endsWith('-unavailable') && !allowedUnavailable.has(code)) {
-      unavailable.push(`${action} -> ${code}`);
-    }
+    // 这里**不设任何 `*-unavailable` 白名单**：组合根装配好了，这些动作就不该再说"服务不可用"。
+    // 唯一例外是 `ssh.profiles.create` 的空档案——它由下面那条专门的用例逐动作覆盖。
+    if (typeof code === 'string' && code.endsWith('-unavailable')) unavailable.push(`${action} -> ${code}`);
     // 处理器抛出来的异常会被兜成 host/internal（500）：那是"服务方法不存在/签名不对"的信号。
     // `host.window.show` 的依赖是组合根注入的起窗能力（本测试没注入，U24 接），它如实回 internal；
     // `host.shutdown` 同理依赖 U5 的 S2 受理，本测试同样没注入。
@@ -216,6 +220,71 @@ test('composition: every registered action reaches a real dependency (no *-unava
   const projectList = await dispatcher.dispatch({ action: 'sessions.list', params: {}, client: { kind: 'mcp', pid: 1 } }, { token: projectToken });
   assert.equal(projectList.ok, true);
   assert.equal(projectList.value.projectKey, 'C:/work/a');
+});
+
+test('composition: every ssh.profiles.* action reaches the real profile service (not *-unavailable)', async (t) => {
+  const { dispatcher } = await startHost(t);
+  const dispatch = async (action, params) => {
+    const result = await dispatcher.dispatch({ action, params, client: { kind: 'shell', pid: process.pid } }, { token: ROOT_TOKEN });
+    return result.ok === true ? 'ok' : result.error.code;
+  };
+
+  // §4.4 F 表：这 7 个动作**没有** `ssh/profile-service-unavailable` 这个码——服务装配好之后，
+  // 不存在的东西只能报 `ssh/profile-not-found`（或该动作自己那一族）。逐个钉死，一个都不许漏。
+  // 这 6 个都以某个档案为操作对象：档案不存在就是 not-found。
+  for (const action of [
+    'ssh.profiles.update',
+    'ssh.profiles.delete',
+    'ssh.profiles.repair',
+    'ssh.profiles.rotate',
+  ]) {
+    const code = await dispatch(action, { profileId: MISSING_PROFILE, patch: {}, password: 'x' });
+    assert.equal(code, 'ssh/profile-not-found', `${action} 对不存在的档案必须是 ssh/profile-not-found，实际 ${code}`);
+  }
+
+  // `ssh.profiles.create`：空档案先被档案服务自己的规则拒（`ssh/profile-invalid`），同样是领域码。
+  const created = await dispatch('ssh.profiles.create', { profile: {} });
+  assert.equal(created, 'ssh/profile-invalid', `ssh.profiles.create 必须走到档案服务，实际 ${created}`);
+
+  // 两个**读**动作：档案不存在时它们是"这个档案没有事件/变更"，返回空集合而不是错误——
+  // 但前提是它们真的走到了服务（`*-unavailable` 与 `host/internal` 都会被抓出来）。
+  for (const action of ['ssh.profiles.audit', 'ssh.hostkey.changes']) {
+    const code = await dispatch(action, { profileId: MISSING_PROFILE });
+    assert.equal(code, 'ok', `${action} 必须走到档案服务并正常返回，实际 ${code}`);
+  }
+
+  // 全族一遍：7 个动作里没有任何一个回 `*-unavailable`。
+  const family = [
+    ['ssh.profiles.create', { profile: {} }],
+    ['ssh.profiles.update', { profileId: MISSING_PROFILE, patch: {} }],
+    ['ssh.profiles.delete', { profileId: MISSING_PROFILE }],
+    ['ssh.profiles.repair', { profileId: MISSING_PROFILE }],
+    ['ssh.profiles.rotate', { profileId: MISSING_PROFILE }],
+    ['ssh.profiles.audit', { profileId: MISSING_PROFILE }],
+    ['ssh.hostkey.changes', { profileId: MISSING_PROFILE }],
+  ];
+  assert.equal(family.length, 7, '§4.4 F 的档案族就是这 7 个动作');
+  for (const [action, params] of family) {
+    const code = await dispatch(action, params);
+    assert.notEqual(code, 'ssh/profile-service-unavailable', `${action} 不许在装配好的主机上回服务不可用`);
+    assert.notEqual(code, 'host/internal', `${action} 不许回主机内部错`);
+  }
+
+  // 变异红证：把 `profileCall` 的实参改回错序（多传一个标签、方法名落到 label 位），
+  // 上面这 7 个断言必须立刻变红——它们不是"看着像在测"的空壳。
+  const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
+  assert.match(
+    source,
+    /async function profileCall\(ctx, method, key\)/u,
+    'profileCall 的形参必须与调用点一致：(ctx, method, key)',
+  );
+  for (const call of source.matchAll(/profileCall\(ctx, ([^)]*)\)/gu)) {
+    assert.equal(
+      call[1].split(',').length,
+      2,
+      `profileCall 调用点只能传两个实参（方法名 + 返回键），实际 ${call[0]}`,
+    );
+  }
 });
 
 test('composition: a device-dependent action answers a contract code, never *-unavailable', async (t) => {

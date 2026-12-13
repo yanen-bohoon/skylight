@@ -1239,9 +1239,10 @@ function runGuardSet(ctx) {
 /**
  * 档案类动作的公共壳（§4.4 F）：服务缺席一个码、抛错一个包装、返回键一个形状。
  *
+ * 形参就是"实参该传什么"：`ctx`、服务上的方法名、返回值包在哪个键下（`null` = 原样返回）。
  * 错误判据只有一个：`profileServiceErrorCode()` 的 `ssh/` 粗前缀 + 一处 fallback（陷阱一）。
  */
-async function profileCall(ctx, _label, method, key) {
+async function profileCall(ctx, method, key) {
   const service = ctx.services.profiles;
   if (service === null || typeof service?.[method] !== 'function') {
     return failure('ssh/profile-service-unavailable', 'SSH 档案服务不可用');
