@@ -43,6 +43,9 @@ export const RENAME_TEXT = Object.freeze({
   closingTooltip: '关闭中',
   failed: '改名失败，已恢复原名',
   noReason: '主机没有回执',
+  // §6.1 按钮文案：`S.btn.retry` / `S.btn.dismiss`。
+  retry: '重试',
+  dismiss: '知道了',
 });
 
 /**
@@ -104,13 +107,22 @@ export function renameDisplayOf(entry, rename = null) {
 }
 
 /**
- * 可用性判据：编辑中不能重开编辑器；保存中再次进入要**忽略**（不叠加请求，UI §4.5）；
- * closing 不可编辑。
+ * 可用性判据：closing 不可编辑；**编辑中或保存中**都不许再开一个编辑器
+ * （UI §4.5「重复提交」/ §9.3「同一会话同时只允许 1 个 pending 写操作」）。
+ *
+ * `rename` 传编辑器快照（`{editing, pending}`）或 `null`；过去只认 `rename.state`，
+ * 而调用点传的是 pending 记录（没有 `state`），于是保存中经 ⋯/F2 还能再开一个输入框
+ * ——Enter 被 `submit` 的 pending 守卫吞掉，看起来像"点了没反应"（评审 N3）。
  */
 export function canBeginRename(entry, rename = null) {
   if (!canRenameSession(entry)) return false;
-  const state = rename !== null && typeof rename === 'object' ? rename.state : '';
-  return state !== 'editing' && state !== 'saving';
+  if (rename === null || typeof rename !== 'object') return true;
+  if (rename.state === 'editing' || rename.state === 'saving') return false;
+  const sessionId = textValue(entry?.id);
+  if (rename.editing !== null && typeof rename.editing === 'object'
+    && textValue(rename.editing.sessionId) === sessionId) return false;
+  const pending = rename.pending !== null && typeof rename.pending === 'object' ? rename.pending[sessionId] : undefined;
+  return pending === undefined;
 }
 
 /**
@@ -243,10 +255,10 @@ export function createRenameEditor(connection, options = {}) {
     settle(id, { ok: false, error: { code: 'session/rename-timeout', message: RENAME_TEXT.noReason } });
   };
 
-  const toast = (text, reason, failed) => {
+  const toast = (text, reason, failed, sessionId = '') => {
     seq += 1;
     const toastId = `rename-${seq}`;
-    const next = [...snapshot.toasts, Object.freeze({ id: toastId, text, reason, failed })];
+    const next = [...snapshot.toasts, Object.freeze({ id: toastId, text, reason, failed, sessionId })];
     publish({ toasts: Object.freeze(next) });
     const timer = schedule.set(() => {
       toasts.delete(toastId);
@@ -256,7 +268,13 @@ export function createRenameEditor(connection, options = {}) {
     return toastId;
   };
 
-  /** 三出口共用的一次结算：pending 出表，成功清虚线，失败回滚 + danger 竖条 + toast。 */
+  /**
+   * 三出口共用的一次结算：pending 出表，成功清虚线，失败回滚 + danger 竖条 + toast。
+   *
+   * 成功时把 `result.session` 原样交回调用方——**回执就是主机那份事实**（§4.4 B `{session}`），
+   * 调用方必须拿它落地（UI §9.3「回执成功 → 用回执数据落地」）。只清 pending 等 E11 是不行的：
+   * 生产 E11 由主机事件接线负责，没接上时行会永久停在旧名。
+   */
   const settle = (id, result) => {
     const current = snapshot.pending[id];
     if (current === undefined) return null;
@@ -265,14 +283,16 @@ export function createRenameEditor(connection, options = {}) {
     if (result?.ok === true) {
       const { [id]: _cleared, ...failedRest } = snapshot.failed;
       publish({ pending: Object.freeze(rest), failed: Object.freeze(failedRest) });
-      return Object.freeze({ ok: true, sessionId: id, name: current.name });
+      const session = result.session !== null && typeof result.session === 'object' ? result.session : null;
+      return Object.freeze({ ok: true, sessionId: id, name: session?.name !== undefined ? textValue(session.name) : current.name, session });
     }
     const reason = renameReasonOf(result?.error);
     publish({
       pending: Object.freeze(rest),
       failed: Object.freeze({ ...snapshot.failed, [id]: Object.freeze({ reason, at: now() }) }),
     });
-    toast(RENAME_TEXT.failed, reason || RENAME_TEXT.noReason, true);
+    // 「重试」要能重新打开同一行的编辑器，所以失败 toast 必须记住是哪个会话。
+    toast(RENAME_TEXT.failed, reason || RENAME_TEXT.noReason, true, id);
     return Object.freeze({ ok: false, sessionId: id, name: current.name, previous: current.previous, reason });
   };
 
@@ -325,7 +345,6 @@ export function createRenameEditor(connection, options = {}) {
     async submit(entry, draft) {
       const sessionId = textValue(entry?.id);
       if (sessionId === '') return null;
-      // 同一会话同时只允许 1 个 pending 写操作（UI §9.3）：保存中再提交**忽略**，不叠加请求。
       // 同一会话同时只允许 1 个 pending 写操作（UI §9.3）：保存中再提交**忽略**，不叠加请求。
       if (snapshot.pending[sessionId] !== undefined) return null;
       const cleaned = normalizeRenameName(draft);
@@ -381,10 +400,19 @@ export function createRenameEditor(connection, options = {}) {
 
     /** 关掉 toast（用户点「知道了」）。 */
     dismissToast(toastId) {
+      if (textValue(toastId) === '') return;
       const timer = toasts.get(toastId);
       if (timer !== undefined) schedule.clear(timer);
       toasts.delete(toastId);
       publish({ toasts: Object.freeze(snapshot.toasts.filter((item) => item.id !== toastId)) });
+    },
+
+    /** 点击行 = 用户下一次操作：清掉该行的失败竖条（UI §9.4「保留到该行下一次被点击」）。 */
+    clearFailed(id) {
+      const sessionId = textValue(id);
+      if (sessionId === '' || snapshot.failed[sessionId] === undefined) return;
+      const { [sessionId]: _gone, ...rest } = snapshot.failed;
+      publish({ failed: Object.freeze(rest) });
     },
 
     dispose() {
@@ -421,27 +449,58 @@ const RENAME_STYLE = Object.freeze({
   name: { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   // 保存中：1px accent 虚线底边（不是边框、不是背景——名字还是可读的）。
   pending: { borderBottom: '1px dashed var(--sh-accent)' },
+  // 失败横幅（§9.4）：底部居中、宽 ≤ 420、--sh-shadow-3、停留 4s。
   toast: {
-    position: 'fixed',
-    right: '16px',
-    bottom: '16px',
-    zIndex: '50',
-    maxWidth: '360px',
+    width: '420px',
+    maxWidth: 'calc(100vw - 32px)',
     padding: '8px 12px',
     borderRadius: '8px',
     background: 'var(--sh-bg-2)',
     color: 'var(--sh-text-1)',
-    boxShadow: 'inset 2px 0 0 var(--sh-danger), var(--sh-shadow-2)',
+    boxShadow: 'var(--sh-shadow-3)',
     font: 'var(--sh-font-12)',
+    pointerEvents: 'auto',
+  },
+  // 容器只负责定位：底部居中、z-toast=40、不挡其它点击。
+  toasts: {
+    position: 'fixed',
+    left: '50%',
+    bottom: '16px',
+    transform: 'translateX(-50%)',
+    zIndex: '40',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    alignItems: 'center',
+    pointerEvents: 'none',
   },
 });
 
 /**
  * 行内编辑器（UI §4.5）：原地替换节点文本。
  *
- * 输入框出现即全选——由 `autoFocus` + 面板挂载后 `select()` 完成（`focusRef` 钩子）；
+ * 输入框出现即**全选**（UI §4.5「输入框全选」）：`autoFocus` 只负责聚焦，全选靠挂载后的
+ * `select()`——输入框的 ref 记在这里，由 `selectActiveRenameInput()` 在树重画后调用一次
+ * （与 `ui-state.js` 的 `activeSearchInput` 同一手法，不额外引状态层）。
+ *
  * 这里只负责形状与四个键：Enter 提交、Esc 取消（不发请求）、失焦提交、空值 Enter 提示。
  */
+let activeRenameInput = null;
+
+/**
+ * 树每次重画后调用：把刚挂上的行内输入框全选。
+ *
+ * 只在本帧新出现（`pendingSelect` 为真）时 select，不在每次重画里抢用户的选区。
+ */
+export function selectActiveRenameInput() {
+  const element = activeRenameInput;
+  activeRenameInput = null;
+  if (element === null || typeof element !== 'object') return false;
+  if (typeof element.focus === 'function') element.focus();
+  if (typeof element.select === 'function') element.select();
+  return true;
+}
+
 export function renderRenameEditor(h, rename, handlers = {}) {
   const actions = {
     onInput: typeof handlers.onInput === 'function' ? handlers.onInput : () => {},
@@ -471,6 +530,10 @@ export function renderRenameEditor(h, rename, handlers = {}) {
     // 41 字符以上由 `normalizeRenameName` 拒（主机口径一致），这里不设 maxLength 把输入吃掉。
     value: rename.draft,
     autoFocus: true,
+    ref: (element) => {
+      // 只在"这一帧刚挂上一个新输入框"时记它；卸载（null）时清掉，免得对着死节点全选。
+      activeRenameInput = element;
+    },
     style: RENAME_STYLE.input,
     'data-sh-rename-input': rename.sessionId,
     onInput: (event) => {
@@ -501,25 +564,59 @@ export function renderRenameHint(h, rename) {
   }, rename.hint);
 }
 
-/** 失败 toast（UI §9.1 第 3 条：必须可见、必须带原因）。 */
+/**
+ * 失败 toast（UI §9.1 第 3 条 / §9.4「失败横幅」）：底部居中、宽 ≤ 420、`--sh-shadow-3`、
+ * `aria-live="polite"`，含标题 + 原因 + 动作（`重试` / `知道了`），停留 4s。
+ *
+ * 两个动作都必须**真的有用**：`知道了` 只关掉提示；`重试` 重新打开该行的编辑器
+ * （原名已在回滚时复原，重试 = 再来一次，不叠加任何 pending）。
+ */
 export function renderRenameToasts(h, toasts, handlers = {}) {
   const list = Array.isArray(toasts) ? toasts : [];
   if (list.length === 0) return null;
-  return h('div', { key: 'rename-toasts', className: 'sh-tree-toasts' },
+  const onDismiss = typeof handlers.onDismiss === 'function' ? handlers.onDismiss : () => {};
+  const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
+  const buttonStyle = {
+    marginLeft: '8px',
+    border: 'none',
+    background: 'transparent',
+    color: 'var(--sh-accent)',
+    cursor: 'pointer',
+    font: 'inherit',
+  };
+  return h('div', {
+    key: 'rename-toasts',
+    className: 'sh-tree-toasts',
+    // §9.4 失败横幅：底部居中、层叠 z-toast(40)。
+    style: RENAME_STYLE.toasts,
+  },
     ...list.map((item) => h('div', {
       key: item.id,
       className: item.failed === true ? 'sh-tree-toast sh-tree-toast-failed' : 'sh-tree-toast',
       role: 'status',
+      'aria-live': 'polite',
       'data-sh-rename-toast': item.id,
       style: RENAME_STYLE.toast,
     },
       h('span', { key: 'text', className: 'sh-tree-toast-text' }, item.text),
       item.reason === '' ? null : h('span', { key: 'reason', className: 'sh-tree-toast-reason', 'data-sh-rename-reason': item.reason }, ` · ${item.reason}`),
+      // 重试只在有回滚目标（`sessionId`）时才给：它重新打开同一行的编辑器。
+      onRetry !== null && textValue(item.sessionId) !== ''
+        ? h('button', {
+          key: 'retry',
+          type: 'button',
+          className: 'sh-tree-toast-retry',
+          'data-sh-rename-retry': item.sessionId,
+          style: buttonStyle,
+          onClick: () => onRetry(item.sessionId),
+        }, RENAME_TEXT.retry)
+        : null,
       h('button', {
-        key: 'ok',
+        key: 'dismiss',
         type: 'button',
         className: 'sh-tree-toast-dismiss',
-        style: { marginLeft: '8px', border: 'none', background: 'transparent', color: 'var(--sh-accent)', cursor: 'pointer', font: 'inherit' },
-        onClick: () => { if (typeof handlers.onDismiss === 'function') handlers.onDismiss(item.id); },
-      }, '知道了'))));
+        'data-sh-rename-dismiss': item.id,
+        style: buttonStyle,
+        onClick: () => onDismiss(item.id),
+      }, RENAME_TEXT.dismiss))));
 }

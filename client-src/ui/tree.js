@@ -13,12 +13,14 @@ import { textValue } from '../lib/values.js';
 import {
   RENAME_TEXT,
   canBeginRename,
+  canRenameSession,
   createRenameEditor,
   isRenameKey,
   renameDisplayOf,
   renderRenameEditor,
   renderRenameHint,
   renderRenameToasts,
+  selectActiveRenameInput,
 } from './rename.js';
 
 /**
@@ -593,6 +595,14 @@ export function createSessionTreeView({ React, render, rename = null }) {
       if (typeof props.onNewSession === 'function') props.onNewSession(sessions.slice());
     };
     const activeId = sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.active === true)?.id ?? null;
+    const renameState = renameEditor === null ? null : renameEditor.getSnapshot();
+    // 编辑器出现的那一帧（`editing.key` 变化）之后把输入框全选一次（UI §4.5「输入框全选」）。
+    // 放在 effect 里而不是渲染中：ref 挂上 DOM 之后才有 focus/select 可言。
+    useEffect(() => {
+      if (renameState?.editing === null || renameState?.editing === undefined) return undefined;
+      selectActiveRenameInput();
+      return undefined;
+    }, [renameState === null ? '' : renameState.editing?.key ?? '']);
     return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
       renderTreeSnapshot(render, sessions, memory, {
         onSelect,
@@ -600,7 +610,10 @@ export function createSessionTreeView({ React, render, rename = null }) {
         onNewBranch,
         onNewSession,
         hostRunning: props.hostRunning,
-        ...renameHandlers(renameEditor, () => sessions, setExpansionTick),
+        ...renameHandlers(renameEditor, () => sessions, setExpansionTick, (session) => {
+          // 回执/事件带回的整条投影按 id 并进树（与会话事件同一条 upsert，§4.5 规则 5）。
+          setSessions((list) => mergeSessionProjection(list, session));
+        }),
       }),
     );
   };
@@ -609,31 +622,53 @@ export function createSessionTreeView({ React, render, rename = null }) {
 /**
  * U27 的接线：三个入口（双击 / ⋯ / F2）都落到 `begin`，回执/超时/事件由编辑器自己结算；
  * 每次结算都要让树重画一次（编辑器快照不住在 React 状态里，那是 U31 的事）。
+ *
+ * `land` 是"把回执/事件里的整条投影落到树上"的唯一出口（UI §9.3「回执成功 → 用回执数据
+ * 落地」）：ack 的 `{session}` 与 E11 的 `session` 都走它，所以行上的名字不再依赖 E11 是否
+ * 已由主机接线发出。
  */
-function renameHandlers(renameEditor, sessionsOf, bump) {
+function renameHandlers(renameEditor, sessionsOf, bump, land) {
   if (renameEditor === null) return { rename: null };
   const entryOf = (sessionId) => {
     const list = sessionsOf();
     return list.find((entry) => entry !== null && typeof entry === 'object' && entry.id === sessionId) ?? null;
   };
+  // 保存中（存在 pending）与编辑中都由 `canBeginRename` 挡掉——传整份编辑器快照，
+  // 不再靠调用点各传一个字段（评审 N3：过去 ⋯/F2 传 null，保存中能再开一个输入框）。
   const onRename = (sessionId, name) => {
     const entry = entryOf(sessionId);
-    if (!canBeginRename(entry, renameEditor.getSnapshot().pending[sessionId] ?? null)) return;
+    if (!canBeginRename(entry, renameEditor.getSnapshot())) return;
     renameEditor.begin(sessionId, name);
     bump((value) => value + 1);
   };
   // 提交是异步的（回执/超时/事件都会改那一份快照）：每个出口都要让树重画一次。
   const submit = (sessionId, draft) => {
     const entry = entryOf(sessionId);
-    const done = () => bump((value) => value + 1);
+    const done = (result) => {
+      // 回执成功就把它带回的整条投影落地，再重画（顺序不能反：先改数据再画）。
+      if (result !== null && typeof result === 'object' && result.ok === true && result.session !== null) {
+        land(result.session);
+      }
+      bump((value) => value + 1);
+    };
     const outcome = renameEditor.submit(entry, draft);
     bump((value) => value + 1);
-    if (outcome !== null && typeof outcome?.then === 'function') void outcome.then(done, done);
+    if (outcome !== null && typeof outcome?.then === 'function') void outcome.then(done, () => bump((value) => value + 1));
   };
   const rename = renameEditor.getSnapshot();
   return {
     rename,
     onRename,
+    onClearFailed: (sessionId) => { renameEditor.clearFailed(sessionId); bump((n) => n + 1); },
+    onDismissToast: (toastId) => { renameEditor.dismissToast(toastId); bump((n) => n + 1); },
+    // 「重试」= 重新打开该行的编辑器（失败时名字已回滚，重试就是再来一次）。
+    onRetryToast: (sessionId) => {
+      const entry = entryOf(sessionId);
+      if (!canBeginRename(entry, renameEditor.getSnapshot())) return;
+      renameEditor.dismissToast(renameEditor.getSnapshot().toasts.find((item) => item.sessionId === sessionId)?.id ?? '');
+      renameEditor.begin(sessionId, entry?.name ?? '');
+      bump((n) => n + 1);
+    },
     renameActions: {
       onInput: (value) => { renameEditor.input(value); bump((n) => n + 1); },
       onSubmit: (draft) => submit(rename.editing === null ? '' : rename.editing.sessionId, draft),
@@ -728,6 +763,8 @@ function renderSessionRow(h, node, handlers) {
   const failed = rename !== null && rename.failed[node.id] !== undefined;
   // 编辑中显示原名（草稿只在输入框里）；保存中才把 pending 记录交给显示层算虚线。
   const shown = renameDisplayOf(node.session, pending === null ? null : { pending: true, name: pending.name });
+  // 三个入口共用一个判据：传整份编辑器快照，保存中/编辑中一律不开（评审 N3）。
+  const canOpen = editing === null && canBeginRename(node.session, rename);
   return rowButton(h, {
     node,
     className: classes.join(' '),
@@ -735,14 +772,17 @@ function renderSessionRow(h, node, handlers) {
     indent: 36,
     selected: node.active,
     expandable: false,
-    onClick: () => handlers.onSelect(node.id),
+    // 点击行 = 选中，同时清掉改名的失败竖条（UI §9.4「保留到该行下一次被点击」）。
+    onClick: () => {
+      handlers.onSelect(node.id);
+      if (failed) handlers.onClearFailed(node.id);
+    },
     // 双击名称 = 行内改名入口（UI §4.2 / §4.5）；closing 的行与保存中的行不打开编辑器。
-    onDoubleClick: editing === null && canBeginRename(node.session, pending === null ? null : { state: 'saving' })
-      ? () => handlers.onRename(node.id, shown.name)
-      : undefined,
+    onDoubleClick: canOpen ? () => handlers.onRename(node.id, shown.name) : undefined,
     onKeyDown: (event) => {
       if (!isRenameKey(event)) return;
       if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (!canOpen) return;
       handlers.onRename(node.id, shown.name);
     },
     // 失败的会话行留一条 danger 左竖条，直到下一次操作（UI §9.1 第 3 条）。
@@ -773,12 +813,14 @@ function renderSessionRow(h, node, handlers) {
         className: 'sh-tree-menu',
         'aria-label': `${shown.name} 菜单`,
         'data-sh-tree-menu': node.nodeKey,
-        title: canBeginRename(node.session, null) ? undefined : RENAME_TEXT.closingTooltip,
+        // closing 是终态路径，禁用；保存中只是暂时不可开（不给 disabled，否则整行看上去变灰）。
+        disabled: !canRenameSession(node.session),
+        title: canRenameSession(node.session) ? undefined : RENAME_TEXT.closingTooltip,
         style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
         onClick: (event) => {
           // 行点击是选中，⋯ 只处理自己的事：不让一次点击同时做两件事。
           if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-          if (!canBeginRename(node.session, null)) return;
+          if (!canOpen) return;
           handlers.onRename(node.id, shown.name);
         },
       }, '⋯'),
@@ -868,6 +910,10 @@ export function renderSessionTree(h, tree, handlers = {}) {
     onNewSession: typeof handlers.onNewSession === 'function' ? handlers.onNewSession : noop,
     onMenu: typeof handlers.onMenu === 'function' ? handlers.onMenu : noop,
     onRename: typeof handlers.onRename === 'function' ? handlers.onRename : noop,
+    // 点击行清掉改名失败竖条（UI §9.4「保留到该行下一次被点击」）、toast 的两个动作。
+    onClearFailed: typeof handlers.onClearFailed === 'function' ? handlers.onClearFailed : noop,
+    onDismissToast: typeof handlers.onDismissToast === 'function' ? handlers.onDismissToast : noop,
+    onRetryToast: typeof handlers.onRetryToast === 'function' ? handlers.onRetryToast : null,
     rename: handlers.rename ?? null,
     renameActions: handlers.renameActions ?? {},
   };
@@ -975,5 +1021,8 @@ export function renderSessionTree(h, tree, handlers = {}) {
     'aria-label': '会话',
     'data-sh-tree': 'true',
     style: { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` },
-  }, ...rows, renderRenameToasts(h, bound.rename?.toasts, handlers));
+  }, ...rows, renderRenameToasts(h, bound.rename?.toasts, {
+    onDismiss: bound.onDismissToast,
+    onRetry: bound.onRetryToast,
+  }));
 }

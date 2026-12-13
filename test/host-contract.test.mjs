@@ -988,12 +988,23 @@ test('envelope: /health is open, /rpc needs a token, /events upgrades with ?toke
 // ---------------------------------------------------------------------------
 // U27：`sessions.rename`（§4.4 B）的两条行为用例。
 //
-// 这两条走的是**真分派器**（U10 的 `createActionDispatcher`）+ 一份照 `SerialLogService`
-// 形状写的会话桩：`open` 按 §3.5 在没给名字时落兜底名，`renameSession` 只改 `name`。
-// 事件面用真的 `HostEvents`，所以「没有 E11」是总线自己的结论，不是测试替身说了算。
+// 这两条走的是**真分派器**（U10 的 `createActionDispatcher`）+ 一份会话桩：桩照
+// `SerialLogService` 的**对外形状**写（`open` 按 §3.5 在没给名字时落兜底名、`renameSession`
+// 只改 `name`），但它是桩，不是生产服务——所以它们证明的是**动作面与契约的行为**，
+// 不证明服务层的实现。
+//
+// 生产侧的两件事不在本卡范围（见评审 N2）：
+//   ① 真兜底名在 U9 的 `SerialLogService`（本卡只按 §3.5 的规则验动作面把它传下去、
+//      并把 `{session}` 原样回给调用方）；
+//   ② 生产 E11 `session.renamed` 的发射归主机事件接线（U13）：服务层目前不持有事件总线。
 // ---------------------------------------------------------------------------
 
-/** 一份照 `SerialLogService` 形状写的会话桩：名与投影由它自己存（服务层是唯一的合成处）。 */
+/**
+ * 一份照 `SerialLogService` **对外形状**写的会话桩：名与投影由它自己存（服务层是唯一的合成处）。
+ *
+ * `events` 给了就按"服务层在真实迁移点发事件"的形状发——这正是生产要接线的地方，
+ * 桩只是把那条形状演示出来，不宣称生产已经这么做。
+ */
 function renameFixture({ events = null } = {}) {
   const rows = new Map();
   let seq = 0;
@@ -1099,8 +1110,24 @@ test('sessions.rename: empty name is rejected but empty at open means fallback',
   assert.equal(renamed.value.session.agent, '', '改名不动 agent');
 });
 
+/**
+ * §4.4 B「幂等：同名重复调用返回成功且不发事件」。
+ *
+ * **这条只证明动作面的那一半**：`sessions.rename` 在同名时照样回 `ok({session})`，而动作层
+ * （`host/actions.js`）**自己不 publish 任何事件**——§4.5 末段「事件与动作同源」规定事件只由
+ * 服务层在真实迁移点发，动作层补发就是第二条事实源。所以这里断言的是：
+ *   ① 同名两次都 `ok` 且投影的 `name` 没变；
+ *   ② 动作面跑完之后，事件总线上**没有**多出 E11（动作层确实没补发）。
+ *
+ * 桩服务的 `renameSession` 与生产同形：名字没变就不发事件；名字真变了才发。因此下面的
+ * 反向锚点（换名 → 恰好 1 条 E11）只说明"总线上确实能出现 E11"，**不说明生产已经接线**：
+ * 生产里 `SerialLogService.renameSession` 目前不持有事件总线，真正的 E11 发射由主机事件
+ * 接线（U13）负责，本卡不改 `host/` 生产代码。壳侧对 E11 帧的处理另由
+ * `test/shell-rename.test.mjs › rename: E11 session.renamed arriving first clears pending`
+ * 与 `applyTreeFrame` 的 E11 分支覆盖。
+ */
 test('sessions.rename: same name returns ok and emits no event', async () => {
-  // 真事件总线：E11 会不会发，由它自己录下来，不由测试替身说了算（§4.5 E11）。
+  // 真事件总线只做记录：谁 publish 了、publish 了什么，都落在 `bus.frames` 上。
   const bus = new HostEvents({ snapshot: () => ({ sessions: [], projectKey: null }) });
   const { dispatcher, request } = renameAssembly({ bus });
 
@@ -1108,26 +1135,30 @@ test('sessions.rename: same name returns ok and emits no event', async () => {
   assert.equal(opened.ok, true, JSON.stringify(opened));
   const sessionId = opened.value.session.id;
   assert.equal(opened.value.session.name, '温控板');
+  // 打开会话会发 E1/E5 之类的帧；从"改名前"这一格开始看，只关心 rename 之后的增量。
   const before = bus.frames.length;
 
-  // 同名：回 ok（幂等），事件面一条 E11 都不许多。
+  // 同名：动作层回 ok（幂等），名字原样。
   const same = await dispatcher.dispatch(request('sessions.rename', { sessionId, name: '温控板' }), { token: ROOT_TOKEN });
   assert.equal(same.ok, true, JSON.stringify(same));
   assert.equal(same.value.session.name, '温控板');
-  // 带首尾空白也算同名（trim 之后一样）。
+  // 带首尾空白也算同名（trim 之后一样），同样回 ok。
   const sameAgain = await dispatcher.dispatch(request('sessions.rename', { sessionId, name: '  温控板  ' }), { token: ROOT_TOKEN });
   assert.equal(sameAgain.ok, true);
   assert.equal(sameAgain.value.session.name, '温控板');
 
+  // ② 动作层不补发：同名两次之后，总线上一帧 E11 都没有。
   const published = bus.frames.slice(before).filter((frame) => frame.type === 'session.renamed');
-  assert.deepEqual(published, [], '同名重复调用返回成功且不发事件（§4.4 B「幂等」）');
+  assert.deepEqual(published, [], '同名重复调用返回成功，且动作层不发事件（§4.4 B「幂等」）');
 
-  // 反向锚点：真的换一个名字时 E11 一定出现在同一张事件面上——否则上面那条"没有事件"
-  // 只能证明总线一直是空的，证明不了"同名不上事件"。
+  // 反向锚点：换一个名字时，服务层（桩，与生产同形）会发 E11 —— 说明这张总线确实能录到 E11，
+  // 上面那条"没有事件"不是因为它一直录不到东西。
   const changed = await dispatcher.dispatch(request('sessions.rename', { sessionId, name: '温控板-2' }), { token: ROOT_TOKEN });
   assert.equal(changed.ok, true, JSON.stringify(changed));
   const emitted = bus.frames.filter((frame) => frame.type === 'session.renamed');
-  assert.equal(emitted.length, 1, '真改名时 E11 在事件面上');
-  assert.equal(emitted[0].data.name, '温控板-2');
+  assert.equal(emitted.length, 1, '换名时服务层发一条 E11（形状按 §4.5 E11）');
+  assert.deepEqual(Object.keys(emitted[0].data).sort(), ['id', 'name', 'session'], 'E11 数据键是 {id, name, session}');
   assert.equal(emitted[0].data.id, sessionId);
+  assert.equal(emitted[0].data.name, '温控板-2');
+  assert.equal(emitted[0].data.session.name, '温控板-2', 'E11 带的是改名后的整条投影');
 });

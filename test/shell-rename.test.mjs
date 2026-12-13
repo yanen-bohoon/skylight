@@ -28,6 +28,7 @@ import {
   renameDisplayOf,
   renameReasonOf,
   renderRenameEditor,
+  selectActiveRenameInput,
 } from '../client-src/ui/rename.js';
 
 /** 动作名只许住在 `host/protocol.js`（G4）：用例从这里取，不抄字面量。 */
@@ -124,8 +125,12 @@ function createFakeReact() {
   let index = 0;
   let dirty = false;
   let mounted = false;
-  // effect 槽与渲染同步：每次渲染从头收一遍，保证 `effects[0]` 永远是本次渲染的那一个。
+  // effect 槽与渲染同步：每次渲染从头收一遍，flush 里按槽位逐个跑。
   let effects = [];
+  // 每个 effect 槽上次跑时的依赖数组（`[]` = 只在挂载时跑，与真实 React 同义）。
+  const effectDeps = [];
+  const sameDeps = (left, right) => Array.isArray(left) && Array.isArray(right)
+    && left.length === right.length && left.every((value, at) => Object.is(value, right[at]));
   const react = {
     useState(initial) {
       const slot = index;
@@ -136,22 +141,39 @@ function createFakeReact() {
         dirty = true;
       }];
     },
-    useEffect(effect) {
-      effects.push(effect);
+    useEffect(effect, deps) {
+      effects.push({ effect, deps, slot: effects.length });
       return undefined;
     },
   };
   return {
     React: react,
     reset() { index = 0; effects = []; },
-    /** 首次渲染后必须跑一次 effect（真实 React 挂载即跑）：事件面就靠它订阅。 */
+    /**
+     * 首次渲染后所有 effect 都跑一次（真实 React 挂载即跑）；之后只有依赖变了的槽重跑。
+     * 事件面订阅就靠这一次（它的依赖是 `[treeSeam]`，挂载后不再变）。
+     */
     flush() {
       const first = !mounted;
       mounted = true;
       for (let guard = 0; (first || dirty) && guard < 20; guard += 1) {
         dirty = false;
-        if (typeof effects[0] === 'function') effects[0]();
+        const current = [...effects];
+        for (const entry of current) {
+          const ran = entry.slot in effectDeps;
+          if (entry.deps === undefined) {
+            entry.effect();
+            continue;
+          }
+          if (ran && sameDeps(effectDeps[entry.slot], entry.deps)) continue;
+          effectDeps[entry.slot] = entry.deps;
+          entry.effect();
+        }
       }
+    },
+    /** 当前渲染里最后一个 effect 的依赖（测试用来断言「只在新编辑器出现时全选」）。 */
+    depsOfLastEffect() {
+      return effects.length === 0 ? undefined : effects[effects.length - 1].deps;
     },
   };
 }
@@ -534,22 +556,32 @@ test('rename: closing sessions cannot be renamed', () => {
 // 7. 对账：回执成功 与 E11 先到 谁先到都清 pending（UI §9.3）
 // ---------------------------------------------------------------------------
 
-test('rename: a successful ack clears pending', async () => {
+test('rename: a successful ack clears pending and lands the {session} it returned', async () => {
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
   rowOf(tree.container.refresh(), 's1').props.onDoubleClick({});
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '回执成功' } });
-  tree.editor.submit(projection(), '回执成功');
+  // 走**真实入口**（输入框上的 Enter）：这样才经过树的 submit → land 那条落地路径。
+  renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
   tree.container.refresh();
   assert.ok(pendingLabel(tree.container.refresh()));
 
-  connection.resolve(0, { ok: true, value: { session: projection({ name: '回执成功' }) } });
+  // 回执带回的是主机那份投影：**新的名字就在 session 里**（§4.4 B `{session}`）。
+  connection.resolve(0, { ok: true, value: { session: projection({ name: '回执成功', active: true }) } });
+  await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
   const component = tree.container.refresh();
   assert.equal(pendingLabel(component), null, '回执成功清 pending');
   assert.equal(toasts(component).length, 0, '成功不弹 toast');
   assert.equal(renameInput(component), null);
+  // N1 回归锚点：ack 的 {session} 必须落地——不许只清 pending 等 E11。
+  // 注意这里**全程没有发 E11**：行上的新名只能来自回执。
+  const row = rowOf(component, 's1');
+  assert.match(textOf(row), /回执成功/, 'ack 的 {session} 落到行上（不等 E11）');
+  assert.doesNotMatch(textOf(row), /COM3 #1/, '行上不再是旧名');
+  assert.equal(row.props['data-sh-rename-state'], undefined);
+  assert.equal(walk(row).find((item) => item.props?.['data-sh-rename-state'] === 'pending'), undefined, '虚线已清');
 });
 
 test('rename: E11 session.renamed arriving first clears pending', () => {
@@ -613,6 +645,137 @@ test('rename: submitting the same name sends nothing', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// 8b. 评审 N3：保存中不许经 ⋯ / F2 再开一个编辑器（三个入口同一判据）
+// ---------------------------------------------------------------------------
+
+test('rename: the row menu and F2 cannot reopen the editor while saving', async () => {
+  const connection = deferredConnection();
+  const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
+
+  rowOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  renameInput(tree.container.refresh()).props.onInput({ target: { value: '保存中' } });
+  renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
+  tree.container.refresh();
+  assert.equal(connection.calls.length, 1);
+  assert.ok(pendingLabel(tree.container.refresh()), '已进入保存中');
+
+  // 保存中：⋯ 与 F2 都不得让输入框再出现（过去只有双击被挡）。
+  const row = rowOf(tree.container.refresh(), 's1');
+  const menu = menuOf(tree.container.refresh(), 's1');
+  menu.props.onClick({ stopPropagation() {} });
+  assert.equal(renameInput(tree.container.refresh()), null, '保存中 ⋯ 不开编辑器');
+  row.props.onKeyDown(keyEvent('F2'));
+  assert.equal(renameInput(tree.container.refresh()), null, '保存中 F2 不开编辑器');
+  assert.equal(row.props.onDoubleClick, undefined, '保存中双击也不开');
+
+  // 保存中经 ⋯/F2 之后依然只有那一次请求。
+  assert.equal(connection.calls.length, 1, '不叠加请求');
+});
+
+test('rename: while editing the row menu and F2 do not open a second editor', () => {
+  const connection = deferredConnection();
+  const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
+  rowOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  const first = renameInput(tree.container.refresh());
+
+  menuOf(tree.container.refresh(), 's1').props.onClick({ stopPropagation() {} });
+  rowOf(tree.container.refresh(), 's1').props.onKeyDown(keyEvent('F2'));
+  const stillOne = walk(tree.container.refresh()).filter((item) => item.props?.['data-sh-rename-input'] !== undefined);
+  assert.equal(stillOne.length, 1, '编辑中始终只有一个输入框');
+  assert.equal(stillOne[0].props.key, first.props.key, '还是原来那个编辑器，没有被重开');
+});
+
+// ---------------------------------------------------------------------------
+// 8c. 评审 N4：进入编辑时原值全选（§4.5「输入框全选」）
+// ---------------------------------------------------------------------------
+
+test('rename: the inline input is focused and fully selected when it appears', () => {
+  // 树的渲染层把输入框的 ref 交给 `selectActiveRenameInput()`；这里用真元素桩验证它真的
+  // 调了 focus + select，且只在新编辑器出现时调（不抢用户之后的选区）。
+  const focused = [];
+  const element = {
+    focus() { focused.push('focus'); },
+    select() { focused.push('select'); },
+  };
+  const rendered = renderRenameEditor(render, { sessionId: 's1', draft: '原名', hint: '', key: 'k1' }, {});
+  assert.equal(typeof rendered.props.ref, 'function', '输入框必须交出 ref，否则无从全选');
+  rendered.props.ref(element);
+  assert.equal(selectActiveRenameInput(), true, '挂载后能取到那个输入框');
+  assert.deepEqual(focused, ['focus', 'select'], '聚焦 + 全选');
+  // 取一次就消费掉：再调不会对着已经消失的节点全选。
+  assert.equal(selectActiveRenameInput(), false, '消费后不再重复全选');
+});
+
+// ---------------------------------------------------------------------------
+// 8d. 评审 N5 / N6：toast 的动作与位置（§9.4），以及失败竖条"点一下即清"
+// ---------------------------------------------------------------------------
+
+test('rename: the failure toast carries 重试 / 知道了 and both buttons work', async () => {
+  const connection = deferredConnection();
+  const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
+  rowOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  renameInput(tree.container.refresh()).props.onInput({ target: { value: '会失败' } });
+  renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
+  connection.resolve(0, { ok: false, error: { code: 'session/rename-failed', message: '主机拒绝' } });
+  await Promise.resolve();
+  await Promise.resolve();
+  const component = tree.container.refresh();
+
+  const toast = toasts(component)[0];
+  assert.equal(toast.props['aria-live'], 'polite', '§9.4 aria-live=polite');
+  assert.equal(toast.props.style.width, '420px', '§9.4 宽 ≤ 420');
+  assert.match(toast.props.style.boxShadow, /--sh-shadow-3/, '§9.4 --sh-shadow-3');
+  const container = walk(component).find((item) => item.props?.className === 'sh-tree-toasts');
+  assert.equal(container.props.style.left, '50%', '§9.4 底部居中');
+  assert.equal(container.props.style.bottom, '16px');
+  assert.equal(container.props.style.zIndex, '40', '§3 层叠 z-toast=40');
+
+  const labels = walk(toast).filter((item) => item.type === 'button').map(textOf);
+  assert.deepEqual(labels, [RENAME_TEXT.retry, RENAME_TEXT.dismiss], '两个动作：重试 / 知道了');
+
+  // 「知道了」真的能把 toast 关掉（不是死按钮）。
+  const dismiss = walk(toast).find((item) => item.props?.['data-sh-rename-dismiss'] !== undefined);
+  dismiss.props.onClick();
+  assert.equal(toasts(tree.container.refresh()).length, 0, '知道了关掉 toast');
+
+  // 「重试」重新打开该行的编辑器（失败已回滚，重试 = 再来一次）。
+  // 再失败一次拿到新的 toast（上一次已经被「知道了」关掉了）。
+  rowOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  renameInput(tree.container.refresh()).props.onInput({ target: { value: '再失败' } });
+  renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
+  connection.resolve(1, { ok: false, error: { code: 'session/rename-failed', message: '主机拒绝' } });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  const reopened = tree.container.refresh();
+  const retry = walk(toasts(reopened)[0]).find((item) => item.props?.['data-sh-rename-retry'] !== undefined);
+  assert.equal(retry.props['data-sh-rename-retry'], 's1');
+  retry.props.onClick();
+  const afterRetry = tree.container.refresh();
+  assert.ok(renameInput(afterRetry), '重试重新打开输入框');
+  assert.equal(renameInput(afterRetry).props.value, 'COM3 #1', '重试时草稿是当前（已回滚的）原名');
+  assert.equal(toasts(afterRetry).length, 0, '重试后 toast 收起');
+});
+
+test('rename: clicking the row clears the failure danger bar', async () => {
+  const connection = deferredConnection();
+  const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
+  rowOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  renameInput(tree.container.refresh()).props.onInput({ target: { value: '会失败' } });
+  renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
+  connection.resolve(0, { ok: false, error: { code: 'session/rename-failed', message: 'x' } });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(rowOf(tree.container.refresh(), 's1').props.style.boxShadow.includes('--sh-danger'), '失败后有 danger 竖条');
+
+  // 点一下行 = 用户下一次操作，竖条保留到这里为止（§9.4）。
+  rowOf(tree.container.refresh(), 's1').props.onClick();
+  const cleared = rowOf(tree.container.refresh(), 's1');
+  assert.doesNotMatch(JSON.stringify(cleared.props.style ?? {}), /--sh-danger/, '点击后 danger 竖条清除');
+  assert.equal(tree.editor.getSnapshot().failed.s1, undefined, '编辑器里也不再记这条失败');
+});
+
+// ---------------------------------------------------------------------------
 // 9. 显示层与编辑器：纯函数各一例（不靠 DOM）
 // ---------------------------------------------------------------------------
 
@@ -634,7 +797,7 @@ test('rename: the editor renders an input the row can switch to', () => {
     editing: { sessionId: 's1', draft: '草稿', hint: '名称不能为空', key: 'k1' },
     pending: {},
     failed: { s1: { reason: 'x · y' } },
-    toasts: [{ id: 't1', text: RENAME_TEXT.failed, reason: 'x · y', failed: true }],
+    toasts: [{ id: 't1', text: RENAME_TEXT.failed, reason: 'x · y', failed: true, sessionId: 's1' }],
   };
   const rendered = renderSessionTree(render, tree, { onRename: () => {}, rename: snapshot, renameActions: {} });
   const input = renameInput(rendered);
