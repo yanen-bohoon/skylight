@@ -5,6 +5,8 @@ client.js text eol=lf
 *.mjs text eol=lf
 *.js text eol=lf
 *.md text eol=lf
+# U24：壳的窗口骨架（shell/*.html）是手写文本，与源码同一条规则钉住。
+*.html text eol=lf
 locale/*.json text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf

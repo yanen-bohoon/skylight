@@ -1,3 +1,86 @@
+// @client-generated: shell loader (scripts/build-client.mjs CLIENT_LOADER) — do not edit
+(function installShellLoader() {
+  const shellPending = [];
+
+  // 叉形兜底：没有 React 也要能挂上，否则壳里是一片白屏而不是一条错误。
+  function fallbackReact() {
+    const createElement = (type, props, ...children) => ({
+      type,
+      props: { ...(props ?? {}), children: children.flat(Infinity) },
+    });
+    const useConstant = (initial) => [typeof initial === 'function' ? initial() : initial, () => {}];
+    return {
+      createElement,
+      useState: useConstant,
+      useRef: (value) => ({ current: value ?? null }),
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+      useSyncExternalStore: (subscribe, snapshot) => snapshot(),
+      Fragment: 'fragment',
+    };
+  }
+  function requireFor(pageRequire) {
+    return function require(id) {
+      // React 由页面给（壳里可以 window.requireForIoWorkbench 预置）；没有就用叉形兜底。
+      if (typeof pageRequire === 'function') return pageRequire(id);
+      if (id === 'react') return fallbackReact();
+      throw new Error('client.js: no module "' + String(id) + '" in the shell loader');
+    };
+  }
+
+  function shellLoad(entry) {
+    if (entry === null || typeof entry !== 'object' || typeof entry.factory !== 'function') {
+      throw new TypeError('client.js: an entry needs an id and a factory(require)');
+    }
+    shellPending.push(entry);
+    return entry;
+  }
+
+  if (window.__ModuleLoader__ === undefined || typeof window.__ModuleLoader__.load !== 'function') {
+    window.__ModuleLoader__ = { load: shellLoad };
+  }
+  // 入口一律记在 window.ioWorkbenchEntries 上（测试与页面都从这里看）；不覆盖已有的那一份。
+
+  function shellStart(entry) {
+    const plugin = entry.factory(requireFor(window.requireForIoWorkbench));
+    const seam = window.ioWorkbench;
+    // 渲染层到主机的唯一接缝：模型只认 rpc/events/stream，壳主进程决定它们怎么走。
+    const shellConnection = { transport: typeof seam?.connect === 'function' ? seam.connect() : undefined };
+    if (typeof plugin?.apply !== 'function') return;
+    plugin.apply({
+      effect(register) {
+        if (typeof register === 'function') register();
+      },
+      locale: { bind: () => (key) => key, register: () => {} },
+      connection: shellConnection,
+      slots: { inject() {}, register: () => ({}) },
+      sidebarRight: { openTab: () => {} },
+      sidebarRightTabs: { register: () => ({}) },
+    });
+  }
+
+  // 入口在脚本执行时就进了队列，启动统一放在文档就绪之后：页面上的骨架不会被入口挤掉。
+  let shellStarted = false;
+  function shellStartAll() {
+    if (shellStarted) return;
+    shellStarted = true;
+    window.ioWorkbenchEntries = shellPending.slice();
+    for (const entry of shellPending) {
+      try {
+        shellStart(entry);
+      } catch (error) {
+        // 一个入口装不上不许带走整块骨架：顶栏还在，错误留在控制台。
+        console.error('client.js: entry failed to start', error);
+      }
+    }
+  }
+  window.__ioWorkbenchStart = shellStartAll;
+  // 就绪的判据只看文档：''window.addEventListener'' 在测试沙箱里不一定有，页面里也不该为它写第二套。
+  const waitForDocument = document.readyState === 'loading' && typeof document.addEventListener === 'function';
+  if (waitForDocument) document.addEventListener('DOMContentLoaded', shellStartAll);
+  else shellStartAll();
+})();
+
 window.__ModuleLoader__.load({
   id: '@local/dsh-serial-log',
   factory(require) {
@@ -19152,3 +19235,5 @@ window.__ModuleLoader__.load({
     };
   },
 });
+
+window.__ioWorkbenchStart();

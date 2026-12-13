@@ -68,14 +68,38 @@ export function loadEntry(initialStorage = null) {
   const storage = initialStorage ?? createMemoryStorage();
   const clipboard = [];
   const downloads = [];
+  const documentListeners = new Map();
   const sandbox = {
     window: {
+      // U24：`client.js` 自带壳的加载器外壳——入口在 `__ModuleLoader__.load(...)` 那一刻登记，
+      // 文档就绪之后才启动。这里就是页面里那个加载器：记下入口，harness 再发 `DOMContentLoaded`
+      // 让它启动（与「脚本在末尾」的真页面同一顺序），所以返回的真入口与以前一样。
       __ModuleLoader__: {
         load(entry) {
           captured = entry;
+          sandbox.window.ioWorkbenchEntries.push(entry);
         },
       },
+      ioWorkbenchEntries: [],
       localStorage: storage,
+    },
+    document: {
+      // 先报 loading，由 harness 发 DOMContentLoaded——与页面「脚本在末尾」的顺序一致。
+      readyState: 'loading',
+      addEventListener(type, listener) {
+        documentListeners.set(type, [...(documentListeners.get(type) ?? []), listener]);
+      },
+      createElement(tagName) {
+        return {
+          tagName,
+          href: '',
+          download: '',
+          rel: '',
+          click() {
+            downloads.push({ tagName, download: this.download });
+          },
+        };
+      },
     },
     AbortController,
     setTimeout,
@@ -90,19 +114,6 @@ export function loadEntry(initialStorage = null) {
         },
       },
     },
-    document: {
-      createElement(tagName) {
-        return {
-          tagName,
-          href: '',
-          download: '',
-          rel: '',
-          click() {
-            downloads.push({ tagName, download: this.download });
-          },
-        };
-      },
-    },
     Blob,
     URL: {
       createObjectURL() {
@@ -112,6 +123,8 @@ export function loadEntry(initialStorage = null) {
     },
   };
   vm.runInNewContext(clientSource, sandbox, { filename: clientPath });
+  // 加载器在文档就绪后才启动入口；这一步就是那个"就绪"。
+  for (const listener of [...(documentListeners.get('DOMContentLoaded') ?? [])]) listener({ type: 'DOMContentLoaded' });
   assert.ok(captured, 'client.js must call window.__ModuleLoader__.load');
   return { entry: captured, sandbox, storage, clipboard, downloads };
 }

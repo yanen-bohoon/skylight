@@ -202,6 +202,100 @@ export const CLIENT_REGIONS = Object.freeze([
 const OPEN = id => `    // @client-src:${id}`;
 const CLOSE = '    // @client-src:end';
 
+/**
+ * U24（§8.2）：`client.js` 的加载器外壳（唯一一份源码；`client.js` 里是它的逐字生成物）。
+ *
+ * 壳没有 DSH 的模块加载器：`window.__ModuleLoader__` 由这个外壳自己装上，`factory` 的
+ * `require` 只回答一个 `react`（没装 React 时用最小的叉形兜底，让页面至少画得出来）。
+ * 渲染层到主机的路只有一条——`window.ioWorkbench`（`shell/preload.mjs` 暴露）交给
+ * `client-src/lib/transport.js`，壳主进程再把 `rpc/events/stream` 转发给 `shell/bridge.mjs`；
+ * 这里不许出现 URL、令牌或 fetch。
+ *
+ * 注意：模板是 `String.raw`，但 `$` 加花括号仍会被求值——模板里不要写那种片段。
+ */
+export const CLIENT_LOADER = String.raw`(function installShellLoader() {
+  const shellPending = [];
+
+  // 叉形兜底：没有 React 也要能挂上，否则壳里是一片白屏而不是一条错误。
+  function fallbackReact() {
+    const createElement = (type, props, ...children) => ({
+      type,
+      props: { ...(props ?? {}), children: children.flat(Infinity) },
+    });
+    const useConstant = (initial) => [typeof initial === 'function' ? initial() : initial, () => {}];
+    return {
+      createElement,
+      useState: useConstant,
+      useRef: (value) => ({ current: value ?? null }),
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+      useSyncExternalStore: (subscribe, snapshot) => snapshot(),
+      Fragment: 'fragment',
+    };
+  }
+  function requireFor(pageRequire) {
+    return function require(id) {
+      // React 由页面给（壳里可以 window.requireForIoWorkbench 预置）；没有就用叉形兜底。
+      if (typeof pageRequire === 'function') return pageRequire(id);
+      if (id === 'react') return fallbackReact();
+      throw new Error('client.js: no module "' + String(id) + '" in the shell loader');
+    };
+  }
+
+  function shellLoad(entry) {
+    if (entry === null || typeof entry !== 'object' || typeof entry.factory !== 'function') {
+      throw new TypeError('client.js: an entry needs an id and a factory(require)');
+    }
+    shellPending.push(entry);
+    return entry;
+  }
+
+  if (window.__ModuleLoader__ === undefined || typeof window.__ModuleLoader__.load !== 'function') {
+    window.__ModuleLoader__ = { load: shellLoad };
+  }
+  // 入口一律记在 window.ioWorkbenchEntries 上（测试与页面都从这里看）；不覆盖已有的那一份。
+
+  function shellStart(entry) {
+    const plugin = entry.factory(requireFor(window.requireForIoWorkbench));
+    const seam = window.ioWorkbench;
+    // 渲染层到主机的唯一接缝：模型只认 rpc/events/stream，壳主进程决定它们怎么走。
+    const shellConnection = { transport: typeof seam?.connect === 'function' ? seam.connect() : undefined };
+    if (typeof plugin?.apply !== 'function') return;
+    plugin.apply({
+      effect(register) {
+        if (typeof register === 'function') register();
+      },
+      locale: { bind: () => (key) => key, register: () => {} },
+      connection: shellConnection,
+      slots: { inject() {}, register: () => ({}) },
+      sidebarRight: { openTab: () => {} },
+      sidebarRightTabs: { register: () => ({}) },
+    });
+  }
+
+  // 入口在脚本执行时就进了队列，启动统一放在文档就绪之后：页面上的骨架不会被入口挤掉。
+  let shellStarted = false;
+  function shellStartAll() {
+    if (shellStarted) return;
+    shellStarted = true;
+    window.ioWorkbenchEntries = shellPending.slice();
+    for (const entry of shellPending) {
+      try {
+        shellStart(entry);
+      } catch (error) {
+        // 一个入口装不上不许带走整块骨架：顶栏还在，错误留在控制台。
+        console.error('client.js: entry failed to start', error);
+      }
+    }
+  }
+  window.__ioWorkbenchStart = shellStartAll;
+  // 就绪的判据只看文档：''window.addEventListener'' 在测试沙箱里不一定有，页面里也不该为它写第二套。
+  const waitForDocument = document.readyState === 'loading' && typeof document.addEventListener === 'function';
+  if (waitForDocument) document.addEventListener('DOMContentLoaded', shellStartAll);
+  else shellStartAll();
+})();
+`;
+
 /** 单行的再导出（多行 `import { … } from` 走上面的 import 分支，不能被它误伤）。 */
 const RE_EXPORT = /^export\s*\{[^}]*\}\s*from\s*['"][^'"]+['"]\s*;?\s*$/;
 
@@ -448,6 +542,45 @@ export function buildClient(contents, sources) {
   return { contents: lines.join('\n'), changed };
 }
 
+/**
+ * 填生成区（`buildClient`）+ 换加载器外壳（U24）：`client.js` **整份**由构建产出。
+ *
+ * 外壳只换入口那一行与收尾那一行：`window.__ModuleLoader__.load({` → 先装壳的加载器再把入口
+ * 交给它；`);
+ *` → 把入口推进队列并启动。生成区与手写半之间的一切都有标记，所以这里只认边界，不猜结构。
+ *
+ * @param {string} contents 现有 `client.js`
+ * @param {Map<string, string>} sources region id -> module source
+ * @returns {{ contents: string, changed: string[] }}
+ */
+export function renderClient(contents, sources) {
+  const filled = buildClient(contents, sources);
+  const lines = filled.contents.split('\n');
+  const head = lines.findIndex((line) => line.startsWith('window.__ModuleLoader__.load({'));
+  if (head < 0) throw new Error('client.js: the loader entry (`window.__ModuleLoader__.load({`) is missing');
+  let tail = -1;
+  for (let index = lines.length - 1; index > head; index -= 1) {
+    if (lines[index] === '});') { tail = index; break; }
+  }
+  if (tail < 0) throw new Error('client.js: the loader entry is not closed by `});`');
+
+  const SHELL_MARKER = '// @client-generated: shell loader (scripts/build-client.mjs CLIENT_LOADER) — do not edit';
+  const shell = [SHELL_MARKER, ...CLIENT_LOADER.trimEnd().split('\n')];
+  const rewritten = [
+    ...shell,
+    '',
+    // 入口原样交给自定义加载器：它登记进队列，由 `__ioWorkbenchStart` 在文档就绪后统一启动。
+    'window.__ModuleLoader__.load({',
+    ...lines.slice(head + 1, tail),
+    '});',
+    '',
+    'window.__ioWorkbenchStart();',
+  ];
+  const changed = [...filled.changed];
+  if (rewritten.join('\n') !== lines.join('\n')) changed.push('shell-loader');
+  return { contents: rewritten.join('\n'), changed };
+}
+
 function readSources() {
   const sources = new Map();
   for (const region of CLIENT_REGIONS) {
@@ -478,7 +611,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
   const bytes = fs.readFileSync(clientPath);
   assertClientIsUtf8Text(bytes);
   const current = bytes.toString('utf8');
-  const { contents, changed } = buildClient(current, readSources());
+  // 生成区与加载器外壳一起产出：`client.js` 整份由构建写，手改下一轮就会丢。
+  const { contents, changed } = renderClient(current, readSources());
   if (changed.length === 0 && contents === current) {
     console.log('client.js generated regions already up to date');
   } else {
@@ -496,3 +630,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     process.exitCode = 1;
   }
 }
+
+

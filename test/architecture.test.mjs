@@ -84,6 +84,8 @@ function importsOf(file) {
 const hostFiles = () => listSource(path.join(ROOT, 'host'));
 const clientFiles = () => listSource(path.join(ROOT, 'client-src'));
 const scriptFiles = () => listSource(path.join(ROOT, 'scripts'));
+/** U24：壳的四个文件（§2.1）。G1 守的是这半边的依赖方向。 */
+const shellFiles = () => listSource(path.join(ROOT, 'shell'));
 
 test('architecture: host/ never imports client-src/', () => {
   const offenders = [];
@@ -637,6 +639,55 @@ test('architecture: a serial-open rule has exactly one home', () => {
     [],
     '词汇表里的文案被逐字抄到了别处：先登记进 KNOWN_OPEN_RULE_COPIES，或改为 import 规则',
   );
+});
+
+/**
+ * G1（§2.3）：壳是客户端，不是主机。它只许读两张纯数据表（`host/protocol.js`、
+ * `host/operation-result.js`），其余一律走 `shell/bridge.mjs` 与 `app/`。壳一旦能 import
+ * 一个服务模块，就多出一条"壳自己也能开设备"的路，F10 立刻失守。
+ */
+const SHELL_HOST_IMPORTS = Object.freeze(['host/protocol.js', 'host/operation-result.js']);
+
+test('shell/ imports only protocol.js and operation-result.js from host/ (G1)', () => {
+  const offenders = [];
+  for (const file of shellFiles()) {
+    for (const spec of importsOf(file)) {
+      if (!spec.startsWith('.')) continue;
+      const target = relOf(path.resolve(path.dirname(file), spec));
+      if (target.startsWith('host/') && !SHELL_HOST_IMPORTS.includes(target)) {
+        offenders.push(`${relOf(file)} -> ${target}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    `the shell reaches the host through shell/bridge.mjs; only ${SHELL_HOST_IMPORTS.join(', ')} may be imported directly`,
+  );
+});
+
+/**
+ * 同一条 G1 的第二半：设备能力不许出现在壳里。按**路径里的一段**判，不只认 prefix——
+ * `host/serial-transport.js` 与 `host/ssh-backend-transport.js` 都得落网。
+ */
+test('shell/ never imports serialport, ssh2, koffi or host/*-transport*', () => {
+  const NATIVE_PACKAGES = Object.freeze(['serialport', 'ssh2', 'koffi']);
+  const offenders = [];
+  for (const file of shellFiles()) {
+    for (const spec of importsOf(file)) {
+      const bare = spec.replace(/^node:/, '');
+      if (NATIVE_PACKAGES.some((name) => bare === name || bare.startsWith(`${name}/`))) {
+        offenders.push(`${relOf(file)} -> ${spec}`);
+        continue;
+      }
+      if (!spec.startsWith('.')) continue;
+      const target = relOf(path.resolve(path.dirname(file), spec));
+      if (/^host\//.test(target) && /(^|\/)[^/]*transport[^/]*\.(js|mjs)$/.test(target)) {
+        offenders.push(`${relOf(file)} -> ${target}`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, [], 'a device path in the shell is a second session path (F10/G1)');
 });
 
 test('architecture: the documented L0 list matches the real core', () => {

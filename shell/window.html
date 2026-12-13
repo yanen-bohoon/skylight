@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
+  <title>dsh-io-workbench</title>
+  <!--
+    P0 窗口骨架（UI 规格 §1.1 / §4.1 窗口框架）：顶栏 48 + 侧栏 264 + 内容区。
+    只做骨架：树（P1）与各页面归 U25–U33，令牌桥归 U32。颜色一律取 §7.1 的 --sh-* 令牌。
+  -->
+  <style>
+    :root {
+      --sh-bg-0: #0E1013;
+      --sh-bg-1: #14161B;
+      --sh-bg-2: #1A1D24;
+      --sh-text-1: #E7E9EC;
+      --sh-text-2: #A4AAB5;
+      --sh-text-3: #7C8290;
+      --sh-accent: #4C8DFF;
+      --sh-success: #35C08A;
+      --sh-warn: #E0A02A;
+      --sh-border-1: rgba(255,255,255,.06);
+      --sh-border-2: rgba(255,255,255,.10);
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex;
+      flex-direction: column;
+      background: var(--sh-bg-0);
+      color: var(--sh-text-1);
+      font: 400 13px/20px system-ui, "Microsoft YaHei", sans-serif;
+      overflow: hidden;
+    }
+    /* 顶栏自绘、可拖动；按钮区域必须 no-drag，否则点不动（UI §4.1 拖动标题栏）。 */
+    .sh-topbar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex: none;
+      height: 48px;
+      padding: 0 12px;
+      background: var(--sh-bg-1);
+      border-bottom: .5px solid var(--sh-border-1);
+      -webkit-app-region: drag;
+    }
+    .sh-topbar button, .sh-topbar .sh-chip { -webkit-app-region: no-drag; }
+    .sh-icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: .5px solid var(--sh-border-2);
+      border-radius: 8px;
+      background: var(--sh-bg-2);
+      color: var(--sh-text-2);
+      font: inherit;
+      cursor: pointer;
+    }
+    .sh-icon-btn:hover { color: var(--sh-text-1); }
+    .sh-brand { color: var(--sh-text-1); font-weight: 500; }
+    .sh-diamond { color: var(--sh-accent); }
+    .sh-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--sh-text-2);
+      font-size: 12px;
+    }
+    .sh-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--sh-warn); }
+    .sh-chip[data-host-state="running"] .sh-chip-dot { background: var(--sh-success); }
+    .sh-spacer { flex: 1; }
+    .sh-main { display: flex; flex: 1; min-height: 0; }
+    .sh-sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: none;
+      width: 264px;
+      padding: 10px 10px 0;
+      background: var(--sh-bg-1);
+      border-right: .5px solid var(--sh-border-1);
+    }
+    .sh-sidebar-head { display: flex; align-items: center; gap: 8px; color: var(--sh-text-2); font-size: 12px; }
+    .sh-sidebar-body { flex: 1; min-height: 0; overflow: auto; }
+    .sh-section-title { margin: 10px 0 6px; color: var(--sh-text-3); font-size: 11px; }
+    .sh-content {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex: 1;
+      min-width: 0;
+      background: var(--sh-bg-0);
+    }
+    .sh-placeholder { color: var(--sh-text-3); font-size: 12px; text-align: center; }
+    .sh-skeleton { display: grid; gap: 8px; width: 180px; }
+    .sh-skeleton span { height: 10px; border-radius: 3px; background: var(--sh-bg-2); }
+  </style>
+</head>
+<body class="sh-root" data-host-state="starting">
+  <header class="sh-topbar">
+    <button type="button" class="sh-icon-btn" id="sh-sidebar-toggle" title="展开 / 收起侧栏" aria-label="展开 / 收起侧栏">☰</button>
+    <span class="sh-brand"><span class="sh-diamond">◆</span> dsh-io-workbench</span>
+    <span class="sh-chip" id="sh-host-chip" data-dsh-host-chip="true"><span class="sh-chip-dot"></span><span id="sh-host-label">正在启动主机…</span></span>
+    <span class="sh-spacer"></span>
+    <button type="button" class="sh-icon-btn" title="布局" aria-label="布局">⧉</button>
+    <button type="button" class="sh-icon-btn" title="设置" aria-label="设置">⚙</button>
+    <button type="button" class="sh-icon-btn" id="sh-power" title="退出主机" aria-label="退出主机">⏻</button>
+  </header>
+  <div class="sh-main">
+    <aside class="sh-sidebar" id="sh-sidebar" data-dsl-shell-sidebar="true">
+      <div class="sh-sidebar-head"><span>会话</span><span class="sh-spacer"></span><span>[历史]</span><span>[+]</span></div>
+      <!-- P1 会话树归 U25：这里只留骨架与"空"的占位，别在这一步先画树。 -->
+      <div class="sh-sidebar-body" id="sh-tree-slot">
+        <div class="sh-skeleton"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+      </div>
+      <div class="sh-section-title">设备</div>
+    </aside>
+    <main class="sh-content" id="sh-content-slot">
+      <div class="sh-placeholder" id="sh-content-placeholder">正在启动主机…</div>
+    </main>
+  </div>
+  <script src="../client.js"></script>
+</body>
+</html>
