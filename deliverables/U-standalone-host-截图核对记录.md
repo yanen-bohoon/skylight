@@ -317,5 +317,5 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 且与安装包逐字节一致并真能 `import()` 出 `Terminal/FitAddon/SearchAddon`、CSP 只放宽同源样式（脚本仍
 `'self'`、连接仍 `'none'`、无远程源）、三处接缝同基址。全量数字见 §7。
 
-> 收尾提交：`<HASH>`（资产 + 基址接缝 + CSP + 测试 + S19 复拍 + 本记录）；本记录的补记在紧随其后的
-> docs 提交里（`git log -1`）。
+> 收尾提交：**`f8f11dc`**（资产 + 基址接缝 + CSP + 测试 + S19 复拍 + 本记录，21 files changed）；
+> 本记录的补记在紧随其后的 docs 提交里（`git log -1`）。
