@@ -652,14 +652,24 @@ test('params: any missing or malformed param is session/validation-failed, never
   // `host/validation-failed` 这个码不许出现在**动作面**里（B1 已删）。
   // 作用域只到动作面这两个文件：审计模块（U11 的所有权）里那个同形码不由本卡改，
   // 它若要走动作面报出来，本测试会在那时红——这比在 U10 里顺手改动别人模块更早暴露问题。
-  const offenders = ['host/actions.js', 'host/host-server.js']
+  // 全树层面：这个码只许**过渡期**留在 `host/host-audit.js`（U11 收口会删掉它）；
+  // 任何动作面/组合根/其它模块出现它都是回归。合并前后都成立，且不放宽动作面。
+  const ACTION_SURFACE = ['host/actions.js', 'host/host-server.js', 'app/services.mjs', 'app/main.mjs'];
+  const offenders = ACTION_SURFACE
     .filter((file) => readFileSync(path.join(ROOT, file), 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/^\s*\/\/.*$/gm, '')
       .includes('host/validation-failed'));
-  assert.deepEqual(offenders, [], '§4.4 B1：动作面里不存在 host/validation-failed');
-  const audit = readFileSync(path.join(ROOT, 'host/host-audit.js'), 'utf8');
-  assert.ok(audit.includes('host/validation-failed'), '已知遗留：U11 的 host-audit 仍用它（不在 U10 的改动面内，报给协调人）');
+  assert.deepEqual(offenders, [], '§4.4 B1：动作面与组合根里不存在 host/validation-failed');
+  const elsewhere = [...listSource(path.join(ROOT, 'host')), ...listSource(path.join(ROOT, 'app'))]
+    .filter((file) => readFileSync(file, 'utf8').includes('host/validation-failed'))
+    .map((file) => toPosix(path.relative(ROOT, file)))
+    .filter((file) => !ACTION_SURFACE.includes(file));
+  assert.deepEqual(
+    elsewhere.filter((file) => file !== 'host/host-audit.js'),
+    [],
+    '除审计模块（U11 过渡期）以外的模块也不许再用它',
+  );
 });
 
 /**
