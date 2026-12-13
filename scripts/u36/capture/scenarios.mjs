@@ -22,7 +22,8 @@ const session = (overrides) => ({
   agent: 'Claude Code',
   openedBy: 'human',
   openedAt: 1_000,
-  state: 'connected',
+  // U36 K3：宿主投影的公共态是 open（§3.5）；P6 的剪断范围只认 opening/open/closing。
+  state: 'open',
   active: false,
   unread: false,
   path: 'COM3',
@@ -46,6 +47,26 @@ const UNCAT_ONLY = [
 
 /** 有会话但一条都没选中（S16 P2 未选中）。 */
 const NO_ACTIVE = NORMAL.map((row) => ({ ...row, active: false }));
+
+/**
+ * P6 的剪断清单（S35）：一行 agent 在用（openedBy=agent 且 open），一行烧录中
+ * （serial + flashing）。两枚徽标与 warning 条都需要这两种行。
+ */
+const CUT_LIST = NORMAL.map((row) => {
+  if (row.id === 's1') return { ...row, openedBy: 'agent', agent: 'Orca 机器人' };
+  if (row.id === 's2') return { ...row, flashing: true };
+  return row;
+});
+
+/** S35 的三处列表来源都换成 CUT_LIST（树/会话页/P6 的 refresh 各读一处）。 */
+const cutScript = () => baseScript({
+  'sessions.list': () => ok({ sessions: CUT_LIST, projectKey: 'dsh-io-workbench' }),
+  'serialLog/session/list': () => ok({ sessions: CUT_LIST, projectKey: 'dsh-io-workbench' }),
+  'host.status': () => ok({ host: { state: 'running', pid: 4242 }, sessions: CUT_LIST }),
+});
+
+/** S23 的烧录中投影：Host 的 serial 会话状态就是 flashing（`serial-session.js`）。 */
+const FLASHING = NORMAL.map((row) => (row.id === 's1' ? { ...row, state: 'flashing' } : row));
 
 /** 端口目录（`ports.list`）：设备区与 P3 的端口下拉都读它。 */
 const PORTS = [
@@ -233,7 +254,12 @@ export const SCENARIOS = [
   },
   {
     id: 'S03', page: 'P0', state: '空', viewport: '1440x900', needs: 'scripted',
-    sessions: [], script: baseScript({ 'sessions.list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }) }),
+    // K5：三个列表来源一起置空；只改 sessions.list 会留下 P2 的活动 pane。
+    sessions: [], script: baseScript({
+      'sessions.list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+      'serialLog/session/list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+      'host.status': () => ok({ host: { state: 'running', pid: 4242 }, sessions: [] }),
+    }),
     steps: [],
     expect: ['主按钮只有一处（P1 空态卡）', '内容区只有图标 + 副文', '顶栏 [+] 可用'],
   },
@@ -269,7 +295,11 @@ export const SCENARIOS = [
   },
   {
     id: 'S09', page: 'P1', state: '空', viewport: '1440x900', needs: 'scripted',
-    sessions: [], script: baseScript({ 'sessions.list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }) }),
+    sessions: [], script: baseScript({
+      'sessions.list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+      'serialLog/session/list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+      'host.status': () => ok({ host: { state: 'running', pid: 4242 }, sessions: [] }),
+    }),
     steps: [],
     expect: ['`+` 图标 16px', '标题 14/500', '副文 12', '主按钮 30px 高'],
   },
@@ -314,7 +344,12 @@ export const SCENARIOS = [
   },
   {
     id: 'S16', page: 'P2', state: '未选中', viewport: '1440x900', needs: 'scripted',
-    sessions: NO_ACTIVE, script: baseScript({ 'sessions.list': () => ok({ sessions: NO_ACTIVE, projectKey: 'dsh-io-workbench' }) }),
+    // K5：树里有一排会话但都不 active；P2 的会话模型必须是空的（否则第一条会被自动选中）。
+    sessions: NO_ACTIVE, script: baseScript({
+      'sessions.list': () => ok({ sessions: NO_ACTIVE, projectKey: 'dsh-io-workbench' }),
+      'serialLog/session/list': () => ok({ sessions: [], projectKey: 'dsh-io-workbench' }),
+      'host.status': () => ok({ host: { state: 'running', pid: 4242 }, sessions: NO_ACTIVE }),
+    }),
     steps: [],
     expect: ['图标 44px 居中', '标题 14/500', '副文 12', '无按钮', '与 S03 内容区一致'],
   },
@@ -336,7 +371,8 @@ export const SCENARIOS = [
     expect: ['14 区块齐', '日志行高 27', '来源色 AI 紫、人工 琥珀'],
   },
   {
-    id: 'S19', page: 'P2', state: 'SSH（未挂载）', viewport: '1440x900', needs: 'scripted',
+    // N1：文件名不再写「未挂载」——xterm 已在壳里渲染，SSH 就是 SSH。
+    id: 'S19', page: 'P2', state: 'SSH', viewport: '1440x900', needs: 'scripted',
     // P2 的内容区按主机投影的 active 会话落 pane：让 s3 一开始就是 active。
     sessions: NORMAL.map((row) => ({ ...row, active: row.id === 's3' })),
     script: baseScript({
@@ -376,19 +412,75 @@ export const SCENARIOS = [
   },
   {
     id: 'S22', page: 'P2', state: '只读（关闭中）', viewport: '1440x900', needs: 'scripted',
-    sessions: NORMAL, script: baseScript({ 'sessions.close': () => DELAY(30_000, ok({})) }),
-    steps: [click('[data-sh-tree-close="s1"]'), until('[data-sh-close-pill="s1"]')],
+    // 模型自己的关闭出口（标签页 ×）→ `#freezeForClose`（disconnecting），P2 因此进入只读；
+    // 树行 × 只动树的乐观面，不会让 pane 变只读（U36 K4）。
+    sessions: NORMAL,
+    // 真 Host 在关闭在飞时把会话投影成公共态 `closing`（`serial-service.js`）；这里照抄，
+    // 否则 2s 一次的 session/list 轮询会用旧 `open` 把 disconnecting 冲掉（K4 实测踩到）。
+    script: (() => {
+      let closing = false;
+      const rows = () => NORMAL.map((row) => (row.id === 's1' && closing ? { ...row, state: 'closing' } : row));
+      return baseScript({
+        'serialLog/session/close': () => { closing = true; return DELAY(30_000, ok({})); },
+        'sessions.list': () => ok({ sessions: rows(), projectKey: 'dsh-io-workbench' }),
+        'serialLog/session/list': () => ok({ sessions: rows(), projectKey: 'dsh-io-workbench' }),
+        'host.status': () => ok({ host: { state: 'running', pid: 4242 }, sessions: rows() }),
+      });
+    })(),
+    steps: [
+      click('[data-dsl-action="close-tab"][data-dsl-session-id="s1"]'),
+      until('[data-dsl-stream-frozen="s1"]', 20_000),
+      wait(600),
+      evaluate(`(() => {
+        const send = document.querySelector('[data-dsl-pane="s1"] [data-dsl-action="send"]');
+        const input = document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input');
+        const rows = [...document.querySelectorAll('[data-dsl-pane-actions="s1"] button')];
+        return {
+          sendDisabled: send === null ? null : send.disabled,
+          placeholder: input === null ? null : input.placeholder,
+          actionButtons: rows.length,
+          actionDisabled: rows.filter((node) => node.disabled === true).length,
+          panes: document.querySelectorAll('[data-dsl-pane="s1"]').length,
+          inputs: [...document.querySelectorAll('.dsl-tc-input')].map((node) => ({ disabled: node.disabled, placeholder: node.placeholder })),
+          sends: [...document.querySelectorAll('[data-dsl-action="send"]')].map((node) => ({ disabled: node.disabled, bg: getComputedStyle(node).backgroundColor, color: getComputedStyle(node).color })),
+          inputRect: input === null ? null : JSON.stringify(input.getBoundingClientRect()),
+        };
+      })()`),
+    ],
     expect: ['动作行全按钮 disabled', '发送栏禁用且 placeholder 说明原因'],
+    measure: ['[data-dsl-stream-frozen]', '.dsl-term-composer'],
   },
   {
     id: 'S23', page: 'P2', state: '烧录中', viewport: '1440x900', needs: 'scripted',
-    sessions: NORMAL, script: baseScript(),
+    sessions: FLASHING, script: baseScript({
+      // 与真 Host 一致：烧录中的 serial 会话在 session/list 里就是 flashing（否则 2s 轮询
+      // 会用旧 open 把烧录态冲掉）。
+      'sessions.list': () => ok({ sessions: FLASHING, projectKey: 'dsh-io-workbench' }),
+      'serialLog/session/list': () => ok({ sessions: FLASHING, projectKey: 'dsh-io-workbench' }),
+      'host.status': () => ok({ host: { state: 'running', pid: 4242 }, sessions: FLASHING }),
+    }),
     streams: (id) => (id === 's1' ? [
       streamSnapshot(NORMAL[0], LOG_LINES),
       { type: 'state', state: 'flashing', message: '烧录中：串口暂停' },
     ] : []),
-    steps: [wait(600)],
+    steps: [wait(600), evaluate(`(() => {
+      const banner = document.querySelector('[data-dsl-presence="flashing"]');
+      const send = document.querySelector('[data-dsl-pane="s1"] [data-dsl-action="send"]');
+      const input = document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input');
+      return {
+        flashingBanner: banner !== null,
+        bannerText: banner === null ? null : banner.textContent,
+        flashRows: document.querySelectorAll('[data-dsl-source="flash"]').length,
+        sendDisabled: send === null ? null : send.disabled,
+        placeholder: input === null ? null : input.placeholder,
+        bannerRect: banner === null ? null : JSON.stringify(banner.getBoundingClientRect()),
+        bannerDisplay: banner === null ? null : getComputedStyle(banner).display,
+        sendBg: send === null ? null : getComputedStyle(send).backgroundColor,
+      };
+    })()`), wait(400)],
     expect: ['顶部黄条', '`flash` 来源行标记', '串口暂停期间发送栏禁用'],
+    expect: ['顶部黄条', '`flash` 来源行标记', '串口暂停期间发送栏禁用'],
+    measure: ['[data-dsl-presence="flashing"]', '.dsl-term-composer'],
   },
   {
     id: 'S24', page: 'P2', state: '设备离线', viewport: '1440x900', needs: 'scripted',
@@ -405,7 +497,7 @@ export const SCENARIOS = [
     sessions: NORMAL, script: baseScript(),
     steps: [click('[data-sh-tree-action="new-session"]'), until('[data-sh-new-sheet]')],
     expect: ['分支行 sticky', '两张选择卡等宽等高', '表单 label 左对齐列宽一致'],
-    measure: ['.sh-dialog'],
+    measure: ['.sh-new-overlay', '.sh-dialog'],
   },
   {
     id: 'S26', page: 'P3', state: 'SSH 表单', viewport: '1440x900', needs: 'scripted',
@@ -413,6 +505,7 @@ export const SCENARIOS = [
     steps: [click('[data-sh-tree-action="new-session"]'), until('[data-sh-new-sheet]'),
       click('[data-sh-new-type="ssh"]'), until('[data-sh-new-field="host"]')],
     expect: ['字段顺序：档案→主机→端口→用户→认证→身份文件/密码→名称', '长文案不错位'],
+    measure: ['.sh-new-overlay', '.sh-dialog'],
   },
   {
     id: 'S27', page: 'P3', state: '校验失败', viewport: '1440x900', needs: 'scripted',
@@ -421,6 +514,7 @@ export const SCENARIOS = [
       click('[data-sh-new-type="serial"]'), until('[data-sh-new-field="path"]'),
       click('[data-sh-new-action="create"]'), until('[data-sh-new-field-error]')],
     expect: ['错误文案贴字段下方 4px', '字段边框 danger', '[创建] 仍可点'],
+    measure: ['.sh-new-overlay', '.sh-dialog'],
   },
   {
     id: 'S28', page: 'P3', state: '提交中', viewport: '1440x900', needs: 'scripted',
@@ -430,6 +524,7 @@ export const SCENARIOS = [
       { kind: 'change', selector: '[data-sh-new-select="path"]', value: 'COM4' },
       click('[data-sh-new-action="create"]'), until('[data-sh-new-action="create"][disabled]')],
     expect: ['按钮「正在打开…」宽度不跳', '全字段禁用'],
+    measure: ['.sh-new-overlay', '.sh-dialog'],
   },
   {
     id: 'S29', page: 'P3', state: '提交失败', viewport: '1440x900', needs: 'scripted',
@@ -441,12 +536,14 @@ export const SCENARIOS = [
       { kind: 'change', selector: '[data-sh-new-select="path"]', value: 'COM4' },
       click('[data-sh-new-action="create"]'), until('[data-sh-new-error]')],
     expect: ['错误条在表单上方、弹层不关', '原因码等宽、单行省略并可复制'],
+    measure: ['.sh-new-overlay', '.sh-dialog'],
   },
   {
     id: 'S30', page: 'P3', state: '无端口', viewport: '1024x640', needs: 'scripted',
     sessions: NORMAL, script: baseScript({ 'ports.list': () => ok({ ports: [] }) }),
     steps: [click('[data-sh-tree-action="new-session"]'), until('[data-sh-new-sheet]')],
     expect: ['提示与 ⟳ 同行', '弹层不超 72vh'],
+    measure: ['.sh-new-overlay', '.sh-dialog'],
   },
   {
     id: 'S31', page: 'P4', state: '编辑中', viewport: '1440x900', needs: 'scripted',
@@ -485,18 +582,35 @@ export const SCENARIOS = [
     sessions: NORMAL, script: baseScript(),
     steps: [click('#sh-power'), until('[data-sh-quit-sheet="confirm"]')],
     expect: ['清单分组（项目／agent）+ 每行徽标', '[退出主机] danger，[取消] secondary'],
-    measure: ['.sh-dialog'],
+    measure: ['.sh-dialog', '[data-sh-quit-row]'],
   },
   {
     id: 'S35', page: 'P6', state: 'agent 在用 + 烧录中', viewport: '1440x900', needs: 'scripted',
-    sessions: NORMAL, script: baseScript(),
+    sessions: CUT_LIST, script: cutScript(),
     steps: [click('#sh-power'), until('[data-sh-quit-sheet="confirm"]')],
     expect: ['warning 条在标题下、清单上', '「Agent 在用」「烧录中」两徽标不同色'],
+    measure: ['.sh-dialog', '[data-sh-quit-agent]', '[data-sh-quit-flash]'],
   },
   {
     id: 'S36', page: 'P6', state: '退出中', viewport: '1440x900', needs: 'scripted',
-    sessions: NORMAL, script: baseScript({ 'host.shutdown': () => DELAY(30_000, ok({ total: 3 })) }),
-    steps: [click('#sh-power'), until('[data-sh-quit-sheet="confirm"]'), click('[data-sh-quit-action="quit"]'), until('[data-sh-quit-sheet="stopping"]')],
+    sessions: NORMAL, script: baseScript({ 'host.shutdown': () => DELAY(30_000, ok({ total: NORMAL.length })) }),
+    // 进度 total 是 5 条会话：把树的分支都展开，画面里数得出来的是同一批 5 行。
+    seeds: [['io-workbench.shell.session-tree.expanded', {
+      'p:dsh-io-workbench': { expanded: true },
+      'p:m2m-web-agent': { expanded: true },
+      'a:dsh-io-workbench/Claude Code': { expanded: true },
+      'a:dsh-io-workbench/Orca 机器人': { expanded: true },
+      'a:m2m-web-agent/Codex': { expanded: true },
+    }]],
+    steps: [click('#sh-power'), until('[data-sh-quit-sheet="confirm"]'), click('[data-sh-quit-action="quit"]'), until('[data-sh-quit-sheet="stopping"]'),
+      evaluate(`(() => {
+        const progress = document.querySelector('[data-sh-quit-action="quit"]');
+        return {
+          progressText: progress === null ? null : progress.textContent,
+          cutRows: document.querySelectorAll('[data-sh-quit-row]').length,
+          treeSessions: document.querySelectorAll('[data-sh-tree-row^="s:"]').length,
+        };
+      })()`)],
     expect: ['按钮进度文案含 done/total', '遮罩不可点视觉'],
   },
   {
@@ -511,7 +625,7 @@ export const SCENARIOS = [
     steps: [click('[data-sh-tree-menu="p:uncategorized"]'), until('[data-sh-uncat-menu]'),
       click('[data-sh-uncat-menu-item="prune"]'), until('[data-sh-uncat-body="ready"]')],
     expect: ['统计句含会话数与大小', '[清空] danger', '正文写清「不关闭会话」'],
-    measure: ['[data-sh-uncat-prune]'],
+    measure: ['[data-sh-uncat-prune-overlay]', '[data-sh-uncat-prune]'],
   },
   {
     id: 'S39a', page: 'P7', state: '空', viewport: '1440x900', needs: 'scripted',
@@ -519,6 +633,7 @@ export const SCENARIOS = [
     steps: [click('[data-sh-tree-menu="p:uncategorized"]'), until('[data-sh-uncat-menu]'),
       click('[data-sh-uncat-menu-item="prune"]'), until('[data-sh-uncat-prune="empty"]')],
     expect: ['空态 [清空] 禁用'],
+    measure: ['[data-sh-uncat-prune-overlay]', '[data-sh-uncat-prune]'],
   },
   {
     id: 'S39b', page: 'P7', state: '失败', viewport: '1440x900', needs: 'scripted',
@@ -538,6 +653,7 @@ export const SCENARIOS = [
       click('[data-sh-uncat-menu-item="prune"]'), until('[data-sh-uncat-body="ready"]'),
       click('[data-sh-uncat-confirm]'), until('[data-sh-uncat-error="failed"]')],
     expect: ['失败态错误条含失败目录数'],
+    measure: ['[data-sh-uncat-prune-overlay]', '[data-sh-uncat-prune]', '[data-sh-uncat-error]'],
   },
   {
     id: 'S40', page: 'P8', state: '归档（未分类键）', viewport: '1440x900', needs: 'scripted',

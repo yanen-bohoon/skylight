@@ -1067,6 +1067,9 @@ export function renderNewSessionSheet(snapshot, context = {}) {
   return h('div', {
     className: 'sh-sheet-overlay sh-new-overlay',
     'data-sh-new-sheet': 'true',
+    // U36 K7：C15 弹层外壳——fixed 遮罩 + 480px 卡片、距顶 12vh（§4.4）。这行原来漏了，
+    // 于是 P3 只是 workspace 里的一个页内块（首轮评审 K7）。
+    style: SHEET_STYLE.overlay,
     onKeyDown: (event) => {
       if (event?.key === 'Escape') actions.cancel();
     },

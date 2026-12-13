@@ -1,16 +1,12 @@
-# U36 返工第 1 轮截图核对记录 — S01–S48 + P12 双路径（真 Electron）
+# U36 返工第 2 轮截图核对记录 — S01–S48 + P12 双路径（真 Electron）
 
-> 单元：U36（返工第 1 轮，收口 B3/B7/B8/B9/B10/B11）
-> 分支：`u36`　基点：`d9c3e44`（首轮交付）＋ `git merge main`（`c9033ae` → 合并提交 `6e10d58`）
-> 产物：`deliverables/U-standalone-host-截图/`（**51 张 PNG，全部重拍于本轮源码**）＋ 本记录
-> 本轮提交：**`a9e160d`**（壳/客户端/驱动修复 + 51 张 PNG + 回归测试，70 files changed）；本记录与
-> commit 号的补记在紧随其后的 docs 提交里（`git log -1`）。合并 main 的提交是 `6e10d58`。
-> 收尾（同一轮，§10）：**S19 的 xterm 资产已落地**——壳从同源 `shell/vendor/xterm/` 加载，
-> `ssh/terminal-load-failed` 不再出现；对应提交见 §10 末（`git log -1`）。
-> 结论：**三条硬检查 ①②③ 全部通过**（§4，含真 Electron 计算值）；B3 / B7 / B8 / B10 / B11 修到目标态，
-> B9 的「树激活 → P2 切 pane → xterm 渲染」全部修到目标态（挂载测试 + S19 复拍为证），**没有遗留的
-> 不可达边界**（原 §5 的 xterm 一条已由同源资产关闭）。
-> 全量测试 0 失败（§7/§10），未删任何既有测试。
+> 单元：U36（返工第 2 轮：评审 K1–K7 收口）
+> 分支：`u36`　基点：`d9c3e44`（首轮交付）；合并 main：`6e10d58`；第 1 轮：`a9e160d` / `f8f11dc`
+> 产物：`deliverables/U-standalone-host-截图/`（**51 张 PNG**）＋ 本记录
+> 评审：`deliverables/U36-评审报告.md`（`fdc66fc`）——**K1–K7 全部按评审目标态收口**（§11）。
+> 结论：**三条硬检查 ①②③ 全部通过**（§4；② 有「可见性 + 计算值」双证据）；B3 的生产接缝
+> 已接上（生产 `preload.connect()` 形状）、§5 只剩 S46 空码与 S42 闸门两条诚实边界；
+> 全量测试 0 失败（§7），未删任何既有测试。
 
 ---
 
@@ -47,6 +43,20 @@
 - 每张图都是 `BrowserWindow.capturePage()` 的整窗内容，视口按 §10 卡到 1440×900 / 1920×1080 / 1024×640，
   并在 `MutationObserver` 静默 **1 秒**后落盘。
 
+**哪些图是「有意同屏」**（md5 相同是合理的，不是证据失效）：
+
+| 对 | 为什么同屏 |
+|---|---|
+| S04 / S36 | 同一退出瞬间：P0 只读画面与 P6 退出中弹层是同一个状态机的两层；S36 的弹层浮在只读 P0 上 |
+| S08 / S11 | 同一树态：S11 只是把「未分类」节点纳入 P1 正常态，树/内容区画法不变 |
+| S12 / S28 | 同一次提交后的瞬间：S12 是树行 opening、S28 是 P3 弹层提交中，两者都把同一乐观行置为「打开中」 |
+| S22 / S33 | P5 无弹层：关闭中同一帧里，P2 只读页与树行 pill 同时可见，两个页面本来就是同一画面 |
+| S18 / S48 | 跨页令牌一致性：S48 只换令牌抽样页，画面与 S18 的正常串口页同一份 DOM |
+
+**本轮重拍**（评审 K1–K7 影响到的行）：S03、S09、S16（K5 空/未选中）、S19（N1 改名）、
+S22（K4）、S23（K6）、S25–S30（K7）、S34–S37（K3）、S38/S39a/S39b（K2）、S45（K1 生产接缝）、
+S47a/S47b（N3 空内容区）；其余行不受本轮改动影响（改动只在 preload kernel/空态文案/弹层与发送栏）。
+
 ---
 
 ## 2. S01–S48 清单（51 张）
@@ -73,7 +83,7 @@
 | S16 | P2 | 未选中 | 1440×900 | `S16-P2-未选中-1440x900.png` |
 | S17 | P2 | 加载（打开中） | 1440×900 | `S17-P2-加载(打开中)-1440x900.png` |
 | S18 | P2 | 正常（串口） | 1440×900 | `S18-P2-正常(串口)-1440x900.png` |
-| S19 | P2 | SSH（xterm 渲染 + 守卫条） | 1440×900 | `S19-P2-SSH(未挂载)-1440x900.png` |
+| S19 | P2 | SSH（xterm 渲染 + 守卫条） | 1440×900 | `S19-P2-SSH-1440x900.png` |
 | S20 | P2 | 断流三提示 | 1440×900 | `S20-P2-断流三提示-1440x900.png` |
 | S21 | P2 | 错误 | 1440×900 | `S21-P2-错误-1440x900.png` |
 | S22 | P2 | 只读（关闭中） | 1440×900 | `S22-P2-只读(关闭中)-1440x900.png` |
@@ -115,12 +125,12 @@
 - S41：历史面板的「未分类」分组里真的有 `人工临时 / COM5`（B10 修好）；过滤条「仅显示未分类」+ [显示全部] 同屏。
 - S42：从「查看器没打开」变成 **P10 查看器打开**：行号区间、来源过滤（RX）、「过滤只作用于已加载的 5 行」常驻提示、
   长行 nowrap 省略号（DOM 里仍是全文，可复制）。
-- S45：P12 卡的 `code · message` 位有值：`host/start-failed · boot: cannot bind COM3（端口被别的程序占用）`。
-- S47a / S47b：设备区真的挂在侧栏下层（高 180px）：空态一行 / 占用行 [连接] 显示「已连接」且禁用。
-- 其余 46 张：因 `.dsl-panel` 容器层调整、设备区新增、每张图清空 localStorage 而**全部重拍**，未挪用旧图。
-- 同轮收尾（§10）：整套 51 张又跑了一遍（51/51 通过，验证新 CSP 不影响任何页面），**只替换 S19**
-  ——其余 50 张的可见状态与本轮改动前一致（改动只在 CSP 头、资产基址与驱动缓存清理，都不可见），
-  不拿运行时间戳噪声去污染二进制 diff。
+- S45：P12 卡的 `code · message` 位有值：`host/start-failed · boot: cannot bind COM3（端口被别的程序占用）`；
+  本轮这张图走的是**生产 preload kernel**（§11.1），不再是驱动自造的接缝。
+- S47a / S47b：设备区真的挂在侧栏下层（高 180px）；空内容区按 S03 改成「图标 + 选择一个会话 + 副文」，
+  **无按钮**（N3）。
+- 本轮重拍集与「有意同屏」清单见 §1；未列出的行沿用上一版（本轮改动只在生产 preload kernel、
+  空态文案、弹层挂载与只读发送栏，均不影响它们），没有把旧图当新证据。
 
 ---
 
@@ -163,23 +173,30 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 把 `.5px` 对齐到设备像素的**used value**；作者值与样式表里都是 `.5px`（报告里同时记录了 `inlineBorder`）。
 `.5px` 外框的判定以声明值为准，所有弹层都是 `--sh-hairline` 系。
 
+**可见性是另一条证据，P7 以前不成立**（评审 K2）：S38/S39a/S39b 的 `measure` 现在给出
+`[data-sh-uncat-prune-overlay]` rect **1440×900 /（S39b 同）**、卡片中心偏移 **(0, 0)**、S39b 的
+`[data-sh-uncat-error="failed"]` 在视口内；截图里能同时看到统计句、`[清空]` 与 danger 错误条。
+P3 的 `sh-new-overlay` 同样测得 1440×900、卡片中心偏移 x=0、距顶 `12vh`（§11.7）。
+
 源码级：`shutdown.js` / `uncat-prune.js` / `rename.js` 的卡片圆角都取 `var(--sh-radius-5)`，无 `10px` / `8px`
-字面量（`test/u36-shell-fixes.test.mjs` 断言）。P4 无「整卡」——它是 C13 行内编辑器；其浮层（失败 toast）统一到 16。
+字面量（`test/u36-shell-fixes.test.mjs` 断言，K2 另断言 P7 的 fixed/dialog 层）。P4 无「整卡」——它是
+C13 行内编辑器；其浮层（失败 toast）统一到 16。
 
 ### ③ 任一 pending 行同时具备半透明 + pill + 操作禁用 —— **通过**
 
 - 源码：`close.js` pending 行 40% / opening 70%、`[data-sh-close-pill]`、「关闭中/打开中」pill、
   `[data-sh-tree-close]` 与 `⋯` 在 pending 期间 `disabled`；`rename.js` 的 pending 虚线底 + 行不可再编辑。
-- 截图证据：S12（打开中，黄点+pill+⋯禁用）、S13（关闭中，40%+灰点+pill+× 禁用）、S22（P2 只读，动作行全 disabled）、
+- 截图证据：S12（打开中，黄点+pill+⋯禁用）、S13（关闭中，40%+灰点+pill+× 禁用）、
   S32a（保存中，1px 虚线底）、S33（P5 关闭中，行灰仍在树内）。
+- **不再引用 S22**：S22 是 P2 只读（关闭中），不是树行 pending 三件套；K4 后它的证据是
+  「发送栏禁用 + 6/6 动作按钮 disabled + placeholder 说明原因」。
 - 每张图在 1 秒静默后落盘，pill 没有被回执提前清掉。
 
 ---
 
-## 5. 不可复现 / 降级清单（**已清空；只剩 3 条口径注记**）
+## 5. 不可复现 / 降级清单（**只剩 2 条诚实边界**）
 
-原「S19 的 xterm 画面」一行已删除：同源资产落地后 S19 在真 Electron 里渲染出 xterm 与守卫条
-（证据与实测见 §10）。当前没有任何「目标态不可达」的行。
+当前没有任何「目标态不可达」的行。S19 的 xterm 与 P3 的页内块都已在第 2 轮关闭（§10/§11）。
 
 注记（不是缺陷，写清口径）：
 
@@ -187,9 +204,10 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 2. **S42 只有「过滤只作用于已加载的 N 行」这一道提示可见**：另一道是行数/字节驻留闸门（`coverageLimited`），
    只有真的撞到 40000 行 / 16 MiB 才出现；本轮用 5 行页面拍目标态，两道闸门的文案与阈值由
    `test/log-viewer-ui.test.mjs` 分别逼出来（不靠截图）。
-3. **P3 的弹层是「页内块」而不是遮罩层**（S25–S30 可见）：`renderNewSessionSheet` 的 overlay 没带
-   `position: fixed` 样式（首轮就这样），卡片落在 workspace 顶部、没有遮罩。它不在本轮缺陷清单
-   （B3/B7/B8/B9/B10/B11）里，也不影响 ②（圆角/外框已实测）；如实记录，留给下一轮判定是否升为缺陷。
+
+N4（两条待 owner 判定的集成口径，**不阻塞**）：P9/P10 的弹层遮罩只盖内容区、壳侧栏仍可点（S42 中
+`x=60` 不随弹层变暗）；S04 要求的「顶栏进度文案」在 `shellQuitSeparate=true` 时没有顶栏落点。
+两条都是「沿用页面 + 新壳分区」的归属问题，先由 P6 按钮进度（S36 实测 `正在退出…（0/5）`）承担可见性。
 
 ---
 
@@ -199,7 +217,7 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 |---|---|---|---|
 | **B1** | 令牌桥自引用 → 真窗口里所有 `--sh-*` 全空 | 首轮已修；**本轮补静态回归** | `SHELL_TOKEN_CSS` 直接给值；`shell-tokens.test.mjs` 新增自引用断言 |
 | **B2** | 壳模式 rail 空列 → 会话页只占 302px | 首轮已修 | `dsl-workspace-solo`；S01/S06/S07 内容区满宽 |
-| **B3** | 启动失败不可达，P12 的 `code · message` 恒空 | **已修** | `shell/main.mjs` 失败时开窗并经 `io-workbench:host-failed` 发送 `{code,message}`（`did-finish-load` 后）；`shell/preload.mjs` + 驱动页都带「最后一条补发」；`shutdown.js` 新增 `startFailed()`（标题「主机启动失败」、不请求关窗）。S45 实测 `host/start-failed · boot: cannot bind COM3（端口被别的程序占用）`；单测覆盖主进程通道 / 模型层 / 真挂载三层 |
+| **B3** | 启动失败不可达，P12 的 `code · message` 恒空 | **已修（生产接缝已接）** | 生产 kernel 抽到 `shell/preload-kernel.mjs`，`connect()` 返回的对象**直接带** `onHostFailed`（委托同一份「最后一帧补发」）；`shell/preload.mjs` 与驱动 preload 都只是 `createPreloadKernel(ipcRenderer)` 的暴露者。`shell/main.mjs` 失败时开窗并经 `io-workbench:host-failed` 发送 `{code,message}`（`did-finish-load` 后）。S45 走生产 kernel 复拍：`host/start-failed · boot: cannot bind COM3（端口被别的程序占用）`。回归：`test/preload-seam.test.mjs` 直接用生产工厂断言 `connect().onHostFailed` 与最后一帧补发；`u36-shell-fixes` 的挂载层也已改成用生产 kernel |
 | **B4** | `setTimeout` detached 调用 → P3/P4 的 RPC 发不出 | 首轮已修；**本轮补回归** | `scheduleOf` / `renameScheduleOf` 闭包；`u36-shell-fixes.test.mjs` 用「非全局 `this` 即抛」的全局定时器夹具实测 15s / 3s 都挂得上 |
 | **B5** | 壳总装同样 detached → 重连停在第一跳 | 首轮已修；**本轮补回归** | `shell-wiring.js` 闭包；同一夹具实测断线排上 1s 退避 |
 | **B6** | `onFrame` 取错层 → `host.state=error` 进不了 P12 | 首轮已修 | 先认 `type` 再退回 `raw.data`；S46 崩后 P12 可见 |
@@ -217,9 +235,9 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 
 `npm test`（`node --test --test-isolation=none "test/*.test.mjs"`），**无沙箱的宿主会话**：
 
-- **tests 1457 / pass 1452 / fail 0 / skipped 5 / cancelled 0**，`exit=0`，耗时约 188s。
-- 基线（合并 main 后、本轮改动前）：**1440 / 1435 / 0 / 5**。本轮新增 **17 条**测试（§9 的 12 条 +
-  §10 的 5 条 xterm 资产），无删除、无跳过、无放宽既有断言。
+- **tests 1467 / pass 1462 / fail 0 / skipped 5 / cancelled 0**，`exit=0`，耗时约 188s。
+- 基线（合并 main 后、两轮改动前）：**1440 / 1435 / 0 / 5**。两轮新增 **27 条**测试（§9 的 12 条 +
+  §10 的 5 条 xterm 资产 + §11 的 10 条 K1–K7），无删除、无跳过、无放宽既有断言。
 - 5 条 skipped 与首轮同源（POSIX 文件模式 / 平台条件），不是本轮改动。
 - 说明：这套用例里的 `lock:` 组需要真命名管道与真子进程，在**工作区沙箱**里会 `spawn EPERM`；上表数字来自
   无沙箱会话（与 CI 口径一致）。
@@ -315,7 +333,119 @@ S46 的 `code · message` 位**仍为空**：崩溃是连接先断、主机从�
 
 壳基址解析到 `shell/vendor/xterm/*`（绝对 URL）/ 插件仍是 `/serialLog/vendor/*`、四个 vendored 文件存在
 且与安装包逐字节一致并真能 `import()` 出 `Terminal/FitAddon/SearchAddon`、CSP 只放宽同源样式（脚本仍
-`'self'`、连接仍 `'none'`、无远程源）、三处接缝同基址。全量数字见 §7。
+`'self'`、连接仍 `'none'`、无远程源）、基址只住在生产 kernel（preload/驱动 preload 复用工厂）。全量数字见 §7。
 
 > 收尾提交：**`f8f11dc`**（资产 + 基址接缝 + CSP + 测试 + S19 复拍 + 本记录，21 files changed）；
 > 本记录的补记在紧随其后的 docs 提交里（`git log -1`）。
+
+---
+
+## 11. 评审第 2 轮：K1–K7 收口（逐条证据）
+
+评审报告：`deliverables/U36-评审报告.md`（`fdc66fc`，🔴 7 阻塞）。本轮按条修，全部有复拍或测试证据。
+本轮提交：**`<HASH-2>`**（记录补记在紧随其后的 docs 提交，`git log -1`）。
+
+### 11.1 K1：B3 的生产接缝（真壳可达）
+
+- **洞**：`onHostFailed` 只挂在 `window.ioWorkbench` 顶层，`connect()` 返回的接缝对象里没有；而
+  `build-client` 用 `connect()` 当 `windowBridge`，`shutdown.js` 只认 `windowBridge.onHostFailed`。
+- **修**：把生产 kernel 抽成 `shell/preload-kernel.mjs` 的 `createPreloadKernel(ipcRenderer)`：
+  `connect()` 返回的对象**直接带** `onHostFailed`（委托同一份「最后一帧补发」，不复制逻辑）；
+  `shell/preload.mjs` 与 `scripts/u36/capture/preload-u36.mjs` 都只做
+  `contextBridge.exposeInMainWorld('ioWorkbench', createPreloadKernel(ipcRenderer))`；
+  `drive-boot.js` **不再构造 `window.ioWorkbench`/`onHostFailed`**。截图驱动的 `main.mjs` 实现同一组
+  `io-workbench:rpc` / `io-workbench:subscribe` IPC（内部映射到剧本主机的 `u36:*` 记账通道）。
+- **测试**：`test/preload-seam.test.mjs` 直接用生产工厂断言 `connect().onHostFailed` 是函数、最后一帧
+  补发/退订、rpc/events/stream 的 IPC 形状；`test/u36-shell-fixes.test.mjs` 的挂载层改成用
+  `createPreloadKernel(fakeIpc)` 当 `window.ioWorkbench`（B3 挂载用例走生产 kernel）。
+- **复拍**：S45 用生产 kernel 路径重拍，`code · message` = `host/start-failed · boot: cannot bind COM3（端口被别的程序占用）`。
+
+### 11.2 K2：P7 弹层在视口里
+
+- **根因**（评审的「fixed 包含块」现象）：P7 从树槽（侧栏 React 根）里画，overlay 是 `position:fixed`
+  但**没有 z-index**，于是在侧栏的绘制顺序里被后面的 `.sh-content`（`position:relative`）盖住：
+  遮罩只出现在 264px 侧栏、卡片中心落在内容区下面（S38/S39a 甚至字节相同）。
+- **修**：`UNCAT_PRUNE_STYLE.overlay` 加 `zIndex: 'var(--sh-z-dialog, 30)'`（§7.4 的 dialog 层）。
+- **证据**：`measure` 实测 `[data-sh-uncat-prune-overlay]` = **1440×900**、卡片中心偏移 **(0, 0)**
+  （S38 400×151、S39a 400×133、S39b 400×195）；S39b 的 danger 错误条 `[data-sh-uncat-error="failed"]`
+  rect 366×36 在视口内，截图里同时有统计句/`[清空]`/错误条。测试 `K2` 断言 fixed + dialog 层 + 错误条在弹层内。
+
+### 11.3 K3：P6 剪断清单不再是空的
+
+- **根因**：场景夹具用了内部态 `state:'connected'`，而 `CUT_STATES` 只认公共态 `opening/open/closing`。
+- **修**：`NORMAL` 投影改用公共态 **`open`**；`dotClassForState` 把 `open` 归绿、`closing/closed` 归灰
+  （否则公共态在树/标签上会落成琥珀）。S35 另置 `CUT_LIST`（s1 `openedBy=agent`、s2 `flashing:true`），
+  三处列表来源（sessions.list / serialLog/session.list / host.status）一起换；S36 的 `host.shutdown`
+  total = 会话数并在树上展开所有分支。
+- **证据**：S34 有 5 行剪断清单（`[data-sh-quit-row]` rect 406×24）；S35 warning 条 +
+  `[data-sh-quit-agent]` 69×16 与 `[data-sh-quit-flash]` 45×16 两枚徽标；S36 进度 **`正在退出…（0/5）`**，
+  `cutRows=5`、`treeSessions=5`（eval 实测）。测试 `K3` 断言 `cutListOf` 只收公共态、P6 渲染出两枚徽标。
+
+### 11.4 K4：S22 只读发送栏
+
+- **根因**：pane 的只读只认全局 `readOnly`（崩溃/停止）；关闭中的 `disconnecting`（模型
+  `#freezeForClose`）没有接到动作行/发送栏；另外 2s 一次的 session/list 轮询会用旧 `open` 把
+  `disconnecting` 冲掉（真 Host 在关闭在飞时报公共态 `closing`，夹具没照抄）。
+- **修**：`paneReadOnly = readOnly || state === 'disconnecting'`，动作行全部按钮（copy/pause/clear/
+  filter/autoscroll/hex + search）统一 disabled；`sendBlocked` 含只读；placeholder 改成
+  `sendPlaceholderClosing`（「会话关闭中，不能再发送」）等**原因文案**；`[发送]` 的 disabled 样式从
+  「55% 不透明的一片蓝」改成 muted 底/字（评审按像素判过）。夹具：S22 改点**标签页 ×**（模型自己的
+  关闭出口），并让关闭后的 session/list 返回 `closing`。
+- **证据**：S22 eval = `{sendDisabled:true, placeholder:'Session is closing; sending is disabled',
+  actionButtons:6, actionDisabled:6}`；截图上 [发送] 变暗、placeholder 说明原因、冻结横幅在。测试 `K4`
+  在真挂载里点标签 × 后断言同样三件套。
+
+### 11.5 K5：S03/S09/S16 不再残留 pane（含 N3）
+
+- **根因**：三个列表来源没同步置空，树空了但会话模型还收养着 NORMAL。
+- **修**：S03/S09 的 `sessions.list` / `serialLog/session/list` / `host.status` 全置空；S16 的树列表用
+  `NO_ACTIVE`、会话模型列表置空（否则模型会自动选中第一条）。N3：壳里 P2 空内容区改成
+  「图标 44px + 「选择一个会话」+ 副文」，**无按钮**（唯一主按钮在 P1 空态卡）；插件模式保留原按钮
+  （既有 `port-list` 用例仍按它开新建卡片）。
+- **证据**：S03/S09/S16 截图上没有标签页/日志墙残留，S03 内容区只有图标+标题+副文；S47a/S47b 的空内容区
+  同口径、也没有按钮。测试 `K5/N3` 在真挂载里断言 title/hint 存在、空内容区 button 数 = 0。
+
+### 11.6 K6：S23 烧录态
+
+- **根因**：`state:'flashing'` 帧其实被消费了（标签点变蓝），但 ① UI 没有烧录中的顶部黄条、发送栏也不
+  禁用；② 2s 的 session/list 轮询用旧 `open` 把 flashing 冲掉（真 Host 的 serial 会话在烧录时就是
+  `flashing`，夹具没照抄）。
+- **修**：`isWriteBlockedState` 认 `flashing`（发送/再烧录都禁用）；P2 增加
+  `.dsl-presence-flashing` 顶部黄条（`stateFlashing` + `flashHint`）；placeholder 用
+  `sendPlaceholderFlashing`；S23 的列表来源返回 `FLASHING`。
+- **证据**：S23 eval = `{flashingBanner:true, bannerRect:1144×49, flashRows:1, sendDisabled:true,
+  placeholder:'Flashing; the serial port is paused'}`；截图上黄条 + `flash` 来源行 + 变暗的 [发送]。测试 `K6`。
+
+### 11.7 K7：P3 是 C15 弹层
+
+- **根因**：`SHEET_STYLE.overlay`（fixed/inset/12vh/居中）定义了却从未应用到包裹层；且弹层原本挂在
+  `.dsl-panel-inner`（`container-type` 的包含块）里，只是一个页内块。
+- **修**：P3 包裹层加 `style: SHEET_STYLE.overlay`，并把 `renderNewSessionSheet` 移到
+  `.dsl-panel-inner` **之外**（与 P6/P12 同一处）；遮罩覆盖整窗。
+- **证据**：`measure` 实测 `.sh-new-overlay` = **1440×900**（S30 为 1024×640），`.sh-dialog` 宽 **480**、
+  中心 x 偏移 **0**、y=108（=12vh×900；S30 为 77 ≈ 12vh×640）；S25–S30 全部重拍。测试 `K7` 断言
+  overlay 是 fixed/inset0/12vh/flex-start + 卡片 480。记录 §5 的 P3 注记已删除。
+
+### 11.8 N1 / N4
+
+- **N1**：`S19-P2-SSH(未挂载)-1440x900.png` 改名为 **`S19-P2-SSH-1440x900.png`**（状态列同步「SSH」），
+  旧文件删除，不再与「xterm 已渲染」自相矛盾。
+- **N4**：两条 owner 判定项写进 §5（P9/P10 遮罩是否覆盖壳侧栏、S04 顶栏进度落点），不阻塞；
+  当前 S36 的按钮进度 `正在退出…（0/5）` 是可核对的进度证据。
+
+### 11.9 本轮新增回归测试（10 条）
+
+| 文件 | 用例 | 守的评审项 |
+|---|---|---|
+| `test/preload-seam.test.mjs` | 生产 `connect()` 带 `onHostFailed` | K1 |
+| 同上 | 启动失败最后一帧补发 / 退订即停 | K1 |
+| 同上 | `connect()` 的 rpc / events / stream IPC 形状 | K1 |
+| 同上 | preload 与驱动 preload 共用工厂、驱动页不自造接缝 | K1 |
+| `test/u36-shell-fixes.test.mjs` | P7 弹层 fixed + dialog 层 + 失败态错误条在弹层内 | K2 |
+| 同上 | 公共态 open 进剪断清单 / 标签点 open 绿、closing 灰 | K3 |
+| 同上 | 关闭中 pane：动作行全 disabled、发送栏禁用、placeholder 说明原因 | K4 |
+| 同上 | 壳里空内容区 = 图标+标题+副文、无按钮 | K5/N3 |
+| 同上 | flashing：顶部黄条、发送栏禁用、placeholder 说明烧录 | K6 |
+| 同上 | P3 overlay 是 fixed/12vh/480px 的 C15 弹层 | K7 |
+
+（`test/u36-shell-xterm.test.mjs` 的接缝用例同步改成「基址只住在生产 kernel」，仍是同一条断言口径。）

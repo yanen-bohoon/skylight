@@ -1,103 +1,19 @@
 /**
  * 驱动页的 boot 脚本（`<script src>`，**不是** module）：只在 U36 截图脚本里用。
  *
- * 它在 `shell/window.html` 的 React 之前同步执行，做两件事：
+ * 它在 `shell/window.html` 的 React 之前同步执行，负责驱动专属的东西：
  *
- *   1. 主机桥：`window.ioWorkbench`（渲染层唯一接缝）。`rpc` / `events` / `stream` 转发给
- *      Electron 主进程（`preload-u36.mjs`），主进程按剧本回答。这**取代**了 preload 的那
- *      一条通道，而不是在它旁边加第二条——页面里 `ioWorkbench` 只有一个。
- *   2. 探针：`window.__ioWorkbenchDrive` 让 `shell/host.mjs` 多挂一棵同组件、同 props 的树
+ *   1. 探针：`window.__ioWorkbenchDrive` 让 `shell/host.mjs` 多挂一棵同组件、同 props 的树
  *      （画成快照），驱动据此读出树模型；真槽里画的还是同一份组件。
+ *   2. 渲染层异常栈：步骤只看 DOM，`Illegal invocation` 这类只能从 error/unhandledrejection 拿。
+ *   3. 视口：把文档宽高卡到 §10 的尺寸。
  *
- * 为什么必须是同步脚本：它之后紧跟的 React / `host.mjs` / `client.js` 都是同步脚本，
- * `client.js` 在文档末尾立刻执行——接缝与探针必须在那一刻之前就位。
+ * `window.ioWorkbench` **不在这里造**：驱动窗口的 preload 用生产 kernel
+ * （`shell/preload-kernel.mjs`），唯一 IPC 另一端由 main.mjs 用剧本主机回答。评审 K1 的教训是
+ * 驱动自己补 `onHostFailed` 会让生产接缝断了也照样拍得出 S45。
  */
 (function bootDrive() {
   'use strict';
-
-  var bridge = window.__u36Drive;
-  if (bridge === null || typeof bridge !== 'object') return;
-
-  /** 与 `shell/preload.mjs` 的 kernel 同形：`connect({url, token}) → {rpc, events, stream}`。 */
-  function createChannel(channel) {
-    var listeners = new Map();
-    function emit(type, event) {
-      var list = listeners.get(type) || [];
-      list.slice().forEach(function call(listener) { listener(event); });
-    }
-    bridge.onChannel(channel, function onFrame(message) {
-      if (message !== null && typeof message === 'object' && message.close === true) {
-        emit('close', { code: message.code === undefined ? 1000 : message.code, reason: message.reason || '' });
-        return;
-      }
-      emit('message', { data: typeof message === 'string' ? message : JSON.stringify(message) });
-    });
-    var socket = {
-      readyState: 1,
-      addEventListener: function addEventListener(type, listener) {
-        var list = listeners.get(type) || [];
-        list.push(listener);
-        listeners.set(type, list);
-      },
-      removeEventListener: function removeEventListener(type, listener) {
-        var list = listeners.get(type) || [];
-        listeners.set(type, list.filter(function keep(item) { return item !== listener; }));
-      },
-      send: function send(data) {
-        bridge.send(channel + ':send', data);
-      },
-      close: function close() {
-        bridge.send(channel + ':close');
-        emit('close', { code: 1000, reason: '' });
-      },
-    };
-    return { socket: socket, close: function close() { socket.close(); } };
-  }
-
-  // U36 B3 的驱动页镜像：启动失败走与生产 preload 同一条 `io-workbench:host-failed`
-  // 通道；主进程（截图驱动）在页面加载完成后投递，这里补发给晚订阅的渲染层。
-  var lastHostFailure = null;
-  var hostFailureListeners = [];
-  bridge.onChannel('io-workbench:host-failed', function onHostFailure(message) {
-    lastHostFailure = message !== null && typeof message === 'object'
-      ? Object.freeze({ code: typeof message.code === 'string' ? message.code : '', message: typeof message.message === 'string' ? message.message : '' })
-      : Object.freeze({ code: '', message: '' });
-    hostFailureListeners.slice().forEach(function call(listener) { listener(lastHostFailure); });
-  });
-
-  window.ioWorkbench = Object.freeze({
-    // U36：与 `shell/preload.mjs` 同一条资产接缝——驱动页也在 shell/ 目录下，同源相对路径一致。
-    assets: Object.freeze({ vendorBase: './vendor/xterm' }),
-    connect: function connect() {
-      return Object.freeze({
-        /**
-         * 与 `shell/preload.mjs` 的 `onHostFailed` 同一形状：已有那一条先补发一次。
-         */
-        onHostFailed: function onHostFailed(listener) {
-          if (typeof listener !== 'function') return function off() {};
-          if (lastHostFailure !== null) listener(lastHostFailure);
-          hostFailureListeners.push(listener);
-          return function off() {
-            hostFailureListeners = hostFailureListeners.filter(function keep(item) { return item !== listener; });
-          };
-        },
-        rpc: function rpc(action, params, options) {
-          return bridge.rpc(action, params, { signal: options === undefined || options.signal === undefined ? null : true });
-        },
-        events: function events(options) {
-          bridge.send('u36:subscribe', { kind: 'events', since: options && options.since, query: options && options.query });
-          return createChannel('u36:events');
-        },
-        stream: function stream(options) {
-          var channel = 'u36:stream:' + ((options && options.sessionId) || '');
-          bridge.send('u36:subscribe', Object.assign({ kind: 'stream' }, options));
-          return createChannel(channel);
-        },
-        onWindowEvent: function onWindowEvent() { return function off() {}; },
-        windowCommand: function windowCommand() {},
-      });
-    },
-  });
 
   // 渲染层的异常栈：步骤只看 DOM，"Illegal invocation" 这类只能从 error/unhandledrejection 拿栈。
   window.__driveErrors = [];

@@ -417,6 +417,10 @@ const UNCAT_PRUNE_STYLE = Object.freeze({
     alignItems: 'center',
     justifyContent: 'center',
     background: 'rgba(0,0,0,.48)',
+    // U36 K2：P7 从侧栏（树槽）里画出来。fixed 本身是视口定位，但它没有 z-index 时
+    // 只在侧栏的绘制顺序里——后面的 `.sh-content`（position:relative）会盖住整块遮罩，
+    // 卡片中央落在内容区下面。抬到 dialog 层（§7.4 z 阶梯）就覆盖整窗。
+    zIndex: 'var(--sh-z-dialog, 30)',
   },
   card: {
     width: '400px',

@@ -61,11 +61,8 @@ const say = (line) => {
 /** 驱动页文件名：每张图一份（同一份文档连续导航会撞上缓存/在飞的加载）。 */
 const drivePageOf = (viewport, index) => `drive-u36-${viewport.width}x${viewport.height}-${index}.html`;
 
-/** 当前这一张图的主机（`u36:rpc` 与订阅都打到它）。 */
+/** 当前这一张图的主机（`io-workbench:rpc` 与订阅都打到它）。 */
 let host = null;
-
-/** 驱动页要写回的真窗口页剩余部分（每次开窗前更新）。 */
-let remainderForDrive = '';
 
 /** 主进程侧的驱动页：与 `shell/main.mjs` 同一套 webPreferences，只换 preload。 */
 function createWindow({ width, height }) {
@@ -155,12 +152,9 @@ async function loadDrive(window, viewport, index) {
   // （React / 宿主脚本 / client.js 故意排在文档末尾），写 body 会把它们再写一遍——页面里
   // 就有两份 React 与两份 client.js。所以剩余部分只含"真窗口页自己的结尾"。
   const page = html.replace(marker, `<script src="drive-boot.js"></script>\n  ${marker}`);
-  // 剩余部分 = 真窗口页 </body> 之后的那一段（壳的四个 <script> 排在文档末尾）。
-  const remainder = html.slice(html.indexOf('</body>') + '</body>'.length);
   const file = drivePageOf(viewport, index);
   await writeFile(at(`shell/${file}`), page);
   await writeFile(at('shell/drive-boot.js'), boot);
-  remainderForDrive = remainder;
   await window.loadFile(at(`shell/${file}`), { query: { w: String(viewport.width), h: String(viewport.height) } });
   const ready = await run(window, `new Promise((resolve) => {
     const started = Date.now();
@@ -368,28 +362,29 @@ async function main() {
   app.exit(0);
 }
 
-ipcMain.handle('u36:rpc', async (_event, action, params, options) => {
+// 生产 preload kernel（`shell/preload-kernel.mjs`）的唯一 IPC 面：驱动页跑的是同一份
+// `window.ioWorkbench`，主进程只在另一端回答同一组 `io-workbench:*`（U36 K1）。
+ipcMain.handle('io-workbench:rpc', async (_event, action, params) => {
   if (host === null || host.crashed === true) return { ok: false, error: { code: 'host/not-running', message: '主机已停止' } };
-  return host.rpc(action, params ?? {}, options ?? null);
+  return host.rpc(action, params ?? {});
 });
 
-ipcMain.on('u36:subscribe', (event, request) => {
+ipcMain.on('io-workbench:subscribe', (event, request) => {
   if (host === null || request === null || typeof request !== 'object') return;
-  const channel = request.kind === 'stream' ? `u36:stream:${request.sessionId ?? ''}` : 'u36:events';
+  // 渲染层用生产通道名（`io-workbench:*`）；剧本主机内部仍用 `u36:*` 记账
+  // （`ScriptedHost.subscribe` 的首帧 reset、`publish`/`crash` 的分组都按这个前缀）。
+  const stream = request.kind === 'stream';
+  const channel = stream ? `io-workbench:stream:${request.sessionId ?? ''}` : 'io-workbench:events';
+  const hostChannel = stream ? `u36:stream:${request.sessionId ?? ''}` : 'u36:events';
   // 崩溃之后的重连必须**失败**（ECONNREFUSED 的等价物）：给一条 close，客户端的退避与
   // 重试上限才照常跑到 `crashed`。
   if (host.crashed === true) {
     event.sender.send(channel, { close: true, code: 1006 });
     return;
   }
-  host.subscribe(channel, (message) => {
+  host.subscribe(hostChannel, (message) => {
     if (event.sender.isDestroyed() !== true) event.sender.send(channel, message);
   });
-});
-
-// preload 同步取"真窗口页的剩余部分"：`document.write` 必须在下一次导航的同一拍里拿到它。
-ipcMain.on('u36:remainder', (event) => {
-  event.returnValue = remainderForDrive;
 });
 
 // ESM 入口里顶层 `await app.whenReady()` 会等死（ready 要等模块求值结束才派发），

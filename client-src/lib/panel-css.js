@@ -601,6 +601,13 @@ export const PANEL_CSS = `.dsl-panel {
   background: var(--dsl-surface);
 }
 .dsl-terminal-empty-art { color: var(--dsl-faint); opacity: 0.45; }
+/* U36 K5/N3：壳里空内容区的标题/副文（§4.1/S03：图标 + 标题 + 副文，无按钮）。 */
+.dsl-terminal-empty-title {
+  color: var(--dsl-heading);
+  font: var(--dsw-font-base-strong-16, 500 14px/22px var(--dsl-font-heading));
+  text-align: center;
+}
+.dsl-terminal-empty-hint { color: var(--dsl-muted); font-size: 12px; text-align: center; }
 .dsl-terminal-empty-art svg { width: 42px; height: 42px; }
 .dsl-terminal-empty-action {
   display: inline-flex;
@@ -1166,7 +1173,13 @@ export const PANEL_CSS = `.dsl-panel {
   flex: none;
 }
 .dsl-tc-send:hover { background: var(--dsl-primary-hover); }
-.dsl-tc-send:disabled { opacity: .55; cursor: default; }
+/* U36 K4：禁用的 [发送] 必须看得出来（只降 55% 不透明度仍然一片蓝，评审按像素判成可用）。 */
+.dsl-tc-send:disabled {
+  opacity: 1;
+  background: color-mix(in srgb, var(--dsl-primary) 18%, var(--dsl-surface));
+  color: var(--dsl-muted);
+  cursor: not-allowed;
+}
 .dsl-term-input-line {
   display: none;
   align-items: center;
@@ -1229,6 +1242,12 @@ export const PANEL_CSS = `.dsl-panel {
   background: var(--dsl-warn-soft);
 }
 .dsl-presence-offline b { color: var(--dsl-warn); }
+/* U36 K6：烧录中的顶部黄条（§10 S23：黄条 / flash 来源行 / 发送栏禁用）。 */
+.dsl-presence-flashing {
+  border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+  background: var(--dsl-warn-soft);
+}
+.dsl-presence-flashing b { color: var(--dsl-warn); }
 .dsl-presence-ambiguous {
   border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
   background: var(--dsl-danger-soft);

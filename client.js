@@ -697,6 +697,7 @@ window.__ModuleLoader__.load({
       rowsUnit: '行',
       noSessions: '还没有会话',
       noSessionsBody: '连接开发板并刷新端口，或使用 SSH 登录；然后选择端口或会话。',
+      selectSessionTitle: '选择一个会话',
       selectSessionHint: '选择左侧会话，或新建终端。',
       emptyTerminalTitle: '终端还没有会话',
       emptyTerminalHint: '也可以使用「SSH 登录」连接远程主机。',
@@ -718,6 +719,9 @@ window.__ModuleLoader__.load({
       invalidHex: 'HEX 数据无效。',
       writeSent: '已发送 {bytes} 字节。',
       sendPlaceholder: '输入要发送的内容…',
+      sendPlaceholderClosing: '会话关闭中，不能再发送',
+      sendPlaceholderBlocked: '当前不可发送',
+      sendPlaceholderFlashing: '烧录中，串口暂停，不能发送',
       cliPlaceholder: '输入命令，回车发送',
       send: '发送',
       textMode: '文本',
@@ -1203,6 +1207,7 @@ window.__ModuleLoader__.load({
       rowsUnit: 'rows',
       noSessions: 'No sessions yet',
       noSessionsBody: 'Connect a board and refresh ports, or use SSH login; then pick a port or session.',
+      selectSessionTitle: 'Select a session',
       selectSessionHint: 'Choose a session on the left or create a terminal.',
       emptyTerminalTitle: 'No terminal session yet',
       emptyTerminalHint: 'You can also connect a remote host with "SSH login".',
@@ -1222,6 +1227,9 @@ window.__ModuleLoader__.load({
       invalidHex: 'Invalid HEX payload.',
       writeSent: 'Sent {bytes} bytes.',
       sendPlaceholder: 'Type what to send…',
+      sendPlaceholderClosing: 'Session is closing; sending is disabled',
+      sendPlaceholderBlocked: 'Sending is disabled',
+      sendPlaceholderFlashing: 'Flashing; the serial port is paused',
       cliPlaceholder: 'Type a command, then press Enter',
       send: 'Send',
       textMode: 'Text',
@@ -4014,7 +4022,8 @@ window.__ModuleLoader__.load({
     }
 
     function isWriteBlockedState(state) {
-      return isPresenceState(state) || state === 'reconnecting';
+      // U36 K6：烧录期间串口被烧录器占用，发送/再烧录都必须禁用（§10 S23 的发送栏禁用）。
+      return isPresenceState(state) || state === 'reconnecting' || state === 'flashing';
     }
 
     function normalizeOrigin(value) {
@@ -11817,6 +11826,13 @@ window.__ModuleLoader__.load({
       background: var(--dsl-surface);
     }
     .dsl-terminal-empty-art { color: var(--dsl-faint); opacity: 0.45; }
+    /* U36 K5/N3：壳里空内容区的标题/副文（§4.1/S03：图标 + 标题 + 副文，无按钮）。 */
+    .dsl-terminal-empty-title {
+      color: var(--dsl-heading);
+      font: var(--dsw-font-base-strong-16, 500 14px/22px var(--dsl-font-heading));
+      text-align: center;
+    }
+    .dsl-terminal-empty-hint { color: var(--dsl-muted); font-size: 12px; text-align: center; }
     .dsl-terminal-empty-art svg { width: 42px; height: 42px; }
     .dsl-terminal-empty-action {
       display: inline-flex;
@@ -12382,7 +12398,13 @@ window.__ModuleLoader__.load({
       flex: none;
     }
     .dsl-tc-send:hover { background: var(--dsl-primary-hover); }
-    .dsl-tc-send:disabled { opacity: .55; cursor: default; }
+    /* U36 K4：禁用的 [发送] 必须看得出来（只降 55% 不透明度仍然一片蓝，评审按像素判成可用）。 */
+    .dsl-tc-send:disabled {
+      opacity: 1;
+      background: color-mix(in srgb, var(--dsl-primary) 18%, var(--dsl-surface));
+      color: var(--dsl-muted);
+      cursor: not-allowed;
+    }
     .dsl-term-input-line {
       display: none;
       align-items: center;
@@ -12445,6 +12467,12 @@ window.__ModuleLoader__.load({
       background: var(--dsl-warn-soft);
     }
     .dsl-presence-offline b { color: var(--dsl-warn); }
+    /* U36 K6：烧录中的顶部黄条（§10 S23：黄条 / flash 来源行 / 发送栏禁用）。 */
+    .dsl-presence-flashing {
+      border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+      background: var(--dsl-warn-soft);
+    }
+    .dsl-presence-flashing b { color: var(--dsl-warn); }
     .dsl-presence-ambiguous {
       border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
       background: var(--dsl-danger-soft);
@@ -13599,7 +13627,13 @@ window.__ModuleLoader__.load({
     function dotClassForState(state) {
       switch (state) {
         case 'connected':
+        // U36 K3：宿主投影用公共态 `open`（§3.5）；树行/标签页的点与 connected 同色。
+        case 'open':
           return 'dsl-dot';
+        // 公共态的关闭中/已关闭：灰点（与插件侧的 closing 同义）。
+        case 'closing':
+        case 'closed':
+          return 'dsl-dot dsl-dot-gray';
         case 'connecting':
         case 'reconnecting':
         case 'flashing':
@@ -16425,8 +16459,19 @@ window.__ModuleLoader__.load({
       const isTerminal = isSsh && session.terminal === true;
       const paneSendMode = isSsh ? 'cli' : sendMode;
       const sendError = sendErrorLabel(t, session);
+      // U36 K4：关闭中（模型 `#freezeForClose` 的 disconnecting）也是只读——动作行与发送栏
+      // 都要真的 disabled，不能只画一个全灰仍可点的行。
+      const closingNow = session.state === 'disconnecting';
+      const flashingNow = session.state === 'flashing';
+      const paneReadOnly = readOnly === true || closingNow;
       // B3：崩溃/主机停止时 P0 只读——发送与断连等写操作一律禁用（不只是看起来点了没反应）。
-      const sendBlocked = session.sendDisabled === true || readOnly === true;
+      const sendBlocked = session.sendDisabled === true || paneReadOnly;
+      // 只读时 placeholder 必须说明原因（§10 S22 / S23），不能还写着「输入要发送的内容…」。
+      const sendBlockedText = sendBlocked
+        ? (closingNow
+          ? t('sendPlaceholderClosing')
+          : (flashingNow ? t('sendPlaceholderFlashing') : t('sendPlaceholderBlocked')))
+        : '';
       const blockedTitle = action => (session.state === 'ambiguous'
         ? t('presenceAmbiguousBlocked')
         : t('offlineActionBlocked', { action }));
@@ -16491,7 +16536,7 @@ window.__ModuleLoader__.load({
           className: 'dsl-btn dsl-small',
           'data-dsl-action': 'retry',
           'data-dsl-session-id': session.id,
-          disabled: readOnly === true,
+          disabled: paneReadOnly,
           onClick: () => { void logModel.retrySession(session.id); },
         }, t('retry')),
       );
@@ -16672,6 +16717,22 @@ window.__ModuleLoader__.load({
         : null;
       const presenceNode = (() => {
         if (isSsh) return null;
+        // U36 K6：烧录中要有顶部黄条（§10 S23）。没有它时 state=flashing 只剩标签页点变蓝，
+        // 画面与普通串口会话一模一样。
+        if (session.state === 'flashing') {
+          return h('div', {
+            className: 'dsl-presence dsl-presence-flashing',
+            role: 'status',
+            'data-dsl-presence': 'flashing',
+            'data-dsl-session-id': session.id,
+          },
+            h('span', { className: 'dsl-dot dsl-dot-amber' }),
+            h('div', { className: 'dsl-presence-main' },
+              h('b', null, t('stateFlashing')),
+              h('span', { className: 'dsl-presence-sub' }, t('flashHint')),
+            ),
+          );
+        }
         if (session.state === 'waiting-device') {
           return h('div', {
             className: 'dsl-presence dsl-presence-offline',
@@ -16703,7 +16764,7 @@ window.__ModuleLoader__.load({
               className: 'dsl-btn dsl-small',
               'data-dsl-action': 'refresh-ports',
               'data-dsl-session-id': session.id,
-              disabled: readOnly === true,
+              disabled: paneReadOnly,
               onClick: () => { void logModel.refreshPorts(); },
             }, RefreshGlyph({ size: 13 }), ' ', t('refreshPorts')),
           );
@@ -16760,8 +16821,8 @@ window.__ModuleLoader__.load({
           type: 'text',
           ref: attachComposer,
           value: session.sendDraft.text,
-          placeholder: t('sendPlaceholder'),
-          'aria-label': `${session.path} ${t('sendPlaceholder')}`,
+          placeholder: sendBlockedText === '' ? t('sendPlaceholder') : sendBlockedText,
+          'aria-label': `${session.path} ${sendBlockedText === '' ? t('sendPlaceholder') : sendBlockedText}`,
           title: sendBlocked ? sendBlockedTitle : undefined,
           disabled: sendBlocked,
           spellCheck: false,
@@ -16826,7 +16887,9 @@ window.__ModuleLoader__.load({
           onClick: submitSend,
         }, t('send')),
       ) : null;
-      const cliPlaceholder = isSsh ? t('sshCliPlaceholder') : t('cliPlaceholder');
+      const cliPlaceholder = sendBlocked
+        ? (sendBlockedText === '' ? t('sshCliPlaceholder') : sendBlockedText)
+        : (isSsh ? t('sshCliPlaceholder') : t('cliPlaceholder'));
       const cliNode = paneSendMode === 'cli' ? h('div', {
         className: `dsl-term-input-line${sendBlocked ? ' dsl-offline' : ''}`,
       },
@@ -16901,6 +16964,7 @@ window.__ModuleLoader__.load({
               'aria-pressed': session.autoScroll === false ? 'false' : 'true',
               'data-dsl-action': 'autoscroll',
               'data-dsl-session-id': session.id,
+              disabled: paneReadOnly,
               onClick: () => logModel.toggleAutoScroll(session.id),
             }, t('autoScroll')),
           isTerminal
@@ -16913,6 +16977,7 @@ window.__ModuleLoader__.load({
               'aria-pressed': session.hexView === true ? 'true' : 'false',
               'data-dsl-action': 'hex-view',
               'data-dsl-session-id': session.id,
+              disabled: paneReadOnly,
               onClick: () => logModel.toggleHexView(session.id),
             }, t('hexMode')),
           copyStatusLabel(t, session) === ''
@@ -16938,6 +17003,7 @@ window.__ModuleLoader__.load({
                 placeholder: t('searchPlaceholder'),
                 'aria-label': t('search'),
                 'data-dsl-search': 'true',
+                disabled: paneReadOnly,
                 onChange: event => logModel.setSearch(event.target.value, session.id),
               }),
             ),
@@ -16948,12 +17014,14 @@ window.__ModuleLoader__.load({
             'aria-label': t('filterOpen', { path: session.path }),
             'data-dsl-action': 'filter',
             'data-dsl-session-id': session.id,
+            disabled: paneReadOnly,
             onClick: () => logModel.toggleFilters(session.id),
           }, h(FilterGlyph, { size: 12 }), t('filterButton'), ' ',
             h('b', null, session.filterCount)),
           // 三个动作按钮固定成一组：工具栏在极窄面板下换行时，它们要整组落到下一行。
           h('span', { className: 'dsl-pane-action-group' },
             actionButton('copy-log', `${t('copyVisible')} ${session.path}`, h(CopyGlyph, { size: 14 }), {
+              disabled: paneReadOnly,
               onClick: () => {
                 const copied = copyLogText(logModel.copyTimestampedText(session.id));
                 logModel.setCopyStatus(copied ? 'copied' : 'failed', session.id);
@@ -16963,11 +17031,11 @@ window.__ModuleLoader__.load({
               'pause',
               `${session.paused ? t('resume') : t('pause')} ${session.path}`,
               session.paused ? h(PlayGlyph, { size: 14 }) : h(PauseGlyph, { size: 14 }),
-              { onClick: () => logModel.togglePause(session.id), pressed: session.paused, disabled: readOnly === true },
+              { onClick: () => logModel.togglePause(session.id), pressed: session.paused, disabled: paneReadOnly },
             ),
             actionButton('clear', `${t('clear')} ${session.path}`, h(ClearGlyph, { size: 14 }), {
               onClick: () => logModel.clear(session.id),
-              disabled: readOnly === true,
+              disabled: paneReadOnly,
             }),
           ),
         ),
@@ -22526,6 +22594,9 @@ window.__ModuleLoader__.load({
       return h('div', {
         className: 'sh-sheet-overlay sh-new-overlay',
         'data-sh-new-sheet': 'true',
+        // U36 K7：C15 弹层外壳——fixed 遮罩 + 480px 卡片、距顶 12vh（§4.4）。这行原来漏了，
+        // 于是 P3 只是 workspace 里的一个页内块（首轮评审 K7）。
+        style: SHEET_STYLE.overlay,
         onKeyDown: (event) => {
           if (event?.key === 'Escape') actions.cancel();
         },
@@ -23644,24 +23715,32 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function renderTerminalEmpty(t, snapshot, logModel, readOnly = false) {
+    function renderTerminalEmpty(t, snapshot, logModel, readOnly = false, shellPaneOnly = false) {
       return h('div', { className: 'dsl-terminal-empty' },
         h('div', { className: 'dsl-terminal-empty-art', 'aria-hidden': true }, TerminalGlyph({ size: 44 })),
-        h('button', {
-          type: 'button',
-          className: 'dsl-terminal-empty-action',
-          'data-dsl-action': 'new-session-empty-terminal',
-          disabled: readOnly === true,
-          onClick: () => logModel.openNewSession(),
-        },
-          PlusGlyph({ size: 14 }),
-          ' ',
-          t('newSession'),
-        ),
+        // U36 K5/N3：壳里 P2 空内容区按 §4.1/S03 —— 图标 + 「选择一个会话」+ 副文，**无按钮**
+        // （唯一主按钮在 P1 空态卡）。插件模式保持原按钮（有既有用例按它开新建卡片）。
+        ...(shellPaneOnly
+          ? [
+            h('div', { key: 'title', className: 'dsl-terminal-empty-title', 'data-sh-empty-title': 'true' }, t('selectSessionTitle')),
+            h('div', { key: 'hint', className: 'dsl-terminal-empty-hint', 'data-sh-empty-hint': 'true' }, t('selectSessionHint')),
+          ]
+          : [h('button', {
+            key: 'action',
+            type: 'button',
+            className: 'dsl-terminal-empty-action',
+            'data-dsl-action': 'new-session-empty-terminal',
+            disabled: readOnly === true,
+            onClick: () => logModel.openNewSession(),
+          },
+            PlusGlyph({ size: 14 }),
+            ' ',
+            t('newSession'),
+          )]),
       );
     }
 
-    function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false) {
+    function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false, shellPaneOnly = false) {
       const sessions = snapshot.panes
         .map(id => snapshot.sessions.find(session => session.id === id) ?? null)
         .filter(session => session !== null);
@@ -23697,7 +23776,7 @@ window.__ModuleLoader__.load({
       return h('main', { className: 'dsl-terminal-card' },
         renderTabs(t, snapshot, logModel, tabScrollRef, readOnly),
         sessions.length === 0
-          ? renderTerminalEmpty(t, snapshot, logModel, readOnly)
+          ? renderTerminalEmpty(t, snapshot, logModel, readOnly, shellPaneOnly)
           : h('div', {
             className: 'dsl-split-area',
             'data-layout': snapshot.layout,
@@ -24397,34 +24476,6 @@ window.__ModuleLoader__.load({
                   : [],
                 hostRunning: shellView.hostRunning,
               })),
-            // 弹层是整页浮层：挂在标签区之后、面板之内，任何入口打开都画在同一处。
-            // U26 L1：快照来自 useSync 的订阅（上面 newSessionSnapshot），敲键/展开高级项都会重画。
-            newSessionSnapshot !== null && newSessionSnapshot.open === true
-              ? renderNewSessionSheet(newSessionSnapshot, {
-                h,
-                ports: portSnapshot.ports,
-                profiles: logSnapshot.sshProfiles ?? [],
-                actions: {
-                  setField: (key, value) => shellNewSessionModel.setField(key, value),
-                  setBranch: (value) => shellNewSessionModel.setBranch(value),
-                  setType: (type) => shellNewSessionModel.setType(type),
-                  cancel: () => shellNewSessionModel.close(),
-                  refreshPorts: () => { void portModel.refresh(); },
-                  toggleAdvanced: () => { shellNewSessionModel.toggleAdvanced(); },
-                  create: () => {
-                    void shellNewSessionModel.submit({ ports: portSnapshot.ports }).then((result) => {
-                      // 失败：弹层自己保留错误条（不关），树上那条乐观行就地转错。
-                      if (result.ok !== true && result.entry !== undefined) {
-                        shellNewSessionModel.markReply(result.entry.opId, { state: 'error', error: result.error });
-                      } else if (result.ok === true && result.entry !== undefined) {
-                        // 成功了就清 pending（事件面随后把乐观行换成真行）。
-                        shellNewSessionModel.markReply(result.entry.opId, { state: 'open' });
-                      }
-                    });
-                  },
-                },
-              })
-              : null,
             // B3：首帧基线还没到（loading）且一条会话都没有时，内容区画「正在启动主机…」，
             // 不先闪一张空态卡（空态只属于 `empty`：主机在、只是没有会话）。
             shellSeam !== null && shellView.skeleton && logSnapshot.sessions.length === 0
@@ -24434,7 +24485,7 @@ window.__ModuleLoader__.load({
                 logRefs: logRefs.current,
                 cliRefs: cliRefs.current,
                 composerRefs: composerRefs.current,
-              }, tabScrollRef, shellSeam !== null && shellView.readOnly),
+              }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null),
           ),
           renderSettingsSheet(t, logSnapshot, logModel),
           renderFilterSheet(t, logSnapshot, logModel),
@@ -24443,6 +24494,34 @@ window.__ModuleLoader__.load({
           renderLogViewer(t, logSnapshot, logModel),
           ),
         ),
+        // U36 K7：P3 也是整页浮层（C15）。和 P6/P12 一样挂在 `.dsl-panel-inner` **之外**——
+        // fixed 的包含块是视口，480px 卡片才会按 §4.4 居中、距顶 12vh，遮罩也覆盖整窗。
+        newSessionSnapshot !== null && newSessionSnapshot.open === true
+          ? renderNewSessionSheet(newSessionSnapshot, {
+            h,
+            ports: portSnapshot.ports,
+            profiles: logSnapshot.sshProfiles ?? [],
+            actions: {
+              setField: (key, value) => shellNewSessionModel.setField(key, value),
+              setBranch: (value) => shellNewSessionModel.setBranch(value),
+              setType: (type) => shellNewSessionModel.setType(type),
+              cancel: () => shellNewSessionModel.close(),
+              refreshPorts: () => { void portModel.refresh(); },
+              toggleAdvanced: () => { shellNewSessionModel.toggleAdvanced(); },
+              create: () => {
+                void shellNewSessionModel.submit({ ports: portSnapshot.ports }).then((result) => {
+                  // 失败：弹层自己保留错误条（不关），树上那条乐观行就地转错。
+                  if (result.ok !== true && result.entry !== undefined) {
+                    shellNewSessionModel.markReply(result.entry.opId, { state: 'error', error: result.error });
+                  } else if (result.ok === true && result.entry !== undefined) {
+                    // 成功了就清 pending（事件面随后把乐观行换成真行）。
+                    shellNewSessionModel.markReply(result.entry.opId, { state: 'open' });
+                  }
+                });
+              },
+            },
+          })
+          : null,
         // U29：P6 / P12 是整页浮层，挂在 `.dsl-panel-inner` **之外**（U36 B7：视口才是它的
         // 包含块，卡片才会居中）；谁打开都画在同一处，退出中它自己挡掉关闭。
         quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),
@@ -25701,6 +25780,10 @@ window.__ModuleLoader__.load({
         alignItems: 'center',
         justifyContent: 'center',
         background: 'rgba(0,0,0,.48)',
+        // U36 K2：P7 从侧栏（树槽）里画出来。fixed 本身是视口定位，但它没有 z-index 时
+        // 只在侧栏的绘制顺序里——后面的 `.sh-content`（position:relative）会盖住整块遮罩，
+        // 卡片中央落在内容区下面。抬到 dialog 层（§7.4 z 阶梯）就覆盖整窗。
+        zIndex: 'var(--sh-z-dialog, 30)',
       },
       card: {
         width: '400px',

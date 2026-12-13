@@ -48,7 +48,8 @@ export function isPresenceState(state) {
 }
 
 export function isWriteBlockedState(state) {
-  return isPresenceState(state) || state === 'reconnecting';
+  // U36 K6：烧录期间串口被烧录器占用，发送/再烧录都必须禁用（§10 S23 的发送栏禁用）。
+  return isPresenceState(state) || state === 'reconnecting' || state === 'flashing';
 }
 
 export function normalizeOrigin(value) {

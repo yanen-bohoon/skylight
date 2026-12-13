@@ -296,24 +296,32 @@ function renderTabs(t, snapshot, logModel, tabScrollRef = null, readOnly = false
   );
 }
 
-function renderTerminalEmpty(t, snapshot, logModel, readOnly = false) {
+function renderTerminalEmpty(t, snapshot, logModel, readOnly = false, shellPaneOnly = false) {
   return h('div', { className: 'dsl-terminal-empty' },
     h('div', { className: 'dsl-terminal-empty-art', 'aria-hidden': true }, TerminalGlyph({ size: 44 })),
-    h('button', {
-      type: 'button',
-      className: 'dsl-terminal-empty-action',
-      'data-dsl-action': 'new-session-empty-terminal',
-      disabled: readOnly === true,
-      onClick: () => logModel.openNewSession(),
-    },
-      PlusGlyph({ size: 14 }),
-      ' ',
-      t('newSession'),
-    ),
+    // U36 K5/N3：壳里 P2 空内容区按 §4.1/S03 —— 图标 + 「选择一个会话」+ 副文，**无按钮**
+    // （唯一主按钮在 P1 空态卡）。插件模式保持原按钮（有既有用例按它开新建卡片）。
+    ...(shellPaneOnly
+      ? [
+        h('div', { key: 'title', className: 'dsl-terminal-empty-title', 'data-sh-empty-title': 'true' }, t('selectSessionTitle')),
+        h('div', { key: 'hint', className: 'dsl-terminal-empty-hint', 'data-sh-empty-hint': 'true' }, t('selectSessionHint')),
+      ]
+      : [h('button', {
+        key: 'action',
+        type: 'button',
+        className: 'dsl-terminal-empty-action',
+        'data-dsl-action': 'new-session-empty-terminal',
+        disabled: readOnly === true,
+        onClick: () => logModel.openNewSession(),
+      },
+        PlusGlyph({ size: 14 }),
+        ' ',
+        t('newSession'),
+      )]),
   );
 }
 
-function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false) {
+function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false, shellPaneOnly = false) {
   const sessions = snapshot.panes
     .map(id => snapshot.sessions.find(session => session.id === id) ?? null)
     .filter(session => session !== null);
@@ -349,7 +357,7 @@ function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, 
   return h('main', { className: 'dsl-terminal-card' },
     renderTabs(t, snapshot, logModel, tabScrollRef, readOnly),
     sessions.length === 0
-      ? renderTerminalEmpty(t, snapshot, logModel, readOnly)
+      ? renderTerminalEmpty(t, snapshot, logModel, readOnly, shellPaneOnly)
       : h('div', {
         className: 'dsl-split-area',
         'data-layout': snapshot.layout,
@@ -1049,34 +1057,6 @@ function SerialLogPanel(props) {
               : [],
             hostRunning: shellView.hostRunning,
           })),
-        // 弹层是整页浮层：挂在标签区之后、面板之内，任何入口打开都画在同一处。
-        // U26 L1：快照来自 useSync 的订阅（上面 newSessionSnapshot），敲键/展开高级项都会重画。
-        newSessionSnapshot !== null && newSessionSnapshot.open === true
-          ? renderNewSessionSheet(newSessionSnapshot, {
-            h,
-            ports: portSnapshot.ports,
-            profiles: logSnapshot.sshProfiles ?? [],
-            actions: {
-              setField: (key, value) => shellNewSessionModel.setField(key, value),
-              setBranch: (value) => shellNewSessionModel.setBranch(value),
-              setType: (type) => shellNewSessionModel.setType(type),
-              cancel: () => shellNewSessionModel.close(),
-              refreshPorts: () => { void portModel.refresh(); },
-              toggleAdvanced: () => { shellNewSessionModel.toggleAdvanced(); },
-              create: () => {
-                void shellNewSessionModel.submit({ ports: portSnapshot.ports }).then((result) => {
-                  // 失败：弹层自己保留错误条（不关），树上那条乐观行就地转错。
-                  if (result.ok !== true && result.entry !== undefined) {
-                    shellNewSessionModel.markReply(result.entry.opId, { state: 'error', error: result.error });
-                  } else if (result.ok === true && result.entry !== undefined) {
-                    // 成功了就清 pending（事件面随后把乐观行换成真行）。
-                    shellNewSessionModel.markReply(result.entry.opId, { state: 'open' });
-                  }
-                });
-              },
-            },
-          })
-          : null,
         // B3：首帧基线还没到（loading）且一条会话都没有时，内容区画「正在启动主机…」，
         // 不先闪一张空态卡（空态只属于 `empty`：主机在、只是没有会话）。
         shellSeam !== null && shellView.skeleton && logSnapshot.sessions.length === 0
@@ -1086,7 +1066,7 @@ function SerialLogPanel(props) {
             logRefs: logRefs.current,
             cliRefs: cliRefs.current,
             composerRefs: composerRefs.current,
-          }, tabScrollRef, shellSeam !== null && shellView.readOnly),
+          }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null),
       ),
       renderSettingsSheet(t, logSnapshot, logModel),
       renderFilterSheet(t, logSnapshot, logModel),
@@ -1095,6 +1075,34 @@ function SerialLogPanel(props) {
       renderLogViewer(t, logSnapshot, logModel),
       ),
     ),
+    // U36 K7：P3 也是整页浮层（C15）。和 P6/P12 一样挂在 `.dsl-panel-inner` **之外**——
+    // fixed 的包含块是视口，480px 卡片才会按 §4.4 居中、距顶 12vh，遮罩也覆盖整窗。
+    newSessionSnapshot !== null && newSessionSnapshot.open === true
+      ? renderNewSessionSheet(newSessionSnapshot, {
+        h,
+        ports: portSnapshot.ports,
+        profiles: logSnapshot.sshProfiles ?? [],
+        actions: {
+          setField: (key, value) => shellNewSessionModel.setField(key, value),
+          setBranch: (value) => shellNewSessionModel.setBranch(value),
+          setType: (type) => shellNewSessionModel.setType(type),
+          cancel: () => shellNewSessionModel.close(),
+          refreshPorts: () => { void portModel.refresh(); },
+          toggleAdvanced: () => { shellNewSessionModel.toggleAdvanced(); },
+          create: () => {
+            void shellNewSessionModel.submit({ ports: portSnapshot.ports }).then((result) => {
+              // 失败：弹层自己保留错误条（不关），树上那条乐观行就地转错。
+              if (result.ok !== true && result.entry !== undefined) {
+                shellNewSessionModel.markReply(result.entry.opId, { state: 'error', error: result.error });
+              } else if (result.ok === true && result.entry !== undefined) {
+                // 成功了就清 pending（事件面随后把乐观行换成真行）。
+                shellNewSessionModel.markReply(result.entry.opId, { state: 'open' });
+              }
+            });
+          },
+        },
+      })
+      : null,
     // U29：P6 / P12 是整页浮层，挂在 `.dsl-panel-inner` **之外**（U36 B7：视口才是它的
     // 包含块，卡片才会居中）；谁打开都画在同一处，退出中它自己挡掉关闭。
     quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),

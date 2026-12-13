@@ -344,8 +344,19 @@ export function renderTerminalPane({
   const isTerminal = isSsh && session.terminal === true;
   const paneSendMode = isSsh ? 'cli' : sendMode;
   const sendError = sendErrorLabel(t, session);
+  // U36 K4：关闭中（模型 `#freezeForClose` 的 disconnecting）也是只读——动作行与发送栏
+  // 都要真的 disabled，不能只画一个全灰仍可点的行。
+  const closingNow = session.state === 'disconnecting';
+  const flashingNow = session.state === 'flashing';
+  const paneReadOnly = readOnly === true || closingNow;
   // B3：崩溃/主机停止时 P0 只读——发送与断连等写操作一律禁用（不只是看起来点了没反应）。
-  const sendBlocked = session.sendDisabled === true || readOnly === true;
+  const sendBlocked = session.sendDisabled === true || paneReadOnly;
+  // 只读时 placeholder 必须说明原因（§10 S22 / S23），不能还写着「输入要发送的内容…」。
+  const sendBlockedText = sendBlocked
+    ? (closingNow
+      ? t('sendPlaceholderClosing')
+      : (flashingNow ? t('sendPlaceholderFlashing') : t('sendPlaceholderBlocked')))
+    : '';
   const blockedTitle = action => (session.state === 'ambiguous'
     ? t('presenceAmbiguousBlocked')
     : t('offlineActionBlocked', { action }));
@@ -410,7 +421,7 @@ export function renderTerminalPane({
       className: 'dsl-btn dsl-small',
       'data-dsl-action': 'retry',
       'data-dsl-session-id': session.id,
-      disabled: readOnly === true,
+      disabled: paneReadOnly,
       onClick: () => { void logModel.retrySession(session.id); },
     }, t('retry')),
   );
@@ -591,6 +602,22 @@ export function renderTerminalPane({
     : null;
   const presenceNode = (() => {
     if (isSsh) return null;
+    // U36 K6：烧录中要有顶部黄条（§10 S23）。没有它时 state=flashing 只剩标签页点变蓝，
+    // 画面与普通串口会话一模一样。
+    if (session.state === 'flashing') {
+      return h('div', {
+        className: 'dsl-presence dsl-presence-flashing',
+        role: 'status',
+        'data-dsl-presence': 'flashing',
+        'data-dsl-session-id': session.id,
+      },
+        h('span', { className: 'dsl-dot dsl-dot-amber' }),
+        h('div', { className: 'dsl-presence-main' },
+          h('b', null, t('stateFlashing')),
+          h('span', { className: 'dsl-presence-sub' }, t('flashHint')),
+        ),
+      );
+    }
     if (session.state === 'waiting-device') {
       return h('div', {
         className: 'dsl-presence dsl-presence-offline',
@@ -622,7 +649,7 @@ export function renderTerminalPane({
           className: 'dsl-btn dsl-small',
           'data-dsl-action': 'refresh-ports',
           'data-dsl-session-id': session.id,
-          disabled: readOnly === true,
+          disabled: paneReadOnly,
           onClick: () => { void logModel.refreshPorts(); },
         }, RefreshGlyph({ size: 13 }), ' ', t('refreshPorts')),
       );
@@ -679,8 +706,8 @@ export function renderTerminalPane({
       type: 'text',
       ref: attachComposer,
       value: session.sendDraft.text,
-      placeholder: t('sendPlaceholder'),
-      'aria-label': `${session.path} ${t('sendPlaceholder')}`,
+      placeholder: sendBlockedText === '' ? t('sendPlaceholder') : sendBlockedText,
+      'aria-label': `${session.path} ${sendBlockedText === '' ? t('sendPlaceholder') : sendBlockedText}`,
       title: sendBlocked ? sendBlockedTitle : undefined,
       disabled: sendBlocked,
       spellCheck: false,
@@ -745,7 +772,9 @@ export function renderTerminalPane({
       onClick: submitSend,
     }, t('send')),
   ) : null;
-  const cliPlaceholder = isSsh ? t('sshCliPlaceholder') : t('cliPlaceholder');
+  const cliPlaceholder = sendBlocked
+    ? (sendBlockedText === '' ? t('sshCliPlaceholder') : sendBlockedText)
+    : (isSsh ? t('sshCliPlaceholder') : t('cliPlaceholder'));
   const cliNode = paneSendMode === 'cli' ? h('div', {
     className: `dsl-term-input-line${sendBlocked ? ' dsl-offline' : ''}`,
   },
@@ -820,6 +849,7 @@ export function renderTerminalPane({
           'aria-pressed': session.autoScroll === false ? 'false' : 'true',
           'data-dsl-action': 'autoscroll',
           'data-dsl-session-id': session.id,
+          disabled: paneReadOnly,
           onClick: () => logModel.toggleAutoScroll(session.id),
         }, t('autoScroll')),
       isTerminal
@@ -832,6 +862,7 @@ export function renderTerminalPane({
           'aria-pressed': session.hexView === true ? 'true' : 'false',
           'data-dsl-action': 'hex-view',
           'data-dsl-session-id': session.id,
+          disabled: paneReadOnly,
           onClick: () => logModel.toggleHexView(session.id),
         }, t('hexMode')),
       copyStatusLabel(t, session) === ''
@@ -857,6 +888,7 @@ export function renderTerminalPane({
             placeholder: t('searchPlaceholder'),
             'aria-label': t('search'),
             'data-dsl-search': 'true',
+            disabled: paneReadOnly,
             onChange: event => logModel.setSearch(event.target.value, session.id),
           }),
         ),
@@ -867,12 +899,14 @@ export function renderTerminalPane({
         'aria-label': t('filterOpen', { path: session.path }),
         'data-dsl-action': 'filter',
         'data-dsl-session-id': session.id,
+        disabled: paneReadOnly,
         onClick: () => logModel.toggleFilters(session.id),
       }, h(FilterGlyph, { size: 12 }), t('filterButton'), ' ',
         h('b', null, session.filterCount)),
       // 三个动作按钮固定成一组：工具栏在极窄面板下换行时，它们要整组落到下一行。
       h('span', { className: 'dsl-pane-action-group' },
         actionButton('copy-log', `${t('copyVisible')} ${session.path}`, h(CopyGlyph, { size: 14 }), {
+          disabled: paneReadOnly,
           onClick: () => {
             const copied = copyLogText(logModel.copyTimestampedText(session.id));
             logModel.setCopyStatus(copied ? 'copied' : 'failed', session.id);
@@ -882,11 +916,11 @@ export function renderTerminalPane({
           'pause',
           `${session.paused ? t('resume') : t('pause')} ${session.path}`,
           session.paused ? h(PlayGlyph, { size: 14 }) : h(PauseGlyph, { size: 14 }),
-          { onClick: () => logModel.togglePause(session.id), pressed: session.paused, disabled: readOnly === true },
+          { onClick: () => logModel.togglePause(session.id), pressed: session.paused, disabled: paneReadOnly },
         ),
         actionButton('clear', `${t('clear')} ${session.path}`, h(ClearGlyph, { size: 14 }), {
           onClick: () => logModel.clear(session.id),
-          disabled: readOnly === true,
+          disabled: paneReadOnly,
         }),
       ),
     ),

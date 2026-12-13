@@ -114,15 +114,19 @@ test('xterm 资产：CSP 只放宽同源样式——script-src 仍 self、connec
   assert.ok(!/https?:/iu.test(csp), 'no remote origin may enter the CSP');
 });
 
-test('xterm 资产：壳的三处接缝都提供同一个 vendored 基址', () => {
-  // preload 是权威接缝；host.mjs 为旧 preload 兜底；截图驱动页必须同形。
+test('xterm 资产：壳的接缝都提供同一个 vendored 基址', () => {
+  // K1 后权威接缝是生产工厂；preload 与驱动 preload 只是它的暴露者，host.mjs 为旧 preload 兜底。
+  const kernel = read('shell/preload-kernel.mjs');
+  assert.match(kernel, /vendorBase/u, '生产 kernel 必须给 assets.vendorBase');
+  assert.match(kernel, /\.\/vendor\/xterm/u, '指向 shell/vendor/xterm');
   for (const [file, label] of [
     ['shell/preload.mjs', 'preload'],
-    ['shell/host.mjs', 'host'],
-    ['scripts/u36/capture/drive-boot.js', 'drive-boot'],
+    ['scripts/u36/capture/preload-u36.mjs', 'drive preload'],
   ]) {
-    const source = read(file);
-    assert.match(source, /vendorBase/u, `${label} must expose assets.vendorBase`);
-    assert.match(source, /\.\/vendor\/xterm/u, `${label} must point at shell/vendor/xterm`);
+    assert.match(read(file), /createPreloadKernel\(ipcRenderer\)/u, `${label} 必须复用生产工厂`);
   }
+  const host = read('shell/host.mjs');
+  assert.match(host, /vendorBase/u, 'host.mjs 为旧 preload 兜底 assets.vendorBase');
+  assert.match(host, /\.\/vendor\/xterm/u, 'host 兜底指向 shell/vendor/xterm');
+  assert.ok(!/vendorBase/u.test(read('scripts/u36/capture/drive-boot.js')), '驱动页不再自己造接缝');
 });

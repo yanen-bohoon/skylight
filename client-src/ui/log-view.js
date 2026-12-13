@@ -126,7 +126,13 @@ export function tagClassForState(state) {
 export function dotClassForState(state) {
   switch (state) {
     case 'connected':
+    // U36 K3：宿主投影用公共态 `open`（§3.5）；树行/标签页的点与 connected 同色。
+    case 'open':
       return 'dsl-dot';
+    // 公共态的关闭中/已关闭：灰点（与插件侧的 closing 同义）。
+    case 'closing':
+    case 'closed':
+      return 'dsl-dot dsl-dot-gray';
     case 'connecting':
     case 'reconnecting':
     case 'flashing':
