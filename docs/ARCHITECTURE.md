@@ -103,8 +103,8 @@ L0 大约 2,800 行，是**稳定核心**：它不含任何"怎么连设备"的�
 3. **L0 模块只能 import 其他 L0 模块**。不得 import npm 包、Node 内置模块或任何 L0 以外的 `host/` 模块。核心一旦认识适配器，它就不再是核心。
 4. **G1 壳隔离**：`shell/` 不得 import `host/`（只许 `host/protocol.js` 与 `host/operation-result.js`），也不得 import `serialport` / `ssh2` / `koffi` 或任何 `host/*transport*`。壳一旦能碰设备，就长出第二条设备路径。
 5. **G2 代理隔离**：`mcp/` 只能 import `host/mcp-face.js`、`host/protocol.js`、`host/operation-result.js`（外加 `app/` 的启动实现）。代理绕过动作面直接碰服务 = 第二条授权路径。
-6. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`（旧 `index.js` 与串口服务的默认注册表），删掉要销账。
-7. **G4 名字唯一来源**：动作名与事件名只能来自 `host/protocol.js` 的常量表；`host/actions.js` 的登记表与 §4.4 一一对应（**39** 动作 = A3+B6+C5+D8+E6+F11，**15** 事件）。新造一个动作名写成字面量，在任何文件里都会红。
+6. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`，每格是「文件 + 类名 + 构造次数」，次数对不上（多一处或少一处）都要销账。扫描集是**产品入口与五层**（`app/` `host/` `mcp/` `shell/` `client-src/` 加根 `index.js`），**不含 `scripts/`**：`scripts/bench-serial-frame-rate.mjs` 与 `scripts/bench-serial-read-backpressure.mjs` 是开发基准 harness，不在进程入口集合里，不参与 G3。债②（`host/serial-service.js` 的默认 `SessionRegistry`）由 **U38** 承接：删默认值、改为构造注入（或显式 `requireRegistry`），并从 `COMPOSITION_ROOT_DEBT` 删掉该格；在那之前守卫按构造次数兜住文件内新增。
+7. **G4 名字唯一来源**：动作名与事件名只能来自 `host/protocol.js` 的常量表；`host/actions.js` 的登记表与 §4.4 一一对应（**39** 动作 = A3+B6+C5+D8+E6+F11，**15** 事件）。**在现有族内**（`host`/`sessions`/`serial`/`ssh`/`logs`/`ports`/`session`）新造一个动作名写成字面量，在任何被扫描的产品文件里都会红；**全新族**（例如 `device.reboot`）不在静态守卫的族表里，是已知边界（靠评审兜，见 `test/architecture-guards.mjs` 的 `protocolNameViolations`）。
 
 前七条之外，`LAYERS` 守卫管的是层与层之间的方向（见上一节）；另外两条由构建期守卫保证：
 
@@ -221,8 +221,8 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 | 依赖方向与核心纯度 | `test/architecture.test.mjs` | Host 反向依赖 Client、Client 越过共享内核白名单、L0 认识适配器、`client-src` 模块漏登记 `REGIONS`、生成区借用符号却不 import、会话种类谓词回流 |
 | **G1 壳隔离** | `test/architecture.test.mjs`（判据在 `test/architecture-guards.mjs`） | 壳 import 服务模块、原生包（`serialport`/`ssh2`/`koffi`）或 `host/*transport*`；说明符写成转义、常量模板插值、拼接、`createRequire`/`getBuiltinModule`、静态 `file:` URL 也一样拦 |
 | **G2 代理隔离** | 同上 | 代理 import `mcp-face` / `protocol` / `operation-result` 之外的 host 模块（同一套解码后的说明符判据） |
-| **G3 单一组合根** | 同上 | 三个服务类在 `app/` 之外被构造或引用（别名、跨行 `new`、动态 import 取属性、拼接出的类名都算）；已登记的第二处构造必须真实存在 |
-| **G4 名字唯一来源** | 同上 | 协议表与 `host/actions.js` 登记表对不上（40 动作 / 16 事件 / 缺行 / 多行 / 重名）；`<族>.<成员>` 形状的新名字以字面量出现在任何产品文件里 |
+| **G3 单一组合根** | 同上 | 三个服务类在扫描集（`app/` `host/` `mcp/` `shell/` `client-src/` 加 `index.js`，**不含 `scripts/`**）里被构造或引用（别名、跨行 `new`、动态 import 取属性、拼接出的类名都算）；已登记的第二处构造必须**按登记的构造次数**真实存在，多一处/少一处都红 |
+| **G4 名字唯一来源** | 同上 | 协议表与 `host/actions.js` 登记表对不上（40 动作 / 16 事件 / 缺行 / 多行 / 重名）；**现有族内**的 `<族>.<成员>` 新名字以字面量出现在被扫描的产品文件里（全新族不在静态守卫范围，边界已明示） |
 | **分层 `LAYERS`** | 同上 | 五个交付目录之间反向或跨层 import（壳回指 `client-src/`、主机依赖客户端、渲染层碰 `shell/main.mjs`）；登记的反向边必须真实存在 |
 | 生成区 seam | `scripts/build-client.mjs` | 生成区读手写半 |
 | 共享块漂移 | `test/esp-log-drift.test.mjs` | `@esp-log` 块与 `host/esp-log.js` 不一致 |

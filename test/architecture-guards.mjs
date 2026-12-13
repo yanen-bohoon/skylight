@@ -524,10 +524,12 @@ function maskRanges(text, tokens) {
   return masked + text.slice(cursor);
 }
 
-/** 说明符字面量的起点：跳过空白；`new URL('…')` 的 URL 才是说明符。 */
+/** 说明符字面量的起点：跳过空白与多余的外层括号；`new URL('…')` 的 URL 才是说明符。 */
 function specifierAt(source, from) {
   let index = skipTrivia(source, from);
   if (source.startsWith('new URL(', index)) index = skipTrivia(source, index + 'new URL('.length);
+  // `import(('../host/x.js'))`：多包的一层括号不改变说明符，顺手剥掉。
+  while (source[index] === '(') index = skipTrivia(source, index + 1);
   let literal = readLiteralAt(source, index);
   if (literal === null) return null;
   let value = literal.value;
@@ -667,8 +669,8 @@ export function mcpHostImportViolations(source, importerFile = 'mcp/proxy.mjs') 
  * 跨行 `new\n  SessionRegistry(`、动态 import 后的 `.SessionRegistry`、`'Session'+'Registry'`
  * 拼接，都要先把类名说出来，说出名字这一步就是缺口。
  *
- * `COMPOSITION_ROOT_DEBT` 是已登记的第二处构造/引用（不是默许）：条目必须真实存在，删掉后
- * 要在这里销账，「还剩几处」不能靠人记。
+ * `COMPOSITION_ROOT_DEBT` 是已登记的第二处构造（不是默许）：每一格登记「文件 + 类名 +
+ * 构造次数」，销账断言按次数比对——多构造一处与少构造一处都要红，不能靠人记还剩几处。
  */
 const COMPOSITION_ROOT_CLASSES = Object.freeze({
   SerialLogService: 'host/serial-service.js',
@@ -676,13 +678,21 @@ const COMPOSITION_ROOT_CLASSES = Object.freeze({
   SessionRegistry: 'host/session-registry.js',
 });
 
+/** 债的计数单位是 `new X(` 构造点（不是"名字出现过"）。 */
+const constructionPattern = (className) => new RegExp(`\\bnew\\s+${className}\\s*\\(`, 'g');
+const constructionCountOf = (source, className) => [...source.matchAll(constructionPattern(className))].length;
+
 export const COMPOSITION_ROOT_DEBT = Object.freeze({
   // 服务自带一个默认注册表，好让 `new SerialLogService()` 在没有装配方时也能用（大量单测这么造）；
-  // 组合根注入的仍是同一张表。删默认值要改构造契约，不在 U34 范围——记债，不假装没有。
-  'host/serial-service.js': Object.freeze(['SessionRegistry']),
+  // 组合根注入的仍是同一张表。销账条件：U38 删默认值、改为构造注入（或显式 `requireRegistry`），
+  // 同时删掉这一格；本守卫按构造次数比对，文件内再多一处（或删掉这一处）都会红。
+  'host/serial-service.js': Object.freeze([{ className: 'SessionRegistry', count: 1 }]),
   // DSH 插件形态的旧组合根（§8.3 退役）。它一天不删，`app/` 就一天不是「唯一」；
-  // U38 删掉它时，这两条债会一起消失（守卫的另一条断言会要求销账）。
-  'index.js': Object.freeze(['SerialLogService', 'SshConnectService']),
+  // U38 删掉它时，这两格债会一起消失（守卫的另一条断言会要求销账）。
+  'index.js': Object.freeze([
+    { className: 'SerialLogService', count: 1 },
+    { className: 'SshConnectService', count: 1 },
+  ]),
 });
 
 export function compositionRootViolations(source, importerFile) {
@@ -693,11 +703,16 @@ export function compositionRootViolations(source, importerFile) {
   const debt = COMPOSITION_ROOT_DEBT[importerFile] ?? [];
   const inApp = layerOf(importerFile) === 'app/';
   for (const [className, declaringFile] of Object.entries(COMPOSITION_ROOT_CLASSES)) {
-    const constructions = [...masked.matchAll(new RegExp(`\\bnew\\s+${className}\\s*\\(`, 'g'))];
-    if (constructions.length > 0 && !inApp && !debt.includes(className)) {
+    const constructions = constructionCountOf(masked, className);
+    const registered = debt.find((entry) => entry.className === className) ?? null;
+    if (constructions > 0 && !inApp && registered === null) {
       offenders.push(`${importerFile}: new ${className}(…)`);
     }
-    if (importerFile === declaringFile || inApp || debt.includes(className)) continue;
+    // 已登记的构造点必须恰好是登记的次数：多一处 = 新的第二组合根，少一处 = 该销账了。
+    if (registered !== null && constructions !== registered.count) {
+      offenders.push(`${importerFile}: new ${className}(…) ×${constructions}，登记 ×${registered.count}`);
+    }
+    if (importerFile === declaringFile || inApp || registered !== null) continue;
     // 名字出现在标识符位置，或**整串就是这个名字**（`x['SessionRegistry']`）都算；
     // 散文里提到类名（工具描述那类长句）不算——那不是拿类的手柄。
     const named = new RegExp(`\\b${className}\\b`).test(masked) || literals.has(className);
@@ -732,8 +747,9 @@ export function nameTableViolations({ actionNames, eventNames, registryNames }) 
  * G4 的名字这一半：`<族>.<成员>` 形状的字面量必须来自协议表。
  *
  * 族从表本身推出来（`host` / `sessions` / `serial` / `ssh` / `logs` / `ports` / `session`），
- * 所以「新造第 40 个动作名」在任何文件里写成字面量都会红；文件名（`host.lock.json` 这类
- * 以扩展名结尾的）不算名字，否则守卫会被路径常量淹没。
+ * 所以「在现有族内新造第 40 个动作名」写成字面量会红；**全新族**（如 `device.reboot`）
+ * 静态守卫看不见——`families` 里没有这个前缀，这是明示的边界，别当成「任何新名字都红」。
+ * 文件名（`host.lock.json` 这类以扩展名结尾的）不算名字，否则守卫会被路径常量淹没。
  */
 const FILE_EXTENSION = /\.(json|ndjson|gz|js|mjs|css|html|htm|txt|md|svg|png|dll|exe|yml|yaml|lock|node)$/;
 

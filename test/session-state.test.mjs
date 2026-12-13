@@ -70,7 +70,7 @@ const ILLEGAL_EDGES = Object.freeze([
   ['I10', 'closed', 'closing', 'session/not-found'],
 ]);
 
-test('public state: every internal state of §3.4 maps to the frozen pair', () => {
+test('public state: every row of §3.4 maps to the frozen pair', () => {
   for (const [sessionType, internal, state, presence] of MAP_ROWS) {
     assert.equal(publicStateOf(sessionType, internal), state, `${sessionType}/${internal}`);
     assert.equal(presenceOf(sessionType, internal), presence, `${sessionType}/${internal}`);
@@ -87,7 +87,7 @@ test('public state: every internal state of §3.4 maps to the frozen pair', () =
   }
 });
 
-test('hard rule: waiting-device, reconnecting, ambiguous, flashing never map to closed or error', () => {
+test('hard rule: waiting-device/reconnecting/ambiguous/flashing never map to closed or error', () => {
   const alive = ['waiting-device', 'reconnecting', 'ambiguous', 'flashing'];
   for (const internal of alive) {
     const pair = { state: publicStateOf('serial', internal), presence: presenceOf('serial', internal) };
@@ -102,7 +102,7 @@ test('hard rule: waiting-device, reconnecting, ambiguous, flashing never map to 
   assert.equal(presenceOf('serial', 'resuming'), 'suspended');
 });
 
-test('hard rule: closed is terminal and only disconnected maps to it', () => {
+test('hard rule: closed is terminal and does not appear in sessions.list', async () => {
   for (const sessionType of ['serial', 'ssh']) {
     for (const internal of INTERNAL_STATES[sessionType]) {
       const state = publicStateOf(sessionType, internal);
@@ -114,10 +114,26 @@ test('hard rule: closed is terminal and only disconnected maps to it', () => {
     assert.equal(isTransitionAllowed('closed', to), false, `closed -> ${to}`);
     assert.equal(checkTransition('closed', to).code, 'session/not-found');
   }
+
+  // 真服务 + 真分派器：关掉之后 `sessions.list` 里没有它（T10 把会话移出注册表）。
+  const harness = wiringHarness({});
+  const opened = await harness.call('serial.open', { path: 'COM3' });
+  assert.equal(opened.ok, true, JSON.stringify(opened.error));
+  const sessionId = opened.value.session.id;
+  const before = await harness.call('sessions.list');
+  assert.ok(before.value.sessions.some((entry) => entry.id === sessionId), '关之前能在列表里看到');
+  const closed = await harness.call('sessions.close', { sessionId });
+  assert.equal(closed.ok, true, JSON.stringify(closed.error));
+  const after = await harness.call('sessions.list');
+  assert.deepEqual(
+    after.value.sessions.filter((entry) => entry.id === sessionId),
+    [],
+    'closed 是终态：不再出现在 sessions.list',
+  );
 });
 
 for (const [id, from, to, code] of ILLEGAL_EDGES) {
-  test(`illegal: ${id} ${from}->${to} is rejected with ${code}`, () => {
+  test(`illegal edge ${id} of 10: ${from}->${to} is rejected with ${code}`, () => {
     assert.equal(isTransitionAllowed(from, to), false);
     assert.deepEqual(checkTransition(from, to), { ok: false, code });
     assert.equal(TRANSITION_CODES[code] !== undefined, true, `${code} is a frozen code`);
@@ -125,9 +141,13 @@ for (const [id, from, to, code] of ILLEGAL_EDGES) {
   });
 }
 
-test('legal: 11 edges', () => {
+// S4：11 条合法边一条一个用例（T1 + T2/T3/T4/T5/T8/T8b/T9/T10/T11/T11b）。
+test('legal edge table: exactly 11 edges (T 表 13 行 - T12)', () => {
   assert.equal(LEGAL_EDGES.length, 11, 'T 表 13 行 - T12 终态 = 11 条合法边（T8b 不是独立行）');
-  for (const [id, from, to] of LEGAL_EDGES) {
+  assert.equal(LEGAL_EDGES.filter(([, from]) => from !== null).length, 10, '跨状态边 10 条，一条不多');
+});
+for (const [index, [id, from, to]] of LEGAL_EDGES.entries()) {
+  test(`legal edge ${index + 1} of 11: ${id} ${from ?? 'none'} -> ${to}`, () => {
     assert.equal(isTransitionAllowed(from, to), true, `${id} ${from}->${to}`);
     if (from === null) {
       assert.deepEqual(transition(null, to), { ok: true, state: to }, id);
@@ -135,11 +155,8 @@ test('legal: 11 edges', () => {
       assert.deepEqual(checkTransition(from, to), { ok: true }, id);
       assert.deepEqual(transition(from, to), { ok: true, state: to }, id);
     }
-  }
-  // 合法边恰好 10 条跨状态边，一条不多。
-  const crossState = LEGAL_EDGES.filter(([, from]) => from !== null).length;
-  assert.equal(crossState, 10);
-});
+  });
+}
 
 test('legal: T1 only accepts opening and only from nothing', () => {
   assert.equal(isTransitionAllowed(null, 'opening'), true);
@@ -149,7 +166,7 @@ test('legal: T1 only accepts opening and only from nothing', () => {
   }
 });
 
-test('self loop: T6/T7 change presence only', () => {
+test('self loop: T6/T7 assert presence only, no state transition', () => {
   assert.equal(isTransitionAllowed('open', 'open'), true);
   assert.deepEqual(checkTransition('open', 'open'), { ok: true });
   // T6：设备消失但 intermittent，状态仍是 open，只有 presence 从 online 变成 offline。
@@ -174,7 +191,7 @@ test('closing: closingFor is a projection flag, not a public state', () => {
   assert.equal(closingState('closed'), null, 'closed is terminal, close is not-found instead');
 });
 
-test('unknown internal state throws', () => {
+test('unknown internal state throws (test goes red first when a new internal state appears)', () => {
   assert.throws(() => publicStateOf('serial', 'no-such-state'), /serial\/no-such-state/);
   assert.throws(() => presenceOf('serial', 'no-such-state'), /serial\/no-such-state/);
   assert.throws(() => publicStateOf('tcp', 'connected'), /tcp/);
@@ -284,7 +301,7 @@ function seedErrorSession(service, registry, id = 'serial-err') {
  *  - T10：关闭成功；
  *  - T11：open 态关闭失败回滚；T11b：opening 态关闭失败固定落 error + `session/close-failed`。
  */
-test('wiring: T1/T2/T3/T4/T8/T8b/T9/T10/T11/T11b are emitted from the service, not the handler', async () => {
+test('wiring: events come from the service transition points, not from handlers', async () => {
   // 每个场景跑两遍：一遍带着 handler 的总线通道，一遍摘掉它。两遍事件流必须逐条相同。
 
   /** 跑一个场景，返回事件类型序列（只跑一遍，由外层对拍）。 */
@@ -577,6 +594,27 @@ test('wiring: E12 session.active comes from the handler, and only when the targe
     '同值重复不许发 E12',
   );
 });
+test('rename during closing is rejected with session/validation-failed', async () => {
+  // S9（§4.4 B M3）：`closing` 中禁止改名。判据在服务（`#closingFor`），不是动作层猜投影。
+  let releaseClose;
+  const closeGate = new Promise((resolve) => { releaseClose = resolve; });
+  const harness = wiringHarness({ closeGate });
+  const opened = await harness.call('serial.open', { path: 'COM3' });
+  assert.equal(opened.ok, true, JSON.stringify(opened.error));
+  const sessionId = opened.value.session.id;
+  const closing = harness.call('sessions.close', { sessionId });
+  await Promise.resolve();
+  // 读口与服务同一份事实：真的在 closing（closingFor 已置位）。
+  assert.equal(harness.service.listSessions({ scope: { level: 'global' } })[0].state, 'closing');
+  const renamed = await harness.call('sessions.rename', { sessionId, name: 'renamed while closing' });
+  assert.equal(renamed.ok, false, '关闭中改名必须失败');
+  assert.equal(renamed.error.code, 'session/validation-failed');
+  assert.equal(harness.service.listSessions({ scope: { level: 'global' } })[0].name, 'COM3 #1', '名字没有被改掉');
+  releaseClose();
+  const closed = await closing;
+  assert.equal(closed.ok, true, JSON.stringify(closed.error));
+});
+
 test('unknown public state throws in transition checks', () => {
   assert.throws(() => checkTransition('open', 'opened'));
   assert.throws(() => checkTransition('Opened', 'open'));

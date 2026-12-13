@@ -104,6 +104,49 @@ test('scope: the action entry point reads the token off the request and resolves
   assert.throws(() => registry.scopeOf('not-a-real-token'), (error) => error.code === 'host/unauthorized');
 });
 
+test('scope 5: level session is rejected with session/validation-failed (Δ1)', async () => {
+  // §5-4 Δ1：`level:'session'` 不在提示白名单里。参数校验先于授权点，所以码是
+  // `session/validation-failed`（"显式拒绝"），不是 scope-required（"越权"）。
+  const { registry, token } = registered('C:/work/a');
+  let calls = 0;
+  const dispatcher = createActionDispatcher({
+    clientRegistry: registry,
+    services: { sessions: { listSessions() { calls += 1; return []; } } },
+  });
+  const result = await dispatcher.dispatch(
+    actionRequest('sessions.list', { scope: { level: 'session' } }, token),
+    { token },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'session/validation-failed', 'Δ1：级别白名单在参数层');
+  assert.match(result.error.message, /scope\.level/);
+  assert.equal(calls, 0, '参数形状错不许走到服务层');
+});
+
+test('token: unknown or revoked token is host/unauthorized, never a silent fallback', async () => {
+  // §4.1：未知/已撤销/缺失一律 host/unauthorized；没有"回落成 global"或"当成匿名"的第二条路。
+  const { registry, registeredClient } = registered('C:/work/a');
+  let calls = 0;
+  const dispatcher = createActionDispatcher({
+    clientRegistry: registry,
+    services: { sessions: { listSessions() { calls += 1; return []; } } },
+  });
+  const unknown = 'x'.repeat(43); // 形状合法但从未注册
+  for (const [label, token] of [['unknown', unknown], ['missing', undefined]]) {
+    const result = await dispatcher.dispatch(actionRequest('sessions.list', {}, token), { token });
+    assert.equal(result.ok, false, label);
+    assert.equal(result.error.code, 'host/unauthorized', label);
+  }
+  assert.equal(registry.revoke(registeredClient.token), true, '撤销成功');
+  const revoked = await dispatcher.dispatch(
+    actionRequest('sessions.list', {}, registeredClient.token),
+    { token: registeredClient.token },
+  );
+  assert.equal(revoked.ok, false, '撤销后的令牌不再是令牌');
+  assert.equal(revoked.error.code, 'host/unauthorized');
+  assert.equal(calls, 0, '三种无效令牌一次都不碰服务');
+});
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** 动作面的一条请求（`/rpc` 信封）：令牌与请求体分开给，和线上一致。 */
@@ -119,7 +162,7 @@ const actionRequest = (action, params, token) => ({
  * 三个读口都走 `listSessions({scope})`，作用域是**本次令牌现取**的那一个，
  * 动作层不缓存、不自拼、不事后过滤。
  */
-test('scope: assembly: host.status, sessions.list and serial_status all call listSessions({scope}) and never post-filter', async () => {
+test('assembly: host.status, sessions.list and serial_status all call listSessions({scope}) and never post-filter', async () => {
   // `serial_status`（MCP 工具 1）映射到 `host.status`（§4.7 D1）：两者是同一个读口。
   for (const action of ['host.status', 'sessions.list']) {
     const clients = new ClientRegistry({ rootToken: rootToken() });
@@ -238,7 +281,7 @@ async function postRpc(base, token, action, params = {}) {
   return { status: response.status, body: await response.json() };
 }
 
-test('mcp: project token asking level global gets session/scope-required', async (t) => {
+test('scope 1: an MCP token asking level global gets session/scope-required', async (t) => {
   const { clients, base } = await startScopedHost(t);
   const token = await mcpProjectToken(base, clients.rootToken, 'C:/work/a');
 
@@ -254,7 +297,7 @@ test('mcp: project token asking level global gets session/scope-required', async
   assert.deepEqual(allowed.body.value.sessions.map((entry) => entry.id), ['serial-a-1']);
 });
 
-test('mcp: token bound to A passing projectKey B sees only A and gets session/scope-required for B', async (t) => {
+test('scope 2: token bound to A with params.projectKey=B sees only A, B is session/scope-required', async (t) => {
   const { clients, base } = await startScopedHost(t);
   const token = await mcpProjectToken(base, clients.rootToken, 'C:/work/a');
 
@@ -317,7 +360,7 @@ const callPrune = (dispatcher, token, params) => dispatcher.dispatch(
   { token },
 );
 
-test('prune: project token cannot prune another project', async () => {
+test('scope 3: logs.prune cannot cross projects', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dsh-u18-scope-prune-'));
   try {
     const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
@@ -354,7 +397,7 @@ test('prune: project token cannot prune another project', async () => {
   }
 });
 
-test('prune: root token without projectKey prunes uncategorized only', async () => {
+test('scope 4: root token without projectKey prunes uncategorized only, other project dirs untouched', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dsh-u18-scope-root-'));
   try {
     const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
