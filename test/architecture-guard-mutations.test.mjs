@@ -1,6 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { latestSerialSessionViolations } from './architecture-guards.mjs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ACTION_PARAMS } from '../host/actions.js';
+import { ACTION_LIST, EVENT_NAMES } from '../host/protocol.js';
+import {
+  compositionRootViolations,
+  layerViolations,
+  latestSerialSessionViolations,
+  mcpHostImportViolations,
+  nameTableViolations,
+  protocolNameViolations,
+  shellDeviceImportViolations,
+  shellHostImportViolations,
+} from './architecture-guards.mjs';
 
 /**
  * 「取最新串口会话」守卫的变异红证。
@@ -108,4 +121,236 @@ test('正常遍历整张列表不红：for-of、传参、按 path 查找', () =>
   ]) {
     assert.equal(violations(body).length, 0, body);
   }
+});
+
+/* ══════════════════════════════════════════════════════════════════════════════
+ * G1–G4 与分层表的变异红证（§2.3）。
+ *
+ * 每条守卫至少一个「故意违规」夹具，并且刻意换写法：别名字符串拼接、`\u`/`\x` 转义、
+ * 模板插值、跨行、`createRequire` / `getBuiltinModule`、静态 `file:` URL、中间多跳的
+ * 解引用。夹具与真实文件走**同一条判据**（`architecture-guards.mjs`），所以红证证明的是
+ * 「守卫解码后再判」，不是「某条正则碰巧命中了夹具」。
+ * ══════════════════════════════════════════════════════════════════════════════ */
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const fileUrlOf = (relativePath) => pathToFileURL(path.join(ROOT, relativePath)).href;
+
+/* ── G1 壳隔离 ─────────────────────────────────────────────────────────────── */
+
+test('G1 变异：壳 import 一个 host 服务就红（单/双引号、跨行多行 import 都算）', () => {
+  for (const source of [
+    "import { SerialLogService } from '../host/serial-service.js';",
+    'import x from "../host/host-server.js";',
+    "import {\n  HostAuditLog,\n} from '../host/host-audit.js';",
+    "export { createHostServices } from '../host/host-server.js';",
+  ]) {
+    assert.equal(shellHostImportViolations(source, 'shell/main.mjs').length, 1, source);
+  }
+});
+
+test('G1 变异：转义 / 模板插值 / 拼接拼出来的模块名也红（先解码再判）', () => {
+  for (const source of [
+    String.raw`await import('\u002e\u002e/host/serial-service.js');`,
+    String.raw`await import('\x2e\x2e/host/host-server.js');`,
+    'await import(`../host/${"serial"}-service.js`);',
+    "await import('../host/' + 'serial-service.js');",
+  ]) {
+    assert.equal(shellHostImportViolations(source, 'shell/main.mjs').length, 1, source);
+  }
+});
+
+test('G1 变异：静态 file: URL 绕开相对路径也红（含 new URL 包一层）', () => {
+  const spec = fileUrlOf('host/serial-service.js');
+  assert.equal(shellHostImportViolations(`await import('${spec}');`, 'shell/main.mjs').length, 1);
+  assert.equal(shellHostImportViolations(`await import(new URL('${spec}'));`, 'shell/main.mjs').length, 1);
+});
+
+test('G1 变异：壳里拉原生设备包（require / createRequire / getBuiltinModule 换写法）也红', () => {
+  for (const source of [
+    "import { SerialPort } from 'serialport';",
+    "const { Client } = require('ssh2');",
+    "const koffi = createRequire(import.meta.url)('koffi');",
+    "const serial = process.getBuiltinModule('serialport');",
+    String.raw`const { Client } = require('\u0073sh2');`,
+  ]) {
+    assert.equal(shellDeviceImportViolations(source, 'shell/main.mjs').length, 1, source);
+  }
+});
+
+test('G1 变异：壳里 import host/*transport* 也红；两张纯数据表保持绿', () => {
+  assert.equal(
+    shellDeviceImportViolations("import { SerialPortTransport } from '../host/serial-transport.js';", 'shell/main.mjs').length,
+    1,
+    '设备路径按路径里的一段判，不只认 prefix',
+  );
+  const green = [
+    "import { ACTION_NAMES } from '../host/protocol.js';",
+    "import { failure } from '../host/operation-result.js';",
+    "import { SHELL_TOKENS } from './tokens.mjs';",
+  ].join('\n');
+  assert.deepEqual(shellHostImportViolations(green, 'shell/main.mjs'), [], '还原后必须绿');
+  assert.deepEqual(shellDeviceImportViolations(green, 'shell/main.mjs'), [], '还原后必须绿');
+});
+
+/* ── G2 代理隔离 ───────────────────────────────────────────────────────────── */
+
+test('G2 变异：代理 import 白名单之外的 host 模块就红（转义 / 模板 / file: URL 都算）', () => {
+  const spec = fileUrlOf('host/host-audit.js');
+  for (const source of [
+    "import { HostAuditLog } from '../host/host-audit.js';",
+    String.raw`await import('\u002e\u002e/host/session-registry.js');`,
+    'await import(`../host/${"host"}-services.js`);',
+    `await import('${spec}');`,
+    "const { HostAuditLog } = createRequire(import.meta.url)('../host/host-audit.js');",
+  ]) {
+    assert.equal(mcpHostImportViolations(source, 'mcp/proxy.mjs').length, 1, source);
+  }
+});
+
+test('G2 变异：白名单三张表绿；中间多一跳的别名解引用照样红', () => {
+  const green = [
+    "import { TOOLS } from '../host/mcp-face.js';",
+    "import { PROTOCOL_VERSION } from '../host/protocol.js';",
+    "import { failure } from '../host/operation-result.js';",
+  ].join('\n');
+  assert.deepEqual(mcpHostImportViolations(green, 'mcp/proxy.mjs'), [], '还原后必须绿');
+  // 先 import 一个服务模块到别名上再解引用：说明符还是那个说明符，跑不掉
+  assert.equal(
+    mcpHostImportViolations("const audit = (await import('../host/host-audit.js')).HostAuditLog;\nexport const log = audit;", 'mcp/host-client.mjs').length,
+    1,
+    '二阶解引用不是隐身衣',
+  );
+});
+
+/* ── G3 单一组合根 ─────────────────────────────────────────────────────────── */
+
+test('G3 变异：别名 / 跨行 / 拼接 / 动态 import 拿到服务类也红（说得出名字就是缺口）', () => {
+  for (const [source, file] of [
+    // 别名解引用：先把类名搬到一个短名字上，再 new 它
+    ['const Registry = SessionRegistry;\nconst r = new Registry();', 'shell/main.mjs'],
+    // 跨行 + 中间多一跳：new 与类名之间隔了换行
+    ['const make = () =>\n  new\n    SessionRegistry\n    ();', 'mcp/proxy.mjs'],
+    // 动态 import 后解构改名
+    ["const { SessionRegistry: R } = await import('../host/session-registry.js');\nnew R();", 'shell/main.mjs'],
+    // 模板插值拼路径，再取属性
+    ['const C = (await import(`../host/${"serial"}-service.js`)).SerialLogService;\nnew C();', 'mcp/proxy.mjs'],
+    // 相邻字面量拼出类名，再方括号取属性
+    ["const key = 'Session' + 'Registry';\nnew (await import('../host/session-registry.js'))[key]();", 'shell/main.mjs'],
+    // require 回来直接 new
+    ["const { SshConnectService } = require('../host/ssh-connect.js');\nnew SshConnectService({});", 'mcp/proxy.mjs'],
+  ]) {
+    assert.ok(compositionRootViolations(source, file).length > 0, source);
+  }
+});
+
+test('G3 不误伤：组合根里的三处 new 与散文里提到的类名都绿', () => {
+  assert.deepEqual(
+    compositionRootViolations([
+      'const serial = new SerialLogService({ catalog });',
+      'const ssh = new SshConnectService({ profiles });',
+      'const registry = new SessionRegistry();',
+    ].join('\n'), 'app/services.mjs'),
+    [],
+    'app/ 就是组合根，这里必须绿',
+  );
+  // 工具描述那类散文提到类名不是「拿类的手柄」（host/session-tool.js 真实存在这样一句）
+  assert.deepEqual(
+    compositionRootViolations("const TOOL_DESCRIPTION = 'shares the same single SerialLogService as the panel';", 'host/session-tool.js'),
+    [],
+    '散文不是手柄',
+  );
+  // 整串就是类名才是手柄
+  assert.equal(
+    compositionRootViolations("const key = 'SerialLogService';\nexport const handle = module[key];", 'host/stream.js').length,
+    1,
+    '整串等于类名就是动态取类',
+  );
+});
+
+/* ── G4 名字唯一来源 ───────────────────────────────────────────────────────── */
+
+const TABLES = Object.freeze({ actionNames: ACTION_LIST, eventNames: EVENT_NAMES });
+
+test('G4 变异：第 40 个动作名写成字面量就红（转义 / 拼接 / 模板插值都算）', () => {
+  for (const source of [
+    "call('serial.erase');",
+    String.raw`call('\u0073erial.erase');`,
+    "call('serial.' + 'erase');",
+    'call(`serial.${"erase"}`);',
+    "const a = 'host.reboot';",
+    "const b = 'ssh.reconnect';",
+  ]) {
+    assert.equal(protocolNameViolations(source, 'host/actions.js', TABLES).length, 1, source);
+  }
+});
+
+test('G4 不误伤：表里有的名字、文件名、别的族的名字都不红', () => {
+  assert.deepEqual(protocolNameViolations("call('sessions.close');\nconst e = 'session.opened';", 'host/actions.js', TABLES), []);
+  assert.deepEqual(
+    protocolNameViolations("const f = 'host.lock.json';\nconst g = 'esptool.command';\nconst h = '../host/serial-service.js';", 'app/announce.mjs', TABLES),
+    [],
+    '文件名与路径常量不是动作名，否则守卫被路径淹没',
+  );
+});
+
+test('G4 变异：协议表与登记表对不上就红（40 动作 / 16 事件 / 缺行 / 多行）', () => {
+  const base = {
+    actionNames: [...ACTION_LIST],
+    eventNames: [...EVENT_NAMES],
+    registryNames: Object.keys(ACTION_PARAMS),
+  };
+  assert.deepEqual(nameTableViolations(base), [], '基线必须是绿的');
+  const registered = Object.keys(ACTION_PARAMS);
+  assert.ok(nameTableViolations({ ...base, actionNames: [...ACTION_LIST, 'serial.erase'], registryNames: [...registered, 'serial.erase'] }).length > 0, '40 个动作');
+  assert.ok(nameTableViolations({ ...base, eventNames: [...EVENT_NAMES, 'host.rebooted'] }).length > 0, '16 个事件');
+  assert.ok(nameTableViolations({ ...base, registryNames: registered.slice(1) }).length > 0, '登记表缺一行');
+  assert.ok(nameTableViolations({ ...base, registryNames: [...registered, 'serial.erase'] }).length > 0, '登记表多一行');
+  assert.ok(nameTableViolations({ ...base, actionNames: [...ACTION_LIST.slice(0, -1), ACTION_LIST[0]] }).length > 0, '动作名重复');
+});
+
+/* ── 分层表 ───────────────────────────────────────────────────────────────── */
+
+test('LAYERS 变异：反向/跨层依赖就红（壳回指渲染层、主机依赖客户端、渲染层碰壳主进程）', () => {
+  for (const [source, file] of [
+    ["import { render } from '../client-src/lib/model-helpers.js';", 'shell/main.mjs'],
+    ["import { x } from '../client-src/ui/tree.js';", 'host/stream.js'],
+    ["import { app } from '../../shell/main.mjs';", 'client-src/ui/tree.js'],
+    ["import { x } from '../app/main.mjs';", 'host/stream.js'],
+    ["import { x } from '../node_modules/ws/index.js';", 'host/stream.js'],
+  ]) {
+    assert.equal(layerViolations(source, file).length, 1, `${file}: ${source}`);
+  }
+});
+
+test('LAYERS 变异：转义 / 模板 / file: URL 换写法也红', () => {
+  for (const source of [
+    String.raw`await import('\u002e\u002e/client-src/lib/transport.js');`,
+    'await import(`../${"client-src"}/lib/transport.js`);',
+    `await import('${fileUrlOf('client-src/lib/transport.js')}');`,
+  ]) {
+    assert.equal(layerViolations(source, 'shell/main.mjs').length, 1, source);
+  }
+});
+
+test('LAYERS：登记的两条反向边绿，豁免不外溢到别的文件', () => {
+  assert.deepEqual(
+    layerViolations("import { SHELL_TOKENS } from '../../shell/tokens.mjs';", 'client-src/lib/shell-tokens.js'),
+    [],
+    '令牌桥读壳的取值表是登记过的唯一一条 client-src → shell 边',
+  );
+  assert.deepEqual(
+    layerViolations("import { assertRootToken } from '../app/announce.mjs';", 'host/client-registry.js'),
+    [],
+    '令牌形状单源是登记过的唯一一条 host → app 边',
+  );
+  assert.equal(
+    layerViolations("import { SHELL_TOKENS } from '../../shell/tokens.mjs';", 'client-src/ui/tree.js').length,
+    1,
+    '豁免只对写死的那一个文件对生效',
+  );
+  assert.equal(
+    layerViolations("import { assertRootToken } from '../app/announce.mjs';", 'host/serial-service.js').length,
+    1,
+    '豁免只对写死的那一个文件对生效',
+  );
 });
