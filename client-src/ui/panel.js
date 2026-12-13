@@ -449,14 +449,25 @@ function openShellNewSession(connectionSeam, start = null) {
 
 /**
  * U29：P6 关闭主机的装配（模块级一份）。⏻ 与窗口 × 进的是**同一份**状态机——窗口 × 由
- * `shell/main.mjs`（U24 钩子）拦下来后调 `open`，与 ⏻ 完全同一条路；这里只做 ⏻ 的挂载。
+ * `shell/main.mjs`（U24 钩子）决定成「一起关」之后，经 preload 的 `io-workbench:window`
+ * 通道把同一个入口交过来。
  *
- * `closeWindow` 由壳注入（有 `window.close` 才给）：`host.stopped` 之后才调它（F9 步 5）。
+ * 两个本机出口都走 preload 的窗口命令，**不走** `/rpc`：关窗口与最小化不是主机动作。
  */
 let shellShutdown = null;
 
-function shellShutdownSurface(connectionSeam, closeWindow) {
-  if (shellShutdown === null) shellShutdown = createShutdownSurface({ connectionSeam, onCloseRequest: () => closeWindow?.() });
+function shellShutdownSurface(connectionSeam, windowBridge) {
+  if (shellShutdown !== null) return shellShutdown;
+  const windowCommand = windowBridge !== null && typeof windowBridge.windowCommand === 'function'
+    ? (command) => windowBridge.windowCommand(command)
+    : () => {};
+  shellShutdown = createShutdownSurface({
+    connectionSeam,
+    windowBridge,
+    // `host.stopped` 之后才走到这里（F9 步 5）：那是关窗口，不是杀主机。
+    onCloseRequest: () => windowCommand('close'),
+    onWindowCommand: windowCommand,
+  });
   return shellShutdown;
 }
 
@@ -490,16 +501,32 @@ function SerialLogPanel(props) {
     : (props && typeof props.dshSessionId === 'string' && props.dshSessionId !== ''
       ? props.dshSessionId
       : null);
-  // U29：有了接缝才有关主机的界面——没有接缝时 ⏻ 不会假装退出（P6 照样能开，但发不出请求）。
+  // U29：有了接缝才有关主机的界面——没有接缝时 ⏻ 整个不渲染（连"假退出"都不会有）。
   const quittingSeam = shellSeam !== null && typeof shellSeam.rpc === 'function' ? shellSeam : null;
-  const quittingSurface = quittingSeam === null ? null : shellShutdownSurface(quittingSeam, () => {
-    // `host.stopped` 之后才走到这里（F9 步 5）：壳里 `window.close` 是窗口关闭，不是杀主机。
-    if (typeof window !== 'undefined' && typeof window.close === 'function') window.close();
-  });
+  // 窗口 × 与窗口动作走 preload 的本地通道（U29）：主进程把 × 决定成「一起关」时经它开 P6。
+  const windowBridge = props !== null && typeof props === 'object'
+    && props.windowBridge !== null && typeof props.windowBridge === 'object'
+    && typeof props.windowBridge.onWindowEvent === 'function'
+    ? props.windowBridge
+    : null;
+  const quittingSurface = quittingSeam === null ? null : shellShutdownSurface(quittingSeam, windowBridge);
+  const quitActions = quittingSurface === null ? null : {
+    cancel: () => quittingSurface.model.cancel(),
+    quit: () => { void quittingSurface.model.requestShutdown(); },
+    // 失败后的 [重试]：同一个出口重新发起（从剩余会话继续由主机负责）。
+    retry: () => { void quittingSurface.model.requestShutdown(); },
+    // P12 的 [退出]：应用自己的退出口，走本机窗口命令，不碰主机。
+    dismiss: () => quittingSurface.dismiss(),
+  };
   useEffectSafe(() => {
     // 事件面只在挂了关主机界面时才订阅：首帧 `sessions.reset` 就是剪断范围。
     if (quittingSurface === null) return undefined;
     return quittingSurface.subscribeEvents();
+  }, [quittingSurface]);
+  useEffectSafe(() => {
+    // 窗口 × 的入口由主进程交过来（同一个 P6 状态机）。
+    if (quittingSurface === null) return undefined;
+    return quittingSurface.subscribeWindow();
   }, [quittingSurface]);
   useEffectSafe(() => {
     // Let the conversation switch paint before the workbench re-scopes itself.
@@ -620,11 +647,6 @@ function SerialLogPanel(props) {
   if (logSnapshot.sendMode === 'cli') appClasses.push('dsl-send-cli');
   // 退出中：整块不透明 55% 且不吃指针事件（UI §4.1 P0「只读」）；弹层浮在上面，它的按钮仍可点。
   if (quitting) appClasses.push('dsl-quitting');
-  const quitActions = {
-    cancel: () => quittingModel.cancel(),
-    quit: () => { void quittingModel.requestShutdown(); },
-    retry: () => { void quittingModel.requestShutdown(); },
-  };
   return h('section', {
     className: 'dsl-panel',
     'aria-label': t('title'),

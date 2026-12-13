@@ -229,16 +229,17 @@ test('close: window x routes to P6, never kills the process silently', async () 
   choices.push('minimize');
   assert.equal(await busy.route(), 'minimize', '收起：不改主机状态');
 
-  // 只有人选了"连主机一起关"才进 S2，且带 `client.kind:'shell'`（S2 的判据）。
+  // 人选了"连主机一起关"才进 S2 的前一步：U29 起这一步是渲染层的同一个 P6 确认，
+  // 路由器只把决定交出去（不在这里卖 `client.kind`，也不在这里发 host.shutdown）。
   const shutdowns = [];
   const killing = createCloseRouter({
     agentSessions: async () => 1,
     askNative: async () => 'shutdown',
-    shutdownHost: async (request) => { shutdowns.push(request); return { ok: true, value: {} }; },
+    shutdownHost: async (request) => { shutdowns.push(request); return true; },
     warn: () => {},
   });
   assert.equal(await killing.route(), 'shutdown');
-  assert.deepEqual(shutdowns[0], { reason: 'window-close', client: { kind: 'shell' } });
+  assert.deepEqual(shutdowns[0], { entry: 'window-close' }, '窗口 × 的「一起关」交给渲染层的 P6（与 ⏻ 同一个确认）');
 
   // 绝不静默杀进程：路由表里没有 kill 这种出口，壳里也没有任何杀进程的调用。
   const source = readFileSync(new URL('../shell/main.mjs', import.meta.url), 'utf8')

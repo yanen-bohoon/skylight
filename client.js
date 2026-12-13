@@ -20588,10 +20588,9 @@ window.__ModuleLoader__.load({
         accepted: false,
       });
       const listeners = new Set();
-      // 计时器的"号"与"句柄"分开存：`setTimeout` 交回的东西不一定是对象（浏览器是数字），
-      // 拿它判 `unref` 会漏，拿它当对象传给 `clearTimeout` 又可能清错。
-      let timerId = null;
-      let timerHandle = null;
+      // 计时器的"号"是装配处给的（浏览器里是数字、Node 里是对象），只用来取消；`unref` 只有在
+      // 它真的是对象时才有，所以照实际交回的东西判，而不是照号判。
+      let timer = null;
 
       const publish = (patch) => {
         snapshot = Object.freeze({ ...snapshot, ...patch });
@@ -20605,27 +20604,22 @@ window.__ModuleLoader__.load({
       };
 
       const clearPending = () => {
-        if (timerId === null) return;
-        if (typeof clearTimer === 'function') clearTimer(timerId);
-        timerId = null;
-        timerHandle = null;
+        if (timer === null) return;
+        if (typeof clearTimer === 'function') clearTimer(timer);
+        timer = null;
       };
 
       const arm = () => {
         clearPending();
         // 0/负数 = 不超时（只给测试用，用来证明"这条用例靠的是真的计时器"）。
         if (!(SHUTDOWN_TIMEOUT_MS > 0)) return;
-        timerId = setTimer(() => {
-          timerId = null;
-          timerHandle = null;
+        timer = setTimer(() => {
+          timer = null;
           // 到点还没收到 `host.stopped`：停在 P12 停止态（F9 步 5），不假装"已退出"。
           if (snapshot.phase === SHUTDOWN_PHASE.stopping) publish({ phase: SHUTDOWN_PHASE.timeout });
         }, SHUTDOWN_TIMEOUT_MS);
-        timerHandle = timerId;
         // 不该让一个空转的计时器吊着进程（浏览器里没有 unref，只在它有的时候调）。
-        if (timerHandle !== null && typeof timerHandle === 'object' && typeof timerHandle.unref === 'function') {
-          timerHandle.unref();
-        }
+        if (timer !== null && typeof timer === 'object' && typeof timer.unref === 'function') timer.unref();
       };
 
       const settle = (next) => {
@@ -20853,10 +20847,17 @@ window.__ModuleLoader__.load({
       const timedOut = phase === SHUTDOWN_PHASE.timeout;
       // 超时与"主机自己报的 shutdown-timeout"是同一件事（§4.3 S4：到点主机也这么收尾）。
       const reason = timedOut || snapshot.stoppedReason === 'shutdown-timeout' ? SHUTDOWN_TEXT.p12Timeout : '';
+      // UI §4.13：`{code} · {message}` 用等宽位原样放错误码与消息。退出超时由壳自己判断（主机还没
+      // 给出错误），所以这里写的是 §4.5 E3 冻结的停止原因 —— 不新造一个 §4.6 之外的宿主错误码。
+      const stopReasonOf = () => (timedOut ? 'shutdown-timeout' : (snapshot.stoppedReason === '' ? 'shutdown' : snapshot.stoppedReason));
+      const codeLine = timedOut
+        ? `${stopReasonOf()} · ${SHUTDOWN_TEXT.p12Timeout}`
+        : messageOf(snapshot.error);
       return h('div', {
         className: 'sh-quit-overlay sh-p12-overlay',
         'data-sh-p12': timedOut ? 'timeout' : 'stopped',
         'data-sh-p12-reason': timedOut ? 'timeout' : (snapshot.stoppedReason ?? ''),
+        'data-sh-p12-code-value': codeLine,
       },
       h('div', { key: 'card', className: 'sh-dialog', role: 'alertdialog', 'aria-label': SHUTDOWN_TEXT.p12Title, style: { ...STYLE.card, ...STYLE.cardP12 } },
         h('div', { key: 'icon', style: { textAlign: 'center', padding: '14px 0 0', font: '28px/1' } }, '⚠'),
@@ -20868,6 +20869,13 @@ window.__ModuleLoader__.load({
             'data-sh-p12-reason-text': 'true',
             style: { marginTop: '6px', color: 'var(--sh-text-1)' },
           }, reason),
+          // UI §4.13 的 `{code} · {message}` 位：位置常在，值可以是错误码或停止原因。
+          h('div', {
+            key: 'code',
+            'data-sh-p12-code': 'true',
+            // 等宽体：错误码和消息要能一眼抄走，不被比例字体揉花。
+            style: { marginTop: '8px', padding: '6px 8px', borderRadius: '6px', background: 'var(--sh-bg-2)', font: 'var(--sh-font-12-mono, 12px/18px ui-monospace, monospace)', wordBreak: 'break-all' },
+          }, codeLine),
         ),
         h('div', { key: 'foot', style: STYLE.foot },
           typeof actions.retry === 'function'
@@ -20989,13 +20997,21 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------------
 
     /**
-     *页面上的单例。`connectionSeam` 就是 `lib/transport.js` 那一份（U23），壳里由面板注入；
-     * 没有接缝时退成"什么也不能连"的那一份，于是 ⏻ 只会停在 P6，不会假装退出。
+     * 页面上的单例。`connectionSeam` 就是 `lib/transport.js` 那一份（U23），壳里由面板注入。
+     *
+     * 窗口 × 与顶栏 ⏻ 进的是**同一个** `model.open`（F9 步 1 / §4.3 S1）：主进程把 × 决定成
+     * 「连主机一起关」之后，经 `windowBridge.onWindowEvent` 把同一个入口交过来——所以两处不可能
+     * 分叉成"两种关窗"。
      *
      * 为什么不在渲染层自己拼 `host.status`：P0 只读要的是**主机说的**状态，不是壳猜的；
      * 剪断范围也必须是主机的会话投影，否则弹层会数错人。
      */
-    function createShutdownSurface({ connectionSeam = null, onCloseRequest = () => {} } = {}) {
+    function createShutdownSurface({
+      connectionSeam = null,
+      windowBridge = null,
+      onCloseRequest = () => {},
+      onWindowCommand = () => {},
+    } = {}) {
       const kernel = connectionSeam !== null && typeof connectionSeam === 'object'
         && typeof connectionSeam.rpc === 'function' && typeof connectionSeam.events === 'function'
         ? connectionSeam
@@ -21012,6 +21028,12 @@ window.__ModuleLoader__.load({
         onCloseRequest(request);
       });
 
+      /** 窗口 × 的「一起关」：进的是与 ⏻ 同一个确认（入口名只决定 `entry` 字段）。 */
+      const windowClose = () => {
+        model.open({ entry: SHUTDOWN_ENTRY.windowClose });
+        return model.getSnapshot();
+      };
+
       return Object.freeze({
         model,
 
@@ -21019,6 +21041,29 @@ window.__ModuleLoader__.load({
         enter(entry = SHUTDOWN_ENTRY.power) {
           if (entry === SHUTDOWN_ENTRY.power && model.getSnapshot().hostState === 'starting') return model.getSnapshot();
           return model.open({ entry });
+        },
+
+        /** 窗口 × 的入口（主进程序经 `io-workbench:window` 交过来）。 */
+        windowClose,
+
+        /** 订阅主进程序发来的窗口事件（只有一条：窗口 × 决定进 P6）。 */
+        subscribeWindow() {
+          if (windowBridge === null || typeof windowBridge !== 'object' || typeof windowBridge.onWindowEvent !== 'function') {
+            return () => {};
+          }
+          return windowBridge.onWindowEvent((message) => {
+            if (message === null || typeof message !== 'object' || message.action !== 'open-shutdown-confirm') return;
+            windowClose();
+          });
+        },
+
+        /** P12 的 [退出] / P6 收起：只走本机窗口命令，**不**碰主机（关主机只有 `host.shutdown`）。 */
+        minimize() {
+          onWindowCommand('minimize');
+        },
+
+        dismiss() {
+          onWindowCommand('close');
         },
 
         /** 首次可用时问一次主机：`host.status` 的 `sessions` 就是剪断范围的来源（§4.4 A）。 */
@@ -21524,14 +21569,25 @@ window.__ModuleLoader__.load({
 
     /**
      * U29：P6 关闭主机的装配（模块级一份）。⏻ 与窗口 × 进的是**同一份**状态机——窗口 × 由
-     * `shell/main.mjs`（U24 钩子）拦下来后调 `open`，与 ⏻ 完全同一条路；这里只做 ⏻ 的挂载。
+     * `shell/main.mjs`（U24 钩子）决定成「一起关」之后，经 preload 的 `io-workbench:window`
+     * 通道把同一个入口交过来。
      *
-     * `closeWindow` 由壳注入（有 `window.close` 才给）：`host.stopped` 之后才调它（F9 步 5）。
+     * 两个本机出口都走 preload 的窗口命令，**不走** `/rpc`：关窗口与最小化不是主机动作。
      */
     let shellShutdown = null;
 
-    function shellShutdownSurface(connectionSeam, closeWindow) {
-      if (shellShutdown === null) shellShutdown = createShutdownSurface({ connectionSeam, onCloseRequest: () => closeWindow?.() });
+    function shellShutdownSurface(connectionSeam, windowBridge) {
+      if (shellShutdown !== null) return shellShutdown;
+      const windowCommand = windowBridge !== null && typeof windowBridge.windowCommand === 'function'
+        ? (command) => windowBridge.windowCommand(command)
+        : () => {};
+      shellShutdown = createShutdownSurface({
+        connectionSeam,
+        windowBridge,
+        // `host.stopped` 之后才走到这里（F9 步 5）：那是关窗口，不是杀主机。
+        onCloseRequest: () => windowCommand('close'),
+        onWindowCommand: windowCommand,
+      });
       return shellShutdown;
     }
 
@@ -21565,16 +21621,32 @@ window.__ModuleLoader__.load({
         : (props && typeof props.dshSessionId === 'string' && props.dshSessionId !== ''
           ? props.dshSessionId
           : null);
-      // U29：有了接缝才有关主机的界面——没有接缝时 ⏻ 不会假装退出（P6 照样能开，但发不出请求）。
+      // U29：有了接缝才有关主机的界面——没有接缝时 ⏻ 整个不渲染（连"假退出"都不会有）。
       const quittingSeam = shellSeam !== null && typeof shellSeam.rpc === 'function' ? shellSeam : null;
-      const quittingSurface = quittingSeam === null ? null : shellShutdownSurface(quittingSeam, () => {
-        // `host.stopped` 之后才走到这里（F9 步 5）：壳里 `window.close` 是窗口关闭，不是杀主机。
-        if (typeof window !== 'undefined' && typeof window.close === 'function') window.close();
-      });
+      // 窗口 × 与窗口动作走 preload 的本地通道（U29）：主进程把 × 决定成「一起关」时经它开 P6。
+      const windowBridge = props !== null && typeof props === 'object'
+        && props.windowBridge !== null && typeof props.windowBridge === 'object'
+        && typeof props.windowBridge.onWindowEvent === 'function'
+        ? props.windowBridge
+        : null;
+      const quittingSurface = quittingSeam === null ? null : shellShutdownSurface(quittingSeam, windowBridge);
+      const quitActions = quittingSurface === null ? null : {
+        cancel: () => quittingSurface.model.cancel(),
+        quit: () => { void quittingSurface.model.requestShutdown(); },
+        // 失败后的 [重试]：同一个出口重新发起（从剩余会话继续由主机负责）。
+        retry: () => { void quittingSurface.model.requestShutdown(); },
+        // P12 的 [退出]：应用自己的退出口，走本机窗口命令，不碰主机。
+        dismiss: () => quittingSurface.dismiss(),
+      };
       useEffectSafe(() => {
         // 事件面只在挂了关主机界面时才订阅：首帧 `sessions.reset` 就是剪断范围。
         if (quittingSurface === null) return undefined;
         return quittingSurface.subscribeEvents();
+      }, [quittingSurface]);
+      useEffectSafe(() => {
+        // 窗口 × 的入口由主进程交过来（同一个 P6 状态机）。
+        if (quittingSurface === null) return undefined;
+        return quittingSurface.subscribeWindow();
       }, [quittingSurface]);
       useEffectSafe(() => {
         // Let the conversation switch paint before the workbench re-scopes itself.
@@ -21695,11 +21767,6 @@ window.__ModuleLoader__.load({
       if (logSnapshot.sendMode === 'cli') appClasses.push('dsl-send-cli');
       // 退出中：整块不透明 55% 且不吃指针事件（UI §4.1 P0「只读」）；弹层浮在上面，它的按钮仍可点。
       if (quitting) appClasses.push('dsl-quitting');
-      const quitActions = {
-        cancel: () => quittingModel.cancel(),
-        quit: () => { void quittingModel.requestShutdown(); },
-        retry: () => { void quittingModel.requestShutdown(); },
-      };
       return h('section', {
         className: 'dsl-panel',
         'aria-label': t('title'),
