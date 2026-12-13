@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClientRegistry, clientTokenOf } from '../host/client-registry.js';
-import { SCOPE_REQUIRED_CODE, TOKEN_HEADER } from '../host/protocol.js';
+import { createHostServer } from '../host/host-server.js';
+import { ENDPOINTS, SCOPE_REQUIRED_CODE, TOKEN_HEADER } from '../host/protocol.js';
 import { createActionDispatcher } from '../host/actions.js';
 
 /**
@@ -185,5 +186,99 @@ test('scope: assembly: the action layer never filters arrays and never caches a 
   // 作用域只在一处现取：请求入口调过 `authorize`（`scopeOf` 只在注册表内部被问，动作层不自己解）。
   assert.ok(source.includes('clientRegistry.authorize('), '请求入口必须经唯一授权点 take 作用域');
   assert.equal(source.includes('.scopeOf('), false, '动作层不另调 scopeOf：那是第二条判据');
+});
+
+/* ────────────── U22：stdio 代理换出的项目级令牌（§9.3 ①②） ────────────── */
+
+/**
+ * 真 HTTP 的主机：`/client/register` 与 `/rpc` 走生产装配（注册表 + 分派器），只有会话服务
+ * 是桩——这两条用例问的是"令牌能不能加宽作用域"，不是设备。
+ */
+async function startScopedHost(t) {
+  const clients = new ClientRegistry({ rootToken: rootToken() });
+  const listed = [
+    { id: 'serial-a-1', project: 'C:/work/a', sessionType: 'serial', state: 'open' },
+    { id: 'serial-b-1', project: 'C:/work/b', sessionType: 'serial', state: 'open' },
+  ];
+  const service = {
+    // 服务侧按 scope 筛：动作层拿到的永远已经是本项目那一份。
+    listSessions: ({ scope } = {}) => (scope?.level === 'global'
+      ? listed
+      : listed.filter((entry) => entry.project === scope?.projectKey)),
+  };
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service, host: {} } });
+  const host = createHostServer({ dispatcher, clientRegistry: clients });
+  const port = await host.listen();
+  t.after(() => host.close());
+  return { clients, base: `http://127.0.0.1:${port}` };
+}
+
+/** 代理启动时做的那一件事：root token → `kind:'mcp'` 的项目级令牌。 */
+async function mcpProjectToken(base, rootTokenValue, project) {
+  const response = await fetch(`${base}${ENDPOINTS.CLIENT_REGISTER}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: rootTokenValue },
+    body: JSON.stringify({ kind: 'mcp', project, agent: 'u22', pid: 4242 }),
+  });
+  const payload = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(payload));
+  assert.deepEqual(payload.scope, { level: 'project', projectKey: project });
+  return payload.token;
+}
+
+/** 带令牌的一次 `/rpc`（`client.kind:'mcp'` 只作分类，权限由令牌定）。 */
+async function postRpc(base, token, action, params = {}) {
+  const response = await fetch(`${base}${ENDPOINTS.RPC}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
+    body: JSON.stringify({ action, params, client: { kind: 'mcp', pid: 4242 } }),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+test('mcp: project token asking level global gets session/scope-required', async (t) => {
+  const { clients, base } = await startScopedHost(t);
+  const token = await mcpProjectToken(base, clients.rootToken, 'C:/work/a');
+
+  // ① 提示自报 global：越权，不是参数错（§4.1 K3 第 3 条 / §9.3 ①）。
+  const denied = await postRpc(base, token, 'host.status', { scope: { level: 'global' } });
+  assert.equal(denied.status, 400, '越权是领域失败，不是 401（令牌本身有效）');
+  assert.equal(denied.body.error.code, SCOPE_REQUIRED_CODE);
+  assert.equal(denied.body.error.code, 'session/scope-required');
+
+  // ② 同一把令牌不提 level：作用域仍是注册时定死的 project，也只看到那个项目。
+  const allowed = await postRpc(base, token, 'host.status', {});
+  assert.equal(allowed.body.ok, true, JSON.stringify(allowed.body.error));
+  assert.deepEqual(allowed.body.value.sessions.map((entry) => entry.id), ['serial-a-1']);
+});
+
+test('mcp: token bound to A passing projectKey B sees only A and gets session/scope-required for B', async (t) => {
+  const { clients, base } = await startScopedHost(t);
+  const token = await mcpProjectToken(base, clients.rootToken, 'C:/work/a');
+
+  // ① 提示写 B：三条写法都越权，`params` 里的提示一条都加不宽作用域（§9.3 ②）。
+  for (const hint of [
+    { projectKey: 'C:/work/b' },
+    { scope: { projectKey: 'C:/work/b' } },
+    { scope: { level: 'project', projectKey: 'C:/work/b' } },
+  ]) {
+    const denied = await postRpc(base, token, 'sessions.list', hint);
+    assert.equal(denied.status, 400, `hint ${JSON.stringify(hint)}`);
+    assert.equal(denied.body.error.code, SCOPE_REQUIRED_CODE, `hint ${JSON.stringify(hint)}`);
+  }
+
+  // ② 提示写自己那个项目：放行，而拿到的仍是绑定值那一份。
+  const seenA = await postRpc(base, token, 'sessions.list', { projectKey: 'C:/work/a' });
+  assert.equal(seenA.body.ok, true, JSON.stringify(seenA.body.error));
+  assert.equal(seenA.body.value.projectKey, 'C:/work/a');
+  assert.deepEqual(seenA.body.value.sessions.map((entry) => entry.project), ['C:/work/a']);
+
+  // ③ 不提提示也只看到 A：作用域来自令牌，不来自 payload 缺省。
+  const bare = await postRpc(base, token, 'host.status', {});
+  assert.deepEqual(bare.body.value.sessions.map((entry) => entry.id), ['serial-a-1']);
+
+  // ④ 对照：root token（壳）看得到两条——上面对 A 的"只看得到一条"不是服务空的假象。
+  const shell = await postRpc(base, clients.rootToken, 'host.status', {});
+  assert.equal(shell.body.value.sessions.length, 2);
 });
 
