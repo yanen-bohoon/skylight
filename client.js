@@ -12810,6 +12810,14 @@ window.__ModuleLoader__.load({
       color: var(--dsl-heading-muted);
       font: 400 11px/14px var(--dsl-font-heading);
     }
+    /* 工具栏上的「查看完整日志」不许被压扁：窄宽度下让标题自己去省略。 */
+    .dsl-history-detail-head .dsl-btn.dsl-small { flex: none; }
+    /* 头行里的占位符负责把「查看完整日志」推到行尾（右对齐），标题/徽标/HEX 仍靠左。 */
+    .dsl-history-detail-head .dsl-spacer { flex: 1; }
+    /* 一行放不下时头行自己换行：按钮带 margin-left:auto，换到第二行仍靠右，
+       不会越过弹层右边缘被裁掉；宽屏放得下就不换行，位置不变。 */
+    .dsl-history-detail-head { flex-wrap: wrap; }
+    .dsl-history-detail-head .dsl-history-log-open { margin-left: auto; }
     .dsl-switch-field { display: flex; align-items: center; gap: 6px; flex: none; }
     .dsl-switch-label { color: var(--dsl-muted); font-size: 11px; }
     .dsl-history-list {
@@ -17896,11 +17904,11 @@ window.__ModuleLoader__.load({
      * 同名会话重启一次就多一个目录，它们**是不同的一次记录**，必须分别显示、分别打开；
      * 只按 sessionId 合并会把旧的那份藏起来。
      */
-    function renderLogStatusRows(t, rows, logModel) {
+    function renderLogStatusRows(t, rows) {
       if (!Array.isArray(rows) || rows.length === 0) return null;
+      // 落盘状态行只报状态；「查看完整日志」入口收口到右侧日志区工具栏，左列不再放按钮。
       return h('div', { className: 'dsl-log-status-rows', 'data-dsl-log-rows': 'true' },
         rows.map((row) => {
-          const canOpen = row.status.state === 'archived';
           return h('div', {
             key: row.directoryName,
             className: 'dsl-log-status-row',
@@ -17910,20 +17918,6 @@ window.__ModuleLoader__.load({
             h('span', { className: logStatusClass(row.status), title: logStatusText(t, row.status) },
               logStatusText(t, row.status)),
             h('span', { className: 'dsl-log-status-dir' }, row.directoryName),
-            h('span', { className: 'dsl-spacer' }),
-            canOpen
-              ? h('button', {
-                type: 'button',
-                className: 'dsl-btn dsl-small',
-                'data-dsl-action': 'log-view-open',
-                'data-dsl-log-dir': row.directoryName,
-                onClick: () => { void logModel.openLogViewer({
-                  sessionId: row.sessionId,
-                  directoryName: row.directoryName,
-                  title: row.directoryName,
-                }); },
-              }, t('logViewOpen'))
-              : null,
           );
         }),
       );
@@ -17984,6 +17978,10 @@ window.__ModuleLoader__.load({
           : '');
       const hexKeys = Array.isArray(browser.hexKeys) ? browser.hexKeys : [];
       const isHex = key => hexKeys.includes(key);
+      // 「查看完整日志」全弹层只此一处：放在右侧日志区工具栏，打开当前选中会话
+      // 最新一个仍有文件的目录（`archiveRowsFor` 已按 directoryIndex 降序）。
+      const selectedArchiveRows = selected === null ? [] : (logModel.archiveRowsFor?.(selected) ?? []);
+      const openableRow = selectedArchiveRows.find(row => row.status.state === 'archived') ?? null;
       const renderHistoryEntry = entry => h('div', {
         key: entry.key,
         className: `dsl-history-entry${entry.key === browser.selectedKey ? ' dsl-active' : ''}`,
@@ -17994,7 +17992,7 @@ window.__ModuleLoader__.load({
           h('b', null, entryTitle(entry)),
           h('span', null, entryMeta(entry)),
           // 落盘状态直接挂在历史行上：每个目录一行，`~n` 不会被合并掉。
-          renderLogStatusRows(t, logModel.archiveRowsFor?.(entry) ?? [], logModel),
+          renderLogStatusRows(t, logModel.archiveRowsFor?.(entry) ?? []),
         ),
         h('span', {
           className: 'dsl-history-badge',
@@ -18090,7 +18088,6 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsl-history-detail' },
               h('div', { className: 'dsl-history-detail-head' },
                 h('span', { className: 'dsl-history-detail-title' }, selected === null ? '' : entryTitle(selected)),
-                h('span', { className: 'dsl-spacer' }),
                 selected === null
                   ? null
                   : h('span', {
@@ -18112,6 +18109,23 @@ window.__ModuleLoader__.load({
                       onClick: () => logModel.toggleHistoryHex(selected.key),
                     }, h('span', { className: 'dsl-switch-knob' })),
                   ),
+                // 「查看完整日志」唯一入口：与日志区头行同一行、右对齐（标题/徽标/HEX
+                // 仍靠左，与改前一致），点击打开当前会话最新有文件的目录。
+                h('span', { className: 'dsl-spacer' }),
+                openableRow === null
+                  ? null
+                  : h('button', {
+                    type: 'button',
+                    className: 'dsl-btn dsl-small dsl-history-log-open',
+                    'data-dsl-action': 'log-view-open',
+                    'data-dsl-log-dir': openableRow.directoryName,
+                    title: t('logViewOpen'),
+                    onClick: () => { void logModel.openLogViewer({
+                      sessionId: openableRow.sessionId,
+                      directoryName: openableRow.directoryName,
+                      title: openableRow.directoryName,
+                    }); },
+                  }, t('logViewOpen')),
               ),
               h('div', { className: 'dsl-history-viewport', 'data-dsl-history-content': 'true' }, rightPane),
             ),

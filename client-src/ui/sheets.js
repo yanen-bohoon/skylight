@@ -683,11 +683,11 @@ function renderPruneNotice(t, browser) {
  * 同名会话重启一次就多一个目录，它们**是不同的一次记录**，必须分别显示、分别打开；
  * 只按 sessionId 合并会把旧的那份藏起来。
  */
-function renderLogStatusRows(t, rows, logModel) {
+function renderLogStatusRows(t, rows) {
   if (!Array.isArray(rows) || rows.length === 0) return null;
+  // 落盘状态行只报状态；「查看完整日志」入口收口到右侧日志区工具栏，左列不再放按钮。
   return h('div', { className: 'dsl-log-status-rows', 'data-dsl-log-rows': 'true' },
     rows.map((row) => {
-      const canOpen = row.status.state === 'archived';
       return h('div', {
         key: row.directoryName,
         className: 'dsl-log-status-row',
@@ -697,20 +697,6 @@ function renderLogStatusRows(t, rows, logModel) {
         h('span', { className: logStatusClass(row.status), title: logStatusText(t, row.status) },
           logStatusText(t, row.status)),
         h('span', { className: 'dsl-log-status-dir' }, row.directoryName),
-        h('span', { className: 'dsl-spacer' }),
-        canOpen
-          ? h('button', {
-            type: 'button',
-            className: 'dsl-btn dsl-small',
-            'data-dsl-action': 'log-view-open',
-            'data-dsl-log-dir': row.directoryName,
-            onClick: () => { void logModel.openLogViewer({
-              sessionId: row.sessionId,
-              directoryName: row.directoryName,
-              title: row.directoryName,
-            }); },
-          }, t('logViewOpen'))
-          : null,
       );
     }),
   );
@@ -771,6 +757,10 @@ export function renderHistoryBrowser(t, snapshot, logModel) {
       : '');
   const hexKeys = Array.isArray(browser.hexKeys) ? browser.hexKeys : [];
   const isHex = key => hexKeys.includes(key);
+  // 「查看完整日志」全弹层只此一处：放在右侧日志区工具栏，打开当前选中会话
+  // 最新一个仍有文件的目录（`archiveRowsFor` 已按 directoryIndex 降序）。
+  const selectedArchiveRows = selected === null ? [] : (logModel.archiveRowsFor?.(selected) ?? []);
+  const openableRow = selectedArchiveRows.find(row => row.status.state === 'archived') ?? null;
   const renderHistoryEntry = entry => h('div', {
     key: entry.key,
     className: `dsl-history-entry${entry.key === browser.selectedKey ? ' dsl-active' : ''}`,
@@ -781,7 +771,7 @@ export function renderHistoryBrowser(t, snapshot, logModel) {
       h('b', null, entryTitle(entry)),
       h('span', null, entryMeta(entry)),
       // 落盘状态直接挂在历史行上：每个目录一行，`~n` 不会被合并掉。
-      renderLogStatusRows(t, logModel.archiveRowsFor?.(entry) ?? [], logModel),
+      renderLogStatusRows(t, logModel.archiveRowsFor?.(entry) ?? []),
     ),
     h('span', {
       className: 'dsl-history-badge',
@@ -877,7 +867,6 @@ export function renderHistoryBrowser(t, snapshot, logModel) {
         h('div', { className: 'dsl-history-detail' },
           h('div', { className: 'dsl-history-detail-head' },
             h('span', { className: 'dsl-history-detail-title' }, selected === null ? '' : entryTitle(selected)),
-            h('span', { className: 'dsl-spacer' }),
             selected === null
               ? null
               : h('span', {
@@ -899,6 +888,23 @@ export function renderHistoryBrowser(t, snapshot, logModel) {
                   onClick: () => logModel.toggleHistoryHex(selected.key),
                 }, h('span', { className: 'dsl-switch-knob' })),
               ),
+            // 「查看完整日志」唯一入口：与日志区头行同一行、右对齐（标题/徽标/HEX
+            // 仍靠左，与改前一致），点击打开当前会话最新有文件的目录。
+            h('span', { className: 'dsl-spacer' }),
+            openableRow === null
+              ? null
+              : h('button', {
+                type: 'button',
+                className: 'dsl-btn dsl-small dsl-history-log-open',
+                'data-dsl-action': 'log-view-open',
+                'data-dsl-log-dir': openableRow.directoryName,
+                title: t('logViewOpen'),
+                onClick: () => { void logModel.openLogViewer({
+                  sessionId: openableRow.sessionId,
+                  directoryName: openableRow.directoryName,
+                  title: openableRow.directoryName,
+                }); },
+              }, t('logViewOpen')),
           ),
           h('div', { className: 'dsl-history-viewport', 'data-dsl-history-content': 'true' }, rightPane),
         ),

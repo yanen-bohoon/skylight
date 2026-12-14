@@ -1415,6 +1415,14 @@ export const PANEL_CSS = `.dsl-panel {
   color: var(--dsl-heading-muted);
   font: 400 11px/14px var(--dsl-font-heading);
 }
+/* 工具栏上的「查看完整日志」不许被压扁：窄宽度下让标题自己去省略。 */
+.dsl-history-detail-head .dsl-btn.dsl-small { flex: none; }
+/* 头行里的占位符负责把「查看完整日志」推到行尾（右对齐），标题/徽标/HEX 仍靠左。 */
+.dsl-history-detail-head .dsl-spacer { flex: 1; }
+/* 一行放不下时头行自己换行：按钮带 margin-left:auto，换到第二行仍靠右，
+   不会越过弹层右边缘被裁掉；宽屏放得下就不换行，位置不变。 */
+.dsl-history-detail-head { flex-wrap: wrap; }
+.dsl-history-detail-head .dsl-history-log-open { margin-left: auto; }
 .dsl-switch-field { display: flex; align-items: center; gap: 6px; flex: none; }
 .dsl-switch-label { color: var(--dsl-muted); font-size: 11px; }
 .dsl-history-list {

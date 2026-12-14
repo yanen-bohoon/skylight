@@ -104,8 +104,29 @@ test('item27 界面 · 历史列表每个会话目录一行落盘状态，~n 不
   );
   for (const row of rows) assert.equal(row.props['data-dsl-log-state'], 'archived');
   const openButtons = findAll(tree, node => node.props?.['data-dsl-action'] === 'log-view-open');
-  assert.equal(openButtons.length, 2, '每个有文件的目录都能点开「查看完整日志」');
-  assert.equal(flattenText(openButtons[0]).includes('查看完整日志'), true);
+  assert.equal(openButtons.length, 1, '「查看完整日志」全弹层只保留 1 个入口');
+  // 唯一入口在右侧日志区工具栏（detail head），不在左列会话行上。
+  const detailHead = findAll(tree, node => typeof node.props?.className === 'string'
+    && node.props.className.split(/\s+/).includes('dsl-history-detail-head'))[0];
+  assert.ok(detailHead, '右侧日志区工具栏必须存在');
+  const headButton = findAll(detailHead, node => node.props?.['data-dsl-action'] === 'log-view-open')[0];
+  assert.ok(headButton, '「查看完整日志」按钮要放在右侧日志区顶部工具栏');
+  assert.equal(flattenText(headButton).includes('查看完整日志'), true);
+  // 打开的是最新一个仍有文件的目录（archiveRowsFor 按 directoryIndex 降序）。
+  assert.equal(headButton.props['data-dsl-log-dir'], 'serial-log-1~2');
+  for (const row of rows) {
+    assert.equal(
+      findAll(row, node => node.props?.['data-dsl-action'] === 'log-view-open').length,
+      0,
+      '左列落盘状态行上不再放「查看完整日志」按钮',
+    );
+  }
+  // 行为不变：点击工具栏上的按钮，仍按原参数打开完整日志查看器。
+  headButton.props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const viewer = findAll(renderPanel(booted).tree,
+    node => node.props?.['data-dsl-log-viewer'] === 'serial-log-1~2')[0];
+  assert.ok(viewer, '点击后按目录名打开完整日志查看器');
 });
 
 test('item27 界面 · 没有落盘记录时显示「无记录」，不冒充「无文件」', async () => {
