@@ -36,5 +36,11 @@
 
 ## 五、待 owner
 
-- **MCP 服务器验收**（item 45）：按 owner 原话「全部完成后进行，我盯流程」，37/37 已完成，**等 owner 放行**再动 MCP 工具面注册与宿主联调。
+- **MCP 服务器验收**（item 45）：owner 2026-12-14 放行「现在开始」，验收已实机执行：
+  主机冷启动、发现文件、stdio 代理 9 工具、HTTP `/mcp`（带令牌可用/无令牌 401）、
+  真实 agent 调用 `serial_status`、优雅关机清理全部通过；无 COM 设备、SSH 端口未开两项
+  环境限制已如实记录。详见 `deliverables/U-MCP-工具面-验收记录.md`。
+- Orca `bot tools` 的 stdio 注入在本机版本上不可用（`Executable not found in $PATH: stdio`，
+  上游兼容性缺口，服务器本身已验证可用）；bot 目录改用项目级 `.mcp.json` 接入，
+  下一个 bot 会话生效。见验收记录第六、五节。
 - U38 已取消：不再安排退役类改动；如将来要动旧入口，先问 owner。
