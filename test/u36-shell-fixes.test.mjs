@@ -127,10 +127,10 @@ test('B5: shell-wiring 的默认退避定时器是闭包调用（重连不会停
 });
 
 // ---------------------------------------------------------------------------
-// B8：弹层圆角 16 / 外框 .5px
+// B8：弹层圆角（0041 起 28 / radius-panel）与 elevation
 // ---------------------------------------------------------------------------
 
-test('B8: 所有弹层卡片用 --sh-radius-5（16）而不是 10px / 8px 字面量', () => {
+test('B8: 所有弹层卡片用令牌圆角，P3/P6/P7/P12 用 radius-panel + elevation-prominent', () => {
   for (const [file, label] of [
     ['client-src/ui/shutdown.js', 'P6/P12'],
     ['client-src/ui/uncat-prune.js', 'P7'],
@@ -140,24 +140,27 @@ test('B8: 所有弹层卡片用 --sh-radius-5（16）而不是 10px / 8px 字面
     const source = read(file);
     assert.ok(!/borderRadius: '10px'/.test(source), `${label} 不许再写死 10px 的卡片圆角`);
   }
-  for (const file of ['client-src/ui/shutdown.js', 'client-src/ui/uncat-prune.js', 'client-src/ui/rename.js']) {
-    assert.match(read(file), /borderRadius: 'var\(--sh-radius-5\)'/, `${file} 的卡片圆角必须取令牌`);
+  for (const file of ['client-src/ui/shutdown.js', 'client-src/ui/uncat-prune.js', 'client-src/ui/new-session.js']) {
+    const source = read(file);
+    assert.match(source, /borderRadius: 'var\(--sh-radius-panel\)'/, `${file} 的卡片圆角必须取 --sh-radius-panel`);
+    assert.match(source, /boxShadow: 'var\(--sh-elevation-prominent\)'/, `${file} 的卡片高度必须取 --sh-elevation-prominent`);
   }
-  // P3 原本就是 16（字面量），保留；C14 菜单的 8px 是 S15 的另一条规则，不在弹层口径里。
-  assert.match(read('client-src/ui/new-session.js'), /borderRadius: '16px'/, 'P3 卡片保持 16');
-  // 外框仍是 .5px（hairline），不许被顺手改成 1px。
-  assert.ok(read('client-src/ui/shutdown.js').includes("border: '.5px solid var(--sh-border-2)'"), 'P6/P12 外框 .5px');
-  assert.ok(read('client-src/ui/uncat-prune.js').includes("border: '.5px solid var(--sh-border-2)'"), 'P7 外框 .5px');
+  // P4 重命名卡片不在 0041 的 28px 口径里，仍取既有的 16px 令牌。
+  assert.match(read('client-src/ui/rename.js'), /borderRadius: 'var\(--sh-radius-5\)'/, 'P4 重命名卡片保持 --sh-radius-5');
+  // 外框由 elevation 的 0.5px 描边承担（与面板 .dsl-sheet 同款），不再自写 1px/0.5px border。
+  assert.ok(read('client-src/ui/shutdown.js').includes("border: '0'"), 'P6/P12 卡片不再自写边框');
+  assert.ok(read('client-src/ui/uncat-prune.js').includes("border: '0'"), 'P7 卡片不再自写边框');
 });
 
-test('B8: 渲染出来的 P6 卡片圆角就是 --sh-radius-5', () => {
+test('B8: 渲染出来的 P6 卡片圆角就是 --sh-radius-panel', () => {
   const controller = createShutdownController({ rpc: async () => ({ ok: true, value: {} }) });
   controller.open({ sessions: [], hostState: 'running' });
   const sheet = renderShutdownSheet(controller.getSnapshot(), { h, actions: {} });
   const card = findNode(sheet, (node) => node.props?.className === 'sh-dialog');
   assert.ok(card, 'P6 卡片存在');
-  assert.equal(card.props.style.borderRadius, 'var(--sh-radius-5)');
-  assert.equal(card.props.style.border, '.5px solid var(--sh-border-2)');
+  assert.equal(card.props.style.borderRadius, 'var(--sh-radius-panel)');
+  assert.equal(card.props.style.border, '0');
+  assert.equal(card.props.style.boxShadow, 'var(--sh-elevation-prominent)');
   controller.dispose();
 });
 

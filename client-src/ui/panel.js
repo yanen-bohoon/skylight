@@ -810,6 +810,14 @@ function SerialLogPanel(props) {
     && typeof props.shellChrome.setHostChip === 'function'
     ? props.shellChrome
     : null;
+  // 0041：壳外观 store 由加载器交给壳槽（DSH 形态没有）。有它才显示「外观」区并订阅主题。
+  const shellTheme = props !== null && typeof props === 'object'
+    && props.shellTheme !== null && typeof props.shellTheme === 'object'
+    && typeof props.shellTheme.getSnapshot === 'function'
+    && typeof props.shellTheme.subscribe === 'function'
+    && typeof props.shellTheme.setMode === 'function'
+    ? props.shellTheme
+    : null;
   const quitActions = quittingSurface === null ? null : {
     cancel: () => quittingSurface.model.cancel(),
     quit: () => { void quittingSurface.model.requestShutdown(); },
@@ -844,6 +852,11 @@ function SerialLogPanel(props) {
   const useSync = typeof React.useSyncExternalStore === 'function'
     ? React.useSyncExternalStore
     : null;
+  // 0041：订阅外观快照。主题一换就重渲染一次——归档/归属高亮这类在渲染期取色的地方
+  // 因此同步；xterm 自己由文档根属性上的 MutationObserver 重着色。
+  const themeSnapshot = useSync !== null && shellTheme !== null
+    ? useSync(shellTheme.subscribe, shellTheme.getSnapshot)
+    : (shellTheme === null ? null : shellTheme.getSnapshot());
   const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
   const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
   // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
@@ -1083,7 +1096,7 @@ function SerialLogPanel(props) {
     // 0039：设置/过滤/归档/历史/查看器 sheet（黑名单嵌在设置里）挂在 `.dsl-panel-inner`
     // **之外**——容器查询的包含块不再限制它们。壳模式下遮罩由 `.dsl-shell` 提升到视口级；
     // DSH 形态仍是 `.dsl-panel` 内的 absolute 遮罩，范围与改动前一致（只盖面板）。
-    renderSettingsSheet(t, logSnapshot, logModel),
+    renderSettingsSheet(t, logSnapshot, logModel, { shellTheme, themeSnapshot }),
     renderFilterSheet(t, logSnapshot, logModel),
     renderArchiveSheet(t, logSnapshot, logModel),
     renderHistoryBrowser(t, logSnapshot, logModel),

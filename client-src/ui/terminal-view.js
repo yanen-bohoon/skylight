@@ -138,13 +138,13 @@ function SshTerminalView({ t, session, logModel, loadXterm = defaultLoadXterm })
             themeObserver = new MutationObserver(applyTheme);
             themeObserver.observe(document.documentElement, {
               attributes: true,
-              attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-ds-dark-theme'],
+              attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-ds-dark-theme', 'data-sh-theme'],
             });
             const body = document.querySelector('body');
             if (body !== null) {
               themeObserver.observe(body, {
                 attributes: true,
-                attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-ds-dark-theme'],
+                attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-ds-dark-theme', 'data-sh-theme'],
               });
             }
           } catch {

@@ -426,7 +426,7 @@ const STYLE = Object.freeze({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    background: 'rgba(0,0,0,.48)',
+    background: 'var(--sh-scrim)',
     // 0039：面板的设置/过滤/归档/历史/查看器 sheet 也抬到了 dialog 层；P6/P12 与它们同层
     // 且排在面板之后，谁后开谁在上面（弹层之间不再互相盖住）。
     zIndex: 'var(--sh-z-dialog, 30)',
@@ -440,9 +440,10 @@ const STYLE = Object.freeze({
     flexDirection: 'column',
     background: 'var(--sh-bg-1)',
     color: 'var(--sh-text-1)',
-    border: '.5px solid var(--sh-border-2)',
-    // UI §10 硬检查②：弹层卡片一律 --sh-radius-5（16）。写令牌名，不写 10px。
-    borderRadius: 'var(--sh-radius-5)',
+    // 0041：与 DSH 弹层同款——28px 圆角 + elevation-prominent 的 0.5px 描边，卡片不再自写边框。
+    border: '0',
+    borderRadius: 'var(--sh-radius-panel)',
+    boxShadow: 'var(--sh-elevation-prominent)',
     font: 'var(--sh-font-13)',
   },
   cardP12: { width: '420px' },
