@@ -932,6 +932,7 @@ test('the Host plugin registers every exact Fetch route and both upgrade streams
   assert.deepEqual(
     fetchRoutes.map((route) => route.path).sort(),
     [
+      '/api/ports.list',
       '/api/serialLog/logs/prune',
       '/api/serialLog/logs/read',
       '/api/serialLog/logs/sessions',
@@ -982,6 +983,7 @@ test('the Host plugin registers every exact Fetch route and both upgrade streams
     }));
   assert.equal(malformed.status, 400);
   assert.ok(effects.some((entry) => entry.label === 'serial-log: rpc ports/list'));
+  assert.ok(effects.some((entry) => entry.label === 'serial-log: alias rpc ports.list'));
   assert.ok(effects.some((entry) => entry.label === 'serial-log: rpc ssh/terminal/open'));
   assert.ok(effects.some((entry) => entry.label === 'serial-log: stream'));
   assert.ok(effects.some((entry) => entry.label === 'serial-log: ssh terminal stream'));

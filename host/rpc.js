@@ -1,4 +1,5 @@
 import { normalizeSshOptions } from './ssh-options.js';
+import { ACTION_NAMES } from './protocol.js';
 import { GLOBAL_SCOPE, entryVisible, resolveScope } from './project-scope.js';
 import {
   ERROR_CODE_FAMILIES,
@@ -33,6 +34,10 @@ const SSH_PROFILE_ERROR_PREFIXES = Object.freeze(['ssh/']);
 
 export const SERIAL_LOG_ROUTE_PATH = '/api/serialLog/ports/list';
 export const SERIAL_LOG_METHOD = 'serialLog/ports/list';
+
+/** 端口列表的冻结动作名只住在 `host/protocol.js`（G4），这里按族表取一次，不抄字面量。 */
+const PORT_LIST_ACTION = (ACTION_NAMES.RETIRED ?? [])
+  .find(name => name.startsWith('ports') && name.endsWith('.list'));
 
 export const SERIAL_LOG_ROUTES = Object.freeze([
   Object.freeze({
@@ -164,6 +169,22 @@ export const SERIAL_LOG_ROUTES = Object.freeze([
     path: '/api/serialLog/logs/settings',
     method: 'serialLog/logs/settings',
     endpoint: 'logs/settings',
+  }),
+]);
+
+/**
+ * DSH 宿主接受的冻结动作别名（G4 动作表不变，只补一条 DSH Fetch 路由）。
+ *
+ * 客户端端口列表走冻结动作 `ports.list`（`host/protocol.js` 的
+ * `ACTION_NAMES.RETIRED`），而 DSH 路由表里的对应端点叫 `serialLog/ports/list`。
+ * 0.3 的 `connection.rpc.call('/api', 'ports.list', …)` 只认已注册的精确路径，
+ * 所以这里单独列一条别名；不并进 `SERIAL_LOG_ROUTES`（那是 26 条冻结清单）。
+ */
+export const SERIAL_LOG_ALIAS_ROUTES = Object.freeze([
+  Object.freeze({
+    path: `/api/${PORT_LIST_ACTION}`,
+    method: PORT_LIST_ACTION,
+    endpoint: 'ports/list',
   }),
 ]);
 
@@ -1210,6 +1231,20 @@ export function createSerialLogRpcHandler({
 }
 
 /**
+ * DSH 0.3 的 `parseConnectionResponse` 要求失败信封的 `error.details` 是 record，
+ * 而冻结契约 §4.1 允许省略 `details`。这只在 DSH Fetch 这一层补齐：`/rpc` 面看到的
+ * 仍是原对象。浅拷贝，绝不原地改 handler 返回的 result（同一对象也会被别处用）。
+ */
+function withDshFailureDetails(result) {
+  if (result === null || typeof result !== 'object' || result.ok !== false) return result;
+  const error = result.error;
+  if (error === null || typeof error !== 'object') return result;
+  const details = error.details;
+  if (details !== null && typeof details === 'object' && !Array.isArray(details)) return result;
+  return { ...result, error: { ...error, details: {} } };
+}
+
+/**
  * Adapt one short-endpoint RPC handler to a Connection exact Fetch route.
  * The client sends `{ type: 'client-request', rpcId, method, payload }`;
  * the response wraps the handler result in the matching server envelope.
@@ -1263,7 +1298,7 @@ export function createSerialLogFetchHandler({
     return Response.json({
       type: 'server-response',
       rpcId: body.rpcId,
-      result,
+      result: withDshFailureDetails(result),
     });
   };
 }

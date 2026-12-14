@@ -255,6 +255,56 @@ export function createTransportSeam(seamKernel) {
   });
 }
 
+/** DSH 宿主的 RPC 通道名：`rpc.call` 把它与动作名拼成 `${channel}/${endpoint}`。 */
+const DSH_RPC_CHANNEL = '/api';
+
+/**
+ * DSH 0.3 渲染层 connection 服务的接缝内核。
+ *
+ * 0.2 的宿主在 `connection.transport` 上直接给现成接缝（装配处原样用，不经过这里）；
+ * 0.3 只给原语：`rpc.call(channel, endpoint, payload, signal)` 与 `openWebSocket(path)`。
+ * 这里把原语包成 `createTransportSeam` 认的 `{connect() => {rpc, events, stream}}`。
+ *
+ * 信封不在这里组：`rpc.call` 自己发 `{type:'client-request', rpcId, method, payload}`，
+ * 并把 `{type:'server-response', rpcId, result}` 解成 `result`（就是 `{ok,value|error}`）。
+ * 流地址仍从 `host/stream-paths.js` 取，作用域参数原样进查询串。
+ * DSH 半边没有 `/events` 路由（事件面只在壳路径用），所以 `events()` 明确抛错——
+ * 不返回空 socket，避免上层把「没有事件面」当成「连着但没帧」。
+ */
+export function connectionKernel(connection) {
+  if (connection === null || typeof connection !== 'object'
+    || connection.rpc === null || typeof connection.rpc !== 'object'
+    || typeof connection.rpc.call !== 'function'
+    || typeof connection.openWebSocket !== 'function') {
+    throw new TypeError('connectionKernel needs a DSH connection with rpc.call() and openWebSocket()');
+  }
+  return {
+    connect: () => ({
+      rpc: (action, params, options) => connection.rpc.call(
+        DSH_RPC_CHANNEL,
+        String(action),
+        params,
+        options !== null && typeof options === 'object' ? options.signal : undefined,
+      ),
+      events: () => {
+        throw new Error('connectionKernel: the DSH host has no /events surface; events exist only on the shell path');
+      },
+      stream: (request = {}) => {
+        const path = textValue(request.transport) === STREAM_TRANSPORT.ssh
+          ? SSH_TERMINAL_STREAM_PATH
+          : SERIAL_LOG_STREAM_PATH;
+        const search = new URLSearchParams();
+        search.set('sessionId', textValue(request.sessionId));
+        for (const [key, value] of Object.entries(request.query ?? {})) {
+          if (value === undefined || value === null) continue;
+          search.set(key, String(value));
+        }
+        return { socket: connection.openWebSocket(`${path}?${search.toString()}`) };
+      },
+    }),
+  };
+}
+
 /**
  * 模块级接缝：模型注入的 `transport()` 拿到的就是这一份。
  *
