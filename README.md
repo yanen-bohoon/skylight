@@ -32,7 +32,7 @@ Agent 输入（紫色）与人工输入（琥珀色）在同一个终端里一�
 - 串口发送：文本 / HEX、CRLF/LF/CR/无、UTF-8/ASCII；终端内单行输入条，或内联 CLI 模式。
 - ESP-IDF 日志解析：`I/W/E/D/V (time) TAG: message`；原始 / 解析双视图，级别、TAG、include/exclude、搜索组合过滤。
 - 有界缓冲：默认 100,000 行 / 32 MiB，超出丢最旧行并计数；实时字节/行速率、丢弃行数。
-- 深浅色跟随 DSH 主题；中英文界面；快捷键 `Ctrl/Cmd+K` 搜索、`Ctrl/Cmd+Shift+P` 暂停/继续、`Ctrl/Cmd+Shift+L` 清空、`Ctrl/Cmd+S` 保存、`Ctrl/Cmd+Enter` 连接/断开。
+- 深浅色跟随 DSH 主题（DSH 插件形态不变）；独立壳在「设置 → 外观」手动三选一：深色 / 浅色 / 跟随系统，选择持久化。中英文界面（独立壳按系统语言，DSH 跟随宿主语言）；快捷键 `Ctrl/Cmd+K` 搜索、`Ctrl/Cmd+Shift+P` 暂停/继续、`Ctrl/Cmd+Shift+L` 清空、`Ctrl/Cmd+S` 保存、`Ctrl/Cmd+Enter` 连接/断开。
 
 ### 历史（Pane Trace）：复盘
 
@@ -300,6 +300,17 @@ node mcp/proxy.mjs
 - 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
 - 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
 
+#### 桌面壳（dsh-pane）
+
+`npm start` 打开独立窗口 **dsh-pane**：窗口标题、任务栏 / Alt-Tab 图标（`shell/icon.png`）、应用名与 AppUserModelID 都取产品名。颜色与尺寸走 `shell/tokens.mjs` 的 `--sh-*` 令牌，面板再经令牌桥接回 `--dsw-*`，与 DSH 插件同一套外观。
+
+- 语言：按系统语言自动选中文 / English（`navigator.language`），壳里没有额外的语言开关。
+- 外观：设置 → 外观三选一——深色 / 浅色 / 跟随系统。切换即时生效并持久化；`shell/theme.js` 在样式与首帧之前把主题落到文档根，启动不闪错色；手动选择不被系统切换覆盖，只有「跟随系统」才随系统变化。
+- 壳侧栏：单一树头（历史 / 新建会话）；可折叠 264 → 0，内容区占满；树宽填满侧栏，不出现横向滚动。
+- 弹层：P3 / P6 / P7 / P12 与设置、过滤、归档、历史、查看器、黑名单的遮罩在壳里覆盖整窗（顶栏与侧栏不再可点）；控件与面板同款。DSH 插件形态仍是面板内遮罩。
+- 图标全部是内联 SVG（品牌、树、动作行），不依赖字体或 emoji。
+- DSH 插件形态不变：不加载 `shell/theme.js`，主题继续跟随 DSH；没有「外观」区，rail 与遮罩行为保持原样。
+
 ### DSH 插件形态（保留）
 
 **前置条件**
@@ -442,6 +453,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1478 条**（`npm test` 全量；其中 5 条按平台/环境跳过：4 条 `@real-device`/`@real-ssh` 真实设备环境用例 + 1 条 `0600` 权限用例）。
+**v0.4.0** · 自动化测试 **1543 条**（`npm test` 全量：1538 通过、0 失败、5 跳过；跳过项为 4 条 `@real-device`/`@real-ssh` 真实设备环境用例 + 1 条 `0600` 权限用例）。
 
 串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。
