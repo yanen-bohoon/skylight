@@ -1774,6 +1774,56 @@ window.__ModuleLoader__.load({
       });
     }
 
+    /** DSH 宿主的 RPC 通道名：`rpc.call` 把它与动作名拼成 `${channel}/${endpoint}`。 */
+    const DSH_RPC_CHANNEL = '/api';
+
+    /**
+     * DSH 0.3 渲染层 connection 服务的接缝内核。
+     *
+     * 0.2 的宿主在 `connection.transport` 上直接给现成接缝（装配处原样用，不经过这里）；
+     * 0.3 只给原语：`rpc.call(channel, endpoint, payload, signal)` 与 `openWebSocket(path)`。
+     * 这里把原语包成 `createTransportSeam` 认的 `{connect() => {rpc, events, stream}}`。
+     *
+     * 信封不在这里组：`rpc.call` 自己发 `{type:'client-request', rpcId, method, payload}`，
+     * 并把 `{type:'server-response', rpcId, result}` 解成 `result`（就是 `{ok,value|error}`）。
+     * 流地址仍从 `host/stream-paths.js` 取，作用域参数原样进查询串。
+     * DSH 半边没有 `/events` 路由（事件面只在壳路径用），所以 `events()` 明确抛错——
+     * 不返回空 socket，避免上层把「没有事件面」当成「连着但没帧」。
+     */
+    function connectionKernel(connection) {
+      if (connection === null || typeof connection !== 'object'
+        || connection.rpc === null || typeof connection.rpc !== 'object'
+        || typeof connection.rpc.call !== 'function'
+        || typeof connection.openWebSocket !== 'function') {
+        throw new TypeError('connectionKernel needs a DSH connection with rpc.call() and openWebSocket()');
+      }
+      return {
+        connect: () => ({
+          rpc: (action, params, options) => connection.rpc.call(
+            DSH_RPC_CHANNEL,
+            String(action),
+            params,
+            options !== null && typeof options === 'object' ? options.signal : undefined,
+          ),
+          events: () => {
+            throw new Error('connectionKernel: the DSH host has no /events surface; events exist only on the shell path');
+          },
+          stream: (request = {}) => {
+            const path = textValue(request.transport) === STREAM_TRANSPORT.ssh
+              ? SSH_TERMINAL_STREAM_PATH
+              : SERIAL_LOG_STREAM_PATH;
+            const search = new URLSearchParams();
+            search.set('sessionId', textValue(request.sessionId));
+            for (const [key, value] of Object.entries(request.query ?? {})) {
+              if (value === undefined || value === null) continue;
+              search.set(key, String(value));
+            }
+            return { socket: connection.openWebSocket(`${path}?${search.toString()}`) };
+          },
+        }),
+      };
+    }
+
     /**
      * 模块级接缝：模型注入的 `transport()` 拿到的就是这一份。
      *
@@ -26109,18 +26159,33 @@ window.__ModuleLoader__.load({
         const historyStore = new SerialLogHistoryStore();
         const deviceStore = new SerialLogDeviceStore();
         // U33 B1：壳由页面上的宿主脚本（shell/host.mjs）提供真 slots；DSH 宿主没有这个键。
-        const shellMode = ctx.shell === true;
+        // DSH 0.3 的客户端上下文是 cordis 严格代理：读未注入的服务（例如 shell）会直接抛
+        // `cannot get property "shell" without inject`；壳路径交的是普通对象，读到的是 undefined。
+        let shellMode = false;
+        try { shellMode = ctx.shell === true; } catch { shellMode = false; }
         // U23: the renderer has exactly one road to the host (搂4.8). The host (shell / preload)
         // binds the bridge on connection.transport; the models only know rpc/events/stream.
         // 壳里必须经过 `lib/transport` 的 seam（首帧校验、since 游标、每会话一条都在那里判）；
-        // DSH 宿主给的是它自己装配好的 seam，原样用。
+        // DSH 0.2 宿主给的是它自己装配好的 seam，原样用；0.3 由 connectionKernel 现装。
         let transportSeam;
         if (shellMode && ctx.connection !== null && typeof ctx.connection === 'object'
           && ctx.connection.kernel !== null && typeof ctx.connection.kernel === 'object') {
           transportSeam = transport(ctx.connection.kernel);
           transportSeam.connect();
         } else {
-          transportSeam = ctx.connection.transport ?? transport();
+          // DSH 0.2 在 connection.transport 上给现成接缝；0.3 只给 rpc.call 与开流原语，
+          // 由 lib/transport 的 connectionKernel 补出同一条接缝（0.2 分支保持原行为）。
+          const seamTransport = ctx.connection !== null && typeof ctx.connection === 'object'
+            ? ctx.connection.transport : undefined;
+          if (seamTransport !== null && typeof seamTransport === 'object'
+            && typeof seamTransport.rpc === 'function') {
+            transportSeam = seamTransport;
+          } else if (typeof ctx.connection?.rpc?.call === 'function') {
+            transportSeam = transport(connectionKernel(ctx.connection));
+            transportSeam.connect();
+          } else {
+            transportSeam = transport();
+          }
         }
         // The port list action comes from the frozen contract through the seam (G4): its name
         // lives only in host/protocol.js, which is not inlined into this bundle.

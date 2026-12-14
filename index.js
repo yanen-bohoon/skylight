@@ -24,6 +24,7 @@ import { SshTerminalArchiveStore } from './host/ssh-terminal-archive.js';
 import {
   createSerialLogFetchHandler,
   createSerialLogRpcHandler,
+  SERIAL_LOG_ALIAS_ROUTES,
   SERIAL_LOG_ROUTES,
 } from './host/rpc.js';
 import { createCallerScopeResolver } from './host/caller-scope.js';
@@ -144,6 +145,22 @@ export function apply(ctx) {
       requestBody: 'buffered',
       fetch: fetchHandler,
     }), `serial-log: rpc ${route.endpoint}`);
+  }
+
+  // DSH 侧的冻结动作别名（例如 ports.list → ports/list）：与主路由同一处理器，
+  // 单独注册，不进 26 条 SERIAL_LOG_ROUTES。
+  for (const route of SERIAL_LOG_ALIAS_ROUTES) {
+    const fetchHandler = createSerialLogFetchHandler({
+      handler,
+      method: route.method,
+      endpoint: route.endpoint,
+    });
+    ctx.effect(() => ctx.connection.fetch.register({
+      path: route.path,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: fetchHandler,
+    }), `serial-log: alias rpc ${route.method}`);
   }
 
   ctx.effect(() => registerSerialLogStream({

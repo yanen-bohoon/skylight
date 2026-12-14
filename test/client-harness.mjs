@@ -121,6 +121,8 @@ export function loadEntry(initialStorage = null) {
       },
       revokeObjectURL() {},
     },
+    // 页面里 URLSearchParams 是内置的；vm 沙箱只带 ECMAScript 内建，得显式给。
+    URLSearchParams,
   };
   vm.runInNewContext(clientSource, sandbox, { filename: clientPath });
   // 加载器在文档就绪后才启动入口；这一步就是那个"就绪"。

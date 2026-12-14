@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { splitClientBundle } from '../scripts/build-client.mjs';
 
 /**
  * Every `client-src` module must be a real ES module that loads and runs
@@ -171,36 +172,62 @@ test('transport: model files only reach the host through lib/transport.js', asyn
 });
 
 test('transport: the hand-written half hands the model the seam, not a carrier', () => {
-  // client.js 是构建产物：这里查的是它的手写半（生成区之外），也就是装配处。
+  // client.js 是构建产物：这里查的是它的手写半（生成区之外），也就是装配处。生成区里的
+  // `lib/transport` 正是唯一允许碰 `connection.rpc` / 开流原语的那份实现，所以把它排除；
+  // 留在这里的守卫仍然逐字约束装配处（它只能递接缝，不能自己发 RPC 或开第二条连接）。
   const raw = readFileSync(path.join(sourceRoot, '..', 'client.js'), 'utf8').replace(/\r\n/g, '\n');
-  const bundle = raw
-    .split('\n')
-    .filter(line => !/^ {4}\/\/ @client-src:/.test(line))
-    .join('\n');
+  const { hand: handLines, generated } = splitClientBundle(raw);
+  const hand = handLines.join('\n');
   // 冻结常量先内联，接缝才读得到它（反过来是 TDZ：`Cannot access before initialization`）。
   const contractAt = raw.indexOf('    // @client-src:host/protocol\n');
   const seamAt = raw.indexOf('    // @client-src:lib/transport\n');
   assert.ok(contractAt >= 0 && seamAt > contractAt, 'host/protocol must be inlined before lib/transport');
-  assert.ok(bundle.includes('new SerialLogModel({'), 'the assembly point must still construct the model by name');
-  const assembly = bundle.slice(bundle.indexOf('new SerialLogModel({'));
+  assert.ok(hand.includes('new SerialLogModel({'), 'the assembly point must still construct the model by name');
+  const assembly = hand.slice(hand.indexOf('new SerialLogModel({'));
   const seamOption = assembly.slice(0, assembly.indexOf('});'));
   assert.match(seamOption, /^[ \t]*transport[ \t]*:[ \t]*transportSeam[ \t]*,[ \t]*$/m,
     'the assembly must pass the seam as `transport`');
   // 壳模式（U33 B1/B4）：从 preload 的 `connect()` 内核建 **lib/transport 那份 seam**
   // （信封、首帧、游标、每会话一条都在那里判），不是把内核原样递给模型。
   assert.ok(
-    /transportSeam = transport\(ctx\.connection\.kernel\);\s*\n\s*transportSeam\.connect\(\);/.test(bundle),
+    /transportSeam = transport\(ctx\.connection\.kernel\);\s*\n\s*transportSeam\.connect\(\);/.test(hand),
     'the shell seam is rebuilt from the preload kernel through lib/transport.js',
   );
-  // DSH 宿主：接缝来自 host bridge 的 connection.transport，回退到 lib/transport.js。
+  // DSH 0.2 宿主：接缝来自 host bridge 的 connection.transport；只有它确实带 rpc 时才原样用。
   assert.ok(
-    /transportSeam = ctx\.connection\.transport \?\? transport\(\);/.test(bundle),
-    'the seam comes from the host bridge on connection.transport, falling back to lib/transport.js',
+    /const seamTransport = ctx\.connection !== null && typeof ctx\.connection === 'object'\s*\n\s*\? ctx\.connection\.transport : undefined;/.test(hand),
+    'the DSH 0.2 carrier is read from connection.transport',
   );
+  assert.match(hand, /transportSeam = seamTransport;/,
+    'a ready-made DSH 0.2 seam is used as the seam');
+  // DSH 0.3 宿主：没有 connection.transport 时，从 rpc.call / openWebSocket 原语补内核。
+  assert.match(hand, /transportSeam = transport\(connectionKernel\(ctx\.connection\)\);/,
+    'the DSH 0.3 primitives are wrapped into the seam through connectionKernel()');
+  assert.match(hand, /if \(typeof ctx\.connection\?\.rpc\?\.call === 'function'\)/,
+    'the DSH 0.3 branch is selected by the rpc.call primitive');
   for (const banned of ['openWebSocket', "rpc.call('/api'", 'rpc.call("/api"']) {
-    assert.ok(!bundle.includes(banned), `client.js still carries ${banned}`);
+    assert.ok(!hand.includes(banned), `the hand-written half still carries ${banned}`);
   }
   // 传输只有一个来源：手写半不许再自己调 RPC，也不许去开第二条连接。
-  assert.ok(!/ctx\s*\.\s*connection\s*\.\s*rpc\b/.test(bundle), 'the hand-written half must not call connection.rpc directly');
-  assert.ok(!/ctx\s*\.\s*connection\s*\.\s*openWebSocket\b/.test(bundle), 'no second socket path may remain');
+  // 可选链写法也是一条直接调用，所以按「调用点」判，而不是只认点号形态；
+  // `typeof ctx.connection?.rpc?.call === 'function'` 这种特性探测没有 `(`，不在此列。
+  assert.ok(!/ctx\s*\.\s*connection\s*\.\s*rpc\b/.test(hand), 'the hand-written half must not call connection.rpc directly');
+  assert.ok(
+    !/ctx\s*\.\s*connection\s*\??\.\s*rpc\s*\??\.\s*call\s*\(/.test(hand),
+    'the hand-written half must not call connection.rpc.call directly (optional chaining included)',
+  );
+  assert.ok(!/ctx\s*\.\s*connection\s*\.\s*openWebSocket\b/.test(hand), 'no second socket path may remain');
+  // 而生成区里的那一份必须真的持有这两条原语：上面排除它是因为它是唯一的实现，
+  // 不是因为那里可以随便写。历史空标记也可能叫 `lib/transport`，所以只认
+  // 「非空且声明了 connectionKernel」的那一个，避免守卫对着空区域空转。
+  const kernel = generated
+    .filter(region => region.id === 'lib/transport')
+    .find((region) => region.lines.join('\n').includes('connectionKernel'));
+  const kernelSource = kernel === undefined ? '' : kernel.lines.join('\n');
+  assert.ok(
+    kernelSource.trim() !== '' && kernelSource.includes('connectionKernel'),
+    'lib/transport must be a non-empty generated region that declares connectionKernel',
+  );
+  assert.match(kernelSource, /connection\.rpc\.call\(/, 'the DSH 0.3 kernel calls the connection RPC primitive');
+  assert.match(kernelSource, /connection\.openWebSocket\(/, 'the DSH 0.3 kernel opens streams through the connection primitive');
 });
