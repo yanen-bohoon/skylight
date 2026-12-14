@@ -9,7 +9,7 @@
   effect/inject）逐项核对，**无需再改**；结论与证据见下文。
 - 新增/扩充用例覆盖两种准入形态、401/403、release 恰好一次、真 WebSocket 集成；
   4 条变异全部红证，还原后字节一致。
-- `npm test`（Windows，权威口径）：**tests 1484 / pass 1479 / fail 0 / skipped 5**。
+- `npm test`（Windows，权威口径，评审返工后实跑两轮）：两轮均 **tests 1484 / pass 1479 / fail 0 / skipped 5**，exit 0。
 
 ## 环境与事实
 
@@ -113,9 +113,35 @@
 
 结论：**唯一不兼容点是升级准入**，已按公开 API 适配；没有复制 dsh 代码，没有改协议、动作表或错误码。
 
+## 评审返工（B1）
+
+评审报告（`deliverables/U41-评审报告.md`，提交 `c844c9d`）的唯一阻塞 B1 事实：
+`test/dsh-030-compat.test.mjs:74` 在用例体内 `await import('../index.js')`（Windows 实测约
+358ms，含 serialport 等同步加载）；`--test-isolation=none` 下它与
+`test/shell-mount.test.mjs` 的 60ms 计时窗口竞争，全量稳定红在 shell-mount `:124`
+（`/events` socket `0 !== 1`）。评审在未修复的 HEAD 上两轮均为 `1484/1478/1/5`。
+
+修法（只动允许文件内的一行 import）：把 `index.js` 提到测试文件顶层静态
+`import * as mod from '../index.js'`，用中文注释写明「native 依赖必须在测试开始前加载，
+否则会抢占其他文件的计时窗口」；用例体内不再动态 import，所有断言与用例内容未改。
+
+返工后验证：
+
+- 最小复现对 `node --test --test-isolation=none test/dsh-030-compat.test.mjs test/shell-mount.test.mjs`
+  （Windows）连跑 **3 轮**：每轮 `tests 4 / pass 4 / fail 0`，exit 0。
+- 全量 `npm test` 两轮（Windows Node v24.15.0 / npm 11.12.1）：
+
+| 轮次 | exit code | tests | pass | fail | skipped | 失败项 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 第 1 轮 | **0** | 1484 | 1479 | 0 | 5 | 无 |
+| 第 2 轮 | **0** | 1484 | 1479 | 0 | 5 | 无 |
+
+两轮均未出现 `@real-device`（COM20 枚举无回环）或 `client.test.mjs` burst-repaint 计时抖动；
+skipped 5 为无真串口/平台条件跳过。以上数字为返工后本机实跑，未照抄返工前的记录。
+
 ## `npm test` 结果
 
-权威口径（Windows Node，与用户桌面环境一致）：
+权威口径（Windows Node，与用户桌面环境一致），即上节返工后两轮实跑的汇总：
 
 ```
 ℹ tests 1484

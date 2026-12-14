@@ -7,6 +7,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { registerSerialLogStream, SERIAL_LOG_STREAM_PATH } from '../host/stream.js';
+// index.js 会同步加载 serialport 等 native 依赖（Windows 实测约 358ms），必须在
+// 测试开始前完成：--test-isolation=none 下测试体内的动态 import 会抢占其他文件
+// 的计时窗口（U41 评审 B1：shell-mount 的 60ms /events 断言因此稳定变红）。
+import * as mod from '../index.js';
 
 /**
  * U41：按 dsh 0.3.0 的**真实调用形状**验收，而不是只对着假 connection 断言。
@@ -71,8 +75,6 @@ function withTimeout(promise, label, timeoutMs = 5000) {
 }
 
 test('dsh 0.3.x：apply 在 connection 没有 admitConnection 时仍能激活并注册两条升级流', async (t) => {
-  const mod = await import('../index.js');
-
   // index.js 会按 DSH_HOME 解析 SSH/日志目录；指到临时目录，别碰用户档案。
   const home = await mkdtemp(path.join(tmpdir(), 'u41-dsh030-'));
   const previousHome = process.env.DSH_HOME;
