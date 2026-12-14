@@ -18,6 +18,13 @@ import { createHostBridge } from './bridge.mjs';
  * 都收在 `createElectronShell` 一个函数里，测试给假模块。
  */
 
+/**
+ * 产品身份（0042）：窗口标题、应用名、AppUserModelId 与任务栏图标都从这里取。
+ * 仓库目录名与 npm 包名不跟着改；`dsh-io-workbench` 不再是产品名。
+ */
+export const PRODUCT_NAME = 'dsh-pane';
+export const APP_USER_MODEL_ID = 'local.dsh-pane';
+
 /** §4.3：`app/main.mjs` 只认一个壳开关，默认 `auto`。 */
 export const SHELL_MODES = Object.freeze(['never', 'auto']);
 
@@ -488,9 +495,11 @@ export async function createElectronShell({
   // 主机 pid 在 `host.status.host.pid` 里，另一个字段。
   const live = () => ({ attached: windowOpen, pid: process.pid, windowOpen });
 
+  // 应用名在 ready 之前落定：userData 等路径由它派生，晚设会让同一次启动前后读到两个名字。
+  app.setName?.(PRODUCT_NAME);
   await app.whenReady().catch(() => {});
   app.requestSingleInstanceLock?.();
-  app.setAppUserModelId?.('local.dsh-io-workbench');
+  app.setAppUserModelId?.(APP_USER_MODEL_ID);
 
   const shell = createShellHost({
     argv,
@@ -512,7 +521,9 @@ export async function createElectronShell({
         minHeight: 640,
         backgroundColor: '#0E1013',
         show: false,
-        title: 'dsh-io-workbench',
+        title: PRODUCT_NAME,
+        // Windows 任务栏 / Alt-Tab 的位图图标（由 icon.svg 栅格化，见 scripts/generate-icon.mjs）。
+        icon: fileURLToPath(new URL('./icon.png', import.meta.url)),
         webPreferences: {
           preload: fileURLToPath(new URL('./preload.mjs', import.meta.url)),
           contextIsolation: true,

@@ -281,7 +281,7 @@ Host 在 `bufferedAmount > 8 MiB` 时为保护自己而丢弃**除快照外**的
 ### 独立主机（目标形态）
 
 ```powershell
-# 桌面壳（Electron）：真窗口，标题 dsh-io-workbench；壳自己用 --shell=never 拉起主机
+# 桌面壳（Electron）：真窗口，标题 dsh-pane；壳自己用 --shell=never 拉起主机
 npm start                 # = node scripts/ensure-electron.mjs + electron shell/main.mjs
 
 # 只跑主机（不开窗）：代理/CLI 用 --shell=auto（ready 后由主机 spawn 壳一次），纯后台用 never
