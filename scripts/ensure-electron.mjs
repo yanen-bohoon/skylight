@@ -26,6 +26,15 @@ function binaryOf(platform, packageDirectory) {
 }
 
 /**
+ * 跨平台启动 npm。为什么单独收在这里：Node 18.16+ 出于安全不再解析 `.cmd`，
+ * Windows 上 `spawnSync('npm', …)` 直接 ENOENT（重装这条路等于没实现），
+ * 必须显式用 `npm.cmd` 且 `shell: true`；其它平台走 `npm` 不带 shell。
+ */
+export function npmOf(platform) {
+  return platform === 'win32' ? { command: 'npm.cmd', shell: true } : { command: 'npm', shell: false };
+}
+
+/**
  * 核心判定，全部副作用经参数注入（U58 可测性重构）。
  * 返回 { ok, status, message }：ok=true 表示成功（含「未安装…跳过」容忍分支）或就绪；
  * ok=false 表示装不上，message 说明原因。
@@ -57,19 +66,32 @@ export function ensureElectron({
     return text === null ? null : text.trim();
   };
   const binary = binaryOf(platform, packageDirectory);
+  const fail = (message) => {
+    console.error(message);
+    console.error('[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs');
+    return { ok: false, status: 'failed', message };
+  };
+  // 命令没跑起来（ENOENT）或退出非 0 都算失败；描述里带命令与退出码/错误，
+  // 免得把「命令没跑起来」误报成「版本不对」。
+  const spawnFailureOf = (result) =>
+    result.error !== undefined
+      ? `错误 ${result.error.code ?? result.error.message ?? '未知'}`
+      : `退出码 ${result.status}`;
 
   // 第一道：已装版本必须等于固定版本。dist 存在 ≠ 版本对（45.7.0 就是这么漏进来的）。
   if (pinnedVersion !== null && installedVersion() !== pinnedVersion) {
     const before = installedVersion();
     console.log(`[ensure-electron] 已装版本 ${before ?? '(缺失)'} ≠ 固定 ${pinnedVersion}，重装 electron@${pinnedVersion}…`);
+    const npm = npmOf(platform);
     // --ignore-scripts：避免与 electron 自己的 postinstall 递归
-    run('npm', ['install', '--no-save', '--ignore-scripts', `electron@${pinnedVersion}`], { cwd: rootDirectory });
+    const args = ['install', '--no-save', '--ignore-scripts', `electron@${pinnedVersion}`];
+    const spawned = run(npm.command, args, { cwd: rootDirectory, shell: npm.shell });
+    if (spawned.error !== undefined || spawned.status !== 0) {
+      return fail(`[ensure-electron] 命令失败：${npm.command} ${args.join(' ')}（${spawnFailureOf(spawned)}）`);
+    }
     const after = installedVersion();
     if (after !== pinnedVersion) {
-      const message = `[ensure-electron] 重装失败：已装版本 ${after ?? '(缺失)'} ≠ 固定 ${pinnedVersion}`;
-      console.error(message);
-      console.error('[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs');
-      return { ok: false, status: 'failed', message };
+      return fail(`[ensure-electron] 重装失败：已装版本 ${after ?? '(缺失)'} ≠ 固定 ${pinnedVersion}`);
     }
   }
 
@@ -77,14 +99,16 @@ export function ensureElectron({
   const distOk = () => exists(binary) && (pinnedVersion === null || distVersion() === pinnedVersion);
   if (!distOk()) {
     console.log(`[ensure-electron] ${binary} 缺失或 dist/version 不符，调用 electron/install.js 补齐…`);
-    run(nodeExecutable, [join(packageDirectory, 'install.js')], { cwd: packageDirectory });
+    const installArgs = [join(packageDirectory, 'install.js')];
+    const spawned = run(nodeExecutable, installArgs, { cwd: packageDirectory });
+    if (spawned.error !== undefined || spawned.status !== 0) {
+      return fail(`[ensure-electron] 命令失败：${nodeExecutable} ${installArgs[0]}（${spawnFailureOf(spawned)}）`);
+    }
     if (!distOk()) {
-      const message =
+      return fail(
         `[ensure-electron] install.js 后复验失败：二进制${exists(binary) ? '在' : '缺失'}，` +
-        `dist/version ${distVersion() ?? '(缺失)'} ≠ 固定 ${pinnedVersion}`;
-      console.error(message);
-      console.error('[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs');
-      return { ok: false, status: 'failed', message };
+        `dist/version ${distVersion() ?? '(缺失)'} ≠ 固定 ${pinnedVersion}`,
+      );
     }
   }
 
@@ -94,7 +118,10 @@ export function ensureElectron({
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const require = createRequire(import.meta.url);
+  // 固定版本读自 cwd 的 package.json，electron 也必须从 cwd 解析（createRequire 以
+  // package.json 为锚点）：否则从脚本位置向上找会命中脚本所在仓库自己的 electron，
+  // 与「要 ensure 的工程」对不上。
+  const require = createRequire(join(process.cwd(), 'package.json'));
 
   /** 找 electron 包目录：优先 package.json（dist 缺失时 index.js 会抛），退到入口解析。 */
   const electronPackageDirectory = () => {
