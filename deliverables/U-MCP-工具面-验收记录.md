@@ -8,8 +8,9 @@
 
 MCP 工具面在本机真实跑通：主机冷启动 → 发现文件 → stdio 代理 9 个工具 → HTTP `/mcp`
 带令牌可用、无令牌 401 → 真实 agent（Claude Code）成功调用 `serial_status` → 优雅关机后
-发现文件清空、进程退出。唯一未覆盖的是「真实串口设备读输出」和「真实 SSH 会话」，
-两项都是本机环境不具备（无 COM 设备、12222 未监听、sshd 已停止），负向路径已验。
+发现文件清空、进程退出。首次验收时「真实串口设备读输出」和「真实 SSH 会话」两项本机环境
+不具备（无 COM 设备、12222 未监听、sshd 已停止），负向路径已验；同日傍晚设备与隧道就绪后
+两项均已补做实机验收并通过（见第十节）。
 
 ## 一、主机与发现文件（真实子进程）
 
@@ -93,7 +94,7 @@ Orca 的 `bot-tools.json` stdio 注入在本机 Orca 版本上不可用（见第
 - 两条出路：① 等 Orca/dsh 修注入格式；② 本仓库侧用项目级 `.mcp.json`（已落地）或
   等宿主提供固定 HTTP 端点后用 `type:"http"` 注册。
 
-## 七、环境限制与负向路径
+## 七、环境限制与负向路径（首次验收当时）
 
 - 本机 `GetPortNames()` 为空，没有可用串口设备：未做「开真会话读输出」。
 - SSH 目标未开：127.0.0.1:12222 拒绝连接、Windows sshd 已停止。经 HTTP `/mcp` 调
@@ -114,3 +115,48 @@ Orca 的 `bot-tools.json` stdio 注入在本机 Orca 版本上不可用（见第
 
 验收脚本是一次性探针，不随仓库提交：按本文命令序列即可复现（Windows node 直跑）。
 关键前置：`npm install` 已装依赖；`mcp/proxy.mjs` 与 `app/main.mjs` 均为 main `f41a087`。
+
+## 十、实机验收（2026-12-14 傍晚）：真实间歇串口设备 + 真实 SSH
+
+### 10.1 真实串口 COM20（ESP32 LoRa，间歇出现）
+
+- 设备特性：owner 说明「间歇」——每 5 分钟出现一次；探针在 3 分钟期限内轮询 `serial_open`，16:14 命中。
+- 探针：一次性脚本（不随仓库提交），stdio 代理 `mcp/proxy.mjs`，临时项目目录 + 临时
+  `IO_WORKBENCH_HOME`，`IO_WORKBENCH_SHELL_SPAWN=never`，真实主机子进程。
+- 结果：
+
+| 步骤 | 结果 |
+| --- | --- |
+| `serial_open({port:"COM20", baudRate:115200})` | `ok:true`，会话 `serial-log-91`，native 传输，`warnings: []` |
+| `serial_read({sessionId})` | 真实设备输出 `I (3113) BSP_LORA: LoRa payload sent: 240 bytes` |
+| `serial_write({sessionId, text:"\r\n"})` | `bytesWritten: 2` |
+| 再次 `serial_read` | `ok:true` |
+| `serial_close({sessionId})` | `closed:true` |
+
+`ACCEPTANCE RESULT: ROUND-TRIP OK`。
+
+### 10.2 真实 SSH（127.0.0.1:12222 → Mac Studio）
+
+- 隧道：Win 侧 frpc visitor（`C:\Users\Public\dsh-frpc.ini`，`server_name = ssh-mac`，
+  `bind_port = 12222`）拉起后 `Test-NetConnection 127.0.0.1 -Port 12222` = True。
+- 先独立验证端点：系统 OpenSSH `a001@127.0.0.1 -p 12222` + `C:\Users\Administrator\.ssh\mac_id_ed25519`
+  → `Darwin 001deMac-Studio.local 24.6.0 ... RELEASE_ARM64_T6041 arm64`，exit 0。
+- MCP 探针（同一 stdio 代理口径，真实主机子进程）：
+
+| 步骤 | 结果 |
+| --- | --- |
+| `ssh_open({host:"127.0.0.1", port:12222, username:"a001", keyPath:"C:\\Users\\Administrator\\.ssh\\mac_id_ed25519", name:"u45-mac-accept"})` | `ok:true`，会话 `ssh-1`，`transport:"ssh"`，`openedBy:"agent"` |
+| `ssh_exec({sessionId, command:"uname -s; whoami; echo MCP-ACCEPT-OK"})` | stdout 含 `Darwin` / `a001` / `MCP-ACCEPT-OK`；`exitCode:0`、`exitCodeKnown:true`、`completion:"sentinel"` |
+| `ssh_exec({sessionId, command:"sw_vers -productVersion"})` | `15.6`，`exitCode:0` |
+| `ssh_close({sessionId})` | `closed:true` |
+
+`ACCEPTANCE RESULT: SSH ROUND-TRIP OK`。
+
+- 说明：面板档案 `profile-f050f7920c33` / `profile-5e62d40890bb`（托管密钥）保持可用；
+  探针显式传 `keyPath` 是为了把验收与 bot 自带宿主存储隔离开，工具面两种入参路径与冻结契约一致。
+
+### 10.3 清理
+
+- 两个探针各自拉起的主机进程已随脚本退出（事后查 `node.exe` 命令行含 `u45` 的进程为空）；
+- 12222 隧道验收后保留运行，方便 owner 直接使用。注意 `停止访问.bat` 会 `taskkill /f /im frpc.exe`，
+  会把 OmniHost / Magpie 的 frpc 一起杀掉，别在它们在线时用。
