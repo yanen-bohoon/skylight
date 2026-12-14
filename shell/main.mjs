@@ -489,6 +489,19 @@ export async function createElectronShell({
     );
   });
   const { app, BrowserWindow, ipcMain } = api;
+  // 0041 持久化：Chromium 的 localStorage 是批量落盘的，用户刚切完外观就退出时这一笔
+  // 可能还在内存里；退出前同步刷一次 DOM storage，保证「重启保留」不取决于切完等了几秒。
+  let storageFlushed = false;
+  const flushStorage = () => {
+    if (storageFlushed) return;
+    storageFlushed = true;
+    try {
+      api.session?.defaultSession?.flushStorageData?.();
+    } catch {
+      // 刷盘失败不改变退出行为：本次选择仍在当前窗口生效。
+    }
+  };
+  app.on?.('before-quit', flushStorage);
   let ready = null;
   let windowOpen = false;
   // `pid` 是**壳自己**的 pid（§3.2 `shell.pid`）：主机拿它认"哪个壳在看"。不是主机 pid——
