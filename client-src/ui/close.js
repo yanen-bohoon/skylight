@@ -19,6 +19,7 @@
 // - UI §9.5：禁止「点完就把行删掉、失败了再凭记忆插回来」——行必须保留到回执/事件。
 import { ACTION_NAMES } from '../../host/protocol.js';
 import { textValue } from '../lib/values.js';
+import { translateZh, zh } from '../lib/i18n.js';
 import { OPTIMISTIC_OP, OPTIMISTIC_SIGNAL, OPTIMISTIC_TIMEOUTS_MS, OptimisticOps } from '../model/optimistic-ops.js';
 
 /**
@@ -36,16 +37,16 @@ export const CLOSE_TIMEOUT_MS = OPTIMISTIC_TIMEOUTS_MS.close;
 /** 失败 toast 停留时间（与 UI §9.2 改名失败 toast 同一档 4s）。 */
 export const CLOSE_TOAST_MS = 4_000;
 
-/** UI §6.1 / §7.7 的固定文案，逐条照抄规格，不在这里另造说法。 */
+/** UI §6.1 / §7.7 的固定文案，逐条照抄规格，不在这里另造说法（zh 兼容默认值）。 */
 export const CLOSE_TEXT = Object.freeze({
-  action: '关闭会话',
-  pill: '关闭中',
-  unconfirmed: '关闭未确认',
-  unconfirmedTitle: '关闭未确认，会话可能仍在运行',
-  failed: '关闭失败，会话已恢复',
-  noReason: '主机没有回执',
-  retry: '重试',
-  dismiss: '知道了',
+  action: zh.closeAction,
+  pill: zh.closePill,
+  unconfirmed: zh.closeUnconfirmed,
+  unconfirmedTitle: zh.closeUnconfirmedTitle,
+  failed: zh.closeFailed,
+  noReason: zh.hostNoReply,
+  retry: zh.retry,
+  dismiss: zh.dismiss,
 });
 
 /** closing（已在关）不可再发一次 close——引擎单飞会挡，这里先给按钮态用。 */
@@ -80,6 +81,7 @@ function isNotFound(error) {
  */
 export function createCloseController(connection, options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const t = typeof options.t === 'function' ? options.t : translateZh;
   const schedule = options.timers ?? {
     set: (callback, ms) => setTimeout(callback, ms),
     clear: (handle) => clearTimeout(handle),
@@ -197,14 +199,14 @@ export function createCloseController(connection, options = {}) {
       }
       // 迟到的失败回执：只有它仍是当前一轮时才恢复行、弹 toast（N2）。
       if (dropPending(sessionId, began.op.opId)) {
-        const reason = closeReasonOf(error) || CLOSE_TEXT.noReason;
+        const reason = closeReasonOf(error) || t('hostNoReply');
         publish({
           failed: Object.freeze({ ...snapshot.failed, [sessionId]: Object.freeze({ reason, at: now() }) }),
         });
-        toast(CLOSE_TEXT.failed, reason, sessionId);
+        toast(t('closeFailed'), reason, sessionId);
         return Object.freeze({ ok: false, removed: false, sessionId, reason });
       }
-      return Object.freeze({ ok: false, removed: false, sessionId, reason: closeReasonOf(error) || CLOSE_TEXT.noReason, stale: true });
+      return Object.freeze({ ok: false, removed: false, sessionId, reason: closeReasonOf(error) || t('hostNoReply'), stale: true });
     },
 
     /**
@@ -314,24 +316,25 @@ const CLOSE_STYLE = Object.freeze({
 });
 
 /** 关闭中 pill（UI §4.6「中」：40% 不透明 + pill「关闭中」）。 */
-export function renderClosingPill(h, sessionId) {
+export function renderClosingPill(h, sessionId, t = translateZh) {
   return h('span', {
     key: 'close-pill',
     className: 'sh-tree-close-pill',
     'data-sh-close-pill': sessionId,
     style: CLOSE_STYLE.pill,
-  }, CLOSE_TEXT.pill);
+  }, (typeof t === 'function' ? t : translateZh)('closePill'));
 }
 
 /** 30s 灰字「关闭未确认」：title 给说明（UI §11.3 ⑤）。 */
-export function renderUnconfirmedHint(h, sessionId) {
+export function renderUnconfirmedHint(h, sessionId, t = translateZh) {
+  const translate = typeof t === 'function' ? t : translateZh;
   return h('span', {
     key: 'close-unconfirmed',
     className: 'sh-tree-close-unconfirmed',
     'data-sh-close-unconfirmed': sessionId,
-    title: CLOSE_TEXT.unconfirmedTitle,
+    title: translate('closeUnconfirmedTitle'),
     style: CLOSE_STYLE.unconfirmed,
-  }, CLOSE_TEXT.unconfirmed);
+  }, translate('closeUnconfirmed'));
 }
 
 /**
@@ -343,6 +346,7 @@ export function renderUnconfirmedHint(h, sessionId) {
 export function renderCloseToasts(h, toasts, handlers = {}) {
   const list = Array.isArray(toasts) ? toasts : [];
   if (list.length === 0) return null;
+  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
   const onDismiss = typeof handlers.onDismiss === 'function' ? handlers.onDismiss : () => {};
   const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
   const buttonStyle = {
@@ -367,7 +371,7 @@ export function renderCloseToasts(h, toasts, handlers = {}) {
       style: CLOSE_STYLE.toast,
     },
       h('span', { key: 'text', className: 'sh-tree-toast-text' }, item.text),
-      item.reason === '' ? null : h('span', { key: 'reason', className: 'sh-tree-toast-reason', 'data-sh-close-reason': item.reason }, ` · 原因：${item.reason}`),
+      item.reason === '' ? null : h('span', { key: 'reason', className: 'sh-tree-toast-reason', 'data-sh-close-reason': item.reason }, t('closeReasonSuffix', { reason: item.reason })),
       onRetry !== null && textValue(item.sessionId) !== ''
         ? h('button', {
           key: 'retry',
@@ -376,7 +380,7 @@ export function renderCloseToasts(h, toasts, handlers = {}) {
           'data-sh-close-retry': item.sessionId,
           style: buttonStyle,
           onClick: () => onRetry(item.sessionId),
-        }, CLOSE_TEXT.retry)
+        }, t('retry'))
         : null,
       h('button', {
         key: 'dismiss',
@@ -385,5 +389,5 @@ export function renderCloseToasts(h, toasts, handlers = {}) {
         'data-sh-close-dismiss': item.id,
         style: buttonStyle,
         onClick: () => onDismiss(item.id),
-      }, CLOSE_TEXT.dismiss))));
+      }, t('dismiss')))));
 }

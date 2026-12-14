@@ -280,6 +280,41 @@ const CLOSE = '    // @client-src:end';
 export const CLIENT_LOADER = String.raw`(function installShellLoader() {
   const shellPending = [];
 
+  // U38：壳里的语言接缝。壳没有 DSH 宿主的 locale 服务，词典由插件在 apply 里用
+  // register(NS, { en, zh }) 交进来；语言只看 navigator.language（zh* → zh，其余 en）。
+  const shellDictionaries = new Map();
+  function shellLanguage() {
+    const language = typeof navigator === 'object' && navigator !== null && typeof navigator.language === 'string'
+      ? navigator.language
+      : '';
+    return language.toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en';
+  }
+  function shellFormat(template, params) {
+    if (template === undefined || template === null) return '';
+    if (params === undefined || params === null) return String(template);
+    return String(template).replace(/\{(\w+)\}/g, (match, name) =>
+      Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match);
+  }
+  function shellLocale() {
+    return {
+      register(namespace, dictionaries) {
+        if (dictionaries !== null && typeof dictionaries === 'object') {
+          shellDictionaries.set(String(namespace), dictionaries);
+        }
+      },
+      bind(namespace) {
+        return function translate(key, params) {
+          const dictionaries = shellDictionaries.get(String(namespace));
+          const table = dictionaries === null || dictionaries === undefined ? undefined : dictionaries[shellLanguage()];
+          const template = table !== null && typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, key)
+            ? table[key]
+            : key;
+          return shellFormat(template, params);
+        };
+      },
+    };
+  }
+
   // 叉形兜底：没有 React 也要能挂上，否则壳里是一片白屏而不是一条错误。
   function fallbackReact() {
     const createElement = (type, props, ...children) => ({
@@ -353,7 +388,7 @@ export const CLIENT_LOADER = String.raw`(function installShellLoader() {
       effect(register) {
         if (typeof register === 'function') register();
       },
-      locale: { bind: () => (key) => key, register: () => {} },
+      locale: shellLocale(),
       connection: shellConnection,
       slots: shellHost !== null && typeof shellHost === 'object' && shellHost.slots !== null && typeof shellHost.slots === 'object'
         ? shellHost.slots

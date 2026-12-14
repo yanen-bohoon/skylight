@@ -16,6 +16,7 @@
 import { ACTION_NAMES, EVENT_NAMES, RESET_EVENT_NAME, TIMEOUTS } from '../../host/protocol.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { textValue } from '../lib/values.js';
+import { formatMessage, translateZh, zh } from '../lib/i18n.js';
 
 /**
  * §4.4 A：动作名只从冻结动作表取（G4），壳里不另写一份字面量。
@@ -58,30 +59,30 @@ export const SHUTDOWN_PHASE = Object.freeze({
   timeout: 'timeout',
 });
 
-/** UI §4.7 / §4.13 的固定文案；逐条照抄规格，不在这里另造说法。 */
+/** UI §4.7 / §4.13 的固定文案；逐条照抄规格，不在这里另造说法（zh 兼容默认值）。 */
 export const SHUTDOWN_TEXT = Object.freeze({
-  title: '退出主机？',
-  lead: '退出后所有会话会被剪断，正在进行的烧录与租约立即中断。',
-  cutListTitle: '将被剪断的会话',
-  empty: '当前没有会话',
-  cancel: '取消',
-  quit: '退出主机',
-  retry: '重试',
-  agentInUse: 'Agent 在用',
-  flashing: '烧录中',
-  flashingNote: '正在进行的烧录会被中断。',
+  title: zh.shutdownTitle,
+  lead: zh.shutdownLead,
+  cutListTitle: zh.shutdownCutListTitle,
+  empty: zh.shutdownEmpty,
+  cancel: zh.cancel,
+  quit: zh.shellQuitTitle,
+  retry: zh.retry,
+  agentInUse: zh.shutdownAgentInUse,
+  flashing: zh.shutdownFlashing,
+  flashingNote: zh.shutdownFlashingNote,
   // 进度文案自己拼 done/total：两个数都是主机给的，原样落进去（UI §4.7「正在退出…（done/total）」）。
-  progress: (done, total) => `正在退出…（${done}/${total}）`,
-  quitFailed: (name) => `退出失败：${name} 未能关闭`,
-  reason: (line) => `原因：${line}`,
-  p12Title: '主机已停止',
-  p12Body: '串口与 SSH 由主机提供；主机停止后这些会话已全部断开。',
+  progress: (done, total) => formatMessage(zh.shutdownProgress, { done, total }),
+  quitFailed: (name) => formatMessage(zh.shutdownQuitFailed, { name }),
+  reason: (line) => formatMessage(zh.shutdownReason, { line }),
+  p12Title: zh.shutdownP12Title,
+  p12Body: zh.shutdownP12Body,
   // UI §4.13 启动失败态：标题与副文逐字来自规格那一段，不与崩溃态混用。
-  p12StartTitle: '主机启动失败',
-  p12StartBody: '串口与 SSH 由主机提供；主机未启动时无法打开会话。',
-  p12Timeout: '退出超时：主机未在 60 秒内停止',
-  p12Retry: '重试',
-  p12Exit: '退出',
+  p12StartTitle: zh.shutdownP12StartTitle,
+  p12StartBody: zh.shutdownP12StartBody,
+  p12Timeout: zh.shutdownP12Timeout,
+  p12Retry: zh.retry,
+  p12Exit: zh.shutdownP12Exit,
 });
 
 function listOf(sessions) {
@@ -485,17 +486,17 @@ const STYLE = Object.freeze({
   foot: { display: 'flex', justifyContent: 'flex-end', gap: '8px', padding: '12px 16px', borderTop: '.5px solid var(--sh-border-1)' },
 });
 
-function renderP12(h, snapshot, actions, phase) {
+function renderP12(h, snapshot, actions, phase, t = translateZh) {
   const timedOut = phase === SHUTDOWN_PHASE.timeout;
   // U36 B3：启动失败与「主机已停止」共用一张卡，只有标题/副文不同（UI §4.13）。
   const startFailed = snapshot.startFailed === true && !timedOut;
   // 超时与"主机自己报的 shutdown-timeout"是同一件事（§4.3 S4：到点主机也这么收尾）。
-  const reason = timedOut || snapshot.stoppedReason === 'shutdown-timeout' ? SHUTDOWN_TEXT.p12Timeout : '';
+  const reason = timedOut || snapshot.stoppedReason === 'shutdown-timeout' ? t('shutdownP12Timeout') : '';
   // UI §4.13：`{code} · {message}` 用等宽位原样放错误码与消息。退出超时由壳自己判断（主机还没
   // 给出错误），所以这里写的是 §4.5 E3 冻结的停止原因 —— 不新造一个 §4.6 之外的宿主错误码。
   const stopReasonOf = () => (timedOut ? 'shutdown-timeout' : (snapshot.stoppedReason === '' ? 'shutdown' : snapshot.stoppedReason));
   const codeLine = timedOut
-    ? `${stopReasonOf()} · ${SHUTDOWN_TEXT.p12Timeout}`
+    ? `${stopReasonOf()} · ${t('shutdownP12Timeout')}`
     : messageOf(snapshot.error);
   return h('div', {
     className: 'sh-quit-overlay sh-p12-overlay',
@@ -507,11 +508,11 @@ function renderP12(h, snapshot, actions, phase) {
     'data-sh-p12-start-failed': startFailed ? 'true' : undefined,
     'data-sh-p12-code-value': codeLine,
   },
-  h('div', { key: 'card', className: 'sh-dialog', role: 'alertdialog', 'aria-label': startFailed ? SHUTDOWN_TEXT.p12StartTitle : SHUTDOWN_TEXT.p12Title, style: { ...STYLE.card, ...STYLE.cardP12 } },
+  h('div', { key: 'card', className: 'sh-dialog', role: 'alertdialog', 'aria-label': startFailed ? t('shutdownP12StartTitle') : t('shutdownP12Title'), style: { ...STYLE.card, ...STYLE.cardP12 } },
     h('div', { key: 'icon', style: { textAlign: 'center', padding: '14px 0 0', font: '28px/1' } }, '⚠'),
-    h('div', { key: 'title', style: { ...STYLE.head, textAlign: 'center' }, 'data-sh-p12-title': 'true' }, startFailed ? SHUTDOWN_TEXT.p12StartTitle : SHUTDOWN_TEXT.p12Title),
+    h('div', { key: 'title', style: { ...STYLE.head, textAlign: 'center' }, 'data-sh-p12-title': 'true' }, startFailed ? t('shutdownP12StartTitle') : t('shutdownP12Title')),
     h('div', { key: 'body', style: STYLE.body },
-      h('div', { key: 'b' }, startFailed ? SHUTDOWN_TEXT.p12StartBody : SHUTDOWN_TEXT.p12Body),
+      h('div', { key: 'b' }, startFailed ? t('shutdownP12StartBody') : t('shutdownP12Body')),
       reason === '' ? null : h('div', {
         key: 'r',
         'data-sh-p12-reason-text': 'true',
@@ -527,10 +528,10 @@ function renderP12(h, snapshot, actions, phase) {
     ),
     h('div', { key: 'foot', style: STYLE.foot },
       typeof actions.retry === 'function'
-        ? h('button', { key: 'retry', type: 'button', className: 'sh-btn', 'data-sh-p12-action': 'retry', onClick: () => actions.retry() }, SHUTDOWN_TEXT.p12Retry)
+        ? h('button', { key: 'retry', type: 'button', className: 'sh-btn', 'data-sh-p12-action': 'retry', onClick: () => actions.retry() }, t('retry'))
         : null,
       // [退出] 永远可用（UI §8 状态矩阵 P12 行）：它是应用自己的退出口，不依赖主机。
-      h('button', { key: 'exit', type: 'button', className: 'sh-btn', 'data-sh-p12-action': 'exit', onClick: () => actions.dismiss?.() }, SHUTDOWN_TEXT.p12Exit),
+      h('button', { key: 'exit', type: 'button', className: 'sh-btn', 'data-sh-p12-action': 'exit', onClick: () => actions.dismiss?.() }, t('shutdownP12Exit')),
     ),
   ));
 }
@@ -546,23 +547,24 @@ export function renderShutdownSheet(snapshot, context = {}) {
     ? context.h
     : (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat(Infinity) } });
   const actions = context.actions !== null && typeof context.actions === 'object' ? context.actions : {};
+  const t = typeof context.t === 'function' ? context.t : translateZh;
   const phase = snapshot?.phase ?? SHUTDOWN_PHASE.idle;
   if (phase === SHUTDOWN_PHASE.idle) return null;
-  if (phase === SHUTDOWN_PHASE.stopped || phase === SHUTDOWN_PHASE.timeout) return renderP12(h, snapshot, actions, phase);
+  if (phase === SHUTDOWN_PHASE.stopped || phase === SHUTDOWN_PHASE.timeout) return renderP12(h, snapshot, actions, phase, t);
 
   const cut = snapshot.cut ?? cutListOf([]);
   const stopping = phase === SHUTDOWN_PHASE.stopping || phase === SHUTDOWN_PHASE.stoppingFailed;
   const failed = phase === SHUTDOWN_PHASE.stoppingFailed;
-  const body = [h('div', { key: 'lead' }, SHUTDOWN_TEXT.lead)];
+  const body = [h('div', { key: 'lead' }, t('shutdownLead'))];
 
   if (cut.count > 0) {
-    body.push(h('div', { key: 'cut-title', style: STYLE.groupTitle }, `${SHUTDOWN_TEXT.cutListTitle}（${cut.count}）`));
+    body.push(h('div', { key: 'cut-title', style: STYLE.groupTitle }, t('shutdownCutListTitleCount', { count: cut.count })));
     for (const group of cut.groups) {
       body.push(h('div', {
         key: `g:${group.key}`,
         'data-sh-quit-group': group.key,
         style: STYLE.groupTitle,
-      }, `${group.project} ／ ${group.agent === '' ? '—' : group.agent}`));
+      }, `${group.project}${t('shellBranchSeparator')}${group.agent === '' ? '—' : group.agent}`));
       for (const row of group.rows) {
         body.push(h('div', {
           key: `r:${group.key}:${row.id}`,
@@ -573,19 +575,19 @@ export function renderShutdownSheet(snapshot, context = {}) {
         },
         h('span', { key: 'n', style: STYLE.rowName, title: row.name }, row.name),
         h('span', { key: 'e', style: STYLE.rowEndpoint }, row.endpoint),
-        row.agentInUse ? h('span', { key: 'a', 'data-sh-quit-agent': row.id, style: STYLE.badgeAgent }, SHUTDOWN_TEXT.agentInUse) : null,
-        row.flashing ? h('span', { key: 'f', 'data-sh-quit-flash': row.id, style: STYLE.badgeFlash }, SHUTDOWN_TEXT.flashing) : null));
+        row.agentInUse ? h('span', { key: 'a', 'data-sh-quit-agent': row.id, style: STYLE.badgeAgent }, t('shutdownAgentInUse')) : null,
+        row.flashing ? h('span', { key: 'f', 'data-sh-quit-flash': row.id, style: STYLE.badgeFlash }, t('shutdownFlashing')) : null));
       }
     }
   } else {
     // 无会话：清单区一行「当前没有会话」，[退出主机] 直接可点（UI §4.7「无会话」）。
-    body.push(h('div', { key: 'empty', 'data-sh-quit-empty': 'true', style: { padding: '4px 0' } }, SHUTDOWN_TEXT.empty));
+    body.push(h('div', { key: 'empty', 'data-sh-quit-empty': 'true', style: { padding: '4px 0' } }, t('shutdownEmpty')));
   }
   if (cut.flashingCount > 0) {
-    body.push(h('div', { key: 'flash-note', 'data-sh-quit-flash-note': 'true', style: { marginTop: '8px' } }, SHUTDOWN_TEXT.flashingNote));
+    body.push(h('div', { key: 'flash-note', 'data-sh-quit-flash-note': 'true', style: { marginTop: '8px' } }, t('shutdownFlashingNote')));
   }
 
-  const children = [h('div', { key: 'head', style: STYLE.head }, SHUTDOWN_TEXT.title)];
+  const children = [h('div', { key: 'head', style: STYLE.head }, t('shutdownTitle'))];
   if (cut.agentCount > 0) {
     // F9 步 3：warning 条在标题下、清单上；同一批行打「Agent 在用」徽标。
     children.push(h('div', {
@@ -593,22 +595,22 @@ export function renderShutdownSheet(snapshot, context = {}) {
       role: 'status',
       'data-sh-quit-warning': String(cut.agentCount),
       style: STYLE.warn,
-    }, `有 ${cut.agentCount} 个 Agent 会话正在使用，退出会剪断它们`));
+    }, t('shutdownAgentWarning', { count: cut.agentCount })));
   }
   children.push(h('div', { key: 'body', style: STYLE.body }, ...body));
   if (failed) {
     // F9 步 4：弹层内 danger 错误条 + 原因；[重试][取消] 并存。
     children.push(h('div', { key: 'error', role: 'alert', 'data-sh-quit-error': 'true', style: STYLE.danger },
-      h('div', { key: 't' }, SHUTDOWN_TEXT.quitFailed(snapshot.failedName === '' ? '会话' : snapshot.failedName)),
-      snapshot.errorLine === '' ? null : h('div', { key: 'r', 'data-sh-quit-error-reason': 'true' }, SHUTDOWN_TEXT.reason(snapshot.errorLine)),
+      h('div', { key: 't' }, t('shutdownQuitFailed', { name: snapshot.failedName === '' ? t('shutdownSessionFallback') : snapshot.failedName })),
+      snapshot.errorLine === '' ? null : h('div', { key: 'r', 'data-sh-quit-error-reason': 'true' }, t('shutdownReason', { line: snapshot.errorLine })),
       // failed 计数来自最后一帧 E2（N11）；非零就写在错误条里，别让人以为只有这一条出错。
-      snapshot.failed > 0 ? h('div', { key: 'f', 'data-sh-quit-failed-count': String(snapshot.failed) }, `共 ${snapshot.failed} 个会话未能关闭`) : null));
+      snapshot.failed > 0 ? h('div', { key: 'f', 'data-sh-quit-failed-count': String(snapshot.failed) }, t('shutdownFailedCount', { count: snapshot.failed })) : null));
   }
   children.push(h('div', { key: 'foot', style: STYLE.foot },
     // 退出中弹层不可关闭（UI §4.7）：连 [取消] 也不给，失败态才把它放回来。
     stopping && !failed
       ? null
-      : h('button', { key: 'cancel', type: 'button', className: 'sh-btn', 'data-sh-quit-action': 'cancel', onClick: () => actions.cancel?.() }, SHUTDOWN_TEXT.cancel),
+      : h('button', { key: 'cancel', type: 'button', className: 'sh-btn', 'data-sh-quit-action': 'cancel', onClick: () => actions.cancel?.() }, t('cancel')),
     h('button', {
       key: 'quit',
       type: 'button',
@@ -617,7 +619,7 @@ export function renderShutdownSheet(snapshot, context = {}) {
       // 退出中不发第二发：主机对重复调用只回 `alreadyStopping`，按钮再可点就是骗人。
       disabled: stopping && !failed,
       onClick: () => (failed ? actions.retry?.() : actions.quit?.()),
-    }, failed ? SHUTDOWN_TEXT.retry : (stopping ? SHUTDOWN_TEXT.progress(snapshot.done, snapshot.total) : SHUTDOWN_TEXT.quit))));
+    }, failed ? t('retry') : (stopping ? t('shutdownProgress', { done: snapshot.done, total: snapshot.total }) : t('shellQuitTitle')))));
 
   return h('div', {
     className: 'sh-quit-overlay',
@@ -637,7 +639,7 @@ export function renderShutdownSheet(snapshot, context = {}) {
       actions.cancel?.();
     },
   },
-  h('div', { key: 'card', className: 'sh-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': SHUTDOWN_TEXT.title, style: STYLE.card }, ...children));
+  h('div', { key: 'card', className: 'sh-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('shutdownTitle'), style: STYLE.card }, ...children));
 }
 
 // ---------------------------------------------------------------------------

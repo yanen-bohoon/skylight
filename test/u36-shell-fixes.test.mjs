@@ -353,6 +353,9 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
   const html = read('shell/window.html');
   const dom = new JSDOM(html, { url: 'http://shell.test/', runScripts: 'outside-only' });
   const { window } = dom;
+  // U38：壳加载器按 navigator.language 绑定 zh/en；jsdom 默认 en-US。这里的断言是中文，
+  // 固定成 zh-CN，走的就是真实壳词典（不再是旧的英文兜底）。
+  Object.defineProperty(window.navigator, 'language', { value: 'zh-CN', configurable: true });
   if (devices !== null) window.localStorage.setItem('dsh.serial-log.devices.v1', JSON.stringify(devices));
   const eventSockets = [];
   const impl = {
@@ -393,6 +396,8 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
   window.eval(read('shell/host.mjs'));
   window.eval(read('client.js'));
   if (typeof window.__ioWorkbenchStart === 'function') window.__ioWorkbenchStart();
+  // 真实启动（React 挂载 + 面板 effect 开 /events）受机器负载影响；与 shell-mount 同口径，
+  // 等到那条事件面真的开了再交回用例（U38 卡片原有的轮询在这里统一成 waitFor）。
   await waitFor(() => eventSockets.length >= 1);
   return { dom, window, impl, eventSockets, ipc };
 }
@@ -432,7 +437,7 @@ test('B11 挂载层：设备区有挂载点，空态 / 占用行 [连接] 都在
     await waitFor(() => slot.querySelector('[data-sh-devices-mounted]') !== null);
     assert.ok(slot.querySelector('[data-sh-devices-mounted]'), 'React 槽真的挂上了');
     assert.ok(slot.querySelector('[data-dsl-pane="devices"]'), '复用同一份 devices pane');
-    assert.match(slot.textContent, /No devices/, '空态一行（与面板同一份英文兜底词典）');
+    assert.match(slot.textContent, /暂无设备/, '空态一行（壳词典 zh）');
   } finally {
     empty.dom.window.close();
   }
@@ -445,7 +450,7 @@ test('B11 挂载层：设备区有挂载点，空态 / 占用行 [连接] 都在
     assert.ok(row, '占用设备必须画在设备区里');
     const connect = row.querySelector('[data-dsl-action="reusable-connect"]');
     assert.equal(connect.disabled, true, '占用中的 [连接] 必须禁用');
-    assert.equal(connect.textContent, 'Connected', '占用时按钮文案改成「已连接」（面板同一份词典）');
+    assert.equal(connect.textContent, '已连接', '占用时按钮文案改成「已连接」（壳词典 zh）');
   } finally {
     busy.dom.window.close();
   }
@@ -540,7 +545,7 @@ test('K4 挂载层：关闭中 pane 的动作行全 disabled、发送栏禁用�
     const input = window.document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input');
     assert.ok(input, '串口发送输入框存在');
     assert.equal(input.disabled, true, '关闭中发送栏必须禁用');
-    assert.match(input.placeholder, /closing/iu, 'placeholder 必须说明原因');
+    assert.match(input.placeholder, /关闭中/, 'placeholder 必须说明原因');
     const buttons = [...window.document.querySelectorAll('[data-dsl-pane-actions="s1"] button')];
     assert.ok(buttons.length >= 3, '动作行有多个按钮');
     assert.ok(buttons.every((node) => node.disabled === true), '动作行按钮必须全部 disabled');
@@ -578,7 +583,7 @@ test('K6 挂载层：flashing 状态出现顶部黄条、发送栏禁用且 plac
     await waitFor(() => window.document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input') !== null);
     const input = window.document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input');
     assert.equal(input.disabled, true, '烧录中发送栏禁用');
-    assert.match(input.placeholder, /flashing|paused/iu, 'placeholder 说明烧录暂停');
+    assert.match(input.placeholder, /烧录/, 'placeholder 说明烧录暂停');
     assert.equal(window.document.querySelector('[data-dsl-pane="s1"] [data-dsl-action="send"]').disabled, true);
   } finally {
     mounted.dom.window.close();

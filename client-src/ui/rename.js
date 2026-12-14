@@ -13,6 +13,7 @@
 // - UI §4.5：Enter/失焦提交；Esc 取消（不发请求）；保存中再次 Enter 忽略；closing 不可编辑。
 import { ACTION_NAMES } from '../../host/protocol.js';
 import { textValue } from '../lib/values.js';
+import { formatMessage, translateZh, zh } from '../lib/i18n.js';
 
 /**
  * 动作名只从冻结族表里取：名字只许住在 `host/protocol.js`（G4），在壳里再写一份
@@ -34,18 +35,18 @@ export const RENAME_TIMEOUT_MS = 3_000;
 /** toast 停留时间（4s，UI §9.2 失败回滚一列）。 */
 export const RENAME_TOAST_MS = 4_000;
 
-/** UI §4.5 / §9.2 的固定文案，逐条照抄规格，不在这里另造说法。 */
+/** UI §4.5 / §9.2 的固定文案，逐条照抄规格，不在这里另造说法（zh 兼容默认值）。 */
 export const RENAME_TEXT = Object.freeze({
-  menu: '重命名',
-  placeholder: '名称（1–40 个字符）',
-  emptyHint: '名称不能为空',
-  tooLongHint: `最多 ${RENAME_NAME_MAX} 个字符`,
-  closingTooltip: '关闭中',
-  failed: '改名失败，已恢复原名',
-  noReason: '主机没有回执',
+  menu: zh.renameMenu,
+  placeholder: zh.renamePlaceholder,
+  emptyHint: zh.renameEmptyHint,
+  tooLongHint: formatMessage(zh.renameTooLongHint, { max: RENAME_NAME_MAX }),
+  closingTooltip: zh.renameClosingTooltip,
+  failed: zh.renameFailed,
+  noReason: zh.hostNoReply,
   // §6.1 按钮文案：`S.btn.retry` / `S.btn.dismiss`。
-  retry: '重试',
-  dismiss: '知道了',
+  retry: zh.retry,
+  dismiss: zh.dismiss,
 });
 
 /**
@@ -58,8 +59,9 @@ export const RENAME_TEXT = Object.freeze({
  * @param {unknown} value
  * @returns {{ ok: true, name: string } | { ok: false, hint: string }}
  */
-export function normalizeRenameName(value) {
-  if (typeof value !== 'string') return { ok: false, hint: RENAME_TEXT.emptyHint };
+export function normalizeRenameName(value, t = translateZh) {
+  const translate = typeof t === 'function' ? t : translateZh;
+  if (typeof value !== 'string') return { ok: false, hint: translate('renameEmptyHint') };
   // 控制字符先剥再 trim：纯控制字符的输入剥完就是空串，必须与纯空白同判。
   let stripped = '';
   for (const char of value) {
@@ -68,8 +70,8 @@ export function normalizeRenameName(value) {
     stripped += char;
   }
   const name = stripped.trim();
-  if (name.length < RENAME_NAME_MIN) return { ok: false, hint: RENAME_TEXT.emptyHint };
-  if (name.length > RENAME_NAME_MAX) return { ok: false, hint: RENAME_TEXT.tooLongHint };
+  if (name.length < RENAME_NAME_MIN) return { ok: false, hint: translate('renameEmptyHint') };
+  if (name.length > RENAME_NAME_MAX) return { ok: false, hint: translate('renameTooLongHint', { max: RENAME_NAME_MAX }) };
   return { ok: true, name };
 }
 
@@ -155,10 +157,11 @@ function isTypingTarget(target) {
  *
  * 参数只有 `{sessionId, name}`：`project`/`agent` 不是参数（K3，它们来自令牌）。
  */
-export async function commitRename(connection, { sessionId, name } = {}) {
+export async function commitRename(connection, { sessionId, name } = {}, t = translateZh) {
+  const translate = typeof t === 'function' ? t : translateZh;
   const id = textValue(sessionId);
-  if (id === '') return Object.freeze({ ok: false, reason: 'validation', hint: RENAME_TEXT.emptyHint });
-  const cleaned = normalizeRenameName(name);
+  if (id === '') return Object.freeze({ ok: false, reason: 'validation', hint: translate('renameEmptyHint') });
+  const cleaned = normalizeRenameName(name, translate);
   if (!cleaned.ok) return Object.freeze({ ok: false, reason: 'validation', hint: cleaned.hint });
   if (connection === null || typeof connection !== 'object' || typeof connection.rpc !== 'function') {
     throw new TypeError('commitRename needs the renderer-to-host connection seam');
@@ -231,6 +234,7 @@ function renameScheduleOf(options) {
 export function createRenameEditor(connection, options = {}) {
   const schedule = renameScheduleOf(options);
   const now = typeof options?.now === 'function' ? options.now : () => Date.now();
+  const t = typeof options?.t === 'function' ? options.t : translateZh;
   const listeners = new Set();
   const timers = new Map();
   const toasts = new Map();
@@ -258,7 +262,7 @@ export function createRenameEditor(connection, options = {}) {
   const expire = (id, opId) => {
     const current = snapshot.pending[id];
     if (current === undefined || current.opId !== opId) return;
-    settle(id, { ok: false, error: { code: 'session/rename-timeout', message: RENAME_TEXT.noReason } });
+    settle(id, { ok: false, error: { code: 'session/rename-timeout', message: t('hostNoReply') } });
   };
 
   const toast = (text, reason, failed, sessionId = '') => {
@@ -298,7 +302,7 @@ export function createRenameEditor(connection, options = {}) {
       failed: Object.freeze({ ...snapshot.failed, [id]: Object.freeze({ reason, at: now() }) }),
     });
     // 「重试」要能重新打开同一行的编辑器，所以失败 toast 必须记住是哪个会话。
-    toast(RENAME_TEXT.failed, reason || RENAME_TEXT.noReason, true, id);
+    toast(t('renameFailed'), reason || t('hostNoReply'), true, id);
     return Object.freeze({ ok: false, sessionId: id, name: current.name, previous: current.previous, reason });
   };
 
@@ -351,7 +355,7 @@ export function createRenameEditor(connection, options = {}) {
       if (sessionId === '') return null;
       // 同一会话同时只允许 1 个 pending 写操作（UI §9.3）：保存中再提交**忽略**，不叠加请求。
       if (snapshot.pending[sessionId] !== undefined) return null;
-      const cleaned = normalizeRenameName(draft);
+      const cleaned = normalizeRenameName(draft, t);
       if (!cleaned.ok) {
         controller.reject(cleaned.hint);
         return Object.freeze({ ok: false, reason: 'validation', hint: cleaned.hint });
@@ -375,7 +379,7 @@ export function createRenameEditor(connection, options = {}) {
       });
       const timer = schedule.set(() => expire(sessionId, opId), RENAME_TIMEOUT_MS);
       timers.set(sessionId, timer);
-      const result = await commitRename(connection, { sessionId, name: cleaned.name });
+      const result = await commitRename(connection, { sessionId, name: cleaned.name }, t);
       // 回执晚于超时 / 晚于事件：那次结算已经做过了，迟到的回执只作废，不再结算一次。
       if (snapshot.pending[sessionId]?.opId !== opId) return Object.freeze(result);
       return settle(sessionId, result);
@@ -508,6 +512,7 @@ export function selectActiveRenameInput() {
 }
 
 export function renderRenameEditor(h, rename, handlers = {}) {
+  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
   const actions = {
     onInput: typeof handlers.onInput === 'function' ? handlers.onInput : () => {},
     onSubmit: typeof handlers.onSubmit === 'function' ? handlers.onSubmit : () => {},
@@ -531,8 +536,8 @@ export function renderRenameEditor(h, rename, handlers = {}) {
     key: rename.key,
     type: 'text',
     className: 'sh-tree-rename-input',
-    'aria-label': RENAME_TEXT.placeholder,
-    placeholder: RENAME_TEXT.placeholder,
+    'aria-label': t('renamePlaceholder'),
+    placeholder: t('renamePlaceholder'),
     // 41 字符以上由 `normalizeRenameName` 拒（主机口径一致），这里不设 maxLength 把输入吃掉。
     value: rename.draft,
     autoFocus: true,
@@ -580,6 +585,7 @@ export function renderRenameHint(h, rename) {
 export function renderRenameToasts(h, toasts, handlers = {}) {
   const list = Array.isArray(toasts) ? toasts : [];
   if (list.length === 0) return null;
+  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
   const onDismiss = typeof handlers.onDismiss === 'function' ? handlers.onDismiss : () => {};
   const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
   const buttonStyle = {
@@ -615,7 +621,7 @@ export function renderRenameToasts(h, toasts, handlers = {}) {
           'data-sh-rename-retry': item.sessionId,
           style: buttonStyle,
           onClick: () => onRetry(item.sessionId),
-        }, RENAME_TEXT.retry)
+        }, t('retry'))
         : null,
       h('button', {
         key: 'dismiss',
@@ -624,5 +630,5 @@ export function renderRenameToasts(h, toasts, handlers = {}) {
         'data-sh-rename-dismiss': item.id,
         style: buttonStyle,
         onClick: () => onDismiss(item.id),
-      }, RENAME_TEXT.dismiss))));
+      }, t('dismiss')))));
 }

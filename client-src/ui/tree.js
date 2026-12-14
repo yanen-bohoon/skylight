@@ -10,8 +10,8 @@
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { ACTION_NAMES, EVENT_NAMES, RESET_EVENT_NAME } from '../../host/protocol.js';
 import { textValue } from '../lib/values.js';
+import { translateZh } from '../lib/i18n.js';
 import {
-  RENAME_TEXT,
   canBeginRename,
   canRenameSession,
   createRenameEditor,
@@ -23,7 +23,6 @@ import {
   selectActiveRenameInput,
 } from './rename.js';
 import {
-  CLOSE_TEXT,
   canCloseSession,
   createCloseController,
   renderClosingPill,
@@ -49,19 +48,6 @@ const EVENT_CLOSED = EVENT_NAMES.find((name) => name === 'session.closed');
 const EVENT_RENAMED = EVENT_NAMES.find((name) => name === 'session.renamed');
 const EVENT_ACTIVE = EVENT_NAMES.find((name) => name === 'session.active');
 const EVENT_UNREAD = EVENT_NAMES.find((name) => name === 'session.unread');
-
-/** 未分类的固定文案（UI §1.6 / §6.6）与行内固定文案（UI §1.3 / §4.2）。 */
-const TREE_TEXT = Object.freeze({
-  uncategorized: '未分类',
-  emptyProject: '还没有会话',
-  emptyAgent: '还没有会话',
-  emptyBranchAction: '+ 在此新建',
-  emptyUncategorized: '没有未分类的会话',
-  emptyTree: '还没有会话',
-  newSession: '+ 新建会话',
-  newSessionAction: '新建会话',
-  hostNotRunning: '主机未运行，无法新建会话',
-});
 
 /** 树宽与行高（UI §4.2 / §7.4）：渲染与样式共用一份，免得两边各写一个数。 */
 export const TREE_METRICS = Object.freeze({
@@ -200,7 +186,9 @@ export function treeMemoryOf(store = null, key = TREE_MEMORY_KEY) {
 // 模型
 // ---------------------------------------------------------------------------
 
-function sessionRow(entry, project) {
+function sessionRow(entry, project, t) {
+  const endpointLabel = endpointLabelOf(entry);
+  const displayName = treeDisplayName(entry);
   return Object.freeze({
     type: 'session',
     nodeKey: `s:${textValue(entry.id)}`,
@@ -208,10 +196,10 @@ function sessionRow(entry, project) {
     project,
     agent: agentOf(entry),
     branchKey: branchKeyOf(entry),
-    displayName: treeDisplayName(entry),
-    endpointLabel: endpointLabelOf(entry),
+    displayName,
+    endpointLabel,
     // `端点（name）` 是节点文本（§3.5 末条：壳拼括号，主机只给 path/host 与 name）。
-    label: `${endpointLabelOf(entry)}（${treeDisplayName(entry)}）`,
+    label: t('treeSessionLabel', { endpoint: endpointLabel, name: displayName }),
     session: entry,
     state: treeStateOf(entry),
     active: entry.active === true,
@@ -224,7 +212,7 @@ function sessionRow(entry, project) {
   });
 }
 
-function agentRow(project, agent, sessions, agents, memory) {
+function agentRow(project, agent, sessions, agents, memory, t) {
   const declared = agents.find((item) => textValue(item.project) === project && textValue(item.name) === agent);
   // §3.3：agent 不是实体，`attachedAt` = 名下最早的 `openedAt`；agent 表里给了就用它。
   // 「没有 attachedAt 的历史 agent」正是这段聚合值——所以 `attachedAtKnown` 只认表里那一份。
@@ -248,12 +236,12 @@ function agentRow(project, agent, sessions, agents, memory) {
     expanded: expandable && (remembered !== undefined ? remembered.expanded : active),
     expandable,
     empty: sessions.length === 0,
-    emptyText: TREE_TEXT.emptyAgent,
-    emptyAction: TREE_TEXT.emptyBranchAction,
+    emptyText: t('treeEmptySessions'),
+    emptyAction: t('treeEmptyBranchAction'),
   });
 }
 
-function projectRow(project, agentRows, memory, directSessions = null) {
+function projectRow(project, agentRows, memory, directSessions = null, t = translateZh) {
   // 未分类没有 agent 层（§1.3）：直接挂会话，形状上就没有 `agents` 这个键。
   const uncategorized = project === UNCATEGORIZED_PROJECT_KEY;
   const sessions = uncategorized
@@ -266,7 +254,7 @@ function projectRow(project, agentRows, memory, directSessions = null) {
     type: uncategorized ? 'uncategorized' : 'project',
     nodeKey,
     project,
-    label: uncategorized ? TREE_TEXT.uncategorized : project,
+    label: uncategorized ? t('treeUncategorized') : project,
     sessions: Object.freeze(sessions),
     count: sessions.length,
     unread: sessions.some((row) => row.unread),
@@ -276,7 +264,7 @@ function projectRow(project, agentRows, memory, directSessions = null) {
     expanded: uncategorized || (remembered !== undefined ? remembered.expanded : active),
     expandable: !uncategorized,
     empty: sessions.length === 0,
-    emptyText: uncategorized ? TREE_TEXT.emptyUncategorized : TREE_TEXT.emptyProject,
+    emptyText: uncategorized ? t('treeEmptyUncategorized') : t('treeEmptySessions'),
   };
   return Object.freeze(uncategorized
     ? base
@@ -294,12 +282,13 @@ export function buildSessionTree(sessions, options = {}) {
   const list = Array.isArray(sessions) ? sessions.filter(isRendered) : [];
   const agents = Array.isArray(options.agents) ? options.agents : [];
   const memory = options.expanded ?? null;
+  const t = typeof options.t === 'function' ? options.t : translateZh;
 
   const byProject = new Map();
   for (const entry of list) {
     const project = projectOf(entry);
     if (!byProject.has(project)) byProject.set(project, []);
-    byProject.get(project).push(sessionRow(entry, project));
+    byProject.get(project).push(sessionRow(entry, project, t));
   }
 
   const projects = [];
@@ -331,19 +320,20 @@ export function buildSessionTree(sessions, options = {}) {
       rows.filter((row) => row.agent === agent).sort(byOpenedAtDesc),
       agents,
       memory,
+      t,
     )).sort((left, right) => {
       if (left.attachedAtKnown !== right.attachedAtKnown) return left.attachedAtKnown ? -1 : 1;
       if (left.attachedAtKnown && left.attachedAt !== right.attachedAt) return left.attachedAt - right.attachedAt;
       return left.agent.localeCompare(right.agent);
     });
-    projects.push(projectRow(project, agentRows, memory));
+    projects.push(projectRow(project, agentRows, memory, null, t));
   }
   // 项目按最近活动倒序（§1.3）。
   projects.sort((left, right) => right.lastActivity - left.lastActivity || left.project.localeCompare(right.project));
 
   const uncategorizedSessions = (byProject.get(UNCATEGORIZED_PROJECT_KEY) ?? []).sort(byOpenedAtDesc);
   // 未分类：固定末位、永远存在、直接挂会话（§1.3 / §1.6）。
-  const uncategorizedRow = projectRow(UNCATEGORIZED_PROJECT_KEY, [], memory, uncategorizedSessions);
+  const uncategorizedRow = projectRow(UNCATEGORIZED_PROJECT_KEY, [], memory, uncategorizedSessions, t);
 
   const flat = [];
   for (const project of projects) {
@@ -364,7 +354,7 @@ export function buildSessionTree(sessions, options = {}) {
     flat: Object.freeze(flat),
     count: list.length,
     empty: list.length === 0,
-    emptyTitle: TREE_TEXT.emptyTree,
+    emptyTitle: t('treeEmptySessions'),
   });
 }
 
@@ -504,7 +494,10 @@ export function applyTreeFrame(sessions, frame) {
 }
 
 function renderTreeSnapshot(h, sessions, memory, handlers) {
-  const tree = buildSessionTree(sessions, { expanded: memory });
+  const tree = buildSessionTree(sessions, {
+    expanded: memory,
+    t: handlers !== null && typeof handlers === 'object' && typeof handlers.t === 'function' ? handlers.t : undefined,
+  });
   return renderSessionTree(h, tree, handlers);
 }
 
@@ -591,6 +584,8 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     // 属性名不叫 `seam`：`client.js` 手写半在加载器外壳里有一个同名局部量，生成区借用者守卫
     // 按名字判（`x.seam` 也会命中），所以两边都用 `connectionSeam` 这个不与手写半重名的键。
     const treeSeam = props !== null && typeof props === 'object' ? props.connectionSeam : null;
+    // U38：壳槽注入的翻译函数（语言由壳加载器按 navigator.language 绑定）；没有时用 zh。
+    const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
     // U33：壳级事件面总装（`ui/shell-wiring` 那一份）。给了它，树就不再自己开 /events，
     // 只挂总装递进来的同一条连接——断线重连、崩溃横幅、[重试] 都归总装。
     const shellWiring = props !== null && typeof props === 'object' ? props.shellWiring : null;
@@ -612,12 +607,12 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     };
     const [renameEditor] = useState(() => (
       rename ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
-        ? createRenameEditor(treeSeam)
+        ? createRenameEditor(treeSeam, { t })
         : null)
     ));
     const [closeController] = useState(() => (
       close ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
-        ? createCloseController(treeSeam)
+        ? createCloseController(treeSeam, { t })
         : null)
     ));
     // U30：未分类清理控制器同样可注入（测试走假乐观引擎），生产里按接缝新建。
@@ -629,6 +624,7 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     const [uncatController] = useState(() => (
       uncatPrune ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
         ? createUncatPruneController(treeSeam, {
+          t,
           onPruned: () => {
             const handler = latestProps.current !== null && typeof latestProps.current === 'object'
               && typeof latestProps.current.onUncatPruned === 'function' ? latestProps.current.onUncatPruned : null;
@@ -768,6 +764,7 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     }, [renameState === null ? '' : renameState.editing?.key ?? '']);
     return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
       renderTreeSnapshot(render, displaySessions, memory, {
+        t,
         onSelect,
         onToggle,
         onNewBranch,
@@ -964,8 +961,8 @@ function sessionDotColor(state) {
   return 'var(--sh-success)';
 }
 
-function sourceBadge(openedBy) {
-  return openedBy === 'human' ? '人工' : 'AI';
+function sourceBadge(openedBy, t) {
+  return openedBy === 'human' ? t('humanSource') : t('agentSource');
 }
 
 function rowButton(h, { node, className, height, indent, selected, expanded, expandable, onClick, onDoubleClick, onKeyDown, style, children }) {
@@ -1006,6 +1003,7 @@ function renderSessionRow(h, node, handlers) {
   if (node.state === 'error') classes.push('sh-tree-error');
   // B3：crashed/host-stopped → 整树只读（灰点、菜单/关闭禁用）；行本身仍可见。
   const readOnly = handlers.readOnly === true;
+  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
   const rename = handlers.rename ?? null;
   const editing = rename !== null && rename.editing !== null && rename.editing.sessionId === node.id ? rename.editing : null;
   const pending = editing === null && rename !== null ? (rename.pending[node.id] ?? null) : null;
@@ -1056,12 +1054,12 @@ function renderSessionRow(h, node, handlers) {
         style: { ...TREE_STYLE.sessionDot, background: readOnly ? 'var(--sh-border-3)' : sessionDotColor(node.state) },
       }),
       editing === null
-        ? renderSessionLabel(h, node, shown, canOpen ? () => handlers.onRename(node.id, shown.name) : undefined)
-        : renderSessionLabelEditing(h, node, editing, handlers),
+        ? renderSessionLabel(h, node, shown, canOpen ? () => handlers.onRename(node.id, shown.name) : undefined, t)
+        : renderSessionLabelEditing(h, node, editing, handlers, t),
       editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
       // U28：关闭中 pill 与 30s 灰字都占名称格之后的位置（UI §11.3 ② / ⑤）。
-      closePending ? renderClosingPill(h, node.id) : null,
-      closeUnconfirmed ? renderUnconfirmedHint(h, node.id) : null,
+      closePending ? renderClosingPill(h, node.id, t) : null,
+      closeUnconfirmed ? renderUnconfirmedHint(h, node.id, t) : null,
       // N3（U26 L2）：乐观行必须看得见——「打开中」pill；15s 后 hint 变成「仍在打开…」。
       node.state === 'opening'
         ? h('span', {
@@ -1070,7 +1068,7 @@ function renderSessionRow(h, node, handlers) {
           'data-sh-tree-opening': node.id,
           title: node.hint === '' ? undefined : node.hint,
           style: { ...TREE_STYLE.pill, color: 'var(--sh-warn)' },
-        }, node.hint === '' ? '打开中' : `打开中 · ${node.hint}`)
+        }, node.hint === '' ? t('treeOpening') : t('treeOpeningWithHint', { hint: node.hint }))
         : null,
       node.state === 'error' && node.reason !== ''
         ? h('span', {
@@ -1092,7 +1090,7 @@ function renderSessionRow(h, node, handlers) {
           style: TREE_STYLE.agentBadge,
         }, node.agent)
         : null,
-      h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy)),
+      h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy, t)),
       node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
       // 行尾 ⋯：打开行菜单（重命名 / 关闭会话，UI §4.2 / §4.5 / §4.6，U28 收口 N1）。
       // closing 时禁用并给 tooltip；关闭中的乐观行同样不可点菜单（UI §4.6「中」）。
@@ -1100,11 +1098,11 @@ function renderSessionRow(h, node, handlers) {
         key: 'menu',
         type: 'button',
         className: 'sh-tree-menu',
-        'aria-label': `${shown.name} 菜单`,
+        'aria-label': t('treeSessionMenu', { name: shown.name }),
         'data-sh-tree-menu': node.nodeKey,
         // closing 是终态路径，禁用；菜单项内部再按 canOpen / canClose 各自判；只读整行禁用。
         disabled: readOnly || !canRenameSession(node.session) || closePending,
-        title: canRenameSession(node.session) ? undefined : RENAME_TEXT.closingTooltip,
+        title: canRenameSession(node.session) ? undefined : t('renameClosingTooltip'),
         style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
         onClick: (event) => {
           // 行点击是选中，⋯ 只处理自己的事：不让一次点击同时做两件事。
@@ -1118,8 +1116,8 @@ function renderSessionRow(h, node, handlers) {
         key: 'close',
         type: 'button',
         className: 'sh-tree-close',
-        'aria-label': CLOSE_TEXT.action,
-        title: CLOSE_TEXT.action,
+        'aria-label': t('closeAction'),
+        title: t('closeAction'),
         'data-sh-tree-close': node.id,
         disabled: readOnly || closePending || !canCloseSession(node.session),
         style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
@@ -1134,8 +1132,8 @@ function renderSessionRow(h, node, handlers) {
 }
 
 /** 静态名称格：保存中挂 1px accent 虚线底边，其余原样（UI §4.5「成功 → 虚线消失」）。 */
-function renderSessionLabel(h, node, shown, onDoubleClick = undefined) {
-  const prefix = `${node.endpointLabel}（${shown.name}）`;
+function renderSessionLabel(h, node, shown, onDoubleClick = undefined, t = translateZh) {
+  const prefix = t('treeSessionLabel', { endpoint: node.endpointLabel, name: shown.name });
   return h('span', {
     key: 'label',
     className: 'sh-tree-label',
@@ -1148,16 +1146,16 @@ function renderSessionLabel(h, node, shown, onDoubleClick = undefined) {
 }
 
 /** 编辑中的名称格：端点前缀保留，括号里换成输入框（UI §4.5 编辑态）。 */
-function renderSessionLabelEditing(h, node, editing, handlers) {
+function renderSessionLabelEditing(h, node, editing, handlers, t = translateZh) {
   return h('span', {
     key: 'label',
     className: 'sh-tree-label sh-tree-label-editing',
     'data-sh-rename-state': 'editing',
     style: { ...TREE_STYLE.label, display: 'flex', alignItems: 'center', gap: '2px' },
   },
-    h('span', { key: 'prefix', className: 'sh-tree-label-prefix' }, `${node.endpointLabel}（`),
-    renderRenameEditor(h, editing, handlers.renameActions ?? {}),
-    h('span', { key: 'suffix', className: 'sh-tree-label-suffix' }, '）'));
+    h('span', { key: 'prefix', className: 'sh-tree-label-prefix' }, t('treeSessionLabelOpen', { endpoint: node.endpointLabel })),
+    renderRenameEditor(h, editing, { ...(handlers.renameActions ?? {}), t }),
+    h('span', { key: 'suffix', className: 'sh-tree-label-suffix' }, t('treeSessionLabelClose')));
 }
 
 /**
@@ -1168,6 +1166,7 @@ function renderSessionLabelEditing(h, node, editing, handlers) {
 function renderSessionMenu(h, node, handlers) {
   const shown = renameDisplayOf(node.session, null);
   const readOnly = handlers.readOnly === true;
+  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
   const canRename = !readOnly && canBeginRename(node.session, handlers.rename);
   const closePending = handlers.close !== null && handlers.close !== undefined
     && typeof handlers.close.pending === 'object'
@@ -1212,8 +1211,8 @@ function renderSessionMenu(h, node, handlers) {
       flexDirection: 'column',
     },
   },
-    menuItem('rename', RENAME_TEXT.menu, canRename, () => handlers.onRename(node.id, shown.name)),
-    menuItem('close', CLOSE_TEXT.action, canClose, () => handlers.onCloseSession(node.id)));
+    menuItem('rename', t('renameMenu'), canRename, () => handlers.onRename(node.id, shown.name)),
+    menuItem('close', t('closeAction'), canClose, () => handlers.onCloseSession(node.id)));
 }
 
 function renderAgentRow(h, node, handlers) {
@@ -1302,7 +1301,10 @@ export function renderSessionTree(h, tree, handlers = {}) {
     // B3：整树只读（行按钮、菜单项、新建入口一起禁用）。
     readOnly: handlers.readOnly === true,
     skeleton: handlers.skeleton === true,
+    // U38：壳注入的 t（zh/en 由加载器绑定）；直接调用（单测/DSH）没有 t 时回落 zh。
+    t: typeof handlers.t === 'function' ? handlers.t : translateZh,
   };
+  const t = bound.t;
   const rows = [];
   // 树头（UI §4.2）：标题 + [+ 新建] + [历史]。主机未运行或整树只读时入口禁用
   // （UI §4.4「主机未运行」/ §11.8 崩溃只读）。
@@ -1313,18 +1315,18 @@ export function renderSessionTree(h, tree, handlers = {}) {
     className: 'sh-tree-head',
     style: { display: 'flex', alignItems: 'center', gap: '6px', height: `${TREE_METRICS.header}px`, padding: '0 8px' },
   },
-    h('span', { key: 'title', style: { flex: '1', color: 'var(--sh-text-2)' } }, '会话'),
+    h('span', { key: 'title', style: { flex: '1', color: 'var(--sh-text-2)' } }, t('treeTitle')),
     h('button', {
       key: 'new',
       type: 'button',
       className: 'sh-tree-new',
-      title: hostRunning ? TREE_TEXT.newSession : TREE_TEXT.hostNotRunning,
-      'aria-label': TREE_TEXT.newSession,
+      title: hostRunning ? t('treeNewSession') : t('treeHostNotRunning'),
+      'aria-label': t('treeNewSession'),
       'data-sh-tree-action': 'new-session',
       disabled: !hostRunning,
       style: { border: 'none', background: 'transparent', color: hostRunning ? 'var(--sh-accent)' : 'var(--sh-text-3)', cursor: hostRunning ? 'pointer' : 'not-allowed', font: 'inherit' },
       onClick: () => bound.onNewSession(),
-    }, TREE_TEXT.newSession),
+    }, t('treeNewSession')),
   ));
   // B3：首帧基线未到（loading/connecting）画 6 行骨架，不落空态卡（空态只属于 `empty`）。
   if (bound.skeleton) {
@@ -1341,7 +1343,7 @@ export function renderSessionTree(h, tree, handlers = {}) {
     return h('div', {
       className: 'sh-tree',
       role: 'tree',
-      'aria-label': '会话',
+      'aria-label': t('treeTitle'),
       'data-sh-tree': 'true',
       'data-sh-tree-skeleton': 'true',
       style: { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` },
@@ -1386,7 +1388,7 @@ export function renderSessionTree(h, tree, handlers = {}) {
           key: 'menu',
           type: 'button',
           className: 'sh-tree-menu',
-          'aria-label': `${node.label} 菜单`,
+          'aria-label': t('treeSessionMenu', { name: node.label }),
           'data-sh-tree-menu': node.nodeKey,
           disabled: readOnly,
           style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
@@ -1404,6 +1406,7 @@ export function renderSessionTree(h, tree, handlers = {}) {
     // U30：未分类行下方的清空菜单（开着的唯一一份；点菜单项走控制器，弹层随后由快照接管）。
     if (node.type === 'uncategorized' && bound.uncat !== null && bound.uncat.menuOpen) {
       rows.push(renderUncatMenu(h, {
+        t,
         canPrune: node.count > 0 || bound.uncatHasArchive === true,
         hostRunning,
         onPrune: bound.onUncatPrune,
@@ -1436,30 +1439,34 @@ export function renderSessionTree(h, tree, handlers = {}) {
         disabled: readOnly,
         style: { justifySelf: 'start', border: 'none', background: 'transparent', color: 'var(--sh-accent)', cursor: 'pointer', font: 'inherit', padding: '0' },
         onClick: () => bound.onNewSession(),
-      }, TREE_TEXT.newSessionAction),
+      }, t('treeNewSessionAction')),
     ));
   }
   return h('div', {
     className: 'sh-tree',
     role: 'tree',
-    'aria-label': '会话',
+    'aria-label': t('treeTitle'),
     'data-sh-tree': 'true',
     style: { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` },
   }, ...rows, renderRenameToasts(h, bound.rename?.toasts, {
+    t,
     onDismiss: bound.onDismissToast,
     onRetry: bound.onRetryToast,
   }),
   renderCloseToasts(h, bound.close?.toasts, {
+    t,
     onDismiss: bound.onCloseDismissToast,
     onRetry: bound.onCloseRetryToast,
   }),
   // U30：P7 弹层与 toast 画在树输出末尾（遮罩自身 fixed，落点不影响布局）。
   renderUncatPruneSheet(h, bound.uncat, {
+    t,
     onCancel: bound.onUncatCancel,
     onPrune: bound.onUncatConfirm,
     onRetry: bound.onUncatRetry,
   }),
   renderUncatPruneToasts(h, bound.uncat?.toasts, {
+    t,
     onDismiss: bound.onUncatDismissToast,
   }));
 }

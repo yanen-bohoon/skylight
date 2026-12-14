@@ -13,6 +13,7 @@
 // 事件名与首帧规则只从 `host/protocol.js` 取（G4）；这里不新增任何动作、事件或错误码。
 import { EVENT_NAMES, RESET_EVENT_NAME } from '../../host/protocol.js';
 import { textValue } from '../lib/values.js';
+import { formatMessage, translateZh, zh } from '../lib/i18n.js';
 import { applyTreeFrame } from './tree.js';
 
 /** §4.5 E3：主机收尾事件。按名字从冻结表取，不抄字面量。 */
@@ -49,13 +50,13 @@ export const SHELL_CHIP = Object.freeze({
   stopped: 'stopped',
 });
 
-/** §8 / §11.8 的固定文案：chip、重连进度、崩溃横幅。 */
+/** §8 / §11.8 的固定文案：chip、重连进度、崩溃横幅（zh 兼容导出；渲染走注入的 `t`）。 */
 export const SHELL_STATUS_TEXT = Object.freeze({
-  starting: '正在启动主机…',
-  running: '运行中',
-  reconnecting: (attempt, max) => `正在重连（${attempt}/${max}）`,
-  error: '主机异常',
-  stopped: '已停止',
+  starting: zh.shellStatusStarting,
+  running: zh.shellStatusRunning,
+  reconnecting: (attempt, max) => translateZh('shellStatusReconnecting', { attempt, max }),
+  error: zh.shellStatusError,
+  stopped: zh.shellStatusStopped,
 });
 
 /**
@@ -67,7 +68,8 @@ export const SHELL_STATUS_TEXT = Object.freeze({
  * - `crashed` → chip「主机异常」、横幅 + [重试]、整树只读、全部写操作禁用；
  * - `host-stopped` → chip「已停止」、P0 只读（P12 由 U29 弹层画）。
  */
-export function shellViewOf(snapshot) {
+export function shellViewOf(snapshot, t = translateZh) {
+  const translate = typeof t === 'function' ? t : translateZh;
   const snap = snapshot !== null && typeof snapshot === 'object' ? snapshot : {};
   const phase = textValue(snap.phase) || SHELL_WIRING_PHASE.loading;
   const attempt = Number.isInteger(snap.reconnectAttempt) ? snap.reconnectAttempt : 0;
@@ -75,24 +77,30 @@ export function shellViewOf(snapshot) {
   const reconnecting = phase === SHELL_WIRING_PHASE.reconnecting || phase === SHELL_WIRING_PHASE.disconnected;
   const crashed = phase === SHELL_WIRING_PHASE.crashed;
   const stopped = phase === SHELL_WIRING_PHASE.hostStopped;
+  const droppedSessions = Array.isArray(snap.droppedSessions) ? snap.droppedSessions : Object.freeze([]);
+  const reconnectLabel = translate('shellStatusReconnecting', { attempt, max });
   let chipState = SHELL_CHIP.running;
-  let chipLabel = SHELL_STATUS_TEXT.running;
+  let chipLabel = translate('shellStatusRunning');
   if (phase === SHELL_WIRING_PHASE.loading) {
     chipState = SHELL_CHIP.starting;
-    chipLabel = SHELL_STATUS_TEXT.starting;
+    chipLabel = translate('shellStatusStarting');
   } else if (reconnecting) {
     chipState = SHELL_CHIP.reconnecting;
-    chipLabel = SHELL_STATUS_TEXT.reconnecting(attempt, max);
+    chipLabel = reconnectLabel;
   } else if (crashed) {
     chipState = SHELL_CHIP.error;
-    chipLabel = SHELL_STATUS_TEXT.error;
+    chipLabel = translate('shellStatusError');
   } else if (stopped) {
     chipState = SHELL_CHIP.stopped;
-    chipLabel = SHELL_STATUS_TEXT.stopped;
+    chipLabel = translate('shellStatusStopped');
   }
   const banner = reconnecting
-    ? SHELL_STATUS_TEXT.reconnecting(attempt, max)
-    : (crashed ? (textValue(snap.banner) || SHELL_WIRING_TEXT.banner(0)) : null);
+    ? reconnectLabel
+    : (crashed
+      ? (droppedSessions.length > 1
+        ? translate('shellStoppedBannerCount', { count: droppedSessions.length })
+        : translate('shellStoppedBanner'))
+      : null);
   return Object.freeze({
     phase,
     attempt,
@@ -103,7 +111,7 @@ export function shellViewOf(snapshot) {
     // 崩溃横幅带 [重试]；重连横幅只是进度，不提供第二个出口。
     showRetry: crashed,
     bannerKind: reconnecting ? 'reconnect' : (crashed ? 'crash' : null),
-    droppedSessions: Array.isArray(snap.droppedSessions) ? snap.droppedSessions : Object.freeze([]),
+    droppedSessions,
     // UI §11.8：崩溃与主机停止都让 P0 只读（树灰点、全部写操作禁用）。
     readOnly: crashed || stopped,
     skeleton: phase === SHELL_WIRING_PHASE.loading,
@@ -117,10 +125,10 @@ export const SHELL_WIRING_DEFAULTS = Object.freeze({
   maxReconnectAttempts: 3,
 });
 
-/** §11.8 横幅文案：会话数 > 1 才带计数，其余不凑「1 个」。 */
+/** §11.8 横幅文案：会话数 > 1 才带计数，其余不凑「1 个」（zh 兼容导出）。 */
 export const SHELL_WIRING_TEXT = Object.freeze({
-  banner: (count) => (count > 1 ? `主机已停止：${count} 个会话已断开` : '主机已停止'),
-  retry: '重试',
+  banner: (count) => formatMessage(count > 1 ? zh.shellStoppedBannerCount : zh.shellStoppedBanner, { count }),
+  retry: zh.retry,
 });
 
 /**
