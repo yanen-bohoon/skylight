@@ -10,6 +10,7 @@ import {
   renderPanel,
   sessionById,
   sessionList,
+  waitForStreamSilent,
 } from './client-harness.mjs';
 
 /**
@@ -587,14 +588,14 @@ test('静默豁免: 冻结 + 宿主推 connected + 3.4 s 不报「数据流已�
   // 宿主还没处理关闭，回了一帧 connected：静默判据的前置条件成立了，
   // 只剩「冻结会话不吃静默计时」这一道防线。
   emit(booted, { type: 'state', state: 'connected' });
-  await sleep(3400);
+  const unfrozenSilentMs = await waitForStreamSilent(booted, 's2', 3000);
 
   const snapshot = booted.logModel.getSnapshot();
   const frozen = sessionById(snapshot, 's1');
   assert.equal(frozen.state, 'connected');
   assert.equal(frozen.streamFrozen, true);
   assert.equal(frozen.streamSilentMs, 0, '冻结期间不许涨静默秒数');
-  assert.ok(sessionById(snapshot, 's2').streamSilentMs >= 3000, '判据没有被整体关掉');
+  assert.ok(unfrozenSilentMs >= 3000, '判据没有被整体关掉');
 
   booted.logModel.activateSession('s1');
   assert.equal(byClass(paneOf(renderPanel(booted).tree, 's1'), 'dsl-presence-stream-silent').length, 0);

@@ -13,6 +13,7 @@ import {
   renderPanel,
   sessionById,
   singleton,
+  waitForStreamSilent,
 } from './client-harness.mjs';
 
 const WAITING_FIELDS = Object.freeze({
@@ -581,7 +582,8 @@ test('间歇设备离线：list 的 presence=offline 归一成等待设备，静
   streamOf(booted, 's-strict').message(streamSnapshot('s-strict', 'COM7'));
   assert.equal(sessionById(booted.logModel.getSnapshot(), 's-intermittent').streamSilentMs, 0);
 
-  await sleeps(3400);
+  // 静默值由 1 s ticker 采样：等它真的越过阈值，而不是赌固定睡眠的长度。
+  const strictSilentMs = await waitForStreamSilent(booted, 's-strict', 3000);
 
   // ⅰ 间歇 + presence offline + 3 秒无帧：等待/自动重连，不出「卡死」横幅。
   const waiting = sessionById(booted.logModel.getSnapshot(), 's-intermittent');
@@ -597,8 +599,7 @@ test('间歇设备离线：list 的 presence=offline 归一成等待设备，静
   assert.doesNotMatch(waitingText, /数据流已中断|不会自己恢复|卡死/);
 
   // ⅱ 严格 + 3 秒无帧：红线不变，横幅照旧。
-  const strict = sessionById(booted.logModel.getSnapshot(), 's-strict');
-  assert.ok(strict.streamSilentMs >= 3000, `silentMs=${strict.streamSilentMs}`);
+  assert.ok(strictSilentMs >= 3000, `silentMs=${strictSilentMs}`);
   // 只画当前会话的 pane：切到严格那条再断言，避免把「没渲染」当成「没提示」。
   booted.logModel.activateSession('s-strict');
   const strictPane = paneOf(renderPanel(booted, 'zh').tree, 's-strict');

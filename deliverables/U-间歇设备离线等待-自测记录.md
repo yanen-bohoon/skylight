@@ -93,9 +93,27 @@ Host 侧（只读核对，未改动）：
 
 | 文件 | 变化 |
 |---|---|
-| `client-src/lib/model-normalizers.js` | +20 / -4（唯一逻辑改动） |
-| `client.js` | +20 / -4（生成区 `lib/model-normalizers`，由构建脚本产出） |
+| `client-src/lib/model-normalizers.js` | +18 / -2（唯一逻辑改动） |
+| `client.js` | +18 / -2（生成区 `lib/model-normalizers`，由构建脚本产出） |
 | `test/intermittent-device.test.mjs` | +149（两条新用例与契约形状夹具） |
 | `deliverables/U-间歇设备离线等待-自测记录.md` | 本记录 |
 
 临时复现脚本与备份已删除，未入库。
+
+## 十、评审 B1 返工（测试计时，不加代码改动）
+
+评审（`deliverables/评审-间歇离线误报-799fd99.md`，🟡 有条件通过）指出：新用例在 `sleeps(3400)` 后断言
+`streamSilentMs >= 3000`，而该值只由 1 s ticker 采样；慢机上第 3 次采样算出 2999.x ms 会返回 0，
+下一次采样要到 4 s，于是全量下偶发红。修复代码本身已通过评审，本返工**不动**
+`client-src/lib/model-normalizers.js` 与 `client.js`（`git diff` 对这两个文件为空）。
+
+- 新增 `test/client-harness.mjs#waitForStreamSilent`：每 50 ms 采样一次，直到某会话 `streamSilentMs`
+  越过阈值，最多等 6 s；超时返回最后读数，调用方断言照常红（不会假绿）。
+- 三处同型固定睡眠改为条件等待：`test/intermittent-device.test.mjs`（B1 本体）、
+  `test/stream-gap-client.test.mjs:201`（评审点名的既有同型断言）、`test/disconnect-freeze.test.mjs:590`
+  （同一模式的「判据没有被整体关掉」断言）。断言的语义词不变：仍然是「越过 3 秒阈值」。
+- 不掩盖行为：`waitForStreamSilent` 只读模型快照、从不触发状态写；阈值达不到时超过 6 s 就返回最后读数（多为 0），
+  调用方断言照常红，不会变成假绿。
+- 复跑：三个文件连跑 4 次均 42/42 绿；全量（排除 `test/real-device.test.mjs`，COM20 被现场宿主占用）
+  **连续两次均为 1505 tests / 1502 pass / 0 fail / 3 skipped，EXITCODE=0**。构建产物再次
+  `already up to date`（零 diff）。
