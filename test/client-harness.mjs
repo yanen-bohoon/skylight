@@ -552,6 +552,24 @@ export function sessionById(snapshot, id) {
   return snapshot.sessions.find(session => session.id === id);
 }
 
+/**
+ * 等到某个会话的静默值真的越过阈值。
+ *
+ * `streamSilentMs` 由 1 s ticker 采样，不是连续时钟：固定 sleep(3400) 在慢机上可能
+ * 正好错过第 3 次采样（算出 2999.x ms → 返回 0），下一次采样要等到 4 s。这里按条件
+ * 轮询，最多等 timeoutMs；超时返回最后一次读数，让调用方的断言照常红。
+ */
+export async function waitForStreamSilent(booted, sessionId, minimumMs = 3000, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = 0;
+  for (;;) {
+    last = sessionById(booted.logModel.getSnapshot(), sessionId)?.streamSilentMs ?? 0;
+    if (last >= minimumMs) return last;
+    if (Date.now() >= deadline) return last;
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
+}
+
 export function emitData(booted, sessionId, lines) {
   const socket = booted.sockets.find(item => item.path.includes(`sessionId=${sessionId}`));
   assert.ok(socket, `missing stream for ${sessionId}`);

@@ -11,6 +11,7 @@ import {
   renderPanel,
   sessionById,
   sessionList,
+  waitForStreamSilent,
 } from './client-harness.mjs';
 
 /**
@@ -198,9 +199,8 @@ test('断流判据: 3 秒收不到任何帧就报「中断 N 秒」，与丢行�
   assert.equal(sessionById(booted.logModel.getSnapshot(), 's1').streamGapLines, 1000);
 
   // 此后再没有任何帧：链路或消费者永久静默（评审 B1 / R6 场景）。
-  await sleep(3400);
-  const silent = sessionById(booted.logModel.getSnapshot(), 's1');
-  assert.ok(silent.streamSilentMs >= 3000, `silentMs=${silent.streamSilentMs}`);
+  const silentMs = await waitForStreamSilent(booted, 's1', 3000);
+  assert.ok(silentMs >= 3000, `silentMs=${silentMs}`);
   // SSH transcript 流没有每秒心跳，空闲是正常的：不许把空闲的 SSH 面板报成中断。
   assert.equal(sessionById(booted.logModel.getSnapshot(), 'ssh-1').streamSilentMs, 0);
   const pane = paneOf(renderPanel(booted).tree);
@@ -354,4 +354,3 @@ test('重复或回退的 streamSeq 不重复计账，也不清掉已有缺口', 
   const session = sessionById(booted.logModel.getSnapshot(), 's1');
   assert.equal(session.streamGapLines, 1000, '回退 seq 既不缺口也不清账');
 });
-

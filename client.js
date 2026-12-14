@@ -4403,6 +4403,7 @@ window.__ModuleLoader__.load({
       const baudRate = Number.isInteger(value.baudRate) && value.baudRate > 0
         ? value.baudRate
         : DEFAULT_BAUD_RATE;
+      const presencePolicy = normalizePresencePolicy(value.presencePolicy);
       return Object.freeze({
         transport: 'serial',
         id,
@@ -4410,17 +4411,32 @@ window.__ModuleLoader__.load({
         baudRate,
         kind: value.kind === 'native' || value.kind === 'bridge' ? value.kind : 'unknown',
         stableId: textValue(value.stableId),
-        presencePolicy: normalizePresencePolicy(value.presencePolicy),
+        presencePolicy,
         lastSeen: presenceTimestamp(value.lastSeen),
         offlineSince: presenceTimestamp(value.offlineSince),
         reconnectAttempt: presenceAttempt(value.reconnectAttempt),
-        state: normalizeSessionState(value.state),
+        state: serialStateOf(value, presencePolicy),
         external: value.external === true,
         origin,
         dshSessionId,
         projectKey,
         createdAt,
       });
+    }
+
+    /**
+     * 公开状态把「会话开着」与「设备还在」拆成两轴（host/session-state.js §3.4）：间歇
+     * 设备掉线时 Host 报的仍是 `state: 'open'`，只有 `presence` 变 `offline`。只读 state
+     * 会把它归一成「已连接」——设备不发电，3 秒后顶部就误报「数据流已中断、不会自己恢复」。
+     * 严格会话的掉线是终态 `error`，不经这一映射，行为保持不变。
+     */
+    function serialStateOf(value, presencePolicy) {
+      const state = normalizeSessionState(value.state);
+      if (presencePolicy !== 'intermittent') return state;
+      if (value.presence !== 'offline' && value.presence !== 'ambiguous') return state;
+      // 只改写「还在线」的假象：`error`（离线超时/终态）等真实结论优先。
+      if (state !== 'connected' && state !== 'reconnecting') return state;
+      return value.presence === 'offline' ? 'waiting-device' : 'ambiguous';
     }
 
     function sessionInfoOf(record) {
