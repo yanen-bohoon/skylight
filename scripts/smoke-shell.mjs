@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * U40 桌面壳冒烟：**真实**启动 `electron shell/main.mjs`，等真窗口出现，用 PowerShell 读
- * `MainWindowTitle` 断言它是 `dsh-io-workbench`；随后用发现文件里的 root token 发
+ * `MainWindowTitle` 断言它是 `dsh-pane`；随后用发现文件里的 root token 发
  * `host.shutdown` 收掉主机，再清掉 Electron 进程树与临时目录。
  *
  * 退出码：0 = PASS 或明确的 SKIP（打印原因，不静默）；1 = FAIL。
@@ -20,7 +20,7 @@ import { TOKEN_HEADER } from '../host/protocol.js';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const HOST_DIRECTORY = 'io-workbench';
-const WINDOW_TITLE = 'dsh-io-workbench';
+const WINDOW_TITLE = 'dsh-pane';
 const WINDOW_TIMEOUT_MS = 45_000;
 const require = createRequire(import.meta.url);
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });

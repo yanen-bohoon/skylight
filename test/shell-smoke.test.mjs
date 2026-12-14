@@ -39,7 +39,7 @@ function runSmoke(timeoutMs = 110_000) {
   });
 }
 
-test('smoke: 真 electron shell/main.mjs 开窗，标题 dsh-io-workbench（不可用则明确 skip）', { timeout: 120_000 }, async (t) => {
+test('smoke: 真 electron shell/main.mjs 开窗，标题 dsh-pane（不可用则明确 skip）', { timeout: 120_000 }, async (t) => {
   const result = await runSmoke();
   assert.equal(result.signal, null, `冒烟进程不能被信号杀掉\nstderr:\n${result.stderr}`);
   assert.equal(result.code, 0, `冒烟必须 PASS 或明确 SKIP\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
@@ -51,7 +51,7 @@ test('smoke: 真 electron shell/main.mjs 开窗，标题 dsh-io-workbench（不�
   }
   assert.match(result.stdout, /"status": "PASS"/, `没装 Electron 时必须 SKIP，装了就必须真开窗：${result.stdout}`);
   const payload = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
-  assert.equal(payload.title, 'dsh-io-workbench');
+  assert.equal(payload.title, 'dsh-pane');
   assert.equal(typeof payload.shellPid, 'number');
   assert.equal(typeof payload.hostPid, 'number', '窗口背后的主机是壳拉起的真进程');
 });
