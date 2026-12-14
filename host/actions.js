@@ -720,10 +720,12 @@ function runHostShutdown(ctx) {
 }
 
 /** `host.window.show`：只登记"该起一个壳"，真正 spawn 由组合根注入（30s 去抖在那边，§4.4 A）。 */
-function runHostWindowShow(ctx) {
+async function runHostWindowShow(ctx) {
   const show = ctx.bindings.show;
   if (typeof show !== 'function') return failure(INTERNAL, '当前主机不能拉起壳（--shell=never）');
-  const shown = show();
+  const shown = await show();
+  // 组合根给失败信封（拉起失败 → `host/shell-failed`，§4.4 A）时原样交回，不冒充成功。
+  if (shown !== null && typeof shown === 'object' && shown.ok === false) return shown;
   return ok({
     open: shown?.open === true,
     spawned: shown?.spawned === true,

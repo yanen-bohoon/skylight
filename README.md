@@ -281,17 +281,24 @@ Host 在 `bufferedAmount > 8 MiB` 时为保护自己而丢弃**除快照外**的
 ### 独立主机（目标形态）
 
 ```powershell
-# 主机：一个进程拥有串口 / SSH / 日志 / 审计，对外只开回环 HTTP + WS
-node app/main.mjs
+# 桌面壳（Electron）：真窗口，标题 dsh-io-workbench；壳自己用 --shell=never 拉起主机
+npm start                 # = node scripts/ensure-electron.mjs + electron shell/main.mjs
+
+# 只跑主机（不开窗）：代理/CLI 用 --shell=auto（ready 后由主机 spawn 壳一次），纯后台用 never
+node app/main.mjs --shell=never
 
 # stdio 代理：MCP 客户端用，工具面只有 9 个工具，全部打到主机的 POST /rpc
 node mcp/proxy.mjs
 ```
 
+- Electron 固定为 **44.12.2**（本机 Windows 10 LTSC 实测 39–44 的 `--version` 与 GUI 探针都能开窗，44 是其中最高可用；原 pin 45.7.0 由协调人实机记录为 GUI 崩溃 0xC0000005，本轮未重复复现，见 `deliverables/U40-桌面壳-自测记录.md`）。
+- `npm install` 后 electron 的 postinstall 在本机**可能静默不落盘**（42/43/44 实测复现）。`scripts/ensure-electron.mjs` 检测 `node_modules/electron/dist/`，缺了就调用 electron 自己的 `install.js`；它挂在 `postinstall` 与 `prestart` 上，所以 `npm start` 总能自愈。
+- 壳的入口就是 `shell/main.mjs`（`electron shell/main.mjs`；打包时把应用目录的 `main` 指到它）。**不要用 argv 比对判断入口**：Electron 文件模式下 `process.argv[1]` 是 `electron/js2c/browser_init`；启动点按 `process.versions.electron` + `process.type === 'browser'` 判定，且**禁止顶层 `await app.whenReady()`**（ESM 主入口求值不结束，Electron 不发 `ready`，会死锁）。
 - 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\io-workbench\`），令牌不进命令参数。
 - 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（39 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（9 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
-- 壳 `shell/main.mjs` 是 Electron 形态（发现/拉起主机 → 开窗 → 转发）。Electron 已在 `devDependencies`（`npm install` 后 `npx electron shell/main.mjs` 即可开壳）；缺 Electron 时壳会抛一条说明原因的错，而不是静默失败。
+- 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
+- 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
 
 ### DSH 插件形态（保留）
 
@@ -435,6 +442,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1440 条**（`npm test` 全量；其中 5 条按平台/环境跳过：4 条 `@real-device`/`@real-ssh` 真实设备环境用例 + 1 条 `0600` 权限用例）。
+**v0.4.0** · 自动化测试 **1478 条**（`npm test` 全量；其中 5 条按平台/环境跳过：4 条 `@real-device`/`@real-ssh` 真实设备环境用例 + 1 条 `0600` 权限用例）。
 
 串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

@@ -1,4 +1,4 @@
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { failure } from '../host/operation-result.js';
 import { ACTION_NAMES, TIMEOUTS } from '../host/protocol.js';
 import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/announce.mjs';
@@ -484,7 +484,9 @@ export async function createElectronShell({
   const { app, BrowserWindow, ipcMain } = api;
   let ready = null;
   let windowOpen = false;
-  const live = () => ({ attached: windowOpen, pid: ready?.pid ?? null, windowOpen });
+  // `pid` 是**壳自己**的 pid（§3.2 `shell.pid`）：主机拿它认"哪个壳在看"。不是主机 pid——
+  // 主机 pid 在 `host.status.host.pid` 里，另一个字段。
+  const live = () => ({ attached: windowOpen, pid: process.pid, windowOpen });
 
   await app.whenReady().catch(() => {});
   app.requestSingleInstanceLock?.();
@@ -580,9 +582,12 @@ export async function createElectronShell({
     if (ready === null || request === null || typeof request !== 'object') return;
     const bound = createHostBridge({ url: ready.url, token: ready.token }).connect({ url: ready.url, token: ready.token });
     const channel = request.kind === 'stream' ? `io-workbench:stream:${request.sessionId ?? ''}` : 'io-workbench:events';
+    // 渲染层只带 `{client:'shell'}`；`shellPid/window` 是壳主进程的状态（§3.2），必须在这里
+    // 合并进去——否则主机只看到一条普通连接，`host.status.host.shell.windowOpen` 永远是 false。
+    const query = { ...shell.eventsQuery(), ...(request.query ?? {}) };
     const carrier = request.kind === 'stream'
       ? bound.stream({ sessionId: request.sessionId, transport: request.transport, query: request.query })
-      : bound.events({ since: request.since ?? EVENTS_SINCE, query: request.query ?? shell.eventsQuery() });
+      : bound.events({ since: request.since ?? EVENTS_SINCE, query });
     carrier.socket.addEventListener('message', (frame) => event.sender.send(channel, frame.data));
     carrier.socket.addEventListener('close', (frame) => event.sender.send(channel, { close: true, code: frame.code }));
   });
@@ -631,7 +636,19 @@ export async function deliverHostFailure(shell, error) {
   return payload;
 }
 
-// 直接 `electron shell/main.mjs` 时才是入口：被测试 import 时不装配任何东西。
-const invokedDirectly = process.argv[1] !== undefined
-  && pathToFileURL(process.argv[1]).href === import.meta.url;
-if (invokedDirectly) await createElectronShell({ argv: process.argv });
+/**
+ * 启动点（U40）：Electron 主进程里求值到本模块 = `electron shell/main.mjs`（或打包后应用目录的
+ * `main` 指到这里）。不能用 argv 比对：Electron 文件模式下 `process.argv[1]` 是
+ * `electron/js2c/browser_init`，目录模式下是应用目录——两者都不等于本文件。
+ *
+ * 也**不能**顶层 `await createElectronShell(...)`：ESM 主入口求值没结束前 Electron 不发
+ * `ready`，而 createElectronShell 内部 `await app.whenReady()`——两边互等，死锁。`.then`
+ * 让模块求值立刻结束，ready 才发得出来。被测试/其它 Node 模块 import 时（没有 electron）
+ * 这个分支不成立，保持零副作用。
+ */
+if (process.versions.electron !== undefined && process.type === 'browser') {
+  void createElectronShell({ argv: process.argv }).catch((error) => {
+    console.error(`[shell] 启动失败：${error?.stack ?? error}`);
+    process.exitCode = 1;
+  });
+}
