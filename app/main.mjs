@@ -628,9 +628,10 @@ export async function createMainHost({
           const shown = await windowShow.show();
           if (shown.ok === false) return shown;
           const value = shown.value ?? {};
-          // `open` 只对「已经有壳连着」或「这一次刚 spawn 成功」为 true；去抖期没有壳时如实为 false。
+          // §4.4 A 的返回列字面是 `open:true`：attached 与「30s 去抖期内没有 spawn」都算 open，
+          // 该情形只由 `spawned:false` 区分（§4.3 只钉 spawned）；open 不表示"此刻一定有壳连着"。
           return {
-            open: value.attached === true || value.spawned === true,
+            open: true,
             spawned: value.spawned === true,
             attached: value.attached === true,
           };

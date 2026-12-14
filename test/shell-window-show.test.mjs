@@ -92,7 +92,8 @@ test('auto: 主机 ready 后 spawn 壳一次；30s 内去抖；attached 时跳�
   assert.equal(soon.ok, true);
   assert.equal(soon.value.spawned, false, '30s 内重复调用只回 spawned:false（去抖）');
   assert.equal(soon.value.attached, false);
-  assert.equal(soon.value.open, false, '没有 attached 也没有新 spawn：open 如实为 false');
+  // §4.4 A 返回列的字面语义：去抖期只是 `spawned:false`，`open` 仍为 true（§4.3 只钉 spawned）。
+  assert.equal(soon.value.open, true, '§4.4 A：去抖期 open 仍为 true');
   assert.equal(spawns.length, 1);
 
   // 30s 边界：`at - lastSpawnAt < 30s` 才是去抖窗口；满 30s 起允许再 spawn（与 U24 相同口径）。
