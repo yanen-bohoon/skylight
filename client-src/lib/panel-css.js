@@ -488,6 +488,36 @@ export const PANEL_CSS = `.dsl-panel {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 0041：壳设置弹层的「外观」三选一。DSH 形态不渲染这段 DOM，样式留着也不生效。 */
+.dsl-appearance {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  margin-bottom: 6px;
+}
+.dsl-appearance-label {
+  flex: 0 0 156px;
+  color: var(--dsl-muted);
+  font: var(--dsl-font-label);
+}
+.dsl-appearance-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.dsl-appearance-option {
+  height: 30px;
+  padding: 0 12px;
+  border: var(--dsl-hairline) solid var(--dsl-border-control);
+  border-radius: var(--dsl-radius-sm);
+  background: var(--dsl-surface);
+  color: var(--dsl-text);
+  font-size: 12px;
+}
+.dsl-appearance-option:hover { background: var(--dsl-hover); }
+.dsl-appearance-option[aria-checked="true"] {
+  border-color: var(--dsl-primary);
+  background: var(--dsl-surface-muted);
+  color: var(--dsl-primary);
+  box-shadow: inset 0 0 0 1px var(--dsl-primary);
+}
 .dsl-input,
 .dsl-select {
   width: 100%;

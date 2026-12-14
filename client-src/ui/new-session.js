@@ -809,9 +809,9 @@ export function createNewSessionController(connection, options = {}) {
 // ---------------------------------------------------------------------------
 
 const SHEET_STYLE = Object.freeze({
-  overlay: { position: 'fixed', inset: '0', background: 'rgba(0,0,0,.45)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', paddingTop: '12vh', zIndex: '40' },
-  card: { width: '480px', maxHeight: '72vh', display: 'flex', flexDirection: 'column', background: 'var(--sh-bg-2)', color: 'var(--sh-text-1)', border: '.5px solid var(--sh-border-2)', borderRadius: '16px', boxShadow: 'var(--sh-shadow-2)', font: 'var(--sh-font-13)' },
-  head: { display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px', borderBottom: '.5px solid var(--sh-border-1)' },
+  overlay: { position: 'fixed', inset: '0', background: 'var(--sh-scrim)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', paddingTop: '12vh', zIndex: '40' },
+  card: { width: '480px', maxHeight: '72vh', display: 'flex', flexDirection: 'column', background: 'var(--sh-bg-2)', color: 'var(--sh-text-1)', border: '0', borderRadius: 'var(--sh-radius-panel)', boxShadow: 'var(--sh-elevation-prominent)', font: 'var(--sh-font-13)' },
+  head: { display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px', borderBottom: '.5px solid var(--sh-border-1)', font: 'var(--sh-font-16-strong)' },
   body: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '12px 16px', overflow: 'auto', minHeight: '0' },
   row: { display: 'grid', gridTemplateColumns: '96px 1fr', alignItems: 'center', gap: '8px' },
   label: { color: 'var(--sh-text-2)', font: 'var(--sh-font-12)' },

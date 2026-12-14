@@ -5,6 +5,10 @@
   <!-- U36：`style-src` 补 `'self'` —— SSH 页的 xterm.css 是同源文件（shell/vendor/xterm/），
        只有 'unsafe-inline' 时外链样式会被 CSP 挡掉。脚本仍是 'self'，连接仍是 'none'，没有远程源。 -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
+  <!-- 0041：外观启动脚本（同源 self，符合上面的 CSP）。它先于样式和首帧执行：读持久化选择与
+       系统偏好，把解析后的 data-sh-theme / color-scheme 落到文档根，避免先闪错主题；运行期的
+       切换由同一文件暴露的 ioWorkbenchShellTheme 接管（Client 经加载器注入 shellTheme）。 -->
+  <script src="theme.js"></script>
   <title>dsh-io-workbench</title>
   <!--
     P0 窗口骨架（UI 规格 §1.1 / §4.1 窗口框架）：顶栏 48 + 侧栏 264 + 内容区。
@@ -42,17 +46,18 @@
       --sh-human: #E5A54B;
       --sh-human-soft: rgba(229,165,75,.14);
       --sh-border-1: rgba(255,255,255,.06);
-      --sh-border-2: rgba(255,255,255,.10);
+      --sh-border-2: rgba(255,255,255,.12);
       --sh-border-3: rgba(255,255,255,.16);
+      --sh-border-l4: rgba(255,255,255,.20);
       --sh-focus: rgba(76,141,255,.55);
       --sh-scrim: rgba(0,0,0,.55);
-      --sh-font-11: 500 11px/16px var(--sh-font-ui);
+      --sh-font-11: 500 11px/14px var(--sh-font-ui);
       --sh-font-12: 400 12px/18px var(--sh-font-ui);
       --sh-font-12-strong: 500 12px/18px var(--sh-font-ui);
       --sh-font-13: 400 13px/20px var(--sh-font-ui);
       --sh-font-13-strong: 500 13px/20px var(--sh-font-ui);
       --sh-font-14-strong: 500 14px/22px var(--sh-font-ui);
-      --sh-font-16-strong: 600 16px/24px var(--sh-font-ui);
+      --sh-font-16-strong: 500 16px/24px var(--sh-font-ui);
       --sh-font-mono-12: 500 12px/18px var(--sh-font-mono);
       --sh-font-mono-11: 400 11px/16px var(--sh-font-mono);
       --sh-font-ui: "Inter","HarmonyOS Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
@@ -71,7 +76,12 @@
       --sh-radius-3: 8px;
       --sh-radius-4: 12px;
       --sh-radius-5: 16px;
+      --sh-radius-xl: 20px;
+      --sh-radius-panel: 28px;
       --sh-radius-pill: 999px;
+      --sh-elevation-soft: 0 0 0 .5px var(--sh-border-l4), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03);
+      --sh-elevation-panel: 0 0 0 .5px var(--sh-border-l4), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02);
+      --sh-elevation-prominent: 0 0 0 .5px var(--sh-border-l4), 0 3px 8px rgba(0,0,0,.04), 0 0 20px rgba(0,0,0,.05);
       --sh-shadow-1: 0 8px 24px rgba(0,0,0,.35), inset 0 0 0 .5px var(--sh-border-2);
       --sh-shadow-2: 0 24px 64px rgba(0,0,0,.55), inset 0 0 0 .5px var(--sh-border-2);
       --sh-shadow-3: 0 12px 32px rgba(0,0,0,.45);
@@ -98,9 +108,50 @@
       --sh-z-menu: 20;
       --sh-z-dialog: 30;
       --sh-z-toast: 40;
-    /* @sh-tokens:end */
-      color-scheme: dark;
     }
+    /* 0041 浅色色板：同名的颜色/边框/高度覆盖，尺寸与字阶沿用上面的深色块。 */
+    html[data-sh-theme="light"] .sh-root {
+      --sh-bg-0: #FFFFFF;
+      --sh-bg-1: #FFFFFF;
+      --sh-bg-2: #F7F8FA;
+      --sh-bg-3: #F2F4F7;
+      --sh-bg-4: #E9EDF2;
+      --sh-text-1: #1F2328;
+      --sh-text-2: #4A5563;
+      --sh-text-3: #667085;
+      --sh-text-on-accent: #FFFFFF;
+      --sh-accent: #2563EB;
+      --sh-accent-hover: #1D4ED8;
+      --sh-accent-soft: rgba(37,99,235,.10);
+      --sh-success: #1A7F37;
+      --sh-success-ink: #166534;
+      --sh-success-soft: rgba(26,127,55,.10);
+      --sh-warn: #9A6700;
+      --sh-warn-ink: #7A4D00;
+      --sh-warn-soft: rgba(154,103,0,.12);
+      --sh-danger: #CF222E;
+      --sh-danger-ink: #A40E26;
+      --sh-danger-soft: rgba(207,34,46,.10);
+      --sh-agent: #6D28D9;
+      --sh-agent-soft: rgba(109,40,217,.10);
+      --sh-human: #B45309;
+      --sh-human-soft: rgba(180,83,9,.12);
+      --sh-border-1: rgba(15,23,42,.04);
+      --sh-border-2: rgba(15,23,42,.10);
+      --sh-border-3: rgba(15,23,42,.12);
+      --sh-border-l4: rgba(15,23,42,.16);
+      --sh-focus: rgba(37,99,235,.55);
+      --sh-scrim: rgba(0,0,0,.32);
+      --sh-elevation-soft: 0 0 0 .5px var(--sh-border-3), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03);
+      --sh-elevation-panel: 0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02);
+      --sh-elevation-prominent: 0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.04), 0 0 20px rgba(0,0,0,.05);
+      --sh-shadow-1: 0 8px 24px rgba(15,23,42,.10), 0 0 0 .5px var(--sh-border-2);
+      --sh-shadow-2: 0 24px 64px rgba(15,23,42,.16), 0 0 0 .5px var(--sh-border-2);
+      --sh-shadow-3: 0 12px 32px rgba(15,23,42,.12);
+    }
+    :root { color-scheme: dark; }
+    html[data-sh-theme="light"] { color-scheme: light; }
+    /* @sh-tokens:end */
     * { box-sizing: border-box; }
     html, body { height: 100%; margin: 0; }
     body {
@@ -150,7 +201,7 @@
       gap: var(--sh-space-3);
       height: 30px;
       padding: 0 10px;
-      border: var(--sh-hairline) solid var(--sh-border-l4, var(--sh-border-3));
+      border: var(--sh-hairline) solid var(--sh-border-l4);
       border-radius: var(--sh-radius-3);
       background: var(--sh-bg-1);
       color: var(--sh-text-1);
@@ -178,7 +229,7 @@
       height: 29px;
       min-width: 0;
       padding: 0 8px;
-      border: var(--sh-hairline) solid var(--sh-border-l4, var(--sh-border-3));
+      border: var(--sh-hairline) solid var(--sh-border-l4);
       border-radius: var(--sh-radius-3);
       background-color: var(--sh-bg-3);
       color: var(--sh-text-1);
@@ -186,7 +237,7 @@
       font-variant-numeric: tabular-nums;
     }
     .sh-input:hover:not(:disabled),
-    .sh-select:hover:not(:disabled) { border-color: var(--sh-border-l4, var(--sh-border-3)); }
+    .sh-select:hover:not(:disabled) { border-color: var(--sh-border-l4); }
     .sh-input:focus-visible,
     .sh-select:focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 1px; }
     .sh-input:disabled,

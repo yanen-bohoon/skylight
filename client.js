@@ -105,6 +105,8 @@
     };
     // 壳侧宿主脚本（shell/host.mjs）实现真的 slots 与顶栏 chip；没有它就不是壳路径。
     const shellHost = window.ioWorkbenchShell;
+    // 0041：外观状态由 shell/theme.js 在首帧前建立并挂在这里；DSH 形态没有这个键。
+    const shellThemeStore = window.ioWorkbenchShellTheme;
     if (typeof plugin?.apply !== 'function') return;
     plugin.apply({
       effect(register) {
@@ -119,6 +121,13 @@
       sidebarRightTabs: { register: () => ({}) },
       windowBridge: shellImpl ?? null,
       shellChrome: shellHost !== null && typeof shellHost === 'object' ? shellHost.chrome ?? null : null,
+      // 0041：只把形状完整的 store 交下去；壳模式之外一律没有（DSH 形态不显示外观区）。
+      shellTheme: shellMode && shellThemeStore !== null && typeof shellThemeStore === 'object'
+        && typeof shellThemeStore.getSnapshot === 'function'
+        && typeof shellThemeStore.subscribe === 'function'
+        && typeof shellThemeStore.setMode === 'function'
+        ? shellThemeStore
+        : null,
       shell: shellMode && shellHost !== null && typeof shellHost === 'object',
       // 驱动只补一个 render（树槽据此把同一份组件画成快照）与一个控制台句柄；没有驱动包时键不出现。
       ...(drive === null ? {} : { render: drive.render, control: drive.control }),
@@ -426,6 +435,10 @@ window.__ModuleLoader__.load({
       direction: '方向',
       level: '级别',
       settingsHeading: '设置',
+      appearanceHeading: '外观',
+      appearanceDark: '深色',
+      appearanceLight: '浅色',
+      appearanceSystem: '跟随系统',
       settingsMaxLines: '最大日志行数',
       settingsScopeLevel: '可见范围',
       settingsScopeGlobal: '全部项目',
@@ -995,6 +1008,10 @@ window.__ModuleLoader__.load({
       direction: 'Direction',
       level: 'Level',
       settingsHeading: 'Settings',
+      appearanceHeading: 'Appearance',
+      appearanceDark: 'Dark',
+      appearanceLight: 'Light',
+      appearanceSystem: 'System',
       settingsMaxLines: 'Max log lines',
       settingsScopeLevel: 'Visible to',
       settingsScopeGlobal: 'All projects',
@@ -2755,14 +2772,25 @@ window.__ModuleLoader__.load({
     /**
      * True when the DSH shell is rendering dark.
      *
-     * Three signals, checked in order: the explicit body attribute, the OS
-     * preference, then the resolved CSS `color-scheme`. All three matter — the
-     * shell has used each of them — so every caller reads this one function
-     * instead of inlining its own subset.
+     * Four signals, checked in order: the explicit shell theme written by the
+     * desktop shell's boot script (0041), the explicit body attribute, the OS
+     * preference, then the resolved CSS `color-scheme`. All of them matter — the
+     * shell has used each — so every caller reads this one function instead of
+     * inlining its own subset.
+     *
+     * The explicit shell theme comes first so a manual light choice on a dark OS
+     * (or a manual dark choice on a light OS) wins over the system preference. DSH
+     * mode never writes `data-sh-theme`, so its behaviour is unchanged.
      */
     function isDshDarkTheme() {
       try {
         if (typeof document === 'undefined') return false;
+        const root = typeof document.documentElement !== 'undefined' ? document.documentElement : null;
+        const explicit = root !== null && typeof root.getAttribute === 'function'
+          ? root.getAttribute('data-sh-theme')
+          : null;
+        if (explicit === 'dark') return true;
+        if (explicit === 'light') return false;
         const body = typeof document.querySelector === 'function' ? document.querySelector('body') : null;
         if (body?.hasAttribute?.('data-ds-dark-theme') === true) return true;
         if (typeof window !== 'undefined'
@@ -2770,9 +2798,9 @@ window.__ModuleLoader__.load({
           && window.matchMedia('(prefers-color-scheme: dark)').matches) {
           return true;
         }
-        return typeof document.documentElement !== 'undefined'
+        return root !== null
           && typeof getComputedStyle === 'function'
-          && getComputedStyle(document.documentElement).colorScheme === 'dark';
+          && getComputedStyle(root).colorScheme === 'dark';
       } catch {
         return false;
       }
@@ -12155,6 +12183,36 @@ window.__ModuleLoader__.load({
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    /* 0041：壳设置弹层的「外观」三选一。DSH 形态不渲染这段 DOM，样式留着也不生效。 */
+    .dsl-appearance {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 30px;
+      margin-bottom: 6px;
+    }
+    .dsl-appearance-label {
+      flex: 0 0 156px;
+      color: var(--dsl-muted);
+      font: var(--dsl-font-label);
+    }
+    .dsl-appearance-options { display: flex; flex-wrap: wrap; gap: 6px; }
+    .dsl-appearance-option {
+      height: 30px;
+      padding: 0 12px;
+      border: var(--dsl-hairline) solid var(--dsl-border-control);
+      border-radius: var(--dsl-radius-sm);
+      background: var(--dsl-surface);
+      color: var(--dsl-text);
+      font-size: 12px;
+    }
+    .dsl-appearance-option:hover { background: var(--dsl-hover); }
+    .dsl-appearance-option[aria-checked="true"] {
+      border-color: var(--dsl-primary);
+      background: var(--dsl-surface-muted);
+      color: var(--dsl-primary);
+      box-shadow: inset 0 0 0 1px var(--dsl-primary);
+    }
     .dsl-input,
     .dsl-select {
       width: 100%;
@@ -13541,8 +13599,12 @@ window.__ModuleLoader__.load({
     // 挂在 `.sh-root` 上、只此一份：`shell/window.html` 用它画外框，令牌桥
     // （`client-src/lib/shell-tokens.js`）用它给沿用页面的 `--dsw-*` 取值。
     // 值逐字取自 §7.1–§7.4，**不许**读任何 DSH 注入的变量——壳里没有 DSH。
+    //
+    // 0041：令牌源扩为深、浅两套。`SHELL_TOKENS` 是深色（也是缺省）与主题无关的尺寸/字阶；
+    // `SHELL_LIGHT_TOKENS` 只覆盖浅色下需要换值的颜色、边框与阴影，浅色块由根上的
+    // `data-sh-theme="light"` 选中。两套都不含 DSH 变量引用，桥只做 `--dsw-* → var(--sh-*)`。
 
-    /** §7.1 颜色（语义命名，深色单主题）。 */
+    /** §7.1 颜色（深色，缺省）与 §7.2–§7.4 的尺寸 / 字阶 / 圆角 / 高度 / 布局。 */
     const SHELL_TOKENS = Object.freeze({
       /* 底色与文字 */
       '--sh-bg-0': '#0E1013',
@@ -13572,21 +13634,22 @@ window.__ModuleLoader__.load({
       '--sh-agent-soft': 'rgba(167,139,250,.14)',
       '--sh-human': '#E5A54B',
       '--sh-human-soft': 'rgba(229,165,75,.14)',
-      /* 线、focus、遮罩 */
+      /* 线、focus、遮罩：border-1..3 按 DSH 的 6/12/16%，border-l4 是第四个边框档 20%。 */
       '--sh-border-1': 'rgba(255,255,255,.06)',
-      '--sh-border-2': 'rgba(255,255,255,.10)',
+      '--sh-border-2': 'rgba(255,255,255,.12)',
       '--sh-border-3': 'rgba(255,255,255,.16)',
+      '--sh-border-l4': 'rgba(255,255,255,.20)',
       '--sh-focus': 'rgba(76,141,255,.55)',
       '--sh-scrim': 'rgba(0,0,0,.55)',
 
-      /* §7.2 字号阶梯（复合 `font` 值，含字族引用） */
-      '--sh-font-11': '500 11px/16px var(--sh-font-ui)',
+      /* §7.2 字号阶梯（复合 `font` 值，含字族引用）。strong 统一 500，11px 行高 14。 */
+      '--sh-font-11': '500 11px/14px var(--sh-font-ui)',
       '--sh-font-12': '400 12px/18px var(--sh-font-ui)',
       '--sh-font-12-strong': '500 12px/18px var(--sh-font-ui)',
       '--sh-font-13': '400 13px/20px var(--sh-font-ui)',
       '--sh-font-13-strong': '500 13px/20px var(--sh-font-ui)',
       '--sh-font-14-strong': '500 14px/22px var(--sh-font-ui)',
-      '--sh-font-16-strong': '600 16px/24px var(--sh-font-ui)',
+      '--sh-font-16-strong': '500 16px/24px var(--sh-font-ui)',
       '--sh-font-mono-12': '500 12px/18px var(--sh-font-mono)',
       '--sh-font-mono-11': '400 11px/16px var(--sh-font-mono)',
       '--sh-font-ui': '"Inter","HarmonyOS Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif',
@@ -13602,14 +13665,19 @@ window.__ModuleLoader__.load({
       '--sh-space-7': '20px',
       '--sh-space-8': '24px',
       '--sh-space-9': '32px',
-      /* §7.3 圆角（4 6 8 12 16） */
+      /* §7.3 圆角（4 6 8 12 16 + DSH 的 20 / 28） */
       '--sh-radius-1': '4px',
       '--sh-radius-2': '6px',
       '--sh-radius-3': '8px',
       '--sh-radius-4': '12px',
       '--sh-radius-5': '16px',
+      '--sh-radius-xl': '20px',
+      '--sh-radius-panel': '28px',
       '--sh-radius-pill': '999px',
-      /* §7.3 阴影 / 发丝线 */
+      /* §7.3 阴影 / 高度 / 发丝线：elevation 是 DSH 的 0.5px 描边 + 低透明度阴影。 */
+      '--sh-elevation-soft': '0 0 0 .5px var(--sh-border-l4), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03)',
+      '--sh-elevation-panel': '0 0 0 .5px var(--sh-border-l4), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02)',
+      '--sh-elevation-prominent': '0 0 0 .5px var(--sh-border-l4), 0 3px 8px rgba(0,0,0,.04), 0 0 20px rgba(0,0,0,.05)',
       '--sh-shadow-1': '0 8px 24px rgba(0,0,0,.35), inset 0 0 0 .5px var(--sh-border-2)',
       '--sh-shadow-2': '0 24px 64px rgba(0,0,0,.55), inset 0 0 0 .5px var(--sh-border-2)',
       '--sh-shadow-3': '0 12px 32px rgba(0,0,0,.45)',
@@ -13640,6 +13708,56 @@ window.__ModuleLoader__.load({
       '--sh-z-dialog': '30',
       '--sh-z-toast': '40',
     });
+
+    /**
+     * 浅色色板（0041）：只覆盖换色后语义不变的令牌——底/字/强调/状态/来源/边框/focus/遮罩/
+     * 阴影与 elevation。取值对齐 DSH 浅色：中性浅灰分层、更深的强调与语义 ink、低透明度
+     * 边框、约 32% 遮罩；人工琥珀与 agent 紫取浅色下可读的深值。
+     */
+    const SHELL_LIGHT_TOKENS = Object.freeze({
+      /* 底色与文字：白/中性浅灰分层，正文 13.9:1、次要 7.2:1、三级 ≈5:1（对白底）。 */
+      '--sh-bg-0': '#FFFFFF',
+      '--sh-bg-1': '#FFFFFF',
+      '--sh-bg-2': '#F7F8FA',
+      '--sh-bg-3': '#F2F4F7',
+      '--sh-bg-4': '#E9EDF2',
+      '--sh-text-1': '#1F2328',
+      '--sh-text-2': '#4A5563',
+      '--sh-text-3': '#667085',
+      '--sh-text-on-accent': '#FFFFFF',
+      /* 强调 / 状态：比深色更深，白字与白底都过 4.5:1。 */
+      '--sh-accent': '#2563EB',
+      '--sh-accent-hover': '#1D4ED8',
+      '--sh-accent-soft': 'rgba(37,99,235,.10)',
+      '--sh-success': '#1A7F37',
+      '--sh-success-ink': '#166534',
+      '--sh-success-soft': 'rgba(26,127,55,.10)',
+      '--sh-warn': '#9A6700',
+      '--sh-warn-ink': '#7A4D00',
+      '--sh-warn-soft': 'rgba(154,103,0,.12)',
+      '--sh-danger': '#CF222E',
+      '--sh-danger-ink': '#A40E26',
+      '--sh-danger-soft': 'rgba(207,34,46,.10)',
+      /* 来源徽标：浅色下用更深的紫/琥珀。 */
+      '--sh-agent': '#6D28D9',
+      '--sh-agent-soft': 'rgba(109,40,217,.10)',
+      '--sh-human': '#B45309',
+      '--sh-human-soft': 'rgba(180,83,9,.12)',
+      /* 线、focus、遮罩：DSH 浅色 4/10/12/16%，遮罩约 32%。 */
+      '--sh-border-1': 'rgba(15,23,42,.04)',
+      '--sh-border-2': 'rgba(15,23,42,.10)',
+      '--sh-border-3': 'rgba(15,23,42,.12)',
+      '--sh-border-l4': 'rgba(15,23,42,.16)',
+      '--sh-focus': 'rgba(37,99,235,.55)',
+      '--sh-scrim': 'rgba(0,0,0,.32)',
+      /* 浅色 elevation 的描边用 border-l3（DSH 同口径），阴影仍取 3%–5%。 */
+      '--sh-elevation-soft': '0 0 0 .5px var(--sh-border-3), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03)',
+      '--sh-elevation-panel': '0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02)',
+      '--sh-elevation-prominent': '0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.04), 0 0 20px rgba(0,0,0,.05)',
+      '--sh-shadow-1': '0 8px 24px rgba(15,23,42,.10), 0 0 0 .5px var(--sh-border-2)',
+      '--sh-shadow-2': '0 24px 64px rgba(15,23,42,.16), 0 0 0 .5px var(--sh-border-2)',
+      '--sh-shadow-3': '0 12px 32px rgba(15,23,42,.12)',
+    });
     // @client-src:end
     // @client-src:lib/shell-tokens
     // 令牌桥（UI 规格 §7.5）：让沿用的插件页面跟着壳的色板走，且不改插件一个字。
@@ -13647,7 +13765,11 @@ window.__ModuleLoader__.load({
     // 沿用的 14 个区块（pane / 日志墙 / 标签页 / 弹层）消费的是 `--dsl-*`，而
     // `client-src/lib/panel-css.js` 把每个 `--dsl-*` 定义成 `var(--dsw-*)`（DSH 宿主变量）。
     // 壳里没有 DSH 注入，那些 `--dsw-*` 会解析为空 → 底色透明、文字继承默认色，页面当场塌。
-    // 所以桥必须自己把 `--dsw-*` 一一定义出来，值全部落到壳令牌：**桥是取值方，不是转发方**。
+    // 所以桥必须自己把 `--dsw-*` 一一定义出来，值全部落到壳令牌。
+    //
+    // 0041：桥只保留 `--dsw-* → var(--sh-*)` 映射与两处显式覆盖，不再重复声明 `--sh-*` 的值
+    // ——深/浅两套色板只在 `shell/window.html` 的生成区里声明，桥的同一张映射表因此自动
+    // 跟随根上的 `data-sh-theme`。
 
 
     /**
@@ -13669,7 +13791,7 @@ window.__ModuleLoader__.load({
       ['--dsw-alias-border-l1', '--sh-border-1'],
       ['--dsw-alias-border-l2', '--sh-border-2'],
       ['--dsw-alias-border-l3', '--sh-border-3'],
-      ['--dsw-alias-border-l4', '--sh-border-3'],
+      ['--dsw-alias-border-l4', '--sh-border-l4'],
       ['--dsw-alias-state-business-primary', '--sh-accent'],
       ['--dsw-alias-button-primary-hover', '--sh-accent-hover'],
       ['--dsw-alias-state-success-primary', '--sh-success'],
@@ -13677,16 +13799,17 @@ window.__ModuleLoader__.load({
       ['--dsw-alias-state-error-primary', '--sh-danger'],
       ['--dsw-alias-interactive-bg-hover', '--sh-bg-2'],
       ['--dsw-alias-json-tree-keyword', '--sh-agent'],
-      // 圆角：§7.5 的 4/6/8/12/16/16/16 即 --sh-radius-1…5、radius-5、radius-5。
+      // 圆角：DSH 的 4/8/12/16/20/28 即 --sh-radius-1/3/4/5/xl/panel。
       ['--dsw-radius-xs', '--sh-radius-1'],
       ['--dsw-radius-sm', '--sh-radius-3'],
       ['--dsw-radius-md', '--sh-radius-4'],
       ['--dsw-radius-lg', '--sh-radius-5'],
-      ['--dsw-radius-xl', '--sh-radius-5'],
-      ['--dsw-radius-panel', '--sh-radius-5'],
-      ['--dsw-elevation-soft', '--sh-shadow-1'],
-      ['--dsw-elevation-panel', '--sh-shadow-2'],
-      ['--dsw-elevation-prominent', '--sh-shadow-2'],
+      ['--dsw-radius-xl', '--sh-radius-xl'],
+      ['--dsw-radius-panel', '--sh-radius-panel'],
+      // 高度：三个 elevation 直接取壳令牌（深/浅色板各自给值，含 0.5px 描边）。
+      ['--dsw-elevation-soft', '--sh-elevation-soft'],
+      ['--dsw-elevation-panel', '--sh-elevation-panel'],
+      ['--dsw-elevation-prominent', '--sh-elevation-prominent'],
       ['--dsw-font-family', '--sh-font-ui'],
       ['--ds-font-family-code', '--sh-font-mono'],
       // 6 个字体复合 token（UI-TYPOGRAPHY 在用，名字取自 docs/UI-TYPOGRAPHY.md 的阶梯表，§7.5 的
@@ -13712,38 +13835,34 @@ window.__ModuleLoader__.load({
       '--dsl-on-primary': '#FFFFFF',
     });
 
-    /** 壳令牌名单（测试用它核对"壳令牌一个不少"）。 */
-    const SHELL_TOKEN_NAMES = Object.freeze(Object.keys(SHELL_TOKENS));
+    /** 壳令牌名单（测试用它核对"壳令牌一个不少"）：深色全集 + 浅色覆盖。 */
+    const SHELL_TOKEN_NAMES = Object.freeze([
+      ...new Set([...Object.keys(SHELL_TOKENS), ...Object.keys(SHELL_LIGHT_TOKENS)]),
+    ]);
 
     /** 桥表所有左侧（`--dsw-*` / `--ds-font-*`）到壳令牌的映射，供测试与渲染共用。 */
     const TOKEN_BRIDGE = Object.freeze(Object.fromEntries(BRIDGE_TABLE));
 
-    /** 把桥表渲染成一段声明体。 */
+    /** 把桥表渲染成一段声明体：右侧一律引用壳令牌，值由当前色板解析。 */
     function renderTokenBridge() {
       const lines = [];
       for (const [token, target] of BRIDGE_TABLE) {
-        const value = SHELL_TOKENS[target];
-        if (typeof value !== 'string') throw new Error(`token bridge: ${token} maps to unknown ${target}`);
-        lines.push(`  ${token}: ${value};`);
+        if (typeof SHELL_TOKENS[target] !== 'string' && typeof SHELL_LIGHT_TOKENS[target] !== 'string') {
+          throw new Error(`token bridge: ${token} maps to unknown ${target}`);
+        }
+        lines.push(`  ${token}: var(${target});`);
       }
       for (const [token, value] of Object.entries(EXPLICIT_DSL)) lines.push(`  ${token}: ${value};`);
       return lines.join('\n');
     }
 
     /**
-     * 桥的 CSS：`.sh-root` 上的 `--sh-*`（壳自己画外框用）+ `--dsw-*` / `--dsl-*`（沿用页面用）。
-     * 同一份根上两层一起声明，插件页面无论挂多深都继承得到。
+     * 桥的 CSS：`.sh-root` 上的 `--dsw-*` / `--dsl-*`（沿用页面用）。
+     * 0041：不再声明 `--sh-*`——壳令牌的唯一来源是 `shell/tokens.mjs`（生成到
+     * `shell/window.html`），同一张映射表因此跟着 `[data-sh-theme]` 换色板。
      */
     const SHELL_TOKEN_CSS = [
       '.sh-root {',
-      // 每个 --sh-* 直接给值：只加载桥也能自洽，不依赖 window.html 里那份声明。
-      //
-      // U36 缺陷 B1：这里原来是 `--sh-x: var(--sh-x, 值)`，自定义属性在自己值里引用自己
-      // 是循环引用，CSS 规定循环里的自定义属性在计算值阶段作废（等于没声明）。桥的规则
-      // 排在 window.html 之后，于是把 window.html 那份真声明全部覆盖成空——真窗口里
-      // 所有 --sh-* 都算不出来（顶栏 25px、body 底色透明、正文黑色）。改成直接给值；
-      // 值与 shell/tokens.mjs 同源，window.html 那份因此与桥逐字相同。
-      ...Object.entries(SHELL_TOKENS).map(([token, value]) => `  ${token}: ${value};`),
       renderTokenBridge(),
       '}',
     ].join('\n');
@@ -16703,13 +16822,13 @@ window.__ModuleLoader__.load({
                 themeObserver = new MutationObserver(applyTheme);
                 themeObserver.observe(document.documentElement, {
                   attributes: true,
-                  attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-ds-dark-theme'],
+                  attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-ds-dark-theme', 'data-sh-theme'],
                 });
                 const body = document.querySelector('body');
                 if (body !== null) {
                   themeObserver.observe(body, {
                     attributes: true,
-                    attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-ds-dark-theme'],
+                    attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-ds-dark-theme', 'data-sh-theme'],
                   });
                 }
               } catch {
@@ -17510,8 +17629,46 @@ window.__ModuleLoader__.load({
       return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
     }
 
-    function renderSettingsSheet(t, snapshot, logModel) {
+    /** 0041：外观三选一（仅壳）。DSH 形态没有 shellTheme，这一段整块不渲染。 */
+    const APPEARANCE_MODES = Object.freeze([
+      ['dark', 'appearanceDark'],
+      ['light', 'appearanceLight'],
+      ['system', 'appearanceSystem'],
+    ]);
+
+    function renderAppearanceSection(t, shellTheme, themeSnapshot) {
+      if (shellTheme === null || shellTheme === undefined || typeof shellTheme.setMode !== 'function') return null;
+      const mode = themeSnapshot !== null && typeof themeSnapshot === 'object' && typeof themeSnapshot.mode === 'string'
+        ? themeSnapshot.mode
+        : 'system';
+      return h('div', { className: 'dsl-appearance', 'data-dsl-appearance': 'true' },
+        h('span', { className: 'dsl-appearance-label' }, t('appearanceHeading')),
+        h('div', {
+          className: 'dsl-appearance-options',
+          role: 'radiogroup',
+          'aria-label': t('appearanceHeading'),
+        },
+          APPEARANCE_MODES.map(([value, key]) => h('button', {
+            key: value,
+            type: 'button',
+            className: 'dsl-appearance-option',
+            role: 'radio',
+            'aria-checked': mode === value ? 'true' : 'false',
+            'data-dsl-theme-mode': value,
+            onClick: () => { shellTheme.setMode(value); },
+          }, t(key))),
+        ),
+      );
+    }
+
+    function renderSettingsSheet(t, snapshot, logModel, options = {}) {
       if (snapshot.settingsOpen !== true) return null;
+      const shellTheme = options !== null && typeof options === 'object' && options.shellTheme !== null && typeof options.shellTheme === 'object'
+        ? options.shellTheme
+        : null;
+      const themeSnapshot = options !== null && typeof options === 'object' && options.themeSnapshot !== null && typeof options.themeSnapshot === 'object'
+        ? options.themeSnapshot
+        : null;
       // 没有快照草稿时（no-model）：保留天数按「未设置」渲染，绝不拿前端默认 3 冒充。
       const draft = snapshot.settingsDraft ?? { ...SETTINGS_DEFAULTS, logRetentionDays: null };
       const status = snapshot.settingsStatus ?? { type: 'idle', message: '' };
@@ -17544,6 +17701,7 @@ window.__ModuleLoader__.load({
             }, h(CloseGlyph, { size: 13 })),
           ),
           h('div', { className: 'dsl-sheet-body' },
+            renderAppearanceSection(t, shellTheme, themeSnapshot),
             renderGuardSection(t, snapshot, logModel),
             h('div', { className: 'dsl-field' },
               h('label', { htmlFor: 'dsl-settings-lines' }, t('settingsMaxLines')),
@@ -22763,9 +22921,9 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------------
 
     const SHEET_STYLE = Object.freeze({
-      overlay: { position: 'fixed', inset: '0', background: 'rgba(0,0,0,.45)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', paddingTop: '12vh', zIndex: '40' },
-      card: { width: '480px', maxHeight: '72vh', display: 'flex', flexDirection: 'column', background: 'var(--sh-bg-2)', color: 'var(--sh-text-1)', border: '.5px solid var(--sh-border-2)', borderRadius: '16px', boxShadow: 'var(--sh-shadow-2)', font: 'var(--sh-font-13)' },
-      head: { display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px', borderBottom: '.5px solid var(--sh-border-1)' },
+      overlay: { position: 'fixed', inset: '0', background: 'var(--sh-scrim)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', paddingTop: '12vh', zIndex: '40' },
+      card: { width: '480px', maxHeight: '72vh', display: 'flex', flexDirection: 'column', background: 'var(--sh-bg-2)', color: 'var(--sh-text-1)', border: '0', borderRadius: 'var(--sh-radius-panel)', boxShadow: 'var(--sh-elevation-prominent)', font: 'var(--sh-font-13)' },
+      head: { display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px', borderBottom: '.5px solid var(--sh-border-1)', font: 'var(--sh-font-16-strong)' },
       body: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '12px 16px', overflow: 'auto', minHeight: '0' },
       row: { display: 'grid', gridTemplateColumns: '96px 1fr', alignItems: 'center', gap: '8px' },
       label: { color: 'var(--sh-text-2)', font: 'var(--sh-font-12)' },
@@ -23497,7 +23655,7 @@ window.__ModuleLoader__.load({
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        background: 'rgba(0,0,0,.48)',
+        background: 'var(--sh-scrim)',
         // 0039：面板的设置/过滤/归档/历史/查看器 sheet 也抬到了 dialog 层；P6/P12 与它们同层
         // 且排在面板之后，谁后开谁在上面（弹层之间不再互相盖住）。
         zIndex: 'var(--sh-z-dialog, 30)',
@@ -23511,9 +23669,10 @@ window.__ModuleLoader__.load({
         flexDirection: 'column',
         background: 'var(--sh-bg-1)',
         color: 'var(--sh-text-1)',
-        border: '.5px solid var(--sh-border-2)',
-        // UI §10 硬检查②：弹层卡片一律 --sh-radius-5（16）。写令牌名，不写 10px。
-        borderRadius: 'var(--sh-radius-5)',
+        // 0041：与 DSH 弹层同款——28px 圆角 + elevation-prominent 的 0.5px 描边，卡片不再自写边框。
+        border: '0',
+        borderRadius: 'var(--sh-radius-panel)',
+        boxShadow: 'var(--sh-elevation-prominent)',
         font: 'var(--sh-font-13)',
       },
       cardP12: { width: '420px' },
@@ -24682,6 +24841,14 @@ window.__ModuleLoader__.load({
         && typeof props.shellChrome.setHostChip === 'function'
         ? props.shellChrome
         : null;
+      // 0041：壳外观 store 由加载器交给壳槽（DSH 形态没有）。有它才显示「外观」区并订阅主题。
+      const shellTheme = props !== null && typeof props === 'object'
+        && props.shellTheme !== null && typeof props.shellTheme === 'object'
+        && typeof props.shellTheme.getSnapshot === 'function'
+        && typeof props.shellTheme.subscribe === 'function'
+        && typeof props.shellTheme.setMode === 'function'
+        ? props.shellTheme
+        : null;
       const quitActions = quittingSurface === null ? null : {
         cancel: () => quittingSurface.model.cancel(),
         quit: () => { void quittingSurface.model.requestShutdown(); },
@@ -24716,6 +24883,11 @@ window.__ModuleLoader__.load({
       const useSync = typeof React.useSyncExternalStore === 'function'
         ? React.useSyncExternalStore
         : null;
+      // 0041：订阅外观快照。主题一换就重渲染一次——归档/归属高亮这类在渲染期取色的地方
+      // 因此同步；xterm 自己由文档根属性上的 MutationObserver 重着色。
+      const themeSnapshot = useSync !== null && shellTheme !== null
+        ? useSync(shellTheme.subscribe, shellTheme.getSnapshot)
+        : (shellTheme === null ? null : shellTheme.getSnapshot());
       const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
       const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
       // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
@@ -24955,7 +25127,7 @@ window.__ModuleLoader__.load({
         // 0039：设置/过滤/归档/历史/查看器 sheet（黑名单嵌在设置里）挂在 `.dsl-panel-inner`
         // **之外**——容器查询的包含块不再限制它们。壳模式下遮罩由 `.dsl-shell` 提升到视口级；
         // DSH 形态仍是 `.dsl-panel` 内的 absolute 遮罩，范围与改动前一致（只盖面板）。
-        renderSettingsSheet(t, logSnapshot, logModel),
+        renderSettingsSheet(t, logSnapshot, logModel, { shellTheme, themeSnapshot }),
         renderFilterSheet(t, logSnapshot, logModel),
         renderArchiveSheet(t, logSnapshot, logModel),
         renderHistoryBrowser(t, logSnapshot, logModel),
@@ -26247,7 +26419,7 @@ window.__ModuleLoader__.load({
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        background: 'rgba(0,0,0,.48)',
+        background: 'var(--sh-scrim)',
         // U36 K2：P7 从侧栏（树槽）里画出来。fixed 本身是视口定位，但它没有 z-index 时
         // 只在侧栏的绘制顺序里——后面的 `.sh-content`（position:relative）会盖住整块遮罩，
         // 卡片中央落在内容区下面。抬到 dialog 层（§7.4 z 阶梯）就覆盖整窗。
@@ -26259,12 +26431,13 @@ window.__ModuleLoader__.load({
         flexDirection: 'column',
         background: 'var(--sh-bg-1)',
         color: 'var(--sh-text-1)',
-        border: '.5px solid var(--sh-border-2)',
-        // UI §10 硬检查②：弹层卡片一律 --sh-radius-5（16）。
-        borderRadius: 'var(--sh-radius-5)',
+        // 0041：P7 与设置弹层同款——28px 圆角 + elevation-prominent 的 0.5px 描边。
+        border: '0',
+        borderRadius: 'var(--sh-radius-panel)',
+        boxShadow: 'var(--sh-elevation-prominent)',
         font: 'var(--sh-font-13)',
       },
-      head: { padding: '14px 16px 10px', font: 'var(--sh-font-14-strong)' },
+      head: { padding: '14px 16px 10px', font: 'var(--sh-font-16-strong)' },
       body: { padding: '0 16px 12px', color: 'var(--sh-text-2)', font: 'var(--sh-font-12)' },
       danger: {
         margin: '8px 16px 0',
@@ -26660,7 +26833,12 @@ window.__ModuleLoader__.load({
         // U33 B1：壳里三段式挂载——树 / 会话页 / 退出控件各占一个槽。面板不再画树与自己的
         // 退出键，只画 P2 会话页；树与退出键由下面两个壳专用槽注册到宿主脚本的挂载点。
         const shellOnly = shellMode
-          ? { connectionSeam: transportSeam, windowBridge: ctx.windowBridge ?? null }
+          ? {
+            connectionSeam: transportSeam,
+            windowBridge: ctx.windowBridge ?? null,
+            // 0041：壳外观 store（shell/theme.js）。DSH 形态没有这个键，面板不显示外观区。
+            shellTheme: ctx.shellTheme ?? null,
+          }
           : null;
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',

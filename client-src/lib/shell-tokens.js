@@ -3,9 +3,13 @@
 // 沿用的 14 个区块（pane / 日志墙 / 标签页 / 弹层）消费的是 `--dsl-*`，而
 // `client-src/lib/panel-css.js` 把每个 `--dsl-*` 定义成 `var(--dsw-*)`（DSH 宿主变量）。
 // 壳里没有 DSH 注入，那些 `--dsw-*` 会解析为空 → 底色透明、文字继承默认色，页面当场塌。
-// 所以桥必须自己把 `--dsw-*` 一一定义出来，值全部落到壳令牌：**桥是取值方，不是转发方**。
+// 所以桥必须自己把 `--dsw-*` 一一定义出来，值全部落到壳令牌。
+//
+// 0041：桥只保留 `--dsw-* → var(--sh-*)` 映射与两处显式覆盖，不再重复声明 `--sh-*` 的值
+// ——深/浅两套色板只在 `shell/window.html` 的生成区里声明，桥的同一张映射表因此自动
+// 跟随根上的 `data-sh-theme`。
 
-import { SHELL_TOKENS } from '../../shell/tokens.mjs';
+import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from '../../shell/tokens.mjs';
 
 /**
  * §7.5 表的 `--dsw-*` 一行行照抄：左键是插件要的变量，右键是它的壳令牌。
@@ -26,7 +30,7 @@ const BRIDGE_TABLE = Object.freeze([
   ['--dsw-alias-border-l1', '--sh-border-1'],
   ['--dsw-alias-border-l2', '--sh-border-2'],
   ['--dsw-alias-border-l3', '--sh-border-3'],
-  ['--dsw-alias-border-l4', '--sh-border-3'],
+  ['--dsw-alias-border-l4', '--sh-border-l4'],
   ['--dsw-alias-state-business-primary', '--sh-accent'],
   ['--dsw-alias-button-primary-hover', '--sh-accent-hover'],
   ['--dsw-alias-state-success-primary', '--sh-success'],
@@ -34,16 +38,17 @@ const BRIDGE_TABLE = Object.freeze([
   ['--dsw-alias-state-error-primary', '--sh-danger'],
   ['--dsw-alias-interactive-bg-hover', '--sh-bg-2'],
   ['--dsw-alias-json-tree-keyword', '--sh-agent'],
-  // 圆角：§7.5 的 4/6/8/12/16/16/16 即 --sh-radius-1…5、radius-5、radius-5。
+  // 圆角：DSH 的 4/8/12/16/20/28 即 --sh-radius-1/3/4/5/xl/panel。
   ['--dsw-radius-xs', '--sh-radius-1'],
   ['--dsw-radius-sm', '--sh-radius-3'],
   ['--dsw-radius-md', '--sh-radius-4'],
   ['--dsw-radius-lg', '--sh-radius-5'],
-  ['--dsw-radius-xl', '--sh-radius-5'],
-  ['--dsw-radius-panel', '--sh-radius-5'],
-  ['--dsw-elevation-soft', '--sh-shadow-1'],
-  ['--dsw-elevation-panel', '--sh-shadow-2'],
-  ['--dsw-elevation-prominent', '--sh-shadow-2'],
+  ['--dsw-radius-xl', '--sh-radius-xl'],
+  ['--dsw-radius-panel', '--sh-radius-panel'],
+  // 高度：三个 elevation 直接取壳令牌（深/浅色板各自给值，含 0.5px 描边）。
+  ['--dsw-elevation-soft', '--sh-elevation-soft'],
+  ['--dsw-elevation-panel', '--sh-elevation-panel'],
+  ['--dsw-elevation-prominent', '--sh-elevation-prominent'],
   ['--dsw-font-family', '--sh-font-ui'],
   ['--ds-font-family-code', '--sh-font-mono'],
   // 6 个字体复合 token（UI-TYPOGRAPHY 在用，名字取自 docs/UI-TYPOGRAPHY.md 的阶梯表，§7.5 的
@@ -69,38 +74,34 @@ const EXPLICIT_DSL = Object.freeze({
   '--dsl-on-primary': '#FFFFFF',
 });
 
-/** 壳令牌名单（测试用它核对"壳令牌一个不少"）。 */
-export const SHELL_TOKEN_NAMES = Object.freeze(Object.keys(SHELL_TOKENS));
+/** 壳令牌名单（测试用它核对"壳令牌一个不少"）：深色全集 + 浅色覆盖。 */
+export const SHELL_TOKEN_NAMES = Object.freeze([
+  ...new Set([...Object.keys(SHELL_TOKENS), ...Object.keys(SHELL_LIGHT_TOKENS)]),
+]);
 
 /** 桥表所有左侧（`--dsw-*` / `--ds-font-*`）到壳令牌的映射，供测试与渲染共用。 */
 export const TOKEN_BRIDGE = Object.freeze(Object.fromEntries(BRIDGE_TABLE));
 
-/** 把桥表渲染成一段声明体。 */
+/** 把桥表渲染成一段声明体：右侧一律引用壳令牌，值由当前色板解析。 */
 function renderTokenBridge() {
   const lines = [];
   for (const [token, target] of BRIDGE_TABLE) {
-    const value = SHELL_TOKENS[target];
-    if (typeof value !== 'string') throw new Error(`token bridge: ${token} maps to unknown ${target}`);
-    lines.push(`  ${token}: ${value};`);
+    if (typeof SHELL_TOKENS[target] !== 'string' && typeof SHELL_LIGHT_TOKENS[target] !== 'string') {
+      throw new Error(`token bridge: ${token} maps to unknown ${target}`);
+    }
+    lines.push(`  ${token}: var(${target});`);
   }
   for (const [token, value] of Object.entries(EXPLICIT_DSL)) lines.push(`  ${token}: ${value};`);
   return lines.join('\n');
 }
 
 /**
- * 桥的 CSS：`.sh-root` 上的 `--sh-*`（壳自己画外框用）+ `--dsw-*` / `--dsl-*`（沿用页面用）。
- * 同一份根上两层一起声明，插件页面无论挂多深都继承得到。
+ * 桥的 CSS：`.sh-root` 上的 `--dsw-*` / `--dsl-*`（沿用页面用）。
+ * 0041：不再声明 `--sh-*`——壳令牌的唯一来源是 `shell/tokens.mjs`（生成到
+ * `shell/window.html`），同一张映射表因此跟着 `[data-sh-theme]` 换色板。
  */
 export const SHELL_TOKEN_CSS = [
   '.sh-root {',
-  // 每个 --sh-* 直接给值：只加载桥也能自洽，不依赖 window.html 里那份声明。
-  //
-  // U36 缺陷 B1：这里原来是 `--sh-x: var(--sh-x, 值)`，自定义属性在自己值里引用自己
-  // 是循环引用，CSS 规定循环里的自定义属性在计算值阶段作废（等于没声明）。桥的规则
-  // 排在 window.html 之后，于是把 window.html 那份真声明全部覆盖成空——真窗口里
-  // 所有 --sh-* 都算不出来（顶栏 25px、body 底色透明、正文黑色）。改成直接给值；
-  // 值与 shell/tokens.mjs 同源，window.html 那份因此与桥逐字相同。
-  ...Object.entries(SHELL_TOKENS).map(([token, value]) => `  ${token}: ${value};`),
   renderTokenBridge(),
   '}',
 ].join('\n');

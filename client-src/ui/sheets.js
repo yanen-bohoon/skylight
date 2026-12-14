@@ -20,8 +20,46 @@ export function formatByteSize(value) {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function renderSettingsSheet(t, snapshot, logModel) {
+/** 0041：外观三选一（仅壳）。DSH 形态没有 shellTheme，这一段整块不渲染。 */
+const APPEARANCE_MODES = Object.freeze([
+  ['dark', 'appearanceDark'],
+  ['light', 'appearanceLight'],
+  ['system', 'appearanceSystem'],
+]);
+
+function renderAppearanceSection(t, shellTheme, themeSnapshot) {
+  if (shellTheme === null || shellTheme === undefined || typeof shellTheme.setMode !== 'function') return null;
+  const mode = themeSnapshot !== null && typeof themeSnapshot === 'object' && typeof themeSnapshot.mode === 'string'
+    ? themeSnapshot.mode
+    : 'system';
+  return h('div', { className: 'dsl-appearance', 'data-dsl-appearance': 'true' },
+    h('span', { className: 'dsl-appearance-label' }, t('appearanceHeading')),
+    h('div', {
+      className: 'dsl-appearance-options',
+      role: 'radiogroup',
+      'aria-label': t('appearanceHeading'),
+    },
+      APPEARANCE_MODES.map(([value, key]) => h('button', {
+        key: value,
+        type: 'button',
+        className: 'dsl-appearance-option',
+        role: 'radio',
+        'aria-checked': mode === value ? 'true' : 'false',
+        'data-dsl-theme-mode': value,
+        onClick: () => { shellTheme.setMode(value); },
+      }, t(key))),
+    ),
+  );
+}
+
+export function renderSettingsSheet(t, snapshot, logModel, options = {}) {
   if (snapshot.settingsOpen !== true) return null;
+  const shellTheme = options !== null && typeof options === 'object' && options.shellTheme !== null && typeof options.shellTheme === 'object'
+    ? options.shellTheme
+    : null;
+  const themeSnapshot = options !== null && typeof options === 'object' && options.themeSnapshot !== null && typeof options.themeSnapshot === 'object'
+    ? options.themeSnapshot
+    : null;
   // 没有快照草稿时（no-model）：保留天数按「未设置」渲染，绝不拿前端默认 3 冒充。
   const draft = snapshot.settingsDraft ?? { ...SETTINGS_DEFAULTS, logRetentionDays: null };
   const status = snapshot.settingsStatus ?? { type: 'idle', message: '' };
@@ -54,6 +92,7 @@ export function renderSettingsSheet(t, snapshot, logModel) {
         }, h(CloseGlyph, { size: 13 })),
       ),
       h('div', { className: 'dsl-sheet-body' },
+        renderAppearanceSection(t, shellTheme, themeSnapshot),
         renderGuardSection(t, snapshot, logModel),
         h('div', { className: 'dsl-field' },
           h('label', { htmlFor: 'dsl-settings-lines' }, t('settingsMaxLines')),

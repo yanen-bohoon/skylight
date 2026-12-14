@@ -383,6 +383,8 @@ export const CLIENT_LOADER = String.raw`(function installShellLoader() {
     };
     // 壳侧宿主脚本（shell/host.mjs）实现真的 slots 与顶栏 chip；没有它就不是壳路径。
     const shellHost = window.ioWorkbenchShell;
+    // 0041：外观状态由 shell/theme.js 在首帧前建立并挂在这里；DSH 形态没有这个键。
+    const shellThemeStore = window.ioWorkbenchShellTheme;
     if (typeof plugin?.apply !== 'function') return;
     plugin.apply({
       effect(register) {
@@ -397,6 +399,13 @@ export const CLIENT_LOADER = String.raw`(function installShellLoader() {
       sidebarRightTabs: { register: () => ({}) },
       windowBridge: shellImpl ?? null,
       shellChrome: shellHost !== null && typeof shellHost === 'object' ? shellHost.chrome ?? null : null,
+      // 0041：只把形状完整的 store 交下去；壳模式之外一律没有（DSH 形态不显示外观区）。
+      shellTheme: shellMode && shellThemeStore !== null && typeof shellThemeStore === 'object'
+        && typeof shellThemeStore.getSnapshot === 'function'
+        && typeof shellThemeStore.subscribe === 'function'
+        && typeof shellThemeStore.setMode === 'function'
+        ? shellThemeStore
+        : null,
       shell: shellMode && shellHost !== null && typeof shellHost === 'object',
       // 驱动只补一个 render（树槽据此把同一份组件画成快照）与一个控制台句柄；没有驱动包时键不出现。
       ...(drive === null ? {} : { render: drive.render, control: drive.control }),

@@ -418,7 +418,7 @@ const UNCAT_PRUNE_STYLE = Object.freeze({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    background: 'rgba(0,0,0,.48)',
+    background: 'var(--sh-scrim)',
     // U36 K2：P7 从侧栏（树槽）里画出来。fixed 本身是视口定位，但它没有 z-index 时
     // 只在侧栏的绘制顺序里——后面的 `.sh-content`（position:relative）会盖住整块遮罩，
     // 卡片中央落在内容区下面。抬到 dialog 层（§7.4 z 阶梯）就覆盖整窗。
@@ -430,12 +430,13 @@ const UNCAT_PRUNE_STYLE = Object.freeze({
     flexDirection: 'column',
     background: 'var(--sh-bg-1)',
     color: 'var(--sh-text-1)',
-    border: '.5px solid var(--sh-border-2)',
-    // UI §10 硬检查②：弹层卡片一律 --sh-radius-5（16）。
-    borderRadius: 'var(--sh-radius-5)',
+    // 0041：P7 与设置弹层同款——28px 圆角 + elevation-prominent 的 0.5px 描边。
+    border: '0',
+    borderRadius: 'var(--sh-radius-panel)',
+    boxShadow: 'var(--sh-elevation-prominent)',
     font: 'var(--sh-font-13)',
   },
-  head: { padding: '14px 16px 10px', font: 'var(--sh-font-14-strong)' },
+  head: { padding: '14px 16px 10px', font: 'var(--sh-font-16-strong)' },
   body: { padding: '0 16px 12px', color: 'var(--sh-text-2)', font: 'var(--sh-font-12)' },
   danger: {
     margin: '8px 16px 0',
