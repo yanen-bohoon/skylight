@@ -34,14 +34,6 @@ import { measurePaneActionRow, syncPaneActionRows, watchPaneActionRow } from '..
 const REQUIRED_KEYS = [
   'panel',
   'title',
-  'description',
-  'emptyTitle',
-  'emptyBody',
-  'step1',
-  'step2',
-  'step3',
-  'status',
-  'limitation',
   'portsHeading',
   'refreshPorts',
   'noPorts',
@@ -153,7 +145,33 @@ test('apply registers complete English and Chinese dictionaries with every workb
       assert.ok(value.trim().length > 0, `${locale}.${key} must not be empty`);
     }
   }
-  assert.notEqual(registration.dicts.en.limitation, registration.dicts.zh.limitation);
+  assert.notEqual(registration.dicts.en.logEmpty, registration.dicts.zh.logEmpty);
+});
+
+test('explanatory copy stays out of the dictionaries', () => {
+  const { locales } = boot();
+  const dicts = locales.registrations[0].dicts;
+  const removed = [
+    'description', 'emptyTitle', 'emptyBody', 'step1', 'step2', 'step3', 'status', 'limitation',
+    'selectHint', 'externalSessionHint', 'flashHint', 'resumeFlashHint', 'baudIgnored',
+    'shortcutsHint', 'shortcutSearch', 'shortcutPause', 'shortcutResume', 'shortcutClear',
+    'shortcutSave', 'shortcutConnect', 'shortcutDisconnect', 'disconnectToSwitch',
+    'sshLoginHint', 'sshNotSet', 'sshTerminalRawHint', 'sshTerminalAiLegend', 'sshTerminalHumanLegend',
+    'presencePolicyHint', 'presenceStableIdAuto', 'presenceReconnectBackoff',
+    'noSessionsBody', 'selectSessionHint', 'emptyTerminalHint',
+    'disconnectFrozenBody',
+    'settingsLogRetentionUnset', 'settingsLogRetentionUnsetUnknown',
+    'settingsLogRetentionInvalid', 'settingsLogRetentionInvalidUnknown',
+    'settingsLogRetentionUnreadable', 'settingsLogRetentionUnreadableUnknown',
+    'settingsLogRetentionEffective', 'settingsLogRetentionUnknown', 'settingsLogRetentionNextOpen',
+    'pruneReasonNone', 'pruneDaysApplied', 'pruneDaysDisabled', 'pruneDaysUnset',
+    'pruneDaysUnknown', 'pruneDaysMismatch',
+  ];
+  for (const locale of ['en', 'zh']) {
+    for (const key of removed) {
+      assert.equal(key in dicts[locale], false, `${locale}.${key} is explanatory copy and must stay deleted`);
+    }
+  }
 });
 
 test('slot registrations stay inside slots.inject and keep the main/right-pane/header entry points', () => {

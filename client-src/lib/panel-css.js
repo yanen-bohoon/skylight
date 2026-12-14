@@ -601,13 +601,12 @@ export const PANEL_CSS = `.dsl-panel {
   background: var(--dsl-surface);
 }
 .dsl-terminal-empty-art { color: var(--dsl-faint); opacity: 0.45; }
-/* U36 K5/N3：壳里空内容区的标题/副文（§4.1/S03：图标 + 标题 + 副文，无按钮）。 */
+/* U36 K5/N3：壳里空内容区的标题（§4.1/S03：图标 + 标题，无按钮）。 */
 .dsl-terminal-empty-title {
   color: var(--dsl-heading);
   font: var(--dsw-font-base-strong-16, 500 14px/22px var(--dsl-font-heading));
   text-align: center;
 }
-.dsl-terminal-empty-hint { color: var(--dsl-muted); font-size: 12px; text-align: center; }
 .dsl-terminal-empty-art svg { width: 42px; height: 42px; }
 .dsl-terminal-empty-action {
   display: inline-flex;
@@ -1592,7 +1591,6 @@ export const PANEL_CSS = `.dsl-panel {
   font-size: 11px;
 }
 .dsl-prune-notice.dsl-sheet-error { color: var(--dsl-danger); }
-.dsl-field-hint { margin: 2px 0 0; color: var(--dsl-muted); font-size: 11px; }
 .dsl-log-viewer-sheet { width: min(980px, calc(100vw - 40px)); max-height: min(780px, calc(100vh - 70px)); }
 .dsl-log-viewer-filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
 .dsl-log-viewer-filters .dsl-field { flex: 1 1 200px; }

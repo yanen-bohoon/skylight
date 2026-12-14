@@ -292,14 +292,6 @@ window.__ModuleLoader__.load({
     const zh = {
       panel: 'dsh-pane',
       title: 'dsh-pane',
-      description: '设备操作，全程可见。串口与 SSH，在 DSH 里实时观察、随时接手。',
-      emptyTitle: 'dsh-pane 里还没有会话',
-      emptyBody: '接一块开发板，或登录一台远程主机——操作会实时出现在这里。',
-      step1: '用 USB 线连接开发板。',
-      step2: '确认 Windows 设备管理器中出现了新的 COM 口。',
-      step3: '在下方端口表中选择该端口，然后点击「连接」。',
-      status: 'Pane View · 实时观察',
-      limitation: '会话与设备由 Host 托管；dsh-pane 只负责观察，发送与烧录仍在 Host 执行。',
       portsHeading: '可用端口',
       refreshPorts: '刷新端口',
       refreshing: '正在刷新端口…',
@@ -319,7 +311,6 @@ window.__ModuleLoader__.load({
       kindUnknown: '未知串口',
       notAvailable: '—',
       vidPid: 'VID {vid} · PID {pid}',
-      selectHint: '选择端口后可连接；连接期间不能切换端口。',
       connectionHeading: '连接',
       baudRate: '波特率',
       connect: '连接',
@@ -330,9 +321,6 @@ window.__ModuleLoader__.load({
       flashing: '烧录中',
       resuming: '恢复中',
       externalSessionAttached: '已附着 AI/外部创建的会话。',
-      externalSessionHint: '人工视图保持实时；暂停、过滤和复制 AI 摘要仍然可用。',
-      flashHint: 'AI 正在通过这个串口会话烧录；烧录输出实时显示，串口只是临时暂停，并未断开。',
-      resumeFlashHint: '烧录已完成，正在恢复串口会话；人工观察保持中。',
       humanObservationActive: '人工观察保持中 · 会话 {session}',
       sessionId: '会话 {id}',
       flashSource: '烧录',
@@ -341,7 +329,6 @@ window.__ModuleLoader__.load({
       reconnectHint: '设备已断开，正在等待它重新出现…',
       disconnecting: '正在断开…',
       disconnectingFrozen: '正在断开…（已停止刷新）',
-      disconnectFrozenBody: '关闭请求已发出，等待宿主回「已断开」。冻结期间到达的数据不再追加到这里，画面与速率都停在最后一帧；宿主侧仍保留归档，需要时可重拉快照。',
       disconnectFrozenSkipped: '冻结期间已跳过 {count} 帧（到达但未显示）',
       disconnectFailedTitle: '断开失败，已恢复刷新',
       disconnectFailedBody: '关闭请求没有完成，日志已恢复接收；冻结期间到达的行由新快照补回，任何丢失数字都只认宿主自己的账。',
@@ -391,7 +378,6 @@ window.__ModuleLoader__.load({
       errorHostShuttingDownBody: '宿主已进入关闭流程，新的写操作不再受理；请等关闭完成后重新启动宿主再试。',
       errorHostUnauthorizedTitle: '宿主拒绝了本次请求',
       errorHostUnauthorizedBody: '请求令牌缺失或与当前宿主不符；请重新启动宿主，让客户端重新取得令牌后再试。',
-      baudIgnored: 'USB CDC，波特率忽略。',
       logHeading: '实时日志',
       logEmpty: '连接后开始查看日志。',
       logWaiting: '正在等待日志数据…',
@@ -423,7 +409,7 @@ window.__ModuleLoader__.load({
       guardRuleTitle: '拦截项',
       guardRuleUsage: '用途',
       guardRuleCount: '历史拦截次数',
-      guardCustomHint: '输入一条完整命令，回车添加',
+      guardCustomHint: '输入一条完整命令',
       guardCustomAdd: '添加',
       guardCustomEmpty: '还没有自定义命令',
       guardCustomRemove: '删除',
@@ -447,7 +433,7 @@ window.__ModuleLoader__.load({
       includeFilter: '包含关键字',
       includePlaceholder: '多个关键字用逗号分隔',
       excludeFilter: '排除关键字',
-      excludePlaceholder: '匹配任一关键字即排除',
+      excludePlaceholder: '多个关键字用逗号分隔',
       search: '搜索',
       searchPlaceholder: '在可见日志中搜索',
       clearSearch: '清空搜索',
@@ -458,14 +444,6 @@ window.__ModuleLoader__.load({
       copyAiSummaryCopied: '已复制 AI 摘要。',
       copySucceeded: '已复制。',
       copyFailed: '复制失败。',
-      shortcutsHint: '快捷键：Ctrl/Cmd+K 搜索 · Ctrl/Cmd+Shift+P 暂停/继续 · Ctrl/Cmd+Shift+L 清空 · Ctrl/Cmd+S 保存 · Ctrl/Cmd+Enter 连接/断开',
-      shortcutSearch: '搜索（Ctrl/Cmd+K）',
-      shortcutPause: '暂停（Ctrl/Cmd+Shift+P）',
-      shortcutResume: '继续（Ctrl/Cmd+Shift+P）',
-      shortcutClear: '清空（Ctrl/Cmd+Shift+L）',
-      shortcutSave: '保存（Ctrl/Cmd+S）',
-      shortcutConnect: '连接（Ctrl/Cmd+Enter）',
-      shortcutDisconnect: '断开（Ctrl/Cmd+Enter）',
       selectedCount: '已选中 {count} 行',
       noFilteredLines: '没有符合当前过滤条件的日志。',
       paused: '已暂停',
@@ -484,7 +462,6 @@ window.__ModuleLoader__.load({
       streamLostBody: '已归档的行还在日志文件里；真丢的行重载也补不回。客户端已经收到的行不受影响。',
       streamStateStaleHint: '期间有状态帧被丢弃，状态与错误原因可能不同步。',
       timeUnavailable: '--:--:--.---',
-      disconnectToSwitch: '请先断开连接再切换端口。',
       sessionsHeading: '会话',
       sessionCount: '{count} 个会话',
       historyHeading: '历史会话',
@@ -530,7 +507,7 @@ window.__ModuleLoader__.load({
       sshIdentityFileOptional: '身份文件（可选）',
       sshIdentityPlaceholder: '例如 ~/.ssh/id_ed25519',
       sshPasswordOptional: '密码（可选）',
-      sshPasswordPlaceholder: '服务器密码（仅本次会话使用）',
+      sshPasswordPlaceholder: '服务器密码',
       sshAuthMode: '认证方式',
       sshAuthLegacy: '临时密码',
       sshAuthExternal: '已有密钥',
@@ -544,7 +521,7 @@ window.__ModuleLoader__.load({
       sshExternalKey: '外部密钥',
       sshNeedsReauthorization: '需要重新授权',
       sshPasswordOnce: '一次性密码（仅用于安装密钥）',
-      sshPasswordOncePlaceholder: '首次连接密码，用后即清除',
+      sshPasswordOncePlaceholder: '首次连接密码',
       sshPasswordRequired: '托管密钥首次连接需要一次性密码。',
       sshIdentityRequired: '已有密钥模式需要身份文件。',
       sshKeyNotAuthorizedTitle: 'SSH 密钥未授权',
@@ -562,7 +539,6 @@ window.__ModuleLoader__.load({
       sshConnecting: '正在登录…',
       sshCancel: '取消',
       sshCloseForm: '关闭 SSH 登录',
-      sshLoginHint: '支持密钥或密码登录；密码仅用于本次会话，不保存。登录视图由「设置 → SSH 终端模式」决定：终端模式使用交互式终端，旧行日志模式以普通转录行显示；都不启动本地 shell。',
       sshRequired: '请填写主机和用户。',
       sshPortInvalid: 'SSH 端口必须是 1–65535 的整数。',
       sshInvalidTitle: 'SSH 登录信息不完整',
@@ -583,15 +559,13 @@ window.__ModuleLoader__.load({
       sshSpawnFailedBody: 'Host 无法启动系统 ssh.exe；请确认 OpenSSH 客户端已安装且路径可用。',
       sshSession: 'SSH 会话',
       sshSessionFallback: 'SSH 远程',
-      sshNotSet: '未设置（使用 SSH 默认密钥）',
       sshNoIdentity: '未设置',
       sshTransport: 'SSH',
-      sshCliPlaceholder: '输入 SSH 命令，回车发送（CRLF）',
+      sshCliPlaceholder: '输入 SSH 命令',
       sshTerminalLoading: '正在加载终端…',
       sshTerminalLoadFailed: '终端视图加载失败，已切换到原始按键输入。',
       sshTerminalUnavailable: 'Host 未提供终端资源；当前使用原始按键输入。',
-      sshTerminalRawHint: '原始按键输入：Tab、方向键、Enter 和 Ctrl 组合会原样发送。',
-      sshTerminalRawPlaceholder: '在此输入；Tab 原样发送',
+      sshTerminalRawPlaceholder: '在此输入',
       sshTerminalDisconnected: '终端已断开。',
       sshTerminalSearch: '搜索终端输出',
       archiveSession: '归档会话',
@@ -614,8 +588,6 @@ window.__ModuleLoader__.load({
       sshTerminalInputEventAgent: 'AI',
       sshTerminalBlocked: '已拦截',
       sshTerminalInputEventHuman: '人工',
-      sshTerminalAiLegend: '紫色 = AI 输入',
-      sshTerminalHumanLegend: '橙色 = 人工输入',
       sshTerminalInputEventKeys: '按键 {keys}',
       sshTerminalInputEventBytes: '{bytes} 字节',
       dataBits: '数据位',
@@ -649,15 +621,12 @@ window.__ModuleLoader__.load({
       presenceStrict: '严格在线',
       presenceIntermittent: '间歇设备',
       presenceIntermittentHint: '间歇设备 · 稳定 ID',
-      presencePolicyHint: '间歇设备睡眠时离线是正常状态；会话与日志保留，设备按稳定 ID 自动恢复。',
       presenceStableId: '稳定 ID',
       presenceStableIdPlaceholder: '序列号或 PnP ID',
-      presenceStableIdAuto: '已从端口自动读取稳定 ID，无需手动输入。',
       presenceStableIdRequired: '间歇设备需要稳定 ID；请选择带序列号的端口或填写稳定 ID。',
       presenceAbsenceTimeout: '离线等待',
       presenceAbsenceInfinite: '无限等待',
       presenceAbsenceMinutes: '{minutes} 分钟',
-      presenceReconnectBackoff: '重连退避：250ms → 500ms → 1s → 2s → 5s → 10s',
       presenceOfflineExpected: '设备离线（预期）',
       deviceOfflineEvent: '设备离线，等待重新出现',
       presenceReconnecting: '正在重连',
@@ -696,11 +665,8 @@ window.__ModuleLoader__.load({
       rowsCount: '{count} 行',
       rowsUnit: '行',
       noSessions: '还没有会话',
-      noSessionsBody: '连接开发板并刷新端口，或使用 SSH 登录；然后选择端口或会话。',
       selectSessionTitle: '选择一个会话',
-      selectSessionHint: '选择左侧会话，或新建终端。',
       emptyTerminalTitle: '终端还没有会话',
-      emptyTerminalHint: '也可以使用「SSH 登录」连接远程主机。',
       refreshSessions: '刷新会话',
       copyVisible: '复制日志',
       // 视口渲染下行没有被折叠，只是滚出了屏幕：提示要说「上面还有多少」，
@@ -722,7 +688,7 @@ window.__ModuleLoader__.load({
       sendPlaceholderClosing: '会话关闭中，不能再发送',
       sendPlaceholderBlocked: '当前不可发送',
       sendPlaceholderFlashing: '烧录中，串口暂停，不能发送',
-      cliPlaceholder: '输入命令，回车发送',
+      cliPlaceholder: '输入命令',
       send: '发送',
       textMode: '文本',
       hexMode: 'HEX',
@@ -754,15 +720,6 @@ window.__ModuleLoader__.load({
       noPortYet: '还没有选择串口。',
       settingsLogRetentionDays: '日志保留天数',
       settingsLogRetentionPlaceholder: '未设置',
-      settingsLogRetentionUnset: '未设置（跟随 Host 当前生效值：{days} 天）',
-      settingsLogRetentionUnsetUnknown: '未设置（跟随 Host 当前生效值；当前读不到）',
-      settingsLogRetentionInvalid: '设置值无效（跟随 Host 当前生效值：{days} 天）',
-      settingsLogRetentionInvalidUnknown: '设置值无效（跟随 Host 当前生效值；当前读不到）',
-      settingsLogRetentionUnreadable: '设置读不到（跟随 Host 当前生效值：{days} 天）',
-      settingsLogRetentionUnreadableUnknown: '设置读不到（跟随 Host 当前生效值；当前读不到）',
-      settingsLogRetentionEffective: 'Host 生效值：{days} 天（0 = 不按天删，仍受容量上限约束）',
-      settingsLogRetentionUnknown: '读不到 Host 的生效设置，暂不显示生效天数。',
-      settingsLogRetentionNextOpen: '改动保存后，下次打开历史面板生效。',
       logStatusArchived: '有文件 · {size}',
       logStatusNone: '无文件',
       logStatusDeletedRetention: '保留期到期已删除 · 原 {size}',
@@ -789,27 +746,13 @@ window.__ModuleLoader__.load({
       pruneReasonRetention: '保留期到期 {count} 个',
       pruneReasonCapacity: '容量超限淘汰 {count} 个',
       pruneReasonCrash: '崩溃残留清理 {count} 个',
-      pruneReasonNone: '没有需要删除的目录',
       pruneReasonSeparator: ' · ',
-      pruneDaysApplied: '按 {days} 天保留。',
-      pruneDaysDisabled: '不按天删除（仍受容量上限约束）。',
-      pruneDaysUnset: '未设置保留天数（按 Host 当前生效值 {days} 天）。',
-      pruneDaysUnknown: '保留天数未知。',
-      pruneDaysMismatch: '你设置的是 {requested} 天，Host 实际按 {applied} 天执行。',
       pruneFailed: '日志清理失败（{code}）：{message}',
     };
 
     const en = {
       panel: 'dsh-pane',
       title: 'dsh-pane',
-      description: 'Every device operation, in plain sight — serial and SSH, live inside DSH.',
-      emptyTitle: 'Nothing in sight yet',
-      emptyBody: 'Plug in a board or sign in to a remote host — every operation shows up here live.',
-      step1: 'Connect the development board with a USB cable.',
-      step2: 'Confirm that Windows Device Manager lists a new COM port.',
-      step3: 'Select that port row below, then choose Connect.',
-      status: 'Pane View · live',
-      limitation: 'Sessions and devices are hosted by the Host; dsh-pane observes while sending and flashing still run on the Host.',
       portsHeading: 'Available ports',
       refreshPorts: 'Refresh ports',
       refreshing: 'Refreshing ports…',
@@ -829,7 +772,6 @@ window.__ModuleLoader__.load({
       kindUnknown: 'Unknown serial',
       notAvailable: '—',
       vidPid: 'VID {vid} · PID {pid}',
-      selectHint: 'Select a port to connect; switching is locked while connected.',
       connectionHeading: 'Connection',
       baudRate: 'Baud rate',
       connect: 'Connect',
@@ -840,9 +782,6 @@ window.__ModuleLoader__.load({
       flashing: 'Flashing',
       resuming: 'Resuming',
       externalSessionAttached: 'AI/external session attached.',
-      externalSessionHint: 'Human view is live; pause, filters and Copy AI summary remain available.',
-      flashHint: 'AI is flashing through this serial session. Flashing output is live; the serial port is temporarily suspended, not disconnected.',
-      resumeFlashHint: 'Flashing finished. Restoring the serial session; human observation remains active.',
       humanObservationActive: 'Human observation active · session {session}',
       sessionId: 'Session {id}',
       flashSource: 'flash',
@@ -851,7 +790,6 @@ window.__ModuleLoader__.load({
       reconnectHint: 'The device disconnected. Waiting for it to come back…',
       disconnecting: 'Disconnecting…',
       disconnectingFrozen: 'Disconnecting… (refresh paused)',
-      disconnectFrozenBody: 'The close request is out and this pane is waiting for the Host to confirm. Data that arrives while frozen is not appended here: the view and the rate figures stay on the last frame, and the Host still keeps the archive if a snapshot is needed.',
       disconnectFrozenSkipped: '{count} frames skipped while frozen (arrived, not shown)',
       disconnectFailedTitle: 'Disconnect failed; refresh resumed',
       disconnectFailedBody: 'The close request did not complete and the log is receiving again; lines that arrived while frozen come back with the fresh snapshot, and any loss figure is the Host\'s own.',
@@ -901,7 +839,6 @@ window.__ModuleLoader__.load({
       errorHostShuttingDownBody: 'The host has started shutting down and no longer accepts new writes. Wait for it to finish, restart the host, then retry.',
       errorHostUnauthorizedTitle: 'The host rejected this request',
       errorHostUnauthorizedBody: 'The request token is missing or does not match the running host. Restart the host so the client receives a fresh token, then retry.',
-      baudIgnored: 'USB CDC, baud rate is ignored.',
       logHeading: 'Live log',
       logEmpty: 'Connect to start viewing logs.',
       logWaiting: 'Waiting for log data…',
@@ -933,7 +870,7 @@ window.__ModuleLoader__.load({
       guardRuleTitle: 'Rule',
       guardRuleUsage: 'Purpose',
       guardRuleCount: 'Blocked',
-      guardCustomHint: 'Type a full command and press Enter',
+      guardCustomHint: 'Type a full command',
       guardCustomAdd: 'Add',
       guardCustomEmpty: 'No custom commands yet',
       guardCustomRemove: 'Remove',
@@ -957,7 +894,7 @@ window.__ModuleLoader__.load({
       includeFilter: 'Include keywords',
       includePlaceholder: 'Comma-separated keywords',
       excludeFilter: 'Exclude keywords',
-      excludePlaceholder: 'Any match excludes the line',
+      excludePlaceholder: 'Comma-separated keywords',
       search: 'Search',
       searchPlaceholder: 'Search visible log lines',
       clearSearch: 'Clear search',
@@ -968,14 +905,6 @@ window.__ModuleLoader__.load({
       copyAiSummaryCopied: 'AI summary copied.',
       copySucceeded: 'Copied.',
       copyFailed: 'Could not copy.',
-      shortcutsHint: 'Shortcuts: Ctrl/Cmd+K Search · Ctrl/Cmd+Shift+P Pause/Resume · Ctrl/Cmd+Shift+L Clear · Ctrl/Cmd+S Save · Ctrl/Cmd+Enter Connect/Disconnect',
-      shortcutSearch: 'Search (Ctrl/Cmd+K)',
-      shortcutPause: 'Pause (Ctrl/Cmd+Shift+P)',
-      shortcutResume: 'Resume (Ctrl/Cmd+Shift+P)',
-      shortcutClear: 'Clear (Ctrl/Cmd+Shift+L)',
-      shortcutSave: 'Save (Ctrl/Cmd+S)',
-      shortcutConnect: 'Connect (Ctrl/Cmd+Enter)',
-      shortcutDisconnect: 'Disconnect (Ctrl/Cmd+Enter)',
       selectedCount: 'Selected: {count}',
       noFilteredLines: 'No lines match the current filters.',
       paused: 'Paused',
@@ -994,7 +923,6 @@ window.__ModuleLoader__.load({
       streamLostBody: 'Archived lines are still in the log file; truly lost lines cannot come back after a reload. Lines this pane already received are unaffected.',
       streamStateStaleHint: 'State frames were dropped, so state and error details may be out of sync.',
       timeUnavailable: '--:--:--.---',
-      disconnectToSwitch: 'Disconnect before switching ports.',
       sessionsHeading: 'Sessions',
       sessionCount: '{count} sessions',
       historyHeading: 'History',
@@ -1040,7 +968,7 @@ window.__ModuleLoader__.load({
       sshIdentityFileOptional: 'Identity file (optional)',
       sshIdentityPlaceholder: 'e.g. ~/.ssh/id_ed25519',
       sshPasswordOptional: 'Password (optional)',
-      sshPasswordPlaceholder: 'Server password (used only for this session)',
+      sshPasswordPlaceholder: 'Server password',
       sshAuthMode: 'Authentication',
       sshAuthLegacy: 'Temporary password',
       sshAuthExternal: 'Existing key',
@@ -1054,7 +982,7 @@ window.__ModuleLoader__.load({
       sshExternalKey: 'External key',
       sshNeedsReauthorization: 'Re-authorization required',
       sshPasswordOnce: 'One-time password (key installation only)',
-      sshPasswordOncePlaceholder: 'First-connection password, cleared after use',
+      sshPasswordOncePlaceholder: 'First-connection password',
       sshPasswordRequired: 'Managed-key first connection requires a one-time password.',
       sshIdentityRequired: 'Existing-key mode requires an identity file.',
       sshKeyNotAuthorizedTitle: 'SSH key not authorized',
@@ -1072,7 +1000,6 @@ window.__ModuleLoader__.load({
       sshConnecting: 'Logging in…',
       sshCancel: 'Cancel',
       sshCloseForm: 'Close SSH login',
-      sshLoginHint: 'Key or password login is supported; the password is used only for this session and is not saved. The login view follows Settings → SSH terminal mode: the terminal mode uses an interactive terminal, while legacy mode shows ordinary transcript lines; neither uses a local shell.',
       sshRequired: 'Host and user are required.',
       sshPortInvalid: 'The SSH port must be an integer from 1 to 65535.',
       sshInvalidTitle: 'Incomplete SSH login details',
@@ -1093,15 +1020,13 @@ window.__ModuleLoader__.load({
       sshSpawnFailedBody: 'The Host could not start the system ssh.exe; verify that the OpenSSH client is installed and available.',
       sshSession: 'SSH session',
       sshSessionFallback: 'SSH remote',
-      sshNotSet: 'Not set (SSH default keys)',
       sshNoIdentity: 'Not set',
       sshTransport: 'SSH',
-      sshCliPlaceholder: 'Type an SSH command, then press Enter (CRLF)',
+      sshCliPlaceholder: 'Type an SSH command',
       sshTerminalLoading: 'Loading terminal…',
       sshTerminalLoadFailed: 'The terminal view could not load; raw key input is active.',
       sshTerminalUnavailable: 'The Host does not serve terminal assets; raw key input is active.',
-      sshTerminalRawHint: 'Raw key input: Tab, arrows, Enter and Ctrl combinations are sent unchanged.',
-      sshTerminalRawPlaceholder: 'Type here; Tab is sent unchanged',
+      sshTerminalRawPlaceholder: 'Type here',
       sshTerminalDisconnected: 'Terminal disconnected.',
       sshTerminalSearch: 'Search terminal output',
       archiveSession: 'Archive session',
@@ -1124,8 +1049,6 @@ window.__ModuleLoader__.load({
       sshTerminalInputEventAgent: 'AI',
       sshTerminalBlocked: 'Blocked',
       sshTerminalInputEventHuman: 'Human',
-      sshTerminalAiLegend: 'Purple = AI input',
-      sshTerminalHumanLegend: 'Amber = human input',
       sshTerminalInputEventKeys: 'Keys {keys}',
       sshTerminalInputEventBytes: '{bytes} bytes',
       dataBits: 'Data bits',
@@ -1159,15 +1082,12 @@ window.__ModuleLoader__.load({
       presenceStrict: 'Strict',
       presenceIntermittent: 'Intermittent',
       presenceIntermittentHint: 'Intermittent device · stable ID',
-      presencePolicyHint: 'Going offline while asleep is normal for intermittent devices. Logs and filters stay; the device is matched by stable ID and the session recovers.',
       presenceStableId: 'Stable ID',
       presenceStableIdPlaceholder: 'Serial number or PnP ID',
-      presenceStableIdAuto: 'Stable ID was read from the port; manual entry is not required.',
       presenceStableIdRequired: 'Intermittent mode requires a stable ID; choose a port with a serial number or enter one.',
       presenceAbsenceTimeout: 'Offline wait',
       presenceAbsenceInfinite: 'Wait forever',
       presenceAbsenceMinutes: '{minutes} min',
-      presenceReconnectBackoff: 'Reconnect backoff: 250ms → 500ms → 1s → 2s → 5s → 10s',
       presenceOfflineExpected: 'Device offline (expected)',
       deviceOfflineEvent: 'Device offline; waiting for it to reappear',
       presenceReconnecting: 'Reconnecting',
@@ -1206,11 +1126,8 @@ window.__ModuleLoader__.load({
       rowsCount: '{count} rows',
       rowsUnit: 'rows',
       noSessions: 'No sessions yet',
-      noSessionsBody: 'Connect a board and refresh ports, or use SSH login; then pick a port or session.',
       selectSessionTitle: 'Select a session',
-      selectSessionHint: 'Choose a session on the left or create a terminal.',
       emptyTerminalTitle: 'No terminal session yet',
-      emptyTerminalHint: 'You can also connect a remote host with "SSH login".',
       refreshSessions: 'Refresh sessions',
       copyVisible: 'Copy log',
       logFoldedEarlier: '… {hidden} lines above',
@@ -1230,7 +1147,7 @@ window.__ModuleLoader__.load({
       sendPlaceholderClosing: 'Session is closing; sending is disabled',
       sendPlaceholderBlocked: 'Sending is disabled',
       sendPlaceholderFlashing: 'Flashing; the serial port is paused',
-      cliPlaceholder: 'Type a command, then press Enter',
+      cliPlaceholder: 'Type a command',
       send: 'Send',
       textMode: 'Text',
       hexMode: 'HEX',
@@ -1262,15 +1179,6 @@ window.__ModuleLoader__.load({
       noPortYet: 'No serial port has been selected.',
       settingsLogRetentionDays: 'Log retention (days)',
       settingsLogRetentionPlaceholder: 'Not set',
-      settingsLogRetentionUnset: 'Not set (following the Host live value: {days} day(s))',
-      settingsLogRetentionUnsetUnknown: 'Not set (following the Host live value; currently unreadable)',
-      settingsLogRetentionInvalid: 'Invalid value (following the Host live value: {days} day(s))',
-      settingsLogRetentionInvalidUnknown: 'Invalid value (following the Host live value; currently unreadable)',
-      settingsLogRetentionUnreadable: 'Setting unreadable (following the Host live value: {days} day(s))',
-      settingsLogRetentionUnreadableUnknown: 'Setting unreadable (following the Host live value; currently unreadable)',
-      settingsLogRetentionEffective: 'Host is using {days} day(s) (0 = never delete by age; the size cap still applies)',
-      settingsLogRetentionUnknown: 'The Host did not report its effective settings, so the live value is hidden.',
-      settingsLogRetentionNextOpen: 'A saved change applies the next time the history panel opens.',
       logStatusArchived: 'On disk · {size}',
       logStatusNone: 'No file',
       logStatusDeletedRetention: 'Deleted after retention · was {size}',
@@ -1297,13 +1205,7 @@ window.__ModuleLoader__.load({
       pruneReasonRetention: '{count} past retention',
       pruneReasonCapacity: '{count} evicted by the size cap',
       pruneReasonCrash: '{count} crashed session(s) cleaned up',
-      pruneReasonNone: 'nothing to delete',
       pruneReasonSeparator: ' · ',
-      pruneDaysApplied: 'Keeping {days} day(s).',
-      pruneDaysDisabled: 'Age-based deletion is off (the size cap still applies).',
-      pruneDaysUnset: 'Retention days not set (the Host is using its live value: {days} day(s)).',
-      pruneDaysUnknown: 'Retention days unknown.',
-      pruneDaysMismatch: 'You set {requested} day(s) but the Host applied {applied}.',
       pruneFailed: 'Log cleanup failed ({code}): {message}',
     };
     // @client-src:end
@@ -11996,13 +11898,12 @@ window.__ModuleLoader__.load({
       background: var(--dsl-surface);
     }
     .dsl-terminal-empty-art { color: var(--dsl-faint); opacity: 0.45; }
-    /* U36 K5/N3：壳里空内容区的标题/副文（§4.1/S03：图标 + 标题 + 副文，无按钮）。 */
+    /* U36 K5/N3：壳里空内容区的标题（§4.1/S03：图标 + 标题，无按钮）。 */
     .dsl-terminal-empty-title {
       color: var(--dsl-heading);
       font: var(--dsw-font-base-strong-16, 500 14px/22px var(--dsl-font-heading));
       text-align: center;
     }
-    .dsl-terminal-empty-hint { color: var(--dsl-muted); font-size: 12px; text-align: center; }
     .dsl-terminal-empty-art svg { width: 42px; height: 42px; }
     .dsl-terminal-empty-action {
       display: inline-flex;
@@ -12987,7 +12888,6 @@ window.__ModuleLoader__.load({
       font-size: 11px;
     }
     .dsl-prune-notice.dsl-sheet-error { color: var(--dsl-danger); }
-    .dsl-field-hint { margin: 2px 0 0; color: var(--dsl-muted); font-size: 11px; }
     .dsl-log-viewer-sheet { width: min(980px, calc(100vw - 40px)); max-height: min(780px, calc(100vh - 70px)); }
     .dsl-log-viewer-filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
     .dsl-log-viewer-filters .dsl-field { flex: 1 1 200px; }
@@ -16327,7 +16227,7 @@ window.__ModuleLoader__.load({
         className: 'dsl-ssh-raw-input',
         type: 'text',
         placeholder: t('sshTerminalRawPlaceholder'),
-        'aria-label': t('sshTerminalRawHint'),
+        'aria-label': t('sshTerminalRawPlaceholder'),
         'data-dsl-terminal-raw-input': 'true',
         spellCheck: false,
         autoComplete: 'off',
@@ -16816,7 +16716,6 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsl-dot dsl-dot-amber' }),
           h('div', { className: 'dsl-presence-main' },
             h('b', null, t('disconnectingFrozen')),
-            h('span', { className: 'dsl-presence-sub' }, t('disconnectFrozenBody')),
             // 帧数是「到达但没显示」的事实，不是「丢了」：数字限定在这个口径内。
             frozenSkippedFrames > 0
               ? h('span', {
@@ -16907,7 +16806,6 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dsl-dot dsl-dot-amber' }),
             h('div', { className: 'dsl-presence-main' },
               h('b', null, t('stateFlashing')),
-              h('span', { className: 'dsl-presence-sub' }, t('flashHint')),
             ),
           );
         }
@@ -19856,7 +19754,6 @@ window.__ModuleLoader__.load({
       emptyBranchAction: '+ 在此新建',
       emptyUncategorized: '没有未分类的会话',
       emptyTree: '还没有会话',
-      emptyTreeBody: 'Agent 打开会话时会自动出现在这里',
       newSession: '+ 新建会话',
       newSessionAction: '新建会话',
       hostNotRunning: '主机未运行，无法新建会话',
@@ -20164,7 +20061,6 @@ window.__ModuleLoader__.load({
         count: list.length,
         empty: list.length === 0,
         emptyTitle: TREE_TEXT.emptyTree,
-        emptyBody: TREE_TEXT.emptyTreeBody,
       });
     }
 
@@ -21228,7 +21124,6 @@ window.__ModuleLoader__.load({
           style: { padding: '16px 12px', display: 'grid', gap: '8px', color: 'var(--sh-text-2)', font: 'var(--sh-font-13)' },
         },
           h('span', { key: 'title', style: { font: 'var(--sh-font-14-strong)', color: 'var(--sh-text-1)' } }, tree.emptyTitle),
-          h('span', { key: 'body' }, tree.emptyBody),
           h('button', {
             key: 'new',
             type: 'button',
@@ -21720,15 +21615,12 @@ window.__ModuleLoader__.load({
       typeSerial: 'COM 口',
       typeSsh: 'SSH 远程登录',
       uncategorized: UNCATEGORIZED_PROJECT_KEY,
-      uncategorizedLabel: '未分类（不借枝）',
-      noBranchHint: 'Agent 还没有铺过项目分支',
-      noPortHint: '没有检测到串口',
+      uncategorizedLabel: '未分类',
       openingNote: '仍在打开…',
       creating: '正在打开…',
       cancel: '取消',
       create: '创建',
       advanced: '高级',
-      nameOption: '留空则自动命名',
       profileNew: '新建档案',
       refresh: '刷新端口',
       errors: Object.freeze({
@@ -22461,20 +22353,18 @@ window.__ModuleLoader__.load({
       input: { height: '28px', padding: '0 8px', borderRadius: '6px', border: '.5px solid var(--sh-border-2)', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', font: 'inherit' },
       inputInvalid: { borderColor: 'var(--sh-danger)' },
       fieldError: { color: 'var(--sh-danger)', font: 'var(--sh-font-12)' },
-      hint: { color: 'var(--sh-text-3)', font: 'var(--sh-font-12)' },
       banner: { padding: '8px 10px', borderRadius: '8px', background: 'var(--sh-bg-1)', boxShadow: 'inset 2px 0 0 var(--sh-danger)', color: 'var(--sh-text-1)', font: 'var(--sh-font-12)' },
       typeCard: { flex: '1', minHeight: '48px', borderRadius: '8px', border: '.5px solid var(--sh-border-2)', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', cursor: 'pointer', font: 'inherit' },
       typeCardOn: { borderColor: 'var(--sh-accent)', boxShadow: 'inset 0 0 0 1px var(--sh-accent)' },
       foot: { display: 'flex', justifyContent: 'flex-end', gap: '8px', padding: '12px 16px', borderTop: '.5px solid var(--sh-border-1)' },
     });
 
-    function fieldRow(h, { key, label, control, error, hint }) {
+    function fieldRow(h, { key, label, control, error }) {
       return h('div', { key: `f:${key}`, className: 'sh-field', 'data-sh-new-field': key },
         h('label', { key: 'l', style: SHEET_STYLE.label, htmlFor: `sh-new-${key}` }, label),
         h('div', { key: 'c', style: { display: 'grid', gap: '2px' } },
           control,
           error ? h('span', { key: 'e', className: 'sh-field-error', style: SHEET_STYLE.fieldError, 'data-sh-new-field-error': key }, error) : null,
-          hint ? h('span', { key: 'h', style: SHEET_STYLE.hint, 'data-sh-new-field-hint': key }, hint) : null,
         ),
       );
     }
@@ -22571,8 +22461,8 @@ window.__ModuleLoader__.load({
           label: '在线策略',
           error: snapshot.fields.stableId,
           control: selectOf(h, snapshot, actions, 'presencePolicy', [
-            { value: 'strict', label: 'strict（设备消失即错误）' },
-            { value: 'intermittent', label: 'intermittent（间歇设备）' },
+            { value: 'strict', label: '严格在线' },
+            { value: 'intermittent', label: '间歇设备' },
           ]),
         }),
         form.presencePolicy === 'intermittent'
@@ -22613,7 +22503,7 @@ window.__ModuleLoader__.load({
           'aria-expanded': advancedOpen ? 'true' : 'false',
           'data-sh-new-action': 'toggle-advanced',
           onClick: () => actions.toggleAdvanced(),
-        }, `${advancedOpen ? '▾' : '▸'} ${NEW_SESSION_TEXT.advanced}（数据位 / 校验 / 停止位 / 流控 / RTS / DTR）`),
+        }, `${advancedOpen ? '▾' : '▸'} ${NEW_SESSION_TEXT.advanced}`),
         ...advanced,
       );
     }
@@ -22633,9 +22523,9 @@ window.__ModuleLoader__.load({
           key: 'authMode',
           label: '认证方式',
           control: selectOf(h, snapshot, actions, 'authMode', [
-            { value: 'managed', label: 'managed（主机托管密钥）' },
-            { value: 'external', label: 'external（身份文件）' },
-            { value: 'legacy', label: 'legacy（密码）' },
+            { value: 'managed', label: '托管密钥' },
+            { value: 'external', label: '已有密钥' },
+            { value: 'legacy', label: '临时密码' },
           ]),
         }),
         snapshot.form.authMode === 'managed'
@@ -22667,7 +22557,6 @@ window.__ModuleLoader__.load({
         };
       const form = snapshot.form ?? DEFAULT_NEW_SESSION_FORM;
       const branches = Array.isArray(snapshot.branches) ? snapshot.branches : branchOptionsOf([]);
-      const hasBranch = branches.some((option) => option.uncategorized !== true);
       const typeCards = [
         { type: 'serial', label: NEW_SESSION_TEXT.typeSerial },
         { type: 'ssh', label: NEW_SESSION_TEXT.typeSsh },
@@ -22685,7 +22574,7 @@ window.__ModuleLoader__.load({
       const body = [
         h('div', { key: 'branch', style: SHEET_STYLE.row, className: 'sh-new-branch-row' },
           h('span', { key: 'l', style: SHEET_STYLE.label }, NEW_SESSION_TEXT.branch),
-          h('div', { key: 'c', style: { display: 'grid', gap: '2px' } },
+          h('div', { key: 'c' },
             h('select', {
               key: 's',
               id: 'sh-new-branch',
@@ -22696,9 +22585,6 @@ window.__ModuleLoader__.load({
               'data-sh-new-branch': 'true',
               onChange: (event) => actions.setBranch(event?.target?.value ?? ''),
             }, ...branches.map((option) => h('option', { key: option.value || 'uncategorized', value: option.value }, option.label))),
-            hasBranch
-              ? null
-              : h('span', { key: 'h', style: SHEET_STYLE.hint, 'data-sh-new-branch-hint': 'true' }, NEW_SESSION_TEXT.noBranchHint),
           ),
         ),
         h('div', { key: 'types', style: { display: 'flex', gap: '8px' } }, ...typeCards),
@@ -22720,7 +22606,6 @@ window.__ModuleLoader__.load({
         key: 'name',
         label: '名称（可选）',
         error: snapshot.fields.name,
-        hint: form.name === '' ? NEW_SESSION_TEXT.nameOption : '',
         control: inputOf(h, snapshot, actions, 'name', { maxLength: NEW_SESSION_NAME_MAX }),
       }));
 
@@ -23851,12 +23736,11 @@ window.__ModuleLoader__.load({
     function renderTerminalEmpty(t, snapshot, logModel, readOnly = false, shellPaneOnly = false) {
       return h('div', { className: 'dsl-terminal-empty' },
         h('div', { className: 'dsl-terminal-empty-art', 'aria-hidden': true }, TerminalGlyph({ size: 44 })),
-        // U36 K5/N3：壳里 P2 空内容区按 §4.1/S03 —— 图标 + 「选择一个会话」+ 副文，**无按钮**
+        // U36 K5/N3：壳里 P2 空内容区按 §4.1/S03 —— 图标 + 「选择一个会话」，**无按钮**
         // （唯一主按钮在 P1 空态卡）。插件模式保持原按钮（有既有用例按它开新建卡片）。
         ...(shellPaneOnly
           ? [
             h('div', { key: 'title', className: 'dsl-terminal-empty-title', 'data-sh-empty-title': 'true' }, t('selectSessionTitle')),
-            h('div', { key: 'hint', className: 'dsl-terminal-empty-hint', 'data-sh-empty-hint': 'true' }, t('selectSessionHint')),
           ]
           : [h('button', {
             key: 'action',

@@ -60,15 +60,12 @@ export const NEW_SESSION_TEXT = Object.freeze({
   typeSerial: 'COM 口',
   typeSsh: 'SSH 远程登录',
   uncategorized: UNCATEGORIZED_PROJECT_KEY,
-  uncategorizedLabel: '未分类（不借枝）',
-  noBranchHint: 'Agent 还没有铺过项目分支',
-  noPortHint: '没有检测到串口',
+  uncategorizedLabel: '未分类',
   openingNote: '仍在打开…',
   creating: '正在打开…',
   cancel: '取消',
   create: '创建',
   advanced: '高级',
-  nameOption: '留空则自动命名',
   profileNew: '新建档案',
   refresh: '刷新端口',
   errors: Object.freeze({
@@ -801,20 +798,18 @@ const SHEET_STYLE = Object.freeze({
   input: { height: '28px', padding: '0 8px', borderRadius: '6px', border: '.5px solid var(--sh-border-2)', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', font: 'inherit' },
   inputInvalid: { borderColor: 'var(--sh-danger)' },
   fieldError: { color: 'var(--sh-danger)', font: 'var(--sh-font-12)' },
-  hint: { color: 'var(--sh-text-3)', font: 'var(--sh-font-12)' },
   banner: { padding: '8px 10px', borderRadius: '8px', background: 'var(--sh-bg-1)', boxShadow: 'inset 2px 0 0 var(--sh-danger)', color: 'var(--sh-text-1)', font: 'var(--sh-font-12)' },
   typeCard: { flex: '1', minHeight: '48px', borderRadius: '8px', border: '.5px solid var(--sh-border-2)', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', cursor: 'pointer', font: 'inherit' },
   typeCardOn: { borderColor: 'var(--sh-accent)', boxShadow: 'inset 0 0 0 1px var(--sh-accent)' },
   foot: { display: 'flex', justifyContent: 'flex-end', gap: '8px', padding: '12px 16px', borderTop: '.5px solid var(--sh-border-1)' },
 });
 
-function fieldRow(h, { key, label, control, error, hint }) {
+function fieldRow(h, { key, label, control, error }) {
   return h('div', { key: `f:${key}`, className: 'sh-field', 'data-sh-new-field': key },
     h('label', { key: 'l', style: SHEET_STYLE.label, htmlFor: `sh-new-${key}` }, label),
     h('div', { key: 'c', style: { display: 'grid', gap: '2px' } },
       control,
       error ? h('span', { key: 'e', className: 'sh-field-error', style: SHEET_STYLE.fieldError, 'data-sh-new-field-error': key }, error) : null,
-      hint ? h('span', { key: 'h', style: SHEET_STYLE.hint, 'data-sh-new-field-hint': key }, hint) : null,
     ),
   );
 }
@@ -911,8 +906,8 @@ function renderSerialForm(h, snapshot, actions, context) {
       label: '在线策略',
       error: snapshot.fields.stableId,
       control: selectOf(h, snapshot, actions, 'presencePolicy', [
-        { value: 'strict', label: 'strict（设备消失即错误）' },
-        { value: 'intermittent', label: 'intermittent（间歇设备）' },
+        { value: 'strict', label: '严格在线' },
+        { value: 'intermittent', label: '间歇设备' },
       ]),
     }),
     form.presencePolicy === 'intermittent'
@@ -953,7 +948,7 @@ function renderSerialForm(h, snapshot, actions, context) {
       'aria-expanded': advancedOpen ? 'true' : 'false',
       'data-sh-new-action': 'toggle-advanced',
       onClick: () => actions.toggleAdvanced(),
-    }, `${advancedOpen ? '▾' : '▸'} ${NEW_SESSION_TEXT.advanced}（数据位 / 校验 / 停止位 / 流控 / RTS / DTR）`),
+    }, `${advancedOpen ? '▾' : '▸'} ${NEW_SESSION_TEXT.advanced}`),
     ...advanced,
   );
 }
@@ -973,9 +968,9 @@ function renderSshForm(h, snapshot, actions, context) {
       key: 'authMode',
       label: '认证方式',
       control: selectOf(h, snapshot, actions, 'authMode', [
-        { value: 'managed', label: 'managed（主机托管密钥）' },
-        { value: 'external', label: 'external（身份文件）' },
-        { value: 'legacy', label: 'legacy（密码）' },
+        { value: 'managed', label: '托管密钥' },
+        { value: 'external', label: '已有密钥' },
+        { value: 'legacy', label: '临时密码' },
       ]),
     }),
     snapshot.form.authMode === 'managed'
@@ -1007,7 +1002,6 @@ export function renderNewSessionSheet(snapshot, context = {}) {
     };
   const form = snapshot.form ?? DEFAULT_NEW_SESSION_FORM;
   const branches = Array.isArray(snapshot.branches) ? snapshot.branches : branchOptionsOf([]);
-  const hasBranch = branches.some((option) => option.uncategorized !== true);
   const typeCards = [
     { type: 'serial', label: NEW_SESSION_TEXT.typeSerial },
     { type: 'ssh', label: NEW_SESSION_TEXT.typeSsh },
@@ -1025,7 +1019,7 @@ export function renderNewSessionSheet(snapshot, context = {}) {
   const body = [
     h('div', { key: 'branch', style: SHEET_STYLE.row, className: 'sh-new-branch-row' },
       h('span', { key: 'l', style: SHEET_STYLE.label }, NEW_SESSION_TEXT.branch),
-      h('div', { key: 'c', style: { display: 'grid', gap: '2px' } },
+      h('div', { key: 'c' },
         h('select', {
           key: 's',
           id: 'sh-new-branch',
@@ -1036,9 +1030,6 @@ export function renderNewSessionSheet(snapshot, context = {}) {
           'data-sh-new-branch': 'true',
           onChange: (event) => actions.setBranch(event?.target?.value ?? ''),
         }, ...branches.map((option) => h('option', { key: option.value || 'uncategorized', value: option.value }, option.label))),
-        hasBranch
-          ? null
-          : h('span', { key: 'h', style: SHEET_STYLE.hint, 'data-sh-new-branch-hint': 'true' }, NEW_SESSION_TEXT.noBranchHint),
       ),
     ),
     h('div', { key: 'types', style: { display: 'flex', gap: '8px' } }, ...typeCards),
@@ -1060,7 +1051,6 @@ export function renderNewSessionSheet(snapshot, context = {}) {
     key: 'name',
     label: '名称（可选）',
     error: snapshot.fields.name,
-    hint: form.name === '' ? NEW_SESSION_TEXT.nameOption : '',
     control: inputOf(h, snapshot, actions, 'name', { maxLength: NEW_SESSION_NAME_MAX }),
   }));
 

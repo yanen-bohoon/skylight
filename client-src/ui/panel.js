@@ -299,12 +299,11 @@ function renderTabs(t, snapshot, logModel, tabScrollRef = null, readOnly = false
 function renderTerminalEmpty(t, snapshot, logModel, readOnly = false, shellPaneOnly = false) {
   return h('div', { className: 'dsl-terminal-empty' },
     h('div', { className: 'dsl-terminal-empty-art', 'aria-hidden': true }, TerminalGlyph({ size: 44 })),
-    // U36 K5/N3：壳里 P2 空内容区按 §4.1/S03 —— 图标 + 「选择一个会话」+ 副文，**无按钮**
+    // U36 K5/N3：壳里 P2 空内容区按 §4.1/S03 —— 图标 + 「选择一个会话」，**无按钮**
     // （唯一主按钮在 P1 空态卡）。插件模式保持原按钮（有既有用例按它开新建卡片）。
     ...(shellPaneOnly
       ? [
         h('div', { key: 'title', className: 'dsl-terminal-empty-title', 'data-sh-empty-title': 'true' }, t('selectSessionTitle')),
-        h('div', { key: 'hint', className: 'dsl-terminal-empty-hint', 'data-sh-empty-hint': 'true' }, t('selectSessionHint')),
       ]
       : [h('button', {
         key: 'action',

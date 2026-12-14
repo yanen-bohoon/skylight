@@ -34,7 +34,7 @@ function SshRawKeyInput({ t, model }) {
     className: 'dsl-ssh-raw-input',
     type: 'text',
     placeholder: t('sshTerminalRawPlaceholder'),
-    'aria-label': t('sshTerminalRawHint'),
+    'aria-label': t('sshTerminalRawPlaceholder'),
     'data-dsl-terminal-raw-input': 'true',
     spellCheck: false,
     autoComplete: 'off',
@@ -523,7 +523,6 @@ export function renderTerminalPane({
       h('span', { className: 'dsl-dot dsl-dot-amber' }),
       h('div', { className: 'dsl-presence-main' },
         h('b', null, t('disconnectingFrozen')),
-        h('span', { className: 'dsl-presence-sub' }, t('disconnectFrozenBody')),
         // 帧数是「到达但没显示」的事实，不是「丢了」：数字限定在这个口径内。
         frozenSkippedFrames > 0
           ? h('span', {
@@ -614,7 +613,6 @@ export function renderTerminalPane({
         h('span', { className: 'dsl-dot dsl-dot-amber' }),
         h('div', { className: 'dsl-presence-main' },
           h('b', null, t('stateFlashing')),
-          h('span', { className: 'dsl-presence-sub' }, t('flashHint')),
         ),
       );
     }

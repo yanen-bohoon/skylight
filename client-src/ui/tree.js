@@ -58,7 +58,6 @@ const TREE_TEXT = Object.freeze({
   emptyBranchAction: '+ 在此新建',
   emptyUncategorized: '没有未分类的会话',
   emptyTree: '还没有会话',
-  emptyTreeBody: 'Agent 打开会话时会自动出现在这里',
   newSession: '+ 新建会话',
   newSessionAction: '新建会话',
   hostNotRunning: '主机未运行，无法新建会话',
@@ -366,7 +365,6 @@ export function buildSessionTree(sessions, options = {}) {
     count: list.length,
     empty: list.length === 0,
     emptyTitle: TREE_TEXT.emptyTree,
-    emptyBody: TREE_TEXT.emptyTreeBody,
   });
 }
 
@@ -1430,7 +1428,6 @@ export function renderSessionTree(h, tree, handlers = {}) {
       style: { padding: '16px 12px', display: 'grid', gap: '8px', color: 'var(--sh-text-2)', font: 'var(--sh-font-13)' },
     },
       h('span', { key: 'title', style: { font: 'var(--sh-font-14-strong)', color: 'var(--sh-text-1)' } }, tree.emptyTitle),
-      h('span', { key: 'body' }, tree.emptyBody),
       h('button', {
         key: 'new',
         type: 'button',

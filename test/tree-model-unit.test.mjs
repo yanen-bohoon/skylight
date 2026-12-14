@@ -403,11 +403,11 @@ test('tree: empty branches render the fixed empty lines', () => {
   assert.equal(emptyAgent.emptyText, '还没有会话', 'agent 展开无会话：一行「还没有会话 · [+ 在此新建]」');
   assert.equal(tree.uncategorized.emptyText, '没有未分类的会话');
 
-  // 一个项目都不剩时的整树空态（UI §6.6）。
+  // 一个项目都不剩时的整树空态（UI §6.6）。UI 即表达：只留标题，不再附引导句。
   const bare = buildSessionTree([]);
   assert.equal(bare.empty, true);
   assert.equal(bare.emptyTitle, '还没有会话');
-  assert.equal(bare.emptyBody, 'Agent 打开会话时会自动出现在这里');
+  assert.equal('emptyBody' in bare, false);
 });
 
 test('tree: expansion is local, remembered, and arrows do not turn on empty rows', () => {

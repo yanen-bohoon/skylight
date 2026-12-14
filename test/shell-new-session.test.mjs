@@ -321,7 +321,7 @@ test('new: a borrow target is normalised, never a host parameter', async () => {
   assert.equal(chosen.getSnapshot().form.agent, '');
 });
 
-test('new: no branches leaves only uncategorized plus the hint line', () => {
+test('new: no branches leaves only uncategorized, without an explanatory hint', () => {
   const options = branchOptionsOf([]);
   assert.equal(options.length, 1);
   assert.equal(options[0].uncategorized, true);
@@ -333,8 +333,7 @@ test('new: no branches leaves only uncategorized plus the hint line', () => {
   assert.deepEqual(snapshot.branches, options);
   const tree = renderNewSessionSheet(snapshot, { ports: [] });
   const hint = findNode(tree, (node) => node.props?.['data-sh-new-branch-hint'] === 'true');
-  assert.ok(hint, 'the sheet says there are no branches yet');
-  assert.equal(textOf(hint), NEW_SESSION_TEXT.noBranchHint);
+  assert.equal(hint, null, 'UI 即表达：没有分支时不再附解释句');
 });
 
 test('new: validation failure does not submit', async () => {

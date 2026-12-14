@@ -536,7 +536,7 @@ test('K4 挂载层：关闭中 pane 的动作行全 disabled、发送栏禁用�
   }
 });
 
-test('K5/N3 挂载层：壳里空内容区是图标+标题+副文，没有按钮（唯一主按钮在 P1）', async () => {
+test('K5/N3 挂载层：壳里空内容区只留图标+标题，没有副文与按钮（唯一主按钮在 P1）', async () => {
   const mounted = await mountShell({ sessions: [] });
   const { window, eventSockets } = mounted;
   try {
@@ -545,7 +545,7 @@ test('K5/N3 挂载层：壳里空内容区是图标+标题+副文，没有按钮
     const empty = window.document.querySelector('#sh-content-slot .dsl-terminal-empty');
     assert.ok(empty, '空内容区必须渲染');
     assert.ok(empty.querySelector('[data-sh-empty-title]'), '标题「选择一个会话」');
-    assert.ok(empty.querySelector('[data-sh-empty-hint]'), '副文');
+    assert.equal(empty.querySelector('[data-sh-empty-hint]'), null, 'UI 即表达：不再附引导副文');
     assert.equal(empty.querySelector('[data-dsl-action="new-session-empty-terminal"]'), null, '空内容区里没有按钮');
     assert.equal(empty.querySelectorAll('button').length, 0);
   } finally {
