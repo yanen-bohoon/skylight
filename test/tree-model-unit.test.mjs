@@ -289,7 +289,9 @@ test('tree: uncategorized rows show the agent inline badge and omit it when empt
   const walk = (node, out = []) => {
     if (node === null || typeof node !== 'object') return out;
     out.push(node);
-    for (const child of node.children) walk(child, out);
+    // 0040：树的图标来自 `ui/glyphs`（真 React 元素，children 在 props 里），
+    // 与这份最小记录器的 `children` 形状并存。
+    for (const child of node.children ?? node.props?.children ?? []) walk(child, out);
     return out;
   };
   const tree = buildSessionTree([

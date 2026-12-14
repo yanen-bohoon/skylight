@@ -159,6 +159,9 @@ export const PANEL_CSS = `.dsl-panel {
 .dsl-sidebar-collapsed .dsl-workspace { grid-template-columns: 0 minmax(0, 1fr); }
 /* 壳模式：rail 画在壳侧栏，这里只剩会话页 → 不要留 302px 的空列（U36 缺陷 B2）。 */
 .dsl-workspace-solo { grid-template-columns: minmax(0, 1fr); }
+/* 0040：壳模式没有 rail，rail 折叠类的「0 minmax(0,1fr)」会把唯一一列（会话页）压成 0 宽。
+   单列工作区在折叠态下仍必须占满——这条比上面的折叠规则更具体，DSH 两列布局不受影响。 */
+.dsl-sidebar-collapsed .dsl-workspace.dsl-workspace-solo { grid-template-columns: minmax(0, 1fr); }
 /* 窄宽度下 rail 与终端区叠成一列（见下方 @container），收起时必须把 rail 移出布局：
    只归零列宽的话，它仍占着 auto 那一行，把终端区挤到窗口底部。 */
 .dsl-sidebar-collapsed .dsl-rail { visibility: hidden; opacity: 0; overflow: hidden; padding: 0; }
