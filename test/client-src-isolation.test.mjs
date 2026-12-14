@@ -209,13 +209,25 @@ test('transport: the hand-written half hands the model the seam, not a carrier',
     assert.ok(!hand.includes(banned), `the hand-written half still carries ${banned}`);
   }
   // 传输只有一个来源：手写半不许再自己调 RPC，也不许去开第二条连接。
+  // 可选链写法也是一条直接调用，所以按「调用点」判，而不是只认点号形态；
+  // `typeof ctx.connection?.rpc?.call === 'function'` 这种特性探测没有 `(`，不在此列。
   assert.ok(!/ctx\s*\.\s*connection\s*\.\s*rpc\b/.test(hand), 'the hand-written half must not call connection.rpc directly');
+  assert.ok(
+    !/ctx\s*\.\s*connection\s*\??\.\s*rpc\s*\??\.\s*call\s*\(/.test(hand),
+    'the hand-written half must not call connection.rpc.call directly (optional chaining included)',
+  );
   assert.ok(!/ctx\s*\.\s*connection\s*\.\s*openWebSocket\b/.test(hand), 'no second socket path may remain');
   // 而生成区里的那一份必须真的持有这两条原语：上面排除它是因为它是唯一的实现，
-  // 不是因为那里可以随便写。
-  const kernel = generated.find(region => region.id === 'lib/transport');
-  assert.ok(kernel, 'lib/transport must be a generated region');
-  const kernelSource = kernel.lines.join('\n');
+  // 不是因为那里可以随便写。历史空标记也可能叫 `lib/transport`，所以只认
+  // 「非空且声明了 connectionKernel」的那一个，避免守卫对着空区域空转。
+  const kernel = generated
+    .filter(region => region.id === 'lib/transport')
+    .find((region) => region.lines.join('\n').includes('connectionKernel'));
+  const kernelSource = kernel === undefined ? '' : kernel.lines.join('\n');
+  assert.ok(
+    kernelSource.trim() !== '' && kernelSource.includes('connectionKernel'),
+    'lib/transport must be a non-empty generated region that declares connectionKernel',
+  );
   assert.match(kernelSource, /connection\.rpc\.call\(/, 'the DSH 0.3 kernel calls the connection RPC primitive');
   assert.match(kernelSource, /connection\.openWebSocket\(/, 'the DSH 0.3 kernel opens streams through the connection primitive');
 });
