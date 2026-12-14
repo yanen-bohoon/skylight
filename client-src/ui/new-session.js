@@ -15,6 +15,7 @@ import { BAUD_RATES, DEFAULT_PRESENCE_POLICY, SSH_DEFAULT_PORT, SSH_PORT_MAX, SS
 import { ACTION_NAMES } from '../../host/protocol.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { textValue } from '../lib/values.js';
+import { formatMessage, translateZh, zh } from '../lib/i18n.js';
 
 /**
  * 打开动作名只从冻结族表里取：名字只许住在 `host/protocol.js`（G4），在壳里再写一份
@@ -41,47 +42,47 @@ export const NEW_SESSION_STABLE_ID_MAX = 128;
 /** UI §9.2：15s 只是「仍在打开…」，不判失败。 */
 export const NEW_SESSION_OPEN_HINT_MS = 15_000;
 
-/** 缺席超时的档位（§4.4 C `absenceTimeoutMs`：0 = 无限等待）。 */
+/** 缺席超时的档位（§4.4 C `absenceTimeoutMs`：0 = 无限等待）（zh 兼容默认标签）。 */
 export const NEW_SESSION_ABSENCE_TIMEOUTS = Object.freeze([
-  Object.freeze({ value: 0, label: '0（无限等待）' }),
-  Object.freeze({ value: 30_000, label: '30 秒' }),
-  Object.freeze({ value: 60_000, label: '1 分钟' }),
-  Object.freeze({ value: 300_000, label: '5 分钟' }),
-  Object.freeze({ value: 600_000, label: '10 分钟' }),
+  Object.freeze({ value: 0, label: zh.newSessionAbsenceInfinite }),
+  Object.freeze({ value: 30_000, label: formatMessage(zh.newSessionSeconds, { seconds: 30 }) }),
+  Object.freeze({ value: 60_000, label: formatMessage(zh.newSessionMinutes, { minutes: 1 }) }),
+  Object.freeze({ value: 300_000, label: formatMessage(zh.newSessionMinutes, { minutes: 5 }) }),
+  Object.freeze({ value: 600_000, label: formatMessage(zh.newSessionMinutes, { minutes: 10 }) }),
 ]);
 
 /**
  * UI §4.4 的固定文案与失败文案。逐条照抄规格表的「失败文案」列，不在这里另造说法
- * （也说方言题：用户看到的就是验收表里那一行）。
+ * （也说方言题：用户看到的就是验收表里那一行）（zh 兼容默认值）。
  */
 export const NEW_SESSION_TEXT = Object.freeze({
-  title: '新建会话',
-  branch: '新建于',
-  typeSerial: 'COM 口',
-  typeSsh: 'SSH 远程登录',
+  title: zh.newSessionTitle,
+  branch: zh.newSessionBranch,
+  typeSerial: zh.newSessionTypeSerial,
+  typeSsh: zh.newSessionTypeSsh,
   uncategorized: UNCATEGORIZED_PROJECT_KEY,
-  uncategorizedLabel: '未分类',
-  openingNote: '仍在打开…',
-  creating: '正在打开…',
-  cancel: '取消',
-  create: '创建',
-  advanced: '高级',
-  profileNew: '新建档案',
-  refresh: '刷新端口',
+  uncategorizedLabel: zh.treeUncategorized,
+  openingNote: zh.newSessionOpeningNote,
+  creating: zh.newSessionCreating,
+  cancel: zh.cancel,
+  create: zh.newSessionCreateAction,
+  advanced: zh.newSessionAdvanced,
+  profileNew: zh.newSessionProfileNew,
+  refresh: zh.refreshPorts,
   errors: Object.freeze({
-    port: '请选择端口',
-    stableId: '间歇设备必须填写稳定 ID',
-    host: '主机不能为空',
-    hostFormat: '主机格式不合法',
-    user: '用户名不能为空',
-    userFormat: '用户名格式不合法',
-    portNumber: '端口需在 1–65535',
-    identityFile: '请选择身份文件',
-    name: '最多 40 个字符',
-    baudRate: '请选择波特率',
-    type: '请选择会话类型',
+    port: zh.newSessionErrPort,
+    stableId: zh.newSessionErrStableId,
+    host: zh.newSessionErrHost,
+    hostFormat: zh.newSessionErrHostFormat,
+    user: zh.newSessionErrUser,
+    userFormat: zh.newSessionErrUserFormat,
+    portNumber: zh.newSessionErrPortNumber,
+    identityFile: zh.newSessionErrIdentityFile,
+    name: zh.newSessionErrName,
+    baudRate: zh.newSessionErrBaudRate,
+    type: zh.newSessionErrType,
     // U26 L4：缺席超时的错误文案不再错用稳定 ID 那句（下拉出错的兜底，正常流走不到）。
-    absenceTimeoutMs: '缺席超时不合法',
+    absenceTimeoutMs: zh.newSessionErrAbsenceTimeout,
   }),
 });
 
@@ -173,7 +174,8 @@ export function normalizeSessionName(value) {
  * 分支下拉的可选目标：树里所有「项目 × agent」分支 + 末位「未分类（不借枝）」（UI §1.5）。
  * 入参是冻结投影（§3.1），空 `project` 的会话本来就落在未分类，不再多列一条。
  */
-export function branchOptionsOf(sessions) {
+export function branchOptionsOf(sessions, t = translateZh) {
+  const translate = typeof t === 'function' ? t : translateZh;
   const options = [];
   const seen = new Set();
   for (const entry of Array.isArray(sessions) ? sessions : []) {
@@ -189,7 +191,7 @@ export function branchOptionsOf(sessions) {
       value,
       project,
       agent,
-      label: agent === '' ? project : `${project} ／ ${agent}`,
+      label: agent === '' ? project : `${project}${translate('shellBranchSeparator')}${agent}`,
       uncategorized: false,
     }));
   }
@@ -197,7 +199,7 @@ export function branchOptionsOf(sessions) {
     value: '',
     project: '',
     agent: '',
-    label: NEW_SESSION_TEXT.uncategorizedLabel,
+    label: translate('treeUncategorized'),
     uncategorized: true,
   }));
   return Object.freeze(options);
@@ -276,43 +278,44 @@ function intOf(value) {
  */
 export function validateNewSession(form, context = {}) {
   const problems = {};
+  const t = typeof context.t === 'function' ? context.t : translateZh;
   const source = form !== null && typeof form === 'object' ? form : DEFAULT_NEW_SESSION_FORM;
-  if (source.type !== 'serial' && source.type !== 'ssh') problems.type = NEW_SESSION_TEXT.errors.type;
+  if (source.type !== 'serial' && source.type !== 'ssh') problems.type = t('newSessionErrType');
 
   const name = normalizeSessionName(source.name);
   const nameLength = [...name].length;
   if (source.name !== '' && source.name !== null && source.name !== undefined && nameLength > NEW_SESSION_NAME_MAX) {
-    problems.name = NEW_SESSION_TEXT.errors.name;
+    problems.name = t('newSessionErrName');
   }
 
   if (source.type === 'serial') {
     const ports = Array.isArray(context.ports) ? context.ports : [];
     const path = textValue(source.path);
     const inList = ports.some((port) => textValue(port?.path) === path || textValue(port?.stableId) === path);
-    if (path === '' || (ports.length > 0 && !inList)) problems.path = NEW_SESSION_TEXT.errors.port;
-    if (!BAUD_RATES.includes(Number(source.baudRate))) problems.baudRate = NEW_SESSION_TEXT.errors.baudRate;
+    if (path === '' || (ports.length > 0 && !inList)) problems.path = t('newSessionErrPort');
+    if (!BAUD_RATES.includes(Number(source.baudRate))) problems.baudRate = t('newSessionErrBaudRate');
     const policy = source.presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
     const stableId = stripControlChars(textValue(source.stableId)).trim();
     const stableLength = [...stableId].length;
     if (policy === 'intermittent' && (stableLength < 1 || stableLength > NEW_SESSION_STABLE_ID_MAX)) {
-      problems.stableId = NEW_SESSION_TEXT.errors.stableId;
+      problems.stableId = t('newSessionErrStableId');
     }
     const absence = intOf(source.absenceTimeoutMs);
-    if (absence === null || absence < 0) problems.absenceTimeoutMs = NEW_SESSION_TEXT.errors.absenceTimeoutMs;
+    if (absence === null || absence < 0) problems.absenceTimeoutMs = t('newSessionErrAbsenceTimeout');
   }
 
   if (source.type === 'ssh') {
     const host = textValue(source.host).trim();
-    if (host === '') problems.host = NEW_SESSION_TEXT.errors.host;
-    else if ([...host].length > NEW_SESSION_HOST_MAX || !hostCharsetOk(host)) problems.host = NEW_SESSION_TEXT.errors.hostFormat;
+    if (host === '') problems.host = t('newSessionErrHost');
+    else if ([...host].length > NEW_SESSION_HOST_MAX || !hostCharsetOk(host)) problems.host = t('newSessionErrHostFormat');
     const port = intOf(source.port);
-    if (port === null || port < SSH_PORT_MIN || port > SSH_PORT_MAX) problems.port = NEW_SESSION_TEXT.errors.portNumber;
+    if (port === null || port < SSH_PORT_MIN || port > SSH_PORT_MAX) problems.port = t('newSessionErrPortNumber');
     const user = textValue(source.user).trim();
-    if (user === '') problems.user = NEW_SESSION_TEXT.errors.user;
-    else if ([...user].length > NEW_SESSION_USER_MAX || !userCharsetOk(user)) problems.user = NEW_SESSION_TEXT.errors.userFormat;
+    if (user === '') problems.user = t('newSessionErrUser');
+    else if ([...user].length > NEW_SESSION_USER_MAX || !userCharsetOk(user)) problems.user = t('newSessionErrUserFormat');
     // 身份文件只在 authMode=external 时条件必填（`managed` 的密钥由主机托管）。
     if (source.authMode === 'external' && textValue(source.identityFile).trim() === '' && textValue(source.profileId).trim() === '') {
-      problems.identityFile = NEW_SESSION_TEXT.errors.identityFile;
+      problems.identityFile = t('newSessionErrIdentityFile');
     }
   }
 
@@ -401,7 +404,8 @@ export function openRequestOf(form) {
  */
 let optimisticEntrySeq = 0;
 
-export function optimisticEntryOf(form, tree = []) {
+export function optimisticEntryOf(form, tree = [], t = translateZh) {
+  const translate = typeof t === 'function' ? t : translateZh;
   const source = form !== null && typeof form === 'object' ? form : DEFAULT_NEW_SESSION_FORM;
   const project = textValue(source.project);
   const agent = textValue(source.agent);
@@ -425,7 +429,7 @@ export function optimisticEntryOf(form, tree = []) {
     host: textValue(source.host).trim(),
     port: intOf(source.port) ?? SSH_DEFAULT_PORT,
     user: textValue(source.user).trim(),
-    label: `${endpointLabel}（${name}）`,
+    label: translate('treeSessionLabel', { endpoint: endpointLabel, name }),
     hint: '',
     reason: '',
     failed: false,
@@ -538,6 +542,7 @@ function scheduleOf(options) {
  */
 export function createNewSessionController(connection, options = {}) {
   const schedule = scheduleOf(options);
+  const t = typeof options.t === 'function' ? options.t : translateZh;
   let snapshot = Object.freeze({
     open: false,
     submitting: false,
@@ -545,7 +550,7 @@ export function createNewSessionController(connection, options = {}) {
     advanced: false,
     form: DEFAULT_NEW_SESSION_FORM,
     drafts: Object.freeze({ serial: Object.freeze(draftSubsetOf(DEFAULT_NEW_SESSION_FORM, SERIAL_DRAFT_KEYS)), ssh: Object.freeze(draftSubsetOf(DEFAULT_NEW_SESSION_FORM, SSH_DRAFT_KEYS)) }),
-    branches: Object.freeze(branchOptionsOf([])),
+    branches: Object.freeze(branchOptionsOf([], t)),
     tree: Object.freeze([]),
     fields: Object.freeze({}),
     error: null,
@@ -618,7 +623,7 @@ export function createNewSessionController(connection, options = {}) {
     /** 打开弹层：分支默认取树当前选区（UI §1.5）；无分支时只剩未分类。 */
     open(context = {}) {
       const tree = Array.isArray(context.tree) ? context.tree : [];
-      const branches = branchOptionsOf(tree);
+      const branches = branchOptionsOf(tree, t);
       // U26 L5.2：借枝预选按 {project, agent} 二元组匹配（项目名里含全角斜杠也不会失配）；
       // 旧的字符串写法（`项目／agent`，半角也认）继续收，免得两个调用方各记一种口径。
       const preselectTuple = context.preselect !== null && typeof context.preselect === 'object'
@@ -669,7 +674,7 @@ export function createNewSessionController(connection, options = {}) {
     /** 设备区「连接」（UI §4.14）：同一路径，落未分类，`openedBy = human`。弹层不打开——F4 的借枝目标对它没有意义，直接落乐观行。 */
     openDevice(device, lastUsed = {}) {
       const form = deviceConnectForm(device, lastUsed);
-      const entry = optimisticEntryOf(form, snapshot.tree);
+      const entry = optimisticEntryOf(form, snapshot.tree, t);
       controller.watch(entry.opId);
       publish({
         form: { ...DEFAULT_NEW_SESSION_FORM, ...form },
@@ -708,15 +713,15 @@ export function createNewSessionController(connection, options = {}) {
       if (snapshot.submitting) return Object.freeze({ ok: false, reason: 'busy' });
       if (snapshot.open !== true) return Object.freeze({ ok: false, reason: 'closed' });
       const form = snapshot.form;
-      const validated = validateNewSession(form, context);
+      const validated = validateNewSession(form, { ...context, t });
       if (!validated.ok) {
         publish({ fields: validated.fields, error: null, errorLine: '' });
         return Object.freeze({ ok: false, reason: 'validation', fields: validated.fields });
       }
-      const entry = optimisticEntryOf(form, snapshot.tree);
+      const entry = optimisticEntryOf(form, snapshot.tree, t);
       publish({ submitting: true, fields: Object.freeze({}), error: null, errorLine: '', optimistic: Object.freeze([...snapshot.optimistic, entry]) });
       controller.watch(entry.opId);
-      const result = await commitNewSession(connection, form, context);
+      const result = await commitNewSession(connection, form, { ...context, t });
       if (result.ok) {
         publish({ open: false, submitting: false });
         return Object.freeze({ ok: true, reason: '', entry, session: result.session });
@@ -744,7 +749,7 @@ export function createNewSessionController(connection, options = {}) {
       const timer = scheduleOptions.set(() => {
         timers.delete(opId);
         const next = snapshot.optimistic.map((row) => (row.opId === opId && row.state === 'opening'
-          ? Object.freeze({ ...row, hint: NEW_SESSION_TEXT.openingNote })
+          ? Object.freeze({ ...row, hint: t('newSessionOpeningNote') })
           : row));
         if (next.some((row, index) => row !== snapshot.optimistic[index])) publish({ optimistic: Object.freeze(next) });
       }, NEW_SESSION_OPEN_HINT_MS);
@@ -864,11 +869,12 @@ function checkboxOf(h, snapshot, actions, key) {
 }
 
 function renderSerialForm(h, snapshot, actions, context) {
+  const t = typeof context.t === 'function' ? context.t : translateZh;
   const ports = Array.isArray(context.ports) ? context.ports : [];
   const form = snapshot.form;
   const advancedOpen = snapshot.advanced === true;
   const portOptions = [
-    { value: '', label: ports.length === 0 ? '（没有检测到串口）' : '请选择端口' },
+    { value: '', label: ports.length === 0 ? t('newSessionPortNone') : t('newSessionErrPort') },
     ...ports.map((port) => ({
       value: textValue(port.path),
       // 端口 select 显示「COM3 · CH340」（UI §4.4 步骤 2 图）。
@@ -876,10 +882,18 @@ function renderSerialForm(h, snapshot, actions, context) {
       disabled: port.inUse === true,
     })),
   ];
+  const absenceOptions = NEW_SESSION_ABSENCE_TIMEOUTS.map((item) => ({
+    value: item.value,
+    label: item.value === 0
+      ? t('newSessionAbsenceInfinite')
+      : (item.value < 60_000
+        ? t('newSessionSeconds', { seconds: item.value / 1000 })
+        : t('newSessionMinutes', { minutes: item.value / 60_000 })),
+  }));
   const rows = [
     fieldRow(h, {
       key: 'path',
-      label: '端口',
+      label: t('portLabel'),
       error: snapshot.fields.path,
       control: h('div', { key: 'p', style: { display: 'flex', gap: '6px' } },
         selectOf(h, snapshot, actions, 'path', portOptions),
@@ -887,8 +901,8 @@ function renderSerialForm(h, snapshot, actions, context) {
           key: 'refresh',
           type: 'button',
           className: 'sh-icon-btn',
-          title: NEW_SESSION_TEXT.refresh,
-          'aria-label': NEW_SESSION_TEXT.refresh,
+          title: t('refreshPorts'),
+          'aria-label': t('refreshPorts'),
           'data-sh-new-action': 'refresh-ports',
           disabled: snapshot.submitting === true,
           onClick: () => actions.refreshPorts(),
@@ -897,23 +911,23 @@ function renderSerialForm(h, snapshot, actions, context) {
     }),
     fieldRow(h, {
       key: 'baudRate',
-      label: '波特率',
+      label: t('baudRate'),
       error: snapshot.fields.baudRate,
       control: selectOf(h, snapshot, actions, 'baudRate', BAUD_RATES.map((rate) => ({ value: rate, label: String(rate) }))),
     }),
     fieldRow(h, {
       key: 'presencePolicy',
-      label: '在线策略',
+      label: t('presencePolicy'),
       error: snapshot.fields.stableId,
       control: selectOf(h, snapshot, actions, 'presencePolicy', [
-        { value: 'strict', label: '严格在线' },
-        { value: 'intermittent', label: '间歇设备' },
+        { value: 'strict', label: t('presenceStrict') },
+        { value: 'intermittent', label: t('presenceIntermittent') },
       ]),
     }),
     form.presencePolicy === 'intermittent'
       ? fieldRow(h, {
         key: 'stableId',
-        label: '稳定 ID',
+        label: t('presenceStableId'),
         error: snapshot.fields.stableId,
         control: inputOf(h, snapshot, actions, 'stableId'),
       })
@@ -921,19 +935,19 @@ function renderSerialForm(h, snapshot, actions, context) {
     form.presencePolicy === 'intermittent'
       ? fieldRow(h, {
         key: 'absenceTimeoutMs',
-        label: '缺席超时',
+        label: t('newSessionAbsenceTimeout'),
         error: snapshot.fields.absenceTimeoutMs,
-        control: selectOf(h, snapshot, actions, 'absenceTimeoutMs', NEW_SESSION_ABSENCE_TIMEOUTS.map((item) => ({ value: item.value, label: item.label }))),
+        control: selectOf(h, snapshot, actions, 'absenceTimeoutMs', absenceOptions),
       })
       : null,
   ];
   // 高级项默认折叠（UI §4.4「高级展开」：避免首屏噪声）。RTS/DTR 是开关（boolOf 收值）。
   const advanced = advancedOpen
     ? [
-      fieldRow(h, { key: 'dataBits', label: '数据位', control: selectOf(h, snapshot, actions, 'dataBits', [5, 6, 7, 8].map((n) => ({ value: n, label: String(n) }))) }),
-      fieldRow(h, { key: 'parity', label: '校验', control: selectOf(h, snapshot, actions, 'parity', ['none', 'even', 'odd'].map((v) => ({ value: v, label: v }))) }),
-      fieldRow(h, { key: 'stopBits', label: '停止位', control: selectOf(h, snapshot, actions, 'stopBits', [1, 2].map((n) => ({ value: n, label: String(n) }))) }),
-      fieldRow(h, { key: 'flow', label: '流控', control: selectOf(h, snapshot, actions, 'flow', ['none', 'rtscts'].map((v) => ({ value: v, label: v }))) }),
+      fieldRow(h, { key: 'dataBits', label: t('dataBits'), control: selectOf(h, snapshot, actions, 'dataBits', [5, 6, 7, 8].map((n) => ({ value: n, label: String(n) }))) }),
+      fieldRow(h, { key: 'parity', label: t('newSessionParity'), control: selectOf(h, snapshot, actions, 'parity', ['none', 'even', 'odd'].map((v) => ({ value: v, label: v }))) }),
+      fieldRow(h, { key: 'stopBits', label: t('stopBits'), control: selectOf(h, snapshot, actions, 'stopBits', [1, 2].map((n) => ({ value: n, label: String(n) }))) }),
+      fieldRow(h, { key: 'flow', label: t('flowControl'), control: selectOf(h, snapshot, actions, 'flow', ['none', 'rtscts'].map((v) => ({ value: v, label: v }))) }),
       fieldRow(h, { key: 'rts', label: 'RTS', control: checkboxOf(h, snapshot, actions, 'rts') }),
       fieldRow(h, { key: 'dtr', label: 'DTR', control: checkboxOf(h, snapshot, actions, 'dtr') }),
     ]
@@ -948,34 +962,35 @@ function renderSerialForm(h, snapshot, actions, context) {
       'aria-expanded': advancedOpen ? 'true' : 'false',
       'data-sh-new-action': 'toggle-advanced',
       onClick: () => actions.toggleAdvanced(),
-    }, `${advancedOpen ? '▾' : '▸'} ${NEW_SESSION_TEXT.advanced}`),
+    }, `${advancedOpen ? '▾' : '▸'} ${t('newSessionAdvanced')}`),
     ...advanced,
   );
 }
 
 function renderSshForm(h, snapshot, actions, context) {
+  const t = typeof context.t === 'function' ? context.t : translateZh;
   const profiles = Array.isArray(context.profiles) ? context.profiles : [];
   const profileOptions = [
-    { value: '', label: NEW_SESSION_TEXT.profileNew },
+    { value: '', label: t('newSessionProfileNew') },
     ...profiles.map((profile) => ({ value: textValue(profile.id), label: textValue(profile.alias) || textValue(profile.host) })),
   ];
   return h('div', { key: 'ssh', style: { display: 'grid', gap: '10px' } },
-    fieldRow(h, { key: 'profileId', label: 'SSH 档案', control: selectOf(h, snapshot, actions, 'profileId', profileOptions) }),
-    fieldRow(h, { key: 'host', label: '主机', error: snapshot.fields.host, control: inputOf(h, snapshot, actions, 'host') }),
-    fieldRow(h, { key: 'port', label: '端口', error: snapshot.fields.port, control: inputOf(h, snapshot, actions, 'port', { inputMode: 'numeric' }) }),
-    fieldRow(h, { key: 'user', label: '用户', error: snapshot.fields.user, control: inputOf(h, snapshot, actions, 'user') }),
+    fieldRow(h, { key: 'profileId', label: t('newSessionSshProfile'), control: selectOf(h, snapshot, actions, 'profileId', profileOptions) }),
+    fieldRow(h, { key: 'host', label: t('sshHost'), error: snapshot.fields.host, control: inputOf(h, snapshot, actions, 'host') }),
+    fieldRow(h, { key: 'port', label: t('sshPort'), error: snapshot.fields.port, control: inputOf(h, snapshot, actions, 'port', { inputMode: 'numeric' }) }),
+    fieldRow(h, { key: 'user', label: t('sshUser'), error: snapshot.fields.user, control: inputOf(h, snapshot, actions, 'user') }),
     fieldRow(h, {
       key: 'authMode',
-      label: '认证方式',
+      label: t('sshAuthMode'),
       control: selectOf(h, snapshot, actions, 'authMode', [
-        { value: 'managed', label: '托管密钥' },
-        { value: 'external', label: '已有密钥' },
-        { value: 'legacy', label: '临时密码' },
+        { value: 'managed', label: t('sshAuthManaged') },
+        { value: 'external', label: t('sshAuthExternal') },
+        { value: 'legacy', label: t('sshAuthLegacy') },
       ]),
     }),
     snapshot.form.authMode === 'managed'
-      ? fieldRow(h, { key: 'password', label: '一次性口令', control: inputOf(h, snapshot, actions, 'password', { type: 'password' }) })
-      : fieldRow(h, { key: 'identityFile', label: '身份文件', error: snapshot.fields.identityFile, control: inputOf(h, snapshot, actions, 'identityFile') }),
+      ? fieldRow(h, { key: 'password', label: t('newSessionPasswordOnce'), control: inputOf(h, snapshot, actions, 'password', { type: 'password' }) })
+      : fieldRow(h, { key: 'identityFile', label: t('sshIdentityFile'), error: snapshot.fields.identityFile, control: inputOf(h, snapshot, actions, 'identityFile') }),
   );
 }
 
@@ -1001,10 +1016,12 @@ export function renderNewSessionSheet(snapshot, context = {}) {
       toggleAdvanced: () => {},
     };
   const form = snapshot.form ?? DEFAULT_NEW_SESSION_FORM;
-  const branches = Array.isArray(snapshot.branches) ? snapshot.branches : branchOptionsOf([]);
+  const t = typeof context.t === 'function' ? context.t : translateZh;
+  const formContext = { ...context, t };
+  const branches = Array.isArray(snapshot.branches) ? snapshot.branches : branchOptionsOf([], t);
   const typeCards = [
-    { type: 'serial', label: NEW_SESSION_TEXT.typeSerial },
-    { type: 'ssh', label: NEW_SESSION_TEXT.typeSsh },
+    { type: 'serial', label: t('newSessionTypeSerial') },
+    { type: 'ssh', label: t('newSessionTypeSsh') },
   ].map((card) => h('button', {
     key: card.type,
     type: 'button',
@@ -1018,7 +1035,7 @@ export function renderNewSessionSheet(snapshot, context = {}) {
 
   const body = [
     h('div', { key: 'branch', style: SHEET_STYLE.row, className: 'sh-new-branch-row' },
-      h('span', { key: 'l', style: SHEET_STYLE.label }, NEW_SESSION_TEXT.branch),
+      h('span', { key: 'l', style: SHEET_STYLE.label }, t('newSessionBranch')),
       h('div', { key: 'c' },
         h('select', {
           key: 's',
@@ -1043,13 +1060,13 @@ export function renderNewSessionSheet(snapshot, context = {}) {
       'data-sh-new-error': 'true',
     }, snapshot.errorLine));
   }
-  if (form.type === 'serial') body.push(renderSerialForm(h, snapshot, actions, context));
-  else if (form.type === 'ssh') body.push(renderSshForm(h, snapshot, actions, context));
+  if (form.type === 'serial') body.push(renderSerialForm(h, snapshot, actions, formContext));
+  else if (form.type === 'ssh') body.push(renderSshForm(h, snapshot, actions, formContext));
 
   // 名称（可选）两边都有；位置固定在表单末尾，避免切换类型时跳位。
   body.push(fieldRow(h, {
     key: 'name',
-    label: '名称（可选）',
+    label: t('newSessionNameOptional'),
     error: snapshot.fields.name,
     control: inputOf(h, snapshot, actions, 'name', { maxLength: NEW_SESSION_NAME_MAX }),
   }));
@@ -1064,8 +1081,8 @@ export function renderNewSessionSheet(snapshot, context = {}) {
       if (event?.key === 'Escape') actions.cancel();
     },
   },
-    h('div', { key: 'card', className: 'sh-dialog', role: 'dialog', 'aria-label': NEW_SESSION_TEXT.title, style: SHEET_STYLE.card },
-      h('div', { key: 'head', style: SHEET_STYLE.head }, h('span', { key: 't' }, NEW_SESSION_TEXT.title)),
+    h('div', { key: 'card', className: 'sh-dialog', role: 'dialog', 'aria-label': t('newSessionTitle'), style: SHEET_STYLE.card },
+      h('div', { key: 'head', style: SHEET_STYLE.head }, h('span', { key: 't' }, t('newSessionTitle'))),
       h('div', { key: 'body', style: SHEET_STYLE.body }, ...body),
       h('div', { key: 'foot', style: SHEET_STYLE.foot },
         h('button', {
@@ -1075,7 +1092,7 @@ export function renderNewSessionSheet(snapshot, context = {}) {
           'data-sh-new-action': 'cancel',
           disabled: snapshot.submitting === true,
           onClick: () => actions.cancel(),
-        }, NEW_SESSION_TEXT.cancel),
+        }, t('cancel')),
         h('button', {
           key: 'create',
           type: 'button',
@@ -1083,7 +1100,7 @@ export function renderNewSessionSheet(snapshot, context = {}) {
           'data-sh-new-action': 'create',
           disabled: snapshot.submitting === true || form.type === '',
           onClick: () => actions.create(),
-        }, snapshot.submitting === true ? NEW_SESSION_TEXT.creating : NEW_SESSION_TEXT.create),
+        }, snapshot.submitting === true ? t('newSessionCreating') : t('newSessionCreateAction')),
       ),
     ),
   );

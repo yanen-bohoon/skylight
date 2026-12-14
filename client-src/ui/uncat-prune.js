@@ -24,6 +24,7 @@
 // - G7（§4.4 E 脚注）：清理只删已收尾会话目录，**绝不关运行中的会话**——树行不动。
 import { ACTION_NAMES } from '../../host/protocol.js';
 import { textValue } from '../lib/values.js';
+import { formatMessage, translateZh, zh } from '../lib/i18n.js';
 import {
   OPTIMISTIC_OP,
   OPTIMISTIC_PROJECT_KEY,
@@ -45,29 +46,29 @@ export const UNCAT_PRUNE_TIMEOUT_MS = OPTIMISTIC_TIMEOUTS_MS.prune;
 /** toast 停留时间：与关闭/改名失败 toast 同一档 4s。 */
 export const UNCAT_PRUNE_TOAST_MS = 4_000;
 
-/** UI §4.8 / §6 的固定文案，逐条照抄规格，不在这里另造说法。 */
+/** UI §4.8 / §6 的固定文案，逐条照抄规格，不在这里另造说法（zh 兼容默认值）。 */
 export const UNCAT_PRUNE_TEXT = Object.freeze({
-  menuPrune: '清空日志与归档',
-  menuOpenArchive: '打开归档',
-  menuEmptyTooltip: '没有可清理的内容',
-  menuHostNotRunning: '主机未运行',
-  title: '清空未分类的日志与归档？',
-  loading: '统计读取中…',
-  statsError: '统计失败',
-  empty: '没有可清理的内容',
-  cancel: '取消',
-  confirm: '清空',
-  pruning: '正在清空…',
-  retry: '重试',
-  failed: '清空失败',
-  successToast: '已清空未分类',
+  menuPrune: zh.uncatMenuPrune,
+  menuOpenArchive: zh.uncatMenuOpenArchive,
+  menuEmptyTooltip: zh.uncatMenuEmptyTooltip,
+  menuHostNotRunning: zh.uncatMenuHostNotRunning,
+  title: zh.uncatTitle,
+  loading: zh.uncatLoading,
+  statsError: zh.uncatStatsError,
+  empty: zh.uncatEmpty,
+  cancel: zh.cancel,
+  confirm: zh.uncatConfirm,
+  pruning: zh.uncatPruning,
+  retry: zh.retry,
+  failed: zh.uncatFailed,
+  successToast: zh.uncatSuccessToast,
   /** 弹层正文（UI §4.8）：N 与 X 来自 dryRun 统计；后半句点明不关会话。 */
   body(sessions, size) {
-    return `将删除 ${sessions} 个会话的日志与会话归档（共 ${size}）。树里的会话行不会因此关闭。`;
+    return formatMessage(zh.uncatBody, { sessions, size });
   },
   /** 部分失败（S.err.purgePartial）：保留成功部分，错误条列出失败目录数。 */
   partial(done, failed) {
-    return `已清空 ${done} 个，${failed} 个目录失败`;
+    return formatMessage(zh.uncatPartial, { done, failed });
   },
 });
 
@@ -107,6 +108,7 @@ function rpcFailureOf(error) {
  */
 export function createUncatPruneController(connection, options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const t = typeof options.t === 'function' ? options.t : translateZh;
   const schedule = options.timers ?? {
     set: (callback, ms) => setTimeout(callback, ms),
     clear: (handle) => clearTimeout(handle),
@@ -216,19 +218,19 @@ export function createUncatPruneController(connection, options = {}) {
         // 部分失败（S.err.purgePartial）：成功删掉的不回滚，只报失败的那部分。
         // owner 裁定（U30 N1）：统计与归档列表恢复（失败的部分还留在盘上）。
         publish({ status: 'partial', failedDirs, done, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
-        toast(UNCAT_PRUNE_TEXT.partial(done, failedDirs));
+        toast(t('uncatPartial', { done, failed: failedDirs }));
         notifyPruned();
         notifyRestore();
         return;
       }
       publish({ open: false, status: 'idle', error: null, failedDirs: 0, done: 0 });
-      toast(UNCAT_PRUNE_TEXT.successToast);
+      toast(t('uncatSuccessToast'));
       notifyPruned();
       return;
     }
     // 失败：弹层态恢复（§9.2 失败回滚）+ toast「清空失败」+ 弹层 danger 错误条。
     publish({ status: 'failed', error: errorOf(outcome?.error) ?? { code: '', message: '' }, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
-    toast(UNCAT_PRUNE_TEXT.failed);
+    toast(t('uncatFailed'));
     notifyRestore();
   };
 
@@ -240,7 +242,7 @@ export function createUncatPruneController(connection, options = {}) {
     finalRound = round;
     // owner 裁定（U30 N1）：10s 没回执 → 统计与归档列表恢复（乐观面只活到信号为止）。
     publish({ status: snapshot.open ? 'ready' : snapshot.status, ...(statsBefore !== null ? { stats: statsBefore } : {}) });
-    toast(UNCAT_PRUNE_TEXT.failed);
+    toast(t('uncatFailed'));
     notifyRestore();
   });
 
@@ -516,7 +518,8 @@ const UNCAT_PRUNE_STYLE = Object.freeze({
  * 第一项在「未分类无会话且无归档」时禁用并给 tooltip「没有可清理的内容」；主机非
  * running 时两项都禁用（UI §8 P7 行「无权限 / 不可用」列）。
  */
-export function renderUncatMenu(h, { canPrune = false, hostRunning = true, onPrune, onOpenArchive }) {
+export function renderUncatMenu(h, { canPrune = false, hostRunning = true, onPrune, onOpenArchive, t = translateZh }) {
+  const translate = typeof t === 'function' ? t : translateZh;
   const pruneDisabled = !hostRunning || !canPrune;
   const archiveDisabled = !hostRunning;
   return h('div', {
@@ -531,26 +534,26 @@ export function renderUncatMenu(h, { canPrune = false, hostRunning = true, onPru
       className: 'sh-uncat-menu-item',
       'data-sh-uncat-menu-item': 'prune',
       disabled: pruneDisabled,
-      title: !hostRunning ? UNCAT_PRUNE_TEXT.menuHostNotRunning : (canPrune ? undefined : UNCAT_PRUNE_TEXT.menuEmptyTooltip),
+      title: !hostRunning ? translate('uncatMenuHostNotRunning') : (canPrune ? undefined : translate('uncatMenuEmptyTooltip')),
       style: { ...UNCAT_PRUNE_STYLE.menuItem, ...(pruneDisabled ? UNCAT_PRUNE_STYLE.menuItemDisabled : {}) },
       onClick: () => {
         if (pruneDisabled) return;
         if (typeof onPrune === 'function') onPrune();
       },
-    }, UNCAT_PRUNE_TEXT.menuPrune),
+    }, translate('uncatMenuPrune')),
     h('button', {
       key: 'archive',
       type: 'button',
       className: 'sh-uncat-menu-item',
       'data-sh-uncat-menu-item': 'archive',
       disabled: archiveDisabled,
-      title: hostRunning ? undefined : UNCAT_PRUNE_TEXT.menuHostNotRunning,
+      title: hostRunning ? undefined : translate('uncatMenuHostNotRunning'),
       style: { ...UNCAT_PRUNE_STYLE.menuItem, ...(archiveDisabled ? UNCAT_PRUNE_STYLE.menuItemDisabled : {}) },
       onClick: () => {
         if (archiveDisabled) return;
         if (typeof onOpenArchive === 'function') onOpenArchive();
       },
-    }, UNCAT_PRUNE_TEXT.menuOpenArchive));
+    }, translate('uncatMenuOpenArchive')));
 }
 
 /**
@@ -561,6 +564,7 @@ export function renderUncatMenu(h, { canPrune = false, hostRunning = true, onPru
  */
 export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
   if (snapshot === null || typeof snapshot !== 'object' || snapshot.open !== true) return null;
+  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
   const onCancel = typeof handlers.onCancel === 'function' ? handlers.onCancel : null;
   const onPrune = typeof handlers.onPrune === 'function' ? handlers.onPrune : null;
   const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
@@ -571,15 +575,15 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
   const error = snapshot.error ?? null;
 
   const bodyText = status === 'loading'
-    ? UNCAT_PRUNE_TEXT.loading
+    ? t('uncatLoading')
     : status === 'empty'
-      ? UNCAT_PRUNE_TEXT.empty
+      ? t('uncatEmpty')
       // 统计失败正文只显示「统计失败」（U30 N2）：零计数是从未取到统计，
       // 不是「真的没有可删的内容」，不许落回「将删除 0 个会话…」那句话。
       : status === 'stats-error'
-        ? UNCAT_PRUNE_TEXT.statsError
+        ? t('uncatStatsError')
         // owner 裁定（U30 N1）：清理中统计先归零（乐观），失败/超时恢复；成功直接关弹层。
-        : UNCAT_PRUNE_TEXT.body(stats.sessions, formatByteSize(stats.bytes));
+        : t('uncatBody', { sessions: stats.sessions, size: formatByteSize(stats.bytes) });
 
   // 错误条三态：统计失败 / 清理失败（码 + 消息）/ 部分失败（成功数 + 失败目录数）。
   let errorBar = null;
@@ -590,14 +594,14 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
       'data-sh-uncat-error': 'stats',
       style: UNCAT_PRUNE_STYLE.danger,
     },
-      h('span', { key: 'text' }, `${UNCAT_PRUNE_TEXT.statsError}${error !== null && error.message !== '' ? ` · ${error.message}` : ''}`),
+      h('span', { key: 'text' }, `${t('uncatStatsError')}${error !== null && error.message !== '' ? ` · ${error.message}` : ''}`),
       onRetry !== null ? h('button', {
         key: 'retry',
         type: 'button',
         'data-sh-uncat-retry': 'stats',
         style: UNCAT_PRUNE_STYLE.dangerRetry,
         onClick: () => onRetry(),
-      }, UNCAT_PRUNE_TEXT.retry) : null);
+      }, t('retry')) : null);
   } else if (status === 'failed') {
     const reason = error === null ? '' : [error.code, error.message].filter((part) => part !== '').join(' · ');
     errorBar = h('div', {
@@ -606,14 +610,14 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
       'data-sh-uncat-error': 'failed',
       style: UNCAT_PRUNE_STYLE.danger,
     },
-      h('span', { key: 'text' }, reason === '' ? UNCAT_PRUNE_TEXT.failed : `${UNCAT_PRUNE_TEXT.failed} · ${reason}`),
+      h('span', { key: 'text' }, reason === '' ? t('uncatFailed') : `${t('uncatFailed')} · ${reason}`),
       onRetry !== null ? h('button', {
         key: 'retry',
         type: 'button',
         'data-sh-uncat-retry': 'prune',
         style: UNCAT_PRUNE_STYLE.dangerRetry,
         onClick: () => onRetry(),
-      }, UNCAT_PRUNE_TEXT.retry) : null);
+      }, t('retry')) : null);
   } else if (status === 'partial') {
     errorBar = h('div', {
       key: 'error',
@@ -621,14 +625,14 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
       'data-sh-uncat-error': 'partial',
       style: UNCAT_PRUNE_STYLE.danger,
     },
-      h('span', { key: 'text' }, UNCAT_PRUNE_TEXT.partial(snapshot.done, snapshot.failedDirs)),
+      h('span', { key: 'text' }, t('uncatPartial', { done: snapshot.done, failed: snapshot.failedDirs })),
       onRetry !== null ? h('button', {
         key: 'retry',
         type: 'button',
         'data-sh-uncat-retry': 'prune',
         style: UNCAT_PRUNE_STYLE.dangerRetry,
         onClick: () => onRetry(),
-      }, UNCAT_PRUNE_TEXT.retry) : null);
+      }, t('retry')) : null);
   }
 
   return h('div', {
@@ -647,7 +651,7 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
       className: 'sh-uncat-prune',
       role: 'dialog',
       'aria-modal': 'true',
-      'aria-label': UNCAT_PRUNE_TEXT.title,
+      'aria-label': t('uncatTitle'),
       'data-sh-uncat-prune': status,
       style: UNCAT_PRUNE_STYLE.card,
       onClick: (event) => {
@@ -655,7 +659,7 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
         if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
       },
     },
-      h('div', { key: 'head', className: 'sh-uncat-prune-head', style: UNCAT_PRUNE_STYLE.head }, UNCAT_PRUNE_TEXT.title),
+      h('div', { key: 'head', className: 'sh-uncat-prune-head', style: UNCAT_PRUNE_STYLE.head }, t('uncatTitle')),
       h('div', {
         key: 'body',
         className: 'sh-uncat-prune-body',
@@ -669,7 +673,7 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
           className: 'sh-uncat-pruning-pill',
           'data-sh-uncat-pruning': 'true',
           style: UNCAT_PRUNE_STYLE.pill,
-        }, UNCAT_PRUNE_TEXT.pruning) : null),
+        }, t('uncatPruning')) : null),
       errorBar,
       h('div', { key: 'foot', className: 'sh-uncat-prune-foot', style: UNCAT_PRUNE_STYLE.foot },
         h('button', {
@@ -682,7 +686,7 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
           onClick: () => {
             if (onCancel !== null) onCancel();
           },
-        }, UNCAT_PRUNE_TEXT.cancel),
+        }, t('cancel')),
         h('button', {
           key: 'confirm',
           type: 'button',
@@ -699,7 +703,7 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
             if (confirmDisabled || onPrune === null) return;
             onPrune();
           },
-        }, pruning ? UNCAT_PRUNE_TEXT.pruning : UNCAT_PRUNE_TEXT.confirm))));
+        }, pruning ? t('uncatPruning') : t('uncatConfirm')))));
 }
 
 /** 4s toast（成功「已清空未分类」/ 失败「清空失败」/ 部分失败列计数）。 */

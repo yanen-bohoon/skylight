@@ -7,6 +7,7 @@ import { NEW_SESSION_CARD_ID } from '../lib/model-constants.js';
 import { NO_MODEL, NO_WORKBENCH_MODEL } from '../lib/no-model.js';
 import { PANEL_CSS } from '../lib/panel-css.js';
 import { SHELL_TOKEN_CSS } from '../lib/shell-tokens.js';
+import { translateZh } from '../lib/i18n.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { EVENT_NAMES } from '../../host/protocol.js';
 import { hasUncategorizedEntries } from '../model/history-browser-model.js';
@@ -15,8 +16,8 @@ import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
 import { createNewSessionController, renderNewSessionSheet } from './new-session.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
-import { createShutdownSurface, renderShutdownSheet, SHUTDOWN_PHASE, SHUTDOWN_TEXT } from './shutdown.js';
-import { createShellWiring, shellViewOf, SHELL_STATUS_TEXT, SHELL_WIRING_TEXT } from './shell-wiring.js';
+import { createShutdownSurface, renderShutdownSheet, SHUTDOWN_PHASE } from './shutdown.js';
+import { createShellWiring, shellViewOf } from './shell-wiring.js';
 import { renderTerminalPane, syncPaneActionRows } from './terminal-view.js';
 import { createSessionTreeView } from './tree.js';
 import { activeSearchInput } from './ui-state.js';
@@ -475,8 +476,8 @@ let shellNewSession = null;
 let shellNewSessionTree = [];
 
 /** U26 L1：弹层与面板共享一份控制器（模块级延迟创建）；面板用 useSync 订阅它的快照。 */
-function shellNewSessionOf(connectionSeam) {
-  if (shellNewSession === null) shellNewSession = createNewSessionController(connectionSeam);
+function shellNewSessionOf(connectionSeam, t = translateZh) {
+  if (shellNewSession === null) shellNewSession = createNewSessionController(connectionSeam, { t });
   return shellNewSession;
 }
 
@@ -541,6 +542,7 @@ function shellUseSync() {
  * U26 的乐观 opening 行（先画后确认）。
  */
 function ShellSidebarTreeSlot(props) {
+  const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
   const treeSeam = props !== null && typeof props === 'object'
     && props.connectionSeam !== null && typeof props.connectionSeam === 'object'
     && typeof props.connectionSeam.events === 'function'
@@ -556,7 +558,7 @@ function ShellSidebarTreeSlot(props) {
     ? useSync(wiring.subscribe, wiring.getSnapshot)
     : null;
   const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
-  const newSessionModel = treeSeam === null ? null : shellNewSessionOf(treeSeam);
+  const newSessionModel = treeSeam === null ? null : shellNewSessionOf(treeSeam, t);
   const newSessionSnapshot = useSync !== null && newSessionModel !== null
     ? useSync(newSessionModel.subscribe, newSessionModel.getSnapshot)
     : null;
@@ -577,8 +579,9 @@ function ShellSidebarTreeSlot(props) {
       if (session.active === true && typeof session.id === 'string' && session.id !== '') logModel.activateSession(session.id);
     });
   }, [wiring, logModel]);
-  const view = shellViewOf(wiringSnapshot);
+  const view = shellViewOf(wiringSnapshot, t);
   return shellSessionTree(treeSeam, {
+    t,
     shellWiring: wiring,
     // B3：loading/connecting 画 6 行骨架；crashed/host-stopped 整树只读。
     phase: view.phase,
@@ -676,6 +679,7 @@ export function ShellDevicesSlot(props) {
  * 内容区，而不是第二套确认。
  */
 function ShellQuitControl(props) {
+  const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
   const quitSeam = props !== null && typeof props === 'object'
     && props.connectionSeam !== null && typeof props.connectionSeam === 'object'
     && typeof props.connectionSeam.rpc === 'function'
@@ -692,8 +696,8 @@ function ShellQuitControl(props) {
     type: 'button',
     className: 'sh-icon-btn',
     id: 'sh-power',
-    title: snapshot !== null && snapshot.hostState === 'starting' ? '正在启动' : '退出主机',
-    'aria-label': '退出主机',
+    title: snapshot !== null && snapshot.hostState === 'starting' ? t('shellQuitStarting') : t('shellQuitTitle'),
+    'aria-label': t('shellQuitTitle'),
     'data-dsl-quit-power': 'true',
     'data-dsl-quit-host-state': snapshot === null ? undefined : snapshot.hostState,
     disabled: surface === null || quitting || (snapshot !== null && snapshot.hostState === 'starting'),
@@ -711,6 +715,7 @@ function ShellQuitControl(props) {
  */
 export function renderShellStatusBanner(h, view, handlers = {}) {
   if (view === null || typeof view !== 'object' || view.banner === null || view.banner === undefined) return null;
+  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
   const crash = view.bannerKind === 'crash';
   const dropped = Array.isArray(view.droppedSessions) ? view.droppedSessions : [];
   const onRetry = typeof handlers.onRetry === 'function' ? handlers.onRetry : null;
@@ -733,7 +738,7 @@ export function renderShellStatusBanner(h, view, handlers = {}) {
     h('span', { key: 'text' }, view.banner),
     crash && dropped.length > 0
       ? h('span', { key: 'names', 'data-sh-crash-sessions': 'true', style: { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-        dropped.map((entry) => entry.name).join('、'))
+        dropped.map((entry) => entry.name).join(t('shellNameSeparator')))
       : null,
     crash && onRetry !== null
       ? h('button', {
@@ -742,7 +747,7 @@ export function renderShellStatusBanner(h, view, handlers = {}) {
         className: 'sh-btn',
         'data-sh-crash-retry': 'true',
         onClick: () => onRetry(),
-      }, SHELL_WIRING_TEXT.retry)
+      }, t('retry'))
       : null,
   );
 }
@@ -855,12 +860,12 @@ function SerialLogPanel(props) {
     ? useSync(eventsWiring.subscribe, eventsWiring.getSnapshot)
     : null;
   // U26 L1：新建会话弹层的快照也走 useSync——弹层里的每次敲键/展开高级项都要重画。
-  const shellNewSessionModel = shellSeam === null ? null : shellNewSessionOf(shellSeam);
+  const shellNewSessionModel = shellSeam === null ? null : shellNewSessionOf(shellSeam, t);
   const newSessionSnapshot = useSync !== null && shellNewSessionModel !== null
     ? useSync(shellNewSessionModel.subscribe, shellNewSessionModel.getSnapshot)
     : null;
   // U33 B3：一份快照 → 一副画面（骨架 / 重连 / 崩溃 / 只读），面板与树不各自判状态组合。
-  const shellView = shellViewOf(wiringSnapshot);
+  const shellView = shellViewOf(wiringSnapshot, t);
   useEffectSafe(() => {
     // 幂等：只开一次；断线由它自己重连，崩溃后 [重试] 是唯一出口。
     if (eventsWiring === null) return undefined;
@@ -1001,13 +1006,13 @@ function SerialLogPanel(props) {
         ? null
         : h('div', { className: 'dsl-quit-bar' },
           quitting
-            ? h('span', { className: 'dsl-quit-banner', role: 'status', 'data-dsl-quit-banner': 'true' }, QUITTING_BANNER)
+            ? h('span', { className: 'dsl-quit-banner', role: 'status', 'data-dsl-quit-banner': 'true' }, t('shellQuitting'))
             : null,
           h('button', {
             type: 'button',
             className: 'dsl-header-button dsl-quit-power',
-            title: quittingSnapshot.hostState === 'starting' ? '正在启动' : '退出主机',
-            'aria-label': '退出主机',
+            title: quittingSnapshot.hostState === 'starting' ? t('shellQuitStarting') : t('shellQuitTitle'),
+            'aria-label': t('shellQuitTitle'),
             'data-dsl-quit-power': 'true',
             'data-dsl-quit-host-state': quittingSnapshot.hostState,
             disabled: quitting,
@@ -1022,6 +1027,7 @@ function SerialLogPanel(props) {
       shellSeam === null
         ? null
         : renderShellStatusBanner(h, shellView, {
+          t,
           onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
         }),
       h('div', { className: workspaceClasses },
@@ -1033,6 +1039,7 @@ function SerialLogPanel(props) {
           : (shellTreeSeparate
             ? null
             : shellSessionTree(shellSeam, {
+            t,
             // U33：树共享总装的那条 /events 连接（重连/基线都由它递进来），不再自开。
             shellWiring: eventsWiring,
             // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
@@ -1060,7 +1067,7 @@ function SerialLogPanel(props) {
         // 不先闪一张空态卡（空态只属于 `empty`：主机在、只是没有会话）。
         shellSeam !== null && shellView.skeleton && logSnapshot.sessions.length === 0
           ? h('main', { className: 'dsl-terminal-card', 'data-sh-content-loading': 'true' },
-            h('div', { className: 'dsl-terminal-empty' }, SHELL_STATUS_TEXT.starting))
+            h('div', { className: 'dsl-terminal-empty' }, t('shellStatusStarting')))
           : renderTerminal(t, logSnapshot, portSnapshot, logModel, focusSearch, {
             logRefs: logRefs.current,
             cliRefs: cliRefs.current,
@@ -1079,6 +1086,7 @@ function SerialLogPanel(props) {
     newSessionSnapshot !== null && newSessionSnapshot.open === true
       ? renderNewSessionSheet(newSessionSnapshot, {
         h,
+        t,
         ports: portSnapshot.ports,
         profiles: logSnapshot.sshProfiles ?? [],
         actions: {
@@ -1104,12 +1112,9 @@ function SerialLogPanel(props) {
       : null,
     // U29：P6 / P12 是整页浮层，挂在 `.dsl-panel-inner` **之外**（U36 B7：视口才是它的
     // 包含块，卡片才会居中）；谁打开都画在同一处，退出中它自己挡掉关闭。
-    quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, actions: quitActions }),
+    quittingSnapshot === null ? null : renderShutdownSheet(quittingSnapshot, { h, t, actions: quitActions }),
   );
 }
-
-/** P0 顶栏「正在退出」（UI §4.1 只读行 / §8 状态矩阵）；与 P6 的进度文案分开，不抢词。 */
-const QUITTING_BANNER = '正在退出';
 
 /** U29：只读态与顶栏 ⏻ 的两条样式（其余都在 `shutdown.js` 的行内样式里）。 */
 const QUIT_CSS = `
