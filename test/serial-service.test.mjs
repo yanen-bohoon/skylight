@@ -815,6 +815,53 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
   assert.equal(firstSsh.closed, true);
 });
 
+test('SerialLogService: openSshTerminal publishes session.opening then session.opened (the shell tree updates live)', async () => {
+  const frames = [];
+  const service = new SerialLogService({
+    createSession: (options) => new FakeSession(options, []),
+    createSshTerminalSession: (options) => new FakeSshTerminalSession(options, []),
+  });
+  service.setEvents({ publish: (type, data) => frames.push({ type, data }) });
+
+  const session = await service.openSshTerminal({ host: 'example.com', user: 'alice', name: '生产机', scope: GLOBAL });
+
+  // 壳树只靠这两帧实时长出新行；少一帧就要等下一次连接重置才看得到。
+  assert.deepEqual(frames.map((frame) => frame.type), ['session.opening', 'session.opened']);
+  assert.equal(frames[0].data.session.id, session.getInfo().id);
+  assert.equal(frames[0].data.session.name, '生产机');
+  assert.equal(frames[0].data.session.state, 'opening');
+  assert.equal(frames[0].data.session.presence, 'online');
+  assert.equal(frames[1].data.session.id, session.getInfo().id);
+  assert.equal(frames[1].data.session.sessionType, 'ssh');
+  assert.equal(frames[1].data.session.state, 'open');
+  assert.equal(frames[1].data.session.presence, 'online');
+});
+
+test('SerialLogService: a failed SSH open publishes session.error and leaves no session behind', async () => {
+  const frames = [];
+  const service = new SerialLogService({
+    createSession: (options) => new FakeSession(options, []),
+    createSshTerminalSession: (options) => {
+      const session = new FakeSshTerminalSession(options, []);
+      session.open = async () => {
+        const error = new Error('connect refused');
+        error.code = 'ssh/connection-failed';
+        throw error;
+      };
+      return session;
+    },
+  });
+  service.setEvents({ publish: (type, data) => frames.push({ type, data }) });
+
+  await assert.rejects(() => service.openSshTerminal({ host: '10.0.0.9', user: 'dev', scope: GLOBAL }), /connect refused/);
+
+  // T1 → T3 成对：先出现"打开中"那一行，再用同一条 id 的失败投影收掉它。
+  assert.deepEqual(frames.map((frame) => frame.type), ['session.opening', 'session.error']);
+  assert.equal(frames[1].data.session.state, 'error');
+  assert.equal(frames[1].data.error.code, 'ssh/connection-failed');
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), []);
+});
+
 test('SerialLogService: SSH subscriptions and writes reuse the per-session API', async () => {
   const service = new SerialLogService({
     createSession: (options) => new FakeSession(options, []),

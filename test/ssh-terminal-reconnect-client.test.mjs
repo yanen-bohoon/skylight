@@ -265,6 +265,53 @@ test('SshTerminalModel: a transient socket close reconnects and restores the scr
   model.dispose();
 });
 
+test('SshTerminalModel: close 1008 retries within a bounded budget and can recover', async () => {
+  const { plugin } = loadPlugin();
+  const sockets = [];
+  const model = new plugin.SshTerminalModel({
+    sessionId: 'ssh-1',
+    openSocket: () => {
+      const socket = new FakeTerminalSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    sendInput: () => ({ ok: true }),
+    resize: () => ({ ok: true }),
+    reconnectDelayMs: 5,
+    reconnectMaxAttempts: 2,
+  });
+  model.attach(new FakeTerminalAdapter());
+  // 壳里新建会话时面板可能先挂上终端、主机还没登记——1008 不能把流永久判死。
+  sockets[0].emit('open');
+  sockets[0].emit('close', { code: 1008 });
+  await waitFor(() => sockets.length === 2);
+  sockets[1].emit('open');
+  sockets[1].emit('message', {
+    data: JSON.stringify({
+      type: 'ready',
+      session: { id: 'ssh-1', transport: 'ssh', terminal: true, state: 'connected' },
+      cols: 60,
+      rows: 15,
+    }),
+  });
+  sockets[1].emit('message', {
+    data: JSON.stringify({ type: 'screen', snapshot: 'LATE SCREEN', cols: 60, rows: 15 }),
+  });
+  assert.equal(model.getSnapshot().status, 'connected');
+  assert.equal(model.lastScreenSnapshot, 'LATE SCREEN');
+
+  // 预算用尽后停手：连续失败（握手没成、直接关闭）不再重连，避免无限敲门。
+  sockets[1].emit('close', { code: 1008 });
+  await waitFor(() => sockets.length === 3);
+  sockets[2].emit('close', { code: 1008 });
+  await waitFor(() => sockets.length === 4);
+  sockets[3].emit('close', { code: 1008 });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(sockets.length, 4, 'reconnect attempts must stay bounded');
+  assert.equal(model.getSnapshot().status, 'disconnected');
+  model.dispose();
+});
+
 test('SshTerminalModel: an exited SSH process is not reconnected', async () => {
   const { plugin } = loadPlugin();
   const sockets = [];

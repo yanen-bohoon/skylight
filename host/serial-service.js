@@ -1059,10 +1059,19 @@ export class SerialLogService {
     if (requestedName !== null) this.#registry.setName(sessionId, requestedName);
     else this.#assignFallbackName(sessionId, 'ssh', `${normalized.user}@${normalized.host}:${normalized.port ?? 22}`);
 
+    // T1（（无）→ opening）：与串口同一条迁移，**受理即发**。不发的后果是壳树只在下一次
+    // 重连/重置时才看见这条会话——MCP 或面板新开的 SSH 会话不会实时出现在列表里。
+    this.#announceOpening(sessionId);
+
     try {
       await session.open();
+      // T2（opening → open）：PTY 真的连上了。
+      this.#announceOpened(sessionId);
       return session;
     } catch (error) {
+      // T3：先把失败投影发出去、**再**移除——移除之后事件里就没有这条会话可带了。
+      this.#announceError(sessionId, error);
+      this.#endClosing(sessionId);
       this.#registry.remove(sessionId);
       throw error;
     }

@@ -11,6 +11,7 @@ import {
   createNewSessionController,
   deviceConnectForm,
   renderNewSessionSheet,
+  selectedBranchOf,
   validateNewSession,
 } from '../client-src/ui/new-session.js';
 
@@ -319,6 +320,23 @@ test('new: a borrow target is normalised, never a host parameter', async () => {
   chosen.setBranch('');
   assert.equal(chosen.getSnapshot().form.project, '', 'the uncategorized option clears both fields');
   assert.equal(chosen.getSnapshot().form.agent, '');
+});
+
+test('new: the panel borrows the tree-active session as the default branch (UI §1.5)', () => {
+  const sessions = [
+    projection({ id: 's1', active: false }),
+    projection({ id: 's2', agent: 'Codex', active: true, openedAt: 900 }),
+    projection({ id: 'u1', project: '', agent: '', name: 'COM9 #1' }),
+  ];
+  assert.deepEqual(selectedBranchOf(sessions), { project: PROJECT, agent: 'Codex' });
+  const model = createNewSessionController(fakeConnection());
+  model.open({ tree: sessions, selection: selectedBranchOf(sessions) });
+  assert.equal(model.getSnapshot().form.project, PROJECT);
+  assert.equal(model.getSnapshot().form.agent, 'Codex');
+  // 没有选中会话（或 active 不是 true）→ 不传选区 → 退到未分类。
+  assert.equal(selectedBranchOf([projection({ active: 'true' })]), null);
+  assert.equal(selectedBranchOf([]), null);
+  assert.equal(selectedBranchOf(null), null);
 });
 
 test('new: no branches leaves only uncategorized, without an explanatory hint', () => {

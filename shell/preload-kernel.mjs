@@ -11,6 +11,18 @@
  * electron，Node 测试才能直接构造它。
  */
 
+/**
+ * IPC 里的二进制帧还原成 ArrayBuffer（Buffer 在 preload 是 Uint8Array）。
+ * 返回 null 表示这不是二进制帧，按文本/信封处理。
+ */
+function binaryFrameOf(message) {
+  if (message instanceof ArrayBuffer) return message;
+  if (ArrayBuffer.isView(message)) {
+    return message.buffer.slice(message.byteOffset, message.byteOffset + message.byteLength);
+  }
+  return null;
+}
+
 /** 主进程转发过来的帧只有两种：文本帧与关闭。事件对象只补 `data`，接缝照 DOM 的样子读。 */
 function createChannel(ipcRenderer, channel) {
   const listeners = new Map();
@@ -20,6 +32,15 @@ function createChannel(ipcRenderer, channel) {
   ipcRenderer.on(channel, (_sender, message) => {
     if (message !== null && typeof message === 'object' && message.close === true) {
       emit('close', { code: message.code ?? 1000, reason: message.reason ?? '' });
+      return;
+    }
+    // 二进制帧（PTY 字节）不能走 JSON.stringify：IPC 把主进程的 Buffer 交给 preload 是
+    // Uint8Array，stringify 会变成 `{"0":101,...}` 的索引对象，xterm 一个字节都拿不到，
+    // 实时回显与命令输出就永远不显示。这里还原成 ArrayBuffer，接缝形状与浏览器
+    // WebSocket（binaryType='arraybuffer'）一致。
+    const binary = binaryFrameOf(message);
+    if (binary !== null) {
+      emit('message', { data: binary });
       return;
     }
     emit('message', { data: typeof message === 'string' ? message : JSON.stringify(message) });

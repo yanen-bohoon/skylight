@@ -179,7 +179,9 @@ export class SshTerminalModel {
         return;
       }
       this.#update({ status: 'disconnected', connected: false });
-      if (event !== null && typeof event === 'object' && event.code === 1008) return;
+      // 1008（session not found）也重试：面板可能在主机把会话登记完之前就挂上了终端
+      // （壳里新建会话的乐观行）。不重试的话这条流永远死着，终端一直是空白，只有
+      // 重新挂载面板才能恢复。重试次数有限（MAX_ATTEMPTS），真没权限也只会多问几次。
       this.#scheduleReconnect();
     });
   }

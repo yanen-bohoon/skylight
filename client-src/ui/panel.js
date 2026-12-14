@@ -13,7 +13,7 @@ import { hasUncategorizedEntries } from '../model/history-browser-model.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
 import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
-import { createNewSessionController, renderNewSessionSheet } from './new-session.js';
+import { createNewSessionController, renderNewSessionSheet, selectedBranchOf } from './new-session.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
 import { createShutdownSurface, renderShutdownSheet, SHUTDOWN_PHASE, SHUTDOWN_TEXT } from './shutdown.js';
 import { createShellWiring, shellViewOf, SHELL_STATUS_TEXT, SHELL_WIRING_TEXT } from './shell-wiring.js';
@@ -485,11 +485,16 @@ function rememberTree(sessions) {
   return shellNewSessionTree;
 }
 
-function openShellNewSession(connectionSeam, start = null) {
+function openShellNewSession(connectionSeam, start = null, selection = null) {
   const model = shellNewSessionOf(connectionSeam);
   // 分支「在此新建」带自己的分支（U26 L5.2：按 {project, agent} 二元组传，不拼 `／` 字符串）；
-  // 树头 [+ 新建] 没有起点，弹层默认取树当前选区（UI §1.5）。
-  model.open({ tree: shellNewSessionTree, preselect: start === null ? null : { project: start.project, agent: start.agent } });
+  // 树头 [+ 新建] 没有起点时，弹层默认取树当前选区（UI §1.5）——选区就是主机的 `active`，
+  // 不传的话 defaultBranchOf 只能退到「未分类」，选中项目里新建也会落进未分类。
+  model.open({
+    tree: shellNewSessionTree,
+    preselect: start === null ? null : { project: start.project, agent: start.agent },
+    selection: start === null ? selection : null,
+  });
   return model;
 }
 
@@ -593,7 +598,7 @@ function ShellSidebarTreeSlot(props) {
       ? newSessionSnapshot.optimistic
       : [],
     // U26：三个入口都落到同一个弹层；面板（会话页槽）负责把它画出来。
-    onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(treeSeam); },
+    onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, null, selectedBranchOf(sessions)); },
     onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, start); },
     // U30：未分类 ⋯ 的两条接线（同上，判据唯一来源在模型层）。
     onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
@@ -1036,7 +1041,7 @@ function SerialLogPanel(props) {
             // U33：树共享总装的那条 /events 连接（重连/基线都由它递进来），不再自开。
             shellWiring: eventsWiring,
             // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
-            onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
+            onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, null, selectedBranchOf(sessions)); },
             onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
             // U36 B9：与壳侧栏树同一份激活（这里只是同一条装配的另一种挂载方式）。
             onActivate: (sessionId) => { logModel.activateSession(sessionId); },

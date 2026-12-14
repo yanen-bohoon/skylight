@@ -106,3 +106,29 @@ test('K1: 生产 preload 与驱动 preload 共用同一工厂，驱动页不再�
   assert.ok(!/window\.ioWorkbench\s*=/u.test(boot), 'drive-boot must not build a second ioWorkbench');
   assert.ok(!/onHostFailed/u.test(boot.replace(/\/\*[\s\S]*?\*\//gu, '')), 'drive-boot must not implement onHostFailed');
 });
+
+test('K1: 流里的二进制帧还原成 ArrayBuffer（xterm 实时输出不丢字节）', () => {
+  const ipc = fakeIpc();
+  const seam = createPreloadKernel(ipc).connect();
+  const socket = seam.stream({ sessionId: 'ssh-1', transport: 'ssh', query: { screen: '1' } }).socket;
+  const frames = [];
+  const closes = [];
+  socket.addEventListener('message', (frame) => frames.push(frame.data));
+  socket.addEventListener('close', (event) => closes.push(event.code));
+
+  // 主进程把 PTY 字节交给 IPC 时是 Uint8Array/Buffer；stringify 会让终端一个字节都拿不到。
+  ipc.emit('io-workbench:stream:ssh-1', Uint8Array.from([27, 91, 50, 74, 65]));
+  assert.equal(frames.length, 1);
+  assert.ok(frames[0] instanceof ArrayBuffer, 'binary frames must reach the seam as ArrayBuffer');
+  assert.deepEqual([...new Uint8Array(frames[0])], [27, 91, 50, 74, 65]);
+  // 视图带偏移时只取自己的窗口，不能把整块底层 buffer 都发出去。
+  const backing = Uint8Array.from([0, 0, 66, 67, 68, 0]);
+  ipc.emit('io-workbench:stream:ssh-1', backing.subarray(2, 5));
+  assert.deepEqual([...new Uint8Array(frames[1])], [66, 67, 68]);
+
+  // 文本帧与关闭信封保持原样。
+  ipc.emit('io-workbench:stream:ssh-1', JSON.stringify({ type: 'ready' }));
+  assert.deepEqual(JSON.parse(frames[2]), { type: 'ready' });
+  ipc.emit('io-workbench:stream:ssh-1', { close: true, code: 1008 });
+  assert.deepEqual(closes, [1008]);
+});

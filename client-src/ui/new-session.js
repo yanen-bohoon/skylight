@@ -207,6 +207,21 @@ export function branchOptionsOf(sessions) {
  * 默认借枝目标：选中会话 → 它所属分支；选中项目下第一个 agent → 该项目第一个 agent；
  * 都没有 → 未分类（UI §1.5）。`selection` 是树的当前选区，渲染层从 U25 树拿。
  */
+/**
+ * 树当前选中的分支：主机投影里的 `active` 就是被选中的那条会话（E12 同一面旗）。
+ * 返回 `{project, agent}` 给 `defaultBranchOf`；没有选中会话时返回 null（退到未分类）。
+ */
+export function selectedBranchOf(sessions) {
+  const active = Array.isArray(sessions)
+    ? sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.active === true)
+    : null;
+  if (active === null || typeof active !== 'object') return null;
+  return {
+    project: typeof active.project === 'string' ? active.project : '',
+    agent: typeof active.agent === 'string' ? active.agent : '',
+  };
+}
+
 export function defaultBranchOf(branches, selection = null) {
   const list = Array.isArray(branches) ? branches.filter((option) => option.uncategorized !== true) : [];
   const uncategorized = branches.find((option) => option.uncategorized === true) ?? null;

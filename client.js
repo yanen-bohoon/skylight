@@ -15948,7 +15948,9 @@ window.__ModuleLoader__.load({
             return;
           }
           this.#update({ status: 'disconnected', connected: false });
-          if (event !== null && typeof event === 'object' && event.code === 1008) return;
+          // 1008（session not found）也重试：面板可能在主机把会话登记完之前就挂上了终端
+          // （壳里新建会话的乐观行）。不重试的话这条流永远死着，终端一直是空白，只有
+          // 重新挂载面板才能恢复。重试次数有限（MAX_ATTEMPTS），真没权限也只会多问几次。
           this.#scheduleReconnect();
         });
       }
@@ -21861,6 +21863,21 @@ window.__ModuleLoader__.load({
      * 默认借枝目标：选中会话 → 它所属分支；选中项目下第一个 agent → 该项目第一个 agent；
      * 都没有 → 未分类（UI §1.5）。`selection` 是树的当前选区，渲染层从 U25 树拿。
      */
+    /**
+     * 树当前选中的分支：主机投影里的 `active` 就是被选中的那条会话（E12 同一面旗）。
+     * 返回 `{project, agent}` 给 `defaultBranchOf`；没有选中会话时返回 null（退到未分类）。
+     */
+    function selectedBranchOf(sessions) {
+      const active = Array.isArray(sessions)
+        ? sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.active === true)
+        : null;
+      if (active === null || typeof active !== 'object') return null;
+      return {
+        project: typeof active.project === 'string' ? active.project : '',
+        agent: typeof active.agent === 'string' ? active.agent : '',
+      };
+    }
+
     function defaultBranchOf(branches, selection = null) {
       const list = Array.isArray(branches) ? branches.filter((option) => option.uncategorized !== true) : [];
       const uncategorized = branches.find((option) => option.uncategorized === true) ?? null;
@@ -24021,11 +24038,16 @@ window.__ModuleLoader__.load({
       return shellNewSessionTree;
     }
 
-    function openShellNewSession(connectionSeam, start = null) {
+    function openShellNewSession(connectionSeam, start = null, selection = null) {
       const model = shellNewSessionOf(connectionSeam);
       // 分支「在此新建」带自己的分支（U26 L5.2：按 {project, agent} 二元组传，不拼 `／` 字符串）；
-      // 树头 [+ 新建] 没有起点，弹层默认取树当前选区（UI §1.5）。
-      model.open({ tree: shellNewSessionTree, preselect: start === null ? null : { project: start.project, agent: start.agent } });
+      // 树头 [+ 新建] 没有起点时，弹层默认取树当前选区（UI §1.5）——选区就是主机的 `active`，
+      // 不传的话 defaultBranchOf 只能退到「未分类」，选中项目里新建也会落进未分类。
+      model.open({
+        tree: shellNewSessionTree,
+        preselect: start === null ? null : { project: start.project, agent: start.agent },
+        selection: start === null ? selection : null,
+      });
       return model;
     }
 
@@ -24129,7 +24151,7 @@ window.__ModuleLoader__.load({
           ? newSessionSnapshot.optimistic
           : [],
         // U26：三个入口都落到同一个弹层；面板（会话页槽）负责把它画出来。
-        onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(treeSeam); },
+        onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, null, selectedBranchOf(sessions)); },
         onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, start); },
         // U30：未分类 ⋯ 的两条接线（同上，判据唯一来源在模型层）。
         onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
@@ -24572,7 +24594,7 @@ window.__ModuleLoader__.load({
                 // U33：树共享总装的那条 /events 连接（重连/基线都由它递进来），不再自开。
                 shellWiring: eventsWiring,
                 // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
-                onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam); },
+                onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, null, selectedBranchOf(sessions)); },
                 onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
                 // U36 B9：与壳侧栏树同一份激活（这里只是同一条装配的另一种挂载方式）。
                 onActivate: (sessionId) => { logModel.activateSession(sessionId); },
