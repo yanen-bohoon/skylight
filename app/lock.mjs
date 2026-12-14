@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { failure } from '../host/operation-result.js';
 import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { discoveryFileName, isProcessAlive, probeHostHealth, writeFileAtomically } from './announce.mjs';
-import { waitForHost } from './launch.mjs';
+import { waitForHost, readDiscovery } from './launch.mjs';
 
 /**
  * 启动器（§4.3 L1–L3）：先问管道，问不到再证明"上一个死了"，最后才 spawn。
@@ -305,8 +305,11 @@ export function watchChild(child) {
  *
  * 退出靠事件；60s 上限靠**真实** `sleep` 的累计量，不看注入的 `now()`：注入的时钟与注入的
  * sleep 本来就不必一致（评审 §3.4 的死循环隐患就是靠 `then(() => deadline - now())` 判预算）。
+ *
+ * `probe` 是可选的"就绪了吗"读取器：健康的子进程**永远不会自己退出**，只等 exit 的话
+ * 一条真 spawn 的成功路径只能等满 60s 再判超时。每轮先问 probe，它先给出结果就算它赢。
  */
-export function settleProcess({ child, watch = watchChild, watched, deadline, now = Date.now, sleep = sleepOf }) {
+export function settleProcess({ child, watch = watchChild, watched, deadline, now = Date.now, sleep = sleepOf, probe = null }) {
   const scope = watched ?? watch(child);
   const exited = scope.exited.then(() => ({ exited: true, ready: false, code: scope.code }));
   if (scope.code !== null) return Promise.resolve({ exited: true, ready: false, code: scope.code });
@@ -316,6 +319,15 @@ export function settleProcess({ child, watch = watchChild, watched, deadline, no
   const tick = () => Math.max(0, Math.min(TIMEOUTS.HOST_READY_POLL_MS, budget - spent));
   const run = async () => {
     for (;;) {
+      // 先问就绪：真子进程不会自己退出，只盯 exit 等于放弃成功路径。
+      if (typeof probe === 'function') {
+        const seen = await probe();
+        if (seen !== null && seen !== undefined) return { exited: false, ready: true, ...seen };
+        // probe 期间子进程退出了：交给下面的 exit 分支结算。
+        if (scope.code !== null) return { exited: true, ready: false, code: scope.code };
+        // probe 花掉的时间也算进 60s：只连不答的管道不许把上限拖长。
+        if (now() >= deadline) return { exited: false, ready: false };
+      }
       const ms = tick();
       // 额度耗尽也要先看一眼"是不是刚好退出了"：到点与退出同拍时，退出说了算。
       if (ms <= 0) {
@@ -378,13 +390,47 @@ export async function acquireInstance({
     }
   }
 
+  /**
+   * L4 就绪探针（`settleProcess` 每轮问一次）：管道 hello 说 running，且 `/health` 同 pid、
+   * protocol 相同、发现文件在（`mustRegister`）。`null` = 还没好，继续等。
+   */
+  const probeReady = async () => {
+    const answer = await hello(pipe);
+    if (answer === null || answer === undefined || answer.state !== 'running') return null;
+    const discoveryFile = typeof answer.discoveryFile === 'string' && answer.discoveryFile !== ''
+      ? answer.discoveryFile
+      : undefined;
+    const discovery = discoveryFile === undefined
+      ? null
+      : await readDiscovery(discoveryFile, { attempts: 1, sleep });
+    const checked = await waitForHost({
+      url: discovery?.url ?? '',
+      hello: answer,
+      discoveryFile,
+      probeHealth,
+      sleep,
+      mustRegister,
+    });
+    if (checked.ok !== true) return null;
+    return { hello: answer, url: discovery?.url ?? checked.discovery?.url ?? null, discoveryFile };
+  };
+
   const child = spawn({ shellMode, cwd });
   // 订阅在 spawn 返回后、任何 await 之前同步挂上：子进程可能在任何时刻退出，晚一步就丢事件。
   // 这是**唯一**一份订阅——settle 只拿它，`watch` 也交出它，生产路径上没有第二份。
   const watched = watchChild(child);
   try {
     const deadline = now() + TIMEOUTS.HOST_START_MS;
-    const settled = await (settleOverride ?? settleProcess)({ child, watched, watch: () => watched, deadline, now, sleep });
+    const settled = await (settleOverride ?? settleProcess)({
+      child,
+      watched,
+      watch: () => watched,
+      deadline,
+      now,
+      sleep,
+      // 只给生产路径装探针：注入 settle 的用例自己定义就绪语义，别打乱它们的 hello 序列。
+      ...(settleOverride === undefined ? { probe: probeReady } : {}),
+    });
     return finishSpawn({ pipe, probe, child, watched, settled, deadline, now, sleep, hello, probeHealth, mustRegister });
   } catch (error) {
     // 启动器半路抛错（注入的 settle/sleep/hello 出错）：子进程不能留成孤儿占住锁。
@@ -447,10 +493,17 @@ async function finishSpawn({ pipe, probe, child, watched, settled, deadline, now
     await yieldTurn();
     const answer = await hello(pipe);
     if (answer !== null && answer !== undefined && answer.state === 'running') {
+      const discoveryFile = answer.discoveryFile ?? settled.discoveryFile;
+      // L5：`/health` 的地址只在发现文件里，hello 里没有 url。spawn 分支必须先把通告读出来
+      // 再探活，否则拿空 url 去问，三证永远过不了（管道也就永远等不到 ready）。
+      let url = settled.url;
+      if ((url === undefined || url === '') && typeof discoveryFile === 'string') {
+        url = (await readDiscovery(discoveryFile, { attempts: 1, sleep }))?.url;
+      }
       const checked = await waitForHost({
-        url: settled.url ?? '',
+        url: url ?? '',
         hello: answer,
-        discoveryFile: answer.discoveryFile ?? settled.discoveryFile,
+        discoveryFile,
         probeHealth,
         sleep,
         mustRegister,

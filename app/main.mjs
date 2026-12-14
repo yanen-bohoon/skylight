@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
@@ -357,7 +359,11 @@ async function recordAudit(dataDir, row, now, warn) {
   }
 }
 
-async function defaultListen({ pipe, hello }) {
+/**
+ * 管道监听（§4.1）：只回答 hello，本身没有可访问地址。`url` 由组合根把 HTTP 终点传进来
+ * ——发现文件里的 `url` 必须是 `/health`、`/rpc` 打得通的地址（L4/L5），而管道名做不到。
+ */
+async function defaultListen({ pipe, url = null, hello }) {
   const sockets = new Set();
   const server = net.createServer((socket) => {
     sockets.add(socket);
@@ -385,7 +391,7 @@ async function defaultListen({ pipe, hello }) {
     server.listen(pipe, resolve);
   });
   return {
-    url: null,
+    url,
     close: () => new Promise((resolve) => {
       for (const socket of sockets) socket.destroy();
       server.close(() => resolve());
@@ -532,25 +538,39 @@ export async function createMainHost({
   });
   http.attach?.({ dispatcher: host.dispatcher });
   host.http = http;
-  host.httpPort = await http.listen();
 
-  // 管道监听本身就是锁：先绑上，再写"尸检线索"与发现文件。
-  host.lock = { state: 'bound', mode: acquired?.mode ?? 'spawn', pid: acquired?.pid ?? process.pid };
-  host.server = await listen({
-    pipe: paths.pipe,
-    token,
-    hello: () => helloPayload({ pid: process.pid, discoveryFile: announcement.file, state: host.state, startedAt: host.startedAt }),
-  });
-  host.url = host.server?.url ?? null;
-  await announcement.publish({ url: host.url });
-  await writeLockFile(paths.lockFile, {
-    pid: process.pid,
-    pipe: paths.pipe,
-    discoveryFile: announcement.file,
-    startedAt: host.startedAt,
-  });
-  host.state = 'running';
-  host.events.publish('host.state', { host: { state: 'running', pid: process.pid, startedAt: host.startedAt } });
+  // 启动的后半段（监听 → 通告 → running）作为一个整体收尾：管道 bind 失败（另一个实例
+  // 已经赢了这轮竞争）时，前面已经起来的 HTTP 与服务必须关掉——`startPruneTimer` 这类
+  // ref 着的句柄不收，进程会一直不退出，启动器只能等到 60s 超时。
+  let lockWritten = false;
+  try {
+    host.httpPort = await http.listen();
+
+    // 管道监听本身就是锁：先绑上，再写"尸检线索"与发现文件。
+    host.lock = { state: 'bound', mode: acquired?.mode ?? 'spawn', pid: acquired?.pid ?? process.pid };
+    host.server = await listen({
+      pipe: paths.pipe,
+      token,
+      // 发现文件的 url 是 HTTP 终点：只走管道的话它是 null，/health 三证永远过不了。
+      url: http.url ?? null,
+      hello: () => helloPayload({ pid: process.pid, discoveryFile: announcement.file, state: host.state, startedAt: host.startedAt }),
+    });
+    host.url = host.server?.url ?? http.url ?? null;
+    await announcement.publish({ url: host.url });
+    await writeLockFile(paths.lockFile, {
+      pid: process.pid,
+      pipe: paths.pipe,
+      discoveryFile: announcement.file,
+      startedAt: host.startedAt,
+    });
+    lockWritten = true;
+    host.state = 'running';
+    host.events.publish('host.state', { host: { state: 'running', pid: process.pid, startedAt: host.startedAt } });
+  } catch (error) {
+    // bind 就输了的时候 `host.lock.json` 还是别人的线索：只删自己写过的（`removeLock`）。
+    await closeShared(host, announcement, logsDir, paths.lockFile, warn, { removeLock: lockWritten });
+    throw error;
+  }
 
   /** 本进程的 hello 回应（§4.1）：没有 token。 */
   host.hello = () => helloPayload({
@@ -577,7 +597,7 @@ export async function createMainHost({
   return host;
 }
 
-async function closeShared(host, announcement, logsDir, lockFile, warn) {
+async function closeShared(host, announcement, logsDir, lockFile, warn, { removeLock = true } = {}) {
   if (host.state === 'stopped') return;
   // 先关对外入口（HTTP + WS），再关管道：客户端先看到"连不上"，而不是半开的连接。
   try {
@@ -598,6 +618,119 @@ async function closeShared(host, announcement, logsDir, lockFile, warn) {
   }
   await announcement.clear();
   await clearOwnLeases(logsDir);
-  await rm(lockFile, { force: true });
+  if (removeLock) await rm(lockFile, { force: true });
   host.state = 'stopped';
+}
+
+/* ───────────────────────────── 进程入口（U39） ───────────────────────────── */
+
+/**
+ * 本文件是不是被**直接执行**的入口。被测试/其它模块 import 时必须零副作用。
+ *
+ * Windows 大小写不敏感，且 argv[1] 可能是相对路径或符号链接：两边都 realpath 成真实
+ * 路径，Windows 再按大小写不敏感比较。只比字符串的话，`node app\MAIN.MJS` 会静默不启动。
+ */
+function invokedDirectly() {
+  const invoked = process.argv[1];
+  if (typeof invoked !== 'string' || invoked === '') return false;
+  try {
+    const self = realpathSync(fileURLToPath(import.meta.url));
+    const entry = realpathSync(resolve(invoked));
+    return process.platform === 'win32'
+      ? self.toLowerCase() === entry.toLowerCase()
+      : self === entry;
+  } catch {
+    // argv[1] 不存在（`node -e` / REPL）或 realpath 失败：不是本文件被直接执行。
+    return false;
+  }
+}
+
+const SHELL_SWITCH = '--shell=';
+
+/**
+ * 只认 `--shell=never|auto`（缺省 `never`）。别的 `--shell...` 一律报错：猜一个值等于
+ * 让 `buildHostSpawn` 的冻结开关（§4.3 L3）在主机侧被悄悄改写。无关参数不看。
+ *
+ * @param {string[]} argv
+ * @returns {'never'|'auto'}
+ */
+function shellModeFrom(argv = []) {
+  let mode = 'never';
+  for (const arg of argv) {
+    if (typeof arg !== 'string' || !arg.startsWith('--shell')) continue;
+    const value = arg.startsWith(SHELL_SWITCH) ? arg.slice(SHELL_SWITCH.length) : null;
+    if (value !== 'never' && value !== 'auto') {
+      throw new TypeError(`app/main.mjs only knows --shell=never|auto (got ${arg})`);
+    }
+    mode = value;
+  }
+  return mode;
+}
+
+/**
+ * `host.shutdown` 的受理（S2）只回 `accepted`；真正的 S3/S4 由本进程的 `runShutdown` 跑
+ * ——壳在另一个进程里，不可能跨进程调用它。`/rpc` 的 accepted 要先回给调用方，所以把
+ * 关闭放到 `setImmediate`（同一轮里响应已写回 socket）。
+ */
+function installShutdownRunner(host) {
+  const request = host.shutdown.request;
+  const run = (client, options) => {
+    host.runShutdown(client, options).then(
+      (result) => { process.exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : 0; },
+      (error) => {
+        // 关闭流程自己失败：如实报错，不假装 0；进程是否还有句柄由 closeShared 的收尾决定。
+        process.stderr.write(`[host] 关闭流程失败：${error?.code ?? error?.message ?? error}\n`);
+        process.exitCode = 1;
+      },
+    );
+  };
+  host.shutdown.request = async (client, options) => {
+    const accepted = await request(client, options);
+    // runShutdown 自己会再 request 一次（这次回 alreadyStopping），不要在这里排第二次。
+    if (accepted?.ok === true && accepted.value?.alreadyStopping !== true) {
+      setImmediate(() => run(client, options));
+    }
+    return accepted;
+  };
+  // createMainHost 返回到这里之间有一个极小的窗口：受理若已经发生（stopping 已置位），
+  // 补跑一次，关闭不会因为安装晚了一步而永远不开始。
+  if (host.shutdown.stopping) setImmediate(() => run({ kind: 'shell' }, {}));
+}
+
+/**
+ * 生产入口：`buildHostSpawn` 把本文件当 `node app/main.mjs --shell=never|auto` 拉起。
+ *
+ * 本进程就是启动器 L1–L4 选出来的那台主机，所以不再走 `acquireInstance`——那会再 spawn
+ * 一个 main.mjs，形成进程链。互斥由下面管道 bind 本身决出（§4.3「管道就是锁」）；bind
+ * 拿到 EADDRINUSE 说明另一个实例先到了，按 L4 以退出码 2 收场，启动器据此回 L1 附着。
+ */
+async function main() {
+  let shellMode;
+  try {
+    shellMode = shellModeFrom(process.argv.slice(2));
+  } catch (error) {
+    process.stderr.write(`[host] ${error.message}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  let host;
+  try {
+    host = await createMainHost({
+      shellMode,
+      // 入口进程自己就是"抢到锁"的那一个：只把结果告诉组合根，不再重复 L3 的 spawn。
+      acquire: async () => ({ ok: true, mode: 'spawn', pid: process.pid, takeover: false }),
+    });
+  } catch (error) {
+    // 管道已被另一个实例绑住 = 输掉锁竞争（L4 exit 2）；其它启动失败是 exit 1。
+    process.stderr.write(`[host] 启动失败：${error?.message ?? error}\n`);
+    process.exitCode = error?.code === 'EADDRINUSE' ? 2 : 1;
+    return;
+  }
+
+  installShutdownRunner(host);
+}
+
+if (invokedDirectly()) {
+  await main();
 }
