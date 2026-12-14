@@ -782,16 +782,25 @@ export class SerialLogService {
       const guardScope = scope !== null && typeof scope === 'object' && typeof scope.level === 'string'
         ? scope
         : GLOBAL_SCOPE;
-      for (const { session: existing } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: guardScope })) {
+      // 终态条目（端口被驱动关掉、等用户关一次）不占端口名：先按 T10 收尾，再继续这次打开。
+      // 只看公开状态 `closed`——间歇会话掉线时公开状态是 `open`（waiting-device），照旧拦住。
+      const stale = [];
+      for (const { id: existingId, session: existing } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: guardScope })) {
         const info = typeof existing.getInfo === 'function' ? existing.getInfo() : null;
         if (info === null || typeof info.path !== 'string' || info.path.length === 0) continue;
         if (info.path.trim().toUpperCase() !== normalizedPath) continue;
+        if (this.#publicStateOf(existingId) === 'closed') {
+          stale.push(existingId);
+          continue;
+        }
         throw new SerialSessionError(
           'session/already-active',
           `Serial port ${path} is already open in session ${info.id}; close it before opening it again`,
           { sessionId: info.id, path: info.path },
         );
       }
+      // 收尾失败按原样上抛：那说明句柄可能真没交还，这次打开不该假装端口是空的。
+      for (const staleId of stale) await this.close(staleId, { scope: guardScope });
     }
 
     const sessionId = this.#uniqueSessionId();

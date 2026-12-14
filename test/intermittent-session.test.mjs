@@ -196,6 +196,46 @@ test('intermittent: the same device reappearing on the same COM reconnects witho
   await session.close();
 });
 
+test('intermittent: a lost device keeps the reconnect flow and never becomes a terminal entry', async () => {
+  // 红线：间歇设备的掉线等待/自动重连必须原样保留。掉线不是终态——不许被按"端口自己没了"的
+  // 终态清理摘掉后落到 disconnected，也不许在重连前冒出 closed/disconnected 状态帧。
+  const transports = [];
+  const session = new SerialSession({
+    id: 'int-terminal-guard',
+    path: '',
+    baudRate: 115200,
+    stableId: 'usb-stable-terminal',
+    presencePolicy: 'intermittent',
+    reconnectDelaysMs: [5],
+    resolvePort: async () => ({ path: 'COM20' }),
+    transportFactory: () => {
+      const transport = new FakeTransport();
+      transports.push(transport);
+      return transport;
+    },
+  });
+  const frames = [];
+  session.subscribe((frame) => frames.push(frame));
+
+  await session.open();
+  assert.equal(session.getState(), 'connected');
+
+  transports[0].emitClose();
+  assert.equal(session.getState(), 'waiting-device', '掉线先进等待设备，不是终态');
+
+  await waitFor(() => session.getState() === 'connected' && transports.length === 2);
+  assert.equal(session.getState(), 'connected', '设备回来后自动重连');
+  assert.deepEqual(
+    frames
+      .filter((frame) => frame.type === 'state')
+      .map((frame) => frame.state)
+      .filter((state) => state === 'closed' || state === 'disconnected'),
+    [],
+    '掉线→重连过程不许出现终态 closed / disconnected',
+  );
+  await session.close();
+});
+
 test('intermittent: discovery uses a backoff and does not busy-loop while the device is absent', async () => {
   let resolveCalls = 0;
   const session = new SerialSession({

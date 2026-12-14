@@ -168,6 +168,57 @@ test('closed projection: sessions.close answers not-found, reaps the entry and c
   assert.deepEqual(after.value.sessions, [], '注册表里不许留幽灵条目');
 });
 
+test('closed projection: opening the same port reaps the terminal entry instead of already-active', async () => {
+  // owner 实测：终态条目还占着端口名，新建会话选同一个 COM 会被 open 以
+  // `session/already-active` 拒掉。终态条目不该占端口名——open 先按 T10 收尾再继续。
+  const harness = wiringHarness({});
+  const closedWriters = [];
+  harness.service.setLogArchive({
+    openSession: async () => ({ appendLines: () => {}, stats: () => ({}), close: async () => ({}) }),
+    closeSession: async (sessionId) => {
+      closedWriters.push(sessionId);
+      return { sessionId, closedAt: 1765500000000 };
+    },
+  });
+  const stale = wiringSession({ id: 'serial-ghost', path: 'COM20', baudRate: 115200, initialState: 'disconnected' });
+  harness.registry.add({ id: 'serial-ghost', kind: 'serial', session: stale, meta: {} });
+  harness.registry.setName('serial-ghost', 'COM20 #1');
+
+  const opened = await harness.call('serial.open', { path: 'COM20', baudRate: 115200 });
+  assert.equal(opened.ok, true, JSON.stringify(opened.error));
+  assert.notEqual(opened.value.session.id, 'serial-ghost', '这次打开的是一条新会话');
+  assert.equal(stale.state.closes, 1, '终态条目要先收尾，不是只让开');
+  assert.deepEqual(closedWriters, ['serial-ghost'], '终态条目的日志 writer 也要收尾');
+  const listed = await harness.call('sessions.list');
+  assert.deepEqual(
+    listed.value.sessions.map((entry) => [entry.id, entry.state]),
+    [[opened.value.session.id, 'open']],
+    '端口名下只剩新会话',
+  );
+});
+
+test('closed-only: a waiting-device (intermittent) entry is not treated as terminal by sessions.close', async () => {
+  // 红线：掉线等待/重连中的间歇会话公开状态是 `open`（waiting-device），F2 的终态分支不许碰它；
+  // 用户在此时点关闭，仍按正常关闭路径受理（不是 session/not-found，也不许被提前移除）。
+  const harness = wiringHarness({});
+  const session = wiringSession({ id: 'int-wait', path: 'COM20', baudRate: 115200, initialState: 'waiting-device' });
+  harness.registry.add({ id: 'int-wait', kind: 'serial', session, meta: {} });
+  harness.registry.setName('int-wait', 'COM20 #2');
+
+  const listed = await harness.call('sessions.list');
+  assert.deepEqual(
+    listed.value.sessions.map((entry) => [entry.id, entry.state, entry.presence]),
+    [['int-wait', 'open', 'offline']],
+    '掉线等待中的间歇会话仍是 open，不是终态',
+  );
+
+  const closed = await harness.call('sessions.close', { sessionId: 'int-wait' });
+  assert.equal(closed.ok, true, JSON.stringify(closed.error));
+  assert.equal(session.state.closes, 1, '正常关闭路径被受理');
+  const after = await harness.call('sessions.list');
+  assert.deepEqual(after.value.sessions, [], '是用户关的，不是终态分支兜掉的');
+});
+
 for (const [id, from, to, code] of ILLEGAL_EDGES) {
   test(`illegal edge ${id} of 10: ${from}->${to} is rejected with ${code}`, () => {
     assert.equal(isTransitionAllowed(from, to), false);
