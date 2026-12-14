@@ -78,8 +78,8 @@ class FakeWebSocketServer {
   }
 }
 
-function createHarness() {
-  const harness = {};
+function createHarness({ connection: connectionOverride } = {}) {
+  const harness = { releaseCalls: 0 };
   const routes = [];
   const subscriptions = [];
   const webServer = {
@@ -90,11 +90,12 @@ function createHarness() {
       };
     },
   };
-  const connection = {
+  const connection = connectionOverride ?? {
     admitConnection() {
       return {
         peer: { id: 'peer-1' },
         release: () => {
+          harness.releaseCalls += 1;
           harness.released = true;
         },
       };
@@ -294,5 +295,98 @@ test('ssh terminal stream: missing session closes with 1008, unauthenticated upg
   assert.match(deniedSocket.writes[0], /^HTTP\/1\.1 401 /);
   assert.equal(deniedSocket.destroyed, true);
   deniedHarness.cleanup();
+  h.cleanup();
+});
+
+test('ssh terminal stream: rejects a 403 admission with 403 and never upgrades', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const routes = [];
+  const webServer = {
+    registerUpgrade(route) {
+      routes.push(route);
+      return () => {};
+    },
+  };
+  const cleanup = registerSshTerminalStream({
+    webServer,
+    connection: { admitConnection: () => ({ rejection: 403 }) },
+    service: { subscribeTerminal: () => () => {} },
+    WebSocketServer: FakeWebSocketServer,
+  });
+  const socket = new FakeSocket();
+  await routes[0].handler({ url: '/serialLog/ssh/terminal/stream?sessionId=x' }, socket, Buffer.alloc(0));
+
+  assert.match(socket.writes[0], /^HTTP\/1\.1 403 /);
+  assert.equal(socket.destroyed, true);
+  assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
+  cleanup();
+});
+
+test('ssh terminal stream: dsh 0.2.x release runs exactly once across raw socket close and ws close', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness();
+  const socket = new FakeSocket();
+
+  await h.routes[0].handler(
+    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' },
+    socket,
+    Buffer.alloc(0),
+  );
+  assert.equal(h.harness.releaseCalls, 0);
+
+  socket.destroy();
+  assert.equal(h.harness.releaseCalls, 1);
+  FakeWebSocketServer.instances[0].lastSocket.emit('close');
+  assert.equal(h.harness.releaseCalls, 1);
+  h.cleanup();
+});
+
+test('ssh terminal stream: dsh 0.3.x framework admission upgrades with the fourth peer argument and never releases', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness({ connection: { fetch: { register() {} } } });
+  const socket = new FakeSocket();
+
+  await h.routes[0].handler(
+    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' },
+    socket,
+    Buffer.alloc(0),
+    { id: 'peer-1' },
+  );
+
+  const wss = FakeWebSocketServer.instances[0];
+  assert.notEqual(wss.upgrade, null);
+  assert.equal(h.subscriptions.length, 1);
+  wss.lastSocket.emit('close');
+  assert.equal(h.harness.releaseCalls, 0);
+  h.cleanup();
+});
+
+test('ssh terminal stream: dsh 0.3.x framework admission accepts an undefined peer value', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness({ connection: {} });
+  const socket = new FakeSocket();
+
+  await h.routes[0].handler(
+    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' },
+    socket,
+    Buffer.alloc(0),
+    undefined,
+  );
+
+  assert.notEqual(FakeWebSocketServer.instances[0].upgrade, null);
+  assert.equal(h.subscriptions.length, 1);
+  h.cleanup();
+});
+
+test('ssh terminal stream: neither admission capability throws a clear TypeError', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness({ connection: {} });
+  const socket = new FakeSocket();
+
+  await assert.rejects(
+    h.routes[0].handler({ url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' }, socket, Buffer.alloc(0)),
+    /registerSshTerminalStream requires connection\.admitConnection .*fourth peer argument/,
+  );
+  assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
   h.cleanup();
 });

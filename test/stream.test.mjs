@@ -71,12 +71,13 @@ class FakeWebSocketServer {
   }
 }
 
-function createHarness({ admission } = {}) {
-  const harness = {};
+function createHarness({ admission, connection: connectionOverride } = {}) {
+  const harness = { releaseCalls: 0 };
   const actualAdmission = admission === undefined
     ? {
         peer: { id: 'peer-1' },
         release: () => {
+          harness.releaseCalls += 1;
           harness.released = true;
         },
       }
@@ -91,7 +92,7 @@ function createHarness({ admission } = {}) {
       };
     },
   };
-  const connection = {
+  const connection = connectionOverride ?? {
     admitConnection() {
       return actualAdmission;
     },
@@ -222,4 +223,110 @@ test('stream: rejects an invalid admission shape with 403', async () => {
   assert.match(socket.writes[0], /^HTTP\/1\.1 403 /);
   assert.equal(socket.destroyed, true);
   assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
+});
+
+test('stream: rejects a 403 admission with 403', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness({ admission: { rejection: 403 } });
+  const socket = new FakeSocket();
+
+  await h.routes[0].handler({ url: '/serialLog/stream?sessionId=s' }, socket, Buffer.alloc(0));
+
+  assert.match(socket.writes[0], /^HTTP\/1\.1 403 /);
+  assert.equal(socket.destroyed, true);
+  assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
+});
+
+test('stream: rejects with 403 when admitConnection itself throws', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness({
+    connection: {
+      admitConnection() {
+        throw new Error('admission failed');
+      },
+    },
+  });
+  const socket = new FakeSocket();
+
+  await h.routes[0].handler({ url: '/serialLog/stream?sessionId=s' }, socket, Buffer.alloc(0));
+
+  assert.match(socket.writes[0], /^HTTP\/1\.1 403 /);
+  assert.equal(socket.destroyed, true);
+  assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
+});
+
+test('stream: dsh 0.2.x release runs exactly once across raw socket close and ws close', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness();
+  const socket = new FakeSocket();
+
+  await h.routes[0].handler(
+    { url: '/serialLog/stream?sessionId=session-1' },
+    socket,
+    Buffer.alloc(0),
+  );
+  assert.equal(h.harness.releaseCalls, 0);
+
+  // 传输层断开：release 挂在原始 socket 的 close 上。
+  socket.destroy();
+  assert.equal(h.harness.releaseCalls, 1);
+  // WebSocket 随后也会 close；cleanup 再调一次也必须被幂等守卫挡住。
+  FakeWebSocketServer.instances[0].lastSocket.emit('close');
+  assert.equal(h.harness.releaseCalls, 1);
+  h.cleanup();
+});
+
+test('stream: dsh 0.3.x framework admission upgrades with the fourth peer argument and never releases', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  // 0.3.x 的 Connection 没有 admitConnection，但有 fetch 路由注册。
+  const h = createHarness({ connection: { fetch: { register() {} } } });
+  const socket = new FakeSocket();
+
+  await h.routes[0].handler(
+    { url: '/serialLog/stream?sessionId=session-1' },
+    socket,
+    Buffer.alloc(0),
+    { id: 'peer-1' },
+  );
+
+  const wss = FakeWebSocketServer.instances[0];
+  assert.notEqual(wss.upgrade, null);
+  assert.equal(h.subscriptions.length, 1);
+  assert.equal(socket.destroyed, false);
+  wss.lastSocket.emit('close');
+  // 框架拥有 Peer：插件没有可释放的东西，也不该重复释放。
+  assert.equal(h.harness.releaseCalls, 0);
+  h.cleanup();
+});
+
+test('stream: dsh 0.3.x framework admission accepts an undefined peer value', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness({ connection: {} });
+  const socket = new FakeSocket();
+
+  // 第 4 个参数位存在即可：anonymous 路由允许 peer 为 undefined。
+  await h.routes[0].handler(
+    { url: '/serialLog/stream?sessionId=session-1' },
+    socket,
+    Buffer.alloc(0),
+    undefined,
+  );
+
+  assert.notEqual(FakeWebSocketServer.instances[0].upgrade, null);
+  assert.equal(h.subscriptions.length, 1);
+  h.cleanup();
+});
+
+test('stream: neither admission capability throws a clear TypeError', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness({ connection: {} });
+  const socket = new FakeSocket();
+
+  // 0.2.x 的三参数调用 + 没有 admitConnection：不能把未准入的连接放行。
+  await assert.rejects(
+    h.routes[0].handler({ url: '/serialLog/stream?sessionId=s' }, socket, Buffer.alloc(0)),
+    /registerSerialLogStream requires connection\.admitConnection .*fourth peer argument/,
+  );
+  assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
+  h.cleanup();
 });

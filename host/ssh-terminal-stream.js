@@ -1,5 +1,7 @@
 import { resolveScope } from './project-scope.js';
 import { SSH_TERMINAL_STREAM_PATH } from './stream-paths.js';
+// 升级准入的版本差异只判断一次（见 host/stream.js 的 admitUpgrade）。
+import { admitUpgrade, rejectUpgrade } from './stream.js';
 
 export { SSH_TERMINAL_STREAM_PATH };
 
@@ -12,17 +14,6 @@ const DEFAULT_STATS_INTERVAL_MS = 500;
 // A single PTY chunk is normally <= 64 KiB. Splitting larger chunks keeps one
 // send from pushing a connection far past the backpressure threshold.
 const DEFAULT_MAX_FRAME_BYTES = 256 * 1024;
-
-function rejectUpgrade(socket, status) {
-  const reason = status === 401 ? 'Unauthorized' : 'Forbidden';
-  try {
-    if (typeof socket.write === 'function') {
-      socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-    }
-  } finally {
-    if (typeof socket.destroy === 'function') socket.destroy();
-  }
-}
 
 function closeWithoutSession(ws) {
   try {
@@ -92,7 +83,7 @@ function nonNegativeInteger(value, fallback, name) {
  *
  * @param {{
  *   webServer: { registerUpgrade: (route: { path: string, handler: Function }) => Function },
- *   connection: { admitConnection: (request: object) => { peer?: unknown, release?: Function, rejection?: number } },
+ *   connection?: { admitConnection?: (request: object) => { peer?: unknown, release?: Function, rejection?: number } } | null,
  *   service: {
  *     subscribeTerminal: (sessionId: string, listener: Function, options?: object) => Function,
  *     getTerminalStats?: (sessionId: string) => object | null,
@@ -120,9 +111,6 @@ export function registerSshTerminalStream({
   if (webServer === null || typeof webServer !== 'object' || typeof webServer.registerUpgrade !== 'function') {
     throw new TypeError('registerSshTerminalStream requires webServer.registerUpgrade');
   }
-  if (connection === null || typeof connection !== 'object' || typeof connection.admitConnection !== 'function') {
-    throw new TypeError('registerSshTerminalStream requires connection.admitConnection');
-  }
   if (service === null || typeof service !== 'object' || typeof service.subscribeTerminal !== 'function') {
     throw new TypeError('registerSshTerminalStream requires service.subscribeTerminal');
   }
@@ -136,32 +124,18 @@ export function registerSshTerminalStream({
 
   const wss = new WebSocketServer({ noServer: true });
 
-  const handler = async (request, socket, head) => {
-    let admission;
-    try {
-      admission = await connection.admitConnection(request);
-    } catch {
-      rejectUpgrade(socket, 403);
-      return;
-    }
-
-    if (admission === null || typeof admission !== 'object' || 'rejection' in admission) {
-      const status = admission?.rejection === 401 ? 401 : 403;
-      rejectUpgrade(socket, status);
-      return;
-    }
-
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      try {
-        void admission.release?.();
-      } catch {
-        // Releasing an already-closed peer is harmless.
-      }
-    };
-    if (typeof socket.once === 'function') socket.once('close', release);
+  // 0.3.x 的框架用 `(req, socket, head, peer)` 调用，0.2.x 只给前三个参数；
+  // 用 rest 只为判断第 4 个参数位是否存在（peer 本身可能为 undefined）。
+  const handler = async (request, socket, head, ...peerArguments) => {
+    const admitted = await admitUpgrade({
+      connection,
+      request,
+      socket,
+      hasPeerArgument: peerArguments.length > 0,
+      name: 'registerSshTerminalStream',
+    });
+    if (admitted === null) return;
+    const { release } = admitted;
 
     let sessionId = null;
     let screen = false;
@@ -214,7 +188,7 @@ export function registerSshTerminalStream({
           } catch {
             // Subscription cleanup must not break the WebSocket close path.
           }
-          release();
+          release?.();
         };
 
         if (typeof ws.on === 'function') {
@@ -323,7 +297,7 @@ export function registerSshTerminalStream({
         }
       });
     } catch {
-      release();
+      release?.();
       rejectUpgrade(socket, 400);
     }
   };

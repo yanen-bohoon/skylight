@@ -45,7 +45,7 @@ function frameLineCount(frame) {
   return frame.lines.length;
 }
 
-function rejectUpgrade(socket, status) {
+export function rejectUpgrade(socket, status) {
   const reason = status === 401 ? 'Unauthorized' : status === 403 ? 'Forbidden' : 'Forbidden';
   try {
     if (typeof socket.write === 'function') {
@@ -54,6 +54,68 @@ function rejectUpgrade(socket, status) {
   } finally {
     if (typeof socket.destroy === 'function') socket.destroy();
   }
+}
+
+/**
+ * 升级准入的两种 dsh 形态，两个流共用这一处判断。
+ *
+ * dsh 0.2.x：WebServer 只把 `(req, socket, head)` 交给 handler，准入是插件的
+ * 责任——`connection.admitConnection(request)` 拒绝时返回 `{ rejection }`，
+ * 允许时返回 `{ peer, release }`；release 必须由插件挂在 socket close 上恰好
+ * 调用一次（它同时负责撤销 Peer 的 socket 所有权）。
+ *
+ * dsh 0.3.x：Connection 删掉了 admitConnection；WebServer 在调用 handler 之前
+ * 已经通过 `webserver/authorize` 完成准入，被拒的请求根本进不到 handler，并把
+ * 选中的 peer 作为第 4 个参数传入。这里只认「第 4 个参数位是否存在」，不检查
+ * peer 的值（声明为 anonymous 的路由可以没有 peer）。框架已准入，插件也不再
+ * release——框架拥有 Peer 的生命周期，重复释放会提前 dispose 别人的 Peer。
+ *
+ * 两种能力都拿不到时无法安全准入，抛 TypeError 说明缺的是哪一种，而不是把
+ * 未准入的连接当已准入放行。
+ *
+ * @param {{
+ *   connection: object | null | undefined,
+ *   request: object,
+ *   socket: object,
+ *   hasPeerArgument: boolean,
+ *   name: string,
+ * }} options
+ * @returns {Promise<{ release: (() => void) | null } | null>} null 表示已拒绝并写完响应。
+ */
+export async function admitUpgrade({ connection, request, socket, hasPeerArgument, name }) {
+  const admit = connection !== null && typeof connection === 'object'
+    ? connection.admitConnection
+    : undefined;
+  if (typeof admit === 'function') {
+    let admission;
+    try {
+      admission = await admit.call(connection, request);
+    } catch {
+      rejectUpgrade(socket, 403);
+      return null;
+    }
+    if (admission === null || typeof admission !== 'object' || 'rejection' in admission) {
+      rejectUpgrade(socket, admission?.rejection === 401 ? 401 : 403);
+      return null;
+    }
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      try {
+        void admission.release?.();
+      } catch {
+        // Releasing an already-closed peer is harmless.
+      }
+    };
+    if (typeof socket.once === 'function') socket.once('close', release);
+    return { release };
+  }
+  if (hasPeerArgument === true) return { release: null };
+  throw new TypeError(
+    `${name} requires connection.admitConnection (dsh 0.2.x) `
+    + 'or a fourth peer argument from webServer.registerUpgrade (dsh 0.3.x)',
+  );
 }
 
 function closeWithoutSession(ws) {
@@ -67,13 +129,14 @@ function closeWithoutSession(ws) {
 /**
  * Register the authenticated WebSocket log stream.
  *
- * The upgrade is admitted through Connection's existing authenticated bridge;
- * the WebSocket server itself is `noServer`, so the only HTTP entry point is
- * this exact upgrade route registered on the DSH web server.
+ * The upgrade is admitted through Connection's existing authenticated bridge on
+ * dsh 0.2.x, or by the WebServer before this handler runs on 0.3.x (see
+ * {@link admitUpgrade}); the WebSocket server itself is `noServer`, so the only
+ * HTTP entry point is this exact upgrade route registered on the DSH web server.
  *
  * @param {{
  *   webServer: { registerUpgrade: (route: { path: string, handler: Function }) => Function },
- *   connection: { admitConnection: (request: object) => { peer?: unknown, release?: Function, rejection?: number } },
+ *   connection?: { admitConnection?: (request: object) => { peer?: unknown, release?: Function, rejection?: number } } | null,
  *   service: { subscribe: (sessionId: string, listener: (frame: object) => void) => Function },
  *   WebSocketServer: new (options: { noServer: true }) => { handleUpgrade: Function, close?: Function },
  * }} options
@@ -90,9 +153,6 @@ export function registerSerialLogStream({
   if (webServer === null || typeof webServer !== 'object' || typeof webServer.registerUpgrade !== 'function') {
     throw new TypeError('registerSerialLogStream requires webServer.registerUpgrade');
   }
-  if (connection === null || typeof connection !== 'object' || typeof connection.admitConnection !== 'function') {
-    throw new TypeError('registerSerialLogStream requires connection.admitConnection');
-  }
   if (service === null || typeof service !== 'object' || typeof service.subscribe !== 'function') {
     throw new TypeError('registerSerialLogStream requires service.subscribe');
   }
@@ -105,33 +165,18 @@ export function registerSerialLogStream({
   // 每个消费者一个按名，专门用来按会话隔离源头回压。
   let consumerSeq = 0;
 
-  const handler = async (request, socket, head) => {
-    let admission;
-    try {
-      admission = await connection.admitConnection(request);
-    } catch {
-      rejectUpgrade(socket, 403);
-      return;
-    }
-
-    if (admission === null || typeof admission !== 'object' || 'rejection' in admission) {
-      const status = admission?.rejection === 401 ? 401 : 403;
-      rejectUpgrade(socket, status);
-      return;
-    }
-
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      try {
-        void admission.release?.();
-      } catch {
-        // Releasing an already-closed peer is harmless.
-      }
-    };
-
-    if (typeof socket.once === 'function') socket.once('close', release);
+  // 0.3.x 的框架用 `(req, socket, head, peer)` 调用，0.2.x 只给前三个参数；
+  // 用 rest 只为判断第 4 个参数位是否存在（peer 本身可能为 undefined）。
+  const handler = async (request, socket, head, ...peerArguments) => {
+    const admitted = await admitUpgrade({
+      connection,
+      request,
+      socket,
+      hasPeerArgument: peerArguments.length > 0,
+      name: 'registerSerialLogStream',
+    });
+    if (admitted === null) return;
+    const { release } = admitted;
 
     let sessionId = null;
     let projectKey = null;
@@ -219,7 +264,7 @@ export function registerSerialLogStream({
           } catch {
             // Subscription cleanup must not break the WebSocket close path.
           }
-          release();
+          release?.();
         };
 
         if (typeof ws.on === 'function') {
@@ -299,7 +344,7 @@ export function registerSerialLogStream({
         }
       });
     } catch {
-      release();
+      release?.();
       rejectUpgrade(socket, 400);
     }
   };
