@@ -12,7 +12,7 @@ import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { EVENT_NAMES } from '../../host/protocol.js';
 import { hasUncategorizedEntries } from '../model/history-browser-model.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
-import { CloseGlyph, PlusGlyph, TerminalGlyph } from './glyphs.js';
+import { CloseGlyph, PlusGlyph, PowerGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
 import { createNewSessionController, renderNewSessionSheet } from './new-session.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
@@ -598,6 +598,12 @@ function ShellSidebarTreeSlot(props) {
     // U26：三个入口都落到同一个弹层；面板（会话页槽）负责把它画出来。
     onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(treeSeam); },
     onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, start); },
+    // 0040：壳树头的「历史」入口 → 现有 P9 历史浏览器（与面板里的历史入口同一个模型方法）。
+    // 只在壳槽传；DSH 的树头没有这个入口，行为不变。
+    onHistory: () => logModel.openHistoryBrowser(),
+    // 0040：壳侧栏的树头用图标键，树根填满侧栏；DSH 两样都不传，保持原样。
+    shellTree: true,
+    fillWidth: true,
     // U30：未分类 ⋯ 的两条接线（同上，判据唯一来源在模型层）。
     onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
     uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
@@ -705,7 +711,7 @@ function ShellQuitControl(props) {
       if (surface === null) return;
       void surface.refresh().then(() => surface.enter('power'));
     },
-  }, '⏻');
+  }, h(PowerGlyph, { size: 16 }));
 }
 
 /**
@@ -881,8 +887,12 @@ function SerialLogPanel(props) {
     // B3：顶栏 chip 由接线状态驱动，不许永远停在「正在启动主机…」。
     if (shellChrome === null || shellSeam === null) return undefined;
     shellChrome.setHostChip(shellView.chipState, shellView.chipLabel);
+    // 0040：折叠键的标题也走同一个注入的 `t`（壳宿主只存字符串，不判语言）。
+    if (typeof shellChrome.setSidebarLabels === 'function') {
+      shellChrome.setSidebarLabels(t('collapseSidebar'), t('expandSidebar'));
+    }
     return undefined;
-  }, [shellChrome, shellSeam, shellView.chipState, shellView.chipLabel]);
+  }, [shellChrome, shellSeam, shellView.chipState, shellView.chipLabel, t]);
   const logRefs = useRefSafe(null);
   const cliRefs = useRefSafe(null);
   const composerRefs = useRefSafe(null);
@@ -999,7 +1009,7 @@ function SerialLogPanel(props) {
     // 把容器下移到这一层，浮层本体留在它外面：其余弹层的行为不变，关主机那张卡回到视口居中。
     h('div', { className: 'dsl-panel-inner' },
     h('div', { className: appClasses.join(' ') },
-      renderAppbar(t, logSnapshot, logModel),
+      renderAppbar(t, logSnapshot, logModel, { showRailToggle: !shellTreeSeparate }),
       // U29：P0 顶栏 ⏻（UI §4.1 / F9 步 1）。`starting` 禁用；`error/stopped` 进 P12，不开 P6。
       // U33 B1：壳三段式挂载时 ⏻ 在 `shell.quit` 槽，这里不再画第二个。
       quittingSurface === null || shellQuitSeparate

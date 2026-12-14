@@ -99,6 +99,46 @@
   };
 
   // 顶栏 chip 不是 React 树的一部分（它在文档骨架里），接线状态经这一个入口落 DOM。
+  //
+  // 0040：侧栏折叠也在这里——按钮在文档骨架里，状态写在 body 的 `data-sh-sidebar`
+  // （window.html 的样式只认这个标记）。折叠只在当前窗口内保持（模块变量），跨启动的
+  // 持久化不在本卡范围。标签由面板经 `setSidebarLabels` 用加载器的 `t` 交进来，
+  // 壳宿主自己不认识语言。
+  var sidebarLabels = { collapse: '', expand: '' };
+  var sidebarCollapsed = false;
+
+  function applySidebarState() {
+    var body = typeof document === 'undefined' ? null : document.body;
+    if (body !== null && body !== undefined && body.dataset !== undefined) {
+      body.dataset.shSidebar = sidebarCollapsed ? 'collapsed' : 'expanded';
+    }
+    var toggle = hostOf('#sh-sidebar-toggle');
+    if (toggle !== null && toggle !== undefined) {
+      toggle.setAttribute('aria-expanded', sidebarCollapsed ? 'false' : 'true');
+      var label = sidebarCollapsed ? sidebarLabels.expand : sidebarLabels.collapse;
+      if (typeof label === 'string' && label !== '') {
+        toggle.title = label;
+        toggle.setAttribute('aria-label', label);
+      }
+    }
+    var sidebar = hostOf('#sh-sidebar');
+    if (sidebar !== null && sidebar !== undefined) {
+      // 宽度归零以后它不再可交互：inert 让 Tab / 读屏也跳过（展开时移除）。
+      if (sidebarCollapsed) {
+        sidebar.setAttribute('inert', '');
+        sidebar.setAttribute('aria-hidden', 'true');
+      } else {
+        sidebar.removeAttribute('inert');
+        sidebar.removeAttribute('aria-hidden');
+      }
+    }
+  }
+
+  function toggleSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    applySidebarState();
+  }
+
   var chrome = {
     setHostChip: function setHostChip(state, label) {
       var chip = hostOf('#sh-host-chip');
@@ -109,7 +149,27 @@
         document.body.dataset.hostState = String(state === undefined ? '' : state);
       }
     },
+
+    /** 面板用注入的 `t` 给折叠按钮的两种标题；壳宿主只存字符串，不做语言判断。 */
+    setSidebarLabels: function setSidebarLabels(collapseLabel, expandLabel) {
+      sidebarLabels = {
+        collapse: typeof collapseLabel === 'string' ? collapseLabel : '',
+        expand: typeof expandLabel === 'string' ? expandLabel : '',
+      };
+      applySidebarState();
+    },
+
+    /** 折叠状态（只读）：给需要按折叠态调整的壳侧接线用；跨启动不持久化。 */
+    isSidebarCollapsed: function isSidebarCollapsed() {
+      return sidebarCollapsed;
+    },
   };
+
+  var sidebarToggle = hostOf('#sh-sidebar-toggle');
+  if (sidebarToggle !== null && sidebarToggle !== undefined && typeof sidebarToggle.addEventListener === 'function') {
+    sidebarToggle.addEventListener('click', toggleSidebar);
+  }
+  applySidebarState();
 
   /**
    * 把同一份组件用 `render → 普通对象` 再画一次，结果写成 JSON 交给驱动读。

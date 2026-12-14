@@ -159,6 +159,50 @@ export function ChevronGlyph({ size = 14 } = {}) {
   return ToolGlyph({ size }, [h('path', { d: 'm6 9 6 6 6-6', key: 'chevron' })]);
 }
 
+export function ChevronRightGlyph({ size = 14 } = {}) {
+  return ToolGlyph({ size }, [h('path', { d: 'm9 6 6 6-6 6', key: 'chevron' })]);
+}
+
+/** 壳 chrome 的电源键（P6 入口）；替代旧窗口骨架里的 `⏻` 字形。 */
+export function PowerGlyph({ size = 15 } = {}) {
+  return ToolGlyph({ size }, [
+    h('path', { d: 'M12 3v9', key: 'stem' }),
+    h('path', { d: 'M7.1 6.4a7 7 0 1 0 9.8 0', key: 'arc' }),
+  ]);
+}
+
+/** 会话树：项目行。 */
+export function ProjectGlyph({ size = 14 } = {}) {
+  return ToolGlyph({ size }, [
+    h('path', { d: 'M3.5 8.3a2 2 0 0 1 2-2h3.1l1.8 2h8.1a2 2 0 0 1 2 2v7.4a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V8.3Z', key: 'folder' }),
+    h('path', { d: 'M3.5 10.3h17', key: 'fold' }),
+  ]);
+}
+
+/** 会话树：未分类行（虚线框，表示没有项目归属）。 */
+export function UncategorizedGlyph({ size = 14 } = {}) {
+  return ToolGlyph({ size }, [
+    h('rect', { x: 4, y: 4, width: 16, height: 16, rx: 2.5, strokeDasharray: '3 2.6', key: 'frame' }),
+  ]);
+}
+
+/** 会话树：agent 行。 */
+export function AgentGlyph({ size = 14 } = {}) {
+  return ToolGlyph({ size }, [
+    h('circle', { cx: 12, cy: 8, r: 3.2, key: 'head' }),
+    h('path', { d: 'M5.5 20a6.5 6.5 0 0 1 13 0', key: 'shoulders' }),
+  ]);
+}
+
+/** 行尾「更多」菜单键；替代 `⋯` 字形。 */
+export function MoreGlyph({ size = 14 } = {}) {
+  return ToolGlyph({ size }, [
+    h('circle', { cx: 5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none', key: 'left' }),
+    h('circle', { cx: 12, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none', key: 'mid' }),
+    h('circle', { cx: 19, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none', key: 'right' }),
+  ]);
+}
+
 export function PanelChevronGlyph({ size = 17 } = {}) {
   return ToolGlyph({ size }, [
     h('path', { d: 'M14 6 8 12l6 6', key: 'arrow' }),

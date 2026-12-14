@@ -22,18 +22,23 @@ function renderLayoutSwitch(t, snapshot, logModel) {
   );
 }
 
-export function renderAppbar(t, snapshot, logModel) {
+export function renderAppbar(t, snapshot, logModel, options = {}) {
   const collapsed = snapshot.railCollapsed === true;
+  // 0040：壳模式没有 rail（树在壳侧栏），appbar 不再画一个没有对象的折叠键；
+  // DSH 不传 options，保持原来的可见性。布局/设置仍留在 appbar。
+  const showRailToggle = options === null || typeof options !== 'object' || options.showRailToggle !== false;
   return h('header', { className: 'dsl-appbar' },
-    h('button', {
-      type: 'button',
-      className: 'dsl-icon-btn dsl-sidebar-toggle',
-      title: collapsed ? t('expandRail') : t('collapseRail'),
-      'aria-label': collapsed ? t('expandRail') : t('collapseRail'),
-      'aria-expanded': collapsed ? 'false' : 'true',
-      'data-dsl-action': 'toggle-rail',
-      onClick: () => logModel.toggleRail(),
-    }, PanelChevronGlyph()),
+    showRailToggle
+      ? h('button', {
+        type: 'button',
+        className: 'dsl-icon-btn dsl-sidebar-toggle',
+        title: collapsed ? t('expandRail') : t('collapseRail'),
+        'aria-label': collapsed ? t('expandRail') : t('collapseRail'),
+        'aria-expanded': collapsed ? 'false' : 'true',
+        'data-dsl-action': 'toggle-rail',
+        onClick: () => logModel.toggleRail(),
+      }, PanelChevronGlyph())
+      : null,
     h('span', { className: 'dsl-appbar-spacer' }),
     h('div', { className: 'dsl-appbar-controls' },
       renderLayoutSwitch(t, snapshot, logModel),

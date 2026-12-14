@@ -752,6 +752,9 @@ window.__ModuleLoader__.load({
       disconnectHint: '断开 {path}',
       collapseRail: '收起左侧栏',
       expandRail: '展开左侧栏',
+      // 0040：壳顶栏的侧栏折叠（appbar 的 rail 折叠是另一组键，只留在面板里）。
+      collapseSidebar: '收起侧栏',
+      expandSidebar: '展开侧栏',
       noPortYet: '还没有选择串口。',
       settingsLogRetentionDays: '日志保留天数',
       settingsLogRetentionPlaceholder: '未设置',
@@ -807,6 +810,7 @@ window.__ModuleLoader__.load({
       treeNewSession: '+ 新建会话',
       treeNewSessionAction: '新建会话',
       treeHostNotRunning: '主机未运行，无法新建会话',
+      treeHistoryUnavailable: '主机未运行，无法打开历史',
       treeOpening: '打开中',
       treeOpeningWithHint: '打开中 · {hint}',
       treeSessionMenu: '{name} 菜单',
@@ -1317,6 +1321,9 @@ window.__ModuleLoader__.load({
       disconnectHint: 'Disconnect {path}',
       collapseRail: 'Collapse session list',
       expandRail: 'Expand session list',
+      // 0040: shell topbar sidebar collapse (the appbar rail toggle keeps its own keys).
+      collapseSidebar: 'Collapse sidebar',
+      expandSidebar: 'Expand sidebar',
       noPortYet: 'No serial port has been selected.',
       settingsLogRetentionDays: 'Log retention (days)',
       settingsLogRetentionPlaceholder: 'Not set',
@@ -1372,6 +1379,7 @@ window.__ModuleLoader__.load({
       treeNewSession: '+ New session',
       treeNewSessionAction: 'New session',
       treeHostNotRunning: 'Host is not running; cannot create a session',
+      treeHistoryUnavailable: 'Host is not running; cannot open history',
       treeOpening: 'Opening',
       treeOpeningWithHint: 'Opening · {hint}',
       treeSessionMenu: '{name} menu',
@@ -11723,6 +11731,9 @@ window.__ModuleLoader__.load({
     .dsl-sidebar-collapsed .dsl-workspace { grid-template-columns: 0 minmax(0, 1fr); }
     /* 壳模式：rail 画在壳侧栏，这里只剩会话页 → 不要留 302px 的空列（U36 缺陷 B2）。 */
     .dsl-workspace-solo { grid-template-columns: minmax(0, 1fr); }
+    /* 0040：壳模式没有 rail，rail 折叠类的「0 minmax(0,1fr)」会把唯一一列（会话页）压成 0 宽。
+       单列工作区在折叠态下仍必须占满——这条比上面的折叠规则更具体，DSH 两列布局不受影响。 */
+    .dsl-sidebar-collapsed .dsl-workspace.dsl-workspace-solo { grid-template-columns: minmax(0, 1fr); }
     /* 窄宽度下 rail 与终端区叠成一列（见下方 @container），收起时必须把 rail 移出布局：
        只归零列宽的话，它仍占着 auto 那一行，把终端区挤到窗口底部。 */
     .dsl-sidebar-collapsed .dsl-rail { visibility: hidden; opacity: 0; overflow: hidden; padding: 0; }
@@ -13806,6 +13817,50 @@ window.__ModuleLoader__.load({
 
     function ChevronGlyph({ size = 14 } = {}) {
       return ToolGlyph({ size }, [h('path', { d: 'm6 9 6 6 6-6', key: 'chevron' })]);
+    }
+
+    function ChevronRightGlyph({ size = 14 } = {}) {
+      return ToolGlyph({ size }, [h('path', { d: 'm9 6 6 6-6 6', key: 'chevron' })]);
+    }
+
+    /** 壳 chrome 的电源键（P6 入口）；替代旧窗口骨架里的 `⏻` 字形。 */
+    function PowerGlyph({ size = 15 } = {}) {
+      return ToolGlyph({ size }, [
+        h('path', { d: 'M12 3v9', key: 'stem' }),
+        h('path', { d: 'M7.1 6.4a7 7 0 1 0 9.8 0', key: 'arc' }),
+      ]);
+    }
+
+    /** 会话树：项目行。 */
+    function ProjectGlyph({ size = 14 } = {}) {
+      return ToolGlyph({ size }, [
+        h('path', { d: 'M3.5 8.3a2 2 0 0 1 2-2h3.1l1.8 2h8.1a2 2 0 0 1 2 2v7.4a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V8.3Z', key: 'folder' }),
+        h('path', { d: 'M3.5 10.3h17', key: 'fold' }),
+      ]);
+    }
+
+    /** 会话树：未分类行（虚线框，表示没有项目归属）。 */
+    function UncategorizedGlyph({ size = 14 } = {}) {
+      return ToolGlyph({ size }, [
+        h('rect', { x: 4, y: 4, width: 16, height: 16, rx: 2.5, strokeDasharray: '3 2.6', key: 'frame' }),
+      ]);
+    }
+
+    /** 会话树：agent 行。 */
+    function AgentGlyph({ size = 14 } = {}) {
+      return ToolGlyph({ size }, [
+        h('circle', { cx: 12, cy: 8, r: 3.2, key: 'head' }),
+        h('path', { d: 'M5.5 20a6.5 6.5 0 0 1 13 0', key: 'shoulders' }),
+      ]);
+    }
+
+    /** 行尾「更多」菜单键；替代 `⋯` 字形。 */
+    function MoreGlyph({ size = 14 } = {}) {
+      return ToolGlyph({ size }, [
+        h('circle', { cx: 5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none', key: 'left' }),
+        h('circle', { cx: 12, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none', key: 'mid' }),
+        h('circle', { cx: 19, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none', key: 'right' }),
+      ]);
     }
 
     function PanelChevronGlyph({ size = 17 } = {}) {
@@ -18437,18 +18492,23 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function renderAppbar(t, snapshot, logModel) {
+    function renderAppbar(t, snapshot, logModel, options = {}) {
       const collapsed = snapshot.railCollapsed === true;
+      // 0040：壳模式没有 rail（树在壳侧栏），appbar 不再画一个没有对象的折叠键；
+      // DSH 不传 options，保持原来的可见性。布局/设置仍留在 appbar。
+      const showRailToggle = options === null || typeof options !== 'object' || options.showRailToggle !== false;
       return h('header', { className: 'dsl-appbar' },
-        h('button', {
-          type: 'button',
-          className: 'dsl-icon-btn dsl-sidebar-toggle',
-          title: collapsed ? t('expandRail') : t('collapseRail'),
-          'aria-label': collapsed ? t('expandRail') : t('collapseRail'),
-          'aria-expanded': collapsed ? 'false' : 'true',
-          'data-dsl-action': 'toggle-rail',
-          onClick: () => logModel.toggleRail(),
-        }, PanelChevronGlyph()),
+        showRailToggle
+          ? h('button', {
+            type: 'button',
+            className: 'dsl-icon-btn dsl-sidebar-toggle',
+            title: collapsed ? t('expandRail') : t('collapseRail'),
+            'aria-label': collapsed ? t('expandRail') : t('collapseRail'),
+            'aria-expanded': collapsed ? 'false' : 'true',
+            'data-dsl-action': 'toggle-rail',
+            onClick: () => logModel.toggleRail(),
+          }, PanelChevronGlyph())
+          : null,
         h('span', { className: 'dsl-appbar-spacer' }),
         h('div', { className: 'dsl-appbar-controls' },
           renderLayoutSwitch(t, snapshot, logModel),
@@ -20004,6 +20064,7 @@ window.__ModuleLoader__.load({
     // 唯一写操作是选中会话：发动作表里的激活动作（参数 `{sessionId}`，§4.4 B）。`active`/`unread`
     // 归主机（§3.1）：树里只有一处在改它们——`applyTreeFrame` 照抄主机事件 E12/E13 给的值，
     // 点击那一刻什么都不改。
+    // 0040：壳 chrome / 会话树的图标统一走内联 SVG（`ui/glyphs`），不再用 ▾ ▸ ▣ ▤ ⬡ ⋯ × 字形。
     // U30：未分类行 ⋯ 菜单 + P7 清理弹层（控制器包 U31 乐观引擎，E15/回执/10s 三出口）。
 
     /**
@@ -20738,6 +20799,12 @@ window.__ModuleLoader__.load({
             onToggle,
             onNewBranch,
             onNewSession,
+            // 0040：壳槽把树头的三个可选项递进来；这里必须原样传下去，否则树头退回 DSH 形态。
+            onHistory: props !== null && typeof props === 'object' && typeof props.onHistory === 'function'
+              ? props.onHistory
+              : null,
+            shellTree: props !== null && typeof props === 'object' && props.shellTree === true,
+            fillWidth: props !== null && typeof props === 'object' && props.fillWidth === true,
             hostRunning: props.hostRunning,
             // B3：loading 时画 6 行骨架；crashed/host-stopped 时整树只读。
             skeleton,
@@ -20885,8 +20952,10 @@ window.__ModuleLoader__.load({
     const TREE_STYLE = Object.freeze({
       list: { display: 'flex', flexDirection: 'column', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', font: 'var(--sh-font-12)' },
       row: { display: 'flex', alignItems: 'center', gap: '6px', padding: '0 8px', background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--sh-text-1)', textAlign: 'left', width: '100%' },
-      arrow: { display: 'inline-block', width: '10px', color: 'var(--sh-text-3)' },
-      icon: { display: 'inline-block', width: '14px', textAlign: 'center', color: 'var(--sh-text-2)' },
+      arrow: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '12px', height: '12px', color: 'var(--sh-text-3)' },
+      icon: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '14px', height: '14px', color: 'var(--sh-text-2)' },
+      // 树头图标键（历史 / 新建）：与行尾图标同一档尺寸，禁用态走灰字。
+      headButton: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '24px', height: '24px', padding: '0', border: 'none', borderRadius: '6px', background: 'transparent' },
       label: { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
       count: { color: 'var(--sh-text-3)', font: 'var(--sh-font-11)' },
       unreadDot: { width: '6px', height: '6px', borderRadius: '50%', background: 'var(--sh-accent)', flex: '0 0 auto' },
@@ -20918,6 +20987,36 @@ window.__ModuleLoader__.load({
         font: 'var(--sh-font-11)',
       },
     });
+
+    /**
+     * 树根宽度：DSH 侧栏里保持原来的固定 264（既有行为不变）；壳侧栏里填满可用宽度，
+     * 不再比侧栏内容盒宽 24px（0040：横向滚动条与「新建会」截断都来自这个固定宽）。
+     */
+    function treeListStyle(fillWidth) {
+      return fillWidth === true
+        ? { ...TREE_STYLE.list, width: '100%', maxWidth: '100%', minWidth: 0 }
+        : { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` };
+    }
+
+    /** 树头图标键：壳里的「历史」「新建会话」。`data-sh-tree-action` 是既有截图/用例的钩子。 */
+    function treeHeadButton(h, { key, action, label, title, enabled, onClick, children }) {
+      const titleText = typeof title === 'string' ? title : label;
+      return h('button', {
+        key,
+        type: 'button',
+        className: `sh-tree-head-btn sh-tree-${action}`,
+        title: titleText,
+        'aria-label': label,
+        'data-sh-tree-action': action,
+        disabled: !enabled,
+        style: {
+          ...TREE_STYLE.headButton,
+          color: enabled ? 'var(--sh-accent)' : 'var(--sh-text-3)',
+          cursor: enabled ? 'pointer' : 'not-allowed',
+        },
+        onClick: () => { if (enabled) onClick(); },
+      }, children);
+    }
 
     /** 保存中的名称格：1px accent 虚线底边（UI §4.5 / §9.2「行内立即显示新名 + 1px accent 虚线底」）。 */
     const RENAME_PENDING_STYLE = Object.freeze({ borderBottom: '1px dashed var(--sh-accent)' });
@@ -21079,7 +21178,7 @@ window.__ModuleLoader__.load({
               if (readOnly || !canRenameSession(node.session) || closePending) return;
               handlers.onSessionMenu(node.id);
             },
-          }, '⋯'),
+          }, h(MoreGlyph, { size: 14 })),
           // U28：行尾 × = 关闭会话（无二次确认，UI §4.6）；关闭中禁用（单飞，不叠加请求）。
           h('button', {
             key: 'close',
@@ -21095,7 +21194,7 @@ window.__ModuleLoader__.load({
               if (readOnly || closePending || !canCloseSession(node.session)) return;
               handlers.onCloseSession(node.id);
             },
-          }, '×'),
+          }, h(CloseGlyph, { size: 11 })),
         ],
       });
     }
@@ -21195,8 +21294,8 @@ window.__ModuleLoader__.load({
         expandable: node.expandable,
         onClick: () => { if (node.expandable) handlers.onToggle(node.nodeKey); },
         children: [
-          h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, node.expandable ? (node.expanded ? '▾' : '▸') : ''),
-          h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, '⬡'),
+          h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, node.expandable ? (node.expanded ? h(ChevronGlyph, { size: 12 }) : h(ChevronRightGlyph, { size: 12 })) : null),
+          h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, h(AgentGlyph, { size: 14 })),
           h('span', { key: 'label', className: 'sh-tree-label', style: { ...TREE_STYLE.label, font: 'var(--sh-font-12-strong)' }, title: node.agent }, node.agent),
           h('span', { key: 'count', className: 'sh-tree-count', style: TREE_STYLE.count }, String(node.count)),
           node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', style: TREE_STYLE.unreadDot }) : null,
@@ -21205,6 +21304,8 @@ window.__ModuleLoader__.load({
     }
 
     function renderEmptyAgentRow(h, node, handlers) {
+      // 0040：整树只读（主机崩溃/已停止）时「在此新建」也是写入口，跟着树头一起禁用。
+      const disabled = handlers.readOnly === true;
       return h('div', {
         className: 'sh-tree-row sh-tree-branch-empty',
         'data-sh-tree-row': node.nodeKey,
@@ -21216,8 +21317,10 @@ window.__ModuleLoader__.load({
           type: 'button',
           className: 'sh-tree-inline-new',
           'data-sh-tree-new': node.nodeKey,
-          style: { border: 'none', background: 'transparent', color: 'var(--sh-accent)', cursor: 'pointer', font: 'var(--sh-font-12)', padding: '0' },
-          onClick: () => handlers.onNewBranch(node.project, node.agent),
+          title: disabled ? handlers.t('treeHostNotRunning') : undefined,
+          disabled,
+          style: { border: 'none', background: 'transparent', color: disabled ? 'var(--sh-text-3)' : 'var(--sh-accent)', cursor: disabled ? 'not-allowed' : 'pointer', font: 'var(--sh-font-12)', padding: '0' },
+          onClick: () => { if (!disabled) handlers.onNewBranch(node.project, node.agent); },
         }, node.emptyAction),
       );
     }
@@ -21239,6 +21342,12 @@ window.__ModuleLoader__.load({
         onSelect: typeof handlers.onSelect === 'function' ? handlers.onSelect : noop,
         onNewBranch: typeof handlers.onNewBranch === 'function' ? handlers.onNewBranch : noop,
         onNewSession: typeof handlers.onNewSession === 'function' ? handlers.onNewSession : noop,
+        // 0040：只有壳侧栏槽会传 onHistory（DSH 树头不出现新入口，既有行为不变）。
+        onHistory: typeof handlers.onHistory === 'function' ? handlers.onHistory : null,
+        // 0040：壳侧栏的树头用图标键（历史 / 新建）；DSH 树头保持原来的文字「+ 新建会话」。
+        shellTree: handlers.shellTree === true,
+        // 0040：壳侧栏里树根填满宽度；DSH 不传，保持固定 264。
+        fillWidth: handlers.fillWidth === true,
         onMenu: typeof handlers.onMenu === 'function' ? handlers.onMenu : noop,
         onRename: typeof handlers.onRename === 'function' ? handlers.onRename : noop,
         // 点击行清掉改名/关闭失败竖条（UI §9.4「保留到该行下一次被点击」）、toast 的动作。
@@ -21275,17 +21384,40 @@ window.__ModuleLoader__.load({
       };
       const t = bound.t;
       const rows = [];
-      // 树头（UI §4.2）：标题 + [+ 新建] + [历史]。主机未运行或整树只读时入口禁用
-      // （UI §4.4「主机未运行」/ §11.8 崩溃只读）。
+      // 树头（UI §4.2）：标题 + [历史] + [新建会话]。主机未运行或整树只读时入口禁用
+      // （UI §4.4「主机未运行」/ §11.8 崩溃只读）。「历史」只在壳侧栏槽传入 `onHistory`
+      // 时出现——DSH 的树头保持原样。
       const readOnly = bound.readOnly;
       const hostRunning = handlers.hostRunning !== false && !readOnly;
-      rows.push(h('div', {
-        key: 'sh-tree-head',
-        className: 'sh-tree-head',
-        style: { display: 'flex', alignItems: 'center', gap: '6px', height: `${TREE_METRICS.header}px`, padding: '0 8px' },
-      },
-        h('span', { key: 'title', style: { flex: '1', color: 'var(--sh-text-2)' } }, t('treeTitle')),
-        h('button', {
+      const headTitle = h('span', {
+        key: 'title',
+        style: { flex: '1', minWidth: '0', color: 'var(--sh-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      }, t('treeTitle'));
+      const headChildren = [];
+      if (bound.shellTree) {
+        if (bound.onHistory !== null) {
+          headChildren.push(treeHeadButton(h, {
+            key: 'history',
+            action: 'history',
+            label: t('historyShort'),
+            title: hostRunning ? t('historyHeading') : t('treeHistoryUnavailable'),
+            enabled: hostRunning,
+            onClick: bound.onHistory,
+            children: h(HistoryGlyph, { size: 14 }),
+          }));
+        }
+        headChildren.push(treeHeadButton(h, {
+          key: 'new',
+          action: 'new-session',
+          label: t('newSession'),
+          title: hostRunning ? t('newSession') : t('treeHostNotRunning'),
+          enabled: hostRunning,
+          onClick: bound.onNewSession,
+          children: h(PlusGlyph, { size: 14 }),
+        }));
+      } else {
+        // DSH 的树头保持原样：文字入口「+ 新建会话」（入口与文案都不变）。
+        headChildren.push(h('button', {
           key: 'new',
           type: 'button',
           className: 'sh-tree-new',
@@ -21295,7 +21427,15 @@ window.__ModuleLoader__.load({
           disabled: !hostRunning,
           style: { border: 'none', background: 'transparent', color: hostRunning ? 'var(--sh-accent)' : 'var(--sh-text-3)', cursor: hostRunning ? 'pointer' : 'not-allowed', font: 'inherit' },
           onClick: () => bound.onNewSession(),
-        }, t('treeNewSession')),
+        }, t('treeNewSession')));
+      }
+      rows.push(h('div', {
+        key: 'sh-tree-head',
+        className: 'sh-tree-head',
+        style: { display: 'flex', alignItems: 'center', gap: '6px', height: `${TREE_METRICS.header}px`, padding: '0 8px' },
+      },
+        headTitle,
+        ...headChildren,
       ));
       // B3：首帧基线未到（loading/connecting）画 6 行骨架，不落空态卡（空态只属于 `empty`）。
       if (bound.skeleton) {
@@ -21315,7 +21455,7 @@ window.__ModuleLoader__.load({
           'aria-label': t('treeTitle'),
           'data-sh-tree': 'true',
           'data-sh-tree-skeleton': 'true',
-          style: { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` },
+          style: treeListStyle(bound.fillWidth),
         }, ...rows);
       }
       // 共享行序里会话行不带"属于哪一层"的信息，所以按「当前是否在未分类行之下」推一次；
@@ -21348,8 +21488,8 @@ window.__ModuleLoader__.load({
           expandable: node.expandable,
           onClick: () => { if (node.expandable) bound.onToggle(node.nodeKey); },
           children: [
-            h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, node.expandable ? (node.expanded ? '▾' : '▸') : ''),
-            h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, node.type === 'uncategorized' ? '▤' : '▣'),
+            h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, node.expandable ? (node.expanded ? h(ChevronGlyph, { size: 12 }) : h(ChevronRightGlyph, { size: 12 })) : null),
+            h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, node.type === 'uncategorized' ? h(UncategorizedGlyph, { size: 14 }) : h(ProjectGlyph, { size: 14 })),
             h('span', { key: 'label', className: 'sh-tree-label', style: { ...TREE_STYLE.label, font: 'var(--sh-font-13-strong)' }, title: node.label }, node.label),
             h('span', { key: 'count', className: 'sh-tree-count', style: TREE_STYLE.count }, String(node.count)),
             node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', style: TREE_STYLE.unreadDot }) : null,
@@ -21369,7 +21509,7 @@ window.__ModuleLoader__.load({
                 if (node.type === 'uncategorized') bound.onUncatMenu();
                 else bound.onMenu(node);
               },
-            }, '⋯'),
+            }, h(MoreGlyph, { size: 14 })),
           ],
         }));
         // U30：未分类行下方的清空菜单（开着的唯一一份；点菜单项走控制器，弹层随后由快照接管）。
@@ -21405,9 +21545,10 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'sh-tree-empty-new',
             'data-sh-tree-action': 'new-session-empty',
-            disabled: readOnly,
-            style: { justifySelf: 'start', border: 'none', background: 'transparent', color: 'var(--sh-accent)', cursor: 'pointer', font: 'inherit', padding: '0' },
-            onClick: () => bound.onNewSession(),
+            title: hostRunning ? undefined : t('treeHostNotRunning'),
+            disabled: !hostRunning,
+            style: { justifySelf: 'start', border: 'none', background: 'transparent', color: hostRunning ? 'var(--sh-accent)' : 'var(--sh-text-3)', cursor: hostRunning ? 'pointer' : 'not-allowed', font: 'inherit', padding: '0' },
+            onClick: () => { if (hostRunning) bound.onNewSession(); },
           }, t('treeNewSessionAction')),
         ));
       }
@@ -21416,7 +21557,7 @@ window.__ModuleLoader__.load({
         role: 'tree',
         'aria-label': t('treeTitle'),
         'data-sh-tree': 'true',
-        style: { ...TREE_STYLE.list, width: `${TREE_METRICS.width}px` },
+        style: treeListStyle(bound.fillWidth),
       }, ...rows, renderRenameToasts(h, bound.rename?.toasts, {
         t,
         onDismiss: bound.onDismissToast,
@@ -24338,6 +24479,12 @@ window.__ModuleLoader__.load({
         // U26：三个入口都落到同一个弹层；面板（会话页槽）负责把它画出来。
         onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(treeSeam); },
         onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, start); },
+        // 0040：壳树头的「历史」入口 → 现有 P9 历史浏览器（与面板里的历史入口同一个模型方法）。
+        // 只在壳槽传；DSH 的树头没有这个入口，行为不变。
+        onHistory: () => logModel.openHistoryBrowser(),
+        // 0040：壳侧栏的树头用图标键，树根填满侧栏；DSH 两样都不传，保持原样。
+        shellTree: true,
+        fillWidth: true,
         // U30：未分类 ⋯ 的两条接线（同上，判据唯一来源在模型层）。
         onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
         uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
@@ -24445,7 +24592,7 @@ window.__ModuleLoader__.load({
           if (surface === null) return;
           void surface.refresh().then(() => surface.enter('power'));
         },
-      }, '⏻');
+      }, h(PowerGlyph, { size: 16 }));
     }
 
     /**
@@ -24621,8 +24768,12 @@ window.__ModuleLoader__.load({
         // B3：顶栏 chip 由接线状态驱动，不许永远停在「正在启动主机…」。
         if (shellChrome === null || shellSeam === null) return undefined;
         shellChrome.setHostChip(shellView.chipState, shellView.chipLabel);
+        // 0040：折叠键的标题也走同一个注入的 `t`（壳宿主只存字符串，不判语言）。
+        if (typeof shellChrome.setSidebarLabels === 'function') {
+          shellChrome.setSidebarLabels(t('collapseSidebar'), t('expandSidebar'));
+        }
         return undefined;
-      }, [shellChrome, shellSeam, shellView.chipState, shellView.chipLabel]);
+      }, [shellChrome, shellSeam, shellView.chipState, shellView.chipLabel, t]);
       const logRefs = useRefSafe(null);
       const cliRefs = useRefSafe(null);
       const composerRefs = useRefSafe(null);
@@ -24739,7 +24890,7 @@ window.__ModuleLoader__.load({
         // 把容器下移到这一层，浮层本体留在它外面：其余弹层的行为不变，关主机那张卡回到视口居中。
         h('div', { className: 'dsl-panel-inner' },
         h('div', { className: appClasses.join(' ') },
-          renderAppbar(t, logSnapshot, logModel),
+          renderAppbar(t, logSnapshot, logModel, { showRailToggle: !shellTreeSeparate }),
           // U29：P0 顶栏 ⏻（UI §4.1 / F9 步 1）。`starting` 禁用；`error/stopped` 进 P12，不开 P6。
           // U33 B1：壳三段式挂载时 ⏻ 在 `shell.quit` 槽，这里不再画第二个。
           quittingSurface === null || shellQuitSeparate
