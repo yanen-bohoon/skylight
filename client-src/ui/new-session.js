@@ -800,8 +800,6 @@ const SHEET_STYLE = Object.freeze({
   body: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '12px 16px', overflow: 'auto', minHeight: '0' },
   row: { display: 'grid', gridTemplateColumns: '96px 1fr', alignItems: 'center', gap: '8px' },
   label: { color: 'var(--sh-text-2)', font: 'var(--sh-font-12)' },
-  input: { height: '28px', padding: '0 8px', borderRadius: '6px', border: '.5px solid var(--sh-border-2)', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', font: 'inherit' },
-  inputInvalid: { borderColor: 'var(--sh-danger)' },
   fieldError: { color: 'var(--sh-danger)', font: 'var(--sh-font-12)' },
   banner: { padding: '8px 10px', borderRadius: '8px', background: 'var(--sh-bg-1)', boxShadow: 'inset 2px 0 0 var(--sh-danger)', color: 'var(--sh-text-1)', font: 'var(--sh-font-12)' },
   typeCard: { flex: '1', minHeight: '48px', borderRadius: '8px', border: '.5px solid var(--sh-border-2)', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', cursor: 'pointer', font: 'inherit' },
@@ -824,8 +822,8 @@ function inputOf(h, snapshot, actions, key, extra = {}) {
   return h('input', {
     key,
     id: `sh-new-${key}`,
-    className: 'sh-input',
-    style: { ...SHEET_STYLE.input, ...(invalid ? SHEET_STYLE.inputInvalid : {}) },
+    // 0039：尺寸/圆角/底色/边框/hover/disabled 走壳级 .sh-input（与设置弹层同款）。
+    className: invalid ? 'sh-input sh-input-invalid' : 'sh-input',
     value: snapshot.form[key] ?? '',
     disabled: snapshot.submitting === true,
     'data-sh-new-input': key,
@@ -839,8 +837,7 @@ function selectOf(h, snapshot, actions, key, options, extra = {}) {
   return h('select', {
     key,
     id: `sh-new-${key}`,
-    className: 'sh-select',
-    style: { ...SHEET_STYLE.input, ...(invalid ? SHEET_STYLE.inputInvalid : {}) },
+    className: invalid ? 'sh-select sh-input-invalid' : 'sh-select',
     value: String(snapshot.form[key] ?? ''),
     disabled: snapshot.submitting === true,
     'data-sh-new-select': key,
@@ -1041,7 +1038,6 @@ export function renderNewSessionSheet(snapshot, context = {}) {
           key: 's',
           id: 'sh-new-branch',
           className: 'sh-select',
-          style: SHEET_STYLE.input,
           value: branchValueOf(form),
           disabled: snapshot.submitting === true,
           'data-sh-new-branch': 'true',
