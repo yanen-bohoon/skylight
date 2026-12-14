@@ -6,7 +6,9 @@
 
 通过。MCP（`mcp/proxy.mjs`）调用 `serial_open` 打开间歇会话后，**真壳窗口**（Electron `shell/main.mjs`，
 标题 `dsh-io-workbench`）的会话树**实时**出现该会话：项目分组、会话名称、AI 徽标、P2 面板同帧更新；
-MCP `serial_close` 后树实时回到空态；再次打开再次实时出现。全量测试 1533 项、0 失败。
+设备上线后面板**看到与 MCP `serial_read` 同一批行**（98 行，`RX 810 B/s`，`gpio:`/`BSP_POWER`/
+`BSP_THERMAL` 序列），并显示 `Device offline (expected)` 等设备再次离线；MCP `serial_close` 后树实时
+回到空态；再次打开再次实时出现。全量测试 1533 项、0 失败。
 
 ## 现象（owner 报告）
 
@@ -46,6 +48,10 @@ MCP `serial_close` 后树实时回到空态；再次打开再次实时出现。�
 ## 证据
 
 - 真窗口截图（打开后实时出现）：`deliverables/evidence/u64-mcp-session-live.png`
+- 真窗口截图（输出行与 MCP 同源）：`deliverables/evidence/u64-mcp-session-output.png`
+  —— 面板 98 行、`RX 810 B/s`；同一时刻 MCP `serial_read` 返回
+  `设备重新上线，路径 COM20 → COM20` → `BSP_POWER: 3.3V_TEMP Power Rail -> ON` →
+  `BSP_THERMAL: SPI frame OK, 10080 bytes` → …（行内容一致）。
 - MCP 返回：`serial-log-1 / 间歇COM20 / project=C:\Users\Administrator\Documents\projects\dsh-io-workbench /
   state=open / presence=offline`；关闭后树空；`serial-log-2` 重开再次实时出现。
 - 全量：`node --test --test-isolation=none "test/*.test.mjs"` → tests 1533 / pass 1528 / fail 0 / skipped 5。
