@@ -985,8 +985,12 @@ function SerialLogPanel(props) {
   const workspaceClasses = shellTreeSeparate ? 'dsl-workspace dsl-workspace-solo' : 'dsl-workspace';
   // 退出中：整块不透明 55% 且不吃指针事件（UI §4.1 P0「只读」）；弹层浮在上面，它的按钮仍可点。
   if (quitting) appClasses.push('dsl-quitting');
+  const panelClasses = ['dsl-panel'];
+  // 0039：壳模式标记。面板的设置/过滤/归档/历史/查看器/黑名单 sheet 由它拿到视口级遮罩
+  // （样式在 shell/window.html）；DSH 形态没有这个类，遮罩仍是面板内的 absolute。
+  if (shellSeam !== null) panelClasses.push('dsl-shell');
   return h('section', {
-    className: 'dsl-panel',
+    className: panelClasses.join(' '),
     'aria-label': t('title'),
     'data-dsl-send-mode': logSnapshot.sendMode,
     'data-dsl-quitting': quitting ? 'true' : undefined,
@@ -1079,13 +1083,16 @@ function SerialLogPanel(props) {
             composerRefs: composerRefs.current,
           }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null),
       ),
-      renderSettingsSheet(t, logSnapshot, logModel),
-      renderFilterSheet(t, logSnapshot, logModel),
-      renderArchiveSheet(t, logSnapshot, logModel),
-      renderHistoryBrowser(t, logSnapshot, logModel),
-      renderLogViewer(t, logSnapshot, logModel),
-      ),
     ),
+    ),
+    // 0039：设置/过滤/归档/历史/查看器 sheet（黑名单嵌在设置里）挂在 `.dsl-panel-inner`
+    // **之外**——容器查询的包含块不再限制它们。壳模式下遮罩由 `.dsl-shell` 提升到视口级；
+    // DSH 形态仍是 `.dsl-panel` 内的 absolute 遮罩，范围与改动前一致（只盖面板）。
+    renderSettingsSheet(t, logSnapshot, logModel),
+    renderFilterSheet(t, logSnapshot, logModel),
+    renderArchiveSheet(t, logSnapshot, logModel),
+    renderHistoryBrowser(t, logSnapshot, logModel),
+    renderLogViewer(t, logSnapshot, logModel),
     // U36 K7：P3 也是整页浮层（C15）。和 P6/P12 一样挂在 `.dsl-panel-inner` **之外**——
     // fixed 的包含块是视口，480px 卡片才会按 §4.4 居中、距顶 12vh，遮罩也覆盖整窗。
     newSessionSnapshot !== null && newSessionSnapshot.open === true

@@ -449,14 +449,6 @@ const UNCAT_PRUNE_STYLE = Object.freeze({
     alignItems: 'center',
     gap: '8px',
   },
-  dangerRetry: {
-    border: 'none',
-    background: 'transparent',
-    color: 'var(--sh-danger)',
-    cursor: 'pointer',
-    font: 'inherit',
-    padding: '0',
-  },
   foot: {
     display: 'flex',
     justifyContent: 'flex-end',
@@ -464,21 +456,6 @@ const UNCAT_PRUNE_STYLE = Object.freeze({
     padding: '12px 16px',
     borderTop: '.5px solid var(--sh-border-1)',
   },
-  button: {
-    padding: '5px 14px',
-    borderRadius: '6px',
-    border: '.5px solid var(--sh-border-2)',
-    background: 'var(--sh-bg-2)',
-    color: 'var(--sh-text-1)',
-    cursor: 'pointer',
-    font: 'var(--sh-font-12)',
-  },
-  buttonDanger: {
-    background: 'var(--sh-danger)',
-    borderColor: 'var(--sh-danger)',
-    color: '#FFFFFF',
-  },
-  buttonDisabled: { opacity: '.5', cursor: 'not-allowed' },
   pill: {
     flex: '0 0 auto',
     padding: '0 6px',
@@ -598,8 +575,8 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
       onRetry !== null ? h('button', {
         key: 'retry',
         type: 'button',
+        className: 'sh-btn sh-btn-danger sh-btn-small',
         'data-sh-uncat-retry': 'stats',
-        style: UNCAT_PRUNE_STYLE.dangerRetry,
         onClick: () => onRetry(),
       }, t('retry')) : null);
   } else if (status === 'failed') {
@@ -614,8 +591,8 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
       onRetry !== null ? h('button', {
         key: 'retry',
         type: 'button',
+        className: 'sh-btn sh-btn-danger sh-btn-small',
         'data-sh-uncat-retry': 'prune',
-        style: UNCAT_PRUNE_STYLE.dangerRetry,
         onClick: () => onRetry(),
       }, t('retry')) : null);
   } else if (status === 'partial') {
@@ -629,8 +606,8 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
       onRetry !== null ? h('button', {
         key: 'retry',
         type: 'button',
+        className: 'sh-btn sh-btn-danger sh-btn-small',
         'data-sh-uncat-retry': 'prune',
-        style: UNCAT_PRUNE_STYLE.dangerRetry,
         onClick: () => onRetry(),
       }, t('retry')) : null);
   }
@@ -682,7 +659,6 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
           className: 'sh-btn',
           'data-sh-uncat-cancel': 'true',
           disabled: pruning,
-          style: { ...UNCAT_PRUNE_STYLE.button, ...(pruning ? UNCAT_PRUNE_STYLE.buttonDisabled : {}) },
           onClick: () => {
             if (onCancel !== null) onCancel();
           },
@@ -690,15 +666,10 @@ export function renderUncatPruneSheet(h, snapshot, handlers = {}) {
         h('button', {
           key: 'confirm',
           type: 'button',
-          className: 'sh-btn sh-uncat-confirm',
+          className: 'sh-btn sh-btn-danger sh-uncat-confirm',
           'data-sh-uncat-confirm': 'true',
           // 无内容/统计未到/清理中都不能再点（UI §4.8 状态表）；失败/部分失败的重试走错误条。
           disabled: confirmDisabled,
-          style: {
-            ...UNCAT_PRUNE_STYLE.button,
-            ...UNCAT_PRUNE_STYLE.buttonDanger,
-            ...(confirmDisabled ? UNCAT_PRUNE_STYLE.buttonDisabled : {}),
-          },
           onClick: () => {
             if (confirmDisabled || onPrune === null) return;
             onPrune();

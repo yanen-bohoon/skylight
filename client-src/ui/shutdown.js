@@ -427,6 +427,9 @@ const STYLE = Object.freeze({
     alignItems: 'center',
     justifyContent: 'center',
     background: 'rgba(0,0,0,.48)',
+    // 0039：面板的设置/过滤/归档/历史/查看器 sheet 也抬到了 dialog 层；P6/P12 与它们同层
+    // 且排在面板之后，谁后开谁在上面（弹层之间不再互相盖住）。
+    zIndex: 'var(--sh-z-dialog, 30)',
   },
   // 退出中遮罩不可点（UI §4.7）：光标也表明"只能等"。
   overlayLocked: { cursor: 'progress' },

@@ -501,6 +501,8 @@ window.__ModuleLoader__.load({
       sessionCount: '{count} 个会话',
       historyHeading: '历史会话',
       historyShort: '历史',
+      historyFilterOnly: '仅显示 {label}',
+      historyShowAll: '显示全部',
       reusableDevices: '设备管理',
       noDevices: '暂无设备',
       resizeRail: '拖动调整上下区域高度',
@@ -1068,6 +1070,8 @@ window.__ModuleLoader__.load({
       sessionCount: '{count} sessions',
       historyHeading: 'History',
       historyShort: 'History',
+      historyFilterOnly: 'Showing only {label}',
+      historyShowAll: 'Show all',
       reusableDevices: 'Device management',
       noDevices: 'No devices',
       resizeRail: 'Drag to resize the two sections',
@@ -18165,6 +18169,11 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** 归档键的显示名走语言接缝：未分类用与树同一枚键，其余项目名原样。 */
+    function historyKeyLabel(projectKey, t) {
+      return projectKey === UNCATEGORIZED_PROJECT_KEY ? t('treeUncategorized') : archiveKeyLabel(projectKey);
+    }
+
     function renderHistoryBrowser(t, snapshot, logModel) {
       const browser = snapshot.historyBrowser;
       if (browser === null || typeof browser !== 'object' || browser.open !== true) return null;
@@ -18287,18 +18296,21 @@ window.__ModuleLoader__.load({
                   'data-dsl-history-filter': browser.filter,
                   style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', font: 'var(--sh-font-12)', color: 'var(--sh-text-2)' },
                 },
-                  h('span', null, `仅显示 ${archiveKeyLabel(browser.filter)}`),
+                  h('span', null, t('historyFilterOnly', { label: historyKeyLabel(browser.filter, t) })),
                   h('button', {
                     type: 'button',
                     className: 'dsl-btn dsl-history-filter-clear',
                     'data-dsl-history-filter-clear': 'true',
                     onClick: () => logModel.clearHistoryProjectFilter?.(),
-                  }, '显示全部')),
+                  }, t('historyShowAll'))),
               entries.length === 0
                 ? h('div', { className: 'dsl-history-empty' }, t('noArchivedSessions'))
-                // 分组与「未分类」显示名只在模型层拼（`historyGroupsOf`），界面照抄。
+                // 分组与显示名由模型层给出；未分类那一组的名字换成语直接缝的键（与树同名）。
                 : (typeof logModel.historyGroups === 'function' ? logModel.historyGroups() : historyGroupsOf(entries, browser.filter))
-                  .map(group => renderHistoryGroup(group.label, group.entries)),
+                  .map(group => renderHistoryGroup(
+                    group.key === UNCATEGORIZED_PROJECT_KEY ? t('treeUncategorized') : group.label,
+                    group.entries,
+                  )),
             ),
             h('div', { className: 'dsl-history-detail' },
               h('div', { className: 'dsl-history-detail-head' },
@@ -22757,8 +22769,6 @@ window.__ModuleLoader__.load({
       body: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '12px 16px', overflow: 'auto', minHeight: '0' },
       row: { display: 'grid', gridTemplateColumns: '96px 1fr', alignItems: 'center', gap: '8px' },
       label: { color: 'var(--sh-text-2)', font: 'var(--sh-font-12)' },
-      input: { height: '28px', padding: '0 8px', borderRadius: '6px', border: '.5px solid var(--sh-border-2)', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', font: 'inherit' },
-      inputInvalid: { borderColor: 'var(--sh-danger)' },
       fieldError: { color: 'var(--sh-danger)', font: 'var(--sh-font-12)' },
       banner: { padding: '8px 10px', borderRadius: '8px', background: 'var(--sh-bg-1)', boxShadow: 'inset 2px 0 0 var(--sh-danger)', color: 'var(--sh-text-1)', font: 'var(--sh-font-12)' },
       typeCard: { flex: '1', minHeight: '48px', borderRadius: '8px', border: '.5px solid var(--sh-border-2)', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', cursor: 'pointer', font: 'inherit' },
@@ -22781,8 +22791,8 @@ window.__ModuleLoader__.load({
       return h('input', {
         key,
         id: `sh-new-${key}`,
-        className: 'sh-input',
-        style: { ...SHEET_STYLE.input, ...(invalid ? SHEET_STYLE.inputInvalid : {}) },
+        // 0039：尺寸/圆角/底色/边框/hover/disabled 走壳级 .sh-input（与设置弹层同款）。
+        className: invalid ? 'sh-input sh-input-invalid' : 'sh-input',
         value: snapshot.form[key] ?? '',
         disabled: snapshot.submitting === true,
         'data-sh-new-input': key,
@@ -22796,8 +22806,7 @@ window.__ModuleLoader__.load({
       return h('select', {
         key,
         id: `sh-new-${key}`,
-        className: 'sh-select',
-        style: { ...SHEET_STYLE.input, ...(invalid ? SHEET_STYLE.inputInvalid : {}) },
+        className: invalid ? 'sh-select sh-input-invalid' : 'sh-select',
         value: String(snapshot.form[key] ?? ''),
         disabled: snapshot.submitting === true,
         'data-sh-new-select': key,
@@ -22998,7 +23007,6 @@ window.__ModuleLoader__.load({
               key: 's',
               id: 'sh-new-branch',
               className: 'sh-select',
-              style: SHEET_STYLE.input,
               value: branchValueOf(form),
               disabled: snapshot.submitting === true,
               'data-sh-new-branch': 'true',
@@ -23490,6 +23498,9 @@ window.__ModuleLoader__.load({
         alignItems: 'center',
         justifyContent: 'center',
         background: 'rgba(0,0,0,.48)',
+        // 0039：面板的设置/过滤/归档/历史/查看器 sheet 也抬到了 dialog 层；P6/P12 与它们同层
+        // 且排在面板之后，谁后开谁在上面（弹层之间不再互相盖住）。
+        zIndex: 'var(--sh-z-dialog, 30)',
       },
       // 退出中遮罩不可点（UI §4.7）：光标也表明"只能等"。
       overlayLocked: { cursor: 'progress' },
@@ -24841,8 +24852,12 @@ window.__ModuleLoader__.load({
       const workspaceClasses = shellTreeSeparate ? 'dsl-workspace dsl-workspace-solo' : 'dsl-workspace';
       // 退出中：整块不透明 55% 且不吃指针事件（UI §4.1 P0「只读」）；弹层浮在上面，它的按钮仍可点。
       if (quitting) appClasses.push('dsl-quitting');
+      const panelClasses = ['dsl-panel'];
+      // 0039：壳模式标记。面板的设置/过滤/归档/历史/查看器/黑名单 sheet 由它拿到视口级遮罩
+      // （样式在 shell/window.html）；DSH 形态没有这个类，遮罩仍是面板内的 absolute。
+      if (shellSeam !== null) panelClasses.push('dsl-shell');
       return h('section', {
-        className: 'dsl-panel',
+        className: panelClasses.join(' '),
         'aria-label': t('title'),
         'data-dsl-send-mode': logSnapshot.sendMode,
         'data-dsl-quitting': quitting ? 'true' : undefined,
@@ -24935,13 +24950,16 @@ window.__ModuleLoader__.load({
                 composerRefs: composerRefs.current,
               }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null),
           ),
-          renderSettingsSheet(t, logSnapshot, logModel),
-          renderFilterSheet(t, logSnapshot, logModel),
-          renderArchiveSheet(t, logSnapshot, logModel),
-          renderHistoryBrowser(t, logSnapshot, logModel),
-          renderLogViewer(t, logSnapshot, logModel),
-          ),
         ),
+        ),
+        // 0039：设置/过滤/归档/历史/查看器 sheet（黑名单嵌在设置里）挂在 `.dsl-panel-inner`
+        // **之外**——容器查询的包含块不再限制它们。壳模式下遮罩由 `.dsl-shell` 提升到视口级；
+        // DSH 形态仍是 `.dsl-panel` 内的 absolute 遮罩，范围与改动前一致（只盖面板）。
+        renderSettingsSheet(t, logSnapshot, logModel),
+        renderFilterSheet(t, logSnapshot, logModel),
+        renderArchiveSheet(t, logSnapshot, logModel),
+        renderHistoryBrowser(t, logSnapshot, logModel),
+        renderLogViewer(t, logSnapshot, logModel),
         // U36 K7：P3 也是整页浮层（C15）。和 P6/P12 一样挂在 `.dsl-panel-inner` **之外**——
         // fixed 的包含块是视口，480px 卡片才会按 §4.4 居中、距顶 12vh，遮罩也覆盖整窗。
         newSessionSnapshot !== null && newSessionSnapshot.open === true
@@ -26260,14 +26278,6 @@ window.__ModuleLoader__.load({
         alignItems: 'center',
         gap: '8px',
       },
-      dangerRetry: {
-        border: 'none',
-        background: 'transparent',
-        color: 'var(--sh-danger)',
-        cursor: 'pointer',
-        font: 'inherit',
-        padding: '0',
-      },
       foot: {
         display: 'flex',
         justifyContent: 'flex-end',
@@ -26275,21 +26285,6 @@ window.__ModuleLoader__.load({
         padding: '12px 16px',
         borderTop: '.5px solid var(--sh-border-1)',
       },
-      button: {
-        padding: '5px 14px',
-        borderRadius: '6px',
-        border: '.5px solid var(--sh-border-2)',
-        background: 'var(--sh-bg-2)',
-        color: 'var(--sh-text-1)',
-        cursor: 'pointer',
-        font: 'var(--sh-font-12)',
-      },
-      buttonDanger: {
-        background: 'var(--sh-danger)',
-        borderColor: 'var(--sh-danger)',
-        color: '#FFFFFF',
-      },
-      buttonDisabled: { opacity: '.5', cursor: 'not-allowed' },
       pill: {
         flex: '0 0 auto',
         padding: '0 6px',
@@ -26409,8 +26404,8 @@ window.__ModuleLoader__.load({
           onRetry !== null ? h('button', {
             key: 'retry',
             type: 'button',
+            className: 'sh-btn sh-btn-danger sh-btn-small',
             'data-sh-uncat-retry': 'stats',
-            style: UNCAT_PRUNE_STYLE.dangerRetry,
             onClick: () => onRetry(),
           }, t('retry')) : null);
       } else if (status === 'failed') {
@@ -26425,8 +26420,8 @@ window.__ModuleLoader__.load({
           onRetry !== null ? h('button', {
             key: 'retry',
             type: 'button',
+            className: 'sh-btn sh-btn-danger sh-btn-small',
             'data-sh-uncat-retry': 'prune',
-            style: UNCAT_PRUNE_STYLE.dangerRetry,
             onClick: () => onRetry(),
           }, t('retry')) : null);
       } else if (status === 'partial') {
@@ -26440,8 +26435,8 @@ window.__ModuleLoader__.load({
           onRetry !== null ? h('button', {
             key: 'retry',
             type: 'button',
+            className: 'sh-btn sh-btn-danger sh-btn-small',
             'data-sh-uncat-retry': 'prune',
-            style: UNCAT_PRUNE_STYLE.dangerRetry,
             onClick: () => onRetry(),
           }, t('retry')) : null);
       }
@@ -26493,7 +26488,6 @@ window.__ModuleLoader__.load({
               className: 'sh-btn',
               'data-sh-uncat-cancel': 'true',
               disabled: pruning,
-              style: { ...UNCAT_PRUNE_STYLE.button, ...(pruning ? UNCAT_PRUNE_STYLE.buttonDisabled : {}) },
               onClick: () => {
                 if (onCancel !== null) onCancel();
               },
@@ -26501,15 +26495,10 @@ window.__ModuleLoader__.load({
             h('button', {
               key: 'confirm',
               type: 'button',
-              className: 'sh-btn sh-uncat-confirm',
+              className: 'sh-btn sh-btn-danger sh-uncat-confirm',
               'data-sh-uncat-confirm': 'true',
               // 无内容/统计未到/清理中都不能再点（UI §4.8 状态表）；失败/部分失败的重试走错误条。
               disabled: confirmDisabled,
-              style: {
-                ...UNCAT_PRUNE_STYLE.button,
-                ...UNCAT_PRUNE_STYLE.buttonDanger,
-                ...(confirmDisabled ? UNCAT_PRUNE_STYLE.buttonDisabled : {}),
-              },
               onClick: () => {
                 if (confirmDisabled || onPrune === null) return;
                 onPrune();

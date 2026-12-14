@@ -5,6 +5,7 @@
 import { formatHostTime, parseAnsiSegments } from '../lib/model-helpers.js';
 import { SETTINGS_DEFAULTS } from '../lib/settings-constants.js';
 import { VIEWER_SOURCES, archiveKeyLabel } from '../model/archive-viewer-model.js';
+import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { historyGroupsOf } from '../model/history-browser-model.js';
 import { sshAttributionColors } from '../model/ssh-terminal-viewport.js';
 import { CloseGlyph, FilterGlyph, HistoryGlyph, SettingsGlyph } from './glyphs.js';
@@ -678,6 +679,11 @@ function renderHistorySerialLog(entry, t, hex = false) {
   );
 }
 
+/** 归档键的显示名走语言接缝：未分类用与树同一枚键，其余项目名原样。 */
+function historyKeyLabel(projectKey, t) {
+  return projectKey === UNCATEGORIZED_PROJECT_KEY ? t('treeUncategorized') : archiveKeyLabel(projectKey);
+}
+
 export function renderHistoryBrowser(t, snapshot, logModel) {
   const browser = snapshot.historyBrowser;
   if (browser === null || typeof browser !== 'object' || browser.open !== true) return null;
@@ -800,18 +806,21 @@ export function renderHistoryBrowser(t, snapshot, logModel) {
               'data-dsl-history-filter': browser.filter,
               style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', font: 'var(--sh-font-12)', color: 'var(--sh-text-2)' },
             },
-              h('span', null, `仅显示 ${archiveKeyLabel(browser.filter)}`),
+              h('span', null, t('historyFilterOnly', { label: historyKeyLabel(browser.filter, t) })),
               h('button', {
                 type: 'button',
                 className: 'dsl-btn dsl-history-filter-clear',
                 'data-dsl-history-filter-clear': 'true',
                 onClick: () => logModel.clearHistoryProjectFilter?.(),
-              }, '显示全部')),
+              }, t('historyShowAll'))),
           entries.length === 0
             ? h('div', { className: 'dsl-history-empty' }, t('noArchivedSessions'))
-            // 分组与「未分类」显示名只在模型层拼（`historyGroupsOf`），界面照抄。
+            // 分组与显示名由模型层给出；未分类那一组的名字换成语直接缝的键（与树同名）。
             : (typeof logModel.historyGroups === 'function' ? logModel.historyGroups() : historyGroupsOf(entries, browser.filter))
-              .map(group => renderHistoryGroup(group.label, group.entries)),
+              .map(group => renderHistoryGroup(
+                group.key === UNCATEGORIZED_PROJECT_KEY ? t('treeUncategorized') : group.label,
+                group.entries,
+              )),
         ),
         h('div', { className: 'dsl-history-detail' },
           h('div', { className: 'dsl-history-detail-head' },
