@@ -206,6 +206,19 @@ export function helloPayload({ pid, discoveryFile, state = 'running', startedAt 
 }
 
 /**
+ * 拉主机用的 Node 可执行文件。
+ *
+ * 普通 Node 进程里就是它自己。壳（Electron）里 `process.execPath` 是 electron.exe，但
+ * `npm start` 会把系统 node 的路径放进 `npm_node_execpath`——优先用它，主机就是真正的
+ * node.exe（诊断、进程列表与证据都直白）。拿不到时退回 electron.exe + ELECTRON_RUN_AS_NODE。
+ */
+function defaultNodeExecutable() {
+  if (process.versions.electron === undefined) return process.execPath;
+  const npmNode = process.env.npm_node_execpath;
+  return typeof npmNode === 'string' && npmNode !== '' ? npmNode : process.execPath;
+}
+
+/**
  * L3 的 spawn：detached、隐藏窗口、`cwd` = 安装目录，壳开关只有 `--shell=never|auto`。
  *
  * `cwd` 必须是安装目录：主机按相对路径找 `runtime/node.exe`、客户端资源与迁移文件，
@@ -214,8 +227,15 @@ export function helloPayload({ pid, discoveryFile, state = 'running', startedAt 
  */
 export function buildHostSpawn({
   entry = fileURLToPath(new URL('./main.mjs', import.meta.url)),
-  node = process.execPath,
+  node = defaultNodeExecutable(),
   spawn = nodeSpawn,
+  /**
+   * 壳（Electron 主进程）里 `process.execPath` 是 electron.exe：只换可执行文件会让主机变成
+   * 第二个 Electron 应用（不再有 Node 的语义，GUI 进程也可能不退出）。带上
+   * `ELECTRON_RUN_AS_NODE=1` 才是「同一个可执行文件，按 Node 跑」。代理/CLI 在真 node 下
+   * 跑时这一项为 false，命令行与 U39 逐字一致。
+   */
+  electronRunAsNode = process.versions.electron !== undefined && node === process.execPath,
 } = {}) {
   const installDirectory = dirname(fileURLToPath(import.meta.url));
   return ({ shellMode, cwd = installDirectory, env = process.env } = {}) => {
@@ -225,7 +245,8 @@ export function buildHostSpawn({
     const args = Array.isArray(entry) ? [...entry] : [entry];
     return spawn(node, [...args, `--shell=${shellMode}`], {
       cwd,
-      env,
+      // 不改写调用方的 env 对象：接管/等就绪的那一侧还在用它。
+      env: electronRunAsNode ? { ...env, ELECTRON_RUN_AS_NODE: '1' } : env,
       detached: true,
       windowsHide: true,
       // 主机的 stdout/stderr 只用来报启动失败（exit 1 的尾行）；不让它继承启动器的终端。

@@ -42,6 +42,9 @@ function isolatedEnv(home) {
     TMPDIR: home,
     TEMP: home,
     TMP: home,
+    // U40：代理路径的主机会在 ready 后自动拉壳。测试不能让一次 npm test 在桌面开窗口，
+    // 也不能留下没人收的 Electron 进程——自动拉起由 scripts/smoke-shell.mjs 专门验证。
+    IO_WORKBENCH_SHELL_SPAWN: 'never',
   };
 }
 
@@ -189,6 +192,8 @@ test('entry: 真 `node app/main.mjs --shell=never` 发通告、答 /health 与 /
   assert.equal(status.status, 200);
   assert.equal(status.body.ok, true);
   assert.equal(status.body.value.host.state, 'running');
+  // U40：`--shell=never` 的主机没有起窗能力，壳三字段如实为空（没有偷偷拉起一个 Electron）。
+  assert.deepEqual(status.body.value.host.shell, { attached: false, pid: null, windowOpen: false });
 
   const shutdown = await rpc(discovery.url, discovery.token, {
     action: 'host.shutdown',

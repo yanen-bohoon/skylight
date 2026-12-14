@@ -928,6 +928,8 @@ test('lock file: deleted on normal exit, kept on crash, always parseable JSON', 
     migrate: async () => ({ skipped: true, warnings: [] }),
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
+    // 本用例只看锁文件；auto 的 ready 后起壳由 U40 的专门用例验证，这里给空实现避免真开窗口。
+    spawnShell: async () => ({}),
     warn: () => {},
   });
   t.after(() => host.dispose());
@@ -975,6 +977,8 @@ test('shutdown: S4 sends host/stopped before closing sockets and exits 0', async
     migrate: async () => ({ skipped: true, warnings: [] }),
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
+    // auto 的 ready 后起壳不由本用例负责（U40 专门用例覆盖），别真开窗口。
+    spawnShell: async () => ({}),
     warn: () => {},
   });
   t.after(() => host.dispose());

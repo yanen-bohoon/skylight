@@ -10,7 +10,11 @@
   "type": "module",
   "scripts": {
     "test": "node --test --test-isolation=none \"test/*.test.mjs\"",
-    "bench:log-render": "node scripts/bench-log-render.mjs"
+    "bench:log-render": "node scripts/bench-log-render.mjs",
+    "ensure-electron": "node scripts/ensure-electron.mjs",
+    "postinstall": "node scripts/ensure-electron.mjs",
+    "prestart": "node scripts/ensure-electron.mjs",
+    "start": "electron shell/main.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -56,7 +60,7 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "electron": "^45.7.0",
+    "electron": "44.12.2",
     "jsdom": "^25.0.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

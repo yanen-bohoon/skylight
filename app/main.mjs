@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
@@ -17,6 +18,7 @@ import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { resolveSshDataDirectory } from '../host/ssh-storage.js';
+import { createWindowShow } from '../shell/main.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
 
@@ -400,6 +402,55 @@ async function defaultListen({ pipe, url = null, hello }) {
 }
 
 /**
+ * 壳的进程入口：`electron shell/main.mjs`（打包后是应用目录的 main）。主机只把 exe 与入口
+ * 交给它，不复制壳的启动逻辑。
+ */
+const SHELL_ENTRY = fileURLToPath(new URL('../shell/main.mjs', import.meta.url));
+
+/**
+ * 主机侧「拉起一个壳进程」（§4.3 M7、§4.4 A `host.window.show`）。
+ *
+ * 主机有两种跑法：代理/CLI 下是 node，壳拉起的 `--shell=never` 主机则是 ELECTRON_RUN_AS_NODE
+ * 的 electron.exe。前者从 `electron` 包取 exe 路径；后者本身就是 electron.exe，直接复用
+ * `process.execPath`。两条路都**不能**让子进程继承 `ELECTRON_RUN_AS_NODE`——那样壳会以 Node
+ * 模式启动，窗口永远不会出现。
+ */
+async function resolveShellExecutable() {
+  if (process.versions.electron !== undefined) return process.execPath;
+  const electron = await import('electron');
+  const executable = typeof electron?.default === 'string' ? electron.default : '';
+  if (executable === '') {
+    throw new Error('找不到 Electron 可执行文件（`electron` 包不完整，先运行 npm install）');
+  }
+  return executable;
+}
+
+/**
+ * spawn 壳并等到系统**真的接受**了这次启动：`spawn()` 只排队，失败是异步的 `error` 事件
+ * （ENOENT/EACCES），不等它就会把「没拉起来」报成 spawned:true。
+ */
+export async function spawnShellProcess({ spawn = nodeSpawn, env = process.env, executable } = {}) {
+  const command = executable ?? await resolveShellExecutable();
+  const childEnv = { ...env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+  const child = spawn(command, [SHELL_ENTRY, '--shell=auto'], {
+    env: childEnv,
+    detached: true,
+    // 壳有自己的窗口与日志：不让它继承主机的 stdio（detached 后主机退出也不拖住壳）。
+    stdio: 'ignore',
+  });
+  await new Promise((resolve, reject) => {
+    child.once('spawn', resolve);
+    child.once('error', reject);
+  });
+  child.unref?.();
+  return child;
+}
+
+/** 空壳状态：`http.bindings` 还没接好时（启动早期）`host.window.show` 读到的值。 */
+const NO_SHELL_STATE = Object.freeze({ attached: false, pid: null, windowOpen: false });
+
+/**
  * 组合根。
  *
  * 所有可换的东西都从参数进来（迁移、拿锁、管道监听、时钟、spawn），所以测试里一次打桩都不
@@ -418,6 +469,7 @@ export async function createMainHost({
   migrate,
   acquire,
   spawn,
+  spawnShell = spawnShellProcess,
   listen = defaultListen,
   /** 动作面的 HTTP 服务器（U10）：缺省 `createHostServer`，测试可换桩。 */
   createServer,
@@ -456,6 +508,8 @@ export async function createMainHost({
     server: null,
     url: null,
     shutdown: null,
+    /** `--shell=auto` ready 之后那一次 spawn 的结果（测试等它；生产不关心）。 */
+    shellLaunch: null,
   };
   host.shutdown = createHostShutdown({
     registry: host.registry,
@@ -465,6 +519,41 @@ export async function createMainHost({
     warn,
     recordAbandoned: (row) => recordAudit(dataDir, row, now, warn),
   });
+
+  /**
+   * 主机报的壳三字段（`host.status.host.shell`）：`attached` 由 `/events` 的 `client=shell`
+   * 连接数定，`pid`/`windowOpen` 由壳握手时自报。`http.bindings` 要到 ④ 才存在，这里用
+   * 晚绑定的 getter，`host.window.show` 与 ready 后的自动 spawn 都读同一个来源。
+   */
+  let hostShellStatus = () => NO_SHELL_STATE;
+  const readHostShellStatus = () => {
+    try {
+      return hostShellStatus() ?? NO_SHELL_STATE;
+    } catch {
+      return NO_SHELL_STATE;
+    }
+  };
+
+  /**
+   * `--shell=auto` 的起窗能力（§4.3 M7 / §4.4 A）：与壳内那份 `createWindowShow` 是**同一份**
+   * 30s 去抖实现，不复制。契约的跳过条件是 `shell.attached=true` **或** `shell.windowOpen=true`，
+   * 所以 `attached()` 把两个字段一起算上。
+   *
+   * `IO_WORKBENCH_SHELL_SPAWN=never` 只给自动化用：`npm test` 里的代理会真实拉起
+   * `--shell=auto` 的主机，不关掉就会在跑测试的机器上开一个没人收的 Electron 窗口。
+   */
+  const windowShow = shellMode === 'auto' && env.IO_WORKBENCH_SHELL_SPAWN !== 'never'
+    ? createWindowShow({
+      now,
+      warn,
+      shellState: readHostShellStatus,
+      attached: () => {
+        const state = readHostShellStatus();
+        return state.attached === true || state.windowOpen === true;
+      },
+      spawnShell: (options) => spawnShell({ reason: options?.reason ?? 'host-ready' }),
+    })
+    : null;
 
   // ① 迁移：U6 已落盘的入口，本单元只调用。
   if (typeof migrate === 'function') {
@@ -533,11 +622,27 @@ export async function createMainHost({
       // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 对非 shell
       // 客户端已经给 `host/human-only`，关闭中再来的给 `host/shutting-down`——都由 U5 判。
       shutdown: ({ client, reason }) => host.shutdown.request(client, { reason }),
+      // §4.4 A：没注入起窗能力（`--shell=never`）时**不加**这个键——动作层如实回 host/internal。
+      ...(windowShow === null ? {} : {
+        show: async () => {
+          const shown = await windowShow.show();
+          if (shown.ok === false) return shown;
+          const value = shown.value ?? {};
+          // `open` 只对「已经有壳连着」或「这一次刚 spawn 成功」为 true；去抖期没有壳时如实为 false。
+          return {
+            open: value.attached === true || value.spawned === true,
+            spawned: value.spawned === true,
+            attached: value.attached === true,
+          };
+        },
+      }),
     },
     now,
   });
   http.attach?.({ dispatcher: host.dispatcher });
   host.http = http;
+  // ④ 之后主机状态三字段的真实来源：`/events` 的 `client=shell` 连接 + 壳自报的 pid/window。
+  hostShellStatus = () => http.bindings?.hostStatus?.()?.shell ?? NO_SHELL_STATE;
 
   // 启动的后半段（监听 → 通告 → running）作为一个整体收尾：管道 bind 失败（另一个实例
   // 已经赢了这轮竞争）时，前面已经起来的 HTTP 与服务必须关掉——`startPruneTimer` 这类
@@ -566,6 +671,20 @@ export async function createMainHost({
     lockWritten = true;
     host.state = 'running';
     host.events.publish('host.state', { host: { state: 'running', pid: process.pid, startedAt: host.startedAt } });
+    // §4.3 M7：`--shell=auto`（代理/CLI 拉起的主机）ready 之后 **spawn 壳一次**；壳已 attached
+    // 或窗口已开时跳过。异步起，不挡主机对外的可用性；结果留在 `shellLaunch` 供测试等待。
+    if (windowShow !== null) {
+      host.shellLaunch = windowShow.show().then(
+        (shown) => {
+          if (shown?.ok === false) warn(`[host] 自动拉起壳失败：${shown.error?.message ?? ''}`);
+          return shown;
+        },
+        (error) => {
+          warn(`[host] 自动拉起壳失败：${error?.message ?? error}`);
+          return null;
+        },
+      );
+    }
   } catch (error) {
     // bind 就输了的时候 `host.lock.json` 还是别人的线索：只删自己写过的（`removeLock`）。
     await closeShared(host, announcement, logsDir, paths.lockFile, warn, { removeLock: lockWritten });
@@ -648,14 +767,14 @@ function invokedDirectly() {
 const SHELL_SWITCH = '--shell=';
 
 /**
- * 只认 `--shell=never|auto`（缺省 `never`）。别的 `--shell...` 一律报错：猜一个值等于
- * 让 `buildHostSpawn` 的冻结开关（§4.3 L3）在主机侧被悄悄改写。无关参数不看。
+ * 只认 `--shell=never|auto`（缺省 `auto`，§4.3 末句）。别的 `--shell...` 一律报错：猜一个值
+ * 等于让 `buildHostSpawn` 的冻结开关（§4.3 L3）在主机侧被悄悄改写。无关参数不看。
  *
  * @param {string[]} argv
  * @returns {'never'|'auto'}
  */
 function shellModeFrom(argv = []) {
-  let mode = 'never';
+  let mode = 'auto';
   for (const arg of argv) {
     if (typeof arg !== 'string' || !arg.startsWith('--shell')) continue;
     const value = arg.startsWith(SHELL_SWITCH) ? arg.slice(SHELL_SWITCH.length) : null;
