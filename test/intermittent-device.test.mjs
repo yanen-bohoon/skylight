@@ -496,3 +496,152 @@ test('the AI summary reports presence policy, stable id, state, lastSeen, offlin
   assert.match(none, /presencePolicy: none/);
   assert.match(none, /lastSeen: none/);
 });
+
+// ──── Host 契约形状（state/presence 两轴）下的等待设备 ────────────────────────────
+// 实测现场（pid 57752，serial-log-1 / COM20 #1）：Host 的 session/list 报
+// `state: 'open', presence: 'offline', presencePolicy: 'intermittent'`。面板只读 state
+// 会归一成 connected；等待设备期间 Host 又停了 stats 心跳，3 秒后顶部就误报
+// 「数据流已中断 N 秒（收不到 Host 任何帧）……等待不会自己恢复」。
+
+function hostListedIntermittent(overrides = {}) {
+  return {
+    id: 's-intermittent',
+    sessionType: 'serial',
+    path: 'COM20',
+    baudRate: 115200,
+    kind: 'native',
+    stableId: 'USB\\VID_303A&PID_1001',
+    presencePolicy: 'intermittent',
+    state: 'open',
+    presence: 'offline',
+    lastSeen: Date.now() - 5000,
+    offlineSince: Date.now() - 215000,
+    reconnectAttempt: 0,
+    ...overrides,
+  };
+}
+
+function hostListedStrict(overrides = {}) {
+  return {
+    id: 's-strict',
+    sessionType: 'serial',
+    path: 'COM7',
+    baudRate: 115200,
+    kind: 'native',
+    stableId: 'COM7',
+    state: 'open',
+    presence: 'online',
+    ...overrides,
+  };
+}
+
+function streamOf(booted, sessionId) {
+  const socket = booted.sockets.find(item => item.path.includes(`sessionId=${sessionId}`));
+  assert.ok(socket, `missing stream for ${sessionId}`);
+  return socket;
+}
+
+function paneOf(tree, sessionId) {
+  return byClass(tree, 'dsl-pane').find(node => node.props['data-dsl-pane'] === sessionId);
+}
+
+const streamSnapshot = (sessionId, path) => ({
+  type: 'snapshot',
+  session: { id: sessionId, path, baudRate: 115200 },
+  lines: [],
+  droppedLines: 0,
+  streamSeq: 1,
+  streamLines: 0,
+  streamDroppedFrames: 0,
+  streamDroppedLines: 0,
+});
+
+test('间歇设备离线：list 的 presence=offline 归一成等待设备，静默 3 秒不报数据流卡死；严格会话照旧报中断', async () => {
+  const offlineSince = Date.now() - 215000;
+  const router = makeRouter({
+    'serialLog/session/list': {
+      ok: true,
+      value: { sessions: [hostListedIntermittent({ offlineSince }), hostListedStrict()] },
+    },
+  });
+  const booted = await prepare(boot({ router }));
+  booted.logModel.subscribe(() => {});
+
+  // ⅲ 状态对齐：Host 报的是 open+offline 两轴，面板必须读成等待设备而不是已连接。
+  const offline = sessionById(booted.logModel.getSnapshot(), 's-intermittent');
+  assert.equal(offline.state, 'waiting-device');
+  assert.equal(offline.presencePolicy, 'intermittent');
+  assert.equal(offline.error, null);
+  assert.ok(offline.offlineSince <= offlineSince, 'list 报的离线起点要保留');
+  // 红线：严格会话的 state 不受 presence 两轴影响（它掉线是终态 error）。
+  assert.equal(sessionById(booted.logModel.getSnapshot(), 's-strict').state, 'connected');
+
+  // 两条流各先到一帧，静默从这一刻起算（等待设备期间 Host 不再发 stats 心跳）。
+  streamOf(booted, 's-intermittent').message(streamSnapshot('s-intermittent', 'COM20'));
+  streamOf(booted, 's-strict').message(streamSnapshot('s-strict', 'COM7'));
+  assert.equal(sessionById(booted.logModel.getSnapshot(), 's-intermittent').streamSilentMs, 0);
+
+  await sleeps(3400);
+
+  // ⅰ 间歇 + presence offline + 3 秒无帧：等待/自动重连，不出「卡死」横幅。
+  const waiting = sessionById(booted.logModel.getSnapshot(), 's-intermittent');
+  assert.equal(waiting.state, 'waiting-device');
+  assert.equal(waiting.streamSilentMs, 0, '等待设备不算数据流中断');
+  const waitingPane = paneOf(renderPanel(booted, 'zh').tree, 's-intermittent');
+  assert.ok(waitingPane, 'missing pane for s-intermittent');
+  assert.equal(byClass(waitingPane, 'dsl-presence-stream-silent').length, 0);
+  assert.equal(byClass(waitingPane, 'dsl-pane-error').length, 0);
+  const waitingText = flattenText(waitingPane);
+  assert.match(waitingText, /等待设备唤醒/);
+  assert.match(waitingText, /已离线 3 分/);
+  assert.doesNotMatch(waitingText, /数据流已中断|不会自己恢复|卡死/);
+
+  // ⅱ 严格 + 3 秒无帧：红线不变，横幅照旧。
+  const strict = sessionById(booted.logModel.getSnapshot(), 's-strict');
+  assert.ok(strict.streamSilentMs >= 3000, `silentMs=${strict.streamSilentMs}`);
+  // 只画当前会话的 pane：切到严格那条再断言，避免把「没渲染」当成「没提示」。
+  booted.logModel.activateSession('s-strict');
+  const strictPane = paneOf(renderPanel(booted, 'zh').tree, 's-strict');
+  assert.ok(strictPane, 'missing pane for s-strict');
+  assert.equal(byClass(strictPane, 'dsl-presence-stream-silent').length, 1);
+  assert.match(flattenText(strictPane), /数据流已中断 \d+ 秒/);
+});
+
+test('间歇设备状态对齐：presence 回到 online 才归一回已连接，稀疏轮询不抹掉等待设备', async () => {
+  let current = [hostListedIntermittent()];
+  const router = makeRouter({
+    'serialLog/session/list': () => ({ ok: true, value: { sessions: current } }),
+  });
+  const booted = await prepare(boot({ router }));
+  assert.equal(sessionById(booted.logModel.getSnapshot(), 's-intermittent').state, 'waiting-device');
+
+  // 稀疏轮询（不带 state/presence）不许把等待设备改回已连接。
+  current = [{ id: 's-intermittent', path: 'COM20', baudRate: 115200, kind: 'native', stableId: 'USB\\VID_303A&PID_1001' }];
+  await booted.logModel.refreshSessions();
+  assert.equal(sessionById(booted.logModel.getSnapshot(), 's-intermittent').state, 'waiting-device');
+
+  // 设备回来：同一会话 state 仍是 open，只有 presence 回 online。
+  current = [hostListedIntermittent({
+    path: 'COM21',
+    presence: 'online',
+    offlineSince: null,
+    lastSeen: Date.now(),
+  })];
+  await booted.logModel.refreshSessions();
+  const restored = sessionById(booted.logModel.getSnapshot(), 's-intermittent');
+  assert.equal(restored.state, 'connected');
+  assert.equal(restored.path, 'COM21');
+  assert.notEqual(restored.restoredAt, null, '恢复横幅走既有等待设备 → 已连接路径');
+
+  // 再来一次离线：仍按两轴归一成等待设备，不是「已连接但没数据」。
+  // 同一次回答里带上一条严格会话：presence 两轴只对 intermittent 生效，严格会话的
+  // 状态一字不改（红线）——它的掉线由 Host 落成终态 error，不由面板猜。
+  current = [
+    hostListedIntermittent({ presence: 'offline', offlineSince: Date.now() - 1000 }),
+    hostListedStrict({ presence: 'offline' }),
+  ];
+  await booted.logModel.refreshSessions();
+  const snapshot = booted.logModel.getSnapshot();
+  assert.equal(sessionById(snapshot, 's-intermittent').state, 'waiting-device');
+  assert.equal(sessionById(snapshot, 's-strict').state, 'connected', '严格会话不受 presence 影响');
+});
