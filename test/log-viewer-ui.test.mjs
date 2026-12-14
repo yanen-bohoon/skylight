@@ -208,7 +208,7 @@ function hasErrorClass(node) {
   return typeof className === 'string' && className.split(/\s+/).includes('dsl-sheet-error');
 }
 
-test('item27 界面 · 保留天数未设置时为「未设置」并跟随 Host，不显示用户没设过的 3', async () => {
+test('item27 界面 · 保留天数未设置时输入框为空，不显示用户没设过的 3', async () => {
   const booted = await bootWithHistory({ sessions: [] });
   booted.logModel.setSettingsOpen(true);
   await new Promise(resolve => setTimeout(resolve, 10));
@@ -217,11 +217,9 @@ test('item27 界面 · 保留天数未设置时为「未设置」并跟随 Host�
   assert.ok(input, '设置里必须有保留天数输入框');
   assert.equal(input.props.value, '', '用户没设过 → 空框，不是一个默认 3');
   assert.equal(input.props.placeholder, '未设置');
-  const follows = findAll(tree, node => node.props?.['data-dsl-log-retention-follows-host'] === 'true')[0];
-  assert.ok(follows, '未设置时必须写清跟随 Host');
-  const followsText = flattenText(follows);
-  assert.equal(followsText.includes('未设置'), true, `要标「未设置」：${followsText}`);
-  assert.equal(followsText.includes('3 天'), true, `N 来自 logs/settings：${followsText}`);
+  // UI 即表达：不再附「跟随 Host / 生效值 / 保存后生效」这类解释文案。
+  assert.equal(findAll(tree, node => node.props?.['data-dsl-log-retention-follows-host'] === 'true').length, 0);
+  assert.equal(findAll(tree, node => node.props?.['data-dsl-log-retention-effective'] === 'true').length, 0);
 
   // 显式设 0 并保存：从这以后才是「用户设置」，下次打开要下发 days:0。
   input.props.onChange({ target: { value: '0' } });
@@ -233,14 +231,10 @@ test('item27 界面 · 保留天数未设置时为「未设置」并跟随 Host�
   const stored = JSON.parse(booted.storage.getItem('dsh.serial-log.settings.v1'));
   assert.equal(stored.logRetentionDays, 0, '改的是下次打开要用的那个值');
   tree = renderPanel(booted).tree;
-  assert.equal(
-    findAll(tree, node => node.props?.['data-dsl-log-retention-follows-host'] === 'true').length,
-    0,
-    '设过之后不再是「未设置」',
-  );
+  assert.equal(findAll(tree, node => node.props?.['data-dsl-log-retention-follows-host'] === 'true').length, 0);
 });
 
-test('item27 界面 · 清空 storage：请求不带 days，提示「未设置跟随 Host 30 天」，不出现「按 3 天保留」', async () => {
+test('item27 界面 · 清空 storage：请求不带 days，没删东西时不提示，设置里也不附解释', async () => {
   const pruneCalls = [];
   const booted = await bootWithHistory({
     // storage 里只有历史记录，没有 settings 键 = 用户从没设过。
@@ -261,23 +255,19 @@ test('item27 界面 · 清空 storage：请求不带 days，提示「未设置�
   assert.equal('days' in pruneCalls[0], false, '没有用户设置，请求里不许出现 days');
 
   const { tree } = renderPanel(booted);
-  const notice = findAll(tree, node => node.props?.['data-dsl-prune'] === 'done')[0];
-  assert.ok(notice);
-  const noticeText = flattenText(notice);
-  assert.equal(noticeText.includes('按 Host 当前生效值 30 天'), true, `要写 Host 生效值：${noticeText}`);
-  assert.equal(noticeText.includes('按 3 天保留'), false, '不许出现前端默认的「按 3 天保留」');
+  // 什么都没删：不弹「已清理日志…释放 0 B」这种没人要看的提示。
+  assert.equal(findAll(tree, node => node.props?.['data-dsl-prune'] === 'done').length, 0);
 
-  // 设置面板同步显示「未设置，跟随 Host 30 天」。
+  // 设置面板：空框就是「未设置」，不再附「跟随 Host 30 天」解释。
   booted.logModel.setSettingsOpen(true);
   await new Promise(resolve => setTimeout(resolve, 10));
   const settingsTree = renderPanel(booted).tree;
   const input = findAll(settingsTree, node => node.props?.['data-dsl-log-retention'] === 'true')[0];
   assert.equal(input.props.value, '');
-  const follows = findAll(settingsTree, node => node.props?.['data-dsl-log-retention-follows-host'] === 'true')[0];
-  assert.equal(flattenText(follows).includes('30 天'), true, `设置里也要写 Host 的 30 天：${flattenText(follows)}`);
+  assert.equal(findAll(settingsTree, node => node.props?.['data-dsl-log-retention-follows-host'] === 'true').length, 0);
 });
 
-test('item27 界面 · 保留天数 0/负数写「不按天删除」，不把配置值拼进句子', async () => {
+test('item27 界面 · 保留天数 0/负数：什么都没删时不显示清理提示', async () => {
   for (const days of [0, -1]) {
     const booted = await bootWithHistory({
       sessions: [],
@@ -291,25 +281,24 @@ test('item27 界面 · 保留天数 0/负数写「不按天删除」，不把配
       }),
     });
     const { tree } = renderPanel(booted);
-    const notice = findAll(tree, node => node.props?.['data-dsl-prune'] === 'done')[0];
-    assert.ok(notice);
-    const text = flattenText(notice);
-    assert.equal(text.includes('不按天删除（仍受容量上限约束）'), true, `days=${days} 要说清语义：${text}`);
-    assert.equal(text.includes(`按 ${days} 天保留`), false, `不许写「按 ${days} 天保留」`);
-    assert.equal(text.includes('保留天数未知'), false);
+    assert.equal(
+      findAll(tree, node => node.props?.['data-dsl-prune'] === 'done').length,
+      0,
+      `days=${days} 无删除不提示`,
+    );
   }
 });
 
-test('item27 界面 · 生效设置读不到时写「读不到」，不显示前端默认值', async () => {
+test('item27 界面 · 生效设置读不到时设置面板照常打开，不附解释文案', async () => {
   const booted = await bootWithHistory({
     sessions: [],
     settings: { ok: false, error: { code: 'session/log-archive-unavailable', message: 'no archive' } },
   });
   booted.logModel.setSettingsOpen(true);
   const { tree } = renderPanel(booted);
-  const effective = findAll(tree, node => node.props?.['data-dsl-log-retention-effective'] === 'true')[0];
-  assert.ok(effective);
-  assert.equal(flattenText(effective).includes('读不到'), true);
+  const input = findAll(tree, node => node.props?.['data-dsl-log-retention'] === 'true')[0];
+  assert.ok(input, '设置面板必须仍能打开');
+  assert.equal(findAll(tree, node => node.props?.['data-dsl-log-retention-effective'] === 'true').length, 0);
 });
 
 test('item27 界面 · 查看器：行号 + 时间 + 来源 + 全文，长行不截断原文', async () => {

@@ -785,7 +785,7 @@ window.__ModuleLoader__.load({
       logViewerMore: '加载下一页',
       logViewerEof: '已到末尾',
       pruneRunning: '正在清理过期日志…',
-      pruneDone: '已清理日志：{reasons}，释放 {size}。{daysNote}',
+      pruneDone: '已清理日志：{reasons}，释放 {size}。',
       pruneReasonRetention: '保留期到期 {count} 个',
       pruneReasonCapacity: '容量超限淘汰 {count} 个',
       pruneReasonCrash: '崩溃残留清理 {count} 个',
@@ -1293,7 +1293,7 @@ window.__ModuleLoader__.load({
       logViewerMore: 'Load next page',
       logViewerEof: 'End of file',
       pruneRunning: 'Cleaning up expired logs…',
-      pruneDone: 'Log cleanup: {reasons}, freeing {size}. {daysNote}',
+      pruneDone: 'Log cleanup: {reasons}, freeing {size}.',
       pruneReasonRetention: '{count} past retention',
       pruneReasonCapacity: '{count} evicted by the size cap',
       pruneReasonCrash: '{count} crashed session(s) cleaned up',
@@ -17240,33 +17240,12 @@ window.__ModuleLoader__.load({
       return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
     }
 
-    /** 保留天数的来源：user（用户设过）/ unset / invalid / unreadable。 */
-    function retentionSourceOf(snapshot) {
-      const source = snapshot?.logRetentionDaysSource;
-      return source === 'user' || source === 'invalid' || source === 'unreadable' ? source : 'unset';
-    }
-
-    /** 「跟随 Host」那句话：N 一律来自 logs/settings，读不到就明说，不写死 3。 */
-    function retentionFollowsHostText(t, source, hostSettings) {
-      const days = hostSettings !== null && hostSettings !== undefined && Number.isInteger(hostSettings.retentionDays)
-        ? hostSettings.retentionDays
-        : null;
-      if (source === 'invalid') {
-        return days === null ? t('settingsLogRetentionInvalidUnknown') : t('settingsLogRetentionInvalid', { days });
-      }
-      if (source === 'unreadable') {
-        return days === null ? t('settingsLogRetentionUnreadableUnknown') : t('settingsLogRetentionUnreadable', { days });
-      }
-      return days === null ? t('settingsLogRetentionUnsetUnknown') : t('settingsLogRetentionUnset', { days });
-    }
-
     function renderSettingsSheet(t, snapshot, logModel) {
       if (snapshot.settingsOpen !== true) return null;
       // 没有快照草稿时（no-model）：保留天数按「未设置」渲染，绝不拿前端默认 3 冒充。
       const draft = snapshot.settingsDraft ?? { ...SETTINGS_DEFAULTS, logRetentionDays: null };
       const status = snapshot.settingsStatus ?? { type: 'idle', message: '' };
       const loadErrors = Array.isArray(snapshot.settingsLoadErrors) ? snapshot.settingsLoadErrors : [];
-      const logArchiveSettings = snapshot.logArchiveSettings ?? null;
       const close = () => logModel.setSettingsOpen(false);
       const update = patch => logModel.updateSettingsDraft(patch);
       return h('div', {
@@ -17380,26 +17359,13 @@ window.__ModuleLoader__.load({
                 type: 'number',
                 min: 0,
                 max: 36500,
-                // 未设置就是空框（下面有「未设置」提示），不许显示成一个用户没设过的 3。
+                // 未设置就是空框，不许显示成一个用户没设过的 3。UI 即表达，不附解释文案。
                 value: draft.logRetentionDays === null || draft.logRetentionDays === undefined ? '' : draft.logRetentionDays,
                 placeholder: t('settingsLogRetentionPlaceholder'),
                 'data-dsl-log-retention': 'true',
                 onChange: event => update({ logRetentionDays: event.target.value }),
               }),
             ),
-            // 未设置 / 非法 / 读不到：都要说清「跟随 Host 生效值」，N 来自 logs/settings。
-            retentionSourceOf(snapshot) === 'user'
-              ? null
-              : h('p', {
-                className: 'dsl-field-hint',
-                'data-dsl-log-retention-follows-host': 'true',
-              }, retentionFollowsHostText(t, retentionSourceOf(snapshot), logArchiveSettings)),
-            // 生效值只认 Host：读不到就写「读不到」，绝不显示前端默认值。
-            h('p', { className: 'dsl-field-hint', 'data-dsl-log-retention-effective': 'true' },
-              logArchiveSettings !== null && Number.isInteger(logArchiveSettings.retentionDays)
-                ? t('settingsLogRetentionEffective', { days: logArchiveSettings.retentionDays })
-                : t('settingsLogRetentionUnknown')),
-            h('p', { className: 'dsl-field-hint' }, t('settingsLogRetentionNextOpen')),
             loadErrors.length === 0 ? null : h('p', { className: 'dsl-sheet-status dsl-sheet-error' }, t('settingsLoadWarning', { count: loadErrors.length })),
             status.type === 'error'
               ? h('p', { className: 'dsl-sheet-status dsl-sheet-error' }, `${t('settingsSaveFailed')} ${status.message ?? ''}`)
@@ -17871,30 +17837,13 @@ window.__ModuleLoader__.load({
       }
       if (prune.evicted > 0) parts.push(t('pruneReasonCapacity', { count: prune.evicted }));
       if (prune.crashed > 0) parts.push(t('pruneReasonCrash', { count: prune.crashed }));
-      if (parts.length === 0) parts.push(t('pruneReasonNone'));
-      // 界面下发的天数与 Host 实际用的天数不一致时要写清楚，否则「我设了 0 怎么还删了」
-      // 没人解释得清。
-      const days = Number.isInteger(prune.days) ? prune.days : null;
-      const requested = Number.isInteger(prune.requestedDays) ? prune.requestedDays : null;
-      const daysNote = days === null
-        ? t('pruneDaysUnknown')
-        // 0 / 负数 = 不按天删（仍受容量约束）：配置值不进句子，避免「按 -1 天保留」。
-        : (days <= 0
-          ? t('pruneDaysDisabled')
-          : (requested === null
-            // 没下发 days（未设置/读不到）：Host 用它自己的生效值，界面必须明说是哪个值，
-            // 否则用户会以为「按前端默认 3 天」执行。
-            ? t('pruneDaysUnset', { days })
-            : (requested !== days
-              ? t('pruneDaysMismatch', { requested, applied: days })
-              : t('pruneDaysApplied', { days }))));
+      if (parts.length === 0) return null;
       return h('p', {
         className: 'dsl-prune-notice',
         'data-dsl-prune': 'done',
       }, t('pruneDone', {
         reasons: parts.join(t('pruneReasonSeparator')),
         size: formatByteSize(prune.freedBytes),
-        daysNote,
       }));
     }
 
