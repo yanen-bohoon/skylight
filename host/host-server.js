@@ -27,13 +27,13 @@ import {
 } from './protocol.js';
 import { failure, operationErrorMessage } from './operation-result.js';
 import {
-  argumentProblem,
   initializeResult,
   mcpResult,
   rpcRequest,
   TOOLS,
+  toolArgumentProblem,
 } from './mcp-face.js';
-import { resolveProjectKey } from './project-scope.js';
+import { resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
 import { registerSerialLogStream } from './stream.js';
 import { registerSshTerminalStream } from './ssh-terminal-stream.js';
 
@@ -264,6 +264,35 @@ export function createHostServer({
     };
   }
 
+  /**
+   * 一帧对这个订阅者可见吗（§4.1 K3：作用域只由令牌给，查询串里的 key 不生效）。
+   *
+   * `global`（壳的 root token）全收。项目/会话级只收自己能看见的会话：带整条投影的按
+   * 投影判；只带 id 的（E7/E12/E13）现查一次注册表。查不到就不发——宁可在项目级订阅者
+   * 那边少一条关闭帧，也不把别的项目的 id 或活动指针透出去。
+   */
+  function frameVisibleTo(scope, frame) {
+    if (scope === null || scope === undefined || scope.level === 'global') return true;
+    const data = frame !== null && typeof frame === 'object'
+      && frame.data !== null && typeof frame.data === 'object'
+      ? frame.data
+      : {};
+    const projection = data.session !== null && typeof data.session === 'object' ? data.session : null;
+    if (projection !== null) {
+      return entryVisible({ projectKey: projection.project, dshSessionId: projection.dshSessionId }, scope);
+    }
+    const id = typeof data.id === 'string' && data.id !== ''
+      ? data.id
+      : (typeof data.activeSessionId === 'string' && data.activeSessionId !== '' ? data.activeSessionId : null);
+    // 不携带会话内容的帧（host.state / host.stopping / host.stopped / logs.pruned）照发。
+    if (id === null) return true;
+    if (service === null || typeof service?.getSession !== 'function') return false;
+    const session = service.getSession(id, { scope: GLOBAL_SCOPE });
+    if (session === null || session === undefined || typeof session?.getInfo !== 'function') return false;
+    const info = session.getInfo();
+    return entryVisible({ projectKey: info?.project, dshSessionId: info?.dshSessionId }, scope);
+  }
+
   /* ── 鉴权（唯一授权点：client-registry） ── */
 
   /** `clientTokenOf` 之后的一步：只问注册表，不自己比字符串、不查第二次。 */
@@ -313,7 +342,7 @@ export function createHostServer({
    * 一条 JSON-RPC 消息 → 一条响应；stdio 代理会静默吸收的通知返回 null。
    *
    * 方法与工具面全部取自 `host/mcp-face.js`（与 stdio 代理同一份定义）。工具参数只由那里的
-   * `argumentProblem` 判一次；工具调用交给主机分派器（与 `/rpc` 同一条路），这里不另做校验。
+   * `toolArgumentProblem` 判一次；工具调用交给主机分派器（与 `/rpc` 同一条路），这里不另做校验。
    */
   async function answerMcpMessage(message, token) {
     if (message === null || typeof message !== 'object' || Array.isArray(message)) {
@@ -346,7 +375,7 @@ export function createHostServer({
     const args = params?.arguments ?? {};
     const tool = TOOLS.find((entry) => entry.name === params?.name);
     if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
-    const problem = argumentProblem(tool.inputSchema, args);
+    const problem = toolArgumentProblem(tool, args);
     if (problem !== null) {
       // 工具层判的参数错不落主机：码固定 `tool/invalid-arguments`，与 stdio 代理同一条路。
       return mcpReply(id, mcpResult(failure('tool/invalid-arguments', `${tool.name}: ${problem}`), tool.name));
@@ -477,15 +506,46 @@ export function createHostServer({
       };
       ws.on?.('close', cleanup);
       ws.on?.('error', cleanup);
-      // 订阅参数原样透传；首帧 `sessions.reset`、回放窗口、256 KiB 截断都是 U8 的事。
-      for (const frame of events.subscribe({ since: query.since, scope })) {
+      // 实时帧与首帧之间有一步空档：先挂实时订阅（帧先进缓冲），再取快照，reset 发出后
+      // 把缓冲里比快照新的帧按序补上——树靠实时帧更新，漏一帧就要等下一次重连才补回来。
+      /** @type {object[]} */
+      const pendingFrames = [];
+      let streaming = false;
+      let stopFrames = null;
+      const sendFrame = (frame) => {
         try {
           ws.send(JSON.stringify(frame));
+          return true;
         } catch {
           // 对端已经走了：close/error 会收尾。
-          break;
+          return false;
         }
+      };
+      const pushFrame = (frame) => {
+        if (!frameVisibleTo(scope, frame)) return;
+        if (!streaming) {
+          pendingFrames.push(frame);
+          return;
+        }
+        if (!sendFrame(frame)) stopFrames?.();
+      };
+      if (typeof events.onFrame === 'function') stopFrames = events.onFrame(pushFrame);
+      ws.on?.('close', () => stopFrames?.());
+      ws.on?.('error', () => stopFrames?.());
+      // 订阅参数原样透传；首帧 `sessions.reset`、回放窗口、256 KiB 截断都是 U8 的事。
+      const backlog = events.subscribe({ since: query.since, scope });
+      for (const frame of backlog) {
+        if (!sendFrame(frame)) break;
       }
+      streaming = true;
+      const lastSeq = backlog.length > 0 && Number.isInteger(backlog[backlog.length - 1]?.seq)
+        ? backlog[backlog.length - 1].seq
+        : -1;
+      for (const frame of pendingFrames) {
+        if (Number.isInteger(frame?.seq) && frame.seq <= lastSeq) continue;
+        if (!sendFrame(frame)) break;
+      }
+      pendingFrames.length = 0;
     });
   }
 

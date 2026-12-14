@@ -12,6 +12,8 @@ export const SETTING_SOURCES = Object.freeze(['user', 'missing', 'invalid', 'una
 
 export class SerialLogSettingsStore {
       #storage;
+      /** 默认值补丁：壳（没有 DSH 项目绑定）用它把 `scopeLevel` 起步成 `global`。 */
+      #defaults;
       #settings = SETTINGS_DEFAULTS;
       #errors = EMPTY_LINES;
       /** `{ [key]: 'user' | 'missing' | 'invalid' | 'unavailable' }`。 */
@@ -19,8 +21,9 @@ export class SerialLogSettingsStore {
       /** 用户显式写过（且合法）的键：只有这些才落盘，缺失键才能一直保持「缺失」。 */
       #explicit = new Set();
 
-      constructor(storage = defaultSettingsStorage()) {
+      constructor(storage = defaultSettingsStorage(), defaults = null) {
         this.#storage = storage ?? null;
+        this.#defaults = defaults !== null && typeof defaults === 'object' ? defaults : null;
       }
 
       get = () => this.#settings;
@@ -62,7 +65,7 @@ export class SerialLogSettingsStore {
       }
 
       load = () => {
-        const defaults = { ...SETTINGS_DEFAULTS };
+        const defaults = { ...SETTINGS_DEFAULTS, ...(this.#defaults ?? {}) };
         const errors = [];
         const storage = this.#storage;
         if (storage === null || typeof storage.getItem !== 'function') {

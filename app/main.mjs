@@ -451,6 +451,35 @@ export async function spawnShellProcess({ spawn = nodeSpawn, env = process.env, 
 const NO_SHELL_STATE = Object.freeze({ attached: false, pid: null, windowOpen: false });
 
 /**
+ * `/events` 首帧 `sessions.reset` 的投影来源——与 `sessions.list` 同一份
+ * `listSessions({scope})`，另补 `active`（活动会话是组合根的表，服务上没有）。
+ *
+ * `scope` 由订阅方的令牌给出（root → global；项目级令牌只能是绑定项目），这里不改写、
+ * 不放宽。服务还没装配时（启动早期）如实回空，不猜一个默认项目。
+ */
+function eventsSnapshotOf(host, scope) {
+  const resolved = scope !== null && typeof scope === 'object' && (scope.level === 'global' || scope.level === 'project')
+    ? scope
+    : GLOBAL_SCOPE;
+  const service = host.serial;
+  let sessions = [];
+  try {
+    const listed = typeof service?.listSessions === 'function' ? service.listSessions({ scope: resolved }) : [];
+    sessions = Array.isArray(listed) ? listed : [];
+  } catch {
+    // 首帧不因一次读失败而丢掉整条订阅：空投影比把 /events 直接打断更接近事实。
+    sessions = [];
+  }
+  const active = typeof service?.activeSessions?.current === 'function' ? service.activeSessions.current(resolved) : null;
+  return {
+    sessions: active === null || active === undefined
+      ? sessions
+      : sessions.map((entry) => (entry?.id === active ? { ...entry, active: true } : entry)),
+    projectKey: resolved.level === 'project' ? resolved.projectKey : null,
+  };
+}
+
+/**
  * 组合根。
  *
  * 所有可换的东西都从参数进来（迁移、拿锁、管道监听、时钟、spawn），所以测试里一次打桩都不
@@ -500,7 +529,7 @@ export async function createMainHost({
     lock: null,
     registry: new SessionRegistry(),
     clients,
-    events: new HostEvents({ now }),
+    events: new HostEvents({ now, snapshot: (scope) => eventsSnapshotOf(host, scope) }),
     dispatcher: null,
     serial: null,
     ssh: null,

@@ -72,6 +72,8 @@ export const TOOLS = Object.freeze([
       + 'serial_write({sessionId,text:"help\\r\\n"}) → serial_read({sessionId}) → serial_close({sessionId}). '
       + 'dataBits/stopBits/parity are applied to the port; omit them to open with the port defaults. '
       + 'name is an optional display name for the session in the panel. '
+      + 'presencePolicy:"intermittent" plus stableId opens a session that waits for a device that comes '
+      + 'and goes instead of failing when the port is absent. '
       + 'The result carries warnings, which is always an empty array in this version.',
     inputSchema: {
       type: 'object',
@@ -82,8 +84,20 @@ export const TOOLS = Object.freeze([
         stopBits: { type: 'integer', enum: [...STOP_BITS_VALUES], description: 'Optional, default 1.' },
         parity: { type: 'string', enum: PARITY_ENUM, description: 'Optional, default "none".' },
         name: nameSchema,
+        presencePolicy: {
+          type: 'string',
+          description: 'Optional: "strict" (default) or "intermittent". Intermittent keeps the session '
+            + 'open across device absences and requires stableId.',
+        },
+        stableId: {
+          type: 'string',
+          description: 'Stable device identity (serial number or PnP id). Required when presencePolicy is '
+            + '"intermittent"; the Host matches the device by it across appearances.',
+        },
       },
-      required: ['port', 'baudRate'],
+      // port 的必填性取决于 presencePolicy（间歇会话可只凭 stableId 等设备），在
+      // toolArgumentProblem 里判；schema 的静态 required 只留 baudRate。
+      required: ['baudRate'],
     },
   },
   {
@@ -251,6 +265,22 @@ export function argumentProblem(schema, args) {
     if (args[key] === undefined) continue;
     const check = TYPES[propertySchema.type];
     if (check !== undefined && !check(args[key])) return `argument ${key} must be ${propertySchema.type}`;
+  }
+  return null;
+}
+
+/** schema 表达不了的跨字段规则：serial_open 的 port 与间歇设备约束。 */
+export function toolArgumentProblem(tool, args) {
+  const problem = argumentProblem(tool?.inputSchema, args);
+  if (problem !== null) return problem;
+  if (tool?.name !== 'serial_open') return null;
+  const policy = args?.presencePolicy;
+  if (policy !== undefined && policy !== 'strict' && policy !== 'intermittent') {
+    return 'argument presencePolicy must be "strict" or "intermittent"';
+  }
+  // 间歇会话可以只凭 stableId 等设备；严格会话必须有端口。
+  if (policy !== 'intermittent' && (typeof args?.port !== 'string' || args.port.trim() === '')) {
+    return 'missing required argument port';
   }
   return null;
 }

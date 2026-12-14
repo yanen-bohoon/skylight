@@ -303,6 +303,19 @@ function fakeSocket(role) {
 const tickDom = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * 带超时的轮询等待：全量并发下 client.js 的启动与 React 提交会被拖慢，固定 tickDom
+ * 只是猜一个「应该够」的毫秒数，猜错断言就提前执行。轮询 predicate 直到成立。
+ */
+async function waitFor(predicate, { timeout = 3000, step = 10 } = {}) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() >= deadline) throw new Error(`waitFor: 等待超时（${timeout}ms）——等待的条件始终未成立`);
+    await tickDom(step);
+  }
+}
+
+/**
  * 生产 kernel 的 IPC 另一端：把 `io-workbench:*` 映射到假主机。
  *
  * 这样挂载层测试走的是**真 preload 工厂**（`createPreloadKernel`），不是测试里另造的
@@ -346,8 +359,8 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
     async rpc(action) {
       const name = String(action);
       // K4：关闭请求永不回执 → 模型停在 `disconnecting`（只读态）供断言。
-      if (holdClose === true && name === 'serialLog/session/close') return new Promise(() => {});
-      if (name.includes('session/list')) {
+      if (holdClose === true && (name === 'sessions.close' || name === 'serialLog/session/close')) return new Promise(() => {});
+      if (name === 'sessions.list' || name.includes('session/list')) {
         return { ok: true, value: { projectKey: 'dsh-io-workbench', sessions: holdList ? [] : sessions } };
       }
       if (name.includes('session/current')) {
@@ -380,7 +393,7 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
   window.eval(read('shell/host.mjs'));
   window.eval(read('client.js'));
   if (typeof window.__ioWorkbenchStart === 'function') window.__ioWorkbenchStart();
-  await tickDom(80);
+  await waitFor(() => eventSockets.length >= 1);
   return { dom, window, impl, eventSockets, ipc };
 }
 
@@ -397,11 +410,12 @@ test('B9 挂载层：点树行把 P2 切到该会话（SSH 会话点开即渲染
   const { window, eventSockets } = mounted;
   try {
     eventSockets[0].emit(resetFrame(sessions));
-    await tickDom(120);
     const content = window.document.querySelector('#sh-content-slot');
+    await waitFor(() => content.querySelector('[data-dsl-pane="s1"]') !== null);
     assert.ok(content.querySelector('[data-dsl-pane="s1"]'), '初始 pane 落在第一条会话');
+    await waitFor(() => window.document.querySelector('[data-sh-tree-row="s:s2"]') !== null);
     window.document.querySelector('[data-sh-tree-row="s:s2"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    await tickDom(120);
+    await waitFor(() => content.querySelector('[data-dsl-pane="s2"]') !== null);
     assert.ok(content.querySelector('[data-dsl-pane="s2"]'), '点 s2 行后 P2 必须切到 s2（B9）');
   } finally {
     mounted.dom.window.close();
@@ -413,9 +427,9 @@ test('B11 挂载层：设备区有挂载点，空态 / 占用行 [连接] 都在
   const empty = await mountShell({ sessions: [] });
   try {
     empty.eventSockets[0].emit(resetFrame([]));
-    await tickDom(120);
     const slot = empty.window.document.querySelector('#sh-device-slot');
     assert.ok(slot, 'window.html 必须有设备区挂载点');
+    await waitFor(() => slot.querySelector('[data-sh-devices-mounted]') !== null);
     assert.ok(slot.querySelector('[data-sh-devices-mounted]'), 'React 槽真的挂上了');
     assert.ok(slot.querySelector('[data-dsl-pane="devices"]'), '复用同一份 devices pane');
     assert.match(slot.textContent, /No devices/, '空态一行（与面板同一份英文兜底词典）');
@@ -426,7 +440,7 @@ test('B11 挂载层：设备区有挂载点，空态 / 占用行 [连接] 都在
   const busy = await mountShell({ sessions: [SESSION({ active: true })], devices: DEVICES });
   try {
     busy.eventSockets[0].emit(resetFrame([SESSION({ active: true })]));
-    await tickDom(160);
+    await waitFor(() => busy.window.document.querySelector('#sh-device-slot [data-dsl-device-key="d1"]') !== null);
     const row = busy.window.document.querySelector('#sh-device-slot [data-dsl-device-key="d1"]');
     assert.ok(row, '占用设备必须画在设备区里');
     const connect = row.querySelector('[data-dsl-action="reusable-connect"]');
@@ -443,7 +457,7 @@ test('B3 挂载层：生产 kernel 收到 host-failed 后 P12 真的显示 code 
   try {
     // 走生产 preload 的通道（createPreloadKernel 注册在 ipcRenderer.on 上的那一条）。
     ipc.emit('io-workbench:host-failed', { code: 'host/start-failed', message: 'boot: cannot bind COM3' });
-    await tickDom(120);
+    await waitFor(() => window.document.querySelector('[data-sh-p12]') !== null);
     const p12 = window.document.querySelector('[data-sh-p12]');
     assert.ok(p12, '启动失败必须画出 P12');
     assert.equal(p12.getAttribute('data-sh-p12-start-failed'), 'true');
@@ -518,11 +532,11 @@ test('K4 挂载层：关闭中 pane 的动作行全 disabled、发送栏禁用�
   const { window, eventSockets } = mounted;
   try {
     eventSockets[0].emit(resetFrame([SESSION({ active: true })]));
-    await tickDom(120);
+    await waitFor(() => window.document.querySelector('[data-dsl-action="close-tab"][data-dsl-session-id="s1"]') !== null);
     const closeTab = window.document.querySelector('[data-dsl-action="close-tab"][data-dsl-session-id="s1"]');
     assert.ok(closeTab, '标签页 × 存在');
     closeTab.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    await tickDom(120);
+    await waitFor(() => window.document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input') !== null);
     const input = window.document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input');
     assert.ok(input, '串口发送输入框存在');
     assert.equal(input.disabled, true, '关闭中发送栏必须禁用');
@@ -541,7 +555,7 @@ test('K5/N3 挂载层：壳里空内容区只留图标+标题，没有副文与�
   const { window, eventSockets } = mounted;
   try {
     eventSockets[0].emit(resetFrame([]));
-    await tickDom(160);
+    await waitFor(() => window.document.querySelector('#sh-content-slot .dsl-terminal-empty') !== null);
     const empty = window.document.querySelector('#sh-content-slot .dsl-terminal-empty');
     assert.ok(empty, '空内容区必须渲染');
     assert.ok(empty.querySelector('[data-sh-empty-title]'), '标题「选择一个会话」');
@@ -559,8 +573,9 @@ test('K6 挂载层：flashing 状态出现顶部黄条、发送栏禁用且 plac
   const { window, eventSockets } = mounted;
   try {
     eventSockets[0].emit(resetFrame([SESSION({ active: true })]));
-    await tickDom(220);
+    await waitFor(() => window.document.querySelector('[data-dsl-presence="flashing"]') !== null);
     assert.ok(window.document.querySelector('[data-dsl-presence="flashing"]'), '顶部黄条');
+    await waitFor(() => window.document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input') !== null);
     const input = window.document.querySelector('[data-dsl-pane="s1"] .dsl-tc-input');
     assert.equal(input.disabled, true, '烧录中发送栏禁用');
     assert.match(input.placeholder, /flashing|paused/iu, 'placeholder 说明烧录暂停');

@@ -164,6 +164,12 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'lib/transport',
     file: 'client-src/lib/transport.js',
   }),
+  // 壳（独立主机）的模型服务表：把面板的 DSH 路由方言翻成 §4.4 的冻结动作。它读
+  // `host/protocol` 的动作族表，所以排在那份常量之后、插件入口之前。
+  Object.freeze({
+    id: 'lib/host-service-map',
+    file: 'client-src/lib/host-service-map.js',
+  }),
   Object.freeze({
     id: 'lib/model-constants',
     file: 'client-src/lib/model-constants.js',

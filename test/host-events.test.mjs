@@ -729,3 +729,49 @@ test('structure: host-events imports only L0–L3 and never re-declares event na
   assert.deepEqual(literalNames, [], `事件名必须来自 protocol.js，不许另抄一份：${literalNames.join(', ')}`);
   assert.match(source, /from '\.\/protocol\.js'/, '必须从 protocol.js 取 EVENT_NAMES');
 });
+
+// ---------------------------------------------------------------------------
+// 首帧按订阅方 scope 取投影：项目级订阅者不许在 reset 里看到整机
+// ---------------------------------------------------------------------------
+test('reset: subscribe forwards its scope to the snapshot (per-subscriber projection)', () => {
+  const seen = [];
+  const bus = new HostEvents({
+    now: () => 1765500000000,
+    snapshot: (scope) => {
+      seen.push(scope);
+      return { sessions: [], projectKey: scope?.level === 'project' ? scope.projectKey : null };
+    },
+  });
+  const projectScope = { level: 'project', projectKey: 'C:\\projects\\a' };
+  const [reset] = bus.subscribe({ since: 0, scope: projectScope });
+  assert.deepEqual(seen, [projectScope], '订阅方的 scope 原样交给 snapshot');
+  assert.equal(reset.data.projectKey, 'C:\\projects\\a');
+  // 不带 scope 的直接订阅（既有测试与内部诊断）保持原样：snapshot 收到 undefined。
+  bus.subscribe({ since: 0 });
+  assert.deepEqual(seen, [projectScope, undefined]);
+});
+
+// ---------------------------------------------------------------------------
+// 实时订阅：onFrame 只收 publish 出来的帧（首帧 reset 归 subscribe），可取消
+// ---------------------------------------------------------------------------
+test('onFrame: live listeners see published frames only, and unsubscribe stops delivery', () => {
+  const { bus } = makeBus();
+  const seen = [];
+  const stop = bus.onFrame((frame) => seen.push(frame.type));
+  bus.subscribe({ since: 0 });
+  assert.deepEqual(seen, [], '首帧 reset 由 subscribe 给，不走 onFrame');
+  bus.publish('host.state', { host: { state: 'running', pid: 1 } });
+  bus.publish('session.opened', { session: projectionOf('serial-log-1') });
+  assert.deepEqual(seen, ['host.state', 'session.opened']);
+  stop();
+  bus.publish('host.state', { host: { state: 'running', pid: 1 } });
+  assert.deepEqual(seen, ['host.state', 'session.opened'], '取消之后不再收');
+  // 一个监听器抛错不许拖住别的监听器或 publish 本身。
+  const second = [];
+  const stopThrower = bus.onFrame(() => { throw new Error('boom'); });
+  bus.onFrame((frame) => second.push(frame.seq));
+  const frame = bus.publish('host.state', { host: { state: 'running', pid: 1 } });
+  assert.equal(typeof frame.seq, 'number');
+  assert.deepEqual(second, [frame.seq]);
+  stopThrower();
+});

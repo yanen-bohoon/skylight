@@ -46,7 +46,7 @@ function fakeHost() {
     async rpc(action) {
       // 会话页的数据面：`session/list` 交出与首帧 reset 同一条投影（生产里由主机的
       // session 存储回答；这里只是把「页面画得出来」所需的最小事实给齐）。
-      if (String(action).includes('session/list')) {
+      if (String(action) === 'sessions.list' || String(action).includes('session/list')) {
         return { ok: true, value: { projectKey: 'dsh-io-workbench', sessions: [projection()] } };
       }
       return { ok: true, value: { host: { state: 'running' }, sessions: [] } };

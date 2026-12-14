@@ -55,6 +55,7 @@ import { SshKeyStore } from '../host/ssh-key-store.js';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
 import { SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { createClock, createFakeDocumentStore, createFakeSecretStore } from './ssh-store-harness.mjs';
+import { WebSocket } from 'ws';
 
 /**
  * 冻结契约（a00db21）↔ `host/protocol.js` / `host/actions.js` / `host/host-server.js` 的逐项核对。
@@ -1678,6 +1679,66 @@ test('envelope: /health is open, /rpc needs a token, /events upgrades with ?toke
  * 这是既有实现的护栏测试（U21 验收）：`waitForHost` 不为它改动，只用一条用例保证
  * "协议不同"不会被顺手放宽成"先探 /health 再说"。
  */
+/**
+ * §4.5：`/events` 不是"连上时拍一张照"——首帧 reset 之后，每一帧都要实时推给订阅者。
+ *
+ * 2026-12-14 端到端验收的事故：服务器只发 `subscribe()` 的 reset + 回放，之后一条实时帧
+ * 都没有；壳的会话树只在重连拿新 reset 时才更新，于是 MCP 新开的会话在列表里永远不出现。
+ */
+test('/events: every frame published after the reset is pushed live', async (t) => {
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const bus = new HostEvents({ snapshot: () => ({ sessions: [], projectKey: null }) });
+  const host = createHostServer({ clientRegistry: clients, events: bus });
+  const port = await host.listen();
+  t.after(() => host.close());
+
+  const frames = [];
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${ROOT_TOKEN}&client=shell`);
+  t.after(() => ws.close());
+  await new Promise((resolve, reject) => {
+    ws.on('message', (raw) => {
+      frames.push(JSON.parse(String(raw)));
+      if (frames.length === 1) resolve();
+    });
+    ws.on('error', reject);
+  });
+  assert.equal(frames[0].type, 'sessions.reset');
+
+  bus.publish('host.state', { host: { state: 'running', pid: process.pid } });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(frames.length, 2, 'reset 之后的实时帧必须到达，树靠它更新');
+  assert.equal(frames[1].type, 'host.state');
+  assert.equal(frames[1].seq, 1);
+});
+
+test('/events: a project subscriber receives live frames only for its own project', async (t) => {
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const subscriber = clients.register({ kind: 'shell', projectKey: 'C:\\projects\\a' });
+  const bus = new HostEvents({ snapshot: () => ({ sessions: [], projectKey: null }) });
+  const host = createHostServer({ clientRegistry: clients, events: bus });
+  const port = await host.listen();
+  t.after(() => host.close());
+
+  const frames = [];
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${subscriber.token}`);
+  t.after(() => ws.close());
+  await new Promise((resolve, reject) => {
+    ws.on('message', (raw) => {
+      frames.push(JSON.parse(String(raw)));
+      if (frames.length === 1) resolve();
+    });
+    ws.on('error', reject);
+  });
+  assert.equal(frames[0].type, 'sessions.reset');
+
+  bus.publish('session.opened', { session: { id: 'serial-log-b', project: 'C:\\projects\\b' } });
+  bus.publish('session.opened', { session: { id: 'serial-log-a', project: 'C:\\projects\\a' } });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const opened = frames.filter((frame) => frame.type === 'session.opened');
+  assert.equal(opened.length, 1, '别的项目的会话帧不许透给项目级订阅者');
+  assert.equal(opened[0].data.session.id, 'serial-log-a');
+});
+
 test('protocol: version mismatch is host/protocol-mismatch with both versions in the message', async () => {
   const { waitForHost } = await import('../app/launch.mjs');
   const hostProtocol = PROTOCOL_VERSION + 1;

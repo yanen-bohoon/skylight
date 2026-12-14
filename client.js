@@ -1759,6 +1759,102 @@ window.__ModuleLoader__.load({
     // @client-src:end
     // @client-src:lib/transport
     // @client-src:end
+    // @client-src:lib/host-service-map
+
+    /**
+     * 壳（独立主机）的模型服务表。
+     *
+     * 面板的模型说的是 DSH 路由方言（`serialLog/session/list` 那一套，宿主是 `index.js` 的
+     * 26 条遗留路由）；独立主机只认 §4.4 的 39 个冻结动作。这张表是两边的**唯一**翻译处：
+     *
+     * - 名字按族表挑（G4：动作名只住在 `host/protocol.js`，这里不抄字面量）；
+     * - 参数与返回值形状本来就一致——两边背后是同一批服务、同一份会话投影，所以这里只做
+     *   换名，不重新解释字段；
+     * - 「当前会话」没有一比一动作，由 `sessions.list` 的 `active` 补出来。
+     *
+     * 作用域由令牌给（壳持 root token → global；项目级令牌只能是绑定项目），这张表不替
+     * 调用方声明 scope，也不放宽它——模型发来的 `scopeLevel` 等提示键冻结动作会忽略。
+     */
+
+    /** 契约里没有这个动作就装配期直接炸：别让它变成每次调用一条静默的失败回包。 */
+    const actionNameOf = (family, suffix) => {
+      const name = (ACTION_NAMES[family] ?? []).find(action => action.endsWith(suffix));
+      if (typeof name !== 'string' || name === '') {
+        throw new Error(`host-service-map: no ${family} action ends with "${suffix}"`);
+      }
+      return name;
+    };
+
+    /**
+     * 按接缝建一张模型服务表（`SerialLogModel` 的选项里与 RPC 有关的那一半）。
+     *
+     * @param {object} rpcFace
+     *   `lib/transport.js` 的接缝（带 `rpc(action, params, options)`）；信封、取消与错误
+     *   映射都由它负责，这里只挑动作名。
+     * @returns {object} `listSessions` / `openSession` / `closeSession` / `writeSession` 等。
+     */
+    function shellModelServices(rpcFace) {
+      if (rpcFace === null || typeof rpcFace !== 'object' || typeof rpcFace.rpc !== 'function') {
+        throw new TypeError('shellModelServices 需要带 rpc() 的接缝对象');
+      }
+      const bounded = action => (request, signal) => rpcFace.rpc(
+        action,
+        request !== null && typeof request === 'object' ? request : {},
+        signal === undefined ? {} : { signal },
+      );
+
+      const listSessions = bounded(actionNameOf('SESSIONS', '.list'));
+
+      /**
+       * 没有 `sessions.current` 这个动作：列表里的 `active` 就是主机的选择（`sessions.activate`
+       * 记在动作层的活动表里），从同一份 `sessions.list` 里取那一条。空列表时是 `session:null`，
+       * 与遗留路由的 `session/current` 同形。
+       */
+      const getCurrentSession = async (signal) => {
+        const listed = await listSessions({}, signal);
+        if (listed === null || typeof listed !== 'object' || listed.ok !== true) return listed;
+        const value = listed.value !== null && typeof listed.value === 'object' ? listed.value : {};
+        const sessions = Array.isArray(value.sessions) ? value.sessions : [];
+        return {
+          ok: true,
+          value: {
+            projectKey: typeof value.projectKey === 'string' ? value.projectKey : null,
+            session: sessions.find(entry => entry !== null && typeof entry === 'object' && entry.active === true) ?? null,
+          },
+        };
+      };
+
+      return {
+        listSessions,
+        getCurrentSession,
+        openSession: bounded(actionNameOf('SERIAL', '.open')),
+        closeSession: bounded(actionNameOf('SESSIONS', '.close')),
+        writeSession: bounded(actionNameOf('SERIAL', '.write')),
+        sshTerminalOpen: bounded(actionNameOf('SSH', '.open')),
+        terminalInput: bounded(actionNameOf('SSH', '.write')),
+        terminalResize: bounded(actionNameOf('SSH', '.resize')),
+        // 面板说的「把这条 SSH 标签设为当前」就是冻结动作里的会话激活：同一张活动表。
+        terminalActive: (request, signal) => rpcFace.rpc(
+          actionNameOf('SESSIONS', '.activate'),
+          { sessionId: request !== null && typeof request === 'object' && typeof request.sessionId === 'string' ? request.sessionId : null },
+          signal === undefined ? {} : { signal },
+        ),
+        terminalArchive: bounded(actionNameOf('LOGS', '.archive.get')),
+        terminalArchiveNow: bounded(actionNameOf('LOGS', '.archive.now')),
+        sshProfilesList: bounded(actionNameOf('RETIRED', '.profiles.list')),
+        sshProfileUpdate: bounded(actionNameOf('RETIRED', '.profiles.update')),
+        sshProfileRepair: bounded(actionNameOf('RETIRED', '.profiles.repair')),
+        sshProfileRotate: bounded(actionNameOf('RETIRED', '.profiles.rotate')),
+        sshProfileDelete: bounded(actionNameOf('RETIRED', '.profiles.delete')),
+        guardGet: bounded(actionNameOf('RETIRED', '.guard.get')),
+        guardSet: bounded(actionNameOf('RETIRED', '.guard.set')),
+        listLogSessions: bounded(actionNameOf('LOGS', '.sessions')),
+        pruneLogs: bounded(actionNameOf('LOGS', '.prune')),
+        readLogPage: bounded(actionNameOf('LOGS', '.read')),
+        logSettings: bounded(actionNameOf('LOGS', '.settings')),
+      };
+    }
+    // @client-src:end
     // @client-src:host/stream-paths
     /**
      * WebSocket 路径的唯一定义。Host 注册路由与 Client 拼流地址都从这里取，
@@ -3215,6 +3311,8 @@ window.__ModuleLoader__.load({
 
     class SerialLogSettingsStore {
           #storage;
+          /** 默认值补丁：壳（没有 DSH 项目绑定）用它把 `scopeLevel` 起步成 `global`。 */
+          #defaults;
           #settings = SETTINGS_DEFAULTS;
           #errors = EMPTY_LINES;
           /** `{ [key]: 'user' | 'missing' | 'invalid' | 'unavailable' }`。 */
@@ -3222,8 +3320,9 @@ window.__ModuleLoader__.load({
           /** 用户显式写过（且合法）的键：只有这些才落盘，缺失键才能一直保持「缺失」。 */
           #explicit = new Set();
 
-          constructor(storage = defaultSettingsStorage()) {
+          constructor(storage = defaultSettingsStorage(), defaults = null) {
             this.#storage = storage ?? null;
+            this.#defaults = defaults !== null && typeof defaults === 'object' ? defaults : null;
           }
 
           get = () => this.#settings;
@@ -3265,7 +3364,7 @@ window.__ModuleLoader__.load({
           }
 
           load = () => {
-            const defaults = { ...SETTINGS_DEFAULTS };
+            const defaults = { ...SETTINGS_DEFAULTS, ...(this.#defaults ?? {}) };
             const errors = [];
             const storage = this.#storage;
             if (storage === null || typeof storage.getItem !== 'function') {
@@ -26122,14 +26221,19 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'serial-log: locale dictionaries');
         const t = ctx.locale.bind(NS);
-        const settingsStore = new SerialLogSettingsStore();
-        const historyStore = new SerialLogHistoryStore();
-        const deviceStore = new SerialLogDeviceStore();
         // U33 B1：壳由页面上的宿主脚本（shell/host.mjs）提供真 slots；DSH 宿主没有这个键。
         // DSH 0.3 的客户端上下文是 cordis 严格代理：读未注入的服务（例如 shell）会直接抛
         // `cannot get property "shell" without inject`；壳路径交的是普通对象，读到的是 undefined。
         let shellMode = false;
         try { shellMode = ctx.shell === true; } catch { shellMode = false; }
+        // 壳没有 DSH 项目绑定：作用域从 global 起步——项目级作用域在 `projectKey` 未知时
+        // 会把整张列表藏起来，而壳的 root token 本来就只有 global 一条路。DSH 面板保持原默认。
+        const settingsStore = new SerialLogSettingsStore(
+          undefined,
+          shellMode ? { scopeLevel: 'global' } : null,
+        );
+        const historyStore = new SerialLogHistoryStore();
+        const deviceStore = new SerialLogDeviceStore();
         // U23: the renderer has exactly one road to the host (搂4.8). The host (shell / preload)
         // binds the bridge on connection.transport; the models only know rpc/events/stream.
         // 壳里必须经过 `lib/transport` 的 seam（首帧校验、since 游标、每会话一条都在那里判）；
@@ -26159,34 +26263,41 @@ window.__ModuleLoader__.load({
         const portModel = new PortListModel(
           signal => transportSeam.rpc(PORT_LIST_ACTION, {}, { signal }),
         );
+        // 模型说 DSH 路由方言；独立主机只认 §4.4 的冻结动作。壳里由 `lib/host-service-map`
+        // 换名（同一批服务、同一份投影），DSH 面板照旧走 26 条遗留路由。
+        const modelServices = shellMode
+          ? shellModelServices(transportSeam)
+          : {
+              listSessions: (request, signal) => transportSeam.rpc('serialLog/session/list', request, { signal }),
+              getCurrentSession: signal => transportSeam.rpc('serialLog/session/current', {}, { signal }),
+              openSession: (request, signal) => transportSeam.rpc('serialLog/session/open', request, { signal }),
+              sshTerminalOpen: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/open', request, { signal }),
+              sshProfilesList: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/list', request, { signal }),
+              guardGet: (request, signal) => transportSeam.rpc('serialLog/ssh/guard/get', request, { signal }),
+              guardSet: (request, signal) => transportSeam.rpc('serialLog/ssh/guard/set', request, { signal }),
+              sshProfileUpdate: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/update', request, { signal }),
+              sshProfileRepair: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/repair', request, { signal }),
+              sshProfileRotate: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/rotate', request, { signal }),
+              sshProfileDelete: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/delete', request, { signal }),
+              terminalInput: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/input', request, { signal }),
+              terminalResize: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/resize', request, { signal }),
+              terminalActive: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/active', request, { signal }),
+              terminalArchive: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/archive', request, { signal }),
+              terminalArchiveNow: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/archive-now', request, { signal }),
+              listLogSessions: (request, signal) => transportSeam.rpc('serialLog/logs/sessions', request, { signal }),
+              pruneLogs: (request, signal) => transportSeam.rpc('serialLog/logs/prune', request, { signal }),
+              readLogPage: (request, signal) => transportSeam.rpc('serialLog/logs/read', request, { signal }),
+              logSettings: (request, signal) => transportSeam.rpc('serialLog/logs/settings', request, { signal }),
+              closeSession: (request, signal) => transportSeam.rpc('serialLog/session/close', request, { signal }),
+              writeSession: (request, signal) => transportSeam.rpc('serialLog/session/write', request, { signal }),
+            };
         const logModel = new SerialLogModel({
           portModel,
           settingsStore,
           historyStore,
           deviceStore,
           transport: transportSeam,
-          listSessions: (request, signal) => transportSeam.rpc('serialLog/session/list', request, { signal }),
-          getCurrentSession: signal => transportSeam.rpc('serialLog/session/current', {}, { signal }),
-          openSession: (request, signal) => transportSeam.rpc('serialLog/session/open', request, { signal }),
-          sshTerminalOpen: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/open', request, { signal }),
-          sshProfilesList: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/list', request, { signal }),
-          guardGet: (request, signal) => transportSeam.rpc('serialLog/ssh/guard/get', request, { signal }),
-          guardSet: (request, signal) => transportSeam.rpc('serialLog/ssh/guard/set', request, { signal }),
-          sshProfileUpdate: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/update', request, { signal }),
-          sshProfileRepair: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/repair', request, { signal }),
-          sshProfileRotate: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/rotate', request, { signal }),
-          sshProfileDelete: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/delete', request, { signal }),
-          terminalInput: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/input', request, { signal }),
-          terminalResize: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/resize', request, { signal }),
-          terminalActive: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/active', request, { signal }),
-          terminalArchive: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/archive', request, { signal }),
-          terminalArchiveNow: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/archive-now', request, { signal }),
-          listLogSessions: (request, signal) => transportSeam.rpc('serialLog/logs/sessions', request, { signal }),
-          pruneLogs: (request, signal) => transportSeam.rpc('serialLog/logs/prune', request, { signal }),
-          readLogPage: (request, signal) => transportSeam.rpc('serialLog/logs/read', request, { signal }),
-          logSettings: (request, signal) => transportSeam.rpc('serialLog/logs/settings', request, { signal }),
-          closeSession: (request, signal) => transportSeam.rpc('serialLog/session/close', request, { signal }),
-          writeSession: (request, signal) => transportSeam.rpc('serialLog/session/write', request, { signal }),
+          ...modelServices,
         });
         ctx.effect(() => () => {
           logModel.dispose();

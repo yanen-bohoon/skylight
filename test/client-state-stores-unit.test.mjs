@@ -86,3 +86,21 @@ test('PortListModel: refresh publishes ports and select keeps the chosen stable 
 
   model.dispose();
 });
+
+test('SerialLogSettingsStore: a defaults patch (shell → scopeLevel global) only fills missing keys', () => {
+  // 壳没有 DSH 项目绑定：默认作用域从 global 起步，否则项目级 + projectKey 未知会把整张列表藏掉。
+  const shell = new SerialLogSettingsStore(createStorage(), { scopeLevel: 'global' });
+  shell.load();
+  assert.equal(shell.get().scopeLevel, 'global');
+  assert.equal(shell.getSources().scopeLevel, 'missing', '用户没表态：来源仍是 missing，不是「用户设了 global」');
+  assert.equal(shell.get().maxLines, 100000, '其它默认值不受补丁影响');
+
+  // 用户显式存过 project：存储值仍然优先（补丁只是默认值）。
+  const explicit = new SerialLogSettingsStore(
+    createStorage({ [SETTINGS_KEY]: JSON.stringify({ scopeLevel: 'project' }) }),
+    { scopeLevel: 'global' },
+  );
+  explicit.load();
+  assert.equal(explicit.get().scopeLevel, 'project');
+  assert.equal(explicit.getSources().scopeLevel, 'user');
+});

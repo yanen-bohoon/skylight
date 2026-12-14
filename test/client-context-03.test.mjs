@@ -9,6 +9,7 @@ import {
   sessionList,
 } from './client-harness.mjs';
 import { SERIAL_LOG_STREAM_PATH } from '../host/stream-paths.js';
+import { ACTION_NAMES } from '../host/protocol.js';
 
 /**
  * DSH 0.3 的渲染层上下文是 cordis 严格代理：读未注入/未提供的键直接抛
@@ -173,7 +174,10 @@ test('壳路径回归：普通对象 ctx + shell:true 仍走 connection.kernel �
 
   const { logModel } = mainInjected(slots);
   await logModel.refreshSessions();
-  assert.ok(rpcCalls.some(call => call.action === 'serialLog/session/list'), '壳内核仍按动作名收到 RPC');
+  assert.ok(
+    rpcCalls.some(call => call.action === ACTION_NAMES.SESSIONS[0]),
+    '壳内核仍按动作名收到 RPC（壳走冻结动作表，会话列表 = sessions.list）',
+  );
   logModel.dispose();
 });
 

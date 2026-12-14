@@ -40,7 +40,7 @@ const TOOL_ACTIONS = {
 const TOOL_PARAMETERS = {
   serial_status: [],
   serial_list: [],
-  serial_open: ['port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name'],
+  serial_open: ['port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'presencePolicy', 'stableId'],
   serial_write: ['sessionId', 'text'],
   serial_read: ['sessionId', 'cursor', 'maxBytes', 'waitMs'],
   serial_close: ['sessionId'],
@@ -52,7 +52,7 @@ const TOOL_PARAMETERS = {
 const REQUIRED = {
   serial_status: [],
   serial_list: [],
-  serial_open: ['port', 'baudRate'],
+  serial_open: ['baudRate'],
   serial_write: ['sessionId', 'text'],
   serial_read: ['sessionId'],
   serial_close: ['sessionId'],
@@ -93,6 +93,36 @@ test('tools: required arrays and enums are identical to §4.7 for all 9', () => 
     }
   }
   assert.deepEqual(enums, ['serial_open.dataBits', 'serial_open.stopBits', 'serial_open.parity']);
+});
+
+test('tools: serial_open exposes intermittent-device fields with a conditional port rule', () => {
+  const tool = byName().get('serial_open');
+  const props = tool.inputSchema.properties;
+  assert.equal(props.presencePolicy.type, 'string');
+  assert.equal(props.stableId.type, 'string');
+  assert.ok(!tool.inputSchema.required.includes('presencePolicy'));
+  assert.ok(!tool.inputSchema.required.includes('stableId'));
+
+  // 严格会话必须有端口；间歇会话可以只凭 stableId 等设备。
+  assert.equal(face.toolArgumentProblem(tool, { baudRate: 115200 }), 'missing required argument port');
+  assert.equal(
+    face.toolArgumentProblem(tool, { baudRate: 115200, presencePolicy: 'intermittent', stableId: 'USB\\VID_303A&PID_1001\\X' }),
+    null,
+  );
+  assert.equal(face.toolArgumentProblem(tool, { port: 'COM20', baudRate: 115200, presencePolicy: 'intermittent' }), null);
+  assert.match(
+    face.toolArgumentProblem(tool, { port: 'COM20', baudRate: 115200, presencePolicy: 'sometimes' }) ?? '',
+    /presencePolicy/,
+  );
+
+  // 两个字段原样进 serial.open 的参数（port → path 的改名照旧）。
+  const rpc = face.rpcRequest('serial_open', {
+    port: 'COM20', baudRate: 115200, presencePolicy: 'intermittent', stableId: 'USB\\VID_303A&PID_1001\\X',
+  });
+  assert.equal(rpc.action, 'serial.open');
+  assert.equal(rpc.params.path, 'COM20');
+  assert.equal(rpc.params.presencePolicy, 'intermittent');
+  assert.equal(rpc.params.stableId, 'USB\\VID_303A&PID_1001\\X');
 });
 
 test('tools: only serial_open and ssh_open gained an optional name', () => {

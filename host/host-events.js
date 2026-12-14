@@ -232,6 +232,8 @@ export class HostEvents {
   #seq = 0;
   #ring = []; // 按 seq 升序；只保留"最近 4096 条 且 在 15 分钟窗口内"的帧
   #frames = [];
+  /** 实时订阅者（`/events` 每条连接一个）；首帧 reset 走 `subscribe()`，不在这里。 */
+  #listeners = new Set();
 
   /**
    * @param {object} options
@@ -291,18 +293,40 @@ export class HostEvents {
     this.#ring.push(fitted);
     this.#expire();
     while (this.#ring.length > EVENT_REPLAY_RING_SIZE) this.#ring.shift();
+    // 实时订阅者（`/events` 的每条连接）：首帧 reset 与回放由 `subscribe()` 一次给出，
+    // 之后每一帧都从这里推出去。一个订阅者抛错不拖住别的，也不把 publish 变成失败。
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(fitted);
+      } catch {
+        // 传输层已经断开之类的错误，由那条连接自己收尾。
+      }
+    }
     return fitted;
+  }
+
+  /**
+   * 订阅实时帧（不含首帧 `sessions.reset` 与回放——那两半由 `subscribe()` 一次给出）。
+   * 返回取消函数；`/events` 的每条连接在关闭时调用它。
+   */
+  onFrame(listener) {
+    if (typeof listener !== 'function') throw new TypeError('HostEvents onFrame needs a function');
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
   }
 
   /**
    * 一个订阅者的帧序列（§4.5 规则 2/3）：
    * 首帧恒为 `sessions.reset`；`since ∈ [floor, head]` 再补 `since+1 … head`，
    * 其余（缺省 / 早于环底 / 大于 head）只发 reset，不回放也不猜。
+   *
+   * `scope` 原样交给 snapshot：reset 是**这个订阅者**的投影，项目级订阅者不许在首帧里
+   * 看到别的项目的会话（令牌给的 scope 是唯一授权点，这里不改写）。
    */
-  subscribe({ since } = {}) {
+  subscribe({ since, scope } = {}) {
     this.#expire();
     const head = this.#seq;
-    const { sessions, projectKey } = this.#snapshot();
+    const { sessions, projectKey } = this.#snapshot(scope);
     const reset = {
       v: EVENT_FRAME_VERSION,
       seq: head,

@@ -25,11 +25,11 @@ import { ENDPOINTS, PROTOCOL_VERSION } from '../host/protocol.js';
 import { createHostClient } from './host-client.mjs';
 import {
   TOOLS,
-  argumentProblem,
   initializeResult,
   mcpError,
   mcpResult,
   rpcRequest,
+  toolArgumentProblem,
 } from '../host/mcp-face.js';
 import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/announce.mjs';
 import { findDiscoveryForPid, readDiscovery, waitForHost } from '../app/launch.mjs';
@@ -459,7 +459,7 @@ export function createHostLink({
   return Object.freeze({
     /**
      * 一次工具调用 → 主机 `/rpc` 的 `{ok, value}` / `{ok:false, error}`（与主机信封同形）。
-     * 参数校验不在这里：工具层已经用 `argumentProblem` 拒过，不落主机。
+     * 参数校验不在这里：工具层已经用 `toolArgumentProblem` 拒过，不落主机。
      *
      * @param {string} toolName
      * @param {Record<string, unknown>} [args]
@@ -515,7 +515,7 @@ export function createMcpServer({ host } = {}) {
     const args = params?.arguments ?? {};
     const tool = TOOLS.find((entry) => entry.name === params?.name);
     if (tool === undefined) return rpcError(id, -32602, `unknown tool ${String(params?.name)}`);
-    const problem = argumentProblem(tool.inputSchema, args);
+    const problem = toolArgumentProblem(tool, args);
     if (problem !== null) {
       // 参数错在工具层直接拒，不落主机（§4.7 错误表最后一行）。
       return reply(id, mcpResult(failure('tool/invalid-arguments', `${tool.name}: ${problem}`), tool.name));
