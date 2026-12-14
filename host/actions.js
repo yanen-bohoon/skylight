@@ -845,6 +845,18 @@ async function runSessionsClose(ctx) {
   }
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (projection === null) return notFound(sessionId);
+  // I7–I10：`closed` 是终态，对它发起关闭的契约答案是 `session/not-found`。
+  // 但注册表里确实可能留着一条投影为 `closed` 的会话（端口被驱动关掉后要等用户关一次
+  // 才走 T10）。只回 not-found 不删条目，下一帧 `sessions.list` 又会把它画回来，所以先让
+  // 服务真的收尾（移除条目 + 关日志 writer），再按 not-found 作答——不是把行藏起来。
+  if (projection.state === 'closed') {
+    try {
+      await service.close(sessionId, { scope: ctx.scope });
+    } catch {
+      // 收尾失败仍按契约答 not-found；失败原因由服务自己记账，条目留给下一次关闭再收。
+    }
+    return notFound(sessionId);
+  }
   // I10 / I1–I3：表里没有这条边就是非法状态，如实拒掉（`closing` 自环不算新迁移）。
   const verdict = checkTransition(projection.state, closingState(projection.state));
   if (verdict.ok === false) {

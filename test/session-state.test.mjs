@@ -132,6 +132,42 @@ test('hard rule: closed is terminal and does not appear in sessions.list', async
   );
 });
 
+test('closed projection: sessions.close answers not-found, reaps the entry and closes its writer', async () => {
+  // 端口被驱动关掉的会话会以投影 `closed` 留在注册表里，直到用户关一次才走 T10。
+  // 契约 I7–I10 对这种"终态复活"的答案是 session/not-found；但它必须真的收尾，
+  // 不是只回一个码——否则下一帧 sessions.list 又会把行画回来（诊断报告 §2 R2）。
+  const harness = wiringHarness({});
+  const closedWriters = [];
+  harness.service.setLogArchive({
+    openSession: async () => {
+      throw new Error('this case never opens a session');
+    },
+    closeSession: async (sessionId) => {
+      closedWriters.push(sessionId);
+      return { sessionId, closedAt: 1765500000000 };
+    },
+  });
+  const session = wiringSession({ id: 'serial-ghost', path: 'COM20', baudRate: 115200, initialState: 'disconnected' });
+  harness.registry.add({ id: 'serial-ghost', kind: 'serial', session, meta: {} });
+  harness.registry.setName('serial-ghost', 'COM20 #1');
+
+  const listed = await harness.call('sessions.list');
+  assert.deepEqual(
+    listed.value.sessions.map((entry) => [entry.id, entry.state]),
+    [['serial-ghost', 'closed']],
+    '前置：注册表里有一条投影为 closed 的会话',
+  );
+
+  const closed = await harness.call('sessions.close', { sessionId: 'serial-ghost' });
+  assert.equal(closed.ok, false);
+  assert.equal(closed.error.code, 'session/not-found', 'I7–I10：终态复活的答案是 not-found，不是 host/internal');
+
+  assert.equal(session.state.closes, 1, '服务必须真的关掉它');
+  assert.deepEqual(closedWriters, ['serial-ghost'], '日志 writer 必须收尾');
+  const after = await harness.call('sessions.list');
+  assert.deepEqual(after.value.sessions, [], '注册表里不许留幽灵条目');
+});
+
 for (const [id, from, to, code] of ILLEGAL_EDGES) {
   test(`illegal edge ${id} of 10: ${from}->${to} is rejected with ${code}`, () => {
     assert.equal(isTransitionAllowed(from, to), false);

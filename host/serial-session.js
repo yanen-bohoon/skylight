@@ -108,6 +108,19 @@ function normalizeError(error, fallbackCode) {
   return new SerialSessionError(code, message, { cause: causeOf(error) });
 }
 
+/**
+ * 驱动侧已经关掉端口时，`transport.close()` 的同义拒绝。
+ *
+ * `@serialport/stream` 在 `isOpen === false` 时给 `Error('Port is not open')`（没有 code）；
+ * 本仓的 `SerialPortTransport` 也可能给 `port/not-open`。这两句都只说明"句柄已经交还"，
+ * 不是"关不掉"，收尾路径必须把它当成功——否则会话永远留在注册表里。
+ */
+function isPortAlreadyClosed(error) {
+  if (error === null || typeof error !== 'object') return false;
+  if (error.code === 'port/not-open') return true;
+  return error.message === 'Port is not open' || error.message === 'Serial port is not open';
+}
+
 function mapOpenErrorCode(error, message) {
   if (error !== null && typeof error === 'object' && typeof error.code === 'string' && error.code.startsWith('port/')) {
     return error.code;
@@ -1034,7 +1047,14 @@ export class SerialSession {
     this.#detachTransport();
 
     this.#transportRelease = Promise.resolve().then(async () => {
-      await transport.close?.();
+      try {
+        await transport.close?.();
+      } catch (error) {
+        // 驱动已经把端口关掉时，close 只剩两句话可说：「Port is not open」/`port/not-open`。
+        // 那正是「句柄已经交还」，收尾必须算成功——否则一条掉线会话永远关不掉
+        // （诊断报告 §2 R1：会话卡在列表里、writer 永不收尾）。
+        if (!isPortAlreadyClosed(error)) throw error;
+      }
       if (this.#transport === transport) this.#transport = null;
     });
     try {
@@ -1381,7 +1401,10 @@ export class SerialSession {
     if (this.#state === 'disconnected' || this.#state === 'error') return;
     // 端口自己没了：暂停中寄存的尾巴跟着句柄一起消失，记账后再收尾。
     this.#accountPausedDiscard('lost-while-paused');
-    this.#readBackpressure.detach();
+    // 句柄已经随驱动消失：监听解绑之外还要把 transport 摘掉。留着它的唯一后果，
+    // 是之后的 close() 去关一个已经关掉的端口（`Port is not open`）→ 会话永远关不掉。
+    this.#detachTransport();
+    this.#transport = null;
     this.#flush();
     this.#stopStats();
     this.#setState('disconnected');

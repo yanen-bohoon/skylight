@@ -64,7 +64,9 @@ function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, creat
   }
   if (typeof dshSessionId === 'string' && dshSessionId.trim() !== '') meta.dshSessionId = dshSessionId.trim();
   if (typeof projectKey === 'string' && projectKey.trim() !== '') meta.projectKey = projectKey.trim();
-  if (Number.isFinite(createdAt)) meta.createdAt = createdAt;
+  // `openedAt` 只能是登记那一刻的主机时钟（§3.1）：没有调用方给 createdAt 时就地补一次，
+  // 不要留给投影用 `now()` 现算——那会让每次 `sessions.list` 报一个不同的"打开时间"。
+  meta.createdAt = Number.isFinite(createdAt) ? createdAt : now();
   return meta;
 }
 

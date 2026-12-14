@@ -1088,6 +1088,44 @@ test('SerialSession: autoReconnect off leaves the session disconnected after tra
   assert.equal(resolveCalls, 0);
 });
 
+test('SerialSession: a port the driver closed is not asked to close again, and closing still succeeds', async () => {
+  const transport = new FakeTransport();
+  let closeCalls = 0;
+  // 驱动侧关闭之后，serialport 只会答这一句（`@serialport/stream` 的 close 守卫）。
+  transport.close = async () => {
+    closeCalls += 1;
+    throw new Error('Port is not open');
+  };
+  const session = new SerialSession({ id: 'lost-1', path: 'COM20', baudRate: 115200, transport });
+  await session.open();
+
+  // 端口自己没了：句柄在回调之前就已经被驱动收走。
+  transport.closeListener?.();
+  assert.equal(session.getState(), 'disconnected');
+
+  await session.close();
+
+  assert.equal(session.getState(), 'disconnected');
+  assert.equal(closeCalls, 0, '句柄已随驱动消失：收尾不应再去关一个已经关掉的端口');
+});
+
+test('SerialSession: closing reports success when the driver already released the port', async () => {
+  const transport = new FakeTransport();
+  transport.close = async () => {
+    throw new Error('Port is not open');
+  };
+  const session = new SerialSession({ id: 'lost-2', path: 'COM21', baudRate: 115200, transport });
+  await session.open();
+
+  // 读失败让会话进 error，但句柄已经被驱动收走：这次 close 会碰到 "Port is not open"。
+  transport.emitError(new Error('read failed'));
+  assert.equal(session.getState(), 'error');
+
+  await session.close();
+
+  assert.equal(session.getState(), 'disconnected');
+});
+
 test('SerialSession: manual close cancels a pending reconnect timer', async () => {
   const first = new ReconnectTransport();
   let resolveCalls = 0;
@@ -1318,5 +1356,4 @@ test('SerialSession: a write whose transport never settles times out instead of 
   );
   assert.equal(session.getState(), 'error');
 });
-
 
