@@ -94,6 +94,7 @@ function nonNegativeInteger(value, fallback, name) {
  *   statsIntervalMs?: number,
  *   maxFrameBytes?: number,
  *   now?: () => number,
+ *   scopeOfRequest?: ((request: object) => object | null) | null,
  * }} options
  * @returns {() => void}
  */
@@ -104,6 +105,7 @@ export function registerSshTerminalStream({
   WebSocketServer,
   maxBufferedBytes,
   resolveCallerScope = null,
+  scopeOfRequest = null,
   statsIntervalMs,
   maxFrameBytes,
   now,
@@ -157,7 +159,12 @@ export function registerSshTerminalStream({
 
     try {
       // 流也是读：作用域与列表/详情同一套；调用方没给项目就是默认项目。
-      const scope = resolveScope({ projectKey });
+      // 独立主机按**令牌**定作用域（root=global），查询串里的 projectKey 不生效；
+      // 没有注入口（DSH 路径）时仍按 dshSessionId / 查询串派生，行为不变。
+      const providedScope = typeof scopeOfRequest === 'function' ? scopeOfRequest(request) : null;
+      const scope = providedScope !== null && providedScope !== undefined
+        ? providedScope
+        : resolveScope({ projectKey });
       wss.handleUpgrade(request, socket, head, (ws) => {
         let unsubscribe = null;
         let cleanedUp = false;

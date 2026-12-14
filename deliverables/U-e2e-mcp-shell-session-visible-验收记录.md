@@ -34,6 +34,12 @@ MCP `serial_close` 后树实时回到空态；再次打开再次实时出现。�
   组合根在壳模式用它，DSH 插件路径一字未动。
 - **壳默认作用域是 project 且 projectKey 为 null** → 树把所有会话都藏起来。壳模式默认
   `scopeLevel:'global'`（root token 的真实作用域）。
+- **每会话的日志流把「没给 projectKey」当成默认项目**（第三处，行看不到的根因）：
+  `host/stream.js` / `host/ssh-terminal-stream.js` 用 `resolveScope({projectKey})` 从查询串
+  派生作用域；壳是 root 令牌、global 作用域，查询串本来就不该带项目键，于是被当成默认项目，
+  `service.subscribe` 抛「session not found」→ 1008 关流 → 面板永远 0 行。修复：两条流都接
+  `scopeOfRequest` 注入口，独立主机按**令牌**定作用域（root=global、项目令牌=绑定项目），
+  查询串的 key 不生效；DSH 路径没有注入口，行为不变。
 - **MCP 工具面参数**（前一段已并入本提交）：`serial_open` 补齐 `presencePolicy`/`stableId`，
   `callMcpTool` 统一 `toolArgumentProblem` 参数校验。
 
@@ -50,6 +56,9 @@ MCP `serial_close` 后树实时回到空态；再次打开再次实时出现。�
 - `test/host-events.test.mjs`：`onFrame` 实时帧/退订/坏监听器隔离；`subscribe` 作用域透传。
 - `test/host-contract.test.mjs`：`/events` 发布帧实时到达；项目订阅者只收本项目帧。
 - `test/host-service-map.test.mjs`：每个模型服务都映射到冻结动作名，参数原样透传。
+- `test/stream.test.mjs`、`test/ssh-terminal-stream.test.mjs`：令牌作用域优先于查询串
+  projectKey；没有注入口时（DSH 路径）仍按查询串派生，行为不变。
+- `test/host-contract.test.mjs`：root 令牌不带 projectKey 也能订到流（快照不是 1008）。
 - `test/client-state-stores-unit.test.mjs`：壳存储默认作用域补丁（存过的值优先）。
 - `test/u36-shell-fixes.test.mjs`、`test/shell-mount.test.mjs`：挂载层赌固定毫秒的等待改为轮询
   （全量并发时 client.js 启动被拖慢导致的假红，与本单无关但会互相遮挡）。

@@ -139,6 +139,7 @@ function closeWithoutSession(ws) {
  *   connection?: { admitConnection?: (request: object) => { peer?: unknown, release?: Function, rejection?: number } } | null,
  *   service: { subscribe: (sessionId: string, listener: (frame: object) => void) => Function },
  *   WebSocketServer: new (options: { noServer: true }) => { handleUpgrade: Function, close?: Function },
+ *   scopeOfRequest?: ((request: object) => object | null) | null,
  * }} options
  * @returns {() => void}
  */
@@ -148,6 +149,7 @@ export function registerSerialLogStream({
   service,
   WebSocketServer,
   resolveCallerScope = null,
+  scopeOfRequest = null,
   watermarkPollMs = READ_BACKPRESSURE_POLL_MS,
 } = {}) {
   if (webServer === null || typeof webServer !== 'object' || typeof webServer.registerUpgrade !== 'function') {
@@ -196,7 +198,12 @@ export function registerSerialLogStream({
 
     try {
       // 流也是读：作用域与列表/详情同一套；调用方没给项目就是默认项目。
-      const scope = resolveScope({ projectKey });
+      // 独立主机按**令牌**定作用域（root=global），查询串里的 projectKey 不生效；
+      // 没有注入口（DSH 路径）时仍按 dshSessionId / 查询串派生，行为不变。
+      const providedScope = typeof scopeOfRequest === 'function' ? scopeOfRequest(request) : null;
+      const scope = providedScope !== null && providedScope !== undefined
+        ? providedScope
+        : resolveScope({ projectKey });
       wss.handleUpgrade(request, socket, head, (ws) => {
         let unsubscribe = null;
         let cleanedUp = false;

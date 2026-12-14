@@ -582,6 +582,8 @@ export function createHostServer({
         service,
         WebSocketServer: WebSocketServerClass,
         resolveCallerScope: () => undefined,
+        // 作用域只由令牌给：root 令牌 = global，项目令牌 = 绑定项目；查询串的 key 不生效。
+        scopeOfRequest: (request) => scopeOfToken(clientTokenOf(request)),
       }));
     }
     if (typeof service.subscribeTerminal === 'function') {
@@ -591,6 +593,7 @@ export function createHostServer({
         service,
         WebSocketServer: WebSocketServerClass,
         resolveCallerScope: () => undefined,
+        scopeOfRequest: (request) => scopeOfToken(clientTokenOf(request)),
       }));
     }
     return disposers;

@@ -1739,6 +1739,38 @@ test('/events: a project subscriber receives live frames only for its own projec
   assert.equal(opened[0].data.session.id, 'serial-log-a');
 });
 
+test('/serialLog/stream: the root token streams any project without a query projectKey', async (t) => {
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const seen = [];
+  const service = {
+    subscribe(sessionId, listener, options) {
+      seen.push({ sessionId, scope: options?.scope ?? null });
+      // 真服务只对「作用域里看得见」的会话发快照；这里用同一条规则：不是 global 就当作看不见。
+      if (options?.scope?.level !== 'global') throw new Error(`session not found: ${sessionId}`);
+      listener({ type: 'snapshot', session: { id: sessionId }, lines: [] });
+      return () => {};
+    },
+  };
+  const host = createHostServer({ clientRegistry: clients, service });
+  const port = await host.listen();
+  t.after(() => host.close());
+
+  const frames = [];
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${port}${SERIAL_LOG_STREAM_PATH}?sessionId=serial-log-9&${TOKEN_QUERY}=${ROOT_TOKEN}`,
+  );
+  t.after(() => ws.close());
+  await new Promise((resolve, reject) => {
+    ws.on('message', (raw) => {
+      frames.push(JSON.parse(String(raw)));
+      if (frames.length === 1) resolve();
+    });
+    ws.on('error', reject);
+  });
+  assert.equal(frames[0].type, 'snapshot', '不带 projectKey 也必须收到快照，而不是 1008');
+  assert.equal(seen[0].scope.level, 'global', 'root 令牌 = global；查询串没给项目不能被当成默认项目');
+});
+
 test('protocol: version mismatch is host/protocol-mismatch with both versions in the message', async () => {
   const { waitForHost } = await import('../app/launch.mjs');
   const hostProtocol = PROTOCOL_VERSION + 1;

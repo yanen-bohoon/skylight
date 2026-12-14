@@ -71,7 +71,7 @@ class FakeWebSocketServer {
   }
 }
 
-function createHarness({ admission, connection: connectionOverride } = {}) {
+function createHarness({ admission, connection: connectionOverride, scopeOfRequest } = {}) {
   const harness = { releaseCalls: 0 };
   const actualAdmission = admission === undefined
     ? {
@@ -98,8 +98,8 @@ function createHarness({ admission, connection: connectionOverride } = {}) {
     },
   };
   const service = {
-    subscribe(sessionId, listener) {
-      subscriptions.push({ sessionId, listener });
+    subscribe(sessionId, listener, options) {
+      subscriptions.push({ sessionId, listener, scope: options?.scope });
       listener({ type: 'snapshot', session: { id: sessionId, path: 'COM3', baudRate: 115200 }, lines: [] });
       return () => {
         harness.unsubscribed = true;
@@ -119,6 +119,7 @@ function createHarness({ admission, connection: connectionOverride } = {}) {
       connection,
       service,
       WebSocketServer: FakeWebSocketServer,
+      ...(scopeOfRequest === undefined ? {} : { scopeOfRequest }),
     }),
   };
 }
@@ -328,5 +329,40 @@ test('stream: neither admission capability throws a clear TypeError', async () =
     /registerSerialLogStream requires connection\.admitConnection .*fourth peer argument/,
   );
   assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
+  h.cleanup();
+});
+
+/**
+ * 独立主机的流按**令牌**定作用域：root 令牌 = global，查询串里的 projectKey 不生效。
+ *
+ * 2026-12-14 端到端验收的事故：壳（root 令牌）连 `/serialLog/stream` 时模型按 global
+ * 作用域不带 projectKey，流这边却把「没给项目」当成默认项目——会话不在默认项目里，
+ * `subscribe` 直接抛「session not found」，1008 关流，面板永远 0 行。
+ */
+test('stream: a token-scoped caller reads with the token scope, not the query projectKey', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const globalScope = Object.freeze({ level: 'global', projectKey: null, dshSessionId: null });
+  const h = createHarness({ scopeOfRequest: () => globalScope });
+  await h.routes[0].handler(
+    { url: '/serialLog/stream?sessionId=serial-log-9&projectKey=someone-else' },
+    new FakeSocket(),
+    Buffer.alloc(0),
+  );
+  assert.equal(h.subscriptions.length, 1);
+  assert.deepEqual(h.subscriptions[0].scope, globalScope, '查询串的 projectKey 不能改写令牌作用域');
+  h.cleanup();
+});
+
+test('stream: without a token scope hook the query projectKey still selects the scope (DSH path)', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const h = createHarness();
+  await h.routes[0].handler(
+    { url: '/serialLog/stream?sessionId=session-1&projectKey=proj-a' },
+    new FakeSocket(),
+    Buffer.alloc(0),
+  );
+  assert.equal(h.subscriptions.length, 1);
+  assert.equal(h.subscriptions[0].scope.level, 'project');
+  assert.equal(h.subscriptions[0].scope.projectKey, 'proj-a');
   h.cleanup();
 });

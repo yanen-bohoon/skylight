@@ -78,7 +78,7 @@ class FakeWebSocketServer {
   }
 }
 
-function createHarness({ connection: connectionOverride } = {}) {
+function createHarness({ connection: connectionOverride, scopeOfRequest } = {}) {
   const harness = { releaseCalls: 0 };
   const routes = [];
   const subscriptions = [];
@@ -102,8 +102,8 @@ function createHarness({ connection: connectionOverride } = {}) {
     },
   };
   const service = {
-    subscribeTerminal(sessionId, listener) {
-      subscriptions.push({ sessionId, listener });
+    subscribeTerminal(sessionId, listener, options) {
+      subscriptions.push({ sessionId, listener, scope: options?.scope });
       listener({
         type: 'ready',
         session: { id: sessionId, transport: 'ssh', terminal: true, host: 'h', user: 'u', port: 22 },
@@ -126,6 +126,7 @@ function createHarness({ connection: connectionOverride } = {}) {
       connection,
       service,
       WebSocketServer: FakeWebSocketServer,
+      ...(scopeOfRequest === undefined ? {} : { scopeOfRequest }),
     }),
   };
 }
@@ -388,5 +389,20 @@ test('ssh terminal stream: neither admission capability throws a clear TypeError
     /registerSshTerminalStream requires connection\.admitConnection .*fourth peer argument/,
   );
   assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
+  h.cleanup();
+});
+
+/** 同 `stream.test.mjs`：独立主机按令牌定作用域，查询串的 projectKey 不生效。 */
+test('ssh terminal stream: a token-scoped caller reads with the token scope, not the query key', async () => {
+  FakeWebSocketServer.instances.length = 0;
+  const globalScope = Object.freeze({ level: 'global', projectKey: null, dshSessionId: null });
+  const h = createHarness({ scopeOfRequest: () => globalScope });
+  await h.routes[0].handler(
+    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-9&projectKey=someone-else' },
+    new FakeSocket(),
+    Buffer.alloc(0),
+  );
+  assert.equal(h.subscriptions.length, 1);
+  assert.deepEqual(h.subscriptions[0].scope, globalScope);
   h.cleanup();
 });
