@@ -1,5 +1,7 @@
 # 验收项 二：壳 UI 人肉测试提问单
 
+> 状态（2026-12-14 owner 决定）：本单暂缓。前端大师正在做壳 UI 整理（shell-ui-chrome #0040、shell-ui-theme #0041 等），整理完成后再由 owner 人肉测试；H1/H2 两个产品问题同步推迟到那时再拍板。
+
 环境：壳与主机已运行（窗口已开，会话树为空）；frpc 12222 在线（Mac Studio `001deMac-Studio`，用户 a001，密钥 `C:\Users\Administrator\.ssh\mac_id_ed25519`）。
 回答方式：按编号回「通过 / 不通过 + 现象」；不通过时写清你看到什么、点的是哪里。
 
