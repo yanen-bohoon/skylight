@@ -352,7 +352,7 @@ function fakeIpcFor(impl) {
 }
 
 /** 与 `test/shell-mount.test.mjs` 同一套真挂载：唯一替换是主机那一侧（假实现 + 生产 kernel）。 */
-async function mountShell({ sessions = [SESSION({ active: true })], devices = null, holdList = false, holdClose = false, streamFrames = null } = {}) {
+async function mountShell({ sessions = [SESSION({ active: true })], devices = null, holdList = false, holdClose = false, streamFrames = null, settings = null, listProjectKey = 'dsh-io-workbench' } = {}) {
   const html = read('shell/window.html');
   const dom = new JSDOM(html, { url: 'http://shell.test/', runScripts: 'outside-only' });
   const { window } = dom;
@@ -360,6 +360,7 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
   // 固定成 zh-CN，走的就是真实壳词典（不再是旧的英文兜底）。
   Object.defineProperty(window.navigator, 'language', { value: 'zh-CN', configurable: true });
   if (devices !== null) window.localStorage.setItem('dsh.serial-log.devices.v1', JSON.stringify(devices));
+  if (settings !== null) window.localStorage.setItem('dsh.serial-log.settings.v1', JSON.stringify(settings));
   const eventSockets = [];
   const impl = {
     async rpc(action) {
@@ -367,10 +368,10 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
       // K4：关闭请求永不回执 → 模型停在 `disconnecting`（只读态）供断言。
       if (holdClose === true && (name === 'sessions.close' || name === 'serialLog/session/close')) return new Promise(() => {});
       if (name === 'sessions.list' || name.includes('session/list')) {
-        return { ok: true, value: { projectKey: 'dsh-io-workbench', sessions: holdList ? [] : sessions } };
+        return { ok: true, value: { projectKey: listProjectKey, sessions: holdList ? [] : sessions } };
       }
       if (name.includes('session/current')) {
-        return { ok: true, value: { projectKey: 'dsh-io-workbench', session: null } };
+        return { ok: true, value: { projectKey: listProjectKey, session: null } };
       }
       if (name.includes('ports.list') || name === 'ports.list') {
         return { ok: true, value: { ports: [{ path: 'COM3', name: 'CP2102', stableId: 'USB\\VID_10C4', kind: 'bridge', chip: 'CP210x', inUse: true }, { path: 'COM5', name: 'CH340', stableId: 'USB\\VID_1A86', kind: 'bridge', chip: 'CH340', inUse: false }] } };
@@ -425,6 +426,31 @@ test('B9 挂载层：点树行把 P2 切到该会话（SSH 会话点开即渲染
     window.document.querySelector('[data-sh-tree-row="s:s2"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await waitFor(() => content.querySelector('[data-dsl-pane="s2"]') !== null);
     assert.ok(content.querySelector('[data-dsl-pane="s2"]'), '点 s2 行后 P2 必须切到 s2（B9）');
+  } finally {
+    mounted.dom.window.close();
+  }
+});
+
+test('回归：壳里存过别项设置（没写 scopeLevel）后，点未分组会话行照样切 pane', async () => {
+  // 壳没有 DSH 项目绑定，scopeLevel 的默认值靠 SerialLogSettingsStore 的默认值补丁给
+  // global。只要 localStorage 存过任何一项设置（JSON 存在），load 的 JSON 分支必须仍然
+  // 带上这份补丁——否则 scopeLevel 落回 project、#projectKey 又是 null，整个会话列表被
+  // #visibleInScope 藏掉：树用 /events 画得出“未分组”那 1 条，点它却没任何反应。
+  const sessions = [SESSION({
+    id: 'ssh-1', sessionType: 'ssh', terminal: true, name: 'root@hw.remote #1',
+    project: 'uncategorized', agent: null, openedBy: 'human', openedAt: 1000,
+    state: 'open', path: '', baudRate: 0, user: 'root', host: 'hw.remote', port: 22,
+  })];
+  const mounted = await mountShell({ sessions, settings: { showTimestamps: true }, holdList: true, listProjectKey: null });
+  const { window, eventSockets } = mounted;
+  try {
+    eventSockets[0].emit(resetFrame(sessions));
+    const content = window.document.querySelector('#sh-content-slot');
+    await waitFor(() => window.document.querySelector('[data-sh-tree-row="s:ssh-1"]') !== null);
+    assert.ok(content.querySelector('[data-sh-empty-title]'), '点之前右侧仍是「选择一个会话」空态');
+    window.document.querySelector('[data-sh-tree-row="s:ssh-1"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    await waitFor(() => content.querySelector('[data-dsl-pane="ssh-1"]') !== null);
+    assert.ok(content.querySelector('[data-dsl-pane="ssh-1"]'), '点未分组会话行后 P2 必须切到该会话');
   } finally {
     mounted.dom.window.close();
   }

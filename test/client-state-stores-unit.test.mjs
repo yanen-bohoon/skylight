@@ -95,6 +95,18 @@ test('SerialLogSettingsStore: a defaults patch (shell → scopeLevel global) onl
   assert.equal(shell.getSources().scopeLevel, 'missing', '用户没表态：来源仍是 missing，不是「用户设了 global」');
   assert.equal(shell.get().maxLines, 100000, '其它默认值不受补丁影响');
 
+  // 存过别项设置（JSON 存在但没写 scopeLevel）：缺失的 scopeLevel 仍要拿到补丁的 global。
+  // load 的 JSON 分支曾从 SETTINGS_DEFAULTS 起步，把补丁整个丢掉 → 壳落回 project：没有
+  // projectKey 的壳会把所有会话 #visibleInScope 藏掉，树看得到但点行没反应。
+  const partial = new SerialLogSettingsStore(
+    createStorage({ [SETTINGS_KEY]: JSON.stringify({ showTimestamps: true }) }),
+    { scopeLevel: 'global' },
+  );
+  partial.load();
+  assert.equal(partial.get().scopeLevel, 'global');
+  assert.equal(partial.getSources().scopeLevel, 'missing');
+  assert.equal(partial.get().showTimestamps, true);
+
   // 用户显式存过 project：存储值仍然优先（补丁只是默认值）。
   const explicit = new SerialLogSettingsStore(
     createStorage({ [SETTINGS_KEY]: JSON.stringify({ scopeLevel: 'project' }) }),

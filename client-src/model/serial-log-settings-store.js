@@ -97,7 +97,7 @@ export class SerialLogSettingsStore {
           return this.#commit(defaults, errors, SerialLogSettingsStore.#sourcesFor('unavailable'), []);
         }
 
-        const next = { ...SETTINGS_DEFAULTS };
+        const next = { ...defaults };
         const sources = SerialLogSettingsStore.#sourcesFor('missing');
         const explicit = [];
         for (const key of SETTINGS_KEYS) {
