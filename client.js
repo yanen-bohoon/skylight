@@ -21787,8 +21787,9 @@ window.__ModuleLoader__.load({
         node,
         className: classes.join(' '),
         height: metrics.sessionRow,
-        // 两级树里会话是项目的直接子行（DSH 的第二级），不再多缩一层 agent 位。
-        indent: shell ? (handlers.twoLevel === true ? metrics.agentIndent : metrics.sessionIndent) : 36,
+        // 验收：两级树里会话行的来源徽标顶到行卡最左侧——只留行自身的 8px 内边距，
+        // 不再按项目层级缩进（那会在徽标左边留一截空白）。
+        indent: shell ? (handlers.twoLevel === true ? 8 : metrics.sessionIndent) : 36,
         extra: dragProps,
         shell,
         selected: node.active,
