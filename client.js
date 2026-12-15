@@ -25324,6 +25324,8 @@ window.__ModuleLoader__.load({
         // 0040：壳侧栏的树头用图标键，树根填满侧栏；DSH 两样都不传，保持原样。
         shellTree: true,
         fillWidth: true,
+        // 验收：壳侧栏工作区只有「项目 → 会话」两级，来源徽标顶格、会话可拖动排序。
+        twoLevel: true,
         // U30：未分类 ⋯ 的两条接线（同上，判据唯一来源在模型层）。
         onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
         uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
