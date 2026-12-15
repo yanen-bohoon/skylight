@@ -341,6 +341,9 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
           const session = await service.open({
             ...values.open,
             ...executionSessionMeta(exec),
+            // 冲突判定与 status/list/close 同一 scope：看不见、也关不掉的旧会话
+            // 不能把新打开挡在 already-active 上。
+            scope,
           });
           return { ok: true, action: 'open', session: sessionInfo(session) };
         } catch (error) {

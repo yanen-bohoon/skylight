@@ -715,7 +715,6 @@ window.__ModuleLoader__.load({
       rowsCount: '{count} 行',
       rowsUnit: '行',
       noSessions: '还没有会话',
-      selectSessionTitle: '选择一个会话',
       emptyTerminalTitle: '终端还没有会话',
       refreshSessions: '刷新会话',
       copyVisible: '复制日志',
@@ -811,7 +810,7 @@ window.__ModuleLoader__.load({
       shellQuitStarting: '正在启动',
       shellQuitting: '正在退出',
       shellStatusStarting: '正在启动主机…',
-      shellStatusRunning: '运行中',
+      shellStatusRunning: '已连接',
       shellStatusReconnecting: '正在重连（{attempt}/{max}）',
       shellStatusError: '主机异常',
       shellStatusStopped: '已停止',
@@ -879,6 +878,8 @@ window.__ModuleLoader__.load({
       newSessionSshProfile: 'SSH 档案',
       newSessionPasswordOnce: '一次性口令',
       newSessionNameOptional: '名称（可选）',
+      newSessionProject: '项目',
+      newSessionProjectDefault: '不分组（默认）',
       newSessionErrPort: '请选择端口',
       newSessionErrStableId: '间歇设备必须填写稳定 ID',
       newSessionErrHost: '主机不能为空',
@@ -1301,7 +1302,6 @@ window.__ModuleLoader__.load({
       rowsCount: '{count} rows',
       rowsUnit: 'rows',
       noSessions: 'No sessions yet',
-      selectSessionTitle: 'Select a session',
       emptyTerminalTitle: 'No terminal session yet',
       refreshSessions: 'Refresh sessions',
       copyVisible: 'Copy log',
@@ -1395,7 +1395,7 @@ window.__ModuleLoader__.load({
       shellQuitStarting: 'Starting',
       shellQuitting: 'Quitting',
       shellStatusStarting: 'Starting host…',
-      shellStatusRunning: 'Running',
+      shellStatusRunning: 'Connected',
       shellStatusReconnecting: 'Reconnecting ({attempt}/{max})',
       shellStatusError: 'Host error',
       shellStatusStopped: 'Stopped',
@@ -1462,6 +1462,8 @@ window.__ModuleLoader__.load({
       newSessionSshProfile: 'SSH profile',
       newSessionPasswordOnce: 'One-time password',
       newSessionNameOptional: 'Name (optional)',
+      newSessionProject: 'Project',
+      newSessionProjectDefault: 'Ungrouped (default)',
       newSessionErrPort: 'Select a port',
       newSessionErrStableId: 'Intermittent devices need a stable ID',
       newSessionErrHost: 'Host cannot be empty',
@@ -2197,6 +2199,8 @@ window.__ModuleLoader__.load({
     const SSH_LOGIN_DRAFT = Object.freeze({
           host: '',
           name: '',
+          // 空串 = 不分组（沿用调用方作用域）；设备重连时填回记录里的项目。
+          projectKey: '',
           user: '',
           port: String(SSH_DEFAULT_PORT),
           identityFile: '',
@@ -2547,6 +2551,8 @@ window.__ModuleLoader__.load({
           settingsError: '',
           settingsLoadErrors: EMPTY_LINES,
           maxBytes: SETTINGS_DEFAULTS.maxBytes,
+          // 新建会话卡的项目候选（不含“不分组”，那一条由界面固定给出）。
+          newSessionProjects: Object.freeze([]),
           sshFormOpen: false,
           sshForm: SSH_LOGIN_DRAFT,
           sshStatus: 'idle',
@@ -7103,6 +7109,8 @@ window.__ModuleLoader__.load({
       #draftStorage = null;
       #dshSessionId = null;
       #projectKey = null;
+      // 主机投影里见过的项目名（新建会话卡的项目候选）；只做展示，不参与作用域判定。
+      #knownProjects = new Set();
       #historyStore = null;
       #deviceStore = null;
       #deletedLedger = null;
@@ -7775,9 +7783,24 @@ window.__ModuleLoader__.load({
           .sort((left, right) => (right.lastUsedAt ?? 0) - (left.lastUsedAt ?? 0));
       }
 
+      /**
+       * 新建会话卡的项目候选：当前模型里有会话的项目（“不分组”由界面单列），
+       * 按名称排序。只做展示顺序，不改任何作用域判定。
+       */
+      #newSessionProjects() {
+        const projects = new Set(this.#knownProjects);
+        for (const record of this.#sessions.values()) {
+          const key = textValue(record.projectKey);
+          if (key !== '' && key !== UNCATEGORIZED_PROJECT_KEY) projects.add(key);
+        }
+        if (this.#projectKey !== null && this.#projectKey !== UNCATEGORIZED_PROJECT_KEY) {
+          projects.add(this.#projectKey);
+        }
+        return [...projects].sort((left, right) => left.localeCompare(right));
+      }
+
       /** First run after the split: keep whatever 设备管理 already showed. */
-      #seedDevicesFromHistory() {
-        if (this.#deviceStore === null || this.#deviceStore.isInitialized()) return;
+      #seedDevicesFromHistory() {    if (this.#deviceStore === null || this.#deviceStore.isInitialized()) return;
         const history = this.#historyEntries();
         if (history.length === 0) return;
         // Oldest first so the newest record wins the device's `lastUsedAt`.
@@ -7892,6 +7915,12 @@ window.__ModuleLoader__.load({
 
       // ──── Session records and stream frames ───────────────────────────────────────────
       #adopt(raw, options = {}) {
+        // 主机投影的项目字段叫 `project`（不是 `projectKey`）：顺手记下项目名，
+        // 新建会话卡的项目候选就来自这里，不额外多一条 RPC。
+        if (raw !== null && typeof raw === 'object') {
+          const project = textValue(raw.project);
+          if (project !== '' && project !== UNCATEGORIZED_PROJECT_KEY) this.#knownProjects.add(project);
+        }
         const normalized = normalizeSessionInfo(raw);
         if (normalized === null) return null;
         let projectKey = normalized.projectKey;
@@ -8729,7 +8758,7 @@ window.__ModuleLoader__.load({
       updateSshForm = (patch) => {
         if (this.#disposed || patch === null || typeof patch !== 'object') return;
         const next = { ...this.#sshForm };
-        for (const key of ['host', 'user', 'port', 'identityFile', 'password', 'authMode', 'profileId', 'alias']) {
+        for (const key of ['host', 'user', 'port', 'identityFile', 'password', 'authMode', 'profileId', 'alias', 'projectKey']) {
           if (Object.prototype.hasOwnProperty.call(patch, key)) {
             next[key] = typeof patch[key] === 'string' ? patch[key] : String(patch[key] ?? '');
           }
@@ -8800,6 +8829,9 @@ window.__ModuleLoader__.load({
         const scopeProjectKey = scope === null ? this.#projectKey : (scope.projectKey === '' ? null : scope.projectKey);
         if (scopeSessionId !== null) payload.dshSessionId = scopeSessionId;
         if (scopeProjectKey !== null) payload.projectKey = scopeProjectKey;
+        // 卡上选的项目优先：设备列表的 [连接] 先让人选项目再登录。
+        const formProjectKey = textValue(this.#sshForm.projectKey);
+        if (formProjectKey !== '') payload.projectKey = formProjectKey;
         if (authMode === 'managed') {
           if (profileId !== '') {
             payload.profileId = profileId;
@@ -9113,6 +9145,10 @@ window.__ModuleLoader__.load({
         const waitForDeviceMs = Number.isInteger(draft.waitForDeviceMs) && draft.waitForDeviceMs >= 0
           ? draft.waitForDeviceMs
           : 0;
+        // 新建会话卡上选的项目优先于当前作用域；“不分组”是空串，仍交给调用方作用域。
+        const selectedProjectKey = textValue(draft.projectKey);
+        const projectKey = selectedProjectKey === '' ? this.#projectKey : selectedProjectKey;
+        const requestedTitle = textValue(draft.title);
         const request = {
           path: draft.path,
           baudRate: draft.baudRate,
@@ -9121,8 +9157,10 @@ window.__ModuleLoader__.load({
           // instead of sending an explicit empty string, which the Host rejects.
           ...textValue(draft.stableId) === '' ? {} : { stableId: draft.stableId },
           origin: 'human',
+          // 打开时就带上用户起的名字（Host 的 open 接受 `name`；空串 = 用默认名）。
+          ...requestedTitle === '' ? {} : { name: requestedTitle },
           ...this.#dshSessionId === null ? {} : { dshSessionId: this.#dshSessionId },
-          ...this.#projectKey === null ? {} : { projectKey: this.#projectKey },
+          ...projectKey === null ? {} : { projectKey },
           presencePolicy,
           ...presencePolicy === 'intermittent'
             ? {
@@ -9545,6 +9583,11 @@ window.__ModuleLoader__.load({
         return {
           key: NEW_SESSION_CARD_ID,
           stableId: '',
+          // 会话名与端口名分开：`name` 是端口描述（选端口时自动填），`title` 才是
+          // 用户给这条会话起的名字；空串表示交给 Host 按 §3.5 补默认名。
+          title: '',
+          // 空串 = 不分组（沿用调用方作用域），否则是用户选中的项目键。
+          projectKey: '',
           presencePolicy: DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: 0,
           reconnectDelaysMs: [...DEFAULT_RECONNECT_DELAYS_MS],
@@ -9567,6 +9610,8 @@ window.__ModuleLoader__.load({
         return {
           key: stableId,
           stableId,
+          title: '',
+          projectKey: '',
           presencePolicy: normalizePresencePolicy(port.presencePolicy) ?? DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: 0,
           reconnectDelaysMs: [...DEFAULT_RECONNECT_DELAYS_MS],
@@ -9701,6 +9746,8 @@ window.__ModuleLoader__.load({
           kind: 'new-session',
           stage: this.#newSessionStep,
           path: draft.path,
+          title: textValue(draft.title),
+          projectKey: textValue(draft.projectKey),
           baudRate: draft.baudRate,
           presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
           state: status?.state ?? 'idle',
@@ -9739,6 +9786,7 @@ window.__ModuleLoader__.load({
           port: Number.isInteger(port) ? port : 0,
           label: textValue(form.name) || (host === '' && user === '' ? '' : `${user}@${host}`),
           name: textValue(form.name),
+          projectKey: textValue(form.projectKey),
           identityFile: textValue(form.identityFile),
           password: typeof form.password === 'string' ? form.password : '',
           authMode,
@@ -10197,6 +10245,13 @@ window.__ModuleLoader__.load({
           const baud = Number(patch.baudRate);
           if (Number.isInteger(baud) && baud > 0) draft.baudRate = baud;
         }
+        if (Object.prototype.hasOwnProperty.call(patch, 'title')) {
+          // 与 `sessions.rename` 同一上限：40 个字符（超出的截断，不在这里报错）。
+          draft.title = Array.from(textValue(patch.title)).slice(0, 40).join('');
+        }
+        if (Object.prototype.hasOwnProperty.call(patch, 'projectKey')) {
+          draft.projectKey = textValue(patch.projectKey);
+        }
         if (Object.prototype.hasOwnProperty.call(patch, 'absenceTimeoutMs')) {
           const absence = Number(patch.absenceTimeoutMs);
           if (Number.isInteger(absence) && absence >= 0) draft.absenceTimeoutMs = absence;
@@ -10349,7 +10404,14 @@ window.__ModuleLoader__.load({
         return this.submitSshLogin();
       };
 
-      startHistorySession = (deviceKey) => {
+      /**
+       * Open a recorded device/history row.
+       *
+       * `options.submit === false` only stages the filled-in 新建会话 card (the device
+       * list uses it so the human can pick a project and name first); the default
+       * keeps the old one-click reconnect for every other caller.
+       */
+      startHistorySession = (deviceKey, options = {}) => {
         if (this.#disposed) return Promise.resolve(null);
         // 设备管理 passes a device key. A history key still works as a fallback so
         // old bookmarks and the history browser can hand any record over.
@@ -10374,11 +10436,19 @@ window.__ModuleLoader__.load({
             user: entry.user,
             port: String(entry.port),
             identityFile: entry.identityFile,
+            // 记录里带名字就填回表单，不覆盖用户随后改的值。
+            ...typeof entry.label === 'string' && entry.label !== '' ? { name: entry.label } : {},
+            // 记录属于哪个项目，就在卡上预选哪个项目（改成别的也可以）。
+            projectKey: typeof entry.projectKey === 'string' ? entry.projectKey : '',
             authMode: entry.profileId !== ''
               ? 'managed'
               : (entry.identityFile !== '' ? 'external' : 'legacy'),
             profileId: entry.profileId ?? '',
           });
+          // 设备列表的 [连接] 先停在表单上：项目/名字都可改，确认后再登录。
+          if (options !== null && typeof options === 'object' && options.submit === false) {
+            return Promise.resolve({ ok: true, value: { staged: true } });
+          }
           return Promise.resolve(this.submitSshLogin()).then(async (result) => {
             if (result?.ok !== false || result.error?.code !== 'ssh/profile-not-found') return result;
             // The profile may live in a different project scope than the entry
@@ -10419,6 +10489,9 @@ window.__ModuleLoader__.load({
           ...this.#defaultNewSessionDraft(),
           path: this.#resolveHistoryPath(entry),
           name: entry.label || entry.path,
+          // 设备连接先填好名字，人还可以在卡上改。
+          title: entry.label || entry.path || '',
+          projectKey: typeof entry.projectKey === 'string' ? entry.projectKey : '',
           baudRate: entry.baudRate,
           kind: entry.kind,
           stableId: entry.stableId,
@@ -10439,6 +10512,10 @@ window.__ModuleLoader__.load({
         this.#cardLayout.touched = true;
         this.#activeCardId = NEW_SESSION_CARD_ID;
         this.#publish();
+        // 设备列表的 [连接] 走 submit:false：先让人选项目、改名字，再点创建。
+        if (options !== null && typeof options === 'object' && options.submit === false) {
+          return Promise.resolve({ ok: true, value: { staged: true } });
+        }
         return this.submitNewSession();
       };
 
@@ -11629,6 +11706,7 @@ window.__ModuleLoader__.load({
           logRetentionDaysSource: this.#retentionSource(),
           logRetentionDaysDraft: this.#settingsDraft.logRetentionDays,
           logArchiveSettings: this.#historyBrowserModel.viewer.getSettings(),
+          newSessionProjects: Object.freeze(this.#newSessionProjects()),
           reusableDevices: Object.freeze(this.#reusableDevices()),
           archiveView: this.#archiveView,
           activeSessionId: this.#activeSessionId,
@@ -12276,35 +12354,58 @@ window.__ModuleLoader__.load({
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    /* 0041：壳设置弹层的「外观」三选一。DSH 形态不渲染这段 DOM，样式留着也不生效。 */
+    /* 0041：壳设置弹层的「外观」三选一。DSH 形态不渲染这段 DOM，样式留着也不生效。
+       2026-12-15：逐条照抄 DSH AppearanceRow.module.css（三列卡片、20px 内边距、
+       20px 圆角、14/22 字、图标 16px/1.3 描边），颜色取壳令牌里的 DSH 精确值。 */
     .dsl-appearance {
+      container: appearance / inline-size;
+      min-width: 0;
       display: flex;
-      align-items: center;
+      flex-direction: column;
       gap: 8px;
-      min-height: 30px;
-      margin-bottom: 6px;
+      padding: 16px 0;
+      border-bottom: var(--dsl-hairline) solid var(--dsl-border);
     }
     .dsl-appearance-label {
-      flex: 0 0 156px;
-      color: var(--dsl-muted);
-      font: var(--dsl-font-label);
-    }
-    .dsl-appearance-options { display: flex; flex-wrap: wrap; gap: 6px; }
-    .dsl-appearance-option {
-      height: 30px;
-      padding: 0 12px;
-      border: var(--dsl-hairline) solid var(--dsl-border-control);
-      border-radius: var(--dsl-radius-sm);
-      background: var(--dsl-surface);
+      font-size: 14px;
+      font-weight: 400;
+      line-height: 22px;
       color: var(--dsl-text);
-      font-size: 12px;
     }
-    .dsl-appearance-option:hover { background: var(--dsl-hover); }
-    .dsl-appearance-option[aria-checked="true"] {
-      border-color: var(--dsl-primary);
-      background: var(--dsl-surface-muted);
-      color: var(--dsl-primary);
-      box-shadow: inset 0 0 0 1px var(--dsl-primary);
+    .dsl-appearance-options {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @container appearance (max-width: 359px) {
+      .dsl-appearance-options { grid-template-columns: minmax(0, 1fr); }
+    }
+    .dsl-appearance-option {
+      box-sizing: border-box;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 20px 12px;
+      border: var(--dsl-hairline) solid transparent;
+      border-radius: var(--dsw-radius-xl, 20px);
+      background: var(--sh-appearance-cube);
+      font: inherit;
+      font-size: 14px;
+      line-height: 22px;
+      color: var(--dsl-text);
+      cursor: pointer;
+    }
+    @media (hover: hover) {
+      .dsl-appearance-option:hover:not([aria-pressed="true"]) {
+        background: var(--sh-appearance-cube-hover);
+      }
+    }
+    .dsl-appearance-option[aria-pressed="true"] {
+      background: var(--sh-appearance-selected);
+      border-color: var(--sh-appearance-selected-border);
     }
     .dsl-input,
     .dsl-select {
@@ -12419,12 +12520,6 @@ window.__ModuleLoader__.load({
       background: var(--dsl-surface);
     }
     .dsl-terminal-empty-art { color: var(--dsl-faint); opacity: 0.45; }
-    /* U36 K5/N3：壳里空内容区的标题（§4.1/S03：图标 + 标题，无按钮）。 */
-    .dsl-terminal-empty-title {
-      color: var(--dsl-heading);
-      font: var(--dsw-font-base-strong-16, 500 14px/22px var(--dsl-font-heading));
-      text-align: center;
-    }
     .dsl-terminal-empty-art svg { width: 42px; height: 42px; }
     .dsl-terminal-empty-action {
       display: inline-flex;
@@ -13712,6 +13807,11 @@ window.__ModuleLoader__.load({
       '--sh-bg-2': '#2C2C2E',
       '--sh-bg-3': '#353638',
       '--sh-bg-4': '#43454A',
+      /* 外观三选一（DSH AppearanceRow 的精确取色：bg-module-platform / hover / selected fill / border） */
+      '--sh-appearance-cube': '#353638',
+      '--sh-appearance-cube-hover': 'rgba(255,255,255,.08)',
+      '--sh-appearance-selected': '#43454A',
+      '--sh-appearance-selected-border': '#979DA6',
       /* 壳 chrome（顶栏 + 侧栏）共用底：DSH specific-sidebar-fill（neutral-bluish-900），
          比 layer-1 更沉，顶栏与侧栏连成一块、看不出接缝。 */
       '--sh-bg-sidebar': '#1B1B1C',
@@ -13834,6 +13934,11 @@ window.__ModuleLoader__.load({
       '--sh-bg-2': '#F7F8FA',
       '--sh-bg-3': '#F2F4F7',
       '--sh-bg-4': '#E9EDF2',
+      /* 外观三选一：DSH 浅色的 module-platform / selected fill / border。 */
+      '--sh-appearance-cube': '#F5F6F7',
+      '--sh-appearance-cube-hover': 'rgba(38,49,72,.06)',
+      '--sh-appearance-selected': '#EBEEF2',
+      '--sh-appearance-selected-border': '#61666B',
       '--sh-bg-sidebar': '#FFFFFF',
       '--sh-text-1': '#1F2328',
       '--sh-text-brand': '#1F2328',
@@ -14166,8 +14271,53 @@ window.__ModuleLoader__.load({
       h('path', { key: 'plus-h', d: 'M5 8H11' }));
     }
 
-    function CloseGlyph({ size = 12 } = {}) {
-      return ToolGlyph({ size }, [h('path', { d: 'm6 6 12 12M18 6 6 18', key: 'close' })]);
+    /** DSH `IconLightOutlineMedium` / `IconDarkOutlineMedium` / `IconFollowsystemOutlineMedium` 的素材。 */
+    const THEME_ARTWORK = Object.freeze({
+      light: Object.freeze([
+        'M8.00007 11.8117C10.1052 11.8117 11.8117 10.1052 11.8117 8.00007C11.8117 5.89499 10.1052 4.18848 8.00007 4.18848C5.89499 4.18848 4.18848 5.89499 4.18848 8.00007C4.18848 10.1052 5.89499 11.8117 8.00007 11.8117Z',
+        'M13.3899 8H15.1499',
+        'M11.8115 11.8115L13.0556 13.0556',
+        'M8 13.3901V15.1501',
+        'M4.18868 11.8115L2.94458 13.0556',
+        'M2.6101 8H0.850098',
+        'M4.18868 4.18856L2.94458 2.94446',
+        'M8 2.6101V0.850098',
+        'M11.8115 4.18856L13.0556 2.94446',
+      ]),
+      dark: Object.freeze([
+        'M14.1127 8.70663C14.2576 8.60602 14.4627 8.71355 14.4386 8.88834C14.2901 9.96567 13.8731 10.9912 13.2229 11.8692C12.479 12.8735 11.4613 13.6421 10.2917 14.0829C9.1222 14.5236 7.85038 14.6179 6.62865 14.3543C5.40692 14.0907 4.28709 13.4805 3.40332 12.5967C2.51955 11.7129 1.90931 10.5931 1.64572 9.37135C1.38212 8.14962 1.47635 6.87779 1.91711 5.70825C2.35787 4.5387 3.12647 3.52103 4.13083 2.77714C5.00878 2.12689 6.03433 1.70994 7.11166 1.5614C7.28645 1.5373 7.39397 1.74238 7.29337 1.88734C6.68703 2.76099 6.37885 3.81241 6.42313 4.88345C6.47392 6.11194 6.98471 7.27645 7.85413 8.14587C8.72355 9.01529 9.88805 9.52608 11.1166 9.57687C12.1876 9.62114 13.239 9.31296 14.1127 8.70663Z',
+      ]),
+      system: Object.freeze([
+        'M13.5 2.5H2.5C1.94772 2.5 1.5 2.94772 1.5 3.5V11.5C1.5 12.0523 1.94772 12.5 2.5 12.5H13.5C14.0523 12.5 14.5 12.0523 14.5 11.5V3.5C14.5 2.94772 14.0523 2.5 13.5 2.5Z',
+        'M5 14.5H11',
+      ]),
+    });
+
+    /**
+     * 外观三选一的图标：16 网格、1.3px 描边（`non-scaling-stroke`）。
+     * 与 `dsh-client-ui-primitives` 的 `Icon*OutlineMedium` 逐字同形。
+     */
+    function ThemeGlyph({ mode = 'light', size = 16 } = {}) {
+      const paths = THEME_ARTWORK[mode] ?? THEME_ARTWORK.light;
+      return h('svg', {
+        viewBox: '0 0 16 16',
+        width: size,
+        height: size,
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.3,
+        'aria-hidden': true,
+        focusable: false,
+        style: { display: 'block', flex: '0 0 auto' },
+      }, paths.map((d, index) => h('path', {
+        key: index,
+        d,
+        stroke: 'currentColor',
+        vectorEffect: 'non-scaling-stroke',
+      })));
+    }
+
+    function CloseGlyph({ size = 12 } = {}) {  return ToolGlyph({ size }, [h('path', { d: 'm6 6 12 12M18 6 6 18', key: 'close' })]);
     }
 
     function ChevronGlyph({ size = 14 } = {}) {
@@ -17826,10 +17976,10 @@ window.__ModuleLoader__.load({
       return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
     }
 
-    /** 0041：外观三选一（仅壳）。DSH 形态没有 shellTheme，这一段整块不渲染。 */
+    /** 0041：外观三选一（仅壳）。顺序、图标与文案照 DSH 的 AppearanceRow：浅色 / 深色 / 跟随系统。 */
     const APPEARANCE_MODES = Object.freeze([
-      ['dark', 'appearanceDark'],
       ['light', 'appearanceLight'],
+      ['dark', 'appearanceDark'],
       ['system', 'appearanceSystem'],
     ]);
 
@@ -17839,21 +17989,19 @@ window.__ModuleLoader__.load({
         ? themeSnapshot.mode
         : 'system';
       return h('div', { className: 'dsl-appearance', 'data-dsl-appearance': 'true' },
-        h('span', { className: 'dsl-appearance-label' }, t('appearanceHeading')),
-        h('div', {
-          className: 'dsl-appearance-options',
-          role: 'radiogroup',
-          'aria-label': t('appearanceHeading'),
-        },
+        h('div', { className: 'dsl-appearance-label' }, t('appearanceHeading')),
+        h('div', { className: 'dsl-appearance-options' },
           APPEARANCE_MODES.map(([value, key]) => h('button', {
             key: value,
             type: 'button',
             className: 'dsl-appearance-option',
-            role: 'radio',
-            'aria-checked': mode === value ? 'true' : 'false',
+            'aria-pressed': mode === value ? 'true' : 'false',
             'data-dsl-theme-mode': value,
             onClick: () => { shellTheme.setMode(value); },
-          }, t(key))),
+          },
+            h(ThemeGlyph, { mode: value }),
+            h('span', null, t(key)),
+          )),
         ),
       );
     }
@@ -17898,32 +18046,9 @@ window.__ModuleLoader__.load({
             }, h(CloseGlyph, { size: 13 })),
           ),
           h('div', { className: 'dsl-sheet-body' },
+            // 顺序按使用频率与就近原则重排：外观 → 会话（范围 / 发送）→ 日志显示 →
+            // 缓冲与保留 → SSH 命令守卫。保存键在底部，关闭只留标题栏右上角一颗。
             renderAppearanceSection(t, shellTheme, themeSnapshot),
-            renderGuardSection(t, snapshot, logModel),
-            h('div', { className: 'dsl-field' },
-              h('label', { htmlFor: 'dsl-settings-lines' }, t('settingsMaxLines')),
-              h('input', {
-                id: 'dsl-settings-lines',
-                className: 'dsl-input',
-                type: 'number',
-                min: 1000,
-                max: 1000000,
-                value: draft.maxLines,
-                onChange: event => update({ maxLines: event.target.value }),
-              }),
-            ),
-            h('div', { className: 'dsl-field' },
-              h('label', { htmlFor: 'dsl-settings-bytes' }, t('settingsMaxBytes')),
-              h('input', {
-                id: 'dsl-settings-bytes',
-                className: 'dsl-input',
-                type: 'number',
-                min: 1048576,
-                max: 268435456,
-                value: draft.maxBytes,
-                onChange: event => update({ maxBytes: event.target.value }),
-              }),
-            ),
             h('div', { className: 'dsl-field' },
               h('label', { htmlFor: 'dsl-settings-scope-level' }, t('settingsScopeLevel')),
               h('select', {
@@ -17977,6 +18102,30 @@ window.__ModuleLoader__.load({
               }),
             ),
             h('div', { className: 'dsl-field' },
+              h('label', { htmlFor: 'dsl-settings-lines' }, t('settingsMaxLines')),
+              h('input', {
+                id: 'dsl-settings-lines',
+                className: 'dsl-input',
+                type: 'number',
+                min: 1000,
+                max: 1000000,
+                value: draft.maxLines,
+                onChange: event => update({ maxLines: event.target.value }),
+              }),
+            ),
+            h('div', { className: 'dsl-field' },
+              h('label', { htmlFor: 'dsl-settings-bytes' }, t('settingsMaxBytes')),
+              h('input', {
+                id: 'dsl-settings-bytes',
+                className: 'dsl-input',
+                type: 'number',
+                min: 1048576,
+                max: 268435456,
+                value: draft.maxBytes,
+                onChange: event => update({ maxBytes: event.target.value }),
+              }),
+            ),
+            h('div', { className: 'dsl-field' },
               h('label', { htmlFor: 'dsl-settings-retention' }, t('settingsLogRetentionDays')),
               h('input', {
                 id: 'dsl-settings-retention',
@@ -17991,6 +18140,7 @@ window.__ModuleLoader__.load({
                 onChange: event => update({ logRetentionDays: event.target.value }),
               }),
             ),
+            renderGuardSection(t, snapshot, logModel),
             loadErrors.length === 0 ? null : h('p', { className: 'dsl-sheet-status dsl-sheet-error' }, t('settingsLoadWarning', { count: loadErrors.length })),
             status.type === 'error'
               ? h('p', { className: 'dsl-sheet-status dsl-sheet-error' }, `${t('settingsSaveFailed')} ${status.message ?? ''}`)
@@ -18001,7 +18151,6 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'dsl-sheet-actions' },
             h('span', { className: 'dsl-spacer' }),
-            h('button', { type: 'button', className: 'dsl-btn', onClick: close }, t('closeSettings')),
             h('button', {
               type: 'button',
               className: 'dsl-btn dsl-primary',
@@ -18712,10 +18861,6 @@ window.__ModuleLoader__.load({
               h('div', { className: 'dsl-history-viewport', 'data-dsl-history-content': 'true' }, rightPane),
             ),
           ),
-          h('div', { className: 'dsl-sheet-actions' },
-            h('span', { className: 'dsl-spacer' }),
-            h('button', { type: 'button', className: 'dsl-btn', onClick: close }, t('recordClose')),
-          ),
         ),
       );
     }
@@ -18966,7 +19111,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function renderSshSessionCard(t, logModel, card, canDrag = true) {
+    function renderSshSessionCard(t, snapshot, logModel, card, canDrag = true) {
       const idBase = `dsl-${sanitizeId(card.cardId)}`;
       // 种类由模型给出，不再靠「有没有 keyStatus」猜。
       const draft = card.kind === 'ssh-draft';
@@ -19080,6 +19225,8 @@ window.__ModuleLoader__.load({
           id: `${idBase}-body`,
           'data-dsl-ssh-form': 'true',
         },
+          draftSelect('projectKey', t('newSessionProject'), card.projectKey ?? '', projectChoicesOf(t, snapshot),
+            event => logModel.updateSshForm({ projectKey: event.target.value })),
           draftSelect('authMode', t('sshAuthMode'), authMode, [
             { value: 'managed', label: t('sshAuthManaged') },
             { value: 'external', label: t('sshAuthExternal') },
@@ -19217,7 +19364,21 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function renderNewSessionCard(t, logModel, card, portSnapshot) {
+    /** 新建会话 / SSH 草稿共用的项目候选：“不分组”固定第一项，其余来自快照。 */
+    function projectChoicesOf(t, snapshot) {
+      const projects = snapshot !== null && typeof snapshot === 'object'
+        && Array.isArray(snapshot.newSessionProjects)
+        ? snapshot.newSessionProjects
+        : [];
+      return [
+        { value: '', label: t('newSessionProjectDefault') },
+        ...projects
+          .filter(key => typeof key === 'string' && key !== '')
+          .map(key => ({ value: key, label: key })),
+      ];
+    }
+
+    function renderNewSessionCard(t, snapshot, logModel, card, portSnapshot) {
       const stage = card.stage === 'com' ? 'com' : 'choose';
       const ports = Array.isArray(portSnapshot.ports) ? portSnapshot.ports : [];
       const selectValue = card.path || '';
@@ -19267,7 +19428,39 @@ window.__ModuleLoader__.load({
           ),
         );
       } else {
+        const portOptions = ports.map(port => ({ path: port.path, label: `${port.path} · ${port.name || port.path}` }));
+        if (selectValue !== '' && !portOptions.some(option => option.path === selectValue)) {
+          portOptions.unshift({ path: selectValue, label: selectValue });
+        }
         body = h('div', { className: 'dsl-session-body dsl-new-session-body' },
+          h('div', { className: 'dsl-field' },
+            h('label', { htmlFor: 'dsl-new-session-project' }, t('newSessionProject')),
+            h('select', {
+              id: 'dsl-new-session-project',
+              className: 'dsl-select',
+              value: card.projectKey === undefined || card.projectKey === null ? '' : String(card.projectKey),
+              'data-dsl-new-project': 'true',
+              onChange: event => update({ projectKey: event.target.value }),
+            }, projectChoicesOf(t, snapshot).map(choice => h('option', {
+              value: choice.value,
+              key: choice.value === '' ? '__default__' : choice.value,
+            }, choice.label))),
+          ),
+          h('div', { className: 'dsl-field' },
+            h('label', { htmlFor: 'dsl-new-session-name' }, t('sessionName')),
+            h('input', {
+              id: 'dsl-new-session-name',
+              className: 'dsl-input',
+              type: 'text',
+              value: card.title === undefined || card.title === null ? '' : String(card.title),
+              placeholder: t('sessionNamePlaceholder'),
+              maxLength: 40,
+              autoComplete: 'off',
+              spellCheck: false,
+              'data-dsl-new-name': 'true',
+              onChange: event => update({ title: event.target.value }),
+            }),
+          ),
           h('div', { className: 'dsl-field' },
             h('label', { htmlFor: 'dsl-new-session-port' }, t('portLabel')),
             h('select', {
@@ -19278,7 +19471,7 @@ window.__ModuleLoader__.load({
               onChange: event => logModel.selectNewSessionPort(event.target.value),
             },
               h('option', { value: '' }, t('newSessionPortPlaceholder')),
-              ports.map(port => h('option', { value: port.path, key: port.path }, `${port.path} · ${port.name || port.path}`)),
+              portOptions.map(option => h('option', { value: option.path, key: option.path }, option.label)),
             ),
           ),
           h('div', { className: 'dsl-field' },
@@ -19456,9 +19649,9 @@ window.__ModuleLoader__.load({
 
     function renderSessionCard(t, snapshot, portSnapshot, logModel, card, canDrag = true) {
       // 种类由投影给出：新建会话、SSH 草稿、串口草稿/会话各走各的渲染器。
-      if (card.kind === 'new-session') return renderNewSessionCard(t, logModel, card, portSnapshot);
-      if (card.kind === 'ssh-draft') return renderSshSessionCard(t, logModel, card, canDrag);
-      if (card.kind === 'session' && card.transport === 'ssh') return renderSshSessionCard(t, logModel, card, canDrag);
+      if (card.kind === 'new-session') return renderNewSessionCard(t, snapshot, logModel, card, portSnapshot);
+      if (card.kind === 'ssh-draft') return renderSshSessionCard(t, snapshot, logModel, card, canDrag);
+      if (card.kind === 'session' && card.transport === 'ssh') return renderSshSessionCard(t, snapshot, logModel, card, canDrag);
       if (card.kind !== 'session' && card.kind !== 'draft') return null;
       const idBase = `dsl-${sanitizeId(card.cardId)}`;
       const sessionCard = card.kind === 'session';
@@ -24453,7 +24646,8 @@ window.__ModuleLoader__.load({
             disabled: busy,
             'aria-disabled': busy ? 'true' : undefined,
             onClick: () => {
-              void logModel.startHistorySession(entry.key);
+              // 先落成新建会话卡：选项目、改名字，再点创建，避免一按就连上。
+              void logModel.startHistorySession(entry.key, { submit: false });
             },
           }, busy ? t('stateConnected') : t('connectDevice')),
           h('button', {
@@ -24480,7 +24674,8 @@ window.__ModuleLoader__.load({
         'data-dsl-pane': 'devices',
         ...(fill ? { style: { flex: '1 1 auto' } } : {}),
       },
-        h('div', { className: 'dsl-rail-pane-head' },
+        // 壳抽屉点开就是设备列表本身：不再重复画“设备管理”标题。
+        fill ? null : h('div', { className: 'dsl-rail-pane-head' },
           h('span', { className: 'dsl-rail-subtitle' }, t('reusableDevices')),
         ),
         h('div', { className: 'dsl-rail-scroll', 'data-dsl-scroll': 'devices' },
@@ -24583,6 +24778,8 @@ window.__ModuleLoader__.load({
       const tabs = snapshot.tabs
         .map(id => sessions.find(session => session.id === id) ?? null)
         .filter(session => session !== null);
+      // 没有可画的 tab 时整条不占位：右侧黑底直接铺到顶部（主任验收）。
+      if (tabs.length === 0) return null;
       const activeId = snapshot.activeSessionId;
       const splitId = snapshot.layout === 'single' ? null : snapshot.splitSessionId;
       const tabName = session => session.transport === 'ssh'
@@ -24675,12 +24872,10 @@ window.__ModuleLoader__.load({
     function renderTerminalEmpty(t, snapshot, logModel, readOnly = false, shellPaneOnly = false) {
       return h('div', { className: 'dsl-terminal-empty' },
         h('div', { className: 'dsl-terminal-empty-art', 'aria-hidden': true }, TerminalGlyph({ size: 44 })),
-        // U36 K5/N3：壳里 P2 空内容区按 §4.1/S03 —— 图标 + 「选择一个会话」，**无按钮**
-        // （唯一主按钮在 P1 空态卡）。插件模式保持原按钮（有既有用例按它开新建卡片）。
+        // U36 K5/N3：壳里 P2 空内容区只留图标（主任验收：不要「选择一个会话」字样）；
+        // 插件模式保持原按钮（有既有用例按它开新建卡片）。
         ...(shellPaneOnly
-          ? [
-            h('div', { key: 'title', className: 'dsl-terminal-empty-title', 'data-sh-empty-title': 'true' }, t('selectSessionTitle')),
-          ]
+          ? []
           : [h('button', {
             key: 'action',
             type: 'button',

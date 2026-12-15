@@ -924,13 +924,21 @@ async function runSerialOpen(ctx) {
     return failure('session/open-failed', 'No serial session service is available');
   }
   try {
+    // 项目级令牌永远以自己的项目为准（K3）；全局令牌（壳）允许请求显式选项目，
+    // 这是新建会话卡“项目 / 不分组”的唯一落点，不改动作名与参数契约。
+    const requestedProjectKey = typeof ctx.params.projectKey === 'string' ? ctx.params.projectKey.trim() : '';
     const session = await service.open({
       ...parsed.options,
       channel: channelOf(ctx.client.kind),
       // K3：project / agent 来自令牌记录，不从 params 取。
-      ...ctx.scope.level === 'project' ? { projectKey: ctx.scope.projectKey } : {},
+      ...ctx.scope.level === 'project'
+        ? { projectKey: ctx.scope.projectKey }
+        : (requestedProjectKey === '' ? {} : { projectKey: requestedProjectKey }),
       ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
       ...ctx.params.name === undefined ? {} : { name: ctx.params.name },
+      // 冲突判定必须与调用方可见范围一致：否则“看不见、也关不掉”的旧会话会
+      // 把新打开挡在 already-active 上（串口同一端口本来就是互斥的资源）。
+      scope: ctx.scope,
     });
     // T1/T2 **不在这里发**：`SerialLogService.open` 在 `session.open()` 成功之后、按同一份
     // 投影依次发 `session.opening` / `session.opened`（`#announceOpened`）。handler 补发就是
@@ -1148,7 +1156,9 @@ async function runSshOpen(ctx) {
   if (connect === null || typeof connect?.open !== 'function') {
     return failure('ssh/terminal-open-failed', 'No SSH terminal service is available');
   }
-  const { host, port, user, identityFile, password, profileId, managedKey, name } = ctx.params;
+  const { host, port, user, identityFile, password, profileId, managedKey, name, projectKey } = ctx.params;
+  // 项目级令牌永远以自己的项目为准（K3）；全局令牌（壳）允许请求显式选项目。
+  const requestedProjectKey = typeof projectKey === 'string' ? projectKey.trim() : '';
   const request = {
     ...host === undefined ? {} : { host },
     ...port === undefined ? {} : { port },
@@ -1159,7 +1169,9 @@ async function runSshOpen(ctx) {
     ...managedKey === undefined ? {} : { managedKey },
     ...name === undefined ? {} : { name },
     channel: channelOf(ctx.client.kind),
-    scope: ctx.scope,
+    scope: ctx.scope.level === 'project' || requestedProjectKey === ''
+      ? ctx.scope
+      : { ...ctx.scope, projectKey: requestedProjectKey },
     ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
   };
   try {

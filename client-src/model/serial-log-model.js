@@ -1,5 +1,5 @@
 import { normalizeLevel, parseEspLogLine, ESP_LEVELS } from '../../host/esp-log.js';
-import { entryVisible, normalizeScopeLevel } from '../../host/project-scope.js';
+import { entryVisible, normalizeScopeLevel, UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { textValue } from '../lib/values.js';
 import { normalizeError, errorFromResult, errorFromThrow, normalizePorts } from '../lib/errors.js';
 import { errorMessage, defaultSshDraftStorage } from '../lib/settings-helpers.js';
@@ -175,6 +175,8 @@ export class SerialLogModel {
   #draftStorage = null;
   #dshSessionId = null;
   #projectKey = null;
+  // 主机投影里见过的项目名（新建会话卡的项目候选）；只做展示，不参与作用域判定。
+  #knownProjects = new Set();
   #historyStore = null;
   #deviceStore = null;
   #deletedLedger = null;
@@ -847,9 +849,24 @@ export class SerialLogModel {
       .sort((left, right) => (right.lastUsedAt ?? 0) - (left.lastUsedAt ?? 0));
   }
 
+  /**
+   * 新建会话卡的项目候选：当前模型里有会话的项目（“不分组”由界面单列），
+   * 按名称排序。只做展示顺序，不改任何作用域判定。
+   */
+  #newSessionProjects() {
+    const projects = new Set(this.#knownProjects);
+    for (const record of this.#sessions.values()) {
+      const key = textValue(record.projectKey);
+      if (key !== '' && key !== UNCATEGORIZED_PROJECT_KEY) projects.add(key);
+    }
+    if (this.#projectKey !== null && this.#projectKey !== UNCATEGORIZED_PROJECT_KEY) {
+      projects.add(this.#projectKey);
+    }
+    return [...projects].sort((left, right) => left.localeCompare(right));
+  }
+
   /** First run after the split: keep whatever 设备管理 already showed. */
-  #seedDevicesFromHistory() {
-    if (this.#deviceStore === null || this.#deviceStore.isInitialized()) return;
+  #seedDevicesFromHistory() {    if (this.#deviceStore === null || this.#deviceStore.isInitialized()) return;
     const history = this.#historyEntries();
     if (history.length === 0) return;
     // Oldest first so the newest record wins the device's `lastUsedAt`.
@@ -964,6 +981,12 @@ export class SerialLogModel {
 
   // ──── Session records and stream frames ───────────────────────────────────────────
   #adopt(raw, options = {}) {
+    // 主机投影的项目字段叫 `project`（不是 `projectKey`）：顺手记下项目名，
+    // 新建会话卡的项目候选就来自这里，不额外多一条 RPC。
+    if (raw !== null && typeof raw === 'object') {
+      const project = textValue(raw.project);
+      if (project !== '' && project !== UNCATEGORIZED_PROJECT_KEY) this.#knownProjects.add(project);
+    }
     const normalized = normalizeSessionInfo(raw);
     if (normalized === null) return null;
     let projectKey = normalized.projectKey;
@@ -1801,7 +1824,7 @@ export class SerialLogModel {
   updateSshForm = (patch) => {
     if (this.#disposed || patch === null || typeof patch !== 'object') return;
     const next = { ...this.#sshForm };
-    for (const key of ['host', 'user', 'port', 'identityFile', 'password', 'authMode', 'profileId', 'alias']) {
+    for (const key of ['host', 'user', 'port', 'identityFile', 'password', 'authMode', 'profileId', 'alias', 'projectKey']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
         next[key] = typeof patch[key] === 'string' ? patch[key] : String(patch[key] ?? '');
       }
@@ -1872,6 +1895,9 @@ export class SerialLogModel {
     const scopeProjectKey = scope === null ? this.#projectKey : (scope.projectKey === '' ? null : scope.projectKey);
     if (scopeSessionId !== null) payload.dshSessionId = scopeSessionId;
     if (scopeProjectKey !== null) payload.projectKey = scopeProjectKey;
+    // 卡上选的项目优先：设备列表的 [连接] 先让人选项目再登录。
+    const formProjectKey = textValue(this.#sshForm.projectKey);
+    if (formProjectKey !== '') payload.projectKey = formProjectKey;
     if (authMode === 'managed') {
       if (profileId !== '') {
         payload.profileId = profileId;
@@ -2185,6 +2211,10 @@ export class SerialLogModel {
     const waitForDeviceMs = Number.isInteger(draft.waitForDeviceMs) && draft.waitForDeviceMs >= 0
       ? draft.waitForDeviceMs
       : 0;
+    // 新建会话卡上选的项目优先于当前作用域；“不分组”是空串，仍交给调用方作用域。
+    const selectedProjectKey = textValue(draft.projectKey);
+    const projectKey = selectedProjectKey === '' ? this.#projectKey : selectedProjectKey;
+    const requestedTitle = textValue(draft.title);
     const request = {
       path: draft.path,
       baudRate: draft.baudRate,
@@ -2193,8 +2223,10 @@ export class SerialLogModel {
       // instead of sending an explicit empty string, which the Host rejects.
       ...textValue(draft.stableId) === '' ? {} : { stableId: draft.stableId },
       origin: 'human',
+      // 打开时就带上用户起的名字（Host 的 open 接受 `name`；空串 = 用默认名）。
+      ...requestedTitle === '' ? {} : { name: requestedTitle },
       ...this.#dshSessionId === null ? {} : { dshSessionId: this.#dshSessionId },
-      ...this.#projectKey === null ? {} : { projectKey: this.#projectKey },
+      ...projectKey === null ? {} : { projectKey },
       presencePolicy,
       ...presencePolicy === 'intermittent'
         ? {
@@ -2617,6 +2649,11 @@ export class SerialLogModel {
     return {
       key: NEW_SESSION_CARD_ID,
       stableId: '',
+      // 会话名与端口名分开：`name` 是端口描述（选端口时自动填），`title` 才是
+      // 用户给这条会话起的名字；空串表示交给 Host 按 §3.5 补默认名。
+      title: '',
+      // 空串 = 不分组（沿用调用方作用域），否则是用户选中的项目键。
+      projectKey: '',
       presencePolicy: DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: 0,
       reconnectDelaysMs: [...DEFAULT_RECONNECT_DELAYS_MS],
@@ -2639,6 +2676,8 @@ export class SerialLogModel {
     return {
       key: stableId,
       stableId,
+      title: '',
+      projectKey: '',
       presencePolicy: normalizePresencePolicy(port.presencePolicy) ?? DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: 0,
       reconnectDelaysMs: [...DEFAULT_RECONNECT_DELAYS_MS],
@@ -2773,6 +2812,8 @@ export class SerialLogModel {
       kind: 'new-session',
       stage: this.#newSessionStep,
       path: draft.path,
+      title: textValue(draft.title),
+      projectKey: textValue(draft.projectKey),
       baudRate: draft.baudRate,
       presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
       state: status?.state ?? 'idle',
@@ -2811,6 +2852,7 @@ export class SerialLogModel {
       port: Number.isInteger(port) ? port : 0,
       label: textValue(form.name) || (host === '' && user === '' ? '' : `${user}@${host}`),
       name: textValue(form.name),
+      projectKey: textValue(form.projectKey),
       identityFile: textValue(form.identityFile),
       password: typeof form.password === 'string' ? form.password : '',
       authMode,
@@ -3269,6 +3311,13 @@ toggleSession = (cardId) => {
       const baud = Number(patch.baudRate);
       if (Number.isInteger(baud) && baud > 0) draft.baudRate = baud;
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'title')) {
+      // 与 `sessions.rename` 同一上限：40 个字符（超出的截断，不在这里报错）。
+      draft.title = Array.from(textValue(patch.title)).slice(0, 40).join('');
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'projectKey')) {
+      draft.projectKey = textValue(patch.projectKey);
+    }
     if (Object.prototype.hasOwnProperty.call(patch, 'absenceTimeoutMs')) {
       const absence = Number(patch.absenceTimeoutMs);
       if (Number.isInteger(absence) && absence >= 0) draft.absenceTimeoutMs = absence;
@@ -3421,7 +3470,14 @@ toggleSession = (cardId) => {
     return this.submitSshLogin();
   };
 
-  startHistorySession = (deviceKey) => {
+  /**
+   * Open a recorded device/history row.
+   *
+   * `options.submit === false` only stages the filled-in 新建会话 card (the device
+   * list uses it so the human can pick a project and name first); the default
+   * keeps the old one-click reconnect for every other caller.
+   */
+  startHistorySession = (deviceKey, options = {}) => {
     if (this.#disposed) return Promise.resolve(null);
     // 设备管理 passes a device key. A history key still works as a fallback so
     // old bookmarks and the history browser can hand any record over.
@@ -3446,11 +3502,19 @@ toggleSession = (cardId) => {
         user: entry.user,
         port: String(entry.port),
         identityFile: entry.identityFile,
+        // 记录里带名字就填回表单，不覆盖用户随后改的值。
+        ...typeof entry.label === 'string' && entry.label !== '' ? { name: entry.label } : {},
+        // 记录属于哪个项目，就在卡上预选哪个项目（改成别的也可以）。
+        projectKey: typeof entry.projectKey === 'string' ? entry.projectKey : '',
         authMode: entry.profileId !== ''
           ? 'managed'
           : (entry.identityFile !== '' ? 'external' : 'legacy'),
         profileId: entry.profileId ?? '',
       });
+      // 设备列表的 [连接] 先停在表单上：项目/名字都可改，确认后再登录。
+      if (options !== null && typeof options === 'object' && options.submit === false) {
+        return Promise.resolve({ ok: true, value: { staged: true } });
+      }
       return Promise.resolve(this.submitSshLogin()).then(async (result) => {
         if (result?.ok !== false || result.error?.code !== 'ssh/profile-not-found') return result;
         // The profile may live in a different project scope than the entry
@@ -3491,6 +3555,9 @@ toggleSession = (cardId) => {
       ...this.#defaultNewSessionDraft(),
       path: this.#resolveHistoryPath(entry),
       name: entry.label || entry.path,
+      // 设备连接先填好名字，人还可以在卡上改。
+      title: entry.label || entry.path || '',
+      projectKey: typeof entry.projectKey === 'string' ? entry.projectKey : '',
       baudRate: entry.baudRate,
       kind: entry.kind,
       stableId: entry.stableId,
@@ -3511,6 +3578,10 @@ toggleSession = (cardId) => {
     this.#cardLayout.touched = true;
     this.#activeCardId = NEW_SESSION_CARD_ID;
     this.#publish();
+    // 设备列表的 [连接] 走 submit:false：先让人选项目、改名字，再点创建。
+    if (options !== null && typeof options === 'object' && options.submit === false) {
+      return Promise.resolve({ ok: true, value: { staged: true } });
+    }
     return this.submitNewSession();
   };
 
@@ -4701,6 +4772,7 @@ toggleSession = (cardId) => {
       logRetentionDaysSource: this.#retentionSource(),
       logRetentionDaysDraft: this.#settingsDraft.logRetentionDays,
       logArchiveSettings: this.#historyBrowserModel.viewer.getSettings(),
+      newSessionProjects: Object.freeze(this.#newSessionProjects()),
       reusableDevices: Object.freeze(this.#reusableDevices()),
       archiveView: this.#archiveView,
       activeSessionId: this.#activeSessionId,

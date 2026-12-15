@@ -23,6 +23,11 @@ export const SHELL_TOKENS = Object.freeze({
   '--sh-bg-2': '#2C2C2E',
   '--sh-bg-3': '#353638',
   '--sh-bg-4': '#43454A',
+  /* 外观三选一（DSH AppearanceRow 的精确取色：bg-module-platform / hover / selected fill / border） */
+  '--sh-appearance-cube': '#353638',
+  '--sh-appearance-cube-hover': 'rgba(255,255,255,.08)',
+  '--sh-appearance-selected': '#43454A',
+  '--sh-appearance-selected-border': '#979DA6',
   /* 壳 chrome（顶栏 + 侧栏）共用底：DSH specific-sidebar-fill（neutral-bluish-900），
      比 layer-1 更沉，顶栏与侧栏连成一块、看不出接缝。 */
   '--sh-bg-sidebar': '#1B1B1C',
@@ -145,6 +150,11 @@ export const SHELL_LIGHT_TOKENS = Object.freeze({
   '--sh-bg-2': '#F7F8FA',
   '--sh-bg-3': '#F2F4F7',
   '--sh-bg-4': '#E9EDF2',
+  /* 外观三选一：DSH 浅色的 module-platform / selected fill / border。 */
+  '--sh-appearance-cube': '#F5F6F7',
+  '--sh-appearance-cube-hover': 'rgba(38,49,72,.06)',
+  '--sh-appearance-selected': '#EBEEF2',
+  '--sh-appearance-selected-border': '#61666B',
   '--sh-bg-sidebar': '#FFFFFF',
   '--sh-text-1': '#1F2328',
   '--sh-text-brand': '#1F2328',

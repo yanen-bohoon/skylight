@@ -743,7 +743,16 @@ export function createSerialLogRpcHandler({
           return failure(OPEN_FAILED, 'No serial session service is available');
         }
         try {
-          const session = await service.open({ ...validation.options, ...sessionMetaOf(payload) });
+          // 打开时就带上名字（新建会话卡的“名称”）；空串仍由服务补默认名。
+          const requestedName = typeof payload.name === 'string' ? payload.name.trim() : '';
+          const session = await service.open({
+            ...validation.options,
+            ...sessionMetaOf(payload),
+            ...requestedName === '' ? {} : { name: requestedName },
+            // 同 actions：冲突判定只看这次调用方看得见的会话，避免“看不见也关不掉”
+            // 的残留把同一端口的新打开挡住。
+            scope: callerScopeOf(payload),
+          });
           return { ok: true, value: { session: sessionInfo(session) } };
         } catch (error) {
           return openFailure(error);

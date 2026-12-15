@@ -953,8 +953,8 @@ test('open: name is the only added open param; project and agent are not params'
   assert.equal(result.ok, true, JSON.stringify(result.error));
   const options = capturedOptions();
   assert.equal('name' in options, true, 'name 要交到服务手里（由服务存进注册表）');
-  // 除 name / channel / projectKey / agent 外，服务收到的串口参数与词表结论逐字相同。
-  const { name: _name, channel: _channel, projectKey: _project, agent: _agent, ...serialOptions } = options;
+  // 除 name / channel / projectKey / agent / scope 外，服务收到的串口参数与词表结论逐字相同。
+  const { name: _name, channel: _channel, projectKey: _project, agent: _agent, scope: _scope, ...serialOptions } = options;
   assert.deepEqual(serialOptions, parseSerialOpenOptions({ path: 'COM3', baudRate: 9600 }).options, 'name 不污染串口参数');
 });
 

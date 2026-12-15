@@ -171,7 +171,7 @@ test('mount: the real shell window paints the tree and the session page, with no
     assert.equal(document.querySelector('#sh-power'), null, '顶栏不再有 ⏻');
 
     // 顶栏 chip 由接线驱动（不再永远停在「正在启动主机…」）。
-    assert.equal(document.querySelector('#sh-host-label').textContent, '运行中');
+    assert.equal(document.querySelector('#sh-host-label').textContent, '已连接');
     assert.equal(document.querySelector('#sh-host-chip').dataset.hostState, 'running');
   } finally {
     mounted.dom.window.close();

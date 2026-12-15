@@ -495,35 +495,58 @@ export const PANEL_CSS = `.dsl-panel,
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* 0041：壳设置弹层的「外观」三选一。DSH 形态不渲染这段 DOM，样式留着也不生效。 */
+/* 0041：壳设置弹层的「外观」三选一。DSH 形态不渲染这段 DOM，样式留着也不生效。
+   2026-12-15：逐条照抄 DSH AppearanceRow.module.css（三列卡片、20px 内边距、
+   20px 圆角、14/22 字、图标 16px/1.3 描边），颜色取壳令牌里的 DSH 精确值。 */
 .dsl-appearance {
+  container: appearance / inline-size;
+  min-width: 0;
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
-  min-height: 30px;
-  margin-bottom: 6px;
+  padding: 16px 0;
+  border-bottom: var(--dsl-hairline) solid var(--dsl-border);
 }
 .dsl-appearance-label {
-  flex: 0 0 156px;
-  color: var(--dsl-muted);
-  font: var(--dsl-font-label);
-}
-.dsl-appearance-options { display: flex; flex-wrap: wrap; gap: 6px; }
-.dsl-appearance-option {
-  height: 30px;
-  padding: 0 12px;
-  border: var(--dsl-hairline) solid var(--dsl-border-control);
-  border-radius: var(--dsl-radius-sm);
-  background: var(--dsl-surface);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 22px;
   color: var(--dsl-text);
-  font-size: 12px;
 }
-.dsl-appearance-option:hover { background: var(--dsl-hover); }
-.dsl-appearance-option[aria-checked="true"] {
-  border-color: var(--dsl-primary);
-  background: var(--dsl-surface-muted);
-  color: var(--dsl-primary);
-  box-shadow: inset 0 0 0 1px var(--dsl-primary);
+.dsl-appearance-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+@container appearance (max-width: 359px) {
+  .dsl-appearance-options { grid-template-columns: minmax(0, 1fr); }
+}
+.dsl-appearance-option {
+  box-sizing: border-box;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 20px 12px;
+  border: var(--dsl-hairline) solid transparent;
+  border-radius: var(--dsw-radius-xl, 20px);
+  background: var(--sh-appearance-cube);
+  font: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--dsl-text);
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .dsl-appearance-option:hover:not([aria-pressed="true"]) {
+    background: var(--sh-appearance-cube-hover);
+  }
+}
+.dsl-appearance-option[aria-pressed="true"] {
+  background: var(--sh-appearance-selected);
+  border-color: var(--sh-appearance-selected-border);
 }
 .dsl-input,
 .dsl-select {
@@ -638,12 +661,6 @@ export const PANEL_CSS = `.dsl-panel,
   background: var(--dsl-surface);
 }
 .dsl-terminal-empty-art { color: var(--dsl-faint); opacity: 0.45; }
-/* U36 K5/N3：壳里空内容区的标题（§4.1/S03：图标 + 标题，无按钮）。 */
-.dsl-terminal-empty-title {
-  color: var(--dsl-heading);
-  font: var(--dsw-font-base-strong-16, 500 14px/22px var(--dsl-font-heading));
-  text-align: center;
-}
 .dsl-terminal-empty-art svg { width: 42px; height: 42px; }
 .dsl-terminal-empty-action {
   display: inline-flex;

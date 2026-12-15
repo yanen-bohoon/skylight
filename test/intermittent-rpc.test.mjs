@@ -48,6 +48,7 @@ test('session/open forwards intermittent presence options to the service', async
     reconnectDelaysMs: [10, 20, 40],
     waitForDeviceMs: 0,
     channel: 'panel',
+    scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
   });
   assert.deepEqual(result, {
     ok: true,
@@ -92,6 +93,7 @@ test('session/open allows an intermittent open without a port path but keeps str
     presencePolicy: 'intermittent',
     waitForDeviceMs: 0,
     channel: 'panel',
+    scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
   });
   assert.equal(result.value.session.path, '');
   assert.equal(result.value.session.state, 'waiting-device');

@@ -181,7 +181,13 @@
       document.addEventListener('click', function onAnyClick(event) {
         if (!isOpen()) return;
         var target = event !== null && typeof event === 'object' ? event.target : null;
-        if (target !== null && typeof drawer.contains === 'function' && drawer.contains(target)) return;
+        if (target !== null && typeof drawer.contains === 'function' && drawer.contains(target)) {
+          // 设备行的 [连接] 会把新建会话卡放进侧栏：抽屉让位，不能盖住那张卡。
+          if (typeof target.closest === 'function' && target.closest('[data-dsl-action="reusable-connect"]') !== null) {
+            setOpen(false);
+          }
+          return;
+        }
         setOpen(false);
       }, true);
       document.addEventListener('keydown', function onKey(event) {

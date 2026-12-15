@@ -8,7 +8,7 @@ import { VIEWER_SOURCES, archiveKeyLabel } from '../model/archive-viewer-model.j
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { historyGroupsOf } from '../model/history-browser-model.js';
 import { sshAttributionColors } from '../model/ssh-terminal-viewport.js';
-import { CloseGlyph, FilterGlyph, HistoryGlyph, SettingsGlyph } from './glyphs.js';
+import { CloseGlyph, FilterGlyph, HistoryGlyph, SettingsGlyph, ThemeGlyph } from './glyphs.js';
 import { formatHexBytes, renderAnsiText } from './log-view.js';
 
 /** 字节数 → 「1.5 KB / 2.0 MB」：提示里只给量级，不给一串数字。 */
@@ -20,10 +20,10 @@ export function formatByteSize(value) {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-/** 0041：外观三选一（仅壳）。DSH 形态没有 shellTheme，这一段整块不渲染。 */
+/** 0041：外观三选一（仅壳）。顺序、图标与文案照 DSH 的 AppearanceRow：浅色 / 深色 / 跟随系统。 */
 const APPEARANCE_MODES = Object.freeze([
-  ['dark', 'appearanceDark'],
   ['light', 'appearanceLight'],
+  ['dark', 'appearanceDark'],
   ['system', 'appearanceSystem'],
 ]);
 
@@ -33,21 +33,19 @@ function renderAppearanceSection(t, shellTheme, themeSnapshot) {
     ? themeSnapshot.mode
     : 'system';
   return h('div', { className: 'dsl-appearance', 'data-dsl-appearance': 'true' },
-    h('span', { className: 'dsl-appearance-label' }, t('appearanceHeading')),
-    h('div', {
-      className: 'dsl-appearance-options',
-      role: 'radiogroup',
-      'aria-label': t('appearanceHeading'),
-    },
+    h('div', { className: 'dsl-appearance-label' }, t('appearanceHeading')),
+    h('div', { className: 'dsl-appearance-options' },
       APPEARANCE_MODES.map(([value, key]) => h('button', {
         key: value,
         type: 'button',
         className: 'dsl-appearance-option',
-        role: 'radio',
-        'aria-checked': mode === value ? 'true' : 'false',
+        'aria-pressed': mode === value ? 'true' : 'false',
         'data-dsl-theme-mode': value,
         onClick: () => { shellTheme.setMode(value); },
-      }, t(key))),
+      },
+        h(ThemeGlyph, { mode: value }),
+        h('span', null, t(key)),
+      )),
     ),
   );
 }
@@ -92,32 +90,9 @@ export function renderSettingsSheet(t, snapshot, logModel, options = {}) {
         }, h(CloseGlyph, { size: 13 })),
       ),
       h('div', { className: 'dsl-sheet-body' },
+        // 顺序按使用频率与就近原则重排：外观 → 会话（范围 / 发送）→ 日志显示 →
+        // 缓冲与保留 → SSH 命令守卫。保存键在底部，关闭只留标题栏右上角一颗。
         renderAppearanceSection(t, shellTheme, themeSnapshot),
-        renderGuardSection(t, snapshot, logModel),
-        h('div', { className: 'dsl-field' },
-          h('label', { htmlFor: 'dsl-settings-lines' }, t('settingsMaxLines')),
-          h('input', {
-            id: 'dsl-settings-lines',
-            className: 'dsl-input',
-            type: 'number',
-            min: 1000,
-            max: 1000000,
-            value: draft.maxLines,
-            onChange: event => update({ maxLines: event.target.value }),
-          }),
-        ),
-        h('div', { className: 'dsl-field' },
-          h('label', { htmlFor: 'dsl-settings-bytes' }, t('settingsMaxBytes')),
-          h('input', {
-            id: 'dsl-settings-bytes',
-            className: 'dsl-input',
-            type: 'number',
-            min: 1048576,
-            max: 268435456,
-            value: draft.maxBytes,
-            onChange: event => update({ maxBytes: event.target.value }),
-          }),
-        ),
         h('div', { className: 'dsl-field' },
           h('label', { htmlFor: 'dsl-settings-scope-level' }, t('settingsScopeLevel')),
           h('select', {
@@ -171,6 +146,30 @@ export function renderSettingsSheet(t, snapshot, logModel, options = {}) {
           }),
         ),
         h('div', { className: 'dsl-field' },
+          h('label', { htmlFor: 'dsl-settings-lines' }, t('settingsMaxLines')),
+          h('input', {
+            id: 'dsl-settings-lines',
+            className: 'dsl-input',
+            type: 'number',
+            min: 1000,
+            max: 1000000,
+            value: draft.maxLines,
+            onChange: event => update({ maxLines: event.target.value }),
+          }),
+        ),
+        h('div', { className: 'dsl-field' },
+          h('label', { htmlFor: 'dsl-settings-bytes' }, t('settingsMaxBytes')),
+          h('input', {
+            id: 'dsl-settings-bytes',
+            className: 'dsl-input',
+            type: 'number',
+            min: 1048576,
+            max: 268435456,
+            value: draft.maxBytes,
+            onChange: event => update({ maxBytes: event.target.value }),
+          }),
+        ),
+        h('div', { className: 'dsl-field' },
           h('label', { htmlFor: 'dsl-settings-retention' }, t('settingsLogRetentionDays')),
           h('input', {
             id: 'dsl-settings-retention',
@@ -185,6 +184,7 @@ export function renderSettingsSheet(t, snapshot, logModel, options = {}) {
             onChange: event => update({ logRetentionDays: event.target.value }),
           }),
         ),
+        renderGuardSection(t, snapshot, logModel),
         loadErrors.length === 0 ? null : h('p', { className: 'dsl-sheet-status dsl-sheet-error' }, t('settingsLoadWarning', { count: loadErrors.length })),
         status.type === 'error'
           ? h('p', { className: 'dsl-sheet-status dsl-sheet-error' }, `${t('settingsSaveFailed')} ${status.message ?? ''}`)
@@ -195,7 +195,6 @@ export function renderSettingsSheet(t, snapshot, logModel, options = {}) {
       ),
       h('div', { className: 'dsl-sheet-actions' },
         h('span', { className: 'dsl-spacer' }),
-        h('button', { type: 'button', className: 'dsl-btn', onClick: close }, t('closeSettings')),
         h('button', {
           type: 'button',
           className: 'dsl-btn dsl-primary',
@@ -905,10 +904,6 @@ export function renderHistoryBrowser(t, snapshot, logModel) {
           ),
           h('div', { className: 'dsl-history-viewport', 'data-dsl-history-content': 'true' }, rightPane),
         ),
-      ),
-      h('div', { className: 'dsl-sheet-actions' },
-        h('span', { className: 'dsl-spacer' }),
-        h('button', { type: 'button', className: 'dsl-btn', onClick: close }, t('recordClose')),
       ),
     ),
   );

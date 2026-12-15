@@ -25,6 +25,11 @@
       --sh-bg-2: #2C2C2E;
       --sh-bg-3: #353638;
       --sh-bg-4: #43454A;
+      /* 外观三选一（DSH AppearanceRow 的精确取色） */
+      --sh-appearance-cube: #353638;
+      --sh-appearance-cube-hover: rgba(255,255,255,.08);
+      --sh-appearance-selected: #43454A;
+      --sh-appearance-selected-border: #979DA6;
       --sh-bg-sidebar: #1B1B1C;
       --sh-text-1: #F9FAFB;
       --sh-text-brand: #FFFFFF;
@@ -122,6 +127,11 @@
       --sh-bg-2: #F7F8FA;
       --sh-bg-3: #F2F4F7;
       --sh-bg-4: #E9EDF2;
+      /* 外观三选一：DSH 浅色值 */
+      --sh-appearance-cube: #F5F6F7;
+      --sh-appearance-cube-hover: rgba(38,49,72,.06);
+      --sh-appearance-selected: #EBEEF2;
+      --sh-appearance-selected-border: #61666B;
       --sh-bg-sidebar: #FFFFFF;
       --sh-text-1: #1F2328;
       --sh-text-brand: #1F2328;
@@ -356,17 +366,6 @@
       font: 700 11px/1 var(--sh-font-ui);
       letter-spacing: .08em;
     }
-    .sh-sr-only {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      padding: 0;
-      margin: -1px;
-      overflow: hidden;
-      clip: rect(0 0 0 0);
-      white-space: nowrap;
-      border: 0;
-    }
     /* 侧栏四段：品牌 / 新会话 / 工作区 / 设备管理（DSH 左侧栏同构）。 */
     /* DSH `[data-windows-titlebar] .logoRow`：40px 高、无外边距、左内边距 8px；
        新会话行自己带 6px 上边距（`.newSessionRow{margin-top:6px}`）。 */
@@ -428,17 +427,25 @@
     .sh-sidebar .sh-tree-chevron { display: none; }
     .sh-sidebar .sh-tree-row:hover .sh-tree-chevron { display: inline-flex; }
     .sh-sidebar .sh-tree-row:hover .sh-tree-folder { display: none; }
+    /* 主机状态徽标（主任验收：绿点改成带文字的徽标）。底色/文字随状态换：
+       连接成功绿、启动与重连琥珀、异常红、已停止灰。 */
     .sh-chip {
       display: inline-flex;
       align-items: center;
-      gap: var(--sh-space-3);
-      color: var(--sh-text-2);
-      font: var(--sh-font-12);
+      height: 18px;
+      padding: 0 7px;
+      border-radius: var(--sh-radius-pill);
+      background: var(--sh-warn-soft);
+      color: var(--sh-warn-ink);
+      font: 500 11px/1 var(--sh-font-ui);
+      white-space: nowrap;
     }
-    .sh-chip-dot { width: var(--sh-space-3); height: var(--sh-space-3); border-radius: var(--sh-radius-pill); background: var(--sh-warn); }
-    .sh-chip[data-host-state="running"] .sh-chip-dot { background: var(--sh-success); }
-    .sh-chip[data-host-state="error"] .sh-chip-dot { background: var(--sh-danger); }
-    .sh-main { display: flex; flex: 1; min-height: 0; }
+    .sh-chip[data-host-state="running"] { background: var(--sh-success-soft); color: var(--sh-success-ink); }
+    .sh-chip[data-host-state="error"] { background: var(--sh-danger-soft); color: var(--sh-danger-ink); }
+    .sh-chip[data-host-state="stopped"] { background: var(--sh-bg-3); color: var(--sh-text-3); }
+    /* DSH `[data-windows-titlebar]`：内容列与侧栏/顶栏交界处左上角 16px 圆角，
+       圆角缺口露出侧栏底色（所以 .sh-main 铺侧栏底，而不是窗底）。 */
+    .sh-main { display: flex; flex: 1; min-height: 0; background: var(--sh-bg-sidebar); }
     /* DSH `.root`：padding 6px 8px、基础字号 14px；段与段之间不靠 gap，各段自己带外边距。 */
     .sh-sidebar {
       display: flex;
@@ -601,6 +608,8 @@
       min-width: 0;
       background: var(--sh-bg-0);
       overflow: hidden;
+      /* DSH `[data-windows-titlebar] .centerCol`：与侧栏/顶栏交界的左上角 16px 圆角。 */
+      border-top-left-radius: var(--sh-radius-5);
     }
     /* 验收：壳里的终端卡铺满内容区（顶栏与侧栏之外整块），底色就是窗口背景。
        面板自带的 12/14/8 内边距、10px 间距、卡片描边与圆角在这里全部让位；
@@ -617,6 +626,9 @@
       background: var(--sh-bg-0);
     }
     .dsl-panel.dsl-shell .dsl-split-area { gap: 1px; }
+    /* 验收：有 tab 时这条 tab 栏与顶栏同色，属于窗口 chrome；无 tab 时 renderTabs
+       不画这一条，黑底内容直接顶到左上圆角。 */
+    .dsl-panel.dsl-shell .dsl-terminal-tabs { background: var(--sh-bg-sidebar); }
     .sh-placeholder { color: var(--sh-text-3); font: var(--sh-font-12); text-align: center; }
     .sh-skeleton { display: grid; gap: var(--sh-space-4); width: 180px; }
     .sh-skeleton span { height: 10px; border-radius: var(--sh-radius-1); background: var(--sh-bg-2); }
@@ -652,12 +664,12 @@
             <path d="M7.6 20.6h3.1l1.9-4.3 2.6 7.5 2.3-5.4 1.7 2.2h2.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
             <path d="M23.4 14.1v10.7l2.7-2.4 1.5 3.4 1.9-.8-1.5-3.4h3.2z" fill="currentColor"></path>
           </svg>
-          <!-- 验收（DSH logoRow 同形）：标 + 名称 + 产品徽标。 -->
-          <span class="sh-brand-word">dsh</span>
+          <!-- 验收（DSH logoRow 同形）：标 + 名称 + 产品徽标；名称按主任要求用大写。 -->
+          <span class="sh-brand-word">DSH</span>
           <span class="sh-brand-badge">PANE</span>
         </span>
-        <!-- 主机状态：只留一个圆点挨着 logo，文字进无障碍树（读屏仍能听到状态）。 -->
-        <span class="sh-chip" id="sh-host-chip" data-dsh-host-chip="true"><span class="sh-chip-dot"></span><span class="sh-sr-only" id="sh-host-label">正在启动主机…</span></span>
+        <!-- 主机状态：带文字的徽标（已连接 / 正在重连 / 主机异常…），颜色随状态变。 -->
+        <span class="sh-chip" id="sh-host-chip" data-dsh-host-chip="true" data-host-state="starting" role="status"><span id="sh-host-label">正在启动主机…</span></span>
       </div>
       <!-- 新会话段：DSH 式大按钮。 -->
       <div class="sh-sidebar-new" id="sh-sidebar-new-slot" data-sh-sidebar-new-mount="true"></div>

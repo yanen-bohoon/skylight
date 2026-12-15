@@ -132,6 +132,7 @@ test('session/open validates its payload and returns the opened session', async 
     channel: 'panel',
     maxLines: 500,
     maxBytes: 65536,
+    scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
   });
 });
 
@@ -172,6 +173,7 @@ test('session/open forwards stableId and autoReconnect and keeps the stable id i
     stableId: 'usb-stable-1',
     autoReconnect: true,
     channel: 'panel',
+    scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
   });
   assert.deepEqual(result, {
     ok: true,
@@ -237,6 +239,7 @@ test('session/open forwards serial framing, flow, and signal options', async () 
     rts: true,
     dtr: true,
     channel: 'panel',
+    scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
   });
   assert.deepEqual(result, {
     ok: true,
@@ -630,7 +633,14 @@ test('session/open Fetch route dispatches the short session/open endpoint', asyn
     result: {
       ok: true,
       value: {
-        session: { id: 'session-2', path: 'COM3', baudRate: 115200, channel: 'panel' },
+        session: {
+          id: 'session-2',
+          path: 'COM3',
+          baudRate: 115200,
+          channel: 'panel',
+          // 冲突判定现在与调用方同一 scope（见 host/rpc.js session/open）。
+          scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
+        },
       },
     },
   });

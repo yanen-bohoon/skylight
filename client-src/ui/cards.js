@@ -82,7 +82,7 @@ function sshDraftFieldCopy(t, name, authMode) {
   }
 }
 
-function renderSshSessionCard(t, logModel, card, canDrag = true) {
+function renderSshSessionCard(t, snapshot, logModel, card, canDrag = true) {
   const idBase = `dsl-${sanitizeId(card.cardId)}`;
   // 种类由模型给出，不再靠「有没有 keyStatus」猜。
   const draft = card.kind === 'ssh-draft';
@@ -196,6 +196,8 @@ function renderSshSessionCard(t, logModel, card, canDrag = true) {
       id: `${idBase}-body`,
       'data-dsl-ssh-form': 'true',
     },
+      draftSelect('projectKey', t('newSessionProject'), card.projectKey ?? '', projectChoicesOf(t, snapshot),
+        event => logModel.updateSshForm({ projectKey: event.target.value })),
       draftSelect('authMode', t('sshAuthMode'), authMode, [
         { value: 'managed', label: t('sshAuthManaged') },
         { value: 'external', label: t('sshAuthExternal') },
@@ -333,7 +335,21 @@ function renderSshSessionCard(t, logModel, card, canDrag = true) {
   );
 }
 
-function renderNewSessionCard(t, logModel, card, portSnapshot) {
+/** 新建会话 / SSH 草稿共用的项目候选：“不分组”固定第一项，其余来自快照。 */
+function projectChoicesOf(t, snapshot) {
+  const projects = snapshot !== null && typeof snapshot === 'object'
+    && Array.isArray(snapshot.newSessionProjects)
+    ? snapshot.newSessionProjects
+    : [];
+  return [
+    { value: '', label: t('newSessionProjectDefault') },
+    ...projects
+      .filter(key => typeof key === 'string' && key !== '')
+      .map(key => ({ value: key, label: key })),
+  ];
+}
+
+function renderNewSessionCard(t, snapshot, logModel, card, portSnapshot) {
   const stage = card.stage === 'com' ? 'com' : 'choose';
   const ports = Array.isArray(portSnapshot.ports) ? portSnapshot.ports : [];
   const selectValue = card.path || '';
@@ -383,7 +399,39 @@ function renderNewSessionCard(t, logModel, card, portSnapshot) {
       ),
     );
   } else {
+    const portOptions = ports.map(port => ({ path: port.path, label: `${port.path} · ${port.name || port.path}` }));
+    if (selectValue !== '' && !portOptions.some(option => option.path === selectValue)) {
+      portOptions.unshift({ path: selectValue, label: selectValue });
+    }
     body = h('div', { className: 'dsl-session-body dsl-new-session-body' },
+      h('div', { className: 'dsl-field' },
+        h('label', { htmlFor: 'dsl-new-session-project' }, t('newSessionProject')),
+        h('select', {
+          id: 'dsl-new-session-project',
+          className: 'dsl-select',
+          value: card.projectKey === undefined || card.projectKey === null ? '' : String(card.projectKey),
+          'data-dsl-new-project': 'true',
+          onChange: event => update({ projectKey: event.target.value }),
+        }, projectChoicesOf(t, snapshot).map(choice => h('option', {
+          value: choice.value,
+          key: choice.value === '' ? '__default__' : choice.value,
+        }, choice.label))),
+      ),
+      h('div', { className: 'dsl-field' },
+        h('label', { htmlFor: 'dsl-new-session-name' }, t('sessionName')),
+        h('input', {
+          id: 'dsl-new-session-name',
+          className: 'dsl-input',
+          type: 'text',
+          value: card.title === undefined || card.title === null ? '' : String(card.title),
+          placeholder: t('sessionNamePlaceholder'),
+          maxLength: 40,
+          autoComplete: 'off',
+          spellCheck: false,
+          'data-dsl-new-name': 'true',
+          onChange: event => update({ title: event.target.value }),
+        }),
+      ),
       h('div', { className: 'dsl-field' },
         h('label', { htmlFor: 'dsl-new-session-port' }, t('portLabel')),
         h('select', {
@@ -394,7 +442,7 @@ function renderNewSessionCard(t, logModel, card, portSnapshot) {
           onChange: event => logModel.selectNewSessionPort(event.target.value),
         },
           h('option', { value: '' }, t('newSessionPortPlaceholder')),
-          ports.map(port => h('option', { value: port.path, key: port.path }, `${port.path} · ${port.name || port.path}`)),
+          portOptions.map(option => h('option', { value: option.path, key: option.path }, option.label)),
         ),
       ),
       h('div', { className: 'dsl-field' },
@@ -572,9 +620,9 @@ export function beginReorderDrag(event, sessionId, logModel) {
 
 export function renderSessionCard(t, snapshot, portSnapshot, logModel, card, canDrag = true) {
   // 种类由投影给出：新建会话、SSH 草稿、串口草稿/会话各走各的渲染器。
-  if (card.kind === 'new-session') return renderNewSessionCard(t, logModel, card, portSnapshot);
-  if (card.kind === 'ssh-draft') return renderSshSessionCard(t, logModel, card, canDrag);
-  if (card.kind === 'session' && card.transport === 'ssh') return renderSshSessionCard(t, logModel, card, canDrag);
+  if (card.kind === 'new-session') return renderNewSessionCard(t, snapshot, logModel, card, portSnapshot);
+  if (card.kind === 'ssh-draft') return renderSshSessionCard(t, snapshot, logModel, card, canDrag);
+  if (card.kind === 'session' && card.transport === 'ssh') return renderSshSessionCard(t, snapshot, logModel, card, canDrag);
   if (card.kind !== 'session' && card.kind !== 'draft') return null;
   const idBase = `dsl-${sanitizeId(card.cardId)}`;
   const sessionCard = card.kind === 'session';

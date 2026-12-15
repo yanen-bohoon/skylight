@@ -14,6 +14,8 @@ export const SSH_AUTH_MODES = Object.freeze(['legacy', 'external', 'managed']);
 export const SSH_LOGIN_DRAFT = Object.freeze({
       host: '',
       name: '',
+      // 空串 = 不分组（沿用调用方作用域）；设备重连时填回记录里的项目。
+      projectKey: '',
       user: '',
       port: String(SSH_DEFAULT_PORT),
       identityFile: '',

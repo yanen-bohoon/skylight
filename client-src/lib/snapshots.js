@@ -29,6 +29,8 @@ export const EMPTY_SERIAL_SNAPSHOT = Object.freeze({
       settingsError: '',
       settingsLoadErrors: EMPTY_LINES,
       maxBytes: SETTINGS_DEFAULTS.maxBytes,
+      // 新建会话卡的项目候选（不含“不分组”，那一条由界面固定给出）。
+      newSessionProjects: Object.freeze([]),
       sshFormOpen: false,
       sshForm: SSH_LOGIN_DRAFT,
       sshStatus: 'idle',

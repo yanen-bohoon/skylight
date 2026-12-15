@@ -79,7 +79,8 @@ export function renderDeviceRow(t, logModel, entry) {
         disabled: busy,
         'aria-disabled': busy ? 'true' : undefined,
         onClick: () => {
-          void logModel.startHistorySession(entry.key);
+          // 先落成新建会话卡：选项目、改名字，再点创建，避免一按就连上。
+          void logModel.startHistorySession(entry.key, { submit: false });
         },
       }, busy ? t('stateConnected') : t('connectDevice')),
       h('button', {
@@ -106,7 +107,8 @@ export function renderDevicesPane(t, reusableDevices, logModel, options = {}) {
     'data-dsl-pane': 'devices',
     ...(fill ? { style: { flex: '1 1 auto' } } : {}),
   },
-    h('div', { className: 'dsl-rail-pane-head' },
+    // 壳抽屉点开就是设备列表本身：不再重复画“设备管理”标题。
+    fill ? null : h('div', { className: 'dsl-rail-pane-head' },
       h('span', { className: 'dsl-rail-subtitle' }, t('reusableDevices')),
     ),
     h('div', { className: 'dsl-rail-scroll', 'data-dsl-scroll': 'devices' },
@@ -209,6 +211,8 @@ function renderTabs(t, snapshot, logModel, tabScrollRef = null, readOnly = false
   const tabs = snapshot.tabs
     .map(id => sessions.find(session => session.id === id) ?? null)
     .filter(session => session !== null);
+  // 没有可画的 tab 时整条不占位：右侧黑底直接铺到顶部（主任验收）。
+  if (tabs.length === 0) return null;
   const activeId = snapshot.activeSessionId;
   const splitId = snapshot.layout === 'single' ? null : snapshot.splitSessionId;
   const tabName = session => session.transport === 'ssh'
@@ -301,12 +305,10 @@ function renderTabs(t, snapshot, logModel, tabScrollRef = null, readOnly = false
 function renderTerminalEmpty(t, snapshot, logModel, readOnly = false, shellPaneOnly = false) {
   return h('div', { className: 'dsl-terminal-empty' },
     h('div', { className: 'dsl-terminal-empty-art', 'aria-hidden': true }, TerminalGlyph({ size: 44 })),
-    // U36 K5/N3：壳里 P2 空内容区按 §4.1/S03 —— 图标 + 「选择一个会话」，**无按钮**
-    // （唯一主按钮在 P1 空态卡）。插件模式保持原按钮（有既有用例按它开新建卡片）。
+    // U36 K5/N3：壳里 P2 空内容区只留图标（主任验收：不要「选择一个会话」字样）；
+    // 插件模式保持原按钮（有既有用例按它开新建卡片）。
     ...(shellPaneOnly
-      ? [
-        h('div', { key: 'title', className: 'dsl-terminal-empty-title', 'data-sh-empty-title': 'true' }, t('selectSessionTitle')),
-      ]
+      ? []
       : [h('button', {
         key: 'action',
         type: 'button',
