@@ -104,3 +104,15 @@ test('host-service-map: a seam without rpc is rejected at assembly, not per call
   assert.throws(() => shellModelServices(null), /接缝/);
   assert.throws(() => shellModelServices({}), /接缝/);
 });
+
+test('host-service-map: getCurrentSession forwards request and signal to sessions.list', async () => {
+  const seam = recordingSeam(() => ({ ok: true, value: { projectKey: null, sessions: [] } }));
+  const services = shellModelServices(seam);
+  const controller = new AbortController();
+  const request = { scopeLevel: 'project', dshSessionId: 'dsh-a' };
+  await services.getCurrentSession(request, controller.signal);
+  const call = seam.calls.at(-1);
+  assert.equal(call.action, 'sessions.list');
+  assert.deepEqual(call.params, request, 'getCurrentSession must not drop the caller scope request');
+  assert.equal(call.options.signal, controller.signal, 'getCurrentSession must forward the abort signal');
+});

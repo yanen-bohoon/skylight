@@ -700,7 +700,7 @@ export class HistoryBrowserModel {
     this.#archiveKey = key;
     this.#onChange();
     try {
-      const result = await Promise.resolve(this.#fetchArchive({ sessionId }));
+      const result = await Promise.resolve(this.#fetchArchive({ sessionId, entry }));
       if (this.#disposed || this.#selectedKey !== key) return;
       // The Host knows when a record is gone rather than merely unreadable. Only
       // that verdict prunes the entry; a transport failure must not delete

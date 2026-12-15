@@ -267,7 +267,14 @@ export class SerialLogModel {
       entries: () => this.#historyBrowserEntries(),
       fetchArchive: this.#terminalArchive === null
         ? null
-        : request => this.#terminalArchive(withScope(request)),
+        : request => {
+          const sessionId = textValue(request?.sessionId);
+          const entry = request?.entry ?? this.#historyEntryOfSession(sessionId);
+          return this.#terminalArchive({
+            sessionId,
+            ...this.#archiveScopeRequest(entry),
+          });
+        },
       onChange: () => this.#publish(),
       // The Host reported the record gone, so the row goes too instead of
       // sitting there opening onto "record not found" forever.
@@ -742,6 +749,18 @@ export class SerialLogModel {
   }
 
   /**
+   * 读归档的作用域：未分类归档不属于任何项目，带调用方 projectKey/dshSessionId
+   * 会被 Host 判成跨项目并返回 ssh/archive-not-found；项目归档仍走调用方作用域，
+   * 跨项目保持拒绝。`fetchArchive` 与 `openHistoryRecord` 共用这一份规则。
+   */
+  #archiveScopeRequest(entry) {
+    if (isUncategorizedEntry(entry)) {
+      return { scopeLevel: 'project', projectKey: UNCATEGORIZED_PROJECT_KEY };
+    }
+    return this.#scopeRequest();
+  }
+
+  /**
    * 流订阅的作用域，按查询串交给接缝（§4.8 私有快通道与列表同一套作用域）。地址本身
    * 归 `lib/transport.js`：模型只说"这条会话、这个作用域"，不认识路径与令牌。
    */
@@ -893,6 +912,12 @@ export class SerialLogModel {
    */
   #historyEntries() {
     return typeof this.#historyStore?.list === 'function' ? this.#historyStore.list() : [];
+  }
+
+  #historyEntryOfSession(sessionId) {
+    const id = textValue(sessionId);
+    if (id === '') return null;
+    return this.#historyEntries().find(entry => textValue(entry.lastSessionId) === id) ?? null;
   }
 
   #markArchived(key, at = this.#now()) {
@@ -3427,7 +3452,7 @@ toggleSession = (cardId) => {
     try {
       const result = await Promise.resolve(this.#terminalArchive({
         sessionId,
-        ...this.#scopeRequest(),
+        ...this.#archiveScopeRequest(entry),
       }));
       const archive = result?.value?.archive ?? result?.archive ?? null;
       if (this.#disposed) return null;

@@ -1810,3 +1810,17 @@ test('a failed tab close keeps the tab and session and surfaces localized close 
   assert.deepEqual([...snapshot.tabs], ['s2']);
   assert.equal(snapshot.activeSessionId, 's2');
 });
+
+test('legacy session/current carries the caller scope and abort signal', async () => {
+  const booted = await prepare(boot());
+  const controller = new AbortController();
+  const before = booted.calls.length;
+  await booted.logModel.getCurrentSession(controller.signal);
+  const currentCalls = booted.calls.slice(before)
+    .filter(call => call.endpoint === 'serialLog/session/current');
+  assert.equal(currentCalls.length, 1);
+  assert.equal(currentCalls[0].payload.scopeLevel, 'project');
+  assert.equal(currentCalls[0].payload.projectKey, 'io-workbench-default');
+  assert.equal('dshSessionId' in currentCalls[0].payload, false);
+  assert.equal(currentCalls[0].signal, controller.signal);
+});

@@ -63,9 +63,10 @@ function workingPort() {
   return port;
 }
 
-function createHost(resolveCallerScope) {
+function createHost(resolveCallerScope, { sshArchiveStore } = {}) {
   const ports = [];
   const service = new SerialLogService({
+    ...(sshArchiveStore === undefined ? {} : { sshArchiveStore }),
     transportFactory: options => new SerialPortTransport({
       ...options,
       portFactory: () => {
@@ -86,7 +87,51 @@ function createHost(resolveCallerScope) {
   return { service, handler, ports };
 }
 
-function createModelWithHost(host, dshSessionId) {
+function memoryArchiveStore(initial = []) {
+  const archives = new Map(initial.map(archive => [archive.sessionId, archive]));
+  return {
+    archives,
+    async record(value) {
+      archives.set(value.sessionId, value);
+    },
+    async get(sessionId) {
+      return archives.get(sessionId) ?? null;
+    },
+  };
+}
+
+function makeArchive(sessionId, projectKey, overrides = {}) {
+  return {
+    sessionId,
+    host: 'h',
+    user: 'u',
+    port: 22,
+    name: sessionId,
+    label: `u@h:${sessionId}`,
+    profileId: '',
+    identityFile: '',
+    origin: 'human',
+    dshSessionId: null,
+    projectKey,
+    createdAt: 900,
+    closedAt: 1000,
+    cols: 80,
+    rows: 24,
+    title: '',
+    ansi: '',
+    lines: [{ text: 'hello', hostTime: 950, source: 'terminal', kind: 'output' }],
+    inputEvents: [],
+    ...overrides,
+  };
+}
+
+function historyStoreWith(entry) {
+  const store = new SerialLogHistoryStore(createStorage());
+  store.remember(entry);
+  return store;
+}
+
+function createModelWithHost(host, dshSessionId, options = {}) {
   const calls = [];
   const call = endpoint => (payload, signal) => {
     // Handler 会就地把派生出的 projectKey 写进 payload；先留一份客户端真正发出的副本。
@@ -120,8 +165,8 @@ function createModelWithHost(host, dshSessionId) {
     sshTerminalOpen: call('ssh/terminal/open'),
     dshSessionId,
     transport: seam,
-    settingsStore: new SerialLogSettingsStore(createStorage()),
-    historyStore: new SerialLogHistoryStore(createStorage()),
+    settingsStore: options.settingsStore ?? new SerialLogSettingsStore(createStorage()),
+    historyStore: options.historyStore ?? new SerialLogHistoryStore(createStorage()),
     now: () => 1000,
   });
   return { model, calls };
@@ -217,7 +262,9 @@ test('E2E scope: another project still cannot close or write the session', async
 });
 
 test('shell actions: extra client scope fields are ignored, not rejected', async (t) => {
+  const archiveStore = memoryArchiveStore([makeArchive('ssh-archive-1', 'uncategorized')]);
   const service = new SerialLogService({
+    sshArchiveStore: archiveStore,
     createSession: (options) => {
       let state = 'disconnected';
       const session = {
@@ -236,7 +283,18 @@ test('shell actions: extra client scope fields are ignored, not rejected', async
   t.after(async () => { await service.dispose(); });
 
   const registry = new ClientRegistry({ rootToken: ROOT_TOKEN });
-  const dispatcher = createActionDispatcher({ clientRegistry: registry, services: { sessions: service } });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: registry,
+    services: {
+      sessions: service,
+      logs: {
+        archive: {
+          settings: { retentionDays: 3 },
+          listSessions: () => [],
+        },
+      },
+    },
+  });
   const call = (action, params) => dispatcher.dispatch(
     { action, params, client: { kind: 'shell', pid: 1 } },
     { token: ROOT_TOKEN },
@@ -257,4 +315,193 @@ test('shell actions: extra client scope fields are ignored, not rejected', async
   assert.equal(closed.ok, true, JSON.stringify(closed.error));
   assert.equal(closed.value.closed, true);
   assert.equal(service.listSessions({ scope: GLOBAL_SCOPE }).length, 0);
+
+  const listed = await call('sessions.list', { ...scopeFields });
+  assert.equal(listed.ok, true, JSON.stringify(listed.error));
+
+  const archive = await call('ssh.archive.get', { sessionId: 'ssh-archive-1', ...scopeFields });
+  assert.equal(archive.ok, true, JSON.stringify(archive.error));
+  assert.equal(archive.value.archive.sessionId, 'ssh-archive-1');
+
+  const logSessions = await call('logs.sessions', { ...scopeFields });
+  assert.equal(logSessions.ok, true, JSON.stringify(logSessions.error));
+  const logSettings = await call('logs.settings', { ...scopeFields });
+  assert.equal(logSettings.ok, true, JSON.stringify(logSettings.error));
+  assert.deepEqual(logSettings.value.settings, { retentionDays: 3 });
+});
+
+function uncategorizedSshHistory(historyKey = 'ssh:ssh-u', sessionId = 'ssh-u') {
+  return historyStoreWith({
+    key: historyKey,
+    transport: 'ssh',
+    terminal: true,
+    host: 'h',
+    user: 'u',
+    port: 22,
+    label: 'u@h',
+    projectKey: 'uncategorized',
+    lastSessionId: sessionId,
+    archivedAt: 1000,
+    lines: [],
+  });
+}
+
+test('E2E scope: project caller opens an uncategorized SSH archive from the history browser', async (t) => {
+  const archiveStore = memoryArchiveStore([makeArchive('ssh-u', 'uncategorized')]);
+  const host = createHost(
+    id => (id === 'dsh-a' ? PROJECT_A : id === 'dsh-b' ? PROJECT_B : null),
+    { sshArchiveStore: archiveStore },
+  );
+  t.after(async () => { await host.service.dispose(); });
+  const historyStore = uncategorizedSshHistory();
+  const { model, calls } = createModelWithHost(host, 'dsh-a', { historyStore });
+  t.after(() => model.dispose());
+
+  await model.refreshSessions();
+  assert.ok(
+    model.getSnapshot().historyBrowser.entries.some(entry => entry.key === 'ssh:ssh-u'),
+    'uncategorized row must be projected into the history browser',
+  );
+
+  model.selectHistoryEntry('ssh:ssh-u');
+  await waitFor(() => {
+    const browser = model.getSnapshot().historyBrowser;
+    return browser.archive !== null || browser.error !== null
+      || !historyStore.list().some(entry => entry.key === 'ssh:ssh-u');
+  }, { timeout: 1000 });
+
+  const browser = model.getSnapshot().historyBrowser;
+  const hasArchive = browser.archive !== null;
+  assert.equal(hasArchive, true, `uncategorized archive must open: ${JSON.stringify({
+    status: browser.status, error: browser.error, selectedKey: browser.selectedKey,
+  })}`);
+  assert.equal(browser.status, 'ready');
+  assert.equal(browser.selectedKey, 'ssh:ssh-u');
+  assert.ok(
+    historyStore.list().some(entry => entry.key === 'ssh:ssh-u'),
+    'the history row must survive a successful archive load',
+  );
+  const archiveCall = calls.find(call => call.endpoint === 'ssh/terminal/archive');
+  assert.deepEqual(archiveCall.payload, {
+    sessionId: 'ssh-u', scopeLevel: 'project', projectKey: 'uncategorized',
+  });
+});
+
+test('E2E scope: openHistoryRecord opens an uncategorized SSH archive without deleting the row', async (t) => {
+  const archiveStore = memoryArchiveStore([makeArchive('ssh-u', 'uncategorized')]);
+  const host = createHost(
+    id => (id === 'dsh-a' ? PROJECT_A : id === 'dsh-b' ? PROJECT_B : null),
+    { sshArchiveStore: archiveStore },
+  );
+  t.after(async () => { await host.service.dispose(); });
+  const historyStore = uncategorizedSshHistory();
+  const { model, calls } = createModelWithHost(host, 'dsh-a', { historyStore });
+  t.after(() => model.dispose());
+
+  await model.refreshSessions();
+  const archive = await model.openHistoryRecord('ssh:ssh-u');
+  assert.ok(archive !== null && typeof archive === 'object', `archive must open: ${JSON.stringify({
+    status: model.getSnapshot().archiveView?.status,
+    error: model.getSnapshot().archiveView?.error,
+  })}`);
+  const view = model.getSnapshot().archiveView;
+  assert.equal(view.archive !== null, true);
+  assert.equal(view.status, 'ready');
+  assert.ok(
+    historyStore.list().some(entry => entry.key === 'ssh:ssh-u'),
+    'openHistoryRecord must not delete the history row',
+  );
+  const archiveCall = calls.find(call => call.endpoint === 'ssh/terminal/archive');
+  assert.deepEqual(archiveCall.payload, {
+    sessionId: 'ssh-u', scopeLevel: 'project', projectKey: 'uncategorized',
+  });
+});
+
+test('E2E scope: project archives stay readable only within their own project', async (t) => {
+  const archiveStore = memoryArchiveStore([
+    makeArchive('ssh-a', PROJECT_A),
+    makeArchive('ssh-b', PROJECT_B),
+    makeArchive('ssh-u', 'uncategorized'),
+  ]);
+  const host = createHost(
+    id => (id === 'dsh-a' ? PROJECT_A : id === 'dsh-b' ? PROJECT_B : null),
+    { sshArchiveStore: archiveStore },
+  );
+  t.after(async () => { await host.service.dispose(); });
+  const read = (sessionId, payload) => host.handler(
+    'ssh/terminal/archive',
+    { sessionId, ...payload },
+    undefined,
+    {},
+  );
+
+  const aReadsA = await read('ssh-a', {
+    scopeLevel: 'project', projectKey: PROJECT_A, dshSessionId: 'dsh-a',
+  });
+  assert.equal(aReadsA.ok, true, JSON.stringify(aReadsA.error));
+  assert.equal(aReadsA.value.archive.projectKey, PROJECT_A);
+
+  const bReadsA = await read('ssh-a', {
+    scopeLevel: 'project', projectKey: PROJECT_B, dshSessionId: 'dsh-b',
+  });
+  assert.equal(bReadsA.ok, false);
+  assert.equal(bReadsA.error.code, 'ssh/archive-not-found');
+
+  const bReadsB = await read('ssh-b', {
+    scopeLevel: 'project', projectKey: PROJECT_B, dshSessionId: 'dsh-b',
+  });
+  assert.equal(bReadsB.ok, true, JSON.stringify(bReadsB.error));
+  assert.equal(bReadsB.value.archive.projectKey, PROJECT_B);
+
+  const aReadsB = await read('ssh-b', {
+    scopeLevel: 'project', projectKey: PROJECT_A, dshSessionId: 'dsh-a',
+  });
+  assert.equal(aReadsB.ok, false);
+  assert.equal(aReadsB.error.code, 'ssh/archive-not-found');
+
+  // 调用方 B 自称项目 A 也不行：Host 以 dshSessionId 派生出的项目为准。
+  const bClaimsA = await read('ssh-a', {
+    scopeLevel: 'project', projectKey: PROJECT_A, dshSessionId: 'dsh-b',
+  });
+  assert.equal(bClaimsA.ok, false);
+  assert.equal(bClaimsA.error.code, 'ssh/archive-not-found');
+
+  const globalReadsA = await read('ssh-a', { scopeLevel: 'global' });
+  assert.equal(globalReadsA.ok, true, JSON.stringify(globalReadsA.error));
+  const globalReadsU = await read('ssh-u', { scopeLevel: 'global' });
+  assert.equal(globalReadsU.ok, true, JSON.stringify(globalReadsU.error));
+});
+
+test('E2E scope: project caller cannot open another project archive from a stale local row', async (t) => {
+  const archiveStore = memoryArchiveStore([makeArchive('ssh-b', PROJECT_B)]);
+  const host = createHost(
+    id => (id === 'dsh-a' ? PROJECT_A : id === 'dsh-b' ? PROJECT_B : null),
+    { sshArchiveStore: archiveStore },
+  );
+  t.after(async () => { await host.service.dispose(); });
+  const historyStore = historyStoreWith({
+    key: 'ssh:ssh-b',
+    transport: 'ssh',
+    terminal: true,
+    host: 'h',
+    user: 'u',
+    port: 22,
+    label: 'u@h',
+    projectKey: PROJECT_B,
+    lastSessionId: 'ssh-b',
+    archivedAt: 1000,
+    lines: [],
+  });
+  const { model, calls } = createModelWithHost(host, 'dsh-a', { historyStore });
+  t.after(() => model.dispose());
+
+  await model.refreshSessions();
+  const archive = await model.openHistoryRecord('ssh:ssh-b');
+  assert.equal(archive, null);
+  assert.equal(model.getSnapshot().archiveView.status, 'error');
+  const archiveCall = calls.find(call => call.endpoint === 'ssh/terminal/archive');
+  assert.deepEqual(archiveCall.payload, {
+    sessionId: 'ssh-b', scopeLevel: 'project', projectKey: PROJECT_A, dshSessionId: 'dsh-a',
+  });
+  assert.ok(historyStore.list().some(entry => entry.key === 'ssh:ssh-b'));
 });
