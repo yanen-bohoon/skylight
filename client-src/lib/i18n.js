@@ -41,8 +41,6 @@ export const zh = {
   flashSource: '烧录',
   agentSource: 'AI',
   humanSource: '人工',
-  // 两级工作区：会话行首来源徽标上的「人」字短标（全名仍走 humanSource）。
-  treeOriginHuman: '人',
   reconnectHint: '设备已断开，正在等待它重新出现…',
   disconnecting: '正在断开…',
   disconnectingFrozen: '正在断开…（已停止刷新）',
@@ -629,7 +627,6 @@ export const en = {
   flashSource: 'flash',
   agentSource: 'AI',
   humanSource: 'Human',
-  treeOriginHuman: 'H',
   reconnectHint: 'The device disconnected. Waiting for it to come back…',
   disconnecting: 'Disconnecting…',
   disconnectingFrozen: 'Disconnecting… (refresh paused)',

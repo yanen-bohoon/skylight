@@ -1164,10 +1164,10 @@ const TREE_STYLE = Object.freeze({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    font: 'var(--sh-font-11)',
-    fontWeight: '700',
+    fontSize: '10px',
+    fontWeight: '600',
     lineHeight: '16px',
-    letterSpacing: '.02em',
+    letterSpacing: '0',
     whiteSpace: 'nowrap',
   },
   arrow: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '12px', height: '12px', color: 'var(--sh-text-3)' },
@@ -1258,34 +1258,13 @@ const ORIGIN_TONES = Object.freeze([
   { bg: 'var(--sh-warn-soft)', fg: 'var(--sh-warn)' },
 ]);
 
-// 来源徽标上只放两三个字符：常见智能体给固定短名，其它取前两个字母；
-// 全名永远在 title 里（验收：鼠标悬浮提示来自哪个智能体）。
-const AGENT_SHORT_NAMES = Object.freeze({
-  claude: 'CL',
-  codex: 'CX',
-  orca: 'OR',
-  dsh: 'DSH',
-  gemini: 'GM',
-  opencode: 'OC',
-  cursor: 'CU',
-  copilot: 'CP',
-  windsurf: 'WS',
-});
-
-function agentShortName(agent) {
-  const lower = agent.toLowerCase();
-  for (const key of Object.keys(AGENT_SHORT_NAMES)) {
-    if (lower === key || lower.startsWith(`${key}-`) || lower.startsWith(`${key}_`)) return AGENT_SHORT_NAMES[key];
-  }
-  return agent.slice(0, 2).toUpperCase();
-}
-
 function originBadgeOf(node, t) {
   const openedBy = textValue(node.openedBy);
   const agent = textValue(node.agent);
   if (openedBy === 'human' || agent === '') {
     return {
-      label: openedBy === 'human' ? t('treeOriginHuman') : t('agentSource'),
+      // 徽标内直接写完整来源名（human / ai），不再用单字母缩写。
+      label: openedBy === 'human' ? 'human' : 'ai',
       title: openedBy === 'human' ? t('humanSource') : t('agentSource'),
       bg: 'var(--sh-human-soft)',
       fg: 'var(--sh-human)',
@@ -1294,7 +1273,8 @@ function originBadgeOf(node, t) {
   let hash = 0;
   for (let index = 0; index < agent.length; index += 1) hash = (hash * 31 + agent.charCodeAt(index)) >>> 0;
   const tone = ORIGIN_TONES[hash % ORIGIN_TONES.length];
-  return { label: agentShortName(agent), title: agent, bg: tone.bg, fg: tone.fg };
+  // 徽标内写完整的小号英文名（claude / codex / orca / dsh …）。
+  return { label: agent.toLowerCase(), title: agent, bg: tone.bg, fg: tone.fg };
 }
 
 function sourceBadge(openedBy, t) {
