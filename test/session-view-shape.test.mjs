@@ -383,7 +383,7 @@ function projectedSession(overrides = {}) {
   };
 }
 
-test('tree: project/agent/session aggregation uses only frozen session fields', async () => {
+test('tree: project/session aggregation uses only frozen session fields', async () => {
   // 同一份数据用真主机服务的投影再走一遍：树在真投影上也一样分组（不只有手工构造的形状）。
   const harness = projectionHarness();
   await openBoth(harness);
@@ -418,21 +418,20 @@ test('tree: project/agent/session aggregation uses only frozen session fields', 
 
   assert.deepEqual(tree.projects.map((node) => node.project), ['dsh-io-workbench', 'other-project']);
   const project = tree.projects[0];
-  assert.deepEqual(project.agents.map((node) => node.agent), ['Claude Code', 'Orca 机器人 · 刘照鑫'], 'agent 层按 session.agent 聚合，没有第二份 agent 表');
-  assert.deepEqual(project.agents[0].sessions.map((node) => node.id), ['d', 'a'], '同一 agent 名下按 openedAt 倒序');
+  assert.deepEqual(project.sessions.map((node) => node.id), ['d', 'a', 'b'], '项目直接挂会话，按 openedAt 倒序');
   assert.equal(project.count, 3, '项目计数 = 名下会话数');
 
   // 树为每行算出的派生量全部是 §4.0.2 那张表的四项，没有第五项。
   for (const node of tree.flat) {
-    const derived = Object.keys(node).filter((key) => ['displayName', 'endpointLabel', 'branchKey', 'nodeKey'].includes(key));
+    const derived = Object.keys(node).filter((key) => ['displayName', 'endpointLabel', 'nodeKey'].includes(key));
     if (node.type === 'session') {
-      assert.deepEqual(derived.sort(), ['branchKey', 'displayName', 'endpointLabel', 'nodeKey']);
-      assert.deepEqual(Object.keys(node).filter((key) => TREE_INPUT_FIELDS.includes(key)), [], '会话行不复制冻结字段，只引用原始投影');
-      for (const field of ['active', 'unread', 'state', 'name']) {
+      assert.deepEqual(derived.sort(), ['displayName', 'endpointLabel', 'nodeKey']);
+      for (const field of ['active', 'unread', 'state']) {
         assert.equal(node[field], node.session[field], `${field} 是投影的原值，不是壳算的`);
       }
+      assert.equal(node.displayName, node.session.name, 'name 原样显示，壳不派生');
     } else {
-      assert.deepEqual(derived.sort(), ['nodeKey'], '项目 / agent 行只有 nodeKey');
+      assert.deepEqual(derived.sort(), ['nodeKey'], '项目行只有 nodeKey');
     }
   }
 

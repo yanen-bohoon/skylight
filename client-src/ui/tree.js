@@ -13,7 +13,6 @@ import { textValue } from '../lib/values.js';
 import { translateZh } from '../lib/i18n.js';
 // 0040：壳 chrome / 会话树的图标统一走内联 SVG（`ui/glyphs`），不再用 ▾ ▸ ▣ ▤ ⬡ ⋯ × 字形。
 import {
-  AgentGlyph,
   ChevronGlyph,
   ChevronRightGlyph,
   CloseGlyph,
@@ -35,13 +34,6 @@ import {
   renderRenameToasts,
   selectActiveRenameInput,
 } from './rename.js';
-import {
-  canCloseSession,
-  createCloseController,
-  renderClosingPill,
-  renderCloseToasts,
-  renderUnconfirmedHint,
-} from './close.js';
 // U30：未分类行 ⋯ 菜单 + P7 清理弹层（控制器包 U31 乐观引擎，E15/回执/10s 三出口）。
 import {
   createUncatPruneController,
@@ -67,7 +59,6 @@ export const TREE_METRICS = Object.freeze({
   width: 264,
   header: 40,
   projectRow: 28,
-  agentRow: 26,
   sessionRow: 26,
   indent: 14,
   icon: 14,
@@ -77,22 +68,18 @@ export const TREE_METRICS = Object.freeze({
 /**
  * 壳侧栏专属的树尺寸：1:1 取自 DSH `ui-workspace/rows`（0043 验收）。
  *
- * DSH 的侧栏行是 32px 高、圆角 12、行间 2px，行内起点 `row-padding(12) - paint-inset(3)
- * + 缩进` = 9px；每级缩进 16px。DSH 的树只有「工作区 / 会话」两级，我们多一层 agent，
- * 所以三级的起点按 9 / 25 / 41 排。DSH 形态的树继续用上面的 TREE_METRICS，一个数都不动。
+ * DSH 的侧栏行是 32px 高、圆角 12、行间 2px；树只有「项目 / 会话」两级，
+ * 项目行起点 9px，会话行只留 8px 行内边距（来源徽标顶到行卡左侧）。
  */
 export const SHELL_TREE_METRICS = Object.freeze({
   width: 264,
   header: 36,
   projectRow: 32,
-  agentRow: 32,
   sessionRow: 32,
   indent: 16,
   icon: 16,
   unreadDot: 6,
   projectIndent: 9,
-  agentIndent: 25,
-  sessionIndent: 41,
 });
 
 /** 按绑定选一份尺寸：壳侧栏用 DSH 值，DSH 插件用原值。 */
@@ -161,21 +148,12 @@ export function endpointLabelOf(entry) {
   return Number.isInteger(entry.baudRate) && entry.baudRate > 0 ? `${target} · ${entry.baudRate}` : target;
 }
 
-/** §4.0.2 `branchKey`：`${project}\u0000${agent}`，空值用空串。 */
-export function branchKeyOf(entry) {
-  if (entry === null || typeof entry !== 'object') return '\u0000';
-  const project = projectOf(entry);
-  return `${project === UNCATEGORIZED_PROJECT_KEY ? '' : project}\u0000${agentOf(entry)}`;
-}
 
-/** §4.0.2 `nodeKey`：项目 `p:` / agent `a:project/agent` / 会话 `s:id`。 */
+/** §4.0.2 `nodeKey`：项目 `p:` / 会话 `s:id`。 */
 export function projectNodeKey(project) {
   return `p:${project}`;
 }
 
-export function agentNodeKey(project, agent) {
-  return `a:${project}/${agent}`;
-}
 
 // ---------------------------------------------------------------------------
 // 展开记忆
@@ -256,7 +234,6 @@ function sessionRow(entry, project, t) {
     id: textValue(entry.id),
     project,
     agent: agentOf(entry),
-    branchKey: branchKeyOf(entry),
     displayName,
     endpointLabel,
     // `端点（name）` 是节点文本（§3.5 末条：壳拼括号，主机只给 path/host 与 name）。
@@ -273,45 +250,12 @@ function sessionRow(entry, project, t) {
   });
 }
 
-function agentRow(project, agent, sessions, agents, memory, t) {
-  const declared = agents.find((item) => textValue(item.project) === project && textValue(item.name) === agent);
-  // §3.3：agent 不是实体，`attachedAt` = 名下最早的 `openedAt`；agent 表里给了就用它。
-  // 「没有 attachedAt 的历史 agent」正是这段聚合值——所以 `attachedAtKnown` 只认表里那一份。
-  const attachedAtKnown = declared !== undefined && Number.isFinite(declared.attachedAt);
-  const attachedAt = attachedAtKnown ? declared.attachedAt : Math.min(...sessions.map((row) => row.openedAt));
-  const nodeKey = agentNodeKey(project, agent);
-  const expandable = sessions.length > 0;
-  const remembered = memory !== null && memory.entries !== undefined ? memory.entries[nodeKey] : undefined;
-  const active = sessions.some((row) => row.active);
-  return Object.freeze({
-    type: 'agent',
-    nodeKey,
-    project,
-    agent,
-    attachedAt,
-    attachedAtKnown,
-    count: sessions.length,
-    sessions,
-    unread: sessions.some((row) => row.unread),
-    active,
-    expanded: expandable && (remembered !== undefined ? remembered.expanded : active),
-    expandable,
-    empty: sessions.length === 0,
-    emptyText: t('treeEmptySessions'),
-    emptyAction: t('treeEmptyBranchAction'),
-  });
-}
 
-function projectRow(project, agentRows, memory, directSessions = null, t = translateZh, flatSessions = false) {
-  // 未分类没有 agent 层（§1.3）：直接挂会话，形状上就没有 `agents` 这个键。
+function projectRow(project, memory, sessions, t = translateZh) {
   const uncategorized = project === UNCATEGORIZED_PROJECT_KEY;
-  const sessions = (uncategorized || flatSessions)
-    ? (directSessions ?? [])
-    : agentRows.flatMap((row) => row.sessions);
   const nodeKey = projectNodeKey(project);
   const remembered = memory !== null && memory.entries !== undefined ? memory.entries[nodeKey] : undefined;
-  const active = sessions.some((row) => row.active);
-  const base = {
+  return Object.freeze({
     type: uncategorized ? 'uncategorized' : 'project',
     nodeKey,
     project,
@@ -320,39 +264,30 @@ function projectRow(project, agentRows, memory, directSessions = null, t = trans
     count: sessions.length,
     unread: sessions.some((row) => row.unread),
     // 两级树里"选中"只属于会话行：项目行是分组头，不跟子行一起高亮（DSH 同款）。
-    active: flatSessions ? false : active,
+    active: false,
     lastActivity: sessions.reduce((latest, row) => Math.max(latest, row.openedAt), 0),
-    // 未分类常展开、不参与折叠记忆（§1.3）；两级树里项目带着会话时默认展开
-    // （DSH 的工作区一进来就能看到会话行），三层树仍只默认展开含 active 的项目。
-    expanded: uncategorized || (remembered !== undefined
-      ? remembered.expanded
-      : (flatSessions ? sessions.length > 0 : active)),
+    // 未分类常展开、不参与折叠记忆（§1.3）；项目带着会话时默认展开
+    // （DSH 的工作区一进来就能看到会话行）。
+    expanded: uncategorized || (remembered !== undefined ? remembered.expanded : sessions.length > 0),
     expandable: !uncategorized,
     empty: sessions.length === 0,
     emptyText: uncategorized ? t('treeEmptyUncategorized') : t('treeEmptySessions'),
-  };
-  if (uncategorized || flatSessions) {
-    // 两级模式：节点自带会话行序（`flatSessions` 只给渲染层认）。
-    return Object.freeze(flatSessions ? { ...base, flatSessions: true, agents: Object.freeze([]) } : base);
-  }
-  return Object.freeze({ ...base, agents: Object.freeze(agentRows) });
+  });
 }
 
 /**
- * 把一份会话投影（§3.1）编成三层树。
+ * 把一份会话投影（§3.1）编成两级树：项目 → 会话。
  *
  * @param {object[]} sessions 冻结投影；`closed` 的会被丢掉
- * @param {object} [options] `agents` 是 `agent{name,project,attachedAt}` 的已知表（§3.3 的并列
- *   来源），`expanded` 是展开记忆（`treeMemoryOf(...)` 的返回值）；都不给时树是纯投影的函数。
+ * @param {object} [options] `expanded` 是展开记忆（`treeMemoryOf(...)` 的返回值），
+ *   `order` 是拖动排序记下的会话 id 序列；都不给时树是纯投影的函数。
  */
 export function buildSessionTree(sessions, options = {}) {
   const list = Array.isArray(sessions) ? sessions.filter(isRendered) : [];
-  const agents = Array.isArray(options.agents) ? options.agents : [];
   const memory = options.expanded ?? null;
   const t = typeof options.t === 'function' ? options.t : translateZh;
-  // 验收：壳侧栏只要「项目 → 会话」两级（DSH 的工作区同构），agent 不再挂成一层，
-  // 它的名字改画在会话行上；`order` 是拖拽排序记下的会话 id 序列（按项目）。
-  const twoLevel = options.twoLevel === true;
+  // 壳侧栏只有「项目 → 会话」两级（DSH 的工作区同构），agent 不再挂成一层；
+  // `order` 是拖拽排序记下的会话 id 序列（按项目）。
   const order = options.order !== null && typeof options.order === 'object' ? options.order : null;
   const orderedSessions = (project, rows) => {
     const ids = order !== null && Array.isArray(order[project]) ? order[project] : [];
@@ -375,50 +310,9 @@ export function buildSessionTree(sessions, options = {}) {
   }
 
   const projects = [];
-  const agentTable = new Map();
-  // agent 表里还没落到任何会话上的 agent 也要出现（刚连上、还没开会话）。
-  for (const declared of agents) {
-    const project = projectOf(declared);
-    if (project === UNCATEGORIZED_PROJECT_KEY) continue; // 未分类不分 agent 层
-    if (!byProject.has(project)) byProject.set(project, []);
-    const agent = textValue(declared.name);
-    if (!agentTable.has(project)) agentTable.set(project, new Set());
-    agentTable.get(project).add(agent);
-  }
   for (const [project, rows] of byProject) {
-    for (const row of rows) {
-      if (!agentTable.has(project)) agentTable.set(project, new Set());
-      agentTable.get(project).add(row.agent);
-    }
-  }
-
-  // 两级模式：项目直接挂会话，agent 不进树。
-  if (twoLevel) {
-    for (const [project, rows] of byProject) {
-      if (project === UNCATEGORIZED_PROJECT_KEY) continue;
-      projects.push(projectRow(project, [], memory, orderedSessions(project, rows), t, true));
-    }
-  }
-
-  for (const [project, rows] of byProject) {
-    if (twoLevel) break;
     if (project === UNCATEGORIZED_PROJECT_KEY) continue;
-    // agent 排序（§1.3）：有 `attachedAt` 的在前且按升序；没有的历史 agent 一律排最后、
-    // 按名称。§3.3 的聚合值（名下最早 openedAt）只用来填 `attachedAt` 的显示/排序位，
-    // 不改变"这条 agent 有没有日期"这件事——有与没有是两组，不混排。
-    const agentRows = [...agentTable.get(project)].map((agent) => agentRow(
-      project,
-      agent,
-      rows.filter((row) => row.agent === agent).sort(byOpenedAtDesc),
-      agents,
-      memory,
-      t,
-    )).sort((left, right) => {
-      if (left.attachedAtKnown !== right.attachedAtKnown) return left.attachedAtKnown ? -1 : 1;
-      if (left.attachedAtKnown && left.attachedAt !== right.attachedAt) return left.attachedAt - right.attachedAt;
-      return left.agent.localeCompare(right.agent);
-    });
-    projects.push(projectRow(project, agentRows, memory, null, t));
+    projects.push(projectRow(project, memory, orderedSessions(project, rows), t));
   }
   // 项目按最近活动倒序（§1.3）。
   projects.sort((left, right) => right.lastActivity - left.lastActivity || left.project.localeCompare(right.project));
@@ -428,21 +322,12 @@ export function buildSessionTree(sessions, options = {}) {
     byProject.get(UNCATEGORIZED_PROJECT_KEY) ?? [],
   );
   // 未分类：固定末位、永远存在、直接挂会话（§1.3 / §1.6）。
-  const uncategorizedRow = projectRow(UNCATEGORIZED_PROJECT_KEY, [], memory, uncategorizedSessions, t, twoLevel);
+  const uncategorizedRow = projectRow(UNCATEGORIZED_PROJECT_KEY, memory, uncategorizedSessions, t);
 
   const flat = [];
   for (const project of projects) {
     flat.push(project);
-    if (!project.expanded) continue;
-    // 两级模式：展开就是会话行本身。
-    if (project.flatSessions === true) {
-      flat.push(...project.sessions);
-      continue;
-    }
-    for (const agent of project.agents) {
-      flat.push(agent);
-      if (agent.expanded) flat.push(...agent.sessions);
-    }
+    if (project.expanded) flat.push(...project.sessions);
   }
   // 验收：未分组只在真的有会话时出现；模型里仍保留这一行（语义/测试读它）。
   if (uncategorizedSessions.length > 0) {
@@ -600,7 +485,6 @@ function renderTreeSnapshot(h, sessions, memory, handlers) {
   const tree = buildSessionTree(sessions, {
     expanded: memory,
     // 验收：壳里工作区只有两极（项目 → 会话），行序由拖动排序给出（缺省按打开时间）。
-    twoLevel: handlers !== null && typeof handlers === 'object' && handlers.twoLevel === true,
     order: handlers !== null && typeof handlers === 'object' ? handlers.order ?? null : null,
     t: handlers !== null && typeof handlers === 'object' && typeof handlers.t === 'function' ? handlers.t : undefined,
   });
@@ -700,8 +584,7 @@ function orderedSessionIds(entries, pinned) {
  *
  * 数据只从 `connectionSeam`（接缝模块 `client-src/lib` 下那一份）来：`events()` 首帧
  * `sessions.reset` 整体替换，之后按 id 覆盖，E12/E13 的 active/unread 就落在主机给的
- * 那份投影上——壳不自己维护未读。`agent{name,project,attachedAt}` 不进 RPC（§3.3），
- * 所以这里不传 `agents` 表，agent 的 attach 时间按名下最早 openedAt 聚合。
+ * 那份投影上——壳不自己维护未读。树只画「项目 → 会话」两级，agent 名只落在来源徽标上。
  *
  * U27：行内改名（P4）只用一个极小的本地 pending 编辑器（`createRenameEditor`），与接缝
  * 同一个 `connectionSeam`；它自己按 3s/回执/E11 三个出口结算，不再加第二套状态层。
@@ -712,13 +595,10 @@ function orderedSessionIds(entries, pinned) {
  *
  * `rename` 选项（测试注入）：给了就用它当编辑器，不再按接缝新建——测试要假时钟推进 3s 超时。
  *
- * U28：关闭（P5）同样给一个可注入的 `close` 控制器（包 U31 的乐观引擎），生产里按接缝新建；
- * 30s「关闭未确认」到点由引擎的信号推过来，这里订阅它换一次重画。
- *
  * U33：`shellWiring`（`ui/shell-wiring` 的总装）在场时树共享它的 /events 连接，不再自开；
  * 没有时退回独立路径（自开一条，断线不重连——重连归总装）。
  */
-export function createSessionTreeView({ React, render, rename = null, close = null, uncatPrune = null }) {
+export function createSessionTreeView({ React, render, rename = null, uncatPrune = null }) {
   const useEffect = typeof React.useEffect === 'function' ? React.useEffect : () => {};
   const useState = typeof React.useState === 'function' ? React.useState : (initial) => [
     typeof initial === 'function' ? initial() : initial,
@@ -745,7 +625,7 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     const [memory] = useState(() => treeMemoryOf(localStorageOf()));
     // 展开记忆不进 React 状态（它住在 localStorage）；每次切换就重画一次。
     const [expansionTick, setExpansionTick] = useState(0);
-    // U28 收口：会话行 ⋯ 菜单（重命名 / 关闭会话）一次只开一份，记的是行 id。
+    // 会话行的右键菜单（只有「重命名」）一次只开一份，记的是行 id。
     const [sessionMenuId, setSessionMenuId] = useState(null);
     const onSessionMenu = (sessionId) => {
       setSessionMenuId((current) => (current === sessionId ? null : sessionId));
@@ -753,11 +633,6 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     const [renameEditor] = useState(() => (
       rename ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
         ? createRenameEditor(treeSeam, { t })
-        : null)
-    ));
-    const [closeController] = useState(() => (
-      close ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
-        ? createCloseController(treeSeam, { t })
         : null)
     ));
     // U30：未分类清理控制器同样可注入（测试走假乐观引擎），生产里按接缝新建。
@@ -820,8 +695,6 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
           // 编辑器快照变了树必须重画一次：它不住在 React 状态里（那是 U31 的事）。
           if (renameEditor.event(renamed.id, renamed.name) !== null) setExpansionTick((value) => value + 1);
         }
-        // U28：E7/E9（以及整树基线里消失）清关闭 pending——行移除/恢复由 applyTreeFrame 落。
-        if (closeController !== null && closeController.event(frame)) setExpansionTick((value) => value + 1);
         // U30：E15 `logs.pruned` 结算清空 pending（§4.4 E15 与回执同出口，先到先赢）。
         if (uncatController !== null && uncatController.event(frame)) setExpansionTick((value) => value + 1);
         // 帧语义全在 applyTreeFrame 里（E13 只带 id 也必须落点），这里只让 React 换一份状态。
@@ -862,12 +735,6 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
       };
     }, [treeSeam, shellWiring]);
 
-    // U28：关闭的三个异步出口（回执、E7/E9、30s 信号）都不在渲染里——订阅控制器换重画。
-    useEffect(() => {
-      if (closeController === null) return undefined;
-      return closeController.subscribe(() => setExpansionTick((value) => value + 1));
-    }, [closeController]);
-
     // U30：清空的异步出口（回执、E15、10s 信号）同样走订阅换重画。
     useEffect(() => {
       if (uncatController === null) return undefined;
@@ -891,11 +758,6 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
       else expandTree(memory, tree, nodeKey);
       setExpansionTick((value) => value + 1);
     };
-    // U26：分支「在此新建」把它自己的分支交给弹层（借枝目标 = 交互起点，不是默认取选区）。
-    // 组件不 ferry 弹层状态：只把「谁点的、当前树长什么样」交出去，弹层自己记一份草稿。
-    const onNewBranch = (project, agent) => {
-      if (typeof props.onNewBranch === 'function') props.onNewBranch({ project, agent }, sessions.slice());
-    };
     // 树头 [+ 新建] 与空态「新建会话」：没有更具体的起点，弹层自己取当前选区。
     const onNewSession = () => {
       if (typeof props.onNewSession === 'function') props.onNewSession(sessions.slice());
@@ -911,8 +773,7 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     const shownSessions = treeSearching
       ? displaySessions.filter((entry) => sessionMatchesQuery(entry, treeQueryText))
       : displaySessions;
-    // 验收（两级工作区 + 拖动排序）：壳树只画「项目 → 会话」；人工行序按项目存本地。
-    const twoLevel = props !== null && typeof props === 'object' && props.twoLevel === true;
+    // 验收（拖动排序）：人工行序按项目存本地。
     const [treeOrder, setTreeOrder] = useState(() => readTreeOrder(localStorageOf()));
     const [draggingId, setDraggingId] = useState(null);
     const [dragOverId, setDragOverId] = useState(null);
@@ -935,7 +796,7 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
       setExpansionTick((value) => value + 1);
     };
     // 拖动只在壳的两级树、未搜索、未只读时开：搜索结果是临时子集，拖动没有落点。
-    const dragHandlers = twoLevel && !treeSearching && !readOnly
+    const dragHandlers = !treeSearching && !readOnly
       ? {
         draggingId,
         overId: dragOverId,
@@ -979,7 +840,6 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
         t,
         onSelect,
         onToggle,
-        onNewBranch,
         onNewSession,
         // 0040：壳槽把树头的三个可选项递进来；这里必须原样传下去，否则树头退回 DSH 形态。
         onHistory: props !== null && typeof props === 'object' && typeof props.onHistory === 'function'
@@ -987,8 +847,7 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
           : null,
         shellTree: props !== null && typeof props === 'object' && props.shellTree === true,
         fillWidth: props !== null && typeof props === 'object' && props.fillWidth === true,
-        // 验收：壳里工作区对齐 DSH——项目 → 会话两极；行序来自拖动排序。
-        twoLevel: twoLevel && props !== null && typeof props === 'object' && props.shellTree === true,
+        // 验收：行序来自拖动排序。
         order: treeOrder,
         drag: dragHandlers,
         // 验收：树头三键之一——搜索会话。开着时换成一个输入框，Esc 或 × 收起。
@@ -1007,10 +866,6 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
         ...renameHandlers(renameEditor, () => sessions, setExpansionTick, (session) => {
           // 回执/事件带回的整条投影按 id 并进树（与会话事件同一条 upsert，§4.5 规则 5）。
           setSessions((list) => mergeSessionProjection(list, session));
-        }),
-        ...closeHandlers(closeController, () => sessions, setExpansionTick, (sessionId) => {
-          // 回执成功（或 in-flight 的 not-found）：会话已从主机消失，行本地移除（E7 幂等覆盖）。
-          setSessions((list) => list.filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== sessionId));
         }),
         ...uncatPruneHandlers(uncatController, props, setExpansionTick),
         sessionMenuId,
@@ -1074,42 +929,6 @@ function renameHandlers(renameEditor, sessionsOf, bump, land) {
       onInput: (value) => { renameEditor.input(value); bump((n) => n + 1); },
       onSubmit: (draft) => submit(rename.editing === null ? '' : rename.editing.sessionId, draft),
       onCancel: () => { renameEditor.cancel(); bump((n) => n + 1); },
-    },
-  };
-}
-
-/**
- * U28 的接线：行尾 × 只发一次 `sessions.close`（单飞由控制器里的引擎挡）；
- * 回执成功 / in-flight `session/not-found` → `remove(sessionId)` 把行从树里移除（E7 幂等）；
- * 30s 信号与失败回执的重画由 `createSessionTreeView` 里的订阅兜住，这里的 bump 只是即时反馈。
- */
-function closeHandlers(closeController, sessionsOf, bump, remove) {
-  if (closeController === null) return { close: null };
-  const entryOf = (sessionId) => {
-    const list = sessionsOf();
-    return list.find((entry) => entry !== null && typeof entry === 'object' && entry.id === sessionId) ?? null;
-  };
-  const runClose = (sessionId) => {
-    const entry = entryOf(sessionId);
-    if (entry === null) return;
-    void closeController.close(entry).then((outcome) => {
-      // N2：上一轮的迟到成功回执不删行、也不摘这一轮的 pending（stale 只用于单飞对账）。
-      if (outcome !== null && outcome.removed === true && outcome.stale !== true) remove(outcome.sessionId);
-      bump((value) => value + 1);
-    });
-    bump((value) => value + 1);
-  };
-  return {
-    close: closeController.getSnapshot(),
-    onCloseSession: runClose,
-    onCloseClearFailed: (sessionId) => { closeController.clearFailed(sessionId); bump((n) => n + 1); },
-    onCloseDismissToast: (toastId) => { closeController.dismissToast(toastId); bump((n) => n + 1); },
-    // 「重试」：关掉当前 toast 后对同一行再关一次（行已原位恢复，重试 = 再来一次）。
-    onCloseRetryToast: (sessionId) => {
-      const snapshot = closeController.getSnapshot();
-      closeController.dismissToast(snapshot.toasts.find((item) => item.sessionId === sessionId)?.id ?? '');
-      bump((n) => n + 1);
-      runClose(sessionId);
     },
   };
 }
@@ -1190,19 +1009,6 @@ const TREE_STYLE = Object.freeze({
     padding: '0 6px',
     borderRadius: '999px',
     background: 'var(--sh-bg-3)',
-    font: 'var(--sh-font-11)',
-  },
-  // agent 行内徽标（UI §1.3）：11px、圆角 pill、--sh-bg-3 底，与来源徽标同一档大小。
-  agentBadge: {
-    flex: '0 0 auto',
-    maxWidth: '96px',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    padding: '0 6px',
-    borderRadius: '999px',
-    background: 'var(--sh-bg-3)',
-    color: 'var(--sh-text-2)',
     font: 'var(--sh-font-11)',
   },
 });
@@ -1327,11 +1133,6 @@ function renderSessionRow(h, node, handlers) {
   const editing = rename !== null && rename.editing !== null && rename.editing.sessionId === node.id ? rename.editing : null;
   const pending = editing === null && rename !== null ? (rename.pending[node.id] ?? null) : null;
   const failed = rename !== null && rename.failed[node.id] !== undefined;
-  // U28：关闭中（40% 灰 + pill）、30s 未确认（灰字 + title）、失败（danger 竖条）。
-  const close = handlers.close ?? null;
-  const closePending = close !== null && close.pending[node.id] !== undefined;
-  const closeUnconfirmed = close !== null && close.unconfirmed[node.id] !== undefined;
-  const closeFailed = close !== null && close.failed[node.id] !== undefined;
   // 编辑中显示原名（草稿只在输入框里）；保存中才把 pending 记录交给显示层算虚线。
   const shown = renameDisplayOf(node.session, pending === null ? null : { pending: true, name: pending.name });
   // 三个入口共用一个判据：传整份编辑器快照，保存中/编辑中一律不开（评审 N3）；只读时也不开。
@@ -1351,14 +1152,22 @@ function renderSessionRow(h, node, handlers) {
     onDrop: (event) => drag.drop(node.id, event),
     onDragEnd: () => drag.end(),
   };
+  // 验收：重命名改到右键会话行；行尾不再挂 ⋯ 与 ×（关闭统一走终端 tab 上的 ×）。
+  const rowExtra = {
+    ...(dragProps ?? {}),
+    onContextMenu: (event) => {
+      if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') event.preventDefault();
+      if (readOnly || !canOpen) return;
+      handlers.onSessionMenu(node.id);
+    },
+  };
   return rowButton(h, {
     node,
     className: classes.join(' '),
     height: metrics.sessionRow,
-    // 验收：两级树里会话行的来源徽标顶到行卡最左侧——只留行自身的 8px 内边距，
-    // 不再按项目层级缩进（那会在徽标左边留一截空白）。
-    indent: shell ? (handlers.twoLevel === true ? 8 : metrics.sessionIndent) : 36,
-    extra: dragProps,
+    // 验收：会话行的来源徽标顶到行卡最左侧——只留行自身的 8px 内边距。
+    indent: shell ? 8 : 36,
+    extra: rowExtra,
     shell,
     selected: node.active,
     expandable: false,
@@ -1366,21 +1175,17 @@ function renderSessionRow(h, node, handlers) {
     onClick: () => {
       handlers.onSelect(node.id);
       if (failed) handlers.onClearFailed(node.id);
-      if (closeFailed) handlers.onCloseClearFailed(node.id);
     },
-    // 双击名称格 = 行内改名入口（UI §4.2 / §4.5，U27 收口 N6③：双击只认名称文本，
-    // 不再挂在整行上——点徽标、点行尾按钮都不算）。closing 与保存中的行不打开编辑器。
+    // 右键行 = 行内改名入口（菜单里只有「重命名」一项）；F2 作为键盘等价入口保留。
     onKeyDown: (event) => {
       if (!isRenameKey(event)) return;
       if (typeof event.preventDefault === 'function') event.preventDefault();
       if (!canOpen) return;
       handlers.onRename(node.id, shown.name);
     },
-    // 失败的会话行留一条 danger 左竖条，直到下一次操作（UI §9.1 第 3 条）；
-    // 关闭中的行整行 40% 不透明（UI §4.6 / §11.3 ②——行保留，只置灰）。
+    // 改名失败的会话行留一条 danger 左竖条，直到下一次操作（UI §9.1 第 3 条）。
     style: {
-      ...((failed || closeFailed) ? { boxShadow: 'inset 2px 0 0 var(--sh-danger)' } : {}),
-      ...(closePending ? { opacity: '0.4' } : {}),
+      ...(failed ? { boxShadow: 'inset 2px 0 0 var(--sh-danger)' } : {}),
       // N3：乐观 opening 行 70% 不透明——还没被主机确认（§9.1 三件套）。
       ...(node.state === 'opening' ? { opacity: '0.7' } : {}),
     },
@@ -1400,12 +1205,9 @@ function renderSessionRow(h, node, handlers) {
         ]
         : [h('span', { key: 'dot', className: 'sh-tree-dot', style: dotStyle })]),
       editing === null
-        ? renderSessionLabel(h, node, shown, canOpen ? () => handlers.onRename(node.id, shown.name) : undefined, t)
+        ? renderSessionLabel(h, node, shown, t)
         : renderSessionLabelEditing(h, node, editing, handlers, t),
       editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
-      // U28：关闭中 pill 与 30s 灰字都占名称格之后的位置（UI §11.3 ② / ⑤）。
-      closePending ? renderClosingPill(h, node.id, t) : null,
-      closeUnconfirmed ? renderUnconfirmedHint(h, node.id, t) : null,
       // N3（U26 L2）：乐观行必须看得见——「打开中」pill；15s 后 hint 变成「仍在打开…」。
       node.state === 'opening'
         ? h('span', {
@@ -1423,64 +1225,19 @@ function renderSessionRow(h, node, handlers) {
           style: { ...TREE_STYLE.pill, color: 'var(--sh-danger)' },
         }, node.reason)
         : null,
-      // 未分类分支没有 agent 层，agent 名只能落在行上（UI §1.3）；有 agent 层时行上的
-      // agent 已由上层写出来，不再重复一遍。agent 为空（投影里 agent 为 null）就不画徽标。
-      node.agent !== '' && handlers.showAgentBadge === true && !shell
-        ? h('span', {
-          key: 'agent',
-          className: 'sh-tree-agent-badge',
-          'data-sh-tree-agent': node.agent,
-          style: TREE_STYLE.agentBadge,
-        }, node.agent)
-        : null,
       shell ? null : h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy, t)),
       node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
-      // 行尾 ⋯：打开行菜单（重命名 / 关闭会话，UI §4.2 / §4.5 / §4.6，U28 收口 N1）。
-      // closing 时禁用并给 tooltip；关闭中的乐观行同样不可点菜单（UI §4.6「中」）。
-      h('button', {
-        key: 'menu',
-        type: 'button',
-        className: 'sh-tree-menu',
-        'aria-label': t('treeSessionMenu', { name: shown.name }),
-        'data-sh-tree-menu': node.nodeKey,
-        // closing 是终态路径，禁用；菜单项内部再按 canOpen / canClose 各自判；只读整行禁用。
-        disabled: readOnly || !canRenameSession(node.session) || closePending,
-        style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
-        onClick: (event) => {
-          // 行点击是选中，⋯ 只处理自己的事：不让一次点击同时做两件事。
-          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-          if (readOnly || !canRenameSession(node.session) || closePending) return;
-          handlers.onSessionMenu(node.id);
-        },
-      }, h(MoreGlyph, { size: 14 })),
-      // U28：行尾 × = 关闭会话（无二次确认，UI §4.6）；关闭中禁用（单飞，不叠加请求）。
-      h('button', {
-        key: 'close',
-        type: 'button',
-        className: 'sh-tree-close',
-        'aria-label': t('closeAction'),
-        'data-sh-tree-close': node.id,
-        disabled: readOnly || closePending || !canCloseSession(node.session),
-        style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
-        onClick: (event) => {
-          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-          if (readOnly || closePending || !canCloseSession(node.session)) return;
-          handlers.onCloseSession(node.id);
-        },
-      }, h(CloseGlyph, { size: 11 })),
     ],
   });
 }
 
 /** 静态名称格：保存中挂 1px accent 虚线底边，其余原样（UI §4.5「成功 → 虚线消失」）。 */
-function renderSessionLabel(h, node, shown, onDoubleClick = undefined, t = translateZh) {
+function renderSessionLabel(h, node, shown, t = translateZh) {
   const prefix = t('treeSessionLabel', { endpoint: node.endpointLabel, name: shown.name });
   return h('span', {
     key: 'label',
     className: 'sh-tree-label',
     'data-sh-rename-state': shown.pending ? 'pending' : (shown.failed ? 'failed' : 'idle'),
-    // U27 收口 N6③：双击改名只认名称文本；`undefined` = 该行当前不可开（closing/保存中）。
-    onDoubleClick,
     style: { ...TREE_STYLE.label, ...(shown.pending ? RENAME_PENDING_STYLE : {}) },
   }, prefix);
 }
@@ -1499,19 +1256,13 @@ function renderSessionLabelEditing(h, node, editing, handlers, t = translateZh) 
 }
 
 /**
- * 会话行 ⋯ 菜单（U28 收口 N1）：两项——「重命名」（U27 的入口之一）与「关闭会话」
- * （UI §4.6 与行尾 × 同一条路）。菜单项的禁用判据与行内入口共用同一套谓词，
- * 不在菜单里另写一份状态机。
+ * 会话行的右键菜单：只剩「重命名」一项（关闭统一走右侧终端 tab 上的 ×）。
  */
 function renderSessionMenu(h, node, handlers) {
   const shown = renameDisplayOf(node.session, null);
   const readOnly = handlers.readOnly === true;
   const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
   const canRename = !readOnly && canBeginRename(node.session, handlers.rename);
-  const closePending = handlers.close !== null && handlers.close !== undefined
-    && typeof handlers.close.pending === 'object'
-    && handlers.close.pending[node.id] !== undefined;
-  const canClose = !readOnly && canCloseSession(node.session) && !closePending;
   const menuItem = (key, label, enabled, onClick) => h('button', {
     key,
     type: 'button',
@@ -1541,8 +1292,8 @@ function renderSessionMenu(h, node, handlers) {
     className: 'sh-tree-session-menu',
     'data-sh-tree-session-menu': node.id,
     style: {
-      // 行菜单挂在会话行下面，左边跟着该行的起点走（壳里是 DSH 的 41px）。
-      marginLeft: handlers.shellTree === true ? `${treeMetricsOf(handlers).sessionIndent}px` : '36px',
+      // 行菜单挂在会话行下面，左边跟着该行的起点走。
+      marginLeft: handlers.shellTree === true ? '8px' : '36px',
       background: 'var(--sh-bg-2)',
       border: '1px solid var(--sh-border-2)',
       borderRadius: '6px',
@@ -1552,67 +1303,14 @@ function renderSessionMenu(h, node, handlers) {
       flexDirection: 'column',
     },
   },
-    menuItem('rename', t('renameMenu'), canRename, () => handlers.onRename(node.id, shown.name)),
-    menuItem('close', t('closeAction'), canClose, () => handlers.onCloseSession(node.id)));
+    menuItem('rename', t('renameMenu'), canRename, () => handlers.onRename(node.id, shown.name)));
 }
 
-function renderAgentRow(h, node, handlers) {
-  const shell = handlers.shellTree === true;
-  const metrics = treeMetricsOf(handlers);
-  const chevron = node.expandable
-    ? (node.expanded ? h(ChevronGlyph, { size: shell ? 16 : 12 }) : h(ChevronRightGlyph, { size: shell ? 16 : 12 }))
-    : null;
-  const lead = shell
-    ? h('span', { key: 'slot', className: 'sh-tree-slot', style: TREE_STYLE.slot }, chevron)
-    : [
-      h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, chevron),
-      h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, h(AgentGlyph, { size: 14 })),
-    ];
-  return rowButton(h, {
-    node,
-    className: `sh-tree-row sh-tree-agent${node.active ? ' sh-tree-selected' : ''}`,
-    height: metrics.agentRow,
-    indent: shell ? metrics.agentIndent : 22,
-    shell,
-    selected: node.active,
-    expanded: node.expanded,
-    expandable: node.expandable,
-    onClick: () => { if (node.expandable) handlers.onToggle(node.nodeKey); },
-    children: [
-      lead,
-      h('span', { key: 'label', className: 'sh-tree-label', style: { ...TREE_STYLE.label, font: shell ? 'var(--sh-font-14)' : 'var(--sh-font-12-strong)', color: shell ? 'var(--sh-text-2)' : 'var(--sh-text-1)' } }, node.agent),
-      h('span', { key: 'count', className: 'sh-tree-count', style: TREE_STYLE.count }, String(node.count)),
-      node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', style: TREE_STYLE.unreadDot }) : null,
-    ],
-  });
-}
 
-function renderEmptyAgentRow(h, node, handlers) {
-  // 0040：整树只读（主机崩溃/已停止）时「在此新建」也是写入口，跟着树头一起禁用。
-  const disabled = handlers.readOnly === true;
-  const shell = handlers.shellTree === true;
-  const metrics = treeMetricsOf(handlers);
-  return h('div', {
-    className: 'sh-tree-row sh-tree-branch-empty',
-    'data-sh-tree-row': node.nodeKey,
-    style: { ...TREE_STYLE.row, height: `${metrics.agentRow}px`, paddingLeft: shell ? `${metrics.sessionIndent}px` : '36px', color: 'var(--sh-text-3)', font: shell ? 'var(--sh-font-14)' : 'var(--sh-font-12)' },
-  },
-    h('button', {
-      key: 'new',
-      type: 'button',
-      className: 'sh-tree-inline-new',
-      'data-sh-tree-new': node.nodeKey,
-      disabled,
-      style: { border: 'none', background: 'transparent', color: disabled ? 'var(--sh-text-3)' : 'var(--sh-accent)', cursor: disabled ? 'not-allowed' : 'pointer', font: 'var(--sh-font-12)', padding: '0' },
-      onClick: () => { if (!disabled) handlers.onNewBranch(node.project, node.agent); },
-    }, node.emptyAction),
-  );
-}
 
 /**
  * 画树（UI §4.2）。`handlers` 给的几个回调之外，这里不认识任何东西：
  * `onToggle(nodeKey)` 展开/折叠（本地即时）、`onSelect(id)` 选中会话、
- * `onNewBranch(project, agent)` 分支「在此新建」（U26 借枝入口）、
  * `onNewSession()` 树头 [+ 新建] / 空态按钮（U26 无具体起点的入口）、`onMenu(node)` 行尾 ⋯、
  * `onRename(id, name)` 双击/F2/⋯ 打开行内改名（U27）。
  *
@@ -1624,7 +1322,6 @@ export function renderSessionTree(h, tree, handlers = {}) {
   const bound = {
     onToggle: typeof handlers.onToggle === 'function' ? handlers.onToggle : noop,
     onSelect: typeof handlers.onSelect === 'function' ? handlers.onSelect : noop,
-    onNewBranch: typeof handlers.onNewBranch === 'function' ? handlers.onNewBranch : noop,
     onNewSession: typeof handlers.onNewSession === 'function' ? handlers.onNewSession : noop,
     // 0040：只有壳侧栏槽会传 onHistory（DSH 树头不出现新入口，既有行为不变）。
     onHistory: typeof handlers.onHistory === 'function' ? handlers.onHistory : null,
@@ -1635,8 +1332,7 @@ export function renderSessionTree(h, tree, handlers = {}) {
     shellTree: handlers.shellTree === true,
     // 0040：壳侧栏里树根填满宽度；DSH 不传，保持固定 264。
     fillWidth: handlers.fillWidth === true,
-    // 验收（两级工作区）：项目 → 会话直挂；行序与拖动排序只在这一形态里生效。
-    twoLevel: handlers.twoLevel === true,
+    // 验收（拖动排序）：会话行序由拖拽记忆给出。
     drag: handlers.drag ?? null,
     onMenu: typeof handlers.onMenu === 'function' ? handlers.onMenu : noop,
     onRename: typeof handlers.onRename === 'function' ? handlers.onRename : noop,
@@ -1647,11 +1343,6 @@ export function renderSessionTree(h, tree, handlers = {}) {
     // U28 收口：会话行 ⋯ 菜单（重命名 / 关闭会话）一次只开一份。
     sessionMenuId: handlers.sessionMenuId ?? null,
     onSessionMenu: typeof handlers.onSessionMenu === 'function' ? handlers.onSessionMenu : noop,
-    // U28：关闭会话（行尾 ×）与失败 toast 的两个动作。
-    onCloseSession: typeof handlers.onCloseSession === 'function' ? handlers.onCloseSession : noop,
-    onCloseClearFailed: typeof handlers.onCloseClearFailed === 'function' ? handlers.onCloseClearFailed : noop,
-    onCloseDismissToast: typeof handlers.onCloseDismissToast === 'function' ? handlers.onCloseDismissToast : noop,
-    onCloseRetryToast: typeof handlers.onCloseRetryToast === 'function' ? handlers.onCloseRetryToast : null,
     // U30：未分类 ⋯ 菜单与 P7 弹层的动作。
     onUncatMenu: typeof handlers.onUncatMenu === 'function' ? handlers.onUncatMenu : noop,
     onUncatCloseMenu: typeof handlers.onUncatCloseMenu === 'function' ? handlers.onUncatCloseMenu : noop,
@@ -1665,7 +1356,6 @@ export function renderSessionTree(h, tree, handlers = {}) {
     uncatHasArchive: handlers.uncatHasArchive === true,
     rename: handlers.rename ?? null,
     renameActions: handlers.renameActions ?? {},
-    close: handlers.close ?? null,
     // B3：整树只读（行按钮、菜单项、新建入口一起禁用）。
     readOnly: handlers.readOnly === true,
     skeleton: handlers.skeleton === true,
@@ -1795,7 +1485,7 @@ export function renderSessionTree(h, tree, handlers = {}) {
         key: `sh-tree-skeleton-${index}`,
         className: 'sh-tree-skeleton-row',
         'data-sh-tree-skeleton-row': String(index),
-        style: { height: `${treeSize.sessionRow}px`, paddingLeft: bound.shellTree ? `${treeSize.sessionIndent}px` : '36px', display: 'flex', alignItems: 'center', gap: '8px' },
+        style: { height: `${treeSize.sessionRow}px`, paddingLeft: bound.shellTree ? '8px' : '36px', display: 'flex', alignItems: 'center', gap: '8px' },
       },
         h('span', { key: 'dot', style: { width: '6px', height: '6px', borderRadius: '50%', background: 'var(--sh-border-3)', flex: '0 0 auto' } }),
         h('span', { key: 'bar', style: { height: '8px', width: `${64 + (index % 3) * 18}px`, borderRadius: '4px', background: 'var(--sh-bg-3)' } })));
@@ -1809,24 +1499,13 @@ export function renderSessionTree(h, tree, handlers = {}) {
       style: treeListStyle(bound.fillWidth),
     }, ...rows);
   }
-  // 共享行序里会话行不带"属于哪一层"的信息，所以按「当前是否在未分类行之下」推一次；
-  // 只有未分类之下的会话行才画 agent 行内徽标（§1.3）。
-  let underUncategorized = false;
   for (const node of tree.flat) {
     if (node.type === 'session') {
-      rows.push(renderSessionRow(h, node, { ...bound, showAgentBadge: underUncategorized }));
+      rows.push(renderSessionRow(h, node, bound));
       // U28 收口 N1：⋯ 打开的行菜单（开着的那一份），紧跟在它的行下面。
       if (bound.sessionMenuId === node.id) rows.push(renderSessionMenu(h, node, bound));
       continue;
     }
-    if (node.type === 'agent') {
-      underUncategorized = false;
-      rows.push(renderAgentRow(h, node, bound));
-      // agent 展开但无会话：一行「还没有会话 · [+ 在此新建]」（§1.3 / §4.2）。
-      if (node.expanded && node.empty) rows.push(renderEmptyAgentRow(h, node, bound));
-      continue;
-    }
-    underUncategorized = node.type === 'uncategorized';
     const classes = ['sh-tree-row', node.type === 'uncategorized' ? 'sh-tree-uncategorized' : 'sh-tree-project'];
     if (node.active) classes.push('sh-tree-selected');
     // 验收：未分组的图标与项目同一份文件夹素材（DSH 的文件夹标），不再用虚线框。
@@ -1926,11 +1605,6 @@ export function renderSessionTree(h, tree, handlers = {}) {
     t,
     onDismiss: bound.onDismissToast,
     onRetry: bound.onRetryToast,
-  }),
-  renderCloseToasts(h, bound.close?.toasts, {
-    t,
-    onDismiss: bound.onCloseDismissToast,
-    onRetry: bound.onCloseRetryToast,
   }),
   // U30：P7 弹层与 toast 画在树输出末尾（遮罩自身 fixed，落点不影响布局）。
   renderUncatPruneSheet(h, bound.uncat, {

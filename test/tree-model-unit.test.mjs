@@ -5,9 +5,7 @@ import path from 'node:path';
 import {
   TREE_MEMORY_KEY,
   activateTreeSession,
-  agentNodeKey,
   applyTreeFrame,
-  branchKeyOf,
   buildSessionTree,
   collapseTree,
   endpointLabelOf,
@@ -64,7 +62,7 @@ const ids = (nodes) => nodes.map((node) => node.id);
 
 /** 树里所有会话行（不只看可见行：折叠的项目不在 `flat` 里，但模型里仍在）。 */
 function everySessionRow(tree) {
-  const rows = [...tree.projects.flatMap((project) => project.agents.flatMap((agent) => agent.sessions))];
+  const rows = [...tree.projects.flatMap((project) => project.sessions)];
   return [...rows, ...tree.uncategorized.sessions];
 }
 
@@ -118,7 +116,7 @@ test('tree: displayName is computed in the shell and never sent to the host', ()
 // 聚合徽标：任一子会话 unread → 项目 / agent 行蓝点（UI §1.3 / §11.6）。
 // ---------------------------------------------------------------------------
 
-test('tree: unread on any child marks project and agent dots', () => {
+test('tree: unread on any child marks the project dot', () => {
   const tree = buildSessionTree([
     // 项目 1 · agent A：一条未读；agent B：都读过。
     session({ id: 'a1', agent: 'Agent A', openedAt: 1000, unread: true }),
@@ -130,14 +128,9 @@ test('tree: unread on any child marks project and agent dots', () => {
     session({ id: 'u1', project: '', agent: 'Agent D', openedAt: 5000, unread: true }),
   ]);
   const project = (name) => tree.projects.find((node) => node.project === name);
-  const agentOf = (projectName, agentName) => project(projectName).agents
-    .find((node) => node.agent === agentName);
 
   assert.equal(project('dsh-io-workbench').unread, true, '任一子会话未读 → 项目行蓝点');
-  assert.equal(agentOf('dsh-io-workbench', 'Agent A').unread, true, 'agent 行同样带点');
-  assert.equal(agentOf('dsh-io-workbench', 'Agent B').unread, false, '已读的 agent 不带点');
   assert.equal(project('other').unread, false);
-  assert.equal(agentOf('other', 'Agent C').unread, false);
   assert.equal(tree.uncategorized.unread, true, '未分类行按直接子会话聚合');
 
   // 未读由主机拥有（§3.1 E13）：模型只读，不改。
@@ -146,7 +139,7 @@ test('tree: unread on any child marks project and agent dots', () => {
   // 选中高亮只跟 `active`（§3.1）：同一条会话 active 时行上带选中标记，
   // 但未读点本身仍是主机字段——壳不在这里把它清零（清零走 session.active 事件）。
   const activeTree = buildSessionTree([session({ id: 'x', active: true, unread: true })]);
-  const activeRow = activeTree.projects[0].agents[0].sessions[0];
+  const activeRow = activeTree.projects[0].sessions[0];
   assert.equal(activeRow.active, true, 'active=true → 选中高亮');
   assert.equal(activeRow.unread, true, '壳不直接改 unread 字段');
 });
@@ -189,13 +182,13 @@ test('tree: selecting a session clears unread via sessions.activate', async () =
 
   // 树本身不变：模型不持有未读，也就不可能在点击那一瞬间偷偷把字段改成 false。
   // （s2 是较旧的那条，排在下一行——"还是未读"看的是模型里的行，不是光标位置。）
-  const before = buildSessionTree(sessions).projects[0].agents[0].sessions;
+  const before = buildSessionTree(sessions).projects[0].sessions;
   assert.deepEqual(before.map((row) => [row.id, row.unread]), [['s1', false], ['s2', true]], '点击前仍是未读');
   assert.equal('unread' in result, false, '模型不返回第二份会话状态');
 
   // 主机 E12 回来之后才见得到清零：重新构树即可（事件 → 新投影 → 新树）。
   const after = buildSessionTree(sessions.map((item) => (item.id === 's2' ? { ...item, unread: false } : item)));
-  assert.equal(after.projects[0].agents[0].sessions[0].unread, false);
+  assert.equal(after.projects[0].sessions[0].unread, false);
   assert.equal(after.projects[0].unread, false);
 
   // 空 id 不发请求（一次点击不该换来一条会失败的写入）。
@@ -230,14 +223,13 @@ test('tree: E13 session.unread sets the row dot and a later select clears it via
   ];
   const dots = (tree) => ({
     project: tree.projects[0].unread,
-    agent: tree.projects[0].agents[0].unread,
-    row: tree.projects[0].agents[0].sessions.find((row) => row.id === 's2').unread,
+    row: tree.projects[0].sessions.find((row) => row.id === 's2').unread,
   });
 
   // ① 设备输出到达而该会话非 active：E13 `{id, unread:true}` 只带 id，也必须实时落点。
   const raised = applyTreeFrame(base, UP_FRAME('session.unread', { id: 's2', unread: true }));
-  assert.deepEqual(dots(buildSessionTree(raised)), { project: true, agent: true, row: true },
-    'E13 未读 → 行上蓝点，项目与 agent 聚合点同时亮');
+  assert.deepEqual(dots(buildSessionTree(raised)), { project: true, row: true },
+    'E13 未读 → 行上蓝点，项目聚合点同时亮');
   // 只动目标会话：别的行、别的字段都原样（帧不带整条投影，不许把别的字段清空）。
   assert.deepEqual(
     raised.map((entry) => [entry.id, entry.unread, entry.state, entry.name]),
@@ -255,20 +247,20 @@ test('tree: E13 session.unread sets the row dot and a later select clears it via
   return selecting.then((answer) => {
     let next = applyTreeFrame(raised, UP_FRAME('session.active', answer.value));
     assert.deepEqual(
-      buildSessionTree(next).projects[0].agents[0].sessions.map((row) => [row.id, row.active, row.unread]),
+      buildSessionTree(next).projects[0].sessions.map((row) => [row.id, row.active, row.unread]),
       [['s1', false, false], ['s2', true, false]],
       'E12 挪选中指针 + 按 unreadCleared 清零',
     );
-    assert.deepEqual(dots(buildSessionTree(next)), { project: false, agent: false, row: false },
-      'E12 一到，行点与项目/agent 聚合点同时灭');
+    assert.deepEqual(dots(buildSessionTree(next)), { project: false, row: false },
+      'E12 一到，行点与项目聚合点同时灭');
     // E13 `{id, unread:false}` 单独到达是同一结果的另一条路（主机重连回放里可能只有它）。
     const replayed = applyTreeFrame(raised, UP_FRAME('session.unread', { id: 's2', unread: false }));
-    assert.deepEqual(dots(buildSessionTree(replayed)), { project: false, agent: false, row: false },
+    assert.deepEqual(dots(buildSessionTree(replayed)), { project: false, row: false },
       '清零后行点与聚合点全灭');
 
     // ④ 再收到一条新的 E13 `{id, unread:true}` 会重新点亮（未读是主机说了算的当前值）。
     const relit = applyTreeFrame(replayed, UP_FRAME('session.unread', { id: 's2', unread: true }));
-    assert.deepEqual(dots(buildSessionTree(relit)), { project: true, agent: true, row: true });
+    assert.deepEqual(dots(buildSessionTree(relit)), { project: true, row: true });
 
     // ⑤ 未知 id 的 E13 不许凭空造出一条会话；没有 unread 布尔值的 E13 不猜。
     const ghost = applyTreeFrame(base, UP_FRAME('session.unread', { id: 'nope', unread: true }));
@@ -279,34 +271,31 @@ test('tree: E13 session.unread sets the row dot and a later select clears it via
 });
 
 // ---------------------------------------------------------------------------
-// 未分类不分 agent 层，但 agent 名以行内徽标显示（UI §1.3）；没有 agent 就不画徽标。
+// 会话行首的来源徽标：直接写完整来源名（human / codex / claude / dsh …）。
 // ---------------------------------------------------------------------------
 
-test('tree: uncategorized rows show the agent inline badge and omit it when empty', () => {
+test('tree: session rows carry the origin badge with the full source name', () => {
   // 最小的元素记录器：只关心 type/props/children，与 React 无关。
   let nextKey = 0;
   const render = (type, props, ...children) => ({ key: nextKey++, type, props: props ?? {}, children: children.flat(Infinity) });
   const walk = (node, out = []) => {
     if (node === null || typeof node !== 'object') return out;
     out.push(node);
-    // 0040：树的图标来自 `ui/glyphs`（真 React 元素，children 在 props 里），
-    // 与这份最小记录器的 `children` 形状并存。
     for (const child of node.children ?? node.props?.children ?? []) walk(child, out);
     return out;
   };
   const tree = buildSessionTree([
-    session({ id: 'u1', project: '', agent: 'Claude Code', openedAt: 2000 }),
-    session({ id: 'u2', project: '', agent: '', openedAt: 1000 }),
+    session({ id: 'u1', project: '', agent: 'codex', openedAt: 2000 }),
+    session({ id: 'u2', project: '', agent: '', openedBy: 'human', openedAt: 1000 }),
   ]);
-  const rendered = renderSessionTree(render, tree, { onSelect: () => {}, onToggle: () => {} });
-  const badges = walk(rendered).filter((node) => node.props['data-sh-tree-agent'] !== undefined);
+  const rendered = renderSessionTree(render, tree, { onSelect: () => {}, onToggle: () => {}, shellTree: true });
+  const badges = walk(rendered).filter((node) => node.props['data-sh-tree-origin'] !== undefined);
 
-  assert.deepEqual(badges.map((node) => node.props['data-sh-tree-agent']), ['Claude Code'],
-    '只有带 agent 的未分类会话画行内徽标（agent 为空的会话不画）');
-  assert.deepEqual(badges[0].children, ['Claude Code'], '徽标文本就是投影里的 agent 名，不加修饰');
-  // 行内徽标不是第二个 agent 层：未分类行依旧没有 agents 键、会话列表也不多出节点。
-  assert.equal('agents' in tree.uncategorized, false);
-  assert.deepEqual(tree.uncategorized.sessions.map((node) => node.id), ['u1', 'u2']);
+  assert.deepEqual(badges.map((node) => node.children.join('')), ['codex', 'human'],
+    '徽标里是完整来源名（agent 名 / human），不是缩写');
+  assert.deepEqual(badges.map((node) => node.props['data-sh-tree-origin']), ['codex', 'human']);
+  assert.equal(walk(rendered).filter((node) => node.props['data-sh-tree-agent'] !== undefined).length, 0,
+    '不再有第二个行内 agent 徽标');
 });
 
 
@@ -343,7 +332,7 @@ test('tree: closed sessions never render', () => {
 // 排序 / 空态 / 展开记忆（建议用例，UI §1.3 / §4.2）。
 // ---------------------------------------------------------------------------
 
-test('tree: projects sort by last activity, agents by attachedAt, sessions newest first', () => {
+test('tree: projects sort by last activity, sessions newest first', () => {
   const tree = buildSessionTree([
     session({ id: 'a-early', project: 'alpha', agent: 'A1', openedAt: 100 }),
     session({ id: 'a-late', project: 'alpha', agent: 'A1', openedAt: 900 }),
@@ -352,29 +341,9 @@ test('tree: projects sort by last activity, agents by attachedAt, sessions newes
     session({ id: 'b1', project: 'beta', agent: 'B1', openedAt: 950 }),
   ]);
   assert.deepEqual(tree.projects.map((node) => node.project), ['beta', 'alpha']);
-  assert.deepEqual(ids(tree.projects[1].agents[0].sessions), ['a-late', 'a-mid', 'a-early'], 'openedAt 倒序，新在上');
+  assert.deepEqual(ids(tree.projects[1].sessions), ['a-late', 'a-mid', 'a-early'], 'openedAt 倒序，新在上');
 
-  // agent 排序：attachedAt 升序；历史 agent（没有 attach 时间）排最后、按名称。
-  const agents = buildSessionTree([
-    session({ id: 'x', project: 'p', agent: 'b-agent', openedAt: 10 }),
-    session({ id: 'y', project: 'p', agent: 'a-agent', openedAt: 20 }),
-    session({ id: 'z', project: 'p', agent: 'c-agent', openedAt: 30 }),
-  ], {
-    agents: [{ name: 'c-agent', project: 'p', attachedAt: 5000 }],
-  });
-  assert.deepEqual(
-    agents.projects[0].agents.map((node) => node.agent),
-    ['c-agent', 'a-agent', 'b-agent'],
-    '有 attachedAt 的在前（升序），没有的（历史 agent）按名称排最后',
-  );
-  // §3.3：attachedAt 缺省 = 该 agent 名下最早的 openedAt（树自己聚合出来）。
-  const aggregated = agents.projects[0].agents.find((node) => node.agent === 'a-agent');
-  assert.equal(aggregated.attachedAt, 20);
-  assert.equal(aggregated.attachedAtKnown, false);
-  const joined = agents.projects[0].agents.find((node) => node.agent === 'c-agent');
-  assert.equal(joined.attachedAtKnown, true, 'agent 表里给的时间优先');
-
-  // 未分类固定末位，且不分 agent 层。
+  // 未分类固定末位，且不再分组。
   const uncategorized = buildSessionTree([
     session({ id: 'u-new', project: '', agent: 'Z', openedAt: 9999 }),
     session({ id: 'u-old', project: '', agent: 'Y', openedAt: 1 }),
@@ -382,28 +351,13 @@ test('tree: projects sort by last activity, agents by attachedAt, sessions newes
   ]);
   assert.deepEqual(uncategorized.projects.map((node) => node.project), ['alpha']);
   assert.deepEqual(ids(uncategorized.uncategorized.sessions), ['u-new', 'u-old']);
-  assert.equal('agents' in uncategorized.uncategorized, false, '未分类没有 agent 层');
+  assert.equal('agents' in uncategorized.uncategorized, false, '未分类没有单独的分组层');
   assert.equal(uncategorized.uncategorized.sessions[0].agent, 'Z', 'agent 名留在会话行上');
-
-  // 分支键（§4.0.2）与行文本：未分类也按同一规则给出空串分支。
-  assert.equal(branchKeyOf(session({ project: 'p', agent: 'a' })), 'p\u0000a');
-  assert.equal(branchKeyOf(session({ project: '', agent: 'a' })), '\u0000a');
 });
 
-test('tree: empty branches render the fixed empty lines', () => {
-  const tree = buildSessionTree([
-    session({ id: 'a1', project: 'alpha', agent: 'A1', openedAt: 10 }),
-  ], {
-    // agent 表里有一个还没有会话的 agent（刚连上、还没开会话）。
-    agents: [{ name: 'A2', project: 'alpha', attachedAt: 1 }],
-  });
-  const [alpha] = tree.projects;
-  assert.deepEqual(alpha.agents.map((node) => node.agent), ['A2', 'A1']);
-  const emptyAgent = alpha.agents[0];
-  assert.equal(emptyAgent.empty, true);
-  assert.equal(emptyAgent.sessions.length, 0);
-  assert.equal(emptyAgent.emptyText, '还没有会话', 'agent 展开无会话：一行「还没有会话 · [+ 在此新建]」');
-  // 验收：分组名与空态文案都改成 DSH 的「未分组」（空态已不再渲染，字段仍归模型）。
+test('tree: an empty tree keeps only the uncategorized row', () => {
+  const tree = buildSessionTree([session({ id: 'a1', project: 'alpha', agent: 'A1', openedAt: 10 })]);
+  assert.deepEqual(tree.projects.map((node) => node.project), ['alpha']);
   assert.equal(tree.uncategorized.emptyText, '没有未分组的会话');
 
   // 一个项目都不剩时的整树空态（UI §6.6）。UI 即表达：只留标题，不再附引导句。
@@ -413,18 +367,15 @@ test('tree: empty branches render the fixed empty lines', () => {
   assert.equal('emptyBody' in bare, false);
 });
 
-test('tree: expansion is local, remembered, and arrows do not turn on empty rows', () => {
+test('tree: expansion is local and remembered per project', () => {
   const tree = buildSessionTree([
     session({ id: 's1', project: 'alpha', agent: 'A1', openedAt: 100, active: true }),
     session({ id: 's2', project: 'beta', agent: 'B1', openedAt: 200 }),
-  ], {
-    agents: [{ name: 'A2', project: 'alpha', attachedAt: 1 }],
-  });
+  ]);
   const alpha = tree.projects.find((node) => node.project === 'alpha');
   const beta = tree.projects.find((node) => node.project === 'beta');
-  assert.equal(alpha.expanded, true, '含 active 会话的项目默认展开');
-  assert.equal(beta.expanded, false, '其余默认折叠');
-  assert.equal(alpha.agents.find((node) => node.agent === 'A1').expanded, true, '含 active 会话的 agent 展开');
+  assert.equal(alpha.expanded, true, '项目带着会话时默认展开');
+  assert.equal(beta.expanded, true, '另一个项目同样默认展开');
   assert.equal(tree.uncategorized.expanded, true, '未分类常展开');
   assert.equal(tree.uncategorized.expandable, false, '未分类不参与折叠记忆');
 
@@ -438,20 +389,13 @@ test('tree: expansion is local, remembered, and arrows do not turn on empty rows
   const rerendered = buildSessionTree([
     session({ id: 's1', project: 'alpha', agent: 'A1', openedAt: 100, active: true }),
   ], { expanded: remembered });
-  assert.equal(rerendered.projects[0].expanded, false, '折叠记忆覆盖「含 active 就展开」的默认值');
+  assert.equal(rerendered.projects[0].expanded, false, '折叠记忆覆盖默认展开');
   const reopened = expandTree(memory, tree, 'p:alpha');
   assert.equal(reopened, true);
   assert.equal(buildSessionTree([
     session({ id: 's1', project: 'alpha', agent: 'A1', openedAt: 100 }),
   ], { expanded: treeMemoryOf({ getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) }) })
     .projects[0].expanded, true);
-
-  // 没有子项的 agent 行：箭头不转，点击也不写记忆。
-  const a2 = alpha.agents.find((node) => node.agent === 'A2');
-  assert.equal(a2.expandable, false);
-  const before = storage.size;
-  assert.equal(collapseTree(memory, tree, 'a:alpha/A2'), false, '无子项时折叠是空操作');
-  assert.equal(storage.size, before, '空行不写展开态');
 
   // 记忆对象与存储无关时也不炸：本地存储坏了，树照常渲染。
   const broken = treeMemoryOf({ getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); } });
@@ -464,7 +408,7 @@ test('tree: expansion is local, remembered, and arrows do not turn on empty rows
 
   // 未分类的键照 §4.0.2 的 nodeKey 走（`p:` 前缀），不是项目名。
   const visible = tree.flat.filter((node) => node.type === 'session').map((node) => node.nodeKey);
-  assert.deepEqual(visible, ['s:s1'], '可见行只含展开分支下的会话（beta 默认折叠，s2 不在可见行序里）');
+  assert.deepEqual(visible, ['s:s2', 's:s1'], '两个项目的会话都在可见行序里（项目默认展开）');
   assert.deepEqual(tree.projects.map((node) => node.nodeKey), ['p:beta', 'p:alpha']);
   assert.equal(tree.uncategorized.nodeKey, 'p:uncategorized');
 });

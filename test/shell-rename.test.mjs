@@ -258,7 +258,6 @@ const textOf = (node) => walk(node)
 
 const renameInput = (node) => walk(node).find((item) => item.props?.['data-sh-rename-input'] !== undefined) ?? null;
 const rowOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-tree-row'] === `s:${sessionId}`) ?? null;
-const menuOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-tree-menu'] === `s:${sessionId}`) ?? null;
 // U27 收口 N6③：双击改名只认名称格（`data-sh-rename-state` 只在会话行名称 span 上）。
 const labelOf = (node, sessionId) => {
   const row = rowOf(node, sessionId);
@@ -268,9 +267,10 @@ const labelOf = (node, sessionId) => {
 // U28 收口 N1：⋯ 打开的行菜单与其中的项（重命名 / 关闭会话）。
 const sessionMenuOf = (node, sessionId) => walk(node).find((item) => item.props?.['data-sh-tree-session-menu'] === sessionId) ?? null;
 const sessionMenuItemOf = (node, sessionId, key) => walk(node).find((item) => item.props?.['data-sh-tree-session-menu-item'] === key) ?? null;
-/** 经 ⋯ →「重命名」打开编辑器（与双击 / F2 同一条路）。 */
+/** 经右键会话行 →「重命名」打开编辑器（与 F2 同一条路）。 */
 const openRenameViaRowMenu = (tree, sessionId) => {
-  menuOf(tree.container.refresh(), sessionId).props.onClick({ stopPropagation() {} });
+  const row = rowOf(tree.container.refresh(), sessionId);
+  row.props.onContextMenu({ preventDefault() {}, stopPropagation() {} });
   sessionMenuItemOf(tree.container.refresh(), sessionId, 'rename').props.onClick({ stopPropagation() {} });
 };
 const toasts = (node) => walk(node).filter((item) => item.props?.['data-sh-rename-toast'] !== undefined);
@@ -351,26 +351,30 @@ test('rename: F2 is an entry only when focus is not in an input, terminal or tab
 // 2. 三个入口：双击名称 / ⋯ / F2
 // ---------------------------------------------------------------------------
 
-test('rename: the double-click, the row menu and F2 open the same inline editor', () => {
+test('rename: the right-click menu and F2 open the same inline editor', () => {
   const rpc = () => Promise.resolve({ ok: true, value: { session: projection() } });
   const tree = mountTree({ rpc,  sessions: visible([projection()]) });
   const component = tree.container.refresh();
 
   const row = rowOf(component, 's1');
   assert.ok(row, '会话行必须在树里');
-  const label = labelOf(component, 's1');
-  assert.ok(label, '名称格必须在行里');
-  assert.equal(typeof label.props.onDoubleClick, 'function', '双击名称是入口');
+  assert.equal(typeof row.props.onContextMenu, 'function', '右键会话行是入口');
+  assert.equal(walk(component).some((item) => item.props?.['data-sh-tree-menu'] === 's:s1'), false, '行尾不再有 ⋯');
+  assert.equal(walk(component).some((item) => item.props?.['data-sh-tree-close'] === 's1'), false, '行尾不再有 ×');
 
-  // ① 双击名称格：原地换成输入框（原值全选由 autoFocus 完成）。
-  label.props.onDoubleClick({});
+  // ① 右键行 → 菜单 →「重命名」：原地换成输入框。
+  row.props.onContextMenu({ preventDefault() {}, stopPropagation() {} });
+  const sessionMenu = sessionMenuOf(tree.container.refresh(), 's1');
+  assert.ok(sessionMenu, '右键打开行菜单');
+  assert.equal(walk(tree.container.refresh()).some((item) => item.props?.['data-sh-tree-session-menu-item'] === 'close'), false,
+    '菜单里不再有「关闭会话」');
+  sessionMenuItemOf(tree.container.refresh(), 's1', 'rename').props.onClick({ stopPropagation() {} });
   let input = renameInput(tree.container.refresh());
-  assert.ok(input, '双击后行内出现输入框');
+  assert.ok(input, '右键菜单 → 重命名后行内出现输入框');
   assert.equal(input.props.value, 'COM3 #1', '输入框初值是当前名字');
   assert.equal(input.props.autoFocus, true, '出现即聚焦（并全选）');
   assert.equal(input.props.style.width, '240px', '输入框宽 160–240px');
   assert.equal(input.props.style.height, '22px', '输入框高 22px');
-  // 原地替换节点文本：端点前缀还在，输入框在括号里。
   assert.match(textOf(rowOf(tree.container.refresh(), 's1')), /COM3 · 115200/);
 
   // ② Esc 取消：不发请求、编辑器消失。
@@ -378,22 +382,8 @@ test('rename: the double-click, the row menu and F2 open the same inline editor'
   assert.equal(renameInput(tree.container.refresh()), null);
   assert.equal(tree.editor.getSnapshot().editing, null);
 
-  // ③ ⋯ 菜单 →「重命名」。
-  const menu = menuOf(tree.container.refresh(), 's1');
-  assert.ok(menu, '行尾 ⋯ 必须在');
-  menu.props.onClick({ stopPropagation() {} });
-  // U28 收口 N1：⋯ 打开的是行菜单（重命名 / 关闭会话），重命名是其中一项。
-  const sessionMenu = sessionMenuOf(tree.container.refresh(), 's1');
-  assert.ok(sessionMenu, '⋯ 打开行菜单');
-  assert.equal(sessionMenuItemOf(tree.container.refresh(), 's1', 'rename').type, 'button');
-  sessionMenuItemOf(tree.container.refresh(), 's1', 'rename').props.onClick({ stopPropagation() {} });
-  input = renameInput(tree.container.refresh());
-  assert.ok(input, '⋯ → 重命名后行内出现输入框');
-  input.props.onKeyDown(keyEvent('Escape'));
-
-  // ④ F2：行上的键盘入口。
-  const rowAgain = rowOf(tree.container.refresh(), 's1');
-  rowAgain.props.onKeyDown(keyEvent('F2'));
+  // ③ F2：行上的键盘等价入口。
+  rowOf(tree.container.refresh(), 's1').props.onKeyDown(keyEvent('F2'));
   assert.ok(renameInput(tree.container.refresh()), 'F2 打开行内输入框');
 });
 
@@ -406,7 +396,7 @@ test('rename: Enter and blur submit, Esc sends nothing and an empty Enter does n
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
 
   let row = rowOf(tree.container.refresh(), 's1');
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   let input = renameInput(tree.container.refresh());
 
   // 空值 Enter：不提交、编辑器不退出、行内提示（UI §4.5「校验失败」）。
@@ -426,7 +416,7 @@ test('rename: Enter and blur submit, Esc sends nothing and an empty Enter does n
 
   // 正常 Enter：发一次 `sessions.rename`，参数只有 {sessionId, name}。
   row = rowOf(tree.container.refresh(), 's1');
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   input = renameInput(tree.container.refresh());
   input.props.onInput({ target: { value: '  烧录-温控板  ' } });
   input = renameInput(tree.container.refresh());
@@ -443,7 +433,7 @@ test('rename: Enter and blur submit, Esc sends nothing and an empty Enter does n
 
   // 失焦也是提交（另一个入口，同一条路）。
   row = rowOf(tree.container.refresh(), 's1');
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   input = renameInput(tree.container.refresh());
   input.props.onInput({ target: { value: '失焦改名' } });
   input = renameInput(tree.container.refresh());
@@ -462,7 +452,7 @@ test('rename: pending dashed underline for 3s then rollback with danger bar and 
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
 
   const row = rowOf(tree.container.refresh(), 's1');
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   const input = renameInput(tree.container.refresh());
   input.props.onInput({ target: { value: '烧录-温控板-2' } });
   renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
@@ -509,7 +499,7 @@ test('rename: a second Enter while saving is ignored', async () => {
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
 
   const row = rowOf(tree.container.refresh(), 's1');
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '新名' } });
   const first = renameInput(tree.container.refresh());
   first.props.onKeyDown(keyEvent('Enter'));
@@ -519,7 +509,6 @@ test('rename: a second Enter while saving is ignored', async () => {
   // 保存中：编辑器已经不在，所以「再次 Enter」要么落在行上（被 canBeginRename 挡掉），
   // 要么直接调编辑器（pending 存在 → 返回 null，不发请求）。
   const rowSaving = rowOf(tree.container.refresh(), 's1');
-  assert.equal(labelOf(tree.container.refresh(), 's1').props.onDoubleClick, undefined, '保存中不许再开编辑器');
 
   // 第二次提交必须是**同步**地被拒（返回 null），这样断言不会等一个永远不来的回执。
   // 用 `Promise.race` 兜住：变异若让第二次也发请求，这里会立刻判红而不是挂住。
@@ -563,17 +552,11 @@ test('rename: closing sessions cannot be renamed', () => {
   const component = tree.container.refresh();
   const row = rowOf(component, 'closing1');
   assert.ok(row, 'closing 会话仍在树里（closed 才出树）');
-
-  assert.equal(labelOf(tree.container.refresh(), 'closing1').props.onDoubleClick, undefined, 'closing 行双击不打开编辑器');
   row.props.onKeyDown(keyEvent('F2'));
   assert.equal(renameInput(tree.container.refresh()), null, 'closing 行 F2 不打开编辑器');
-  const menu = menuOf(tree.container.refresh(), 'closing1');
-  // 验收：壳里不再挂原生悬停提示（title），禁用态只靠 aria-label 与禁用样式表达。
-  assert.equal(menu.props.title, undefined, '⋯ 不再带悬停解释字');
-  assert.equal(menu.props.disabled, true, 'closing 行 ⋯ 禁用');
-  menu.props.onClick({ stopPropagation() {} });
-  assert.equal(renameInput(tree.container.refresh()), null, 'closing 行 ⋯ 不打开编辑器');
-  assert.equal(sessionMenuOf(tree.container.refresh(), 'closing1'), null, 'closing 行点 ⋯ 也不开行菜单');
+  row.props.onContextMenu({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(sessionMenuOf(tree.container.refresh(), 'closing1'), null, 'closing 行右键不开菜单');
+  assert.equal(renameInput(tree.container.refresh()), null, 'closing 行不会打开编辑器');
 });
 
 // ---------------------------------------------------------------------------
@@ -583,7 +566,7 @@ test('rename: closing sessions cannot be renamed', () => {
 test('rename: a successful ack clears pending and lands the {session} it returned', async () => {
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '回执成功' } });
   // 走**真实入口**（输入框上的 Enter）：这样才经过树的 submit → land 那条落地路径。
   renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
@@ -611,7 +594,7 @@ test('rename: a successful ack clears pending and lands the {session} it returne
 test('rename: E11 session.renamed arriving first clears pending', () => {
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '事件先到' } });
   tree.editor.submit(projection(), '事件先到');
   assert.ok(pendingLabel(tree.container.refresh()));
@@ -631,7 +614,7 @@ test('rename: E11 session.renamed arriving first clears pending', () => {
 test('rename: a failed ack rolls back with the code and message in the toast', async () => {
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '会被拒' } });
   renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
   tree.container.refresh();
@@ -659,7 +642,7 @@ test('rename: a failed ack rolls back with the code and message in the toast', a
 test('rename: submitting the same name sends nothing', async () => {
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: 'COM3 #1' } });
   renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
   const component = tree.container.refresh();
@@ -676,26 +659,20 @@ test('rename: the row menu and F2 cannot reopen the editor while saving', async 
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
 
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '保存中' } });
   renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
   tree.container.refresh();
   assert.equal(connection.calls.length, 1);
   assert.ok(pendingLabel(tree.container.refresh()), '已进入保存中');
 
-  // 保存中：⋯ 与 F2 都不得让输入框再出现（过去只有双击被挡）。
+  // 保存中：右键与 F2 都不得让输入框再出现。
   const row = rowOf(tree.container.refresh(), 's1');
-  const menu = menuOf(tree.container.refresh(), 's1');
-  menu.props.onClick({ stopPropagation() {} });
-  // U28 N1：⋯ 打开的是行菜单；保存中「重命名」一项是禁用的，点了也不开。
-  const renameItem = sessionMenuItemOf(tree.container.refresh(), 's1', 'rename');
-  assert.ok(renameItem, '行菜单已打开');
-  assert.equal(renameItem.props.disabled, true, '保存中菜单里的「重命名」禁用');
-  renameItem.props.onClick({ stopPropagation() {} });
-  assert.equal(renameInput(tree.container.refresh()), null, '保存中 ⋯ 不开编辑器');
+  row.props.onContextMenu({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(sessionMenuOf(tree.container.refresh(), 's1'), null, '保存中右键不开菜单');
+  assert.equal(renameInput(tree.container.refresh()), null, '保存中右键不开编辑器');
   row.props.onKeyDown(keyEvent('F2'));
   assert.equal(renameInput(tree.container.refresh()), null, '保存中 F2 不开编辑器');
-  assert.equal(labelOf(tree.container.refresh(), 's1').props.onDoubleClick, undefined, '保存中双击也不开');
 
   // 保存中经 ⋯/F2 之后依然只有那一次请求。
   assert.equal(connection.calls.length, 1, '不叠加请求');
@@ -704,14 +681,11 @@ test('rename: the row menu and F2 cannot reopen the editor while saving', async 
 test('rename: while editing the row menu and F2 do not open a second editor', () => {
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   const first = renameInput(tree.container.refresh());
 
-  menuOf(tree.container.refresh(), 's1').props.onClick({ stopPropagation() {} });
-  // U28 N1：编辑中行菜单的「重命名」同样禁用。
-  const renameItem = sessionMenuItemOf(tree.container.refresh(), 's1', 'rename');
-  assert.equal(renameItem.props.disabled, true, '编辑中菜单里的「重命名」禁用');
-  renameItem.props.onClick({ stopPropagation() {} });
+  rowOf(tree.container.refresh(), 's1').props.onContextMenu({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(sessionMenuOf(tree.container.refresh(), 's1'), null, '编辑中右键不再开第二个菜单');
   rowOf(tree.container.refresh(), 's1').props.onKeyDown(keyEvent('F2'));
   const stillOne = walk(tree.container.refresh()).filter((item) => item.props?.['data-sh-rename-input'] !== undefined);
   assert.equal(stillOne.length, 1, '编辑中始终只有一个输入框');
@@ -746,7 +720,7 @@ test('rename: the inline input is focused and fully selected when it appears', (
 test('rename: the failure toast carries 重试 / 知道了 and both buttons work', async () => {
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '会失败' } });
   renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
   connection.resolve(0, { ok: false, error: { code: 'session/rename-failed', message: '主机拒绝' } });
@@ -773,7 +747,7 @@ test('rename: the failure toast carries 重试 / 知道了 and both buttons work
 
   // 「重试」重新打开该行的编辑器（失败已回滚，重试 = 再来一次）。
   // 再失败一次拿到新的 toast（上一次已经被「知道了」关掉了）。
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '再失败' } });
   renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
   connection.resolve(1, { ok: false, error: { code: 'session/rename-failed', message: '主机拒绝' } });
@@ -793,7 +767,7 @@ test('rename: the failure toast carries 重试 / 知道了 and both buttons work
 test('rename: clicking the row clears the failure danger bar', async () => {
   const connection = deferredConnection();
   const tree = mountTree({ rpc: connection.rpc,  sessions: visible([projection()]) });
-  labelOf(tree.container.refresh(), 's1').props.onDoubleClick({});
+  openRenameViaRowMenu(tree, 's1');
   renameInput(tree.container.refresh()).props.onInput({ target: { value: '会失败' } });
   renameInput(tree.container.refresh()).props.onKeyDown(keyEvent('Enter'));
   connection.resolve(0, { ok: false, error: { code: 'session/rename-failed', message: 'x' } });

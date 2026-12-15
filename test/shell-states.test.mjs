@@ -153,8 +153,8 @@ const CASES = [
       const tree = renderTree(view, [projection()]);
       const dot = walk(tree).find((item) => item.props?.className === 'sh-tree-dot');
       assert.equal(dot.props.style.background, 'var(--sh-border-3)', '灰点');
-      assert.equal(walk(tree).find((item) => item.props?.['data-sh-tree-menu'] === 's:s1').props.disabled, true, '菜单禁用');
-      assert.equal(walk(tree).find((item) => item.props?.['data-sh-tree-close'] === 's1').props.disabled, true, '关闭禁用');
+      assert.equal(walk(tree).find((item) => item.props?.['data-sh-tree-menu'] === 's:s1'), undefined, '行尾不再挂 ⋯');
+      assert.equal(walk(tree).find((item) => item.props?.['data-sh-tree-close'] === 's1'), undefined, '行尾不再挂 ×');
       assert.equal(walk(tree).find((item) => item.props?.['data-sh-tree-action'] === 'new-session').props.disabled, true, '新建禁用');
     },
   },
@@ -181,7 +181,7 @@ const CASES = [
       assert.equal(view.banner, null);
       assert.equal(renderShellStatusBanner(h, view, {}), null);
       const tree = renderTree(view, [projection()]);
-      assert.equal(walk(tree).find((item) => item.props?.['data-sh-tree-close'] === 's1').props.disabled, true);
+      assert.equal(walk(tree).find((item) => item.props?.['data-sh-tree-action'] === 'new-session').props.disabled, true);
     },
   },
 ];

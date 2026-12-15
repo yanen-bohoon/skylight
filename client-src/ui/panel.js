@@ -487,16 +487,11 @@ function rememberTree(sessions) {
   return shellNewSessionTree;
 }
 
-function openShellNewSession(connectionSeam, start = null, selection = null) {
+function openShellNewSession(connectionSeam, selection = null) {
   const model = shellNewSessionOf(connectionSeam);
-  // 分支「在此新建」带自己的分支（U26 L5.2：按 {project, agent} 二元组传，不拼 `／` 字符串）；
-  // 树头 [+ 新建] 没有起点时，弹层默认取树当前选区（UI §1.5）——选区就是主机的 `active`，
+  // 树头 [+ 新建] 没有起点：弹层默认取树当前选区（UI §1.5）——选区就是主机的 `active`，
   // 不传的话 defaultBranchOf 只能退到「未分类」，选中项目里新建也会落进未分类。
-  model.open({
-    tree: shellNewSessionTree,
-    preselect: start === null ? null : { project: start.project, agent: start.agent },
-    selection: start === null ? selection : null,
-  });
+  model.open({ tree: shellNewSessionTree, selection });
   return model;
 }
 
@@ -622,18 +617,14 @@ function ShellSidebarTreeSlot(props) {
       ? newSessionSnapshot.optimistic
       : [],
     // 验收：树头的「新建会话」改用与 DSH 插件一致的内联草稿卡（挂在侧栏
-    // `shell.sidebar.sheet` 槽），不再开独立居中弹窗。分支行「在此新建」仍带
-    // 具体起点，继续走 P3（它需要 P3 的分支选择）。
+    // `shell.sidebar.sheet` 槽），不再开独立居中弹窗。
     onNewSession: () => { logModel.newSession(); },
-    onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, start); },
     // 0040：壳树头的「历史」入口 → 现有 P9 历史浏览器（与面板里的历史入口同一个模型方法）。
     // 只在壳槽传；DSH 的树头没有这个入口，行为不变。
     onHistory: () => logModel.openHistoryBrowser(),
     // 0040：壳侧栏的树头用图标键，树根填满侧栏；DSH 两样都不传，保持原样。
     shellTree: true,
     fillWidth: true,
-    // 验收：壳侧栏工作区只有「项目 → 会话」两级，来源徽标顶格、会话可拖动排序。
-    twoLevel: true,
     // U30：未分类 ⋯ 的两条接线（同上，判据唯一来源在模型层）。
     onOpenUncatArchive: () => logModel.openHistoryBrowser({ projectFilter: UNCATEGORIZED_PROJECT_KEY }),
     uncatHasArchive: hasUncategorizedEntries(logSnapshot.historyBrowser?.entries),
@@ -1202,9 +1193,8 @@ function SerialLogPanel(props) {
             t,
             // U33：树共享总装的那条 /events 连接（重连/基线都由它递进来），不再自开。
             shellWiring: eventsWiring,
-            // U26：三个入口（树头 [+ 新建]、空态按钮、分支「在此新建」）都落到同一个弹层。
-            onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, null, selectedBranchOf(sessions)); },
-            onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, start); },
+            // U26：两个入口（树头 [+ 新建]、空态按钮）都落到同一个弹层。
+            onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(shellSeam, selectedBranchOf(sessions)); },
             // U36 B9：与壳侧栏树同一份激活（这里只是同一条装配的另一种挂载方式）。
             onActivate: (sessionId) => { logModel.activateSession(sessionId); },
             // U30：未分类 ⋯ 的两条接线——「打开归档」= 历史面板只看未分类组（P9 过滤）；
