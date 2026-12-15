@@ -521,3 +521,105 @@ test('SerialLogModel: history is scoped to the caller project, never to "all"', 
   );
   anonymous.dispose();
 });
+
+test('SerialLogModel: session-level RPCs carry the caller scope', async () => {
+  const calls = {};
+  const scope = { scopeLevel: 'project', projectKey: 'C:/work/a', dshSessionId: 'dsh-1' };
+  const serial = {
+    id: 's1', path: 'COM18', baudRate: 115200, kind: 'native', state: 'connected', projectKey: 'C:/work/a',
+  };
+  const ssh = {
+    id: 'ssh-1', transport: 'ssh', terminal: true, host: 'h', user: 'u', port: 22,
+    label: 'u@h', state: 'connected', projectKey: 'C:/work/a',
+  };
+  const archive = { lines: [], ansi: '' };
+  const model = createModel({
+    dshSessionId: 'dsh-1',
+    listSessions: async (request) => {
+      calls.listSessions = request;
+      return { ok: true, value: { projectKey: 'C:/work/a', sessions: [serial, ssh] } };
+    },
+    closeSession: async (request) => { calls.closeSession = request; return { ok: true, value: { closed: true } }; },
+    writeSession: async (request) => { calls.writeSession = request; return { ok: true, value: { bytesWritten: 1 } }; },
+    terminalInput: async (request) => { calls.terminalInput = request; return { ok: true, value: { bytesWritten: 1 } }; },
+    terminalResize: async (request) => { calls.terminalResize = request; return { ok: true, value: {} }; },
+    terminalActive: async (request) => { calls.terminalActive = request; return { ok: true, value: {} }; },
+    terminalArchive: async (request) => {
+      calls.terminalArchive = request;
+      return { ok: true, value: { archive } };
+    },
+    terminalArchiveNow: async (request) => {
+      calls.terminalArchiveNow = request;
+      return { ok: true, value: { archive } };
+    },
+  });
+
+  await model.refreshSessions();
+  // 首次列表时 Host 还没报过项目键，客户端不许自己造一个。
+  assert.deepEqual(calls.listSessions, { scopeLevel: 'project', dshSessionId: 'dsh-1' });
+  await model.refreshSessions();
+  assert.deepEqual(calls.listSessions, scope);
+
+  assert.equal((await model.writeSession('s1', { text: 'hi' })).ok, true);
+  assert.deepEqual(calls.writeSession, { sessionId: 's1', data: 'hi\r\n', encoding: 'utf8', ...scope });
+
+  assert.equal(model.activateSession('ssh-1'), true);
+  assert.deepEqual(calls.terminalActive, { sessionId: 'ssh-1', ...scope });
+
+  assert.equal((await model.sendTerminalInput('ssh-1', 'ls')).ok, true);
+  assert.deepEqual(calls.terminalInput, { sessionId: 'ssh-1', data: 'ls', encoding: 'utf8', ...scope });
+
+  await model.resizeTerminal('ssh-1', 100, 40);
+  assert.deepEqual(calls.terminalResize, { sessionId: 'ssh-1', cols: 100, rows: 40, ...scope });
+
+  await model.archiveActiveSession();
+  assert.deepEqual(calls.terminalArchiveNow, { sessionId: 'ssh-1', ...scope });
+
+  const historyKey = model.getSnapshot().recentHistory
+    .find(entry => entry.lastSessionId === 'ssh-1')?.key;
+  assert.ok(historyKey, 'the ssh session should have a history record');
+  await model.openHistoryRecord(historyKey);
+  assert.deepEqual(calls.terminalArchive, { sessionId: 'ssh-1', ...scope });
+
+  // 历史浏览器的落盘读取走的是另一条回调，也必须带作用域。
+  calls.terminalArchive = null;
+  model.selectHistoryEntry(historyKey);
+  for (let i = 0; i < 20 && calls.terminalArchive === null; i += 1) {
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+  }
+  assert.deepEqual(calls.terminalArchive, { sessionId: 'ssh-1', ...scope });
+
+  assert.equal((await model.closeSession('s1')).ok, true);
+  assert.deepEqual(calls.closeSession, { sessionId: 's1', ...scope });
+
+  model.dispose();
+});
+
+test('SerialLogModel: scope payloads never invent a project key', async () => {
+  const calls = [];
+  const model = createModel({
+    dshSessionId: 'dsh-1',
+    listSessions: async (request) => {
+      calls.push(['list', request]);
+      return { ok: false, error: { code: 'serialLog/unknown-endpoint', message: 'no list' } };
+    },
+    getCurrentSession: async (request) => {
+      calls.push(['current', request]);
+      return { ok: true, value: { projectKey: 'C:/work/a', session: null } };
+    },
+  });
+
+  await model.refreshSessions();
+  assert.deepEqual(calls[0], ['list', { scopeLevel: 'project', dshSessionId: 'dsh-1' }]);
+  assert.deepEqual(calls[1], ['current', { scopeLevel: 'project', dshSessionId: 'dsh-1' }]);
+  assert.equal('projectKey' in calls[0][1], false, 'the client must not invent a project key');
+  assert.equal('projectKey' in calls[1][1], false, 'the fallback current request must not invent one either');
+
+  // Host 报回键之后，后续请求才带上它。
+  await model.getCurrentSession();
+  assert.deepEqual(calls[2], ['current', {
+    scopeLevel: 'project', projectKey: 'C:/work/a', dshSessionId: 'dsh-1',
+  }]);
+
+  model.dispose();
+});

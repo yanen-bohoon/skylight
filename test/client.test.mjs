@@ -538,14 +538,18 @@ test('composer mode writes the pane payload with the configured mode, ending and
   let result = await booted.logModel.writeSession('s1');
   assert.equal(result.ok, true);
   let write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
-  assert.deepEqual({ ...write.payload }, { sessionId: 's1', data: 'AT+RST\r\n', encoding: 'utf8' });
+  assert.deepEqual({ ...write.payload }, {
+    sessionId: 's1', data: 'AT+RST\r\n', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+  });
   assert.equal(booted.logModel.getSnapshot().sessions[0].sendDraft.text, '');
 
   booted.logModel.updateSendDraft('s1', { text: '41 54 2B', mode: 'hex' });
   result = await booted.logModel.writeSession('s1');
   assert.equal(result.ok, true);
   write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
-  assert.deepEqual({ ...write.payload }, { sessionId: 's1', data: '41542B', encoding: 'hex' });
+  assert.deepEqual({ ...write.payload }, {
+    sessionId: 's1', data: '41542B', encoding: 'hex', scopeLevel: 'project', projectKey: 'io-workbench-default',
+  });
 
   const writes = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length;
   booted.logModel.updateSendDraft('s1', { text: '4', mode: 'hex' });
@@ -569,8 +573,12 @@ test('composer mode writes the pane payload with the configured mode, ending and
   await booted.logModel.writeSession('s1');
   await booted.logModel.writeSession('s2');
   const writesList = booted.calls.filter(call => call.endpoint === 'serialLog/session/write');
-  assert.deepEqual({ ...writesList.at(-2).payload }, { sessionId: 's1', data: 'PING\n', encoding: 'utf8' });
-  assert.deepEqual({ ...writesList.at(-1).payload }, { sessionId: 's2', data: 'PONG', encoding: 'utf8' });
+  assert.deepEqual({ ...writesList.at(-2).payload }, {
+    sessionId: 's1', data: 'PING\n', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+  });
+  assert.deepEqual({ ...writesList.at(-1).payload }, {
+    sessionId: 's2', data: 'PONG', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+  });
   assert.equal(sessionById(booted.logModel.getSnapshot(), 's1').sendDraft.text, '');
   assert.equal(sessionById(booted.logModel.getSnapshot(), 's2').sendDraft.text, '');
 });
@@ -589,7 +597,9 @@ test('ASCII encoding validates 7-bit payloads, honors draft.encoding and never o
   assert.equal(result.ok, true);
   assert.equal(booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length, writesBefore + 1);
   let write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
-  assert.deepEqual({ ...write.payload }, { sessionId: 's1', data: 'OK', encoding: 'utf8' });
+  assert.deepEqual({ ...write.payload }, {
+    sessionId: 's1', data: 'OK', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+  });
   assert.equal(sessionById(logModel.getSnapshot(), 's1').sendDraft.text, '');
 
   logModel.updateSendDraft('s1', { text: '温度', mode: 'text', lineEnding: 'none', encoding: 'ASCII' });
@@ -625,7 +635,9 @@ test('ASCII encoding validates 7-bit payloads, honors draft.encoding and never o
   result = await logModel.writeSession('s1');
   assert.equal(result.ok, true);
   write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
-  assert.deepEqual({ ...write.payload }, { sessionId: 's1', data: '温度', encoding: 'utf8' });
+  assert.deepEqual({ ...write.payload }, {
+    sessionId: 's1', data: '温度', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+  });
 });
 
 test('CLI mode hides the composer and renders an inline prompt per pane; the mode persists', async () => {
@@ -1342,6 +1354,7 @@ test('the SSH login action opens a draft card in the same list and ssh/terminal/
     password: 'secret',
     origin: 'human',
     projectKey: 'io-workbench-default',
+    scopeLevel: 'project',
   });
 
   snapshot = booted.logModel.getSnapshot();
@@ -1536,6 +1549,8 @@ test('an SSH card reconnects a disconnected session through ssh/terminal/open', 
     host: 'buildbox.example',
     user: 'dev',
     port: 2222,
+    projectKey: 'io-workbench-default',
+    scopeLevel: 'project',
   });
   snapshot = booted.logModel.getSnapshot();
   assert.deepEqual([...snapshot.sessions].map(session => session.id), ['ssh-re']);
@@ -1568,7 +1583,9 @@ test('SSH panes always use the inline CLI, send text with CRLF and never duplica
   let result = await booted.logModel.writeSession('ssh-1');
   assert.equal(result.ok, true);
   let write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
-  assert.deepEqual({ ...write.payload }, { sessionId: 'ssh-1', data: 'uname -a\r\n', encoding: 'utf8' });
+  assert.deepEqual({ ...write.payload }, {
+    sessionId: 'ssh-1', data: 'uname -a\r\n', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+  });
   assert.equal(
     sessionById(booted.logModel.getSnapshot(), 'ssh-1').lines.length,
     linesBefore,
@@ -1579,7 +1596,9 @@ test('SSH panes always use the inline CLI, send text with CRLF and never duplica
   result = await booted.logModel.writeSession('ssh-1');
   assert.equal(result.ok, true);
   write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
-  assert.deepEqual({ ...write.payload }, { sessionId: 'ssh-1', data: '41 42\r\n', encoding: 'utf8' }, 'SSH stays text with CRLF');
+  assert.deepEqual({ ...write.payload }, {
+    sessionId: 'ssh-1', data: '41 42\r\n', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+  }, 'SSH stays text with CRLF');
 
   const now = Date.now();
   emitData(booted, 'ssh-1', [

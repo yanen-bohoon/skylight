@@ -49,8 +49,11 @@ export function shellModelServices(rpcFace) {
    * 记在动作层的活动表里），从同一份 `sessions.list` 里取那一条。空列表时是 `session:null`，
    * 与遗留路由的 `session/current` 同形。
    */
-  const getCurrentSession = async (signal) => {
-    const listed = await listSessions({}, signal);
+  const getCurrentSession = async (request, signal) => {
+    const listed = await listSessions(
+      request !== null && typeof request === 'object' ? request : {},
+      signal,
+    );
     if (listed === null || typeof listed !== 'object' || listed.ok !== true) return listed;
     const value = listed.value !== null && typeof listed.value === 'object' ? listed.value : {};
     const sessions = Array.isArray(value.sessions) ? value.sessions : [];

@@ -2125,8 +2125,11 @@ window.__ModuleLoader__.load({
        * 记在动作层的活动表里），从同一份 `sessions.list` 里取那一条。空列表时是 `session:null`，
        * 与遗留路由的 `session/current` 同形。
        */
-      const getCurrentSession = async (signal) => {
-        const listed = await listSessions({}, signal);
+      const getCurrentSession = async (request, signal) => {
+        const listed = await listSessions(
+          request !== null && typeof request === 'object' ? request : {},
+          signal,
+        );
         if (listed === null || typeof listed !== 'object' || listed.ok !== true) return listed;
         const value = listed.value !== null && typeof listed.value === 'object' ? listed.value : {};
         const sessions = Array.isArray(value.sessions) ? value.sessions : [];
@@ -7199,7 +7202,9 @@ window.__ModuleLoader__.load({
         });
         this.#historyBrowserModel = new HistoryBrowserModel({
           entries: () => this.#historyBrowserEntries(),
-          fetchArchive: this.#terminalArchive,
+          fetchArchive: this.#terminalArchive === null
+            ? null
+            : request => this.#terminalArchive(withScope(request)),
           onChange: () => this.#publish(),
           // The Host reported the record gone, so the row goes too instead of
           // sitting there opening onto "record not found" forever.
@@ -7415,7 +7420,9 @@ window.__ModuleLoader__.load({
             let currentResult = null;
             if (this.#getCurrentSession !== null) {
               try {
-                currentResult = await Promise.resolve().then(() => this.#getCurrentSession(controller.signal));
+                // `session/current` 也按调用方项目过滤，兜底路径同样必须带作用域。
+                currentResult = await Promise.resolve().then(() =>
+                  this.#getCurrentSession(this.#scopeRequest(), controller.signal));
               } catch (error) {
                 currentResult = { ok: false, error: errorFromThrow(error) };
               }
@@ -7450,7 +7457,7 @@ window.__ModuleLoader__.load({
 
       getCurrentSession = (signal) => (this.#getCurrentSession === null
         ? Promise.resolve(null)
-        : this.#getCurrentSession(signal));
+        : this.#getCurrentSession(this.#scopeRequest(), signal));
 
       setDshSessionId = (sessionId) => {
         if (this.#disposed) return;
@@ -7660,6 +7667,9 @@ window.__ModuleLoader__.load({
        * derives the project from its own session store, so a panel that never
        * learned its workspace still acts in the right one. The key is only sent
        * once the Host has reported it — the client never invents one.
+       *
+       * 所有会话级 RPC 都必须摊入这个作用域：Host 按 payload 的作用域查会话，漏掉就落到
+       * 默认项目，返回 session/not-found（关闭被当成已关闭，轮询又把会话列回来）。
        */
       #scopeRequest() {
         const request = { scopeLevel: normalizeScopeLevel(this.#settings.scopeLevel) };
@@ -8820,7 +8830,7 @@ window.__ModuleLoader__.load({
         if (authMode === 'external' && identityFile === '') {
           return this.#failSshValidation('existing-key mode requires an identity file');
         }
-        const payload = { host, user, port, origin: 'human' };
+        const payload = { host, user, port, origin: 'human', scopeLevel: normalizeScopeLevel(this.#settings.scopeLevel) };
         const sessionName = textValue(this.#sshForm.name);
         if (sessionName !== '') payload.name = sessionName;
         const scope = this.#sshScopeOverride;
@@ -9161,6 +9171,7 @@ window.__ModuleLoader__.load({
           ...requestedTitle === '' ? {} : { name: requestedTitle },
           ...this.#dshSessionId === null ? {} : { dshSessionId: this.#dshSessionId },
           ...projectKey === null ? {} : { projectKey },
+          scopeLevel: normalizeScopeLevel(this.#settings.scopeLevel),
           presencePolicy,
           ...presencePolicy === 'intermittent'
             ? {
@@ -9279,7 +9290,7 @@ window.__ModuleLoader__.load({
         const promise = (async () => {
           try {
             const result = await Promise.resolve().then(() =>
-              this.#closeSession({ sessionId: record.id }, controller.signal));
+              this.#closeSession({ sessionId: record.id, ...this.#scopeRequest() }, controller.signal));
             if (this.#disposed || controller.signal.aborted) return null;
             const notFound = result && result.ok === false
               && result.error && result.error.code === 'session/not-found';
@@ -9476,6 +9487,8 @@ window.__ModuleLoader__.load({
             host: record.host,
             user: record.user,
             port: record.port,
+            // 重连也是一次 ssh/terminal/open，按调用方作用域登记，否则新会话落到默认项目。
+            ...this.#scopeRequest(),
           };
           if (record.identityFile !== '') options.identityFile = record.identityFile;
           if (typeof record.sshPassword === 'string' && record.sshPassword !== '') {
@@ -10303,7 +10316,10 @@ window.__ModuleLoader__.load({
         const sessionId = this.#activeSessionId;
         if (this.#disposed || sessionId === null || this.#terminalArchiveNow === null) return null;
         try {
-          const result = await Promise.resolve(this.#terminalArchiveNow({ sessionId }));
+          const result = await Promise.resolve(this.#terminalArchiveNow({
+            sessionId,
+            ...this.#scopeRequest(),
+          }));
           const record = this.#sessions.get(sessionId);
           if (record !== undefined) {
             this.#markArchived(this.#historyKeyOf(record));
@@ -10346,7 +10362,10 @@ window.__ModuleLoader__.load({
         this.#archiveView = { open: true, status: 'loading', error: null, entry, archive: null };
         this.#publish();
         try {
-          const result = await Promise.resolve(this.#terminalArchive({ sessionId }));
+          const result = await Promise.resolve(this.#terminalArchive({
+            sessionId,
+            ...this.#scopeRequest(),
+          }));
           const archive = result?.value?.archive ?? result?.archive ?? null;
           if (this.#disposed) return null;
           if (archive === null || typeof archive !== 'object') {
@@ -11429,7 +11448,7 @@ window.__ModuleLoader__.load({
         this.#publish();
         try {
           const result = await Promise.resolve().then(() => this.#writeSession(
-            { sessionId: record.id, data, encoding },
+            { sessionId: record.id, data, encoding, ...this.#scopeRequest() },
             controller.signal,
           ));
           if (this.#disposed || controller.signal.aborted) {
@@ -11488,7 +11507,12 @@ window.__ModuleLoader__.load({
           });
         }
         try {
-          return Promise.resolve(this.#terminalInput({ sessionId, data, encoding: 'utf8' }));
+          return Promise.resolve(this.#terminalInput({
+            sessionId,
+            data,
+            encoding: 'utf8',
+            ...this.#scopeRequest(),
+          }));
         } catch (error) {
           return Promise.resolve({ ok: false, error: errorFromThrow(error) });
         }
@@ -11497,7 +11521,12 @@ window.__ModuleLoader__.load({
       resizeTerminal = (sessionId, cols, rows) => {
         if (this.#disposed || this.#terminalResize === null) return Promise.resolve(null);
         try {
-          return Promise.resolve(this.#terminalResize({ sessionId, cols, rows }));
+          return Promise.resolve(this.#terminalResize({
+            sessionId,
+            cols,
+            rows,
+            ...this.#scopeRequest(),
+          }));
         } catch (error) {
           return Promise.resolve({ ok: false, error: errorFromThrow(error) });
         }
@@ -11796,7 +11825,7 @@ window.__ModuleLoader__.load({
         this.#lastNotifiedActiveSsh = sessionId;
         void Promise.resolve(this.#terminalActive({
           sessionId,
-          ...(this.#projectKey === null ? {} : { projectKey: this.#projectKey }),
+          ...this.#scopeRequest(),
         })).catch(() => {});
       }
 
@@ -27045,7 +27074,7 @@ window.__ModuleLoader__.load({
           ? shellModelServices(transportSeam)
           : {
               listSessions: (request, signal) => transportSeam.rpc('serialLog/session/list', request, { signal }),
-              getCurrentSession: signal => transportSeam.rpc('serialLog/session/current', {}, { signal }),
+              getCurrentSession: (request, signal) => transportSeam.rpc('serialLog/session/current', request, { signal }),
               openSession: (request, signal) => transportSeam.rpc('serialLog/session/open', request, { signal }),
               sshTerminalOpen: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/open', request, { signal }),
               sshProfilesList: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/list', request, { signal }),
