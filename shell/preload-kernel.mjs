@@ -69,7 +69,7 @@ function createChannel(ipcRenderer, channel) {
  * 建一份 preload 内核（`window.ioWorkbench` 的形状）。
  *
  * @param {{ on: Function, removeListener: Function, send: Function, invoke: Function }} ipcRenderer
- * @returns {Readonly<{ assets: object, onHostFailed: Function, connect: Function }>}
+ * @returns {Readonly<{ assets: object, onHostFailed: Function, titleBarTheme: Function, connect: Function }>}
  */
 export function createPreloadKernel(ipcRenderer) {
   if (ipcRenderer === null || typeof ipcRenderer !== 'object'
@@ -110,6 +110,11 @@ export function createPreloadKernel(ipcRenderer) {
      */
     assets: Object.freeze({ vendorBase: './vendor/xterm' }),
     onHostFailed,
+    /**
+     * 壳自绘顶栏与 Windows 原生标题栏按钮的配色之间的一条本地通知（`dark|light`）。
+     * 只是外观，不碰主机；`shell/theme.js` 在每次落主题后调用。
+     */
+    titleBarTheme: (theme) => ipcRenderer.send('io-workbench:titlebar-theme', { theme }),
     connect: () => Object.freeze({
       /**
        * U36 K1：P12 的启动失败通道必须挂在这个接缝对象上——`build-client` 拿 `connect()`

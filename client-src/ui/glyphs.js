@@ -151,6 +151,33 @@ export function PlusGlyph({ size = 15 } = {}) {
   return ToolGlyph({ size }, [h('path', { d: 'M12 5v14M5 12h14', key: 'plus' })]);
 }
 
+/** 圆圈加号：DSH 侧栏「新会话」大按钮的 `IconNewChatOutlineMedium` 同形。 */
+/**
+ * 新会话按钮的图标：DSH `new-chat-outline` 素材（16 网格、1px 描边的对话气泡加号），
+ * 路径取自 dsh-client-ui-primitives 的同一份 SVG，不再用自画的圆圈加号。
+ */
+export function NewChatGlyph({ size = 16 } = {}) {
+  return h('svg', {
+    viewBox: '0 0 16 16',
+    width: size,
+    height: size,
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+    focusable: false,
+    style: { display: 'block', flex: '0 0 auto' },
+  },
+  h('path', {
+    key: 'bubble',
+    d: 'M2.37091 11.2501C1.58745 9.89288 1.32067 8.29835 1.61969 6.76006C1.91872 5.22177 2.76342 3.8433 3.99826 2.87846C5.2331 1.91362 6.77494 1.42737 8.33988 1.50925C9.90482 1.59113 11.3875 2.23562 12.5149 3.32406C13.6425 4.41269 14.3387 5.87206 14.4754 7.4334C14.612 8.99474 14.18 10.5529 13.2587 11.8209C12.3375 13.0888 10.9891 13.9813 9.46194 14.3337C8.18691 14.628 6.85895 14.5294 5.64989 14.0605C5.1712 13.8748 4.76962 13.4932 4.26534 13.3967C3.67413 13.2835 2.95257 13.5598 2.03794 14.3337',
+  }),
+  h('path', { key: 'plus-v', d: 'M8 5V11' }),
+  h('path', { key: 'plus-h', d: 'M5 8H11' }));
+}
+
 export function CloseGlyph({ size = 12 } = {}) {
   return ToolGlyph({ size }, [h('path', { d: 'm6 6 12 12M18 6 6 18', key: 'close' })]);
 }
@@ -176,6 +203,14 @@ export function ProjectGlyph({ size = 14 } = {}) {
   return ToolGlyph({ size }, [
     h('path', { d: 'M3.5 8.3a2 2 0 0 1 2-2h3.1l1.8 2h8.1a2 2 0 0 1 2 2v7.4a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V8.3Z', key: 'folder' }),
     h('path', { d: 'M3.5 10.3h17', key: 'fold' }),
+  ]);
+}
+
+/** 会话树段头：新建项目（文件夹 + 加号，DSH 同款素材）。 */
+export function FolderPlusGlyph({ size = 16 } = {}) {
+  return ToolGlyph({ size }, [
+    h('path', { d: 'M3.4 8.2a2 2 0 0 1 2-2h3.2l1.7 2h7.3a2 2 0 0 1 2 2v6.6a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2V8.2Z', key: 'folder' }),
+    h('path', { d: 'M12 12.1v4.2M9.9 14.2h4.2', key: 'plus' }),
   ]);
 }
 

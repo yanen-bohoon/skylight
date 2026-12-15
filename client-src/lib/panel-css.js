@@ -3,7 +3,9 @@
 // Kept as a template string so the Client bundle stays a single file. Every
 // selector is scoped under `.dsl-` so the panel cannot restyle the host UI.
 
-export const PANEL_CSS = `.dsl-panel {
+export const PANEL_CSS = `.dsl-panel,
+/* 壳侧栏里的内联会话卡（P3 的侧栏形态）也要同一套 --dsl-* 令牌；只取令牌，不取面板布局。 */
+.sh-dsl-scope {
   --dsl-bg: var(--dsw-alias-bg-base);
   --dsl-surface: var(--dsw-alias-bg-layer-1);
   --dsl-surface-muted: var(--dsw-alias-bg-layer-2);
@@ -62,6 +64,8 @@ export const PANEL_CSS = `.dsl-panel {
   --dsl-font-label: 500 11px/14px var(--dsl-font-heading);
   --dsl-heading: var(--dsw-alias-label-primary);
   --dsl-heading-muted: var(--dsw-alias-label-secondary);
+}
+.dsl-panel {
   box-sizing: border-box;
   position: relative;
   display: flex;

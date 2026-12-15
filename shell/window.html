@@ -20,37 +20,43 @@
   <style>
     .sh-root {
     /* @sh-tokens:generated — 摘自 shell/tokens.mjs（UI 规格 §7），勿手改。 */
-      --sh-bg-0: #0E1013;
-      --sh-bg-1: #14161B;
-      --sh-bg-2: #1A1D24;
-      --sh-bg-3: #22262F;
-      --sh-bg-4: #2A2F3A;
-      --sh-text-1: #E7E9EC;
-      --sh-text-2: #A4AAB5;
-      --sh-text-3: #7C8290;
+      --sh-bg-0: #151517;
+      --sh-bg-1: #232324;
+      --sh-bg-2: #2C2C2E;
+      --sh-bg-3: #353638;
+      --sh-bg-4: #43454A;
+      --sh-bg-sidebar: #1B1B1C;
+      --sh-text-1: #F9FAFB;
+      --sh-text-brand: #FFFFFF;
+      --sh-text-2: #CFD3D6;
+      --sh-text-3: #ADB2B8;
       --sh-text-on-accent: #FFFFFF;
-      --sh-accent: #4C8DFF;
-      --sh-accent-hover: #6BA1FF;
-      --sh-accent-soft: rgba(76,141,255,.14);
-      --sh-success: #35C08A;
-      --sh-success-ink: #6FD9AF;
-      --sh-success-soft: rgba(53,192,138,.14);
-      --sh-warn: #E0A02A;
-      --sh-warn-ink: #EFC060;
-      --sh-warn-soft: rgba(224,160,42,.14);
-      --sh-danger: #F2555A;
-      --sh-danger-ink: #FF8A8E;
-      --sh-danger-soft: rgba(242,85,90,.14);
+      --sh-accent: #7AAAFF;
+      --sh-accent-hover: #5686FE;
+      --sh-accent-soft: rgba(122,170,255,.14);
+      --sh-success: #22C55E;
+      --sh-success-ink: #4ED17E;
+      --sh-success-soft: rgba(34,197,94,.14);
+      --sh-warn: #F59E0B;
+      --sh-warn-ink: #F7AD31;
+      --sh-warn-soft: rgba(245,158,11,.14);
+      --sh-danger: #F25A5A;
+      --sh-danger-ink: #F25A5A;
+      --sh-danger-soft: rgba(242,90,90,.14);
       --sh-agent: #A78BFA;
       --sh-agent-soft: rgba(167,139,250,.14);
-      --sh-human: #E5A54B;
-      --sh-human-soft: rgba(229,165,75,.14);
+      --sh-human: #F7AD31;
+      --sh-human-soft: rgba(247,173,49,.14);
       --sh-border-1: rgba(255,255,255,.06);
       --sh-border-2: rgba(255,255,255,.12);
       --sh-border-3: rgba(255,255,255,.16);
       --sh-border-l4: rgba(255,255,255,.20);
-      --sh-focus: rgba(76,141,255,.55);
-      --sh-scrim: rgba(0,0,0,.55);
+      --sh-focus: rgba(122,170,255,.55);
+      --sh-scrim: rgba(0,0,0,.50);
+      --sh-interactive-hover: rgba(255,255,255,.08);
+      --sh-interactive-selected: rgba(255,255,255,.12);
+      --sh-font-14: 400 14px/20px var(--sh-font-ui);
+      --sh-font-brand: 600 18px/24px var(--sh-font-ui);
       --sh-font-11: 500 11px/14px var(--sh-font-ui);
       --sh-font-12: 400 12px/18px var(--sh-font-ui);
       --sh-font-12-strong: 500 12px/18px var(--sh-font-ui);
@@ -92,15 +98,15 @@
       --sh-dur-4: 240ms;
       --sh-ease-out: cubic-bezier(.2,.8,.2,1);
       --sh-ease-in-out: cubic-bezier(.4,0,.2,1);
-      --sh-titlebar-h: 48px;
+      --sh-titlebar-h: 40px;
       --sh-tabbar-h: 36px;
       --sh-actionrow-h: 32px;
-      --sh-sidebar-w: 264px;
-      --sh-sidebar-header-h: 40px;
-      --sh-row-project: 28px;
-      --sh-row-agent: 26px;
-      --sh-row-session: 26px;
-      --sh-indent: 14px;
+      --sh-sidebar-w: 302px;
+      --sh-sidebar-header-h: 36px;
+      --sh-row-project: 32px;
+      --sh-row-agent: 32px;
+      --sh-row-session: 32px;
+      --sh-indent: 16px;
       --sh-icon-1: 12px;
       --sh-icon-2: 14px;
       --sh-icon-3: 16px;
@@ -116,7 +122,9 @@
       --sh-bg-2: #F7F8FA;
       --sh-bg-3: #F2F4F7;
       --sh-bg-4: #E9EDF2;
+      --sh-bg-sidebar: #FFFFFF;
       --sh-text-1: #1F2328;
+      --sh-text-brand: #1F2328;
       --sh-text-2: #4A5563;
       --sh-text-3: #667085;
       --sh-text-on-accent: #FFFFFF;
@@ -142,6 +150,8 @@
       --sh-border-l4: rgba(15,23,42,.16);
       --sh-focus: rgba(37,99,235,.55);
       --sh-scrim: rgba(0,0,0,.32);
+      --sh-interactive-hover: rgba(15,23,42,.06);
+      --sh-interactive-selected: rgba(15,23,42,.09);
       --sh-elevation-soft: 0 0 0 .5px var(--sh-border-3), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03);
       --sh-elevation-panel: 0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02);
       --sh-elevation-prominent: 0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.04), 0 0 20px rgba(0,0,0,.05);
@@ -163,7 +173,9 @@
       overflow: hidden;
     }
     :focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 2px; }
-    /* 顶栏自绘、可拖动；按钮区域必须 no-drag，否则点不动（UI §4.1 拖动标题栏）。 */
+    /* 顶栏自绘、可拖动；按钮区域必须 no-drag，否则点不动（UI §4.1 拖动标题栏）。
+       验收修正：原生标题栏已隐藏，Windows 的最小化/最大化/关闭以 titleBarOverlay 画在
+       这条顶栏右端（三个 46px 按钮）。右侧留出这段宽度，自绘控件不会钻到系统按钮下面。 */
     .sh-topbar {
       display: flex;
       align-items: center;
@@ -171,11 +183,78 @@
       flex: none;
       height: var(--sh-titlebar-h);
       padding: 0 var(--sh-space-5);
-      background: var(--sh-bg-1);
-      border-bottom: var(--sh-hairline) solid var(--sh-border-1);
+      padding-right: calc(138px + var(--sh-space-5));
+      /* 验收：顶栏与侧栏同色、无横线，连成一块壳 chrome；接缝只在侧栏与内容之间。 */
+      background: var(--sh-bg-sidebar);
       -webkit-app-region: drag;
     }
     .sh-topbar button, .sh-topbar .sh-chip { -webkit-app-region: no-drag; }
+    /* 验收：终端里的布局三键 + 设置经 React 门户挂到这里，靠着右端系统按钮。
+       门户内容属于客户端那棵 React 树，状态与动作都不变。 */
+    /* 验收（对齐 DSH 顶栏）：控件收到左侧，右侧整段留给窗口拖动与系统按钮。 */
+    .sh-topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: var(--sh-space-4);
+      -webkit-app-region: no-drag;
+    }
+    /* 顶栏左侧：侧栏开关（DSH 的侧栏图标）。 */
+    .sh-topbar-toggle {
+      display: inline-grid;
+      place-items: center;
+      width: 28px;
+      height: 28px;
+      flex: none;
+      padding: 0;
+      border: 0;
+      border-radius: var(--sh-radius-3);
+      background: transparent;
+      color: var(--sh-text-2);
+      cursor: pointer;
+    }
+    .sh-topbar-toggle:hover { background: var(--sh-interactive-hover); color: var(--sh-text-1); }
+    .sh-topbar-toggle:focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 1px; }
+    .sh-topbar-pane-controls { display: flex; align-items: center; gap: var(--sh-space-4); }
+    .sh-topbar-layout {
+      display: inline-flex;
+      gap: var(--sh-space-1);
+      padding: var(--sh-space-1);
+      border: var(--sh-hairline) solid var(--sh-border-3);
+      border-radius: var(--sh-radius-2);
+      background: var(--sh-bg-2);
+    }
+    .sh-topbar-layout-btn {
+      display: inline-grid;
+      place-items: center;
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border: 0;
+      border-radius: var(--sh-radius-1);
+      background: transparent;
+      color: var(--sh-text-2);
+      cursor: pointer;
+    }
+    .sh-topbar-layout-btn:hover { background: var(--sh-bg-3); color: var(--sh-text-1); }
+    .sh-topbar-layout-btn[aria-pressed="true"] { background: var(--sh-bg-3); color: var(--sh-accent); }
+    /* 验收：设置不再用图标，改成文字键「设置」。 */
+    .sh-topbar-settings {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 26px;
+      padding: 0 var(--sh-space-5);
+      border: 0;
+      border-radius: var(--sh-radius-2);
+      background: transparent;
+      color: var(--sh-text-2);
+      font: var(--sh-font-14);
+      cursor: pointer;
+    }
+    .sh-topbar-settings:hover { background: var(--sh-interactive-hover); color: var(--sh-text-1); }
+    .sh-topbar-layout-btn:focus-visible,
+    .sh-topbar-settings:focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 1px; }
+    /* 验收：桌面壳不再提供关闭主机的入口（顶栏 ⏻ 已删），窗口关闭仍走原来的原生确认。 */
     .sh-icon-btn {
       display: inline-flex;
       align-items: center;
@@ -265,16 +344,113 @@
     }
     .sh-icon-btn:disabled { color: var(--sh-text-3); background: var(--sh-bg-1); cursor: not-allowed; opacity: .6; }
     /* 0040 顶栏品牌：产品图标（icon.svg 的矢量形状内联进来），不再用 ◆ 字形。 */
+    /* 侧栏 1:1 对齐 DSH（`ui-sidebar/SidebarRoot.module.css` .brandIdentity/.brandName）：
+       图标与文字间距 5px，名称 18px/24、常规字重、.04em 字距。 */
     .sh-brand {
       display: inline-flex;
       align-items: center;
-      gap: var(--sh-space-4);
+      gap: 5px;
       color: var(--sh-text-1);
-      font: var(--sh-font-13-strong);
+      font: var(--sh-font-brand);
+      letter-spacing: .04em;
+      /* DSH `.brandIdentity{transform:translateY(1px)}`：在 40px 行里下沉 1px 对齐光学中心。 */
+      transform: translateY(1px);
     }
-    .sh-brand-icon { display: block; flex: none; width: 18px; height: 18px; }
-    .sh-sidebar-toggle svg { transition: transform var(--sh-dur-3) var(--sh-ease-out); }
-    [data-sh-sidebar="collapsed"] .sh-sidebar-toggle svg { transform: rotate(180deg); }
+    /* 验收：标走单色（黑白版）——颜色跟品牌字走，深色白、浅色黑。 */
+    .sh-brand-icon { display: block; flex: none; width: 24px; height: 24px; color: var(--sh-text-brand); }
+    /* DSH `.brandName`：18px / 600 / 行高 24 / 字距 .04em，紧挨一个产品徽标。 */
+    .sh-brand-word {
+      /* 验收：尺寸照 DSH `.brandName`（18/600/24），字距按主任要求收到 0，颜色纯白。 */
+      font: 600 18px/24px var(--sh-font-ui);
+      letter-spacing: 0;
+      color: var(--sh-text-brand);
+    }
+    /* 验收：`PANE` 徽标做成 DSH `HARNESS` 那样的实底反白块——
+       深色主题白底黑字、浅色主题黑底白字（就是品牌字色与窗底色互换）。 */
+    .sh-brand-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 18px;
+      padding: 0 7px;
+      border: 0;
+      border-radius: var(--sh-radius-1);
+      background: var(--sh-text-brand);
+      color: var(--sh-bg-0);
+      font: 700 11px/1 var(--sh-font-ui);
+      letter-spacing: .08em;
+    }
+    .sh-sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    /* 侧栏四段：品牌 / 新会话 / 工作区 / 设备管理（DSH 左侧栏同构）。 */
+    /* DSH `[data-windows-titlebar] .logoRow`：40px 高、无外边距、左内边距 8px；
+       新会话行自己带 6px 上边距（`.newSessionRow{margin-top:6px}`）。 */
+    .sh-sidebar-brand {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex: none;
+      height: 40px;
+      margin-bottom: 0;
+      padding: 0 0 0 var(--sh-space-4);
+      min-width: 0;
+    }
+    .sh-sidebar-brand .sh-chip { -webkit-app-region: no-drag; }
+    .sh-sidebar-brand .sh-chip { margin-left: 2px; }
+    /* DSH `.newSessionRow`：上留 6px、左右各让 4px、下留 6px（段头紧接其下）。 */
+    .sh-sidebar-new { flex: none; margin: var(--sh-space-3) var(--sh-space-2) var(--sh-space-3); }
+    /* DSH `.newSession`：38px 高、8/12 内边距、.5px border-l3、12px 圆角、
+       button-elevated-fill（取 --sh-bg-4）底、14/500/22 居中文字、6px 图标间距。 */
+    .sh-new-session-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--sh-space-3);
+      box-sizing: border-box;
+      width: 100%;
+      height: 38px;
+      padding: var(--sh-space-4) var(--sh-space-5);
+      border: var(--sh-hairline) solid var(--sh-border-3);
+      border-radius: var(--sh-radius-4);
+      background: var(--sh-bg-4);
+      color: var(--sh-text-1);
+      font: var(--sh-font-14-strong);
+      cursor: pointer;
+      transition: background var(--sh-dur-1) var(--sh-ease-out), color var(--sh-dur-1) var(--sh-ease-out);
+    }
+    .sh-new-session-btn:hover:not(:disabled) { background: var(--sh-bg-3); }
+    .sh-new-session-btn:disabled { color: var(--sh-text-3); cursor: not-allowed; opacity: .6; }
+    .sh-new-session-btn:focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 1px; }
+    /* 空态里的重复入口在壳里不画（新会话已是大按钮）；树头右侧仍留 DSH 段头那排图标键
+       （历史 / 新建会话），所以 `.sh-tree-new-session` 不再隐藏。 */
+    .sh-tree-empty-new { display: none; }
+    /* 侧栏树 1:1 对齐 DSH（`ui-workspace/rows/Rows.module.css`）：行 32px、圆角 12、
+       行间 2px、悬停/选中 8% 白、行内不画强调竖条。
+       背景写在类上而不是行内，悬停才盖得住（行内样式的 background 优先级更高）。 */
+    .sh-sidebar .sh-tree-row { border-radius: var(--sh-radius-4); box-sizing: border-box; }
+    .sh-sidebar .sh-tree-row + .sh-tree-row { margin-top: var(--sh-space-1); }
+    .sh-sidebar .sh-tree-row:hover { background-color: var(--sh-interactive-hover); }
+    .sh-sidebar .sh-tree-row.sh-tree-selected { background-color: var(--sh-interactive-selected); }
+    /* 验收（拖动排序）：拖动行淡出，落点上方一条强调线（DSH 的插入位预览）。 */
+    .sh-sidebar .sh-tree-row.sh-tree-dragging { opacity: .45; }
+    .sh-sidebar .sh-tree-row.sh-tree-drop-target { box-shadow: inset 0 2px 0 var(--sh-accent); }
+    .sh-sidebar .sh-tree-row[draggable="true"] { -webkit-user-drag: element; }
+    .sh-tree-origin { user-select: none; }
+    /* 树头图标键（历史 / 新建）：DSH 段头右侧 28×28 的图标按钮。 */
+    .sh-sidebar .sh-tree-head-btn { border-radius: var(--sh-radius-3); background: transparent; transition: background var(--sh-dur-1) var(--sh-ease-out), color var(--sh-dur-1) var(--sh-ease-out); }
+    .sh-sidebar .sh-tree-head-btn:hover:not(:disabled) { background: var(--sh-interactive-hover); color: var(--sh-text-1); }
+    /* DSH 项目行：文件夹图标常驻，悬停才换成展开三角（同一个 16px 槽位）。 */
+    .sh-sidebar .sh-tree-chevron { display: none; }
+    .sh-sidebar .sh-tree-row:hover .sh-tree-chevron { display: inline-flex; }
+    .sh-sidebar .sh-tree-row:hover .sh-tree-folder { display: none; }
     .sh-chip {
       display: inline-flex;
       align-items: center;
@@ -285,49 +461,149 @@
     .sh-chip-dot { width: var(--sh-space-3); height: var(--sh-space-3); border-radius: var(--sh-radius-pill); background: var(--sh-warn); }
     .sh-chip[data-host-state="running"] .sh-chip-dot { background: var(--sh-success); }
     .sh-chip[data-host-state="error"] .sh-chip-dot { background: var(--sh-danger); }
-    .sh-spacer { flex: 1; }
     .sh-main { display: flex; flex: 1; min-height: 0; }
+    /* DSH `.root`：padding 6px 8px、基础字号 14px；段与段之间不靠 gap，各段自己带外边距。 */
     .sh-sidebar {
       display: flex;
       flex-direction: column;
-      gap: var(--sh-space-4);
+      gap: 0;
       flex: none;
       min-width: 0;
       width: var(--sh-sidebar-w);
-      padding: var(--sh-space-5) var(--sh-space-5) 0;
-      background: var(--sh-bg-1);
+      padding: var(--sh-space-3) var(--sh-space-4) 0;
+      font: var(--sh-font-14);
+      background: var(--sh-bg-sidebar);
       border-right: var(--sh-hairline) solid var(--sh-border-1);
       overflow: hidden;
-      transition: width var(--sh-dur-4) var(--sh-ease-in-out);
+      /* 验收（DSH 同款）：侧栏宽度可拖；收起/展开走过渡，拖动时由行内宽度直接跟手。 */
+      position: relative;
+      transition: width var(--sh-dur-3) var(--sh-ease-in-out), padding var(--sh-dur-3) var(--sh-ease-in-out);
     }
-    /* 顶栏折叠：侧栏宽度归零，内容区占满（状态由 shell/host.mjs 写到 body 的 data-sh-sidebar）。 */
-    [data-sh-sidebar="collapsed"] .sh-sidebar {
-      width: 0;
-      padding-left: 0;
-      padding-right: 0;
-      border-right-width: 0;
+    /* 右边沿的拖拽带：常态透明，悬停/拖动时露出一条强调色细线。 */
+    .sh-sidebar-resizer {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 6px;
+      z-index: var(--sh-z-menu);
+      cursor: col-resize;
+      background: transparent;
+      touch-action: none;
     }
+    .sh-sidebar-resizer::after {
+      content: '';
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 1px;
+      background: transparent;
+      transition: background var(--sh-dur-1) var(--sh-ease-out);
+    }
+    .sh-sidebar-resizer:hover::after,
+    .sh-sidebar-resizer[data-resizing="true"]::after { background: var(--sh-accent); }
+    /* 验收：内联新建会话 / SSH 草稿卡占侧栏自己的槽，夹在树上面，不随树滚动。 */
+    .sh-sidebar-sheet { flex: none; max-height: 60%; overflow-x: hidden; overflow-y: auto; }
+    .sh-sidebar-sheet:empty { display: none; }
+    .sh-sidebar-cards { display: flex; flex-direction: column; gap: var(--sh-space-4); padding-bottom: var(--sh-space-4); }
     /* 树自身在壳侧栏里填满宽度；横向滚动条只可能来自固定树宽，这里不给它出现的机会。 */
     .sh-sidebar-body { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; }
-    /* P13 设备区（UI §4.14）：侧栏下层常驻，基准高 180px，分割条可拖到 120–320。
-       它自己不吃滚动——树在上半段滚，设备列表在固定高度里滚。 */
-    .sh-device-splitter {
+    /* 验收：布局三键落在侧栏底部，与设备入口同一行靠右；不再单独占一行。 */
+    .sh-sidebar-tools {
+      display: flex;
+      align-items: center;
       flex: none;
-      height: var(--sh-space-3);
-      margin: 0 calc(-1 * var(--sh-space-5));
-      background: var(--sh-border-1);
-      cursor: row-resize;
+      gap: 0;
+      height: auto;
+      margin: 0;
+      padding: 0;
     }
-    .sh-devices {
+    /* 与设备入口同一行：容器高度与圆角跟那枚 pill 对齐，不再是小一号的顶栏件。 */
+    .sh-sidebar-tools .sh-topbar-layout {
+      height: 36px;
+      padding: 0 var(--sh-space-2);
+      border-radius: var(--sh-radius-4);
+    }
+    .sh-sidebar-tools:empty { display: none; }
+    /* 侧栏收起/展开：宽度归零、内容整体收进去；拖动过的行内宽度用 !important 盖掉。 */
+    body[data-sh-sidebar="collapsed"] .sh-sidebar {
+      width: 0 !important;
+      padding-left: 0;
+      padding-right: 0;
+      border-right: 0;
+    }
+    body[data-sh-sidebar="collapsed"] .sh-sidebar > * { visibility: hidden; }
+    /* 验收（DSH 侧栏底部同形）：设备区是向上弹出的浮动卡片，不是把树压扁的固定面板。
+       收起时只留一行入口；点开时卡片从入口上方浮起来（8px 上移 + 缩放 + 淡入），
+       盖在树上而不是把树挤走；再点入口、点卡片外、按 Esc 都收起。 */
+    .sh-device-drawer {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: var(--sh-space-2);
+      flex: none;
+      min-height: 0;
+      margin: var(--sh-space-2) 0 var(--sh-space-3);
+    }
+    .sh-device-panel {
+      position: absolute;
+      /* 验收：卡片与侧栏左右边界的距离是原来 12px 的一半（侧栏内边距 8 + 这里 -2 = 6）。 */
+      left: calc(-1 * var(--sh-space-1));
+      right: calc(-1 * var(--sh-space-1));
+      bottom: calc(100% + var(--sh-space-3));
+      z-index: var(--sh-z-menu);
       display: flex;
       flex-direction: column;
-      flex: none;
-      height: 180px;
-      min-height: 120px;
-      max-height: 320px;
-      min-width: 0;
+      height: 320px;
+      max-height: 52vh;
+      min-height: 0;
       overflow: hidden;
+      padding: var(--sh-space-2);
+      border: var(--sh-hairline) solid var(--sh-border-3);
+      border-radius: var(--sh-radius-5);
+      background: var(--sh-bg-2);
+      box-shadow: var(--sh-shadow-1);
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transform: translateY(8px) scale(.98);
+      transform-origin: bottom center;
+      transition:
+        opacity var(--sh-dur-3) var(--sh-ease-out),
+        transform var(--sh-dur-3) var(--sh-ease-out),
+        visibility 0s linear var(--sh-dur-3);
     }
+    .sh-device-drawer[data-open="true"] .sh-device-panel {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+      transform: translateY(0) scale(1);
+      transition:
+        opacity var(--sh-dur-3) var(--sh-ease-out),
+        transform var(--sh-dur-3) var(--sh-ease-out),
+        visibility 0s;
+    }
+    .sh-device-toggle {
+      display: flex;
+      align-items: center;
+      gap: var(--sh-space-3);
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 36px;
+      margin: 0;
+      padding: 0 var(--sh-space-4);
+      border: 0;
+      border-radius: var(--sh-radius-4);
+      /* 与 DSH 侧栏底部那一行同形：常驻一块比侧栏略亮的面，悬停再提一档。 */
+      background: var(--sh-bg-2);
+      color: var(--sh-text-2);
+      font: var(--sh-font-14);
+      cursor: pointer;
+      text-align: left;
+    }
+    .sh-device-toggle:hover { background: var(--sh-bg-3); color: var(--sh-text-1); }
+    .sh-device-toggle span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     /* 内容区是沿用页面的挂载点：底色取窗底色，页面自己画的面板只换外框、内部照旧。 */
     .sh-content {
       position: relative;
@@ -337,9 +613,23 @@
       flex: 1;
       min-width: 0;
       background: var(--sh-bg-0);
-      border-radius: var(--sh-radius-3);
       overflow: hidden;
     }
+    /* 验收：壳里的终端卡铺满内容区（顶栏与侧栏之外整块），底色就是窗口背景。
+       面板自带的 12/14/8 内边距、10px 间距、卡片描边与圆角在这里全部让位；
+       DSH 插件形态没有 .dsl-shell，外观不变。 */
+    .dsl-panel.dsl-shell .dsl-app { padding: 0; gap: 0; min-height: 0; }
+    .dsl-panel.dsl-shell .dsl-panel-inner { overflow: hidden; }
+    .dsl-panel.dsl-shell .dsl-workspace { gap: 0; }
+    .dsl-panel.dsl-shell .dsl-terminal-card,
+    .dsl-panel.dsl-shell .dsl-terminal-empty,
+    .dsl-panel.dsl-shell .dsl-split-area,
+    .dsl-panel.dsl-shell .dsl-pane {
+      border: 0;
+      border-radius: 0;
+      background: var(--sh-bg-0);
+    }
+    .dsl-panel.dsl-shell .dsl-split-area { gap: 1px; }
     .sh-placeholder { color: var(--sh-text-3); font: var(--sh-font-12); text-align: center; }
     .sh-skeleton { display: grid; gap: var(--sh-space-4); width: 180px; }
     .sh-skeleton span { height: 10px; border-radius: var(--sh-radius-1); background: var(--sh-bg-2); }
@@ -351,52 +641,62 @@
     }
   </style>
 </head>
-<body class="sh-root" data-host-state="starting" data-sh-sidebar="expanded">
+<body class="sh-root" data-host-state="starting">
   <header class="sh-topbar">
-    <!-- 0040：顶栏只留品牌、主机 chip、侧栏折叠、退出主机；布局/设置只在面板 appbar。 -->
-    <span class="sh-brand">
-      <svg class="sh-brand-icon" viewBox="0 0 36 36" width="18" height="18" fill="none" aria-hidden="true" focusable="false">
-        <rect x="4.2" y="6.4" width="27.6" height="23.2" rx="4.6" stroke="#4f9cb5" stroke-width="1.8"></rect>
-        <path d="M8.2 9.4v1.7M11.4 9.4v1.1M14.6 9.4v1.7M17.8 9.4v1.1M21 9.4v1.7M24.2 9.4v1.1M27.4 9.4v1.7" stroke="#4f9cb5" stroke-width="1" stroke-linecap="round" opacity=".55"></path>
-        <path d="M7.6 20.6h3.1l1.9-4.3 2.6 7.5 2.3-5.4 1.7 2.2h2.4" stroke="#4f9cb5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
-        <path d="M23.4 14.1v10.7l2.7-2.4 1.5 3.4 1.9-.8-1.5-3.4h3.2z" fill="#e2a24f"></path>
-      </svg>
-      <span>dsh-pane</span>
-    </span>
-    <span class="sh-chip" id="sh-host-chip" data-dsh-host-chip="true"><span class="sh-chip-dot"></span><span id="sh-host-label">正在启动主机…</span></span>
-    <span class="sh-spacer"></span>
-    <!-- U40：折叠由 shell/host.mjs 接线；aria-expanded / 标题随状态同步，宽度归零在 window.html 的样式里。 -->
-    <button type="button" class="sh-icon-btn sh-sidebar-toggle" id="sh-sidebar-toggle"
-      title="收起侧栏" aria-label="收起侧栏" aria-controls="sh-sidebar" aria-expanded="true"
-      data-sh-sidebar-toggle="true">
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-        <rect x="3.2" y="4.2" width="17.6" height="15.6" rx="2.6"></rect>
-        <path d="M9.4 4.2v15.6"></path>
-        <path d="m16.2 9.4-2.6 2.6 2.6 2.6"></path>
+    <!-- 验收（DSH 顶栏同形）：顶栏左侧是侧栏开关 + 设置（文字）；布局三键已下移到侧栏底部。
+         窗口的最小化/最大化/关闭由 Windows 原生 titleBarOverlay 画在最右端。 -->
+    <button type="button" class="sh-topbar-toggle" id="sh-sidebar-toggle" data-sh-sidebar-toggle="true"
+      aria-controls="sh-sidebar" aria-expanded="true" aria-label="收起侧栏">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <rect x="3.2" y="4.6" width="17.6" height="14.8" rx="3"></rect>
+        <path d="M9.4 4.6v14.8"></path>
       </svg>
     </button>
-    <!-- U29：P6 关闭主机的挂载点。窗口 × 与这里的电源键进的是同一个确认（主进程经
-         `io-workbench:window` 把 × 交过来），按钮点击由 ui/panel 装配。 -->
-    <div class="sh-quit-mount" id="sh-quit-slot" data-sh-quit-mount="true">
-      <button type="button" class="sh-icon-btn" id="sh-power" title="退出主机" aria-label="退出主机">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-          <path d="M12 3v9"></path>
-          <path d="M7.1 6.4a7 7 0 1 0 9.8 0"></path>
-        </svg>
-      </button>
-    </div>
+    <div class="sh-topbar-actions" id="sh-topbar-actions" data-sh-topbar-actions="true"></div>
   </header>
   <div class="sh-main">
     <aside class="sh-sidebar" id="sh-sidebar" data-dsl-shell-sidebar="true">
-      <!-- 0040：静态「会话 / [历史] / [+]」头已删除；树头是侧栏唯一的头（标题 + 历史 + 新建）。 -->
+      <!-- 验收（侧栏重排）：按 DSH 分四段——品牌 / 新会话 / 工作区（树）/ 设备管理。 -->
+      <div class="sh-sidebar-brand">
+        <span class="sh-brand">
+          <svg class="sh-brand-icon" viewBox="0 0 36 36" width="24" height="24" fill="none" aria-hidden="true" focusable="false">
+            <rect x="4.2" y="6.4" width="27.6" height="23.2" rx="4.6" stroke="currentColor" stroke-width="1.8"></rect>
+            <path d="M8.2 9.4v1.7M11.4 9.4v1.1M14.6 9.4v1.7M17.8 9.4v1.1M21 9.4v1.7M24.2 9.4v1.1M27.4 9.4v1.7" stroke="currentColor" stroke-width="1" stroke-linecap="round" opacity=".55"></path>
+            <path d="M7.6 20.6h3.1l1.9-4.3 2.6 7.5 2.3-5.4 1.7 2.2h2.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+            <path d="M23.4 14.1v10.7l2.7-2.4 1.5 3.4 1.9-.8-1.5-3.4h3.2z" fill="currentColor"></path>
+          </svg>
+          <!-- 验收（DSH logoRow 同形）：标 + 名称 + 产品徽标。 -->
+          <span class="sh-brand-word">dsh</span>
+          <span class="sh-brand-badge">PANE</span>
+        </span>
+        <!-- 主机状态：只留一个圆点挨着 logo，文字进无障碍树（读屏仍能听到状态）。 -->
+        <span class="sh-chip" id="sh-host-chip" data-dsh-host-chip="true"><span class="sh-chip-dot"></span><span class="sh-sr-only" id="sh-host-label">正在启动主机…</span></span>
+      </div>
+      <!-- 新会话段：DSH 式大按钮。 -->
+      <div class="sh-sidebar-new" id="sh-sidebar-new-slot" data-sh-sidebar-new-mount="true"></div>
+      <!-- 验收：新建会话 / SSH 草稿与 DSH 插件一样内联在侧栏，不再开独立弹窗。 -->
+      <div class="sh-sidebar-sheet" id="sh-sidebar-sheet-slot" data-sh-sidebar-sheet-mount="true"></div>
       <!-- P1 会话树（U25）：树自己订阅 /events 并渲染，挂载点只认这个 id；空态由树自己画。 -->
       <div class="sh-sidebar-body" id="sh-tree-slot" data-sh-tree-mount="true">
         <div class="sh-skeleton"><span></span><span></span><span></span><span></span><span></span><span></span></div>
       </div>
-      <div class="sh-device-splitter" id="sh-device-splitter" title="拖动调整设备区高度" data-sh-device-splitter="true"></div>
-      <!-- P13 设备区（U36 B11）：与树同一个侧栏，但落在自己的槽里；列表复用会话页那份
-           devices pane（空态 / 占用 / 行内 [连接]），这里只给高度与分割条。 -->
-      <div class="sh-devices" id="sh-device-slot" data-sh-device-mount="true"></div>
+      <!-- 验收（DSH 侧栏底部同形）：设备区收成抽屉——默认收起，只留一行入口；
+           点开后设备列表向上展开，列表本身仍是同一份 devices pane。
+           布局三键与设备入口同一行：设备在左占满，布局在右（panel.js 的 shell.sidebar.tools 槽）。 -->
+      <div class="sh-device-drawer" id="sh-device-drawer" data-sh-device-drawer="true" data-open="false">
+        <div class="sh-device-panel" id="sh-device-slot" data-sh-device-mount="true"></div>
+        <button type="button" class="sh-device-toggle" id="sh-device-toggle" aria-expanded="false" aria-controls="sh-device-slot">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <rect x="3.2" y="5.2" width="17.6" height="12.6" rx="2.4"></rect>
+            <path d="M7.4 20.4h9.2"></path>
+            <path d="M9.6 9.2v.5M14.4 9.2v.5M8.6 13.4h6.8"></path>
+          </svg>
+          <span>设备管理</span>
+        </button>
+        <div class="sh-sidebar-tools" id="sh-sidebar-tools-slot" data-sh-sidebar-tools-mount="true"></div>
+      </div>
+      <!-- 验收：侧栏宽度可拖（DSH 同款）；双击回到默认 302px。 -->
+      <div class="sh-sidebar-resizer" id="sh-sidebar-resizer" data-sh-sidebar-resizer="true" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度"></div>
     </aside>
     <main class="sh-content" id="sh-content-slot">
       <div class="sh-placeholder" id="sh-content-placeholder">正在启动主机…</div>

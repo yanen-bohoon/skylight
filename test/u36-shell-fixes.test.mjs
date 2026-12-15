@@ -440,7 +440,8 @@ test('B11 挂载层：设备区有挂载点，空态 / 占用行 [连接] 都在
     await waitFor(() => slot.querySelector('[data-sh-devices-mounted]') !== null);
     assert.ok(slot.querySelector('[data-sh-devices-mounted]'), 'React 槽真的挂上了');
     assert.ok(slot.querySelector('[data-dsl-pane="devices"]'), '复用同一份 devices pane');
-    assert.match(slot.textContent, /暂无设备/, '空态一行（壳词典 zh）');
+    // 验收：空态不写描述性字样——设备表为空时只留 pane 结构，不画「暂无设备」。
+    assert.equal(slot.textContent.includes('暂无设备'), false, '设备空态不再写说明字');
   } finally {
     empty.dom.window.close();
   }

@@ -4,7 +4,6 @@
 // drag handlers close over the model but never hold state of their own.
 import { BAUD_RATES, DEFAULT_PRESENCE_POLICY, SSH_AUTH_MODES, SSH_DEFAULT_PORT, SSH_PORT_MAX, SSH_PORT_MIN } from '../lib/model-constants.js';
 import { ABSENCE_TIMEOUT_CHOICES_MS, normalizePresencePolicy, sshKeyStatusLabelKey } from '../lib/model-normalizers.js';
-import { isDshDarkTheme } from '../lib/theme.js';
 import { ChevronGlyph, LayoutGlyph, PanelChevronGlyph, RefreshGlyph, SendGlyph, SerialLogIcon, SettingsGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, dotClassForState, formatPresenceDuration, kindLabel, presenceStatusBits, sanitizeId, tagClassForState, tagKeyForState } from './log-view.js';
 
@@ -25,20 +24,21 @@ function renderLayoutSwitch(t, snapshot, logModel) {
 export function renderAppbar(t, snapshot, logModel, options = {}) {
   const collapsed = snapshot.railCollapsed === true;
   // 0040：壳模式没有 rail（树在壳侧栏），appbar 不再画一个没有对象的折叠键；
-  // DSH 不传 options，保持原来的可见性。布局/设置仍留在 appbar。
+  // DSH 不传 options，保持原来的可见性。
   const showRailToggle = options === null || typeof options !== 'object' || options.showRailToggle !== false;
+  // 验收：壳里的布局三键 + 设置在 `shell.topbar.actions` 槽（panel.js 的
+  // ShellTopbarActions）；会话页这一行不再占终端空间。DSH 形态保持原 appbar。
+  if (!showRailToggle) return null;
   return h('header', { className: 'dsl-appbar' },
-    showRailToggle
-      ? h('button', {
-        type: 'button',
-        className: 'dsl-icon-btn dsl-sidebar-toggle',
-        title: collapsed ? t('expandRail') : t('collapseRail'),
-        'aria-label': collapsed ? t('expandRail') : t('collapseRail'),
-        'aria-expanded': collapsed ? 'false' : 'true',
-        'data-dsl-action': 'toggle-rail',
-        onClick: () => logModel.toggleRail(),
-      }, PanelChevronGlyph())
-      : null,
+    h('button', {
+      type: 'button',
+      className: 'dsl-icon-btn dsl-sidebar-toggle',
+      title: collapsed ? t('expandRail') : t('collapseRail'),
+      'aria-label': collapsed ? t('expandRail') : t('collapseRail'),
+      'aria-expanded': collapsed ? 'false' : 'true',
+      'data-dsl-action': 'toggle-rail',
+      onClick: () => logModel.toggleRail(),
+    }, PanelChevronGlyph()),
     h('span', { className: 'dsl-appbar-spacer' }),
     h('div', { className: 'dsl-appbar-controls' },
       renderLayoutSwitch(t, snapshot, logModel),
@@ -499,7 +499,8 @@ export function beginReorderDrag(event, sessionId, logModel) {
   style.zIndex = '10000';
   style.pointerEvents = 'none';
   style.willChange = 'transform';
-  style.setProperty('background-color', isDshDarkTheme() ? '#1c1c1e' : '#ffffff', 'important');
+  // 拖动中的卡片用宿主的第二层面板底（壳里由令牌桥落到 --sh-bg-2），不再自造深/浅两色。
+  style.setProperty('background-color', 'var(--dsw-alias-bg-layer-2, #1c1c1e)', 'important');
   element.classList.add('dsl-dragging-card');
   const grabOffsetX = startX - rect.left;
   const grabOffsetY = startY - rect.top;

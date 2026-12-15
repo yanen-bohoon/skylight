@@ -568,7 +568,8 @@ test('rename: closing sessions cannot be renamed', () => {
   row.props.onKeyDown(keyEvent('F2'));
   assert.equal(renameInput(tree.container.refresh()), null, 'closing 行 F2 不打开编辑器');
   const menu = menuOf(tree.container.refresh(), 'closing1');
-  assert.equal(menu.props.title, RENAME_TEXT.closingTooltip, '⋯ 的 tooltip 是「关闭中」');
+  // 验收：壳里不再挂原生悬停提示（title），禁用态只靠 aria-label 与禁用样式表达。
+  assert.equal(menu.props.title, undefined, '⋯ 不再带悬停解释字');
   assert.equal(menu.props.disabled, true, 'closing 行 ⋯ 禁用');
   menu.props.onClick({ stopPropagation() {} });
   assert.equal(renameInput(tree.container.refresh()), null, 'closing 行 ⋯ 不打开编辑器');

@@ -19,9 +19,10 @@ import {
   CloseGlyph,
   HistoryGlyph,
   MoreGlyph,
+  FolderPlusGlyph,
   PlusGlyph,
   ProjectGlyph,
-  UncategorizedGlyph,
+  SearchGlyph,
 } from './glyphs.js';
 import {
   canBeginRename,
@@ -72,6 +73,34 @@ export const TREE_METRICS = Object.freeze({
   icon: 14,
   unreadDot: 6,
 });
+
+/**
+ * 壳侧栏专属的树尺寸：1:1 取自 DSH `ui-workspace/rows`（0043 验收）。
+ *
+ * DSH 的侧栏行是 32px 高、圆角 12、行间 2px，行内起点 `row-padding(12) - paint-inset(3)
+ * + 缩进` = 9px；每级缩进 16px。DSH 的树只有「工作区 / 会话」两级，我们多一层 agent，
+ * 所以三级的起点按 9 / 25 / 41 排。DSH 形态的树继续用上面的 TREE_METRICS，一个数都不动。
+ */
+export const SHELL_TREE_METRICS = Object.freeze({
+  width: 264,
+  header: 36,
+  projectRow: 32,
+  agentRow: 32,
+  sessionRow: 32,
+  indent: 16,
+  icon: 16,
+  unreadDot: 6,
+  projectIndent: 9,
+  agentIndent: 25,
+  sessionIndent: 41,
+});
+
+/** 按绑定选一份尺寸：壳侧栏用 DSH 值，DSH 插件用原值。 */
+function treeMetricsOf(handlers) {
+  return handlers !== null && typeof handlers === 'object' && handlers.shellTree === true
+    ? SHELL_TREE_METRICS
+    : TREE_METRICS;
+}
 
 /** 展开态存在本地：键名带命名空间，别的东西写同一个 localStorage 也撞不上。 */
 export const TREE_MEMORY_KEY = 'io-workbench.shell.session-tree.expanded';
@@ -185,6 +214,26 @@ function writeStore(store, key, entries) {
  * 展开态的记忆对象。`store` 是任何 `{getItem, setItem}`（页面里是 localStorage），
  * 测试里给一个 Map 包装即可；不给就是一份内存表。
  */
+/**
+ * 搜索匹配（验收：DSH 段头的「搜索会话」）：名称、端点、项目、agent 任一包含查询串即可。
+ * 只筛渲染用的行，不改主机投影、不改计数来源。
+ */
+function sessionMatchesQuery(entry, query) {
+  if (query === '') return true;
+  const haystack = [treeDisplayName(entry), endpointLabelOf(entry), projectOf(entry), agentOf(entry)]
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(query);
+}
+
+/** 搜索时的展开记忆：任何节点都算展开，命中的会话不会被折叠的分组藏起来。 */
+const SEARCH_EXPANDED_MEMORY = Object.freeze({
+  key: 'io-workbench.shell.session-tree.search',
+  store: null,
+  entries: new Proxy({}, { get: () => ({ expanded: true }) }),
+  set() {},
+});
+
 export function treeMemoryOf(store = null, key = TREE_MEMORY_KEY) {
   const memory = { key, store, entries: readStore(store, key), set(key, value) {} };
   memory.set = (nodeKey, expanded) => {
@@ -253,10 +302,10 @@ function agentRow(project, agent, sessions, agents, memory, t) {
   });
 }
 
-function projectRow(project, agentRows, memory, directSessions = null, t = translateZh) {
+function projectRow(project, agentRows, memory, directSessions = null, t = translateZh, flatSessions = false) {
   // 未分类没有 agent 层（§1.3）：直接挂会话，形状上就没有 `agents` 这个键。
   const uncategorized = project === UNCATEGORIZED_PROJECT_KEY;
-  const sessions = uncategorized
+  const sessions = (uncategorized || flatSessions)
     ? (directSessions ?? [])
     : agentRows.flatMap((row) => row.sessions);
   const nodeKey = projectNodeKey(project);
@@ -270,17 +319,23 @@ function projectRow(project, agentRows, memory, directSessions = null, t = trans
     sessions: Object.freeze(sessions),
     count: sessions.length,
     unread: sessions.some((row) => row.unread),
-    active,
+    // 两级树里"选中"只属于会话行：项目行是分组头，不跟子行一起高亮（DSH 同款）。
+    active: flatSessions ? false : active,
     lastActivity: sessions.reduce((latest, row) => Math.max(latest, row.openedAt), 0),
-    // 未分类常展开、不参与折叠记忆（§1.3）；含 active 会话的项目默认展开。
-    expanded: uncategorized || (remembered !== undefined ? remembered.expanded : active),
+    // 未分类常展开、不参与折叠记忆（§1.3）；两级树里项目带着会话时默认展开
+    // （DSH 的工作区一进来就能看到会话行），三层树仍只默认展开含 active 的项目。
+    expanded: uncategorized || (remembered !== undefined
+      ? remembered.expanded
+      : (flatSessions ? sessions.length > 0 : active)),
     expandable: !uncategorized,
     empty: sessions.length === 0,
     emptyText: uncategorized ? t('treeEmptyUncategorized') : t('treeEmptySessions'),
   };
-  return Object.freeze(uncategorized
-    ? base
-    : { ...base, agents: Object.freeze(agentRows) });
+  if (uncategorized || flatSessions) {
+    // 两级模式：节点自带会话行序（`flatSessions` 只给渲染层认）。
+    return Object.freeze(flatSessions ? { ...base, flatSessions: true, agents: Object.freeze([]) } : base);
+  }
+  return Object.freeze({ ...base, agents: Object.freeze(agentRows) });
 }
 
 /**
@@ -295,6 +350,22 @@ export function buildSessionTree(sessions, options = {}) {
   const agents = Array.isArray(options.agents) ? options.agents : [];
   const memory = options.expanded ?? null;
   const t = typeof options.t === 'function' ? options.t : translateZh;
+  // 验收：壳侧栏只要「项目 → 会话」两级（DSH 的工作区同构），agent 不再挂成一层，
+  // 它的名字改画在会话行上；`order` 是拖拽排序记下的会话 id 序列（按项目）。
+  const twoLevel = options.twoLevel === true;
+  const order = options.order !== null && typeof options.order === 'object' ? options.order : null;
+  const orderedSessions = (project, rows) => {
+    const ids = order !== null && Array.isArray(order[project]) ? order[project] : [];
+    const indexOf = id => {
+      const at = ids.indexOf(id);
+      // 没排过的（新建的）排在最前，和 DSH 一样新会话落在列表顶部。
+      return at < 0 ? -1 : at;
+    };
+    return [...rows].sort((left, right) => {
+      const delta = indexOf(left.id) - indexOf(right.id);
+      return delta !== 0 ? delta : byOpenedAtDesc(left, right);
+    });
+  };
 
   const byProject = new Map();
   for (const entry of list) {
@@ -321,7 +392,16 @@ export function buildSessionTree(sessions, options = {}) {
     }
   }
 
+  // 两级模式：项目直接挂会话，agent 不进树。
+  if (twoLevel) {
+    for (const [project, rows] of byProject) {
+      if (project === UNCATEGORIZED_PROJECT_KEY) continue;
+      projects.push(projectRow(project, [], memory, orderedSessions(project, rows), t, true));
+    }
+  }
+
   for (const [project, rows] of byProject) {
+    if (twoLevel) break;
     if (project === UNCATEGORIZED_PROJECT_KEY) continue;
     // agent 排序（§1.3）：有 `attachedAt` 的在前且按升序；没有的历史 agent 一律排最后、
     // 按名称。§3.3 的聚合值（名下最早 openedAt）只用来填 `attachedAt` 的显示/排序位，
@@ -343,21 +423,32 @@ export function buildSessionTree(sessions, options = {}) {
   // 项目按最近活动倒序（§1.3）。
   projects.sort((left, right) => right.lastActivity - left.lastActivity || left.project.localeCompare(right.project));
 
-  const uncategorizedSessions = (byProject.get(UNCATEGORIZED_PROJECT_KEY) ?? []).sort(byOpenedAtDesc);
+  const uncategorizedSessions = orderedSessions(
+    UNCATEGORIZED_PROJECT_KEY,
+    byProject.get(UNCATEGORIZED_PROJECT_KEY) ?? [],
+  );
   // 未分类：固定末位、永远存在、直接挂会话（§1.3 / §1.6）。
-  const uncategorizedRow = projectRow(UNCATEGORIZED_PROJECT_KEY, [], memory, uncategorizedSessions, t);
+  const uncategorizedRow = projectRow(UNCATEGORIZED_PROJECT_KEY, [], memory, uncategorizedSessions, t, twoLevel);
 
   const flat = [];
   for (const project of projects) {
     flat.push(project);
     if (!project.expanded) continue;
+    // 两级模式：展开就是会话行本身。
+    if (project.flatSessions === true) {
+      flat.push(...project.sessions);
+      continue;
+    }
     for (const agent of project.agents) {
       flat.push(agent);
       if (agent.expanded) flat.push(...agent.sessions);
     }
   }
-  flat.push(uncategorizedRow);
-  if (uncategorizedRow.expanded) flat.push(...uncategorizedSessions);
+  // 验收：未分组只在真的有会话时出现；模型里仍保留这一行（语义/测试读它）。
+  if (uncategorizedSessions.length > 0) {
+    flat.push(uncategorizedRow);
+    if (uncategorizedRow.expanded) flat.push(...uncategorizedSessions);
+  }
 
   return Object.freeze({
     projects: Object.freeze(projects),
@@ -508,6 +599,9 @@ export function applyTreeFrame(sessions, frame) {
 function renderTreeSnapshot(h, sessions, memory, handlers) {
   const tree = buildSessionTree(sessions, {
     expanded: memory,
+    // 验收：壳里工作区只有两极（项目 → 会话），行序由拖动排序给出（缺省按打开时间）。
+    twoLevel: handlers !== null && typeof handlers === 'object' && handlers.twoLevel === true,
+    order: handlers !== null && typeof handlers === 'object' ? handlers.order ?? null : null,
     t: handlers !== null && typeof handlers === 'object' && typeof handlers.t === 'function' ? handlers.t : undefined,
   });
   return renderSessionTree(h, tree, handlers);
@@ -560,6 +654,45 @@ function mergeOptimisticRows(sessions, optimistic) {
 /** 展开记忆的落点：页面上是 localStorage；没有它（单测里 import 本模块）就退成内存表。 */
 function localStorageOf() {
   return typeof localStorage === 'undefined' ? null : localStorage;
+}
+
+/** 验收（拖动排序）：项目 → 会话的人工行序。按项目名分桶，DSH 的拖拽顺序就是这么落的。 */
+const TREE_ORDER_KEY = 'io-workbench.shell.tree-order';
+
+function readTreeOrder(storage) {
+  if (storage === null || typeof storage.getItem !== 'function') return {};
+  try {
+    const raw = storage.getItem(TREE_ORDER_KEY);
+    if (typeof raw !== 'string' || raw === '') return {};
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const order = {};
+    for (const project of Object.keys(parsed)) {
+      if (Array.isArray(parsed[project])) order[project] = parsed[project].filter((id) => typeof id === 'string');
+    }
+    return order;
+  } catch {
+    return {};
+  }
+}
+
+function writeTreeOrder(storage, order) {
+  if (storage === null || typeof storage.setItem !== 'function') return;
+  try {
+    storage.setItem(TREE_ORDER_KEY, JSON.stringify(order));
+  } catch {
+    // 写不进去就只用这一次的内存序，下一次开窗回到默认排序。
+  }
+}
+
+/** 与 `buildSessionTree` 的 orderedSessions 同一个判据：未固定（新会话）排前，其余按人工序。 */
+function orderedSessionIds(entries, pinned) {
+  return [...entries].sort((left, right) => {
+    const leftAt = pinned.indexOf(left.id);
+    const rightAt = pinned.indexOf(right.id);
+    const delta = (leftAt < 0 ? -1 : leftAt) - (rightAt < 0 ? -1 : rightAt);
+    return delta !== 0 ? delta : byOpenedAtDesc(left, right);
+  }).map((entry) => entry.id);
 }
 
 /**
@@ -746,7 +879,11 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
       void activateTreeSession(treeSeam, sessionId);
       // U36 B9：壳里会话页要跟着树的选中切 pane（写主机仍是上面那一条 `sessions.activate`；
       // 这里只是本地让日志模型把「当前会话」落到同一行，插件模式不传这个回调，行为不变）。
-      if (typeof props.onActivate === 'function') props.onActivate(sessionId);
+      if (typeof props.onActivate === 'function') {
+        // 第二参数是树这一侧的投影：模型还没收到这条会话时，槽里用它补一次 attach。
+        const entry = sessions.find((item) => item !== null && typeof item === 'object' && item.id === sessionId) ?? null;
+        props.onActivate(sessionId, entry);
+      }
     };
     const onToggle = (nodeKey) => {
       const tree = buildSessionTree(sessions, { expanded: memory });
@@ -766,6 +903,69 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
     const activeId = sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.active === true)?.id ?? null;
     // N3：乐观行（opening/error）并进树；真行一到（同 project+agent+name）就由它接管。
     const displaySessions = mergeOptimisticRows(sessions, optimistic);
+    // 验收（DSH 段头）：搜索会话——输入框开着且非空时，树只画命中的行。
+    const [treeSearchOpen, setTreeSearchOpen] = useState(false);
+    const [treeQuery, setTreeQuery] = useState('');
+    const treeQueryText = treeQuery.trim().toLowerCase();
+    const treeSearching = treeSearchOpen && treeQueryText !== '';
+    const shownSessions = treeSearching
+      ? displaySessions.filter((entry) => sessionMatchesQuery(entry, treeQueryText))
+      : displaySessions;
+    // 验收（两级工作区 + 拖动排序）：壳树只画「项目 → 会话」；人工行序按项目存本地。
+    const twoLevel = props !== null && typeof props === 'object' && props.twoLevel === true;
+    const [treeOrder, setTreeOrder] = useState(() => readTreeOrder(localStorageOf()));
+    const [draggingId, setDraggingId] = useState(null);
+    const [dragOverId, setDragOverId] = useState(null);
+    const reorderWithin = (draggedId, targetId) => {
+      const dragged = displaySessions.find((entry) => entry !== null && typeof entry === 'object' && entry.id === draggedId) ?? null;
+      const target = displaySessions.find((entry) => entry !== null && typeof entry === 'object' && entry.id === targetId) ?? null;
+      if (dragged === null || target === null) return;
+      const project = projectOf(dragged);
+      // 只在同一项目内排序：跨项目拖动没有语义（项目行自己按最近活动排）。
+      if (projectOf(target) !== project) return;
+      const current = orderedSessionIds(
+        displaySessions.filter((entry) => projectOf(entry) === project),
+        Array.isArray(treeOrder[project]) ? treeOrder[project] : [],
+      ).filter((id) => id !== draggedId);
+      const at = current.indexOf(targetId);
+      current.splice(at < 0 ? current.length : at, 0, draggedId);
+      const next = { ...treeOrder, [project]: current };
+      setTreeOrder(next);
+      writeTreeOrder(localStorageOf(), next);
+      setExpansionTick((value) => value + 1);
+    };
+    // 拖动只在壳的两级树、未搜索、未只读时开：搜索结果是临时子集，拖动没有落点。
+    const dragHandlers = twoLevel && !treeSearching && !readOnly
+      ? {
+        draggingId,
+        overId: dragOverId,
+        start: (sessionId, event) => {
+          setDraggingId(sessionId);
+          if (event !== null && typeof event === 'object' && event.dataTransfer !== null && typeof event.dataTransfer === 'object') {
+            event.dataTransfer.effectAllowed = 'move';
+            try { event.dataTransfer.setData('text/plain', sessionId); } catch { /* 老 WebView 忽略即可 */ }
+          }
+        },
+        over: (sessionId, event) => {
+          if (draggingId === null || draggingId === sessionId) return;
+          if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') event.preventDefault();
+          if (event !== null && typeof event === 'object' && event.dataTransfer !== null && typeof event.dataTransfer === 'object') {
+            event.dataTransfer.dropEffect = 'move';
+          }
+          if (dragOverId !== sessionId) setDragOverId(sessionId);
+        },
+        drop: (sessionId, event) => {
+          if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') event.preventDefault();
+          if (draggingId !== null && draggingId !== sessionId) reorderWithin(draggingId, sessionId);
+          setDraggingId(null);
+          setDragOverId(null);
+        },
+        end: () => {
+          setDraggingId(null);
+          setDragOverId(null);
+        },
+      }
+      : null;
     const renameState = renameEditor === null ? null : renameEditor.getSnapshot();
     // 编辑器出现的那一帧（`editing.key` 变化）之后把输入框全选一次（UI §4.5「输入框全选」）。
     // 放在 effect 里而不是渲染中：ref 挂上 DOM 之后才有 focus/select 可言。
@@ -775,7 +975,7 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
       return undefined;
     }, [renameState === null ? '' : renameState.editing?.key ?? '']);
     return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
-      renderTreeSnapshot(render, displaySessions, memory, {
+      renderTreeSnapshot(render, shownSessions, treeSearching ? SEARCH_EXPANDED_MEMORY : memory, {
         t,
         onSelect,
         onToggle,
@@ -787,6 +987,19 @@ export function createSessionTreeView({ React, render, rename = null, close = nu
           : null,
         shellTree: props !== null && typeof props === 'object' && props.shellTree === true,
         fillWidth: props !== null && typeof props === 'object' && props.fillWidth === true,
+        // 验收：壳里工作区对齐 DSH——项目 → 会话两极；行序来自拖动排序。
+        twoLevel: twoLevel && props !== null && typeof props === 'object' && props.shellTree === true,
+        order: treeOrder,
+        drag: dragHandlers,
+        // 验收：树头三键之一——搜索会话。开着时换成一个输入框，Esc 或 × 收起。
+        search: treeSearchOpen
+          ? {
+            value: treeQuery,
+            onChange: (next) => setTreeQuery(next),
+            onClose: () => { setTreeSearchOpen(false); setTreeQuery(''); },
+          }
+          : null,
+        onSearchOpen: () => setTreeSearchOpen(true),
         hostRunning: props.hostRunning,
         // B3：loading 时画 6 行骨架；crashed/host-stopped 时整树只读。
         skeleton,
@@ -932,12 +1145,36 @@ function uncatPruneHandlers(uncatController, props, bump) {
 // ---------------------------------------------------------------------------
 
 const TREE_STYLE = Object.freeze({
-  list: { display: 'flex', flexDirection: 'column', background: 'var(--sh-bg-1)', color: 'var(--sh-text-1)', font: 'var(--sh-font-12)' },
-  row: { display: 'flex', alignItems: 'center', gap: '6px', padding: '0 8px', background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--sh-text-1)', textAlign: 'left', width: '100%' },
+  // 树的底由外层给：DSH 插件里是宿主侧栏，壳里是 `.sh-sidebar` 的 --sh-bg-sidebar。
+  // 这里再铺一层 --sh-bg-1 会盖掉侧栏色（验收：深色要与 DSH 侧栏同底）。
+  list: { display: 'flex', flexDirection: 'column', background: 'transparent', color: 'var(--sh-text-1)', font: 'var(--sh-font-12)' },
+  // 底与悬停写在 `.sh-sidebar .sh-tree-row` 上（window.html）：行内 background 会盖住 :hover，
+  // 所以这里不许再写 background。DSH 侧栏的行本来就是透明的，去掉不影响插件形态。
+  row: { display: 'flex', alignItems: 'center', gap: '6px', padding: '0 8px', border: 'none', cursor: 'pointer', color: 'var(--sh-text-1)', textAlign: 'left', width: '100%' },
+  // 壳侧栏行首唯一的图标槽（DSH `.slot`）：16×20，箭头 / 文件夹 / 状态点都落在这一格。
+  slot: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '16px', height: '20px', color: 'var(--sh-text-3)' },
+  slotGlyph: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center' },
+  // 验收（两级工作区）：会话行首的来源徽标——小方块，颜色按来源分档（行内给色）。
+  originBadge: {
+    flex: '0 0 auto',
+    minWidth: '16px',
+    height: '16px',
+    padding: '0 5px',
+    borderRadius: '5px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    font: 'var(--sh-font-11)',
+    fontWeight: '700',
+    lineHeight: '16px',
+    letterSpacing: '.02em',
+    whiteSpace: 'nowrap',
+  },
   arrow: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '12px', height: '12px', color: 'var(--sh-text-3)' },
   icon: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '14px', height: '14px', color: 'var(--sh-text-2)' },
   // 树头图标键（历史 / 新建）：与行尾图标同一档尺寸，禁用态走灰字。
-  headButton: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '24px', height: '24px', padding: '0', border: 'none', borderRadius: '6px', background: 'transparent' },
+  // 壳侧栏树头图标键：DSH 段头右侧 28×28 的图标按钮（悬停底在 CSS 里，行内不写 background）。
+  headButton: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '28px', height: '28px', padding: '0', border: 'none' },
   label: { flex: '1', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   count: { color: 'var(--sh-text-3)', font: 'var(--sh-font-11)' },
   unreadDot: { width: '6px', height: '6px', borderRadius: '50%', background: 'var(--sh-accent)', flex: '0 0 auto' },
@@ -982,18 +1219,17 @@ function treeListStyle(fillWidth) {
 
 /** 树头图标键：壳里的「历史」「新建会话」。`data-sh-tree-action` 是既有截图/用例的钩子。 */
 function treeHeadButton(h, { key, action, label, title, enabled, onClick, children }) {
-  const titleText = typeof title === 'string' ? title : label;
   return h('button', {
     key,
     type: 'button',
     className: `sh-tree-head-btn sh-tree-${action}`,
-    title: titleText,
     'aria-label': label,
     'data-sh-tree-action': action,
     disabled: !enabled,
     style: {
       ...TREE_STYLE.headButton,
-      color: enabled ? 'var(--sh-accent)' : 'var(--sh-text-3)',
+      // DSH 段头图标：常态二级色，悬停一级色（CSS 里换），禁用三级色。
+      color: enabled ? 'var(--sh-text-2)' : 'var(--sh-text-3)',
       cursor: enabled ? 'pointer' : 'not-allowed',
     },
     onClick: () => { if (enabled) onClick(); },
@@ -1011,13 +1247,64 @@ function sessionDotColor(state) {
   return 'var(--sh-success)';
 }
 
+/**
+ * 验收：会话行的来源徽标（DSH 会话行的来源标识同职）——人工固定琥珀；agent 名按稳定
+ * 哈希分到四种令牌色里，鼠标悬停的 title 写全名。
+ */
+const ORIGIN_TONES = Object.freeze([
+  { bg: 'var(--sh-agent-soft)', fg: 'var(--sh-agent)' },
+  { bg: 'var(--sh-accent-soft)', fg: 'var(--sh-accent)' },
+  { bg: 'var(--sh-success-soft)', fg: 'var(--sh-success)' },
+  { bg: 'var(--sh-warn-soft)', fg: 'var(--sh-warn)' },
+]);
+
+// 来源徽标上只放两三个字符：常见智能体给固定短名，其它取前两个字母；
+// 全名永远在 title 里（验收：鼠标悬浮提示来自哪个智能体）。
+const AGENT_SHORT_NAMES = Object.freeze({
+  claude: 'CL',
+  codex: 'CX',
+  orca: 'OR',
+  dsh: 'DSH',
+  gemini: 'GM',
+  opencode: 'OC',
+  cursor: 'CU',
+  copilot: 'CP',
+  windsurf: 'WS',
+});
+
+function agentShortName(agent) {
+  const lower = agent.toLowerCase();
+  for (const key of Object.keys(AGENT_SHORT_NAMES)) {
+    if (lower === key || lower.startsWith(`${key}-`) || lower.startsWith(`${key}_`)) return AGENT_SHORT_NAMES[key];
+  }
+  return agent.slice(0, 2).toUpperCase();
+}
+
+function originBadgeOf(node, t) {
+  const openedBy = textValue(node.openedBy);
+  const agent = textValue(node.agent);
+  if (openedBy === 'human' || agent === '') {
+    return {
+      label: openedBy === 'human' ? t('treeOriginHuman') : t('agentSource'),
+      title: openedBy === 'human' ? t('humanSource') : t('agentSource'),
+      bg: 'var(--sh-human-soft)',
+      fg: 'var(--sh-human)',
+    };
+  }
+  let hash = 0;
+  for (let index = 0; index < agent.length; index += 1) hash = (hash * 31 + agent.charCodeAt(index)) >>> 0;
+  const tone = ORIGIN_TONES[hash % ORIGIN_TONES.length];
+  return { label: agentShortName(agent), title: agent, bg: tone.bg, fg: tone.fg };
+}
+
 function sourceBadge(openedBy, t) {
   return openedBy === 'human' ? t('humanSource') : t('agentSource');
 }
 
-function rowButton(h, { node, className, height, indent, selected, expanded, expandable, onClick, onDoubleClick, onKeyDown, style, children }) {
+function rowButton(h, { node, className, height, indent, selected, expanded, expandable, onClick, onDoubleClick, onKeyDown, style, children, shell, extra }) {
   return h('div', {
     className,
+    ...(extra ?? {}),
     // 树语义由每个节点自己的 `aria-expanded` 表达；普通行不冒充 treeitem
     // （交互语义归 P1 的键盘/无障碍卡，U25 只画行）。
     'data-sh-tree-row': node.nodeKey,
@@ -1027,7 +1314,9 @@ function rowButton(h, { node, className, height, indent, selected, expanded, exp
       ...TREE_STYLE.row,
       height: `${height}px`,
       paddingLeft: `${indent}px`,
-      ...(selected ? TREE_STYLE.selected : {}),
+      // 壳侧栏的选中与 DSH 同款：只换底色（走 `.sh-tree-selected` 的 CSS），没有强调竖条。
+      ...(selected && shell !== true ? TREE_STYLE.selected : {}),
+      ...(shell === true ? { font: 'var(--sh-font-14)' } : {}),
       ...(node.empty === true ? { color: 'var(--sh-text-3)', font: 'var(--sh-font-12)' } : {}),
       ...(style ?? {}),
     },
@@ -1067,11 +1356,29 @@ function renderSessionRow(h, node, handlers) {
   const shown = renameDisplayOf(node.session, pending === null ? null : { pending: true, name: pending.name });
   // 三个入口共用一个判据：传整份编辑器快照，保存中/编辑中一律不开（评审 N3）；只读时也不开。
   const canOpen = !readOnly && editing === null && canBeginRename(node.session, rename);
+  const shell = handlers.shellTree === true;
+  const metrics = treeMetricsOf(handlers);
+  const dotStyle = { ...TREE_STYLE.sessionDot, background: readOnly ? 'var(--sh-border-3)' : sessionDotColor(node.state) };
+  // 两级工作区：来源徽标在状态点之前；徽标颜色按 openedBy / agent 分档，title 写全名。
+  const origin = shell ? originBadgeOf(node, t) : null;
+  const drag = shell ? handlers.drag ?? null : null;
+  if (drag !== null && drag.draggingId === node.id) classes.push('sh-tree-dragging');
+  if (drag !== null && drag.overId === node.id && drag.draggingId !== node.id) classes.push('sh-tree-drop-target');
+  const dragProps = drag === null ? null : {
+    draggable: true,
+    onDragStart: (event) => drag.start(node.id, event),
+    onDragOver: (event) => drag.over(node.id, event),
+    onDrop: (event) => drag.drop(node.id, event),
+    onDragEnd: () => drag.end(),
+  };
   return rowButton(h, {
     node,
     className: classes.join(' '),
-    height: TREE_METRICS.sessionRow,
-    indent: 36,
+    height: metrics.sessionRow,
+    // 两级树里会话是项目的直接子行（DSH 的第二级），不再多缩一层 agent 位。
+    indent: shell ? (handlers.twoLevel === true ? metrics.agentIndent : metrics.sessionIndent) : 36,
+    extra: dragProps,
+    shell,
     selected: node.active,
     expandable: false,
     // 点击行 = 选中，同时清掉改名/关闭的失败竖条（UI §9.4「保留到该行下一次被点击」）。
@@ -1097,12 +1404,20 @@ function renderSessionRow(h, node, handlers) {
       ...(node.state === 'opening' ? { opacity: '0.7' } : {}),
     },
     children: [
-      h('span', {
-        key: 'dot',
-        className: 'sh-tree-dot',
-        // B3：只读时点一律灰（不再用绿/黄暗示还能操作）。
-        style: { ...TREE_STYLE.sessionDot, background: readOnly ? 'var(--sh-border-3)' : sessionDotColor(node.state) },
-      }),
+      // 壳侧栏行首：来源徽标 → 状态点（DSH 的 16×20 行首槽里）；
+      // DSH 形态保持原来的裸圆点。
+      ...(shell
+        ? [
+          h('span', {
+            key: 'origin',
+            className: 'sh-tree-origin',
+            'data-sh-tree-origin': node.agent !== '' ? node.agent : node.openedBy,
+            title: origin.title,
+            style: { ...TREE_STYLE.originBadge, background: origin.bg, color: origin.fg },
+          }, origin.label),
+          h('span', { key: 'slot', className: 'sh-tree-slot', style: TREE_STYLE.slot }, h('span', { key: 'dot', className: 'sh-tree-dot', style: dotStyle })),
+        ]
+        : [h('span', { key: 'dot', className: 'sh-tree-dot', style: dotStyle })]),
       editing === null
         ? renderSessionLabel(h, node, shown, canOpen ? () => handlers.onRename(node.id, shown.name) : undefined, t)
         : renderSessionLabelEditing(h, node, editing, handlers, t),
@@ -1116,7 +1431,6 @@ function renderSessionRow(h, node, handlers) {
           key: 'opening',
           className: 'sh-tree-open-pill',
           'data-sh-tree-opening': node.id,
-          title: node.hint === '' ? undefined : node.hint,
           style: { ...TREE_STYLE.pill, color: 'var(--sh-warn)' },
         }, node.hint === '' ? t('treeOpening') : t('treeOpeningWithHint', { hint: node.hint }))
         : null,
@@ -1125,22 +1439,20 @@ function renderSessionRow(h, node, handlers) {
           key: 'open-error',
           className: 'sh-tree-open-error',
           'data-sh-tree-open-error': node.id,
-          title: node.reason,
           style: { ...TREE_STYLE.pill, color: 'var(--sh-danger)' },
         }, node.reason)
         : null,
       // 未分类分支没有 agent 层，agent 名只能落在行上（UI §1.3）；有 agent 层时行上的
       // agent 已由上层写出来，不再重复一遍。agent 为空（投影里 agent 为 null）就不画徽标。
-      node.agent !== '' && handlers.showAgentBadge === true
+      node.agent !== '' && handlers.showAgentBadge === true && !shell
         ? h('span', {
           key: 'agent',
           className: 'sh-tree-agent-badge',
           'data-sh-tree-agent': node.agent,
-          title: node.agent,
           style: TREE_STYLE.agentBadge,
         }, node.agent)
         : null,
-      h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy, t)),
+      shell ? null : h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy, t)),
       node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
       // 行尾 ⋯：打开行菜单（重命名 / 关闭会话，UI §4.2 / §4.5 / §4.6，U28 收口 N1）。
       // closing 时禁用并给 tooltip；关闭中的乐观行同样不可点菜单（UI §4.6「中」）。
@@ -1152,7 +1464,6 @@ function renderSessionRow(h, node, handlers) {
         'data-sh-tree-menu': node.nodeKey,
         // closing 是终态路径，禁用；菜单项内部再按 canOpen / canClose 各自判；只读整行禁用。
         disabled: readOnly || !canRenameSession(node.session) || closePending,
-        title: canRenameSession(node.session) ? undefined : t('renameClosingTooltip'),
         style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
         onClick: (event) => {
           // 行点击是选中，⋯ 只处理自己的事：不让一次点击同时做两件事。
@@ -1167,7 +1478,6 @@ function renderSessionRow(h, node, handlers) {
         type: 'button',
         className: 'sh-tree-close',
         'aria-label': t('closeAction'),
-        title: t('closeAction'),
         'data-sh-tree-close': node.id,
         disabled: readOnly || closePending || !canCloseSession(node.session),
         style: { border: 'none', background: 'transparent', color: 'var(--sh-text-3)', cursor: 'pointer' },
@@ -1187,7 +1497,6 @@ function renderSessionLabel(h, node, shown, onDoubleClick = undefined, t = trans
   return h('span', {
     key: 'label',
     className: 'sh-tree-label',
-    title: prefix,
     'data-sh-rename-state': shown.pending ? 'pending' : (shown.failed ? 'failed' : 'idle'),
     // U27 收口 N6③：双击改名只认名称文本；`undefined` = 该行当前不可开（closing/保存中）。
     onDoubleClick,
@@ -1251,7 +1560,8 @@ function renderSessionMenu(h, node, handlers) {
     className: 'sh-tree-session-menu',
     'data-sh-tree-session-menu': node.id,
     style: {
-      marginLeft: '36px',
+      // 行菜单挂在会话行下面，左边跟着该行的起点走（壳里是 DSH 的 41px）。
+      marginLeft: handlers.shellTree === true ? `${treeMetricsOf(handlers).sessionIndent}px` : '36px',
       background: 'var(--sh-bg-2)',
       border: '1px solid var(--sh-border-2)',
       borderRadius: '6px',
@@ -1266,19 +1576,30 @@ function renderSessionMenu(h, node, handlers) {
 }
 
 function renderAgentRow(h, node, handlers) {
+  const shell = handlers.shellTree === true;
+  const metrics = treeMetricsOf(handlers);
+  const chevron = node.expandable
+    ? (node.expanded ? h(ChevronGlyph, { size: shell ? 16 : 12 }) : h(ChevronRightGlyph, { size: shell ? 16 : 12 }))
+    : null;
+  const lead = shell
+    ? h('span', { key: 'slot', className: 'sh-tree-slot', style: TREE_STYLE.slot }, chevron)
+    : [
+      h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, chevron),
+      h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, h(AgentGlyph, { size: 14 })),
+    ];
   return rowButton(h, {
     node,
-    className: 'sh-tree-row sh-tree-agent',
-    height: TREE_METRICS.agentRow,
-    indent: 22,
+    className: `sh-tree-row sh-tree-agent${node.active ? ' sh-tree-selected' : ''}`,
+    height: metrics.agentRow,
+    indent: shell ? metrics.agentIndent : 22,
+    shell,
     selected: node.active,
     expanded: node.expanded,
     expandable: node.expandable,
     onClick: () => { if (node.expandable) handlers.onToggle(node.nodeKey); },
     children: [
-      h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, node.expandable ? (node.expanded ? h(ChevronGlyph, { size: 12 }) : h(ChevronRightGlyph, { size: 12 })) : null),
-      h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, h(AgentGlyph, { size: 14 })),
-      h('span', { key: 'label', className: 'sh-tree-label', style: { ...TREE_STYLE.label, font: 'var(--sh-font-12-strong)' }, title: node.agent }, node.agent),
+      lead,
+      h('span', { key: 'label', className: 'sh-tree-label', style: { ...TREE_STYLE.label, font: shell ? 'var(--sh-font-14)' : 'var(--sh-font-12-strong)', color: shell ? 'var(--sh-text-2)' : 'var(--sh-text-1)' } }, node.agent),
       h('span', { key: 'count', className: 'sh-tree-count', style: TREE_STYLE.count }, String(node.count)),
       node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', style: TREE_STYLE.unreadDot }) : null,
     ],
@@ -1288,18 +1609,18 @@ function renderAgentRow(h, node, handlers) {
 function renderEmptyAgentRow(h, node, handlers) {
   // 0040：整树只读（主机崩溃/已停止）时「在此新建」也是写入口，跟着树头一起禁用。
   const disabled = handlers.readOnly === true;
+  const shell = handlers.shellTree === true;
+  const metrics = treeMetricsOf(handlers);
   return h('div', {
     className: 'sh-tree-row sh-tree-branch-empty',
     'data-sh-tree-row': node.nodeKey,
-    style: { ...TREE_STYLE.row, height: `${TREE_METRICS.agentRow}px`, paddingLeft: '36px', color: 'var(--sh-text-3)', font: 'var(--sh-font-12)' },
+    style: { ...TREE_STYLE.row, height: `${metrics.agentRow}px`, paddingLeft: shell ? `${metrics.sessionIndent}px` : '36px', color: 'var(--sh-text-3)', font: shell ? 'var(--sh-font-14)' : 'var(--sh-font-12)' },
   },
-    h('span', { key: 'text', style: TREE_STYLE.label }, `${node.emptyText} · `),
     h('button', {
       key: 'new',
       type: 'button',
       className: 'sh-tree-inline-new',
       'data-sh-tree-new': node.nodeKey,
-      title: disabled ? handlers.t('treeHostNotRunning') : undefined,
       disabled,
       style: { border: 'none', background: 'transparent', color: disabled ? 'var(--sh-text-3)' : 'var(--sh-accent)', cursor: disabled ? 'not-allowed' : 'pointer', font: 'var(--sh-font-12)', padding: '0' },
       onClick: () => { if (!disabled) handlers.onNewBranch(node.project, node.agent); },
@@ -1326,10 +1647,16 @@ export function renderSessionTree(h, tree, handlers = {}) {
     onNewSession: typeof handlers.onNewSession === 'function' ? handlers.onNewSession : noop,
     // 0040：只有壳侧栏槽会传 onHistory（DSH 树头不出现新入口，既有行为不变）。
     onHistory: typeof handlers.onHistory === 'function' ? handlers.onHistory : null,
+    // 验收（DSH 段头）：搜索会话的开关与输入状态；DSH 形态不传，树头保持原样。
+    search: handlers.search ?? null,
+    onSearchOpen: typeof handlers.onSearchOpen === 'function' ? handlers.onSearchOpen : null,
     // 0040：壳侧栏的树头用图标键（历史 / 新建）；DSH 树头保持原来的文字「+ 新建会话」。
     shellTree: handlers.shellTree === true,
     // 0040：壳侧栏里树根填满宽度；DSH 不传，保持固定 264。
     fillWidth: handlers.fillWidth === true,
+    // 验收（两级工作区）：项目 → 会话直挂；行序与拖动排序只在这一形态里生效。
+    twoLevel: handlers.twoLevel === true,
+    drag: handlers.drag ?? null,
     onMenu: typeof handlers.onMenu === 'function' ? handlers.onMenu : noop,
     onRename: typeof handlers.onRename === 'function' ? handlers.onRename : noop,
     // 点击行清掉改名/关闭失败竖条（UI §9.4「保留到该行下一次被点击」）、toast 的动作。
@@ -1365,6 +1692,7 @@ export function renderSessionTree(h, tree, handlers = {}) {
     t: typeof handlers.t === 'function' ? handlers.t : translateZh,
   };
   const t = bound.t;
+  const treeSize = treeMetricsOf(bound);
   const rows = [];
   // 树头（UI §4.2）：标题 + [历史] + [新建会话]。主机未运行或整树只读时入口禁用
   // （UI §4.4「主机未运行」/ §11.8 崩溃只读）。「历史」只在壳侧栏槽传入 `onHistory`
@@ -1373,29 +1701,81 @@ export function renderSessionTree(h, tree, handlers = {}) {
   const hostRunning = handlers.hostRunning !== false && !readOnly;
   const headTitle = h('span', {
     key: 'title',
-    style: { flex: '1', minWidth: '0', color: 'var(--sh-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  }, t('treeTitle'));
+    style: {
+      flex: '1',
+      minWidth: '0',
+      // DSH 段头标题：14px、三级色（DSH 形态保持原来的 12px 二级色）。
+      color: bound.shellTree ? 'var(--sh-text-3)' : 'var(--sh-text-2)',
+      font: bound.shellTree ? 'var(--sh-font-14)' : undefined,
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap',
+    },
+  }, t(bound.shellTree ? 'treeWorkspace' : 'treeTitle'));
+  // 验收（DSH 段头）：右侧三键——搜索会话 / 历史记录 / 新建项目；搜索开着时整行换成输入框。
+  const searchState = bound.search !== null && typeof bound.search === 'object' ? bound.search : null;
   const headChildren = [];
-  if (bound.shellTree) {
+  if (bound.shellTree && searchState !== null) {
+    headChildren.push(h('input', {
+      key: 'search-input',
+      type: 'text',
+      className: 'sh-tree-search-input',
+      'data-sh-tree-search-input': 'true',
+      value: searchState.value ?? '',
+      placeholder: t('treeSearchPlaceholder'),
+      'aria-label': t('treeSearch'),
+      autoFocus: true,
+      onChange: (event) => searchState.onChange(event?.target?.value ?? ''),
+      onKeyDown: (event) => { if (event?.key === 'Escape') searchState.onClose(); },
+      style: {
+        flex: '1',
+        minWidth: '0',
+        height: '28px',
+        padding: '0 8px',
+        border: 'var(--sh-hairline) solid var(--sh-border-3)',
+        borderRadius: 'var(--sh-radius-3)',
+        background: 'transparent',
+        color: 'var(--sh-text-1)',
+        font: 'var(--sh-font-14)',
+        outline: 'none',
+      },
+    }));
+    headChildren.push(treeHeadButton(h, {
+      key: 'search-close',
+      action: 'search-close',
+      label: t('treeSearchClose'),
+      enabled: true,
+      onClick: searchState.onClose,
+      children: h(CloseGlyph, { size: 14 }),
+    }));
+  } else if (bound.shellTree) {
+    if (typeof bound.onSearchOpen === 'function') {
+      headChildren.push(treeHeadButton(h, {
+        key: 'search',
+        action: 'search',
+        label: t('treeSearch'),
+        enabled: true,
+        onClick: bound.onSearchOpen,
+        children: h(SearchGlyph, { size: 16 }),
+      }));
+    }
     if (bound.onHistory !== null) {
       headChildren.push(treeHeadButton(h, {
         key: 'history',
         action: 'history',
         label: t('historyShort'),
-        title: hostRunning ? t('historyHeading') : t('treeHistoryUnavailable'),
         enabled: hostRunning,
         onClick: bound.onHistory,
-        children: h(HistoryGlyph, { size: 14 }),
+        children: h(HistoryGlyph, { size: 16 }),
       }));
     }
     headChildren.push(treeHeadButton(h, {
       key: 'new',
       action: 'new-session',
-      label: t('newSession'),
-      title: hostRunning ? t('newSession') : t('treeHostNotRunning'),
+      label: t('treeNewProject'),
       enabled: hostRunning,
       onClick: bound.onNewSession,
-      children: h(PlusGlyph, { size: 14 }),
+      children: h(FolderPlusGlyph, { size: 16 }),
     }));
   } else {
     // DSH 的树头保持原样：文字入口「+ 新建会话」（入口与文案都不变）。
@@ -1403,7 +1783,6 @@ export function renderSessionTree(h, tree, handlers = {}) {
       key: 'new',
       type: 'button',
       className: 'sh-tree-new',
-      title: hostRunning ? t('treeNewSession') : t('treeHostNotRunning'),
       'aria-label': t('treeNewSession'),
       'data-sh-tree-action': 'new-session',
       disabled: !hostRunning,
@@ -1414,9 +1793,18 @@ export function renderSessionTree(h, tree, handlers = {}) {
   rows.push(h('div', {
     key: 'sh-tree-head',
     className: 'sh-tree-head',
-    style: { display: 'flex', alignItems: 'center', gap: '6px', height: `${TREE_METRICS.header}px`, padding: '0 8px' },
+    // 壳侧栏段头（DSH `.sectionHeader`）：36px 高、左内边距 12、图标间距 4。
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      gap: bound.shellTree ? '4px' : '6px',
+      height: `${treeSize.header}px`,
+      // DSH 段头：标题左内边距 12，右侧图标几乎贴边（只留 4）。
+      padding: bound.shellTree ? '0 4px 0 12px' : '0 8px',
+    },
   },
-    headTitle,
+    // 搜索开着时输入框顶掉标题，左右只留一个 × 收起。
+    searchState !== null ? null : headTitle,
     ...headChildren,
   ));
   // B3：首帧基线未到（loading/connecting）画 6 行骨架，不落空态卡（空态只属于 `empty`）。
@@ -1426,7 +1814,7 @@ export function renderSessionTree(h, tree, handlers = {}) {
         key: `sh-tree-skeleton-${index}`,
         className: 'sh-tree-skeleton-row',
         'data-sh-tree-skeleton-row': String(index),
-        style: { height: `${TREE_METRICS.sessionRow}px`, paddingLeft: '36px', display: 'flex', alignItems: 'center', gap: '8px' },
+        style: { height: `${treeSize.sessionRow}px`, paddingLeft: bound.shellTree ? `${treeSize.sessionIndent}px` : '36px', display: 'flex', alignItems: 'center', gap: '8px' },
       },
         h('span', { key: 'dot', style: { width: '6px', height: '6px', borderRadius: '50%', background: 'var(--sh-border-3)', flex: '0 0 auto' } }),
         h('span', { key: 'bar', style: { height: '8px', width: `${64 + (index % 3) * 18}px`, borderRadius: '4px', background: 'var(--sh-bg-3)' } })));
@@ -1460,19 +1848,43 @@ export function renderSessionTree(h, tree, handlers = {}) {
     underUncategorized = node.type === 'uncategorized';
     const classes = ['sh-tree-row', node.type === 'uncategorized' ? 'sh-tree-uncategorized' : 'sh-tree-project'];
     if (node.active) classes.push('sh-tree-selected');
+    // 验收：未分组的图标与项目同一份文件夹素材（DSH 的文件夹标），不再用虚线框。
+    const projectIcon = h(ProjectGlyph, { size: 14 });
+    // 壳侧栏：DSH 的项目行只有一个 16px 槽——文件夹常驻，悬停换成展开三角（CSS 切显隐）；
+    // DSH 形态仍是「箭头 + 图标」两格。
+    const projectLead = bound.shellTree
+      ? h('span', { key: 'slot', className: 'sh-tree-slot', style: TREE_STYLE.slot },
+        node.expandable
+          ? [
+            h('span', {
+              key: 'chevron',
+              className: 'sh-tree-chevron',
+              style: TREE_STYLE.slotGlyph,
+            }, node.expanded ? h(ChevronGlyph, { size: 16 }) : h(ChevronRightGlyph, { size: 16 })),
+            h('span', {
+              key: 'folder',
+              className: 'sh-tree-folder',
+              style: TREE_STYLE.slotGlyph,
+            }, h(ProjectGlyph, { size: 16 })),
+          ]
+          : h('span', { key: 'folder', className: 'sh-tree-folder', style: TREE_STYLE.slotGlyph }, h(ProjectGlyph, { size: 16 })))
+      : [
+        h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, node.expandable ? (node.expanded ? h(ChevronGlyph, { size: 12 }) : h(ChevronRightGlyph, { size: 12 })) : null),
+        h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, projectIcon),
+      ];
     rows.push(rowButton(h, {
       node,
       className: classes.join(' '),
-      height: TREE_METRICS.projectRow,
-      indent: 8,
+      height: treeSize.projectRow,
+      indent: bound.shellTree ? treeSize.projectIndent : 8,
+      shell: bound.shellTree,
       selected: node.active,
       expanded: node.expanded,
       expandable: node.expandable,
       onClick: () => { if (node.expandable) bound.onToggle(node.nodeKey); },
       children: [
-        h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, node.expandable ? (node.expanded ? h(ChevronGlyph, { size: 12 }) : h(ChevronRightGlyph, { size: 12 })) : null),
-        h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, node.type === 'uncategorized' ? h(UncategorizedGlyph, { size: 14 }) : h(ProjectGlyph, { size: 14 })),
-        h('span', { key: 'label', className: 'sh-tree-label', style: { ...TREE_STYLE.label, font: 'var(--sh-font-13-strong)' }, title: node.label }, node.label),
+        projectLead,
+        h('span', { key: 'label', className: 'sh-tree-label', style: { ...TREE_STYLE.label, font: bound.shellTree ? 'var(--sh-font-14)' : 'var(--sh-font-13-strong)' } }, node.label),
         h('span', { key: 'count', className: 'sh-tree-count', style: TREE_STYLE.count }, String(node.count)),
         node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', style: TREE_STYLE.unreadDot }) : null,
         h('button', {
@@ -1504,30 +1916,19 @@ export function renderSessionTree(h, tree, handlers = {}) {
         onOpenArchive: bound.onUncatOpenArchive,
       }));
     }
-    // 项目下无 agent、未分类为空：一行固定的空态文案（§1.3 / §6.6）。
-    if (node.expanded && node.empty) {
-      rows.push(h('div', {
-        key: `${node.nodeKey}:empty`,
-        className: 'sh-tree-empty-line',
-        'data-sh-tree-empty': node.nodeKey,
-        style: { height: `${TREE_METRICS.agentRow}px`, paddingLeft: '22px', color: 'var(--sh-text-3)', font: 'var(--sh-font-12)', display: 'flex', alignItems: 'center' },
-      }, node.emptyText));
-    }
   }
   if (tree.empty) {
-    // 整树空态：卡片 + 唯一主按钮「新建会话」（§4.2 状态 / §6.6）。
+    // 整树空态：不写描述性字样，只留新建动作（入口与空态卡仍是同一个）。
     rows.push(h('div', {
       key: 'sh-tree-empty',
       className: 'sh-tree-empty',
       style: { padding: '16px 12px', display: 'grid', gap: '8px', color: 'var(--sh-text-2)', font: 'var(--sh-font-13)' },
     },
-      h('span', { key: 'title', style: { font: 'var(--sh-font-14-strong)', color: 'var(--sh-text-1)' } }, tree.emptyTitle),
       h('button', {
         key: 'new',
         type: 'button',
         className: 'sh-tree-empty-new',
         'data-sh-tree-action': 'new-session-empty',
-        title: hostRunning ? undefined : t('treeHostNotRunning'),
         disabled: !hostRunning,
         style: { justifySelf: 'start', border: 'none', background: 'transparent', color: hostRunning ? 'var(--sh-accent)' : 'var(--sh-text-3)', cursor: hostRunning ? 'pointer' : 'not-allowed', font: 'inherit', padding: '0' },
         onClick: () => { if (hostRunning) bound.onNewSession(); },
