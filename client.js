@@ -25471,21 +25471,20 @@ window.__ModuleLoader__.load({
         : NO_WORKBENCH_MODEL;
       const useSync = shellUseSync();
       const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
-      return h('span', {
-        className: 'sh-topbar-layout',
-        role: 'group',
-        'aria-label': t('layoutLabel'),
-        'data-sh-sidebar-pane-controls': 'true',
-      },
-        ['single', 'split-v', 'split-h'].map(layout => h('button', {
-          key: layout,
-          type: 'button',
-          className: 'sh-topbar-layout-btn',
-          'aria-label': t(layout === 'single' ? 'layoutSingle' : (layout === 'split-v' ? 'layoutSplitV' : 'layoutSplitH')),
-          'aria-pressed': logSnapshot.layout === layout ? 'true' : 'false',
-          'data-dsl-layout': layout,
-          onClick: () => logModel.setLayout(layout),
-        }, LayoutGlyph({ mode: layout, size: 15 }))));
+      const layout = logSnapshot.layout === 'split-v' || logSnapshot.layout === 'split-h'
+        ? logSnapshot.layout
+        : 'single';
+      // 验收：布局三键收成一个圆形键——点一下切下一档（单终端 → 左右分栏 → 上下分栏 → 单终端）。
+      const next = layout === 'single' ? 'split-v' : (layout === 'split-v' ? 'split-h' : 'single');
+      const layoutName = layout === 'single' ? t('layoutSingle') : (layout === 'split-v' ? t('layoutSplitV') : t('layoutSplitH'));
+      return h('button', {
+        type: 'button',
+        className: 'sh-layout-cycle',
+        'aria-label': `${t('layoutLabel')}：${layoutName}`,
+        'data-sh-sidebar-pane-cycle': 'true',
+        'data-sh-layout': layout,
+        onClick: () => logModel.setLayout(next),
+      }, LayoutGlyph({ mode: layout, size: 16 }));
     }
 
     /**

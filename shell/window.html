@@ -215,28 +215,6 @@
     .sh-topbar-toggle:hover { background: var(--sh-interactive-hover); color: var(--sh-text-1); }
     .sh-topbar-toggle:focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 1px; }
     .sh-topbar-pane-controls { display: flex; align-items: center; gap: var(--sh-space-4); }
-    .sh-topbar-layout {
-      display: inline-flex;
-      gap: var(--sh-space-1);
-      padding: var(--sh-space-1);
-      border: var(--sh-hairline) solid var(--sh-border-3);
-      border-radius: var(--sh-radius-2);
-      background: var(--sh-bg-2);
-    }
-    .sh-topbar-layout-btn {
-      display: inline-grid;
-      place-items: center;
-      width: 26px;
-      height: 26px;
-      padding: 0;
-      border: 0;
-      border-radius: var(--sh-radius-1);
-      background: transparent;
-      color: var(--sh-text-2);
-      cursor: pointer;
-    }
-    .sh-topbar-layout-btn:hover { background: var(--sh-bg-3); color: var(--sh-text-1); }
-    .sh-topbar-layout-btn[aria-pressed="true"] { background: var(--sh-bg-3); color: var(--sh-accent); }
     /* 验收：设置不再用图标，改成文字键「设置」。 */
     .sh-topbar-settings {
       display: inline-flex;
@@ -252,7 +230,6 @@
       cursor: pointer;
     }
     .sh-topbar-settings:hover { background: var(--sh-interactive-hover); color: var(--sh-text-1); }
-    .sh-topbar-layout-btn:focus-visible,
     .sh-topbar-settings:focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 1px; }
     /* 验收：桌面壳不再提供关闭主机的入口（顶栏 ⏻ 已删），窗口关闭仍走原来的原生确认。 */
     .sh-icon-btn {
@@ -519,12 +496,22 @@
       margin: 0;
       padding: 0;
     }
-    /* 与设备入口同一行：容器高度与圆角跟那枚 pill 对齐，不再是小一号的顶栏件。 */
-    .sh-sidebar-tools .sh-topbar-layout {
+    /* 验收：布局三键收成一枚圆形键，与设备入口同一行（同高 36px、圆形、同一块面）。 */
+    .sh-layout-cycle {
+      display: inline-grid;
+      place-items: center;
+      width: 36px;
       height: 36px;
-      padding: 0 var(--sh-space-2);
-      border-radius: var(--sh-radius-4);
+      padding: 0;
+      border: var(--sh-hairline) solid var(--sh-border-3);
+      border-radius: 50%;
+      background: var(--sh-bg-2);
+      color: var(--sh-text-2);
+      cursor: pointer;
+      transition: background var(--sh-dur-1) var(--sh-ease-out), color var(--sh-dur-1) var(--sh-ease-out);
     }
+    .sh-layout-cycle:hover { background: var(--sh-bg-3); color: var(--sh-text-1); }
+    .sh-layout-cycle:focus-visible { outline: 2px solid var(--sh-focus); outline-offset: 1px; }
     .sh-sidebar-tools:empty { display: none; }
     /* 侧栏收起/展开：宽度归零、内容整体收进去；拖动过的行内宽度用 !important 盖掉。 */
     body[data-sh-sidebar="collapsed"] .sh-sidebar {
