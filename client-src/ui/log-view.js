@@ -859,9 +859,10 @@ export const SSH_TERMINAL_CSS = `
   overflow: hidden;
   background: var(--dsw-alias-bg-layer-1);
 }
+/* 深色终端窗口跟 DSH 会话窗口同底：用宿主 base，而不是自造的近黑色。 */
 body[data-ds-dark-theme] .dsl-ssh-terminal,
 body[data-ds-dark-theme] .dsl-ssh-terminal-host {
-  background: #0f1115 !important;
+  background: var(--dsw-alias-bg-base, #0f1115) !important;
 }
 .dsl-ssh-terminal-host .xterm {
   width: 100%;

@@ -474,7 +474,8 @@ test('tree: uncategorized is always last and has no agent level', () => {
   // 未分类永远存在、永远末位（UI §1.6），空时也一样。
   const noUncategorized = buildSessionTree([projectedSession({ id: 'p1', project: 'alpha' })]);
   assert.deepEqual(noUncategorized.projects.map((node) => node.project), ['alpha']);
-  assert.equal(noUncategorized.flat.at(-1).type, 'uncategorized', '未分类空时也只是那一行');
+  // 验收：未分组只在有会话时出现在可见行序里；模型里仍保留这一行。
+  assert.equal(noUncategorized.flat.some((node) => node.type === 'uncategorized'), false, '未分组空时不画');
   assert.equal(noUncategorized.uncategorized.empty, true);
 
   // 项目的空白名同样落未分类（契约：空 project = 未分类），不会冒出一个叫 "" 的项目。

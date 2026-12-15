@@ -57,6 +57,21 @@
     else body.removeAttribute('data-ds-dark-theme');
   }
 
+  /**
+   * 验收修正：原生标题栏（Windows titleBarOverlay）跟着主题换底色和符号色。
+   * 只在 Electron 壳里有这条通道；截图/浏览器打开时静默跳过。
+   */
+  function syncTitleBar() {
+    try {
+      var api = window.ioWorkbench;
+      if (api !== null && api !== undefined && typeof api.titleBarTheme === 'function') {
+        api.titleBarTheme(resolved);
+      }
+    } catch (error) {
+      // 外观同步失败不影响页面本身的主题。
+    }
+  }
+
   /** 写文档根：data-sh-theme 是 isDshDarkTheme 的第一信号，color-scheme 管原生控件与滚动条。 */
   function apply() {
     resolved = resolveMode();
@@ -65,6 +80,7 @@
       root.style.colorScheme = resolved;
     }
     applyBody();
+    syncTitleBar();
   }
 
   function publish() {

@@ -12,7 +12,7 @@ import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { EVENT_NAMES } from '../../host/protocol.js';
 import { hasUncategorizedEntries } from '../model/history-browser-model.js';
 import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
-import { CloseGlyph, PlusGlyph, PowerGlyph, TerminalGlyph } from './glyphs.js';
+import { CloseGlyph, LayoutGlyph, NewChatGlyph, PlusGlyph, PowerGlyph, SettingsGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
 import { createNewSessionController, renderNewSessionSheet, selectedBranchOf } from './new-session.js';
 import { renderArchiveSheet, renderFilterSheet, renderHistoryBrowser, renderLogViewer, renderSettingsSheet } from './sheets.js';
@@ -110,8 +110,9 @@ export function renderDevicesPane(t, reusableDevices, logModel, options = {}) {
       h('span', { className: 'dsl-rail-subtitle' }, t('reusableDevices')),
     ),
     h('div', { className: 'dsl-rail-scroll', 'data-dsl-scroll': 'devices' },
+      // 验收：空态不写字——没有可用设备就什么都不画。
       list.length === 0
-        ? h('div', { className: 'dsl-history-empty' }, t('noDevices'))
+        ? null
         : h('div', { className: 'dsl-reusable-list' },
           list.map((entry) => renderDeviceRow(t, logModel, entry)),
         ),
@@ -595,13 +596,35 @@ function ShellSidebarTreeSlot(props) {
     hostRunning: view.hostRunning,
     // U36 B9：壳里点树行 = 把该会话落成日志模型的当前会话（P2 立即切 pane / 渲染 xterm），
     // 写主机仍走树里那一条 `sessions.activate`，不新增第二条写入路径。
-    onActivate: (sessionId) => { logModel.activateSession(sessionId); },
+    onActivate: (sessionId, projection) => {
+      // 树读 /events，日志模型只读 RPC：会话由别的窗口 / 插件打开时两边会同不上步。
+      // 点行先按模型现有记录激活。
+      if (logModel.activateSession(sessionId) !== false) return;
+      // 模型还没有这条记录：用树上的投影补一次 attach（同一份会话 id / 项目 / 传输），
+      // 否则刷新列表之前点行完全没反应。
+      if (projection !== null && typeof projection === 'object' && typeof logModel.attachSession === 'function') {
+        const raw = {
+          ...projection,
+          // 事件投影的 `project` 就是作用域键，normalizeSessionInfo 读的是 projectKey。
+          projectKey: typeof projection.projectKey === 'string' && projection.projectKey !== ''
+            ? projection.projectKey
+            : (typeof projection.project === 'string' ? projection.project : ''),
+        };
+        if (logModel.attachSession(raw) === true && logModel.activateSession(sessionId) !== false) return;
+      }
+      // 兜底：刷新一次主机列表再激活（会话由别的窗口建出来时走这条）。
+      void Promise.resolve(logModel.refreshSessions()).then(() => {
+        logModel.activateSession(sessionId);
+      });
+    },
     // N3（U26 L2）：乐观 opening 行有渲染消费者（树内先画后确认）。
     optimistic: newSessionSnapshot !== null && Array.isArray(newSessionSnapshot.optimistic)
       ? newSessionSnapshot.optimistic
       : [],
-    // U26：三个入口都落到同一个弹层；面板（会话页槽）负责把它画出来。
-    onNewSession: (sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, null, selectedBranchOf(sessions)); },
+    // 验收：树头的「新建会话」改用与 DSH 插件一致的内联草稿卡（挂在侧栏
+    // `shell.sidebar.sheet` 槽），不再开独立居中弹窗。分支行「在此新建」仍带
+    // 具体起点，继续走 P3（它需要 P3 的分支选择）。
+    onNewSession: () => { logModel.newSession(); },
     onNewBranch: (start, sessions) => { rememberTree(sessions); openShellNewSession(treeSeam, start); },
     // 0040：壳树头的「历史」入口 → 现有 P9 历史浏览器（与面板里的历史入口同一个模型方法）。
     // 只在壳槽传；DSH 的树头没有这个入口，行为不变。
@@ -646,42 +669,138 @@ export function ShellDevicesSlot(props) {
   const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
   if (useSync !== null) useSync(portModel.subscribe, portModel.getSnapshot);
   const devices = Array.isArray(logSnapshot.reusableDevices) ? logSnapshot.reusableDevices : [];
-  /**
-   * 拖动分割条：槽（`.sh-devices`，挂载点本身）的高度就是 §4.14 的那个尺寸。
-   * 拖动方向按「往上长」算（设备区在侧栏底部），夹在 120–320。
-   */
-  const startDrag = (event) => {
-    if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') event.preventDefault();
-    const grip = event !== null && typeof event === 'object' ? event.currentTarget : null;
-    const slot = grip !== null && grip !== undefined ? grip.parentElement?.parentElement ?? null : null;
-    if (slot === null || typeof slot.getBoundingClientRect !== 'function' || typeof document === 'undefined') return;
-    const bottom = slot.getBoundingClientRect().bottom;
-    const move = (moveEvent) => {
-      const next = Math.min(320, Math.max(120, bottom - moveEvent.clientY));
-      slot.style.height = `${next}px`;
-    };
-    const up = () => {
-      document.removeEventListener('mousemove', move);
-      document.removeEventListener('mouseup', up);
-    };
-    document.addEventListener('mousemove', move);
-    document.addEventListener('mouseup', up);
-  };
+  // 验收：设备区收进抽屉后不再有分割条与拖拽——抽屉的展开/收起归窗口骨架（host.mjs），
+  // 这里只负责把列表画进槽里，高度由 `.sh-device-panel` 给。
   return h('div', {
     className: 'sh-device-pane',
     'data-sh-devices-mounted': 'true',
-    style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: '0' },
+    style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: '0', overflow: 'hidden' },
   },
-    h('div', {
-      key: 'grip',
-      className: 'sh-device-grip',
-      title: t('resizeRail'),
-      'data-sh-device-grip': 'true',
-      // 颜色由 window.html 的 .sh-device-splitter 给；这里只管尺寸与光标（同一份外观）。
-      style: { flex: 'none', height: 'var(--sh-space-3)', cursor: 'row-resize' },
-      onMouseDown: startDrag,
-    }),
     renderDevicesPane(t, devices, logModel, { fill: true }));
+}
+
+/**
+ * 验收（侧栏重排）：DSH 式的「新会话」大按钮（`shell.sidebar.new` → `#sh-sidebar-new-slot`）。
+ * 与树头是同一个入口：打开侧栏里的内联草稿卡；主机未运行时禁用。
+ */
+export function ShellSidebarNewSession(props) {
+  const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
+  const logModel = props !== null && typeof props === 'object'
+    && props.logModel !== null && typeof props.logModel === 'object'
+    && typeof props.logModel.subscribe === 'function'
+    ? props.logModel
+    : NO_WORKBENCH_MODEL;
+  const newSessionSeam = props !== null && typeof props === 'object'
+    && props.connectionSeam !== null && typeof props.connectionSeam === 'object'
+    && typeof props.connectionSeam.events === 'function'
+    ? props.connectionSeam
+    : null;
+  const useSync = shellUseSync();
+  const wiring = newSessionSeam === null ? null : shellWiringOf(newSessionSeam);
+  const wiringSnapshot = useSync !== null && wiring !== null ? useSync(wiring.subscribe, wiring.getSnapshot) : null;
+  const view = shellViewOf(wiringSnapshot, t);
+  const disabled = view.hostRunning !== true;
+  return h('button', {
+    type: 'button',
+    className: 'sh-new-session-btn',
+    'data-sh-new-session': 'true',
+    'aria-label': t('newSession'),
+    disabled,
+    onClick: () => { if (!disabled) logModel.newSession(); },
+  },
+    NewChatGlyph({ size: 16 }),
+    h('span', null, t('shellNewSession')),
+  );
+}
+
+/**
+ * 验收：壳侧栏里的内联新建会话 / SSH 草稿卡（`shell.sidebar.sheet` → `#sh-sidebar-sheet-slot`）。
+ *
+ * 与 DSH 插件侧栏里的卡是同一份 `renderSessionCard`：端口选择会把稳定 ID 一并带进草稿，
+ * 不再像 P3 那样再要人填一遍。只渲染 `new-session` / `ssh-draft` 两种卡，已存在的会话
+ * 仍由树来画。
+ */
+export function ShellSidebarSheets(props) {
+  const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
+  const logModel = props !== null && typeof props === 'object'
+    && props.logModel !== null && typeof props.logModel === 'object'
+    && typeof props.logModel.subscribe === 'function'
+    ? props.logModel
+    : NO_WORKBENCH_MODEL;
+  const portModel = props !== null && typeof props === 'object'
+    && props.model !== null && typeof props.model === 'object'
+    && typeof props.model.subscribe === 'function'
+    ? props.model
+    : NO_MODEL;
+  const useSync = shellUseSync();
+  const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+  const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
+  const cards = Array.isArray(logSnapshot.sessionCards)
+    ? logSnapshot.sessionCards.filter(card => card.kind === 'new-session' || card.kind === 'ssh-draft')
+    : [];
+  if (cards.length === 0) return null;
+  return h('div', { className: 'sh-sidebar-cards', 'data-sh-sidebar-cards': 'true' },
+    cards.map(card => h('div', { key: card.cardId, className: 'sh-dsl-scope' },
+      renderSessionCard(t, logSnapshot, portSnapshot, logModel, card, false))));
+}
+
+/**
+ * 验收：壳侧栏底部的会话布局三键（`shell.sidebar.tools` → `#sh-sidebar-tools-slot`）。
+ * 从顶栏下移过来：单栏 / 上下分栏 / 左右分栏，语义与数据全走 logModel，和以前一样。
+ */
+export function ShellSidebarPaneTools(props) {
+  const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
+  const logModel = props !== null && typeof props === 'object'
+    && props.logModel !== null && typeof props.logModel === 'object'
+    && typeof props.logModel.subscribe === 'function'
+    ? props.logModel
+    : NO_WORKBENCH_MODEL;
+  const useSync = shellUseSync();
+  const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+  return h('span', {
+    className: 'sh-topbar-layout',
+    role: 'group',
+    'aria-label': t('layoutLabel'),
+    'data-sh-sidebar-pane-controls': 'true',
+  },
+    ['single', 'split-v', 'split-h'].map(layout => h('button', {
+      key: layout,
+      type: 'button',
+      className: 'sh-topbar-layout-btn',
+      'aria-label': t(layout === 'single' ? 'layoutSingle' : (layout === 'split-v' ? 'layoutSplitV' : 'layoutSplitH')),
+      'aria-pressed': logSnapshot.layout === layout ? 'true' : 'false',
+      'data-dsl-layout': layout,
+      onClick: () => logModel.setLayout(layout),
+    }, LayoutGlyph({ mode: layout, size: 15 }))));
+}
+
+/**
+ * 验收：壳顶栏的设置键（`shell.topbar.actions` → `#sh-topbar-actions`）。
+ * 不再用图标，换成中文「设置」二字；布局三键已下移到侧栏底部。
+ */
+export function ShellTopbarActions(props) {
+  const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
+  const logModel = props !== null && typeof props === 'object'
+    && props.logModel !== null && typeof props.logModel === 'object'
+    && typeof props.logModel.subscribe === 'function'
+    ? props.logModel
+    : NO_WORKBENCH_MODEL;
+  const useSync = shellUseSync();
+  const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+  return h('div', {
+    className: 'sh-topbar-pane-controls',
+    'data-sh-topbar-pane-controls': 'true',
+  },
+    h('button', {
+      type: 'button',
+      className: 'sh-topbar-settings',
+      'aria-label': logSnapshot.settingsOpen ? t('closeSettings') : t('settingsOpen'),
+      'aria-expanded': logSnapshot.settingsOpen ? 'true' : 'false',
+      'data-dsl-action': 'toggle-settings',
+      'data-sh-topbar-settings': 'true',
+      onClick: () => logModel.toggleSettings(),
+    }, t('shellSettings')),
+  );
 }
 
 /**
@@ -916,10 +1035,6 @@ function SerialLogPanel(props) {
     // B3：顶栏 chip 由接线状态驱动，不许永远停在「正在启动主机…」。
     if (shellChrome === null || shellSeam === null) return undefined;
     shellChrome.setHostChip(shellView.chipState, shellView.chipLabel);
-    // 0040：折叠键的标题也走同一个注入的 `t`（壳宿主只存字符串，不判语言）。
-    if (typeof shellChrome.setSidebarLabels === 'function') {
-      shellChrome.setSidebarLabels(t('collapseSidebar'), t('expandSidebar'));
-    }
     return undefined;
   }, [shellChrome, shellSeam, shellView.chipState, shellView.chipLabel, t]);
   const logRefs = useRefSafe(null);
@@ -1042,6 +1157,7 @@ function SerialLogPanel(props) {
     // 把容器下移到这一层，浮层本体留在它外面：其余弹层的行为不变，关主机那张卡回到视口居中。
     h('div', { className: 'dsl-panel-inner' },
     h('div', { className: appClasses.join(' ') },
+      // 验收：壳里布局/设置改由 `shell.topbar.actions` 槽画在顶栏，appbar 不再占终端一行。
       renderAppbar(t, logSnapshot, logModel, { showRailToggle: !shellTreeSeparate }),
       // U29：P0 顶栏 ⏻（UI §4.1 / F9 步 1）。`starting` 禁用；`error/stopped` 进 P12，不开 P6。
       // U33 B1：壳三段式挂载时 ⏻ 在 `shell.quit` 槽，这里不再画第二个。

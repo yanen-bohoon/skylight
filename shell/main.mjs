@@ -5,6 +5,7 @@ import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/
 import { readDiscovery, waitForHost } from '../app/launch.mjs';
 import { acquireInstance, buildHostSpawn, helloOnPipe, readLockFile } from '../app/lock.mjs';
 import { createHostBridge } from './bridge.mjs';
+import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.mjs';
 
 /**
  * 桌面壳的主进程（冻结契约 a00db21 §1、§2.1、§4.3、§4.8）。
@@ -71,6 +72,38 @@ export const WINDOW_ENTRY = Object.freeze({ POWER: 'power', WINDOW_CLOSE: 'windo
 export const WINDOW_CHANNEL = 'io-workbench:window';
 export const WINDOW_COMMAND_CHANNEL = 'io-workbench:window-command';
 export const WINDOW_COMMANDS = Object.freeze({ MINIMIZE: 'minimize', CLOSE: 'close' });
+
+/**
+ * 外观 → 原生标题栏（Windows titleBarOverlay）的通道。
+ *
+ * 白色系统标题栏是验收里被点名的那一条：窗口改成 `titleBarStyle: 'hidden'` 后，最小化/
+ * 最大化/关闭作为 overlay 画在自绘顶栏的右端；overlay 的底色/符号色只有主进程能设，
+ * 所以渲染层的 `shell/theme.js` 在每次落主题后把 `dark|light` 发过来，主进程按同一套
+ * `shell/tokens.mjs` 换色。它不是主机协议的一部分，也不携带任何主机动作名。
+ */
+export const TITLEBAR_THEME_CHANNEL = 'io-workbench:titlebar-theme';
+
+/** overlay 的底色只跟顶栏走，取当前色板的 `--sh-bg-sidebar`；符号色取二级文字。 */
+export function titleBarOverlayFor(theme) {
+  const palette = theme === 'light' ? SHELL_LIGHT_TOKENS : SHELL_TOKENS;
+  const titlebarHeight = Number.parseInt(SHELL_TOKENS['--sh-titlebar-h'], 10) || 48;
+  return {
+    color: palette['--sh-bg-sidebar'],
+    symbolColor: palette['--sh-text-2'],
+    // 比顶栏矮 1px：原生按钮不盖住顶栏底部那条发丝线。
+    height: Math.max(0, titlebarHeight - 1),
+  };
+}
+
+/** 主进程侧应用 overlay 配色；非 Windows / 不支持该 API 时静默跳过。 */
+function applyTitleBarOverlay(target, theme) {
+  if (target === null || typeof target?.setTitleBarOverlay !== 'function') return;
+  try {
+    target.setTitleBarOverlay(titleBarOverlayFor(theme));
+  } catch {
+    // 换色失败不影响窗口与主题本身。
+  }
+}
 
 /**
  * U36 B3：启动失败只有一条通道能把它送到 P12（`io-workbench:host-failed`，主进程 → 渲染层）。
@@ -489,6 +522,12 @@ export async function createElectronShell({
     );
   });
   const { app, BrowserWindow, ipcMain } = api;
+  /**
+   * 验收（2026-12-15）：关窗即退出应用并结束主机，**不弹确认**。
+   * 生产入口不注入 showConfirm；窗口 × 的 close 处理器自己收工，不再经过选择器。
+   * 这个缺省值只给仍会调 routeClose 的测试/旧入口一个不弹框的答案。
+   */
+  const closeWithoutAsking = async () => WINDOW_ROUTES.SHUTDOWN;
   // 0041 持久化：Chromium 的 localStorage 是批量落盘的，用户刚切完外观就退出时这一笔
   // 可能还在内存里；退出前同步刷一次 DOM storage，保证「重启保留」不取决于切完等了几秒。
   let storageFlushed = false;
@@ -516,7 +555,7 @@ export async function createElectronShell({
 
   const shell = createShellHost({
     argv,
-    showWindow: showConfirm,
+    showWindow: showConfirm ?? closeWithoutAsking,
     // 主机状态由壳自己记：`/events` 的 `shellPid/window` 与 `host.window.show` 的去抖都读它。
     shellStateProvider: live,
     // 冒烟/测试注入用的两个口子：生产时都不给，走下面的真实现。
@@ -528,13 +567,19 @@ export async function createElectronShell({
     }),
     spawnShell: spawnShell ?? (async () => {
       const window = new BrowserWindow({
-        width: 1440,
-        height: 900,
+        // 验收：默认窗口尺寸与 DSH 对齐（1280 × 820）；最小尺寸仍保留 1024 × 640。
+        width: 1280,
+        height: 820,
         minWidth: 1024,
         minHeight: 640,
-        backgroundColor: '#0E1013',
+        backgroundColor: SHELL_TOKENS['--sh-bg-0'],
         show: false,
         title: PRODUCT_NAME,
+        // 验收修正：Windows 上不要那条白色系统标题栏。保留原生窗口按钮（overlay），
+        // 配色由 titleBarOverlayFor 按当前主题给；其他平台维持原生的窗口框架。
+        ...(process.platform === 'win32'
+          ? { titleBarStyle: 'hidden', titleBarOverlay: titleBarOverlayFor('dark') }
+          : {}),
         // Windows 任务栏 / Alt-Tab 的位图图标（由 icon.svg 栅格化，见 scripts/generate-icon.mjs）。
         icon: fileURLToPath(new URL('./icon.png', import.meta.url)),
         webPreferences: {
@@ -548,24 +593,28 @@ export async function createElectronShell({
       window.setMenuBarVisibility?.(false);
       window.once('ready-to-show', () => window.show());
       window.on('closed', () => { windowOpen = false; });
-      // 窗口 × 走 P6：先问路由，`close` 才真关；`shutdown` 交给主机，`cancel` 什么都不做。
+      // 验收（2026-12-15）：窗口 × = 退出应用并结束主机，不弹确认。
+      // 先尽力让主机收工（最多等 3s，主机没应答也照关），再放行窗口关闭；
+      // 应用退出时装机的 before-quit 仍负责把待落盘的设置刷下去。
       let allowed = false;
-      // 窗口 × 走 P6：先问路由，`close` 才真关；`minimize` 收起；`shutdown` 已在路由里交给
-      // 渲染层的 P6（与 ⏻ 同一个状态机），这里只把窗口留在原地等它；`cancel` 什么都不做。
       window.on('close', (event) => {
         if (allowed) return;
         event.preventDefault();
-        void shell.routeClose().then((route) => {
-          if (route === WINDOW_ROUTES.CLOSE) {
-            allowed = true;
-            window.close();
-          } else if (route === WINDOW_ROUTES.MINIMIZE) {
-            window.minimize();
-          } else if (route === WINDOW_ROUTES.SHUTDOWN) {
-            // 渲染层已经打开了同一个确认：窗口留在原地，等它走完退出中 → `host.stopped` 再关。
-            warn('[shell] 窗口 × 选了「连主机一起关」：已交给渲染层的退出确认，等 host.stopped 后关窗');
+        void (async () => {
+          if (ready !== null) {
+            try {
+              await Promise.race([
+                shell.bridge().connect({ url: ready.url, token: ready.token })
+                  .rpc(HOST_SHUTDOWN_ACTION, {}, { client: 'shell' }),
+                new Promise((resolve) => { setTimeout(resolve, 3000); }),
+              ]);
+            } catch (error) {
+              warn(`[shell] 关窗时主机没能收工：${error?.message ?? error}`);
+            }
           }
-        });
+          allowed = true;
+          window.close();
+        })();
       });
       void window.loadFile(fileURLToPath(new URL('./window.html', import.meta.url)));
       return {
@@ -600,6 +649,13 @@ export async function createElectronShell({
     const name = command !== null && typeof command === 'object' ? command.command : command;
     if (name === WINDOW_COMMANDS.MINIMIZE) target.minimize?.();
     else if (name === WINDOW_COMMANDS.CLOSE) target.close?.();
+  });
+  // 渲染层每次落主题（启动与手动切换）都会发一条；overlay 跟着顶栏换底色/符号色。
+  ipcMain.on(TITLEBAR_THEME_CHANNEL, (_event, payload) => {
+    const liveWindow = shell.window();
+    const target = liveWindow !== null && typeof liveWindow === 'object' ? liveWindow.window ?? liveWindow : null;
+    const theme = payload !== null && typeof payload === 'object' ? payload.theme : payload;
+    applyTitleBarOverlay(target, theme === 'light' ? 'light' : 'dark');
   });
   /** `/events` 与两条数据面流：主进程连，帧按文本转给 preload（接缝只认 DOM 的字符串帧）。 */
   ipcMain.on('io-workbench:subscribe', (event, request) => {

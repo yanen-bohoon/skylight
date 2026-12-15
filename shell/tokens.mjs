@@ -8,45 +8,64 @@
 // `SHELL_LIGHT_TOKENS` 只覆盖浅色下需要换值的颜色、边框与阴影，浅色块由根上的
 // `data-sh-theme="light"` 选中。两套都不含 DSH 变量引用，桥只做 `--dsw-* → var(--sh-*)`。
 
-/** §7.1 颜色（深色，缺省）与 §7.2–§7.4 的尺寸 / 字阶 / 圆角 / 高度 / 布局。 */
+/**
+ * §7.1 颜色（深色，缺省）与 §7.2–§7.4 的尺寸 / 字阶 / 圆角 / 高度 / 布局。
+ *
+ * 2026-12-15 验收：深色槽位改为 DSH 深色的**实际色板**（取 `design-platform.css`）——
+ * bg-base/layer-1/2/3 = neutral-bluish 950/875/850/800，正文 50/300/400，边框 6/12/16/20%
+ * 白，业务色 deepseek-400，状态 green/amber/red 的 500/400 档；侧栏单独取
+ * `specific-sidebar-fill`（neutral-bluish-900）。尺寸/字阶/圆角/高度不变。
+ */
 export const SHELL_TOKENS = Object.freeze({
   /* 底色与文字 */
-  '--sh-bg-0': '#0E1013',
-  '--sh-bg-1': '#14161B',
-  '--sh-bg-2': '#1A1D24',
-  '--sh-bg-3': '#22262F',
-  '--sh-bg-4': '#2A2F3A',
-  '--sh-text-1': '#E7E9EC',
-  '--sh-text-2': '#A4AAB5',
-  '--sh-text-3': '#7C8290',
+  '--sh-bg-0': '#151517',
+  '--sh-bg-1': '#232324',
+  '--sh-bg-2': '#2C2C2E',
+  '--sh-bg-3': '#353638',
+  '--sh-bg-4': '#43454A',
+  /* 壳 chrome（顶栏 + 侧栏）共用底：DSH specific-sidebar-fill（neutral-bluish-900），
+     比 layer-1 更沉，顶栏与侧栏连成一块、看不出接缝。 */
+  '--sh-bg-sidebar': '#1B1B1C',
+  '--sh-text-1': '#F9FAFB',
+  /* 验收：产品名用纯白（浅色下换深字，白底才看得见）。 */
+  '--sh-text-brand': '#FFFFFF',
+  '--sh-text-2': '#CFD3D6',
+  '--sh-text-3': '#ADB2B8',
   '--sh-text-on-accent': '#FFFFFF',
-  /* 强调 / 状态 */
-  '--sh-accent': '#4C8DFF',
-  '--sh-accent-hover': '#6BA1FF',
-  '--sh-accent-soft': 'rgba(76,141,255,.14)',
-  '--sh-success': '#35C08A',
-  '--sh-success-ink': '#6FD9AF',
-  '--sh-success-soft': 'rgba(53,192,138,.14)',
-  '--sh-warn': '#E0A02A',
-  '--sh-warn-ink': '#EFC060',
-  '--sh-warn-soft': 'rgba(224,160,42,.14)',
-  '--sh-danger': '#F2555A',
-  '--sh-danger-ink': '#FF8A8E',
-  '--sh-danger-soft': 'rgba(242,85,90,.14)',
-  /* 来源徽标（agent 紫 / 人工琥珀） */
+  /* 强调 / 状态（DSH dark：deepseek-400 / green-500 / amber-500 / red-400） */
+  '--sh-accent': '#7AAAFF',
+  '--sh-accent-hover': '#5686FE',
+  '--sh-accent-soft': 'rgba(122,170,255,.14)',
+  '--sh-success': '#22C55E',
+  '--sh-success-ink': '#4ED17E',
+  '--sh-success-soft': 'rgba(34,197,94,.14)',
+  '--sh-warn': '#F59E0B',
+  '--sh-warn-ink': '#F7AD31',
+  '--sh-warn-soft': 'rgba(245,158,11,.14)',
+  '--sh-danger': '#F25A5A',
+  '--sh-danger-ink': '#F25A5A',
+  '--sh-danger-soft': 'rgba(242,90,90,.14)',
+  /* 来源徽标（agent 紫 / 人工琥珀）：DSH violet-400 / amber-400 */
   '--sh-agent': '#A78BFA',
   '--sh-agent-soft': 'rgba(167,139,250,.14)',
-  '--sh-human': '#E5A54B',
-  '--sh-human-soft': 'rgba(229,165,75,.14)',
+  '--sh-human': '#F7AD31',
+  '--sh-human-soft': 'rgba(247,173,49,.14)',
   /* 线、focus、遮罩：border-1..3 按 DSH 的 6/12/16%，border-l4 是第四个边框档 20%。 */
   '--sh-border-1': 'rgba(255,255,255,.06)',
   '--sh-border-2': 'rgba(255,255,255,.12)',
   '--sh-border-3': 'rgba(255,255,255,.16)',
   '--sh-border-l4': 'rgba(255,255,255,.20)',
-  '--sh-focus': 'rgba(76,141,255,.55)',
-  '--sh-scrim': 'rgba(0,0,0,.55)',
+  '--sh-focus': 'rgba(122,170,255,.55)',
+  '--sh-scrim': 'rgba(0,0,0,.50)',
+  /* 侧栏行/段头的悬停与选中底：DSH `interactive-bg-hover`（8% 白），比 bg-3 更轻。 */
+  '--sh-interactive-hover': 'rgba(255,255,255,.08)',
+  /* 选中会话行：DSH `interactive-bg-selected` 一档（比悬停实，不抢强调色）。 */
+  '--sh-interactive-selected': 'rgba(255,255,255,.12)',
 
   /* §7.2 字号阶梯（复合 `font` 值，含字族引用）。strong 统一 500，11px 行高 14。 */
+  /* 2026-12-15 侧栏 1:1 对齐 DSH：行文字 14/20 常规，品牌 18/24 常规 + .04em 字距。 */
+  '--sh-font-14': '400 14px/20px var(--sh-font-ui)',
+  '--sh-font-brand': '600 18px/24px var(--sh-font-ui)',
   '--sh-font-11': '500 11px/14px var(--sh-font-ui)',
   '--sh-font-12': '400 12px/18px var(--sh-font-ui)',
   '--sh-font-12-strong': '500 12px/18px var(--sh-font-ui)',
@@ -95,15 +114,16 @@ export const SHELL_TOKENS = Object.freeze({
   '--sh-ease-in-out': 'cubic-bezier(.4,0,.2,1)',
 
   /* §7.4 布局常量 */
-  '--sh-titlebar-h': '48px',
+  /* 2026-12-15 对齐 DSH 标题栏：40px（Windows logoRow 同高），侧栏段头 36、行 32、缩进 16。 */
+  '--sh-titlebar-h': '40px',
   '--sh-tabbar-h': '36px',
   '--sh-actionrow-h': '32px',
-  '--sh-sidebar-w': '264px',
-  '--sh-sidebar-header-h': '40px',
-  '--sh-row-project': '28px',
-  '--sh-row-agent': '26px',
-  '--sh-row-session': '26px',
-  '--sh-indent': '14px',
+  '--sh-sidebar-w': '302px',
+  '--sh-sidebar-header-h': '36px',
+  '--sh-row-project': '32px',
+  '--sh-row-agent': '32px',
+  '--sh-row-session': '32px',
+  '--sh-indent': '16px',
   '--sh-icon-1': '12px',
   '--sh-icon-2': '14px',
   '--sh-icon-3': '16px',
@@ -125,7 +145,9 @@ export const SHELL_LIGHT_TOKENS = Object.freeze({
   '--sh-bg-2': '#F7F8FA',
   '--sh-bg-3': '#F2F4F7',
   '--sh-bg-4': '#E9EDF2',
+  '--sh-bg-sidebar': '#FFFFFF',
   '--sh-text-1': '#1F2328',
+  '--sh-text-brand': '#1F2328',
   '--sh-text-2': '#4A5563',
   '--sh-text-3': '#667085',
   '--sh-text-on-accent': '#FFFFFF',
@@ -154,6 +176,8 @@ export const SHELL_LIGHT_TOKENS = Object.freeze({
   '--sh-border-l4': 'rgba(15,23,42,.16)',
   '--sh-focus': 'rgba(37,99,235,.55)',
   '--sh-scrim': 'rgba(0,0,0,.32)',
+  '--sh-interactive-hover': 'rgba(15,23,42,.06)',
+  '--sh-interactive-selected': 'rgba(15,23,42,.09)',
   /* 浅色 elevation 的描边用 border-l3（DSH 同口径），阴影仍取 3%–5%。 */
   '--sh-elevation-soft': '0 0 0 .5px var(--sh-border-3), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03)',
   '--sh-elevation-panel': '0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02)',

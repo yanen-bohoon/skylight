@@ -131,7 +131,7 @@ async function mountShell() {
   return { dom, window, host };
 }
 
-test('mount: the real shell window paints the tree, the session page and the quit control', async () => {
+test('mount: the real shell window paints the tree and the session page, with no host quit control', async () => {
   const mounted = await mountShell();
   const { window, host } = mounted;
   const document = window.document;
@@ -166,9 +166,9 @@ test('mount: the real shell window paints the tree, the session page and the qui
     assert.ok(contentSlot.querySelector('[data-dsl-pane="s1"]'), '内容区画出了该会话的页面');
     assert.equal(contentSlot.textContent.includes('正在启动主机…'), false, '内容区不再留着启动占位');
 
-    const quitSlot = document.querySelector('#sh-quit-slot');
-    assert.ok(quitSlot.querySelector('#sh-power'), '退出控件真的挂在 #sh-quit-slot');
-    assert.equal(quitSlot.querySelectorAll('#sh-power').length, 1, '静态 ⏻ 没有被再画一遍');
+    // 验收：桌面壳不再控制主机关闭——顶栏既没有退出控件，也不留空槽。
+    assert.equal(document.querySelector('#sh-quit-slot'), null, '顶栏退出控件的槽已随按钮一起删除');
+    assert.equal(document.querySelector('#sh-power'), null, '顶栏不再有 ⏻');
 
     // 顶栏 chip 由接线驱动（不再永远停在「正在启动主机…」）。
     assert.equal(document.querySelector('#sh-host-label').textContent, '运行中');
