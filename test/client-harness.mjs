@@ -559,6 +559,15 @@ export function sessionById(snapshot, id) {
  * 正好错过第 3 次采样（算出 2999.x ms → 返回 0），下一次采样要等到 4 s。这里按条件
  * 轮询，最多等 timeoutMs；超时返回最后一次读数，让调用方的断言照常红。
  */
+export async function waitFor(predicate, { timeout = 2000, step = 10 } = {}) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() >= deadline) throw new Error(`waitFor: timed out after ${timeout}ms`);
+    await new Promise((resolve) => { setTimeout(resolve, step); });
+  }
+}
+
 export async function waitForStreamSilent(booted, sessionId, minimumMs = 3000, timeoutMs = 6000) {
   const deadline = Date.now() + timeoutMs;
   let last = 0;

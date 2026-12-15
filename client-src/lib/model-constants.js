@@ -52,6 +52,12 @@ export const RESTORED_BANNER_TTL_MS = 8000;
 
 export const MAX_LOG_LINES = 2000;
 
+/**
+ * 新建会话对话框打开期间的端口轮询间隔：`ports.list` 每次直接枚举本机串口，
+ * 1.5 s 足够让新插入的 COM 口立即出现在下拉里，又不至于压宿主。
+ */
+export const PORT_POLL_INTERVAL_MS = 1500;
+
 // A flooded port must not repaint the pane on every frame: one publish per
 // interval keeps the click handler that disconnects the session reachable.
 export const DATA_NOTIFY_INTERVAL_MS = 100;

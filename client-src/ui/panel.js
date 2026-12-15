@@ -888,6 +888,17 @@ function SerialLogPanel(props) {
   const newSessionSnapshot = useSync !== null && shellNewSessionModel !== null
     ? useSync(shellNewSessionModel.subscribe, shellNewSessionModel.getSnapshot)
     : null;
+  const shellNewSessionOpen = newSessionSnapshot !== null && newSessionSnapshot.open === true;
+  // 壳的新建会话弹层与 DSH 的新建卡片共用同一份端口目录：弹层打开即刷新并轮询，
+  // 关掉弹层或面板卸载时停掉定时器（PortListModel 自己单飞，不会叠加请求）。
+  useEffectSafe(() => {
+    if (shellNewSessionModel === null || !shellNewSessionOpen) return undefined;
+    if (typeof portModel.refresh === 'function') void portModel.refresh();
+    if (typeof portModel.startPolling === 'function') portModel.startPolling();
+    return () => {
+      if (typeof portModel.stopPolling === 'function') portModel.stopPolling();
+    };
+  }, [shellNewSessionModel, shellNewSessionOpen, portModel]);
   // U33 B3：一份快照 → 一副画面（骨架 / 重连 / 崩溃 / 只读），面板与树不各自判状态组合。
   const shellView = shellViewOf(wiringSnapshot, t);
   useEffectSafe(() => {

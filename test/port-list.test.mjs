@@ -11,6 +11,7 @@ import {
   prepare,
   renderPanel,
   singleton,
+  waitFor,
 } from './client-harness.mjs';
 
 test('PortListModel refreshes ports through the seam action ports.list and normalizes the snapshot', async () => {
@@ -117,6 +118,33 @@ test('discovered ports stay out of the session list until the user creates a ses
   const values = select.props.children.map(option => option.props.value);
   assert.ok(values.includes('COM18'));
   assert.ok(values.includes('COM15'));
+});
+
+test('opening the new-session card refreshes ports so a newly plugged COM port enters the dropdown', async () => {
+  let ports = [DEFAULT_PORTS[0]];
+  let listCalls = 0;
+  const router = makeRouter({
+    'ports.list': () => {
+      listCalls += 1;
+      return { ok: true, value: { ports } };
+    },
+  });
+  const booted = await prepare(boot({ router }));
+  let { tree } = renderPanel(booted, 'zh');
+  actionButton(tree, 'new-session').props.onClick();
+  await waitFor(() => listCalls >= 2 && booted.model.getSnapshot().status === 'ready');
+
+  ports = [...DEFAULT_PORTS];
+  tree = renderPanel(booted, 'zh').tree;
+  actionButton(tree, 'new-session-com').props.onClick();
+  await waitFor(() => {
+    const nextTree = renderPanel(booted, 'zh').tree;
+    const select = findAll(nextTree, node => node.props?.['data-dsl-new-port-select'] === 'true')[0];
+    return select?.props.children.some(option => option.props?.value === 'COM15') === true;
+  });
+  assert.ok(listCalls >= 3, 'entering the COM step refreshes without pressing the manual refresh button');
+  booted.logModel.dispose();
+  booted.model.dispose();
 });
 
 test('a port without a friendly name remains selectable in the new-session card', async () => {

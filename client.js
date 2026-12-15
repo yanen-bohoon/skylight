@@ -2218,6 +2218,12 @@ window.__ModuleLoader__.load({
 
     const MAX_LOG_LINES = 2000;
 
+    /**
+     * 新建会话对话框打开期间的端口轮询间隔：`ports.list` 每次直接枚举本机串口，
+     * 1.5 s 足够让新插入的 COM 口立即出现在下拉里，又不至于压宿主。
+     */
+    const PORT_POLL_INTERVAL_MS = 1500;
+
     // A flooded port must not repaint the pane on every frame: one publish per
     // interval keeps the click handler that disconnects the session reachable.
     const DATA_NOTIFY_INTERVAL_MS = 100;
@@ -4317,11 +4323,23 @@ window.__ModuleLoader__.load({
           #snapshot = EMPTY_SNAPSHOT;
           #loadPorts;
           #now;
+          #setInterval;
+          #clearInterval;
+          #pollTimer = null;
+          #polling = false;
 
-          constructor(loadPorts, now = () => Date.now()) {
+          constructor(loadPorts, now = () => Date.now(), timers = null) {
             if (typeof loadPorts !== 'function') throw new TypeError('PortListModel needs a load function');
             this.#loadPorts = loadPorts;
             this.#now = now;
+            const injected = timers !== null && typeof timers === 'object' ? timers : null;
+            // 包一层闭包再调用：浏览器里定时器方法脱离 window 调用会抛 Illegal invocation。
+            this.#setInterval = injected !== null && typeof injected.setInterval === 'function'
+              ? (callback, ms) => injected.setInterval(callback, ms)
+              : (callback, ms) => (typeof setInterval === 'function' ? setInterval(callback, ms) : null);
+            this.#clearInterval = injected !== null && typeof injected.clearInterval === 'function'
+              ? (handle) => injected.clearInterval(handle)
+              : (handle) => { if (typeof clearInterval === 'function') clearInterval(handle); };
           }
 
           getSnapshot = () => this.#snapshot;
@@ -4383,9 +4401,29 @@ window.__ModuleLoader__.load({
             this.#publish({ ...this.#snapshot, selectedStableId: next });
           };
 
+          /** 对话框打开期间由模型启动：定时重拉端口目录，refresh 本身单飞，不会叠加请求。 */
+          startPolling = (intervalMs = PORT_POLL_INTERVAL_MS) => {
+            if (this.#disposed || this.#polling) return;
+            const ms = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : PORT_POLL_INTERVAL_MS;
+            this.#polling = true;
+            this.#pollTimer = this.#setInterval(() => {
+              if (this.#disposed || !this.#polling) return;
+              void this.refresh();
+            }, ms);
+            this.#pollTimer?.unref?.();
+          };
+
+          stopPolling = () => {
+            if (!this.#polling) return;
+            this.#polling = false;
+            if (this.#pollTimer !== null && this.#pollTimer !== undefined) this.#clearInterval(this.#pollTimer);
+            this.#pollTimer = null;
+          };
+
           dispose = () => {
             if (this.#disposed) return;
             this.#disposed = true;
+            this.stopPolling();
             this.#requestId += 1;
             this.#controller?.abort();
             this.#controller = null;
@@ -7243,6 +7281,9 @@ window.__ModuleLoader__.load({
           if (this.#sshProfileModel.canList) void this.refreshSshProfiles();
           this.#startSessionPolling();
           this.#startPresenceTicker();
+          if (this.#newSessionOpen && typeof this.#portModel.startPolling === 'function') {
+            this.#portModel.startPolling();
+          }
           this.#publish();
         }
         return () => {
@@ -7250,6 +7291,7 @@ window.__ModuleLoader__.load({
           if (this.#listeners.size === 0) {
             this.#stopSessionPolling();
             this.#stopPresenceTicker();
+            this.#stopPortPolling();
             if (this.#portUnsubscribe !== null) {
               this.#portUnsubscribe();
               this.#portUnsubscribe = null;
@@ -7261,12 +7303,24 @@ window.__ModuleLoader__.load({
       // ──── Ports and drafts ────────────────────────────────────────────────────────────
       refreshPorts = async () => {
         if (this.#disposed) return;
+        if (typeof this.#portModel.refresh !== 'function') return;
         await this.#portModel.refresh();
         if (this.#disposed) return;
         this.#syncPortDrafts();
         this.#ensureExpanded();
         this.#publish();
       };
+
+      /** 打开新建会话对话框时立刻拉一次端口，并在对话框停留期间保持轮询。 */
+      #refreshAndPollPorts() {
+        if (this.#disposed) return;
+        if (typeof this.#portModel.startPolling === 'function') this.#portModel.startPolling();
+        void this.refreshPorts();
+      }
+
+      #stopPortPolling() {
+        if (typeof this.#portModel.stopPolling === 'function') this.#portModel.stopPolling();
+      }
 
       refreshSessions = () => {
         if (this.#disposed) return Promise.resolve(null);
@@ -10025,6 +10079,7 @@ window.__ModuleLoader__.load({
         this.#cardLayout.touched = true;
         this.#activeCardId = NEW_SESSION_CARD_ID;
         this.#publish();
+        this.#refreshAndPollPorts();
         return NEW_SESSION_CARD_ID;
       };
 
@@ -10051,6 +10106,7 @@ window.__ModuleLoader__.load({
         this.#cardLayout.touched = true;
         this.#activeCardId = NEW_SESSION_CARD_ID;
         this.#publish();
+        this.#refreshAndPollPorts();
         return NEW_SESSION_CARD_ID;
       };
 
@@ -10060,6 +10116,7 @@ window.__ModuleLoader__.load({
         this.#newSessionStep = 'choose';
         this.#newSessionDraft = null;
         this.#draftStates.delete(NEW_SESSION_CARD_ID);
+        this.#stopPortPolling();
         if (this.#cardLayout.expandedId === NEW_SESSION_CARD_ID) {
           this.#cardLayout.expandedId = this.#activeSessionId ?? this.#firstCardId();
           this.#cardLayout.touched = this.#cardLayout.expandedId !== null;
@@ -10073,6 +10130,7 @@ window.__ModuleLoader__.load({
           this.#newSessionOpen = false;
           this.#newSessionStep = 'choose';
           this.#newSessionDraft = null;
+          this.#stopPortPolling();
           this.openSshLogin();
           return;
         }
@@ -10088,6 +10146,7 @@ window.__ModuleLoader__.load({
         this.#newSessionDraft = this.#defaultNewSessionDraft();
         this.#draftStates.delete(NEW_SESSION_CARD_ID);
         this.#publish();
+        this.#refreshAndPollPorts();
       };
 
       selectNewSessionPort = (value) => {
@@ -10161,6 +10220,7 @@ window.__ModuleLoader__.load({
             this.#newSessionStep = 'choose';
             this.#newSessionDraft = null;
             this.#draftStates.delete(NEW_SESSION_CARD_ID);
+            this.#stopPortPolling();
             this.#publish();
           }
           return result;
@@ -11449,6 +11509,7 @@ window.__ModuleLoader__.load({
         this.#sshProfileModel.dispose();
         this.#stopSessionPolling();
         this.#stopPresenceTicker();
+        this.#stopPortPolling();
         this.#listController?.abort();
         this.#listController = null;
         this.#listRequest = null;
@@ -25055,6 +25116,17 @@ window.__ModuleLoader__.load({
       const newSessionSnapshot = useSync !== null && shellNewSessionModel !== null
         ? useSync(shellNewSessionModel.subscribe, shellNewSessionModel.getSnapshot)
         : null;
+      const shellNewSessionOpen = newSessionSnapshot !== null && newSessionSnapshot.open === true;
+      // 壳的新建会话弹层与 DSH 的新建卡片共用同一份端口目录：弹层打开即刷新并轮询，
+      // 关掉弹层或面板卸载时停掉定时器（PortListModel 自己单飞，不会叠加请求）。
+      useEffectSafe(() => {
+        if (shellNewSessionModel === null || !shellNewSessionOpen) return undefined;
+        if (typeof portModel.refresh === 'function') void portModel.refresh();
+        if (typeof portModel.startPolling === 'function') portModel.startPolling();
+        return () => {
+          if (typeof portModel.stopPolling === 'function') portModel.stopPolling();
+        };
+      }, [shellNewSessionModel, shellNewSessionOpen, portModel]);
       // U33 B3：一份快照 → 一副画面（骨架 / 重连 / 崩溃 / 只读），面板与树不各自判状态组合。
       const shellView = shellViewOf(wiringSnapshot, t);
       useEffectSafe(() => {

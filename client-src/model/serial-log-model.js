@@ -370,6 +370,9 @@ export class SerialLogModel {
       if (this.#sshProfileModel.canList) void this.refreshSshProfiles();
       this.#startSessionPolling();
       this.#startPresenceTicker();
+      if (this.#newSessionOpen && typeof this.#portModel.startPolling === 'function') {
+        this.#portModel.startPolling();
+      }
       this.#publish();
     }
     return () => {
@@ -377,6 +380,7 @@ export class SerialLogModel {
       if (this.#listeners.size === 0) {
         this.#stopSessionPolling();
         this.#stopPresenceTicker();
+        this.#stopPortPolling();
         if (this.#portUnsubscribe !== null) {
           this.#portUnsubscribe();
           this.#portUnsubscribe = null;
@@ -388,12 +392,24 @@ export class SerialLogModel {
   // ──── Ports and drafts ────────────────────────────────────────────────────────────
   refreshPorts = async () => {
     if (this.#disposed) return;
+    if (typeof this.#portModel.refresh !== 'function') return;
     await this.#portModel.refresh();
     if (this.#disposed) return;
     this.#syncPortDrafts();
     this.#ensureExpanded();
     this.#publish();
   };
+
+  /** 打开新建会话对话框时立刻拉一次端口，并在对话框停留期间保持轮询。 */
+  #refreshAndPollPorts() {
+    if (this.#disposed) return;
+    if (typeof this.#portModel.startPolling === 'function') this.#portModel.startPolling();
+    void this.refreshPorts();
+  }
+
+  #stopPortPolling() {
+    if (typeof this.#portModel.stopPolling === 'function') this.#portModel.stopPolling();
+  }
 
   refreshSessions = () => {
     if (this.#disposed) return Promise.resolve(null);
@@ -3152,6 +3168,7 @@ toggleSession = (cardId) => {
     this.#cardLayout.touched = true;
     this.#activeCardId = NEW_SESSION_CARD_ID;
     this.#publish();
+    this.#refreshAndPollPorts();
     return NEW_SESSION_CARD_ID;
   };
 
@@ -3178,6 +3195,7 @@ toggleSession = (cardId) => {
     this.#cardLayout.touched = true;
     this.#activeCardId = NEW_SESSION_CARD_ID;
     this.#publish();
+    this.#refreshAndPollPorts();
     return NEW_SESSION_CARD_ID;
   };
 
@@ -3187,6 +3205,7 @@ toggleSession = (cardId) => {
     this.#newSessionStep = 'choose';
     this.#newSessionDraft = null;
     this.#draftStates.delete(NEW_SESSION_CARD_ID);
+    this.#stopPortPolling();
     if (this.#cardLayout.expandedId === NEW_SESSION_CARD_ID) {
       this.#cardLayout.expandedId = this.#activeSessionId ?? this.#firstCardId();
       this.#cardLayout.touched = this.#cardLayout.expandedId !== null;
@@ -3200,6 +3219,7 @@ toggleSession = (cardId) => {
       this.#newSessionOpen = false;
       this.#newSessionStep = 'choose';
       this.#newSessionDraft = null;
+      this.#stopPortPolling();
       this.openSshLogin();
       return;
     }
@@ -3215,6 +3235,7 @@ toggleSession = (cardId) => {
     this.#newSessionDraft = this.#defaultNewSessionDraft();
     this.#draftStates.delete(NEW_SESSION_CARD_ID);
     this.#publish();
+    this.#refreshAndPollPorts();
   };
 
   selectNewSessionPort = (value) => {
@@ -3288,6 +3309,7 @@ toggleSession = (cardId) => {
         this.#newSessionStep = 'choose';
         this.#newSessionDraft = null;
         this.#draftStates.delete(NEW_SESSION_CARD_ID);
+        this.#stopPortPolling();
         this.#publish();
       }
       return result;
@@ -4576,6 +4598,7 @@ toggleSession = (cardId) => {
     this.#sshProfileModel.dispose();
     this.#stopSessionPolling();
     this.#stopPresenceTicker();
+    this.#stopPortPolling();
     this.#listController?.abort();
     this.#listController = null;
     this.#listRequest = null;
