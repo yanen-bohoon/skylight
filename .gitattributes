@@ -118,3 +118,5 @@ deliverables/evidence/log-viewer-mutations-output.txt binary
 deliverables/evidence/log-viewer-npm-test.txt binary
 deliverables/evidence/npm-test-baseline.txt binary
 deliverables/evidence/npm-test-workspace.txt binary
+# electron-builder 的 Windows 图标（由 scripts/generate-icon.mjs 从 icon.svg 生成，多尺寸 PNG 条目）。
+build/*.ico binary

@@ -16,7 +16,9 @@
     "ensure-electron": "node scripts/ensure-electron.mjs",
     "postinstall": "node scripts/ensure-electron.mjs",
     "prestart": "node scripts/ensure-electron.mjs",
-    "start": "electron shell/main.mjs"
+    "start": "electron shell/main.mjs",
+    "pack:win": "electron-builder --win dir",
+    "dist:win": "electron-builder --win nsis"
   },
   "exports": {
     ".": "./index.js",
@@ -63,8 +65,52 @@
   },
   "devDependencies": {
     "electron": "44.12.2",
+    "electron-builder": "26.18.1",
     "jsdom": "^25.0.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
+  },
+  "build": {
+    "appId": "local.dsh-pane",
+    "productName": "dsh-pane",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "index.js",
+      "app/**/*",
+      "host/**/*",
+      "shell/**/*",
+      "client.js",
+      "locale/**/*",
+      "icon.svg"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/koffi/**/*",
+      "node_modules/@koromix/**/*",
+      "node_modules/@serialport/**/*",
+      "node_modules/serialport/**/*"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": false,
+      "createStartMenuShortcut": true,
+      "shortcutName": "dsh-pane",
+      "artifactName": "${productName}-${version}-setup.${ext}"
+    }
   }
 }
