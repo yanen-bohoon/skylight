@@ -261,7 +261,9 @@ test('serial.read: events mirror returned lines with normalized kinds and absolu
   const result = await call('serial.read', { sessionId: session.id });
   assert.equal(result.ok, true, JSON.stringify(result));
   const value = result.value;
-  assert.deepEqual(Object.keys(value).sort(), ['dropped', 'events', 'lineCount', 'nextCursor', 'text', 'totalLines']);
+  assert.deepEqual(Object.keys(value).sort(), ['dropped', 'events', 'lineCount', 'nextCursor', 'raw', 'text', 'totalLines']);
+  // §4.4：serial_read 只新增 raw 摘要；没有 raw 管线时如实报 disabled。
+  assert.deepEqual(value.raw, { available: false, reason: 'disabled' });
   assert.equal(value.totalLines, 5);
   assert.equal(value.lineCount, 5);
   assert.equal(value.dropped, 0);

@@ -24,7 +24,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const TOOL_NAMES = [
   'serial_status', 'serial_list', 'serial_open', 'serial_write', 'serial_read', 'serial_close',
-  'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait',
+  'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait', 'serial_raw_read',
 ];
 
 const TOOL_ACTIONS = {
@@ -39,6 +39,7 @@ const TOOL_ACTIONS = {
   ssh_close: protocol.ACTION_NAMES.SESSIONS[4], // sessions.close
   serial_flash: protocol.ACTION_NAMES.SERIAL[4], // serial.flash
   serial_wait: protocol.ACTION_NAMES.SERIAL[5], // serial.wait
+  serial_raw_read: protocol.ACTION_NAMES.SERIAL[6], // serial.raw.read
 };
 
 /** §4.7 表 1–9 加 v3 的 serial_flash / serial_wait；所有工具显式 `project` 排第一。 */
@@ -57,6 +58,7 @@ const TOOL_PARAMETERS = {
     'timeoutMs', 'waitForDeviceMs',
   ],
   serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs'],
+  serial_raw_read: ['project', 'sessionId', 'byteOffset', 'maxBytes'],
 };
 
 const REQUIRED = {
@@ -71,21 +73,22 @@ const REQUIRED = {
   ssh_close: ['project', 'sessionId'],
   serial_flash: ['project', 'action'],
   serial_wait: ['project'],
+  serial_raw_read: ['project', 'sessionId'],
 };
 
 const PROJECT = 'proj-A';
 
 const byName = () => new Map(face.TOOLS.map((tool) => [tool.name, tool]));
 
-test('tools: exactly 11 names in v3 order', () => {
-  assert.equal(face.TOOLS.length, 11);
+test('tools: exactly 12 names in v3 order', () => {
+  assert.equal(face.TOOLS.length, 12);
   assert.deepEqual(face.TOOLS.map((tool) => tool.name), TOOL_NAMES);
   assert.deepEqual([...face.TOOL_NAMES], TOOL_NAMES);
   assert.ok(Object.isFrozen(face.TOOLS));
   for (const tool of face.TOOLS) assert.equal(tool.inputSchema.type, 'object');
 });
 
-test('tools: required arrays and enums are identical to the frozen contract for all 11', () => {
+test('tools: required arrays and enums are identical to the frozen contract for all 12', () => {
   const tools = byName();
   for (const name of TOOL_NAMES) {
     const tool = tools.get(name);
@@ -94,7 +97,7 @@ test('tools: required arrays and enums are identical to the frozen contract for 
     for (const [key, property] of Object.entries(tool.inputSchema.properties)) {
       assert.equal(typeof property.type, 'string', `${name}.${key} must declare a type`);
     }
-    // 显式 project 必须是属性与 required 的第一项，所有 11 个工具一致。
+    // 显式 project 必须是属性与 required 的第一项，所有 12 个工具一致。
     assert.equal(Object.keys(tool.inputSchema.properties)[0], 'project', `${name} project must be first property`);
     assert.equal(tool.inputSchema.required[0], 'project', `${name} project must be first required`);
   }
@@ -370,6 +373,7 @@ test('map: each tool maps to the frozen host action', () => {
     ssh_close: 'sessions.close',
     serial_flash: 'serial.flash',
     serial_wait: 'serial.wait',
+    serial_raw_read: 'serial.raw.read',
   };
   assert.deepEqual({ ...face.TOOL_ACTIONS }, expected);
   assert.deepEqual({ ...TOOL_ACTIONS }, expected);
@@ -380,7 +384,8 @@ test('map: each tool maps to the frozen host action', () => {
   }
   assert.equal(face.TOOL_ACTIONS.serial_flash, protocol.ACTION_NAMES.SERIAL[4]);
   assert.equal(face.TOOL_ACTIONS.serial_wait, protocol.ACTION_NAMES.SERIAL[5]);
-  assert.equal(protocol.ACTION_NAMES.SERIAL.length, 6);
+  assert.equal(face.TOOL_ACTIONS.serial_raw_read, protocol.ACTION_NAMES.SERIAL[6]);
+  assert.equal(protocol.ACTION_NAMES.SERIAL.length, 7);
 });
 
 test('errors: mapping table is exact', () => {
@@ -425,22 +430,23 @@ test('errors: host-launch-failed never leaks to /rpc and host/start-failed never
   assert.doesNotMatch(JSON.stringify(rpcError), /host-launch-failed/);
 });
 
-test('tools: serial_flash and serial_wait are the only v3 additions; no raw tool exists', () => {
-  assert.equal(face.TOOLS.length, 11, 'MCP 面冻结在 11 个工具（9 旧 + serial_flash + serial_wait）');
-  assert.equal(face.TOOL_NAMES.length, 11);
-  assert.deepEqual([...face.TOOL_NAMES], TOOL_NAMES, '顺序：9 旧工具后追加 serial_flash、serial_wait');
+test('tools: serial_flash / serial_wait / serial_raw_read are the v3 additions in order', () => {
+  assert.equal(face.TOOLS.length, 12, 'MCP 面 12 个工具（9 旧 + serial_flash + serial_wait + serial_raw_read）');
+  assert.equal(face.TOOL_NAMES.length, 12);
+  assert.deepEqual([...face.TOOL_NAMES], TOOL_NAMES, '顺序：9 旧工具后追加 serial_flash、serial_wait，第二批追加 serial_raw_read');
 
-  // ① 名字层面：唯一的烧录形态工具是 serial_flash；没有原始字节导出工具。
+  // ① 名字层面：唯一的烧录形态工具是 serial_flash；唯一的原始字节导出工具是 serial_raw_read。
   const flashing = /flash|firmware|esptool|burn/i;
   assert.deepEqual(face.TOOL_NAMES.filter((name) => flashing.test(name)), ['serial_flash']);
   const rawish = /raw|bytes|hex/i;
-  assert.deepEqual(face.TOOL_NAMES.filter((name) => rawish.test(name)), [], '原始字节导出留给单元 B，本批没有工具名');
-  assert.ok(!face.TOOL_NAMES.includes('serial_raw_read'));
-  assert.ok(!face.TOOL_NAMES.includes('serial.raw.read'));
+  assert.deepEqual(face.TOOL_NAMES.filter((name) => rawish.test(name)), ['serial_raw_read'], '原始字节导出只有 serial_raw_read');
+  assert.ok(face.TOOL_NAMES.includes('serial_raw_read'));
+  assert.ok(!face.TOOL_NAMES.includes('serial.raw.read'), '工具名不用动作名');
 
-  // ② 动作层面：serial.flash 只映射给 serial_flash，serial.wait 只映射给 serial_wait；无 raw 动作。
+  // ② 动作层面：serial.flash / serial.wait / serial.raw.read 各自一一映射。
   const flashAction = protocol.ACTION_NAMES.SERIAL[4];
   const waitAction = protocol.ACTION_NAMES.SERIAL[5];
+  const rawAction = protocol.ACTION_NAMES.SERIAL[6];
   assert.deepEqual(
     Object.entries(face.TOOL_ACTIONS).filter(([, action]) => action === flashAction).map(([name]) => name),
     ['serial_flash'],
@@ -449,11 +455,15 @@ test('tools: serial_flash and serial_wait are the only v3 additions; no raw tool
     Object.entries(face.TOOL_ACTIONS).filter(([, action]) => action === waitAction).map(([name]) => name),
     ['serial_wait'],
   );
-  assert.equal(protocol.ACTION_NAMES.SERIAL.length, 6, 'serial 动作只有 6 个，没有 serial.raw.read');
-  assert.ok(!protocol.ACTION_LIST.includes('serial.raw.read'));
+  assert.deepEqual(
+    Object.entries(face.TOOL_ACTIONS).filter(([, action]) => action === rawAction).map(([name]) => name),
+    ['serial_raw_read'],
+  );
+  assert.equal(protocol.ACTION_NAMES.SERIAL.length, 7, 'serial 动作 7 个（第二批追加 serial.raw.read）');
+  assert.ok(protocol.ACTION_LIST.includes('serial.raw.read'));
   assert.deepEqual({ ...face.TOOL_ACTIONS }, TOOL_ACTIONS);
 
-  // ③ 参数层面：烧录字段只出现在 serial_flash；任何工具都不带原始字节字段。
+  // ③ 参数层面：烧录字段只出现在 serial_flash；参数 schema 不带内联原始字节字段。
   const flashFieldNames = ['action', 'portPath', 'firmwarePath', 'offset', 'expectedChip'];
   for (const tool of face.TOOLS) {
     for (const field of flashFieldNames) {
@@ -464,10 +474,10 @@ test('tools: serial_flash and serial_wait are the only v3 additions; no raw tool
   const rawFieldNames = ['raw', 'rawBytes', 'encoding', 'bytes', 'hex', 'base64'];
   for (const tool of face.TOOLS) {
     for (const field of rawFieldNames) {
-      assert.ok(!Object.hasOwn(tool.inputSchema.properties, field), `${tool.name} 不许带原始字节字段 ${field}`);
+      assert.ok(!Object.hasOwn(tool.inputSchema.properties, field), `${tool.name} 不许带内联原始字节字段 ${field}`);
     }
   }
-  // 参数映射：serial_flash / serial_wait 的字段同名透传，project 映射为 projectKey。
+  // 参数映射：serial_flash / serial_wait / serial_raw_read 的字段同名透传，project 映射为 projectKey。
   const flashRpc = face.rpcRequest('serial_flash', {
     project: PROJECT, action: 'plan', firmwarePath: 'C:\\build\\app.bin', offset: '0x10000', verify: false,
   });
@@ -481,6 +491,13 @@ test('tools: serial_flash and serial_wait are the only v3 additions; no raw tool
   assert.deepEqual(waitRpc, {
     action: 'serial.wait',
     params: { projectKey: PROJECT, sessionId: 'serial-1', event: 'offline', afterCursor: 3, timeoutMs: 1000 },
+  });
+  const rawRpc = face.rpcRequest('serial_raw_read', {
+    project: PROJECT, sessionId: 'serial-1', byteOffset: 1024, maxBytes: 4096,
+  });
+  assert.deepEqual(rawRpc, {
+    action: 'serial.raw.read',
+    params: { projectKey: PROJECT, sessionId: 'serial-1', byteOffset: 1024, maxBytes: 4096 },
   });
 });
 
@@ -541,13 +558,13 @@ test('init: serverInfo.version is 0.3.0, protocolVersion is still a date string,
   assert.match(face.INSTRUCTIONS, /serial_status[^.]*own project/i, 'instructions 必须写明 serial_status 只返回本项目会话');
   assert.match(face.INSTRUCTIONS, /ssh_exec[^.]*stdout/i, 'instructions 必须写明 ssh_exec 返回真实 stdout');
   assert.match(face.INSTRUCTIONS, /exitCode/i, 'instructions 必须点名 exitCode');
-  // v3：显式 project、serial_read events、serial_flash、serial_wait，且不出现 raw 工具。
+  // v3：显式 project、serial_read events、serial_flash、serial_wait；第二批 serial_raw_read。
   assert.match(face.INSTRUCTIONS, /explicit project/i);
   assert.match(face.INSTRUCTIONS, /serial_read[^.]*events/i);
   assert.match(face.INSTRUCTIONS, /serial_flash[^.]*verify/i);
   assert.match(face.INSTRUCTIONS, /serial_wait[^.]*presence/i);
   assert.match(face.INSTRUCTIONS, /never creates/i);
-  assert.doesNotMatch(face.INSTRUCTIONS, /serial_raw_read|raw bytes|raw byte/i);
+  assert.match(face.INSTRUCTIONS, /serial_raw_read[^.]*base64/i, 'instructions 必须写明 serial_raw_read 返回 base64 原始字节');
 });
 
 /* ─────────────────────── 结果字段：会话投影穿过 MCP 面 ─────────────────────── */
@@ -624,7 +641,7 @@ test('results: entries carry sessionType and keep kind as the chip class', async
 });
 
 test('errors: cli/* never appears in an MCP result', async () => {
-  // D4：`cli/*` 只属于 CLI 桥；11 个工具都走主机动作，失败码只能是主机域码。
+  // D4：`cli/*` 只属于 CLI 桥；12 个工具都走主机动作，失败码只能是主机域码。
   assert.doesNotMatch(readFileSync(path.join(ROOT, 'host/mcp-face.js'), 'utf8'), /['"`]cli\//, '工具面不许出现 cli/* 字面量');
   const { call } = mcpHarness({}); // 服务全缺席：每个动作都会给出最直接的失败码
   const validArgs = {
@@ -639,6 +656,7 @@ test('errors: cli/* never appears in an MCP result', async () => {
     ssh_close: { sessionId: 's1' },
     serial_flash: { action: 'probe' },
     serial_wait: { sessionId: 's1' },
+    serial_raw_read: { sessionId: 's1' },
   };
   for (const name of TOOL_NAMES) {
     const result = await call(name, validArgs[name]);
@@ -693,7 +711,7 @@ test('results: ssh_exec returns stdout, stderr:\'\', exitCode, exitCodeKnown', a
 });
 
 test('requests: project is explicit on every tool, identity fields never pass through', async () => {
-  // §5.4.1：11 个工具都显式必填 project；projectKey/agent/scope 永不暴露为工具参数。
+  // §5.4.1：12 个工具都显式必填 project；projectKey/agent/scope 永不暴露为工具参数。
   for (const tool of face.TOOLS) {
     assert.ok(Object.hasOwn(tool.inputSchema.properties, 'project'), `${tool.name} 必须声明 project`);
     assert.ok(tool.inputSchema.required.includes('project'), `${tool.name} 必须必填 project`);
@@ -800,7 +818,7 @@ test('http: /mcp tools/list equals the proxy\'s', async (t) => {
   assert.deepEqual(body.result.tools.map((tool) => tool.name), [...face.TOOL_NAMES]);
   assert.ok(body.result.tools.some((tool) => tool.name === 'serial_flash'), 'serial_flash 是 MCP 工具');
   assert.ok(body.result.tools.some((tool) => tool.name === 'serial_wait'), 'serial_wait 是 MCP 工具');
-  assert.ok(!body.result.tools.some((tool) => tool.name === 'serial_raw_read'), '本批没有 raw 工具');
+  assert.ok(body.result.tools.some((tool) => tool.name === 'serial_raw_read'), 'serial_raw_read 是 MCP 工具');
 });
 
 test('http: /mcp without a token answers host/unauthorized with HTTP 401, and so does a wrong token', async (t) => {
@@ -825,7 +843,7 @@ test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t
 
   // ① 协议错误：未知工具在 stdio 与 HTTP 都是 -32602（工具名不落适配层）。
   const unknownTool = await (await postMcp(url, {
-    jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'serial_raw_read', arguments: {} },
+    jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'serial_raw_export', arguments: {} },
   }, token)).json();
   assert.equal(unknownTool.error.code, -32602);
 

@@ -764,12 +764,12 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
       registryNames: Object.keys(ACTION_PARAMS),
     }),
     [],
-    '40 个动作 / 15 个事件：登记表与协议表一一对应，不增不减、不重名',
+    '41 个动作 / 15 个事件：登记表与协议表一一对应，不增不减、不重名',
   );
-  // §4.4 的族分布 A3 + B6 + C6 + D8 + E6 + F11，与协议表里的声明顺序一致
+  // §4.4 的族分布 A3 + B6 + C7 + D8 + E6 + F11，与协议表里的声明顺序一致
   assert.deepEqual(
     Object.keys(ACTION_NAMES).map((family) => ACTION_NAMES[family].length),
-    [3, 6, 6, 8, 6, 11],
+    [3, 6, 7, 8, 6, 11],
     '动作族分布偏了：§4.4 的 A–F 六段',
   );
   // 登记表按协议表的顺序落，动作名一个字都不在 actions.js 里重写

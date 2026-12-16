@@ -228,7 +228,7 @@ test('entry: 非法 --shell 值一行 stderr 说清合法值，退出码 1，不
   assert.equal(await discoveryIn(home), null, '非法开关不许启动主机，也不许发通告');
 });
 
-test('proxy: mcp/proxy.mjs 冷启动拉起真主机，11 个工具、serial_status 报 host.running:true', { timeout: 40_000 }, async (t) => {
+test('proxy: mcp/proxy.mjs 冷启动拉起真主机，12 个工具、serial_status 报 host.running:true', { timeout: 40_000 }, async (t) => {
   const home = await tempHome(t, 'proxy');
   const { child, tail } = startChild(t, {
     file: 'mcp/proxy.mjs',
@@ -265,8 +265,8 @@ test('proxy: mcp/proxy.mjs 冷启动拉起真主机，11 个工具、serial_stat
   assert.equal(listed.id, 2);
   assert.deepEqual(
     listed.result.tools.map((tool) => tool.name).sort(),
-    ['serial_close', 'serial_flash', 'serial_list', 'serial_open', 'serial_read', 'serial_status', 'serial_wait', 'serial_write', 'ssh_close', 'ssh_exec', 'ssh_open'],
-    '工具表只有 11 个，且与 host/mcp-face.js 同名',
+    ['serial_close', 'serial_flash', 'serial_list', 'serial_open', 'serial_raw_read', 'serial_read', 'serial_status', 'serial_wait', 'serial_write', 'ssh_close', 'ssh_exec', 'ssh_open'],
+    '工具表只有 12 个，且与 host/mcp-face.js 同名',
   );
 
   send({

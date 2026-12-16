@@ -65,7 +65,7 @@ import { WebSocket } from 'ws';
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** §4.4 A3 + B6 + C6 + D8 + E6 + F11 = 40（v3 第一批追加 serial.wait）。 */
+/** §4.4 A3 + B6 + C7 + D8 + E6 + F11 = 41（v3 第一批追加 serial.wait，第二批追加 serial.raw.read）。 */
 const SPEC_ACTION_NAMES = Object.freeze([
   // A. 主机与生命周期（3）
   'host.status',
@@ -78,13 +78,14 @@ const SPEC_ACTION_NAMES = Object.freeze([
   'sessions.rename',
   'sessions.close',
   'sessions.retry',
-  // C. 串口（6）
+  // C. 串口（7）
   'serial.open',
   'serial.write',
   'serial.read',
   'serial.snapshot',
   'serial.flash',
   'serial.wait',
+  'serial.raw.read',
   // D. SSH（8）
   'ssh.open',
   'ssh.write',
@@ -150,6 +151,8 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['sessionId', 'string', false], ['stableId', 'string', false], ['event', 'string', false],
     ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false]],
+  // §4.4 C（v3 第二批）：byteOffset 是 raw.bin 文件偏移，maxBytes 1..1048576。
+  'serial.raw.read': [['sessionId', 'string', true], ['byteOffset', 'integer', false], ['maxBytes', 'integer', false]],
   'ssh.open': [['host', 'string', false], ['port', 'integer', false], ['user', 'string', false],
     ['identityFile', 'string', false], ['password', 'string', false], ['profileId', 'string', false],
     ['managedKey', 'boolean', false], ['name', 'string', false]],
@@ -442,14 +445,14 @@ const untouchable = (name) => new Proxy({}, {
   get() { throw new Error(`${name} must not be reached by a malformed payload`); },
 });
 
-test('protocol: 40 action names match §4.4 and are unique', () => {
+test('protocol: 41 action names match §4.4 and are unique', () => {
   const declared = [...ACTION_LIST];
   assert.deepEqual([...declared].sort(), [...SPEC_ACTION_NAMES].sort(), '动作名必须与 §4.4 逐字相等（集合相等）');
-  assert.equal(declared.length, 40, `合计 A3+B6+C6+D8+E6+F11 = 40，实际 ${declared.length}`);
+  assert.equal(declared.length, 41, `合计 A3+B6+C7+D8+E6+F11 = 41，实际 ${declared.length}`);
   assert.equal(new Set(declared).size, declared.length, '动作名不得重复');
-  // 分族计数也要对得上，否则 40 可以靠"一族多一个、另一族少一个"凑出来。
+  // 分族计数也要对得上，否则 41 可以靠"一族多一个、另一族少一个"凑出来。
   const counts = Object.fromEntries(Object.entries(ACTION_NAMES).map(([family, names]) => [family, names.length]));
-  assert.deepEqual(counts, { HOST: 3, SESSIONS: 6, SERIAL: 6, SSH: 8, LOGS: 6, RETIRED: 11 });
+  assert.deepEqual(counts, { HOST: 3, SESSIONS: 6, SERIAL: 7, SSH: 8, LOGS: 6, RETIRED: 11 });
 });
 
 test('protocol: 15 event names are E1–E15 in order', () => {
@@ -566,22 +569,22 @@ test('protocol: action names are defined nowhere else', () => {
   assert.deepEqual([...new Set(offenders)], [], '动作名只能定义在 host/protocol.js');
 });
 
-test('audit: no read-audit action exists (still 40)', () => {
+test('audit: no read-audit action exists (still 41)', () => {
   // N6：审计只由动作写，壳不读审计（G1 只给壳 protocol/operation-result），
   // 动作面也**不许**为了让谁看审计多长一个动作。三个方向各查一次：
-  // ① 40 个动作里唯一的 audit 是 SSH 域那一个；② 动作表里没有"读审计"形态的名字；
+  // ① 41 个动作里唯一的 audit 是 SSH 域那一个；② 动作表里没有"读审计"形态的名字；
   // ③ 审计模块记的动作名全部来自冻结表，不自己开门。
   const auditActions = SPEC_ACTION_NAMES.filter((action) => /audit|history|journal|log\./u.test(action));
   assert.deepEqual(auditActions, ['ssh.profiles.audit'], 'SSH 域审计本来就有一个动作；多出来的就是读主机审计');
   assert.equal(READ_AUDIT_ACTION.test(SPEC_ACTION_NAMES.join(' ')), false, '不存在读主机审计的动作名');
-  assert.equal(ACTION_LIST.length, 40, 'N6：不加读审计动作，仍是 40');
-  assert.equal(SPEC_ACTION_NAMES.length, 40);
+  assert.equal(ACTION_LIST.length, 41, 'N6：不加读审计动作，仍是 41');
+  assert.equal(SPEC_ACTION_NAMES.length, 41);
 
   // 审计模块自己不开门：它记的动作名必须全部来自冻结表（§4.4），
-  // 多出一个就是 G4 意义上的第 41 个动作。
+  // 多出一个就是 G4 意义上的第 42 个动作。
   return import('../host/host-audit.js').then((module) => {
     for (const action of module.HOST_AUDIT_ACTIONS) {
-      assert.ok(SPEC_ACTION_NAMES.includes(action), `${action} 不在 §4.4 的 40 个动作里`);
+      assert.ok(SPEC_ACTION_NAMES.includes(action), `${action} 不在 §4.4 的 41 个动作里`);
     }
     assert.deepEqual(
       [...module.HOST_AUDIT_ACTIONS].filter((action) => /read|list|get|tail|dump|query/u.test(action)),
@@ -608,17 +611,17 @@ test('protocol: constants are frozen and the module imports only L0', () => {
     RPC_ERROR_OPTIONAL_KEYS, EVENT_FRAME_KEYS, MCP_PROTOCOL_VERSIONS, CLIENT_KINDS,
   ];
   for (const value of exported) {
-    assert.ok(Object.isFrozen(value), '常量表必须冻结：被谁不小心 push 进一个名字就是第 41 个动作');
+    assert.ok(Object.isFrozen(value), '常量表必须冻结：被谁不小心 push 进一个名字就是第 42 个动作');
   }
 });
 
-/** U10：登记表的**一个方向**——40 个名字，一个不多、一个不少。 */
-test('registry: actions.js registers exactly the 40 names from protocol.js', () => {
+/** U10：登记表的**一个方向**——41 个名字，一个不多、一个不少。 */
+test('registry: actions.js registers exactly the 41 names from protocol.js', () => {
   const { dispatcher } = assembly();
   const registered = dispatcher.actions();
   const documented = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
-  assert.deepEqual(registered, [...ACTION_LIST], '登记表顺序与阅读顺序一致：它就是 protocol.js 的 40 个名字');
-  assert.equal(registered.length, 40, `§4.4 合计 40，实际 ${registered.length}`);
+  assert.deepEqual(registered, [...ACTION_LIST], '登记表顺序与阅读顺序一致：它就是 protocol.js 的 41 个名字');
+  assert.equal(registered.length, 41, `§4.4 合计 41，实际 ${registered.length}`);
   assert.equal(new Set(registered).size, registered.length, '登记表里不许有重复');
   for (const action of registered) {
     assert.notEqual(dispatcher.actionFor(action), undefined, `${action} 必须有自己的参数表，不是靠邻居借来的`);
@@ -631,7 +634,7 @@ test('registry: actions.js registers exactly the 40 names from protocol.js', () 
   }
 });
 
-/** G4：另一个方向——不许有第 41 个动作（§4.4 表外的东西）。 */
+/** G4：另一个方向——不许有第 42 个动作（§4.4 表外的东西）。 */
 test('registry: actions.js registry equals the §4.4 list, both directions (G4)', async () => {
   const { dispatcher } = assembly();
   const extra = dispatcher.actions().filter((action) => !SPEC_ACTION_NAMES.includes(action));
@@ -645,18 +648,18 @@ test('registry: actions.js registry equals the §4.4 list, both directions (G4)'
     { token: ROOT_TOKEN },
   );
   assert.equal(result.ok, false, '未知动作绝不假装成功');
-  assert.equal(result.error.code, 'host/internal', '第 41 个动作是主机缺陷，不是客户端参数错');
+  assert.equal(result.error.code, 'host/internal', '第 42 个动作是主机缺陷，不是客户端参数错');
 });
 
-/** C7：40 个动作的参数名逐行对上冻结表（先写表，再写实现）。 */
-test('params: 40 actions parse exactly the frozen param names (table-driven)', () => {
+/** C7：41 个动作的参数名逐行对上冻结表（先写表，再写实现）。 */
+test('params: 41 actions parse exactly the frozen param names (table-driven)', () => {
   const { dispatcher } = assembly();
   assert.deepEqual(
     Object.keys(dispatcher.params()).sort(),
     [...SPEC_ACTION_NAMES].sort(),
     '参数表必须覆盖每一个动作',
   );
-  assert.deepEqual(Object.keys(ACTION_PARAMS).sort(), [...SPEC_ACTION_NAMES].sort(), '导出的参数表就是 40 行');
+  assert.deepEqual(Object.keys(ACTION_PARAMS).sort(), [...SPEC_ACTION_NAMES].sort(), '导出的参数表就是 41 行');
   const documented = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
   for (const action of SPEC_ACTION_NAMES) {
     // ① 登记行挂在**自己的名字下面**（族内下标错位会让参数表借给隔壁动作）。
@@ -715,10 +718,12 @@ const SPEC_ACTION_RETURNS = Object.freeze({
   'sessions.retry': ['session'],
   'serial.open': ['session'],
   'serial.write': ['sessionId', 'bytesWritten'],
-  'serial.read': ['text', 'nextCursor', 'lineCount', 'totalLines', 'dropped', 'events'],
+  'serial.read': ['text', 'nextCursor', 'lineCount', 'totalLines', 'dropped', 'events', 'raw'],
   'serial.snapshot': ['lines', 'stats'],
   'serial.flash': null, // 现有 flash-tool.execute 结果原样
   'serial.wait': ['status', 'event', 'elapsedMs', 'session'],
+  'serial.raw.read': ['sessionId', 'fileRef', 'byteOffset', 'bytes', 'byteLength', 'nextOffset', 'eof',
+    'streamBytes', 'persistedBytes', 'lostBytes', 'lostChunks', 'gaps'],
   'ssh.open': ['session'],
   'ssh.write': ['bytesWritten'],
   'ssh.exec': ['stdout', 'stderr', 'exitCode', 'exitCodeKnown', 'completion', 'screen'],
@@ -760,6 +765,7 @@ const RETURN_PARAMS = Object.freeze({
   'serial.snapshot': { sessionId: 's1' },
   'serial.flash': { action: 'probe', portPath: 'COM3' },
   'serial.wait': { sessionId: 's1', event: 'online' },
+  'serial.raw.read': { sessionId: 's1' },
   'ssh.open': { host: 'dev.example', user: 'dev' },
   'ssh.write': { sessionId: 's1', data: 'x' },
   'ssh.exec': { sessionId: 's1', command: 'ls', sentinel: false },
@@ -798,6 +804,15 @@ function returnShapeAssembly(action) {
     getStats: () => ({ totalLines: 1, bytes: 6 }),
     getSnapshot: () => ({ lines: [{ text: 'hello' }] }),
     getState: () => 'connected',
+    getRawStatus: () => ({
+      available: true,
+      fileRef: 'raw://s1/raw.bin',
+      streamBytes: 0,
+      persistedBytes: 0,
+      lostBytes: 0,
+      lostChunks: 0,
+      gaps: [],
+    }),
     async write() { return { bytesWritten: 1 }; },
     async waitForPresence() {
       return {
@@ -855,6 +870,22 @@ function returnShapeAssembly(action) {
         listSessions: () => [{ id: 'log1' }],
         settings: { retainDays: 7 },
         async read() { return { lines: ['x'], nextOffset: 1, truncated: false }; },
+        async readRaw() {
+          return {
+            sessionId: 's1',
+            fileRef: 'raw://s1/raw.bin',
+            byteOffset: 0,
+            bytes: '',
+            byteLength: 0,
+            nextOffset: 0,
+            eof: true,
+            streamBytes: 0,
+            persistedBytes: 0,
+            lostBytes: 0,
+            lostChunks: 0,
+            gaps: [],
+          };
+        },
         async prune() { return pruneSummary; },
       },
     },
@@ -884,7 +915,7 @@ function returnShapeAssembly(action) {
   return { dispatcher, expected: SPEC_ACTION_RETURNS[action], services };
 }
 
-/** C8：40 个动作的 `value` 键逐一对上 §4.4 的"返回"列（表驱动）。 */
+/** C8：41 个动作的 `value` 键逐一对上 §4.4 的"返回"列（表驱动）。 */
 test('returns: value keys match the frozen return shape per action (table-driven)', async () => {
   assert.deepEqual(Object.keys(SPEC_ACTION_RETURNS).sort(), [...SPEC_ACTION_NAMES].sort(), '每个动作都要有返回形状登记');
   for (const action of SPEC_ACTION_NAMES) {
@@ -1495,7 +1526,7 @@ test('envelope: ok/error/http status 200/400/401/500', async () => {
   assert.equal(unauthorized.error.code, 'host/unauthorized');
   assert.equal(actionHttpStatus(unauthorized), 401, '令牌不对 → 401');
 
-  // 未知动作同样是领域失败：它是 40 个之外的请求，不是主机崩溃（500 只留给内部异常）。
+  // 未知动作同样是领域失败：它是 41 个之外的请求，不是主机崩溃（500 只留给内部异常）。
   const unknownAction = await dispatcher.dispatch({ action: 'not.an.action', params: {}, client: {} }, { token: ROOT_TOKEN });
   assert.equal(actionHttpStatus(unknownAction), 400, '未知动作 → 400 领域失败');
 

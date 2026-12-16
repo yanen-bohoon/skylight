@@ -721,14 +721,14 @@ export function compositionRootViolations(source, importerFile) {
   return offenders;
 }
 
-/** §4.4/§4.5 的冻结数量：动作 40（A3+B6+C6+D8+E6+F11）、事件 15（E1–E15）。 */
-export const ACTION_COUNT = 40;
+/** §4.4/§4.5 的冻结数量：动作 41（A3+B6+C7+D8+E6+F11）、事件 15（E1–E15）。 */
+export const ACTION_COUNT = 41;
 export const EVENT_COUNT = 15;
 
 /**
  * G4 的表这一半：登记表与协议表一一对应，数量不增不减，名字无重复。
  *
- * 悄悄加第 41 个动作有两条路：改协议表（数量对不上）或只加登记表（`extra` 非空）。
+ * 悄悄加第 42 个动作有两条路：改协议表（数量对不上）或只加登记表（`extra` 非空）。
  */
 export function nameTableViolations({ actionNames, eventNames, registryNames }) {
   const offenders = [];
@@ -747,7 +747,7 @@ export function nameTableViolations({ actionNames, eventNames, registryNames }) 
  * G4 的名字这一半：`<族>.<成员>` 形状的字面量必须来自协议表。
  *
  * 族从表本身推出来（`host` / `sessions` / `serial` / `ssh` / `logs` / `ports` / `session`），
- * 所以「在现有族内新造第 41 个动作名」写成字面量会红；**全新族**（如 `device.reboot`）
+ * 所以「在现有族内新造第 42 个动作名」写成字面量会红；**全新族**（如 `device.reboot`）
  * 静态守卫看不见——`families` 里没有这个前缀，这是明示的边界，别当成「任何新名字都红」。
  * 文件名（`host.lock.json` 这类以扩展名结尾的）不算名字，否则守卫会被路径常量淹没。
  */

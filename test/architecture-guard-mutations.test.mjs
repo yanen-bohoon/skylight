@@ -300,7 +300,7 @@ test('解码器边界：说明符外层多包一层括号也要剥掉', () => {
 
 const TABLES = Object.freeze({ actionNames: ACTION_LIST, eventNames: EVENT_NAMES });
 
-test('G4 变异：第 41 个动作名写成字面量就红（转义 / 拼接 / 模板插值都算）', () => {
+test('G4 变异：第 42 个动作名写成字面量就红（转义 / 拼接 / 模板插值都算）', () => {
   for (const source of [
     "call('serial.erase');",
     String.raw`call('\u0073erial.erase');`,
@@ -322,7 +322,7 @@ test('G4 不误伤：表里有的名字、文件名、别的族的名字都不�
   );
 });
 
-test('G4 变异：协议表与登记表对不上就红（41 动作 / 16 事件 / 缺行 / 多行）', () => {
+test('G4 变异：协议表与登记表对不上就红（42 动作 / 16 事件 / 缺行 / 多行）', () => {
   const base = {
     actionNames: [...ACTION_LIST],
     eventNames: [...EVENT_NAMES],
@@ -330,7 +330,7 @@ test('G4 变异：协议表与登记表对不上就红（41 动作 / 16 事件 /
   };
   assert.deepEqual(nameTableViolations(base), [], '基线必须是绿的');
   const registered = Object.keys(ACTION_PARAMS);
-  assert.ok(nameTableViolations({ ...base, actionNames: [...ACTION_LIST, 'serial.erase'], registryNames: [...registered, 'serial.erase'] }).length > 0, '41 个动作');
+  assert.ok(nameTableViolations({ ...base, actionNames: [...ACTION_LIST, 'serial.erase'], registryNames: [...registered, 'serial.erase'] }).length > 0, '42 个动作');
   assert.ok(nameTableViolations({ ...base, eventNames: [...EVENT_NAMES, 'host.rebooted'] }).length > 0, '16 个事件');
   assert.ok(nameTableViolations({ ...base, registryNames: registered.slice(1) }).length > 0, '登记表缺一行');
   assert.ok(nameTableViolations({ ...base, registryNames: [...registered, 'serial.erase'] }).length > 0, '登记表多一行');

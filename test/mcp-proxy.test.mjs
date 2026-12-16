@@ -347,7 +347,7 @@ test('stdio: tools/list and initialize are the host/mcp-face.js definitions', as
   assert.deepEqual(listed.result.tools, TOOLS);
   assert.deepEqual(listed.result.tools.map((tool) => tool.name), [
     'serial_status', 'serial_list', 'serial_open', 'serial_write', 'serial_read', 'serial_close',
-    'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait',
+    'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait', 'serial_raw_read',
   ]);
 
   input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18' } })}\n`);
