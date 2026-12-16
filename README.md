@@ -70,8 +70,11 @@ Agent 通过 SSH 发起的命令会在写入 PTY 之前经过 Host 侧黑名单�
 
 ### 烧录（ESP32）
 
-- `serial_flash`：`probe` / `plan` / `flash` / `erase`，与人工同权、无审批提示。
-- 烧录期间同一个串口会话被挂起再恢复，esptool 输出实时回到面板，标记 `flash` 来源。
+- `serial_flash`：`probe` / `plan` / `flash` / `erase`，与人工同权、无审批提示；MCP 工具 `serial_flash`（必填 `project`）与动作 `serial.flash` 走同一份实现。
+- 支持格式：单个 raw `.bin` 镜像 + 显式 `offset`（例如烧录到 `COM19` 的 `0x10000`）；不解析 `.elf`/`.hex`，不做多段合并或 offset 推断。
+- `verify` 默认 `true`，走 esptool 默认校验；`verify:false` 在 `write_flash` 参数和命令预览中追加 `--no-verify` 并报 `verification:"skipped"`，解析到的 esptool 不支持 `--no-verify` 时 `plan`/`flash` 返回 `flash/invalid-plan`。
+- 没有独立的 Host reset 选项：`flash`/`erase` 后由 esptool 默认行为复位，随后 Host 重新打开共享会话。
+- 烧录期间同一个串口会话被挂起（`suspendForFlash()`）再恢复（`resumeAfterFlash()`），保留原日志行与游标，esptool 输出实时回到面板，标记 `flash` 来源；AI 不另开 COM 口。
 - 烧录前 `plan` 给出固件路径、SHA-256、大小、端口、offset 与命令预览；`plan` 不需要 esptool，`probe` / `flash` / `erase` 需要。
 - 设备在烧录中消失走 `flash/device-lost`；间歇设备离线时 `flash` 立即返回 `device/offline`（除非给 `waitForDeviceMs`）。
 
@@ -87,6 +90,17 @@ Agent 侧工具（当前实现名，`pane_*` 是后续产品命名）：
 | `ssh_terminal` | `profiles` `open` `list` `snapshot` `type` `keys` `write` `read` `wait` `exec` `interrupt` `archive` `close` | 持久 SSH 会话；`profiles` 列出本项目的托管档案，`open` 用 `profileId` 走托管密钥；`read` 默认读屏幕，`mode:"transcript"` 读转录 |
 
 Agent 不需要、也不能另开一个 COM 口或第二条 SSH 连接：所有操作都落在面板看到的同一个会话上。
+
+### MCP 工具面（v3，11 个工具）
+
+MCP 客户端（stdio 代理 `mcp/proxy.mjs` 或 Host `POST /mcp`）看到 11 个工具：`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`（旧 9 个顺序不变，新工具追加在后；`MCP_SERVER_VERSION` 为 `0.3.0`，主机 `PROTOCOL_VERSION` 仍为 2）。
+
+- **显式 `project`（所有工具必填）**：`project` 是精确项目键（trim 后 1..512 字符，拒绝 `__proto__`/`constructor`/`prototype`，不做路径规范化/大小写折叠，Host 按逐字比较）。未传/空白/非法在工具层返回 `tool/invalid-arguments`；工具 schema 不暴露 `projectKey`/`agent`/`scope`，`rpcRequest` 把 `project` 映射为 `params.projectKey` 并剥掉身份字段。Host `/client/register` 的 `kind:'mcp'` 必须带合法 `project`/`projectKey`（否则 400 `session/validation-failed`）；`/rpc` 与 `/mcp` 的 `mcp` 调用必须是项目级令牌且 `params.projectKey` 提示与令牌绑定逐字一致，否则 `session/scope-required`。`kind:'cli'`、shell/旧入口的 `uncategorized` 默认仅作非 MCP 兼容保留。
+- **代理不再隐式选项目**：`--project`、`DSH_IO_WORKBENCH_PROJECT` 与 `cwd` 都不再是 MCP 项目来源；旧配置里的 `--project` 会告警并忽略。代理用发现文件里的 root token 按请求的 `project` 调 `/client/register {kind:'mcp', project, agent, pid}` 换项目级令牌（按 URL+项目缓存、同项目并发共享一个 in-flight 请求、LRU 上限 32；401/主机重启时清空并重注册一次），**root token 绝不用于 `/rpc`**。可选白名单：`--allow-project <key>`（可重复）或 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS`（逗号分隔），配置后未逐字命中的项目直接返回 `session/scope-required`。`serial_status` 仍返回 `{host:{running}, sessions}`。
+- **Codex 配置**（owner 侧，不保留 `--project uncategorized`）：最小配置为 `args = ['C:\\Users\\Administrator\\Documents\\projects\\dsh-io-workbench\\mcp\\proxy.mjs', '--agent-name', 'codex']`；需要限制可访问项目时追加 `'--allow-project', '<真实项目键>'`（必须与面板/`serial_list` 显示的键逐字一致），工具调用仍必须显式传同一个 `project`。
+- **`serial_read.events`**：`serial_read`（及 `/rpc serial.read` 的 `value`）在既有 `text`/`nextCursor`/`lineCount`/`totalLines`/`dropped` 之外新增 `events`，`events.length === lineCount` 且只描述本次实际返回的行。每个事件含 `cursor`（绝对行游标，与 `nextCursor` 同一空间）、`timestamp`（`new Date(hostTime).toISOString()`，UTC `Z`）、`hostTime`、`clock:"host"`、`kind`、`port`（当前会话路径或 `""`）、`source`、`text`，可选 `truncated`、`detail`。`kind` 归一：esptool 输出 `flash`；TX `tx`；Agent 工作流行按 `eventKind` 或 `kind` 归一为 `online`/`offline`/`ambiguous`/`suspended`（烧录 `start`→`suspended`、`resume`→`online`），其余 Agent 行为 `event`（`detail` 保留原 `kind`）；设备 RX 为 `rx`。`maxBytes` 改为整行预算（`\n` 计入；首行超预算时按 UTF-8 边界截断该行并标 `truncated:true`）；`maxLines` 可选且先截取；`serial.snapshot`/`ssh.read` 不新增字段。
+- **`serial_wait`**：等待既有串口会话的 presence 事件（`online`/`offline`/`ambiguous`/`suspended`），按 `sessionId` 或 `stableId` 二选一选中会话，**从不创建会话**（要等待/创建间歇会话请用 `serial_session wait-online`）。`event` 默认 `online`；`afterCursor` 是 **presence 事件游标**（来自上次 `serial_wait` 的 `event.cursor`，不是 `serial_read.nextCursor`；省略=从当前起，当前 presence 已匹配立即返回）；`timeoutMs` 1..60000 默认 30000。结局三选一：`ok:true,status:"event"`（含 `event`、`elapsedMs`、`session`）、`ok:true,status:"timeout",timeout:true`（含 `elapsedMs`、`state`、`presence`、`session`）、或 `isError:true` 的 `session/closed`（`details.status:"session-closed"`）。`stableId` 多匹配返回 `device/ambiguous`，未命中/跨项目 `session/not-found`；会话进入 `ambiguous` 且目标不是 `ambiguous` 也返回 `device/ambiguous`；`afterCursor` 超出当前游标 `session/validation-failed`，早于保留窗口（每会话保留最近 256 条）`session/cursor-expired`（`details.oldestCursor`）。`serial_wait` 的 `event.type` 与 `serial_read.events[].kind` 同名同义，但两套 `cursor` 命名空间不同（事件游标 vs 行游标）。
+- **`serial_flash`**：字段与动作层 `serial.flash` 共用 L0 `host/flash-parameters.js`（`action`/`portPath`/`firmwarePath`/`offset`/`expectedChip`/`baudRate`/`verify`/`timeoutMs`/`waitForDeviceMs`，不重命名、不新增别名）；MCP 成功结果为 `{ok:true, ...flashResult}`（不包 `value`），`/rpc serial.flash` 形状不变；失败为 `isError:true` 且错误码经 `mcpErrorCode` 透传。
 
 ### 后台脚本
 
@@ -197,7 +211,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 规则只有一处：Host 从调用方 DSH 会话推导项目键，`session/list` 把它实际筛选用的键回传；客户端只接收、不推导，所有本地消费者（卡片、历史、设备管理）走同一个可见性谓词。**“还不知道项目”时不显示，而不是落回默认项目或展示全部。**
 
-同一套作用域覆盖会话、SSH 配置档案、终端存档、设备与历史。
+同一套作用域覆盖会话、SSH 配置档案、终端存档、设备与历史。MCP 工具面不推导默认项目：每次调用必须显式传 `project`，代理按项目换项目级令牌，Host 校验令牌绑定与 `params.projectKey` 提示逐字一致（详见「MCP 工具面」）。
 
 ## 间歇设备
 
@@ -287,7 +301,7 @@ npm start                 # = node scripts/ensure-electron.mjs + electron shell/
 # 只跑主机（不开窗）：代理/CLI 用 --shell=auto（ready 后由主机 spawn 壳一次），纯后台用 never
 node app/main.mjs --shell=never
 
-# stdio 代理：MCP 客户端用，工具面只有 9 个工具，全部打到主机的 POST /rpc
+# stdio 代理：MCP 客户端用，工具面只有 11 个工具，全部打到主机的 POST /rpc（每个工具调用必须显式传 project）
 node mcp/proxy.mjs
 ```
 
@@ -295,7 +309,7 @@ node mcp/proxy.mjs
 - `npm install` 后 electron 的 postinstall 在本机**可能静默不落盘**（42/43/44 实测复现）。`scripts/ensure-electron.mjs` 不只看 `node_modules/electron/dist/` 在不在，还核对**已装版本与 `dist/version` 是否等于 package.json 的固定值**：版本不符就先 `npm install --no-save --ignore-scripts electron@<固定值>` 重装再复验，dist 缺或旧就调 electron 自己的 `install.js`；命令起不来或退出非 0 直接失败并说明原因（不会把「没跑起来」误报成「版本不对」）。它挂在 `postinstall` 与 `prestart` 上，所以 `npm start` 总能自愈。
 - 壳的入口就是 `shell/main.mjs`（`electron shell/main.mjs`；打包时把应用目录的 `main` 指到它）。**不要用 argv 比对判断入口**：Electron 文件模式下 `process.argv[1]` 是 `electron/js2c/browser_init`；启动点按 `process.versions.electron` + `process.type === 'browser'` 判定，且**禁止顶层 `await app.whenReady()`**（ESM 主入口求值不结束，Electron 不发 `ready`，会死锁）。
 - 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\io-workbench\`），令牌不进命令参数。
-- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（39 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（9 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`。
+- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（40 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（11 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
 - 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
 - 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
@@ -401,7 +415,7 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-pane
 
 ## 架构
 
-- **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（39 个动作）、事件面（15 个事件）、主机审计、MCP 工具面。
+- **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（40 个动作）、事件面（15 个事件）、主机审计、MCP 工具面（11 个工具）。
 - **客户端**两侧：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）、渲染层 `client-src/` → 构建进单文件 `client.js`（只做展示与交互）；壳 `shell/`（Electron）负责发现/拉起主机、开窗、转发。
 - 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「五个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/`、`shell/`、`client-src/` 只能按允许列表依赖，例外逐条登记。守卫 G1（壳隔离）、G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
 - 两半共享的纯模块走“生成区”：`scripts/build-client.mjs` 把 `client-src/**` 与 `host/protocol.js` 等白名单模块内联进 `client.js` 的标记区；`scripts/sync-esp-log.mjs` 把 `host/esp-log.js` 内联并做哈希漂移检查。
@@ -464,4 +478,4 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 **v0.4.0** · 自动化测试 **1543 条**（`npm test` 全量：1538 通过、0 失败、5 跳过；跳过项为 4 条 `@real-device`/`@real-ssh` 真实设备环境用例 + 1 条 `0600` 权限用例）。
 
-串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。
+串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录（含 MCP 工具）、MCP `serial_read` 事件视图与 `serial_wait` presence 等待、显式 `project` 项目归属、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

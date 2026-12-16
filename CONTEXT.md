@@ -7,11 +7,13 @@ dsh-pane（明窗）的领域词汇。工程类技能在写 issue、重构提案
 - **Host 半 / Client 半** — 能力分两半。Host 半拥有串口与 SSH，Client 半只能通过传输接缝观察和操作。谁是宿主进程、谁是客户端进程，见下面的「主机与壳」。
 - **主机（host process）** — 拥有串口 / SSH / 日志 / 守卫 / 审计的**独立进程**（组合根 `app/main.mjs`，能力在 `host/`）。只监听 `127.0.0.1` 的临时端口，对外四个端点：`/health`、`/rpc`、`/events`、`/mcp`；真实端口与 root token 只写在发现文件里。它取代了"跑在 DSH 本机 Node 进程里的 Host 半"。
 - **壳（shell）** — Electron 薄客户端（`shell/`）：发现或拉起主机、开窗、转发。渲染侧只经 `shell/bridge.mjs` 的传输接缝说话，自己不认识 URL 与令牌；**壳里没有设备路径**（守卫 G1）。
-- **动作面（action surface）** — **39** 个动作的请求-响应集合（`POST /rpc`），名字与参数名冻结在 `host/protocol.js` 的 `ACTION_NAMES`；`host/actions.js` 的登记表按族按下标取这些名字，不重写一份（守卫 G4）。取代旧的 `host/rpc.js` 端点集合。
+- **动作面（action surface）** — **40** 个动作的请求-响应集合（`POST /rpc`），名字与参数名冻结在 `host/protocol.js` 的 `ACTION_NAMES`；`host/actions.js` 的登记表按族按下标取这些名字，不重写一份（守卫 G4）。取代旧的 `host/rpc.js` 端点集合。`serial.wait` 是第 40 个动作（`SERIAL` 索引 5）。
 - **事件面（event surface）** — **15** 个事件 + 全局单调的 `seq`（`GET /events`），首帧恒为 `sessions.reset`。事件与动作同源：状态迁移由服务在自己的迁移点发出，不在动作处理里补发。
+- **MCP 工具面（MCP tool surface）** — **11** 个工具（`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`），唯一定义在 `host/mcp-face.js`，`MCP_SERVER_VERSION` 为 `0.3.0`；主机 `/mcp` 与 stdio 代理共用。所有工具必填显式 `project`（精确项目键，trim 后 1..512、拒绝 `__proto__`/`constructor`/`prototype`、不做路径规范化），由代理按项目换项目级令牌；`projectKey`/`agent`/`scope` 永不由工具参数自报。
+- **presence 事件日志（presence events）** — `SerialSession` 内独立于日志行的有界（最近 256 条）状态迁移记录，只在可等待 presence 变化时追加：`online`（`connected`）、`offline`（`waiting-device`/`reconnecting`/`error`）、`ambiguous`、`suspended`（`flashing`/`resuming`）；`connecting` 无事件，`disconnected` 不是事件而是以 `session/closed` 结束等待。事件游标（`serial_wait.afterCursor`/`event.cursor`，每会话从 1 起）与行游标（`serial_read.nextCursor`/`events[].cursor`，绝对行号）是两个命名空间，不可混用；记录事件不追加文本行。
 - **私有快通道** — 每会话一条 WebSocket 日志流（`/serialLog/stream?sessionId`、`/serialLog/ssh/terminal/stream?sessionId`）。帧形状沿用现有 `stream.js` / `ssh-terminal-stream.js`：可以换实现，但不可以变成第二个对外契约、不进事件面、不进 MCP 工具响应、不许开一条"全量日志"连接。
 - **`sessionType`** — 会话**种类**：`serial` / `ssh`。它与芯片分类 `kind`（`native` / `bridge` / `unknown`）是两个字段；同一个串口会话会同时带 `sessionType` 和 `kind`。
-- **`uncategorized`** — "没有项目"的唯一落盘键（`host/project-scope.js` 的 `UNCATEGORIZED_PROJECT_KEY`），取代旧值 `io-workbench-default`；启动时的三步幂等迁移把旧目录与四份 SSH 档案改到新键上。
+- **`uncategorized`** — "没有项目"的唯一落盘键（`host/project-scope.js` 的 `UNCATEGORIZED_PROJECT_KEY`），取代旧值 `io-workbench-default`；启动时的三步幂等迁移把旧目录与四份 SSH 档案改到新键上。MCP 面**不再**默认落到 `uncategorized`：MCP 调用必须显式 `project` 并持项目级令牌；该键仅保留给 shell/CLI 等非 MCP 入口的兼容默认。
 - **会话（Session）** — 一个受 Host 管理的资源生命周期，带 id、有界缓冲和订阅者。分两种：串口会话、SSH 终端会话。
 - **会话注册表（SessionRegistry）** — Host 里唯一知道"哪些会话开着"的地方：id 分配、打开顺序、按种类查活动会话。会话注册时带上种类（`serial` / `ssh-terminal`），服务不再靠检查会话对象来猜它是什么。唯一实现在 `host/session-registry.js`；新增会话种类 = 加一个种类和一个投影，不是改每个调用点的谓词。
 - **端口目录（PortCatalog）** — 枚举本机 COM 口并分类为原生 USB / UART 桥 / 未知串口，提供稳定身份 `stableId`。

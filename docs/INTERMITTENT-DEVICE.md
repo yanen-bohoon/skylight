@@ -148,6 +148,27 @@ serial_session wait-online --timeout 360000
 - 烧录期间关闭自动重连；
 - 烧录中断/设备消失时明确返回 `flash/device-lost`，不无限挂起。
 
+### 6.4 `serial_read.events`
+
+`serial_read`（及 `/rpc serial.read`）在 `text` 之外返回 `events`，只描述本次返回的行（`events.length === lineCount`）：
+
+- 每行事件含 `cursor`（绝对行号，与 `nextCursor` 同一空间）、`timestamp`（Host 时间 ISO-8601 UTC `Z`）、`hostTime`、`clock:"host"`、`kind`、`port`（当前会话路径，路径迁移后历史行也报当前路径；无路径为 `""`）、`source`、`text`；
+- 间歇设备的工作流行归一为 presence 事件：离线行为 `kind:"offline"`，重新上线行与歧义行由生产者写入 `eventKind`（`online`/`ambiguous`，保留 `kind:"presence"` 供 UI 使用），旧的无标记 `presence` 行归一为 `event` 并保留 `detail:"presence"`，不解析文本猜语义；
+- 烧录挂起行（`kind:"start"`）归一为 `suspended`，恢复行（`kind:"resume"`）归一为 `online`；
+- `maxBytes` 按整行预算（`\n` 计入；首行超预算时按 UTF-8 边界截断该行并标 `truncated:true`），`maxLines` 可选且在预算前截取；`serial.snapshot` 与 `ssh.read` 不新增字段。
+
+### 6.5 `serial_wait` 与 presence 事件日志
+
+`serial_wait`（动作 `serial.wait`，MCP 工具 `serial_wait`）等待**既有**串口会话的 presence 事件，不创建会话；需要等待/创建间歇会话仍用 `serial_session wait-online`。
+
+- 参数：`sessionId` 或 `stableId` 恰好一个；`event` ∈ `online`/`offline`/`ambiguous`/`suspended`（默认 `online`）；`afterCursor`（事件游标，可选，非负整数）；`timeoutMs`（1..60000，默认 30000）；MCP 工具另必填 `project`。
+- 事件源是 `SerialSession` 的状态迁移日志（每会话保留最近 256 条，独立于日志行）：`connected`→`online`；`waiting-device`/`reconnecting`/`error`→`offline`；`ambiguous`→`ambiguous`；`flashing`/`resuming`→`suspended`；`connecting` 无事件；`disconnected` 结束等待（`session/closed`，`details.status:"session-closed"`）。只有 presence 变化才追加事件，记录事件不写文本行、不影响 `lines.ndjson`/UI/缓冲；`closing` 期间不新记事件。
+- 每个事件含 `cursor`（事件游标，从 1 起，与 `serial_read` 行游标不同命名空间）、`type`、`timestamp`/`hostTime`/`clock:"host"`、`port`、`state`、`presence`、`reason`、`lineCursor`（事件发生时 `stats.totalLines + 1`，仅供排障）。
+- `afterCursor` 省略：当前 presence 已匹配则立即返回 `status:"event"`，否则等下一次进入目标 presence；给定 `afterCursor`：只认严格更大的匹配事件，先扫保留窗口再等未来；早于保留窗口返回 `session/cursor-expired`（`details.oldestCursor`），超出当前事件游标返回 `session/validation-failed`。
+- 三种结局可区分：`ok:true,status:"event"`；`ok:true,status:"timeout",timeout:true`；`isError:true` 的 `session/closed`。等待期间进入 `ambiguous` 且目标不是 `ambiguous` 返回 `device/ambiguous`；`stableId` 多匹配返回 `device/ambiguous`，未命中/跨项目返回 `session/not-found`；abort 返回 `session/aborted`。
+- 并发多个 waiter 各自独立计时/清理，timer `unref()`；关闭或断开时所有 waiter 立即以 `session/closed` 结束，不悬挂。
+- 项目隔离：`sessionId`/`stableId` 查找都带令牌绑定的项目 scope；跨项目 id 视为 `session/not-found`。
+
 ## 7. 配置
 
 新增 profile/session 选项：
@@ -191,7 +212,7 @@ waitForDeviceMs: open/flash 用
 | 5分钟后重新枚举同 COM | 同一 session 自动恢复，日志连续 |
 | 重新枚举不同 COM | stableId 匹配，session.path 更新 |
 | 离线期间 AI tail/search | 返回缓冲日志，不报 not-found |
-| 离线期间 AI wait | 等到下一次上线后匹配关键字 |
+| 离线期间 AI wait | 等到下一次上线后匹配关键字（`serial_log wait`）；`serial_wait` 按 presence 事件等待 `online`/`offline`/`ambiguous`/`suspended` |
 | 离线时发起 flash | 立即 `device/offline`，不挂起 |
 | 烧录中设备断开 | `flash/device-lost`，面板保留会话 |
 | 多个相同设备 | `ambiguous`，不自动选错 |
