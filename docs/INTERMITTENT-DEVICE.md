@@ -164,8 +164,8 @@ serial_session wait-online --timeout 360000
 - 参数：`sessionId` 或 `stableId` 恰好一个；`event` ∈ `online`/`offline`/`ambiguous`/`suspended`（默认 `online`）；`afterCursor`（事件游标，可选，非负整数）；`timeoutMs`（1..60000，默认 30000）；MCP 工具另必填 `project`。
 - 事件源是 `SerialSession` 的状态迁移日志（每会话保留最近 256 条，独立于日志行）：`connected`→`online`；`waiting-device`/`reconnecting`/`error`→`offline`；`ambiguous`→`ambiguous`；`flashing`/`resuming`→`suspended`；`connecting` 无事件；`disconnected` 结束等待（`session/closed`，`details.status:"session-closed"`）。只有 presence 变化才追加事件，记录事件不写文本行、不影响 `lines.ndjson`/UI/缓冲；`closing` 期间不新记事件。
 - 每个事件含 `cursor`（事件游标，从 1 起，与 `serial_read` 行游标不同命名空间）、`type`、`timestamp`/`hostTime`/`clock:"host"`、`port`、`state`、`presence`、`reason`、`lineCursor`（事件发生时 `stats.totalLines + 1`，仅供排障）。
-- `afterCursor` 省略：当前 presence 已匹配则立即返回 `status:"event"`，否则等下一次进入目标 presence；给定 `afterCursor`：只认严格更大的匹配事件，先扫保留窗口再等未来；早于保留窗口返回 `session/cursor-expired`（`details.oldestCursor`），超出当前事件游标返回 `session/validation-failed`。
-- 三种结局可区分：`ok:true,status:"event"`；`ok:true,status:"timeout",timeout:true`；`isError:true` 的 `session/closed`。等待期间进入 `ambiguous` 且目标不是 `ambiguous` 返回 `device/ambiguous`；`stableId` 多匹配返回 `device/ambiguous`，未命中/跨项目返回 `session/not-found`；abort 返回 `session/aborted`。
+- `afterCursor` 省略：当前 presence 已匹配时返回 `status:"current"`（带 `observedAt`，无 `event` 字段、不消费事件游标）；当前未匹配则等下一次进入目标 presence；给定 `afterCursor` 时仍只认严格更大的匹配事件，先扫保留窗口再等未来；早于保留窗口返回 `session/cursor-expired`（`details.oldestCursor`），超出当前事件游标返回 `session/validation-failed`。
+- 四种结局可区分：`ok:true,status:"current"`（仅当前态命中，带 `observedAt`）；`ok:true,status:"event"`（真实迁移，`timestamp` 为事件记录时间，不是调用时间）；`ok:true,status:"timeout",timeout:true`；`isError:true` 的 `session/closed`。其余错误分支保持不变：等待期间进入 `ambiguous` 且目标不是 `ambiguous` 返回 `device/ambiguous`；`stableId` 多匹配返回 `device/ambiguous`，未命中/跨项目返回 `session/not-found`；abort 返回 `session/aborted`。
 - 并发多个 waiter 各自独立计时/清理，timer `unref()`；关闭或断开时所有 waiter 立即以 `session/closed` 结束，不悬挂。
 - 项目隔离：`sessionId`/`stableId` 查找都带令牌绑定的项目 scope；跨项目 id 视为 `session/not-found`。
 
