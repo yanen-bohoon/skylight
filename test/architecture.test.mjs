@@ -60,6 +60,9 @@ const L0_MODULES = Object.freeze([
   // 唯一映射表。两者都零外部依赖，装进这份名单就意味着它们也被"L0 只 import L0"这条守住了。
   'host/protocol.js',
   'host/session-state.js',
+  // MCP v3 第一批：烧录参数表与行/在线事件投影，都是零依赖纯数据/纯函数。
+  'host/flash-parameters.js',
+  'host/serial-event.js',
 ]);
 
 /**
@@ -749,7 +752,7 @@ const PROTOCOL_NAME_SOURCES = () => [
 /**
  * G4（§2.3）：动作名与事件名只有一份来源（`host/protocol.js`），登记表与 §4.4 一一对应。
  *
- * 「悄悄加第 40 个动作」只有两条路：改协议表（数量对不上）或只加登记表（登记表多一行），
+ * 「悄悄加第 41 个动作」只有两条路：改协议表（数量对不上）或只加登记表（登记表多一行），
  * 两条都红。名字写成字面量散落在别处同样红——`<族>.<成员>` 的**族是从表本身推出来的**，
  * 所以新造的名字没有「看起来像不像」的余地，`'serial.' + 'erase'` 这种拼法也一样。
  */
@@ -761,12 +764,12 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
       registryNames: Object.keys(ACTION_PARAMS),
     }),
     [],
-    '39 个动作 / 15 个事件：登记表与协议表一一对应，不增不减、不重名',
+    '40 个动作 / 15 个事件：登记表与协议表一一对应，不增不减、不重名',
   );
-  // §4.4 的族分布 A3 + B6 + C5 + D8 + E6 + F11，与协议表里的声明顺序一致
+  // §4.4 的族分布 A3 + B6 + C6 + D8 + E6 + F11，与协议表里的声明顺序一致
   assert.deepEqual(
     Object.keys(ACTION_NAMES).map((family) => ACTION_NAMES[family].length),
-    [3, 6, 5, 8, 6, 11],
+    [3, 6, 6, 8, 6, 11],
     '动作族分布偏了：§4.4 的 A–F 六段',
   );
   // 登记表按协议表的顺序落，动作名一个字都不在 actions.js 里重写

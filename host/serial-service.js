@@ -8,6 +8,7 @@ import { Ssh2PtyTransport } from './ssh-pty.js';
 import { DATA_BITS_VALUES, SERIAL_KINDS } from './serial-open-options.js';
 import { attachLogPersister } from './log-persister.js';
 import { INTERNAL_STATES, presenceOf, publicStateOf } from './session-state.js';
+import { DEVICE_WAIT_CODES } from './device-wait.js';
 
 /**
  * Owns every open serial or SSH session for the Host plugin. Sessions are kept
@@ -958,11 +959,15 @@ export class SerialLogService {
       return this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SERIAL, { scope: resolved });
     }
     if (typeof stableId === 'string' && stableId.length > 0) {
+      const matches = [];
       for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: resolved })) {
         const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
-        if (info?.stableId === stableId) return session;
+        if (info?.stableId === stableId) matches.push(session);
       }
-      return null;
+      if (matches.length > 1) {
+        throw new SerialSessionError(DEVICE_WAIT_CODES.ambiguous, `Multiple serial sessions share stableId ${stableId}`);
+      }
+      return matches[0] ?? null;
     }
     return this.#registry.active(SESSION_KINDS.SERIAL, { scope: resolved })?.session ?? null;
   }
@@ -1479,19 +1484,19 @@ export class SerialLogService {
     return run;
   }
 
-  #appendWorkflow(session, text, kind) {
+  #appendWorkflow(session, text, kind, eventKind) {
     try {
-      session.appendWorkflowEvent?.(text, kind);
+      session.appendWorkflowEvent?.(text, kind, eventKind === undefined ? {} : { eventKind });
     } catch {
       // Workflow visibility must never break the operation that reported it.
     }
   }
 
   /** Append an AI workflow event to the active serial session of this scope. */
-  appendWorkflowEvent(text, kind, { scope } = {}) {
+  appendWorkflowEvent(text, kind, { scope, eventKind } = {}) {
     const session = this.findSerialSession({ scope });
     if (session === null) return;
-    session.appendWorkflowEvent(text, kind);
+    session.appendWorkflowEvent(text, kind, eventKind === undefined ? {} : { eventKind });
   }
 
   /**

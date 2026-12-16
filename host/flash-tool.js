@@ -4,68 +4,25 @@ import { readFile, stat } from 'node:fs/promises';
 import { ERROR_CODE_FAMILIES, failure, serviceErrorCode, sessionState, executionScope } from './operation-result.js';
 import { DEVICE_WAIT_CODES, DEVICE_WAIT_STATUS, deviceWaitStatus } from './device-wait.js';
 import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
+import {
+  FLASH_ACTION_VALUES,
+  FLASH_PARAMETERS,
+  FLASH_TOOL_DESCRIPTION,
+} from './flash-parameters.js';
 
 const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_OUTPUT_BYTES = 8 * 1024;
-const ACTION_VALUES = ['probe', 'plan', 'flash', 'erase'];
+const ACTION_VALUES = FLASH_ACTION_VALUES;
 
-const TOOL_DESCRIPTION = 'Prepare and execute controlled ESP32 firmware flashing without approval gates: AI and humans have the same flashing privileges. The tool still validates the explicit firmware, port, chip, and offset before touching the device, never guesses flash offsets, and keeps the Host Serial Log session human-observable by running esptool only while that session is suspended.';
+const TOOL_DESCRIPTION = FLASH_TOOL_DESCRIPTION;
 
 /**
  * 字段级契约（§4.4 C：`serial.flash` 的参数"完整字段以 `PARAMETERS` 为唯一契约"）。
  *
- * 导出只为让调用方与守卫测试读**同一份**定义：动作层不复制它、MCP 面不搬它，
- * 谁想知道烧录能收哪些字段，都是 import 这里，而不是再手抄一张表。
+ * 定义在 L0 `host/flash-parameters.js`；这里原样转出同一个对象引用，
+ * 调用方与守卫测试读到的仍是同一份定义，MCP 面也从同一份取 schema。
  */
-export const PARAMETERS = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['action'],
-  properties: {
-    action: {
-      type: 'string',
-      enum: ACTION_VALUES,
-      description: 'probe detects an attached chip; plan builds a verified flashing plan without writing; flash writes approved firmware; erase erases approved flash.',
-    },
-    portPath: {
-      type: 'string',
-      description: 'Serial port path, such as COM7. Defaults to the active Serial Log session path.',
-    },
-    firmwarePath: {
-      type: 'string',
-      description: 'Explicit path to a user-provided or build-artifact firmware file. Required for plan and flash.',
-    },
-    offset: {
-      type: 'string',
-      description: 'Explicit flash offset supplied by the user or build configuration. Never inferred. Required for plan and flash.',
-    },
-    expectedChip: {
-      type: 'string',
-      description: 'Expected esptool chip name, for example esp32s3. Required for a mismatch check when provided.',
-    },
-    baudRate: {
-      type: 'integer',
-      default: DEFAULT_BAUD_RATE,
-      description: `Serial baud rate used by esptool. Defaults to ${DEFAULT_BAUD_RATE}.`,
-    },
-    verify: {
-      type: 'boolean',
-      default: true,
-      description: 'Run esptool write verification when supported. Defaults to true.',
-    },
-    timeoutMs: {
-      type: 'integer',
-      default: DEFAULT_TIMEOUT_MS,
-      description: 'Maximum process runtime in milliseconds. Defaults to 60000.',
-    },
-    waitForDeviceMs: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Wait up to this many milliseconds for an offline intermittent device to come online before flashing. 0 fails immediately with device/offline.',
-    },
-  },
-};
+export const PARAMETERS = FLASH_PARAMETERS;
 
 const DEVICE_LOST_PATTERNS = [
   /device\s+(?:has\s+)?(?:been\s+)?(?:disconnected|removed|lost|unplugged)/i,
@@ -238,6 +195,7 @@ function commandPreview(chip, port, baudRate, verify, offset, firmwarePath) {
     '--baud',
     String(baudRate),
     'write_flash',
+    ...verify === false ? ['--no-verify'] : [],
     offset,
     firmwarePath,
   ].join(' ');
@@ -250,15 +208,16 @@ function esptoolArgs(esptool, extra) {
 function normalizeEsptool(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'string' && value.trim() !== '') {
-    return { command: value.trim(), args: [] };
+    return { command: value.trim(), args: [], supportsNoVerify: true };
   }
   if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'string') {
-    return { command: value[0], args: value.slice(1) };
+    return { command: value[0], args: value.slice(1), supportsNoVerify: true };
   }
   if (typeof value === 'object' && typeof value.command === 'string' && value.command !== '') {
     return {
       command: value.command,
       args: Array.isArray(value.args) ? value.args.map(String) : [],
+      supportsNoVerify: value.supportsNoVerify !== false && value.noVerify !== false,
     };
   }
   return null;
@@ -296,6 +255,9 @@ function isEsptoolMissing(result) {
 function esptoolFailureCode(result, fallback) {
   if (isEsptoolMissing(result)) return 'flash/esptool-missing';
   const text = `${result?.stdout ?? ''}\n${result?.stderr ?? ''}`;
+  if (/unrecognized arguments?:[^\r\n]*--no-verify|unknown (?:option|argument)[^\r\n]*--no-verify|no such option[^\r\n]*--no-verify/i.test(text)) {
+    return 'flash/invalid-plan';
+  }
   if (/access (?:is )?denied|\bbusy\b|被占用/i.test(text)) return 'flash/port-busy';
   if (/driver|驱动/i.test(text)) return 'flash/driver-missing';
   if (isDeviceLostOutput(text)) return 'flash/device-lost';
@@ -438,6 +400,7 @@ async function buildPlan({ args, fileSystem, service, scope }) {
         '--baud',
         String(args.baudRate),
         'write_flash',
+        ...args.verify === false ? ['--no-verify'] : [],
         offset,
         firmwarePath,
       ],
@@ -638,6 +601,10 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
     workflowEvent(service, `${action} failed: esptool is not available.`, 'failure', scope);
     return failure('flash/esptool-missing', 'esptool is not available');
   }
+  if (action === 'flash' && args.verify === false && esptool.supportsNoVerify === false) {
+    workflowEvent(service, `${action} failed: esptool does not support --no-verify.`, 'failure', scope);
+    return failure('flash/invalid-plan', 'esptool does not support --no-verify; verify:false cannot be honored');
+  }
 
   try {
     return await service.withFlashSuspended(action, async (flash) => {
@@ -682,7 +649,7 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
       if (canWrite) {
         const commandArgs = action === 'flash'
           ? [...esptool.args, '--chip', plan.chip, '--port', plan.port, '--baud', String(plan.baudRate), 'write_flash',
-              plan.offset, plan.firmwarePath]
+              ...plan.verify === false ? ['--no-verify'] : [], plan.offset, plan.firmwarePath]
           : [...esptool.args, '--chip', plan.chip, '--port', plan.port, '--baud', String(plan.baudRate), 'erase_flash'];
 
         let result;
@@ -819,6 +786,12 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
           signal: exec?.signal,
         });
         if (!online.ok) return online.result;
+      }
+      if (values.verify === false) {
+        const esptool = await resolveEsptoolSafe(resolveEsptool);
+        if (esptool !== null && esptool.supportsNoVerify === false) {
+          return failure('flash/invalid-plan', 'esptool does not support --no-verify; verify:false cannot be honored');
+        }
       }
       const built = await buildPlan({ args: values, fileSystem, service, scope });
       if (!built.ok) return built.result;

@@ -38,6 +38,8 @@ export class LogRingBuffer {
       const entry = { text, hostTime: line?.hostTime };
       if (line !== null && typeof line === 'object' && line.source !== undefined) entry.source = line.source;
       if (line !== null && typeof line === 'object' && line.kind !== undefined) entry.kind = line.kind;
+      // 事件归一只读结构字段、不解析文本：presence 行的 eventKind 必须随行保留。
+      if (line !== null && typeof line === 'object' && line.eventKind !== undefined) entry.eventKind = line.eventKind;
       if (line !== null && typeof line === 'object' && line.direction !== undefined) entry.direction = line.direction;
       if (line !== null && typeof line === 'object' && line.truncated === true) entry.truncated = true;
       // Optional audit metadata used by AI input events (`source: 'agent'`).
@@ -79,6 +81,7 @@ export class LogRingBuffer {
         hostTime: line.hostTime,
         ...line.source === undefined ? {} : { source: line.source },
         ...line.kind === undefined ? {} : { kind: line.kind },
+        ...line.eventKind === undefined ? {} : { eventKind: line.eventKind },
         ...line.direction === undefined ? {} : { direction: line.direction },
         ...line.truncated === true ? { truncated: true } : {},
         ...line.sessionId === undefined ? {} : { sessionId: line.sessionId },

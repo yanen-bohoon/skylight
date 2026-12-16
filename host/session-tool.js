@@ -223,7 +223,14 @@ function parseArgs(args = {}) {
 }
 
 async function waitOnline({ service, values, exec, scope }) {
-  let session = service.findSerialSession({ sessionId: values.sessionId, ...values.open, scope });
+  let session;
+  try {
+    session = service.findSerialSession({ sessionId: values.sessionId, ...values.open, scope });
+  } catch (error) {
+    return failure(serviceErrorCode(error, DEVICE_WAIT_CODES.ambiguous), operationErrorMessage(error), {
+      details: errorDetails(error),
+    });
+  }
   let created = false;
 
   if (session === null && values.open?.stableId !== undefined && values.open.presencePolicy !== 'strict' && typeof service.open === 'function') {

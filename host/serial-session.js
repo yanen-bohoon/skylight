@@ -19,6 +19,13 @@ import {
   PRESENCE_POLICIES,
   STOP_BITS_VALUES,
 } from './serial-open-options.js';
+import { presenceOf, publicStateOf } from './session-state.js';
+import {
+  hostIsoTime,
+  isPresenceEventType,
+  presenceEventOfState,
+  presenceEventPayload,
+} from './serial-event.js';
 
 const OPEN_FAILED = 'port/open-failed';
 const CLOSE_FAILED = 'session/close-failed';
@@ -31,6 +38,7 @@ const OPEN_STATES = ['connecting', 'connected', 'reconnecting', 'flashing', 'res
 const TRANSIENT_OPEN_CODES = ['port/not-found', 'port/open-failed', 'device/offline'];
 const DEVICE_REAPPEAR_EVENT_KIND = 'presence';
 const DEVICE_OFFLINE_EVENT = '设备离线，等待重新出现';
+const PRESENCE_EVENT_LIMIT = 256;
 const DEFAULT_STATS_INTERVAL_MS = 1000;
 // 33 ms keeps typing latency imperceptible while capping a flood at ~30 frames
 // per second instead of one frame per USB packet.
@@ -260,7 +268,13 @@ export class SerialSession {
   #lossAnnounced = false;
   #onlineAnnounced = false;
   #lastErrorCode = null;
-  #onlineWaiters = new Set();
+  // 泛化后的 presence waiter 集合：waitForOnline（kind:'online'）与 waitForPresence 共用
+  // 同一套 settle/cleanup/定时器/abort；不写第二套轮询。
+  #presenceWaiters = new Set();
+  // 有界 presence 事件日志（最多最近 256 条）；cursor 从 1 起单调递增，与行游标无关。
+  #presenceEvents = [];
+  #presenceCursor = 0;
+  #lastPresenceType = null;
   // 落盘写入器（由 SerialLogService 注入）。收数据从此只依赖磁盘：每装配出一行
   // 就同步入队，界面订不订阅、消费快不快都不影响它。
   #linePersister = null;
@@ -577,15 +591,18 @@ export class SerialSession {
    * Append an AI workflow timeline event into the same shared log buffer.
    * These lines are visible to the human panel and to `serial_log`.
    */
-  appendWorkflowEvent(text, kind = 'event') {
+  appendWorkflowEvent(text, kind = 'event', { eventKind } = {}) {
     const raw = typeof text === 'string' ? text : String(text ?? '');
     const parts = raw.split(/\r\n|\n|\r/);
     if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+    // 只接受四个可等待 presence 值；UI 继续按 kind 渲染，事件归一化按 eventKind。
+    const extra = isPresenceEventType(eventKind) ? { eventKind } : {};
     const lines = (parts.length > 0 ? parts : ['']).map((part) => ({
       text: part,
       hostTime: Date.now(),
       source: 'agent',
       kind,
+      ...extra,
     }));
     this.#appendLines(lines);
   }
@@ -1000,12 +1017,120 @@ export class SerialSession {
     const duration = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
       ? Math.floor(timeoutMs)
       : 0;
+    return this.#waitWithPresencePrimitive({
+      waiter: { kind: 'online' },
+      timeoutMs: duration,
+      signal,
+      onTimeout: () => ({ online: false, timeout: true, state: this.#state, lastSeen: this.#lastSeen }),
+    });
+  }
 
+  /**
+   * Wait for a presence event (`online`/`offline`/`ambiguous`/`suspended`) on this
+   * session. Uses the same waiter/timer/abort/cleanup primitive as `waitForOnline`.
+   *
+   * Semantics (v3 §3.3/§3.4):
+   *  - `afterCursor` omitted: start from now; a currently matching presence returns
+   *    immediately, otherwise wait for the next transition into the target presence.
+   *  - `afterCursor` given: scan retained events with cursor > afterCursor first,
+   *    otherwise wait for a future matching transition.
+   *  - session `disconnected`/closed → `session/closed` with details.status
+   *    'session-closed'; entering `ambiguous` with a non-ambiguous target →
+   *    `device/ambiguous`; timeout resolves `{status:'timeout', timeout:true, ...}`.
+   */
+  async waitForPresence({ event = 'online', afterCursor, timeoutMs = 30000, signal } = {}) {
+    if (!isPresenceEventType(event)) {
+      throw new SerialSessionError('session/validation-failed', 'event must be one of online, offline, ambiguous, suspended');
+    }
+    if (afterCursor !== undefined && (!Number.isInteger(afterCursor) || afterCursor < 0)) {
+      throw new SerialSessionError('session/validation-failed', 'afterCursor must be a non-negative integer');
+    }
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) {
+      throw new SerialSessionError('session/validation-failed', 'timeoutMs must be an integer between 1 and 60000');
+    }
+    const startedAt = Date.now();
+    if (this.#state === 'disconnected') {
+      throw new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
+        status: 'session-closed',
+        elapsedMs: 0,
+        sessionId: this.id,
+        state: 'disconnected',
+      });
+    }
+    if (afterCursor !== undefined) {
+      if (afterCursor > this.#presenceCursor) {
+        throw new SerialSessionError(
+          'session/validation-failed',
+          `afterCursor ${afterCursor} is ahead of the current presence cursor ${this.#presenceCursor}`,
+          { cursor: this.#presenceCursor },
+        );
+      }
+      const oldestCursor = this.#presenceEvents.length > 0
+        ? this.#presenceEvents[0].cursor
+        : this.#presenceCursor + 1;
+      if (afterCursor < oldestCursor - 1) {
+        throw new SerialSessionError(
+          'session/cursor-expired',
+          `afterCursor ${afterCursor} is older than the retained presence event window`,
+          { oldestCursor },
+        );
+      }
+      for (const record of this.#presenceEvents) {
+        if (record.cursor > afterCursor && record.type === event) {
+          return this.#presenceEventResult(record, startedAt);
+        }
+      }
+    }
+    if (this.#state === 'ambiguous' && event !== 'ambiguous') {
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices; choose one explicitly`);
+    }
+    if (afterCursor === undefined) {
+      const currentPresence = presenceEventOfState(this.#state);
+      if (currentPresence === event) {
+        const hostTime = Date.now();
+        return {
+          status: 'event',
+          event: {
+            cursor: this.#presenceCursor,
+            type: event,
+            timestamp: hostIsoTime(hostTime),
+            hostTime,
+            clock: 'host',
+            port: typeof this.path === 'string' ? this.path : '',
+            state: this.#state,
+            presence: currentPresence,
+            reason: null,
+            lineCursor: this.#totalLines + 1,
+          },
+          elapsedMs: 0,
+          session: this.#presenceSession(),
+        };
+      }
+    }
+    if (signal?.aborted === true) {
+      throw new SerialSessionError('session/aborted', 'The device wait was aborted');
+    }
+    const waiter = { kind: 'presence', event, afterCursor, startedAt };
+    return this.#waitWithPresencePrimitive({
+      waiter,
+      timeoutMs,
+      signal,
+      onTimeout: () => ({
+        status: 'timeout',
+        timeout: true,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        state: this.#state,
+        presence: presenceOf('serial', this.#state),
+        session: this.#presenceSession(),
+      }),
+    });
+  }
+
+  /** 共用 waiter 原语：同一 settle/cleanup/timer/abort 路径，timer 一律 unref。 */
+  #waitWithPresencePrimitive({ waiter, timeoutMs, signal, onTimeout }) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let timer = null;
-      const waiter = {};
-
       const settle = (handler, value) => {
         if (settled) return;
         settled = true;
@@ -1013,7 +1138,7 @@ export class SerialSession {
           clearTimeout(timer);
           timer = null;
         }
-        this.#onlineWaiters.delete(waiter);
+        this.#presenceWaiters.delete(waiter);
         signal?.removeEventListener?.('abort', onAbort);
         handler(value);
       };
@@ -1021,7 +1146,7 @@ export class SerialSession {
       waiter.resolve = (value) => settle(resolve, value);
       waiter.reject = (error) => settle(reject, error);
 
-      this.#onlineWaiters.add(waiter);
+      this.#presenceWaiters.add(waiter);
 
       if (signal?.aborted === true) {
         settle(reject, new SerialSessionError('session/aborted', 'The device wait was aborted'));
@@ -1031,13 +1156,56 @@ export class SerialSession {
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      if (duration > 0) {
+      if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
         timer = setTimeout(() => {
-          settle(resolve, { online: false, timeout: true, state: this.#state, lastSeen: this.#lastSeen });
-        }, duration);
+          settle(resolve, onTimeout());
+        }, Math.floor(timeoutMs));
         timer.unref?.();
       }
     });
+  }
+
+  #presenceSession() {
+    const info = typeof this.getInfo === 'function' ? this.getInfo() : null;
+    return {
+      id: info?.id ?? this.id,
+      path: typeof info?.path === 'string' ? info.path : (typeof this.path === 'string' ? this.path : ''),
+      state: publicStateOf('serial', this.#state),
+      presence: presenceOf('serial', this.#state),
+    };
+  }
+
+  #presenceEventResult(record, startedAt) {
+    return {
+      status: 'event',
+      event: presenceEventPayload(record),
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      session: this.#presenceSession(),
+    };
+  }
+
+  #recordPresenceEvent(state, code) {
+    // closing 过程中不新记录 presence 事件。
+    if (this.#closing) return null;
+    const presence = presenceEventOfState(state);
+    if (presence === null || presence === this.#lastPresenceType) return null;
+    const record = {
+      cursor: this.#presenceCursor + 1,
+      type: presence,
+      hostTime: Date.now(),
+      state,
+      presence,
+      port: typeof this.path === 'string' ? this.path : '',
+      reason: typeof code === 'string' && code !== '' ? code : null,
+      lineCursor: this.#totalLines + 1,
+    };
+    this.#presenceCursor = record.cursor;
+    this.#lastPresenceType = presence;
+    this.#presenceEvents.push(record);
+    if (this.#presenceEvents.length > PRESENCE_EVENT_LIMIT) {
+      this.#presenceEvents.splice(0, this.#presenceEvents.length - PRESENCE_EVENT_LIMIT);
+    }
+    return record;
   }
 
   async #releaseTransport() {
@@ -1558,6 +1726,7 @@ export class SerialSession {
       this.appendWorkflowEvent(
         `设备重新上线，路径 ${previousPath.length > 0 ? previousPath : '（未知）'} → ${resolved.path}`,
         DEVICE_REAPPEAR_EVENT_KIND,
+        { eventKind: 'online' },
       );
     }
 
@@ -1619,34 +1788,57 @@ export class SerialSession {
     this.#lastErrorCode = DEVICE_AMBIGUOUS;
     const message = this.#ambiguousMessage(resolved);
     this.#setState('ambiguous', message, DEVICE_AMBIGUOUS);
-    this.appendWorkflowEvent(message, DEVICE_REAPPEAR_EVENT_KIND);
+    this.appendWorkflowEvent(message, DEVICE_REAPPEAR_EVENT_KIND, { eventKind: 'ambiguous' });
   }
 
-  #settleOnlineWaiters() {
-    if (this.#onlineWaiters.size === 0) return;
-    if (this.#state === 'connected') {
-      for (const waiter of [...this.#onlineWaiters]) {
-        waiter.resolve({ online: true, state: 'connected', lastSeen: this.#lastSeen });
+  #settlePresenceWaiters() {
+    if (this.#presenceWaiters.size === 0) return;
+    const waiters = [...this.#presenceWaiters];
+    if (this.#state === 'disconnected') {
+      for (const waiter of waiters) {
+        if (waiter.kind === 'online') {
+          waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is not open`));
+        } else {
+          waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
+            status: 'session-closed',
+            elapsedMs: Math.max(0, Date.now() - waiter.startedAt),
+            sessionId: this.id,
+            state: 'disconnected',
+          }));
+        }
       }
       return;
     }
     if (this.#state === 'ambiguous') {
-      for (const waiter of [...this.#onlineWaiters]) {
-        waiter.reject(new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices`));
+      for (const waiter of waiters) {
+        if (waiter.kind === 'online' || waiter.event !== 'ambiguous') {
+          waiter.reject(new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices`));
+        }
       }
-      return;
-    }
-    if (this.#state === 'disconnected') {
-      for (const waiter of [...this.#onlineWaiters]) {
-        waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is not open`));
-      }
-      return;
     }
     if (this.#state === 'error') {
       const code = this.#lastErrorCode === DEVICE_TIMEOUT ? DEVICE_TIMEOUT : DEVICE_OFFLINE;
-      for (const waiter of [...this.#onlineWaiters]) {
-        waiter.reject(new SerialSessionError(code, `Session ${this.id} is offline`));
+      for (const waiter of waiters) {
+        if (waiter.kind === 'online') {
+          waiter.reject(new SerialSessionError(code, `Session ${this.id} is offline`));
+        }
       }
+    }
+    if (this.#state === 'connected') {
+      for (const waiter of waiters) {
+        if (waiter.kind === 'online') {
+          waiter.resolve({ online: true, state: 'connected', lastSeen: this.#lastSeen });
+        }
+      }
+    }
+    // presence waiter 只被“新记录且满足 cursor/type 条件”的事件 settle。
+    const latest = this.#presenceEvents.length > 0 ? this.#presenceEvents[this.#presenceEvents.length - 1] : null;
+    if (latest === null) return;
+    for (const waiter of [...this.#presenceWaiters]) {
+      if (waiter.kind !== 'presence') continue;
+      if (latest.type !== waiter.event) continue;
+      if (waiter.afterCursor !== undefined && latest.cursor <= waiter.afterCursor) continue;
+      waiter.resolve(this.#presenceEventResult(latest, waiter.startedAt));
     }
   }
 
@@ -1968,7 +2160,7 @@ export class SerialSession {
 
   #setState(state, message, code) {
     if (this.#state === state && message === undefined) {
-      this.#settleOnlineWaiters();
+      this.#settlePresenceWaiters();
       return;
     }
     // A viewer must see the last received lines before the state frame that
@@ -1989,7 +2181,10 @@ export class SerialSession {
       frame.reconnectAttempt = this.#reconnectAttempt;
     }
     this.#emit(frame);
-    this.#settleOnlineWaiters();
+    // 先记录本次状态迁移对应的 presence 事件，再 settle waiter：同一 tick 的
+    // 迁移若满足等待条件，事件优先于关闭/超时返回。
+    this.#recordPresenceEvent(state, code);
+    this.#settlePresenceWaiters();
   }
 
   #emit(frame) {

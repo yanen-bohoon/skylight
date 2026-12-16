@@ -1595,7 +1595,7 @@ window.__ModuleLoader__.load({
     const MCP_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18']);
 
     /** MCP 面 `initialize.serverInfo.version`；与主机代码版本无关（§4.7）。 */
-    const MCP_SERVER_VERSION = '0.2.0';
+    const MCP_SERVER_VERSION = '0.3.0';
 
     /** 主机 HTTP 端点（§4.1 端点表）。 */
     const ENDPOINTS = Object.freeze({
@@ -1633,7 +1633,7 @@ window.__ModuleLoader__.load({
     const EVENT_FRAME_MAX_BYTES = 256 * 1024;
 
     /**
-     * 39 个动作名，按 §4.4 的 A3 + B6 + C5 + D8 + E6 + F11 分族逐字抄。
+     * 40 个动作名，按 §4.4 的 A3 + B6 + C6 + D8 + E6 + F11 分族逐字抄。
      *
      * G4：动作名只许从这里取，`host/actions.js` 的登记表必须与这张表一一对应。
      */
@@ -1647,7 +1647,7 @@ window.__ModuleLoader__.load({
         'sessions.close',
         'sessions.retry',
       ]),
-      SERIAL: Object.freeze(['serial.open', 'serial.write', 'serial.read', 'serial.snapshot', 'serial.flash']),
+      SERIAL: Object.freeze(['serial.open', 'serial.write', 'serial.read', 'serial.snapshot', 'serial.flash', 'serial.wait']),
       SSH: Object.freeze([
         'ssh.open',
         'ssh.write',
@@ -1674,7 +1674,7 @@ window.__ModuleLoader__.load({
       ]),
     });
 
-    /** 39 个动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
+    /** 40 个动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
     const ACTION_LIST = Object.freeze(Object.values(ACTION_NAMES).flat());
 
     /**

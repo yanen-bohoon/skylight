@@ -1,5 +1,5 @@
 /**
- * 动作面（§4.4 的 39 个动作）：`action 名 → 参数表 + 处理器`，一共一张登记表。
+ * 动作面（§4.4 的 40 个动作）：`action 名 → 参数表 + 处理器`，一共一张登记表。
  *
  * **动作名一个都不在本文件里写出来**（G4）：登记表的键是短字母，名字按下标与 `ACTION_LIST`
  * 对齐（`ACTION_NAMES.HOST[0]` …）。这一条是刻意的——`host/actions.js` 里出现任何动作名字面量，
@@ -47,8 +47,9 @@ import {
   SSH_TERMINAL_CODE_FAMILIES,
 } from './operation-result.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
-// 字段级契约跟着 flash-tool 走（§4.4 C）：动作层读它的 PARAMETERS，不另写一张表。
-import { PARAMETERS as FLASH_PARAMETERS } from './flash-tool.js';
+// 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
+import { FLASH_PARAMETERS } from './flash-parameters.js';
+import { lineEventOf, PRESENCE_EVENT_TYPES } from './serial-event.js';
 import { checkTransition, closingState } from './session-state.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
@@ -69,7 +70,7 @@ import {
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
 
-/** 这 39 个之外、或处理器缺席时的主机侧失败（不是参数错，不是越权）。 */
+/** 这 40 个之外、或处理器缺席时的主机侧失败（不是参数错，不是越权）。 */
 const INTERNAL = 'host/internal';
 
 /** §4.4 F：`main` 的 `profileServiceErrorCode()` 用同一根粗前缀（陷阱一）。 */
@@ -290,7 +291,7 @@ function profileValues(ctx) {
   return values;
 }
 
-/* ─────────────────────────── 39 个动作的参数表 ─────────────────────────── */
+/* ─────────────────────────── 40 个动作的参数表 ─────────────────────────── */
 
 /** `serial.open` 的每个字段都过同一套词汇表（`parseSerialOpenOptions`，一个字段都不改）。 */
 const serialOpenProblem = (params) => {
@@ -380,7 +381,9 @@ const P_SERIAL_READ = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
   cursor: (p) => optionalInteger(p?.cursor, 'cursor'),
   maxBytes: (p) => optionalInteger(p?.maxBytes, 'maxBytes'),
-  maxLines: (p) => optionalInteger(p?.maxLines, 'maxLines'),
+  maxLines: (p) => (p?.maxLines === undefined || (Number.isInteger(p.maxLines) && p.maxLines > 0)
+    ? null
+    : 'maxLines 必须是正整数'),
   waitMs: (p) => (p?.waitMs === undefined
     || (Number.isInteger(p.waitMs) && p.waitMs >= 0 && p.waitMs <= TIMEOUTS.SERIAL_READ_WAIT_MAX_MS)
     ? null
@@ -420,6 +423,22 @@ for (const name of Object.keys(FLASH_PARAMETERS.properties)) {
     throw new TypeError(`host/actions.js 的 serial.flash 参数表漏了 PARAMETERS 的字段 ${name}`);
   }
 }
+
+/** `serial.wait`：全部可选；sessionId/stableId 的二选一由处理器与工具层各自校验。 */
+const P_SERIAL_WAIT = {
+  sessionId: (p) => (p?.sessionId === undefined ? null : nonEmptyString(p.sessionId, 'sessionId')),
+  stableId: (p) => (p?.stableId === undefined ? null : nonEmptyString(p.stableId, 'stableId')),
+  event: (p) => (p?.event === undefined || PRESENCE_EVENT_TYPES.includes(p.event)
+    ? null
+    : `event 必须是 ${PRESENCE_EVENT_TYPES.join('/')} 之一`),
+  afterCursor: (p) => (p?.afterCursor === undefined || (Number.isInteger(p.afterCursor) && p.afterCursor >= 0)
+    ? null
+    : 'afterCursor 必须是非负整数'),
+  timeoutMs: (p) => (p?.timeoutMs === undefined
+    || (Number.isInteger(p.timeoutMs) && p.timeoutMs >= 1 && p.timeoutMs <= 60000)
+    ? null
+    : 'timeoutMs 必须是 1–60000 的整数'),
+};
 
 /**
  * `ssh.open`：直连要 `host` + `user`；给了 `profileId` 时连接字段由档案补。
@@ -612,6 +631,7 @@ const ROWS_SERIAL = [
   { P: P_SERIAL_READ, needsObject: true, run: runSerialRead },
   { P: P_SERIAL_SNAPSHOT, needsObject: true, run: runSerialSnapshot },
   { P: P_SERIAL_FLASH, needsObject: true, run: runSerialFlash },
+  { P: P_SERIAL_WAIT, needsObject: true, run: runSerialWait },
 ];
 
 const ROWS_SSH = [
@@ -666,7 +686,7 @@ if (BOUND.length !== ACTION_LIST.length) {
   throw new TypeError(`host/actions.js 的登记表有 ${BOUND.length} 行，protocol.js 有 ${ACTION_LIST.length} 个动作`);
 }
 
-/** 39 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
+/** 40 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
 export const ACTION_PARAMS = Object.freeze(Object.fromEntries(BOUND.map(({ action, P }) => [action, Object.freeze(P)])));
 
 /**
@@ -686,6 +706,7 @@ const HANDLER_NAMES = Object.freeze({
   runSerialRead,
   runSerialSnapshot,
   runSerialFlash,
+  runSerialWait,
   runSshOpen,
   runSshWrite,
   runSshExec,
@@ -975,6 +996,16 @@ async function runSerialWrite(ctx) {
  * （开流以来累计）与快照窗口的行数。旧实现拿窗口内下标当行号，缓冲一滚动游标就整体倒退，
  * 这里改成只信账本，不在动作层另数一遍行。
  */
+/** 按 UTF-8 字符边界把文本截到不超过 `maxBytes` 字节（不会切出半个多字节字符）。 */
+function truncateUtf8ToBytes(text, maxBytes) {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  let end = Math.max(0, Math.floor(maxBytes));
+  // 若切点落在多字节字符的续字节上，回退到该字符的首字节之前。
+  while (end > 0 && end < bytes.length && (bytes[end] & 0xC0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
 async function runSerialRead(ctx) {
   const { sessionId, cursor, maxBytes, maxLines, waitMs } = ctx.params;
   if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
@@ -990,23 +1021,54 @@ async function runSerialRead(ctx) {
     const totalLines = Number.isInteger(stats?.totalLines) ? stats.totalLines : lines.length;
     const firstSeq = totalLines - lines.length + 1;
     const from = Number.isInteger(cursor) && cursor >= 1 ? cursor : 1;
-    const absolute = lines.map((line, index) => ({
-      text: typeof line?.text === 'string' ? line.text : String(line ?? ''),
-      seq: firstSeq + index,
-    }));
+    const absolute = lines.map((line, index) => {
+      const text = typeof line?.text === 'string' ? line.text : String(line ?? '');
+      return {
+        ...(line !== null && typeof line === 'object' ? line : {}),
+        text,
+        seq: firstSeq + index,
+      };
+    });
     const visible = absolute.filter((line) => line.seq >= from);
     const limited = maxLines === undefined ? visible : visible.slice(0, maxLines);
-    let text = limited.map((line) => line.text).join('\n');
-    if (Number.isInteger(maxBytes) && maxBytes > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
-      text = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
+
+    // maxBytes 是整行预算：换行计入字节；首行自身超预算时按 UTF-8 边界截断该行
+    // 并标记 truncated，保证调用方拿到 1 行且游标前进（剩余内容仍在会话缓冲/归档）。
+    let returned = limited;
+    if (Number.isInteger(maxBytes) && maxBytes > 0 && limited.length > 0) {
+      if (Buffer.byteLength(limited[0].text, 'utf8') > maxBytes) {
+        returned = [{
+          ...limited[0],
+          text: truncateUtf8ToBytes(limited[0].text, maxBytes),
+          truncated: true,
+        }];
+      } else {
+        let used = 0;
+        let count = 0;
+        for (const line of limited) {
+          const cost = Buffer.byteLength(line.text, 'utf8') + (count > 0 ? 1 : 0);
+          if (used + cost > maxBytes) break;
+          used += cost;
+          count += 1;
+        }
+        returned = limited.slice(0, count);
+      }
     }
+
+    const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
+    const port = typeof info?.path === 'string'
+      ? info.path
+      : (typeof session.path === 'string' ? session.path : '');
+    const fallbackHostTime = ctx.now();
+    const events = returned.map((line) => lineEventOf(line, { port, fallbackHostTime }));
     return {
-      text,
-      nextCursor: limited.length === 0 ? from : limited[limited.length - 1].seq + 1,
-      lineCount: limited.length,
+      text: returned.map((line) => line.text).join('\n'),
+      nextCursor: returned.length === 0 ? from : returned[returned.length - 1].seq + 1,
+      lineCount: returned.length,
       totalLines,
       // 请求起点落在窗口之前的行数：被挤掉的那段如实报数，起点在窗口内就是 0。
       dropped: Math.max(0, firstSeq - from),
+      events,
     };
   };
 
@@ -1063,6 +1125,63 @@ async function runSerialFlash(ctx) {
   }
   await recordFlashAudit(ctx, result);
   return result;
+}
+
+/** 等待类失败保留服务层给出的完整 details（session/closed、cursor-expired 都要靠它）。 */
+function waitFailure(error, fallback) {
+  const code = serviceErrorCode(error, fallback);
+  const details = error?.details !== null && typeof error?.details === 'object' && Object.keys(error.details).length > 0
+    ? error.details
+    : errorDetails(error);
+  return failure(code, operationErrorMessage(error), details === undefined ? {} : { details });
+}
+
+/**
+ * `serial.wait`（§3）：等待既有串口会话的 presence 事件（online/offline/ambiguous/suspended）。
+ *
+ * 不创建会话、不轮询快照：等待原语在 `SerialSession.waitForPresence`（与 `waitForOnline` 共用
+ * 同一套 waiter/timer/abort/close settle）。`sessionId`/`stableId` 的查找必须带调用方 scope。
+ */
+async function runSerialWait(ctx) {
+  const { sessionId, stableId, event, afterCursor, timeoutMs } = ctx.params;
+  const hasSessionId = typeof sessionId === 'string' && sessionId.trim() !== '';
+  const hasStableId = typeof stableId === 'string' && stableId.trim() !== '';
+  if (hasSessionId === hasStableId) {
+    return validationFailure('exactly one of sessionId or stableId is required');
+  }
+  const service = ctx.services.sessions;
+  let session = null;
+  if (hasSessionId) {
+    if (sessionTypeOf(ctx.services, sessionId, ctx.scope) !== 'serial') return notFound(sessionId);
+    session = resolveSession(ctx, sessionId);
+    if (session === null) return notFound(sessionId);
+  } else {
+    if (service === null || typeof service?.findSerialSession !== 'function') {
+      return failure('session/not-found', `No serial session with stableId ${stableId}`);
+    }
+    try {
+      session = service.findSerialSession({ stableId, scope: ctx.scope });
+    } catch (error) {
+      return waitFailure(error, 'session/not-found');
+    }
+    if (session === null || session === undefined) {
+      return failure('session/not-found', `No serial session with stableId ${stableId}`);
+    }
+  }
+  if (typeof session.waitForPresence !== 'function') {
+    return failure('device/offline', 'Serial session does not support presence waiting');
+  }
+  const options = {
+    event: event ?? 'online',
+    timeoutMs: timeoutMs ?? 30000,
+    signal: ctx.signal,
+  };
+  if (afterCursor !== undefined) options.afterCursor = afterCursor;
+  try {
+    return ok(await session.waitForPresence(options));
+  } catch (error) {
+    return waitFailure(error, 'session/validation-failed');
+  }
 }
 
 /** 烧录失败的码取工具自己给的那一个；成功没有码（`null`）。 */
@@ -1755,7 +1874,7 @@ export function createActionDispatcher({
       return failure(VALIDATION_FAILED_CODE, `client.kind 必须是 ${CLIENT_KINDS.join(' / ')} 之一`);
     }
 
-    // ③ 39 个之外的请求是主机侧的问题，不是参数错。
+    // ③ 40 个之外的请求是主机侧的问题，不是参数错。
     const row = typeof request.action === 'string' ? rows.get(request.action) : undefined;
     if (row === undefined) return failure(INTERNAL, `未知动作 ${String(request.action)}`);
 
@@ -1778,6 +1897,18 @@ export function createActionDispatcher({
       return failure('host/unauthorized', 'token is missing, unknown, or revoked');
     }
 
+    // ⑤b mcp 调用收紧（§5.4.3）：必须项目级令牌，且 params.projectKey 提示存在并与绑定值一致。
+    // root/global 令牌或缺提示一律越权；不与 params 里的其它自报身份混用。
+    if (client.kind === 'mcp') {
+      const hintedProject = hintOf(request.params).projectKey;
+      if (scope.level !== 'project' || typeof hintedProject !== 'string' || hintedProject.trim() !== scope.projectKey) {
+        return failure(
+          SCOPE_REQUIRED_CODE,
+          'mcp requests require a project-scoped token and a matching params.projectKey hint',
+        );
+      }
+    }
+
     // ⑥ 处理器：缺席不假装成功；抛出来的才是主机内部异常。
     //
     // 处理器返回的失败信封已经过 `serviceErrorCode()` 那一层包装（服务码如实透出），原样交回；
@@ -1796,7 +1927,7 @@ export function createActionDispatcher({
 
   return {
     dispatch,
-    /** 登记表（39 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
+    /** 登记表（40 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
     actions: () => [...rows.keys()],
     /** 参数表（与 §4.4 一一对应的那张冻结表，同一个引用）。 */
     params: () => ACTION_PARAMS,
