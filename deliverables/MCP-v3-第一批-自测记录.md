@@ -143,6 +143,7 @@ npm test
 4. **旧客户端兼容**：`--project` / `DSH_IO_WORKBENCH_PROJECT` / cwd 不再作为 MCP 项目来源，只告警一次；依赖旧隐式行为的脚本需显式传 `project`。
 5. **N-3（非阻塞遗留）**：会话关闭时先释放传输再拒绝 waiter 的时序调整不在本批范围，保留给后续批次。
 6. **N-4（非阻塞遗留）**：内部测试夹具（`test/host-audit.test.mjs`、`test/ssh-command-guard-session.test.mjs`、`test/ssh-terminal-rpc.test.mjs`、`test/ssh-terminal-wait-exec.test.mjs`）仍直接注册 `uncategorized` 的 mcp 令牌；它们绕过 `/client/register`，不违反端点契约，后续批次迁移。
+7. **N-4（2026-12-16 serial_wait current 红线评审，非阻塞遗留）**：`test/host-contract.test.mjs` 的 `serial.wait` 返回键表（约 `:721`）与对应 stub（约 `:801-812`）仍是 event-only 旧形状；表驱动测试用 stub 自造形状，不覆盖 `current`/`timeout`。本批不动，后续批次把 `current`/`event`/`timeout` 三种成功形状分别显式断言。
 
 ## 8. 红线评审返工（B-1）
 

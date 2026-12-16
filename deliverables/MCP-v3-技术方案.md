@@ -14,7 +14,7 @@
 |---|---|---|---|
 | 1 | P0：`serial_flash` 接入 MCP | 新增第 10 个工具 `serial_flash`，直接复用现有 `host/flash-tool.js` 与 `serial.flash` 动作；字段 schema 抽到 L0 `host/flash-parameters.js` 唯一一份；保留 `/rpc serial.flash` 原样结果，只在 `mcpResult` 对 `serial_flash` 成功结果做信封归一 | MCP 工具 + 动作面不变（`serial.flash` 已存在） |
 | 2 | P1：`serial_read` 事件 | 保留 `text`，新增 `events`；每个事件至少含 `cursor`、`timestamp`（ISO-8601 带 `Z`）、`clock:"host"`、`kind`、`port`、`source`、`text`；事件只描述本次实际返回的行，`events.length === lineCount` | `/rpc serial.read` 与 MCP `serial_read` 的返回新增字段 |
-| 3 | P1：`serial_wait` | 新增动作 `serial.wait`（动作面 39→40）与 MCP 工具 `serial_wait`；按 `sessionId` 或 `stableId` 等 `online/offline/ambiguous/suspended`；复用/泛化 `waitForOnline` 的等待器，不写第二套等待循环；三种结局用 `status` + 错误码区分 | 动作面 + MCP 工具 + `SerialSession` |
+| 3 | P1：`serial_wait` | 新增动作 `serial.wait`（动作面 39→40）与 MCP 工具 `serial_wait`；按 `sessionId` 或 `stableId` 等 `online/offline/ambiguous/suspended`；复用/泛化 `waitForOnline` 的等待器，不写第二套等待循环；四种（current/event/timeout/closed）结局用 `status` + 错误码区分 | 动作面 + MCP 工具 + `SerialSession` |
 | 4 | P2：原始字节导出 | Host 在会话日志目录旁落 `raw.bin` + `raw.index.ndjson` + `raw.meta.json`，只记 RX 字节；`serial_read.raw` 返回摘要与不透明 `fileRef`，新增 `serial_raw_read` 工具/`serial.raw.read` 动作按 `byteOffset/maxBytes` 分页读 base64；丢失计数/缺口显式上报 | 归档 + `SerialSession` 采集钩子 + MCP/动作面 |
 | 5 | P2：项目归属（owner 已裁定） | MCP 面**取消隐式默认项目**：去掉 Codex 配置里的 `--project uncategorized`；所有 MCP 工具显式必填 `project`；proxy 用 root token 按请求项目换项目级令牌，Host 校验 `projectKey` 提示与令牌作用域一致；Host 保留 `uncategorized` 仅作非 MCP 兼容默认 | MCP 工具 schema + proxy + `/client/register` + `/rpc` mcp 校验 |
 
@@ -444,7 +444,7 @@ const payload = result?.ok === true
     "lineCursor": 43
   },
   "elapsedMs": 1820,
-  "session": { "id": "serial-1", "path": "COM19", "state": "connected", "presence": "online" }
+  "session": { "id": "serial-1", "path": "COM19", "state": "open", "presence": "online" }
 }
 ```
 
@@ -895,7 +895,7 @@ startup_timeout_sec = 30
 - 测试：`test/host-contract.test.mjs`（动作计数/参数/返回表、serial.flash 原样、/client/register 兼容、/rpc mcp 校验）、`test/serial-events.test.mjs`（新）、`test/serial-wait.test.mjs`（新）、`test/intermittent-*.test.mjs`/`test/serial-service.test.mjs`/`test/session-tool` 相关适配（若行为边界变化）
 - 不碰：`host/mcp-face.js`、`host/protocol.js`、`host/host-server.js`、`mcp/*`、`host/log-archive.js`、`host/log-persister.js`、`app/services.mjs`、文档。
 
-**接口输出**：`serial.wait` 行为与三种结局；`serial.read` 的 `events`/`raw` 摘要（raw 信息来自 D3 服务方法/默认不可用）；`setRawPersister({append(chunk), stats?})` 接口；`serial-event.js` 纯函数。
+**接口输出**：`serial.wait` 行为与四种（current/event/timeout/closed）结局；`serial.read` 的 `events`/`raw` 摘要（raw 信息来自 D3 服务方法/默认不可用）；`setRawPersister({append(chunk), stats?})` 接口；`serial-event.js` 纯函数。
 
 #### D3：原始字节落盘与读取
 

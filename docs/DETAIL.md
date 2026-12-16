@@ -115,8 +115,8 @@ dsh-pane 是一个 DSH bundle：它在右侧栏添加「dsh-pane」标签，把�
 - 与人类同权的 `serial_flash` Agent 工具（probe/plan/flash/erase，无审批），esptool 输出写回同一实时会话，并通过 `suspendForFlash()` → `resumeAfterFlash()` 保持人类观察；
 - MCP v3 工具面（`MCP_SERVER_VERSION` 0.3.0，12 个工具：`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`、`serial_raw_read`），每个工具都必填显式 `project`，由 stdio 代理按项目换项目级令牌，不再有 `--project`/env/cwd 隐式回退；
 - `serial_read` 在既有 `text` 之外返回归一的 `events`（只覆盖本次返回的行，含绝对行游标 `cursor`、UTC `timestamp`/`hostTime`/`clock:"host"`、`kind`（`rx`/`tx`/`flash`/`online`/`offline`/`ambiguous`/`suspended`/`event`）、`port`、`source`），`maxBytes` 按整行预算、可选 `maxLines`；以及
-- `serial_wait`（动作 `serial.wait`）：按 `sessionId` 或 `stableId` 等待既有串口会话的 presence 事件（`online`/`offline`/`ambiguous`/`suspended`），使用独立的 presence 事件游标（`afterCursor`），`timeoutMs` 1..60000，区分 `event`/`timeout`/`session-closed` 三种结局且从不创建会话；以及
 - `serial_raw_read`（动作 `serial.raw.read`）：按 `raw.bin` 的**文件偏移**分页读原始 RX 字节（`byteOffset` ≥ 0，`maxBytes` 1..1048576），返回不透明 `fileRef`、`nextOffset`/`eof`、丢失计数与 `gaps`；活跃/已关闭会话都只按项目作用域解析，客户端不能传路径，响应不含宿主绝对路径；以及
+- `serial_wait`（动作 `serial.wait`）：按 `sessionId` 或 `stableId` 等待既有串口会话的 presence 事件（`online`/`offline`/`ambiguous`/`suspended`），使用独立的 presence 事件游标（`afterCursor`），`timeoutMs` 1..60000，区分 `current`/`event`/`timeout`/`session-closed` 四种结局（立即命中带 `observedAt`，不伪造 `event`）且从不创建会话；以及
 - 面板「复制 AI 摘要」。
 
 端口发现是**只读**的：枚举阶段不会向端口写入数据。每个连接会话只打开所选端口、读取字节流；仅在人类明确提交发送栏/命令行内容或执行烧录时写入。手动「断开」会停止自动重连并释放端口。写回执以**操作系统接收字节**为准，不等待 USB CDC 的 flush 回调——ESP32 USB Serial/JTAG 上该回调可能永不返回，等待它会造成 `session/write-timeout`。原始 RX 字节录制（`raw.bin`/`raw.index.ndjson`/`raw.meta.json`，默认开启）已启用，可通过 `DSH_SERIAL_RAW_ENABLED=0` 关闭；panic 地址还原在当前版本**尚未启用**。
