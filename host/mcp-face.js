@@ -71,18 +71,21 @@ const nameSchema = Object.freeze({
 
 const SERIAL_WAIT_DESCRIPTION = 'Wait for a presence event (online, offline, ambiguous, or suspended) on an existing '
   + 'serial session, selected by sessionId or stableId in the required project. This waits on presence state '
-  + 'transitions, not on log lines; it never creates a serial session (use serial_session wait-online to wait for '
-  + 'current/future online and possibly create an intermittent session). event defaults to online. afterCursor is the '
-  + 'presence event cursor: pass event.cursor from the previous serial_wait result to wait for a strictly newer '
-  + 'matching event; do not pass serial_read.nextCursor, which is a line cursor in a different cursor space. Omit '
-  + 'afterCursor to start from now (an already-matching current presence returns immediately). timeoutMs defaults to '
-  + '30000 (1..60000). Outcomes: status:"event" with event {cursor,type,timestamp,hostTime,clock:"host",port,state,'
-  + 'presence,reason,lineCursor}, elapsedMs and session; status:"timeout" with timeout:true, elapsedMs, state, '
-  + 'presence and session; or isError with session/closed when the session closes (details.status:"session-closed"). '
-  + 'Errors also include session/not-found, device/ambiguous, session/aborted, session/cursor-expired and '
-  + 'session/validation-failed. Example: serial_wait({project:"C:\\\\work\\\\demo", sessionId:"serial-1", '
-  + 'event:"online", afterCursor:6, timeoutMs:30000}) → {ok:true, status:"event", event:{cursor:7, type:"online", '
-  + '...}, elapsedMs:1820, session:{...}}.';
+  + 'transitions, not on log lines, and it never creates a session or opens a port. If the device may not have a '
+  + 'session yet, first call serial_open with presencePolicy:"intermittent" plus stableId to keep an intermittent '
+  + 'session, then call serial_wait on that session. event defaults to online. afterCursor is the presence event '
+  + 'cursor: pass event.cursor from the previous serial_wait result to wait for a strictly newer matching event; do '
+  + 'not pass serial_read.nextCursor, which is a line cursor in a different cursor space. When afterCursor is omitted '
+  + 'and the current presence already matches, the call returns status:"current" immediately with observedAt (the '
+  + 'Host observation time) and no event field. status:"event" is reserved for real presence transitions, and its '
+  + 'event.timestamp is the recorded transition time, never the call time. timeoutMs defaults to 30000 (1..60000). '
+  + 'Outcomes: status:"current" with observedAt, elapsedMs, state, presence and session; status:"event" with event '
+  + '{cursor,type,timestamp,hostTime,clock:"host",port,state,presence,reason,lineCursor}, elapsedMs and session; '
+  + 'status:"timeout" with timeout:true, elapsedMs, state, presence and session; or isError with session/closed when '
+  + 'the session closes (details.status:"session-closed"). Errors also include session/not-found, device/ambiguous, '
+  + 'session/aborted, session/cursor-expired and session/validation-failed. Example: serial_wait('
+  + '{project:"C:\\\\work\\\\demo", sessionId:"serial-1", event:"online", afterCursor:6, timeoutMs:30000}) → '
+  + '{ok:true, status:"event", event:{cursor:7, type:"online", ...}, elapsedMs:1820, session:{...}}.';
 
 /**
  * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致；v3 所有工具显式必填 `project`，

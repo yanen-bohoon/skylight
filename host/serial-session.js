@@ -1083,7 +1083,8 @@ export class SerialSession {
    *
    * Semantics (v3 §3.3/§3.4):
    *  - `afterCursor` omitted: start from now; a currently matching presence returns
-   *    immediately, otherwise wait for the next transition into the target presence.
+   *    `status:'current'` + `observedAt` immediately (no fabricated event), otherwise
+   *    wait for the next transition into the target presence.
    *  - `afterCursor` given: scan retained events with cursor > afterCursor first,
    *    otherwise wait for a future matching transition.
    *  - session `disconnected`/closed → `session/closed` with details.status
@@ -1139,22 +1140,14 @@ export class SerialSession {
     if (afterCursor === undefined) {
       const currentPresence = presenceEventOfState(this.#state);
       if (currentPresence === event) {
-        const hostTime = Date.now();
+        // 立即命中只是「当前已匹配」的观测，不是一次迁移：不伪造 event/游标，
+        // observedAt 是本次调用的 Host 时刻；event 只留给 #presenceEvents 里的真实记录。
         return {
-          status: 'event',
-          event: {
-            cursor: this.#presenceCursor,
-            type: event,
-            timestamp: hostIsoTime(hostTime),
-            hostTime,
-            clock: 'host',
-            port: typeof this.path === 'string' ? this.path : '',
-            state: this.#state,
-            presence: currentPresence,
-            reason: null,
-            lineCursor: this.#totalLines + 1,
-          },
+          status: 'current',
+          observedAt: hostIsoTime(Date.now()),
           elapsedMs: 0,
+          state: this.#state,
+          presence: currentPresence,
           session: this.#presenceSession(),
         };
       }

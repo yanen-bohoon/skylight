@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as face from '../host/mcp-face.js';
 import * as protocol from '../host/protocol.js';
+import { SerialSession } from '../host/serial-session.js';
 import { FLASH_PARAMETERS, FLASH_ACTION_VALUES } from '../host/flash-parameters.js';
 import { PRESENCE_EVENT_TYPES } from '../host/serial-event.js';
 import { ClientRegistry } from '../host/client-registry.js';
@@ -358,6 +359,14 @@ test('tools: the v0 limitation paragraph is gone from every description', () => 
   assert.match(waitDesc, /never creates/i);
   assert.match(waitDesc, /event\.cursor/);
   assert.match(waitDesc, /serial_read\.nextCursor/);
+  // MCP 面没有 serial_session 入口：等一个可能尚无会话的设备必须走
+  // serial_open(presencePolicy:"intermittent" + stableId) → serial_wait 两步。
+  assert.doesNotMatch(waitDesc, /serial_session/);
+  assert.match(waitDesc, /serial_open/);
+  assert.match(waitDesc, /presencePolicy/);
+  assert.match(waitDesc, /status:"current"/);
+  assert.match(waitDesc, /observedAt/);
+  assert.match(waitDesc, /never the call time/);
 });
 
 test('map: each tool maps to the frozen host action', () => {
@@ -638,6 +647,56 @@ test('results: entries carry sessionType and keep kind as the chip class', async
     assert.ok(['serial', 'ssh'].includes(entry.sessionType), `${toolName} 结果条目必须带 sessionType`);
     assert.ok(['native', 'bridge', 'unknown'].includes(entry.kind), `${toolName} 结果条目必须保留芯片分类 kind`);
   }
+});
+
+/** serial_wait 立即命中的真实会话：只替换传输层，presence/状态机仍走 SerialSession。 */
+class WaitTestTransport {
+  async open() {}
+  async write(data) { return { bytesWritten: data.length }; }
+  async close() {}
+  onData() { return () => {}; }
+  onError() { return () => {}; }
+  onClose() { return () => {}; }
+  async setSignals() {}
+}
+
+test('results: serial_wait immediate hit flattens to status:current with observedAt and no event', async (t) => {
+  const session = new SerialSession({ id: 'serial-1', path: 'COM19', baudRate: 115200, transport: new WaitTestTransport() });
+  await session.open();
+  t.after(() => session.close());
+  const services = {
+    sessions: {
+      listSessions: () => [{
+        id: 'serial-1', sessionType: 'serial', kind: 'native', name: 'COM19 #1', project: PROJECT,
+        state: 'open', presence: 'online', path: 'COM19', baudRate: 115200,
+      }],
+      getSession: () => session,
+    },
+  };
+  const { call } = mcpHarness(services);
+
+  const before = Date.now();
+  const result = await call('serial_wait', { sessionId: 'serial-1', event: 'online' });
+  const after = Date.now();
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+
+  const body = face.mcpResult(result, 'serial_wait');
+  assert.equal(body.isError, undefined, 'current 是成功结局，不是 isError');
+  const payload = JSON.parse(body.content[0].text);
+  const { observedAt, ...rest } = payload;
+  assert.deepEqual(rest, {
+    ok: true,
+    status: 'current',
+    elapsedMs: 0,
+    state: 'connected',
+    presence: 'online',
+    session: { id: 'serial-1', path: 'COM19', state: 'open', presence: 'online' },
+  });
+  assert.equal(Object.hasOwn(payload, 'event'), false, 'current 不伪造迁移事件');
+  assert.equal(Object.hasOwn(payload, 'timeout'), false);
+  assert.match(observedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  const observed = Date.parse(observedAt);
+  assert.equal(observed >= before && observed <= after, true, 'observedAt 是调用时的 Host 观测时刻');
 });
 
 test('errors: cli/* never appears in an MCP result', async () => {

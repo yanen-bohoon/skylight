@@ -357,7 +357,7 @@ const payload = result?.ok === true
 
 - MCP 工具名：`serial_wait`（追加在 `serial_flash` 之后；`TOOL_ACTIONS.serial_wait = ACTION_NAMES.SERIAL[5]`）。
 - 宿主动作：新增 `serial.wait`（`ACTION_NAMES.SERIAL` 末尾追加，索引 5；`ROWS_SERIAL` 追加第 6 行；`HANDLER_NAMES` 加 `runSerialWait`）。**动作面 39→40**（若同时采纳 §4 的 `serial.raw.read`，则为 41，见 §6.2 清单）。
-- 工具描述要求：按 `sessionId` 或 `stableId` 等待 `online`/`offline`/`ambiguous`/`suspended` 事件；说明 `afterCursor`、超时、三种结局、与 `serial_session wait-online` 的区别（后者等「当前/未来在线」并可能创建间歇会话；`serial_wait` 等「presence 事件」且不创建会话）；必须带 `Example:`。
+- 工具描述要求：按 `sessionId` 或 `stableId` 等待 `online`/`offline`/`ambiguous`/`suspended` 事件；说明 `afterCursor`、超时、四种结局（含 `status:'current'`），以及 MCP 客户端可走的两步流程：设备可能尚无会话时先用 `serial_open`（`presencePolicy:"intermittent"` + `stableId`）建立间歇会话，再 `serial_wait`；`serial_wait` 本身从不创建会话（`serial_session wait-online` 是 DSH 宿主入口，不在 MCP 工具面上）；必须带 `Example:`。
 
 **MCP inputSchema**（`withProject` 后 `project` 必填）：
 
@@ -374,7 +374,7 @@ const payload = result?.ok === true
   - `sessionId` 与 `stableId` 必须**恰好一个**非空字符串；两者都给/都不给 → `tool/invalid-arguments`（`serial_wait: exactly one of sessionId or stableId is required`）。
   - `event` 枚举检查（非法值 → `tool/invalid-arguments`）；`afterCursor` 非负整数；`timeoutMs` 整数且在范围内（宿主动作层再校验一次，直接 `/rpc` 调用者也受保护，失败码 `session/validation-failed`）。
 - 宿主动作 `serial.wait` 参数表 `P_SERIAL_WAIT`：`sessionId`（可选非空字符串）、`stableId`（可选非空字符串）、`event`（枚举/默认 online）、`afterCursor`（可选非负整数）、`timeoutMs`（可选整数 1..60000）；`needsObject:true`。`hintOf`/`authorize` 不变；`scope` 由令牌绑定（MCP 侧由 §5 的 `project` 决定项目令牌）。
-- `stableId` 查找复用 `SerialLogService.findSerialSession({stableId, scope})`；若同 scope 下多个会话命中同一 `stableId`，返回 `device/ambiguous`；未命中 → `session/not-found`（不泄露其它项目）；`sessionId` 不在 scope 内/不存在同 `session/not-found`。不隐式创建会话（需要创建/等当前在线请用 `serial_session wait-online`）。
+- `stableId` 查找复用 `SerialLogService.findSerialSession({stableId, scope})`；若同 scope 下多个会话命中同一 `stableId`，返回 `device/ambiguous`；未命中 → `session/not-found`（不泄露其它项目）；`sessionId` 不在 scope 内/不存在同 `session/not-found`。不隐式创建会话（MCP 客户端要等尚无会话的设备，先用 `serial_open` 的 `presencePolicy:"intermittent"`+`stableId` 建会话，再 `serial_wait`；DSH 宿主仍可用 `serial_session wait-online`）。
 
 ### 3.2 事件来源与等待器复用
 
@@ -401,14 +401,31 @@ const payload = result?.ok === true
   - 将 `SerialSession` 现有 `#onlineWaiters` 的集合/定时器/abort/清理/状态 settle 逻辑**泛化**为一个 presence waiter 原语（`#presenceWaiters` + `waitForPresence({event, afterCursor, timeoutMs, signal})`）；`waitForOnline` 保留现有签名/错误语义，内部委托同一原语（或原语与 `waitForOnline` 共用同一 settle/cleanup 函数），**不写第二套轮询/定时器**。
   - `serial.wait` 的 handler 调用 `session.waitForPresence(...)`，不自行 setInterval/轮询快照。
   - 保持既有 `waitForOnline` 语义（供 `serial_session wait-online`、`flash-tool`、`serial_log wait` 使用）：`connected` 立即 resolve；`ambiguous` 抛 `device/ambiguous`；`disconnected` 抛 `session/closed`；`error` 抛 `device/offline`/`device/timeout`；超时 resolve `{online:false,timeout:true,state,lastSeen}`；abort 抛 `session/aborted`。
-  - `waitForPresence` 的语义见 §3.3：目标 `online` 在已 `connected` 时立即事件；目标其它 presence 按当前/未来匹配；`disconnected`/关闭 → `session/closed`；进入 `ambiguous` 且目标不是 `ambiguous` → `device/ambiguous`（与 `waitForOnline` 一致，避免死等）；超时 resolve timeout 结果。
+  - `waitForPresence` 的语义见 §3.3：目标 `online` 在已 `connected` 时立即返回 `status:'current'`（不伪造 event）；目标其它 presence 按当前/未来匹配；`disconnected`/关闭 → `session/closed`；进入 `ambiguous` 且目标不是 `ambiguous` → `device/ambiguous`（与 `waitForOnline` 一致，避免死等）；超时 resolve timeout 结果。
 - **与 `serial_read` 的 `kind` 对齐**：`serial_wait` 返回的 `event.type` 与 §2.3 的 `kind` 同名同义（`online/offline/ambiguous/suspended`）；`serial_read.events` 中的这些事件来自已记录的工作流行，`serial_wait` 来自状态迁移日志；两者 `cursor` 命名空间不同（行游标 vs 事件游标），文档和工具描述必须写明。
 
-### 3.3 结果形状与三种结局（冻结）
+### 3.3 结果形状与四种结局（冻结）
 
 宿主动作 `serial.wait` 成功走标准 `ok(value)`（`/rpc` 为 `{ok:true,value:{...}}`，MCP 扁平为 `{ok:true,...}`）；会话关闭/不存在/参数错走 `failure(...)`。MCP `mcpResult` 对 `{ok:true}` 直接展开，对失败加 `isError:true`。
 
-1. **事件发生**（`ok:true`，`status:'event'`）：
+1. **当前态命中**（`ok:true`，`status:'current'`；仅在省略 `afterCursor` 且当前 presence 已等于目标 `event` 时）：
+
+```json
+{
+  "ok": true,
+  "status": "current",
+  "observedAt": "2026-12-16T05:51:33.918Z",
+  "elapsedMs": 0,
+  "state": "connected",
+  "presence": "online",
+  "session": { "id": "serial-1", "path": "COM19", "state": "open", "presence": "online" }
+}
+```
+
+- `observedAt` 是本次调用的 Host 观测时刻（ISO-8601 UTC `Z`），不是迁移时间；两次连续调用可以不同。
+- 不出现 `event` 字段（不伪造迁移），不出现 `timeout`；`elapsedMs` 恒为 0；顶层 `state` 是会话内部状态（与 timeout 结局一致），`presence` 是映射后的 presence，`session` 取 `#presenceSession()`（`state` 为公开映射值）。
+
+2. **事件发生**（`ok:true`，`status:'event'`）：
 
 ```json
 {
@@ -431,7 +448,7 @@ const payload = result?.ok === true
 }
 ```
 
-2. **等待超时**（`ok:true`，`status:'timeout'`；与 `waitForOnline`/`serial_session wait-online` 的「超时不是错」一致；MCP 无 `isError`）：
+3. **等待超时**（`ok:true`，`status:'timeout'`；与 `waitForOnline`/`serial_session wait-online` 的「超时不是错」一致；MCP 无 `isError`）：
 
 ```json
 {
@@ -445,7 +462,7 @@ const payload = result?.ok === true
 }
 ```
 
-3. **会话关闭**（`ok:false`，错误码 `session/closed`，`details.status:'session-closed'`；MCP `isError:true`）：
+4. **会话关闭**（`ok:false`，错误码 `session/closed`，`details.status:'session-closed'`；MCP `isError:true`）：
 
 ```json
 {
@@ -473,14 +490,14 @@ const payload = result?.ok === true
 | `session/validation-failed` | 参数非法（如 `timeoutMs` 越界、两者都给/都不给、`afterCursor` 超出当前事件游标） | 同上 |
 | `session/cursor-expired` | `afterCursor` 早于保留窗口（见 §3.4） | 同上 |
 
-- **三种结局可区分性**：事件 = `ok:true,status:'event'`；超时 = `ok:true,status:'timeout',timeout:true`；会话关闭 = `ok:false,error.code:'session/closed'` 且 `details.status:'session-closed'`。不把关闭混进 timeout，不把 timeout 变成异常。
+- **四种结局可区分性**：当前态 = `ok:true,status:'current'`（带 `observedAt`，无 `event`）；事件 = `ok:true,status:'event'`（带真实迁移记录 `event`）；超时 = `ok:true,status:'timeout',timeout:true`；会话关闭 = `ok:false,error.code:'session/closed'` 且 `details.status:'session-closed'`。不把当前态伪装成事件，不把关闭混进 timeout，不把 timeout 变成异常。
 - 返回的 `session` 投影取 `session.getInfo()` 的 `{id,path,state,presence}`（状态为公开映射后的值；路径可能已迁移，取返回时最新值）。
 
 ### 3.4 `afterCursor` 语义（冻结）
 
 - `cursor` 命名空间：`serial_wait` 使用**会话 presence 事件游标**（`SerialSession` 内部单调递增，从 1 起；每次 presence 迁移 +1），**不是** `serial_read` 的行游标/`nextCursor`。工具描述必须写明「`afterCursor` 来自上一次 `serial_wait` 返回的 `event.cursor`；不要传 `serial_read.nextCursor`」。
 - **省略 `afterCursor`**：从当前时刻起——
-  - 若当前会话的可等待 presence 已等于目标 `event`（例如已 `connected` 等 `online`，或已 `waiting-device` 等 `offline`），**立即返回** `status:'event'`（事件游标取当前事件游标；若日志尚无记录则为 0，`lineCursor` 取当前 `stats.totalLines + 1`）；
+  - 若当前会话的可等待 presence 已等于目标 `event`（例如已 `connected` 等 `online`，或已 `waiting-device` 等 `offline`），**立即返回** `status:'current'` + `observedAt`（本次调用的 Host 观测时刻），不伪造 `event`；`event` 的时间戳/游标只来自真实迁移记录；
   - 否则等待下一次进入目标 presence 的迁移；期间的其它 presence 迁移不结束等待。
 - **给定 `afterCursor`**：只认事件游标**严格大于** `afterCursor` 的匹配事件：
   - 先扫保留窗口内满足 `cursor > afterCursor && type === event` 的最早事件，命中立即返回；
@@ -948,12 +965,13 @@ startup_timeout_sec = 30
 | M2-4 | `serial_read` 旧字段被改名/删除，或 `serial.snapshot`/`ssh.read` 被加字段 | 既有 `host-contract`/`serial-read` 用例 + 零影响断言 |
 | M2-5 | `serial.wait` 未登记（动作 40 缺失/索引错位）或参数表漏字段 | `host-contract` 表驱动/数量/family 计数；`architecture` G4/登记表断言 |
 | M2-6 | `afterCursor` 被忽略（省略/给定都返回历史事件或都只等未来）；事件游标回绕/重置 | `test/serial-wait.test.mjs` 游标/省略/过期用例 |
-| M2-7 | 超时被报成 `session/closed`，或关闭被报成 timeout，或 timeout 变成 `isError` | `test/serial-wait.test.mjs` 三结局用例（/rpc + MCP） |
+| M2-7 | 超时被报成 `session/closed`，或关闭被报成 timeout，或 timeout 变成 `isError` | `test/serial-wait.test.mjs` 四结局用例（/rpc + MCP） |
 | M2-8 | 等待期间会话关闭不 settle waiter（悬挂）；或 `waitForOnline` 被复制成第二套轮询/定时器 | `test/serial-wait.test.mjs` 关闭/abort/并发/无泄漏；代码评审/单测断言 `waitForOnline` 与新原语共用 settle |
 | M2-9 | `stableId` 跨项目可见/多匹配未报 `device/ambiguous` | `test/serial-wait.test.mjs` 项目隔离/歧义用例 |
 | M2-10 | `timeoutMs` 0/越界被接受，或超时不清理 timer/waiter | 参数校验/并发清理用例 |
 | M2-11 | 生产者未写 `eventKind` 导致线上 `online/ambiguous` 归一为 `event`；或为事件追加文本行 | `test/serial-events.test.mjs` + 既有 snapshot/行数零影响断言 |
 | M2-12 | dispatcher mcp 校验缺失/错码（与 D1 协同） | `host-contract`/`host-scope` |
+| M2-13 | 当前态被报成 `event`（用调用时刻伪造事件时间戳/游标），或 `status:'current'` 同时带 `event`；`observedAt` 缺失/非 ISO-Z；`afterCursor` 给定时也对当前匹配返回 `current` | `test/serial-wait.test.mjs` 当前态与 afterCursor 用例；`test/mcp-face.test.mjs` current 载荷用例 |
 
 #### D3（raw bytes）
 

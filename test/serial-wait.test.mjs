@@ -151,34 +151,94 @@ function assertTimeoutShape(result, expected) {
 
 /* ─────────────────────── SerialSession.waitForPresence ─────────────────────── */
 
-test('waitForPresence: omitted afterCursor returns current matching presence immediately with frozen event shape', async (t) => {
+test('waitForPresence: omitted afterCursor reports status:current with observedAt and no fabricated event', async (t) => {
   const session = makeSession({ id: 'presence-immediate', path: 'COM9' });
   await session.open();
   t.after(() => session.close());
 
-  const before = Date.now();
-  const result = await session.waitForPresence({ event: 'online', timeoutMs: 500 });
-  const after = Date.now();
-  assert.equal(result.status, 'event');
-  assert.equal(result.elapsedMs, 0);
-  const { event } = result;
-  assert.equal(event.cursor, 1);
-  assert.equal(event.type, 'online');
-  assert.equal(event.clock, 'host');
-  assert.equal(Number.isInteger(event.hostTime), true);
-  assert.equal(event.hostTime >= before && event.hostTime <= after, true);
-  assert.equal(event.timestamp, new Date(event.hostTime).toISOString());
-  assert.match(event.timestamp, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
-  assert.equal(event.port, 'COM9');
-  assert.equal(event.state, 'connected');
-  assert.equal(event.presence, 'online');
-  assert.equal(event.reason, null);
-  assert.equal(event.lineCursor, 1);
-  assert.deepEqual(result.session, { id: 'presence-immediate', path: 'COM9', state: 'open', presence: 'online' });
-  // 默认 event 是 online：省略 event 同样命中。
+  const beforeFirst = Date.now();
+  const first = await session.waitForPresence({ event: 'online', timeoutMs: 500 });
+  const afterFirst = Date.now();
+  const second = await session.waitForPresence({ event: 'online', timeoutMs: 500 });
+  const afterSecond = Date.now();
+
+  // 连续两次立即命中：各自只报告观测时间，不重放/不伪造迁移事件。
+  for (const [result, lower, upper] of [
+    [first, beforeFirst, afterFirst],
+    [second, afterFirst, afterSecond],
+  ]) {
+    assert.equal(result.status, 'current');
+    assert.equal(result.elapsedMs, 0);
+    assert.equal(Object.hasOwn(result, 'event'), false, 'current 结局不得带 event 字段');
+    assert.equal(Object.hasOwn(result, 'timeout'), false, 'current 结局不得带 timeout');
+    assert.equal(result.state, 'connected', '顶层 state 用会话内部状态，与 timeout 结局一致');
+    assert.equal(result.presence, 'online');
+    assert.deepEqual(result.session, { id: 'presence-immediate', path: 'COM9', state: 'open', presence: 'online' });
+    assert.match(result.observedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    const observed = Date.parse(result.observedAt);
+    assert.equal(Number.isNaN(observed), false);
+    assert.equal(observed >= lower && observed <= upper, true, 'observedAt 是本次调用的 Host 观测时刻');
+  }
+
+  // 默认 event 是 online：省略 event 同样命中当前态。
   const defaulted = await session.waitForPresence({});
-  assert.equal(defaulted.event.type, 'online');
-  assert.equal(defaulted.event.cursor, 1);
+  assert.equal(defaulted.status, 'current');
+  assert.equal(defaulted.presence, 'online');
+  assert.equal(Object.hasOwn(defaulted, 'event'), false);
+});
+
+test('waitForPresence: real transitions still resolve status:event with the recorded cursor and timestamp', async (t) => {
+  const session = makeSession({ id: 'presence-transition', path: 'COM20' });
+  await session.open();
+  t.after(() => session.close());
+
+  // offline → online：等待中的 waiter 由真实迁移 settle，event 取迁移记录本身。
+  await session.noteDeviceLost('lost');
+  const pending = session.waitForPresence({ event: 'online', timeoutMs: 500 });
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  await session.open();
+  const result = await pending;
+
+  assert.equal(result.status, 'event');
+  assert.equal(Object.hasOwn(result, 'observedAt'), false, 'event 结局不带 current 的观测字段');
+  assert.equal(result.event.type, 'online');
+  assert.equal(result.event.cursor, 3);
+  assert.equal(result.event.state, 'connected');
+  assert.equal(result.event.presence, 'online');
+  assert.equal(result.event.timestamp, new Date(result.event.hostTime).toISOString());
+  assert.deepEqual(result.session, { id: 'presence-transition', path: 'COM20', state: 'open', presence: 'online' });
+
+  // 历史扫描同样只回放记录时间：cursor 1 记录于上面的 15ms 等待之前，
+  // 若 event.timestamp 改取返回时刻，这里必然落在 scanAfter 之后。
+  const scanAfter = Date.now();
+  const replay = await session.waitForPresence({ event: 'online', afterCursor: 0, timeoutMs: 50 });
+  assert.equal(replay.status, 'event');
+  assert.equal(replay.event.cursor, 1, 'scan 返回保留窗口内最早的匹配事件');
+  assert.equal(replay.event.timestamp, new Date(replay.event.hostTime).toISOString());
+  assert.equal(Date.parse(replay.event.timestamp) < scanAfter, true, 'event.timestamp 只能来自真实迁移记录');
+});
+
+test('waitForPresence: afterCursor never returns current for an already-matching presence', async (t) => {
+  const session = makeSession({ id: 'presence-cursor-current', path: 'COM21' });
+  await session.open();
+  t.after(() => session.close());
+
+  // 当前已 connected（online），但调用方给了 afterCursor：只能等严格更新的真实事件。
+  assertTimeoutShape(
+    await session.waitForPresence({ event: 'online', afterCursor: 1, timeoutMs: 20 }),
+    { state: 'connected', presence: 'online', id: 'presence-cursor-current', path: 'COM21', sessionState: 'open', sessionPresence: 'online' },
+  );
+
+  // 下一次真实 online 迁移到来时按事件返回。
+  await session.suspendForFlash();
+  const pending = session.waitForPresence({ event: 'online', afterCursor: 1, timeoutMs: 500 });
+  await Promise.resolve();
+  await session.resumeAfterFlash();
+  const result = await pending;
+  assert.equal(result.status, 'event');
+  assert.equal(result.event.cursor, 3);
+  assert.equal(result.event.type, 'online');
 });
 
 test('waitForPresence: non-matching current presence waits for the next transition and reports offline reason', async (t) => {
@@ -488,11 +548,14 @@ test('waitForPresence: intermittent offline → online transition and ambiguous 
   assert.equal(openError.code, 'device/ambiguous');
   t.after(() => ambiguousSession.close());
 
+  // 省略 afterCursor 的当前态命中：返回 current，不重放 cursor 1 的迁移事件。
   const ambiguous = await ambiguousSession.waitForPresence({ event: 'ambiguous', timeoutMs: 50 });
-  assert.equal(ambiguous.event.cursor, 1);
-  assert.equal(ambiguous.event.type, 'ambiguous');
-  assert.equal(ambiguous.event.state, 'ambiguous');
-  assert.equal(ambiguous.event.presence, 'ambiguous');
+  assert.equal(ambiguous.status, 'current');
+  assert.equal(Object.hasOwn(ambiguous, 'event'), false);
+  assert.equal(ambiguous.state, 'ambiguous');
+  assert.equal(ambiguous.presence, 'ambiguous');
+  assert.equal(ambiguous.session.state, 'open');
+  assert.equal(ambiguous.session.presence, 'ambiguous');
 
   const mismatch = await captureRejection(ambiguousSession.waitForPresence({ event: 'online', timeoutMs: 50 }));
   assert.equal(mismatch.code, 'device/ambiguous');
@@ -550,12 +613,12 @@ test('serial.wait action: sessionId waits for a presence event and preserves ses
     { token: tokenA },
   );
   assert.equal(immediate.ok, true);
-  assert.equal(immediate.value.status, 'event');
-  assert.equal(immediate.value.event.cursor, 1);
-  assert.equal(immediate.value.event.type, 'online');
-  assert.equal(immediate.value.event.port, 'COM20');
-  assert.equal(immediate.value.event.clock, 'host');
-  assert.equal(immediate.value.event.timestamp, new Date(immediate.value.event.hostTime).toISOString());
+  assert.equal(immediate.value.status, 'current');
+  assert.equal(immediate.value.elapsedMs, 0);
+  assert.equal(Object.hasOwn(immediate.value, 'event'), false, '立即命中不伪造事件');
+  assert.match(immediate.value.observedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.equal(immediate.value.state, 'connected');
+  assert.equal(immediate.value.presence, 'online');
   assert.equal(immediate.value.session.id, session.id);
   assert.equal(immediate.value.session.path, 'COM20');
   assert.equal(immediate.value.session.state, 'open');
@@ -684,7 +747,8 @@ test('serial.wait action: stableId lookup never creates sessions; ambiguous stab
     { token: tokenA },
   );
   assert.equal(found.ok, true);
-  assert.equal(found.value.event.cursor, 1);
+  assert.equal(found.value.status, 'current');
+  assert.equal(found.value.presence, 'online');
   assert.equal(found.value.session.id, session.id);
   assert.equal(found.value.session.path, 'COM23');
 

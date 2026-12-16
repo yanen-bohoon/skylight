@@ -159,7 +159,7 @@ serial_session wait-online --timeout 360000
 
 ### 6.5 `serial_wait` 与 presence 事件日志
 
-`serial_wait`（动作 `serial.wait`，MCP 工具 `serial_wait`）等待**既有**串口会话的 presence 事件，不创建会话；需要等待/创建间歇会话仍用 `serial_session wait-online`。
+`serial_wait`（动作 `serial.wait`，MCP 工具 `serial_wait`）等待**既有**串口会话的 presence 事件，不创建会话；MCP 客户端要等待一个可能尚无会话的设备时，先用 `serial_open`（`presencePolicy:"intermittent"` + `stableId`）建立间歇会话，再 `serial_wait`；DSH 宿主仍可用 `serial_session wait-online`。
 
 - 参数：`sessionId` 或 `stableId` 恰好一个；`event` ∈ `online`/`offline`/`ambiguous`/`suspended`（默认 `online`）；`afterCursor`（事件游标，可选，非负整数）；`timeoutMs`（1..60000，默认 30000）；MCP 工具另必填 `project`。
 - 事件源是 `SerialSession` 的状态迁移日志（每会话保留最近 256 条，独立于日志行）：`connected`→`online`；`waiting-device`/`reconnecting`/`error`→`offline`；`ambiguous`→`ambiguous`；`flashing`/`resuming`→`suspended`；`connecting` 无事件；`disconnected` 结束等待（`session/closed`，`details.status:"session-closed"`）。只有 presence 变化才追加事件，记录事件不写文本行、不影响 `lines.ndjson`/UI/缓冲；`closing` 期间不新记事件。
