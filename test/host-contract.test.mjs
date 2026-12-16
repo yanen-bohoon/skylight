@@ -65,7 +65,7 @@ import { WebSocket } from 'ws';
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** §4.4 A3 + B6 + C5 + D8 + E6 + F11 = 39。 */
+/** §4.4 A3 + B6 + C6 + D8 + E6 + F11 = 40（v3 第一批追加 serial.wait）。 */
 const SPEC_ACTION_NAMES = Object.freeze([
   // A. 主机与生命周期（3）
   'host.status',
@@ -78,12 +78,13 @@ const SPEC_ACTION_NAMES = Object.freeze([
   'sessions.rename',
   'sessions.close',
   'sessions.retry',
-  // C. 串口（5）
+  // C. 串口（6）
   'serial.open',
   'serial.write',
   'serial.read',
   'serial.snapshot',
   'serial.flash',
+  'serial.wait',
   // D. SSH（8）
   'ssh.open',
   'ssh.write',
@@ -146,6 +147,9 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'serial.flash': [['action', 'string', true], ['portPath', 'string', false], ['firmwarePath', 'string', false],
     ['offset', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
     ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false]],
+  // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
+  'serial.wait': [['sessionId', 'string', false], ['stableId', 'string', false], ['event', 'string', false],
+    ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false]],
   'ssh.open': [['host', 'string', false], ['port', 'integer', false], ['user', 'string', false],
     ['identityFile', 'string', false], ['password', 'string', false], ['profileId', 'string', false],
     ['managedKey', 'boolean', false], ['name', 'string', false]],
@@ -438,14 +442,14 @@ const untouchable = (name) => new Proxy({}, {
   get() { throw new Error(`${name} must not be reached by a malformed payload`); },
 });
 
-test('protocol: 39 action names match §4.4 and are unique', () => {
+test('protocol: 40 action names match §4.4 and are unique', () => {
   const declared = [...ACTION_LIST];
   assert.deepEqual([...declared].sort(), [...SPEC_ACTION_NAMES].sort(), '动作名必须与 §4.4 逐字相等（集合相等）');
-  assert.equal(declared.length, 39, `合计 A3+B6+C5+D8+E6+F11 = 39，实际 ${declared.length}`);
+  assert.equal(declared.length, 40, `合计 A3+B6+C6+D8+E6+F11 = 40，实际 ${declared.length}`);
   assert.equal(new Set(declared).size, declared.length, '动作名不得重复');
-  // 分族计数也要对得上，否则 39 可以靠"一族多一个、另一族少一个"凑出来。
+  // 分族计数也要对得上，否则 40 可以靠"一族多一个、另一族少一个"凑出来。
   const counts = Object.fromEntries(Object.entries(ACTION_NAMES).map(([family, names]) => [family, names.length]));
-  assert.deepEqual(counts, { HOST: 3, SESSIONS: 6, SERIAL: 5, SSH: 8, LOGS: 6, RETIRED: 11 });
+  assert.deepEqual(counts, { HOST: 3, SESSIONS: 6, SERIAL: 6, SSH: 8, LOGS: 6, RETIRED: 11 });
 });
 
 test('protocol: 15 event names are E1–E15 in order', () => {
@@ -562,22 +566,22 @@ test('protocol: action names are defined nowhere else', () => {
   assert.deepEqual([...new Set(offenders)], [], '动作名只能定义在 host/protocol.js');
 });
 
-test('audit: no read-audit action exists (still 39)', () => {
+test('audit: no read-audit action exists (still 40)', () => {
   // N6：审计只由动作写，壳不读审计（G1 只给壳 protocol/operation-result），
   // 动作面也**不许**为了让谁看审计多长一个动作。三个方向各查一次：
-  // ① 39 个动作里唯一的 audit 是 SSH 域那一个；② 动作表里没有"读审计"形态的名字；
+  // ① 40 个动作里唯一的 audit 是 SSH 域那一个；② 动作表里没有"读审计"形态的名字；
   // ③ 审计模块记的动作名全部来自冻结表，不自己开门。
   const auditActions = SPEC_ACTION_NAMES.filter((action) => /audit|history|journal|log\./u.test(action));
   assert.deepEqual(auditActions, ['ssh.profiles.audit'], 'SSH 域审计本来就有一个动作；多出来的就是读主机审计');
   assert.equal(READ_AUDIT_ACTION.test(SPEC_ACTION_NAMES.join(' ')), false, '不存在读主机审计的动作名');
-  assert.equal(ACTION_LIST.length, 39, 'N6：不加读审计动作，仍是 39');
-  assert.equal(SPEC_ACTION_NAMES.length, 39);
+  assert.equal(ACTION_LIST.length, 40, 'N6：不加读审计动作，仍是 40');
+  assert.equal(SPEC_ACTION_NAMES.length, 40);
 
   // 审计模块自己不开门：它记的动作名必须全部来自冻结表（§4.4），
-  // 多出一个就是 G4 意义上的第 40 个动作。
+  // 多出一个就是 G4 意义上的第 41 个动作。
   return import('../host/host-audit.js').then((module) => {
     for (const action of module.HOST_AUDIT_ACTIONS) {
-      assert.ok(SPEC_ACTION_NAMES.includes(action), `${action} 不在 §4.4 的 39 个动作里`);
+      assert.ok(SPEC_ACTION_NAMES.includes(action), `${action} 不在 §4.4 的 40 个动作里`);
     }
     assert.deepEqual(
       [...module.HOST_AUDIT_ACTIONS].filter((action) => /read|list|get|tail|dump|query/u.test(action)),
@@ -604,17 +608,17 @@ test('protocol: constants are frozen and the module imports only L0', () => {
     RPC_ERROR_OPTIONAL_KEYS, EVENT_FRAME_KEYS, MCP_PROTOCOL_VERSIONS, CLIENT_KINDS,
   ];
   for (const value of exported) {
-    assert.ok(Object.isFrozen(value), '常量表必须冻结：被谁不小心 push 进一个名字就是第 40 个动作');
+    assert.ok(Object.isFrozen(value), '常量表必须冻结：被谁不小心 push 进一个名字就是第 41 个动作');
   }
 });
 
-/** U10：登记表的**一个方向**——39 个名字，一个不多、一个不少。 */
-test('registry: actions.js registers exactly the 39 names from protocol.js', () => {
+/** U10：登记表的**一个方向**——40 个名字，一个不多、一个不少。 */
+test('registry: actions.js registers exactly the 40 names from protocol.js', () => {
   const { dispatcher } = assembly();
   const registered = dispatcher.actions();
   const documented = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
-  assert.deepEqual(registered, [...ACTION_LIST], '登记表顺序与阅读顺序一致：它就是 protocol.js 的 39 个名字');
-  assert.equal(registered.length, 39, `§4.4 合计 39，实际 ${registered.length}`);
+  assert.deepEqual(registered, [...ACTION_LIST], '登记表顺序与阅读顺序一致：它就是 protocol.js 的 40 个名字');
+  assert.equal(registered.length, 40, `§4.4 合计 40，实际 ${registered.length}`);
   assert.equal(new Set(registered).size, registered.length, '登记表里不许有重复');
   for (const action of registered) {
     assert.notEqual(dispatcher.actionFor(action), undefined, `${action} 必须有自己的参数表，不是靠邻居借来的`);
@@ -627,7 +631,7 @@ test('registry: actions.js registers exactly the 39 names from protocol.js', () 
   }
 });
 
-/** G4：另一个方向——不许有第 40 个动作（§4.4 表外的东西）。 */
+/** G4：另一个方向——不许有第 41 个动作（§4.4 表外的东西）。 */
 test('registry: actions.js registry equals the §4.4 list, both directions (G4)', async () => {
   const { dispatcher } = assembly();
   const extra = dispatcher.actions().filter((action) => !SPEC_ACTION_NAMES.includes(action));
@@ -641,18 +645,18 @@ test('registry: actions.js registry equals the §4.4 list, both directions (G4)'
     { token: ROOT_TOKEN },
   );
   assert.equal(result.ok, false, '未知动作绝不假装成功');
-  assert.equal(result.error.code, 'host/internal', '第 40 个动作是主机缺陷，不是客户端参数错');
+  assert.equal(result.error.code, 'host/internal', '第 41 个动作是主机缺陷，不是客户端参数错');
 });
 
-/** C7：39 个动作的参数名逐行对上冻结表（先写表，再写实现）。 */
-test('params: 39 actions parse exactly the frozen param names (table-driven)', () => {
+/** C7：40 个动作的参数名逐行对上冻结表（先写表，再写实现）。 */
+test('params: 40 actions parse exactly the frozen param names (table-driven)', () => {
   const { dispatcher } = assembly();
   assert.deepEqual(
     Object.keys(dispatcher.params()).sort(),
     [...SPEC_ACTION_NAMES].sort(),
     '参数表必须覆盖每一个动作',
   );
-  assert.deepEqual(Object.keys(ACTION_PARAMS).sort(), [...SPEC_ACTION_NAMES].sort(), '导出的参数表就是 39 行');
+  assert.deepEqual(Object.keys(ACTION_PARAMS).sort(), [...SPEC_ACTION_NAMES].sort(), '导出的参数表就是 40 行');
   const documented = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
   for (const action of SPEC_ACTION_NAMES) {
     // ① 登记行挂在**自己的名字下面**（族内下标错位会让参数表借给隔壁动作）。
@@ -711,9 +715,10 @@ const SPEC_ACTION_RETURNS = Object.freeze({
   'sessions.retry': ['session'],
   'serial.open': ['session'],
   'serial.write': ['sessionId', 'bytesWritten'],
-  'serial.read': ['text', 'nextCursor', 'lineCount', 'totalLines', 'dropped'],
+  'serial.read': ['text', 'nextCursor', 'lineCount', 'totalLines', 'dropped', 'events'],
   'serial.snapshot': ['lines', 'stats'],
   'serial.flash': null, // 现有 flash-tool.execute 结果原样
+  'serial.wait': ['status', 'event', 'elapsedMs', 'session'],
   'ssh.open': ['session'],
   'ssh.write': ['bytesWritten'],
   'ssh.exec': ['stdout', 'stderr', 'exitCode', 'exitCodeKnown', 'completion', 'screen'],
@@ -754,6 +759,7 @@ const RETURN_PARAMS = Object.freeze({
   'serial.read': { sessionId: 's1' },
   'serial.snapshot': { sessionId: 's1' },
   'serial.flash': { action: 'probe', portPath: 'COM3' },
+  'serial.wait': { sessionId: 's1', event: 'online' },
   'ssh.open': { host: 'dev.example', user: 'dev' },
   'ssh.write': { sessionId: 's1', data: 'x' },
   'ssh.exec': { sessionId: 's1', command: 'ls', sentinel: false },
@@ -793,6 +799,17 @@ function returnShapeAssembly(action) {
     getSnapshot: () => ({ lines: [{ text: 'hello' }] }),
     getState: () => 'connected',
     async write() { return { bytesWritten: 1 }; },
+    async waitForPresence() {
+      return {
+        status: 'event',
+        event: {
+          cursor: 1, type: 'online', timestamp: '2026-01-01T00:00:00.000Z', hostTime: 1, clock: 'host',
+          port: 'COM3', state: 'connected', presence: 'online', reason: null, lineCursor: 1,
+        },
+        elapsedMs: 1,
+        session: { id: 's1', path: 'COM3', state: 'open', presence: 'online' },
+      };
+    },
   };
   const sshSession = {
     id: 's1',
@@ -867,7 +884,7 @@ function returnShapeAssembly(action) {
   return { dispatcher, expected: SPEC_ACTION_RETURNS[action], services };
 }
 
-/** C8：39 个动作的 `value` 键逐一对上 §4.4 的"返回"列（表驱动）。 */
+/** C8：40 个动作的 `value` 键逐一对上 §4.4 的"返回"列（表驱动）。 */
 test('returns: value keys match the frozen return shape per action (table-driven)', async () => {
   assert.deepEqual(Object.keys(SPEC_ACTION_RETURNS).sort(), [...SPEC_ACTION_NAMES].sort(), '每个动作都要有返回形状登记');
   for (const action of SPEC_ACTION_NAMES) {
@@ -981,7 +998,8 @@ test('serial.open: project and agent are rejected as params', async () => {
   assert.equal('project' in options, false, 'project 由令牌绑定，不从 params 取');
   assert.equal('projectKey' in options, false, 'root token 是 global，不绑任何项目键');
 
-  // ③ 也不产生授权：项目级令牌传别的项目，仍是 session/scope-required（越权码，不是参数错）。
+  // ③ v3 §5.4：mcp 请求必须带与令牌绑定逐字一致的 params.projectKey 提示；`project` 仍不是提示。
+  // 只传 project（不带 projectKey）→ session/scope-required；带上匹配提示后 project 只是噪声。
   const projectAssembly = assembly({ services: { sessions: openCaptureService() } });
   const escalated = await projectAssembly.dispatcher.dispatch(
     {
@@ -991,9 +1009,21 @@ test('serial.open: project and agent are rejected as params', async () => {
     },
     { token: projectAssembly.projectToken },
   );
+  assert.equal(escalated.ok, false, 'mcp 缺 projectKey 提示必须被拒');
+  assert.equal(escalated.error.code, 'session/scope-required', 'mcp 缺提示是越权码，不是参数错');
+  assert.equal(lastOpenOptions, null, '被拒的请求不触达服务');
+
+  const hinted = await projectAssembly.dispatcher.dispatch(
+    {
+      action: 'serial.open',
+      params: { path: 'COM3', project: 'C:/somewhere-else', projectKey: 'C:/work/a' },
+      client: { kind: 'mcp' },
+    },
+    { token: projectAssembly.projectToken },
+  );
   // K3：`project` 不在 params 的提示集合里（只有 scope/projectKey 参与提示比对），
   // 所以它既不加宽也不报错——真正被忽略的证据是下面的服务入参。
-  assert.equal(escalated.ok, true, `params.project 只是噪声，不参与授权：${JSON.stringify(escalated.error)}`);
+  assert.equal(hinted.ok, true, `params.project 只是噪声，不参与授权：${JSON.stringify(hinted.error)}`);
   const projectOptions = capturedOptions();
   assert.equal('project' in projectOptions, false, '项目级令牌下 project 仍不来自 params');
   assert.equal(projectOptions.projectKey, 'C:/work/a', 'projectKey 来自令牌记录，不是 params.project');
@@ -1325,7 +1355,12 @@ test('scope: registrations call authorize/scopeOf once per request and never fil
 
     // 每个请求只**解析**一次作用域：数一数唯一授权点 `scopeOf` 被问了几次。
     // 带提示的请求也必须只有一次——提示只在这一条解析里比对，不另起一次 `authorize`。
-    for (const [label, extra] of [['无提示', {}], ['带 scope 提示', { scope: { level: 'project', projectKey: 'C:/work/a' } }], ['带 projectKey 提示', { projectKey: 'C:/work/a' }]]) {
+    // v3 §5.4：mcp 请求必须带匹配的 projectKey 提示；无提示被拒且只解析一次（不触达服务）。
+    for (const [label, extra] of [
+      ['带 scope+projectKey 提示', { scope: { level: 'project', projectKey: 'C:/work/a' }, projectKey: 'C:/work/a' }],
+      ['带 projectKey 提示', { projectKey: 'C:/work/a' }],
+      ['带两侧空白的 projectKey 提示', { projectKey: '  C:/work/a  ' }],
+    ]) {
       let resolved = 0;
       const scopeOf = clients.scopeOf.bind(clients);
       clients.scopeOf = (token) => { resolved += 1; return scopeOf(token); };
@@ -1335,8 +1370,21 @@ test('scope: registrations call authorize/scopeOf once per request and never fil
       assert.equal(result.ok, true, `${action}（${label}）必须成功，实际 ${JSON.stringify(result.error)}`);
       assert.equal(resolved, 1, `${action}（${label}）每个请求只解析一次作用域（K6），实际 ${resolved}`);
     }
+    for (const [label, extra] of [['无提示', {}], ['只有 scope 提示', { scope: { level: 'project', projectKey: 'C:/work/a' } }]]) {
+      let resolved = 0;
+      const scopeOf = clients.scopeOf.bind(clients);
+      clients.scopeOf = (token) => { resolved += 1; return scopeOf(token); };
+      const rejected = await dispatcher.dispatch(
+        { action, params: { ...params, ...extra }, client: { kind: 'mcp', pid: 4242 } },
+        { token: projectToken },
+      );
+      clients.scopeOf = scopeOf;
+      assert.equal(rejected.ok, false, `${action}（${label}）必须被拒（v3 §5.4 要求 params.projectKey 提示）`);
+      assert.equal(rejected.error.code, 'session/scope-required');
+      assert.equal(resolved, 1, `${action}（${label}）同样只解析一次作用域，实际 ${resolved}`);
+    }
 
-    const body = { action, params, client: { kind: 'mcp', pid: 4242 } };
+    const body = { action, params: { ...params, projectKey: 'C:/work/a' }, client: { kind: 'mcp', pid: 4242 } };
     const result = await dispatcher.dispatch(body, { token: projectToken });
     assert.equal(result.ok, true, `${action} 必须成功，实际 ${JSON.stringify(result.error)}`);
 
@@ -1395,10 +1443,15 @@ test('scope: level session is rejected with session/validation-failed (Δ1)', as
 
     const projectAssembly = assembly();
     const sameLevel = await projectAssembly.dispatcher.dispatch(
+      { action, params: { scope: { level: 'project' }, projectKey: 'C:/work/a' }, client: { kind: 'mcp', pid: 1 } },
+      { token: projectAssembly.projectToken },
+    );
+    assert.equal(sameLevel.ok, true, `${action} 项目级令牌 + level:project + 匹配 projectKey 提示必须放行`);
+    const noHint = await projectAssembly.dispatcher.dispatch(
       { action, params: { scope: { level: 'project' } }, client: { kind: 'mcp', pid: 1 } },
       { token: projectAssembly.projectToken },
     );
-    assert.equal(sameLevel.ok, true, `${action} 项目级令牌 + level:project 必须放行`);
+    assert.equal(noHint.error?.code, SCOPE_REQUIRED_CODE, `${action} mcp 缺 projectKey 提示是越权（v3 §5.4）`);
   }
 });
 
@@ -1442,7 +1495,7 @@ test('envelope: ok/error/http status 200/400/401/500', async () => {
   assert.equal(unauthorized.error.code, 'host/unauthorized');
   assert.equal(actionHttpStatus(unauthorized), 401, '令牌不对 → 401');
 
-  // 未知动作同样是领域失败：它是 39 个之外的请求，不是主机崩溃（500 只留给内部异常）。
+  // 未知动作同样是领域失败：它是 40 个之外的请求，不是主机崩溃（500 只留给内部异常）。
   const unknownAction = await dispatcher.dispatch({ action: 'not.an.action', params: {}, client: {} }, { token: ROOT_TOKEN });
   assert.equal(actionHttpStatus(unknownAction), 400, '未知动作 → 400 领域失败');
 
@@ -1515,7 +1568,21 @@ test('clients: /client/register maps project to projectKey and only root token c
     assert.equal(withProjectToken.status, 401);
     assert.ok(!JSON.stringify(await withProjectToken.json()).includes(payload.token), '令牌绝不出现在错误里');
 
-    // 缺 project：落 uncategorized（不是"全部项目"）。
+    // v3 §5.4.3：kind:'mcp' 必须显式给合法项目键（缺省/空白/保留名不再落 uncategorized）。
+    for (const badProject of [undefined, '', '   ', '__proto__', 'x'.repeat(513), 42]) {
+      const rejectedMcp = await post({ kind: 'mcp', ...badProject === undefined ? {} : { project: badProject }, pid: 3 }, ROOT_TOKEN);
+      assert.equal(rejectedMcp.status, 400, `mcp project=${JSON.stringify(badProject)} 必须 400`);
+      const rejectedBody = await rejectedMcp.json();
+      assert.equal(rejectedBody.error.code, VALIDATION_FAILED_CODE);
+    }
+    // projectKey 别名与 project 等价（trim 后绑定）；agent 等字段照旧。
+    const viaProjectKey = await post({ kind: 'mcp', projectKey: ' C:/work/alias ', pid: 4 }, ROOT_TOKEN);
+    assert.equal(viaProjectKey.status, 200);
+    const viaProjectKeyBody = await viaProjectKey.json();
+    assert.equal(viaProjectKeyBody.scope.projectKey, 'C:/work/alias');
+    assert.deepEqual({ ...clients.scopeOf(viaProjectKeyBody.token) }, { level: 'project', projectKey: 'C:/work/alias' });
+
+    // 缺 project：kind:'cli' 保留 uncategorized 兼容默认（不是"全部项目"）。
     const uncategorized = await (await post({ kind: 'cli', pid: 2 }, ROOT_TOKEN)).json();
     assert.equal(uncategorized.scope.projectKey, 'uncategorized');
 
@@ -2090,7 +2157,7 @@ test('ssh.snapshot: shape equals screenPayload including maxRows/maxChars', asyn
       return { ...rawSnapshot, lines: [...rawSnapshot.lines] };
     },
   };
-  const { dispatcher } = assembly({
+  const { dispatcher, projectToken } = assembly({
     services: {
       sessions: {
         listSessions: () => [],
@@ -2101,9 +2168,9 @@ test('ssh.snapshot: shape equals screenPayload including maxRows/maxChars', asyn
 
   const result = await dispatcher.dispatch({
     action: 'ssh.snapshot',
-    params: { sessionId: 'ssh-snap', maxRows: 2, maxChars: 40 },
+    params: { sessionId: 'ssh-snap', maxRows: 2, maxChars: 40, projectKey: 'C:/work/a' },
     client: { kind: 'mcp', pid: 4242 },
-  }, { token: ROOT_TOKEN });
+  }, { token: projectToken });
   assert.equal(result.ok, true, JSON.stringify(result));
 
   const value = result.value;

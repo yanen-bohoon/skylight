@@ -1,13 +1,20 @@
 /**
- * MCP 面：9 个工具的名字、参数 schema、`工具名 → 主机动作` 映射、结果与错误形状。
+ * MCP 面：11 个工具的名字、参数 schema、`工具名 → 主机动作` 映射、结果与错误形状。
  *
  * 这是工具面唯一的一份定义（契约 §4.7、§9.1 第 8 条）：主机 `POST /mcp` 与 stdio
- * 代理都 import 这里，谁也不再抄第二份。L4，但只依赖 L0 的 `protocol.js` 与
- * `operation-result.js`——工具面不认识任何服务，也不认识会话。
+ * 代理都 import 这里，谁也不再抄第二份。L4，但只依赖 L0 的 `protocol.js`、
+ * `operation-result.js`、`serial-open-options.js`、`flash-parameters.js`、
+ * `project-scope.js`、`serial-event.js`——工具面不认识任何服务，也不认识会话。
  */
 import { MCP_PROTOCOL_VERSIONS, MCP_SERVER_VERSION, ACTION_NAMES } from './protocol.js';
 import { failure } from './operation-result.js';
 import { DEFAULT_BAUD_RATE, DATA_BITS_VALUES, PARITY_VALUES, STOP_BITS_VALUES } from './serial-open-options.js';
+import { FLASH_PARAMETERS, FLASH_TOOL_DESCRIPTION } from './flash-parameters.js';
+import { projectKeyProblem } from './project-scope.js';
+import { PRESENCE_EVENT_TYPES } from './serial-event.js';
+
+// 代理与工具层共用同一份项目键判据（不重抄规则；G2 允许 proxy 只 import mcp-face）。
+export { projectKeyProblem };
 
 /**
  * 串口 framing 枚举从 `serial-open-options.js` 取，不在这里再写一份数组。
@@ -17,7 +24,25 @@ import { DEFAULT_BAUD_RATE, DATA_BITS_VALUES, PARITY_VALUES, STOP_BITS_VALUES } 
  */
 const PARITY_ENUM = [...PARITY_VALUES, 'mark', 'space'];
 
-/** 工具名，顺序即 §4.7 表 1–9，也是 `tools/list` 交出去的顺序。 */
+/** 所有工具共用的显式 `project` 参数（§5.4.1；Host 按逐字比较，不做路径规范化）。 */
+const projectSchema = Object.freeze({
+  type: 'string',
+  description: 'Required exact project key (workspace key) for this call. The Host compares it literally (no path normalization). Use the key shown by the panel or serial_list; the proxy exchanges it for a project-scoped token bound to this project.',
+});
+
+/**
+ * 给工具 schema 加上必填的 `project`：属性放第一项，required 放第一项，其余原样保留。
+ * 不改动传入的 schema（`FLASH_PARAMETERS` 是冻结共享对象）。
+ */
+export function withProject(schema) {
+  return {
+    ...schema,
+    properties: { project: projectSchema, ...(schema?.properties ?? {}) },
+    required: ['project', ...(schema?.required ?? [])],
+  };
+}
+
+/** 工具名，顺序即 §4.7 表 1–9 后追加 serial_flash / serial_wait，也是 `tools/list` 交出去的顺序。 */
 export const TOOL_NAMES = Object.freeze([
   'serial_status',
   'serial_list',
@@ -28,6 +53,8 @@ export const TOOL_NAMES = Object.freeze([
   'ssh_open',
   'ssh_exec',
   'ssh_close',
+  'serial_flash',
+  'serial_wait',
 ]);
 
 const sessionIdSchema = Object.freeze({
@@ -41,41 +68,62 @@ const nameSchema = Object.freeze({
   description: 'Optional display name for the session (1–40 characters after trimming); omit to keep the default.',
 });
 
+const SERIAL_WAIT_DESCRIPTION = 'Wait for a presence event (online, offline, ambiguous, or suspended) on an existing '
+  + 'serial session, selected by sessionId or stableId in the required project. This waits on presence state '
+  + 'transitions, not on log lines; it never creates a serial session (use serial_session wait-online to wait for '
+  + 'current/future online and possibly create an intermittent session). event defaults to online. afterCursor is the '
+  + 'presence event cursor: pass event.cursor from the previous serial_wait result to wait for a strictly newer '
+  + 'matching event; do not pass serial_read.nextCursor, which is a line cursor in a different cursor space. Omit '
+  + 'afterCursor to start from now (an already-matching current presence returns immediately). timeoutMs defaults to '
+  + '30000 (1..60000). Outcomes: status:"event" with event {cursor,type,timestamp,hostTime,clock:"host",port,state,'
+  + 'presence,reason,lineCursor}, elapsedMs and session; status:"timeout" with timeout:true, elapsedMs, state, '
+  + 'presence and session; or isError with session/closed when the session closes (details.status:"session-closed"). '
+  + 'Errors also include session/not-found, device/ambiguous, session/aborted, session/cursor-expired and '
+  + 'session/validation-failed. Example: serial_wait({project:"C:\\\\work\\\\demo", sessionId:"serial-1", '
+  + 'event:"online", afterCursor:6, timeoutMs:30000}) → {ok:true, status:"event", event:{cursor:7, type:"online", '
+  + '...}, elapsedMs:1820, session:{...}}.';
+
 /**
- * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致，只删了不再成立的
- * v0 limitation 段，并给两个 open 工具各加一个可选 `name`。
+ * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致；v3 所有工具显式必填 `project`，
+ * 追加 serial_flash 与 serial_wait。
  */
 export const TOOLS = Object.freeze([
   {
     name: 'serial_status',
     description: 'Report whether the Host is running and which serial/SSH sessions it holds for this '
-      + 'project (each entry carries the device path, baud rate and state). Read-only. If the Host is not '
-      + 'running this returns isError with code host-not-running; the proxy may try to start the Host once, '
-      + 'and a failure to launch comes back as host-launch-failed. '
-      + 'Example: serial_status({}) → { ok, host:{running}, sessions:[...] }. It is the check before '
-      + `the open → write → read → close flow: serial_open({port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({sessionId,text:"help\\r\\n"}) → serial_read({sessionId}) → serial_close({sessionId}).',
-    inputSchema: { type: 'object', properties: {}, required: [] },
+      + 'project (each entry carries the device path, baud rate and state). Read-only. project is required and '
+      + 'selects the project scope. If the Host is not running this returns isError with code host-not-running; '
+      + 'the proxy may try to start the Host once, and a failure to launch comes back as host-launch-failed. '
+      + 'Example: serial_status({project:"C:\\\\work\\\\demo"}) → { ok, host:{running}, sessions:[...] }. It is '
+      + 'the check before the open → write → read → close flow: '
+      + `serial_open({project:"C:\\\\work\\\\demo", port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
+      + 'serial_write({project:"C:\\\\work\\\\demo", sessionId, text:"help\\r\\n"}) → '
+      + 'serial_read({project:"C:\\\\work\\\\demo", sessionId}) → serial_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    inputSchema: withProject({ type: 'object', properties: {}, required: [] }),
   },
   {
     name: 'serial_list',
     description: 'List the serial and SSH sessions the Host holds for this project, exactly as the human '
-      + 'panel sees them (pick a sessionId here instead of re-opening a port). Example: serial_list({}) → '
-      + `{ ok, sessions:[...] }. Full flow: serial_open({port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({sessionId,text:"help\\r\\n"}) → serial_read({sessionId}) → serial_close({sessionId}).',
-    inputSchema: { type: 'object', properties: {}, required: [] },
+      + 'panel sees them (pick a sessionId here instead of re-opening a port). project is required. '
+      + 'Example: serial_list({project:"C:\\\\work\\\\demo"}) → { ok, sessions:[...] }. Full flow: '
+      + `serial_open({project:"C:\\\\work\\\\demo", port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
+      + 'serial_write({project:"C:\\\\work\\\\demo", sessionId, text:"help\\r\\n"}) → '
+      + 'serial_read({project:"C:\\\\work\\\\demo", sessionId}) → serial_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    inputSchema: withProject({ type: 'object', properties: {}, required: [] }),
   },
   {
     name: 'serial_open',
     description: 'Open a serial port as a Host session shared with the human panel (never a second COM '
-      + `handle). Example flow: serial_open({port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({sessionId,text:"help\\r\\n"}) → serial_read({sessionId}) → serial_close({sessionId}). '
+      + 'handle). project is required and selects the project scope. Example flow: '
+      + `serial_open({project:"C:\\\\work\\\\demo", port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
+      + 'serial_write({project:"C:\\\\work\\\\demo", sessionId, text:"help\\r\\n"}) → '
+      + 'serial_read({project:"C:\\\\work\\\\demo", sessionId}) → serial_close({project:"C:\\\\work\\\\demo", sessionId}). '
       + 'dataBits/stopBits/parity are applied to the port; omit them to open with the port defaults. '
       + 'name is an optional display name for the session in the panel. '
       + 'presencePolicy:"intermittent" plus stableId opens a session that waits for a device that comes '
       + 'and goes instead of failing when the port is absent. '
       + 'The result carries warnings, which is always an empty array in this version.',
-    inputSchema: {
+    inputSchema: withProject({
       type: 'object',
       properties: {
         port: { type: 'string', description: 'Port path, e.g. "COM3".' },
@@ -98,52 +146,67 @@ export const TOOLS = Object.freeze([
       // port 的必填性取决于 presencePolicy（间歇会话可只凭 stableId 等设备），在
       // toolArgumentProblem 里判；schema 的静态 required 只留 baudRate。
       required: ['baudRate'],
-    },
+    }),
   },
   {
     name: 'serial_write',
     description: 'Write text to an open serial session; the panel shows it as agent input. CR/LF is the '
-      + "caller's job. Example flow: serial_open → serial_write({sessionId,text:\"help\\r\\n\"}) → "
-      + 'serial_read({sessionId}) → serial_close({sessionId}).',
-    inputSchema: {
+      + "caller's job. project is required. Example flow: serial_open → "
+      + 'serial_write({project:"C:\\\\work\\\\demo", sessionId, text:"help\\r\\n"}) → '
+      + 'serial_read({project:"C:\\\\work\\\\demo", sessionId}) → serial_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
         text: { type: 'string', description: 'UTF-8 text to write, e.g. "help\\r\\n".' },
       },
       required: ['sessionId', 'text'],
-    },
+    }),
   },
   {
     name: 'serial_read',
     description: 'Read session lines after an opaque cursor and return them as one text block plus the '
-      + 'nextCursor to pass back on the next call. Example flow: serial_open → serial_write → '
-      + 'serial_read({sessionId,cursor:0}) → serial_close({sessionId}); pass nextCursor in as cursor to '
-      + 'get only new lines, or waitMs to block until something arrives.',
-    inputSchema: {
+      + 'nextCursor to pass back on the next call. project is required. Each returned line also appears in '
+      + 'events (cursor, timestamp, hostTime, clock:"host", kind, port, source, text, optional truncated/detail); '
+      + 'events.length equals lineCount. maxBytes is a whole-line budget: newlines count, complete lines are '
+      + 'returned until the next would exceed it, and a first line over budget is truncated on a UTF-8 boundary '
+      + 'with truncated:true. maxLines limits returned lines before the byte budget. Example flow: serial_open → '
+      + 'serial_write → serial_read({project:"C:\\\\work\\\\demo", sessionId, cursor:0}) → serial_close; pass '
+      + 'nextCursor in as cursor to get only new lines, or waitMs to block until something arrives.',
+    inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
         cursor: { type: 'integer', description: 'Opaque cursor from the previous nextCursor; omit for all retained lines.' },
-        maxBytes: { type: 'integer', description: 'Byte budget for text, default 8192, max 1048576; trimmed to whole lines.' },
+        maxBytes: {
+          type: 'integer',
+          description: 'Whole-line byte budget for the returned lines, default 8192, max 1048576; newlines count; a first line over budget is truncated on a UTF-8 boundary and marked truncated.',
+        },
+        maxLines: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional maximum number of returned lines (>0), applied before the maxBytes whole-line budget.',
+        },
         waitMs: { type: 'integer', description: 'How long to wait for new lines before returning, default 0, max 30000.' },
       },
       required: ['sessionId'],
-    },
+    }),
   },
   {
     name: 'serial_close',
-    description: 'Close a serial session and hand the port back. Example flow: serial_open → serial_write → '
-      + 'serial_read → serial_close({sessionId}).',
-    inputSchema: { type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] },
+    description: 'Close a serial session and hand the port back. project is required. Example flow: serial_open → '
+      + 'serial_write → serial_read → serial_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
   },
   {
     name: 'ssh_open',
-    description: 'Open an SSH login terminal as a Host session shared with the human panel. '
-      + 'name is an optional display name for the session in the panel. Example flow: '
-      + 'ssh_open({host:"10.0.0.5",username:"root",keyPath:"C:\\\\keys\\\\id_ed25519"}) → '
-      + 'ssh_exec({sessionId,command:"uname -a"}) → ssh_close({sessionId}).',
-    inputSchema: {
+    description: 'Open an SSH login terminal as a Host session shared with the human panel. project is '
+      + 'required. name is an optional display name for the session in the panel. Example flow: '
+      + 'ssh_open({project:"C:\\\\work\\\\demo", host:"10.0.0.5", username:"root", '
+      + 'keyPath:"C:\\\\keys\\\\id_ed25519"}) → '
+      + 'ssh_exec({project:"C:\\\\work\\\\demo", sessionId, command:"uname -a"}) → '
+      + 'ssh_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    inputSchema: withProject({
       type: 'object',
       properties: {
         host: { type: 'string', description: 'Hostname or IP address.' },
@@ -153,14 +216,16 @@ export const TOOLS = Object.freeze([
         name: nameSchema,
       },
       required: ['host', 'username'],
-    },
+    }),
   },
   {
     name: 'ssh_exec',
     description: 'Run one command in an open SSH session and return its real stdout, stderr, exitCode and '
       + 'exitCodeKnown. stderr is always empty: the command runs in the PTY, so stderr is merged into stdout. '
-      + 'Example flow: ssh_open → ssh_exec({sessionId,command:"uname -a"}) → ssh_close({sessionId}).',
-    inputSchema: {
+      + 'project is required. Example flow: ssh_open → '
+      + 'ssh_exec({project:"C:\\\\work\\\\demo", sessionId, command:"uname -a"}) → '
+      + 'ssh_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
@@ -168,12 +233,54 @@ export const TOOLS = Object.freeze([
         timeoutMs: { type: 'integer', description: 'Optional command timeout in milliseconds.' },
       },
       required: ['sessionId', 'command'],
-    },
+    }),
   },
   {
     name: 'ssh_close',
-    description: 'Close an SSH terminal session. Example flow: ssh_open → ssh_exec → ssh_close({sessionId}).',
-    inputSchema: { type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] },
+    description: 'Close an SSH terminal session. project is required. Example flow: ssh_open → ssh_exec → '
+      + 'ssh_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
+  },
+  {
+    name: 'serial_flash',
+    description: FLASH_TOOL_DESCRIPTION,
+    inputSchema: withProject(FLASH_PARAMETERS),
+  },
+  {
+    name: 'serial_wait',
+    description: SERIAL_WAIT_DESCRIPTION,
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Target serial session id in the caller project. Provide exactly one of sessionId or stableId.',
+        },
+        stableId: {
+          type: 'string',
+          description: 'Stable device id to find an existing serial session in the caller project (never creates one). Provide exactly one of sessionId or stableId.',
+        },
+        event: {
+          type: 'string',
+          enum: [...PRESENCE_EVENT_TYPES],
+          default: 'online',
+          description: 'Presence event to wait for; defaults to online.',
+        },
+        afterCursor: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Presence event cursor from a previous serial_wait event.cursor; only events with cursor strictly greater are matched. Omit to start from now. Do not pass serial_read.nextCursor.',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 60000,
+          default: 30000,
+          description: 'Wait timeout in milliseconds, 1..60000; defaults to 30000.',
+        },
+      },
+      required: [],
+    }),
   },
 ]);
 
@@ -190,6 +297,8 @@ export const TOOL_ACTIONS = Object.freeze({
   ssh_open: ACTION_NAMES.SSH[0], // ssh.open
   ssh_exec: ACTION_NAMES.SSH[2], // ssh.exec
   ssh_close: ACTION_NAMES.SESSIONS[4], // sessions.close
+  serial_flash: ACTION_NAMES.SERIAL[4], // serial.flash
+  serial_wait: ACTION_NAMES.SERIAL[5], // serial.wait
 });
 
 /**
@@ -222,15 +331,21 @@ export function mcpError(error) {
   return mapped;
 }
 
-/** MCP `initialize` 的 serverInfo：名字不变，版本随主机 `protocol=2` 升到 0.2.0。 */
+/** MCP `initialize` 的 serverInfo：名字不变，版本随 v3 升到 0.3.0。 */
 export const SERVER_INFO = Object.freeze({ name: 'dsh-pane-serial', version: MCP_SERVER_VERSION });
 
 export const PROTOCOL_VERSIONS = MCP_PROTOCOL_VERSIONS;
 
-export const INSTRUCTIONS = 'Serial and SSH access always goes through the Host sessions the human panel '
-  + 'shares; never open a second COM handle. serial_status only returns the sessions of your own project, '
-  + 'and ssh_exec returns the real stdout and exitCode. If a call returns host-not-running, the proxy may '
-  + 'start the Host once; if that returns host-launch-failed, tell the owner and wait for their decision.';
+export const INSTRUCTIONS = 'Every tool call requires an explicit project argument: the exact project key '
+  + '(literal comparison, no path normalization) for the call; never omit it and never pass projectKey, agent or '
+  + 'scope. Serial and SSH access always goes through the Host sessions the human panel shares; never open a '
+  + 'second COM handle. serial_status only returns the sessions of your own project, and ssh_exec returns the '
+  + 'real stdout and exitCode. serial_read returns normalized events alongside text; serial_flash validates '
+  + 'firmware and an explicit offset, suspends the shared session while esptool runs, honors verify:false via '
+  + '--no-verify, and relies on esptool default reset (no separate reset option). serial_wait waits for presence '
+  + 'events on an existing session and never creates one; its afterCursor uses event.cursor, not '
+  + 'serial_read.nextCursor. If a call returns host-not-running, the proxy may start the Host once; if that '
+  + 'returns host-launch-failed, tell the owner and wait for their decision.';
 
 /**
  * `initialize` 的应答体：`protocolVersion` 仍是日期串（N2），不认识的版本回落到最新一个。
@@ -269,18 +384,51 @@ export function argumentProblem(schema, args) {
   return null;
 }
 
-/** schema 表达不了的跨字段规则：serial_open 的 port 与间歇设备约束。 */
+/**
+ * schema 表达不了的跨字段规则：显式 `project`、serial_open 的 port 与间歇设备约束、
+ * serial_wait 的 sessionId/stableId 二选一与取值范围。
+ */
 export function toolArgumentProblem(tool, args) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
+  // `project` 的类型错也走项目键判据（消息统一为 project: projectKey ...），
+  // 未传时交给 argumentProblem 报 missing required argument project。
+  if (Object.hasOwn(args, 'project') && args.project !== undefined && args.project !== null) {
+    const problem = typeof args.project === 'string'
+      ? projectKeyProblem(args.project)
+      : 'projectKey must be a non-empty string';
+    if (problem !== null) return `project: ${problem}`;
+  }
   const problem = argumentProblem(tool?.inputSchema, args);
   if (problem !== null) return problem;
-  if (tool?.name !== 'serial_open') return null;
-  const policy = args?.presencePolicy;
-  if (policy !== undefined && policy !== 'strict' && policy !== 'intermittent') {
-    return 'argument presencePolicy must be "strict" or "intermittent"';
+  if (tool?.name === 'serial_open') {
+    const policy = args?.presencePolicy;
+    if (policy !== undefined && policy !== 'strict' && policy !== 'intermittent') {
+      return 'argument presencePolicy must be "strict" or "intermittent"';
+    }
+    // 间歇会话可以只凭 stableId 等设备；严格会话必须有端口。
+    if (policy !== 'intermittent' && (typeof args?.port !== 'string' || args.port.trim() === '')) {
+      return 'missing required argument port';
+    }
+    return null;
   }
-  // 间歇会话可以只凭 stableId 等设备；严格会话必须有端口。
-  if (policy !== 'intermittent' && (typeof args?.port !== 'string' || args.port.trim() === '')) {
-    return 'missing required argument port';
+  if (tool?.name === 'serial_read' && args.maxLines !== undefined
+    && (!Number.isInteger(args.maxLines) || args.maxLines <= 0)) {
+    return 'argument maxLines must be a positive integer';
+  }
+  if (tool?.name === 'serial_wait') {
+    const hasSessionId = typeof args.sessionId === 'string' && args.sessionId.trim() !== '';
+    const hasStableId = typeof args.stableId === 'string' && args.stableId.trim() !== '';
+    if (hasSessionId === hasStableId) return 'exactly one of sessionId or stableId is required';
+    if (args.event !== undefined && !PRESENCE_EVENT_TYPES.includes(args.event)) {
+      return `argument event must be one of ${PRESENCE_EVENT_TYPES.join(', ')}`;
+    }
+    if (args.afterCursor !== undefined && (!Number.isInteger(args.afterCursor) || args.afterCursor < 0)) {
+      return 'argument afterCursor must be a non-negative integer';
+    }
+    if (args.timeoutMs !== undefined
+      && (!Number.isInteger(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > 60000)) {
+      return 'argument timeoutMs must be an integer between 1 and 60000';
+    }
   }
   return null;
 }
@@ -289,8 +437,9 @@ export function toolArgumentProblem(tool, args) {
  * 工具调用 → `/rpc` 请求体。
  *
  * 参数映射按 §4.7：`port → path`、`text → data`（固定 `encoding:'utf8'`）、
- * `username → user`、`keyPath → identityFile`，`name` 其余同名透传；`project`/`agent`
- * 不进参数（K3：作用域由令牌决定）。
+ * `username → user`、`keyPath → identityFile`，`name` 其余同名透传。
+ * 身份字段（`project`/`projectKey`/`agent`/`scope`）一律不从工具参数透传：
+ * `project` 先映射为 `params.projectKey`（trim 后），其余三个直接剥掉，防 `/mcp` HTTP 直连注入。
  *
  * @param {string} toolName
  * @param {Record<string, unknown>} [args]
@@ -298,7 +447,14 @@ export function toolArgumentProblem(tool, args) {
 export function rpcRequest(toolName, args = {}) {
   const action = TOOL_ACTIONS[toolName];
   if (action === undefined) throw new TypeError(`unknown tool ${String(toolName)}`);
-  const params = { ...args };
+  const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const project = typeof source.project === 'string' ? source.project.trim() : undefined;
+  const params = { ...source };
+  delete params.project;
+  delete params.projectKey;
+  delete params.agent;
+  delete params.scope;
+  if (project !== undefined) params.projectKey = project;
   switch (toolName) {
     case 'serial_open':
       if (Object.hasOwn(params, 'port')) {
@@ -343,13 +499,17 @@ export function rpcError(result) {
  * `serial_open` 的结果恒带 `warnings`，且 v2 下恒为 `[]`（D2：字段不消失，
  * `warnings.length === 0` 即"参数已生效"）。
  *
+ * `serial_flash` 的成功结果是工具级对象（`{ok:true, action, ...}`，没有 `value` 包装）：
+ * 这里原样展开为 `{ok:true, ...result}`，不丢字段、不重复 ok、不额外包 value。
+ *
  * @param {{ ok: boolean, value?: object, error?: object }} result 主机 `/rpc` 的回包
- * @param {string} [toolName] 有它才能知道要不要补 `warnings`
+ * @param {string} [toolName] 有它才能知道要不要补 `warnings` / 展开 flash 结果
  */
 export function mcpResult(result, toolName = undefined) {
   const error = result?.error ?? {};
+  const isRawFlashSuccess = toolName === 'serial_flash' && result?.ok === true && result.value === undefined;
   const payload = result?.ok === true
-    ? { ok: true, ...result.value }
+    ? (isRawFlashSuccess ? { ok: true, ...result } : { ok: true, ...result.value })
     : failure(mcpErrorCode(error.code), error.message, { details: error.details });
   if (result?.ok === true && (toolName === 'serial_open' || Object.hasOwn(payload, 'warnings'))) {
     payload.warnings = [];

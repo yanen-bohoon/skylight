@@ -12,11 +12,12 @@
  * 壳开关写成 `--shell=auto`：主机 ready 后由主机自己 spawn 壳，代理**不调** `host.window.show`
  * （N5：避免“壳还没 attach 又 spawn 一个”的双壳竞态）。
  *
- * U22（§4.1 K3 / §6）：代理**不**拿发现文件里的 root token 直连。第一次要用主机时，用 root
- * token 调一次 `POST /client/register {kind:'mcp', project, agent, pid}` 换出**项目级令牌**，
- * 此后每个 `/rpc` 都带它（注册一次，不每调用注册）；作用域从此由这把令牌定，`project`/`agent`
- * 只从身份解析来（`--project` > `DSH_IO_WORKBENCH_PROJECT` > 代理自身 cwd，`--agent-name` >
- * `DSH_AGENT_NAME` > MCP `clientInfo.name`），工具参数与 `/rpc` 的 `params` 里都不出现。
+ * U22（§4.1 K3 / §6）：代理**不**拿发现文件里的 root token 直连 `/rpc`。每次工具调用都从
+ * 参数里取显式 `project`（§5.4.2；旧 `--project` 只告警忽略，env/cwd 不再兜底），用 root token
+ * 调 `POST /client/register {kind:'mcp', project, agent, pid}` 换出该项目的**项目级令牌**并按
+ * `url + project` 缓存（同一项目只注册一次，并发共享在飞 Promise，LRU 上限 32）。`/rpc` 只带
+ * 项目级令牌；`agent` 只从 `--agent-name` > `DSH_AGENT_NAME` > MCP `clientInfo.name` 解析。
+ * 可选白名单 `--allow-project`（可重复）或 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS`（逗号分隔）。
  */
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -28,6 +29,7 @@ import {
   initializeResult,
   mcpError,
   mcpResult,
+  projectKeyProblem,
   rpcRequest,
   toolArgumentProblem,
 } from '../host/mcp-face.js';
@@ -48,12 +50,13 @@ const LAUNCH_ATTEMPTED_MESSAGE = '已尝试启动主机但没有成功；请把�
 const LAUNCH_FAILED_PREFIX = '已尝试启动主机但失败：';
 
 /**
- * 身份字段（§4.7 K3）：工具参数里塞进来的这几个名字一律丢弃，绝不进 `/rpc` 的 `params`。
- *
- * 作用域由令牌定，`params.projectKey` / `params.scope` 在主机侧只是"提示"，与绑定值冲突会被
- * 判成 `session/scope-required`——所以代理根本不发它们，而不是发了再祈祷主机忽略。
+ * 自报身份字段（§5.4.2）：`projectKey`/`agent`/`scope` 一律不从工具参数透传；显式 `project`
+ * 由 `rpcRequest` 映射成 `params.projectKey` 提示（与项目级令牌绑定值一致）。
  */
-const IDENTITY_ARGUMENTS = Object.freeze(['project', 'projectKey', 'agent', 'scope']);
+const IDENTITY_ARGUMENTS = Object.freeze(['projectKey', 'agent', 'scope']);
+
+/** 项目级令牌缓存上限（§5.4.2：LRU 32，防随机项目键耗尽内存）。 */
+const TOKEN_CACHE_LIMIT = 32;
 
 /** 一个旗标的值：`--name value` 与 `--name=value` 两种写法都认，取第一个。 */
 function flagValue(argv, name) {
@@ -68,20 +71,72 @@ function flagValue(argv, name) {
   return null;
 }
 
+/** 一个可重复旗标的全部值（`--name value` 与 `--name=value` 两种写法都认）。 */
+function flagValues(argv, name) {
+  const list = Array.isArray(argv) ? argv : [];
+  const assigned = `${name}=`;
+  const values = [];
+  for (let index = 0; index < list.length; index += 1) {
+    const token = list[index];
+    if (typeof token !== 'string') continue;
+    if (token === name) {
+      if (typeof list[index + 1] === 'string') {
+        values.push(list[index + 1]);
+        index += 1;
+      }
+    } else if (token.startsWith(assigned)) {
+      values.push(token.slice(assigned.length));
+    }
+  }
+  return values;
+}
+
+/** 旗标是否出现（哪怕后面没有值）；只用于旧 `--project` 的告警忽略。 */
+function hasFlag(argv, name) {
+  const list = Array.isArray(argv) ? argv : [];
+  const assigned = `${name}=`;
+  return list.some((token) => typeof token === 'string' && (token === name || token.startsWith(assigned)));
+}
+
 /** 非空字符串（trim 后）才算"给了"；空白等于没给——空白项目键会把所有会话推进同一个桶。 */
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
 /**
- * `project` 的解析顺序（§4.7 写死）：`--project` > `DSH_IO_WORKBENCH_PROJECT` > 代理自身 cwd。
+ * 显式 `project`（§5.4.2）：只读工具参数 `args.project`，trim 后用唯一判据 `projectKeyProblem`
+ * 校验；缺失/空白/非法返回 null。旧 `--project`/env/cwd 不参与解析。
  *
  * 只 trim、不做路径规范化：主机按**逐字**比较项目键（K3 第 2 条），把 `C:/work/a` 改写成
  * `C:\work\a` 就等于换了一个项目。
  *
- * @param {{ flag?: string | null, env?: object, cwd?: string }} [options]
- * @returns {string}
+ * @param {unknown} args
+ * @returns {string | null}
  */
-export function resolveProject({ flag, env = {}, cwd = process.cwd() } = {}) {
-  return textOf(flag) ?? textOf(env.DSH_IO_WORKBENCH_PROJECT) ?? textOf(cwd) ?? String(cwd ?? '');
+export function projectOf(args) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return null;
+  const value = args.project;
+  return projectKeyProblem(value) === null ? value.trim() : null;
+}
+
+/**
+ * 可选项目白名单（§5.4.2）：`--allow-project`（可重复）与
+ * `DSH_IO_WORKBENCH_ALLOWED_PROJECTS`（逗号分隔）合并；逐字 trim 后匹配。
+ */
+function allowProjectsOf({ argv, env, allowProjects }) {
+  const allowed = new Set();
+  const add = (value) => {
+    const text = textOf(value);
+    if (text !== null) allowed.add(text);
+  };
+  for (const value of flagValues(argv, '--allow-project')) add(value);
+  if (typeof env?.DSH_IO_WORKBENCH_ALLOWED_PROJECTS === 'string') {
+    for (const part of env.DSH_IO_WORKBENCH_ALLOWED_PROJECTS.split(',')) add(part);
+  }
+  if (Array.isArray(allowProjects)) {
+    for (const value of allowProjects) add(value);
+  } else if (typeof allowProjects === 'string') {
+    for (const part of allowProjects.split(',')) add(part);
+  }
+  return allowed;
 }
 
 /**
@@ -150,11 +205,11 @@ const linkOf = ({ url, token, pid, protocol }) => ({ url, token, pid, protocol }
  *   warn?: (message: string) => void,
  *   fetchImpl?: Function,
  *   client?: object,          主机 HTTP 客户端（默认 createHostClient；测试注入用）
- *   project?: string,         `--project` 的显式值（缺省从 argv 取）
  *   agent?: string,           `--agent-name` 的显式值（缺省从 argv 取）
+ *   allowProjects?: string[] | string,  显式白名单（与 --allow-project/env 合并；测试注入用）
+ *   project?: unknown,        已废弃：仅为兼容旧调用接受并告警忽略
  *   argv?: string[],          旗标来源（默认 process.argv.slice(2)）
  *   env?: object,             环境变量来源（默认 process.env）
- *   cwd?: string,             project 的最后一档（默认 process.cwd()）
  *   pid?: number,             注册记录里的 pid（默认 process.pid）
  * }} [options]
  */
@@ -173,27 +228,33 @@ export function createHostLink({
   warn = (message) => process.stderr.write(`${message}\n`),
   fetchImpl = fetch,
   client = createHostClient({ fetchImpl, warn }),
-  project,
+  project: legacyProject,
   agent,
+  allowProjects,
   argv = process.argv.slice(2),
   env = process.env,
-  cwd = process.cwd(),
   pid = process.pid,
 } = {}) {
   const paths = resolveLockPaths({ directory });
   const pipePath = pipe ?? paths.pipe;
   const lockPath = lockFile ?? paths.lockFile;
 
-  /** 身份解析顺序写死（§4.7）：一条链接只解一次，工具参数不影响它。 */
-  const projectKey = resolveProject({ flag: project ?? flagValue(argv, '--project'), env, cwd });
+  /** 旧 `--project`（或旧调用传的 project 选项）只告警忽略：项目只来自工具参数 `project`。 */
+  if (hasFlag(argv, '--project') || (legacyProject !== undefined && legacyProject !== null)) {
+    warn('[mcp] 忽略旧 --project 配置：MCP 工具调用必须显式传 project 参数');
+  }
+  const allowSet = allowProjectsOf({ argv, env, allowProjects });
   const agentFlag = agent ?? flagValue(argv, '--agent-name');
   /** MCP `initialize.clientInfo.name`：agent 的最后一档，initialize 到了才知道。 */
   let clientName = null;
 
   let link = null;
-  /** 注册换出的项目级令牌 `{url, token}`：一条连接只换一次（§4.7），主机换了就作废。 */
-  let granted = null;
-  let registerInFlight = null;
+  /** 项目级令牌缓存 `url + '\0' + project → token`（Map 插入序当 LRU）；主机换了整体作废。 */
+  const tokenCache = new Map();
+  /** 按项目去重的在飞注册 Promise，避免并发调用重复注册，也不阻塞其它项目。 */
+  const tokenInFlight = new Map();
+  /** 缓存代数：forget() 递增，旧代在飞注册完成后不得回填新缓存。 */
+  let cacheEpoch = 0;
   let launched = false;
   let launchInFlight = null;
   let connectedOnce = false;
@@ -203,17 +264,24 @@ export function createHostLink({
   const notRunning = () => failure('host-not-running', NOT_RUNNING_MESSAGE);
 
   /**
-   * 换项目级令牌：同一条连接只调一次 `/client/register`（§4.7"注册一次、不每调用注册"）。
-   *
-   * 并发调用共享同一次注册：两个 tools/call 同时到达也只换一把令牌。
+   * 换某项目的项目级令牌（§5.4.2）：同一连接同一项目只注册一次，并发共享同一在飞 Promise；
+   * 不同项目各自注册、互不阻塞。root token 只用于 `/client/register`，绝不交给 `/rpc`。
    */
-  function ensureProjectToken(target) {
-    if (granted !== null && granted.url === target.url) return Promise.resolve({ ok: true, token: granted.token });
-    if (registerInFlight !== null) return registerInFlight;
-    registerInFlight = client.register({
+  function ensureProjectToken(target, project) {
+    const key = `${target.url}\0${project}`;
+    if (tokenCache.has(key)) {
+      const token = tokenCache.get(key);
+      tokenCache.delete(key);
+      tokenCache.set(key, token);
+      return Promise.resolve({ ok: true, token });
+    }
+    const pending = tokenInFlight.get(key);
+    if (pending !== undefined) return pending;
+    const epoch = cacheEpoch;
+    const promise = client.register({
       url: target.url,
       rootToken: target.token,
-      project: projectKey,
+      project,
       agent: resolveAgent({ flag: agentFlag, env, clientInfoName: clientName }),
       pid,
     }).then((registered) => {
@@ -221,18 +289,28 @@ export function createHostLink({
         warn(`[mcp] /client/register 被拒：${registered.error?.code} ${registered.error?.message ?? ''}`);
         return registered;
       }
-      granted = { url: target.url, token: registered.token };
+      if (epoch === cacheEpoch && typeof registered.token === 'string' && registered.token !== '') {
+        tokenCache.set(key, registered.token);
+        while (tokenCache.size > TOKEN_CACHE_LIMIT) {
+          const oldest = tokenCache.keys().next().value;
+          if (oldest === undefined) break;
+          tokenCache.delete(oldest);
+        }
+      }
       return registered;
     }).finally(() => {
-      registerInFlight = null;
+      if (tokenInFlight.get(key) === promise) tokenInFlight.delete(key);
     });
-    return registerInFlight;
+    tokenInFlight.set(key, promise);
+    return promise;
   }
 
-  /** 清掉"这一台主机上的一切"：连接与它换出的令牌一起作废（主机重启即两把都失效）。 */
+  /** 清掉"这一台主机上的一切"：连接与全部项目令牌一起作废（主机重启即全部失效）。 */
   function forget() {
     link = null;
-    granted = null;
+    cacheEpoch += 1;
+    tokenCache.clear();
+    tokenInFlight.clear();
   }
 
   /** 主机回的 `host/unauthorized`：信封里的码，或 401 无信封被客户端归一成的同一个码。 */
@@ -398,7 +476,7 @@ export function createHostLink({
     const first = await probeLive(ensured.url);
     if (liveOk(first, ensured)) return { ...ensured, probe: first };
     warn('[mcp] /health 没有给出 pid + protocol 的活证，serial_status 不报 running');
-    link = null;
+    forget();
     const again = await discover();
     if (again !== null) {
       const probe = await probeLive(again.url);
@@ -417,10 +495,10 @@ export function createHostLink({
    * 失败统一成三种 `kind`：`refused`（本层拒绝：没主机/注册被拒）、`unreachable`（主机死了）、
    * `response`（主机回了契约信封，领域结果）。
    */
-  async function attempt(toolName, request) {
+  async function attempt(toolName, request, project) {
     const target = toolName === 'serial_status' ? await ensureLiveLink() : await ensureLink();
     if (target.ok !== true) return { kind: 'refused', error: target.error };
-    const pass = await ensureProjectToken(target);
+    const pass = await ensureProjectToken(target, project);
     if (pass.ok !== true) return { kind: 'refused', error: pass.error };
     return client.rpc({ url: target.url, token: pass.token }, request.action, request.params);
   }
@@ -433,10 +511,11 @@ export function createHostLink({
    *
    * @param {string} toolName
    * @param {{ action: string, params: object }} request
+   * @param {string} project
    * @param {boolean} [retried]
    */
-  async function exchange(toolName, request, retried = false) {
-    const outcome = await attempt(toolName, request);
+  async function exchange(toolName, request, project, retried = false) {
+    const outcome = await attempt(toolName, request, project);
     if (outcome.kind === 'unreachable') {
       // 主机在拿连接之后死掉：清缓存，但绝不第二次拉起（R9）。
       forget();
@@ -453,7 +532,7 @@ export function createHostLink({
     link = found;
     connectedOnce = true;
     warn(`[mcp] 令牌失效（主机重启过），已重读发现文件并重新注册（pid ${found.pid}）`);
-    return exchange(toolName, request, true);
+    return exchange(toolName, request, project, true);
   }
 
   return Object.freeze({
@@ -465,8 +544,24 @@ export function createHostLink({
      * @param {Record<string, unknown>} [args]
      */
     async callTool(toolName, args = {}) {
-      const request = rpcRequest(toolName, withoutIdentity(args));
-      const result = await exchange(toolName, request);
+      const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      const projectProblem = projectKeyProblem(source.project);
+      if (projectProblem !== null) {
+        const missing = !Object.hasOwn(source, 'project')
+          || source.project === undefined
+          || source.project === null;
+        return failure(
+          'tool/invalid-arguments',
+          missing ? 'missing required argument project' : `project: ${projectProblem}`,
+        );
+      }
+      const project = projectOf(source);
+      if (project === null) return failure('tool/invalid-arguments', 'project: projectKey must be a non-empty string');
+      if (allowSet.size > 0 && !allowSet.has(project)) {
+        return failure('session/scope-required', `project is not allowed by the proxy allowlist: ${project}`);
+      }
+      const request = rpcRequest(toolName, withoutIdentity(source));
+      const result = await exchange(toolName, request, project);
       if (toolName !== 'serial_status' || result.ok !== true) return result;
       const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
       // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
@@ -486,13 +581,13 @@ export function createHostLink({
 }
 
 /**
- * 丢掉工具参数里的身份字段（§4.7 K3）：身份由令牌注入，参数里带进来的 `project`/`agent`
- * 只会被主机当成越权提示。其余参数原样交给 `rpcRequest` 做 §4.7 的映射。
+ * 丢掉工具参数里的自报身份字段（§5.4.2）：`projectKey`/`agent`/`scope` 不进 `/rpc`；
+ * 显式 `project` 保留给 `rpcRequest` 映射为 `params.projectKey` 提示。
  *
  * @param {unknown} args
  */
 function withoutIdentity(args) {
-  const params = args !== null && typeof args === 'object' ? { ...args } : {};
+  const params = args !== null && typeof args === 'object' && !Array.isArray(args) ? { ...args } : {};
   for (const name of IDENTITY_ARGUMENTS) delete params[name];
   return params;
 }

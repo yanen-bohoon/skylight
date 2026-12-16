@@ -228,7 +228,7 @@ test('entry: 非法 --shell 值一行 stderr 说清合法值，退出码 1，不
   assert.equal(await discoveryIn(home), null, '非法开关不许启动主机，也不许发通告');
 });
 
-test('proxy: mcp/proxy.mjs 冷启动拉起真主机，9 个工具、serial_status 报 host.running:true', { timeout: 40_000 }, async (t) => {
+test('proxy: mcp/proxy.mjs 冷启动拉起真主机，11 个工具、serial_status 报 host.running:true', { timeout: 40_000 }, async (t) => {
   const home = await tempHome(t, 'proxy');
   const { child, tail } = startChild(t, {
     file: 'mcp/proxy.mjs',
@@ -257,6 +257,7 @@ test('proxy: mcp/proxy.mjs 冷启动拉起真主机，9 个工具、serial_statu
   const initialized = await lines.next();
   assert.equal(initialized.id, 1);
   assert.equal(initialized.result.serverInfo.name, 'dsh-pane-serial');
+  assert.equal(initialized.result.serverInfo.version, '0.3.0');
 
   send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
@@ -264,15 +265,15 @@ test('proxy: mcp/proxy.mjs 冷启动拉起真主机，9 个工具、serial_statu
   assert.equal(listed.id, 2);
   assert.deepEqual(
     listed.result.tools.map((tool) => tool.name).sort(),
-    ['serial_close', 'serial_list', 'serial_open', 'serial_read', 'serial_status', 'serial_write', 'ssh_close', 'ssh_exec', 'ssh_open'],
-    '工具表只有 9 个，且与 host/mcp-face.js 同名',
+    ['serial_close', 'serial_flash', 'serial_list', 'serial_open', 'serial_read', 'serial_status', 'serial_wait', 'serial_write', 'ssh_close', 'ssh_exec', 'ssh_open'],
+    '工具表只有 11 个，且与 host/mcp-face.js 同名',
   );
 
   send({
     jsonrpc: '2.0',
     id: 3,
     method: 'tools/call',
-    params: { name: 'serial_status', arguments: {} },
+    params: { name: 'serial_status', arguments: { project: 'C:/work/u39-proxy' } },
   });
   const called = await lines.next(20_000);
   assert.equal(called.id, 3);

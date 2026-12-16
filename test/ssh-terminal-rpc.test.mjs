@@ -235,21 +235,30 @@ async function sshActionFixture({ humanIdleMs } = {}) {
     sessionCreator: service,
   });
   const clients = new ClientRegistry({ rootToken: SSH_ACTION_ROOT_TOKEN });
+  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；会话开在默认项目。
+  const mcpToken = clients.register({ kind: 'mcp', projectKey: 'uncategorized' }).token;
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
     services: { sessions: service, ssh: sshConnect },
   });
-  const request = (action, params, kind = 'mcp') => ({ action, params, client: { kind, pid: 1 } });
+  const request = (action, params, kind = 'mcp') => ({
+    action,
+    params: kind === 'mcp' ? { ...params, projectKey: 'uncategorized' } : params,
+    client: { kind, pid: 1 },
+  });
+  // 壳（人工）仍用 root；agent 侧用项目级令牌。
+  const tokenFor = (kind = 'mcp') => (kind === 'mcp' ? mcpToken : SSH_ACTION_ROOT_TOKEN);
   // 注意：这里传的 cols/rows 会被动作层丢弃（§4.4 D 只转发 8 键），会话尺寸走默认 120×30——
   // 数值相同纯属巧合，断言（同尺寸无副作用、换尺寸才下发）不依赖这两个参数生效。
   const opened = await dispatcher.dispatch(
     request('ssh.open', { host: 'buildbox.example', user: 'dev', cols: 120, rows: 30 }),
-    { token: SSH_ACTION_ROOT_TOKEN },
+    { token: tokenFor() },
   );
   assert.equal(opened.ok, true, JSON.stringify(opened));
   return {
     dispatcher,
     request,
+    tokenFor,
     service,
     fake,
     transport: fake.transports[0],
@@ -259,12 +268,12 @@ async function sshActionFixture({ humanIdleMs } = {}) {
 
 test('ssh.write: input arbitration between human and agent is unchanged', async () => {
   // 人类空闲窗拉到 60 秒：人类刚写过之后的整个窗口里，agent 必须让位——不需要等钟。
-  const { dispatcher, request, transport, sessionId } = await sshActionFixture({ humanIdleMs: 60000 });
+  const { dispatcher, request, tokenFor, transport, sessionId } = await sshActionFixture({ humanIdleMs: 60000 });
 
   // ① agent 先写：没人挡它，字节进 PTY。
   const agentFirst = await dispatcher.dispatch(
     request('ssh.write', { sessionId, data: 'agent one\n' }),
-    { token: SSH_ACTION_ROOT_TOKEN },
+    { token: tokenFor() },
   );
   assert.equal(agentFirst.ok, true, JSON.stringify(agentFirst.error));
   assert.equal(agentFirst.value.bytesWritten, 10);
@@ -273,7 +282,7 @@ test('ssh.write: input arbitration between human and agent is unchanged', async 
   // ② 人类（壳）在 agent 租约期内写：恒赢，字节立刻进 PTY。
   const human = await dispatcher.dispatch(
     request('ssh.write', { sessionId, data: 'human\n' }, 'shell'),
-    { token: SSH_ACTION_ROOT_TOKEN },
+    { token: tokenFor('shell') },
   );
   assert.equal(human.ok, true, JSON.stringify(human.error));
   assert.equal(human.value.bytesWritten, 6);
@@ -282,7 +291,7 @@ test('ssh.write: input arbitration between human and agent is unchanged', async 
   // ③ 人类刚写过，agent 再写：`terminal/busy` 整族透传，一个字节都不进 PTY。
   const agentBusy = await dispatcher.dispatch(
     request('ssh.write', { sessionId, data: 'agent two\n' }),
-    { token: SSH_ACTION_ROOT_TOKEN },
+    { token: tokenFor() },
   );
   assert.equal(agentBusy.ok, false, '人类活跃期内 agent 写必须失败');
   assert.equal(agentBusy.error.code, 'terminal/busy', '仲裁码原样透传（§4.6 M2）');
@@ -290,12 +299,12 @@ test('ssh.write: input arbitration between human and agent is unchanged', async 
 });
 
 test('ssh.resize: same size is a no-op', async () => {
-  const { dispatcher, request, transport, sessionId } = await sshActionFixture();
+  const { dispatcher, request, tokenFor, transport, sessionId } = await sshActionFixture();
   assert.deepEqual(transport.resizes, [], 'open 给的 120x30 是初始尺寸，不产生 resize 调用');
 
   const same = await dispatcher.dispatch(
     request('ssh.resize', { sessionId, cols: 120, rows: 30 }),
-    { token: SSH_ACTION_ROOT_TOKEN },
+    { token: tokenFor() },
   );
   assert.equal(same.ok, true, JSON.stringify(same.error));
   assert.deepEqual(same.value, { cols: 120, rows: 30 });
@@ -303,7 +312,7 @@ test('ssh.resize: same size is a no-op', async () => {
 
   const changed = await dispatcher.dispatch(
     request('ssh.resize', { sessionId, cols: 100, rows: 40 }),
-    { token: SSH_ACTION_ROOT_TOKEN },
+    { token: tokenFor() },
   );
   assert.equal(changed.ok, true, JSON.stringify(changed.error));
   assert.deepEqual(changed.value, { cols: 100, rows: 40 });
@@ -311,10 +320,10 @@ test('ssh.resize: same size is a no-op', async () => {
 });
 
 test('ssh.interrupt: sends one 0x03', async () => {
-  const { dispatcher, request, transport, sessionId } = await sshActionFixture();
+  const { dispatcher, request, tokenFor, transport, sessionId } = await sshActionFixture();
   const interrupted = await dispatcher.dispatch(
     request('ssh.interrupt', { sessionId }),
-    { token: SSH_ACTION_ROOT_TOKEN },
+    { token: tokenFor() },
   );
   assert.equal(interrupted.ok, true, JSON.stringify(interrupted.error));
   assert.deepEqual(interrupted.value, { ctrlC: true });
