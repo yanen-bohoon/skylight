@@ -10,11 +10,11 @@ import { MCP_PROTOCOL_VERSIONS, MCP_SERVER_VERSION, ACTION_NAMES } from './proto
 import { failure } from './operation-result.js';
 import { DEFAULT_BAUD_RATE, DATA_BITS_VALUES, PARITY_VALUES, STOP_BITS_VALUES } from './serial-open-options.js';
 import { FLASH_PARAMETERS, FLASH_TOOL_DESCRIPTION } from './flash-parameters.js';
-import { projectKeyProblem } from './project-scope.js';
+import { mcpProjectKeyProblem } from './project-scope.js';
 import { PRESENCE_EVENT_TYPES } from './serial-event.js';
 
-// 代理与工具层共用同一份项目键判据（不重抄规则；G2 允许 proxy 只 import mcp-face）。
-export { projectKeyProblem };
+// 代理与工具层共用同一份 MCP 项目键判据（不重抄规则；G2 允许 proxy 只 import mcp-face）。
+export { mcpProjectKeyProblem };
 
 /**
  * 串口 framing 枚举从 `serial-open-options.js` 取，不在这里再写一份数组。
@@ -394,7 +394,7 @@ export function toolArgumentProblem(tool, args) {
   // 未传时交给 argumentProblem 报 missing required argument project。
   if (Object.hasOwn(args, 'project') && args.project !== undefined && args.project !== null) {
     const problem = typeof args.project === 'string'
-      ? projectKeyProblem(args.project)
+      ? mcpProjectKeyProblem(args.project)
       : 'projectKey must be a non-empty string';
     if (problem !== null) return `project: ${problem}`;
   }

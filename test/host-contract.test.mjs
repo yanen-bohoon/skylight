@@ -1568,13 +1568,22 @@ test('clients: /client/register maps project to projectKey and only root token c
     assert.equal(withProjectToken.status, 401);
     assert.ok(!JSON.stringify(await withProjectToken.json()).includes(payload.token), '令牌绝不出现在错误里');
 
-    // v3 §5.4.3：kind:'mcp' 必须显式给合法项目键（缺省/空白/保留名不再落 uncategorized）。
-    for (const badProject of [undefined, '', '   ', '__proto__', 'x'.repeat(513), 42]) {
+    // v3 §5.4.3：kind:'mcp' 必须显式给合法项目键（缺省/空白/保留名/uncategorized 不再落 uncategorized）。
+    for (const badProject of [undefined, '', '   ', '__proto__', 'uncategorized', '  uncategorized  ', 'x'.repeat(513), 42]) {
       const rejectedMcp = await post({ kind: 'mcp', ...badProject === undefined ? {} : { project: badProject }, pid: 3 }, ROOT_TOKEN);
       assert.equal(rejectedMcp.status, 400, `mcp project=${JSON.stringify(badProject)} 必须 400`);
       const rejectedBody = await rejectedMcp.json();
       assert.equal(rejectedBody.error.code, VALIDATION_FAILED_CODE);
+      if (typeof badProject === 'string' && badProject.trim() === 'uncategorized') {
+        assert.equal(rejectedBody.error.message, 'projectKey is not allowed', `mcp project=${JSON.stringify(badProject)} 不得落到保留桶`);
+      }
     }
+    // 保留名判据只按 trim 后逐字匹配，大小写不同的键是另一个项目。
+    const caseVariant = await post({ kind: 'mcp', project: 'UNCategorized', pid: 5 }, ROOT_TOKEN);
+    assert.equal(caseVariant.status, 200);
+    const caseVariantBody = await caseVariant.json();
+    assert.equal(caseVariantBody.scope.projectKey, 'UNCategorized');
+    assert.deepEqual({ ...clients.scopeOf(caseVariantBody.token) }, { level: 'project', projectKey: 'UNCategorized' });
     // projectKey 别名与 project 等价（trim 后绑定）；agent 等字段照旧。
     const viaProjectKey = await post({ kind: 'mcp', projectKey: ' C:/work/alias ', pid: 4 }, ROOT_TOKEN);
     assert.equal(viaProjectKey.status, 200);

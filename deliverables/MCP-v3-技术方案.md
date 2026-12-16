@@ -748,10 +748,10 @@ Owner 裁定：**不要默认未分组，要强制 agent 显式传入项目名�
 ```
 
   且 `required` 包含 `"project"`（与工具原有必填合并，如 `serial_open` 为 `['project','baudRate']`，`serial_flash` 为 `['project','action']`，`serial_wait` 为 `['project']` + 跨字段，`serial_raw_read` 为 `['project','sessionId']`）。
-- 校验（唯一规则复用 L0 `projectKeyProblem`，不重抄）：
-  - 非空字符串，trim 后长度 1..512，不能是 `__proto__`/`constructor`/`prototype`；
+- 校验（唯一规则复用 L0 `mcpProjectKeyProblem`，其底层复用 `projectKeyProblem`，不重抄）：
+  - 非空字符串，trim 后长度 1..512，不能是 `__proto__`/`constructor`/`prototype`；MCP 入口还不得是保留名 `uncategorized`（trim 后逐字精确匹配，大小写变体不拒；仅 MCP 受限，CLI 默认保留）；
   - **只 trim，不做路径规范化/大小写折叠**（Host 按逐字比较；`C:\work\a` 与 `C:/work/a` 是不同项目键）；
-  - 未传/空白/类型错：MCP 工具层 `toolArgumentProblem` → `tool/invalid-arguments`（消息 `project: projectKey must be a non-empty string` 或 `missing required argument project`），不落主机；
+  - 未传/空白/类型错/保留名（含 `uncategorized`）：MCP 工具层 `toolArgumentProblem` → `tool/invalid-arguments`（消息 `project: projectKey must be a non-empty string`、`project: projectKey is not allowed` 或 `missing required argument project`），不落主机；
   - Host 侧兜底：`client.kind==='mcp'` 时 `params.projectKey` 缺失/空白 → `session/scope-required`；与令牌不一致 → `session/scope-required`（`authorize` 既有行为）。
 - 示例（所有工具描述/示例更新）：
 
@@ -782,7 +782,7 @@ serial_wait({project:"C:\\work\\demo", sessionId:"serial-1", event:"online", tim
 #### 5.4.3 Host 侧校验与兼容
 
 - `/client/register`（`host/host-server.js:459-480`）：
-  - `kind:'mcp'`：`project`/`projectKey` 必须非空且通过 `projectKeyProblem`，否则 400 `session/validation-failed`；成功响应仍是 `{clientId, token, scope:{level:'project', projectKey}}`；
+  - `kind:'mcp'`：`project`/`projectKey` 必须非空且通过 `mcpProjectKeyProblem`——通用规则之外，trim 后逐字等于保留名 `uncategorized` 也返回 `projectKey is not allowed`（大小写变体不拒；仅 MCP 受限，`kind:'cli'` 默认保留），否则 400 `session/validation-failed`；成功响应仍是 `{clientId, token, scope:{level:'project', projectKey}}`；
   - `kind:'cli'`：保留缺省 `uncategorized`（`resolveProjectKey` 默认），兼容既有 CLI/测试；`resolveProjectKey` 与 `UNCATEGORIZED_PROJECT_KEY` 不删除。
 - `/rpc` / dispatcher（`host/actions.js` 的 `dispatch`）：
   - `client.kind === 'mcp'` 时，在 `authorize` 后、handler 前增加校验：
@@ -830,7 +830,7 @@ startup_timeout_sec = 30
 ### 5.7 对现有 token/scope 契约与测试的影响
 
 - `ClientRegistry`：令牌等级/绑定/`authorize` 语义不变；不新增等级；`rotateRootToken` 语义不变。
-- `/client/register`：`kind:'mcp'` 新增必填 project 校验；`kind:'cli'` 保留默认 `uncategorized`。
+- `/client/register`：`kind:'mcp'` 新增必填 project 校验，且 `project` 不得为保留名 `uncategorized`（trim 后逐字匹配，仅 MCP；`kind:'cli'` 保留默认 `uncategorized`）。
   - `test/host-contract.test.mjs:1518-1520` 的「缺 project 落 uncategorized」改为 `kind:'cli'` 用例；新增 `kind:'mcp'` 缺 project → 400 `session/validation-failed`；既有 `project` 别名/root-only 用例保留。
 - `/rpc`：`client.kind:'mcp'` 新增「项目令牌 + 非空且匹配 projectKey 提示」校验；`hintOf`/`authorize` 既有测试保留并新增缺失/root 用例；非 MCP（shell/cli）行为不变。
 - `mcp/proxy.mjs`：
@@ -923,7 +923,7 @@ startup_timeout_sec = 30
 | M1-8 | 工具暴露 `projectKey`/`agent`/`scope` 参数，或 `rpcRequest` 未把 `project` 映射为 `projectKey`/未剥身份字段 | `mcp-face` 身份字段守卫与 `rpcRequest` 用例 |
 | M1-9 | proxy 在缺 `project` 时回退 `--project`/env/cwd，或仍用 `--project uncategorized` 作用域 | `mcp-proxy` 缺 project 必须报错、忽略旧 flag、两项目不同令牌用例 |
 | M1-10 | proxy 用 root token 直接调 `/rpc`，或跨项目复用缓存令牌 | `mcp-proxy` 断言 `/rpc` 使用项目令牌、不同项目令牌不同、白名单拒绝 |
-| M1-11 | `/client/register` `kind:'mcp'` 缺 project 仍默认 uncategorized；或 `kind:'cli'` 的兼容默认被误删 | `host-contract`：mcp 400；cli 仍 uncategorized |
+| M1-11 | `/client/register` `kind:'mcp'` 缺 project 仍默认 uncategorized，或显式 `uncategorized` 仍被接受；或 `kind:'cli'` 的兼容默认被误删 | `host-contract`：mcp 缺 project / `uncategorized` 均 400；cli 仍 uncategorized |
 | M1-12 | `/rpc` `client.kind:'mcp'` 接受 root 令牌或缺失/不匹配 `projectKey` 提示 | `host-contract`/`host-scope` mcp 校验用例（`session/scope-required`） |
 | M1-13 | 版本仍 `0.2.0` / `PROTOCOL_VERSION` 误改（若决定保持 2） | `mcp-face` init 版本用例；`host-contract` 协议版本用例 |
 | M1-14 | `tools/list` 返回旧 9 工具顺序/缺新工具；旧 `serial.flash` 未知工具测试仍用 `serial_flash` 作未知名 | `mcp-face` HTTP `/mcp` 用例、`host-entry` 12 工具排序、`mcp-proxy` tools/list |

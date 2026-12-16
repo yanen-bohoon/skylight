@@ -28,8 +28,8 @@ import {
   TOOLS,
   initializeResult,
   mcpError,
+  mcpProjectKeyProblem,
   mcpResult,
-  projectKeyProblem,
   rpcRequest,
   toolArgumentProblem,
 } from '../host/mcp-face.js';
@@ -102,7 +102,7 @@ function hasFlag(argv, name) {
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
 /**
- * 显式 `project`（§5.4.2）：只读工具参数 `args.project`，trim 后用唯一判据 `projectKeyProblem`
+ * 显式 `project`（§5.4.2）：只读工具参数 `args.project`，trim 后用唯一判据 `mcpProjectKeyProblem`
  * 校验；缺失/空白/非法返回 null。旧 `--project`/env/cwd 不参与解析。
  *
  * 只 trim、不做路径规范化：主机按**逐字**比较项目键（K3 第 2 条），把 `C:/work/a` 改写成
@@ -114,7 +114,7 @@ const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? va
 export function projectOf(args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return null;
   const value = args.project;
-  return projectKeyProblem(value) === null ? value.trim() : null;
+  return mcpProjectKeyProblem(value) === null ? value.trim() : null;
 }
 
 /**
@@ -545,7 +545,7 @@ export function createHostLink({
      */
     async callTool(toolName, args = {}) {
       const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
-      const projectProblem = projectKeyProblem(source.project);
+      const projectProblem = mcpProjectKeyProblem(source.project);
       if (projectProblem !== null) {
         const missing = !Object.hasOwn(source, 'project')
           || source.project === undefined

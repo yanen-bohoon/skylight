@@ -570,6 +570,9 @@ test('identity: project comes only from the explicit tool argument (no flag/env/
   assert.equal(projectOf({}), null);
   assert.equal(projectOf({ project: '   ' }), null);
   assert.equal(projectOf({ project: '__proto__' }), null);
+  assert.equal(projectOf({ project: 'uncategorized' }), null);
+  assert.equal(projectOf({ project: '  uncategorized  ' }), null);
+  assert.equal(projectOf({ project: 'UNCategorized' }), 'UNCategorized', 'uncategorized 只按 trim 后逐字匹配');
   assert.equal(projectOf({ project: 'x'.repeat(513) }), null);
   assert.equal(projectOf({ project: 42 }), null);
   assert.equal(projectOf(null), null);
@@ -892,6 +895,8 @@ test('validation: callTool rejects missing/invalid project before touching the h
     [{ project: '   ' }, 'project: projectKey must be a non-empty string'],
     [{ project: 42 }, 'project: projectKey must be a non-empty string'],
     [{ project: '__proto__' }, 'project: projectKey is not allowed'],
+    [{ project: 'uncategorized' }, 'project: projectKey is not allowed'],
+    [{ project: '  uncategorized  ' }, 'project: projectKey is not allowed'],
     [{ project: 'x'.repeat(513) }, 'project: projectKey is too long'],
   ];
   for (const [args, message] of cases) {

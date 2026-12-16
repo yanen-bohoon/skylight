@@ -33,7 +33,7 @@ import {
   TOOLS,
   toolArgumentProblem,
 } from './mcp-face.js';
-import { projectKeyProblem, resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
+import { mcpProjectKeyProblem, resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
 import { registerSerialLogStream } from './stream.js';
 import { registerSshTerminalStream } from './ssh-terminal-stream.js';
 
@@ -457,12 +457,12 @@ export function createHostServer({
       return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, 'pid 必须是整数'));
     }
     // U7 裁定 A：端点层的 `project?` 别名成 `projectKey`（`register()` 入参保持 projectKey）。
-    // `kind:'mcp'` 必须显式给合法项目键（v3 §5.4.3）：缺省/空白不再落 `uncategorized`。
+    // `kind:'mcp'` 必须显式给合法项目键（v3 §5.4.3）：缺省/空白/保留名/`uncategorized` 都不接受。
     // `kind:'cli'` 保留 `resolveProjectKey` 的 `uncategorized` 兼容默认。
     const requestedProject = body.projectKey ?? body.project;
     let projectKey;
     if (body.kind === 'mcp') {
-      const problem = projectKeyProblem(requestedProject);
+      const problem = mcpProjectKeyProblem(requestedProject);
       if (problem !== null) {
         return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, problem));
       }

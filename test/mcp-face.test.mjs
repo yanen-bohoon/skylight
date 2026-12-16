@@ -154,6 +154,16 @@ test('tools: explicit project is required and validated on every tool', () => {
       `${tool.name} reserved project`,
     );
     assert.equal(
+      face.toolArgumentProblem(tool, { project: 'uncategorized' }),
+      'project: projectKey is not allowed',
+      `${tool.name} uncategorized project`,
+    );
+    assert.equal(
+      face.toolArgumentProblem(tool, { project: '  uncategorized  ' }),
+      'project: projectKey is not allowed',
+      `${tool.name} padded uncategorized project`,
+    );
+    assert.equal(
       face.toolArgumentProblem(tool, { project: 'x'.repeat(513) }),
       'project: projectKey is too long',
       `${tool.name} overlong project`,
@@ -164,6 +174,9 @@ test('tools: explicit project is required and validated on every tool', () => {
   assert.equal(face.toolArgumentProblem(tools.get('serial_list'), { project: 'C:\\work\\demo' }), null);
   assert.equal(face.toolArgumentProblem(tools.get('serial_list'), { project: 'constructor' }), 'project: projectKey is not allowed');
   assert.equal(face.toolArgumentProblem(tools.get('serial_list'), { project: 'prototype' }), 'project: projectKey is not allowed');
+  // uncategorized 只按 trim 后逐字匹配；大小写不同是另一个项目键。
+  assert.equal(face.toolArgumentProblem(tools.get('serial_list'), { project: 'UNCategorized' }), null);
+  assert.equal(face.rpcRequest('serial_list', { project: ' UNCategorized ' }).params.projectKey, 'UNCategorized');
 });
 
 test('tools: serial_open exposes intermittent-device fields with a conditional port rule', () => {
@@ -802,7 +815,13 @@ test('http: /mcp without a token answers host/unauthorized with HTTP 401, and so
 });
 
 test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t) => {
-  const { url, token } = await startMcpHost(t);
+  const { url, token, dispatcher } = await startMcpHost(t);
+  let dispatchCalls = 0;
+  const realDispatch = dispatcher.dispatch.bind(dispatcher);
+  dispatcher.dispatch = async (...args) => {
+    dispatchCalls += 1;
+    return realDispatch(...args);
+  };
 
   // ① 协议错误：未知工具在 stdio 与 HTTP 都是 -32602（工具名不落适配层）。
   const unknownTool = await (await postMcp(url, {
@@ -828,6 +847,8 @@ test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t
   for (const [id, badArgs, expectedProblem] of [
     [31, { project: PROJECT, sessionId: 'serial-1' }, 'missing required argument text'],
     [32, { project: '   ', sessionId: 'serial-1', text: 'x' }, 'project: projectKey must be a non-empty string'],
+    [33, { project: 'uncategorized', sessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
+    [34, { project: '  uncategorized  ', sessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
   ]) {
     const problemForCase = face.toolArgumentProblem(tool, badArgs);
     assert.equal(problemForCase, expectedProblem);
@@ -838,6 +859,7 @@ test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t
     assert.equal(answered.result.isError, true);
     assert.deepEqual(JSON.parse(answered.result.content[0].text), JSON.parse(expected.content[0].text));
   }
+  assert.equal(dispatchCalls, 0, '工具参数错（含 uncategorized）不触碰主机动作层');
 
   // ③ 未知方法同 stdio：-32601（通知类方法不在此列，它们被静默吸收）。
   const unknownMethod = await (await postMcp(url, {
