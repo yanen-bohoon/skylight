@@ -10,7 +10,6 @@ client.js text eol=lf
 locale/*.json text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf
-cordis.patch.yml text eol=lf
 package.json text eol=lf
 package-lock.json text eol=lf
 # icon.svg 是 6 行纯文本 XML（607 字节、无 NUL、严格 UTF-8 可解），按文本钉才能让图标改动出可读 diff；

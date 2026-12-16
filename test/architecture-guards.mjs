@@ -693,12 +693,6 @@ export const COMPOSITION_ROOT_DEBT = Object.freeze({
   // 组合根注入的仍是同一张表。销账条件：U38 删默认值、改为构造注入（或显式 `requireRegistry`），
   // 同时删掉这一格；本守卫按构造次数比对，文件内再多一处（或删掉这一处）都会红。
   'host/serial-service.js': Object.freeze([{ className: 'SessionRegistry', count: 1 }]),
-  // DSH 插件形态的旧组合根（§8.3 退役）。它一天不删，`app/` 就一天不是「唯一」；
-  // U38 删掉它时，这两格债会一起消失（守卫的另一条断言会要求销账）。
-  'index.js': Object.freeze([
-    { className: 'SerialLogService', count: 1 },
-    { className: 'SshConnectService', count: 1 },
-  ]),
 });
 
 export function compositionRootViolations(source, importerFile) {

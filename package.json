@@ -23,37 +23,18 @@
     "dist:win": "electron-builder --win nsis"
   },
   "exports": {
-    ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
-    "index.js",
     "host",
     "scripts",
     "client.js",
-    "cordis.patch.yml",
     "locale/*.json",
     "docs",
     "icon.svg"
   ],
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-client-connection",
-        "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-sidebar-right"
-      ]
-    }
-  },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",
@@ -79,7 +60,6 @@
       "output": "dist"
     },
     "files": [
-      "index.js",
       "app/**/*",
       "host/**/*",
       "shell/**/*",

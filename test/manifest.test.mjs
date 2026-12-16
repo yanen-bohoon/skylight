@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -14,7 +14,7 @@ function readJson(relativePath) {
   return JSON.parse(read(relativePath));
 }
 
-test('package.json declares the required bundle, client, exports, and files contract', () => {
+test('package.json declares the required client, exports, and files contract', () => {
   const pkg = readJson('package.json');
 
   assert.equal(pkg.name, '@local/dsh-serial-log');
@@ -22,57 +22,19 @@ test('package.json declares the required bundle, client, exports, and files cont
   assert.equal(pkg.type, 'module');
 
   assert.deepEqual(pkg.exports, {
-    '.': './index.js',
     './client': './client.js',
     './locale/*.json': './locale/*.json',
     './icon': './icon.svg',
   });
 
   assert.deepEqual(pkg.files, [
-    'index.js',
     'host',
     'scripts',
     'client.js',
-    'cordis.patch.yml',
     'locale/*.json',
     'docs',
     'icon.svg',
   ]);
-
-  assert.deepEqual(pkg.dsh.bundle, { patch: './cordis.patch.yml' });
-
-  assert.equal(pkg.dsh.client.platform, 'web');
-  assert.equal(pkg.dsh.client.immediately, true);
-  assert.ok(Array.isArray(pkg.dsh.client.inject), 'dsh.client.inject must be an array');
-  assert.ok(
-    pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-connection'),
-    'dsh.client.inject must include @deepseek-ai/dsh-client-connection for the RPC client',
-  );
-  assert.ok(
-    pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'),
-    'dsh.client.inject must include @deepseek-ai/dsh-client-locale for the panel locale service',
-  );
-  assert.ok(
-    pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-layout'),
-    'dsh.client.inject must include @deepseek-ai/dsh-client-ui-layout',
-  );
-  assert.ok(
-    pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar'),
-    'dsh.client.inject must include @deepseek-ai/dsh-client-ui-sidebar',
-  );
-});
-
-test('cordis.patch.yml inserts the serial-log plugin row', () => {
-  const yaml = read('cordis.patch.yml').replace(/\r\n/g, '\n');
-
-  assert.match(yaml, /^- insert:\s*$/m);
-  assert.match(yaml, /^\s+-\s+id: serial-log\s*$/m);
-  assert.match(yaml, /^\s+name: '@local\/dsh-serial-log'\s*$/m);
-  assert.match(
-    yaml,
-    /-\s+id: serial-log\s*\n\s+name: '@local\/dsh-serial-log'/,
-    'the id and name must belong to the same inserted row',
-  );
 });
 
 test('locale metadata is complete in English and Chinese and points at the detail document', () => {
@@ -130,14 +92,4 @@ test('docs/DETAIL.md exists and states the read-only port-discovery scope and pr
   assert.match(detail, /not enabled/i, 'the document must state which capabilities are not enabled');
   assert.match(detail, /privacy/i, 'the document must describe privacy');
   assert.match(detail, /serial/i, 'the document must describe its serial access scope');
-});
-
-test('index.js exports the connection-injected Host plugin and its apply function', async () => {
-  const moduleUrl = pathToFileURL(path.join(root, 'index.js')).href;
-  const mod = await import(moduleUrl);
-
-  assert.deepEqual(Object.keys(mod).sort(), ['apply', 'inject'], 'index.js must export apply and inject');
-  assert.deepEqual(mod.inject, ['connection', 'webServer', 'credentials', 'sessions'], 'the Host plugin must inject connection, webServer and credentials');
-  assert.equal(typeof mod.apply, 'function');
-  assert.equal(mod.apply.length, 1, 'apply must accept the plugin context');
 });

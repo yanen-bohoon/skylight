@@ -110,11 +110,10 @@ test('client.js 工作区副本无 BOM、无 NUL、不用 CRLF', () => {
 });
 
 // 会被内联进 client.js 的共享内核都要查：client-src 走生成区、host 里有 @esp-log 的来源和两个生成区来源，
-// shell 里的 shell/tokens.mjs 也是生成区（令牌桥要读它的壳令牌），根目录 index.js 是插件入口。
+// shell 里的 shell/tokens.mjs 也是生成区（令牌桥要读它的壳令牌）。
 // host 漏掉时，host/esp-log.js 的 BOM 会被原样内联到产物中部，首字节断言抓不到。
-test('会被内联进产物的源文件无 BOM（client-src / scripts / host / shell / index.js）', () => {
+test('会被内联进产物的源文件无 BOM（client-src / scripts / host / shell）', () => {
   const files = ['client-src', 'scripts', 'host', 'shell'].flatMap(dir => sourceFiles(dir));
-  files.push('index.js');
   const scanned = new Set(files);
 
   for (const region of CLIENT_REGIONS) {
@@ -134,7 +133,6 @@ test('会被内联进产物的源文件无 BOM（client-src / scripts / host / s
 test('.gitattributes 对产物与源码文本真实生效（text + eol=lf）', () => {
   const samples = [
     'client.js',
-    'index.js',
     'scripts/build-client.mjs',
     'host/rpc.js',
     'test/encoding.test.mjs',

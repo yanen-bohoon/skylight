@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createSerialFlashTool, registerSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from '../host/flash-tool.js';
 import { createSerialLogTool } from '../host/agent-tool.js';
 import { SerialLogService } from '../host/serial-service.js';
 
@@ -661,34 +661,6 @@ test('serial_flash probe: output and workflow events are visible in the shared s
   const tail = await serialLog.execute({ action: 'tail', limit: 50 }, {});
   assert.ok(tail.lines.some((line) => line.source === 'flash' && line.text.includes('Chip is ESP32-S3')));
   assert.ok(tail.lines.some((line) => line.source === 'agent' && line.kind === 'success'));
-});
-
-test('serial_flash: registration uses the optional tools service without throwing when absent', () => {
-  let registered = null;
-  let effectLabel = null;
-  const ctx = {
-    inject(names, callback) {
-      assert.deepEqual(names, ['tools']);
-      callback({
-        effect(callbackFn, label) {
-          effectLabel = label;
-          return callbackFn();
-        },
-        tools: {
-          register(tool) {
-            registered = tool;
-            return () => {};
-          },
-        },
-      });
-    },
-  };
-
-  registerSerialFlashTool(ctx, { service: createService().service });
-  assert.equal(registered.name, 'serial_flash');
-  assert.equal(effectLabel, 'serial-log: flash tool');
-  assert.doesNotThrow(() => registerSerialFlashTool({ inject() {} }, {}));
-  assert.doesNotThrow(() => registerSerialFlashTool({}, {}));
 });
 
 test('serial_flash verify:false: plan preview and flash command carry --no-verify and report verification skipped', async () => {

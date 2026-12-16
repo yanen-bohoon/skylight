@@ -416,33 +416,3 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
     },
   };
 }
-
-export function registerSerialSessionTool(ctx, deps = {}) {
-  if (ctx === null || typeof ctx !== 'object') return undefined;
-  const tool = createSerialSessionTool(deps);
-
-  if (typeof ctx.inject === 'function') {
-    return ctx.inject(['tools'], (toolsCtx) => {
-      if (toolsCtx === null || typeof toolsCtx !== 'object') return undefined;
-      if (toolsCtx.tools !== null && typeof toolsCtx.tools?.register === 'function') {
-        if (typeof toolsCtx.effect === 'function') {
-          return toolsCtx.effect(
-            () => toolsCtx.tools.register(tool),
-            'serial-log: session tool',
-          );
-        }
-        return toolsCtx.tools.register(tool);
-      }
-      return undefined;
-    });
-  }
-
-  if (ctx.tools !== null && typeof ctx.tools?.register === 'function') {
-    if (typeof ctx.effect === 'function') {
-      return ctx.effect(() => ctx.tools.register(tool), 'serial-log: session tool');
-    }
-    return ctx.tools.register(tool);
-  }
-
-  return undefined;
-}

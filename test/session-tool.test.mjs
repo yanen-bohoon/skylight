@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSerialSessionTool, registerSerialSessionTool } from '../host/session-tool.js';
+import { createSerialSessionTool } from '../host/session-tool.js';
 
 function createFakeService() {
   const calls = [];
@@ -155,34 +155,6 @@ test('serial_session opens another port without closing the existing session', a
   assert.equal(closed.sessionId, 's-COM19');
   assert.equal(sessions.has('s-COM18'), true);
   assert.equal(sessions.has('s-COM19'), false);
-});
-
-test('serial_session registration is optional and uses the expected effect label', () => {
-  let registered = null;
-  let effectLabel = null;
-  const ctx = {
-    inject(names, callback) {
-      assert.deepEqual(names, ['tools']);
-      callback({
-        effect(callbackFn, label) {
-          effectLabel = label;
-          return callbackFn();
-        },
-        tools: {
-          register(tool) {
-            registered = tool;
-            return () => {};
-          },
-        },
-      });
-    },
-  };
-
-  registerSerialSessionTool(ctx, { service: createFakeService() });
-  assert.equal(registered.name, 'serial_session');
-  assert.equal(effectLabel, 'serial-log: session tool');
-  assert.doesNotThrow(() => registerSerialSessionTool({ inject() {} }, {}));
-  assert.doesNotThrow(() => registerSerialSessionTool({}, {}));
 });
 
 test('serial_session write reuses the active session as source=agent', async () => {

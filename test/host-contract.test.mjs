@@ -539,7 +539,6 @@ test('errors: the 9 host/* codes are the full new set', () => {
     ...listSource(path.join(ROOT, 'mcp')),
     ...listSource(path.join(ROOT, 'shell')),
     ...listSource(path.join(ROOT, 'client-src')),
-    path.join(ROOT, 'index.js'),
   ]) {
     const text = stripComments(readFileSync(file, 'utf8'));
     for (const match of text.matchAll(/'host\/([a-z][a-z-]*)'/g)) found.add(match[1]);

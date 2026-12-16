@@ -499,7 +499,7 @@ test('architecture: only ssh-storage.js turns a dataDir into stored state', () =
   const STORAGE_ENTRY = 'host/ssh-storage.js';
   const ASSEMBLY_ONLY = /\bdataDir\b|\bnew\s+JsonFile(?:Document|Secret)Store\b|requires a documentStore or dataDir\b/gu;
   const offenders = [];
-  for (const file of [...hostFiles(), path.join(ROOT, 'index.js')]) {
+  for (const file of hostFiles()) {
     const relative = relOf(file);
     if (relative === STORAGE_ENTRY) continue;
     const source = stripJsComments(readFileSync(file, 'utf8'));
@@ -543,7 +543,7 @@ test('architecture: serial open request rules live only in serial-open-options.j
     [/\[\s*'strict'\s*,\s*'intermittent'\s*\]/, 'a second presencePolicy enum'],
   ];
   const offenders = [];
-  for (const file of [...hostFiles(), path.join(ROOT, 'index.js')]) {
+  for (const file of hostFiles()) {
     const relative = relOf(file);
     if (relative === VOCABULARY) continue;
     const source = stripJsComments(readFileSync(file, 'utf8'));
@@ -710,7 +710,7 @@ test('G2 mcp isolation: mcp/ imports only mcp-face, protocol and operation-resul
   );
 });
 
-/** U34：`app/` 是组合根（§2.1 L5）。G3 扫的就是这半边加上退役中的旧组合根。 */
+/** U34：`app/` 是组合根（§2.1 L5）。G3 扫的就是这半边。 */
 const appFiles = () => listSource(path.join(ROOT, 'app'));
 
 /**
@@ -719,17 +719,16 @@ const appFiles = () => listSource(path.join(ROOT, 'app'));
  *
  * 判据是「类名说不说得出来」，不是「new 后面跟什么」：别名（`const S = SessionRegistry`）、
  * 跨行 `new\n  SessionRegistry(`、动态 import 后的 `.SessionRegistry`、`'Session'+'Registry'`
- * 拼接，都要先把名字说出来。已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`（旧插件组合根
- * `index.js` 与串口服务的默认注册表），每格登记「文件 + 类名 + 构造次数」，条目必须真实
+ * 拼接，都要先把名字说出来。已登记的第二处构造（串口服务的默认注册表）记在
+ * `COMPOSITION_ROOT_DEBT`，每格登记「文件 + 类名 + 构造次数」，条目必须真实
  * 存在且次数一致——多一处是新的第二组合根，少一处是忘了销账。
  *
- * 扫描集是**产品入口与五层**（app/ host/ mcp/ shell/ client-src/ 加根 `index.js`），
+ * 扫描集是**产品入口与五层**（app/ host/ mcp/ shell/ client-src/），
  * `scripts/` 下的开发基准 harness 不在内（ARCHITECTURE.md 已明示该范围）。
  */
 test('G3 single composition root: only app/ constructs SerialLogService, SshConnectService and SessionRegistry', () => {
   const files = [
     ...appFiles(), ...hostFiles(), ...mcpFiles(), ...shellFiles(), ...clientFiles(),
-    path.join(ROOT, 'index.js'),
   ];
   const offenders = files.flatMap((file) => compositionRootViolations(readFileSync(file, 'utf8'), relOf(file)));
   assert.deepEqual(offenders, [], '两个组合根 = 两份会话表；这三个服务只许在 app/ 里 new');
@@ -743,10 +742,9 @@ test('G3 single composition root: only app/ constructs SerialLogService, SshConn
   assert.deepEqual(stale, [], '这一格债的构造次数变了：还了就销账，多出来就是新的第二组合根');
 });
 
-/** G4 扫的产品代码：五层加开发脚本与旧入口（`client.js` 是生成物，源在 `client-src/`）。 */
+/** G4 扫的产品代码：五层加开发脚本（`client.js` 是生成物，源在 `client-src/`）。 */
 const PROTOCOL_NAME_SOURCES = () => [
   ...hostFiles(), ...appFiles(), ...mcpFiles(), ...shellFiles(), ...clientFiles(), ...scriptFiles(),
-  path.join(ROOT, 'index.js'),
 ];
 
 /**
@@ -876,7 +874,6 @@ test('architecture: the session-service loopback flag is gone from the whole rep
     ...listSource(path.join(ROOT, 'test')),
     ...scriptFiles(),
     ...clientFiles(),
-    path.join(ROOT, 'index.js'),
     path.join(ROOT, 'client.js'),
   ];
   const offenders = files.filter((file) => readFileSync(file, 'utf8').includes(token)).map(relOf);
