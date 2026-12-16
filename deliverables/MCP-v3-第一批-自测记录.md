@@ -3,7 +3,8 @@
 - 工作区：`C:\Users\Administrator\orca\workspaces\dsh-io-workbench\fulmar`（分支 `fulmar`）
 - 起点：`ad7d892 docs: MCP v3 技术方案契约冻结草案`
 - 依据：`deliverables/MCP-v3-技术方案.md`（§1、§2、§3、§5；原始字节导出留给开发单元 B）
-- 结论：本批契约全部落地；定向测试 181/181 通过；全量测试除主基线既有 10 条外无新增失败；变异红证明 18 条全部按预期转红并已还原。
+- 结论：本批契约全部落地；红线评审 B-1 已返工修复（MCP 入口拒绝保留名 `uncategorized`）；返工后定向测试 257/257 通过；全量测试除主基线既有 10 条外无新增失败；变异红证明 18 + 4 条全部按预期转红并已还原。
+- 返工代码提交：`32240a9`（`fix(mcp): 拒绝 MCP 使用保留项目键 uncategorized (B-1)`）；本记录随返工文档提交更新。
 
 ## 1. 变更摘要
 
@@ -24,15 +25,15 @@
 | `host/serial-service.js`、`host/session-tool.js` | 透传 `stableId` 查找与会话 presence 快照；`serial.wait` 动作接线，不创建会话。 |
 | `host/log-ring-buffer.js` | 保留可选 `eventKind`，保证 agent presence 行进入事件视图后语义不丢。 |
 | `host/flash-tool.js` | 参数表改为 re-export `FLASH_PARAMETERS`；`verify:false` 时写 `--no-verify` 并同步 `commandPreview`/`command`；解析出的 esptool 不支持 `--no-verify` 时以 `flash/invalid-plan` 失败。 |
-| `host/host-server.js` | `/client/register` 的 `kind:'mcp'` 必须显式合法项目键（缺省/空白/保留名 400 `session/validation-failed`）；`kind:'cli'` 保留 `uncategorized` 默认；`/rpc`、`/mcp` 的 mcp 客户端要求项目级令牌与 `params.projectKey` 提示逐字一致。 |
+| `host/host-server.js` | `/client/register` 的 `kind:'mcp'` 必须显式合法项目键（缺省/空白/保留名/`uncategorized` 400 `session/validation-failed`，使用 `mcpProjectKeyProblem`）；`kind:'cli'` 保留 `uncategorized` 默认；`/rpc`、`/mcp` 的 mcp 客户端要求项目级令牌与 `params.projectKey` 提示逐字一致。 |
 
 ### 1.3 MCP 面与代理
 
 | 文件 | 变更 |
 | --- | --- |
-| `host/mcp-face.js` | `withProject(schema)`（`project` 置首并进入 `required`）；工具 9 → 11（追加 `serial_flash`、`serial_wait`，无 `serial_raw_read`）；`TOOL_ACTIONS.serial_flash = SERIAL[4]`、`serial_wait = SERIAL[5]`；`serial_read` schema 增加 `maxLines`，参数表 `['project','sessionId','cursor','maxBytes','maxLines','waitMs']`；`serial_flash` 成功信封展开 `{ok:true, ...result}`（无 `value`）；`serial_wait` 交叉字段校验与精确错误文案；`rpcRequest` 将 `project` 映射为 `projectKey` 并剥离 `project/projectKey/agent/scope`；`INSTRUCTIONS` 更新。 |
-| `mcp/proxy.mjs` | `projectOf(args)` 只读显式工具参数（trim、不规范化路径）；移除 `--project`/env/cwd 隐式回退（旧 `--project` 告警一次后忽略）；可选 `--allow-project` / `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 白名单；按项目换取并缓存 MCP 项目令牌（单飞、LRU 32、401/宿主重启清空并重注册一次）；`/rpc` 绝不用 root token；`callTool` 在触达宿主前校验 project。 |
-| `client.js` | 重新生成生成区（`node scripts/build-client.mjs`），仅版本、动作数、动作名与注释 4 处语义变化。 |
+| `host/mcp-face.js` | `withProject(schema)`（`project` 置首并进入 `required`）；工具 9 → 11（追加 `serial_flash`、`serial_wait`，无 `serial_raw_read`）；`TOOL_ACTIONS.serial_flash = SERIAL[4]`、`serial_wait = SERIAL[5]`；`serial_read` schema 增加 `maxLines`，参数表 `['project','sessionId','cursor','maxBytes','maxLines','waitMs']`；`serial_flash` 成功信封展开 `{ok:true, ...result}`（无 `value`）；`serial_wait` 交叉字段校验与精确错误文案；`rpcRequest` 将 `project` 映射为 `projectKey` 并剥离 `project/projectKey/agent/scope`；`toolArgumentProblem` 使用并导出 `mcpProjectKeyProblem`（B-1 起拒绝 `uncategorized`）；`INSTRUCTIONS` 更新。 |
+| `mcp/proxy.mjs` | `projectOf(args)` 只读显式工具参数（trim、不规范化路径），B-1 起与 `callTool` 前置校验共用 `mcpProjectKeyProblem`（拒绝 `uncategorized`）；移除 `--project`/env/cwd 隐式回退（旧 `--project` 告警一次后忽略）；可选 `--allow-project` / `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 白名单；按项目换取并缓存 MCP 项目令牌（单飞、LRU 32、401/宿主重启清空并重注册一次）；`/rpc` 绝不用 root token；`callTool` 在触达宿主前校验 project。 |
+| `client.js` | 重新生成生成区（`node scripts/build-client.mjs`）：初版为版本、动作数、动作名与注释 4 处语义变化；B-1 因修改生成区来源 `host/project-scope.js`，同步内联 `mcpProjectKeyProblem`（17 行），无手写 UI 行为变化。 |
 
 ### 1.4 测试与文档
 
@@ -65,17 +66,29 @@ node --test --test-isolation=none test/mcp-face.test.mjs test/mcp-proxy.test.mjs
 → tests 181 / pass 181 / fail 0
 ```
 
+B-1 返工定向（14 个文件）：
+
+```
+node --test --test-isolation=none test/host-contract.test.mjs test/mcp-face.test.mjs \
+  test/mcp-proxy.test.mjs test/host-scope.test.mjs test/serial-events.test.mjs \
+  test/serial-wait.test.mjs test/flash-tool.test.mjs test/architecture.test.mjs \
+  test/architecture-guard-mutations.test.mjs test/host-entry.test.mjs \
+  test/host-audit.test.mjs test/ssh-command-guard-session.test.mjs \
+  test/ssh-terminal-rpc.test.mjs test/ssh-terminal-wait-exec.test.mjs
+→ tests 257 / pass 257 / fail 0
+```
+
 另单独验证：
 
-- `test/client-src-drift.test.mjs`：9/9 通过（`client.js` 生成区与 `client-src` 一致）。
+- `test/client-src-drift.test.mjs` + `test/architecture.test.mjs`（返工重建后）：38/38 通过（`client.js` 生成区与源一致）。
 - `test/serial-transport-close.test.mjs`：8/8 通过（RX 洪泛下关闭 1.0 ms 量级；全量运行时曾出现一次负载相关抖动，单跑稳定复现通过）。
-- SSH/审计适配文件：56/56 通过。
+- SSH/审计适配文件（`host-audit`、`ssh-command-guard-session`、`ssh-terminal-rpc`、`ssh-terminal-wait-exec`）：随 257 定向通过。
 
 ### 4.2 全量
 
 ```
 npm test
-→ tests 1594 / pass 1574 / fail 10 / skipped 10
+→ tests 1594 / pass 1574 / fail 10 / skipped 10（duration_ms 261165）
 ```
 
 失败项与主基线完全一致，无新增失败：
@@ -86,9 +99,9 @@ npm test
 - `intermittent-tools` 1 条（`serial_session open forwards presence options ...`）
 - `ssh-profile-client` 1 条（SSH 草稿卡 profile 模式）
 
-## 5. 变异红证明（18 条，全部还原）
+## 5. 变异红证明（22 条，全部还原）
 
-做法：备份源文件到 `/tmp/mut-backup`，逐条做最小变异 → 运行对应测试确认转红 → `cp` 还原 → `cmp` 校验字节一致。最终 `cmp` 全部通过，工作树无变异残留。
+做法：备份源文件到 `/tmp/mut-backup`（B-1 返工为 `/tmp/b1-mutations`），逐条做最小变异 → 运行对应测试确认转红 → `cp` 还原 → `cmp` 校验字节一致。最终 `cmp` 全部通过，工作树无变异残留。
 
 | 编号 | 变异 | 文件 | 转红测试 | 关键失败 |
 | --- | --- | --- | --- | --- |
@@ -99,6 +112,10 @@ npm test
 | M1-9 | `projectOf` 缺省回退 `'uncategorized'` | `mcp/proxy.mjs` | identity: project comes only from the explicit tool argument | `'uncategorized'` ≠ `null` |
 | M1-10 | `/rpc` 使用 `target.token`（root） | `mcp/proxy.mjs` | tokens: one project-scoped token per project, cached across calls | 宿主返回 `host/unauthorized` |
 | M1-11 | `/client/register` 关闭 mcp 严格分支 | `host/host-server.js` | clients: /client/register maps project to projectKey... | `200 !== 400`（mcp 缺 project） |
+| M1-11a | `/client/register` mcp 分支改回 `projectKeyProblem` | `host/host-server.js` | `host-contract` bad-project 矩阵 | `mcp project="uncategorized" 必须 400`：`200 !== 400` |
+| M1-11b | `mcpProjectKeyProblem` 删除 `uncategorized` 判据 | `host/project-scope.js` | `host-contract` / `mcp-face` / `mcp-proxy` 早期拒绝用例 | host-contract `200 !== 400`；mcp-face `null` vs `project: projectKey is not allowed`；mcp-proxy `projectOf` 返回 `'uncategorized'` 且 `callTool` 返回 `ok:true` |
+| M1-11c | `mcp-face.toolArgumentProblem` 改回 `projectKeyProblem` | `host/mcp-face.js` | `mcp-face` 全工具 project 校验 + HTTP 参数错用例 | `serial_status uncategorized project`：`null` vs `'project: projectKey is not allowed'` |
+| M1-11d | proxy 的 `projectOf`/`callTool` 改回 `projectKeyProblem` | `mcp/proxy.mjs` | `mcp-proxy` identity + validation 用例 | `projectOf({project:'uncategorized'})` 返回 `'uncategorized'`；`callTool` `ok:true` vs `false` |
 | M1-12 | 调度器关闭 mcp 令牌/提示校验 | `host/actions.js` | scope 1: an MCP token asking level global gets session/scope-required | `200 !== 400` |
 | M2-1 | `start` 归一化为 `event` 而非 `suspended` | `host/serial-event.js` | lineEventOf: agent kind normalization table (§2.3) | 事件 kind 深比较失败 |
 | M2-2 | 时间戳去掉 UTC `Z` | `host/serial-event.js` | lineEventOf: rx/tx/flash normalization and event fields | 时间戳深比较失败 |
@@ -114,7 +131,7 @@ npm test
 ## 6. 构建与卫生
 
 - `node --check`：`host/mcp-face.js`、`host/flash-parameters.js`、`host/serial-event.js`、`host/serial-session.js`、`host/actions.js`、`host/host-server.js`、`mcp/proxy.mjs`、`test/serial-events.test.mjs` 等改动 JS 全部通过。
-- `node scripts/build-client.mjs`：`client.js rebuilt: host/protocol`；生成区仅 4 处语义变化（`MCP_SERVER_VERSION` 0.3.0、动作数 40、`serial.wait`、注释）。
+- `node scripts/build-client.mjs`：初版 `client.js rebuilt: host/protocol`（生成区仅 4 处语义变化：`MCP_SERVER_VERSION` 0.3.0、动作数 40、`serial.wait`、注释）；B-1 返工因修改生成区来源 `host/project-scope.js`，重建输出 `client.js rebuilt: host/project-scope`，仅内联 `mcpProjectKeyProblem`（17 行），无其它差异。
 - `git merge-base main HEAD`：`ad7d892`；工作区分支 `fulmar`，不 push、不合 main。
 - 未修改 `.codex/config.toml` 或工作区外文件；未重启/杀死 DSH 桌面端或宿主。
 
@@ -124,3 +141,26 @@ npm test
 2. **全量基线 10 条失败**：均为工作区起点既有失败（Electron 安装、组合占位、TEMP 目录、SSH profile 客户端等），本批未新增；如需全绿需由对应责任单元处理。
 3. **Windows 时序抖动**：`serial-transport-close` 在全量高负载下曾出现一次 RX 吞吐相关失败，单跑稳定通过；属既有测试对时序敏感，未改动其断言。
 4. **旧客户端兼容**：`--project` / `DSH_IO_WORKBENCH_PROJECT` / cwd 不再作为 MCP 项目来源，只告警一次；依赖旧隐式行为的脚本需显式传 `project`。
+5. **N-3（非阻塞遗留）**：会话关闭时先释放传输再拒绝 waiter 的时序调整不在本批范围，保留给后续批次。
+6. **N-4（非阻塞遗留）**：内部测试夹具（`test/host-audit.test.mjs`、`test/ssh-command-guard-session.test.mjs`、`test/ssh-terminal-rpc.test.mjs`、`test/ssh-terminal-wait-exec.test.mjs`）仍直接注册 `uncategorized` 的 mcp 令牌；它们绕过 `/client/register`，不违反端点契约，后续批次迁移。
+
+## 8. 红线评审返工（B-1）
+
+- **问题**：`/client/register` 的 `kind:'mcp'` 分支只调用 `projectKeyProblem`，而全局保留名仅 `__proto__/constructor/prototype`，导致显式 `project:'uncategorized'`（含首尾空白）返回 200 并签发绑定默认桶的项目令牌，可读写 CLI/shell 默认项目。
+- **修复（不改变全局 `projectKeyProblem` 语义，保留 `kind:'cli'` 默认 `uncategorized`）**：
+  - `host/project-scope.js:58` 新增 `mcpProjectKeyProblem(value)`：先复用 `projectKeyProblem`，再按 `value.trim() === UNCATEGORIZED_PROJECT_KEY` 精确拒绝（大小写变体不拒），返回 `projectKey is not allowed`；
+  - `host/host-server.js:465` `/client/register` 的 mcp 分支改用 `mcpProjectKeyProblem`，非法返回 400 `session/validation-failed`；
+  - `host/mcp-face.js:13,17,397` 导入/导出 `mcpProjectKeyProblem`，`toolArgumentProblem` 改用同一判据，MCP 工具参数 `uncategorized` 在工具层返回 `tool/invalid-arguments`；
+  - `mcp/proxy.mjs:31,117,548` 的 `projectOf` 与 `callTool` 前置校验改用同一判据，在触达宿主前拒绝；
+  - `client.js` 由 `node scripts/build-client.mjs` 重建，内联 `mcpProjectKeyProblem`（`host/project-scope.js` 是生成区来源；仅生成物同步，UI 手写代码未改）。
+- **先写测试确认修复前转红**：
+  - `host-contract`：`mcp project="uncategorized" 必须 400` 实际 `200`；
+  - `mcp-face`：`serial_status uncategorized project` 实际 `null`，期望 `project: projectKey is not allowed`；HTTP 参数错用例同样失败；
+  - `mcp-proxy`：`projectOf({project:'uncategorized'})` 实际 `'uncategorized'`，期望 `null`；`callTool` 实际 `ok:true`，期望 `false`。
+- **新增/加强用例**：
+  - `test/host-contract.test.mjs:1572` 非法矩阵加入 `'uncategorized'`、`'  uncategorized  '` 并断言消息 `projectKey is not allowed`；`:1582` 断言 `'UNCategorized'` 仍可注册且绑定该逐字键；`:1594` 保留 `kind:'cli'` 缺 project 落 `uncategorized`；
+  - `test/mcp-face.test.mjs:157` 所有工具拒绝 `'uncategorized'`/`'  uncategorized  '`；`:178` 断言 `'UNCategorized'` 合法且 `rpcRequest` 保留大小写；`:850` HTTP `/mcp` 用例加入两种 `uncategorized` 参数并断言 `dispatchCalls === 0`（不触碰主机动作层）；
+  - `test/mcp-proxy.test.mjs:573` 断言 `projectOf` 拒绝 `uncategorized`、保留 `'UNCategorized'`；`:898` `callTool` 参数矩阵加入两种 `uncategorized`，并沿用既有断言确认 `host.registers.length === 0`、`host.actions.length === 0`。
+- **既有测试夹具影响**：`test/host-audit.test.mjs`、`test/ssh-command-guard-session.test.mjs`、`test/ssh-terminal-rpc.test.mjs`、`test/ssh-terminal-wait-exec.test.mjs` 直接调用 `ClientRegistry.register({kind:'mcp', projectKey:'uncategorized'})`，不经过 `/client/register`；本次判据只加在 MCP 入口（注册端点、工具层、proxy），调度器校验未改，相关测试全部通过。按评审 N-4 列为非阻塞遗留，后续批次迁移夹具。
+- **评审裁定执行**：N-1 以冻结方案 §3.4 为准（超前 `afterCursor` 报 `session/validation-failed`，过期窗口外报 `session/cursor-expired`），实现与测试不改；N-2 保持“trim 后逐字一致”文案与实现；N-3/N-4 非阻塞遗留；N-5 本记录已按实际返工结果更新。
+- **变异红证明**：见 §5 的 M1-11a~M1-11d（4 条均先红后还原，`cmp` 校验字节一致）。
