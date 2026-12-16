@@ -7,9 +7,9 @@ dsh-pane（明窗）的领域词汇。工程类技能在写 issue、重构提案
 - **Host 半 / Client 半** — 能力分两半。Host 半拥有串口与 SSH，Client 半只能通过传输接缝观察和操作。谁是宿主进程、谁是客户端进程，见下面的「主机与壳」。
 - **主机（host process）** — 拥有串口 / SSH / 日志 / 守卫 / 审计的**独立进程**（组合根 `app/main.mjs`，能力在 `host/`）。只监听 `127.0.0.1` 的临时端口，对外四个端点：`/health`、`/rpc`、`/events`、`/mcp`；真实端口与 root token 只写在发现文件里。它取代了"跑在 DSH 本机 Node 进程里的 Host 半"。
 - **壳（shell）** — Electron 薄客户端（`shell/`）：发现或拉起主机、开窗、转发。渲染侧只经 `shell/bridge.mjs` 的传输接缝说话，自己不认识 URL 与令牌；**壳里没有设备路径**（守卫 G1）。
-- **动作面（action surface）** — **40** 个动作的请求-响应集合（`POST /rpc`），名字与参数名冻结在 `host/protocol.js` 的 `ACTION_NAMES`；`host/actions.js` 的登记表按族按下标取这些名字，不重写一份（守卫 G4）。取代旧的 `host/rpc.js` 端点集合。`serial.wait` 是第 40 个动作（`SERIAL` 索引 5）。
+- **动作面（action surface）** — **41** 个动作的请求-响应集合（`POST /rpc`），名字与参数名冻结在 `host/protocol.js` 的 `ACTION_NAMES`；`host/actions.js` 的登记表按族按下标取这些名字，不重写一份（守卫 G4）。取代旧的 `host/rpc.js` 端点集合。`serial.wait` 是第 40 个动作（`SERIAL` 索引 5），`serial.raw.read` 是第 41 个（`SERIAL` 索引 6）。
 - **事件面（event surface）** — **15** 个事件 + 全局单调的 `seq`（`GET /events`），首帧恒为 `sessions.reset`。事件与动作同源：状态迁移由服务在自己的迁移点发出，不在动作处理里补发。
-- **MCP 工具面（MCP tool surface）** — **11** 个工具（`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`），唯一定义在 `host/mcp-face.js`，`MCP_SERVER_VERSION` 为 `0.3.0`；主机 `/mcp` 与 stdio 代理共用。所有工具必填显式 `project`（精确项目键，trim 后 1..512、拒绝 `__proto__`/`constructor`/`prototype`、不做路径规范化），由代理按项目换项目级令牌；`projectKey`/`agent`/`scope` 永不由工具参数自报。
+- **MCP 工具面（MCP tool surface）** — **12** 个工具（`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`、`serial_raw_read`），唯一定义在 `host/mcp-face.js`，`MCP_SERVER_VERSION` 为 `0.3.0`；主机 `/mcp` 与 stdio 代理共用。所有工具必填显式 `project`（精确项目键，trim 后 1..512、拒绝 `__proto__`/`constructor`/`prototype`、不做路径规范化），由代理按项目换项目级令牌；`projectKey`/`agent`/`scope` 永不由工具参数自报。
 - **presence 事件日志（presence events）** — `SerialSession` 内独立于日志行的有界（最近 256 条）状态迁移记录，只在可等待 presence 变化时追加：`online`（`connected`）、`offline`（`waiting-device`/`reconnecting`/`error`）、`ambiguous`、`suspended`（`flashing`/`resuming`）；`connecting` 无事件，`disconnected` 不是事件而是以 `session/closed` 结束等待。事件游标（`serial_wait.afterCursor`/`event.cursor`，每会话从 1 起）与行游标（`serial_read.nextCursor`/`events[].cursor`，绝对行号）是两个命名空间，不可混用；记录事件不追加文本行。
 - **私有快通道** — 每会话一条 WebSocket 日志流（`/serialLog/stream?sessionId`、`/serialLog/ssh/terminal/stream?sessionId`）。帧形状沿用现有 `stream.js` / `ssh-terminal-stream.js`：可以换实现，但不可以变成第二个对外契约、不进事件面、不进 MCP 工具响应、不许开一条"全量日志"连接。
 - **`sessionType`** — 会话**种类**：`serial` / `ssh`。它与芯片分类 `kind`（`native` / `bridge` / `unknown`）是两个字段；同一个串口会话会同时带 `sessionType` 和 `kind`。
@@ -19,6 +19,7 @@ dsh-pane（明窗）的领域词汇。工程类技能在写 issue、重构提案
 - **端口目录（PortCatalog）** — 枚举本机 COM 口并分类为原生 USB / UART 桥 / 未知串口，提供稳定身份 `stableId`。
 - **行装配（LineAssembler）** — 把字节流切成逻辑行，处理 CR/LF、跨块 UTF-8 与 ANSI 转义。
 - **环形缓冲（LogRingBuffer）** — 按行数与字节数双上限保存最近的日志，满了丢最旧行并累计丢弃数。
+- **原始字节日志（raw log）** — 与 `lines.ndjson` 并行的 RX 字节管线：`raw.bin`（未解码/未换行的原始 chunk）、`raw.index.ndjson`（每批 `{t,o,f,l}`）、`raw.meta.json`（计数与 `gaps`）。`streamOffset` 是含丢失字节的逻辑流偏移，`fileOffset` 是文件偏移；无丢失时相等。每会话默认上限 256 MiB，项目总容量与文本日志共用；raw 打开/写失败只让 raw 不可用，不影响会话与文本日志。对外的分页读工具是 `serial_raw_read`。
 - **ESP-IDF 解析（EspLogParser）** — 把一行日志拆成级别、设备时间、TAG 与消息；无法识别时原样返回。唯一实现在 `host/esp-log.js`，由 `scripts/sync-esp-log.mjs` 内联进 Client；改完必须重跑脚本并让漂移测试通过。
 - **来源标记（source）** — 每条日志行的归属：`serial`/`device`（设备）、`flash`（esptool）、`agent`（AI 时间线）、`human`（人工输入）。
 - **存在策略（presencePolicy）** — `strict`：设备消失即错误；`intermittent`：会话跨离线保留，进入 `waiting-device` 等待设备重新出现。

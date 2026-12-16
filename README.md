@@ -91,14 +91,16 @@ Agent 侧工具（当前实现名，`pane_*` 是后续产品命名）：
 
 Agent 不需要、也不能另开一个 COM 口或第二条 SSH 连接：所有操作都落在面板看到的同一个会话上。
 
-### MCP 工具面（v3，11 个工具）
+### MCP 工具面（v3，12 个工具）
 
-MCP 客户端（stdio 代理 `mcp/proxy.mjs` 或 Host `POST /mcp`）看到 11 个工具：`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`（旧 9 个顺序不变，新工具追加在后；`MCP_SERVER_VERSION` 为 `0.3.0`，主机 `PROTOCOL_VERSION` 仍为 2）。
+MCP 客户端（stdio 代理 `mcp/proxy.mjs` 或 Host `POST /mcp`）看到 12 个工具：`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`、`serial_raw_read`（旧 11 个顺序不变，新工具追加在后；`MCP_SERVER_VERSION` 为 `0.3.0`，主机 `PROTOCOL_VERSION` 仍为 2）。
 
 - **显式 `project`（所有工具必填）**：`project` 是精确项目键（trim 后 1..512 字符，拒绝 `__proto__`/`constructor`/`prototype`，不做路径规范化/大小写折叠，Host 按逐字比较）。未传/空白/非法在工具层返回 `tool/invalid-arguments`；工具 schema 不暴露 `projectKey`/`agent`/`scope`，`rpcRequest` 把 `project` 映射为 `params.projectKey` 并剥掉身份字段。Host `/client/register` 的 `kind:'mcp'` 必须带合法 `project`/`projectKey`（否则 400 `session/validation-failed`）；`/rpc` 与 `/mcp` 的 `mcp` 调用必须是项目级令牌且 `params.projectKey` 提示与令牌绑定逐字一致，否则 `session/scope-required`。`kind:'cli'`、shell/旧入口的 `uncategorized` 默认仅作非 MCP 兼容保留。
 - **代理不再隐式选项目**：`--project`、`DSH_IO_WORKBENCH_PROJECT` 与 `cwd` 都不再是 MCP 项目来源；旧配置里的 `--project` 会告警并忽略。代理用发现文件里的 root token 按请求的 `project` 调 `/client/register {kind:'mcp', project, agent, pid}` 换项目级令牌（按 URL+项目缓存、同项目并发共享一个 in-flight 请求、LRU 上限 32；401/主机重启时清空并重注册一次），**root token 绝不用于 `/rpc`**。可选白名单：`--allow-project <key>`（可重复）或 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS`（逗号分隔），配置后未逐字命中的项目直接返回 `session/scope-required`。`serial_status` 仍返回 `{host:{running}, sessions}`。
 - **Codex 配置**（owner 侧，不保留 `--project uncategorized`）：最小配置为 `args = ['C:\\Users\\Administrator\\Documents\\projects\\dsh-io-workbench\\mcp\\proxy.mjs', '--agent-name', 'codex']`；需要限制可访问项目时追加 `'--allow-project', '<真实项目键>'`（必须与面板/`serial_list` 显示的键逐字一致），工具调用仍必须显式传同一个 `project`。
 - **`serial_read.events`**：`serial_read`（及 `/rpc serial.read` 的 `value`）在既有 `text`/`nextCursor`/`lineCount`/`totalLines`/`dropped` 之外新增 `events`，`events.length === lineCount` 且只描述本次实际返回的行。每个事件含 `cursor`（绝对行游标，与 `nextCursor` 同一空间）、`timestamp`（`new Date(hostTime).toISOString()`，UTC `Z`）、`hostTime`、`clock:"host"`、`kind`、`port`（当前会话路径或 `""`）、`source`、`text`，可选 `truncated`、`detail`。`kind` 归一：esptool 输出 `flash`；TX `tx`；Agent 工作流行按 `eventKind` 或 `kind` 归一为 `online`/`offline`/`ambiguous`/`suspended`（烧录 `start`→`suspended`、`resume`→`online`），其余 Agent 行为 `event`（`detail` 保留原 `kind`）；设备 RX 为 `rx`。`maxBytes` 改为整行预算（`\n` 计入；首行超预算时按 UTF-8 边界截断该行并标 `truncated:true`）；`maxLines` 可选且先截取；`serial.snapshot`/`ssh.read` 不新增字段。
+- **`serial_read.raw`**：`serial_read` 在既有字段之外再返回 `raw` 摘要（`available`/`fileRef`/`streamBytes`/`persistedBytes`/`lostBytes`/`lostChunks`/`gaps`；未启用或打开失败时只有 `available:false` + `reason:"disabled"|"open-failed"`）。`fileRef` 是不透明的 `raw://<sessionId>/raw.bin`，**不是宿主路径**。
+- **`serial_raw_read`**（动作 `serial.raw.read`）：按 `raw.bin` 的**文件偏移**分页读原始 RX 字节，`project`/`sessionId` 必填，`byteOffset` 默认 0（≥0），`maxBytes` 1..1048576 默认 65536；返回 `{ok:true,sessionId,fileRef,byteOffset,bytes(base64),byteLength,nextOffset,eof,streamBytes,persistedBytes,lostBytes,lostChunks,gaps}`。一页可能短于它覆盖的逻辑流区间（丢失的字节不在文件里），`nextOffset = byteOffset + byteLength`；`byteOffset >= persistedBytes` 时返回空 `bytes` + `eof:true`（不是错误）。错误码：`session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`、`session/validation-failed`。活跃与已关闭会话都可读；只按项目作用域解析会话，响应里绝不出现宿主绝对路径/日志根/目录名，客户端也不能传路径。
 - **`serial_wait`**：等待既有串口会话的 presence 事件（`online`/`offline`/`ambiguous`/`suspended`），按 `sessionId` 或 `stableId` 二选一选中会话，**从不创建会话**（要等待/创建间歇会话请用 `serial_session wait-online`）。`event` 默认 `online`；`afterCursor` 是 **presence 事件游标**（来自上次 `serial_wait` 的 `event.cursor`，不是 `serial_read.nextCursor`；省略=从当前起，当前 presence 已匹配立即返回）；`timeoutMs` 1..60000 默认 30000。结局三选一：`ok:true,status:"event"`（含 `event`、`elapsedMs`、`session`）、`ok:true,status:"timeout",timeout:true`（含 `elapsedMs`、`state`、`presence`、`session`）、或 `isError:true` 的 `session/closed`（`details.status:"session-closed"`）。`stableId` 多匹配返回 `device/ambiguous`，未命中/跨项目 `session/not-found`；会话进入 `ambiguous` 且目标不是 `ambiguous` 也返回 `device/ambiguous`；`afterCursor` 超出当前游标 `session/validation-failed`，早于保留窗口（每会话保留最近 256 条）`session/cursor-expired`（`details.oldestCursor`）。`serial_wait` 的 `event.type` 与 `serial_read.events[].kind` 同名同义，但两套 `cursor` 命名空间不同（事件游标 vs 行游标）。
 - **`serial_flash`**：字段与动作层 `serial.flash` 共用 L0 `host/flash-parameters.js`（`action`/`portPath`/`firmwarePath`/`offset`/`expectedChip`/`baudRate`/`verify`/`timeoutMs`/`waitForDeviceMs`，不重命名、不新增别名）；MCP 成功结果为 `{ok:true, ...flashResult}`（不包 `value`），`/rpc serial.flash` 形状不变；失败为 `isError:true` 且错误码经 `mcpErrorCode` 透传。
 
@@ -301,7 +303,7 @@ npm start                 # = node scripts/ensure-electron.mjs + electron shell/
 # 只跑主机（不开窗）：代理/CLI 用 --shell=auto（ready 后由主机 spawn 壳一次），纯后台用 never
 node app/main.mjs --shell=never
 
-# stdio 代理：MCP 客户端用，工具面只有 11 个工具，全部打到主机的 POST /rpc（每个工具调用必须显式传 project）
+# stdio 代理：MCP 客户端用，工具面只有 12 个工具，全部打到主机的 POST /rpc（每个工具调用必须显式传 project）
 node mcp/proxy.mjs
 ```
 
@@ -309,7 +311,7 @@ node mcp/proxy.mjs
 - `npm install` 后 electron 的 postinstall 在本机**可能静默不落盘**（42/43/44 实测复现）。`scripts/ensure-electron.mjs` 不只看 `node_modules/electron/dist/` 在不在，还核对**已装版本与 `dist/version` 是否等于 package.json 的固定值**：版本不符就先 `npm install --no-save --ignore-scripts electron@<固定值>` 重装再复验，dist 缺或旧就调 electron 自己的 `install.js`；命令起不来或退出非 0 直接失败并说明原因（不会把「没跑起来」误报成「版本不对」）。它挂在 `postinstall` 与 `prestart` 上，所以 `npm start` 总能自愈。
 - 壳的入口就是 `shell/main.mjs`（`electron shell/main.mjs`；打包时把应用目录的 `main` 指到它）。**不要用 argv 比对判断入口**：Electron 文件模式下 `process.argv[1]` 是 `electron/js2c/browser_init`；启动点按 `process.versions.electron` + `process.type === 'browser'` 判定，且**禁止顶层 `await app.whenReady()`**（ESM 主入口求值不结束，Electron 不发 `ready`，会死锁）。
 - 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\io-workbench\`），令牌不进命令参数。
-- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（40 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（11 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`。
+- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（41 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（12 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
 - 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
 - 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
@@ -388,8 +390,12 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-pane
 | `logCompressOnClose` | `DSH_SERIAL_LOG_COMPRESS_ON_CLOSE` | `true` | 会话关闭后把 `lines.ndjson` 压成 `lines.ndjson.gz`（实测约 11.8×，容量压力主要靠它降） |
 | `logPruneIntervalMs` | `DSH_SERIAL_LOG_PRUNE_INTERVAL_MS` | `3600000` | 定时清理间隔（按小时级；最低 1 分钟）。每次只打一行汇总日志。打开面板时还会有一次（item 27 的查看器调 `serialLog/logs/prune`） |
 | `logDrainTimeoutMs` | `DSH_SERIAL_LOG_DRAIN_TIMEOUT_MS` | `5000` | `close()`/`flush()` 等写队列排空的上限；超时**如实报 `logs/drain-timeout`** 并把没写成的行记进丢失数（不许假装写完、不许让「断开」永远转圈） |
+| `rawEnabled` | `DSH_SERIAL_RAW_ENABLED` | `1`（开） | 原始 RX 字节落盘总开关（owner 裁定默认开）。只有 `0` 关闭；其它非法值告警后按开处理 |
+| `rawMaxBytesPerSession` | `DSH_SERIAL_RAW_MAX_BYTES_PER_SESSION` | `268435456`（**256 MiB**） | 每会话 raw 字节上限。到顶只写放得下的前缀，余下计入 `lostBytes`/`gaps` 并置 `truncated:true`，文本日志继续写。项目总容量仍由 `logMaxProjectBytes` 统一约束（raw 与文本同目录、一起计） |
 
 - **位置与格式**：`~/.dsh/storages/io-workbench/logs/<项目 key 的 sha256 前 16 位>/<sessionId>/`，`lines.ndjson` 一行一条 `{"t":毫秒,"s":"rx|tx|flash|sys","x":"该行文本\n"}`，`meta.json` 记 `sessionId/kind/path/baudRate/createdAt/closedAt`。收尾压缩后是 `lines.ndjson.gz` + `lines.ndjson.gz.index.json`（分段索引，供分页读随机定位），读取接口（`serialLog/logs/read`）对两种文件透明。
+- **原始字节同目录、独立管线**：`raw.bin` 只追加**未解码/未换行/未截断的 RX chunk**（TX、烧录输出、workflow 行都不进），`raw.index.ndjson` 一行一批 `{"t":毫秒,"o":逻辑流偏移,"f":文件偏移,"l":字节数}`，`raw.meta.json` 记 `{version:1,sessionId,enabled,streamBytes,persistedBytes,lostBytes,lostChunks,gaps,truncated?,repairedBytes?,createdAt,updatedAt,closedAt?}`。raw 不压缩、不做会话内轮转；`streamOffset` 是**逻辑 RX 流偏移（含丢失字节）**，`fileOffset` 是 `raw.bin` 内偏移，无丢失时两者相等。崩溃后首次打开会丢弃尾部坏索引行、校验 `f+l <= raw.bin 大小`、把未索引尾部截掉并累计到 `repairedBytes`，再重算计数（`logs/raw-not-found`/`logs/read-failed` 只在确实读不到时出现）。
+- **raw 的丢失与回压**：raw 队列与行队列**各有独立回压令牌**（`raw-persist`），越过高水位按住串口读、排空到低水位再放开，任何一条没排空都保持按住。队列 8 MiB 硬上限、每会话上限、打开/写失败、以及驱动侧回压丢读（复用 `read-paused-overflow` 的估计）都计入 `lostBytes`/`lostChunks` 并合并成连续 `gaps`（`{streamOffset,bytes}`）；到每会话上限置 `truncated:true`，**文本日志照常继续**。raw 打开/写失败只让 raw 不可用（`serial_read.raw.available:false`，`serial_raw_read` 返回 `logs/raw-unavailable`），绝不让会话打开失败、绝不影响文本日志、绝不往文本日志里注入错误行。
 - **崩溃最多丢最近 1 秒**：fsync 默认每 1 秒一次，断电/被杀时最坏丢最近 1 秒的行（115200 约 25 KB、1 Mbaud 约 216 KB）。关闭会话时会先排空写队列、再 fsync、再关文件；排空有 5 秒上限（`logDrainTimeoutMs`），超时如实报失败。崩溃窗口内丢的行**既不在文件里、也不在任何计数里**（进程都没了，没人记账）——这一点必须知道。会话诊断里的 `persistence.crashWindowMs`（= fsync 间隔）就是这句话的机器可读版本。
 - **保留期与容量是两层，优先序是钉死的**：① **retention 赢**——一个目录同时超过保留期、又落在容量淘汰从旧到新的顺序里时，它记为 `retention`（保留期判定先执行，不会先被容量拿走）；② **容量淘汰只在「存活」的已收尾会话里挑**——已经超保留期的目录不参与容量候选，容量只在未超保留期的已收尾会话里挑最旧的整目录淘汰；③ **崩溃残留清理先于这两层判定**——`closedAt=null` 且目录 mtime 早于 `max(days, 1 天)` 的会话先按 `crash-residue` 清掉，不进入保留期/容量。按天用 `floor((now - closedAt) / 1 天) > logRetentionDays`，所以 `days=3` 实际是**满 4 天才删**；按容量则是「本项目目录下本模块创建的会话目录的**磁盘实际大小**（压缩后就是压缩后大小）超过 2 GiB 时，按 `closedAt` 最旧的**已收尾**会话整目录淘汰，直到降回上限」。**活动会话（写者租约活着）与未收尾会话永不参与淘汰**；淘汰完仍超限会写一条 `logs/capacity-exceeded` 告警（不静默）。
 - **`logs/prune` 汇总新增逐目录原因**：既有字段含义一律不变（`scanned` / `deleted` / `keptActive` / `keptUnfinished` / `keptRetained` / `crashed` / `evicted` / `freedBytes` / `errors` / `days` / `dryRun`）；**新增** `removed: [{ directoryName, reason }]`，每个被删目录一条，`reason` 由 Host 判定为 `retention`（保留期到期）/ `capacity`（容量淘汰）/ `crash-residue`（崩溃残留清理）。`deleted` 与 `removed.length` 自洽（`dryRun` 时两者都是「将要删」）。前端逐目录原因**只照抄**这个字段，不按顺序猜。
@@ -397,6 +403,7 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-pane
 - **只清理能确认是自己创建的东西**：`meta.closedAt` 非空的目录才按天清理；`closedAt` 为空（崩溃）的要目录 mtime 早于 `max(days, 1 天)` 才当崩溃会话清理。活动判据是写者租约（`.writing` 的 pid + 2 秒心跳，6 秒不刷新即失效），**不是目录 mtime**。
 - **高码率下的物理边界**：写队列 256 KiB 越线会按住串口读，能吸收的字节上限由 `host/read-backpressure.js` 的 68 KiB 驱动缓冲决定，即**安全窗口 = 68 KiB ÷ 码率（baud/10）**：1 Mbaud 约 **0.70 秒**、921600 约 0.76 秒、115200 约 6.04 秒；把写队列攒满 256 KiB 的时间也算进去，1 Mbaud 下磁盘卡顿约 3.3 秒才会撞到安全窗口上限。到点会**先放行一个窗口再告警**（`read-paused-overflow`，文案写明「已先放行、此后分批放行」），因此长停摆不再把「可恢复的闸门丢帧」换成「不可恢复的驱动侧丢字节」——真丢只发生在计时器比窗口迟到的那几毫秒里（旧口径只按到点那一刻算，长停摆会把丢字节少报 2~3 个数量级）。注意 100 ms 放行只是把「无限期按住」换成「分批让路」，消费者一直不读时发送缓冲照样会涨：5 Mbaud 约 17.7 秒、921600 约 93 秒、115200 约 12 分钟顶到 8 MiB 兜底闸门（此后丢的是**已记账的帧**，不是设备侧字节）；而且「放行 100 ms」的依据只在 Windows + serialport→Duplex 上量过（`resume()` 到首个 `data` 回调是个位数毫秒），跨平台要自己量这个指标。回压也按不住时（传输层不支持暂停）写队列有 **8 MiB 硬上限**，到顶后新行明确拒绝并计入 `linesLost`、发一次 `logs/queue-overflow`，绝不无限涨内存。
 - **分页读契约**（`serialLog/logs/read`）：`{ bytes, eof, badLines, nextOffsetBytes }`。一页只含**完整行**（`maxBytes` 比一行小时自动放大到那一行），`bytes` 是 base64；撕裂写留下的坏行（有换行但 JSON 非法）会被**跳过并计入 `badLines`**，前后行照常返回；下一页起点用 `nextOffsetBytes`，不要用 `bytes.length`。
+- **`serial_raw_read` 的读取与安全边界**：按 `raw.bin` 的**文件偏移**分页（`byteOffset`/`maxBytes`，一页最多 1 MiB），活跃与已关闭会话走同一条项目作用域解析：项目 key 先哈希成目录名，再对会话目录与 `raw.bin` 做 realpath + 「必须是项目目录的直接子项」校验。`sessionId` 必须先过安全目录名校验（拒绝 `..`、`/`、`\`、空名）；`raw.bin` 若是符号链接/junction 或不是普通文件，按 `logs/raw-not-found` 处理，**绝不顺着链接读项目外**。响应只含不透明 `fileRef`（`raw://<sessionId>/raw.bin`）与会话内的偏移/计数，不含宿主绝对路径、日志根或目录名。跨项目一律 `session/not-found`；请求里没有客户端可传的路径字段。
 - **权限边界**：`serialLog/logs/prune` 与 `serialLog/logs/read` **只认 Host 从 `dshSessionId` 推出的项目**。没带会话上下文 → `session/scope-required`；payload 里的 `projectKey` 与派生值不一致 → `session/validation-failed`（伪造的 key 一个字节也读不到、一个目录也删不掉）。
 - **统计口径**：`acceptedLines`（已入队）/ `persistedLines`（已写进文件）/ `durableLines`（已 fsync）三个数分开；只有第三个能叫「已经持久化」。`linesLost = (accepted − persisted) + rejected`。
 - **`queue-overflow` 里的 `lostLines` 是快照，不是总账**：写队列到 8 MiB 时只告警一次，那一行里的 `lostLines` 是「截至那一刻」的数；写入器随后仍在拒行（实测告警里 80000、最终 160000）。任何「一共丢了多少」的展示都必须取最终汇总（prune 汇总 + `persistence.lostLines`），不许拿告警里的数当总数。
@@ -415,7 +422,7 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-pane
 
 ## 架构
 
-- **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（40 个动作）、事件面（15 个事件）、主机审计、MCP 工具面（11 个工具）。
+- **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（41 个动作）、事件面（15 个事件）、主机审计、MCP 工具面（12 个工具）。
 - **客户端**两侧：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）、渲染层 `client-src/` → 构建进单文件 `client.js`（只做展示与交互）；壳 `shell/`（Electron）负责发现/拉起主机、开窗、转发。
 - 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「五个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/`、`shell/`、`client-src/` 只能按允许列表依赖，例外逐条登记。守卫 G1（壳隔离）、G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
 - 两半共享的纯模块走“生成区”：`scripts/build-client.mjs` 把 `client-src/**` 与 `host/protocol.js` 等白名单模块内联进 `client.js` 的标记区；`scripts/sync-esp-log.mjs` 把 `host/esp-log.js` 内联并做哈希漂移检查。
@@ -478,4 +485,4 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 **v0.4.0** · 自动化测试 **1543 条**（`npm test` 全量：1538 通过、0 失败、5 跳过；跳过项为 4 条 `@real-device`/`@real-ssh` 真实设备环境用例 + 1 条 `0600` 权限用例）。
 
-串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录（含 MCP 工具）、MCP `serial_read` 事件视图与 `serial_wait` presence 等待、显式 `project` 项目归属、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。
+串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录（含 MCP 工具）、MCP `serial_read` 事件视图与 `serial_wait` presence 等待、原始 RX 字节落盘与 `serial_raw_read` 分页导出、显式 `project` 项目归属、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。
