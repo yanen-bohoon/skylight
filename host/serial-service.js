@@ -385,7 +385,7 @@ export class SerialLogService {
    * T1：打开**受理**即进 `opening`（§4.2：id 此时已分配、`openedAt` 已定）。
    *
    * 这条必须在 `session.open()` **之前**发：慢开 15s 期间壳要有"打开中"那一行；
-   * 打开失败时 T1 → T3 也成对。之前放在打开成功之后，等于"opening 只在已打开时才发"。
+   * 打开失败时 T1 → T3 → E7 收尾也成对。之前放在打开成功之后，等于"opening 只在已打开时才发"。
    */
   #announceOpening(sessionId) {
     // 重新进 `opening` = 又发生了一次真实迁移，T11 的回滚标记就此失效。
@@ -909,7 +909,7 @@ export class SerialLogService {
     else this.#assignFallbackName(sessionId, 'serial', sessionOptions.path || 'serial');
 
     // T1（（无）→ opening）：**受理即发**——id 已分配、名字已定、投影已经能拼出来了。
-    // 放在 `session.open()` 之前，慢开期间壳就有"打开中"那一行；失败时 T1 → T3 成对。
+    // 放在 `session.open()` 之前，慢开期间壳就有"打开中"那一行；失败时 T1 → T3 → E7 收尾。
     this.#announceOpening(sessionId);
 
     try {
@@ -942,6 +942,9 @@ export class SerialLogService {
       this.#registry.remove(sessionId);
       // 打开失败：写入器要收尾，否则它会留在活动表里、永远挡着清理。
       await this.#closeLogPersister(sessionId);
+      // 失败打开也要给事件面一个终点：树只按 E7 删行，少了这一帧，失败会话的
+      // opening/error 投影会在树上留一行红点残影，而注册表已删、sessions.close 也找不到它。
+      this.#publish('session.closed', { id: sessionId, state: 'closed', closedAt: this.#now() });
       throw error;
     } finally {
       // 无论成败，这条打开都不再在飞（`#announceError` 里已清一次，这里是兜底）。

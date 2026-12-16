@@ -271,6 +271,32 @@ test('tree: E13 session.unread sets the row dot and a later select clears it via
 });
 
 // ---------------------------------------------------------------------------
+// E7 收尾：失败打开（opening → error）也必须能删行，否则树上留红点残影。
+// ---------------------------------------------------------------------------
+
+test('tree: a failed open leaves no row once E7 session.closed arrives', () => {
+  const id = 'serial-log-2';
+  const frame = (type, data) => UP_FRAME(type, data);
+  const frames = [
+    frame('sessions.reset', { sessions: [] }),
+    frame('session.opening', { session: session({ id, state: 'opening', presence: 'online' }) }),
+    frame('session.error', {
+      session: session({ id, state: 'error', presence: 'offline' }),
+      error: { code: 'port/not-found', message: 'no such port' },
+    }),
+    // E7 与正常关闭同一形状：只带 id，不带整条投影。
+    frame('session.closed', { id, state: 'closed', closedAt: 2000 }),
+  ];
+
+  let list = [];
+  for (const step of frames.slice(0, 3)) list = applyTreeFrame(list, step);
+  // 修复前的现场：失败打开的 error 行留在树里（Host 不发 E7 时这就是幽灵行）。
+  assert.deepEqual(list.map((entry) => [entry.id, entry.state]), [[id, 'error']], 'E7 之前 error 行仍在');
+  list = applyTreeFrame(list, frames[3]);
+  assert.deepEqual(list, [], 'E7 一到，失败打开的残影行被删掉');
+});
+
+// ---------------------------------------------------------------------------
 // 会话行首的来源徽标：直接写完整来源名（human / codex / claude / dsh …）。
 // ---------------------------------------------------------------------------
 
