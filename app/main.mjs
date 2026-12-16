@@ -21,6 +21,7 @@ import { resolveSshDataDirectory } from '../host/ssh-storage.js';
 import { createWindowShow } from '../shell/main.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
+import { migrateLauncherPrefs } from './migrate.mjs';
 
 /**
  * 组合根骨架（U5）：只 `new` 锁 / 服务器占位 / 注册表 / 审计占位，服务先留空。
@@ -496,6 +497,8 @@ export async function createMainHost({
   token = randomBytes(32).toString('base64url'),
   now = Date.now,
   migrate,
+  /** 改名 Skylight：旧 `dsh-serial-log/launcher.json` → `skylight-cli/launcher.json`；测试可传 null 关闭。 */
+  launcherMigration = migrateLauncherPrefs,
   acquire,
   spawn,
   spawnShell = spawnShellProcess,
@@ -588,6 +591,15 @@ export async function createMainHost({
   if (typeof migrate === 'function') {
     const report = await migrate({ dataDir, logsDir, sshDir: join(dataDir, 'ssh'), warn });
     for (const message of report?.warnings ?? []) warn(message);
+  }
+
+  // ①b 改名 Skylight：旧 CLI 启动器偏好迁到新目录（只告警，绝不阻断启动）。
+  if (typeof launcherMigration === 'function') {
+    try {
+      await launcherMigration({ env, warn });
+    } catch (error) {
+      warn(`[host] launcher 偏好迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
+    }
   }
 
   // ② 锁：L1–L3。抢不到就什么都不写，把错误原样交回启动器。

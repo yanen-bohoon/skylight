@@ -714,7 +714,7 @@ export const SCENARIOS = [
   {
     id: 'S45', page: 'P12', state: '启动失败', viewport: '1440x900', needs: 'scripted',
     sessions: NORMAL,
-    // U36 B3：走主进程的真实通道（`io-workbench:host-failed`）——主机没起来时把失败信封
+    // U36 B3：走主进程的真实通道（`skylight:host-failed`）——主机没起来时把失败信封
     // 送到渲染层，P12 的 `code · message` 才有值。不再靠 `host.status` 假造 error 态。
     script: baseScript(),
     hostFailure: { code: 'host/start-failed', message: 'boot: cannot bind COM3（端口被别的程序占用）' },

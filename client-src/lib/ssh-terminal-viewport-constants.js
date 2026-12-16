@@ -15,7 +15,7 @@ export const SSH_TERMINAL_SEARCH_DECORATIONS = Object.freeze({
 // Vendored xterm.js assets. In DSH the Host serves them at `/serialLog/vendor/*`
 // (`host/xterm-assets.js`); the standalone shell has no HTTP origin, so it ships
 // a same-origin copy under `shell/vendor/xterm/` and injects that base through
-// the shell seam (`window.ioWorkbench.assets.vendorBase`). Plugin paths must not
+// the shell seam (`window.skylight.assets.vendorBase`). Plugin paths must not
 // change — U36.
 
 export const XTERM_VENDOR_BASE = '/serialLog/vendor';
@@ -32,8 +32,8 @@ export const XTERM_VENDOR_BASE = '/serialLog/vendor';
  * exact route stays the default and is used verbatim.
  */
 export function xtermVendorBase() {
-  const shellWire = typeof window !== 'undefined' && window.ioWorkbench !== null && typeof window.ioWorkbench === 'object'
-    ? window.ioWorkbench
+  const shellWire = typeof window !== 'undefined' && window.skylight !== null && typeof window.skylight === 'object'
+    ? window.skylight
     : null;
   const injected = shellWire !== null && shellWire.assets !== null && typeof shellWire.assets === 'object'
     ? shellWire.assets.vendorBase

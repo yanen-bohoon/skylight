@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="icon.svg" width="88" alt="dsh-pane icon">
+  <img src="icon.svg" width="88" alt="Skylight icon">
 </p>
 
-<h1 align="center">dsh-pane</h1>
+<h1 align="center">Skylight（明窗）</h1>
 
 <p align="center">
   <b>Every device operation, in plain sight.</b><br>
   设备操作，全程可见。Agent 动手，你始终在场。
 </p>
 
-dsh-pane（中文名「明窗」——一块透明的玻璃，设备在动，你看得见）是 DeepSeek Harness（DSH）的串口 / SSH 工作台插件。它把 Agent 对串口与 SSH 的调用收口到同一组会话里：人和 AI 看到的是同一条字节流、同一个终端、同一份记录。人不用事后翻日志，AI 也不用另开一条连接。
+Skylight（明窗）是一个独立的设备工作台：把串口与 SSH 收口到同一组会话里，内置 MCP 服务器，让人和 AI 看到同一条字节流、同一个终端、同一份记录。人不用事后翻日志，AI 也不用另开一条连接；Agent 通过 MCP 工具或后台脚本操作时，面板里实时看得见，也随时可以接手。
 
 ![Agent 与人工输入配色](docs/input-colors.png)
 
@@ -32,7 +32,7 @@ Agent 输入（紫色）与人工输入（琥珀色）在同一个终端里一�
 - 串口发送：文本 / HEX、CRLF/LF/CR/无、UTF-8/ASCII；终端内单行输入条，或内联 CLI 模式。
 - ESP-IDF 日志解析：`I/W/E/D/V (time) TAG: message`；原始 / 解析双视图，级别、TAG、include/exclude、搜索组合过滤。
 - 有界缓冲：默认 100,000 行 / 32 MiB，超出丢最旧行并计数；实时字节/行速率、丢弃行数。
-- 深浅色跟随 DSH 主题（DSH 插件形态不变）；独立壳在「设置 → 外观」手动三选一：深色 / 浅色 / 跟随系统，选择持久化。中英文界面（独立壳按系统语言，DSH 跟随宿主语言）；快捷键 `Ctrl/Cmd+K` 搜索、`Ctrl/Cmd+Shift+P` 暂停/继续、`Ctrl/Cmd+Shift+L` 清空、`Ctrl/Cmd+S` 保存、`Ctrl/Cmd+Enter` 连接/断开。
+- 深浅色在「设置 → 外观」手动三选一：深色 / 浅色 / 跟随系统，选择持久化。中英文界面按系统语言自动选择；快捷键 `Ctrl/Cmd+K` 搜索、`Ctrl/Cmd+Shift+P` 暂停/继续、`Ctrl/Cmd+Shift+L` 清空、`Ctrl/Cmd+S` 保存、`Ctrl/Cmd+Enter` 连接/断开。
 
 ### 历史（Pane Trace）：复盘
 
@@ -96,13 +96,69 @@ Agent 不需要、也不能另开一个 COM 口或第二条 SSH 连接：所有�
 MCP 客户端（stdio 代理 `mcp/proxy.mjs` 或 Host `POST /mcp`）看到 12 个工具：`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`、`serial_raw_read`（旧 11 个顺序不变，新工具追加在后；`MCP_SERVER_VERSION` 为 `0.3.0`，主机 `PROTOCOL_VERSION` 仍为 2）。
 
 - **显式 `project`（所有工具必填）**：`project` 是精确项目键（trim 后 1..512 字符，拒绝 `__proto__`/`constructor`/`prototype`，不做路径规范化/大小写折叠，Host 按逐字比较）。未传/空白/非法在工具层返回 `tool/invalid-arguments`；工具 schema 不暴露 `projectKey`/`agent`/`scope`，`rpcRequest` 把 `project` 映射为 `params.projectKey` 并剥掉身份字段。Host `/client/register` 的 `kind:'mcp'` 必须带合法 `project`/`projectKey`（否则 400 `session/validation-failed`）；`/rpc` 与 `/mcp` 的 `mcp` 调用必须是项目级令牌且 `params.projectKey` 提示与令牌绑定逐字一致，否则 `session/scope-required`。`kind:'cli'`、shell/旧入口的 `uncategorized` 默认仅作非 MCP 兼容保留。
-- **代理不再隐式选项目**：`--project`、`DSH_IO_WORKBENCH_PROJECT` 与 `cwd` 都不再是 MCP 项目来源；旧配置里的 `--project` 会告警并忽略。代理用发现文件里的 root token 按请求的 `project` 调 `/client/register {kind:'mcp', project, agent, pid}` 换项目级令牌（按 URL+项目缓存、同项目并发共享一个 in-flight 请求、LRU 上限 32；401/主机重启时清空并重注册一次），**root token 绝不用于 `/rpc`**。可选白名单：`--allow-project <key>`（可重复）或 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS`（逗号分隔），配置后未逐字命中的项目直接返回 `session/scope-required`。`serial_status` 仍返回 `{host:{running}, sessions}`。
-- **Codex 配置**（owner 侧，不保留 `--project uncategorized`）：最小配置为 `args = ['C:\\Users\\Administrator\\Documents\\projects\\dsh-io-workbench\\mcp\\proxy.mjs', '--agent-name', 'codex']`；需要限制可访问项目时追加 `'--allow-project', '<真实项目键>'`（必须与面板/`serial_list` 显示的键逐字一致），工具调用仍必须显式传同一个 `project`。
+- **代理不再隐式选项目**：`--project`、`DSH_IO_WORKBENCH_PROJECT` 与 `cwd` 都不再是 MCP 项目来源；旧配置里的 `--project` 会告警并忽略。代理用发现文件里的 root token 按请求的 `project` 调 `/client/register {kind:'mcp', project, agent, pid}` 换项目级令牌（按 URL+项目缓存、同项目并发共享一个 in-flight 请求、LRU 上限 32；401/主机重启时清空并重注册一次），**root token 绝不用于 `/rpc`**。可选白名单：`--allow-project <key>`（可重复）或 `SKYLIGHT_ALLOWED_PROJECTS`（逗号分隔；旧名 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 仅在新名未设置时兼容回退），配置后未逐字命中的项目直接返回 `session/scope-required`。`serial_status` 仍返回 `{host:{running}, sessions}`。
+- **接入 MCP 客户端**：见下方「MCP 接入指南」；需要限制可访问项目时在 `args` 里追加 `--allow-project '<真实项目键>'`（必须与面板/`serial_list` 显示的键逐字一致），工具调用仍必须显式传同一个 `project`。
 - **`serial_read.events` 与 `include`**：`serial_read`（及 `/rpc serial.read` 的 `value`）在既有 `text`/`nextCursor`/`lineCount`/`totalLines`/`dropped` 之外新增 `events`，`events.length === lineCount` 且只描述本次实际返回的行。每个事件含 `cursor`（绝对行游标，与 `nextCursor` 同一空间）、`timestamp`（`new Date(hostTime).toISOString()`，UTC `Z`）、`hostTime`、`clock:"host"`、`kind`、`port`（当前会话路径或 `""`）、`source`、`text`，可选 `truncated`、`detail`。`kind` 归一：esptool 输出 `flash`；TX `tx`；Agent 工作流行按 `eventKind` 或 `kind` 归一为 `online`/`offline`/`ambiguous`/`suspended`（烧录 `start`→`suspended`、`resume`→`online`），其余 Agent 行为 `event`（`detail` 保留原 `kind`）；设备 RX 为 `rx`。`maxBytes` 改为整行预算（`\n` 计入；首行超预算时按 UTF-8 边界截断该行并标 `truncated:true`）；`maxLines` 可选且先截取；`serial.snapshot`/`ssh.read` 不新增字段。可选 `include`（`"text"`/`"events"`/`"both"`，默认 `"both"`）在出口裁剪：`"text"` 去掉 `events`，`"events"` 去掉顶层 `text`（`events[].text` 仍逐行保留），`"both"` 与旧回包逐字节相同；非法值在 MCP 工具层 `tool/invalid-arguments`，动作层 `session/validation-failed`。
 - **`serial_read.raw`**：`serial_read` 在既有字段之外再返回 `raw` 摘要（`available`/`fileRef`/`streamBytes`/`persistedBytes`/`lostBytes`/`lostChunks`/`gaps`；未启用或打开失败时只有 `available:false` + `reason:"disabled"|"open-failed"`）。`fileRef` 是不透明的 `raw://<sessionId>/raw.bin`，**不是宿主路径**。
 - **`serial_raw_read`**（动作 `serial.raw.read`）：按 `raw.bin` 的**文件偏移**分页读原始 RX 字节，`project`/`sessionId` 必填，`byteOffset` 默认 0（≥0），`maxBytes` 1..1048576 默认 65536；返回 `{ok:true,sessionId,fileRef,byteOffset,bytes(base64),byteLength,nextOffset,eof,streamBytes,persistedBytes,lostBytes,lostChunks,gaps}`。一页可能短于它覆盖的逻辑流区间（丢失的字节不在文件里），`nextOffset = byteOffset + byteLength`；`byteOffset >= persistedBytes` 时返回空 `bytes` + `eof:true`（不是错误）。可选 `mode`：`"base64"`（默认，上述分页行为）或 `"file"`（不返回 base64 字节，返回 `{ok:true,sessionId,mode:"file",fileRef,streamBytes,persistedBytes,lostBytes,lostChunks,gaps,paths:{rawBin,rawIndex,rawMeta}}`，`paths` 是该会话 `raw.bin`/`raw.index.ndjson`/`raw.meta.json` 的宿主本地绝对路径，仅本地 agent 直接读文件用、MCP 载荷零字节）。错误码：`session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`、`session/validation-failed`。活跃与已关闭会话都可读；只按项目作用域解析会话；默认/base64 响应与所有错误消息绝不出现宿主绝对路径/日志根/目录名，`paths` 只在显式 `mode:"file"` 时出现，客户端也不能传路径。
-- **`serial_wait`**：等待既有串口会话的 presence 事件（`online`/`offline`/`ambiguous`/`suspended`），按 `sessionId` 或 `stableId` 二选一选中会话，**从不创建会话**。MCP 客户端要等可能尚无会话的设备，先用 `serial_open`（`presencePolicy:"intermittent"` + `stableId`）建会话，再 `serial_wait`；`serial_session wait-online` 是 DSH 宿主入口，不在 MCP 工具面上。`event` 默认 `online`；`afterCursor` 是 **presence 事件游标**（来自上次 `serial_wait` 的 `event.cursor`，不是 `serial_read.nextCursor`；省略=从当前起，当前 presence 已匹配立即返回）；`timeoutMs` 1..60000 默认 30000。结局四选一：`ok:true,status:"current"`（带 `observedAt`、无 `event`，仅省略 `afterCursor` 且当前 presence 已匹配时）、`ok:true,status:"event"`（含 `event`、`elapsedMs`、`session`；`event.timestamp` 是事件记录时间，不是调用时间）、`ok:true,status:"timeout",timeout:true`（含 `elapsedMs`、`state`、`presence`、`session`）、或 `isError:true` 的 `session/closed`（`details.status:"session-closed"`）。`stableId` 多匹配返回 `device/ambiguous`，未命中/跨项目 `session/not-found`；会话进入 `ambiguous` 且目标不是 `ambiguous` 也返回 `device/ambiguous`；`afterCursor` 超出当前游标 `session/validation-failed`，早于保留窗口（每会话保留最近 256 条）`session/cursor-expired`（`details.oldestCursor`）。`serial_wait` 的 `event.type` 与 `serial_read.events[].kind` 同名同义，但两套 `cursor` 命名空间不同（事件游标 vs 行游标）。
+- **`serial_wait`**：等待既有串口会话的 presence 事件（`online`/`offline`/`ambiguous`/`suspended`），按 `sessionId` 或 `stableId` 二选一选中会话，**从不创建会话**。MCP 客户端要等可能尚无会话的设备，先用 `serial_open`（`presencePolicy:"intermittent"` + `stableId`）建会话，再 `serial_wait`；`serial_session wait-online` 是旧宿主入口，不在 MCP 工具面上。`event` 默认 `online`；`afterCursor` 是 **presence 事件游标**（来自上次 `serial_wait` 的 `event.cursor`，不是 `serial_read.nextCursor`；省略=从当前起，当前 presence 已匹配立即返回）；`timeoutMs` 1..60000 默认 30000。结局四选一：`ok:true,status:"current"`（带 `observedAt`、无 `event`，仅省略 `afterCursor` 且当前 presence 已匹配时）、`ok:true,status:"event"`（含 `event`、`elapsedMs`、`session`；`event.timestamp` 是事件记录时间，不是调用时间）、`ok:true,status:"timeout",timeout:true`（含 `elapsedMs`、`state`、`presence`、`session`）、或 `isError:true` 的 `session/closed`（`details.status:"session-closed"`）。`stableId` 多匹配返回 `device/ambiguous`，未命中/跨项目 `session/not-found`；会话进入 `ambiguous` 且目标不是 `ambiguous` 也返回 `device/ambiguous`；`afterCursor` 超出当前游标 `session/validation-failed`，早于保留窗口（每会话保留最近 256 条）`session/cursor-expired`（`details.oldestCursor`）。`serial_wait` 的 `event.type` 与 `serial_read.events[].kind` 同名同义，但两套 `cursor` 命名空间不同（事件游标 vs 行游标）。
 - **`serial_flash`**：字段与动作层 `serial.flash` 共用 L0 `host/flash-parameters.js`（`action`/`portPath`/`firmwarePath`/`offset`/`expectedChip`/`baudRate`/`verify`/`timeoutMs`/`waitForDeviceMs`，不重命名、不新增别名）；MCP 成功结果为 `{ok:true, ...flashResult}`（不包 `value`），`/rpc serial.flash` 形状不变；失败为 `isError:true` 且错误码经 `mcpErrorCode` 透传。
+
+### MCP 接入指南
+
+Skylight 内置 MCP 服务器，stdio 代理是 `mcp/proxy.mjs`。任意 MCP 客户端（Claude Code、Codex、Cursor 等）按下面的配置接入；入口名统一用 `skylight`，命令用 `node`，参数指向本仓库的 `mcp/proxy.mjs`，并用 `--agent-name` 标明调用方身份（不写则退回 `DSH_AGENT_NAME` 或 MCP `clientInfo.name`）。
+
+**Claude Code**（项目根 `.mcp.json`，或 `claude mcp add`）：
+
+```json
+{
+  "mcpServers": {
+    "skylight": {
+      "command": "node",
+      "args": [
+        "C:/path/to/skylight/mcp/proxy.mjs",
+        "--agent-name",
+        "claude-code"
+      ]
+    }
+  }
+}
+```
+
+**Codex**（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.skylight]
+command = "node"
+args = [
+  "C:/path/to/skylight/mcp/proxy.mjs",
+  "--agent-name",
+  "codex",
+]
+```
+
+**Cursor**（项目根 `.cursor/mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "skylight": {
+      "command": "node",
+      "args": [
+        "C:/path/to/skylight/mcp/proxy.mjs",
+        "--agent-name",
+        "cursor"
+      ]
+    }
+  }
+}
+```
+
+- 路径按本机实际检出目录替换（Windows 示例用正斜杠；JSON 字符串里也可写成 `C:\\path\\to\\skylight\\mcp\\proxy.mjs`）。
+- **每次工具调用都必须显式传 `project`**：`project` 是精确项目键（trim 后 1..512 字符），必须与面板/`serial_list` 里显示的键逐字一致；省略或非法会返回 `tool/invalid-arguments`，不会从 `--project`、环境变量或 `cwd` 兜底。
+- 需要限制可访问项目时，在 `args` 里追加 `--allow-project` 和真实项目键（可重复），或设置 `SKYLIGHT_ALLOWED_PROJECTS`（逗号分隔；旧名 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 仅在新名未设置时回退）。未命中的项目在注册前被拒（`session/scope-required`）。
+- 代理首次调用连不上主机时按 `app/launch.mjs` 拉起一次主机；主机没起来时返回 `host-not-running` / `host-launch-failed`。
+
 
 ### 后台脚本
 
@@ -112,7 +168,7 @@ MCP 客户端（stdio 代理 `mcp/proxy.mjs` 或 Host `POST /mcp`）看到 12 �
 status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
 ```
 
-所有动作由插件 Host 进程执行，脚本不直接打开 COM 口。
+所有动作由 Skylight 主机进程执行，脚本不直接打开 COM 口。
 
 三处参数口径：
 
@@ -142,7 +198,7 @@ status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
 退出码 3 时 stdout 只有一行：
 
 ```json
-{"ok":false,"error":"host-not-running","action":"status","prompt":"Agent 想用串口插件（status），但桌面端宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 node \"...\\scripts\\serial-cli.mjs\" host open --app desktop；不要自己决定启动。","canLaunch":["desktop"],"launchCommand":"node \"...\\scripts\\serial-cli.mjs\" host open --app desktop"}
+{"ok":false,"error":"host-not-running","action":"status","prompt":"Agent 想用 Skylight（status），但桌面端宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 node \"...\\scripts\\serial-cli.mjs\" host open --app desktop；不要自己决定启动。","canLaunch":["desktop"],"launchCommand":"node \"...\\scripts\\serial-cli.mjs\" host open --app desktop"}
 ```
 
 `launchCommand` 是绝对路径（`fileURLToPath` 算出来的），Agent 的 cwd 不在仓库根也能直接执行。
@@ -157,9 +213,9 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 `host remember` 不带 `--yes` 只记路径、仍然每次先问；带 `--yes` 才写 `askBeforeLaunch:false`（此后宿主没开就静默启动，只在 stderr 留一行说明），所以 `--yes` 只在 owner 明确说过「以后不用问」时才许带。`--ask always` 改回每次都问。`--path` 必须指向已存在、CLI 能启动的类型（`.exe`/`.cmd`/`.bat`/`.mjs`/`.js`），否则退出码 64，绝不写一条「记住了但用不了」的偏好。
 
-**`host open` 现在拉的是哪个宿主（现状口径）**：仍然是**DSH 桌面端**，`--app` 只有 `desktop` 一个取值，可执行文件按「偏好 `appPath` → `DSH_SERIAL_APP_PATH` → 卸载项 → 开始菜单」逐级找。独立主机的启动实现已经落在 `app/launch.mjs`（壳与 stdio 代理都走它），但 CLI 还没改指过来——改指是退役项（U38），在它落地之前，`host open` 不会拉起 `app/main.mjs`，`launchCommand` 里也不会出现它。
+**`host open` 现在拉的是哪个宿主（现状口径）**：仍然是 **DSH 桌面端**（CLI 宿主切换是后续卡片，不在本次改名范围），`--app` 只有 `desktop` 一个取值，可执行文件按「偏好 `appPath` → `DSH_SERIAL_APP_PATH` → 卸载项 → 开始菜单」逐级找。独立主机的启动实现已经落在 `app/launch.mjs`（壳与 stdio 代理都走它），但 CLI 还没改指过来——在它落地之前，`host open` 不会拉起 `app/main.mjs`，`launchCommand` 里也不会出现它。
 
-记住的选择写在 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`，里面只有 app / appPath / askBeforeLaunch / 时间，没有 token、没有 URL。
+记住的选择写在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；旧位置 `%LOCALAPPDATA%\dsh-serial-log\launcher.json` 在首次启动时自动迁移，新位置已存在时不覆盖，rename 失败时退化为复制并保留旧文件），里面只有 app / appPath / askBeforeLaunch / 时间，没有 token、没有 URL。
 
 **怎么判断宿主在不在**：按候选顺序（见下）**逐个**读接头文件，每读到一份就打一次免 token 的 `GET /health`，结果分三态，**第一个判活的候选就是宿主**，某份是死文件就继续试下一个，绝不因为「读到一份文件」或「读到一份死文件」就下结论：
 
@@ -173,8 +229,8 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 **接头文件写在哪**（两处，内容逐字相同）：
 
-1. **固定目录**（与临时目录策略无关，主位置）：`%LOCALAPPDATA%\dsh-serial-log\cli-<pid>-<token 前 8 位>.json`（其它平台：`$XDG_RUNTIME_DIR/dsh-serial-log/`，没有 `XDG_RUNTIME_DIR` 就退化到 `~/.local/state/dsh-serial-log/`）。**每个宿主实例一份**：多开桌面端、或同一进程里两个窗口各加载一次插件，各自写自己的文件，谁都不会因为「别人先到」而沉默。
-2. **老位置**（过渡期兼容，见下）：`%TEMP%\dsh-serial-log-cli.json`，给还没升级的老 CLI 用。
+1. **固定目录**（与临时目录策略无关，主位置）：`%LOCALAPPDATA%\skylight-cli\cli-<pid>-<token 前 8 位>.json`（其它平台：`$XDG_RUNTIME_DIR/skylight-cli/`，没有 `XDG_RUNTIME_DIR` 就退化到 `~/.local/state/skylight-cli/`）。**每个宿主实例一份**：多开桌面端、或同一进程里两个窗口各加载一次客户端，各自写自己的文件，谁都不会因为「别人先到」而沉默。
+2. **老位置**（过渡期兼容，见下）：`%TEMP%\skylight-cli.json`，给还没升级的老 CLI 用。
 
 两处的内容都是 `{ url, token, pid }`；目录 0700、文件 0600（Windows 上 mode 位不生效，实际由 `%LOCALAPPDATA%` 继承的 ACL 决定：当前用户可读写，SYSTEM 与 Administrators 完全控制，由 IDE 派生的工人组只读——工人 CLI 必须读得到）。
 
@@ -182,7 +238,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 - 宿主正常退出：只删自己写的那两处（token 与 pid 双重比对）；别人的活文件、读不出来的半截文件都不碰。
 - 写文件用「临时文件 + rename」的原子替换（与 `host/ssh-storage.js` 同一份实现），另一个宿主不会读到半截内容。
 
-**过渡双写（老 CLI 兼容）**：这台机器上除本 worktree 外的检出跑的都还是老 CLI，而老 CLI 只读 `%TEMP%\dsh-serial-log-cli.json`；宿主不写老位置的话，老 CLI 面对活着的宿主会报「没开」并提示去开桌面端。所以宿主同时写老位置，两处内容一致。
+**过渡双写（老 CLI 兼容）**：这台机器上除本 worktree 外的检出跑的都还是老 CLI，而老 CLI 只读 `%TEMP%\skylight-cli.json`；宿主不写老位置的话，老 CLI 面对活着的宿主会报「没开」并提示去开桌面端。所以宿主同时写老位置，两处内容一致。
 
 **老 CLI + 多实例的上限（已知限制，别据此再启动）**：老位置是**单文件**，多个实例时由最先发布的那份占用（后到者不覆盖它）；先到者退出后老位置被清掉，此时**老 CLI 看不到还活着的第二个实例**（老 CLI 没有目录扫描能力），它会报「没开」并建议开桌面端。**这个「没开」不是事实：不要据此执行启动**（`host open` 或按提示启动都会多开一个实例）。过渡期请优先用新 CLI；判不准就先跑一次新 CLI 的 `host status`。**撤除条件**：全仓检出都换成含固定目录的 CLI 之后，删掉双写与这一节。
 
@@ -203,15 +259,15 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 ## 项目隔离
 
-一个 DSH 工作区就是一个项目。作用域设置为三档：
+一个项目键（project key）就是一个项目。作用域设置为三档：
 
 | 级别 | 能看到什么 |
 |---|---|
 | `global` | 全部项目、全部会话 |
-| `project`（默认） | 调用方 DSH 会话的 `cwd` 对应的项目 |
-| `session` | 只看到调用方这个 DSH 会话创建的东西 |
+| `project`（默认） | 调用方项目键对应的项目 |
+| `session` | 只看到调用方这个会话创建的东西 |
 
-规则只有一处：Host 从调用方 DSH 会话推导项目键，`session/list` 把它实际筛选用的键回传；客户端只接收、不推导，所有本地消费者（卡片、历史、设备管理）走同一个可见性谓词。**“还不知道项目”时不显示，而不是落回默认项目或展示全部。**
+规则只有一处：Host 推导并校验项目键，`session/list` 把它实际筛选用的键回传；客户端只接收、不推导，所有本地消费者（卡片、历史、设备管理）走同一个可见性谓词。**“还不知道项目”时不显示，而不是落回默认项目或展示全部。**
 
 同一套作用域覆盖会话、SSH 配置档案、终端存档、设备与历史。MCP 工具面不推导默认项目：每次调用必须显式传 `project`，代理按项目换项目级令牌，Host 校验令牌绑定与 `params.projectKey` 提示逐字一致（详见「MCP 工具面」）。
 
@@ -292,13 +348,20 @@ Host 在 `bufferedAmount > 8 MiB` 时为保护自己而丢弃**除快照外**的
 
 ## 安装与启动
 
-仓库里现在有两种跑法。**独立主机**是目标形态，**DSH 插件**是保留的旧形态（`index.js`；owner 2026-12-13 决定取消退役，DSH 桌面端内置这条路保留）。
+Skylight 是独立设备工作台：桌面壳（Electron）+ 主机（Node）+ 内置 MCP 服务器。直接安装运行即可，不依赖其他宿主，也不需要作为插件安装。
 
-### 独立主机（目标形态）
+### 前置条件
+
+- Node.js 24（`npm start` 下壳优先用 npm 提供的 `node` 拉起主机）
+- Windows 10 / 11 x64（主要开发与验收环境；其它平台有基本分支但未做验收）
+- ESP32 设备通过 USB-UART 桥（CP2102 / CH340 / FTDI）或原生 USB Serial/JTAG 连接
+- Electron 固定为 44.12.2，由 `npm install` / `npm start` 自动校验与修复
+
+### 安装与启动
 
 ```powershell
-# 桌面壳（Electron）：真窗口，标题 dsh-pane；壳自己用 --shell=never 拉起主机
-npm start                 # = node scripts/ensure-electron.mjs + electron shell/main.mjs
+npm install
+npm start                 # 桌面壳（Electron）：真窗口，标题 Skylight；壳自己用 --shell=never 拉起主机
 npm run dev               # 同上并带 --dev：改 UI 源码自动重建 client.js 并刷新窗口（主机不重启）
 
 # 只跑主机（不开窗）：代理/CLI 用 --shell=auto（ready 后由主机 spawn 壳一次），纯后台用 never
@@ -311,58 +374,37 @@ node mcp/proxy.mjs
 - Electron 固定为 **44.12.2**（本机 Windows 10 LTSC 实测 39–44 的 `--version` 与 GUI 探针都能开窗，44 是其中最高可用；原 pin 45.7.0 由协调人实机记录为 GUI 崩溃 0xC0000005，本轮未重复复现，见 `deliverables/U40-桌面壳-自测记录.md`）。
 - `npm install` 后 electron 的 postinstall 在本机**可能静默不落盘**（42/43/44 实测复现）。`scripts/ensure-electron.mjs` 不只看 `node_modules/electron/dist/` 在不在，还核对**已装版本与 `dist/version` 是否等于 package.json 的固定值**：版本不符就先 `npm install --no-save --ignore-scripts electron@<固定值>` 重装再复验，dist 缺或旧就调 electron 自己的 `install.js`；命令起不来或退出非 0 直接失败并说明原因（不会把「没跑起来」误报成「版本不对」）。它挂在 `postinstall` 与 `prestart` 上，所以 `npm start` 总能自愈。
 - 壳的入口就是 `shell/main.mjs`（`electron shell/main.mjs`；打包时把应用目录的 `main` 指到它）。**不要用 argv 比对判断入口**：Electron 文件模式下 `process.argv[1]` 是 `electron/js2c/browser_init`；启动点按 `process.versions.electron` + `process.type === 'browser'` 判定，且**禁止顶层 `await app.whenReady()`**（ESM 主入口求值不结束，Electron 不发 `ready`，会死锁）。
-- 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\io-workbench\`），令牌不进命令参数。
-- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（41 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（12 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`。
+- 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\skylight\`，可用 `SKYLIGHT_HOME` 覆盖；旧名 `IO_WORKBENCH_HOME` 仅在新名未设置时兼容回退），令牌不进命令参数。
+- 命名管道：Windows `\\.\pipe\skylight.<sha256(homedir)[:12]>`；其它平台 `skylight.<sha256(homedir)[:12]>.sock`。
+- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（41 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（12 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`；鉴权头为 `x-skylight-token`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
 - 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
-- 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
+- 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口；该旧名环境变量保留兼容）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
 - `npm run dev` 与 `npm start` 走同一个入口，只是多带 `--dev`。只有**未打包**（`app.isPackaged === false`）且带 `--dev` 时，`shell/dev-hot-reload.mjs` 才挂 watcher：监听 `client-src/`（递归）与 `shell/window.html`、`shell/theme.js`、`shell/host.mjs`，以及 `CLIENT_REGIONS` 里内联进 `client.js` 的其余构建输入（`shell/tokens.mjs`、`host/stream-paths.js`、`host/protocol.js`、`host/terminal-keys.js`、`host/project-scope.js`），防抖 150ms 后子进程跑 `node scripts/build-client.mjs`（30s 超时，超时终止并算失败）；构建成功后用 `node --check client.js` 校验产物语法，通过才 `reloadIgnoringCache()` 刷新渲染层；构建失败、超时或语法校验失败只打印错误、不刷新（窗口保留上一份可用的 `client.js`）。watcher 在启动主机之前就挂上，首次启动期间的保存也会触发构建；窗口未就绪时刷新安全跳过。它只热刷新窗口，不重启主机（串口 / SSH 会话不断）；`npm start` 与打包版都不建 watcher，也不因 watcher 缺席报错。
 
-#### 桌面壳（dsh-pane）
+#### 桌面壳（Skylight）
 
-`npm start` 打开独立窗口 **dsh-pane**（默认 1280 × 820）：窗口标题、任务栏 / Alt-Tab 图标（`shell/icon.png`）、应用名与 AppUserModelID 都取产品名。颜色与尺寸走 `shell/tokens.mjs` 的 `--sh-*` 令牌，深色槽位对齐 DSH 实际 dark 色板；面板再经令牌桥接回 `--dsw-*`，与 DSH 插件同一套外观。
+`npm start` 打开独立窗口 **Skylight**（默认 1280 × 820）：窗口标题、任务栏 / Alt-Tab 图标（`shell/icon.png`）、应用名与 AppUserModelID（`local.skylight`）都取产品名。颜色与尺寸走 `shell/tokens.mjs` 的 `--sh-*` 令牌；面板再经令牌桥接回 `--dsw-*`。
 
+- 首次启动迁移：Electron userData 从旧 `%APPDATA%\dsh-pane`（其它平台为 `appData/dsh-pane`）整目录迁移到 `%APPDATA%\Skylight`；新目录已存在或旧目录不存在时跳过，失败只告警、不阻断启动；localStorage 键名不变，迁移后旧数据直接可用。
 - 语言：按系统语言自动选中文 / English（`navigator.language`），壳里没有额外的语言开关。
 - 外观：设置 → 外观三选一——深色 / 浅色 / 跟随系统。切换即时生效并持久化；`shell/theme.js` 在样式与首帧之前把主题落到文档根，启动不闪错色；手动选择不被系统切换覆盖，只有「跟随系统」才随系统变化。
-- 骨架照 DSH：侧栏通高在左，顶栏只盖住右侧内容列（品牌因此在窗口左上角，与 DSH 同位置）。
-- 顶栏：没有 logo、没有关闭主机的按钮；左侧是侧栏开关（DSH 侧栏图标）与文字键「设置」，右侧整段留给窗口拖动与 Windows 原生 titleBarOverlay（跟随主题换色）；顶栏与侧栏同色。
+- 骨架：侧栏通高在左，顶栏只盖住右侧内容列（品牌在窗口左上角）。
+- 顶栏：没有 logo、没有关闭主机的按钮；左侧是侧栏开关（侧栏图标）与文字键「设置」，右侧整段留给窗口拖动与 Windows 原生 titleBarOverlay（跟随主题换色）；顶栏与侧栏同色。
 - 会话布局三键（单栏 / 上下分栏 / 左右分栏）下移到侧栏底部工具行；侧栏可用顶栏开关收起/展开，状态重启保留。
-- 壳侧栏按 DSH 分段：品牌（艺术字 + 主机绿点）/ 新会话大按钮 / 工作区树 / 设备抽屉；新建会话与 SSH 草稿内联在侧栏，不再开居中弹窗；行 32px、圆角 12、悬停 8% 白，段头 36px，树宽填满侧栏。
+- 壳侧栏分段：品牌（艺术字 + 主机绿点）/ 新会话大按钮 / 工作区树 / 设备抽屉；新建会话与 SSH 草稿内联在侧栏，不再开居中弹窗；行 32px、圆角 12、悬停 8% 白，段头 36px，树宽填满侧栏。
 - 工作区段头右侧三键：搜索会话（行内输入框，按名称 / 端点 / 项目 / agent 过滤）、历史记录、新建项目。
-- 工作区树只有两级：项目 → 会话（与 DSH 的工作区同构）。会话行首是来源徽标（人工 / claude / codex / orca / dsh…，颜色分档，悬停显示全名）加连接状态点；项目与会话都支持拖动排序（同项目内，顺序落 localStorage）、选中行高亮。
+- 工作区树只有两级：项目 → 会话。会话行首是来源徽标（人工 / claude / codex / orca / dsh…，颜色分档，悬停显示全名）加连接状态点；项目与会话都支持拖动排序（同项目内，顺序落 localStorage）、选中行高亮。
 - 设备管理在侧栏底部收成一行入口，点开是**向上弹出的浮动卡片**（8px 上移 + 缩放 + 淡入，盖在树上不挤走树；点入口、点卡片外或 Esc 收起）；不再有分割条与拖拽。
 - 侧栏与顶栏控件不挂原生悬停提示（`title`）：鼠标划过只出悬停底色，不弹解释字；唯一例外是会话行的来源徽标，悬停要告诉你来自哪个智能体。
-- 侧栏宽度可拖（DSH 同款）：右边缘拖拽带 240–560px 可调，双击回默认 302px，宽度落 localStorage 重启保留。
+- 侧栏宽度可拖：右边缘拖拽带 240–560px 可调，双击回默认 302px，宽度落 localStorage 重启保留。
 - 关窗：窗口 × 直接退出应用并让主机收工，不弹确认；顶栏也没有关闭主机的按钮。
-- 弹层：P3 / P6 / P7 / P12 与设置、过滤、归档、历史、查看器、黑名单的遮罩在壳里覆盖整窗（顶栏与侧栏不再可点）；控件与面板同款。DSH 插件形态仍是面板内遮罩。
+- 弹层：P3 / P6 / P7 / P12 与设置、过滤、归档、历史、查看器、黑名单的遮罩在壳里覆盖整窗（顶栏与侧栏不再可点）；控件与面板同款。
 - 图标全部是内联 SVG（品牌、树、动作行），不依赖字体或 emoji。
-- DSH 插件形态不变：不加载 `shell/theme.js`，主题继续跟随 DSH；没有「外观」区，rail 与遮罩行为保持原样。
-
-### DSH 插件形态（保留）
-
-**前置条件**
-
-- DSH Desktop `0.2.2-rc.5` 或更新（内置 Node 24）
-- Windows 10 / 11 x64（主要开发与验收环境）
-- ESP32 设备通过 USB-UART 桥（CP2102 / CH340 / FTDI）或原生 USB Serial/JTAG 连接
-
-**安装到 DSH**
-
-这个 bundle 没有发布到 npm，需要从本仓库安装：
-
-1. 用 DSH 的「插件 → 添加插件」选择本仓库目录；
-2. 确认 `@local/dsh-serial-log` 已加入当前 profile 的 bundle 列表并启用；
-3. 重启 / 重载插件后，右侧栏出现 `dsh-pane` 标签，会话标题栏右侧出现入口按钮。
-
-命令行等价方式（`dsh plugin` 的其余参数直接交给 pnpm）：
-
-```powershell
-dsh plugin --profile desktop add link:C:\path\to\dsh-pane
-```
-
-> 安装标识仍是 `@local/dsh-serial-log`，这是为了已有 profile 的 link 安装能继续工作，不是产品名。
 
 ## 配置与数据
+
+本地数据位置：Electron userData 在 `%APPDATA%\Skylight`（首次启动从旧 `%APPDATA%\dsh-pane` 整目录迁移；其它平台为 `appData/Skylight`）；运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖，旧名 `IO_WORKBENCH_HOME` 兼容回退）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
 
 设置（`dsh.serial-log.settings.v1`，浏览器 localStorage）：
 
@@ -378,7 +420,7 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-pane
 | `scopeLevel` | `project` | `global` / `project` / `session` |
 | `sendMode` | `composer` | `composer` / `cli` |
 
-其它本地数据：会话历史 `dsh.serial-log.session-history.v1`、设备 `dsh.serial-log.devices.v1`、SSH 草稿 `dsh.serial-log.ssh-draft.v1`。Host 侧 SSH 档案、审计、主机密钥与终端存档位于 `~/.dsh/storages/io-workbench/ssh/`；SSH 私钥由 DSH credentials 管理，密码从不落盘。
+其它本地数据：会话历史 `dsh.serial-log.session-history.v1`、设备 `dsh.serial-log.devices.v1`、SSH 草稿 `dsh.serial-log.ssh-draft.v1`。Host 侧 SSH 档案、审计、主机密钥与终端存档位于 `~/.dsh/storages/io-workbench/ssh/`（`$DSH_HOME` 优先，否则 `~/.dsh`；当前仍使用旧目录，存储根迁出 `.dsh` 是后续卡片）；SSH 私钥在独立主机下由 0600 文件存储保管（目录 0700），密码从不落盘。
 
 ### 串口日志落盘与保留期（Host 侧）
 
@@ -428,8 +470,8 @@ dsh plugin --profile desktop add link:C:\path\to\dsh-pane
 - **客户端**两侧：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）、渲染层 `client-src/` → 构建进单文件 `client.js`（只做展示与交互）；壳 `shell/`（Electron）负责发现/拉起主机、开窗、转发。
 - 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「五个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/`、`shell/`、`client-src/` 只能按允许列表依赖，例外逐条登记。守卫 G1（壳隔离）、G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
 - 两半共享的纯模块走“生成区”：`scripts/build-client.mjs` 把 `client-src/**` 与 `host/protocol.js` 等白名单模块内联进 `client.js` 的标记区；`scripts/sync-esp-log.mjs` 把 `host/esp-log.js` 内联并做哈希漂移检查。
-- 构建产物的编码与行尾已钉死：`scripts/build-client.mjs` 按 UTF-8 / LF 显式写出 `client.js`；`.gitattributes` 把**全部**被跟踪文件按类型分开钉住——179 个文本文件 `text eol=lf`（`*.js`、`*.mjs`、`*.md`、`locale/*.json` 按通配全仓匹配，`index.js`、`host/**`、`test/**`、`client-src/**` 都在内，再逐条点名 `.gitattributes`、`.gitignore`、`cordis.patch.yml`、`package.json`、`package-lock.json`、`icon.svg`），2 张 png 标 `binary`。这里**不写** `* text=auto`：实测上了它同样是 0 个文件变更、同样要全仓重新检出，却把「哪个是二进制」交给 git 的内容嗅探；改成 `test/encoding.test.mjs` 的守卫去堵「新增文件类型忘了钉」——用 `git check-attr` 批量断言每个文本文件 `text=set` 且 `eol=lf`、每个二进制 `text`/`diff` 都是 `unset`，并用 `git ls-files --eol` 断言仓库里存的行尾是纯 LF（连单 CR 也算），忘了钉就是 `npm test` 红。字节层面另有断言守 `client.js` 工作副本无 BOM、无 NUL、无 CRLF、无孤立 CR。
-- `.gitattributes` 的改动只对**下一次检出**生效：已经存在的旧工作副本不会被自动改写，每台机器/每个工作区要把**还停在 CRLF 的工作副本先删掉再检出**（本卡钉住的是这 5 个：`.gitignore`、`cordis.patch.yml`、`icon.svg`、`package.json`、`package-lock.json`；更早的检出里可能不止这 5 个，下面的命令会自己列全）。注意：单独跑 `git checkout -- <文件>` **不会生效**（`git checkout -f --`、`git restore --`、`git checkout-index -f --` 同样不会）——归一化后工作副本与索引内容等价，git 认为不需要重写文件；实测 `icon.svg` 是 607 字节，删掉再检出才落成 601 字节，差的正是 6 个 CRLF 的 `\r`。可直接复制（PowerShell，每个检出各跑一次，先确认列出的文件上没有你自己的未提交改动）：
+- 构建产物的编码与行尾已钉死：`scripts/build-client.mjs` 按 UTF-8 / LF 显式写出 `client.js`；`.gitattributes` 把**全部**被跟踪文件按类型分开钉住——179 个文本文件 `text eol=lf`（`*.js`、`*.mjs`、`*.md`、`locale/*.json` 按通配全仓匹配，`host/**`、`test/**`、`client-src/**` 都在内，再逐条点名 `.gitattributes`、`.gitignore`、`package.json`、`package-lock.json`、`icon.svg`），2 张 png 标 `binary`。这里**不写** `* text=auto`：实测上了它同样是 0 个文件变更、同样要全仓重新检出，却把「哪个是二进制」交给 git 的内容嗅探；改成 `test/encoding.test.mjs` 的守卫去堵「新增文件类型忘了钉」——用 `git check-attr` 批量断言每个文本文件 `text=set` 且 `eol=lf`、每个二进制 `text`/`diff` 都是 `unset`，并用 `git ls-files --eol` 断言仓库里存的行尾是纯 LF（连单 CR 也算），忘了钉就是 `npm test` 红。字节层面另有断言守 `client.js` 工作副本无 BOM、无 NUL、无 CRLF、无孤立 CR。
+- `.gitattributes` 的改动只对**下一次检出**生效：已经存在的旧工作副本不会被自动改写，每台机器/每个工作区要把**还停在 CRLF 的工作副本先删掉再检出**（本卡钉住的是这 4 个：`.gitignore`、`icon.svg`、`package.json`、`package-lock.json`；更早的检出里可能不止这 5 个，下面的命令会自己列全）。注意：单独跑 `git checkout -- <文件>` **不会生效**（`git checkout -f --`、`git restore --`、`git checkout-index -f --` 同样不会）——归一化后工作副本与索引内容等价，git 认为不需要重写文件；实测 `icon.svg` 是 607 字节，删掉再检出才落成 601 字节，差的正是 6 个 CRLF 的 `\r`。可直接复制（PowerShell，每个检出各跑一次，先确认列出的文件上没有你自己的未提交改动）：
   `git ls-files --eol | Select-String 'w/crlf' | ForEach-Object { $_.Line.Split([char]9)[1] } | ForEach-Object { Remove-Item -LiteralPath $_; git checkout -- $_ }`
   重检出的目的**不是**消除 diff：属性生效**之后** `git status` / `git diff` 本来就是干净的（CRLF 工作副本经归一化后与索引等价，实测那 5 个文件 `git diff` 为空），重检出是为了把这些文件的**字节**换成 LF，好让 `npm publish` 之类直接按字节读工作副本的工具拿到 LF。历史上那种「整文件噪声 diff」是属性生效**之前**（索引里存的就是 CRLF）的症状。
 - 产物写坏了怎么修，按三种情况分：① 行尾（工作副本是 CRLF）——跑一次 `node scripts/build-client.mjs` 就归一回 LF；② UTF-8 BOM、③ UTF-16——构建**修不了**编码，会直接报 `client.js 不是 UTF-8 文本（检测到 … BOM）`，要用 `git restore -- client.js` 从 git 取回快照（或手动转成无 BOM 的 UTF-8）再重跑构建。发现方式都是 `npm test` 里 `test/encoding.test.mjs` 那条约红；`.gitattributes` 生效之前就已检出的旧工作副本会先红一次，跑一次构建或 `git restore` 即自愈。本卡之后 `git restore -- client.js` 是安全的（`eol=lf` 让它落成 LF）；历史上出现整文件噪声 diff 是因为当时没有这条规则。
@@ -451,7 +493,7 @@ node scripts/sync-esp-log.mjs
 node scripts/bench-stream-backpressure.mjs
 ```
 
-调试正在运行的插件（地址与 token 在 `%LOCALAPPDATA%\dsh-serial-log\cli-<pid>-*.json`；老宿主仍在 `%TEMP%\dsh-serial-log-cli.json`）：
+调试正在运行的主机（地址与 token 在 `%LOCALAPPDATA%\skylight-cli\cli-<pid>-*.json`；老宿主仍在 `%TEMP%\skylight-cli.json`）：
 
 ```powershell
 node scripts/serial-cli.mjs status --dsh-session <session-id>
@@ -476,7 +518,7 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 ## 兼容性与已知限制
 
 - 主要面向 Windows 10/11 x64；非 Windows 有基本分支处理但未做验收。
-- `@local/dsh-serial-log` 是内部包名；`pane_*` 工具重命名尚未落地，当前 Agent 工具名见上表。
+- `@local/skylight` 是内部包名；`pane_*` 工具重命名尚未落地，当前 Agent 工具名见上表。
 - `parity-guard`（规则化的放行 / 拦截引擎）仍是路线图项；当前由 Host 侧作用域与参数校验承担同等职责。
 - 硬件验收矩阵（ESP32-S3 双 USB、C3、CP2102、CH340、FTDI、Windows 10/11、热插拔、1 MB/s 长稳）尚未全部跑完。
 - 二进制录制与 panic 地址解码未启用。
@@ -485,6 +527,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1543 条**（`npm test` 全量：1538 通过、0 失败、5 跳过；跳过项为 4 条 `@real-device`/`@real-ssh` 真实设备环境用例 + 1 条 `0600` 权限用例）。
+**v0.4.0** · 自动化测试 **1649 条**（`npm test` 全量：1629 通过、10 跳过；10 条失败为既有环境基线项，与本次改名无关）。
 
-串口工作台与 SSH 共享终端路径均已实现：插件外壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录（含 MCP 工具）、MCP `serial_read` 事件视图（可选 `include` 裁剪）与 `serial_wait` presence 等待、原始 RX 字节落盘与 `serial_raw_read` 分页导出（显式 `mode:"file"` 回宿主本地路径）、显式 `project` 项目归属、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。
+串口工作台与 SSH 共享终端路径均已实现：独立桌面壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录（含 MCP 工具）、MCP `serial_read` 事件视图（可选 `include` 裁剪）与 `serial_wait` presence 等待、原始 RX 字节落盘与 `serial_raw_read` 分页导出（显式 `mode:"file"` 回宿主本地路径）、显式 `project` 项目归属、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

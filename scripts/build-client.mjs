@@ -264,7 +264,7 @@ const CLOSE = '    // @client-src:end';
  *
  * 壳没有 DSH 的模块加载器：`window.__ModuleLoader__` 由这个外壳自己装上，`factory` 的
  * `require` 只回答一个 `react`（没装 React 时用最小的叉形兜底，让页面至少画得出来）。
- * 渲染层到主机的路只有一条——`window.ioWorkbench`（`shell/preload.mjs` 暴露）交给
+ * 渲染层到主机的路只有一条——`window.skylight`（`shell/preload.mjs` 暴露）交给
  * `client-src/lib/transport.js`，壳主进程再把 `rpc/events/stream` 转发给 `shell/bridge.mjs`；
  * 这里不许出现 URL、令牌或 fetch。
  *
@@ -349,7 +349,7 @@ export const CLIENT_LOADER = String.raw`(function installShellLoader() {
 
   function shellStart(entry) {
     const plugin = entry.factory(requireFor(window.requireForIoWorkbench));
-    const seam = window.ioWorkbench;
+    const seam = window.skylight;
     const shellMode = seam !== null && typeof seam === 'object' && typeof seam.connect === 'function';
     // 渲染层到主机的唯一接缝：模型只认 rpc/events/stream，壳主进程决定它们怎么走。
     // kernel 是接缝内核（preload 的 connect 结果）；装配处（手写半）用它建

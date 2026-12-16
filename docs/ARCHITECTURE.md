@@ -197,7 +197,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 
 ### MCP 显式项目（K3）
 
-MCP 面**不推导默认项目**：12 个工具的 `inputSchema` 都由 `withProject` 把必填 `project` 放第一位（复用 L0 `projectKeyProblem`：trim 1..512、拒绝 `__proto__`/`constructor`/`prototype`、不做路径规范化）；工具不暴露 `projectKey`/`agent`/`scope`，`rpcRequest` 把 `project` 映射为 `params.projectKey` 并剥掉身份字段。Host 不把客户端自报的 `projectKey` 当授权：`/client/register` 的 `kind:'mcp'` 必须带合法项目（否则 400 `session/validation-failed`），`/rpc` 与 `/mcp` 的 `mcp` 调用必须是项目级令牌（`scope.level === 'project'`）且 `params.projectKey` 提示与令牌绑定逐字一致，否则 `session/scope-required`。Proxy 从工具参数取 `project`，用 root token 按项目调 `/client/register` 换项目级令牌（按 URL+项目缓存、in-flight 去重、LRU 32、401/重启清空重注册一次），root token 绝不用于 `/rpc`；可选 `--allow-project` / `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 逐字白名单。`uncategorized` 仅作 shell/CLI 等非 MCP 入口的兼容默认保留。
+MCP 面**不推导默认项目**：12 个工具的 `inputSchema` 都由 `withProject` 把必填 `project` 放第一位（复用 L0 `projectKeyProblem`：trim 1..512、拒绝 `__proto__`/`constructor`/`prototype`、不做路径规范化）；工具不暴露 `projectKey`/`agent`/`scope`，`rpcRequest` 把 `project` 映射为 `params.projectKey` 并剥掉身份字段。Host 不把客户端自报的 `projectKey` 当授权：`/client/register` 的 `kind:'mcp'` 必须带合法项目（否则 400 `session/validation-failed`），`/rpc` 与 `/mcp` 的 `mcp` 调用必须是项目级令牌（`scope.level === 'project'`）且 `params.projectKey` 提示与令牌绑定逐字一致，否则 `session/scope-required`。Proxy 从工具参数取 `project`，用 root token 按项目调 `/client/register` 换项目级令牌（按 URL+项目缓存、in-flight 去重、LRU 32、401/重启清空重注册一次），root token 绝不用于 `/rpc`；可选 `--allow-project` / `SKYLIGHT_ALLOWED_PROJECTS`（旧名 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 兼容回退）逐字白名单。`uncategorized` 仅作 shell/CLI 等非 MCP 入口的兼容默认保留。
 
 ### 新增一个 SSH 失败码
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Local CLI for the IO Workbench serial proxy.
+ * Local CLI for the Skylight serial proxy.
  *
  * Agent-written background scripts use this instead of opening a COM port:
  * every open/close/read/tail/write/status/flash operation is executed by the
@@ -9,7 +9,7 @@
  * Endpoint discovery: the plugin writes one fixed-location file per host instance
  * (`cli-<pid>-<token prefix>.json`, { url, token, pid }) under the user's data
  * directory, plus a copy of the first instance's file in the temp directory for
- * older CLIs; older hosts still write dsh-serial-log-cli.json into the temp
+ * older CLIs; older hosts still write skylight-cli.json into the temp
  * directory and remain supported.
  * Override with DSH_SERIAL_CLI_URL and DSH_SERIAL_CLI_TOKEN.
  *
@@ -22,6 +22,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isInstanceDiscoveryFileName, isProcessAlive, probeHostHealth, resolveStableDiscoveryDirectory, stripAnsi } from '../host/serial-cli-bridge.js';
+import { migrateLauncherPrefs, resolveLauncherPrefsFile } from '../app/migrate.mjs';
 
 const DEFAULT_TAIL_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const MAX_TAIL_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
@@ -29,7 +30,7 @@ const DEFAULT_LAUNCH_WAIT_SECONDS = 60;
 const LAUNCH_POLL_MS = 100;
 const HEALTH_TIMEOUT_MS = 1500;
 const APP_NAME = 'DeepSeek Harness';
-const DISCOVERY_NAME = 'dsh-serial-log-cli.json';
+const DISCOVERY_NAME = 'skylight-cli.json';
 const KNOWN_ACTIONS = ['status', 'open', 'close', 'read', 'write', 'ssh-open', 'ssh-write', 'ssh-exec', 'tail', 'flash'];
 const USAGE = 'usage: serial-cli.mjs <status|open|close|read|write|ssh-open|ssh-write|ssh-exec|tail|flash|host status|open|remember> [--flag value]';
 const SELF_PATH = fileURLToPath(import.meta.url);
@@ -111,7 +112,7 @@ function instanceDiscoveryFiles(directory = resolveStableDiscoveryDirectory()) {
 /**
  * 接头文件的候选位置。
  *
- * 固定目录（`%LOCALAPPDATA%\dsh-serial-log\`，其它平台见 `resolveStableDiscoveryDirectory`）
+ * 固定目录（`%LOCALAPPDATA%\skylight-cli\`，其它平台见 `resolveStableDiscoveryDirectory`）
  * 排第一：宿主写在那里，跟 TEMP 是否被重定向无关，工人沙箱也照样读得到；目录里每个
  * 实例一份，逐个判活。后面的临时目录候选是给**还没升级的宿主**留的——老宿主仍按
  * os.tmpdir() 写，照样能用。
@@ -133,11 +134,27 @@ function discoveryCandidates() {
 function prefsFile() {
   const override = process.env.DSH_SERIAL_LAUNCHER_PREFS;
   if (typeof override === 'string' && override.trim() !== '') return override;
-  if (process.platform === 'win32') {
-    const base = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
-    return path.join(base, 'dsh-serial-log', 'launcher.json');
+  return resolveLauncherPrefsFile({ env: process.env });
+}
+
+/** 读取偏好前先跑同一份迁移（旧 `dsh-serial-log/launcher.json` → `skylight-cli/launcher.json`）；失败只告警。 */
+let launcherPrefsMigration = null;
+function migrateLauncherPrefsOnce() {
+  const override = process.env.DSH_SERIAL_LAUNCHER_PREFS;
+  if (typeof override === 'string' && override.trim() !== '') return Promise.resolve(null);
+  if (launcherPrefsMigration === null) {
+    launcherPrefsMigration = migrateLauncherPrefs({
+      env: process.env,
+      warn: (message) => {
+        try {
+          process.stderr.write(`${message}\n`);
+        } catch {
+          // 写 stderr 失败也不能阻断 CLI。
+        }
+      },
+    }).catch(() => null);
   }
-  return path.join(os.homedir(), '.dsh-serial-log', 'launcher.json');
+  return launcherPrefsMigration;
 }
 
 function readPrefs() {
@@ -242,7 +259,7 @@ function hostNotRunning(action) {
     error: 'host-not-running',
     action,
     // 规矩得跟着产物走：AGENTS.md 不入库，这段文案是 Agent 一定拿得到的载体。
-    prompt: `Agent 想用串口插件（${action}），但桌面端宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 ${LAUNCH_COMMAND}；不要自己决定启动。`,
+    prompt: `Agent 想用 Skylight（${action}），但桌面端宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 ${LAUNCH_COMMAND}；不要自己决定启动。`,
     canLaunch: ['desktop'],
     launchCommand: LAUNCH_COMMAND,
   };
@@ -599,6 +616,7 @@ async function tail(endpoint, flags) {
 }
 
 async function main() {
+  await migrateLauncherPrefsOnce();
   const { command, sub, flags } = parseArgs(process.argv.slice(2));
   if (command === 'host') return hostCommand(sub, flags);
   // 拼错的命令不许被「宿主没开」掩盖成 3：那会让 Agent 去问 owner 要不要开桌面端（评审 S4）。

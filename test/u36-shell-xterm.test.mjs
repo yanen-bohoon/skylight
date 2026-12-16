@@ -3,7 +3,7 @@
 // 壳是 file:// 页面，没有 DSH 宿主的 `/serialLog/vendor/*` HTTP 路由。这里守三件事：
 //   1. 四个 vendored 文件真的在仓库里、与安装的 npm 包逐字节一致、ESM 真能 import；
 //   2. 四个路径只差一个基址：插件默认仍是 `/serialLog/vendor/*`，壳侧用注入的
-//      `window.ioWorkbench.assets.vendorBase` 解析成同源绝对 URL（两种解析器都能用）；
+//      `window.skylight.assets.vendorBase` 解析成同源绝对 URL（两种解析器都能用）；
 //   3. CSP 只为同源样式放宽 `style-src 'self'`，脚本仍 'self'、连接仍 'none'。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -44,7 +44,7 @@ function withoutDom(run) {
 
 function withShellSeam(vendorBase, baseUri, run) {
   return withoutDom(() => {
-    globalThis.window = { ioWorkbench: { assets: { vendorBase } } };
+    globalThis.window = { skylight: { assets: { vendorBase } } };
     globalThis.document = { baseURI: baseUri };
     return run();
   });

@@ -394,8 +394,8 @@ export function mcpError(error) {
   return mapped;
 }
 
-/** MCP `initialize` 的 serverInfo：名字不变，版本随 v3 升到 0.3.0。 */
-export const SERVER_INFO = Object.freeze({ name: 'dsh-pane-serial', version: MCP_SERVER_VERSION });
+/** MCP `initialize` 的 serverInfo：改名 Skylight 后名字为 `skylight`，版本随 v3 升到 0.3.0。 */
+export const SERVER_INFO = Object.freeze({ name: 'skylight', version: MCP_SERVER_VERSION });
 
 export const PROTOCOL_VERSIONS = MCP_PROTOCOL_VERSIONS;
 

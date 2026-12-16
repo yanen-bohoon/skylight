@@ -78,7 +78,7 @@
 
   function shellStart(entry) {
     const plugin = entry.factory(requireFor(window.requireForIoWorkbench));
-    const seam = window.ioWorkbench;
+    const seam = window.skylight;
     const shellMode = seam !== null && typeof seam === 'object' && typeof seam.connect === 'function';
     // 渲染层到主机的唯一接缝：模型只认 rpc/events/stream，壳主进程决定它们怎么走。
     // kernel 是接缝内核（preload 的 connect 结果）；装配处（手写半）用它建
@@ -157,7 +157,7 @@
 })();
 
 window.__ModuleLoader__.load({
-  id: '@local/dsh-serial-log',
+  id: '@local/skylight',
   factory(require) {
     // @client-src:host/project-scope
     /**
@@ -344,15 +344,15 @@ window.__ModuleLoader__.load({
     }
     // @client-src:end
     // @client-src:lib/i18n
-    // Locale dictionaries for the dsh-pane Client.
+    // Locale dictionaries for the Skylight Client.
     //
     // Every user-facing string lives here. `client.js` keeps the plugin shell and
     // the composition; these dictionaries arrive through the `lib/i18n` generated
     // region (see scripts/build-client.mjs and docs/ARCHITECTURE.md).
 
     const zh = {
-      panel: 'dsh-pane',
-      title: 'dsh-pane',
+      panel: 'Skylight',
+      title: 'Skylight',
       portsHeading: '可用端口',
       refreshPorts: '刷新端口',
       refreshing: '正在刷新端口…',
@@ -946,8 +946,8 @@ window.__ModuleLoader__.load({
     };
 
     const en = {
-      panel: 'dsh-pane',
-      title: 'dsh-pane',
+      panel: 'Skylight',
+      title: 'Skylight',
       portsHeading: 'Available ports',
       refreshPorts: 'Refresh ports',
       refreshing: 'Refreshing ports…',
@@ -1570,7 +1570,7 @@ window.__ModuleLoader__.load({
 
     const NS = 'serialLog';
 
-    const TAB_ID = '@local/dsh-serial-log/serial-log';
+    const TAB_ID = '@local/skylight/serial-log';
 
     const FALLBACK_TRANSLATE = (key, params) => {
       const template = en[key] ?? key;
@@ -1644,7 +1644,7 @@ window.__ModuleLoader__.load({
     const HOST_LISTEN_PORT = 0;
 
     /** `/rpc` 的令牌请求头；WS 不能用自定义头，只能 `?token=`（§4.1）。 */
-    const TOKEN_HEADER = 'x-io-workbench-token';
+    const TOKEN_HEADER = 'x-skylight-token';
     const TOKEN_QUERY = 'token';
 
     /** `client.kind` 的全部取值；它只用于分类，不隐含任何权限（§4.1）。 */
@@ -2471,7 +2471,7 @@ window.__ModuleLoader__.load({
     // Vendored xterm.js assets. In DSH the Host serves them at `/serialLog/vendor/*`
     // (`host/xterm-assets.js`); the standalone shell has no HTTP origin, so it ships
     // a same-origin copy under `shell/vendor/xterm/` and injects that base through
-    // the shell seam (`window.ioWorkbench.assets.vendorBase`). Plugin paths must not
+    // the shell seam (`window.skylight.assets.vendorBase`). Plugin paths must not
     // change — U36.
 
     const XTERM_VENDOR_BASE = '/serialLog/vendor';
@@ -2488,8 +2488,8 @@ window.__ModuleLoader__.load({
      * exact route stays the default and is used verbatim.
      */
     function xtermVendorBase() {
-      const shellWire = typeof window !== 'undefined' && window.ioWorkbench !== null && typeof window.ioWorkbench === 'object'
-        ? window.ioWorkbench
+      const shellWire = typeof window !== 'undefined' && window.skylight !== null && typeof window.skylight === 'object'
+        ? window.skylight
         : null;
       const injected = shellWire !== null && shellWire.assets !== null && typeof shellWire.assets === 'object'
         ? shellWire.assets.vendorBase
@@ -2685,10 +2685,10 @@ window.__ModuleLoader__.load({
       pollCurrentSession: () => Promise.resolve(null),
       reloadStream: () => false,
       getAiSummary: () => [
-        'dsh-pane AI Summary',
+        'Skylight AI Summary',
         'session: none',
         'noActiveSession: true',
-        'message: No active session (无活动会话). 请先在 dsh-pane 连接串口或使用 SSH 登录 / Connect a serial port or use SSH login in dsh-pane first.',
+        'message: No active session (无活动会话). 请先在 Skylight 连接串口或使用 SSH 登录 / Connect a serial port or use SSH login in Skylight first.',
         'visibleLines: 0',
         'storedLines: 0',
         'droppedLines: 0',
@@ -2828,7 +2828,7 @@ window.__ModuleLoader__.load({
       copySelectedText: () => '',
       copyText: () => '',
       getAiSummary: () => [
-        'dsh-pane AI Summary',
+        'Skylight AI Summary',
         'status: no-session',
         'noActiveSession: true',
       ].join('\n'),
@@ -11492,7 +11492,7 @@ window.__ModuleLoader__.load({
           ? null
           : record.reconnectAttempt ?? null;
         const header = [
-          'dsh-pane AI Summary',
+          'Skylight AI Summary',
           `status: ${record === null ? 'no-session' : record.state || 'unknown'}`,
           `session: ${record === null ? 'none' : (record.transport === 'ssh' ? record.label : record.path) || record.id}`,
           `port: ${record === null ? 'none' : (record.transport === 'ssh' ? `${record.host}:${record.port}` : record.path) || 'none'}`,
@@ -11526,7 +11526,7 @@ window.__ModuleLoader__.load({
         ];
         if (record === null) {
           header.push('noActiveSession: true');
-          header.push('message: No active session (无活动会话). 请先在 dsh-pane 连接串口或使用 SSH 登录 / Connect a serial port or use SSH login in dsh-pane first.');
+          header.push('message: No active session (无活动会话). 请先在 Skylight 连接串口或使用 SSH 登录 / Connect a serial port or use SSH login in Skylight first.');
           return header.join('\n');
         }
         const lines = visibleLines(record);
@@ -14447,7 +14447,7 @@ window.__ModuleLoader__.load({
         focusable: false,
         style: { display: 'block', flex: '0 0 auto', opacity: active ? 1 : 0.85 },
       },
-        // dsh-pane: a pane of glass with a signal on one side and a human cursor
+        // Skylight: a pane of glass with a signal on one side and a human cursor
         // on the other. The plugin icon carries the fine scale marks; at tab size
         // they would only turn into noise.
         h('rect', { x: 2.6, y: 4.2, width: 18.8, height: 15.6, rx: 3.2, fill: 'none' }),
@@ -25683,7 +25683,7 @@ window.__ModuleLoader__.load({
           return model.open({ entry });
         },
 
-        /** 窗口 × 的入口（主进程序经 `io-workbench:window` 交过来）。 */
+        /** 窗口 × 的入口（主进程序经 `skylight:window` 交过来）。 */
         windowClose,
 
         /**
@@ -26280,7 +26280,7 @@ window.__ModuleLoader__.load({
 
     /**
      * U29：P6 关闭主机的装配（模块级一份）。⏻ 与窗口 × 进的是**同一份**状态机——窗口 × 由
-     * `shell/main.mjs`（U24 钩子）决定成「一起关」之后，经 preload 的 `io-workbench:window`
+     * `shell/main.mjs`（U24 钩子）决定成「一起关」之后，经 preload 的 `skylight:window`
      * 通道把同一个入口交过来。
      *
      * 两个本机出口都走 preload 的窗口命令，**不走** `/rpc`：关窗口与最小化不是主机动作。

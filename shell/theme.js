@@ -63,7 +63,7 @@
    */
   function syncTitleBar() {
     try {
-      var api = window.ioWorkbench;
+      var api = window.skylight;
       if (api !== null && api !== undefined && typeof api.titleBarTheme === 'function') {
         api.titleBarTheme(resolved);
       }

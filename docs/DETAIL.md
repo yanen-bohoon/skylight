@@ -1,18 +1,18 @@
-# dsh-pane
+# Skylight（明窗）
 
 **Every device operation, in plain sight. / 设备操作，全程可见。**
 
-dsh-pane is a DSH bundle that adds a **dsh-pane** tab to the right sidebar and a compact header utility button in the conversation title bar. It unifies local serial ports and SSH remote-login sessions in one session list. The button sits with the right-sidebar controls and opens the tab; there is no left-sidebar "more" entry.
+Skylight（明窗） is a standalone device workbench for local serial ports and SSH remote-login sessions, with a built-in MCP server. Its desktop shell (Electron) presents the panel in a sidebar with a compact header utility button; the panel unifies local serial ports and SSH remote-login sessions in one session list. The sidebar entry opens the panel; there is no left-sidebar "more" entry.
 
 ## UI
 
-The right-sidebar panel is a multi-session workbench: a collapsible left rail lists serial and SSH sessions in one mixed accordion; each card carries an Agent/Human/External origin badge and collapses after a successful connection. **History** beside **+** opens reusable past sessions, and the settings panel controls session scope (all sessions or the current project). The right side has terminal tabs, single / side-by-side / stacked pane layouts, a terminal-internal one-row composer for serial, an inline CLI mode for all sessions, and a per-pane fixed action bar. SSH sessions are ordinary cards in the same session list, not a separate SSH list. All colors use DSH theme aliases, so light and dark modes follow the host theme; no external images or fonts are loaded.
+The right-sidebar panel is a multi-session workbench: a collapsible left rail lists serial and SSH sessions in one mixed accordion; each card carries an Agent/Human/External origin badge and collapses after a successful connection. **History** beside **+** opens reusable past sessions, and the settings panel controls session scope (all sessions or the current project). The right side has terminal tabs, single / side-by-side / stacked pane layouts, a terminal-internal one-row composer for serial, an inline CLI mode for all sessions, and a per-pane fixed action bar. SSH sessions are ordinary cards in the same session list, not a separate SSH list. All colors use theme aliases, so light and dark modes follow the shell theme; no external images or fonts are loaded.
 
 ## Current status
 
 This release (v0.4.0) provides port discovery, multiple concurrent serial sessions, serial transmit (text/HEX), bounded raw logging, ESP-IDF parsing, filters/search/copy, settings persistence, read-only AI log access, AI session connection parity, no-approval serial flashing, intermittent-device presence handling, and shared SSH remote-login sessions:
 
-- an installable DSH bundle with a Host half and a Client half;
+- a standalone desktop workbench (Electron shell) plus a Host process and a client bundle;
 - an empty state with connection guidance when no serial ports are available;
 - a refreshable list of COM ports with VID, PID, serial number, PNP device ID, stable identity, and native-USB/UART-bridge/unknown classification;
 - multiple concurrent serial sessions, each with independent logs, tabs, streams, and per-pane controls;
@@ -36,7 +36,7 @@ This release (v0.4.0) provides port discovery, multiple concurrent serial sessio
 - `serial_raw_read` (action `serial.raw.read`) paging the raw RX byte file (`raw.bin`) by **file offset** (`byteOffset` ≥ 0, `maxBytes` 1..1048576) with an opaque `raw://<sessionId>/raw.bin` fileRef, `nextOffset`/`eof`, loss counters (`streamBytes`/`persistedBytes`/`lostBytes`/`lostChunks`/`gaps`), active and closed sessions resolved only through the project scope, and no client-supplied paths; the default `mode:"base64"` response and every error never contain host absolute paths, while an explicit `mode:"file"` returns host-local absolute `paths` (`rawBin`/`rawIndex`/`rawMeta`) for a local agent to read the files directly with zero MCP payload bytes; and
 - a **Copy AI summary** action in the panel.
 
-Port discovery is **read-only**. The plugin enumerates ports and does not write during discovery. For each connected session it opens only the selected port, reads its byte stream, and writes only when the human explicitly submits a composer/CLI payload or a flash operation runs. Manual **Disconnect** stops automatic reconnect and releases the port. Binary recording and panic address decoding are **not enabled** in this version.
+Port discovery is **read-only**. Skylight enumerates ports and does not write during discovery. For each connected session it opens only the selected port, reads its byte stream, and writes only when the human explicitly submits a composer/CLI payload or a flash operation runs. Manual **Disconnect** stops automatic reconnect and releases the port. Binary recording and panic address decoding are **not enabled** in this version.
 
 ## Intermittent devices
 
@@ -52,23 +52,23 @@ Deep-sleep senders that disappear from USB are supported as an expected state, n
 
 ## Usage
 
-Install and enable the bundle in DSH, then click the dsh-pane header button beside the right-sidebar controls (or open the **dsh-pane** tab in the right sidebar). Use **Refresh ports** after connecting or removing a device. Click **+** in the rail to open the new-session card, then choose **COM port** (from detected ports only) or **SSH remote login**. Select a port, choose the baud rate for a UART bridge, and click **Connect**. For human SSH login, provide an identity file or an optional password; the password is held in memory for that live session only and is never persisted. Use the filter bar, raw/parsed toggle, search, copy/save, pause, clear, and settings controls as needed. **History** beside **+** opens past sessions. Keyboard shortcuts include `Ctrl/Cmd+K` (search), `Ctrl/Cmd+Shift+P` (pause/resume), `Ctrl/Cmd+Shift+L` (clear), `Ctrl/Cmd+S` (save), and `Ctrl/Cmd+Enter` (connect/disconnect).
+Start the standalone workbench (`npm start`), then click the Skylight header button beside the sidebar controls (or open the **Skylight** panel in the sidebar). Use **Refresh ports** after connecting or removing a device. Click **+** in the rail to open the new-session card, then choose **COM port** (from detected ports only) or **SSH remote login**. Select a port, choose the baud rate for a UART bridge, and click **Connect**. For human SSH login, provide an identity file or an optional password; the password is held in memory for that live session only and is never persisted. Use the filter bar, raw/parsed toggle, search, copy/save, pause, clear, and settings controls as needed. **History** beside **+** opens past sessions. Keyboard shortcuts include `Ctrl/Cmd+K` (search), `Ctrl/Cmd+Shift+P` (pause/resume), `Ctrl/Cmd+Shift+L` (clear), `Ctrl/Cmd+S` (save), and `Ctrl/Cmd+Enter` (connect/disconnect).
 
 The **Copy AI summary** button produces a bounded, human-readable excerpt for pasting into an AI conversation. The Agent `serial_log` tool exposes the same read-only semantics directly to the model.
 
 ## Serial access and privacy
 
-Port discovery reads local device metadata through the operating system's serial-port enumeration. When you connect, the plugin opens only the port you selected on the machine running DSH and reads its byte stream to display logs. DTR and RTS are held low during open to avoid resetting the board. Serial data stays on the local machine unless you explicitly save or share it; the plugin does not upload serial data to a network service. Settings use local browser storage, not a network service. The plugin runs with the same local user permissions as DSH. Install third-party bundles only from sources you trust.
+Port discovery reads local device metadata through the operating system's serial-port enumeration. When you connect, Skylight opens only the port you selected on the local machine and reads its byte stream to display logs. DTR and RTS are held low during open to avoid resetting the board. Serial data stays on the local machine unless you explicitly save or share it; Skylight does not upload serial data to a network service. Settings use local browser storage, not a network service. Skylight runs with the same local user permissions as the current user.
 
 ## AI boundary
 
-The `serial_log` tool is read-only: it never opens, closes, reconnects, or writes a serial port. It returns bounded excerpts with session/port/time-range/truncated/dropped metadata; the full log stays in the plugin buffer. Writing is a separate `serial_session` action: it reuses an existing session (never opens a port), records `source: 'agent'`, and is visible to the human in the shared buffer. Hardware connection and flashing remain shared human/AI actions through `serial_session open` and `serial_flash`.
+The `serial_log` tool is read-only: it never opens, closes, reconnects, or writes a serial port. It returns bounded excerpts with session/port/time-range/truncated/dropped metadata; the full log stays in the workbench buffer. Writing is a separate `serial_session` action: it reuses an existing session (never opens a port), records `source: 'agent'`, and is visible to the human in the shared buffer. Hardware connection and flashing remain shared human/AI actions through `serial_session open` and `serial_flash`.
 
 `serial_flash` can prepare a probe/plan, and `flash`/`erase` run directly with the same rights as a human; there is no approval prompt. The Host temporarily suspends the same logical session, streams esptool output into the same log buffer with a `flash` source marker, and resumes the session in a `finally` path. The human panel stays open and observes the same session throughout; AI and human read the same buffer. AI never opens a separate COM port. Firmware must be one raw `.bin` image with an explicit `offset` (no `.elf`/`.hex`, no merging or offset inference). `verify` defaults to true; `verify:false` appends `--no-verify` to esptool and reports `verification:"skipped"` (an esptool without that flag fails `flash/invalid-plan`). There is no separate Host reset option: esptool's default reset runs after `flash`/`erase`, then the Host reopens the shared session. The MCP `serial_flash` tool uses the same parameters from `host/flash-parameters.js`, requires `project`, and returns `{ok:true, ...flashResult}`.
 
 `serial_read` keeps its existing fields and adds `events`: one event per returned line (`events.length === lineCount`), using the same line cursor space as `nextCursor`; it also adds a `raw` summary (`available`/`fileRef`/`streamBytes`/`persistedBytes`/`lostBytes`/`lostChunks`/`gaps`, or `available:false` + `reason`) that must agree with `serial_raw_read`. Optional `include` (`"text"`/`"events"`/`"both"`, default `"both"`) trims only at the response edge: `"text"` omits `events`, `"events"` omits the top-level `text` (each `events[].text` stays), and `"both"` is the unchanged old response; invalid values fail with `tool/invalid-arguments` at the MCP tool and `session/validation-failed` at the action. `serial_raw_read` defaults to `mode:"base64"`; an explicit `mode:"file"` returns no base64 bytes but host-local absolute `paths` (`rawBin`/`rawIndex`/`rawMeta`) plus the same counters, for a local agent to read the files directly. Host paths appear only with an explicit `mode:"file"`; the default/base64 response and every error message never contain them. `serial_wait` uses a separate presence-event cursor (`event.cursor`, starting at 1 per session, independent of log lines), and its `afterCursor` must come from a previous `serial_wait` result rather than `serial_read.nextCursor`. Presence events are recorded on state transitions only (`connected`→online, offline states→offline, `ambiguous`→ambiguous, flashing/resuming→suspended) and never append text lines. Every MCP tool requires an explicit `project` key; the proxy exchanges it for a project-scoped token via `/client/register`, and the Host rejects missing or mismatched `mcp` project hints with `session/scope-required`. `uncategorized` remains only as the non-MCP (shell/CLI) compatibility default.
 
-`ssh_terminal` follows the same no-approval, equal-rights rule for SSH only. It opens a persistent remote-login session with key/agent authentication, writes with `source:'agent'`, and can interrupt/close it. `snapshot` and `read` (default `mode:"screen"`) return a bounded headless-screen view (visible rows, cursor, dimensions, `altScreen`, `title`) from the same `SshTerminalSession` that feeds the human xterm.js view; `read` with `mode:"transcript"` returns the shared bounded line log. AI never opens a second SSH connection. The human uses the same Host session through the dsh-pane rail/tabs; a human-opened session may authenticate with an identity file or an in-memory password. The transcript holds remote output only; human and agent input is recorded as a separate event list and returned with the archive, so who typed what stays auditable. There is no local shell/local PTY path.
+`ssh_terminal` follows the same no-approval, equal-rights rule for SSH only. It opens a persistent remote-login session with key/agent authentication, writes with `source:'agent'`, and can interrupt/close it. `snapshot` and `read` (default `mode:"screen"`) return a bounded headless-screen view (visible rows, cursor, dimensions, `altScreen`, `title`) from the same `SshTerminalSession` that feeds the human xterm.js view; `read` with `mode:"transcript"` returns the shared bounded line log. AI never opens a second SSH connection. The human uses the same Host session through the Skylight rail/tabs; a human-opened session may authenticate with an identity file or an in-memory password. The transcript holds remote output only; human and agent input is recorded as a separate event list and returned with the archive, so who typed what stays auditable. There is no local shell/local PTY path.
 
 ## Limitations
 
@@ -79,25 +79,25 @@ The `serial_log` tool is read-only: it never opens, closes, reconnects, or write
 - Human SSH login supports key/agent authentication and an optional in-memory password; the password is never written to settings or logs. The AI `ssh_terminal` tool remains key/agent only: it never supplies a password, so no interactive prompt is exposed to model calls.
 - SSH host keys use the Host's own verifier with a `dev-auto` policy: first contact records the SHA256 fingerprint, a matching fingerprint passes, and a changed fingerprint is accepted and published as an `ssh/host-key-auto-updated` event. `strict` rejects a changed fingerprint instead. This is independent of `~/.ssh/known_hosts`.
 - Every SSH session keeps a bounded line transcript and a headless xterm screen (visible rows, cursor, altScreen, title). The screen represents vim/htop/less and backs both the human xterm.js view and AI `snapshot`; the transcript backs `read` with `mode:"transcript"` and flattens full-screen TUIs.
-- The target platform is Windows 10/11 x64 with a **standalone Host process**: `node app/main.mjs` owns serial/SSH/log/audit behind loopback HTTP + WebSocket, AI clients reach it through the stdio proxy (`mcp/proxy.mjs` → `POST /rpc`), and `shell/main.mjs` is the Electron shell that discovers or spawns that host. DSH Desktop is no longer a prerequisite; the Electron runtime for the shell is a devDependency (`npx electron shell/main.mjs`). The legacy DSH plugin entry (`index.js`) remains supported.
+- The target platform is Windows 10/11 x64 with a **standalone Host process**: `node app/main.mjs` owns serial/SSH/log/audit behind loopback HTTP + WebSocket, AI clients reach it through the stdio proxy (`mcp/proxy.mjs` → `POST /rpc`), and `shell/main.mjs` is the Electron shell that discovers or spawns that host. DSH Desktop is no longer a prerequisite; the Electron runtime for the shell is a devDependency (`npx electron shell/main.mjs`). The legacy DSH plugin entry (`index.js`) has been retired.
 
 ---
 
-# dsh-pane
+# Skylight（明窗）
 
 **Every device operation, in plain sight. / 设备操作，全程可见。**
 
-dsh-pane 是一个 DSH bundle：它在右侧栏添加「dsh-pane」标签，把本机串口与 SSH 远程登录会话整合进同一个会话列表，并在会话标题栏右侧栏控件旁添加一个紧凑入口按钮；不使用左侧栏「更多」里的入口。
+Skylight（明窗）是独立的设备工作台：提供本机串口与 SSH 远程登录会话以及内置 MCP 服务器。桌面壳（Electron）在侧栏呈现面板，并在标题栏添加紧凑入口按钮；面板把本机串口与 SSH 远程登录会话整合进同一个会话列表。侧栏入口打开面板；不使用左侧栏「更多」里的入口。
 
 ## 界面
 
-面板采用多会话工作台：左侧可收起会话列表，串口与 SSH 会话手风琴式混合排列；每张卡片带 Agent / Human / External 来源徽标，连接成功后自动收起。**+** 旁的历史按钮打开可复用的历史会话，设置面板控制会话范围（全部会话或当前项目）。右侧是终端标签、单终端/左右/上下分栏、串口终端内单行发送栏、所有会话可用的内联命令行模式和每个 pane 固定的操作条。SSH 不是单独列表，而是同一会话列表中的普通卡片。所有颜色使用 DSH theme alias，自动跟随浅色/深色主题；不加载外部图片或字体。
+面板采用多会话工作台：左侧可收起会话列表，串口与 SSH 会话手风琴式混合排列；每张卡片带 Agent / Human / External 来源徽标，连接成功后自动收起。**+** 旁的历史按钮打开可复用的历史会话，设置面板控制会话范围（全部会话或当前项目）。右侧是终端标签、单终端/左右/上下分栏、串口终端内单行发送栏、所有会话可用的内联命令行模式和每个 pane 固定的操作条。SSH 不是单独列表，而是同一会话列表中的普通卡片。所有颜色使用主题别名，自动跟随壳的浅色/深色主题；不加载外部图片或字体。
 
 ## 当前状态
 
 当前版本提供端口发现、多个并发串口会话、SSH 远程登录会话、串口发送（文本/HEX）、有界原始日志、ESP-IDF 解析、过滤/搜索/复制、设置持久化和只读 AI 日志访问：
 
-- 可安装的 DSH bundle 及 Host/Client 两半；
+- 独立桌面工作台（Electron 壳）、Host 进程与客户端 bundle；
 - 可刷新的 COM 口列表，含 VID、PID、序列号、PNP 设备 ID、稳定身份及原生 USB/UART 桥/未知分类；
 - 多个并发串口会话，每个会话有独立日志、标签、数据流和 pane 操作条；
 - 5–8 数据位、无/偶/奇校验、1–2 停止位、无/RTS-CTS 流控，以及可配置 DTR/RTS；默认保持低电平，避免 ESP32 复位；
@@ -135,23 +135,23 @@ dsh-pane 是一个 DSH bundle：它在右侧栏添加「dsh-pane」标签，把�
 
 ## 使用方式
 
-在 DSH 中安装并启用该 bundle 后，在会话标题栏右侧栏控件旁点击「dsh-pane」按钮（或在右侧栏打开「dsh-pane」标签）。连接或移除设备后点击「刷新端口」；点击 rail 顶部「+」打开新建会话卡，再选择「COM 口连接」（仅限检测到的端口）或「SSH 远程登录」。选择端口、为 UART 桥选择波特率，然后点击「连接」。点击 **+** 旁的历史按钮可查看并复用之前的会话；设置面板可切换全部会话/当前项目范围。人工 SSH 登录支持身份文件或可选密码；密码仅在该次活动会话的内存中使用，不写入设置或日志。可使用过滤栏、原始/解析切换、搜索、复制/保存、暂停、清空和设置。快捷键包括 `Ctrl/Cmd+K`（搜索）、`Ctrl/Cmd+Shift+P`（暂停/继续）、`Ctrl/Cmd+Shift+L`（清空）、`Ctrl/Cmd+S`（保存）和 `Ctrl/Cmd+Enter`（连接/断开）。
+启动独立工作台（`npm start`）后，在标题栏侧栏控件旁点击 Skylight 按钮（或在侧栏打开 Skylight 面板）。连接或移除设备后点击「刷新端口」；点击 rail 顶部「+」打开新建会话卡，再选择「COM 口连接」（仅限检测到的端口）或「SSH 远程登录」。选择端口、为 UART 桥选择波特率，然后点击「连接」。点击 **+** 旁的历史按钮可查看并复用之前的会话；设置面板可切换全部会话/当前项目范围。人工 SSH 登录支持身份文件或可选密码；密码仅在该次活动会话的内存中使用，不写入设置或日志。可使用过滤栏、原始/解析切换、搜索、复制/保存、暂停、清空和设置。快捷键包括 `Ctrl/Cmd+K`（搜索）、`Ctrl/Cmd+Shift+P`（暂停/继续）、`Ctrl/Cmd+Shift+L`（清空）、`Ctrl/Cmd+S`（保存）和 `Ctrl/Cmd+Enter`（连接/断开）。
 
 「复制 AI 摘要」会生成有界、可读的日志摘要，便于粘贴给 AI；Agent 的 `serial_log` 工具直接提供同样语义的只读访问。
 
 ## 串口访问范围与隐私
 
-端口发现只通过操作系统的串口枚举读取本机设备元数据。连接时，插件只打开你在运行 DSH 的本机上选择的端口，并读取其字节流以显示日志；打开时保持 DTR/RTS 低电平，避免复位开发板。串口数据只保留在本机，除非你主动保存或分享，否则不会离开插件；插件不会将串口数据上传到网络服务。设置使用本地浏览器存储，不走网络。插件使用与 DSH 相同的本机用户权限运行。请只安装来源可信的第三方 bundle。
+端口发现只通过操作系统的串口枚举读取本机设备元数据。连接时，Skylight 只打开你在本机选择的端口，并读取其字节流以显示日志；打开时保持 DTR/RTS 低电平，避免复位开发板。串口数据只保留在本机，除非你主动保存或分享，否则不会离开 Skylight；Skylight 不会将串口数据上传到网络服务。设置使用本地浏览器存储，不走网络。Skylight 使用与当前用户相同的本机权限运行。
 
 ## AI 边界
 
-`serial_log` 工具是只读的：不会打开、关闭、重连或写入串口。它返回有界片段，并携带会话/端口/时间范围/截断/丢弃信息；完整日志留在插件缓冲区。写串口是独立的 `serial_session write` 动作：复用已有会话（不会新开端口），记录 `source: 'agent'`，人类在同一缓冲区可见。连接与烧录仍是人类/AI 共用的 `serial_session open` 和 `serial_flash`。
+`serial_log` 工具是只读的：不会打开、关闭、重连或写入串口。它返回有界片段，并携带会话/端口/时间范围/截断/丢弃信息；完整日志留在工作台缓冲区。写串口是独立的 `serial_session write` 动作：复用已有会话（不会新开端口），记录 `source: 'agent'`，人类在同一缓冲区可见。连接与烧录仍是人类/AI 共用的 `serial_session open` 和 `serial_flash`。
 
 `serial_flash` 可以生成探测/烧录计划；`flash`/`erase` 与人类同权直接执行，没有审批弹窗。Host 临时挂起同一个逻辑会话，把 esptool 输出以 `flash` 来源写回同一日志缓冲区，并在 `finally` 中恢复会话；人类面板全程保持打开并观察同一会话，AI 和人类读取同一缓冲区。AI 不另开 COM 口。固件必须是单个 raw `.bin` 镜像加显式 `offset`（不支持 `.elf`/`.hex`、多段合并或 offset 推断）。`verify` 默认 `true`；`verify:false` 给 esptool 追加 `--no-verify` 并报 `verification:"skipped"`（esptool 不支持该参数时 `plan`/`flash` 返回 `flash/invalid-plan`）。没有独立的 Host reset 选项：`flash`/`erase` 后采用 esptool 默认复位行为，随后 Host 恢复共享会话。MCP 工具 `serial_flash` 与动作层共用 `host/flash-parameters.js` 的字段定义，必填 `project`，成功结果为 `{ok:true, ...flashResult}`。
 
 `serial_read` 保留既有字段并新增 `events`：每行一个事件（`events.length === lineCount`），与 `nextCursor` 使用同一行游标空间；可选 `include`（`"text"`/`"events"`/`"both"`，默认 `"both"`）只在出口裁剪——`"text"` 去 `events`，`"events"` 去顶层 `text`（`events[].text` 不变），`"both"` 与旧回包逐字节相同，非法值在 MCP 工具层 `tool/invalid-arguments`、动作层 `session/validation-failed`。`serial_wait` 使用独立的 presence 事件游标（每会话从 1 起，与日志行无关），`afterCursor` 必须来自上一次 `serial_wait` 的 `event.cursor`，不是 `serial_read.nextCursor`。presence 事件只在状态迁移时记录（`connected`→online、离线状态→offline、`ambiguous`→ambiguous、flashing/resuming→suspended），不追加任何文本行。`serial_read` 同时返回 `raw` 摘要（`available`/`fileRef`/`streamBytes`/`persistedBytes`/`lostBytes`/`lostChunks`/`gaps`），与 `serial_raw_read` 的计数必须一致。`serial_raw_read` 默认 `mode:"base64"`（旧分页行为）；显式 `mode:"file"` 不返回 base64 字节，返回该会话 `raw.bin`/`raw.index.ndjson`/`raw.meta.json` 的宿主本地绝对路径 `paths`（`rawBin`/`rawIndex`/`rawMeta`）与同一份摘要，供本地 agent 直接读文件、MCP 载荷零字节；宿主路径只在显式 `mode:"file"` 时出现，默认/base64 响应与所有错误消息绝不包含。所有 MCP 工具都必填显式 `project`；代理通过 `/client/register` 换取项目级令牌，Host 对缺失或不匹配的 `mcp` 项目提示返回 `session/scope-required`。`uncategorized` 仅作为非 MCP（shell/CLI）的兼容默认保留。
 
-`ssh_terminal` 对 SSH 范围同样无审批、人机同权：它用 key/agent 认证打开持久远程会话，以 `source:'agent'` 写入，并可 interrupt/close。`snapshot` 和 `read`（默认 `mode:"screen"`）从与人类 xterm.js 视图相同的 `SshTerminalSession` 返回有界 headless 屏幕（可见行、光标、尺寸、`altScreen`、`title`）；`read` 使用 `mode:"transcript"` 时返回共享的有界行日志。AI 不会另开第二条 SSH 连接。人类通过 dsh-pane 同一会话卡和标签使用同一个 Host 会话；人工打开的会话可用身份文件或内存密码认证。转录只含远端输出；人工与 Agent 的输入另存为独立事件列表，随归档一起返回，因此谁输入了什么仍可审计。没有本机 shell/local PTY 路径。
+`ssh_terminal` 对 SSH 范围同样无审批、人机同权：它用 key/agent 认证打开持久远程会话，以 `source:'agent'` 写入，并可 interrupt/close。`snapshot` 和 `read`（默认 `mode:"screen"`）从与人类 xterm.js 视图相同的 `SshTerminalSession` 返回有界 headless 屏幕（可见行、光标、尺寸、`altScreen`、`title`）；`read` 使用 `mode:"transcript"` 时返回共享的有界行日志。AI 不会另开第二条 SSH 连接。人类通过 Skylight 同一会话卡和标签使用同一个 Host 会话；人工打开的会话可用身份文件或内存密码认证。转录只含远端输出；人工与 Agent 的输入另存为独立事件列表，随归档一起返回，因此谁输入了什么仍可审计。没有本机 shell/local PTY 路径。
 
 ## 限制
 
@@ -162,4 +162,4 @@ dsh-pane 是一个 DSH bundle：它在右侧栏添加「dsh-pane」标签，把�
 - 人工 SSH 登录支持 key/agent，也可使用可选的内存密码；密码绝不写入设置或日志。AI `ssh_terminal` 工具仍仅支持 key/agent：它从不提供密码，因此不会把交互式提示暴露给模型调用。
 - SSH 主机密钥由 Host 自己的校验器按 `dev-auto` 策略处理：首次连接记录 SHA256 指纹，指纹一致则通过，指纹变化会被接受并发布 `ssh/host-key-auto-updated` 事件；`strict` 策略则拒绝变化的指纹。该机制独立于 `~/.ssh/known_hosts`。
 - 每个 SSH 会话同时维护有界行转录和 headless xterm 屏幕（可见行、光标、altScreen、title）。屏幕用于呈现 vim/htop/less，并同时支撑人类 xterm.js 视图和 AI `snapshot`；转录支撑 `read` 的 `mode:"transcript"`，并会把全屏 TUI 压平。
-- 目标平台为 Windows 10/11 x64 上的**独立主机**：`node app/main.mjs` 一个进程拥有串口 / SSH / 日志 / 审计，对外只开回环 HTTP + WebSocket；AI 客户端经 stdio 代理 `mcp/proxy.mjs` 打到 `POST /rpc`；`shell/main.mjs` 是发现或拉起该主机的 Electron 壳。不再依赖 DSH 桌面端；壳的 Electron 运行时在 `devDependencies`（`npx electron shell/main.mjs`）。旧 DSH 插件入口（`index.js`）保留可用。
+- 目标平台为 Windows 10/11 x64 上的**独立主机**：`node app/main.mjs` 一个进程拥有串口 / SSH / 日志 / 审计，对外只开回环 HTTP + WebSocket；AI 客户端经 stdio 代理 `mcp/proxy.mjs` 打到 `POST /rpc`；`shell/main.mjs` 是发现或拉起该主机的 Electron 壳。不再依赖 DSH 桌面端；壳的 Electron 运行时在 `devDependencies`（`npx electron shell/main.mjs`）。旧 DSH 插件入口（`index.js`）已退役。

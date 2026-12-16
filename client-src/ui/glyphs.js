@@ -18,7 +18,7 @@ export function SerialLogIcon({ size = 16, active = false } = {}) {
     focusable: false,
     style: { display: 'block', flex: '0 0 auto', opacity: active ? 1 : 0.85 },
   },
-    // dsh-pane: a pane of glass with a signal on one side and a human cursor
+    // Skylight: a pane of glass with a signal on one side and a human cursor
     // on the other. The plugin icon carries the fine scale marks; at tab size
     // they would only turn into noise.
     h('rect', { x: 2.6, y: 4.2, width: 18.8, height: 15.6, rx: 3.2, fill: 'none' }),

@@ -32,7 +32,7 @@ import {
 
 const CLI = path.join(import.meta.dirname, '..', 'scripts', 'serial-cli.mjs');
 const STUB_PID = 424242;
-const DISCOVERY_NAME = 'dsh-serial-log-cli.json';
+const DISCOVERY_NAME = 'skylight-cli.json';
 
 // ---------------------------------------------------------------------------
 // 纯函数：直接测，不碰真注册表、不碰真宿主
@@ -68,25 +68,25 @@ test('serial-cli unit: resolveHost 三态——alive 认 /health、dead 判死�
 test('serial-cli unit: 固定目录按平台解析（Windows LOCALAPPDATA，其它平台 XDG_RUNTIME_DIR 退化 ~/.local/state）', () => {
   assert.equal(
     resolveStableDiscoveryDirectory({ env: { LOCALAPPDATA: 'C:\\local' }, platform: 'win32', home: 'C:\\home' }),
-    path.join('C:\\local', 'dsh-serial-log'),
+    path.join('C:\\local', 'skylight-cli'),
   );
   // LOCALAPPDATA 缺失（极简环境）时退化到 <home>\AppData\Local，而不是报错或写别处。
   assert.equal(
     resolveStableDiscoveryDirectory({ env: {}, platform: 'win32', home: 'C:\\home' }),
-    path.join('C:\\home', 'AppData', 'Local', 'dsh-serial-log'),
+    path.join('C:\\home', 'AppData', 'Local', 'skylight-cli'),
   );
   // 其它平台先找标准目录，找不到再退化。
   assert.equal(
     resolveStableDiscoveryDirectory({ env: { XDG_RUNTIME_DIR: '/run/user/1000' }, platform: 'linux', home: '/home/dev' }),
-    path.join('/run/user/1000', 'dsh-serial-log'),
+    path.join('/run/user/1000', 'skylight-cli'),
   );
   assert.equal(
     resolveStableDiscoveryDirectory({ env: {}, platform: 'darwin', home: '/Users/dev' }),
-    path.join('/Users/dev', '.local', 'state', 'dsh-serial-log'),
+    path.join('/Users/dev', '.local', 'state', 'skylight-cli'),
   );
   assert.equal(
     resolveStableDiscoveryDirectory({ env: { XDG_RUNTIME_DIR: '  ' }, platform: 'linux', home: '/home/dev' }),
-    path.join('/home/dev', '.local', 'state', 'dsh-serial-log'),
+    path.join('/home/dev', '.local', 'state', 'skylight-cli'),
   );
 });
 
@@ -986,8 +986,8 @@ test('serial-cli host: 宿主在时既有动作输出与 RPC 返回逐字一致'
 
 // ---------------------------------------------------------------------------
 // 固定目录（多实例各写各的）+ 过渡期双写老位置
-// 宿主：%LOCALAPPDATA%\dsh-serial-log\cli-<pid>-<token 前 8 位>.json（其它平台见
-//       resolveStableDiscoveryDirectory）+ %TEMP%\dsh-serial-log-cli.json（给老 CLI）
+// 宿主：%LOCALAPPDATA%\skylight-cli\cli-<pid>-<token 前 8 位>.json（其它平台见
+//       resolveStableDiscoveryDirectory）+ %TEMP%\skylight-cli.json（给老 CLI）
 // 命令行：固定目录里逐个判活 → 老临时目录候选（老宿主照样能用）
 // ---------------------------------------------------------------------------
 

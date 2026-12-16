@@ -9,7 +9,7 @@
        系统偏好，把解析后的 data-sh-theme / color-scheme 落到文档根，避免先闪错主题；运行期的
        切换由同一文件暴露的 ioWorkbenchShellTheme 接管（Client 经加载器注入 shellTheme）。 -->
   <script src="theme.js"></script>
-  <title>dsh-pane</title>
+  <title>Skylight</title>
   <!--
     P0 窗口骨架（UI 规格 §1.1 / §4.1 窗口框架）：顶栏 48 + 侧栏 264 + 内容区。
     只换外框：树（P1）与各页面归 U25–U33。颜色与尺寸一律走 §7 的 --sh-* 令牌——
@@ -916,7 +916,7 @@
 
     U33 B1：React 与壳侧宿主脚本先于 client.js 加载。宿主脚本（host.mjs）实现真的
     slots.inject/register，把树 / 会话页 / 退出控件挂到下面的三个槽；client.js 只经
-    window.ioWorkbench 把接缝与 slots 交下去，自己不碰 DOM。vendor/ 里的 UMD 产物
+    window.skylight 把接缝与 slots 交下去，自己不碰 DOM。vendor/ 里的 UMD 产物
     是自包含的（react + react-dom production build），页面不需要打包器或外网。
   -->
   <script src="vendor/react.production.min.js"></script>

@@ -59,11 +59,11 @@
 | `test/log-persist.test.mjs` | 34 | `logs/prune`、`logs/read` |
 | `test/log-viewer.test.mjs` | 24 | `logs/prune|read|sessions|settings` |
 | `test/project-isolation.test.mjs` | 24 | `session/close|current|list|write`、`ssh/terminal/input|resize` |
-| `test/operation-result.test.mjs` | 20 | `logs/read|sessions`、`ssh/terminal/input` |
+| `test/operation-result.test.mjs` | 20 | `ssh/terminal/input` |
 | `test/ssh-terminal-rpc.test.mjs` | 8 | `ssh/terminal/open|input|resize`、`session/close` |
 | `test/intermittent-rpc.test.mjs` | 7 | `session/open|close|list|write` |
 | `test/session-rpc-scope.test.mjs` | 7 | 旧端点全集（含已退役 `session/current`、`ssh/terminal/active`） |
-| `test/close-timeout-copy.test.mjs` | 7 | `session/open`、`session/close` |
+| `test/close-timeout-copy.test.mjs` | 7 | `session/open`、`session/close`、`serialLog/session/list`（:163 路由 mock） |
 | `test/write-data.test.mjs` | 6 | `session/write`、`ssh/terminal/input` |
 | `test/serial-open-vocabulary.test.mjs` | 5 | `session/open` |
 | `test/close-timeout-end-to-end.test.mjs` | 2 | `session/close`、`session/list` |
@@ -123,9 +123,9 @@
 
 ### 5.4 验收 grep
 
-`git grep -nE 'cordis|dsh-client-|admitConnection|registerSerialTool|registerSshTool|serial-cli-bridge' -- ':!docs' ':!deliverables'`：
+`git grep -nE 'cordis|dsh-client-|admitConnection|registerSerialLogTool|registerSerialFlashTool|registerSerialSessionTool|registerSshTerminalTool|serial-cli-bridge' -- ':!docs' ':!deliverables'`：
 
-- `registerSerialTool` / `registerSshTool`：**0 命中**（注册接线段已清零）。
+- `registerSerialLogTool` / `registerSerialFlashTool` / `registerSerialSessionTool` / `registerSshTerminalTool`：**0 命中**（注册接线段已清零）。
 - `cordis` / `dsh-client-`：仅 `client.js`、`client-src/ui/glyphs.js`（生成物与前端素材的来源注释）、`test/client-context-03.test.mjs`（DSH 0.3 上下文语义的测试注释）、`README.md`（历史架构说明）。均非插件入口，保留。
 - `admitConnection`：`host/host-server.js:581` 的适配器、`host/stream.js`、`host/ssh-terminal-stream.js` 及对应测试/基准。这是独立主机 WebSocket 准入的现役接口（dsh 0.2.x 兼容分支），不是插件入口，保留。
 - `serial-cli-bridge`：`scripts/serial-cli.mjs`、`host/serial-cli-bridge.js` 自身、6 个 CLI 测试、`host/actions.js`/`host/operation-result.js` 注释、`CONTEXT.md`/`README.md` 历史说明。按裁定保留。

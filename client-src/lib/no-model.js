@@ -60,10 +60,10 @@ export const NO_LOG_MODEL = Object.freeze({
   pollCurrentSession: () => Promise.resolve(null),
   reloadStream: () => false,
   getAiSummary: () => [
-    'dsh-pane AI Summary',
+    'Skylight AI Summary',
     'session: none',
     'noActiveSession: true',
-    'message: No active session (无活动会话). 请先在 dsh-pane 连接串口或使用 SSH 登录 / Connect a serial port or use SSH login in dsh-pane first.',
+    'message: No active session (无活动会话). 请先在 Skylight 连接串口或使用 SSH 登录 / Connect a serial port or use SSH login in Skylight first.',
     'visibleLines: 0',
     'storedLines: 0',
     'droppedLines: 0',
@@ -203,7 +203,7 @@ export const NO_WORKBENCH_MODEL = Object.freeze({
   copySelectedText: () => '',
   copyText: () => '',
   getAiSummary: () => [
-    'dsh-pane AI Summary',
+    'Skylight AI Summary',
     'status: no-session',
     'noActiveSession: true',
   ].join('\n'),

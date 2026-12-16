@@ -1,7 +1,7 @@
 /**
  * 生产 preload 的内核工厂（U36 K1）。
  *
- * 为什么单独一个模块：渲染层拿到的是 `window.ioWorkbench`，而 P12 的启动失败通道挂在
+ * 为什么单独一个模块：渲染层拿到的是 `window.skylight`，而 P12 的启动失败通道挂在
  * `connect()` 返回的**接缝对象**上（`shell/preload.mjs:connect()` → `build-client` 的
  * `windowBridge`）。原来 `onHostFailed` 只挂在顶层 kernel 上，`connect()` 里没有，于是生产
  * 壳里 `subscribeHostFailure()` 恒为空操作。
@@ -66,7 +66,7 @@ function createChannel(ipcRenderer, channel) {
 }
 
 /**
- * 建一份 preload 内核（`window.ioWorkbench` 的形状）。
+ * 建一份 preload 内核（`window.skylight` 的形状）。
  *
  * @param {{ on: Function, removeListener: Function, send: Function, invoke: Function }} ipcRenderer
  * @returns {Readonly<{ assets: object, onHostFailed: Function, titleBarTheme: Function, connect: Function }>}
@@ -87,7 +87,7 @@ export function createPreloadKernel(ipcRenderer) {
    */
   const hostFailureListeners = new Set();
   let lastHostFailure = null;
-  ipcRenderer.on('io-workbench:host-failed', (_event, message) => {
+  ipcRenderer.on('skylight:host-failed', (_event, message) => {
     lastHostFailure = message !== null && typeof message === 'object'
       ? Object.freeze({ code: typeof message.code === 'string' ? message.code : '', message: typeof message.message === 'string' ? message.message : '' })
       : Object.freeze({ code: '', message: '' });
@@ -114,7 +114,7 @@ export function createPreloadKernel(ipcRenderer) {
      * 壳自绘顶栏与 Windows 原生标题栏按钮的配色之间的一条本地通知（`dark|light`）。
      * 只是外观，不碰主机；`shell/theme.js` 在每次落主题后调用。
      */
-    titleBarTheme: (theme) => ipcRenderer.send('io-workbench:titlebar-theme', { theme }),
+    titleBarTheme: (theme) => ipcRenderer.send('skylight:titlebar-theme', { theme }),
     connect: () => Object.freeze({
       /**
        * U36 K1：P12 的启动失败通道必须挂在这个接缝对象上——`build-client` 拿 `connect()`
@@ -122,17 +122,17 @@ export function createPreloadKernel(ipcRenderer) {
        * 「最后一帧补发」，不复制逻辑。
        */
       onHostFailed,
-      rpc: (action, params, options) => ipcRenderer.invoke('io-workbench:rpc', action, params, {
+      rpc: (action, params, options) => ipcRenderer.invoke('skylight:rpc', action, params, {
         signal: options?.signal === undefined ? null : true,
       }),
       events: (options) => {
-        const channel = 'io-workbench:events';
-        ipcRenderer.send('io-workbench:subscribe', { kind: 'events', since: options?.since, query: options?.query });
+        const channel = 'skylight:events';
+        ipcRenderer.send('skylight:subscribe', { kind: 'events', since: options?.since, query: options?.query });
         return createChannel(ipcRenderer, channel);
       },
       stream: (options) => {
-        const channel = `io-workbench:stream:${options?.sessionId ?? ''}`;
-        ipcRenderer.send('io-workbench:subscribe', { kind: 'stream', ...options });
+        const channel = `skylight:stream:${options?.sessionId ?? ''}`;
+        ipcRenderer.send('skylight:subscribe', { kind: 'stream', ...options });
         return createChannel(ipcRenderer, channel);
       },
       /**
@@ -144,11 +144,11 @@ export function createPreloadKernel(ipcRenderer) {
       onWindowEvent(listener) {
         if (typeof listener !== 'function') return () => {};
         const handler = (_event, message) => listener(message);
-        ipcRenderer.on('io-workbench:window', handler);
-        return () => ipcRenderer.removeListener('io-workbench:window', handler);
+        ipcRenderer.on('skylight:window', handler);
+        return () => ipcRenderer.removeListener('skylight:window', handler);
       },
       windowCommand(command) {
-        ipcRenderer.send('io-workbench:window-command', { command });
+        ipcRenderer.send('skylight:window-command', { command });
       },
     }),
   });

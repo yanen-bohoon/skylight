@@ -35,11 +35,11 @@ export function resolveStableDiscoveryDirectory({
   if (platform === 'win32') {
     const configured = typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
     const base = configured !== '' ? configured : path.join(home, 'AppData', 'Local');
-    return path.join(base, 'dsh-serial-log');
+    return path.join(base, 'skylight-cli');
   }
   const runtime = typeof env.XDG_RUNTIME_DIR === 'string' ? env.XDG_RUNTIME_DIR.trim() : '';
   const base = runtime !== '' ? runtime : path.join(home, '.local', 'state');
-  return path.join(base, 'dsh-serial-log');
+  return path.join(base, 'skylight-cli');
 }
 
 /**
@@ -134,9 +134,9 @@ function probeFailure(error) {
 }
 
 /**
- * 安装目录里那份运行时数据（§3.7 `%LOCALAPPDATA%\io-workbench\`）。
+ * 安装目录里那份运行时数据（§3.7 `%LOCALAPPDATA%\skylight\`）。
  *
- * 与老 CLI 的接头目录（`dsh-serial-log`）是两个落点：那份是过渡期的兼容副本，新主机
+ * 与 CLI 接头目录（`skylight-cli`）是两个落点：那份是过渡期的兼容副本，新主机
  * 只认这里。测试一律传 `directory`，绝不往真实用户目录里写。
  */
 export function resolveHostDirectory({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
@@ -144,14 +144,17 @@ export function resolveHostDirectory({ env = process.env, platform = process.pla
 }
 
 /** 安装目录名（§3.7）。 */
-const HOST_DIRECTORY_NAME = 'io-workbench';
+const HOST_DIRECTORY_NAME = 'skylight';
 
 /**
  * 目录的上一级（`%LOCALAPPDATA%` / `$XDG_STATE_HOME`）。SSH 数据与日志目录也挂在它下面，
  * 所以口径只有这一份：几处各算一遍 `LOCALAPPDATA` 的兜底，迟早会有一处算错。
  */
 export function hostStorageBase({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
-  const configured = typeof env.IO_WORKBENCH_HOME === 'string' ? env.IO_WORKBENCH_HOME.trim() : '';
+  const primary = typeof env.SKYLIGHT_HOME === 'string' ? env.SKYLIGHT_HOME.trim() : '';
+  // 旧名 IO_WORKBENCH_HOME 兼容回退：已部署的启动脚本/测试仍可能设置它；新名优先。
+  const legacy = typeof env.IO_WORKBENCH_HOME === 'string' ? env.IO_WORKBENCH_HOME.trim() : '';
+  const configured = primary !== '' ? primary : legacy;
   if (configured !== '') return configured;
   if (platform === 'win32') {
     return typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
@@ -164,7 +167,7 @@ export function hostStorageBase({ env = process.env, platform = process.platform
 }
 
 /**
- * 管道名（§4.1）：`\\.\pipe\io-workbench.<sha256(homedir)[:12]>`。
+ * 管道名（§4.1）：`\\.\pipe\skylight.<sha256(homedir)[:12]>`。
  *
  * 管道本身**就是**锁（§4.3 锁定规则），所以它必须按操作系统用户区分——同名管道在两个
  * 用户之间会撞车；用 homedir 的哈希而不是用户名，是因为用户名大小写与域名写法不唯一。
@@ -176,8 +179,8 @@ export function pipePathFor({ platform = process.platform, home = os.homedir(), 
   const id = createHash('sha256').update(home, 'utf8').digest('hex').slice(0, 12);
   const suffix = instance === '' ? '' : `.${instance}`;
   return platform === 'win32'
-    ? `\\\\.\\pipe\\io-workbench.${id}${suffix}`
-    : path.join(os.tmpdir(), `io-workbench.${id}${suffix}.sock`);
+    ? `\\\\.\\pipe\\skylight.${id}${suffix}`
+    : path.join(os.tmpdir(), `skylight.${id}${suffix}.sock`);
 }
 
 /** 发现文件名（§3.7）：`host-<pid>-<token8>.json`。 */

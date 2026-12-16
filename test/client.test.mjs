@@ -98,7 +98,7 @@ const REQUIRED_KEYS = [
 
 test('client.js loads the serial-log entry and declares the required inject surface', () => {
   const { entry } = loadEntry();
-  assert.equal(entry.id, '@local/dsh-serial-log');
+  assert.equal(entry.id, '@local/skylight');
   const plugin = entry.factory(id => {
     assert.equal(id, 'react');
     return fakeReact;
@@ -1144,7 +1144,7 @@ test('the appbar keeps the layout switch and settings, without duplicate status/
   const booted = await prepare(boot({ router }));
   const { tree } = renderPanel(booted);
   const appbar = singleton(byClass(tree, 'dsl-appbar'), () => true, 'appbar');
-  assert.equal(flattenText(appbar).includes('dsh-pane'), false, 'the panel title is not repeated inside the appbar');
+  assert.equal(flattenText(appbar).includes('Skylight'), false, 'the panel title is not repeated inside the appbar');
   assert.equal(byClass(appbar, 'dsl-status-pill').length, 0);
   assert.equal(byClass(appbar, 'dsl-direction-button').length, 0);
   assert.equal(byClass(appbar, 'dsl-level-button').length, 0);

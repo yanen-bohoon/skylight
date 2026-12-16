@@ -500,7 +500,7 @@ function openShellNewSession(connectionSeam, selection = null) {
 
 /**
  * U29：P6 关闭主机的装配（模块级一份）。⏻ 与窗口 × 进的是**同一份**状态机——窗口 × 由
- * `shell/main.mjs`（U24 钩子）决定成「一起关」之后，经 preload 的 `io-workbench:window`
+ * `shell/main.mjs`（U24 钩子）决定成「一起关」之后，经 preload 的 `skylight:window`
  * 通道把同一个入口交过来。
  *
  * 两个本机出口都走 preload 的窗口命令，**不走** `/rpc`：关窗口与最小化不是主机动作。

@@ -11,7 +11,7 @@ export const h = React.createElement;
 
 export const NS = 'serialLog';
 
-export const TAB_ID = '@local/dsh-serial-log/serial-log';
+export const TAB_ID = '@local/skylight/serial-log';
 
 export const FALLBACK_TRANSLATE = (key, params) => {
   const template = en[key] ?? key;

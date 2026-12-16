@@ -1,12 +1,12 @@
-// Locale dictionaries for the dsh-pane Client.
+// Locale dictionaries for the Skylight Client.
 //
 // Every user-facing string lives here. `client.js` keeps the plugin shell and
 // the composition; these dictionaries arrive through the `lib/i18n` generated
 // region (see scripts/build-client.mjs and docs/ARCHITECTURE.md).
 
 export const zh = {
-  panel: 'dsh-pane',
-  title: 'dsh-pane',
+  panel: 'Skylight',
+  title: 'Skylight',
   portsHeading: '可用端口',
   refreshPorts: '刷新端口',
   refreshing: '正在刷新端口…',
@@ -600,8 +600,8 @@ export const zh = {
 };
 
 export const en = {
-  panel: 'dsh-pane',
-  title: 'dsh-pane',
+  panel: 'Skylight',
+  title: 'Skylight',
   portsHeading: 'Available ports',
   refreshPorts: 'Refresh ports',
   refreshing: 'Refreshing ports…',

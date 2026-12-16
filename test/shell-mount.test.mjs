@@ -116,9 +116,9 @@ async function mountShell() {
   // U38：壳加载器按 navigator.language 绑定 zh/en；jsdom 默认 en-US。这条用例守的是
   // 中文词典路径（下面是中文断言），所以把语言固定成 zh-CN 再装脚本。
   Object.defineProperty(window.navigator, 'language', { value: 'zh-CN', configurable: true });
-  // client.js 的壳路径判据：`window.ioWorkbench.connect` 存在。
+  // client.js 的壳路径判据：`window.skylight.connect` 存在。
   const host = fakeHost();
-  window.ioWorkbench = { connect: () => host.impl };
+  window.skylight = { connect: () => host.impl };
 
   window.eval(read('shell/vendor/react.production.min.js'));
   window.eval(read('shell/vendor/react-dom.production.min.js'));

@@ -28,7 +28,7 @@ import {
  * 发出 `host.shutdown`。
  *
  * 这份用例守的是"接线"，不是"渲染"：它按生产代码的形状组装
- *   `createCloseRouter`（`shell/main.mjs`）→ 窗口通道 `io-workbench:window` →
+ *   `createCloseRouter`（`shell/main.mjs`）→ 窗口通道 `skylight:window` →
  *   `createShutdownSurface().windowClose()` → 同一个 `requestShutdown()` → `host.shutdown`，
  * 而不是在测试里手工把两边接起来。另外补评审指出的三条缺口：进度只来自 E2、烧录中徽标、
  * 失败后 [重试] 真的重新发起。
@@ -306,7 +306,7 @@ test('rework: window x with agents offers three outlets and only "shutdown" ente
 
 test('rework: the window channel carries no host action and the shell still has no kill path', () => {
   // 窗口通道的负载只有入口名：它不能变成第二条"关主机"的路（关主机只有 host.shutdown）。
-  assert.equal(WINDOW_CHANNEL, 'io-workbench:window');
+  assert.equal(WINDOW_CHANNEL, 'skylight:window');
   assert.deepEqual(WINDOW_ENTRY, { POWER: 'power', WINDOW_CLOSE: 'window-close' });
   assert.match(JSON.stringify({ entry: WINDOW_ENTRY.WINDOW_CLOSE }), /^\{/u);
   assert.ok(!JSON.stringify({ entry: WINDOW_ENTRY.WINDOW_CLOSE }).includes('shutdown'), '窗口通道不携带动作名');

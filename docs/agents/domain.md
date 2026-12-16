@@ -4,7 +4,7 @@
 
 ## 布局：单上下文
 
-整个仓库只有一个上下文。它是一个 npm 包（`@local/dsh-serial-log`，v0.4.0）——一个 DSH 插件：根目录的 `index.js` / `client.js`，Host 侧代码在 `host/`，测试在 `test/`。
+整个仓库只有一个上下文。它是一个 npm 包（`@local/skylight`，v0.4.0）——独立的设备工作台（Skylight 明窗）：桌面壳入口 `shell/main.mjs`、主机组合根 `app/main.mjs`、Host 侧代码在 `host/`、客户端产物 `client.js`，测试在 `test/`。
 
 ```text
 /

@@ -1,10 +1,10 @@
 {
-  "name": "@local/dsh-serial-log",
+  "name": "@local/skylight",
   "version": "0.4.0",
   "private": true,
   "main": "shell/main.mjs",
-  "productName": "dsh-pane",
-  "description": "dsh-pane (明窗): observable, interruptible, replayable and interceptable serial and SSH operations for DSH.",
+  "productName": "Skylight",
+  "description": "Skylight（明窗）: observable, interruptible, replayable and interceptable serial and SSH device workbench with a built-in MCP server.",
   "repository": {
     "type": "git",
     "url": "https://github.com/yanen-bohoon/dsh-pane.git"
@@ -54,8 +54,8 @@
     "react-dom": "^18.3.1"
   },
   "build": {
-    "appId": "local.dsh-pane",
-    "productName": "dsh-pane",
+    "appId": "local.skylight",
+    "productName": "Skylight",
     "directories": {
       "output": "dist"
     },
@@ -92,7 +92,7 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": false,
       "createStartMenuShortcut": true,
-      "shortcutName": "dsh-pane",
+      "shortcutName": "Skylight",
       "artifactName": "${productName}-${version}-setup.${ext}"
     }
   }

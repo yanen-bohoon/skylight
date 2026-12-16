@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -17,7 +17,7 @@ function readJson(relativePath) {
 test('package.json declares the required client, exports, and files contract', () => {
   const pkg = readJson('package.json');
 
-  assert.equal(pkg.name, '@local/dsh-serial-log');
+  assert.equal(pkg.name, '@local/skylight');
   assert.equal(pkg.version, '0.4.0');
   assert.equal(pkg.type, 'module');
 
@@ -56,7 +56,7 @@ test('locale metadata is complete in English and Chinese and points at the detai
     locales[locale] = meta;
   }
 
-  // A product name may be a locale-invariant brand ("dsh-pane"); the copy that
+  // A product name may be a locale-invariant brand ("Skylight"); the copy that
   // must actually be localized is the description.
   assert.notEqual(locales.en.description, locales.zh.description, 'English and Chinese descriptions must be localized');
 });
@@ -92,4 +92,41 @@ test('docs/DETAIL.md exists and states the read-only port-discovery scope and pr
   assert.match(detail, /not enabled/i, 'the document must state which capabilities are not enabled');
   assert.match(detail, /privacy/i, 'the document must describe privacy');
   assert.match(detail, /serial/i, 'the document must describe its serial access scope');
+});
+
+test('已删旧插件入口不得回流', async () => {
+  const pkg = readJson('package.json');
+
+  // package.json：不再声明 DSH 插件段与根导出；发布清单不得重新带上旧插件入口文件。
+  assert.equal(Object.hasOwn(pkg, 'dsh'), false, 'package.json 不得再声明 dsh 插件段');
+  assert.equal(Object.hasOwn(pkg.exports, '.'), false, 'package.json exports 不得再有 "." 插件入口');
+  for (const listName of ['files', 'build.files']) {
+    const list = listName === 'files' ? pkg.files : pkg.build.files;
+    assert.ok(Array.isArray(list), `${listName} 必须是数组`);
+    assert.equal(list.includes('index.js'), false, `${listName} 不得包含 index.js`);
+    assert.equal(list.includes('cordis.patch.yml'), false, `${listName} 不得包含 cordis.patch.yml`);
+  }
+
+  // 仓库根：旧插件入口文件本身已删除，不得回流。
+  assert.equal(existsSync(path.join(root, 'index.js')), false, '仓库根不得再有 index.js');
+  assert.equal(existsSync(path.join(root, 'cordis.patch.yml')), false, '仓库根不得再有 cordis.patch.yml');
+
+  // .gitattributes：不得再为 cordis 补丁文件钉行尾规则。
+  assert.doesNotMatch(read('.gitattributes'), /cordis/i, '.gitattributes 不得再有 cordis 行');
+
+  // 四个工具模块：只保留 create* 工厂，不得重新导出 register* 插件入口。
+  const toolModules = [
+    ['host/agent-tool.js', ['registerSerialLogTool']],
+    ['host/flash-tool.js', ['registerSerialFlashTool']],
+    ['host/session-tool.js', ['registerSerialSessionTool']],
+    ['host/ssh-tool.js', ['registerSshTerminalTool']],
+  ];
+  for (const [file, forbidden] of toolModules) {
+    const mod = await import(pathToFileURL(path.join(root, file)).href);
+    for (const name of forbidden) {
+      assert.equal(mod[name], undefined, `${file} 不得再导出 ${name}`);
+    }
+    const registerExports = Object.keys(mod).filter((key) => key.startsWith('register'));
+    assert.deepEqual(registerExports, [], `${file} 不得导出任何 register* 入口`);
+  }
 });

@@ -61,7 +61,7 @@ const say = (line) => {
 /** 驱动页文件名：每张图一份（同一份文档连续导航会撞上缓存/在飞的加载）。 */
 const drivePageOf = (viewport, index) => `drive-u36-${viewport.width}x${viewport.height}-${index}.html`;
 
-/** 当前这一张图的主机（`io-workbench:rpc` 与订阅都打到它）。 */
+/** 当前这一张图的主机（`skylight:rpc` 与订阅都打到它）。 */
 let host = null;
 
 /** 主进程侧的驱动页：与 `shell/main.mjs` 同一套 webPreferences，只换 preload。 */
@@ -71,7 +71,7 @@ function createWindow({ width, height }) {
     height,
     show: true,
     backgroundColor: '#0E1013',
-    title: 'dsh-io-workbench · U36 截图驱动',
+    title: 'Skylight · U36 截图驱动',
     webPreferences: {
       preload: at('scripts/u36/capture/preload-u36.mjs'),
       contextIsolation: true,
@@ -271,10 +271,10 @@ async function captureScenario(scenario, window, index) {
       await seedStorage(window, scenario.seeds);
     }
     await loadDrive(window, viewportOf(scenario), index);
-    // B3：主机启动失败的真实通道（主进程 → 渲染层 `io-workbench:host-failed`）。
+    // B3：主机启动失败的真实通道（主进程 → 渲染层 `skylight:host-failed`）。
     // 驱动页与生产 preload 同形地接这一条；窗口加载完成后才投递（与 shell/main.mjs 一致）。
     if (scenario.hostFailure !== null && typeof scenario.hostFailure === 'object') {
-      window.webContents.send('io-workbench:host-failed', scenario.hostFailure);
+      window.webContents.send('skylight:host-failed', scenario.hostFailure);
     }
     // "运行中崩溃"：树/面板已经拿到首帧之后整台替身下线（连监听一起关），
     // 之后的重连退避、重试上限与崩溃判定全由壳自己跑。
@@ -363,18 +363,18 @@ async function main() {
 }
 
 // 生产 preload kernel（`shell/preload-kernel.mjs`）的唯一 IPC 面：驱动页跑的是同一份
-// `window.ioWorkbench`，主进程只在另一端回答同一组 `io-workbench:*`（U36 K1）。
-ipcMain.handle('io-workbench:rpc', async (_event, action, params) => {
+// `window.skylight`，主进程只在另一端回答同一组 `skylight:*`（U36 K1）。
+ipcMain.handle('skylight:rpc', async (_event, action, params) => {
   if (host === null || host.crashed === true) return { ok: false, error: { code: 'host/not-running', message: '主机已停止' } };
   return host.rpc(action, params ?? {});
 });
 
-ipcMain.on('io-workbench:subscribe', (event, request) => {
+ipcMain.on('skylight:subscribe', (event, request) => {
   if (host === null || request === null || typeof request !== 'object') return;
-  // 渲染层用生产通道名（`io-workbench:*`）；剧本主机内部仍用 `u36:*` 记账
+  // 渲染层用生产通道名（`skylight:*`）；剧本主机内部仍用 `u36:*` 记账
   // （`ScriptedHost.subscribe` 的首帧 reset、`publish`/`crash` 的分组都按这个前缀）。
   const stream = request.kind === 'stream';
-  const channel = stream ? `io-workbench:stream:${request.sessionId ?? ''}` : 'io-workbench:events';
+  const channel = stream ? `skylight:stream:${request.sessionId ?? ''}` : 'skylight:events';
   const hostChannel = stream ? `u36:stream:${request.sessionId ?? ''}` : 'u36:events';
   // 崩溃之后的重连必须**失败**（ECONNREFUSED 的等价物）：给一条 close，客户端的退避与
   // 重试上限才照常跑到 `crashed`。

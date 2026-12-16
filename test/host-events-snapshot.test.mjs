@@ -39,6 +39,7 @@ async function bootHost(t, sessions) {
     // 只换服务：事件的 snapshot 读的就是 `wired.sessions`（生产的 SerialLogService 同一接口）。
     services: () => ({ sessions, unavailable: [] }),
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: 'http://127.0.0.1:9', close: async () => {} }),
     spawnShell: () => assert.fail('--shell=never 不许起壳'),

@@ -249,7 +249,7 @@ export function buildHostSpawn({
    * 第二个 Electron 应用（不再有 Node 的语义，GUI 进程也可能不退出）。带上
    * `ELECTRON_RUN_AS_NODE=1` 才是「同一个可执行文件，按 Node 跑」。代理/CLI 在真 node 下
    * 跑时这一项为 false，命令行与 U39 逐字一致。打包后同理：`process.execPath` 是
-   * `dsh-pane.exe`，靠这个开关才会以 Node 模式执行 `app/main.mjs`。
+   * `Skylight.exe`，靠这个开关才会以 Node 模式执行 `app/main.mjs`。
    */
   electronRunAsNode = process.versions.electron !== undefined && node === process.execPath,
 } = {}) {

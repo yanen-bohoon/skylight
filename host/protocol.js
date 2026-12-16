@@ -45,7 +45,7 @@ export const HOST_LISTEN_HOST = '127.0.0.1';
 export const HOST_LISTEN_PORT = 0;
 
 /** `/rpc` 的令牌请求头；WS 不能用自定义头，只能 `?token=`（§4.1）。 */
-export const TOKEN_HEADER = 'x-io-workbench-token';
+export const TOKEN_HEADER = 'x-skylight-token';
 export const TOKEN_QUERY = 'token';
 
 /** `client.kind` 的全部取值；它只用于分类，不隐含任何权限（§4.1）。 */

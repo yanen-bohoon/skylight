@@ -38,7 +38,7 @@ const rejects = (code) => (error) => error?.code === code;
 async function tempDirectory(t) {
   const root = await mkdtemp(join(tmpdir(), 'u7-registry-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  return join(root, 'io-workbench');
+  return join(root, 'skylight');
 }
 
 /** 目录里所有文件的 (名字, 内容)，用来断言"which file holds the token"。 */
@@ -72,6 +72,7 @@ test('token: root token is 43 base64url chars and never persisted outside the di
     token: rootToken,
     acquire: async () => ({ ok: true, mode: 'spawn' }),
     listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
+    launcherMigration: null,
     warn: () => {},
   });
   t.after(() => host.dispose());
@@ -109,10 +110,10 @@ test('token: root token is 43 base64url chars and never persisted outside the di
   // hello（管道）里也没有令牌：只有"有个主机、pid 是多少、通告文件在哪"（§6 R2）。
   assert.equal(JSON.stringify(host.hello()).includes(rootToken), false);
 
-  // ⑤ 目录口径：`%LOCALAPPDATA%\io-workbench\`（IO_WORKBENCH_HOME 可覆盖，测试永远给目录）。
+  // ⑤ 目录口径：`%LOCALAPPDATA%\skylight\`（SKYLIGHT_HOME 可覆盖，测试永远给目录）。
   assert.equal(
     resolveHostDirectory({ env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }, platform: 'win32', home: 'C:\\Users\\u' }),
-    join('C:\\Users\\u\\AppData\\Local', 'io-workbench'),
+    join('C:\\Users\\u\\AppData\\Local', 'skylight'),
   );
 });
 

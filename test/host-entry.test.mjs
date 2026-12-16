@@ -19,11 +19,11 @@ import { TOKEN_HEADER } from '../host/protocol.js';
  */
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HOST_DIRECTORY = 'io-workbench';
+const HOST_DIRECTORY = 'skylight';
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-/** 独立临时目录：同时当 IO_WORKBENCH_HOME、HOME、TMPDIR，测试之间/与真桌面端之间零共享。 */
+/** 独立临时目录：同时当 SKYLIGHT_HOME、HOME、TMPDIR，测试之间/与真桌面端之间零共享。 */
 async function tempHome(t, label) {
   const home = await mkdtemp(path.join(tmpdir(), `u39-${label}-`));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -33,8 +33,8 @@ async function tempHome(t, label) {
 function isolatedEnv(home) {
   return {
     ...process.env,
-    // 发现文件与 host.lock.json 落这里（app/announce.mjs 的 IO_WORKBENCH_HOME 覆盖）。
-    IO_WORKBENCH_HOME: home,
+    // 发现文件与 host.lock.json 落这里（app/announce.mjs 的 SKYLIGHT_HOME 覆盖）。
+    SKYLIGHT_HOME: home,
     // 管道名与 SSH/日志目录按 homedir 算（app/announce.mjs、host/ssh-storage.js），
     // 一起指到临时目录：不写用户真实档案，也不和真桌面端抢同一条管道。
     HOME: home,
@@ -256,7 +256,7 @@ test('proxy: mcp/proxy.mjs 冷启动拉起真主机，12 个工具、serial_stat
   });
   const initialized = await lines.next();
   assert.equal(initialized.id, 1);
-  assert.equal(initialized.result.serverInfo.name, 'dsh-pane-serial');
+  assert.equal(initialized.result.serverInfo.name, 'skylight');
   assert.equal(initialized.result.serverInfo.version, '0.3.0');
 
   send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });

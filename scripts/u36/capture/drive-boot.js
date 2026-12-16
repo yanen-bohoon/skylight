@@ -8,7 +8,7 @@
  *   2. 渲染层异常栈：步骤只看 DOM，`Illegal invocation` 这类只能从 error/unhandledrejection 拿。
  *   3. 视口：把文档宽高卡到 §10 的尺寸。
  *
- * `window.ioWorkbench` **不在这里造**：驱动窗口的 preload 用生产 kernel
+ * `window.skylight` **不在这里造**：驱动窗口的 preload 用生产 kernel
  * （`shell/preload-kernel.mjs`），唯一 IPC 另一端由 main.mjs 用剧本主机回答。评审 K1 的教训是
  * 驱动自己补 `onHostFailed` 会让生产接缝断了也照样拍得出 S45。
  */

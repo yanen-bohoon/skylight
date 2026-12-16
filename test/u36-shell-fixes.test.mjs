@@ -319,7 +319,7 @@ async function waitFor(predicate, { timeout = 3000, step = 10 } = {}) {
 }
 
 /**
- * 生产 kernel 的 IPC 另一端：把 `io-workbench:*` 映射到假主机。
+ * 生产 kernel 的 IPC 另一端：把 `skylight:*` 映射到假主机。
  *
  * 这样挂载层测试走的是**真 preload 工厂**（`createPreloadKernel`），不是测试里另造的
  * `connect()`——评审 K1 的洞正是「测试和驱动各自补了一份接缝」。
@@ -337,9 +337,9 @@ function fakeIpcFor(impl) {
       handlers.set(channel, (handlers.get(channel) ?? []).filter((item) => item !== listener));
     },
     send(channel, payload) {
-      if (channel !== 'io-workbench:subscribe' || payload === null || typeof payload !== 'object') return;
+      if (channel !== 'skylight:subscribe' || payload === null || typeof payload !== 'object') return;
       const stream = payload.kind === 'stream';
-      const target = stream ? `io-workbench:stream:${payload.sessionId ?? ''}` : 'io-workbench:events';
+      const target = stream ? `skylight:stream:${payload.sessionId ?? ''}` : 'skylight:events';
       const connection = stream ? impl.stream(payload.sessionId) : impl.events();
       connection.socket.addEventListener('message', (frame) => emit(target, frame.data));
       connection.socket.addEventListener('close', (frame) => emit(target, { close: true, code: frame.code }));
@@ -394,7 +394,7 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
     },
   };
   const ipc = fakeIpcFor(impl);
-  window.ioWorkbench = createPreloadKernel(ipc);
+  window.skylight = createPreloadKernel(ipc);
   window.eval(read('shell/vendor/react.production.min.js'));
   window.eval(read('shell/vendor/react-dom.production.min.js'));
   window.eval(read('shell/host.mjs'));
@@ -491,7 +491,7 @@ test('B3 挂载层：生产 kernel 收到 host-failed 后 P12 真的显示 code 
   const { window, ipc } = mounted;
   try {
     // 走生产 preload 的通道（createPreloadKernel 注册在 ipcRenderer.on 上的那一条）。
-    ipc.emit('io-workbench:host-failed', { code: 'host/start-failed', message: 'boot: cannot bind COM3' });
+    ipc.emit('skylight:host-failed', { code: 'host/start-failed', message: 'boot: cannot bind COM3' });
     await waitFor(() => window.document.querySelector('[data-sh-p12]') !== null);
     const p12 = window.document.querySelector('[data-sh-p12]');
     assert.ok(p12, '启动失败必须画出 P12');

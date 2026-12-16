@@ -1,3 +1,5 @@
+import { rename as nodeRename, stat as nodeStat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { failure } from '../host/operation-result.js';
 import { ACTION_NAMES, TIMEOUTS } from '../host/protocol.js';
@@ -21,11 +23,75 @@ import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.mjs';
  */
 
 /**
- * 产品身份（0042）：窗口标题、应用名、AppUserModelId 与任务栏图标都从这里取。
- * 仓库目录名与 npm 包名不跟着改；`dsh-io-workbench` 不再是产品名。
+ * 产品身份（item 83 改名 Skylight）：窗口标题、应用名、AppUserModelId 与任务栏图标都从这里取。
+ * 中文名「明窗」；仓库目录名与远程仓库 URL 不跟着改。
  */
-export const PRODUCT_NAME = 'dsh-pane';
-export const APP_USER_MODEL_ID = 'local.dsh-pane';
+export const PRODUCT_NAME = 'Skylight';
+export const APP_USER_MODEL_ID = 'local.skylight';
+
+/**
+ * 改名 Skylight 的一次性 Electron userData 迁移：`app.setName('Skylight')` 后路径从
+ * `<appData>/dsh-pane` 变为 `<appData>/Skylight`（内含 localStorage 的会话历史/设备/
+ * SSH 草稿/设置/外观与树状态）。首次启动整目录 rename；失败只告警不阻断；新目录已存在
+ * 或旧目录不存在则跳过；不删旧目录（rename 成功时它已不存在；失败时原样保留）。
+ *
+ * @returns {Promise<{ status: 'moved'|'skipped-new-exists'|'absent'|'skipped-invalid'|'failed', warnings: string[] }>}
+ */
+export async function migrateUserDataDirectory({
+  appData,
+  oldName = 'dsh-pane',
+  newName = PRODUCT_NAME,
+  fs = { stat: nodeStat, rename: nodeRename },
+  warn = () => {},
+} = {}) {
+  const warnings = [];
+  const report = (message) => {
+    warnings.push(message);
+    try {
+      warn(message);
+    } catch {
+      // 告警后端失败不阻断启动。
+    }
+  };
+  if (typeof appData !== 'string' || appData.trim() === ''
+    || typeof oldName !== 'string' || oldName === ''
+    || typeof newName !== 'string' || newName === '') {
+    report('[shell] userData 迁移跳过：appData 或目录名无效');
+    return { status: 'skipped-invalid', warnings };
+  }
+  const stat = fs?.stat ?? nodeStat;
+  const rename = fs?.rename ?? nodeRename;
+  const legacy = join(appData, oldName);
+  const current = join(appData, newName);
+  const exists = async (target) => {
+    try {
+      await stat(target);
+      return true;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false;
+      throw error;
+    }
+  };
+  try {
+    if (await exists(current)) return { status: 'skipped-new-exists', warnings };
+  } catch (error) {
+    report(`[shell] userData 迁移跳过：新目录检查失败（${error?.code ?? error?.message ?? error}）`);
+    return { status: 'failed', warnings };
+  }
+  try {
+    if (!(await exists(legacy))) return { status: 'absent', warnings };
+  } catch (error) {
+    report(`[shell] userData 迁移跳过：旧目录检查失败（${error?.code ?? error?.message ?? error}）`);
+    return { status: 'failed', warnings };
+  }
+  try {
+    await rename(legacy, current);
+    return { status: 'moved', warnings };
+  } catch (error) {
+    report(`[shell] userData 目录迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
+    return { status: 'failed', warnings };
+  }
+}
 
 /** §4.3：`app/main.mjs` 只认一个壳开关，默认 `auto`。 */
 export const SHELL_MODES = Object.freeze(['never', 'auto']);
@@ -64,14 +130,14 @@ export const WINDOW_ENTRY = Object.freeze({ POWER: 'power', WINDOW_CLOSE: 'windo
 /**
  * 壳主进程与渲染层之间的两条**窗口**通道（U29）。
  *
- * - `io-workbench:window`（主进程 → 渲染层）：窗口 × 需要进 P6 时，主进程序发这条事件，
+ * - `skylight:window`（主进程 → 渲染层）：窗口 × 需要进 P6 时，主进程序发这条事件，
  *   渲染层用**同一个**状态机打开确认。窗口 × 因此不是一个本地出口：`'shutdown'` 之外的三条
  *   出口（直接关 / 收起 / 取消）照样由 `createCloseRouter` 决定。
- * - `io-workbench:window-command`（渲染层 → 主进程）：渲染层自己的动作（最小化、真关窗）。
+ * - `skylight:window-command`（渲染层 → 主进程）：渲染层自己的动作（最小化、真关窗）。
  *   它不是 `/rpc`：不携带任何主机动作名，也**不是**关主机的路——关主机只有 `host.shutdown`。
  */
-export const WINDOW_CHANNEL = 'io-workbench:window';
-export const WINDOW_COMMAND_CHANNEL = 'io-workbench:window-command';
+export const WINDOW_CHANNEL = 'skylight:window';
+export const WINDOW_COMMAND_CHANNEL = 'skylight:window-command';
 export const WINDOW_COMMANDS = Object.freeze({ MINIMIZE: 'minimize', CLOSE: 'close' });
 
 /**
@@ -82,7 +148,7 @@ export const WINDOW_COMMANDS = Object.freeze({ MINIMIZE: 'minimize', CLOSE: 'clo
  * 所以渲染层的 `shell/theme.js` 在每次落主题后把 `dark|light` 发过来，主进程按同一套
  * `shell/tokens.mjs` 换色。它不是主机协议的一部分，也不携带任何主机动作名。
  */
-export const TITLEBAR_THEME_CHANNEL = 'io-workbench:titlebar-theme';
+export const TITLEBAR_THEME_CHANNEL = 'skylight:titlebar-theme';
 
 /** overlay 的底色只跟顶栏走，取当前色板的 `--sh-bg-sidebar`；符号色取二级文字。 */
 export function titleBarOverlayFor(theme) {
@@ -107,13 +173,13 @@ function applyTitleBarOverlay(target, theme) {
 }
 
 /**
- * U36 B3：启动失败只有一条通道能把它送到 P12（`io-workbench:host-failed`，主进程 → 渲染层）。
+ * U36 B3：启动失败只有一条通道能把它送到 P12（`skylight:host-failed`，主进程 → 渲染层）。
  *
  * 为什么必须有它：`host/start-failed` 只在主进程里产生（`ensureHost` 的失败信封），而 P12 的
  * `{code} · {message}` 位读的是渲染层拿到的错误。没有这条通道时，主机没起来的窗口只有一片
  * 「正在启动主机…」——码与消息永远为空。载荷逐字就是失败信封的 `{code, message}`，不加工。
  */
-export const HOST_FAILED_CHANNEL = 'io-workbench:host-failed';
+export const HOST_FAILED_CHANNEL = 'skylight:host-failed';
 
 /**
  * `/rpc` 转发只认冻结信封的键（§4.1 `{action, params, client}`）。渲染层经 preload 会把
@@ -506,7 +572,7 @@ export const EVENTS_SINCE = 0;
  * "缺什么、谁负责装"的错误，而不是一句 `MODULE_NOT_FOUND`。
  *
  * 渲染进程拿到的是**主机的 `{url, pid}`**：根令牌不出主进程，`/rpc` 与 `/events` 由 preload
- * 经 `io-workbench:rpc` / `io-workbench:events` 转发（`shell/preload.mjs`）。窗口 × 先问路由：
+ * 经 `skylight:rpc` / `skylight:events` 转发（`shell/preload.mjs`）。窗口 × 先问路由：
  * `close` 才真关，`shutdown` 交给主机（S2），`cancel` 什么都不做——绝不静默杀进程。
  */
 export async function createElectronShell({
@@ -515,6 +581,7 @@ export async function createElectronShell({
   showConfirm,
   launchHost,
   spawnShell,
+  warn = (message) => console.warn(message),
 } = {}) {
   const api = electron ?? await import('electron').catch(() => {
     throw new Error(
@@ -550,6 +617,15 @@ export async function createElectronShell({
 
   // 应用名在 ready 之前落定：userData 等路径由它派生，晚设会让同一次启动前后读到两个名字。
   app.setName?.(PRODUCT_NAME);
+  // 改名 Skylight：首次启动把旧 userData 整目录搬到新名字下（失败只告警，不阻断）。
+  try {
+    const appData = typeof app.getPath === 'function' ? app.getPath('appData') : null;
+    if (typeof appData === 'string' && appData.trim() !== '') {
+      await migrateUserDataDirectory({ appData, oldName: 'dsh-pane', newName: PRODUCT_NAME, warn });
+    }
+  } catch (error) {
+    warn(`[shell] userData 迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
+  }
   await app.whenReady().catch(() => {});
   app.requestSingleInstanceLock?.();
   app.setAppUserModelId?.(APP_USER_MODEL_ID);
@@ -623,17 +699,17 @@ export async function createElectronShell({
         show: () => window.show(),
         isAlive: () => window.isDestroyed?.() !== true,
         close: () => window.close(),
-        // 窗口 × 需要进 P6 时，主进程序往这一头发（U29 的 `io-workbench:window`）。
+        // 窗口 × 需要进 P6 时，主进程序往这一头发（U29 的 `skylight:window`）。
         events: { send: (channel, payload) => { if (!window.isDestroyed?.()) window.webContents.send(channel, payload); } },
       };
     }),
   });
 
-  ipcMain.handle('io-workbench:host', () => (ready === null ? null : { url: ready.url, pid: ready.pid }));
-  ipcMain.handle('io-workbench:events-query', () => shell.eventsQuery());
+  ipcMain.handle('skylight:host', () => (ready === null ? null : { url: ready.url, pid: ready.pid }));
+  ipcMain.handle('skylight:events-query', () => shell.eventsQuery());
   // 渲染层唯一的主机入口：根令牌不出主进程，`/rpc` 在这里转发（`shell/preload.mjs` 只转发）。
   // 只认冻结信封的三个键（§4.1）：preload 的通道原语（`signal` / `window`）不进主机。
-  ipcMain.handle('io-workbench:rpc', (_event, action, params, options) => {
+  ipcMain.handle('skylight:rpc', (_event, action, params, options) => {
     if (ready === null) return failure('host/not-running', '主机还没起来');
     const request = rpcRequestFrom(options);
     return shell.bridge().connect({ url: ready.url, token: ready.token })
@@ -659,10 +735,10 @@ export async function createElectronShell({
     applyTitleBarOverlay(target, theme === 'light' ? 'light' : 'dark');
   });
   /** `/events` 与两条数据面流：主进程连，帧按文本转给 preload（接缝只认 DOM 的字符串帧）。 */
-  ipcMain.on('io-workbench:subscribe', (event, request) => {
+  ipcMain.on('skylight:subscribe', (event, request) => {
     if (ready === null || request === null || typeof request !== 'object') return;
     const bound = createHostBridge({ url: ready.url, token: ready.token }).connect({ url: ready.url, token: ready.token });
-    const channel = request.kind === 'stream' ? `io-workbench:stream:${request.sessionId ?? ''}` : 'io-workbench:events';
+    const channel = request.kind === 'stream' ? `skylight:stream:${request.sessionId ?? ''}` : 'skylight:events';
     // 渲染层只带 `{client:'shell'}`；`shellPid/window` 是壳主进程的状态（§3.2），必须在这里
     // 合并进去——否则主机只看到一条普通连接，`host.status.host.shell.windowOpen` 永远是 false。
     const query = { ...shell.eventsQuery(), ...(request.query ?? {}) };

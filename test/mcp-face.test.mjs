@@ -603,7 +603,7 @@ test('results: serial_flash raw success envelope is expanded without a value wra
 
 test('init: serverInfo.version is 0.3.0, protocolVersion is still a date string, instructions mention the v3 changes', () => {
   assert.equal(face.SERVER_INFO.version, '0.3.0');
-  assert.equal(face.SERVER_INFO.name, 'dsh-pane-serial');
+  assert.equal(face.SERVER_INFO.name, 'skylight');
   assert.deepEqual(face.initializeResult({ protocolVersion: '2024-11-05' }).protocolVersion, '2024-11-05');
   assert.deepEqual(face.initializeResult({ protocolVersion: '1999-01-01' }).protocolVersion, '2025-06-18');
   const init = face.initializeResult();

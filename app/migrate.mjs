@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { rename as nodeRename, stat as nodeStat } from 'node:fs/promises';
+import { copyFile as nodeCopyFile, mkdir as nodeMkdir, rename as nodeRename, stat as nodeStat } from 'node:fs/promises';
 import { JsonFileDocumentStore, writeFileAtomically } from '../host/ssh-storage.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../host/project-scope.js';
 
@@ -255,6 +256,118 @@ export async function runUncategorizedMigration({
   }
 
   return { skipped: false, markerWritten, logDirectory: logs.status, rewritten: ssh.rewritten, warnings };
+}
+
+
+// ---------------------------------------------------------------- 改名 Skylight：CLI 启动器偏好迁移
+
+/** 环境里的用户主目录优先于 os.homedir()，测试可用 HOME/USERPROFILE 隔离。 */
+function homeFromEnv(env) {
+  if (typeof env?.HOME === 'string' && env.HOME.trim() !== '') return env.HOME.trim();
+  if (typeof env?.USERPROFILE === 'string' && env.USERPROFILE.trim() !== '') return env.USERPROFILE.trim();
+  return homedir();
+}
+
+/**
+ * 新 CLI 启动器偏好文件：Windows `%LOCALAPPDATA%\skylight-cli\launcher.json`，
+ * 其它平台 `~/.skylight-cli/launcher.json`。
+ */
+export function resolveLauncherPrefsFile({
+  env = process.env,
+  platform = process.platform,
+  home = homeFromEnv(env),
+} = {}) {
+  if (platform === 'win32') {
+    const configured = typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
+    const base = configured !== '' ? configured : join(home, 'AppData', 'Local');
+    return join(base, 'skylight-cli', 'launcher.json');
+  }
+  return join(home, '.skylight-cli', 'launcher.json');
+}
+
+/** 改名前的启动器偏好文件（只迁移 `launcher.json`；旧目录里的 `cli-*.json` 是临时接头，不动）。 */
+export function resolveLegacyLauncherPrefsFile({
+  env = process.env,
+  platform = process.platform,
+  home = homeFromEnv(env),
+} = {}) {
+  if (platform === 'win32') {
+    const configured = typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
+    const base = configured !== '' ? configured : join(home, 'AppData', 'Local');
+    return join(base, 'dsh-serial-log', 'launcher.json');
+  }
+  return join(home, '.dsh-serial-log', 'launcher.json');
+}
+
+/**
+ * 一次性迁移用户记住的启动器选择（`launcher.json`）：
+ * - 新位置已有文件：跳过（不覆盖）；
+ * - 旧位置没有文件：跳过；
+ * - 同盘 rename 成功：移走，旧目录里的其它临时文件原样保留；
+ * - rename 失败（跨卷/权限等）：退化为复制，且**不删旧文件**；
+ * - 任何失败只告警并返回结果，绝不抛给启动流程。幂等。
+ *
+ * @returns {Promise<{ status: 'moved'|'copied'|'skipped-new-exists'|'absent'|'failed', warnings: string[] }>}
+ */
+export async function migrateLauncherPrefs({
+  env = process.env,
+  platform = process.platform,
+  home = homeFromEnv(env),
+  oldFile = resolveLegacyLauncherPrefsFile({ env, platform, home }),
+  newFile = resolveLauncherPrefsFile({ env, platform, home }),
+  stat = nodeStat,
+  mkdir = nodeMkdir,
+  rename = nodeRename,
+  copyFile = nodeCopyFile,
+  warn = () => {},
+} = {}) {
+  const warnings = [];
+  const report = (message) => {
+    warnings.push(message);
+    try {
+      warn(message);
+    } catch {
+      // 告警后端失败也不能拖住迁移/启动。
+    }
+  };
+  const exists = async (target) => {
+    try {
+      await stat(target);
+      return true;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false;
+      throw error;
+    }
+  };
+  try {
+    if (await exists(newFile)) return { status: 'skipped-new-exists', warnings };
+  } catch (error) {
+    report(`launcher 偏好迁移跳过：新位置检查失败（${error?.code ?? error?.message ?? error}）`);
+    return { status: 'failed', warnings };
+  }
+  try {
+    if (!(await exists(oldFile))) return { status: 'absent', warnings };
+  } catch (error) {
+    report(`launcher 偏好迁移跳过：旧位置检查失败（${error?.code ?? error?.message ?? error}）`);
+    return { status: 'failed', warnings };
+  }
+  let renameError;
+  try {
+    await mkdir(dirname(newFile), { recursive: true });
+    await rename(oldFile, newFile);
+    return { status: 'moved', warnings };
+  } catch (error) {
+    renameError = error;
+  }
+  try {
+    await mkdir(dirname(newFile), { recursive: true });
+    await copyFile(oldFile, newFile);
+    report(`launcher 偏好迁移：rename 失败（${renameError?.code ?? renameError?.message ?? renameError}），已复制到新位置并保留旧文件`);
+    return { status: 'copied', warnings };
+  } catch (copyError) {
+    report(`launcher 偏好迁移失败（rename: ${renameError?.code ?? renameError?.message ?? renameError}; copy: ${copyError?.code ?? copyError?.message ?? copyError}），继续启动`);
+    return { status: 'failed', warnings };
+  }
 }
 
 export { LEGACY_PROJECT_KEY, UNCATEGORIZED_PROJECT_KEY };

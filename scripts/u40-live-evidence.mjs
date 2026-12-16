@@ -3,7 +3,7 @@
  * U40 实机证据：走真实入口 `npm start`（prestart → ensure-electron → `electron shell/main.mjs`），
  * 在隔离的临时 home 里验证四件事并落盘：
  *
- *   1. 真窗口出现，标题是 `dsh-pane`，截屏到 `deliverables/U40-桌面壳-实机截图.png`；
+ *   1. 真窗口出现，标题是 `Skylight`，截屏到 `deliverables/U40-桌面壳-实机截图.png`；
  *   2. `POST /rpc host.status`（带发现文件里的 root token）报
  *      `host.shell = {attached:true, pid:<壳 pid>, windowOpen:true}`；
  *   3. 壳拉起的 host 是**真的 node.exe**（npm start 的 npm_node_execpath 路径），不是第二个 Electron；
@@ -24,8 +24,8 @@ const DELIVERABLES = join(ROOT, 'deliverables');
 const SCREENSHOT = join(DELIVERABLES, 'U40-桌面壳-实机截图.png');
 const STATUS_EVIDENCE = join(DELIVERABLES, 'U40-实机-host-status.json');
 const NPM_CLI = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'nodejs', 'node_modules', 'npm', 'bin', 'npm-cli.js');
-const WINDOW_TITLE = 'dsh-pane';
-const HOST_DIRECTORY = 'io-workbench';
+const WINDOW_TITLE = 'Skylight';
+const HOST_DIRECTORY = 'skylight';
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 if (process.platform !== 'win32') {
@@ -56,7 +56,7 @@ const home = mkdtempSync(join(tmpdir(), 'u40-live-'));
 const hostDir = join(home, HOST_DIRECTORY);
 const env = {
   ...process.env,
-  IO_WORKBENCH_HOME: home,
+  SKYLIGHT_HOME: home,
   HOME: home,
   USERPROFILE: home,
   TMPDIR: home,

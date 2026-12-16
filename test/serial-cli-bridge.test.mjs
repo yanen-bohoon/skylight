@@ -83,8 +83,8 @@ function createFakeService() {
 
 async function boot() {
   const service = createFakeService();
-  // Never touch the live plugin's %TEMP%/dsh-serial-log-cli.json discovery file.
-  const discoveryFile = path.join(os.tmpdir(), `dsh-serial-log-cli-test-${randomUUID()}.json`);
+  // Never touch the live host's %TEMP%/skylight-cli.json discovery file.
+  const discoveryFile = path.join(os.tmpdir(), `skylight-cli-test-${randomUUID()}.json`);
   const sshConnect = { open: (options) => service.openSshTerminal(options) };
   const bridge = createSerialCliBridge({ service, sshConnect, discoveryFile });
   const endpoint = await bridge.ready;
@@ -264,7 +264,7 @@ function createScopedSerialService() {
 
 test('serial CLI bridge: tail only streams sessions of the caller project', async () => {
   const service = createScopedSerialService();
-  const discoveryFile = path.join(os.tmpdir(), `dsh-serial-log-cli-test-${randomUUID()}.json`);
+  const discoveryFile = path.join(os.tmpdir(), `skylight-cli-test-${randomUUID()}.json`);
   const bridge = createSerialCliBridge({
     service,
     discoveryFile,

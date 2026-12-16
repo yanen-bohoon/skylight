@@ -2,7 +2,7 @@
 //
 // 为什么需要它：`client.js` 是生成物，且被守卫禁止出现 `document.body` / `appendChild` /
 // `createPortal` / JSX——那条守卫守的是「渲染层不自己造 DOM 外壳」，不是「壳不许挂载」。
-// 所以 DOM 的两件事（找槽、建 React 根）留在壳这一侧，`client.js` 只经 `window.ioWorkbench`
+// 所以 DOM 的两件事（找槽、建 React 根）留在壳这一侧，`client.js` 只经 `window.skylight`
 // 把接缝与 slots 交下来。壳里用的是真 React（`shell/vendor/` 的 UMD 产物，页面直接 <script>），
 // 不是第二套叉形渲染器——叉形兜底只留给 DSH 宿主之外的极端情况。
 //
@@ -23,9 +23,9 @@
     throw new Error('shell/host.mjs: React and ReactDOM UMD builds must load before this script');
   }
 
-  // U36：xterm 资产的同源基址。权威来源是 preload 的 kernel（`window.ioWorkbench.assets`），
+  // U36：xterm 资产的同源基址。权威来源是 preload 的 kernel（`window.skylight.assets`），
   // 这里只给旧 preload 兜底——动态 import 与 <link> 读的是同一个基址。
-  var shellSeam = window.ioWorkbench;
+  var shellSeam = window.skylight;
   if (shellSeam !== null && typeof shellSeam === 'object' && shellSeam.assets === undefined) {
     try {
       shellSeam.assets = Object.freeze({ vendorBase: './vendor/xterm' });

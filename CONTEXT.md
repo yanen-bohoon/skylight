@@ -1,6 +1,6 @@
 # CONTEXT
 
-dsh-pane（明窗）的领域词汇。工程类技能在写 issue、重构提案、假设或测试名时，用这里的词，不要另造同义词。
+Skylight（明窗）的领域词汇。工程类技能在写 issue、重构提案、假设或测试名时，用这里的词，不要另造同义词。
 
 ## 系统
 
@@ -23,7 +23,7 @@ dsh-pane（明窗）的领域词汇。工程类技能在写 issue、重构提案
 - **ESP-IDF 解析（EspLogParser）** — 把一行日志拆成级别、设备时间、TAG 与消息；无法识别时原样返回。唯一实现在 `host/esp-log.js`，由 `scripts/sync-esp-log.mjs` 内联进 Client；改完必须重跑脚本并让漂移测试通过。
 - **来源标记（source）** — 每条日志行的归属：`serial`/`device`（设备）、`flash`（esptool）、`agent`（AI 时间线）、`human`（人工输入）。
 - **存在策略（presencePolicy）** — `strict`：设备消失即错误；`intermittent`：会话跨离线保留，进入 `waiting-device` 等待设备重新出现。
-- **串口操作代理（serial CLI）** — 插件独占全部串口会话，`host/serial-cli-bridge.js` 在 `127.0.0.1` 暴露 token 保护的 JSON-RPC，`scripts/serial-cli.mjs` 供 Agent 后台脚本执行 `status/open/close/read/write/tail/flash`；脚本不直接打开 COM，也不产生聊天通知。
+- **串口操作代理（serial CLI）** — Skylight 独占全部串口会话，`host/serial-cli-bridge.js` 在 `127.0.0.1` 暴露 token 保护的 JSON-RPC，`scripts/serial-cli.mjs` 供 Agent 后台脚本执行 `status/open/close/read/write/tail/flash`；脚本不直接打开 COM，也不产生聊天通知。
 - **设备（device）** — 可连接的目标：COM 口身份（`stableId`/`path`）或 SSH 端点（`host:port` + 认证）。由 `client-src/model/serial-log-device-store.js` 持久化，供「设备管理」使用。**与历史会话记录是两种东西**：历史记录是一次会话的日志，设备是连接信息；删历史不删设备，删设备不删历史。
 - **可见范围（scope level）** — 调用方能看多少：`global`（全部）/ `project`（当前工作区）/ `session`（当前会话）。一个设置同时作用于设备、会话、归档和历史，因为四者都走同一个 `entryVisible(记录, scope)`。**未知的等级落回 `project`，不是 `global`**；`session` 级别下没有调用方会话 id 时**匹配不到任何记录**，而不是放行全部。
 - **操作结果（operation result）** — Host 向调用方报告一次串口/SSH 操作的结果：`{ ok, error: { code, message } }`，失败时可带顶层附加字段。错误码白名单与四个会话投影（`sessionInfo`/`sessionState`/`sessionStats`/`snapshotOf`）的唯一实现在 `host/operation-result.js`，RPC、四个 Agent 工具与串口操作代理共用；参数解析与动作分发仍留在各自的适配器里。
@@ -34,7 +34,7 @@ dsh-pane（明窗）的领域词汇。工程类技能在写 issue、重构提案
 ## SSH
 
 - **配置档案（profile）** — 一套可复用的 SSH 连接参数：host、port、user、认证方式、密钥。
-- **托管密钥（managed key）** — 插件生成并加密保管的 Ed25519 私钥；任何接口都不返回明文。
+- **托管密钥（managed key）** — Skylight 生成并加密保管的 Ed25519 私钥；任何接口都不返回明文。
 - **host key 指纹** — 目标机主机密钥的 SHA256；首次连接按 TOFU 记录。
 - **dev-auto** — 全局 host key 策略：指纹变化时自动更新并留下审计事件，不阻断连接。
 - **headless 屏幕（TerminalScreen）** — 终端会话维护的可见屏幕镜像（可见行、光标、尺寸、altScreen、title），同时支撑人类 xterm.js 视图与 AI `snapshot`。

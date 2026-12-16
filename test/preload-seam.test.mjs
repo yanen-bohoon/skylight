@@ -59,14 +59,14 @@ test('K1: 启动失败帧在订阅前到达也补发，订阅后按帧送达，�
   const seen = [];
 
   // 主进程在窗口 did-finish-load 之后才发：渲染层 effect 订阅晚一拍也拿得到最后一条。
-  ipc.emit('io-workbench:host-failed', { code: 'host/start-failed', message: 'boot: cannot bind COM3' });
+  ipc.emit('skylight:host-failed', { code: 'host/start-failed', message: 'boot: cannot bind COM3' });
   const off = seam.onHostFailed((failure) => seen.push(failure));
   assert.deepEqual(seen, [{ code: 'host/start-failed', message: 'boot: cannot bind COM3' }], 'last-frame replay');
 
-  ipc.emit('io-workbench:host-failed', { code: 'host/start-timeout', message: 'timeout' });
+  ipc.emit('skylight:host-failed', { code: 'host/start-timeout', message: 'timeout' });
   assert.equal(seen.at(-1).code, 'host/start-timeout');
   off();
-  ipc.emit('io-workbench:host-failed', { code: 'host/start-failed', message: 'ignored' });
+  ipc.emit('skylight:host-failed', { code: 'host/start-failed', message: 'ignored' });
   assert.equal(seen.length, 2, '退订之后不再送达');
 });
 
@@ -74,36 +74,36 @@ test('K1: connect() 的 rpc / events / stream 仍走生产 IPC 形状', async ()
   const ipc = fakeIpc();
   const seam = createPreloadKernel(ipc).connect();
   await seam.rpc('sessions.list', { a: 1 }, {});
-  assert.equal(ipc.invoked[0][0], 'io-workbench:rpc');
+  assert.equal(ipc.invoked[0][0], 'skylight:rpc');
   assert.equal(ipc.invoked[0][1], 'sessions.list');
   assert.deepEqual(ipc.invoked[0][2], { a: 1 });
 
   const events = seam.events({ since: 0, query: { client: 'shell' } });
   assert.deepEqual(ipc.sent.at(-1), {
-    channel: 'io-workbench:subscribe',
+    channel: 'skylight:subscribe',
     payload: { kind: 'events', since: 0, query: { client: 'shell' } },
   });
   const frames = [];
   events.socket.addEventListener('message', (frame) => frames.push(frame));
-  ipc.emit('io-workbench:events', JSON.stringify({ type: 'sessions.reset', data: { sessions: [] } }));
+  ipc.emit('skylight:events', JSON.stringify({ type: 'sessions.reset', data: { sessions: [] } }));
   assert.deepEqual(JSON.parse(frames[0].data), { type: 'sessions.reset', data: { sessions: [] } });
 
   seam.stream({ sessionId: 's1' });
   assert.deepEqual(ipc.sent.at(-1), {
-    channel: 'io-workbench:subscribe',
+    channel: 'skylight:subscribe',
     payload: { kind: 'stream', sessionId: 's1' },
   });
 });
 
-test('K1: 生产 preload 与驱动 preload 共用同一工厂，驱动页不再自造 ioWorkbench', () => {
+test('K1: 生产 preload 与驱动 preload 共用同一工厂，驱动页不再自造 skylight 接缝', () => {
   const preload = read('shell/preload.mjs');
   const driverPreload = read('scripts/u36/capture/preload-u36.mjs');
   for (const [file, source] of [['shell/preload.mjs', preload], ['preload-u36.mjs', driverPreload]]) {
     assert.match(source, /import \{ createPreloadKernel \} from '.*preload-kernel\.mjs'/u, `${file} must reuse the factory`);
-    assert.match(source, /contextBridge\.exposeInMainWorld\('ioWorkbench', createPreloadKernel\(ipcRenderer\)\)/u, `${file} exposes the production kernel`);
+    assert.match(source, /contextBridge\.exposeInMainWorld\('skylight', createPreloadKernel\(ipcRenderer\)\)/u, `${file} exposes the production kernel`);
   }
   const boot = read('scripts/u36/capture/drive-boot.js');
-  assert.ok(!/window\.ioWorkbench\s*=/u.test(boot), 'drive-boot must not build a second ioWorkbench');
+  assert.ok(!/window\.skylight\s*=/u.test(boot), 'drive-boot must not build a second skylight seam');
   assert.ok(!/onHostFailed/u.test(boot.replace(/\/\*[\s\S]*?\*\//gu, '')), 'drive-boot must not implement onHostFailed');
 });
 
@@ -117,18 +117,18 @@ test('K1: 流里的二进制帧还原成 ArrayBuffer（xterm 实时输出不丢�
   socket.addEventListener('close', (event) => closes.push(event.code));
 
   // 主进程把 PTY 字节交给 IPC 时是 Uint8Array/Buffer；stringify 会让终端一个字节都拿不到。
-  ipc.emit('io-workbench:stream:ssh-1', Uint8Array.from([27, 91, 50, 74, 65]));
+  ipc.emit('skylight:stream:ssh-1', Uint8Array.from([27, 91, 50, 74, 65]));
   assert.equal(frames.length, 1);
   assert.ok(frames[0] instanceof ArrayBuffer, 'binary frames must reach the seam as ArrayBuffer');
   assert.deepEqual([...new Uint8Array(frames[0])], [27, 91, 50, 74, 65]);
   // 视图带偏移时只取自己的窗口，不能把整块底层 buffer 都发出去。
   const backing = Uint8Array.from([0, 0, 66, 67, 68, 0]);
-  ipc.emit('io-workbench:stream:ssh-1', backing.subarray(2, 5));
+  ipc.emit('skylight:stream:ssh-1', backing.subarray(2, 5));
   assert.deepEqual([...new Uint8Array(frames[1])], [66, 67, 68]);
 
   // 文本帧与关闭信封保持原样。
-  ipc.emit('io-workbench:stream:ssh-1', JSON.stringify({ type: 'ready' }));
+  ipc.emit('skylight:stream:ssh-1', JSON.stringify({ type: 'ready' }));
   assert.deepEqual(JSON.parse(frames[2]), { type: 'ready' });
-  ipc.emit('io-workbench:stream:ssh-1', { close: true, code: 1008 });
+  ipc.emit('skylight:stream:ssh-1', { close: true, code: 1008 });
   assert.deepEqual(closes, [1008]);
 });

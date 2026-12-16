@@ -488,7 +488,7 @@ test('protocol: envelope keys and failure shape', () => {
       MCP: '/mcp',
     },
   );
-  assert.equal(TOKEN_HEADER, 'x-io-workbench-token');
+  assert.equal(TOKEN_HEADER, 'x-skylight-token');
   assert.equal(TOKEN_QUERY, 'token');
 });
 
@@ -1493,17 +1493,17 @@ test('scope: level session is rejected with session/validation-failed (Δ1)', as
 test('token: clientTokenOf extracts only, /rpc header and ?token= for events and mcp', () => {
   // 这个辅助函数在本仓库只该有一份：`host/client-registry.js` 没挂在注册表上，
   // `host/host-server.js` 里那份是纯读取，两者判据一致、都以"缺失 = undefined"作答。
-  const headerRequest = { headers: { 'x-io-workbench-token': 'abc' }, url: '/rpc' };
+  const headerRequest = { headers: { 'x-skylight-token': 'abc' }, url: '/rpc' };
   assert.equal(clientTokenOf(headerRequest), 'abc');
   assert.equal(clientTokenOf({ headers: {}, url: '/events?token=xyz&since=1' }), 'xyz');
   assert.equal(clientTokenOf({ headers: {}, url: '/events' }), undefined, '缺失就是 undefined，不抛');
   assert.equal(clientTokenOf(null), undefined);
   assert.equal(clientTokenOf(undefined), undefined);
-  assert.equal(clientTokenOf({ headers: { 'x-io-workbench-token': '' }, url: '/rpc' }), undefined, '空串不是一块令牌');
-  assert.equal(clientTokenOf({ headers: { 'x-io-workbench-token': ['a', 'b'] }, url: '/rpc' }), undefined, '重复头不拼');
+  assert.equal(clientTokenOf({ headers: { 'x-skylight-token': '' }, url: '/rpc' }), undefined, '空串不是一块令牌');
+  assert.equal(clientTokenOf({ headers: { 'x-skylight-token': ['a', 'b'] }, url: '/rpc' }), undefined, '重复头不拼');
   assert.equal(clientTokenOf({ headers: {}, url: 'http://[bad' }), undefined, '坏 URL 不抛');
   // 只提取：它不查表、不判越权，坏令牌原样交回去（由 scopeOf 判 host/unauthorized）。
-  assert.equal(clientTokenOf({ headers: { 'x-io-workbench-token': 'not-a-real-token' }, url: '/rpc' }), 'not-a-real-token');
+  assert.equal(clientTokenOf({ headers: { 'x-skylight-token': 'not-a-real-token' }, url: '/rpc' }), 'not-a-real-token');
 
   // 没进 client-registry 的公开面：注册表实例上没有这个方法。
   const registry = new ClientRegistry({ rootToken: ROOT_TOKEN });
@@ -1575,7 +1575,7 @@ test('clients: /client/register maps project to projectKey and only root token c
     const url = `http://127.0.0.1:${port}/client/register`;
     const post = (body, token) => fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...token === undefined ? {} : { 'x-io-workbench-token': token } },
+      headers: { 'content-type': 'application/json', ...token === undefined ? {} : { 'x-skylight-token': token } },
       body: JSON.stringify(body),
     });
 
@@ -1638,7 +1638,7 @@ test('clients: /client/register maps project to projectKey and only root token c
     // 非法 JSON 也是参数问题，不是 500。
     const broken = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-io-workbench-token': ROOT_TOKEN },
+      headers: { 'content-type': 'application/json', 'x-skylight-token': ROOT_TOKEN },
       body: '{not json',
     });
     assert.equal(broken.status, 400);
@@ -1761,7 +1761,7 @@ test('envelope: /health is open, /rpc needs a token, /events upgrades with ?toke
 
     const rpc = (body, token = ROOT_TOKEN) => fetch(`${base}${ENDPOINTS.RPC}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-io-workbench-token': token },
+      headers: { 'content-type': 'application/json', 'x-skylight-token': token },
       body: JSON.stringify(body),
     });
 

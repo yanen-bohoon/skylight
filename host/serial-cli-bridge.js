@@ -28,11 +28,11 @@ export function resolveStableDiscoveryDirectory({
   if (platform === 'win32') {
     const configured = typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
     const base = configured !== '' ? configured : path.join(home, 'AppData', 'Local');
-    return path.join(base, 'dsh-serial-log');
+    return path.join(base, 'skylight-cli');
   }
   const runtime = typeof env.XDG_RUNTIME_DIR === 'string' ? env.XDG_RUNTIME_DIR.trim() : '';
   const base = runtime !== '' ? runtime : path.join(home, '.local', 'state');
-  return path.join(base, 'dsh-serial-log');
+  return path.join(base, 'skylight-cli');
 }
 
 /**
@@ -61,11 +61,11 @@ export function instanceDiscoveryFile({ pid = process.pid, token, directory } = 
 }
 
 /**
- * 过渡期的老位置：还没升级的老 CLI 只读 `%TEMP%\dsh-serial-log-cli.json`，所以宿主
+ * 过渡期的老位置：还没升级的老 CLI 只读 `%TEMP%\skylight-cli.json`，所以宿主
  * 额外写一份内容相同的到这里。全仓检出都换成新 CLI 之后，这一档连同双写一起撤掉。
  */
 export function resolveLegacyDiscoveryFile({ env = process.env } = {}) {
-  return path.join(env.TEMP?.trim() || env.TMP?.trim() || os.tmpdir(), 'dsh-serial-log-cli.json');
+  return path.join(env.TEMP?.trim() || env.TMP?.trim() || os.tmpdir(), 'skylight-cli.json');
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;

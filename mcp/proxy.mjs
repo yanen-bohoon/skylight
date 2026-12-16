@@ -17,7 +17,8 @@
  * 调 `POST /client/register {kind:'mcp', project, agent, pid}` 换出该项目的**项目级令牌**并按
  * `url + project` 缓存（同一项目只注册一次，并发共享在飞 Promise，LRU 上限 32）。`/rpc` 只带
  * 项目级令牌；`agent` 只从 `--agent-name` > `DSH_AGENT_NAME` > MCP `clientInfo.name` 解析。
- * 可选白名单 `--allow-project`（可重复）或 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS`（逗号分隔）。
+ * 可选白名单 `--allow-project`（可重复）或 `SKYLIGHT_ALLOWED_PROJECTS`（逗号分隔；旧名
+ * `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 仅在新名未设置时兼容回退）。
  */
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -119,7 +120,8 @@ export function projectOf(args) {
 
 /**
  * 可选项目白名单（§5.4.2）：`--allow-project`（可重复）与
- * `DSH_IO_WORKBENCH_ALLOWED_PROJECTS`（逗号分隔）合并；逐字 trim 后匹配。
+ * `SKYLIGHT_ALLOWED_PROJECTS`（逗号分隔；旧名 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS`
+ * 在主名未设置时兼容回退）合并；逐字 trim 后匹配。
  */
 function allowProjectsOf({ argv, env, allowProjects }) {
   const allowed = new Set();
@@ -128,8 +130,12 @@ function allowProjectsOf({ argv, env, allowProjects }) {
     if (text !== null) allowed.add(text);
   };
   for (const value of flagValues(argv, '--allow-project')) add(value);
-  if (typeof env?.DSH_IO_WORKBENCH_ALLOWED_PROJECTS === 'string') {
-    for (const part of env.DSH_IO_WORKBENCH_ALLOWED_PROJECTS.split(',')) add(part);
+  const primary = textOf(env?.SKYLIGHT_ALLOWED_PROJECTS);
+  const legacy = primary === null ? textOf(env?.DSH_IO_WORKBENCH_ALLOWED_PROJECTS) : null;
+  if (primary !== null) {
+    for (const part of primary.split(',')) add(part);
+  } else if (legacy !== null) {
+    for (const part of legacy.split(',')) add(part);
   }
   if (Array.isArray(allowProjects)) {
     for (const value of allowProjects) add(value);

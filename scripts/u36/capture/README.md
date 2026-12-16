@@ -28,7 +28,7 @@
 | `scenarios.mjs` | §10 的逐行剧本：会话投影 + 主机回答 + 步骤 + `expect`（可打勾项） |
 | `steps.mjs` | 在渲染层里"点/敲/等"；`hostEvent` 交给主进程投递（渲染层没有伪造主机事实的能力） |
 | `scripted-host.mjs` | 主机替身：`/rpc`、`/events`、两条数据面流；`crash()` 连监听一起关 = 进程级消失 |
-| `drive-boot.js` | 驱动页的接缝与探针（`window.ioWorkbench`、`window.__ioWorkbenchDrive`、`__u36OpenSettings/OpenLogViewer`） |
+| `drive-boot.js` | 驱动页的接缝与探针（`window.skylight`、`window.__ioWorkbenchDrive`、`__u36OpenSettings/OpenLogViewer`） |
 | `preload-u36.mjs` | 与 `shell/preload.mjs` 同形的 kernel，只把 `/rpc`/`/events` 转到主进程的替身 |
 
 驱动页不是"另一份页面"：`main.mjs` 只在 `window.html` 的 React 之前插一行 `drive-boot.js`，其余字节逐字保留。

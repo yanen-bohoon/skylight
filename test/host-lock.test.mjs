@@ -902,6 +902,7 @@ test('main: migration runs before the lock and before any route', async (t) => {
     // 这里显式不要服务（`null` 是测试的明确选择，不是生产的默认占位）。
     services: null,
     migrate: async ({ dataDir }) => { order.push('migrate'); return { skipped: true, warnings: [], dataDir }; },
+    launcherMigration: null,
     acquire: async () => { order.push('lock'); return { ok: true, mode: 'spawn', pid: 1 }; },
     spawnShell: () => assert.fail('--shell=never 不许起壳'),
     listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
@@ -926,6 +927,7 @@ test('lock file: deleted on normal exit, kept on crash, always parseable JSON', 
     ...root,
     shellMode: 'auto',
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
     // 本用例只看锁文件；auto 的 ready 后起壳由 U40 的专门用例验证，这里给空实现避免真开窗口。
@@ -975,6 +977,7 @@ test('shutdown: S4 sends host/stopped before closing sockets and exits 0', async
     ...root,
     shellMode: 'auto',
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
     // auto 的 ready 后起壳不由本用例负责（U40 专门用例覆盖），别真开窗口。
@@ -1036,6 +1039,7 @@ test('launch: discovery file carries the root token and a live /health', async (
     ...root,
     shellMode: 'never',
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     token,
     listen: async () => ({ url: 'http://127.0.0.1:45678', close: async () => {} }),

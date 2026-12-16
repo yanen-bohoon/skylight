@@ -61,6 +61,7 @@ async function startHost(t, {
     now,
     services: null,
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
     createServer: fakeServer(shellState),

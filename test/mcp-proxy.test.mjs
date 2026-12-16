@@ -353,7 +353,7 @@ test('stdio: tools/list and initialize are the host/mcp-face.js definitions', as
   input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18' } })}\n`);
   const initialized = await client.next();
   assert.equal(initialized.result.protocolVersion, '2025-06-18');
-  assert.deepEqual(initialized.result.serverInfo, { name: 'dsh-pane-serial', version: '0.3.0' });
+  assert.deepEqual(initialized.result.serverInfo, { name: 'skylight', version: '0.3.0' });
   assert.match(initialized.result.instructions, /host-launch-failed/);
   assert.match(initialized.result.instructions, /explicit project/i);
 });
@@ -842,7 +842,7 @@ test('tokens: host restart clears the whole per-project cache and re-registers e
   assert.ok(host.actions.every((entry) => host.issued.includes(entry.token)));
 });
 
-test('allowlist: --allow-project and DSH_IO_WORKBENCH_ALLOWED_PROJECTS gate projects before registration', async (t) => {
+test('allowlist: --allow-project and SKYLIGHT_ALLOWED_PROJECTS gate projects before registration', async (t) => {
   const directory = await tempDir(t, 'v3-allow-');
   const host = await startFakeHost(t);
   const discoveryFile = writeDiscovery(directory, { url: host.url });
@@ -850,7 +850,7 @@ test('allowlist: --allow-project and DSH_IO_WORKBENCH_ALLOWED_PROJECTS gate proj
     directory,
     hello: async () => helloFor(discoveryFile),
     argv: ['--allow-project', 'C:/work/a', '--allow-project=C:/work/b'],
-    env: { DSH_IO_WORKBENCH_ALLOWED_PROJECTS: ' C:/work/c , C:/work/d ' },
+    env: { SKYLIGHT_ALLOWED_PROJECTS: ' C:/work/c , C:/work/d ' },
   });
 
   for (const project of [' C:/work/a ', 'C:/work/b', 'C:/work/c', 'C:/work/d']) {
@@ -880,6 +880,37 @@ test('allowlist: --allow-project and DSH_IO_WORKBENCH_ALLOWED_PROJECTS gate proj
   assert.equal(optionDenied.ok, false);
   assert.equal(optionDenied.error.code, 'session/scope-required');
   assert.equal(host.registers.length, 5);
+});
+
+test('allowlist: legacy DSH_IO_WORKBENCH_ALLOWED_PROJECTS is a fallback, new name wins', async (t) => {
+  const directory = await tempDir(t, 'v3-allow-legacy-');
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+
+  const legacyLink = linkFor({
+    directory,
+    hello: async () => helloFor(discoveryFile),
+    env: { DSH_IO_WORKBENCH_ALLOWED_PROJECTS: ' C:/work/legacy ' },
+  });
+  assert.equal((await legacyLink.callTool('serial_list', { project: 'C:/work/legacy' })).ok, true);
+  const legacyDenied = await legacyLink.callTool('serial_list', { project: 'C:/work/other' });
+  assert.equal(legacyDenied.ok, false);
+  assert.equal(legacyDenied.error.code, 'session/scope-required');
+
+  // 新名已设置时旧名不再生效：只在旧名里的项目被拒，只在新名里的项目放行。
+  const bothLink = linkFor({
+    directory,
+    hello: async () => helloFor(discoveryFile),
+    env: {
+      SKYLIGHT_ALLOWED_PROJECTS: 'C:/work/primary',
+      DSH_IO_WORKBENCH_ALLOWED_PROJECTS: 'C:/work/legacy',
+    },
+  });
+  assert.equal((await bothLink.callTool('serial_list', { project: 'C:/work/primary' })).ok, true);
+  const oldIgnored = await bothLink.callTool('serial_list', { project: 'C:/work/legacy' });
+  assert.equal(oldIgnored.ok, false);
+  assert.equal(oldIgnored.error.code, 'session/scope-required');
+  assert.deepEqual(host.registers.map((entry) => entry.body.project), ['C:/work/legacy', 'C:/work/primary']);
 });
 
 test('validation: callTool rejects missing/invalid project before touching the host', async (t) => {

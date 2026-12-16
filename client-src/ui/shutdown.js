@@ -699,7 +699,7 @@ export function createShutdownSurface({
       return model.open({ entry });
     },
 
-    /** 窗口 × 的入口（主进程序经 `io-workbench:window` 交过来）。 */
+    /** 窗口 × 的入口（主进程序经 `skylight:window` 交过来）。 */
     windowClose,
 
     /**
