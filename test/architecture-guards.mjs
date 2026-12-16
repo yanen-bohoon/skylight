@@ -399,6 +399,10 @@ export const LAYER_EDGE_EXEMPTIONS = Object.freeze({
   // 壳令牌表是 `--sh-*` 的唯一取值来源（UI 规格 §7.5），桥必须读它而不是抄一份色值。
   // 只许这一条边：`client-src` 的其他任何模块都不许碰 `shell/main.mjs`（那是 Electron 主进程）。
   'client-src/ -> shell/': Object.freeze(['client-src/lib/shell-tokens.js -> shell/tokens.mjs']),
+  // item 82：开发期热加载的监听集必须与 `client.js` 的构建输入同源：watcher 直接读
+  // `scripts/build-client.mjs` 导出的 `CLIENT_REGIONS` 生成监听目标，不手抄一份区域文件表。
+  // `scripts/` 不在五层表里（layerOf 为 null），所以按目标文件登记这一条边。
+  'shell/ -> scripts/build-client.mjs': Object.freeze(['shell/dev-hot-reload.mjs -> scripts/build-client.mjs']),
 });
 
 const SIMPLE_ESCAPES = Object.freeze({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' });
@@ -609,7 +613,9 @@ export function layerViolations(source, importerFile) {
     if (target === null) continue;
     const to = layerOf(target);
     if (to !== null && allowed.includes(to)) continue;
-    const exempt = LAYER_EDGE_EXEMPTIONS[`${from} -> ${to}`] ?? [];
+    const exempt = LAYER_EDGE_EXEMPTIONS[`${from} -> ${to}`]
+      ?? LAYER_EDGE_EXEMPTIONS[`${from} -> ${target}`]
+      ?? [];
     if (exempt.includes(`${importerFile} -> ${target}`)) continue;
     offenders.push(`${importerFile} -> ${target}`);
   }

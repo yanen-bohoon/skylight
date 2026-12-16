@@ -84,6 +84,7 @@
       "host/**/*",
       "shell/**/*",
       "client.js",
+      "scripts/build-client.mjs",
       "locale/**/*",
       "icon.svg"
     ],

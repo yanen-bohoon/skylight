@@ -673,6 +673,18 @@ export async function createElectronShell({
     carrier.socket.addEventListener('close', (frame) => event.sender.send(channel, { close: true, code: frame.code }));
   });
 
+  // item 82：开发期热加载只在 `app.isPackaged === false` 且带 `--dev`（`npm run dev`）时挂
+  // watcher；`npm start` 与打包版在这里拿到 `null`，连一个 fs.watch 都不建。它只重建
+  // client.js 并刷新渲染层，主机进程（串口/SSH 会话）不动。
+  // 必须排在 `await shell.launch()` 之前：首次启动拉起主机/扫描期间保存的修改也要触发构建；
+  // 窗口还没就绪时刷新会安全跳过（产物已落盘，窗口起来后读到的就是新 client.js）。
+  const devHotReload = startDevHotReload({
+    argv,
+    isPackaged: app.isPackaged,
+    resolveWindow: () => shell.window(),
+  });
+  app.on?.('before-quit', () => devHotReload?.close());
+
   await shell.launch().then(async (launched) => {
     // U36 B3：主机没起来时窗口也要开——P12（启动失败）是唯一说得清原因的界面，
     // 它需要 `{code, message}`；没有窗口这条事实就永远到不了人眼前。
@@ -680,15 +692,6 @@ export async function createElectronShell({
       await deliverHostFailure(shell, launched.error ?? null);
     }
   });
-  // item 82：开发期热加载只在 `app.isPackaged === false` 且带 `--dev`（`npm run dev`）时挂
-  // watcher；`npm start` 与打包版在这里拿到 `null`，连一个 fs.watch 都不建。它只重建
-  // client.js 并刷新渲染层，主机进程（串口/SSH 会话）不动。
-  const devHotReload = startDevHotReload({
-    argv,
-    isPackaged: app.isPackaged,
-    resolveWindow: () => shell.window(),
-  });
-  app.on?.('before-quit', () => devHotReload?.close());
   return Object.freeze({ ...shell, electron: api });
 }
 
