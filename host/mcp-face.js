@@ -6,7 +6,13 @@
  * `operation-result.js`、`serial-open-options.js`、`flash-parameters.js`、
  * `project-scope.js`、`serial-event.js`——工具面不认识任何服务，也不认识会话。
  */
-import { MCP_PROTOCOL_VERSIONS, MCP_SERVER_VERSION, ACTION_NAMES } from './protocol.js';
+import {
+  MCP_PROTOCOL_VERSIONS,
+  MCP_SERVER_VERSION,
+  ACTION_NAMES,
+  SERIAL_RAW_READ_MODES,
+  SERIAL_READ_INCLUDE_VALUES,
+} from './protocol.js';
 import { failure } from './operation-result.js';
 import { DEFAULT_BAUD_RATE, DATA_BITS_VALUES, PARITY_VALUES, STOP_BITS_VALUES } from './serial-open-options.js';
 import { FLASH_PARAMETERS, FLASH_TOOL_DESCRIPTION } from './flash-parameters.js';
@@ -172,7 +178,9 @@ export const TOOLS = Object.freeze([
     description: 'Read session lines after an opaque cursor and return them as one text block plus the '
       + 'nextCursor to pass back on the next call. project is required. Each returned line also appears in '
       + 'events (cursor, timestamp, hostTime, clock:"host", kind, port, source, text, optional truncated/detail); '
-      + 'events.length equals lineCount. maxBytes is a whole-line budget: newlines count, complete lines are '
+      + 'events.length equals lineCount. include selects the payload: "both" (default) returns text and events, '
+      + '"text" omits events, "events" omits the top-level text while events[].text keeps each line. maxBytes is a '
+      + 'whole-line budget: newlines count, complete lines are '
       + 'returned until the next would exceed it, and a first line over budget is truncated on a UTF-8 boundary '
       + 'with truncated:true. maxLines limits returned lines before the byte budget. The response also carries a '
       + 'raw summary ({available, fileRef, streamBytes, persistedBytes, lostBytes, lostChunks, gaps}) for the '
@@ -194,6 +202,12 @@ export const TOOLS = Object.freeze([
           description: 'Optional maximum number of returned lines (>0), applied before the maxBytes whole-line budget.',
         },
         waitMs: { type: 'integer', description: 'How long to wait for new lines before returning, default 0, max 30000.' },
+        include: {
+          type: 'string',
+          enum: [...SERIAL_READ_INCLUDE_VALUES],
+          default: 'both',
+          description: 'Payload selection: "both" (default) returns text and events, "text" omits events, "events" omits the top-level text (events[].text still carries each line).',
+        },
       },
       required: ['sessionId'],
     }),
@@ -295,7 +309,11 @@ export const TOOLS = Object.freeze([
       + 'byteOffset is a FILE offset in raw.bin, not a stream offset; start at 0 and pass nextOffset back until '
       + 'eof:true. maxBytes defaults to 65536 (1..1048576). streamBytes/persistedBytes/lostBytes/lostChunks/gaps '
       + 'describe capture loss: gaps are logical stream ranges whose bytes were never persisted, so the returned '
-      + 'bytes may be shorter than the stream range they cover. The fileRef is opaque; never turn it into a host '
+      + 'bytes may be shorter than the stream range they cover. mode defaults to "base64"; an explicit mode:"file" '
+      + 'returns no bytes, only the host-local absolute paths of raw.bin, raw.index.ndjson and raw.meta.json plus '
+      + 'the same counters, for a local agent to read the files directly. Paths appear only with mode:"file" and '
+      + 'are for local agents only; the default response and every error never contain host paths. Never pass a '
+      + 'path: sessions are resolved by project scope only. The fileRef is opaque; never turn it into a host '
       + 'path. Works for open and closed sessions of the caller project. Example: serial_raw_read({'
       + 'project:"C:\\\\work\\\\demo", sessionId:"serial-1", byteOffset:0, maxBytes:65536}) → '
       + '{ ok, bytes:"<base64>", nextOffset, eof:false, ... }.',
@@ -315,6 +333,12 @@ export const TOOLS = Object.freeze([
           maximum: 1048576,
           default: 65536,
           description: 'Maximum bytes to return, 1..1048576; defaults to 65536.',
+        },
+        mode: {
+          type: 'string',
+          enum: [...SERIAL_RAW_READ_MODES],
+          default: 'base64',
+          description: 'Response form: "base64" (default) returns a bytes page and never host paths; "file" returns host-local absolute paths of raw.bin, raw.index.ndjson and raw.meta.json for a local agent, with no base64 payload.',
         },
       },
       required: ['sessionId'],
@@ -379,12 +403,15 @@ export const INSTRUCTIONS = 'Every tool call requires an explicit project argume
   + '(literal comparison, no path normalization) for the call; never omit it and never pass projectKey, agent or '
   + 'scope. Serial and SSH access always goes through the Host sessions the human panel shares; never open a '
   + 'second COM handle. serial_status only returns the sessions of your own project, and ssh_exec returns the '
-  + 'real stdout and exitCode. serial_read returns normalized events alongside text; serial_flash validates '
+  + 'real stdout and exitCode. serial_read returns normalized events alongside text unless include selects '
+  + 'text-only or events-only; serial_flash validates '
   + 'firmware and an explicit offset, suspends the shared session while esptool runs, honors verify:false via '
   + '--no-verify, and relies on esptool default reset (no separate reset option). serial_wait waits for presence '
   + 'events on an existing session and never creates one; its afterCursor uses event.cursor, not '
-  + 'serial_read.nextCursor. serial_raw_read returns base64 RX bytes by raw.bin file offset (raw, undecoded, TX '
-  + 'excluded); follow nextOffset until eof and treat fileRef as opaque. If a call returns host-not-running, the proxy may start the Host once; if that '
+  + 'serial_read.nextCursor. serial_raw_read returns base64 RX bytes by raw.bin file offset by default (raw, '
+  + 'undecoded, TX excluded); follow nextOffset until eof and treat fileRef as opaque. Only an explicit '
+  + 'mode:"file" returns host-local absolute paths of raw.bin, raw.index.ndjson and raw.meta.json for a local '
+  + 'agent to read directly; the default response and every error never contain host paths. If a call returns host-not-running, the proxy may start the Host once; if that '
   + 'returns host-launch-failed, tell the owner and wait for their decision.';
 
 /**
@@ -451,9 +478,13 @@ export function toolArgumentProblem(tool, args) {
     }
     return null;
   }
-  if (tool?.name === 'serial_read' && args.maxLines !== undefined
-    && (!Number.isInteger(args.maxLines) || args.maxLines <= 0)) {
-    return 'argument maxLines must be a positive integer';
+  if (tool?.name === 'serial_read') {
+    if (args.maxLines !== undefined && (!Number.isInteger(args.maxLines) || args.maxLines <= 0)) {
+      return 'argument maxLines must be a positive integer';
+    }
+    if (args.include !== undefined && !SERIAL_READ_INCLUDE_VALUES.includes(args.include)) {
+      return `argument include must be one of ${SERIAL_READ_INCLUDE_VALUES.join(', ')}`;
+    }
   }
   if (tool?.name === 'serial_raw_read') {
     if (args.byteOffset !== undefined && (!Number.isInteger(args.byteOffset) || args.byteOffset < 0)) {
@@ -462,6 +493,9 @@ export function toolArgumentProblem(tool, args) {
     if (args.maxBytes !== undefined
       && (!Number.isInteger(args.maxBytes) || args.maxBytes < 1 || args.maxBytes > 1048576)) {
       return 'argument maxBytes must be an integer between 1 and 1048576';
+    }
+    if (args.mode !== undefined && !SERIAL_RAW_READ_MODES.includes(args.mode)) {
+      return `argument mode must be one of ${SERIAL_RAW_READ_MODES.join(', ')}`;
     }
   }
   if (tool?.name === 'serial_wait') {

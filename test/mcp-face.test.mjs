@@ -49,7 +49,7 @@ const TOOL_PARAMETERS = {
   serial_list: ['project'],
   serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'presencePolicy', 'stableId'],
   serial_write: ['project', 'sessionId', 'text'],
-  serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'maxLines', 'waitMs'],
+  serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'maxLines', 'waitMs', 'include'],
   serial_close: ['project', 'sessionId'],
   ssh_open: ['project', 'host', 'port', 'username', 'keyPath', 'name'],
   ssh_exec: ['project', 'sessionId', 'command', 'timeoutMs'],
@@ -59,7 +59,7 @@ const TOOL_PARAMETERS = {
     'timeoutMs', 'waitForDeviceMs',
   ],
   serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs'],
-  serial_raw_read: ['project', 'sessionId', 'byteOffset', 'maxBytes'],
+  serial_raw_read: ['project', 'sessionId', 'byteOffset', 'maxBytes', 'mode'],
 };
 
 const REQUIRED = {
@@ -118,7 +118,7 @@ test('tools: required arrays and enums are identical to the frozen contract for 
   }
   assert.deepEqual(enums, [
     'serial_open.dataBits', 'serial_open.stopBits', 'serial_open.parity',
-    'serial_flash.action', 'serial_wait.event',
+    'serial_read.include', 'serial_flash.action', 'serial_wait.event', 'serial_raw_read.mode',
   ]);
 });
 
@@ -311,6 +311,54 @@ test('tools: serial_wait cross-field rules (exactly one of sessionId/stableId, e
   assert.equal(face.toolArgumentProblem(tool, { sessionId: 's1' }), 'missing required argument project');
 });
 
+test('tools: serial_read.include and serial_raw_read.mode enums keep the old defaults', () => {
+  const read = byName().get('serial_read');
+  assert.deepEqual(read.inputSchema.properties.include.enum, ['text', 'events', 'both']);
+  assert.equal(read.inputSchema.properties.include.default, 'both');
+  assert.ok(!read.inputSchema.required.includes('include'), 'include 必须可选（缺省 both 就是旧行为）');
+  assert.equal(face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1' }), null, '缺省 both');
+  for (const include of ['text', 'events', 'both']) {
+    assert.equal(face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include }), null, include);
+  }
+  assert.equal(
+    face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include: 'none' }),
+    'argument include must be one of text, events, both',
+  );
+  assert.equal(
+    face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include: 1 }),
+    'argument include must be string',
+    '非字符串先被通用类型校验挡住',
+  );
+
+  const raw = byName().get('serial_raw_read');
+  assert.deepEqual(raw.inputSchema.properties.mode.enum, ['base64', 'file']);
+  assert.equal(raw.inputSchema.properties.mode.default, 'base64');
+  assert.ok(!raw.inputSchema.required.includes('mode'), 'mode 必须可选（缺省 base64 不回宿主路径）');
+  assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1' }), null, '缺省 base64');
+  for (const mode of ['base64', 'file']) {
+    assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode }), null, mode);
+  }
+  assert.equal(
+    face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode: 'paths' }),
+    'argument mode must be one of base64, file',
+  );
+  assert.equal(
+    face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode: true }),
+    'argument mode must be string',
+    '非字符串先被通用类型校验挡住',
+  );
+
+  // /rpc 参数同名透传：新参数不改变 project → projectKey 的映射，也不新增身份字段。
+  assert.deepEqual(face.rpcRequest('serial_read', { project: PROJECT, sessionId: 's1', include: 'events' }), {
+    action: protocol.ACTION_NAMES.SERIAL[2],
+    params: { projectKey: PROJECT, sessionId: 's1', include: 'events' },
+  });
+  assert.deepEqual(face.rpcRequest('serial_raw_read', { project: PROJECT, sessionId: 's1', mode: 'file' }), {
+    action: protocol.ACTION_NAMES.SERIAL[6],
+    params: { projectKey: PROJECT, sessionId: 's1', mode: 'file' },
+  });
+});
+
 test('tools: the v0 limitation paragraph is gone from every description', () => {
   const banned = [
     /v0 limitation/i,
@@ -354,6 +402,9 @@ test('tools: the v0 limitation paragraph is gone from every description', () => 
   const read = tools.get('serial_read').description;
   assert.match(read, /events/);
   assert.match(read, /maxLines/);
+  assert.match(read, /include/);
+  assert.match(tools.get('serial_raw_read').description, /mode:"file"/);
+  assert.match(tools.get('serial_raw_read').description, /local agent/i);
   const waitDesc = tools.get('serial_wait').description;
   assert.match(waitDesc, /presence/);
   assert.match(waitDesc, /never creates/i);
@@ -574,6 +625,8 @@ test('init: serverInfo.version is 0.3.0, protocolVersion is still a date string,
   assert.match(face.INSTRUCTIONS, /serial_wait[^.]*presence/i);
   assert.match(face.INSTRUCTIONS, /never creates/i);
   assert.match(face.INSTRUCTIONS, /serial_raw_read[^.]*base64/i, 'instructions 必须写明 serial_raw_read 返回 base64 原始字节');
+  assert.match(face.INSTRUCTIONS, /serial_read[^.]*include/i, 'instructions 必须写明 serial_read 的 include');
+  assert.match(face.INSTRUCTIONS, /mode:"file"/i, 'instructions 必须写明显式 mode:"file" 才回宿主路径');
 });
 
 /* ─────────────────────── 结果字段：会话投影穿过 MCP 面 ─────────────────────── */

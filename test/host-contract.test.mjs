@@ -141,7 +141,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['name', 'string', false]],
   'serial.write': [['sessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
   'serial.read': [['sessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
-    ['maxLines', 'integer', false], ['waitMs', 'integer', false]],
+    ['maxLines', 'integer', false], ['waitMs', 'integer', false], ['include', 'string', false]],
   'serial.snapshot': [['sessionId', 'string', true], ['maxLines', 'integer', false]],
   // U15：`serial.flash` 的字段以 `flash-tool.PARAMETERS` 为唯一契约，这里手抄同一份字段名
   // （顺序同 `PARAMETERS.properties`）。动作层多收、少收、拼错任何一个都会在这里红。
@@ -152,7 +152,9 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'serial.wait': [['sessionId', 'string', false], ['stableId', 'string', false], ['event', 'string', false],
     ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false]],
   // §4.4 C（v3 第二批）：byteOffset 是 raw.bin 文件偏移，maxBytes 1..1048576。
-  'serial.raw.read': [['sessionId', 'string', true], ['byteOffset', 'integer', false], ['maxBytes', 'integer', false]],
+  // 第三批：mode 缺省 base64，显式 file 才回宿主路径。
+  'serial.raw.read': [['sessionId', 'string', true], ['byteOffset', 'integer', false], ['maxBytes', 'integer', false],
+    ['mode', 'string', false]],
   'ssh.open': [['host', 'string', false], ['port', 'integer', false], ['user', 'string', false],
     ['identityFile', 'string', false], ['password', 'string', false], ['profileId', 'string', false],
     ['managedKey', 'boolean', false], ['name', 'string', false]],
@@ -1286,6 +1288,8 @@ test('validation: any bad param is session/validation-failed, host/validation-fa
     ['serial.write', { sessionId: 's1', data: 'x', encoding: 'base64' }],
     ['serial.read', { sessionId: 's1', waitMs: 'soon' }],
     ['serial.read', { sessionId: 's1', waitMs: 30_001 }],
+    ['serial.read', { sessionId: 's1', include: 'none' }],
+    ['serial.raw.read', { sessionId: 's1', mode: 'paths' }],
     ['serial.snapshot', { sessionId: 's1', maxLines: 0 }],
     ['ssh.exec', { sessionId: 's1', command: 3 }],
     ['ssh.read', { sessionId: 's1', mode: 'poem' }],

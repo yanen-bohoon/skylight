@@ -8,7 +8,7 @@ import { promises as fsp } from 'node:fs';
 import { SerialSession } from '../host/serial-session.js';
 import { attachLogPersister } from '../host/log-persister.js';
 import { SerialLogArchive } from '../host/log-archive.js';
-import { runSerialRead, runSerialRawRead } from '../host/actions.js';
+import { ACTION_PARAMS, runSerialRead, runSerialRawRead } from '../host/actions.js';
 import { mcpResult } from '../host/mcp-face.js';
 import {
   DEFAULT_RAW_MAX_BYTES_PER_SESSION,
@@ -1415,6 +1415,178 @@ test('raw 未启用：serial_read.raw 报 disabled，readRaw 报 logs/raw-unavai
 
     await session.close();
     await archive.closeSession('serial-raw-off');
+  } finally {
+    archive.dispose();
+    cleanup(directory);
+  }
+});
+
+/* ─────────────────── 成本优化：serial_read.include / serial_raw_read.mode ─────────────────── */
+
+test('include：缺省 both 与旧回包一致，text 只去 events，events 只去顶层 text', async () => {
+  const directory = tempDir('include');
+  const archive = makeArchive(directory);
+  try {
+    const { transport, session } = await attachRawSession(archive, { sessionId: 'serial-include' });
+    transport.emitBytes(Buffer.from('L1\nL2\n'));
+    await waitFor(() => session.getStats().totalLines === 2, '行缓冲收齐');
+    const read = (params) => runSerialRead(actionContext({
+      session, archive, sessionId: 'serial-include', params,
+    }));
+
+    const base = await read({});
+    assert.equal(base.ok, true, JSON.stringify(base.error));
+    assert.deepEqual(
+      Object.keys(base.value).sort(),
+      ['dropped', 'events', 'lineCount', 'nextCursor', 'raw', 'text', 'totalLines'],
+      '缺省 include 必须就是旧回包的七个字段',
+    );
+    assert.equal(base.value.text, 'L1\nL2');
+    assert.equal(base.value.events.length, 2);
+
+    const both = await read({ include: 'both' });
+    assert.deepEqual(both.value, base.value, 'include:"both" 与缺省逐字段相同');
+
+    const textOnly = await read({ include: 'text' });
+    assert.deepEqual(
+      Object.keys(textOnly.value).sort(),
+      ['dropped', 'lineCount', 'nextCursor', 'raw', 'text', 'totalLines'],
+    );
+    assert.equal(Object.hasOwn(textOnly.value, 'events'), false, 'text 模式不重复搬 events');
+    for (const key of ['text', 'nextCursor', 'lineCount', 'totalLines', 'dropped', 'raw']) {
+      assert.deepEqual(textOnly.value[key], base.value[key], `include:"text" 的 ${key} 不许变化`);
+    }
+
+    const eventsOnly = await read({ include: 'events' });
+    assert.deepEqual(
+      Object.keys(eventsOnly.value).sort(),
+      ['dropped', 'events', 'lineCount', 'nextCursor', 'raw', 'totalLines'],
+    );
+    assert.equal(Object.hasOwn(eventsOnly.value, 'text'), false, 'events 模式不重复搬顶层 text');
+    assert.deepEqual(eventsOnly.value.events, base.value.events, 'events[].text 仍是一行一条');
+    assert.equal(eventsOnly.value.events.map((event) => event.text).join('\n'), 'L1\nL2');
+
+    // 动作层参数表：非法值只给判据（分派器统一包成 session/validation-failed，host-contract 覆盖）。
+    assert.equal(ACTION_PARAMS['serial.read'].include({ include: 'none' }), 'include 必须是 text/events/both 之一');
+    assert.equal(ACTION_PARAMS['serial.read'].include({ include: 'events' }), null);
+    assert.equal(ACTION_PARAMS['serial.read'].include({}), null);
+
+    await session.close();
+    await archive.closeSession('serial-include');
+  } finally {
+    archive.dispose();
+    cleanup(directory);
+  }
+});
+
+test('mode：缺省 base64 不回路径；显式 file 回真实存在的会话文件且不含 base64 字节（活跃会话）', async () => {
+  const directory = tempDir('mode-active');
+  const archive = makeArchive(directory);
+  try {
+    const { transport, session, writer } = await attachRawSession(archive, { sessionId: 'serial-mode-active' });
+    const payload = Buffer.from('ACTIVE-RAW\n');
+    transport.emitBytes(payload);
+    const persister = archive.rawPersisterOf('serial-mode-active');
+    await waitFor(() => persister.stats().persistedBytes === payload.length, 'raw 落盘');
+    const read = (params) => runSerialRawRead(actionContext({
+      session, archive, sessionId: 'serial-mode-active', action: 'serial.raw.read', params,
+    }));
+
+    const base = await read({});
+    assert.deepEqual(
+      Object.keys(base.value).sort(),
+      ['byteLength', 'byteOffset', 'bytes', 'eof', 'fileRef', 'gaps', 'lostBytes', 'lostChunks',
+        'nextOffset', 'persistedBytes', 'sessionId', 'streamBytes'],
+      '缺省 mode 仍是冻结的 base64 页',
+    );
+    assert.equal(Object.hasOwn(base.value, 'paths'), false);
+    assert.equal(Object.hasOwn(base.value, 'mode'), false);
+    assert.equal(JSON.stringify(base.value).includes(directory), false, '缺省回包绝不带宿主路径');
+
+    const explicit = await read({ mode: 'base64' });
+    assert.deepEqual(explicit.value, base.value, '显式 mode:"base64" 与缺省逐字段相同');
+
+    const file = await read({ mode: 'file' });
+    assert.equal(file.ok, true, JSON.stringify(file.error));
+    assert.deepEqual(
+      Object.keys(file.value).sort(),
+      ['fileRef', 'gaps', 'lostBytes', 'lostChunks', 'mode', 'paths', 'persistedBytes', 'sessionId', 'streamBytes'],
+      'file 模式只回路径与同一份计数',
+    );
+    assert.equal(file.value.mode, 'file');
+    assert.equal(Object.hasOwn(file.value, 'bytes'), false, 'file 模式不搬 base64');
+    assert.equal(JSON.stringify(file.value).includes(payload.toString('base64')), false, 'file 回包不含 base64 字节');
+    assert.deepEqual(file.value.paths, {
+      rawBin: path.join(writer.directory, RAW_BIN_FILE),
+      rawIndex: path.join(writer.directory, RAW_INDEX_FILE),
+      rawMeta: path.join(writer.directory, RAW_META_FILE),
+    });
+    for (const [name, filePath] of Object.entries(file.value.paths)) {
+      assert.equal(path.isAbsolute(filePath), true, `${name} 必须是宿主绝对路径`);
+      assert.equal(path.dirname(filePath), writer.directory, `${name} 必须在会话日志目录下`);
+      assert.equal(fs.statSync(filePath).isFile(), true, `${name} 必须是已落盘的真实文件`);
+    }
+    // 计数与 base64 页同一口径（同一次请求族的同一份 stats）。
+    for (const key of ['fileRef', 'streamBytes', 'persistedBytes', 'lostBytes', 'lostChunks', 'gaps']) {
+      assert.deepEqual(file.value[key], base.value[key], `file 模式的 ${key} 必须与 base64 页一致`);
+    }
+    // MCP 面原样投影：路径只出现在显式 file 的成功回包里。
+    const fileMcp = JSON.parse(mcpResult(file, 'serial_raw_read').content[0].text);
+    assert.deepEqual(fileMcp.paths, file.value.paths);
+    assert.equal(
+      JSON.stringify(JSON.parse(mcpResult(base, 'serial_raw_read').content[0].text)).includes(directory),
+      false,
+      'MCP 的 base64 回包同样不带宿主路径',
+    );
+
+    assert.equal(ACTION_PARAMS['serial.raw.read'].mode({ mode: 'paths' }), 'mode 必须是 base64/file 之一');
+    assert.equal(ACTION_PARAMS['serial.raw.read'].mode({ mode: 'file' }), null);
+    assert.equal(ACTION_PARAMS['serial.raw.read'].mode({}), null);
+
+    await session.close();
+    await archive.closeSession('serial-mode-active');
+  } finally {
+    archive.dispose();
+    cleanup(directory);
+  }
+});
+
+test('mode:file 对已关闭会话同样回真实文件；缺省 base64 仍无路径', async () => {
+  const directory = tempDir('mode-closed');
+  const binPath = await writeClosedRawSession(directory, { sessionId: 'serial-mode-closed', bytes: 'CLOSED-RAW' });
+  const sessionDir = path.dirname(binPath);
+  const archive = makeArchive(directory);
+  try {
+    const read = (params) => runSerialRawRead(actionContext({
+      session: null, archive, sessionId: 'serial-mode-closed', action: 'serial.raw.read', params,
+    }));
+
+    const base = await read({});
+    assert.equal(base.ok, true, JSON.stringify(base.error));
+    assert.equal(Buffer.from(base.value.bytes, 'base64').toString('utf8'), 'CLOSED-RAW');
+    assert.equal(Object.hasOwn(base.value, 'paths'), false);
+    assert.equal(JSON.stringify(base.value).includes(sessionDir), false, 'base64 回包不带会话目录');
+
+    const file = await read({ mode: 'file' });
+    assert.equal(file.ok, true, JSON.stringify(file.error));
+    assert.equal(file.value.mode, 'file');
+    assert.equal(Object.hasOwn(file.value, 'bytes'), false, 'file 模式不搬 base64');
+    assert.equal(file.value.paths.rawBin, binPath);
+    for (const [name, filePath] of Object.entries(file.value.paths)) {
+      assert.equal(path.dirname(filePath), sessionDir, `${name} 必须在已关闭会话目录下`);
+      assert.equal(fs.statSync(filePath).isFile(), true, `${name} 必须是真实存在的文件`);
+    }
+    assert.equal(file.value.streamBytes, Buffer.byteLength('CLOSED-RAW'));
+    assert.equal(file.value.persistedBytes, file.value.streamBytes);
+    assert.equal(file.value.lostBytes, 0);
+    assert.equal(file.value.lostChunks, 0);
+    assert.deepEqual(file.value.gaps, []);
+
+    // 归档层自己也判 mode：非法值同样是 session/validation-failed，不落到 base64 分支。
+    await assert.rejects(
+      () => archive.readRaw({ projectKey: PROJECT, sessionId: 'serial-mode-closed', mode: 'paths' }),
+      (error) => error.code === 'session/validation-failed' && /mode/.test(error.message),
+    );
   } finally {
     archive.dispose();
     cleanup(directory);

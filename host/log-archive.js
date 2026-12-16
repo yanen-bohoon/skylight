@@ -7,9 +7,12 @@ import { gzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { resolveSshDataDirectory } from './ssh-storage.js';
 import { DroppedLineLedger } from './dropped-ledger.js';
+import { SERIAL_RAW_READ_MODES } from './protocol.js';
 import {
   RawLogWriter,
   RAW_BIN_FILE,
+  RAW_INDEX_FILE,
+  RAW_META_FILE,
   DEFAULT_RAW_MAX_BYTES_PER_SESSION,
   DEFAULT_RAW_READ_BYTES,
   MAX_RAW_READ_BYTES,
@@ -461,6 +464,31 @@ function rawReadFailureMessage(error) {
     : '';
   const errno = /^E[A-Z0-9_]+$/.test(code) ? ` (${code})` : '';
   return `Raw byte read failed${errno}`;
+}
+
+/**
+ * 显式 `mode:"file"` 的返回：宿主绝对路径 + 与 base64 页同口径的计数。
+ *
+ * 路径只在这里出现，且 `directory` 已经过项目 hash + realpath + verified-child 校验
+ * （活跃会话则来自 writer 自己的会话目录）；缺省 base64 与所有错误消息仍绝不带宿主路径。
+ * 三个文件名取自 `raw-log.js` 的常量，不在这里重抄字面量。
+ */
+function rawFileResult({ sessionId, stats, directory }) {
+  return {
+    sessionId,
+    mode: 'file',
+    fileRef: stats.fileRef,
+    streamBytes: stats.streamBytes,
+    persistedBytes: stats.persistedBytes,
+    lostBytes: stats.lostBytes,
+    lostChunks: stats.lostChunks,
+    gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+    paths: {
+      rawBin: join(directory, RAW_BIN_FILE),
+      rawIndex: join(directory, RAW_INDEX_FILE),
+      rawMeta: join(directory, RAW_META_FILE),
+    },
+  };
 }
 
 /**
@@ -1541,11 +1569,20 @@ export class SerialLogArchive {
   /**
    * 读一段 raw 字节（`serial.raw.read`）。`byteOffset` 是 `raw.bin` 文件偏移。
    *
+   * `mode` 缺省 `base64`（旧回包，逐字段不变）；显式 `file` 时不搬字节，只回
+   * `raw.bin`/`raw.index.ndjson`/`raw.meta.json` 的宿主绝对路径与同一份计数。
+   *
    * 安全：会话目录仍走 `#findSessionDirectory` 的项目 hash + realpath 校验；
    * `raw.bin` 必须是会话目录下的普通文件（符号链接/junction 一律按 raw 不存在处理）。
    * 活跃会话只读已持久化部分，不强制 flush；已关闭会话先做崩溃修复再读。
    */
-  async readRaw({ projectKey, sessionId, byteOffset = 0, maxBytes = DEFAULT_RAW_READ_BYTES } = {}) {
+  async readRaw({
+    projectKey,
+    sessionId,
+    byteOffset = 0,
+    maxBytes = DEFAULT_RAW_READ_BYTES,
+    mode = 'base64',
+  } = {}) {
     if (!isSafeLogSegment(sessionId)) {
       throw new SerialLogArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
     }
@@ -1556,6 +1593,12 @@ export class SerialLogArchive {
       throw new SerialLogArchiveError(
         'session/validation-failed',
         `maxBytes must be an integer between 1 and ${MAX_RAW_READ_BYTES}`,
+      );
+    }
+    if (!SERIAL_RAW_READ_MODES.includes(mode)) {
+      throw new SerialLogArchiveError(
+        'session/validation-failed',
+        `mode must be one of ${SERIAL_RAW_READ_MODES.join(', ')}`,
       );
     }
     if (!this.#rawEnabled) {
@@ -1571,6 +1614,7 @@ export class SerialLogArchive {
       if (stats.available !== true) {
         throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
       }
+      if (mode === 'file') return rawFileResult({ sessionId, stats, directory: active.directory });
       return this.#rawPage({
         sessionId,
         byteOffset,
@@ -1626,6 +1670,7 @@ export class SerialLogArchive {
       lostChunks: repaired.lostChunks,
       gaps: repaired.gaps,
     };
+    if (mode === 'file') return rawFileResult({ sessionId, stats, directory });
     return this.#rawPage({
       sessionId,
       byteOffset,

@@ -1771,6 +1771,22 @@ window.__ModuleLoader__.load({
       SSH_EXEC_MAX_CHARS: 64 * 1024,
     });
 
+    /**
+     * `serial.read` / MCP `serial_read` 的 `include` 取值（§4.4 C）。
+     *
+     * 缺省 `both` 与旧回包逐字节相同；`text` 只是去掉 `events`，`events` 只是去掉
+     * 顶层 `text`，其余字段（游标、行数、raw 摘要）一个不动。
+     */
+    const SERIAL_READ_INCLUDE_VALUES = Object.freeze(['text', 'events', 'both']);
+
+    /**
+     * `serial.raw.read` / MCP `serial_raw_read` 的 `mode` 取值（§4.4 C）。
+     *
+     * 缺省 `base64` 是旧行为，且回包与错误消息都不含宿主路径；`file` 只在调用方
+     * 显式要求时回宿主绝对路径，供本机 agent 直接读文件、不从 MCP 搬字节。
+     */
+    const SERIAL_RAW_READ_MODES = Object.freeze(['base64', 'file']);
+
     /** 动作层判参数走这唯一一个码，不另写判据（§4.4 通用说明）。 */
     const VALIDATION_FAILED_CODE = 'session/validation-failed';
 

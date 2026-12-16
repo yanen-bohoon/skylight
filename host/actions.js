@@ -27,6 +27,8 @@ import {
   CLIENT_KINDS,
   PROTOCOL_VERSION,
   SCOPE_REQUIRED_CODE,
+  SERIAL_RAW_READ_MODES,
+  SERIAL_READ_INCLUDE_VALUES,
   TIMEOUTS,
   VALIDATION_FAILED_CODE,
 } from './protocol.js';
@@ -389,6 +391,9 @@ const P_SERIAL_READ = {
     || (Number.isInteger(p.waitMs) && p.waitMs >= 0 && p.waitMs <= TIMEOUTS.SERIAL_READ_WAIT_MAX_MS)
     ? null
     : `waitMs 必须是不超过 ${TIMEOUTS.SERIAL_READ_WAIT_MAX_MS} 的非负整数`),
+  include: (p) => (p?.include === undefined || SERIAL_READ_INCLUDE_VALUES.includes(p.include)
+    ? null
+    : `include 必须是 ${SERIAL_READ_INCLUDE_VALUES.join('/')} 之一`),
 };
 const P_SERIAL_SNAPSHOT = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
@@ -444,6 +449,7 @@ const P_SERIAL_WAIT = {
 /**
  * `serial.raw.read`（§4.4 C）：`byteOffset` 是 `raw.bin` 的**文件偏移**（不是逻辑流偏移），
  * `maxBytes` 上限与 `MAX_RAW_READ_BYTES` 同源；缺省值由归档层给（64 KiB）。
+ * `mode` 缺省 `base64`（旧行为）；显式 `file` 才回宿主路径，见归档层 `readRaw`。
  */
 const P_SERIAL_RAW_READ = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
@@ -455,6 +461,9 @@ const P_SERIAL_RAW_READ = {
     || (Number.isInteger(p.maxBytes) && p.maxBytes >= 1 && p.maxBytes <= MAX_RAW_READ_BYTES)
     ? null
     : `maxBytes 必须是 1–${MAX_RAW_READ_BYTES} 的整数`),
+  mode: (p) => (p?.mode === undefined || SERIAL_RAW_READ_MODES.includes(p.mode)
+    ? null
+    : `mode 必须是 ${SERIAL_RAW_READ_MODES.join('/')} 之一`),
 };
 
 /**
@@ -1026,7 +1035,7 @@ function truncateUtf8ToBytes(text, maxBytes) {
 }
 
 export async function runSerialRead(ctx) {
-  const { sessionId, cursor, maxBytes, maxLines, waitMs } = ctx.params;
+  const { sessionId, cursor, maxBytes, maxLines, waitMs, include = 'both' } = ctx.params;
   if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
   const session = resolveSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
@@ -1108,6 +1117,10 @@ export async function runSerialRead(ctx) {
       if (value.lineCount > 0) break;
     }
   }
+  // `include` 只在出口裁剪：等待循环仍按完整结果推进，缺省 both 与旧回包逐字节相同。
+  // `events` 去掉顶层 text（events[].text 仍有每一行），`text` 去掉 events。
+  if (include === 'text') delete value.events;
+  else if (include === 'events') delete value.text;
   return ok(value);
 }
 
@@ -1213,6 +1226,7 @@ async function runSerialWait(ctx) {
  * 会话解析全部交给归档层（项目 hash + realpath，活跃/已关闭同一条路），动作层只转发；
  * `session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`
  * 都是归档层给出的域码，经 `serviceFailure` 原样透出，不在这里重新判一遍。
+ * `mode` 只在缺省 base64 之外原样透传：路径解析属于归档层，动作层不认识任何路径。
  */
 export async function runSerialRawRead(ctx) {
   const archive = ctx.services.logs?.archive;
@@ -1225,6 +1239,7 @@ export async function runSerialRawRead(ctx) {
       sessionId: ctx.params.sessionId,
       ...ctx.params.byteOffset === undefined ? {} : { byteOffset: ctx.params.byteOffset },
       ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
+      ...ctx.params.mode === undefined ? {} : { mode: ctx.params.mode },
     }));
   } catch (error) {
     return serviceFailure(error, 'logs/read-failed');
