@@ -9,6 +9,7 @@ import { SerialSession } from '../host/serial-session.js';
 import { attachLogPersister } from '../host/log-persister.js';
 import { SerialLogArchive } from '../host/log-archive.js';
 import { runSerialRead, runSerialRawRead } from '../host/actions.js';
+import { mcpResult } from '../host/mcp-face.js';
 import {
   DEFAULT_RAW_MAX_BYTES_PER_SESSION,
   MAX_RAW_READ_BYTES,
@@ -114,8 +115,8 @@ function fsWithRawWriteFailure() {
   };
 }
 
-/** raw 读失败：raw.bin 句柄的 read 抛 EIO；索引/meta 的读不受影响。 */
-function fsWithRawReadFailure() {
+/** raw 读失败：raw.bin 句柄的 read 抛错；索引/meta 的读不受影响。 */
+function fsWithRawReadFailure(message = 'raw read failed', code = 'EIO') {
   const base = baseLogFs();
   return {
     ...base,
@@ -126,8 +127,8 @@ function fsWithRawReadFailure() {
         get(object, property) {
           if (property === 'read') {
             return async () => {
-              const error = new Error('raw read failed');
-              error.code = 'EIO';
+              const error = new Error(message);
+              error.code = code;
               throw error;
             };
           }
@@ -135,6 +136,38 @@ function fsWithRawReadFailure() {
           return typeof value === 'function' ? value.bind(object) : value;
         },
       });
+    },
+  };
+}
+
+/** raw 读前 lstat 失败：只有 raw.bin 的 lstat 抛错，其余路径照常。 */
+function fsWithRawLstatFailure(message) {
+  const base = baseLogFs();
+  return {
+    ...base,
+    lstat: async (target) => {
+      if (path.basename(target) === RAW_BIN_FILE) {
+        const error = new Error(message);
+        error.code = 'EACCES';
+        throw error;
+      }
+      return base.lstat(target);
+    },
+  };
+}
+
+/** raw 读前修复失败：读索引文件时抛 EACCES，消息里带绝对路径。 */
+function fsWithRawRepairFailure(message) {
+  const base = baseLogFs();
+  return {
+    ...base,
+    readFile: async (target, options) => {
+      if (path.basename(target) === RAW_INDEX_FILE) {
+        const error = new Error(message);
+        error.code = 'EACCES';
+        throw error;
+      }
+      return base.readFile(target, options);
     },
   };
 }
@@ -161,6 +194,51 @@ function fsWithSlowRawWrite(delayMs) {
       });
     },
   };
+}
+
+/**
+ * gated raw 写：首次 write 挂起，测试再 append 一批后才放行，并抛 ENOSPC。
+ *
+ * 复现 `#drainLoop` 的 await 窗口：批次已取走、写还没回，期间 `append()` 仍会
+ * 把新 chunk 放进队列。写失败时这些字节也必须记丢失（§4.3）。
+ */
+function fsWithGatedRawWriteFailure() {
+  const base = baseLogFs();
+  let releaseGate;
+  let startedResolve;
+  let first = true;
+  const gate = new Promise((resolve) => {
+    releaseGate = resolve;
+  });
+  const started = new Promise((resolve) => {
+    startedResolve = resolve;
+  });
+  const fileSystem = {
+    ...base,
+    open: async (target, flags, mode) => {
+      const handle = await base.open(target, flags, mode);
+      if (path.basename(target) !== RAW_BIN_FILE) return handle;
+      return new Proxy(handle, {
+        get(object, property) {
+          if (property === 'write') {
+            return async () => {
+              if (first) {
+                first = false;
+                startedResolve();
+                await gate;
+              }
+              const error = new Error('raw disk full');
+              error.code = 'ENOSPC';
+              throw error;
+            };
+          }
+          const value = object[property];
+          return typeof value === 'function' ? value.bind(object) : value;
+        },
+      });
+    },
+  };
+  return { fileSystem, started, release: () => releaseGate() };
 }
 
 /** 假串口：支持打开即吐 boot log（验证 raw 在 session.open() 之前已挂上）。 */
@@ -1085,6 +1163,126 @@ test('异常：raw.bin 读 IO 错误按 logs/read-failed 透出，不崩宿主',
   }
 });
 
+/** 造一个已关闭、raw.bin 已落盘的会话；返回 raw.bin 的绝对路径。 */
+async function writeClosedRawSession(directory, { sessionId, bytes }) {
+  const archive = makeArchive(directory);
+  try {
+    await archive.openSession({
+      sessionId,
+      projectKey: PROJECT,
+      kind: 'serial',
+      createdAt: FIXED_NOW,
+    });
+    const persister = archive.rawPersisterOf(sessionId);
+    assert.notEqual(persister, null, 'raw 写入器必须可用');
+    persister.append(Buffer.from(bytes));
+    await waitFor(() => persister.stats().persistedBytes === Buffer.byteLength(bytes), 'raw 落盘');
+    await archive.closeSession(sessionId);
+    return path.join(archive.projectDirectory(PROJECT), sessionId, RAW_BIN_FILE);
+  } finally {
+    archive.dispose();
+  }
+}
+
+test('B-1 安全：logs/read-failed 的动作与 MCP 回包都不带宿主绝对路径（lstat/修复/分页读三处）', async () => {
+  const directory = tempDir('read-leak');
+  const leakedPath = path.join(directory, 'secret-raw.bin');
+  const leakyMessage = `EACCES: permission denied, open '${leakedPath}'`;
+  try {
+    await writeClosedRawSession(directory, { sessionId: 'serial-raw-leak', bytes: 'LEAK-BYTES' });
+
+    const scenarios = [
+      { label: 'lstat', fileSystem: fsWithRawLstatFailure(leakyMessage) },
+      { label: 'repair', fileSystem: fsWithRawRepairFailure(leakyMessage) },
+      { label: 'read', fileSystem: fsWithRawReadFailure(leakyMessage, 'EACCES') },
+    ];
+    for (const scenario of scenarios) {
+      const reader = makeArchive(directory, { fileSystem: scenario.fileSystem });
+      try {
+        const actionResult = await runSerialRawRead(actionContext({
+          session: null,
+          archive: reader,
+          sessionId: 'serial-raw-leak',
+          action: 'serial.raw.read',
+        }));
+        assert.equal(actionResult.ok, false, `${scenario.label}: 必须报失败`);
+        assert.equal(actionResult.error.code, 'logs/read-failed', `${scenario.label}: 错误码保持冻结值`);
+        assert.equal(
+          actionResult.error.message,
+          'Raw byte read failed (EACCES)',
+          `${scenario.label}: 只能是固定文案 + errno`,
+        );
+
+        const actionJson = JSON.stringify(actionResult);
+        assert.equal(actionJson.includes(directory), false, `${scenario.label}: 动作回包不许出现日志根目录`);
+        assert.equal(actionJson.includes(leakedPath), false, `${scenario.label}: 动作回包不许出现绝对路径`);
+
+        const mcp = mcpResult(actionResult, 'serial_raw_read');
+        assert.equal(mcp.isError, true, `${scenario.label}: MCP 面必须标 isError`);
+        const text = mcp.content[0].text;
+        assert.equal(text.includes(directory), false, `${scenario.label}: MCP 回包不许出现日志根目录`);
+        assert.equal(text.includes(leakedPath), false, `${scenario.label}: MCP 回包不许出现绝对路径`);
+      } finally {
+        reader.dispose();
+      }
+    }
+  } finally {
+    cleanup(directory);
+  }
+});
+
+test('B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包', async (t) => {
+  const directory = tempDir('read-leak-real');
+  const archive = makeArchive(directory);
+  let binPath;
+  try {
+    binPath = await writeClosedRawSession(directory, { sessionId: 'serial-raw-leak-real', bytes: 'REAL-EACCES' });
+    fs.chmodSync(binPath, 0o000);
+
+    // root / 不强制 POSIX 权限的挂载点读得动 000 文件，此时这条用例没有意义。
+    let enforced = false;
+    try {
+      const probe = await fsp.open(binPath, 'r');
+      await probe.close();
+    } catch (error) {
+      enforced = error.code === 'EACCES' || error.code === 'EPERM';
+    }
+    if (!enforced) {
+      t.skip('当前环境不强制 POSIX 文件权限（可能以 root 运行）');
+      return;
+    }
+
+    const actionResult = await runSerialRawRead(actionContext({
+      session: null,
+      archive,
+      sessionId: 'serial-raw-leak-real',
+      action: 'serial.raw.read',
+    }));
+    assert.equal(actionResult.ok, false);
+    assert.equal(actionResult.error.code, 'logs/read-failed');
+    assert.match(actionResult.error.message, /^Raw byte read failed(?: \([A-Z0-9_]+\))?$/);
+    const actionJson = JSON.stringify(actionResult);
+    assert.equal(actionJson.includes(directory), false, '动作回包不许出现日志根目录');
+    assert.equal(actionJson.includes(binPath), false, '动作回包不许出现 raw.bin 绝对路径');
+
+    const mcp = mcpResult(actionResult, 'serial_raw_read');
+    assert.equal(mcp.isError, true);
+    const text = mcp.content[0].text;
+    assert.equal(text.includes(directory), false, 'MCP 回包不许出现日志根目录');
+    assert.equal(text.includes(binPath), false, 'MCP 回包不许出现 raw.bin 绝对路径');
+  } finally {
+    if (binPath !== undefined) {
+      try {
+        fs.chmodSync(binPath, 0o600);
+      } catch {
+        // 恢复不了权限只影响清理。
+      }
+    }
+    archive.dispose();
+    cleanup(directory);
+  }
+});
+
 /* ───────────────────────── M3-9 ───────────────────────── */
 
 test('M3-9 失败隔离：raw 打开失败只让 raw 不可用，会话与文本日志照常', async () => {
@@ -1151,6 +1349,44 @@ test('M3-9 失败隔离：raw 写失败只停 raw，行日志与串口继续工�
 
     await session.close();
     await archive.closeSession('serial-raw-writefail');
+  } finally {
+    archive.dispose();
+    cleanup(directory);
+  }
+});
+
+test('B-2 写失败：IO 窗口内新入队的字节也计入丢失，计数关系自洽', async () => {
+  const directory = tempDir('loss-race');
+  const gated = fsWithGatedRawWriteFailure();
+  const archive = makeArchive(directory, { fileSystem: gated.fileSystem });
+  try {
+    const { transport, session } = await attachRawSession(archive, { sessionId: 'serial-raw-race' });
+    const persister = archive.rawPersisterOf('serial-raw-race');
+
+    // 第一批被 #drainLoop 取走、写 IO 挂起；第二批在这段窗口里入队。
+    transport.emitBytes(Buffer.from('AAAA'));
+    await gated.started;
+    transport.emitBytes(Buffer.from('BBBB'));
+    // queuedBytes 是「已接收未落盘」，包含正在写的那批，所以这里是 8 而不是 4。
+    assert.equal(persister.stats().queuedBytes, 8, '第二批必须真的在队列里等写');
+    gated.release();
+
+    await waitFor(() => persister.stats().available === false, 'raw 写失败被捕获', 8000);
+    const failed = persister.stats();
+    assert.equal(failed.failed.code, 'logs/raw-write-failed');
+    assert.equal(failed.streamBytes, 8, '逻辑流已收到 8B');
+    assert.equal(failed.persistedBytes, 0, 'bin 一个字节都没写成');
+    assert.equal(failed.lostBytes, 8, '在写批次 4B + IO 窗口入队 4B 都要记丢失');
+    assert.equal(failed.lostChunks, 2);
+    assert.equal(
+      failed.streamBytes,
+      failed.persistedBytes + failed.lostBytes,
+      '§4.3：streamBytes 必须等于 persistedBytes + lostBytes',
+    );
+    assert.deepEqual(failed.gaps, [{ streamOffset: 0, bytes: 8 }], 'gaps 必须覆盖 [0, 8)');
+
+    await session.close();
+    await archive.closeSession('serial-raw-race');
   } finally {
     archive.dispose();
     cleanup(directory);

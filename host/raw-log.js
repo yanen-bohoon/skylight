@@ -435,9 +435,14 @@ export class RawLogWriter {
   #fail(error, pendingBatch) {
     if (this.#failed !== null) return;
     this.#failed = { code: 'logs/raw-write-failed', message: errorMessage(error) };
+    // 失败后不可能再落盘：正在写的那批与 IO 窗口里新入队的块都要记丢失，
+    // 否则 streamBytes ≠ persistedBytes + lostBytes（§4.3/§6.3）。
+    // 两者不相交（`#drainLoop` 取批时已把队列摘空），不会重复计数。
+    for (const item of pendingBatch ?? []) this.#recordLoss(item.streamOffset, item.buffer.length);
+    const queued = this.#queue;
     this.#queue = [];
     this.#queuedBytes = 0;
-    for (const item of pendingBatch ?? []) this.#recordLoss(item.streamOffset, item.buffer.length);
+    for (const item of queued) this.#recordLoss(item.streamOffset, item.buffer.length);
     this.#releaseReading();
     this.#queueMeta();
   }

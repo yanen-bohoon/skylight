@@ -449,6 +449,21 @@ function errorMessageOf(error) {
 }
 
 /**
+ * raw 读失败的对外文案：固定文案 + errno，**绝不带宿主路径**。
+ *
+ * 真实 fs 错误（`EACCES`/`EIO`/`ENOSPC`）的 message 里带绝对路径，而
+ * `logs/read-failed` 会一路透到 `/rpc` 与 MCP 回包（§4.4/§6.3 红线）。
+ * 诊断细节只能留在宿主侧，这里只保留机器可读的 errno。
+ */
+function rawReadFailureMessage(error) {
+  const code = error !== null && typeof error === 'object' && typeof error.code === 'string'
+    ? error.code
+    : '';
+  const errno = /^E[A-Z0-9_]+$/.test(code) ? ` (${code})` : '';
+  return `Raw byte read failed${errno}`;
+}
+
+/**
  * pid 还在不在。`EPERM` 说明进程存在但没权限发信号，同样算活着。
  * 只判 pid 不够（会被复用），所以租约还要心跳新鲜才算活动。
  */
@@ -1582,7 +1597,7 @@ export class SerialLogArchive {
       if (isMissing(error)) {
         throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
       }
-      throw new SerialLogArchiveError('logs/read-failed', errorMessageOf(error));
+      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
     }
     if (!isRegularFile(entry) || !await this.#isVerifiedChild(realDirectory, binPath, RAW_BIN_FILE)) {
       // 链接/错位文件按“没有 raw”处理：绝不顺着链接读到项目外。
@@ -1597,7 +1612,7 @@ export class SerialLogArchive {
         now: this.#now,
       });
     } catch (error) {
-      throw new SerialLogArchiveError('logs/read-failed', errorMessageOf(error));
+      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
     }
     if (repaired === null) {
       throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
@@ -1650,7 +1665,7 @@ export class SerialLogArchive {
     try {
       buffer = await read(offset, length);
     } catch (error) {
-      throw new SerialLogArchiveError('logs/read-failed', errorMessageOf(error));
+      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
     }
     const byteLength = buffer.length;
     return {
