@@ -215,7 +215,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 **`host open` 现在拉的是哪个宿主（现状口径）**：仍然是 **DSH 桌面端**（CLI 宿主切换是后续卡片，不在本次改名范围），`--app` 只有 `desktop` 一个取值，可执行文件按「偏好 `appPath` → `DSH_SERIAL_APP_PATH` → 卸载项 → 开始菜单」逐级找。独立主机的启动实现已经落在 `app/launch.mjs`（壳与 stdio 代理都走它），但 CLI 还没改指过来——在它落地之前，`host open` 不会拉起 `app/main.mjs`，`launchCommand` 里也不会出现它。
 
-记住的选择写在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；旧位置 `%LOCALAPPDATA%\dsh-serial-log\launcher.json` 在首次启动时自动迁移，新位置已存在时不覆盖，rename 失败时退化为复制并保留旧文件），里面只有 app / appPath / askBeforeLaunch / 时间，没有 token、没有 URL。
+记住的选择写在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；旧位置 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 在首次启动时自动迁移，新位置已存在时不覆盖，rename 失败时退化为复制并保留旧文件），里面只有 app / appPath / askBeforeLaunch / 时间，没有 token、没有 URL。
 
 **怎么判断宿主在不在**：按候选顺序（见下）**逐个**读接头文件，每读到一份就打一次免 token 的 `GET /health`，结果分三态，**第一个判活的候选就是宿主**，某份是死文件就继续试下一个，绝不因为「读到一份文件」或「读到一份死文件」就下结论：
 
@@ -386,7 +386,7 @@ node mcp/proxy.mjs
 
 `npm start` 打开独立窗口 **Skylight**（默认 1280 × 820）：窗口标题、任务栏 / Alt-Tab 图标（`shell/icon.png`）、应用名与 AppUserModelID（`local.skylight`）都取产品名。颜色与尺寸走 `shell/tokens.mjs` 的 `--sh-*` 令牌；面板再经令牌桥接回 `--dsw-*`。
 
-- 首次启动迁移：Electron userData 从旧 `%APPDATA%\dsh-pane`（其它平台为 `appData/dsh-pane`）整目录迁移到 `%APPDATA%\Skylight`；新目录已存在或旧目录不存在时跳过，失败只告警、不阻断启动；localStorage 键名不变，迁移后旧数据直接可用。
+- 首次启动迁移：Electron userData 从旧 `%APPDATA%\dsh-pane`（其它平台为 `appData/dsh-pane`）整目录迁移到 `%APPDATA%\Skylight`；如果 Electron 已抢先建好新目录（空目录或只有 Chromium 缓存），会把旧目录里的真实用户数据合并进去并清掉旧目录，新目录里一旦有真实用户数据就跳过、绝不覆盖；旧目录不存在时跳过，失败只告警、不阻断启动；localStorage 键名不变，迁移后旧数据直接可用。
 - 语言：按系统语言自动选中文 / English（`navigator.language`），壳里没有额外的语言开关。
 - 外观：设置 → 外观三选一——深色 / 浅色 / 跟随系统。切换即时生效并持久化；`shell/theme.js` 在样式与首帧之前把主题落到文档根，启动不闪错色；手动选择不被系统切换覆盖，只有「跟随系统」才随系统变化。
 - 骨架：侧栏通高在左，顶栏只盖住右侧内容列（品牌在窗口左上角）。
@@ -404,7 +404,7 @@ node mcp/proxy.mjs
 
 ## 配置与数据
 
-本地数据位置：Electron userData 在 `%APPDATA%\Skylight`（首次启动从旧 `%APPDATA%\dsh-pane` 整目录迁移；其它平台为 `appData/Skylight`）；运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖，旧名 `IO_WORKBENCH_HOME` 兼容回退）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
+本地数据位置：Electron userData 在 `%APPDATA%\Skylight`（首次启动从旧 `%APPDATA%\dsh-pane` 整目录迁移，Electron 已预建纯缓存新目录时改为合并旧数据进去；其它平台为 `appData/Skylight`）；运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖，旧名 `IO_WORKBENCH_HOME` 兼容回退）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
 
 设置（`dsh.serial-log.settings.v1`，浏览器 localStorage）：
 
@@ -471,9 +471,9 @@ node mcp/proxy.mjs
 - 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「五个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/`、`shell/`、`client-src/` 只能按允许列表依赖，例外逐条登记。守卫 G1（壳隔离）、G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
 - 两半共享的纯模块走“生成区”：`scripts/build-client.mjs` 把 `client-src/**` 与 `host/protocol.js` 等白名单模块内联进 `client.js` 的标记区；`scripts/sync-esp-log.mjs` 把 `host/esp-log.js` 内联并做哈希漂移检查。
 - 构建产物的编码与行尾已钉死：`scripts/build-client.mjs` 按 UTF-8 / LF 显式写出 `client.js`；`.gitattributes` 把**全部**被跟踪文件按类型分开钉住——179 个文本文件 `text eol=lf`（`*.js`、`*.mjs`、`*.md`、`locale/*.json` 按通配全仓匹配，`host/**`、`test/**`、`client-src/**` 都在内，再逐条点名 `.gitattributes`、`.gitignore`、`package.json`、`package-lock.json`、`icon.svg`），2 张 png 标 `binary`。这里**不写** `* text=auto`：实测上了它同样是 0 个文件变更、同样要全仓重新检出，却把「哪个是二进制」交给 git 的内容嗅探；改成 `test/encoding.test.mjs` 的守卫去堵「新增文件类型忘了钉」——用 `git check-attr` 批量断言每个文本文件 `text=set` 且 `eol=lf`、每个二进制 `text`/`diff` 都是 `unset`，并用 `git ls-files --eol` 断言仓库里存的行尾是纯 LF（连单 CR 也算），忘了钉就是 `npm test` 红。字节层面另有断言守 `client.js` 工作副本无 BOM、无 NUL、无 CRLF、无孤立 CR。
-- `.gitattributes` 的改动只对**下一次检出**生效：已经存在的旧工作副本不会被自动改写，每台机器/每个工作区要把**还停在 CRLF 的工作副本先删掉再检出**（本卡钉住的是这 4 个：`.gitignore`、`icon.svg`、`package.json`、`package-lock.json`；更早的检出里可能不止这 5 个，下面的命令会自己列全）。注意：单独跑 `git checkout -- <文件>` **不会生效**（`git checkout -f --`、`git restore --`、`git checkout-index -f --` 同样不会）——归一化后工作副本与索引内容等价，git 认为不需要重写文件；实测 `icon.svg` 是 607 字节，删掉再检出才落成 601 字节，差的正是 6 个 CRLF 的 `\r`。可直接复制（PowerShell，每个检出各跑一次，先确认列出的文件上没有你自己的未提交改动）：
+- `.gitattributes` 的改动只对**下一次检出**生效：已经存在的旧工作副本不会被自动改写，每台机器/每个工作区要把**还停在 CRLF 的工作副本先删掉再检出**（本卡钉住的是这 4 个：`.gitignore`、`icon.svg`、`package.json`、`package-lock.json`；更早的检出里可能不止这几个，下面的命令会自己列全）。注意：单独跑 `git checkout -- <文件>` **不会生效**（`git checkout -f --`、`git restore --`、`git checkout-index -f --` 同样不会）——归一化后工作副本与索引内容等价，git 认为不需要重写文件；实测 `icon.svg` 是 607 字节，删掉再检出才落成 601 字节，差的正是 6 个 CRLF 的 `\r`。可直接复制（PowerShell，每个检出各跑一次，先确认列出的文件上没有你自己的未提交改动）：
   `git ls-files --eol | Select-String 'w/crlf' | ForEach-Object { $_.Line.Split([char]9)[1] } | ForEach-Object { Remove-Item -LiteralPath $_; git checkout -- $_ }`
-  重检出的目的**不是**消除 diff：属性生效**之后** `git status` / `git diff` 本来就是干净的（CRLF 工作副本经归一化后与索引等价，实测那 5 个文件 `git diff` 为空），重检出是为了把这些文件的**字节**换成 LF，好让 `npm publish` 之类直接按字节读工作副本的工具拿到 LF。历史上那种「整文件噪声 diff」是属性生效**之前**（索引里存的就是 CRLF）的症状。
+  重检出的目的**不是**消除 diff：属性生效**之后** `git status` / `git diff` 本来就是干净的（CRLF 工作副本经归一化后与索引等价，实测那 4 个文件 `git diff` 为空），重检出是为了把这些文件的**字节**换成 LF，好让 `npm publish` 之类直接按字节读工作副本的工具拿到 LF。历史上那种「整文件噪声 diff」是属性生效**之前**（索引里存的就是 CRLF）的症状。
 - 产物写坏了怎么修，按三种情况分：① 行尾（工作副本是 CRLF）——跑一次 `node scripts/build-client.mjs` 就归一回 LF；② UTF-8 BOM、③ UTF-16——构建**修不了**编码，会直接报 `client.js 不是 UTF-8 文本（检测到 … BOM）`，要用 `git restore -- client.js` 从 git 取回快照（或手动转成无 BOM 的 UTF-8）再重跑构建。发现方式都是 `npm test` 里 `test/encoding.test.mjs` 那条约红；`.gitattributes` 生效之前就已检出的旧工作副本会先红一次，跑一次构建或 `git restore` 即自愈。本卡之后 `git restore -- client.js` 是安全的（`eol=lf` 让它落成 LF）；历史上出现整文件噪声 diff 是因为当时没有这条规则。
 - 测试覆盖单元、Host RPC、Client 渲染、架构守卫、生成区漂移、编码/行尾与字节级一致性。
 
@@ -527,6 +527,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1649 条**（`npm test` 全量：1629 通过、10 跳过；10 条失败为既有环境基线项，与本次改名无关）。
+**v0.4.0** · 自动化测试 **1669 条**（`npm test` 全量：1649 通过、10 跳过；10 条失败为既有环境基线项，与本次 userData 迁移修复无关）。
 
 串口工作台与 SSH 共享终端路径均已实现：独立桌面壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录（含 MCP 工具）、MCP `serial_read` 事件视图（可选 `include` 裁剪）与 `serial_wait` presence 等待、原始 RX 字节落盘与 `serial_raw_read` 分页导出（显式 `mode:"file"` 回宿主本地路径）、显式 `project` 项目归属、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

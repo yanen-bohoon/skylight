@@ -1,5 +1,3 @@
-import { rename as nodeRename, stat as nodeStat } from 'node:fs/promises';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { failure } from '../host/operation-result.js';
 import { ACTION_NAMES, TIMEOUTS } from '../host/protocol.js';
@@ -9,6 +7,9 @@ import { acquireInstance, buildHostSpawn, helloOnPipe, readLockFile } from '../a
 import { createHostBridge } from './bridge.mjs';
 import { startDevHotReload } from './dev-hot-reload.mjs';
 import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.mjs';
+import { PRODUCT_NAME, migrateUserDataDirectory, prepareElectronShell } from './userdata-migration.mjs';
+
+export { PRODUCT_NAME, migrateUserDataDirectory };
 
 /**
  * 桌面壳的主进程（冻结契约 a00db21 §1、§2.1、§4.3、§4.8）。
@@ -25,73 +26,10 @@ import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.mjs';
 /**
  * 产品身份（item 83 改名 Skylight）：窗口标题、应用名、AppUserModelId 与任务栏图标都从这里取。
  * 中文名「明窗」；仓库目录名与远程仓库 URL 不跟着改。
+ * `PRODUCT_NAME` 与 `migrateUserDataDirectory` 实现在 `shell/userdata-migration.mjs`，
+ * 这里重新导出保持既有 import 面不变。
  */
-export const PRODUCT_NAME = 'Skylight';
 export const APP_USER_MODEL_ID = 'local.skylight';
-
-/**
- * 改名 Skylight 的一次性 Electron userData 迁移：`app.setName('Skylight')` 后路径从
- * `<appData>/dsh-pane` 变为 `<appData>/Skylight`（内含 localStorage 的会话历史/设备/
- * SSH 草稿/设置/外观与树状态）。首次启动整目录 rename；失败只告警不阻断；新目录已存在
- * 或旧目录不存在则跳过；不删旧目录（rename 成功时它已不存在；失败时原样保留）。
- *
- * @returns {Promise<{ status: 'moved'|'skipped-new-exists'|'absent'|'skipped-invalid'|'failed', warnings: string[] }>}
- */
-export async function migrateUserDataDirectory({
-  appData,
-  oldName = 'dsh-pane',
-  newName = PRODUCT_NAME,
-  fs = { stat: nodeStat, rename: nodeRename },
-  warn = () => {},
-} = {}) {
-  const warnings = [];
-  const report = (message) => {
-    warnings.push(message);
-    try {
-      warn(message);
-    } catch {
-      // 告警后端失败不阻断启动。
-    }
-  };
-  if (typeof appData !== 'string' || appData.trim() === ''
-    || typeof oldName !== 'string' || oldName === ''
-    || typeof newName !== 'string' || newName === '') {
-    report('[shell] userData 迁移跳过：appData 或目录名无效');
-    return { status: 'skipped-invalid', warnings };
-  }
-  const stat = fs?.stat ?? nodeStat;
-  const rename = fs?.rename ?? nodeRename;
-  const legacy = join(appData, oldName);
-  const current = join(appData, newName);
-  const exists = async (target) => {
-    try {
-      await stat(target);
-      return true;
-    } catch (error) {
-      if (error?.code === 'ENOENT') return false;
-      throw error;
-    }
-  };
-  try {
-    if (await exists(current)) return { status: 'skipped-new-exists', warnings };
-  } catch (error) {
-    report(`[shell] userData 迁移跳过：新目录检查失败（${error?.code ?? error?.message ?? error}）`);
-    return { status: 'failed', warnings };
-  }
-  try {
-    if (!(await exists(legacy))) return { status: 'absent', warnings };
-  } catch (error) {
-    report(`[shell] userData 迁移跳过：旧目录检查失败（${error?.code ?? error?.message ?? error}）`);
-    return { status: 'failed', warnings };
-  }
-  try {
-    await rename(legacy, current);
-    return { status: 'moved', warnings };
-  } catch (error) {
-    report(`[shell] userData 目录迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
-    return { status: 'failed', warnings };
-  }
-}
 
 /** §4.3：`app/main.mjs` 只认一个壳开关，默认 `auto`。 */
 export const SHELL_MODES = Object.freeze(['never', 'auto']);
@@ -615,18 +553,8 @@ export async function createElectronShell({
   // 主机 pid 在 `host.status.host.pid` 里，另一个字段。
   const live = () => ({ attached: windowOpen, pid: process.pid, windowOpen });
 
-  // 应用名在 ready 之前落定：userData 等路径由它派生，晚设会让同一次启动前后读到两个名字。
-  app.setName?.(PRODUCT_NAME);
-  // 改名 Skylight：首次启动把旧 userData 整目录搬到新名字下（失败只告警，不阻断）。
-  try {
-    const appData = typeof app.getPath === 'function' ? app.getPath('appData') : null;
-    if (typeof appData === 'string' && appData.trim() !== '') {
-      await migrateUserDataDirectory({ appData, oldName: 'dsh-pane', newName: PRODUCT_NAME, warn });
-    }
-  } catch (error) {
-    warn(`[shell] userData 迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
-  }
-  await app.whenReady().catch(() => {});
+  // 应用名、userData 迁移与 whenReady 的顺序收在 prepareElectronShell 里（与真实 Electron 集成测试共用）。
+  await prepareElectronShell({ app, productName: PRODUCT_NAME, warn });
   app.requestSingleInstanceLock?.();
   app.setAppUserModelId?.(APP_USER_MODEL_ID);
 

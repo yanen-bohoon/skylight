@@ -15,6 +15,10 @@ import {
   resolveStableDiscoveryDirectory,
 } from '../host/serial-cli-bridge.js';
 import {
+  resolveLauncherPrefsFile,
+  resolveLegacyLauncherPrefsFile,
+} from '../app/migrate.mjs';
+import {
   discoveryCandidates,
   findAppPath,
   hostNotRunning,
@@ -1505,6 +1509,57 @@ test('serial-cli host: 设了 DSH_SERIAL_CLI_DISCOVERY_FILE 就只写/只读它�
     }
   } finally {
     redirected.restore();
+    space.dispose();
+  }
+});
+
+test('serial-cli host: 启动器偏好迁移发生在 readPrefs 之前（旧位置 askBeforeLaunch=false 会直接启动）', async () => {
+  const space = workspace();
+  try {
+    const home = path.join(space.dir, 'home');
+    const gone = path.join(space.dir, 'gone.exe');
+    const extra = { HOME: home, DSH_SERIAL_LAUNCHER_PREFS: '', DSH_SERIAL_CLI_LAUNCHER: gone };
+    const env = cliEnv(space, extra);
+    const legacy = resolveLegacyLauncherPrefsFile({ env, platform: process.platform });
+    const newFile = resolveLauncherPrefsFile({ env, platform: process.platform });
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.writeFileSync(legacy, JSON.stringify({ app: 'desktop', appPath: gone, askBeforeLaunch: false }), 'utf8');
+
+    // 若迁移晚于 readPrefs：读到空偏好 → 退出码 3（host-not-running）。
+    // 迁移先跑：偏好搬进新位置并被读到 → 走启动分支；启动器不存在 → 退出码 4（not-found）。
+    const result = await runCli(space, ['status'], extra);
+    assert.equal(result.code, 4);
+    assert.equal(JSON.parse(result.stdout).error, 'host-launch-failed');
+    assert.equal(JSON.parse(result.stdout).reason, 'not-found');
+    assert.equal(result.stderr, '');
+    assert.equal(fs.existsSync(legacy), false);
+    assert.equal(JSON.parse(fs.readFileSync(newFile, 'utf8')).askBeforeLaunch, false);
+  } finally {
+    space.dispose();
+  }
+});
+
+test('serial-cli host: 设了 DSH_SERIAL_LAUNCHER_PREFS 覆盖时跳过启动器偏好迁移', async () => {
+  const space = workspace();
+  try {
+    const home = path.join(space.dir, 'home');
+    const gone = path.join(space.dir, 'gone.exe');
+    const overridePrefs = path.join(space.dir, 'override-prefs.json');
+    const extra = { HOME: home, DSH_SERIAL_LAUNCHER_PREFS: overridePrefs, DSH_SERIAL_CLI_LAUNCHER: gone };
+    const env = cliEnv(space, extra);
+    const legacy = resolveLegacyLauncherPrefsFile({ env, platform: process.platform });
+    const defaultNew = resolveLauncherPrefsFile({ env, platform: process.platform });
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.writeFileSync(legacy, JSON.stringify({ app: 'desktop', appPath: gone, askBeforeLaunch: false }), 'utf8');
+
+    const result = await runCli(space, ['status'], extra);
+    assert.equal(result.code, 3);
+    assert.equal(JSON.parse(result.stdout).error, 'host-not-running');
+    assert.equal(result.stderr, '');
+    assert.equal(fs.existsSync(legacy), true, '覆盖模式下不迁移旧文件');
+    assert.equal(fs.existsSync(defaultNew), false, '覆盖模式下不写默认新位置');
+    assert.equal(fs.existsSync(overridePrefs), false);
+  } finally {
     space.dispose();
   }
 });
