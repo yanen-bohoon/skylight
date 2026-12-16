@@ -12,6 +12,7 @@
  */
 
 import { resolveLogArchiveDirectory, resolveLogArchiveSettings, SerialLogArchive } from '../host/log-archive.js';
+import { resolveRawLogSettings } from '../host/raw-log.js';
 import { listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { HostAuditLog } from '../host/host-audit.js';
@@ -118,6 +119,9 @@ export function createHostServices({
   // ② 日志归档：会话一开就落盘，与界面订不订阅无关。
   const logSettings = resolveLogArchiveSettings({ env });
   for (const warning of logSettings.warnings ?? []) warn(`[serial-log] ${warning}`);
+  // 原始字节采集：owner 裁定默认开启；raw 与文本日志共用项目容量与会话目录。
+  const rawSettings = resolveRawLogSettings(env);
+  for (const warning of rawSettings.warnings ?? []) warn(`[serial-raw] ${warning}`);
   const archive = new SerialLogArchive({
     directory: logsDir,
     retentionDays: logSettings.retentionDays,
@@ -126,6 +130,8 @@ export function createHostServices({
     compressOnClose: logSettings.compressOnClose,
     pruneIntervalMs: logSettings.pruneIntervalMs,
     drainTimeoutMs: logSettings.drainTimeoutMs,
+    rawEnabled: rawSettings.enabled,
+    rawMaxBytesPerSession: rawSettings.maxBytesPerSession,
     onPrune: ({ projects, deleted, evicted, freedBytes, errors, failed }) => {
       warn(
         `[serial-log] 日志清理：项目 ${projects} 个，按天删 ${deleted} 个，按容量淘汰 ${evicted} 个，`

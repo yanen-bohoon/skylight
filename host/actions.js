@@ -1,5 +1,5 @@
 /**
- * 动作面（§4.4 的 40 个动作）：`action 名 → 参数表 + 处理器`，一共一张登记表。
+ * 动作面（§4.4 的 41 个动作）：`action 名 → 参数表 + 处理器`，一共一张登记表。
  *
  * **动作名一个都不在本文件里写出来**（G4）：登记表的键是短字母，名字按下标与 `ACTION_LIST`
  * 对齐（`ACTION_NAMES.HOST[0]` …）。这一条是刻意的——`host/actions.js` 里出现任何动作名字面量，
@@ -35,6 +35,7 @@ import {
   logSessionBaseName,
   MAX_LOG_READ_BYTES,
 } from './log-archive.js';
+import { MAX_RAW_READ_BYTES } from './raw-log.js';
 import {
   ERROR_CODE_FAMILIES,
   errorDetails,
@@ -70,7 +71,7 @@ import {
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
 
-/** 这 40 个之外、或处理器缺席时的主机侧失败（不是参数错，不是越权）。 */
+/** 这 41 个之外、或处理器缺席时的主机侧失败（不是参数错，不是越权）。 */
 const INTERNAL = 'host/internal';
 
 /** §4.4 F：`main` 的 `profileServiceErrorCode()` 用同一根粗前缀（陷阱一）。 */
@@ -291,7 +292,7 @@ function profileValues(ctx) {
   return values;
 }
 
-/* ─────────────────────────── 40 个动作的参数表 ─────────────────────────── */
+/* ─────────────────────────── 41 个动作的参数表 ─────────────────────────── */
 
 /** `serial.open` 的每个字段都过同一套词汇表（`parseSerialOpenOptions`，一个字段都不改）。 */
 const serialOpenProblem = (params) => {
@@ -438,6 +439,22 @@ const P_SERIAL_WAIT = {
     || (Number.isInteger(p.timeoutMs) && p.timeoutMs >= 1 && p.timeoutMs <= 60000)
     ? null
     : 'timeoutMs 必须是 1–60000 的整数'),
+};
+
+/**
+ * `serial.raw.read`（§4.4 C）：`byteOffset` 是 `raw.bin` 的**文件偏移**（不是逻辑流偏移），
+ * `maxBytes` 上限与 `MAX_RAW_READ_BYTES` 同源；缺省值由归档层给（64 KiB）。
+ */
+const P_SERIAL_RAW_READ = {
+  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  byteOffset: (p) => (p?.byteOffset === undefined
+    || (Number.isInteger(p.byteOffset) && p.byteOffset >= 0)
+    ? null
+    : 'byteOffset 必须是非负整数'),
+  maxBytes: (p) => (p?.maxBytes === undefined
+    || (Number.isInteger(p.maxBytes) && p.maxBytes >= 1 && p.maxBytes <= MAX_RAW_READ_BYTES)
+    ? null
+    : `maxBytes 必须是 1–${MAX_RAW_READ_BYTES} 的整数`),
 };
 
 /**
@@ -632,6 +649,7 @@ const ROWS_SERIAL = [
   { P: P_SERIAL_SNAPSHOT, needsObject: true, run: runSerialSnapshot },
   { P: P_SERIAL_FLASH, needsObject: true, run: runSerialFlash },
   { P: P_SERIAL_WAIT, needsObject: true, run: runSerialWait },
+  { P: P_SERIAL_RAW_READ, needsObject: true, run: runSerialRawRead },
 ];
 
 const ROWS_SSH = [
@@ -686,7 +704,7 @@ if (BOUND.length !== ACTION_LIST.length) {
   throw new TypeError(`host/actions.js 的登记表有 ${BOUND.length} 行，protocol.js 有 ${ACTION_LIST.length} 个动作`);
 }
 
-/** 40 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
+/** 41 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
 export const ACTION_PARAMS = Object.freeze(Object.fromEntries(BOUND.map(({ action, P }) => [action, Object.freeze(P)])));
 
 /**
@@ -707,6 +725,7 @@ const HANDLER_NAMES = Object.freeze({
   runSerialSnapshot,
   runSerialFlash,
   runSerialWait,
+  runSerialRawRead,
   runSshOpen,
   runSshWrite,
   runSshExec,
@@ -1006,7 +1025,7 @@ function truncateUtf8ToBytes(text, maxBytes) {
   return bytes.subarray(0, end).toString('utf8');
 }
 
-async function runSerialRead(ctx) {
+export async function runSerialRead(ctx) {
   const { sessionId, cursor, maxBytes, maxLines, waitMs } = ctx.params;
   if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
   const session = resolveSession(ctx, sessionId);
@@ -1069,6 +1088,10 @@ async function runSerialRead(ctx) {
       // 请求起点落在窗口之前的行数：被挤掉的那段如实报数，起点在窗口内就是 0。
       dropped: Math.max(0, firstSeq - from),
       events,
+      // §4.4：raw 摘要与文本行同一条响应给；不可用时只有 available/reason。
+      raw: typeof session.getRawStatus === 'function'
+        ? session.getRawStatus()
+        : { available: false, reason: 'disabled' },
     };
   };
 
@@ -1181,6 +1204,30 @@ async function runSerialWait(ctx) {
     return ok(await session.waitForPresence(options));
   } catch (error) {
     return waitFailure(error, 'session/validation-failed');
+  }
+}
+
+/**
+ * `serial.raw.read`（§4.4 C）：按 `raw.bin` 的**文件偏移**分页读原始 RX 字节。
+ *
+ * 会话解析全部交给归档层（项目 hash + realpath，活跃/已关闭同一条路），动作层只转发；
+ * `session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`
+ * 都是归档层给出的域码，经 `serviceFailure` 原样透出，不在这里重新判一遍。
+ */
+export async function runSerialRawRead(ctx) {
+  const archive = ctx.services.logs?.archive;
+  if (archive === null || typeof archive?.readRaw !== 'function') {
+    return failure('session/log-archive-unavailable', '日志归档不可用');
+  }
+  try {
+    return ok(await archive.readRaw({
+      projectKey: projectKeyOf(ctx),
+      sessionId: ctx.params.sessionId,
+      ...ctx.params.byteOffset === undefined ? {} : { byteOffset: ctx.params.byteOffset },
+      ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
+    }));
+  } catch (error) {
+    return serviceFailure(error, 'logs/read-failed');
   }
 }
 
@@ -1874,7 +1921,7 @@ export function createActionDispatcher({
       return failure(VALIDATION_FAILED_CODE, `client.kind 必须是 ${CLIENT_KINDS.join(' / ')} 之一`);
     }
 
-    // ③ 40 个之外的请求是主机侧的问题，不是参数错。
+    // ③ 41 个之外的请求是主机侧的问题，不是参数错。
     const row = typeof request.action === 'string' ? rows.get(request.action) : undefined;
     if (row === undefined) return failure(INTERNAL, `未知动作 ${String(request.action)}`);
 
@@ -1927,7 +1974,7 @@ export function createActionDispatcher({
 
   return {
     dispatch,
-    /** 登记表（40 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
+    /** 登记表（41 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
     actions: () => [...rows.keys()],
     /** 参数表（与 §4.4 一一对应的那张冻结表，同一个引用）。 */
     params: () => ACTION_PARAMS,

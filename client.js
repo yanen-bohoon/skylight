@@ -1666,7 +1666,7 @@ window.__ModuleLoader__.load({
     const EVENT_FRAME_MAX_BYTES = 256 * 1024;
 
     /**
-     * 40 个动作名，按 §4.4 的 A3 + B6 + C6 + D8 + E6 + F11 分族逐字抄。
+     * 41 个动作名，按 §4.4 的 A3 + B6 + C7 + D8 + E6 + F11 分族逐字抄。
      *
      * G4：动作名只许从这里取，`host/actions.js` 的登记表必须与这张表一一对应。
      */
@@ -1680,7 +1680,15 @@ window.__ModuleLoader__.load({
         'sessions.close',
         'sessions.retry',
       ]),
-      SERIAL: Object.freeze(['serial.open', 'serial.write', 'serial.read', 'serial.snapshot', 'serial.flash', 'serial.wait']),
+      SERIAL: Object.freeze([
+        'serial.open',
+        'serial.write',
+        'serial.read',
+        'serial.snapshot',
+        'serial.flash',
+        'serial.wait',
+        'serial.raw.read',
+      ]),
       SSH: Object.freeze([
         'ssh.open',
         'ssh.write',
@@ -1707,7 +1715,7 @@ window.__ModuleLoader__.load({
       ]),
     });
 
-    /** 40 个动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
+    /** 41 个动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
     const ACTION_LIST = Object.freeze(Object.values(ACTION_NAMES).flat());
 
     /**

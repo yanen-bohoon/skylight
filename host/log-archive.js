@@ -7,6 +7,15 @@ import { gzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { resolveSshDataDirectory } from './ssh-storage.js';
 import { DroppedLineLedger } from './dropped-ledger.js';
+import {
+  RawLogWriter,
+  RAW_BIN_FILE,
+  DEFAULT_RAW_MAX_BYTES_PER_SESSION,
+  DEFAULT_RAW_READ_BYTES,
+  MAX_RAW_READ_BYTES,
+  readRawRange,
+  repairRawFiles,
+} from './raw-log.js';
 
 /**
  * 串口会话日志落盘 + 保留期清理 + 容量治理。
@@ -24,6 +33,9 @@ import { DroppedLineLedger } from './dropped-ledger.js';
  *       lines.ndjson       一行一条 {"t":毫秒, "s":"rx|tx|flash|sys", "x":"该行完整文本\n"}
  *       lines.ndjson.gz    收尾压缩后的同一份字节（多段 gzip 成员）
  *       lines.ndjson.gz.index.json  压缩索引：每段的「解压起点 / 压缩起点 / 压缩长度」
+ *       raw.bin            RX 原始字节（可选；不压缩，随机范围读）
+ *       raw.index.ndjson   每个持久化批次一条 {"t","o","f","l"}
+ *       raw.meta.json      raw 计数/缺口/状态（§4.2）
  *       meta.json          {"sessionId","kind","path","baudRate","createdAt","closedAt"}
  *       .writing           写者租约 {"pid","startedAt","heartbeatAt"}，收尾即删
  * ```
@@ -185,6 +197,8 @@ const DEFAULT_LOG_FILE_SYSTEM = {
   open: (path, flags, mode) => nodeFs.open(path, flags, mode),
   readFile: (path, options) => nodeFs.readFile(path, options),
   writeFile: (path, data, options) => nodeFs.writeFile(path, data, options),
+  // raw 崩溃修复要截掉坏索引行/未索引尾部；缺了它，一次崩溃会让 raw 永远打不开。
+  truncate: (path, length) => nodeFs.truncate(path, length),
   rename: (from, to) => nodeFs.rename(from, to),
   exists: (path) => nodeFsSync.existsSync(path),
 };
@@ -1169,6 +1183,11 @@ export class SerialLogArchive {
   #onPrune;
   #now;
   #writers = new Map();
+  // raw writer 与行 writer 共用会话目录，但单独记账：raw 打开失败不能拖垮行日志。
+  #rawWriters = new Map();
+  #rawEnabled;
+  #rawMaxBytesPerSession;
+  #rawFsyncIntervalMs;
   #pruneTimer = null;
   #pruneIntervalMs;
   #lastPruneSummary = null;
@@ -1183,6 +1202,9 @@ export class SerialLogArchive {
    *   maxProjectBytes?: number,
    *   pruneIntervalMs?: number,
    *   drainTimeoutMs?: number,
+   *   rawEnabled?: boolean,
+   *   rawMaxBytesPerSession?: number,
+   *   rawFsyncIntervalMs?: number,
    *   onPrune?: ((summary: object) => void) | null,
    *   now?: () => number,
    * }} options
@@ -1196,6 +1218,9 @@ export class SerialLogArchive {
     maxProjectBytes = DEFAULT_MAX_PROJECT_BYTES,
     pruneIntervalMs = DEFAULT_PRUNE_INTERVAL_MS,
     drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
+    rawEnabled = false,
+    rawMaxBytesPerSession = DEFAULT_RAW_MAX_BYTES_PER_SESSION,
+    rawFsyncIntervalMs = null,
     onPrune = null,
     now = Date.now,
   } = {}) {
@@ -1220,6 +1245,13 @@ export class SerialLogArchive {
       ? drainTimeoutMs
       : DEFAULT_DRAIN_TIMEOUT_MS;
     this.#onPrune = typeof onPrune === 'function' ? onPrune : null;
+    this.#rawEnabled = rawEnabled === true;
+    this.#rawMaxBytesPerSession = Number.isSafeInteger(rawMaxBytesPerSession) && rawMaxBytesPerSession >= 0
+      ? rawMaxBytesPerSession
+      : DEFAULT_RAW_MAX_BYTES_PER_SESSION;
+    this.#rawFsyncIntervalMs = Number.isInteger(rawFsyncIntervalMs)
+      ? normalizeFsyncInterval(rawFsyncIntervalMs)
+      : this.#fsyncIntervalMs;
     this.#pruneIntervalMs = Number.isInteger(pruneIntervalMs) && pruneIntervalMs >= 60_000
       ? pruneIntervalMs
       : DEFAULT_PRUNE_INTERVAL_MS;
@@ -1245,6 +1277,15 @@ export class SerialLogArchive {
 
   get maxProjectBytes() {
     return this.#maxProjectBytes;
+  }
+
+  /** raw 捕获是否打开（生产默认开；测试/库装配默认关，避免凭空多文件）。 */
+  get rawEnabled() {
+    return this.#rawEnabled;
+  }
+
+  get rawMaxBytesPerSession() {
+    return this.#rawMaxBytesPerSession;
   }
 
   get pruneIntervalMs() {
@@ -1310,6 +1351,7 @@ export class SerialLogArchive {
    *   baudRate?: number,
    *   createdAt?: number,
    *   onBackpressure?: (stalled: boolean) => void,
+   *   onRawBackpressure?: (stalled: boolean) => void,
    *   onFailure?: (failure: { code: string, message: string, lostLines?: number }) => void,
    * }} options
    * @returns {Promise<SessionLogWriter>}
@@ -1322,6 +1364,7 @@ export class SerialLogArchive {
     baudRate = null,
     createdAt = null,
     onBackpressure = null,
+    onRawBackpressure = null,
     onFailure = null,
   } = {}) {
     if (!isSafeLogSegment(sessionId)) {
@@ -1364,6 +1407,30 @@ export class SerialLogArchive {
     });
     holder.writer = writer;
     await writer.open();
+    // raw 与行日志同目录、同生命周期，但独立 writer；raw 打开失败只让 raw 不可用，
+    // 绝不让 openSession 抛错（§4.5 失败隔离）。
+    if (this.#rawEnabled) {
+      try {
+        const raw = new RawLogWriter({
+          directory: writer.directory,
+          sessionId,
+          fileSystem: this.#fs,
+          maxBytes: this.#rawMaxBytesPerSession,
+          fsyncIntervalMs: this.#rawFsyncIntervalMs,
+          now: this.#now,
+          onBackpressure: onRawBackpressure,
+        });
+        await raw.open();
+        this.#rawWriters.set(sessionId, { writer: raw, projectKey, directory: writer.directory });
+      } catch (error) {
+        this.#rawWriters.set(sessionId, {
+          writer: null,
+          projectKey,
+          directory: writer.directory,
+          failure: { code: 'logs/raw-open-failed', message: errorMessageOf(error) },
+        });
+      }
+    }
     this.#writers.set(sessionId, writer);
     return writer;
   }
@@ -1375,6 +1442,16 @@ export class SerialLogArchive {
     const writer = this.#writers.get(sessionId);
     if (writer === undefined) return null;
     this.#writers.delete(sessionId);
+    // raw 先收尾：它不压缩，但必须先排空/fsync，避免会话目录被压缩流程挡住后还在写。
+    const rawEntry = this.#rawWriters.get(sessionId);
+    this.#rawWriters.delete(sessionId);
+    if (rawEntry?.writer !== null && rawEntry?.writer !== undefined) {
+      try {
+        await rawEntry.writer.close();
+      } catch {
+        // raw 收尾失败只影响 raw 可用性，行日志照常收尾。
+      }
+    }
     const stats = await writer.close();
     if (this.#compressOnClose) {
       const compressed = await this.#compressSessionDirectory(writer.directory);
@@ -1385,11 +1462,220 @@ export class SerialLogArchive {
     return stats;
   }
 
+  /**
+   * 活跃会话的 raw persister（挂到 `SerialSession.setRawPersister`）。
+   *
+   * 没有 raw（开关关掉/非活跃）时回 null；打开失败时回一个“只计数不可用”的替身，
+   * 让 `serial_read.raw` 能如实报 `open-failed`，而文本路径完全不受影响。
+   */
+  rawPersisterOf(sessionId) {
+    const entry = this.#rawWriters.get(sessionId);
+    if (entry === undefined) return null;
+    if (entry.writer === null) {
+      return {
+        append: () => {},
+        noteStreamLoss: () => {},
+        stats: () => ({
+          available: false,
+          reason: 'open-failed',
+          fileRef: `raw://${sessionId}/raw.bin`,
+          streamBytes: 0,
+          persistedBytes: 0,
+          lostBytes: 0,
+          lostChunks: 0,
+          gaps: [],
+          truncated: false,
+          repairedBytes: 0,
+          failed: { ...entry.failure },
+        }),
+      };
+    }
+    return {
+      append: (chunk) => entry.writer.append(chunk),
+      noteStreamLoss: (bytes) => entry.writer.noteStreamLoss(bytes),
+      stats: () => entry.writer.stats(),
+    };
+  }
+
+  /**
+   * `serial_read.raw` 的摘要（§4.4）。
+   *
+   * 只读活跃会话的实时计数；已关闭会话走 `readRaw`。不可用时只回
+   * `{available:false, reason}`，其余字段按契约允许省略。
+   */
+  rawSummary(projectKey, sessionId) {
+    if (!this.#rawEnabled) return { available: false, reason: 'disabled' };
+    const entry = this.#rawWriters.get(sessionId);
+    if (entry === undefined || entry.projectKey !== projectKey) {
+      return { available: false, reason: 'disabled' };
+    }
+    if (entry.writer === null) return { available: false, reason: 'open-failed' };
+    const stats = entry.writer.stats();
+    if (stats.available !== true) return { available: false, reason: 'open-failed' };
+    return {
+      available: true,
+      fileRef: stats.fileRef,
+      streamBytes: stats.streamBytes,
+      persistedBytes: stats.persistedBytes,
+      lostBytes: stats.lostBytes,
+      lostChunks: stats.lostChunks,
+      gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+    };
+  }
+
+  /**
+   * 读一段 raw 字节（`serial.raw.read`）。`byteOffset` 是 `raw.bin` 文件偏移。
+   *
+   * 安全：会话目录仍走 `#findSessionDirectory` 的项目 hash + realpath 校验；
+   * `raw.bin` 必须是会话目录下的普通文件（符号链接/junction 一律按 raw 不存在处理）。
+   * 活跃会话只读已持久化部分，不强制 flush；已关闭会话先做崩溃修复再读。
+   */
+  async readRaw({ projectKey, sessionId, byteOffset = 0, maxBytes = DEFAULT_RAW_READ_BYTES } = {}) {
+    if (!isSafeLogSegment(sessionId)) {
+      throw new SerialLogArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
+    }
+    if (!Number.isInteger(byteOffset) || byteOffset < 0) {
+      throw new SerialLogArchiveError('session/validation-failed', 'byteOffset must be a non-negative integer');
+    }
+    if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_RAW_READ_BYTES) {
+      throw new SerialLogArchiveError(
+        'session/validation-failed',
+        `maxBytes must be an integer between 1 and ${MAX_RAW_READ_BYTES}`,
+      );
+    }
+    if (!this.#rawEnabled) {
+      throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is disabled');
+    }
+
+    const active = this.#rawWriters.get(sessionId);
+    if (active !== undefined && active.projectKey === projectKey) {
+      if (active.writer === null) {
+        throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
+      }
+      const stats = active.writer.stats();
+      if (stats.available !== true) {
+        throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
+      }
+      return this.#rawPage({
+        sessionId,
+        byteOffset,
+        maxBytes,
+        persistedBytes: stats.persistedBytes,
+        stats,
+        read: (offset, length) => active.writer.readRange(offset, length),
+      });
+    }
+
+    const directory = await this.#findSessionDirectory(projectKey, sessionId);
+    if (directory === null) {
+      throw new SerialLogArchiveError('session/not-found', `No session ${sessionId} in this project`);
+    }
+    const binPath = join(directory, RAW_BIN_FILE);
+    const realDirectory = await this.#realpathOrNull(directory);
+    if (realDirectory === null) {
+      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+    }
+    let entry;
+    try {
+      entry = await this.#fs.lstat(binPath);
+    } catch (error) {
+      if (isMissing(error)) {
+        throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+      }
+      throw new SerialLogArchiveError('logs/read-failed', errorMessageOf(error));
+    }
+    if (!isRegularFile(entry) || !await this.#isVerifiedChild(realDirectory, binPath, RAW_BIN_FILE)) {
+      // 链接/错位文件按“没有 raw”处理：绝不顺着链接读到项目外。
+      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+    }
+    let repaired;
+    try {
+      repaired = await repairRawFiles({
+        fileSystem: this.#fs,
+        directory,
+        sessionId,
+        now: this.#now,
+      });
+    } catch (error) {
+      throw new SerialLogArchiveError('logs/read-failed', errorMessageOf(error));
+    }
+    if (repaired === null) {
+      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+    }
+    const stats = {
+      available: true,
+      fileRef: `raw://${sessionId}/raw.bin`,
+      streamBytes: repaired.streamBytes,
+      persistedBytes: repaired.persistedBytes,
+      lostBytes: repaired.lostBytes,
+      lostChunks: repaired.lostChunks,
+      gaps: repaired.gaps,
+    };
+    return this.#rawPage({
+      sessionId,
+      byteOffset,
+      maxBytes,
+      persistedBytes: repaired.persistedBytes,
+      stats,
+      read: (offset, length) => readRawRange({
+        fileSystem: this.#fs,
+        directory,
+        byteOffset: offset,
+        maxBytes: length,
+      }),
+    });
+  }
+
+  /** 一页 raw：`byteOffset >= persistedBytes` 时按契约回空页（不是错误）。 */
+  async #rawPage({ sessionId, byteOffset, maxBytes, persistedBytes, stats, read }) {
+    const offset = byteOffset;
+    if (offset >= persistedBytes) {
+      return {
+        sessionId,
+        fileRef: `raw://${sessionId}/raw.bin`,
+        byteOffset: offset,
+        bytes: '',
+        byteLength: 0,
+        nextOffset: offset,
+        eof: true,
+        streamBytes: stats.streamBytes,
+        persistedBytes,
+        lostBytes: stats.lostBytes,
+        lostChunks: stats.lostChunks,
+        gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+      };
+    }
+    const length = Math.min(maxBytes, persistedBytes - offset);
+    let buffer;
+    try {
+      buffer = await read(offset, length);
+    } catch (error) {
+      throw new SerialLogArchiveError('logs/read-failed', errorMessageOf(error));
+    }
+    const byteLength = buffer.length;
+    return {
+      sessionId,
+      fileRef: `raw://${sessionId}/raw.bin`,
+      byteOffset: offset,
+      bytes: buffer.toString('base64'),
+      byteLength,
+      nextOffset: offset + byteLength,
+      eof: offset + byteLength >= persistedBytes,
+      streamBytes: stats.streamBytes,
+      persistedBytes,
+      lostBytes: stats.lostBytes,
+      lostChunks: stats.lostChunks,
+      gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+    };
+  }
+
   /** 插件卸载：所有写入器退役，停掉定时清理。 */
   dispose() {
     this.stopPruneTimer();
     for (const writer of this.#writers.values()) writer.dispose();
     this.#writers.clear();
+    for (const entry of this.#rawWriters.values()) entry.writer?.dispose();
+    this.#rawWriters.clear();
   }
 
   /**

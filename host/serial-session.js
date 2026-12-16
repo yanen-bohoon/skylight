@@ -278,6 +278,9 @@ export class SerialSession {
   // 落盘写入器（由 SerialLogService 注入）。收数据从此只依赖磁盘：每装配出一行
   // 就同步入队，界面订不订阅、消费快不快都不影响它。
   #linePersister = null;
+  // 原始字节写入器（与行日志同目录、独立队列）。只收 RX 原始 chunk，丢字节时
+  // 通过 noteStreamLoss 把逻辑流偏移补齐（§4.3）。
+  #rawPersister = null;
   #enqueuedLines = 0;
   #persistFailure = null;
   #persistFailureAnnounced = false;
@@ -447,6 +450,55 @@ export class SerialSession {
       throw new TypeError('line persister must provide appendLines()');
     }
     this.#linePersister = persister;
+  }
+
+  /**
+   * 挂上原始字节写入器（`serial_read.raw` / `serial_raw_read` 的数据源）。
+   *
+   * 与行写入器一样是同步入队，但**不共享**队列与回压令牌：raw 自己的队列由
+   * `RawLogWriter` 用 `raw-persist` 令牌按住读取。挂接失败不在会话侧抛。
+   *
+   * @param {{ append: (chunk: Buffer|Uint8Array) => void, noteStreamLoss?: (bytes: number) => void, stats: () => object } | null} persister
+   */
+  setRawPersister(persister) {
+    if (persister === null || persister === undefined) {
+      this.#rawPersister = null;
+      return;
+    }
+    if (typeof persister.append !== 'function') {
+      throw new TypeError('raw persister must provide append()');
+    }
+    this.#rawPersister = persister;
+  }
+
+  /**
+   * `serial_read.raw` 摘要。只回冻结字段；不可用时只回 `available/reason`。
+   * raw 的任何异常都降级为 `open-failed`，绝不让读取日志的调用炸掉。
+   */
+  getRawStatus() {
+    const persister = this.#rawPersister;
+    if (persister === null || typeof persister.stats !== 'function') {
+      return { available: false, reason: 'disabled' };
+    }
+    try {
+      const stats = persister.stats();
+      if (stats?.available !== true) {
+        return { available: false, reason: stats?.reason === 'open-failed' ? 'open-failed' : 'disabled' };
+      }
+      return {
+        available: true,
+        fileRef: stats.fileRef,
+        streamBytes: Number.isSafeInteger(stats.streamBytes) ? stats.streamBytes : 0,
+        persistedBytes: Number.isSafeInteger(stats.persistedBytes) ? stats.persistedBytes : 0,
+        lostBytes: Number.isSafeInteger(stats.lostBytes) ? stats.lostBytes : 0,
+        lostChunks: Number.isSafeInteger(stats.lostChunks) ? stats.lostChunks : 0,
+        gaps: Array.isArray(stats.gaps)
+          ? stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes }))
+          : [],
+      };
+    } catch {
+      return { available: false, reason: 'open-failed' };
+    }
   }
 
   /**
@@ -1336,6 +1388,15 @@ export class SerialSession {
     const estimatedLines = lostBytes > 0 ? this.#linesForBytes(lostBytes) : 0;
     // 暂停溢出丢的是驱动里的字节：没有归档副本，只能算真丢。
     this.#ledger.lose(estimatedLines);
+    // raw 侧同样没收到这些字节，但逻辑 RX 流里它们到达过：补进 streamOffset 并记 gap，
+    // 否则 raw 的流偏移会在回压后永久少一段（streamBytes ≈ persistedBytes + lostBytes 不成立）。
+    if (lostBytes > 0) {
+      try {
+        this.#rawPersister?.noteStreamLoss?.(lostBytes);
+      } catch {
+        // raw 记账失败不影响串口/文本路径。
+      }
+    }
     const estimateNote = `（估算基准 ${Math.round(bytesPerSecond)} B/s、实测平均行长 ${this.#averageLineBytes().toFixed(1)} B）`;
     const figure = this.#dropFigure();
     this.#emit({
@@ -1521,8 +1582,21 @@ export class SerialSession {
   #handleData(chunk) {
     this.#markSeen();
     this.#receivedBytes += Buffer.isBuffer(chunk) ? chunk.length : (chunk?.length ?? 0);
+    // 先收原始字节、再装配行：boot log 的第一包不能在分帧前漏出 raw 管线。
+    // 同步入队，raw 的任何异常都不许挡住串口读与行落盘（§4.5 失败隔离）。
+    this.#appendRaw(chunk);
     const lines = this.#assembler.push(chunk, Date.now());
     if (lines.length > 0) this.#appendLines(lines, { coalesce: true });
+  }
+
+  #appendRaw(chunk) {
+    const persister = this.#rawPersister;
+    if (persister === null) return;
+    try {
+      persister.append(chunk);
+    } catch {
+      // raw 写入器自身承诺不抛；这里再兜一层，坏掉只意味着这一段 raw 不可用。
+    }
   }
 
   #handleError(error) {

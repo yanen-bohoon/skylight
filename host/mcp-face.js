@@ -1,5 +1,5 @@
 /**
- * MCP 面：11 个工具的名字、参数 schema、`工具名 → 主机动作` 映射、结果与错误形状。
+ * MCP 面：12 个工具的名字、参数 schema、`工具名 → 主机动作` 映射、结果与错误形状。
  *
  * 这是工具面唯一的一份定义（契约 §4.7、§9.1 第 8 条）：主机 `POST /mcp` 与 stdio
  * 代理都 import 这里，谁也不再抄第二份。L4，但只依赖 L0 的 `protocol.js`、
@@ -42,7 +42,7 @@ export function withProject(schema) {
   };
 }
 
-/** 工具名，顺序即 §4.7 表 1–9 后追加 serial_flash / serial_wait，也是 `tools/list` 交出去的顺序。 */
+/** 工具名，顺序即 §4.7 表 1–9 后追加 serial_flash / serial_wait / serial_raw_read，也是 `tools/list` 交出去的顺序。 */
 export const TOOL_NAMES = Object.freeze([
   'serial_status',
   'serial_list',
@@ -55,6 +55,7 @@ export const TOOL_NAMES = Object.freeze([
   'ssh_close',
   'serial_flash',
   'serial_wait',
+  'serial_raw_read',
 ]);
 
 const sessionIdSchema = Object.freeze({
@@ -170,7 +171,9 @@ export const TOOLS = Object.freeze([
       + 'events (cursor, timestamp, hostTime, clock:"host", kind, port, source, text, optional truncated/detail); '
       + 'events.length equals lineCount. maxBytes is a whole-line budget: newlines count, complete lines are '
       + 'returned until the next would exceed it, and a first line over budget is truncated on a UTF-8 boundary '
-      + 'with truncated:true. maxLines limits returned lines before the byte budget. Example flow: serial_open → '
+      + 'with truncated:true. maxLines limits returned lines before the byte budget. The response also carries a '
+      + 'raw summary ({available, fileRef, streamBytes, persistedBytes, lostBytes, lostChunks, gaps}) for the '
+      + 'session\'s byte capture; use serial_raw_read to fetch those bytes. Example flow: serial_open → '
       + 'serial_write → serial_read({project:"C:\\\\work\\\\demo", sessionId, cursor:0}) → serial_close; pass '
       + 'nextCursor in as cursor to get only new lines, or waitMs to block until something arrives.',
     inputSchema: withProject({
@@ -282,6 +285,38 @@ export const TOOLS = Object.freeze([
       required: [],
     }),
   },
+  {
+    name: 'serial_raw_read',
+    description: 'Read a page of raw RX bytes captured for a serial session (verbatim transport.onData chunks, '
+      + 'no decoding, no line splitting, TX excluded) as base64. project and sessionId are required. '
+      + 'byteOffset is a FILE offset in raw.bin, not a stream offset; start at 0 and pass nextOffset back until '
+      + 'eof:true. maxBytes defaults to 65536 (1..1048576). streamBytes/persistedBytes/lostBytes/lostChunks/gaps '
+      + 'describe capture loss: gaps are logical stream ranges whose bytes were never persisted, so the returned '
+      + 'bytes may be shorter than the stream range they cover. The fileRef is opaque; never turn it into a host '
+      + 'path. Works for open and closed sessions of the caller project. Example: serial_raw_read({'
+      + 'project:"C:\\\\work\\\\demo", sessionId:"serial-1", byteOffset:0, maxBytes:65536}) → '
+      + '{ ok, bytes:"<base64>", nextOffset, eof:false, ... }.',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        sessionId: sessionIdSchema,
+        byteOffset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Start offset in raw.bin (file offset, 0-based); use nextOffset from the previous page.',
+        },
+        maxBytes: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 1048576,
+          default: 65536,
+          description: 'Maximum bytes to return, 1..1048576; defaults to 65536.',
+        },
+      },
+      required: ['sessionId'],
+    }),
+  },
 ]);
 
 /**
@@ -299,6 +334,7 @@ export const TOOL_ACTIONS = Object.freeze({
   ssh_close: ACTION_NAMES.SESSIONS[4], // sessions.close
   serial_flash: ACTION_NAMES.SERIAL[4], // serial.flash
   serial_wait: ACTION_NAMES.SERIAL[5], // serial.wait
+  serial_raw_read: ACTION_NAMES.SERIAL[6], // serial.raw.read
 });
 
 /**
@@ -344,7 +380,8 @@ export const INSTRUCTIONS = 'Every tool call requires an explicit project argume
   + 'firmware and an explicit offset, suspends the shared session while esptool runs, honors verify:false via '
   + '--no-verify, and relies on esptool default reset (no separate reset option). serial_wait waits for presence '
   + 'events on an existing session and never creates one; its afterCursor uses event.cursor, not '
-  + 'serial_read.nextCursor. If a call returns host-not-running, the proxy may start the Host once; if that '
+  + 'serial_read.nextCursor. serial_raw_read returns base64 RX bytes by raw.bin file offset (raw, undecoded, TX '
+  + 'excluded); follow nextOffset until eof and treat fileRef as opaque. If a call returns host-not-running, the proxy may start the Host once; if that '
   + 'returns host-launch-failed, tell the owner and wait for their decision.';
 
 /**
@@ -414,6 +451,15 @@ export function toolArgumentProblem(tool, args) {
   if (tool?.name === 'serial_read' && args.maxLines !== undefined
     && (!Number.isInteger(args.maxLines) || args.maxLines <= 0)) {
     return 'argument maxLines must be a positive integer';
+  }
+  if (tool?.name === 'serial_raw_read') {
+    if (args.byteOffset !== undefined && (!Number.isInteger(args.byteOffset) || args.byteOffset < 0)) {
+      return 'argument byteOffset must be a non-negative integer';
+    }
+    if (args.maxBytes !== undefined
+      && (!Number.isInteger(args.maxBytes) || args.maxBytes < 1 || args.maxBytes > 1048576)) {
+      return 'argument maxBytes must be an integer between 1 and 1048576';
+    }
   }
   if (tool?.name === 'serial_wait') {
     const hasSessionId = typeof args.sessionId === 'string' && args.sessionId.trim() !== '';
