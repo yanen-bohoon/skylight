@@ -15,7 +15,7 @@
 | 1 | P0：`serial_flash` 接入 MCP | 新增第 10 个工具 `serial_flash`，直接复用现有 `host/flash-tool.js` 与 `serial.flash` 动作；字段 schema 抽到 L0 `host/flash-parameters.js` 唯一一份；保留 `/rpc serial.flash` 原样结果，只在 `mcpResult` 对 `serial_flash` 成功结果做信封归一 | MCP 工具 + 动作面不变（`serial.flash` 已存在） |
 | 2 | P1：`serial_read` 事件 | 保留 `text`，新增 `events`；每个事件至少含 `cursor`、`timestamp`（ISO-8601 带 `Z`）、`clock:"host"`、`kind`、`port`、`source`、`text`；事件只描述本次实际返回的行，`events.length === lineCount` | `/rpc serial.read` 与 MCP `serial_read` 的返回新增字段 |
 | 3 | P1：`serial_wait` | 新增动作 `serial.wait`（动作面 39→40）与 MCP 工具 `serial_wait`；按 `sessionId` 或 `stableId` 等 `online/offline/ambiguous/suspended`；复用/泛化 `waitForOnline` 的等待器，不写第二套等待循环；四种（current/event/timeout/closed）结局用 `status` + 错误码区分 | 动作面 + MCP 工具 + `SerialSession` |
-| 4 | P2：原始字节导出 | Host 在会话日志目录旁落 `raw.bin` + `raw.index.ndjson` + `raw.meta.json`，只记 RX 字节；`serial_read.raw` 返回摘要与不透明 `fileRef`，新增 `serial_raw_read` 工具/`serial.raw.read` 动作按 `byteOffset/maxBytes` 分页读 base64；丢失计数/缺口显式上报 | 归档 + `SerialSession` 采集钩子 + MCP/动作面 |
+| 4 | P2：原始字节导出 | Host 在会话日志目录旁落 `raw.bin` + `raw.index.ndjson` + `raw.meta.json`，只记 RX 字节；`serial_read.raw` 返回摘要与不透明 `fileRef`，新增 `serial_raw_read` 工具/`serial.raw.read` 动作按 `byteOffset/maxBytes` 分页读 base64（显式 `mode:"file"` 时返回宿主本地路径，见 §4.4 与修订记录）；丢失计数/缺口显式上报 | 归档 + `SerialSession` 采集钩子 + MCP/动作面 |
 | 5 | P2：项目归属（owner 已裁定） | MCP 面**取消隐式默认项目**：去掉 Codex 配置里的 `--project uncategorized`；所有 MCP 工具显式必填 `project`；proxy 用 root token 按请求项目换项目级令牌，Host 校验 `projectKey` 提示与令牌作用域一致；Host 保留 `uncategorized` 仅作非 MCP 兼容默认 | MCP 工具 schema + proxy + `/client/register` + `/rpc` mcp 校验 |
 
 **建议的版本决定**：`MCP_SERVER_VERSION` 从 `0.2.0` 升到 `0.3.0`（工具面从 9 个变 12 个，且新增必填 `project`，属 MCP 面破坏性变更）；`PROTOCOL_VERSION` 建议保持 `2`（既有 39 个 `/rpc` 动作与 15 个事件对 shell/CLI 不变，新增动作/字段为追加；`mcp` kind 的收紧在 MCP 入口层）。若 owner 认为 `/rpc` 动作面冻结本身也必须升主协议版本，则升 `3` 的改动清单见 §7 D6。
@@ -287,6 +287,8 @@ const payload = result?.ok === true
 
 > `/rpc serial.read` 返回 `{ok:true,value:{...上述字段}}`；MCP 工具返回 `{ok:true,...上述字段}`（`mcpResult` 扁平化）。现有 `text`/`nextCursor`/`lineCount`/`totalLines`/`dropped` 名字与含义不变。
 
+**`include`（可选，默认 `"both"`，成本优化 item 78）**：`serial.read` 与 MCP `serial_read` 新增可选参数 `include`，取值 `"text" | "events" | "both"`。`"both"` 与旧回包逐字节相同；`"text"` 只省略 `events`，保留 `text`/`nextCursor`/`lineCount`/`totalLines`/`dropped`/`raw`；`"events"` 只省略顶层 `text`，`events[].text` 照旧每行一个事件，其余字段不变。裁剪只在出口进行（等待循环仍按完整结果推进）。非法值：动作层 `session/validation-failed`（`P_SERIAL_READ.include`），MCP 工具层 `tool/invalid-arguments`（`argument include must be one of text, events, both`）。
+
 ### 2.2 事件字段表（冻结）
 
 | 字段 | 类型 | 必填 | 语义 |
@@ -337,16 +339,18 @@ const payload = result?.ok === true
    - 如果第一行本身就超过 `maxBytes`：返回该行按 UTF-8 字符边界截断到 `maxBytes` 字节的文本，`lineCount=1`，该事件 `truncated:true`，`nextCursor = 该行 seq + 1`（保证调用方不会卡死；该行剩余部分仍在会话缓冲/归档中）；
    - 否则只返回已容纳的完整行，不切行；`nextCursor = 最后返回行 seq + 1`；无返回行时 `nextCursor = from`。
    - `maxBytes` 未给/`<=0` 时不做字节截断（保持现有宿主行为）；MCP schema 仍写默认 8192（由调用方/代理按既有语义传值；本方案不改默认注入策略）。
-4. `maxLines`：宿主动作 `P_SERIAL_READ` 已支持；MCP `serial_read` schema **新增可选 `maxLines`（integer，>0）**，与宿主一致；`TOOL_PARAMETERS.serial_read` 变为 `['project','sessionId','cursor','maxBytes','maxLines','waitMs']`（`project` 见 §5）。`events` 只覆盖 `maxLines` 截取后的行。
+4. `maxLines`：宿主动作 `P_SERIAL_READ` 已支持；MCP `serial_read` schema **新增可选 `maxLines`（integer，>0）**，与宿主一致；`TOOL_PARAMETERS.serial_read` 变为 `['project','sessionId','cursor','maxBytes','maxLines','waitMs','include']`（`project` 见 §5）。`events` 只覆盖 `maxLines` 截取后的行。
 5. `waitMs`：仅等到有行（`lineCount > 0`）或到点；返回的 `events` 与 `text` 描述同一批行；等待期间会话 `disconnected/error` 仍按现有 `session/aborted` 返回。
 6. `lineCount` 等于返回行数（含单行截断的 1 行）；`totalLines` 为会话累计行数；`nextCursor` 语义不变。
 7. `serial.snapshot`、`ssh.*`、日志归档格式、面板渲染**零改动**；`serial_read` 的既有字段不重命名、不删除。旧调用方只读 `text`/`nextCursor` 等字段不受影响；新增 `events`/`raw` 为可选读取。
 8. `/rpc serial.read` 的 `events` 与 MCP 的 `events` 同形；SSH 的 `ssh.read` 不返回 `events`/`raw`。
+9. `include`（item 78）：MCP schema 与 `P_SERIAL_READ` 都新增可选枚举 `include`（`text`/`events`/`both`，默认 `both`）；`include:"text"` 只去 `events`，`include:"events"` 只去顶层 `text`（`events[].text` 不变），`both` 与旧回包逐字节相同；`raw` 摘要、`nextCursor`、`lineCount`、`totalLines`、`dropped` 在三种取值下不变。
 
 ### 2.5 测试/守卫要点（详见 §6）
 
 - 事件字段必填、`timestamp` 以 `Z` 结尾且等于 `hostTime` 的 ISO 表示、`clock:"host"`、`port` 当前路径、`kind` 归一表逐行覆盖（含 `flash`/`tx`/`agent` 工作流/`truncated`）。
 - `events.length === lineCount`；`events[i].cursor === 返回行绝对 seq`；`cursor` 跳读、`maxLines`、`maxBytes` 整行预算、单行超预算截断、`dropped` 计数；`events` 不包含未返回行。
+- `include` 三值：缺省与 `both` 同旧回包；`text` 无 `events`；`events` 无顶层 `text` 且 `events[].text` 逐行完整；非法值 `session/validation-failed`（动作层）/`tool/invalid-arguments`（MCP 层）。
 - 零影响断言：旧调用方读到的 `text`/`nextCursor`/`lineCount`/`totalLines`/`dropped` 与既有用例一致（除 `maxBytes` 整行修正用例）；`serial.snapshot` 形状不变；`ssh.read` 不出现 `events`。
 
 ---
@@ -601,7 +605,7 @@ const payload = result?.ok === true
 
 ### 4.4 MCP 工具/字段设计
 
-**冻结推荐**：`serial_read` 增加 `raw` 摘要字段 + 新工具 `serial_raw_read`（新动作 `serial.raw.read`，动作面 41）；不返回宿主机绝对路径，返回不透明 `fileRef`。
+**冻结推荐**：`serial_read` 增加 `raw` 摘要字段 + 新工具 `serial_raw_read`（新动作 `serial.raw.read`，动作面 41）；默认 `mode:"base64"` 返回不透明 `fileRef`、**绝不返回宿主机绝对路径**；owner 2026-12-16 批准显式 `mode:"file"` 时返回该会话 raw 文件的宿主本地绝对路径（见 §4.4 与修订记录）。
 
 - `serial_read` 的 `raw`（见 §2.1 示例）：
   - `available:boolean`；`false` 时带 `reason`，其余字段可省略或为 0/空；
@@ -615,6 +619,7 @@ const payload = result?.ok === true
 | `sessionId` | string | 是 | — | 目标会话（活跃或已关闭归档均可，按 scope 查） |
 | `byteOffset` | integer | 否 | 默认 0，≥0 | `raw.bin` 文件偏移（0-based），不是行游标 |
 | `maxBytes` | integer | 否 | 默认 65536；范围 1..1048576 | 单次读取最大字节数（返回 base64，控制 MCP 报文大小） |
+| `mode` | string | 否 | 默认 `base64`；枚举 `base64`/`file` | `base64` 仍是旧分页结构；`file`（显式）不返回 base64 字节，返回宿主本地绝对路径与同一份摘要，供本机 agent 直接读文件 |
 
   返回（`/rpc` 标准 `ok(value)`；MCP 扁平 `{ok:true,...}`）：
 
@@ -638,13 +643,35 @@ const payload = result?.ok === true
 
   - `bytes` 为 base64；`byteLength` 为实际解码后字节数；`nextOffset = byteOffset + byteLength`；`eof` 表示已到 `persistedBytes` 末端（活跃会话仍可能继续增长，`eof:false` 不代表最终结束）；
   - `byteOffset >= persistedBytes` 且非空时返回 `bytes:""`、`byteLength:0`、`eof:true`（不报错）；`byteOffset` 非法/超范围由宿主校验（`session/validation-failed`）；
+  - **`mode:"file"`（显式，item 78）**：不返回 `bytes`/`byteOffset`/`byteLength`/`nextOffset`/`eof`；返回该会话目录下 `raw.bin`、`raw.index.ndjson`、`raw.meta.json` 的宿主本地绝对路径与同一份摘要：
+
+```json
+{
+  "ok": true,
+  "sessionId": "serial-1",
+  "mode": "file",
+  "fileRef": "raw://serial-1/raw.bin",
+  "streamBytes": 184320,
+  "persistedBytes": 184320,
+  "lostBytes": 0,
+  "lostChunks": 0,
+  "gaps": [],
+  "paths": {
+    "rawBin": "<宿主本地绝对路径>/raw.bin",
+    "rawIndex": "<宿主本地绝对路径>/raw.index.ndjson",
+    "rawMeta": "<宿主本地绝对路径>/raw.meta.json"
+  }
+}
+```
+
+    路径只来自已通过项目作用域与 realpath 校验的会话目录（`active.directory` 或归档解析结果），客户端仍不能传路径/目录名；路径仅本地 agent 直接读文件用，MCP 载荷零字节。`mode` 非法：动作层 `session/validation-failed`（`P_SERIAL_RAW_READ.mode`），MCP 工具层 `tool/invalid-arguments`（`argument mode must be one of base64, file`）。
   - 活跃会话读已持久化部分（不强制 flush；未刷盘尾部稍后可见）；已关闭会话从归档目录读；`logs/raw-not-found`（无 raw 文件/已清理）、`logs/raw-unavailable`（raw 关闭/打开失败）、`logs/read-failed`（IO 错）；`session/not-found` 用于 scope 外/不存在会话；
-  - `serial_raw_read` 不暴露绝对路径、不读 `lines.ndjson`/任意文件；`fileRef` 与 `sessionId` 必须匹配同一会话（若同时给 `fileRef` 仅作校验，不接受客户端传路径/目录名；`directoryName` 不暴露，按最新会话目录解析；同名 `~n` 多目录时以当前会话/最新归档为准，可扩展 `directoryName` 由服务端返回而非客户端传）。
+  - `serial_raw_read` 默认 `mode:"base64"` 的响应与**所有错误消息绝不暴露绝对路径**；只有显式 `mode:"file"` 才返回上述三个固定文件路径（`paths`），且仍不读 `lines.ndjson`/任意客户端指定文件；`fileRef` 与 `sessionId` 必须匹配同一会话（若同时给 `fileRef` 仅作校验，不接受客户端传路径/目录名；`directoryName` 不暴露，按最新会话目录解析；同名 `~n` 多目录时以当前会话/最新归档为准，可扩展 `directoryName` 由服务端返回而非客户端传）。
 - **备选（更少工具/动作）**：把 `rawOffset`/`rawMaxBytes` 并入 `serial_read`，返回 `raw.bytes`/`raw.nextOffset`，不新增工具与动作（动作面 40、工具 11）。缺点：一次调用同时读文本行与二进制块，语义混杂；`serial_read` 无 cursor 时会带出全部保留行。默认不采用；owner 若要最小表面可选此项（§7 D2）。
 - **安全与项目隔离**：
   - 所有 raw 读取必须经项目令牌 + `project` 校验（§5）；Host 用 `scope` 查会话，会话不存在/跨项目 → `session/not-found`；
   - 目录解析沿用 `SerialLogArchive` 的 `projectScopeHash(projectKey)`、`#isOwnSessionDirectory`、`#isVerifiedChild`/realpath 防符号链接/junction/路径穿越；`raw.bin` 只允许会话目录下固定文件名；不接受客户端传 `..`/绝对路径/`fileRef` 任意路径；
-  - `fileRef` 是不透明字符串，不含项目路径/主机路径；MCP 结果不泄露日志根目录；
+  - `fileRef` 是不透明字符串，不含项目路径/主机路径；默认 `mode:"base64"` 结果与错误不泄露日志根目录；显式 `mode:"file"` 只返回该会话自身的三个固定文件名路径（本地 agent 直接读，MCP 载荷零字节）；
   - 已关闭会话读取需同项目 token；归档清理后返回 `logs/raw-not-found`。
 
 ### 4.5 流式/背压/性能与零影响
@@ -689,7 +716,28 @@ const payload = result?.ok === true
 }
 ```
 
+```json
+// serial_raw_read 显式 mode:"file"：不搬字节，只回宿主本地路径（本地 agent 直接读文件，MCP 载荷零字节）
+{
+  "ok": true,
+  "sessionId": "serial-1",
+  "mode": "file",
+  "fileRef": "raw://serial-1/raw.bin",
+  "streamBytes": 184320,
+  "persistedBytes": 184000,
+  "lostBytes": 320,
+  "lostChunks": 1,
+  "gaps": [{ "streamOffset": 65536, "bytes": 320 }],
+  "paths": {
+    "rawBin": "<宿主本地绝对路径>/raw.bin",
+    "rawIndex": "<宿主本地绝对路径>/raw.index.ndjson",
+    "rawMeta": "<宿主本地绝对路径>/raw.meta.json"
+  }
+}
+```
+
 > 注：`byteOffset` 是 `raw.bin` 文件偏移；当存在 gap 时，文件偏移与逻辑 `streamOffset` 的对应由 `raw.index.ndjson` 给出（上层可按 `gaps` 对齐）。如果 owner 希望接口直接按逻辑 `streamOffset` 读，实现单元可在 `serial_raw_read` 增加 `offsetMode:'stream'|'file'`（默认 `file`），本草案不默认启用。
+> 注：`serial_read` 的 `include` 只裁剪顶层 `text`/`events`，`raw` 摘要与游标/行数在三种取值下都保留；`serial_raw_read` 默认 `mode:"base64"` 的响应与所有错误消息不含宿主路径，`paths` 只在显式 `mode:"file"` 时出现。
 
 ---
 
@@ -983,7 +1031,7 @@ startup_timeout_sec = 30
 | M3-4 | 回压不 `holdReading` 导致丢字节；或 hold 后不释放造成卡死 | 回压/排空用例 |
 | M3-5 | 崩溃后不修复半条索引/尾部，读取错位 | 损坏索引/截断 raw 恢复用例 |
 | M3-6 | raw 文件放在会话目录外导致 prune 不删/容量不计；或活跃会话被清理 | prune/容量/保留用例 |
-| M3-7 | `serial_raw_read` 接受路径穿越/符号链接/其它项目会话；暴露绝对路径 | 安全/隔离用例（`logs/raw-not-found`/`session/not-found`） |
+| M3-7 | `serial_raw_read` 接受路径穿越/符号链接/其它项目会话；默认/base64 响应或错误消息暴露绝对路径；非显式 `mode:"file"` 也出现 `paths` | 安全/隔离用例（`logs/raw-not-found`/`session/not-found`）；`mode` 缺省/非法用例 |
 | M3-8 | `byteOffset`/`maxBytes`/`eof`/`nextOffset` 算错；一次读整文件 | 分页/边界/大文件用例 |
 | M3-9 | raw 关闭/打开失败导致会话失败或文本日志失败 | 失败隔离用例（`available:false`/`logs/raw-unavailable`） |
 | M3-10 | `serial_read.raw` 摘要字段缺失/与 `serial_raw_read` 不一致 | 摘要/读取一致性用例 |
@@ -995,7 +1043,7 @@ startup_timeout_sec = 30
 3. **单一来源**：flash schema 只有 L0 一份；`PARAMETERS`/`P_SERIAL_FLASH` 启动断言仍生效；MCP 工具表只在 `mcp-face` 一份；不写第二份动作/工具名。
 4. **信封兼容**：`/rpc serial.flash` 原样结果不能被 `value` 包装；MCP 成功字段不能丢；失败 `isError`/错误码映射正确；`serial_read` 旧字段不改名。
 5. **等待器**：不重复实现等待循环/定时器；所有路径清理 waiter/timer；关闭/超时/abort/歧义语义一致；`waitForOnline` 既有调用方不受影响。
-6. **raw 安全与一致性**：只 RX；不泄露绝对路径；符号链接/junction/路径穿越防护沿用归档守卫；崩溃修复不产生错位读；丢失计数诚实；不阻塞文本日志/UI；容量/保留/关闭语义完整。
+6. **raw 安全与一致性**：只 RX；默认/base64 响应与所有错误不泄露绝对路径（仅显式 `mode:"file"` 返回该会话三个固定文件路径）；符号链接/junction/路径穿越防护沿用归档守卫；崩溃修复不产生错位读；丢失计数诚实；不阻塞文本日志/UI；容量/保留/关闭语义完整。
 7. **冻结数量与旧守卫**：39→40/41、9→12、旧 `serial.flash is not among them` 必须替换为加强守卫；`host-contract` 表驱动、architecture G4、mutation 示例全部同步；文档数字与代码一致。
 8. **不越权**：本任务不修改 owner Codex 配置；最终配置片段仅给 owner 执行。
 
@@ -1035,3 +1083,11 @@ startup_timeout_sec = 30
 2. 是否需要 raw 导出支持 SSH 会话？本方案明确只做串口 RX；SSH 终端归档已有独立机制。
 3. `serial_raw_read` 是否需要 `directoryName` 以读取 `~n` 历史目录中的旧会话？建议首版按最新目录解析；如需读历史，追加服务端返回的 `directoryName` 参数（不接受客户端任意目录）。
 4. 是否需要在 `serial_read` 结果中回显 `projectKey`/`project`（`serial_list` 已有 `projectKey`；`serial_status` 建议补 `projectKey`），便于 agent 确认显式项目是否传对。
+
+---
+
+## 修订记录
+
+| 日期 | 修订内容 | 理由 |
+|---|---|---|
+| 2026-12-16 | §2 `serial_read` 新增可选 `include`（`text`/`events`/`both`，默认 `both`，出口裁剪）；§4.4 `serial_raw_read` 新增可选 `mode`（`base64` 默认 / `file` 显式），原「不返回宿主机绝对路径」修订为「默认 base64 与所有错误绝不返回宿主路径，仅显式 `mode:"file"` 返回会话 raw 文件的宿主本地绝对路径」；§4.6 补 `mode:"file"` 示例；§2.5/§6.2/§6.3 同步守卫口径 | MCP v3 第二批成本优化（item 78），owner 2026-12-16 批准：本地 agent 可直接读取会话的 `raw.bin`/`raw.index.ndjson`/`raw.meta.json`，让 MCP 报文零字节；`include` 允许调用方只取 `text` 或 `events` 以降低上下文成本。`include` 默认 `both`、`mode` 默认 `base64` 均与旧行为逐字节相同，契约其余形状与错误码不变。 |
