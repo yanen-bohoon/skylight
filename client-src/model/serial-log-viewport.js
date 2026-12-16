@@ -21,7 +21,9 @@ export function measureLogRowHeight(element) {
   if (element === null || element === undefined || typeof element.querySelector !== 'function') return null;
   let row = null;
   try {
-    row = element.querySelector('.dsl-log-row[data-dsl-line]');
+    // 只量单行行：折行行的高度是 n 行文本，拿它当“基准行高”会让下一次视口几何
+    // 指数级放大（实测 27px → 2000px）。没有单行行可见时保留旧值。
+    row = element.querySelector('.dsl-log-row[data-dsl-line][data-dsl-wrap-rows="1"]');
   } catch {
     return null;
   }
@@ -52,6 +54,12 @@ export class SerialLogViewport {
   #scrollTop = 0;
   #viewportHeight = 0;
   #rowHeight = LOG_ROW_HEIGHT;
+  // 折行视口：消息列能放多少字（0 = 还没量到，按单行裁切），以及平均行高
+  // （裁行补偿用；折行后一条模型行可能占多行）。
+  #columns = 0;
+  // 折行文本自身的行高（12px/1.65 ≈ 19.8px）；0 = 还没量到，退回整行高。
+  #lineHeight = 0;
+  #averageRowHeight = LOG_ROW_HEIGHT;
   #follow = true;
   #trimToken = 0;
   // DOM 上已经反映的裁行 token：只有落后的才需要写回，平时的滚动事件不该被抢。
@@ -76,6 +84,20 @@ export class SerialLogViewport {
 
   get rowHeight() {
     return this.#rowHeight;
+  }
+
+  /** 消息列一行的字符容量；0 表示还没量到（界面保持单行裁切）。 */
+  get columns() {
+    return this.#columns;
+  }
+
+  /** 折行文本的像素行高；0 表示还没量到。 */
+  get lineHeight() {
+    return this.#lineHeight;
+  }
+
+  get averageRowHeight() {
+    return this.#averageRowHeight;
   }
 
   get trimToken() {
@@ -109,14 +131,34 @@ export class SerialLogViewport {
     const rowHeight = measured !== null && Math.abs(measured - this.#rowHeight) > 0.01
       ? Math.round(measured * 100) / 100
       : this.#rowHeight;
+    const columns = Number.isFinite(view.columns) && view.columns > 0
+      ? Math.floor(view.columns)
+      : this.#columns;
+    const lineHeight = Number.isFinite(view.lineHeight) && view.lineHeight > 0
+      ? Math.round(view.lineHeight * 100) / 100
+      : this.#lineHeight;
+    // 折行后平均行高 = 内容总高 ÷ 模型行数；没有这份几何时退回实测行高。
+    const metricsHeight = Number.isFinite(view.totalHeight) && view.totalHeight > 0
+      && Number.isInteger(view.lineCount) && view.lineCount > 0
+      ? Math.round((view.totalHeight / view.lineCount) * 100) / 100
+      : null;
+    const averageRowHeight = metricsHeight !== null && metricsHeight >= rowHeight
+      ? metricsHeight
+      : rowHeight;
     const following = view.following === undefined ? this.#follow : view.following === true;
     if (scrollTop === this.#scrollTop
       && height === this.#viewportHeight
       && rowHeight === this.#rowHeight
+      && columns === this.#columns
+      && lineHeight === this.#lineHeight
+      && averageRowHeight === this.#averageRowHeight
       && following === this.#follow) return false;
     this.#scrollTop = scrollTop;
     this.#viewportHeight = height;
     this.#rowHeight = rowHeight;
+    this.#columns = columns;
+    this.#lineHeight = lineHeight;
+    this.#averageRowHeight = averageRowHeight;
     this.#follow = following;
     return true;
   }
@@ -144,7 +186,8 @@ export class SerialLogViewport {
     const rows = Number.isFinite(dropped) && dropped > 0 ? Math.floor(dropped) : 0;
     if (rows === 0) return false;
     if (this.#follow === false) {
-      this.#scrollTop = trimmedScrollTop(this.#scrollTop, rows, this.#rowHeight);
+      // 折行后每行不等高：按最近一次量到的平均行高补偿，比固定 27px 更接近。
+      this.#scrollTop = trimmedScrollTop(this.#scrollTop, rows, this.#averageRowHeight);
     }
     this.#trimToken += 1;
     return true;
@@ -153,7 +196,7 @@ export class SerialLogViewport {
   /** 快照整条替换了缓冲：旧位置可能落在线尾之外，夹回来，别被静默弹到底部。 */
   clampToBuffer(lineCount) {
     const count = Number.isFinite(lineCount) && lineCount > 0 ? Math.floor(lineCount) : 0;
-    const max = Math.max(0, count * this.#rowHeight - this.#viewportHeight);
+    const max = Math.max(0, count * this.#averageRowHeight - this.#viewportHeight);
     const next = Math.min(this.#scrollTop, max);
     if (next === this.#scrollTop) return false;
     this.#scrollTop = next;

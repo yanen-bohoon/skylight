@@ -1139,6 +1139,8 @@ export const PANEL_CSS = `.dsl-panel,
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+/* RX 数据（设备上行）与 DSH 插件同一套绿色；TX / SYS 各自保留自己的颜色。 */
+.dsl-log-msg.dsl-log-msg-rx { color: var(--dsl-success-ink); }
 .dsl-log-msg .dsl-tag {
   height: 18px;
   padding: 0 4px;

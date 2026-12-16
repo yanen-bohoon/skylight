@@ -224,6 +224,34 @@ export function executionSessionMeta(exec = {}) {
 }
 
 /**
+ * The source name a DSH tool execution reports for the session it opens.
+ *
+ * An external MCP/CLI client submits its name when it registers a token
+ * (`--agent-name codex`, `clientInfo.name`), and the Host stores it on the
+ * session. A built-in tool has no token identity: its execution context owns
+ * the Agent (`exec.agent`), whose preset id is the closest submitted source.
+ * When even that is absent the tool surface itself is the honest source, so
+ * sessions created from DSH tools are labeled `dsh` instead of the anonymous
+ * `ai`.
+ *
+ * @param {object} [exec] DSH execution context.
+ * @returns {string}
+ */
+export function executionAgentName(exec = {}) {
+  const source = exec !== null && typeof exec === 'object' ? exec : {};
+  const agent = source.agent !== null && typeof source.agent === 'object' ? source.agent : {};
+  const agentSession = agent.session !== null && typeof agent.session === 'object' ? agent.session : {};
+  const agentHeader = agentSession.header !== null && typeof agentSession.header === 'object' ? agentSession.header : {};
+  const submitted = [
+    source.agentName,
+    typeof source.agent === 'string' ? source.agent : undefined,
+    typeof agent.name === 'string' ? agent.name : undefined,
+    agentHeader.agentPreset,
+  ].find(value => typeof value === 'string' && value.trim() !== '');
+  return submitted === undefined ? 'dsh' : submitted.trim();
+}
+
+/**
  * The scope an agent tool acts in.
  *
  * The DSH Session is authoritative: the Host resolves its workspace from its own

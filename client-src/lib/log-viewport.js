@@ -64,6 +64,23 @@ export function computeLogViewport(options = {}) {
   const height = Number.isFinite(options.viewportHeight) && options.viewportHeight > 0
     ? options.viewportHeight
     : 0;
+
+  // 换行后的可视日志：一行可能占多行高度。调用方给一份 prefix（长度 lineCount+1，
+  // prefix[i] 是第 i 行顶部相对内容顶部的偏移）。没有就退回固定行高的老算法——
+  // 历史浏览器/单测不需要为折行付任何代价。
+  const prefix = options.linePrefix;
+  if (prefix !== null && prefix !== undefined && typeof prefix.length === 'number' && prefix.length === lineCount + 1) {
+    return computeWrappedViewport({
+      lineCount,
+      prefix,
+      viewportHeight: height,
+      overscan,
+      following: options.following === true,
+      scrollTop: Number.isFinite(options.scrollTop) && options.scrollTop > 0 ? options.scrollTop : 0,
+      fallbackHeight: LOG_FALLBACK_VIEWPORT_ROWS * rowHeight,
+    });
+  }
+
   const visibleRows = height > 0
     ? Math.max(1, Math.ceil(height / rowHeight))
     : LOG_FALLBACK_VIEWPORT_ROWS;
@@ -107,6 +124,73 @@ export function computeLogViewport(options = {}) {
   };
 }
 
+/** 第一条 prefix[i] >= target 的下标（prefix 单调递增）。 */
+function lowerBound(prefix, target) {
+  let low = 0;
+  let high = prefix.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (prefix[middle] < target) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/** 第一条 prefix[i] > target 的下标（prefix 单调递增）。 */
+function upperBound(prefix, target) {
+  let low = 0;
+  let high = prefix.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (prefix[middle] <= target) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/**
+ * 折行后的窗口：行高由 prefix 给出，占位高度也读同一份 prefix。
+ *
+ * `visibleStart` 是「视图顶部落在哪一行」，`visibleEnd` 是「视图底部之前已经开始了
+ * 的那一行」的下一条。padding 必须用 prefix 而不是「行数 × 行高」，否则一条长行
+ * 折成十几行时，滚动条位置与屏幕内容会整体错位。
+ */
+function computeWrappedViewport({ lineCount, prefix, viewportHeight, overscan, following, scrollTop, fallbackHeight }) {
+  const total = prefix[lineCount];
+  const height = viewportHeight > 0 ? viewportHeight : fallbackHeight;
+  if (following === true) {
+    const visibleStart = Math.min(lineCount - 1, Math.max(0, upperBound(prefix, Math.max(0, total - height)) - 1));
+    const start = Math.max(0, visibleStart - overscan);
+    return {
+      start,
+      end: lineCount,
+      visibleStart,
+      visibleEnd: lineCount,
+      padTop: prefix[start],
+      padBottom: 0,
+      hiddenAbove: visibleStart,
+      hiddenBelow: 0,
+    };
+  }
+  const visibleStart = Math.min(lineCount - 1, Math.max(0, upperBound(prefix, scrollTop) - 1));
+  const visibleEnd = Math.min(
+    lineCount,
+    Math.max(visibleStart + 1, lowerBound(prefix, scrollTop + height)),
+  );
+  const start = Math.max(0, visibleStart - overscan);
+  const end = Math.min(lineCount, visibleEnd + overscan);
+  return {
+    start,
+    end,
+    visibleStart,
+    visibleEnd,
+    padTop: prefix[start],
+    padBottom: total - prefix[end],
+    hiddenAbove: visibleStart,
+    hiddenBelow: lineCount - visibleEnd,
+  };
+}
+
 /**
  * 环形缓冲从前方裁掉 k 行后，滚动位置该落在哪。
  *
@@ -119,4 +203,45 @@ export function trimmedScrollTop(scrollTop, dropped, rowHeight = LOG_ROW_HEIGHT)
   if (rows === 0) return Math.max(0, Number(scrollTop) || 0);
   const step = Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : LOG_ROW_HEIGHT;
   return Math.max(0, (Number(scrollTop) || 0) - rows * step);
+}
+
+/**
+ * 日志消息列的折行几何：一行能放多少个等宽字符，以及一条折行文本的像素行高。
+ *
+ * 列宽拿一行真实的消息单元格宽度，用同字体的 canvas 量单字符宽；行高读计算样式
+ * （`.dsl-log` 是 12px/1.65，折行文本每多一行只多 19.8px，不是整行 27px）。
+ * 量不到（还没画行、没有 document）返回 null，调用方保留旧值。
+ *
+ * @param {object} element `.dsl-log` 滚动容器
+ * @returns {{ columns: number, lineHeight: number | null } | null}
+ */
+export function measureLogMessageMetrics(element) {
+  if (element === null || element === undefined || typeof element.querySelector !== 'function') return null;
+  let cell = null;
+  try {
+    cell = element.querySelector('.dsl-log-row .dsl-log-msg');
+  } catch {
+    return null;
+  }
+  if (cell === null || typeof cell.getBoundingClientRect !== 'function') return null;
+  const width = typeof cell.clientWidth === 'number' && cell.clientWidth > 0
+    ? cell.clientWidth
+    : cell.getBoundingClientRect().width;
+  if (!(width > 0)) return null;
+  const doc = element.ownerDocument ?? (typeof document === 'undefined' ? null : document);
+  if (doc === null || typeof doc.createElement !== 'function') return null;
+  const view = doc.defaultView ?? (typeof window === 'undefined' ? null : window);
+  const style = view !== null && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(cell) : null;
+  // 用 canvas 量字宽：不往 DOM 插探针（UI 架构守卫禁止那类挂载），也不触发布局。
+  const canvas = doc.createElement('canvas');
+  const context = canvas !== null && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+  if (context === null || typeof context.measureText !== 'function') return null;
+  context.font = style?.font || '12px monospace';
+  const charWidth = context.measureText('0000000000').width / 10;
+  if (!(charWidth > 0)) return null;
+  const lineHeight = style !== null ? Number.parseFloat(style.lineHeight) : Number.NaN;
+  return {
+    columns: Math.max(1, Math.floor(width / charWidth)),
+    lineHeight: Number.isFinite(lineHeight) && lineHeight > 0 ? Math.round(lineHeight * 100) / 100 : null,
+  };
 }

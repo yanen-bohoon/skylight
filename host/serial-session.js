@@ -1361,6 +1361,11 @@ export class SerialSession {
     if (this.#suspendedForFlash || this.#state === 'reconnecting' || this.#manualClose || this.#closing) return;
 
     const normalized = normalizeError(error, STREAM_FAILED);
+    // 写回调失败不是「传输丢了」：`write()` 自己已经把失败报给调用方，而读句柄
+    // 通常还开着。以前这里一律按掉线处理，发一次 TX 就会走一遍
+    // waiting-device → 重连，日志里凭空多出「设备离线 / 设备重新上线」两条。
+    // 真正拔掉设备时 close/error 会由驱动另行发出，仍走下面的掉线路径。
+    if (normalized.code === 'session/write-failed') return;
     if (this.#presencePolicy === 'intermittent') {
       if (this.#state === 'connected' || this.#state === 'connecting') {
         this.#handleTransportLoss(normalized.message, true);

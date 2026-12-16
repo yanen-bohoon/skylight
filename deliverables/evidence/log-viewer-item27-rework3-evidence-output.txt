@@ -1,0 +1,33 @@
+﻿=== 1. 同时命中保留期与容量顺序：retention 赢 ===
+  days=3 maxBytes=227（刚好只容得下 keep-today）
+  removed=[{"directoryName":"both-oldest","reason":"retention"}]  evicted=0 deleted=1
+  [PASS] 同时命中两层 → retention
+  [PASS] 容量没有抢保留期的目录
+  [PASS] keep-today 还在
+  对照 days=0：removed=[{"directoryName":"both-oldest","reason":"capacity"}]  evicted=1 deleted=1
+  [PASS] 保留期关闭后才轮到 capacity
+  [PASS] deleted 与 removed.length 自洽
+
+=== 2. 崩溃残留先清；容量只在存活（未超保留期）的已收尾会话里淘汰 ===
+  removed=[{"directoryName":"crash-old","reason":"crash-residue"},{"directoryName":"expired-5d","reason":"retention"},{"directoryName":"mid-2d","reason":"capacity"}]  evicted=1 crashed=1 deleted=3
+  [PASS] 崩溃先清 → 保留期 → 容量，逐目录正确
+  [PASS] 容量只淘汰了存活目录里最旧的 mid-2d
+  [PASS] deleted 与 removed.length 自洽
+  [PASS] 最年轻的存活目录留下
+
+=== 3. dryRun：deleted 含容量候选（口径变化，写进 README 与响应说明） ===
+  dryRun：deleted=2 removed=[{"directoryName":"ret-5d","reason":"retention"},{"directoryName":"cap-2d","reason":"capacity"}] evicted=1 dryRun=true
+  [PASS] dryRun 的 deleted 含容量候选，且与 removed.length 一致
+  [PASS] 容量候选也在 dryRun 的 removed 里
+  [PASS] dryRun 不删保留期目录
+  [PASS] dryRun 不删容量候选
+
+=== 4. 保留天数 0 / 负数：文案不拼数字 ===
+  days=0 提示：已清理日志：没有需要删除的目录，释放 0 B。不按天删除（仍受容量上限约束）。
+  [PASS] days=0 写清「不按天删除」
+  [PASS] days=0 不写「按 0 天保留」
+  days=-1 提示：已清理日志：没有需要删除的目录，释放 0 B。不按天删除（仍受容量上限约束）。
+  [PASS] days=-1 写清「不按天删除」
+  [PASS] days=-1 不写「按 -1 天保留」
+
+结论：全部 PASS

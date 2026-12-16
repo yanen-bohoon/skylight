@@ -1,0 +1,32 @@
+﻿logs dir = C:\Users\Administrator\AppData\Local\Temp\dsh-YyYpJx\dsh-evidence3-logs
+--- 默认值 ---
+{"retentionDays":3,"fsyncIntervalMs":1000,"maxProjectBytes":2147483648,"compressOnClose":true,"pruneIntervalMs":3600000,"drainTimeoutMs":5000,"warnings":[]}
+DEFAULT_MAX_PROJECT_BYTES = 2147483648 (=2.00 GiB)
+MAX_PERSIST_QUEUE_BYTES = 8388608
+别名 env DSH_SERIAL_LOG_PROJECT_MAX_BYTES 也认 = 1024
+--- 2 GiB 计量口径 ---
+压缩前的体积 = 176890   压缩后的会话目录文件 = [{"name":"lines.ndjson.gz","bytes":10807},{"name":"lines.ndjson.gz.index.json","bytes":77},{"name":"meta.json","bytes":118}]
+进行中的会话目录文件 = [{"name":".writing","bytes":89},{"name":"lines.ndjson","bytes":9090},{"name":"meta.json","bytes":107}]
+项目目录里的「别人家」目录（不计入、不会被删）= [{"name":"other.bin","bytes":4096}]
+prune 统计的 projectBytes = 20288 = 本模块两个会话目录之和 = 20288
+（所以：只算本项目下本模块创建会话目录里的直接文件，按磁盘实际大小——压缩后就是压缩后大小）
+--- 两层（3 天 + 2 GiB）谁先触发 ---
+场景 A（都没超容量，有一个 5 天前）→ {"deleted":1,"evicted":0,"keptRetained":1} 4 天前那个还在 = false 1 天前那个还在 = true
+场景 B（都在 3 天内，容量不够）→ {"deleted":1,"evicted":1,"projectBytes":785,"capacityBytes":785} 最旧的 b-2d 被淘汰 = true 更新的 b-1d 还在 = true
+场景 C（days=0）→ 按天删 = 0 ；容量仍生效 → evicted = 3 ，30 天前那个还在吗 = false
+--- 坏行（P1-7）---
+badLines = 1 页数 = 5 好行 = 20 返回字节 = 910 文件字节 = 944 前后行都在 = true
+--- 排空超时 + 队列硬上限（P1-5）---
+flush 超时 = logs/drain-timeout 耗时 = 1000 ms linesLost = 1
+close 结果：drainTimedOut = true failed.code = logs/drain-timeout linesLost = 1
+队列到顶：rejected = 2000 queuedBytes = 8375820 ≤ maxQueuedBytes = 8388608 linesLost = 78000 溢出告警条数 = 1
+--- 作用域（P1-6）---
+没有 dshSessionId -> false session/scope-required null
+伪造 projectKey -> false session/validation-failed {"claimedProjectKey":"someone-elses-project","derivedProjectKey":"ev-real"}
+推不出项目 -> false session/scope-required null
+目录还在 = true
+--- README 原文（崩溃最多丢最近 1 秒）---
+| `logMaxProjectBytes` | `DSH_SERIAL_LOG_MAX_PROJECT_BYTES`（也认 `DSH_SERIAL_LOG_PROJECT_MAX_BYTES`） | `2147483648`（**2 GiB**） | 每项目容量上限。与「3 天」**两层同时生效、谁先触发谁删**；`0` = 关掉容量这一层 |
+| `logFsyncIntervalMs` | `DSH_SERIAL_LOG_FSYNC_INTERVAL_MS` | `1000` | fsync 间隔（200..5000 ms）⇒ **崩溃最多丢最近 1 秒**。**0 不是「关掉 fsync」**，会被当成默认值并告警 |
+| `logDrainTimeoutMs` | `DSH_SERIAL_LOG_DRAIN_TIMEOUT_MS` | `5000` | `close()`/`flush()` 等写队列排空的上限；超时**如实报 `logs/drain-timeout`** 并把没写成的行记进丢失数（不许假装写完、不许让「断开」永远转圈） |
+- **崩溃最多丢最近 1 秒**：fsync 默认每 1 秒一次，断电/被杀时最坏丢最近 1 秒的行（115200 约 25 KB、1 Mbaud 约 216 KB）。关闭会话时会先排空写队列、再 fsync、再关文件；排空有 5 秒上限（`logDrainTimeoutMs`），超时如实报失败。崩溃窗口内丢的行**既不在文件里、也不在任何计数里**（进程都没了，没人记账）——这一点必须知道。会

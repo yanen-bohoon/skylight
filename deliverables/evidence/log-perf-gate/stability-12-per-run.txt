@@ -1,0 +1,12 @@
+stab_1 : [viewport-bench] 2 万行滚动 180 帧：median 0.092ms，p95 0.164ms，worst 0.584ms；4000 行 median 0.088ms，p95 0.170ms；中位数比值 1.05
+stab_2 : [viewport-bench] 2 万行滚动 180 帧：median 0.099ms，p95 0.169ms，worst 0.291ms；4000 行 median 0.097ms，p95 0.166ms；中位数比值 1.02
+stab_3 : [viewport-bench] 2 万行滚动 180 帧：median 0.091ms，p95 0.147ms，worst 0.256ms；4000 行 median 0.089ms，p95 0.147ms；中位数比值 1.02
+stab_4 : [viewport-bench] 2 万行滚动 180 帧：median 0.093ms，p95 0.146ms，worst 0.350ms；4000 行 median 0.091ms，p95 0.162ms；中位数比值 1.03
+stab_5 : [viewport-bench] 2 万行滚动 180 帧：median 0.093ms，p95 0.150ms，worst 0.224ms；4000 行 median 0.091ms，p95 0.136ms；中位数比值 1.02
+stab_6 : [viewport-bench] 2 万行滚动 180 帧：median 0.091ms，p95 0.186ms，worst 0.323ms；4000 行 median 0.091ms，p95 0.148ms；中位数比值 1.00
+stab_7 : [viewport-bench] 2 万行滚动 180 帧：median 0.092ms，p95 0.165ms，worst 0.318ms；4000 行 median 0.091ms，p95 0.148ms；中位数比值 1.01
+stab_8 : [viewport-bench] 2 万行滚动 180 帧：median 0.091ms，p95 0.135ms，worst 0.229ms；4000 行 median 0.088ms，p95 0.141ms；中位数比值 1.04
+stab_9 : [viewport-bench] 2 万行滚动 180 帧：median 0.091ms，p95 0.159ms，worst 0.292ms；4000 行 median 0.088ms，p95 0.159ms；中位数比值 1.02
+stab_10 : [viewport-bench] 2 万行滚动 180 帧：median 0.094ms，p95 0.176ms，worst 0.262ms；4000 行 median 0.092ms，p95 0.172ms；中位数比值 1.02
+stab_11 : [viewport-bench] 2 万行滚动 180 帧：median 0.096ms，p95 0.184ms，worst 0.281ms；4000 行 median 0.088ms，p95 0.136ms；中位数比值 1.08
+stab_12 : [viewport-bench] 2 万行滚动 180 帧：median 0.095ms，p95 0.170ms，worst 0.311ms；4000 行 median 0.102ms，p95 0.154ms；中位数比值 0.93

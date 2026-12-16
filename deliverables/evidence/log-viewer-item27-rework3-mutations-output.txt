@@ -1,0 +1,29 @@
+﻿=== BEFORE (SHA256) ===
+  host/log-archive.js = 887567AB13E4F83A1D7AB4FFAD0086BCF0AA155E2E73C41A0AB9FC1F5C40AAAB
+  client-src/ui/sheets.js = 79D8F0AAFF4BC24F189AA4376966DB0D35712E4A272CD67B5F7B2AB102ACD3D5
+  client.js = 80575D90294F14FCA626037DF49A1D6D3EC20887DB53784D7C40B4D3C21A25A7
+[R3-P1] 优先序：把 retention 判定后置（所有已收尾都留到容量层） → RED(10)
+      打红: ~n 目录名：11 次同名重启产生的 ~2..~11 都能被解析、清理和读取 (339.6008ms)
+      打红: 保留期四场景：days=3 只删 4 天前那个，活动会话即使很旧也保留 (64.4436ms)
+      打红: 保留期：dryRun 只报不删、重复扫描幂等、days=0 不删 (20.2944ms)
+      打红: prune 逐目录原因（removed）：4 目录混合原因由 Host 判定，deleted 与 removed.length 自洽 (73.0879ms)
+      打红: prune 优先序：同时命中保留期与容量顺序时记 retention，容量不许抢 (40.2578ms)
+      打红: prune 优先序：容量只在存活（未超保留期）的已收尾会话里淘汰；崩溃残留先清 (77.9091ms)
+      打红: 定时清理：pruneAllProjects 扫所有项目目录，定时器可启停且 dispose 会停 (64.9564ms)
+      打红: RPC logs/prune：汇总字段齐全，只清调用方这个项目 (35.5147ms)
+      打红: RPC 作用域（P1-6）：没有 dshSessionId 就拒绝，伪造 projectKey 也拒绝 (22.6771ms)
+      打红: 两层淘汰（3 天 + 2 GiB）：取先触发者；days=0 只关按天、容量仍生效 (45.5572ms)
+      打红: failing tests:
+[R3-D1] 0/负数文案：改回把配置值拼进「按 N 天保留」 → RED(1)
+      打红: item27 界面 · 保留天数 0/负数写「不按天删除」，不把配置值拼进句子 (171.5071ms)
+      打红: failing tests:
+
+=== RESULTS ===
+R3-P1	RED(10)	优先序：把 retention 判定后置（所有已收尾都留到容量层）
+R3-D1	RED(1)	0/负数文案：改回把配置值拼进「按 N 天保留」
+
+=== AFTER RESTORE (SHA256) ===
+  host/log-archive.js = 887567AB13E4F83A1D7AB4FFAD0086BCF0AA155E2E73C41A0AB9FC1F5C40AAAB  same=true
+  client-src/ui/sheets.js = 79D8F0AAFF4BC24F189AA4376966DB0D35712E4A272CD67B5F7B2AB102ACD3D5  same=true
+  client.js = 80575D90294F14FCA626037DF49A1D6D3EC20887DB53784D7C40B4D3C21A25A7  same=true
+ALL_RESTORED = true

@@ -761,7 +761,7 @@ test('长行在 DOM 里仍是全文；拖选 / Ctrl+A 经 onCopy 复制到模型
   assert.ok(row, 'the line is painted');
   assert.equal(textOf(row), long, 'the painted text is the original line, tail marker included');
   const msg = byClass(row, 'dsl-log-msg')[0];
-  assert.equal(msg.props.className, 'dsl-log-msg dsl-log-clip', 'the cell is clipped by CSS, not by data');
+  assert.equal(msg.props.className, 'dsl-log-msg dsl-log-msg-rx dsl-log-clip', 'the RX cell is green and clipped by CSS, not by data');
   assert.deepEqual(msg.props.children, [long], 'the cell holds the whole line as one text node');
 
   // 模型路径：copyText / selectedText / 工具条 / exportText / Ctrl+S。

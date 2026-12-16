@@ -1,0 +1,25 @@
+=== C1. RPC 直读：10 万行翻到 eof（默认页 256 KiB）===
+  文件 4788890 B (4.57 MB)
+  分页请求数=19 单页最大原始字节=262137 单页最大 base64 字符=349516
+  累计解码字节=4788890（等于文件？true） eof=true 末端 offset=4788890 badLines=0
+  耗时=223.1 ms RSS=84 → 90.1 MB
+  MAX_LOG_READ_BYTES=4194304 DEFAULT=262144
+
+=== C2. 单页上限：maxBytes 超上限被拒 ===
+  maxBytes=4194305 → ok=false code=session/validation-failed
+  maxBytes=4194304 → ok=true 单页=4194266 B
+
+=== C3. 模型侧（ArchiveViewerModel 默认 256 KiB 页）===
+  请求数=19 pagesLoaded=19 驻留行数=40000 丢弃最旧=60000 maxPageBytes=262137 eof=true
+  RSS 117.8 → 127.4 MB；MAX_VIEWER_LINES=40000
+  风险算式：100 KiB 长行 × 40000 行 = 3906 MiB 原始文本
+  换算：3.81 GiB（JS 字符串按 UTF-16 约再 ×2 → 7.63 GiB）
+
+=== C4. 100 KB 长行的真实单页行为（maxBytes 默认）===
+  文件 20489090 B，200 行，每行约 100 KB
+  第一页原始字节=204888（>maxBytes? false）行数=2 eof=false next=204888
+  5 页后：行数=12 maxPageBytes=204890 RSS 160.7 → 169.6 MB
+  若整份 200 行都驻留：1200 MB 文本（40000 行同口径 = 3906 MiB）
+
+=== C5. 坏行计数（撕裂写）===
+  badLines=1 返回行数=2 内容="{\"t\":1741593600000,\"s\":\"rx\",\"x\":\"ok-1\\n\"}\n{\"t\":1741593600000,\"s\":\"rx\",\"x\":\"ok-2\\n\"}\n"

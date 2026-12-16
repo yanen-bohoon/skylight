@@ -1,0 +1,136 @@
+✔ item27 界面 · 历史列表每个会话目录一行落盘状态，~n 不合并 (241.604ms)
+✔ item27 界面 · 没有落盘记录时显示「无记录」，不冒充「无文件」 (164.5062ms)
+✔ item27 界面 · 目录在但没有日志文件时才是「无文件」 (171.6267ms)
+✔ item27 界面 · 打开一次真的 prune，提示按删除原因分开报 (174.6646ms)
+✔ item27 界面 · prune 失败如实显示错误，不静默 (167.9324ms)
+✔ item27 界面 · 保留天数未设置时为「未设置」并跟随 Host，不显示用户没设过的 3 (207.1322ms)
+✔ item27 界面 · 清空 storage：请求不带 days，提示「未设置跟随 Host 30 天」，不出现「按 3 天保留」 (199.1626ms)
+✔ item27 界面 · 保留天数 0/负数写「不按天删除」，不把配置值拼进句子 (342.4355ms)
+✔ item27 界面 · 生效设置读不到时写「读不到」，不显示前端默认值 (170.6644ms)
+✔ item27 界面 · 查看器：行号 + 时间 + 来源 + 全文，长行不截断原文 (171.7679ms)
+✔ item27 界面 · 查看器：来源过滤与行号区间真的改变渲染结果 (111.3377ms)
+✔ item27 界面 · 查看器：过滤生效时必须提示「只过滤已加载的页」 (169.7354ms)
+✔ item27 界面 · 查看器：撞到 40000 行上限时必须提示「只显示最近 N 行」 (1106.1279ms)
+✖ item27 界面 · 字节闸门撞限也要提示，且与行闸门是同一条文案（不静默丢） (3604.2371ms)
+✔ item27 界面 · 跨刷新：新窗口打开后仍分得清「保留期到期」与「无记录」 (517.2285ms)
+✔ item27 界面 · 没有台账记录时如实写「无记录」，不猜成「无文件」 (153.5191ms)
+✔ item27 · 生效设置：logs/settings 只读给出 Host 真正在用的六项（不猜默认值） (2.7541ms)
+✔ item27 · A4 真实链路：界面设 0 而 Host 构造值 3 时，5 天前的目录必须保留 (245.8712ms)
+✔ item27 · A4 真实链路：界面设 1 时只删超过 1 天的，2 天前删、当天留 (173.0523ms)
+✔ item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 30 天生效，5 天前保留 (294.21ms)
+✔ item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值非法 (1420.9334ms)
+✔ item27 · prune 失败（无会话上下文）如实进快照，不静默 (1.8245ms)
+✔ item27 · 分页边界：10 万行从第一页翻到 eof，单页不超过 maxBytes，不整份加载 (937.9929ms)
+✔ item27 · 拒绝整份加载：一次只发一个分页请求，eof 之后不再请求 (0.8001ms)
+✔ item27 · 坏行跳过：分页里撕裂写留下的坏行被跳过并计数，前后行照常显示 (6.4425ms)
+✔ item27 · 过滤：按行号区间与按来源各一次，都是客户端过滤、不额外发请求 (0.6515ms)
+✔ item27 · ~n 目录：同名会话重启产生的多个目录分别显示、都能打开 (25.5868ms)
+✔ item27 · 落盘状态四态：有文件 / 无文件 / 已删除（带原因）/ 无记录 (6.912ms)
+✔ item27 · 逐目录删除原因照抄 Host：4 目录混合（保留 + 容量 + 崩溃残留 + 保留不动） (341.7135ms)
+✔ item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档） (358.1277ms)
+✔ item27 · 旧 Host 没有 removed 字段：逐目录写「原因未知」，不按顺序猜 (373.1574ms)
+✔ item27 · 台账里没有原因时写「无记录原因」，不编一个「过期删除」 (0.6202ms)
+✔ item27 · 客户端没有猜天数：用户设置读不出来时不下发 days（Host 用自己生效的值） (0.3489ms)
+✔ item27 · 用户设置里的天数优先：设置 7 时下发的就是 7，即使 Host 生效值是 3 (0.3013ms)
+✔ item27 · parsePageRecords：base64 按 UTF-8 解，中文不碎、坏行计数 (0.3404ms)
+✔ item27 · 驻留双闸门默认值：行 40000 不动，字节 16 MiB，且按 UTF-16 的 2×length 估 (0.1714ms)
+✖ item27 · 字节闸门：100 KB 长行灌入，在 16 MiB 处停下（记账字节 = 逐行 2×length） (279.2968ms)
+✖ item27 · 释放顺序：双闸门都从最旧的行开始丢（逐页给出行号序列） (4.1112ms)
+✖ item27 · 两道闸门各自单独生效：只撞行数时字节远未到限，只撞字节时行数远未到限 (0.8818ms)
+✔ item27 · SerialLogModel 接线：logs/sessions、logs/read、logs/prune 都带调用方作用域 (1.5123ms)
+ℹ tests 40
+ℹ suites 0
+ℹ pass 36
+ℹ fail 4
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 12240.3384
+
+✖ failing tests:
+
+test at test\log-viewer-ui.test.mjs:447:1
+✖ item27 界面 · 字节闸门撞限也要提示，且与行闸门是同一条文案（不静默丢） (3604.2371ms)
+  AssertionError [ERR_ASSERTION]: 驻留字节 25165824 必须 ≤ 16777216
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/log-viewer-ui.test.mjs:477:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test\log-viewer.test.mjs:886:1
+✖ item27 · 字节闸门：100 KB 长行灌入，在 16 MiB 处停下（记账字节 = 逐行 2×length） (279.2968ms)
+  AssertionError [ERR_ASSERTION]: 实际驻留 90 行
+  
+  90 !== 81
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/log-viewer.test.mjs:900:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 90,
+    expected: 81,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test\log-viewer.test.mjs:916:1
+✖ item27 · 释放顺序：双闸门都从最旧的行开始丢（逐页给出行号序列） (4.1112ms)
+  AssertionError [ERR_ASSERTION]: 字节闸门：同样是丢掉最旧的，保留最新尾段
+  + actual - expected
+  ... Skipped lines
+  
+    [
+      [
+        1
+      ],
+      [
+  ...
+      [
+  +     1,
+        2,
+        3,
+        4
+      ],
+      [
+  +     1,
+  +     2,
+        3,
+        4,
+        5
+      ]
+    ]
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/log-viewer.test.mjs:952:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: [Array],
+    expected: [Array],
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at test\log-viewer.test.mjs:957:1
+✖ item27 · 两道闸门各自单独生效：只撞行数时字节远未到限，只撞字节时行数远未到限 (0.8818ms)
+  AssertionError [ERR_ASSERTION]: 字节闸门把行数压在 5
+  
+  8 !== 5
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/log-viewer.test.mjs:984:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 8,
+    expected: 5,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

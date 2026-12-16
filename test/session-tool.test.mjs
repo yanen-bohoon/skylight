@@ -74,6 +74,8 @@ test('serial_session open/close/status use the shared service without a human ga
     stableId: 'stable-7',
     autoReconnect: true,
     channel: 'tool',
+    // 工具提交的来源名落进会话投影（壳里徽标显示 dsh，而不是 ai）。
+    agent: 'dsh',
     // 冲突判定与 status/list/close 同一 scope（看不见的旧会话不能挡住打开）。
     scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
   }]);
@@ -114,6 +116,7 @@ test('serial_session open carries the caller workspace from the Agent Session', 
     channel: 'tool',
     dshSessionId: 'agent-session-1',
     projectKey: 'C:/work/a',
+    agent: 'dsh',
     scope: { level: 'project', projectKey: 'C:/work/a', dshSessionId: 'agent-session-1' },
   }]);
 });

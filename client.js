@@ -893,6 +893,14 @@ window.__ModuleLoader__.load({
       newSessionErrType: '请选择会话类型',
       newSessionErrAbsenceTimeout: '缺席超时不合法',
       renameMenu: '重命名',
+      hoverSerialParams: '串口参数',
+      timeNow: '刚刚',
+      timeMinutes: '{n}分钟',
+      timeHours: '{n}小时',
+      timeDays: '{n}天',
+      timeMonths: '{n}个月',
+      timeYears: '{n}年',
+      timeAgo: '{t}前',
       renamePlaceholder: '名称（1–40 个字符）',
       renameEmptyHint: '名称不能为空',
       renameTooLongHint: '最多 {max} 个字符',
@@ -1477,6 +1485,14 @@ window.__ModuleLoader__.load({
       newSessionErrType: 'Select a session type',
       newSessionErrAbsenceTimeout: 'Absence timeout is invalid',
       renameMenu: 'Rename',
+      hoverSerialParams: 'Serial params',
+      timeNow: 'now',
+      timeMinutes: '{n}min',
+      timeHours: '{n}h',
+      timeDays: '{n}d',
+      timeMonths: '{n}mo',
+      timeYears: '{n}y',
+      timeAgo: '{t} ago',
       renamePlaceholder: 'Name (1–40 characters)',
       renameEmptyHint: 'Name cannot be empty',
       renameTooLongHint: 'At most {max} characters',
@@ -2556,6 +2572,8 @@ window.__ModuleLoader__.load({
           maxBytes: SETTINGS_DEFAULTS.maxBytes,
           // 新建会话卡的项目候选（不含“不分组”，那一条由界面固定给出）。
           newSessionProjects: Object.freeze([]),
+          // 壳里“点会话行打开详细参数”的那张卡；空模型没有。
+          detailsSessionId: null,
           sshFormOpen: false,
           sshForm: SSH_LOGIN_DRAFT,
           sshStatus: 'idle',
@@ -3307,6 +3325,23 @@ window.__ModuleLoader__.load({
       const height = Number.isFinite(options.viewportHeight) && options.viewportHeight > 0
         ? options.viewportHeight
         : 0;
+
+      // 换行后的可视日志：一行可能占多行高度。调用方给一份 prefix（长度 lineCount+1，
+      // prefix[i] 是第 i 行顶部相对内容顶部的偏移）。没有就退回固定行高的老算法——
+      // 历史浏览器/单测不需要为折行付任何代价。
+      const prefix = options.linePrefix;
+      if (prefix !== null && prefix !== undefined && typeof prefix.length === 'number' && prefix.length === lineCount + 1) {
+        return computeWrappedViewport({
+          lineCount,
+          prefix,
+          viewportHeight: height,
+          overscan,
+          following: options.following === true,
+          scrollTop: Number.isFinite(options.scrollTop) && options.scrollTop > 0 ? options.scrollTop : 0,
+          fallbackHeight: LOG_FALLBACK_VIEWPORT_ROWS * rowHeight,
+        });
+      }
+
       const visibleRows = height > 0
         ? Math.max(1, Math.ceil(height / rowHeight))
         : LOG_FALLBACK_VIEWPORT_ROWS;
@@ -3350,6 +3385,73 @@ window.__ModuleLoader__.load({
       };
     }
 
+    /** 第一条 prefix[i] >= target 的下标（prefix 单调递增）。 */
+    function lowerBound(prefix, target) {
+      let low = 0;
+      let high = prefix.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (prefix[middle] < target) low = middle + 1;
+        else high = middle;
+      }
+      return low;
+    }
+
+    /** 第一条 prefix[i] > target 的下标（prefix 单调递增）。 */
+    function upperBound(prefix, target) {
+      let low = 0;
+      let high = prefix.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (prefix[middle] <= target) low = middle + 1;
+        else high = middle;
+      }
+      return low;
+    }
+
+    /**
+     * 折行后的窗口：行高由 prefix 给出，占位高度也读同一份 prefix。
+     *
+     * `visibleStart` 是「视图顶部落在哪一行」，`visibleEnd` 是「视图底部之前已经开始了
+     * 的那一行」的下一条。padding 必须用 prefix 而不是「行数 × 行高」，否则一条长行
+     * 折成十几行时，滚动条位置与屏幕内容会整体错位。
+     */
+    function computeWrappedViewport({ lineCount, prefix, viewportHeight, overscan, following, scrollTop, fallbackHeight }) {
+      const total = prefix[lineCount];
+      const height = viewportHeight > 0 ? viewportHeight : fallbackHeight;
+      if (following === true) {
+        const visibleStart = Math.min(lineCount - 1, Math.max(0, upperBound(prefix, Math.max(0, total - height)) - 1));
+        const start = Math.max(0, visibleStart - overscan);
+        return {
+          start,
+          end: lineCount,
+          visibleStart,
+          visibleEnd: lineCount,
+          padTop: prefix[start],
+          padBottom: 0,
+          hiddenAbove: visibleStart,
+          hiddenBelow: 0,
+        };
+      }
+      const visibleStart = Math.min(lineCount - 1, Math.max(0, upperBound(prefix, scrollTop) - 1));
+      const visibleEnd = Math.min(
+        lineCount,
+        Math.max(visibleStart + 1, lowerBound(prefix, scrollTop + height)),
+      );
+      const start = Math.max(0, visibleStart - overscan);
+      const end = Math.min(lineCount, visibleEnd + overscan);
+      return {
+        start,
+        end,
+        visibleStart,
+        visibleEnd,
+        padTop: prefix[start],
+        padBottom: total - prefix[end],
+        hiddenAbove: visibleStart,
+        hiddenBelow: lineCount - visibleEnd,
+      };
+    }
+
     /**
      * 环形缓冲从前方裁掉 k 行后，滚动位置该落在哪。
      *
@@ -3362,6 +3464,47 @@ window.__ModuleLoader__.load({
       if (rows === 0) return Math.max(0, Number(scrollTop) || 0);
       const step = Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : LOG_ROW_HEIGHT;
       return Math.max(0, (Number(scrollTop) || 0) - rows * step);
+    }
+
+    /**
+     * 日志消息列的折行几何：一行能放多少个等宽字符，以及一条折行文本的像素行高。
+     *
+     * 列宽拿一行真实的消息单元格宽度，用同字体的 canvas 量单字符宽；行高读计算样式
+     * （`.dsl-log` 是 12px/1.65，折行文本每多一行只多 19.8px，不是整行 27px）。
+     * 量不到（还没画行、没有 document）返回 null，调用方保留旧值。
+     *
+     * @param {object} element `.dsl-log` 滚动容器
+     * @returns {{ columns: number, lineHeight: number | null } | null}
+     */
+    function measureLogMessageMetrics(element) {
+      if (element === null || element === undefined || typeof element.querySelector !== 'function') return null;
+      let cell = null;
+      try {
+        cell = element.querySelector('.dsl-log-row .dsl-log-msg');
+      } catch {
+        return null;
+      }
+      if (cell === null || typeof cell.getBoundingClientRect !== 'function') return null;
+      const width = typeof cell.clientWidth === 'number' && cell.clientWidth > 0
+        ? cell.clientWidth
+        : cell.getBoundingClientRect().width;
+      if (!(width > 0)) return null;
+      const doc = element.ownerDocument ?? (typeof document === 'undefined' ? null : document);
+      if (doc === null || typeof doc.createElement !== 'function') return null;
+      const view = doc.defaultView ?? (typeof window === 'undefined' ? null : window);
+      const style = view !== null && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(cell) : null;
+      // 用 canvas 量字宽：不往 DOM 插探针（UI 架构守卫禁止那类挂载），也不触发布局。
+      const canvas = doc.createElement('canvas');
+      const context = canvas !== null && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+      if (context === null || typeof context.measureText !== 'function') return null;
+      context.font = style?.font || '12px monospace';
+      const charWidth = context.measureText('0000000000').width / 10;
+      if (!(charWidth > 0)) return null;
+      const lineHeight = style !== null ? Number.parseFloat(style.lineHeight) : Number.NaN;
+      return {
+        columns: Math.max(1, Math.floor(width / charWidth)),
+        lineHeight: Number.isFinite(lineHeight) && lineHeight > 0 ? Math.round(lineHeight * 100) / 100 : null,
+      };
     }
     // @client-src:end
 
@@ -6466,7 +6609,9 @@ window.__ModuleLoader__.load({
       if (element === null || element === undefined || typeof element.querySelector !== 'function') return null;
       let row = null;
       try {
-        row = element.querySelector('.dsl-log-row[data-dsl-line]');
+        // 只量单行行：折行行的高度是 n 行文本，拿它当“基准行高”会让下一次视口几何
+        // 指数级放大（实测 27px → 2000px）。没有单行行可见时保留旧值。
+        row = element.querySelector('.dsl-log-row[data-dsl-line][data-dsl-wrap-rows="1"]');
       } catch {
         return null;
       }
@@ -6497,6 +6642,12 @@ window.__ModuleLoader__.load({
       #scrollTop = 0;
       #viewportHeight = 0;
       #rowHeight = LOG_ROW_HEIGHT;
+      // 折行视口：消息列能放多少字（0 = 还没量到，按单行裁切），以及平均行高
+      // （裁行补偿用；折行后一条模型行可能占多行）。
+      #columns = 0;
+      // 折行文本自身的行高（12px/1.65 ≈ 19.8px）；0 = 还没量到，退回整行高。
+      #lineHeight = 0;
+      #averageRowHeight = LOG_ROW_HEIGHT;
       #follow = true;
       #trimToken = 0;
       // DOM 上已经反映的裁行 token：只有落后的才需要写回，平时的滚动事件不该被抢。
@@ -6521,6 +6672,20 @@ window.__ModuleLoader__.load({
 
       get rowHeight() {
         return this.#rowHeight;
+      }
+
+      /** 消息列一行的字符容量；0 表示还没量到（界面保持单行裁切）。 */
+      get columns() {
+        return this.#columns;
+      }
+
+      /** 折行文本的像素行高；0 表示还没量到。 */
+      get lineHeight() {
+        return this.#lineHeight;
+      }
+
+      get averageRowHeight() {
+        return this.#averageRowHeight;
       }
 
       get trimToken() {
@@ -6554,14 +6719,34 @@ window.__ModuleLoader__.load({
         const rowHeight = measured !== null && Math.abs(measured - this.#rowHeight) > 0.01
           ? Math.round(measured * 100) / 100
           : this.#rowHeight;
+        const columns = Number.isFinite(view.columns) && view.columns > 0
+          ? Math.floor(view.columns)
+          : this.#columns;
+        const lineHeight = Number.isFinite(view.lineHeight) && view.lineHeight > 0
+          ? Math.round(view.lineHeight * 100) / 100
+          : this.#lineHeight;
+        // 折行后平均行高 = 内容总高 ÷ 模型行数；没有这份几何时退回实测行高。
+        const metricsHeight = Number.isFinite(view.totalHeight) && view.totalHeight > 0
+          && Number.isInteger(view.lineCount) && view.lineCount > 0
+          ? Math.round((view.totalHeight / view.lineCount) * 100) / 100
+          : null;
+        const averageRowHeight = metricsHeight !== null && metricsHeight >= rowHeight
+          ? metricsHeight
+          : rowHeight;
         const following = view.following === undefined ? this.#follow : view.following === true;
         if (scrollTop === this.#scrollTop
           && height === this.#viewportHeight
           && rowHeight === this.#rowHeight
+          && columns === this.#columns
+          && lineHeight === this.#lineHeight
+          && averageRowHeight === this.#averageRowHeight
           && following === this.#follow) return false;
         this.#scrollTop = scrollTop;
         this.#viewportHeight = height;
         this.#rowHeight = rowHeight;
+        this.#columns = columns;
+        this.#lineHeight = lineHeight;
+        this.#averageRowHeight = averageRowHeight;
         this.#follow = following;
         return true;
       }
@@ -6589,7 +6774,8 @@ window.__ModuleLoader__.load({
         const rows = Number.isFinite(dropped) && dropped > 0 ? Math.floor(dropped) : 0;
         if (rows === 0) return false;
         if (this.#follow === false) {
-          this.#scrollTop = trimmedScrollTop(this.#scrollTop, rows, this.#rowHeight);
+          // 折行后每行不等高：按最近一次量到的平均行高补偿，比固定 27px 更接近。
+          this.#scrollTop = trimmedScrollTop(this.#scrollTop, rows, this.#averageRowHeight);
         }
         this.#trimToken += 1;
         return true;
@@ -6598,7 +6784,7 @@ window.__ModuleLoader__.load({
       /** 快照整条替换了缓冲：旧位置可能落在线尾之外，夹回来，别被静默弹到底部。 */
       clampToBuffer(lineCount) {
         const count = Number.isFinite(lineCount) && lineCount > 0 ? Math.floor(lineCount) : 0;
-        const max = Math.max(0, count * this.#rowHeight - this.#viewportHeight);
+        const max = Math.max(0, count * this.#averageRowHeight - this.#viewportHeight);
         const next = Math.min(this.#scrollTop, max);
         if (next === this.#scrollTop) return false;
         this.#scrollTop = next;
@@ -6811,6 +6997,9 @@ window.__ModuleLoader__.load({
         logRowHeight: Number.isFinite(record.logRowHeight) && record.logRowHeight > 0
           ? record.logRowHeight
           : LOG_ROW_HEIGHT,
+        // 消息列一行能放多少字；0 = 还没量到，长行先按单行裁切。
+        logColumns: Number.isFinite(record.logColumns) && record.logColumns > 0 ? record.logColumns : 0,
+        logLineHeight: Number.isFinite(record.logLineHeight) && record.logLineHeight > 0 ? record.logLineHeight : 0,
         // 只在缓冲真的裁掉了最老的行时变；面板据此把修正后的滚动位置写回 DOM。
         logTrimToken: Number.isFinite(record.logTrimToken) ? record.logTrimToken : 0,
         logFollow: record.logFollow !== false,
@@ -6925,6 +7114,8 @@ window.__ModuleLoader__.load({
           logScrollTop: 0,
           logViewportHeight: 0,
           logRowHeight: LOG_ROW_HEIGHT,
+          logColumns: 0,
+          logLineHeight: 0,
           logTrimToken: 0,
           logFollow: true,
           logFollowing: true,
@@ -7093,6 +7284,12 @@ window.__ModuleLoader__.load({
       #closedTabIds = new Set();
       #activeSessionId = null;
       #activeCardId = null;
+      /**
+       * 壳侧栏「点会话行同时打开详细参数」的那张卡。与 expandedId 分开：插件版的
+       * rail 卡片可以因别的原因展开，只有树行点击才把这个字段点亮，壳的 sheet 槽
+       * 才把会话卡放进来。收起卡片或会话消失时它随之失效。
+       */
+      #detailsSessionId = null;
       #cardLayout = null;
       #historyBrowserModel = null;
       #layout = 'single';
@@ -8055,6 +8252,8 @@ window.__ModuleLoader__.load({
           get logScrollTop() { return viewport.scrollTop; },
           get logViewportHeight() { return viewport.viewportHeight; },
           get logRowHeight() { return viewport.rowHeight; },
+          get logColumns() { return viewport.columns; },
+          get logLineHeight() { return viewport.lineHeight; },
           get logTrimToken() { return viewport.trimToken; },
           get logFollow() { return viewport.follow; },
           // 两个数分开存：`droppedLines` 只表示真丢，`archivedLines` 只表示可从
@@ -9994,6 +10193,7 @@ window.__ModuleLoader__.load({
         if (card.expanded) {
           this.#cardLayout.expandedId = null;
           this.#activeCardId = this.#activeSessionId;
+          if (this.#detailsSessionId === card.sessionId) this.#detailsSessionId = null;
           this.#publish();
           return;
         }
@@ -10024,6 +10224,10 @@ window.__ModuleLoader__.load({
         if (this.#disposed || typeof sessionId !== 'string') return false;
         const record = this.#sessions.get(sessionId);
         if (record === undefined) return false;
+        if (this.#detailsSessionId !== null && this.#detailsSessionId !== sessionId) {
+          // 切到别的终端：上一条会话的详细参数不再跟着走（树行点击会经 openTab 重新打开）。
+          this.#detailsSessionId = null;
+        }
         if (options.ensureTab !== false) {
           this.#closedTabIds.delete(sessionId);
           if (!this.#tabs.includes(sessionId)) this.#tabs.push(sessionId);
@@ -10047,6 +10251,8 @@ window.__ModuleLoader__.load({
         this.#activeCardId = sessionId;
         this.#cardLayout.expandedId = sessionId;
         this.#cardLayout.touched = true;
+        // 壳的树行点击走这里：右侧终端打开的同时，侧栏展开这张会话卡的详细参数。
+        this.#detailsSessionId = sessionId;
         this.#recomputeSplit();
         this.#publish();
         return true;
@@ -11765,6 +11971,10 @@ window.__ModuleLoader__.load({
           archiveView: this.#archiveView,
           activeSessionId: this.#activeSessionId,
           activeCardId: this.#activeCardId,
+          // 只在会话还活着时暴露；会话关掉后壳的 sheet 槽自然不再渲染那张卡。
+          detailsSessionId: this.#detailsSessionId !== null && this.#sessions.has(this.#detailsSessionId)
+            ? this.#detailsSessionId
+            : null,
           tabs: Object.freeze([...this.#tabs]),
           panes: Object.freeze(panes),
           layout: this.#layout,
@@ -13052,6 +13262,8 @@ window.__ModuleLoader__.load({
       overflow-wrap: anywhere;
       white-space: pre-wrap;
     }
+    /* RX 数据（设备上行）与 DSH 插件同一套绿色；TX / SYS 各自保留自己的颜色。 */
+    .dsl-log-msg.dsl-log-msg-rx { color: var(--dsl-success-ink); }
     .dsl-log-msg .dsl-tag {
       height: 18px;
       padding: 0 4px;
@@ -13903,7 +14115,25 @@ window.__ModuleLoader__.load({
       /* 侧栏行/段头的悬停与选中底：DSH `interactive-bg-hover`（8% 白），比 bg-3 更轻。 */
       '--sh-interactive-hover': 'rgba(255,255,255,.08)',
       /* 选中会话行：DSH `interactive-bg-selected` 一档（比悬停实，不抢强调色）。 */
-      '--sh-interactive-selected': 'rgba(255,255,255,.12)',
+      /* 会话悬停详情浮窗（DSH HoverCard）：深色面在深浅主题下都不变；状态点按 DSH StateDot。 */
+      '--sh-hovercard-bg': '#2C2C2E',
+      '--sh-hovercard-text-1': '#FFFFFF',
+      '--sh-hovercard-text-2': '#CFD3D6',
+      '--sh-hovercard-text-3': '#ADB2B8',
+      '--sh-hovercard-shadow': '0 0 1px 0 rgba(0,0,0,.2), 0 0 4px 0 rgba(0,0,0,.02), 0 12px 32px 0 rgba(0,0,0,.08)',
+      '--sh-hovercard-divider': 'rgba(255,255,255,.12)',
+      '--sh-hovercard-dot-done': '#22C55E',
+      '--sh-hovercard-dot-warn': '#F59E0B',
+      '--sh-hovercard-dot-error': '#F25A5A',
+      '--sh-hovercard-dot-idle': '#545557',
+      /* 会话行右键菜单（DSH MenuSurface / Menu）：半透明模糊面 + elevation-prominent。 */
+      '--sh-menu-fill': 'rgba(48,49,54,.64)',
+      '--sh-menu-backdrop-filter': 'blur(40px) saturate(150%)',
+      '--sh-menu-elevation': '0 0 0 .5px var(--sh-border-3), 0 3px 8px 0 rgba(0,0,0,.04), 0 0 20px 0 rgba(0,0,0,.05)',
+      '--sh-menu-label': '#F9FAFB',
+      '--sh-menu-icon': '#EBEEF2',
+      '--sh-menu-shortcut': '#81858C',
+      '--sh-menu-hover-bg': 'rgba(255,255,255,.08)',
 
       /* §7.2 字号阶梯（复合 `font` 值，含字族引用）。strong 统一 500，11px 行高 14。 */
       /* 2026-12-15 侧栏 1:1 对齐 DSH：行文字 14/20 常规，品牌 18/24 常规 + .04em 字距。 */
@@ -13972,6 +14202,8 @@ window.__ModuleLoader__.load({
       '--sh-icon-3': '16px',
       '--sh-control-h': '28px',
       '--sh-z-menu': '20',
+      '--sh-z-hovercard': '25',
+      '--sh-z-context-menu': '28',
       '--sh-z-dialog': '30',
       '--sh-z-toast': '40',
     });
@@ -14025,7 +14257,16 @@ window.__ModuleLoader__.load({
       '--sh-focus': 'rgba(37,99,235,.55)',
       '--sh-scrim': 'rgba(0,0,0,.32)',
       '--sh-interactive-hover': 'rgba(15,23,42,.06)',
-      '--sh-interactive-selected': 'rgba(15,23,42,.09)',
+      /* 悬停详情浮窗面与文字保持深色（DSH 同口径），只换状态点色。 */
+      '--sh-hovercard-dot-error': '#EC1313',
+      '--sh-hovercard-dot-idle': '#D4D4D4',
+      /* 右键菜单：DSH 浅色半透明面与标签/图标/快捷键色。 */
+      '--sh-menu-fill': 'rgba(252,253,254,.7)',
+      '--sh-menu-elevation': '0 0 0 .5px var(--sh-border-1), 0 3px 8px 0 rgba(0,0,0,.04), 0 0 20px 0 rgba(0,0,0,.05)',
+      '--sh-menu-label': '#0F1115',
+      '--sh-menu-icon': '#353638',
+      '--sh-menu-shortcut': '#ADB2B8',
+      '--sh-menu-hover-bg': 'rgba(38,49,72,.06)',
       /* 浅色 elevation 的描边用 border-l3（DSH 同口径），阴影仍取 3%–5%。 */
       '--sh-elevation-soft': '0 0 0 .5px var(--sh-border-3), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03)',
       '--sh-elevation-panel': '0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02)',
@@ -14391,11 +14632,85 @@ window.__ModuleLoader__.load({
     }
 
     /** 会话树：项目行。 */
-    function ProjectGlyph({ size = 14 } = {}) {
-      return ToolGlyph({ size }, [
-        h('path', { d: 'M3.5 8.3a2 2 0 0 1 2-2h3.1l1.8 2h8.1a2 2 0 0 1 2 2v7.4a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V8.3Z', key: 'folder' }),
-        h('path', { d: 'M3.5 10.3h17', key: 'fold' }),
-      ]);
+    /**
+     * DSH 侧栏项目文件夹（`folder-close`）：16 视图框、1px 描边。
+     * 路径原样取自 DSH `dsh-client-ui-primitives` 的 `folder-close` 素材。
+     */
+    function FolderClosedGlyph({ size = 16 } = {}) {
+      return h('svg', {
+        viewBox: '0 0 16 16',
+        width: size,
+        height: size,
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        focusable: false,
+        style: { display: 'block', flex: '0 0 auto' },
+      },
+        h('path', {
+          key: 'body',
+          d: 'M1.50439 3.11059C1.50439 2.55831 1.95211 2.1106 2.50439 2.1106H5.43389C5.67773 2.1106 5.91318 2.19969 6.09593 2.36113L7.71649 3.79265C7.89924 3.95409 8.1347 4.04319 8.3785 4.04319H13.4958C14.0481 4.04319 14.4958 4.4909 14.4958 5.04319V12.8894C14.4958 13.4417 14.0481 13.8894 13.4958 13.8894H2.50439C1.95211 13.8894 1.50439 13.4417 1.50439 12.8894V4.04319V3.11059Z',
+          vectorEffect: 'non-scaling-stroke',
+        }),
+        h('path', { key: 'fold', d: 'M3.63501 7.66614H12.3647', vectorEffect: 'non-scaling-stroke' }),
+      );
+    }
+
+    /**
+     * DSH 侧栏项目文件夹（`folder-open`）：展开态。DSH 这份素材是纯填充路径，
+     * 所以这里不继承父级的 stroke，三个 path 各自填充。
+     */
+    function FolderOpenGlyph({ size = 16 } = {}) {
+      return h('svg', {
+        viewBox: '0 0 16 16',
+        width: size,
+        height: size,
+        fill: 'none',
+        stroke: 'none',
+        'aria-hidden': true,
+        focusable: false,
+        style: { display: 'block', flex: '0 0 auto' },
+      },
+        h('path', {
+          key: 'front-soft',
+          d: 'M2.55912 7.93683C2.67584 7.49906 3.0723 7.19446 3.52536 7.19446H13.6491C14.3061 7.19446 14.7846 7.81725 14.6153 8.45209L13.4411 12.856C13.3244 13.2938 12.9279 13.5984 12.4748 13.5984H2.35113C1.69411 13.5984 1.21562 12.9756 1.38489 12.3407L2.55912 7.93683Z',
+          fill: 'currentColor',
+          opacity: 0.16,
+        }),
+        h('path', {
+          key: 'front',
+          d: 'M13.6491 6.69446C14.6346 6.69453 15.3522 7.62895 15.0983 8.58118L13.9245 12.9845C13.7494 13.6412 13.1539 14.0988 12.4743 14.0988H2.35126C1.36574 14.0988 0.648153 13.1643 0.902044 12.212L2.07587 7.80774C2.25102 7.15128 2.84567 6.69455 3.52509 6.69446H13.6491ZM3.52509 7.69446C3.29865 7.69455 3.10004 7.84674 3.04169 8.06555L1.86786 12.4698C1.78345 12.7872 2.02285 13.0988 2.35126 13.0988H12.4743C12.7007 13.0988 12.8992 12.9463 12.9577 12.7277L14.1325 8.32336C14.2171 8.00598 13.9776 7.69453 13.6491 7.69446H3.52509Z',
+          fill: 'currentColor',
+        }),
+        h('path', {
+          key: 'back',
+          d: 'M4.7666 1.90137C5.13227 1.90144 5.48571 2.03525 5.75977 2.27734L7.27246 3.61328C7.36379 3.69382 7.48174 3.73828 7.60352 3.73828H12.3994C13.2276 3.73841 13.8993 4.41005 13.8994 5.23828V6.7168C13.8183 6.70327 13.735 6.69436 13.6494 6.69434H12.8994V5.23828C12.8993 4.96233 12.6754 4.73841 12.3994 4.73828H7.60352C7.23781 4.73828 6.88446 4.60438 6.61035 4.3623L5.09766 3.02637C5.00636 2.94576 4.88838 2.90144 4.7666 2.90137H2.0498C1.77366 2.90137 1.5498 3.12523 1.5498 3.40137V9.78223L0.902344 12.2119C0.648452 13.1642 1.36604 14.0986 2.35156 14.0986H2.0498C1.2214 14.0986 0.549838 13.427 0.549805 12.5986V3.40137C0.549805 2.57294 1.22138 1.90137 2.0498 1.90137H4.7666Z',
+          fill: 'currentColor',
+        }),
+      );
+    }
+
+    /** DSH 项目行悬停时替换文件夹的实心三角（`triangle-right-fill`）。 */
+    function TriangleRightGlyph({ size = 14 } = {}) {
+      return h('svg', {
+        viewBox: '0 0 16 16',
+        width: size,
+        height: size,
+        fill: 'none',
+        'aria-hidden': true,
+        focusable: false,
+        style: { display: 'block', flex: '0 0 auto' },
+      }, h('path', {
+        d: 'M5.5 4.5C5.5 4.40714 5.52586 4.31612 5.57467 4.23713C5.62349 4.15815 5.69334 4.09431 5.77639 4.05279C5.85945 4.01126 5.95242 3.99368 6.0449 4.00202C6.13738 4.01036 6.22572 4.04429 6.3 4.1L10.967 7.6C11.0291 7.64657 11.0795 7.70697 11.1142 7.77639C11.1489 7.84582 11.167 7.92238 11.167 8C11.167 8.07762 11.1489 8.15418 11.1142 8.22361C11.0795 8.29303 11.0291 8.35343 10.967 8.4L6.3 11.9C6.22572 11.9557 6.13738 11.9896 6.0449 11.998C5.95242 12.0063 5.85945 11.9887 5.77639 11.9472C5.69334 11.9057 5.62349 11.8419 5.57467 11.7629C5.52586 11.6839 5.5 11.5929 5.5 11.5V4.5Z',
+        fill: 'currentColor',
+      }));
+    }
+
+    function ProjectGlyph({ size = 14, open = false } = {}) {
+      return open ? FolderOpenGlyph({ size }) : FolderClosedGlyph({ size });
     }
 
     /** 会话树段头：新建项目（文件夹 + 加号，DSH 同款素材）。 */
@@ -14428,6 +14743,26 @@ window.__ModuleLoader__.load({
         h('circle', { cx: 12, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none', key: 'mid' }),
         h('circle', { cx: 19, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none', key: 'right' }),
       ]);
+    }
+
+    /** 右键菜单「重命名」图标：DSH `IconEditOutlineRegular` 原样路径（16 视框、1px 描边）。 */
+    function RenameGlyph({ size = 14 } = {}) {
+      return h('svg', {
+        viewBox: '0 0 16 16',
+        width: size,
+        height: size,
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        focusable: false,
+        style: { display: 'block', flex: '0 0 auto' },
+      },
+        h('path', { d: 'M8.85596 2.19971H4.19971C3.09514 2.19971 2.19971 3.09514 2.19971 4.19971V11.8003C2.19971 12.9049 3.09514 13.8003 4.19971 13.8003H11.8003C12.9049 13.8003 13.8003 12.9049 13.8003 11.8003V7.89893', key: 'frame' }),
+        h('path', { d: 'M7.7849 8.23878L13.888 2.13574', key: 'pen' }),
+      );
     }
 
     function PanelChevronGlyph({ size = 17 } = {}) {
@@ -14901,7 +15236,7 @@ window.__ModuleLoader__.load({
      * rebuilt per row (with a `getSettings()` call and a fresh style object each
      * time), which is 200 redundant rebuilds per repaint of a 200-row viewport.
      */
-    function logDisplayState(logModel) {
+    function logDisplayState(logModel, session) {
       const display = typeof logModel.getSettings === 'function' ? logModel.getSettings() : {};
       const showTime = display.showTimestamps === true;
       // Direction is carried by colour (RX green, TX by source), so the RX/TX text
@@ -14914,7 +15249,165 @@ window.__ModuleLoader__.load({
         showLevel ? '42px' : null,
         'minmax(0, 1fr)',
       ].filter(Boolean).join(' ');
-      return { showTime, showDirection, showLevel, rowStyle: { gridTemplateColumns: columns } };
+      return {
+        showTime,
+        showDirection,
+        showLevel,
+        rowStyle: { gridTemplateColumns: columns },
+        // 折行渲染的几何：一行消息列能放几个字、行高多少。没量到列宽时保持旧行为
+        // （单行裁切），量到后长行按终端宽度折成多行、整行内容可见。
+        wrapColumns: session !== null && session !== undefined && Number.isFinite(session.logColumns) && session.logColumns > 0
+          ? session.logColumns
+          : 0,
+        rowHeight: session !== null && session !== undefined && Number.isFinite(session.logRowHeight) && session.logRowHeight > 0
+          ? session.logRowHeight
+          : 27,
+        // 折行后每多一行只加消息文本的行高（12px/1.65 ≈ 19.8px），不是整行 27px。
+        lineHeight: session !== null && session !== undefined && Number.isFinite(session.logLineHeight) && session.logLineHeight > 0
+          ? session.logLineHeight
+          : (session !== null && session !== undefined && Number.isFinite(session.logRowHeight) && session.logRowHeight > 0
+            ? session.logRowHeight
+            : 27),
+        hexView: session !== null && session !== undefined && session.hexView === true,
+        rawMode: session !== null && session !== undefined && session.rawMode === true,
+      };
+    }
+
+    /** 视觉宽度：等宽字体里 CJK 占两格，Tab 按 8 格（CSS 默认 tab-size）。 */
+    function visualLength(text) {
+      let width = 0;
+      for (const ch of String(text)) {
+        const code = ch.codePointAt(0);
+        if (code === 9) width += 8;
+        else if (code >= 0x1100 && (code <= 0x115f || (code >= 0x2e80 && code <= 0xa4cf)
+          || (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff)
+          || (code >= 0xfe30 && code <= 0xfe4f) || (code >= 0xff00 && code <= 0xff60)
+          || (code >= 0xffe0 && code <= 0xffe6))) width += 2;
+        else width += 1;
+      }
+      return width;
+    }
+
+    /** 渲染后的可见文本：ANSI 转义只在样式里生效，不占字符格。 */
+    function renderedText(text) {
+      const segments = parseAnsiSegments(text);
+      if (!Array.isArray(segments)) return '';
+      return segments.map(segment => segment.text).join('');
+    }
+
+    /**
+     * 折行占几行：按浏览器的换行规则做一次贪心模拟。
+     *
+     * 关键点：`overflow-wrap:anywhere` 只在“一个词自己都放不下一行”时才逐字断；
+     * 当前行剩余空间放不下一个词时，浏览器会先把它整个挪到下一行。日志里常见的
+     * `TEVA1 <一长串十六进制>` 正是这样：首行只放 `TEVA1 `，长串从第二行才开始折。
+     * 只按总字符数除列宽会少算一行，最后一行就被裁掉。
+     */
+    function wrapRowsFor(text, columns, initialCol = 0) {
+      if (columns <= 0) return 1;
+      let rows = 1;
+      let col = Math.max(0, initialCol);
+      if (col > columns) {
+        rows += 1;
+        col = 0;
+      }
+      // 行尾换行是日志行的终止符，不是额外的一行（否则每条日志都多一行空白）。
+      const source = String(text).replace(/\n+$/, '');
+      const parts = source.split(/(\s+)/);
+      for (const part of parts) {
+        if (part === '') continue;
+        if (/^\s+$/.test(part)) {
+          for (const ch of part) {
+            if (ch === '\n') {
+              rows += 1;
+              col = 0;
+            } else if (ch === '\t') {
+              col = Math.min(columns, col + 8);
+            } else {
+              col = Math.min(columns, col + 1);
+            }
+          }
+          continue;
+        }
+        const width = visualLength(part);
+        if (col > 0 && col + width > columns) {
+          rows += 1;
+          col = 0;
+        }
+        if (col + width <= columns) {
+          col += width;
+          continue;
+        }
+        const segments = Math.ceil((col + width) / columns);
+        rows += Math.max(0, segments - 1);
+        col = (col + width) % columns;
+      }
+      return Math.max(1, rows);
+    }
+
+    /**
+     * 折行占几行。
+     *
+     * 只有消息列参与折行：时间/级别是固定列。presence 事件走另一张固定单行的渲染器，
+     * hex 视图是横向滚动的一整行，两者都不折。
+     */
+    function logLineWrapRows(line, display) {
+      if (display.wrapColumns <= 0 || display.hexView) return 1;
+      if (isPresenceEventLine(line)) return 1;
+      const text = typeof line.text === 'string' ? line.text : String(line.text ?? '');
+      const parsed = display.rawMode ? null : parseEspLogLine(text);
+      if (parsed !== null && parsed.parsed) {
+        // 解析行在 DOM 里是 `(时间) 标签: 消息`；标签是 inline-block，自带 padding/margin。
+        const prefixWidth = visualLength(`(${parsed.deviceTime}) ${parsed.tag}: `) + 3;
+        return wrapRowsFor(renderedText(parsed.message), display.wrapColumns, prefixWidth);
+      }
+      return wrapRowsFor(renderedText(text), display.wrapColumns, 0);
+    }
+
+    /** 折成 n 行后的像素高度：第一行占整行高，之后每行只加消息文本的行高。 */
+    function logLinePixelHeight(rows, display) {
+      return rows <= 1
+        ? display.rowHeight
+        : display.rowHeight + (rows - 1) * display.lineHeight;
+    }
+
+    /**
+     * 折行视口的 prefix：prefix[i] 是第 i 行顶部相对内容顶部的像素偏移。
+     *
+     * 缓存按「会话 + 行数组引用 + 列宽 + 行高」失效：追加/过滤会换一份数组（引用变化），
+     * 滚动则直接复用。这样每帧只为新行付账，长缓冲也不会在滚动时重算全表。分栏时
+     * 两个会话各有一份缓存，不会互相把对方挤掉。
+     */
+    const wrapGeometryCache = new Map();
+    function logLineGeometry(sessionId, lines, display) {
+      const cached = wrapGeometryCache.get(sessionId);
+      if (cached !== undefined
+        && cached.source === lines
+        && cached.columns === display.wrapColumns
+        && cached.rowHeight === display.rowHeight
+        && cached.lineHeight === display.lineHeight
+        && cached.hexView === display.hexView
+        && cached.rawMode === display.rawMode) return cached;
+      const prefix = new Float64Array(lines.length + 1);
+      for (let index = 0; index < lines.length; index += 1) {
+        prefix[index + 1] = prefix[index] + logLinePixelHeight(logLineWrapRows(lines[index], display), display);
+      }
+      const geometry = {
+        source: lines,
+        columns: display.wrapColumns,
+        rowHeight: display.rowHeight,
+        lineHeight: display.lineHeight,
+        hexView: display.hexView,
+        rawMode: display.rawMode,
+        prefix,
+        total: prefix[lines.length],
+      };
+      wrapGeometryCache.set(sessionId, geometry);
+      // 分栏最多两三个 pane；留 4 份足够，避免会话切换时长缓冲缓存无限增长。
+      while (wrapGeometryCache.size > 4) {
+        wrapGeometryCache.delete(wrapGeometryCache.keys().next().value);
+      }
+      return geometry;
     }
 
     function renderLogLine(t, logModel, session, line, index, display) {
@@ -14924,11 +15417,9 @@ window.__ModuleLoader__.load({
       const { showTime, showDirection, showLevel } = display;
       const rawText = typeof line.text === 'string' ? line.text : String(line.text ?? '');
       // Every character stays in the DOM, so the clipboard path can rebuild any range
-      // from the model (see lib/log-copy). 视口把每一行钉成固定高度（27px），所以
-      // 不折行：视口里的行一律 nowrap + 省略号——「截断」必须看得见（review N7），
-      // 以前只有 >320 字符的行才加省略号，窄屏短行是静默截断。
-      // hex 视图走另一条路：字节按行内横向滚动读完，行高仍是一行。
-      const clip = session.hexView !== true;
+      // from the model (see lib/log-copy). 量到消息列宽后，长行按列宽折成多行（行高
+      // 随折行数增长，视口用同一份 prefix 算占位）；还没量到列宽时退回单行裁切，
+      // 「截断」必须看得见（review N7）。hex 视图仍是字节横向滚动的一整行。
       const displayText = rawText;
       const parsed = session.rawMode ? null : parseEspLogLine(displayText);
       const isTx = line.direction === 'tx' || line.kind === 'tx';
@@ -14938,6 +15429,9 @@ window.__ModuleLoader__.load({
         ? parsed.level
         : (source === 'agent' || source === 'flash' ? 'V' : (source === 'human' ? 'W' : ''));
       const selected = session.selectedLineIds.includes(line.id);
+      // 长行按消息列能放下的字数折成多行；单行高度由消息行数和 --dsl-log-row-h 算。
+      const wrapping = display.wrapColumns > 0 && session.hexView !== true;
+      const wrapRows = wrapping ? logLineWrapRows(line, display) : 1;
       let classes = 'dsl-log-row';
       if (selected) classes += ' dsl-selected';
       if (source === 'agent') classes += ' dsl-source-agent';
@@ -14960,8 +15454,13 @@ window.__ModuleLoader__.load({
       if (showTime) cells.push(h('span', { className: 'dsl-log-time' }, formatHostTime(line.hostTime, t('timeUnavailable'))));
       if (showDirection) cells.push(h('span', { className: `dsl-log-dir dsl-${direction}` }, direction.toUpperCase()));
       if (showLevel) cells.push(h('span', { className: `dsl-log-level${level ? ` dsl-lv-${level.toLowerCase()}` : ''}` }, level || '\u00b7'));
+      const msgClasses = ['dsl-log-msg'];
+      // RX 数据与 DSH 插件一致用绿色；时间/级别/标签各自保留自己的颜色。
+      if (direction === 'rx') msgClasses.push('dsl-log-msg-rx');
+      // 量到列宽后长行折行显示；没量到仍沿用「单行裁切 + 省略号」，不静默截断。
+      if (!wrapping) msgClasses.push('dsl-log-clip');
       cells.push(h('span', {
-        className: clip ? 'dsl-log-msg dsl-log-clip' : 'dsl-log-msg',
+        className: msgClasses.join(' '),
         // 复制映射要用「消息单元格」内的字符偏移来切模型文本（DOM 行还有时间/级别
         // 两列，模型文本没有），所以给它一个稳定的锚点。
         'data-dsl-msg': 'true',
@@ -14977,7 +15476,11 @@ window.__ModuleLoader__.load({
         'data-dsl-index': index,
         'data-dsl-direction': direction,
         'data-dsl-source': source ?? 'device',
-        style: display.rowStyle,
+        // 基准行高只量 1 行的行；折行行把占几行也标出来，供视口测量时避开。
+        'data-dsl-wrap-rows': String(wrapping ? wrapRows : 1),
+        style: wrapping
+          ? { ...display.rowStyle, height: `${logLinePixelHeight(wrapRows, display)}px` }
+          : display.rowStyle,
         onClick: () => {
           const selection = typeof window !== 'undefined' && typeof window.getSelection === 'function'
             ? window.getSelection()
@@ -14991,7 +15494,11 @@ window.__ModuleLoader__.load({
     function renderLogViewport({ t, logModel, session, emptyNode, children, logRefs }) {
       const visible = Array.isArray(session.visibleLines) ? session.visibleLines : [];
       const lineCount = visible.length;
-      const display = logDisplayState(logModel);
+      const display = logDisplayState(logModel, session);
+      // 还没量到列宽（首帧、单测、hex 视图）就不建 prefix，走原来的定高算法：
+      // 分数行高 27.4px 的几何必须逐位精确，不引入 prefix 的浮点累加误差。
+      const wrapping = display.wrapColumns > 0 && !display.hexView;
+      const geometry = wrapping ? logLineGeometry(session.id, visible, display) : null;
       // 窗口只有一个真相：真实滚动位置。`logFollowing` 只表示「新行到达时面板会不会
       // 把滚动条钉到底部」——面板与这里读的是同一个派生值，不会出现「按跟随画、却
       // 没人贴尾」的整屏空白（review B1）。
@@ -15005,6 +15512,7 @@ window.__ModuleLoader__.load({
         viewportHeight: session.logViewportHeight,
         scrollTop: session.logScrollTop,
         rowHeight: session.logRowHeight,
+        linePrefix: geometry === null ? undefined : geometry.prefix,
         following,
       });
       const painted = visible.slice(viewport.start, viewport.end);
@@ -15071,6 +15579,9 @@ window.__ModuleLoader__.load({
           role: 'log',
           'aria-label': `${session.path} ${t('logHeading')}`,
           'data-dsl-log-session': session.id,
+          // 折行几何的可观测出口：列宽/文本行高（测试与真窗口核对都读它）。
+          'data-dsl-log-columns': String(session.logColumns ?? 0),
+          'data-dsl-log-line-height': String(session.logLineHeight ?? 0),
           ref: attachLog,
           onMouseUp: handleMouseUp,
           onCopy: handleCopy,
@@ -15085,11 +15596,23 @@ window.__ModuleLoader__.load({
             if (element.dataset !== undefined) element.dataset.dslFollow = followingNow ? 'true' : 'false';
             // 视口渲染要知道「现在滚到第几行」才画得动：行高是常数，滚顶 ÷ 行高就是
             // 屏幕首行。行高由视口对象按元素实测（CSS 被改大也不会错行），这里只上报。
+            // 折行视口要的几何：消息列宽（列数）、折行文本行高、平均行高（裁行补偿）。
+            // ResizeObserver 在窗口被遮挡时可能不回调，所以滚动路径再兜一次：宽度真的
+            // 变了才量（读一次 clientWidth），宽度没变不做 canvas 探针。
+            const widthNow = Number.isFinite(element.clientWidth) ? element.clientWidth : 0;
+            const widthLast = Number.isFinite(Number(element.dataset?.dslLogWidth)) ? Number(element.dataset.dslLogWidth) : -1;
+            const metrics = display.wrapColumns > 0 && Math.abs(widthNow - widthLast) < 1
+              ? null
+              : measureLogMessageMetrics(element);
+            if (metrics !== null && element.dataset !== undefined) element.dataset.dslLogWidth = String(widthNow);
             logModel.setLogViewport(session.id, {
               scrollTop: top,
               height,
               element,
               following: followingNow,
+              ...(metrics === null ? {} : { columns: metrics.columns, lineHeight: metrics.lineHeight }),
+              lineCount: geometry === null ? undefined : lineCount,
+              totalHeight: geometry === null ? undefined : geometry.total,
             });
           },
         },
@@ -20064,6 +20587,11 @@ window.__ModuleLoader__.load({
       return origin === 'ai' ? t('originAi') : (origin === 'human' ? t('originHuman') : t('originUnknown'));
     }
 
+    /** 浮窗详情里的“来源”只写真实的发起方（Agent / Human），来源不明就不占一行。 */
+    function knownOriginLabel(t, origin) {
+      return origin === 'ai' || origin === 'human' ? originLabel(t, origin) : '';
+    }
+
     function originTitle(t, origin, dshSessionId) {
       const label = origin === 'ai' ? t('originAiTitle') : (origin === 'human' ? t('originHumanTitle') : t('originUnknown'));
       return dshSessionId ? `${label} · DSH ${dshSessionId}` : label;
@@ -20078,6 +20606,159 @@ window.__ModuleLoader__.load({
       if (vidPid !== null) return `USB ${vidPid[1].toUpperCase()}:${vidPid[2].toUpperCase()}`;
       if (name !== '') return name;
       return stableId || entry.label || '';
+    }
+
+    /**
+     * 会话行悬停浮窗（对齐 DSH `HoverCard` + `SessionHoverContent`）。
+     * 只读：标题 / 项目路径 / 打开时间 / 状态点行 + 本壳会话详情字段；没有任何按钮、输入框或开关。
+     */
+    function relativeTimeLabel(t, at, now = Date.now()) {
+      const stamp = typeof at === 'number' ? at : (typeof at === 'string' && at !== '' ? Date.parse(at) : NaN);
+      if (!Number.isFinite(stamp)) return '';
+      const base = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+      const diff = Math.max(0, base - stamp);
+      const minute = 60 * 1000;
+      const hour = 60 * minute;
+      const day = 24 * hour;
+      if (diff < minute) return t('timeNow');
+      if (diff < hour) return t('timeAgo', { t: t('timeMinutes', { n: Math.floor(diff / minute) }) });
+      if (diff < day) return t('timeAgo', { t: t('timeHours', { n: Math.floor(diff / hour) }) });
+      if (diff < 30 * day) return t('timeAgo', { t: t('timeDays', { n: Math.floor(diff / day) }) });
+      if (diff < 365 * day) return t('timeAgo', { t: t('timeMonths', { n: Math.floor(diff / (30 * day)) }) });
+      return t('timeAgo', { t: t('timeYears', { n: Math.floor(diff / (365 * day)) }) });
+    }
+
+    const HOVER_DOT_BY_STATE = Object.freeze({
+      connected: 'done',
+      open: 'done',
+      connecting: 'warning',
+      opening: 'warning',
+      reconnecting: 'warning',
+      'waiting-device': 'warning',
+      ambiguous: 'warning',
+      flashing: 'warning',
+      resuming: 'warning',
+      disconnecting: 'idle',
+      closing: 'idle',
+      disconnected: 'idle',
+      closed: 'idle',
+      error: 'error',
+    });
+
+    const HOVER_NODE_STATE_LABEL = Object.freeze({
+      open: 'stateConnected',
+      opening: 'stateConnecting',
+      closing: 'stateDisconnecting',
+      error: 'stateError',
+      closed: 'stateDisconnected',
+    });
+
+    function hoverStatusRows(t, card, node) {
+      const rows = [];
+      if (card !== null) {
+        const state = textValue(card.state);
+        rows.push({
+          key: 'state',
+          dot: HOVER_DOT_BY_STATE[state] ?? 'idle',
+          label: state === '' ? t('stateIdle') : t(tagKeyForState(state)),
+        });
+        if (card.external === true) rows.push({ key: 'external', dot: 'idle', label: t('stateExternal') });
+        return rows;
+      }
+      const state = node !== null && typeof node === 'object' ? textValue(node.state) : '';
+      rows.push({
+        key: 'state',
+        dot: HOVER_DOT_BY_STATE[state] ?? 'idle',
+        label: t(HOVER_NODE_STATE_LABEL[state] ?? 'stateIdle'),
+      });
+      return rows;
+    }
+
+    function serialParamsLabel(t, card) {
+      const parts = [];
+      const baud = Number.isFinite(card.baudRate) && card.baudRate > 0 ? String(card.baudRate) : '';
+      if (baud !== '') parts.push(baud);
+      if (Number.isFinite(card.dataBits) && Number.isFinite(card.stopBits)) {
+        const parity = card.parity === 'even' ? 'E' : (card.parity === 'odd' ? 'O' : 'N');
+        parts.push(`${card.dataBits}${parity}${card.stopBits}`);
+      }
+      if (card.flow === 'rtscts') parts.push(t('flowRtsCts'));
+      return parts.join(' · ');
+    }
+
+    function hoverDetailRows(t, card) {
+      const rows = [];
+      const pushRow = (key, label, value) => {
+        if (value === undefined || value === null || value === '') return;
+        rows.push({ key, label, value });
+      };
+      if (card.transport === 'ssh') {
+        pushRow('host', t('sshHost'), textValue(card.host));
+        pushRow('user', t('sshUser'), textValue(card.user));
+        pushRow('port', t('sshPort'), card.port === undefined || card.port === null ? '' : String(card.port));
+        pushRow('profile', t('sshProfile'), textValue(card.profileId));
+        const keyStatus = textValue(card.keyStatus);
+        if (keyStatus === 'managed' || keyStatus === 'needs-reauthorization') {
+          pushRow('auth', t('sshAuthMode'), t(sshKeyStatusLabelKey(keyStatus)));
+        } else {
+          pushRow('identity', t('sshIdentityFile'), textValue(card.identityFile) || t('sshNoIdentity'));
+        }
+        pushRow('source', t('logViewerSource'), knownOriginLabel(t, card.origin));
+        return rows;
+      }
+      pushRow('port', t('portLabel'), textValue(card.path));
+      pushRow('serial', t('hoverSerialParams'), serialParamsLabel(t, card));
+      const policy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
+      pushRow('presence', t('presencePolicy'), t(policy === 'intermittent' ? 'presenceIntermittent' : 'presenceStrict'));
+      if (policy === 'intermittent') pushRow('stable', t('presenceStableId'), textValue(card.stableId));
+      pushRow('source', t('logViewerSource'), knownOriginLabel(t, card.origin));
+      return rows;
+    }
+
+    function renderSessionHoverContent(t, card, node) {
+      const entry = card !== null && typeof card === 'object' ? card : null;
+      const info = node !== null && typeof node === 'object' ? node : null;
+      const title = (info === null ? '' : textValue(info.displayName))
+        || (entry === null ? '' : textValue(entry.label))
+        || (info === null ? '' : textValue(info.endpointLabel))
+        || t('notAvailable');
+      const project = info === null ? '' : textValue(info.project);
+      const path = project !== '' && project !== UNCATEGORIZED_PROJECT_KEY ? project : '';
+      const time = relativeTimeLabel(t, info === null ? null : info.openedAt);
+      const statuses = hoverStatusRows(t, entry, info);
+      const details = entry === null ? [] : hoverDetailRows(t, entry);
+      const errorInfo = entry !== null && entry.error !== null && entry.error !== undefined
+        ? connectionErrorInfo(t, entry.error.code)
+        : null;
+      const children = [
+        h('div', { key: 'title', className: 'sh-hovercard-title' }, title),
+      ];
+      if (path !== '') children.push(h('div', { key: 'path', className: 'sh-hovercard-path' }, path));
+      if (time !== '') children.push(h('div', { key: 'time', className: 'sh-hovercard-time' }, time));
+      for (const status of statuses) {
+        children.push(h('div', { key: `status-${status.key}`, className: 'sh-hovercard-status' },
+          h('span', { className: 'sh-hovercard-dot', 'data-state': status.dot, 'aria-hidden': 'true' }),
+          h('span', null, status.label)));
+      }
+      if (details.length > 0) {
+        children.push(h('div', { key: 'details', className: 'sh-hovercard-details' },
+          details.map((row) => h('div', {
+            key: `detail-${row.key}`,
+            className: 'sh-hovercard-detail',
+            'data-sh-hovercard-detail': row.key,
+          },
+            h('span', { className: 'sh-hovercard-detail-label' }, row.label),
+            h('span', { className: 'sh-hovercard-detail-value' }, row.value)))));
+      }
+      if (entry !== null && entry.hostKeyNotice !== null && entry.hostKeyNotice !== undefined) {
+        children.push(h('div', { key: 'hostkey', className: 'sh-hovercard-note' }, t('sshHostKeyChanged')));
+      }
+      if (errorInfo !== null) {
+        children.push(h('div', { key: 'error', className: 'sh-hovercard-error', 'data-sh-hovercard-error': 'true' },
+          h('span', { className: 'sh-hovercard-error-title' }, errorInfo.title),
+          h('span', null, errorInfo.body)));
+      }
+      return h('div', { className: 'sh-hovercard-content' }, ...children);
     }
     // @client-src:end
 
@@ -20762,11 +21443,14 @@ window.__ModuleLoader__.load({
       width: 264,
       header: 36,
       projectRow: 32,
-      sessionRow: 32,
+      // 两行会话行：名称行（20px）+ 参数行（18px）+ 上下内边距。
+      sessionRow: 46,
       indent: 16,
       icon: 16,
       unreadDot: 6,
       projectIndent: 9,
+      // 会话行缩进到项目标题下方（项目行 9 + 16 图标槽 + 6 间距），层次不再与项目行齐平。
+      sessionIndent: 31,
     });
 
     /** 按绑定选一份尺寸：壳侧栏用 DSH 值，DSH 插件用原值。 */
@@ -20950,13 +21634,15 @@ window.__ModuleLoader__.load({
         sessions: Object.freeze(sessions),
         count: sessions.length,
         unread: sessions.some((row) => row.unread),
-        // 两级树里"选中"只属于会话行：项目行是分组头，不跟子行一起高亮（DSH 同款）。
+        // 两级树里"选中"只属于会话行：项目行是分组头，不跟子行一起高亮（DSH 同款）；
+        // 但项目行最左侧的文件夹图标会跟着「有子会话被选中」亮成 accent 蓝。
         active: false,
+        childActive: sessions.some((row) => row.active === true),
         lastActivity: sessions.reduce((latest, row) => Math.max(latest, row.openedAt), 0),
-        // 未分类常展开、不参与折叠记忆（§1.3）；项目带着会话时默认展开
-        // （DSH 的工作区一进来就能看到会话行）。
-        expanded: uncategorized || (remembered !== undefined ? remembered.expanded : sessions.length > 0),
-        expandable: !uncategorized,
+        // 未分类和普通项目一样可折叠（主任裁定）：只再固定“展开”这个默认值，
+        // 不再把 expandable 钉死——否则只有未分组时项目行点了没反应。
+        expanded: remembered !== undefined ? remembered.expanded : (uncategorized || sessions.length > 0),
+        expandable: true,
         empty: sessions.length === 0,
         emptyText: uncategorized ? t('treeEmptyUncategorized') : t('treeEmptySessions'),
       });
@@ -21168,16 +21854,6 @@ window.__ModuleLoader__.load({
       return mergeSessionProjection(list, session);
     }
 
-    function renderTreeSnapshot(h, sessions, memory, handlers) {
-      const tree = buildSessionTree(sessions, {
-        expanded: memory,
-        // 验收：壳里工作区只有两极（项目 → 会话），行序由拖动排序给出（缺省按打开时间）。
-        order: handlers !== null && typeof handlers === 'object' ? handlers.order ?? null : null,
-        t: handlers !== null && typeof handlers === 'object' && typeof handlers.t === 'function' ? handlers.t : undefined,
-      });
-      return renderSessionTree(h, tree, handlers);
-    }
-
     /**
      * N3（U26 L2）：把新建弹层的乐观行并进树投影（UI §9.1「先画后确认」）。
      *
@@ -21291,6 +21967,8 @@ window.__ModuleLoader__.load({
         typeof initial === 'function' ? initial() : initial,
         () => {},
       ];
+      // 浮窗高度量完要在绘制前摆好位置（真实 React 有 useLayoutEffect；单测假 React 退回 useEffect）。
+      const useIsoLayoutEffect = typeof React.useLayoutEffect === 'function' ? React.useLayoutEffect : useEffect;
 
       return function ShellSessionTree(props) {
         // 属性名不叫 `seam`：`client.js` 手写半在加载器外壳里有一个同名局部量，生成区借用者守卫
@@ -21312,11 +21990,25 @@ window.__ModuleLoader__.load({
         const [memory] = useState(() => treeMemoryOf(localStorageOf()));
         // 展开记忆不进 React 状态（它住在 localStorage）；每次切换就重画一次。
         const [expansionTick, setExpansionTick] = useState(0);
-        // 会话行的右键菜单（只有「重命名」）一次只开一份，记的是行 id。
-        const [sessionMenuId, setSessionMenuId] = useState(null);
-        const onSessionMenu = (sessionId) => {
-          setSessionMenuId((current) => (current === sessionId ? null : sessionId));
-        };
+        // 会话行的右键菜单（只有「重命名」）一次只开一份：记的是行 id 与右键落点（视口坐标）。
+        const [sessionMenu, setSessionMenu] = useState(null);
+        // 悬停详情浮窗（DSH HoverCard）：800ms 停留才出现，移入浮窗不关，离开 200ms 宽限后关。
+        // 计时器与 DOM 引用住在稳定的 holder 里（它们不进渲染，只供事件/副作用读写）。
+        const hoverRender = props !== null && typeof props === 'object' && typeof props.renderSessionHover === 'function'
+          ? props.renderSessionHover
+          : null;
+        const [hoverCard, setHoverCard] = useState(null);
+        const [hoverHolder] = useState(() => ({
+          open: false,
+          sessionId: null,
+          openTimer: null,
+          closeTimer: null,
+          rowEl: null,
+          cardEl: null,
+          rect: null,
+          height: 0,
+        }));
+        const [menuHolder] = useState(() => ({ el: null }));
         const [renameEditor] = useState(() => (
           rename ?? (treeSeam !== null && typeof treeSeam === 'object' && typeof treeSeam.rpc === 'function'
             ? createRenameEditor(treeSeam, { t })
@@ -21352,6 +22044,112 @@ window.__ModuleLoader__.load({
             })
             : null)
         ));
+
+        // 悬停浮窗的开关与计时（DSH HoverCard：800ms 停留 / 分组热态直接切换 / 200ms 关闭宽限）。
+        const clearHoverTimers = () => {
+          if (hoverHolder.openTimer !== null) {
+            clearTimeout(hoverHolder.openTimer);
+            hoverHolder.openTimer = null;
+          }
+          if (hoverHolder.closeTimer !== null) {
+            clearTimeout(hoverHolder.closeTimer);
+            hoverHolder.closeTimer = null;
+          }
+        };
+        const resetHover = () => {
+          clearHoverTimers();
+          hoverHolder.open = false;
+          hoverHolder.sessionId = null;
+          hoverHolder.rowEl = null;
+          hoverHolder.rect = null;
+          hoverHolder.height = 0;
+        };
+        const closeHoverNow = () => {
+          const active = hoverHolder.open || hoverHolder.openTimer !== null
+            || hoverHolder.closeTimer !== null || hoverHolder.sessionId !== null;
+          resetHover();
+          if (active) setHoverCard(null);
+        };
+        const cancelHoverClose = () => {
+          if (hoverHolder.closeTimer !== null) {
+            clearTimeout(hoverHolder.closeTimer);
+            hoverHolder.closeTimer = null;
+          }
+        };
+        const armHoverClose = () => {
+          if (!hoverHolder.open) return;
+          cancelHoverClose();
+          hoverHolder.closeTimer = setTimeout(() => {
+            hoverHolder.closeTimer = null;
+            resetHover();
+            setHoverCard(null);
+          }, HOVER_CLOSE_GRACE_MS);
+        };
+        const showHoverFor = (sessionId, rect, rowEl) => {
+          hoverHolder.open = true;
+          hoverHolder.sessionId = sessionId;
+          hoverHolder.rowEl = rowEl;
+          hoverHolder.rect = rect;
+          setHoverCard({ sessionId, rect });
+        };
+        const rowRectOf = (event) => {
+          const target = event !== null && typeof event === 'object' ? event.currentTarget : null;
+          if (target === null || target === undefined || typeof target.getBoundingClientRect !== 'function') return null;
+          const rect = target.getBoundingClientRect();
+          if (rect === null || typeof rect !== 'object') return null;
+          if (![rect.left, rect.top, rect.right, rect.bottom].every((value) => Number.isFinite(value))) return null;
+          return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        };
+        const onSessionHoverEnter = (node, event) => {
+          if (hoverRender === null || readOnly || skeleton) return;
+          if (node === null || typeof node !== 'object') return;
+          if (sessionMenu !== null || draggingId !== null) return;
+          if (renameEditor !== null && renameEditor.getSnapshot().editing !== null) return;
+          const pointerType = event !== null && typeof event === 'object' ? event.pointerType : '';
+          if (pointerType === 'touch') return;
+          if (pointerType === 'mouse' && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+            try {
+              if (window.matchMedia('(any-hover: hover)').matches === false) return;
+            } catch {
+              // 老 WebView 没有 matchMedia 就当桌面指针处理。
+            }
+          }
+          const rect = rowRectOf(event);
+          if (rect === null) return;
+          cancelHoverClose();
+          if (hoverHolder.open) {
+            // DSH HoverCardGroup：浮窗已开着时移到另一行立刻换内容，不重新计时。
+            if (hoverHolder.sessionId !== node.id) showHoverFor(node.id, rect, event.currentTarget);
+            else {
+              hoverHolder.rect = rect;
+              hoverHolder.rowEl = event.currentTarget;
+            }
+            return;
+          }
+          if (hoverHolder.openTimer !== null) clearTimeout(hoverHolder.openTimer);
+          const rowEl = event.currentTarget;
+          hoverHolder.openTimer = setTimeout(() => {
+            hoverHolder.openTimer = null;
+            showHoverFor(node.id, rect, rowEl);
+          }, HOVER_OPEN_DELAY_MS);
+        };
+        const onSessionHoverLeave = (node) => {
+          if (hoverHolder.openTimer !== null) {
+            clearTimeout(hoverHolder.openTimer);
+            hoverHolder.openTimer = null;
+          }
+          if (!hoverHolder.open) return;
+          const id = node !== null && typeof node === 'object' ? node.id : null;
+          if (hoverHolder.sessionId === id) armHoverClose();
+        };
+        const onSessionMenu = (sessionId, point = null) => {
+          closeHoverNow();
+          const x = point !== null && typeof point === 'object' && Number.isFinite(point.x) ? point.x : 24;
+          const y = point !== null && typeof point === 'object' && Number.isFinite(point.y) ? point.y : 120;
+          setSessionMenu((current) => (
+            current !== null && current.sessionId === sessionId ? null : { sessionId, x, y }
+          ));
+        };
 
         // 一条事件连接上的树侧监听（U33 抽出来的公共半）：挂在谁开的连接上都一样，
         // 收尾只摘自己的监听器——连接的开关归开它的一方（总装或下面的独立路径）。
@@ -21429,6 +22227,7 @@ window.__ModuleLoader__.load({
         }, [uncatController]);
 
         const onSelect = (sessionId) => {
+          closeHoverNow();
           // 选中即已读：只发动作，清零由主机的 E12/E13 回来（§3.1）。
           void activateTreeSession(treeSeam, sessionId);
           // U36 B9：壳里会话页要跟着树的选中切 pane（写主机仍是上面那一条 `sessions.activate`；
@@ -21488,6 +22287,7 @@ window.__ModuleLoader__.load({
             draggingId,
             overId: dragOverId,
             start: (sessionId, event) => {
+              closeHoverNow();
               setDraggingId(sessionId);
               if (event !== null && typeof event === 'object' && event.dataTransfer !== null && typeof event.dataTransfer === 'object') {
                 event.dataTransfer.effectAllowed = 'move';
@@ -21522,42 +22322,165 @@ window.__ModuleLoader__.load({
           selectActiveRenameInput();
           return undefined;
         }, [renameState === null ? '' : renameState.editing?.key ?? '']);
-        return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
-          renderTreeSnapshot(render, shownSessions, treeSearching ? SEARCH_EXPANDED_MEMORY : memory, {
-            t,
-            onSelect,
-            onToggle,
-            onNewSession,
-            // 0040：壳槽把树头的三个可选项递进来；这里必须原样传下去，否则树头退回 DSH 形态。
-            onHistory: props !== null && typeof props === 'object' && typeof props.onHistory === 'function'
-              ? props.onHistory
-              : null,
-            shellTree: props !== null && typeof props === 'object' && props.shellTree === true,
-            fillWidth: props !== null && typeof props === 'object' && props.fillWidth === true,
-            // 验收：行序来自拖动排序。
-            order: treeOrder,
-            drag: dragHandlers,
-            // 验收：树头三键之一——搜索会话。开着时换成一个输入框，Esc 或 × 收起。
-            search: treeSearchOpen
-              ? {
-                value: treeQuery,
-                onChange: (next) => setTreeQuery(next),
-                onClose: () => { setTreeSearchOpen(false); setTreeQuery(''); },
-              }
-              : null,
-            onSearchOpen: () => setTreeSearchOpen(true),
-            hostRunning: props.hostRunning,
-            // B3：loading 时画 6 行骨架；crashed/host-stopped 时整树只读。
-            skeleton,
-            readOnly,
-            ...renameHandlers(renameEditor, () => sessions, setExpansionTick, (session) => {
-              // 回执/事件带回的整条投影按 id 并进树（与会话事件同一条 upsert，§4.5 规则 5）。
-              setSessions((list) => mergeSessionProjection(list, session));
-            }),
-            ...uncatPruneHandlers(uncatController, props, setExpansionTick),
-            sessionMenuId,
-            onSessionMenu,
+        // 悬停浮窗的数据：每次重画按当前树找节点；节点消失或进入只读/骨架时立刻收起。
+        const tree = buildSessionTree(shownSessions, {
+          expanded: treeSearching ? SEARCH_EXPANDED_MEMORY : memory,
+          order: treeOrder,
+          t,
+        });
+        const hoverNode = hoverCard === null
+          ? null
+          : tree.flat.find((node) => node.type === 'session' && node.id === hoverCard.sessionId) ?? null;
+        useEffect(() => {
+          if (hoverCard === null) return undefined;
+          if (hoverNode === null || readOnly || skeleton) {
+            resetHover();
+            setHoverCard(null);
+          }
+          return undefined;
+        });
+        // 卸载时把悬停计时器清干净。
+        useEffect(() => () => { clearHoverTimers(); }, []);
+        // 右键菜单的关闭：点外面、Esc、滚动或改窗口大小（DSH Menu 不跟滚，直接收起）。
+        useEffect(() => {
+          if (sessionMenu === null) return undefined;
+          if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+          const onPointerDown = (event) => {
+            const menuEl = menuHolder.el;
+            if (menuEl !== null && typeof menuEl.contains === 'function' && menuEl.contains(event.target)) return;
+            setSessionMenu(null);
+          };
+          const onKeyDown = (event) => {
+            if (event === null || typeof event !== 'object' || event.key !== 'Escape') return;
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
+            setSessionMenu(null);
+          };
+          const onViewportChange = (event) => {
+            const target = event !== null && typeof event === 'object' ? event.target : null;
+            if (target === menuHolder.el) return;
+            if (!scrollAffects(target, menuHolder.el)) return;
+            setSessionMenu(null);
+          };
+          const onResize = () => setSessionMenu(null);
+          document.addEventListener('mousedown', onPointerDown, true);
+          document.addEventListener('keydown', onKeyDown, true);
+          window.addEventListener('scroll', onViewportChange, true);
+          window.addEventListener('resize', onResize);
+          return () => {
+            document.removeEventListener('mousedown', onPointerDown, true);
+            document.removeEventListener('keydown', onKeyDown, true);
+            window.removeEventListener('scroll', onViewportChange, true);
+            window.removeEventListener('resize', onResize);
+          };
+        }, [sessionMenu === null]);
+        // 悬停浮窗开着时跟随滚动/改窗口大小重新贴回锚点行；浮窗自身内部滚动不算。
+        useEffect(() => {
+          if (hoverCard === null) return undefined;
+          if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+          const update = () => {
+            const rowEl = hoverHolder.rowEl;
+            if (rowEl === null || rowEl === undefined || rowEl.isConnected === false
+              || typeof rowEl.getBoundingClientRect !== 'function') {
+              resetHover();
+              setHoverCard(null);
+              return;
+            }
+            const raw = rowEl.getBoundingClientRect();
+            if (raw === null || typeof raw !== 'object'
+              || ![raw.left, raw.top, raw.right, raw.bottom].every((value) => Number.isFinite(value))) {
+              resetHover();
+              setHoverCard(null);
+              return;
+            }
+            const next = { left: raw.left, top: raw.top, right: raw.right, bottom: raw.bottom };
+            hoverHolder.rect = next;
+            setHoverCard((current) => (current === null ? null : { ...current, rect: next }));
+          };
+          const onScroll = (event) => {
+            const target = event !== null && typeof event === 'object' ? event.target : null;
+            if (target === hoverHolder.cardEl) return;
+            if (!scrollAffects(target, hoverHolder.rowEl)) return;
+            update();
+          };
+          const onResize = () => update();
+          window.addEventListener('scroll', onScroll, true);
+          window.addEventListener('resize', onResize);
+          return () => {
+            window.removeEventListener('scroll', onScroll, true);
+            window.removeEventListener('resize', onResize);
+          };
+        }, [hoverCard === null]);
+        // 浮窗渲染后量一次真实高度用于上下翻转/贴底；高度稳定后不再触发重画。
+        useIsoLayoutEffect(() => {
+          if (hoverCard === null) return;
+          const cardEl = hoverHolder.cardEl;
+          if (cardEl === null || cardEl === undefined) return;
+          const height = cardEl.offsetHeight;
+          if (!Number.isFinite(height) || height <= 0) return;
+          if (Math.abs(height - hoverHolder.height) > 0.5) {
+            hoverHolder.height = height;
+            setExpansionTick((value) => value + 1);
+          }
+        });
+        const treeEl = renderSessionTree(render, tree, {
+          t,
+          onSelect,
+          onToggle,
+          onNewSession,
+          // 0040：壳槽把树头的三个可选项递进来；这里必须原样传下去，否则树头退回 DSH 形态。
+          onHistory: props !== null && typeof props === 'object' && typeof props.onHistory === 'function'
+            ? props.onHistory
+            : null,
+          shellTree: props !== null && typeof props === 'object' && props.shellTree === true,
+          fillWidth: props !== null && typeof props === 'object' && props.fillWidth === true,
+          // 验收：行序来自拖动排序。
+          order: treeOrder,
+          drag: dragHandlers,
+          // 验收：树头三键之一——搜索会话。开着时换成一个输入框，Esc 或 × 收起。
+          search: treeSearchOpen
+            ? {
+              value: treeQuery,
+              onChange: (next) => setTreeQuery(next),
+              onClose: () => { setTreeSearchOpen(false); setTreeQuery(''); },
+            }
+            : null,
+          onSearchOpen: () => setTreeSearchOpen(true),
+          hostRunning: props.hostRunning,
+          // B3：loading 时画 6 行骨架；crashed/host-stopped 时整树只读。
+          skeleton,
+          readOnly,
+          ...renameHandlers(renameEditor, () => sessions, setExpansionTick, (session) => {
+            // 回执/事件带回的整条投影按 id 并进树（与会话事件同一条 upsert，§4.5 规则 5）。
+            setSessions((list) => mergeSessionProjection(list, session));
           }),
+          ...uncatPruneHandlers(uncatController, props, setExpansionTick),
+          sessionMenuId: sessionMenu === null ? null : sessionMenu.sessionId,
+          sessionMenuPoint: sessionMenu,
+          onSessionMenu,
+          menuRef: (el) => { menuHolder.el = el ?? null; },
+          onHoverDismiss: closeHoverNow,
+          onSessionHoverEnter: hoverRender === null ? null : onSessionHoverEnter,
+          onSessionHoverLeave: hoverRender === null ? null : onSessionHoverLeave,
+        });
+        const hoverEl = hoverCard !== null && hoverNode !== null && hoverRender !== null
+          ? render('div', {
+            key: 'sh-hovercard',
+            className: 'sh-hovercard',
+            'data-sh-hovercard': hoverNode.id,
+            role: 'tooltip',
+            ref: (el) => { hoverHolder.cardEl = el ?? null; },
+            onPointerEnter: cancelHoverClose,
+            onPointerLeave: armHoverClose,
+            style: (() => {
+              const place = placeHoverCard(hoverCard.rect, hoverHolder.height, hoverViewport());
+              return { left: `${place.left}px`, top: `${place.top}px`, maxHeight: `${place.maxHeight}px` };
+            })(),
+          }, hoverRender(hoverNode))
+          : null;
+        return render('div', { 'data-sh-tree-mount': 'true', 'data-sh-tree-expansion': String(expansionTick), 'data-sh-tree-active': activeId ?? '' },
+          treeEl,
+          hoverEl,
         );
       };
     }
@@ -21656,10 +22579,12 @@ window.__ModuleLoader__.load({
       list: { display: 'flex', flexDirection: 'column', background: 'transparent', color: 'var(--sh-text-1)', font: 'var(--sh-font-12)' },
       // 底与悬停写在 `.sh-sidebar .sh-tree-row` 上（window.html）：行内 background 会盖住 :hover，
       // 所以这里不许再写 background。DSH 侧栏的行本来就是透明的，去掉不影响插件形态。
-      row: { display: 'flex', alignItems: 'center', gap: '6px', padding: '0 8px', border: 'none', cursor: 'pointer', color: 'var(--sh-text-1)', textAlign: 'left', width: '100%' },
+      row: { display: 'flex', alignItems: 'center', gap: '6px', padding: '0 8px', cursor: 'pointer', color: 'var(--sh-text-1)', textAlign: 'left', width: '100%' },
       // 壳侧栏行首唯一的图标槽（DSH `.slot`）：16×20，箭头 / 文件夹 / 状态点都落在这一格。
       slot: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: '16px', height: '20px', color: 'var(--sh-text-3)' },
-      slotGlyph: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center' },
+      // 显隐交给 window.html 的 .sh-tree-chevron / .sh-tree-folder 规则（悬停换图标）。
+      // 这里不能再写 display：行内样式会盖过 CSS 的 display:none，两个图标会同时出现。
+      slotGlyph: { alignItems: 'center', justifyContent: 'center' },
       // 验收（两级工作区）：会话行首的来源徽标——小方块，颜色按来源分档（行内给色）。
       originBadge: {
         flex: '0 0 auto',
@@ -21766,8 +22691,9 @@ window.__ModuleLoader__.load({
       let hash = 0;
       for (let index = 0; index < agent.length; index += 1) hash = (hash * 31 + agent.charCodeAt(index)) >>> 0;
       const tone = ORIGIN_TONES[hash % ORIGIN_TONES.length];
-      // 徽标内写完整的小号英文名（claude / codex / orca / dsh …）。
-      return { label: agent.toLowerCase(), title: agent, bg: tone.bg, fg: tone.fg };
+      // 徽标最多 5 个字符（主任裁定）：长名截前 5 位，全名留在 title 里。
+      const label = Array.from(agent.toLowerCase()).slice(0, 5).join('');
+      return { label, title: agent, bg: tone.bg, fg: tone.fg };
     }
 
     function sourceBadge(openedBy, t) {
@@ -21799,6 +22725,113 @@ window.__ModuleLoader__.load({
         onDoubleClick,
         onKeyDown,
       }, ...children);
+    }
+
+    // DSH HoverCard / Menu 的尺寸与间距常量（对齐 DSH 源码：ANCHOR_GAP=8、VIEWPORT_MARGIN=8；
+    // Menu 视口边距 12、锚点间距 4）。
+    const HOVER_OPEN_DELAY_MS = 800;
+    const HOVER_CLOSE_GRACE_MS = 200;
+    const HOVER_CARD_WIDTH = 244;
+    const HOVER_CARD_GAP = 8;
+    const HOVER_CARD_MARGIN = 8;
+    const MENU_VIEWPORT_MARGIN = 12;
+    const MENU_ANCHOR_GAP = 4;
+    const MENU_ESTIMATED_WIDTH = 144;
+    const MENU_ESTIMATED_HEIGHT = 42;
+
+    /** 视口尺寸：Node（单测）里没有 window，给个桌面默认值。 */
+    function hoverViewport() {
+      if (typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && Number.isFinite(window.innerHeight)) {
+        return { width: window.innerWidth, height: window.innerHeight };
+      }
+      return { width: 1280, height: 800 };
+    }
+
+    /**
+     * 这次滚动会不会带着 el 一起移动（只看文档本身和 el 的祖先滚动容器）。
+     * 浮窗/菜单是 fixed 定位、靠 JS 跟随，别的面板（比如日志区自动滚动）滚起来不该收掉它们。
+     */
+    function scrollAffects(target, el) {
+      if (target === null || target === undefined) return false;
+      if (typeof document !== 'undefined') {
+        if (target === document || target === document.documentElement
+          || (document.scrollingElement !== null && target === document.scrollingElement)) return true;
+      }
+      if (el === null || el === undefined) return false;
+      if (target === el) return true;
+      return typeof target.contains === 'function' && target.contains(el);
+    }
+
+    /**
+     * DSH HoverCard compact 落点：优先锚点右侧、与锚点顶对齐；放不下依次翻到左侧、贴底右侧、
+     * 贴底左侧、锚点下方、锚点上方，最后钉在右下角。`maxHeight` 只跟视口有关，避免量高反馈循环。
+     */
+    function placeHoverCard(rect, height, viewport) {
+      const vw = viewport.width;
+      const vh = viewport.height;
+      const margin = HOVER_CARD_MARGIN;
+      const gap = HOVER_CARD_GAP;
+      const maxHeight = Math.max(0, vh - margin * 2);
+      const h = Math.min(Math.max(Number.isFinite(height) ? height : 0, 0), maxHeight);
+      const left = Number.isFinite(rect?.left) ? rect.left : 0;
+      const top = Number.isFinite(rect?.top) ? rect.top : 0;
+      const right = Number.isFinite(rect?.right) ? rect.right : left;
+      const bottom = Number.isFinite(rect?.bottom) ? rect.bottom : top;
+      const clampX = (x) => Math.min(Math.max(x, margin), Math.max(margin, vw - margin - HOVER_CARD_WIDTH));
+      const clampY = (y) => Math.min(Math.max(y, margin), Math.max(margin, vh - margin - h));
+      const place = (x, y) => ({ left: clampX(x), top: clampY(y), maxHeight });
+      const fitsRight = right + gap + HOVER_CARD_WIDTH <= vw - margin;
+      const fitsLeft = left - gap - HOVER_CARD_WIDTH >= margin;
+      const topAligned = top + h <= vh - margin;
+      const lowTop = vh - margin - h;
+      if (fitsRight && topAligned) return place(right + gap, top);
+      if (fitsLeft && topAligned) return place(left - gap - HOVER_CARD_WIDTH, top);
+      if (fitsRight && h <= vh - margin * 2) return place(right + gap, lowTop);
+      if (fitsLeft && h <= vh - margin * 2) return place(left - gap - HOVER_CARD_WIDTH, lowTop);
+      if (bottom + gap + h <= vh - margin) return place(clampX(left), bottom + gap);
+      if (top - gap - h >= margin) return place(clampX(left), top - gap - h);
+      return place(vw - margin - HOVER_CARD_WIDTH, vh - margin - h);
+    }
+
+    /** 右键落点（视口坐标）：指针坐标优先；键盘菜单键没有坐标时落在行右下方。 */
+    function contextMenuPoint(event) {
+      if (event === null || typeof event !== 'object') return null;
+      const x = event.clientX;
+      const y = event.clientY;
+      if (Number.isFinite(x) && Number.isFinite(y) && (x !== 0 || y !== 0)) return { x, y };
+      const target = event.currentTarget;
+      if (target !== null && target !== undefined && typeof target.getBoundingClientRect === 'function') {
+        const rect = target.getBoundingClientRect();
+        if (rect !== null && typeof rect === 'object' && Number.isFinite(rect.left) && Number.isFinite(rect.bottom)) {
+          return { x: rect.left + 24, y: rect.bottom - 8 };
+        }
+      }
+      return null;
+    }
+
+    /**
+     * DSH Menu 落点：优先落在指针下方 4px、左缘与指针齐平；下方放不下翻到上方；
+     * 都放不下贴视口顶部（窗口回退）；左右夹在 12px 视口边距内。
+     */
+    function placeContextMenu(point, viewport, size) {
+      const vw = viewport.width;
+      const vh = viewport.height;
+      const margin = MENU_VIEWPORT_MARGIN;
+      const gap = MENU_ANCHOR_GAP;
+      const width = Math.min(size.width, Math.max(0, vw - margin * 2));
+      const height = Math.min(size.height, Math.max(0, vh - margin * 2));
+      const rawX = point !== null && Number.isFinite(point?.x) ? point.x : margin;
+      const rawY = point !== null && Number.isFinite(point?.y) ? point.y : margin;
+      const left = Math.min(Math.max(rawX, margin), Math.max(margin, vw - margin - width));
+      const belowTop = Math.max(margin, rawY + gap);
+      if (belowTop + height <= vh - margin) {
+        return { left, top: belowTop, maxHeight: Math.max(0, vh - margin - belowTop) };
+      }
+      const aboveTop = rawY - gap - height;
+      if (aboveTop >= margin) {
+        return { left, top: aboveTop, maxHeight: Math.max(0, vh - margin - aboveTop) };
+      }
+      return { left, top: margin, maxHeight: Math.max(0, vh - margin * 2) };
     }
 
     /**
@@ -21840,20 +22873,26 @@ window.__ModuleLoader__.load({
         onDragEnd: () => drag.end(),
       };
       // 验收：重命名改到右键会话行；行尾不再挂 ⋯ 与 ×（关闭统一走终端 tab 上的 ×）。
+      const hoverEnter = typeof handlers.onSessionHoverEnter === 'function' ? handlers.onSessionHoverEnter : null;
+      const hoverLeave = typeof handlers.onSessionHoverLeave === 'function' ? handlers.onSessionHoverLeave : null;
       const rowExtra = {
         ...(dragProps ?? {}),
+        ...(hoverEnter === null ? {} : { onPointerEnter: (event) => hoverEnter(node, event) }),
+        ...(hoverLeave === null ? {} : { onPointerLeave: () => hoverLeave(node) }),
         onContextMenu: (event) => {
           if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') event.preventDefault();
+          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
           if (readOnly || !canOpen) return;
-          handlers.onSessionMenu(node.id);
+          handlers.onSessionMenu(node.id, contextMenuPoint(event));
         },
       };
       return rowButton(h, {
         node,
         className: classes.join(' '),
         height: metrics.sessionRow,
-        // 验收：会话行的来源徽标顶到行卡最左侧——只留行自身的 8px 内边距。
-        indent: shell ? 8 : 36,
+        // 验收：会话行的来源徽标顶到行卡最左侧——只留行自身的 8px 内边距；
+        // 壳里整行缩进到项目标题下方，项目行与会话行不再齐平成一个块。
+        indent: shell ? metrics.sessionIndent : 36,
         extra: rowExtra,
         shell,
         selected: node.active,
@@ -21868,6 +22907,7 @@ window.__ModuleLoader__.load({
           if (!isRenameKey(event)) return;
           if (typeof event.preventDefault === 'function') event.preventDefault();
           if (!canOpen) return;
+          if (typeof handlers.onHoverDismiss === 'function') handlers.onHoverDismiss();
           handlers.onRename(node.id, shown.name);
         },
         // 改名失败的会话行留一条 danger 左竖条，直到下一次操作（UI §9.1 第 3 条）。
@@ -21875,58 +22915,123 @@ window.__ModuleLoader__.load({
           ...(failed ? { boxShadow: 'inset 2px 0 0 var(--sh-danger)' } : {}),
           // N3：乐观 opening 行 70% 不透明——还没被主机确认（§9.1 三件套）。
           ...(node.state === 'opening' ? { opacity: '0.7' } : {}),
-        },
-        children: [
-          // 壳侧栏行首：来源徽标 → 状态点（DSH 的 16×20 行首槽里）；
-          // DSH 形态保持原来的裸圆点。
+          // 壳里会话行两行：第一行 徽标 / 状态点 / 名称，第二行 端点参数。
           ...(shell
-            ? [
-              h('span', {
-                key: 'origin',
-                className: 'sh-tree-origin',
-                'data-sh-tree-origin': node.agent !== '' ? node.agent : node.openedBy,
-                title: origin.title,
-                style: { ...TREE_STYLE.originBadge, background: origin.bg, color: origin.fg },
-              }, origin.label),
-              h('span', { key: 'slot', className: 'sh-tree-slot', style: TREE_STYLE.slot }, h('span', { key: 'dot', className: 'sh-tree-dot', style: dotStyle })),
-            ]
-            : [h('span', { key: 'dot', className: 'sh-tree-dot', style: dotStyle })]),
-          editing === null
-            ? renderSessionLabel(h, node, shown, t)
-            : renderSessionLabelEditing(h, node, editing, handlers, t),
-          editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
-          // N3（U26 L2）：乐观行必须看得见——「打开中」pill；15s 后 hint 变成「仍在打开…」。
-          node.state === 'opening'
-            ? h('span', {
-              key: 'opening',
-              className: 'sh-tree-open-pill',
-              'data-sh-tree-opening': node.id,
-              style: { ...TREE_STYLE.pill, color: 'var(--sh-warn)' },
-            }, node.hint === '' ? t('treeOpening') : t('treeOpeningWithHint', { hint: node.hint }))
-            : null,
-          node.state === 'error' && node.reason !== ''
-            ? h('span', {
-              key: 'open-error',
-              className: 'sh-tree-open-error',
-              'data-sh-tree-open-error': node.id,
-              style: { ...TREE_STYLE.pill, color: 'var(--sh-danger)' },
-            }, node.reason)
-            : null,
-          shell ? null : h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy, t)),
-          node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
-        ],
+            ? { flexDirection: 'column', alignItems: 'stretch', justifyContent: 'center', gap: '1px', paddingTop: '3px', paddingBottom: '3px' }
+            : {}),
+        },
+        children: shell
+          ? renderShellSessionLines(h, node, {
+            origin,
+            dotStyle,
+            t,
+            nameNode: editing === null
+              ? renderSessionLabel(h, node, shown, t, true)
+              : renderSessionNameEditing(h, editing, handlers, t),
+            hintNode: editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
+          })
+          : [
+            h('span', { key: 'dot', className: 'sh-tree-dot', style: dotStyle }),
+            editing === null
+              ? renderSessionLabel(h, node, shown, t)
+              : renderSessionLabelEditing(h, node, editing, handlers, t),
+            editing === null ? renderRenameHint(h, null) : renderRenameHint(h, editing),
+            node.state === 'opening'
+              ? h('span', {
+                key: 'opening',
+                className: 'sh-tree-open-pill',
+                'data-sh-tree-opening': node.id,
+                style: { ...TREE_STYLE.pill, color: 'var(--sh-warn)' },
+              }, node.hint === '' ? t('treeOpening') : t('treeOpeningWithHint', { hint: node.hint }))
+              : null,
+            node.state === 'error' && node.reason !== ''
+              ? h('span', {
+                key: 'open-error',
+                className: 'sh-tree-open-error',
+                'data-sh-tree-open-error': node.id,
+                style: { ...TREE_STYLE.pill, color: 'var(--sh-danger)' },
+              }, node.reason)
+              : null,
+            h('span', { key: 'source', className: 'sh-tree-badge', 'data-sh-tree-source': node.openedBy }, sourceBadge(node.openedBy, t)),
+            node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
+          ],
       });
     }
 
+    /**
+     * 壳侧栏的两行会话行：第一行是徽标 / 状态点 / 会话名，第二行只放剩余参数
+     * （串口 `path · baud`，SSH `user@host:port`）。名称独占一行后才不会被端点前缀挤掉。
+     */
+    function renderShellSessionLines(h, node, { origin, dotStyle, t, nameNode, hintNode }) {
+      const opening = node.state === 'opening'
+        ? h('span', {
+          key: 'opening',
+          className: 'sh-tree-open-pill',
+          'data-sh-tree-opening': node.id,
+          style: { ...TREE_STYLE.pill, color: 'var(--sh-warn)' },
+        }, node.hint === '' ? t('treeOpening') : t('treeOpeningWithHint', { hint: node.hint }))
+        : null;
+      const error = node.state === 'error' && node.reason !== ''
+        ? h('span', {
+          key: 'open-error',
+          className: 'sh-tree-open-error',
+          'data-sh-tree-open-error': node.id,
+          style: { ...TREE_STYLE.pill, color: 'var(--sh-danger)' },
+        }, node.reason)
+        : null;
+      return [
+        h('div', {
+          key: 'top',
+          className: 'sh-tree-session-top',
+          style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, width: '100%' },
+        },
+          h('span', {
+            key: 'origin',
+            className: 'sh-tree-origin',
+            'data-sh-tree-origin': node.agent !== '' ? node.agent : node.openedBy,
+            title: origin.title,
+            style: { ...TREE_STYLE.originBadge, background: origin.bg, color: origin.fg },
+          }, origin.label),
+          h('span', { key: 'slot', className: 'sh-tree-slot', style: TREE_STYLE.slot }, h('span', { key: 'dot', className: 'sh-tree-dot', style: dotStyle })),
+          nameNode,
+          hintNode,
+          opening,
+          error,
+          node.unread ? h('span', { key: 'unread', className: 'sh-tree-unread', 'data-sh-tree-unread': node.id, style: TREE_STYLE.unreadDot }) : null,
+        ),
+        h('div', {
+          key: 'meta',
+          className: 'sh-tree-session-meta',
+          title: node.endpointLabel,
+          style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', font: 'var(--sh-font-12)', color: 'var(--sh-text-3)' },
+        }, node.endpointLabel),
+      ];
+    }
+
     /** 静态名称格：保存中挂 1px accent 虚线底边，其余原样（UI §4.5「成功 → 虚线消失」）。 */
-    function renderSessionLabel(h, node, shown, t = translateZh) {
-      const prefix = t('treeSessionLabel', { endpoint: node.endpointLabel, name: shown.name });
+    function renderSessionLabel(h, node, shown, t = translateZh, nameOnly = false) {
+      // 壳里的两行会话行：名称独占第一行，端点参数已经移到第二行，不再拼成「端点（名称）」。
+      const prefix = nameOnly ? shown.name : t('treeSessionLabel', { endpoint: node.endpointLabel, name: shown.name });
       return h('span', {
         key: 'label',
         className: 'sh-tree-label',
         'data-sh-rename-state': shown.pending ? 'pending' : (shown.failed ? 'failed' : 'idle'),
-        style: { ...TREE_STYLE.label, ...(shown.pending ? RENAME_PENDING_STYLE : {}) },
+        style: {
+          ...TREE_STYLE.label,
+          ...(nameOnly ? { fontWeight: 500 } : {}),
+          ...(shown.pending ? RENAME_PENDING_STYLE : {}),
+        },
       }, prefix);
+    }
+
+    /** 两行会话行的编辑态：第一行只剩名称输入框（端点前缀已在第二行）。 */
+    function renderSessionNameEditing(h, editing, handlers, t = translateZh) {
+      return h('span', {
+        key: 'label',
+        className: 'sh-tree-label sh-tree-label-editing',
+        'data-sh-rename-state': 'editing',
+        style: { ...TREE_STYLE.label, display: 'flex', alignItems: 'center', gap: '2px' },
+      }, renderRenameEditor(h, editing, { ...(handlers.renameActions ?? {}), t }));
     }
 
     /** 编辑中的名称格：端点前缀保留，括号里换成输入框（UI §4.5 编辑态）。 */
@@ -21943,54 +23048,51 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 会话行的右键菜单：只剩「重命名」一项（关闭统一走右侧终端 tab 上的 ×）。
+     * 会话行的右键菜单：DSH Menu 样式——浮在指针旁的毛玻璃浮层（不再塞进行内），
+     * 只剩「重命名」一项，右侧标快捷键 F2（关闭统一走右侧终端 tab 上的 ×）。
      */
     function renderSessionMenu(h, node, handlers) {
       const shown = renameDisplayOf(node.session, null);
       const readOnly = handlers.readOnly === true;
       const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
       const canRename = !readOnly && canBeginRename(node.session, handlers.rename);
-      const menuItem = (key, label, enabled, onClick) => h('button', {
-        key,
-        type: 'button',
-        className: 'sh-tree-session-menu-item',
-        'data-sh-tree-session-menu-item': key,
-        disabled: !enabled,
-        style: {
-          display: 'block',
-          width: '100%',
-          padding: '4px 12px',
-          border: 'none',
-          background: 'transparent',
-          color: enabled ? 'var(--sh-text-1)' : 'var(--sh-text-3)',
-          cursor: enabled ? 'pointer' : 'not-allowed',
-          font: 'var(--sh-font-12)',
-          textAlign: 'left',
-        },
-        onClick: (event) => {
-          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
-          if (!enabled) return;
-          handlers.onSessionMenu(node.id);
-          onClick();
-        },
-      }, label);
+      const rawPoint = handlers.sessionMenuPoint !== null && typeof handlers.sessionMenuPoint === 'object'
+        && handlers.sessionMenuPoint.sessionId === node.id
+        ? handlers.sessionMenuPoint
+        : null;
+      const place = placeContextMenu(rawPoint, hoverViewport(), {
+        width: MENU_ESTIMATED_WIDTH,
+        height: MENU_ESTIMATED_HEIGHT,
+      });
       return h('div', {
         key: `${node.nodeKey}:session-menu`,
         className: 'sh-tree-session-menu',
         'data-sh-tree-session-menu': node.id,
+        role: 'menu',
+        ref: typeof handlers.menuRef === 'function' ? handlers.menuRef : undefined,
         style: {
-          // 行菜单挂在会话行下面，左边跟着该行的起点走。
-          marginLeft: handlers.shellTree === true ? '8px' : '36px',
-          background: 'var(--sh-bg-2)',
-          border: '1px solid var(--sh-border-2)',
-          borderRadius: '6px',
-          boxShadow: 'var(--sh-shadow-2)',
-          padding: '4px 0',
-          display: 'flex',
-          flexDirection: 'column',
+          left: `${place.left}px`,
+          top: `${place.top}px`,
+          maxHeight: `${place.maxHeight}px`,
         },
       },
-        menuItem('rename', t('renameMenu'), canRename, () => handlers.onRename(node.id, shown.name)));
+      h('button', {
+        key: 'rename',
+        type: 'button',
+        role: 'menuitem',
+        className: 'sh-tree-session-menu-item',
+        'data-sh-tree-session-menu-item': 'rename',
+        disabled: !canRename,
+        onClick: (event) => {
+          if (event !== null && typeof event === 'object' && typeof event.stopPropagation === 'function') event.stopPropagation();
+          if (!canRename) return;
+          handlers.onSessionMenu(node.id);
+          handlers.onRename(node.id, shown.name);
+        },
+      },
+      h('span', { key: 'icon', className: 'sh-tree-session-menu-icon', 'aria-hidden': true }, h(RenameGlyph, { size: 14 })),
+      h('span', { key: 'label', className: 'sh-tree-session-menu-label' }, t('renameMenu')),
+      h('span', { key: 'shortcut', className: 'sh-tree-session-menu-shortcut', 'aria-hidden': true }, 'F2')));
     }
 
 
@@ -22029,7 +23131,12 @@ window.__ModuleLoader__.load({
         onRetryToast: typeof handlers.onRetryToast === 'function' ? handlers.onRetryToast : null,
         // U28 收口：会话行 ⋯ 菜单（重命名 / 关闭会话）一次只开一份。
         sessionMenuId: handlers.sessionMenuId ?? null,
+        sessionMenuPoint: handlers.sessionMenuPoint ?? null,
         onSessionMenu: typeof handlers.onSessionMenu === 'function' ? handlers.onSessionMenu : noop,
+        menuRef: typeof handlers.menuRef === 'function' ? handlers.menuRef : null,
+        onHoverDismiss: typeof handlers.onHoverDismiss === 'function' ? handlers.onHoverDismiss : null,
+        onSessionHoverEnter: typeof handlers.onSessionHoverEnter === 'function' ? handlers.onSessionHoverEnter : null,
+        onSessionHoverLeave: typeof handlers.onSessionHoverLeave === 'function' ? handlers.onSessionHoverLeave : null,
         // U30：未分类 ⋯ 菜单与 P7 弹层的动作。
         onUncatMenu: typeof handlers.onUncatMenu === 'function' ? handlers.onUncatMenu : noop,
         onUncatCloseMenu: typeof handlers.onUncatCloseMenu === 'function' ? handlers.onUncatCloseMenu : noop,
@@ -22189,16 +23296,17 @@ window.__ModuleLoader__.load({
       for (const node of tree.flat) {
         if (node.type === 'session') {
           rows.push(renderSessionRow(h, node, bound));
-          // U28 收口 N1：⋯ 打开的行菜单（开着的那一份），紧跟在它的行下面。
+          // 行菜单浮在视口上（fixed），仍挂在树输出里随树重画。
           if (bound.sessionMenuId === node.id) rows.push(renderSessionMenu(h, node, bound));
           continue;
         }
         const classes = ['sh-tree-row', node.type === 'uncategorized' ? 'sh-tree-uncategorized' : 'sh-tree-project'];
         if (node.active) classes.push('sh-tree-selected');
         // 验收：未分组的图标与项目同一份文件夹素材（DSH 的文件夹标），不再用虚线框。
-        const projectIcon = h(ProjectGlyph, { size: 14 });
-        // 壳侧栏：DSH 的项目行只有一个 16px 槽——文件夹常驻，悬停换成展开三角（CSS 切显隐）；
-        // DSH 形态仍是「箭头 + 图标」两格。
+        // DSH 的文件夹有开/合两态，展开时换成打开态（folder-open）。
+        const projectIcon = h(ProjectGlyph, { size: 14, open: node.expanded === true });
+        // 壳侧栏：DSH 的项目行只有一个 16px 槽——文件夹常驻，悬停换成实心三角（CSS 切显隐）；
+        // 展开时三角旋转 90°。DSH 形态仍是「线框箭头 + 图标」两格。
         const projectLead = bound.shellTree
           ? h('span', { key: 'slot', className: 'sh-tree-slot', style: TREE_STYLE.slot },
             node.expandable
@@ -22207,17 +23315,28 @@ window.__ModuleLoader__.load({
                   key: 'chevron',
                   className: 'sh-tree-chevron',
                   style: TREE_STYLE.slotGlyph,
-                }, node.expanded ? h(ChevronGlyph, { size: 16 }) : h(ChevronRightGlyph, { size: 16 })),
+                }, h(TriangleRightGlyph, { size: 14 })),
                 h('span', {
                   key: 'folder',
                   className: 'sh-tree-folder',
+                  'data-sh-folder-active': node.childActive === true ? 'true' : 'false',
                   style: TREE_STYLE.slotGlyph,
-                }, h(ProjectGlyph, { size: 16 })),
+                }, h(ProjectGlyph, { size: 16, open: node.expanded === true })),
               ]
-              : h('span', { key: 'folder', className: 'sh-tree-folder', style: TREE_STYLE.slotGlyph }, h(ProjectGlyph, { size: 16 })))
+              : h('span', {
+                key: 'folder',
+                className: 'sh-tree-folder',
+                'data-sh-folder-active': node.childActive === true ? 'true' : 'false',
+                style: TREE_STYLE.slotGlyph,
+              }, h(ProjectGlyph, { size: 16, open: node.expanded === true })))
           : [
             h('span', { key: 'arrow', className: 'sh-tree-arrow', style: TREE_STYLE.arrow }, node.expandable ? (node.expanded ? h(ChevronGlyph, { size: 12 }) : h(ChevronRightGlyph, { size: 12 })) : null),
-            h('span', { key: 'icon', className: 'sh-tree-icon', style: TREE_STYLE.icon }, projectIcon),
+            h('span', {
+              key: 'icon',
+              className: 'sh-tree-icon',
+              'data-sh-folder-active': node.childActive === true ? 'true' : 'false',
+              style: TREE_STYLE.icon,
+            }, projectIcon),
           ];
         rows.push(rowButton(h, {
           node,
@@ -25214,10 +26333,14 @@ window.__ModuleLoader__.load({
         hostRunning: view.hostRunning,
         // U36 B9：壳里点树行 = 把该会话落成日志模型的当前会话（P2 立即切 pane / 渲染 xterm），
         // 写主机仍走树里那一条 `sessions.activate`，不新增第二条写入路径。
+        // 详情不再由点击展开（DSH 里是悬停浮窗，见 renderSessionHover），点行只负责切会话。
         onActivate: (sessionId, projection) => {
+          const openSession = () => (typeof logModel.openTab === 'function'
+            ? logModel.openTab(sessionId) !== false
+            : logModel.activateSession(sessionId) !== false);
           // 树读 /events，日志模型只读 RPC：会话由别的窗口 / 插件打开时两边会同不上步。
           // 点行先按模型现有记录激活。
-          if (logModel.activateSession(sessionId) !== false) return;
+          if (openSession()) return;
           // 模型还没有这条记录：用树上的投影补一次 attach（同一份会话 id / 项目 / 传输），
           // 否则刷新列表之前点行完全没反应。
           if (projection !== null && typeof projection === 'object' && typeof logModel.attachSession === 'function') {
@@ -25228,11 +26351,11 @@ window.__ModuleLoader__.load({
                 ? projection.projectKey
                 : (typeof projection.project === 'string' ? projection.project : ''),
             };
-            if (logModel.attachSession(raw) === true && logModel.activateSession(sessionId) !== false) return;
+            if (logModel.attachSession(raw) === true && openSession()) return;
           }
           // 兜底：刷新一次主机列表再激活（会话由别的窗口建出来时走这条）。
           void Promise.resolve(logModel.refreshSessions()).then(() => {
-            logModel.activateSession(sessionId);
+            openSession();
           });
         },
         // N3（U26 L2）：乐观 opening 行有渲染消费者（树内先画后确认）。
@@ -25242,6 +26365,14 @@ window.__ModuleLoader__.load({
         // 验收：树头的「新建会话」改用与 DSH 插件一致的内联草稿卡（挂在侧栏
         // `shell.sidebar.sheet` 槽），不再开独立居中弹窗。
         onNewSession: () => { logModel.newSession(); },
+        // 验收（DSH 悬停浮窗）：鼠标在会话行上停留后，在行右侧画只读的会话详情浮窗；
+        // 数据取日志模型里同一会话的投影（没有投影时仍显示名称/路径/时间）。
+        renderSessionHover: (node) => {
+          const card = Array.isArray(logSnapshot.sessionCards)
+            ? logSnapshot.sessionCards.find(item => item.kind === 'session' && item.sessionId === node.id) ?? null
+            : null;
+          return renderSessionHoverContent(t, card, node);
+        },
         // 0040：壳树头的「历史」入口 → 现有 P9 历史浏览器（与面板里的历史入口同一个模型方法）。
         // 只在壳槽传；DSH 的树头没有这个入口，行为不变。
         onHistory: () => logModel.openHistoryBrowser(),
@@ -25333,8 +26464,8 @@ window.__ModuleLoader__.load({
      * 验收：壳侧栏里的内联新建会话 / SSH 草稿卡（`shell.sidebar.sheet` → `#sh-sidebar-sheet-slot`）。
      *
      * 与 DSH 插件侧栏里的卡是同一份 `renderSessionCard`：端口选择会把稳定 ID 一并带进草稿，
-     * 不再像 P3 那样再要人填一遍。只渲染 `new-session` / `ssh-draft` 两种卡，已存在的会话
-     * 仍由树来画。
+     * 不再像 P3 那样再要人填一遍。这里只放草稿卡；会话详情改为悬停会话行时的只读浮窗
+     * （见 `ShellSidebarTreeSlot.renderSessionHover`），不再占用侧栏顶部。
      */
     function ShellSidebarSheets(props) {
       const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
@@ -25684,7 +26815,13 @@ window.__ModuleLoader__.load({
           if (typeof id !== 'string' || id === '') return;
           const height = Math.round(element.clientHeight);
           if (!(height > 0)) return;
-          logModel.setLogViewport(id, { scrollTop: Math.round(element.scrollTop), height });
+          // 宽度变化不产生 scroll：这里顺带量消息列的字符容量，长行才会按新宽度重折。
+          const metrics = measureLogMessageMetrics(element);
+          logModel.setLogViewport(id, {
+            scrollTop: Math.round(element.scrollTop),
+            height,
+            ...(metrics === null ? {} : { columns: metrics.columns, lineHeight: metrics.lineHeight }),
+          });
         });
         logResizeObserver.current = observer;
         if (observer !== null) {
@@ -25701,6 +26838,24 @@ window.__ModuleLoader__.load({
         for (const element of logRefs.current.values()) observer.observe(element);
         return undefined;
       }, [logSnapshot.panes, logSnapshot.layout]);
+      // 首行到达前没有消息单元格可量；首帧渲染后补量一次列宽，长行才会立刻按终端宽度
+      // 折行，而不是等到用户先滚一次。量到之后交给 ResizeObserver 管宽度变化。
+      useEffectSafe(() => {
+        for (const [id, element] of logRefs.current) {
+          const view = logSnapshot.sessions.find(item => item.id === id);
+          if (view === undefined || view.logColumns > 0) continue;
+          const height = Math.round(element.clientHeight);
+          if (!(height > 0)) continue;
+          const metrics = measureLogMessageMetrics(element);
+          if (metrics === null) continue;
+          logModel.setLogViewport(id, {
+            scrollTop: Math.round(element.scrollTop),
+            height,
+            columns: metrics.columns,
+            lineHeight: metrics.lineHeight,
+          });
+        }
+      }, [logSnapshot.sessions]);
       useEffectSafe(() => {
         const id = logSnapshot.activeSessionId;
         if (id === null) return undefined;

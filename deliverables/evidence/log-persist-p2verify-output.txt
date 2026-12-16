@@ -1,0 +1,111 @@
+================================================================
+P2 口径定点确认 —— 独立实测输出（本轮定点确认工人自跑，非开发者自报）
+脚本：log-persist-p2verify.mjs（与开发者 evidence4.mjs 不同源，自带 47 条断言）
+命令：node .p2verify/p2verify.mjs <repoRoot> <scratchDir>
+环境：Windows / NTFS / Node v24.15.0
+================================================================
+
+=== P2-1 场景 A：目标消失（2 行落盘 → 删目录 → 再写 1 行）===
+  写入器（删目录前）：linesAccepted=2 linesPersisted=2 linesLost=0
+  session.rejectedLines = 1
+  writer.linesLost      = 1
+  session.droppedLines  = 1
+  writer.linesRejected  = 1  writer.linesAccepted=2 writer.linesPersisted=2
+  [PASS] P2-1A session.rejectedLines === 1 — 实际 1
+  [PASS] P2-1A writer.linesLost === 1 — 实际 1
+  [PASS] P2-1A 两侧相等 — 1 vs 1
+  [PASS] P2-1A droppedLines === 1 — 实际 1
+
+=== P2-1 场景 B：队列溢出（写永不返回，灌到 8 MiB 硬上限）===
+  灌了 39 批后：
+  session.rejectedLines = 84000
+  writer.linesLost      = 84000
+  writer.linesRejected  = 8000
+  writer.linesAccepted  = 76000  writer.linesPersisted=0
+  session.droppedLines  = 84000
+  [PASS] P2-1B 首批触发溢出 — rejectedBatch=2000
+  [PASS] P2-1B session.rejectedLines === writer.linesLost — 84000 vs 84000
+  [PASS] P2-1B 首批时两侧都是 78000 — 78000 / 78000
+  [PASS] P2-1B 含后续批次时两侧仍相等（84000） — 84000 / 84000
+  注：84000 = 78000 + 3 批后续 × 2000。为验证「溢出之后被拒的批次由会话侧补记
+      也仍然相等」，脚本在首批溢出后又灌了 3 批；扣掉这 3 批即开发者自报的
+      78000 对 78000。只灌到首批溢出时是 78000 对 78000。
+
+=== P2-2 flush 超时 details（3 行，写永不返回，drainTimeoutMs=1000）===
+  error.code = logs/drain-timeout
+  details = {"drainTimeoutMs":1000,"pendingLines":3,"linesLost":3}
+  Object.keys(details) = ["drainTimeoutMs","pendingLines","linesLost"]
+  实际耗时 = 1001 ms   writer.linesLost = 3
+  [PASS] P2-2 code === logs/drain-timeout — logs/drain-timeout
+  [PASS] P2-2 details.pendingLines === 3 — 3
+  [PASS] P2-2 details.linesLost === 3 — 3
+  [PASS] P2-2 pendingLines === linesLost
+  [PASS] P2-2 details.queuedLines === undefined — undefined
+  [PASS] P2-2 details.drainTimeoutMs === 1000 — 1000
+  [PASS] P2-2 键集合正好三个 — ["drainTimeoutMs","linesLost","pendingLines"]
+  [PASS] P2-2 writer.linesLost === 3 — 3
+  [PASS] P2-2 耗时 >= 1000 且 < 3000 — 1001 ms
+
+=== P2-3 小页（maxBytes=16，两行各 200 B 文本）===
+  磁盘文件总字节 = 476  第 1 行 = 238 B  第 2 行 = 238 B
+  maxBytes=16 → 返回 238 B  nextOffsetBytes=238  eof=false  badLines=0
+  [PASS] P2-3 第一页 === 第一整行（逐字节） — 238 B
+  [PASS] P2-3 第一页 238 B — 238 B
+  [PASS] P2-3 nextOffsetBytes === 238 — 238
+  [PASS] P2-3 不是 64 KiB（< 1024） — 238 B
+  [PASS] P2-3 第一页 eof === false — false
+  第二页 → 238 B  eof=true
+  [PASS] P2-3 第二页 === 第二整行 — 238 B
+  [PASS] P2-3 第二页 238 B — 238 B
+  [PASS] P2-3 第二页 eof === true — true
+  [PASS] P2-3 maxBytes=1 也只返回一整行
+
+=== 回归 1：默认设置 ===
+  archive 实例默认值 = {"retentionDays":3,"fsyncIntervalMs":1000,"maxProjectBytes":2147483648,"compressOnClose":true,"pruneIntervalMs":3600000}
+  resolveLogArchiveSettings() = {"retentionDays":3,"fsyncIntervalMs":1000,"maxProjectBytes":2147483648,"compressOnClose":true,"pruneIntervalMs":3600000,"drainTimeoutMs":5000,"warnings":[]}
+  drainTimeoutMs（无实例 getter，用 resolveLogArchiveSettings 空环境观测）= 5000
+  [PASS] 默认值五项逐项相等（实例 getter）
+  [PASS] 默认值六项逐项相等（resolveLogArchiveSettings 空环境）
+  [PASS] drainTimeoutMs 默认 5000 — 5000
+
+=== 回归 2：prune/read 的 projectKey 作用域（RPC 无上下文 / 伪造 projectKey）===
+  无上下文 prune（无 resolver）: {"ok":false,"error":{"code":"session/scope-required",...}}
+  [PASS] 作用域：无上下文 prune（无 resolver） 被拒
+  伪造 projectKey prune: {"ok":false,"error":{"code":"session/scope-required",...}}
+  [PASS] 作用域：伪造 projectKey prune 被拒
+  伪造 projectKey prune（resolver 推不出）: {"ok":false,"error":{"code":"session/scope-required",...}}
+  [PASS] 作用域：伪造 projectKey prune（resolver 推不出） 被拒
+  无上下文 read（无 resolver）: {"ok":false,"error":{"code":"session/scope-required",...}}
+  [PASS] 作用域：无上下文 read（无 resolver） 被拒
+  伪造 projectKey read: {"ok":false,"error":{"code":"session/scope-required",...}}
+  [PASS] 作用域：伪造 projectKey read 被拒
+  伪造 projectKey read（resolver 推不出）: {"ok":false,"error":{"code":"session/scope-required",...}}
+  [PASS] 作用域：伪造 projectKey read（resolver 推不出） 被拒
+  dshSessionId 但推不出项目: {"ok":false,"error":{"code":"session/scope-required","message":"cannot resolve a project for DSH session dsh-x"}}
+  [PASS] 作用域：dshSessionId 但推不出项目 被拒
+  [PASS] 作用域：目标目录原封不动 — scope-1 → scope-1
+
+=== 回归 3：drain-timeout 仍可触发（close 路径）===
+  onFailure = {"code":"logs/drain-timeout","message":"drain timed out after 1000ms","lostLines":2}  耗时 = 1005 ms  drainTimedOut=true
+  [PASS] 回归：close 触发 logs/drain-timeout
+  [PASS] 回归：drainTimedOut 标记为 true
+  [PASS] 回归：close 有界（1000ms 配置，实测 < 4000ms） — 1005 ms
+
+=== 回归 4：写队列硬上限仍拒绝，且只告警一次 ===
+  failures = logs/queue-overflow
+  linesAccepted=78000 linesRejected=82000 linesLost=160000 queuedBytes=8360710
+  [PASS] 回归：队列上限真的拒绝（linesRejected > 0） — 82000
+  [PASS] 回归：overflow 告警只发一次 — 发了 1 次
+  告警快照 lostLines = 80000；之后又拒了 80000 行（不再上报，符合「只告警一次」）
+  [PASS] 回归：告警快照 + 后续被拒行 = 当前 linesLost — 80000 + 80000 vs 160000
+
+=== 回归 5：坏行分页（未压缩 / 压缩 两条路径逐字节相等）===
+  压缩目录内容 = lines.ndjson.gz,lines.ndjson.gz.index.json,meta.json
+  未压缩：1690 B  badLines=2
+  压缩：  1690 B  badLines=2
+  [PASS] 回归：压缩路径确实产出 .gz
+  [PASS] 回归：两条路径逐字节相等
+  [PASS] 回归：两条路径坏行计数相等且为 2 — 2 / 2
+  [PASS] 回归：好行全部保留（20 条） — 21
+
+=== 汇总：47/47 通过，失败 0 ===

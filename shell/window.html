@@ -59,7 +59,23 @@
       --sh-focus: rgba(122,170,255,.55);
       --sh-scrim: rgba(0,0,0,.50);
       --sh-interactive-hover: rgba(255,255,255,.08);
-      --sh-interactive-selected: rgba(255,255,255,.12);
+      --sh-hovercard-bg: #2C2C2E;
+      --sh-hovercard-text-1: #FFFFFF;
+      --sh-hovercard-text-2: #CFD3D6;
+      --sh-hovercard-text-3: #ADB2B8;
+      --sh-hovercard-shadow: 0 0 1px 0 rgba(0,0,0,.2), 0 0 4px 0 rgba(0,0,0,.02), 0 12px 32px 0 rgba(0,0,0,.08);
+      --sh-hovercard-divider: rgba(255,255,255,.12);
+      --sh-hovercard-dot-done: #22C55E;
+      --sh-hovercard-dot-warn: #F59E0B;
+      --sh-hovercard-dot-error: #F25A5A;
+      --sh-hovercard-dot-idle: #545557;
+      --sh-menu-fill: rgba(48,49,54,.64);
+      --sh-menu-backdrop-filter: blur(40px) saturate(150%);
+      --sh-menu-elevation: 0 0 0 .5px var(--sh-border-3), 0 3px 8px 0 rgba(0,0,0,.04), 0 0 20px 0 rgba(0,0,0,.05);
+      --sh-menu-label: #F9FAFB;
+      --sh-menu-icon: #EBEEF2;
+      --sh-menu-shortcut: #81858C;
+      --sh-menu-hover-bg: rgba(255,255,255,.08);
       --sh-font-14: 400 14px/20px var(--sh-font-ui);
       --sh-font-brand: 600 18px/24px var(--sh-font-ui);
       --sh-font-11: 500 11px/14px var(--sh-font-ui);
@@ -117,6 +133,8 @@
       --sh-icon-3: 16px;
       --sh-control-h: 28px;
       --sh-z-menu: 20;
+      --sh-z-hovercard: 25;
+      --sh-z-context-menu: 28;
       --sh-z-dialog: 30;
       --sh-z-toast: 40;
     }
@@ -161,7 +179,14 @@
       --sh-focus: rgba(37,99,235,.55);
       --sh-scrim: rgba(0,0,0,.32);
       --sh-interactive-hover: rgba(15,23,42,.06);
-      --sh-interactive-selected: rgba(15,23,42,.09);
+      --sh-hovercard-dot-error: #EC1313;
+      --sh-hovercard-dot-idle: #D4D4D4;
+      --sh-menu-fill: rgba(252,253,254,.7);
+      --sh-menu-elevation: 0 0 0 .5px var(--sh-border-1), 0 3px 8px 0 rgba(0,0,0,.04), 0 0 20px 0 rgba(0,0,0,.05);
+      --sh-menu-label: #0F1115;
+      --sh-menu-icon: #353638;
+      --sh-menu-shortcut: #ADB2B8;
+      --sh-menu-hover-bg: rgba(38,49,72,.06);
       --sh-elevation-soft: 0 0 0 .5px var(--sh-border-3), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03);
       --sh-elevation-panel: 0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02);
       --sh-elevation-prominent: 0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.04), 0 0 20px rgba(0,0,0,.05);
@@ -410,11 +435,25 @@
     .sh-tree-empty-new { display: none; }
     /* 侧栏树 1:1 对齐 DSH（`ui-workspace/rows/Rows.module.css`）：行 32px、圆角 12、
        行间 2px、悬停/选中 8% 白、行内不画强调竖条。
-       背景写在类上而不是行内，悬停才盖得住（行内样式的 background 优先级更高）。 */
-    .sh-sidebar .sh-tree-row { border-radius: var(--sh-radius-4); box-sizing: border-box; }
+       背景写在类上而不是行内，悬停才盖得住（行内样式的 background 优先级更高）。
+       3px 透明 border + padding-box 是 DSH 的 paint inset：底色从边框内侧开始画，
+       内容位置不变；选中和 hover 用同一个底色。 */
+    .sh-sidebar .sh-tree-row {
+      border-radius: var(--sh-radius-4);
+      box-sizing: border-box;
+      border-inline: 3px solid transparent;
+      background-clip: padding-box;
+    }
     .sh-sidebar .sh-tree-row + .sh-tree-row { margin-top: var(--sh-space-1); }
     .sh-sidebar .sh-tree-row:hover { background-color: var(--sh-interactive-hover); }
-    .sh-sidebar .sh-tree-row.sh-tree-selected { background-color: var(--sh-interactive-selected); }
+    .sh-sidebar .sh-tree-row.sh-tree-selected { background-color: var(--sh-interactive-hover); }
+    /* 项目行右侧的数量/⋯：DSH 只在悬停（或键盘焦点）时出现，不占常驻视觉。 */
+    .sh-sidebar .sh-tree-row .sh-tree-count,
+    .sh-sidebar .sh-tree-row .sh-tree-menu { display: none; }
+    .sh-sidebar .sh-tree-row:hover .sh-tree-count,
+    .sh-sidebar .sh-tree-row:hover .sh-tree-menu,
+    .sh-sidebar .sh-tree-row:focus-within .sh-tree-count,
+    .sh-sidebar .sh-tree-row:focus-within .sh-tree-menu { display: inline-flex; }
     /* 验收（拖动排序）：拖动行淡出，落点上方一条强调线（DSH 的插入位预览）。 */
     .sh-sidebar .sh-tree-row.sh-tree-dragging { opacity: .45; }
     .sh-sidebar .sh-tree-row.sh-tree-drop-target { box-shadow: inset 0 2px 0 var(--sh-accent); }
@@ -423,10 +462,17 @@
     /* 树头图标键（历史 / 新建）：DSH 段头右侧 28×28 的图标按钮。 */
     .sh-sidebar .sh-tree-head-btn { border-radius: var(--sh-radius-3); background: transparent; transition: background var(--sh-dur-1) var(--sh-ease-out), color var(--sh-dur-1) var(--sh-ease-out); }
     .sh-sidebar .sh-tree-head-btn:hover:not(:disabled) { background: var(--sh-interactive-hover); color: var(--sh-text-1); }
-    /* DSH 项目行：文件夹图标常驻，悬停才换成展开三角（同一个 16px 槽位）。 */
+    /* DSH 项目行：文件夹图标常驻（展开时是打开态），悬停才换成实心三角；
+       展开时三角旋转 90°（150ms），与 DSH 的 `.arrowOpen` 同款。 */
+    .sh-sidebar .sh-tree-folder { display: inline-flex; align-items: center; justify-content: center; }
     .sh-sidebar .sh-tree-chevron { display: none; }
-    .sh-sidebar .sh-tree-row:hover .sh-tree-chevron { display: inline-flex; }
+    .sh-sidebar .sh-tree-chevron svg { transition: transform 150ms var(--sh-ease-in-out); }
+    .sh-sidebar .sh-tree-row[aria-expanded="true"] .sh-tree-chevron svg { transform: rotate(90deg); }
+    .sh-sidebar .sh-tree-row:hover .sh-tree-chevron { display: inline-flex; align-items: center; justify-content: center; }
     .sh-sidebar .sh-tree-row:hover .sh-tree-folder { display: none; }
+    /* 选中的会话在哪个项目里，那个项目行的文件夹图标亮成 accent 蓝（DSH 同款）。 */
+    .sh-sidebar .sh-tree-folder[data-sh-folder-active="true"],
+    .sh-sidebar .sh-tree-icon[data-sh-folder-active="true"] { color: var(--sh-accent); }
     /* 主机状态徽标（主任验收：绿点改成带文字的徽标）。底色/文字随状态换：
        连接成功绿、启动与重连琥珀、异常红、已停止灰。 */
     .sh-chip {
@@ -491,6 +537,169 @@
     .sh-sidebar-sheet { flex: none; max-height: 60%; overflow-x: hidden; overflow-y: auto; }
     .sh-sidebar-sheet:empty { display: none; }
     .sh-sidebar-cards { display: flex; flex-direction: column; gap: var(--sh-space-4); padding-bottom: var(--sh-space-4); }
+    /* 会话悬停详情浮窗：1:1 对齐 DSH `HoverCard`（244px 宽、12/16 内边距、16px 圆角、
+       深色面在深浅主题下不变；只读，没有任何可操作控件）。位置由 JS 按视口回退计算。 */
+    .sh-hovercard {
+      position: fixed;
+      z-index: var(--sh-z-hovercard);
+      box-sizing: border-box;
+      width: 244px;
+      padding: 12px 16px;
+      border-radius: var(--sh-radius-5);
+      background: var(--sh-hovercard-bg);
+      box-shadow: var(--sh-hovercard-shadow);
+      color: var(--sh-hovercard-text-1);
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    .sh-hovercard-content { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .sh-hovercard-title {
+      font: 400 14px/20px var(--sh-font-ui);
+      color: var(--sh-hovercard-text-1);
+      overflow-wrap: break-word;
+    }
+    .sh-hovercard-path {
+      font: 400 12px/16px var(--sh-font-ui);
+      color: var(--sh-hovercard-text-2);
+      word-break: break-all;
+    }
+    .sh-hovercard-time {
+      font: 400 12px/16px var(--sh-font-ui);
+      color: var(--sh-hovercard-text-2);
+    }
+    .sh-hovercard-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font: 400 12px/20px var(--sh-font-ui);
+      color: var(--sh-hovercard-text-3);
+    }
+    .sh-hovercard-dot {
+      position: relative;
+      display: inline-block;
+      flex: none;
+      width: 10px;
+      height: 10px;
+      color: var(--sh-hovercard-dot-idle);
+    }
+    .sh-hovercard-dot::after {
+      content: '';
+      position: absolute;
+      inset: 20%;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .sh-hovercard-dot[data-state="done"] { color: var(--sh-hovercard-dot-done); }
+    .sh-hovercard-dot[data-state="warning"] { color: var(--sh-hovercard-dot-warn); }
+    .sh-hovercard-dot[data-state="error"] { color: var(--sh-hovercard-dot-error); }
+    .sh-hovercard-dot[data-state="idle"] { color: var(--sh-hovercard-dot-idle); }
+    .sh-hovercard-details {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 8px;
+      border-top: var(--sh-hairline) solid var(--sh-hovercard-divider);
+    }
+    .sh-hovercard-detail {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      font: 400 12px/16px var(--sh-font-ui);
+    }
+    .sh-hovercard-detail-label { flex: none; color: var(--sh-hovercard-text-3); }
+    .sh-hovercard-detail-value {
+      min-width: 0;
+      color: var(--sh-hovercard-text-2);
+      text-align: right;
+      overflow-wrap: anywhere;
+    }
+    .sh-hovercard-note {
+      font: 400 12px/16px var(--sh-font-ui);
+      color: var(--sh-hovercard-dot-warn);
+      overflow-wrap: anywhere;
+    }
+    .sh-hovercard-error {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font: 400 12px/16px var(--sh-font-ui);
+      color: var(--sh-hovercard-dot-error);
+      overflow-wrap: anywhere;
+    }
+    .sh-hovercard-error-title { font-weight: 500; }
+    /* 会话行右键菜单：1:1 对齐 DSH `MenuSurface` / `MenuRow`——半透明模糊面、0.5px 描边投影、
+       16px 圆角、行高 34px、12px 行圆角、13/20 标签 + 14px 描边图标 + 11/16 快捷键提示。 */
+    .sh-tree-session-menu {
+      position: fixed;
+      z-index: var(--sh-z-context-menu);
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      width: max-content;
+      min-width: min(144px, calc(100vw - 24px));
+      max-width: min(360px, calc(100vw - 24px));
+      padding: 4px;
+      border: 0;
+      border-radius: var(--sh-radius-5);
+      background: var(--sh-menu-fill);
+      -webkit-backdrop-filter: var(--sh-menu-backdrop-filter);
+      backdrop-filter: var(--sh-menu-backdrop-filter);
+      box-shadow: var(--sh-menu-elevation);
+      color: var(--sh-menu-label);
+      overflow-x: hidden;
+      overflow-y: auto;
+      animation: sh-menu-in 40ms ease-out;
+    }
+    @keyframes sh-menu-in {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+    .sh-tree-session-menu-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+      min-height: 34px;
+      padding: 6px 8px;
+      border: none;
+      border-radius: var(--sh-radius-4);
+      background: transparent;
+      cursor: pointer;
+      font: 400 13px/20px var(--sh-font-ui);
+      color: var(--sh-menu-label);
+      text-align: left;
+    }
+    .sh-tree-session-menu-item:hover:not(:disabled) { background: var(--sh-menu-hover-bg); }
+    .sh-tree-session-menu-item:disabled { opacity: .4; cursor: not-allowed; }
+    .sh-tree-session-menu-item:focus-visible { outline: 2px solid var(--sh-focus); outline-offset: -2px; }
+    .sh-tree-session-menu-icon {
+      display: inline-flex;
+      flex: none;
+      width: 14px;
+      height: 14px;
+      align-items: center;
+      justify-content: center;
+      color: var(--sh-menu-icon);
+    }
+    .sh-tree-session-menu-icon svg { display: block; }
+    .sh-tree-session-menu-label {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .sh-tree-session-menu-shortcut {
+      flex: none;
+      color: var(--sh-menu-shortcut);
+      font: 400 11px/16px var(--sh-font-ui);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .sh-tree-session-menu { animation: none; }
+    }
     /* 树自身在壳侧栏里填满宽度；横向滚动条只可能来自固定树宽，这里不给它出现的机会。 */
     .sh-sidebar-body { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; }
     /* 验收：布局三键落在侧栏底部，与设备入口同一行靠右；不再单独占一行。 */

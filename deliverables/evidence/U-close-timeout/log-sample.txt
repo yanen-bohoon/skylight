@@ -1,0 +1,7 @@
+# Node 控制台原始输出（stdout）
+CLOSE {"ok":false,"error":{"code":"session/close-timeout","message":"串口关闭超时：驱动仍握有串口句柄，这次断开没有真正完成。请稍后再试一次；仍然失败请重新插拔设备或重启宿主。","details":{"cause":"SessionClosePending"}}}
+OPEN  {"ok":false,"error":{"code":"session/open-failed","message":"Opening COM19: Access denied","details":{"cause":"PortOpenFailed"}}}
+
+# 日志行（stderr，console.warn）
+[serial-log] session/close failed: code=session/close-timeout cause=SessionClosePending
+[serial-log] session/open failed: code=session/open-failed cause=PortOpenFailed

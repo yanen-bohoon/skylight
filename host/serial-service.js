@@ -55,13 +55,17 @@ function publicStateFields(sessionType, internal) {
   return { state: publicStateOf(sessionType, internal), presence: presenceOf(sessionType, internal) };
 }
 
-function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, createdAt } = {}, now = Date.now()) {
+function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, createdAt, agent } = {}, now = Date.now()) {
   const meta = {};
   if (channel === 'panel' || channel === 'cli' || channel === 'tool') {
     meta.origin = originForChannel(channel);
   } else if (origin === 'ai' || origin === 'human') {
     meta.origin = origin;
   }
+  // 来源身份：令牌记录 / 工具调用方提交的 agent 名原样存进注册表，由投影带回界面。
+  // 以前这里丢弃了它，所有 agent 开的会话都只能显示成 ai（无法区分 codex / claude / dsh）。
+  const agentName = cleanName(agent);
+  if (agentName !== null) meta.agent = agentName;
   if (typeof dshSessionId === 'string' && dshSessionId.trim() !== '') meta.dshSessionId = dshSessionId.trim();
   if (typeof projectKey === 'string' && projectKey.trim() !== '') meta.projectKey = projectKey.trim();
   // `openedAt` 只能是登记那一刻的主机时钟（§3.1）：没有调用方给 createdAt 时就地补一次，
@@ -746,6 +750,7 @@ export class SerialLogService {
     projectKey,
     createdAt,
     name,
+    agent,
     scope,
   } = {}) {
     if (presencePolicy !== undefined && presencePolicy !== 'strict' && presencePolicy !== 'intermittent') {
@@ -889,6 +894,7 @@ export class SerialLogService {
       dshSessionId,
       projectKey: this.#projectKeyOf(projectKey, dshSessionId),
       createdAt,
+      agent,
     }, this.#now);
     this.#registry.add({
       id: sessionId,
@@ -1052,6 +1058,7 @@ export class SerialLogService {
         dshSessionId: scope?.dshSessionId ?? options.dshSessionId,
         projectKey: scope?.projectKey,
         createdAt: options.createdAt,
+        agent: options.agent,
       }, this.#now),
     });
     // 打开方给的名字存进注册表（§3.5 存储值是 1–40），投影与改名读同一份；

@@ -287,6 +287,8 @@ test('ssh_terminal open: forwards only supplied options plus the caller scope an
     host: 'example.com',
     user: 'alice',
     channel: 'tool',
+    // 工具提交的来源名落进会话投影（壳里徽标显示 dsh，而不是 ai）。
+    agent: 'dsh',
     scope,
   }]);
   assert.deepEqual(minimal.session, {
@@ -319,6 +321,7 @@ test('ssh_terminal open: forwards only supplied options plus the caller scope an
     cols: 100,
     rows: 40,
     channel: 'tool',
+    agent: 'dsh',
     scope,
   }]);
 });

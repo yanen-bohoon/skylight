@@ -156,6 +156,12 @@ export class SerialLogModel {
   #closedTabIds = new Set();
   #activeSessionId = null;
   #activeCardId = null;
+  /**
+   * 壳侧栏「点会话行同时打开详细参数」的那张卡。与 expandedId 分开：插件版的
+   * rail 卡片可以因别的原因展开，只有树行点击才把这个字段点亮，壳的 sheet 槽
+   * 才把会话卡放进来。收起卡片或会话消失时它随之失效。
+   */
+  #detailsSessionId = null;
   #cardLayout = null;
   #historyBrowserModel = null;
   #layout = 'single';
@@ -1118,6 +1124,8 @@ export class SerialLogModel {
       get logScrollTop() { return viewport.scrollTop; },
       get logViewportHeight() { return viewport.viewportHeight; },
       get logRowHeight() { return viewport.rowHeight; },
+      get logColumns() { return viewport.columns; },
+      get logLineHeight() { return viewport.lineHeight; },
       get logTrimToken() { return viewport.trimToken; },
       get logFollow() { return viewport.follow; },
       // 两个数分开存：`droppedLines` 只表示真丢，`archivedLines` 只表示可从
@@ -3057,6 +3065,7 @@ toggleSession = (cardId) => {
     if (card.expanded) {
       this.#cardLayout.expandedId = null;
       this.#activeCardId = this.#activeSessionId;
+      if (this.#detailsSessionId === card.sessionId) this.#detailsSessionId = null;
       this.#publish();
       return;
     }
@@ -3087,6 +3096,10 @@ toggleSession = (cardId) => {
     if (this.#disposed || typeof sessionId !== 'string') return false;
     const record = this.#sessions.get(sessionId);
     if (record === undefined) return false;
+    if (this.#detailsSessionId !== null && this.#detailsSessionId !== sessionId) {
+      // 切到别的终端：上一条会话的详细参数不再跟着走（树行点击会经 openTab 重新打开）。
+      this.#detailsSessionId = null;
+    }
     if (options.ensureTab !== false) {
       this.#closedTabIds.delete(sessionId);
       if (!this.#tabs.includes(sessionId)) this.#tabs.push(sessionId);
@@ -3110,6 +3123,8 @@ toggleSession = (cardId) => {
     this.#activeCardId = sessionId;
     this.#cardLayout.expandedId = sessionId;
     this.#cardLayout.touched = true;
+    // 壳的树行点击走这里：右侧终端打开的同时，侧栏展开这张会话卡的详细参数。
+    this.#detailsSessionId = sessionId;
     this.#recomputeSplit();
     this.#publish();
     return true;
@@ -4828,6 +4843,10 @@ toggleSession = (cardId) => {
       archiveView: this.#archiveView,
       activeSessionId: this.#activeSessionId,
       activeCardId: this.#activeCardId,
+      // 只在会话还活着时暴露；会话关掉后壳的 sheet 槽自然不再渲染那张卡。
+      detailsSessionId: this.#detailsSessionId !== null && this.#sessions.has(this.#detailsSessionId)
+        ? this.#detailsSessionId
+        : null,
       tabs: Object.freeze([...this.#tabs]),
       panes: Object.freeze(panes),
       layout: this.#layout,

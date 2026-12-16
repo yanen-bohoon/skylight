@@ -65,7 +65,25 @@ export const SHELL_TOKENS = Object.freeze({
   /* 侧栏行/段头的悬停与选中底：DSH `interactive-bg-hover`（8% 白），比 bg-3 更轻。 */
   '--sh-interactive-hover': 'rgba(255,255,255,.08)',
   /* 选中会话行：DSH `interactive-bg-selected` 一档（比悬停实，不抢强调色）。 */
-  '--sh-interactive-selected': 'rgba(255,255,255,.12)',
+  /* 会话悬停详情浮窗（DSH HoverCard）：深色面在深浅主题下都不变；状态点按 DSH StateDot。 */
+  '--sh-hovercard-bg': '#2C2C2E',
+  '--sh-hovercard-text-1': '#FFFFFF',
+  '--sh-hovercard-text-2': '#CFD3D6',
+  '--sh-hovercard-text-3': '#ADB2B8',
+  '--sh-hovercard-shadow': '0 0 1px 0 rgba(0,0,0,.2), 0 0 4px 0 rgba(0,0,0,.02), 0 12px 32px 0 rgba(0,0,0,.08)',
+  '--sh-hovercard-divider': 'rgba(255,255,255,.12)',
+  '--sh-hovercard-dot-done': '#22C55E',
+  '--sh-hovercard-dot-warn': '#F59E0B',
+  '--sh-hovercard-dot-error': '#F25A5A',
+  '--sh-hovercard-dot-idle': '#545557',
+  /* 会话行右键菜单（DSH MenuSurface / Menu）：半透明模糊面 + elevation-prominent。 */
+  '--sh-menu-fill': 'rgba(48,49,54,.64)',
+  '--sh-menu-backdrop-filter': 'blur(40px) saturate(150%)',
+  '--sh-menu-elevation': '0 0 0 .5px var(--sh-border-3), 0 3px 8px 0 rgba(0,0,0,.04), 0 0 20px 0 rgba(0,0,0,.05)',
+  '--sh-menu-label': '#F9FAFB',
+  '--sh-menu-icon': '#EBEEF2',
+  '--sh-menu-shortcut': '#81858C',
+  '--sh-menu-hover-bg': 'rgba(255,255,255,.08)',
 
   /* §7.2 字号阶梯（复合 `font` 值，含字族引用）。strong 统一 500，11px 行高 14。 */
   /* 2026-12-15 侧栏 1:1 对齐 DSH：行文字 14/20 常规，品牌 18/24 常规 + .04em 字距。 */
@@ -134,6 +152,8 @@ export const SHELL_TOKENS = Object.freeze({
   '--sh-icon-3': '16px',
   '--sh-control-h': '28px',
   '--sh-z-menu': '20',
+  '--sh-z-hovercard': '25',
+  '--sh-z-context-menu': '28',
   '--sh-z-dialog': '30',
   '--sh-z-toast': '40',
 });
@@ -187,7 +207,16 @@ export const SHELL_LIGHT_TOKENS = Object.freeze({
   '--sh-focus': 'rgba(37,99,235,.55)',
   '--sh-scrim': 'rgba(0,0,0,.32)',
   '--sh-interactive-hover': 'rgba(15,23,42,.06)',
-  '--sh-interactive-selected': 'rgba(15,23,42,.09)',
+  /* 悬停详情浮窗面与文字保持深色（DSH 同口径），只换状态点色。 */
+  '--sh-hovercard-dot-error': '#EC1313',
+  '--sh-hovercard-dot-idle': '#D4D4D4',
+  /* 右键菜单：DSH 浅色半透明面与标签/图标/快捷键色。 */
+  '--sh-menu-fill': 'rgba(252,253,254,.7)',
+  '--sh-menu-elevation': '0 0 0 .5px var(--sh-border-1), 0 3px 8px 0 rgba(0,0,0,.04), 0 0 20px 0 rgba(0,0,0,.05)',
+  '--sh-menu-label': '#0F1115',
+  '--sh-menu-icon': '#353638',
+  '--sh-menu-shortcut': '#ADB2B8',
+  '--sh-menu-hover-bg': 'rgba(38,49,72,.06)',
   /* 浅色 elevation 的描边用 border-l3（DSH 同口径），阴影仍取 3%–5%。 */
   '--sh-elevation-soft': '0 0 0 .5px var(--sh-border-3), 0 4px 16px rgba(0,0,0,.03), 0 0 24px rgba(0,0,0,.03)',
   '--sh-elevation-panel': '0 0 0 .5px var(--sh-border-3), 0 3px 8px rgba(0,0,0,.03), 0 0 16px rgba(0,0,0,.02)',

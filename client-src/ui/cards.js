@@ -2,8 +2,10 @@
 //
 // Cards are pure renders over `snapshot` plus the model they are handed; the
 // drag handlers close over the model but never hold state of their own.
+import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { BAUD_RATES, DEFAULT_PRESENCE_POLICY, SSH_AUTH_MODES, SSH_DEFAULT_PORT, SSH_PORT_MAX, SSH_PORT_MIN } from '../lib/model-constants.js';
 import { ABSENCE_TIMEOUT_CHOICES_MS, normalizePresencePolicy, sshKeyStatusLabelKey } from '../lib/model-normalizers.js';
+import { textValue } from '../lib/values.js';
 import { ChevronGlyph, LayoutGlyph, PanelChevronGlyph, RefreshGlyph, SendGlyph, SerialLogIcon, SettingsGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, dotClassForState, formatPresenceDuration, kindLabel, presenceStatusBits, sanitizeId, tagClassForState, tagKeyForState } from './log-view.js';
 
@@ -981,6 +983,11 @@ function originLabel(t, origin) {
   return origin === 'ai' ? t('originAi') : (origin === 'human' ? t('originHuman') : t('originUnknown'));
 }
 
+/** 浮窗详情里的“来源”只写真实的发起方（Agent / Human），来源不明就不占一行。 */
+function knownOriginLabel(t, origin) {
+  return origin === 'ai' || origin === 'human' ? originLabel(t, origin) : '';
+}
+
 function originTitle(t, origin, dshSessionId) {
   const label = origin === 'ai' ? t('originAiTitle') : (origin === 'human' ? t('originHumanTitle') : t('originUnknown'));
   return dshSessionId ? `${label} · DSH ${dshSessionId}` : label;
@@ -995,4 +1002,157 @@ export function deviceTitleForSerial(entry) {
   if (vidPid !== null) return `USB ${vidPid[1].toUpperCase()}:${vidPid[2].toUpperCase()}`;
   if (name !== '') return name;
   return stableId || entry.label || '';
+}
+
+/**
+ * 会话行悬停浮窗（对齐 DSH `HoverCard` + `SessionHoverContent`）。
+ * 只读：标题 / 项目路径 / 打开时间 / 状态点行 + 本壳会话详情字段；没有任何按钮、输入框或开关。
+ */
+export function relativeTimeLabel(t, at, now = Date.now()) {
+  const stamp = typeof at === 'number' ? at : (typeof at === 'string' && at !== '' ? Date.parse(at) : NaN);
+  if (!Number.isFinite(stamp)) return '';
+  const base = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+  const diff = Math.max(0, base - stamp);
+  const minute = 60 * 1000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  if (diff < minute) return t('timeNow');
+  if (diff < hour) return t('timeAgo', { t: t('timeMinutes', { n: Math.floor(diff / minute) }) });
+  if (diff < day) return t('timeAgo', { t: t('timeHours', { n: Math.floor(diff / hour) }) });
+  if (diff < 30 * day) return t('timeAgo', { t: t('timeDays', { n: Math.floor(diff / day) }) });
+  if (diff < 365 * day) return t('timeAgo', { t: t('timeMonths', { n: Math.floor(diff / (30 * day)) }) });
+  return t('timeAgo', { t: t('timeYears', { n: Math.floor(diff / (365 * day)) }) });
+}
+
+const HOVER_DOT_BY_STATE = Object.freeze({
+  connected: 'done',
+  open: 'done',
+  connecting: 'warning',
+  opening: 'warning',
+  reconnecting: 'warning',
+  'waiting-device': 'warning',
+  ambiguous: 'warning',
+  flashing: 'warning',
+  resuming: 'warning',
+  disconnecting: 'idle',
+  closing: 'idle',
+  disconnected: 'idle',
+  closed: 'idle',
+  error: 'error',
+});
+
+const HOVER_NODE_STATE_LABEL = Object.freeze({
+  open: 'stateConnected',
+  opening: 'stateConnecting',
+  closing: 'stateDisconnecting',
+  error: 'stateError',
+  closed: 'stateDisconnected',
+});
+
+function hoverStatusRows(t, card, node) {
+  const rows = [];
+  if (card !== null) {
+    const state = textValue(card.state);
+    rows.push({
+      key: 'state',
+      dot: HOVER_DOT_BY_STATE[state] ?? 'idle',
+      label: state === '' ? t('stateIdle') : t(tagKeyForState(state)),
+    });
+    if (card.external === true) rows.push({ key: 'external', dot: 'idle', label: t('stateExternal') });
+    return rows;
+  }
+  const state = node !== null && typeof node === 'object' ? textValue(node.state) : '';
+  rows.push({
+    key: 'state',
+    dot: HOVER_DOT_BY_STATE[state] ?? 'idle',
+    label: t(HOVER_NODE_STATE_LABEL[state] ?? 'stateIdle'),
+  });
+  return rows;
+}
+
+function serialParamsLabel(t, card) {
+  const parts = [];
+  const baud = Number.isFinite(card.baudRate) && card.baudRate > 0 ? String(card.baudRate) : '';
+  if (baud !== '') parts.push(baud);
+  if (Number.isFinite(card.dataBits) && Number.isFinite(card.stopBits)) {
+    const parity = card.parity === 'even' ? 'E' : (card.parity === 'odd' ? 'O' : 'N');
+    parts.push(`${card.dataBits}${parity}${card.stopBits}`);
+  }
+  if (card.flow === 'rtscts') parts.push(t('flowRtsCts'));
+  return parts.join(' · ');
+}
+
+function hoverDetailRows(t, card) {
+  const rows = [];
+  const pushRow = (key, label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    rows.push({ key, label, value });
+  };
+  if (card.transport === 'ssh') {
+    pushRow('host', t('sshHost'), textValue(card.host));
+    pushRow('user', t('sshUser'), textValue(card.user));
+    pushRow('port', t('sshPort'), card.port === undefined || card.port === null ? '' : String(card.port));
+    pushRow('profile', t('sshProfile'), textValue(card.profileId));
+    const keyStatus = textValue(card.keyStatus);
+    if (keyStatus === 'managed' || keyStatus === 'needs-reauthorization') {
+      pushRow('auth', t('sshAuthMode'), t(sshKeyStatusLabelKey(keyStatus)));
+    } else {
+      pushRow('identity', t('sshIdentityFile'), textValue(card.identityFile) || t('sshNoIdentity'));
+    }
+    pushRow('source', t('logViewerSource'), knownOriginLabel(t, card.origin));
+    return rows;
+  }
+  pushRow('port', t('portLabel'), textValue(card.path));
+  pushRow('serial', t('hoverSerialParams'), serialParamsLabel(t, card));
+  const policy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
+  pushRow('presence', t('presencePolicy'), t(policy === 'intermittent' ? 'presenceIntermittent' : 'presenceStrict'));
+  if (policy === 'intermittent') pushRow('stable', t('presenceStableId'), textValue(card.stableId));
+  pushRow('source', t('logViewerSource'), knownOriginLabel(t, card.origin));
+  return rows;
+}
+
+export function renderSessionHoverContent(t, card, node) {
+  const entry = card !== null && typeof card === 'object' ? card : null;
+  const info = node !== null && typeof node === 'object' ? node : null;
+  const title = (info === null ? '' : textValue(info.displayName))
+    || (entry === null ? '' : textValue(entry.label))
+    || (info === null ? '' : textValue(info.endpointLabel))
+    || t('notAvailable');
+  const project = info === null ? '' : textValue(info.project);
+  const path = project !== '' && project !== UNCATEGORIZED_PROJECT_KEY ? project : '';
+  const time = relativeTimeLabel(t, info === null ? null : info.openedAt);
+  const statuses = hoverStatusRows(t, entry, info);
+  const details = entry === null ? [] : hoverDetailRows(t, entry);
+  const errorInfo = entry !== null && entry.error !== null && entry.error !== undefined
+    ? connectionErrorInfo(t, entry.error.code)
+    : null;
+  const children = [
+    h('div', { key: 'title', className: 'sh-hovercard-title' }, title),
+  ];
+  if (path !== '') children.push(h('div', { key: 'path', className: 'sh-hovercard-path' }, path));
+  if (time !== '') children.push(h('div', { key: 'time', className: 'sh-hovercard-time' }, time));
+  for (const status of statuses) {
+    children.push(h('div', { key: `status-${status.key}`, className: 'sh-hovercard-status' },
+      h('span', { className: 'sh-hovercard-dot', 'data-state': status.dot, 'aria-hidden': 'true' }),
+      h('span', null, status.label)));
+  }
+  if (details.length > 0) {
+    children.push(h('div', { key: 'details', className: 'sh-hovercard-details' },
+      details.map((row) => h('div', {
+        key: `detail-${row.key}`,
+        className: 'sh-hovercard-detail',
+        'data-sh-hovercard-detail': row.key,
+      },
+        h('span', { className: 'sh-hovercard-detail-label' }, row.label),
+        h('span', { className: 'sh-hovercard-detail-value' }, row.value)))));
+  }
+  if (entry !== null && entry.hostKeyNotice !== null && entry.hostKeyNotice !== undefined) {
+    children.push(h('div', { key: 'hostkey', className: 'sh-hovercard-note' }, t('sshHostKeyChanged')));
+  }
+  if (errorInfo !== null) {
+    children.push(h('div', { key: 'error', className: 'sh-hovercard-error', 'data-sh-hovercard-error': 'true' },
+      h('span', { className: 'sh-hovercard-error-title' }, errorInfo.title),
+      h('span', null, errorInfo.body)));
+  }
+  return h('div', { className: 'sh-hovercard-content' }, ...children);
 }
