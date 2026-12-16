@@ -3,7 +3,7 @@
 - 工作区：`C:\Users\Administrator\orca\workspaces\dsh-io-workbench\fulmar`（分支 `fulmar`）
 - 起点/基线：`b17f8d5`（`main` = `fulmar` = `b17f8d5`，交付前 `git merge-base main HEAD` 复核）
 - 依据：`deliverables/MCP-v3-技术方案.md` §4（4.1–4.6）、§5.4、§6.1 D3、§6.2 D3（M3-1…M3-10）、§6.3；第一批自测记录（工具/动作口径与测试风格）
-- 结论：冻结契约全部落地 —— `serial_raw_read` 为第 12 个 MCP 工具、`serial.raw.read` 为第 41 个动作；raw 默认开启、每会话 256 MiB 上限、项目容量与文本日志共用、跨项目不可见；异常路径（overflow/cap/backpressure/崩溃修复/prune/穿越/链接/open-write-read 失败）均有可复现用例；M3-1…M3-10 变异全部按预期转红并逐字节还原；全量测试除基线既有 10 条失败外无新增，`build-client` 零差异。
+- 结论：冻结契约全部落地 —— `serial_raw_read` 为第 12 个 MCP 工具、`serial.raw.read` 为第 41 个动作；raw 默认开启、每会话 256 MiB 上限、项目容量与文本日志共用、跨项目不可见；异常路径（overflow/cap/backpressure/崩溃修复/prune/穿越/链接/open-write-read 失败）均有可复现用例；M3-1…M3-10 变异全部按预期转红并逐字节还原；全量测试除基线既有 10 条失败外无新增，`build-client` 零差异。红线评审（`review/mcp-v3-raw`）提出的 B-1/B-2 阻塞项已在本分支返工，证据见 §7。
 
 ## 1. 变更摘要
 
@@ -12,7 +12,7 @@
 | 文件 | 内容 |
 | --- | --- |
 | `host/raw-log.js`（新增，786 行） | `RawLogWriter`：独立队列、逻辑流偏移 `streamOffset` 与文件偏移 `fileOffset`、`raw.bin` 前缀写入、`raw.index.ndjson` 批记录 `{t,o,f,l}`、`raw.meta.json` 冻结字段、256 KiB/64 KiB 高低水位与 8 MiB 硬上限、回压回调、fsync 定时器、丢失计数与 `gaps` 合并、关闭 drain；`repairRawFiles` 崩溃修复（只接受连续索引前缀、截断坏行/未索引尾部、重算计数）；`readRawRange` 按请求长度读取；`resolveRawLogSettings` 环境开关/上限解析。 |
-| `test/raw-bytes.test.mjs`（新增，1186 行 / 22 条） | 覆盖开关默认值、M3-1…M3-10 变异口径、异常错误码、失败隔离与安全隔离。 |
+| `test/raw-bytes.test.mjs`（新增，1422 行 / 25 条） | 覆盖开关默认值、M3-1…M3-10 变异口径、异常错误码、失败隔离与安全隔离；含 B-1 路径不泄露两条与 B-2 丢失记账一条（§7）。 |
 | `deliverables/MCP-v3-第二批-raw-自测记录.md` | 本记录。 |
 
 ### 1.2 修改
@@ -86,10 +86,10 @@
 | --- | --- | --- |
 | raw 未开启（`DSH_SERIAL_RAW_ENABLED=0`） | 无 `raw.bin`；`serial_read.raw={available:false,reason:'disabled'}`；`readRaw` → `logs/raw-unavailable` | `raw 未启用…` |
 | raw.bin 打开 EACCES | 会话仍 connected；文本日志落盘；raw 报 `open-failed`；读取/动作 → `logs/raw-unavailable` | `M3-9 …打开失败…` |
-| raw.bin 写入 ENOSPC | raw 停写并计丢；`lines.ndjson` 前后行都落盘；会话仍 connected | `M3-9 …写失败…` |
+| raw.bin 写入 ENOSPC | raw 停写并计丢（写入批次 + 写 IO 窗口内新入队字节都计入，`streamBytes = persistedBytes + lostBytes`）；`lines.ndjson` 前后行都落盘；会话仍 connected | `M3-9 …写失败…`、`B-2 写失败…` |
 | raw.bin 被 prune/清理 | `logs/raw-not-found` | `异常：raw.bin 被清理/不存在…` |
 | 会话不存在/跨项目 | `session/not-found`（不暴露是否存在） | 同上、`M3-7 跨项目…` |
-| raw.bin 读 EIO | `logs/read-failed`，宿主不崩 | `异常：raw.bin 读 IO 错误…` |
+| raw.bin 读 EIO / 读前 lstat、修复失败 | `logs/read-failed`，宿主不崩；对外 message 固定为 `Raw byte read failed (<errno>)`，动作结果与 MCP 回包均不含宿主绝对路径 | `异常：raw.bin 读 IO 错误…`、`B-1 安全…` 两条 |
 | 半行索引 / 错位记录 / `f+l>bin` / 合法 JSON 无换行 / 未索引尾巴 | 截回最后一条完整记录，尾部计入 `repairedBytes` | `M3-5` 两条 |
 | 达到会话上限 / 队列硬顶 | 只写前缀或整块丢弃，但 `lostBytes/lostChunks/gaps` 必须记账 | `M3-3` 两条 |
 | 路径穿越 / 非法 sessionId | `session/validation-failed` | `M3-7 穿越…` |
@@ -103,7 +103,8 @@
 ### 4.1 定向
 
 ```
-node --test test/raw-bytes.test.mjs      → 22 pass / 0 fail
+node --test test/raw-bytes.test.mjs      → 25 pass / 0 fail（原 22 条 + 返工 B-1 两条、B-2 一条）
+node --test raw-bytes + mcp-face + host-contract + host-entry + mcp-proxy + serial-events + encoding + architecture + architecture-guard-mutations → 189 pass / 0 fail
 node --test test/mcp-face.test.mjs       → 27 pass / 0 fail
 node --test test/encoding.test.mjs       → 6 pass / 0 fail
 node scripts/build-client.mjs            → client.js generated regions already up to date（零 diff）
@@ -114,7 +115,7 @@ node --check（raw-log / log-archive / log-persister / serial-session / actions 
 
 ```
 npm test
-→ tests 1617 / pass 1597 / fail 10 / skipped 10（duration_ms 318338）
+→ tests 1620 / pass 1600 / fail 10 / skipped 10（duration_ms 292891）
 ```
 
 失败项与起点基线完全一致，无新增失败（10 条均为环境既有）：
@@ -125,7 +126,7 @@ npm test
 - `intermittent-tools` 1 条：`serial_session open forwards presence options and permits an intermittent open without portPath`
 - `ssh-profile-client` 1 条：`the SSH draft card offers managed/external/legacy modes and selecting a profile fills the connection fields`
 
-基线对照：`b17f8d5` 为 1595 / 1575 pass / 10 fail / 10 skipped；本批新增 22 条 raw 用例，全部通过。
+基线对照：`b17f8d5` 为 1595 / 1575 pass / 10 fail / 10 skipped；本批新增 25 条 raw 用例，全部通过。返工后的 1620 / 1600 / 10 / 10 与“基线 + 25”逐项一致，失败名单不变。
 
 ## 5. 变异红证明（M3-1…M3-10，全部还原）
 
@@ -148,14 +149,54 @@ npm test
 补充说明：
 
 - M3-8 跑了两种变异：偏移归零（分页游标错）与忽略 `maxBytes`（一次性整文件读取），均由分页用例的首字节数/`byteLength` 断言转红。
-- M3-7 的“泄露绝对路径”由跨项目用例的 JSON 全文断言覆盖（不另做变异，路径泄露会直接命中该断言）。
+- M3-7 的“泄露绝对路径”此前只由跨项目用例的**成功回包** JSON 全文断言覆盖；错误分支只断言了码。评审 N-4 指出该表述不准确，返工已补 B-1 两条（lstat / 读前修复 / 分页读三处注入 + 真实 EACCES），错误分支同样断言动作结果与 MCP 回包全文，并对“恢复原始 error message”做变异转红，见 §7。
 - M3-9 需要两处协同变异才能穿透隔离（单改一处仍会被另一层 catch 兜住），已按两文件分别备份/还原/`cmp`。
 - M3-10 的变异同时打红了 M3-9 的 `open-failed` 摘要断言，属于预期连带。
 
 ## 6. 未覆盖 / 遗留
 
-1. **旧入口未接线**：生产只在 `app/services.mjs` 按环境变量启用 raw；仓库内遗留的 `index.js` 入口不创建归档，因此不涉及 raw。归档构造器默认 `rawEnabled:false`（便于旧测试/嵌入方显式开启），生产默认由 `resolveRawLogSettings` 为开，并非“默认关闭”。
+1. **旧入口不采集 raw（显式边界）**：生产只在 `app/services.mjs` 按环境变量启用 raw。仓库内遗留的 `index.js` 入口**会**创建 `SerialLogArchive` 并 `setLogArchive`（`index.js:61-77`），但未传 `rawEnabled` / `rawMaxBytesPerSession`；归档构造器默认 `rawEnabled:false`（便于旧测试/嵌入方显式开启），所以旧入口不采集 raw、也不暴露 `serial.raw.read`。是否给旧入口补两行接线属后续决策，不在本卡范围。生产默认由 `resolveRawLogSettings` 为开，并非“默认关闭”。
 2. **无 UI 消费**：本卡只要求 MCP/宿主面，桌面壳未展示 raw 下载/预览；`fileRef` 已冻结为 `raw://<sessionId>/raw.bin`，后续 UI 可直接复用。
 3. **panic 地址还原仍未启用**（第一批遗留，与本卡无关）。
-4. **M3-9 的读失败**（`logs/read-failed`）由新增异常用例覆盖，但未做变异证明（不在 M3-1…M3-10 列表内）。
+4. **M3-9 的读失败**（`logs/read-failed`）由新增异常用例 + 返工 B-1 两条覆盖，B-1 变异已补（不在 M3-1…M3-10 列表内，见 §7）。
 5. **全量 10 条基线失败**为环境既有，未通过修改无关测试掩盖；退出码 1 仅由这 10 条导致。
+6. **N-1（评审非阻塞）**：`SerialLogArchive.rawSummary` 没有生产调用方（生产摘要走 `SerialSession.getRawStatus`），仅测试使用；下一批清理时删除或标注为测试辅助，测试直接比对 `getRawStatus`。
+7. **N-2（评审非阻塞）**：raw 读取上限存在两份字面量 —— `host/mcp-face.js` 的 `65536/1048576` 与 `host/raw-log.js` 的常量（actions 引用常量）。因 mcp-face 只依赖 L0，下一批把两个常量落到 `host/protocol.js` 后三处引用，消除漂移风险。
+8. **N-5（评审非阻塞）**：`RawLogWriter.dispose()` 清空队列但不记丢失；这是插件卸载路径，之后没有消费者读 stats，影响有限。下一批二选一：把剩余 `queuedBytes` 记入 lost，或注释写明卸载路径不承诺计数。
+
+## 7. 红线评审返工（B-1 / B-2）
+
+评审报告：`review/mcp-v3-raw` 分支的 `deliverables/MCP-v3-第二批-raw-红线评审报告.md`（评审 HEAD `5cb63ee`），被评 HEAD `1c02cfe`。按“新增提交、不改写历史”在本分支返工；范围仅 B-1/B-2、对应测试与本文档更正（N-3、N-4），N-1/N-2/N-5 只登记（§6 第 6–8 条），未改代码。
+
+### 7.1 B-1 `logs/read-failed` 泄露宿主绝对路径
+
+- **修复**：新增 `rawReadFailureMessage()`（`host/log-archive.js:458`），对外只返回固定文案 + errno（`Raw byte read failed (EACCES)`），绝不拼接 `error.message`；三处统一替换：
+  - `host/log-archive.js:1600` 读前 `lstat` 的非 ENOENT 失败
+  - `host/log-archive.js:1615` 读前 `repairRawFiles` 失败
+  - `host/log-archive.js:1668` 分页 `read` IO 失败
+- **不变**：错误码仍为 `logs/read-failed`，`/rpc` 与 MCP 回包结构、`serial_raw_read` 工具形状均未改；errno 之外的诊断细节不进任何对外输出。
+- **测试**（`test/raw-bytes.test.mjs`）：
+  - `B-1 安全：logs/read-failed 的动作与 MCP 回包都不带宿主绝对路径（lstat/修复/分页读三处）`（:1187）：三处分别注入 message 含 `/tmp/dsh-raw-read-leak-*/secret-raw.bin` 的 EACCES，经 `runSerialRawRead` → `mcpResult(..., 'serial_raw_read')`，断言错误码、固定文案，且 `JSON.stringify(actionResult)` 与 `mcp.content[0].text` 都不含日志根目录/绝对路径。
+  - `B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包`（:1234）：真实临时目录 + 真实归档，`chmod 000 raw.bin` 触发真实 EACCES（环境不强制权限时 skip）；同样断言动作与 MCP 回包无路径。本机未 skip，复现了评审报告中的泄露形态。
+
+### 7.2 B-2 raw 写失败时 IO 窗口内入队字节不记丢失
+
+- **修复**：`host/raw-log.js:435` `#fail` 先对 `pendingBatch` 记丢失，再把 `#queue` 摘下、清空并把其中每块记丢失（两批在 `#drainLoop` 取批时已不相交，不会重复计数），随后释放回压；`#fail` 仍不抛。`#syncNow` 的 fsync 失败路径（`#fail(error, [])`）也同样把当时队列里的字节计入丢失。
+- **测试**：`B-2 写失败：IO 窗口内新入队的字节也计入丢失，计数关系自洽`（:1358）：gated raw.bin 句柄，首批 4B 的写 IO 挂起，期间再入队 4B，放行后抛 ENOSPC；断言 `streamBytes=8`、`persistedBytes=0`、`lostBytes=8`、`lostChunks=2`、`streamBytes === persistedBytes + lostBytes`、`gaps=[{streamOffset:0,bytes:8}]`。原 M3-9 两条保持绿。
+
+### 7.3 返工变异红证明（先红后还原）
+
+做法同 §5：源文件备份到 `/tmp/raw-rework-mutations`，最小变异 → `node --test --test-name-pattern=…` 确认转红 → `cp` 还原 → `cmp` 字节一致。
+
+| 变异 | 改了什么 | 转红用例 | 关键失败 | 还原 |
+| --- | --- | --- | --- | --- |
+| R-B1 | `host/log-archive.js` 三处 `logs/read-failed` 恢复 `errorMessageOf(error)` | B-1 两条 | 注入场景：`EACCES: permission denied, open '/tmp/dsh-raw-read-leak-…/secret-raw.bin'` vs `Raw byte read failed (EACCES)`；真实 EACCES 场景回包含 `/tmp/dsh-raw-read-leak-real-…/serial-raw-leak-real/raw.bin` | `cmp` OK，sha256 `6c82bf49…` |
+| R-B2 | `#fail` 恢复“先清空 `#queue`、只给 `pendingBatch` 记丢失” | B-2 一条（M3-9 两条仍绿） | `lostBytes` actual 4 / expected 8 | `cmp` OK，sha256 `4e27f0a5…` |
+
+补充：B-1 变异时两条用例同时转红；B-2 变异只打红新增 B-2 用例，证明原 22 条确实覆盖不到该窗口。变异还原后 `grep -rn MUTATED host/` 无残留。
+
+### 7.4 返工后测试
+
+- 定向：`node --test test/raw-bytes.test.mjs` → 25 pass / 0 fail；raw + MCP/编码/架构 9 个测试文件 → 189 pass / 0 fail。
+- 全量：`npm test` → tests 1620 / pass 1600 / fail 10 / skipped 10（duration_ms 292891）；失败名单与基线 10 条逐条一致（ensure-electron 4、host-composition 2、serial-cli-launcher 2、intermittent-tools 1、ssh-profile-client 1），无新增。
+- 环境红线：返工期间未重启/关闭 owner 桌面端与 Host，未 `npm start`/smoke-shell，未碰真实串口，未动其他工作区，未 push/merge。
