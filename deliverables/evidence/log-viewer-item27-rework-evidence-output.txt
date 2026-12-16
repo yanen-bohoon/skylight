@@ -1,0 +1,52 @@
+﻿=== 1. A4 真实链路：界面设 0、Host 构造值 3，5 天前的目录必须保留 ===
+  界面设置（localStorage）= 0
+  Host 构造值 = 3 天
+  下发的请求 = {"dryRun":false,"days":0,"scopeLevel":"project","dshSessionId":"ds-rework"}
+  Host 收到 = {"projectKey":"proj-a4","days":0,"dryRun":false}
+  Host 汇总 = {"deleted":0,"expired":0,"evicted":0,"crashed":0,"days":0}
+  5 天前目录还在 = true；2 天前 = true；当天 = true
+  [PASS] 界面设置真的读出来了（0）
+  [PASS] 请求参数带 days=0（不是缺省）
+  [PASS] Host 生效的 days 就是 0（构造值 3 没顶替）
+  [PASS] deleted=0（一个都没删）
+  [PASS] 5 天前的目录保留
+  [PASS] 当天目录保留
+  反例（不带 days，旧行为）：deleted=1，5 天前目录还在 = false
+  [PASS] 不带 days 时 Host 按构造值 3 删除（说明这条用例真的能区分新旧行为）
+
+=== 2. A4 真实链路：界面设 1，只删超过 1 天的 ===
+  界面设置 = 1；Host 构造值 = 30 天
+  下发的请求 = {"dryRun":false,"days":1,"scopeLevel":"project","dshSessionId":"ds-rework"}
+  Host 汇总 = {"deleted":1,"expired":1,"crashed":0,"days":1}
+  2 天前目录还在 = false；当天目录还在 = true
+  [PASS] 请求与 Host 生效值都是 1
+  [PASS] 2 天前被删（Host 构造值 30 不会删它）
+  [PASS] 记成「保留期到期」，不是崩溃残留
+  [PASS] 当天的保留
+
+=== 3. 过滤范围 / 40000 行覆盖：界面上的提示 ===
+  过滤提示（渲染树里）=「过滤只作用于已加载的 2 行，更早的内容还没读进来；继续往下翻会自动按同一条件筛。」
+  [PASS] 过滤生效时界面上有「只过滤已加载的页」提示
+  覆盖提示（渲染树里）=「仅显示最近 40000 行（已丢弃更早的 50 行）；更早的内容请在文件里查看。」
+  [PASS] 撞 40000 行上限时界面上有「仅显示最近 N 行」提示（不是控制台）
+
+=== 5. 既有 B 段安全复跑 ===
+  [PASS] 恶意 directoryName 被拒：".."
+  [PASS] 恶意 directoryName 被拒："../outside"
+  [PASS] 恶意 directoryName 被拒："a/b"
+  [PASS] 恶意 directoryName 被拒："a\\b"
+  [PASS] 恶意 directoryName 被拒：""
+  [PASS] 恶意 directoryName 被拒："."
+  [PASS] 恶意 directoryName 被拒：".hidden"
+  [PASS] 恶意 directoryName 被拒："serial-log-1~1"
+  [PASS] 恶意 directoryName 被拒："serial-log-1~1000"
+  [PASS] 恶意 directoryName 被拒："serial-log-1\u0000x"
+  10 种恶意 directoryName：".."=session/validation-failed  "../outside"=session/validation-failed  "a/b"=session/validation-failed  "a\\b"=session/validation-failed  ""=session/validation-failed  "."=session/validation-failed  ".hidden"=session/validation-failed  "serial-log-1~1"=session/validation-failed  "serial-log-1~1000"=session/validation-failed  "serial-log-1\u0000x"=session/validation-failed
+  logs/settings：攻击前后 retentionDays = 3 → 3
+  [PASS] logs/settings 只读（payload 改不动设置）
+  [PASS] 攻击 payload 只被忽略，不被执行
+  logs/sessions：proj-a 看到 ["serial-log-a"]；proj-b 看到 ["serial-log-b"]
+  [PASS] proj-a 只看本项目
+  [PASS] proj-b 只看本项目
+
+结论：全部 PASS

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dsh-pane 320px 越界量测</title>
+<style>
+  /* 宿主替身：只提供插件皮肤读取的 22 个 DSH 设计令牌与挂载槽，几何按真实宿主（顶栏 46px + 剩余高度）。 */
+  :root {
+    --dsw-alias-bg-base: #17181b;
+    --dsw-alias-bg-layer-1: #1e1f23;
+    --dsw-alias-bg-layer-2: #26272c;
+    --dsw-alias-bg-layer-3: #2e2f35;
+    --dsw-alias-bg-primary: #17181b;
+    --dsw-alias-interactive-bg-hover: #33353b;
+    --dsw-alias-label-primary: #e7e8ea;
+    --dsw-alias-label-secondary: #a9abb2;
+    --dsw-alias-label-tertiary: #7b7e86;
+    --dsw-alias-label-on-color: #ffffff;
+    --dsw-alias-border-l1: #303237;
+    --dsw-alias-border-l2: #3a3d43;
+    --dsw-alias-border-l3: #474a51;
+    --dsw-alias-border-l4: #55585f;
+    --dsw-alias-state-business-primary: #4f8cff;
+    --dsw-alias-button-primary-hover: #6b9dff;
+    --dsw-alias-state-success-primary: #35c07f;
+    --dsw-alias-state-warn-primary: #e2a33c;
+    --dsw-alias-state-error-primary: #ef5b5b;
+    --dsw-alias-json-tree-keyword: #b58cff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--dsw-alias-bg-base); }
+  body { font-family: "Microsoft YaHei", system-ui, sans-serif; color: var(--dsw-alias-label-primary); }
+  #host { display: flex; flex-direction: column; height: 100vh; }
+  #topbar { flex: none; height: 46px; box-sizing: content-box; padding: 0 12px; display: flex; align-items: center;
+    border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); font-size: 12px; }
+  #slot { flex: 1 1 auto; min-height: 0; display: block; }
+</style>
+</head>
+<body>
+  <div id="host">
+    <div id="topbar">DSH 宿主替身 · 320px 越界量测</div>
+    <div id="slot"></div>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -9,7 +9,7 @@
 // on its own.
 import { splitSearchText } from '../lib/text.js';
 import { CONNECTION_ERROR_INFO, DEFAULT_CONNECTION_ERROR } from '../lib/error-copy.js';
-import { computeLogViewport } from '../lib/log-viewport.js';
+import { computeLogViewport, measureLogMessageMetrics } from '../lib/log-viewport.js';
 import { logSelectionText } from '../lib/log-copy.js';
 import { formatHostTime, hostTimeDate, normalizeSource, parseAnsiSegments } from '../lib/model-helpers.js';
 
@@ -433,7 +433,7 @@ export function formatHexBytes(text) {
  * rebuilt per row (with a `getSettings()` call and a fresh style object each
  * time), which is 200 redundant rebuilds per repaint of a 200-row viewport.
  */
-function logDisplayState(logModel) {
+function logDisplayState(logModel, session) {
   const display = typeof logModel.getSettings === 'function' ? logModel.getSettings() : {};
   const showTime = display.showTimestamps === true;
   // Direction is carried by colour (RX green, TX by source), so the RX/TX text
@@ -446,7 +446,165 @@ function logDisplayState(logModel) {
     showLevel ? '42px' : null,
     'minmax(0, 1fr)',
   ].filter(Boolean).join(' ');
-  return { showTime, showDirection, showLevel, rowStyle: { gridTemplateColumns: columns } };
+  return {
+    showTime,
+    showDirection,
+    showLevel,
+    rowStyle: { gridTemplateColumns: columns },
+    // 折行渲染的几何：一行消息列能放几个字、行高多少。没量到列宽时保持旧行为
+    // （单行裁切），量到后长行按终端宽度折成多行、整行内容可见。
+    wrapColumns: session !== null && session !== undefined && Number.isFinite(session.logColumns) && session.logColumns > 0
+      ? session.logColumns
+      : 0,
+    rowHeight: session !== null && session !== undefined && Number.isFinite(session.logRowHeight) && session.logRowHeight > 0
+      ? session.logRowHeight
+      : 27,
+    // 折行后每多一行只加消息文本的行高（12px/1.65 ≈ 19.8px），不是整行 27px。
+    lineHeight: session !== null && session !== undefined && Number.isFinite(session.logLineHeight) && session.logLineHeight > 0
+      ? session.logLineHeight
+      : (session !== null && session !== undefined && Number.isFinite(session.logRowHeight) && session.logRowHeight > 0
+        ? session.logRowHeight
+        : 27),
+    hexView: session !== null && session !== undefined && session.hexView === true,
+    rawMode: session !== null && session !== undefined && session.rawMode === true,
+  };
+}
+
+/** 视觉宽度：等宽字体里 CJK 占两格，Tab 按 8 格（CSS 默认 tab-size）。 */
+function visualLength(text) {
+  let width = 0;
+  for (const ch of String(text)) {
+    const code = ch.codePointAt(0);
+    if (code === 9) width += 8;
+    else if (code >= 0x1100 && (code <= 0x115f || (code >= 0x2e80 && code <= 0xa4cf)
+      || (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff)
+      || (code >= 0xfe30 && code <= 0xfe4f) || (code >= 0xff00 && code <= 0xff60)
+      || (code >= 0xffe0 && code <= 0xffe6))) width += 2;
+    else width += 1;
+  }
+  return width;
+}
+
+/** 渲染后的可见文本：ANSI 转义只在样式里生效，不占字符格。 */
+function renderedText(text) {
+  const segments = parseAnsiSegments(text);
+  if (!Array.isArray(segments)) return '';
+  return segments.map(segment => segment.text).join('');
+}
+
+/**
+ * 折行占几行：按浏览器的换行规则做一次贪心模拟。
+ *
+ * 关键点：`overflow-wrap:anywhere` 只在“一个词自己都放不下一行”时才逐字断；
+ * 当前行剩余空间放不下一个词时，浏览器会先把它整个挪到下一行。日志里常见的
+ * `TEVA1 <一长串十六进制>` 正是这样：首行只放 `TEVA1 `，长串从第二行才开始折。
+ * 只按总字符数除列宽会少算一行，最后一行就被裁掉。
+ */
+function wrapRowsFor(text, columns, initialCol = 0) {
+  if (columns <= 0) return 1;
+  let rows = 1;
+  let col = Math.max(0, initialCol);
+  if (col > columns) {
+    rows += 1;
+    col = 0;
+  }
+  // 行尾换行是日志行的终止符，不是额外的一行（否则每条日志都多一行空白）。
+  const source = String(text).replace(/\n+$/, '');
+  const parts = source.split(/(\s+)/);
+  for (const part of parts) {
+    if (part === '') continue;
+    if (/^\s+$/.test(part)) {
+      for (const ch of part) {
+        if (ch === '\n') {
+          rows += 1;
+          col = 0;
+        } else if (ch === '\t') {
+          col = Math.min(columns, col + 8);
+        } else {
+          col = Math.min(columns, col + 1);
+        }
+      }
+      continue;
+    }
+    const width = visualLength(part);
+    if (col > 0 && col + width > columns) {
+      rows += 1;
+      col = 0;
+    }
+    if (col + width <= columns) {
+      col += width;
+      continue;
+    }
+    const segments = Math.ceil((col + width) / columns);
+    rows += Math.max(0, segments - 1);
+    col = (col + width) % columns;
+  }
+  return Math.max(1, rows);
+}
+
+/**
+ * 折行占几行。
+ *
+ * 只有消息列参与折行：时间/级别是固定列。presence 事件走另一张固定单行的渲染器，
+ * hex 视图是横向滚动的一整行，两者都不折。
+ */
+function logLineWrapRows(line, display) {
+  if (display.wrapColumns <= 0 || display.hexView) return 1;
+  if (isPresenceEventLine(line)) return 1;
+  const text = typeof line.text === 'string' ? line.text : String(line.text ?? '');
+  const parsed = display.rawMode ? null : parseEspLogLine(text);
+  if (parsed !== null && parsed.parsed) {
+    // 解析行在 DOM 里是 `(时间) 标签: 消息`；标签是 inline-block，自带 padding/margin。
+    const prefixWidth = visualLength(`(${parsed.deviceTime}) ${parsed.tag}: `) + 3;
+    return wrapRowsFor(renderedText(parsed.message), display.wrapColumns, prefixWidth);
+  }
+  return wrapRowsFor(renderedText(text), display.wrapColumns, 0);
+}
+
+/** 折成 n 行后的像素高度：第一行占整行高，之后每行只加消息文本的行高。 */
+function logLinePixelHeight(rows, display) {
+  return rows <= 1
+    ? display.rowHeight
+    : display.rowHeight + (rows - 1) * display.lineHeight;
+}
+
+/**
+ * 折行视口的 prefix：prefix[i] 是第 i 行顶部相对内容顶部的像素偏移。
+ *
+ * 缓存按「会话 + 行数组引用 + 列宽 + 行高」失效：追加/过滤会换一份数组（引用变化），
+ * 滚动则直接复用。这样每帧只为新行付账，长缓冲也不会在滚动时重算全表。分栏时
+ * 两个会话各有一份缓存，不会互相把对方挤掉。
+ */
+const wrapGeometryCache = new Map();
+function logLineGeometry(sessionId, lines, display) {
+  const cached = wrapGeometryCache.get(sessionId);
+  if (cached !== undefined
+    && cached.source === lines
+    && cached.columns === display.wrapColumns
+    && cached.rowHeight === display.rowHeight
+    && cached.lineHeight === display.lineHeight
+    && cached.hexView === display.hexView
+    && cached.rawMode === display.rawMode) return cached;
+  const prefix = new Float64Array(lines.length + 1);
+  for (let index = 0; index < lines.length; index += 1) {
+    prefix[index + 1] = prefix[index] + logLinePixelHeight(logLineWrapRows(lines[index], display), display);
+  }
+  const geometry = {
+    source: lines,
+    columns: display.wrapColumns,
+    rowHeight: display.rowHeight,
+    lineHeight: display.lineHeight,
+    hexView: display.hexView,
+    rawMode: display.rawMode,
+    prefix,
+    total: prefix[lines.length],
+  };
+  wrapGeometryCache.set(sessionId, geometry);
+  // 分栏最多两三个 pane；留 4 份足够，避免会话切换时长缓冲缓存无限增长。
+  while (wrapGeometryCache.size > 4) {
+    wrapGeometryCache.delete(wrapGeometryCache.keys().next().value);
+  }
+  return geometry;
 }
 
 function renderLogLine(t, logModel, session, line, index, display) {
@@ -456,11 +614,9 @@ function renderLogLine(t, logModel, session, line, index, display) {
   const { showTime, showDirection, showLevel } = display;
   const rawText = typeof line.text === 'string' ? line.text : String(line.text ?? '');
   // Every character stays in the DOM, so the clipboard path can rebuild any range
-  // from the model (see lib/log-copy). 视口把每一行钉成固定高度（27px），所以
-  // 不折行：视口里的行一律 nowrap + 省略号——「截断」必须看得见（review N7），
-  // 以前只有 >320 字符的行才加省略号，窄屏短行是静默截断。
-  // hex 视图走另一条路：字节按行内横向滚动读完，行高仍是一行。
-  const clip = session.hexView !== true;
+  // from the model (see lib/log-copy). 量到消息列宽后，长行按列宽折成多行（行高
+  // 随折行数增长，视口用同一份 prefix 算占位）；还没量到列宽时退回单行裁切，
+  // 「截断」必须看得见（review N7）。hex 视图仍是字节横向滚动的一整行。
   const displayText = rawText;
   const parsed = session.rawMode ? null : parseEspLogLine(displayText);
   const isTx = line.direction === 'tx' || line.kind === 'tx';
@@ -470,6 +626,9 @@ function renderLogLine(t, logModel, session, line, index, display) {
     ? parsed.level
     : (source === 'agent' || source === 'flash' ? 'V' : (source === 'human' ? 'W' : ''));
   const selected = session.selectedLineIds.includes(line.id);
+  // 长行按消息列能放下的字数折成多行；单行高度由消息行数和 --dsl-log-row-h 算。
+  const wrapping = display.wrapColumns > 0 && session.hexView !== true;
+  const wrapRows = wrapping ? logLineWrapRows(line, display) : 1;
   let classes = 'dsl-log-row';
   if (selected) classes += ' dsl-selected';
   if (source === 'agent') classes += ' dsl-source-agent';
@@ -492,8 +651,13 @@ function renderLogLine(t, logModel, session, line, index, display) {
   if (showTime) cells.push(h('span', { className: 'dsl-log-time' }, formatHostTime(line.hostTime, t('timeUnavailable'))));
   if (showDirection) cells.push(h('span', { className: `dsl-log-dir dsl-${direction}` }, direction.toUpperCase()));
   if (showLevel) cells.push(h('span', { className: `dsl-log-level${level ? ` dsl-lv-${level.toLowerCase()}` : ''}` }, level || '\u00b7'));
+  const msgClasses = ['dsl-log-msg'];
+  // RX 数据与 DSH 插件一致用绿色；时间/级别/标签各自保留自己的颜色。
+  if (direction === 'rx') msgClasses.push('dsl-log-msg-rx');
+  // 量到列宽后长行折行显示；没量到仍沿用「单行裁切 + 省略号」，不静默截断。
+  if (!wrapping) msgClasses.push('dsl-log-clip');
   cells.push(h('span', {
-    className: clip ? 'dsl-log-msg dsl-log-clip' : 'dsl-log-msg',
+    className: msgClasses.join(' '),
     // 复制映射要用「消息单元格」内的字符偏移来切模型文本（DOM 行还有时间/级别
     // 两列，模型文本没有），所以给它一个稳定的锚点。
     'data-dsl-msg': 'true',
@@ -509,7 +673,11 @@ function renderLogLine(t, logModel, session, line, index, display) {
     'data-dsl-index': index,
     'data-dsl-direction': direction,
     'data-dsl-source': source ?? 'device',
-    style: display.rowStyle,
+    // 基准行高只量 1 行的行；折行行把占几行也标出来，供视口测量时避开。
+    'data-dsl-wrap-rows': String(wrapping ? wrapRows : 1),
+    style: wrapping
+      ? { ...display.rowStyle, height: `${logLinePixelHeight(wrapRows, display)}px` }
+      : display.rowStyle,
     onClick: () => {
       const selection = typeof window !== 'undefined' && typeof window.getSelection === 'function'
         ? window.getSelection()
@@ -523,7 +691,11 @@ function renderLogLine(t, logModel, session, line, index, display) {
 export function renderLogViewport({ t, logModel, session, emptyNode, children, logRefs }) {
   const visible = Array.isArray(session.visibleLines) ? session.visibleLines : [];
   const lineCount = visible.length;
-  const display = logDisplayState(logModel);
+  const display = logDisplayState(logModel, session);
+  // 还没量到列宽（首帧、单测、hex 视图）就不建 prefix，走原来的定高算法：
+  // 分数行高 27.4px 的几何必须逐位精确，不引入 prefix 的浮点累加误差。
+  const wrapping = display.wrapColumns > 0 && !display.hexView;
+  const geometry = wrapping ? logLineGeometry(session.id, visible, display) : null;
   // 窗口只有一个真相：真实滚动位置。`logFollowing` 只表示「新行到达时面板会不会
   // 把滚动条钉到底部」——面板与这里读的是同一个派生值，不会出现「按跟随画、却
   // 没人贴尾」的整屏空白（review B1）。
@@ -537,6 +709,7 @@ export function renderLogViewport({ t, logModel, session, emptyNode, children, l
     viewportHeight: session.logViewportHeight,
     scrollTop: session.logScrollTop,
     rowHeight: session.logRowHeight,
+    linePrefix: geometry === null ? undefined : geometry.prefix,
     following,
   });
   const painted = visible.slice(viewport.start, viewport.end);
@@ -603,6 +776,9 @@ export function renderLogViewport({ t, logModel, session, emptyNode, children, l
       role: 'log',
       'aria-label': `${session.path} ${t('logHeading')}`,
       'data-dsl-log-session': session.id,
+      // 折行几何的可观测出口：列宽/文本行高（测试与真窗口核对都读它）。
+      'data-dsl-log-columns': String(session.logColumns ?? 0),
+      'data-dsl-log-line-height': String(session.logLineHeight ?? 0),
       ref: attachLog,
       onMouseUp: handleMouseUp,
       onCopy: handleCopy,
@@ -617,11 +793,23 @@ export function renderLogViewport({ t, logModel, session, emptyNode, children, l
         if (element.dataset !== undefined) element.dataset.dslFollow = followingNow ? 'true' : 'false';
         // 视口渲染要知道「现在滚到第几行」才画得动：行高是常数，滚顶 ÷ 行高就是
         // 屏幕首行。行高由视口对象按元素实测（CSS 被改大也不会错行），这里只上报。
+        // 折行视口要的几何：消息列宽（列数）、折行文本行高、平均行高（裁行补偿）。
+        // ResizeObserver 在窗口被遮挡时可能不回调，所以滚动路径再兜一次：宽度真的
+        // 变了才量（读一次 clientWidth），宽度没变不做 canvas 探针。
+        const widthNow = Number.isFinite(element.clientWidth) ? element.clientWidth : 0;
+        const widthLast = Number.isFinite(Number(element.dataset?.dslLogWidth)) ? Number(element.dataset.dslLogWidth) : -1;
+        const metrics = display.wrapColumns > 0 && Math.abs(widthNow - widthLast) < 1
+          ? null
+          : measureLogMessageMetrics(element);
+        if (metrics !== null && element.dataset !== undefined) element.dataset.dslLogWidth = String(widthNow);
         logModel.setLogViewport(session.id, {
           scrollTop: top,
           height,
           element,
           following: followingNow,
+          ...(metrics === null ? {} : { columns: metrics.columns, lineHeight: metrics.lineHeight }),
+          lineCount: geometry === null ? undefined : lineCount,
+          totalHeight: geometry === null ? undefined : geometry.total,
         });
       },
     },

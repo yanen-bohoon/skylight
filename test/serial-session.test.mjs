@@ -505,6 +505,27 @@ test('SerialSession: transport errors surface as an error state frame', async ()
   assert.deepEqual(frames.at(-1), { type: 'state', state: 'error', message: 'read failed' });
 });
 
+test('SerialSession: a write-callback failure does not look like a lost device', async () => {
+  const transport = new FakeTransport();
+  const session = new SerialSession({
+    id: 'write-err',
+    path: 'COM5',
+    baudRate: 115200,
+    transport,
+    presencePolicy: 'intermittent',
+    stableId: 'usb-stable-write',
+    reconnectDelaysMs: [50],
+  });
+  await session.open();
+  assert.equal(session.getState(), 'connected');
+
+  // 写回调失败只属于那一次 write：读句柄还在，不能把会话打成 waiting-device。
+  transport.emitError(Object.assign(new Error('write failed'), { code: 'session/write-failed' }));
+  assert.equal(session.getState(), 'connected');
+
+  await session.close();
+});
+
 test('SerialSession: close flushes a final partial line, disposes the transport, and reports disconnected', async () => {
   const transport = new FakeTransport();
   const session = new SerialSession({ id: 's4', path: 'COM6', baudRate: 115200, transport });
@@ -844,6 +865,7 @@ test('SerialPortTransport: write acknowledges on submit and reports callback err
   await Promise.resolve();
   assert.equal(errors.length, 1);
   assert.match(errors[0].message, /write failed/);
+  assert.equal(errors[0].code, 'session/write-failed', 'write callback errors stay in the write family');
   await transport.close();
 });
 

@@ -1,5 +1,6 @@
 import {
   errorDetails,
+  executionAgentName,
   executionScope,
   executionSessionMeta,
   failure,
@@ -246,10 +247,13 @@ async function waitOnline({ service, values, exec, scope }) {
       try {
         session = await service.open({
           ...validation.options,
+          // 工具开的会话同样属于 agent：channel 决定 openedBy，agent 决定徽标来源名。
+          ...executionSessionMeta(exec),
           // 落点要跟着调用方项目走：否则自己开的会话落在默认项目，随后
           // status/write 被隔离挡住，再调一次 wait-online 还会重复开门。
           projectKey: scope.projectKey,
           ...scope.dshSessionId === null ? {} : { dshSessionId: scope.dshSessionId },
+          agent: executionAgentName(exec),
         });
         created = true;
       } catch (error) {
@@ -348,6 +352,8 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
           const session = await service.open({
             ...values.open,
             ...executionSessionMeta(exec),
+            // 工具提交的来源名要落在会话投影上，壳里的徽标才不是清一色 ai。
+            agent: executionAgentName(exec),
             // 冲突判定与 status/list/close 同一 scope：看不见、也关不掉的旧会话
             // 不能把新打开挡在 already-active 上。
             scope,

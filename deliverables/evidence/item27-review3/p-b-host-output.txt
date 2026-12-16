@@ -1,0 +1,55 @@
+
+=== B1 · 5 个目录混合：retention / capacity / crash-residue / 保留不动 / 活动保留 ===
+  目录字节 = {"crash":164,"ret":167,"cap":167,"keep":175,"live":167}；survivors 合计 = 509；maxBytes = 342
+  期望：crash-old=crash-residue，ret-5d=retention，cap-1d=capacity，keep-today/live-1 不动
+  dryRun summary = {"deleted":3,"crashed":1,"evicted":1,"keptActive":1,"keptRetained":2,"keptUnfinished":0,"removed":[{"directoryName":"crash-old","reason":"crash-residue"},{"directoryName":"ret-5d","reason":"retention"},{"directoryName":"cap-1d","reason":"capacity"}]}
+  [PASS] dryRun：crash-old = crash-residue · crash-residue
+  [PASS] dryRun：ret-5d = retention · retention
+  [PASS] dryRun：cap-1d = capacity · capacity
+  [PASS] dryRun：removed 恰好 3 条 · 3
+  [PASS] dryRun：deleted === removed.length · 3/3
+  [PASS] dryRun：保留目录不在 removed 里
+  [PASS] dryRun：keptActive=1（live-1） · 1
+  [PASS] dryRun：keptRetained=2（保留期阶段留下的 cap-1d + keep-today；cap-1d 后被容量淘汰，口径与基线一致） · 2
+  [PASS] dryRun 真的没删
+  real  summary = {"deleted":3,"crashed":1,"evicted":1,"keptActive":1,"keptRetained":2,"keptUnfinished":0,"freedBytes":498,"removed":[{"directoryName":"crash-old","reason":"crash-residue"},{"directoryName":"ret-5d","reason":"retention"},{"directoryName":"cap-1d","reason":"capacity"}]}
+  [PASS] dryRun 与真删的 removed 完全一致
+  [PASS] 真删：三类原因逐目录正确
+  [PASS] 真删：deleted=3 且 === removed.length
+  [PASS] 三个目录真的被删
+  [PASS] 保留目录与活动目录都还在
+  [PASS] crashed=1 evicted=1 · crashed=1 evicted=1
+  [PASS] freedBytes 与三个目录字节一致 · 498 vs 498
+  [PASS] 既有字段一个不少 + 新增 removed · scanned,deleted,keptActive,keptUnfinished,keptRetained,crashed,evicted,freedBytes,projectBytes,capacityBytes,overCapacityBytes,errors,days,dryRun,removed
+
+=== B3 · 崩溃残留真实性：正常收尾的会话绝不能被标 crash-residue ===
+  removed = [{"directoryName":"closed-5d","reason":"retention"},{"directoryName":"unclosed-4d","reason":"crash-residue"}]；crashed=1 keptUnfinished=1 keptRetained=1
+  [PASS] 正常收尾且超期 → retention（不是 crash-residue） · retention
+  [PASS] 未 closedAt 且 mtime 陈旧 → crash-residue · crash-residue
+  [PASS] 未收尾但新鲜 → 不删、不标崩溃 · undefined
+  [PASS] 当天正常收尾 → 保留
+  [PASS] crashed=1（只有真正的崩溃残留） · 1
+  [PASS] 该删的两个都删了
+
+SUMMARY pass=23 fail=0
+
+=== B2 · 单批 4 目录：old-a(10d)/old-b(9d) 既超 3 天、又比 survivor 更旧；maxBytes 只够留 keep-new ===
+  字节 = {"oldA":205,"oldB":205,"mid":213,"keep":211}；survivors 合计 = 424；maxBytes = 211
+  若按「保留期 vs 容量谁先」不明：old-a/old-b 完全符合容量淘汰顺序（最旧），也完全符合超期。
+  dryRun removed = [{"directoryName":"old-a","reason":"retention"},{"directoryName":"old-b","reason":"retention"},{"directoryName":"fresh-mid","reason":"capacity"}]
+  dryRun 计数 = deleted=3 evicted=1 crashed=0 keptRetained=2 keptActive=0
+  [PASS] old-a（超期）→ retention · retention
+  [PASS] old-b（超期）→ retention · retention
+  [PASS] fresh-mid（未超期、只超容量）→ capacity · capacity
+  [PASS] keep-new 保留，不在 removed 里
+  [PASS] evicted=1（容量只碰了 fresh-mid，没碰更旧的 old-a/old-b） · 1
+  [PASS] deleted=3 === removed.length · 3/3
+  real  removed = [{"directoryName":"old-a","reason":"retention"},{"directoryName":"old-b","reason":"retention"},{"directoryName":"fresh-mid","reason":"capacity"}]；deleted=3 evicted=1
+  [PASS] 真删与 dryRun 的 removed 一致
+  [PASS] 磁盘结果与 removed 一致
+  [PASS] 优先级在真删里同样成立
+  容量层关闭（maxBytes=0）：removed = [{"directoryName":"old-only","reason":"retention"}]
+  [PASS] 容量层关闭时超期目录仍记 retention
+  [PASS] 目录被删
+
+SUMMARY pass=11 fail=0

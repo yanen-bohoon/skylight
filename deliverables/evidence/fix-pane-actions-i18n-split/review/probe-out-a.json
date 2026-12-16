@@ -1,0 +1,684 @@
+{
+  "semantics": {
+    "wrapped": {
+      "mark": true,
+      "flexWrap": "wrap",
+      "overflowX": "hidden",
+      "clientWidth": 399,
+      "scrollWidth": 399,
+      "width": 399,
+      "height": 52,
+      "padL": 4,
+      "padR": 4,
+      "clipRight": 405,
+      "clipped": 0,
+      "icons": [
+        {
+          "action": "copy-log",
+          "left": 14,
+          "right": 38
+        },
+        {
+          "action": "pause",
+          "left": 39,
+          "right": 63
+        },
+        {
+          "action": "clear",
+          "left": 64,
+          "right": 88
+        }
+      ],
+      "children": [
+        {
+          "cls": "dsl-pane-metric dsl-pane-metric-rate",
+          "left": 0,
+          "right": 0,
+          "width": 0
+        },
+        {
+          "cls": "dsl-pane-metric",
+          "left": 14,
+          "right": 51.688,
+          "width": 37.688
+        },
+        {
+          "cls": "dsl-autoscroll-toggle",
+          "left": 52.688,
+          "right": 133.719,
+          "width": 81.031
+        },
+        {
+          "cls": "dsl-autoscroll-toggle",
+          "left": 134.719,
+          "right": 176.391,
+          "width": 41.672
+        },
+        {
+          "cls": "dsl-spacer",
+          "left": 177.391,
+          "right": 179.406,
+          "width": 2.016
+        },
+        {
+          "cls": "dsl-search dsl-pane-search",
+          "left": 180.406,
+          "right": 332.422,
+          "width": 152.016
+        },
+        {
+          "cls": "dsl-filter-summary",
+          "left": 333.422,
+          "right": 405,
+          "width": 71.578
+        },
+        {
+          "cls": "dsl-pane-action-group",
+          "left": 14,
+          "right": 88,
+          "width": 74
+        }
+      ]
+    },
+    "nowrapNeed": {
+      "sw": 400,
+      "cw": 399,
+      "rowRight": 409,
+      "maxDescendantRight": 405.969,
+      "padL": 4,
+      "padR": 4,
+      "kids": [
+        0,
+        37.688,
+        51.031,
+        41.672,
+        0,
+        110,
+        71.578,
+        74
+      ],
+      "gap": 1,
+      "sumKidsGapPad": 400.969,
+      "overflowX": "hidden"
+    },
+    "synthetic": {
+      "sw": 220,
+      "cw": 100,
+      "padL": 10,
+      "padR": 10,
+      "contentBox": 80
+    },
+    "atExactNeed": {
+      "need": 400,
+      "rowClient": 399,
+      "slotWidth": 419
+    },
+    "afterShrinkToNeed": {
+      "state": {
+        "mark": false,
+        "flexWrap": "nowrap",
+        "overflowX": "hidden",
+        "clientWidth": 400,
+        "scrollWidth": 400,
+        "width": 400,
+        "height": 34,
+        "padL": 4,
+        "padR": 4,
+        "clipRight": 406,
+        "clipped": 0,
+        "icons": [
+          {
+            "action": "copy-log",
+            "left": 332,
+            "right": 356
+          },
+          {
+            "action": "pause",
+            "left": 357,
+            "right": 381
+          },
+          {
+            "action": "clear",
+            "left": 382,
+            "right": 406
+          }
+        ],
+        "children": [
+          {
+            "cls": "dsl-pane-metric dsl-pane-metric-rate",
+            "left": 0,
+            "right": 0,
+            "width": 0
+          },
+          {
+            "cls": "dsl-pane-metric",
+            "left": 14,
+            "right": 51.688,
+            "width": 37.688
+          },
+          {
+            "cls": "dsl-autoscroll-toggle",
+            "left": 52.688,
+            "right": 103.75,
+            "width": 51.063
+          },
+          {
+            "cls": "dsl-autoscroll-toggle",
+            "left": 104.75,
+            "right": 146.422,
+            "width": 41.672
+          },
+          {
+            "cls": "dsl-spacer",
+            "left": 147.422,
+            "right": 147.422,
+            "width": 0
+          },
+          {
+            "cls": "dsl-search dsl-pane-search",
+            "left": 148.422,
+            "right": 258.422,
+            "width": 110
+          },
+          {
+            "cls": "dsl-filter-summary",
+            "left": 259.422,
+            "right": 331,
+            "width": 71.578
+          },
+          {
+            "cls": "dsl-pane-action-group",
+            "left": 332,
+            "right": 406,
+            "width": 74
+          }
+        ]
+      }
+    }
+  },
+  "firstframe": {
+    "en380": {
+      "total": 43,
+      "first": [
+        {
+          "t": 115,
+          "mark": true,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        },
+        {
+          "t": 186,
+          "mark": true,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        },
+        {
+          "t": 204,
+          "mark": true,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        },
+        {
+          "t": 216,
+          "mark": true,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        },
+        {
+          "t": 232,
+          "mark": true,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        },
+        {
+          "t": 248,
+          "mark": true,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        }
+      ],
+      "clippedFrames": 0,
+      "unwrappedFrames": 0
+    },
+    "zh379": {
+      "total": 49,
+      "first": [
+        {
+          "t": 75,
+          "mark": false,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        },
+        {
+          "t": 83,
+          "mark": false,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        },
+        {
+          "t": 88,
+          "mark": false,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        },
+        {
+          "t": 105,
+          "mark": false,
+          "wrap": "wrap",
+          "h": 53,
+          "clipped": 0
+        }
+      ],
+      "clippedFrames": 0
+    },
+    "zh380": {
+      "total": 52,
+      "first": [
+        {
+          "t": 203,
+          "mark": false,
+          "wrap": "nowrap",
+          "h": 34,
+          "clipped": 0
+        },
+        {
+          "t": 229,
+          "mark": false,
+          "wrap": "nowrap",
+          "h": 34,
+          "clipped": 0
+        },
+        {
+          "t": 244,
+          "mark": false,
+          "wrap": "nowrap",
+          "h": 34,
+          "clipped": 0
+        },
+        {
+          "t": 250,
+          "mark": false,
+          "wrap": "nowrap",
+          "h": 34,
+          "clipped": 0
+        }
+      ],
+      "clippedFrames": 0
+    }
+  },
+  "critical": {
+    "zh379": {
+      "rows": [
+        {
+          "mark": false,
+          "flexWrap": "wrap",
+          "overflowX": "hidden",
+          "clientWidth": 359,
+          "scrollWidth": 359,
+          "width": 359,
+          "height": 53,
+          "padL": 4,
+          "padR": 4,
+          "clipRight": 365,
+          "clipped": 0,
+          "icons": [
+            {
+              "action": "copy-log",
+              "left": 82.047,
+              "right": 106.047
+            },
+            {
+              "action": "pause",
+              "left": 107.047,
+              "right": 131.047
+            },
+            {
+              "action": "clear",
+              "left": 132.047,
+              "right": 156.047
+            }
+          ],
+          "children": [
+            {
+              "cls": "dsl-pane-metric dsl-pane-metric-rate",
+              "left": 0,
+              "right": 0,
+              "width": 0
+            },
+            {
+              "cls": "dsl-pane-metric",
+              "left": 14,
+              "right": 36.609,
+              "width": 22.609
+            },
+            {
+              "cls": "dsl-autoscroll-toggle",
+              "left": 37.609,
+              "right": 103.609,
+              "width": 66
+            },
+            {
+              "cls": "dsl-autoscroll-toggle",
+              "left": 104.609,
+              "right": 146.281,
+              "width": 41.672
+            },
+            {
+              "cls": "dsl-spacer",
+              "left": 147.281,
+              "right": 180.641,
+              "width": 33.359
+            },
+            {
+              "cls": "dsl-search dsl-pane-search",
+              "left": 181.641,
+              "right": 365,
+              "width": 183.359
+            },
+            {
+              "cls": "dsl-filter-summary",
+              "left": 14,
+              "right": 81.047,
+              "width": 67.047
+            },
+            {
+              "cls": "dsl-pane-action-group",
+              "left": 82.047,
+              "right": 156.047,
+              "width": 74
+            }
+          ]
+        }
+      ],
+      "flipsOver1200ms": 0,
+      "need": [
+        {
+          "sw": 359,
+          "cw": 359
+        }
+      ]
+    },
+    "zh380": {
+      "rows": [
+        {
+          "mark": false,
+          "flexWrap": "nowrap",
+          "overflowX": "hidden",
+          "clientWidth": 360,
+          "scrollWidth": 360,
+          "width": 360,
+          "height": 34,
+          "padL": 4,
+          "padR": 4,
+          "clipRight": 366,
+          "clipped": 0,
+          "icons": [
+            {
+              "action": "copy-log",
+              "left": 292,
+              "right": 316
+            },
+            {
+              "action": "pause",
+              "left": 317,
+              "right": 341
+            },
+            {
+              "action": "clear",
+              "left": 342,
+              "right": 366
+            }
+          ],
+          "children": [
+            {
+              "cls": "dsl-pane-metric dsl-pane-metric-rate",
+              "left": 0,
+              "right": 0,
+              "width": 0
+            },
+            {
+              "cls": "dsl-pane-metric",
+              "left": 14,
+              "right": 36.609,
+              "width": 22.609
+            },
+            {
+              "cls": "dsl-autoscroll-toggle",
+              "left": 37.609,
+              "right": 68.281,
+              "width": 30.672
+            },
+            {
+              "cls": "dsl-autoscroll-toggle",
+              "left": 69.281,
+              "right": 110.953,
+              "width": 41.672
+            },
+            {
+              "cls": "dsl-spacer",
+              "left": 111.953,
+              "right": 111.953,
+              "width": 0
+            },
+            {
+              "cls": "dsl-search dsl-pane-search",
+              "left": 112.953,
+              "right": 222.953,
+              "width": 110
+            },
+            {
+              "cls": "dsl-filter-summary",
+              "left": 223.953,
+              "right": 291,
+              "width": 67.047
+            },
+            {
+              "cls": "dsl-pane-action-group",
+              "left": 292,
+              "right": 366,
+              "width": 74
+            }
+          ]
+        }
+      ],
+      "flipsOver1200ms": 0,
+      "need": [
+        {
+          "sw": 360,
+          "cw": 360
+        }
+      ]
+    },
+    "en379": {
+      "rows": [
+        {
+          "mark": false,
+          "flexWrap": "wrap",
+          "overflowX": "hidden",
+          "clientWidth": 359,
+          "scrollWidth": 359,
+          "width": 359,
+          "height": 53,
+          "padL": 4,
+          "padR": 4,
+          "clipRight": 365,
+          "clipped": 0,
+          "icons": [
+            {
+              "action": "copy-log",
+              "left": 86.578,
+              "right": 110.578
+            },
+            {
+              "action": "pause",
+              "left": 111.578,
+              "right": 135.578
+            },
+            {
+              "action": "clear",
+              "left": 136.578,
+              "right": 160.578
+            }
+          ],
+          "children": [
+            {
+              "cls": "dsl-pane-metric dsl-pane-metric-rate",
+              "left": 0,
+              "right": 0,
+              "width": 0
+            },
+            {
+              "cls": "dsl-pane-metric",
+              "left": 14,
+              "right": 51.688,
+              "width": 37.688
+            },
+            {
+              "cls": "dsl-autoscroll-toggle",
+              "left": 52.688,
+              "right": 133.719,
+              "width": 81.031
+            },
+            {
+              "cls": "dsl-autoscroll-toggle",
+              "left": 134.719,
+              "right": 176.391,
+              "width": 41.672
+            },
+            {
+              "cls": "dsl-spacer",
+              "left": 177.391,
+              "right": 195.688,
+              "width": 18.297
+            },
+            {
+              "cls": "dsl-search dsl-pane-search",
+              "left": 196.688,
+              "right": 365,
+              "width": 168.313
+            },
+            {
+              "cls": "dsl-filter-summary",
+              "left": 14,
+              "right": 85.578,
+              "width": 71.578
+            },
+            {
+              "cls": "dsl-pane-action-group",
+              "left": 86.578,
+              "right": 160.578,
+              "width": 74
+            }
+          ]
+        }
+      ],
+      "flipsOver1200ms": 0,
+      "need": [
+        {
+          "sw": 359,
+          "cw": 359
+        }
+      ]
+    },
+    "en380": {
+      "rows": [
+        {
+          "mark": true,
+          "flexWrap": "wrap",
+          "overflowX": "hidden",
+          "clientWidth": 360,
+          "scrollWidth": 360,
+          "width": 360,
+          "height": 53,
+          "padL": 4,
+          "padR": 4,
+          "clipRight": 366,
+          "clipped": 0,
+          "icons": [
+            {
+              "action": "copy-log",
+              "left": 86.578,
+              "right": 110.578
+            },
+            {
+              "action": "pause",
+              "left": 111.578,
+              "right": 135.578
+            },
+            {
+              "action": "clear",
+              "left": 136.578,
+              "right": 160.578
+            }
+          ],
+          "children": [
+            {
+              "cls": "dsl-pane-metric dsl-pane-metric-rate",
+              "left": 0,
+              "right": 0,
+              "width": 0
+            },
+            {
+              "cls": "dsl-pane-metric",
+              "left": 14,
+              "right": 51.688,
+              "width": 37.688
+            },
+            {
+              "cls": "dsl-autoscroll-toggle",
+              "left": 52.688,
+              "right": 133.719,
+              "width": 81.031
+            },
+            {
+              "cls": "dsl-autoscroll-toggle",
+              "left": 134.719,
+              "right": 176.391,
+              "width": 41.672
+            },
+            {
+              "cls": "dsl-spacer",
+              "left": 177.391,
+              "right": 196.188,
+              "width": 18.797
+            },
+            {
+              "cls": "dsl-search dsl-pane-search",
+              "left": 197.188,
+              "right": 366,
+              "width": 168.813
+            },
+            {
+              "cls": "dsl-filter-summary",
+              "left": 14,
+              "right": 85.578,
+              "width": 71.578
+            },
+            {
+              "cls": "dsl-pane-action-group",
+              "left": 86.578,
+              "right": 160.578,
+              "width": 74
+            }
+          ]
+        }
+      ],
+      "flipsOver1200ms": 0,
+      "need": [
+        {
+          "sw": 400,
+          "cw": 360
+        }
+      ]
+    }
+  }
+}

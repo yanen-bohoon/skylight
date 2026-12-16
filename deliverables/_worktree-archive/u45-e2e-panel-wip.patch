@@ -1,0 +1,168 @@
+diff --git a/client-src/model/serial-log-settings-store.js b/client-src/model/serial-log-settings-store.js
+index bbe7fd5..b522145 100644
+--- a/client-src/model/serial-log-settings-store.js
++++ b/client-src/model/serial-log-settings-store.js
+@@ -18,9 +18,16 @@ export class SerialLogSettingsStore {
+       #sources = Object.freeze({});
+       /** 用户显式写过（且合法）的键：只有这些才落盘，缺失键才能一直保持「缺失」。 */
+       #explicit = new Set();
+-
+-      constructor(storage = defaultSettingsStorage()) {
++      /** 缺省值（`SETTINGS_DEFAULTS` 的副本）；壳用 `options.defaults` 覆盖 `scopeLevel` 这一类。 */
++      #defaults = SETTINGS_DEFAULTS;
++
++      /**
++       * `options.defaults` 只给壳用：壳是"这一整台主机"的视角（root 令牌没有项目上下文），
++       * 而挂件默认是 `project`。它只改缺省值——用户显式存过的键仍然赢。
++       */
++      constructor(storage = defaultSettingsStorage(), options = {}) {
+         this.#storage = storage ?? null;
++        this.#defaults = Object.freeze({ ...SETTINGS_DEFAULTS, ...(options?.defaults ?? {}) });
+       }
+ 
+       get = () => this.#settings;
+@@ -62,7 +69,7 @@ export class SerialLogSettingsStore {
+       }
+ 
+       load = () => {
+-        const defaults = { ...SETTINGS_DEFAULTS };
++        const defaults = { ...this.#defaults };
+         const errors = [];
+         const storage = this.#storage;
+         if (storage === null || typeof storage.getItem !== 'function') {
+@@ -94,7 +101,7 @@ export class SerialLogSettingsStore {
+           return this.#commit(defaults, errors, SerialLogSettingsStore.#sourcesFor('unavailable'), []);
+         }
+ 
+-        const next = { ...SETTINGS_DEFAULTS };
++        const next = { ...this.#defaults };
+         const sources = SerialLogSettingsStore.#sourcesFor('missing');
+         const explicit = [];
+         for (const key of SETTINGS_KEYS) {
+@@ -129,7 +136,7 @@ export class SerialLogSettingsStore {
+           if (key === 'logRetentionDays' && (value === null || value === '')) {
+             // 清空保留天数 = 回到「未设置，跟随 Host」：从落盘对象里删掉这个键。
+             // 0 是「不按天删」这条真实语义，绝不能被空输入误触发（与旧行为一致）。
+-            next[key] = SETTINGS_DEFAULTS[key];
++            next[key] = this.#defaults[key];
+             sources[key] = 'missing';
+             explicit.delete(key);
+             continue;
+diff --git a/client.js b/client.js
+index 89bbb28..d7b0f2c 100644
+--- a/client.js
++++ b/client.js
+@@ -3319,9 +3319,16 @@ window.__ModuleLoader__.load({
+           #sources = Object.freeze({});
+           /** 用户显式写过（且合法）的键：只有这些才落盘，缺失键才能一直保持「缺失」。 */
+           #explicit = new Set();
+-
+-          constructor(storage = defaultSettingsStorage()) {
++          /** 缺省值（`SETTINGS_DEFAULTS` 的副本）；壳用 `options.defaults` 覆盖 `scopeLevel` 这一类。 */
++          #defaults = SETTINGS_DEFAULTS;
++
++          /**
++           * `options.defaults` 只给壳用：壳是"这一整台主机"的视角（root 令牌没有项目上下文），
++           * 而挂件默认是 `project`。它只改缺省值——用户显式存过的键仍然赢。
++           */
++          constructor(storage = defaultSettingsStorage(), options = {}) {
+             this.#storage = storage ?? null;
++            this.#defaults = Object.freeze({ ...SETTINGS_DEFAULTS, ...(options?.defaults ?? {}) });
+           }
+ 
+           get = () => this.#settings;
+@@ -3363,7 +3370,7 @@ window.__ModuleLoader__.load({
+           }
+ 
+           load = () => {
+-            const defaults = { ...SETTINGS_DEFAULTS };
++            const defaults = { ...this.#defaults };
+             const errors = [];
+             const storage = this.#storage;
+             if (storage === null || typeof storage.getItem !== 'function') {
+@@ -3395,7 +3402,7 @@ window.__ModuleLoader__.load({
+               return this.#commit(defaults, errors, SerialLogSettingsStore.#sourcesFor('unavailable'), []);
+             }
+ 
+-            const next = { ...SETTINGS_DEFAULTS };
++            const next = { ...this.#defaults };
+             const sources = SerialLogSettingsStore.#sourcesFor('missing');
+             const explicit = [];
+             for (const key of SETTINGS_KEYS) {
+@@ -3430,7 +3437,7 @@ window.__ModuleLoader__.load({
+               if (key === 'logRetentionDays' && (value === null || value === '')) {
+                 // 清空保留天数 = 回到「未设置，跟随 Host」：从落盘对象里删掉这个键。
+                 // 0 是「不按天删」这条真实语义，绝不能被空输入误触发（与旧行为一致）。
+-                next[key] = SETTINGS_DEFAULTS[key];
++                next[key] = this.#defaults[key];
+                 sources[key] = 'missing';
+                 explicit.delete(key);
+                 continue;
+@@ -26238,14 +26245,20 @@ window.__ModuleLoader__.load({
+       apply(ctx) {
+         ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'serial-log: locale dictionaries');
+         const t = ctx.locale.bind(NS);
+-        const settingsStore = new SerialLogSettingsStore();
+-        const historyStore = new SerialLogHistoryStore();
+-        const deviceStore = new SerialLogDeviceStore();
+         // U33 B1：壳由页面上的宿主脚本（shell/host.mjs）提供真 slots；DSH 宿主没有这个键。
+         // DSH 0.3 的客户端上下文是 cordis 严格代理：读未注入的服务（例如 shell）会直接抛
+         // `cannot get property "shell" without inject`；壳路径交的是普通对象，读到的是 undefined。
+         let shellMode = false;
+         try { shellMode = ctx.shell === true; } catch { shellMode = false; }
++        // U45：壳是"这一整台主机"的视角——它拿 root 令牌，没有项目上下文（`sessions.list` 回的
++        // `projectKey` 恒为 null）。挂件的默认作用域是 `project`，project 级 + 未知项目时
++        // `#visibleInScope` 会隐藏一切，所以壳的**缺省值**改成 `global`：全局在任何时候都可见，
++        // 而 `project` 的隔离规则（未知项目 = 不可见）一个字不改，DSH 路径也拿不到这份覆盖。
++        // 用户显式设置过 `scopeLevel` 时仍以用户的为准（这里只是缺省值）。
++        const shellSettingsDefaults = shellMode ? { scopeLevel: 'global' } : {};
++        const settingsStore = new SerialLogSettingsStore(undefined, { defaults: shellSettingsDefaults });
++        const historyStore = new SerialLogHistoryStore();
++        const deviceStore = new SerialLogDeviceStore();
+         // U23: the renderer has exactly one road to the host (搂4.8). The host (shell / preload)
+         // binds the bridge on connection.transport; the models only know rpc/events/stream.
+         // 壳里必须经过 `lib/transport` 的 seam（首帧校验、since 游标、每会话一条都在那里判）；
+diff --git a/shell/main.mjs b/shell/main.mjs
+index 1576348..2b14c96 100644
+--- a/shell/main.mjs
++++ b/shell/main.mjs
+@@ -5,6 +5,7 @@ import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/
+ import { readDiscovery, waitForHost } from '../app/launch.mjs';
+ import { acquireInstance, buildHostSpawn, helloOnPipe, readLockFile } from '../app/lock.mjs';
+ import { createHostBridge } from './bridge.mjs';
++import { createDslRpcAdapter, DSL_RPC_PREFIX } from './dsl-rpc-adapter.mjs';
+ 
+ /**
+  * 桌面壳的主进程（冻结契约 a00db21 §1、§2.1、§4.3、§4.8）。
+@@ -81,6 +82,10 @@ export const HOST_FAILED_CHANNEL = 'io-workbench:host-failed';
+  */
+ const RPC_ENVELOPE_KEYS = Object.freeze(['action', 'params', 'client']);
+ 
++/** U45：面板发的是 DSH 时代的旧方法名（`serialLog/session/list` …），独立主机只认冻结动作。
++ * 转接只在这一层（`shell/dsl-rpc-adapter.mjs` 有完整论证）：`--shell` 这条路进转接，
++ * DSH 插件那条路根本不过这里，所以它的旧名与 26 条路由一字不动。 */
++
+ export function rpcRequestFrom(options) {
+   const source = options !== null && typeof options === 'object' ? options : {};
+   const request = {};
+@@ -562,8 +567,18 @@ export async function createElectronShell({
+   ipcMain.handle('io-workbench:rpc', (_event, action, params, options) => {
+     if (ready === null) return failure('host/not-running', '主机还没起来');
+     const request = rpcRequestFrom(options);
+-    return shell.bridge().connect({ url: ready.url, token: ready.token })
+-      .rpc(request.action ?? action, request.params ?? params, request.client === undefined ? {} : { client: request.client });
++    const bound = shell.bridge().connect({ url: ready.url, token: ready.token });
++    const name = request.action ?? action;
++    const call = (next, body) => bound.rpc(
++      next,
++      body,
++      request.client === undefined ? {} : { client: request.client },
++    );
++    // U45：旧名在这里转成冻结动作（映射与形状在 `shell/dsl-rpc-adapter.mjs`）。不带旧前缀的
++    // 名字原样转发——冻结动作名（`ports.list`、`host.shutdown` …）一个字节都不改地过去。
++    return typeof name === 'string' && name.startsWith(DSL_RPC_PREFIX)
++      ? createDslRpcAdapter({ send: call })(name, request.params ?? params)
++      : call(name, request.params ?? params);
+   });
+   /**
+    * 渲染层自己的窗口动作（U29）：**不是**关主机的路，也不携带任何主机动作名。

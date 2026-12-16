@@ -1,0 +1,60 @@
+[viewport-bench] 渲染层 200 行 40 行/次 0.201ms；20000 行 40 行/次 0.098ms；比值 0.49
+[viewport-bench] 整帧 200 行：投影 0.049ms + 渲染 0.114ms = 0.162ms；20000 行：投影 0.008ms + 渲染 0.099ms = 0.107ms
+[viewport-bench] 2 万行滚动 180 帧：median 0.115ms，p95 0.220ms，worst 2.694ms
+[copy-bench] 模型 37999 字符 / 1000 行；DOM 里只有 31 行；复制得到 37999 字符 / 1000 行
+[copy-bench] parsed 整行：模型 25 字 / 单元格 24 字 → 复制 25 字
+[copy-bench] parsed 反向选到时间戳列：复制 6 字（不是 0）
+[copy-bench] hex 部分选中：复制 25 字（整行原文，不是 0/错子串）
+✔ LineAssembler: CRLF and LF (2.6358ms)
+✔ LineAssembler: CRLF split across chunks (0.1745ms)
+✔ LineAssembler: lone CR split across chunks (0.1374ms)
+✔ LineAssembler: LF split across chunks (0.1368ms)
+✔ LineAssembler: mixed CRLF, CR, LF, and final partial line (0.2822ms)
+✔ LineAssembler: blank LF-terminated lines (0.1573ms)
+✔ LineAssembler: blank CRLF-terminated line (0.1634ms)
+✔ LineAssembler: lone CR line at end of chunk (0.1244ms)
+✔ LineAssembler: ANSI escapes are preserved (0.1672ms)
+✔ LineAssembler: split UTF-8 multi-byte characters are decoded correctly (0.403ms)
+✔ LineAssembler: hostTime follows the chunk that completes each line (0.2836ms)
+✔ LineAssembler: flush without a partial line returns an empty list (0.1471ms)
+✔ LineAssembler: CR at a chunk boundary does not create a phantom line before the next LF (0.1273ms)
+✔ LineAssembler: overwrite mode treats a bare CR as a line redraw (0.1707ms)
+✔ LineAssembler: overwrite mode keeps CRLF and LF line endings (0.1264ms)
+✔ LineAssembler: rejects an invalid maxLineChars (0.5ms)
+✔ LineAssembler: a binary stream without newlines stays bounded and emits truncated fragments (16.5045ms)
+✔ LineAssembler: a very long terminated line is split into bounded fragments (0.2574ms)
+✔ LineAssembler: incremental scanning does not rescan an already checked prefix (206.0654ms)
+✔ 视口只画尾部一屏 + overscan；提示条在滚动容器外面，不遮行也不占版面 (28.5255ms)
+✔ 关掉「自动滚动」后视口不许出现空白：窗口永远跟着 scrollTop (19.106ms)
+✔ 2 万行与 200 行画一样多的行，重绘成本差 ≤ 2 倍 (13.039ms)
+✔ 可见行投影不再随缓冲重建：2 万行与 200 行的「整帧」成本差 ≤ 2 倍 (10.3383ms)
+✔ 2 万行的滚动靠占位高度对位：行号、垫块、提示计数都对得上 (5.6774ms)
+✔ 2 万行连续滚动 3 秒：单帧 ≤ 8ms，且每帧都有 overscan、视口不缺行 (44.9102ms)
+✔ 上滚锚定：新行只落在下方，提示计数在洪水下不漂移，跳到底部回到尾部 (18.552ms)
+✔ 新行到达只追加一个节点：跟随模式下窗口平移一行，不整块重建 (16.2753ms)
+✔ 缓冲满 + 上滚 + 洪水：裁行补偿把位置一起往回挪，视口那一行纹丝不动 (30.0581ms)
+✔ 裁行补偿的写回是纯决策 + 一次 DOM 写入（token 没变就不碰滚动条） (0.3293ms)
+✔ clear() 复位视口：滚动位置与跟随全部回到初始 (17.6932ms)
+✔ 快照帧把滚动位置夹回新缓冲内，不会被静默弹到底部 (16.5892ms)
+✔ 视口高度靠 ResizeObserver 更新：拖分栏变高后底部不空白 (30.3721ms)
+✔ 行高有两条守门：CSS 变量必须等于常量，实测行高改变几何 (17.3017ms)
+✔ 只写不读的字段不再暴露：logAnchorId / logTrimmedLines 已删除 (4.6132ms)
+✔ 长行在 DOM 里仍是全文；拖选 / Ctrl+A 经 onCopy 复制到模型全文 (10.3525ms)
+✔ 选 1000 行、其中 960 行没渲染：复制内容与模型全文逐字相等 (11.1441ms)
+✔ onCopy 真的挂在日志容器上，且写的是模型全文（Ctrl+A 那一下） (12.0856ms)
+✔ 复制范围解析：DOM 只用来定位「第几行、行内第几个字符」，文本一律来自模型 (1.1705ms)
+✔ onCopy：parsed 整行不丢字、hex 部分选中不切空串、反向选时间戳列不写空串 (8.9729ms)
+✔ 2 千行（今天的上限）下搜索、过滤、暂停仍然正确 (38.8456ms)
+✔ 2 万行里搜索高亮仍然只落在画出来的命中上 (4.2785ms)
+✔ 纯函数：computeLogViewport 的跟随与上滚两种口径 (0.2078ms)
+✔ 分数行高不被取整：27.4px 下 500000px 处仍是同一行（差 270 行是 bug） (5.4067ms)
+✔ 面板 effect → 写回函数的接线有守门（评审 M10） (0.7645ms)
+✔ the plain-line fast path parses exactly like the ANSI/control path (0.3508ms)
+ℹ tests 45
+ℹ suites 0
+ℹ pass 45
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3088.0971

@@ -1,0 +1,223 @@
+﻿
+
+id      : M1
+what    : 落盘依赖订阅者
+applied : yes
+exit    : 1
+failed  : ✖ 落盘不依赖界面：一行不订阅也把 10 万行写全，droppedLines 为 0 (146.4192ms) | ✖ 服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾再压缩 (51.5806ms) | ✖ 总账一致（P2-1）：首批被拒的行只算一次，会话与写入器逐场景相等 (7.2548ms) | ✖ failing tests:
+
+id      : M2
+what    : 去掉写队列高水位回压
+applied : yes
+exit    : 1
+failed  : ✖ 落盘不依赖界面：一行不订阅也把 10 万行写全，droppedLines 为 0 (305.7063ms) | ✖ failing tests:
+
+id      : M3
+what    : 去掉打开时的半行修复
+applied : yes
+exit    : 1
+failed  : ✖ 崩溃安全：重启后读不到半行，已 fsync 的行全部可读，并接着同一个目录写 (30.6281ms) | ✖ 崩溃发生在 ~n 目录时也能被接着用（不留下永久半行垃圾） (40.3695ms) | ✖ failing tests:
+
+id      : M4
+what    : 关闭时不等队列写完（只去掉 close 里那句）
+applied : yes
+exit    : 1
+failed  : ✖ 会话关闭：先把队列写完，再 fsync，最后才关文件、记 closedAt (15.7513ms) | ✖ 排空超时（P1-5）：flush 明确失败，close 如实记失败并把队列算进丢失 (1016.2483ms) | ✖ failing tests:
+
+id      : M5
+what    : 关闭时不 fsync
+applied : yes
+exit    : 1
+failed  : ✖ 持久化口径：persistedLines 是「写进文件」，durableLines 才是「已 fsync」 (131.3611ms) | ✖ 会话关闭：先把队列写完，再 fsync，最后才关文件、记 closedAt (27.5625ms) | ✖ failing tests:
+
+id      : M6
+what    : 写失败不上报（writer 单路径）
+applied : yes
+exit    : 1
+failed  : ✖ 目录被外部删掉：写入不许再报 accepted，必须失败并把行计入丢失 (12.1027ms) | ✖ 总账一致（P2-1）：首批被拒的行只算一次，会话与写入器逐场景相等 (12.9298ms) | ✖ failing tests:
+
+id      : M7
+what    : 去掉活动会话保护
+applied : yes
+exit    : 1
+failed  : ✖ 保留期四场景：days=3 只删 4 天前那个，活动会话即使很旧也保留 (58.4793ms) | ✖ 跨进程：另一个进程的 prune 不许删正在写的会话 (100.7208ms) | ✖ failing tests:
+
+id      : M8
+what    : 去掉 days<=0「不按天删」
+applied : yes
+exit    : 1
+failed  : ✖ 保留期：dryRun 只报不删、重复扫描幂等、days=0 不删 (38.2539ms) | ✖ 两层淘汰（3 天 + 2 GiB）：取先触发者；days=0 只关按天、容量仍生效 (95.7659ms) | ✖ failing tests:
+
+id      : M9
+what    : 去掉 dryRun 只报不删
+applied : yes
+exit    : 1
+failed  : ✖ 保留期：dryRun 只报不删、重复扫描幂等、days=0 不删 (17.477ms) | ✖ RPC logs/prune：汇总字段齐全，只清调用方这个项目 (43.9632ms) | ✖ failing tests:
+
+id      : M10
+what    : 去掉真实路径/链接防护
+applied : yes
+exit    : 1
+failed  : ✖ 安全防护：链接、非本模块目录、普通文件、越界参数一律不动 (9.4223ms) | ✖ failing tests:
+
+id      : M11
+what    : 去掉 offset 越界校验
+applied : yes
+exit    : 1
+failed  : ✖ 收尾压缩：关闭后压成 .ndjson.gz，分页读（含索引缺失回退）逐字节相等 (211.5447ms) | ✖ RPC logs/read：分页拼接与文件逐字节相等，越界参数有明确错误和 details (100.9135ms) | ✖ failing tests:
+
+id      : M12
+what    : prune 不按调用方项目
+applied : yes
+exit    : 1
+failed  : ✖ ~n 目录名：11 次同名重启产生的 ~2..~11 都能被解析、清理和读取 (271.6505ms) | ✖ 保留期四场景：days=3 只删 4 天前那个，活动会话即使很旧也保留 (46.3377ms) | ✖ 崩溃会话的陈旧规则：closedAt=null 只在超过 max(days,1天) 后才清理 (33.2095ms) | ✖ 跨进程：另一个进程的 prune 不许删正在写的会话 (89.6438ms) | ✖ 保留期：dryRun 只报不删、重复扫描幂等、days=0 不删 (15.2929ms) | ✖ 容量上限：按最旧的已收尾会话淘汰，活动会话不动，仍超限要如实告警 (51.9781ms) | ✖ 安全防护：链接、非本模块目录、普通文件、越界参数一律不动 (4.9851ms) | ✖ RPC logs/prune：汇总字段齐全，只清调用方这个项目 
+          (28.3313ms) | ✖ RPC 作用域（P1-6）：没有 dshSessionId 就拒绝，伪造 projectKey 也拒绝 (15.9089ms) | ✖ 两层淘汰（3 天 + 2 GiB）：取先触发者；days=0 只关按天、容量仍生效 (32.6465ms) | ✖ failing tests:
+
+id      : M13
+what    : 关闭会话时不收尾写入器
+applied : yes
+exit    : 1
+failed  : ✖ 服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾再压缩 (11.6186ms) | ✖ failing tests:
+
+id      : M14
+what    : x 不带换行（改冻结格式）
+applied : yes
+exit    : 1
+failed  : ✖ 日志契约：目录 hash、ndjson 字段、行源映射、meta 与 fsync 默认值区间 (28.6767ms) | ✖ 落盘不依赖界面：一行不订阅也把 10 万行写全，droppedLines 为 0 (342.2763ms) | ✖ 崩溃安全：重启后读不到半行，已 fsync 的行全部可读，并接着同一个目录写 (36.5152ms) | ✖ 崩溃发生在 ~n 目录时也能被接着用（不留下永久半行垃圾） (48.9238ms) | ✖ 服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾再压缩 (31.7676ms) | ✖ 撕裂写的坏行（P1-7）：跳过并计数，前后行照常分页 (38.9682ms) | ✖ 小页（P2-3）：maxBytes 小于一行时只返回一整行，不放大到 64 KiB (17.718ms) | ✖ failing tes
+          ts:
+
+id      : M15
+what    : 两条失败上报路径都去掉
+applied : yes
+exit    : 1
+failed  : ✖ 落盘失败不静默：cause=persist-failed 如实上报，会话继续读（明确选择） (8.3491ms) | ✖ 目录被外部删掉：写入不许再报 accepted，必须失败并把行计入丢失 (11.2235ms) | ✖ 总账一致（P2-1）：首批被拒的行只算一次，会话与写入器逐场景相等 (11.6953ms) | ✖ failing tests:
+
+id      : N1
+what    : ~n 先过整名白名单（阻断1 原形）
+applied : yes
+exit    : 1
+failed  : ✖ ~n 目录名：11 次同名重启产生的 ~2..~11 都能被解析、清理和读取 (1.4871ms) | ✖ failing tests:
+
+id      : N2
+what    : 去掉写者租约活动判定
+applied : yes
+exit    : 1
+failed  : ✖ 跨进程：另一个进程的 prune 不许删正在写的会话 (107.0802ms) | ✖ failing tests:
+
+id      : N3
+what    : 目标消失不检查（继续 accepted）
+applied : yes
+exit    : 1
+failed  : ✖ 目录被外部删掉：写入不许再报 accepted，必须失败并把行计入丢失 (12.404ms) | ✖ 总账一致（P2-1）：首批被拒的行只算一次，会话与写入器逐场景相等 (13.3639ms) | ✖ failing tests:
+
+id      : N4
+what    : 去掉崩溃会话陈旧规则
+applied : yes
+exit    : 1
+failed  : ✖ 崩溃会话的陈旧规则：closedAt=null 只在超过 max(days,1天) 后才清理 (33.3478ms) | ✖ 跨进程：另一个进程的 prune 不许删正在写的会话 (144.256ms) | ✖ failing tests:
+
+id      : N5
+what    : 去掉容量淘汰
+applied : yes
+exit    : 1
+failed  : ✖ 容量上限：按最旧的已收尾会话淘汰，活动会话不动，仍超限要如实告警 (65.9551ms) | ✖ 两层淘汰（3 天 + 2 GiB）：取先触发者；days=0 只关按天、容量仍生效 (74.6825ms) | ✖ failing tests:
+
+id      : N6
+what    : 去掉收尾压缩
+applied : yes
+exit    : 1
+failed  : ✖ 收尾压缩：关闭后压成 .ndjson.gz，分页读（含索引缺失回退）逐字节相等 (18.9834ms) | ✖ 服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾再压缩 (24.4402ms) | ✖ failing tests:
+
+id      : N7
+what    : durable 计数不更新
+applied : yes
+exit    : 1
+failed  : ✖ 落盘不依赖界面：一行不订阅也把 10 万行写全，droppedLines 为 0 (503.2125ms) | ✖ 持久化口径：persistedLines 是「写进文件」，durableLines 才是「已 fsync」 (69.2495ms) | ✖ fsync 定时器真的按间隔发生：间隔 300ms 会让 durable 自己追上来 (3030.3913ms) | ✖ 会话关闭：先把队列写完，再 fsync，最后才关文件、记 closedAt (26.9435ms) | ✖ failing tests:
+
+id      : N8
+what    : 默认 fsync 间隔改 0
+applied : yes
+exit    : 1
+failed  : ✖ 日志契约：目录 hash、ndjson 字段、行源映射、meta 与 fsync 默认值区间 (3.7382ms) | ✖ 持久化口径：persistedLines 是「写进文件」，durableLines 才是「已 fsync」 (66.3529ms) | ✖ failing tests:
+
+id      : N9
+what    : 默认 fsync 间隔改 1e9
+applied : yes
+exit    : 1
+failed  : ✖ 日志契约：目录 hash、ndjson 字段、行源映射、meta 与 fsync 默认值区间 (3.2622ms) | ✖ failing tests:
+
+id      : N10
+what    : 先 open 再挂落盘（P1-2）
+applied : yes
+exit    : 1
+failed  : ✖ 服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾再压缩 (34.5663ms) | ✖ failing tests:
+
+id      : N11
+what    : dispose 不停定时清理
+applied : yes
+exit    : 1
+failed  : ✖ 定时清理：pruneAllProjects 扫所有项目目录，定时器可启停且 dispose 会停 (56.4367ms) | ✖ failing tests:
+
+id      : N12
+what    : read 返回最早那一次（P1-3）
+applied : yes
+exit    : 1
+failed  : ✖ ~n 目录名：11 次同名重启产生的 ~2..~11 都能被解析、清理和读取 (372.0909ms) | ✖ failing tests:
+
+id      : N13
+what    : P1-5：去掉写队列硬上限
+applied : yes
+exit    : 1
+failed  : ✖ 写队列硬上限（P1-5）：到顶后明确拒绝、计入 linesLost、并只告警一次 (431.748ms) | ✖ 总账一致（P2-1）：首批被拒的行只算一次，会话与写入器逐场景相等 (734.1634ms) | ✖ failing tests:
+
+id      : N14
+what    : P1-5：排空超时不报失败
+applied : NOT-FOUND
+exit    : 
+failed  : 
+
+id      : N15
+what    : P1-6：logs 端点信任 payload 的 projectKey
+applied : yes
+exit    : 1
+failed  : ✖ RPC 作用域（P1-6）：没有 dshSessionId 就拒绝，伪造 projectKey 也拒绝 (20.4497ms) | ✖ failing tests:
+
+id      : N16
+what    : P1-7：坏行不跳过不计数
+applied : yes
+exit    : 1
+failed  : ✖ 撕裂写的坏行（P1-7）：跳过并计数，前后行照常分页 (60.277ms) | ✖ failing tests:
+
+id      : N17
+what    : 默认容量上限回 0（owner 决定没落地）
+applied : yes
+exit    : 1
+failed  : ✖ 两层淘汰（3 天 + 2 GiB）：取先触发者；days=0 只关按天、容量仍生效 (1.5802ms) | ✖ failing tests:
+
+id      : N18
+what    : P1-7：页尾不对齐换行
+applied : yes
+exit    : 1
+failed  : ✖ RPC logs/read：分页拼接与文件逐字节相等，越界参数有明确错误和 details (31.0534ms) | ✖ 撕裂写的坏行（P1-7）：跳过并计数，前后行照常分页 (66.5936ms) | ✖ failing tests:
+
+id      : N19
+what    : P2-1：会话侧把首批被拒再算一次
+applied : yes
+exit    : 1
+failed  : ✖ 总账一致（P2-1）：首批被拒的行只算一次，会话与写入器逐场景相等 (18.279ms) | ✖ failing tests:
+
+id      : N20
+what    : P2-2：超时 details 报队列长度（0）而不是 pendingLines
+applied : yes
+exit    : 1
+failed  : ✖ flush 超时的 details（P2-2）：pendingLines 与真正记进 linesLost 的行数一致 (1012.7391ms) | ✖ failing tests:
+
+id      : N21
+what    : P2-3：小页放大到 64 KiB（lastIndexOf）
+applied : yes
+exit    : 1
+failed  : ✖ 小页（P2-3）：maxBytes 小于一行时只返回一整行，不放大到 64 KiB (22.2787ms) | ✖ failing tests:
+
+
+
+

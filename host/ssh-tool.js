@@ -3,6 +3,7 @@ import { execCommand, isValidRegexSource, waitForTerminal } from './terminal-wai
 import { KEY_NAMES, normalizeKeyName } from './terminal-keys.js';
 import { resolveScope } from './project-scope.js';
 import {
+  executionAgentName,
   executionSessionMeta,
   failure,
   serviceErrorCode,
@@ -880,6 +881,7 @@ function buildTool({ service, sshProfileService = null, sshConnect = null }) {
             ...openOptions(values),
             ...values.profileId === null ? {} : { profileId: values.profileId },
             channel: 'tool',
+            agent: executionAgentName(exec),
             scope: callerScope,
           });
           return {

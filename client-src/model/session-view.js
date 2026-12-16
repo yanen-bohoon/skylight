@@ -147,6 +147,9 @@ export function buildSessionView(record, { portFor, offlineDurationMs }) {
     logRowHeight: Number.isFinite(record.logRowHeight) && record.logRowHeight > 0
       ? record.logRowHeight
       : LOG_ROW_HEIGHT,
+    // 消息列一行能放多少字；0 = 还没量到，长行先按单行裁切。
+    logColumns: Number.isFinite(record.logColumns) && record.logColumns > 0 ? record.logColumns : 0,
+    logLineHeight: Number.isFinite(record.logLineHeight) && record.logLineHeight > 0 ? record.logLineHeight : 0,
     // 只在缓冲真的裁掉了最老的行时变；面板据此把修正后的滚动位置写回 DOM。
     logTrimToken: Number.isFinite(record.logTrimToken) ? record.logTrimToken : 0,
     logFollow: record.logFollow !== false,
@@ -261,6 +264,8 @@ export function createEmptySessionView() {
       logScrollTop: 0,
       logViewportHeight: 0,
       logRowHeight: LOG_ROW_HEIGHT,
+      logColumns: 0,
+      logLineHeight: 0,
       logTrimToken: 0,
       logFollow: true,
       logFollowing: true,

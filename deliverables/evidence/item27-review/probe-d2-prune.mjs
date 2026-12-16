@@ -1,0 +1,33 @@
+﻿import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+import { SerialLogArchive, projectScopeHash } from './host/log-archive.js';
+import { HistoryBrowserModel } from './client-src/model/history-browser-model.js';
+const NOW = Date.parse('2025-03-10T08:00:00.000Z');
+const DAY = 86400000;
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'item27-d2-probe-'));
+const logsDir = path.join(root, 'logs');
+const PROJECT = 'proj-d';
+function seed(sessionId, { dir = sessionId, closedAt, text }) {
+  const d = path.join(logsDir, projectScopeHash(PROJECT), dir);
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'lines.ndjson'), `${JSON.stringify({ t: NOW, s: 'rx', x: text + '\n' })}\n`);
+  fs.writeFileSync(path.join(d, 'meta.json'), JSON.stringify({ sessionId, kind: 'serial', createdAt: NOW - 5 * DAY, closedAt }));
+}
+seed('old-one', { closedAt: NOW - 5 * DAY, text: 'old' });
+seed('keep-one', { closedAt: NOW - 1 * DAY, text: 'keep' });
+const archive = new SerialLogArchive({ directory: logsDir, now: () => NOW, compressOnClose: false, retentionDays: 3 });
+const calls = { sessions: 0, prune: 0, settings: 0 };
+const browser = new HistoryBrowserModel({
+  entries: () => [{ key: 'serial:old-one', transport: 'serial', lastSessionId: 'old-one', lines: [], ts: NOW }],
+  listLogSessions: async () => { calls.sessions += 1; return { ok: true, value: { sessions: await archive.listSessions({ projectKey: PROJECT }) } }; },
+  pruneLogs: async (req) => { calls.prune += 1; return { ok: true, value: await archive.prune({ projectKey: PROJECT, days: req.days ?? 3, dryRun: req.dryRun, activeSessionIds: [] }) }; },
+});
+browser.open();
+await new Promise(r => setTimeout(r, 400));
+const snap = browser.getSnapshot();
+console.log('面板打开后：prune 请求数 =', calls.prune, ' logs/sessions 请求数 =', calls.sessions, ' logs/settings 请求数 =', calls.settings);
+console.log('prune 汇总 =', JSON.stringify(snap.historyBrowser.prune));
+console.log('viewer.settings =', JSON.stringify(snap.historyBrowser.viewer.getSettings()), 'settingsError =', snap.historyBrowser.viewer.getSnapshot().settingsError);
+console.log('剩余目录 =', fs.readdirSync(path.join(logsDir, projectScopeHash(PROJECT))).join(','));
+// 第二次打开：应当再清一次（幂等）
+browser.close(); browser.open(); await new Promise(r => setTimeout(r, 400));
+console.log('再次打开后 prune 请求数 =', calls.prune, ' 剩余目录 =', fs.readdirSync(path.join(logsDir, projectScopeHash(PROJECT))).join(','));

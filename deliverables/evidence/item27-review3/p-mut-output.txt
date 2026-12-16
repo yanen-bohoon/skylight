@@ -1,0 +1,69 @@
+=== BEFORE (pristine workspace) ===
+  client-src/model/serial-log-model.js                 1331D5EE1D8AFFA095382CE7F87D46E0CD7ED3CFD27ED64573A9A7D1F53E3194
+  client-src/model/history-browser-model.js            B657E09137E4E4B31A592471BF64B2C57BFAE78471EA08D55CD40763DEE6DAE7
+  client-src/ui/sheets.js                              4F2836741DE472F4A08C7BCD501EEF2F327C0FD7260BF9A0A6F83275841B58EE
+  client-src/model/serial-log-settings-store.js        5F80A712FEAD4D978DD74D152E4ABE714CFD9EC2366D56045C446841F73B0662
+  host/log-archive.js                                  1CE697D1ADF6A9E078BFE5417DD7897C313D6A21B459CE147EB87873C7611F29
+  host/rpc.js                                          D6A75CD64B529C7B17368AA8EA320B2942991464CC4F2D2374509CABC1A2D4D2
+  client.js                                            32DC1336237DAD04B13A37267B86009910B38C24A92538A1BB336AAE3F684846
+
+=== mutation R2-A1 on client-src/model/serial-log-model.js ===
+  tests=34 pass=32 fail=2
+    failed: item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 30 天生效，5 天前保留
+    failed: item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值非法
+    failed: item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 30 天生效，5 天前保留
+    failed: item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值非法
+  verdict: RED
+  restored client-src/model/serial-log-model.js: SHA256 identical 1331D5EE1D8AFFA095382CE7F87D46E0CD7ED3CFD27ED64573A9A7D1F53E3194
+
+=== mutation R2-A2 on client-src/ui/sheets.js ===
+  rebuild client.js: client.js rebuilt: ui/sheets
+  tests=14 pass=12 fail=2
+    failed: item27 界面 · 保留天数未设置时为「未设置」并跟随 Host，不显示用户没设过的 3
+    failed: item27 界面 · 清空 storage：请求不带 days，提示「未设置跟随 Host 30 天」，不出现「按 3 天保留」
+    failed: item27 界面 · 保留天数未设置时为「未设置」并跟随 Host，不显示用户没设过的 3
+    failed: item27 界面 · 清空 storage：请求不带 days，提示「未设置跟随 Host 30 天」，不出现「按 3 天保留」
+  verdict: RED
+  restored client-src/ui/sheets.js: SHA256 identical 4F2836741DE472F4A08C7BCD501EEF2F327C0FD7260BF9A0A6F83275841B58EE
+
+=== mutation R2-B1 on client-src/model/history-browser-model.js ===
+  tests=20 pass=17 fail=3
+    failed: item27 · 逐目录删除原因照抄 Host：4 目录混合（保留 + 容量 + 崩溃残留 + 保留不动）
+    failed: item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档）
+    failed: item27 · 旧 Host 没有 removed 字段：逐目录写「原因未知」，不按顺序猜
+    failed: item27 · 逐目录删除原因照抄 Host：4 目录混合（保留 + 容量 + 崩溃残留 + 保留不动）
+    failed: item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档）
+    failed: item27 · 旧 Host 没有 removed 字段：逐目录写「原因未知」，不按顺序猜
+  verdict: RED
+  restored client-src/model/history-browser-model.js: SHA256 identical B657E09137E4E4B31A592471BF64B2C57BFAE78471EA08D55CD40763DEE6DAE7
+
+=== mutation R2-B2 on host/log-archive.js ===
+  tests=31 pass=30 fail=1
+    failed: prune 逐目录原因（removed）：4 目录混合原因由 Host 判定，deleted 与 removed.length 自洽
+    failed: prune 逐目录原因（removed）：4 目录混合原因由 Host 判定，deleted 与 removed.length 自洽
+  verdict: RED
+  restored host/log-archive.js: SHA256 identical 1CE697D1ADF6A9E078BFE5417DD7897C313D6A21B459CE147EB87873C7611F29
+
+=== mutation R2-B3 on host/rpc.js ===
+  tests=20 pass=19 fail=1
+    failed: item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档）
+    failed: item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档）
+  verdict: RED
+  restored host/rpc.js: SHA256 identical D6A75CD64B529C7B17368AA8EA320B2942991464CC4F2D2374509CABC1A2D4D2
+
+=== AFTER (all mutations restored) ===
+  client-src/model/serial-log-model.js                 1331D5EE1D8AFFA095382CE7F87D46E0CD7ED3CFD27ED64573A9A7D1F53E3194  SAME
+  client-src/model/history-browser-model.js            B657E09137E4E4B31A592471BF64B2C57BFAE78471EA08D55CD40763DEE6DAE7  SAME
+  client-src/ui/sheets.js                              4F2836741DE472F4A08C7BCD501EEF2F327C0FD7260BF9A0A6F83275841B58EE  SAME
+  client-src/model/serial-log-settings-store.js        5F80A712FEAD4D978DD74D152E4ABE714CFD9EC2366D56045C446841F73B0662  SAME
+  host/log-archive.js                                  1CE697D1ADF6A9E078BFE5417DD7897C313D6A21B459CE147EB87873C7611F29  SAME
+  host/rpc.js                                          D6A75CD64B529C7B17368AA8EA320B2942991464CC4F2D2374509CABC1A2D4D2  SAME
+  client.js                                            32DC1336237DAD04B13A37267B86009910B38C24A92538A1BB336AAE3F684846  SAME
+ALL_RESTORED = true
+
+=== mutation summary ===
+  R2-A1    RED              tests=34 pass=32 fail=2 item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 30 天生效，5 天前保留 | item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值非法 | item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 30 天生效，5 天前保留 | item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值非法
+  R2-A2    RED              tests=14 pass=12 fail=2 item27 界面 · 保留天数未设置时为「未设置」并跟随 Host，不显示用户没设过的 3 | item27 界面 · 清空 storage：请求不带 days，提示「未设置跟随 Host 30 天」，不出现「按 3 天保留」 | item27 界面 · 保留天数未设置时为「未设置」并跟随 Host，不显示用户没设过的 3 | item27 界面 · 清空 storage：请求不带 days，提示「未设置跟随 Host 30 天」，不出现「按 3 天保留」
+  R2-B1    RED              tests=20 pass=17 fail=3 item27 · 逐目录删除原因照抄 Host：4 目录混合（保留 + 容量 + 崩溃残留 + 保留不动） | item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档） | item27 · 旧 Host 没有 removed 字段：逐目录写「原因未知」，不按顺序猜 | item27 · 逐目录删除原因照抄 Host：4 目录混合（保留 + 容量 + 崩溃残留 + 保留不动） | item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档） | item27 · 旧 Host 没有 removed 字段：逐目录写「原因未知」，不按顺序猜
+  R2-B2    RED              tests=31 pass=30 fail=1 prune 逐目录原因（removed）：4 目录混合原因由 Host 判定，deleted 与 removed.length 自洽 | prune 逐目录原因（removed）：4 目录混合原因由 Host 判定，deleted 与 removed.length 自洽
+  R2-B3    RED              tests=20 pass=19 fail=1 item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档） | item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档）

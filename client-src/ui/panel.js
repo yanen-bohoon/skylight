@@ -8,10 +8,11 @@ import { NO_MODEL, NO_WORKBENCH_MODEL } from '../lib/no-model.js';
 import { PANEL_CSS } from '../lib/panel-css.js';
 import { SHELL_TOKEN_CSS } from '../lib/shell-tokens.js';
 import { translateZh } from '../lib/i18n.js';
+import { measureLogMessageMetrics } from '../lib/log-viewport.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { EVENT_NAMES } from '../../host/protocol.js';
 import { hasUncategorizedEntries } from '../model/history-browser-model.js';
-import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, truncateTabName } from './cards.js';
+import { beginReorderDrag, deviceTitleForSerial, renderAppbar, renderSessionCard, renderSessionHoverContent, truncateTabName } from './cards.js';
 import { CloseGlyph, LayoutGlyph, NewChatGlyph, PlusGlyph, PowerGlyph, SettingsGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, copyLogText, dotClassForState, downloadLogText, eventTargetIsTerminal, kindLabel, observeLogResize, shortcutTargetIsEditable } from './log-view.js';
 import { createNewSessionController, renderNewSessionSheet, selectedBranchOf } from './new-session.js';
@@ -593,10 +594,14 @@ function ShellSidebarTreeSlot(props) {
     hostRunning: view.hostRunning,
     // U36 B9：壳里点树行 = 把该会话落成日志模型的当前会话（P2 立即切 pane / 渲染 xterm），
     // 写主机仍走树里那一条 `sessions.activate`，不新增第二条写入路径。
+    // 详情不再由点击展开（DSH 里是悬停浮窗，见 renderSessionHover），点行只负责切会话。
     onActivate: (sessionId, projection) => {
+      const openSession = () => (typeof logModel.openTab === 'function'
+        ? logModel.openTab(sessionId) !== false
+        : logModel.activateSession(sessionId) !== false);
       // 树读 /events，日志模型只读 RPC：会话由别的窗口 / 插件打开时两边会同不上步。
       // 点行先按模型现有记录激活。
-      if (logModel.activateSession(sessionId) !== false) return;
+      if (openSession()) return;
       // 模型还没有这条记录：用树上的投影补一次 attach（同一份会话 id / 项目 / 传输），
       // 否则刷新列表之前点行完全没反应。
       if (projection !== null && typeof projection === 'object' && typeof logModel.attachSession === 'function') {
@@ -607,11 +612,11 @@ function ShellSidebarTreeSlot(props) {
             ? projection.projectKey
             : (typeof projection.project === 'string' ? projection.project : ''),
         };
-        if (logModel.attachSession(raw) === true && logModel.activateSession(sessionId) !== false) return;
+        if (logModel.attachSession(raw) === true && openSession()) return;
       }
       // 兜底：刷新一次主机列表再激活（会话由别的窗口建出来时走这条）。
       void Promise.resolve(logModel.refreshSessions()).then(() => {
-        logModel.activateSession(sessionId);
+        openSession();
       });
     },
     // N3（U26 L2）：乐观 opening 行有渲染消费者（树内先画后确认）。
@@ -621,6 +626,14 @@ function ShellSidebarTreeSlot(props) {
     // 验收：树头的「新建会话」改用与 DSH 插件一致的内联草稿卡（挂在侧栏
     // `shell.sidebar.sheet` 槽），不再开独立居中弹窗。
     onNewSession: () => { logModel.newSession(); },
+    // 验收（DSH 悬停浮窗）：鼠标在会话行上停留后，在行右侧画只读的会话详情浮窗；
+    // 数据取日志模型里同一会话的投影（没有投影时仍显示名称/路径/时间）。
+    renderSessionHover: (node) => {
+      const card = Array.isArray(logSnapshot.sessionCards)
+        ? logSnapshot.sessionCards.find(item => item.kind === 'session' && item.sessionId === node.id) ?? null
+        : null;
+      return renderSessionHoverContent(t, card, node);
+    },
     // 0040：壳树头的「历史」入口 → 现有 P9 历史浏览器（与面板里的历史入口同一个模型方法）。
     // 只在壳槽传；DSH 的树头没有这个入口，行为不变。
     onHistory: () => logModel.openHistoryBrowser(),
@@ -712,8 +725,8 @@ export function ShellSidebarNewSession(props) {
  * 验收：壳侧栏里的内联新建会话 / SSH 草稿卡（`shell.sidebar.sheet` → `#sh-sidebar-sheet-slot`）。
  *
  * 与 DSH 插件侧栏里的卡是同一份 `renderSessionCard`：端口选择会把稳定 ID 一并带进草稿，
- * 不再像 P3 那样再要人填一遍。只渲染 `new-session` / `ssh-draft` 两种卡，已存在的会话
- * 仍由树来画。
+ * 不再像 P3 那样再要人填一遍。这里只放草稿卡；会话详情改为悬停会话行时的只读浮窗
+ * （见 `ShellSidebarTreeSlot.renderSessionHover`），不再占用侧栏顶部。
  */
 export function ShellSidebarSheets(props) {
   const t = props !== null && typeof props === 'object' && typeof props.t === 'function' ? props.t : translateZh;
@@ -1063,7 +1076,13 @@ function SerialLogPanel(props) {
       if (typeof id !== 'string' || id === '') return;
       const height = Math.round(element.clientHeight);
       if (!(height > 0)) return;
-      logModel.setLogViewport(id, { scrollTop: Math.round(element.scrollTop), height });
+      // 宽度变化不产生 scroll：这里顺带量消息列的字符容量，长行才会按新宽度重折。
+      const metrics = measureLogMessageMetrics(element);
+      logModel.setLogViewport(id, {
+        scrollTop: Math.round(element.scrollTop),
+        height,
+        ...(metrics === null ? {} : { columns: metrics.columns, lineHeight: metrics.lineHeight }),
+      });
     });
     logResizeObserver.current = observer;
     if (observer !== null) {
@@ -1080,6 +1099,24 @@ function SerialLogPanel(props) {
     for (const element of logRefs.current.values()) observer.observe(element);
     return undefined;
   }, [logSnapshot.panes, logSnapshot.layout]);
+  // 首行到达前没有消息单元格可量；首帧渲染后补量一次列宽，长行才会立刻按终端宽度
+  // 折行，而不是等到用户先滚一次。量到之后交给 ResizeObserver 管宽度变化。
+  useEffectSafe(() => {
+    for (const [id, element] of logRefs.current) {
+      const view = logSnapshot.sessions.find(item => item.id === id);
+      if (view === undefined || view.logColumns > 0) continue;
+      const height = Math.round(element.clientHeight);
+      if (!(height > 0)) continue;
+      const metrics = measureLogMessageMetrics(element);
+      if (metrics === null) continue;
+      logModel.setLogViewport(id, {
+        scrollTop: Math.round(element.scrollTop),
+        height,
+        columns: metrics.columns,
+        lineHeight: metrics.lineHeight,
+      });
+    }
+  }, [logSnapshot.sessions]);
   useEffectSafe(() => {
     const id = logSnapshot.activeSessionId;
     if (id === null) return undefined;

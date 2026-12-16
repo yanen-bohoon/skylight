@@ -1,0 +1,70 @@
+
+=== 1 · 冻结契约：lines.ndjson / meta.json ===
+  lines.ndjson 行数 = 4；首行 = {"t":1741593600000,"s":"rx","x":"one\n"}
+  meta.json 键 = ["baudRate","closedAt","createdAt","kind","path","sessionId"]
+  [PASS] 4 行都落盘 · 4
+  [PASS] 每行键恰为 t/s/x · ["s","t","x"]
+  [PASS] t 数字 / s 字符串 / x 以换行结尾
+  [PASS] s 取值原样（rx/tx/flash/sys）
+  [PASS] meta.json 键恰为六项 · ["baudRate","closedAt","createdAt","kind","path","sessionId"]
+  [PASS] meta 值正确
+  [PASS] closedAt 已写入
+
+=== 2 · 冻结契约：logs/read 返回字段 ===
+  keys = ["badLines","bytes","eof","nextOffsetBytes"]
+  [PASS] 恰为 {bytes,eof,badLines,nextOffsetBytes}
+  [PASS] 四个字段类型/含义正确
+  [PASS] bytes 是 base64 原始字节
+  六个默认值 = {"retentionDays":3,"fsyncIntervalMs":1000,"maxProjectBytes":2147483648,"compressOnClose":true,"pruneIntervalMs":3600000,"drainTimeoutMs":5000}
+  [PASS] 六项默认值逐项未变（3 / 1000 / 2147483648 / true / 3600000 / 5000）
+  prune 键 = ["capacityBytes","crashed","days","deleted","dryRun","errors","evicted","freedBytes","keptActive","keptRetained","keptUnfinished","overCapacityBytes","projectBytes","removed","scanned"]
+  [PASS] 既有 14 项 + 新增 removed 一个不少
+  [PASS] 没有别的顶层字段 · 15
+  [PASS] deleted === removed.length（dryRun 口径） · 1/1
+  [PASS] errors 是数组且记下非法目录 · ["logs/not-our-directory"]
+  [PASS] scanned 把非法目录也算进扫描数 · 2
+  [PASS] 真删：deleted=removed.length 且 freedBytes>0 · deleted=1 len=1 freed=166
+
+=== 3 · A1：~n 目录分别可读 ===
+  logs/sessions directoryName = ["serial-log-1","serial-log-1~11","serial-log-1~2"]
+  [PASS] 三个目录各一条 · ["serial-log-1","serial-log-1~11","serial-log-1~2"]
+  [PASS] meta.sessionId 仍是真实 id
+  逐目录内容 = {"serial-log-1":{"text":"{\"t\":1741593600000,\"s\":\"rx\",\"x\":\"first\\n\"}\n","eof":true},"serial-log-1~11":{"text":"{\"t\":1741593600000,\"s\":\"rx\",\"x\":\"eleventh\\n\"}\n","eof":true},"serial-log-1~2":{"text":"{\"t\":1741593600000,\"s\":\"rx\",\"x\":\"second\\n\"}\n","eof":true}}
+  [PASS] 三份内容各不相同
+  [PASS] 三个都在第一页就 eof
+
+=== 4 · A2/A5：5 MB 文件分页翻到 eof ===
+  文件字节 = 5000011；页数 = 77；单页最大 = 65530；累计解码 = 4999994；badLines = 1；eof=true
+  [PASS] 文件确实是 5 MB 级
+  [PASS] 确实分了很多页（不是整份一次返回） · 77
+  [PASS] 单页最大不超过 maxBytes=65536 · 65530
+  [PASS] 累计解码 + 坏行 17 B === 文件字节（没有漏、没有重复；坏行按契约跳过） · total=4999994 file=5000011
+  [PASS] 翻到 eof
+  [PASS] 坏行被跳过并计入 badLines=1 · 1
+
+=== 5 · B 段安全复跑 ===
+  10 种恶意 directoryName = ".."=session/validation-failed | "../outside"=session/validation-failed | "a/b"=session/validation-failed | "a\\b"=session/validation-failed | ""=session/validation-failed | "."=session/validation-failed | ".hidden"=session/validation-failed | "serial-log-1~1"=session/validation-failed | "serial-log-1~1000"=session/validation-failed | "serial-log-1\u0000x"=session/validation-failed
+  [PASS] 10/10 全部 session/validation-failed
+  [PASS] 零泄漏
+  [PASS] 归属闸：other-1 要 serial-log-1~2 → validation-failed · session/validation-failed
+  [PASS] 跨项目 + 指定目录名也读不到 · session/log-not-found
+  [PASS] 本主拿 ~2 目录 → ok（界面就这么发）
+  [PASS] 跨项目读 → session/log-not-found · session/log-not-found
+  [PASS] 伪造 projectKey → validation-failed · session/validation-failed
+  [PASS] 无 dshSessionId 的 prune → scope-required · session/scope-required
+  [PASS] maxBytes = 4 MiB + 1 → validation-failed · session/validation-failed
+  [PASS] logs/settings 只读（伪造字段不生效） · {"retentionDays":3,"fsyncIntervalMs":1000,"maxProjectBytes":2147483648,"compressOnClose":false,"pruneIntervalMs":3600000,"drainTimeoutMs":5000}
+  dsh-a 看到 = ["other-1","serial-log-1","serial-log-1~2"]；dsh-b 看到 = ["serial-log-b"]
+  [PASS] dsh-a 只看本项目
+  [PASS] dsh-b 只看本项目
+
+=== 6 · 本轮新增字段/四态有没有引入新端点 ===
+  日志端点 = ["logs/prune","logs/read","logs/sessions","logs/settings"]
+  [PASS] 日志端点仍是四个（没有新增）
+  塞 removed/reason 进 prune payload → removed=[{"directoryName":"serial-log-1","reason":"retention"}] keptActive=0
+  [PASS] removed 是 Host 判定结果，不照抄客户端塞的值
+  [PASS] keptActive 是 Host 算的，不照抄客户端塞的 99
+  面板实际调用的端点 = ["serialLog/logs/prune","serialLog/logs/sessions","serialLog/logs/settings","serialLog/session/list","serialLog/ssh/guard/get"]
+  [PASS] 客户端只调用既有日志端点 · ["serialLog/logs/prune","serialLog/logs/sessions","serialLog/logs/settings"]
+
+SUMMARY pass=43 fail=0

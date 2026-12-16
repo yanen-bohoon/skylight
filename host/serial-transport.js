@@ -518,6 +518,10 @@ export class SerialPortTransport extends SerialTransport {
     const buffer = toChunk(data);
     const onWriteError = (error) => {
       const normalized = toTransportError(error, 'session/write-failed');
+      // 写回调的失败一律归到 write 这一族：底层驱动可能给 EPIPE/EIO 之类的杂码，
+      // 会话层只认 `session/write-failed` 才不会把一次 TX 误判成掉线（见
+      // SerialSession.#handleError）。真掉线仍由 close/error 事件单独报。
+      normalized.code = 'session/write-failed';
       for (const listener of this.#errorListeners) listener(normalized);
     };
     try {

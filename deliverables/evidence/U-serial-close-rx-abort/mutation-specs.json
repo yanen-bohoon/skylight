@@ -1,0 +1,32 @@
+[
+  {
+    "id": "M1",
+    "name": "去掉 close 前的 RX 丢弃",
+    "from": "  async #closePort(port, nativeFd) {\n    await this.#discardReceive(port, nativeFd);\n    return new Promise(",
+    "to": "  async #closePort(port, nativeFd) {\n    return new Promise("
+  },
+  {
+    "id": "M2",
+    "name": "timeout 分支改回 destroy + 假报已释放",
+    "from": "        this.#abortPendingIo(port, nativeFd);\n        finish(closeTimeoutError());",
+    "to": "        try {\n          port.destroy?.();\n        } catch {\n          // ignore\n        }\n        finish();"
+  },
+  {
+    "id": "M3",
+    "name": "close 一开始就把 #port 置空（谎报已释放）",
+    "from": "    const nativeFd = this.#nativeFdOf(port);\n    this.#closeRun = this.#closePort(port, nativeFd);",
+    "to": "    this.#port = null;\n    const nativeFd = this.#nativeFdOf(port);\n    this.#closeRun = this.#closePort(port, nativeFd);"
+  },
+  {
+    "id": "M4",
+    "name": "去掉超时后的 close 去重（重复发 binding close）",
+    "from": "    if (this.#closeRun !== null) {\n      // A close that timed out left the handle with the OS.",
+    "to": "    if (this.#closeRun !== null && this.#closeError === undefined) {\n      // A close that timed out left the handle with the OS."
+  },
+  {
+    "id": "M5",
+    "name": "删掉无 flush 时的底层 PurgeComm 降级",
+    "from": "    return raceTimeout(this.#invokeNativePurge(port, nativeFd, false), bound, false);",
+    "to": "    return false;"
+  }
+]

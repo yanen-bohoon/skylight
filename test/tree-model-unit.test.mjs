@@ -376,8 +376,12 @@ test('tree: expansion is local and remembered per project', () => {
   const beta = tree.projects.find((node) => node.project === 'beta');
   assert.equal(alpha.expanded, true, '项目带着会话时默认展开');
   assert.equal(beta.expanded, true, '另一个项目同样默认展开');
-  assert.equal(tree.uncategorized.expanded, true, '未分类常展开');
-  assert.equal(tree.uncategorized.expandable, false, '未分类不参与折叠记忆');
+  assert.equal(tree.uncategorized.expanded, true, '未分类默认展开');
+  assert.equal(tree.uncategorized.expandable, true, '未分类和项目一样可折叠');
+
+  // 未分类也可收起：此前 expandable=false，只有未分组时点项目行完全没反应。
+  const uncategorizedTree = buildSessionTree([session({ id: 'u1', project: '', agent: 'A1' })]);
+  assert.equal(collapseTree(treeMemoryOf(null), uncategorizedTree, 'p:uncategorized'), true);
 
   // 局部记忆：折叠写进本地表，重新构树时以本地表为准（不回落默认值）。
   const storage = new Map();
