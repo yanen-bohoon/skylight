@@ -186,6 +186,9 @@ test('serial_session wait-online opens a pending session when only a stableId is
     stableId: 'tool-stable',
     presencePolicy: 'intermittent',
     waitForDeviceMs: 0,
+    // 工具开的会话也要带上来源身份（agent 名与通道），壳里的徽标才不是清一色 ai。
+    agent: 'dsh',
+    channel: 'tool',
     // A session opened by wait-online must land in the caller's project; an
     // execution context with no project is the default project, never none.
     projectKey: UNCATEGORIZED_PROJECT_KEY,
