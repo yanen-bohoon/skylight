@@ -5,6 +5,7 @@ import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/
 import { readDiscovery, waitForHost } from '../app/launch.mjs';
 import { acquireInstance, buildHostSpawn, helloOnPipe, readLockFile } from '../app/lock.mjs';
 import { createHostBridge } from './bridge.mjs';
+import { startDevHotReload } from './dev-hot-reload.mjs';
 import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.mjs';
 
 /**
@@ -679,6 +680,15 @@ export async function createElectronShell({
       await deliverHostFailure(shell, launched.error ?? null);
     }
   });
+  // item 82：开发期热加载只在 `app.isPackaged === false` 且带 `--dev`（`npm run dev`）时挂
+  // watcher；`npm start` 与打包版在这里拿到 `null`，连一个 fs.watch 都不建。它只重建
+  // client.js 并刷新渲染层，主机进程（串口/SSH 会话）不动。
+  const devHotReload = startDevHotReload({
+    argv,
+    isPackaged: app.isPackaged,
+    resolveWindow: () => shell.window(),
+  });
+  app.on?.('before-quit', () => devHotReload?.close());
   return Object.freeze({ ...shell, electron: api });
 }
 

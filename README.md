@@ -299,6 +299,7 @@ Host 在 `bufferedAmount > 8 MiB` 时为保护自己而丢弃**除快照外**的
 ```powershell
 # 桌面壳（Electron）：真窗口，标题 dsh-pane；壳自己用 --shell=never 拉起主机
 npm start                 # = node scripts/ensure-electron.mjs + electron shell/main.mjs
+npm run dev               # 同上并带 --dev：改 UI 源码自动重建 client.js 并刷新窗口（主机不重启）
 
 # 只跑主机（不开窗）：代理/CLI 用 --shell=auto（ready 后由主机 spawn 壳一次），纯后台用 never
 node app/main.mjs --shell=never
@@ -315,6 +316,7 @@ node mcp/proxy.mjs
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
 - 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
 - 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
+- `npm run dev` 与 `npm start` 走同一个入口，只是多带 `--dev`。只有**未打包**（`app.isPackaged === false`）且带 `--dev` 时，`shell/dev-hot-reload.mjs` 才挂 watcher：监听 `client-src/`（递归）与 `shell/window.html`、`shell/theme.js`、`shell/host.mjs`，防抖 150ms 后子进程跑 `node scripts/build-client.mjs`，成功即 `reloadIgnoringCache()` 刷新渲染层；构建失败只打印错误、不刷新。它只热刷新窗口，不重启主机（串口 / SSH 会话不断）；`npm start` 与打包版都不建 watcher，也不因 watcher 缺席报错。
 
 #### 桌面壳（dsh-pane）
 

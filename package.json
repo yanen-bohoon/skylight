@@ -17,6 +17,8 @@
     "postinstall": "node scripts/ensure-electron.mjs",
     "prestart": "node scripts/ensure-electron.mjs",
     "start": "electron shell/main.mjs",
+    "predev": "node scripts/ensure-electron.mjs",
+    "dev": "electron shell/main.mjs --dev",
     "pack:win": "electron-builder --win dir",
     "dist:win": "electron-builder --win nsis"
   },
