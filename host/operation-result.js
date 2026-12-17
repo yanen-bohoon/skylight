@@ -138,6 +138,43 @@ export function failure(code, message, options = {}) {
 }
 
 /**
+ * 阶段 1B F2：取消链与操作登记表共用的一套信封。
+ *
+ * **不新增错误码族/码**（§4.6 的 9 个 host/* 契约码与 9 个前缀清单都冻结）：
+ * - `session/aborted`：取消（或期限到点）后驱动在安全点确认的终态（原本就用于
+ *   "等待期间被中止"；`cancelled: true` / `timeout: true` 顶层标记区分主动取消与期限）；
+ * - `session/already-active`：同请求号同参数摘要的重试，前一次仍在执行（`details.reason`
+ *   固定 `operation-in-progress`，调用方不必只靠码判断）；
+ * - `session/validation-failed`：同请求号但参数/发起者变了（参数错只有一个码，B1），
+ *   `details.reason` 固定 `operation-mismatch`；
+ * - `host/internal`：已知终态超过登记表可保留的大小（主机内部的可重放能力不足），只报
+ *   "有过结果但无法重放"，不重跑操作。
+ */
+export const CANCELLED_CODE = 'session/aborted';
+export const DEADLINE_EXCEEDED_CODE = 'session/aborted';
+export const OPERATION_IN_PROGRESS_CODE = 'session/already-active';
+export const OPERATION_MISMATCH_CODE = 'session/validation-failed';
+export const OPERATION_RESULT_UNAVAILABLE_CODE = 'host/internal';
+
+/** 统一取消终态：所有被取消的操作都回这一个信封（细节只进 `details`）。 */
+export function cancelledResult({ operationId, reason } = {}) {
+  const details = {};
+  if (typeof reason === 'string' && reason !== '') details.reason = reason;
+  if (typeof operationId === 'string' && operationId !== '') details.operationId = operationId;
+  const result = failure(CANCELLED_CODE, 'operation cancelled', Object.keys(details).length === 0 ? {} : { details });
+  return { ...result, cancelled: true };
+}
+
+/** 调用方等待期限到点的终态（不是取消：写入类操作仍按自己的安全策略收尾）。 */
+export function deadlineExceededResult({ operationId, deadlineAt } = {}) {
+  const details = { reason: 'deadline' };
+  if (typeof operationId === 'string' && operationId !== '') details.operationId = operationId;
+  if (Number.isFinite(deadlineAt)) details.deadlineAt = deadlineAt;
+  const result = failure(DEADLINE_EXCEEDED_CODE, 'the caller stopped waiting at its deadline', { details });
+  return { ...result, timeout: true };
+}
+
+/**
  * The error's own domain code when it has one, otherwise `fallback`.
  *
  * @param {{ code?: unknown } | null | undefined} error

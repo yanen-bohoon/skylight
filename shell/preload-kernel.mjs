@@ -11,6 +11,9 @@
  * electron，Node 测试才能直接构造它。
  */
 
+import { cancelledResult } from '../host/operation-result.js';
+import { RPC_CANCEL_CHANNEL, RPC_CHANNEL } from './ipc-channels.mjs';
+
 /**
  * IPC 里的二进制帧还原成 ArrayBuffer（Buffer 在 preload 是 Uint8Array）。
  * 返回 null 表示这不是二进制帧，按文本/信封处理。
@@ -21,6 +24,16 @@ function binaryFrameOf(message) {
     return message.buffer.slice(message.byteOffset, message.byteOffset + message.byteLength);
   }
   return null;
+}
+
+/**
+ * F2：一次 RPC 的请求号。取消通道只带这个号回主进程，不再用 `signal: true` 这种占位——
+ * 主进程拿它建 `AbortController`，转成 HTTP 操作号与断连取消。
+ */
+let rpcSequence = 0;
+function nextRequestId() {
+  rpcSequence += 1;
+  return `rpc-${Date.now().toString(36)}-${rpcSequence}`;
 }
 
 /** 主进程转发过来的帧只有两种：文本帧与关闭。事件对象只补 `data`，接缝照 DOM 的样子读。 */
@@ -122,9 +135,36 @@ export function createPreloadKernel(ipcRenderer) {
        * 「最后一帧补发」，不复制逻辑。
        */
       onHostFailed,
-      rpc: (action, params, options) => ipcRenderer.invoke('skylight:rpc', action, params, {
-        signal: options?.signal === undefined ? null : true,
-      }),
+      rpc: (action, params, options) => {
+        const source = options !== null && typeof options === 'object' ? options : {};
+        const signal = source.signal;
+        // 调用方给了请求号就复用（同一逻辑操作的重试才能被判成"同一次"），否则每次现生成。
+        const requestId = typeof source.requestId === 'string' && source.requestId !== ''
+          ? source.requestId
+          : nextRequestId();
+        const invokeOptions = { requestId };
+        if (Number.isInteger(source.deadlineMs) && source.deadlineMs > 0) {
+          invokeOptions.deadlineMs = source.deadlineMs;
+        }
+        // 已经取消的调用不再进主进程：回统一取消终态，事件/计时器一个都不建。
+        if (signal !== null && signal !== undefined && signal.aborted === true) {
+          return Promise.resolve(cancelledResult({ operationId: requestId, reason: 'caller' }));
+        }
+        const onAbort = () => ipcRenderer.send(RPC_CANCEL_CHANNEL, { requestId });
+        const listening = signal !== null && signal !== undefined && typeof signal.addEventListener === 'function';
+        if (listening) signal.addEventListener('abort', onAbort, { once: true });
+        let answer;
+        try {
+          answer = ipcRenderer.invoke(RPC_CHANNEL, action, params, invokeOptions);
+        } catch (error) {
+          // invoke 同步抛（通道没注册/参数不可序列化）：别把 abort 监听留在调用方 signal 上。
+          if (listening) signal.removeEventListener('abort', onAbort);
+          throw error;
+        }
+        return Promise.resolve(answer).finally(() => {
+          if (listening) signal.removeEventListener('abort', onAbort);
+        });
+      },
       events: (options) => {
         const channel = 'skylight:events';
         ipcRenderer.send('skylight:subscribe', { kind: 'events', since: options?.since, query: options?.query });

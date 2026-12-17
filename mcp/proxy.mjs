@@ -22,7 +22,7 @@
  */
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { errorMessage, failure } from '../host/operation-result.js';
+import { cancelledResult, deadlineExceededResult, errorMessage, failure } from '../host/operation-result.js';
 import { ENDPOINTS, PROTOCOL_VERSION } from '../host/protocol.js';
 import { createHostClient } from './host-client.mjs';
 import {
@@ -501,12 +501,12 @@ export function createHostLink({
    * 失败统一成三种 `kind`：`refused`（本层拒绝：没主机/注册被拒）、`unreachable`（主机死了）、
    * `response`（主机回了契约信封，领域结果）。
    */
-  async function attempt(toolName, request, project) {
+  async function attempt(toolName, request, project, signal = null) {
     const target = toolName === 'serial_status' ? await ensureLiveLink() : await ensureLink();
     if (target.ok !== true) return { kind: 'refused', error: target.error };
     const pass = await ensureProjectToken(target, project);
     if (pass.ok !== true) return { kind: 'refused', error: pass.error };
-    return client.rpc({ url: target.url, token: pass.token }, request.action, request.params);
+    return client.rpc({ url: target.url, token: pass.token }, request.action, request.params, { signal });
   }
 
   /**
@@ -520,8 +520,12 @@ export function createHostLink({
    * @param {string} project
    * @param {boolean} [retried]
    */
-  async function exchange(toolName, request, project, retried = false) {
-    const outcome = await attempt(toolName, request, project);
+  async function exchange(toolName, request, project, retried = false, signal = null) {
+    if (signal?.aborted === true) return cancelledResult({ reason: 'caller' });
+    const outcome = await attempt(toolName, request, project, signal);
+    // F2：取消/期限不是"主机死了"——不能折成 host-not-running，否则调用方会以为连不上而重拉。
+    if (outcome.kind === 'cancelled') return cancelledResult({ reason: 'caller' });
+    if (outcome.kind === 'deadline') return deadlineExceededResult();
     if (outcome.kind === 'unreachable') {
       // 主机在拿连接之后死掉：清缓存，但绝不第二次拉起（R9）。
       forget();
@@ -538,7 +542,7 @@ export function createHostLink({
     link = found;
     connectedOnce = true;
     warn(`[mcp] 令牌失效（主机重启过），已重读发现文件并重新注册（pid ${found.pid}）`);
-    return exchange(toolName, request, project, true);
+    return exchange(toolName, request, project, true, signal);
   }
 
   return Object.freeze({
@@ -548,8 +552,9 @@ export function createHostLink({
      *
      * @param {string} toolName
      * @param {Record<string, unknown>} [args]
+     * @param {{ signal?: AbortSignal | null }} [options]
      */
-    async callTool(toolName, args = {}) {
+    async callTool(toolName, args = {}, options = {}) {
       const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
       const projectProblem = mcpProjectKeyProblem(source.project);
       if (projectProblem !== null) {
@@ -567,7 +572,7 @@ export function createHostLink({
         return failure('session/scope-required', `project is not allowed by the proxy allowlist: ${project}`);
       }
       const request = rpcRequest(toolName, withoutIdentity(source));
-      const result = await exchange(toolName, request, project);
+      const result = await exchange(toolName, request, project, false, options?.signal ?? null);
       if (toolName !== 'serial_status' || result.ok !== true) return result;
       const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
       // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
@@ -611,6 +616,8 @@ export function createMcpServer({ host } = {}) {
   if (host === null || typeof host !== 'object' || typeof host.callTool !== 'function') {
     throw new TypeError('the MCP proxy needs a host link with callTool()');
   }
+  /** JSON-RPC 请求号 → 这次工具调用的 AbortController（F2：notifications/cancelled 传播）。 */
+  const inflight = new Map();
 
   async function callTool(id, params) {
     const args = params?.arguments ?? {};
@@ -621,7 +628,14 @@ export function createMcpServer({ host } = {}) {
       // 参数错在工具层直接拒，不落主机（§4.7 错误表最后一行）。
       return reply(id, mcpResult(failure('tool/invalid-arguments', `${tool.name}: ${problem}`), tool.name));
     }
-    return reply(id, mcpResult(await host.callTool(tool.name, args), tool.name));
+    const controller = new AbortController();
+    const trackable = id !== undefined && id !== null;
+    if (trackable) inflight.set(id, controller);
+    try {
+      return reply(id, mcpResult(await host.callTool(tool.name, args, { signal: controller.signal }), tool.name));
+    } finally {
+      if (trackable && inflight.get(id) === controller) inflight.delete(id);
+    }
   }
 
   return async function handle(message) {
@@ -642,8 +656,14 @@ export function createMcpServer({ host } = {}) {
         return reply(id, { tools: TOOLS });
       case 'tools/call':
         return callTool(id, params);
+      case 'notifications/cancelled': {
+        // F2：MCP 标准的取消通知。只 abort 对应请求；主机侧断连后按操作类别收尾。
+        const controller = inflight.get(params?.requestId);
+        if (controller !== undefined) controller.abort();
+        return null;
+      }
       default:
-        // 通知类方法（initialized / cancelled / progress）一律静默吸收，未知请求才报错。
+        // 其余通知（initialized / progress）一律静默吸收，未知请求才报错。
         return isRequest && !method.startsWith('notifications/') ? rpcError(id, -32601, `unknown method ${method}`) : null;
     }
   };

@@ -1647,6 +1647,19 @@ window.__ModuleLoader__.load({
     const TOKEN_HEADER = 'x-skylight-token';
     const TOKEN_QUERY = 'token';
 
+    /**
+     * `/rpc`（以及 `/mcp`）的操作上下文请求头（阶段 1B F2）。
+     *
+     * 它们**不是**请求体的键：`{action, params, client}` 的信封形状保持冻结（§4.1），操作号与
+     * 期限只走 HTTP 头，缺省时行为与旧客户端逐字节相同。`operationId` 是调用方的请求号：
+     * 主机用它登记进行中操作与已知终态，重试先核对参数摘要再回进行中/已知结果。
+     * `deadlineAt` 是绝对毫秒时刻（同一台机器上的回环连接，时钟域相同）。
+     */
+    const OPERATION_ID_HEADER = 'x-skylight-operation-id';
+    const OPERATION_DEADLINE_HEADER = 'x-skylight-deadline-at';
+    /** 请求号上限：超长按"没给"处理，免得一个头把登记表撑大。 */
+    const OPERATION_ID_MAX_CHARS = 128;
+
     /** `client.kind` 的全部取值；它只用于分类，不隐含任何权限（§4.1）。 */
     const CLIENT_KINDS = Object.freeze(['shell', 'mcp', 'cli']);
 
@@ -1769,6 +1782,15 @@ window.__ModuleLoader__.load({
       SSH_WAIT_MAX_MS: 60_000,
       /** `ssh.exec` 的 maxChars 默认值（§4.4 D 的 stdout 语义段）。 */
       SSH_EXEC_MAX_CHARS: 64 * 1024,
+      /**
+       * 一次 `/rpc` 的调用方等待上限（阶段 1B F2）。
+       *
+       * 缺省期限让"调用方停止等待"有明确时刻，而不是靠库/OS 的默认超时；到点后**调用方**不再
+       * 等待，主机侧按操作类别收尾（烧录/关闭这类 `finish` 操作绝不在这里被粗暴中断）。
+       */
+      RPC_DEADLINE_MS: 300_000,
+      /** 主机愿意接受的操作期限上限：调用方写得再大也只等到这里。 */
+      RPC_DEADLINE_MAX_MS: 900_000,
     });
 
     /**
