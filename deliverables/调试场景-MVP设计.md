@@ -5,6 +5,7 @@
 - **分支**：`debug-mvp-design`，从 `main` 的 `5f321e2` 切出。
 - **本卡产出**：只新增本文档；不改业务代码、不改测试、不安装工具、不连接或操作任何真实探针/目标。
 - **返工（2026-12-17）**：按 controller 反馈新增 **§13「人视图与 IDE 集成」**（面板线框、字段来源、源码位置、可选 loopback GDB、Agent 视图、阶段）；仍只改本文档，不实现 UI。
+- **第三次提交（2026-12-17）**：并入 owner 三条决策——**R3 允许 Agent**、**OpenOCD 随包内置（xpack 0.12.0-7）**、**首块真机目标 NUCLEO-U5A5ZJ-Q（板载 ST-Link，可接但当前不接）**；AI RTOS 暂缓为后续输入。
 - **本机事实的核对方式**：只读的 PATH/`where` 查询与 Windows PnP 设备枚举（见 §8.1），没有打开探针、没有 halt 任何目标。
 
 ---
@@ -17,9 +18,9 @@
 | 2 | 动作面 | 新增 `debug` 族 **12 个动作**（Phase 1 接线 7 个，Phase 2 再接线 5 个），全部走现有 `host/actions.js` 分派器、`host/operation-result.js` 的 `failure()/serviceFailure()` 与错误码族；新增 **`debug/` 族**，不建第二套错误码。 |
 | 3 | MCP 工具面 | **只加 1 个 action 型工具 `debug`**（12 → 13 个工具）；单条描述目标 ≤900 字符、硬上限 ≤1200；工具 JSON 建议把总预算从 12 KB 调到 16 KB（论证见 §5.3）。 |
 | 4 | 会话/日志/审计 | 复用 `SessionRegistry`，新增会话种类 **`debug`**；日志进同一份会话归档（`meta.kind:"debug"`，行仍只用冻结的 `s:"sys"`）；审计进 `host-audit.json`，记录“谁、什么探针、什么目标、什么动作”，**不记内存/寄存器值、不记 ELF 路径与内容**。 |
-| 5 | 安全 | 默认 **只读、不隐式 halt**；R1 读内存/寄存器要求目标已 halted；R2 halt/resume 要 `control:"full"` + `confirm:true` + `reason`；R3 reset/load 要 **plan token + reason**，MVP 默认 **human-only**；load 只允许写入目标 RAM 范围，**任何 flash 段一律拒绝**。 |
-| 6 | Windows | Host 在 Windows；OpenOCD 按“用户指定 → PATH → winget/xpack 包目录 → 常见目录”发现，**Host 不自动安装**；本机 ST-Link 已绑定 WinUSB（2.2.0.0），无 OpenOCD；winget 可见 `xpack-dev-tools.openocd-xpack 0.12.0-7`；mingw `gdb.exe` 不是 ARM GDB，不使用。 |
-| 7 | 验证 | Phase 1 以“attach 前后目标状态不变 / 读寄存器与内存 / 拔出恢复 / 审计落盘”验收；Phase 2 以“halt 后寄存器稳定、reset、RAM-only load-and-run 的 LED/串口输出、flash 段被拒”验收；**没有 owner 书面授权，不得 halt 正在运行的目标**（§9.1）。 |
+| 5 | 安全 | 默认 **只读、不隐式 halt**；R1 读内存/寄存器要求目标已 halted；R2 halt/resume 要 `control:"full"` + `confirm:true` + `reason`；R3 reset/load 要 **plan token + reason**，**owner 2026-12-17 决定允许 Agent**（Agent 不能绕过 plan/确认直接执行）；load 只允许写入目标 RAM 范围，**任何 flash 段一律拒绝**。 |
+| 6 | Windows | Host 在 Windows；OpenOCD **随包内置（xpack 0.12.0-7 基准）**，外部安装只作**用户显式覆盖**；内置含 GPLv2 合规材料；本机 ST-Link 已绑定 WinUSB（2.2.0.0）；mingw `gdb.exe` 不是 ARM GDB，不使用。 |
+| 7 | 验证 | Phase 1 以“探针枚举 / no-target 错误路径 / attach 前后目标状态不变 / 读寄存器与内存 / 审计落盘”验收；Phase 2 以“**NUCLEO-U5A5ZJ-Q 板载 ST-Link** 上 halt 后寄存器稳定、reset、RAM-only load-and-run 的 LED/串口输出、flash 段被拒”验收；**没有 owner 书面授权，不得接板、不得 halt 正在运行的目标**（§9.1）。 |
 | 8 | 演进 | 先 ST-Link/STM32；OpenOCD 配置可扩 J-Link/CMSIS-DAP/RP2040；FPGA（openFPGALoader）与 Zynq（XSCT）是**独立后端**，不塞进 `debug.*`；烧录（flash/QSPI/选项字节/解锁）不在本设计内。 |
 | 9 | 人视图 | 在现有 session 列表/pane 里加一个 `debug` 卡片：**状态与卡住原因 → PC/LR/SP 与源码位置 → 寄存器/内存/反汇编 → CFSR/HFSR 故障解码 → 事件时间线与串口日志按主机时间对齐 → 场景包导出**；所有字段来自 §4 的 debug 动作（不新增工具/动作/事件），源码位置打开外部编辑器；IDE 接入是**可选 loopback GDB server**（默认关闭、仅 shell、审计、单控制者）。详见 §13。 |
 
@@ -90,11 +91,12 @@
 
 | 事实 | 值 | 影响 |
 |---|---|---|
-| ST-Link | `USB\VID_0483&PID_3748\6&61C3BDB&0&11`，`Class=USBDevice`，`Status=OK`，友好名 `STM32 STLink` | 是 USB 设备、**不是 COM 口**；`host/port-catalog.js` 只看串口，所以调试面必须有自己的探针目录（§3.3）。 |
+| ST-Link（独立） | `USB\VID_0483&PID_3748\6&61C3BDB&0&11`，`Class=USBDevice`，`Status=OK`，友好名 `STM32 STLink` | 是 USB 设备、**不是 COM 口**；`host/port-catalog.js` 只看串口，所以调试面必须有自己的探针目录（§3.3）。**当前独立 ST-Link 没有目标**，Phase 1 只验枚举与 no-target 路径。 |
+| NUCLEO-U5A5ZJ-Q | 可接但**当前不接**；调试通道是**板载 ST-Link（onboard debugger）**，不是上面的独立 ST-Link | 首块 Phase 2 真机目标；等 owner 允许接板后执行（§9.3）；板载调试器与独立探针共用 `interface/stlink.cfg`，但 `probeId` 不同（§3.3）。 |
 | ST-Link 驱动 | `DEVPKEY_Device_Service=WinUSB`，驱动版本 `2.2.0.0`，Provider `STMicroelectronics`，`oem28.inf` | OpenOCD 的 libusb 后端可走 WinUSB；这是好消息，但仍需 spike 实测（§8.3）。 |
-| OpenOCD | WSL 与 Windows 的 PATH 都没有 `openocd` | MVP 必须能做“工具缺失”的诚实报错与引导（§8.6）。 |
-| GDB | 只有 mingw64 的 `gdb.exe`（`BrechtSanders.WinLibs.POSIX.UCRT` 包），没有 `arm-none-eabi-gdb` | 不能用 mingw gdb 调 ARM；这支持“不用 GDB MI”的选型（§3.2）。 |
-| winget | `winget 1.30.320`；`winget search openocd` 可见 `xpack-dev-tools.openocd-xpack 0.12.0-7` | 可作为**人类**安装渠道的引导；Host 不自动安装。 |
+| OpenOCD | 本机 PATH 没有 `openocd`；owner 决定**随包内置**（xpack 0.12.0-7 基准，§8.7） | 内置优先；外部安装只作显式覆盖；不再依赖用户先装 OpenOCD。 |
+| GDB | 只有 mingw64 的 `gdb.exe`（`BrechtSanders.WinLibs.POSIX.UCRT` 包），没有 `arm-none-eabi-gdb` | 不能用 mingw gdb 调 ARM；这支持“不用 GDB MI”的选型（§3.2）；IDE 接入（§13.6）仍需外部 ARM GDB。 |
+| winget | `winget 1.30.320`；`winget search openocd` 可见 `xpack-dev-tools.openocd-xpack 0.12.0-7` | 只作**外部显式覆盖/开发参考**的安装渠道；不是默认分发方式（§8.7）。 |
 | WSL | 无 USB 直通 | 明窗 Host 必须在 Windows 侧；WSL 里的 agent 只能通过动作面访问 Host（§8.5）。 |
 
 > 说明：本节只做了只读枚举/查询，没有打开探针、没有连接目标、没有 halt。任何实机验收都需要 owner 授权（§9.1）。
@@ -167,7 +169,7 @@ Host (Windows Node 进程, app/main.mjs)
 
 **Tcl RPC 的实现边界：**
 - 新增 `host/openocd-rpc.js`（L1 适配器）：负责连接、帧读写、超时、Tcl 值解析、错误归一化；**不知道**会话/项目/审计。
-- RPC 帧格式（0x1A 终止符等）以选定的 OpenOCD 0.12.0 构建为准；实现前先做 spike（§9.4），把帧格式、`reg`/`read_memory`/`load_image`/`cortex_m dhcsr`/`adapter voltage` 的真实返回抓下来。适配器隔离这一层，即使将来换成 telnet/一次性命令，动作面契约不变。
+- RPC 帧格式（0x1A 终止符等）以内置的 OpenOCD 0.12.0-7 构建为准；实现前先做 spike（§9.4），把帧格式、`reg`/`read_memory`/`load_image`/`cortex_m dhcsr`/`adapter voltage` 的真实返回抓下来。适配器隔离这一层，即使将来换成 telnet/一次性命令，动作面契约不变。
 - 命令超时：读类 5 s、reset 10 s、load 30 s（可配）；超时后不盲目复用连接，先 `version` 探活；仍无响应则把会话置 `error` 并要求重新 `debug.open`。
 
 **OpenOCD 启动参数（草案，实施时按 spike 定稿）：**
@@ -193,12 +195,14 @@ openocd.exe
 
 **探针枚举（被动、不认领接口）：**
 - Windows 侧通过固定脚本的 PowerShell PnP 查询（`Get-PnpDevice -PresentOnly`）读取 `Status/Class/FriendlyName/InstanceId`，在 Host 内按 VID:PID 表映射为探针类型与 `interface/*.cfg`：
-  - ST-Link：`0483:3748`（V2）、`0483:374B`（V2-1）、`0483:374E`（V3）等；
+  - ST-Link：`0483:3748`（V2）、`0483:374B`（V2-1）、`0483:374E`（V3）等；**NUCLEO-U5A5ZJ-Q 的板载 ST-Link（STLINK-V3EC）也归入 stlink**，按实际 PID 加入表（接板时只读枚举确认，不提前写死）；
   - J-Link：`1366:0101/0105/1015` 等；
   - CMSIS-DAP：按已知 VID:PID 表 + `cmsis-dap.cfg`，未知设备只列出不猜。
+- **独立探针与板载调试器同一套规则**：两者都用 `interface/stlink.cfg`，但 `probeId` 必须不同（序列号优先；无序列号用 USB location）。NUCLEO 板载调试器不会被误认成当前独立 ST-Link；`debug.probes` 同时列出两类，`debug.open` 按 `probeId` 选择。
 - 固定脚本、无用户输入拼接；`execFile("powershell.exe", ["-NoProfile","-NonInteractive","-Command", SCRIPT])`；失败时 `probeCatalog.available:false` 并附原因，不抛到动作面。
 - 这是**被动枚举**：不打开 USB 接口，不触发 OpenOCD，不影响目标。
 - **`probeId` 的稳定性边界**：有 USB 序列号时用 `stlink:<serial>`（跨 USB 口稳定）；没有序列号时用 `stlink:usb:<location>`（只在该 USB 位置稳定，换口会变）。`debug.probes` 的 `serial`/`location` 字段如实给出；`debug.open` 不把 `probeId` 当作跨重启的持久身份。
+- **no-target 路径**：探针存在但目标未连接/未上电（或目标配置不匹配）时，`debug.open` 返回 `debug/no-target`，**不做 halt/reset**。当前独立 ST-Link 没有目标，Phase 1 就走这条路径（§9.2）。
 - 兼容路径：如果 PnP 不可用，`debug.probes` 仍返回 `catalog.available:false`；`debug.open` 可退回“只按用户给的 `probeId` 尝试”，失败时报 `debug/probe-not-found`。不在 MVP 里引入 libusb 原生依赖。
 
 **目标识别：**
@@ -208,12 +212,13 @@ openocd.exe
   - `read_memory 0xE000ED00 1 32` → CPUID（若目标允许 AP 访问；失败则 `cpuid:null`）；
   - `dap info` 的文本输出 → DP IDCODE（解析失败则 `idcode:null`）；
   - `adapter voltage` → 目标电压（驱动支持时；不支持则 `voltage:null`，不猜）。
+- **Phase 2 真机目标**：NUCLEO-U5A5ZJ-Q 的板载 ST-Link + STM32U5A5ZJ（Cortex-M33），目标 profile 用 `target/stm32u5x.cfg`；`host/debug-targets.js` 的 RAM 范围/身份地址按 STM32U5 板手册确认（实现时填表，不猜）。
 - Phase 2（reset/load）要求具体目标 profile（如 `target/stm32f1x.cfg`）与 `host/debug-targets.js`（L0 数据）里的 RAM 范围表；`debug.open` 的 `target` 参数接受 profile id 或 `"auto"`。若会话以通用 `cortex_m` 打开，Phase 2 动作返回 `debug/target-unknown`，提示重新以具体 profile 打开。
 - **不依赖用户填 COM 端口**；目标 profile 在无法自动判定时由 `debug.probes.targets` 列出可选项，用户选一次（这是目标配置，不是端口）。
 
 ### 3.4 工具链发现（Windows，详见 §8）
 
-优先级：**用户显式配置 → PATH → winget/xpack 包目录 → 常见安装目录 → 报 `debug/tool-missing`**。Host 只发现、只报告、只给安装引导；**不自动安装、不改驱动绑定**。
+优先级：**内置 OpenOCD（xpack 0.12.0-7）→ 用户显式覆盖 → 报 `debug/tool-missing`**。Host 不自动搜 PATH/winget、不自动安装、不改驱动绑定；内置与合规见 §8.7。
 
 ### 3.5 生命周期 / 崩溃 / 独占 / 日志（汇总）
 
@@ -270,7 +275,7 @@ openocd.exe
 ```json
 {
   "tools": {
-    "openocd": { "available": true, "version": "0.12.0", "source": "path|setting|winget|common", "scriptsFound": true, "path": "C:\\...\\openocd.exe" },
+    "openocd": { "available": true, "version": "0.12.0-7", "source": "bundled|setting", "scriptsFound": true, "path": "C:\\...\\openocd.exe" },
     "gdb": { "available": false, "note": "not used by the debug face" }
   },
   "probeCatalog": { "available": true, "source": "windows-pnp" },
@@ -295,7 +300,7 @@ openocd.exe
 ```
 
 - **路径规则**：`tools.openocd.path` 是宿主本地路径，**`client.kind === "mcp"` 时省略**（与 `serial_raw_read` 的宿主路径纪律一致）；`source` 仍可告诉调用方“从哪找到的”。
-- **工具缺失**：不是失败——`available:false` + `install` 引导字段；`debug.open` 才报 `debug/tool-missing`。
+- **工具缺失**：不是失败——`available:false` + `repair`/`override` 引导字段（§8.6）；`debug.open` 才报 `debug/tool-missing`。
 - **失败**：`debug/probe-enumeration-failed`（PnP 查询自身失败且无法降级）；否则成功返回空列表。
 
 #### 4.3.2 `debug.open`
@@ -314,7 +319,7 @@ openocd.exe
 - **成功 value**：`{ session, probe, target, openocd:{version,pid?}, symbols, gdb }`；`session` 是 11 个冻结字段 + 调试端点字段（§6.1）。
   - `symbols`：`{loaded:true, file, sha256, format, dwarf, functions, lines}` 或 `{loaded:false, reason}`（未给 `elfPath`/解析失败）；只读派生字段。`symbols.file` 与 `location.file` 同一路径纪律：MCP 响应省略或给相对路径，完整宿主路径只给 shell/CLI。
   - `gdb`：`{enabled:true, host:"127.0.0.1", port}`，只在 `gdbServer:"loopback"` 且 `client.kind:"shell"` 时出现；MCP/CLI 一律不返回端口（`{enabled:false}` 或省略）。`gdb` 是可选控制通道的描述（默认关闭）；`symbols` 与 `gdb` 都不新增动作/工具/事件，`session` 的冻结字段不变。
-- **失败**：`debug/tool-missing`、`debug/config-missing`、`debug/probe-not-found`、`debug/probe-busy`、`debug/target-ambiguous`、`debug/open-failed`、`debug/timeout`。
+- **失败**：`debug/tool-missing`、`debug/config-missing`、`debug/probe-not-found`、`debug/probe-busy`、`debug/target-ambiguous`、`debug/no-target`、`debug/open-failed`、`debug/timeout`。
 - **状态语义**：不执行 halt/reset；`init` 后读 `cortex_m dhcsr`。若读到的状态是 `halted`，如实返回 `target.state:"halted"` 并在 `openocd.attachHalted:true` 标注；验收要求“运行中的目标 attach 后仍 running”（§9.2）。若所选 OpenOCD/目标配置无法避免 `init` 时 halt，该事实必须写进返回与审计，且默认只读 attach 在该配置上**不成立**（需 owner 授权或改用已知 halted 的目标）。
 
 #### 4.3.3 `debug.close`
@@ -434,16 +439,20 @@ openocd.exe
   "planId": "plan-7",
   "plan": {
     "planAction": "load",
+    "target": { "name": "stm32u5x.cpu", "config": "target/stm32u5x.cfg", "core": "cortex-m33" },
     "file": { "path": "C:\\build\\blink.elf", "sha256": "…", "size": 12345 },
     "entry": "0x20000101",
     "segments": [{ "address": "0x20000000", "fileSize": 4096, "memSize": 4096 }],
     "ram": [{ "start": "0x20000000", "end": "0x20005000" }],
+    "ramOnly": true,
     "run": true
   },
   "confirmToken": "<opaque>",
   "expiresAt": 1766000000000
 }
 ```
+
+- **计划必须展示**：目标（`target`）、要写哪些 RAM 段（`segments`）、入口（`entry`）、是否 RAM-only（`ramOnly:true`）；reset 计划展示目标与 `mode`。这是 Agent 执行 R3 前的“可读计划”，也是审计/复盘依据。
 
 - **校验**（在 `debug.plan` 阶段完成，执行时再复核）：ELF 魔数/类/端序/程序头合法；所有 `PT_LOAD` 段必须落在目标 profile 的 RAM 范围内；entry 必须落在某个可加载段内；文件大小/段数上限；目标 profile 必须已知。**`debug.plan` 本身不 halt、不写目标**；如果目标当前 running，load 计划带 `willHalt:true`，执行时在 R3 token 覆盖下先 halt 再加载（见 §7.2）。
 - **失败**：`debug/target-unknown`、`debug/load-rejected`、`debug/plan-invalid`、`session/not-found`。
@@ -462,7 +471,7 @@ openocd.exe
 - **参数**：`sessionId`、`mode`（`"halt"` 默认 / `"run"`）、`confirmToken`（来自 `debug.plan`）、`reason`。
 - **前置**：`control:"full"`；有效、未过期、未使用、绑定到 `{action:"reset", sessionId, mode, clientKind, scope}` 的 token。
 - **成功 value**：`{ sessionId, mode, state:"halted"|"running", target }`。
-- **失败**：`debug/confirmation-required`、`debug/control-not-authorized`、`debug/human-only`（MVP 默认）、`debug/busy`、`debug/plan-invalid`、`debug/operation-failed`、`session/not-found`。
+- **失败**：`debug/confirmation-required`、`debug/control-not-authorized`、`debug/busy`、`debug/plan-invalid`、`debug/operation-failed`、`session/not-found`。
 - **行为**：`reset halt` 或 `reset run`；不使用 `reset init`（它会跑目标 init 脚本，副作用不可控）。
 
 #### 4.3.11 `debug.load`（Phase 2）
@@ -470,7 +479,7 @@ openocd.exe
 - **参数**：`sessionId`、`elfPath`、`run`（默认 true）、`confirmToken`、`reason`。
 - **前置**：同 reset；且 `debug.plan` 的 load 计划已通过 RAM-only 校验；执行时重新校验文件 SHA-256 与段地址，防止“plan 之后文件被替换”。
 - **成功 value**：`{ sessionId, loaded:{file:{path,sha256,size}, entry, segments}, state:"running"|"halted", target }`。
-- **失败**：`debug/load-rejected`（段越界/ELF 非法/文件变化/超限）、`debug/confirmation-required`、`debug/control-not-authorized`、`debug/human-only`、`debug/busy`、`debug/target-unknown`、`debug/operation-failed`、`session/not-found`。
+- **失败**：`debug/load-rejected`（段越界/ELF 非法/文件变化/超限）、`debug/confirmation-required`、`debug/control-not-authorized`、`debug/busy`、`debug/target-unknown`、`debug/operation-failed`、`session/not-found`。
 - **安全不变量**：执行前把**每一个** `PT_LOAD` 段与目标 profile 的 RAM 范围逐一比对；任何段落在 RAM 外（包括 Flash 地址、外设地址、未知 profile）→ 拒绝，**不向目标写任何字节**。
 
 ### 4.4 错误码表
@@ -486,11 +495,12 @@ openocd.exe
 | `debug/probe-busy` | 同探针已有会话，或被别的进程占用 | `{probeId, sessionId?}` |
 | `debug/probe-lost` | 会话期间探针消失/USB 错误 | `{sessionId}` |
 | `debug/target-ambiguous` | 多探针/多目标且无法唯一选择 | `{candidates:[probeId...]}` |
+| `debug/no-target` | 探针存在但目标未连接/未上电/目标配置不匹配 | `{probeId, cause}` |
 | `debug/target-unknown` | Phase 2 动作缺少具体目标 profile | `{sessionId}` |
 | `debug/target-running` | 读寄存器/内存需要 halted，但目标在跑 | `{state:"running", required:"halt"}` |
 | `debug/control-not-authorized` | 会话以 `control:"readonly"` 打开 | `{sessionId, action}` |
 | `debug/confirmation-required` | R2 `confirm` 不是 true，或 R3 token 缺失/过期/不匹配/已用 | `{reason:"missing\|expired\|mismatch\|consumed"}` |
-| `debug/human-only` | R3 的 MVP 策略拒绝非 shell 客户端 | `{action}` |
+| `debug/human-only` | 仅 IDE loopback 的 shell-only 开关（§13.6）；**不再是 R3 的默认门** | `{action}` |
 | `debug/plan-invalid` | plan 请求非法/已失效/与执行参数不一致 | `{planId?, cause}` |
 | `debug/load-rejected` | ELF 非法、段越界、文件变化、超限 | `{cause:"bad-elf\|outside-ram\|too-large\|file-changed\|no-entry"}` |
 | `debug/memory-fault` | OpenOCD 报告内存访问错误 | `{address, length, cause?}` |
@@ -506,7 +516,7 @@ openocd.exe
 | `session/validation-failed` | 参数/枚举/范围/路径格式错 | 复用现有 |
 | `host/unauthorized` / `session/scope-required` | 令牌/作用域 | 复用现有 |
 
-**补充**：`debug/human-only` 也用于非 `shell` 客户端请求 `debug.open` 的 `gdbServer:"loopback"`（§13.6）；不新增错误码。
+**补充**：`debug/human-only` 只用于非 `shell` 客户端请求 `debug.open` 的 `gdbServer:"loopback"`（§13.6）；R3 的 Agent 路径由 plan token 控制，不再返回此码。不新增错误码。
 
 **MCP 面**：`ERROR_CODE_MAP` 只映射三个 host 码（`host/start-failed`、`host/start-timeout`、`host/unauthorized`），`debug/*` 原样透传；不新增 MCP 专属错误码。
 
@@ -591,7 +601,7 @@ openocd.exe
 
 **工具描述草案（英文，约 780 字符）：**
 
-> Debug an MCU through a debug probe (ST-Link first) using the Host-managed OpenOCD. Read-only by default: opening a session does not halt the target, registers and memory reads never halt it implicitly, and a running target returns debug/target-running. Actions: probes (list probes, toolchain and target profiles), open/close, state, registers, memory (address + length, max 4096 bytes), read (session transcript cursor). Phase 2 adds plan, halt, resume, reset, load: halt/resume need confirm:true and reason; reset/load need a plan token from plan and are human-only by default. load runs an ELF from RAM only and never writes flash. project is required. Errors use debug/* codes. Example: debug({project:"demo", action:"open", probeId:"stlink:usb:...", target:"auto"}) → {ok:true, session:{...}, target:{state:"running"}}.
+> Debug an MCU through a debug probe (ST-Link first) using the Host-managed OpenOCD. Read-only by default: opening a session does not halt the target, registers and memory reads never halt it implicitly, and a running target returns debug/target-running. Actions: probes (list probes, toolchain and target profiles), open/close, state, registers, memory (address + length, max 4096 bytes), read (session transcript cursor). Phase 2 adds plan, halt, resume, reset, load: halt/resume need confirm:true and reason; reset/load need a plan token from plan (agents may execute with the token, but cannot bypass plan). load runs an ELF from RAM only and never writes flash. project is required. Errors use debug/* codes. Example: debug({project:"demo", action:"open", probeId:"stlink:usb:...", target:"auto"}) → {ok:true, session:{...}, target:{state:"running"}}.
 
 （完整参数/返回/错误在 `docs/MCP-TOOLS.md`；描述只保留决策所需信息。）
 
@@ -678,11 +688,11 @@ openocd.exe
 | **R0 只读发现** | `debug.probes`、`debug.state`、`debug.read`、`debug.plan`（只读文件/目标信息） | 否 | 允许 | 无 | 不落（plan 结果进调试日志） |
 | **R1 只读调试 / 会话** | `debug.open`、`debug.close`、`debug.registers`、`debug.memory.read` | 读寄存器/内存需要目标已 halted；attach 不主动 halt；close 结束调试 | 允许（但 attach 可能受 `init` 副作用影响，见 §4.3.2） | 无（`open` 的 `control:"full"` 是后续能力的显式选择） | **全落** |
 | **R2 执行控制** | `debug.halt`、`debug.resume` | 是（停/跑） | 会话必须 `control:"full"` | `confirm:true` + `reason` | 全落 |
-| **R3 破坏性/外部可见** | `debug.reset`、`debug.load`、未来 `debug.memory.write` | 是（复位/运行新程序/写内存） | 会话必须 `control:"full"`；MVP **human-only** | `debug.plan` 的 token + `reason` | 全落 |
+| **R3 破坏性/外部可见** | `debug.reset`、`debug.load`、未来 `debug.memory.write` | 是（复位/运行新程序/写内存） | 会话必须 `control:"full"`；**Agent 允许（owner 2026-12-17）**，但必须走 plan/token | `debug.plan` 的 token + `reason` | 全落 |
 | **R2+ 控制通道（可选）** | `debug.open` 的 `gdbServer:"loopback"`（§13.6） | 开启本身不改目标，但把完整执行控制交给本机 GDB 客户端 | **默认 off**；仅 `client.kind:"shell"`；显式 UI 开启 | GDB 协议无鉴权，靠 loopback + 显式开启 + 会话生命周期；开启期间 Skylight R2/R3 让出 | 全落（`details.mode:"gdb-loopback"`） |
 | **R4 Flash 类** | 不在本设计内（`serial.flash` 现有） | 是（写 Flash/擦除） | 现有口径 | 现有口径 | 现有口径 |
 
-- **R3 的 human-only 是 MVP 策略**：`client.kind === "shell"` 才能执行 `reset/load`；`mcp`/`cli` 返回 `debug/human-only`，但可以调用 `debug.plan` 准备计划。这样 Agent 能“把计划做好、把风险讲清”，但最后一下由人按。若 owner 认为可以放开，改为“agent 凭 plan token 执行”只需改一处策略判断（开放问题 §11.2）。
+- **R3 允许 Agent（owner 2026-12-17）**：Agent 与人类走**同一路径**——`debug.plan` 生成可读计划与一次性 token → 携带 token + `reason` 执行 `reset`/`load`；**不能绕过 plan/确认直接执行**。计划展示目标、要写的 RAM 段、入口与 `ramOnly:true`（§4.3.8）；审计保留 actor/clientKind/action/outcome/code/details（§6.4）。Agent 的“确认”就是携带 token 的执行调用（`client.kind:"mcp"`/`"cli"`），宿主不再额外要求人类点击；人类仍可在面板上走同一套计划/确认。
 - **`debug.open` 的例外条款**：`open` 本身是 R1（不主动 halt/reset），但如果所选目标配置的 `init` 无法避免 halt（§4.3.2、§9.2 的 spike 判据），那么该配置上的 `open` 事实上带有 R2 副作用：必须先取得 owner 对“允许瞬时 halt/可能改变运行状态”的明确授权，且返回里必须如实标注 `openocd.attachHalted:true`。这不是默认行为，也不是可以静默接受的副作用。
 - **`debug.memory.write` 不在 MVP 动作表里**：它的风险与 R3 同级；等 ELF load 的写路径稳定后再评估，避免提前扩大动作面。
 
@@ -694,7 +704,8 @@ openocd.exe
 - 动作返回 `state` 前后变化；审计记录 `reason`。
 - 幂等：已经 halted 再 halt 返回成功 + `alreadyHalted:true`，不重复发命令。
 
-**R3（reset/load）——计划 + 一次性 token：**
+**R3（reset/load）——计划 + 一次性 token（Agent 与人类同路径）：**
+0. **Agent 路径（owner 2026-12-17 决策）**：`debug.plan` → 阅读计划（目标/RAM 段/入口/`ramOnly`）→ 携带 `confirmToken` + `reason` 执行 `debug.reset`/`debug.load`。没有 token、token 过期/已用/参数不符，一律拒绝；**不能绕过 plan/确认直接执行**。人类在面板上走同一套。
 1. `debug.plan` 生成 `planId`、可读计划、`confirmToken`、`expiresAt`（TTL 建议 120 s）。
 2. token 是随机 32 字节 base64url；Host 只存 **hash**，绑定：
    `{action, planAction, sessionId, projectKey(令牌作用域), clientKind, paramsDigest, planId}`。
@@ -703,7 +714,7 @@ openocd.exe
 5. token **不是授权**：作用域仍只由调用方令牌决定（K3）；token 只是“这次操作被计划过、被同意过”的一次性凭据。token 不进审计/日志/响应以外的任何地方（响应里只回给调用方）。
 6. 失败统一 `debug/confirmation-required` 或 `debug/plan-invalid`；不新造“token 错误”第二套码。
 
-**为什么 R3 不只用 `confirm:true`**：reset/load 的破坏性与不可逆性远高于 halt/resume；计划步骤让人/Agent 先看到“要写哪些段、入口在哪、是否 RAM-only”，并给 UI 一个可展示、可取消的确认窗口。这也是对“目标可能正在跑生产固件”的保护：**默认只读；halt 需明确授权；reset/load 需计划+确认+（MVP）人类执行**。
+**为什么 R3 不只用 `confirm:true`**：reset/load 的破坏性与不可逆性远高于 halt/resume；计划步骤让人/Agent 先看到“要写哪些段、入口在哪、是否 RAM-only”，并给 UI 一个可展示、可取消的确认窗口。这也是对“目标可能正在跑生产固件”的保护：**默认只读；halt 需明确授权；reset/load 需计划+确认（Agent 凭 token 执行，不能绕过）**。
 
 ### 7.3 生产固件的保护
 
@@ -712,7 +723,7 @@ openocd.exe
 3. **attach 的副作用要如实报告**：`init` 是否改变目标状态必须由 spike/验收确认；返回 `target.state` 与 `openocd.attachHalted`；验收以“状态不变”为通过条件（§9.2）。
 4. **没有 owner 授权，不在可能运行生产固件的目标上执行 `debug.open`/`debug.halt`/`debug.reset`/`debug.load`**；文档与工具描述都写明。
 5. **不自动 resume、不自动重启**：OpenOCD 崩溃/探针拔出时，目标保持硬件当前状态；自动 resume 可能让未知固件继续跑，自动重启会重新 examine——两者都可能造成不可预期行为。
-6. **R3 human-only（MVP）**：Agent 可以计划，不能执行 reset/load。
+6. **R3 Agent 允许（owner 2026-12-17）**：Agent 可以计划并执行 reset/load，但必须携带有效 token + `reason`，不能绕过 plan/确认；审计保留 actor/clientKind。
 7. **RAM-only load**：所有 `PT_LOAD` 段必须在目标 profile 的 RAM 范围内；任何 Flash/外设/未知地址 → `debug/load-rejected`，**在执行前拒绝**，不写任何字节。
 8. **不碰 Flash 控制器**：不调用 OpenOCD 的 `flash write_image`/`program`/`erase`；动作面没有对应动作；即使未来做烧录，也另开 job 模型。
 9. **IDE GDB loopback（§13.6）默认关闭**：只有 shell 能显式开启；开启即把**完整执行控制**（halt/resume/写内存）交给本机 GDB 客户端，GDB 协议无鉴权；只绑 `127.0.0.1`、临时端口、会话生命周期、单客户端、审计，禁止 LAN/端口转发。开启期间 Skylight 的 R2/R3 返回 `debug/busy`（holder `"ide"`），保证只有一个执行控制者。
@@ -744,38 +755,40 @@ openocd.exe
 
 ### 8.1 本机事实（只读核对）
 
-- **ST-Link**：`USB\VID_0483&PID_3748\6&61C3BDB&0&11`，`Status=OK`，`Class=USBDevice`，`Service=WinUSB`，驱动 `2.2.0.0`（STMicroelectronics，`oem28.inf`）。这说明探针当前绑定 WinUSB，OpenOCD 的 libusb 后端有希望直接使用；但仍需 spike 实测 `openocd -f interface/stlink.cfg -c "init; shutdown"`（**该命令会连接探针；本卡不执行，实施/验收时在 owner 授权下做**）。
-- **OpenOCD**：WSL 与 Windows PATH 都没有；`winget` 可搜索到 `xpack-dev-tools.openocd-xpack 0.12.0-7`。
-- **GDB**：只有 mingw64 `gdb.exe`（x86_64），**不是 ARM GDB**；没有 `arm-none-eabi-gdb`。因此本设计不使用 GDB。
+- **ST-Link（独立）**：`USB\VID_0483&PID_3748\6&61C3BDB&0&11`，`Status=OK`，`Class=USBDevice`，`Service=WinUSB`，驱动 `2.2.0.0`（STMicroelectronics，`oem28.inf`）。这说明探针当前绑定 WinUSB，OpenOCD 的 libusb 后端有希望直接使用；但仍需 spike 实测 `openocd -f interface/stlink.cfg -c "init; shutdown"`（**该命令会连接探针；本卡不执行，实施/验收时在 owner 授权下做**）。当前独立 ST-Link **没有目标**。
+- **NUCLEO-U5A5ZJ-Q**：可接但**当前不接**；调试通道是**板载 ST-Link（onboard debugger，STLINK-V3EC 一类）**，不是上面的独立 ST-Link。Phase 2 真机验收在 owner 允许接板后用它；板载调试器与独立探针共用 `interface/stlink.cfg`，但 `probeId` 不同（§3.3）。
+- **OpenOCD**：本机 PATH 没有；owner 已决定**随包内置**（xpack 0.12.0-7 为基准，§8.7）。不再依赖用户先装 OpenOCD；外部安装只作显式覆盖。
+- **GDB**：只有 mingw64 `gdb.exe`（x86_64），**不是 ARM GDB**；没有 `arm-none-eabi-gdb`。因此本设计不使用 GDB；§13.6 的 IDE 接入仍需外部 ARM GDB。
 - **WSL**：无 USB 直通；调试必须在 Windows 侧的 Host 进程里跑。
 
-### 8.2 OpenOCD 发现顺序（Host 侧，Windows）
+### 8.2 OpenOCD 发现顺序（内置优先，外部显式覆盖）
 
-1. **显式配置**：环境变量 `SKYLIGHT_OPENOCD`（绝对路径）或设置项 `debug.openocdPath`；校验文件存在、可执行、`--version` 可解析。
-2. **PATH**：`where.exe openocd.exe`（用 `execFile` 调 `where.exe`，不经过 shell）。
-3. **winget/xpack 包目录**：`%LOCALAPPDATA%\Microsoft\WinGet\Packages\xpack-dev-tools.openocd-xpack_*\**\bin\openocd.exe`（glob；按版本排序取最新）。
-4. **常见目录**：`%ProgramFiles%\OpenOCD*`、`%ProgramFiles(x86)%\OpenOCD*`、`C:\xpack-openocd\**\bin\openocd.exe`。
-5. **找不到**：`debug.probes` 返回 `tools.openocd.available:false` + 安装引导；`debug.open` 返回 `debug/tool-missing`。**Host 不运行 winget、不下载、不解压**。
+**owner 2026-12-17 决策：随包内置，外部安装只作显式回退。**
 
-**scripts 目录**：优先 `config.openocdScriptsPath`；否则从 exe 相对推导（`../share/openocd/scripts`、`share/openocd/scripts`、xpack 的 `share/openocd/scripts`）；校验 `interface/stlink.cfg` 与目标 cfg 存在；缺失 → `debug/config-missing`。
+1. **内置（默认）**：打包资源路径 `resources/openocd/win32-x64/`（Electron 的 `extraResources`/`asarUnpack`，exe 与 scripts 必须是真实文件）；开发检出用 `vendor/openocd/win32-x64/`。版本固定 **xpack 0.12.0-7**；校验 `bin/openocd.exe`、`share/openocd/scripts/interface/stlink.cfg`、目标 cfg 与内置清单的 SHA-256；`debug.probes` 报 `source:"bundled"`。
+2. **用户显式覆盖（可选）**：环境变量 `SKYLIGHT_OPENOCD`（绝对路径）或设置项 `debug.openocdPath`（可配 `debug.openocdScriptsPath`）。仅当用户显式给出时才使用；版本 ≥0.12.0；`source:"setting"`。
+3. **找不到/损坏**：`debug.probes` 返回 `tools.openocd.available:false` + 修复/重装/显式覆盖引导；`debug.open` 返回 `debug/tool-missing`。**Host 不自动搜 PATH、不运行 winget、不下载、不解压**——外部安装不是默认路径。
 
-**版本**：最低 **0.12.0**（xpack 0.12.0-7 是当前可用的最近版本）；`openocd --version` 解析失败或低于最低版本 → `debug/tool-missing`（details 说明最低版本）。不在 MVP 捆绑 OpenOCD（GPLv2 分发义务、体积、升级责任）；是否内置是 owner 决策（§11.2）。
+**scripts 目录**：内置固定为 `resources/openocd/win32-x64/share/openocd/scripts`（开发检出为 `vendor/...`）；显式覆盖时用 `config.openocdScriptsPath`，否则从 exe 相对推导。校验 `interface/stlink.cfg` 与目标 cfg 存在；缺失 → `debug/config-missing`。
+
+**版本**：内置基准 **xpack 0.12.0-7**；`openocd --version` 必须与内置清单一致（外部覆盖允许 ≥0.12.0）。不一致/解析失败 → `debug/tool-missing`（details 说明内置版本与来源）。升级只随 Skylight 版本发布，不做运行期自动升级（§8.7）。
 
 ### 8.3 ST-Link 驱动
 
-- OpenOCD 的 ST-Link 驱动走 libusb；Windows 上要求探针绑定 **WinUSB**（或 libusbK）。本机当前已是 WinUSB（§8.1），这是最有利的状态。
+- OpenOCD 的 ST-Link 驱动走 libusb；Windows 上要求探针绑定 **WinUSB**（或 libusbK）。本机独立 ST-Link 当前已是 WinUSB（§8.1），这是最有利的状态。NUCLEO 的板载 ST-Link 也走同一驱动栈；它和独立 ST-Link 同时插入时，用 `probeId` 区分，不靠 VID/PID 猜。
 - 如果 OpenOCD 报 `LIBUSB_ERROR_NOT_FOUND`/`ACCESS`/`BUSY`：
   1. 关闭 STM32CubeProgrammer、ST-Link Utility、IDE 的调试会话（它们会独占探针）；
-  2. 重新插拔探针；
+  2. 重新插拔探针（独立或板载）；
   3. 仍失败时，才考虑用 Zadig 把探针绑定为 WinUSB——这是**人工/管理员动作**，Host 不自动做；文档给步骤与风险（改绑后 ST 官方工具可能看不到探针）。
 - ST-Link 固件过旧可能导致 OpenOCD 报错；引导用户用 ST 官方工具升级固件（同样是人工动作）。
 - 驱动绑定查询可用只读 PnP（`DEVPKEY_Device_Service`/`DriverVersion`），`debug.probes` 可在 `driver` 字段报告 `winusb|stlink|unknown`；不自动改绑。
 
 ### 8.4 GDB、路径与权限
 
-- **GDB 不使用**：mingw `gdb.exe` 不是 ARM 目标；如果未来需要符号级调试，安装 `arm-none-eabi-gdb`（xpack）另开卡；不要把它塞进 MVP。
-- **路径**：所有 OpenOCD/scripts/ELF 路径用绝对 Windows 路径；`spawn(command, args, {shell:false, windowsHide:true})`，不经过 `cmd.exe`；避免 `PATHEXT` 歧义；`where.exe` 只用于发现。
-- **权限**：Host 以当前用户运行；WinUSB 探针不需要管理员；驱动安装/改绑需要管理员（人工）；不要在 `Program Files` 下写文件；日志/审计都在 Skylight 数据目录。
+- **GDB 不使用**：mingw `gdb.exe` 不是 ARM 目标；如果要用 §13.6 的 IDE 接入，需另装 `arm-none-eabi-gdb`（xpack）；它不是内置 OpenOCD 的一部分，也不进 MVP 的 Host 依赖。
+- **路径**：所有 OpenOCD/scripts/ELF 路径用绝对 Windows 路径；内置 OpenOCD 从 `resources/openocd/win32-x64/` 读取（`extraResources`/`asarUnpack`，不能留在 asar 里）；`spawn(command, args, {shell:false, windowsHide:true})`，不经过 `cmd.exe`；避免 `PATHEXT` 歧义；`where.exe` 只用于显式外部覆盖的发现。
+- **权限**：Host 以当前用户运行；WinUSB 探针不需要管理员；驱动安装/改绑需要管理员（人工）；不要在 `Program Files` 或应用安装目录下写文件；日志/审计都在 Skylight 数据目录。
+- **签名**：应用安装包按现有发布流程签名；内置的 `openocd.exe` 是 xpack 的第三方构建，可能没有 Skylight 的代码签名。构建期记录 SHA-256 清单、随包保留上游签名/校验信息；SmartScreen 可能对首次运行提示，按发布流程处理（§8.7）。不修改上游二进制。
 - **防火墙**：Tcl RPC 只绑 `127.0.0.1`；若 Windows 弹出防火墙提示，只允许专用/回环，不给公网。
 
 ### 8.5 WSL 与 Windows 的进程边界
@@ -783,26 +796,44 @@ openocd.exe
 - 明窗 Host 是 **Windows 进程**；OpenOCD 是它的子进程。WSL 里的 Agent/CLI 通过 `127.0.0.1` 的动作面访问 Host，不直接碰 USB。
 - 不要在 WSL 里启动 OpenOCD 去连 ST-Link：WSL 默认没有 USB 直通；`usbipd` 是额外的系统改造，不在 MVP。
 - 如果 Host 本身跑在 WSL（非产品目标），`debug.probes` 应返回 `probeCatalog.available:false` 或空列表，并在 `tools` 里说明“debug requires the Windows Host”；不要尝试假装能看到探针。
-- 本机事实：WSL 没有 OpenOCD；Windows 也没有——所以 MVP 的第一件事是“工具发现/引导”，不是假设工具存在。
+- 本机事实：WSL 没有 OpenOCD，Windows PATH 也没有；owner 决定内置后，正常安装不再依赖外部工具（内置缺失/损坏走 §8.6 的修复路径）。
 
-### 8.6 无工具时的引导安装
+### 8.6 内置缺失/损坏时的引导（不是“让用户去装”）
 
-`debug.probes` 的 `tools.openocd` 在缺失时返回：
+`debug.probes` 的内置 OpenOCD 不可用时返回：
 
 ```json
 {
   "available": false,
-  "minVersion": "0.12.0",
-  "install": {
-    "winget": "xpack-dev-tools.openocd-xpack",
-    "note": "Install on Windows as the same user, then re-run debug.probes. The Host never installs tools itself."
+  "source": "bundled",
+  "bundledVersion": "0.12.0-7",
+  "repair": {
+    "action": "repair or reinstall Skylight",
+    "note": "The bundled OpenOCD under resources/openocd/win32-x64 is missing or failed the checksum. Reinstall/repair the app first."
+  },
+  "override": {
+    "env": "SKYLIGHT_OPENOCD",
+    "note": "For development only: point the Host at an explicit external openocd.exe. Not the default."
   }
 }
 ```
 
-- 人类可执行 `winget install --id xpack-dev-tools.openocd-xpack`（本机 winget 可见该包；实际包名/版本以运行时搜索结果为准）。
-- 也可用官方 OpenOCD Windows 包或 xpack 压缩包，解压后把 `bin\openocd.exe` 配到 `SKYLIGHT_OPENOCD`。
-- Host 只报告，不执行安装；Agent 不得把“引导”当成“自动安装”的理由。
+- **首选**：修复/重装 Skylight，或校验安装目录里的 `resources/openocd/win32-x64/`（exe、scripts、清单）。
+- **开发/临时排查**：用 `SKYLIGHT_OPENOCD`/`debug.openocdPath` 显式指向外部 OpenOCD；这是显式覆盖，不是默认分发。
+- **可选外部安装**：`winget install --id xpack-dev-tools.openocd-xpack`（本机 winget 可见该包）只作为外部覆盖的参考；Host 不自动运行、不下载、不解压。Agent 不得把“引导”当成“自动安装”的理由。
+
+### 8.7 内置分发、GPLv2 合规与升级（owner 2026-12-17 决策）
+
+| 项 | 设计 |
+|---|---|
+| **版本** | 固定 **xpack OpenOCD 0.12.0-7**（Windows x86_64）为基准；`openocd --version` 与内置清单一致才可用；升级只随 Skylight 版本发布。 |
+| **路径** | 打包后 `resources/openocd/win32-x64/`（`bin/openocd.exe`、`share/openocd/scripts/`、`LICENSE`、`NOTICE`、`SOURCE-OFFER.md`、`SHA256SUMS`）；开发检出用 `vendor/openocd/win32-x64/`。exe/scripts 必须在 asar 外（`extraResources`/`asarUnpack`）。 |
+| **体积** | 安装包增量预算 **≤20 MB**（含 scripts；不含 ARM GDB）；构建时实测并记录；若超预算先压缩 scripts/去掉无用 target 再评审。 |
+| **打包** | 构建期下载或从受控 vendor 目录取 xpack 包，校验 SHA-256，解压到 `resources/openocd/win32-x64/`；运行期不下载、不自动升级；`debug.probes` 报 `source:"bundled"`、版本与校验状态。 |
+| **GPLv2 合规** | OpenOCD 是 **GPL-2.0-or-later**。随包提供：① `LICENSE`/`COPYING` 全文；② `NOTICE`（OpenOCD、xpack 构建、libusb 等第三方组件与许可证）；③ 对应源码的获取方式或 **GPLv2 §3 书面要约**（`SOURCE-OFFER.md`，含获取地址/联系方式，有效期按 GPLv2 要求）；④ 构建脚本/版本信息，确保可重建。由 owner/法务在发布前复核；不添加额外限制。应用自有代码与 OpenOCD 作为独立组件分发（mere aggregation），不因内置而改变各自许可。 |
+| **Windows 签名/驱动** | 应用安装包走现有签名流程；内置 `openocd.exe` 是第三方构建，可能未签名；随包记录上游 SHA-256/签名信息，SmartScreen 首次提示按发布流程处理。**不内置、不自动安装 WinUSB/ST-Link 驱动**：驱动仍是人工/管理员动作（§8.3）；不写 PATH、不写注册表、不做系统级安装。 |
+| **升级** | 只随 Skylight 新版本替换内置目录；不做运行期自动更新；外部显式覆盖只用于开发/临时验证；升级前保留 `SHA256SUMS`，失败可回退到上一版应用。 |
+| **卸载/残留** | 卸载删除应用目录（含 `resources/openocd/`）；不写系统目录/PATH/注册表，因此没有 OpenOCD 系统残留；用户数据（`%LOCALAPPDATA%\skylight` 的日志/审计/设置）按现有数据保留策略处理；外部显式覆盖的路径不受卸载影响，也不会被删除；会话关闭会杀掉 OpenOCD 子进程，卸载前不应留下孤儿进程。 |
 
 ---
 
@@ -811,19 +842,21 @@ openocd.exe
 ### 9.1 总则（owner 授权红线）
 
 - **本卡不执行任何探针操作**；以下实机验收全部是**实现之后**的动作。
-- **没有 owner 的书面授权，不得 halt 正在运行的目标，也不得 attach 到可能运行生产固件的目标**。授权必须明确：哪块板、什么固件、哪个时间窗、允许 halt/reset/load 中的哪些动作。
+- **当前事实**：独立 ST-Link 已插入但**没有目标**；NUCLEO-U5A5ZJ-Q（板载 ST-Link）**可接但当前不接**。因此 Phase 1 目前只能验证**探针枚举**与 **no-target 错误路径**；任何目标相关验收（attach 状态、寄存器、内存、halt/reset/load）都要等 owner 允许接 NUCLEO 板载调试器后再做。
+- **没有 owner 的书面授权，不得接板、不得 halt 正在运行的目标，也不得 attach 到可能运行生产固件的目标**。授权必须明确：哪块板（预计 NUCLEO-U5A5ZJ-Q）、什么固件、哪个时间窗、允许 halt/reset/load 中的哪些动作。
 - 实机验收只用**开发板 + 已知非生产固件**；不在生产固件上做任何 halt/reset/load 试验。
-- 任何“只读”验收如果必须 halt 才能读寄存器，也属于需要授权的操作；没有授权时只做不改变目标状态的子集（`probes`、`open` 前后状态、`state`、`read`、目标已 halted 时的读）。
+- 任何“只读”验收如果必须 halt 才能读寄存器，也属于需要授权的操作；没有授权时只做不改变目标状态的子集（`probes`、`open` 的 no-target 路径、`state`、`read`、目标已 halted 时的读）。
 - 验收过程中出现非预期 reset/halt、电压异常、探针丢失、OpenOCD 报错，立即停止并保留日志/审计，不继续尝试。
 
 ### 9.2 Phase 1 验收
 
 | ID | 前置 | 操作 | 通过判据 |
 |---|---|---|---|
-| P1-U1 | 无 OpenOCD | `debug.probes` | 成功返回 `tools.openocd.available:false` + 安装引导；不抛异常、不尝试安装。 |
+| P1-U1 | 内置 OpenOCD 缺失/损坏（测试替身） | `debug.probes` | 成功返回 `tools.openocd.available:false` + `repair`/`override` 引导；不抛异常、不尝试安装。 |
 | P1-U2 | 假 process runner / 假 RPC | 单元测试 spawn 参数、端口分配重试、Tcl 解析、错误映射、参数校验、审计写入、会话投影 | 全部通过；不需要真硬件。 |
-| P1-L1 | 探针插好、无目标配置也能枚举 | `debug.probes` | 列出 ST-Link（`0483:3748`），`status:"ok"`，`probeId` 稳定；不认领探针接口。 |
-| P1-L2 | owner 授权；目标当前 running（开发固件，LED 在闪） | `debug.open`（`target:"auto"`）→ `debug.state` ×2 | `open` 成功；`target.state` 仍为 `running`；LED 不中断；两次 `state` 一致；若 `init` 导致 halted，本项失败并记录为“该配置不支持无副作用 attach”。 |
+| P1-L1 | 当前独立 ST-Link（无目标）插好 | `debug.probes` | 列出独立 ST-Link（`0483:3748`），`status:"ok"`，`probeId` 稳定；不认领探针接口。接 NUCLEO 板载调试器时，同表应同时识别板载探针且 `probeId` 不同（等接板后验）。 |
+| P1-L2 | 当前独立 ST-Link，无目标 | `debug.open` | 返回 `debug/no-target`；**不 halt、不 reset**；会话不建立或按失败收尾；审计/错误 details 含 `probeId` 与原因。 |
+| P1-L2b | 需目标：NUCLEO-U5A5ZJ-Q 板载调试器（等 owner 允许接板） | `debug.open`（`target:"auto"`）→ `debug.state` ×2 | `open` 成功；`target.state` 仍为 `running`；LED 不中断；两次 `state` 一致；若 `init` 导致 halted，本项失败并记录为“该配置不支持无副作用 attach”。 |
 | P1-L3 | 同上 | `debug.registers` | 返回 `debug/target-running`；目标仍 running；**没有**隐式 halt。 |
 | P1-L4 | owner 授权 halt | `debug.open(control:"full")` → `debug.halt(confirm:true, reason:"acceptance")` → `debug.registers` ×2 → `debug.resume` | halt 后 `state:"halted"`；两次寄存器值相同（PC/SP 等稳定）；resume 后 `state:"running"`；审计有 halt/resume 两行。 |
 | P1-L5 | 目标 halted（或 owner 授权 halt） | `debug.memory.read` 读已知地址（如向量表/DBGMCU ID），length 在限内 | 返回 hex 字节；地址/长度/结果进审计；内容不写审计；超 4096 → `session/validation-failed`。 |
@@ -837,36 +870,42 @@ openocd.exe
 | P1-L13 | 同一块板同时有串口会话与调试会话 | 面板把串口会话钉到调试视图 | 调试时间线与串口行按**主机时钟**对齐（`at`/`hostTime`），不按设备时钟猜；错位/缺时间戳时明确标注。 |
 | P1-L14 | 面板已加载现场 | 导出场景包 | JSON 含 meta/session/probe/target/state/registers/disassembly/fault/memory/timeline/ELF 元数据；有大小上限；默认不含 audit、不含 ELF 二进制；可复现面板看到的内容。 |
 
+**当前可执行范围**：P1-U1/U2、P1-L1、P1-L2 可在当前独立 ST-Link（无目标）上做；**P1-L2b 及之后需要 NUCLEO-U5A5ZJ-Q 板载调试器**，等 owner 允许接板后执行。不要为了跑后面的用例去接板或伪造目标。
+
 **“halt 后寄存器不变”** 的准确含义：halt 后连续两次 `debug.registers`（中间不执行任何改变寄存器的命令）读到相同的 PC/SP/xPSR/通用寄存器值；这不是“halt 本身不改变寄存器”（halt 会停住 CPU，但不会改写通用寄存器）。验收记录要写清“在同一 halted 状态下两次读取一致”。
 
 ### 9.3 Phase 2 验收
 
+> **真机前提**：Phase 2 的真机验收只在 **NUCLEO-U5A5ZJ-Q 的板载 ST-Link + STM32U5A5ZJ** 上做，等 owner 允许接板后执行；当前独立 ST-Link 没有目标，不能做 P2-3 及之后的真机部分。P2-1/P2-2/P2-5/P2-6 的“计划/token/拒绝”路径可先用假会话/假 ELF 做，不依赖目标。
+
 | ID | 前置 | 操作 | 通过判据 |
 |---|---|---|---|
-| P2-1 | 会话 `control:"full"` | `debug.plan`（reset/load）→ 检查 token 过期/复用/参数不符 | 过期/复用/换 action/换 session 均 `debug/confirmation-required` 或 `debug/plan-invalid`；计划内容可读。 |
-| P2-2 | MCP/CLI 客户端 | `debug.reset`/`debug.load` | 默认返回 `debug/human-only`；计划仍可生成。 |
-| P2-3 | shell + 有效 token | `debug.reset(mode:"halt")` / `mode:"run"` | 复位后分别 `halted`/`running`；审计有行。 |
-| P2-4 | 已知 LED/UART 的 ELF，RAM-only 段 | `debug.plan(load)` → `debug.load(run:true)` | ELF 段全部在 RAM 范围内；load 后 LED 闪烁或串口打印已知字符串；`entry`/段信息与计划一致；不写 Flash。 |
-| P2-5 | 构造一个含 Flash 段（如 `0x08000000`）的 ELF | `debug.plan(load)` / `debug.load` | `debug/load-rejected`（`outside-ram`）；目标未被写入；审计记录失败原因。 |
+| P2-1 | 会话 `control:"full"` | `debug.plan`（reset/load）→ 检查 token 过期/复用/参数不符 | 过期/复用/换 action/换 session 均 `debug/confirmation-required` 或 `debug/plan-invalid`；计划内容可读（含目标/RAM 段/入口/`ramOnly`）。 |
+| P2-2 | MCP/CLI Agent 客户端 | `debug.plan` → `debug.reset`/`debug.load` | **Agent 带有效 token + reason 执行成功**（owner 2026-12-17 允许）；缺 token/过期/参数不符 → `debug/confirmation-required`/`debug/plan-invalid`；不能绕过 plan；审计 `actor:"agent"`、`clientKind:"mcp"`/`"cli"`。 |
+| P2-3 | NUCLEO 板载 + 有效 token（shell 或 Agent） | `debug.reset(mode:"halt")` / `mode:"run"` | 复位后分别 `halted`/`running`；审计有行（Agent 执行时 `actor:"agent"`）。 |
+| P2-4 | NUCLEO 板载 + 已知 LED/UART 的 STM32U5 ELF，RAM-only 段 | `debug.plan(load)` → `debug.load(run:true)` | ELF 段全部在 RAM 范围内；load 后 LED 闪烁或串口打印已知字符串；`entry`/段信息与计划一致；不写 Flash。 |
+| P2-5 | 构造一个含 Flash 段（如 STM32U5 的 `0x08000000`）的 ELF | `debug.plan(load)` / `debug.load` | `debug/load-rejected`（`outside-ram`）；目标未被写入；审计记录失败原因。 |
 | P2-6 | 构造超大/损坏 ELF | 同上 | `debug/load-rejected`（`too-large`/`bad-elf`）；不执行。 |
 | P2-7 | flash 注意力 | `serial.flash` 与 `debug.halt/reset/load` 并发 | 设备操作锁生效：后到者返回 busy（flash 侧 `flash/port-busy`，debug 侧 `debug/busy`）；先到者完成。 |
-| P2-8 | 关闭/清理 | `debug.close` / Host 关停 | OpenOCD 进程退出、探针释放、无孤儿进程；再次 `debug.open` 成功。 |
-| P2-9 | 生产固件保护 | 目标 running、`control:"readonly"` | halt/reset/load 全部 `debug/control-not-authorized`；没有隐式 halt。 |
-| P2-10 | shell + 面板 Phase 2 | 点击 halt/resume/reset/load | 面板调用对应动作；halt/resume 带 `confirm:true`+`reason`；reset/load 先 plan、展示计划再执行；审计有行；取消计划不产生执行。 |
-| P2-11 | shell + `debug.open(gdbServer:"loopback")`；ARM GDB + cortex-debug | 用配置示例 attach 外部 IDE | 只有 shell 能开启；`debug.open` 返回 `gdb.host/port`；IDE 能 halt/step/断点/看变量；IDE 控制期间 Skylight 的 `debug.halt/resume/reset/load` 返回 `debug/busy`（holder `"ide"`）；关闭 IDE/会话后 GDB 端口消失；LAN 不可达。 |
+| P2-8 | NUCLEO 板载 + 关闭/清理 | `debug.close` / Host 关停 | OpenOCD 进程退出、探针释放、无孤儿进程；再次 `debug.open` 成功。 |
+| P2-9 | NUCLEO 板载 + 生产固件保护 | 目标 running、`control:"readonly"` | halt/reset/load 全部 `debug/control-not-authorized`；没有隐式 halt。 |
+| P2-10 | NUCLEO 板载 + 面板 Phase 2 | 点击 halt/resume/reset/load | 面板调用对应动作；halt/resume 带 `confirm:true`+`reason`；reset/load 先 plan、展示计划再执行；审计有行；取消计划不产生执行。 |
+| P2-11 | NUCLEO 板载 + shell + `debug.open(gdbServer:"loopback")`；ARM GDB + cortex-debug | 用配置示例 attach 外部 IDE | 只有 shell 能开启；`debug.open` 返回 `gdb.host/port`；IDE 能 halt/step/断点/看变量；IDE 控制期间 Skylight 的 `debug.halt/resume/reset/load` 返回 `debug/busy`（holder `"ide"`）；关闭 IDE/会话后 GDB 端口消失；LAN 不可达。 |
 | P2-12 | 默认 `debug.open`（无 `gdbServer`） | 检查返回与端口 | `gdb.enabled:false`（或省略）；没有新增监听端口；MCP 无法开启 `gdbServer`。 |
 
 ### 9.4 实现前的 spike（必须先做，不属于本卡）
 
-1. **Tcl RPC 帧格式**：用选定的 xpack OpenOCD 0.12.0-7 起一个无目标/假目标配置，抓 `version`、`targets`、`cortex_m dhcsr`、`reg read`、`read_memory`、`adapter voltage` 的真实返回；确认 0x1A 终止符与错误格式。
-2. **attach 副作用**：在一块已知 running 的开发板上，`openocd -f interface/stlink.cfg -f target/cortex_m.cfg -c "init"` 前后读 DHCSR，确认是否 halt。
-3. **探针选择**：单探针/多探针、`adapter serial`/`adapter usb location` 的可用性；与 Windows PnP 的 `probeId` 对齐。
+1. **Tcl RPC 帧格式**：用内置的 xpack OpenOCD 0.12.0-7 起一个无目标/假目标配置，抓 `version`、`targets`、`cortex_m dhcsr`、`reg read`、`read_memory`、`adapter voltage` 的真实返回；确认 0x1A 终止符与错误格式。
+2. **attach 副作用**：owner 允许接板后，在 NUCLEO-U5A5ZJ-Q（板载 ST-Link）上，`openocd -f interface/stlink.cfg -f target/cortex_m.cfg -c "init"` 前后读 DHCSR，确认是否 halt。
+3. **探针选择**：单探针/多探针、独立 ST-Link 与 NUCLEO 板载 ST-Link 同时存在时的 `probeId` 区分、`adapter serial`/`adapter usb location` 的可用性；与 Windows PnP 的 `probeId` 对齐。
 4. **ELF 解析/校验**：用真实 ARM ELF 验证 PT_LOAD 段、entry、RAM 范围表。
 5. **日志/归档**：确认 `openSession({kind:"debug", raw:false})` 与 `recordKindOf` 的 `debug→sys` 映射不影响现有串口测试。
-6. **反汇编来源**：确认所选 OpenOCD 0.12.0 构建是否有 `disassemble` 命令、返回格式与 Thumb/Thumb-2 覆盖；没有就退回内部/面板解码器，验收以“PC 附近指令可读”为准。
+6. **反汇编来源**：确认内置 OpenOCD 0.12.0-7 构建是否有 `disassemble` 命令、返回格式与 Thumb/Thumb-2 覆盖；没有就退回内部/面板解码器，验收以“PC 附近指令可读”为准。
 7. **ELF/DWARF 符号化**：用真实 ELF 验证 `.symtab` 函数范围与 `.debug_line` 的 file/line；确认 DWARF 版本覆盖与“无符号降级”。
 8. **IDE GDB loopback**：验证 `gdb_port <port>` 的启动/关闭/单连接、cortex-debug `servertype:"external"` attach、IDE 控制期间 Skylight 的 busy 行为，以及 GDB 端口不在 LAN 可达。
 9. **外部编辑器 URI**：验证 VS Code/Cursor 的 `file:line:col` URI 与 Windows/WSL 路径映射；打不开时只能复制路径，不静默失败。
+10. **NUCLEO/U5 目标 profile**：接板时只读枚举板载 ST-Link 的实际 PID/序列号/位置与 `probeId`；确认 `target/stm32u5x.cfg`、`STM32U5A5ZJ` 的 RAM 范围/entry 规则（从板手册/OpenOCD cfg 读，不猜）；验证 no-target 路径。
+11. **内置 OpenOCD 打包**：xpack 0.12.0-7 解压/校验、`extraResources`/`asarUnpack`、GPLv2 材料（LICENSE/NOTICE/SOURCE-OFFER）、安装包体积实测；确认内置 exe 在无网络环境可用。
 
 ### 9.5 停止条件
 
@@ -884,9 +923,9 @@ openocd.exe
 
 | 阶段 | 内容 | 出口条件 |
 |---|---|---|
-| **Phase 0（本卡）** | 设计 + spike 清单 | 本文评审通过；owner 对开放问题给出决定。 |
-| **Phase 1** | 探针目录、OpenOCD 子进程、Tcl RPC 适配器、`debug` 会话/注册表/日志/审计、7 个只读动作、1 个 MCP 工具、**人视图 §13：只读面板 + 场景包（实现另卡）** | §9.2 全绿（含 P1-L11–L14）；无 P0/P1。 |
-| **Phase 2** | `plan/halt/resume/reset/load`、确认 token、RAM-only 校验、设备操作锁、**面板的 halt/resume/reset/load 控制与计划确认 UI** | §9.3 全绿（含 P2-10）；R3 human-only 决策落地。 |
+| **Phase 0（本卡）** | 设计 + spike 清单 | 本文评审通过；owner 三条决策已并入（2026-12-17）。 |
+| **Phase 1** | 探针目录、**内置 OpenOCD 打包（xpack 0.12.0-7）**、OpenOCD 子进程、Tcl RPC 适配器、`debug` 会话/注册表/日志/审计、7 个只读动作、1 个 MCP 工具、**人视图 §13：只读面板 + 场景包（实现另卡）** | §9.2 的“当前可执行范围”（P1-U1/U2、L1、L2）全绿；目标相关 P1-L2b+ 等 owner 允许接 NUCLEO 后执行；无 P0/P1。 |
+| **Phase 2** | `plan/halt/resume/reset/load`、确认 token、RAM-only 校验、设备操作锁、**面板的 halt/resume/reset/load 控制与计划确认 UI** | §9.3 全绿（含 P2-10）；**R3 Agent 允许（owner 决策）**；真机按 NUCLEO 板载调试器验收。 |
 | **Phase 2.5** | **可选 IDE 接入**：`gdbServer:"loopback"` + cortex-debug；源码级断点/单步/变量交给外部 IDE；Skylight 面板保持 observability/guard/audit，不解析 MI | P2-11/P2-12 全绿；owner 批准；默认保持 off。 |
 | **Phase 3** | 明窗内部断点/单步/`memory.write`（若仍需要）、探针/目标扩展、FPGA/Zynq 独立后端、烧录 job 模型（另开） | 各自单独设计/验收。 |
 
@@ -897,6 +936,7 @@ openocd.exe
 | J-Link | OpenOCD `interface/jlink.cfg` + 探针目录表 | 需要 J-Link 驱动/固件；`adapter serial` 选择。 |
 | CMSIS-DAP | `interface/cmsis-dap.cfg` | 很多板载 DAP 没有唯一序列号，用 USB location；多探针选择要谨慎。 |
 | RP2040 | OpenOCD `target/rp2040.cfg` | RAM load/复位语义与 STM32 不同；`DebugTargetProfile` 加 RAM 范围与 entry 规则。 |
+| STM32U5 / NUCLEO-U5A5ZJ-Q | `target/stm32u5x.cfg`（Cortex-M33）；板载 ST-Link 与独立探针同一 `interface/stlink.cfg` | **Phase 2 首块真机目标**；RAM 范围/身份地址按板手册确认；等 owner 允许接板。 |
 | STM32 其他家族 | `target/stm32f4x.cfg`、`stm32g4x`、`stm32l4x`、`stm32h7x`… + profile 表 | profile 表只放“RAM 范围/复位语义/身份读取地址”，不写业务。 |
 | FPGA JTAG / openFPGALoader | **独立后端**（不是 OpenOCD debug 会话） | 位流加载、器件链、不同错误语义；动作族可能是 `fpga.*`，不塞进 `debug.*`。 |
 | Zynq XSCT | **独立后端**（Xilinx 工具链，Tcl） | JTAG/MPSoC/PS 核；与 OpenOCD 目标模型不同；另卡设计。 |
@@ -918,9 +958,11 @@ openocd.exe
 - 多探针并发之外的复杂拓扑（多核 AMP/SMP、FPGA+MCU 混合）；
 - 跨平台（Linux/macOS 探针驱动）。
 
+**后续输入（owner 2026-12-17）**：AI RTOS 联动（可导出只读快照、ELF 版本校验、SSH 私钥隔离）**暂不立项**，保留为后续方向，不在本 MVP 范围；`debug.open.elfPath`、`symbols.sha256`、`debug.plan.file.sha256` 保留，作为后续快照版本校验的钩子。
+
 ---
 
-## 11. 风险与开放问题
+## 11. 风险与决策记录
 
 ### 11.1 风险表
 
@@ -934,15 +976,21 @@ openocd.exe
 | ELF 校验漏洞导致写 Flash | 严重 | 只允许 RAM 段；执行前重算 SHA-256/段地址；未知 profile 拒绝；单元测试覆盖恶意 ELF。 |
 | 会话种类接入横切（listSessions/close/state 表） | 回归 | 按扩展点增量改；守卫测试；Phase 1 只加一个投影分支和 close 分派。 |
 | 工具预算超 12 KB | 无法合入 MCP | 1 个 action 工具 + 文档拆分 + 建议 16 KB；owner 决策。 |
-| OpenOCD GPLv2 分发 | 法律/维护 | MVP 不内置；用户安装；内置另评估。 |
-| 没有 ARM GDB | 断点/符号能力缺失 | MVP 不需要；未来另装 xpack ARM GDB，不改变动作契约。 |
+| OpenOCD 内置分发合规 | GPLv2 源码/许可证/书面要约缺失；体积/签名/SmartScreen | 随包 `LICENSE`/`NOTICE`/`SOURCE-OFFER`/`SHA256SUMS`；构建期校验；法务复核；体积预算 ≤20 MB（§8.7）。 |
+| 内置 OpenOCD 体积/签名 | 安装包变大；第三方 exe 未签名触发 SmartScreen | 预算与实测；应用安装包签名；记录上游哈希/签名；发布说明提示；不修改二进制（§8.7）。 |
+| 当前独立 ST-Link 无目标 / NUCLEO 未接板 | Phase 1 目标相关验收做不了；Phase 2 无法开始 | Phase 1 只验枚举 + `debug/no-target`；NUCLEO 等 owner 允许接板；不伪造目标、不跳过授权（§9.1）。 |
+| STM32U5 profile/RAM 范围未确认 | load 校验/entry 可能错 | 接板时从板手册/OpenOCD cfg 确认 `stm32u5x` 的 RAM 范围与 entry；未确认前 `debug/target-unknown` 拒绝 load（§9.4）。 |
+| R3 Agent 误用/越权 | Agent 直接 reset/load 导致目标被改 | 必须 `debug.plan` → token + reason；无 token/过期/参数不符拒绝；审计 actor/clientKind；不能绕过（§7.2）。 |
+| 没有 ARM GDB | 源码级断点/变量能力缺失 | MVP 不做；IDE 接入需外部 ARM GDB；不改变动作契约。 |
 | 设备操作锁与 flash 的竞态 | 同时写/复位 | project 级锁 + 两侧 busy 码；验收 P2-7。 |
 
-### 11.2 需要 owner 决策的开放问题（3 条）
+### 11.2 owner 决策记录（2026-12-17）
 
-1. **R3 执行权限**：`reset`/`load` 在 MVP 是否只允许人类（`client.kind:"shell"`）执行，还是允许 Agent 凭 `debug.plan` 的 token 执行？建议 MVP 人类专用，Phase 2.5 再评估放开。
-2. **首块 STM32 板的具体型号/家族与 RAM 范围**：Phase 2 的 `load` 需要目标 profile（如 `stm32f1x` 的 RAM 起止、entry 规则）；请 owner 指定板子/芯片，否则 Phase 2 只能停在“通用 Cortex-M + 只读”。
-3. **OpenOCD 分发方式**：随包内置（要处理 GPLv2 义务、体积、升级）还是要求用户用 winget/xpack 外部安装、Host 只发现并引导？建议 MVP 外部安装，之后再评估内置。
+1. **R3 执行权限：已由 owner 决策（2026-12-17）：允许 Agent。** Agent 路径是 `debug.plan` → 可读计划 + 一次性 token → 携带 token/`reason` 执行 `reset`/`load`；**不能绕过 plan/确认直接执行**；guard 分级与审计字段保留（§7.1/§7.2/§6.4）。不再是待决项。
+2. **目标板与探针：已由 owner 决策（2026-12-17）：首块真机目标是 NUCLEO-U5A5ZJ-Q，使用板载 ST-Link（onboard debugger）；可接但当前不接，等 owner 允许。** 板载调试器与独立探针共用 `interface/stlink.cfg`、`probeId` 不同；当前独立 ST-Link 无目标，Phase 1 只验枚举与 `debug/no-target`；RAM 范围/entry 按 `stm32u5x` profile 在实现时从板手册确认（§3.3/§9）。不再是待决项。
+3. **OpenOCD 分发：已由 owner 决策（2026-12-17）：随包内置。** 基准 **xpack 0.12.0-7**；内置优先、外部仅显式覆盖；GPLv2 许可证/源码获取/书面要约与第三方声明随包（§8.7）。不再是待决项。
+
+> 以上三条已定，不再是开放问题。仍留有实现前 spike（不是产品决策）：OpenOCD `disassemble`/DWARF 覆盖、GDB loopback 的单客户端/本机信任、外部编辑器路径映射、场景包格式与大小（§9.4/§13.10）。
 
 ---
 
@@ -968,6 +1016,9 @@ openocd.exe
 | 组合根 | `app/services.mjs:91`、`app/main.mjs` | 只在这里 `new DebugService`/`ProbeCatalog`/`DebugSession`；G3 守卫。 |
 | **人视图** | §13.3 面板字段来源表；§4 的 `debug.state/registers/memory.read/read`；§6.3 私有快通道 | 面板字段全部有动作来源，**没有 UI-only 数据面**；`/debugLog/stream` 只是实时优化，内容可用 `debug.read` 复现。 |
 | **`gdb_port`** | §3.1 默认 `gdb_port 0`；§13.6 可选 `gdbServer:"loopback"`；§7.1 R2+；§9.3 P2-11/P2-12 | 默认关闭；唯一例外是 shell 显式开启的回环临时端口；启动参数、安全分级、验收三处一致。 |
+| **R3 Agent** | §7.1/§7.2/§11.2；`debug.plan` + token；`host-audit` 的 actor/clientKind | owner 2026-12-17 允许 Agent；Agent 不能绕过 plan/token；审计字段不变。 |
+| **目标板/探针** | §3.3 探针目录；`debug/no-target`；§9.1/§9.2 | NUCLEO 板载 ST-Link 与独立探针同表不同 `probeId`；当前独立 ST-Link 只走 no-target 路径；NUCLEO 等 owner 接板。 |
+| **OpenOCD 分发** | §8.2/§8.7；`extraResources`/`asarUnpack`；GPLv2 材料 | 内置优先（xpack 0.12.0-7）、外部仅显式覆盖；许可证/源码要约/第三方声明随包。 |
 | **冻结契约** | `ACTION_NAMES`/`EVENT_NAMES`/`TOOL_NAMES`；§4.3/§5.2 | 41 动作/15 事件/12 工具不变；debug 仍是 12 动作/13 工具；人视图只增加**可选参数**（`elfPath`、`include`、shell-only 的 `gdbServer`）与**只读派生字段**（`haltReason`、`fault`、`location`、`disassembly`）。 |
 | 守卫 | `test/architecture.test.mjs`、`test/architecture-guards.mjs` | 更新动作数 41→53、G4 族表自动覆盖 `debug`；新增模块按 L0–L5 登记；不碰测试（本卡）。 |
 
@@ -977,7 +1028,7 @@ openocd.exe
 
 **新增（建议）：**
 - `host/debug-parameters.js`（L0）：动作枚举、参数 schema/规则、描述常量。
-- `host/debug-targets.js`（L0）：目标 profile 表（RAM 范围/身份地址/reset 语义）。
+- `host/debug-targets.js`（L0）：目标 profile 表（RAM 范围/身份地址/reset 语义）；首批含 `cortex_m`（P1）与 `stm32u5x`（P2，NUCLEO-U5A5ZJ-Q）。
 - `host/debug-faults.js`（L0）：Cortex-M CFSR/HFSR/MMFAR/BFAR/DFSR 纯解码（§13.4）。
 - `host/debug-halt-reason.js`（L0/L2）：把 DFSR/CFSR/HFSR + OpenOCD 日志 + 动作历史合成 `haltReason`（§13.4）。
 - `host/elf-symbols.js`（L0/L1）：最小 ELF symtab + DWARF line 符号化（§13.5）；解析失败只降级，不阻断调试。
@@ -989,6 +1040,7 @@ openocd.exe
 - `host/device-operation-lock.js`（L3）：project 级设备操作锁。
 - `host/debug-stream.js`（L4）：调试私有日志流（与 `stream.js` 同构）。
 - `client-src/model/debug-view.js` + `client-src/ui/debug-panel.js`（UI，另卡实现）：面板组合、场景包导出、外部编辑器打开。
+- `vendor/openocd/win32-x64/`（打包输入，不提交大二进制或按发布策略管理）：xpack 0.12.0-7 的 exe/scripts/`LICENSE`/`NOTICE`/`SOURCE-OFFER.md`/`SHA256SUMS`；构建期解压到 `resources/openocd/win32-x64/`（`extraResources`/`asarUnpack`）。
 - `test/debug-*.test.mjs`（实现时新增；本卡不建）。
 
 **修改（实现时）：**
@@ -1050,6 +1102,8 @@ openocd.exe
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
+> 线框用 STM32F103 只是**形状示例**；Phase 2 真机目标是 **NUCLEO-U5A5ZJ-Q（STM32U5A5ZJ · Cortex-M33 · 板载 ST-Link）**，字段结构相同（探针、目标、状态、位置、故障、时间线）。
+
 **信息层级（从上到下就是“先看什么”）：**
 
 1. **停没停、为什么停**：目标状态卡 + 一行 `haltReason` 结论。这是 owner 要的“运行到哪里卡住”的第一答案。
@@ -1088,7 +1142,7 @@ openocd.exe
 | 串口日志对齐 | `serial.read`（`hostTime`/`clock:"host"`）或 `logs.read`（`t`）+ `debug.read`（`at`） | P1 | 用户钉一个串口会话；按主机时钟，不按设备时钟猜。 |
 | 场景包导出 | 上述字段的客户端组合（面板侧导出） | P1 | 不新增动作；默认不含 audit、不含 ELF 二进制。 |
 | halt/resume 按钮 | `debug.halt` / `debug.resume` | P2 | full 控制 + `confirm:true` + `reason`。 |
-| reset/load 按钮 | `debug.plan` + `debug.reset` / `debug.load` | P2 | plan token + `reason`；MVP human-only。 |
+| reset/load 按钮 | `debug.plan` + `debug.reset` / `debug.load` | P2 | plan token + `reason`；**Agent 与人类同路径**（owner 2026-12-17 允许 Agent）。 |
 | IDE GDB 端口 | `debug.open` 的 `gdbServer:"loopback"` 返回 `gdb`；内部 OpenOCD `gdb_port <port>` | P2.5 / opt-in | shell-only；默认 off；审计。 |
 | 实时日志行 | 私有 `/debugLog/stream`（§6.3） | P1 | UI 优化；同一内容 `debug.read` 可取；不是第二套契约。 |
 | 审计 | 无面板读取动作；管理员另行导出 `host-audit.json` | P1 | 场景包不含 audit；面板不伪造审计视图。 |
@@ -1217,9 +1271,10 @@ openocd.exe
 ```
 
 - 必须用 `servertype:"external"`：`cortex-debug` 不再自己启动 OpenOCD，只连 Skylight 已经持有的探针/GDB server。
+- **内置 OpenOCD 不含 ARM GDB**：`gdbPath` 仍需单独安装 xpack `arm-none-eabi-gdb`；这不是 §8.7 内置包的一部分。
 - `gdbTarget` 必须是 `debug.open` 返回的 `127.0.0.1:<port>`；不要填 3333（Skylight 不固定端口，也不默认开 GDB server）。
 - `executable` 与 `debug.open.elfPath` 不一致时，IDE 的源码行会和面板/Agent 的 `location` 不一致；面板显示 `symbols.sha256` 供核对。
-- `device`/`svdFile` 只影响 IDE 的外设视图，不改变 Skylight 的目标配置。
+- `device` 示例用 F103；接 NUCLEO-U5A5ZJ-Q 时改成 `STM32U5A5ZJ`（按实际板/芯片）；`svdFile` 同理。
 
 **取舍：**
 
@@ -1239,9 +1294,11 @@ openocd.exe
 | 附近在跑什么指令？ | `registers`（`include:["disassembly"]`）或 `memory` | `disassembly.instructions` 或 `bytes` |
 | 内存里是什么？ | `memory` | `bytes`（hex/base64） |
 | 之前发生了什么？ | `read` | `lines[{at,source,text}]`、`nextCursor` |
+| 执行 reset/load | `plan` → `reset`/`load` | 先拿 `plan` 的目标/RAM 段/入口/`ramOnly` 与 `confirmToken`，再带 token+`reason` 执行；**Agent 允许（owner 2026-12-17）但不能绕过 plan**；缺 token → `debug/confirmation-required` |
 | 探针/目标是谁？ | `probes` / `state` | `probes[]`、`target.{name,core,idcode,voltage}` |
 
 - Agent 不需要源码文本：`location.file`（MCP 下是相对路径）能让它在自己的工作区打开源文件；不需要明窗再提供一个“读源码”工具。
+- **Agent 执行 R3（owner 2026-12-17 决策）**：`plan` → `reset`/`load`，必须带 `confirmToken` + `reason`；不能绕过 plan/确认；审计记录 `actor:"agent"`/`clientKind`。工具面仍是同一个 `debug` 工具，没有新增工具。
 - 没有 ELF/符号时，`haltReason`/`fault`/`pc/lr/sp`/`disassembly`/日志仍然足以回答“卡住原因”；只是没有 `file:line`。
 - 工具描述保持精简（§5.3）；`state`/`registers` 的这些返回字段写进 `docs/MCP-TOOLS.md` 的 `debug` 章节，不扩大 tools/list 的上下文成本。
 - 私有的 `/debugLog/stream` 只服务面板实时刷新；Agent 用 `debug.read` 的游标读同一份日志，不依赖 WebSocket，也不新增“全量日志”工具。
@@ -1251,7 +1308,7 @@ openocd.exe
 | 阶段 | 人视图内容 | 验收 |
 |---|---|---|
 | **Phase 1** | 只读面板：状态卡、`haltReason`、`fault`、PC/LR/SP、寄存器、内存、PC 附近反汇编、源码位置/外部编辑器、事件时间线、串口按主机时间对齐、场景包导出。**没有** halt/resume/reset/load 按钮；目标 running 时只显示“运行中 + 上次 halted 快照”，不隐式 halt。 | §9.2 的 P1-L11–L14；面板每个字段能对上 §4 动作返回。 |
-| **Phase 2** | 加 halt/resume/reset/load 控制：halt/resume 走 `confirm:true`+`reason`；reset/load 先 `debug.plan` 展示计划与 token，再执行；计划可取消；审计可见。 | §9.3 的 P2-10；与动作/审计逐项一致。 |
+| **Phase 2** | 加 halt/resume/reset/load 控制：halt/resume 走 `confirm:true`+`reason`；reset/load 先 `debug.plan` 展示计划与 token，再执行；**Agent 与人类同路径（owner 2026-12-17 允许 Agent）**；计划可取消；审计可见。 | §9.3 的 P2-10；与动作/审计逐项一致；Agent 无 token 不能执行。 |
 | **Phase 2.5** | 可选 IDE 接入：`gdbServer:"loopback"` + cortex-debug；源码级断点/单步/变量在 IDE 里完成；Skylight 面板保持 observability/guard/audit，不解析 MI；IDE 控制期间 Skylight R2/R3 让出。 | §9.3 的 P2-11/P2-12；默认 off；LAN 不可达；GDB 端口随会话关闭。 |
 | **Phase 3** | 明窗内部断点/单步/`memory.write`（若仍需要）、多核/RTOS/trace、更多探针/目标。 | 单独设计；不阻塞 Phase 1/2。 |
 
@@ -1271,16 +1328,21 @@ openocd.exe
 - 面板每个字段都在 §13.3 找到来源动作；没有 UI-only 数据面；`/debugLog/stream` 只是 §6.3 私有快通道的实时优化，内容可用 `debug.read` 复现。
 - `gdb_port`：§3.1 默认 `0`；本节的可选 loopback 是唯一例外；启动参数示例、§7.1 R2+ 行、§9.3 P2-11/P2-12 与之一致。
 - **不新增工具/动作/事件**：仍是 12 个 debug 动作、13 个 MCP 工具、15 个事件；§4.3.2/4.3.4/4.3.5 只增加**可选参数**（`elfPath`、`include`、shell-only 的 `gdbServer`）与**只读派生字段**（`haltReason`、`fault`、`location`、`disassembly`）；既有冻结表（41 动作/15 事件/12 工具）未改。
+- **R3 Agent 允许（owner 2026-12-17）**：Agent 与人类同路径（plan → token → reset/load），不能绕过 plan/确认；`debug/human-only` 只用于 IDE loopback 的 shell-only 开关，不再是 R3 的默认门。
 - 面板的 Phase 1/Phase 2 边界与 §7 安全分级一致：Phase 1 不提供 halt/reset/load；R2/R3 仍由动作层的确认/审计控制。
-- Agent 视图没有新工具；`debug.state`/`registers`/`memory`/`read` 的字段足够解释卡住原因。
+- Agent 视图没有新工具；`debug.state`/`registers`/`memory`/`read` 的字段足够解释卡住原因；R3 执行也走现有 `plan`/`reset`/`load` action。
 
-**遗留（实现前 spike，不改变 §11.2 的 3 条 owner 决策）：**
+**遗留（实现前 spike，不改变 §11.2 的三条 owner 决策）：**
 
 1. **反汇编来源**：OpenOCD `disassemble` 是否在选定的 0.12.0 构建可用、返回格式与 Thumb-2 覆盖；不可用则用内部/面板解码器，`debug.registers.disassembly.available:false`。
 2. **DWARF 覆盖**：`.debug_line` 的版本/压缩/多编译单元；最小解析器不支持时降级为函数名+地址，不猜行号。
 3. **IDE loopback 的本机信任**：是否需要每次开启都弹一次显式确认、是否限制单客户端；GDB 无鉴权是协议事实，不能靠令牌解决。
 4. **外部编辑器 URI/路径映射**：VS Code/Cursor 的 `file:line:col` URI、Windows/WSL/远程路径映射；打不开时只复制路径。
 5. **场景包格式/版本**：JSON（默认）与可选 zip 的分节、大小上限、是否包含 ELF 二进制（默认不包含）；schema 版本号从 1 起。
+6. **NUCLEO/U5 profile**：接板时确认板载 ST-Link 的 PID/`probeId` 与 `target/stm32u5x.cfg` 的 RAM 范围/entry；未确认前 load 拒绝（`debug/target-unknown`）。
+7. **内置 OpenOCD 打包**：xpack 0.12.0-7 的校验/`extraResources`/GPLv2 材料/体积；按 §8.7 执行。
+
+**后续输入（owner 2026-12-17）**：AI RTOS 联动（可导出只读快照、ELF 版本校验、SSH 私钥隔离）**暂不立项**，保留为后续方向，不在本 MVP 范围；`debug.open.elfPath`、`symbols.sha256`、`debug.plan.file.sha256` 保留为后续版本校验的钩子。
 
 ---
 
@@ -1295,7 +1357,7 @@ openocd.exe
 
 ```json
 { "ok": true, "value": {
-  "tools": { "openocd": { "available": true, "version": "0.12.0", "source": "path", "scriptsFound": true } },
+  "tools": { "openocd": { "available": true, "version": "0.12.0-7", "source": "bundled", "scriptsFound": true } },
   "probeCatalog": { "available": true, "source": "windows-pnp" },
   "probes": [
     { "probeId": "stlink:usb:6&61C3BDB&0&11", "type": "st-link", "friendlyName": "STM32 STLink",
@@ -1303,7 +1365,8 @@ openocd.exe
       "status": "ok", "interfaceConfig": "interface/stlink.cfg" }
   ],
   "targets": [
-    { "id": "cortex_m", "name": "Generic Cortex-M", "config": "target/cortex_m.cfg", "phase": "P1" }
+    { "id": "cortex_m", "name": "Generic Cortex-M", "config": "target/cortex_m.cfg", "phase": "P1" },
+    { "id": "stm32u5x", "name": "STM32U5 (NUCLEO-U5A5ZJ-Q)", "config": "target/stm32u5x.cfg", "phase": "P2" }
   ]
 } }
 ```
@@ -1330,7 +1393,7 @@ openocd.exe
   },
   "probe": { "probeId": "stlink:usb:6&61C3BDB&0&11", "type": "st-link" },
   "target": { "state": "running", "idcode": "0x1ba01477", "cpuid": "0x412fc231", "voltage": 3.3 },
-  "openocd": { "version": "0.12.0" },
+  "openocd": { "version": "0.12.0-7" },
   "symbols": { "loaded": false, "reason": "no elfPath" },
   "gdb": { "enabled": false }
 } }
