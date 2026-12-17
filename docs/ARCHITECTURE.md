@@ -159,6 +159,19 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 4. 新错误码要么落在 `operation-result.js` 的 `SERVICE_ERROR_PREFIXES` 覆盖范围内，要么像 `ssh/` 那样单独成族——「这个码属于哪族」只写在同文件的 `ERROR_CODE_FAMILIES` 里，入口不要自己判前缀。
 5. **人类可见的错误码必须同时加进 `client.js` 的错误表**，否则会退化成通用横幅。
 
+如果这个动作属于某个驱动，优先走下面的「新增一个驱动能力」：参数表与处理器写在驱动声明里，`host/actions.js` 只加一行 `capabilityRow(...)`，不重复一份参数表。
+
+### 新增一个驱动能力（F7）
+
+`host/driver-contract.js` 是唯一的能力声明契约（`defineCapability` / `defineDriver` / `assembleDriverRegistry`）。一个能力声明能力名、参数与结果模式、影响范围、资源需求、允许入口与处理函数，并可选择映射到一个冻结动作、一个既有 MCP 工具与一个前端调用。装配期校验完整性：缺字段、驱动/能力/动作重复、非法入口、冻结动作表之外的名字、给不存在的 MCP 工具加映射，都会让 Host 在加载期直接失败。
+
+1. 驱动文件放 `host/drivers/<name>.js`：文件内 `defineCapability(...)`，再 `defineDriver(...)`。驱动特有的安全检查（芯片/寄存器/命令词表）写在 `handler` 里，公共层不解析它们。
+2. 在 `host/driver-catalog.js` 的 `DRIVERS` 里加一行——这是驱动目录之外**唯一**因新增同类驱动而改的公共文件。
+3. 能力拥有公开动作时：动作名仍只从 `host/protocol.js` 取（G4）；在 `host/actions.js` 对应族加一行 `capabilityRow(ACTION_NAMES.<族>[i])`，不写参数表与处理器。
+4. MCP 默认不新增工具。显式 `mcp: { tool }` 只能引用 `host/mcp-face.js` 的 `TOOL_ACTIONS` 里已存在、且原本就映射到同一个动作的工具；12 个工具与描述预算守卫不变。
+5. `front: { action }` 只是只读映射，声明前端经哪个冻结动作调这个能力（例如 `client-src/lib/transport.js` 的 `PORT_LIST_ACTION`）；不改 UI，也不从 Host 侧 import `client-src/`。
+6. 测试：契约负例放 `test/driver-contract.test.mjs`，行为差分放 `test/ports-differential.test.mjs`（迁移样例）。
+
 ### 新增一个 WebSocket 流
 
 1. `host/<name>-stream.js`，导出 `register<Name>Stream({ webServer, connection, service, WebSocketServer })`，返回 dispose 函数。

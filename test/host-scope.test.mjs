@@ -224,9 +224,16 @@ test('scope: assembly: the action layer never filters arrays and never caches a 
   }
   // `GLOBAL_SCOPE` 只许出现在**端口占用判定**那一处：那是主机事实（谁占着 COM 口），
   // 不是"调用方看得见什么"；读会话的动作一律用令牌现取的那个 scope。
+  // F7 后端口列表的处理器搬进了 `host/drivers/serial-port-catalog.js` 的能力声明，
+  // 所以动作面必须一处都没有，唯一那处在驱动文件里。
   const globalUses = source.split('\n').filter((line) => line.includes('GLOBAL_SCOPE') && !line.startsWith('import '));
-  assert.equal(globalUses.length, 1, 'GLOBAL_SCOPE 只许用在 ports.list 的占用判定');
-  assert.ok(globalUses[0].includes('listSessions({ scope: GLOBAL_SCOPE })'), '唯一那处是端口占用判定（读全机的"谁占着口"）');
+  assert.equal(globalUses.length, 0, 'GLOBAL_SCOPE 不许再留在动作面：端口占用判定已迁入驱动声明');
+  const driverSource = readFileSync(path.join(ROOT, 'host/drivers/serial-port-catalog.js'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  const driverGlobalUses = driverSource.split('\n').filter((line) => line.includes('GLOBAL_SCOPE') && !line.startsWith('import '));
+  assert.equal(driverGlobalUses.length, 1, 'GLOBAL_SCOPE 只许用在端口感驱动的占用判定');
+  assert.ok(driverGlobalUses[0].includes('listSessions({ scope: GLOBAL_SCOPE })'), '唯一那处是端口占用判定（读全机的"谁占着口"）');
   // 唯一允许的 `.filter(` 是 `serial.read` 按行号游标挑行（那是分页，不是项目过滤）。
   for (const line of source.split('\n').filter((text) => text.includes('.filter('))) {
     assert.ok(line.includes('line.seq >= from'), `动作层不许对服务返回的数组做二次过滤：${line.trim()}`);

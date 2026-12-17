@@ -1,0 +1,30 @@
+/**
+ * 生产驱动清单（F7，item 103）。
+ *
+ * 这是 `host/drivers/` 之外**唯一**因新增同类驱动而需要改动的公共文件：装配器、
+ * 动作面与 MCP 映射都从这里取注册表，不为每个驱动各开一条接缝。装配期校验
+ * （重复驱动 id / 重复能力名 / 重复动作 / 非法入口 / 冻结动作表之外的名字 /
+ * 不存在的 MCP 工具）全部在 `assembleDriverRegistry()` 里完成。
+ *
+ * 默认不新增 MCP 工具：注册表把 `TOOL_ACTIONS` 的**现有** 12 个工具名与动作映射
+ * 交给装配器，任何能力声明的 `mcp.tool` 必须已经存在且指向同一个动作，否则装配失败。
+ */
+
+import { ACTION_LIST } from './protocol.js';
+import { TOOL_ACTIONS } from './mcp-face.js';
+import { assembleDriverRegistry } from './driver-contract.js';
+import { serialPortCatalogDriver } from './drivers/serial-port-catalog.js';
+import { demoProbeDriver } from './drivers/demo-probe.js';
+
+/** 参与 Host 装配的驱动。新增驱动只在这里加一行（测试/生成文件另列）。 */
+export const DRIVERS = Object.freeze([
+  serialPortCatalogDriver,
+  demoProbeDriver,
+]);
+
+export const DRIVER_REGISTRY = assembleDriverRegistry({
+  drivers: DRIVERS,
+  actionNames: ACTION_LIST,
+  toolNames: Object.keys(TOOL_ACTIONS),
+  toolActions: TOOL_ACTIONS,
+});

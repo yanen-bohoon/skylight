@@ -32,6 +32,7 @@ import {
   SSH_TERMINAL_STREAM_PATH as SSH_STREAM_PATH_SOURCE,
 } from '../host/stream-paths.js';
 import { ACTION_PARAMS, createActionDispatcher } from '../host/actions.js';
+import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 import { ERROR_CODE_FAMILIES, SERVICE_ERROR_PREFIXES } from '../host/operation-result.js';
 import {
   actionHttpStatus,
@@ -186,6 +187,17 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'ssh.guard.set': [['enabled', 'object', false], ['custom', 'array', false]],
   'ssh.hostkey.changes': [['projectKey', 'string', false], ['profileId', 'string', false], ['limit', 'integer', false]],
 });
+
+/**
+ * F7：能力声明认领的公开动作 → 能力。这些动作的参数表与处理器住在
+ * `host/drivers/` 的声明里，不在 `host/actions.js` 里重复一份字面量；
+ * 下面的登记表/参数表用例对它们改查能力声明，其余 40 个动作维持原检查。
+ */
+const CAPABILITY_ACTION = new Map(
+  DRIVER_REGISTRY.capabilities
+    .filter((capability) => capability.action !== null)
+    .map((capability) => [capability.action, capability]),
+);
 
 /** §4.5 表 E1–E15，顺序即表的顺序。 */
 const SPEC_EVENT_NAMES = Object.freeze([
@@ -433,7 +445,10 @@ function registryRowOf(source, action) {
   const rowsStart = source.indexOf(`const ROWS_${family} = [`);
   if (rowsStart < 0) throw new Error(`host/actions.js 里没有 ROWS_${family}`);
   const rowsEnd = source.indexOf('\n];', rowsStart);
-  const rows = [...source.slice(rowsStart, rowsEnd).matchAll(/\{ P: (P_[A-Z_]+)/g)].map((match) => match[1]);
+  // 一行一种形态：手写行 `{ P: P_X, … }`，或 F7 能力声明行 `capabilityRow(...)`。
+  // 两种都占一个下标，族内对齐才不会被能力行挤歪。
+  const rows = [...source.slice(rowsStart, rowsEnd).matchAll(/\{ P: (P_[A-Z_]+)|(capabilityRow)\(/g)]
+    .map((match) => match[1] ?? 'CAPABILITY_ROW');
   return rows[index] ?? null;
 }
 
@@ -626,6 +641,13 @@ test('registry: actions.js registers exactly the 41 names from protocol.js', () 
   assert.equal(new Set(registered).size, registered.length, '登记表里不许有重复');
   for (const action of registered) {
     assert.notEqual(dispatcher.actionFor(action), undefined, `${action} 必须有自己的参数表，不是靠邻居借来的`);
+    const capability = CAPABILITY_ACTION.get(action);
+    if (capability !== undefined) {
+      // F7：这一行由能力声明提供——参数表必须就是声明的冻结 checks（同一引用）。
+      assert.equal(dispatcher.params()[action], capability.params.checks, `${action} 的参数表必须来自能力声明`);
+      assert.equal(ACTION_PARAMS[action], capability.params.checks, `${action} 的导出参数表必须指向同一份能力声明`);
+      continue;
+    }
     // 登记行必须按 §4.4 的顺序落在自己名下（族内下标错位 = 用了邻居的参数表）。
     assert.equal(
       registryRowOf(documented, action).toUpperCase(),
@@ -663,20 +685,32 @@ test('params: 41 actions parse exactly the frozen param names (table-driven)', (
   assert.deepEqual(Object.keys(ACTION_PARAMS).sort(), [...SPEC_ACTION_NAMES].sort(), '导出的参数表就是 41 行');
   const documented = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
   for (const action of SPEC_ACTION_NAMES) {
-    // ① 登记行挂在**自己的名字下面**（族内下标错位会让参数表借给隔壁动作）。
-    const table = registryRowOf(documented, action);
-    assert.ok(table !== null, `${action} 必须在登记表里有自己的一行`);
-    assert.equal(table.toUpperCase(), `P_${action.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`, `${action} 的登记行必须指向它自己的参数表`);
+    const capability = CAPABILITY_ACTION.get(action);
+    if (capability !== undefined) {
+      // F7：参数表在驱动目录的能力声明里，不在 actions.js 重写一份。
+      assert.equal(capability.action, action, `${action} 的能力声明必须挂在同一个动作名下`);
+      assert.equal(capability.params.schema.type, 'object', `${action} 的参数 schema 必须是对象`);
+      assert.deepEqual(
+        Object.keys(capability.params.checks).sort(),
+        SPEC_ACTION_PARAMS[action].map(([name]) => name).sort(),
+        `${action} 的能力声明参数名必须与 §4.4 逐行一致（不多、不少、拼写一致）`,
+      );
+    } else {
+      // ① 登记行挂在**自己的名字下面**（族内下标错位会让参数表借给隔壁动作）。
+      const table = registryRowOf(documented, action);
+      assert.ok(table !== null, `${action} 必须在登记表里有自己的一行`);
+      assert.equal(table.toUpperCase(), `P_${action.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`, `${action} 的登记行必须指向它自己的参数表`);
 
-    // ② 手抄的冻结参数名与实现里的字面量逐行一致：不多、不少、拼写一致。
-    const block = paramBlockOf(documented, action);
-    assert.ok(block !== null, `${action} 必须在 host/actions.js 里有一行参数表`);
-    const declared = [...block.matchAll(/^ {2}([A-Za-z][\w]*):/gm)].map((match) => match[1]);
-    assert.deepEqual(
-      [...declared].sort(),
-      SPEC_ACTION_PARAMS[action].map(([name]) => name).sort(),
-      `${action} 的参数名必须与 §4.4 逐行一致（不多、不少、拼写一致）`,
-    );
+      // ② 手抄的冻结参数名与实现里的字面量逐行一致：不多、不少、拼写一致。
+      const block = paramBlockOf(documented, action);
+      assert.ok(block !== null, `${action} 必须在 host/actions.js 里有一行参数表`);
+      const declared = [...block.matchAll(/^ {2}([A-Za-z][\w]*):/gm)].map((match) => match[1]);
+      assert.deepEqual(
+        [...declared].sort(),
+        SPEC_ACTION_PARAMS[action].map(([name]) => name).sort(),
+        `${action} 的参数名必须与 §4.4 逐行一致（不多、不少、拼写一致）`,
+      );
+    }
 
     // ③ 行为：每个参数给一个错值，报错只许点它（其余必填项补上合法占位值）。
     for (const [name, , required] of SPEC_ACTION_PARAMS[action]) {
