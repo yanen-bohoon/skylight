@@ -156,3 +156,55 @@ const r3 = s.bindDevice({ scope: S, deviceId: 'board-1', endpointIds: ['serial:Z
 ## 七、交回摘要
 
 独立复核确认 F1 身份裁定、公开契约/冻结面、自测记录数字（全量 1780/1763/7/10、新增 14 用例）与 5 类要求的变异红证均属实；但 1A N2 的「`device-identity` 多值/多台同值 → `ambiguous`」在用户绑定路径有可复现缺口（`bindDevice(userConfirmed)`、`addEndpoint` 带 user-binding 线索、`requireControl` 的 `userBindingValid` 短路），R1/R2 甚至放行 `requireControl`，属阻断。请先修 `host/device-service.js` 并补 R1/R2/R3 回归用例及 `requireControl` 复核/N3 组合根接线测试，再复评放行；连同报告分支 `review-arch-tech-stage1a` 一并交回。
+
+## 八、返工后复核（对象 `e40275e`，2026-12-17）
+
+- **复核对象**：`arch-tech-stage1a` @ `e40275e06cd9062c3d59238ef41296137d170f04`（父 `1f60df9`，基点 `main` @ `d62caf5`），diff 3 文件 `+421/−35`：`host/device-service.js`（+69/−32）、`test/device-hardening.test.mjs`（+257/−0）、自测记录。被审工作区 `waspfish` 干净，`git merge-base main e40275e` = `d62caf5`。
+- **复核方式**：独立复跑 R1/R2/R3、M6/M7 及 present 场景；用 `git archive e40275e` 在 `/tmp/mut-rework` 做旧代码回放与变异；独立全量 `npm test`；diff/冻结面/远程引用/编码复查。
+
+### 8.1 最终结论
+
+**🟢 通过（B1 关闭，无新增阻断）。**
+
+B1 的三条用户绑定路径已收口：R1/R2/R3 独立复现均为 `ambiguous`、`deviceId:null`、`control.allowed=false`、`requireControl` 抛 `device/ambiguous`，且**绑定/端点返回时已是 ambiguous**（不是先写 `confirmed` 再由 `requireControl` 降级）。R1/R2/R3/M6/present 五个新增回归在旧实现 `1f60df9` 上为红（7 pass / 5 fail，失败名逐条对应），在 `e40275e` 上 12/12 绿；M6、M7 对应实现被禁用/删除时各自必红，恢复后绿。present 口径已统一：`offline|ambiguous` 断连、`suspended` 保持 present。独立全量 `1786/1769/7/10`，7 红名单与基线逐条相同。
+
+### 8.2 B1 关闭依据（独立复现）
+
+代码入口：`#identityStatus`（`host/device-service.js:185-190`）统一判定「>1 个不同 `device-identity` 值，或唯一值在项目内匹配 >1 台设备」；`addEndpoint`（`:157-166`）先判冲突再看 user-binding；`bindDevice`（`:343-371`）用「端点既有 `bindingEvidence` + 本次证据」的合并结果判定，冲突时直接 `ambiguous`/`deviceId:null` 并清除旧 `#userBindings`；`requireControl`（`:748-773`）的 `userBindingValid` 与最终 `valid` 均先要求 `!status.conflict`；`#resolveEndpointBinding`（`:283-294`）同一判据先于用户绑定。
+
+在 `e40275e` 上直接跑前次评审的 R1/R2/R3（未改仓库）：
+
+```json
+{"case":"R1","bindBinding":"ambiguous","bindDeviceId":null,"stateBinding":"ambiguous","controlAllowed":false,"requireControl":"REJECTED:device/ambiguous/binding-ambiguous"}
+{"case":"R2","bindBinding":"ambiguous","bindDeviceId":null,"stateBinding":"ambiguous","controlAllowed":false,"requireControl":"REJECTED:device/ambiguous/binding-ambiguous"}
+{"case":"R3","bindReturned":"ambiguous","bindDeviceId":null,"stateBeforeControl":"ambiguous","controlAllowedBeforeControl":false,"requireControl":"REJECTED:device/ambiguous/binding-ambiguous"}
+```
+
+补充变体也通过：`addEndpoint` 带 user-binding + 单个 `DUP-ID`（两台同值）→ `ambiguous`/`deviceId:null`/控制 false；`bindDevice` 合并既有 `ID-1` 与本次 `ID-2` → `ambiguous`/`deviceId:null`/控制 false。正向对照：单台唯一 `device-identity` 的 `bindDevice` 仍为 `confirmed`、`requireControl` 仍放行，未过度收紧。结论：R1/R2/R3 均不再存在「先 confirmed 再降级」路径。
+
+### 8.3 R1/R2/R3 与 M6/M7 的红绿
+
+- 新增用例：`R1` `test/device-hardening.test.mjs:208`、`R2:242`、`R3:269`、`M6:301`、present `:618`、`M7:667`；`node --test test/device-hardening.test.mjs` → **12/12 通过**。
+- 旧实现回放：保留新用例、将 `host/device-service.js` 换回 `1f60df9` 版本 → **7 pass / 5 fail**，失败恰为 `R1`、`R2`、`R3`、`M6`、`N3: presence ambiguity disconnects the device, suspended is still present (list-sync口径)`；说明三条 B1 路径与 M6/present 语义确实由新实现钉住（旧代码的 `M7` 通过，因为 `app/services.mjs` 的接线在 `1f60df9` 已存在，M7 由删除接线变异证明）。
+- M6 变异：隔离副本把 `requireControl` 的复核分支 `if (!valid)` 改为 `if (false && !valid)` → **11 pass / 1 fail**，`✖ M6: requireControl rejects and downgrades...`（`Missing expected exception`）；`cp` 还原后 12/12 绿。
+- M7 变异：隔离副本删除 `app/services.mjs:199` 的 `devices.attachSessionService(serial);` → **11 pass / 1 fail**，`✖ M7: createHostServices wires session close into devices (composition root attach)`（实际仍 `confirmed`，期望 `offline`）；还原后 12/12 绿。
+- 两次还原后 `sha256sum` 与 `git show e40275e:host/device-service.js` / `app/services.mjs` 完全一致；被审 `waspfish` 未注入变异。
+
+### 8.4 present 口径
+
+- 统一判据：`host/device-service.js:47-57` 的 `DISCONNECTING_PRESENCES = ['offline','ambiguous']` / `presenceDisconnects()` / `sessionIsPresent()`；`observeSession`（`:402,429-432`）与 `attachSessionService`（`:501-511`）共用，`suspended` 不再触发断连。
+- 新增名单同步用例（`:618`）：`presence:'ambiguous'` → 端点 `offline`、`present:false`、六轴 `target=unknown`、原因 `session-ambiguous`；`presence:'suspended'` → 端点保持 `present`、绑定 `confirmed`、`target=reachable`。
+- 事件接线独立脚本复验：`attachSessionService` 收到 `ambiguous` → 绑定 `offline`/控制 false/原因 `session-ambiguous`；`suspended` → 保持 `confirmed`/控制 true；`offline` → `offline`/原因 `session-offline`。既有 `N3: serial presence offline event...` 仍绿。
+- 非阻断观察：`ambiguous`/`suspended` 的事件接线没有单独测试用例（新增用例只覆盖名单同步）；两者共用同一 `presenceDisconnects` 判据，且上述独立脚本已验证事件路径行为，建议后续补一条事件级用例作为双保险，不影响本轮放行。
+
+### 8.5 无回归、全量与边界
+
+- **F1 无回归**：`test/client-identity.test.mjs` 独立 **8/8**；`test/device-model.test.mjs` + `test/device-actions.test.mjs` + `test/device-hardening.test.mjs` → **36/36**。F1 的 shutdown/ssh.write/interrupt/审计/writeTerminalInput 文件本返工未改（diff 仅 3 文件）。
+- **全量独立复跑**：`npm test` → **1786 tests / 1769 pass / 7 fail / 10 skipped**（`EXIT=1`）；新增 6 条（R1/R2/R3/M6/present/M7），相对 `1f60df9` 的 `1780/1763/7/10` delta **+6/+6/0/0**；相对 main 基线 `1766/1749/7/10` 累计 **+20/+20/0/0**。7 红名单逐条不变：`ensure-electron` 4、`host-composition` 2（含既有 `test/host-composition.test.mjs:221` 项目 mcp 缺 `projectKey` 提示与 `udevadm ENOENT`）、`intermittent-tools` 1。
+- **公开面/范围**：`git diff 1f60df9 e40275e -- host/mcp-face.js host/protocol.js shell client-src client.js mcp scripts package.json build` 为 0；41 动作、12 MCP 工具/描述、CLI/UI、错误码族与数据格式未变；`test/device-hardening.test.mjs` 为 `+257/−0`，无既有测试删改/放软。
+- **recordAudit 观察项**：`app/main.mjs:355` 仍硬编码 `{ kind:'shell', pid: process.pid }`；`git diff 1f60df9 e40275e -- app/main.mjs` 为空，按“只登记为观察、未改”处理。当前 shutdown 仍只能由验证后 root shell 进入，现有路径与人类身份一致。
+- **边界**：`waspfish` HEAD `e40275e` 且 `git status` 干净；`git diff 1f60df9 e40275e --check` 无输出；新/改文件均 UTF-8、无 BOM、LF；本地 `refs/remotes` 不含 `e40275e`，未 push/PR，未触碰实机/安装版/1B WIP。本报告分支仅追加本节，未改业务代码或设计文档。
+
+### 8.6 交回摘要
+
+返工后复核通过：**最终结论 🟢**。B1 关闭（R1/R2/R3 均 `ambiguous`/`deviceId:null`/`control.allowed=false`/`requireControl` `device/ambiguous`，且绑定即降级、无先 confirmed 后降级）；M6/M7 已由新增用例在旧实现/删除接线时钉红、恢复后 12/12 绿；present 口径已统一；全量独立 `1786/1769/7/10`，7 红名单不变，无新增回归。剩余仅非阻断观察：事件接线的 ambiguous/suspended 无独立用例（共用判据且已脚本验证）、`recordAudit` 硬编码未改；建议后续补事件级用例并保留该观察项。报告已追加到 `review-arch-tech-stage1a`，可交回协调方放行。
