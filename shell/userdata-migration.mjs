@@ -197,6 +197,7 @@ export async function migrateUserDataDirectory({
     try {
       // 删前再列一次：合并期间旧 dsh-pane 若被写入白名单外的新条目，整目录 rm 会连带
       // 删掉真实数据。发现新条目就放弃删除，把残渣留给下次启动按同一口径再判。
+      // 复查与 rm 之间仍有非原子窗口（已知余量）；彻底关闭需先 rename 退役再核验删除。
       const remaining = await readdir(legacy);
       if (!isShellEntries(remaining)) return { status: 'moved', warnings };
       // 旧目录这时只剩白名单缓存/引导项（或已经空了），整目录删除不算删用户数据。

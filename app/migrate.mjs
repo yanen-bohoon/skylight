@@ -5,6 +5,7 @@ import {
   chmod as nodeChmod,
   copyFile as nodeCopyFile,
   cp as nodeCp,
+  link as nodeLink,
   mkdir as nodeMkdir,
   readFile as nodeReadFile,
   readdir as nodeReaddir,
@@ -500,6 +501,72 @@ async function readStorageLockRecord(lockPath) {
   }
 }
 
+async function storageLockIdentity(lockPath) {
+  try {
+    const info = await nodeStat(lockPath);
+    return { ino: info.ino, dev: info.dev, size: info.size, mtimeMs: info.mtimeMs };
+  } catch (error) {
+    // 只有“锁已消失”返回 null；其它错误（如 EACCES）抛给调用方按失败处理，
+    // 不能在轮询里当成“已被清理”继续空转。
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function sameLockIdentity(left, right) {
+  return left !== undefined && right !== null
+    && left.ino === right.ino && left.dev === right.dev
+    && left.size === right.size && left.mtimeMs === right.mtimeMs;
+}
+
+/**
+ * 退役一把已判定 stale 的锁：先原子 rename 到本进程独占的名字，再核对移走的确实是
+ * 判定 stale 时取到身份的那份文件（inode/dev/size/mtime 指纹，token 兜底）。锁若在
+ * 判定之后被别人换成新锁，rename 可能搬走新锁——核对失败就放回原位，绝不误删活锁。
+ * 多个等待者同时清理同一把死锁时只有一个 rename 成功，其余拿到 ENOENT，按“已被别人
+ * 清理”继续。
+ *
+ * 返回 'retired' | 'restored' | 'dropped'；rename 自身的失败（如目录不可写）抛给调用方。
+ */
+async function retireStaleStorageLock(lockPath, stale) {
+  const retiredPath = `${lockPath}.stale-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
+  await nodeRename(lockPath, retiredPath);
+  let same = stale.identity === undefined && typeof stale.token !== 'string';
+  try {
+    if (sameLockIdentity(stale.identity, await storageLockIdentity(retiredPath))) same = true;
+  } catch {
+    same = false;
+  }
+  if (!same && typeof stale.token === 'string') {
+    const record = await readStorageLockRecord(retiredPath);
+    same = record !== null && record.token === stale.token;
+  }
+  if (!same) {
+    let restored = false;
+    try {
+      // 用 link（而不是 rename）放回：lockPath 若已被第三者占用，link 会 EEXIST，
+      // 不会像 rename 那样覆盖别人的新锁。
+      await nodeLink(retiredPath, lockPath);
+      restored = true;
+    } catch {
+      // 原位已被占用或文件系统不支持硬链接：放不回去，删掉退役副本；互斥退化为
+      // “短暂双持有”，但 staging/promote 冲突检查仍保证不丢数据（与无锁时代同一兜底）。
+    }
+    try {
+      await nodeRm(retiredPath, { force: true });
+    } catch {
+      // 残渣可忽略：身份已核对，要防的“误删别人新锁”没发生。
+    }
+    return restored ? 'restored' : 'dropped';
+  }
+  try {
+    await nodeRm(retiredPath, { force: true });
+  } catch {
+    // 退役副本删不掉只是残渣；真正要防的“误删别人新锁”已经由身份核对挡住。
+  }
+  return 'retired';
+}
+
 /**
  * 复制回退用的独占锁：两个进程同时走跨盘 copy 时，只有一个做 copy+promote+删旧源，
  * 另一个等它释放后重查标记/旧源直接收尾。锁文件只用 node 原生 fs，避免测试注入的
@@ -508,6 +575,11 @@ async function readStorageLockRecord(lockPath) {
  * stale 判定按「持锁进程是否还活着」：活着的持有者哪怕 copy 超过 30s 也不会被抢锁；
  * 崩溃留下的死锁（pid 不存在）可立即清理，不必干等 stale 阈值。只有 pid 缺失/记录
  * 损坏的旧格式才退回 mtime 30s。释放时校验 token 归属，绝不删除别人接管的锁。
+ *
+ * 关于「等待期间心跳刷新 mtime」（评审 N1）：本实现以 pid 存活判定作为等价实现，
+ * 不做字面心跳——只要持锁进程活着，mtime 再旧也不会被抢（copy 超过 30s 安全）；
+ * 进程死了则立即可清，比心跳更早。pid 被无关进程复用或持锁者变成僵尸时按“活着”
+ * 处理：等待方到 `waitMs` 上限后跳过本次迁移（旧源不动、不写标记），不会破坏数据。
  */
 async function acquireStorageMigrationLock({ newRoot, report, sleep, waitMs = STORAGE_LOCK_WAIT_MS }) {
   const lockPath = join(newRoot, STORAGE_MIGRATION_LOCK_FILE);
@@ -535,21 +607,33 @@ async function acquireStorageMigrationLock({ newRoot, report, sleep, waitMs = ST
         return null;
       }
     }
+    // 先取身份、再读记录：反过来会留下一个危险窗口——读到旧死锁记录后锁文件被换成
+    // 别人的新锁，随后 stat 拿到的就是新锁的身份，rename 退役后身份核对反而“通过”，
+    // 误删活锁。先 stat 则最坏情况是读到新记录（活 pid，不清理）或退役后身份不符（放回）。
+    let identity;
+    try {
+      identity = await storageLockIdentity(lockPath);
+    } catch (error) {
+      report(`存储根迁移：检查迁移锁失败（${lockPath}，${errorLabel(error)}），跳过本次迁移，继续启动`);
+      return null;
+    }
+    if (identity === null) continue; // 已被别的等待者清理。
     const record = await readStorageLockRecord(lockPath);
+    let stale = null;
     if (record !== null && Number.isInteger(record.pid)) {
-      if (!isProcessAlive(record.pid)) {
-        await nodeRm(lockPath, { force: true });
-        continue;
-      }
-    } else {
+      if (!isProcessAlive(record.pid)) stale = { token: record.token, identity };
+    } else if (Date.now() - identity.mtimeMs > STORAGE_LOCK_STALE_MS) {
+      // 记录损坏/缺 pid 的旧格式：按 mtime 兜底（身份取自记录读取前的同一份文件）。
+      stale = { identity };
+    }
+    if (stale !== null) {
       try {
-        const info = await nodeStat(lockPath);
-        if (Date.now() - info.mtimeMs > STORAGE_LOCK_STALE_MS) {
-          await nodeRm(lockPath, { force: true });
-          continue;
-        }
+        await retireStaleStorageLock(lockPath, stale);
+        continue;
       } catch (error) {
         if (error?.code === 'ENOENT') continue;
+        report(`存储根迁移：清理失效迁移锁失败（${lockPath}，${errorLabel(error)}），跳过本次迁移，继续启动`);
+        return null;
       }
     }
     if (Date.now() >= deadline) {

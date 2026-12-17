@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import {
+  chmod,
   cp as nodeCp,
   mkdir,
   mkdtemp,
@@ -858,14 +859,14 @@ test('migration: an ancestor storage root that does not overlap the legacy subdi
 test('migration: an ancestor root whose target actually overlaps the legacy tree is still rejected', async (t) => {
   const root = await workspace(t);
   const home = join(root, 'home');
-  const newRoot = join(root, 'sky');
   const legacyRoot = resolveLegacyStorageRoot({ home });
   await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
   await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
-  // 目标目录经 symlink 指回旧根：祖先方向仅在这种实际重叠时拒绝。
-  await mkdir(newRoot, { recursive: true });
+  // 真正的祖先根：SKYLIGHT_HOME=$HOME（legacyRoot 在 $HOME 内），且 $HOME/ssh 经 symlink
+  // 指回旧根——祖先方向只在这种目标与旧源子目录实际重叠时才拒绝。
+  await mkdir(home, { recursive: true });
   try {
-    await symlink(legacyRoot, join(newRoot, 'ssh'));
+    await symlink(legacyRoot, join(home, 'ssh'));
   } catch (error) {
     if (error?.code === 'EPERM' || error?.code === 'EACCES') {
       t.skip('symlink unavailable in this environment');
@@ -876,17 +877,18 @@ test('migration: an ancestor root whose target actually overlaps the legacy tree
 
   const warnings = [];
   const result = await migrateStorageRoot({
-    env: { SKYLIGHT_HOME: newRoot },
+    env: { SKYLIGHT_HOME: home },
     platform: 'linux',
     home,
     warn: (message) => warnings.push(message),
   });
+  assert.equal(result.newRoot, home, 'SKYLIGHT_HOME 就是旧根的祖先目录');
   assert.equal(result.ssh, 'overlap', '目标与旧源 ssh 子目录实际重叠');
   assert.equal(result.logs, 'renamed', '不重叠的 logs 照常迁移');
   assert.equal(result.markerWritten, false);
   assert.ok(warnings.some((message) => message.includes('路径重叠') && message.includes('ssh')));
   assert.equal(await readFile(join(legacyRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}', '重叠侧旧源不动');
-  assert.equal(await readFile(join(newRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
+  assert.equal(await readFile(join(home, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
   assert.equal(existsSync(join(legacyRoot, 'logs')), false);
 });
 
@@ -1149,6 +1151,77 @@ test('concurrency: a lock left by a dead process is cleaned immediately (no 30s 
   assert.ok(Date.now() - started < 2_000, '死锁应立即清理，不走满等待上限');
   assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
   assert.equal(existsSync(join(newRoot, STORAGE_LOCK_PATH_NAME)), false);
+});
+
+test('concurrency: a dead lock is cleaned once by two waiters starting together', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
+  await writeLockRecord(newRoot, { pid: findDeadPid(), token: 'dead-shared', startedAt: Date.now() });
+
+  const base = {
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    rename: exdevOnLegacy(legacyRoot),
+  };
+  const warnings1 = [];
+  const warnings2 = [];
+  const [first, second] = await Promise.all([
+    migrateStorageRoot({ ...base, warn: (message) => warnings1.push(message) }),
+    migrateStorageRoot({ ...base, warn: (message) => warnings2.push(message) }),
+  ]);
+  assert.deepEqual(warnings1, []);
+  assert.deepEqual(warnings2, []);
+  for (const status of [first.ssh, first.logs, second.ssh, second.logs]) {
+    assert.ok(['copied', 'completed-by-other', 'absent'].includes(status), `unexpected status ${status}`);
+  }
+  assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+  assert.equal(await readFile(join(newRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
+  assert.equal(existsSync(join(legacyRoot, 'ssh')), false);
+  assert.equal(existsSync(join(legacyRoot, 'logs')), false);
+  assert.deepEqual(
+    (await namesIn(newRoot)).filter((name) => name.includes('.migrating-') || name.includes('.stale-')),
+    [],
+    '没有 staging 或退役锁残渣',
+  );
+  assert.equal(existsSync(join(newRoot, STORAGE_LOCK_PATH_NAME)), false);
+  const marker = JSON.parse(await readFile(join(newRoot, STORAGE_MIGRATION_MARKER_FILE), 'utf8'));
+  assert.equal(marker.version, 1);
+});
+
+test('concurrency: failing to clean a dead lock reports failed instead of throwing', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
+  await writeLockRecord(newRoot, { pid: findDeadPid(), token: 'dead-readonly', startedAt: Date.now() });
+  // 目录不可写：清理死锁的 rename（退役）会 EACCES；必须只告警并返回 failed，不能抛给启动流程。
+  await chmod(newRoot, 0o555);
+  try {
+    const warnings = [];
+    const result = await migrateStorageRoot({
+      env: { SKYLIGHT_HOME: newRoot },
+      platform: 'linux',
+      home,
+      rename: exdevOnLegacy(legacyRoot),
+      lockWaitMs: 300,
+      warn: (message) => warnings.push(message),
+    });
+    assert.equal(result.ssh, 'failed', '清理失败按 failed 返回而不是抛错');
+    assert.equal(result.logs, 'failed');
+    assert.equal(result.markerWritten, false);
+    assert.ok(warnings.some((message) => message.includes('清理失效迁移锁失败') && message.includes('EACCES')));
+    assert.equal(await readFile(join(legacyRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+    assert.equal(await readFile(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
+  } finally {
+    await chmod(newRoot, 0o755);
+  }
 });
 
 test('concurrency: a corrupt lock only goes stale by mtime', async (t) => {

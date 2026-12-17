@@ -67,10 +67,11 @@ function seedShell(target) {
   writeFileSync(join(target, 'Local State'), '{}');
 }
 
-function fixtureSource({ appData, resultFile, pinUserData, markerName = '000005.ldb' }) {
+function fixtureSource({ appData, resultFile, pinUserData, userDataOverride, markerName = '000005.ldb' }) {
   const appDataLiteral = JSON.stringify(toElectronPath(appData));
   const resultLiteral = JSON.stringify(toElectronPath(resultFile));
   const userDataLiteral = JSON.stringify(toElectronPath(join(appData, 'Skylight')));
+  const overrideLiteral = userDataOverride === undefined ? null : JSON.stringify(toElectronPath(userDataOverride));
   const markerLiteral = JSON.stringify(markerName);
   return `import { app } from 'electron';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -87,7 +88,9 @@ const warnings = [];
 app.setPath('appData', appData);
 ${pinUserData ? `// 无 --user-data-dir 指向目标时，把 userData 固定到生产路径，隔离 Chromium 自己的临时 profile。
 app.setPath('userData', ${userDataLiteral});
-` : ''}const targetAtStart = existsSync(target);
+` : ''}${overrideLiteral === null ? '' : `// 把 Chromium 的 userData 固定到独立临时 profile：迁移目标目录不被 Electron 占用。
+app.setPath('userData', ${overrideLiteral});
+`}const targetAtStart = existsSync(target);
 const legacyAtStart = existsSync(legacy);
 prepareElectronShell({ app, productName: 'Skylight', warn: (message) => warnings.push(String(message)) })
   .then(() => {
@@ -95,7 +98,8 @@ prepareElectronShell({ app, productName: 'Skylight', warn: (message) => warnings
     try {
       result.userData = app.getPath('userData');
       result.appDataEntries = readdirSync(appData);
-      result.marker = readFileSync(path.join(result.userData, 'Local Storage', 'leveldb', markerName), 'utf8');
+      // marker 一律从迁移目标读，与 Chromium 自己的 userData 放哪无关。
+      result.marker = readFileSync(path.join(target, 'Local Storage', 'leveldb', markerName), 'utf8');
     } catch (error) {
       result.readError = String(error?.code ?? error?.message ?? error);
     }
@@ -135,12 +139,12 @@ function runElectron({ root, fixtureFile, userDataDir }) {
   });
 }
 
-async function runScenario(t, { root, appData, userDataDir, pinUserData, markerName }) {
+async function runScenario(t, { root, appData, userDataDir, pinUserData, userDataOverride, markerName }) {
   const fixtureDir = join(root, 'fixture');
   mkdirSync(fixtureDir, { recursive: true });
   const fixtureFile = join(fixtureDir, 'main.mjs');
   const resultFile = join(fixtureDir, 'result.json');
-  writeFileSync(fixtureFile, fixtureSource({ appData, resultFile, pinUserData, markerName }), 'utf8');
+  writeFileSync(fixtureFile, fixtureSource({ appData, resultFile, pinUserData, userDataOverride, markerName }), 'utf8');
   const run = await runElectron({ root, fixtureFile, userDataDir });
   assert.equal(run.code, 0, `Electron 应正常退出；stderr=${run.stderr.slice(0, 2000)}`);
   assert.equal(existsSync(resultFile), true, 'fixture 应写出结果文件');
@@ -212,13 +216,26 @@ test('real Electron: 目标已有真实新数据时跳过迁移、只告警一�
   mkdirSync(join(target, 'Local Storage', 'leveldb'), { recursive: true });
   writeFileSync(join(target, 'Local Storage', 'leveldb', '000003.ldb'), 'NEW-LOCAL-STORAGE-MARKER');
   writeFileSync(join(target, 'Preferences'), '{"theme":"light"}');
-  const legacy = seedLegacy(appData);
+  // 旧目录的真实数据用目标里不存在的顶层条目：删掉 if (!shell) 真数据保护后整目录换名
+  // 会把 LegacyOnly 换进目标、新数据随备份一起被删——破坏结果不再与「同名碰撞跳过」同形，
+  // 断言必红（评审 B1 的 M7a）。本场景的 Chromium profile 独立于目标，正常实现必然走
+  // if (!shell) 分支，不会落入合并回退；M7b 只作为 M7a+M7b 叠加复核。
+  const legacy = join(appData, 'dsh-pane');
+  mkdirSync(join(legacy, 'LegacyOnly', 'leveldb'), { recursive: true });
+  writeFileSync(join(legacy, 'LegacyOnly', 'leveldb', '000001.ldb'), 'OLD-LEGACY-ONLY-MARKER');
+  mkdirSync(join(legacy, 'ShaderCache'), { recursive: true });
+  writeFileSync(join(legacy, 'ShaderCache', 'index'), 'cache');
 
+  // Chromium 的 userData 固定到独立临时 profile（--user-data-dir 与 setPath 双保险），
+  // 迁移目标目录不被 Electron 占用：正常实现走 if (!shell) 的真数据跳过分支，而不是
+  // 被占用后的合并碰撞分支（后者输出与真数据跳过相同，拦不住变异，见评审 B1）。
+  const chromiumProfile = join(root, 'chromium-profile');
+  mkdirSync(chromiumProfile, { recursive: true });
   const result = await runScenario(t, {
     root,
     appData,
-    userDataDir: target,
-    pinUserData: false,
+    userDataDir: chromiumProfile,
+    userDataOverride: chromiumProfile,
     markerName: '000003.ldb',
   });
   assert.deepEqual(result.fatal, undefined);
@@ -226,9 +243,18 @@ test('real Electron: 目标已有真实新数据时跳过迁移、只告警一�
   assert.match(result.warnings[0], /已存在且含用户数据/);
   assert.equal(result.targetAtStart, true);
   assert.equal(result.legacyAtStart, true);
+  assert.equal(
+    result.userData.toLowerCase(),
+    toElectronPath(chromiumProfile).toLowerCase(),
+    'Chromium 的 userData 在独立 profile，目标目录不被占用',
+  );
   assert.equal(result.marker, 'NEW-LOCAL-STORAGE-MARKER', '目标 marker 原样不动');
   assert.equal(readFileSync(join(target, 'Preferences'), 'utf8'), '{"theme":"light"}', '目标偏好原样不动');
-  assert.equal(existsSync(join(legacy, 'Local Storage', 'leveldb', '000005.ldb')), true, 'dsh-pane 旧数据仍在');
-  assert.equal(readFileSync(join(legacy, 'Preferences'), 'utf8'), '{"theme":"dark"}');
+  assert.equal(
+    readFileSync(join(legacy, 'LegacyOnly', 'leveldb', '000001.ldb'), 'utf8'),
+    'OLD-LEGACY-ONLY-MARKER',
+    'dsh-pane 旧数据仍在',
+  );
+  assert.equal(existsSync(join(target, 'LegacyOnly')), false, '旧条目没有被搬进目标');
   assert.deepEqual(readdirSync(appData).sort(), ['Skylight', 'dsh-pane'], '两份数据都保留，不产生备份残渣');
 });
