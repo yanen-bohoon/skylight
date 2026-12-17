@@ -67,10 +67,11 @@ function seedShell(target) {
   writeFileSync(join(target, 'Local State'), '{}');
 }
 
-function fixtureSource({ appData, resultFile, pinUserData }) {
+function fixtureSource({ appData, resultFile, pinUserData, markerName = '000005.ldb' }) {
   const appDataLiteral = JSON.stringify(toElectronPath(appData));
   const resultLiteral = JSON.stringify(toElectronPath(resultFile));
   const userDataLiteral = JSON.stringify(toElectronPath(join(appData, 'Skylight')));
+  const markerLiteral = JSON.stringify(markerName);
   return `import { app } from 'electron';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -80,6 +81,7 @@ const appData = ${appDataLiteral};
 const resultFile = ${resultLiteral};
 const target = path.join(appData, 'Skylight');
 const legacy = path.join(appData, 'dsh-pane');
+const markerName = ${markerLiteral};
 const warnings = [];
 // 全部落在临时目录：Chromium 的 --user-data-dir 已在命令行指向临时目录。
 app.setPath('appData', appData);
@@ -93,7 +95,7 @@ prepareElectronShell({ app, productName: 'Skylight', warn: (message) => warnings
     try {
       result.userData = app.getPath('userData');
       result.appDataEntries = readdirSync(appData);
-      result.marker = readFileSync(path.join(result.userData, 'Local Storage', 'leveldb', '000005.ldb'), 'utf8');
+      result.marker = readFileSync(path.join(result.userData, 'Local Storage', 'leveldb', markerName), 'utf8');
     } catch (error) {
       result.readError = String(error?.code ?? error?.message ?? error);
     }
@@ -133,12 +135,12 @@ function runElectron({ root, fixtureFile, userDataDir }) {
   });
 }
 
-async function runScenario(t, { root, appData, userDataDir, pinUserData }) {
+async function runScenario(t, { root, appData, userDataDir, pinUserData, markerName }) {
   const fixtureDir = join(root, 'fixture');
   mkdirSync(fixtureDir, { recursive: true });
   const fixtureFile = join(fixtureDir, 'main.mjs');
   const resultFile = join(fixtureDir, 'result.json');
-  writeFileSync(fixtureFile, fixtureSource({ appData, resultFile, pinUserData }), 'utf8');
+  writeFileSync(fixtureFile, fixtureSource({ appData, resultFile, pinUserData, markerName }), 'utf8');
   const run = await runElectron({ root, fixtureFile, userDataDir });
   assert.equal(run.code, 0, `Electron 应正常退出；stderr=${run.stderr.slice(0, 2000)}`);
   assert.equal(existsSync(resultFile), true, 'fixture 应写出结果文件');
@@ -200,4 +202,33 @@ test('real Electron: 首次启动目标不存在时把 dsh-pane 整目录迁到 
   assert.equal(second.legacyAtStart, false);
   assert.equal(second.marker, 'OLD-LOCAL-STORAGE-MARKER');
   assert.deepEqual(readdirSync(appData), ['Skylight']);
+});
+
+test('real Electron: 目标已有真实新数据时跳过迁移、只告警一次且两份数据都保留', { skip: !electronAvailable }, async (t) => {
+  const root = workspace(t);
+  const appData = join(root, 'appdata');
+  const target = join(appData, 'Skylight');
+  // 新名字下已经有真实用户数据（例如用户先跑过新版并留下了会话与偏好）。
+  mkdirSync(join(target, 'Local Storage', 'leveldb'), { recursive: true });
+  writeFileSync(join(target, 'Local Storage', 'leveldb', '000003.ldb'), 'NEW-LOCAL-STORAGE-MARKER');
+  writeFileSync(join(target, 'Preferences'), '{"theme":"light"}');
+  const legacy = seedLegacy(appData);
+
+  const result = await runScenario(t, {
+    root,
+    appData,
+    userDataDir: target,
+    pinUserData: false,
+    markerName: '000003.ldb',
+  });
+  assert.deepEqual(result.fatal, undefined);
+  assert.equal(result.warnings.length, 1, '真实新数据只告警一次');
+  assert.match(result.warnings[0], /已存在且含用户数据/);
+  assert.equal(result.targetAtStart, true);
+  assert.equal(result.legacyAtStart, true);
+  assert.equal(result.marker, 'NEW-LOCAL-STORAGE-MARKER', '目标 marker 原样不动');
+  assert.equal(readFileSync(join(target, 'Preferences'), 'utf8'), '{"theme":"light"}', '目标偏好原样不动');
+  assert.equal(existsSync(join(legacy, 'Local Storage', 'leveldb', '000005.ldb')), true, 'dsh-pane 旧数据仍在');
+  assert.equal(readFileSync(join(legacy, 'Preferences'), 'utf8'), '{"theme":"dark"}');
+  assert.deepEqual(readdirSync(appData).sort(), ['Skylight', 'dsh-pane'], '两份数据都保留，不产生备份残渣');
 });

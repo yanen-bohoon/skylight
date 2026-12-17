@@ -397,6 +397,7 @@ export const STORAGE_MIGRATION_VERSION = 1;
 const STORAGE_MIGRATION_LOCK_FILE = '.storage-root-migration.lock';
 const STORAGE_LOCK_WAIT_MS = 10_000;
 const STORAGE_LOCK_POLL_MS = 25;
+/** 只用于 pid 缺失/锁记录损坏的旧格式：正常锁按持有进程是否存活判 stale。 */
 const STORAGE_LOCK_STALE_MS = 30_000;
 
 /**
@@ -479,26 +480,53 @@ function stagingSuffix() {
   return `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
 }
 
+/** 持锁进程是否还活着；EPERM 说明进程存在但无信号权限，按活着处理。 */
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+async function readStorageLockRecord(lockPath) {
+  try {
+    const value = JSON.parse(await nodeReadFile(lockPath, 'utf8'));
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 复制回退用的独占锁：两个进程同时走跨盘 copy 时，只有一个做 copy+promote+删旧源，
  * 另一个等它释放后重查标记/旧源直接收尾。锁文件只用 node 原生 fs，避免测试注入的
- * rename/writeFile 钩子把锁本身也弄坏；进程崩溃留下的锁超过 stale 阈值可被清理。
+ * rename/writeFile 钩子把锁本身也弄坏。
+ *
+ * stale 判定按「持锁进程是否还活着」：活着的持有者哪怕 copy 超过 30s 也不会被抢锁；
+ * 崩溃留下的死锁（pid 不存在）可立即清理，不必干等 stale 阈值。只有 pid 缺失/记录
+ * 损坏的旧格式才退回 mtime 30s。释放时校验 token 归属，绝不删除别人接管的锁。
  */
-async function acquireStorageMigrationLock({ newRoot, report, sleep }) {
+async function acquireStorageMigrationLock({ newRoot, report, sleep, waitMs = STORAGE_LOCK_WAIT_MS }) {
   const lockPath = join(newRoot, STORAGE_MIGRATION_LOCK_FILE);
-  const deadline = Date.now() + STORAGE_LOCK_WAIT_MS;
+  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
+  const deadline = Date.now() + waitMs;
   for (;;) {
     try {
       await nodeMkdir(newRoot, { recursive: true });
-      await nodeWriteFile(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), {
+      await nodeWriteFile(lockPath, JSON.stringify({ pid: process.pid, token, startedAt: Date.now() }), {
         encoding: 'utf8',
         flag: 'wx',
       });
       return async () => {
         try {
-          await nodeRm(lockPath, { force: true });
+          const record = await readStorageLockRecord(lockPath);
+          // 只删自己的锁：锁已被清理或被他人接管时归属已变，误删会打破别人的互斥。
+          if (record !== null && record.token === token) await nodeRm(lockPath, { force: true });
         } catch {
-          // 锁释放失败不能拖住启动；stale 清理会兜底。
+          // 锁释放失败不能拖住启动；死锁由 pid 存活检查兜底。
         }
       };
     } catch (error) {
@@ -507,14 +535,22 @@ async function acquireStorageMigrationLock({ newRoot, report, sleep }) {
         return null;
       }
     }
-    try {
-      const info = await nodeStat(lockPath);
-      if (Date.now() - info.mtimeMs > STORAGE_LOCK_STALE_MS) {
+    const record = await readStorageLockRecord(lockPath);
+    if (record !== null && Number.isInteger(record.pid)) {
+      if (!isProcessAlive(record.pid)) {
         await nodeRm(lockPath, { force: true });
         continue;
       }
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
+    } else {
+      try {
+        const info = await nodeStat(lockPath);
+        if (Date.now() - info.mtimeMs > STORAGE_LOCK_STALE_MS) {
+          await nodeRm(lockPath, { force: true });
+          continue;
+        }
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+      }
     }
     if (Date.now() >= deadline) {
       report(`存储根迁移：等待迁移锁超时（${lockPath}），跳过本次迁移，继续启动`);
@@ -542,6 +578,7 @@ async function migrateStorageDirectory({
   platform,
   newRoot,
   markerPath,
+  lockWaitMs,
   stat,
   readdir,
   mkdir,
@@ -563,6 +600,39 @@ async function migrateStorageDirectory({
     return { status: 'overlap' };
   }
 
+  /**
+   * 目标已有数据、旧源也还在：可能是另一进程刚 promote 完、还没删旧源的窗口（N-8）。
+   * 先看标记；没有标记但迁移锁存在时，等持锁进程在锁内删完旧源再判：旧源已消失就按
+   * completed-by-other 收尾，仍是数据才算真冲突。没有锁就是普通冲突，不走等待。
+   * 等锁超时按 failed 处理（不写标记，下次启动重试），不把「可能仍在迁移」误判成冲突。
+   */
+  const settleBothSidesHaveData = async () => {
+    if (await readStorageMigrationMarker(markerPath, readFile)) return { status: 'completed-by-other' };
+    let lockPresent = true;
+    try {
+      await nodeStat(join(newRoot, STORAGE_MIGRATION_LOCK_FILE));
+    } catch (error) {
+      if (error?.code === 'ENOENT') lockPresent = false;
+    }
+    if (lockPresent) {
+      const release = await acquireStorageMigrationLock({ newRoot, report, sleep, waitMs: lockWaitMs });
+      if (release === null) return { status: 'failed' };
+      try {
+        if (await readStorageMigrationMarker(markerPath, readFile)) return { status: 'completed-by-other' };
+        const legacyFinal = await inspectStorageDirectory(legacyDir, stat, readdir);
+        if (legacyFinal === 'missing' || legacyFinal === 'empty') return { status: 'completed-by-other' };
+        if (legacyFinal !== 'data') {
+          report(`存储根迁移：旧 ${label} 路径 ${legacyDir} 状态异常（${legacyFinal}），跳过，继续启动`);
+          return { status: 'failed' };
+        }
+      } finally {
+        await release();
+      }
+    }
+    report(`存储根迁移：旧 ${label} 目录 ${legacyDir} 与新 ${targetDir} 同时有数据，跳过迁移（不覆盖不合并），旧源不动`);
+    return { status: 'conflict' };
+  };
+
   const legacyState = await inspectStorageDirectory(legacyDir, stat, readdir);
   if (legacyState === 'missing' || legacyState === 'empty') return { status: 'absent' };
   if (legacyState === 'other') {
@@ -583,8 +653,7 @@ async function migrateStorageDirectory({
       report(`存储根迁移：旧 ${label} 路径 ${legacyDir} 状态异常（${legacyAfter}），跳过，继续启动`);
       return { status: 'failed' };
     }
-    report(`存储根迁移：旧 ${label} 目录 ${legacyDir} 与新 ${targetDir} 同时有数据，跳过迁移（不覆盖不合并），旧源不动`);
-    return { status: 'conflict' };
+    return settleBothSidesHaveData();
   }
   if (targetState === 'other' || targetState === 'unknown' || targetState === 'unreadable') {
     report(`存储根迁移：新 ${label} 位置 ${targetDir} 不可用（${targetState}），不覆盖，继续启动（下次重试）`);
@@ -600,8 +669,7 @@ async function migrateStorageDirectory({
         if (after === 'data') {
           const legacyAfter = await inspectStorageDirectory(legacyDir, stat, readdir);
           if (legacyAfter === 'missing' || legacyAfter === 'empty') return { status: 'completed-by-other' };
-          report(`存储根迁移：旧 ${label} 目录 ${legacyDir} 与新 ${targetDir} 同时有数据，跳过迁移（不覆盖不合并），旧源不动`);
-          return { status: 'conflict' };
+          return settleBothSidesHaveData();
         }
         report(`存储根迁移：新 ${label} 空目录 ${targetDir} 清不掉（${errorLabel(error)}），跳过，继续启动`);
         return { status: 'failed' };
@@ -628,15 +696,14 @@ async function migrateStorageDirectory({
       report(`存储根迁移：旧 ${label} 路径 ${legacyDir} 状态异常（${legacyAfter}），跳过，继续启动`);
       return { status: 'failed' };
     }
-    report(`存储根迁移：旧 ${label} 目录 ${legacyDir} 与新 ${targetDir} 同时有数据，跳过迁移（不覆盖不合并），旧源不动`);
-    return { status: 'conflict' };
+    return settleBothSidesHaveData();
   }
   if (targetAfterRename === 'other' || targetAfterRename === 'unknown' || targetAfterRename === 'unreadable') {
     report(`存储根迁移：新 ${label} 位置 ${targetDir} 不可用（${targetAfterRename}），不覆盖，继续启动（下次重试）`);
     return { status: 'failed' };
   }
 
-  const releaseLock = await acquireStorageMigrationLock({ newRoot, report, sleep });
+  const releaseLock = await acquireStorageMigrationLock({ newRoot, report, sleep, waitMs: lockWaitMs });
   if (releaseLock === null) return { status: 'failed' };
   try {
     if (await readStorageMigrationMarker(markerPath, readFile)) return { status: 'completed-by-other' };
@@ -742,7 +809,8 @@ async function migrateStorageDirectory({
  * 由主机启动路径在构造存储之前调用；只告警，绝不抛给启动流程。幂等：成功的迁移
  * 旧源已不存在；冲突/保留旧副本会写原子标记，第二次启动不再迁移也不再告警。
  * `migrateSsh` / `migrateLogs` 允许调用方按目录分别开关（显式传了 dataDir 就不迁 ssh，
- * 显式传了 logsDir 就不迁 logs）。
+ * 显式传了 logsDir 就不迁 logs）。任一侧被关掉时不写整体完成标记，避免后续默认启动
+ * 把未迁的那一侧一起跳过。
  *
  * @returns {Promise<{
  *   skipped: boolean,
@@ -765,6 +833,7 @@ export async function migrateStorageRoot({
   migrateLogs = true,
   now = Date.now,
   warn = () => {},
+  lockWaitMs = STORAGE_LOCK_WAIT_MS,
   stat = nodeStat,
   readdir = nodeReaddir,
   mkdir = nodeMkdir,
@@ -800,12 +869,14 @@ export async function migrateStorageRoot({
     };
   }
 
-  // 新旧根同路径（含 symlink 指向同一处）交给逐目录 same 处理；互相嵌套/包含一律拒绝。
+  // 新旧根同路径（含 symlink 指向同一处）交给逐目录 same 处理；新根落在旧根内部一律拒绝。
+  // 祖先方向不整根拒绝（如 SKYLIGHT_HOME=$HOME）：安全边界由逐目录 realpath 判断兜底，
+  // 只有目标目录与旧源子目录实际重叠时才报 overlap。
   const sameRoot = await sameStoragePath(legacyRoot, newRoot, platform, realpath);
   if (!sameRoot) {
     const legacyCanon = await canonicalStoragePath(legacyRoot, realpath);
     const newCanon = await canonicalStoragePath(newRoot, realpath);
-    if (isStrictlyInside(newCanon, legacyCanon, platform) || isStrictlyInside(legacyCanon, newCanon, platform)) {
+    if (isStrictlyInside(newCanon, legacyCanon, platform)) {
       report(`存储根迁移：新存储根 ${newRoot} 与旧源 ${legacyRoot} 路径重叠（嵌套/包含），跳过迁移，不迁不删`);
       return {
         skipped: false,
@@ -824,6 +895,7 @@ export async function migrateStorageRoot({
     platform,
     newRoot,
     markerPath,
+    lockWaitMs,
     stat,
     readdir,
     mkdir,
@@ -857,13 +929,15 @@ export async function migrateStorageRoot({
   const migrated = statuses.some((status) => ['renamed', 'copied', 'copied-kept-legacy', 'completed-by-other'].includes(status));
   const failed = statuses.some((status) => status === 'failed' || status === 'overlap');
   const allNoop = statuses.every((status) => ['absent', 'same', 'disabled'].includes(status));
+  const disabled = statuses.includes('disabled');
   if (failed && migrated) {
     report(`存储根迁移部分完成（ssh: ${ssh.status}，logs: ${logs.status}）；失败的目录保留旧源，下次启动重试`);
   }
 
   let markerWritten = false;
   // 全新（无事可做）、同路径、全禁用不写标记；迁移过或有冲突时写，保证第二次启动不再告警。
-  if (!failed && !allNoop) {
+  // 任一侧 disabled 也不写：标记是整体的，写了会让后续默认启动把未迁的那侧一起跳过（N-1r）。
+  if (!failed && !allNoop && !disabled) {
     if (await readStorageMigrationMarker(markerPath, readFile)) {
       // 另一进程已经写好有效标记，不重复写。
     } else {

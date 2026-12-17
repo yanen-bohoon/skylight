@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import {
   migrateLauncherPrefs,
   resolveLauncherPrefsFile,
@@ -743,6 +743,214 @@ test('userData migration: target real data appearing mid-merge is never overwrit
   assert.equal(await readFile(join(current, 'Preferences'), 'utf8'), 'new-prefs', '新数据不被覆盖');
   assert.equal(await readFile(join(legacy, 'Preferences'), 'utf8'), 'old-prefs', '旧数据保留');
   assert.equal(await readFile(join(current, 'ShaderCache', 'index'), 'utf8'), 'cache');
+});
+
+test('userData migration: an entry appearing between the pre-check and the move is a collision, not an overwrite', async (t) => {
+  const appData = await workspace(t, 'skylight-userdata-');
+  const legacy = join(appData, 'dsh-pane');
+  const current = join(appData, PRODUCT_NAME);
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, 'Preferences'), 'old-prefs');
+  await writeFile(join(legacy, 'session.txt'), 'old-session');
+  await mkdir(join(current, 'ShaderCache'), { recursive: true });
+  await writeFile(join(current, 'ShaderCache', 'index'), 'cache');
+
+  let destinationChecks = 0;
+  let injectedName = null;
+  const fs = {
+    stat: async (target) => {
+      if (target.startsWith(`${current}${sep}`)) {
+        destinationChecks += 1;
+        // 第二项搬动前的 exists 复查：Electron 抢先落了同名真实数据。
+        if (destinationChecks === 2) {
+          injectedName = target.slice(current.length + 1);
+          await writeFile(target, 'new-data');
+        }
+      }
+      return stat(target);
+    },
+    readdir,
+    rm,
+    rename: async (from, to) => {
+      if (from === current) {
+        throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+      }
+      return rename(from, to);
+    },
+  };
+  const warnings = [];
+  const result = await migrateUserDataDirectory({ appData, fs, warn: (message) => warnings.push(message) });
+  assert.equal(result.status, 'skipped-new-exists');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /已存在且含用户数据/);
+  assert.ok(injectedName, '确实命中了逐项搬动前的复查');
+  assert.equal(await readFile(join(current, injectedName), 'utf8'), 'new-data', '新数据不被覆盖');
+  assert.deepEqual((await readdir(legacy)).sort(), ['Preferences', 'session.txt'], '已搬条目回滚，旧数据完整');
+  assert.deepEqual((await readdir(current)).sort(), ['ShaderCache', injectedName].sort());
+});
+
+test('userData migration: a backup left by a failed restore is swept on the next start', async (t) => {
+  const appData = await workspace(t, 'skylight-userdata-');
+  const legacy = join(appData, 'dsh-pane');
+  const current = join(appData, PRODUCT_NAME);
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, 'Preferences'), 'old-prefs');
+  await mkdir(join(current, 'ShaderCache'), { recursive: true });
+  await writeFile(join(current, 'ShaderCache', 'index'), 'cache');
+
+  let renameCalls = 0;
+  const warnings = [];
+  const result = await migrateUserDataDirectory({
+    appData,
+    fs: {
+      stat,
+      readdir,
+      rm,
+      rename: async (from, to) => {
+        renameCalls += 1;
+        if (renameCalls === 2 || renameCalls === 3) {
+          // legacy→current 失败，随后恢复 backup→current 也失败：留下备份残留。
+          throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+        }
+        return rename(from, to);
+      },
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(warnings.length, 1);
+  const residues = (await readdir(appData)).filter((name) => name.includes('.migration-backup-'));
+  assert.equal(residues.length, 1, '恢复失败留下备份残留');
+  assert.equal(await readFile(join(appData, residues[0], 'ShaderCache', 'index'), 'utf8'), 'cache');
+  assert.equal(existsSync(current), false);
+
+  // 下一次启动：先 best-effort 清掉残留，再按“目标不存在”整目录迁移。
+  const secondWarnings = [];
+  const second = await migrateUserDataDirectory({ appData, warn: (message) => secondWarnings.push(message) });
+  assert.equal(second.status, 'moved');
+  assert.deepEqual(secondWarnings, []);
+  assert.deepEqual((await readdir(appData)).filter((name) => name !== PRODUCT_NAME), [], '残渣清理干净');
+  assert.equal(await readFile(join(current, 'Preferences'), 'utf8'), 'old-prefs');
+});
+
+test('userData migration: a new entry appearing in the legacy dir before delete aborts cleanup', async (t) => {
+  const appData = await workspace(t, 'skylight-userdata-');
+  const legacy = join(appData, 'dsh-pane');
+  const current = join(appData, PRODUCT_NAME);
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, 'Preferences'), 'old-prefs');
+  await mkdir(join(current, 'ShaderCache'), { recursive: true });
+  await writeFile(join(current, 'ShaderCache', 'index'), 'cache');
+
+  let legacyListings = 0;
+  let legacyRmCalls = 0;
+  const warnings = [];
+  const result = await migrateUserDataDirectory({
+    appData,
+    fs: {
+      stat,
+      readdir: async (target) => {
+        if (target === legacy) {
+          legacyListings += 1;
+          // 合并开始时清单只有 Preferences；删旧目录前的复查看到白名单外的新条目。
+          if (legacyListings >= 2) return ['Preferences', 'late-write.json'];
+          return ['Preferences'];
+        }
+        return readdir(target);
+      },
+      rm: async (target, options) => {
+        if (target === legacy) {
+          legacyRmCalls += 1;
+          return;
+        }
+        return rm(target, options);
+      },
+      rename: async (from, to) => {
+        if (from === current) {
+          throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        }
+        return rename(from, to);
+      },
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.status, 'moved');
+  assert.deepEqual(warnings, []);
+  assert.equal(legacyRmCalls, 0, '发现白名单外新条目后放弃删除');
+  assert.equal(existsSync(legacy), true, '旧目录保留残渣');
+  assert.equal(await readFile(join(current, 'Preferences'), 'utf8'), 'old-prefs');
+});
+
+test('userData migration: legacy shell cleanup re-checks entries before deleting', async (t) => {
+  const appData = await workspace(t, 'skylight-userdata-');
+  const legacy = join(appData, 'dsh-pane');
+  const current = join(appData, PRODUCT_NAME);
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, 'ShaderCache'), 'cache');
+  await mkdir(join(current, 'Local Storage'), { recursive: true });
+  await writeFile(join(current, 'Preferences'), 'new-prefs');
+
+  let legacyListings = 0;
+  const warnings = [];
+  const result = await migrateUserDataDirectory({
+    appData,
+    fs: {
+      stat,
+      readdir: async (target) => {
+        if (target === legacy) {
+          legacyListings += 1;
+          if (legacyListings >= 2) return ['ShaderCache', 'Preferences'];
+          return ['ShaderCache'];
+        }
+        return readdir(target);
+      },
+      rm: async (target, options) => {
+        assert.notEqual(target, legacy, '不得删除已经出现真实数据的旧目录');
+        return rm(target, options);
+      },
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.status, 'skipped-new-exists');
+  assert.equal(warnings.length, 1, '目标真实数据保留，旧目录残渣保留');
+  assert.equal(existsSync(legacy), true);
+  assert.equal(await readFile(join(legacy, 'ShaderCache'), 'utf8'), 'cache');
+  assert.equal(await readFile(join(current, 'Preferences'), 'utf8'), 'new-prefs');
+});
+
+test('userData migration: ENOTEMPTY is a definite conflict, not retried as transient', async (t) => {
+  const appData = await workspace(t, 'skylight-userdata-');
+  const legacy = join(appData, 'dsh-pane');
+  const current = join(appData, PRODUCT_NAME);
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, 'Preferences'), 'old-prefs');
+  await mkdir(join(current, 'ShaderCache'), { recursive: true });
+  await writeFile(join(current, 'ShaderCache', 'index'), 'cache');
+
+  let dirRenameCalls = 0;
+  const warnings = [];
+  const started = Date.now();
+  const result = await migrateUserDataDirectory({
+    appData,
+    fs: {
+      stat,
+      readdir,
+      rm,
+      rename: async (from, to) => {
+        if (from === current) {
+          dirRenameCalls += 1;
+          throw Object.assign(new Error('directory not empty'), { code: 'ENOTEMPTY' });
+        }
+        return rename(from, to);
+      },
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.status, 'moved', 'ENOTEMPTY 后直接走合并回退');
+  assert.deepEqual(warnings, []);
+  assert.equal(dirRenameCalls, 1, 'ENOTEMPTY 不按瞬时错误重试');
+  assert.ok(Date.now() - started < 500, '省掉 8 次 × 20ms 的无谓重试');
+  assert.equal(await readFile(join(current, 'Preferences'), 'utf8'), 'old-prefs');
 });
 
 test('electron call site: setName → userData migration → whenReady, failure only warns', async (t) => {
