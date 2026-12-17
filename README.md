@@ -374,7 +374,7 @@ node mcp/proxy.mjs
 - Electron 固定为 **44.12.2**（本机 Windows 10 LTSC 实测 39–44 的 `--version` 与 GUI 探针都能开窗，44 是其中最高可用；原 pin 45.7.0 由协调人实机记录为 GUI 崩溃 0xC0000005，本轮未重复复现，见 `deliverables/U40-桌面壳-自测记录.md`）。
 - `npm install` 后 electron 的 postinstall 在本机**可能静默不落盘**（42/43/44 实测复现）。`scripts/ensure-electron.mjs` 不只看 `node_modules/electron/dist/` 在不在，还核对**已装版本与 `dist/version` 是否等于 package.json 的固定值**：版本不符就先 `npm install --no-save --ignore-scripts electron@<固定值>` 重装再复验，dist 缺或旧就调 electron 自己的 `install.js`；命令起不来或退出非 0 直接失败并说明原因（不会把「没跑起来」误报成「版本不对」）。它挂在 `postinstall` 与 `prestart` 上，所以 `npm start` 总能自愈。
 - 壳的入口就是 `shell/main.mjs`（`electron shell/main.mjs`；打包时把应用目录的 `main` 指到它）。**不要用 argv 比对判断入口**：Electron 文件模式下 `process.argv[1]` 是 `electron/js2c/browser_init`；启动点按 `process.versions.electron` + `process.type === 'browser'` 判定，且**禁止顶层 `await app.whenReady()`**（ESM 主入口求值不结束，Electron 不发 `ready`，会死锁）。
-- 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\skylight\`，可用 `SKYLIGHT_HOME` 覆盖；旧名 `IO_WORKBENCH_HOME` 仅在新名未设置时兼容回退），令牌不进命令参数。
+- 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\skylight\`；`SKYLIGHT_HOME` 覆盖时发现目录是 `$SKYLIGHT_HOME/skylight`，而存储根是 `$SKYLIGHT_HOME`；旧名 `IO_WORKBENCH_HOME` 仅在新名未设置时兼容回退），令牌不进命令参数。
 - 命名管道：Windows `\\.\pipe\skylight.<sha256(homedir)[:12]>`；其它平台 `skylight.<sha256(homedir)[:12]>.sock`。
 - 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（41 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（12 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`；鉴权头为 `x-skylight-token`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
@@ -404,7 +404,7 @@ node mcp/proxy.mjs
 
 ## 配置与数据
 
-本地数据位置：Electron userData 在 `%APPDATA%\Skylight`（首次启动从旧 `%APPDATA%\dsh-pane` 整目录迁移，Electron 已预建纯缓存新目录时改为合并旧数据进去；其它平台为 `appData/Skylight`）；运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖，旧名 `IO_WORKBENCH_HOME` 兼容回退）；Host 侧 SSH 档案/审计/主机密钥/终端存档与串口日志在 `%LOCALAPPDATA%\skylight\ssh\` 与 `%LOCALAPPDATA%\skylight\logs\`（设置 `SKYLIGHT_HOME` 时为其下直接子目录 `ssh/` 与 `logs/`；其它平台为 `$XDG_STATE_HOME/skylight` 或 `~/.local/state/skylight`；首次启动从旧 `~/.dsh/storages/io-workbench/{ssh,logs}` 一次性迁移，新位置已有数据时只告警、不覆盖不合并，`DSH_HOME` 不再生效）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
+本地数据位置：Electron userData 在 `%APPDATA%\Skylight`（首次启动从旧 `%APPDATA%\dsh-pane` 整目录迁移，Electron 已预建纯缓存新目录时改为合并旧数据进去；其它平台为 `appData/Skylight`）；运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖：覆盖时发现目录为 `$SKYLIGHT_HOME/skylight`，而存储根为 `$SKYLIGHT_HOME`；旧名 `IO_WORKBENCH_HOME` 兼容回退）；Host 侧 SSH 档案/审计/主机密钥/终端存档与串口日志在 `%LOCALAPPDATA%\skylight\ssh\` 与 `%LOCALAPPDATA%\skylight\logs\`（设置 `SKYLIGHT_HOME` 时存储根为 `$SKYLIGHT_HOME`，`ssh/` 与 `logs/` 为其直接子目录；其它平台为 `$XDG_STATE_HOME/skylight` 或 `~/.local/state/skylight`；首次启动从旧 `~/.dsh/storages/io-workbench/{ssh,logs}` 一次性迁移，新位置已有数据时只告警、不覆盖不合并，`DSH_HOME` 不再生效）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
 
 设置（`dsh.serial-log.settings.v1`，浏览器 localStorage）：
 
@@ -527,6 +527,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1701 条**（`npm test` 全量：1681 通过、10 跳过；10 条失败为既有环境基线项，与存储根迁出 `.dsh` 无关）。
+**v0.4.0** · 自动化测试 **1715 条**（`npm test` 全量：1695 通过、10 跳过；10 条失败为既有环境基线项，与存储根迁出 `.dsh` 无关）。
 
 串口工作台与 SSH 共享终端路径均已实现：独立桌面壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录（含 MCP 工具）、MCP `serial_read` 事件视图（可选 `include` 裁剪）与 `serial_wait` presence 等待、原始 RX 字节落盘与 `serial_raw_read` 分页导出（显式 `mode:"file"` 回宿主本地路径）、显式 `project` 项目归属、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

@@ -523,9 +523,10 @@ export async function createMainHost({
   }
   const resolvedDataDir = dataDir ?? resolveSshDataDirectory({ env, platform, home });
   const resolvedLogsDir = logsDir ?? resolveLogArchiveDirectory({ env, platform, home });
-  // 只有两个目录都走默认解析时才跑存储根迁移：测试显式注入临时 dataDir/logsDir 时
-  // 不能拿真实 ~/.dsh 去迁（迁移源是用户家目录下的旧根）。
-  const usesDefaultStoragePaths = dataDir === undefined && logsDir === undefined;
+  // 按目录分别决定是否迁：显式传了 dataDir 就不碰 ssh 旧源，显式传了 logsDir 就不碰 logs 旧源
+  // （测试显式注入临时目录时不能拿真实 ~/.dsh 去迁）。
+  const migrateSsh = dataDir === undefined;
+  const migrateLogs = logsDir === undefined;
   const paths = resolveLockPaths({ directory });
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
@@ -600,9 +601,9 @@ export async function createMainHost({
   // ① 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根。
   //    必须先于 U6 迁移（后者在 dataDir 里写标记/改写档案）：迁移完旧数据再跑它。
   //    在拿锁与构造存储之前执行一次；只告警，绝不阻断启动。
-  if (usesDefaultStoragePaths && typeof storageMigration === 'function') {
+  if ((migrateSsh || migrateLogs) && typeof storageMigration === 'function') {
     try {
-      await storageMigration({ env, platform, home, warn });
+      await storageMigration({ env, platform, home, warn, migrateSsh, migrateLogs });
     } catch (error) {
       warn(`[host] 存储根迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
     }

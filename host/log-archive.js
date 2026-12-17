@@ -1305,7 +1305,7 @@ export class SerialLogArchive {
     this.#now = typeof now === 'function' ? now : Date.now;
   }
 
-  /** 日志根目录（`.../io-workbench/logs`）。 */
+  /** 日志根目录（Skylight 存储根下的 `logs/`，默认 `%LOCALAPPDATA%\skylight\logs`）。 */
   get directory() {
     return this.#directory;
   }
