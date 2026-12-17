@@ -44,6 +44,18 @@ const keyOf = (projectKey, id) => `${projectKey}\u0000${id}`;
 const hasUserBindingEvidence = (clues, deviceId) => Array.isArray(clues)
   && clues.some((clue) => clue?.kind === USER_BINDING_CLUE && clue.value === deviceId);
 
+/**
+ * 会话 presence 何时代表“设备接口已不可用”。名单同步（`observeSession`）与事件接线
+ * （`attachSessionService`）共用这一份判据：
+ * - `offline`：明确掉线；
+ * - `ambiguous`：端口目录无法唯一匹配，不能据此确认设备身份，控制必须失效；
+ * - `suspended`（flashing/resuming）：只是烧录窗口挂起，设备仍在，不能误报离线。
+ */
+const DISCONNECTING_PRESENCES = Object.freeze(['offline', 'ambiguous']);
+const presenceDisconnects = (presence) => DISCONNECTING_PRESENCES.includes(presence);
+const sessionIsPresent = (session) => !presenceDisconnects(session?.presence)
+  && session?.state !== 'closed' && session?.state !== 'error';
+
 function freezeList(list) {
   return Object.freeze(list.slice());
 }
@@ -141,20 +153,19 @@ export class DeviceService {
       const device = endpoint.deviceId === null
         ? undefined
         : this.#devices.get(keyOf(endpoint.projectKey, endpoint.deviceId));
-      const valid = device !== undefined
-        && (hasUserBindingEvidence(endpoint.bindingEvidence, endpoint.deviceId)
-          || this.#identityMatchesDevice(endpoint.projectKey, endpoint.bindingEvidence, device));
+      // B1：冲突/多设备同值是先决拒绝条件，不能因为同时带 user-binding 线索就跳过。
+      const status = this.#identityStatus(endpoint.projectKey, endpoint.bindingEvidence);
+      const userEvidence = hasUserBindingEvidence(endpoint.bindingEvidence, endpoint.deviceId);
+      const valid = !status.conflict && device !== undefined
+        && (userEvidence || this.#identityMatchesDevice(endpoint.projectKey, endpoint.bindingEvidence, device));
       if (!valid) {
-        const values = durableIdentityValuesOf(endpoint.bindingEvidence);
-        const conflict = values.length > 1
-          || (values.length === 1 && this.#identityMatchCount(endpoint.projectKey, values[0]) > 1);
-        const downgraded = conflict ? 'ambiguous' : (endpoint.deviceId === null ? 'ambiguous' : 'candidate');
+        const downgraded = status.conflict ? 'ambiguous' : (endpoint.deviceId === null ? 'ambiguous' : 'candidate');
         stored = createEndpoint({
           ...endpoint,
           binding: downgraded,
           ...downgraded === 'ambiguous' ? { deviceId: null } : {},
         });
-      } else if (hasUserBindingEvidence(endpoint.bindingEvidence, endpoint.deviceId)) {
+      } else if (userEvidence) {
         // 明确的用户绑定线索也要在内存绑定表里对齐当前 generation，后续重新枚举才会失效。
         this.#userBindings.set(key, {
           deviceId: endpoint.deviceId,
@@ -165,6 +176,17 @@ export class DeviceService {
     }
     this.#endpoints.set(key, stored);
     return endpointView(stored);
+  }
+
+  /**
+   * 端点线索的身份冲突状态（N2/B1）：>1 个不同 `device-identity` 值，或唯一值在项目内
+   * 匹配 >1 台设备，都算冲突；冲突时绑定必须是 ambiguous、deviceId:null。
+   */
+  #identityStatus(projectKey, clues) {
+    const values = durableIdentityValuesOf(clues);
+    const multiValue = values.length > 1;
+    const multiDevice = values.length === 1 && this.#identityMatchCount(projectKey, values[0]) > 1;
+    return { values, conflict: multiValue || multiDevice };
   }
 
   /** 项目里身份证据与该值相同的设备数（N2：>1 即多设备同值冲突）。 */
@@ -258,9 +280,9 @@ export class DeviceService {
     if (present !== true) {
       return { binding: 'offline', deviceId, evidence: clues };
     }
-    // N2：多个不同 device-identity 值就是线索冲突，不能取第一条猜身份。
-    const identityValues = durableIdentityValuesOf(clues);
-    if (identityValues.length > 1) {
+    // N2/B1：多个不同 device-identity 值或多台设备同值都是线索冲突，先于用户绑定判定。
+    const status = this.#identityStatus(projectKey, clues);
+    if (status.conflict) {
       return { binding: 'ambiguous', deviceId: null, evidence: clues };
     }
     const user = this.#userBindings.get(keyOf(projectKey, endpointId));
@@ -271,7 +293,7 @@ export class DeviceService {
         evidence: mergeClues(clues, [createBindingClue({ kind: USER_BINDING_CLUE, value: deviceId, source: 'user' })]),
       };
     }
-    const identity = identityValues.length === 1 ? identityValues[0] : null;
+    const identity = status.values.length === 1 ? status.values[0] : null;
     if (identity !== null) {
       const matches = [...this.#devices.values()].filter((device) => device.projectKey === projectKey
         && device.identityEvidence.some((item) => (item.kind === 'device-identity' || item.kind === 'board-id') && item.value === identity));
@@ -307,30 +329,34 @@ export class DeviceService {
     }
     const moment = at === undefined ? this.#now() : at;
     const clues = evidence.map((clue) => createBindingClue({ ...clue, observedAt: clue.observedAt ?? moment }));
-    const identityValues = durableIdentityValuesOf(clues);
-    const identityConflict = identityValues.length > 1;
-    const durable = identityValues.length === 1 ? identityValues[0] : null;
-    const durableMatch = durable !== null && device.identityEvidence.some(
-      (item) => (item.kind === 'device-identity' || item.kind === 'board-id') && item.value === durable,
-    );
     const updated = [];
     for (const endpointId of endpointIds) {
-      const endpoint = this.#endpoints.get(keyOf(device.projectKey, endpointId));
+      const key = keyOf(device.projectKey, endpointId);
+      const endpoint = this.#endpoints.get(key);
       if (endpoint === undefined) {
         throw new DeviceModelError('device/not-found', `端点 ${endpointId} 不存在`);
       }
       if (!entryVisible(endpoint, resolvedScope)) {
         throw new DeviceModelError('device/not-found', `端点 ${endpointId} 不在当前作用域`);
       }
+      // B1：冲突/多匹配用“端点既有线索 + 本次证据”的合并结果判定，先于 userConfirmed。
+      const mergedClues = mergeClues(endpoint.bindingEvidence, clues);
+      const status = this.#identityStatus(device.projectKey, mergedClues);
+      const identityConflict = status.conflict;
+      const durableMatch = !identityConflict
+        && this.#identityMatchesDevice(device.projectKey, mergedClues, device);
       if (userConfirmed === true && !identityConflict) {
         if (endpoint.present !== true) {
           throw new DeviceModelError('device/offline', `端点 ${endpointId} 当前不可达，不能确认绑定`);
         }
-        this.#userBindings.set(keyOf(device.projectKey, endpointId), {
+        this.#userBindings.set(key, {
           deviceId: device.deviceId,
           generation: endpoint.generation,
           boundAt: moment,
         });
+      } else if (identityConflict) {
+        // 冲突状态下不保留旧的用户确认：后续复核必须重新走用户绑定。
+        this.#userBindings.delete(key);
       }
       const binding = endpoint.present !== true
         ? 'offline'
@@ -338,16 +364,16 @@ export class DeviceService {
           : userConfirmed === true || durableMatch ? 'confirmed' : 'candidate';
       const nextEvidence = userConfirmed === true && !identityConflict
         ? mergeClues(endpoint.bindingEvidence, [createBindingClue({ kind: USER_BINDING_CLUE, value: device.deviceId, source: 'user' })])
-        : mergeClues(endpoint.bindingEvidence, clues);
+        : mergedClues;
       const next = createEndpoint({
         ...endpoint,
         binding,
-        deviceId: device.deviceId,
+        deviceId: binding === 'ambiguous' ? null : device.deviceId,
         bindingEvidence: nextEvidence,
         observedAt: moment,
         source: userConfirmed === true && !identityConflict ? 'host:user-binding' : 'host:binding',
       });
-      this.#endpoints.set(keyOf(device.projectKey, endpointId), next);
+      this.#endpoints.set(key, next);
       updated.push(endpointView(next));
     }
     return { device: { ...device, identityEvidence: device.identityEvidence.map((item) => ({ ...item })) }, endpoints: updated };
@@ -373,7 +399,7 @@ export class DeviceService {
     const endpointId = stableId === null ? `serial:${sessionId}` : `serial:${stableId}`;
     const evidence = [{ kind: 'session-port', value: locator, source: 'session' }];
     if (stableId !== null) evidence.push({ kind: 'pnp', value: stableId, source: 'session' });
-    const present = session.presence !== 'offline' && session.state !== 'closed' && session.state !== 'error';
+    const present = sessionIsPresent(session);
     const key = keyOf(project, endpointId);
     // 同一端点可能被新会话重新观察到（换会话 id 重连）：把归属从旧会话移给当前会话，
     // 避免旧会话 id 之后被当成"消失"而立即把刚重连的端点再次隐式断连。
@@ -402,7 +428,8 @@ export class DeviceService {
     // N3：会话已离线/关闭/出错 → 端点保持离线并让设备投影立即失效（保留最后观测）。
     const reason = session.state === 'error'
       ? 'session-error'
-      : session.presence === 'offline' ? 'session-offline' : 'session-closed';
+      : session.presence === 'offline' ? 'session-offline'
+        : session.presence === 'ambiguous' ? 'session-ambiguous' : 'session-closed';
     this.#disconnectEndpointByKey(key, { at: moment, reason });
     return endpointView(this.#endpoints.get(key));
   }
@@ -475,7 +502,7 @@ export class DeviceService {
       disposers.push(sessions.onSessionPresence((event) => {
         const sessionId = event?.sessionId;
         if (typeof sessionId !== 'string' || sessionId === '') return;
-        if (event?.presence === 'offline' || event?.presence === 'ambiguous' || event?.presence === 'suspended') {
+        if (presenceDisconnects(event?.presence)) {
           this.handleSessionDisconnected(sessionId, {
             at: this.#now(),
             reason: typeof event.reason === 'string' && event.reason !== '' ? event.reason : `session-${event.presence}`,
@@ -715,25 +742,35 @@ export class DeviceService {
     }
     for (const endpoint of view.endpoints) {
       if (endpoint.binding !== 'confirmed') continue;
+      const key = keyOf(endpoint.projectKey, endpoint.endpointId);
       const device = this.#devices.get(keyOf(endpoint.projectKey, endpoint.deviceId));
-      const userBinding = this.#userBindings.get(keyOf(endpoint.projectKey, endpoint.endpointId));
-      const userBindingValid = userBinding !== undefined
+      // B1：用户绑定分支同样先复核端点 bindingEvidence 的冲突/多匹配。
+      const status = this.#identityStatus(endpoint.projectKey, endpoint.bindingEvidence);
+      const userBinding = this.#userBindings.get(key);
+      const userBindingValid = !status.conflict
+        && userBinding !== undefined
         && userBinding.deviceId === endpoint.deviceId
         && userBinding.generation === endpoint.generation
         && hasUserBindingEvidence(endpoint.bindingEvidence, endpoint.deviceId);
-      const valid = device !== undefined
+      const valid = device !== undefined && !status.conflict
         && (userBindingValid || this.#identityMatchesDevice(endpoint.projectKey, endpoint.bindingEvidence, device));
       if (!valid) {
         const downgraded = createEndpoint({
           ...endpoint,
-          binding: endpoint.deviceId === null ? 'ambiguous' : 'candidate',
+          binding: status.conflict ? 'ambiguous' : (endpoint.deviceId === null ? 'ambiguous' : 'candidate'),
+          ...status.conflict ? { deviceId: null } : {},
           source: 'host:control-recheck',
         });
-        this.#endpoints.set(keyOf(endpoint.projectKey, endpoint.endpointId), downgraded);
+        this.#endpoints.set(key, downgraded);
+        this.#userBindings.delete(key);
         throw new DeviceModelError(
           'device/ambiguous',
           `设备 ${deviceId} 的端点 ${endpoint.endpointId} 绑定证据复核失败，不能执行控制`,
-          { deviceId, endpointId: endpoint.endpointId, reason: 'binding-recheck-failed' },
+          {
+            deviceId,
+            endpointId: endpoint.endpointId,
+            reason: status.conflict ? 'identity-conflict' : 'binding-recheck-failed',
+          },
         );
       }
     }

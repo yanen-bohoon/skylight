@@ -1,6 +1,7 @@
 # U-新一代技术 阶段 1A：F1 身份与权限 + 1A N1/N2/N3 —— 自测记录
 
 - **任务**：新一代技术架构阶段 1A（item 100）：F1（P1）身份裁定统一入口 + 1A 评审 N1/N2/N3 与目标复核。
+- **返工第 1 轮**：独立红线评审 `review-arch-tech-stage1a` @ `d576b23`（阻断 B1 + 非阻断 M6/M7/present/观察项）；返工详情与证据见 §5。
 - **分支 / 基线**：`arch-tech-stage1a`，从 main `d62caf5`（`merge-base main HEAD` = `d62caf5af96cd79d01db86686a6f7f5527a98031`）切出。
 - **执行**：架构开发工程师（Orca 派工 `task_69be768b8984`，dispatch `ctx_487acf69514d`），2026-12-17。
 - **边界**：未改公开 41 动作、12 MCP 工具/描述（未触碰 `host/mcp-face.js` 及其 900/1200 观察）、CLI、UI、错误码族、数据格式；未新增 MCP 工具；未装工具、未碰真实设备、未安装/打包、未 push/PR；未改 1B WIP（`seasnake` / `arch-v1-batch1b`）。
@@ -139,12 +140,103 @@
 
 ---
 
-## 5. 未验证项 / 遗留
+## 5. 返工第 1 轮（评审 `d576b23`：B1 + 非阻断）
 
-- **实机全部未验证**：未接板、未打开探针、未读写真实串口、未安装 OpenOCD、未烧录；N3 的会话关闭/presence offline 用假会话与真 `SerialLogService` / `DeviceService` 验证，真实串口拔插/驱动掉线事件未在物理设备上验证。
+- **评审输入**：`deliverables/U-新一代技术-阶段1A-评审报告.md`（`review-arch-tech-stage1a` @ `d576b23`），§一 B1 与 §二 非阻断。
+- **范围**：同一分支 `arch-tech-stage1a` 追加提交；仅改 `host/device-service.js`、`test/device-hardening.test.mjs` 与本记录（生产代码只改 `device-service.js`；`app/services.mjs` 的 `attachSessionService` 行保持不动，由 M7 用例钉住）。
+
+### 6.1 B1 修复（三条用户绑定路径）
+
+| 路径 | 修复 |
+|---|---|
+| `addEndpoint`（`host/device-service.js`） | 先算 `#identityStatus(projectKey, bindingEvidence)`：**>1 个不同 `device-identity` 值，或唯一值在项目内匹配 >1 台设备** 即冲突，先于 `user-binding` 线索；冲突 → `binding:'ambiguous'`、`deviceId:null`，不再因为用户线索而跳过。 |
+| `bindDevice` | 对每个端点用 `mergeClues(端点既有 bindingEvidence, 本次 evidence)` 合并后再判 `#identityStatus`；冲突/多匹配 → `binding:'ambiguous'`、`deviceId:null`，**不再先写 confirmed**，并清除该端点的旧 `#userBindings`；唯一身份值用 `#identityMatchesDevice`（项目内唯一匹配）判 `confirmed`。 |
+| `requireControl` | 用户绑定分支 `userBindingValid` 增加 `!status.conflict` 前置；`valid` 同时要求 `!status.conflict && device`；复核失败时冲突降级为 `ambiguous`、`deviceId:null` 并抛既有 `device/ambiguous`（`details.reason='identity-conflict'`）；非冲突证据失效仍按原逻辑降级 `candidate`（reason `binding-recheck-failed`）。 |
+| 额外一致性 | `#resolveEndpointBinding` 的冲突判定也改用 `#identityStatus`（多值 + 多设备同值），先于用户绑定；持久化观察路径与三条绑定路径口径一致。 |
+
+### 6.2 R1/R2/R3 回归（修复前红 → 修复后绿）
+
+新增在 `test/device-hardening.test.mjs`：
+
+| 用例 | 修复前（当前代码上直接跑，红） | 修复后 |
+|---|---|---|
+| `R1: bindDevice(userConfirmed) cannot override an endpoint device-identity conflict` | `✖`：绑定后仍 `confirmed` / `control.allowed=true` / `requireControl` 放行（评审 B1 R1） | `✔`：绑定即 `ambiguous`、`deviceId:null`、`control.allowed=false`、`requireControl` 抛 `device/ambiguous` |
+| `R2: addEndpoint confirmed + user-binding cannot override conflicting device-identity clues` | `✖`：`addEndpoint` 返回 `confirmed` / 控制放行（评审 B1 R2） | `✔`：返回 `ambiguous`、`deviceId:null`、控制拒绝 |
+| `R3: bindDevice with a single identity value shared by two devices is ambiguous at bind time` | `✖`：`bindDevice` 返回 `confirmed`，控制前 `control.allowed=true`（评审 B1 R3） | `✔`：绑定即 `ambiguous`、`deviceId:null`、`control.allowed=false`、`requireControl` 拒绝 |
+
+独立复现（修复后）三条输出：
+
+```json
+{"case":"R1","bindBinding":"ambiguous","bindDeviceId":null,"stateBinding":"ambiguous","controlAllowed":false,"requireControl":"REJECTED:device/ambiguous/binding-ambiguous"}
+{"case":"R2","bindBinding":"ambiguous","bindDeviceId":null,"stateBinding":"ambiguous","controlAllowed":false,"requireControl":"REJECTED:device/ambiguous/binding-ambiguous"}
+{"case":"R3","bindReturned":"ambiguous","bindDeviceId":null,"stateBeforeControl":"ambiguous","controlAllowedBeforeControl":false,"requireControl":"REJECTED:device/ambiguous/binding-ambiguous"}
+```
+
+修复前红证：加入 R1/R2/R3/M6/present 用例、尚未改代码时 `node --test test/device-hardening.test.mjs` 为 **7 pass / 5 fail**，失败恰为 `R1`、`R2`、`R3`、`M6`、`N3: presence ambiguity...`；修复后同一命令 **12/12 通过**。
+
+### 6.3 M6：`requireControl` 复核绑定证据独立用例
+
+`M6: requireControl rejects and downgrades a confirmed endpoint once its identity evidence stops being unique`：
+
+- `addEndpoint` 以唯一匹配的 `device-identity` 得到 `confirmed`，观测 `probe/target` 后 `requireControl` 放行；
+- 之后新增第二台设备共享同一身份值，`requireControl` 必须拒绝（`device/ambiguous`、`details.reason='identity-conflict'`），端点降级为 `ambiguous`、`deviceId:null`，`listDevices().unboundEndpoints` 可见，`deviceState().control.allowed=false`。
+
+变异红/恢复：
+
+| 变异 | 注入 | 结果 | 恢复 |
+|---|---|---|---|
+| M6 | `requireControl` 的 `if (!valid)` → `if (false && !valid)`（复核分支不进入） | **1 红**：`✖ M6: requireControl rejects and downgrades...`，`Missing expected exception`；其余 11 过 | `cp` 还原后 `cmp` 一致，12/12 绿 |
+
+### 6.4 M7：生产组合根 `attachSessionService` 独立用例
+
+`M7: createHostServices wires session close into devices (composition root attach)`：
+
+- 经真实 `createHostServices({dataDir, logsDir, now, warn})` 组合根装配；仅将 `services.sessions.createSession` 替换为无设备假会话（不碰串口）；
+- `services.devices` 添加设备并观察该会话、用户确认、观测 `probe/target`，确认 `confirmed`；
+- `services.sessions.close(...)` 后断言设备 `binding:'offline'`、全部端点 offline、控制拒绝、`target` 轴 unknown。
+
+变异红/恢复：
+
+| 变异 | 注入 | 结果 | 恢复 |
+|---|---|---|---|
+| M7 | 删除 `app/services.mjs` 的 `devices.attachSessionService(serial);` | **1 红**：`✖ M7: createHostServices wires session close into devices...`，`组合根未接 attachSessionService 时这里仍是 confirmed`（实际 `confirmed`，期望 `offline`）；其余 11 过 | `cp` 还原后 `cmp` 一致，12/12 绿 |
+
+### 6.5 present 口径统一（评审非阻断 §2-3）
+
+`host/device-service.js` 新增共享判据：
+
+```js
+const DISCONNECTING_PRESENCES = Object.freeze(['offline', 'ambiguous']);
+const presenceDisconnects = (presence) => DISCONNECTING_PRESENCES.includes(presence);
+const sessionIsPresent = (session) => !presenceDisconnects(session?.presence)
+  && session?.state !== 'closed' && session?.state !== 'error';
+```
+
+- `observeSession`（名单同步）与 `attachSessionService`（事件接线）都使用同一判据；不再一条路把 `ambiguous|suspended` 都当断连、另一条只认 `offline`。
+- 语义理由：`offline` 明确掉线；`ambiguous` 表示端口目录无法唯一匹配，不能据此确认设备身份，控制必须失效；`suspended`（flashing/resuming）只是烧录窗口挂起，设备仍在，不能误报离线。
+- 新用例 `N3: presence ambiguity disconnects the device, suspended is still present (list-sync口径)`：`ambiguous` → 端点 offline、六轴 `session-ambiguous` 失效；`suspended` → 端点保持 present、绑定 `confirmed`、`target=reachable`。修复前该用例红（ambiguous 仍 confirmed），修复后绿。
+
+### 6.6 观察项（不改）
+
+- `app/main.mjs:355` `recordAudit` 仍硬编码 `{kind:'shell', pid: process.pid}`（既有代码，本批未触碰）。当前 `host.shutdown` 只可能由验证后的 root shell 触发，故现有路径与人类身份一致；若以后增加非人类关闭入口，需要改为传入 verified identity。**本批仅登记，不修改。**
+
+### 6.7 返工后全量数字与 delta
+
+- **命令**（同前，带 `GIT_DIR` / `GIT_WORK_TREE`）：`npm test`。
+- **本次返工后**：**1786 tests / 1769 pass / 7 fail / 10 skipped**（约 306s，`EXIT=1` 由既有 7 红导致）。
+- **上一轮返工前（`1f60df9`）**：1780 / 1763 / 7 / 10 → delta **+6 / +6 / 0 / 0**（新增 R1、R2、R3、M6、present、M7 六个用例）。
+- **main 基线（阶段 0）**：1766 / 1749 / 7 / 10 → 累计 delta **+20 / +20 / 0 / 0**。
+- **7 红名单不变**：`ensure-electron` 4、`host-composition` 2、`intermittent-tools` 1（逐条与 §4 相同）。
+- **定向**：`node --test test/device-model.test.mjs test/device-actions.test.mjs test/device-hardening.test.mjs` → **36/36**；`node --test test/device-hardening.test.mjs` → **12/12**；编码守卫在带 `GIT_DIR`/`GIT_WORK_TREE` 的全量中 6/6 绿。
+- **工作区**：返工提交前 `git status --short` 仅本返工文件；`git merge-base main HEAD` 仍为 `d62caf5`；未 push/PR。
+
+
+## 6. 未验证项 / 遗留
+
+- **实机全部未验证**：未接板、未打开探针、未读写真实串口、未安装 OpenOCD、未烧录；N3 的会话关闭/presence offline 用假会话与真 `SerialLogService` / `DeviceService` 验证，真实串口拔插/驱动掉线事件未在物理设备上验证。M7 的 `createHostServices` 组合根用例只替换了 `sessions.createSession` 为假会话，未走真实 `serialport` 传输。
 - **真实 Electron 壳关闭链路未端到端验证**：`host.shutdown` 的 root shell 路径通过 dispatcher + `createHostShutdown` + 组合根测试验证；未启动真实 Electron 窗口执行点关闭按钮。`shell/main.mjs` 仍通过 root token + `client.kind:'shell'` 调 `/rpc`，按设计解析为 root shell 人类身份。
 - **身份不一致的更强审计策略**：当前项目令牌伪报 shell 被降级为登记 kind（agent 路由/能力）并按 verified actor/kind 审计，不给人类能力；未额外新增“身份冲突”独立审计行（保持 12 字段审计格式与错误码族不变）。项目令牌登记 kind 为 `shell` 的非法记录在 dispatcher 被拒 `host/unauthorized`（`/client/register` 本来就只允许 mcp/cli）。若后续需要“每次 body.kind 与记录不一致都拒绝并落专门审计行”，需先评审审计格式/错误码扩展。
 - **目标复核范围**：`requireControl` 复核 `target` 轴 `reachable` 与 confirmed 证据/代次；未强制 `probe`/`interface` 轴（按任务卡“target 可达性”口径）；后续接真实控制动作前可按批次 2 需要扩展。
 - **900/1200 MCP 描述预算观察（阶段 0 O1）**：本批未改 `host/mcp-face.js`，留待后续。
 - **1B WIP / 安装版**：未触碰 `seasnake`/`arch-v1-batch1b` 与安装版；未打包。
-- **变异测试边界**：变异红证针对新增用例与定向文件，未对全量 1780 项逐项变异。
+- **变异测试边界**：变异红证针对新增用例与定向文件（B1 修复前红 + M6/M7 返工变异），未对全量 1786 项逐项变异。

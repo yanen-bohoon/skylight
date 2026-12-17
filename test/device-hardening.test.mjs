@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createDeviceService } from '../host/device-service.js';
 import { SerialLogService } from '../host/serial-service.js';
+import { createHostServices } from '../app/services.mjs';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 
 const PROJECT = 'project-a';
@@ -175,6 +179,158 @@ test('N2: conflicting device-identity clues or multi-device identity match resol
     at: T0,
   });
   assert.equal(bound.endpoints[0].binding, 'ambiguous');
+});
+
+/* ─────────── 返工 B1：R1/R2/R3（device-identity 冲突/多匹配不得被用户绑定绕过） ─────────── */
+
+function makeConflictService() {
+  const service = makeService();
+  service.addDevice({
+    projectKey: PROJECT,
+    deviceId: 'board-2',
+    alias: '第二块',
+    identityEvidence: [{ kind: 'device-identity', value: 'BOARD-ID-2', source: 'test', observedAt: T0 }],
+    createdAt: T0,
+  });
+  service.addDevice({
+    projectKey: PROJECT,
+    deviceId: 'board-dup-a',
+    identityEvidence: [{ kind: 'device-identity', value: 'DUP-ID', observedAt: T0 }],
+  });
+  service.addDevice({
+    projectKey: PROJECT,
+    deviceId: 'board-dup-b',
+    identityEvidence: [{ kind: 'device-identity', value: 'DUP-ID', observedAt: T0 }],
+  });
+  return service;
+}
+
+test('R1: bindDevice(userConfirmed) cannot override an endpoint device-identity conflict', () => {
+  const service = makeConflictService();
+  const observed = service.observeEndpoint({
+    projectKey: PROJECT,
+    endpointId: 'serial:R1',
+    kind: 'serial',
+    locator: 'COM11',
+    bindingEvidence: [
+      { kind: 'device-identity', value: 'BOARD-ID-1' },
+      { kind: 'device-identity', value: 'BOARD-ID-2' },
+    ],
+    present: true,
+    observedAt: T0,
+  });
+  assert.equal(observed.binding, 'ambiguous');
+  assert.equal(observed.deviceId, null);
+
+  const bound = service.bindDevice({
+    scope: SCOPE,
+    deviceId: 'board-1',
+    endpointIds: ['serial:R1'],
+    userConfirmed: true,
+    at: T0,
+  });
+  assert.equal(bound.endpoints[0].binding, 'ambiguous', '用户确认不能盖过端点既有冲突线索');
+  assert.equal(bound.endpoints[0].deviceId, null);
+  const state = service.deviceState({ scope: SCOPE, deviceId: 'board-1', now: T0 });
+  assert.equal(state.control.allowed, false);
+  assert.throws(
+    () => service.requireControl({ scope: SCOPE, deviceId: 'board-1', now: T0 }),
+    (error) => error.code === 'device/ambiguous',
+  );
+});
+
+test('R2: addEndpoint confirmed + user-binding cannot override conflicting device-identity clues', () => {
+  const service = makeConflictService();
+  const endpoint = service.addEndpoint({
+    projectKey: PROJECT,
+    endpointId: 'serial:R2',
+    kind: 'serial',
+    locator: 'COM12',
+    binding: 'confirmed',
+    deviceId: 'board-1',
+    bindingEvidence: [
+      { kind: 'user-binding', value: 'board-1', source: 'user' },
+      { kind: 'device-identity', value: 'BOARD-ID-1' },
+      { kind: 'device-identity', value: 'BOARD-ID-2' },
+    ],
+    present: true,
+    observedAt: T0,
+  });
+  assert.equal(endpoint.binding, 'ambiguous', '先判冲突，再判用户绑定线索');
+  assert.equal(endpoint.deviceId, null);
+  const state = service.deviceState({ scope: SCOPE, deviceId: 'board-1', now: T0 });
+  assert.equal(state.control.allowed, false);
+  assert.throws(
+    () => service.requireControl({ scope: SCOPE, deviceId: 'board-1', now: T0 }),
+    (error) => error.code === 'device/ambiguous',
+  );
+});
+
+test('R3: bindDevice with a single identity value shared by two devices is ambiguous at bind time', () => {
+  const service = makeConflictService();
+  service.addEndpoint({
+    projectKey: PROJECT,
+    endpointId: 'serial:R3',
+    kind: 'serial',
+    locator: 'COM13',
+    binding: 'candidate',
+    deviceId: null,
+    bindingEvidence: [{ kind: 'session-port', value: 'COM13' }],
+    present: true,
+    observedAt: T0,
+  });
+  const bound = service.bindDevice({
+    scope: SCOPE,
+    deviceId: 'board-dup-a',
+    endpointIds: ['serial:R3'],
+    evidence: [{ kind: 'device-identity', value: 'DUP-ID' }],
+    at: T0,
+  });
+  assert.equal(bound.endpoints[0].binding, 'ambiguous', '多台设备共享同一身份值必须在绑定时就 ambiguous');
+  assert.equal(bound.endpoints[0].deviceId, null);
+  const beforeControl = service.deviceState({ scope: SCOPE, deviceId: 'board-dup-a', now: T0 });
+  assert.equal(beforeControl.control.allowed, false, '不能先写 confirmed 再等 requireControl 降级');
+  assert.throws(
+    () => service.requireControl({ scope: SCOPE, deviceId: 'board-dup-a', now: T0 }),
+    (error) => error.code === 'device/ambiguous',
+  );
+});
+
+/* ─────────────────────────── M6：requireControl 复核绑定证据 ─────────────────────────── */
+
+test('M6: requireControl rejects and downgrades a confirmed endpoint once its identity evidence stops being unique', () => {
+  const service = makeService();
+  const endpoint = service.addEndpoint({
+    projectKey: PROJECT,
+    endpointId: 'serial:M6',
+    kind: 'serial',
+    locator: 'COM14',
+    binding: 'confirmed',
+    deviceId: 'board-1',
+    bindingEvidence: [{ kind: 'device-identity', value: 'BOARD-ID-1' }],
+    present: true,
+    observedAt: T0,
+  });
+  assert.equal(endpoint.binding, 'confirmed');
+  observeHealthyAxes(service);
+  assert.equal(service.requireControl({ scope: SCOPE, deviceId: 'board-1', now: T0 }).binding, 'confirmed');
+
+  // 第二台设备后来出现并共享同一身份值：confirmed 的证据不再唯一。
+  service.addDevice({
+    projectKey: PROJECT,
+    deviceId: 'board-shadow',
+    identityEvidence: [{ kind: 'device-identity', value: 'BOARD-ID-1', observedAt: T0 }],
+  });
+  assert.throws(
+    () => service.requireControl({ scope: SCOPE, deviceId: 'board-1', now: T0 }),
+    (error) => error.code === 'device/ambiguous' && error.details?.reason === 'identity-conflict',
+  );
+  const listed = service.listDevices({ scope: SCOPE, now: T0 });
+  const downgraded = listed.unboundEndpoints.find((item) => item.endpointId === 'serial:M6');
+  assert.ok(downgraded, '复核失败后端点应降级为未绑定');
+  assert.equal(downgraded.binding, 'ambiguous');
+  assert.equal(downgraded.deviceId, null);
+  assert.equal(service.deviceState({ scope: SCOPE, deviceId: 'board-1', now: T0 }).control.allowed, false);
 });
 
 /* ─────────────────────────── N3：隐式断连 + requireControl 复核 ─────────────────────────── */
@@ -455,4 +611,105 @@ test('N3: serial presence offline event (session still listed) implicitly discon
   assert.equal(state.axes.target.lastObservation.value, 'reachable');
   await serial.close(opened.getInfo().id, { scope: GLOBAL_SCOPE });
   await serial.dispose();
+});
+
+/* ─────────── 返工非阻断：present 口径统一（ambiguous 断开、suspended 保持在线） ─────────── */
+
+test('N3: presence ambiguity disconnects the device, suspended is still present (list-sync口径)', () => {
+  const online = { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A', state: 'open', presence: 'online' };
+  const service = makeService();
+  service.observeSession({ projectKey: PROJECT, session: online, at: T0 });
+  service.bindDevice({
+    scope: SCOPE,
+    deviceId: 'board-1',
+    endpointIds: ['serial:PNP-A'],
+    userConfirmed: true,
+    at: T0,
+  });
+  observeHealthyAxes(service);
+
+  const ambiguous = service.deviceState({
+    scope: SCOPE,
+    deviceId: 'board-1',
+    sessions: [{ ...online, presence: 'ambiguous' }],
+    now: T0 + 100,
+  });
+  assert.equal(ambiguous.binding, 'offline');
+  assert.equal(ambiguous.control.allowed, false);
+  assert.equal(ambiguous.axes.target.value, 'unknown');
+  assert.equal(ambiguous.axes.target.unavailableReason, 'session-ambiguous');
+  assert.ok(ambiguous.endpoints.every((endpoint) => endpoint.present === false && endpoint.binding === 'offline'));
+
+  const suspendedService = makeService();
+  suspendedService.observeSession({ projectKey: PROJECT, session: online, at: T0 });
+  suspendedService.bindDevice({
+    scope: SCOPE,
+    deviceId: 'board-1',
+    endpointIds: ['serial:PNP-A'],
+    userConfirmed: true,
+    at: T0,
+  });
+  observeHealthyAxes(suspendedService);
+  const suspended = suspendedService.deviceState({
+    scope: SCOPE,
+    deviceId: 'board-1',
+    sessions: [{ ...online, presence: 'suspended' }],
+    now: T0 + 100,
+  });
+  assert.equal(suspended.binding, 'confirmed', 'flashing/resuming 的 suspended 不是断连');
+  assert.equal(suspended.control.allowed, true);
+  assert.equal(suspended.endpoints[0].present, true);
+  assert.equal(suspended.axes.target.value, 'reachable');
+});
+
+/* ─────────── 返工 M7：生产组合根真的把会话关闭事件接到设备模型 ─────────── */
+
+test('M7: createHostServices wires session close into devices (composition root attach)', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'device-composition-'));
+  let services = null;
+  try {
+    services = createHostServices({
+      dataDir: path.join(root, 'data'),
+      logsDir: path.join(root, 'logs'),
+      now: () => T0,
+      warn: () => {},
+    });
+    services.sessions.createSession = (options) => new CollectingSession(options);
+    services.devices.addDevice({
+      projectKey: PROJECT,
+      deviceId: 'board-1',
+      alias: 'NUCLEO',
+      identityEvidence: [{ kind: 'device-identity', value: 'BOARD-ID-1', source: 'test', observedAt: T0 }],
+      createdAt: T0,
+    });
+
+    const opened = await services.sessions.open({
+      path: 'COM-COMP',
+      baudRate: 115200,
+      stableId: 'PNP-COMP',
+      projectKey: PROJECT,
+    });
+    const listed = services.sessions.listSessions({ scope: GLOBAL_SCOPE });
+    services.devices.observeSession({ projectKey: PROJECT, session: listed[0], at: T0 });
+    services.devices.bindDevice({
+      scope: SCOPE,
+      deviceId: 'board-1',
+      endpointIds: ['serial:PNP-COMP'],
+      userConfirmed: true,
+      at: T0,
+    });
+    observeHealthyAxes(services.devices);
+    assert.equal(services.devices.deviceState({ scope: SCOPE, deviceId: 'board-1', now: T0 }).binding, 'confirmed');
+
+    await services.sessions.close(opened.getInfo().id, { scope: GLOBAL_SCOPE });
+
+    const state = services.devices.deviceState({ scope: SCOPE, deviceId: 'board-1', now: T0 });
+    assert.equal(state.binding, 'offline', '组合根未接 attachSessionService 时这里仍是 confirmed');
+    assert.equal(state.control.allowed, false);
+    assert.ok(state.endpoints.every((endpoint) => endpoint.present === false && endpoint.binding === 'offline'));
+    assert.equal(state.axes.target.value, 'unknown');
+  } finally {
+    await services?.dispose?.();
+    await rm(root, { recursive: true, force: true });
+  }
 });
