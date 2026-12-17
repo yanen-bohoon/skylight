@@ -40,5 +40,18 @@ export function actionHarness({ services = {}, bindings = {}, rootToken = ROOT_T
     { token: options.token ?? clientRegistry.rootToken },
   );
 
-  return { clients: clientRegistry, dispatcher, tokenForProject, call };
+  /**
+   * Host 内部动作（批次 1A `devices.*` / `runs.*`）：同一分派器、同一令牌/信封，
+   * 但不经过 `/rpc` 的公开动作表。
+   */
+  const callInternal = (action, params = {}, options = {}) => dispatcher.dispatchInternal(
+    {
+      action,
+      params,
+      client: { kind: 'shell', pid: 1, ...(options.client ?? {}) },
+    },
+    { token: options.token ?? clientRegistry.rootToken },
+  );
+
+  return { clients: clientRegistry, dispatcher, tokenForProject, call, callInternal };
 }

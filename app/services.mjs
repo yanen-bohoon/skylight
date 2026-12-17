@@ -16,6 +16,7 @@ import { resolveRawLogSettings } from '../host/raw-log.js';
 import { listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { HostAuditLog } from '../host/host-audit.js';
+import { createDeviceService } from '../host/device-service.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -190,6 +191,10 @@ export function createHostServices({
   //    `session/scope-required` 由动作层先拒，未接线/参数错都不写——审计只记"真发生过的动作"。
   const hostAudit = new HostAuditLog({ documentStore: storage.hostAudit, now });
 
+  // ⑥ 批次 1A：最小设备/端点/运行目录。内部动作（devices.* / runs.*）从这里取模型；
+  //    不新增 MCP 工具，也不改变 41 个公开动作。
+  const devices = createDeviceService({ now });
+
   return {
     sessions: serial,
     ssh,
@@ -199,6 +204,7 @@ export function createHostServices({
     catalog: portCatalog,
     flash,
     audit: hostAudit,
+    devices,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {

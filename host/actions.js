@@ -69,6 +69,9 @@ import {
   GUARD_BLOCKED_CODE,
   GUARD_HINT,
 } from './ssh-guard-audit.js';
+// 批次 1A：Host 内部动作（devices.*/runs.*）。它们不在 41 个公开动作里，也不进 MCP；
+// 只经 dispatchInternal 走同一套令牌/参数/信封管线。
+import { INTERNAL_ACTION_PARAMS, INTERNAL_ROWS } from './device-actions.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -713,6 +716,23 @@ const BOUND = Object.entries({ HOST: ROWS_HOST, SESSIONS: ROWS_SESSIONS, SERIAL:
 
 if (BOUND.length !== ACTION_LIST.length) {
   throw new TypeError(`host/actions.js 的登记表有 ${BOUND.length} 行，protocol.js 有 ${ACTION_LIST.length} 个动作`);
+}
+
+/**
+ * Host 内部动作（批次 1A）：名字不在 `ACTION_LIST` 里，也不对 MCP 公开。
+ *
+ * 与公开动作共用分派器（令牌 → 参数 → 作用域 → 处理器 → 信封），但只有显式调用
+ * `dispatchInternal()` 才可达；`dispatch()` 的登记表仍恰好是 41 个公开动作。
+ */
+const INTERNAL_BOUND = new Map(INTERNAL_ROWS.map((row) => [row.action, row]));
+
+for (const action of INTERNAL_BOUND.keys()) {
+  if (ACTION_LIST.includes(action)) {
+    throw new TypeError(`内部动作 ${action} 不能同时出现在公开动作表里`);
+  }
+}
+if (INTERNAL_BOUND.size !== INTERNAL_ROWS.length) {
+  throw new TypeError('host/device-actions.js 的内部动作名重复');
 }
 
 /** 41 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
@@ -1949,8 +1969,11 @@ export function createActionDispatcher({
    *
    * `options.token` 来自 `clientTokenOf(req)`（`/rpc` 取请求头、`/events` 取 `?token=`），是
    * **只提取不校验**的原始串；这里不缓存它，也不把解析结果存到任何模块级变量上。
+   *
+   * `registry` 决定这次查哪张登记表：公开的 41 个动作（`dispatch`）或 Host 内部动作
+   * （`dispatchInternal`）。两条路共用同一套令牌/参数/作用域/信封，不各自实现一遍。
    */
-  async function dispatch(body, { token } = {}) {
+  async function runRequest(body, { token } = {}, registry, { internal = false } = {}) {
     const request = isPlainObject(body) ? body : {};
     const client = isPlainObject(request.client) ? request.client : {};
 
@@ -1966,8 +1989,10 @@ export function createActionDispatcher({
     }
 
     // ③ 41 个之外的请求是主机侧的问题，不是参数错。
-    const row = typeof request.action === 'string' ? rows.get(request.action) : undefined;
-    if (row === undefined) return failure(INTERNAL, `未知动作 ${String(request.action)}`);
+    const row = typeof request.action === 'string' ? registry.get(request.action) : undefined;
+    if (row === undefined) {
+      return failure(INTERNAL, `${internal === true ? '未知内部动作' : '未知动作'} ${String(request.action)}`);
+    }
 
     // ④ 参数形状：只有一个码（B1）。Δ1 的级别白名单在这里，所以 `level:'session'` 先报形状错，
     //    不会被越权码盖住（"显式拒绝"与"级别不对"是两件事，壳要能分开排查）。
@@ -2016,14 +2041,33 @@ export function createActionDispatcher({
     }
   }
 
+  /** 公开动作面：登记表恰好是 `protocol.js` 的 41 个名字。 */
+  function dispatch(body, options = {}) {
+    return runRequest(body, options, rows);
+  }
+
+  /**
+   * Host 内部动作面（批次 1A）：`devices.*` / `runs.*`。
+   *
+   * 不在 `/rpc`、不在 MCP、不计入 41；仅供主机内部/脱机夹具经同一分派管线调用。
+   */
+  function dispatchInternal(body, options = {}) {
+    return runRequest(body, options, INTERNAL_BOUND, { internal: true });
+  }
+
   return {
     dispatch,
+    dispatchInternal,
     /** 登记表（41 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
     actions: () => [...rows.keys()],
     /** 参数表（与 §4.4 一一对应的那张冻结表，同一个引用）。 */
     params: () => ACTION_PARAMS,
     actionFor: (action) => (rows.has(action) ? ACTION_PARAMS[action] : undefined),
     handlerFor: (action) => rows.get(action)?.run ?? undefined,
+    /** 内部动作名（不在公开动作表里；MCP 面看不到）。 */
+    internalActions: () => [...INTERNAL_BOUND.keys()],
+    internalParams: () => INTERNAL_ACTION_PARAMS,
+    internalActionFor: (action) => (INTERNAL_BOUND.has(action) ? INTERNAL_ACTION_PARAMS[action] : undefined),
   };
 }
 
