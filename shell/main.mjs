@@ -506,6 +506,23 @@ export function createShellHost({
 export const EVENTS_SINCE = 0;
 
 /**
+ * 主进程往渲染层送帧的统一出口。窗口关闭/重载后 WebContents 已经销毁，`send` 会同步抛
+ * `TypeError: Object has been destroyed`；主进程没有窗口级异常兜底，一抛就弹未捕获异常框
+ * 并拖住退出。先查 isDestroyed，再兜住「检查后到 send 之间刚好销毁」的竞态，返回是否送达。
+ */
+function sendToSender(sender, channel, payload) {
+  if (sender === null || typeof sender !== 'object') return false;
+  if (typeof sender.isDestroyed === 'function' && sender.isDestroyed() === true) return false;
+  if (typeof sender.send !== 'function') return false;
+  try {
+    sender.send(channel, payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 真 Electron 的壳：开窗、窗口钩子、IPC 握手。本单元不安装 Electron——缺了就抛一条说清
  * "缺什么、谁负责装"的错误，而不是一句 `MODULE_NOT_FOUND`。
  *
@@ -519,6 +536,8 @@ export async function createElectronShell({
   showConfirm,
   launchHost,
   spawnShell,
+  // 测试注入假 carrier/bridge 用；生产不传，走真实的 createHostBridge。
+  bridge = createHostBridge({}),
   warn = (message) => console.warn(message),
 } = {}) {
   const api = electron ?? await import('electron').catch(() => {
@@ -547,6 +566,74 @@ export async function createElectronShell({
     }
   };
   app.on?.('before-quit', flushStorage);
+  // 每条 skylight:subscribe 都会开一条主机 WS；订阅生命周期必须跟发送方 webContents 绑定：
+  // 窗口关闭/销毁、页面重载（主 frame 导航）、应用退出、同一通道重复订阅时都要把旧 carrier
+  // 关掉并摘掉 message/close 监听。否则主机迟到的帧/关闭帧会打到已销毁的 WebContents 上抛
+  // Object has been destroyed，或旧订阅继续往重载后的页面重复推帧。
+  const subscriptionsBySender = new Map();
+  const closeCarrier = (carrier) => {
+    try {
+      if (typeof carrier?.socket?.close === 'function') carrier.socket.close();
+      else if (typeof carrier?.close === 'function') carrier.close();
+    } catch {
+      // 连接已经断了：close 只是收尾，失败不影响退出。
+    }
+  };
+  const releaseSubscription = (sub) => {
+    if (sub.released === true) return;
+    sub.released = true;
+    const bucket = subscriptionsBySender.get(sub.sender);
+    if (bucket !== undefined) {
+      bucket.entries.delete(sub);
+      if (bucket.entries.size === 0) {
+        subscriptionsBySender.delete(sub.sender);
+        sub.sender.removeListener?.('destroyed', bucket.onDestroyed);
+        sub.sender.removeListener?.('did-start-navigation', bucket.onNavigate);
+      }
+    }
+    try {
+      sub.socket?.removeEventListener?.('message', sub.onMessage);
+      sub.socket?.removeEventListener?.('close', sub.onClose);
+    } catch {
+      // 摘监听失败也不让退出路径崩。
+    }
+    closeCarrier(sub.carrier);
+  };
+  const cleanupSender = (sender) => {
+    const bucket = subscriptionsBySender.get(sender);
+    if (bucket === undefined) return;
+    subscriptionsBySender.delete(sender);
+    sender.removeListener?.('destroyed', bucket.onDestroyed);
+    sender.removeListener?.('did-start-navigation', bucket.onNavigate);
+    const entries = [...bucket.entries];
+    bucket.entries.clear();
+    for (const sub of entries) releaseSubscription(sub);
+  };
+  const cleanupAllSubscriptions = () => {
+    for (const sender of [...subscriptionsBySender.keys()]) cleanupSender(sender);
+  };
+  const trackSender = (sender) => {
+    const existing = subscriptionsBySender.get(sender);
+    if (existing !== undefined) return existing;
+    const bucket = {
+      entries: new Set(),
+      onDestroyed: () => cleanupSender(sender),
+      onNavigate: (details, _url, _isInPlace, legacyIsMainFrame) => {
+        // Electron 44 把导航参数收进 details（第一个参数）；旧签名把 isMainFrame 放第 4 位。
+        if (details !== null && typeof details === 'object') {
+          if (details.isSameDocument === true || details.isMainFrame === false) return;
+        } else if (legacyIsMainFrame === false) {
+          return;
+        }
+        cleanupSender(sender);
+      },
+    };
+    subscriptionsBySender.set(sender, bucket);
+    sender.on?.('destroyed', bucket.onDestroyed);
+    sender.on?.('did-start-navigation', bucket.onNavigate);
+    return bucket;
+  };
+  app.on?.('before-quit', cleanupAllSubscriptions);
   let ready = null;
   let windowOpen = false;
   // `pid` 是**壳自己**的 pid（§3.2 `shell.pid`）：主机拿它认"哪个壳在看"。不是主机 pid——
@@ -563,11 +650,18 @@ export async function createElectronShell({
     showWindow: showConfirm ?? closeWithoutAsking,
     // 主机状态由壳自己记：`/events` 的 `shellPid/window` 与 `host.window.show` 的去抖都读它。
     shellStateProvider: live,
+    bridge,
     // 冒烟/测试注入用的两个口子：生产时都不给，走下面的真实现。
-    resolveHost: launchHost ?? (async () => {
+    // 注入的 launchHost 同样要把结果记进 ready——否则后面的 skylight:host / skylight:rpc /
+    // skylight:subscribe 全因 ready === null 直接返回，真实 Electron 测试走不到生产订阅路径。
+    resolveHost: launchHost === undefined ? (async () => {
       const paths = resolveLockPaths({ directory: resolveHostDirectory() });
       const found = await ensureHost({ pipe: paths.pipe, lockFile: paths.lockFile });
       if (found.ok === true) ready = found;
+      return found;
+    }) : (async () => {
+      const found = await launchHost();
+      if (found?.ok === true) ready = found;
       return found;
     }),
     spawnShell: spawnShell ?? (async () => {
@@ -594,10 +688,17 @@ export async function createElectronShell({
           sandbox: false,
         },
       });
+      // 窗口销毁后访问 `window.webContents` 本身会抛，先把引用留下来给关闭收尾用。
+      const contents = window.webContents;
       windowOpen = true;
       window.setMenuBarVisibility?.(false);
       window.once('ready-to-show', () => window.show());
-      window.on('closed', () => { windowOpen = false; });
+      window.on('closed', () => {
+        windowOpen = false;
+        // 真实 Electron 里 webContents 的 destroyed 也会来；但窗口关闭与 destroyed 的先后
+        // 不保证，两条路径任一先到都要把订阅收干净（cleanupSender 幂等）。
+        cleanupSender(contents);
+      });
       // 验收（2026-12-15）：窗口 × = 退出应用并结束主机，不弹确认。
       // 先尽力让主机收工（最多等 3s，主机没应答也照关），再放行窗口关闭；
       // 应用退出时装机的 before-quit 仍负责把待落盘的设置刷下去。
@@ -628,7 +729,18 @@ export async function createElectronShell({
         isAlive: () => window.isDestroyed?.() !== true,
         close: () => window.close(),
         // 窗口 × 需要进 P6 时，主进程序往这一头发（U29 的 `skylight:window`）。
-        events: { send: (channel, payload) => { if (!window.isDestroyed?.()) window.webContents.send(channel, payload); } },
+        events: {
+          send: (channel, payload) => {
+            if (window.isDestroyed?.() === true) return false;
+            let contents;
+            try {
+              contents = window.webContents;
+            } catch {
+              return false;
+            }
+            return sendToSender(contents, channel, payload);
+          },
+        },
       };
     }),
   });
@@ -665,16 +777,39 @@ export async function createElectronShell({
   /** `/events` 与两条数据面流：主进程连，帧按文本转给 preload（接缝只认 DOM 的字符串帧）。 */
   ipcMain.on('skylight:subscribe', (event, request) => {
     if (ready === null || request === null || typeof request !== 'object') return;
-    const bound = createHostBridge({ url: ready.url, token: ready.token }).connect({ url: ready.url, token: ready.token });
+    const sender = event?.sender;
+    if (sender === null || typeof sender !== 'object') return;
+    if (typeof sender.isDestroyed === 'function' && sender.isDestroyed() === true) return;
+    const bound = bridge.connect({ url: ready.url, token: ready.token });
     const channel = request.kind === 'stream' ? `skylight:stream:${request.sessionId ?? ''}` : 'skylight:events';
+    // 同一 sender + 同一通道只保留最新一条：页面重载后 preload 会重新订阅，旧连接必须
+    // 在这里断掉，否则旧连接还会往重载后的页面推帧（重复/串台）。
+    const existing = subscriptionsBySender.get(sender);
+    if (existing !== undefined) {
+      for (const sub of [...existing.entries]) {
+        if (sub.channel === channel) releaseSubscription(sub);
+      }
+    }
     // 渲染层只带 `{client:'shell'}`；`shellPid/window` 是壳主进程的状态（§3.2），必须在这里
     // 合并进去——否则主机只看到一条普通连接，`host.status.host.shell.windowOpen` 永远是 false。
     const query = { ...shell.eventsQuery(), ...(request.query ?? {}) };
     const carrier = request.kind === 'stream'
       ? bound.stream({ sessionId: request.sessionId, transport: request.transport, query: request.query })
       : bound.events({ since: request.since ?? EVENTS_SINCE, query });
-    carrier.socket.addEventListener('message', (frame) => event.sender.send(channel, frame.data));
-    carrier.socket.addEventListener('close', (frame) => event.sender.send(channel, { close: true, code: frame.code }));
+    const socket = carrier.socket;
+    const sub = { sender, channel, carrier, socket, onMessage: null, onClose: null, released: false };
+    sub.onMessage = (frame) => {
+      // 发送前先过 helper；sender 已销毁就顺手收尾，别让一条死订阅继续占着主机事件流。
+      if (sendToSender(sender, channel, frame.data) !== true) releaseSubscription(sub);
+    };
+    sub.onClose = (frame) => {
+      sendToSender(sender, channel, { close: true, code: frame?.code });
+      releaseSubscription(sub);
+    };
+    const bucket = trackSender(sender);
+    bucket.entries.add(sub);
+    socket.addEventListener('message', sub.onMessage);
+    socket.addEventListener('close', sub.onClose);
   });
 
   // item 82：开发期热加载只在 `app.isPackaged === false` 且带 `--dev`（`npm run dev`）时挂
@@ -719,11 +854,8 @@ export async function deliverHostFailure(shell, error) {
     message: typeof error?.message === 'string' ? error.message : String(error?.message ?? ''),
   });
   const send = () => {
-    try {
-      webContents.send(HOST_FAILED_CHANNEL, payload);
-    } catch {
-      // 窗口在加载完成前被关掉：没有 P12 可画，也不该让主进程崩。
-    }
+    // 窗口在加载完成前被关掉：没有 P12 可画，也不该让主进程崩。
+    sendToSender(webContents, HOST_FAILED_CHANNEL, payload);
   };
   if (typeof webContents.isLoading === 'function' && webContents.isLoading() === true) {
     webContents.once('did-finish-load', send);
@@ -742,8 +874,13 @@ export async function deliverHostFailure(shell, error) {
  * `ready`，而 createElectronShell 内部 `await app.whenReady()`——两边互等，死锁。`.then`
  * 让模块求值立刻结束，ready 才发得出来。被测试/其它 Node 模块 import 时（没有 electron）
  * 这个分支不成立，保持零副作用。
+ *
+ * 真实 Electron 集成测试会在主进程里 import 本模块、自己注入 launchHost 调
+ * `createElectronShell`；`SKYLIGHT_SHELL_NO_AUTOSTART=1` 让这次 import 不按生产入口自启，
+ * 否则测试一加载就会去发现/拉起真主机。生产启动（含打包版）不设这个变量。
  */
-if (process.versions.electron !== undefined && process.type === 'browser') {
+if (process.env.SKYLIGHT_SHELL_NO_AUTOSTART !== '1'
+  && process.versions.electron !== undefined && process.type === 'browser') {
   void createElectronShell({ argv: process.argv }).catch((error) => {
     console.error(`[shell] 启动失败：${error?.stack ?? error}`);
     process.exitCode = 1;
