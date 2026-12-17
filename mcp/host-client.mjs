@@ -7,8 +7,20 @@
  * （MCP 面自己的稳定码）与本层自己的 `cli/` 族；主机回的码一律原样透传（代理不再另判前缀），
  * `cli/*` 既不进主机、也不进 MCP 面。
  */
-import { ENDPOINTS, TOKEN_HEADER } from '../host/protocol.js';
-import { errorMessage, failure, serviceErrorCode } from '../host/operation-result.js';
+import {
+  ENDPOINTS,
+  OPERATION_DEADLINE_HEADER,
+  OPERATION_ID_HEADER,
+  TIMEOUTS,
+  TOKEN_HEADER,
+} from '../host/protocol.js';
+import {
+  cancelledResult,
+  deadlineExceededResult,
+  errorMessage,
+  failure,
+  serviceErrorCode,
+} from '../host/operation-result.js';
 
 /** MCP 面自己的两个稳定码（§4.7 错误映射表）：只在本层"自己造码"时用得上。 */
 export const HOST_CODES = Object.freeze(['host-not-running', 'host-launch-failed']);
@@ -49,19 +61,55 @@ function errorOf(payload, fallbackMessage) {
 }
 
 /**
- * 一次 POST。两种结果：`response`（拿到了 JSON 对象）与 `unreachable`（连不上或答非所问）。
+ * 一次 POST。四种结果：`response`（拿到了 JSON 对象）、`unreachable`（连不上或答非所问）、
+ * `cancelled`（调用方 signal 中止）、`deadline`（本层等待期限到点）。
  *
- * @returns {Promise<{ kind: 'response', status: number, payload: object } | { kind: 'unreachable', message: string, code?: string }>}
+ * F2：每次请求都自带一个明确期限（`AbortSignal.timeout`），并可选叠加调用方 signal；
+ * 后者用于 MCP `notifications/cancelled` 一路传到 HTTP。操作号/期限随请求头走，信封不动。
+ *
+ * @returns {Promise<
+ *   { kind: 'response', status: number, payload: object }
+ *   | { kind: 'unreachable', message: string, code?: string }
+ *   | { kind: 'cancelled', message: string }
+ *   | { kind: 'deadline', message: string }
+ * >}
  */
-async function postJson(fetchImpl, url, pathname, { token, body }) {
+async function postJson(fetchImpl, url, pathname, {
+  token,
+  body,
+  signal = null,
+  operationId = undefined,
+  deadlineAt = undefined,
+  deadlineMs = TIMEOUTS.RPC_DEADLINE_MS,
+} = {}) {
+  const headers = { 'content-type': 'application/json', [TOKEN_HEADER]: token };
+  if (typeof operationId === 'string' && operationId !== '') headers[OPERATION_ID_HEADER] = operationId;
+  if (Number.isFinite(deadlineAt)) headers[OPERATION_DEADLINE_HEADER] = String(Math.floor(deadlineAt));
+
+  const waitMs = Number.isFinite(deadlineAt)
+    ? Math.max(1, Math.min(deadlineMs, deadlineAt - Date.now()))
+    : deadlineMs;
+  const timeoutSignal = AbortSignal.timeout(waitMs);
+  const callerSignal = signal !== null && signal !== undefined && typeof signal.addEventListener === 'function'
+    ? signal
+    : null;
+  const combined = callerSignal !== null
+    ? AbortSignal.any([callerSignal, timeoutSignal])
+    : timeoutSignal;
+
   let response;
   try {
     response = await fetchImpl(`${url}${pathname}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
+      headers,
       body: JSON.stringify(body),
+      signal: combined,
     });
   } catch (error) {
+    if (callerSignal?.aborted === true) return { kind: 'cancelled', message: 'the MCP call was cancelled' };
+    if (timeoutSignal.aborted === true) {
+      return { kind: 'deadline', message: `the MCP call exceeded its ${waitMs}ms deadline` };
+    }
     const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : undefined;
     return { kind: 'unreachable', message: errorMessage(error), ...code === undefined ? {} : { code } };
   }
@@ -82,9 +130,13 @@ async function postJson(fetchImpl, url, pathname, { token, body }) {
 }
 
 /**
- * @param {{ fetchImpl?: Function, warn?: (message: string) => void }} [options]
+ * @param {{ fetchImpl?: Function, warn?: (message: string) => void, deadlineMs?: number }} [options]
  */
-export function createHostClient({ fetchImpl = fetch, warn = () => {} } = {}) {
+export function createHostClient({
+  fetchImpl = fetch,
+  warn = () => {},
+  deadlineMs = TIMEOUTS.RPC_DEADLINE_MS,
+} = {}) {
   return Object.freeze({
     /**
      * `POST /client/register`：root token → 项目级令牌（§4.1 端点表、K3 第 5 条）。
@@ -97,7 +149,14 @@ export function createHostClient({ fetchImpl = fetch, warn = () => {} } = {}) {
       const answer = await postJson(fetchImpl, url, ENDPOINTS.CLIENT_REGISTER, {
         token: rootToken,
         body: { kind: 'mcp', project, ...agent === null ? {} : { agent }, pid },
+        deadlineMs,
+        deadlineAt: Date.now() + deadlineMs,
       });
+      if (answer.kind === 'deadline') {
+        warn(`[mcp] /client/register 期限到点：${answer.message}`);
+        return deadlineExceededResult();
+      }
+      if (answer.kind === 'cancelled') return cancelledResult({ reason: 'caller' });
       if (answer.kind === 'unreachable') {
         warn(`[mcp] /client/register 连不上：${answer.message}`);
         return unreachable(answer.code, answer.message);
@@ -116,16 +175,27 @@ export function createHostClient({ fetchImpl = fetch, warn = () => {} } = {}) {
      * 只有"连不上/回的不是契约信封"算连接失败；主机回了 `{ok:false,error}` 就是领域结果，原样
      * 交给 MCP 面映射——`host/unauthorized` 由代理据此重读发现文件（§4.7 该行）。
      *
+     * F2：`options.signal` 来自 stdio 的 `notifications/cancelled`；`operationId/deadlineAt`
+     * 可选地由调用方给（重试同号请求时才会用到）。期限缺省为 `deadlineMs`。
+     *
      * @param {{ url: string, token: string }} target
      * @param {string} action
      * @param {object} params
+     * @param {{ signal?: AbortSignal | null, operationId?: string, deadlineAt?: number }} [options]
      */
-    async rpc({ url, token }, action, params) {
+    async rpc({ url, token }, action, params, options = {}) {
+      const deadlineAt = Number.isFinite(options?.deadlineAt) ? options.deadlineAt : Date.now() + deadlineMs;
       const answer = await postJson(fetchImpl, url, ENDPOINTS.RPC, {
         token,
         // §4.1 信封；`kind:'mcp'` 只用于分类，权限仍由令牌决定（K3）。
         body: { action, params, client: { kind: 'mcp', pid: process.pid } },
+        signal: options?.signal ?? null,
+        operationId: options?.operationId,
+        deadlineAt,
+        deadlineMs,
       });
+      if (answer.kind === 'cancelled') return { kind: 'cancelled' };
+      if (answer.kind === 'deadline') return { kind: 'deadline' };
       if (answer.kind === 'unreachable') {
         warn(`[mcp] /rpc 连不上：${answer.message}`);
         return { kind: 'unreachable' };

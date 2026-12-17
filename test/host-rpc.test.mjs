@@ -40,9 +40,11 @@ test('ports.list returns the catalog ports in the action success envelope', asyn
 
   // 动作面的端口投影固定补齐 `inUse`（没有会话服务时全为 false）。
   assert.deepEqual(result, { ok: true, value: { ports: PORTS.map((port) => ({ ...port, inUse: false })) } });
-  // 动作面的 dispatcher context 没有 `signal`（`ctx.signal` 为 undefined），`peer` 固定 null：
-  // 端口枚举目前没有可取消的调用路径；需要取消能力是另一张卡，不在本轮偷偷补。
-  assert.deepEqual(observedOptions, { signal: undefined, peer: null });
+  // F2（阶段 1B）：dispatcher 的 `ctx.signal` 不再是占位 undefined——端口枚举和其他动作
+  // 拿到同一个可中止信号；`peer` 仍固定 null。取消链由 `test/operation-lifecycle.test.mjs` 覆盖。
+  assert.equal(observedOptions.peer, null);
+  assert.equal(observedOptions.signal instanceof AbortSignal, true, 'ctx.signal 必须是真实的 AbortSignal');
+  assert.equal(observedOptions.signal.aborted, false);
 });
 
 test('ports.list converts catalog failures into port/list-failed', async () => {

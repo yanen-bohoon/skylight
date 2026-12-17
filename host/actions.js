@@ -40,6 +40,8 @@ import {
 import { MAX_RAW_READ_BYTES } from './raw-log.js';
 import {
   ERROR_CODE_FAMILIES,
+  cancelledResult,
+  deadlineExceededResult,
   errorDetails,
   errorMessage,
   failure,
@@ -48,7 +50,17 @@ import {
   sessionInfo,
   sessionStats,
   SSH_TERMINAL_CODE_FAMILIES,
+  OPERATION_IN_PROGRESS_CODE,
+  OPERATION_MISMATCH_CODE,
+  OPERATION_RESULT_UNAVAILABLE_CODE,
 } from './operation-result.js';
+import {
+  OPERATION_BEGIN,
+  OPERATION_CANCEL_REASONS,
+  OPERATION_POLICIES,
+  createOperationRegistry,
+  operationDigest,
+} from './operation-registry.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
 // 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
 import { FLASH_PARAMETERS } from './flash-parameters.js';
@@ -91,6 +103,59 @@ const TOKEN_SHAPE = new RegExp(`^[A-Za-z0-9_-]{${TOKEN_LENGTH}}$`);
 
 /** 授权点只可能给这两种码：令牌不对（`host/unauthorized`）与越权（`session/scope-required`）。 */
 const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUIRED_CODE]);
+
+/**
+ * F2：取消策略按操作类别定，而不是"一刀切 abort"。
+ *
+ * - `serial.flash`：写闪存一旦开始，kill 子进程就是最坏结果；取消只记意图，工具在安全点
+ *   （写之前/等待设备时）自己决定停不停，写开始后一律让本次写完并如实报结果；
+ * - `host.shutdown`：关闭流程有自己的 60s 预算与落盘收尾，调用方断连不改变它。
+ *
+ * 其余动作（等待、读取、端口枚举、SSH exec/wait…）都用同一个可中止信号，取消后由分派器
+ * 统一折成 `session/aborted`。名字按 `ACTION_NAMES` 的下标取，不在本文件重写动作名（G4）。
+ */
+const FINISH_OPERATION_ACTIONS = Object.freeze([ACTION_NAMES.SERIAL[4], ACTION_NAMES.HOST[1]]);
+
+const operationPolicyOf = (action) => (FINISH_OPERATION_ACTIONS.includes(action)
+  ? OPERATION_POLICIES.FINISH
+  : OPERATION_POLICIES.ABORTABLE);
+
+/**
+ * 操作的归属键：作用域 + 验证后的身份。
+ *
+ * 请求号是调用方给的，不能让另一个项目/另一种身份拿同一个号查回别人的结果；归属不同
+ * 一律按"参数变化"拒绝（`session/validation-failed`），连"是否存在"都不透露。
+ */
+function operationOwnerOf(scope, identity) {
+  return [
+    scope?.level ?? '',
+    scope?.level === 'project' ? (scope?.projectKey ?? '') : '',
+    identity?.kind ?? '',
+    identity?.actor ?? '',
+  ].join('\u0000');
+}
+
+/** 调用方期限：没给就是缺省值；给得过大按主机上限截断（回环连接，时钟域相同）。 */
+function operationDeadlineOf(value, now) {
+  const limit = now() + TIMEOUTS.RPC_DEADLINE_MAX_MS;
+  if (!Number.isFinite(value)) return now() + TIMEOUTS.RPC_DEADLINE_MS;
+  return Math.min(value, limit);
+}
+
+/**
+ * 取消/期限只在**处理器自己没成功**时覆盖结果：
+ * - 处理器返回成功 = 工作真的做完了，不能因为调用方先走就谎报"已取消"；
+ * - 处理器返回失败 + 取消意图 = 调用方无法区分"被取消"与"真失败"，统一报取消终态。
+ * `finish` 类操作不覆盖：它在安全点自己收尾，结果就是驱动给的那个。
+ */
+function finalResultOf(operation, result) {
+  if (operation.policy === OPERATION_POLICIES.FINISH) return result;
+  if (operation.cancelRequested !== true || result?.ok === true) return result;
+  if (operation.deadlineExceeded === true) {
+    return deadlineExceededResult({ operationId: operation.id, deadlineAt: operation.deadlineAt });
+  }
+  return cancelledResult({ operationId: operation.id, reason: operation.cancelReason ?? OPERATION_CANCEL_REASONS.CALLER });
+}
 
 /* ─────────────────────────── 参数表的小工具 ─────────────────────────── */
 
@@ -1140,6 +1205,10 @@ export async function runSerialRead(ctx) {
   if (Number.isInteger(waitMs) && waitMs > 0 && value.lineCount === 0) {
     const deadline = startedAt + waitMs;
     while (ctx.now() < deadline) {
+      // F2：`serial.read` 的等待也是可取消的等待；不把"调用方已取消"拖到 waitMs 到点。
+      if (ctx.signal?.aborted === true) {
+        return cancelledResult({ operationId: ctx.operationId, reason: OPERATION_CANCEL_REASONS.CALLER });
+      }
       if (typeof session.getState === 'function' && ['disconnected', 'error'].includes(session.getState())) {
         return failure('session/aborted', `会话 ${sessionId} 在等待期间结束了`);
       }
@@ -1184,6 +1253,10 @@ async function runSerialFlash(ctx) {
     result = await tool.execute(ctx.params, {
       scope: ctx.scope,
       signal: ctx.signal,
+      // F2：flash 的取消是"安全点"取消。signal 对 finish 类操作不会中止（写闪存不能 kill），
+      // 工具在每次真正开写之前用 cancelRequested() 决定要不要停。
+      operationId: ctx.operationId,
+      cancelRequested: ctx.cancelRequested,
     });
   } catch (error) {
     // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
@@ -1958,13 +2031,16 @@ export function createActionDispatcher({
   services = {},
   bindings = {},
   now = Date.now,
+  operations = null,
 } = {}) {
   if (clientRegistry === null || typeof clientRegistry?.authorize !== 'function') {
     throw new TypeError('createActionDispatcher 需要 clientRegistry.authorize（唯一授权点）');
   }
   const rows = new Map(BOUND.map((row) => [row.action, row]));
+  // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
+  const operationRegistry = operations ?? createOperationRegistry({ now });
 
-  const context = (row, body, scope, client, clientRecord, identity) => ({
+  const context = (row, body, scope, client, clientRecord, identity, operation) => ({
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
     // 请求体里的 `client` 只保留展示字段（name/pid/display kind）——不得用于权限或人机守卫。
@@ -1978,6 +2054,12 @@ export function createActionDispatcher({
     services,
     bindings,
     now,
+    // F2：每个动作（含内部动作）都拿得到同一个取消上下文，不再是"处理器读 ctx.signal、
+    // 上下文却没这个字段"的占位状态。
+    operationId: operation.id,
+    signal: operation.signal,
+    deadlineAt: operation.deadlineAt,
+    cancelRequested: () => operation.cancelRequested === true,
   });
 
   /**
@@ -1992,7 +2074,9 @@ export function createActionDispatcher({
    * `registry` 决定这次查哪张登记表：公开的 41 个动作（`dispatch`）或 Host 内部动作
    * （`dispatchInternal`）。两条路共用同一套令牌/参数/作用域/信封，不各自实现一遍。
    */
-  async function runRequest(body, { token } = {}, registry, { internal = false } = {}) {
+  async function runRequest(body, options = {}, registry, { internal = false } = {}) {
+    const source = options !== null && typeof options === 'object' ? options : {};
+    const { token } = source;
     const request = isPlainObject(body) ? body : {};
     const client = isPlainObject(request.client) ? request.client : {};
 
@@ -2055,15 +2139,62 @@ export function createActionDispatcher({
     // 处理器返回的失败信封已经过 `serviceErrorCode()` 那一层包装（服务码如实透出），原样交回；
     // 一个**抛出去**的异常说明连结果都没拼出来，按 `host/internal` 报（500），不冒充领域失败。
     if (row.run === null) return unwired(row.action);
-    try {
-      const result = await row.run(context(row, request, scope, client, record, identity));
-      if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
-        return failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
-      }
-      return result;
-    } catch (error) {
-      return failure(INTERNAL, operationErrorMessage(error));
+
+    // ⑥a F2：操作登记 + 统一期限/取消信号。
+    //
+    // 登记排在鉴权、参数、作用域之后：同请求号的重试也必须重新过令牌/参数/作用域，
+    // 不能拿一个旧请求号跳过任何一道。同一请求号只登记一次（进行中或已知终态）：
+    // 参数摘要/归属不同 → 拒绝；仍在跑 → 回进行中；已终态 → 原结果重放，绝不重跑。
+    const operationId = typeof source.operationId === 'string' && source.operationId !== ''
+      ? source.operationId
+      : null;
+    const began = operationRegistry.begin({
+      id: operationId,
+      owner: operationOwnerOf(scope, identity),
+      digest: operationId === null ? null : operationDigest(request.action, request.params),
+      action: row.action,
+      deadlineAt: operationDeadlineOf(source.deadlineAt, now),
+      externalSignal: source.signal ?? null,
+      policy: operationPolicyOf(row.action),
+    });
+    if (began.kind === OPERATION_BEGIN.MISMATCH) {
+      return failure(
+        OPERATION_MISMATCH_CODE,
+        `operation ${operationId ?? ''} was already used with different parameters or by another caller`,
+        { details: { operationId, reason: 'operation-mismatch' } },
+      );
     }
+    if (began.kind === OPERATION_BEGIN.IN_PROGRESS) {
+      return failure(
+        OPERATION_IN_PROGRESS_CODE,
+        `operation ${operationId ?? ''} is still in progress`,
+        { details: { operationId, reason: 'operation-in-progress' } },
+      );
+    }
+    if (began.kind === OPERATION_BEGIN.REPLAY) {
+      if (began.oversize === true) {
+        return failure(
+          OPERATION_RESULT_UNAVAILABLE_CODE,
+          `operation ${operationId ?? ''} finished, but its result is too large to replay`,
+        );
+      }
+      return began.result;
+    }
+    const operation = began.operation;
+
+    // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
+    let result;
+    try {
+      result = await row.run(context(row, request, scope, client, record, identity, operation));
+      if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
+        result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
+      }
+    } catch (error) {
+      result = failure(INTERNAL, operationErrorMessage(error));
+    }
+    const finalResult = finalResultOf(operation, result);
+    operation.settle(finalResult);
+    return finalResult;
   }
 
   /** 公开动作面：登记表恰好是 `protocol.js` 的 41 个名字。 */
@@ -2093,6 +2224,8 @@ export function createActionDispatcher({
     internalActions: () => [...INTERNAL_BOUND.keys()],
     internalParams: () => INTERNAL_ACTION_PARAMS,
     internalActionFor: (action) => (INTERNAL_BOUND.has(action) ? INTERNAL_ACTION_PARAMS[action] : undefined),
+    /** F2 诊断：进行中/保留终态/仍然挂着的计时器与外部信号监听（取消后应回零）。 */
+    operationStats: () => operationRegistry.stats(),
   };
 }
 

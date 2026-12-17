@@ -1702,9 +1702,13 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
 
   assert.equal(tool.calls.length, 1, '一次 serial.flash = 恰好一次 execute');
   assert.deepEqual(tool.calls[0].args, params, 'params 必须逐字交给 execute（不补、不改、不丢字段）');
-  // 分派器加的只有作用域与取消信号：契约字段之外的东西走第二个参数，不混进 params。
-  assert.deepEqual(Object.keys(tool.calls[0].exec).sort(), ['scope', 'signal']);
+  // 分派器加的只有作用域与取消上下文：契约字段之外的东西走第二个参数，不混进 params。
+  // F2 之后第二个参数 = `{scope, signal, operationId, cancelRequested}`；取消意图是函数，
+  // 由 flash-tool 在安全点查询，而不是把请求体字段塞进 params。
+  assert.deepEqual(Object.keys(tool.calls[0].exec).sort(), ['cancelRequested', 'operationId', 'scope', 'signal']);
   assert.equal(tool.calls[0].exec.scope.level, 'global', 'root token（壳）是 global 作用域');
+  assert.equal(typeof tool.calls[0].exec.cancelRequested, 'function');
+  assert.equal(tool.calls[0].exec.cancelRequested(), false);
   // 烧录工具的信封原样回来：§4.4 的"返回"列就是「现有 flash-tool.execute 结果原样」。
   assert.deepEqual(result, { ok: true, action: 'flash', echo: params });
 

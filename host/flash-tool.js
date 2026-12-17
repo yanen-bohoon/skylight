@@ -1,7 +1,14 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { ERROR_CODE_FAMILIES, failure, serviceErrorCode, sessionState, executionScope } from './operation-result.js';
+import {
+  ERROR_CODE_FAMILIES,
+  cancelledResult,
+  failure,
+  serviceErrorCode,
+  sessionState,
+  executionScope,
+} from './operation-result.js';
 import { DEVICE_WAIT_CODES, DEVICE_WAIT_STATUS, deviceWaitStatus } from './device-wait.js';
 import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
 import {
@@ -12,6 +19,18 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_OUTPUT_BYTES = 8 * 1024;
+/**
+ * F3：外围流式累计与内层 `defaultProcessRunner` 同口径的 64 KiB 尾巴。
+ *
+ * 内层上限只能管住"默认 runner 自己留的串"；调用方注入的 runner 通过 `onStdout`
+ * 每块回调时，外围再 `+=` 一样会随输出量增长。这里把外围也裁成同一个尾巴，
+ * 完整输出只保留在调用方的实时消费里（`onStdout` 每块照常转发）。
+ */
+const STREAM_TAIL_CHARS = 64 * 1024;
+/** 外围尾巴上限的导出只给测试断言"保存上限"；生产代码只用常量名。 */
+export { STREAM_TAIL_CHARS };
+/** 增量提取芯片字段时，单行缓冲的上限（超长无换行也不无界累积）。 */
+const PROBE_LINE_MAX_CHARS = 8 * 1024;
 const ACTION_VALUES = FLASH_ACTION_VALUES;
 
 const TOOL_DESCRIPTION = FLASH_TOOL_DESCRIPTION;
@@ -183,6 +202,87 @@ function outputTail(value) {
   };
 }
 
+/**
+ * 有界尾巴累加器（F3）：只留最后 `limit` 个字符，并记下被省略的总字符数。
+ *
+ * 单块就超过上限时直接切片，不做 `旧串 + 新块` 的一次大拼接；内存是
+ * `O(limit + 单块大小)`，不随流式输出总量增长。
+ */
+function createBoundedText(limit) {
+  let text = '';
+  let total = 0;
+  let omitted = 0;
+  return {
+    push(chunk) {
+      const value = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      if (value === '') return;
+      total += value.length;
+      if (value.length >= limit) {
+        omitted += text.length + value.length - limit;
+        text = value.slice(-limit);
+        return;
+      }
+      text += value;
+      if (text.length > limit) {
+        const drop = text.length - limit;
+        omitted += drop;
+        text = text.slice(-limit);
+      }
+    },
+    text: () => text,
+    total: () => total,
+    omitted: () => omitted,
+  };
+}
+/** F3 的尾巴累加器导出给测试直接断言上限/省略计数（生产只用 `runEsptool` 内部的实例）。 */
+export { createBoundedText };
+
+/**
+ * 芯片字段的**增量**提取（F3）。
+ *
+ * 不能等输出完再从尾巴里正则：`Chip is ...` 出现在几 MB 噪声的开头时，64 KiB 尾巴
+ * 里已经没有它了。扫描器按行推进（跨 chunk 的半行留在有界缓冲里），字段只记第一次命中，
+ * 所以"保存上限"与"解析字段不丢"两件事互不牵制。
+ */
+function createProbeFieldScanner() {
+  const fields = { chip: null, mac: null, flashSize: null };
+  let partial = '';
+  const scanLine = (line) => {
+    if (fields.chip === null) {
+      fields.chip = /Chip is\s+([^\s(]+)/i.exec(line)?.[1]
+        ?? /Chip type:\s+([^\s(]+)/i.exec(line)?.[1]
+        ?? null;
+    }
+    if (fields.mac === null) fields.mac = /MAC:\s*([0-9a-f:]{17})/i.exec(line)?.[1] ?? null;
+    if (fields.flashSize === null) fields.flashSize = /Flash size:\s*([^\r\n]+)/i.exec(line)?.[1]?.trim() ?? null;
+  };
+  return {
+    push(chunk) {
+      const value = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      if (value === '') return;
+      partial += value;
+      let newline = partial.indexOf('\n');
+      while (newline >= 0) {
+        scanLine(partial.slice(0, newline).replace(/\r$/, ''));
+        partial = partial.slice(newline + 1);
+        newline = partial.indexOf('\n');
+      }
+      // 一整行都没有换行（异常工具）：先扫一遍，再只留尾部等下一块。
+      if (partial.length > PROBE_LINE_MAX_CHARS) {
+        scanLine(partial);
+        partial = partial.slice(-PROBE_LINE_MAX_CHARS);
+      }
+    },
+    finish() {
+      if (partial !== '') {
+        scanLine(partial);
+        partial = '';
+      }
+      return { chip: fields.chip, mac: fields.mac, flashSize: fields.flashSize };
+    },
+  };
+}
+
 function commandPreview(chip, port, baudRate, verify, offset, firmwarePath) {
   return [
     'python',
@@ -271,23 +371,26 @@ function resultIsDeviceLost(result) {
   return isDeviceLostOutput(`${result.stdout ?? ''}\n${result.stderr ?? ''}`);
 }
 
-async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr }) {
+async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe }) {
   let stdoutStreamed = false;
   let stderrStreamed = false;
-  let streamedStdout = '';
-  let streamedStderr = '';
+  // F3：外围只留与内层同口径的 64 KiB 尾巴；完整块只实时转发，不再无界拼接。
+  const streamedStdout = createBoundedText(STREAM_TAIL_CHARS);
+  const streamedStderr = createBoundedText(STREAM_TAIL_CHARS);
   const options = {
     signal,
     timeoutMs,
     shell: false,
     onStdout: (text) => {
       stdoutStreamed = true;
-      streamedStdout += String(text ?? '');
+      streamedStdout.push(text);
+      observe?.(text);
       onStdout?.(text);
     },
     onStderr: (text) => {
       stderrStreamed = true;
-      streamedStderr += String(text ?? '');
+      streamedStderr.push(text);
+      observe?.(text);
       onStderr?.(text);
     },
   };
@@ -296,9 +399,18 @@ async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs
       ? await processRunner(esptool.command, [...esptool.args, ...extraArgs], options)
       : await processRunner({ command: esptool.command, args: [...esptool.args, ...extraArgs], ...options });
     const result = processResult(raw);
-    if (result.stdout === '' && streamedStdout !== '') result.stdout = streamedStdout;
-    if (result.stderr === '' && streamedStderr !== '') result.stderr = streamedStderr;
-    return { ...result, stdoutStreamed, stderrStreamed };
+    // `:299–300` 的空输出回填语义不变：runner 自己没给 stdout/stderr 时，用流式尾巴补上。
+    if (result.stdout === '' && streamedStdout.text() !== '') result.stdout = streamedStdout.text();
+    if (result.stderr === '' && streamedStderr.text() !== '') result.stderr = streamedStderr.text();
+    return {
+      ...result,
+      stdoutStreamed,
+      stderrStreamed,
+      // 外围省略的字符数（相对每个流 64 KiB 尾巴）；与最终 8 KiB 回包尾巴的省略在 boundedProcess 合并。
+      streamedOmittedChars: streamedStdout.omitted() + streamedStderr.omitted(),
+      // 外围实际保留的字符数（每个流总计）：诊断/测试用它证明"保存上限"真的生效。
+      streamedRetainedChars: streamedStdout.text().length + streamedStderr.text().length,
+    };
   } catch (error) {
     if (error?.code === 'ENOENT' || error?.name === 'AbortError' || error?.code === 'ETIMEDOUT' || error?.name === 'TimeoutError') {
       return {
@@ -310,6 +422,8 @@ async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs
         errorCode: error?.code,
         stdoutStreamed,
         stderrStreamed,
+        streamedOmittedChars: streamedStdout.omitted() + streamedStderr.omitted(),
+        streamedRetainedChars: streamedStdout.text().length + streamedStderr.text().length,
       };
     }
     throw error;
@@ -411,15 +525,6 @@ async function buildPlan({ args, fileSystem, service, scope }) {
   return { ok: true, value: plan };
 }
 
-function parseProbeOutput(stdout) {
-  const chip = /Chip is\s+([^\s(]+)/i.exec(stdout)?.[1]
-    ?? /Chip type:\s+([^\s(]+)/i.exec(stdout)?.[1]
-    ?? null;
-  const mac = /MAC:\s*([0-9a-f:]{17})/i.exec(stdout)?.[1] ?? null;
-  const flashSize = /Flash size:\s*([^\r\n]+)/i.exec(stdout)?.[1]?.trim() ?? null;
-  return { chip, mac, flashSize };
-}
-
 function chipsMatch(actual, expected) {
   const normalize = (value) => String(value ?? '').toLowerCase().replace(/[\s_-]+/g, '');
   return normalize(actual) === normalize(expected);
@@ -431,6 +536,7 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
   const esptool = await resolveEsptoolSafe(resolveEsptool);
   if (esptool === null) return failure('flash/esptool-missing', 'esptool is not available');
 
+  const fields = createProbeFieldScanner();
   let result;
   try {
     result = await runEsptool({
@@ -441,6 +547,8 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
       timeoutMs: args.timeoutMs,
       onStdout: output === null ? undefined : (text) => output(text),
       onStderr: output === null ? undefined : (text) => output(text),
+      // F3：字段边流边提取，不依赖运行结束后还留着完整输出。
+      observe: (text) => fields.push(text),
     });
   } catch (error) {
     return failure('flash/esptool-missing', error.message ?? String(error));
@@ -448,9 +556,11 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
 
   if (output !== null && result.stdoutStreamed === false && result.stdout !== '') output(result.stdout);
   if (output !== null && result.stderrStreamed === false && result.stderr !== '') output(result.stderr);
+  // runner 没走回调、只回静态 stdout/stderr 时，把（有界的）返回串补进扫描器；与回填同口径。
+  if (result.stdoutStreamed === false && result.stdout !== '') fields.push(result.stdout);
+  if (result.stderrStreamed === false && result.stderr !== '') fields.push(result.stderr);
 
-  const probeText = `${result.stdout}\n${result.stderr}`;
-  const parsed = parseProbeOutput(probeText);
+  const parsed = fields.finish();
   if (result.timedOut) {
     if (parsed.chip !== null) {
       return {
@@ -489,10 +599,25 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
 function boundedProcess(result) {
   const stdout = outputTail(result.stdout);
   const stderr = outputTail(result.stderr);
+  // 省略计数 = 外围 64 KiB 尾巴之外被省掉的 + 最终 8 KiB 回包尾巴之外被省掉的。
+  // 两段不重叠：`result.stdout` 已经是外围尾巴（流式时），否则是 runner 给的完整串。
+  const streamedOmitted = Number.isInteger(result.streamedOmittedChars) && result.streamedOmittedChars > 0
+    ? result.streamedOmittedChars
+    : 0;
+  const streamedRetained = Number.isInteger(result.streamedRetainedChars) && result.streamedRetainedChars >= 0
+    ? result.streamedRetainedChars
+    : 0;
+  const stdoutChars = typeof result.stdout === 'string' ? result.stdout.length : 0;
+  const stderrChars = typeof result.stderr === 'string' ? result.stderr.length : 0;
+  const responseOmitted = Math.max(0, stdoutChars - MAX_OUTPUT_BYTES) + Math.max(0, stderrChars - MAX_OUTPUT_BYTES);
+  const omittedChars = streamedOmitted + responseOmitted;
   return {
     stdout: stdout.text,
     stderr: stderr.text,
-    outputTruncated: stdout.truncated || stderr.truncated,
+    outputTruncated: stdout.truncated || stderr.truncated || omittedChars > 0,
+    ...omittedChars > 0 ? { outputOmittedChars: omittedChars } : {},
+    // 只在流式输出真的被外围裁掉时给出：调用方可核对"每个流最多留 64 KiB"。
+    ...streamedOmitted > 0 ? { outputStreamRetainedChars: streamedRetained } : {},
   };
 }
 
@@ -506,7 +631,9 @@ function workflowEvent(service, text, kind, scope) {
   }
 }
 
-async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope }) {
+async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId }) {
+  const cancelled = () => typeof cancelRequested === 'function' && cancelRequested() === true;
+  if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
   const active = findCallerSession(service, scope);
   if (active === null || active === undefined) {
     return failure('session/not-found', '请先在 Serial Log 面板连接设备');
@@ -514,6 +641,8 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
 
   const online = await ensureDeviceOnline({ session: active, info: null, waitForDeviceMs: args.waitForDeviceMs, signal });
   if (!online.ok) return online.result;
+  // 等待期间可能已经取消：把设备交还（resume）之前停在安全点，不进入 probe。
+  if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
 
   const info = typeof active.getInfo === 'function' ? active.getInfo() : null;
   const port = normalizePortPath(info?.path) ?? args.portPath;
@@ -523,6 +652,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
 
   try {
     return await service.withFlashSuspended('probe', async (flash) => {
+      if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
       flash.event(`Probe plan ready: ${port}.`, 'plan');
       const result = await runProbe({
         args: { ...args, portPath: port, activePort: port },
@@ -562,6 +692,10 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
   if (!online.ok) {
     workflowEvent(service, `${action} blocked: ${online.result.error.message}`, 'failure', scope);
     return online.result;
+  }
+  // 等待设备期间可能已经取消：确认端口/建计划之前先停在安全点。
+  if (typeof exec?.cancelRequested === 'function' && exec.cancelRequested() === true) {
+    return cancelledResult({ operationId: exec?.operationId, reason: 'caller' });
   }
 
   const info = typeof active.getInfo === 'function' ? active.getInfo() : null;
@@ -609,6 +743,9 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
   try {
     return await service.withFlashSuspended(action, async (flash) => {
       let operationResult = null;
+      if (typeof exec?.cancelRequested === 'function' && exec.cancelRequested() === true) {
+        return cancelledResult({ operationId: exec?.operationId, reason: 'caller' });
+      }
 
       if (args.expectedChip !== null) {
         // The probe runs inside the same suspended window as the write so esptool
@@ -644,6 +781,14 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
         } else {
           flash.event(`Chip probe matched ${probe.chip}.`, 'probe');
         }
+      }
+
+      // F2：写闪存之前的最后一个安全点。取消到了这里就停——一次都没有真正写；
+      // 若取消在 `runEsptool` 开始之后才到，分派器的 finish 策略不会中止 signal，本次写完。
+      if (canWrite && typeof exec?.cancelRequested === 'function' && exec.cancelRequested() === true) {
+        operationResult = cancelledResult({ operationId: exec?.operationId, reason: 'caller' });
+        flash.event(`${action} cancelled before writing (safe point).`, 'failure');
+        canWrite = false;
       }
 
       if (canWrite) {
@@ -771,6 +916,11 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
   };
 
   async function runParsed({ values, exec }) {
+    // F2：烧录的取消只在安全点生效。真正开写之前都是安全点；写开始后由分派器的
+    // `finish` 策略保证 signal 不会中止（不 kill esptool），本次烧录写完为止。
+    if (typeof exec?.cancelRequested === 'function' && exec.cancelRequested() === true) {
+      return cancelledResult({ operationId: exec?.operationId, reason: 'caller' });
+    }
     // The caller's project, resolved once; flashing never borrows another
     // project's session — go to that project's window instead.
     const scope = executionScope(exec, resolveCallerScope);
@@ -806,6 +956,8 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         resolveEsptool,
         signal: exec?.signal,
         scope,
+        cancelRequested: exec?.cancelRequested,
+        operationId: exec?.operationId,
       });
     }
 

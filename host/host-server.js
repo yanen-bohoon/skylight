@@ -20,7 +20,11 @@ import {
   ENDPOINTS,
   HOST_LISTEN_HOST,
   HOST_LISTEN_PORT,
+  OPERATION_DEADLINE_HEADER,
+  OPERATION_ID_HEADER,
+  OPERATION_ID_MAX_CHARS,
   PROTOCOL_VERSION,
+  TIMEOUTS,
   TOKEN_HEADER,
   TOKEN_QUERY,
   VALIDATION_FAILED_CODE,
@@ -99,6 +103,66 @@ export function clientTokenOf(request) {
   return undefined;
 }
 
+/** 一个请求头，只提取不解释（重复头/非字符串一律当没给）。 */
+function headerValueOf(request, name) {
+  const headers = request?.headers;
+  if (headers === null || typeof headers !== 'object') return undefined;
+  const raw = typeof headers.get === 'function'
+    ? headers.get(name)
+    : Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
+  if (typeof raw !== 'string' || raw === '') return undefined;
+  return raw;
+}
+
+/**
+ * F2：`/rpc` 与 `/mcp` 共用的操作上下文。
+ *
+ * 取消通道就是 HTTP 本身：调用方（壳主进程/MCP 代理）在取消时 abort 自己的 fetch，连接
+ * 断开后本函数把 `signal` 中止；分派器按操作类别决定中止还是安全收尾。`operationId` 与
+ * `deadlineAt` 从请求头读（请求体信封保持冻结），登记与期限由分派器负责。
+ *
+ * 监听在请求结束时摘掉：正常回包后 `response` 的 close 会看到 `writableEnded === true`，
+ * 不会误触发取消。
+ */
+function requestOperationOf(request, response) {
+  const rawId = headerValueOf(request, OPERATION_ID_HEADER);
+  const operationId = rawId !== undefined && rawId.length <= OPERATION_ID_MAX_CHARS ? rawId : undefined;
+  const rawDeadline = headerValueOf(request, OPERATION_DEADLINE_HEADER);
+  let deadlineAt;
+  if (rawDeadline !== undefined && /^\d+$/.test(rawDeadline)) {
+    const parsed = Number(rawDeadline);
+    if (Number.isSafeInteger(parsed)) deadlineAt = Math.min(parsed, Date.now() + TIMEOUTS.RPC_DEADLINE_MAX_MS);
+  }
+
+  const controller = new AbortController();
+  let disposed = false;
+  const onAborted = () => {
+    if (disposed) return;
+    controller.abort(Object.assign(new Error('caller disconnected'), { name: 'AbortError', code: 'session/aborted' }));
+  };
+  const onResponseClose = () => {
+    // 只有"响应还没写完就关了"才是调用方走了；正常 end() 之后 close 不算。
+    if (response?.writableEnded !== true) onAborted();
+  };
+  try {
+    request?.on?.('aborted', onAborted);
+    response?.on?.('close', onResponseClose);
+  } catch {
+    // 假请求/假响应（测试夹具）没有事件接口时退化成"不可取消"，不影响请求本身。
+  }
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      request?.removeListener?.('aborted', onAborted);
+      response?.removeListener?.('close', onResponseClose);
+    } catch {
+      // 收尾失败不改变"已经摘掉"的事实。
+    }
+  };
+  return { operationId, deadlineAt, signal: controller.signal, dispose };
+}
+
 /**
  * 动作结果 → HTTP 状态（§4.1）。
  *
@@ -142,13 +206,22 @@ function pathnameOf(request) {
 
 /** 以小写 JSON 回一条响应；回环、一问一答，一律关连接。 */
 function sendJson(response, status, body) {
-  const text = JSON.stringify(body);
-  response.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': Buffer.byteLength(text),
-    connection: 'close',
-  });
-  response.end(text);
+  // 调用方可能在操作途中断开：那时 response 已销毁，写回包会抛 EPIPE/ERR_STREAM_WRITE_AFTER_END。
+  // 结果已经记进操作登记表（可按请求号重试查询），这里只需安静地不再写。
+  if (response === null || typeof response !== 'object') return false;
+  if (response.writableEnded === true || response.destroyed === true) return false;
+  try {
+    const text = JSON.stringify(body);
+    response.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(text),
+      connection: 'close',
+    });
+    response.end(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 读满一个请求体；超上限按参数问题拒（由路由兜成 400）。 */
@@ -320,20 +393,31 @@ export function createHostServer({
 
   async function handleRpc(request, response) {
     const token = clientTokenOf(request);
-    let body;
+    // F2：调用方断连 = 取消信号；请求号/期限从请求头进分派器（请求体信封不动）。
+    const operation = requestOperationOf(request, response);
     try {
-      const raw = await readBody(request);
-      body = raw === '' ? {} : JSON.parse(raw);
-    } catch {
-      // 非法 JSON 是请求形状问题；先看令牌，免得无令牌的调用方从错误里读出参数规则。
-      if (token === undefined) return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
-      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '请求体不是合法的 JSON'));
+      let body;
+      try {
+        const raw = await readBody(request);
+        body = raw === '' ? {} : JSON.parse(raw);
+      } catch {
+        // 非法 JSON 是请求形状问题；先看令牌，免得无令牌的调用方从错误里读出参数规则。
+        if (token === undefined) return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
+        return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '请求体不是合法的 JSON'));
+      }
+      if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
+        return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
+      }
+      const result = await dispatcher.dispatch(body, {
+        token,
+        operationId: operation.operationId,
+        deadlineAt: operation.deadlineAt,
+        signal: operation.signal,
+      });
+      return sendJson(response, actionHttpStatus(result), result);
+    } finally {
+      operation.dispose();
     }
-    if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
-      return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
-    }
-    const result = await dispatcher.dispatch(body, { token });
-    return sendJson(response, actionHttpStatus(result), result);
   }
 
   /* ── `/mcp`：JSON-RPC over HTTP，一问一答（§4.1、§4.7） ── */
@@ -344,7 +428,7 @@ export function createHostServer({
    * 方法与工具面全部取自 `host/mcp-face.js`（与 stdio 代理同一份定义）。工具参数只由那里的
    * `toolArgumentProblem` 判一次；工具调用交给主机分派器（与 `/rpc` 同一条路），这里不另做校验。
    */
-  async function answerMcpMessage(message, token) {
+  async function answerMcpMessage(message, token, operation) {
     if (message === null || typeof message !== 'object' || Array.isArray(message)) {
       return mcpProtocolError(null, JSONRPC_INVALID_REQUEST, 'invalid request');
     }
@@ -361,7 +445,7 @@ export function createHostServer({
       case 'tools/list':
         return mcpReply(id, { tools: TOOLS });
       case 'tools/call':
-        return callMcpTool(id, params, token);
+        return callMcpTool(id, params, token, operation);
       default:
         // 通知类方法（initialized / cancelled / progress）一律静默吸收，未知请求才报 -32601。
         return isRequest && !method.startsWith('notifications/')
@@ -371,7 +455,7 @@ export function createHostServer({
   }
 
   /** 一次工具调用：结果与错误形状由 `mcp-face` 的 `mcpResult` 统一（与 stdio 代理逐字一致）。 */
-  async function callMcpTool(id, params, token) {
+  async function callMcpTool(id, params, token, operation) {
     const args = params?.arguments ?? {};
     const tool = TOOLS.find((entry) => entry.name === params?.name);
     if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
@@ -387,7 +471,12 @@ export function createHostServer({
     try {
       const result = await dispatcher.dispatch(
         { ...rpcRequest(tool.name, args), client: { kind: 'mcp' } },
-        { token },
+        {
+          token,
+          operationId: operation?.operationId,
+          deadlineAt: operation?.deadlineAt,
+          signal: operation?.signal,
+        },
       );
       return mcpReply(id, mcpResult(result, tool.name));
     } catch (error) {
@@ -405,29 +494,36 @@ export function createHostServer({
     if (scopeOfToken(token) === null) {
       return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
     }
-
-    let raw;
+    // F2：MCP 工具调用也走同一条操作上下文（断连=取消；期限/请求号从同一组头读）。
+    const operation = requestOperationOf(request, response);
     try {
-      raw = await readBody(request);
-    } catch (error) {
-      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
-    }
+      let raw;
+      try {
+        raw = await readBody(request);
+      } catch (error) {
+        return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
+      }
 
-    let message;
-    try {
-      message = JSON.parse(raw);
-    } catch {
-      // 与 stdio 相同：解析失败是 JSON-RPC 的 -32700，不是 HTTP 的领域失败。
-      return sendJson(response, STATUS_OK, mcpProtocolError(null, JSONRPC_PARSE_ERROR, 'parse error'));
-    }
+      let message;
+      try {
+        message = JSON.parse(raw);
+      } catch {
+        // 与 stdio 相同：解析失败是 JSON-RPC 的 -32700，不是 HTTP 的领域失败。
+        return sendJson(response, STATUS_OK, mcpProtocolError(null, JSONRPC_PARSE_ERROR, 'parse error'));
+      }
 
-    const answer = await answerMcpMessage(message, token);
-    if (answer === null) {
-      response.writeHead(STATUS_NO_CONTENT, { connection: 'close' });
-      response.end();
-      return null;
+      const answer = await answerMcpMessage(message, token, operation);
+      if (answer === null) {
+        if (response.writableEnded !== true && response.destroyed !== true) {
+          response.writeHead(STATUS_NO_CONTENT, { connection: 'close' });
+          response.end();
+        }
+        return null;
+      }
+      return sendJson(response, STATUS_OK, answer);
+    } finally {
+      operation.dispose();
     }
-    return sendJson(response, STATUS_OK, answer);
   }
 
   async function handleRegister(request, response) {

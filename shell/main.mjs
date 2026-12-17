@@ -1,11 +1,17 @@
 import { fileURLToPath } from 'node:url';
-import { failure } from '../host/operation-result.js';
+import {
+  cancelledResult,
+  deadlineExceededResult,
+  failure,
+  OPERATION_IN_PROGRESS_CODE,
+} from '../host/operation-result.js';
 import { ACTION_NAMES, TIMEOUTS } from '../host/protocol.js';
 import { probeHostHealth, resolveHostDirectory, resolveLockPaths } from '../app/announce.mjs';
 import { readDiscovery, waitForHost } from '../app/launch.mjs';
 import { acquireInstance, buildHostSpawn, helloOnPipe, readLockFile } from '../app/lock.mjs';
 import { createHostBridge } from './bridge.mjs';
 import { startDevHotReload } from './dev-hot-reload.mjs';
+import { RPC_CANCEL_CHANNEL, RPC_CHANNEL } from './ipc-channels.mjs';
 import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.mjs';
 import { PRODUCT_NAME, migrateUserDataDirectory, prepareElectronShell } from './userdata-migration.mjs';
 
@@ -121,8 +127,8 @@ export const HOST_FAILED_CHANNEL = 'skylight:host-failed';
 
 /**
  * `/rpc` 转发只认冻结信封的键（§4.1 `{action, params, client}`）。渲染层经 preload 会把
- * 通道原语一起带过来（`signal` / `window`），那些**不进**主机——否则一条本地通道的键就成了
- * payload 的一部分。
+ * 通道原语（`requestId` / `deadlineMs` / `window`）一起带过来，那些**不进**主机——操作号与
+ * 期限由主进程按 IPC 请求号另走 HTTP 头，不进请求体。
  */
 const RPC_ENVELOPE_KEYS = Object.freeze(['action', 'params', 'client']);
 
@@ -537,6 +543,8 @@ export async function createElectronShell({
   showConfirm,
   launchHost,
   spawnShell,
+  // F2：一次渲染层 RPC 的等待上限（测试注入短值；生产用 protocol.js 的缺省）。
+  rpcDeadlineMs = TIMEOUTS.RPC_DEADLINE_MS,
   // 测试注入假 carrier/bridge 用；生产不传，走真实的 createHostBridge。
   bridge = createHostBridge({}),
   warn = (message) => console.warn(message),
@@ -609,7 +617,38 @@ export async function createElectronShell({
     }
     closeCarrier(sub.carrier);
   };
+  /**
+   * F2：在飞的渲染层 RPC 与它们的取消信号。
+   *
+   * requestId 是 preload 生成（或调用方复用）的那个号：它既是主进程 `AbortController` 的键，
+   * 也是转发给主机的 HTTP 操作号。取消通道/窗口销毁/导航/退出都只做一件事——abort 这把
+   * controller；fetch 断开后主机侧按操作类别收尾（烧录不 kill，等它写完）。
+   */
+  const pendingRpcs = new Map();
+  let rpcSequence = 0;
+  const abortPendingRpc = (entry, reason) => {
+    if (entry === null || entry === undefined || entry.abortReason !== null) return false;
+    entry.abortReason = reason;
+    const deadline = reason === 'deadline';
+    entry.controller.abort(Object.assign(new Error(`rpc ${reason}`), {
+      name: deadline ? 'TimeoutError' : 'AbortError',
+      // 取消/期限都复用既有的 session/aborted（不改错误码族）；结果里的 cancelled/timeout
+      // 顶层标记与 details.reason 才是调用方区分两种终态的依据。
+      code: 'session/aborted',
+    }));
+    return true;
+  };
+  const abortSenderRpcs = (sender) => {
+    for (const entry of pendingRpcs.values()) {
+      if (entry.sender === sender) abortPendingRpc(entry, 'caller');
+    }
+  };
+  const abortAllRpcs = () => {
+    for (const entry of pendingRpcs.values()) abortPendingRpc(entry, 'caller');
+  };
   const cleanupSender = (sender) => {
+    // RPC 可能没有订阅桶（只调一次动作的页面），先按 sender 取消在飞请求。
+    abortSenderRpcs(sender);
     const bucket = subscriptionsBySender.get(sender);
     if (bucket === undefined) return;
     subscriptionsBySender.delete(sender);
@@ -646,6 +685,8 @@ export async function createElectronShell({
     return bucket;
   };
   app.on?.('before-quit', cleanupAllSubscriptions);
+  // F2：应用退出时在飞 RPC 统一按调用方取消收尾；主机的 finish 类操作（烧录/关闭）自己收。
+  app.on?.('before-quit', abortAllRpcs);
   let ready = null;
   let windowOpen = false;
   // `pid` 是**壳自己**的 pid（§3.2 `shell.pid`）：主机拿它认"哪个壳在看"。不是主机 pid——
@@ -759,13 +800,90 @@ export async function createElectronShell({
 
   ipcMain.handle('skylight:host', () => (ready === null ? null : { url: ready.url, pid: ready.pid }));
   ipcMain.handle('skylight:events-query', () => shell.eventsQuery());
-  // 渲染层唯一的主机入口：根令牌不出主进程，`/rpc` 在这里转发（`shell/preload.mjs` 只转发）。
-  // 只认冻结信封的三个键（§4.1）：preload 的通道原语（`signal` / `window`）不进主机。
-  ipcMain.handle('skylight:rpc', (_event, action, params, options) => {
+  /**
+   * 渲染层唯一的主机入口：根令牌不出主进程，`/rpc` 在这里转发（`shell/preload.mjs` 只转发）。
+   *
+   * F2：preload 只送 `{requestId, deadlineMs?}`（通道原语，不进主机请求体）。主进程按请求号
+   * 建 `AbortController` + 期限计时器，把操作号/绝对期限随请求头转发；取消通道只 abort 这把
+   * controller。主机没回结果就断连时，这里回统一终态而不是抛一个 IPC 序列化错误。
+   */
+  ipcMain.handle(RPC_CHANNEL, async (event, action, params, options) => {
     if (ready === null) return failure('host/not-running', '主机还没起来');
-    const request = rpcRequestFrom(options);
-    return shell.bridge().connect({ url: ready.url, token: ready.token })
-      .rpc(request.action ?? action, request.params ?? params, request.client === undefined ? {} : { client: request.client });
+    const source = options !== null && typeof options === 'object' ? options : {};
+    const requestId = typeof source.requestId === 'string' && source.requestId !== ''
+      ? source.requestId
+      : `rpc-${Date.now().toString(36)}-${++rpcSequence}`;
+    // 同号请求已经在飞：不并发发第二条；主机那边也会以"进行中"回答同号重试。
+    if (pendingRpcs.has(requestId)) {
+      return failure(
+        OPERATION_IN_PROGRESS_CODE,
+        `rpc ${requestId} is already in flight`,
+        { details: { operationId: requestId } },
+      );
+    }
+    const requested = Number.isInteger(source.deadlineMs) && source.deadlineMs > 0
+      ? Math.min(source.deadlineMs, TIMEOUTS.RPC_DEADLINE_MAX_MS)
+      : rpcDeadlineMs;
+    const deadlineAt = Date.now() + requested;
+    const entry = {
+      requestId,
+      sender: event?.sender ?? null,
+      controller: new AbortController(),
+      deadlineTimer: null,
+      abortReason: null,
+    };
+    pendingRpcs.set(requestId, entry);
+    entry.deadlineTimer = setTimeout(() => abortPendingRpc(entry, 'deadline'), requested);
+    entry.deadlineTimer.unref?.();
+    // 页面销毁/重载：这条 RPC 的调用方已经不存在，按取消收尾（主机仍按类别决定收/停）。
+    const onSenderGone = () => abortPendingRpc(entry, 'caller');
+    try {
+      entry.sender?.on?.('destroyed', onSenderGone);
+      entry.sender?.on?.('did-start-navigation', onSenderGone);
+    } catch {
+      // 假 sender（测试）没有事件接口就退化成只靠取消通道/期限。
+    }
+    try {
+      const request = rpcRequestFrom(source);
+      return await shell.bridge().connect({ url: ready.url, token: ready.token })
+        .rpc(
+          request.action ?? action,
+          request.params ?? params,
+          {
+            ...(request.client === undefined ? {} : { client: request.client }),
+            signal: entry.controller.signal,
+            operationId: requestId,
+            deadlineAt,
+          },
+        );
+    } catch (error) {
+      if (entry.abortReason === 'deadline') {
+        return deadlineExceededResult({ operationId: requestId, deadlineAt });
+      }
+      if (entry.abortReason === 'caller') {
+        return cancelledResult({ operationId: requestId, reason: 'caller' });
+      }
+      throw error;
+    } finally {
+      if (entry.deadlineTimer !== null) clearTimeout(entry.deadlineTimer);
+      pendingRpcs.delete(requestId);
+      try {
+        entry.sender?.removeListener?.('destroyed', onSenderGone);
+        entry.sender?.removeListener?.('did-start-navigation', onSenderGone);
+      } catch {
+        // 摘监听失败不改变"这条 RPC 已收尾"。
+      }
+    }
+  });
+  /** F2 的取消通道：preload 在渲染层 AbortSignal 触发时发同一条请求号。 */
+  ipcMain.on(RPC_CANCEL_CHANNEL, (event, message) => {
+    const requestId = typeof message === 'string' ? message : message?.requestId;
+    if (typeof requestId !== 'string' || requestId === '') return;
+    const entry = pendingRpcs.get(requestId);
+    if (entry === undefined) return;
+    // 只许同一 sender 取消自己的请求。
+    if (entry.sender !== null && event?.sender !== undefined && event.sender !== entry.sender) return;
+    abortPendingRpc(entry, 'caller');
   });
   /**
    * 渲染层自己的窗口动作（U29）：**不是**关主机的路，也不携带任何主机动作名。

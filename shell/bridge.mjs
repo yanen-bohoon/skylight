@@ -1,6 +1,8 @@
 import { WebSocket } from 'ws';
 import {
   ENDPOINTS,
+  OPERATION_DEADLINE_HEADER,
+  OPERATION_ID_HEADER,
   SERIAL_LOG_STREAM_PATH,
   SSH_TERMINAL_STREAM_PATH,
   TOKEN_HEADER,
@@ -132,10 +134,19 @@ export function createHostBridge(discovery) {
 
     // §4.1 请求信封逐字：`{action, params, client}`。`params` 是调用方在契约动作里的参数，
     // 不许被实现改写；多一个键、少一个键都不是契约里那个形状。
+    //
+    // F2 的操作号/期限只走请求头：信封不动，旧调用方少这两个头时行为逐字节相同。
     const rpc = async (action, params, options = {}) => {
+      const headers = tokenHeaders(token);
+      if (typeof options?.operationId === 'string' && options.operationId !== '') {
+        headers[OPERATION_ID_HEADER] = options.operationId;
+      }
+      if (Number.isFinite(options?.deadlineAt)) {
+        headers[OPERATION_DEADLINE_HEADER] = String(Math.floor(options.deadlineAt));
+      }
       const response = await fetchImpl(endpointOf(url, ENDPOINTS.RPC), {
         method: 'POST',
-        headers: tokenHeaders(token),
+        headers,
         body: JSON.stringify({ action, params, client: { kind: 'shell' } }),
         ...(options && options.signal ? { signal: options.signal } : {}),
       });
