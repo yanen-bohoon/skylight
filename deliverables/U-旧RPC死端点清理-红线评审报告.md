@@ -6,6 +6,7 @@
 - 评审工作区：`/home/yanen/review-worktrees/dead-rpc`（Windows Orca 建的 worktree `.git` 是 Windows gitdir，WSL git 直接打开会报 `not a git repository`；按卡片允许的方式用 `git worktree add` 自建 WSL 路径工作区，未动原 worktree）
 - 方法：只读代码 + 独立 grep + 独立全量测试（主/清理两棵工作区各一次）+ 7 组独立变异（全部备份恢复并核对 sha256）
 - 只改本报告；未改业务代码（变异均已恢复）、未 `git push`、未建 PR
+- 返工第 1 轮定点复核：`cleanup-dead-rpc` @ `6773531`（父 `cb39837`，基点 `ae37c2c`）——见文末「返工第 1 轮复核」；**最终结论 🟢 0 阻断 / 5 非阻断**（首轮报告作为历史保留）。
 
 ## 结论
 
@@ -237,3 +238,140 @@ node --test --test-isolation=none test/{close-timeout-copy,close-timeout-end-to-
 - **发现了什么**：2 个阻断——守卫不解码路由字面量（`\u`/`\x`/拼接/模板/嵌套 `createRequire` 实测绕过，全量不红）与 `client.js` 打包面仍调用 22 条旧方法方言（守卫看不到，`test/client-context-03` 还在断言旧接缝）；7 个非阻断——最要紧的是 `logs.prune` 领域失败修复无测试钉住（变异后 100/100 全绿）、8 红中 host-composition #1 红因变化、evidence 数量 43 不实。
 - **还剩什么**：修守卫（路由字面量改用 `stringLiterals` 解码 + 覆盖方法方言/动态拼接 + 补变异用例）；决定 `client.js` DSH 非壳分支删除或明确退役；补 `logs.prune` 失败回归测试；修正 evidence 数量与 8 红说明后重跑。
 - **生产实现/守卫错了哪条用例会红**：`logs.sessions` 去 `await` → `test/log-viewer.test.mjs` 动作面链路用例红；`logs.read` 丢 details → `test/log-persist.test.mjs` 分页用例红；`ports.list` 不捕获 → `test/host-rpc.test.mjs` `ports.list converts…` 红；`sessions.list` 折成领域失败 → `test/host-rpc.test.mjs` `sessions.list surfaces…` 红；**`logs.prune` 不捕获没有任何用例红**；守卫修好后，逃逸路由/方法方言必须由新增守卫变异用例红（当前 HEAD 的 `client.js` 会直接红）。
+
+---
+
+## 返工第 1 轮复核（cleanup-dead-rpc @ 6773531）
+
+- 复核对象：`cleanup-dead-rpc` @ `6773531`（父 `cb39837`，基点 `ae37c2c`；53 文件 +2188/−4053）
+- 复核方式：只读代码 + 独立 grep + 独立全量测试 + 独立变异（全部备份恢复并核对 sha256）+ 独立重建 `client.js`
+- 复核结论：🟢 **阻断 0 项，非阻断 5 项（R1–R5）**。首轮 B1/B2 均已修复；N1/N4/N5/N7 落实，N2/N3/N6 已修正；`ssh-profile-client` 转绿判定为「合理转绿」。
+
+### 1. B1 守卫复核（已修复）
+
+**路由字面量**：`test/architecture-guards.mjs:715-735` 的 `retiredRpcSurfaceViolations` 改为遍历 `stringLiterals(source)` 的解码值判 `value.includes('/api/serialLog')`，不再是原始 `source.includes`。独立调用守卫本体结果：
+
+| 写法 | 结果 |
+|---|---|
+| 普通 `'/api/serialLog/session/open'` | 红 |
+| `\u` 四位：`'/api/serialL\u006fg/session/open'` | 红 |
+| `\u{}`：`'/api/serialL\u{006f}g/session/open'` | 红 |
+| `\x`：`'/api/serialL\x6fg/session/open'` | 红 |
+| 相邻拼接 `'/api/' + 'serialLog/session/open'` | 红 |
+| 跨行拼接 `'/api/' +\n 'serialLog/session/open'` | 红 |
+| 常量模板 `` `/api/serial${"Log"}/session/open` `` | 红 |
+| 变量拼接 `const a='/api/'; const b='serialLog/session/open'; a+b` | 绿（已登记静态边界，见 R2） |
+
+真实变异 M1：在 `host/actions.js` 插入字面量反斜杠的 `'/api/serialL\u006fg/session/open'` → 守卫红，报 `旧扁平 RPC 路由字面量 "/api/serialLog/session/open"`；恢复后绿。上一轮的逃逸写法不再绕过。
+
+**import 侧**：`architecture-guards.mjs:565-612` 新增 `decodeCodeEscapes()`（代码区解 `\u{}`/`\uXXXX`/`\xXX`，字符串区原样保留）；`createRequireSpecifiers()`（`645-658`）用 `parenEnd()` 配平替代 `[^)]*`；另有字面量兜底（值等于或以 `/host/rpc.js`、`/host/serial-cli-bridge.js` 结尾）。独立实测全部红：
+
+- `createRequire(new URL('.', import.meta.url))('../host/rpc.js')`
+- `cre\u0061teRequire(import.meta.url)('../host/rpc.js')`（转义标识符）
+- `await \u0069mport('../host/rpc.js')`（转义关键字）
+- `import { x } from '../host/rpc\u002Ejs'` 与 `'../host/rpc\x2Ejs'`
+- 变量说明符 `const p = '../host/rpc.js'; import(p)`、拼接说明符 `const p='../host/'+'rpc.js'; import(p)`
+
+真实变异 M2：`app/main.mjs` 插入 `cre\u0061teRequire(new URL('.', import.meta.url))('../host/rpc.js')` → 守卫红；恢复后绿。仍属静态边界：`const a='../host/'; const b='rpc.js'; import(a+b)`（见 R2）。
+
+**打包面方法方言守卫**：新增 `test/architecture.test.mjs:760-772`，扫描 `client-src/` 与 `client.js`（`clientFiles()` 递归 + `client.js`），`scanMethods:true`，用 `RETIRED_RPC_METHOD`（`architecture-guards.mjs:694`）精确匹配 26 个旧端点名；不是只扫测试。独立实测：
+
+- `client.js` 插回 `serialLog/session/list` 普通调用 → 红（M3）
+- `client.js` 跨行拼接 `'serialLog/' + 'session/list'` → 红（M3b）
+- `client.js` 常量模板 `` `serialLog/${"session"}/list` `` → 红（M3c）
+- `client-src/lib/transport.js` 插入 `serialLog/session/list` → 红（M7，证明扫 `client-src`）
+- 别名 `const m='serialLog/session/list'; rpc(m)`、转义字符串 `serialLog/session/l\u0069st` → 红（守卫本体实测）
+- 错误码 `serialLog/session-open-failed` 不误伤；变量拼接/模板变量（`const v='list'; 'serialLog/session/'+v`、`` `serialLog/session/${v}` ``）为绿，已在守卫注释与夹具登记为静态边界
+
+`RETIRED_RPC_METHOD` 正则覆盖 26/26 方法（独立循环全红）；夹具 loop 漏了 `serialLog/ssh/profiles/create`（见 R1）。
+
+**夹具确在 `npm test` 里跑**：`test/architecture-guard-mutations.test.mjs` 从 26 → 31 例（+5），全量 1713 的日志中能匹配到新增 5 个用例名；不是只放辅助文件。夹具笔误见 R1：路由用例第二条、createRequire 用例第三条写成了重复的普通字面量（缺 `\uXXXX` 的 `o` 与 `cre\u0061teRequire` 两条），方法清单 25/26；守卫本体已独立验证这些写法均红。
+
+### 2. B2 复核（已修复）
+
+**生产代码已删 DSH 非壳分支**：
+
+- 生产目录（`app/ host/ shell/ mcp/ client.js client-src/`）grep `connectionKernel|DSH_RPC_CHANNEL|connection\.rpc\.call|openWebSocket|connection\.transport|ctx\.connection\.rpc` → **0 命中**。
+- `client.js:28206-28229`：只认 `ctx.connection.kernel`，缺内核直接 `throw new Error('client.js: 独立主机壳必须提供 connection.kernel')`；`modelServices` 统一 `shellModelServices(transportSeam)`；22 条旧方法 else 分支与 DSH 专用槽/HeaderButton 已删。
+- `client-src/lib/transport.js`：`connectionKernel`、`DSH_RPC_CHANNEL` 已删；导出只剩 `frozenAction` / `PORT_LIST_ACTION` / `createTransportSeam` / `transport`。
+- 壳生产接线完整：`shell/preload.mjs` 暴露 `window.skylight` → `client.js` loader 把 `seam.connect()` 结果装成 `connection.kernel` → `shell/main.mjs` 的 kernel 走 `createShellBridge`。
+- 半删检查：`client-src/ui/*.js` 的 `connection.rpc(action, params)` 是接缝的 rpc（不是 DSH 的 `connection.rpc.call(channel, ...)`）；`client.js` loader 里的 `shellMode` 是 `window.skylight` 检测，不是 DSH 分支。仅测试辅助还留有未用的 `openWebSocket`/`connection.transport` 别名（R3）。
+
+**重建零漂移**：干净工作区跑 `node scripts/build-client.mjs` → `client.js generated regions already up to date`；`git diff --exit-code client.js` 退出码 0；sha256 前后一致 `27d30a2f…`。
+
+**20 个 UI/模型测试改写抽查**：
+
+- `test/client-context-03.test.mjs` 3→3：删 DSH 0.2/0.3 两例；保留壳路径（`connection.kernel` 建接缝、会话列表发 `sessions.list` 动作名、槽注册），新增「缺 kernel 抛错」「`sessions.list` 回包 projectKey 被模型采用」；测试经真实 `client.js` + `lib/transport.js` 的 `createTransportSeam`，不是假接缝。
+- `test/client.test.mjs` 50→50：`serialLog/*` 断言逐条改为冻结动作名；`session/current` 兜底改写为 `sessions.list` 失败→`active` 条目兜底（断言仍钉 `sessionListAvailable=false`、tabs、socket）；槽注册断言按壳槽（9 个）更新；`scopeLevel` 断言 project→global 与壳设置 store 固定 `{scopeLevel:'global'}` 一致。未发现整段删断言换空壳。
+- `test/client-harness.mjs`：ctx 提供 `connection.kernel`（`{connect:()=>transportSeamOf(connection)}`）与 `shell:true`；`channel` 标为 `shell`；`makeRouter` 默认分支只认动作名；仍走真实 client.js 与 lib/transport 接缝（信封/首帧/每会话一条）。
+- `test/ssh-terminal-client.test.mjs` 6→6、`test/log-viewer-ui.test.mjs` 16→16：仅改名与 scopeLevel 期望更新，断言等价。
+- `test/client-src-isolation.test.mjs`：旧 DSH 守卫改为「手写半只许从 kernel 建 seam + 禁 DSH 残留 + 生成区必须有 createTransportSeam」，未削弱。
+- 全部 33 个被改测试文件单跑：**492/492 全绿**。
+
+### 3. N 项逐条核对
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| N1 `logs.prune` | ✅ 已钉住 | `test/log-persist` 新增「logs.prune：归档层领域失败…」；独立变异 M4 删 catch → 新用例红（`host/internal` vs `session/prune-refused`）；恢复绿 |
+| N2 8 红口径/记录 | ✅ 已修正 | 全量 7 红名单/红因见第 6 节；自测 §6 已按 N2 口径写明 #1/#2；ssh-profile 说明另列 |
+| N3 evidence 数字 | ✅ 已修正 | 实测 evidence 39 文件提 `host/rpc.js`、0 提 bridge、30 个 `.mjs` 不可执行、共 88 `.mjs`；全 `deliverables/**` 43 文件提 bridge；与 §8-2 一致 |
+| N4 `ports.list` | ✅ 已恢复 | `test/host-rpc` 断言 `observedOptions` deepEqual `{signal: undefined, peer: null}` |
+| N5 `ssh.open` | ✅ 已加固 | 整对象 `deepEqual`（含 `origin:'human'`）+ 显式 `maxLines` 不出现；非法参数按层精确断言 `session/validation-failed` / `ssh/validation-failed` |
+| N6 守卫边界 | ✅ 写清 | `architecture.test.mjs` 注释列明扫描面/不含 `scripts/` 的理由/静态边界；`architecture-guards.mjs:706-708` 同口径；自测 §9.1/N6 记录；scripts 旧 mock 列遗留 |
+| N7 `logs.sessions` details | ✅ 已落实 | `runLogsSessions` catch 改 `failure(serviceErrorCode(...), operationErrorMessage(...), { details: error?.details })`；新增用例；独立变异 M6 退回 `serviceFailure` → 红 |
+
+### 4. `ssh-profile-client` 转绿判定：合理转绿
+
+- 基线 `ae37c2c` 该用例断言 `selects` 字段顺序 `['authMode','profileId']`；但 `client-src/ui/cards.js:201` 在 `ae37c2c`、`cb39837`、`6773531` 三版均无条件渲染 `projectKey` select，并绑定 `logModel.updateSshForm({ projectKey })`；`client-src/model/serial-log-model.js:1942-1943` 提交时把 `sshForm.projectKey` 写进 `payload.projectKey`；`cards.js` 本轮两轮均未改。
+- 结论：该红是**旧断言陈旧**（漏了既有 UI 元素），不是产品缺陷；返工改为 `['projectKey','authMode','profileId']`，并改用按字段名找 `authMode` select，仍断言 managed/external/legacy 选项与选 profile 回填 host/user/port/authMode/identityFile/password。**判定：合理转绿**。小建议：新用例未点选 projectKey 验证透传（旧用例也没有，R4）。
+
+### 5. 独立变异红证（本轮，全部备份→红→恢复→绿）
+
+| 组 | 变异 | 结果 | 恢复 |
+|---|---|---|---|
+| M1 | `host/actions.js` 插入 `\u006f` 逃逸路由字面量 | 守卫红（解码后 `/api/serialLog/session/open`） | sha `654f8899…`；恢复后守卫绿 |
+| M2 | `app/main.mjs` 插入 `cre\u0061teRequire(new URL(...))('../host/rpc.js')` | 守卫红 | sha `46c75d60…`；恢复后守卫绿 |
+| M3 | `client.js` 插回普通 `serialLog/session/list` 调用 | 打包面守卫红 | sha `27d30a2f…` |
+| M3b | `client.js` 跨行拼接 `'serialLog/' + 'session/list'` | 守卫红 | 同上 |
+| M3c | `client.js` 常量模板 `` `serialLog/${"session"}/list` `` | 守卫红 | 同上 |
+| M4 | `host/actions.js` 删 `logs.prune` try/catch | `test/log-persist` 新用例红 | sha `654f8899…`；恢复后绿 |
+| M5 | `client-src/lib/host-service-map.js` `.list`→`.get` + `build-client` | `test/client-context-03` 3 例中 2 例红 | 还原两文件 + 重建校验 sha 一致 |
+| M6 | `logs.sessions` catch 退回 `serviceFailure` | `test/log-persist` 新用例红 | sha `654f8899…`；恢复后绿 |
+| M7 | `client-src/lib/transport.js` 插入 `serialLog/session/list` | 打包面守卫红（扫 client-src） | sha `5a6a80b0…`；恢复后绿 |
+
+变异后清理分支工作区 `git status --short` 为空，HEAD 仍 `6773531`。
+
+### 6. 独立全量数字与 delta
+
+| | tests | pass | fail | skipped |
+|---|---|---|---|---|
+| main `ae37c2c` | 1722 | 1704 | 8 | 10 |
+| 返工前 `cb39837` | 1705 | 1687 | 8 | 10 |
+| 返工 `6773531` | **1713** | **1696** | **7** | **10** |
+| delta vs main | **−9** | −8 | −1 | 0 |
+
+delta 逐项（rework vs `cb39837`）：`architecture-guard-mutations` 26→31（+5）、`architecture` 30→31（+1，打包面守卫）、`log-persist` 34→36（+2，N1/N7） = +8；首轮 −17 → **−9**。其余改写测试文件用例数不变（`client-context-03` 3→3、`client.test` 50→50、`ssh-profile-client` 7→7 等）。
+
+7 红名单（实测）：ensure-electron ×4、host-composition ×2、intermittent-tools ×1；无其它红。host-composition #1 在 `test/host-composition.test.mjs:221`（`projectList.ok`，mcp 令牌 + 无 `params.projectKey` → `session/scope-required`）；#2 在 `:322`（`port/list-failed` + `spawn udevadm ENOENT`）——与 N2 口径一致。已知 flake `client.test.mjs:727`、`shell-mount.test.mjs:124` 本轮未红。33 个被改测试文件单跑 **492/492** 全绿。
+
+### 7. 剩余非阻断（R1–R5）
+
+| 编号 | 问题 | 证据/建议 |
+|---|---|---|
+| R1 | 守卫变异夹具笔误：路由用例第 2 条重复普通字面量（缺 4 位 `\u`）；createRequire 用例第 3 条重复普通 nested（缺 `cre\u0061teRequire`）；方法清单漏 `serialLog/ssh/profiles/create`（25/26）；自测 §9.1 称「六种写法都有夹具」不准 | 守卫本体独立实测：这些写法均红；建议补齐三条夹具 |
+| R2 | 静态分析边界：变量拼出的路由/方法（如 `const a='/api/'; const b='serialLog/session/open'; a+b`、模板变量）不拦 | 守卫注释、自测 §9.1 与夹具已登记；更强需 AST/数据流，另开卡 |
+| R3 | `test/u36-shell-fixes.test.mjs` 有重复条件 `name === 'sessions.close' \|\| name === 'sessions.close'`；`test/client-harness.mjs` 留测试用 `openWebSocket`/`connection.transport` 别名与旧注释 | 非生产、无害；清理即可 |
+| R4 | `ssh-profile-client` 新断言只钉 selector 存在/顺序，未点选 projectKey 验证透传 | 非本轮退化；可补一条 |
+| R5 | `scripts/bench-*`、`scripts/u36/capture/scenarios.mjs` 仍用旧方法名做开发 mock | 守卫注释已说明 `scripts/` 排除理由并记遗留；非进程入口 |
+
+### 8. 未验证项与边界
+
+- 未跑真实 Windows 串口/SSH、未启动 Electron 壳、未打安装包、未跑真 DSH 宿主；client.js DSH 模式删除基于源码/测试。
+- 未逐个改写/复跑 30 个失效 evidence 脚本。
+- 未触碰真实数据目录；未改业务代码（变异均恢复）；未 push/PR；未动 wrasse/packaging。
+
+### 9. 交回摘要（返工第 1 轮）
+
+- **最终结论：🟢 无阻断（0 阻断），剩余非阻断 5 项（R1–R5）**。首轮 B1/B2 已修复；N1/N4/N5/N7 落实，N2/N3/N6 修正；`ssh-profile-client` 属合理转绿。
+- 关键证据：五种路由写法 + 嵌套/转义 `createRequire` 实测红（M1/M2）；client.js 三种旧方法回流实测红（M3/M3b/M3c），client-src 也被扫（M7）；`build-client` 零漂移；全量 **1713/1696/7/10**（delta −9），33 个改写测试文件 **492/492** 绿。
+- 分支/工作区：评审分支 `review-dead-rpc`，`merge-base main review-dead-rpc` = `ae37c2c`；评审工作区 `/home/yanen/review-worktrees/dead-rpc`；清理分支工作区 HEAD `6773531` 且 `git status` 干净。
