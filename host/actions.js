@@ -134,7 +134,9 @@ const writeParams = () => ({
   },
   encoding: (p) => {
     if (p.encoding === undefined || p.encoding === null) return null;
-    const decoded = decodeWriteData({ data: 'x', encoding: p.encoding });
+    // 只验编码名：用字节数组（encoding 对数组无意义）调用同一个解码器，避免拿 'x' 当
+    // 样本把合法的 hex/base64 编码误判成数据错。
+    const decoded = decodeWriteData({ data: [0], encoding: p.encoding });
     return decoded.ok ? null : decoded.message;
   },
 });
@@ -917,8 +919,9 @@ async function runSessionsClose(ctx) {
     if (closed === false) return notFound(sessionId);
     return ok({ sessionId, closed: true });
   } catch (error) {
-    // T11 / T11b 的事件已由服务发过；这里只把码原样交回（`session/close-timeout` 等不变）。
-    return failure(serviceErrorCode(error, 'session/close-failed', ERROR_CODE_FAMILIES.session), errorMessage(error));
+    // T11 / T11b 的事件已由服务发过；码、中文可读文案与 details.cause 都走共享包装（与
+    // serial.write 等动作同一份），CLI 出口才拿得到和其它面一致的那句话。
+    return serviceFailure(error, 'session/close-failed', ERROR_CODE_FAMILIES.session);
   }
 }
 

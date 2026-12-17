@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
- * Local CLI for the Skylight serial proxy.
+ * Local CLI for the Skylight host.
  *
  * Agent-written background scripts use this instead of opening a COM port:
  * every open/close/read/tail/write/status/flash operation is executed by the
- * plugin's Host process, which owns the port.
+ * standalone Skylight host (`app/main.mjs`), which owns the port.
  *
- * Endpoint discovery: the plugin writes one fixed-location file per host instance
- * (`cli-<pid>-<token prefix>.json`, { url, token, pid }) under the user's data
- * directory, plus a copy of the first instance's file in the temp directory for
- * older CLIs; older hosts still write skylight-cli.json into the temp
- * directory and remain supported.
+ * Endpoint discovery: the host writes one file per instance
+ * (`host-<pid>-<token prefix>.json`, { v, pid, url, token, protocol, lock })
+ * into `resolveHostDirectory()` (SKYLIGHT_HOME / %LOCALAPPDATA%\skylight).
+ * Requests go to the host's existing action surface (`POST /rpc` with
+ * `{ action, params, client }` and the `x-skylight-token` header); `tail`
+ * subscribes to the host's serial-log stream (path constant lives in host/stream-paths.js).
  * Override with DSH_SERIAL_CLI_URL and DSH_SERIAL_CLI_TOKEN.
  *
  * Host missing: 既不静默失败，也不自己决定启动。默认以退出码 3 + 一条结构化 JSON
@@ -19,30 +20,37 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { isInstanceDiscoveryFileName, isProcessAlive, probeHostHealth, resolveStableDiscoveryDirectory, stripAnsi } from '../host/serial-cli-bridge.js';
+import { WebSocket } from 'ws';
+import { isProcessAlive, probeHostHealth, resolveHostDirectory } from '../app/announce.mjs';
 import { migrateLauncherPrefs, resolveLauncherPrefsFile } from '../app/migrate.mjs';
+import { stripAnsi } from '../host/serial-cli-bridge.js';
+import {
+  ACTION_NAMES,
+  ENDPOINTS,
+  SERIAL_LOG_STREAM_PATH,
+  TOKEN_HEADER,
+  TOKEN_QUERY,
+} from '../host/protocol.js';
 
 const DEFAULT_TAIL_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const MAX_TAIL_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_LAUNCH_WAIT_SECONDS = 60;
 const LAUNCH_POLL_MS = 100;
 const HEALTH_TIMEOUT_MS = 1500;
-const APP_NAME = 'DeepSeek Harness';
-const DISCOVERY_NAME = 'skylight-cli.json';
 const KNOWN_ACTIONS = ['status', 'open', 'close', 'read', 'write', 'ssh-open', 'ssh-write', 'ssh-exec', 'tail', 'flash'];
 const USAGE = 'usage: serial-cli.mjs <status|open|close|read|write|ssh-open|ssh-write|ssh-exec|tail|flash|host status|open|remember> [--flag value]';
 const SELF_PATH = fileURLToPath(import.meta.url);
 // 绝对路径：Agent 的 cwd 未必是仓库根，相对路径复制出去就不可执行（评审 S7）。
-const LAUNCH_COMMAND = `node "${SELF_PATH}" host open --app desktop`;
-// spawnHost 能执行的东西：桌面端本体，以及测试替身（.mjs/.js 用当前 node 跑）。
+const LAUNCH_COMMAND = `node "${SELF_PATH}" host open`;
+// 默认拉起的宿主是 Skylight 独立主机入口，不再探测/拉起 DSH 桌面端。
+const HOST_ENTRY = fileURLToPath(new URL('../app/main.mjs', import.meta.url));
+const HOST_SHELL_MODE = 'auto';
+// 独立主机的发现文件名（app/announce.mjs 的 discoveryFileName）：host-<pid>-<token8>.json。
+const HOST_DISCOVERY_FILE = /^host-\d+-[0-9a-z]+\.json$/;
+// spawnHost 能执行的东西：默认宿主入口、自定义启动器与测试替身（.mjs/.js 用当前 node 跑）。
 const EXECUTABLE = /\.(exe|cmd|bat|com|mjs|js)$/i;
-const UNINSTALL_KEYS = [
-  'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-  'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-  'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-];
 
 /**
  * `tail` must always be bounded: 0/negative/permanent streams are rejected and
@@ -51,7 +59,8 @@ const UNINSTALL_KEYS = [
  * @param {unknown} raw
  * @returns {number}
  */
-function tailTimeout(raw) {  if (raw === undefined) return DEFAULT_TAIL_TIMEOUT_MS;
+function tailTimeout(raw) {
+  if (raw === undefined) return DEFAULT_TAIL_TIMEOUT_MS;
   const value = Number(raw);
   if (!Number.isInteger(value) || value <= 0) {
     throw new Error('--timeout must be a positive integer in milliseconds; permanent streams are not allowed');
@@ -82,12 +91,17 @@ function parseArgs(argv) {
   return { command, sub, flags };
 }
 
+/** 文件名是不是独立主机的发现文件（旧 `cli-*.json` 不再认）。 */
+function isHostDiscoveryFileName(name) {
+  return HOST_DISCOVERY_FILE.test(name);
+}
+
 /**
- * 固定目录里每个宿主实例一份 `cli-<pid>-<token 前 8 位>.json`，按「先发布的优先」排
+ * 独立主机发现目录里每个实例一份 `host-<pid>-<token 前 8 位>.json`，按「先发布的优先」排
  * （mtime 升序，同刻按文件名）。多实例时命令行因此固定连到最先启动的那个；它退出后
  * 后面那份立刻顶上，不会出现「明明还有宿主在跑却报没开」。
  */
-function instanceDiscoveryFiles(directory = resolveStableDiscoveryDirectory()) {
+function hostDiscoveryFiles(directory = resolveHostDirectory()) {
   let names;
   try {
     names = fs.readdirSync(directory);
@@ -95,7 +109,7 @@ function instanceDiscoveryFiles(directory = resolveStableDiscoveryDirectory()) {
     return [];
   }
   return names
-    .filter(isInstanceDiscoveryFileName)
+    .filter(isHostDiscoveryFileName)
     .map((name) => path.join(directory, name))
     .map((file) => {
       try {
@@ -112,22 +126,15 @@ function instanceDiscoveryFiles(directory = resolveStableDiscoveryDirectory()) {
 /**
  * 接头文件的候选位置。
  *
- * 固定目录（`%LOCALAPPDATA%\skylight-cli\`，其它平台见 `resolveStableDiscoveryDirectory`）
- * 排第一：宿主写在那里，跟 TEMP 是否被重定向无关，工人沙箱也照样读得到；目录里每个
- * 实例一份，逐个判活。后面的临时目录候选是给**还没升级的宿主**留的——老宿主仍按
- * os.tmpdir() 写，照样能用。
- *
+ * 独立主机的发现目录（`resolveHostDirectory()`：SKYLIGHT_HOME 或
+ * `%LOCALAPPDATA%\skylight`，其它平台见 host/storage-paths.js）里每个实例一份，逐个判活。
  * 显式设了 DSH_SERIAL_CLI_DISCOVERY_FILE 就只认它（测试和高级用户要的就是「别去别处找」）。
+ * 旧桥的 `cli-*.json` / 临时目录旧文件已无旧宿主可连，不再回退。
  */
 function discoveryCandidates() {
   const override = process.env.DSH_SERIAL_CLI_DISCOVERY_FILE;
   if (typeof override === 'string' && override.trim() !== '') return [override];
-  const candidates = instanceDiscoveryFiles();
-  candidates.push(path.join(os.tmpdir(), DISCOVERY_NAME));
-  if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, 'Temp', DISCOVERY_NAME));
-  if (process.env.USERPROFILE) candidates.push(path.join(process.env.USERPROFILE, 'AppData', 'Local', 'Temp', DISCOVERY_NAME));
-  if (process.env.SystemRoot) candidates.push(path.join(process.env.SystemRoot, 'Temp', DISCOVERY_NAME));
-  return [...new Set(candidates)];
+  return hostDiscoveryFiles();
 }
 
 /** 偏好文件只记「人怎么选的」，不含任何 token/url；测试用 DSH_SERIAL_LAUNCHER_PREFS 重定向。 */
@@ -169,6 +176,9 @@ function readPrefs() {
 /**
  * 读单个接头文件。stat → 读 → stat 两次要一致：中途被改写时拿到的内容和 mtime
  * 会对不上，宁可不认，也别把「旧 pid + 新时间戳」这种组合当成新写的文件。
+ *
+ * 独立主机写 `{ v:1, pid, url, token, protocol, lock }`；显式覆盖的旧式最小文件
+ * （缺 `v`）也接受，但 `url`/`token` 缺一不可。
  */
 function readDiscoveryFile(file) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -177,8 +187,19 @@ function readDiscoveryFile(file) {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
       const after = fs.statSync(file).mtimeMs;
       if (before !== after) continue;
-      if (typeof parsed.url !== 'string' || typeof parsed.token !== 'string') return null;
-      return { file, url: parsed.url, token: parsed.token, pid: parsed.pid, mtimeMs: after };
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      if (parsed.v !== undefined && parsed.v !== 1) return null;
+      if (typeof parsed.url !== 'string' || parsed.url === '') return null;
+      if (typeof parsed.token !== 'string' || parsed.token === '') return null;
+      if (parsed.pid !== undefined && !Number.isInteger(parsed.pid)) return null;
+      return {
+        file,
+        url: parsed.url,
+        token: parsed.token,
+        pid: parsed.pid,
+        protocol: parsed.protocol,
+        mtimeMs: after,
+      };
     } catch {
       return null;
     }
@@ -228,9 +249,8 @@ async function resolveHost(file, { health = healthPid } = {}) {
 /**
  * 逐个候选判活，第一个活着的胜出。
  *
- * 某个候选里只剩一份死文件时不能整体判「没开」——必须继续试下一个候选：会话私有 temp
- * 里躺着旧文件、而活宿主写在 %LOCALAPPDATA%\Temp 时，曾经会误报「没开」，进而
- * 让 Agent 去启动第二个桌面端。
+ * 某个候选里只剩一份死文件时不能整体判「没开」——必须继续试下一个候选：目录里残留
+ * 一份旧文件、活宿主另有一份时，曾经会误报「没开」，进而让 Agent 去启动第二个宿主。
  */
 async function findLiveHost(options) {
   for (const file of readDiscoveries()) {
@@ -259,156 +279,96 @@ function hostNotRunning(action) {
     error: 'host-not-running',
     action,
     // 规矩得跟着产物走：AGENTS.md 不入库，这段文案是 Agent 一定拿得到的载体。
-    prompt: `Agent 想用 Skylight（${action}），但桌面端宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 ${LAUNCH_COMMAND}；不要自己决定启动。`,
+    prompt: `Agent 想用 Skylight（${action}），但宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 ${LAUNCH_COMMAND}；不要自己决定启动。`,
     canLaunch: ['desktop'],
     launchCommand: LAUNCH_COMMAND,
   };
 }
 
 /**
- * 用临时文件收子进程输出。管道在受限环境（由 IDE 派出的工人就跑在里面）会 EPERM，
- * 文件不会，所以探测命令必须走这条路，否则装着的桌面端也会被当成找不到。
+ * 启动宿主时把被重定向的 TEMP/TMP 还原成用户真实的临时目录。
+ *
+ * 宿主由工人进程拉起时不应继承会话私有的 TEMP；Windows 用 `%LOCALAPPDATA%\Temp`，
+ * 其它平台用系统临时目录（环境里显式带了 LOCALAPPDATA 时也按它算，测试/兼容一致）。
  */
-function runCaptured(command, args) {
-  const capture = path.join(os.tmpdir(), `dsh-serial-probe-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`);
-  const fd = fs.openSync(capture, 'w');
-  try {
-    execFileSync(command, args, { stdio: ['ignore', fd, 'ignore'], windowsHide: true, timeout: 20000 });
-  } catch {
-    // 命令不存在或返回非零都到这里；reg 没命中时返回 1，但能读到「0 match」。
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    return fs.readFileSync(capture, 'utf8');
-  } finally {
-    fs.rmSync(capture, { force: true });
-  }
-}
-
-/** 卸载项里的 DisplayIcon 才指向 exe；`@` 表示资源占位，其它字段（InstallLocation）不能执行。 */
-function parseDisplayIcons(output) {
-  const found = [];
-  for (const line of String(output).split(/\r?\n/)) {
-    const match = /DisplayIcon\s+REG_\w+\s+(.+)$/i.exec(line);
-    if (match === null) continue;
-    const value = match[1].split(',')[0].trim();
-    // `@` 开头是资源引用（图标资源 id），不是可执行文件路径。
-    if (value !== '' && !value.startsWith('@')) found.push(value);
-  }
-  return found;
-}
-
-function registryAppPath({ query = (key) => runCaptured('reg', ['query', key, '/s', '/f', APP_NAME, '/d']), exists = fs.existsSync } = {}) {
-  for (const key of UNINSTALL_KEYS) {
-    const hit = parseDisplayIcons(query(key)).find((candidate) => exists(candidate));
-    if (hit !== undefined) return hit;
-  }
-  return null;
-}
-
-/** 开始菜单里名字带产品名的 .lnk 才可能是桌面端；目标路径只有 Windows COM 解析得出来。 */
-function shortcutNames(names) {
-  return names.filter((name) => typeof name === 'string'
-    && name.toLowerCase().endsWith('.lnk')
-    && name.includes(APP_NAME));
-}
-
-function resolveShortcut(shortcut) {
-  return runCaptured('powershell', [
-    '-NoProfile', '-NonInteractive', '-Command',
-    `(New-Object -ComObject WScript.Shell).CreateShortcut('${shortcut.replaceAll("'", "''")}').TargetPath`,
-  ]).trim();
-}
-
-function shortcutAppPath(directory, {
-  readdir = (target) => fs.readdirSync(target, { recursive: true }),
-  resolve = resolveShortcut,
-  exists = fs.existsSync,
-} = {}) {
-  let names;
-  try {
-    names = readdir(directory);
-  } catch {
-    return null;
-  }
-  for (const name of shortcutNames(names)) {
-    const target = resolve(path.join(directory, name));
-    if (target !== '' && exists(target)) return target;
-  }
-  return null;
+function launcherEnv({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  const local = typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
+    ? env.LOCALAPPDATA.trim()
+    : null;
+  const stable = platform === 'win32' || local !== null
+    ? path.join(local ?? path.join(home, 'AppData', 'Local'), 'Temp')
+    : os.tmpdir();
+  return { ...env, TEMP: stable, TMP: stable };
 }
 
 /**
- * 探测桌面端可执行文件：偏好 appPath → DSH_SERIAL_APP_PATH → 卸载项 DisplayIcon → 开始菜单 .lnk。
- * **逐级回退**，命中即返回；显式路径失效也要继续往下试（契约要的是顺序，不是「只认一条」）。
- * `tried` 里用 `registry:` / `start-menu:` / `platform:` 前缀把「位置」和具体路径分开。
+ * 解析要启动的宿主：显式替身 → 记住的路径 → DSH_SERIAL_APP_PATH → 默认 Skylight 独立主机入口。
+ * 不再探测 DSH 桌面端的注册表/开始菜单——那会拉起或触碰已退役的桌面端。
  */
-function findAppPath({
+function resolveLauncher({
+  env = process.env,
   prefs = readPrefs(),
-  envPath = process.env.DSH_SERIAL_APP_PATH,
-  platform = process.platform,
   exists = fs.existsSync,
-  registry = () => registryAppPath({ exists }),
-  shortcut = (directory) => shortcutAppPath(directory, { exists }),
+  hostEntry = HOST_ENTRY,
 } = {}) {
+  const stub = env.DSH_SERIAL_CLI_LAUNCHER;
+  if (typeof stub === 'string' && stub.trim() !== '') {
+    return exists(stub) ? { path: stub } : { tried: [stub] };
+  }
   const tried = [];
   const explicit = [];
   if (typeof prefs?.appPath === 'string' && prefs.appPath.trim() !== '') explicit.push(prefs.appPath);
-  if (envPath) explicit.push(envPath);
+  if (typeof env.DSH_SERIAL_APP_PATH === 'string' && env.DSH_SERIAL_APP_PATH.trim() !== '') {
+    explicit.push(env.DSH_SERIAL_APP_PATH);
+  }
   for (const candidate of explicit) {
     tried.push(candidate);
     if (exists(candidate)) return { path: candidate };
   }
-  if (platform !== 'win32') {
-    tried.push('platform: 注册表与开始菜单探测只在 Windows 上有实现');
-    return { tried };
-  }
-  for (const key of UNINSTALL_KEYS) tried.push(`registry:${key}`);
-  const fromRegistry = registry();
-  if (fromRegistry !== null) return { path: fromRegistry };
-
-  const programs = path.join(
-    process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'),
-    'Microsoft', 'Windows', 'Start Menu', 'Programs',
-  );
-  tried.push(`start-menu:${programs}`);
-  const fromShortcut = shortcut(programs);
-  return fromShortcut === null ? { tried } : { path: fromShortcut };
+  tried.push(hostEntry);
+  return exists(hostEntry) ? { path: hostEntry } : { tried };
 }
 
-/** 要执行的启动器：测试/高级用户可以用 DSH_SERIAL_CLI_LAUNCHER 顶替真实桌面端。 */
 function launcherPath() {
-  const stub = process.env.DSH_SERIAL_CLI_LAUNCHER;
-  if (typeof stub === 'string' && stub.trim() !== '') {
-    return fs.existsSync(stub) ? { path: stub } : { tried: [stub] };
-  }
-  return findAppPath();
+  return resolveLauncher();
 }
 
 /**
- * 启动宿主时把被重定向的 TEMP/TMP 还原成用户真实的临时目录。
+ * 构造启动宿主的命令（单测只验构造，不真拉起）。
  *
- * 否则「由工人拉起来的宿主」会继承会话私有 temp，把接头文件写进一个别的会话再也
- * 看不到的地方——本卡的多候选只能兜住 CLI 这一侧，兜不住宿主自己写错位置。
+ * 默认入口 `app/main.mjs` 用当前 Node 以 `--shell=auto` 启动（与 stdio 代理一致，
+ * 主机 ready 后按需拉起壳）；自定义启动器 `.mjs/.js` 用当前 Node，`.cmd/.bat` 走 shell，
+ * 其它可执行文件直接执行。
  */
-function launcherEnv() {
-  const stable = process.platform === 'win32'
-    ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local'), 'Temp')
-    : os.tmpdir();
-  return { ...process.env, TEMP: stable, TMP: stable };
-}
-
-/** `.mjs`/`.js` 替身用当前 node 跑，`.cmd`/`.bat` 得走 shell；真正桌面端直接执行。 */
-function spawnHost(executable) {
+function hostLaunchSpec(executable = HOST_ENTRY, {
+  env = process.env,
+  node = process.execPath,
+  shellMode = HOST_SHELL_MODE,
+} = {}) {
   const extension = path.extname(executable).toLowerCase();
   const byNode = extension === '.mjs' || extension === '.js';
-  const child = spawn(byNode ? process.execPath : executable, byNode ? [executable] : [], {
-    env: launcherEnv(),
+  const isHostEntry = path.resolve(executable) === path.resolve(HOST_ENTRY);
+  const args = byNode ? [executable] : [];
+  if (byNode && isHostEntry) args.push(`--shell=${shellMode}`);
+  return {
+    command: byNode ? node : executable,
+    args,
+    cwd: isHostEntry ? path.dirname(executable) : undefined,
+    shell: extension === '.cmd' || extension === '.bat',
+    env: launcherEnv({ env }),
+  };
+}
+
+/** 按 hostLaunchSpec 拉起宿主进程。 */
+function spawnHost(executable) {
+  const spec = hostLaunchSpec(executable);
+  const child = spawn(spec.command, spec.args, {
+    env: spec.env,
     detached: true,
     stdio: 'ignore',
-    shell: extension === '.cmd' || extension === '.bat',
+    shell: spec.shell,
     windowsHide: true,
+    ...(spec.cwd === undefined ? {} : { cwd: spec.cwd }),
   });
   // 启动失败时 spawn 只在事件里报错；吞掉不是静默成功——等不到活着的接头文件就是 timeout。
   child.on('error', () => {});
@@ -428,7 +388,7 @@ function isNewDiscovery(current, before) {
 async function waitForNewHost(before, seconds, { read = readDiscoveries, resolve = resolveHost } = {}) {
   const deadline = Date.now() + seconds * 1000;
   for (;;) {
-    // 新宿主可能写在别的候选位置上（它自己的 TEMP 已经还原成稳定目录），所以逐个看。
+    // 新宿主可能写在别的候选位置上，所以逐个看。
     for (const current of read()) {
       if (!isNewDiscovery(current, before)) continue;
       // 用判活后的结果（/health 的 pid 才是真的），不是文件里写的那份。
@@ -556,70 +516,328 @@ async function ensureHost(action) {
   return { endpoint: host };
 }
 
-async function rpc(endpoint, payload) {
-  const response = await fetch(`${endpoint.url}/rpc`, {
+/** 独立主机 `/rpc` 的请求信封（§4.1）：`{ action, params, client }`，client.kind 只作分类。 */
+function buildRpcEnvelope(action, params, { pid = process.pid } = {}) {
+  return { action, params: params === undefined ? {} : params, client: { kind: 'cli', pid } };
+}
+
+/** 一次动作调用：带 `x-skylight-token` 头打 `POST /rpc`。 */
+async function rpcCall(endpoint, action, params, { fetchImpl = fetch, pid = process.pid } = {}) {
+  const response = await fetchImpl(`${endpoint.url}${ENDPOINTS.RPC}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'x-serial-log-token': endpoint.token,
+      [TOKEN_HEADER]: endpoint.token,
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(buildRpcEnvelope(action, params, { pid })),
   });
   const body = await response.json();
   return { status: response.status, body };
 }
 
-async function tail(endpoint, flags) {
-  const params = new URLSearchParams({
-    sessionId: flags.session ?? '',
-    pattern: flags.pattern ?? '',
-    matchMode: flags.mode === 'regex' ? 'regex' : 'substring',
-    timeoutMs: String(tailTimeout(flags.timeout)),
-    maxMatches: String(flags.max ?? 1),
-  });
-  // `--dsh-session` 本来就有；不给它就是默认项目（不是全部）。读通道和 status
-  // 一样按同一套作用域过滤，猜一个别项目的 sessionId 读不到内容。
-  if (typeof flags['dsh-session'] === 'string' && flags['dsh-session'] !== '') {
-    params.set('dshSessionId', flags['dsh-session']);
+const numberFlag = (value) => (value === undefined ? undefined : Number(value));
+
+/** `--limit` 的旧口径：正整数，缺省 200，上限 5000。 */
+function readLimit(raw) {
+  const value = Number(raw);
+  return raw !== undefined && Number.isInteger(value) && value > 0 ? Math.min(value, 5000) : 200;
+}
+
+/**
+ * CLI 命令 → 主机动作面请求（纯函数，单测直接验形状）。
+ *
+ * 旧桥的扁平 payload 不再使用：`open` 的 `portPath` 映射成 `serial.open` 的 `path`，
+ * `close` 走 `sessions.close`，`ssh-*` 走对应的 `ssh.*`；`read` 用 `serial.snapshot`
+ * 取尾部窗口，保持旧 CLI 的 0 起缓冲游标口径。
+ */
+function buildActionRequest(command, flags = {}) {
+  switch (command) {
+    case 'status':
+      return { action: ACTION_NAMES.HOST[0], params: {} };
+    case 'open':
+      return {
+        action: ACTION_NAMES.SERIAL[0],
+        params: {
+          path: flags.port,
+          baudRate: numberFlag(flags.baud),
+          // 不传就是 undefined：动作面按「没指定」处理，8-N-1 的既有默认行为不变。
+          dataBits: numberFlag(flags['data-bits']),
+          stopBits: numberFlag(flags['stop-bits']),
+          parity: flags.parity,
+          presencePolicy: flags['presence-policy'],
+          stableId: flags['stable-id'],
+        },
+      };
+    case 'ssh-open':
+      return {
+        action: ACTION_NAMES.SSH[0],
+        params: {
+          host: flags.host,
+          user: flags.user,
+          port: numberFlag(flags.port),
+          identityFile: flags['identity-file'],
+          password: flags.password,
+          profileId: flags.profile,
+          ...(typeof flags['project-key'] === 'string' && flags['project-key'] !== ''
+            ? { projectKey: flags['project-key'] }
+            : {}),
+        },
+      };
+    case 'close':
+      return { action: ACTION_NAMES.SESSIONS[4], params: { sessionId: flags.session } };
+    case 'read':
+      return {
+        action: ACTION_NAMES.SERIAL[3],
+        params: { sessionId: flags.session, maxLines: readLimit(flags.limit) },
+      };
+    case 'write':
+      return {
+        action: ACTION_NAMES.SERIAL[1],
+        params: { sessionId: flags.session, data: flags.data },
+      };
+    case 'ssh-write':
+      return {
+        action: ACTION_NAMES.SSH[1],
+        params: { sessionId: flags.session, data: flags.data },
+      };
+    case 'ssh-exec':
+      return {
+        action: ACTION_NAMES.SSH[2],
+        params: {
+          sessionId: flags.session,
+          command: typeof flags.command === 'string' ? flags.command.trim() : flags.command,
+          timeoutMs: numberFlag(flags.timeout),
+        },
+      };
+    case 'flash': {
+      let args = {};
+      if (typeof flags.json === 'string') args = JSON.parse(flags.json);
+      return { action: ACTION_NAMES.SERIAL[4], params: args };
+    }
+    default:
+      return null;
   }
-  const response = await fetch(`${endpoint.url}/stream?${params.toString()}`, {
-    headers: { 'x-serial-log-token': endpoint.token },
-  });
-  if (!response.ok) {
-    console.log(await response.text());
+}
+
+/** ssh-exec 的旧参数约束（单行、≤8000 字符、正整数超时）在 CLI 侧先判，错误码沿用主机校验码。 */
+const SSH_EXEC_MAX_CHARS = 8000;
+const SSH_EXEC_MAX_TIMEOUT_MS = 10 * 60 * 1000;
+function sshExecProblem(flags) {
+  const sessionId = typeof flags.session === 'string' ? flags.session.trim() : '';
+  if (sessionId === '') return 'ssh-exec requires a sessionId';
+  const command = typeof flags.command === 'string' ? flags.command.trim() : '';
+  if (command === '') return 'ssh-exec requires a non-empty command';
+  if (command.length > SSH_EXEC_MAX_CHARS) {
+    return `ssh-exec command must be at most ${SSH_EXEC_MAX_CHARS} characters`;
+  }
+  if (/[\r\n]/.test(command)) {
+    return 'ssh-exec command must be a single line; use ssh-write for interactive input';
+  }
+  if (flags.timeout !== undefined) {
+    const timeout = Number(flags.timeout);
+    if (!Number.isInteger(timeout) || timeout <= 0) {
+      return '--timeout must be a positive integer in milliseconds';
+    }
+    if (timeout > SSH_EXEC_MAX_TIMEOUT_MS) return `--timeout must not exceed ${SSH_EXEC_MAX_TIMEOUT_MS}ms`;
+  }
+  return null;
+}
+
+/** 旧 CLI `read` 的窗口/游标口径：0 起缓冲下标、尾部窗口、越界重新定基。 */
+function buildReadResult({ sessionId, lines, bufferTotal, limit, cursor }) {
+  const total = Number.isInteger(bufferTotal) && bufferTotal >= 0
+    ? Math.max(bufferTotal, lines.length)
+    : lines.length;
+  const linesStart = Math.max(0, total - lines.length);
+  const windowStart = Math.max(0, total - limit);
+  const asked = Number.isInteger(cursor) && cursor >= 0 && cursor <= total ? cursor : windowStart;
+  const from = Math.max(asked, windowStart);
+  const window = lines.slice(Math.max(0, from - linesStart));
+  const dropped = Math.max(0, windowStart - asked);
+  return {
+    ok: true,
+    action: 'read',
+    sessionId,
+    totalLines: total,
+    cursor: from,
+    nextCursor: from + window.length,
+    ...(dropped > 0 ? { dropped } : {}),
+    lines: window,
+  };
+}
+
+/** 一行/多行匹配器：旧 `tail --mode regex|substring` 口径。 */
+function tailMatcher({ pattern = '', mode = 'substring' } = {}) {
+  if (mode === 'regex') {
+    const regex = new RegExp(pattern, 'u');
+    return (line) => regex.test(typeof line?.text === 'string' ? line.text : String(line?.text ?? ''));
+  }
+  return (line) => (typeof line?.text === 'string' ? line.text : String(line?.text ?? '')).includes(pattern);
+}
+
+/** 串口日志流帧解析：只有 `data` 帧是新行；`snapshot` 是订阅时的旧缓冲，不参与 tail 匹配。 */
+function matchedLinesInFrame(frame, matcher) {
+  if (frame === null || typeof frame !== 'object' || frame.type !== 'data' || !Array.isArray(frame.lines)) {
+    return [];
+  }
+  return frame.lines.filter((line) => matcher(line));
+}
+
+/**
+ * `tail`：订阅独立主机的串口日志流（WS，`?token=` 鉴权；路径常量见 host/stream-paths.js），按旧 CLI 语义输出匹配行。
+ * 命中 `--max` 行立即关流返回 0；超时无命中返回 2；流/鉴权/会话错误返回 1。
+ */
+async function tail(endpoint, flags, { WebSocketImpl = WebSocket, print = (line) => console.log(line) } = {}) {
+  const sessionId = typeof flags.session === 'string' ? flags.session : '';
+  const pattern = typeof flags.pattern === 'string' ? flags.pattern : '';
+  if (sessionId === '' || pattern === '') {
+    print(JSON.stringify({
+      ok: false,
+      error: { code: 'session/validation-failed', message: 'tail requires --session and --pattern' },
+    }));
     return 1;
   }
-  let matched = 0;
-  let timedOut = false;
-  const decoder = new TextDecoder();
-  let buffer = '';
-  for await (const chunk of response.body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let index = buffer.indexOf('\n');
-    while (index >= 0) {
-      const line = buffer.slice(0, index).trim();
-      buffer = buffer.slice(index + 1);
-      index = buffer.indexOf('\n');
-      if (line === '') continue;
-      const event = JSON.parse(line);
-      if (event.type === 'match') {
-        matched += 1;
-        console.log(stripAnsi(event.line?.text ?? JSON.stringify(event.line)));
-      } else if (event.type === 'timeout') {
-        timedOut = true;
-      } else if (event.type === 'done') {
-        // Stream finished after the requested number of matches.
-      }
-    }
+  let matcher;
+  try {
+    matcher = tailMatcher({ pattern, mode: flags.mode === 'regex' ? 'regex' : 'substring' });
+  } catch (error) {
+    print(JSON.stringify({
+      ok: false,
+      error: { code: 'session/validation-failed', message: `invalid regex: ${error.message}` },
+    }));
+    return 1;
   }
-  return matched > 0 ? 0 : (timedOut ? 2 : 1);
+  const timeoutMs = tailTimeout(flags.timeout);
+  const rawMax = flags.max === undefined ? 1 : Number(flags.max);
+  const maxMatches = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : 1;
+  const url = new URL(`${endpoint.url.replace(/\/$/, '')}${SERIAL_LOG_STREAM_PATH}`);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('sessionId', sessionId);
+  url.searchParams.set(TOKEN_QUERY, endpoint.token);
+
+  return await new Promise((resolve) => {
+    let matched = 0;
+    let timedOut = false;
+    let settled = false;
+    let timer = null;
+    let ws;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      let done = false;
+      const complete = () => {
+        if (done) return;
+        done = true;
+        resolve(code);
+      };
+      try {
+        ws?.once?.('close', complete);
+        ws?.close?.();
+      } catch {
+        complete();
+      }
+      // 对端不回 close 帧时兜底强关，绝不把命令行挂住。
+      const force = setTimeout(() => {
+        try {
+          ws?.terminate?.();
+        } catch {
+          // 已经关了。
+        }
+        complete();
+      }, 500);
+      force.unref?.();
+      if (ws === undefined || ws.readyState === 2 || ws.readyState === 3) complete();
+    };
+    try {
+      ws = new WebSocketImpl(url.toString());
+    } catch (error) {
+      print(JSON.stringify({
+        ok: false,
+        error: { code: 'host-not-running', message: error instanceof Error ? error.message : String(error) },
+      }));
+      resolve(1);
+      return;
+    }
+    ws.on('open', () => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        finish(matched > 0 ? 0 : 2);
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    ws.on('message', (data) => {
+      if (settled) return;
+      let frame;
+      try {
+        const text = typeof data === 'string'
+          ? data
+          : (Buffer.isBuffer(data) ? data.toString('utf8') : String(data));
+        frame = JSON.parse(text);
+      } catch {
+        return;
+      }
+      for (const line of matchedLinesInFrame(frame, matcher)) {
+        matched += 1;
+        print(stripAnsi(typeof line?.text === 'string' ? line.text : JSON.stringify(line)));
+        if (matched >= maxMatches) {
+          finish(0);
+          return;
+        }
+      }
+    });
+    ws.on('unexpected-response', (_request, response) => {
+      if (settled) return;
+      const status = response?.statusCode;
+      try {
+        response?.resume?.();
+      } catch {
+        // 对端可能已经断了。
+      }
+      print(JSON.stringify({
+        ok: false,
+        error: status === 401
+          ? { code: 'host/unauthorized', message: 'token is missing, unknown, or revoked' }
+          : { code: 'host/internal', message: `stream upgrade failed (HTTP ${status})` },
+      }));
+      finish(1);
+    });
+    ws.on('error', (error) => {
+      if (settled) return;
+      print(JSON.stringify({
+        ok: false,
+        error: {
+          code: 'host-not-running',
+          message: error instanceof Error ? error.message : String(error),
+        },
+      }));
+      finish(1);
+    });
+    ws.on('close', (code) => {
+      if (settled) return;
+      if (code === 1008) {
+        print(JSON.stringify({
+          ok: false,
+          error: { code: 'session/not-found', message: `no serial session ${sessionId}` },
+        }));
+        finish(1);
+        return;
+      }
+      if (matched > 0) finish(0);
+      else if (timedOut) finish(2);
+      else finish(1);
+    });
+  });
 }
 
 async function main() {
   await migrateLauncherPrefsOnce();
   const { command, sub, flags } = parseArgs(process.argv.slice(2));
   if (command === 'host') return hostCommand(sub, flags);
-  // 拼错的命令不许被「宿主没开」掩盖成 3：那会让 Agent 去问 owner 要不要开桌面端（评审 S4）。
+  // 拼错的命令不许被「宿主没开」掩盖成 3：那会让 Agent 去问 owner 要不要开宿主（评审 S4）。
   if (!KNOWN_ACTIONS.includes(command)) {
     console.error(USAGE);
     return 64;
@@ -632,104 +850,117 @@ async function main() {
     endpoint = ensured.endpoint;
   }
 
+  if (command === 'tail') return tail(endpoint, flags);
+  if (command === 'ssh-exec') {
+    const problem = sshExecProblem(flags);
+    if (problem !== null) {
+      console.log(JSON.stringify({ ok: false, error: { code: 'session/validation-failed', message: problem } }));
+      return 1;
+    }
+  }
+
+  const request = buildActionRequest(command, flags);
+  if (request === null) {
+    console.error(USAGE);
+    return 64;
+  }
+  const { body } = await rpcCall(endpoint, request.action, request.params);
+
   if (command === 'status') {
-    const { body } = await rpc(endpoint, { action: 'status', dshSessionId: flags['dsh-session'] });
-    console.log(JSON.stringify(body));
-    return body.ok === true ? 0 : 1;
-  }
-  if (command === 'open') {
-    const { body } = await rpc(endpoint, {
-      action: 'open',
-      portPath: flags.port,
-      baudRate: flags.baud === undefined ? undefined : Number(flags.baud),
-      // 不传就是 undefined：桥与串口层按「没指定」处理，8-N-1 的既有默认行为不变。
-      dataBits: flags['data-bits'] === undefined ? undefined : Number(flags['data-bits']),
-      stopBits: flags['stop-bits'] === undefined ? undefined : Number(flags['stop-bits']),
-      parity: flags.parity,
-      presencePolicy: flags['presence-policy'],
-      stableId: flags['stable-id'],
-    });
-    console.log(JSON.stringify(body));
-    return body.ok === true ? 0 : 1;
-  }
-  if (command === 'ssh-open') {
-    const { body } = await rpc(endpoint, {
-      action: 'ssh-open',
-      host: flags.host,
-      user: flags.user,
-      port: flags.port === undefined ? undefined : Number(flags.port),
-      identityFile: flags['identity-file'],
-      password: flags.password,
-      profileId: flags.profile,
-      dshSessionId: flags['dsh-session'],
-      projectKey: flags['project-key'],
-    });
-    console.log(JSON.stringify(body));
-    return body.ok === true ? 0 : 1;
-  }
-  if (command === 'close') {
-    const { body } = await rpc(endpoint, { action: 'close', sessionId: flags.session });
-    console.log(JSON.stringify(body));
-    return body.ok === true ? 0 : 1;
-  }
-  if (command === 'read') {
-    const { body } = await rpc(endpoint, {
-      action: 'read',
-      sessionId: flags.session,
-      limit: flags.limit === undefined ? undefined : Number(flags.limit),
-      // 不带 --cursor 就原样留空：窗口取尾部，与既有调用行为逐字一致。
-      cursor: flags.cursor === undefined ? undefined : Number(flags.cursor),
-    });
-    if (Array.isArray(body.lines)) {
-      body.lines = body.lines.map((line) => (
-        line !== null && typeof line === 'object' && typeof line.text === 'string'
-          ? { ...line, text: stripAnsi(line.text) }
-          : line
-      ));
+    if (body.ok === true && body.value !== null && typeof body.value === 'object') {
+      const out = {
+        ok: true,
+        action: 'status',
+        sessions: Array.isArray(body.value.sessions) ? body.value.sessions : [],
+      };
+      if (typeof flags['dsh-session'] === 'string' && flags['dsh-session'] !== '') {
+        // 独立主机没有 DSH 会话库：保留旧字段形状，项目由主机的全局作用域给出。
+        out.dshSessionId = flags['dsh-session'];
+        out.projectKey = null;
+      }
+      console.log(JSON.stringify(out));
+      return 0;
     }
     console.log(JSON.stringify(body));
     return body.ok === true ? 0 : 1;
   }
-  if (command === 'write') {
-    const { body } = await rpc(endpoint, {
-      action: 'write',
+  if (command === 'read') {
+    if (body.ok !== true || body.value === null || typeof body.value !== 'object') {
+      console.log(JSON.stringify(body));
+      return body.ok === true ? 0 : 1;
+    }
+    const rawLines = Array.isArray(body.value.lines) ? body.value.lines : [];
+    const lines = rawLines.map((line) => (
+      line !== null && typeof line === 'object' && typeof line.text === 'string'
+        ? { ...line, text: stripAnsi(line.text) }
+        : line
+    ));
+    const stats = body.value.stats !== null && typeof body.value.stats === 'object' ? body.value.stats : {};
+    const cursor = flags.cursor === undefined ? undefined : Number(flags.cursor);
+    console.log(JSON.stringify(buildReadResult({
       sessionId: flags.session,
-      data: flags.data,
-      source: 'agent',
-    });
+      lines,
+      bufferTotal: stats.currentBufferLines,
+      limit: readLimit(flags.limit),
+      cursor,
+    })));
+    return 0;
+  }
+  if (command === 'open' || command === 'ssh-open') {
+    if (body.ok === true && body.value !== null && typeof body.value === 'object') {
+      console.log(JSON.stringify({ ok: true, action: command, session: body.value.session }));
+      return 0;
+    }
     console.log(JSON.stringify(body));
     return body.ok === true ? 0 : 1;
   }
-  if (command === 'ssh-write') {
-    const { body } = await rpc(endpoint, {
-      action: 'ssh-write',
-      sessionId: flags.session,
-      data: flags.data,
-      dshSessionId: flags['dsh-session'],
-    });
+  if (command === 'close') {
+    if (body.ok === true && body.value !== null && typeof body.value === 'object') {
+      console.log(JSON.stringify({
+        ok: true,
+        action: 'close',
+        sessionId: body.value.sessionId ?? flags.session,
+        closed: body.value.closed === true,
+      }));
+      return 0;
+    }
+    console.log(JSON.stringify(body));
+    return body.ok === true ? 0 : 1;
+  }
+  if (command === 'write' || command === 'ssh-write') {
+    if (body.ok === true && body.value !== null && typeof body.value === 'object') {
+      console.log(JSON.stringify({
+        ok: true,
+        action: command,
+        sessionId: body.value.sessionId ?? flags.session,
+        bytesWritten: body.value.bytesWritten,
+      }));
+      return 0;
+    }
     console.log(JSON.stringify(body));
     return body.ok === true ? 0 : 1;
   }
   if (command === 'ssh-exec') {
-    const { body } = await rpc(endpoint, {
-      action: 'ssh-exec',
-      sessionId: flags.session,
-      command: flags.command,
-      timeoutMs: flags.timeout === undefined ? undefined : Number(flags.timeout),
-      dshSessionId: flags['dsh-session'],
-    });
+    if (body.ok === true && body.value !== null && typeof body.value === 'object') {
+      const value = body.value;
+      console.log(JSON.stringify({
+        ok: true,
+        action: 'ssh-exec',
+        sessionId: flags.session,
+        ...value,
+        // 旧 CLI 字段：主机侧以 exitCodeKnown（且屏幕未被截断）作为输出完整可确认的判据。
+        stdoutComplete: value.exitCodeKnown === true && value.screen?.truncated !== true,
+      }));
+      return 0;
+    }
     console.log(JSON.stringify(body));
     return body.ok === true ? 0 : 1;
   }
   if (command === 'flash') {
-    let args = {};
-    if (typeof flags.json === 'string') args = JSON.parse(flags.json);
-    const { body } = await rpc(endpoint, { action: 'flash', arguments: args });
-    console.log(JSON.stringify(body));
-    return body.ok === true ? 0 : 1;
-  }
-  if (command === 'tail') {
-    return tail(endpoint, flags);
+    const result = body;
+    const out = { ok: body.ok === true, action: 'flash', result };
+    console.log(JSON.stringify(out));
+    return out.ok ? 0 : 1;
   }
   console.error(USAGE);
   return 64;
@@ -752,20 +983,26 @@ if (isDirectRun) {
 
 export {
   tailTimeout,
-  parseDisplayIcons,
-  findAppPath,
-  registryAppPath,
-  shortcutAppPath,
-  shortcutNames,
   resolveHost,
   findLiveHost,
   discoveryCandidates,
-  instanceDiscoveryFiles,
+  hostDiscoveryFiles,
+  isHostDiscoveryFileName,
+  readDiscoveryFile,
   readDiscoveries,
-  runCaptured,
   launcherEnv,
+  resolveLauncher,
+  hostLaunchSpec,
   isNewDiscovery,
   waitForNewHost,
   hostNotRunning,
   LAUNCH_COMMAND,
+  HOST_ENTRY,
+  buildRpcEnvelope,
+  rpcCall,
+  buildActionRequest,
+  buildReadResult,
+  tailMatcher,
+  matchedLinesInFrame,
+  tail,
 };

@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import os from 'node:os';
-import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { errorDetails, failure, operationErrorMessage } from '../host/operation-result.js';
 import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { SerialPortTransport } from '../host/serial-transport.js';
-import { createSerialCliBridge } from '../host/serial-cli-bridge.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { createHostServer } from '../host/host-server.js';
+import { TOKEN_HEADER } from '../host/protocol.js';
 import { CONNECTION_ERROR_INFO } from '../client-src/lib/error-copy.js';
 import { en, zh } from '../client-src/lib/i18n.js';
 import { connectionErrorInfo } from '../client-src/ui/log-view.js';
@@ -185,25 +185,36 @@ test('面板：session/close-timeout 渲染出串口没断开的标题、正文�
 });
 
 test('CLI 出口：中文可读文案 + code + cause 一起给', async (t) => {
-  const discoveryFile = path.join(os.tmpdir(), `dsh-serial-log-close-timeout-${randomUUID()}.json`);
-  const bridge = createSerialCliBridge({
-    discoveryFile,
-    service: {
-      async close() {
-        throw Object.assign(new Error('Serial port close timed out'), {
-          code: CLOSE_TIMEOUT_CODE,
-          details: { cause: 'SessionClosePending' },
-        });
+  // CLI 现在走独立主机的动作面（sessions.close）：同一份中文文案、code 与 details.cause 必须经
+  // /rpc 信封原样交给命令行。
+  const rootToken = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 5 + 1) & 0xff)).toString('base64url');
+  const clients = new ClientRegistry({ rootToken });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: {
+      sessions: {
+        listSessions: () => [{ id: 'serial-log-1', sessionType: 'serial', state: 'open' }],
+        async close() {
+          throw Object.assign(new Error('Serial port close timed out'), {
+            code: CLOSE_TIMEOUT_CODE,
+            details: { cause: 'SessionClosePending' },
+          });
+        },
       },
     },
   });
-  t.after(() => bridge.dispose());
-  const endpoint = await bridge.ready;
+  const host = createHostServer({ dispatcher, clientRegistry: clients });
+  const port = await host.listen();
+  t.after(() => host.close());
 
-  const response = await fetch(`${endpoint.url}/rpc`, {
+  const response = await fetch(`http://127.0.0.1:${port}/rpc`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-serial-log-token': endpoint.token },
-    body: JSON.stringify({ action: 'close', sessionId: 'serial-log-1' }),
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: rootToken },
+    body: JSON.stringify({
+      action: 'sessions.close',
+      params: { sessionId: 'serial-log-1' },
+      client: { kind: 'cli', pid: process.pid },
+    }),
   });
   const body = await response.json();
 

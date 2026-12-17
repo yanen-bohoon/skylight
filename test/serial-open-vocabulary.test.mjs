@@ -1,11 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import os from 'node:os';
-import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
-import { createSerialCliBridge } from '../host/serial-cli-bridge.js';
 import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SessionRegistry } from '../host/session-registry.js';
@@ -98,33 +94,24 @@ async function driveTool(action, input) {
   return outcome(result, service.calls.at(-1));
 }
 
-async function withCliBridge(run) {
+/**
+ * CLI 现在走独立主机的动作面（`serial.open`）：用真 dispatcher + 假服务驱动，
+ * 与 RPC/工具入口对照同一份打开词汇表。`--port` 等 CLI 旗标到 `serial.open` 参数的
+ * 映射在 `serial-cli-standalone.test.mjs` 里单独验。
+ */
+async function driveCli(input) {
   const service = createFakeService();
-  const bridge = createSerialCliBridge({
-    service,
-    discoveryFile: path.join(os.tmpdir(), `dsh-serial-open-vocabulary-${randomUUID()}.json`),
-  });
-  const endpoint = await bridge.ready;
-  try {
-    return await run(endpoint, service);
-  } finally {
-    await bridge.dispose();
+  const clients = new ClientRegistry({ rootToken: VOCAB_ROOT_TOKEN });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
+  const params = {};
+  for (const [field] of Object.entries(OPEN_FIELD_NAMES)) {
+    if (input[field] !== undefined) params[field] = input[field];
   }
-}
-
-async function driveCli(endpoint, service, input) {
-  const before = service.calls.length;
-  const payload = { action: 'open' };
-  for (const [field, name] of Object.entries(OPEN_FIELD_NAMES)) {
-    if (input[field] !== undefined) payload[name] = input[field];
-  }
-  const response = await fetch(`${endpoint.url}/rpc`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-serial-log-token': endpoint.token },
-    body: JSON.stringify(payload),
-  });
-  const body = await response.json();
-  return outcome(body, service.calls.length > before ? service.calls.at(-1) : undefined);
+  const body = await dispatcher.dispatch(
+    { action: 'serial.open', params, client: { kind: 'cli', pid: 1 } },
+    { token: VOCAB_ROOT_TOKEN },
+  );
+  return outcome(body, service.calls.length > 0 ? service.calls.at(-1) : undefined);
 }
 
 /**
@@ -204,14 +191,14 @@ function rowsOf(matrix) {
 }
 
 test('serial open: the same input gets the same verdict at all four entry points', async () => {
-  await withCliBridge(async (endpoint, cliService) => {
+  {
     for (const row of rowsOf(FIELD_MATRIX)) {
       const label = `${row.field}/${row.variant}`;
       const results = {
         rpc: await driveRpc(row.input),
         toolOpen: await driveTool('open', row.input),
         waitOnline: await driveTool('wait-online', row.input),
-        cli: await driveCli(endpoint, cliService, row.input),
+        cli: await driveCli(row.input),
       };
 
       for (const [name, result] of Object.entries(results)) {
@@ -237,7 +224,7 @@ test('serial open: the same input gets the same verdict at all four entry points
       const messages = new Set(Object.values(results).map((result) => result.message));
       assert.equal(messages.size, 1, `${label}: one rejection sentence, got ${JSON.stringify([...messages])}`);
     }
-  });
+  }
 });
 
 /* ─────────── §3.5 名字：动作面 → 真服务 → 注册表，一路看到的必须是同一个值 ─────────── */
@@ -364,7 +351,7 @@ test('serial open: the agent tool now accepts full 7E1 framing', async () => {
     stableId: 'usb-1',
     presencePolicy: 'intermittent',
   });
-  const cli = await withCliBridge((endpoint, service) => driveCli(endpoint, service, input));
+  const cli = await driveCli(input);
 
   for (const [name, result] of Object.entries({ rpc, toolOpen, waitOnline, cli })) {
     assert.equal(result.ok, true, `${name}: 7E1 must be accepted`);
