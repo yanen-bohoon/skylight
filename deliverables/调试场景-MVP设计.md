@@ -4,6 +4,7 @@
 - **日期**：2026-12-17。
 - **分支**：`debug-mvp-design`，从 `main` 的 `5f321e2` 切出。
 - **本卡产出**：只新增本文档；不改业务代码、不改测试、不安装工具、不连接或操作任何真实探针/目标。
+- **返工（2026-12-17）**：按 controller 反馈新增 **§13「人视图与 IDE 集成」**（面板线框、字段来源、源码位置、可选 loopback GDB、Agent 视图、阶段）；仍只改本文档，不实现 UI。
 - **本机事实的核对方式**：只读的 PATH/`where` 查询与 Windows PnP 设备枚举（见 §8.1），没有打开探针、没有 halt 任何目标。
 
 ---
@@ -20,6 +21,7 @@
 | 6 | Windows | Host 在 Windows；OpenOCD 按“用户指定 → PATH → winget/xpack 包目录 → 常见目录”发现，**Host 不自动安装**；本机 ST-Link 已绑定 WinUSB（2.2.0.0），无 OpenOCD；winget 可见 `xpack-dev-tools.openocd-xpack 0.12.0-7`；mingw `gdb.exe` 不是 ARM GDB，不使用。 |
 | 7 | 验证 | Phase 1 以“attach 前后目标状态不变 / 读寄存器与内存 / 拔出恢复 / 审计落盘”验收；Phase 2 以“halt 后寄存器稳定、reset、RAM-only load-and-run 的 LED/串口输出、flash 段被拒”验收；**没有 owner 书面授权，不得 halt 正在运行的目标**（§9.1）。 |
 | 8 | 演进 | 先 ST-Link/STM32；OpenOCD 配置可扩 J-Link/CMSIS-DAP/RP2040；FPGA（openFPGALoader）与 Zynq（XSCT）是**独立后端**，不塞进 `debug.*`；烧录（flash/QSPI/选项字节/解锁）不在本设计内。 |
+| 9 | 人视图 | 在现有 session 列表/pane 里加一个 `debug` 卡片：**状态与卡住原因 → PC/LR/SP 与源码位置 → 寄存器/内存/反汇编 → CFSR/HFSR 故障解码 → 事件时间线与串口日志按主机时间对齐 → 场景包导出**；所有字段来自 §4 的 debug 动作（不新增工具/动作/事件），源码位置打开外部编辑器；IDE 接入是**可选 loopback GDB server**（默认关闭、仅 shell、审计、单控制者）。详见 §13。 |
 
 ---
 
@@ -48,8 +50,8 @@
 
 - **不写 Flash、不擦除、不写 QSPI/OTP/选项字节、不解锁/读保护、不做量产烧录**。这些留在烧录 job 模型里，与调试面分开（§4.5）。
 - **不改造 `serial.flash`**：ESP32/esptool 路径保持原样；调试面不是第二条烧录路径。
-- **不做 GDB 调试器集成**（MI、断点符号、watch、RTOS 感知、trace/SWO/ETM）。
-- **不做完整 IDE/UI 改版**：本文只定义 Host 侧能力与最小可观测面；界面实现另开卡。
+- **不把 GDB MI 作为 Skylight 的控制面**（MI、watch、RTOS 感知、trace/SWO/ETM）。可选的 IDE 接入（§13.6）是**外部 GDB 客户端直连 OpenOCD 的 loopback GDB server**，Skylight 不解析 MI，也不把 IDE 当作第二套会话模型。
+- **不做完整 IDE、不做内置源码编辑器**：人视图的**信息架构、字段来源与交互**在 §13 定义；界面实现另开卡。不内置源码编辑器、不做源码级单步/断点（源码级能力交给外部 IDE 或更后）。
 - **不把断点/单步塞进 MVP**：断点要处理硬件断点数量、目标特定 patch、步进中断语义与 UI 单步状态机，风险与工作量都显著高于 halt/resume/reset/load；先把“能停、能看、能装、能跑”做对。
 - **不安装 OpenOCD/驱动、不修改系统驱动绑定**：Windows 驱动是人工/管理员动作，Host 只发现并引导（§8）。
 
@@ -143,7 +145,8 @@ Host (Windows Node 进程, app/main.mjs)
 5. Host 崩溃/被强杀：OpenOCD 可能成为孤儿并继续持有探针。MVP **不自动杀未知进程**；下次 `debug.open` 报 `debug/probe-busy`，错误详情给出“关闭 STM32CubeProgrammer/ST-Link Utility 或重新插拔探针”的引导。后续可在 `debug.probes` 里显示“疑似被占用”。
 
 **端口分配：**
-- 只开 **Tcl RPC** 一个回环端口；`telnet_port 0`、`gdb_port 0` 关闭；`bindto 127.0.0.1`。
+- **默认只开 Tcl RPC 一个回环端口**；`telnet_port 0`、`gdb_port 0` 关闭；`bindto 127.0.0.1`。
+- **唯一的例外是 §13.6 的可选 IDE 接入**：显式 `gdbServer:"loopback"` 时，Host 再分配一个回环临时端口并传 `gdb_port <port>`（仍然 `bindto 127.0.0.1`、`telnet_port 0`）；该端口只在该调试会话生命周期内存在，默认不开启，且 Skylight 的 R2/R3 在 IDE 控制期间让出执行权。除这个显式开关外，任何路径都不开 GDB server。
 - 端口由 Host 用 `net.createServer().listen(0,"127.0.0.1")` 取一个空闲端口后关闭，再传给 OpenOCD；存在极小的 TOCTOU 窗口，OpenOCD 启动失败（端口被占）时换一个端口重试，最多 3 次。
 - 不使用固定 6666/4444/3333：多会话并存时固定端口必冲突。
 
@@ -160,6 +163,8 @@ Host (Windows Node 进程, app/main.mjs)
 | GDB MI + `arm-none-eabi-gdb` | 断点/单步/符号/ELF 语义成熟 | 本机没有 ARM GDB（mingw gdb 不是 ARM）；要再装一套工具链；MI 是第二套状态机；仍要先起 OpenOCD 的 gdb server；Phase 1 的读寄存器/内存用不上 MI 的复杂度 | **不用**。若未来做断点/符号级调试，再评估 ARM GDB，且仍不改变动作面契约。 |
 | 直接 libusb/GDB remote（不经 OpenOCD） | 无 OpenOCD 依赖 | 要自己实现 ST-Link/CMSIS-DAP/J-Link 协议、WinUSB 驱动、目标 examine、Flash 算法、复位语义；工作量与风险远超 MVP；且仍然要面对驱动冲突 | **拒绝**。OpenOCD 就是这一层的成熟实现。 |
 
+> 注：§13.6 的可选 IDE 接入**不是**把 GDB MI 引进 Skylight；它是让外部 IDE 的 GDB 客户端直连 OpenOCD 的 `gdb_port`，Skylight 仍然只用 Tcl RPC，且不解析 MI。
+
 **Tcl RPC 的实现边界：**
 - 新增 `host/openocd-rpc.js`（L1 适配器）：负责连接、帧读写、超时、Tcl 值解析、错误归一化；**不知道**会话/项目/审计。
 - RPC 帧格式（0x1A 终止符等）以选定的 OpenOCD 0.12.0 构建为准；实现前先做 spike（§9.4），把帧格式、`reg`/`read_memory`/`load_image`/`cortex_m dhcsr`/`adapter voltage` 的真实返回抓下来。适配器隔离这一层，即使将来换成 telnet/一次性命令，动作面契约不变。
@@ -175,7 +180,7 @@ openocd.exe
   -f target/<profile>.cfg               # Phase 1 可为 target/cortex_m.cfg
   -c "tcl_port <port>"
   -c "telnet_port 0"
-  -c "gdb_port 0"
+  -c "gdb_port 0"                       # 默认；仅 §13.6 的 IDE 模式改成 -c "gdb_port <gdbPort>"
   -c "bindto 127.0.0.1"
   -c "init"
 ```
@@ -303,8 +308,12 @@ openocd.exe
 | `target` | string | 否 | profile id（`cortex_m`/`stm32f1x`/…）或 `"auto"`；默认 `"auto"`。 |
 | `control` | string | 否 | `"readonly"`（默认）或 `"full"`；`full` 只是允许后续 R2/R3，本身不 halt。 |
 | `name` | string | 否 | 0–40，trim/去控制字符；空 = 缺省，主机补 `${probeName} #n`。 |
+| `elfPath` | string | 否 | 绝对路径、普通文件、1 B–8 MiB；用于 ELF/DWARF 符号化（§13.5）。解析失败不阻断 open，返回 `symbols.loaded:false`。 |
+| `gdbServer` | string | 否 | `"off"`（默认）/`"loopback"`；**仅 `client.kind:"shell"`**，否则 `debug/human-only`；Phase 2.5 才接线（§13.6）；MCP 面永不暴露。 |
 
-- **成功 value**：`{ session, probe, target, openocd:{version,pid?} }`；`session` 是 11 个冻结字段 + 调试端点字段（§6.1）。
+- **成功 value**：`{ session, probe, target, openocd:{version,pid?}, symbols, gdb }`；`session` 是 11 个冻结字段 + 调试端点字段（§6.1）。
+  - `symbols`：`{loaded:true, file, sha256, format, dwarf, functions, lines}` 或 `{loaded:false, reason}`（未给 `elfPath`/解析失败）；只读派生字段。`symbols.file` 与 `location.file` 同一路径纪律：MCP 响应省略或给相对路径，完整宿主路径只给 shell/CLI。
+  - `gdb`：`{enabled:true, host:"127.0.0.1", port}`，只在 `gdbServer:"loopback"` 且 `client.kind:"shell"` 时出现；MCP/CLI 一律不返回端口（`{enabled:false}` 或省略）。`gdb` 是可选控制通道的描述（默认关闭）；`symbols` 与 `gdb` 都不新增动作/工具/事件，`session` 的冻结字段不变。
 - **失败**：`debug/tool-missing`、`debug/config-missing`、`debug/probe-not-found`、`debug/probe-busy`、`debug/target-ambiguous`、`debug/open-failed`、`debug/timeout`。
 - **状态语义**：不执行 halt/reset；`init` 后读 `cortex_m dhcsr`。若读到的状态是 `halted`，如实返回 `target.state:"halted"` 并在 `openocd.attachHalted:true` 标注；验收要求“运行中的目标 attach 后仍 running”（§9.2）。若所选 OpenOCD/目标配置无法避免 `init` 时 halt，该事实必须写进返回与审计，且默认只读 attach 在该配置上**不成立**（需 owner 授权或改用已知 halted 的目标）。
 
@@ -327,15 +336,32 @@ openocd.exe
     "name": "stm32f1x.cpu",
     "config": "target/stm32f1x.cfg",
     "core": "cortex-m3",
-    "state": "running",
+    "state": "halted",
     "idcode": "0x1ba01477",
     "cpuid": "0x412fc231",
     "dbgmcuIdcode": "0x20036410",
     "voltage": 3.3
   },
-  "openocd": { "alive": true }
+  "openocd": { "alive": true },
+  "haltReason": { "kind": "breakpoint", "detail": "DFSR.BKPT / halted due to breakpoint", "at": 1766000000000 },
+  "fault": {
+    "available": true,
+    "cfsr": "0x00000000",
+    "hfsr": "0x00000000",
+    "mmfar": "0x00000000",
+    "bfar": "0x00000000",
+    "dfsr": "0x00000002",
+    "causes": [{ "register": "DFSR", "bit": 1, "name": "BKPT", "text": "断点命中" }],
+    "summary": "断点命中；无用法/总线/硬故障"
+  },
+  "location": { "address": "0x08001A2E", "function": "main", "file": "src/main.c", "line": 42, "column": 3 }
 }
 ```
+
+- **`haltReason`**：目标 halted 时给出；`kind` ∈ `manual|breakpoint|watchdog|fault|reset|external|unknown`；running 时为 `null`。Host 依据 DFSR/CFSR/HFSR、OpenOCD 日志与动作历史（`debug.halt`/`debug.reset` 的 `reason`）推导；**没有证据就写 `unknown`，不猜**（§13.4.1）。
+- **`fault`**：目标 halted 且是 Cortex-M 时给出；Host 内部用只读 `read_memory` 读 CFSR/HFSR/MMFAR/BFAR/DFSR，再由 `host/debug-faults.js`（L0）解码；running/非 Cortex-M 时 `{available:false, reason}`。原始值与人类可读 `causes`/`summary` 同时返回（§13.4.2）。这 5 个字是 `debug.state` 的固定内部读，**不单独审计**（避免状态轮询刷审计）；用户主动的 `debug.memory.read` 每次审计。
+- **`location`**：有 ELF/DWARF 符号时给出 PC 的 `function/file/line/column`；没有符号为 `null`（§13.5）。`file` 对 shell 为可打开的路径，对 MCP 为相对路径或 `<host-path>` 占位（宿主路径纪律）。
+- 这三个字段都是**只读派生**，不新增动作/工具/事件；`debug.state` 仍是 R0。
 
 - 所有身份字段都可为 `null`（读不到就如实为 null，不猜）；`state` 为 `running|halted|unknown`。
 - **失败**：`session/not-found`、`debug/probe-lost`、`debug/timeout`。
@@ -348,9 +374,12 @@ openocd.exe
 |---|---|---|---|
 | `sessionId` | string | 是 | 非空。 |
 | `names` | string[] | 否 | 1–32 个；每个 `^[A-Za-z0-9_.]{1,32}$`；缺省读全部通用寄存器。 |
+| `include` | string[] | 否 | 只能是 `["disassembly"]`；缺省不返回反汇编。 |
 
 - **前置**：目标必须已 halted；running → `debug/target-running`（**不隐式 halt**）。
-- **成功 value**：`{ sessionId, state:"halted", registers:[{name,value}], target }`；`value` 为十六进制字符串（如 `"0x20004ff0"`），不返回原始字节。
+- **成功 value**：`{ sessionId, state:"halted", registers:[{name,value}], location, lrLocation, disassembly, target }`；`value` 为十六进制字符串（如 `"0x20004ff0"`），不返回原始字节。
+  - `location`/`lrLocation`：PC/LR 的符号位置（有 ELF/DWARF 时）；没有符号为 `null`。
+  - `disassembly`：仅当 `include` 含 `"disassembly"`；`{available:true, instructions:[{address,bytes,text,current}]}` 或 `{available:false, reason}`。Host 内部用 OpenOCD `disassemble`（引擎 spike 确认）或内部 Thumb 解码器；面板也可退回 `debug.memory.read` 的字节自行解码（§13.2）。
 - **失败**：`debug/target-running`、`debug/register-not-found`、`debug/probe-lost`、`session/not-found`。
 
 #### 4.3.6 `debug.memory.read`
@@ -471,11 +500,13 @@ openocd.exe
 | `debug/operation-failed` | 控制命令失败（非以上具体原因） | `{cause, openocdCode?}` |
 | `debug/timeout` | RPC/启动/命令超时 | `{phase:"spawn\|rpc\|command", ms}` |
 | `debug/close-failed` | 关闭时无法收尾 | `{cause}` |
-| `debug/busy` | 与 `serial.flash` 的设备操作锁冲突（调试侧口径） | `{holder:"serial.flash"}` |
+| `debug/busy` | 与 `serial.flash` 的设备操作锁冲突，或 IDE 控制期间请求 R2/R3 | `{holder:"serial.flash\|ide"}` |
 | `session/not-found` | 会话 id 未知或不在调用方 scope | 复用现有 |
 | `session/closed` | 操作中会话被关闭 | 复用现有 |
 | `session/validation-failed` | 参数/枚举/范围/路径格式错 | 复用现有 |
 | `host/unauthorized` / `session/scope-required` | 令牌/作用域 | 复用现有 |
+
+**补充**：`debug/human-only` 也用于非 `shell` 客户端请求 `debug.open` 的 `gdbServer:"loopback"`（§13.6）；不新增错误码。
 
 **MCP 面**：`ERROR_CODE_MAP` 只映射三个 host 码（`host/start-failed`、`host/start-timeout`、`host/unauthorized`），`debug/*` 原样透传；不新增 MCP 专属错误码。
 
@@ -529,6 +560,7 @@ openocd.exe
 | `name` | string | `open` | 0–40。 |
 | `sessionId` | string | 除 `probes` 外 | 会话 id。 |
 | `names` | string[] | `registers` | ≤32 个。 |
+| `include` | string[] | `registers` | 只能是 `["disassembly"]`（§13.3/§13.7）。 |
 | `address` | string | `memory` | `0x...`/十进制。 |
 | `length` | integer | `memory` | 1–4096。 |
 | `encoding` | string enum | `memory` | `hex`/`base64`。 |
@@ -536,7 +568,7 @@ openocd.exe
 | `cursor`/`maxBytes`/`maxLines`/`waitMs` | integer | `read` | 见 §4.3.7。 |
 | `planAction` | string enum | `plan` | `reset`/`load`。 |
 | `mode` | string enum | `plan`(reset)/`reset` | `halt`/`run`。 |
-| `elfPath` | string | `plan`/`load` | 绝对路径。 |
+| `elfPath` | string | `open`/`plan`/`load` | 绝对路径；`open` 用于符号化（§13.5），`plan`/`load` 用于 RAM-only 校验。 |
 | `run` | boolean | `plan`/`load` | 默认 true。 |
 | `confirm` | boolean | `halt`/`resume` | 必须 true。 |
 | `confirmToken` | string | `reset`/`load` | 来自 `plan`。 |
@@ -545,6 +577,7 @@ openocd.exe
 - **映射**：`TOOL_ACTIONS` 不能把 1 个工具静态映射到 12 个动作；在 `rpcRequest` 里按 `toolName === "debug"` + `args.action` 查一张 `DEBUG_TOOL_ACTIONS` 表（值按索引取自 `ACTION_NAMES.DEBUG`，不写字面量）：`probes→debug.probes`、`memory→debug.memory.read`、其余同名加 `debug.` 前缀。`toolArgumentProblem` 负责跨字段规则（哪个 action 需要哪些字段），与动作层共用 `host/debug-parameters.js` 的 L0 表，避免第二份校验。
 - **结果**：成功 `{ok:true, ...value}`（`mcpResult` 展开 `ok(value)`）；失败 `isError:true` + `{ok:false,error:{code,message,details?}}`。`debug` 不需要 `mcpResult` 的特例（不像 `serial_flash` 的裸结果）。
 - **身份字段**：`project` 由 `rpcRequest` 映射为 `params.projectKey`；`projectKey`/`agent`/`scope` 一律从工具参数剥掉（现有逻辑，不改）。
+- **不暴露给 MCP 的参数**：`gdbServer` 不在工具 schema 里（§13.6 的 IDE 接入是 shell-only 的显式开关；MCP/CLI 无法开启，也不返回 GDB 端口）。`debug.state` 的 `haltReason`/`fault`/`location`、`debug.registers` 的 `location`/`disassembly` 是现有 action 的只读派生字段，agent 直接拿到，不需要新工具。
 
 ### 5.3 描述长度与 JSON 预算
 
@@ -646,6 +679,7 @@ openocd.exe
 | **R1 只读调试 / 会话** | `debug.open`、`debug.close`、`debug.registers`、`debug.memory.read` | 读寄存器/内存需要目标已 halted；attach 不主动 halt；close 结束调试 | 允许（但 attach 可能受 `init` 副作用影响，见 §4.3.2） | 无（`open` 的 `control:"full"` 是后续能力的显式选择） | **全落** |
 | **R2 执行控制** | `debug.halt`、`debug.resume` | 是（停/跑） | 会话必须 `control:"full"` | `confirm:true` + `reason` | 全落 |
 | **R3 破坏性/外部可见** | `debug.reset`、`debug.load`、未来 `debug.memory.write` | 是（复位/运行新程序/写内存） | 会话必须 `control:"full"`；MVP **human-only** | `debug.plan` 的 token + `reason` | 全落 |
+| **R2+ 控制通道（可选）** | `debug.open` 的 `gdbServer:"loopback"`（§13.6） | 开启本身不改目标，但把完整执行控制交给本机 GDB 客户端 | **默认 off**；仅 `client.kind:"shell"`；显式 UI 开启 | GDB 协议无鉴权，靠 loopback + 显式开启 + 会话生命周期；开启期间 Skylight R2/R3 让出 | 全落（`details.mode:"gdb-loopback"`） |
 | **R4 Flash 类** | 不在本设计内（`serial.flash` 现有） | 是（写 Flash/擦除） | 现有口径 | 现有口径 | 现有口径 |
 
 - **R3 的 human-only 是 MVP 策略**：`client.kind === "shell"` 才能执行 `reset/load`；`mcp`/`cli` 返回 `debug/human-only`，但可以调用 `debug.plan` 准备计划。这样 Agent 能“把计划做好、把风险讲清”，但最后一下由人按。若 owner 认为可以放开，改为“agent 凭 plan token 执行”只需改一处策略判断（开放问题 §11.2）。
@@ -681,6 +715,7 @@ openocd.exe
 6. **R3 human-only（MVP）**：Agent 可以计划，不能执行 reset/load。
 7. **RAM-only load**：所有 `PT_LOAD` 段必须在目标 profile 的 RAM 范围内；任何 Flash/外设/未知地址 → `debug/load-rejected`，**在执行前拒绝**，不写任何字节。
 8. **不碰 Flash 控制器**：不调用 OpenOCD 的 `flash write_image`/`program`/`erase`；动作面没有对应动作；即使未来做烧录，也另开 job 模型。
+9. **IDE GDB loopback（§13.6）默认关闭**：只有 shell 能显式开启；开启即把**完整执行控制**（halt/resume/写内存）交给本机 GDB 客户端，GDB 协议无鉴权；只绑 `127.0.0.1`、临时端口、会话生命周期、单客户端、审计，禁止 LAN/端口转发。开启期间 Skylight 的 R2/R3 返回 `debug/busy`（holder `"ide"`），保证只有一个执行控制者。
 
 ### 7.4 探针独占与拔出恢复
 
@@ -699,6 +734,7 @@ openocd.exe
 | 调试日志读 | ≤64 KiB/次 | 与 `serial.read` 同量级。 |
 | ELF | ≤8 MiB；段数 ≤64 | RAM 通常远小于此；超限 `debug/load-rejected`。 |
 | 同时调试会话 | 建议 ≤4（可配） | 每个会话一个 OpenOCD 进程；防止资源耗尽。 |
+| IDE GDB server | 仅 loopback；1 个客户端；会话生命周期；默认 off | GDB 无鉴权；防多控制者/长期暴露；只在 shell 显式开启（§13.6）。 |
 | 同时设备操作 | 每 project 1 个（flash 或 debug R2/R3） | §4.5 的设备操作锁。 |
 | R3 token | TTL 120 s，单次 | 防重放/误用。 |
 
@@ -796,6 +832,10 @@ openocd.exe
 | P1-L8 | 两个 `debug.open` 同探针 | 第二次 | `debug/probe-busy`；第一个会话不受影响。 |
 | P1-L9 | `sessions.list` / `sessions.close` | 调试会话出现在列表；用 `sessions.close` 关闭 | 投影含 `sessionType:"debug"`、`probeId/target/targetState`；关闭后 OpenOCD 进程退出、探针释放。 |
 | P1-L10 | 审计检查 | 读 `host-audit.json` | open/close/registers/memory.read/halt/resume 有行；含 actor/probe/target/action/outcome；**不含**内存/寄存器值、ELF 路径、token。 |
+| P1-L11 | owner 授权；目标 halted；带 ELF | 面板打开调试会话，读状态/卡住原因/位置 | 面板显示探针/芯片/电压/running-halted；`haltReason`、`fault.summary`、PC/LR/SP、寄存器、内存、反汇编、`location.file:line` 与 `debug.state`/`debug.registers` 返回值逐项一致；没有隐式 halt。 |
+| P1-L12 | 有 ELF+DWARF+源码；再准备一份无符号 ELF | 点击“在 VS Code 中打开”/“在 Cursor 中打开” | 有符号时打开 `file:line`（编辑器 URI 正确）；无符号时只显示地址+反汇编，不出现“打开源码”按钮。 |
+| P1-L13 | 同一块板同时有串口会话与调试会话 | 面板把串口会话钉到调试视图 | 调试时间线与串口行按**主机时钟**对齐（`at`/`hostTime`），不按设备时钟猜；错位/缺时间戳时明确标注。 |
+| P1-L14 | 面板已加载现场 | 导出场景包 | JSON 含 meta/session/probe/target/state/registers/disassembly/fault/memory/timeline/ELF 元数据；有大小上限；默认不含 audit、不含 ELF 二进制；可复现面板看到的内容。 |
 
 **“halt 后寄存器不变”** 的准确含义：halt 后连续两次 `debug.registers`（中间不执行任何改变寄存器的命令）读到相同的 PC/SP/xPSR/通用寄存器值；这不是“halt 本身不改变寄存器”（halt 会停住 CPU，但不会改写通用寄存器）。验收记录要写清“在同一 halted 状态下两次读取一致”。
 
@@ -812,6 +852,9 @@ openocd.exe
 | P2-7 | flash 注意力 | `serial.flash` 与 `debug.halt/reset/load` 并发 | 设备操作锁生效：后到者返回 busy（flash 侧 `flash/port-busy`，debug 侧 `debug/busy`）；先到者完成。 |
 | P2-8 | 关闭/清理 | `debug.close` / Host 关停 | OpenOCD 进程退出、探针释放、无孤儿进程；再次 `debug.open` 成功。 |
 | P2-9 | 生产固件保护 | 目标 running、`control:"readonly"` | halt/reset/load 全部 `debug/control-not-authorized`；没有隐式 halt。 |
+| P2-10 | shell + 面板 Phase 2 | 点击 halt/resume/reset/load | 面板调用对应动作；halt/resume 带 `confirm:true`+`reason`；reset/load 先 plan、展示计划再执行；审计有行；取消计划不产生执行。 |
+| P2-11 | shell + `debug.open(gdbServer:"loopback")`；ARM GDB + cortex-debug | 用配置示例 attach 外部 IDE | 只有 shell 能开启；`debug.open` 返回 `gdb.host/port`；IDE 能 halt/step/断点/看变量；IDE 控制期间 Skylight 的 `debug.halt/resume/reset/load` 返回 `debug/busy`（holder `"ide"`）；关闭 IDE/会话后 GDB 端口消失；LAN 不可达。 |
+| P2-12 | 默认 `debug.open`（无 `gdbServer`） | 检查返回与端口 | `gdb.enabled:false`（或省略）；没有新增监听端口；MCP 无法开启 `gdbServer`。 |
 
 ### 9.4 实现前的 spike（必须先做，不属于本卡）
 
@@ -820,6 +863,10 @@ openocd.exe
 3. **探针选择**：单探针/多探针、`adapter serial`/`adapter usb location` 的可用性；与 Windows PnP 的 `probeId` 对齐。
 4. **ELF 解析/校验**：用真实 ARM ELF 验证 PT_LOAD 段、entry、RAM 范围表。
 5. **日志/归档**：确认 `openSession({kind:"debug", raw:false})` 与 `recordKindOf` 的 `debug→sys` 映射不影响现有串口测试。
+6. **反汇编来源**：确认所选 OpenOCD 0.12.0 构建是否有 `disassemble` 命令、返回格式与 Thumb/Thumb-2 覆盖；没有就退回内部/面板解码器，验收以“PC 附近指令可读”为准。
+7. **ELF/DWARF 符号化**：用真实 ELF 验证 `.symtab` 函数范围与 `.debug_line` 的 file/line；确认 DWARF 版本覆盖与“无符号降级”。
+8. **IDE GDB loopback**：验证 `gdb_port <port>` 的启动/关闭/单连接、cortex-debug `servertype:"external"` attach、IDE 控制期间 Skylight 的 busy 行为，以及 GDB 端口不在 LAN 可达。
+9. **外部编辑器 URI**：验证 VS Code/Cursor 的 `file:line:col` URI 与 Windows/WSL 路径映射；打不开时只能复制路径，不静默失败。
 
 ### 9.5 停止条件
 
@@ -838,10 +885,10 @@ openocd.exe
 | 阶段 | 内容 | 出口条件 |
 |---|---|---|
 | **Phase 0（本卡）** | 设计 + spike 清单 | 本文评审通过；owner 对开放问题给出决定。 |
-| **Phase 1** | 探针目录、OpenOCD 子进程、Tcl RPC 适配器、`debug` 会话/注册表/日志/审计、7 个只读动作、1 个 MCP 工具、最小面板入口（另卡） | §9.2 全绿；无 P0/P1。 |
-| **Phase 2** | `plan/halt/resume/reset/load`、确认 token、RAM-only 校验、设备操作锁、§9.3 验收 | §9.3 全绿；R3 human-only 决策落地。 |
-| **Phase 2.5** | 断点/单步/`memory.write`（R3）、断点资源管理 | 目标特定测试通过；owner 批准。 |
-| **Phase 3** | 探针/目标扩展、FPGA/Zynq 独立后端、烧录 job 模型（另开） | 各自单独设计/验收。 |
+| **Phase 1** | 探针目录、OpenOCD 子进程、Tcl RPC 适配器、`debug` 会话/注册表/日志/审计、7 个只读动作、1 个 MCP 工具、**人视图 §13：只读面板 + 场景包（实现另卡）** | §9.2 全绿（含 P1-L11–L14）；无 P0/P1。 |
+| **Phase 2** | `plan/halt/resume/reset/load`、确认 token、RAM-only 校验、设备操作锁、**面板的 halt/resume/reset/load 控制与计划确认 UI** | §9.3 全绿（含 P2-10）；R3 human-only 决策落地。 |
+| **Phase 2.5** | **可选 IDE 接入**：`gdbServer:"loopback"` + cortex-debug；源码级断点/单步/变量交给外部 IDE；Skylight 面板保持 observability/guard/audit，不解析 MI | P2-11/P2-12 全绿；owner 批准；默认保持 off。 |
+| **Phase 3** | 明窗内部断点/单步/`memory.write`（若仍需要）、探针/目标扩展、FPGA/Zynq 独立后端、烧录 job 模型（另开） | 各自单独设计/验收。 |
 
 ### 10.2 探针/目标扩展
 
@@ -919,6 +966,9 @@ openocd.exe
 | MCP | `TOOLS`（`mcp-face.js:100`）、`TOOL_ACTIONS`（`:352`）、`withProject`（`:43`）、`rpcRequest`（`:530`）、`mcpResult`（`:591`） | 加第 13 个工具 `debug`；`rpcRequest` 按 `action` 映射到 12 个 host 动作；参数规则与 L0 表共用；不新开 MCP 错误码。 |
 | 烧录 | `runSerialFlash`（`actions.js:1149`）、`withFlashSuspended`（`serial-service.js:1534`）、`flash-tool.js:738` | 不动；调试面独立；只共享 project 级设备操作锁。 |
 | 组合根 | `app/services.mjs:91`、`app/main.mjs` | 只在这里 `new DebugService`/`ProbeCatalog`/`DebugSession`；G3 守卫。 |
+| **人视图** | §13.3 面板字段来源表；§4 的 `debug.state/registers/memory.read/read`；§6.3 私有快通道 | 面板字段全部有动作来源，**没有 UI-only 数据面**；`/debugLog/stream` 只是实时优化，内容可用 `debug.read` 复现。 |
+| **`gdb_port`** | §3.1 默认 `gdb_port 0`；§13.6 可选 `gdbServer:"loopback"`；§7.1 R2+；§9.3 P2-11/P2-12 | 默认关闭；唯一例外是 shell 显式开启的回环临时端口；启动参数、安全分级、验收三处一致。 |
+| **冻结契约** | `ACTION_NAMES`/`EVENT_NAMES`/`TOOL_NAMES`；§4.3/§5.2 | 41 动作/15 事件/12 工具不变；debug 仍是 12 动作/13 工具；人视图只增加**可选参数**（`elfPath`、`include`、shell-only 的 `gdbServer`）与**只读派生字段**（`haltReason`、`fault`、`location`、`disassembly`）。 |
 | 守卫 | `test/architecture.test.mjs`、`test/architecture-guards.mjs` | 更新动作数 41→53、G4 族表自动覆盖 `debug`；新增模块按 L0–L5 登记；不碰测试（本卡）。 |
 
 ### 12.2 后续实现改动清单（不在本卡执行）
@@ -928,6 +978,9 @@ openocd.exe
 **新增（建议）：**
 - `host/debug-parameters.js`（L0）：动作枚举、参数 schema/规则、描述常量。
 - `host/debug-targets.js`（L0）：目标 profile 表（RAM 范围/身份地址/reset 语义）。
+- `host/debug-faults.js`（L0）：Cortex-M CFSR/HFSR/MMFAR/BFAR/DFSR 纯解码（§13.4）。
+- `host/debug-halt-reason.js`（L0/L2）：把 DFSR/CFSR/HFSR + OpenOCD 日志 + 动作历史合成 `haltReason`（§13.4）。
+- `host/elf-symbols.js`（L0/L1）：最小 ELF symtab + DWARF line 符号化（§13.5）；解析失败只降级，不阻断调试。
 - `host/elf-image.js`（L0）：最小 ELF32/64 解析与 RAM-only 校验。
 - `host/probe-catalog.js`（L1）：Windows PnP 被动枚举 + 探针表。
 - `host/openocd-rpc.js`（L1）：Tcl RPC 客户端/解析/超时。
@@ -935,6 +988,7 @@ openocd.exe
 - `host/debug-service.js`（L3）：创建/关闭/探针占用/设备操作锁/审计。
 - `host/device-operation-lock.js`（L3）：project 级设备操作锁。
 - `host/debug-stream.js`（L4）：调试私有日志流（与 `stream.js` 同构）。
+- `client-src/model/debug-view.js` + `client-src/ui/debug-panel.js`（UI，另卡实现）：面板组合、场景包导出、外部编辑器打开。
 - `test/debug-*.test.mjs`（实现时新增；本卡不建）。
 
 **修改（实现时）：**
@@ -948,10 +1002,285 @@ openocd.exe
 - `host/actions.js`：`sessionOf` 按 `sessionType` 显式分派（或依赖上一条的 kind-aware `getSession`），确保 `serial.*`/`ssh.*`/`debug.*` 各拿各的会话。
 - `host/log-archive.js`：`recordKindOf` 的 `debug→sys`、`openSession` 的 `raw:false`。
 - `host/log-persister.js`：调试会话的挂接（或复用参数化后的 `attachLogPersister`）。
-- `host/mcp-face.js`：第 13 个工具、`DEBUG_TOOL_ACTIONS`、`rpcRequest` 分支、描述预算守卫（**并行压缩分支合入后再改**）。
+- `host/mcp-face.js`：第 13 个工具、`DEBUG_TOOL_ACTIONS`、`rpcRequest` 分支、描述预算守卫（**并行压缩分支合入后再改**）；`debug.open` 的 `elfPath` 与 `debug.registers` 的 `include` 同步进 schema。
 - `app/services.mjs` / `app/main.mjs`：构造/注入 `DebugService`、调试流、关停顺序。
 - `client-src/lib/error-copy.js`（或等价错误表）：人类可见的 `debug/*` 文案（架构要求：新错误码必须进 Client 错误表）。
-- 文档：`CONTEXT.md`、`docs/ARCHITECTURE.md`（第三会话种类/新模块/层）、`docs/MCP-TOOLS.md`（debug 章节）、`README.md`、`docs/DETAIL.md`；测试计数 41→53、工具 12→13、JSON 预算。
+- `shell`：外部编辑器打开（`openExternal` + VS Code/Cursor URI）与路径映射；不是 Host 动作。
+- 文档：`CONTEXT.md`、`docs/ARCHITECTURE.md`（第三会话种类/新模块/层）、`docs/MCP-TOOLS.md`（debug 章节，含 `state`/`registers` 的人视图字段）、`README.md`、`docs/DETAIL.md`；测试计数 41→53、工具 12→13、JSON 预算。
+
+---
+
+## 13. 人视图与 IDE 集成
+
+> 本节回应 owner 的反馈：调试场景不能只定义 Host 能力，还要说明“人怎么看出运行到哪里卡住”。本节只定义**信息架构、字段来源、交互与安全边界**；不实现 UI，不新增 MCP 工具，不新增动作/事件，也不改现有 41 动作/15 事件/12 工具的冻结表（调试面仍是 12 个动作、13 个工具）。面板与 Agent 走同一批 `debug.*` 动作，只是传输不同（shell 走 `/rpc`，agent 走 `/mcp` 的 `debug` 工具）。
+
+### 13.1 结论与边界
+
+- 调试会话是现有 session list 的一种卡片（`sessionType:"debug"`），点击进入一个 pane；不新开窗口、不新增侧栏、不另建一套会话模型。
+- 面板分四块：**状态与卡住原因 → 位置（源码/寄存器/反汇编）→ 内存与故障解码 → 时间线（调试 + 串口对齐）**，另有“导出场景包”。
+- 面板字段全部来自 §4 的 debug 动作；动作**内部**可以只读调用 OpenOCD 命令（`cortex_m dhcsr`、`read_memory`、`disassemble`、`adapter voltage`），但面板不直连 OpenOCD、不新开私有数据面。实时日志流只是 §6.3 的私有快通道，同一内容可用 `debug.read` 取得。
+- Phase 1 只读面板 + 场景包；Phase 2 加 halt/resume/reset/load 控制；源码级断点/单步交给**可选的 IDE 接入**或更后（§13.8）。
+- 不内置源码编辑器；不把 GDB MI 做成 Skylight 的第二套控制面。
+
+### 13.2 面板线框与信息层级
+
+```text
+┌─ 调试 · STM32 STLink #1 ──────────────────────────────────────────────────┐
+│ ● halted    STM32F103C8 · Cortex-M3 · 3.30 V · SWD · debug-1              │
+│ 卡住原因: 断点命中（DFSR.BKPT）· 10:00:03.400                              │
+│ 位置: main+0x12 · src/main.c:42:3                    [在 VS Code 中打开]   │
+├──────────────────────────────────┬────────────────────────────────────────┤
+│ 寄存器                            │ 反汇编（PC 附近）                       │
+│ PC  0x08001A2E   main+0x12        │ 0x08001A2A  ldr r0, [pc, #8]           │
+│ LR  0x08001B11   loop+0x8         │ 0x08001A2E  bl  0x08001B00    ◀ PC     │
+│ SP  0x20004FF0                    │ 0x08001A32  cmp r0, #0                 │
+│ xPSR 0x01000000 · EXC_RETURN ...  │ 0x08001A36  bne 0x08001A2A             │
+│ r0…r12（可折叠）                  │ [显示更多] [复制]                       │
+├──────────────────────────────────┼────────────────────────────────────────┤
+│ 内存 [0x20004FE0 .. 0x20005000]   │ 故障解码                               │
+│ 0x20004FE0: 00 00 00 00 …         │ CFSR 0x00000000 · HFSR 0x00000000      │
+│ [跳到地址/符号] [读 4 KiB]        │ MMFAR/BFAR 未置位 · 无用法/总线/硬故障  │
+│                                   │ DFSR 0x00000002: BKPT（断点）           │
+├──────────────────────────────────┴────────────────────────────────────────┤
+│ 时间线（主机时钟）                                                        │
+│ 10:00:01.120 attach · 10:00:03.400 halt(breakpoint) · 10:00:03.401 DFSR…  │
+│ 10:00:03.380 [串口 serial-1] boot: …   ← 与串口日志按主机时钟对齐          │
+├───────────────────────────────────────────────────────────────────────────┤
+│ [导出场景包] [暂停刷新] [仅看本会话]                            Phase 1 只读 │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+**信息层级（从上到下就是“先看什么”）：**
+
+1. **停没停、为什么停**：目标状态卡 + 一行 `haltReason` 结论。这是 owner 要的“运行到哪里卡住”的第一答案。
+2. **停在哪里**：PC + `function/file:line` + PC 附近反汇编的当前行。
+3. **现场**：LR/SP/xPSR/EXC_RETURN、关键通用寄存器、CFSR/HFSR/MMFAR/BFAR 故障解码。
+4. **上下文**：可翻页的内存、栈/异常帧（可选）、事件时间线、按主机时钟对齐的串口日志。
+5. **操作**：Phase 2 的 halt/resume/reset/load；Phase 2.5 的“在 IDE 中调试”。Phase 1 只有只读和导出。
+
+**状态差异：**
+
+- `target.state === "running"`：状态卡写“运行中”；位置区显示**最后一次 halted 快照**及其时间戳，并标注“目标已继续，快照可能过期”；不显示“卡住”措辞；Phase 1 没有 halt 按钮。
+- `target.state === "halted"`：显示 `haltReason`、PC/LR/SP、源码位置、故障解码；这是“卡住”的主视图。
+- `target.state === "unknown"`：状态卡写“状态未知（探针/目标未就绪）”，字段显示 `—`，不猜测。
+- 颜色/图标只做辅助：halted 用黄/红、running 用绿、unknown 用灰；文字必须能独立表达状态（无障碍，不单靠颜色）。
+
+### 13.3 面板字段与数据来源（对齐 §4 动作表与 §5 工具面）
+
+> §5 的 `debug` 工具 action 与 §4 动作一一对应：`state→debug.state`、`registers→debug.registers`、`memory→debug.memory.read`、`read→debug.read`、`open→debug.open`。面板与 Agent 读同一批字段，没有“UI 专用”的数据面。
+
+| 面板区域/字段 | 来源（§4 动作；动作内部 OpenOCD 命令） | 阶段 | 说明 |
+|---|---|---|---|
+| 探针名/类型/序列号/USB 位置 | `debug.probes`、`debug.open` 的 `probe` | P1 | 被动 PnP；无序列号时 `probeId` 只在当前 USB 位置稳定。 |
+| 会话 id/名字/项目/openedBy/openedAt | `debug.open` 的 `session`、`sessions.list`、`/events` | P1 | 11 个冻结字段 + debug 端点字段。 |
+| 目标名/config/core/IDCODE/CPUID/DBGMCU ID | `debug.state`（内部 `targets`、`dap info`、`read_memory 0xE000ED00`） | P1 | 读不到就是 `null`，不猜。 |
+| 目标电压 | `debug.state`（内部 `adapter voltage`） | P1 | 探针/驱动支持才有；否则 `null`。 |
+| running/halted/unknown | `debug.state`（内部 `cortex_m dhcsr`） | P1 | 读 DHCSR，不 halt。 |
+| 卡住原因 | `debug.state.haltReason`（内部 DFSR `0xE000ED30`、CFSR/HFSR、OpenOCD 日志；以及 `debug.halt`/`debug.reset` 的动作历史） | P1 显示 / P2 发起 | 无证据写 `unknown`，不猜。 |
+| 故障解码 CFSR/HFSR/MMFAR/BFAR | `debug.state.fault`（内部 `read_memory` `0xE000ED28/2C/34/38`；纯解码 `host/debug-faults.js`） | P1（halted + Cortex-M） | running/非 Cortex-M 返回 `available:false`。 |
+| PC/LR/SP/xPSR/EXC_RETURN | `debug.registers` | P1（halted） | 寄存器名大小写不敏感。 |
+| 通用寄存器 | `debug.registers` | P1（halted） | 一次最多 32 个名字。 |
+| PC/LR 的源码位置 | `debug.registers.location`/`lrLocation`（符号来自 `debug.open.elfPath`） | P1 | 无符号为 `null`。 |
+| 内存视图 | `debug.memory.read` | P1（halted；`allowRunning` 可选） | 每次 ≤4096 字节，分页；不隐式 halt。 |
+| PC 附近反汇编 | `debug.registers` 的 `include:["disassembly"]`（内部 OpenOCD `disassemble` 或内部解码器） | P1 | 失败时 `available:false`；面板可退回 `debug.memory.read` 的字节自行解码。 |
+| 源码位置 `file:line` | `debug.state.location` / `debug.registers.location`（`debug.open.elfPath` 的 ELF/DWARF） | P1 | 无符号显示地址 + 反汇编。 |
+| 事件时间线 | `debug.read`（`at`/`source`）+ `/events`（`session.opened/state/error/closed`） | P1 | 只显示生命周期/控制/故障，不刷普通读操作。 |
+| 串口日志对齐 | `serial.read`（`hostTime`/`clock:"host"`）或 `logs.read`（`t`）+ `debug.read`（`at`） | P1 | 用户钉一个串口会话；按主机时钟，不按设备时钟猜。 |
+| 场景包导出 | 上述字段的客户端组合（面板侧导出） | P1 | 不新增动作；默认不含 audit、不含 ELF 二进制。 |
+| halt/resume 按钮 | `debug.halt` / `debug.resume` | P2 | full 控制 + `confirm:true` + `reason`。 |
+| reset/load 按钮 | `debug.plan` + `debug.reset` / `debug.load` | P2 | plan token + `reason`；MVP human-only。 |
+| IDE GDB 端口 | `debug.open` 的 `gdbServer:"loopback"` 返回 `gdb`；内部 OpenOCD `gdb_port <port>` | P2.5 / opt-in | shell-only；默认 off；审计。 |
+| 实时日志行 | 私有 `/debugLog/stream`（§6.3） | P1 | UI 优化；同一内容 `debug.read` 可取；不是第二套契约。 |
+| 审计 | 无面板读取动作；管理员另行导出 `host-audit.json` | P1 | 场景包不含 audit；面板不伪造审计视图。 |
+| 编辑器偏好/路径映射 | shell 设置（VS Code/Cursor、Windows↔WSL 路径映射） | P1 | 不是 Host 动作；打不开时复制路径。 |
+
+**结论**：面板没有“只能从 UI 拿”的字段；最坏情况下 Agent 用同一组 `debug.state`/`registers`/`memory`/`read` 也能还原同样的现场。
+
+### 13.4 卡住原因与 Cortex-M 故障解码
+
+#### 13.4.1 `haltReason` 的取值与证据
+
+| `kind` | 面板文案 | 证据（Host 侧） |
+|---|---|---|
+| `manual` | 手动 halt | `debug.halt` 动作被受理时由 `DebugService` 记录（含 `reason`）。 |
+| `breakpoint` | 断点命中 | DFSR.BKPT（bit 1）或 OpenOCD 日志明确写 breakpoint。 |
+| `watchdog` | 看门狗 | 只有 OpenOCD/目标寄存器明确给出时才用；否则 `unknown`（看门狗通常先复位，不一定 halt）。 |
+| `fault` | 异常/故障 | CFSR/HFSR 非零，或 HardFault 向量捕获；附 `fault.summary`。 |
+| `reset` | 复位 | `debug.reset` 动作历史，或 OpenOCD 明确报告 reset。 |
+| `external` | 外部调试器/请求 | DFSR.EXTERNAL，或 GDB/外部调试器请求 halt。 |
+| `unknown` | 未知 | 没有任何证据；不猜。 |
+
+- `haltReason.at` 是主机时间；`detail` 是给人和 Agent 看的短句（可含 DFSR/OpenOCD 原文摘要），不含内存/寄存器内容。
+- 目标 running 时 `haltReason:null`；面板显示“运行中”，时间线仍显示上次 halt/reset 事件。
+
+#### 13.4.2 CFSR / HFSR / MMFAR / BFAR / DFSR 翻成人话
+
+`debug.state.fault` 由 Host 在目标 halted 时读取并解码；原始值与解码结果同时返回，面板/Agent 都能解释“为什么卡住”。
+
+| 寄存器 | 位 | 名称 | 人话 |
+|---|---|---|---|
+| CFSR `0xE000ED28` | MMFSR bit 0 | IACCVIOL | 取指访问违规（MPU） |
+| | bit 1 | DACCVIOL | 数据访问违规（MPU） |
+| | bit 3 | MUNSTKERR | 出栈时不可恢复的 MemManage 错误 |
+| | bit 4 | MSTKERR | 入栈时 MemManage 错误 |
+| | bit 5 | MLSPERR | 懒浮点保存时 MemManage 错误 |
+| | bit 7 | MMARVALID | MMFAR 有效 |
+| | BFSR bit 8 | IBUSERR | 取指总线错误 |
+| | bit 9 | PRECISERR | 精确数据总线错误（BFAR 有效时给地址） |
+| | bit 10 | IMPRECISERR | 不精确数据总线错误（地址不可靠） |
+| | bit 11 | UNSTKERR | 出栈时总线错误 |
+| | bit 12 | STKERR | 入栈时总线错误 |
+| | bit 13 | LSPERR | 懒浮点保存时总线错误 |
+| | bit 15 | BFARVALID | BFAR 有效 |
+| | UFSR bit 16 | UNDEFINSTR | 未定义指令 |
+| | bit 17 | INVSTATE | 无效的 Thumb 状态（EPSR.T） |
+| | bit 18 | INVPC | 非法 PC（EXC_RETURN/加载 PC） |
+| | bit 19 | NOCP | 协处理器不存在/未使能 |
+| | bit 24 | UNALIGNED | 未对齐访问（未使能时） |
+| | bit 25 | DIVBYZERO | 除零（未使能时） |
+| HFSR `0xE000ED2C` | bit 1 | VECTTBL | 向量表读失败 |
+| | bit 30 | FORCED | 硬故障（由其他故障升级） |
+| | bit 31 | DEBUGEVT | 调试事件（断点/观察点等） |
+| MMFAR `0xE000ED34` | — | 地址 | 仅 `MMARVALID=1` 时可信 |
+| BFAR `0xE000ED38` | — | 地址 | 仅 `BFARVALID=1` 时可信 |
+| DFSR `0xE000ED30` | bit 0 | HALTED | 目标已停 |
+| | bit 1 | BKPT | 断点命中 |
+| | bit 2 | DWTTRAP | 数据观察点命中 |
+| | bit 3 | VCATCH | 向量捕获（可含 HardFault） |
+| | bit 4 | EXTERNAL | 外部调试请求 |
+
+- `fault.summary` 是这些位的合成短句，例如：`"精确数据总线错误 @ 0x20000000；无用法/硬故障"`、`"除零；Thumb 状态无效"`、`"硬故障由用法错误升级（FORCED）；BFAR 未置位"`。
+- 未识别的位保留 `name` 原样显示，不丢信息；`causes` 数组每项 `{register,bit,name,text}`，便于 UI 分组和 Agent 引用。`register/bit/name` 是稳定机器字段，面板按 i18n 表本地化；`text` 只是可读摘要（中/英由 Host 文案策略定），不要用它做逻辑判断。
+- **不猜测地址**：`IMPRECISERR` 时明说“地址不可靠”；`MMARVALID/BFARVALID=0` 时 MMFAR/BFAR 只显示原始值并标“无效”。
+- **可选（Phase 1.5）**：Cortex-M 异常帧解码——当 `EXC_RETURN` 表示异常帧、`SP` 指向 8 字栈帧时，Host 用 `debug.registers` + `debug.memory.read` 读出 `{R0–R3,R12,LR,PC,xPSR}`，面板显示“异常帧”卡；没有证据就显示“非异常帧/未知”。不进 MVP 的硬性范围。
+
+### 13.5 源码位置与外部编辑器
+
+**有 ELF/DWARF + 源码时：**
+
+- `debug.open` 的可选 `elfPath` 交给 Host 解析（§4.3.2）：
+  - ELF 头/节表；`.symtab`/`.dynsym` 取函数名与地址范围；
+  - DWARF `.debug_line` 取 `file/line/column`；`.debug_info` 取函数名与 `DW_AT_comp_dir`（最小实现）；
+  - 结果存进 `DebugSession`，`debug.state.location`/`debug.registers.location/lrLocation` 返回 PC/LR 的符号位置。
+- 面板显示 `main+0x12 · src/main.c:42:3`，并给两个按钮：
+  - **在 VS Code 中打开**：`vscode://file/<path>:<line>:<column>`；
+  - **在 Cursor 中打开**：`cursor://file/<path>:<line>:<column>`；
+  - 通过 shell 的 `openExternal` 打开；打不开时只显示/复制路径，不静默失败。
+- 路径映射：默认用 Host 返回的绝对路径；设置里可配 Windows↔WSL/远程映射（编辑器在另一侧时）。不做“猜路径”。
+- **不内置源码编辑器**：不嵌 Monaco/CodeMirror，不做语法高亮/编辑；只做“位置 + 外部打开”。
+- **无符号时降级**：`symbols.loaded:false` 或 `location:null` → 显示 `0x08001A2E` + PC 附近反汇编；不显示“打开源码”按钮；文案写清“未提供 ELF 或 DWARF 不可解析”。
+- **符号过期**：`debug.open` 返回 `symbols.sha256`；面板显示当前 ELF 指纹。ELF 被替换后不自动重载，提示重新 `debug.open`（或重新 attach）——避免用错源码解释地址。
+- **MCP 路径纪律**：`client.kind:"mcp"` 时 `location.file` 返回相对路径（相对 `comp_dir`/项目根）或 `<host-path>` 占位；`function/line` 保留。Agent 在自己的工作区里能按相对路径打开源码；完整宿主路径只给 shell/CLI。
+
+### 13.6 IDE 集成：可选 loopback GDB server
+
+**默认：`gdb_port 0`，不暴露 GDB server。** §3.1 的启动参数写的是默认值；本节是唯一例外，且必须显式开启。
+
+| 模式 | GDB server | 谁控制执行 | 适用 | 风险 |
+|---|---|---|---|---|
+| 默认（面板） | `gdb_port 0` | Skylight（Phase 2 的 halt/resume/reset/load） | 观察、受控 halt/reset/load、场景包 | 无额外端口 |
+| IDE 接入（可选） | `gdbServer:"loopback"`，回环临时端口 | **外部 IDE 的 GDB 客户端** | 源码级单步/断点/变量 | GDB 无鉴权；本机任意进程知道端口即可控制；必须显式开启、审计、单客户端 |
+| IDE 自己起 OpenOCD | 不支持 | IDE | — | 与 Skylight 抢探针，失去独占/审计；不提供 |
+| Skylight 内置 GDB/MI | 不做 | — | — | 第二套状态机/工具链；本设计明确不做 |
+
+**开启与生命周期：**
+
+- `debug.open` 的可选参数 `gdbServer:"loopback"`（默认 `"off"`）；**仅 `client.kind:"shell"`**，否则 `debug/human-only`。
+- Host 分配第二个回环临时端口，OpenOCD 启动参数把 `gdb_port 0` 换成 `gdb_port <port>`；仍然 `bindto 127.0.0.1`、`telnet_port 0`；Tcl RPC 不变。
+- `debug.open` 成功返回 `gdb:{enabled:true,host:"127.0.0.1",port}` **只给 shell**；MCP/CLI 不返回端口（`gdb.enabled:false` 或省略），也不能开启。
+- GDB server 随调试会话存在：`debug.close`/`sessions.close`/Host 关停都会关掉；不自动重启；同一会话只允许一个 GDB 客户端（OpenOCD 的连接语义为准，多连则拒绝/提示）。
+- **控制权单一**：只要 `gdbServer:"loopback"` 开启，Skylight 的 `debug.halt/resume/reset/load` 一律返回 `debug/busy`（`details.holder:"ide"`），R0/R1 只读仍可用。要回到 Skylight 控制，关闭会话后以 `gdbServer:"off"` 重新 `debug.open`。这样不会出现两个执行主控。
+- **审计**：`debug.open` 落一行，`details.mode:"gdb-loopback"`（已有白名单键）；OpenOCD 日志里的 GDB accept/close 行进入调试时间线（`source:"debug"`），Host 可尽力解析成工作流事件；不新增事件名/动作。
+- **分工**：明窗拥有探针、OpenOCD 进程、会话、守卫与审计；IDE 只通过 OpenOCD 的 GDB server 做源码级单步/断点/变量，**不直接碰探针、不另起 OpenOCD**。IDE 的 ELF/源码只用于它自己的符号显示，不改变 Skylight 的会话/日志/审计。
+- **鉴权与边界**：GDB remote 协议**没有鉴权**。安全边界完全靠：只绑 `127.0.0.1`、临时端口、只在 shell 显式开启、会话生命周期、单客户端、审计、UI 警告。**任何本机进程只要知道端口就能 halt/resume/写内存**；这不是只读通道。禁止 LAN 暴露、禁止端口转发、禁止把端口写进 MCP 响应/日志之外的地方。默认 off 是对生产固件的保护。
+
+**`cortex-debug` 配置示例（复制到 `.vscode/launch.json`；`jsonc` 注释可删）：**
+
+```jsonc
+{
+  "type": "cortex-debug",
+  "request": "attach",
+  "name": "Skylight ST-Link (external GDB server)",
+  "servertype": "external",
+  // 必须是 ARM GDB（xpack arm-none-eabi-gdb），不是 mingw 的 x86 gdb
+  "gdbPath": "C:\\Users\\<you>\\AppData\\Local\\xpack-dev-tools\\arm-none-eabi-gcc\\<version>\\bin\\arm-none-eabi-gdb.exe",
+  // 必须与 debug.open 的 elfPath 是同一份 ELF，否则 file:line 会对不上
+  "executable": "C:\\build\\firmware.elf",
+  // 目标芯片型号，供 cortex-debug 的外设/SVD 视图使用
+  "device": "STM32F103C8",
+  // 来自 debug.open 返回的 gdb.host/gdb.port（每次会话的临时端口，不是固定 3333）
+  "gdbTarget": "127.0.0.1:<port>",
+  "runToEntryPoint": null,
+  "showDevDebugOutput": "none"
+  // 可选： "svdFile": "C:\\path\\to\\STM32F103xx.svd"
+}
+```
+
+- 必须用 `servertype:"external"`：`cortex-debug` 不再自己启动 OpenOCD，只连 Skylight 已经持有的探针/GDB server。
+- `gdbTarget` 必须是 `debug.open` 返回的 `127.0.0.1:<port>`；不要填 3333（Skylight 不固定端口，也不默认开 GDB server）。
+- `executable` 与 `debug.open.elfPath` 不一致时，IDE 的源码行会和面板/Agent 的 `location` 不一致；面板显示 `symbols.sha256` 供核对。
+- `device`/`svdFile` 只影响 IDE 的外设视图，不改变 Skylight 的目标配置。
+
+**取舍：**
+
+- 默认 off：最安全、零额外端口；代价是没有源码级单步/断点/变量——这些交给 Phase 2.5 的 IDE 或更后。
+- 可选 loopback：IDE 体验最好；代价是 GDB 无鉴权、本机信任边界、需要 ARM GDB、ELF 同步、审计只能尽力（连接事件在 OpenOCD 日志里）。
+- 不做“Skylight 内置 GDB/MI”：与现有 Tcl RPC 控制面重复，且本机没有 ARM GDB；会显著扩大范围。
+
+### 13.7 Agent 视图：同一个 `debug` 工具就够
+
+**结论：不新增工具。** 现有 1 个 action 型 `debug` 工具 + §4 的只读派生字段，已经足够让 Agent 解释“卡在哪、为什么卡”：
+
+| Agent 要回答的问题 | 动作（MCP action） | 字段 |
+|---|---|---|
+| 目标停了吗？ | `state` | `target.state`、`haltReason.kind/detail/at` |
+| 为什么卡住？ | `state` | `haltReason`、`fault.summary`、`fault.causes` |
+| 停在哪里？ | `state` / `registers` | `location.function/file/line`、`pc/lr/sp`、`lrLocation` |
+| 附近在跑什么指令？ | `registers`（`include:["disassembly"]`）或 `memory` | `disassembly.instructions` 或 `bytes` |
+| 内存里是什么？ | `memory` | `bytes`（hex/base64） |
+| 之前发生了什么？ | `read` | `lines[{at,source,text}]`、`nextCursor` |
+| 探针/目标是谁？ | `probes` / `state` | `probes[]`、`target.{name,core,idcode,voltage}` |
+
+- Agent 不需要源码文本：`location.file`（MCP 下是相对路径）能让它在自己的工作区打开源文件；不需要明窗再提供一个“读源码”工具。
+- 没有 ELF/符号时，`haltReason`/`fault`/`pc/lr/sp`/`disassembly`/日志仍然足以回答“卡住原因”；只是没有 `file:line`。
+- 工具描述保持精简（§5.3）；`state`/`registers` 的这些返回字段写进 `docs/MCP-TOOLS.md` 的 `debug` 章节，不扩大 tools/list 的上下文成本。
+- 私有的 `/debugLog/stream` 只服务面板实时刷新；Agent 用 `debug.read` 的游标读同一份日志，不依赖 WebSocket，也不新增“全量日志”工具。
+
+### 13.8 阶段与人视图验收
+
+| 阶段 | 人视图内容 | 验收 |
+|---|---|---|
+| **Phase 1** | 只读面板：状态卡、`haltReason`、`fault`、PC/LR/SP、寄存器、内存、PC 附近反汇编、源码位置/外部编辑器、事件时间线、串口按主机时间对齐、场景包导出。**没有** halt/resume/reset/load 按钮；目标 running 时只显示“运行中 + 上次 halted 快照”，不隐式 halt。 | §9.2 的 P1-L11–L14；面板每个字段能对上 §4 动作返回。 |
+| **Phase 2** | 加 halt/resume/reset/load 控制：halt/resume 走 `confirm:true`+`reason`；reset/load 先 `debug.plan` 展示计划与 token，再执行；计划可取消；审计可见。 | §9.3 的 P2-10；与动作/审计逐项一致。 |
+| **Phase 2.5** | 可选 IDE 接入：`gdbServer:"loopback"` + cortex-debug；源码级断点/单步/变量在 IDE 里完成；Skylight 面板保持 observability/guard/audit，不解析 MI；IDE 控制期间 Skylight R2/R3 让出。 | §9.3 的 P2-11/P2-12；默认 off；LAN 不可达；GDB 端口随会话关闭。 |
+| **Phase 3** | 明窗内部断点/单步/`memory.write`（若仍需要）、多核/RTOS/trace、更多探针/目标。 | 单独设计；不阻塞 Phase 1/2。 |
+
+### 13.9 非目标（本节重申）
+
+- **不做完整 IDE**：不做文件树/编辑/构建/终端整合；只做调试现场面板。
+- **不做内置源码编辑器**：只显示 `file:line` 并调用外部 VS Code/Cursor。
+- **MVP 不做源码级单步/断点**：Phase 1/2 的明窗内不做；需要时走 Phase 2.5 的外部 IDE。
+- **不把 GDB MI 作为 Skylight 控制面**：可选 IDE 模式只是外部 GDB 客户端直连 OpenOCD 的 loopback GDB server；Skylight 不解析 MI、不实现断点/符号调试。
+- **不做 LAN GDB、不做固定 GDB 端口、不做多 GDB 客户端**：默认 `gdb_port 0`，例外只有 shell 显式开启的 loopback。
+- **不写内存/Flash**：面板没有内存写、Flash 写、擦除、选项字节；`debug.memory.write` 仍在未来清单。
+
+### 13.10 自检与遗留
+
+**自检：**
+
+- 面板每个字段都在 §13.3 找到来源动作；没有 UI-only 数据面；`/debugLog/stream` 只是 §6.3 私有快通道的实时优化，内容可用 `debug.read` 复现。
+- `gdb_port`：§3.1 默认 `0`；本节的可选 loopback 是唯一例外；启动参数示例、§7.1 R2+ 行、§9.3 P2-11/P2-12 与之一致。
+- **不新增工具/动作/事件**：仍是 12 个 debug 动作、13 个 MCP 工具、15 个事件；§4.3.2/4.3.4/4.3.5 只增加**可选参数**（`elfPath`、`include`、shell-only 的 `gdbServer`）与**只读派生字段**（`haltReason`、`fault`、`location`、`disassembly`）；既有冻结表（41 动作/15 事件/12 工具）未改。
+- 面板的 Phase 1/Phase 2 边界与 §7 安全分级一致：Phase 1 不提供 halt/reset/load；R2/R3 仍由动作层的确认/审计控制。
+- Agent 视图没有新工具；`debug.state`/`registers`/`memory`/`read` 的字段足够解释卡住原因。
+
+**遗留（实现前 spike，不改变 §11.2 的 3 条 owner 决策）：**
+
+1. **反汇编来源**：OpenOCD `disassemble` 是否在选定的 0.12.0 构建可用、返回格式与 Thumb-2 覆盖；不可用则用内部/面板解码器，`debug.registers.disassembly.available:false`。
+2. **DWARF 覆盖**：`.debug_line` 的版本/压缩/多编译单元；最小解析器不支持时降级为函数名+地址，不猜行号。
+3. **IDE loopback 的本机信任**：是否需要每次开启都弹一次显式确认、是否限制单客户端；GDB 无鉴权是协议事实，不能靠令牌解决。
+4. **外部编辑器 URI/路径映射**：VS Code/Cursor 的 `file:line:col` URI、Windows/WSL/远程路径映射；打不开时只复制路径。
+5. **场景包格式/版本**：JSON（默认）与可选 zip 的分节、大小上限、是否包含 ELF 二进制（默认不包含）；schema 版本号从 1 起。
 
 ---
 
@@ -1001,7 +1330,9 @@ openocd.exe
   },
   "probe": { "probeId": "stlink:usb:6&61C3BDB&0&11", "type": "st-link" },
   "target": { "state": "running", "idcode": "0x1ba01477", "cpuid": "0x412fc231", "voltage": 3.3 },
-  "openocd": { "version": "0.12.0" }
+  "openocd": { "version": "0.12.0" },
+  "symbols": { "loaded": false, "reason": "no elfPath" },
+  "gdb": { "enabled": false }
 } }
 ```
 
