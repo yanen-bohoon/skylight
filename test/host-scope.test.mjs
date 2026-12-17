@@ -183,7 +183,11 @@ test('assembly: host.status, sessions.list and serial_status all call listSessio
     const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service, host: {} } });
 
     // ① 项目级令牌：只看到自己那个项目，两个项目各一条、返回 1 条。
-    const projectResult = await dispatcher.dispatch(actionRequest(action, {}, projectToken), { token: projectToken });
+    // F1：登记 kind 是 mcp → 验证后仍按 mcp 收紧，需要匹配的 projectKey 提示。
+    const projectResult = await dispatcher.dispatch(
+      actionRequest(action, { projectKey: 'C:/work/a' }, projectToken),
+      { token: projectToken },
+    );
     assert.equal(projectResult.ok, true, JSON.stringify(projectResult.error));
     assert.equal(seen.length, 1, `${action}：listSessions 只被调用一次`);
     assert.deepEqual({ ...seen[0] }, { level: 'project', projectKey: 'C:/work/a' }, `${action}：传下去的是令牌绑定的作用域`);
@@ -383,7 +387,7 @@ test('scope 3: logs.prune cannot cross projects', async () => {
     const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
     const ownDir = await seedPrunableDir(archive, { projectKey: 'C:/work/a', sessionId: 'serial-log-a' });
     const otherDir = await seedPrunableDir(archive, { projectKey: 'C:/work/b', sessionId: 'serial-log-b' });
-    const { registry, token } = registered('C:/work/a');
+    const { registry, token } = registered('C:/work/a', 'cli');
     const dispatcher = pruneDispatcher(archive, registry);
 
     // ① 提示写别的项目：越权（不是参数错），一个目录都不许动、也不许走到服务层。

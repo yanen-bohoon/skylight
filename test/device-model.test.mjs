@@ -386,6 +386,9 @@ test('binding: 关联线索最多 candidate，用户明确绑定才 confirmed', 
   state = service.deviceState({ scope: SCOPE, deviceId: 'board-1', now: T0 });
   assert.equal(state.binding, 'confirmed');
   assert.equal(state.control.allowed, true);
+  // 控制前还复核目标可达性：探针可用且目标可达才放行。
+  service.observeAxis({ scope: SCOPE, deviceId: 'board-1', axis: 'probe', value: 'available', source: 'test', observedAt: T0 });
+  service.observeAxis({ scope: SCOPE, deviceId: 'board-1', axis: 'target', value: 'reachable', source: 'test', observedAt: T0 });
   assert.equal(service.requireControl({ scope: SCOPE, deviceId: 'board-1', now: T0 }).binding, 'confirmed');
 });
 

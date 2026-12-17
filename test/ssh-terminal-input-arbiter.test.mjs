@@ -5,6 +5,7 @@ import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
+import { HUMAN_CAPABILITIES } from '../host/client-identity.js';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -40,7 +41,7 @@ test('ssh terminal ownership: human RPC input marks actor human and agent type/k
   const harness = createHarness({ humanIdleMs: 80 });
   const { session, transport } = await openTerminal(harness);
 
-  await harness.service.writeTerminalInput(session.id, 'echo human');
+  await harness.service.writeTerminalInput(session.id, 'echo human', { capabilities: HUMAN_CAPABILITIES });
   const state = session.getInfo().input;
   assert.equal(state.owner, 'human');
   assert.equal(state.humanActive, true);
@@ -137,7 +138,7 @@ test('ssh terminal ownership: a human keystroke during exec revokes the AI lease
     if (frame.type === 'input-state') inputFrames.push(frame);
   });
 
-  await harness.service.writeTerminalInput(session.id, 'x');
+  await harness.service.writeTerminalInput(session.id, 'x', { capabilities: HUMAN_CAPABILITIES });
   const result = await pendingExec;
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'terminal/busy');

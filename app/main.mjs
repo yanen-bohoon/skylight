@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
+import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { createHostServer, hostVersion } from '../host/host-server.js';
 import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
@@ -29,7 +30,8 @@ import { migrateLauncherPrefs, migrateStorageRoot } from './migrate.mjs';
  *
  * 启动顺序写死：先跑 `app/migrate.mjs`（迁移没跑完就对外服务，读到的会是迁移一半的档案），
  * 再拿锁、写发现文件与 `host.lock.json`、起 HTTP（U10 接），最后置 `running`。
- * 关闭只有人能触发（§4.3 S2）：`client.kind !== 'shell'` 一律 `host/human-only`。
+ * 关闭只有人能触发（§4.3 S2）：只认 dispatcher 验证后的 `capabilities.shutdownHost`
+ * （root + shell），不认请求体自报的 `client.kind`。
  */
 
 /** 到点仍未收尾时的退出原因（§4.3 S4，写死）。 */
@@ -189,9 +191,9 @@ export function createHostShutdown({
   };
 
   /** §4.4 A `host.shutdown`：`{accepted:true, total:N}`，重复调用 `alreadyStopping`。 */
-  async function request(client = {}, { reason } = {}) {
-    // §4.3 S2 + F9：只有人能关主机。`client.kind` 只用于分类，但这一条恰好靠它分。
-    if (client?.kind !== 'shell') {
+  async function request(caller = {}, { reason } = {}) {
+    // §4.3 S2 + F9 + F1：只有人能关主机。判据是验证后的能力（root shell），不是自报 kind。
+    if (caller?.capabilities?.shutdownHost !== true) {
       if (stopping) return failure('host/shutting-down', '主机正在关闭');
       return failure('host/human-only', '只有人能关闭主机');
     }
@@ -682,9 +684,10 @@ export async function createMainHost({
       // 动作自己没有服务可挂的那几条事件（`session.closing` / `session.active`）走这条总线。
       events: host.events,
       hostStatus: () => ({ ...http.bindings.hostStatus(), version: hostVersion() }),
-      // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 对非 shell
-      // 客户端已经给 `host/human-only`，关闭中再来的给 `host/shutting-down`——都由 U5 判。
-      shutdown: ({ client, reason }) => host.shutdown.request(client, { reason }),
+      // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 只认
+      // dispatcher 验证后的 identity/capability：非人类能力给 `host/human-only`，关闭中
+      // 再来的给 `host/shutting-down`——都由 U5 判；不把 body.client 交给它。
+      shutdown: ({ identity, reason }) => host.shutdown.request(identity, { reason }),
       // §4.4 A：没注入起窗能力（`--shell=never`）时**不加**这个键——动作层如实回 host/internal。
       ...(windowShow === null ? {} : {
         show: async () => {
@@ -763,12 +766,12 @@ export async function createMainHost({
     startedAt: host.startedAt,
   });
 
-  /** S1 的门：只有 `client.kind === 'shell'` 能进 S2（§4.3 S2 / F9）。 */
-  host.requestShutdown = (client, options) => host.shutdown.request(client, options);
+  /** S1 的门：只有验证后的人类能力（root shell）能进 S2（§4.3 S2 / F9 / F1）。 */
+  host.requestShutdown = (caller, options) => host.shutdown.request(caller, options);
 
   /** S2–S4 → 清发现文件与租约 → 关管道；返回 `{exitCode}`（超时也是 0）。 */
-  host.runShutdown = async (client, options = {}) => {
-    const accepted = await host.shutdown.request(client, options);
+  host.runShutdown = async (caller, options = {}) => {
+    const accepted = await host.shutdown.request(caller, options);
     if (accepted.ok === false) return accepted;
     const result = await host.shutdown.run(options);
     // S4：host.stopped 已经在 run() 里发过，这里才关 socket。
@@ -867,17 +870,17 @@ function installShutdownRunner(host) {
       },
     );
   };
-  host.shutdown.request = async (client, options) => {
-    const accepted = await request(client, options);
+  host.shutdown.request = async (caller, options) => {
+    const accepted = await request(caller, options);
     // runShutdown 自己会再 request 一次（这次回 alreadyStopping），不要在这里排第二次。
     if (accepted?.ok === true && accepted.value?.alreadyStopping !== true) {
-      setImmediate(() => run(client, options));
+      setImmediate(() => run(caller, options));
     }
     return accepted;
   };
   // createMainHost 返回到这里之间有一个极小的窗口：受理若已经发生（stopping 已置位），
-  // 补跑一次，关闭不会因为安装晚了一步而永远不开始。
-  if (host.shutdown.stopping) setImmediate(() => run({ kind: 'shell' }, {}));
+  // 补跑一次，关闭不会因为安装晚了一步而永远不开始。这是主机自己的已知人类身份。
+  if (host.shutdown.stopping) setImmediate(() => run(ROOT_SHELL_IDENTITY, {}));
 }
 
 /**

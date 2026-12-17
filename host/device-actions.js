@@ -135,21 +135,23 @@ function deviceServiceOf(ctx) {
  */
 function sessionsOf(ctx) {
   const sessions = ctx.services.sessions;
-  if (sessions === null || typeof sessions?.listSessions !== 'function') return [];
+  // 会话服务缺席时返回 undefined（不是空数组）：不能把"没拿到名单"当成"会话全关了"。
+  if (sessions === null || typeof sessions?.listSessions !== 'function') return undefined;
   try {
     const listed = sessions.listSessions({ scope: ctx.scope });
-    return Array.isArray(listed) ? listed : [];
+    return Array.isArray(listed) ? listed : undefined;
   } catch {
-    return [];
+    return undefined;
   }
 }
 
-/** 审计行里的 `client`：与 `host/actions.js` 同一张字段表。 */
-function auditClientOf(client) {
+/** 审计行里的 `client`：与 `host/actions.js` 同一张字段表（kind 取验证后身份）。 */
+function auditClientOf(ctx) {
+  const display = ctx.client !== null && typeof ctx.client === 'object' ? ctx.client : {};
   return {
-    kind: client.kind,
-    pid: Number.isInteger(client.pid) ? client.pid : process.pid,
-    ...typeof client.name === 'string' && client.name.trim() !== '' ? { name: client.name.trim() } : {},
+    kind: ctx.identity.kind,
+    pid: Number.isInteger(display.pid) ? display.pid : process.pid,
+    ...typeof display.name === 'string' && display.name.trim() !== '' ? { name: display.name.trim() } : {},
   };
 }
 
@@ -212,7 +214,7 @@ async function runRunsCreate(ctx) {
   const audit = ctx.services.audit;
   if (audit !== null && typeof audit?.recordBestEffort === 'function') {
     await audit.recordBestEffort({
-      client: auditClientOf(ctx.client),
+      client: auditClientOf(ctx),
       sessionId: run.runId,
       sessionType: 'device',
       ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},

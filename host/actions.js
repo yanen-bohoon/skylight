@@ -60,6 +60,7 @@ import { entryVisible, GLOBAL_SCOPE, resolveProjectKey } from './project-scope.j
 import { decodeWriteData } from './write-data.js';
 import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
 import { TOKEN_LENGTH } from './client-registry.js';
+import { resolveClientIdentity } from './client-identity.js';
 // 屏幕快照的形状只有一个实现（§4.4 D / M11）：动作面复用工具面的 `screenPayload`。
 import { screenPayload } from './ssh-tool.js';
 import {
@@ -784,10 +785,17 @@ const HANDLER_NAMES = Object.freeze({
 
 /** `host.shutdown`：动作面只是 S2 的入口，关闭流程仍由组合根注入的 `shutdown` 跑（U5）。 */
 function runHostShutdown(ctx) {
+  // F1：人机守卫只认验证后的能力（root + shell），不认 body.client.kind。
+  if (ctx.capabilities?.shutdownHost !== true) return failure('host/human-only', '只有人能关闭主机');
   const shutdown = ctx.bindings.shutdown;
   // 没装配关闭流程 = 主机内部问题（不是"关机中"，也不是参数错）：如实报 host/internal。
   if (typeof shutdown !== 'function') return failure(INTERNAL, '主机的关闭流程尚未装配');
-  return shutdown({ client: ctx.client, reason: ctx.params.reason });
+  return shutdown({
+    identity: ctx.identity,
+    capability: ctx.capabilities,
+    client: ctx.client,
+    reason: ctx.params.reason,
+  });
 }
 
 /** `host.window.show`：只登记"该起一个壳"，真正 spawn 由组合根注入（30s 去抖在那边，§4.4 A）。 */
@@ -1001,7 +1009,7 @@ async function runSerialOpen(ctx) {
     const requestedProjectKey = typeof ctx.params.projectKey === 'string' ? ctx.params.projectKey.trim() : '';
     const session = await service.open({
       ...parsed.options,
-      channel: channelOf(ctx.client.kind),
+      channel: channelOf(ctx.identity.kind),
       // K3：project / agent 来自令牌记录，不从 params 取。
       ...ctx.scope.level === 'project'
         ? { projectKey: ctx.scope.projectKey }
@@ -1304,15 +1312,16 @@ async function recordFlashAudit(ctx, result) {
 }
 
 /**
- * §6：agent 写入（`client.kind` 为 `mcp`/`cli`）成功后落一行主机级审计。
+ * §6：agent 写入成功后落一行主机级审计。
  *
  * 三条写路径（`serial.write` / `ssh.write` / `ssh.exec`）共用这一处实现，不许各抄一份。
- * 壳（`client.kind === 'shell'`）是人类操作，不属于 §6 的「agent 写入」这一类，不写。
- * 只记"谁在哪台会话上做了什么"：命令全文、串口数据、密码、令牌都不进 `details`（留空）；
- * 守卫命中已由 `recordGuardBlock` 记过，成功行不叠加。
+ * 是否属于「agent 写入」只认验证后的能力（`capabilities.agentWriteAudit`）——root+shell
+ * 是人类操作，不写；项目令牌伪报 shell 仍是 agent，必须写。只记"谁在哪台会话上做了什么"：
+ * 命令全文、串口数据、密码、令牌都不进 `details`（留空）；守卫命中已由 `recordGuardBlock`
+ * 记过，成功行不叠加。
  */
 async function recordAgentWriteAudit(ctx, { sessionId, sessionType }) {
-  if (ctx.client.kind === 'shell') return null;
+  if (ctx.capabilities?.agentWriteAudit !== true) return null;
   const audit = ctx.services.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return null;
   return audit.recordBestEffort({
@@ -1327,12 +1336,18 @@ async function recordAgentWriteAudit(ctx, { sessionId, sessionType }) {
   });
 }
 
-/** 审计行里的 `client`（§6 字段：kind/pid/name，name 空就不写这条键）。 */
+/**
+ * 审计行里的 `client`（§6 字段：kind/pid/name，name 空就不写这条键）。
+ *
+ * `kind` 取验证后的身份（`identity.kind`），`actor` 因此来自 verified actor；
+ * `name`/`pid` 是调用方可选展示标签，不影响权限与人机守卫。
+ */
 function auditClient(ctx) {
+  const display = ctx.client !== null && typeof ctx.client === 'object' ? ctx.client : {};
   return {
-    kind: ctx.client.kind,
-    pid: Number.isInteger(ctx.client.pid) ? ctx.client.pid : process.pid,
-    ...typeof ctx.client.name === 'string' && ctx.client.name.trim() !== '' ? { name: ctx.client.name } : {},
+    kind: ctx.identity.kind,
+    pid: Number.isInteger(display.pid) ? display.pid : process.pid,
+    ...typeof display.name === 'string' && display.name.trim() !== '' ? { name: display.name } : {},
   };
 }
 
@@ -1372,7 +1387,7 @@ async function runSshOpen(ctx) {
     ...profileId === undefined ? {} : { profileId },
     ...managedKey === undefined ? {} : { managedKey },
     ...name === undefined ? {} : { name },
-    channel: channelOf(ctx.client.kind),
+    channel: channelOf(ctx.identity.kind),
     scope: ctx.scope.level === 'project' || requestedProjectKey === ''
       ? ctx.scope
       : { ...ctx.scope, projectKey: requestedProjectKey },
@@ -1390,10 +1405,10 @@ async function runSshOpen(ctx) {
  * `ssh.write`（§4.4 D）：按调用方身份走两条路，输入仲裁（`TerminalInputArbiter`）与
  * 命令守卫都在会话对象里（M12 无旁路——动作层不许自己判命令，也不许先写再提示）。
  *
- * - 壳（`client.kind === 'shell'`，人工面板）：走 `service.writeTerminalInput`——
- *   服务里写死 `source/actor = human`，仲裁里人类字节恒赢。
- * - 其余（mcp / cli，agent 侧）：直写 `session.write(..., {source:'agent'})`——
- *   走仲裁租约 + 命令守卫；守卫命中即 `terminal/command-blocked`，一个字节都不进 PTY。
+ * - 验证后的人类能力（`capabilities.humanTerminalInput`，只有 root shell 有）：走
+ *   `service.writeTerminalInput`，并携带同一份能力供服务复核；仲裁里人类字节恒赢。
+ * - 其余（agent 侧）：直写 `session.write(..., {source:'agent'})`——走仲裁租约 + 命令守卫；
+ *   守卫命中即 `terminal/command-blocked`，一个字节都不进 PTY。项目令牌伪报 shell 也走这里。
  */
 async function runSshWrite(ctx) {
   const { sessionId } = ctx.params;
@@ -1406,8 +1421,8 @@ async function runSshWrite(ctx) {
   const bytes = writeBytes(ctx.params);
   try {
     let result;
-    if (ctx.client.kind === 'shell') {
-      result = await service.writeTerminalInput(sessionId, bytes);
+    if (ctx.capabilities?.humanTerminalInput === true) {
+      result = await service.writeTerminalInput(sessionId, bytes, { capabilities: ctx.capabilities });
     } else {
       result = await session.write(bytes, { source: 'agent', actor: 'agent', kind: 'input', operation: 'write' });
     }
@@ -1568,7 +1583,7 @@ async function runSshInterrupt(ctx) {
   const { sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
-  const agentSide = ctx.client.kind !== 'shell';
+  const agentSide = ctx.capabilities?.humanTerminalInput !== true;
   try {
     await session.write(Buffer.from([0x03]), {
       ...agentSide ? { source: 'agent', actor: 'agent', transcriptText: '[AI] keys Ctrl+C' } : { source: 'human' },
@@ -1949,10 +1964,14 @@ export function createActionDispatcher({
   }
   const rows = new Map(BOUND.map((row) => [row.action, row]));
 
-  const context = (row, body, scope, client, clientRecord) => ({
+  const context = (row, body, scope, client, clientRecord, identity) => ({
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
+    // 请求体里的 `client` 只保留展示字段（name/pid/display kind）——不得用于权限或人机守卫。
     client,
+    // F1：验证后的身份（effective kind / actor / capabilities）；权限策略只读这里。
+    identity,
+    capabilities: identity.capabilities,
     // 令牌记录（`/client/register` 时定死）：只用来取 `agent` 身份，不是第二份作用域。
     clientRecord: clientRecord ?? null,
     scope,
@@ -2013,9 +2032,15 @@ export function createActionDispatcher({
       return failure('host/unauthorized', 'token is missing, unknown, or revoked');
     }
 
+    // ⑤a F1：有效身份只由验证后的令牌/登记记录决定；项目令牌伪报 shell 不会变成人类。
+    const identity = resolveClientIdentity({ scope, record, claimedKind: client.kind });
+    if (identity === null) {
+      return failure('host/unauthorized', 'token identity is not valid for the requested client kind');
+    }
+
     // ⑤b mcp 调用收紧（§5.4.3）：必须项目级令牌，且 params.projectKey 提示存在并与绑定值一致。
-    // root/global 令牌或缺提示一律越权；不与 params 里的其它自报身份混用。
-    if (client.kind === 'mcp') {
+    // 判据用验证后的能力（mcpProjectHint），不用 body.client.kind；root/global 令牌或缺提示一律越权。
+    if (identity.capabilities.mcpProjectHint === true) {
       const hintedProject = hintOf(request.params).projectKey;
       if (scope.level !== 'project' || typeof hintedProject !== 'string' || hintedProject.trim() !== scope.projectKey) {
         return failure(
@@ -2031,7 +2056,7 @@ export function createActionDispatcher({
     // 一个**抛出去**的异常说明连结果都没拼出来，按 `host/internal` 报（500），不冒充领域失败。
     if (row.run === null) return unwired(row.action);
     try {
-      const result = await row.run(context(row, request, scope, client, record));
+      const result = await row.run(context(row, request, scope, client, record, identity));
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         return failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }

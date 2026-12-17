@@ -7,6 +7,7 @@ import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { fakeReact, loadEntry } from './client-harness.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
+import { HUMAN_CAPABILITIES } from '../host/client-identity.js';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -383,7 +384,7 @@ test('ssh terminal stream: a slow WebSocket is skipped with visible stats and ne
   assert.equal(sessionStats.droppedLiveBytes, 1024 * 1024);
   assert.equal(sessionStats.droppedLiveFrames, 16);
   // The PTY input path is independent of a stuck output socket.
-  assert.deepEqual(await service.writeTerminalInput(session.id, 'ok'), { bytesWritten: 2 });
+  assert.deepEqual(await service.writeTerminalInput(session.id, 'ok', { capabilities: HUMAN_CAPABILITIES }), { bytesWritten: 2 });
 
   slow.bufferedAmount = 0;
   transport.emitData('TAIL-AFTER-DRAIN');

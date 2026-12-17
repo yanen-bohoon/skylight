@@ -92,6 +92,7 @@ export class SerialLogService {
   #sshArchiveStore = null;
   #lineListeners = new Set();
   #sessionEndListeners = new Set();
+  #sessionPresenceListeners = new Set();
   #lineTaps = new Map();
   #presenceTimer = null;
   // 落盘归档：行在装配出来的那一刻就进它的写队列，和界面订阅无关。
@@ -329,6 +330,7 @@ export class SerialLogService {
         if (frame[key] !== undefined) data[key] = frame[key];
       }
       this.#publish('session.presence', data);
+      this.#emitSessionPresence(sessionId, next.presence, data.reason);
       return;
     }
     // T5（strict 设备消失/写失败）：会话已落成 `error`，投影此刻就是 error。
@@ -340,6 +342,7 @@ export class SerialLogService {
         session: projection,
         error: { code, message: frame.message ?? code },
       });
+      this.#emitSessionPresence(sessionId, 'offline', code);
     }
   }
 
@@ -1176,14 +1179,20 @@ export class SerialLogService {
   }
 
   /**
-   * Write raw input bytes to one SSH terminal session. No marker is added.
-   * Extra options (for example `source`, `actor`, `keys` or `sensitive`) pass
-   * through to `SshTerminalSession.write`; the human RPC path keeps its default
-   * `source: 'human'`.
+   * Write raw input bytes to one SSH terminal session as verified human input.
+   *
+   * F1：人类语义不再由调用方自报的 `client.kind` 决定，而由 dispatcher 验证后传入的
+   * `capabilities.humanTerminalInput === true` 决定（只有 root shell 有）。任何其他
+   * 调用方——包括伪装成 shell 的项目令牌——都拿不到这条路径，必须走
+   * `SshTerminalSession.write(..., {source:'agent'})` 的仲裁/守卫。
+   *
+   * Extra options (for example `keys` or `sensitive`) pass through to
+   * `SshTerminalSession.write`; the service still pins `source/actor = human`
+   * once the capability check succeeds.
    *
    * @param {string} sessionId
    * @param {string | Buffer | Uint8Array} data
-   * @param {{source?: string, actor?: string, kind?: string, transcriptText?: string, keys?: string[], sensitive?: boolean}} [options]
+   * @param {{capabilities?: object, kind?: string, transcriptText?: string, keys?: string[], sensitive?: boolean}} [options]
    * @returns {Promise<{bytesWritten: number}>}
    */
   async writeTerminalInput(sessionId, data, options = {}) {
@@ -1191,11 +1200,15 @@ export class SerialLogService {
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
-    // This service method is the human panel's raw input RPC. It can never be
-    // an AI write, so the actor is always human even if a caller passes stray
-    // options. AI tools call `SshTerminalSession.write` with source:'agent'.
-    const extras = options !== null && typeof options === 'object' ? options : {};
-    return session.write(data, { ...extras, source: 'human', actor: 'human' });
+    const extras = options !== null && typeof options === 'object' ? { ...options } : {};
+    const { capabilities, ...writeOptions } = extras;
+    if (capabilities?.humanTerminalInput !== true) {
+      throw new SshTerminalError(
+        'host/unauthorized',
+        'human terminal input requires a verified human capability',
+      );
+    }
+    return session.write(data, { ...writeOptions, source: 'human', actor: 'human' });
   }
 
   /**
@@ -1615,6 +1628,21 @@ export class SerialLogService {
     };
   }
 
+  /**
+   * Subscribe to serial presence changes / terminal loss (online/offline/ambiguous/suspended).
+   * 供设备模型做隐式断连（会话仍在表里但设备离线时也能失效）。
+   *
+   * @param {(event: { sessionId: string, presence: string, reason?: string }) => void} listener
+   * @returns {() => void}
+   */
+  onSessionPresence(listener) {
+    if (typeof listener !== 'function') throw new TypeError('onSessionPresence requires a function');
+    this.#sessionPresenceListeners.add(listener);
+    return () => {
+      this.#sessionPresenceListeners.delete(listener);
+    };
+  }
+
   #emitLine(sessionId, line) {
     if (this.#lineListeners.size === 0) return;
     for (const listener of [...this.#lineListeners]) {
@@ -1633,6 +1661,17 @@ export class SerialLogService {
         listener({ sessionId });
       } catch {
         // Session-end listeners are best effort.
+      }
+    }
+  }
+
+  #emitSessionPresence(sessionId, presence, reason) {
+    if (this.#sessionPresenceListeners.size === 0) return;
+    for (const listener of [...this.#sessionPresenceListeners]) {
+      try {
+        listener({ sessionId, presence, ...typeof reason === 'string' && reason !== '' ? { reason } : {} });
+      } catch {
+        // Presence listeners are best effort.
       }
     }
   }

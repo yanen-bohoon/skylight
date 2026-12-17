@@ -431,11 +431,27 @@ export function controlVerdict(binding) {
   return Object.freeze({ allowed: false, code: SEMANTIC_CODES.ambiguous, reason: 'binding-ambiguous' });
 }
 
-/** 线索里有没有可用于 confirmed 的设备身份证据（USB/PnP/会话端口都不算）。 */
+/**
+ * 线索里所有不同的 `device-identity` 值（USB/PnP/会话端口都不算）。
+ *
+ * 多个不同值 = 证据冲突（N2），调用方必须判 `ambiguous`，不能取第一条。
+ */
+export function durableIdentityValuesOf(clues) {
+  if (!Array.isArray(clues)) return [];
+  const values = [];
+  for (const clue of clues) {
+    if (clue?.kind !== 'device-identity') continue;
+    if (!values.includes(clue.value)) values.push(clue.value);
+  }
+  return values;
+}
+
+/**
+ * 线索里唯一可用于 confirmed 的设备身份证据值；没有或存在冲突（多个不同值）时返回 `null`。
+ */
 export function durableIdentityValueOf(clues) {
-  if (!Array.isArray(clues)) return null;
-  const match = clues.find((clue) => clue?.kind === 'device-identity');
-  return match === undefined ? null : match.value;
+  const values = durableIdentityValuesOf(clues);
+  return values.length === 1 ? values[0] : null;
 }
 
 /** 一组线索里真正能用于关联的（非身份）线索值。 */

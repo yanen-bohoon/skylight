@@ -11,6 +11,7 @@ import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { HostEvents } from '../host/host-events.js';
+import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { discoveryFileName, probeHostHealth, resolveLockPaths } from '../app/announce.mjs';
 import { acquireInstance, buildHostSpawn, HELLO_RETRY_COUNT, helloOnPipe, helloPayload as helloResponse, watchChild } from '../app/lock.mjs';
 import { waitForHost, readDiscovery } from '../app/launch.mjs';
@@ -699,7 +700,7 @@ function shutdownFixture({ entries = [], now = () => 1_000_000, warn = () => {} 
 const framesOf = (events) => events.frames.filter((frame) => frame.type === 'host.stopping' || frame.type === 'host.stopped');
 const dataOf = (events, type) => events.frames.filter((frame) => frame.type === type).map((frame) => frame.data);
 
-test('shutdown: S2 requires kind shell, otherwise host/human-only', async () => {
+test('shutdown: S2 requires verified human capability, otherwise host/human-only', async () => {
   const env = fixture();
   const { shutdown, events } = shutdownFixture({ now: env.now });
   for (const kind of ['mcp', 'cli']) {
@@ -707,13 +708,17 @@ test('shutdown: S2 requires kind shell, otherwise host/human-only', async () => 
     assert.equal(result.ok, false, `${kind} 不许关主机`);
     assert.equal(result.error.code, 'host/human-only');
   }
+  // 自报 kind:'shell' 没有验证后的能力，同样不能关主机（F1）。
+  const selfReported = await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  assert.equal(selfReported.ok, false, '仅自报 shell 必须被拒');
+  assert.equal(selfReported.error.code, 'host/human-only');
   assert.equal(shutdown.stopping, false, '被拒的请求不许把主机推进 stopping');
   assert.equal(framesOf(events).length, 0);
 
-  const accepted = await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  const accepted = await shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'user' });
   assert.deepEqual(accepted, { ok: true, value: { accepted: true, total: 0 } });
   assert.equal(shutdown.stopping, true);
-  const repeat = await shutdown.request({ kind: 'shell', pid: 1 });
+  const repeat = await shutdown.request(ROOT_SHELL_IDENTITY);
   assert.equal(repeat.value.alreadyStopping, true, '重复调用不叠新增关闭（§4.4 A）');
   assert.equal(repeat.value.total, 0);
 });
@@ -728,7 +733,7 @@ test('shutdown: sessions close in reverse openedAt order and E2 totals are monot
     sessionEntry({ id: 'b', openedAt: 20, close: close('b') }),
   ];
   const { shutdown, events, registry } = shutdownFixture({ entries, now: env.now });
-  await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  await shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'user' });
   const result = await shutdown.run();
   assert.equal(result.reason, 'shutdown');
   assert.deepEqual(closed, ['c', 'b', 'a'], '按 openedAt 逆序关会话');
@@ -764,7 +769,7 @@ test('shutdown: 60s cap sends reason shutdown-timeout, keeps public states uncha
   // 假钟：关闭卡在 60s 上限上，会话的公开状态不许被改写。
   const before = stuck.session.getInfo();
   const quickBefore = quick.session.getInfo();
-  const accepted = await shutdown.request({ kind: 'shell', pid: 1 }, { reason: '用户关窗口' });
+  const accepted = await shutdown.request(ROOT_SHELL_IDENTITY, { reason: '用户关窗口' });
   assert.deepEqual(accepted.value, { accepted: true, total: 2 }, 'S2：先报 total');
   assert.equal(shutdown.acceptsWrites, false, 'S2 之后拒绝新的 open');
   // 逆序关闭 → quick 先轮到并卡死，60s 到点后 stuck 直接算未关。
@@ -826,7 +831,7 @@ test('shutdown: a stalled session is given the whole S4 window before being aban
     warn: () => {},
     recordAbandoned: (row) => audit.push(row),
   });
-  await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  await shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'user' });
   const started = Date.now();
   const result = await shutdown.run({}); // 真实 sleep
   const elapsed = Date.now() - started;
@@ -847,7 +852,7 @@ test('shutdown: a failing session counts as failed and never blocks the rest', a
   ];
   const warnings = [];
   const { shutdown, events } = shutdownFixture({ entries, now: env.now, warn: (m) => warnings.push(m) });
-  await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  await shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'user' });
   const result = await shutdown.run();
   assert.equal(result.reason, 'shutdown');
   assert.deepEqual(closed, ['c', 'a'], '失败不阻断后续会话');
@@ -942,7 +947,7 @@ test('lock file: deleted on normal exit, kept on crash, always parseable JSON', 
   assert.equal(lock.pid, process.pid);
   assert.equal(lock.pipe, paths.pipe);
   assert.match(lock.discoveryFile, /host-\d+-[0-9a-z]+\.json$/, '线索里指向本进程那份发现文件');
-  const result = await host.runShutdown({ kind: 'shell' }, { reason: 'user', sleep: async () => {} });
+  const result = await host.runShutdown(ROOT_SHELL_IDENTITY, { reason: 'user', sleep: async () => {} });
   assert.equal(result.exitCode, 0);
   assert.equal(existsSync(paths.lockFile), false, '正常退出删 host.lock.json');
   assert.equal(existsSync(lock.discoveryFile), false, '正常退出清发现文件');
@@ -992,7 +997,7 @@ test('shutdown: S4 sends host/stopped before closing sockets and exits 0', async
   const innerClose = host.server.close;
   let closedAt = null;
   host.server.close = async () => { closedAt = emitted.length; await innerClose(); };
-  const result = await host.runShutdown({ kind: 'shell' }, { reason: 'user', sleep: async () => {} });
+  const result = await host.runShutdown(ROOT_SHELL_IDENTITY, { reason: 'user', sleep: async () => {} });
   assert.equal(result.exitCode, 0);
   assert.equal(emitted.at(-1), 'host.stopped', '先发 host.stopped');
   assert.equal(closedAt, emitted.length, '再关 socket');

@@ -194,6 +194,9 @@ export function createHostServices({
   // ⑥ 批次 1A：最小设备/端点/运行目录。内部动作（devices.* / runs.*）从这里取模型；
   //    不新增 MCP 工具，也不改变 41 个公开动作。
   const devices = createDeviceService({ now });
+  // N3：会话关闭 / 串口断开（presence offline）直接驱动设备模型失效；只读动作的名单同步
+  // 仍然保留（DeviceService #syncSessions），两条路都到位。
+  devices.attachSessionService(serial);
 
   return {
     sessions: serial,
@@ -209,6 +212,7 @@ export function createHostServices({
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
+      devices.dispose?.();
       await serial.dispose();
     },
   };
