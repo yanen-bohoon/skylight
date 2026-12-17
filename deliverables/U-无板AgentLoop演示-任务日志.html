@@ -136,8 +136,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <span class="badge muted">自包含 HTML · 可离线打开</span>
   </div>
   <dl class="meta">
-    <div><dt>生成时间</dt><dd>2026-12-17 15:17:53.384Z</dd></div>
-    <div><dt>Host</dt><dd>pid 3000260 · v0.4.0 · protocol 2</dd></div>
+    <div><dt>生成时间</dt><dd>2026-12-17 15:58:13.224Z</dd></div>
+    <div><dt>Host</dt><dd>pid 3020858 · v0.4.0 · protocol 2</dd></div>
     <div><dt>项目 / Agent</dt><dd>demo-agent-loop · agent-loop-demo</dd></div>
     <div><dt>会话</dt><dd>serial-log-2 · 已关闭</dd></div>
   </dl>
@@ -204,12 +204,12 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
         <span class="step-num">1</span>
         <h3>设备未接（unknown / 无探针）</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:48.087Z · 105ms</span>
+        <span class="step-time">2026-12-17 15:58:07.996Z · 100ms</span>
       </div>
       <p class="step-summary">Host 运行中、无会话、ports=[]；serial_open 按预期失败（port/not-found）</p>
       <div class="step-body">
         <div class="mini-grid">
-          <div><span class="label">Host</span><strong>running</strong><small>pid 3000260 · v0.4.0</small></div>
+          <div><span class="label">Host</span><strong>running</strong><small>pid 3020858 · v0.4.0</small></div>
           <div><span class="label">会话</span><strong>0</strong><small>设备未接</small></div>
           <div><span class="label">端口目录</span><strong>0 个</strong><small>无探针、无板</small></div>
           <div><span class="label">打开尝试</span><strong>port/not-found</strong><small>ENOENT: virtual board is not present (demo rig)</small></div>
@@ -222,7 +222,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <article class="exchange" id="x-5">
       <div class="exchange-head">
         <code>mcp:serial_status</code>
-        <span class="exchange-meta">HTTP 200 · 16ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 17ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">host=running · sessions=0</p>
       <details>
@@ -251,8 +251,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
   &quot;ok&quot;: true,
   &quot;host&quot;: {
     &quot;state&quot;: &quot;running&quot;,
-    &quot;pid&quot;: 3000260,
-    &quot;startedAt&quot;: 1797520667965,
+    &quot;pid&quot;: 3020858,
+    &quot;startedAt&quot;: 1797523087864,
     &quot;protocol&quot;: 2,
     &quot;version&quot;: &quot;0.4.0&quot;,
     &quot;shell&quot;: {
@@ -269,7 +269,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <article class="exchange" id="x-6">
       <div class="exchange-head">
         <code>rpc:ports.list</code>
-        <span class="exchange-meta">HTTP 200 · 10ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 7ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">{&quot;ok&quot;:true,&quot;value&quot;:{&quot;ports&quot;:[]}}</p>
       <details>
@@ -305,7 +305,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <article class="exchange" id="x-7">
       <div class="exchange-head">
         <code>mcp:serial_list</code>
-        <span class="exchange-meta">HTTP 200 · 6ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 7ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">sessions=0</p>
       <details>
@@ -341,7 +341,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <article class="exchange" id="x-8">
       <div class="exchange-head">
         <code>mcp:serial_open</code>
-        <span class="exchange-meta">HTTP 200 · 39ms · <span class="badge expected">预期失败 · port/not-found</span></span>
+        <span class="exchange-meta">HTTP 200 · 37ms · <span class="badge expected">预期失败 · port/not-found</span></span>
       </div>
       <p class="exchange-summary">{&quot;ok&quot;:false,&quot;error&quot;:{&quot;code&quot;:&quot;port/not-found&quot;,&quot;message&quot;:&quot;ENOENT: virtual board is not present (demo rig)&quot;}}</p>
       <details>
@@ -388,7 +388,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
         <span class="step-num">2</span>
         <h3>设备出现与端口识别（stableId ↔ 端口候选）</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:48.192Z · 47ms</span>
+        <span class="step-time">2026-12-17 15:58:08.096Z · 42ms</span>
       </div>
       <p class="step-summary">COM7 出现；stableId=DEMO-NUCLEO-01，kind=bridge，inUse=false（尚未开会话）</p>
       <div class="step-body">
@@ -407,7 +407,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <article class="exchange" id="x-9">
       <div class="exchange-head">
         <code>rpc:ports.list</code>
-        <span class="exchange-meta">HTTP 200 · 8ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">{&quot;ok&quot;:true,&quot;value&quot;:{&quot;ports&quot;:[{&quot;path&quot;:&quot;COM7&quot;,&quot;name&quot;:&quot;STMicroelectronics STLink Virtual COM Port（演示）&quot;,&quot;manufacturer&quot;:&quot;STMicroelectronics（演示）&quot;,&quot;serialNumber&quot;:&quot;DEMO-NUCLEO-01&quot;,&quot;pnpId&quot;:…</p>
       <details>
@@ -499,14 +499,14 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
         <span class="step-num">3</span>
         <h3>打开会话（stableId → COM7，Agent 操作者）</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:48.239Z · 65ms</span>
+        <span class="step-time">2026-12-17 15:58:08.138Z · 56ms</span>
       </div>
       <p class="step-summary">会话 serial-log-2 打开：COM7 ↔ DEMO-NUCLEO-01，state=open/online，openedBy=agent(agent-loop-demo)</p>
-      <div class="step-body"><table class="kv"><tr><th>sessionId</th><td>serial-log-2</td></tr><tr><th>project</th><td>demo-agent-loop</td></tr><tr><th>state / presence</th><td>open / online</td></tr><tr><th>openedBy / agent</th><td>agent / agent-loop-demo</td></tr><tr><th>path</th><td>COM7</td></tr><tr><th>stableId</th><td>DEMO-NUCLEO-01</td></tr><tr><th>kind / chip</th><td>bridge / —</td></tr><tr><th>presencePolicy</th><td>intermittent</td></tr><tr><th>lastSeen</th><td>2026-12-17 15:17:48.260Z</td></tr><tr><th>offlineSince</th><td>—</td></tr><tr><th>reconnectAttempt</th><td>0</td></tr></table>
+      <div class="step-body"><table class="kv"><tr><th>sessionId</th><td>serial-log-2</td></tr><tr><th>project</th><td>demo-agent-loop</td></tr><tr><th>state / presence</th><td>open / online</td></tr><tr><th>openedBy / agent</th><td>agent / agent-loop-demo</td></tr><tr><th>path</th><td>COM7</td></tr><tr><th>stableId</th><td>DEMO-NUCLEO-01</td></tr><tr><th>kind / chip</th><td>bridge / —</td></tr><tr><th>presencePolicy</th><td>intermittent</td></tr><tr><th>lastSeen</th><td>2026-12-17 15:58:08.152Z</td></tr><tr><th>offlineSince</th><td>—</td></tr><tr><th>reconnectAttempt</th><td>0</td></tr></table>
     <div class="event-line">
       <span class="badge ok">online</span>
       <span>cursor=1</span>
-      <span>2026-12-17 15:17:48.260Z</span>
+      <span>2026-12-17 15:58:08.152Z</span>
       <span>state=connected</span>
       <span>presence=online</span>
       
@@ -519,7 +519,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <article class="exchange" id="x-11">
       <div class="exchange-head">
         <code>mcp:serial_open</code>
-        <span class="exchange-meta">HTTP 200 · 24ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 18ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">session serial-log-2 · path=COM7 · stableId=DEMO-NUCLEO-01 · state=open/online</p>
       <details>
@@ -564,7 +564,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     &quot;project&quot;: &quot;demo-agent-loop&quot;,
     &quot;agent&quot;: &quot;agent-loop-demo&quot;,
     &quot;openedBy&quot;: &quot;agent&quot;,
-    &quot;openedAt&quot;: 1797520668245,
+    &quot;openedAt&quot;: 1797523088142,
     &quot;state&quot;: &quot;open&quot;,
     &quot;presence&quot;: &quot;online&quot;,
     &quot;active&quot;: false,
@@ -580,7 +580,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     &quot;dtr&quot;: false,
     &quot;stableId&quot;: &quot;DEMO-NUCLEO-01&quot;,
     &quot;presencePolicy&quot;: &quot;intermittent&quot;,
-    &quot;lastSeen&quot;: 1797520668260,
+    &quot;lastSeen&quot;: 1797523088152,
     &quot;offlineSince&quot;: null,
     &quot;reconnectAttempt&quot;: 0
   },
@@ -627,8 +627,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
   &quot;event&quot;: {
     &quot;cursor&quot;: 1,
     &quot;type&quot;: &quot;online&quot;,
-    &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.260Z&quot;,
-    &quot;hostTime&quot;: 1797520668260,
+    &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.152Z&quot;,
+    &quot;hostTime&quot;: 1797523088152,
     &quot;clock&quot;: &quot;host&quot;,
     &quot;port&quot;: &quot;COM7&quot;,
     &quot;state&quot;: &quot;connected&quot;,
@@ -650,7 +650,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <article class="exchange" id="x-13">
       <div class="exchange-head">
         <code>mcp:serial_list</code>
-        <span class="exchange-meta">HTTP 200 · 4ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 3ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">sessions=1</p>
       <details>
@@ -686,7 +686,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
       &quot;project&quot;: &quot;demo-agent-loop&quot;,
       &quot;agent&quot;: &quot;agent-loop-demo&quot;,
       &quot;openedBy&quot;: &quot;agent&quot;,
-      &quot;openedAt&quot;: 1797520668245,
+      &quot;openedAt&quot;: 1797523088142,
       &quot;state&quot;: &quot;open&quot;,
       &quot;presence&quot;: &quot;online&quot;,
       &quot;active&quot;: false,
@@ -702,7 +702,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
       &quot;dtr&quot;: false,
       &quot;stableId&quot;: &quot;DEMO-NUCLEO-01&quot;,
       &quot;presencePolicy&quot;: &quot;intermittent&quot;,
-      &quot;lastSeen&quot;: 1797520668260,
+      &quot;lastSeen&quot;: 1797523088152,
       &quot;offlineSince&quot;: null,
       &quot;reconnectAttempt&quot;: 0
     }
@@ -720,7 +720,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
         <span class="step-num">4</span>
         <h3>读启动日志（serial_read 行游标）</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:48.304Z · 41ms</span>
+        <span class="step-time">2026-12-17 15:58:08.194Z · 36ms</span>
       </div>
       <p class="step-summary">读到 6 行启动日志，nextCursor=7，totalLines=6</p>
       <div class="step-body"><pre class="log">[boot] NUCLEO-F411RE virtual board · demo firmware 1.0
@@ -737,7 +737,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     <article class="exchange" id="x-14">
       <div class="exchange-head">
         <code>mcp:serial_read</code>
-        <span class="exchange-meta">HTTP 200 · 11ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">lineCount=6 · nextCursor=7 · totalLines=6</p>
       <details>
@@ -776,8 +776,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
   &quot;events&quot;: [
     {
       &quot;cursor&quot;: 1,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -786,8 +786,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     },
     {
       &quot;cursor&quot;: 2,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -796,8 +796,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     },
     {
       &quot;cursor&quot;: 3,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -806,8 +806,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     },
     {
       &quot;cursor&quot;: 4,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -816,8 +816,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     },
     {
       &quot;cursor&quot;: 5,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -826,8 +826,8 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
     },
     {
       &quot;cursor&quot;: 6,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -857,7 +857,7 @@ footer { border-top: 1px solid var(--line); color: var(--muted); padding: 24px c
         <span class="step-num">5</span>
         <h3>写命令并读响应（serial_write → serial_read）</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:48.345Z · 46ms</span>
+        <span class="step-time">2026-12-17 15:58:08.230Z · 46ms</span>
       </div>
       <p class="step-summary">写入 8 字节；TX 行 source=human；设备回 6 个 RX 事件（含 OK），续读游标=14</p>
       <div class="step-body">
@@ -882,7 +882,7 @@ OK</pre>
     <article class="exchange" id="x-15">
       <div class="exchange-head">
         <code>mcp:serial_write</code>
-        <span class="exchange-meta">HTTP 200 · 10ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 8ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">bytesWritten=8</p>
       <details>
@@ -920,7 +920,7 @@ OK</pre>
     <article class="exchange" id="x-16">
       <div class="exchange-head">
         <code>mcp:serial_read</code>
-        <span class="exchange-meta">HTTP 200 · 4ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">lineCount=7 · nextCursor=14 · totalLines=13</p>
       <details>
@@ -959,8 +959,8 @@ OK</pre>
   &quot;events&quot;: [
     {
       &quot;cursor&quot;: 7,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.351Z&quot;,
-      &quot;hostTime&quot;: 1797520668351,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.234Z&quot;,
+      &quot;hostTime&quot;: 1797523088234,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;tx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -969,8 +969,8 @@ OK</pre>
     },
     {
       &quot;cursor&quot;: 8,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -979,8 +979,8 @@ OK</pre>
     },
     {
       &quot;cursor&quot;: 9,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -989,8 +989,8 @@ OK</pre>
     },
     {
       &quot;cursor&quot;: 10,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -999,8 +999,8 @@ OK</pre>
     },
     {
       &quot;cursor&quot;: 11,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1009,8 +1009,8 @@ OK</pre>
     },
     {
       &quot;cursor&quot;: 12,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1019,8 +1019,8 @@ OK</pre>
     },
     {
       &quot;cursor&quot;: 13,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1050,7 +1050,7 @@ OK</pre>
         <span class="step-num">6</span>
         <h3>注入异常与断连（presence offline → state error）</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:48.391Z · 1399ms</span>
+        <span class="step-time">2026-12-17 15:58:08.276Z · 1399ms</span>
       </div>
       <p class="step-summary">异常输出已读；断连 → event offline(cursor=2) → device/timeout → state=error；缓冲保留 16 行</p>
       <div class="step-body">
@@ -1066,13 +1066,13 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <div class="event-line">
       <span class="badge ok">offline</span>
       <span>cursor=2</span>
-      <span>2026-12-17 15:17:48.552Z</span>
+      <span>2026-12-17 15:58:08.436Z</span>
       <span>state=waiting-device</span>
       <span>presence=offline</span>
       <span>reason=device/offline</span>
     </div>
         <div class="error-box">absenceTimeoutMs=1200 → <code>device/timeout</code> · 设备离线超时（1200ms），会话与日志仍保留</div>
-        <table class="kv"><tr><th>sessionId</th><td>serial-log-2</td></tr><tr><th>project</th><td>demo-agent-loop</td></tr><tr><th>state / presence</th><td>error / offline</td></tr><tr><th>openedBy / agent</th><td>agent / agent-loop-demo</td></tr><tr><th>path</th><td>COM7</td></tr><tr><th>stableId</th><td>DEMO-NUCLEO-01</td></tr><tr><th>kind / chip</th><td>bridge / —</td></tr><tr><th>presencePolicy</th><td>intermittent</td></tr><tr><th>lastSeen</th><td>2026-12-17 15:17:48.392Z</td></tr><tr><th>offlineSince</th><td>2026-12-17 15:17:48.551Z</td></tr><tr><th>reconnectAttempt</th><td>0</td></tr></table></div>
+        <table class="kv"><tr><th>sessionId</th><td>serial-log-2</td></tr><tr><th>project</th><td>demo-agent-loop</td></tr><tr><th>state / presence</th><td>error / offline</td></tr><tr><th>openedBy / agent</th><td>agent / agent-loop-demo</td></tr><tr><th>path</th><td>COM7</td></tr><tr><th>stableId</th><td>DEMO-NUCLEO-01</td></tr><tr><th>kind / chip</th><td>bridge / —</td></tr><tr><th>presencePolicy</th><td>intermittent</td></tr><tr><th>lastSeen</th><td>2026-12-17 15:58:08.277Z</td></tr><tr><th>offlineSince</th><td>2026-12-17 15:58:08.435Z</td></tr><tr><th>reconnectAttempt</th><td>0</td></tr></table></div>
       <details class="step-exchanges">
         <summary>公开调用与返回（4 次）</summary>
         
@@ -1081,7 +1081,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-17">
       <div class="exchange-head">
         <code>mcp:serial_read</code>
-        <span class="exchange-meta">HTTP 200 · 6ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">lineCount=2 · nextCursor=16 · totalLines=15</p>
       <details>
@@ -1120,8 +1120,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;events&quot;: [
     {
       &quot;cursor&quot;: 14,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.392Z&quot;,
-      &quot;hostTime&quot;: 1797520668392,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.277Z&quot;,
+      &quot;hostTime&quot;: 1797523088277,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1130,8 +1130,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 15,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.392Z&quot;,
-      &quot;hostTime&quot;: 1797520668392,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.277Z&quot;,
+      &quot;hostTime&quot;: 1797523088277,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1155,7 +1155,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-18">
       <div class="exchange-head">
         <code>mcp:serial_wait</code>
-        <span class="exchange-meta">HTTP 200 · 157ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 154ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">status=event · event=offline@2</p>
       <details>
@@ -1190,8 +1190,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;event&quot;: {
     &quot;cursor&quot;: 2,
     &quot;type&quot;: &quot;offline&quot;,
-    &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.552Z&quot;,
-    &quot;hostTime&quot;: 1797520668552,
+    &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.436Z&quot;,
+    &quot;hostTime&quot;: 1797523088436,
     &quot;clock&quot;: &quot;host&quot;,
     &quot;port&quot;: &quot;COM7&quot;,
     &quot;state&quot;: &quot;waiting-device&quot;,
@@ -1199,7 +1199,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     &quot;reason&quot;: &quot;device/offline&quot;,
     &quot;lineCursor&quot;: 17
   },
-  &quot;elapsedMs&quot;: 152,
+  &quot;elapsedMs&quot;: 150,
   &quot;session&quot;: {
     &quot;id&quot;: &quot;serial-log-2&quot;,
     &quot;path&quot;: &quot;COM7&quot;,
@@ -1213,7 +1213,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-19">
       <div class="exchange-head">
         <code>mcp:serial_read</code>
-        <span class="exchange-meta">HTTP 200 · 7ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">lineCount=16 · nextCursor=17 · totalLines=16</p>
       <details>
@@ -1251,8 +1251,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;events&quot;: [
     {
       &quot;cursor&quot;: 1,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1261,8 +1261,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 2,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1271,8 +1271,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 3,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1281,8 +1281,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 4,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1291,8 +1291,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 5,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1301,8 +1301,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 6,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1311,8 +1311,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 7,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.351Z&quot;,
-      &quot;hostTime&quot;: 1797520668351,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.234Z&quot;,
+      &quot;hostTime&quot;: 1797523088234,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;tx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1321,8 +1321,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 8,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1331,8 +1331,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 9,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1341,8 +1341,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 10,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1351,8 +1351,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 11,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1361,8 +1361,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 12,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1371,8 +1371,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 13,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1381,8 +1381,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 14,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.392Z&quot;,
-      &quot;hostTime&quot;: 1797520668392,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.277Z&quot;,
+      &quot;hostTime&quot;: 1797523088277,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1391,8 +1391,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 15,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.392Z&quot;,
-      &quot;hostTime&quot;: 1797520668392,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.277Z&quot;,
+      &quot;hostTime&quot;: 1797523088277,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1401,8 +1401,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 16,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.551Z&quot;,
-      &quot;hostTime&quot;: 1797520668551,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.435Z&quot;,
+      &quot;hostTime&quot;: 1797523088435,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;offline&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1426,7 +1426,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-20">
       <div class="exchange-head">
         <code>mcp:serial_list</code>
-        <span class="exchange-meta">HTTP 200 · 6ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 3ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">sessions=1</p>
       <details>
@@ -1462,7 +1462,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;project&quot;: &quot;demo-agent-loop&quot;,
       &quot;agent&quot;: &quot;agent-loop-demo&quot;,
       &quot;openedBy&quot;: &quot;agent&quot;,
-      &quot;openedAt&quot;: 1797520668245,
+      &quot;openedAt&quot;: 1797523088142,
       &quot;state&quot;: &quot;error&quot;,
       &quot;presence&quot;: &quot;offline&quot;,
       &quot;active&quot;: false,
@@ -1478,8 +1478,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;dtr&quot;: false,
       &quot;stableId&quot;: &quot;DEMO-NUCLEO-01&quot;,
       &quot;presencePolicy&quot;: &quot;intermittent&quot;,
-      &quot;lastSeen&quot;: 1797520668392,
-      &quot;offlineSince&quot;: 1797520668551,
+      &quot;lastSeen&quot;: 1797523088277,
+      &quot;offlineSince&quot;: 1797523088435,
       &quot;reconnectAttempt&quot;: 0
     }
   ]
@@ -1496,7 +1496,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
         <span class="step-num">7</span>
         <h3>最后观测与重连重识别（COM7 → COM9，generation 2）</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:49.790Z · 88ms</span>
+        <span class="step-time">2026-12-17 15:58:09.675Z · 70ms</span>
       </div>
       <p class="step-summary">error 态保留 16 行；重插 COM9 → sessions.retry → online(cursor=3) → boot generation 2</p>
       <div class="step-body">
@@ -1512,7 +1512,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
 [boot] reset cause: re-enumeration after injected fault
 [boot] probe: none (no ST-Link probe attached)
 [boot] ready</pre>
-        <table class="kv"><tr><th>sessionId</th><td>serial-log-2</td></tr><tr><th>project</th><td>demo-agent-loop</td></tr><tr><th>state / presence</th><td>open / online</td></tr><tr><th>openedBy / agent</th><td>agent / agent-loop-demo</td></tr><tr><th>path</th><td>COM9</td></tr><tr><th>stableId</th><td>DEMO-NUCLEO-01</td></tr><tr><th>kind / chip</th><td>bridge / —</td></tr><tr><th>presencePolicy</th><td>intermittent</td></tr><tr><th>lastSeen</th><td>2026-12-17 15:17:49.824Z</td></tr><tr><th>offlineSince</th><td>—</td></tr><tr><th>reconnectAttempt</th><td>0</td></tr></table></div>
+        <table class="kv"><tr><th>sessionId</th><td>serial-log-2</td></tr><tr><th>project</th><td>demo-agent-loop</td></tr><tr><th>state / presence</th><td>open / online</td></tr><tr><th>openedBy / agent</th><td>agent / agent-loop-demo</td></tr><tr><th>path</th><td>COM9</td></tr><tr><th>stableId</th><td>DEMO-NUCLEO-01</td></tr><tr><th>kind / chip</th><td>bridge / —</td></tr><tr><th>presencePolicy</th><td>intermittent</td></tr><tr><th>lastSeen</th><td>2026-12-17 15:58:09.698Z</td></tr><tr><th>offlineSince</th><td>—</td></tr><tr><th>reconnectAttempt</th><td>0</td></tr></table></div>
       <details class="step-exchanges">
         <summary>公开调用与返回（7 次）</summary>
         
@@ -1521,7 +1521,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-21">
       <div class="exchange-head">
         <code>mcp:serial_status</code>
-        <span class="exchange-meta">HTTP 200 · 8ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 10ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">host=running · sessions=1</p>
       <details>
@@ -1550,8 +1550,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;ok&quot;: true,
   &quot;host&quot;: {
     &quot;state&quot;: &quot;running&quot;,
-    &quot;pid&quot;: 3000260,
-    &quot;startedAt&quot;: 1797520667965,
+    &quot;pid&quot;: 3020858,
+    &quot;startedAt&quot;: 1797523087864,
     &quot;protocol&quot;: 2,
     &quot;version&quot;: &quot;0.4.0&quot;,
     &quot;shell&quot;: {
@@ -1568,7 +1568,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;project&quot;: &quot;demo-agent-loop&quot;,
       &quot;agent&quot;: &quot;agent-loop-demo&quot;,
       &quot;openedBy&quot;: &quot;agent&quot;,
-      &quot;openedAt&quot;: 1797520668245,
+      &quot;openedAt&quot;: 1797523088142,
       &quot;state&quot;: &quot;error&quot;,
       &quot;presence&quot;: &quot;offline&quot;,
       &quot;active&quot;: false,
@@ -1584,8 +1584,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;dtr&quot;: false,
       &quot;stableId&quot;: &quot;DEMO-NUCLEO-01&quot;,
       &quot;presencePolicy&quot;: &quot;intermittent&quot;,
-      &quot;lastSeen&quot;: 1797520668392,
-      &quot;offlineSince&quot;: 1797520668551,
+      &quot;lastSeen&quot;: 1797523088277,
+      &quot;offlineSince&quot;: 1797523088435,
       &quot;reconnectAttempt&quot;: 0
     }
   ]
@@ -1596,7 +1596,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-22">
       <div class="exchange-head">
         <code>mcp:serial_read</code>
-        <span class="exchange-meta">HTTP 200 · 11ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">lineCount=16 · nextCursor=17 · totalLines=16</p>
       <details>
@@ -1634,8 +1634,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;events&quot;: [
     {
       &quot;cursor&quot;: 1,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1644,8 +1644,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 2,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1654,8 +1654,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 3,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1664,8 +1664,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 4,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1674,8 +1674,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 5,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1684,8 +1684,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 6,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1694,8 +1694,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 7,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.351Z&quot;,
-      &quot;hostTime&quot;: 1797520668351,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.234Z&quot;,
+      &quot;hostTime&quot;: 1797523088234,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;tx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1704,8 +1704,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 8,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1714,8 +1714,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 9,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1724,8 +1724,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 10,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1734,8 +1734,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 11,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1744,8 +1744,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 12,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1754,8 +1754,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 13,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1764,8 +1764,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 14,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.392Z&quot;,
-      &quot;hostTime&quot;: 1797520668392,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.277Z&quot;,
+      &quot;hostTime&quot;: 1797523088277,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1774,8 +1774,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 15,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.392Z&quot;,
-      &quot;hostTime&quot;: 1797520668392,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.277Z&quot;,
+      &quot;hostTime&quot;: 1797523088277,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1784,8 +1784,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 16,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.551Z&quot;,
-      &quot;hostTime&quot;: 1797520668551,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.435Z&quot;,
+      &quot;hostTime&quot;: 1797523088435,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;offline&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
@@ -1809,7 +1809,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-23">
       <div class="exchange-head">
         <code>rpc:ports.list</code>
-        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 3ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">{&quot;ok&quot;:true,&quot;value&quot;:{&quot;ports&quot;:[{&quot;path&quot;:&quot;COM9&quot;,&quot;name&quot;:&quot;STMicroelectronics STLink Virtual COM Port（演示）&quot;,&quot;manufacturer&quot;:&quot;STMicroelectronics（演示）&quot;,&quot;serialNumber&quot;:&quot;DEMO-NUCLEO-01&quot;,&quot;pnpId&quot;:…</p>
       <details>
@@ -1859,7 +1859,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-24">
       <div class="exchange-head">
         <code>rpc:sessions.retry</code>
-        <span class="exchange-meta">HTTP 200 · 13ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 6ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">{&quot;ok&quot;:true,&quot;value&quot;:{&quot;session&quot;:{&quot;id&quot;:&quot;serial-log-2&quot;,&quot;sessionType&quot;:&quot;serial&quot;,&quot;name&quot;:&quot;NUCLEO-F411RE 虚拟板&quot;,&quot;project&quot;:&quot;demo-agent-loop&quot;,&quot;agent&quot;:&quot;agent-loop-demo&quot;,&quot;openedBy&quot;:&quot;agent&quot;,&quot;opene…</p>
       <details>
@@ -1894,7 +1894,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;project&quot;: &quot;demo-agent-loop&quot;,
       &quot;agent&quot;: &quot;agent-loop-demo&quot;,
       &quot;openedBy&quot;: &quot;agent&quot;,
-      &quot;openedAt&quot;: 1797520668245,
+      &quot;openedAt&quot;: 1797523088142,
       &quot;state&quot;: &quot;open&quot;,
       &quot;presence&quot;: &quot;online&quot;,
       &quot;active&quot;: false,
@@ -1910,7 +1910,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;dtr&quot;: false,
       &quot;stableId&quot;: &quot;DEMO-NUCLEO-01&quot;,
       &quot;presencePolicy&quot;: &quot;intermittent&quot;,
-      &quot;lastSeen&quot;: 1797520669824,
+      &quot;lastSeen&quot;: 1797523089698,
       &quot;offlineSince&quot;: null,
       &quot;reconnectAttempt&quot;: 0
     }
@@ -1922,7 +1922,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-25">
       <div class="exchange-head">
         <code>mcp:serial_wait</code>
-        <span class="exchange-meta">HTTP 200 · 6ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 4ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">status=event · event=online@3</p>
       <details>
@@ -1957,8 +1957,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;event&quot;: {
     &quot;cursor&quot;: 3,
     &quot;type&quot;: &quot;online&quot;,
-    &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.824Z&quot;,
-    &quot;hostTime&quot;: 1797520669824,
+    &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+    &quot;hostTime&quot;: 1797523089698,
     &quot;clock&quot;: &quot;host&quot;,
     &quot;port&quot;: &quot;COM9&quot;,
     &quot;state&quot;: &quot;connected&quot;,
@@ -2019,8 +2019,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;events&quot;: [
     {
       &quot;cursor&quot;: 17,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2029,8 +2029,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 18,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2039,8 +2039,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 19,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2049,8 +2049,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 20,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2059,8 +2059,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 21,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2069,8 +2069,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 22,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2130,7 +2130,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;project&quot;: &quot;demo-agent-loop&quot;,
       &quot;agent&quot;: &quot;agent-loop-demo&quot;,
       &quot;openedBy&quot;: &quot;agent&quot;,
-      &quot;openedAt&quot;: 1797520668245,
+      &quot;openedAt&quot;: 1797523088142,
       &quot;state&quot;: &quot;open&quot;,
       &quot;presence&quot;: &quot;online&quot;,
       &quot;active&quot;: false,
@@ -2146,7 +2146,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;dtr&quot;: false,
       &quot;stableId&quot;: &quot;DEMO-NUCLEO-01&quot;,
       &quot;presencePolicy&quot;: &quot;intermittent&quot;,
-      &quot;lastSeen&quot;: 1797520669824,
+      &quot;lastSeen&quot;: 1797523089698,
       &quot;offlineSince&quot;: null,
       &quot;reconnectAttempt&quot;: 0
     }
@@ -2164,7 +2164,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
         <span class="step-num">8</span>
         <h3>导出证据引用（log/raw 游标）</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:49.878Z · 168ms</span>
+        <span class="step-time">2026-12-17 15:58:09.745Z · 154ms</span>
       </div>
       <p class="step-summary">行游标 23/22；日志 1478B；raw 642B（sha256 c6e985181786…）；无宿主路径</p>
       <div class="step-body">
@@ -2172,7 +2172,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       <thead><tr><th>引用</th><th>游标</th><th>摘要</th></tr></thead>
       <tbody>
         <tr><td>日志行游标<br><small>serial_read</small></td><td>0 → 23</td><td>totalLines=22 · 本页 22 行</td></tr>
-        <tr><td>日志字节偏移<br><small>logs.read</small></td><td>0 → 1478 B</td><td>eof=true · badLines=0 · sha256 566b5b32534584fd…</td></tr>
+        <tr><td>日志字节偏移<br><small>logs.read</small></td><td>0 → 1478 B</td><td>eof=true · badLines=0 · sha256 6b75c95ef2609552…</td></tr>
         <tr><td>raw 字节偏移<br><small>serial_raw_read</small></td><td>0 → 642 B</td><td>sha256 c6e9851817868133… · lost=0 B</td></tr>
       </tbody>
     </table></div>
@@ -2184,7 +2184,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-28">
       <div class="exchange-head">
         <code>mcp:serial_read</code>
-        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 3ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">lineCount=22 · nextCursor=23 · totalLines=22</p>
       <details>
@@ -2222,8 +2222,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;events&quot;: [
     {
       &quot;cursor&quot;: 1,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2232,8 +2232,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 2,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2242,8 +2242,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 3,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2252,8 +2252,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 4,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2262,8 +2262,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 5,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2272,8 +2272,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 6,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.257Z&quot;,
-      &quot;hostTime&quot;: 1797520668257,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.150Z&quot;,
+      &quot;hostTime&quot;: 1797523088150,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2282,8 +2282,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 7,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.351Z&quot;,
-      &quot;hostTime&quot;: 1797520668351,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.234Z&quot;,
+      &quot;hostTime&quot;: 1797523088234,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;tx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2292,8 +2292,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 8,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2302,8 +2302,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 9,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2312,8 +2312,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 10,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2322,8 +2322,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 11,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2332,8 +2332,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 12,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2342,8 +2342,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 13,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.352Z&quot;,
-      &quot;hostTime&quot;: 1797520668352,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.236Z&quot;,
+      &quot;hostTime&quot;: 1797523088236,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2352,8 +2352,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 14,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.392Z&quot;,
-      &quot;hostTime&quot;: 1797520668392,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.277Z&quot;,
+      &quot;hostTime&quot;: 1797523088277,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2362,8 +2362,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 15,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.392Z&quot;,
-      &quot;hostTime&quot;: 1797520668392,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.277Z&quot;,
+      &quot;hostTime&quot;: 1797523088277,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2372,8 +2372,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 16,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.551Z&quot;,
-      &quot;hostTime&quot;: 1797520668551,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.435Z&quot;,
+      &quot;hostTime&quot;: 1797523088435,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;offline&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2382,8 +2382,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 17,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2392,8 +2392,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 18,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2402,8 +2402,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 19,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2412,8 +2412,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 20,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2422,8 +2422,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 21,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2432,8 +2432,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     },
     {
       &quot;cursor&quot;: 22,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.823Z&quot;,
-      &quot;hostTime&quot;: 1797520669823,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;kind&quot;: &quot;rx&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
@@ -2506,7 +2506,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-33">
       <div class="exchange-head">
         <code>mcp:serial_status</code>
-        <span class="exchange-meta">HTTP 200 · 14ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 9ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">host=running · sessions=1</p>
       <details>
@@ -2535,8 +2535,8 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
   &quot;ok&quot;: true,
   &quot;host&quot;: {
     &quot;state&quot;: &quot;running&quot;,
-    &quot;pid&quot;: 3000260,
-    &quot;startedAt&quot;: 1797520667965,
+    &quot;pid&quot;: 3020858,
+    &quot;startedAt&quot;: 1797523087864,
     &quot;protocol&quot;: 2,
     &quot;version&quot;: &quot;0.4.0&quot;,
     &quot;shell&quot;: {
@@ -2553,7 +2553,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;project&quot;: &quot;demo-agent-loop&quot;,
       &quot;agent&quot;: &quot;agent-loop-demo&quot;,
       &quot;openedBy&quot;: &quot;agent&quot;,
-      &quot;openedAt&quot;: 1797520668245,
+      &quot;openedAt&quot;: 1797523088142,
       &quot;state&quot;: &quot;open&quot;,
       &quot;presence&quot;: &quot;online&quot;,
       &quot;active&quot;: false,
@@ -2569,7 +2569,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       &quot;dtr&quot;: false,
       &quot;stableId&quot;: &quot;DEMO-NUCLEO-01&quot;,
       &quot;presencePolicy&quot;: &quot;intermittent&quot;,
-      &quot;lastSeen&quot;: 1797520669824,
+      &quot;lastSeen&quot;: 1797523089698,
       &quot;offlineSince&quot;: null,
       &quot;reconnectAttempt&quot;: 0
     }
@@ -2581,7 +2581,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
     <article class="exchange" id="x-34">
       <div class="exchange-head">
         <code>rpc:ports.list</code>
-        <span class="exchange-meta">HTTP 200 · 5ms · <span class="badge ok">ok</span></span>
+        <span class="exchange-meta">HTTP 200 · 3ms · <span class="badge ok">ok</span></span>
       </div>
       <p class="exchange-summary">{&quot;ok&quot;:true,&quot;value&quot;:{&quot;ports&quot;:[{&quot;path&quot;:&quot;COM9&quot;,&quot;name&quot;:&quot;STMicroelectronics STLink Virtual COM Port（演示）&quot;,&quot;manufacturer&quot;:&quot;STMicroelectronics（演示）&quot;,&quot;serialNumber&quot;:&quot;DEMO-NUCLEO-01&quot;,&quot;pnpId&quot;:…</p>
       <details>
@@ -2634,11 +2634,11 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
           
       <div class="poll-row">
         <code>rpc:logs.read</code> <span class="badge ok">ok</span>
-        <span>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;bytes&quot;:&quot;eyJ0IjoxNzk3NTIwNjY4MjU3LCJzIjoicngiLCJ4IjoiW2Jvb3RdIE5VQ0xFTy1GNDExUkUgdmlydHVhbCBib2FyZCDCtyBkZW1vIGZpcm13YXJlIDEuMFxuIn0KeyJ0IjoxNzk3NTIwNjY4MjU3LCJ…</span>
+        <span>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;bytes&quot;:&quot;eyJ0IjoxNzk3NTIzMDg4MTUwLCJzIjoicngiLCJ4IjoiW2Jvb3RdIE5VQ0xFTy1GNDExUkUgdmlydHVhbCBib2FyZCDCtyBkZW1vIGZpcm13YXJlIDEuMFxuIn0KeyJ0IjoxNzk3NTIzMDg4MTUwLCJ…</span>
       </div>
       <div class="poll-row">
         <code>rpc:logs.read</code> <span class="badge ok">ok</span>
-        <span>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;bytes&quot;:&quot;eyJ0IjoxNzk3NTIwNjY4MjU3LCJzIjoicngiLCJ4IjoiW2Jvb3RdIE5VQ0xFTy1GNDExUkUgdmlydHVhbCBib2FyZCDCtyBkZW1vIGZpcm13YXJlIDEuMFxuIn0KeyJ0IjoxNzk3NTIwNjY4MjU3LCJ…</span>
+        <span>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;bytes&quot;:&quot;eyJ0IjoxNzk3NTIzMDg4MTUwLCJzIjoicngiLCJ4IjoiW2Jvb3RdIE5VQ0xFTy1GNDExUkUgdmlydHVhbCBib2FyZCDCtyBkZW1vIGZpcm13YXJlIDEuMFxuIn0KeyJ0IjoxNzk3NTIzMDg4MTUwLCJ…</span>
       </div>
       <div class="poll-row">
         <code>mcp:serial_raw_read</code> <span class="badge ok">ok</span>
@@ -2653,7 +2653,7 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
         <span class="step-num">9</span>
         <h3>明示「验证未执行 / 模拟未验证」</h3>
         <span class="badge ok">已演</span>
-        <span class="step-time">2026-12-17 15:17:50.046Z · 31ms</span>
+        <span class="step-time">2026-12-17 15:58:09.900Z · 30ms</span>
       </div>
       <p class="step-summary">验证未执行；模拟未验证；未调用任何内部设备动作</p>
       <div class="step-body">
@@ -2676,294 +2676,294 @@ W (4243) DEMO: safe mode engaged (simulated)</pre>
       <thead><tr><th>时间（UTC）</th><th>来源</th><th>动作 / 事件</th><th>结果 / 证据</th></tr></thead>
       <tbody>
         <tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.044Z</td>
+          <td class="mono">2026-12-17 15:58:07.950Z</td>
           <td>HTTP</td>
           <td><code>GET /health</code></td>
-          <td>{&quot;ok&quot;:true,&quot;pid&quot;:3000260,&quot;state&quot;:&quot;running&quot;,&quot;startedAt&quot;:1797520667965,&quot;protocol&quot;:2,&quot;version&quot;:&quot;0.4.0&quot;}</td>
+          <td>{&quot;ok&quot;:true,&quot;pid&quot;:3020858,&quot;state&quot;:&quot;running&quot;,&quot;startedAt&quot;:1797523087864,&quot;protocol&quot;:2,&quot;version&quot;:&quot;0.4.0&quot;}</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.061Z</td>
+          <td class="mono">2026-12-17 15:58:07.969Z</td>
           <td>HTTP</td>
           <td><code>POST /client/register</code></td>
           <td>{&quot;clientId&quot;:1,&quot;token&quot;:&quot;&lt;redacted&gt;&quot;,&quot;scope&quot;:{&quot;level&quot;:&quot;project&quot;,&quot;projectKey&quot;:&quot;demo-agent-loop&quot;}}</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.079Z</td>
+          <td class="mono">2026-12-17 15:58:07.986Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:initialize</code></td>
           <td>{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;result&quot;:{&quot;protocolVersion&quot;:&quot;2025-06-18&quot;,&quot;capabilities&quot;:{&quot;tools&quot;:{&quot;listChanged&quot;:false}},&quot;serverInfo&quot;:{&quot;name&quot;:&quot;skylight&quot;,&quot;version&quot;:&quot;0.3.0&quot;},&quot;instructions&quot;:&quot;E…</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.085Z</td>
+          <td class="mono">2026-12-17 15:58:07.994Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:tools/list</code></td>
           <td>{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:2,&quot;result&quot;:{&quot;tools&quot;:[{&quot;name&quot;:&quot;serial_status&quot;,&quot;description&quot;:&quot;Report whether the Host is running and which serial/SSH sessions it holds for this project. Read-o…</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.103Z</td>
+          <td class="mono">2026-12-17 15:58:08.013Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_status</code></td>
           <td>host=running · sessions=0</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.114Z</td>
+          <td class="mono">2026-12-17 15:58:08.021Z</td>
           <td>Agent · /rpc</td>
           <td><code>rpc:ports.list</code></td>
           <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;ports&quot;:[]}}</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.121Z</td>
+          <td class="mono">2026-12-17 15:58:08.028Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_list</code></td>
           <td>sessions=0</td>
         </tr><tr class="row-event">
-          <td class="mono">2026-12-17 15:17:48.131Z</td>
+          <td class="mono">2026-12-17 15:58:08.035Z</td>
           <td>Host · /events</td>
           <td><code>session.opening</code></td>
           <td>opening / online · serial-log-1</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.145Z</td>
+          <td class="mono">2026-12-17 15:58:08.050Z</td>
           <td>模拟器</td>
           <td><code>transport.create</code></td>
           <td>COM7</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.146Z</td>
+          <td class="mono">2026-12-17 15:58:08.050Z</td>
           <td>模拟器</td>
           <td><code>transport.close</code></td>
           <td>COM7</td>
         </tr><tr class="row-event">
-          <td class="mono">2026-12-17 15:17:48.147Z</td>
+          <td class="mono">2026-12-17 15:58:08.051Z</td>
           <td>Host · /events</td>
           <td><code>session.error</code></td>
           <td>port/not-found · ENOENT: virtual board is not present (demo rig)</td>
         </tr><tr class="row-expected">
-          <td class="mono">2026-12-17 15:17:48.160Z</td>
+          <td class="mono">2026-12-17 15:58:08.065Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_open</code></td>
           <td>{&quot;ok&quot;:false,&quot;error&quot;:{&quot;code&quot;:&quot;port/not-found&quot;,&quot;message&quot;:&quot;ENOENT: virtual board is not present (demo rig)&quot;}}</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.193Z</td>
+          <td class="mono">2026-12-17 15:58:08.096Z</td>
           <td>模拟器</td>
           <td><code>board.plug</code></td>
           <td>COM7</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.201Z</td>
+          <td class="mono">2026-12-17 15:58:08.101Z</td>
           <td>Agent · /rpc</td>
           <td><code>rpc:ports.list</code></td>
           <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;ports&quot;:[{&quot;path&quot;:&quot;COM7&quot;,&quot;name&quot;:&quot;STMicroelectronics STLink Virtual COM Port（演示）&quot;,&quot;manufacturer&quot;:&quot;STMicroelectronics（演示）&quot;,&quot;serialNumber&quot;:&quot;DEMO-NUCLEO-01&quot;,&quot;pnpId&quot;:…</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.208Z</td>
+          <td class="mono">2026-12-17 15:58:08.108Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_list</code></td>
           <td>sessions=0</td>
         </tr><tr class="row-event">
-          <td class="mono">2026-12-17 15:17:48.245Z</td>
+          <td class="mono">2026-12-17 15:58:08.143Z</td>
           <td>Host · /events</td>
           <td><code>session.opening</code></td>
           <td>opening / online · serial-log-2</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.256Z</td>
+          <td class="mono">2026-12-17 15:58:08.149Z</td>
           <td>模拟器</td>
           <td><code>transport.create</code></td>
           <td>COM7</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.256Z</td>
+          <td class="mono">2026-12-17 15:58:08.150Z</td>
           <td>模拟器</td>
           <td><code>board.connected</code></td>
           <td>COM7</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.256Z</td>
+          <td class="mono">2026-12-17 15:58:08.150Z</td>
           <td>模拟器</td>
           <td><code>transport.open</code></td>
           <td>COM7</td>
         </tr><tr class="row-event">
-          <td class="mono">2026-12-17 15:17:48.262Z</td>
+          <td class="mono">2026-12-17 15:58:08.154Z</td>
           <td>Host · /events</td>
           <td><code>session.opened</code></td>
           <td>open / online · serial-log-2</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.264Z</td>
+          <td class="mono">2026-12-17 15:58:08.157Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_open</code></td>
           <td>session serial-log-2 · path=COM7 · stableId=DEMO-NUCLEO-01 · state=open/online</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.268Z</td>
+          <td class="mono">2026-12-17 15:58:08.161Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_wait</code></td>
           <td>status=event · event=online@1</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.272Z</td>
+          <td class="mono">2026-12-17 15:58:08.164Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_list</code></td>
           <td>sessions=1</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.315Z</td>
+          <td class="mono">2026-12-17 15:58:08.199Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_read</code></td>
           <td>lineCount=6 · nextCursor=7 · totalLines=6</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.350Z</td>
+          <td class="mono">2026-12-17 15:58:08.234Z</td>
           <td>模拟器</td>
           <td><code>write</code></td>
           <td>status
 </td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.356Z</td>
+          <td class="mono">2026-12-17 15:58:08.239Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_write</code></td>
           <td>bytesWritten=8</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.361Z</td>
+          <td class="mono">2026-12-17 15:58:08.245Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_read</code></td>
           <td>lineCount=7 · nextCursor=14 · totalLines=13</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.392Z</td>
+          <td class="mono">2026-12-17 15:58:08.278Z</td>
           <td>模拟器</td>
           <td><code>fault.output</code></td>
           <td>E (4242) DEMO: simulated sensor fault: ADC overrange
 W (4243) DEMO: safe mode engaged (simulated)</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.398Z</td>
+          <td class="mono">2026-12-17 15:58:08.283Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_read</code></td>
           <td>lineCount=2 · nextCursor=16 · totalLines=15</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.550Z</td>
+          <td class="mono">2026-12-17 15:58:08.435Z</td>
           <td>模拟器</td>
           <td><code>transport.close</code></td>
           <td>COM7</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:48.553Z</td>
+          <td class="mono">2026-12-17 15:58:08.437Z</td>
           <td>模拟器</td>
           <td><code>fault.disconnect</code></td>
           <td>virtual board unplugged (injected fault)</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.555Z</td>
+          <td class="mono">2026-12-17 15:58:08.438Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_wait</code></td>
           <td>status=event · event=offline@2</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:48.563Z</td>
+          <td class="mono">2026-12-17 15:58:08.444Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_read</code></td>
           <td>lineCount=16 · nextCursor=17 · totalLines=16</td>
         </tr><tr class="row-event">
-          <td class="mono">2026-12-17 15:17:49.753Z</td>
+          <td class="mono">2026-12-17 15:58:09.637Z</td>
           <td>Host · /events</td>
           <td><code>session.error</code></td>
           <td>device/timeout · 设备离线超时（1200ms），会话与日志仍保留</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.759Z</td>
+          <td class="mono">2026-12-17 15:58:09.644Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_list</code></td>
           <td>sessions=1</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.799Z</td>
+          <td class="mono">2026-12-17 15:58:09.685Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_status</code></td>
           <td>host=running · sessions=1</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.811Z</td>
+          <td class="mono">2026-12-17 15:58:09.690Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_read</code></td>
           <td>lineCount=16 · nextCursor=17 · totalLines=16</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:49.811Z</td>
+          <td class="mono">2026-12-17 15:58:09.691Z</td>
           <td>模拟器</td>
           <td><code>board.replug</code></td>
           <td>COM9</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.816Z</td>
+          <td class="mono">2026-12-17 15:58:09.694Z</td>
           <td>Agent · /rpc</td>
           <td><code>rpc:ports.list</code></td>
           <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;ports&quot;:[{&quot;path&quot;:&quot;COM9&quot;,&quot;name&quot;:&quot;STMicroelectronics STLink Virtual COM Port（演示）&quot;,&quot;manufacturer&quot;:&quot;STMicroelectronics（演示）&quot;,&quot;serialNumber&quot;:&quot;DEMO-NUCLEO-01&quot;,&quot;pnpId&quot;:…</td>
         </tr><tr class="row-event">
-          <td class="mono">2026-12-17 15:17:49.821Z</td>
+          <td class="mono">2026-12-17 15:58:09.697Z</td>
           <td>Host · /events</td>
           <td><code>session.opening</code></td>
           <td>opening / online · serial-log-2</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:49.822Z</td>
+          <td class="mono">2026-12-17 15:58:09.697Z</td>
           <td>模拟器</td>
           <td><code>transport.create</code></td>
           <td>COM9</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:49.823Z</td>
+          <td class="mono">2026-12-17 15:58:09.697Z</td>
           <td>模拟器</td>
           <td><code>board.connected</code></td>
           <td>COM9</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:49.823Z</td>
+          <td class="mono">2026-12-17 15:58:09.697Z</td>
           <td>模拟器</td>
           <td><code>transport.open</code></td>
           <td>COM9</td>
         </tr><tr class="row-event">
-          <td class="mono">2026-12-17 15:17:49.825Z</td>
+          <td class="mono">2026-12-17 15:58:09.698Z</td>
           <td>Host · /events</td>
           <td><code>session.opened</code></td>
           <td>open / online · serial-log-2</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.830Z</td>
+          <td class="mono">2026-12-17 15:58:09.700Z</td>
           <td>Agent · /rpc</td>
           <td><code>rpc:sessions.retry</code></td>
           <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;session&quot;:{&quot;id&quot;:&quot;serial-log-2&quot;,&quot;sessionType&quot;:&quot;serial&quot;,&quot;name&quot;:&quot;NUCLEO-F411RE 虚拟板&quot;,&quot;project&quot;:&quot;demo-agent-loop&quot;,&quot;agent&quot;:&quot;agent-loop-demo&quot;,&quot;openedBy&quot;:&quot;agent&quot;,&quot;opene…</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.836Z</td>
+          <td class="mono">2026-12-17 15:58:09.704Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_wait</code></td>
           <td>status=event · event=online@3</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.842Z</td>
+          <td class="mono">2026-12-17 15:58:09.710Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_read</code></td>
           <td>lineCount=6 · nextCursor=23 · totalLines=22</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.848Z</td>
+          <td class="mono">2026-12-17 15:58:09.715Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_list</code></td>
           <td>sessions=1</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.884Z</td>
+          <td class="mono">2026-12-17 15:58:09.749Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_read</code></td>
           <td>lineCount=22 · nextCursor=23 · totalLines=22</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.893Z</td>
+          <td class="mono">2026-12-17 15:58:09.759Z</td>
           <td>Agent · /rpc</td>
           <td><code>rpc:logs.read</code></td>
-          <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;bytes&quot;:&quot;eyJ0IjoxNzk3NTIwNjY4MjU3LCJzIjoicngiLCJ4IjoiW2Jvb3RdIE5VQ0xFTy1GNDExUkUgdmlydHVhbCBib2FyZCDCtyBkZW1vIGZpcm13YXJlIDEuMFxuIn0KeyJ0IjoxNzk3NTIwNjY4MjU3LCJ…</td>
+          <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;bytes&quot;:&quot;eyJ0IjoxNzk3NTIzMDg4MTUwLCJzIjoicngiLCJ4IjoiW2Jvb3RdIE5VQ0xFTy1GNDExUkUgdmlydHVhbCBib2FyZCDCtyBkZW1vIGZpcm13YXJlIDEuMFxuIn0KeyJ0IjoxNzk3NTIzMDg4MTUwLCJ…</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.981Z</td>
+          <td class="mono">2026-12-17 15:58:09.848Z</td>
           <td>Agent · /rpc</td>
           <td><code>rpc:logs.read</code></td>
-          <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;bytes&quot;:&quot;eyJ0IjoxNzk3NTIwNjY4MjU3LCJzIjoicngiLCJ4IjoiW2Jvb3RdIE5VQ0xFTy1GNDExUkUgdmlydHVhbCBib2FyZCDCtyBkZW1vIGZpcm13YXJlIDEuMFxuIn0KeyJ0IjoxNzk3NTIwNjY4MjU3LCJ…</td>
+          <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;bytes&quot;:&quot;eyJ0IjoxNzk3NTIzMDg4MTUwLCJzIjoicngiLCJ4IjoiW2Jvb3RdIE5VQ0xFTy1GNDExUkUgdmlydHVhbCBib2FyZCDCtyBkZW1vIGZpcm13YXJlIDEuMFxuIn0KeyJ0IjoxNzk3NTIzMDg4MTUwLCJ…</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.990Z</td>
+          <td class="mono">2026-12-17 15:58:09.852Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_raw_read</code></td>
           <td>bytes=642 · nextOffset=642 · eof=true</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:49.996Z</td>
+          <td class="mono">2026-12-17 15:58:09.857Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_raw_read</code></td>
           <td>bytes=642 · nextOffset=642 · eof=true</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:50.010Z</td>
+          <td class="mono">2026-12-17 15:58:09.866Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_status</code></td>
           <td>host=running · sessions=1</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:50.016Z</td>
+          <td class="mono">2026-12-17 15:58:09.869Z</td>
           <td>Agent · /rpc</td>
           <td><code>rpc:ports.list</code></td>
           <td>{&quot;ok&quot;:true,&quot;value&quot;:{&quot;ports&quot;:[{&quot;path&quot;:&quot;COM9&quot;,&quot;name&quot;:&quot;STMicroelectronics STLink Virtual COM Port（演示）&quot;,&quot;manufacturer&quot;:&quot;STMicroelectronics（演示）&quot;,&quot;serialNumber&quot;:&quot;DEMO-NUCLEO-01&quot;,&quot;pnpId&quot;:…</td>
         </tr><tr class="row-event">
-          <td class="mono">2026-12-17 15:17:50.081Z</td>
+          <td class="mono">2026-12-17 15:58:09.933Z</td>
           <td>Host · /events</td>
           <td><code>session.closing</code></td>
           <td>closing / online · serial-log-2</td>
         </tr><tr class="row-rig">
-          <td class="mono">2026-12-17 15:17:50.082Z</td>
+          <td class="mono">2026-12-17 15:58:09.934Z</td>
           <td>模拟器</td>
           <td><code>transport.close</code></td>
           <td>COM9</td>
         </tr><tr class="row-ok">
-          <td class="mono">2026-12-17 15:17:50.321Z</td>
+          <td class="mono">2026-12-17 15:58:10.155Z</td>
           <td>Agent · MCP</td>
           <td><code>mcp:serial_close</code></td>
           <td>closed=true</td>
@@ -2986,7 +2986,7 @@ W (4243) DEMO: safe mode engaged (simulated)</td>
         <h3>日志字节偏移</h3>
         <p class="big">1478 B</p>
         <p>eof=true · badLines=0 · 22 行</p>
-        <p class="mono">sha256 566b5b32534584fd9a00bd8242497e729f82ac8241ee24d2d1606a7651ff3d54</p>
+        <p class="mono">sha256 6b75c95ef2609552ad214ccafb344f6ca4c748e3572b87b33cdaf168bc87eb7a</p>
       </article>
       <article class="card">
         <h3>原始字节偏移</h3>
@@ -3001,13 +3001,13 @@ W (4243) DEMO: safe mode engaged (simulated)</td>
       <tbody>
         <tr>
           <td>1</td><td>online</td><td>connected</td>
-          <td>online</td><td>2026-12-17 15:17:48.260Z</td><td>—</td>
+          <td>online</td><td>2026-12-17 15:58:08.152Z</td><td>—</td>
         </tr><tr>
           <td>2</td><td>offline</td><td>waiting-device</td>
-          <td>offline</td><td>2026-12-17 15:17:48.552Z</td><td>device/offline</td>
+          <td>offline</td><td>2026-12-17 15:58:08.436Z</td><td>device/offline</td>
         </tr><tr>
           <td>3</td><td>online</td><td>connected</td>
-          <td>online</td><td>2026-12-17 15:17:49.824Z</td><td>—</td>
+          <td>online</td><td>2026-12-17 15:58:09.698Z</td><td>—</td>
         </tr>
       </tbody>
     </table>
@@ -3032,7 +3032,7 @@ W (4243) DEMO: safe mode engaged (simulated)</td>
     &quot;badLines&quot;: 0,
     &quot;lineCount&quot;: 22,
     &quot;byteLength&quot;: 1478,
-    &quot;sha256&quot;: &quot;566b5b32534584fd9a00bd8242497e729f82ac8241ee24d2d1606a7651ff3d54&quot;,
+    &quot;sha256&quot;: &quot;6b75c95ef2609552ad214ccafb344f6ca4c748e3572b87b33cdaf168bc87eb7a&quot;,
     &quot;source&quot;: &quot;rpc:logs.read&quot;
   },
   &quot;rawBytes&quot;: {
@@ -3055,8 +3055,8 @@ W (4243) DEMO: safe mode engaged (simulated)</td>
     {
       &quot;cursor&quot;: 1,
       &quot;type&quot;: &quot;online&quot;,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.260Z&quot;,
-      &quot;hostTime&quot;: 1797520668260,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.152Z&quot;,
+      &quot;hostTime&quot;: 1797523088152,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
       &quot;state&quot;: &quot;connected&quot;,
@@ -3067,8 +3067,8 @@ W (4243) DEMO: safe mode engaged (simulated)</td>
     {
       &quot;cursor&quot;: 2,
       &quot;type&quot;: &quot;offline&quot;,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:48.552Z&quot;,
-      &quot;hostTime&quot;: 1797520668552,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:08.436Z&quot;,
+      &quot;hostTime&quot;: 1797523088436,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;port&quot;: &quot;COM7&quot;,
       &quot;state&quot;: &quot;waiting-device&quot;,
@@ -3079,8 +3079,8 @@ W (4243) DEMO: safe mode engaged (simulated)</td>
     {
       &quot;cursor&quot;: 3,
       &quot;type&quot;: &quot;online&quot;,
-      &quot;timestamp&quot;: &quot;2026-12-17T15:17:49.824Z&quot;,
-      &quot;hostTime&quot;: 1797520669824,
+      &quot;timestamp&quot;: &quot;2026-12-17T15:58:09.698Z&quot;,
+      &quot;hostTime&quot;: 1797523089698,
       &quot;clock&quot;: &quot;host&quot;,
       &quot;port&quot;: &quot;COM9&quot;,
       &quot;state&quot;: &quot;connected&quot;,
@@ -3103,7 +3103,7 @@ W (4243) DEMO: safe mode engaged (simulated)</td>
     &quot;kind&quot;: &quot;bridge&quot;,
     &quot;chip&quot;: null,
     &quot;presencePolicy&quot;: &quot;intermittent&quot;,
-    &quot;lastSeen&quot;: 1797520669824,
+    &quot;lastSeen&quot;: 1797523089698,
     &quot;offlineSince&quot;: null,
     &quot;reconnectAttempt&quot;: 0
   },

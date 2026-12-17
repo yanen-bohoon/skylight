@@ -2,12 +2,16 @@
 
 - 任务：item 101「特种兵行动 —— 无板 Agent Loop 剧场」
 - 分支：`demo-agent-loop`（从 main `503d1cd` 切出）
+- 并入 main（均无冲突）：
+  - 阶段 1B `84fb9be` → merge `497bfde`
+  - 阶段 2A `0f4723c`（执行期间 main 再次前进，阶段 2A F4/F5）→ merge `bb40f24`
+- 代码 HEAD（合并后）：`bb40f24`；本记录与重新生成的 HTML 在后续提交中，最终 HEAD 见交回信息
 - 基线：`503d1cd`（阶段 1A 已并入；任务卡记录全量 1786/1769/7/10）
 - 环境：WSL2 Linux 6.18、Node `v24.15.0`、仓库自带 `node_modules`；无 NUCLEO、无在线串口、无探针/调试器、未启动 Skylight
 - 产物：
   - `deliverables/U-无板AgentLoop演示-任务日志.html`（自包含单文件，生成物）
   - `demo/agent-loop/`（虚拟板、公开面客户端、故事、报告生成器、入口、README）
-- 结论：九个故事步骤全部经真实 HTTP 公开面完成；两次隔离复跑指纹一致；演示不进入 `test/*.test.mjs` glob；全量测试未新增失败（详见第 6 节的基线对照与环境差异）。
+- 结论：九个故事步骤全部经真实 HTTP 公开面完成；并入 1B/2A 后两次隔离复跑指纹与合并前一致；演示不进入 `test/*.test.mjs` glob；与当前 main `0f4723c` 对照未新增测试失败（详见第 6 节）。
 
 ## 1. 交付物与复跑
 
@@ -38,7 +42,7 @@ npm run demo:agent-loop -- --sandbox /tmp/demo-inspect
 
 ## 2. 故事步骤与公开面证据
 
-本次最终生成运行（`--json /tmp/demo-iso/final2.json`）：
+本次最终生成运行（合并 1B/2A 后，`--json /tmp/demo-iso3/final.json`）：
 
 | 步骤 | 结果 | 公开面证据（摘要） |
 |---|---|---|
@@ -84,9 +88,13 @@ env SKYLIGHT_HOME=/tmp/demo-iso/home HOME=/tmp/demo-iso/home \
 
 | 运行 | fingerprintSha256 | 公开面 | 五态 | 证据游标 |
 |---|---|---|---|---|
-| A | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | http=2, mcp=26, rpc=7, events=9, failures=1（预期） | opening/open/error/closing/closed 全部 ✓ | line 23/22；log 1478 B；raw 642 B |
-| B | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
-| 最终生成 | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
+| 合并 1B 后 A | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | http=2, mcp=26, rpc=7, events=9, failures=1（预期） | opening/open/error/closing/closed 全部 ✓ | line 23/22；log 1478 B；raw 642 B |
+| 合并 1B 后 B | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
+| 合并 2A 后 A | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
+| 合并 2A 后 B | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
+| 最终生成（HTML） | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
+
+并入 1B/2A 前后指纹完全一致，说明 main 的 operationId/deadline/cancel、operation-registry、shell 传递背压/订阅关闭语义等改动没有改变 demo 使用的 MCP/动作/会话/日志/raw 行为；demo 无需适配字段。
 
 `fingerprint` 固定包含：步骤状态、非轮询公开调用序列、会话 session 事件序列、五态覆盖、presence 游标、行游标、日志行数、raw 偏移/长度/sha256、模拟器连接代次与写入、收尾结果。两次运行的 HTML 时间戳和日志 sha256 会因 hostTime 不同而不同，**稳定性以指纹为准，不比较文件字节**。
 
@@ -116,28 +124,40 @@ logs/891a5924453e44da/serial-log-2/{lines.ndjson.gz,lines.ndjson.gz.index.json,m
 | `app/services.mjs` | +7/−1 | `createHostServices()` 新增可选参数 `transportFactory`，原样透传给 `new SerialLogService({ catalog, now, transportFactory })`；不传时与既有行为逐字相同（`SerialLogService` 构造器的既有默认仍为真 `SerialPortTransport`） |
 | `package.json` | +1 | 新增 `demo:agent-loop` script；版本号未改 |
 
+并入 main 后做了运行时核验（不触真实设备）：
+
+- **不传 `transportFactory`**：用临时哨兵替换 `SerialPortTransport.prototype.open`，`createHostServices()` 打开 `COMX`（假端口目录、无真实端口）时命中真 `SerialPortTransport.open`，返回 `port/not-found`；`fakeOpenCalledBeforeInjected=false`。
+- **传 `transportFactory`**：假 transport 的 `open` 被调用，会话创建成功；证明透传生效。
+- `git diff 0f4723c -- app/services.mjs` 只有上述 7 行新增/1 行替换；默认分支的行为由 `SerialLogService` 构造器的 `transportFactory ?? ((options) => new SerialPortTransport(options))` 保持不变。
+
 没有新增 MCP 工具/动作/错误码，没有改 MCP/动作/错误码/CLI/UI，没有改测试基线。
 
 ## 6. 全量测试与 glob 隔离
 
 `test` glob 仍是 `node --test --test-isolation=none "test/*.test.mjs"`；`demo/agent-loop/` 下没有任何 `*.test.mjs`，不会被加载。`git status` 未修改 `test/`。
 
-本机环境为 WSL2 + Node v24.15.0，无法复现任务卡记录的 1786/1769/7/10。为避免 Orca 当前 worktree 的 `.git` 文件（指向 `C:/...` 的 Windows 路径）额外干扰，使用干净 worktree 对照；两棵 worktree 共用同一份 `node_modules`、同一个 Node 版本。
+本机环境为 WSL2 + Node v24.15.0。任务卡记录的 1786/1769/7/10 属于 `503d1cd` 快照；本次并入的 main 已增加 1B/2A 测试，因此以当前 main 为基准对照。为避免 Orca 当前 worktree 的 `.git` 文件（指向 `C:/...` 的 Windows 路径）额外干扰，使用干净 worktree 对照；两棵 worktree 共用同一份 `node_modules`、同一个 Node 版本。
 
 | 代码 | tests | pass | fail | skipped | todo | 备注 |
 |---|---|---|---|---|---|---|
-| 基线 `503d1cd`（干净 worktree） | 1786 | 1768 | 13 | 5 | 0 | 失败集合见下 |
-| 本分支（干净 worktree，含全部改动） | 1786 | 1769 | 12 | 5 | 0 | 失败集合是基线的子集；未新增失败 |
+| 中间基线 `84fb9be`（1B，干净 worktree） | 1808 | 1791 | 12 | 5 | 0 | 失败集合见下 |
+| 合并 1B 后 `497bfde` | 1808 | 1791 | 12 | 5 | 0 | 与 84fb9be 失败集合逐条一致 |
+| 当前 main `0f4723c`（2A，干净 worktree） | 1820 | 1803 | 12 | 5 | 0 | 失败集合见下 |
+| 合并 2A 后 `bb40f24` | 1820 | 1803 | 12 | 5 | 0 | 与 0f4723c 失败集合逐条一致；未新增失败 |
 
-失败集合对照：
+失败集合（main `0f4723c` 与合并后 `bb40f24` 完全相同）：
 
-- 两边共有：真实 Electron 用例 5 个、electron 版本/重装用例 4 个、`composition: every registered action reaches a real dependency`、`composition: profiles, guard and log settings are real files`、`serial_session open forwards presence options ...`。
-- 仅基线多一条：`concurrency: the migration lock keeps a second process out of copy while it is held`（本次未复现，时序性用例）。
-- 仅有本分支：无。
+1. 真实 Electron 用例 5 个（`real Electron: ...`）；
+2. electron 版本/重装用例 4 个（`版本一致...`、`dist/version...`、`已装 45.7.0...`、`重装后版本仍不对...`）；
+3. `composition: every registered action reaches a real dependency (no *-unavailable)`；
+4. `composition: profiles, guard and log settings are real files, not placeholders`；
+5. `serial_session open forwards presence options and permits an intermittent open without portPath`。
 
-环境原因（均与本次改动无关，基线可复现）：WSL 无法运行 Windows 版 Electron（`ERR_INVALID_FILE_URL_PATH`/超时）、`ensure-electron` 的 electron dist 状态、`serial_session` 用例仍是旧期望（Host 现在会带 `agent`/`scope` 字段）、composition 用例依赖本机原生模块。未修改测试来凑数。
+环境原因（main 上同样复现，与本次改动无关）：WSL 无法运行 Windows 版 Electron（`ERR_INVALID_FILE_URL_PATH`/超时）、`ensure-electron` 的 electron dist 状态、`serial_session` 用例仍是旧期望（Host 现在会带 `agent`/`scope` 字段）、composition 用例依赖本机原生模块。未修改任何测试来凑数。
 
-Orca 当前 worktree 直接跑 `npm test` 还会因 `.git` 指向 Windows 路径额外失败 3 个 `.gitattributes` 用例（1786/1765/11/10），因此上表使用干净 worktree 对照。
+`git diff 0f4723c -- test` 为空：本分支没有改动测试文件；`test/*.test.mjs` 的 163 个文件全部来自 main。`demo/agent-loop/` 下没有任何 `*.test.mjs`，不会被 glob 加载。
+
+Orca 当前 worktree 直接跑 `npm test` 仍会因 `.git` 指向 Windows 路径额外失败 `.gitattributes` 用例；因此上表使用干净 worktree 对照。当前 worktree 的结果不作基线。
 
 ## 7. 未验证项与边界
 
@@ -162,10 +182,10 @@ Orca 当前 worktree 直接跑 `npm test` 还会因 `.git` 指向 Windows 路径
 | `demo/agent-loop/rig.mjs` | 新增 | 333 行 |
 | `demo/agent-loop/public-face.mjs` | 新增 | 303 行 |
 | `demo/agent-loop/story.mjs` | 新增 | 635 行 |
-| `demo/agent-loop/report.mjs` | 新增 | 704 行 |
+| `demo/agent-loop/report.mjs` | 新增 | 706 行 |
 | `demo/agent-loop/run.mjs` | 新增 | 591 行 |
-| `demo/agent-loop/README.md` | 新增 | 109 行 |
-| `deliverables/U-无板AgentLoop演示-任务日志.html` | 新增（生成物） | 3299 行 / 约 142 KB |
+| `demo/agent-loop/README.md` | 新增 | 111 行 |
+| `deliverables/U-无板AgentLoop演示-任务日志.html` | 新增（生成物） | 3299 行 / 142,309 字节 |
 | `app/services.mjs` | 修改 | +7/−1 |
 | `package.json` | 修改 | +1 |
 | `test/` | 未修改 | — |
