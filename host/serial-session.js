@@ -502,16 +502,23 @@ export class SerialSession {
   }
 
   /**
-   * 落盘诊断（三个口径 + 崩溃窗口）：
+   * 落盘诊断（三个口径 + 真实水位）：
    * - `acceptedLines`：已交给写队列（同步入队成功）；
    * - `persistedLines`：已写进文件（还没 fsync，断电可能丢）；
    * - `durableLines`：已 fsync 过（断电后能读回的那部分）；
-   * - `crashWindowMs`：**崩溃最多丢最近这么多毫秒**（= fsync 间隔，默认 1000）。
+   * - `configuredFsyncInterval`：配置的同步周期，**不是**最坏损失上界；
+   * - `lastDurableAt`：最近一次成功 fsync 的时间（毫秒），从未成功为 null；
+   * - `durabilityLag`：最老一条已接纳但未 durable 的行等了多久（实测，非配置推导）；
+   * - `inFlightBytes`：还没确认 durable 的字节（队列 + 已写未 sync）。
+   * - `crashWindowMs`：旧字段，保留兼容；值等于配置周期，语义同上。
    *
    * 只有 `durableLines` 能叫「已经持久化」。
    */
   getPersistenceStats() {
     const writer = typeof this.#linePersister?.stats === 'function' ? this.#linePersister.stats() : null;
+    const configuredFsyncInterval = Number.isInteger(writer?.configuredFsyncInterval)
+      ? writer.configuredFsyncInterval
+      : (Number.isInteger(writer?.fsyncIntervalMs) ? writer.fsyncIntervalMs : 0);
     return {
       attached: this.#linePersister !== null,
       acceptedLines: Number.isInteger(writer?.linesAccepted) ? writer.linesAccepted : this.#enqueuedLines,
@@ -521,6 +528,14 @@ export class SerialSession {
       queuedBytes: Number.isInteger(writer?.queuedBytes) ? writer.queuedBytes : 0,
       maxQueuedBytes: Number.isInteger(writer?.maxQueuedBytes) ? writer.maxQueuedBytes : 0,
       fsyncIntervalMs: Number.isInteger(writer?.fsyncIntervalMs) ? writer.fsyncIntervalMs : 0,
+      configuredFsyncInterval,
+      lastDurableAt: Number.isFinite(writer?.lastDurableAt) ? writer.lastDurableAt : null,
+      durabilityLag: Number.isInteger(writer?.durabilityLag) && writer.durabilityLag >= 0
+        ? writer.durabilityLag
+        : 0,
+      inFlightBytes: Number.isInteger(writer?.inFlightBytes) && writer.inFlightBytes >= 0
+        ? writer.inFlightBytes
+        : 0,
       crashWindowMs: Number.isInteger(writer?.crashWindowMs) ? writer.crashWindowMs : 0,
       drainTimedOut: writer?.drainTimedOut === true,
       failure: this.#persistFailure === null ? null : { ...this.#persistFailure },
