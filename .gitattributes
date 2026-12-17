@@ -25,8 +25,10 @@ shell/vendor/xterm/LICENSE* text eol=lf
 *.txt text eol=lf
 *.json text eol=lf
 *.ps1 text eol=lf
-# 两张 png 是仓库里唯一的真二进制：binary = -text -diff -merge，git 不再对它做行尾转换或文本 diff。
+# 两张 png 是二进制图片：binary = -text -diff -merge，git 不再对它做行尾转换或文本 diff。
 *.png binary
+# 架构原件 PDF（技术设计定稿 v1.0）是二进制文档，按 binary 钉住，避免被当作文本归一化。
+*.pdf binary
 # 证据文件里有控制台原始输出，含 NUL 字节的按二进制钉住（编码守卫按内容判定，逐条列明不误伤真文本）。
 deliverables/evidence/U-close-timeout/mutations-summary.txt binary
 deliverables/evidence/U-close-timeout/review/out-frozen-contracts.txt binary
