@@ -122,7 +122,7 @@ logs/891a5924453e44da/serial-log-2/{lines.ndjson.gz,lines.ndjson.gz.index.json,m
 
 `test` glob 仍是 `node --test --test-isolation=none "test/*.test.mjs"`；`demo/agent-loop/` 下没有任何 `*.test.mjs`，不会被加载。`git status` 未修改 `test/`。
 
-本机环境为 WSL2 + Node v24.15.0，无法复现任务卡记录的 1786/1769/7/10。为避免 Orca 当前 worktree 的 `.git` 文件（指向 `C:/...` 的 Windows 路径）额外干扰，使用干净 worktree 对照：
+本机环境为 WSL2 + Node v24.15.0，无法复现任务卡记录的 1786/1769/7/10。为避免 Orca 当前 worktree 的 `.git` 文件（指向 `C:/...` 的 Windows 路径）额外干扰，使用干净 worktree 对照；两棵 worktree 共用同一份 `node_modules`、同一个 Node 版本。
 
 | 代码 | tests | pass | fail | skipped | todo | 备注 |
 |---|---|---|---|---|---|---|
