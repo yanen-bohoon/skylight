@@ -34,10 +34,12 @@ const ELECTRON_SHELL_ENTRIES = new Set([
 
 /**
  * Electron/Chromium 在启动最初几十毫秒里会打开/重建 userData 下的缓存，Windows 上这时
- * rename 目录或目录项会短暂 EPERM（实测约 20ms 后自行恢复）。只对这几类瞬时错误重试；
- * 真正的权限问题重试完仍会安全失败。首次启动目标不存在时不会走这里，不拖慢正常启动。
+ * rename 目录或目录项会短暂 EPERM（实测约 20ms 后自行恢复）。只对这两类瞬时占用错误重试；
+ * ENOTEMPTY 是「目标已存在非空目录」的确定性冲突，不会在 140ms 内自愈，直接交给合并/
+ * 失败路径处理，不当瞬时错误。真正的权限问题重试完仍会安全失败。首次启动目标不存在时
+ * 不会走这里，不拖慢正常启动。
  */
-const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY']);
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY']);
 const RENAME_ATTEMPTS = 8;
 const RENAME_RETRY_DELAY_MS = 20;
 
@@ -161,11 +163,9 @@ export async function migrateUserDataDirectory({
       reportFailure(error);
       return { status: 'failed', warnings };
     }
-    const currentNames = new Set(currentEntries);
-    if (legacyEntries.some((name) => !ELECTRON_SHELL_ENTRIES.has(name) && currentNames.has(name))) {
-      reportSkipReal();
-      return { status: 'skipped-new-exists', warnings };
-    }
+    // 目标此前已确认只有白名单条目，整批同名预检恒为 false（死代码），所以不预检；
+    // 真正生效的是下面每项搬动前的 exists 复查，它同时覆盖 Electron 在这之后抢建
+    // 同名文件的情况。
     const moved = [];
     let moveError = null;
     let collided = false;
@@ -195,6 +195,11 @@ export async function migrateUserDataDirectory({
       return { status: 'failed', warnings };
     }
     try {
+      // 删前再列一次：合并期间旧 dsh-pane 若被写入白名单外的新条目，整目录 rm 会连带
+      // 删掉真实数据。发现新条目就放弃删除，把残渣留给下次启动按同一口径再判。
+      // 复查与 rm 之间仍有非原子窗口（已知余量）；彻底关闭需先 rename 退役再核验删除。
+      const remaining = await readdir(legacy);
+      if (!isShellEntries(remaining)) return { status: 'moved', warnings };
       // 旧目录这时只剩白名单缓存/引导项（或已经空了），整目录删除不算删用户数据。
       await rm(legacy, { recursive: true, force: true });
     } catch {
@@ -235,12 +240,37 @@ export async function migrateUserDataDirectory({
   const cleanupLegacyShell = async () => {
     try {
       if (!(await isShell(legacy))) return false;
+      // 与合并路径同口径：isShell 与 rm 之间旧目录可能被写入白名单外的新条目，删前再列一次。
+      if (!isShellEntries(await readdir(legacy))) return false;
       await rm(legacy, { recursive: true, force: true });
       return !(await exists(legacy));
     } catch {
       return false;
     }
   };
+  const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const backupPattern = new RegExp(`^\\.${escapeRegExp(newName)}\\.migration-backup-\\d+-\\d+-dir$`);
+  // 上次迁移「恢复备份失败 / 删备份失败」会留下 .<name>.migration-backup-<pid>-<ts>-dir。
+  // 备份内容只可能是已确认的空壳/缓存；启动时 best-effort 清掉，清不掉也不影响本次迁移。
+  const cleanupBackupResidues = async () => {
+    let entries;
+    try {
+      entries = await readdir(appData);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!backupPattern.test(entry)) continue;
+      const target = join(appData, entry);
+      try {
+        if (!(await isShell(target))) continue; // 不是纯缓存就不动，宁可留下残渣。
+        await rm(target, { recursive: true, force: true });
+      } catch {
+        // 清理失败只留下缓存残渣，下次启动再试。
+      }
+    }
+  };
+  await cleanupBackupResidues();
   let currentExists;
   try {
     currentExists = await exists(current);

@@ -140,6 +140,8 @@ Electron/Chromium 会在主脚本执行前或执行同时，按 `--user-data-dir
 | skipped | 10 | 10 | 0 |
 | duration | 242232ms | 234994ms | 正常波动 |
 
+> 脚注（两种「失败计数」口径）：本记录的 **13 条**是**未导出 `GIT_DIR`** 的测量口径，其中 3 条是 `test/encoding.test.mjs` 的假红（本 worktree 的 `.git` 指向 Windows 路径，`git check-attr` / `git ls-files` 子进程退出 128）；导出 `GIT_DIR`/`GIT_WORK_TREE` 后的标准工作区口径是 **10 条**，与 README 状态行一致。两者差的就是这 3 条 encoding 假红，不是代码差异。
+
 基线 13 条红与本次逐条一致：
 
 - ensure-electron 4 条；
