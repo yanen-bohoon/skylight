@@ -284,12 +284,16 @@ test('日志契约：目录 hash、ndjson 字段、行源映射、meta 与 fsync
   assert.deepEqual(settings.warnings, []);
 
   assert.equal(
-    resolveLogArchiveDirectory({ env: { DSH_HOME: 'C:/dsh-home' }, home: 'C:/Users/x' }),
-    path.join('C:/dsh-home', 'storages', 'io-workbench', 'logs'),
+    resolveLogArchiveDirectory({ env: { SKYLIGHT_HOME: 'C:/sky-home' }, platform: 'win32', home: 'C:/Users/x' }),
+    path.join('C:/sky-home', 'logs'),
   );
   assert.equal(
-    resolveLogArchiveDirectory({ env: {}, home: 'C:/Users/x' }),
-    path.join('C:/Users/x', '.dsh', 'storages', 'io-workbench', 'logs'),
+    resolveLogArchiveDirectory({ env: { DSH_HOME: 'C:/dsh-home' }, platform: 'win32', home: 'C:/Users/x' }),
+    path.join('C:/Users/x', 'AppData', 'Local', 'skylight', 'logs'),
+  );
+  assert.equal(
+    resolveLogArchiveDirectory({ env: {}, platform: 'linux', home: 'C:/Users/x' }),
+    path.join('C:/Users/x', '.local', 'state', 'skylight', 'logs'),
   );
 
   const directory = tempDir('contract');

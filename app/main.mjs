@@ -3,6 +3,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
@@ -21,7 +22,7 @@ import { resolveSshDataDirectory } from '../host/ssh-storage.js';
 import { createWindowShow } from '../shell/main.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
-import { migrateLauncherPrefs } from './migrate.mjs';
+import { migrateLauncherPrefs, migrateStorageRoot } from './migrate.mjs';
 
 /**
  * 组合根骨架（U5）：只 `new` 锁 / 服务器占位 / 注册表 / 审计占位，服务先留空。
@@ -491,14 +492,18 @@ function eventsSnapshotOf(host, scope) {
 export async function createMainHost({
   directory = resolveHostDirectory(),
   env = process.env,
-  dataDir = resolveSshDataDirectory({ env }),
-  logsDir = resolveLogArchiveDirectory({ env }),
+  home = homedir(),
+  platform = process.platform,
+  dataDir,
+  logsDir,
   shellMode = 'never',
   token = randomBytes(32).toString('base64url'),
   now = Date.now,
   migrate,
   /** 改名 Skylight：旧 `dsh-serial-log/launcher.json` → `skylight-cli/launcher.json`；测试可传 null 关闭。 */
   launcherMigration = migrateLauncherPrefs,
+  /** 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根；测试可传 null 关闭。 */
+  storageMigration = migrateStorageRoot,
   acquire,
   spawn,
   spawnShell = spawnShellProcess,
@@ -516,6 +521,11 @@ export async function createMainHost({
   if (shellMode !== 'never' && shellMode !== 'auto') {
     throw new TypeError('app/main.mjs only knows --shell=never|auto');
   }
+  const resolvedDataDir = dataDir ?? resolveSshDataDirectory({ env, platform, home });
+  const resolvedLogsDir = logsDir ?? resolveLogArchiveDirectory({ env, platform, home });
+  // 只有两个目录都走默认解析时才跑存储根迁移：测试显式注入临时 dataDir/logsDir 时
+  // 不能拿真实 ~/.dsh 去迁（迁移源是用户家目录下的旧根）。
+  const usesDefaultStoragePaths = dataDir === undefined && logsDir === undefined;
   const paths = resolveLockPaths({ directory });
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
@@ -549,7 +559,7 @@ export async function createMainHost({
     events: host.events,
     now,
     warn,
-    recordAbandoned: (row) => recordAudit(dataDir, row, now, warn),
+    recordAbandoned: (row) => recordAudit(resolvedDataDir, row, now, warn),
   });
 
   /**
@@ -587,13 +597,24 @@ export async function createMainHost({
     })
     : null;
 
-  // ① 迁移：U6 已落盘的入口，本单元只调用。
+  // ① 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根。
+  //    必须先于 U6 迁移（后者在 dataDir 里写标记/改写档案）：迁移完旧数据再跑它。
+  //    在拿锁与构造存储之前执行一次；只告警，绝不阻断启动。
+  if (usesDefaultStoragePaths && typeof storageMigration === 'function') {
+    try {
+      await storageMigration({ env, platform, home, warn });
+    } catch (error) {
+      warn(`[host] 存储根迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
+    }
+  }
+
+  // ①b 迁移：U6 已落盘的入口，本单元只调用。
   if (typeof migrate === 'function') {
-    const report = await migrate({ dataDir, logsDir, sshDir: join(dataDir, 'ssh'), warn });
+    const report = await migrate({ dataDir: resolvedDataDir, logsDir: resolvedLogsDir, sshDir: join(resolvedDataDir, 'ssh'), warn });
     for (const message of report?.warnings ?? []) warn(message);
   }
 
-  // ①b 改名 Skylight：旧 CLI 启动器偏好迁到新目录（只告警，绝不阻断启动）。
+  // ①c 改名 Skylight：旧 CLI 启动器偏好迁到新目录（只告警，绝不阻断启动）。
   if (typeof launcherMigration === 'function') {
     try {
       await launcherMigration({ env, warn });
@@ -630,7 +651,7 @@ export async function createMainHost({
   // 事件总线先造好再装配服务：状态迁移由服务在自己的迁移点发出（§4.5「事件与动作同源」），
   // 所以它必须比服务先生效，不能等服务建完再补挂。
   const wired = typeof services === 'function'
-    ? services({ warn, now, env, dataDir, logsDir, events: host.events })
+    ? services({ warn, now, env, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events })
     : (services ?? null);
   if (wired !== null) {
     host.services = wired;
@@ -729,7 +750,7 @@ export async function createMainHost({
     }
   } catch (error) {
     // bind 就输了的时候 `host.lock.json` 还是别人的线索：只删自己写过的（`removeLock`）。
-    await closeShared(host, announcement, logsDir, paths.lockFile, warn, { removeLock: lockWritten });
+    await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn, { removeLock: lockWritten });
     throw error;
   }
 
@@ -750,11 +771,11 @@ export async function createMainHost({
     if (accepted.ok === false) return accepted;
     const result = await host.shutdown.run(options);
     // S4：host.stopped 已经在 run() 里发过，这里才关 socket。
-    await closeShared(host, announcement, logsDir, paths.lockFile, warn);
+    await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
     return result;
   };
 
-  host.dispose = () => closeShared(host, announcement, logsDir, paths.lockFile, warn);
+  host.dispose = () => closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
   return host;
 }
 

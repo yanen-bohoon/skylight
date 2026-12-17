@@ -1,8 +1,19 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { copyFile as nodeCopyFile, mkdir as nodeMkdir, rename as nodeRename, stat as nodeStat } from 'node:fs/promises';
+import { basename, dirname, join, resolve as resolvePath } from 'node:path';
+import {
+  copyFile as nodeCopyFile,
+  cp as nodeCp,
+  mkdir as nodeMkdir,
+  readFile as nodeReadFile,
+  readdir as nodeReaddir,
+  rename as nodeRename,
+  rm as nodeRm,
+  stat as nodeStat,
+  writeFile as nodeWriteFile,
+} from 'node:fs/promises';
 import { JsonFileDocumentStore, writeFileAtomically } from '../host/ssh-storage.js';
+import { resolveStorageRoot } from '../host/storage-paths.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../host/project-scope.js';
 
 /**
@@ -371,3 +382,254 @@ export async function migrateLauncherPrefs({
 }
 
 export { LEGACY_PROJECT_KEY, UNCATEGORIZED_PROJECT_KEY };
+
+
+// ---------------------------------------------------------------- 存储根迁出 .dsh：旧数据一次性迁移
+
+/** 迁移完成标记：写在新存储根根目录，第二次启动直接跳过（冲突已告警过也不重复告警）。 */
+export const STORAGE_MIGRATION_MARKER_FILE = 'storage-root-migration.json';
+export const STORAGE_MIGRATION_VERSION = 1;
+
+/**
+ * 旧存储根：`~/.dsh/storages/io-workbench`（`ssh` / `logs` 的父目录）。
+ *
+ * 刻意**不读** `DSH_HOME`：它属于已退役的 DSH 插件层，不能决定新根，也不作为旧源线索——
+ * 旧源位置固定，避免一个残留环境变量把迁移指向别处。
+ */
+export function resolveLegacyStorageRoot({ home = homedir() } = {}) {
+  return join(home, '.dsh', 'storages', 'io-workbench');
+}
+
+function sameStoragePath(left, right, platform) {
+  const a = resolvePath(left);
+  const b = resolvePath(right);
+  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function errorLabel(error) {
+  return error?.code ?? error?.message ?? error;
+}
+
+/**
+ * 迁移一对目录（ssh 或 logs）。规则与 `migrateLogDirectory` 同风格：
+ * - 同路径：不迁、不删；
+ * - 旧源不存在 / 空目录：无事可做；
+ * - 新目录不存在或为空、旧源有数据：同盘 rename；失败退化为 copy + 删；
+ * - 新旧都有数据：不覆盖、不合并，告警并保留旧源；
+ * - 任何失败只告警，回滚半成品，旧源不动。
+ */
+async function migrateStorageDirectory({
+  label,
+  legacyDir,
+  targetDir,
+  platform,
+  stat,
+  readdir,
+  mkdir,
+  rename,
+  cp,
+  rm,
+  report,
+}) {
+  if (sameStoragePath(legacyDir, targetDir, platform)) return { status: 'same' };
+
+  const legacyKind = await pathKind(legacyDir, stat);
+  if (legacyKind === 'missing') return { status: 'absent' };
+  if (legacyKind !== 'directory') {
+    report(`存储根迁移：旧 ${label} 路径 ${legacyDir} 不是目录（${legacyKind}），跳过，继续启动`);
+    return { status: 'failed' };
+  }
+  let legacyEntries;
+  try {
+    legacyEntries = await readdir(legacyDir);
+  } catch (error) {
+    report(`存储根迁移：旧 ${label} 目录 ${legacyDir} 读不出来（${errorLabel(error)}），跳过，继续启动`);
+    return { status: 'failed' };
+  }
+  if (legacyEntries.length === 0) return { status: 'absent' };
+
+  const targetKind = await pathKind(targetDir, stat);
+  if (targetKind === 'other' || targetKind === 'unknown') {
+    report(`存储根迁移：新 ${label} 位置 ${targetDir} 不可用（${targetKind}），不覆盖，继续用新根`);
+    return { status: 'conflict' };
+  }
+  if (targetKind === 'directory') {
+    let targetEntries;
+    try {
+      targetEntries = await readdir(targetDir);
+    } catch (error) {
+      report(`存储根迁移：新 ${label} 目录 ${targetDir} 读不出来（${errorLabel(error)}），不覆盖，继续用新根`);
+      return { status: 'failed' };
+    }
+    if (targetEntries.length > 0) {
+      report(`存储根迁移：旧 ${label} 目录 ${legacyDir} 与新 ${targetDir} 同时有数据，跳过迁移（不覆盖不合并），旧源不动`);
+      return { status: 'conflict' };
+    }
+    // 空的新目录先清掉：Windows 上 rename 不能覆盖已存在目录，copy 也要求目标不存在。
+    try {
+      await rm(targetDir, { recursive: true, force: true });
+    } catch (error) {
+      report(`存储根迁移：新 ${label} 空目录 ${targetDir} 清不掉（${errorLabel(error)}），跳过，继续启动`);
+      return { status: 'failed' };
+    }
+  }
+
+  let renameError;
+  try {
+    await mkdir(dirname(targetDir), { recursive: true });
+    await rename(legacyDir, targetDir);
+    return { status: 'renamed' };
+  } catch (error) {
+    renameError = error;
+  }
+
+  // 跨盘（EXDEV）或其它 rename 失败：退化为 copy + 删；copy 失败要回滚半成品。
+  try {
+    await mkdir(dirname(targetDir), { recursive: true });
+    await cp(legacyDir, targetDir, {
+      recursive: true,
+      force: false,
+      errorOnExist: true,
+      preserveTimestamps: true,
+    });
+  } catch (copyError) {
+    let rollbackNote = '';
+    try {
+      await rm(targetDir, { recursive: true, force: true });
+    } catch (rollbackError) {
+      rollbackNote = `；回滚新目录也失败（${errorLabel(rollbackError)}），旧目录原样保留`;
+    }
+    report(
+      `存储根迁移：${label} 迁移失败（rename: ${errorLabel(renameError)}; copy: ${errorLabel(copyError)}）`
+      + `${rollbackNote}，继续启动`,
+    );
+    return { status: 'failed' };
+  }
+
+  try {
+    await rm(legacyDir, { recursive: true, force: true });
+    return { status: 'copied' };
+  } catch (deleteError) {
+    report(
+      `存储根迁移：${label} 已复制到 ${targetDir}，但旧目录 ${legacyDir} 删除失败（${errorLabel(deleteError)}），`
+      + '旧副本保留，继续启动',
+    );
+    return { status: 'copied-kept-legacy' };
+  }
+}
+
+/**
+ * 首次启动迁移：把旧 `~/.dsh/storages/io-workbench/{ssh,logs}` 搬到 Skylight 存储根。
+ *
+ * 由主机启动路径在构造存储之前调用；只告警，绝不抛给启动流程。幂等：成功的迁移
+ * 旧源已不存在；冲突/保留旧副本会写标记，第二次启动不再迁移也不再告警。
+ *
+ * @returns {Promise<{
+ *   skipped: boolean,
+ *   markerWritten: boolean,
+ *   ssh: string,
+ *   logs: string,
+ *   warnings: string[],
+ *   newRoot: string,
+ *   legacyRoot: string,
+ *   markerPath: string,
+ * }>}
+ */
+export async function migrateStorageRoot({
+  env = process.env,
+  platform = process.platform,
+  home = homedir(),
+  newRoot = resolveStorageRoot({ env, platform, home }),
+  legacyRoot = resolveLegacyStorageRoot({ home }),
+  now = Date.now,
+  warn = () => {},
+  stat = nodeStat,
+  readdir = nodeReaddir,
+  mkdir = nodeMkdir,
+  rename = nodeRename,
+  cp = nodeCp,
+  rm = nodeRm,
+  readFile = nodeReadFile,
+  writeFile = nodeWriteFile,
+} = {}) {
+  const warnings = [];
+  const report = (message) => {
+    warnings.push(message);
+    try {
+      warn(message);
+    } catch {
+      // 告警后端自己炸了也不能拖住启动。
+    }
+  };
+  const markerPath = join(newRoot, STORAGE_MIGRATION_MARKER_FILE);
+  let alreadyMigrated = false;
+  try {
+    const parsed = JSON.parse(await readFile(markerPath, 'utf8'));
+    alreadyMigrated = parsed !== null && typeof parsed === 'object';
+  } catch {
+    // ENOENT 或半截标记：按"没迁过"处理；迁移本身幂等，重跑不会丢数据。
+  }
+  if (alreadyMigrated) {
+    return {
+      skipped: true,
+      markerWritten: false,
+      ssh: 'skipped',
+      logs: 'skipped',
+      warnings,
+      newRoot,
+      legacyRoot,
+      markerPath,
+    };
+  }
+
+  const shared = { platform, stat, readdir, mkdir, rename, cp, rm, report };
+  const ssh = await migrateStorageDirectory({
+    ...shared,
+    label: 'ssh',
+    legacyDir: join(legacyRoot, 'ssh'),
+    targetDir: join(newRoot, 'ssh'),
+  });
+  const logs = await migrateStorageDirectory({
+    ...shared,
+    label: 'logs',
+    legacyDir: join(legacyRoot, 'logs'),
+    targetDir: join(newRoot, 'logs'),
+  });
+
+  const statuses = [ssh.status, logs.status];
+  const migrated = statuses.some((status) => ['renamed', 'copied', 'copied-kept-legacy'].includes(status));
+  const failed = statuses.includes('failed');
+  const allNoop = statuses.every((status) => status === 'absent' || status === 'same');
+  if (failed && migrated) {
+    report(`存储根迁移部分完成（ssh: ${ssh.status}，logs: ${logs.status}）；失败的目录保留旧源，下次启动重试`);
+  }
+
+  let markerWritten = false;
+  // 全新（两处都无事可做）或同路径不写标记；迁移过或有冲突时写，保证第二次启动不再告警。
+  if (!failed && !allNoop) {
+    try {
+      await mkdir(newRoot, { recursive: true });
+      const text = JSON.stringify({
+        version: STORAGE_MIGRATION_VERSION,
+        doneAt: now(),
+        ssh: ssh.status,
+        logs: logs.status,
+      });
+      await writeFile(markerPath, text, 'utf8');
+      markerWritten = true;
+    } catch (error) {
+      report(`存储根迁移：标记文件写入失败（${errorLabel(error)}），下次启动会重新检查`);
+    }
+  }
+
+  return {
+    skipped: false,
+    markerWritten,
+    ssh: ssh.status,
+    logs: logs.status,
+    warnings,
+    newRoot,
+    legacyRoot,
+    markerPath,
+  };
+}

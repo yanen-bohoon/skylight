@@ -207,14 +207,18 @@ const DEFAULT_LOG_FILE_SYSTEM = {
 };
 
 /**
- * 日志根的解析规则与 `resolveSshDataDirectory` 完全同款：`$DSH_HOME` 优先，否则
- * `~/.dsh`；只是最后一级从 `ssh` 换成 `logs`，所以两个目录永远是兄弟。
+ * 日志根与 `resolveSshDataDirectory` 同源：都是 Skylight 存储根的直接子目录
+ * （`ssh` / `logs`），所以两者永远是兄弟；`$DSH_HOME` 不再参与。
  *
- * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   platform?: string,
+ *   home?: string,
+ * }} [options]
  * @returns {string}
  */
-export function resolveLogArchiveDirectory({ env = process.env, home = homedir() } = {}) {
-  return join(dirname(resolveSshDataDirectory({ env, home })), 'logs');
+export function resolveLogArchiveDirectory({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  return join(dirname(resolveSshDataDirectory({ env, platform, home })), 'logs');
 }
 
 /**

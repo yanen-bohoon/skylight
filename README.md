@@ -404,7 +404,7 @@ node mcp/proxy.mjs
 
 ## 配置与数据
 
-本地数据位置：Electron userData 在 `%APPDATA%\Skylight`（首次启动从旧 `%APPDATA%\dsh-pane` 整目录迁移，Electron 已预建纯缓存新目录时改为合并旧数据进去；其它平台为 `appData/Skylight`）；运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖，旧名 `IO_WORKBENCH_HOME` 兼容回退）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
+本地数据位置：Electron userData 在 `%APPDATA%\Skylight`（首次启动从旧 `%APPDATA%\dsh-pane` 整目录迁移，Electron 已预建纯缓存新目录时改为合并旧数据进去；其它平台为 `appData/Skylight`）；运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖，旧名 `IO_WORKBENCH_HOME` 兼容回退）；Host 侧 SSH 档案/审计/主机密钥/终端存档与串口日志在 `%LOCALAPPDATA%\skylight\ssh\` 与 `%LOCALAPPDATA%\skylight\logs\`（设置 `SKYLIGHT_HOME` 时为其下直接子目录 `ssh/` 与 `logs/`；其它平台为 `$XDG_STATE_HOME/skylight` 或 `~/.local/state/skylight`；首次启动从旧 `~/.dsh/storages/io-workbench/{ssh,logs}` 一次性迁移，新位置已有数据时只告警、不覆盖不合并，`DSH_HOME` 不再生效）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
 
 设置（`dsh.serial-log.settings.v1`，浏览器 localStorage）：
 
@@ -420,7 +420,7 @@ node mcp/proxy.mjs
 | `scopeLevel` | `project` | `global` / `project` / `session` |
 | `sendMode` | `composer` | `composer` / `cli` |
 
-其它本地数据：会话历史 `dsh.serial-log.session-history.v1`、设备 `dsh.serial-log.devices.v1`、SSH 草稿 `dsh.serial-log.ssh-draft.v1`。Host 侧 SSH 档案、审计、主机密钥与终端存档位于 `~/.dsh/storages/io-workbench/ssh/`（`$DSH_HOME` 优先，否则 `~/.dsh`；当前仍使用旧目录，存储根迁出 `.dsh` 是后续卡片）；SSH 私钥在独立主机下由 0600 文件存储保管（目录 0700），密码从不落盘。
+其它本地数据：会话历史 `dsh.serial-log.session-history.v1`、设备 `dsh.serial-log.devices.v1`、SSH 草稿 `dsh.serial-log.ssh-draft.v1`。Host 侧 SSH 档案、审计、主机密钥与终端存档位于 `%LOCALAPPDATA%\skylight\ssh\`（设置 `SKYLIGHT_HOME` 时为 `$SKYLIGHT_HOME/ssh/`；其它平台为 `$XDG_STATE_HOME/skylight/ssh` 或 `~/.local/state/skylight/ssh`；首次启动从旧 `~/.dsh/storages/io-workbench/ssh` 一次性迁移，`$DSH_HOME` 不再参与活路径）；SSH 私钥在独立主机下由 0600 文件存储保管（目录 0700），密码从不落盘。
 
 ### 串口日志落盘与保留期（Host 侧）
 
@@ -437,7 +437,7 @@ node mcp/proxy.mjs
 | `rawEnabled` | `DSH_SERIAL_RAW_ENABLED` | `1`（开） | 原始 RX 字节落盘总开关（owner 裁定默认开）。只有 `0` 关闭；其它非法值告警后按开处理 |
 | `rawMaxBytesPerSession` | `DSH_SERIAL_RAW_MAX_BYTES_PER_SESSION` | `268435456`（**256 MiB**） | 每会话 raw 字节上限。到顶只写放得下的前缀，余下计入 `lostBytes`/`gaps` 并置 `truncated:true`，文本日志继续写。项目总容量仍由 `logMaxProjectBytes` 统一约束（raw 与文本同目录、一起计） |
 
-- **位置与格式**：`~/.dsh/storages/io-workbench/logs/<项目 key 的 sha256 前 16 位>/<sessionId>/`，`lines.ndjson` 一行一条 `{"t":毫秒,"s":"rx|tx|flash|sys","x":"该行文本\n"}`，`meta.json` 记 `sessionId/kind/path/baudRate/createdAt/closedAt`。收尾压缩后是 `lines.ndjson.gz` + `lines.ndjson.gz.index.json`（分段索引，供分页读随机定位），读取接口（`serialLog/logs/read`）对两种文件透明。
+- **位置与格式**：`%LOCALAPPDATA%\skylight\logs/<项目 key 的 sha256 前 16 位>/<sessionId>/`（设置 `SKYLIGHT_HOME` 时为 `$SKYLIGHT_HOME/logs/`；其它平台为 `$XDG_STATE_HOME/skylight/logs` 或 `~/.local/state/skylight/logs`；首次启动从旧 `~/.dsh/storages/io-workbench/logs` 一次性迁移），`lines.ndjson` 一行一条 `{"t":毫秒,"s":"rx|tx|flash|sys","x":"该行文本\n"}`，`meta.json` 记 `sessionId/kind/path/baudRate/createdAt/closedAt`。收尾压缩后是 `lines.ndjson.gz` + `lines.ndjson.gz.index.json`（分段索引，供分页读随机定位），读取接口（`serialLog/logs/read`）对两种文件透明。
 - **原始字节同目录、独立管线**：`raw.bin` 只追加**未解码/未换行/未截断的 RX chunk**（TX、烧录输出、workflow 行都不进），`raw.index.ndjson` 一行一批 `{"t":毫秒,"o":逻辑流偏移,"f":文件偏移,"l":字节数}`，`raw.meta.json` 记 `{version:1,sessionId,enabled,streamBytes,persistedBytes,lostBytes,lostChunks,gaps,truncated?,repairedBytes?,createdAt,updatedAt,closedAt?}`。raw 不压缩、不做会话内轮转；`streamOffset` 是**逻辑 RX 流偏移（含丢失字节）**，`fileOffset` 是 `raw.bin` 内偏移，无丢失时两者相等。崩溃后首次打开会丢弃尾部坏索引行、校验 `f+l <= raw.bin 大小`、把未索引尾部截掉并累计到 `repairedBytes`，再重算计数（`logs/raw-not-found`/`logs/read-failed` 只在确实读不到时出现）。
 - **raw 的丢失与回压**：raw 队列与行队列**各有独立回压令牌**（`raw-persist`），越过高水位按住串口读、排空到低水位再放开，任何一条没排空都保持按住。队列 8 MiB 硬上限、每会话上限、打开/写失败、以及驱动侧回压丢读（复用 `read-paused-overflow` 的估计）都计入 `lostBytes`/`lostChunks` 并合并成连续 `gaps`（`{streamOffset,bytes}`）；到每会话上限置 `truncated:true`，**文本日志照常继续**。raw 打开/写失败只让 raw 不可用（`serial_read.raw.available:false`，`serial_raw_read` 返回 `logs/raw-unavailable`），绝不让会话打开失败、绝不影响文本日志、绝不往文本日志里注入错误行。
 - **崩溃最多丢最近 1 秒**：fsync 默认每 1 秒一次，断电/被杀时最坏丢最近 1 秒的行（115200 约 25 KB、1 Mbaud 约 216 KB）。关闭会话时会先排空写队列、再 fsync、再关文件；排空有 5 秒上限（`logDrainTimeoutMs`），超时如实报失败。崩溃窗口内丢的行**既不在文件里、也不在任何计数里**（进程都没了，没人记账）——这一点必须知道。会话诊断里的 `persistence.crashWindowMs`（= fsync 间隔）就是这句话的机器可读版本。
@@ -527,6 +527,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 
 ## 状态
 
-**v0.4.0** · 自动化测试 **1669 条**（`npm test` 全量：1649 通过、10 跳过；10 条失败为既有环境基线项，与本次 userData 迁移修复无关）。
+**v0.4.0** · 自动化测试 **1701 条**（`npm test` 全量：1681 通过、10 跳过；10 条失败为既有环境基线项，与存储根迁出 `.dsh` 无关）。
 
 串口工作台与 SSH 共享终端路径均已实现：独立桌面壳、端口发现、多并发串口会话、原生 USB 重连、错误诊断、有界缓冲与控制、ESP-IDF 解析与过滤、设置持久化、键盘与无障碍、只读 `serial_log`、`serial_session` 人机同权、`serial_flash` 无人审批烧录（含 MCP 工具）、MCP `serial_read` 事件视图（可选 `include` 裁剪）与 `serial_wait` presence 等待、原始 RX 字节落盘与 `serial_raw_read` 分页导出（显式 `mode:"file"` 回宿主本地路径）、显式 `project` 项目归属、串口 TX（文本 / HEX + 内联 CLI）、间歇设备、项目级隔离、人机共享的 SSH 终端，以及 Agent 命令黑名单（A / B / C + 自定义）。

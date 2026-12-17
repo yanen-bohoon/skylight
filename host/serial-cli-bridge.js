@@ -17,8 +17,8 @@ import { sanitizeTerminalText } from './terminal-text.js';
  * 工人的 TEMP 被沙箱重定向到会话私有目录，宿主如果按 os.tmpdir() 写，两边看到的
  * 就不是同一份文件——「宿主明明开着，工人报没开」。所以宿主写用户目录、命令行优先
  * 读它。Windows 用 %LOCALAPPDATA%；其它平台是「先找标准目录 $XDG_RUNTIME_DIR、
- * 找不到再退化 ~/.local/state」这一类做法（不是 ssh-storage 那套 DSH_HOME，两个模块
- * 的落点本来就不同，别混）。
+ * 找不到再退化 ~/.local/state」这一类做法（与 `host/storage-paths.js` 的存储根
+ * 是两个落点，别混）。
  */
 export function resolveStableDiscoveryDirectory({
   env = process.env,

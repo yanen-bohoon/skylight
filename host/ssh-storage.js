@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { resolveStorageRoot } from './storage-paths.js';
 import {
   chmod as nodeChmod,
   mkdir as nodeMkdir,
@@ -434,18 +435,19 @@ export class DshCredentialSecretStore {
 }
 
 /**
- * Resolve the plugin-owned data directory used by the file fallback.
- * `$DSH_HOME/storages/io-workbench/ssh` keeps SSH state with the harness home
- * and out of workspace files; tests pass an explicit directory instead.
+ * Resolve the SSH data directory under Skylight's own storage root
+ * (`<root>/ssh`); `$DSH_HOME` is deliberately ignored and no longer decides any
+ * live path. Tests pass an explicit directory instead.
  *
- * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   platform?: string,
+ *   home?: string,
+ * }} [options]
  * @returns {string}
  */
-export function resolveSshDataDirectory({ env = process.env, home = homedir() } = {}) {
-  const configured = typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim().length > 0
-    ? env.DSH_HOME.trim()
-    : null;
-  return join(configured ?? join(home, '.dsh'), 'storages', 'io-workbench', 'ssh');
+export function resolveSshDataDirectory({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  return join(resolveStorageRoot({ env, platform, home }), 'ssh');
 }
 
 function createSecretStore({ dir, fileSystem, credentials, scope }) {

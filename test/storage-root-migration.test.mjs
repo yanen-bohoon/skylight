@@ -1,0 +1,696 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import {
+  cp as nodeCp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename as nodeRename,
+  rm,
+  rm as nodeRm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { resolveSshDataDirectory } from '../host/ssh-storage.js';
+import { resolveLogArchiveDirectory } from '../host/log-archive.js';
+import { hostStorageBase, resolveHostDirectory, resolveStorageRoot } from '../host/storage-paths.js';
+import {
+  STORAGE_MIGRATION_MARKER_FILE,
+  migrateStorageRoot,
+  resolveLegacyStorageRoot,
+} from '../app/migrate.mjs';
+import { createMainHost } from '../app/main.mjs';
+import { createHostServices } from '../app/services.mjs';
+
+/**
+ * 存储根迁出 `.dsh`（item 85）：
+ * - 新根解析：SKYLIGHT_HOME / 平台默认 / DSH_HOME 被忽略 / ssh 与 logs 兄弟；
+ * - 首次启动迁移各分支（全新、rename、跨盘 copy+删、冲突、同路径、幂等、失败回滚）；
+ * - 真实调用点：app/main.mjs 启动路径与 app/services.mjs 默认解析路径。
+ */
+
+async function workspace(t, prefix = 'storage-root-') {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+async function seed(path, text) {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, text, 'utf8');
+}
+
+async function snapshotTree(directory) {
+  const entries = {};
+  const walk = async (current, prefix = '') => {
+    let names;
+    try {
+      names = await readdir(current);
+    } catch {
+      return;
+    }
+    for (const name of names.sort()) {
+      const full = join(current, name);
+      const rel = prefix === '' ? name : `${prefix}/${name}`;
+      const info = await stat(full);
+      if (info.isDirectory()) {
+        entries[`${rel}/`] = 'dir';
+        await walk(full, rel);
+      } else {
+        entries[rel] = { text: await readFile(full, 'utf8'), mtimeMs: info.mtimeMs };
+      }
+    }
+  };
+  await walk(directory);
+  return entries;
+}
+
+// ---------------------------------------------------------------- 新根解析
+
+test('resolvers: SKYLIGHT_HOME is the storage root and ssh/logs are siblings', () => {
+  const env = { SKYLIGHT_HOME: '  /tmp/sky-home  ', DSH_HOME: '/tmp/dsh-home' };
+  const ssh = resolveSshDataDirectory({ env, platform: 'linux', home: '/home/tester' });
+  const logs = resolveLogArchiveDirectory({ env, platform: 'linux', home: '/home/tester' });
+  assert.equal(ssh, join('/tmp/sky-home', 'ssh'));
+  assert.equal(logs, join('/tmp/sky-home', 'logs'));
+  assert.equal(dirname(ssh), dirname(logs), 'ssh 与 logs 必须兄弟');
+  assert.equal(resolveStorageRoot({ env, platform: 'linux', home: '/home/tester' }), '/tmp/sky-home');
+});
+
+test('resolvers: DSH_HOME never decides live paths; platform defaults use Skylight roots', () => {
+  const winEnv = { DSH_HOME: 'C:/dsh-home', LOCALAPPDATA: 'C:/Users/u/AppData/Local' };
+  assert.equal(
+    resolveSshDataDirectory({ env: winEnv, platform: 'win32', home: 'C:/Users/u' }),
+    join('C:/Users/u/AppData/Local', 'skylight', 'ssh'),
+  );
+  assert.equal(
+    resolveLogArchiveDirectory({ env: winEnv, platform: 'win32', home: 'C:/Users/u' }),
+    join('C:/Users/u/AppData/Local', 'skylight', 'logs'),
+  );
+  // 默认根与发现文件目录同根（%LOCALAPPDATA%\skylight\）。
+  assert.equal(
+    resolveStorageRoot({ env: winEnv, platform: 'win32', home: 'C:/Users/u' }),
+    resolveHostDirectory({ env: winEnv, platform: 'win32', home: 'C:/Users/u' }),
+  );
+
+  const linuxEnv = { DSH_HOME: '/tmp/dsh-home', XDG_STATE_HOME: '/state' };
+  assert.equal(
+    resolveSshDataDirectory({ env: linuxEnv, platform: 'linux', home: '/home/u' }),
+    join('/state', 'skylight', 'ssh'),
+  );
+  assert.equal(
+    resolveLogArchiveDirectory({ env: linuxEnv, platform: 'linux', home: '/home/u' }),
+    join('/state', 'skylight', 'logs'),
+  );
+  assert.equal(
+    resolveSshDataDirectory({ env: { DSH_HOME: '/tmp/dsh-home' }, platform: 'linux', home: '/home/u' }),
+    join('/home/u', '.local', 'state', 'skylight', 'ssh'),
+  );
+  // 旧名 IO_WORKBENCH_HOME 的既有回退仍有效；空白 SKYLIGHT_HOME 按未设置处理。
+  assert.equal(
+    resolveSshDataDirectory({
+      env: { SKYLIGHT_HOME: '   ', IO_WORKBENCH_HOME: '/tmp/old-home' },
+      platform: 'linux',
+      home: '/home/u',
+    }),
+    join('/tmp/old-home', 'ssh'),
+  );
+  assert.equal(
+    hostStorageBase({ env: { SKYLIGHT_HOME: '  ' }, platform: 'win32', home: 'C:/Users/u' }),
+    join('C:/Users/u', 'AppData', 'Local'),
+  );
+});
+
+test('createSshStorage default dataDir follows SKYLIGHT_HOME and ignores DSH_HOME', async (t) => {
+  const root = await workspace(t);
+  const skyHome = join(root, 'sky');
+  const dshHome = join(root, 'dsh');
+  const moduleUrl = pathToFileURL(join(import.meta.dirname, '..', 'host', 'ssh-storage.js')).href;
+  const script = `import { createSshStorage } from ${JSON.stringify(moduleUrl)}; process.stdout.write(createSshStorage().guardFile);`;
+  const spawned = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, SKYLIGHT_HOME: skyHome, DSH_HOME: dshHome },
+    encoding: 'utf8',
+  });
+  assert.equal(spawned.status, 0, spawned.stderr);
+  assert.equal(spawned.stdout, join(skyHome, 'ssh', 'command-guard.json'));
+});
+
+// ---------------------------------------------------------------- 迁移各分支
+
+test('migration: fresh start is a no-op (no marker, no warnings, no new dirs)', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const warnings = [];
+  const result = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.ssh, 'absent');
+  assert.equal(result.logs, 'absent');
+  assert.equal(result.markerWritten, false);
+  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(warnings, []);
+  assert.equal(existsSync(newRoot), false, '没有旧数据时不创建新根');
+  assert.equal(existsSync(resolveLegacyStorageRoot({ home })), false, '不创建旧源');
+});
+
+test('migration: legacy ssh and logs move by rename and the second run is silent', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
+  await seed(join(legacyRoot, 'other', 'keep.txt'), 'untouched');
+
+  const warnings = [];
+  const result = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.ssh, 'renamed');
+  assert.equal(result.logs, 'renamed');
+  assert.equal(result.markerWritten, true);
+  assert.deepEqual(warnings, []);
+  assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+  assert.equal(await readFile(join(newRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
+  assert.equal(existsSync(join(legacyRoot, 'ssh')), false);
+  assert.equal(existsSync(join(legacyRoot, 'logs')), false);
+  assert.equal(await readFile(join(legacyRoot, 'other', 'keep.txt'), 'utf8'), 'untouched', '迁移源以外的目录不碰');
+  assert.equal(existsSync(join(newRoot, STORAGE_MIGRATION_MARKER_FILE)), true);
+
+  const before = await snapshotTree(newRoot);
+  const secondWarnings = [];
+  const second = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    warn: (message) => secondWarnings.push(message),
+  });
+  assert.equal(second.skipped, true);
+  assert.equal(second.ssh, 'skipped');
+  assert.equal(second.logs, 'skipped');
+  assert.equal(second.markerWritten, false);
+  assert.deepEqual(secondWarnings, []);
+  assert.deepEqual(await snapshotTree(newRoot), before, '第二次启动不迁移、不改任何文件');
+});
+
+test('migration: cross-device fallback copies then deletes the legacy tree', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
+
+  const warnings = [];
+  const result = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    rename: async () => {
+      throw Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' });
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.ssh, 'copied');
+  assert.equal(result.logs, 'copied');
+  assert.equal(result.markerWritten, true);
+  assert.deepEqual(warnings, []);
+  assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+  assert.equal(await readFile(join(newRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
+  assert.equal(existsSync(join(legacyRoot, 'ssh')), false, 'copy 成功后旧目录已删除');
+  assert.equal(existsSync(join(legacyRoot, 'logs')), false);
+});
+
+test('migration: delete failure keeps the legacy copy and warns, then stays quiet', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
+
+  const legacyPrefix = `${legacyRoot}${sep}`;
+  const warnings = [];
+  const result = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    rename: async () => {
+      throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
+    },
+    rm: async (target, options) => {
+      if (target === legacyRoot || target.startsWith(legacyPrefix)) {
+        throw Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' });
+      }
+      return nodeRm(target, options);
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.ssh, 'copied-kept-legacy');
+  assert.equal(result.logs, 'copied-kept-legacy');
+  assert.equal(result.markerWritten, true);
+  assert.ok(warnings.some((message) => message.includes('删除失败') && message.includes('旧副本保留')));
+  assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+  assert.equal(await readFile(join(legacyRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}', '旧副本保留');
+
+  const secondWarnings = [];
+  const second = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    warn: (message) => secondWarnings.push(message),
+  });
+  assert.equal(second.skipped, true);
+  assert.deepEqual(secondWarnings, [], '第二次启动不再重复告警');
+});
+
+test('migration: both sides have data → warn, never overwrite or merge, legacy untouched, second run quiet', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{"old":{}}}');
+  await seed(join(legacyRoot, 'logs', 'old-proj', 'sess', 'meta.json'), '{"sessionId":"old"}');
+  await seed(join(newRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{"new":{}}}');
+  await seed(join(newRoot, 'logs', 'new-proj', 'sess', 'meta.json'), '{"sessionId":"new"}');
+
+  const warnings = [];
+  const result = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.ssh, 'conflict');
+  assert.equal(result.logs, 'conflict');
+  assert.equal(result.markerWritten, true);
+  assert.equal(warnings.filter((message) => message.includes('同时有数据')).length, 2);
+  assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{"new":{}}}', '新根不被覆盖');
+  assert.equal(await readFile(join(legacyRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{"old":{}}}', '旧源不动');
+  assert.equal(await readFile(join(newRoot, 'logs', 'new-proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"new"}');
+  assert.equal(await readFile(join(legacyRoot, 'logs', 'old-proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"old"}');
+  assert.deepEqual(await readdir(join(newRoot, 'ssh')), ['ssh-profiles.json'], '不合并');
+
+  const beforeNew = await snapshotTree(newRoot);
+  const beforeLegacy = await snapshotTree(legacyRoot);
+  const secondWarnings = [];
+  const second = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    warn: (message) => secondWarnings.push(message),
+  });
+  assert.equal(second.skipped, true);
+  assert.equal(second.markerWritten, false);
+  assert.deepEqual(secondWarnings, [], '冲突只告警一次');
+  assert.deepEqual(await snapshotTree(newRoot), beforeNew);
+  assert.deepEqual(await snapshotTree(legacyRoot), beforeLegacy);
+});
+
+test('migration: same path (SKYLIGHT_HOME points at the legacy root) is a no-op and never deletes', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
+
+  const warnings = [];
+  const result = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: legacyRoot },
+    platform: 'linux',
+    home,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.ssh, 'same');
+  assert.equal(result.logs, 'same');
+  assert.equal(result.markerWritten, false);
+  assert.deepEqual(warnings, []);
+  assert.equal(await readFile(join(legacyRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+  assert.equal(await readFile(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
+  assert.equal(existsSync(join(legacyRoot, STORAGE_MIGRATION_MARKER_FILE)), false, '同路径连标记都不写');
+});
+
+test('migration: an existing empty new directory is accepted as a migration target', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await mkdir(join(newRoot, 'ssh'), { recursive: true });
+
+  const result = await migrateStorageRoot({ env: { SKYLIGHT_HOME: newRoot }, platform: 'linux', home });
+  assert.equal(result.ssh, 'renamed');
+  assert.equal(result.logs, 'absent');
+  assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+  assert.equal(existsSync(join(legacyRoot, 'ssh')), false);
+});
+
+test('migration: copy failure rolls back the partial target and leaves the legacy tree intact', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+
+  const warnings = [];
+  const result = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    rename: async () => {
+      throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
+    },
+    cp: async (from, to) => {
+      // 模拟复制到一半失败：目标里已经落了半成品文件，迁移必须把它回滚掉。
+      await mkdir(to, { recursive: true });
+      await writeFile(join(to, 'partial.tmp'), 'half-copied');
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(result.ssh, 'failed');
+  assert.equal(result.logs, 'absent');
+  assert.equal(result.markerWritten, false);
+  assert.ok(warnings.some((message) => message.includes('迁移失败')));
+  assert.equal(existsSync(join(newRoot, 'ssh')), false, '半成品目标已回滚');
+  assert.equal(await readFile(join(legacyRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}', '旧源完整保留');
+  assert.equal(existsSync(join(newRoot, STORAGE_MIGRATION_MARKER_FILE)), false, '失败不写标记，下次重试');
+});
+
+test('migration: partial failure (ssh moved, logs failed) leaves a clear state and retries cleanly', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
+  const legacyLogs = join(legacyRoot, 'logs');
+
+  const warnings = [];
+  const first = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    rename: async (from, to) => {
+      if (from === legacyLogs) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+      return nodeRename(from, to);
+    },
+    cp: async (from, to, options) => {
+      if (from === legacyLogs) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return nodeCp(from, to, options);
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(first.ssh, 'renamed');
+  assert.equal(first.logs, 'failed');
+  assert.equal(first.markerWritten, false, '部分失败不写标记');
+  assert.ok(warnings.some((message) => message.includes('部分完成')));
+  assert.equal(existsSync(join(newRoot, 'ssh', 'ssh-profiles.json')), true);
+  assert.equal(existsSync(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json')), true, '失败的那份旧源不动');
+
+  const secondWarnings = [];
+  const second = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot },
+    platform: 'linux',
+    home,
+    warn: (message) => secondWarnings.push(message),
+  });
+  assert.equal(second.ssh, 'absent');
+  assert.equal(second.logs, 'renamed');
+  assert.equal(second.markerWritten, true);
+  assert.deepEqual(secondWarnings, []);
+  assert.equal(await readFile(join(newRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
+});
+
+test('migration: DSH_HOME is ignored as a legacy source; only ~/.dsh/storages/io-workbench is touched', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  const dshHome = join(root, 'dsh-home');
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(dshHome, 'storages', 'io-workbench', 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{"dsh":{}}}');
+
+  const result = await migrateStorageRoot({
+    env: { SKYLIGHT_HOME: newRoot, DSH_HOME: dshHome },
+    platform: 'linux',
+    home,
+  });
+  assert.equal(result.ssh, 'renamed');
+  assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+  assert.equal(
+    await readFile(join(dshHome, 'storages', 'io-workbench', 'ssh', 'ssh-profiles.json'), 'utf8'),
+    '{"version":1,"projects":{"dsh":{}}}',
+    'DSH_HOME 下的旧线索原样不动',
+  );
+});
+
+test('migration: platform default root (LOCALAPPDATA/skylight) is derived from env/home/platform', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const localAppData = join(root, 'LocalAppData');
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+
+  const result = await migrateStorageRoot({
+    env: { LOCALAPPDATA: localAppData },
+    platform: 'win32',
+    home,
+  });
+  assert.equal(result.ssh, 'renamed');
+  assert.equal(result.newRoot, join(localAppData, 'skylight'));
+  assert.equal(existsSync(join(localAppData, 'skylight', 'ssh', 'ssh-profiles.json')), true);
+});
+
+// ---------------------------------------------------------------- 真实调用点
+
+test('call site app/main.mjs: storageMigration runs once before U6 migrate and acquire, with env/home/platform/warn', async (t) => {
+  const root = await workspace(t);
+  const home = join(root, 'home');
+  const env = { SKYLIGHT_HOME: join(root, 'sky'), HOME: home, USERPROFILE: home };
+  const order = [];
+  const calls = [];
+  const warnings = [];
+  const warn = (message) => warnings.push(message);
+  const host = await createMainHost({
+    directory: join(root, 'host'),
+    env,
+    home,
+    shellMode: 'never',
+    migrate: async () => { order.push('migrate'); return { warnings: [] }; },
+    launcherMigration: null,
+    storageMigration: async (arg) => { order.push('storageMigration'); calls.push(arg); },
+    acquire: async () => {
+      order.push('acquire');
+      return { ok: false, error: { code: 'host/start-failed', message: 'stop after acquire' } };
+    },
+    warn,
+  });
+  assert.deepEqual(order, ['storageMigration', 'migrate', 'acquire']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].env, env);
+  assert.equal(calls[0].home, home);
+  assert.equal(calls[0].platform, process.platform);
+  assert.equal(calls[0].warn, warn);
+  assert.equal(host.state, 'error');
+  assert.deepEqual(warnings, []);
+});
+
+test('call site app/main.mjs: explicit dataDir/logsDir skips storage migration (never touches real ~/.dsh)', async (t) => {
+  const root = await workspace(t);
+  let called = 0;
+  const host = await createMainHost({
+    directory: join(root, 'host'),
+    dataDir: join(root, 'data'),
+    logsDir: join(root, 'logs'),
+    shellMode: 'never',
+    migrate: async () => ({ warnings: [] }),
+    launcherMigration: null,
+    storageMigration: async () => { called += 1; },
+    acquire: async () => {
+      return { ok: false, error: { code: 'host/start-failed', message: 'stop after acquire' } };
+    },
+    warn: () => {},
+  });
+  assert.equal(called, 0);
+  assert.equal(host.state, 'error');
+});
+
+test('call site app/main.mjs: a thrown storageMigration only warns and startup continues to acquire', async (t) => {
+  const root = await workspace(t);
+  const order = [];
+  const warnings = [];
+  const host = await createMainHost({
+    directory: join(root, 'host'),
+    env: { SKYLIGHT_HOME: join(root, 'sky') },
+    home: join(root, 'home'),
+    shellMode: 'never',
+    migrate: async () => ({ warnings: [] }),
+    launcherMigration: null,
+    storageMigration: async () => {
+      order.push('storageMigration');
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    },
+    acquire: async () => {
+      order.push('acquire');
+      return { ok: false, error: { code: 'host/start-failed', message: 'stop after acquire' } };
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.deepEqual(order, ['storageMigration', 'acquire']);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /EACCES/);
+  assert.equal(host.state, 'error');
+});
+
+test('integration: real createMainHost startup still runs when migration fails (warns only)', async (t) => {
+  const root = await workspace(t, 'storage-root-failure-');
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const env = {
+    SKYLIGHT_HOME: newRoot,
+    HOME: home,
+    USERPROFILE: home,
+    IO_WORKBENCH_SHELL_SPAWN: 'never',
+  };
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  // 旧源 ssh 位置被一个普通文件占着：迁移失败，但主机必须照常起来。
+  await seed(join(legacyRoot, 'ssh'), 'not a directory');
+
+  const warnings = [];
+  const host = await createMainHost({
+    directory: join(newRoot, 'skylight'),
+    env,
+    home,
+    shellMode: 'never',
+    launcherMigration: null,
+    acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
+    listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
+    spawnShell: () => assert.fail('--shell=never 不许起壳'),
+    warn: (message) => warnings.push(message),
+  });
+  t.after(() => host.dispose());
+  assert.equal(host.state, 'running');
+  assert.ok(warnings.some((message) => message.includes('不是目录')));
+  assert.equal(host.logArchive.directory, join(newRoot, 'logs'));
+  assert.equal(await readFile(join(legacyRoot, 'ssh'), 'utf8'), 'not a directory', '失败时旧源原样保留');
+  assert.equal(existsSync(join(newRoot, STORAGE_MIGRATION_MARKER_FILE)), false, '失败不写标记');
+});
+
+test('integration: real createMainHost startup migrates legacy data before building services', async (t) => {
+  const root = await workspace(t, 'storage-root-main-');
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const env = {
+    SKYLIGHT_HOME: newRoot,
+    HOME: home,
+    USERPROFILE: home,
+    IO_WORKBENCH_SHELL_SPAWN: 'never',
+  };
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
+  await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
+
+  const warnings = [];
+  const host = await createMainHost({
+    directory: join(newRoot, 'skylight'),
+    env,
+    home,
+    shellMode: 'never',
+    launcherMigration: null,
+    acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
+    listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
+    spawnShell: () => assert.fail('--shell=never 不许起壳'),
+    warn: (message) => warnings.push(message),
+  });
+  t.after(() => host.dispose());
+  assert.equal(host.state, 'running');
+  assert.deepEqual(warnings, []);
+  assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
+  assert.equal(await readFile(join(newRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
+  assert.equal(existsSync(join(legacyRoot, 'ssh')), false);
+  assert.equal(existsSync(join(legacyRoot, 'logs')), false);
+  assert.equal(host.logArchive.directory, join(newRoot, 'logs'), '真实 services 用的是迁移后的新日志根');
+  assert.deepEqual(
+    await host.profiles.list({ projectKey: 'uncategorized' }),
+    { profiles: [], hostKeyChanges: [], hostKeyPolicy: 'dev-auto' },
+    '真实档案服务读的是迁移后的新 SSH 目录',
+  );
+  assert.equal(existsSync(join(newRoot, STORAGE_MIGRATION_MARKER_FILE)), true);
+});
+
+test('integration: real createMainHost startup warns on conflict, keeps both sides, and is silent next start', async (t) => {
+  const root = await workspace(t, 'storage-root-conflict-');
+  const home = join(root, 'home');
+  const newRoot = join(root, 'sky');
+  const env = {
+    SKYLIGHT_HOME: newRoot,
+    HOME: home,
+    USERPROFILE: home,
+    IO_WORKBENCH_SHELL_SPAWN: 'never',
+  };
+  const legacyRoot = resolveLegacyStorageRoot({ home });
+  await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{"legacy":{}}}');
+  await seed(join(newRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{"current":{}}}');
+
+  const start = async () => {
+    const warnings = [];
+    const host = await createMainHost({
+      directory: join(newRoot, 'skylight'),
+      env,
+      home,
+      shellMode: 'never',
+      launcherMigration: null,
+      acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
+      listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
+      spawnShell: () => assert.fail('--shell=never 不许起壳'),
+      warn: (message) => warnings.push(message),
+    });
+    return { host, warnings };
+  };
+
+  const first = await start();
+  try {
+    assert.equal(first.host.state, 'running');
+    assert.ok(first.warnings.some((message) => message.includes('同时有数据')));
+    assert.equal(await readFile(join(newRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{"current":{}}}');
+    assert.equal(await readFile(join(legacyRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{"legacy":{}}}');
+  } finally {
+    await first.host.dispose();
+  }
+
+  const second = await start();
+  try {
+    assert.equal(second.host.state, 'running');
+    assert.deepEqual(second.warnings, [], '冲突只告警一次，第二次启动不再告警');
+  } finally {
+    await second.host.dispose();
+  }
+});
+
+test('call site app/services.mjs: default logsDir resolves under SKYLIGHT_HOME, not DSH_HOME', async (t) => {
+  const root = await workspace(t);
+  const skyHome = join(root, 'sky');
+  const warnings = [];
+  const services = createHostServices({
+    env: { SKYLIGHT_HOME: skyHome, DSH_HOME: join(root, 'dsh-home') },
+    dataDir: join(root, 'data'),
+    warn: (message) => warnings.push(message),
+  });
+  t.after(() => services.dispose());
+  assert.equal(services.logs.archive.directory, join(skyHome, 'logs'));
+  assert.equal(services.logs.archive.directory.includes('.dsh'), false);
+});

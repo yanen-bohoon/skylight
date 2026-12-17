@@ -246,13 +246,21 @@ test('JsonFileSecretStore: fallback uses owner-only atomic writes, round-trips, 
   assert.equal(await missing.readSecret('anything'), undefined);
 });
 
-test('resolveSshDataDirectory: honors DSH_HOME and falls back to the user harness home', () => {
+test('resolveSshDataDirectory: honors SKYLIGHT_HOME, ignores DSH_HOME, and falls back to the Skylight root', () => {
   assert.equal(
-    resolveSshDataDirectory({ env: { DSH_HOME: 'C:\\dsh-home' }, home: 'C:\\Users\\tester' }),
-    join('C:\\dsh-home', 'storages', 'io-workbench', 'ssh'),
+    resolveSshDataDirectory({ env: { SKYLIGHT_HOME: 'C:\\sky-home' }, platform: 'win32', home: 'C:\\Users\\tester' }),
+    join('C:\\sky-home', 'ssh'),
   );
   assert.equal(
-    resolveSshDataDirectory({ env: {}, home: 'C:\\Users\\tester' }),
-    join('C:\\Users\\tester', '.dsh', 'storages', 'io-workbench', 'ssh'),
+    resolveSshDataDirectory({ env: { DSH_HOME: 'C:\\dsh-home' }, platform: 'win32', home: 'C:\\Users\\tester' }),
+    join('C:\\Users\\tester', 'AppData', 'Local', 'skylight', 'ssh'),
+  );
+  assert.equal(
+    resolveSshDataDirectory({ env: {}, platform: 'win32', home: 'C:\\Users\\tester' }),
+    join('C:\\Users\\tester', 'AppData', 'Local', 'skylight', 'ssh'),
+  );
+  assert.equal(
+    resolveSshDataDirectory({ env: {}, platform: 'linux', home: '/home/tester' }),
+    join('/home/tester', '.local', 'state', 'skylight', 'ssh'),
   );
 });

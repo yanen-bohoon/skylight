@@ -24,8 +24,8 @@ export { writeFileAtomically };
  * 工人的 TEMP 被沙箱重定向到会话私有目录，宿主如果按 os.tmpdir() 写，两边看到的
  * 就不是同一份文件——「宿主明明开着，工人报没开」。所以宿主写用户目录、命令行优先
  * 读它。Windows 用 %LOCALAPPDATA%；其它平台是「先找标准目录 $XDG_RUNTIME_DIR、
- * 找不到再退化 ~/.local/state」这一类做法（不是 ssh-storage 那套 DSH_HOME，两个模块
- * 的落点本来就不同，别混）。
+ * 找不到再退化 ~/.local/state」这一类做法（与 `host/storage-paths.js` 的存储根
+ * 是两个落点，别混）。
  */
 export function resolveStableDiscoveryDirectory({
   env = process.env,
@@ -138,33 +138,11 @@ function probeFailure(error) {
  *
  * 与 CLI 接头目录（`skylight-cli`）是两个落点：那份是过渡期的兼容副本，新主机
  * 只认这里。测试一律传 `directory`，绝不往真实用户目录里写。
+ *
+ * 路径口径与 SSH/日志存储根共用 `host/storage-paths.js` 的那一份（不另算一遍
+ * `LOCALAPPDATA` 的兜底）；这里原样转出，既有 import 不需要改。
  */
-export function resolveHostDirectory({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
-  return path.join(hostStorageBase({ env, platform, home }), HOST_DIRECTORY_NAME);
-}
-
-/** 安装目录名（§3.7）。 */
-const HOST_DIRECTORY_NAME = 'skylight';
-
-/**
- * 目录的上一级（`%LOCALAPPDATA%` / `$XDG_STATE_HOME`）。SSH 数据与日志目录也挂在它下面，
- * 所以口径只有这一份：几处各算一遍 `LOCALAPPDATA` 的兜底，迟早会有一处算错。
- */
-export function hostStorageBase({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
-  const primary = typeof env.SKYLIGHT_HOME === 'string' ? env.SKYLIGHT_HOME.trim() : '';
-  // 旧名 IO_WORKBENCH_HOME 兼容回退：已部署的启动脚本/测试仍可能设置它；新名优先。
-  const legacy = typeof env.IO_WORKBENCH_HOME === 'string' ? env.IO_WORKBENCH_HOME.trim() : '';
-  const configured = primary !== '' ? primary : legacy;
-  if (configured !== '') return configured;
-  if (platform === 'win32') {
-    return typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
-      ? env.LOCALAPPDATA.trim()
-      : path.join(home, 'AppData', 'Local');
-  }
-  return typeof env.XDG_STATE_HOME === 'string' && env.XDG_STATE_HOME.trim() !== ''
-    ? env.XDG_STATE_HOME.trim()
-    : path.join(home, '.local', 'state');
-}
+export { hostStorageBase, resolveHostDirectory } from '../host/storage-paths.js';
 
 /**
  * 管道名（§4.1）：`\\.\pipe\skylight.<sha256(homedir)[:12]>`。
