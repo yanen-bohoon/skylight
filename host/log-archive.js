@@ -136,6 +136,16 @@ export const DEFAULT_MAX_PROJECT_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_PERSIST_QUEUE_BYTES = 8 * 1024 * 1024;
 
 /**
+ * 单次写盘批次的字节预算：256 KiB。
+ *
+ * 排空循环不再把「当前队列里所有行」拼成一个巨大 buffer 一次写掉。F6 要求 fsync
+ * 在**安全的串行点**发生：批次边界就是这样的点（上一批已写完、下一批还没开始）。
+ * 批太大时，一次慢写会把 sync 推到很久以后；按 256 KiB 切批后，积压再深也能在
+ * 「写完当前批」时立刻 sync。256 KiB 与回压高水位相同，正常盘上只是一次小写。
+ */
+export const MAX_PERSIST_BATCH_BYTES = 256 * 1024;
+
+/**
  * `close()` / `flush()` 等写队列排空的上限：默认 5 秒。
  *
  * 依据：1 Mbaud 下满队列（256 KiB 高水位）在正常盘上约 1.2 s 排空，5 s 是 4 倍余量；
@@ -609,10 +619,17 @@ export class SessionLogWriter {
   #handle = null;
   #writePosition = 0;
   #queue = [];
+  // 队列头指针：按 256 KiB 切批时只推进头指针，不逐批 shift/splice。消费完或
+  // 头指针积得太多时再整体压缩，避免长会话里数组无限膨胀。
+  #queueHead = 0;
   #queuedBytes = 0;
   #draining = false;
   #drainPromise = null;
   #fsyncTimer = null;
+  // 定时器到点时排空还没停：记下「该 sync 了」，由写循环在下一个批次边界消费。
+  #fsyncDue = false;
+  // 同一时刻只允许一个 sync 在飞；写循环在每个批次前等它结束（安全串行点）。
+  #syncPromise = null;
   #leaseTimer = null;
   #dirty = false;
   #closed = false;
@@ -622,10 +639,15 @@ export class SessionLogWriter {
   #linesAccepted = 0;
   #linesPersisted = 0;
   #linesDurable = 0;
+  // 水位计时：每条被接纳的行按批记下接纳时刻，sync 后才从队头扣掉。不能只按
+  // 配置周期推导「落后多少」——慢盘上 sync 被在途批次后推时，这个队列就是证据。
+  #undurable = [];
+  #lastDurableAt = null;
   // 被拒的行是真丢：同一本账，写入器自己不再留第二套。
   #ledger = new DroppedLineLedger();
   #bytesQueued = 0;
   #bytesWritten = 0;
+  #bytesDurable = 0;
   #lastVerifyAt = 0;
   #startedAt;
   #drainTimeoutMs;
@@ -686,6 +708,15 @@ export class SessionLogWriter {
    * 行数（崩溃后能读回的那部分）。两者分开，`linesPersisted` 才不会被误读成
    * 「已经持久化」。
    *
+   * **真实水位（F6）**：`configuredFsyncInterval` 只是配置周期，**不是**最坏损失
+   * 上界；慢盘/持续积压时 sync 会被在途批次后推。真实情况看：
+   * - `lastDurableAt`：最近一次成功 fsync 的时钟（`now()`，毫秒）；从未成功过为 null；
+   * - `durabilityLag`：**现在**距离「最老一条已接纳但还没 durable 的行」被接纳多少
+   *   毫秒；全部 durable 时为 0。它由实际接纳/sync 时刻算出，不读配置；
+   * - `inFlightBytes`：还没确认 durable 的字节 = 写队列里的字节 + 已写进文件但
+   *   还没 fsync 的字节（`bytesWritten - bytesDurable`）。失败后排队中的行被拒/丢弃，
+   *   不再算作在途。
+   *
    * `linesLost` = **这一会话里没能进文件的行数**：已收下但没写成的
    * （`linesAccepted - linesPersisted`）+ 落盘已失败后被拒的（`linesRejected`）。
    * 目录被删/磁盘满时这个数必须真的涨，不许是 0。
@@ -703,13 +734,31 @@ export class SessionLogWriter {
       queuedBytes: this.#queuedBytes,
       maxQueuedBytes: MAX_PERSIST_QUEUE_BYTES,
       fsyncIntervalMs: this.#fsyncIntervalMs,
-      // 「崩溃最多丢最近 N 毫秒」= fsync 间隔；会话诊断直接用这个字段。
+      // 只表示「配置的同步周期」，不是实际最坏损失窗口；真实落后看 durabilityLag。
       crashWindowMs: this.#fsyncIntervalMs,
+      configuredFsyncInterval: this.#fsyncIntervalMs,
+      lastDurableAt: this.#lastDurableAt,
+      durabilityLag: this.#durabilityLag(),
+      inFlightBytes: this.#inFlightBytes(),
       drainTimeoutMs: this.#drainTimeoutMs,
       drainTimedOut: this.#drainTimedOut,
       backpressured: this.#backpressured,
       failed: this.failed,
     };
+  }
+
+  /** 最老一条「已接纳、未 durable」的行等了多久；全 durable 时为 0。 */
+  #durabilityLag() {
+    if (this.#linesDurable >= this.#linesAccepted) return 0;
+    const oldest = this.#undurable[0];
+    if (oldest === undefined) return 0;
+    return Math.max(0, Math.floor(this.#now() - oldest.at));
+  }
+
+  /** 未确认 durable 的字节：还在队列里的 + 已写进文件但没 sync 的。 */
+  #inFlightBytes() {
+    const writtenNotDurable = Math.max(0, this.#bytesWritten - this.#bytesDurable);
+    return this.#queuedBytes + writtenNotDurable;
   }
 
   /**
@@ -759,7 +808,7 @@ export class SessionLogWriter {
     // 队列空 + 没有在途批次：这是一段「新写入」的开始，先确认目标还在。
     // 别的进程把会话目录删掉时，早一秒发现就少丢一行；steady state 下不付这个
     // 系统调用（在途批次由 #drainLoop 每 100ms 核一次）。
-    if (this.#queue.length === 0 && !this.#draining && !this.#targetExistsSync()) {
+    if (this.#queuedCount() === 0 && !this.#draining && !this.#targetExistsSync()) {
       this.#ledger.lose(lines.length);
       this.#reportFailure(
         Object.assign(new Error(`log file ${this.#filePath} is gone`), { code: 'ENOENT' }),
@@ -803,6 +852,8 @@ export class SessionLogWriter {
     this.#queuedBytes += bytes;
     this.#bytesQueued += bytes;
     this.#linesAccepted += lines.length;
+    // 接纳时刻是真实落后计时的起点：sync 掉多少行就从队头扣多少行。
+    this.#undurable.push({ lines: lines.length, at: this.#now() });
     if (!this.#backpressured && this.#queuedBytes >= PERSIST_QUEUE_HIGH_WATERMARK_BYTES) {
       this.#backpressured = true;
       try {
@@ -858,7 +909,11 @@ export class SessionLogWriter {
       );
     }
     this.#clearFsyncTimer();
+    this.#fsyncDue = false;
     this.#stopLeaseTimer();
+    // 顺序钉死：排空（上面等到队列为空、没有在途批次）→ fsync → 关句柄。
+    // 排空超时说明可能还有 write 在飞，这时绝不并发调 sync（那会破坏「已 fsync」
+    // 的语义）；`#reportFailure` 已把没写成的行记进 linesLost。
     await this.#syncNow();
     this.#closed = true;
     if (this.#backpressured) {
@@ -887,12 +942,12 @@ export class SessionLogWriter {
   /** 立刻退役（插件卸载）：不等待落盘，删租约、关句柄。 */
   dispose() {
     this.#clearFsyncTimer();
+    this.#fsyncDue = false;
     this.#stopLeaseTimer();
     this.#closed = true;
     const handle = this.#handle;
     this.#handle = null;
-    this.#queue = [];
-    this.#queuedBytes = 0;
+    this.#clearQueue();
     if (this.#backpressured) {
       this.#backpressured = false;
       try {
@@ -987,17 +1042,66 @@ export class SessionLogWriter {
     return this.#drainLoop();
   }
 
+  /** 当前写队列里还有几行（不含已取走在途的批次）。 */
+  #queuedCount() {
+    return this.#queue.length - this.#queueHead;
+  }
+
+  /** 清空写队列（失败/退役）：连同字节计数与头指针一起归零。 */
+  #clearQueue() {
+    this.#queue = [];
+    this.#queueHead = 0;
+    this.#queuedBytes = 0;
+  }
+
+  /**
+   * 从队头取一批，最多 `MAX_PERSIST_BATCH_BYTES` 字节。
+   *
+   * 只推进 `#queueHead`，正常路径不搬运数组；取空或头指针积得太多时才压缩。
+   * `#queuedBytes` 跟着减去取走的字节，回压/硬上限看到的始终是**还没被取走**的量。
+   *
+   * @returns {{ batch: Buffer[], bytes: number }}
+   */
+  #takeBatch() {
+    const start = this.#queueHead;
+    let end = start;
+    let bytes = 0;
+    while (end < this.#queue.length) {
+      const buffer = this.#queue[end];
+      // 单行就超预算时也至少取一行：一行必须整行写入，不能被预算切成半行。
+      if (end > start && bytes + buffer.length > MAX_PERSIST_BATCH_BYTES) break;
+      bytes += buffer.length;
+      end += 1;
+      if (bytes >= MAX_PERSIST_BATCH_BYTES) break;
+    }
+    const batch = this.#queue.slice(start, end);
+    this.#queueHead = end;
+    this.#queuedBytes = Math.max(0, this.#queuedBytes - bytes);
+    if (this.#queueHead >= this.#queue.length) {
+      this.#queue = [];
+      this.#queueHead = 0;
+    } else if (this.#queueHead > 4096 && this.#queueHead * 2 > this.#queue.length) {
+      // 长会话里别让已消费的前缀一直占着数组。
+      this.#queue = this.#queue.slice(this.#queueHead);
+      this.#queueHead = 0;
+    }
+    return { batch, bytes };
+  }
+
   #drainLoop() {
     if (this.#draining) return this.#drainPromise ?? Promise.resolve();
     this.#draining = true;
     this.#drainPromise = (async () => {
       try {
-        while (this.#queue.length > 0 && this.#handle !== null && this.#failed === null) {
+        while (this.#queuedCount() > 0 && this.#handle !== null && this.#failed === null) {
+          // 定时器可能刚好在上一批写完、新一批开始之前触发 sync；等它结束再写，
+          // 保证 write 与 sync 绝不在同一句柄上并发（F6 的安全串行点）。
+          const pendingSync = this.#syncPromise;
+          if (pendingSync !== null) await pendingSync;
+          if (this.#queuedCount() === 0 || this.#handle === null || this.#failed !== null) break;
           if (!await this.#verifyTarget()) break;
-          const batch = this.#queue;
-          this.#queue = [];
-          this.#queuedBytes = 0;
-          const buffer = batch.length === 1 ? batch[0] : Buffer.concat(batch);
+          const { batch, bytes } = this.#takeBatch();
+          const buffer = batch.length === 1 ? batch[0] : Buffer.concat(batch, bytes);
           // 部分写会留下半行，所以必须写完整个 buffer 才往下走；中途失败的那截
           // 尾巴由下次打开的 #repairTail() 截掉。
           let offset = 0;
@@ -1018,12 +1122,28 @@ export class SessionLogWriter {
           this.#bytesWritten += buffer.length;
           this.#dirty = true;
           this.#maybeReleaseBackpressure();
+          // 排队列还没排空时也要先把「到点 sync」的定时器挂上：否则持续积压下
+          // 写循环永远不结束（队列一直非空），定时器根本没机会被安排，sync 会
+          // 被无限后推。定时器到点只置 `#fsyncDue`，由下一个批次边界消费。
+          this.#scheduleFsync();
+          // 批次边界 = 安全串行点：时间预算已到就在这里 sync，而不是等队列排空。
+          // 持续积压（生产者比磁盘快）时队列可能永远非空，旧逻辑会把 sync 无限
+          // 后推；现在每个批次边界都会消费一次到期的 sync。
+          if (this.#fsyncDue) {
+            this.#fsyncDue = false;
+            await this.#syncNow();
+            if (this.#failed !== null) break;
+          }
+        }
+        // 定时器恰好在最后一批写完后到点：这里补消费一次，别白等下一个周期。
+        if (this.#failed === null && this.#fsyncDue && this.#handle !== null) {
+          this.#fsyncDue = false;
+          await this.#syncNow();
         }
         if (this.#failed === null) this.#scheduleFsync();
       } catch (error) {
         this.#reportFailure(error, 'logs/write-failed');
-        this.#queue = [];
-        this.#queuedBytes = 0;
+        this.#clearQueue();
         this.#maybeReleaseBackpressure();
       } finally {
         this.#draining = false;
@@ -1043,7 +1163,7 @@ export class SessionLogWriter {
     const finite = Number.isFinite(timeoutMs) && timeoutMs > 0;
     const deadline = finite ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
     for (;;) {
-      if (!this.#draining && this.#queue.length === 0) return true;
+      if (!this.#draining && this.#queuedCount() === 0) return true;
       const running = this.#drainPromise;
       if (running !== null) {
         if (!finite) {
@@ -1081,16 +1201,34 @@ export class SessionLogWriter {
     }
   }
 
+  /**
+   * 安排一次「到点 sync」。
+   *
+   * 到点时如果还有批次在写，**不再**无限重排定时器（旧逻辑遇 draining/queue 非空
+   * 就再等一个周期，持续积压时 sync 会被永远后推——F6 的根因）。现在只记下
+   * `#fsyncDue`，由写循环在写完当前批后、下一批开始前消费它；这个边界一定是安全
+   * 串行点（没有并发 write）。
+   */
   #scheduleFsync() {
-    if (this.#fsyncTimer !== null || this.#closed || this.#failed !== null) return;
-    if (!this.#dirty) return;
+    if (this.#closed || this.#failed !== null) return;
+    if (!this.#dirty) {
+      this.#fsyncDue = false;
+      return;
+    }
+    if (this.#fsyncTimer !== null) return;
     const timer = setTimeout(() => {
       this.#fsyncTimer = null;
-      // 还有批在途：等它写完再 sync（绝不并发 sync，否则「已 fsync」那句话不成立）。
-      if (this.#draining || this.#queue.length > 0) {
-        this.#scheduleFsync();
+      if (this.#closed || this.#failed !== null || !this.#dirty) {
+        this.#fsyncDue = false;
         return;
       }
+      if (this.#draining || this.#queuedCount() > 0) {
+        this.#fsyncDue = true;
+        // 队列非空但写循环没在跑（极窄窗口）：把它拉起来，保证 due 会被消费。
+        if (!this.#draining) void this.#drain();
+        return;
+      }
+      this.#fsyncDue = false;
       void this.#syncNow();
     }, this.#fsyncIntervalMs);
     timer.unref?.();
@@ -1105,22 +1243,85 @@ export class SessionLogWriter {
   }
 
   /**
-   * fsync 一次，并把「这一下之前写进文件的行数」记成 durable。
+   * fsync 一次，并把「这一下之前写进文件的行数/字节数」记成 durable。
    *
    * 这里**不再**顺手排空队列：排空是 `flush()`/`close()` 的显式责任。以前这里
    * 内部又等一次队列，导致「删掉 close 里的等待」这种缺陷测不出来（变异 M4 全绿）。
+   *
+   * 同一时刻只允许一个 sync 在飞：写循环在批次之间 `await` 同一个 promise，定时器
+   * 也复用它，因此健康路径上 durable 的推进只可能来自一次真正的 `handle.sync()`。
    */
-  async #syncNow() {
-    if (this.#handle === null || this.#failed !== null) return;
-    if (!this.#dirty) return;
-    const snapshot = this.#linesPersisted;
+  #syncNow() {
+    if (this.#syncPromise !== null) return this.#syncPromise;
+    if (this.#handle === null || this.#failed !== null) return Promise.resolve();
+    if (!this.#dirty) return Promise.resolve();
+    const run = this.#performSync();
+    this.#syncPromise = run;
+    run
+      .catch(() => {
+        // #performSync 自己吞掉并上报错误；这里只兜底，避免未处理的 rejection。
+      })
+      .finally(() => {
+        if (this.#syncPromise === run) this.#syncPromise = null;
+      });
+    return run;
+  }
+
+  async #performSync() {
+    const handle = this.#handle;
+    if (handle === null) return;
+    const lineSnapshot = this.#linesPersisted;
+    const byteSnapshot = this.#bytesWritten;
     this.#dirty = false;
     try {
-      await this.#handle.sync();
-      this.#linesDurable = snapshot;
+      await handle.sync();
+      const newlyDurable = Math.max(0, lineSnapshot - this.#linesDurable);
+      this.#linesDurable = lineSnapshot;
+      this.#bytesDurable = byteSnapshot;
+      this.#lastDurableAt = this.#now();
+      this.#consumeUndurable(newlyDurable);
     } catch (error) {
       this.#dirty = true;
+      this.#fsyncDue = false;
       this.#reportFailure(error, 'logs/fsync-failed');
+    }
+  }
+
+  /** sync 成功后，从「未 durable」时间线队头扣掉刚确认的行数。 */
+  #consumeUndurable(count) {
+    let remaining = count;
+    while (remaining > 0 && this.#undurable.length > 0) {
+      const head = this.#undurable[0];
+      if (head.lines <= remaining) {
+        remaining -= head.lines;
+        this.#undurable.shift();
+      } else {
+        head.lines -= remaining;
+        remaining = 0;
+      }
+    }
+  }
+
+  /**
+   * 失败时把时间线裁到「已写进文件但未 durable」这一段。
+   *
+   * 还在队列里/在途批次里没写成的行已经被 `#reportFailure` 判为丢失，不该继续
+   * 冒充「等待 sync」；已写进文件的那部分仍然是真实的未确认区间。
+   */
+  #trimUndurableToPersisted() {
+    const keep = Math.max(0, this.#linesPersisted - this.#linesDurable);
+    let total = 0;
+    for (const entry of this.#undurable) total += entry.lines;
+    let excess = total - keep;
+    while (excess > 0 && this.#undurable.length > 0) {
+      const tail = this.#undurable[this.#undurable.length - 1];
+      if (tail.lines <= excess) {
+        excess -= tail.lines;
+        this.#undurable.pop();
+      } else {
+        tail.lines -= excess;
+        excess = 0;
+      }
     }
   }
 
@@ -1190,8 +1391,10 @@ export class SessionLogWriter {
     const lostLines = Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#ledger.dropped;
     const failure = { code, message: errorMessageOf(error), lostLines };
     this.#failed = failure;
-    this.#queue = [];
-    this.#queuedBytes = 0;
+    this.#clearQueue();
+    // 队列里没写成的行已算进 lostLines，不再算「等待 sync」；已写进文件但没
+    // durable 的那段仍是真实的未确认区间，保留在时间线里供 durabilityLag 使用。
+    this.#trimUndurableToPersisted();
     try {
       this.#onFailure?.(failure);
     } catch {
