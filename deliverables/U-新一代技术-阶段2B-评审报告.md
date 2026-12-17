@@ -226,3 +226,101 @@ npm test
 - **做了什么**：逐 hunk 审 `1c438d0` 的 5 文件 diff，独立复跑 9 条新测/4 组定向套件与全量 `npm test`，用假 fs 延迟、内存探针和 16 组独立变异复核 F6 的水位、同步点、关闭顺序与失败语义；目标工作区未改，变异全部在 `/tmp` 临时 worktree 注入并 SHA256 还原。
 - **发现什么**：主干正确（lag/lastDurableAt 实测、三类计数不变、批边界 sync 与关闭顺序成立、独立全量 `1817/1800/7/10`、delta `+9`），但有两项阻断——`inFlightBytes` 在批次写入在途时漏计整批字节（独立探针 1460 B 报 0，无用例红）；「批次预算」用例不观察 write 大小/次数，任务指定「批次无预算」变异 9/9 全绿。另有空闲周期 fsync、时间线扣减顺序两处覆盖缺口，以及审计失败高影响策略/raw 同步水位/真实断电重开三项按报告记录的缺口。
 - **还剩什么**：修复 `#inFlightBytes` 并补在途窗口断言；给批次用例加 write 大小/次数断言（让 M6 变红）；建议补空闲定时器 sync 与部分 sync 时间线顺序用例；上述完成后再走一轮定向 + 全量复核。
+
+---
+
+## 八、返工后复核（对象 `56255f2`，父 `1c438d0`）
+
+- **复核对象**：`56255f2f40207e343f0dd0a77acb945802de6cac`（父 `1c438d0`，基点仍 `84fb9be`），返工 diff 4 文件 `+299/−26`：`host/log-archive.js`（`#batchInFlightBytes`）、`test/log-durability.test.mjs`（12 条 = 原 9 + 新 3；批次预算与安全点用例加严）、`README.md`、自测记录 §8。累计自 `84fb9be` 仍是原 5 文件集合，未新增对外面。
+- **复核方式**：独立重跑首次评审的 B1/B2 探针（同一脚本、同一数据）；在 `/tmp/f6-rework-mutation`（`56255f2` 临时 worktree）注入 10 组变异（B1×2、B2、N1、N2 + 5 组回归），逐组按 SHA256 `c9c67f5b…` 还原；独立全量 `npm test`；定向复跑。被审工作区 `trout` 未改（HEAD `56255f2`，`git status --porcelain` 为空）。
+- **复核日期**：2026-12-17。
+
+### 最终结论：🟢 通过
+
+首次评审的两项阻断（B1 `inFlightBytes` 漏在途批次、B2 批次预算用例不钉预算）均已关闭，且各有独立变异锁（删计数 / 取空队列 → 精确 1 红）；我此前提的两条覆盖缺口 N1（空闲周期 fsync）与 N2（时间线队头扣除）已补用例并同样有变异锁；三层计数、旧字段、关闭顺序、失败/磁盘满语义无回归。N3–N5 按任务要求保持为「如实记录、不实现」的缺口；无新增阻断。
+
+### 1. B1 关闭：`inFlightBytes` 计入「正在写的一批」
+
+**实现**（`host/log-archive.js`）：`#batchInFlightBytes`（`:629`）在 `#takeBatch()` 取批时置为 `bytes`（`:1085`），整批 `write()` 返回并记入 `#bytesWritten` 后归零（`:1130`）；失败/清队列（`#clearQueue`，含 `#reportFailure` 与 drain catch）归零（`:1059`）。`#inFlightBytes()` = 队列 + 在途批次 + 已写未 sync（`:765`）。`#bytesWritten +=` 与归零之间没有 await，`stats()` 看不到双计/漏计中间态。
+
+**独立探针**（同一脚本 `/tmp/f6-review/inflight-probe.mjs`，假 fs 延迟 write 500ms，10 行 1460 B；`writesInFlight===1 && persisted===0`）：
+
+| 版本 | `queuedBytes` | `bytesWritten` | `bytesQueued` | `inFlightBytes` |
+|---|---:|---:|---:|---:|
+| 修复前 `1c438d0` | 0 | 0 | 1460 | **0** |
+| 返工后 `56255f2` | 0 | 0 | 1460 | **1460** |
+
+写完（未 sync）时由 `bytesWritten - bytesDurable` 接续，flush 后归零；与定义「还没确认 durable 的字节」一致。磁盘满用例（ENOSPC 时 batch 已在途）仍断言 `inFlightBytes=0`，覆盖失败路径归零。
+
+**用例**：`test/log-durability.test.mjs:262`「在途批次字节：write 在途且尚未 persisted 时，inFlightBytes 不漏整批」——在途时逐项断言 `queuedBytes=0`、`bytesWritten=0`、`inFlight===bytesQueued`；写完后仍相等；flush 后 0。
+
+**变异**：
+- B1a：`#inFlightBytes()` 去掉 `#batchInFlightBytes` 项 → **1 红**（正是该用例）。
+- B1b：`#takeBatch()` 不记在途批次（置 0）→ **1 红**（同一用例）。
+
+### 2. B2 关闭：批次预算用例记录 write 大小/次数
+
+**实现/用例**：`faultInjectingFs` 记录 `state.writeSizes`（每次 `write(buffer, offset, length, position)` 的 `length`）；`test/log-durability.test.mjs:643` 灌 1000 行（约 1 MiB）后断言行数与最终计数，并断言：`writeSizes.length >= 2`、每次 `<= MAX_PERSIST_BATCH_BYTES`、所有长度之和 `=== stats.bytesQueued`（切批不丢不重）。
+
+**独立探针**（同一脚本 `/tmp/f6-review/batch-probe.mjs`）：
+
+```json
+{"budget":262144,"writes":4,"maxWrite":262000,"writesOverBudget":0}
+```
+
+**变异**：B2/M6——`#takeBatch()` 的循环改成 `end = this.#queue.length`（一次取空队列、保留常量）→ **1 红**（正是批次预算用例），不再是首次评审的 0 红。
+
+### 3. N1 钉住：空闲周期 fsync
+
+- **用例**（`test/log-durability.test.mjs:558`）：`fsyncIntervalMs=200`，接纳 8 行 → 等 `persisted===8` → **不调用 flush/close**，`waitFor(lastDurableAt !== null)` 后断言 `durable===accepted===8`、`lag===0`、`inFlight===0`。该路径只可能由空闲定时器的 `#syncNow()` 触发。
+- **变异**：删除定时器空闲分支的 `void this.#syncNow()` → **2 红**（空闲周期用例 + 时间线用例；后者也靠空闲定时器发起第一次 sync）。
+- **残余观察**：用例给了 8s 等待上限，钉的是「会发生空闲 sync」，不是严格的 200ms 周期；这是为全量并发下的稳定性做的取舍，本轮不视为阻断。
+
+### 4. N2 钉住：时间线从队头扣
+
+- **用例**（`test/log-durability.test.mjs:590`）：注入时钟 T1 接纳第一批 → 空闲定时器进入被 `syncGate` 卡住的 sync（快照只含第一批）→ T2 接纳第二批 → 放行 sync → 只确认第一批；把时钟拨到 T3 后断言 `linesDurable===4`、`durabilityLag===T3−T2=400`（而不是 `T3−T1=700`）。
+- **变异**：`#consumeUndurable` 的 `shift()` 改为 `pop()` → **1 红**（正是该用例）。
+
+### 5. 无回归
+
+- **三层计数/旧字段**：水位字段与会话状态接口两条用例仍断言 `accepted/persisted/durable`、`fsyncIntervalMs`、`crashWindowMs`、`bytesQueued/bytesWritten/queuedBytes`；`getPersistenceStats()` 与 `SerialSession` 本轮未改，旧字段原样。
+- **关闭顺序**：关闭排空与 sync 顺序用例绿（`write:end < sync:start < sync:end < close`）；变异「`close()` 不排空」→ 1 红。
+- **失败/磁盘满**：磁盘满与 fsync 失败两条用例绿；变异「write 失败不标记」→ 1 红；fsync 失败仍 `durable` 停住、`lastDurableAt` 不前进、`lag/inFlightBytes` 如实。
+- **回归变异（12 条用例下）**：`durabilityLag` 只报配置 → **9 红**；sync 进 write 中途 → **1 红**（安全串行点）；durable 计数 +1 → **9 红**；`close()` 不排空 → **1 红**；write 失败不标记 → **1 红**。没有出现「原红点变绿」。
+- **测试卫生**：12 条用例无 `.skip/.only`；夹具改动只新增 `writeSizes`/`writeGate`/`syncGate`，不改真实句柄语义；安全点用例由固定睡眠改为事件等待（最多 8s），避免全量并发下偶发少一次 sync，不删除任何断言。
+
+### 6. 独立全量
+
+命令同首次评审（WSL worktree，显式 `GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR`，`npm test`）：
+
+| 口径 | 总数 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|---:|
+| 基线 main `84fb9be`（任务给定） | 1808 | 1791 | 7 | 10 |
+| 首次提交 `1c438d0`（首次评审实测） | 1817 | 1800 | 7 | 10 |
+| **返工 `56255f2`（本轮实测）** | **1820** | **1803** | **7** | **10** |
+
+- delta 相对基线 **+12 / +12 / 0 / 0**；相对首次 **+3 / +3 / 0 / 0**（正好是 3 条新用例）。
+- 7 红名单与首次逐条同名，全部为环境基线：ensure-electron ×4、host-composition ×2、intermittent-tools ×1。
+- 12 条 `log-durability` 在全量中逐条绿；定向复跑：`log-durability` 12/12、`log-persist` 36/36、`raw-bytes` 28/28；全量 encoding 6/6 绿。
+
+### 7. 缺口与残余观察
+
+- **N3（无法审计时停止新控制）**：仍未实现；自测记录 §7-9 已如实写明当前只标记失败、拒绝后续日志行，串口读取与其它高影响操作继续，后续需定义高影响动作范围/清除条件/人工恢复入口。
+- **N4（raw 同步水位）**：`host/raw-log.js` 未改，raw 的 `persistedBytes` 不等于已 fsync；自测记录 §7-5 已写明。
+- **N5（仅内部接口）**：新字段仍只出现在 `SessionLogWriter.stats()` / `SerialSession.getPersistenceStats()`，未接公开动作/MCP/CLI/UI；自测记录 §7-4 已写明。
+- 另：§7-3 补记了 `lastDurableAt` 时钟回拨，§7-10 补记了 `#undurable` 条目数无独立上限；均与首次评审的非阻断项一致。
+- **文档小疵（不阻断）**：`host/serial-session.js:512` 的 `inFlightBytes` 注释仍是「队列 + 已写未 sync」，未同步补「正在写的一批」；README、`stats()` 注释与自测记录均已更新，行为正确，建议顺手对齐。
+
+### 8. 边界
+
+- 返工 diff 4 文件 `+299/−26`；累计自 `84fb9be` 仍为 5 文件（README、自测记录、`host/log-archive.js`、`host/serial-session.js`、`test/log-durability.test.mjs`），未改动作/MCP/CLI/UI/错误码/数据格式。
+- 无 push/PR：`git branch -r --contains 56255f2` 为空。
+- 未碰 1B WIP / 设备 / 安装。
+- 被审工作区 `trout`：HEAD `56255f2`，`git status --porcelain` 为空；`host/log-archive.js` SHA256=`c9c67f5b3d363c8344f88dd910b3d1b11ef9c06e2dda512fb1852878503fe4e3`；`git diff --check 84fb9be..56255f2` 无输出；新测试无 CRLF、无 `.skip/.only`。
+- 真实慢盘/坏道、真实断电后重开核对最后确认区间仍未验证（首次评审 §六 的边界不变）。
+
+### 9. 交回摘要
+
+- **做了什么**：对 `56255f2` 做定点复核，独立重跑 B1/B2 探针、12 条定向用例与全量，在 `/tmp` 临时 worktree 做 10 组变异（含 B1/B2/N1/N2 与 5 组回归），目标工作区未改。
+- **发现什么**：B1 修复后同一探针 `inFlightBytes` 从 0 变为 1460；B2 用例现在记录 4 次 write（最大 262000 ≤ 262144）且取空队列变异精确 1 红；N1 删空闲 sync → 2 红、N2 `shift→pop` → 1 红；全量 `1820/1803/7/10`、7 红名单不变；仅剩 N3–N5 记录缺口和一个 `serial-session` 注释小疵（不阻断）。
+- **最终结论**：**🟢 通过**；无待返工阻断。
