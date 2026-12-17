@@ -12,6 +12,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test --test-isolation=none \"test/*.test.mjs\"",
+    "demo:agent-loop": "node demo/agent-loop/run.mjs",
     "bench:log-render": "node scripts/bench-log-render.mjs",
     "ensure-electron": "node scripts/ensure-electron.mjs",
     "postinstall": "node scripts/ensure-electron.mjs",

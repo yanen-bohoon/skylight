@@ -75,6 +75,9 @@ function createActiveSessionTable() {
  *   events?: object | null,
  *   // 测试可替换的构造入口（生产不传，全用真对象）
  *   catalog?: object,
+ *   // 串口传输层的既有注入点（`SerialLogService` 构造参数）原样透传；
+ *   // 不传时行为与以前逐字相同（真 `SerialPortTransport`）。演示/测试用它注入假串口。
+ *   transportFactory?: Function,
  * }} options `dataDir` 是 SSH 五份档案所在的目录（§3.7）。
  * @returns {{
  *   sessions: object,
@@ -97,6 +100,7 @@ export function createHostServices({
   now = Date.now,
   warn = (message) => console.warn(message),
   catalog,
+  transportFactory,
   events = null,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
@@ -106,7 +110,8 @@ export function createHostServices({
   const portCatalog = catalog ?? createPortCatalog();
 
   // ① 串口服务：会话与传输由它自己造（`SerialPortTransport` 在打开端口时才加载原生模块）。
-  const serial = new SerialLogService({ catalog: portCatalog, now });
+  //    `transportFactory` 不传时 `SerialLogService` 用真 `SerialPortTransport`，与以前一致。
+  const serial = new SerialLogService({ catalog: portCatalog, now, transportFactory });
   // 活动会话表（§4.4 B `sessions.activate`）：服务本体与两个会话对象都没有"谁被选中"这个概念，
   // 而它是**主机的选择**，不是会话的固有属性——挂在组合根装配出来的服务对象上，动作层只读它。
   // 按项目键各记一个：后到者覆盖；`null` 表示这个项目没有活动会话。
