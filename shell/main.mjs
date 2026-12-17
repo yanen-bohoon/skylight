@@ -11,7 +11,24 @@ import { readDiscovery, waitForHost } from '../app/launch.mjs';
 import { acquireInstance, buildHostSpawn, helloOnPipe, readLockFile } from '../app/lock.mjs';
 import { createHostBridge } from './bridge.mjs';
 import { startDevHotReload } from './dev-hot-reload.mjs';
-import { RPC_CANCEL_CHANNEL, RPC_CHANNEL } from './ipc-channels.mjs';
+import {
+  classifyStreamPayload,
+  EVENTS_FLOW_LIMITS,
+  FrameCredit,
+  isCloseEnvelope,
+  normalizeFlowLimits,
+  payloadByteLength,
+  STREAM_FLOW_LIMITS,
+} from './frame-flow.js';
+import {
+  EVENTS_CHANNEL,
+  RPC_CANCEL_CHANNEL,
+  RPC_CHANNEL,
+  STREAM_ACK_CHANNEL,
+  SUBSCRIBE_CHANNEL,
+  streamChannelOf,
+  UNSUBSCRIBE_CHANNEL,
+} from './ipc-channels.mjs';
 import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.mjs';
 import { PRODUCT_NAME, migrateUserDataDirectory, prepareElectronShell } from './userdata-migration.mjs';
 
@@ -545,6 +562,10 @@ export async function createElectronShell({
   spawnShell,
   // F2：一次渲染层 RPC 的等待上限（测试注入短值；生产用 protocol.js 的缺省）。
   rpcDeadlineMs = TIMEOUTS.RPC_DEADLINE_MS,
+  // F4：按订阅（sender + channel）记的 IPC 在途字节水位。生产用默认值；测试注入短上限
+  // 才能在几帧内走到「额度用尽」的分支。
+  streamFlow = STREAM_FLOW_LIMITS,
+  eventsFlow = EVENTS_FLOW_LIMITS,
   // 测试注入假 carrier/bridge 用；生产不传，走真实的 createHostBridge。
   bridge = createHostBridge({}),
   warn = (message) => console.warn(message),
@@ -580,6 +601,25 @@ export async function createElectronShell({
   // 关掉并摘掉 message/close 监听。否则主机迟到的帧/关闭帧会打到已销毁的 WebContents 上抛
   // Object has been destroyed，或旧订阅继续往重载后的页面重复推帧。
   const subscriptionsBySender = new Map();
+  /**
+   * F4 的观测面：只给测试与自测记录读，不进 UI/MCP/CLI。
+   *
+   * `maxOutstandingBytes` 是全部已声明 credit 的订阅里出现过的最大在途字节；按设计
+   * 它不应超过 `max(高水位, 单帧)`。`streamDropped*` 是主进程为了保住内存真的没有
+   * 转发给渲染层的帧/行——恢复快照会把仍留在 Host 缓冲里的行补回来，所以这个计数
+   * 不等于用户永久丢失的行数，后者只认 Host 自己在快照/`dropped` 帧里报的数。
+   */
+  const subscriptionDiagnostics = {
+    maxOutstandingBytes: 0,
+    streamThrottleEpisodes: 0,
+    streamResubscribes: 0,
+    streamDroppedFrames: 0,
+    streamDroppedBytes: 0,
+    streamDroppedLines: 0,
+    eventsBackpressureCloses: 0,
+  };
+  const streamLimits = normalizeFlowLimits(streamFlow, STREAM_FLOW_LIMITS);
+  const eventsLimits = normalizeFlowLimits(eventsFlow, EVENTS_FLOW_LIMITS);
   const closeCarrier = (carrier) => {
     try {
       if (typeof carrier?.socket?.close === 'function') carrier.socket.close();
@@ -603,6 +643,7 @@ export async function createElectronShell({
     const bucket = subscriptionsBySender.get(sub.sender);
     if (bucket !== undefined) {
       bucket.entries.delete(sub);
+      if (sub.subscribeId !== null) bucket.byId.delete(sub.subscribeId);
       if (bucket.entries.size === 0) {
         subscriptionsBySender.delete(sub.sender);
         removeSenderListener(sub.sender, 'destroyed', bucket.onDestroyed);
@@ -610,12 +651,16 @@ export async function createElectronShell({
       }
     }
     try {
+      sub.detach?.();
       sub.socket?.removeEventListener?.('message', sub.onMessage);
       sub.socket?.removeEventListener?.('close', sub.onClose);
     } catch {
       // 摘监听失败也不让退出路径崩。
     }
+    sub.detach = null;
     closeCarrier(sub.carrier);
+    sub.carrier = null;
+    sub.socket = null;
   };
   /**
    * F2：在飞的渲染层 RPC 与它们的取消信号。
@@ -666,6 +711,9 @@ export async function createElectronShell({
     if (existing !== undefined) return existing;
     const bucket = {
       entries: new Set(),
+      // F5：按 preload 给的 subscribeId 精确定位一条订阅；legacy（未声明 subscribeId）
+      // 不进这张表，仍按通道替换与 sender 生命周期收尾。
+      byId: new Map(),
       onDestroyed: () => cleanupSender(sender),
       onNavigate: (details, _url, _isInPlace, legacyIsMainFrame) => {
         // Electron 44 把导航参数收进第一个参数（event 对象自身）；旧签名把 isMainFrame
@@ -808,6 +856,10 @@ export async function createElectronShell({
    * controller。主机没回结果就断连时，这里回统一终态而不是抛一个 IPC 序列化错误。
    */
   ipcMain.handle(RPC_CHANNEL, async (event, action, params, options) => {
+    // F5 加固：只接受主 frame。这里返回既有的 host/unauthorized，不新增错误码。
+    if (rejectForeignFrame(event, 'skylight:rpc')) {
+      return failure('host/unauthorized', 'RPC 只接受主窗口主 frame 的调用');
+    }
     if (ready === null) return failure('host/not-running', '主机还没起来');
     const source = options !== null && typeof options === 'object' ? options : {};
     const requestId = typeof source.requestId === 'string' && source.requestId !== ''
@@ -904,14 +956,210 @@ export async function createElectronShell({
     const theme = payload !== null && typeof payload === 'object' ? payload.theme : payload;
     applyTitleBarOverlay(target, theme === 'light' ? 'light' : 'dark');
   });
+  /**
+   * 只允许主 frame 发 RPC / 订阅 / ACK / 注销（审计 F5 的 senderFrame 加固）。
+   *
+   * 真实 Electron 44 的 `event.senderFrame` 是 WebFrameMain：主 frame 的 `parent` 为
+   * null，iframe 的 `parent` 是对象。旧 Electron 或测试替身没有这个字段时放行——这不是
+   * 新的必填协议，只是把「子 frame 也能调」这条不必要的面收掉。URL allowlist 未在本卡
+   * 做：窗口加载的是本地 `window.html`，URL 形态在打包/开发/测试三种环境不同，误杀主
+   * frame 的代价高于收益；主 frame 限制已经挡住跨 frame 调用。
+   */
+  const isMainFrameEvent = (event) => {
+    const frame = event?.senderFrame;
+    if (frame === null || frame === undefined) return true;
+    try {
+      const parent = frame.parent;
+      return parent === null || parent === undefined;
+    } catch {
+      // frame 已销毁：拿不到身份就按不可信处理，别让一次读取把主进程弄崩。
+      return false;
+    }
+  };
+  const rejectForeignFrame = (event, where) => {
+    if (isMainFrameEvent(event)) return false;
+    warn(`[shell] ${where}: 拒绝非主 frame 的调用`);
+    return true;
+  };
+
+  /** 主进程 → 渲染层的字节额度。ACK 回来之前，这一帧都算在途。 */
+  const recordMaxOutstanding = (sub) => {
+    if (sub.flow !== null && sub.flow.maxOutstandingBytes > subscriptionDiagnostics.maxOutstandingBytes) {
+      subscriptionDiagnostics.maxOutstandingBytes = sub.flow.maxOutstandingBytes;
+    }
+  };
+  const recordStreamGap = (sub, frame, bytes) => {
+    sub.droppedFrames += 1;
+    sub.droppedBytes += bytes;
+    sub.droppedLines += frame.lines;
+    subscriptionDiagnostics.streamDroppedFrames += 1;
+    subscriptionDiagnostics.streamDroppedBytes += bytes;
+    subscriptionDiagnostics.streamDroppedLines += frame.lines;
+  };
+  const enterStreamThrottle = (sub) => {
+    if (sub.throttled) return;
+    sub.throttled = true;
+    sub.throttleEpisodes += 1;
+    subscriptionDiagnostics.streamThrottleEpisodes += 1;
+    warn(
+      `[shell] ${sub.channel}: 渲染端确认额度用尽（在途 ${sub.flow?.outstandingBytes ?? 0} 字节），`
+      + '暂停转发可丢的日志/终端帧；确认回落后重订阅取新快照恢复',
+    );
+  };
+  /**
+   * events 到限：断开这一条 IPC 订阅，而不是静默丢事件。
+   *
+   * 客户端（`client-src/lib/transport.js`）在 close 后用最后收到的 seq 作为 `since`
+   * 重连；Host 的 `subscribe()` 对仍在环里的区间回放、对过期/越界的 since 只发
+   * `sessions.reset`。两条路都能把视图重新对齐，所以这里丢掉的那一帧不需要单独通知。
+   */
+  const closeEventsForBackpressure = (sub) => {
+    if (sub.released) return;
+    subscriptionDiagnostics.eventsBackpressureCloses += 1;
+    warn(
+      `[shell] ${sub.channel}: 渲染端确认额度用尽（在途 ${sub.flow?.outstandingBytes ?? 0} 字节），`
+      + '断开事件面；客户端按 since 重连，过期则由 Host 发 reset',
+    );
+    sendToSender(sub.sender, sub.channel, { close: true, code: 1013, reason: 'backpressure' });
+    releaseSubscription(sub);
+  };
+  /**
+   * 发一帧并记额度。`noteSent` 必须在 `send` 之前：测试里的同步 IPC 替身会在这个调用
+   * 返回前就把 ACK 送回来，后记会让 ACK 扣不到刚发的那一帧；真实 Electron 是异步送达，
+   * 两种时序都正确。send 失败时用 noteAck 回滚这一帧。
+   */
+  const deliverCredited = (sub, payload, bytes) => {
+    sub.flow.noteSent(bytes);
+    recordMaxOutstanding(sub);
+    if (sendToSender(sub.sender, sub.channel, payload) !== true) {
+      sub.flow.noteAck(bytes);
+      releaseSubscription(sub);
+      return false;
+    }
+    return true;
+  };
+  const deliverFrame = (sub, payload) => {
+    if (sub.released === true) return;
+    // 未声明 credit 的订阅（旧 driver/旧测试）保持原样直送：没有 ACK 通道就没有可信的
+    // 在途量，硬套额度只会让它们在第一帧之后永久停摆。
+    if (sub.flow === null) {
+      if (sendToSender(sub.sender, sub.channel, payload) !== true) releaseSubscription(sub);
+      return;
+    }
+    const bytes = payloadByteLength(payload);
+    // 主进程自己构造的关闭信封是控制帧：不占数据额度。
+    if (isCloseEnvelope(payload)) {
+      sendToSender(sub.sender, sub.channel, payload);
+      return;
+    }
+    if (sub.kind === 'events') {
+      if (!sub.flow.canSend(bytes)) {
+        closeEventsForBackpressure(sub);
+        return;
+      }
+      if (!deliverCredited(sub, payload, bytes)) return;
+      // 单帧就把在途推过上限（>高水位）时，下一帧不再等：立刻断开，让 since 重连接手。
+      if (sub.flow.outstandingBytes > sub.flow.highWatermarkBytes) closeEventsForBackpressure(sub);
+      return;
+    }
+    // stream（串口日志/SSH 终端）：只丢 data/二进制；控制帧与恢复快照永远尝试送达。
+    if (sub.throttled === true) {
+      const frame = classifyStreamPayload(payload);
+      if (frame.droppable) {
+        recordStreamGap(sub, frame, bytes);
+        return;
+      }
+      deliverCredited(sub, payload, bytes);
+      return;
+    }
+    if (!sub.flow.canSend(bytes)) {
+      const frame = classifyStreamPayload(payload);
+      if (frame.droppable) {
+        enterStreamThrottle(sub);
+        recordStreamGap(sub, frame, bytes);
+        return;
+      }
+      // 控制帧：不因额度不足而丢，但发完仍要进入限流态，后续 data 不再挤进队列。
+    }
+    if (!deliverCredited(sub, payload, bytes)) return;
+    if (sub.flow.outstandingBytes > sub.flow.highWatermarkBytes) enterStreamThrottle(sub);
+  };
+  /**
+   * 把一条 carrier 挂到订阅上。返回 false 表示建立失败（已收尾并给渲染层一条 close）。
+   *
+   * 所有监听都先校验 `sub.socket === socket`：重订阅后旧 carrier 的迟到帧/迟到 close
+   * 不能打到新订阅上。
+   */
+  const attachCarrier = (sub, open) => {
+    let carrier = null;
+    try {
+      carrier = open();
+    } catch (error) {
+      warn(`[shell] ${sub.channel}: 订阅建立失败：${error?.message ?? error}`);
+      releaseSubscription(sub);
+      sendToSender(sub.sender, sub.channel, { close: true, code: 1011 });
+      return false;
+    }
+    const socket = carrier !== null && typeof carrier === 'object' ? carrier.socket : null;
+    if (socket === null || typeof socket !== 'object' || typeof socket.addEventListener !== 'function') {
+      warn(`[shell] ${sub.channel}: 订阅没有可用的 socket`);
+      releaseSubscription(sub);
+      sendToSender(sub.sender, sub.channel, { close: true, code: 1011 });
+      return false;
+    }
+    const onMessage = (frame) => {
+      if (sub.released === true || sub.socket !== socket) return;
+      deliverFrame(sub, frame?.data);
+    };
+    const onClose = (frame) => {
+      if (sub.released === true || sub.socket !== socket) return;
+      sendToSender(sub.sender, sub.channel, { close: true, code: frame?.code });
+      releaseSubscription(sub);
+    };
+    sub.carrier = carrier;
+    sub.socket = socket;
+    sub.onMessage = onMessage;
+    sub.onClose = onClose;
+    sub.detach = () => {
+      try {
+        socket.removeEventListener?.('message', onMessage);
+        socket.removeEventListener?.('close', onClose);
+      } catch {
+        // 摘监听失败不改变“这条 carrier 已废弃”。
+      }
+    };
+    socket.addEventListener('message', onMessage);
+    socket.addEventListener('close', onClose);
+    return true;
+  };
+  /**
+   * 日志/终端恢复：关掉旧 carrier（不向渲染层发 close），重开同参数订阅。
+   *
+   * 新 carrier 的首帧是 Host 的 snapshot/screen（串口环形缓冲或 SSH 无头屏幕），
+   * 渲染层模型把它当新的权威基线整段替换，因此主进程限流期间没转发的行只要仍在
+   * Host 缓冲里就会被补回来；Host 自己报的 droppedLines 继续作为永久丢失的唯一账。
+   */
+  const resubscribeStream = (sub) => {
+    if (sub.released === true || sub.throttled !== true) return;
+    sub.throttled = false;
+    sub.reopens += 1;
+    subscriptionDiagnostics.streamResubscribes += 1;
+    sub.detach?.();
+    sub.detach = null;
+    closeCarrier(sub.carrier);
+    sub.carrier = null;
+    sub.socket = null;
+    attachCarrier(sub, sub.open);
+  };
   /** `/events` 与两条数据面流：主进程连，帧按文本转给 preload（接缝只认 DOM 的字符串帧）。 */
-  ipcMain.on('skylight:subscribe', (event, request) => {
+  ipcMain.on(SUBSCRIBE_CHANNEL, (event, request) => {
+    if (rejectForeignFrame(event, 'skylight:subscribe')) return;
     if (ready === null || request === null || typeof request !== 'object') return;
     const sender = event?.sender;
     if (sender === null || typeof sender !== 'object') return;
     if (typeof sender.isDestroyed === 'function' && sender.isDestroyed() === true) return;
-    const bound = bridge.connect({ url: ready.url, token: ready.token });
-    const channel = request.kind === 'stream' ? `skylight:stream:${request.sessionId ?? ''}` : 'skylight:events';
+    const kind = request.kind === 'stream' ? 'stream' : 'events';
+    const channel = kind === 'stream' ? streamChannelOf(request.sessionId) : EVENTS_CHANNEL;
     // 同一 sender + 同一通道只保留最新一条：页面重载后 preload 会重新订阅，旧连接必须
     // 在这里断掉，否则旧连接还会往重载后的页面推帧（重复/串台）。
     const existing = subscriptionsBySender.get(sender);
@@ -920,26 +1168,75 @@ export async function createElectronShell({
         if (sub.channel === channel) releaseSubscription(sub);
       }
     }
+    const subscribeId = typeof request.subscribeId === 'string'
+      && request.subscribeId !== '' && request.subscribeId.length <= 128
+      ? request.subscribeId
+      : null;
+    // 同一个 subscribeId 重复订阅（preload 重放/竞态）：先收掉旧的一条，保证按号关闭
+    // 永远只指向最新 carrier。
+    if (subscribeId !== null) {
+      const duplicate = subscriptionsBySender.get(sender)?.byId.get(subscribeId);
+      if (duplicate !== undefined) releaseSubscription(duplicate);
+    }
+    // F4 的 credit 只在 preload 明确声明时启用；旧 driver 没有 ACK 通道，仍按原行为直送。
+    const credited = subscribeId !== null && request.credit === true;
     // 渲染层只带 `{client:'shell'}`；`shellPid/window` 是壳主进程的状态（§3.2），必须在这里
     // 合并进去——否则主机只看到一条普通连接，`host.status.host.shell.windowOpen` 永远是 false。
     const query = { ...shell.eventsQuery(), ...(request.query ?? {}) };
-    const carrier = request.kind === 'stream'
-      ? bound.stream({ sessionId: request.sessionId, transport: request.transport, query: request.query })
-      : bound.events({ since: request.since ?? EVENTS_SINCE, query });
-    const socket = carrier.socket;
-    const sub = { sender, channel, carrier, socket, onMessage: null, onClose: null, released: false };
-    sub.onMessage = (frame) => {
-      // 发送前先过 helper；sender 已销毁就顺手收尾，别让一条死订阅继续占着主机事件流。
-      if (sendToSender(sender, channel, frame.data) !== true) releaseSubscription(sub);
+    const sub = {
+      kind,
+      sender,
+      channel,
+      subscribeId,
+      credited,
+      request,
+      flow: credited ? new FrameCredit(kind === 'stream' ? streamLimits : eventsLimits) : null,
+      carrier: null,
+      socket: null,
+      onMessage: null,
+      onClose: null,
+      detach: null,
+      open: null,
+      released: false,
+      throttled: false,
+      throttleEpisodes: 0,
+      reopens: 0,
+      droppedFrames: 0,
+      droppedBytes: 0,
+      droppedLines: 0,
     };
-    sub.onClose = (frame) => {
-      sendToSender(sender, channel, { close: true, code: frame?.code });
-      releaseSubscription(sub);
+    // 重订阅用的是同一份请求参数；bound 每次现取，发现文件换了也能跟上。
+    sub.open = () => {
+      const bound = bridge.connect({ url: ready.url, token: ready.token });
+      return kind === 'stream'
+        ? bound.stream({ sessionId: request.sessionId, transport: request.transport, query: request.query })
+        : bound.events({ since: request.since ?? EVENTS_SINCE, query });
     };
     const bucket = trackSender(sender);
     bucket.entries.add(sub);
-    socket.addEventListener('message', sub.onMessage);
-    socket.addEventListener('close', sub.onClose);
+    if (subscribeId !== null) bucket.byId.set(subscribeId, sub);
+    attachCarrier(sub, sub.open);
+  });
+  /**
+   * F5 的注销协议：preload 的 `close()` 发 `{subscribeId}`，这里只关那一条 carrier。
+   * 不按通道名批量关——同一 sender 的其它流（另一个会话、events）必须原样活着。
+   */
+  ipcMain.on(UNSUBSCRIBE_CHANNEL, (event, message) => {
+    if (rejectForeignFrame(event, 'skylight:unsubscribe')) return;
+    const subscribeId = typeof message === 'string' ? message : message?.subscribeId;
+    if (typeof subscribeId !== 'string' || subscribeId === '') return;
+    const sub = subscriptionsBySender.get(event?.sender)?.byId.get(subscribeId);
+    if (sub !== undefined) releaseSubscription(sub);
+  });
+  /** F4 的 ACK：按订阅号扣掉渲染端报告的字节；流回到低水位后重订阅取快照恢复。 */
+  ipcMain.on(STREAM_ACK_CHANNEL, (event, message) => {
+    if (rejectForeignFrame(event, 'skylight:stream-ack')) return;
+    const subscribeId = typeof message === 'string' ? message : message?.subscribeId;
+    if (typeof subscribeId !== 'string' || subscribeId === '') return;
+    const sub = subscriptionsBySender.get(event?.sender)?.byId.get(subscribeId);
+    if (sub === undefined || sub.released === true || sub.flow === null) return;
+    sub.flow.noteAck(typeof message === 'object' ? message?.bytes : 0);
+    if (sub.kind === 'stream' && sub.throttled === true && sub.flow.atLowWater()) resubscribeStream(sub);
   });
 
   // item 82：开发期热加载只在 `app.isPackaged === false` 且带 `--dev`（`npm run dev`）时挂
@@ -961,7 +1258,34 @@ export async function createElectronShell({
       await deliverHostFailure(shell, launched.error ?? null);
     }
   });
-  return Object.freeze({ ...shell, electron: api });
+  /**
+   * F4/F5 的自测观测面（内部诊断，不是公开协议）：当前订阅数、在途字节峰值、限流
+   * 次数与丢弃账。UI/MCP/CLI 都不读它；测试与 `deliverables` 的自测记录读它。
+   */
+  const subscriptionStats = () => {
+    let active = 0;
+    let credited = 0;
+    let throttled = 0;
+    let outstandingBytes = 0;
+    for (const bucket of subscriptionsBySender.values()) {
+      for (const sub of bucket.entries) {
+        active += 1;
+        if (sub.flow === null) continue;
+        credited += 1;
+        outstandingBytes += sub.flow.outstandingBytes;
+        if (sub.throttled === true) throttled += 1;
+      }
+    }
+    return Object.freeze({
+      active,
+      credited,
+      legacy: active - credited,
+      throttled,
+      outstandingBytes,
+      ...subscriptionDiagnostics,
+    });
+  };
+  return Object.freeze({ ...shell, electron: api, subscriptionStats });
 }
 
 /**

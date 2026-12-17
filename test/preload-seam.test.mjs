@@ -79,20 +79,32 @@ test('K1: connect() 的 rpc / events / stream 仍走生产 IPC 形状', async ()
   assert.deepEqual(ipc.invoked[0][2], { a: 1 });
 
   const events = seam.events({ since: 0, query: { client: 'shell' } });
-  assert.deepEqual(ipc.sent.at(-1), {
-    channel: 'skylight:subscribe',
-    payload: { kind: 'events', since: 0, query: { client: 'shell' } },
-  });
+  const eventsSubscribe = ipc.sent.at(-1);
+  assert.equal(eventsSubscribe.channel, 'skylight:subscribe');
+  assert.equal(eventsSubscribe.payload.kind, 'events');
+  assert.equal(eventsSubscribe.payload.since, 0);
+  assert.deepEqual(eventsSubscribe.payload.query, { client: 'shell' });
+  // 阶段 2A F4/F5：订阅号由 preload 生成，credit 声明本端会按帧回 ACK。
+  assert.equal(typeof eventsSubscribe.payload.subscribeId, 'string');
+  assert.notEqual(eventsSubscribe.payload.subscribeId, '');
+  assert.equal(eventsSubscribe.payload.credit, true);
   const frames = [];
   events.socket.addEventListener('message', (frame) => frames.push(frame));
-  ipc.emit('skylight:events', JSON.stringify({ type: 'sessions.reset', data: { sessions: [] } }));
+  const resetPayload = JSON.stringify({ type: 'sessions.reset', data: { sessions: [] } });
+  ipc.emit('skylight:events', resetPayload);
   assert.deepEqual(JSON.parse(frames[0].data), { type: 'sessions.reset', data: { sessions: [] } });
+  assert.deepEqual(ipc.sent.at(-1), {
+    channel: 'skylight:stream-ack',
+    payload: { subscribeId: eventsSubscribe.payload.subscribeId, bytes: Buffer.byteLength(resetPayload, 'utf8') },
+  });
 
   seam.stream({ sessionId: 's1' });
-  assert.deepEqual(ipc.sent.at(-1), {
-    channel: 'skylight:subscribe',
-    payload: { kind: 'stream', sessionId: 's1' },
-  });
+  const streamSubscribe = ipc.sent.at(-1);
+  assert.equal(streamSubscribe.channel, 'skylight:subscribe');
+  assert.equal(streamSubscribe.payload.kind, 'stream');
+  assert.equal(streamSubscribe.payload.sessionId, 's1');
+  assert.equal(streamSubscribe.payload.credit, true);
+  assert.notEqual(streamSubscribe.payload.subscribeId, eventsSubscribe.payload.subscribeId);
 });
 
 test('K1: 生产 preload 与驱动 preload 共用同一工厂，驱动页不再自造 skylight 接缝', () => {

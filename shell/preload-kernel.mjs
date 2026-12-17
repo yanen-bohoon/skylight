@@ -12,7 +12,15 @@
  */
 
 import { cancelledResult } from '../host/operation-result.js';
-import { RPC_CANCEL_CHANNEL, RPC_CHANNEL } from './ipc-channels.mjs';
+import {
+  EVENTS_CHANNEL,
+  RPC_CANCEL_CHANNEL,
+  RPC_CHANNEL,
+  STREAM_ACK_CHANNEL,
+  SUBSCRIBE_CHANNEL,
+  streamChannelOf,
+  UNSUBSCRIBE_CHANNEL,
+} from './ipc-channels.mjs';
 
 /**
  * IPC 里的二进制帧还原成 ArrayBuffer（Buffer 在 preload 是 Uint8Array）。
@@ -36,15 +44,103 @@ function nextRequestId() {
   return `rpc-${Date.now().toString(36)}-${rpcSequence}`;
 }
 
-/** 主进程转发过来的帧只有两种：文本帧与关闭。事件对象只补 `data`，接缝照 DOM 的样子读。 */
-function createChannel(ipcRenderer, channel) {
+/**
+ * F4/F5：一次订阅的本地号。preload 生成、主进程只读；关闭时按这个号精确注销，
+ * 不再用「通道名」当身份——同一 sender 的同一通道重订阅后，旧号不能误关新 carrier。
+ */
+let subscribeSequence = 0;
+function nextSubscribeId(kind) {
+  subscribeSequence += 1;
+  return `${kind}-${Date.now().toString(36)}-${subscribeSequence}`;
+}
+
+/**
+ * F4：一帧在 IPC 上占的 UTF-8 字节数。用逐码元累加而不是 `TextEncoder.encode()`
+ * 再取长度：后者会为每个 256 KiB 的日志帧再复制一份；这里只走一遍字符串。
+ * 孤立代理项按 UTF-8 替换字符的 3 字节计，与主机 `Buffer.byteLength` 同口径。
+ */
+function utf8ByteLength(text) {
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length
+      && text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff) {
+      bytes += 4;
+      index += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function messageByteLength(message) {
+  if (typeof message === 'string') return utf8ByteLength(message);
+  if (message instanceof ArrayBuffer) return message.byteLength;
+  if (ArrayBuffer.isView(message)) return message.byteLength;
+  return 0;
+}
+
+/**
+ * 一条订阅通道。
+ *
+ * F5 修的就是这里：旧实现每次 `createChannel` 都 `ipcRenderer.on(channel, …)`，而
+ * `close()` 只发一条没人监听的 `${channel}:close` 并本地 emit——主进程的 Host carrier
+ * 与 preload 的 IPC 监听都留到下一次导航/窗口销毁才清。现在：
+ *
+ * - 关闭是**幂等**的：本地 close、主进程发来的 `{close:true}`、重复调用都只派发一次
+ *   `close` 事件，并移除这一条 `ipcRenderer` 监听；
+ * - 关闭会显式发 `skylight:unsubscribe {subscribeId}`，主进程按号关掉那一条 carrier
+ *   （不碰同 sender 的其它流）；
+ * - 每收到一帧、交给本层监听器之后发 `skylight:stream-ack {subscribeId}`，让主进程
+ *   扣掉这一帧的在途字节（F4 的 credit）。ACK 的边界是「桥接层已接纳」。
+ *
+ * `send` 死接口已删除：主进程从来没有 `${channel}:send` 的 handler，SSH 输入走
+ * `ssh.write` RPC。保留一个永远静默丢数据的 `send` 比删掉更危险。
+ */
+function createChannel(ipcRenderer, channel, subscribeId) {
   const listeners = new Map();
+  let listening = true;
+  let closed = false;
   const emit = (type, event) => {
     for (const listener of [...(listeners.get(type) ?? [])]) listener(event);
   };
-  ipcRenderer.on(channel, (_sender, message) => {
+  const detach = () => {
+    if (!listening) return;
+    listening = false;
+    try {
+      ipcRenderer.removeListener(channel, onMessage);
+    } catch {
+      // 渲染进程正在销毁：摘监听失败不改变「这条订阅已结束」。
+    }
+  };
+  const ack = (bytes) => {
+    try {
+      ipcRenderer.send(STREAM_ACK_CHANNEL, { subscribeId, bytes });
+    } catch {
+      // 主进程已经走了：ACK 没有意义，也不该把渲染层的收帧路径弄断。
+    }
+  };
+  const closeOnce = (code, reason, notifyMain) => {
+    if (closed) return;
+    closed = true;
+    detach();
+    if (notifyMain) {
+      try {
+        ipcRenderer.send(UNSUBSCRIBE_CHANNEL, { subscribeId });
+      } catch {
+        // 同上：注销消息送不出去时，主进程侧还有 sender destroyed / 导航收尾。
+      }
+    }
+    emit('close', { code, reason });
+  };
+  /** 主进程 → preload 的唯一帧入口。 */
+  const onMessage = (_sender, message) => {
+    if (closed) return;
     if (message !== null && typeof message === 'object' && message.close === true) {
-      emit('close', { code: message.code ?? 1000, reason: message.reason ?? '' });
+      // 主进程主动断开（例如 events 因 credit 用尽）：本地收尾同样只派发一次 close。
+      // 仍发一条 unsubscribe：主进程可能已经先释放，重复号在那边是 no-op。
+      closeOnce(message.code ?? 1000, message.reason ?? '', true);
       return;
     }
     // 二进制帧（PTY 字节）不能走 JSON.stringify：IPC 把主进程的 Buffer 交给 preload 是
@@ -52,30 +148,35 @@ function createChannel(ipcRenderer, channel) {
     // 实时回显与命令输出就永远不显示。这里还原成 ArrayBuffer，接缝形状与浏览器
     // WebSocket（binaryType='arraybuffer'）一致。
     const binary = binaryFrameOf(message);
-    if (binary !== null) {
-      emit('message', { data: binary });
-      return;
+    const payload = binary !== null
+      ? binary
+      : (typeof message === 'string' ? message : JSON.stringify(message));
+    const bytes = payload instanceof ArrayBuffer ? payload.byteLength : utf8ByteLength(payload);
+    try {
+      emit('message', { data: payload });
+    } finally {
+      // 即使某个监听器抛错，这一帧已经交给了本层：ACK 必须发出去，否则主进程的
+      // credit 会被一帧永远占着，慢一点就会把整条订阅拖进限流。
+      if (!closed) ack(bytes);
     }
-    emit('message', { data: typeof message === 'string' ? message : JSON.stringify(message) });
-  });
+  };
+  ipcRenderer.on(channel, onMessage);
   const socket = {
-    readyState: 1,
+    get readyState() {
+      return closed ? 3 : 1;
+    },
     addEventListener(type, listener) {
       listeners.set(type, [...(listeners.get(type) ?? []), listener]);
     },
     removeEventListener(type, listener) {
       listeners.set(type, (listeners.get(type) ?? []).filter((item) => item !== listener));
     },
-    send(data) {
-      // 数据面只往上传输入事件；主进程知道往哪条流里写（会话 id 在 stream() 时就定死了）。
-      ipcRenderer.send(`${channel}:send`, data);
-    },
     close() {
-      ipcRenderer.send(`${channel}:close`);
-      emit('close', { code: 1000, reason: '' });
+      // 调用方主动关闭：纯本地收尾 + 一条 unsubscribe；不把 close 再送回主进程。
+      closeOnce(1000, '', true);
     },
   };
-  return { socket, close: () => socket.close() };
+  return { socket, close: () => socket.close(), subscribeId };
 }
 
 /**
@@ -166,14 +267,30 @@ export function createPreloadKernel(ipcRenderer) {
         });
       },
       events: (options) => {
-        const channel = 'skylight:events';
-        ipcRenderer.send('skylight:subscribe', { kind: 'events', since: options?.since, query: options?.query });
-        return createChannel(ipcRenderer, channel);
+        const subscribeId = nextSubscribeId('events');
+        // 先挂监听再发订阅：主进程可能立刻推首帧（reset/snapshot），监听晚一步就会
+        // 丢掉「这条连接已经建立」的证据。
+        const channel = createChannel(ipcRenderer, EVENTS_CHANNEL, subscribeId);
+        ipcRenderer.send(SUBSCRIBE_CHANNEL, {
+          kind: 'events',
+          subscribeId,
+          // F4：声明本端会按帧回 ACK；主进程只对声明了的订阅计 credit，旧 driver 不受影响。
+          credit: true,
+          since: options?.since,
+          query: options?.query,
+        });
+        return channel;
       },
       stream: (options) => {
-        const channel = `skylight:stream:${options?.sessionId ?? ''}`;
-        ipcRenderer.send('skylight:subscribe', { kind: 'stream', ...options });
-        return createChannel(ipcRenderer, channel);
+        const subscribeId = nextSubscribeId('stream');
+        const channel = createChannel(ipcRenderer, streamChannelOf(options?.sessionId), subscribeId);
+        ipcRenderer.send(SUBSCRIBE_CHANNEL, {
+          ...options,
+          kind: 'stream',
+          subscribeId,
+          credit: true,
+        });
+        return channel;
       },
       /**
        * U29：窗口 × 与渲染层窗口动作的**本地**通道，与主机无关。
