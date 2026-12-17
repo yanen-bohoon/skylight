@@ -83,6 +83,8 @@ function faultInjectingFs({
   failSync = null,
   state = {},
   onSync = null,
+  writeGate = null,
+  syncGate = null,
 } = {}) {
   const fileSystem = baseLogFs();
   const open = fileSystem.open;
@@ -96,7 +98,11 @@ function faultInjectingFs({
             return async (...args) => {
               state.writesInFlight = (state.writesInFlight ?? 0) + 1;
               state.maxWritesInFlight = Math.max(state.maxWritesInFlight ?? 0, state.writesInFlight);
+              state.writeSizes = state.writeSizes ?? [];
+              // 记录每次 write 请求的长度（writer 调 write(buffer, offset, length, position)）。
+              state.writeSizes.push(Number.isInteger(args[2]) ? args[2] : (args[0]?.length ?? 0));
               try {
+                if (typeof writeGate === 'function') await writeGate();
                 if (typeof failWrite === 'function') throw failWrite();
                 if (writeDelayMs > 0) await sleep(writeDelayMs);
                 return await object.write(...args);
@@ -110,6 +116,7 @@ function faultInjectingFs({
               state.syncs = (state.syncs ?? 0) + 1;
               if (state.writesInFlight > 0) state.syncsDuringWrite = (state.syncsDuringWrite ?? 0) + 1;
               if (typeof onSync === 'function') onSync();
+              if (typeof syncGate === 'function') await syncGate();
               if (typeof failSync === 'function') throw failSync();
               return object.sync(...args);
             };
@@ -252,6 +259,49 @@ test('durabilityLag 是实测落后，不是配置推导：配置 5000ms 时仍�
   }
 });
 
+test('在途批次字节：write 在途且尚未 persisted 时，inFlightBytes 不漏整批', async () => {
+  const directory = tempDir('inflight-batch');
+  try {
+    const state = {};
+    let releaseWrite;
+    const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+    const archive = new SerialLogArchive({
+      directory,
+      fileSystem: faultInjectingFs({ state, writeGate: () => writeGate }),
+      fsyncIntervalMs: 5000,
+      compressOnClose: false,
+    });
+    const writer = await archive.openSession({
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-inflight-batch',
+      kind: 'serial',
+      createdAt: FIXED_NOW,
+    });
+    writer.appendLines(rows(10, 'inflight'));
+    await waitFor(() => state.writesInFlight === 1, 'write 已进入在途');
+    let stats = writer.stats();
+    assert.equal(stats.linesAccepted, 10);
+    assert.equal(stats.linesPersisted, 0, 'write 还没返回，persisted 必须还是 0');
+    assert.equal(stats.linesDurable, 0);
+    assert.equal(stats.queuedBytes, 0, '整批已被 #takeBatch 从队列取走');
+    assert.equal(stats.bytesWritten, 0, '整批还没写进文件');
+    assert.ok(stats.bytesQueued > 0);
+    assert.equal(stats.inFlightBytes, stats.bytesQueued, '正在写的一批必须计入在途（健康路径无丢失）');
+    assert.ok(stats.inFlightBytes > 0, '在途窗口里不许报 0 字节');
+
+    releaseWrite();
+    await waitFor(() => writer.stats().linesPersisted === 10, '整批写进文件');
+    stats = writer.stats();
+    assert.equal(stats.inFlightBytes, stats.bytesQueued, '写完后未 sync：字节从「正在写」转入「已写未 sync」');
+    const final = await writer.flush();
+    assert.equal(final.linesDurable, 10);
+    assert.equal(final.inFlightBytes, 0);
+    await writer.close();
+  } finally {
+    cleanup(directory);
+  }
+});
+
 test('慢盘持续积压：write 延迟超过 fsync 周期，多次 tick 后 durabilityLag 真实增长', async () => {
   const directory = tempDir('lag-growth');
   try {
@@ -330,8 +380,13 @@ test('持续积压也在安全串行点 sync：不与 write 并发，且不等�
     });
 
     const appender = setInterval(() => writer.appendLines(rows(20, 'backlog')), 5);
-    await sleep(1600);
-    clearInterval(appender);
+    try {
+      // 事件驱动等待而不是固定睡 1.6s：全量并发时事件循环可能被其它用例压慢，
+      // 固定墙钟窗口会偶发只赶上 1 次 sync。
+      await waitFor(() => (state.syncs ?? 0) >= 2, '持续积压下至少发生两次 sync', 8000);
+    } finally {
+      clearInterval(appender);
+    }
 
     assert.ok(state.syncs >= 2, `持续积压下至少发生两次 sync（实测 ${state.syncs ?? 0}）`);
     assert.equal(state.syncsDuringWrite ?? 0, 0, 'sync 不许与 write 并发');
@@ -500,6 +555,91 @@ test('内部状态接口：SerialSession.getPersistenceStats 原样带出新水�
   }
 });
 
+test('空闲周期 fsync：不 flush 也会在一个周期后自动 durable 并记下 lastDurableAt', async () => {
+  const directory = tempDir('idle-fsync');
+  try {
+    const archive = new SerialLogArchive({
+      directory,
+      fsyncIntervalMs: 200,
+      compressOnClose: false,
+    });
+    const writer = await archive.openSession({
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-idle-fsync',
+      kind: 'serial',
+      createdAt: FIXED_NOW,
+    });
+    writer.appendLines(rows(8, 'idle'));
+    await waitFor(() => {
+      const stats = writer.stats();
+      return stats.linesAccepted === 8 && stats.linesPersisted === 8;
+    }, '8 行写进文件');
+    // 不调用 flush / close：只靠空闲定时器到点自己 sync。
+    await waitFor(() => writer.stats().lastDurableAt !== null, '空闲定时器到点自动 fsync', 8000);
+    const stats = writer.stats();
+    assert.equal(stats.linesDurable, 8, '空闲周期到点必须把 durable 追上 accepted');
+    assert.equal(stats.linesDurable, stats.linesAccepted);
+    assert.equal(stats.durabilityLag, 0);
+    assert.equal(stats.inFlightBytes, 0);
+    await writer.close();
+  } finally {
+    cleanup(directory);
+  }
+});
+
+test('时间线从队头扣：两批接纳只 sync 第一批时，lag 按第二批的接纳时刻算', async () => {
+  const directory = tempDir('timeline-head');
+  try {
+    let clock = 1_000_000;
+    const state = {};
+    let releaseSync;
+    const syncGate = new Promise((resolve) => { releaseSync = resolve; });
+    let syncGateArmed = true;
+    const archive = new SerialLogArchive({
+      directory,
+      now: () => clock,
+      fileSystem: faultInjectingFs({
+        state,
+        syncGate: () => (syncGateArmed ? syncGate : Promise.resolve()),
+      }),
+      fsyncIntervalMs: 200,
+      compressOnClose: false,
+    });
+    const writer = await archive.openSession({
+      sessionId: 'serial-log-1',
+      projectKey: 'proj-timeline-head',
+      kind: 'serial',
+      createdAt: FIXED_NOW,
+    });
+
+    writer.appendLines(rows(4, 'a'));
+    await waitFor(() => writer.stats().linesPersisted === 4, '第一批写进文件');
+    // 等空闲定时器到点，进入被 syncGate 卡住的 sync（快照只含第一批）。
+    await waitFor(() => state.syncs === 1, '第一次 sync 开始', 8000);
+
+    clock = 1_000_300;
+    writer.appendLines(rows(4, 'b'));
+    assert.equal(writer.stats().linesAccepted, 8, '第二批已接纳（sync 仍卡在途）');
+    assert.equal(writer.stats().linesDurable, 0, 'sync 还没完成');
+
+    syncGateArmed = false;
+    releaseSync();
+    await waitFor(() => writer.stats().linesDurable === 4, '只确认了第一批', 8000);
+    clock = 1_000_700;
+    const stats = writer.stats();
+    assert.equal(stats.linesAccepted, 8);
+    assert.equal(stats.linesDurable, 4, '第二批还没 durable');
+    assert.ok(stats.linesPersisted >= 4);
+    // 正确实现从队头扣掉第一批 → 最老未确认是第二批（1_000_300）；若从队尾 pop
+    // 会把第一批留在时间线里，lag 变成 700。
+    assert.equal(stats.durabilityLag, 400, 'lag 必须从第二批接纳时刻算（700 - 300）');
+    assert.notEqual(stats.durabilityLag, 700, '不许把已 durable 的第一批继续算成未确认');
+    await writer.close();
+  } finally {
+    cleanup(directory);
+  }
+});
+
 test('批次预算：单批不超过 MAX_PERSIST_BATCH_BYTES，积压再深也能在批边界 sync', async () => {
   assert.equal(MAX_PERSIST_BATCH_BYTES, 256 * 1024);
   const directory = tempDir('batch-budget');
@@ -518,13 +658,19 @@ test('批次预算：单批不超过 MAX_PERSIST_BATCH_BYTES，积压再深也�
       kind: 'serial',
       createdAt: FIXED_NOW,
     });
-    // 每行约 1 KiB，总量 ~1 MiB：至少切成 4 批；每批写完都有机会消费 sync。
+    // 每行约 1 KiB，总量 ~1 MiB（> 4 × 256 KiB 预算）：必须被切成多次 write。
     writer.appendLines(Array.from({ length: 1000 }, (_, index) => ({
       text: `batch-${index}-${'x'.repeat(1000)}`,
       hostTime: FIXED_NOW,
     })));
-    await sleep(60);
     const stats = await writer.flush();
+    const sizes = state.writeSizes ?? [];
+    assert.ok(sizes.length >= 2, `1 MiB 积压必须切成多批（实测 ${sizes.length} 次 write：${sizes.join(',')}）`);
+    assert.ok(
+      sizes.every((size) => size <= MAX_PERSIST_BATCH_BYTES),
+      `除单行超预算外每次 write 不得超过 ${MAX_PERSIST_BATCH_BYTES}：${sizes.join(',')}`,
+    );
+    assert.equal(sizes.reduce((sum, size) => sum + size, 0), stats.bytesQueued, '切批不丢字节、不重复');
     assert.equal(stats.linesAccepted, 1000);
     assert.equal(stats.linesDurable, 1000);
     assert.equal(stats.durabilityLag, 0);

@@ -23,7 +23,7 @@ MCP 工具、CLI、UI、错误码与 `lines.ndjson`/`meta.json` 数据格式零�
 | `configuredFsyncInterval` | number | Host 实际生效的同步周期（构造时钳位/回退后的值，200..5000ms；非法值→默认 1000）。**只是配置，不是最坏损失上界** |
 | `lastDurableAt` | number \| null | 最近一次成功 `handle.sync()` 完成时的 `now()`（毫秒）；从未成功过为 `null`。失败不更新 |
 | `durabilityLag` | number | `now() - 最老一条「已接纳但还没 durable」的行的接纳时刻`；全部 durable 时为 0。由真实接纳/sync 时刻算出，**不读配置** |
-| `inFlightBytes` | number | 还没确认 durable 的字节 = `queuedBytes`（还在写队列） + `bytesWritten - bytesDurable`（已写进文件但未 fsync）。flush/close 成功后为 0 |
+| `inFlightBytes` | number | 还没确认 durable 的字节 = `queuedBytes`（还在写队列） + `#batchInFlightBytes`（正在写的一批） + `bytesWritten - bytesDurable`（已写进文件但未 fsync）。flush/close 成功后为 0 |
 | `linesAccepted` / `linesPersisted` / `linesDurable` | number | 旧三层计数，语义不变：入队 / `write()` 已返回 / `fsync()` 已确认 |
 | `fsyncIntervalMs` / `crashWindowMs` | number | 旧字段保留；值仍等于配置周期。注释与 README 明确：`crashWindowMs` 只表示配置，真实落后看 `durabilityLag` |
 | `bytesQueued` / `bytesWritten` / `queuedBytes` | number | 旧字节计数保留；`inFlightBytes` 不改变它们的含义 |
@@ -33,6 +33,7 @@ MCP 工具、CLI、UI、错误码与 `lines.ndjson`/`meta.json` 数据格式零�
 1. `linesDurable <= linesPersisted <= linesAccepted`（成功路径）。flush/close 成功后三者相等。
 2. `durabilityLag === 0` ⇔ 没有「已接纳未 durable」的行（失败后被判丢失的行不算）。
 3. `inFlightBytes >= queuedBytes`；flush/close 成功后为 0；失败后只保留「已写进文件但未 sync」的部分。
+   批次已被取走但 `write()` 未返回时，这批字节计入在途（返工第 1 轮阻断 1）。
 4. `lastDurableAt` 只在 `handle.sync()` 成功后前进；失败（`logs/fsync-failed`）或排空超时都不更新。
 5. `durabilityLag` 可以远大于 `configuredFsyncInterval`，这正是 F6 要暴露的事实。
 
@@ -53,6 +54,9 @@ MCP 工具、CLI、UI、错误码与 `lines.ndjson`/`meta.json` 数据格式零�
 1. **批次预算**：`MAX_PERSIST_BATCH_BYTES = 256 KiB`。排空循环按整行切批（单行超预算也至少
    取一行，绝不切半行），批次边界就是「上一批写完、下一批没开始」的安全串行点。
    队列用头指针推进，取空或头指针积压时才压缩，不逐批 `shift/splice`。
+   `#takeBatch()` 取批时把字节记进 `#batchInFlightBytes`，整批 `write()` 返回后转入
+   `#bytesWritten` 并归零；失败/清队列时归零。`#inFlightBytes()` = 队列 + 在途批次 +
+   已写未 sync，因此写入在途窗口不会漏报整批（返工第 1 轮阻断 1）。
 2. **时间预算到点不再无限后推**：定时器到点时若还在写，只置 `#fsyncDue`；写循环在下一个
    批次边界消费并 `await #syncNow()`。旧逻辑「遇 draining/queue 非空就再等一个周期」在持续
    积压下会把 sync 永远推迟，这是 F6 的根因。
@@ -70,9 +74,9 @@ MCP 工具、CLI、UI、错误码与 `lines.ndjson`/`meta.json` 数据格式零�
 
 ## 3. 假 fs 延迟证据
 
-新用例文件 `test/log-durability.test.mjs`（9 条）。假 fs 只包真实句柄的 `write`/`sync`，
-可注入每次 write 的延迟、write 失败（ENOSPC）、sync 失败（EIO），并记录
-`writesInFlight` / `syncsDuringWrite` / sync 时队列是否非空。
+新用例文件 `test/log-durability.test.mjs`（返工后 12 条）。假 fs 只包真实句柄的 `write`/`sync`，
+可注入每次 write 的延迟、write 失败（ENOSPC）、sync 失败（EIO）与写/同步闸门，并记录
+`writesInFlight` / `writeSizes`（每次 write 请求长度）/ `syncsDuringWrite` / sync 时队列是否非空。
 
 ### 3.1 持续积压：lag 真实增长（200ms 周期 vs 每次 write 300ms）
 
@@ -141,13 +145,16 @@ stats:  accepted=120 persisted=120 durable=120 lag=0 inFlight=0 lastDurableAt=se
 |---|---|
 | F6 水位字段：…三层计数一致 | 字段存在、语义、flush 前后、`lastDurableAt`、`inFlightBytes` |
 | durabilityLag 是实测落后，不是配置推导 | 配置 5000 / 实测 125，反「只报配置」 |
+| 在途批次字节：write 在途且尚未 persisted 时… | 写闸门卡住 write 时 `inFlightBytes === bytesQueued`，不漏整批（B1） |
 | 慢盘持续积压：write 延迟超过 fsync 周期… | 200ms 周期 vs 300ms write，lag 峰值 >200、连续增长、计数单调 |
 | 持续积压也在安全串行点 sync | sync 不与 write 并发、至少一次 sync 时队列非空 |
 | 关闭排空与 sync 顺序 | 慢盘 + 未排空直接 close，顺序与三层计数 |
 | 磁盘满：write 失败标记… | ENOSPC → `logs/write-failed`、lost、在途/落后不撒谎 |
 | fsync 失败：标记 `logs/fsync-failed`… | durable 停住、`lastDurableAt` 不前进、lag/inFlight 如实 |
 | 内部状态接口：`SerialSession.getPersistenceStats` | 新字段穿过会话状态接口，旧字段仍在 |
-| 批次预算：单批不超过 `MAX_PERSIST_BATCH_BYTES` | 常量 256 KiB；~1 MiB 积压可分批复用批边界 sync |
+| 空闲周期 fsync：不 flush 也会… | 200ms 周期到点空闲定时器自动 sync，`lastDurableAt`/`lag`/计数（N1） |
+| 时间线从队头扣：两批接纳只 sync 第一批时… | 第二批接纳时刻决定 lag，钉住 `shift()` 而非 `pop()`（N2） |
+| 批次预算：单批不超过 `MAX_PERSIST_BATCH_BYTES` | 记录每次 write 长度：~1 MiB 积压 ≥2 次（实测 4 次）、每次 ≤256 KiB、字节总和相等（B2） |
 
 ---
 
@@ -164,16 +171,17 @@ npm test
 | 口径 | 总数 | 通过 | 失败 | 跳过 |
 |---|---:|---:|---:|---:|
 | 基线 main `84fb9be`（任务给定） | 1808 | 1791 | 7 | 10 |
-| 本卡 | **1817** | **1800** | **7** | **10** |
-| delta | **+9** | **+9** | 0 | 0 |
+| 首次提交 `1c438d0` | 1817 | 1800 | 7 | 10 |
+| 返工第 1 轮（当前 HEAD） | **1820** | **1803** | **7** | **10** |
+| delta（相对基线） | **+12** | **+12** | 0 | 0 |
 
-新增 9 条全部来自 `test/log-durability.test.mjs`，无既有用例改动。
+新增 12 条全部来自 `test/log-durability.test.mjs`（首次 9 条 + 返工 3 条），无既有用例改动。
 
 定向回归（均绿）：
 
 | 命令 | 结果 |
 |---|---|
-| `node --test --test-isolation=none test/log-durability.test.mjs` | 9/9 通过 |
+| `node --test --test-isolation=none test/log-durability.test.mjs` | 12/12 通过 |
 | `node --test --test-isolation=none test/log-persist.test.mjs` | 36/36 通过 |
 | `node --test --test-isolation=none test/raw-bytes.test.mjs` | 28/28 通过 |
 | `node --test --test-isolation=none test/architecture.test.mjs test/architecture-guard-mutations.test.mjs test/host-contract.test.mjs test/log-viewer.test.mjs` | 128/128 通过 |
@@ -203,7 +211,8 @@ npm test
 | M6 sync 等队列排空 | 定时器到点遇积压直接 return（旧行为） | **1 红** | 持续积压安全串行点（`syncsWithBacklog`/`syncs`） |
 | M7 写失败不标记 | 删除 drain catch 里的 `#reportFailure` | **1 红** | 磁盘满（`failed` 为空） |
 
-恢复后重跑新用例 9/9 绿，并再次跑全量得到 §4 的数字。
+恢复后重跑新用例 9/9 绿，并再次跑全量得到 §4 的数字。返工第 1 轮重跑了这 7 组并补测
+B1/B2/N1/N2，红数随用例增至 12 条而变化，详见 §8。
 
 ---
 
@@ -228,14 +237,124 @@ npm test
    本轮全量跑在 WSL（Node v24.15.0 / Linux）。
 2. **真实断电/杀进程未测**：`durabilityLag`/`lastDurableAt` 是运行时诊断；崩溃瞬间内存里的
    接纳计数与时间线会一起消失（既有边界，未改变）。未做真实断电后重开核对最后确认区间。
-3. **`durabilityLag` 的时钟口径**：用注入的 `now()`（生产是 `Date.now`），落后是墙钟毫秒；
-   不处理系统时钟回拨（回拨时按 0 钳位）。
-4. **`getPersistenceStats` 仍未接到公开动作/UI**：本卡按任务允许的「内部状态接口」交付；
+3. **`durabilityLag` / `lastDurableAt` 的时钟口径**：用注入的 `now()`（生产是 `Date.now`），
+   落后是墙钟毫秒；不处理系统时钟回拨（lag 回拨时按 0 钳位，`lastDurableAt` 可能后退）。
+4. **`getPersistenceStats` 仍未接到公开动作/UI（评审非阻断 N5）**：本卡按任务允许的
+   「内部状态接口」交付；全仓只有测试与证据脚本读取，终端用户/界面目前看不到这些水位；
    界面若要展示，需要在后续卡里以**新增字段**方式接出（本卡不改 UI/动作面）。
-5. **raw 写入器**：`host/raw-log.js` 的字节水位未改（本卡范围是文本行持久化）；raw 的
-   `persistedBytes` 仍不等于「已 fsync」。
+5. **raw 写入器没有同步水位（评审非阻断 N4）**：设计报告同句要求「原始字节另计同步水位」；
+   本卡范围是文本行持久化，`host/raw-log.js` 未改，raw 的 `persistedBytes` 仍不等于「已 fsync」。
 6. **批次预算的吞吐影响未做基准**：256 KiB 切批增加了写调用次数（正常盘一次写仍很小），
    未在大流量下端到端对比 CPU/系统调用；`log-persist` 的 10 万行用例仍绿。
 7. **失败后的 sync 重试**：`logs/fsync-failed` 后写入器按既有语义永久失败，未实现自动重试；
    本卡只保证水位字段如实报告，不改变失败恢复策略。
 8. **1B WIP / 设备 / 安装**：未查看、未改动 `arch-v1-batch1b`、真实串口设备与安装包。
+9. **「无法审计时停止接受新的高影响动作」未实现（评审非阻断 N3）**：设计报告
+   `docs/architecture/明窗新一代技术架构设计报告-v1.0.md:191` 要求「磁盘满时保留缺口标记，
+   无法审计时停止接受新的高影响动作」。本卡在 `logs/write-failed` / `logs/fsync-failed` 后
+   只标记失败并拒绝后续日志行；串口读取与其它高影响操作继续（`notePersistFailure` 的注释
+   明确选择「继续读」）。后续要做需单独定义哪些动作算高影响、失败标记清除条件与人工恢复入口。
+10. **`#undurable` 时间线条目数没有独立上限（评审非阻断 §2-7，未测量）**：字节硬上限 8 MiB
+    约束的是写队列；每调用一次 `appendLines` 就 push 一个 `{lines, at}`，单行一批且磁盘长时间
+    不 sync 时条目对象内存不受该字节上限约束，未做该场景的压测。
+
+---
+
+## 8. 返工第 1 轮（评审对象 `1c438d0`，评审报告 `review-arch-tech-stage2b` @ `344933b`）
+
+评审结论 🔴：2 阻断 + 5 非阻断。本轮仍在 `arch-tech-stage2b` 追加提交，基点 `84fb9be`。
+
+### 8.1 阻断 1：`inFlightBytes` 漏计正在写的整批字节
+
+- **问题**：`#takeBatch()` 已把这批字节从 `#queuedBytes` 扣走，而 `#bytesWritten` 要等整批
+  `write()` 返回才加；写入在途窗口里 `#inFlightBytes()` 少报整批（评审探针 1460 B 报 0）。
+- **修复**：新增 `#batchInFlightBytes`：`#takeBatch()` 取批时置为 `bytes`；整批 `write()` 返回
+  并记入 `#bytesWritten` 后归零；失败/清队列（`#clearQueue()`，含 `#reportFailure` 与 drain
+  catch）时归零。`#inFlightBytes()` = `#queuedBytes + #batchInFlightBytes + (#bytesWritten - #bytesDurable)`；
+  失败路径仍只保留「已写未 sync」部分。README 与 §1.1 口径同步更新。
+- **修复后探针**（假 fs 用闸门卡住 write，10 行）：
+  ```json
+  {"writesInFlight":1,"accepted":10,"persisted":0,"durable":0,"queuedBytes":0,
+   "bytesQueued":480,"bytesWritten":0,"inFlightBytes":480,"durabilityLag":7}
+  ```
+  flush 后 `inFlightBytes=0`、`durable=10`。
+- **回归用例**：`test/log-durability.test.mjs`「在途批次字节：write 在途且尚未 persisted 时，
+  inFlightBytes 不漏整批」——在 `writesInFlight===1 && linesPersisted===0` 时断言
+  `queuedBytes===0`、`bytesWritten===0`、`inFlightBytes===bytesQueued`；写完后仍等于
+  `bytesQueued`（已写未 sync）；flush 后归零。
+- **变异**：
+  - B1 从 `#inFlightBytes()` 删掉 `#batchInFlightBytes` → **1 红**（正是上述用例）；
+  - 另测「`#inFlightBytes()` 只返回 `#queuedBytes`」→ **3 红**（水位字段、在途批次、fsync 失败）。
+
+### 8.2 阻断 2：「批次预算」用例没有钉住批次预算
+
+- **问题**：原用例只断言常量与最终计数，不观察 write 大小/次数；`#takeBatch()` 一次取空队列
+  （评审 M6）仍 9/9 绿。
+- **修复**：`faultInjectingFs` 记录 `state.writeSizes`（每次 `write(buffer, offset, length, pos)`
+  的 `length`）；用例改为：灌 1000 行（约 1 MiB）→ flush → 断言 `writeSizes.length >= 2`
+  （正常 4 次）、除单行超预算外每次 `length <= MAX_PERSIST_BATCH_BYTES`、所有 write 长度之和
+  等于 `bytesQueued`（切批不丢不重）。本用例行均约 1 KiB，不涉及单行超预算。
+- **修复后探针**：
+  ```json
+  {"maxBudget":262144,"writeSizes":[261998,262108,262108,249676],"writes":4,
+   "maxWrite":262108,"bytesQueued":1035890,"accepted":1000,"durable":1000}
+  ```
+- **变异**：B2 `#takeBatch()` 循环改成一次取空整个队列（保留常量）→ **1 红**（正是批次预算用例）。
+
+### 8.3 非阻断 1：空闲后的周期性 fsync 用例（N1）
+
+- 新增「空闲周期 fsync：不 flush 也会在一个周期后自动 durable 并记下 lastDurableAt」：
+  `fsyncIntervalMs=200`，接纳 8 行 → 等 `linesPersisted===8` → 不调 flush/close，
+  `waitFor(lastDurableAt !== null)` → 断言 `durable===accepted===8`、`lag===0`、
+  `inFlightBytes===0`（该路径只可能由空闲定时器触发 sync）。
+- 变异 N1：删掉定时器空闲分支里的 `void this.#syncNow()` → **2 红**（空闲周期用例 + 时间线
+  用例，后者也靠空闲定时器发起第一次 sync）。
+
+### 8.4 非阻断 2：`#consumeUndurable` 队头扣除顺序用例（N2）
+
+- 新增「时间线从队头扣：两批接纳只 sync 第一批时，lag 按第二批的接纳时刻算」：
+  时钟 T1 接纳第一批 → 等空闲定时器进入被 `syncGate` 卡住的 sync（快照只含第一批）→
+  T2 接纳第二批 → 释放 sync → 只确认第一批后把时钟拨到 T3，断言 `linesDurable===4`、
+  `durabilityLag === T3 - T2 = 400`（不是 `T3 - T1 = 700`）。
+- 变异 N2：`#consumeUndurable` 的 `shift()` 改成 `pop()` → **1 红**（正是该用例）。
+
+### 8.5 非阻断 3–5（已知缺口，不改代码）
+
+- **N3 审计失败时停止新控制**：设计报告:191 的「无法审计时停止接受新的高影响动作」未实现，
+  仅标记失败并拒绝后续日志行；已写入 §7-9，并说明后续需定义高影响动作范围/清除条件/恢复入口。
+- **N4 raw 同步水位**：`host/raw-log.js` 未改，raw 的 `persistedBytes` 不等于已 fsync；
+  已写入 §7-5。
+- **N5 新字段仅内部接口**：`getPersistenceStats` 未被公开动作/MCP/CLI/UI 读取；
+  已写入 §7-4。
+- 另在 §7 补充 `lastDurableAt` 时钟回拨（§7-3）与 `#undurable` 条目数无独立上限（§7-10）。
+
+### 8.6 原 7 组变异在 12 条用例下的复跑
+
+变异注入后逐字节恢复；本轮恢复前后 `host/log-archive.js` SHA256 均为
+`c9c67f5b3d363c8344f88dd910b3d1b11ef9c06e2dda512fb1852878503fe4e3`（全部 12 组一致）。
+
+| 变异 | 结果 | 红点（相对首次的增量用 + 标出） |
+|---|---|---|
+| M1 lag 不增长 | **5 红** | 水位字段、非配置、慢盘增长、fsync 失败 + 时间线 |
+| M2 只报配置 | **9 红** | 原 7 处 + 空闲周期、时间线 |
+| M3 关闭不排空 | **1 红** | 关闭排空与 sync 顺序 |
+| M4 不记最后耐久时间 | **4 红** | 水位字段、关闭顺序、会话接口 + 空闲周期 |
+| M5 在途恒 0 | **4 红** | 水位字段、慢盘增长、fsync 失败 + 在途批次 |
+| M6 sync 等队列排空 | **1 红** | 持续积压安全串行点 |
+| M7 写失败不标记 | **1 红** | 磁盘满 |
+| B1 在途漏整批 | **1 红** | 在途批次字节（本轮新增，阻断 1 回归锁） |
+| B2 批次无预算 | **1 红** | 批次预算（本轮新增，阻断 2 回归锁） |
+| N1 空闲定时器不 sync | **2 红** | 空闲周期 fsync、时间线（本轮新增） |
+| N2 时间线从尾部扣 | **1 红** | 时间线从队头扣（本轮新增） |
+| R7 在途漏「已写未 sync」 | **3 红** | 水位字段、在途批次、fsync 失败 |
+
+### 8.7 返工改动文件与全量
+
+- 改动：`host/log-archive.js`（`#batchInFlightBytes` + `#inFlightBytes`）、`README.md`
+  （`inFlightBytes` 口径补「正在写的一批」）、`test/log-durability.test.mjs`（新增 3 条、
+  批次预算用例改为记录 write 大小/次数、夹具新增 `writeSizes`/`writeGate`/`syncGate`）、
+  本自测记录。未改动作/MCP/CLI/UI/错误码/数据格式。
+- 全量 `npm test`（WSL 导出 `GIT_DIR`/`GIT_WORK_TREE`）：**1820 总 / 1803 过 / 7 红 / 10 跳过**，
+  相对基线 1808/1791/7/10 为 **+12/+12/0/0**；7 红名单逐条不变（ensure-electron ×4、
+  host-composition ×2、intermittent-tools ×1）。定向 `log-durability` 12/12、`log-persist`
+  36/36、`raw-bytes` 28/28。

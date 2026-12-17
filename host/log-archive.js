@@ -623,6 +623,10 @@ export class SessionLogWriter {
   // 头指针积得太多时再整体压缩，避免长会话里数组无限膨胀。
   #queueHead = 0;
   #queuedBytes = 0;
+  // 正在写的那一批字节：`#takeBatch()` 已把它从 `#queuedBytes` 扣掉，而
+  // `#bytesWritten` 要等整批 write 返回才加。没有这个数，`inFlightBytes` 会在
+  // 「批次已取走、write 还没返回」的整个窗口里少报整批（评审阻断 1）。
+  #batchInFlightBytes = 0;
   #draining = false;
   #drainPromise = null;
   #fsyncTimer = null;
@@ -713,9 +717,9 @@ export class SessionLogWriter {
    * - `lastDurableAt`：最近一次成功 fsync 的时钟（`now()`，毫秒）；从未成功过为 null；
    * - `durabilityLag`：**现在**距离「最老一条已接纳但还没 durable 的行」被接纳多少
    *   毫秒；全部 durable 时为 0。它由实际接纳/sync 时刻算出，不读配置；
-   * - `inFlightBytes`：还没确认 durable 的字节 = 写队列里的字节 + 已写进文件但
-   *   还没 fsync 的字节（`bytesWritten - bytesDurable`）。失败后排队中的行被拒/丢弃，
-   *   不再算作在途。
+   * - `inFlightBytes`：还没确认 durable 的字节 = 写队列里的字节 + 正在写的一批
+   *   字节 + 已写进文件但还没 fsync 的字节（`bytesWritten - bytesDurable`）。
+   *   失败后排队中的行被拒/丢弃，不再算作在途。
    *
    * `linesLost` = **这一会话里没能进文件的行数**：已收下但没写成的
    * （`linesAccepted - linesPersisted`）+ 落盘已失败后被拒的（`linesRejected`）。
@@ -755,10 +759,10 @@ export class SessionLogWriter {
     return Math.max(0, Math.floor(this.#now() - oldest.at));
   }
 
-  /** 未确认 durable 的字节：还在队列里的 + 已写进文件但没 sync 的。 */
+  /** 未确认 durable 的字节：队列里的 + 正在写的一批 + 已写进文件但没 sync 的。 */
   #inFlightBytes() {
     const writtenNotDurable = Math.max(0, this.#bytesWritten - this.#bytesDurable);
-    return this.#queuedBytes + writtenNotDurable;
+    return this.#queuedBytes + this.#batchInFlightBytes + writtenNotDurable;
   }
 
   /**
@@ -1047,11 +1051,12 @@ export class SessionLogWriter {
     return this.#queue.length - this.#queueHead;
   }
 
-  /** 清空写队列（失败/退役）：连同字节计数与头指针一起归零。 */
+  /** 清空写队列（失败/退役）：连同字节计数、在途批次与头指针一起归零。 */
   #clearQueue() {
     this.#queue = [];
     this.#queueHead = 0;
     this.#queuedBytes = 0;
+    this.#batchInFlightBytes = 0;
   }
 
   /**
@@ -1077,6 +1082,7 @@ export class SessionLogWriter {
     const batch = this.#queue.slice(start, end);
     this.#queueHead = end;
     this.#queuedBytes = Math.max(0, this.#queuedBytes - bytes);
+    this.#batchInFlightBytes = bytes;
     if (this.#queueHead >= this.#queue.length) {
       this.#queue = [];
       this.#queueHead = 0;
@@ -1120,6 +1126,8 @@ export class SessionLogWriter {
           this.#writePosition += buffer.length;
           this.#linesPersisted += batch.length;
           this.#bytesWritten += buffer.length;
+          // 整批已进文件：字节从「正在写」转入「已写未 sync」（#bytesWritten）。
+          this.#batchInFlightBytes = 0;
           this.#dirty = true;
           this.#maybeReleaseBackpressure();
           // 排队列还没排空时也要先把「到点 sync」的定时器挂上：否则持续积压下
