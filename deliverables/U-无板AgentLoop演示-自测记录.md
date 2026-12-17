@@ -5,13 +5,14 @@
 - 并入 main（均无冲突）：
   - 阶段 1B `84fb9be` → merge `497bfde`
   - 阶段 2A `0f4723c`（执行期间 main 再次前进，阶段 2A F4/F5）→ merge `bb40f24`
+- 说明：交付时 main 已再次前进到 `174b45f`（阶段 2B F6 持久化水位），不在本次合并/对照范围；2B 未改 `app/services.mjs` 的 `transportFactory` 既有注入点，后续可再单独并入验证。
 - 代码 HEAD（合并后）：`bb40f24`；本记录与重新生成的 HTML 在后续提交中，最终 HEAD 见交回信息
 - 基线：`503d1cd`（阶段 1A 已并入；任务卡记录全量 1786/1769/7/10）
 - 环境：WSL2 Linux 6.18、Node `v24.15.0`、仓库自带 `node_modules`；无 NUCLEO、无在线串口、无探针/调试器、未启动 Skylight
 - 产物：
   - `deliverables/U-无板AgentLoop演示-任务日志.html`（自包含单文件，生成物）
   - `demo/agent-loop/`（虚拟板、公开面客户端、故事、报告生成器、入口、README）
-- 结论：九个故事步骤全部经真实 HTTP 公开面完成；并入 1B/2A 后两次隔离复跑指纹与合并前一致；演示不进入 `test/*.test.mjs` glob；与当前 main `0f4723c` 对照未新增测试失败（详见第 6 节）。
+- 结论：九个故事步骤全部经真实 HTTP 公开面完成；并入 1B/2A 后两次隔离复跑指纹与合并前一致；演示不进入 `test/*.test.mjs` glob；与合并时 main `0f4723c` 对照未新增测试失败（详见第 6 节）。
 
 ## 1. 交付物与复跑
 
@@ -136,16 +137,16 @@ logs/891a5924453e44da/serial-log-2/{lines.ndjson.gz,lines.ndjson.gz.index.json,m
 
 `test` glob 仍是 `node --test --test-isolation=none "test/*.test.mjs"`；`demo/agent-loop/` 下没有任何 `*.test.mjs`，不会被加载。`git status` 未修改 `test/`。
 
-本机环境为 WSL2 + Node v24.15.0。任务卡记录的 1786/1769/7/10 属于 `503d1cd` 快照；本次并入的 main 已增加 1B/2A 测试，因此以当前 main 为基准对照。为避免 Orca 当前 worktree 的 `.git` 文件（指向 `C:/...` 的 Windows 路径）额外干扰，使用干净 worktree 对照；两棵 worktree 共用同一份 `node_modules`、同一个 Node 版本。
+本机环境为 WSL2 + Node v24.15.0。任务卡记录的 1786/1769/7/10 属于 `503d1cd` 快照；本次并入的 main 已增加 1B/2A 测试，因此以合并时 main 为基准对照。为避免 Orca 当前 worktree 的 `.git` 文件（指向 `C:/...` 的 Windows 路径）额外干扰，使用干净 worktree 对照；两棵 worktree 共用同一份 `node_modules`、同一个 Node 版本。
 
 | 代码 | tests | pass | fail | skipped | todo | 备注 |
 |---|---|---|---|---|---|---|
 | 中间基线 `84fb9be`（1B，干净 worktree） | 1808 | 1791 | 12 | 5 | 0 | 失败集合见下 |
 | 合并 1B 后 `497bfde` | 1808 | 1791 | 12 | 5 | 0 | 与 84fb9be 失败集合逐条一致 |
-| 当前 main `0f4723c`（2A，干净 worktree） | 1820 | 1803 | 12 | 5 | 0 | 失败集合见下 |
+| 合并时 main `0f4723c`（2A，干净 worktree） | 1820 | 1803 | 12 | 5 | 0 | 失败集合见下 |
 | 合并 2A 后 `bb40f24` | 1820 | 1803 | 12 | 5 | 0 | 与 0f4723c 失败集合逐条一致；未新增失败 |
 
-失败集合（main `0f4723c` 与合并后 `bb40f24` 完全相同）：
+失败集合（合并时 main `0f4723c` 与合并后 `bb40f24` 完全相同）：
 
 1. 真实 Electron 用例 5 个（`real Electron: ...`）；
 2. electron 版本/重装用例 4 个（`版本一致...`、`dist/version...`、`已装 45.7.0...`、`重装后版本仍不对...`）；
@@ -158,6 +159,8 @@ logs/891a5924453e44da/serial-log-2/{lines.ndjson.gz,lines.ndjson.gz.index.json,m
 `git diff 0f4723c -- test` 为空：本分支没有改动测试文件；`test/*.test.mjs` 的 163 个文件全部来自 main。`demo/agent-loop/` 下没有任何 `*.test.mjs`，不会被 glob 加载。
 
 Orca 当前 worktree 直接跑 `npm test` 仍会因 `.git` 指向 Windows 路径额外失败 `.gitattributes` 用例；因此上表使用干净 worktree 对照。当前 worktree 的结果不作基线。
+
+交付时 main 已前进到 `174b45f`（阶段 2B F6：host/log-archive.js、host/serial-session.js 与持久化水位测试）。2B 不在本次合并范围；它没有改 `app/services.mjs` 的注入点，但改了 demo 用到的日志/raw 子系统，后续如需把 demo 分支跟到 2B，应重新跑本记录第 3 节的两跑与第 6 节的全量对照。
 
 ## 7. 未验证项与边界
 
