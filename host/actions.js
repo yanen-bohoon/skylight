@@ -68,7 +68,7 @@ import { lineEventOf, PRESENCE_EVENT_TYPES } from './serial-event.js';
 import { checkTransition, closingState } from './session-state.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
-import { entryVisible, GLOBAL_SCOPE, resolveProjectKey } from './project-scope.js';
+import { entryVisible, resolveProjectKey } from './project-scope.js';
 import { decodeWriteData } from './write-data.js';
 import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
 import { TOKEN_LENGTH } from './client-registry.js';
@@ -85,6 +85,8 @@ import {
 // 批次 1A：Host 内部动作（devices.*/runs.*）。它们不在 41 个公开动作里，也不进 MCP；
 // 只经 dispatchInternal 走同一套令牌/参数/信封管线。
 import { INTERNAL_ACTION_PARAMS, INTERNAL_ROWS } from './device-actions.js';
+// F7：能力声明装配表。驱动声明参数表与处理器，本文件只把行挂到 protocol.js 的名字上。
+import { DRIVER_REGISTRY } from './driver-catalog.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -646,7 +648,6 @@ const P_SSH_ARCHIVE_NOW = {
 };
 
 // F 表：字段名照抄已删除的旧扁平 RPC（`host/rpc.js`）的 validate*Payload。
-const P_PORTS_LIST = {};
 const P_SSH_PROFILES_LIST = {
   projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
 };
@@ -752,8 +753,21 @@ const ROWS_LOGS = [
   { P: P_SSH_ARCHIVE_NOW, needsObject: true, run: runSshArchiveNow },
 ];
 
+/**
+ * 能力声明提供的动作行（F7）：`P` 与 `run` 都来自 `host/drivers/` 的 `defineCapability`，
+ * 本文件只负责把行挂到 `protocol.js` 的动作名上。声明缺席或名字对不上就在模块加载期
+ * 抛错——不会让一个动作悄悄落到 `host/internal`。
+ */
+const capabilityRow = (action) => {
+  const row = DRIVER_REGISTRY.actionRowFor(action);
+  if (row === null) throw new TypeError(`host/actions.js: 能力声明里没有动作 ${action} 的登记行`);
+  if (row.action !== action) throw new TypeError(`host/actions.js: 能力声明的动作 ${row.action} 与登记名 ${action} 不一致`);
+  return row;
+};
+
 const ROWS_RETIRED = [
-  { P: P_PORTS_LIST, needsObject: true, run: runPortsList },
+  // F7 迁移：端口列表改由 `host/drivers/serial-port-catalog.js` 的能力声明提供。
+  capabilityRow(ACTION_NAMES.RETIRED[0]),
   { P: P_SSH_PROFILES_LIST, needsObject: true, run: runProfilesList },
   { P: P_SSH_PROFILES_CREATE, needsObject: true, run: (ctx) => profileCall(ctx, 'create', 'profile') },
   { P: P_SSH_PROFILES_UPDATE, needsObject: true, run: (ctx) => profileCall(ctx, 'update', 'profile') },
@@ -835,7 +849,6 @@ const HANDLER_NAMES = Object.freeze({
   runLogsPrune,
   runSshArchiveGet,
   runSshArchiveNow,
-  runPortsList,
   runGuardGet,
   runGuardSet,
 });
@@ -1787,38 +1800,6 @@ async function runSshArchiveNow(ctx) {
     // 存档失败只认 ssh/ 一族：别的码是宿主自己的，报出来会误导成传输问题。
     return failure(serviceErrorCode(error, 'ssh/archive-failed', ERROR_CODE_FAMILIES.ssh), errorMessage(error));
   }
-}
-
-/**
- * `ports.list`（§4.4 F）：`inUse` 判据不变——只有真正占着端口的四种状态才算。
- *
- * **为什么这里读全机**（评审复核项 2，记录在案）：`inUse` 回答的是"这个 COM 口现在被**本机**
- * 的哪个会话占着"，是物理事实；另外 `serial.open` 的 `session/already-active` 判定本来也是
- * 全机的（`host/serial-service.js` 的 `open` 用 `GLOBAL_SCOPE` 查占口）。而端口列表本身是
- * 主机硬件清单、不含任何会话内容——所以这里返回的只有 `{path, inUse}`，不夹带项目、名字或
- * 端点；调用方拿不到别的项目的任何东西，**不构成越权**。会话内容（`sessions.list`、
- * `host.status`、`logs.*`）仍一律用令牌现取的作用域。
- */
-async function runPortsList(ctx) {
-  const catalog = ctx.services.catalog;
-  if (catalog === null || typeof catalog?.list !== 'function') return failure('port/list-failed', 'No port catalog is available');
-  let ports;
-  try {
-    ports = await catalog.list({ signal: ctx.signal, peer: null });
-  } catch (error) {
-    // 列端口失败是领域失败，不是 host/internal（旧扁平 RPC 的 `port/list-failed`）。
-    return failure('port/list-failed', errorMessage(error));
-  }
-  const holdingStates = new Set(['connected', 'connecting', 'flashing', 'resuming']);
-  const sessions = typeof ctx.services.sessions?.listSessions === 'function'
-    ? ctx.services.sessions.listSessions({ scope: GLOBAL_SCOPE })
-    : [];
-  const busy = new Set();
-  for (const info of Array.isArray(sessions) ? sessions : []) {
-    if (info?.transport === 'ssh' || !holdingStates.has(info?.state)) continue;
-    if (typeof info.path === 'string' && info.path !== '') busy.add(info.path);
-  }
-  return ok({ ports: (Array.isArray(ports) ? ports : []).map((port) => ({ ...port, inUse: busy.has(port.path) })) });
 }
 
 /** `ssh.guard.get`（§4.4 F）：守卫快照原样。 */
