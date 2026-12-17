@@ -420,6 +420,23 @@ test('tools: the v0 limitation paragraph is gone from every description', () => 
   assert.match(waitDesc, /never the call time/);
 });
 
+test('tools: description budget stays compressed (≤1200 chars each, TOOLS JSON ≤12KB)', () => {
+  // 防反弹：每个接入的 agent 会话都要为 tools/list 付一次上下文成本。阈值按本卡压缩后的
+  // 实测量（最长 887 字符、JSON 11791 字节）留余量；长流程与完整字段在 docs/MCP-TOOLS.md。
+  // 工具名集合与 required 的契约断言由上面的「exactly 12 names」和「required arrays」两条复用，不在这里重复。
+  const over = face.TOOLS.filter((tool) => tool.description.length > 1200);
+  assert.deepEqual(
+    over.map((tool) => `${tool.name}:${tool.description.length}`),
+    [],
+    '每个工具描述必须 ≤1200 字符',
+  );
+  for (const tool of face.TOOLS) {
+    assert.ok(tool.description.trim().length > 0, `${tool.name} 必须有描述`);
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(face.TOOLS));
+  assert.ok(bytes <= 12 * 1024, `tools/list 的 JSON 为 ${bytes} 字节，超过 12KB 预算`);
+});
+
 test('map: each tool maps to the frozen host action', () => {
   const expected = {
     serial_status: 'host.status',

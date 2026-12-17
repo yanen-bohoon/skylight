@@ -1,0 +1,667 @@
+# MCP 工具面：12 个工具的参数、返回与错误码
+
+本文是 MCP 工具面的**说明文档**。工具名、参数名、必填、枚举与默认值的唯一契约仍在
+`host/mcp-face.js` 的 `TOOLS` 表；本文只把工具描述里放不下的长流程、完整字段与错误码集中到一处，
+不改变任何 schema。每条工具描述只保留「一句话职责 + 关键限制 + 一个最小示例」，完整细节在这里。
+
+- MCP 协议版本：`2024-11-05` / `2025-03-26` / `2025-06-18`（初始化时回落到最新）
+- `SERVER_INFO`：`{ name: "skylight", version: MCP_SERVER_VERSION }`（当前 0.3.0）
+- 工具面共 12 个工具，顺序即 `tools/list` 顺序
+- stdio 代理（`mcp/proxy.mjs`）与主机 `POST /mcp` 交出同一份 `TOOLS`
+
+## 目录
+
+1. [通用约定](#通用约定)
+2. [工具总览](#工具总览)
+3. [工具详解](#工具详解)
+   - [serial_status](#serial_status)
+   - [serial_list](#serial_list)
+   - [serial_open](#serial_open)
+   - [serial_write](#serial_write)
+   - [serial_read](#serial_read)
+   - [serial_close](#serial_close)
+   - [ssh_open](#ssh_open)
+   - [ssh_exec](#ssh_exec)
+   - [ssh_close](#ssh_close)
+   - [serial_flash](#serial_flash)
+   - [serial_wait](#serial_wait)
+   - [serial_raw_read](#serial_raw_read)
+4. [典型流程](#典型流程)
+5. [错误码总表](#错误码总表)
+
+## 通用约定
+
+### 显式 `project`
+
+每个工具都**必填** `project`（字符串）：调用方要操作的项目键。Host 按**字面比较**，不做路径规范化、
+不做大小写折叠、不做 `~`/相对路径展开；同一个项目在面板、`serial_list` 和工具调用里必须是同一个字符串。
+stdio 代理拿它去换项目级令牌，主机再用令牌绑定关系校验，`project` 不匹配或缺失会被拒。
+
+以下规则对所有工具一致：
+
+- `project` 是 `inputSchema.properties` 的第一项，也是 `required` 的第一项。
+- 空串、纯空白、超长（>512）、`__proto__` / `constructor` / `prototype` 等保留键会被工具层拒绝。
+- 身份字段 `projectKey` / `agent` / `scope` **不是**工具参数；即使传了也不会透传到 `/rpc`。
+
+### 游标
+
+`serial_read.cursor` 与 `serial_read.nextCursor` 是**不透明**的行游标：把上一次的 `nextCursor`
+原样作为下一次的 `cursor` 传回，只取新行；不要解析、比较或用其它工具的游标代替。
+`serial_wait.afterCursor` 是另一套 presence 事件游标，只能来自 `serial_wait` 的 `event.cursor`。
+
+### 返回与错误信封
+
+成功时 `content[0].text` 是 JSON：
+
+```json
+{ "ok": true, "...": "工具各自的结果字段" }
+```
+
+失败时同一位置是：
+
+```json
+{ "ok": false, "error": { "code": "session/not-found", "message": "...", "details": { } } }
+```
+
+同时 MCP 结果带 `isError: true`。`details` 只在存在时出现。工具层参数校验失败统一用
+`tool/invalid-arguments`；未知工具是 JSON-RPC `-32602`，未知方法是 `-32601`。
+
+### Host 未运行
+
+`serial_status` 等调用在 Host 未运行时返回 `isError`，错误码 `host-not-running`。
+stdio 代理可能**自动拉起一次** Host；拉起失败对外统一为 `host-launch-failed`
+（主机内部的 `host/start-failed`、`host/start-timeout` 都映射到它）。令牌不对是
+`host-unauthorized`。如果看到 `host-launch-failed`，应告知用户并等待决定，不要反复重试。
+
+### 错误码映射
+
+MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
+
+| 主机码 | MCP 面码 |
+|---|---|
+| `host/start-failed` | `host-launch-failed` |
+| `host/start-timeout` | `host-launch-failed` |
+| `host/unauthorized` | `host-unauthorized` |
+
+其余主机域码（`session/*`、`port/*`、`device/*`、`ssh/*`、`terminal/*`、`flash/*`、`logs/*`、
+`tool/*`）原样透传。
+
+## 工具总览
+
+| 工具 | 主机动作 | 职责 | 写操作 |
+|---|---|---|---|
+| `serial_status` | `host.status` | 宿主状态 + 本项目会话列表 | 否 |
+| `serial_list` | `sessions.list` | 本项目串口/SSH 会话列表 | 否 |
+| `serial_open` | `serial.open` | 打开串口会话（与人类面板共享） | 是 |
+| `serial_write` | `serial.write` | 向串口会话写文本 | 是 |
+| `serial_read` | `serial.read` | 按游标读行 + `events` + `raw` 摘要 | 否 |
+| `serial_close` | `sessions.close` | 关闭串口会话并交还端口 | 是 |
+| `ssh_open` | `ssh.open` | 打开 SSH 登录终端会话 | 是 |
+| `ssh_exec` | `ssh.exec` | 在 SSH 会话里执行一条命令 | 是 |
+| `ssh_close` | `sessions.close` | 关闭 SSH 会话 | 是 |
+| `serial_flash` | `serial.flash` | probe / plan / flash / erase | 是 |
+| `serial_wait` | `serial.wait` | 等既有串口会话的 presence 事件 | 否 |
+| `serial_raw_read` | `serial.raw.read` | 按文件偏移分页读原始 RX 字节 | 否 |
+
+所有工具都只操作 **Host 会话**，与人类面板共享同一份会话、日志与端口；**永不打开第二个 COM 句柄**。
+
+## 工具详解
+
+### serial_status
+
+报告 Host 是否在运行，以及本项目持有的串口/SSH 会话。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `project` | string | 是 | 项目键，逐字匹配 |
+
+**返回**
+
+```json
+{
+  "ok": true,
+  "host": {
+    "state": "running",
+    "pid": 12345,
+    "startedAt": 1730000000000,
+    "protocol": 2,
+    "version": "0.4.0",
+    "shell": { "attached": true, "pid": 23456, "windowOpen": true }
+  },
+  "sessions": [ { "id": "serial-1", "sessionType": "serial", "kind": "native", "...": "会话投影" } ]
+}
+```
+
+**错误**：`host-not-running`、`host-launch-failed`、`host-unauthorized`、`session/scope-required`。
+
+**示例**
+
+```json
+serial_status({ "project": "demo" })
+```
+
+### serial_list
+
+列出本项目的串口与 SSH 会话（与人类面板看到的一致）。想复用已有会话时，从这里取 `sessionId`，
+不要重新打开端口。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `project` | string | 是 | 项目键，逐字匹配 |
+
+**返回**
+
+```json
+{ "ok": true, "projectKey": "demo", "sessions": [ { "id": "serial-1", "active": true, "...": "..." } ] }
+```
+
+`projectKey` 是令牌实际绑定的项目；壳的全局令牌下为 `null`。
+
+**错误**：`session/list-failed`、`session/scope-required`。
+
+**示例**
+
+```json
+serial_list({ "project": "demo" })
+```
+
+### serial_open
+
+把串口打开为 Host 会话，与人类面板共享同一个句柄。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `project` | string | 是 | — | 项目键，逐字匹配 |
+| `port` | string | 条件 | — | 端口路径，如 `"COM3"`；`strict` 会话必填，`intermittent` 可省略 |
+| `baudRate` | integer | 是 | — | 波特率，如 `115200` |
+| `dataBits` | integer | 否 | 8 | 枚举 `5/6/7/8` |
+| `stopBits` | integer | 否 | 1 | 枚举 `1/2` |
+| `parity` | string | 否 | `"none"` | 枚举 `none/even/odd/mark/space` |
+| `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符；省略用默认名 |
+| `presencePolicy` | string | 否 | `"strict"` | `"strict"` 或 `"intermittent"` |
+| `stableId` | string | 条件 | — | 稳定设备身份；`presencePolicy` 为 `"intermittent"` 时必填 |
+
+**返回**
+
+```json
+{ "ok": true, "session": { "id": "serial-1", "sessionType": "serial", "path": "COM3", "...": "..." }, "warnings": [] }
+```
+
+`warnings` 在本版本恒为 `[]`（字段不消失，`warnings.length === 0` 表示参数已生效）。
+
+**错误**：`port/busy`、`port/not-found`、`device/offline`、`device/ambiguous`、
+`session/open-failed`、`session/validation-failed`。
+
+**示例**
+
+```json
+serial_open({ "project": "demo", "port": "COM3", "baudRate": 115200 })
+serial_open({ "project": "demo", "baudRate": 115200, "presencePolicy": "intermittent", "stableId": "USB\\VID_303A&PID_1001\\X" })
+```
+
+### serial_write
+
+向已打开的串口会话写文本；人类面板会看到这条 agent 输入。CR/LF 由调用方自己拼。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `project` | string | 是 | 项目键，逐字匹配 |
+| `sessionId` | string | 是 | `serial_open` 返回的会话 id |
+| `text` | string | 是 | 要写的 UTF-8 文本，如 `"help\r\n"` |
+
+**返回**
+
+```json
+{ "ok": true, "sessionId": "serial-1", "bytesWritten": 6 }
+```
+
+**错误**：`session/not-found`、`session/validation-failed`、`session/write-failed`。
+
+**示例**
+
+```json
+serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
+```
+
+### serial_read
+
+按不透明游标读取会话行；返回文本、归一化事件与原始字节摘要。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `project` | string | 是 | — | 项目键，逐字匹配 |
+| `sessionId` | string | 是 | — | 会话 id |
+| `cursor` | integer | 否 | — | 上一次的 `nextCursor`；省略表示读取全部保留行 |
+| `maxBytes` | integer | 否 | 8192 | 整行字节预算，1..1048576 |
+| `maxLines` | integer | 否 | — | 最多返回行数（>0），先于 `maxBytes` 生效 |
+| `waitMs` | integer | 否 | 0 | 无新行时最多等待多久，0..30000 |
+| `include` | string | 否 | `"both"` | `"both"` / `"text"` / `"events"` |
+
+`maxBytes` 按整行预算（换行计入）：从第一行起返回完整行，下一行会超预算就停；**第一行自身超预算**时
+按 UTF-8 边界截断该行并标 `truncated: true`，保证调用方拿到一行且游标前进。
+
+**返回**
+
+```json
+{
+  "ok": true,
+  "text": "line1\nline2",
+  "nextCursor": 43,
+  "lineCount": 2,
+  "totalLines": 42,
+  "dropped": 0,
+  "events": [
+    { "cursor": 42, "timestamp": "2025-03-10T08:00:00.000Z", "hostTime": 1741593600000, "clock": "host",
+      "kind": "rx", "port": "COM3", "source": "device", "text": "line2" }
+  ],
+  "raw": { "available": true, "fileRef": "raw://serial-1/raw.bin", "streamBytes": 0, "persistedBytes": 0,
+           "lostBytes": 0, "lostChunks": 0, "gaps": [] }
+}
+```
+
+- `events.length === lineCount`；`events[].cursor` 是绝对行游标。
+- `kind`：`rx` / `tx` / `flash` / `online` / `offline` / `ambiguous` / `suspended` / `event`。
+- `raw` 不可用时只有 `{ "available": false, "reason": "..." }`。
+- `include: "text"` 去掉 `events`；`include: "events"` 去掉顶层 `text`（`events[].text` 仍带每行文本）；
+  缺省 `"both"` 与旧回包逐字节相同。
+
+**错误**：`session/not-found`、`session/validation-failed`、`session/cursor-expired`、
+`session/closed`、`session/aborted`。
+
+**示例**
+
+```json
+serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 0, "maxLines": 100 })
+```
+
+### serial_close
+
+关闭串口会话并把端口交还系统。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `project` | string | 是 | 项目键，逐字匹配 |
+| `sessionId` | string | 是 | 会话 id |
+
+**返回**
+
+```json
+{ "ok": true, "sessionId": "serial-1", "closed": true }
+```
+
+**错误**：`session/not-found`、`session/validation-failed`、`session/close-timeout`。
+
+**示例**
+
+```json
+serial_close({ "project": "demo", "sessionId": "serial-1" })
+```
+
+### ssh_open
+
+把 SSH 登录终端打开为 Host 会话，与人类面板共享。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `project` | string | 是 | — | 项目键，逐字匹配 |
+| `host` | string | 是 | — | 主机名或 IP |
+| `port` | integer | 否 | 22 | SSH 端口 |
+| `username` | string | 是 | — | 远端用户 |
+| `keyPath` | string | 否 | — | 身份文件；省略时用 Host 托管密钥 |
+| `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符 |
+
+**返回**
+
+```json
+{ "ok": true, "session": { "id": "ssh-1", "sessionType": "ssh", "host": "10.0.0.5", "...": "..." } }
+```
+
+**错误**：`ssh/auth-failed`、`ssh/identity-file-failed`、`ssh/terminal-open-failed`、
+`session/validation-failed`。
+
+**示例**
+
+```json
+ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath": "C:\\keys\\id_ed25519" })
+```
+
+### ssh_exec
+
+在已打开的 SSH 会话里执行一条命令，返回命令区间的屏幕文本与退出状态。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `project` | string | 是 | 项目键，逐字匹配 |
+| `sessionId` | string | 是 | SSH 会话 id |
+| `command` | string | 是 | 一行远端命令 |
+| `timeoutMs` | integer | 否 | 命令超时毫秒数 |
+
+**返回**
+
+```json
+{
+  "ok": true,
+  "stdout": "Linux dev 6.1.0 ...",
+  "stderr": "",
+  "exitCode": 0,
+  "exitCodeKnown": true,
+  "completion": { "...": "完成判定细节" },
+  "screen": { "cols": 80, "rows": 24, "lines": ["..."], "...": "有界屏幕快照" }
+}
+```
+
+命令在 PTY 里运行，stderr 合并进 stdout，因此 `stderr` **恒为空字符串**；`exitCode` 是整数或 `null`，
+`exitCodeKnown` 说明退出码是否可判定。
+
+**错误**：`session/not-found`、`ssh/exec-failed`、`terminal/command-blocked`（命令守卫命中）、
+`session/validation-failed`。
+
+**示例**
+
+```json
+ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
+```
+
+### ssh_close
+
+关闭 SSH 终端会话。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `project` | string | 是 | 项目键，逐字匹配 |
+| `sessionId` | string | 是 | SSH 会话 id |
+
+**返回**
+
+```json
+{ "ok": true, "sessionId": "ssh-1", "closed": true }
+```
+
+**错误**：`session/not-found`、`session/validation-failed`、`session/close-timeout`。
+
+**示例**
+
+```json
+ssh_close({ "project": "demo", "sessionId": "ssh-1" })
+```
+
+### serial_flash
+
+通过 Host 共享串口会话烧录 ESP32。参数**原样直传**动作层；字段级契约在
+`host/flash-parameters.js`。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `project` | string | 是 | — | 项目键，逐字匹配 |
+| `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` |
+| `portPath` | string | 否 | 活动会话路径 | 串口路径，如 `"COM7"` |
+| `firmwarePath` | string | 条件 | — | 固件路径；`plan` / `flash` 必填 |
+| `offset` | string | 条件 | — | 显式烧录偏移（如 `"0x10000"`）；`plan` / `flash` 必填，**从不推断** |
+| `expectedChip` | string | 否 | — | 期望的 esptool 芯片名，如 `esp32s3`；提供时做不匹配检查 |
+| `baudRate` | integer | 否 | 115200 | esptool 使用的波特率 |
+| `verify` | boolean | 否 | `true` | `false` 时给 esptool 传 `--no-verify`，结果 `verification: "skipped"` |
+| `timeoutMs` | integer | 否 | 60000 | 进程最长运行时间 |
+| `waitForDeviceMs` | integer | 否 | 0 | 离线间歇设备最多等待多久上线；0 立即以 `device/offline` 失败 |
+
+**动作**
+
+- `probe`：探测芯片（不断电、不写 flash）。
+- `plan`：校验固件/端口/芯片/偏移并生成烧录计划，不写设备。
+- `flash`：把**一个 raw `.bin`** 写入显式偏移。`.elf` / `.hex`、分区合并、偏移推断都不支持。
+- `erase`：擦除 flash。
+
+烧录期间共享会话被**挂起**（presence 变 `suspended`），esptool 输出写回同一份日志；结束后**恢复**原会话，
+日志行与游标保持连续。没有独立的 Host 复位选项：esptool 默认的复位行为生效，然后 Host 重新打开会话。
+
+**返回（按动作）**
+
+`probe`：
+
+```json
+{ "ok": true, "action": "probe", "port": "COM19", "chip": "esp32", "mac": "...", "flashSize": "...",
+  "exitCode": 0, "stdout": "...", "stderr": "...", "outputTruncated": false }
+```
+
+`plan`：`{ ok:true, action:"plan", firmwarePath, firmware:{path,size,sha256}, size, sha256, hash,
+firmwareSize, firmwareHash, port, chip, baudRate, offset, verify, command:{command,args}, commandPreview }`
+
+`flash` / `erase`：`{ ok:true, action, plan, port, exitCode, durationMs,
+verification: "passed" | "skipped" | null, stdout, stderr, outputTruncated }`
+
+`serial_flash` 的成功结果是工具级对象（`{ok:true, ...}`），不会被包进 `value`。
+
+**错误**：`flash/firmware-missing`、`flash/invalid-plan`、`flash/esptool-missing`、
+`flash/timeout`、`flash/aborted`、`flash/probe-failed`、`flash/write-failed`、`flash/device-lost`、
+`flash/port-busy`、`device/offline`、`session/not-found`。
+
+**示例**
+
+```json
+serial_flash({ "project": "demo", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+```
+
+### serial_wait
+
+等待**既有**串口会话的 presence 事件（`online` / `offline` / `ambiguous` / `suspended`）。
+它等的是 presence 迁移，不是日志行；**从不创建会话、从不打开端口**。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `project` | string | 是 | — | 项目键，逐字匹配 |
+| `sessionId` | string | 二选一 | — | 目标会话 id |
+| `stableId` | string | 二选一 | — | 目标设备的稳定 id（只找既有会话） |
+| `event` | string | 否 | `"online"` | 等待的 presence 事件 |
+| `afterCursor` | integer | 否 | — | presence 事件游标（来自 `event.cursor`），≥0 |
+| `timeoutMs` | integer | 否 | 30000 | 1..60000 |
+
+`sessionId` 与 `stableId` **必须正好提供一个**。设备可能还没有会话时，先调用
+`serial_open({ presencePolicy:"intermittent", stableId, baudRate })` 建立间歇会话，再 `serial_wait`。
+
+**返回（三种成功结局）**
+
+`status:"current"`（省略 `afterCursor` 且当前 presence 已匹配，立即返回，无 `event`）：
+
+```json
+{ "ok": true, "status": "current", "observedAt": "2025-03-10T08:00:00.000Z", "elapsedMs": 0,
+  "state": "connected", "presence": "online", "session": { "...": "..." } }
+```
+
+`status:"event"`（真实的 presence 迁移）：
+
+```json
+{ "ok": true, "status": "event",
+  "event": { "cursor": 7, "type": "online", "timestamp": "2025-03-10T08:00:01.000Z", "hostTime": 1741593601000,
+             "clock": "host", "port": "COM19", "state": "connected", "presence": "online", "reason": null,
+             "lineCursor": 42 },
+  "elapsedMs": 1820, "session": { "...": "..." } }
+```
+
+`status:"timeout"`：
+
+```json
+{ "ok": true, "status": "timeout", "timeout": true, "elapsedMs": 30000,
+  "state": "waiting-device", "presence": "offline", "session": { "...": "..." } }
+```
+
+- `status:"current"` 的 `observedAt` 是本次调用的 Host 观测时刻，不是事件时间；不伪造 `event`。
+- `status:"event"` 的 `event.timestamp` 是记录到的迁移时间，**不是调用时间**。
+- `afterCursor` 只接受 `serial_wait` 的 `event.cursor`，**不要**传 `serial_read.nextCursor`（不同游标空间）。
+
+**错误**：`session/closed`（`details.status:"session-closed"`）、`session/not-found`、
+`device/ambiguous`、`session/aborted`、`session/cursor-expired`、`session/validation-failed`。
+
+**示例**
+
+```json
+serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "online", "afterCursor": 6, "timeoutMs": 30000 })
+```
+
+### serial_raw_read
+
+按页读取串口会话捕获的原始 RX 字节（`transport.onData` 原样块，不解码、不拆行，**不含 TX**），
+默认以 base64 返回。
+
+**参数**
+
+| 名字 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `project` | string | 是 | — | 项目键，逐字匹配 |
+| `sessionId` | string | 是 | — | 会话 id（活跃或已关闭都可） |
+| `byteOffset` | integer | 否 | 0 | `raw.bin` 的**文件偏移**（不是逻辑流偏移） |
+| `maxBytes` | integer | 否 | 65536 | 1..1048576 |
+| `mode` | string | 否 | `"base64"` | `"base64"` 或 `"file"` |
+
+**返回（默认 `mode:"base64"`）**
+
+```json
+{ "ok": true, "sessionId": "serial-1", "fileRef": "raw://serial-1/raw.bin",
+  "byteOffset": 0, "bytes": "<base64>", "byteLength": 1024, "nextOffset": 1024, "eof": false,
+  "streamBytes": 4096, "persistedBytes": 2048, "lostBytes": 0, "lostChunks": 0, "gaps": [] }
+```
+
+- `byteOffset` 是 `raw.bin` 的文件偏移；从 0 开始，用 `nextOffset` 翻页直到 `eof: true`。
+- `gaps` 是逻辑流里从未落盘的区间（`{streamOffset, bytes}`），因此返回字节可能短于覆盖的流范围。
+- `fileRef` 不透明，不要把它变成宿主路径。
+
+**返回（显式 `mode:"file"`）**
+
+```json
+{ "ok": true, "sessionId": "serial-1", "mode": "file", "fileRef": "raw://serial-1/raw.bin",
+  "streamBytes": 4096, "persistedBytes": 2048, "lostBytes": 0, "lostChunks": 0, "gaps": [],
+  "paths": { "rawBin": "<宿主绝对路径>", "rawIndex": "<宿主绝对路径>", "rawMeta": "<宿主绝对路径>" } }
+```
+
+`mode:"file"` 不返回 base64 字节，只返回 `raw.bin`、`raw.index.ndjson`、`raw.meta.json` 的宿主本地
+绝对路径，供**本地 agent**直接读文件。宿主路径只在这种显式模式下出现；缺省响应和所有错误都绝不包含
+宿主路径。客户端不能传路径：会话只按项目作用域解析。
+
+**错误**：`session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`、
+`session/log-archive-unavailable`、`session/validation-failed`。
+
+**示例**
+
+```json
+serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
+```
+
+## 典型流程
+
+### 串口 open → write → read → close
+
+```json
+serial_status({ "project": "demo" })
+serial_open({ "project": "demo", "port": "COM3", "baudRate": 115200 })
+serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
+serial_read({ "project": "demo", "sessionId": "serial-1", "waitMs": 1000 })
+serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 43 })
+serial_close({ "project": "demo", "sessionId": "serial-1" })
+```
+
+每一步的失败都以 `{ok:false, error:{code,...}}` + `isError:true` 返回；`session/not-found` 通常表示
+会话已关闭或不属于本项目。
+
+### 间歇设备：先建会话，再等 presence
+
+```json
+serial_open({ "project": "demo", "baudRate": 115200, "presencePolicy": "intermittent", "stableId": "USB\\VID_303A&PID_1001\\X" })
+serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event": "online" })
+serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "offline", "afterCursor": 6 })
+```
+
+`serial_wait` 本身不会打开端口；设备掉线/回来时串口会话保持原 id、日志与游标。
+
+### SSH open → exec → close
+
+```json
+ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath": "C:\\keys\\id_ed25519" })
+ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
+ssh_close({ "project": "demo", "sessionId": "ssh-1" })
+```
+
+### 烧录 probe → plan → flash
+
+```json
+serial_flash({ "project": "demo", "action": "probe" })
+serial_flash({ "project": "demo", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+```
+
+### 原始字节分页
+
+```json
+serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 0 })
+serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
+serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 65536, "maxBytes": 65536 })
+```
+
+循环到 `eof: true` 为止；需要直接读文件的本地 agent 用 `mode:"file"` 取 `paths`。
+
+## 错误码总表
+
+下表按错误码前缀分组。工具层参数错误（缺 `project`、类型不对、`include`/`mode` 取值非法等）
+统一为 `tool/invalid-arguments`，不会落到主机动作层。
+
+| 错误码 | 含义 | 常见工具 |
+|---|---|---|
+| `host-not-running` | Host 未运行 | 所有工具（由代理/主机层给出） |
+| `host-launch-failed` | 代理自动拉起 Host 失败 | 所有工具 |
+| `host-unauthorized` | 令牌缺失或错误 | 所有工具 |
+| `tool/invalid-arguments` | 工具层参数校验失败 | 所有工具 |
+| `session/not-found` | 会话不存在或不属于本项目 | serial_write/read/close、ssh_exec/close、serial_wait、serial_raw_read、serial_flash |
+| `session/validation-failed` | 参数或状态不满足动作要求 | serial_open/read、ssh_open/exec、serial_wait、serial_raw_read、serial_flash |
+| `session/scope-required` | 令牌绑定的项目与调用提示不一致 | 所有工具（主机域） |
+| `session/cursor-expired` | 游标早于保留窗口 | serial_read、serial_wait |
+| `session/closed` | 会话已关闭（等待期间被关也走这里） | serial_read、serial_wait |
+| `session/aborted` | 等待被中止 | serial_read、serial_wait |
+| `session/close-timeout` | 关闭超时（驱动仍握有句柄） | serial_close、ssh_close |
+| `session/open-failed` | 打开会话失败 | serial_open、ssh_open |
+| `session/list-failed` | 会话列表不可用 | serial_list |
+| `session/log-archive-unavailable` | 日志归档不可用 | serial_raw_read |
+| `port/busy` | 端口已被占用（不幂等） | serial_open |
+| `port/not-found` | 端口不存在 | serial_open |
+| `device/offline` | 设备离线 | serial_open、serial_flash、serial_wait |
+| `device/ambiguous` | 稳定身份匹配到多台设备 | serial_open、serial_wait |
+| `device/busy` | 设备忙 | serial_flash 等 |
+| `ssh/auth-failed` | SSH 认证失败 | ssh_open |
+| `ssh/identity-file-failed` | 身份文件不可用 | ssh_open |
+| `ssh/terminal-open-failed` | SSH 终端打开失败 | ssh_open |
+| `ssh/exec-failed` | 命令执行失败 | ssh_exec |
+| `ssh/shell-failed` | 远端 shell 异常 | ssh_open、ssh_exec |
+| `terminal/command-blocked` | 命令被守卫规则拦截 | ssh_exec |
+| `flash/invalid-plan` | 烧录计划非法（固件/端口/偏移/verify 不被支持） | serial_flash |
+| `flash/firmware-missing` | 固件不存在或为空 | serial_flash |
+| `flash/esptool-missing` | esptool 不可用 | serial_flash |
+| `flash/probe-failed` | 探测失败 | serial_flash |
+| `flash/write-failed` | 写入/擦除失败 | serial_flash |
+| `flash/timeout` / `flash/aborted` | 烧录超时 / 被中止 | serial_flash |
+| `flash/device-lost` | 烧录期间设备掉线 | serial_flash |
+| `flash/port-busy` | 已有烧录在飞（单飞） | serial_flash |
+| `logs/raw-not-found` | 该会话没有 `raw.bin` | serial_raw_read |
+| `logs/raw-unavailable` | 原始字节捕获被禁用或不可用 | serial_raw_read |
+| `logs/read-failed` | 读取原始字节失败（消息不带宿主路径） | serial_raw_read |
+
+错误对象形状固定为 `{ code, message, details? }`；`details` 的具体字段随错误而定，例如
+`session/closed` 带 `details.status: "session-closed"`，`session/cursor-expired` 带 `details.oldestCursor`。

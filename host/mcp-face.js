@@ -15,7 +15,7 @@ import {
 } from './protocol.js';
 import { failure } from './operation-result.js';
 import { DEFAULT_BAUD_RATE, DATA_BITS_VALUES, PARITY_VALUES, STOP_BITS_VALUES } from './serial-open-options.js';
-import { FLASH_PARAMETERS, FLASH_TOOL_DESCRIPTION } from './flash-parameters.js';
+import { FLASH_PARAMETERS } from './flash-parameters.js';
 import { mcpProjectKeyProblem } from './project-scope.js';
 import { PRESENCE_EVENT_TYPES } from './serial-event.js';
 
@@ -33,7 +33,7 @@ const PARITY_ENUM = [...PARITY_VALUES, 'mark', 'space'];
 /** 所有工具共用的显式 `project` 参数（§5.4.1；Host 按逐字比较，不做路径规范化）。 */
 const projectSchema = Object.freeze({
   type: 'string',
-  description: 'Required exact project key (workspace key) for this call. The Host compares it literally (no path normalization). Use the key shown by the panel or serial_list; the proxy exchanges it for a project-scoped token bound to this project.',
+  description: 'Required literal project key.',
 });
 
 /**
@@ -66,32 +66,36 @@ export const TOOL_NAMES = Object.freeze([
 
 const sessionIdSchema = Object.freeze({
   type: 'string',
-  description: 'Session id returned by serial_open or ssh_open.',
+  description: 'Session id.',
 });
 
 /** v2 唯一新增的参数：给会话起一个人看得懂的名字（可选，§4.7 D1）。 */
 const nameSchema = Object.freeze({
   type: 'string',
-  description: 'Optional display name for the session (1–40 characters after trimming); omit to keep the default.',
+  description: 'Optional display name.',
 });
 
-const SERIAL_WAIT_DESCRIPTION = 'Wait for a presence event (online, offline, ambiguous, or suspended) on an existing '
-  + 'serial session, selected by sessionId or stableId in the required project. This waits on presence state '
-  + 'transitions, not on log lines, and it never creates a session or opens a port. If the device may not have a '
-  + 'session yet, first call serial_open with presencePolicy:"intermittent" plus stableId to keep an intermittent '
-  + 'session, then call serial_wait on that session. event defaults to online. afterCursor is the presence event '
-  + 'cursor: pass event.cursor from the previous serial_wait result to wait for a strictly newer matching event; do '
-  + 'not pass serial_read.nextCursor, which is a line cursor in a different cursor space. When afterCursor is omitted '
-  + 'and the current presence already matches, the call returns status:"current" immediately with observedAt (the '
-  + 'Host observation time) and no event field. status:"event" is reserved for real presence transitions, and its '
-  + 'event.timestamp is the recorded transition time, never the call time. timeoutMs defaults to 30000 (1..60000). '
-  + 'Outcomes: status:"current" with observedAt, elapsedMs, state, presence and session; status:"event" with event '
-  + '{cursor,type,timestamp,hostTime,clock:"host",port,state,presence,reason,lineCursor}, elapsedMs and session; '
-  + 'status:"timeout" with timeout:true, elapsedMs, state, presence and session; or isError with session/closed when '
-  + 'the session closes (details.status:"session-closed"). Errors also include session/not-found, device/ambiguous, '
-  + 'session/aborted, session/cursor-expired and session/validation-failed. Example: serial_wait('
-  + '{project:"C:\\\\work\\\\demo", sessionId:"serial-1", event:"online", afterCursor:6, timeoutMs:30000}) → '
-  + '{ok:true, status:"event", event:{cursor:7, type:"online", ...}, elapsedMs:1820, session:{...}}.';
+// 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
+const SERIAL_WAIT_DESCRIPTION = 'Wait for a presence event (online, offline, ambiguous, suspended) on an existing '
+  + 'serial session (sessionId or stableId); it waits on presence transitions, not log lines, and never creates a '
+  + 'session. If no session exists, first call serial_open with presencePolicy:"intermittent" plus stableId. event '
+  + 'default online. afterCursor is the presence event.cursor from a previous serial_wait, never '
+  + 'serial_read.nextCursor. Omitted afterCursor with a current match returns status:"current" with observedAt '
+  + '(Host observation time); status:"event" is only a transition, and event.timestamp is the recorded transition '
+  + 'time, never the call time. timeoutMs default 30000; timeout returns status:"timeout". Errors: session/closed, '
+  + 'session/not-found, device/ambiguous, session/cursor-expired. Example: '
+  + 'serial_wait({project:"demo", sessionId:"serial-1"}) → {ok:true, status:"current", observedAt}.';
+
+// serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
+const SERIAL_FLASH_DESCRIPTION = 'Download firmware to an ESP32 through the Host shared serial session: "probe" '
+  + 'detects the chip, "plan" builds a verified plan without writing, "flash" writes one raw .bin image to an '
+  + 'explicit offset (flash to COM19 at 0x10000), and "erase" erases flash. .elf/.hex, merging and offset '
+  + 'inference are unsupported. Requires an active session in this project (portPath defaults to its path); '
+  + 'parameters pass straight through. While esptool runs, the shared session is suspended, esptool output streams '
+  + 'to the same log, and the session resumes afterwards. verify defaults to true; verify:false passes --no-verify '
+  + 'and reports verification:"skipped". No separate Host reset: esptool\'s default reset runs, then the Host '
+  + 'reopens the session. Example: serial_flash({project:"demo", action:"plan", firmwarePath:"app.bin", '
+  + 'offset:"0x10000"}) → {ok:true, action:"plan", port:"COM19", verify:true}.';
 
 /**
  * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致；v3 所有工具显式必填 `project`，
@@ -100,57 +104,42 @@ const SERIAL_WAIT_DESCRIPTION = 'Wait for a presence event (online, offline, amb
 export const TOOLS = Object.freeze([
   {
     name: 'serial_status',
-    description: 'Report whether the Host is running and which serial/SSH sessions it holds for this '
-      + 'project (each entry carries the device path, baud rate and state). Read-only. project is required and '
-      + 'selects the project scope. If the Host is not running this returns isError with code host-not-running; '
-      + 'the proxy may try to start the Host once, and a failure to launch comes back as host-launch-failed. '
-      + 'Example: serial_status({project:"C:\\\\work\\\\demo"}) → { ok, host:{running}, sessions:[...] }. It is '
-      + 'the check before the open → write → read → close flow: '
-      + `serial_open({project:"C:\\\\work\\\\demo", port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({project:"C:\\\\work\\\\demo", sessionId, text:"help\\r\\n"}) → '
-      + 'serial_read({project:"C:\\\\work\\\\demo", sessionId}) → serial_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    description: 'Report whether the Host is running and which serial/SSH sessions it holds for this project. '
+      + 'Read-only; project required. If the Host is not running it returns isError host-not-running; the proxy '
+      + 'may try to start it once, and a failed launch returns host-launch-failed. Example: '
+      + 'serial_status({project:"demo"}) → {ok, host:{running}, sessions:[...]}.',
     inputSchema: withProject({ type: 'object', properties: {}, required: [] }),
   },
   {
     name: 'serial_list',
-    description: 'List the serial and SSH sessions the Host holds for this project, exactly as the human '
-      + 'panel sees them (pick a sessionId here instead of re-opening a port). project is required. '
-      + 'Example: serial_list({project:"C:\\\\work\\\\demo"}) → { ok, sessions:[...] }. Full flow: '
-      + `serial_open({project:"C:\\\\work\\\\demo", port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({project:"C:\\\\work\\\\demo", sessionId, text:"help\\r\\n"}) → '
-      + 'serial_read({project:"C:\\\\work\\\\demo", sessionId}) → serial_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    description: "List this project's serial and SSH sessions as the human panel sees them; reuse a "
+      + 'sessionId here instead of re-opening a port. project required. Example: '
+      + 'serial_list({project:"demo"}) → {ok, sessions:[...]}.',
     inputSchema: withProject({ type: 'object', properties: {}, required: [] }),
   },
   {
     name: 'serial_open',
-    description: 'Open a serial port as a Host session shared with the human panel (never a second COM '
-      + 'handle). project is required and selects the project scope. Example flow: '
-      + `serial_open({project:"C:\\\\work\\\\demo", port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({project:"C:\\\\work\\\\demo", sessionId, text:"help\\r\\n"}) → '
-      + 'serial_read({project:"C:\\\\work\\\\demo", sessionId}) → serial_close({project:"C:\\\\work\\\\demo", sessionId}). '
-      + 'dataBits/stopBits/parity are applied to the port; omit them to open with the port defaults. '
-      + 'name is an optional display name for the session in the panel. '
-      + 'presencePolicy:"intermittent" plus stableId opens a session that waits for a device that comes '
-      + 'and goes instead of failing when the port is absent. '
-      + 'The result carries warnings, which is always an empty array in this version.',
+    description: 'Open a serial port as a Host session shared with the human panel (never a second COM handle). '
+      + 'project required. dataBits/stopBits/parity apply to the port; omit for defaults. name is '
+      + 'optional. presencePolicy:"intermittent" plus stableId opens a session that survives device absences. '
+      + 'warnings is always []. Errors include device/ambiguous and session/validation-failed. Example: '
+      + `serial_open({project:"demo", port:"COM3", baudRate:${DEFAULT_BAUD_RATE}}) → {ok, session:{...}}.`,
     inputSchema: withProject({
       type: 'object',
       properties: {
-        port: { type: 'string', description: 'Port path, e.g. "COM3".' },
-        baudRate: { type: 'integer', description: `Baud rate, e.g. ${DEFAULT_BAUD_RATE}.` },
-        dataBits: { type: 'integer', enum: [...DATA_BITS_VALUES], description: 'Optional, default 8.' },
-        stopBits: { type: 'integer', enum: [...STOP_BITS_VALUES], description: 'Optional, default 1.' },
-        parity: { type: 'string', enum: PARITY_ENUM, description: 'Optional, default "none".' },
+        port: { type: 'string' },
+        baudRate: { type: 'integer' },
+        dataBits: { type: 'integer', enum: [...DATA_BITS_VALUES], description: 'Default 8.' },
+        stopBits: { type: 'integer', enum: [...STOP_BITS_VALUES], description: 'Default 1.' },
+        parity: { type: 'string', enum: PARITY_ENUM, description: 'Default "none".' },
         name: nameSchema,
         presencePolicy: {
           type: 'string',
-          description: 'Optional: "strict" (default) or "intermittent". Intermittent keeps the session '
-            + 'open across device absences and requires stableId.',
+          description: '"strict" (default) or "intermittent".',
         },
         stableId: {
           type: 'string',
-          description: 'Stable device identity (serial number or PnP id). Required when presencePolicy is '
-            + '"intermittent"; the Host matches the device by it across appearances.',
+          description: 'Required with intermittent.',
         },
       },
       // port 的必填性取决于 presencePolicy（间歇会话可只凭 stableId 等设备），在
@@ -160,53 +149,47 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'serial_write',
-    description: 'Write text to an open serial session; the panel shows it as agent input. CR/LF is the '
-      + "caller's job. project is required. Example flow: serial_open → "
-      + 'serial_write({project:"C:\\\\work\\\\demo", sessionId, text:"help\\r\\n"}) → '
-      + 'serial_read({project:"C:\\\\work\\\\demo", sessionId}) → serial_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    description: 'Write text to an open serial session. CR/LF is the '
+      + "caller's job; project required. Example: "
+      + 'serial_write({project:"demo", sessionId:"serial-1", text:"help\\r\\n"}) → {ok, bytesWritten}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
-        text: { type: 'string', description: 'UTF-8 text to write, e.g. "help\\r\\n".' },
+        text: { type: 'string' },
       },
       required: ['sessionId', 'text'],
     }),
   },
   {
     name: 'serial_read',
-    description: 'Read session lines after an opaque cursor and return them as one text block plus the '
-      + 'nextCursor to pass back on the next call. project is required. Each returned line also appears in '
-      + 'events (cursor, timestamp, hostTime, clock:"host", kind, port, source, text, optional truncated/detail); '
-      + 'events.length equals lineCount. include selects the payload: "both" (default) returns text and events, '
-      + '"text" omits events, "events" omits the top-level text while events[].text keeps each line. maxBytes is a '
-      + 'whole-line budget: newlines count, complete lines are '
-      + 'returned until the next would exceed it, and a first line over budget is truncated on a UTF-8 boundary '
-      + 'with truncated:true. maxLines limits returned lines before the byte budget. The response also carries a '
-      + 'raw summary ({available, fileRef, streamBytes, persistedBytes, lostBytes, lostChunks, gaps}) for the '
-      + 'session\'s byte capture; use serial_raw_read to fetch those bytes. Example flow: serial_open → '
-      + 'serial_write → serial_read({project:"C:\\\\work\\\\demo", sessionId, cursor:0}) → serial_close; pass '
-      + 'nextCursor in as cursor to get only new lines, or waitMs to block until something arrives.',
+    description: 'Read session lines after an opaque cursor; pass nextCursor back as cursor for only new lines. '
+      + 'project required. Returns text plus events (events.length === lineCount). include: "both" '
+      + '(default), "text" (no events), "events" (no top-level text; events[].text keeps each line). maxBytes is '
+      + 'a whole-line budget (default 8192, max 1048576): a first line over budget is UTF-8 truncated with '
+      + 'truncated:true, and maxLines first. Errors include session/not-found, session/cursor-expired '
+      + 'and session/closed. Example: serial_read({project:"demo", sessionId:"serial-1", cursor:0}) → '
+      + '{ok, text, nextCursor}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
-        cursor: { type: 'integer', description: 'Opaque cursor from the previous nextCursor; omit for all retained lines.' },
+        cursor: { type: 'integer', description: 'Opaque nextCursor.' },
         maxBytes: {
           type: 'integer',
-          description: 'Whole-line byte budget for the returned lines, default 8192, max 1048576; newlines count; a first line over budget is truncated on a UTF-8 boundary and marked truncated.',
+          description: 'Whole-line; default 8192, max 1048576.',
         },
         maxLines: {
           type: 'integer',
           minimum: 1,
-          description: 'Optional maximum number of returned lines (>0), applied before the maxBytes whole-line budget.',
+          description: 'Optional, >0.',
         },
-        waitMs: { type: 'integer', description: 'How long to wait for new lines before returning, default 0, max 30000.' },
+        waitMs: { type: 'integer', description: 'Default 0, max 30000.' },
         include: {
           type: 'string',
           enum: [...SERIAL_READ_INCLUDE_VALUES],
           default: 'both',
-          description: 'Payload selection: "both" (default) returns text and events, "text" omits events, "events" omits the top-level text (events[].text still carries each line).',
+          description: '"both" (default) | "text" | "events".',
         },
       },
       required: ['sessionId'],
@@ -214,25 +197,22 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'serial_close',
-    description: 'Close a serial session and hand the port back. project is required. Example flow: serial_open → '
-      + 'serial_write → serial_read → serial_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    description: 'Close a serial session and hand the port back. project is required (exact key). Example: '
+      + 'serial_close({project:"demo", sessionId:"serial-1"}) → {ok, closed}.',
     inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
   },
   {
     name: 'ssh_open',
-    description: 'Open an SSH login terminal as a Host session shared with the human panel. project is '
-      + 'required. name is an optional display name for the session in the panel. Example flow: '
-      + 'ssh_open({project:"C:\\\\work\\\\demo", host:"10.0.0.5", username:"root", '
-      + 'keyPath:"C:\\\\keys\\\\id_ed25519"}) → '
-      + 'ssh_exec({project:"C:\\\\work\\\\demo", sessionId, command:"uname -a"}) → '
-      + 'ssh_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    description: 'Open an SSH login terminal as a Host session shared with the human panel. project required. '
+      + 'name is optional; keyPath is optional; port defaults to 22. Errors include ssh/auth-failed. Example: '
+      + 'ssh_open({project:"demo", host:"10.0.0.5", username:"root"}) → {ok, session:{...}}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
-        host: { type: 'string', description: 'Hostname or IP address.' },
-        port: { type: 'integer', description: 'Optional, default 22.' },
-        username: { type: 'string', description: 'Remote user.' },
-        keyPath: { type: 'string', description: 'Optional identity file path; omit to use the Host managed key.' },
+        host: { type: 'string' },
+        port: { type: 'integer', description: 'Default 22.' },
+        username: { type: 'string' },
+        keyPath: { type: 'string', description: 'Optional identity file.' },
         name: nameSchema,
       },
       required: ['host', 'username'],
@@ -240,30 +220,29 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'ssh_exec',
-    description: 'Run one command in an open SSH session and return its real stdout, stderr, exitCode and '
-      + 'exitCodeKnown. stderr is always empty: the command runs in the PTY, so stderr is merged into stdout. '
-      + 'project is required. Example flow: ssh_open → '
-      + 'ssh_exec({project:"C:\\\\work\\\\demo", sessionId, command:"uname -a"}) → '
-      + 'ssh_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    description: 'Run one command in an open SSH session; returns real stdout, stderr (always ""), exitCode and '
+      + 'exitCodeKnown. project required. Example: '
+      + 'ssh_exec({project:"demo", sessionId:"ssh-1", command:"uname -a"}) → '
+      + '{ok, stdout, stderr:"", exitCode, exitCodeKnown}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
-        command: { type: 'string', description: 'One command line to run remotely.' },
-        timeoutMs: { type: 'integer', description: 'Optional command timeout in milliseconds.' },
+        command: { type: 'string' },
+        timeoutMs: { type: 'integer', description: 'Optional, ms.' },
       },
       required: ['sessionId', 'command'],
     }),
   },
   {
     name: 'ssh_close',
-    description: 'Close an SSH terminal session. project is required. Example flow: ssh_open → ssh_exec → '
-      + 'ssh_close({project:"C:\\\\work\\\\demo", sessionId}).',
+    description: 'Close an SSH terminal session. project is required (exact key). Example: '
+      + 'ssh_close({project:"demo", sessionId:"ssh-1"}) → {ok, closed}.',
     inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
   },
   {
     name: 'serial_flash',
-    description: FLASH_TOOL_DESCRIPTION,
+    description: SERIAL_FLASH_DESCRIPTION,
     inputSchema: withProject(FLASH_PARAMETERS),
   },
   {
@@ -274,29 +253,29 @@ export const TOOLS = Object.freeze([
       properties: {
         sessionId: {
           type: 'string',
-          description: 'Target serial session id in the caller project. Provide exactly one of sessionId or stableId.',
+          description: 'Exactly one of sessionId/stableId.',
         },
         stableId: {
           type: 'string',
-          description: 'Stable device id to find an existing serial session in the caller project (never creates one). Provide exactly one of sessionId or stableId.',
+          description: 'Exactly one of sessionId/stableId.',
         },
         event: {
           type: 'string',
           enum: [...PRESENCE_EVENT_TYPES],
           default: 'online',
-          description: 'Presence event to wait for; defaults to online.',
+          description: 'Default online.',
         },
         afterCursor: {
           type: 'integer',
           minimum: 0,
-          description: 'Presence event cursor from a previous serial_wait event.cursor; only events with cursor strictly greater are matched. Omit to start from now. Do not pass serial_read.nextCursor.',
+          description: 'From event.cursor, not nextCursor.',
         },
         timeoutMs: {
           type: 'integer',
           minimum: 1,
           maximum: 60000,
           default: 30000,
-          description: 'Wait timeout in milliseconds, 1..60000; defaults to 30000.',
+          description: '1..60000; default 30000.',
         },
       },
       required: [],
@@ -304,19 +283,15 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'serial_raw_read',
-    description: 'Read a page of raw RX bytes captured for a serial session (verbatim transport.onData chunks, '
-      + 'no decoding, no line splitting, TX excluded) as base64. project and sessionId are required. '
-      + 'byteOffset is a FILE offset in raw.bin, not a stream offset; start at 0 and pass nextOffset back until '
-      + 'eof:true. maxBytes defaults to 65536 (1..1048576). streamBytes/persistedBytes/lostBytes/lostChunks/gaps '
-      + 'describe capture loss: gaps are logical stream ranges whose bytes were never persisted, so the returned '
-      + 'bytes may be shorter than the stream range they cover. mode defaults to "base64"; an explicit mode:"file" '
-      + 'returns no bytes, only the host-local absolute paths of raw.bin, raw.index.ndjson and raw.meta.json plus '
-      + 'the same counters, for a local agent to read the files directly. Paths appear only with mode:"file" and '
-      + 'are for local agents only; the default response and every error never contain host paths. Never pass a '
-      + 'path: sessions are resolved by project scope only. The fileRef is opaque; never turn it into a host '
-      + 'path. Works for open and closed sessions of the caller project. Example: serial_raw_read({'
-      + 'project:"C:\\\\work\\\\demo", sessionId:"serial-1", byteOffset:0, maxBytes:65536}) → '
-      + '{ ok, bytes:"<base64>", nextOffset, eof:false, ... }.',
+    description: 'Read raw RX bytes captured for a serial session (verbatim transport chunks, no decoding, no line '
+      + 'splitting, TX excluded) as base64. project and sessionId required. byteOffset is a FILE offset in raw.bin, '
+      + 'not a stream offset: start at 0 and pass nextOffset back until eof:true. maxBytes default 65536 '
+      + '(1..1048576). streamBytes/persistedBytes/lostBytes/lostChunks/gaps describe capture loss. mode default '
+      + '"base64"; explicit mode:"file" returns no bytes, only host-local absolute paths of raw.bin, raw.index.ndjson '
+      + 'and raw.meta.json for a local agent. Host paths appear only with mode:"file"; the default response and '
+      + 'every error never contain them. Never pass a path (sessions resolve by project scope only); fileRef is '
+      + 'opaque. Errors include session/not-found. Example: serial_raw_read({project:"demo", sessionId:"serial-1", '
+      + 'byteOffset:0}) → {ok, bytes:"<base64>", nextOffset, eof:false}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -325,20 +300,20 @@ export const TOOLS = Object.freeze([
           type: 'integer',
           minimum: 0,
           default: 0,
-          description: 'Start offset in raw.bin (file offset, 0-based); use nextOffset from the previous page.',
+          description: 'raw.bin file offset; use nextOffset.',
         },
         maxBytes: {
           type: 'integer',
           minimum: 1,
           maximum: 1048576,
           default: 65536,
-          description: 'Maximum bytes to return, 1..1048576; defaults to 65536.',
+          description: '1..1048576; default 65536.',
         },
         mode: {
           type: 'string',
           enum: [...SERIAL_RAW_READ_MODES],
           default: 'base64',
-          description: 'Response form: "base64" (default) returns a bytes page and never host paths; "file" returns host-local absolute paths of raw.bin, raw.index.ndjson and raw.meta.json for a local agent, with no base64 payload.',
+          description: '"base64" (default) | "file" (host paths).',
         },
       },
       required: ['sessionId'],
