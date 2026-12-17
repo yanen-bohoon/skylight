@@ -476,24 +476,38 @@ export async function runStory({ face, rig, projectKey, log = () => {} }) {
     const totalLines = full.payload.totalLines;
     assert(full.payload.text.includes('connection generation: 2'), '全量日志应包含重连后的启动日志');
 
-    // 文本日志：公开动作 `logs.read` 的字节偏移。落盘队列是异步的，连续两次读到同一
-    // 偏移且 eof 才算稳定（演示不读内部 writer 计数）。
+    // 文本日志：公开动作 `logs.read` 的字节偏移。2B F6 之后，writer 按 256 KiB 批次
+    // 写盘并在批次边界 fsync；文件末尾可能先于队列里的行可见，所以不能只看“连续两次
+    // 偏移相同”。公开面能拿到的完成信号是：eof=true、badLines=0，且已落盘行数等于
+    // `serial_read.totalLines`（不读内部 writer 计数）。
     let logPage = null;
-    let previousOffset = -1;
-    for (let attempt = 0; attempt < 12; attempt += 1) {
+    let logBytes = null;
+    let logLineCount = 0;
+    let previousComplete = null;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
       const exchange = await rpc('logs.read', { sessionId, offsetBytes: 0, maxBytes: 4194304 });
       exchange.poll = true;
       logPage = exchange.response?.value;
       assert(logPage !== null && typeof logPage === 'object', 'logs.read 应返回值');
-      if (logPage.eof === true && logPage.nextOffsetBytes === previousOffset) break;
-      previousOffset = logPage.nextOffsetBytes;
-      await delay(80);
+      assert(typeof logPage.bytes === 'string', 'logs.read 应返回日志文本');
+      // `logs.read.bytes` 是 base64（契约 item 27：按字节分页，页边界落在换行上）。
+      logBytes = Buffer.from(logPage.bytes, 'base64');
+      logLineCount = logBytes.toString('utf8').split('\n').filter((line) => line.trim() !== '').length;
+      const complete = logPage.eof === true && logPage.badLines === 0 && logLineCount === totalLines;
+      // 连续两次读到同一份“完整日志”才收工：既确认行数追平，也确认文件在两次读之间
+      // 没有再增长（2B 的批次写盘可能让第一次完整读之后还有尾批在飞）。
+      if (complete && previousComplete !== null
+        && previousComplete.nextOffsetBytes === logPage.nextOffsetBytes
+        && previousComplete.lineCount === logLineCount) break;
+      previousComplete = complete
+        ? { nextOffsetBytes: logPage.nextOffsetBytes, lineCount: logLineCount }
+        : null;
+      await delay(50);
     }
-    assert(typeof logPage?.bytes === 'string', 'logs.read 应返回日志文本');
     assert(logPage.eof === true, '日志应在有限次重读后到达 eof');
-    // `logs.read.bytes` 是 base64（契约 item 27：按字节分页，页边界落在换行上）。
-    const logBytes = Buffer.from(logPage.bytes, 'base64');
-    const logLineCount = logBytes.toString('utf8').split('\n').filter((line) => line.trim() !== '').length;
+    assert(logPage.badLines === 0, `日志落盘出现坏行：${logPage.badLines}`);
+    assert(logLineCount === totalLines,
+      `日志落盘行数未追平会话行数：落盘 ${logLineCount} / 会话 ${totalLines}`);
 
     // raw：等 raw writer 的 persistedBytes 追上 streamBytes，再按文件偏移整段读回。
     let rawPage = null;

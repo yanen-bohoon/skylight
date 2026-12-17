@@ -184,7 +184,7 @@ function buildWatermarks(evidence) {
   return {
     accepted: {
       available: false,
-      reason: '公开面没有归档队列 accepted 计数；Host 内部 getPersistenceStats 不对外暴露。',
+      reason: '公开面没有归档队列 accepted 计数；2B F6 的持久化统计（getPersistenceStats）是 Host 内部方法，公开 MCP/动作面没有对应字段。',
     },
     persisted: {
       available: true,
@@ -194,7 +194,7 @@ function buildWatermarks(evidence) {
     },
     durable: {
       available: false,
-      reason: '公开面没有 fsync/durable 确认；不能把 persisted 说成 durable。',
+      reason: '公开面没有 fsync/durable 确认；2B F6 的 lastDurableAt/durabilityLag/inFlightBytes 只在 Host 内部 getPersistenceStats，公开面不可得。',
     },
     raw: {
       streamBytes: evidence.rawBytes.streamBytes,
@@ -203,7 +203,7 @@ function buildWatermarks(evidence) {
       lostChunks: evidence.rawBytes.lostChunks,
       gaps: evidence.rawBytes.gaps,
     },
-    note: 'accepted/persisted/durable 是 Host 内部写入器口径。公开面只提供 raw 的 stream/persisted/lost 与 logs.read 的可读回字节，因此 accepted/durable 如实标为不可得；本次 raw 无丢失（lostBytes=0）。',
+    note: 'accepted/persisted/durable 是 Host 内部写入器口径。公开面只提供 raw 的 stream/persisted/lost 与 logs.read 的可读回字节，因此 accepted/durable 如实标为不可得；2B F6 只把真实水位暴露在 Host 内部 getPersistenceStats，未新增 MCP/动作字段。本次 raw 无丢失（lostBytes=0）。',
   };
 }
 
@@ -513,6 +513,11 @@ async function main() {
       topic: '数据水位',
       detail: 'accepted/durable 是 Host 内部写入器计数，公开面没有读取入口；raw 只公开 stream/persisted/lost。',
       impact: 'accepted/durable 如实标为不可得；persisted 只用 logs.read 可读回字节与 raw persistedBytes 作等价证据。',
+    },
+    {
+      topic: '2B F6 持久化水位',
+      detail: 'main 174b45f 在 SerialSession.getPersistenceStats() 增加 configuredFsyncInterval/lastDurableAt/durabilityLag/inFlightBytes，但公开 MCP/动作面没有暴露这些字段，也没有新增动作。',
+      impact: '演示不绕过公开面读内部统计；accepted/durable 仍标为不可得，持久化水位只在自测记录里说明“内部可得、公开面不可得”。',
     },
   ];
   const run = {

@@ -5,14 +5,14 @@
 - 并入 main（均无冲突）：
   - 阶段 1B `84fb9be` → merge `497bfde`
   - 阶段 2A `0f4723c`（执行期间 main 再次前进，阶段 2A F4/F5）→ merge `bb40f24`
-- 说明：交付时 main 已再次前进到 `174b45f`（阶段 2B F6 持久化水位），不在本次合并/对照范围；2B 未改 `app/services.mjs` 的 `transportFactory` 既有注入点，后续可再单独并入验证。
-- 代码 HEAD（合并后）：`bb40f24`；本记录与重新生成的 HTML 在后续提交中，最终 HEAD 见交回信息
+  - 阶段 2B `174b45f`（F6 持久化水位，改动 host/log-archive.js、host/serial-session.js）→ merge `3b92967`
+- 代码 HEAD（合并后）：`3b92967`；本记录与重新生成的 HTML 在后续提交中，最终 HEAD 见交回信息
 - 基线：`503d1cd`（阶段 1A 已并入；任务卡记录全量 1786/1769/7/10）
 - 环境：WSL2 Linux 6.18、Node `v24.15.0`、仓库自带 `node_modules`；无 NUCLEO、无在线串口、无探针/调试器、未启动 Skylight
 - 产物：
   - `deliverables/U-无板AgentLoop演示-任务日志.html`（自包含单文件，生成物）
   - `demo/agent-loop/`（虚拟板、公开面客户端、故事、报告生成器、入口、README）
-- 结论：九个故事步骤全部经真实 HTTP 公开面完成；并入 1B/2A 后两次隔离复跑指纹与合并前一致；演示不进入 `test/*.test.mjs` glob；与合并时 main `0f4723c` 对照未新增测试失败（详见第 6 节）。
+- 结论：九个故事步骤全部经真实 HTTP 公开面完成；并入 1B/2A/2B 后两次隔离复跑指纹与合并前一致；演示不进入 `test/*.test.mjs` glob；与合并时 main `174b45f` 对照未新增测试失败（详见第 6 节）。
 
 ## 1. 交付物与复跑
 
@@ -43,7 +43,7 @@ npm run demo:agent-loop -- --sandbox /tmp/demo-inspect
 
 ## 2. 故事步骤与公开面证据
 
-本次最终生成运行（合并 1B/2A 后，`--json /tmp/demo-iso3/final.json`）：
+本次最终生成运行（合并 1B/2A/2B 后，`--json /tmp/demo-iso7/final.json`）：
 
 | 步骤 | 结果 | 公开面证据（摘要） |
 |---|---|---|
@@ -80,10 +80,10 @@ npm run demo:agent-loop -- --sandbox /tmp/demo-inspect
 隔离命令（外部环境也指向临时目录）：
 
 ```sh
-rm -rf /tmp/demo-iso && mkdir -p /tmp/demo-iso/home /tmp/demo-iso/userprofile /tmp/demo-iso/localappdata
-env SKYLIGHT_HOME=/tmp/demo-iso/home HOME=/tmp/demo-iso/home \
-    USERPROFILE=/tmp/demo-iso/userprofile LOCALAPPDATA=/tmp/demo-iso/localappdata \
-    npm run demo:agent-loop -- --out /tmp/demo-iso/run-a.html --json /tmp/demo-iso/run-a.json
+rm -rf /tmp/demo-iso7 && mkdir -p /tmp/demo-iso7/home /tmp/demo-iso7/userprofile /tmp/demo-iso7/localappdata
+env SKYLIGHT_HOME=/tmp/demo-iso7/home HOME=/tmp/demo-iso7/home \
+    USERPROFILE=/tmp/demo-iso7/userprofile LOCALAPPDATA=/tmp/demo-iso7/localappdata \
+    npm run demo:agent-loop -- --out /tmp/demo-iso7/run-a.html --json /tmp/demo-iso7/run-a.json
 # 同样命令跑 run-b
 ```
 
@@ -93,9 +93,13 @@ env SKYLIGHT_HOME=/tmp/demo-iso/home HOME=/tmp/demo-iso/home \
 | 合并 1B 后 B | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
 | 合并 2A 后 A | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
 | 合并 2A 后 B | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
+| 合并 2B 后 A | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
+| 合并 2B 后 B | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
 | 最终生成（HTML） | `3101fb188c86e720f3d7dbe3fbec7d404cff90ce8be66a6a9df5ee04f4c0f1a7` | 同上 | 同上 | 同上 |
 
-并入 1B/2A 前后指纹完全一致，说明 main 的 operationId/deadline/cancel、operation-registry、shell 传递背压/订阅关闭语义等改动没有改变 demo 使用的 MCP/动作/会话/日志/raw 行为；demo 无需适配字段。
+并入 1B/2A/2B 前后指纹完全一致，说明 main 的 operationId/deadline/cancel、operation-registry、shell 传递背压/订阅关闭语义，以及 2B F6 的 256 KiB 批次写盘/批次边界 fsync 等改动没有改变 demo 使用的 MCP/动作/会话/日志/raw **公开字段与计数**。
+
+2B 适配说明（仅 demo 侧，不改生产契约）：2B 之后文本日志 writer 按批次写盘，`logs.read` 的 EOF 可能先于队列里的全部行可见；原 demo 用“连续两次读到同一偏移”判完成，在 2B 下偶尔会只读到 16/22 行（证据偏移 1034 vs 1478），指纹因此抖动。已改为公开面可证的完成条件：`eof=true`、`badLines=0`，且 `logs.read` 解出的行数等于 `serial_read.totalLines`，并连续两次读到同一份完整日志。最终公开面计数恢复为 http=2/mcp=26/rpc=7/events=9，证据 line 0→23/totalLines=22、logs.read 1478B/22 行/badLines=0、raw 0→642B，两次复跑指纹一致。
 
 `fingerprint` 固定包含：步骤状态、非轮询公开调用序列、会话 session 事件序列、五态覆盖、presence 游标、行游标、日志行数、raw 偏移/长度/sha256、模拟器连接代次与写入、收尾结果。两次运行的 HTML 时间戳和日志 sha256 会因 hostTime 不同而不同，**稳定性以指纹为准，不比较文件字节**。
 
@@ -122,14 +126,14 @@ logs/891a5924453e44da/serial-log-2/{lines.ndjson.gz,lines.ndjson.gz.index.json,m
 
 | 文件 | 变更 | 说明 |
 |---|---|---|
-| `app/services.mjs` | +7/−1 | `createHostServices()` 新增可选参数 `transportFactory`，原样透传给 `new SerialLogService({ catalog, now, transportFactory })`；不传时与既有行为逐字相同（`SerialLogService` 构造器的既有默认仍为真 `SerialPortTransport`） |
+| `app/services.mjs` | +6/−1 | `createHostServices()` 新增可选参数 `transportFactory`，原样透传给 `new SerialLogService({ catalog, now, transportFactory })`；不传时与既有行为逐字相同（`SerialLogService` 构造器的既有默认仍为真 `SerialPortTransport`） |
 | `package.json` | +1 | 新增 `demo:agent-loop` script；版本号未改 |
 
 并入 main 后做了运行时核验（不触真实设备）：
 
 - **不传 `transportFactory`**：用临时哨兵替换 `SerialPortTransport.prototype.open`，`createHostServices()` 打开 `COMX`（假端口目录、无真实端口）时命中真 `SerialPortTransport.open`，返回 `port/not-found`；`fakeOpenCalledBeforeInjected=false`。
 - **传 `transportFactory`**：假 transport 的 `open` 被调用，会话创建成功；证明透传生效。
-- `git diff 0f4723c -- app/services.mjs` 只有上述 7 行新增/1 行替换；默认分支的行为由 `SerialLogService` 构造器的 `transportFactory ?? ((options) => new SerialPortTransport(options))` 保持不变。
+- `git diff 174b45f -- app/services.mjs` 只有上述 6 行新增/1 行替换；默认分支的行为由 `SerialLogService` 构造器的 `transportFactory ?? ((options) => new SerialPortTransport(options))` 保持不变。
 
 没有新增 MCP 工具/动作/错误码，没有改 MCP/动作/错误码/CLI/UI，没有改测试基线。
 
@@ -137,16 +141,18 @@ logs/891a5924453e44da/serial-log-2/{lines.ndjson.gz,lines.ndjson.gz.index.json,m
 
 `test` glob 仍是 `node --test --test-isolation=none "test/*.test.mjs"`；`demo/agent-loop/` 下没有任何 `*.test.mjs`，不会被加载。`git status` 未修改 `test/`。
 
-本机环境为 WSL2 + Node v24.15.0。任务卡记录的 1786/1769/7/10 属于 `503d1cd` 快照；本次并入的 main 已增加 1B/2A 测试，因此以合并时 main 为基准对照。为避免 Orca 当前 worktree 的 `.git` 文件（指向 `C:/...` 的 Windows 路径）额外干扰，使用干净 worktree 对照；两棵 worktree 共用同一份 `node_modules`、同一个 Node 版本。
+本机环境为 WSL2 + Node v24.15.0。任务卡记录的 1786/1769/7/10 属于 `503d1cd` 快照；本次并入的 main 已增加 1B/2A/2B 测试，因此以合并时 main 为基准对照。为避免 Orca 当前 worktree 的 `.git` 文件（指向 `C:/...` 的 Windows 路径）额外干扰，使用干净 worktree 对照；两棵 worktree 共用同一份 `node_modules`、同一个 Node 版本。
 
 | 代码 | tests | pass | fail | skipped | todo | 备注 |
 |---|---|---|---|---|---|---|
 | 中间基线 `84fb9be`（1B，干净 worktree） | 1808 | 1791 | 12 | 5 | 0 | 失败集合见下 |
 | 合并 1B 后 `497bfde` | 1808 | 1791 | 12 | 5 | 0 | 与 84fb9be 失败集合逐条一致 |
-| 合并时 main `0f4723c`（2A，干净 worktree） | 1820 | 1803 | 12 | 5 | 0 | 失败集合见下 |
+| 中间基线 `0f4723c`（2A，干净 worktree） | 1820 | 1803 | 12 | 5 | 0 | 失败集合见下 |
 | 合并 2A 后 `bb40f24` | 1820 | 1803 | 12 | 5 | 0 | 与 0f4723c 失败集合逐条一致；未新增失败 |
+| 合并时 main `174b45f`（2B，干净 worktree） | 1832 | 1815 | 12 | 5 | 0 | 失败集合见下 |
+| 合并 2B 后 `3b92967` | 1832 | 1815 | 12 | 5 | 0 | 与 174b45f 失败集合逐条一致；未新增失败 |
 
-失败集合（合并时 main `0f4723c` 与合并后 `bb40f24` 完全相同）：
+失败集合（合并时 main `174b45f` 与合并后 `3b92967` 完全相同；1B/2A 也是同一组环境失败）：
 
 1. 真实 Electron 用例 5 个（`real Electron: ...`）；
 2. electron 版本/重装用例 4 个（`版本一致...`、`dist/version...`、`已装 45.7.0...`、`重装后版本仍不对...`）；
@@ -156,11 +162,11 @@ logs/891a5924453e44da/serial-log-2/{lines.ndjson.gz,lines.ndjson.gz.index.json,m
 
 环境原因（main 上同样复现，与本次改动无关）：WSL 无法运行 Windows 版 Electron（`ERR_INVALID_FILE_URL_PATH`/超时）、`ensure-electron` 的 electron dist 状态、`serial_session` 用例仍是旧期望（Host 现在会带 `agent`/`scope` 字段）、composition 用例依赖本机原生模块。未修改任何测试来凑数。
 
-`git diff 0f4723c -- test` 为空：本分支没有改动测试文件；`test/*.test.mjs` 的 163 个文件全部来自 main。`demo/agent-loop/` 下没有任何 `*.test.mjs`，不会被 glob 加载。
+`git diff 174b45f -- test` 为空：本分支没有改动测试文件；`test/*.test.mjs` 的 164 个文件全部来自 main。`demo/agent-loop/` 下没有任何 `*.test.mjs`，不会被 glob 加载。
 
 Orca 当前 worktree 直接跑 `npm test` 仍会因 `.git` 指向 Windows 路径额外失败 `.gitattributes` 用例；因此上表使用干净 worktree 对照。当前 worktree 的结果不作基线。
 
-交付时 main 已前进到 `174b45f`（阶段 2B F6：host/log-archive.js、host/serial-session.js 与持久化水位测试）。2B 不在本次合并范围；它没有改 `app/services.mjs` 的注入点，但改了 demo 用到的日志/raw 子系统，后续如需把 demo 分支跟到 2B，应重新跑本记录第 3 节的两跑与第 6 节的全量对照。
+2B 已并入并验证：`174b45f` 与合并后 `3b92967` 都是 1832/1815/12/5/0，失败集合逐条一致。2B 的改动集中在 host/log-archive.js（256 KiB 批次写盘、批次边界 fsync、真实水位统计）、host/serial-session.js（getPersistenceStats 字段）与 test/log-durability.test.mjs；demo 侧的适配仅限第 3 节所述的 `logs.read` 完成判定，没有读取 Host 内部水位字段。
 
 ## 7. 未验证项与边界
 
@@ -176,6 +182,8 @@ Orca 当前 worktree 直接跑 `npm test` 仍会因 `.git` 指向 Windows 路径
   - 会话投影不暴露 `chip`；chip 只来自 `ports.list` 的端口目录线索。
   - 项目级 `/events` 不投递 `session.closed`；`closed` 由 `serial_close` 返回证明。
   - accepted/durable 水位公开面不可得；persisted 只用 `logs.read` 可读回字节与 raw `persistedBytes` 作等价证据。
+  - 2B F6 新增的 `configuredFsyncInterval` / `lastDurableAt` / `durabilityLag` / `inFlightBytes` 只在 Host 内部 `SerialSession.getPersistenceStats()`，公开 MCP/动作面没有对应字段或动作；demo 不绕过公开面读取内部统计，因此 accepted/durable 仍如实标为不可得。
+  - 2B 的批次写盘使 `logs.read` 的 EOF 可能先于全部行落盘；demo 用“连续两次完整日志（eof=true、badLines=0、行数=serial_read.totalLines）”判完成，仅改 demo 侧等待逻辑，不改生产契约。
   - 公开面无动作级进度字段，不伪造百分比。
 
 ## 8. 文件与变更统计
@@ -184,12 +192,12 @@ Orca 当前 worktree 直接跑 `npm test` 仍会因 `.git` 指向 Windows 路径
 |---|---|---|
 | `demo/agent-loop/rig.mjs` | 新增 | 333 行 |
 | `demo/agent-loop/public-face.mjs` | 新增 | 303 行 |
-| `demo/agent-loop/story.mjs` | 新增 | 635 行 |
+| `demo/agent-loop/story.mjs` | 新增 | 649 行 |
 | `demo/agent-loop/report.mjs` | 新增 | 706 行 |
-| `demo/agent-loop/run.mjs` | 新增 | 591 行 |
+| `demo/agent-loop/run.mjs` | 新增 | 596 行 |
 | `demo/agent-loop/README.md` | 新增 | 111 行 |
-| `deliverables/U-无板AgentLoop演示-任务日志.html` | 新增（生成物） | 3299 行 / 142,309 字节 |
-| `app/services.mjs` | 修改 | +7/−1 |
+| `deliverables/U-无板AgentLoop演示-任务日志.html` | 新增（生成物） | 3303 行 / 143,028 字节 |
+| `app/services.mjs` | 修改 | +6/−1 |
 | `package.json` | 修改 | +1 |
 | `test/` | 未修改 | — |
 
