@@ -1,12 +1,19 @@
 # U-存储根迁出 DSH · 红线评审报告（item 85）
 
-- 评审对象：`move-storage-root` @ `03124ce39c3d232745da370276198abe49733f30`（提交「fix(storage): 存储根迁出 .dsh，改挂 Skylight 自有目录」）
+- 评审对象（第 1 轮）：`move-storage-root` @ `03124ce39c3d232745da370276198abe49733f30`（提交「fix(storage): 存储根迁出 .dsh，改挂 Skylight 自有目录」）
+- 返工复核对象：`move-storage-root` @ `205a59227fc1ccdbc4fa5c8b2af493dc0d8bb363`（父提交 `03124ce`；追加「fix(storage): 加固存储根迁移并发安全与失败重试（返工 1）」；基点仍 `4cf57cf`）
 - 基线：`main` @ `4cf57cf63ceb657903bbaf8cf2e0ad944ff3faf0`；`git merge-base main move-storage-root` 复核一致（`4cf57cf`）
-- 评审分支：`review-storage-root`（自 `main` @ `4cf57cf` 检出，仅新增本报告；未 push、未建 PR、未修业务代码）
+- 评审分支：`review-storage-root`（自 `main` @ `4cf57cf` 检出，仅新增/更新本报告；未 push、未建 PR、未修业务代码）
 - 环境：WSL2（Linux 6.18.40.1-microsoft-standard-WSL2）+ Node v24.15.0 + npm 11.12.1
 - 隔离声明：评审与独立验证全程只使用 `/tmp`、`/dev/shm` 下临时目录；评审前后确认真实 `~/.dsh`、`~/.local/state/skylight` 均不存在；未触碰真实 `%LOCALAPPDATA%\skylight` / `%APPDATA%\Skylight` / `%LOCALAPPDATA%\Programs\Skylight`、`kokanee`/`wrasse`/`packaging` 工作区、Orca 或安装包。变异后均从备份恢复并核对 `diff -q`，最终 `git status` 干净。
 
 ## 结论
+
+**最终结论（返工第 1 轮复核后，评审对象 `205a592`）：🟢 通过（阻断项 0；剩余非阻断项 5：N-1 残留、N-2 保守重叠、N-6 测试缺口、N-7 锁 stale/所有权、N-8 promote→delete 告警窗口；N-3/N-4/N-5 复核通过）。**
+
+> 第 1 轮评审对象 `03124ce` 的原始结论为 **🔴 不通过**（阻断项 2：B-1、B-2；非阻断项 6：N-1 ~ N-6）。B-1、B-2 已在返工提交 `205a592` 修复并独立复核通过；原始记录保留在 §1–§7，返工复核证据、N 项逐条状态、独立变异与全量数字见 §8。
+
+### 第 1 轮原始结论（历史，对象 `03124ce`）
 
 **🔴 不通过**（阻断项 **2**：B-1、B-2；非阻断项 **6**：N-1 ~ N-6）。
 
@@ -265,3 +272,159 @@ npm test
 - 非阻断项：**6**（N-1 ~ N-6）
 - 独立变异：**5 组**（冲突覆盖、DSH_HOME 复活、忽略幂等标记、去掉回滚、破坏只默认路径条件），全部按预期变红，恢复后全部绿
 - 独立全量 `npm test`：**1701 总 / 1681 过 / 10 红 / 10 跳过**（与基线 1680 / 1660 / 10 / 10 对账一致；10 红均为基线环境项）
+
+## 8. 返工第 1 轮复核（对象 `205a592`）
+
+- 复核对象：`move-storage-root` @ `205a59227fc1ccdbc4fa5c8b2af493dc0d8bb363`（父提交 `03124ce`；`git merge-base main 205a592` = `4cf57cf`）
+- 返工 diff：`git diff 03124ce 205a592` = **6 文件 +1078/−128**（`app/migrate.mjs` +377/−107、`test/storage-root-migration.test.mjs` +596/−12、`app/main.mjs` +6/−5、`README.md` +3/−3、`host/log-archive.js` +1/−1、自测记录 +95/−0）
+- 复核环境：WSL2 + Node v24.15.0；在 `sawfish` worktree 检出 `205a592` 独立验证；只使用 `/tmp`、`/dev/shm`；复核前后真实 `~/.dsh`、`~/.local/state/skylight` 均不存在；变异后全部从备份恢复并核对 `diff -q`，最终 `git status` 干净、`git diff 205a592` 为空。未触碰 `kokanee`/`wrasse`/`packaging` 工作区、Orca、安装包或真实用户目录。
+
+### 8.1 B-1 复核：✅ 已修复（无数据丢失路径）
+
+**代码核对（`205a592`）**
+
+- **staging + 原子 promote**：`app/migrate.mjs:673-699` 把 copy 目标改为本进程独有的 `${targetDir}.migrating-${pid}-${time}-${rand}`；copy 失败只 `rm(stagingDir)`（`:685`），不再删除 `targetDir`；成功后 `rename(stagingDir, targetDir)`（`:702`）原子落位；promote 失败也只清理 staging（`:706`），并检查目标是否已被另一进程落好（`:710-716`）；删旧源只发生在 promote 成功之后（`:724-733`）。全文件已无 `rm(targetDir` / `rm(newRoot/ssh|logs)` 形式的目标删除（`grep` 仅见 `rm(stagingDir)` ×2 与 `rm(legacyDir)` ×1）。
+- **completed-by-other 判定**：`app/migrate.mjs:578-587`（目标有数据且旧源已不存在/为空）、`:623-633`（rename 失败后再探）、`:642-647`（锁内重查标记/旧源/目标）、`:689-693`（copy 失败后复核）、`:710-716`（promote 失败后复核）。旧源仍在且目标有数据时仍返回 `conflict`，不覆盖不合并。
+- **copy 回退互斥锁**：`app/migrate.mjs:396-400,487-525` 在 `<newRoot>/.storage-root-migration.lock` 用原生 `nodeWriteFile(..., { flag: 'wx' })` 独占创建；只覆盖 copy+promote+删旧源段（`:639-736`，`finally` 释放）；等待 10s / 25ms 轮询 / stale 30s；只用原生 fs，不被测试注入的 `rename`/`writeFile`/`rm` 钩子干扰。
+- **标记原子写与校验**：`app/migrate.mjs:444-460` 校验非数组对象、`version === 1`、`doneAt` 有限数字、`ssh`/`logs` 非空字符串；`:877-887` 改用 `writeFileAtomically`（临时文件 + rename）；`:867-868` 写前再读一次，另一进程已写合法标记则不重复写。
+
+**独立重跑上一轮确定性交错（ssh 向，原 `probe2.mjs` 原样运行）**
+
+```text
+B is paused at rename; legacy ssh still: {"version":1,"projects":{"old":{}}}
+A result: {"ssh":"renamed","logs":"renamed","markerWritten":true,"warnings":[]}
+after A: newRoot/ssh: {"version":1,"projects":{"old":{}}}
+after A: newRoot/logs: {"sessionId":"sess"}
+after A: marker: {"version":1,"doneAt":...,"ssh":"renamed","logs":"renamed"}
+B result: {"ssh":"completed-by-other","logs":"absent","markerWritten":false,"warnings":[]}
+AFTER B: newRoot entries: [ 'logs', 'ssh', 'storage-root-migration.json' ]
+AFTER B: newRoot/ssh exists: true
+AFTER B: legacyRoot/ssh exists: false
+AFTER B: legacyRoot/logs exists: false
+AFTER B: newRoot/logs exists: true
+C (next start): {"skipped":true,"warnings":[]}
+```
+
+上一轮会丢 `ssh` 的同一交错，本轮 B 改为 `completed-by-other`，A 迁移的 `ssh`/`logs` 均保留、旧源已正常移走，**不再丢数据**。
+
+**独立新写 logs 向 barrier（B 先迁 ssh、在 logs rename 前暂停；A 完成 logs 迁移；再放行 B）**
+
+```text
+logs-barrier A: {"ssh":"absent","logs":"renamed","warnings":[]}
+logs-barrier B: {"ssh":"renamed","logs":"completed-by-other","markerWritten":false,"warnings":[]}
+logs-barrier data: {"sessionId":"sess"} ssh: {"version":1,"projects":{"old":{}}} legacy logs exists: false legacy ssh exists: false
+```
+
+**独立并发跨盘（EXDEV 注入 + 真实 `cp`，A 在 cp 内用屏障暂停）**
+
+```text
+while A in cp: B cp calls = 0 lock exists = true
+concurrent copy A: {"ssh":"copied","logs":"copied","warnings":[]}
+concurrent copy B: {"ssh":"completed-by-other","logs":"absent","warnings":[]} B cp total = 0
+concurrent copy data: {"v":1} {"s":1} entries: [ 'logs', 'ssh', 'storage-root-migration.json' ] legacy ssh: false legacy logs: false
+```
+
+锁确实让 B 等 A（B 的 `cp` 调用数为 0）；A 完成后 B 走 `completed-by-other`/`absent`，零告警、数据完整、锁已释放。
+
+**锁与异常路径探针（独立临时目录）**
+
+- copy 失败清理：`{"ssh":"failed","warnings":["存储根迁移：ssh 迁移失败（rename: EXDEV; copy: EACCES），继续启动"],"entries":[],"legacy":true}` —— staging 与锁均清理、目标未残留、旧源完整。
+- 过期锁（`utimes` 设 60s 前）：`{"ssh":"copied","logs":"absent","markerWritten":true,"warnings":[],"lockExists":false,"data":"{\"v\":1}"}` —— stale 锁被清理后正常迁移并释放。
+- 新锁等待上限：`{"ms":10008,"ssh":"failed","warnings":["存储根迁移：等待迁移锁超时（.../.storage-root-migration.lock），跳过本次迁移，继续启动"],"lockExists":true,"legacy":true,"newSsh":false}` —— 10s 后告警跳过，旧源不动、不写标记（残留观察见 N-7）。
+- 持锁者超 30s 被抢锁（A 暂停在 cp，`utimes` 把锁改旧，B 抢锁完成迁移，再放行 A）：`A: {"ssh":"completed-by-other","logs":"absent","markerWritten":false,"warnings":[]}`、`B: {"ssh":"copied","logs":"copied","markerWritten":true,"warnings":[]}`、数据完整、锁最终消失 —— 数据仍安全，但互斥被打破（N-7）。
+- promote 后删旧源前的窗口（A 暂停在 `rm(legacy ssh)`，B 同时启动）：`B: {"ssh":"conflict","logs":"completed-by-other","markerWritten":false,"warnings":["...同时有数据..."]}`、数据完整 —— 出现一次多余冲突告警，无数据丢失（N-8）。
+
+**并发实现自查结论**
+
+- 无死锁：锁为单文件、`ssh`/`logs` 顺序迁移不嵌套持锁；等待有 10s 上限；`finally` 在所有正常/异常返回路径释放锁；copy 失败与 promote 失败均清理 staging；锁文件位于 `newRoot`，不会落入旧源。
+- 未发现新的数据丢失路径：全文件只有 staging 与旧源两处 `rm`；promote 原子且目标非空时不会覆盖；失败回滚不触碰目标。
+- 新测试 `test/storage-root-migration.test.mjs:801-948` 含 ssh barrier、logs barrier、并发跨盘 3 条；单跑 35/35 通过。
+
+### 8.2 B-2 复核：✅ 已修复
+
+- 代码：`app/migrate.mjs:589-592` 新位置 `other`/`unknown`/`unreadable` 返回 `failed`；`:634-637` rename 失败后的目标不可用同样返回 `failed`；`failed` 状态不写标记（`:866`）。旧源是文件/不可读仍为 `failed`（`:568-575`）。
+- 独立重跑上一轮 `probe1`（目标 `newRoot/ssh` 是普通文件）：
+
+```text
+target-is-file r1: {"ssh":"failed","logs":"absent","markerWritten":false,"warnings":["存储根迁移：新 ssh 位置 .../sky4/ssh 不可用（other），不覆盖，继续启动（下次重试）"]}
+marker exists: ERR:ENOENT
+target-is-file r2: {"skipped":false,"ssh":"failed","logs":"absent","markerWritten":false,"warnings":["...不可用（other）...（下次重试）"]}
+legacy ssh still: {}
+```
+
+第二次仍重试并告警、不写标记；测试 `:547-591` 还验证清掉占位文件后第三次正常 `renamed`。`stat` 失败路径由测试 `:593-635` 覆盖（两次 `failed` + 告警，修复后 `renamed`）。自测记录原表 `:48` 与追加表「新位置是文件 / stat 失败 / readdir 失败 → failed、不写标记、下次重试」与代码一致。
+
+### 8.3 N 项逐条复核
+
+| 项 | 返工实现与测试 | 复核结论 |
+|---|---|---|
+| N-1 只传一个显式目录 | `app/main.mjs:524-529` 改为 `migrateSsh = dataDir === undefined`、`migrateLogs = logsDir === undefined`，`:604-606` 传 `migrateSsh/migrateLogs`；`app/migrate.mjs:764-765,839-854` 支持按目录 `disabled`；测试 `:1004-1114` 覆盖 spy 参数与真实 `createMainHost` 两个方向（只迁默认侧，另一侧旧源原样） | ✅ 主问题已落实；**残留 N-1r**：单侧 `disabled` 时另一侧迁移仍会写全局标记（见 §8.6，独立 probe7 复现） |
+| N-2 realpath / 嵌套重叠 | `app/migrate.mjs:420-434` realpath 比较；`:557-564` 逐目录包含判断；`:803-821` 根级包含判断，返回 `overlap` 不迁不删不写标记；测试 `:710-799` 覆盖 symlink 指旧根（`same`）、symlink 指旧根子目录、`SKYLIGHT_HOME` 指 `legacyRoot/ssh`、`legacyRoot/logs`、旧根父级（`overlap`）；独立 probe1 复验 symlink→`same`、嵌套→`overlap` | ✅ 已落实；**备注 N-2r**：包含判断双向保守，`SKYLIGHT_HOME` 为旧根祖先（如 `$HOME`、`~/.dsh`）也 `overlap` 并每次启动告警（数据不动） |
+| N-3 标记原子写/校验 | `app/migrate.mjs:444-460` 校验版本/形状；`:877-887` `writeFileAtomically`；测试 `:637-708` 覆盖损坏 JSON、数组、错误版本、缺字段、写失败；独立 probe1 `marker=[]` 重跑迁移；写失败只告警、已迁数据保留、下次静默 | ✅ 已落实（`conflict`/`copied-kept-legacy` 仍写标记的既有取舍保留，自测记录已声明） |
+| N-4 `sshDir = join(dataDir,'ssh')` | `app/main.mjs:614` 与 `4cf57cf:592` 逐字一致；`.dsh-serial-log` 旧启动器迁移源未动 | ✅ 按要求保持原样（既有行为，非本次引入） |
+| N-5 README/注释 | `README.md:377,407` 明写 `SKYLIGHT_HOME` 覆盖时发现目录 `$SKYLIGHT_HOME/skylight`、存储根 `$SKYLIGHT_HOME`；`README.md:530` 测试数 1715；`host/log-archive.js:1308` 注释改新根；生产代码 grep 旧 `io-workbench/logs` 路径注释仅剩迁移源说明 | ✅ 已落实 |
+| N-6 测试补齐 | `test/storage-root-migration.test.mjs` 21 → **35 条**（+14）：并发 ssh/logs barrier、并发跨盘、新位置文件/stat 失败、标记 4 异常 + 写失败、空旧源、symlink 同路径、嵌套/包含、N-1 单传 spy + 真实两向、回滚不删他进程 target；全量 35/35 通过 | ✅ 已补齐；**残留 N-6r**：去掉锁的变异未被现有并发跨盘用例判红（§8.4 M5），仍缺 stale/所有权/超时、readdir 不可读、marker-disabled 用例 |
+
+### 8.4 独立变异红证（返工新增关键逻辑，6 组）
+
+均在 `205a592` 上临时改坏 → 跑对应测试 → 从 `/tmp/review-scripts/backup-r2/` 恢复 → `diff -q` 确认 → 复跑变绿；每组后真实 `~/.dsh`、`~/.local/state/skylight` 均不存在，最终 `git status --short` 为空。
+
+| 组 | 变异（改了什么） | 红/绿结果（摘录） | 恢复后 |
+|---|---|---|---|
+| M1 | copy 失败回滚把 `rm(stagingDir)` 改成 `rm(targetDir)`（`app/migrate.mjs:685`） | 红 2 条：`✖ copy failure rolls back only its staging dir...`（`staging 已回滚清理` actual 数组非空）、`✖ copy failure rollback never deletes a target...`（`ENOENT .../sky/ssh/ssh-profiles.json`）；`ℹ tests 2 / pass 0 / fail 2` | `tests 2 / pass 2 / fail 0` |
+| M2 | `targetAfterRename === 'data'` 的 `completed-by-other` 改成 `failed`（`app/migrate.mjs:626`） | 红 2 条：`✖ concurrency: ssh rename barrier...`、`✖ concurrency: logs rename barrier...`（均 `actual: 'failed', expected: 'completed-by-other'`）；`tests 2 / pass 0 / fail 2` | `tests 2 / pass 2 / fail 0` |
+| M3 | 标记版本校验 `value.version === STORAGE_MIGRATION_VERSION` 改成 `typeof value.version === 'number'` | 红 1 条：`✖ corrupt / wrong-version / wrong-shape markers...`（`wrong version: 不能静默跳过` actual true expected false）；`tests 1 / pass 0 / fail 1` | `tests 1 / pass 1 / fail 0` |
+| M4 | B-2 分类 `targetState other/unknown/unreadable` 的 `failed` 改回 `conflict`（`app/migrate.mjs:589-592`） | 红 2 条：`✖ a file at the new location is failed...`、`✖ stat failure on the new location is failed...`（均 `actual: 'conflict', expected: 'failed'`）；`tests 2 / pass 0 / fail 2` | `tests 2 / pass 2 / fail 0` |
+| M5 | 去掉 copy 回退锁：`acquireStorageMigrationLock` 顶部直接 `return async () => {}` | **现有并发跨盘用例 3/3 仍绿**（`✔ concurrency: two cross-device migrations running together...`，run1/2/3 均 exit 0）；说明该用例不校验互斥、对「去掉锁」无判别力；但独立 probe8 证明有锁时 B 在 A 持锁期间 `cp` 调用数为 0，且数据仍因 staging+completed-by-other 不丢 | 恢复后 `tests 1 / pass 1 / fail 0` |
+| M6 | 忽略 `migrateSsh=false`：`const ssh = migrateSsh` 改成 `const ssh = true` | 红 1 条：`✖ call site app/main.mjs: only the default logs directory is migrated when dataDir is explicit`；`tests 1 / pass 0 / fail 1` | `tests 1 / pass 1 / fail 0` |
+
+说明：M5 是「变异后现有测试未红」的负结果，如实记录为 N-6r 测试判别力缺口；其余 5 组均按预期红、恢复后绿。
+
+### 8.5 独立全量测试（`205a592`）
+
+```sh
+export GIT_DIR=/mnt/c/Users/Administrator/Documents/projects/dsh-io-workbench/.git/worktrees/sawfish
+export GIT_WORK_TREE=/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/sawfish
+npm test
+```
+
+结果（exit 1，仅因既有环境基线 10 红）：
+
+```text
+ℹ tests 1715
+ℹ suites 0
+ℹ pass 1695
+ℹ fail 10
+ℹ cancelled 0
+ℹ skipped 10
+ℹ todo 0
+ℹ duration_ms 291343.488574
+```
+
+- 基线 `4cf57cf`：1680 总 / 1660 过 / 10 红 / 10 跳过；新增 35 条测试（1680+35=1715，1660+35=1695）全部通过。
+- 10 红与基线名单逐条一致：`ensure-electron` 4、`host-composition` 2、`serial-cli-launcher` 2、`intermittent-tools` 1、`ssh-profile-client` 1；10 跳过同基线口径；已知 flake 未红。
+- 新测试文件单跑：`node --test --test-isolation=none test/storage-root-migration.test.mjs` → `tests 35 / pass 35 / fail 0`。
+- 运行前后真实 `~/.dsh`、`~/.local/state/skylight` 均不存在；`test/encoding.test.mjs` 通过。
+- 范围/边界：`git diff 4cf57cf 205a592` 仍为 13 文件 +2227/−73，无无关文件；`app/services.mjs` 仍无 diff；`client.js` 零漂移（`node scripts/build-client.mjs` 输出 up to date，`git diff --exit-code client.js` 通过）；`package.json` 版本仍 `0.4.0`、`package-lock.json`/`.gitattributes` 无 diff；`.dsh-serial-log` 旧启动器迁移源未动。
+
+### 8.6 最终结论与剩余项
+
+**最终结论：🟢 通过（阻断项 0）**。第 1 轮 B-1、B-2 均已独立复核修复；返工未引入新的阻断问题。剩余非阻断项 **5** 条（均为残留观察/测试缺口/已知取舍，不构成合入阻断）：
+
+- **N-1r（中，返工残留）单侧 `disabled` 时写全局标记导致后续默认启动跳过未迁侧**：独立 probe7 复现——`migrateStorageRoot({ migrateSsh:false, migrateLogs:true })` 输出 `{"ssh":"disabled","logs":"renamed","markerWritten":true}`，标记为 `{"version":1,...,"ssh":"disabled","logs":"renamed"}`；随后默认 `migrateStorageRoot()` 输出 `{"skipped":true,"ssh":"skipped","logs":"skipped"}`，旧 `legacyRoot/ssh` 仍在、新 `newRoot/ssh` 不存在。当前生产入口 `main()` 不传 `dataDir`/`logsDir`（两者默认都迁），故不影响生产主路径；但 `createMainHost` 支持单侧显式注入，建议任一状态为 `disabled` 时不写整体完成标记，或把标记改为按侧记录。
+- **N-2r（低，保守行为）祖先目录也被判 `overlap`**：独立 probe7 `SKYLIGHT_HOME=home`（包含 `legacyRoot`）输出 `{"ssh":"overlap","logs":"overlap","markerWritten":false,"warnings":["...路径重叠...跳过迁移，不迁不删"]}`；旧源安全但每次启动都告警、不会迁入 `$HOME/{ssh,logs}`。若这是有意保守可保留，建议在 README/自测记录写明；否则把根级判断收窄为 `newRoot` 位于 `legacyRoot` 内或等于旧根（祖先方向仅在目标与旧源目录重叠时拒绝）。
+- **N-6r（低，测试缺口）**：现有并发跨盘测试对「去掉锁」不红（§8.4 M5 3/3 绿），建议增加「持锁期间第二进程必须等待/不得进入 cp」断言或屏障；另缺 stale 锁/锁所有权/锁超时、`readdir` 不可读、`migrateSsh/migrateLogs` 禁用后标记语义的测试。
+- **N-7（中，并发鲁棒性）stale 锁与锁所有权**：`app/migrate.mjs:510-515` 仅按 mtime >30s 判 stale，copy 超过 30s（大日志跨盘复制完全可能）时可被另一进程抢锁；`:497-503` 释放锁不校验 owner，原持锁者恢复后可能删掉新持锁者的锁（probe9 已复现抢锁，数据因 staging + completed-by-other 仍完整）；进程崩溃遗留锁时，30s 内的下次启动会等待 10s 后告警跳过迁移（probe8，旧源不动，但该次启动看不到 SSH/日志数据）。建议锁文件记录 pid/token，释放时校验归属；等待/心跳刷新 mtime；按 pid 存活清理死锁或缩短超时。
+- **N-8（低，并发告警噪声）跨盘 promote 后删旧源前的窗口会误报 `conflict`**：probe10 在 A promote 完成、尚未 `rm(legacyDir)` 时启动 B，B 输出 `{"ssh":"conflict",...}` 并告警「同时有数据」，随后 A 完成删除；数据完整、下次启动静默，但用户会看到一次多余冲突告警。建议在判定 `conflict` 前重查标记/锁，或目标有数据且旧源在锁内即将删除时按 `completed-by-other` 处理。
+
+已知取舍/未验证项不变：`conflict` 与 `copied-kept-legacy` 仍写幂等标记（第二次启动静默；用户之后清理新根/旧副本不会自动重触发迁移）；真实 Windows 实机跨盘 EXDEV、NTFS ACL/占用、`%LOCALAPPDATA%` 默认路径仍未实跑（自测记录 R6 已声明），建议修完上述非阻断项后在真实 Windows 做一次一次性迁移冒烟（旧 `~/.dsh` 数据、跨盘 `SKYLIGHT_HOME`、占用/冲突、0600/0700 权限、幂等）。
+
+### 8.7 交回摘要（返工复核后）
+
+- 评审分支：`review-storage-root`（基于 `main` @ `4cf57cf`，仅本报告文件变更；更新提交见分支 HEAD）
+- 复核对象：`move-storage-root` @ `205a59227fc1ccdbc4fa5c8b2af493dc0d8bb363`（父 `03124ce`，基点 `4cf57cf`）
+- 最终结论：**🟢 通过**
+- 阻断项：**0**（第 1 轮 B-1、B-2 均已复核修复）
+- 剩余非阻断项：**5**（N-1r、N-2r、N-6r、N-7、N-8；N-3/N-4/N-5 复核通过）
+- 独立变异：**6 组**（回滚删 target、去 completed-by-other、弱化标记版本、B-2 改回 conflict、去锁、忽略 migrateSsh=false）：5 组红/恢复绿，M5（去锁）现有测试 3/3 绿并记为 N-6r
+- 独立全量 `npm test`：**1715 总 / 1695 过 / 10 红 / 10 跳过**（基线 1680 / 1660 / 10 / 10；新增 35 条全过；10 红均为基线环境项）
