@@ -45,15 +45,15 @@ function paneOf(tree, id = 's1') {
 /** 关闭请求一直挂起：这就是「宿主还没回话」的那段时间。 */
 function pendingCloseRouter(names = ['s1']) {
   return makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(names) } },
-    'serialLog/session/close': () => new Promise(() => {}),
+    'sessions.list': { ok: true, value: { sessions: sessionList(names) } },
+    'sessions.close': () => new Promise(() => {}),
   });
 }
 
 function closeTimeoutRouter() {
   return makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
-    'serialLog/session/close': () => ({
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.close': () => ({
       ok: false,
       error: { code: 'session/close-timeout', message: 'driver still owns the port' },
     }),
@@ -190,7 +190,7 @@ test('冻结时序: 点「断开」当场冻结，data 帧不再追加也不再�
   // 关闭请求必须真的发出去，而且冻结不影响它。
   await tick();
   assert.equal(
-    booted.calls.filter(call => call.endpoint === 'serialLog/session/close').length,
+    booted.calls.filter(call => call.endpoint === 'sessions.close').length,
     1,
     '关闭请求照常发出',
   );
@@ -422,8 +422,8 @@ test('旧 Host（快照没有 streamSeq）: 对账照常，缺口不翻倍', asy
 
 test('成功断开后迟到的 data 帧被直接忽略，不追加也不重绘', async (t) => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
-    'serialLog/session/close': { ok: true, value: { closed: true } },
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.close': { ok: true, value: { closed: true } },
   });
   const counter = await bootWithCounter(t, router);
   const { booted } = counter;
@@ -684,7 +684,7 @@ test('冻结超时: 宿主永不回话 → 5 s 后自动解冻、提示「断开
   const counter = await bootWithCounter(t, pendingCloseRouter());
   const { booted } = counter;
   emit(booted, snapshotFrame([line('base')]));
-  const closeCallsBefore = booted.calls.filter(call => call.endpoint === 'serialLog/session/close').length;
+  const closeCallsBefore = booted.calls.filter(call => call.endpoint === 'sessions.close').length;
   counter.reset();
 
   const startedAt = Date.now();
@@ -712,7 +712,7 @@ test('冻结超时: 宿主永不回话 → 5 s 后自动解冻、提示「断开
 
   await tick();
   assert.equal(
-    booted.calls.filter(call => call.endpoint === 'serialLog/session/close').length,
+    booted.calls.filter(call => call.endpoint === 'sessions.close').length,
     closeCallsBefore + 1,
     '超时后不许自动重发关闭请求',
   );
@@ -780,7 +780,7 @@ test('冻结超时: 连续两次点「断开」只有一个定时器在跑（重
     // 关闭请求只发一次：再点只是重新计时。
     await tick();
     assert.equal(
-      booted.calls.filter(call => call.endpoint === 'serialLog/session/close').length,
+      booted.calls.filter(call => call.endpoint === 'sessions.close').length,
       1,
       '再点一次不许重发关闭请求',
     );

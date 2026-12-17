@@ -19,6 +19,7 @@ import {
   nameTableViolations,
   protocolNameViolations,
   resolveImportTarget,
+  retiredRpcSurfaceViolations,
   shellDeviceImportViolations,
   shellHostImportViolations,
   stringLiterals,
@@ -722,26 +723,51 @@ const appFiles = () => listSource(path.join(ROOT, 'app'));
  * `/api/serialLog/*` 那 26 条 Fetch 路由（以及 `/api/ports.list` 别名）与
  * `host/rpc.js`、`host/serial-cli-bridge.js` 都没有生产调用方，已删除。它们一旦
  * 被 import 回来或重新挂上路由，主机就多出第二条驱动面——绕过动作面的校验、作用域
- * 与错误码。判据是源码里的路由字面量与解析后的 import 目标（转义/拼接写法走
- * `importSpecifiers` 同一条解码路径）。
+ * 与错误码。
+ *
+ * 判据全部走解码后的字面量/说明符（`retiredRpcSurfaceViolations`）：
+ * `\u`/`\x`/`\u{}`、相邻拼接、常量模板插值、`createRequire(...)(...)`（含嵌套括号）
+ * 与转义标识符都能还原；打包面（`client-src/` + `client.js`）额外禁止旧方法方言
+ * （`serialLog/session/list` 等 26 个旧端点名）。
+ *
+ * 扫描面：`app/`、`host/`、`shell/`、`mcp/`、`client-src/` 与 `client.js`。
+ * **不含** `scripts/`：develop 基准/截图 harness（`bench-*`、`u36/capture`）里的旧方法名
+ * 只是本地 mock 的键，不是进程入口，也不 import client.js 或 host/rpc.js；把它们纳入
+ * 会让守卫把“渲染基准的假宿主”当成生产调用方。变量说明符是静态分析边界：字面量若
+ * 以已删模块路径出现仍会被兜底判红，但 `const m='session/'+verb` 这类动态拼接判不了。
  */
 test('architecture: the retired flat /api/serialLog RPC surface stays out of production', () => {
   const files = [...appFiles(), ...hostFiles(), ...shellFiles(), ...mcpFiles(), path.join(ROOT, 'client.js')];
-  const RETIRED_MODULES = Object.freeze(['host/rpc.js', 'host/serial-cli-bridge.js']);
   const offenders = [];
   for (const file of files) {
     const relative = relOf(file);
-    const source = stripJsComments(readFileSync(file, 'utf8'));
-    if (source.includes('/api/serialLog')) offenders.push(`${relative}: /api/serialLog 路由字面量`);
-    for (const spec of importsOf(file)) {
-      const target = resolveImportTarget(spec, relative);
-      if (target !== null && RETIRED_MODULES.includes(target)) offenders.push(`${relative} -> ${target}`);
-    }
+    offenders.push(...retiredRpcSurfaceViolations(readFileSync(file, 'utf8'), relative));
   }
   assert.deepEqual(
     [...new Set(offenders)],
     [],
     '旧扁平 RPC（host/rpc.js）/ 旧 CLI 桥是死端点：生产入口不许再 import 或重挂路由',
+  );
+});
+
+/**
+ * 同一条红线的打包面：`client-src/` 与 `client.js` 是随安装包发布的渲染层。
+ *
+ * 它们不许再出现旧方法方言（`serialLog/session/list`、`serialLog/ssh/terminal/*`、
+ * `serialLog/logs/*` 等）——这些字符串经 DSH 的 `rpc.call('/api', method)` 会拼出
+ * 已删除的 `/api/serialLog/*` 路由。路由字面量与已删模块同样按解码后的值判。
+ */
+test('architecture: the packaged client carries no retired serialLog method dialect', () => {
+  const files = [...clientFiles(), path.join(ROOT, 'client.js')];
+  const offenders = [];
+  for (const file of files) {
+    const relative = relOf(file);
+    offenders.push(...retiredRpcSurfaceViolations(readFileSync(file, 'utf8'), relative, { scanMethods: true }));
+  }
+  assert.deepEqual(
+    [...new Set(offenders)],
+    [],
+    '渲染层只许说冻结动作名；旧方法方言会拼出已删除的 /api/serialLog 路由',
   );
 });
 

@@ -1277,6 +1277,9 @@ export class SerialLogModel {
       socket = this.#transport.stream(record.id, {
         transport: 'serial',
         query: this.#scopeParams(),
+        // 重载要一条**新**流（新快照 + 新基线）；接缝默认每会话复用一条，
+        // 所以显式要求重连，旧流仍由调用方在挂好新流之后再关。
+        ...(previous === null || previous === undefined ? {} : { reconnect: true }),
       }).socket;
     } catch (error) {
       record.error = normalizeError({

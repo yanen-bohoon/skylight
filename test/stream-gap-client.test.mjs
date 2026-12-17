@@ -57,7 +57,7 @@ function paneOf(tree, id = 's1') {
 }
 
 test('断流提示: 两帧之间的缺口算出准确行数，并显示一条常驻提示', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   emit(booted, dataFrame({ seq: 2, totalLines: 3, lines: [line('a'), line('b'), line('c')] }));
@@ -80,7 +80,7 @@ test('断流提示: 两帧之间的缺口算出准确行数，并显示一条常
 });
 
 test('断流提示: 持续丢帧只更新同一条提示的计数，日志区不刷屏', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   emit(booted, dataFrame({ seq: 2, totalLines: 2, lines: [line('a'), line('b')] }));
@@ -102,7 +102,7 @@ test('断流提示: 持续丢帧只更新同一条提示的计数，日志区不
 });
 
 test('断流提示: 正常速率下不出现提示', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   for (let index = 0; index < 30; index += 1) {
@@ -119,7 +119,7 @@ test('断流提示: 正常速率下不出现提示', async () => {
 });
 
 test('断流提示: 重连 / 重订阅的快照清掉提示，不把重连报成断流', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   emit(booted, dataFrame({ seq: 2, totalLines: 2, lines: [line('a'), line('b')] }));
@@ -135,7 +135,7 @@ test('断流提示: 重连 / 重订阅的快照清掉提示，不把重连报成
 });
 
 test('断流提示: 重载先保证据再换流，新快照到达才重新定基（失败时提示不消失）', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   emit(booted, dataFrame({ seq: 2, totalLines: 1, lines: [line('a')] }));
@@ -189,7 +189,7 @@ const sleep = ms => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 test('断流判据: 3 秒收不到任何帧就报「中断 N 秒」，与丢行提示同时存在，来帧即消失', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: mixedSessionList() } },
+    'sessions.list': { ok: true, value: { sessions: mixedSessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.subscribe(() => {});
@@ -226,7 +226,7 @@ test('断流判据: 3 秒收不到任何帧就报「中断 N 秒」，与丢行�
 });
 
 test('断流判据: 150 行/秒（Host 每秒心跳）连续 3.6 秒不误报', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   booted.logModel.subscribe(() => {});
   emit(booted, snapshotFrame());
@@ -259,7 +259,7 @@ test('断流判据: 150 行/秒（Host 每秒心跳）连续 3.6 秒不误报', 
 
 
 test('缓冲溢出: droppedLines 在日志区可见，重载也不会假装补齐', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   emit(booted, dataFrame({ seq: 2, totalLines: 2, lines: [line('a'), line('b')] }));
@@ -285,7 +285,7 @@ test('缓冲溢出: droppedLines 在日志区可见，重载也不会假装补�
 });
 
 test('状态帧被丢: 用 Host 丢帧总数识别「状态可能不同步」，state 帧到达后清除', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   emit(booted, dataFrame({ seq: 2, totalLines: 2, lines: [line('a'), line('b')] }));
@@ -313,7 +313,7 @@ test('状态帧被丢: 用 Host 丢帧总数识别「状态可能不同步」，
 });
 
 test('清空日志: 丢行提示与计数复位，但流基线保留，之后的缺口照常检出', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   emit(booted, dataFrame({ seq: 2, totalLines: 1, lines: [line('a')] }));
@@ -336,7 +336,7 @@ test('清空日志: 丢行提示与计数复位，但流基线保留，之后的
 });
 
 test('重复或回退的 streamSeq 不重复计账，也不清掉已有缺口', async () => {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   emit(booted, dataFrame({ seq: 2, totalLines: 2, lines: [line('a'), line('b')] }));

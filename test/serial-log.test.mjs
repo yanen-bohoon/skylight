@@ -21,7 +21,7 @@ import { SerialLogService } from '../host/serial-service.js';
 
 function singleSession(overrides = {}) {
   return makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
     ...overrides,
   });
 }
@@ -97,7 +97,7 @@ test('settings defaults travel on session/open and the native port keeps auto-re
   logModel.updateNewSessionDraft({ autoReconnect: false });
   const result = await logModel.submitNewSession();
   assert.equal(result.ok, true);
-  const call = booted.calls.filter(item => item.endpoint === 'serialLog/session/open').at(-1);
+  const call = booted.calls.filter(item => item.endpoint === 'serial.open').at(-1);
   const payload = { ...call.payload };
   assert.equal(payload.path, 'COM18');
   assert.equal(payload.baudRate, 115200);
@@ -382,7 +382,7 @@ test('an external session attaches once, reports external state and closes clean
 test('close failures keep logs and the session while retry closes and reopens the port', async () => {
   let closeAttempts = 0;
   const router = singleSession({
-    'serialLog/session/close': () => {
+    'sessions.close': () => {
       closeAttempts += 1;
       if (closeAttempts === 1) {
         return { ok: false, error: { code: 'session/close-failed', message: 'port held by another process' } };
@@ -435,7 +435,7 @@ test('stream errors keep logs and expose diagnostics that can be retried', async
 test('a port discovery error keeps open sessions and their logs without empty-state copy', async () => {
   let failPorts = false;
   const router = singleSession({
-    'serialLog/ports/list': () => (failPorts
+    'ports.list': () => (failPorts
       ? { ok: false, error: { code: 'port/list-failed', message: 'catalog unavailable' } }
       : { ok: true, value: { ports: [{ path: 'COM18', name: 'ESP32-S3', kind: 'native', stableId: 'COM18' }] } }),
   });

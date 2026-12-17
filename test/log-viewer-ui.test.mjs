@@ -64,11 +64,11 @@ function storageWithHistory(entry) {
 /** 历史列表要显示 SSH/COM 两组，这里给一条 SSH 记录让「串口行」不至于被当成唯一来源。 */
 function routerWithLogs({ sessions = [], prune = { ok: true, value: { deleted: 0, freedBytes: 0, days: 3, errors: [] } }, page = null, settings = { ok: true, value: { settings: { retentionDays: 3 } } } } = {}) {
   return makeRouter({
-    'serialLog/session/list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
-    'serialLog/logs/sessions': () => ({ ok: true, value: { sessions } }),
-    'serialLog/logs/prune': () => prune,
-    'serialLog/logs/settings': () => settings,
-    'serialLog/logs/read': () => (typeof page === 'function' ? page() : page ?? {
+    'sessions.list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
+    'logs.sessions': () => ({ ok: true, value: { sessions } }),
+    'logs.prune': () => prune,
+    'logs.settings': () => settings,
+    'logs.read': () => (typeof page === 'function' ? page() : page ?? {
       ok: true,
       value: { bytes: Buffer.from('{"t":1700000000000,"s":"rx","x":"hello\\n"}\n', 'utf8').toString('base64'), eof: true, badLines: 0, nextOffsetBytes: 60 },
     }),
@@ -166,15 +166,15 @@ test('item27 界面 · 打开一次真的 prune，提示按删除原因分开报
   const booted = await bootWithHistory({
     sessions: [],
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
-      'serialLog/logs/sessions': () => ({ ok: true, value: { sessions: [] } }),
-      'serialLog/logs/prune': (payload) => {
+      'sessions.list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
+      'logs.sessions': () => ({ ok: true, value: { sessions: [] } }),
+      'logs.prune': (payload) => {
         calls.push({ ...payload });
         // 4 个删除里 2 个是保留期到期、1 个是容量淘汰、1 个是崩溃残留清理——
         // 汇总必须分开报，不许把容量/崩溃都算成「过期删除」。
         return { ok: true, value: { deleted: 4, crashed: 1, evicted: 1, freedBytes: 4 * 1024 * 1024, days: 3, errors: [] } };
       },
-      'serialLog/logs/settings': { ok: true, value: { settings: { retentionDays: 3 } } },
+      'logs.settings': { ok: true, value: { settings: { retentionDays: 3 } } },
     }),
   });
   assert.equal(calls.length, 1, '面板打开只清一次');
@@ -241,14 +241,14 @@ test('item27 界面 · 清空 storage：请求不带 days，没删东西时不�
     storage: storageWithHistory(serialHistoryEntry()),
     sessions: [],
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
-      'serialLog/logs/sessions': () => ({ ok: true, value: { sessions: [] } }),
-      'serialLog/logs/prune': (payload) => {
+      'sessions.list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
+      'logs.sessions': () => ({ ok: true, value: { sessions: [] } }),
+      'logs.prune': (payload) => {
         pruneCalls.push({ ...payload });
         // Host 构造值是 30 天；没有用户 days 时 Host 用自己这个值。
         return { ok: true, value: { deleted: 0, evicted: 0, crashed: 0, freedBytes: 0, days: 30, errors: [] } };
       },
-      'serialLog/logs/settings': { ok: true, value: { settings: { retentionDays: 30 } } },
+      'logs.settings': { ok: true, value: { settings: { retentionDays: 30 } } },
     }),
   });
   assert.equal(pruneCalls.length, 1, '面板打开清一次');
@@ -272,12 +272,12 @@ test('item27 界面 · 保留天数 0/负数：什么都没删时不显示清理
     const booted = await bootWithHistory({
       sessions: [],
       router: makeRouter({
-        'serialLog/session/list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
-        'serialLog/logs/sessions': () => ({ ok: true, value: { sessions: [] } }),
-        'serialLog/logs/prune': () => ({
+        'sessions.list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
+        'logs.sessions': () => ({ ok: true, value: { sessions: [] } }),
+        'logs.prune': () => ({
           ok: true, value: { deleted: 0, evicted: 0, crashed: 0, freedBytes: 0, days, errors: [] },
         }),
-        'serialLog/logs/settings': { ok: true, value: { settings: { retentionDays: days } } },
+        'logs.settings': { ok: true, value: { settings: { retentionDays: days } } },
       }),
     });
     const { tree } = renderPanel(booted);
@@ -511,9 +511,9 @@ test('item27 界面 · 跨刷新：新窗口打开后仍分得清「保留期到
   const first = await bootWithHistory({
     storage: shared,
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
-      'serialLog/logs/sessions': () => ({ ok: true, value: { sessions } }),
-      'serialLog/logs/prune': () => {
+      'sessions.list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
+      'logs.sessions': () => ({ ok: true, value: { sessions } }),
+      'logs.prune': () => {
         // 清理发生：这个目录被保留期删掉。逐目录原因由 Host 给出，前端照抄。
         sessions = [];
         return {
@@ -524,7 +524,7 @@ test('item27 界面 · 跨刷新：新窗口打开后仍分得清「保留期到
           },
         };
       },
-      'serialLog/logs/settings': { ok: true, value: { settings: { retentionDays: 3 } } },
+      'logs.settings': { ok: true, value: { settings: { retentionDays: 3 } } },
     }),
   });
   for (let index = 0; index < 12; index += 1) await new Promise(resolve => setTimeout(resolve, 0));
@@ -534,10 +534,10 @@ test('item27 界面 · 跨刷新：新窗口打开后仍分得清「保留期到
     storage: shared,
     sessions: [],
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
-      'serialLog/logs/sessions': () => ({ ok: true, value: { sessions: [] } }),
-      'serialLog/logs/prune': () => ({ ok: true, value: { deleted: 0, freedBytes: 0, days: 3, errors: [] } }),
-      'serialLog/logs/settings': { ok: true, value: { settings: { retentionDays: 3 } } },
+      'sessions.list': { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } },
+      'logs.sessions': () => ({ ok: true, value: { sessions: [] } }),
+      'logs.prune': () => ({ ok: true, value: { deleted: 0, freedBytes: 0, days: 3, errors: [] } }),
+      'logs.settings': { ok: true, value: { settings: { retentionDays: 3 } } },
     }),
   });
   const { tree } = renderPanel(second);

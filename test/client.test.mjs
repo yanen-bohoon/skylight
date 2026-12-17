@@ -179,11 +179,16 @@ test('slot registrations stay inside slots.inject and keep the main/right-pane/h
   assert.deepEqual(injections, [
     'sidebar.right.pane.tab.title',
     'main',
-    'sidebar.right.pane.tab',
-    'conversation.session.header.utilities',
+    'shell.sidebar.tree',
+    'shell.sidebar.devices',
+    'shell.sidebar.new',
+    'shell.sidebar.sheet',
+    'shell.quit',
+    'shell.sidebar.tools',
+    'shell.topbar.actions',
   ]);
-  assert.equal(slotRegistrations.length, 4);
-  assert.equal(effects.length, 7);
+  assert.equal(slotRegistrations.length, 9);
+  assert.equal(effects.length, 12);
   assert.ok(!injections.includes('sidebar.panellist'));
   for (const effect of effects) {
     assert.equal(typeof effect.label, 'string');
@@ -205,7 +210,7 @@ test('models expose the multi-session workbench API and refresh ports through th
   await model.refresh();
   // U23：端口列表走冻结动作名（§4.4 F `ports.list`），地址与令牌归接缝，模型只说动作与参数。
   const listCall = booted.calls.find(call => call.endpoint === 'ports.list');
-  assert.equal(listCall.channel, '/api');
+  assert.equal(listCall.channel, 'shell');
   assert.equal(JSON.stringify(listCall.payload), '{}');
   assert.equal(typeof listCall.signal.aborted, 'boolean');
 
@@ -221,7 +226,7 @@ test('models expose the multi-session workbench API and refresh ports through th
 
 test('session/list adopts every server session, one tab each, and one stream per session', async () => {
   const router = makeRouter({
-    'serialLog/session/list': {
+    'sessions.list': {
       ok: true,
       value: { sessions: sessionList(['s1', 's2']) },
     },
@@ -252,7 +257,7 @@ test('session cards show origin badges and the rail keeps a reusable history lis
     dshSessionId: index === 0 ? 'dsh-a' : 'dsh-b',
   }));
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions } },
+    'sessions.list': { ok: true, value: { sessions } },
   });
   const booted = await prepare(boot({ router }));
   const tree = renderPanel(booted).tree;
@@ -273,7 +278,7 @@ test('session cards show origin badges and the rail keeps a reusable history lis
 test('session/list reconciliation removes sessions the Host no longer reports', async () => {
   let sessions = sessionList(['s1', 's2']);
   const router = makeRouter({
-    'serialLog/session/list': () => ({ ok: true, value: { sessions } }),
+    'sessions.list': () => ({ ok: true, value: { sessions } }),
   });
   const booted = await prepare(boot({ router }));
   assert.deepEqual([...booted.logModel.getSnapshot().tabs], ['s1', 's2']);
@@ -295,24 +300,30 @@ test('session/list reconciliation removes sessions the Host no longer reports', 
   assert.equal(booted.logModel.getSnapshot().activeSessionId, null);
 });
 
-test('session/current is the fallback when session/list is unavailable', async () => {
+test('the sessions.list fallback (active entry) is used when the list read fails', async () => {
+  // 壳里没有单独的 session/current：`host-service-map` 的 getCurrentSession 从
+  // `sessions.list` 的 active 条目得出来。第一次读列表失败时，模型走同一条兜底。
+  let listCalls = 0;
   const router = makeRouter({
-    'serialLog/session/list': {
-      ok: false,
-      error: { code: 'serialLog/unknown-endpoint', message: 'session/list is not implemented' },
-    },
-    'serialLog/session/current': {
-      ok: true,
-      value: {
-        session: {
-          id: 'fallback-1',
-          path: 'COM7',
-          baudRate: 9600,
-          kind: 'bridge',
-          stableId: 'COM7',
-          state: 'connected',
+    'sessions.list': () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return { ok: false, error: { code: 'serialLog/unknown-endpoint', message: 'list read failed' } };
+      }
+      return {
+        ok: true,
+        value: {
+          sessions: [{
+            id: 'fallback-1',
+            path: 'COM7',
+            baudRate: 9600,
+            kind: 'bridge',
+            stableId: 'COM7',
+            state: 'connected',
+            active: true,
+          }],
         },
-      },
+      };
     },
   });
   const booted = await prepare(boot({ router }));
@@ -339,7 +350,7 @@ test('multiple ports open concurrently without auto-closing the previous session
   assert.equal(snapshot.tabs.length, 2);
   assert.equal(snapshot.activeSessionId, 's2');
   assert.equal(snapshot.railCollapsed, false);
-  assert.equal(booted.calls.filter(call => call.endpoint === 'serialLog/session/close').length, 0);
+  assert.equal(booted.calls.filter(call => call.endpoint === 'sessions.close').length, 0);
   assert.equal(booted.sockets.length, 2);
 
   const { tree } = renderPanel(booted);
@@ -359,7 +370,7 @@ test('multiple ports open concurrently without auto-closing the previous session
 
 test('tab clicks, left accordion and pane activation stay in sync; closing a tab closes that session', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.activateSession('s2');
@@ -385,7 +396,7 @@ test('tab clicks, left accordion and pane activation stay in sync; closing a tab
   closeTabButton(tree, 's2').props.onClick({ stopPropagation() {} });
   await new Promise(resolve => setTimeout(resolve, 10));
   snapshot = booted.logModel.getSnapshot();
-  let closeCalls = booted.calls.filter(call => call.endpoint === 'serialLog/session/close');
+  let closeCalls = booted.calls.filter(call => call.endpoint === 'sessions.close');
   assert.equal(closeCalls.length, 1);
   assert.equal(closeCalls[0].payload.sessionId, 's2');
   assert.deepEqual([...snapshot.sessions].map(item => item.id), ['s1']);
@@ -397,7 +408,7 @@ test('tab clicks, left accordion and pane activation stay in sync; closing a tab
   closeTabButton(tree, 's1').props.onClick({ stopPropagation() {} });
   await new Promise(resolve => setTimeout(resolve, 10));
   snapshot = booted.logModel.getSnapshot();
-  closeCalls = booted.calls.filter(call => call.endpoint === 'serialLog/session/close');
+  closeCalls = booted.calls.filter(call => call.endpoint === 'sessions.close');
   assert.equal(closeCalls.length, 2);
   assert.equal(closeCalls[1].payload.sessionId, 's1');
   assert.deepEqual([...snapshot.sessions], []);
@@ -409,7 +420,7 @@ test('tab clicks, left accordion and pane activation stay in sync; closing a tab
 
 test('vertical and horizontal splits render both panes, mark the participant teal and follow pane clicks', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.setLayout('split-v');
@@ -447,7 +458,7 @@ test('vertical and horizontal splits render both panes, mark the participant tea
 
 test('activating an SSH tab tells the Host which session the Agent should reuse', async () => {
   const router = makeRouter({
-    'serialLog/session/list': {
+    'sessions.list': {
       ok: true,
       value: {
         sessions: [
@@ -461,15 +472,15 @@ test('activating an SSH tab tells the Host which session the Agent should reuse'
   booted.logModel.activateSession('ssh-2');
   await new Promise((resolve) => { setTimeout(resolve, 0); });
 
-  const calls = booted.calls.filter(call => call.endpoint === 'serialLog/ssh/terminal/active');
+  const calls = booted.calls.filter(call => call.endpoint === 'sessions.activate');
   assert.ok(calls.length > 0, 'activating an SSH tab must notify the Host');
   assert.equal(calls.at(-1).payload.sessionId, 'ssh-2');
 });
 
 test('settings exposes the SSH command blacklist classes and their rule card', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
-    'serialLog/ssh/guard/get': {
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
+    'ssh.guard.get': {
       ok: true,
       value: {
         guard: {
@@ -508,7 +519,7 @@ test('settings exposes the SSH command blacklist classes and their rule card', a
 
 test('send mode lives in settings; the appbar keeps only the layout switch', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   const { tree } = renderPanel(booted);
@@ -537,26 +548,26 @@ test('composer mode writes the pane payload with the configured mode, ending and
   booted.logModel.updateSendDraft('s1', { text: 'AT+RST', mode: 'text', lineEnding: 'CRLF' });
   let result = await booted.logModel.writeSession('s1');
   assert.equal(result.ok, true);
-  let write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
+  let write = booted.calls.filter(call => call.endpoint === 'serial.write').at(-1);
   assert.deepEqual({ ...write.payload }, {
-    sessionId: 's1', data: 'AT+RST\r\n', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+    sessionId: 's1', data: 'AT+RST\r\n', encoding: 'utf8', scopeLevel: 'global', projectKey: 'io-workbench-default',
   });
   assert.equal(booted.logModel.getSnapshot().sessions[0].sendDraft.text, '');
 
   booted.logModel.updateSendDraft('s1', { text: '41 54 2B', mode: 'hex' });
   result = await booted.logModel.writeSession('s1');
   assert.equal(result.ok, true);
-  write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
+  write = booted.calls.filter(call => call.endpoint === 'serial.write').at(-1);
   assert.deepEqual({ ...write.payload }, {
-    sessionId: 's1', data: '41542B', encoding: 'hex', scopeLevel: 'project', projectKey: 'io-workbench-default',
+    sessionId: 's1', data: '41542B', encoding: 'hex', scopeLevel: 'global', projectKey: 'io-workbench-default',
   });
 
-  const writes = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length;
+  const writes = booted.calls.filter(call => call.endpoint === 'serial.write').length;
   booted.logModel.updateSendDraft('s1', { text: '4', mode: 'hex' });
   result = await booted.logModel.writeSession('s1');
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'serialLog/invalid-hex');
-  assert.equal(booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length, writes);
+  assert.equal(booted.calls.filter(call => call.endpoint === 'serial.write').length, writes);
   assert.equal(booted.logModel.getSnapshot().sessions[0].sendError, 'serialLog/invalid-hex');
 
   booted.logModel.setLayout('split-v');
@@ -572,12 +583,12 @@ test('composer mode writes the pane payload with the configured mode, ending and
 
   await booted.logModel.writeSession('s1');
   await booted.logModel.writeSession('s2');
-  const writesList = booted.calls.filter(call => call.endpoint === 'serialLog/session/write');
+  const writesList = booted.calls.filter(call => call.endpoint === 'serial.write');
   assert.deepEqual({ ...writesList.at(-2).payload }, {
-    sessionId: 's1', data: 'PING\n', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+    sessionId: 's1', data: 'PING\n', encoding: 'utf8', scopeLevel: 'global', projectKey: 'io-workbench-default',
   });
   assert.deepEqual({ ...writesList.at(-1).payload }, {
-    sessionId: 's2', data: 'PONG', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+    sessionId: 's2', data: 'PONG', encoding: 'utf8', scopeLevel: 'global', projectKey: 'io-workbench-default',
   });
   assert.equal(sessionById(booted.logModel.getSnapshot(), 's1').sendDraft.text, '');
   assert.equal(sessionById(booted.logModel.getSnapshot(), 's2').sendDraft.text, '');
@@ -592,22 +603,22 @@ test('ASCII encoding validates 7-bit payloads, honors draft.encoding and never o
   assert.equal(session.sendDraft.encoding, 'ASCII');
   assert.equal(session.sendDraft.charset, 'ASCII');
 
-  let writesBefore = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length;
+  let writesBefore = booted.calls.filter(call => call.endpoint === 'serial.write').length;
   let result = await logModel.writeSession('s1');
   assert.equal(result.ok, true);
-  assert.equal(booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length, writesBefore + 1);
-  let write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
+  assert.equal(booted.calls.filter(call => call.endpoint === 'serial.write').length, writesBefore + 1);
+  let write = booted.calls.filter(call => call.endpoint === 'serial.write').at(-1);
   assert.deepEqual({ ...write.payload }, {
-    sessionId: 's1', data: 'OK', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+    sessionId: 's1', data: 'OK', encoding: 'utf8', scopeLevel: 'global', projectKey: 'io-workbench-default',
   });
   assert.equal(sessionById(logModel.getSnapshot(), 's1').sendDraft.text, '');
 
   logModel.updateSendDraft('s1', { text: '温度', mode: 'text', lineEnding: 'none', encoding: 'ASCII' });
-  writesBefore = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length;
+  writesBefore = booted.calls.filter(call => call.endpoint === 'serial.write').length;
   result = await logModel.writeSession('s1');
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'serialLog/non-ascii');
-  assert.equal(booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length, writesBefore);
+  assert.equal(booted.calls.filter(call => call.endpoint === 'serial.write').length, writesBefore);
   session = sessionById(logModel.getSnapshot(), 's1');
   assert.equal(session.sendError, 'serialLog/non-ascii');
   assert.equal(session.sendDraft.text, '温度', 'a rejected payload stays in the composer');
@@ -634,15 +645,15 @@ test('ASCII encoding validates 7-bit payloads, honors draft.encoding and never o
   logModel.updateSendDraft('s1', { text: '温度', mode: 'text', lineEnding: 'none', encoding: 'UTF-8' });
   result = await logModel.writeSession('s1');
   assert.equal(result.ok, true);
-  write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
+  write = booted.calls.filter(call => call.endpoint === 'serial.write').at(-1);
   assert.deepEqual({ ...write.payload }, {
-    sessionId: 's1', data: '温度', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+    sessionId: 's1', data: '温度', encoding: 'utf8', scopeLevel: 'global', projectKey: 'io-workbench-default',
   });
 });
 
 test('CLI mode hides the composer and renders an inline prompt per pane; the mode persists', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.setLayout('split-v');
@@ -673,7 +684,7 @@ test('CLI mode hides the composer and renders an inline prompt per pane; the mod
 
 test('TX stream frames render with direction/source and stay inside their own session', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.setLayout('split-v');
@@ -706,7 +717,7 @@ test('TX stream frames render with direction/source and stay inside their own se
 
 test('snapshot frames cap retained lines so a full Host buffer cannot freeze the panel', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
   });
   const booted = await prepare(boot({ router }));
   const socket = booted.sockets.find(item => item.path.includes('sessionId=s1'));
@@ -726,7 +737,7 @@ test('snapshot frames cap retained lines so a full Host buffer cannot freeze the
 
 test('a burst of data frames repaints once per interval and still leaves a working disconnect', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
   });
   const booted = await prepare(boot({ router }));
   const socket = booted.sockets.find(item => item.path.includes('sessionId=s1'));
@@ -759,13 +770,13 @@ test('a burst of data frames repaints once per interval and still leaves a worki
   // The click that disconnects the port must still reach the Host.
   const closing = booted.logModel.closeSession('s1');
   await Promise.resolve();
-  assert.equal(booted.calls.some(call => call.endpoint === 'serialLog/session/close'), true);
+  assert.equal(booted.calls.some(call => call.endpoint === 'sessions.close'), true);
   await closing;
 });
 
 test('an oversized log line is clipped for painting but stays whole in the DOM', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
   });
   const booted = await prepare(boot({ router }));
   const text = 'x'.repeat(100000);
@@ -784,7 +795,7 @@ test('an oversized log line is clipped for painting but stays whole in the DOM',
 
 test('each pane action bar owns its RX/rows/search/filter/pause/clear/save/AI actions', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.setLayout('split-v');
@@ -833,7 +844,7 @@ test('each pane action bar owns its RX/rows/search/filter/pause/clear/save/AI ac
 
 test('search and filters are scoped per session and the filter sheet edits only that session', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.setSearch('wifi', 's2');
@@ -882,7 +893,7 @@ test('search and filters are scoped per session and the filter sheet edits only 
 
 test('the top-left chevron collapses and restores the session rail', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   let { tree } = renderPanel(booted);
@@ -945,7 +956,7 @@ test('a very narrow pane lets its action row wrap instead of clipping the icon b
   );
 
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   const { tree } = renderPanel(booted);
@@ -1105,7 +1116,7 @@ test('the panel re-measures every action row after each render', async () => {
   fakeReact.useRef = () => ({ current: null });
   try {
     const router = makeRouter({
-      'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+      'sessions.list': { ok: true, value: { sessions: sessionList() } },
     });
     const booted = await prepare(boot({ router }));
     const { tree } = renderPanel(booted);
@@ -1139,7 +1150,7 @@ test('the panel re-measures every action row after each render', async () => {
 
 test('the appbar keeps the layout switch and settings, without duplicate status/refresh/AI/baud controls', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   const { tree } = renderPanel(booted);
@@ -1197,7 +1208,7 @@ test('the appbar keeps the layout switch and settings, without duplicate status/
 
 test('SSH sessions adopt into the same session list, tabs, cards and one stream map', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: mixedSessionList() } },
+    'sessions.list': { ok: true, value: { sessions: mixedSessionList() } },
   });
   const booted = await prepare(boot({ router }));
   let snapshot = booted.logModel.getSnapshot();
@@ -1238,7 +1249,7 @@ test('SSH sessions adopt into the same session list, tabs, cards and one stream 
 
 test('SSH authentication failures render a specific localized error', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: mixedSessionList() } },
+    'sessions.list': { ok: true, value: { sessions: mixedSessionList() } },
   });
   const booted = await prepare(boot({ router }));
   const socket = booted.sockets.find(item => item.path.includes('sessionId=ssh-1'));
@@ -1306,7 +1317,7 @@ test('an SSH draft survives the 2-second session-list refresh', async () => {
 test('the SSH login action opens a draft card in the same list and ssh/terminal/open carries host/user/port/identity', async () => {
   const booted = await prepare(boot({
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+      'sessions.list': { ok: true, value: { sessions: sessionList() } },
     }),
   }));
   let { tree } = renderPanel(booted);
@@ -1344,8 +1355,8 @@ test('the SSH login action opens a draft card in the same list and ssh/terminal/
   actionButton(tree, 'ssh-login-submit').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 10));
 
-  const openCall = booted.calls.filter(call => call.endpoint === 'serialLog/ssh/terminal/open').at(-1);
-  assert.equal(openCall.channel, '/api');
+  const openCall = booted.calls.filter(call => call.endpoint === 'ssh.open').at(-1);
+  assert.equal(openCall.channel, 'shell');
   assert.deepEqual({ ...openCall.payload }, {
     host: 'buildbox.example',
     user: 'dev',
@@ -1354,7 +1365,7 @@ test('the SSH login action opens a draft card in the same list and ssh/terminal/
     password: 'secret',
     origin: 'human',
     projectKey: 'io-workbench-default',
-    scopeLevel: 'project',
+    scopeLevel: 'global',
   });
 
   snapshot = booted.logModel.getSnapshot();
@@ -1391,7 +1402,7 @@ test('the SSH login action opens a draft card in the same list and ssh/terminal/
 test('the new-session card chooses COM/SSH and only offers detected COM ports', async () => {
   const booted = await prepare(boot({
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { sessions: [] } },
+      'sessions.list': { ok: true, value: { sessions: [] } },
     }),
   }));
   let { tree } = renderPanel(booted);
@@ -1412,7 +1423,7 @@ test('the new-session card chooses COM/SSH and only offers detected COM ports', 
   actionButton(tree, 'new-session-create').props.onClick();
   await new Promise(resolve => setTimeout(resolve, 10));
 
-  const openCall = booted.calls.filter(call => call.endpoint === 'serialLog/session/open').at(-1);
+  const openCall = booted.calls.filter(call => call.endpoint === 'serial.open').at(-1);
   assert.equal(openCall.payload.path, 'COM18');
   assert.equal(openCall.payload.stableId, 'COM18');
   assert.equal(booted.logModel.getSnapshot().sessionCards.some(card => card.cardId === 'new-session'), false);
@@ -1421,7 +1432,7 @@ test('the new-session card chooses COM/SSH and only offers detected COM ports', 
 test('a new COM session still requires selecting a detected port', async () => {
   const booted = await prepare(boot({
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { sessions: [] } },
+      'sessions.list': { ok: true, value: { sessions: [] } },
     }),
   }));
   let { tree } = renderPanel(booted);
@@ -1433,7 +1444,7 @@ test('a new COM session still requires selecting a detected port', async () => {
   await new Promise(resolve => setTimeout(resolve, 10));
 
   assert.equal(
-    booted.calls.filter(call => call.endpoint === 'serialLog/session/open').length,
+    booted.calls.filter(call => call.endpoint === 'serial.open').length,
     0,
     'a new COM card cannot submit without a selected port',
   );
@@ -1443,7 +1454,7 @@ test('a new COM session still requires selecting a detected port', async () => {
 test('SSH login validates host/user/port and feature-detects an unavailable route', async () => {
   let sshCalls = 0;
   const router = makeRouter({
-    'serialLog/ssh/terminal/open': () => {
+    'ssh.open': () => {
       sshCalls += 1;
       return {
         ok: false,
@@ -1487,7 +1498,7 @@ test('SSH login validates host/user/port and feature-detects an unavailable rout
 
 test('serial and SSH sessions share tabs and both split panes', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: mixedSessionList() } },
+    'sessions.list': { ok: true, value: { sessions: mixedSessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.setLayout('split-v');
@@ -1516,11 +1527,11 @@ test('serial and SSH sessions share tabs and both split panes', async () => {
 
 test('an SSH card reconnects a disconnected session through ssh/terminal/open', async () => {
   const router = makeRouter({
-    'serialLog/session/list': {
+    'sessions.list': {
       ok: true,
       value: { sessions: [sshSession('ssh-1', { state: 'disconnected' })] },
     },
-    'serialLog/ssh/terminal/open': payload => ({
+    'ssh.open': payload => ({
       ok: true,
       value: {
         session: {
@@ -1542,15 +1553,15 @@ test('an SSH card reconnects a disconnected session through ssh/terminal/open', 
   connect.props.onClick();
   await new Promise(resolve => setTimeout(resolve, 10));
 
-  const closeCall = booted.calls.filter(call => call.endpoint === 'serialLog/session/close').at(-1);
+  const closeCall = booted.calls.filter(call => call.endpoint === 'sessions.close').at(-1);
   assert.equal(closeCall.payload.sessionId, 'ssh-1');
-  const openCall = booted.calls.filter(call => call.endpoint === 'serialLog/ssh/terminal/open').at(-1);
+  const openCall = booted.calls.filter(call => call.endpoint === 'ssh.open').at(-1);
   assert.deepEqual({ ...openCall.payload }, {
     host: 'buildbox.example',
     user: 'dev',
     port: 2222,
     projectKey: 'io-workbench-default',
-    scopeLevel: 'project',
+    scopeLevel: 'global',
   });
   snapshot = booted.logModel.getSnapshot();
   assert.deepEqual([...snapshot.sessions].map(session => session.id), ['ssh-re']);
@@ -1561,7 +1572,7 @@ test('an SSH card reconnects a disconnected session through ssh/terminal/open', 
 
 test('SSH panes always use the inline CLI, send text with CRLF and never duplicate input locally', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: mixedSessionList() } },
+    'sessions.list': { ok: true, value: { sessions: mixedSessionList() } },
   });
   const booted = await prepare(boot({ router }));
   booted.logModel.activateSession('ssh-1');
@@ -1582,9 +1593,9 @@ test('SSH panes always use the inline CLI, send text with CRLF and never duplica
   booted.logModel.updateSendDraft('ssh-1', { text: 'uname -a' });
   let result = await booted.logModel.writeSession('ssh-1');
   assert.equal(result.ok, true);
-  let write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
+  let write = booted.calls.filter(call => call.endpoint === 'serial.write').at(-1);
   assert.deepEqual({ ...write.payload }, {
-    sessionId: 'ssh-1', data: 'uname -a\r\n', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+    sessionId: 'ssh-1', data: 'uname -a\r\n', encoding: 'utf8', scopeLevel: 'global', projectKey: 'io-workbench-default',
   });
   assert.equal(
     sessionById(booted.logModel.getSnapshot(), 'ssh-1').lines.length,
@@ -1595,9 +1606,9 @@ test('SSH panes always use the inline CLI, send text with CRLF and never duplica
   booted.logModel.updateSendDraft('ssh-1', { text: '41 42', mode: 'hex', lineEnding: 'none' });
   result = await booted.logModel.writeSession('ssh-1');
   assert.equal(result.ok, true);
-  write = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
+  write = booted.calls.filter(call => call.endpoint === 'serial.write').at(-1);
   assert.deepEqual({ ...write.payload }, {
-    sessionId: 'ssh-1', data: '41 42\r\n', encoding: 'utf8', scopeLevel: 'project', projectKey: 'io-workbench-default',
+    sessionId: 'ssh-1', data: '41 42\r\n', encoding: 'utf8', scopeLevel: 'global', projectKey: 'io-workbench-default',
   }, 'SSH stays text with CRLF');
 
   const now = Date.now();
@@ -1646,8 +1657,8 @@ test('SSH panes always use the inline CLI, send text with CRLF and never duplica
 test('closing an SSH tab closes the SSH session and a failed close keeps the tab', async () => {
   let closeAttempts = 0;
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: mixedSessionList() } },
-    'serialLog/session/close': payload => {
+    'sessions.list': { ok: true, value: { sessions: mixedSessionList() } },
+    'sessions.close': payload => {
       closeAttempts += 1;
       if (closeAttempts === 1) {
         return {
@@ -1671,7 +1682,7 @@ test('closing an SSH tab closes the SSH session and a failed close keeps the tab
   closeButton(tree).props.onClick({ stopPropagation() {} });
   await new Promise(resolve => setTimeout(resolve, 10));
   let snapshot = booted.logModel.getSnapshot();
-  let closeCalls = booted.calls.filter(call => call.endpoint === 'serialLog/session/close');
+  let closeCalls = booted.calls.filter(call => call.endpoint === 'sessions.close');
   assert.equal(closeCalls.length, 1);
   assert.equal(closeCalls[0].payload.sessionId, 'ssh-1');
   assert.deepEqual([...snapshot.sessions].map(session => session.id), ['s1', 's2', 'ssh-1']);
@@ -1684,7 +1695,7 @@ test('closing an SSH tab closes the SSH session and a failed close keeps the tab
   closeButton(renderPanel(booted).tree).props.onClick({ stopPropagation() {} });
   await new Promise(resolve => setTimeout(resolve, 10));
   snapshot = booted.logModel.getSnapshot();
-  closeCalls = booted.calls.filter(call => call.endpoint === 'serialLog/session/close');
+  closeCalls = booted.calls.filter(call => call.endpoint === 'sessions.close');
   assert.equal(closeCalls.length, 2);
   assert.equal(closeCalls[1].payload.sessionId, 'ssh-1');
   assert.deepEqual([...snapshot.sessions].map(session => session.id), ['s1', 's2']);
@@ -1724,7 +1735,7 @@ test('the UI contains no local shell, PTY, local command entry or virtual loopba
 
 test('unloading effects disposes slots, tabs, dictionaries, sockets and the models idempotently', async () => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
   });
   const booted = await prepare(boot({ router }));
   assert.equal(booted.slotRegistrations.every(({ disposed }) => disposed === false), true);
@@ -1752,8 +1763,8 @@ test('unloading effects disposes slots, tabs, dictionaries, sockets and the mode
 test('a failed tab close keeps the tab and session and surfaces localized close diagnostics', async () => {
   let closeAttempts = 0;
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList() } },
-    'serialLog/session/close': () => {
+    'sessions.list': { ok: true, value: { sessions: sessionList() } },
+    'sessions.close': () => {
       closeAttempts += 1;
       if (closeAttempts === 1) {
         return {
@@ -1779,7 +1790,7 @@ test('a failed tab close keeps the tab and session and surfaces localized close 
   await new Promise(resolve => setTimeout(resolve, 10));
 
   let snapshot = booted.logModel.getSnapshot();
-  let closeCalls = booted.calls.filter(call => call.endpoint === 'serialLog/session/close');
+  let closeCalls = booted.calls.filter(call => call.endpoint === 'sessions.close');
   assert.equal(closeCalls.length, 1);
   assert.equal(closeCalls[0].payload.sessionId, 's1');
   assert.deepEqual([...snapshot.sessions].map(item => item.id), ['s1', 's2']);
@@ -1803,7 +1814,7 @@ test('a failed tab close keeps the tab and session and surfaces localized close 
   closeButton(renderPanel(booted).tree).props.onClick({ stopPropagation() {} });
   await new Promise(resolve => setTimeout(resolve, 10));
   snapshot = booted.logModel.getSnapshot();
-  closeCalls = booted.calls.filter(call => call.endpoint === 'serialLog/session/close');
+  closeCalls = booted.calls.filter(call => call.endpoint === 'sessions.close');
   assert.equal(closeCalls.length, 2);
   assert.equal(closeCalls[1].payload.sessionId, 's1');
   assert.deepEqual([...snapshot.sessions].map(item => item.id), ['s2']);
@@ -1811,15 +1822,15 @@ test('a failed tab close keeps the tab and session and surfaces localized close 
   assert.equal(snapshot.activeSessionId, 's2');
 });
 
-test('legacy session/current carries the caller scope and abort signal', async () => {
+test('the current-session fallback carries the caller scope and abort signal', async () => {
   const booted = await prepare(boot());
   const controller = new AbortController();
   const before = booted.calls.length;
   await booted.logModel.getCurrentSession(controller.signal);
   const currentCalls = booted.calls.slice(before)
-    .filter(call => call.endpoint === 'serialLog/session/current');
+    .filter(call => call.endpoint === 'sessions.list');
   assert.equal(currentCalls.length, 1);
-  assert.equal(currentCalls[0].payload.scopeLevel, 'project');
+  assert.equal(currentCalls[0].payload.scopeLevel, 'global');
   assert.equal(currentCalls[0].payload.projectKey, 'io-workbench-default');
   assert.equal('dshSessionId' in currentCalls[0].payload, false);
   assert.equal(currentCalls[0].signal, controller.signal);

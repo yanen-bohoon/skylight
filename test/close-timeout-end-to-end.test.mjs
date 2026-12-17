@@ -51,8 +51,8 @@ function createHost(transportFactory) {
 
 function hostRouterOf(call) {
   return makeRouter({
-    'serialLog/session/list': () => call('sessions.list', {}),
-    'serialLog/session/close': payload => call('sessions.close', payload),
+    'sessions.list': () => call('sessions.list', {}),
+    'sessions.close': payload => call('sessions.close', payload),
   });
 }
 
@@ -82,7 +82,7 @@ function retryButtonOf(notice) {
   return button;
 }
 
-const closeCallsOf = booted => booted.calls.filter(call => call.endpoint === 'serialLog/session/close');
+const closeCallsOf = booted => booted.calls.filter(call => call.endpoint === 'sessions.close');
 
 // ---------------------------------------------------------------- 驱动握着句柄
 

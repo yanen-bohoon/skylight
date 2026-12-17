@@ -3,7 +3,7 @@
 - 分支：`cleanup-dead-rpc`（从 main `ae37c2c` 切出）
 - 基点：`ae37c2c3b63000b8a5b4b6515ac88018531a4be3`
 - 范围：`host/rpc.js`（26 条扁平路由 + 1 条别名 + 两个 handler 导出 + 两个常量）、`host/serial-cli-bridge.js`、12 个引用测试与 175 例用例、相关结构守卫与文档
-- 交付：代码与本文档同一提交（commit sha 见交回报告）
+- 交付：首轮 `cb39837`；评审返工第 1 轮在同一分支追加提交（最终 HEAD sha 见交回报告）
 
 ---
 
@@ -28,6 +28,11 @@ git grep -n "host/rpc.js" HEAD -- ':!deliverables' ':!test'
 `app/main.mjs`、`host/host-server.js`、`shell/`、`mcp/`、`client.js` 都不 import 它。
 26 条路由的路径字符串 `/api/serialLog/*` 在生产目录里出现 0 次（只在 `host/rpc.js` 与测试里）。
 
+> **返工第 1 轮更正（B2）**：上面这条只对「直接 import」成立。`client.js` 的 DSH 非壳分支
+> 仍用 22 条旧**方法名**（`serialLog/session/list` 等）经 `rpc.call('/api', method)` 拼出
+> `/api/serialLog/*`，属于打包面的生产调用方；评审实测命中。返工已删除该分支并把它纳入
+> 结构守卫（见 §9.2），因此本节的「生产调用方：无」现在是准确结论。
+
 `host/serial-cli-bridge.js` 的导入方只有：
 
 ```
@@ -39,6 +44,10 @@ test/serial-cli-mcp-gaps.test.mjs:8  execOutputText
 `createSerialCliBridge` 没有生产调用方（item 84 后 CLI 已直连独立主机）。
 
 ### 1.2 26 条路由 + 1 条别名
+
+> 下表的「生产调用方」列是返工后的结论；返工前 `client.js` 的 DSH 分支对其中 22 条
+> （除 `session/current`、`ssh/terminal/active` 等退役端点外的旧方法名）是打包面调用方，
+> 已在 §9.2 删除。
 
 「行为归宿」列就是冻结动作面里承载同一行为的动作名。26 条全部有一一对应或明确退役结论；
 **没有任何一条仍有生产调用方**。
@@ -160,7 +169,8 @@ test/serial-cli-mcp-gaps.test.mjs:8  execOutputText
   - `serial.open` 的 `scope` 由 `{level:'project', projectKey:'uncategorized', dshSessionId:null}` 变为 root 令牌的 `{level:'global'}`（项目令牌用例仍是绑定项目）。
   - `sessions.close` 成功值多 `sessionId`；`sessions.list` root 的 `projectKey` 由 `'uncategorized'` 变为 `null`。
   - `serial.write` 成功值多 `sessionId`；`sessionId: ' s1 '` 的 trim 断言删除（动作面按原串查；面板/CLI 发的都是规范 id）。
-  - `ssh.open` 用真 `SshConnectService` 验证「归一 + 默认值」仍落到会话创建器（host/user trim、port、`connectTimeoutMs:10000`、`cols:120`、`rows:30`、identityFile/password）；非法参数用「参数表或装配层」的 validation 码之一断言，且会话创建器一次都没被调到。
+  - `ports.list` 仍钉住 catalog 收到的选项：动作面 dispatcher 的 `context()` 没有 `signal`（`ctx.signal` 为 undefined），`peer` 固定 `null`；`assert.deepEqual(observedOptions, { signal: undefined, peer: null })`（N4）。
+  - `ssh.open` 用真 `SshConnectService` 验证「归一 + 默认值」仍落到会话创建器：`deepEqual` 整个请求（会拦「多转发一个键」），并显式断言 `maxLines` 不出现；非法参数按层钉死码（参数表 → `session/validation-failed`，SSH 词汇表 → `ssh/validation-failed`），不再二选一（N5）。
   - `sessions.list` 服务抛错按冻结契约改为 `host/internal`（`host-contract` 的 500 契约），旧 `session/list-failed` 兜底随旧 handler 删除。
 - 删除 7 例见上表。
 
@@ -174,10 +184,11 @@ test/serial-cli-mcp-gaps.test.mjs:8  execOutputText
 - `prune 失败（无会话上下文）` → `prune 作用域冲突如实进快照`：旧「没有 dshSessionId 就拒」判据随 handler 删除；新路径用「项目令牌 + 自称别的项目」触发同一 `session/scope-required`，快照仍如实显示失败。
 - `logs/prune removed` 链路断言（汇总、逐目录原因、台账）逐字保留。
 
-**`test/log-persist.test.mjs`（34 例全部保留）**
+**`test/log-persist.test.mjs`（34 → 36 例；返工新增 2 例）**
 - `RPC logs/read` → `logs.read`（项目令牌 `proj-read`）：分页逐字节相等、`nextOffsetBytes`、越界 `details`、非法参数码、`log-not-found` 全部保留。
 - `RPC logs/prune` → `logs.prune`：汇总字段清单、只清本项目、dryRun、参数错、动作面仍含 `logs.prune`/`logs.read` 全部保留。
 - `RPC 作用域（P1-6）` → `日志作用域（P1-6）`：令牌绑定项目；伪造 `projectKey` → `session/scope-required`（旧 handler 是 `session/validation-failed` + 两个 details 字段）；root 未指定项目落 `uncategorized`，不碰 `proj-real`。
+- 返工新增（N1/N7）：`logs.prune` 与 `logs.sessions` 的归档层领域失败原样带码与 `error.details`，不是 `host/internal`；删掉 `runLogsPrune` 的 catch 会让 N1 用例红（§9.5）。
 
 **`test/project-isolation.test.mjs`（24 → 23 例）**
 - 4 例改写：终端输入/缩放越权、`sessions.list` 不放大、串口写/关越权、关 SSH 终端越权；全部改为项目令牌，断言码不变（`session/not-found`）。
@@ -208,8 +219,10 @@ test/serial-cli-mcp-gaps.test.mjs:8  execOutputText
 3. `logs.prune`：归档层抛错时没有 catch，会被分派器折成 `host/internal`；补成领域失败（`session/prune-failed` 兜底 + `details`）。
 4. `ports.list`：`catalog.list` 抛错时同样落到 `host/internal`；补成 `port/list-failed`。
 5. `sessions.list` 的**抛错**语义保持冻结契约的 `host/internal`（500），没有改成领域失败；旧 RPC 的 `session/list-failed` 兜底不恢复。
+6. `logs.sessions`（返工 N7）：失败时原样带 `error.details`（与 `logs.read` 同口径），不再只留 `cause`。
 
-这 5 条都不改变对外契约，只是让动作面真正返回它自己文档里写的形状。
+这 6 条都不改变对外契约，只是让动作面真正返回它自己文档里写的形状；前 5 条是首轮，
+第 6 条是返工按评审 N7 补齐。
 
 ---
 
@@ -223,43 +236,55 @@ test/serial-cli-mcp-gaps.test.mjs:8  execOutputText
 
 ---
 
-## 五、结构守卫与变异红证
+## 五、结构守卫与变异红证（返工后为最终版）
 
 ### 5.1 守卫
 
-1. 新增 `test/architecture.test.mjs`：
-   `architecture: the retired flat /api/serialLog RPC surface stays out of production`
-   - 扫 `app/`、`host/`、`shell/`、`mcp/`、`client.js`；
-   - 源码（剥注释）出现 `/api/serialLog` 即红；
-   - import 目标解析为 `host/rpc.js` 或 `host/serial-cli-bridge.js` 即红（说明符走 `importSpecifiers` 的解码路径）。
-2. 既有守卫只做「文件不存在/放置改变」调整，未削弱：
-   - `ENTRY_FILES`：`['host/rpc.js', 'host/session-tool.js', 'host/serial-cli-bridge.js']` → `['host/actions.js', 'host/session-tool.js']`（两个被删入口换成现在真正能打开串口的动作面）。
-   - `FAMILY_ENTRIES`：`['host/rpc.js', 'host/flash-tool.js']` → `['host/actions.js', 'host/flash-tool.js']`。
-   - `L0_MODULES` 新增 `host/text.js`（纯函数，只 import L0 的 `terminal-text.js`），L0 纯度守卫覆盖它。
-   - `test/encoding.test.mjs` 的 gitattributes 样本 `host/rpc.js` → `host/actions.js`（文件不存在，等同替换）。
-3. `test/host-retired-endpoints.test.mjs` 原样保留（`session/current`、`ssh/terminal/active` 仍然不许回动作表）。
+1. `test/architecture.test.mjs` 两条守卫，判据都在 `test/architecture-guards.mjs` 的
+   `retiredRpcSurfaceViolations(source, relative, { scanMethods })`：
 
-### 5.2 变异 1：把旧路由 import 回生产入口
+   - `architecture: the retired flat /api/serialLog RPC surface stays out of production`
+     扫 `app/`、`host/`、`shell/`、`mcp/`、`client.js`：
+     - 路由字面量改用 `stringLiterals()`（解码 `\u`/`\x`/`\u{}`、相邻拼接、常量模板插值）
+       后检查是否含 `/api/serialLog`；
+     - import 侧补 `createRequire(...)(...)`（**配平括号**，不再被 `new URL(...)` 的内层
+       括号截断）与转义标识符（先 `decodeCodeEscapes` 再匹配，`cre\u0061teRequire` 同样认）；
+     - 任意字面量本身就是 `host/rpc.js` / `host/serial-cli-bridge.js` 的路径 → 红
+       （兜住「先把说明符放进变量」的写法）。
+   - `architecture: the packaged client carries no retired serialLog method dialect`
+     扫 `client-src/` 与 `client.js`：26 个旧端点名（`serialLog/session/list`、
+     `serialLog/ssh/terminal/*`、`serialLog/logs/*` 等）整串命中即红；错误码
+     （`serialLog/stream-error` 等）与流路径（`/serialLog/stream`）不误伤。
+2. 扫描面与已知边界（守卫注释里逐字写明）：
+   - 不含 `scripts/`：`bench-*` / `u36/capture` 的旧方法名只是本地渲染基准/截图 harness
+     的 mock 键，不是进程入口，也不 import `client.js` 或 `host/rpc.js`；纳入会把假宿主
+     当成生产调用方。
+   - 变量说明符是静态分析边界（`const p='../host/x.js'; import(p)`）：字面量本身仍会被
+     上面第三条兜底判红；`const m='session/'+verb` 这类动态方法名判不了，B2 修完后仓库
+     里已无这种写法，评审仍可肉眼发现。
+3. 变异夹具已进 `test/architecture-guard-mutations.test.mjs`（5 例）：
+   路由字面量 6 种写法、`createRequire` 嵌套/转义标识符、直接/动态 import + 转义关键字、
+   26 个方法名逐个 + 错误码不误伤、变量拼接的已知边界。
+4. 既有守卫只做「文件不存在/放置改变」调整，未削弱：
+   - `ENTRY_FILES`：`['host/rpc.js', 'host/session-tool.js', 'host/serial-cli-bridge.js']` → `['host/actions.js', 'host/session-tool.js']`；
+   - `FAMILY_ENTRIES`：`['host/rpc.js', 'host/flash-tool.js']` → `['host/actions.js', 'host/flash-tool.js']`；
+   - `L0_MODULES` 新增 `host/text.js`；`encoding` 的 gitattributes 样本 `host/rpc.js` → `host/actions.js`。
+5. `test/host-retired-endpoints.test.mjs` 原样保留（`session/current`、`ssh/terminal/active` 仍不许回动作表）。
 
-```
-app/main.mjs 顶部插入：
-import { SERIAL_LOG_ROUTES } from '../host/rpc.js';
-```
+### 5.2 变异 1：绕过守卫的三种写法（返工实测）
 
-红（`node --test --test-isolation=none --test-name-pattern="retired flat /api/serialLog" test/architecture.test.mjs`）：
+| 变异 | 结果 |
+|---|---|
+| `host/actions.js` 插入 `'/api/serialL\u006fg/session/open'`（评审 M1′） | 红：`host/actions.js: 旧扁平 RPC 路由字面量 "/api/serialLog/session/open"` |
+| `app/main.mjs` 插入 `createRequire(new URL('.', import.meta.url))('../host/rpc.js')`（评审 M2） | 红：`app/main.mjs: 引用已删除模块 "../host/rpc.js"` |
+| `client-src/lib/host-service-map.js` 写回 `'serialLog/session/list'` | 红：`client-src/lib/host-service-map.js: 旧 RPC 方法方言 "serialLog/session/list"` |
 
-```
-✖ architecture: the retired flat /api/serialLog RPC surface stays out of production
-AssertionError [ERR_ASSERTION]: 旧扁平 RPC（host/rpc.js）/ 旧 CLI 桥是死端点：生产入口不许再 import 或重挂路由
-+   'app/main.mjs -> host/rpc.js'
-```
-
-恢复后绿：`✔ … (1261ms) / pass 1 / fail 0`。
+三条恢复后都绿（`retired flat /api/serialLog` pass 1 / fail 0；`packaged client carries no retired` 通过）。
 
 ### 5.3 变异 2：把 stripAnsi 的 ANSI 处理改坏
 
 ```
-host/text.js: stripAnsi(text) { return text; }   // 原为 replace(/\u001b\[[0-?]*[ -/]*[@-~]/g,'')
+host/text.js: stripAnsi(text) { return text; }
 ```
 
 红（`--test-name-pattern="stripAnsi removes" test/serial-cli-mcp-gaps.test.mjs`）：
@@ -270,7 +295,7 @@ actual: '\x1B[0;32mI (1029) RX_ALIVE n=1029\x1B[0m'
 expected: 'I (1029) RX_ALIVE n=1029'
 ```
 
-恢复后绿（同一用例通过）。
+恢复后绿。
 
 ### 5.4 变异 3：把日志分页行为改坏
 
@@ -278,16 +303,30 @@ expected: 'I (1029) RX_ALIVE n=1029'
 host/log-archive.js #readPage: nextOffsetBytes: pageEnd  →  nextOffsetBytes: offsetBytes
 ```
 
-红（`--test-name-pattern="logs.read：分页拼接" test/log-persist.test.mjs`，即改写后的动作面用例）：
+红（`--test-name-pattern="logs.read：分页拼接" test/log-persist.test.mjs`）：
 
 ```
 ✖ logs.read：分页拼接与文件逐字节相等，越界参数有明确错误和 details
 AssertionError: 没有坏行时 nextOffsetBytes 就是偏移+字节数
 ```
 
-恢复后绿（34/34 通过）。
+恢复后绿。
 
-三次变异后 `git status` 无未暂存改动；红/绿均在本 worktree 实测。
+### 5.5 变异 4（返工 N1）：删掉 logs.prune 的领域失败包装
+
+```
+host/actions.js runLogsPrune: catch (error) { return failure(...) }  →  catch (error) { throw error; }
+```
+
+红（新增用例 `logs.prune：归档层的领域失败原样带码与 details`）：
+
+```
+✖ logs.prune：归档层的领域失败原样带码与 details
+actual: 'host/internal'
+expected: 'session/prune-refused'
+```
+
+恢复后绿（该用例通过）。三次原始变异 + 返工四条变异后 `git status` 均无未暂存改动。
 
 ---
 
@@ -303,10 +342,10 @@ npm test   # node --test --test-isolation=none "test/*.test.mjs"
 | | tests | pass | fail | skipped |
 |---|---|---|---|---|
 | main `ae37c2c` 基线 | 1722 | 1704 | 8 | 10 |
-| 清理后 | **1705** | **1687** | **8** | **10** |
-| delta | **-17** | -17 | 0 | 0 |
+| 返工第 1 轮（最终） | **1713** | **1696** | **7** | **10** |
+| delta vs main | **-9** | -8 | **-1** | 0 |
 
-**-17 逐项解释**：
+**-9 逐项解释**（`npm test` 的实际计数与 `test(` 声明数同差 +35，动态用例一致）：
 
 | 变化 | 用例数 |
 |---|---|
@@ -316,17 +355,35 @@ npm test   # node --test --test-isolation=none "test/*.test.mjs"
 | `test/ssh-terminal-rpc.test.mjs` 删除 Fetch 1 例 | -1 |
 | `test/serial-cli-bridge.test.mjs` 整文件删除 | -9 |
 | `test/serial-cli-mcp-gaps.test.mjs` 接收搬家的 `stripAnsi` 用例 | +1 |
-| `test/architecture.test.mjs` 新增旧路由结构守卫 | +1 |
-| **合计** | **-17** |
+| `test/architecture.test.mjs` 新增旧路由守卫（首轮） | +1 |
+| `test/architecture.test.mjs` 新增打包面方法方言守卫（返工 B2） | +1 |
+| `test/architecture-guard-mutations.test.mjs` 新增 5 例守卫夹具（B1/B2） | +5 |
+| `test/log-persist.test.mjs` 新增 N1/N7 两例 | +2 |
+| **合计** | **-9** |
 
-其余 11 个受影响文件的用例数不变（改写不增删）。
+其余文件的用例数不变（改写不增删）。
 
-**8 红名单**（与基线逐条同名，无新增红）：
+**红名单（返工后 7 条）**：
 
-1. `ensure-electron` ×4：`dist/version 缺失但包版本对 → …`、`已装 45.7.0 / 固定 44.12.2 → …`、`版本一致 + 二进制在 → …`、`重装后版本仍不对 → …`
-2. `host-composition` ×2：`composition: every registered action reaches a real dependency (no *-unavailable)`、`composition: profiles, guard and log settings are real files, not placeholders`
-3. `intermittent-tools` ×1：`serial_session open forwards presence options and permits an intermittent open without portPath`
-4. `ssh-profile-client` ×1：`the SSH draft card offers managed/external/legacy modes and selecting a profile fills the connection fields`
+1. `ensure-electron` ×4：`dist/version 缺失但包版本对 → …`、`已装 45.7.0 / 固定 44.12.2 → …`、`版本一致 + 二进制在 → …`、`重装后版本仍不对 → …`（环境基线）
+2. `host-composition` ×2：
+   - `#1 composition: every registered action reaches a real dependency (no *-unavailable)`：
+     失败点在 `test/host-composition.test.mjs:221` 的 `projectList.ok`（mcp 令牌 + 无
+     `params.projectKey` → `session/scope-required`）。主线更早停在 `ports.list` 的
+     `host/internal`；本卡把 `ports.list` 的失败领域化（`port/list-failed`）后，测试前移
+     到这条既有断言才暴露。**不是本卡新增红**，是既有期望与新错误码面叠出来的失败点位移。
+   - `#2 composition: profiles, guard and log settings are real files, not placeholders`：
+     同一条 `spawn udevadm ENOENT` 环境失败；错误码按预期从 `host/internal` 变为
+     `port/list-failed`（本卡的领域化修复）。
+3. `intermittent-tools` ×1：`serial_session open forwards presence options and permits an intermittent open without portPath`（环境基线）
+
+**与基线的一处差异（必须说明）**：基线里的
+`ssh-profile-client` 1 红（`the SSH draft card offers managed/external/legacy modes and selecting a profile fills the connection fields`）
+在本轮转绿。原因是该用例的旧期望漏掉了 SSH 草稿卡**一直**会渲染的项目选择器
+（`data-dsl-ssh-field="projectKey"`，`client-src/ui/cards.js:201` 无条件渲染）；B2 把
+客户端统一到壳路径后，本用例按实际 UI 钉住 `['projectKey', 'authMode', 'profileId']`，
+因此不再是红。这不是把产品缺陷改成测试通过：改动前/后 UI 都渲染这个选择器，旧断言是
+陈旧期望。其余 7 条与基线同名同因，无新增红。
 
 已知 flake `client.test.mjs:727`、`shell-mount.test.mjs:124` 本轮未红。
 
@@ -347,7 +404,109 @@ npm test   # node --test --test-isolation=none "test/*.test.mjs"
 
 ## 八、未验证项与遗留
 
-1. **动作面 5 处实现对齐**（见 §3.3）超出「只删死代码」的字面范围，但没有改契约；如果 owner 认为动作面一行都不许动，第 1/2/3/4 条需要回退，代价是 `logs.sessions` 在生产环境返回 `{}`、`logs.read` 丢 `details`、`logs.prune`/`ports.list` 的领域失败变成 500。
-2. `deliverables/evidence/**` 的 43 个脚本不再可执行（import 已删模块）；未逐个改写，按历史证据保留。
+1. **动作面 6 处实现对齐**（见 §3.3；含返工 N7）超出「只删死代码」的字面范围，但没有改契约；如果 owner 认为动作面一行都不许动，前 4 条需要回退，代价是 `logs.sessions` 在生产环境返回 `{}`、`logs.read`/`logs.sessions` 丢 `details`、`logs.prune`/`ports.list` 的领域失败变成 500。
+2. `deliverables/evidence/**` 的引用面精确为：39 个文件提到 `host/rpc.js`、0 个文件直接提到
+   `serial-cli-bridge`；其中 **30 个 `.mjs`** 会因 import/动态 import 已删模块而不可执行
+   （该目录共 88 个 `.mjs`）。全 `deliverables/**` 里提到 `serial-cli-bridge` 的文件是 43 个
+   （含评审/自测等文本，不是可执行脚本）。未逐个改写，按历史证据保留。
 3. 旧 handler 的几项便利行为没有迁到动作面，且冻结契约不包含它们：`sessionId` 的 trim、`ssh/terminal/open` 转发 `maxLines/connectTimeoutMs/cols/rows`、`session/close` 透传 `device/*`。相关断言已按新契约改写并在 §3.2 注明。
 4. 未跑真机（Windows 串口/SSH）、未打安装包、未启动 Electron 壳；本卡验证均为 Node 测试与源码守卫。
+
+---
+
+## 九、返工第 1 轮（评审 `review-dead-rpc` @ `fec7098`）
+
+评审结论：2 阻断（B1 守卫可绕过、B2 打包面仍有旧方法方言调用方）+ 7 非阻断（N1–N7）。
+本轮在 `cleanup-dead-rpc` 上追加提交，基点仍 `ae37c2c`。
+
+### 9.1 B1：守卫改成「解码后再判」
+
+- 路由字面量：从 `source.includes('/api/serialLog')` 改为 `stringLiterals()` 的**解码值**判断。
+  `o` / `\u{006f}` / `\x6f` / `'/api/' + 'serialLog/...'` / `` `/api/serial${'Log'}/...` ``
+  六种写法都有夹具。
+- import 侧：`CREATE_REQUIRE_CALL` 的 `[^)]*` 正则被 `createRequire(new URL(...))` 的内层
+  括号截断，换成 `parenEnd()` 配平解析；新增 `decodeCodeEscapes()`，`createRequire`
+  与 `import` 这类转义标识符先还原再匹配。
+- 兜底：任何字面量本身是 `host/rpc.js` / `host/serial-cli-bridge.js` 的路径也红，覆盖
+  「先把说明符放进变量再 import」的写法。
+- 新夹具 5 例（`test/architecture-guard-mutations.test.mjs`）；实测变异见 §5.2（三种绕过
+  写法全部红，恢复后绿）。
+- 已知边界：动态拼出的方法名（`'session/' + verb`，verb 是变量）静态判不了；`scripts/`
+  不在扫描集（开发基准/截图 harness，不是进程入口），理由写在守卫注释里（N6）。
+
+### 9.2 B2：删掉打包面的 DSH 非壳分支
+
+**删除范围**
+
+1. `client.js`（手写半）：
+   - 删除 `shellMode` 判定与 DSH 传输分支（0.2 的 `connection.transport`、0.3 的
+     `connectionKernel`），现在**只认** `ctx.connection.kernel`；缺内核当场抛
+     `client.js: 独立主机壳必须提供 connection.kernel`。
+   - 删除 `modelServices` 的 22 条旧方法名 else 分支，统一 `shellModelServices(transportSeam)`。
+   - 删除 DSH 专用槽（`sidebar.right.pane.tab` 会话页、`conversation.session.header.utilities`
+     顶栏按钮）与 `HeaderButton`；壳槽（树/设备/新建/草稿/退出/工具/顶栏）改为无条件注册。
+   - settings store 固定 `{ scopeLevel: 'global' }`（壳的 root token 只有 global）。
+2. `client-src/lib/transport.js`：删除 `DSH_RPC_CHANNEL` 与 `connectionKernel()`（无其它用途）。
+3. 传输接缝补 `reconnect: true`：模型重载流需要一条**新**连接（新快照/新基线），而接缝
+   默认每会话复用一条；现在显式跳过复用、先拿到新流再关旧流（`serial-log-model.#attachSocket`）。
+   这是壳路径下「刷新未恢复」的回归修复，行为与旧 DSH 原样接缝一致。
+4. `client.js` 由 `node scripts/build-client.mjs` 重建（`lib/transport`、`model/serial-log-model`、
+   `lib/host-service-map` 三个生成区），构建后无未暂存漂移。
+
+**测试影响**
+
+- `test/client-harness.mjs`：测试上下文切到壳路径（`shell: true`、`connection.kernel`），
+  记录通道名 `/api` → `shell`；`makeRouter` 的默认用例从旧端点名改为动作名
+  （`sessions.list` / `serial.open` / `sessions.close` / `serial.write` / `ssh.open` /
+  `ssh.write` / `sessions.activate` / `ports.list`）。
+- 20 个 UI/模型测试文件的 router 键与 `calls.endpoint` 断言从 26 个旧方法名映射到冻结动作名；
+  仅改名字的地方断言内容不变。
+- `test/client-context-03.test.mjs`：删除 DSH 0.2/0.3 两例，保留壳路径回归，并新增
+  「缺内核必须抛错」「projectKey 被模型采用」两例（3 例 → 3 例）。
+- `test/client-src-isolation.test.mjs`：接缝守卫改为「手写半只许从 `kernel` 建 seam」「生成区
+  不得再出现 `connectionKernel` / `DSH_RPC_CHANNEL` / `connection.rpc.call` / `openWebSocket`」。
+- `test/port-list.test.mjs`：通道名与接缝错误码按壳路径更新（`transport/rpc-failed`）。
+- `test/ssh-profile-client.test.mjs`：按实际 UI 补上 `projectKey` 选择器（见 §6 的红名单说明）。
+- 全量重跑：见 §6。
+
+### 9.3 N1 / N7：领域失败与 details 被钉住
+
+- N1：新增 `logs.prune：归档层的领域失败原样带码与 details，不折成 host/internal`；
+  变异实测（§5.5）删掉 `runLogsPrune` 的 catch → `host/internal`，用例红；恢复后绿。
+- N7：`runLogsSessions` 的 catch 改成与 `logs.read` 同口径，原样带 `error.details`
+  （不再只留 `cause`）；新增 `logs.sessions：归档层失败原样带码与 details` 用例。
+
+### 9.4 N4 / N5：断言补回
+
+- N4：`ports.list` 用例恢复对 catalog 入参的断言，如实钉住动作面边界
+  `{ signal: undefined, peer: null }`（dispatcher 的 `context()` 没有 `signal`；需要取消能力
+  是另一张卡）。
+- N5：`ssh.open` 的转发断言从逐字段 `assert.equal` 恢复为**整个请求对象 deepEqual**
+  （会拦多转发一个键），并显式断言 `maxLines` 不出现；非法参数按层钉死精确码：
+  参数表 → `session/validation-failed`，SSH 词汇表 → `ssh/validation-failed`，不再二选一。
+
+### 9.5 N2 / N3：口径修正
+
+- N2：8 红口径已在 §6 改写：不是「全部环境基线不变」，而是「名单不变，其中
+  host-composition #1 的失败点因 `ports.list` 领域化前移、#2 的错误码按预期从
+  `host/internal` 变为 `port/list-failed`」；并说明 `ssh-profile-client` 由基线红转绿的原因
+  （旧断言漏了 SSH 草稿卡一直渲染的项目选择器）。
+- N3：证据引用面改为精确数字（§8 第 2 条）：evidence 里 39 个文件提到 `host/rpc.js`、
+  30 个 `.mjs` 不可执行；全 `deliverables/**` 43 个文件提到 `serial-cli-bridge`（含文本）。
+
+### 9.6 N6：守卫边界写清
+
+守卫注释与 §5.1 已声明：扫描面 = `app/` `host/` `shell/` `mcp/` `client-src/` `client.js`；
+`scripts/` 排除（开发基准/截图 harness 的 mock 不是进程入口）；变量说明符与动态方法名是
+静态分析边界；打包面（`client-src/` + `client.js`）额外扫方法方言。
+
+### 9.7 返工后的遗留
+
+1. `scripts/bench-*`、`scripts/u36/capture/scenarios.mjs` 仍用旧方法名做渲染基准/截图 mock。
+   它们是开发工具，不 import `client.js`/`host/rpc.js`，不在守卫扫描集；若 owner 希望连开发
+   脚本也统一到动作名，可另开卡（会改变基准 harness 的输入数据）。
+2. `deliverables/evidence/**` 的 30 个 `.mjs` 仍不可执行（历史证据），未逐个改写。
+3. `ssh-profile-client` 由基线红转绿（§6）；若协调者要求严格维持 8 红名单，需要把该用例
+   的期望退回旧值并接受它与实际 UI 不符——本轮判断「按实际 UI 钉住」更正确，特此报备。
+4. 未跑真机（Windows 串口/SSH）、未启动 Electron 壳、未打安装包；`client.js` 的 DSH 分支
+   判断来自源码与测试，不是运行期抓包。

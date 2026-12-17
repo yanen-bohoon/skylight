@@ -24,12 +24,12 @@ const PORTS = [
 ];
 
 test('ports.list returns the catalog ports in the action success envelope', async () => {
-  let called = 0;
+  let observedOptions;
   const { call } = actionHarness({
     services: {
       catalog: {
-        list: async () => {
-          called += 1;
+        list: async (options) => {
+          observedOptions = options;
           return PORTS;
         },
       },
@@ -40,7 +40,9 @@ test('ports.list returns the catalog ports in the action success envelope', asyn
 
   // 动作面的端口投影固定补齐 `inUse`（没有会话服务时全为 false）。
   assert.deepEqual(result, { ok: true, value: { ports: PORTS.map((port) => ({ ...port, inUse: false })) } });
-  assert.equal(called, 1);
+  // 动作面的 dispatcher context 没有 `signal`（`ctx.signal` 为 undefined），`peer` 固定 null：
+  // 端口枚举目前没有可取消的调用路径；需要取消能力是另一张卡，不在本轮偷偷补。
+  assert.deepEqual(observedOptions, { signal: undefined, peer: null });
 });
 
 test('ports.list converts catalog failures into port/list-failed', async () => {
@@ -609,18 +611,24 @@ test('ssh.open validates and forwards the frozen SSH options and returns the ses
     port: 2222,
     identityFile: 'C:\\keys\\id_ed25519',
     password: 'secret',
+    // 不在 §4.4 D 的 8 个键里：动作层不许转发（下面 deepEqual 会拦“多键”）。
+    maxLines: 500,
   });
 
-  assert.equal(openedOptions.host, 'example.com');
-  assert.equal(openedOptions.user, 'alice');
-  assert.equal(openedOptions.port, 2222);
-  assert.equal(openedOptions.connectTimeoutMs, 10000);
-  assert.equal(openedOptions.cols, 120);
-  assert.equal(openedOptions.rows, 30);
-  assert.equal(openedOptions.identityFile, 'C:\\keys\\id_ed25519');
-  assert.equal(openedOptions.password, 'secret');
-  // 壳的 root 作用域只带 level；ssh-connect 对「没有项目键」的请求落默认项目。
-  assert.deepEqual(openedOptions.scope, { level: 'project', projectKey: 'uncategorized', dshSessionId: null });
+  assert.deepEqual(openedOptions, {
+    host: 'example.com',
+    user: 'alice',
+    port: 2222,
+    connectTimeoutMs: 10000,
+    cols: 120,
+    rows: 30,
+    identityFile: 'C:\\keys\\id_ed25519',
+    password: 'secret',
+    // 壳的 root 作用域只带 level；ssh-connect 对「没有项目键」的请求落默认项目。
+    scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
+    origin: 'human',
+  });
+  assert.equal('maxLines' in openedOptions, false, 'maxLines 不是 ssh.open 的 8 键之一');
   assert.deepEqual(result, {
     ok: true,
     value: {
@@ -661,30 +669,28 @@ test('ssh.open rejects malformed payloads before touching the transport', async 
     },
   });
 
+  // 码按契约钉死：动作参数表拒的是 session/validation-failed；装配模块的 SSH 词汇表拒的
+  // 是 ssh/validation-failed。不许二选一——那会放过“哪一层拒的”这件事。
   const invalidPayloads = [
-    null,
-    {},
-    { host: 'h', user: '' },
-    { host: '', user: 'u' },
-    { host: '-oProxyCommand=calc', user: 'u' },
-    { host: 'h', user: 'a@b' },
-    { host: 'h', user: 'u', port: 0 },
-    { host: 'h', user: 'u', port: 65536 },
-    { host: 'h', user: 'u', port: '22' },
-    { host: 'h', user: 'u', identityFile: 42 },
-    { host: 'h', user: 'u', identityFile: 'id\nfile' },
-    { host: 'h', user: 'u', password: 42 },
-    { host: 'h', user: 'u', password: 'x'.repeat(1025) },
+    [null, 'session/validation-failed'],
+    [{}, 'session/validation-failed'],
+    [{ host: 'h', user: '' }, 'session/validation-failed'],
+    [{ host: '', user: 'u' }, 'session/validation-failed'],
+    [{ host: '-oProxyCommand=calc', user: 'u' }, 'ssh/validation-failed'],
+    [{ host: 'h', user: 'a@b' }, 'ssh/validation-failed'],
+    [{ host: 'h', user: 'u', port: 0 }, 'session/validation-failed'],
+    [{ host: 'h', user: 'u', port: 65536 }, 'session/validation-failed'],
+    [{ host: 'h', user: 'u', port: '22' }, 'session/validation-failed'],
+    [{ host: 'h', user: 'u', identityFile: 42 }, 'session/validation-failed'],
+    [{ host: 'h', user: 'u', identityFile: 'id\nfile' }, 'ssh/validation-failed'],
+    [{ host: 'h', user: 'u', password: 42 }, 'session/validation-failed'],
+    [{ host: 'h', user: 'u', password: 'x'.repeat(1025) }, 'ssh/validation-failed'],
   ];
 
-  for (const payload of invalidPayloads) {
+  for (const [payload, expectedCode] of invalidPayloads) {
     const result = await call('ssh.open', payload);
     assert.equal(result.ok, false, JSON.stringify(payload));
-    // 参数表拒的是 session/validation-failed；装配模块拒的是 ssh/validation-failed。
-    assert.ok(
-      ['session/validation-failed', 'ssh/validation-failed'].includes(result.error.code),
-      `${JSON.stringify(payload)} -> ${result.error.code}`,
-    );
+    assert.equal(result.error.code, expectedCode, JSON.stringify(payload));
   }
   assert.equal(opened, 0, 'any invalid open must be rejected before the transport');
 });

@@ -59,7 +59,7 @@ function titleOf(node) {
 }
 
 async function bootedPane() {
-  const router = makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
   const booted = await prepare(boot({ router }));
   emit(booted, snapshotFrame());
   return booted;

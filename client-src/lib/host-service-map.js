@@ -3,8 +3,8 @@ import { ACTION_NAMES } from '../../host/protocol.js';
 /**
  * 壳（独立主机）的模型服务表。
  *
- * 面板的模型说的是 DSH 路由方言（`serialLog/session/list` 那一套，宿主是 `index.js` 的
- * 26 条遗留路由）；独立主机只认 §4.4 的 39 个冻结动作。这张表是两边的**唯一**翻译处：
+ * 面板的模型只通过这张表说话：独立主机（唯一宿主）认 §4.4 的冻结动作名，
+ * 旧扁平路由/DSH 方言随插件层退役删除（item 83/86）。这张表是模型与主机的**唯一**翻译处：
  *
  * - 名字按族表挑（G4：动作名只住在 `host/protocol.js`，这里不抄字面量）；
  * - 参数与返回值形状本来就一致——两边背后是同一批服务、同一份会话投影，所以这里只做
@@ -46,8 +46,7 @@ export function shellModelServices(rpcFace) {
 
   /**
    * 没有 `sessions.current` 这个动作：列表里的 `active` 就是主机的选择（`sessions.activate`
-   * 记在动作层的活动表里），从同一份 `sessions.list` 里取那一条。空列表时是 `session:null`，
-   * 与遗留路由的 `session/current` 同形。
+   * 记在动作层的活动表里），从同一份 `sessions.list` 里取那一条。空列表时是 `session:null`。
    */
   const getCurrentSession = async (request, signal) => {
     const listed = await listSessions(

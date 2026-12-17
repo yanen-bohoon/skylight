@@ -198,6 +198,9 @@ export function makeSocket(socketPath, calls, sockets) {
     close() {
       if (socket.closed) return;
       socket.closed = true;
+      // lib/transport 按 sessionId 缓存一条流，收到 close/error 才把缓存丢掉；
+      // 测试 socket 必须真的发出 close，否则“重开流”永远拿到旧的那一条。
+      socket.emit('close', {});
     },
     emit(type, event) {
       for (const listener of [...(listeners.get(type) ?? [])]) listener(event);
@@ -218,15 +221,11 @@ export function makeRouter(overrides = {}) {
   // A real Host reports the caller's project on every session-bearing answer.
   // The harness does the same so a test never has to restate it.
   const PROJECT_KEY = 'io-workbench-default';
-  const withProjectKey = (endpoint, result) => {
+  const withProjectKey = (action, result) => {
     if (result === null || typeof result !== 'object' || result.ok !== true) return result;
     const value = result.value ?? {};
     if (typeof value.projectKey === 'string') return result;
-    if (endpoint === 'serialLog/session/list') {
-      return { ...result, value: { projectKey: PROJECT_KEY, ...value } };
-    }
-    if (endpoint === 'serialLog/session/current'
-      && value.session !== null && typeof value.session === 'object') {
+    if (action === 'sessions.list') {
       return { ...result, value: { projectKey: PROJECT_KEY, ...value } };
     }
     return result;
@@ -242,16 +241,12 @@ export function makeRouter(overrides = {}) {
         return Promise.resolve(result).then(value => withProjectKey(endpoint, value));
       }
       switch (endpoint) {
-        // U23：端口列表现在按冻结动作名请求（§4.4 F `ports.list`），旧端点名保留给
-        // 仍然按旧名字驱动的用例。
+        // 端口列表与所有会话动作都按冻结动作名请求（G4）。
         case 'ports.list':
-        case 'serialLog/ports/list':
           return { ok: true, value: { ports: DEFAULT_PORTS } };
-        case 'serialLog/session/list':
+        case 'sessions.list':
           return { ok: true, value: { projectKey: PROJECT_KEY, sessions: [] } };
-        case 'serialLog/session/current':
-          return { ok: true, value: { session: null } };
-        case 'serialLog/session/open': {
+        case 'serial.open': {
           openCounter += 1;
           return {
             ok: true,
@@ -267,11 +262,11 @@ export function makeRouter(overrides = {}) {
             },
           };
         }
-        case 'serialLog/session/close':
-          return { ok: true, value: { closed: true } };
-        case 'serialLog/session/write':
-          return { ok: true, value: { bytesWritten: String(payload.data ?? '').length } };
-        case 'serialLog/ssh/terminal/open': {
+        case 'sessions.close':
+          return { ok: true, value: { sessionId: payload.sessionId, closed: true } };
+        case 'serial.write':
+          return { ok: true, value: { sessionId: payload.sessionId, bytesWritten: String(payload.data ?? '').length } };
+        case 'ssh.open': {
           openCounter += 1;
           const label = `${payload.user}@${payload.host}`;
           return {
@@ -289,6 +284,10 @@ export function makeRouter(overrides = {}) {
             },
           };
         }
+        case 'ssh.write':
+          return { ok: true, value: { bytesWritten: String(payload.data ?? '').length } };
+        case 'sessions.activate':
+          return { ok: true, value: { activeSessionId: payload.sessionId ?? null, unreadCleared: [] } };
         default:
           return {
             ok: false,
@@ -338,14 +337,16 @@ export function socketFor(sessionId, kind, streamOptions) {
  * 上，就等价于真实壳里桥接拒绝握手。
  *
  * 装配处（= 壳）把 `rpc` 接到 `connection.transport` 上，接缝只认这三个键。
+ * 通道名只是测试记录的标签（生产壳的桥直接调 `rpc(action, params)`，没有 DSH 的 `/api` 通道）。
  */
 export function transportSeamOf(connection) {
   // 接缝的对外签名是 `rpc(action, params, { signal })`（§4.1 信封由接缝自己组），装配处
   // （= 壳）照这个签名接上；测试把它记成与旧用例同形的 `{channel, endpoint, payload, signal}`。
   return {
-    rpc: (action, params, options) => connection.rpc.call('/api', action, params, options?.signal),
+    rpc: (action, params, options) => connection.rpc.call('shell', action, params, options?.signal),
     events: options => connection.openEvents?.(options),
-    stream: (sessionId, options) => connection.openStream(sessionId, options),
+    // lib/transport 的接缝按 `{sessionId, transport, query}` 一个请求对象调用。
+    stream: request => connection.openStream(request?.sessionId, request),
   };
 }
 
@@ -381,6 +382,8 @@ export function createHarness(options = {}) {
     },
   };
   connection.transport = transportSeamOf(connection);
+  // 独立主机壳：装配处从 preload 的 `connect()` 内核建接缝（与 client.js 的壳路径一致）。
+  connection.kernel = { connect: () => connection.transport };
 
   const slots = {
     register(slotOptions, component) {
@@ -429,6 +432,10 @@ export function createHarness(options = {}) {
     connection,
     sidebarRight,
     sidebarRightTabs,
+    shell: true,
+    windowBridge: null,
+    shellChrome: null,
+    shellTheme: null,
     effect(callback, label) {
       const record = { label, disposed: false, cleanup: null };
       effects.push(record);

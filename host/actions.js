@@ -1874,7 +1874,12 @@ async function runLogsSessions(ctx) {
   try {
     return ok({ sessions: await archive.listSessions({ projectKey: projectKeyOf(ctx) }) });
   } catch (error) {
-    return serviceFailure(error, 'session/log-read-failed');
+    // 归档层的失败自带域码与 details：与 logs.read 同口径原样带出，不只留 cause。
+    return failure(
+      serviceErrorCode(error, 'session/log-read-failed'),
+      operationErrorMessage(error),
+      { details: error?.details },
+    );
   }
 }
 

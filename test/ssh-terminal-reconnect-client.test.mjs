@@ -341,7 +341,7 @@ test('SshTerminalModel: an exited SSH process is not reconnected', async () => {
 test('SshTerminalModel: terminal stream requests screen-capable reconnect mode', async () => {
   const router = makeRouter({
     // 主机回答必带它实际筛选用的项目键；overrides 绕过了 harness 的自动补齐，这里显式给出。
-    'serialLog/session/list': {
+    'sessions.list': {
       ok: true,
       value: { projectKey: UNCATEGORIZED_PROJECT_KEY, sessions: [] },
     },

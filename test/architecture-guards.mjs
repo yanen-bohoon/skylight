@@ -549,22 +549,128 @@ function specifierAt(source, from) {
   return value;
 }
 
-// 静态 `… from 'x'`、裸 `import 'x'`，以及四种「拿模块的调用」。
+// 静态 `… from 'x'`、裸 `import 'x'`，以及「拿模块的调用」。
 const STATIC_FROM = /\bfrom\s*([`'"])/g;
 const BARE_IMPORT = /(?:^|[;\s{(])import\s*([`'"])/g;
 const MODULE_CALL = /(?:^|[^.\w$])(?:import|require)\s*\(\s*/g;
-const CREATE_REQUIRE_CALL = /\bcreateRequire\s*\([^)]*\)\s*\(\s*/g;
 // `process.getBuiltinModule('serialport')` 前面有个点，不能按「裸 import」那条判
 const GET_BUILTIN_CALL = /(?:\b(?:process|module)\s*\.\s*)?\bgetBuiltinModule\s*\(\s*/g;
 
 /**
+ * 解码**代码区**里的标识符转义（字符串/模板串里的内容原样保留）。
+ *
+ * `createRequire(...)` 与 `createRequire(...)` 是同一个标识符；`import` 关键字也能这样写。
+ * 只解 `\u{…}` / `\uXXXX` / `\xXX` 三种合法标识符转义；其它反斜杠原样保留。
+ */
+export function decodeCodeEscapes(source) {
+  let decoded = '';
+  let quote = null;
+  for (let index = 0; index < source.length;) {
+    const char = source[index];
+    if (quote !== null) {
+      decoded += char;
+      if (char === '\\') {
+        decoded += source[index + 1] ?? '';
+        index += 2;
+        continue;
+      }
+      if (char === quote) quote = null;
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      decoded += char;
+      index += 1;
+      continue;
+    }
+    if (char === '\\') {
+      const rest = source.slice(index);
+      const braced = /^\\u\{([0-9a-fA-F]+)\}/.exec(rest);
+      if (braced !== null) {
+        decoded += String.fromCodePoint(Number.parseInt(braced[1], 16));
+        index += braced[0].length;
+        continue;
+      }
+      const unicode = /^\\u([0-9a-fA-F]{4})/.exec(rest);
+      if (unicode !== null) {
+        decoded += String.fromCharCode(Number.parseInt(unicode[1], 16));
+        index += 6;
+        continue;
+      }
+      const hex = /^\\x([0-9a-fA-F]{2})/.exec(rest);
+      if (hex !== null) {
+        decoded += String.fromCharCode(Number.parseInt(hex[1], 16));
+        index += 4;
+        continue;
+      }
+    }
+    decoded += char;
+    index += 1;
+  }
+  return decoded;
+}
+
+/** `(` 配平后的 `)`；字符串/模板串里的括号不计数。 */
+function parenEnd(source, open) {
+  let depth = 0;
+  let quote = null;
+  for (let index = open; index < source.length; index += 1) {
+    const char = source[index];
+    if (quote !== null) {
+      if (char === '\\') index += 1;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      continue;
+    }
+    if (char === '(') depth += 1;
+    else if (char === ')') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+/**
+ * `createRequire(arg)('spec')` 的说明符。
+ *
+ * 第一段实参里可能嵌任意括号（`createRequire(new URL('.', import.meta.url))`），
+ * 所以按配平找第一个调用的收尾，而不是用 `[^)]*` 的正则——那个写法在第一个内层
+ * `)` 就断了，于是整条 import 看不见。
+ */
+function createRequireSpecifiers(text) {
+  const specs = [];
+  for (const match of text.matchAll(/\bcreateRequire\b/g)) {
+    let index = skipTrivia(text, match.index + match[0].length);
+    if (text[index] !== '(') continue;
+    const firstClose = parenEnd(text, index);
+    if (firstClose < 0) continue;
+    index = skipTrivia(text, firstClose + 1);
+    if (text[index] !== '(') continue;
+    const value = specifierAt(text, index + 1);
+    if (value !== null) specs.push(value);
+  }
+  return specs;
+}
+
+/**
  * 一个源码里真正会去加载的模块说明符（已解码；`file:` URL 原样保留，由解析器判断）。
+ *
+ * 先解标识符转义（`createRequire`/`import`），再跑各条判据；字符串字面量
+ * 的内容在解码阶段原样保留，仍由 `readLiteralAt` 统一解码。
+ *
+ * 已知边界（文件头已声明）：说明符来自变量（`const p='../host/x.js'; import(p)`）时这里
+ * 只看得见那个字面量本身；调用方另有一条“字面量里出现已删模块路径”的兜底检查。
  *
  * @param {string} source 源码
  * @returns {string[]}
  */
 export function importSpecifiers(source) {
-  const text = stripJsComments(source);
+  const text = decodeCodeEscapes(stripJsComments(source));
   const specs = [];
   const collect = (pattern, quoteAtEnd) => {
     for (const match of text.matchAll(pattern)) {
@@ -576,9 +682,56 @@ export function importSpecifiers(source) {
   collect(STATIC_FROM, true);
   collect(BARE_IMPORT, true);
   collect(MODULE_CALL, false);
-  collect(CREATE_REQUIRE_CALL, false);
+  specs.push(...createRequireSpecifiers(text));
   collect(GET_BUILTIN_CALL, false);
   return specs;
+}
+
+/** item 86 已删除的两个旧驱动面模块。 */
+export const RETIRED_RPC_MODULES = Object.freeze(['host/rpc.js', 'host/serial-cli-bridge.js']);
+
+/** 旧扁平 RPC 的 26 个端点方法名（`serialLog/<method>`），只认精确整串。 */
+const RETIRED_RPC_METHOD = /^serialLog\/(?:ports\/list|session\/(?:open|close|current|list|write)|ssh\/(?:terminal\/(?:open|input|resize|active|archive|archive-now)|guard\/(?:get|set)|profiles\/(?:list|create|update|delete|repair|rotate|audit)|host-key\/changes)|logs\/(?:prune|read|sessions|settings))$/;
+
+/**
+ * 旧扁平 RPC 表面（item 86）不得回到生产代码。
+ *
+ * 三条判据，全部走解码后的字面量/说明符：
+ * 1. 路由字面量：`stringLiterals()` 解码 `\u`/`\x`/`\u{}`、相邻拼接与常量模板后，
+ *    任一值含 `/api/serialLog`；
+ * 2. 方法方言：`scanMethods` 打开时，整串命中旧端点名（`serialLog/session/list` 等）；
+ * 3. 已删模块：import/require/createRequire 解析到 `host/rpc.js` / `host/serial-cli-bridge.js`，
+ *    或任意字面量本身就是这两个模块的路径（覆盖「先把说明符放进变量」的写法）。
+ *
+ * 已知边界：动态拼出来的方法名（`const m = 'session/' + verb` 且 verb 是变量）静态
+ * 判不了；这类写法在 B2 修完后不应存在，评审看代码仍可发现。`scripts/` 不在扫描集
+ * （开发基准/截图 harness，不是进程入口），见调用方的注释。
+ *
+ * @param {string} source
+ * @param {string} relativePath 用于报错与解析 import 目标
+ * @param {{ scanMethods?: boolean }} [options]
+ * @returns {string[]}
+ */
+export function retiredRpcSurfaceViolations(source, relativePath, { scanMethods = false } = {}) {
+  const offenders = [];
+  for (const value of stringLiterals(source)) {
+    if (value.includes('/api/serialLog')) {
+      offenders.push(`${relativePath}: 旧扁平 RPC 路由字面量 ${JSON.stringify(value)}`);
+    }
+    if (scanMethods && RETIRED_RPC_METHOD.test(value)) {
+      offenders.push(`${relativePath}: 旧 RPC 方法方言 ${JSON.stringify(value)}`);
+    }
+    if (RETIRED_RPC_MODULES.some((modulePath) => value === modulePath || value.endsWith(`/${modulePath}`))) {
+      offenders.push(`${relativePath}: 引用已删除模块 ${JSON.stringify(value)}`);
+    }
+  }
+  for (const spec of importSpecifiers(source)) {
+    const target = resolveImportTarget(spec, relativePath);
+    if (target !== null && RETIRED_RPC_MODULES.includes(target)) {
+      offenders.push(`${relativePath} -> ${target}`);
+    }
+  }
+  return [...new Set(offenders)];
 }
 
 /** 源码属于哪一层；`null` 表示不在这张分层表里。 */

@@ -44,7 +44,7 @@ function intermittentSession(overrides = {}) {
 
 function sessionsRouter(sessions) {
   return makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions } },
+    'sessions.list': { ok: true, value: { sessions } },
   });
 }
 
@@ -55,7 +55,7 @@ function sleeps(ms) {
 test('intermittent open sends presencePolicy/stableId/absence/reconnect and keeps a waiting-device session', async () => {
   let payload = null;
   const router = makeRouter({
-    'serialLog/session/open': request => {
+    'serial.open': request => {
       payload = { ...request };
       return {
         ok: true,
@@ -127,7 +127,7 @@ test('intermittent open sends presencePolicy/stableId/absence/reconnect and keep
 test('intermittent presence requires a non-empty stableId before any RPC', async () => {
   const booted = await prepare(boot());
   const { logModel } = booted;
-  const callsBefore = booted.calls.filter(call => call.endpoint === 'serialLog/session/open').length;
+  const callsBefore = booted.calls.filter(call => call.endpoint === 'serial.open').length;
 
   const result = await logModel.openPort({
     path: 'COM18',
@@ -137,7 +137,7 @@ test('intermittent presence requires a non-empty stableId before any RPC', async
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/stable-id-required');
   assert.equal(
-    booted.calls.filter(call => call.endpoint === 'serialLog/session/open').length,
+    booted.calls.filter(call => call.endpoint === 'serial.open').length,
     callsBefore,
     'validation must not reach session/open',
   );
@@ -240,12 +240,12 @@ test('offline write and flash actions are disabled with a reason and recover on 
   assert.equal(composerInput.props.disabled, true);
   assert.match(composerInput.props.title, /设备离线，等待唤醒后才能/);
 
-  const writesBefore = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length;
+  const writesBefore = booted.calls.filter(call => call.endpoint === 'serial.write').length;
   const blocked = await logModel.writeSession('s-intermittent');
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error.code, 'device/offline');
   assert.equal(
-    booted.calls.filter(call => call.endpoint === 'serialLog/session/write').length,
+    booted.calls.filter(call => call.endpoint === 'serial.write').length,
     writesBefore,
     'offline writes never reach session/write',
   );
@@ -283,7 +283,7 @@ test('offline write and flash actions are disabled with a reason and recover on 
 
   const written = await logModel.writeSession('s-intermittent');
   assert.equal(written.ok, true);
-  const writeCall = booted.calls.filter(call => call.endpoint === 'serialLog/session/write').at(-1);
+  const writeCall = booted.calls.filter(call => call.endpoint === 'serial.write').at(-1);
   assert.equal(writeCall.payload.sessionId, 's-intermittent');
 
   // The Host writes this workflow event to the transcript as source agent +
@@ -363,7 +363,7 @@ test('ambiguous device stays non-terminal, never auto-picks and exposes a refres
 test('polling session/list adopts presence sessions without duplicates and never erases state/error/attempt fields', async () => {
   let current = [intermittentSession({ reconnectAttempt: 2 })];
   const router = makeRouter({
-    'serialLog/session/list': () => ({ ok: true, value: { sessions: current } }),
+    'sessions.list': () => ({ ok: true, value: { sessions: current } }),
   });
   const booted = await prepare(boot({ router }));
   const { logModel } = booted;
@@ -560,7 +560,7 @@ const streamSnapshot = (sessionId, path) => ({
 test('间歇设备离线：list 的 presence=offline 归一成等待设备，静默 3 秒不报数据流卡死；严格会话照旧报中断', async () => {
   const offlineSince = Date.now() - 215000;
   const router = makeRouter({
-    'serialLog/session/list': {
+    'sessions.list': {
       ok: true,
       value: { sessions: [hostListedIntermittent({ offlineSince }), hostListedStrict()] },
     },
@@ -611,7 +611,7 @@ test('间歇设备离线：list 的 presence=offline 归一成等待设备，静
 test('间歇设备状态对齐：presence 回到 online 才归一回已连接，稀疏轮询不抹掉等待设备', async () => {
   let current = [hostListedIntermittent()];
   const router = makeRouter({
-    'serialLog/session/list': () => ({ ok: true, value: { sessions: current } }),
+    'sessions.list': () => ({ ok: true, value: { sessions: current } }),
   });
   const booted = await prepare(boot({ router }));
   assert.equal(sessionById(booted.logModel.getSnapshot(), 's-intermittent').state, 'waiting-device');

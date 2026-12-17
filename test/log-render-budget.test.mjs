@@ -138,7 +138,7 @@ function assertViewportFilled(session, tree, label) {
 
 async function floodedSession(lines) {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
   });
   const booted = await prepare(boot({ router }));
   const socket = booted.sockets.find(item => item.path.includes('sessionId=s1'));
@@ -1192,7 +1192,7 @@ test('面板 effect 把元素交给视口对象：跑真实调用，删掉接线
   const booted = await prepare(boot({
     react,
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+      'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
     }),
   }));
   const calls = [];

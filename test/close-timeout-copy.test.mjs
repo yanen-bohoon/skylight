@@ -156,7 +156,7 @@ test('串口关闭超时：传输层错误自带 cause，不再只有一句英�
 
 test('面板：session/close-timeout 渲染出串口没断开的标题、正文与重试', async (t) => {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
   });
   const booted = await prepare(boot({ router }));
   t.after(() => booted.logModel.dispose());

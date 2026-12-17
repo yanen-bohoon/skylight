@@ -366,7 +366,7 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
     async rpc(action) {
       const name = String(action);
       // K4：关闭请求永不回执 → 模型停在 `disconnecting`（只读态）供断言。
-      if (holdClose === true && (name === 'sessions.close' || name === 'serialLog/session/close')) return new Promise(() => {});
+      if (holdClose === true && (name === 'sessions.close' || name === 'sessions.close')) return new Promise(() => {});
       if (name === 'sessions.list' || name.includes('session/list')) {
         return { ok: true, value: { projectKey: listProjectKey, sessions: holdList ? [] : sessions } };
       }

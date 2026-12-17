@@ -2010,8 +2010,12 @@ window.__ModuleLoader__.load({
         const seamKind = textValue(seamOptions.transport) === STREAM_TRANSPORT.ssh
           ? STREAM_TRANSPORT.ssh
           : STREAM_TRANSPORT.serial;
+        // `reconnect: true` 跳过「每会话一条」的复用，但**不先关旧连接**：调用方要
+        // 先拿到新流再关旧的（重载失败时旧流必须还在出数据）。旧缓存条目在新连接
+        // 建好之前保持不动，因此开流失败不会让旧流从表里消失。
+        const seamReconnect = seamOptions.reconnect === true;
         const seamExisting = seamCarriers.get(seamId);
-        if (seamExisting !== undefined && seamExisting.kind === seamKind) return seamExisting.connection;
+        if (!seamReconnect && seamExisting !== undefined && seamExisting.kind === seamKind) return seamExisting.connection;
         const seamConnection = seamConnected().stream({
           sessionId: seamId,
           transport: seamKind,
@@ -2046,56 +2050,6 @@ window.__ModuleLoader__.load({
           rpc: ENDPOINTS.RPC,
         }),
       });
-    }
-
-    /** DSH 宿主的 RPC 通道名：`rpc.call` 把它与动作名拼成 `${channel}/${endpoint}`。 */
-    const DSH_RPC_CHANNEL = '/api';
-
-    /**
-     * DSH 0.3 渲染层 connection 服务的接缝内核。
-     *
-     * 0.2 的宿主在 `connection.transport` 上直接给现成接缝（装配处原样用，不经过这里）；
-     * 0.3 只给原语：`rpc.call(channel, endpoint, payload, signal)` 与 `openWebSocket(path)`。
-     * 这里把原语包成 `createTransportSeam` 认的 `{connect() => {rpc, events, stream}}`。
-     *
-     * 信封不在这里组：`rpc.call` 自己发 `{type:'client-request', rpcId, method, payload}`，
-     * 并把 `{type:'server-response', rpcId, result}` 解成 `result`（就是 `{ok,value|error}`）。
-     * 流地址仍从 `host/stream-paths.js` 取，作用域参数原样进查询串。
-     * DSH 半边没有 `/events` 路由（事件面只在壳路径用），所以 `events()` 明确抛错——
-     * 不返回空 socket，避免上层把「没有事件面」当成「连着但没帧」。
-     */
-    function connectionKernel(connection) {
-      if (connection === null || typeof connection !== 'object'
-        || connection.rpc === null || typeof connection.rpc !== 'object'
-        || typeof connection.rpc.call !== 'function'
-        || typeof connection.openWebSocket !== 'function') {
-        throw new TypeError('connectionKernel needs a DSH connection with rpc.call() and openWebSocket()');
-      }
-      return {
-        connect: () => ({
-          rpc: (action, params, options) => connection.rpc.call(
-            DSH_RPC_CHANNEL,
-            String(action),
-            params,
-            options !== null && typeof options === 'object' ? options.signal : undefined,
-          ),
-          events: () => {
-            throw new Error('connectionKernel: the DSH host has no /events surface; events exist only on the shell path');
-          },
-          stream: (request = {}) => {
-            const path = textValue(request.transport) === STREAM_TRANSPORT.ssh
-              ? SSH_TERMINAL_STREAM_PATH
-              : SERIAL_LOG_STREAM_PATH;
-            const search = new URLSearchParams();
-            search.set('sessionId', textValue(request.sessionId));
-            for (const [key, value] of Object.entries(request.query ?? {})) {
-              if (value === undefined || value === null) continue;
-              search.set(key, String(value));
-            }
-            return { socket: connection.openWebSocket(`${path}?${search.toString()}`) };
-          },
-        }),
-      };
     }
 
     /**
@@ -2136,8 +2090,8 @@ window.__ModuleLoader__.load({
     /**
      * 壳（独立主机）的模型服务表。
      *
-     * 面板的模型说的是 DSH 路由方言（`serialLog/session/list` 那一套，宿主是 `index.js` 的
-     * 26 条遗留路由）；独立主机只认 §4.4 的 39 个冻结动作。这张表是两边的**唯一**翻译处：
+     * 面板的模型只通过这张表说话：独立主机（唯一宿主）认 §4.4 的冻结动作名，
+     * 旧扁平路由/DSH 方言随插件层退役删除（item 83/86）。这张表是模型与主机的**唯一**翻译处：
      *
      * - 名字按族表挑（G4：动作名只住在 `host/protocol.js`，这里不抄字面量）；
      * - 参数与返回值形状本来就一致——两边背后是同一批服务、同一份会话投影，所以这里只做
@@ -2179,8 +2133,7 @@ window.__ModuleLoader__.load({
 
       /**
        * 没有 `sessions.current` 这个动作：列表里的 `active` 就是主机的选择（`sessions.activate`
-       * 记在动作层的活动表里），从同一份 `sessions.list` 里取那一条。空列表时是 `session:null`，
-       * 与遗留路由的 `session/current` 同形。
+       * 记在动作层的活动表里），从同一份 `sessions.list` 里取那一条。空列表时是 `session:null`。
        */
       const getCurrentSession = async (request, signal) => {
         const listed = await listSessions(
@@ -8446,6 +8399,9 @@ window.__ModuleLoader__.load({
           socket = this.#transport.stream(record.id, {
             transport: 'serial',
             query: this.#scopeParams(),
+            // 重载要一条**新**流（新快照 + 新基线）；接缝默认每会话复用一条，
+            // 所以显式要求重连，旧流仍由调用方在挂好新流之后再关。
+            ...(previous === null || previous === undefined ? {} : { reconnect: true }),
           }).socket;
         } catch (error) {
           record.error = normalizeError({
@@ -28247,76 +28203,30 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'serial-log: locale dictionaries');
         const t = ctx.locale.bind(NS);
-        // U33 B1：壳由页面上的宿主脚本（shell/host.mjs）提供真 slots；DSH 宿主没有这个键。
-        // DSH 0.3 的客户端上下文是 cordis 严格代理：读未注入的服务（例如 shell）会直接抛
-        // `cannot get property "shell" without inject`；壳路径交的是普通对象，读到的是 undefined。
-        let shellMode = false;
-        try { shellMode = ctx.shell === true; } catch { shellMode = false; }
+        // 独立主机壳：`ctx.connection.kernel` 由 shell/preload 提供（`connect()` 交出
+        // `{rpc, events, stream}`）。渲染层到主机只有 `lib/transport` 这一条接缝——信封、
+        // 首帧、since 游标、每会话一条都在那里判。DSH 插件层已退役（item 83），不再有
+        // 非壳分支：没有内核就是装配错误，而不是退回一套已删除的路由。
+        const kernel = ctx.connection !== null && typeof ctx.connection === 'object'
+          ? ctx.connection.kernel : undefined;
+        if (kernel === null || typeof kernel !== 'object') {
+          throw new Error('client.js: 独立主机壳必须提供 connection.kernel');
+        }
+        const transportSeam = transport(kernel);
+        transportSeam.connect();
         // 壳没有 DSH 项目绑定：作用域从 global 起步——项目级作用域在 `projectKey` 未知时
-        // 会把整张列表藏起来，而壳的 root token 本来就只有 global 一条路。DSH 面板保持原默认。
-        const settingsStore = new SerialLogSettingsStore(
-          undefined,
-          shellMode ? { scopeLevel: 'global' } : null,
-        );
+        // 会把整张列表藏起来，而壳的 root token 本来就只有 global 一条路。
+        const settingsStore = new SerialLogSettingsStore(undefined, { scopeLevel: 'global' });
         const historyStore = new SerialLogHistoryStore();
         const deviceStore = new SerialLogDeviceStore();
-        // U23: the renderer has exactly one road to the host (搂4.8). The host (shell / preload)
-        // binds the bridge on connection.transport; the models only know rpc/events/stream.
-        // 壳里必须经过 `lib/transport` 的 seam（首帧校验、since 游标、每会话一条都在那里判）；
-        // DSH 0.2 宿主给的是它自己装配好的 seam，原样用；0.3 由 connectionKernel 现装。
-        let transportSeam;
-        if (shellMode && ctx.connection !== null && typeof ctx.connection === 'object'
-          && ctx.connection.kernel !== null && typeof ctx.connection.kernel === 'object') {
-          transportSeam = transport(ctx.connection.kernel);
-          transportSeam.connect();
-        } else {
-          // DSH 0.2 在 connection.transport 上给现成接缝；0.3 只给 rpc.call 与开流原语，
-          // 由 lib/transport 的 connectionKernel 补出同一条接缝（0.2 分支保持原行为）。
-          const seamTransport = ctx.connection !== null && typeof ctx.connection === 'object'
-            ? ctx.connection.transport : undefined;
-          if (seamTransport !== null && typeof seamTransport === 'object'
-            && typeof seamTransport.rpc === 'function') {
-            transportSeam = seamTransport;
-          } else if (typeof ctx.connection?.rpc?.call === 'function') {
-            transportSeam = transport(connectionKernel(ctx.connection));
-            transportSeam.connect();
-          } else {
-            transportSeam = transport();
-          }
-        }
         // The port list action comes from the frozen contract through the seam (G4): its name
         // lives only in host/protocol.js, which is not inlined into this bundle.
         const portModel = new PortListModel(
           signal => transportSeam.rpc(PORT_LIST_ACTION, {}, { signal }),
         );
-        // 模型说 DSH 路由方言；独立主机只认 §4.4 的冻结动作。壳里由 `lib/host-service-map`
-        // 换名（同一批服务、同一份投影），DSH 面板照旧走 26 条遗留路由。
-        const modelServices = shellMode
-          ? shellModelServices(transportSeam)
-          : {
-              listSessions: (request, signal) => transportSeam.rpc('serialLog/session/list', request, { signal }),
-              getCurrentSession: (request, signal) => transportSeam.rpc('serialLog/session/current', request, { signal }),
-              openSession: (request, signal) => transportSeam.rpc('serialLog/session/open', request, { signal }),
-              sshTerminalOpen: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/open', request, { signal }),
-              sshProfilesList: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/list', request, { signal }),
-              guardGet: (request, signal) => transportSeam.rpc('serialLog/ssh/guard/get', request, { signal }),
-              guardSet: (request, signal) => transportSeam.rpc('serialLog/ssh/guard/set', request, { signal }),
-              sshProfileUpdate: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/update', request, { signal }),
-              sshProfileRepair: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/repair', request, { signal }),
-              sshProfileRotate: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/rotate', request, { signal }),
-              sshProfileDelete: (request, signal) => transportSeam.rpc('serialLog/ssh/profiles/delete', request, { signal }),
-              terminalInput: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/input', request, { signal }),
-              terminalResize: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/resize', request, { signal }),
-              terminalActive: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/active', request, { signal }),
-              terminalArchive: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/archive', request, { signal }),
-              terminalArchiveNow: (request, signal) => transportSeam.rpc('serialLog/ssh/terminal/archive-now', request, { signal }),
-              listLogSessions: (request, signal) => transportSeam.rpc('serialLog/logs/sessions', request, { signal }),
-              pruneLogs: (request, signal) => transportSeam.rpc('serialLog/logs/prune', request, { signal }),
-              readLogPage: (request, signal) => transportSeam.rpc('serialLog/logs/read', request, { signal }),
-              logSettings: (request, signal) => transportSeam.rpc('serialLog/logs/settings', request, { signal }),
-              closeSession: (request, signal) => transportSeam.rpc('serialLog/session/close', request, { signal }),
-              writeSession: (request, signal) => transportSeam.rpc('serialLog/session/write', request, { signal }),
-            };
+        // 模型只认 §4.4 的冻结动作名；模型服务的装配走 `lib/host-service-map`，
+        // 动作名只从 protocol.js 取，不在这一层写第二份字面量。
+        const modelServices = shellModelServices(transportSeam);
         const logModel = new SerialLogModel({
           portModel,
           settingsStore,
@@ -28329,18 +28239,6 @@ window.__ModuleLoader__.load({
           logModel.dispose();
           portModel.dispose();
         }, 'serial-log: state models');
-
-        const HeaderButton = ({ t: translate }) => h('button', {
-          type: 'button',
-          className: 'dsl-header-button',
-          title: translate('panel'),
-          'aria-label': translate('panel'),
-          'data-dsh-serial-log-header': 'true',
-          onClick: () => ctx.sidebarRight.openTab(KIND),
-        },
-          h('style', null, HEADER_CSS),
-          SerialLogIcon({ size: 18, active: true }),
-        );
 
         // A tab that already exists keeps the title it was created with, so the
         // strip renders this component instead of the persisted string.
@@ -28360,14 +28258,12 @@ window.__ModuleLoader__.load({
         }, SerialLogTabTitle)), 'serial-log: sidebar-right tab title');
         // U33 B1：壳里三段式挂载——树 / 会话页 / 退出控件各占一个槽。面板不再画树与自己的
         // 退出键，只画 P2 会话页；树与退出键由下面两个壳专用槽注册到宿主脚本的挂载点。
-        const shellOnly = shellMode
-          ? {
-            connectionSeam: transportSeam,
-            windowBridge: ctx.windowBridge ?? null,
-            // 0041：壳外观 store（shell/theme.js）。DSH 形态没有这个键，面板不显示外观区。
-            shellTheme: ctx.shellTheme ?? null,
-          }
-          : null;
+        const shellOnly = {
+          connectionSeam: transportSeam,
+          windowBridge: ctx.windowBridge ?? null,
+          // 0041：壳外观 store（shell/theme.js）。
+          shellTheme: ctx.shellTheme ?? null,
+        };
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: 'serial-log',
@@ -28377,78 +28273,61 @@ window.__ModuleLoader__.load({
             logModel,
             // 壳里把接缝、语言与顶栏 chrome 一起交给面板；DSH 路径保持原来的最小注入
             // （DSH 的 `t` 由宿主 locale 服务给，壳词典不许覆盖它）。
-            ...(shellOnly !== null ? {
-              ...shellOnly,
-              t,
-              shellChrome: ctx.shellChrome ?? null,
-              shellTreeSeparate: true,
-              shellQuitSeparate: true,
-            } : {}),
+            ...shellOnly,
+            t,
+            shellChrome: ctx.shellChrome ?? null,
+            shellTreeSeparate: true,
+            shellQuitSeparate: true,
           }),
         }, SerialLogPanel)), 'serial-log: global panel');
-        if (shellMode) {
-          ctx.effect(() => ctx.slots.inject('shell.sidebar.tree', () => ctx.slots.register({
-            name: 'shell.sidebar.tree',
-            key: 'serial-log-tree',
-            locale: NS,
-            inject: () => ({ t, model: portModel, logModel, ...shellOnly }),
-          }, ShellSidebarTreeSlot)), 'serial-log: shell sidebar tree');
-          // U36 B11：P13 设备区（侧栏下层，高 180 / 可拖 120–320）复用同一份 devices pane。
-          ctx.effect(() => ctx.slots.inject('shell.sidebar.devices', () => ctx.slots.register({
-            name: 'shell.sidebar.devices',
-            key: 'serial-log-devices',
-            locale: NS,
-            // 壳里的设备区与其它壳槽同一份注入：`t` 由壳加载器按 navigator.language 绑定。
-            inject: () => ({ t, model: portModel, logModel, ...shellOnly }),
-          }, ShellDevicesSlot)), 'serial-log: shell sidebar devices');
-          // 验收（侧栏重排）：DSH 式的「新会话」大按钮，固定在新会话段里。
-          ctx.effect(() => ctx.slots.inject('shell.sidebar.new', () => ctx.slots.register({
-            name: 'shell.sidebar.new',
-            key: 'serial-log-sidebar-new',
-            locale: NS,
-            inject: () => ({ t, logModel, ...shellOnly }),
-          }, ShellSidebarNewSession)), 'serial-log: shell sidebar new');
-          // 验收：新建会话 / SSH 草稿内联在侧栏（与 DSH 插件同形），不再开居中弹窗。
-          ctx.effect(() => ctx.slots.inject('shell.sidebar.sheet', () => ctx.slots.register({
-            name: 'shell.sidebar.sheet',
-            key: 'serial-log-sidebar-sheet',
-            locale: NS,
-            inject: () => ({ t, model: portModel, logModel, ...shellOnly }),
-          }, ShellSidebarSheets)), 'serial-log: shell sidebar sheet');
-          ctx.effect(() => ctx.slots.inject('shell.quit', () => ctx.slots.register({
-            name: 'shell.quit',
-            key: 'serial-log-quit',
-            locale: NS,
-            inject: () => ({ t, ...shellOnly }),
-          }, ShellQuitControl)), 'serial-log: shell quit control');
-          // 验收：布局三键从顶栏下移到侧栏底部工具行（同一份 logModel）。
-          ctx.effect(() => ctx.slots.inject('shell.sidebar.tools', () => ctx.slots.register({
-            name: 'shell.sidebar.tools',
-            key: 'serial-log-sidebar-tools',
-            locale: NS,
-            inject: () => ({ t, logModel, ...shellOnly }),
-          }, ShellSidebarPaneTools)), 'serial-log: shell sidebar tools');
-          // 验收：布局三键 + 设置从会话页 appbar 移到壳顶栏槽（同一份 logModel）。
-          ctx.effect(() => ctx.slots.inject('shell.topbar.actions', () => ctx.slots.register({
-            name: 'shell.topbar.actions',
-            key: 'serial-log-topbar-actions',
-            locale: NS,
-            inject: () => ({ t, logModel, ...shellOnly }),
-          }, ShellTopbarActions)), 'serial-log: shell topbar actions');
-        }
-        ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
-          name: 'sidebar.right.pane.tab',
-          key: TAB_ID,
+        ctx.effect(() => ctx.slots.inject('shell.sidebar.tree', () => ctx.slots.register({
+          name: 'shell.sidebar.tree',
+          key: 'serial-log-tree',
           locale: NS,
-          inject: (sessionId) => ({ model: portModel, logModel, t, dshSessionId: sessionId }),
-        }, SerialLogPanel)), 'serial-log: sidebar-right tab body');
-        ctx.effect(() => ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-          name: 'conversation.session.header.utilities',
-          id: 'serial-log',
-          order: 20,
+          inject: () => ({ t, model: portModel, logModel, ...shellOnly }),
+        }, ShellSidebarTreeSlot)), 'serial-log: shell sidebar tree');
+        // U36 B11：P13 设备区（侧栏下层，高 180 / 可拖 120–320）复用同一份 devices pane。
+        ctx.effect(() => ctx.slots.inject('shell.sidebar.devices', () => ctx.slots.register({
+          name: 'shell.sidebar.devices',
+          key: 'serial-log-devices',
           locale: NS,
-          inject: () => ({ t }),
-        }, HeaderButton)), 'serial-log: header button');
+          // 壳里的设备区与其它壳槽同一份注入：`t` 由壳加载器按 navigator.language 绑定。
+          inject: () => ({ t, model: portModel, logModel, ...shellOnly }),
+        }, ShellDevicesSlot)), 'serial-log: shell sidebar devices');
+        // 验收（侧栏重排）：DSH 式的「新会话」大按钮，固定在新会话段里。
+        ctx.effect(() => ctx.slots.inject('shell.sidebar.new', () => ctx.slots.register({
+          name: 'shell.sidebar.new',
+          key: 'serial-log-sidebar-new',
+          locale: NS,
+          inject: () => ({ t, logModel, ...shellOnly }),
+        }, ShellSidebarNewSession)), 'serial-log: shell sidebar new');
+        // 验收：新建会话 / SSH 草稿内联在侧栏（与 DSH 插件同形），不再开居中弹窗。
+        ctx.effect(() => ctx.slots.inject('shell.sidebar.sheet', () => ctx.slots.register({
+          name: 'shell.sidebar.sheet',
+          key: 'serial-log-sidebar-sheet',
+          locale: NS,
+          inject: () => ({ t, model: portModel, logModel, ...shellOnly }),
+        }, ShellSidebarSheets)), 'serial-log: shell sidebar sheet');
+        ctx.effect(() => ctx.slots.inject('shell.quit', () => ctx.slots.register({
+          name: 'shell.quit',
+          key: 'serial-log-quit',
+          locale: NS,
+          inject: () => ({ t, ...shellOnly }),
+        }, ShellQuitControl)), 'serial-log: shell quit control');
+        // 验收：布局三键从顶栏下移到侧栏底部工具行（同一份 logModel）。
+        ctx.effect(() => ctx.slots.inject('shell.sidebar.tools', () => ctx.slots.register({
+          name: 'shell.sidebar.tools',
+          key: 'serial-log-sidebar-tools',
+          locale: NS,
+          inject: () => ({ t, logModel, ...shellOnly }),
+        }, ShellSidebarPaneTools)), 'serial-log: shell sidebar tools');
+        // 验收：布局三键 + 设置从会话页 appbar 移到壳顶栏槽（同一份 logModel）。
+        ctx.effect(() => ctx.slots.inject('shell.topbar.actions', () => ctx.slots.register({
+          name: 'shell.topbar.actions',
+          key: 'serial-log-topbar-actions',
+          locale: NS,
+          inject: () => ({ t, logModel, ...shellOnly }),
+        }, ShellTopbarActions)), 'serial-log: shell topbar actions');
       },
     };
   },

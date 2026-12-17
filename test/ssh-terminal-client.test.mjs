@@ -195,7 +195,7 @@ test('a Host terminal session renders the xterm terminal entry and no legacy inl
     rows: 30,
   };
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: [terminalSession] } },
+    'sessions.list': { ok: true, value: { sessions: [terminalSession] } },
   });
   const booted = await prepare(boot({ router }));
   const tree = renderPanel(booted).tree;
@@ -224,7 +224,7 @@ test('a terminal pane offers no auto-scroll or hex toggle', async () => {
     rows: 30,
   };
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: [terminalSession] } },
+    'sessions.list': { ok: true, value: { sessions: [terminalSession] } },
   });
   const booted = await prepare(boot({ router }));
   const tree = renderPanel(booted).tree;
@@ -236,7 +236,7 @@ test('a terminal pane offers no auto-scroll or hex toggle', async () => {
 test('SSH login adopts terminal:true and sends host/user/port/identity/password', async () => {
   let openedPayload = null;
   const router = makeRouter({
-    'serialLog/ssh/terminal/open': (payload) => {
+    'ssh.open': (payload) => {
       openedPayload = payload;
       return {
         ok: true,
@@ -276,7 +276,7 @@ test('SSH login adopts terminal:true and sends host/user/port/identity/password'
     identityFile: '~/.ssh/id_ed25519',
     password: 'secret',
     projectKey: 'io-workbench-default',
-    scopeLevel: 'project',
+    scopeLevel: 'global',
   });
   const snapshot = booted.logModel.getSnapshot();
   const session = snapshot.sessions.find(item => item.id === 'ssh-terminal-login');

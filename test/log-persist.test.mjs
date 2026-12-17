@@ -1952,3 +1952,39 @@ test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底�
     ['failure', 'logs/fsync-failed', 0],
   ]);
 });
+
+test('logs.prune：归档层的领域失败原样带码与 details，不折成 host/internal', async () => {
+  const archive = {
+    async prune() {
+      throw Object.assign(new Error('log directory is not safe'), {
+        code: 'session/prune-refused',
+        details: { reason: 'symlink', directoryName: 'evil' },
+      });
+    },
+  };
+  const { call, tokenForProject } = actionHarness({
+    services: { logs: { archive }, sessions: { listOpenSessionIds: () => [] } },
+  });
+  const result = await call('logs.prune', { days: 3 }, { token: tokenForProject('proj-prune-failure') });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'session/prune-refused');
+  assert.deepEqual(result.error.details, { reason: 'symlink', directoryName: 'evil' });
+  assert.notEqual(result.error.code, 'host/internal');
+});
+
+test('logs.sessions：归档层失败原样带码与 details', async () => {
+  const archive = {
+    async listSessions() {
+      throw Object.assign(new Error('directory listing failed'), {
+        code: 'session/log-read-failed',
+        details: { directoryName: 'broken' },
+      });
+    },
+  };
+  const { call, tokenForProject } = actionHarness({ services: { logs: { archive } } });
+  const result = await call('logs.sessions', {}, { token: tokenForProject('proj-sessions-failure') });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'session/log-read-failed');
+  assert.deepEqual(result.error.details, { directoryName: 'broken' });
+  assert.notEqual(result.error.code, 'host/internal');
+});

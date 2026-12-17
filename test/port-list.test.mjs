@@ -19,7 +19,7 @@ test('PortListModel refreshes ports through the seam action ports.list and norma
   const booted = boot({ router });
   await booted.model.refresh();
   const call = booted.calls.find(item => item.endpoint === 'ports.list');
-  assert.equal(call.channel, '/api');
+  assert.equal(call.channel, 'shell');
   assert.equal(JSON.stringify(call.payload), '{}');
   assert.equal(typeof call.signal.aborted, 'boolean');
 
@@ -61,7 +61,7 @@ test('PortListModel exposes transport failures and can retry', async () => {
   await booted.model.refresh();
   let snapshot = booted.model.getSnapshot();
   assert.equal(snapshot.status, 'error');
-  assert.equal(snapshot.error.code, 'connection/rpc-failed');
+  assert.equal(snapshot.error.code, 'transport/rpc-failed');
   assert.match(snapshot.error.message, /device enumeration failed/);
   await booted.model.refresh();
   snapshot = booted.model.getSnapshot();

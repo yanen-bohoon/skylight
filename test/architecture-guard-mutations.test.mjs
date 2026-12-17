@@ -12,6 +12,7 @@ import {
   mcpHostImportViolations,
   nameTableViolations,
   protocolNameViolations,
+  retiredRpcSurfaceViolations,
   shellDeviceImportViolations,
   shellHostImportViolations,
 } from './architecture-guards.mjs';
@@ -294,6 +295,102 @@ test('解码器边界：说明符外层多包一层括号也要剥掉', () => {
     mcpHostImportViolations("await import(('../host/serial-service.js'));", 'mcp/proxy.mjs').length > 0,
     'G2 判据同样看到剥括号后的说明符',
   );
+});
+
+/* ── item 86 旧扁平 RPC 表面 ────────────────────────────────────────────────── */
+
+const RETIRED_ROUTE = '/api/serialLog/session/open';
+const retired = (source, { scanMethods = false } = {}) => retiredRpcSurfaceViolations(source, 'host/actions.js', { scanMethods });
+
+test('旧路由变异：普通字面量 / \\u / \\u{} / \\x / 拼接 / 常量模板都必须红', () => {
+  const cases = [
+    `const RETIRED_ROUTE_PROBE = '${RETIRED_ROUTE}';`,
+    String.raw`const RETIRED_ROUTE_PROBE = '/api/serialLog/session/open';`,
+    String.raw`const RETIRED_ROUTE_PROBE = '/api/serialL\u{006f}g/session/open';`,
+    String.raw`const RETIRED_ROUTE_PROBE = '/api/serialL\x6fg/session/open';`,
+    "const RETIRED_ROUTE_PROBE = '/api/' + 'serialLog/session/open';",
+    'const RETIRED_ROUTE_PROBE = `/api/serial${"Log"}/session/open`;',
+  ];
+  for (const source of cases) {
+    assert.equal(retired(source).length, 1, source);
+  }
+});
+
+test('旧路由变异：createRequire 的嵌套括号与转义标识符也红', () => {
+  for (const source of [
+    "const load = createRequire(import.meta.url)('../host/rpc.js');",
+    "const load = createRequire(new URL('.', import.meta.url))('../host/rpc.js');",
+    String.raw`const load = createRequire(new URL('.', import.meta.url))('../host/rpc.js');`,
+    String.raw`const load = require('../host/rpc.js');`,
+    "const load = createRequire(import.meta.url)('../host/' + 'rpc.js');",
+    "const spec = '../host/rpc.js';",
+    "const spec = '../host/serial-cli-bridge.js';",
+  ]) {
+    assert.ok(retired(source).length > 0, source);
+  }
+});
+
+test('旧路由变异：直接 import / 动态 import + 转义标识符也红；正常文件绿', () => {
+  assert.ok(retired("import { SERIAL_LOG_ROUTES } from '../host/rpc.js';").length > 0);
+  assert.ok(retired("await import('../host/rpc.js');").length > 0);
+  assert.ok(retired(String.raw`await \u0069mport('../host/rpc.js');`).length > 0);
+  const green = [
+    "import { ACTION_NAMES } from '../host/protocol.js';",
+    "const method = 'sessions.list';",
+    "const stream = '/serialLog/stream';",
+    "const code = 'serialLog/stream-error';",
+  ].join('\n');
+  assert.deepEqual(retired(green), [], '正常动作名、流路径与错误码不是旧路由');
+});
+
+test('旧方法方言变异：26 个端点名整串命中才红，错误码不误伤', () => {
+  for (const method of [
+    'serialLog/session/list',
+    'serialLog/session/current',
+    'serialLog/session/open',
+    'serialLog/session/close',
+    'serialLog/session/write',
+    'serialLog/ssh/terminal/open',
+    'serialLog/ssh/terminal/input',
+    'serialLog/ssh/terminal/resize',
+    'serialLog/ssh/terminal/active',
+    'serialLog/ssh/terminal/archive',
+    'serialLog/ssh/terminal/archive-now',
+    'serialLog/ssh/guard/get',
+    'serialLog/ssh/guard/set',
+    'serialLog/ssh/profiles/list',
+    'serialLog/ssh/profiles/update',
+    'serialLog/ssh/profiles/repair',
+    'serialLog/ssh/profiles/rotate',
+    'serialLog/ssh/profiles/delete',
+    'serialLog/ssh/profiles/audit',
+    'serialLog/ssh/host-key/changes',
+    'serialLog/logs/sessions',
+    'serialLog/logs/prune',
+    'serialLog/logs/read',
+    'serialLog/logs/settings',
+    'serialLog/ports/list',
+  ]) {
+    assert.equal(retired(`transport.rpc('${method}', params);`, { scanMethods: true }).length, 1, method);
+  }
+  for (const code of [
+    'serialLog/stream-error',
+    'serialLog/session-open-failed',
+    'serialLog/ssh-unavailable',
+    'serialLog/stream-invalid',
+  ]) {
+    assert.deepEqual(retired(`failure('${code}');`, { scanMethods: true }), [], code);
+  }
+  // 不开 scanMethods 时（主机面）方法方言不在射程；路由检查仍生效。
+  assert.deepEqual(retired("transport.rpc('serialLog/session/list', params);"), [], '方法方言只在打包面扫');
+});
+
+test('已知边界：变量拼出来的方法名静态判不了（记录在案，不假装能拦）', () => {
+  const source = [
+    "const verb = 'list';",
+    "const method = 'serialLog/session/' + verb;",
+  ].join('\n');
+  assert.deepEqual(retired(source, { scanMethods: true }), [], '动态拼接是已声明的边界');
 });
 
 /* ── G4 名字唯一来源 ───────────────────────────────────────────────────────── */

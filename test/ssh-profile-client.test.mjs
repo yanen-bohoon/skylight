@@ -77,7 +77,7 @@ function sshSession(overrides = {}) {
 
 function profileRouter(overrides = {}) {
   return makeRouter({
-    'serialLog/ssh/profiles/list': {
+    'ssh.profiles.list': {
       ok: true,
       value: {
         profiles: [MANAGED_PROFILE, EXTERNAL_PROFILE, MISSING_PROFILE],
@@ -124,9 +124,11 @@ test('the SSH draft card offers managed/external/legacy modes and selecting a pr
   const selects = findAll(form, node => node.type === 'select' && node.props?.['data-dsl-ssh-field']);
   assert.deepEqual(
     selects.map(node => node.props['data-dsl-ssh-field']),
-    ['authMode', 'profileId'],
+    // 壳的全局作用域允许新建会话时选项目，所以项目选择排在认证方式之前。
+    ['projectKey', 'authMode', 'profileId'],
   );
-  const authModeOptions = findAll(selects[0], node => node.type === 'option').map(node => node.props.value);
+  const authModeSelect = selects.find(node => node.props['data-dsl-ssh-field'] === 'authMode');
+  const authModeOptions = findAll(authModeSelect, node => node.type === 'option').map(node => node.props.value);
   assert.deepEqual(authModeOptions, ['managed', 'external', 'legacy']);
 
   booted.logModel.selectSshProfile('profile-external');
@@ -144,7 +146,7 @@ test('managed first connection sends managedKey + one-time password and adopts t
   let openPayload = null;
   const booted = boot({
     router: profileRouter({
-      'serialLog/ssh/terminal/open': payload => {
+      'ssh.open': payload => {
         openPayload = payload;
         return {
           ok: true,
@@ -187,7 +189,7 @@ test('managed-key first connection without a password is rejected before any RPC
   let calls = 0;
   const booted = boot({
     router: profileRouter({
-      'serialLog/ssh/terminal/open': () => {
+      'ssh.open': () => {
         calls += 1;
         return { ok: false, error: { code: 'unexpected', message: 'must not be called' } };
       },
@@ -207,7 +209,7 @@ test('repairSshProfile re-authorizes a key-missing profile and merges the update
   const repairCalls = [];
   const booted = boot({
     router: profileRouter({
-      'serialLog/ssh/profiles/repair': payload => {
+      'ssh.profiles.repair': payload => {
         repairCalls.push(payload);
         return { ok: true, value: { profile: repairedProfile } };
       },
@@ -227,7 +229,7 @@ test('repairSshProfile without a password reports BLOCKED and never calls the Ho
   let calls = 0;
   const booted = boot({
     router: profileRouter({
-      'serialLog/ssh/profiles/repair': () => {
+      'ssh.profiles.repair': () => {
         calls += 1;
         return { ok: true, value: { profile: MISSING_PROFILE } };
       },
@@ -254,8 +256,8 @@ test('SSH history reopens a managed profile instead of falling back to an empty 
   }];
   let openPayload = null;
   const router = makeRouter({
-    'serialLog/session/list': () => ({ ok: true, value: { sessions } }),
-    'serialLog/ssh/terminal/open': (payload) => {
+    'sessions.list': () => ({ ok: true, value: { sessions } }),
+    'ssh.open': (payload) => {
       openPayload = payload;
       return {
         ok: true,

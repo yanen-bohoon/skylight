@@ -126,7 +126,7 @@ test('同义字段只剩一个名字', () => {
 test('getSnapshot 顶层直接展开当前会话视图', async () => {
   const booted = await prepare(boot({
     router: makeRouter({
-      'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1', 's2']) } },
+      'sessions.list': { ok: true, value: { sessions: sessionList(['s1', 's2']) } },
     }),
   }));
   const snapshot = booted.logModel.getSnapshot();
@@ -485,7 +485,7 @@ test('tree: uncategorized is always last and has no agent level', () => {
 
 test('没有活动会话时，快照顶层就是空视图', async () => {
   const booted = await prepare(boot({
-    router: makeRouter({ 'serialLog/session/list': { ok: true, value: { sessions: [] } } }),
+    router: makeRouter({ 'sessions.list': { ok: true, value: { sessions: [] } } }),
   }));
   const snapshot = booted.logModel.getSnapshot();
   assert.equal(snapshot.sessions.length, 0);

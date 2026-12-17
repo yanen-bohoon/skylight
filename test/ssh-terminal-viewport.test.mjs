@@ -645,7 +645,7 @@ test('panel shortcuts are bypassed when the key event originates inside the term
     rows: 30,
   };
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: [terminalSession] } },
+    'sessions.list': { ok: true, value: { sessions: [terminalSession] } },
   });
   const booted = await prepare(boot({ router }));
   const { tree } = renderPanel(booted);
