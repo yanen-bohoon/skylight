@@ -214,15 +214,25 @@ test('serial-cli unit: 旧接头文件即使还活着也不算「本次启动」
   );
 });
 
-test('serial-cli unit: 启动宿主用的环境把 TEMP/TMP 还原成稳定目录', () => {
+test('serial-cli unit: 启动宿主用的环境把 TEMP/TMP 还原成稳定目录（平台感知）', () => {
   const saved = { ...process.env };
   try {
     process.env.LOCALAPPDATA = 'C:\\local';
     process.env.TEMP = 'C:\\local\\Temp\\dsh-session-xyz';
     process.env.TMP = 'C:\\local\\Temp\\dsh-session-xyz';
     const env = launcherEnv();
-    assert.equal(env.TEMP, path.join('C:\\local', 'Temp'));
-    assert.equal(env.TMP, path.join('C:\\local', 'Temp'));
+    if (process.platform === 'win32') {
+      // Windows：会话私有的 TEMP/TMP 必须换成用户真实的 %LOCALAPPDATA%\Temp。
+      assert.equal(env.TEMP, path.join('C:\\local', 'Temp'));
+      assert.equal(env.TMP, path.join('C:\\local', 'Temp'));
+      assert.notEqual(env.TEMP, 'C:\\local\\Temp\\dsh-session-xyz');
+    } else {
+      // 非 Windows（含 WSL）：LOCALAPPDATA 是 Windows 路径，绝不能拿来拼 POSIX 临时目录；
+      // 保持平台原生 os.tmpdir()（口径见评审 N2 / 本卡 B2-N2）。
+      assert.equal(env.TEMP, os.tmpdir());
+      assert.equal(env.TMP, os.tmpdir());
+      assert.notEqual(env.TEMP, path.join('C:\\local', 'Temp'));
+    }
     // 其它变量照旧继承（PATH 之类不能丢；Windows 上键名大小写是 Path）。
     assert.equal(env.PATH ?? env.Path, process.env.PATH ?? process.env.Path);
   } finally {
@@ -238,7 +248,7 @@ test('serial-cli unit: 退出码 3 的 JSON 结构与「先问 owner」规矩', 
   assert.equal(body.ok, false);
   assert.equal(body.error, 'host-not-running');
   assert.equal(body.action, 'status');
-  assert.deepEqual(body.canLaunch, ['desktop']);
+  assert.deepEqual(body.canLaunch, ['host']);
   assert.equal(typeof body.prompt, 'string');
   assert.ok(body.prompt.includes('status'));
   // 规矩要跟着产物走：AGENTS.md 不入库，文案是 Agent 一定拿得到的载体。
@@ -275,6 +285,31 @@ test('serial-cli unit: 默认拉起的是 Skylight 独立主机（app/main.mjs�
   assert.deepEqual(
     resolveLauncher({ env: {}, prefs: { appPath: '/gone.exe' }, exists: (p) => p !== '/gone.exe' }),
     { path: HOST_ENTRY },
+  );
+});
+
+test('serial-cli unit: 记住的旧 DSH 桌面可执行被忽略，回落到独立主机入口', () => {
+  // 迁移前记住的偏好可能还指着已退役的 DSH 桌面；它不是宿主入口，认出来就忽略。
+  for (const stale of [
+    'C:\\Users\\u\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe',
+    '/opt/dsh-pane/DeepSeek Harness',
+    'C:\\Program Files\\dsh-pane\\dsh-pane.exe',
+  ]) {
+    assert.deepEqual(
+      resolveLauncher({ env: {}, prefs: { appPath: stale }, exists: () => true }),
+      { path: HOST_ENTRY },
+      `旧 DSH 偏好必须被忽略：${stale}`,
+    );
+  }
+  // 显式 DSH_SERIAL_APP_PATH 是这一次运行的选择，不套用「旧偏好」规则（保留原语义）。
+  assert.deepEqual(
+    resolveLauncher({ env: { DSH_SERIAL_APP_PATH: '/x/DeepSeek Harness.exe' }, prefs: null, exists: () => true }),
+    { path: '/x/DeepSeek Harness.exe' },
+  );
+  // 普通旧偏好仍是显式覆盖，不该被这条规则误伤。
+  assert.deepEqual(
+    resolveLauncher({ env: {}, prefs: { appPath: '/remembered.mjs' }, exists: () => true }),
+    { path: '/remembered.mjs' },
   );
 });
 
@@ -564,7 +599,7 @@ test('serial-cli host: 宿主不在时 status 退出码 3，JSON 符合契约', 
     assert.equal(body.ok, false);
     assert.equal(body.error, 'host-not-running');
     assert.equal(body.action, 'status');
-    assert.deepEqual(body.canLaunch, ['desktop']);
+    assert.deepEqual(body.canLaunch, ['host']);
     assert.equal(typeof body.prompt, 'string');
     assert.ok(body.prompt.includes('status'));
     assert.equal(typeof body.launchCommand, 'string');
@@ -726,12 +761,21 @@ test('serial-cli host: 启动宿主时传给它的 TEMP/TMP 是稳定目录，�
     // 替身什么都不写 → 等满 --wait 按 timeout 收场；但环境已经传给它了。
     assert.equal(result.code, 4);
     assert.equal(launcherRuns(space), 1);
-    const stable = path.join(space.dir, 'localappdata', 'Temp');
     const [temp, tmp] = launcherTemps(space)[0];
-    assert.equal(temp, stable);
-    assert.equal(tmp, stable);
-    // 会话被重定向的 TEMP 不许漏给被启动的宿主。
-    assert.notEqual(temp, path.join(space.dir, 'tmp'));
+    if (process.platform === 'win32') {
+      // Windows：宿主拿到用户真实的 %LOCALAPPDATA%\Temp，而不是会话私有的 TEMP/TMP。
+      const stable = path.join(space.dir, 'localappdata', 'Temp');
+      assert.equal(temp, stable);
+      assert.equal(tmp, stable);
+      assert.notEqual(temp, path.join(space.dir, 'tmp'));
+    } else {
+      // 非 Windows（含 WSL）：LOCALAPPDATA 是 POSIX 路径；生产不再拿它拼 Windows 风格
+      // 临时目录，宿主保持平台原生临时目录（就是子进程的 TMPDIR，评审 N2）。
+      const native = path.join(space.dir, 'tmp');
+      assert.equal(temp, native);
+      assert.equal(tmp, native);
+      assert.notEqual(temp, path.join(space.dir, 'localappdata', 'Temp'));
+    }
   } finally {
     space.dispose();
   }
@@ -862,13 +906,14 @@ test('serial-cli host: remember 不带 --yes 只记路径，仍然会问', async
     assert.equal(result.code, 0);
     const body = JSON.parse(result.stdout);
     assert.equal(body.ok, true);
-    assert.equal(body.remember.app, 'desktop');
+    assert.equal(body.remember.app, 'host');
     assert.equal(body.remember.appPath, stub);
     assert.equal(body.remember.askBeforeLaunch, true);
     assert.match(result.stderr, /先问/);
 
     const raw = fs.readFileSync(space.prefs, 'utf8');
     const saved = JSON.parse(raw);
+    assert.equal(saved.app, 'host', '宿主不是桌面端：偏好里也不许再写 app:desktop');
     assert.equal(saved.askBeforeLaunch, true);
     assert.match(saved.rememberedAt, /^\d{4}-\d{2}-\d{2}T/);
     // 偏好文件只记选择，不许把接头文件里的 token/url 带进来。
@@ -971,7 +1016,7 @@ test('serial-cli host: 偏好 askBeforeLaunch=false 时原动作自动启动并�
       sessions: [{ id: 'serial-log-1', sessionType: 'serial', path: 'COM18', baudRate: 115200, state: 'connected' }],
     });
     // 直接启动是记过的选择，但仍要用一行话说清楚这次操作。
-    assert.match(result.stderr, /已按记住的选择启动桌面端/);
+    assert.match(result.stderr, /已按记住的选择启动独立主机/);
     assert.match(result.stderr, /继续执行 status/);
     assert.equal(launcherRuns(space), 1);
   } finally {

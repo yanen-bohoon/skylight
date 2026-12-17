@@ -200,6 +200,21 @@ test('B3 主进程：主机启动失败也开窗并把 {code,message} 送到 hos
     window: () => null,
   }, { code: 'host/start-failed', message: 'x' });
   assert.equal(neverShown.length, 0, '--shell=never 不许开窗');
+
+  // 窗口已经销毁：取 `target.webContents` 本身就会抛 `Object has been destroyed`——
+  // 这条路径必须安全返回 null，而不是把异常抛进启动失败处理（N-5）。
+  const destroyedWindow = {
+    shellMode: 'auto',
+    windowShow: async () => ({ ok: true, value: { spawned: true } }),
+    window: () => ({
+      get webContents() { throw new TypeError('Object has been destroyed'); },
+    }),
+  };
+  assert.equal(
+    await deliverHostFailure(destroyedWindow, { code: 'host/start-failed', message: 'x' }),
+    null,
+    '窗口销毁后没有 P12 可画，安全返回',
+  );
 });
 
 test('B3 模型层：startFailed 写进 P12 的标题与 code · message，且不请求关窗', () => {
@@ -366,7 +381,7 @@ async function mountShell({ sessions = [SESSION({ active: true })], devices = nu
     async rpc(action) {
       const name = String(action);
       // K4：关闭请求永不回执 → 模型停在 `disconnecting`（只读态）供断言。
-      if (holdClose === true && (name === 'sessions.close' || name === 'sessions.close')) return new Promise(() => {});
+      if (holdClose === true && name === 'sessions.close') return new Promise(() => {});
       if (name === 'sessions.list' || name.includes('session/list')) {
         return { ok: true, value: { projectKey: listProjectKey, sessions: holdList ? [] : sessions } };
       }

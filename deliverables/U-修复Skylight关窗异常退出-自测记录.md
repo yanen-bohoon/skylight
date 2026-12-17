@@ -87,7 +87,7 @@ function sendToSender(sender, channel, payload) {
 
 在 `createElectronShell` 内维护 `subscriptionsBySender`（按 sender 分组）及幂等收尾函数：
 
-- `trackSender(sender)`：首次为某个 webContents 订阅时挂 `destroyed` 与 `did-start-navigation` 监听；同文档导航/子 frame 导航不清，主 frame 导航（重载）清掉旧订阅。`did-start-navigation` 按 Electron 44 的 `details.isSameDocument` / `details.isMainFrame` 判断，同时兼容旧签名第 4 参 `isMainFrame`。
+- `trackSender(sender)`：首次为某个 webContents 订阅时挂 `destroyed` 与 `did-start-navigation` 监听；同文档导航/子 frame 导航不清，主 frame 导航（重载）清掉旧订阅。`did-start-navigation` 按 Electron 44 的 `details.isSameDocument` / `details.isMainFrame` 判断；只有这两个字段**同时缺失**（旧签名的第一参 event 不带它们）才回退第 4 参 `isMainFrame`（item 88 N-1 修正：原写法把「第一参恒为对象」当成新签名，旧签名分支实际不可达）。
 - `releaseSubscription(sub)`：从注册表摘除；该 sender 无订阅时摘掉 webContents 的 `destroyed`/`did-start-navigation` 监听；从 `carrier.socket` 摘掉 `message`/`close` 监听并 `close()` 连接。
 - `cleanupSender(sender)` / `cleanupAllSubscriptions()`：分别供 webContents `destroyed`、窗口 `closed`、`before-quit` 使用；`cleanupSender` 幂等，窗口关闭与 webContents 销毁谁先到都能收干净。
 - 窗口 `spawnShell` 里提前保存 `const contents = window.webContents`，因为窗口销毁后再访问 `window.webContents` 本身会抛；`window.on('closed')` 同时调 `cleanupSender(contents)`。
@@ -245,6 +245,8 @@ AssertionError: 关窗后 Electron 应自然退出，不能挂住
 ```
 
 红证运行后确认无残留 `electron.exe`、无残留 `skylight-close-electron-*` 临时目录（清理路径已验证）。
+
+> item 88（N-2）补记：本节当时的 close 场景红证是一次性的；复核发现基线行为下该场景存在时序 flake——进程可能先于迟到关闭帧退出，测试因此假绿（评审报告 §5 M7 第二次复跑即一绿一红）。`test/shell-close-electron.test.mjs` 已收紧：关窗后 `window-all-closed` 保持进程存活，假主机把迟到帧/关闭连接全部发完并回执、主进程再跑一个事件循环窗口，fixture 才 `app.quit()`；并断言 `late-confirmed`/`quit-after-late` 日志与假主机的 `lateCompleted`。本节的 `message`/`close` 两段红证在新夹具下仍可由基线订阅行为复现。
 
 ### 5.2 恢复修复后（绿）
 

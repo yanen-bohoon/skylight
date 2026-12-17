@@ -39,6 +39,9 @@ const MAX_TAIL_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_LAUNCH_WAIT_SECONDS = 60;
 const LAUNCH_POLL_MS = 100;
 const HEALTH_TIMEOUT_MS = 1500;
+// 宿主接受 TCP 但一直不完成 WS 升级时，`ws` 默认会一直挂着；握手超时把它变成一次普通
+// 连接失败（error → host-not-running，退出码 1，与 tail 既有错误约定一致）。
+const TAIL_HANDSHAKE_TIMEOUT_MS = 10_000;
 const KNOWN_ACTIONS = ['status', 'open', 'close', 'read', 'write', 'ssh-open', 'ssh-write', 'ssh-exec', 'tail', 'flash'];
 const USAGE = 'usage: serial-cli.mjs <status|open|close|read|write|ssh-open|ssh-write|ssh-exec|tail|flash|host status|open|remember> [--flag value]';
 const SELF_PATH = fileURLToPath(import.meta.url);
@@ -280,7 +283,7 @@ function hostNotRunning(action) {
     action,
     // 规矩得跟着产物走：AGENTS.md 不入库，这段文案是 Agent 一定拿得到的载体。
     prompt: `Agent 想用 Skylight（${action}），但宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 ${LAUNCH_COMMAND}；不要自己决定启动。`,
-    canLaunch: ['desktop'],
+    canLaunch: ['host'],
     launchCommand: LAUNCH_COMMAND,
   };
 }
@@ -288,22 +291,30 @@ function hostNotRunning(action) {
 /**
  * 启动宿主时把被重定向的 TEMP/TMP 还原成用户真实的临时目录。
  *
- * 宿主由工人进程拉起时不应继承会话私有的 TEMP；Windows 用 `%LOCALAPPDATA%\Temp`，
- * 其它平台用系统临时目录（环境里显式带了 LOCALAPPDATA 时也按它算，测试/兼容一致）。
+ * 只对 Windows 这么做：会话私有的 TEMP 不该漏给宿主，而 Windows 的稳定位置是
+ * `%LOCALAPPDATA%\Temp`。其它平台保持平台原生的 `os.tmpdir()`（WSL 常见注入的
+ * `LOCALAPPDATA` 是 Windows 路径，拿它在 POSIX 下拼临时目录会造出不存在的路径）。
  */
 function launcherEnv({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
   const local = typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
     ? env.LOCALAPPDATA.trim()
     : null;
-  const stable = platform === 'win32' || local !== null
+  const stable = platform === 'win32'
     ? path.join(local ?? path.join(home, 'AppData', 'Local'), 'Temp')
     : os.tmpdir();
   return { ...env, TEMP: stable, TMP: stable };
 }
 
+// 旧版桌面端（已退役）的可执行：迁移前记住的 `appPath` 可能还指着它。
+const RETIRED_DESKTOP_LAUNCHER = /deepseek harness|dsh-pane/i;
+
 /**
  * 解析要启动的宿主：显式替身 → 记住的路径 → DSH_SERIAL_APP_PATH → 默认 Skylight 独立主机入口。
  * 不再探测 DSH 桌面端的注册表/开始菜单——那会拉起或触碰已退役的桌面端。
+ *
+ * 旧偏好里的 DSH 桌面可执行（`DeepSeek Harness.exe` / 路径含 `dsh-pane`）也一并忽略：
+ * 它是迁移前记住的，不是独立主机入口，拉起它只会再起一份旧桌面。显式 `DSH_SERIAL_APP_PATH`
+ * 仍按用户这一次给的值走，不套用「旧偏好」规则（`DSH_SERIAL_CLI_LAUNCHER` 同理）。
  */
 function resolveLauncher({
   env = process.env,
@@ -317,7 +328,10 @@ function resolveLauncher({
   }
   const tried = [];
   const explicit = [];
-  if (typeof prefs?.appPath === 'string' && prefs.appPath.trim() !== '') explicit.push(prefs.appPath);
+  if (typeof prefs?.appPath === 'string' && prefs.appPath.trim() !== '') {
+    if (RETIRED_DESKTOP_LAUNCHER.test(prefs.appPath)) tried.push(prefs.appPath);
+    else explicit.push(prefs.appPath);
+  }
   if (typeof env.DSH_SERIAL_APP_PATH === 'string' && env.DSH_SERIAL_APP_PATH.trim() !== '') {
     explicit.push(env.DSH_SERIAL_APP_PATH);
   }
@@ -452,7 +466,8 @@ function rememberHost(flags) {
   // 静默自动启动是「人明确说过以后不用问」才配有的权限：必须显式 --yes（评审 S8）。
   const silent = flags.yes === true;
   const preference = {
-    app: 'desktop',
+    // 宿主已经不是桌面端了：别再把它记成 `app:'desktop'`（旧偏好文件里的 'desktop' 仍能读）。
+    app: 'host',
     appPath: located.path,
     askBeforeLaunch: !silent,
     rememberedAt: new Date().toISOString(),
@@ -512,7 +527,7 @@ async function ensureHost(action) {
     return { code: 4 };
   }
   // 直接启动是记过的选择，但每次都要说清楚，别让它变成静默行为（stdout 留给 JSON）。
-  console.error(`[host] 宿主没在运行，已按记住的选择启动桌面端（${host.url}），继续执行 ${action}。`);
+  console.error(`[host] 宿主没在运行，已按记住的选择启动独立主机（${host.url}），继续执行 ${action}。`);
   return { endpoint: host };
 }
 
@@ -753,7 +768,7 @@ async function tail(endpoint, flags, { WebSocketImpl = WebSocket, print = (line)
       if (ws === undefined || ws.readyState === 2 || ws.readyState === 3) complete();
     };
     try {
-      ws = new WebSocketImpl(url.toString());
+      ws = new WebSocketImpl(url.toString(), { handshakeTimeout: TAIL_HANDSHAKE_TIMEOUT_MS });
     } catch (error) {
       print(JSON.stringify({
         ok: false,

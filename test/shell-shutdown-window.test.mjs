@@ -169,7 +169,13 @@ function framesSource() {
  * `createCloseRouter`，`shutdownHost` 那一段分发（窗口通道）是 `shell/main.mjs` 的代码，
  * 不是测试再写一遍。这里只换外部世界：`/rpc` 内核、三选一弹层、窗口。
  */
-function wireShell({ choices = [], sessions = [], seam = fakeSeam({ sessions }) } = {}) {
+function wireShell({
+  choices = [],
+  sessions = [],
+  seam = fakeSeam({ sessions }),
+  sendReturns = true,
+  warn = () => {},
+} = {}) {
   const received = [];
   const sent = [];
   const closed = [];
@@ -191,6 +197,8 @@ function wireShell({ choices = [], sessions = [], seam = fakeSeam({ sessions }) 
       send(channel, payload) {
         received.push({ channel, payload });
         for (const listener of [...subscribers]) listener(payload);
+        // 生产 `spawnShell` 的 events.send 返回是否真的送到；这里可配成 false 模拟窗口已销毁。
+        return sendReturns;
       },
     },
   };
@@ -222,7 +230,7 @@ function wireShell({ choices = [], sessions = [], seam = fakeSeam({ sessions }) 
           : { ok: false, error: { code: 'host/not-running', message: 'unexpected action' } }),
       }),
     },
-    warn: () => {},
+    warn,
   });
   return { host, surface, seam, sent, closed, received, frames };
 }
@@ -269,6 +277,21 @@ test('rework: window x reaches P6 and the production path really sends host.shut
   surface.model.onEvent({ type: 'host.stopped', data: { reason: 'shutdown' } });
   assert.equal(surface.model.getSnapshot().phase, SHUTDOWN_PHASE.stopped);
   assert.deepEqual(closed, [{ reason: 'shutdown' }], 'host.stopped 之后才关窗（F9 步 5）');
+});
+
+test('rework: events.send 如实返回送达结果；没送到时路由结果不变但会告警', async () => {
+  // N-7：shutdownHost 不再无条件 return true。窗口已销毁时生产 events.send 返回 false，
+  // 路由仍按用户的「一起关」走（对外行为不变），但那条 warn 会如实说确认没打开。
+  const warnings = [];
+  const { host, received } = await readyShell({
+    choices: ['shutdown'],
+    sessions: [session()],
+    sendReturns: false,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(await host.routeClose(), WINDOW_ROUTES.SHUTDOWN);
+  assert.equal(received.length, 1, '仍然会尝试往窗口通道发确认');
+  assert.match(warnings.join('\n'), /渲染层的退出确认没打开/);
 });
 
 test('rework: window x without agent sessions closes directly and never enters P6', async () => {

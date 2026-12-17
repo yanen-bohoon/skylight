@@ -417,8 +417,9 @@ export function createShellHost({
         ? liveWindow.events
         : null;
       if (sender === null || typeof sender.send !== 'function') return false;
-      sender.send(WINDOW_CHANNEL, { action: 'open-shutdown-confirm', entry });
-      return true;
+      // 生产 `spawnShell` 的 `events.send` 返回是否真的送到；窗口已销毁时如实报 false，
+      // 别让调用方以为确认已经打开（对外行为不变，失败路径本来就只有一行 warn）。
+      return sender.send(WINDOW_CHANNEL, { action: 'open-shutdown-confirm', entry }) === true;
     },
   });
 
@@ -579,6 +580,15 @@ export async function createElectronShell({
       // 连接已经断了：close 只是收尾，失败不影响退出。
     }
   };
+  // 与相邻的 removeEventListener/closeCarrier 同口径：sender 正常不会因销毁抛错，
+  // 但收尾路径不该被一次摘监听失败拖崩（受限代理/未来 Electron 实现都可能抛）。
+  const removeSenderListener = (sender, type, listener) => {
+    try {
+      sender?.removeListener?.(type, listener);
+    } catch {
+      // 摘监听失败不改变“订阅已收尾”的事实。
+    }
+  };
   const releaseSubscription = (sub) => {
     if (sub.released === true) return;
     sub.released = true;
@@ -587,8 +597,8 @@ export async function createElectronShell({
       bucket.entries.delete(sub);
       if (bucket.entries.size === 0) {
         subscriptionsBySender.delete(sub.sender);
-        sub.sender.removeListener?.('destroyed', bucket.onDestroyed);
-        sub.sender.removeListener?.('did-start-navigation', bucket.onNavigate);
+        removeSenderListener(sub.sender, 'destroyed', bucket.onDestroyed);
+        removeSenderListener(sub.sender, 'did-start-navigation', bucket.onNavigate);
       }
     }
     try {
@@ -603,8 +613,8 @@ export async function createElectronShell({
     const bucket = subscriptionsBySender.get(sender);
     if (bucket === undefined) return;
     subscriptionsBySender.delete(sender);
-    sender.removeListener?.('destroyed', bucket.onDestroyed);
-    sender.removeListener?.('did-start-navigation', bucket.onNavigate);
+    removeSenderListener(sender, 'destroyed', bucket.onDestroyed);
+    removeSenderListener(sender, 'did-start-navigation', bucket.onNavigate);
     const entries = [...bucket.entries];
     bucket.entries.clear();
     for (const sub of entries) releaseSubscription(sub);
@@ -619,10 +629,12 @@ export async function createElectronShell({
       entries: new Set(),
       onDestroyed: () => cleanupSender(sender),
       onNavigate: (details, _url, _isInPlace, legacyIsMainFrame) => {
-        // Electron 44 把导航参数收进 details（第一个参数）；旧签名把 isMainFrame 放第 4 位。
-        if (details !== null && typeof details === 'object') {
-          if (details.isSameDocument === true || details.isMainFrame === false) return;
-        } else if (legacyIsMainFrame === false) {
+        // Electron 44 把导航参数收进第一个参数（event 对象自身）；旧签名把 isMainFrame
+        // 放第 4 位，且第一参不带这两个字段。只有**两个字段都缺失**才回退第 4 参——
+        // 依据 undefined 判断，别再被“第一参恒为对象”骗出一个永远走不到的分支。
+        if (details?.isSameDocument === true || details?.isMainFrame === false) return;
+        if (details?.isSameDocument === undefined && details?.isMainFrame === undefined
+          && legacyIsMainFrame === false) {
           return;
         }
         cleanupSender(sender);
@@ -847,7 +859,14 @@ export async function deliverHostFailure(shell, error) {
   if (opened !== null && typeof opened === 'object' && opened.ok === false) return null;
   const live = shell.window();
   const target = live !== null && typeof live === 'object' && live.window !== undefined ? live.window : live;
-  const webContents = target !== null && typeof target === 'object' ? target.webContents : null;
+  let webContents = null;
+  try {
+    webContents = target !== null && typeof target === 'object' ? target.webContents : null;
+  } catch {
+    // 窗口销毁后访问 `target.webContents` 本身就会抛 `Object has been destroyed`；
+    // 拿不到 webContents 就没有 P12 可画，安全返回（与 spawnShell 的 events.send 同口径）。
+    return null;
+  }
   if (webContents === null || webContents === undefined || typeof webContents.send !== 'function') return null;
   const payload = Object.freeze({
     code: typeof error?.code === 'string' && error.code !== '' ? error.code : 'host/start-failed',

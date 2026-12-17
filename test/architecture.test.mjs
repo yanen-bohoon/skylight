@@ -731,9 +731,10 @@ const appFiles = () => listSource(path.join(ROOT, 'app'));
  * （`serialLog/session/list` 等 26 个旧端点名）。
  *
  * 扫描面：`app/`、`host/`、`shell/`、`mcp/`、`client-src/` 与 `client.js`。
- * **不含** `scripts/`：develop 基准/截图 harness（`bench-*`、`u36/capture`）里的旧方法名
- * 只是本地 mock 的键，不是进程入口，也不 import client.js 或 host/rpc.js；把它们纳入
- * 会让守卫把“渲染基准的假宿主”当成生产调用方。变量说明符是静态分析边界：字面量若
+ * **不含** `scripts/`：那里出现的旧方法名只在本地开发/基准/截图 harness 的 mock 路由表里
+ * （`bench-*`、`u36/capture`、`generate-prototypes`）；它们不是进程入口，Electron 打包也只收
+ * `scripts/build-client.mjs`。把 `scripts/` 纳入扫描只会把“基准脚本的假宿主”当成生产调用方，
+ * 对“旧协议不得回生产”这条红线没有增量。变量说明符是静态分析边界：字面量若
  * 以已删模块路径出现仍会被兜底判红，但 `const m='session/'+verb` 这类动态拼接判不了。
  */
 test('architecture: the retired flat /api/serialLog RPC surface stays out of production', () => {

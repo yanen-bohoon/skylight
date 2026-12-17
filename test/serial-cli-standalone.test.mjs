@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { createMainHost } from '../app/main.mjs';
 import { TOKEN_HEADER } from '../host/protocol.js';
@@ -157,6 +158,57 @@ function processAlive(pid) {
   } catch (error) {
     return error?.code !== 'ESRCH';
   }
+}
+
+/**
+ * 假 `/rpc` 宿主（B2-N1）：只回 `/health` 与 `/rpc`，记下每个请求的信封与 token 头。
+ * 不碰真主机、真串口/SSH，也不读写真 `%LOCALAPPDATA%`——发现文件写在临时 SKYLIGHT_HOME 里。
+ */
+async function startFakeRpcHost(t) {
+  const requests = [];
+  const state = { reply: null };
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const json = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === 'GET' && url.pathname === '/health') {
+      json(200, { ok: true, pid: process.pid, state: 'running', protocol: 2 });
+      return;
+    }
+    if (req.method !== 'POST' || url.pathname !== '/rpc') {
+      json(404, { ok: false, error: { code: 'host/not-found', message: `no ${url.pathname}` } });
+      return;
+    }
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const envelope = JSON.parse(body);
+      requests.push({ envelope, token: req.headers['x-skylight-token'] });
+      const answer = state.reply === null ? { ok: true, value: {} } : state.reply(envelope);
+      json(200, answer);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    requests,
+    state,
+  };
+}
+
+/** 写一份独立主机发现文件（`host-<pid>-<token8>.json`），让 CLI 判活到假宿主。 */
+function writeFakeDiscovery(space, url, token = 'fake-token') {
+  const directory = path.join(space.home, 'skylight');
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, `host-${process.pid}-faketokn.json`);
+  fs.writeFileSync(file, JSON.stringify({ v: 1, pid: process.pid, url, token, protocol: 2 }), 'utf8');
+  return file;
 }
 
 function killPid(pid) {
@@ -543,14 +595,110 @@ test('standalone host: 鉴权失败与参数失败按主机错误信封输出、
 });
 
 // ---------------------------------------------------------------------------
+// ssh-open / flash 映射回归：假 /rpc 宿主 + 真 CLI 子进程（评审 N1）
+// ---------------------------------------------------------------------------
+
+test('standalone host: ssh-open 映射 ssh.open 参数并保持成功/失败外形与退出码', { timeout: 40_000 }, async (t) => {
+  const space = tempHome(t, 'ssh-open');
+  const host = await startFakeRpcHost(t);
+  writeFakeDiscovery(space, host.url, 'tok-ssh');
+
+  host.state.reply = () => ({
+    ok: true,
+    value: {
+      session: {
+        id: 'ssh-1', transport: 'ssh', host: '10.0.0.40', user: 'root', port: 2222,
+        label: 'root@10.0.0.40', state: 'connected',
+      },
+    },
+  });
+  const opened = await runCli(space, [
+    'ssh-open', '--host', '10.0.0.40', '--user', 'root', '--port', '2222',
+    '--identity-file', 'C:\\keys\\id_ed25519', '--profile', 'profile-managed',
+    '--project-key', 'project-a',
+  ]);
+  assert.equal(opened.code, 0, opened.stderr);
+  assert.equal(host.requests.length, 1);
+  assert.equal(host.requests[0].token, 'tok-ssh', '走 x-skylight-token 鉴权');
+  assert.equal(host.requests[0].envelope.action, 'ssh.open');
+  assert.equal(host.requests[0].envelope.client.kind, 'cli');
+  // 卡片的契约：host/user/port/identityFile/profileId/projectKey 逐字段映射（没给 password 就不发）。
+  assert.deepEqual(host.requests[0].envelope.params, {
+    host: '10.0.0.40',
+    user: 'root',
+    port: 2222,
+    identityFile: 'C:\\keys\\id_ed25519',
+    profileId: 'profile-managed',
+    projectKey: 'project-a',
+  });
+  assert.deepEqual(JSON.parse(opened.stdout), {
+    ok: true,
+    action: 'ssh-open',
+    session: {
+      id: 'ssh-1', transport: 'ssh', host: '10.0.0.40', user: 'root', port: 2222,
+      label: 'root@10.0.0.40', state: 'connected',
+    },
+  });
+
+  // 失败：主机错误信封原样输出，退出码 1。
+  host.state.reply = () => ({
+    ok: false,
+    error: { code: 'session/validation-failed', message: 'identityFile is not allowed with a managed profile' },
+  });
+  const failed = await runCli(space, [
+    'ssh-open', '--host', '10.0.0.40', '--user', 'root', '--port', '2222',
+    '--identity-file', 'C:\\keys\\id_ed25519', '--profile', 'profile-managed',
+  ]);
+  assert.equal(failed.code, 1, failed.stderr);
+  assert.deepEqual(JSON.parse(failed.stdout), {
+    ok: false,
+    error: { code: 'session/validation-failed', message: 'identityFile is not allowed with a managed profile' },
+  });
+  assert.equal(host.requests[1].envelope.action, 'ssh.open');
+  assert.equal('projectKey' in host.requests[1].envelope.params, false, '没给 --project-key 就不塞 projectKey');
+});
+
+test('standalone host: flash 原样透传 --json 对象并保持成功/失败外形与退出码', { timeout: 40_000 }, async (t) => {
+  const space = tempHome(t, 'flash');
+  const host = await startFakeRpcHost(t);
+  writeFakeDiscovery(space, host.url, 'tok-flash');
+
+  const argsObject = { port: 'COM18', firmware: 'fw.bin', baud: 921600, erase: true };
+  host.state.reply = () => ({ ok: true, value: { flashed: true, bytes: 1024 } });
+  const flashed = await runCli(space, ['flash', '--json', JSON.stringify(argsObject)]);
+  assert.equal(flashed.code, 0, flashed.stderr);
+  assert.equal(host.requests.length, 1);
+  assert.equal(host.requests[0].token, 'tok-flash');
+  assert.equal(host.requests[0].envelope.action, 'serial.flash');
+  assert.deepEqual(host.requests[0].envelope.params, argsObject, '--json 原对象直传 serial.flash params');
+  assert.deepEqual(JSON.parse(flashed.stdout), {
+    ok: true,
+    action: 'flash',
+    result: { ok: true, value: { flashed: true, bytes: 1024 } },
+  });
+
+  // 失败：外层外形仍是 {ok:false, action:'flash', result}，退出码 1。
+  host.state.reply = () => ({ ok: false, error: { code: 'serial/flash-failed', message: 'no bootloader response' } });
+  const failed = await runCli(space, ['flash', '--json', '{"port":"COM18"}']);
+  assert.equal(failed.code, 1, failed.stderr);
+  assert.deepEqual(host.requests[1].envelope.params, { port: 'COM18' });
+  assert.deepEqual(JSON.parse(failed.stdout), {
+    ok: false,
+    action: 'flash',
+    result: { ok: false, error: { code: 'serial/flash-failed', message: 'no bootloader response' } },
+  });
+});
+
+// ---------------------------------------------------------------------------
 // tail 单测：帧解析、URL/鉴权与关闭（假 WebSocket，不真连）
 // ---------------------------------------------------------------------------
 
 class FakeWebSocket {
   static last = null;
 
-  constructor(url) {
+  constructor(url, options) {
     this.url = url;
+    this.options = options;
     this.listeners = new Map();
     this.readyState = 1;
     this.closed = false;
@@ -606,6 +754,8 @@ test('tail 单测: 帧解析、流地址/鉴权查询串与命中后关闭', asy
   assert.equal(url.pathname, '/serialLog/stream');
   assert.equal(url.searchParams.get('sessionId'), 'serial-1');
   assert.equal(url.searchParams.get('token'), 'tok-123');
+  // 宿主接受 TCP 但永不完成升级时，tail 不许无限挂住（N7：ws 默认无握手超时）。
+  assert.equal(ws.options?.handshakeTimeout, 10_000, 'tail 的 WebSocket 必须带 handshakeTimeout');
 
   ws.emit('open');
   ws.emit('message', JSON.stringify({ type: 'snapshot', lines: [{ text: 'RX_99 old' }] }));
