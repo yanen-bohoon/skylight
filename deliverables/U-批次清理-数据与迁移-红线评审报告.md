@@ -1,5 +1,7 @@
 # U-批次清理 A（存储根 / userData 迁移非阻塞项，item 88）红线评审报告
 
+> 返工第 1 轮复核（对象 `509e037`，2026-12-17）：B1~B3 已修复；最终结论见文末「返工第 1 轮复核」，**🟢 通过（阻断 0，剩余非阻断 4 项）**。
+
 - 评审对象：`batch-cleanup-data` @ `dba8d99`（`fix(migrate): 收口存储根与 userData 迁移的非阻塞项（批次清理 A）`）
 - 基点（实测 `git merge-base main batch-cleanup-data`）：`5f321e2e3bf5686b22ca42710ce0f9faa15dc831`（`main` @ `5f321e2`）
 - 评审分支：`review-batch-data`，自 `main` @ `5f321e2` 检出，只新增本报告
@@ -221,3 +223,98 @@
 - 通过项：生产实现的 N-1r / N-2r / N-6r / N-7（pid-liveness 语义）/ N-8 / userData N-2 / N-4(合并路径) / N-5 / N-6 复核通过；独立场景 10 组全过；独立变异 16 组中 12 组按预期红且恢复绿、4 组负结果为 B1~B3 相关（M5/M6/M7a/M7b）；全量 **1730 / 1713 / 7 / 10**、delta +17。
 - 剩余：按 B1~B3 补有判别力的用例并复跑变异（建议同时处理 N2 `nodeRm` 异常捕获与 N3 夹具命名）；其余 N1/N4/N5/N6 为记录/边界项。
 - 「数据安全实现错了，哪条用例会红？」简答：存储根锁/超时/所有权/stale/重叠/禁用标记/N-8 窗口、userData 碰撞分支与合并路径删前复查、ENOTEMPTY/EPERM 都有用例红（见变异 M1a/M1b/M2/M3/M4/M8/M9/M10/M12/M13/M14）；**但**删真数据保护（真实 Electron 第三场景不红，单测红）、删备份清扫 `isShell` 守卫（无一条红）、删 `cleanupLegacyShell` 删前复查（无一条红）是三处未守住的数据安全回归点（B1~B3）。
+
+## 返工第 1 轮复核（对象 `509e037`）
+
+- 复核对象：`batch-cleanup-data` @ `509e037`（父 `dba8d99`，提交 `fix(migrate): 返工批次清理 A 的测试判别力与锁健壮性`）
+- 基点（实测）：`git merge-base main batch-cleanup-data` = `5f321e2e3bf5686b22ca42710ce0f9faa15dc831`（`main` 已前进到 `e17d267`，不影响分支基点）
+- 变更规模：`git diff --stat dba8d99 509e037` = 6 文件 **+366 / −29**；已逐节读自测记录新增 §6
+- 复核环境：WSL2 + Node v24.15.0 + Electron 44.12.2（Windows `electron.exe`，WSL interop）；评审工作区 `review-batch-data`（追加本节前 HEAD `863e980`），代码测试/变异在自建 detached `509e037` worktree `review-batch-data-test2` / `review-batch-data-mut2`
+- 结论：**🟢 通过（阻断 0；剩余非阻断 4 项，均为记录/边界类，不构成合入阻断）**
+
+### 返工结论摘要
+
+B1、B2、B3 三条阻断项均已独立复核修复：新夹具/新断言能在对应生产代码被改坏时变红，恢复后全绿；N1–N6 逐项处置到位。返工后的独立全量 **1734 / 1717 / 7 / 10**，与卡面预期完全一致；相对 `dba8d99` 的 1730 / 1713 恰为 **+4 测试 / +4 通过**，逐项复算吻合。未发现测试被改软或生产代码夹带无关改动。
+
+### B1 复核：✅ 已修复
+
+**新夹具合法**：
+- `test/userdata-migration-electron.test.mjs:211-260` 第三场景把 Chromium 的 userData 固定到独立临时 profile（`--user-data-dir=chromiumProfile` + 新增 fixture `userDataOverride` → `app.setPath('userData', chromiumProfile)`），并断言 `result.userData === chromiumProfile`，证明迁移目标 `appData/Skylight` 不被 Electron 占用；正常实现走 `if (!shell)` 分支，不再落入「目标被占用 → 合并碰撞」路径。
+- 旧目录真实数据改为目标中不存在的顶层条目：`dsh-pane/LegacyOnly/leveldb/000001.ldb`（另保留 `ShaderCache` 缓存）；断言目标 marker/Preferences 原样、`LegacyOnly` 仍在旧目录、目标没有 `LegacyOnly`、无备份残渣。这样删除外层真数据保护后整目录换名会把旧数据换进目标并删除新目标数据，断言必红，不再与「同名碰撞跳过」同形。
+- 第一、第二场景未削弱：只改了 fixture 的 marker 读取路径（从 `result.userData` 改为迁移目标 `target`；这两个场景两者相同），原断言全部保留；定向全量 3/3 真实 Electron 通过。
+
+**独立变异（本评审自己动手，非只读工人记录）**：
+
+| 变异 | 结果 | 恢复后 |
+|---|---|---|
+| M7a：`shell/userdata-migration.mjs:334` 的 `if (!shell)` → `if (!shell && false)` | `test/userdata-migration-electron.test.mjs`：tests 3 / pass 2 / **fail 1**；红：`real Electron: 目标已有真实新数据时跳过迁移、只告警一次且两份数据都保留`，`AssertionError: 真实新数据只告警一次 0 !== 1` | 3/3 绿 |
+| M7a+M7b：再删 `:155` 的 `if (!isShellEntries(currentEntries))`（`if (false)`） | 同文件：tests 3 / pass 2 / **fail 1**，同一第三场景同一断言红 | 3/3 绿 |
+
+说明：**只删 `:155` 而保留 `:334` 外层保护时**真实 Electron 仍 3/3 绿（外层先拦截，合并回退不会发生）；这是冗余保护的正确行为。按卡面「再删」的叠加变异 M7a+M7b 已红，满足复核判据。
+
+### B2 复核：✅ 已修复
+
+- 新用例 `test/skylight-migration.test.mjs:836-878`（`backup sweep never deletes a residue that holds real data`）：同时放纯缓存残留、含 `Local Storage`/`Preferences` 的同名真实数据残留、无前导点、非数字 pid 四类；断言缓存残留被清、真实残留内容原样、前缀不匹配不动、迁移正常完成。
+- 新用例 `:874-928`（`backup sweep failures never block the migration`）：注入 `rm` 对残留抛 `EBUSY`、注入 `readdir(appData)` 抛 `EACCES`；迁移仍 `moved`、零告警、目标数据完整；`residueRmCalls === 1` 采用外部计数器，不依赖注入函数内的 assert。
+- 独立变异 **M6**：删 `shell/userdata-migration.mjs:266` 的 `if (!(await isShell(target))) continue;` → `test/skylight-migration.test.mjs`：tests 36 / pass 35 / **fail 1**；红：`backup sweep never deletes a residue that holds real data`，`ENOENT … .Skylight.migration-backup-333-444-dir/Local Storage/leveldb/000005.ldb`（真实残留被误删）。恢复后 36/36 绿。
+
+### B3 复核：✅ 已修复
+
+- `test/skylight-migration.test.mjs:978-1016` 的 `legacy shell cleanup re-checks entries before deleting` 已按返工要求改为：注入 `rm` 只计数并继续真正 `rm`，`legacyRmCalls === 0` 断言放在调用返回之后；不再把 `AssertionError` 抛进生产 `try/catch` 被吞掉。
+- 独立变异 **M5**：删 `shell/userdata-migration.mjs:244` 的 `if (!isShellEntries(await readdir(legacy))) return false;` → `test/skylight-migration.test.mjs`：tests 36 / pass 35 / **fail 1**；红：`legacy shell cleanup re-checks entries before deleting`，`AssertionError: 目标真实数据保留，旧目录残渣保留 0 !== 1`（且 `legacyRmCalls` 会为 1）。恢复后 36/36 绿。
+
+### N1–N6 复核
+
+| 项 | 返工实现/记录 | 复核结论 |
+|---|---|---|
+| N1 心跳 | `app/migrate.mjs:574-582` 头注释明确「以 pid 存活判定为等价实现」，说明活持锁者 mtime 再旧不被抢、死锁立即清理、pid 复用/僵尸时等待上限后跳过且不破坏数据 | ✅ 等价说明落实；字面心跳仍未实现，见剩余非阻断 |
+| N2 死锁清理抛错 | 新增 `retireStaleStorageLock`（`:531-575`）统一 rename 退役；清理失败由 `:631-637` 报告「清理失效迁移锁失败」并 `return null`（调用侧 `failed`），不再抛出；mtime/身份检查错误同口径 | ✅ 独立变异：把 catch 改回 `throw error` → `failing to clean a dead lock reports failed instead of throwing` 红（`EACCES` 直接抛出）；恢复后 1/1 绿 |
+| N3 祖先夹具 | `test/storage-root-migration.test.mjs:858-893` 改为真正的祖先 `SKYLIGHT_HOME=$HOME`，`$HOME/ssh` symlink 回旧根，新增 `result.newRoot === home` 断言；断言 ssh overlap、logs 照常迁移、不写标记、旧 ssh 不动 | ✅ 定向 48/48 通过；无削弱 |
+| N4 复查/删除非原子余量 | `shell/userdata-migration.mjs:198-200` 注释明确“复查与 rm 之间仍有非原子窗口（已知余量）；彻底关闭需先 rename 退役再核验删除” | ✅ 记录到位，保留为已知余量 |
+| N5 README | `git diff 5f321e2 509e037 -- README.md package.json` 为空；README 未改，符合 B 卡负责同步的约定 | ✅ |
+| N6 dead-pid 多等待者竞争 | 新增 `storageLockIdentity` / `sameLockIdentity` / `retireStaleStorageLock`：先 stat 取 inode/dev/size/mtime 身份、再读记录；rename 退役后核对身份（token 兜底），不符用 `link` 放回；并发等待者只有一个 rename 成功，其余 ENOENT 后重试。新增 `a dead lock is cleaned once by two waiters starting together`（`:1156-1194`） | ✅ 实现与用例均在；本评审连跑 **8/8** 绿，并另做 **3/3 跨进程**（两个真实子 node 进程同时启动、跨盘 copy 路径、死锁共享）数据完整、零告警、无 `.stale-`/staging 残渣 |
+
+### 独立变异与恢复核对（返工第 1 轮）
+
+| # | 变异 | 红证 | 恢复 |
+|---|---|---|---|
+| M7a | 删 `shell/userdata-migration.mjs:334` 外层真数据保护 | Electron 3 例：2 过 / **1 红**（第三场景，`真实新数据只告警一次 0 !== 1`） | 3/3 绿 |
+| M7a+M7b | 再删 `:155` mergeIntoShell 真数据守卫 | Electron 3 例：2 过 / **1 红**（同一第三场景） | 3/3 绿 |
+| M6 | 删 `:266` 备份清扫 `isShell` 守卫 | skylight 36 例：35 过 / **1 红**（真实残留被删，`ENOENT …000005.ldb`） | 36/36 绿 |
+| M5 | 删 `:244` `cleanupLegacyShell` 删前复查 | skylight 36 例：35 过 / **1 红**（`0 !== 1`，且 `legacyRmCalls=1`） | 36/36 绿 |
+| N2 | 把死锁清理失败的 `return null` 改回 `throw error` | N2 用例 0 过 / **1 红**（`EACCES` 抛出） | 1/1 绿 |
+
+- 全部变异在临时 `review-batch-data-mut2` worktree 的 `shell/userdata-migration.mjs` / `app/migrate.mjs` 上进行，逐组 `git checkout --` 恢复；恢复后 sha256 与 509e037 一致：`app/migrate.mjs` `3de39639f2a6…`、`shell/userdata-migration.mjs` `2061b8da…`；最终三文件 **87/87** 绿。
+- 负结果观察（非阻断）：把 `retireStaleStorageLock` 整体退化为旧的无条件 `nodeRm(lockPath,{force:true})` 后，N6 新并发用例仍绿（单次独立探测 1/1；正常实现另连跑 8/8 绿）。`a dead lock is cleaned once by two waiters…` 不判别 rename/身份核对机制，只能判别行为层结果；实现本身仍按 N6 要求工作，仅记录该用例对机制的判别力有限。
+
+### 测试质量/断言完整性
+
+- 新增/改写测试均为生产函数路径：B2/B3 走 `migrateUserDataDirectory` 真实临时文件系统（仅对 `rm`/`readdir` 注入失败），B1 走真实 Electron 进程和 `prepareElectronShell`；未用只调用辅助函数的替身。
+- B2/B3 的失败注入均使用“外部计数器 + 返回后断言”，没有再把 assert 放进会被生产 `try/catch` 吞掉的注入函数；M6/M5 变异均已实证红。
+- 第一、第二真实 Electron 场景的断言逐条保留；fixture 的唯一变化是 marker 从迁移目标读取，正常场景等价；未发现断言放软、跳过或删除。
+- 生产两文件相对 `dba8d99` 的 diff：`app/migrate.mjs` 仅 N1 注释、N2/N6 锁清理实现；`shell/userdata-migration.mjs` 仅 N4 注释；无无关改动。`package.json`/README 未改，新记录仍为 LF。
+
+### 独立定向与全量
+
+- 定向三文件（自建 WSL worktree `review-batch-data-test2`，detached `509e037`）：`storage-root-migration` + `skylight-migration` + `userdata-migration-electron` = **87 / 87 通过**（storage 48、skylight 36、electron 3）。
+- 独立全量 `npm test`（`GIT_DIR=<主仓>/.git/worktrees/review-batch-data-test2 GIT_WORK_TREE=<worktree>`）：**tests 1734 / pass 1717 / fail 7 / skipped 10 / cancelled 0**，`duration_ms 291484.7`。
+- 7 红逐条与预期一致，无新增红：ensure-electron 4（`dist/version 缺失…`、`已装 45.7.0…`、`版本一致 + 二进制在…`、`重装后版本仍不对…`）、host-composition 2（`composition: every registered action…`、`composition: profiles, guard and log settings…`）、intermittent-tools 1（`serial_session open forwards presence options…`）。
+- 真实 Electron 全量 3/3 通过（第三场景 772ms）；`shell-close-electron` 2 条通过。真实 `%APPDATA%\Skylight` / `%LOCALAPPDATA%\skylight` 的 mtime 在评审前后均为 `2026-12-17 01:44:54`，`~/.dsh` 不存在。
+- delta 复算：`dba8d99` 1730 / 1713 / 7 / 10 → `509e037` 1734 / 1717 / 7 / 10，差 **+4 / +4 / 0 / 0**；逐文件声明数 `storage 46→48`（+2：N2 清理失败、N6 并发死锁）、`skylight 34→36`（+2：B2 两条）、`electron 3→3`（第三场景改写，数量不变），合计 **+4**，与全量吻合。
+
+### 剩余非阻断（4 项）与未验证项（1 条环境限制）
+
+1. **N1 字面心跳仍未实现**：以 pid 存活判定为等价说明（见 `app/migrate.mjs` 头注释）；pid 复用/僵尸进程只是文档化边界，没有独立用例证明其“等到上限后跳过”的实际耗时/行为。属既定取舍，不阻断。
+2. **N4 复查与 `rm` 之间仍非原子**：已按 N4 要求注释为已知余量；彻底关闭需后续改为 rename 退役后核验删除。
+3. **N5 README 状态行仍滞后**：README 未改（符合卡面），其 `v0.4.0` 状态行仍写 1715 条 / 10 条失败，与当前分支实测 1730/1734 条、7 条失败有历史滞后；由协调者/ B 卡统一同步。
+4. **N6 并发用例的机制判别力有限**：无条件 `rm` 退化版本仍能通过（见上），但生产实现、8 次同进程连跑与 3 次跨进程实测均通过；作为非阻断测试增强建议记录。
+5. **真实 Windows 原生环境仍未实跑**：与首轮相同，WSL2 + Windows `electron.exe` 下完成；跨盘 EXDEV/ACL/占用、默认 `%LOCALAPPDATA%\skylight` 与打包版启动仍需真实 Windows 冒烟（OS 级环境限制，不是本轮返工引入）。
+
+### 返工交回摘要
+
+- 复核对象：`batch-cleanup-data` @ `509e037`（父 `dba8d99`，基点 `5f321e2`）
+- 评审分支：`review-batch-data`（本报告追加提交；追加前 HEAD `863e980`；`merge-base main review-batch-data` = `5f321e2`）
+- 最终结论：**🟢 通过，阻断 0；剩余非阻断 4 项（N1 心跳等价说明、N4 非原子余量、N5 README 滞后、N6 并发用例机制判别力）**
+- B1/B2/B3：均已独立复核修复；M7a、M7a+M7b、M6、M5 均按预期红、恢复绿；N2 变异红、恢复绿；N6 8/8 同进程 + 3/3 跨进程通过
+- 全量：**1734 / 1717 / 7 / 10**（duration 291484.7ms）；定向 87/87；7 红与预期逐条一致；相对 `dba8d99` +4/+4
+- 边界：未 push/PR、未改业务代码（变异已恢复，sha256 与 `509e037` 一致）、未动真实数据目录、未碰其他工作区/`wrasse`/`packaging`
