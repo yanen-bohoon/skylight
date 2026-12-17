@@ -282,13 +282,25 @@ test('主 frame 重载清理旧订阅，重订阅后正常；同文档/子 frame
   sender.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false });
   assert.equal(first.socket.closed, 0, '同文档/子 frame 导航不该断订阅');
 
+  // 旧 Electron 签名：第一参是不带 isSameDocument/isMainFrame 的 event，isMainFrame 在第 4 位。
+  // 两个新字段都缺失时才回退；子 frame（false）不清。
+  sender.emit('did-start-navigation', {}, 'about:blank', false, false);
+  assert.equal(first.socket.closed, 0, '旧签名子 frame 导航不该断订阅');
+
   sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
   assertReleased(first);
 
   subscribeEvents(electron.ipcMain, sender);
   const second = bridge.carriers[1];
+  // 旧签名主 frame（true）同样清掉旧订阅。
+  sender.emit('did-start-navigation', {}, 'about:blank', false, true);
+  assertReleased(second);
+
+  subscribeEvents(electron.ipcMain, sender);
+  const third = bridge.carriers[2];
   first.socket.emit('message', { data: 'old-page' });
-  second.socket.emit('message', { data: 'new-page' });
+  second.socket.emit('message', { data: 'older-page' });
+  third.socket.emit('message', { data: 'new-page' });
   assert.deepEqual(sender.sent, [{ channel: 'skylight:events', payload: 'new-page' }]);
 });
 
@@ -300,4 +312,34 @@ test('窗口事件发送在窗口销毁后不抛错（同一 send helper）', as
   win.markClosed();
   assert.doesNotThrow(() => shell.window().events.send('skylight:window', { action: 'late' }));
   assert.equal(win.webContents.sent.length, 1);
+});
+
+test('sendToSender 竞态分支：isDestroyed 为 false 但 send 抛错——返回 false 且订阅被收尾', async (t) => {
+  const { shell, electron, bridge } = await makeShell(t, { argv: ['electron', 'shell/main.mjs', '--shell=auto'] });
+  const win = shell.window().window;
+  const sender = win.webContents;
+  subscribeEvents(electron.ipcMain, sender);
+  const carrier = bridge.carriers[0];
+
+  // 销毁事件还没派发给主进程、isDestroyed() 也还是 false，但紧接着的 send 已经同步抛
+  // `Object has been destroyed`——这正是 try/catch 要兜的竞态（只查 isDestroyed 挡不住）。
+  sender.send = () => { throw new TypeError('Object has been destroyed'); };
+  assert.doesNotThrow(() => carrier.socket.emit('message', { data: 'late' }));
+  assertReleased(carrier);
+  assert.equal(sender.listenerCount('destroyed'), 0, '订阅收尾后 sender 监听也要摘干净');
+
+  // 窗口事件走同一个 helper：返回 false，而不是把异常抛给关闭流程。
+  assert.equal(shell.window().events.send('skylight:window', { action: 'x' }), false);
+});
+
+test('sender.removeListener 抛错时收尾路径不崩（与 removeEventListener/closeCarrier 同口径）', async (t) => {
+  const { electron, bridge } = await makeShell(t);
+  const sender = fakeSender();
+  subscribeEvents(electron.ipcMain, sender);
+  const carrier = bridge.carriers[0];
+
+  // 受限代理/未来 Electron 实现可能在已销毁的 sender 上摘监听时抛错；收尾必须照常完成。
+  sender.removeListener = () => { throw new TypeError('sender is gone'); };
+  assert.doesNotThrow(() => sender.destroy());
+  assertReleased(carrier);
 });

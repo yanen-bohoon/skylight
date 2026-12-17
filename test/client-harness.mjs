@@ -336,8 +336,9 @@ export function socketFor(sessionId, kind, streamOptions) {
  * `ctx.connection` 上取它——所以测试把「让流打不开」这件事挂在 `connection.openStream`
  * 上，就等价于真实壳里桥接拒绝握手。
  *
- * 装配处（= 壳）把 `rpc` 接到 `connection.transport` 上，接缝只认这三个键。
- * 通道名只是测试记录的标签（生产壳的桥直接调 `rpc(action, params)`，没有 DSH 的 `/api` 通道）。
+ * 装配处（= 壳）把接缝接到 `connection.rpc` / `connection.openEvents` / `connection.openStream`
+ * 上，接缝只认这三个键。通道名只是测试记录的标签（生产壳的桥直接调 `rpc(action, params)`，
+ * 没有 DSH 的 `/api` 通道）。
  */
 export function transportSeamOf(connection) {
   // 接缝的对外签名是 `rpc(action, params, { signal })`（§4.1 信封由接缝自己组），装配处
@@ -370,10 +371,7 @@ export function createHarness(options = {}) {
         return request({ channel, endpoint, payload, signal });
       },
     },
-    openWebSocket(wsPath) {
-      return makeSocket(wsPath, calls, sockets);
-    },
-    /** 接缝的数据面（§4.8 每会话一条）：与旧 `openWebSocket` 同源，只是由会话 id 寻址。 */
+    /** 接缝的数据面（§4.8 每会话一条）：按会话 id 寻址，与生产桥同形。 */
     openStream(sessionId, streamOptions) {
       return {
         socket: makeSocket(socketFor(sessionId, streamOptions?.transport, streamOptions), calls, sockets),
@@ -381,9 +379,8 @@ export function createHarness(options = {}) {
       };
     },
   };
-  connection.transport = transportSeamOf(connection);
   // 独立主机壳：装配处从 preload 的 `connect()` 内核建接缝（与 client.js 的壳路径一致）。
-  connection.kernel = { connect: () => connection.transport };
+  connection.kernel = { connect: () => transportSeamOf(connection) };
 
   const slots = {
     register(slotOptions, component) {

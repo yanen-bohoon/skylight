@@ -704,8 +704,10 @@ const RETIRED_RPC_METHOD = /^serialLog\/(?:ports\/list|session\/(?:open|close|cu
  *    或任意字面量本身就是这两个模块的路径（覆盖「先把说明符放进变量」的写法）。
  *
  * 已知边界：动态拼出来的方法名（`const m = 'session/' + verb` 且 verb 是变量）静态
- * 判不了；这类写法在 B2 修完后不应存在，评审看代码仍可发现。`scripts/` 不在扫描集
- * （开发基准/截图 harness，不是进程入口），见调用方的注释。
+ * 判不了；这类写法在 B2 修完后不应存在，评审看代码仍可发现。`scripts/` 不在扫描集：
+ * 那里的旧方法名只做本地开发/基准/截图 harness 的 mock（`bench-*`、`u36/capture`、
+ * `generate-prototypes`），不是进程入口，Electron 打包也只收 `scripts/build-client.mjs`；
+ * 见调用方 `architecture.test.mjs` 的同类注释。
  *
  * @param {string} source
  * @param {string} relativePath 用于报错与解析 import 目标

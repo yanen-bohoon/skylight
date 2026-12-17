@@ -180,6 +180,7 @@ status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
   - `stdout` 取自**定长终端屏幕**：exec 用自打的开始/结束标记把本次执行的输出框出来，输出长于屏幕时会被截断。**两端标记都出现在屏幕上**才 `stdoutComplete:true`；标记不全（长输出把开始标记滚出屏幕、或标记被命令吞掉）时 `stdout:""` + `stdoutComplete:false`——拿不到能证明的区间就留空，绝不把上一条命令的残渣当输出。
   - `--timeout` 是毫秒正整数，默认 10000、上限 600000；非法值返回 `cli/validation-failed`（不静默退回默认）。exec 走 POSIX shell 语法（与既有 sentinel 协议一致），非 POSIX 远端 shell 不支持。
   - `#` 注释或 `&` 结尾的命令**不支持**（包装后的标记会连同命令一起被吞），而且两种完成模式的表现不同：远端没有 shell integration 时（默认的 sentinel 模式）以 `ssh/exec-timeout` 结束（`&` 更是 `&;` 语法错误、整行不执行），只有 shell-integration 模式才是 `stdoutComplete:false`。后台/交互式输入请改用 `ssh-write`。
+- `--dsh-session <id>`：仍被解析（旧脚本兼容），但独立主机没有 DSH 会话库，**不再影响作用域**；只有 `status` 会回显 `dshSessionId` 并固定给 `projectKey: null`。需要按项目过滤时用主机的全局作用域（`--project-key` 只在 `ssh-open` 里作为项目提示生效）。
 
 #### 宿主没开的时候（退出码 3 / 4）
 
@@ -198,7 +199,7 @@ status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
 退出码 3 时 stdout 只有一行：
 
 ```json
-{"ok":false,"error":"host-not-running","action":"status","prompt":"Agent 想用 Skylight（status），但宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 node \"...\\scripts\\serial-cli.mjs\" host open；不要自己决定启动。","canLaunch":["desktop"],"launchCommand":"node \"...\\scripts\\serial-cli.mjs\" host open"}
+{"ok":false,"error":"host-not-running","action":"status","prompt":"Agent 想用 Skylight（status），但宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 node \"...\\scripts\\serial-cli.mjs\" host open；不要自己决定启动。","canLaunch":["host"],"launchCommand":"node \"...\\scripts\\serial-cli.mjs\" host open"}
 ```
 
 `launchCommand` 是绝对路径（`fileURLToPath` 算出来的），Agent 的 cwd 不在仓库根也能直接执行。
@@ -213,7 +214,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 `host remember` 不带 `--yes` 只记路径、仍然每次先问；带 `--yes` 才写 `askBeforeLaunch:false`（此后宿主没开就静默启动，只在 stderr 留一行说明），所以 `--yes` 只在 owner 明确说过「以后不用问」时才许带。`--ask always` 改回每次都问。`--path` 必须指向已存在、CLI 能启动的类型（`.exe`/`.cmd`/`.bat`/`.mjs`/`.js`），否则退出码 64，绝不写一条「记住了但用不了」的偏好。
 
-**`host open` 拉的是哪个宿主**：**Skylight 独立主机 `app/main.mjs`**（以当前 Node 加 `--shell=auto` 启动，与 stdio 代理同一条路）。可执行文件按「`DSH_SERIAL_CLI_LAUNCHER` 替身 → 记住的 `appPath` → `DSH_SERIAL_APP_PATH` → 默认 `app/main.mjs`」逐级找；不再探测或拉起已退役的 DSH 桌面端。
+**`host open` 拉的是哪个宿主**：**Skylight 独立主机 `app/main.mjs`**（以当前 Node 加 `--shell=auto` 启动，与 stdio 代理同一条路）。可执行文件按「`DSH_SERIAL_CLI_LAUNCHER` 替身 → 记住的 `appPath` → `DSH_SERIAL_APP_PATH` → 默认 `app/main.mjs`」逐级找；不再探测或拉起已退役的 DSH 桌面端。记住的 `appPath` 若指向已知的 DSH 桌面可执行（`DeepSeek Harness.exe`、路径含 `dsh-pane` / `DeepSeek Harness`，迁移前留下的旧偏好），会被忽略并回落到默认入口；显式 `DSH_SERIAL_APP_PATH` 仍按本次给的值执行。
 
 记住的选择写在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；旧位置 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 在首次启动时自动迁移，新位置已存在时不覆盖，rename 失败时退化为复制并保留旧文件），里面只有 app / appPath / askBeforeLaunch / 时间，没有 token、没有 URL。
 
@@ -253,7 +254,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 5. `%USERPROFILE%\AppData\Local\Temp`
 6. `%SystemRoot%\Temp`
 
-后四条是老宿主与沙箱环境留下的：工人进程的 `TEMP` 被重定向到会话私有目录，老宿主写在未重定向的用户 Temp 里。**启动宿主时 CLI 仍会把 `TEMP`/`TMP` 还原成 `%LOCALAPPDATA%\Temp` 再传给它**，这样即使被拉起来的是老版本宿主，文件也落在别的会话看得见的地方。
+后四条是老宿主与沙箱环境留下的：工人进程的 `TEMP` 被重定向到会话私有目录，老宿主写在未重定向的用户 Temp 里。**Windows 上启动宿主时 CLI 仍会把 `TEMP`/`TMP` 还原成 `%LOCALAPPDATA%\Temp` 再传给它**，这样即使被拉起来的是老版本宿主，文件也落在别的会话看得见的地方；其它平台保持平台原生 `os.tmpdir()`（WSL 里注入的 `LOCALAPPDATA` 是 Windows 路径，不能拿来拼 POSIX 临时目录）。
 
 可执行文件**逐级**找：`DSH_SERIAL_CLI_LAUNCHER` 替身 → 记住的 `appPath` → `DSH_SERIAL_APP_PATH` → 默认 `app/main.mjs`；显式路径失效也继续往下试，全都不中才报 `not-found`，`tried` 里列出试过的具体路径。测试和高级用户用 `DSH_SERIAL_CLI_LAUNCHER` 指向替身，避免真的拉起主机。
 
@@ -380,6 +381,7 @@ node mcp/proxy.mjs
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
 - 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
 - 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口；该旧名环境变量保留兼容）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
+- `SKYLIGHT_SHELL_NO_AUTOSTART=1` 只给自动化测试用：在 Electron 主进程里 import `shell/main.mjs` 时跳过生产入口的自启（真实 Electron 集成测试靠它注入假主机）。它**对打包版同样生效**（不区分 `app.isPackaged`）：安装环境不要设置这个变量，否则应用起来后既不开窗口也不拉起主机。改名成本高于误设概率，本卡只补文档、不改行为（取舍见 `deliverables/U-批次清理-运行时与测试-自测记录.md` N-6）。
 - `npm run dev` 与 `npm start` 走同一个入口，只是多带 `--dev`。只有**未打包**（`app.isPackaged === false`）且带 `--dev` 时，`shell/dev-hot-reload.mjs` 才挂 watcher：监听 `client-src/`（递归）与 `shell/window.html`、`shell/theme.js`、`shell/host.mjs`，以及 `CLIENT_REGIONS` 里内联进 `client.js` 的其余构建输入（`shell/tokens.mjs`、`host/stream-paths.js`、`host/protocol.js`、`host/terminal-keys.js`、`host/project-scope.js`），防抖 150ms 后子进程跑 `node scripts/build-client.mjs`（30s 超时，超时终止并算失败）；构建成功后用 `node --check client.js` 校验产物语法，通过才 `reloadIgnoringCache()` 刷新渲染层；构建失败、超时或语法校验失败只打印错误、不刷新（窗口保留上一份可用的 `client.js`）。watcher 在启动主机之前就挂上，首次启动期间的保存也会触发构建；窗口未就绪时刷新安全跳过。它只热刷新窗口，不重启主机（串口 / SSH 会话不断）；`npm start` 与打包版都不建 watcher，也不因 watcher 缺席报错。
 
 #### 桌面壳（Skylight）

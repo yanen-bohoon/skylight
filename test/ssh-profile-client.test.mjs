@@ -142,6 +142,58 @@ test('the SSH draft card offers managed/external/legacy modes and selecting a pr
   assert.equal(selected.sshForm.password, '');
 });
 
+test('SSH draft card: selecting projectKey really passes it through to ssh.open', async () => {
+  let openPayload = null;
+  const booted = boot({
+    router: profileRouter({
+      // 让项目候选里出现一个不是当前作用域的键（模型从会话投影记下项目名）。
+      'sessions.list': () => ({
+        ok: true,
+        value: {
+          projectKey: 'io-workbench-default',
+          sessions: [{
+            id: 'serial-other', transport: 'serial', project: 'other-project', projectKey: 'other-project',
+            path: 'COM9', baudRate: 115200, state: 'connected',
+          }],
+        },
+      }),
+      'ssh.open': (payload) => {
+        openPayload = payload;
+        return {
+          ok: true,
+          value: {
+            session: sshSession({ id: 'ssh-project-1', profileId: 'profile-managed' }),
+            profile: MANAGED_PROFILE,
+          },
+        };
+      },
+    }),
+  });
+  await prepare(booted);
+  await booted.logModel.refreshSshProfiles();
+  booted.logModel.openSshLogin();
+  const tree = renderPanel(booted).tree;
+  const form = singleton(byClass(tree, 'dsl-ssh-draft-body'), () => true, 'SSH draft body');
+  const projectSelect = singleton(
+    findAll(form, node => node.type === 'select' && node.props?.['data-dsl-ssh-field'] === 'projectKey'),
+    () => true,
+    'project select',
+  );
+  assert.ok(
+    findAll(projectSelect, node => node.type === 'option').some(node => node.props.value === 'other-project'),
+    '项目候选里应有 other-project',
+  );
+
+  // 点选项目（走界面 select 的 onChange，不是直接改模型）。
+  projectSelect.props.onChange({ target: { value: 'other-project' } });
+  assert.equal(booted.logModel.getSnapshot().sshForm.projectKey, 'other-project');
+
+  booted.logModel.updateSshForm({ authMode: 'legacy', host: '10.0.0.40', user: 'root', port: '2222' });
+  const result = await booted.logModel.submitSshLogin();
+  assert.equal(result.ok, true);
+  assert.equal(openPayload.projectKey, 'other-project', '卡上选的项目必须原样进 ssh.open params');
+});
+
 test('managed first connection sends managedKey + one-time password and adopts the returned profile without keeping the password', async () => {
   let openPayload = null;
   const booted = boot({

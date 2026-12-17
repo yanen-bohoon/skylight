@@ -21,6 +21,10 @@ import { WebSocketServer } from 'ws';
  * `host.shutdown`，假主机回执后在窗口销毁之后推一条迟到帧（scenario=message）或直接关
  * 掉事件连接（scenario=close）。修复前这两种都会在主进程 `WebContents.send` 抛
  * `TypeError: Object has been destroyed` 并拖住退出；修复后应干净退出、无未捕获异常。
+ *
+ * 关窗后 fixture 不立刻退出：`window-all-closed` 先保持进程存活，假主机把迟到帧/关闭连接
+ * 全部发完并回执、主进程再跑一个事件循环窗口，fixture 才 `app.quit()`（评审 N-2 的时序
+ * flake：否则基线行为下进程可能先退出，迟到帧根本没发出去，测试假绿）。
  */
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -92,42 +96,52 @@ async function startFakeHost(scenario) {
     rpcActions: [],
     wsPaths: [],
     closedByHost: false,
+    lateAttempted: false,
+    lateCompleted: false,
     clients: new Set(),
   };
   const reply = (res, status, body) => {
     res.writeHead(status, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
   };
-  let lateTriggered = false;
   // 夹具在 webContents destroyed 时通知假主机；收到通知再推迟到帧/关连接，才能稳定落在
   // 「窗口已销毁、进程还没退出」的那几十毫秒窗口里，不靠猜定时器。
+  //
+  // 返回的 promise 在这个场景的迟到帧/关闭连接**全部发完**（含 100ms 后的 terminate）后
+  // 才 resolve：夹具等它再放行退出，避免基线行为下进程先退出、迟到帧根本没发出去而假绿。
+  let lateDone = null;
   const triggerLate = () => {
-    if (lateTriggered) return;
-    lateTriggered = true;
+    if (lateDone !== null) return lateDone;
     state.closedByHost = true;
-    if (scenario === 'message') {
-      for (const ws of state.clients) {
-        try {
-          ws.send(JSON.stringify({ v: 1, seq: 99, at: 9, type: 'session.opened', data: { session: { id: 'late' } } }));
-        } catch {
-          // 连接可能已被主进程收尾。
+    state.lateAttempted = true;
+    lateDone = new Promise((resolve) => {
+      if (scenario === 'message') {
+        for (const ws of state.clients) {
+          try {
+            ws.send(JSON.stringify({ v: 1, seq: 99, at: 9, type: 'session.opened', data: { session: { id: 'late' } } }));
+          } catch {
+            // 连接可能已被主进程收尾。
+          }
         }
-      }
-    } else {
-      for (const ws of state.clients) {
-        try { ws.close(1001, 'host shutdown'); } catch { /* 已断开 */ }
-      }
-    }
-    setTimeout(() => {
-      for (const ws of state.clients) {
-        try { ws.close(1001, 'host shutdown'); } catch { /* 已断开 */ }
+      } else {
+        for (const ws of state.clients) {
+          try { ws.close(1001, 'host shutdown'); } catch { /* 已断开 */ }
+        }
       }
       setTimeout(() => {
         for (const ws of state.clients) {
-          try { ws.terminate(); } catch { /* 已断开 */ }
+          try { ws.close(1001, 'host shutdown'); } catch { /* 已断开 */ }
         }
-      }, 100);
-    }, scenario === 'message' ? 15 : 0);
+        setTimeout(() => {
+          for (const ws of state.clients) {
+            try { ws.terminate(); } catch { /* 已断开 */ }
+          }
+          state.lateCompleted = true;
+          resolve();
+        }, 100);
+      }, scenario === 'message' ? 15 : 0);
+    });
+    return lateDone;
   };
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -136,8 +150,8 @@ async function startFakeHost(scenario) {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/fixture/webcontents-destroyed') {
-      reply(res, 200, { ok: true });
-      triggerLate();
+      // 迟到帧/关闭连接发完再回执：夹具收到回执才 app.quit()，两件事的先后因此是确定的。
+      void triggerLate().then(() => { reply(res, 200, { ok: true, late: 'sent' }); });
       return;
     }
     if (url.pathname !== '/rpc') {
@@ -213,6 +227,9 @@ app.setPath('appData', ${appDataLiteral});
 app.on('before-quit', () => log('before-quit'));
 app.on('will-quit', () => log('will-quit'));
 app.on('quit', () => log('quit'));
+// 关窗后先别退出：等假主机确认迟到帧/关闭连接已经发完、主进程也有机会处理这一轮，再放行
+// 退出。否则基线行为下进程可能先退出、迟到帧根本到不了 WebContents，测试会假绿（评审 N-2）。
+app.on('window-all-closed', () => log('window-all-closed-hold'));
 const { createElectronShell } = await import(${JSON.stringify(toFileUrl(mainPath))});
 
 createElectronShell({
@@ -232,8 +249,21 @@ createElectronShell({
       win.on('closed', () => log('window-closed-event'));
       win.webContents.on('destroyed', () => {
         log('webcontents-destroyed');
-        const req = get(${JSON.stringify(`${hostUrl}/fixture/webcontents-destroyed`)}, (res) => res.resume());
-        req.on('error', () => {});
+        const req = get(${JSON.stringify(`${hostUrl}/fixture/webcontents-destroyed`)}, (res) => {
+          res.resume();
+          res.on('end', () => {
+            log('late-confirmed');
+            // 回执 = 假主机的迟到帧/关闭连接已全部发出；再留一个事件循环窗口给主进程处理。
+            setTimeout(() => {
+              log('quit-after-late');
+              app.quit();
+            }, 150);
+          });
+        });
+        req.on('error', () => {
+          log('late-confirm-error');
+          setTimeout(() => app.quit(), 150);
+        });
       });
       win.webContents.on('did-finish-load', () => log('did-finish-load'));
       win.webContents.on('did-fail-load', (_event, code, desc) => log('did-fail-load', \`\${code} \${desc}\`));
@@ -334,6 +364,11 @@ for (const scenario of ['message', 'close']) {
     assert.deepEqual(state.wsPaths.filter((pathname) => pathname === '/events').length >= 1, true);
     assert.equal(state.shutdownRpc >= 1, true, '关窗应走 host.shutdown');
     assert.equal(state.closedByHost, true, '假主机应发出迟到帧/关闭连接');
+    assert.equal(state.lateAttempted, true, '假主机确实尝试发出迟到帧/关闭连接');
+    assert.equal(state.lateCompleted, true, '迟到帧/关闭连接的发完回执必须真的送达夹具');
+    assert.match(stdout, /window-all-closed-hold/, '关窗后进程保持存活，等迟到帧发完');
+    assert.match(stdout, /late-confirmed/, '夹具收到假主机的迟到帧发完回执');
+    assert.match(stdout, /quit-after-late/, '确认之后才放行退出');
     assert.match(stdout, /did-finish-load/);
     assert.match(stdout, /webcontents-destroyed/);
     assert.match(stdout, /window-closed-event/);

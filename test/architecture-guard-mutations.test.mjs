@@ -305,7 +305,8 @@ const retired = (source, { scanMethods = false } = {}) => retiredRpcSurfaceViola
 test('旧路由变异：普通字面量 / \\u / \\u{} / \\x / 拼接 / 常量模板都必须红', () => {
   const cases = [
     `const RETIRED_ROUTE_PROBE = '${RETIRED_ROUTE}';`,
-    String.raw`const RETIRED_ROUTE_PROBE = '/api/serialLog/session/open';`,
+    // 4 位 `\uXXXX`（与下一行 `\u{…}`、再下一行 `\xXX` 各是一种写法，不能重复普通字面量）。
+    String.raw`const RETIRED_ROUTE_PROBE = '/api/serialL\u006fg/session/open';`,
     String.raw`const RETIRED_ROUTE_PROBE = '/api/serialL\u{006f}g/session/open';`,
     String.raw`const RETIRED_ROUTE_PROBE = '/api/serialL\x6fg/session/open';`,
     "const RETIRED_ROUTE_PROBE = '/api/' + 'serialLog/session/open';",
@@ -320,7 +321,8 @@ test('旧路由变异：createRequire 的嵌套括号与转义标识符也红', 
   for (const source of [
     "const load = createRequire(import.meta.url)('../host/rpc.js');",
     "const load = createRequire(new URL('.', import.meta.url))('../host/rpc.js');",
-    String.raw`const load = createRequire(new URL('.', import.meta.url))('../host/rpc.js');`,
+    // 转义标识符：`cre\u0061teRequire(...)` 与普通写法是同一个调用。
+    String.raw`const load = cre\u0061teRequire(new URL('.', import.meta.url))('../host/rpc.js');`,
     String.raw`const load = require('../host/rpc.js');`,
     "const load = createRequire(import.meta.url)('../host/' + 'rpc.js');",
     "const spec = '../host/rpc.js';",
@@ -359,6 +361,7 @@ test('旧方法方言变异：26 个端点名整串命中才红，错误码不�
     'serialLog/ssh/guard/get',
     'serialLog/ssh/guard/set',
     'serialLog/ssh/profiles/list',
+    'serialLog/ssh/profiles/create',
     'serialLog/ssh/profiles/update',
     'serialLog/ssh/profiles/repair',
     'serialLog/ssh/profiles/rotate',
@@ -385,12 +388,19 @@ test('旧方法方言变异：26 个端点名整串命中才红，错误码不�
   assert.deepEqual(retired("transport.rpc('serialLog/session/list', params);"), [], '方法方言只在打包面扫');
 });
 
-test('已知边界：变量拼出来的方法名静态判不了（记录在案，不假装能拦）', () => {
+test('已知边界：变量拼出来的路由/方法名静态判不了（记录在案，不假装能拦）', () => {
+  // R2：这是守卫文件头声明的静态分析边界；更强需要 AST/数据流，另开卡。
+  const route = [
+    "const a = '/api/';",
+    "const b = 'serialLog/session/open';",
+    'const probe = a + b;',
+  ].join('\n');
+  assert.deepEqual(retired(route), [], '路由的变量拼接是已声明的边界');
   const source = [
     "const verb = 'list';",
     "const method = 'serialLog/session/' + verb;",
   ].join('\n');
-  assert.deepEqual(retired(source, { scanMethods: true }), [], '动态拼接是已声明的边界');
+  assert.deepEqual(retired(source, { scanMethods: true }), [], '方法名的变量拼接是已声明的边界');
 });
 
 /* ── G4 名字唯一来源 ───────────────────────────────────────────────────────── */
