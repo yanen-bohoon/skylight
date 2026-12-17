@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ACTION_NAMES } from './protocol.js';
+import { DEVICE_READ_ACTION_NAMES } from './device-read-actions.js';
 import { UNCATEGORIZED_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
 import { originForChannel } from './session-origin.js';
 
@@ -79,8 +80,15 @@ export const HOST_AUDIT_ACTIONS = auditedActions();
  * 它们不在 `protocol.js` 的 41 个公开动作里，也不对 MCP 公开；单独一张表是为了让
  * `HOST_AUDIT_ACTIONS`（公开动作词汇，测试按 §4.4 冻结）保持原样。`record()` 接受
  * 两张表的并集。
+ *
+ * 阶段 4（item 104）：`devices.list` / `devices.state` 是壳只读入口，读也要留审计
+ * （谁 / 项目 / 设备 / 时间）。它们仍不是公开动作，也不经 MCP/CLI。
  */
-export const INTERNAL_AUDIT_ACTIONS = Object.freeze(['runs.create']);
+export const INTERNAL_AUDIT_ACTIONS = Object.freeze([
+  'runs.create',
+  DEVICE_READ_ACTION_NAMES.LIST,
+  DEVICE_READ_ACTION_NAMES.STATE,
+]);
 
 const ALL_AUDIT_ACTIONS = Object.freeze([...HOST_AUDIT_ACTIONS, ...INTERNAL_AUDIT_ACTIONS]);
 

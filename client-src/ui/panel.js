@@ -21,6 +21,8 @@ import { createShutdownSurface, renderShutdownSheet, SHUTDOWN_PHASE } from './sh
 import { createShellWiring, shellViewOf } from './shell-wiring.js';
 import { renderTerminalPane, syncPaneActionRows } from './terminal-view.js';
 import { createSessionTreeView } from './tree.js';
+import { renderDeviceStatusSummary } from './device-status.js';
+import { createDeviceStatusModel, lastDeviceFeedbackOf } from '../model/device-status-model.js';
 import { activeSearchInput } from './ui-state.js';
 
 /**
@@ -541,6 +543,65 @@ function shellUseSync() {
 }
 
 /**
+ * 阶段 4：壳侧设备状态模型（模块级一份，与树/退出面同样延迟创建）。
+ *
+ * 只读小型设备投影（`devices.list` / `devices.state`）；当前会话只用来做焦点选择与
+ * 日志兜底反馈，不参与绑定/状态结论。没有接缝就没有模型（DSH 形态不渲染摘要）。
+ */
+let shellDeviceStatusModel = null;
+
+function shellDeviceStatusOf(connectionSeam, logModel) {
+  if (shellDeviceStatusModel !== null) return shellDeviceStatusModel;
+  shellDeviceStatusModel = createDeviceStatusModel({
+    rpc: (action, params) => connectionSeam.rpc(action, params, {}),
+    getActiveSession: () => {
+      const snapshot = logModel.getSnapshot();
+      const activeId = snapshot !== null && typeof snapshot === 'object' ? snapshot.activeSessionId : null;
+      if (typeof activeId !== 'string' || activeId === '') return null;
+      const session = Array.isArray(snapshot.sessions)
+        ? snapshot.sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.id === activeId) ?? null
+        : null;
+      if (session === null) return null;
+      return {
+        id: session.id,
+        path: typeof session.path === 'string' ? session.path : '',
+        stableId: typeof session.stableId === 'string' ? session.stableId : '',
+      };
+    },
+  });
+  return shellDeviceStatusModel;
+}
+
+/**
+ * 证据跳转：只打开**现有**日志/历史面，不在摘要里重建查看器。
+ *
+ * - `log`：先切到该会话的现有日志标签（若开着），再用现有归档查看器打开对应目录；
+ * - `raw`：raw 没有独立 UI 查看器，打开现有历史浏览器（归档入口）；
+ * - 没有 Host 引用时由渲染层显示「无法定位」，这里不会被调用。
+ */
+function openDeviceEvidence(ref, logModel) {
+  if (ref === null || typeof ref !== 'object') return;
+  const sessionId = typeof ref.sessionId === 'string' && ref.sessionId !== '' ? ref.sessionId : null;
+  if (sessionId === null) {
+    if (typeof logModel.openHistoryBrowser === 'function') logModel.openHistoryBrowser();
+    return;
+  }
+  if (typeof logModel.activateSession === 'function') logModel.activateSession(sessionId);
+  if (ref.kind === 'log' && typeof logModel.openLogViewer === 'function') {
+    void Promise.resolve(logModel.openLogViewer({
+      sessionId,
+      ...(typeof ref.directoryName === 'string' && ref.directoryName !== ''
+        ? { directoryName: ref.directoryName }
+        : {}),
+      title: sessionId,
+    })).catch(() => {});
+    return;
+  }
+  if (typeof logModel.openHistoryBrowser === 'function') logModel.openHistoryBrowser();
+}
+
+
+/**
  * U33 B1：壳侧栏树槽（`shell.sidebar.tree`）。壳模式下树不再画在会话页里，而是独立挂到
  * `#sh-tree-slot`；它共享总装的那条 `/events`，并消费 B3 的画面状态（骨架/只读）与
  * U26 的乐观 opening 行（先画后确认）。
@@ -996,6 +1057,19 @@ function SerialLogPanel(props) {
     : (shellTheme === null ? null : shellTheme.getSnapshot());
   const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
   const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+  // 阶段 4：壳侧设备摘要。没有接缝就没有模型（DSH 形态不渲染）；模型只读小型设备投影。
+  const deviceStatusModel = shellSeam === null ? null : shellDeviceStatusOf(shellSeam, logModel);
+  const deviceStatusSnapshot = deviceStatusModel === null
+    ? null
+    : (useSync !== null
+      ? useSync(deviceStatusModel.subscribe, deviceStatusModel.getSnapshot)
+      : deviceStatusModel.getSnapshot());
+  // 摘要挂载即开始（打开时一次 + 2s 低频轮询），卸载即停；没有 useEffect 的测试宿主不启动。
+  useEffectSafe(() => {
+    if (deviceStatusModel === null) return undefined;
+    deviceStatusModel.start();
+    return () => deviceStatusModel.stop();
+  }, [deviceStatusModel]);
   // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
   const quittingModel = quittingSurface === null ? null : quittingSurface.model;
   const quittingSnapshot = useSync !== null && quittingModel !== null
@@ -1220,6 +1294,25 @@ function SerialLogPanel(props) {
           t,
           onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
         }),
+      // 阶段 4：紧凑设备状态摘要（选中会话区域上方；只读、可折叠，不占工作区网格）。
+      deviceStatusSnapshot === null
+        ? null
+        : h('div', {
+          key: 'sh-device-status-slot',
+          className: 'sh-device-status-slot',
+          'data-sh-device-summary': 'true',
+        }, renderDeviceStatusSummary(h, {
+          ...deviceStatusSnapshot,
+          // UI 只在 Host 的 recent 缺位时用当前会话日志兜底；来源不明的行标「来源未验证」。
+          feedback: lastDeviceFeedbackOf(logSnapshot.lines),
+          // 证据缺口用 Host 的账（不走客户端第二本账）：droppedLines 真丢、streamGapLines 连接丢帧。
+          droppedLines: Number.isFinite(logSnapshot.droppedLines) ? logSnapshot.droppedLines : 0,
+          streamGapLines: Number.isFinite(logSnapshot.streamGapLines) ? logSnapshot.streamGapLines : 0,
+        }, {
+          t,
+          onRefresh: () => { void deviceStatusModel.refresh({ forceState: true }); },
+          onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
+        })),
       h('div', { className: workspaceClasses },
         // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
         // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。

@@ -815,6 +815,30 @@ if (INTERNAL_BOUND.size !== INTERNAL_ROWS.length) {
   throw new TypeError('host/device-actions.js 的内部动作名重复');
 }
 
+/**
+ * 壳专用能力（阶段 4）：F7 能力声明里 `action: null`、`entries: ['shell']` 的能力。
+ *
+ * 它们不是公开动作（`dispatch()` 的 41 张表不变），也不在 `dispatchInternal()` 里；
+ * `host/host-server.js` 的 `/rpc` 在**解析完请求体后**按名字选择这条分派口，令牌/参数/
+ * 作用域/身份/信封仍走同一个 `runRequest`。运行期授权由能力自带的
+ * `requires: { humanTerminalInput: true }` 判——只有 root token + 已验证的 shell
+ * 身份拿得到这项人类能力；其余身份统一 `host/unauthorized`。
+ */
+const SHELL_BOUND = new Map();
+for (const capability of DRIVER_REGISTRY.capabilities) {
+  if (capability.action !== null) continue;
+  if (!Array.isArray(capability.entries) || capability.entries.length !== 1 || capability.entries[0] !== 'shell') continue;
+  if (ACTION_LIST.includes(capability.name) || INTERNAL_BOUND.has(capability.name) || SHELL_BOUND.has(capability.name)) {
+    throw new TypeError(`壳能力 ${capability.name} 与公开/内部动作重名`);
+  }
+  SHELL_BOUND.set(capability.name, Object.freeze({
+    action: capability.name,
+    P: capability.params.checks,
+    needsObject: true,
+    run: (ctx) => DRIVER_REGISTRY.invoke(capability.name, ctx),
+  }));
+}
+
 /** 41 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
 export const ACTION_PARAMS = Object.freeze(Object.fromEntries(BOUND.map(({ action, P }) => [action, Object.freeze(P)])));
 
@@ -2192,9 +2216,22 @@ export function createActionDispatcher({
     return runRequest(body, options, INTERNAL_BOUND, { internal: true });
   }
 
+  /**
+   * 壳专用能力面（阶段 4）：`host-server` 的 `/rpc` 只对能力声明里 `entries: ['shell']`
+   * 且 `action: null` 的名字走这条路。公开 41 个动作与 `dispatchInternal()` 都不经过它。
+   */
+  function dispatchShell(body, options = {}) {
+    return runRequest(body, options, SHELL_BOUND, { internal: true });
+  }
+
   return {
     dispatch,
     dispatchInternal,
+    dispatchShell,
+    /** 名字是否属于壳专用能力面（`/rpc` 用它选择分派口；不是授权判据）。 */
+    handlesShell: (action) => typeof action === 'string' && SHELL_BOUND.has(action),
+    /** 壳专用能力名（阅读顺序 = 驱动声明顺序）。 */
+    shellActions: () => [...SHELL_BOUND.keys()],
     /** 登记表（41 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
     actions: () => [...rows.keys()],
     /** 参数表（与 §4.4 一一对应的那张冻结表，同一个引用）。 */

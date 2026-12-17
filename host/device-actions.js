@@ -1,19 +1,24 @@
 /**
- * 批次 1A：Host 内部动作（`devices.*` / `runs.*`）。
+ * 批次 1A：设备/运行动作的处理器与内部动作行；阶段 4 起 `devices.*` 只对壳开放。
  *
  * 这些名字**不在** `host/protocol.js` 的 41 个冻结动作里，也**不对应任何 MCP 工具**：
- * 上位 §6 要求新能力先映射到 Host 内部语义，再决定 MCP 是否增加入口。它们只通过
- * `createActionDispatcher().dispatchInternal()` 调用，`/rpc` 与 MCP 面看不到；
- * 参数校验、令牌作用域、失败信封与审计仍然复用现有动作层。
+ * 上位 §6 要求新能力先映射到 Host 内部语义，再决定 MCP 是否增加入口。
  *
- * 动作清单：
+ * 阶段 4（item 104）入口划分：
  *
- * | 内部动作 | 输入 | 返回 |
- * |---|---|---|
- * | `devices.list` | `{}`（作用域由令牌给） | 设备/绑定/端点/六轴 + 未绑定端点 |
- * | `devices.state` | `{deviceId}` | 单设备状态、候选/历史、控制判据 |
- * | `runs.create` | `{deviceRefs[] | deviceId, sessionId?, bootEpoch?, evidenceRefs?}` | runId + 运行记录 |
- * | `runs.evidence` | `{runId}` | 运行记录 + 证据引用（日志/raw 游标） |
+ * - `devices.list` / `devices.state`：在 `host/drivers/device-projection.js` 里用 F7
+ *   能力声明注册为 **`entries: ['shell']`**，`requires: { humanTerminalInput: true }`；
+ *   只有 root token + 已验证的 `shell` 身份能经 `/rpc` 的壳专用分派口读到。MCP 面没有
+ *   这两个工具，CLI（项目令牌或 root+cli）会被统一拒成 `host/unauthorized`。
+ * - `runs.create` / `runs.evidence`：仍是 Host 内部动作，只经
+ *   `createActionDispatcher().dispatchInternal()` 调用（运行记录/证据引用先行）。
+ *
+ * 两条路都复用现有动作层的参数校验、令牌作用域、失败信封与取消链；本模块不另建
+ * 展示面，也不 import 任何 UI 模块。
+ *
+ * 读操作审计：`devices.list` / `devices.state` 每次实际读取落一条主机级审计
+ * （谁 / 项目 / 设备 / 时间）。壳侧约 2s 的轮询会在 30s 窗口内合并成一条——
+ * 审计环只有 2000 条，不能让人只是开着窗口就把别的动作挤出历史。
  *
  * 证据引用只接受 `logs.read` / `serial.raw.read` 的游标形状，不携带宿主路径。
  * `runs.create` 落一条主机级审计（`host-audit.json`），写盘失败不改变动作结果。
@@ -28,10 +33,12 @@ import {
   serviceErrorCode,
 } from './operation-result.js';
 import { EVIDENCE_REF_KINDS } from './device-model.js';
+import { DEVICE_READ_ACTION_NAMES } from './device-read-actions.js';
 
 /** 内部动作名。公开动作名仍只来自 `host/protocol.js`（G4）。 */
 export const INTERNAL_ACTION_NAMES = Object.freeze({
-  DEVICES: Object.freeze(['devices.list', 'devices.state']),
+  // 与 F7 能力声明 / 渲染层共读同一份名字（L0 `host/device-read-actions.js`）。
+  DEVICES: Object.freeze([DEVICE_READ_ACTION_NAMES.LIST, DEVICE_READ_ACTION_NAMES.STATE]),
   RUNS: Object.freeze(['runs.create', 'runs.evidence']),
 });
 
@@ -155,35 +162,283 @@ function auditClientOf(ctx) {
   };
 }
 
+/**
+ * 同一（审计日志实例, 身份, 作用域, 动作, 设备）的读审计合并窗口。
+ *
+ * 设备投影约 2s 轮询一次；每次都落一行会让 2000 条的主机审计环在半小时内只剩设备读。
+ * 窗口内的重复读仍然真实发生、返回值不变，只是不再重复写同一行审计。
+ */
+export const DEVICE_READ_AUDIT_INTERVAL_MS = 30_000;
+
+const readAuditWindows = new WeakMap();
+
+function readAuditDue(audit, key, now) {
+  if (audit === null || typeof audit !== 'object') return false;
+  let windows = readAuditWindows.get(audit);
+  if (windows === undefined) {
+    windows = new Map();
+    readAuditWindows.set(audit, windows);
+  }
+  const previous = windows.get(key);
+  if (previous !== undefined && Number.isInteger(now) && now - previous < DEVICE_READ_AUDIT_INTERVAL_MS) {
+    return false;
+  }
+  windows.set(key, Number.isInteger(now) ? now : Date.now());
+  return true;
+}
+
+/**
+ * 一次设备读的审计（谁 / 项目 / 设备 / 时间）。
+ *
+ * `sessionId` 字段沿用批次 1A 的约定：设备/运行行没有串口或 SSH 会话，`sessionId`
+ * 承载 deviceId（`devices.list` 没有单一设备时用固定的 `devices`）。`details` 走
+ * `host-audit.js` 的内部动作白名单（deviceId/binding）。
+ */
+async function recordDeviceReadAudit(ctx, { action, outcome, code = null, deviceId = null, binding = null, project = null }) {
+  const audit = ctx.services.audit;
+  if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
+  const identity = ctx.identity !== null && typeof ctx.identity === 'object' ? ctx.identity : {};
+  const scope = ctx.scope !== null && typeof ctx.scope === 'object' ? ctx.scope : {};
+  const key = [
+    identity.kind ?? '',
+    scope.level ?? '',
+    scope.level === 'project' ? (scope.projectKey ?? '') : '',
+    action,
+    deviceId ?? '',
+  ].join('\u0000');
+  if (!readAuditDue(audit, key, ctx.now())) return;
+  await audit.recordBestEffort({
+    client: auditClientOf(ctx),
+    sessionId: typeof deviceId === 'string' && deviceId !== '' ? deviceId : 'devices',
+    sessionType: 'device',
+    ...typeof project === 'string' && project !== '' ? { project } : {},
+    action,
+    outcome,
+    code,
+    details: {
+      ...typeof deviceId === 'string' && deviceId !== '' ? { deviceId } : {},
+      ...typeof binding === 'string' && binding !== '' ? { binding } : {},
+    },
+  });
+}
+
 /** `devices.list`：设备/绑定/端点/六轴 + 未绑定端点（候选与历史都可浏览）。 */
-function runDevicesList(ctx) {
+async function runDevicesList(ctx) {
   const service = deviceServiceOf(ctx);
   if (service === null) return failure('device/service-unavailable', '设备模型服务不可用');
+  let value;
   try {
-    return { ok: true, value: service.listDevices({ scope: ctx.scope, sessions: sessionsOf(ctx), now: ctx.now() }) };
+    value = service.listDevices({ scope: ctx.scope, sessions: sessionsOf(ctx), now: ctx.now() });
   } catch (error) {
-    return internalFailure(error, 'device/query-failed');
+    const result = internalFailure(error, 'device/query-failed');
+    await recordDeviceReadAudit(ctx, {
+      action: DEVICE_READ_ACTION_NAMES.LIST,
+      outcome: 'failed',
+      code: result.error.code,
+      project: ctx.scope?.level === 'project' ? ctx.scope.projectKey : null,
+    });
+    return result;
   }
+  // 全局作用域下没有单一项目：只有一个设备时才用它的项目键，多个项目不猜。
+  const project = ctx.scope?.level === 'project'
+    ? ctx.scope.projectKey
+    : (value.devices.length === 1 ? value.devices[0].projectKey : null);
+  await recordDeviceReadAudit(ctx, {
+    action: DEVICE_READ_ACTION_NAMES.LIST,
+    outcome: 'succeeded',
+    project,
+  });
+  return { ok: true, value };
 }
 
 /** `devices.state`：单设备状态 + 控制判据。 */
-function runDevicesState(ctx) {
+async function runDevicesState(ctx) {
   const service = deviceServiceOf(ctx);
   if (service === null) return failure('device/service-unavailable', '设备模型服务不可用');
+  let value;
   try {
-    return {
-      ok: true,
-      value: service.deviceState({
-        scope: ctx.scope,
-        deviceId: ctx.params.deviceId,
-        sessions: sessionsOf(ctx),
-        now: ctx.now(),
-      }),
-    };
+    value = service.deviceState({
+      scope: ctx.scope,
+      deviceId: ctx.params.deviceId,
+      sessions: sessionsOf(ctx),
+      now: ctx.now(),
+    });
   } catch (error) {
-    return internalFailure(error, 'device/query-failed');
+    const result = internalFailure(error, 'device/query-failed');
+    await recordDeviceReadAudit(ctx, {
+      action: DEVICE_READ_ACTION_NAMES.STATE,
+      outcome: 'failed',
+      code: result.error.code,
+      deviceId: typeof ctx.params?.deviceId === 'string' ? ctx.params.deviceId : null,
+    });
+    return result;
   }
+  await recordDeviceReadAudit(ctx, {
+    action: DEVICE_READ_ACTION_NAMES.STATE,
+    outcome: 'succeeded',
+    deviceId: value.deviceId,
+    binding: value.binding,
+    project: value.projectKey,
+  });
+  return { ok: true, value };
 }
+
+/* ─────────────────── 壳投影：最近设备反馈 + raw 字节游标 ─────────────────── */
+
+/** 设备输出摘要的文本上限：完整原文仍在会话日志/归档里，摘要不做第二份存储。 */
+export const DEVICE_FEEDBACK_MAX_CHARS = 512;
+
+const ANSI_ESCAPE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+
+/** 一行摘要：去 ANSI/控制字符、压成单行、截断；只用于显示，不改原文。 */
+export function feedbackTextOf(text) {
+  const raw = typeof text === 'string' ? text : String(text ?? '');
+  const oneLine = raw
+    .replace(ANSI_ESCAPE, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(CONTROL_CHARS, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return oneLine.length <= DEVICE_FEEDBACK_MAX_CHARS
+    ? oneLine
+    : `${oneLine.slice(0, DEVICE_FEEDBACK_MAX_CHARS)}…`;
+}
+
+/**
+ * 这条缓冲行是不是设备 RX。
+ *
+ * 串口会话的 TX/flash 行由 Host 显式标 `source`，事件行带 `kind:'event'`；RX 行没有
+ * 来源标记。因此只有**无来源标记且不是事件/TX** 的行才算设备输出，并如实标
+ * `source:'unknown'`（会话来源未标注），不把它说成已验证的设备事实。
+ */
+function deviceFeedbackOf(line) {
+  if (line === null || typeof line !== 'object') return null;
+  const source = typeof line.source === 'string' ? line.source : '';
+  if (source === 'flash' || source === 'agent' || source === 'human') return null;
+  if (line.direction === 'tx') return null;
+  if (line.kind === 'event' || line.event !== undefined) return null;
+  const text = feedbackTextOf(line.text);
+  if (text === '') return null;
+  return {
+    text,
+    hostTime: Number.isFinite(line.hostTime) ? line.hostTime : null,
+    source: source === 'device' || line.kind === 'rx' || line.direction === 'rx' ? 'device' : 'unknown',
+  };
+}
+
+/** 端点 ↔ 打开中的串口会话：只按 Host 已有的 locator/端口线索关联，不按名字猜。 */
+function serialSessionsOf(ctx, endpoints) {
+  const service = ctx.services.sessions;
+  if (service === null || typeof service?.getSession !== 'function') return [];
+  const listed = sessionsOf(ctx) ?? [];
+  // 线索 → 项目：同一个 COM 路径可能出现在另一个项目里，不能让 A 项目的会话输出
+  // 挂到 B 项目的设备上（壳是 global 令牌，读得到全部，但关联必须逐项目）。
+  const keys = new Map();
+  for (const endpoint of Array.isArray(endpoints) ? endpoints : []) {
+    if (endpoint === null || typeof endpoint !== 'object' || endpoint.kind !== 'serial') continue;
+    const projectKey = typeof endpoint.projectKey === 'string' ? endpoint.projectKey : '';
+    if (typeof endpoint.locator === 'string' && endpoint.locator !== '') keys.set(endpoint.locator, projectKey);
+    for (const clue of Array.isArray(endpoint.bindingEvidence) ? endpoint.bindingEvidence : []) {
+      if (typeof clue?.value === 'string' && clue.value !== '') keys.set(clue.value, projectKey);
+    }
+  }
+  if (keys.size === 0) return [];
+  const matched = [];
+  for (const projection of listed) {
+    if (projection === null || typeof projection !== 'object') continue;
+    if (projection.sessionType !== undefined && projection.sessionType !== 'serial') continue;
+    const path = typeof projection.path === 'string' ? projection.path : '';
+    const stableId = typeof projection.stableId === 'string' ? projection.stableId : '';
+    const projectKey = typeof projection.project === 'string'
+      ? projection.project
+      : (typeof projection.projectKey === 'string' ? projection.projectKey : '');
+    const belongs = (key) => key !== '' && keys.has(key) && (keys.get(key) === '' || keys.get(key) === projectKey);
+    if (!belongs(path) && !belongs(stableId)) continue;
+    let session = null;
+    try {
+      session = service.getSession(projection.id, { scope: ctx.scope });
+    } catch {
+      session = null;
+    }
+    if (session !== null && typeof session === 'object') matched.push({ projection, session });
+  }
+  return matched;
+}
+
+/**
+ * 壳侧 `devices.state` 的附加小投影：最近一条设备输出 + 该会话最新的 raw 字节游标。
+ *
+ * 只读会话内存里的环形缓冲与本会话的 raw 计数，不读完整日志、不读 raw 内容、不写文件。
+ * 没有匹配的会话 / 没有设备输出时返回 `null`——UI 如实显示「尚未观测到设备输出」，
+ * 不生成第二条真相。
+ */
+export function recentProjectionOf(ctx, view) {
+  const matched = serialSessionsOf(ctx, view?.endpoints);
+  let best = null;
+  for (const { projection, session } of matched) {
+    const snapshot = typeof session.getSnapshot === 'function' ? session.getSnapshot() : null;
+    const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const feedback = deviceFeedbackOf(lines[index]);
+      if (feedback === null) continue;
+      if (best === null || (feedback.hostTime ?? 0) > (best.feedback.hostTime ?? 0)) {
+        best = { feedback, projection, session };
+      }
+      break;
+    }
+  }
+  if (best === null) return null;
+  let evidenceRef = null;
+  try {
+    const raw = typeof best.session.getRawStatus === 'function' ? best.session.getRawStatus() : null;
+    const sessionId = typeof best.projection.id === 'string' && best.projection.id !== ''
+      ? best.projection.id
+      : null;
+    if (raw?.available === true && sessionId !== null
+      && Number.isInteger(raw.persistedBytes) && raw.persistedBytes >= 0) {
+      evidenceRef = Object.freeze({
+        kind: 'raw',
+        sessionId,
+        // raw.bin 的**文件偏移**（与 serial.raw.read 的 nextOffset 同一口径）：这里是
+        // 已持久化的末尾游标，不冒充某一行的精确位置。
+        byteOffset: raw.persistedBytes,
+        at: ctx.now(),
+      });
+    }
+  } catch {
+    evidenceRef = null;
+  }
+  return Object.freeze({
+    feedback: Object.freeze({ ...best.feedback, sessionId: best.projection.id }),
+    evidenceRef,
+    capturedAt: ctx.now(),
+  });
+}
+
+/**
+ * 壳专用的 `devices.state` 处理器：在 1A 的基础投影上追加 `recent`（可空）。
+ *
+ * `recent` 只是**附加的小投影**，基础字段与 `dispatchInternal()` 的返回逐字相同；
+ * 它不改变设备模型/证据格式，也不进入 MCP/CLI。
+ */
+async function runDevicesStateForShell(ctx) {
+  const base = await runDevicesState(ctx);
+  if (base.ok !== true) return base;
+  let recent = null;
+  try {
+    recent = recentProjectionOf(ctx, base.value);
+  } catch {
+    recent = null;
+  }
+  return { ok: true, value: Object.freeze({ ...base.value, recent }) };
+}
+
+/** 能力声明用的处理函数（`host/drivers/device-projection.js` 只登记，不复制实现）。 */
+export const DEVICE_SHELL_HANDLERS = Object.freeze({
+  list: runDevicesList,
+  state: runDevicesStateForShell,
+});
 
 /**
  * `runs.create`：建运行记录并落审计。
@@ -240,10 +495,14 @@ function runRunsEvidence(ctx) {
   }
 }
 
-/** 内部动作登记行；`host/actions.js` 只按这张表注册内部入口。 */
+/**
+ * Host 内部动作登记行；`host/actions.js` 只按这张表注册 `dispatchInternal()` 入口。
+ *
+ * 阶段 4 起 `devices.*` **不在这里**：它们改由 F7 能力声明注册为壳专用能力
+ * （`host/drivers/device-projection.js`），只能经 `/rpc` 的壳专用分派口执行；
+ * `dispatchInternal('devices.list')` 与公开 `dispatch()` 一样回 `host/internal`。
+ */
 export const INTERNAL_ROWS = Object.freeze([
-  Object.freeze({ action: INTERNAL_ACTION_NAMES.DEVICES[0], P: P_DEVICES_LIST, needsObject: true, run: runDevicesList }),
-  Object.freeze({ action: INTERNAL_ACTION_NAMES.DEVICES[1], P: P_DEVICES_STATE, needsObject: true, run: runDevicesState }),
   Object.freeze({ action: INTERNAL_ACTION_NAMES.RUNS[0], P: P_RUNS_CREATE, needsObject: true, run: runRunsCreate }),
   Object.freeze({ action: INTERNAL_ACTION_NAMES.RUNS[1], P: P_RUNS_EVIDENCE, needsObject: true, run: runRunsEvidence }),
 ]);

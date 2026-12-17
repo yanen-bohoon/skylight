@@ -14,7 +14,7 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 
 | 层 | 职责 | 允许依赖 | 模块 |
 |---|---|---|---|
-| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` `stream-paths` `protocol` `session-state` `flash-parameters` `serial-event` |
+| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` `stream-paths` `protocol` `session-state` `flash-parameters` `serial-event` `device-read-actions` |
 | **L1 适配器** | 把外部世界翻译成 L0 的形状 | L0 与其他 L1 | `serial-transport` `serial-native-close` `port-catalog` `ssh-pty` `ssh-storage` `ssh-key-store` `ssh-profile-store` `ssh-bootstrap-service` `host-key-verifier` `ssh-terminal-archive` `terminal-screen` `raw-log` |
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配、串口会话的归档挂接、主机级审计 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect` `log-persister` `host-audit`；会话集合本身由 `session-registry` 承担 |
@@ -100,7 +100,7 @@ L0 大约 2,800 行，是**稳定核心**：它不含任何"怎么连设备"的�
 五条硬规则，`test/architecture.test.mjs` 会检查：
 
 1. **`host/` 不得 import `client-src/`**。Host 是能力所有者，不能反过来依赖界面。
-2. **`client-src/` 只能 import 共享内核白名单**（`SHARED_KERNEL`：`host/esp-log.js`、`host/terminal-keys.js`、`host/project-scope.js`、`host/stream-paths.js`、`host/protocol.js`）。新增一项要改测试里的 `SHARED_KERNEL` 并在本文登记；白名单之外的一律算越界。
+2. **`client-src/` 只能 import 共享内核白名单**（`SHARED_KERNEL`：`host/esp-log.js`、`host/terminal-keys.js`、`host/project-scope.js`、`host/stream-paths.js`、`host/protocol.js`、`host/device-read-actions.js`）。新增一项要改测试里的 `SHARED_KERNEL` 并在本文登记；白名单之外的一律算越界。
 3. **L0 模块只能 import 其他 L0 模块**。不得 import npm 包、Node 内置模块或任何 L0 以外的 `host/` 模块。核心一旦认识适配器，它就不再是核心。
 4. **G1 壳隔离**：`shell/` 不得 import `host/`（只许 `host/protocol.js` 与 `host/operation-result.js`），也不得 import `serialport` / `ssh2` / `koffi` 或任何 `host/*transport*`。壳一旦能碰设备，就长出第二条设备路径。
 5. **G2 代理隔离**：`mcp/` 只能 import `host/mcp-face.js`、`host/protocol.js`、`host/operation-result.js`（外加 `app/` 的启动实现）。代理绕过动作面直接碰服务 = 第二条授权路径。

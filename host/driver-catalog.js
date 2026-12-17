@@ -15,11 +15,14 @@ import { TOOL_ACTIONS } from './mcp-face.js';
 import { assembleDriverRegistry } from './driver-contract.js';
 import { serialPortCatalogDriver } from './drivers/serial-port-catalog.js';
 import { demoProbeDriver } from './drivers/demo-probe.js';
+import { deviceProjectionDriver } from './drivers/device-projection.js';
 
 /** 参与 Host 装配的驱动。新增驱动只在这里加一行（测试/生成文件另列）。 */
 export const DRIVERS = Object.freeze([
   serialPortCatalogDriver,
   demoProbeDriver,
+  // 阶段 4：devices.list / devices.state 的壳只读入口（action: null，entries: ['shell']）。
+  deviceProjectionDriver,
 ]);
 
 export const DRIVER_REGISTRY = assembleDriverRegistry({

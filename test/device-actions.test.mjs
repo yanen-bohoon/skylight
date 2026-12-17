@@ -12,7 +12,6 @@ import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { ACTION_LIST } from '../host/protocol.js';
 
 const PROJECT = 'project-a';
-const OTHER_PROJECT = 'project-b';
 const T0 = 1_760_000_000_000;
 
 function makeDevices() {
@@ -63,87 +62,82 @@ async function withAuditDirectory(name, run) {
   }
 }
 
-/* ─────────────────────────── 公开/内部动作面 ─────────────────────────── */
+/* ─────────────────────────── 公开/内部/壳动作面 ─────────────────────────── */
 
-test('internal actions: 不进公开 41 个动作、不经 dispatch 可达', async () => {
+test('device reads: 不进公开 41、不走 dispatchInternal，只经壳专用分派口可达', async () => {
   const devices = makeDevices();
-  const { dispatcher, call, callInternal } = actionHarness({ services: { devices } });
+  const { dispatcher, call, callInternal, callShell } = actionHarness({ services: { devices } });
 
   assert.equal(ACTION_LIST.length, 41, '公开动作仍是 41 个');
   assert.equal(dispatcher.actions().length, 41);
-  assert.deepEqual(dispatcher.internalActions(), [
-    'devices.list',
-    'devices.state',
-    'runs.create',
-    'runs.evidence',
-  ]);
+  assert.deepEqual(dispatcher.internalActions(), ['runs.create', 'runs.evidence']);
+  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state']);
 
   const viaPublic = await call('devices.list', {});
   assert.equal(viaPublic.ok, false);
   assert.equal(viaPublic.error.code, 'host/internal', '内部动作不在 /rpc 的 41 个动作里');
 
+  // 阶段 4：devices.* 也从 dispatchInternal 撤出——唯一入口是壳专用分派口。
   const viaInternal = await callInternal('devices.list', {});
-  assert.equal(viaInternal.ok, true);
-  assert.equal(viaInternal.value.devices.length, 1);
-  assert.equal(viaInternal.value.devices[0].deviceId, 'board-1');
+  assert.equal(viaInternal.ok, false);
+  assert.equal(viaInternal.error.code, 'host/internal');
 
-  // 未知内部动作同样是主机侧问题，不是参数错。
-  const unknown = await callInternal('devices.teleport', {});
+  const viaShell = await callShell('devices.list', {});
+  assert.equal(viaShell.ok, true);
+  assert.equal(viaShell.value.devices.length, 1);
+  assert.equal(viaShell.value.devices[0].deviceId, 'board-1');
+
+  const stateViaShell = await callShell('devices.state', { deviceId: 'board-1' });
+  assert.equal(stateViaShell.ok, true);
+  assert.equal(stateViaShell.value.axes.cpu.value, 'unknown');
+  assert.equal(typeof stateViaShell.value.recent, 'object', '壳投影追加 recent（可为 null）');
+
+  // 未知壳动作同样是主机侧问题，不是参数错。
+  const unknown = await callShell('devices.teleport', {});
   assert.equal(unknown.ok, false);
   assert.equal(unknown.error.code, 'host/internal');
 });
 
-test('internal actions: 复用令牌作用域与参数校验', async () => {
+test('device reads: 只有已验证的壳身份可读；项目/CLI 令牌统一 host/unauthorized', async () => {
   const devices = makeDevices();
-  const { callInternal, tokenForProject, clients } = actionHarness({ services: { devices } });
+  const { callShell, tokenForProject, clients } = actionHarness({ services: { devices } });
   const tokenA = tokenForProject(PROJECT);
-  const tokenB = tokenForProject(OTHER_PROJECT);
 
-  const listA = await callInternal('devices.list', {}, { token: tokenA });
-  assert.equal(listA.ok, true);
-  assert.equal(listA.value.projectKey, PROJECT);
-  assert.deepEqual(listA.value.devices.map((device) => device.deviceId), ['board-1']);
+  // 项目 cli 令牌（即使带本项目提示）没有人类能力：拒绝，且不是参数错。
+  const projectList = await callShell('devices.list', {}, { token: tokenA });
+  assert.equal(projectList.ok, false);
+  assert.equal(projectList.error.code, 'host/unauthorized');
 
-  const listB = await callInternal('devices.list', {}, { token: tokenB });
-  assert.equal(listB.ok, true);
-  assert.deepEqual(listB.value.devices, [], '项目级令牌看不到别的项目');
+  // root token + cli 身份同样不是壳入口。
+  const rootCli = await callShell('devices.list', {}, { client: { kind: 'cli' } });
+  assert.equal(rootCli.ok, false);
+  assert.equal(rootCli.error.code, 'host/unauthorized');
 
-  const stateOther = await callInternal('devices.state', { deviceId: 'board-1' }, { token: tokenB });
-  assert.equal(stateOther.ok, false);
-  assert.equal(stateOther.error.code, 'device/not-found');
-
-  const global = await callInternal('devices.list', {}, { token: clients.rootToken });
-  assert.equal(global.value.projectKey, null);
-  assert.equal(global.value.devices.length, 1);
-
-  // 与公开动作同一条授权漏斗：提示与令牌绑定值冲突 = 越权。
-  const conflict = await callInternal('devices.list', { projectKey: OTHER_PROJECT }, { token: tokenA });
-  assert.equal(conflict.ok, false);
-  assert.equal(conflict.error.code, 'session/scope-required');
-
-  // 参数错只有一个码。
-  const malformed = await callInternal('devices.state', {}, { token: tokenA });
+  // 参数错仍然只有一个码；缺令牌先于参数错。
+  const malformed = await callShell('devices.state', {}, {});
   assert.equal(malformed.ok, false);
   assert.equal(malformed.error.code, 'session/validation-failed');
-
-  // 缺令牌先于参数错。
-  const noToken = await callInternal('devices.list', {}, { token: '' });
+  const noToken = await callShell('devices.list', {}, { token: '' });
   assert.equal(noToken.ok, false);
   assert.equal(noToken.error.code, 'host/unauthorized');
 
+  // 壳身份读全局作用域：项目级令牌不是唯一能看到设备的身份。
+  const global = await callShell('devices.list', {}, { token: clients.rootToken });
+  assert.equal(global.value.projectKey, null);
+  assert.equal(global.value.devices.length, 1);
+
   // 服务未装配：契约内的 device/ 码，不假装成功。
   const empty = actionHarness({ services: {} });
-  const missing = await empty.callInternal('devices.list', {});
+  const missing = await empty.callShell('devices.list', {});
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, 'device/service-unavailable');
 });
 
-test('internal actions: devices.state 返回六轴、候选与历史，控制判据如实', async () => {
+test('device reads: devices.state 返回六轴、候选与历史，控制判据如实', async () => {
   const devices = makeDevices();
-  const { callInternal, tokenForProject } = actionHarness({ services: { devices } });
-  const token = tokenForProject(PROJECT);
+  const { callShell } = actionHarness({ services: { devices } });
 
-  const state = await callInternal('devices.state', { deviceId: 'board-1' }, { token });
+  const state = await callShell('devices.state', { deviceId: 'board-1' });
   assert.equal(state.ok, true);
   assert.equal(state.value.binding, 'candidate');
   assert.equal(state.value.control.allowed, false);
@@ -341,17 +335,16 @@ test('串口采集：devices.list/state 只读观察，不打断订阅与采集'
     alias: 'NUCLEO',
     identityEvidence: [{ kind: 'device-identity', value: 'BOARD-ID-1', observedAt: T0 }],
   });
-  const { callInternal, tokenForProject } = actionHarness({ services: { devices, sessions: serial } });
-  const token = tokenForProject(PROJECT);
+  const { callShell } = actionHarness({ services: { devices, sessions: serial } });
 
   // 观察动作穿插在采集之间：它们只读会话投影/内存模型。
-  const listed = await callInternal('devices.list', {}, { token });
+  const listed = await callShell('devices.list', {});
   assert.equal(listed.ok, true);
   assert.ok(
     listed.value.unboundEndpoints.some((endpoint) => endpoint.kind === 'serial' && endpoint.locator === 'COM7'),
     '会话端口进入候选端点，但不等于是板卡身份',
   );
-  const state = await callInternal('devices.state', { deviceId: 'board-1' }, { token });
+  const state = await callShell('devices.state', { deviceId: 'board-1' });
   assert.equal(state.ok, true);
   assert.equal(state.value.control.allowed, false, '只有会话端口线索时不能是 confirmed');
 

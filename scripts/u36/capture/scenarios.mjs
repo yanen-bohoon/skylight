@@ -205,6 +205,145 @@ const DEVICES = [
   { key: 'd2', transport: 'serial', name: 'USB-SERIAL CH340', deviceLabel: 'CH340', path: 'COM5', stableId: 'USB\\VID_1A86&PID_7523\\0003', kind: 'bridge', projectKey: 'dsh-io-workbench', lastUsedAt: Date.now() - 7_200_000, createdAt: Date.now() - 7_200_000 },
 ];
 
+/* ── 阶段 4：一板一页紧凑摘要的无板夹具投影 ────────────────────────────────────────
+ *
+ * 只在截图驱动里使用：轴来源以 `fixture` 开头，渲染层会在摘要上标「夹具模拟，不是实机
+ * 结果」。设备/绑定/六轴全部按批次 1A `devices.state` 的实际形状给，不伪装成实板观测。
+ */
+const DEVICE_NOW = Date.now();
+
+const fixtureAxis = (value, { reason = null, source = 'fixture:host', last = null } = {}) => ({
+  value,
+  source,
+  observedAt: DEVICE_NOW - 1000,
+  ttlMs: 30_000,
+  validUntil: DEVICE_NOW + 29_000,
+  unavailableReason: reason,
+  lastObservation: last,
+});
+
+const fixtureAxes = (values, options = {}) => Object.fromEntries(
+  Object.entries(values).map(([name, value]) => [name, fixtureAxis(value, {
+    ...options,
+    ...(name === 'interface' ? { source: 'fixture:session' } : {}),
+    ...(name === 'probe' ? { source: 'fixture:probe' } : {}),
+  })]),
+);
+
+const fixtureDevice = (overrides = {}) => ({
+  deviceId: 'dev-fixture-1',
+  projectKey: 'dsh-io-workbench',
+  alias: 'NUCLEO-F411RE（虚拟板）',
+  identityEvidence: [{ kind: 'device-identity', value: 'BOARD-FIXTURE-1', source: 'fixture', observedAt: DEVICE_NOW }],
+  binding: 'candidate',
+  control: { allowed: false, code: 'device/ambiguous', reason: 'binding-only-candidate' },
+  endpoints: [{
+    endpointId: 'serial:PNP-FIXTURE',
+    projectKey: 'dsh-io-workbench',
+    kind: 'serial',
+    locator: 'COM3',
+    generation: 1,
+    binding: 'candidate',
+    deviceId: 'dev-fixture-1',
+    bindingEvidence: [
+      { kind: 'pnp', value: 'PNP-FIXTURE', source: 'fixture', observedAt: DEVICE_NOW },
+      { kind: 'session-port', value: 'COM3', source: 'fixture', observedAt: DEVICE_NOW },
+    ],
+    present: true,
+    observedAt: DEVICE_NOW,
+    source: 'fixture',
+  }],
+  candidates: [],
+  history: [],
+  axes: fixtureAxes({
+    interface: 'online',
+    probe: 'absent',
+    target: 'unknown',
+    cpu: 'unknown',
+    firmware: 'unknown',
+    occupancy: 'idle',
+  }),
+  capturedAt: DEVICE_NOW,
+  ...overrides,
+});
+
+const DEVICE_LIST = {
+  projectKey: 'dsh-io-workbench',
+  devices: [fixtureDevice()],
+  unboundEndpoints: [],
+  capturedAt: DEVICE_NOW,
+};
+
+const DEVICE_STATE = {
+  ...fixtureDevice(),
+  recent: {
+    feedback: {
+      text: '[boot] NUCLEO-F411RE virtual board · demo firmware 1.0（夹具输出）',
+      hostTime: DEVICE_NOW - 1200,
+      source: 'device',
+      sessionId: 's1',
+    },
+    evidenceRef: { kind: 'raw', sessionId: 's1', byteOffset: 642, at: DEVICE_NOW },
+    capturedAt: DEVICE_NOW,
+  },
+};
+
+/** 断线夹具：六轴 unknown+disconnected，端点 offline+present=false，保留 lastObservation。 */
+const DISCONNECTED_AXES = fixtureAxes({
+  interface: 'unknown',
+  probe: 'unknown',
+  target: 'unknown',
+  cpu: 'unknown',
+  firmware: 'unknown',
+  occupancy: 'unknown',
+}, {
+  reason: 'disconnected',
+  last: {
+    value: 'online',
+    source: 'fixture:session',
+    observedAt: DEVICE_NOW - 4000,
+  },
+});
+
+const DISCONNECTED_DEVICE = fixtureDevice({
+  binding: 'offline',
+  control: { allowed: false, code: 'device/target-absent', reason: 'binding-offline' },
+  endpoints: [{
+    ...fixtureDevice().endpoints[0],
+    binding: 'offline',
+    present: false,
+    observedAt: DEVICE_NOW - 4000,
+  }],
+  candidates: [],
+  history: [{
+    ...fixtureDevice().endpoints[0],
+    binding: 'offline',
+    present: false,
+  }],
+  axes: DISCONNECTED_AXES,
+});
+
+const DISCONNECTED_LIST = {
+  projectKey: 'dsh-io-workbench',
+  devices: [DISCONNECTED_DEVICE],
+  unboundEndpoints: [],
+  capturedAt: DEVICE_NOW,
+};
+
+const DISCONNECTED_STATE = {
+  ...DISCONNECTED_DEVICE,
+  recent: {
+    feedback: {
+      text: '[boot] ready（断线前最后一次设备输出）',
+      hostTime: DEVICE_NOW - 4200,
+      source: 'device',
+      sessionId: 's1',
+    },
+    evidenceRef: { kind: 'raw', sessionId: 's1', byteOffset: 642, at: DEVICE_NOW - 4000 },
+    capturedAt: DEVICE_NOW,
+  },
+};
+
 /** 查看器的一页 NDJSON（`logs/read` 的 `bytes` 是 base64）。 */
 const viewerPage = (lines) => {
   const text = lines.map((entry) => JSON.stringify({ t: Date.now(), s: entry.source, x: entry.text })).join('\n') + '\n';
@@ -758,5 +897,49 @@ export const SCENARIOS = [
     seeds: [['dsh.serial-log.session-history.v1', HISTORY]],
     steps: [],
     expect: ['底色只用 bg-0…bg-4', '无透明卡片、无 1px 白边、无系统默认蓝'],
+  },
+  {
+    // 阶段 4：一板一页摘要（无板夹具）。截图里的设备/绑定/六轴来自 scripted-host 的
+    // `devices.*` 回答；渲染层把轴来源 `fixture:*` 标成「夹具模拟，不是实机结果」。
+    id: 'S49', page: '一板一页摘要', state: '夹具模拟', viewport: '1440x900', needs: 'scripted',
+    sessions: NORMAL,
+    script: baseScript({
+      'devices.list': () => ok(DEVICE_LIST),
+      'devices.state': () => ok(DEVICE_STATE),
+    }),
+    steps: [until('[data-sh-device-summary]', 20_000), wait(1_200)],
+    expect: ['摘要挂在选中会话区域上方', '绑定「候选」+ 五类徽标「无探针」', '夹具模拟标识可见',
+      '操作者/动作/阶段/进度/等待原因「未提供（批次 2）」', '最近验证「未验证」', '外部「未接入」',
+      '证据锚点 raw · byteOffset=642'],
+    measure: ['[data-sh-device-summary]'],
+  },
+  {
+    // 断线夹具：六轴 unknown+disconnected、端点 offline+present=false，保留最后观测。
+    id: 'S50', page: '一板一页摘要', state: '夹具模拟（断线）', viewport: '1440x900', needs: 'scripted',
+    sessions: NORMAL,
+    script: baseScript({
+      'devices.list': () => ok(DISCONNECTED_LIST),
+      'devices.state': () => ok(DISCONNECTED_STATE),
+    }),
+    steps: [until('[data-sh-device-summary]', 20_000), wait(1_200)],
+    expect: ['五类徽标「断线」', '实时字段标「（已失效）」', '保留最后观测时间', '不显示在线/真实运行'],
+    measure: ['[data-sh-device-summary]'],
+  },
+  {
+    // 证据跳转：点摘要里的 raw 锚点 → 现有历史浏览器（不新造查看器）。
+    id: 'S51', page: '一板一页摘要', state: '证据跳转（历史）', viewport: '1440x900', needs: 'scripted',
+    sessions: NORMAL,
+    script: baseScript({
+      'devices.list': () => ok(DEVICE_LIST),
+      'devices.state': () => ok(DEVICE_STATE),
+    }),
+    seeds: [['dsh.serial-log.session-history.v1', HISTORY]],
+    steps: [
+      until('[data-sh-device-summary]', 20_000),
+      click('[data-sh-device-evidence-open="raw"]'),
+      until('[data-dsl-history-scrim]', 20_000),
+      wait(600),
+    ],
+    expect: ['证据锚点 raw · byteOffset=642 可见', '点击后打开现有历史浏览器', '摘要本身不被替换'],
   },
 ];

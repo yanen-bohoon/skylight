@@ -696,6 +696,52 @@ window.__ModuleLoader__.load({
       presenceAbsenceMinutes: '{minutes} 分钟',
       presenceOfflineExpected: '设备离线（预期）',
       deviceOfflineEvent: '设备离线，等待重新出现',
+      // 阶段 4：一板一页紧凑摘要（只读设备投影）。
+      deviceStatusHeading: '设备状态',
+      deviceStatusLoading: '正在读取设备投影…',
+      deviceStatusUnavailable: '设备页未接入（Host 未提供设备投影）',
+      deviceStatusEmpty: '未发现设备',
+      deviceUnknown: '未知',
+      deviceBindingUnknown: '绑定：未提供',
+      deviceBindingConfirmed: '已确认',
+      deviceBindingCandidate: '候选',
+      deviceBindingAmbiguous: '歧义',
+      deviceBindingOffline: '离线',
+      deviceStateNoProbe: '无探针',
+      deviceStateProbeOnly: '仅探针',
+      deviceStateRunning: '真实运行',
+      deviceStatePaused: '已暂停',
+      deviceStateDisconnected: '断线',
+      deviceStateUnknown: '状态未知（轴不足/已过期）',
+      deviceStateConflict: '状态轴不一致',
+      deviceOnlineEvidence: '在线证据',
+      deviceOperator: '操作者',
+      deviceCurrentAction: '当前动作',
+      devicePhase: '阶段',
+      deviceProgress: '进度',
+      deviceWaitingReason: '等待原因',
+      deviceNotProvidedBatch2: '未提供（批次 2）',
+      deviceRecentFeedback: '最近设备反馈',
+      deviceNoFeedback: '尚未观测到设备输出（不代表设备无输出）',
+      deviceFeedbackUnknownSource: '来源未验证',
+      deviceVerification: '最近验证',
+      deviceUnverified: '未验证（Host 无验证记录）',
+      deviceRecentException: '最近异常',
+      deviceNoException: '本会话未观测到异常（不代表设备无故障）',
+      deviceEvidenceGap: '证据缺口',
+      deviceExternal: '外部编译 / IDE / 仪器',
+      deviceNotIntegrated: '未接入',
+      deviceStaleSuffix: '（已失效）',
+      deviceLastObserved: '最后观测',
+      deviceEvidence: '证据',
+      deviceEvidenceMissing: '无法定位到原始片段（证据引用未提供）',
+      deviceOpenInLog: '在日志中打开',
+      deviceOpenInHistory: '在历史中打开',
+      deviceCapturedAt: 'Host 设备投影',
+      deviceExpandAxes: '展开六轴原值与证据',
+      deviceCandidates: '候选端点',
+      deviceRefresh: '刷新设备投影',
+      deviceFixtureTag: '夹具模拟，不是实机结果',
       presenceReconnecting: '正在重连',
       presenceLastSeen: '最后在线 {time}',
       presenceLastSeenUnknown: '最后在线时间未知',
@@ -1291,6 +1337,52 @@ window.__ModuleLoader__.load({
       presenceAbsenceMinutes: '{minutes} min',
       presenceOfflineExpected: 'Device offline (expected)',
       deviceOfflineEvent: 'Device offline; waiting for it to reappear',
+      // Phase 4: compact one-board summary (read-only device projection).
+      deviceStatusHeading: 'Device status',
+      deviceStatusLoading: 'Reading the device projection…',
+      deviceStatusUnavailable: 'Device page not integrated (host provides no device projection)',
+      deviceStatusEmpty: 'No devices discovered',
+      deviceUnknown: 'Unknown',
+      deviceBindingUnknown: 'Binding: not provided',
+      deviceBindingConfirmed: 'Confirmed',
+      deviceBindingCandidate: 'Candidate',
+      deviceBindingAmbiguous: 'Ambiguous',
+      deviceBindingOffline: 'Offline',
+      deviceStateNoProbe: 'No probe',
+      deviceStateProbeOnly: 'Probe only',
+      deviceStateRunning: 'Running',
+      deviceStatePaused: 'Paused',
+      deviceStateDisconnected: 'Disconnected',
+      deviceStateUnknown: 'Status unknown (insufficient or stale axes)',
+      deviceStateConflict: 'State axes disagree',
+      deviceOnlineEvidence: 'Online evidence',
+      deviceOperator: 'Operator',
+      deviceCurrentAction: 'Current action',
+      devicePhase: 'Phase',
+      deviceProgress: 'Progress',
+      deviceWaitingReason: 'Waiting reason',
+      deviceNotProvidedBatch2: 'Not provided (batch 2)',
+      deviceRecentFeedback: 'Latest device output',
+      deviceNoFeedback: 'No device output observed yet (not proof of silence)',
+      deviceFeedbackUnknownSource: 'Source unverified',
+      deviceVerification: 'Latest verification',
+      deviceUnverified: 'Unverified (no host verification record)',
+      deviceRecentException: 'Latest exception',
+      deviceNoException: 'No exception observed in this session (not proof of health)',
+      deviceEvidenceGap: 'Evidence gap',
+      deviceExternal: 'External compile / IDE / instruments',
+      deviceNotIntegrated: 'Not integrated',
+      deviceStaleSuffix: ' (stale)',
+      deviceLastObserved: 'Last observed',
+      deviceEvidence: 'Evidence',
+      deviceEvidenceMissing: 'Cannot locate the source clip (no evidence reference)',
+      deviceOpenInLog: 'Open in log',
+      deviceOpenInHistory: 'Open in history',
+      deviceCapturedAt: 'Host device projection',
+      deviceExpandAxes: 'Expand raw axes and evidence',
+      deviceCandidates: 'Candidate endpoints',
+      deviceRefresh: 'Refresh device projection',
+      deviceFixtureTag: 'Fixture simulation, not a real-board result',
       presenceReconnecting: 'Reconnecting',
       presenceLastSeen: 'Last seen {time}',
       presenceLastSeenUnknown: 'Last seen time unknown',
@@ -1814,6 +1906,28 @@ window.__ModuleLoader__.load({
 
     /** 越权专用的码：与绑定作用域冲突时用它，不是参数写错（§4.1 K3）。 */
     const SCOPE_REQUIRED_CODE = 'session/scope-required';
+    // @client-src:end
+    // @client-src:host/device-read-actions
+    /**
+     * 壳侧设备读取动作名（阶段 4，item 104）。
+     *
+     * 这两个名字**不属于** `host/protocol.js` 的公开 41 个动作，也不对应任何 MCP 工具或
+     * CLI 命令：它们只在 Host 的 F7 能力声明里以 `entries: ['shell']` 注册，经 `/rpc`
+     * 的壳专用分派口执行。渲染层的设备状态模型与 Host 的能力声明必须读同一份名字，
+     * 所以常量放在这个 L0 纯数据模块里，由 `scripts/build-client.mjs` 内联进 `client.js`
+     * （与 `host/protocol.js` 同一套共享内核规则：client-src 只许 import 白名单里的 host 模块）。
+     *
+     * L0：零 import、零副作用。
+     */
+
+    /** 两个只读动作的稳定名字。改名字等于换一个动作，必须重新过能力装配校验。 */
+    const DEVICE_READ_ACTION_NAMES = Object.freeze({
+      LIST: 'devices.list',
+      STATE: 'devices.state',
+    });
+
+    /** 扁平顺序表（阅读顺序：先目录，后单设备）。 */
+    const DEVICE_READ_ACTION_LIST = Object.freeze(Object.values(DEVICE_READ_ACTION_NAMES));
     // @client-src:end
     // @client-src:lib/transport
     // 流路径与 `host/protocol.js` 同源（它也转出这一份）：再接缝里抄一遍地址就是第二条路由。
@@ -4662,6 +4776,473 @@ window.__ModuleLoader__.load({
             }
           }
         }
+    // @client-src:end
+
+
+    // @client-src:model/device-status-model
+    /**
+     * 壳侧设备状态模型（阶段 4，item 104）。
+     *
+     * 只读**小型设备投影**：`devices.list`（打开时一次 + 与 `sessions.list` 同频的 2s 轮询）
+     * 和 `devices.state`（选中设备变化 / 显式刷新时一次）。不调用 `logs.read`、`serial.read`
+     * 或 `serial.raw.read`，不拉完整日志/raw/归档；Host 未提供壳侧读取入口时如实进入
+     * `unavailable`（「设备页未接入」），不拼假投影。
+     *
+     * 同一真相：绑定、六轴、反馈与证据引用全部来自 Host 的 `devices.*` 返回；本模块只做
+     * 三件被设计允许的加工——枚举标签映射（§3.9 单张五类表）、格式化与选择（当前会话优先）。
+     * 六轴值、`unavailableReason`、`lastObservation` 原样保留，不补默认值、不自己判 TTL。
+     *
+     * 模型不依赖 React，也不懂 DOM：面板用 `subscribe`/`getSnapshot` 订阅它，测试可直接
+     * 注入 `rpc` 与定时器。
+     */
+
+
+    /** 与 `sessions.list` 同频的低频轮询（设计 §2.3：允许约 2s 的小投影轮询）。 */
+    const DEVICE_STATUS_POLL_MS = 2000;
+
+    /** 六轴名字（1A `devices.state.axes` 的实际键；UI 只读，不合成第七轴）。 */
+    const DEVICE_AXIS_NAMES = Object.freeze([
+      'interface',
+      'probe',
+      'target',
+      'cpu',
+      'firmware',
+      'occupancy',
+    ]);
+
+    /** 端点/设备绑定四态（1A `binding` 的实际取值）。 */
+    const DEVICE_BINDING_STATES = Object.freeze(['confirmed', 'candidate', 'ambiguous', 'offline']);
+
+    /** 五类状态 + 第六态「未知」。 */
+    const DEVICE_DISPLAY_STATES = Object.freeze([
+      'no-probe',
+      'probe-only',
+      'running',
+      'paused',
+      'disconnected',
+      'unknown',
+    ]);
+
+    const MISSING = Object.freeze({
+      value: 'unknown',
+      source: null,
+      observedAt: null,
+      ttlMs: null,
+      validUntil: null,
+      unavailableReason: null,
+      lastObservation: null,
+    });
+
+    /** 一条轴的只读视图；缺失就是 unknown，不补「正常」。 */
+    function deviceAxisOf(axes, name) {
+      const axis = axes !== null && typeof axes === 'object' ? axes[name] : null;
+      if (axis === null || typeof axis !== 'object') return MISSING;
+      return Object.freeze({
+        value: typeof axis.value === 'string' && axis.value !== '' ? axis.value : 'unknown',
+        source: typeof axis.source === 'string' && axis.source !== '' ? axis.source : null,
+        observedAt: Number.isFinite(axis.observedAt) ? axis.observedAt : null,
+        ttlMs: Number.isFinite(axis.ttlMs) ? axis.ttlMs : null,
+        validUntil: Number.isFinite(axis.validUntil) ? axis.validUntil : null,
+        unavailableReason: typeof axis.unavailableReason === 'string' && axis.unavailableReason !== ''
+          ? axis.unavailableReason
+          : null,
+        lastObservation: axis.lastObservation !== null && typeof axis.lastObservation === 'object'
+          ? Object.freeze({
+            value: typeof axis.lastObservation.value === 'string' ? axis.lastObservation.value : 'unknown',
+            source: typeof axis.lastObservation.source === 'string' ? axis.lastObservation.source : null,
+            observedAt: Number.isFinite(axis.lastObservation.observedAt) ? axis.lastObservation.observedAt : null,
+          })
+          : null,
+      });
+    }
+
+    function valueOf(axes, name) {
+      return deviceAxisOf(axes, name).value;
+    }
+
+    function reasonOf(axes, name) {
+      return deviceAxisOf(axes, name).unavailableReason;
+    }
+
+    /**
+     * 轴冲突（设计 §3.9）：互相矛盾的轴组合不强行归入五类，显示「状态轴不一致」。
+     *
+     * 只列结构性矛盾（CPU/目标/探针/接口），不把 `unknown` 当矛盾。
+     */
+    function deviceAxisConflictOf(axes) {
+      const probe = valueOf(axes, 'probe');
+      const target = valueOf(axes, 'target');
+      const cpu = valueOf(axes, 'cpu');
+      const iface = valueOf(axes, 'interface');
+      if ((cpu === 'running' || cpu === 'halted') && target !== 'reachable') return true;
+      if (target === 'reachable' && probe !== 'available') return true;
+      if (cpu !== 'unknown' && probe !== 'available') return true;
+      // 设计点名的例子：接口离线但目标可达，是两条轴各自的事实，不能静默选一个。
+      if (iface === 'offline' && target === 'reachable') return true;
+      return false;
+    }
+
+    /**
+     * 六轴 → 五类状态（设计 §3.9 的**唯一**一张展示映射）。
+     *
+     * 优先级：断线 → 冲突/未知 → 已暂停 → 真实运行 → 仅探针 → 无探针 → 未知。
+     * 返回 `{ state, conflict }`；`state` 是 `DEVICE_DISPLAY_STATES` 之一。
+     * 这里不读日志、静默时长、最后写入或连接成功——只读六轴原值与端点的离线事实。
+     */
+    function deviceDisplayStateOf(axes, { binding = null, endpoints = null } = {}) {
+      const allDisconnected = DEVICE_AXIS_NAMES.every((name) => (
+        valueOf(axes, name) === 'unknown' && reasonOf(axes, name) === 'disconnected'
+      ));
+      const allUnknown = DEVICE_AXIS_NAMES.every((name) => valueOf(axes, name) === 'unknown');
+      const endpointOffline = binding === 'offline'
+        || (Array.isArray(endpoints) && endpoints.some((endpoint) => (
+          endpoint !== null && typeof endpoint === 'object'
+          && endpoint.binding === 'offline' && endpoint.present === false
+        )));
+      // 断线只认 1A 的 disconnect 语义（六轴 unknown+disconnected）或端点 offline+present=false；
+      // 单纯 unknown/not-observed 与 interface='offline' 都**不是**断线。
+      if (allDisconnected || (endpointOffline && allUnknown)) {
+        return Object.freeze({ state: 'disconnected', conflict: false });
+      }
+      if (deviceAxisConflictOf(axes)) return Object.freeze({ state: 'unknown', conflict: true });
+
+      const probe = valueOf(axes, 'probe');
+      const target = valueOf(axes, 'target');
+      const cpu = valueOf(axes, 'cpu');
+      const iface = valueOf(axes, 'interface');
+      if (probe === 'available' && target === 'reachable' && cpu === 'halted') {
+        return Object.freeze({ state: 'paused', conflict: false });
+      }
+      if (probe === 'available' && target === 'reachable' && cpu === 'running') {
+        return Object.freeze({ state: 'running', conflict: false });
+      }
+      if (probe === 'available' && (target === 'absent' || target === 'unknown') && cpu === 'unknown') {
+        return Object.freeze({ state: 'probe-only', conflict: false });
+      }
+      if (iface === 'online' && probe === 'absent' && target === 'unknown' && cpu === 'unknown') {
+        return Object.freeze({ state: 'no-probe', conflict: false });
+      }
+      return Object.freeze({ state: 'unknown', conflict: false });
+    }
+
+    /** 实时结论是否失效：Host 的 `unavailableReason` 或端点离线；UI 不自己判 TTL。 */
+    function deviceStaleOf(axes, { binding = null } = {}) {
+      if (binding === 'offline') return true;
+      return DEVICE_AXIS_NAMES.some((name) => {
+        const reason = reasonOf(axes, name);
+        return reason === 'disconnected' || reason === 'stale';
+      });
+    }
+
+    /** 最后一条可显示的历史观测时间（断线/过期时仍保留，不冒充实时值）。 */
+    function deviceLastObservedAt(axes) {
+      let latest = null;
+      for (const name of DEVICE_AXIS_NAMES) {
+        const observedAt = deviceAxisOf(axes, name).lastObservation?.observedAt;
+        if (Number.isFinite(observedAt) && (latest === null || observedAt > latest)) latest = observedAt;
+      }
+      return latest;
+    }
+
+    /** 单条轴的展示行（值、来源、观测时间、有效期、原因、最后观测）。 */
+    function deviceAxisRows(axes) {
+      return Object.freeze(DEVICE_AXIS_NAMES.map((name) => Object.freeze({
+        name,
+        ...deviceAxisOf(axes, name),
+      })));
+    }
+
+    /** 兜底反馈的显示文本：去 ANSI/控制字符、压成单行、截断；完整原文仍在日志里。 */
+    function feedbackTextOf(text) {
+      const raw = typeof text === 'string' ? text : String(text ?? '');
+      const oneLine = raw
+        .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return oneLine.length <= 512 ? oneLine : `${oneLine.slice(0, 512)}…`;
+    }
+
+    /**
+     * 从会话日志里选最近一条设备输出（UI 侧兜底；Host 的 `recent.feedback` 优先）。
+     *
+     * 与会话模型的来源标记同一口径：TX/flash/agent/human 与事件行排除；没有来源标记的
+     * RX 行标 `source:'unknown'`（来源未验证），不冒充已验证的设备事实。
+     */
+    function lastDeviceFeedbackOf(lines) {
+      if (!Array.isArray(lines)) return null;
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const line = lines[index];
+        if (line === null || typeof line !== 'object') continue;
+        const source = typeof line.source === 'string' ? line.source : '';
+        if (source === 'flash' || source === 'agent' || source === 'human') continue;
+        if (line.direction === 'tx') continue;
+        if (line.kind === 'event' || line.event !== undefined) continue;
+        const text = feedbackTextOf(line.text);
+        if (text === '') continue;
+        return Object.freeze({
+          text,
+          hostTime: Number.isFinite(line.hostTime) ? line.hostTime : null,
+          source: source === 'device' || line.kind === 'rx' || line.direction === 'rx' ? 'device' : 'unknown',
+          sessionId: null,
+        });
+      }
+      return null;
+    }
+
+    /**
+     * 当前焦点设备的选择（导航，不是绑定结论）。
+     *
+     * 优先当前会话的端点（locator/关联线索与 path/stableId 逐字相等），否则第一台设备；
+     * 显示的绑定始终取 Host 的 `binding`，本函数不改写它。
+     */
+    function focusDeviceOf(devices, activeSession) {
+      const list = Array.isArray(devices) ? devices.filter((device) => device !== null && typeof device === 'object') : [];
+      if (list.length === 0) return null;
+      if (activeSession !== null && typeof activeSession === 'object') {
+        const keys = new Set([
+          typeof activeSession.path === 'string' ? activeSession.path : '',
+          typeof activeSession.stableId === 'string' ? activeSession.stableId : '',
+        ].filter((value) => value !== ''));
+        if (keys.size > 0) {
+          const match = list.find((device) => (Array.isArray(device.endpoints) ? device.endpoints : [])
+            .some((endpoint) => endpoint !== null && typeof endpoint === 'object' && endpoint.kind === 'serial' && (
+              keys.has(endpoint.locator)
+              || (Array.isArray(endpoint.bindingEvidence) ? endpoint.bindingEvidence : [])
+                .some((clue) => clue !== null && typeof clue === 'object' && keys.has(clue.value))
+            )));
+          if (match !== undefined) return match;
+        }
+      }
+      return list[0];
+    }
+
+    function failureOf(result, fallbackCode) {
+      const error = result !== null && typeof result === 'object' && result.error !== null && typeof result.error === 'object'
+        ? result.error
+        : {};
+      return Object.freeze({
+        code: typeof error.code === 'string' && error.code !== '' ? error.code : fallbackCode,
+        message: typeof error.message === 'string' ? error.message : '',
+      });
+    }
+
+    /** 空/初始快照：字段齐全，UI 不用自己补默认值。 */
+    const EMPTY_DEVICE_STATUS = Object.freeze({
+      status: 'idle',
+      devices: Object.freeze([]),
+      selected: null,
+      selectedDeviceId: null,
+      state: null,
+      binding: null,
+      axes: null,
+      axisRows: Object.freeze([]),
+      displayState: 'unknown',
+      conflict: false,
+      recent: null,
+      stale: false,
+      capturedAt: null,
+      observedAt: null,
+      lastObservedAt: null,
+      error: null,
+      pollMs: DEVICE_STATUS_POLL_MS,
+    });
+
+    /**
+     * @param {{
+     *   rpc: (action: string, params: object) => Promise of a result envelope,
+     *   getActiveSession?: () => object | null,
+     *   setInterval?: Function,
+     *   clearInterval?: Function,
+     *   now?: () => number,
+     *   pollMs?: number,
+     * }} options
+     */
+    class DeviceStatusModel {
+      #rpc;
+      #getActiveSession;
+      #setInterval;
+      #clearInterval;
+      #now;
+      #pollMs;
+      #snapshot = EMPTY_DEVICE_STATUS;
+      #listeners = new Set();
+      #timer = null;
+      #started = false;
+      #inFlight = null;
+      #selectedDeviceId = null;
+      #state = null;
+      #lastGood = null;
+
+      constructor({
+        rpc,
+        getActiveSession = () => null,
+        setInterval: setIntervalImpl = (callback, ms) => setInterval(callback, ms),
+        clearInterval: clearIntervalImpl = (timer) => clearInterval(timer),
+        now = Date.now,
+        pollMs = DEVICE_STATUS_POLL_MS,
+      } = {}) {
+        if (typeof rpc !== 'function') throw new TypeError('DeviceStatusModel needs rpc(action, params)');
+        this.#rpc = rpc;
+        this.#getActiveSession = typeof getActiveSession === 'function' ? getActiveSession : () => null;
+        this.#setInterval = setIntervalImpl;
+        this.#clearInterval = clearIntervalImpl;
+        this.#now = now;
+        this.#pollMs = Number.isInteger(pollMs) && pollMs > 0 ? pollMs : DEVICE_STATUS_POLL_MS;
+      }
+
+      subscribe = (listener) => {
+        if (typeof listener !== 'function') return () => {};
+        this.#listeners.add(listener);
+        return () => { this.#listeners.delete(listener); };
+      };
+
+      getSnapshot = () => this.#snapshot;
+
+      /** 打开时一次 + 低频轮询；`stop()` 之后不再发请求。 */
+      start = () => {
+        if (this.#started) return;
+        this.#started = true;
+        void this.refresh();
+        const timer = this.#setInterval(() => { void this.refresh(); }, this.#pollMs);
+        timer?.unref?.();
+        this.#timer = timer;
+      };
+
+      stop = () => {
+        if (!this.#started) return;
+        this.#started = false;
+        if (this.#timer !== null) {
+          this.#clearInterval(this.#timer);
+          this.#timer = null;
+        }
+      };
+
+      dispose = () => {
+        this.stop();
+        this.#listeners.clear();
+      };
+
+      #publish(patch) {
+        this.#snapshot = Object.freeze({ ...this.#snapshot, ...patch });
+        for (const listener of [...this.#listeners]) {
+          try {
+            listener(this.#snapshot);
+          } catch {
+            // 一个渲染订阅抛错不能把轮询弄停。
+          }
+        }
+      }
+
+      #applyList(listHelp) {
+        const value = listHelp !== null && typeof listHelp === 'object' ? listHelp : {};
+        const devices = Array.isArray(value.devices) ? value.devices : [];
+        const selected = focusDeviceOf(devices, this.#getActiveSession());
+        const binding = selected !== null && typeof selected.binding === 'string' ? selected.binding : null;
+        const axes = selected?.axes ?? null;
+        const display = deviceDisplayStateOf(axes, { binding, endpoints: selected?.endpoints });
+        return { devices, selected, binding, axes, display };
+      }
+
+      /** 一次小型读取：`devices.list` 必读；选中设备变化/显式刷新时再读一次 `devices.state`。 */
+      refresh = async ({ forceState = false } = {}) => {
+        if (this.#inFlight !== null) return this.#inFlight;
+        this.#inFlight = (async () => {
+          let listed;
+          try {
+            listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+          } catch (error) {
+            listed = { ok: false, error: { code: 'transport/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+          }
+          const observedAt = this.#now();
+          if (listed === null || typeof listed !== 'object' || listed.ok !== true) {
+            const error = failureOf(listed, 'device/query-failed');
+            // 读入口未接（旧 Host / 非壳入口）：明确进入 unavailable，保留最后一份好数据并标失效。
+            if (this.#lastGood === null) {
+              this.#publish({
+                ...EMPTY_DEVICE_STATUS,
+                status: 'unavailable',
+                error,
+                stale: true,
+                observedAt,
+                pollMs: this.#pollMs,
+              });
+            } else {
+              this.#publish({ ...this.#lastGood, status: 'ready', stale: true, error, observedAt, pollMs: this.#pollMs });
+            }
+            return this.#snapshot;
+          }
+          const { devices, selected, binding, axes, display } = this.#applyList(listed.value);
+          let state = null;
+          let stateError = null;
+          if (selected !== null) {
+            const selectedChanged = selected.deviceId !== this.#selectedDeviceId;
+            if (selectedChanged || forceState || this.#state === null) {
+              let stateResult;
+              try {
+                stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId: selected.deviceId });
+              } catch (error) {
+                stateResult = { ok: false, error: { code: 'transport/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+              }
+              if (stateResult !== null && typeof stateResult === 'object' && stateResult.ok === true
+                && stateResult.value !== null && typeof stateResult.value === 'object'
+                && stateResult.value.deviceId === selected.deviceId) {
+                state = stateResult.value;
+                stateError = null;
+              } else if (stateResult !== null && typeof stateResult === 'object' && stateResult.ok !== true) {
+                stateError = failureOf(stateResult, 'device/query-failed');
+                state = selected.deviceId === this.#selectedDeviceId ? this.#state : null;
+              }
+            } else {
+              state = this.#state;
+            }
+          }
+          this.#selectedDeviceId = selected !== null && typeof selected.deviceId === 'string' ? selected.deviceId : null;
+          this.#state = state;
+          const stateAxes = state !== null && typeof state.axes === 'object' ? state.axes : axes;
+          const stateBinding = state !== null && typeof state.binding === 'string' ? state.binding : binding;
+          const stateDisplay = deviceDisplayStateOf(stateAxes, { binding: stateBinding, endpoints: selected?.endpoints });
+          const stale = deviceStaleOf(stateAxes, { binding: stateBinding });
+          const recent = state !== null && state.recent !== null && typeof state.recent === 'object' ? state.recent : null;
+          const lastObservedAt = deviceLastObservedAt(stateAxes);
+          const value = listed.value !== null && typeof listed.value === 'object' ? listed.value : {};
+          const next = Object.freeze({
+            ...EMPTY_DEVICE_STATUS,
+            status: 'ready',
+            devices,
+            selected,
+            selectedDeviceId: this.#selectedDeviceId,
+            state,
+            binding: stateBinding,
+            axes: stateAxes,
+            axisRows: deviceAxisRows(stateAxes),
+            displayState: stateDisplay.state,
+            conflict: stateDisplay.conflict,
+            recent,
+            stale,
+            capturedAt: Number.isFinite(value.capturedAt) ? value.capturedAt : null,
+            observedAt,
+            lastObservedAt,
+            error: stateError,
+            pollMs: this.#pollMs,
+          });
+          this.#lastGood = next;
+          this.#publish(next);
+          return this.#snapshot;
+        })();
+        try {
+          return await this.#inFlight;
+        } finally {
+          this.#inFlight = null;
+        }
+      };
+    }
+
+    /** 组合根/面板用的工厂（保持与其它模型一致的 `new` 面）。 */
+    function createDeviceStatusModel(options) {
+      return new DeviceStatusModel(options);
+    }
     // @client-src:end
 
 
@@ -25774,6 +26355,370 @@ window.__ModuleLoader__.load({
       });
     }
     // @client-src:end
+    // @client-src:ui/device-status
+    /**
+     * 紧凑设备状态摘要（阶段 4，item 104）。
+     *
+     * 纯渲染：不订阅、不发请求、不计算设备真相。输入是 `model/device-status-model` 的快照
+     * 加上面板已经拿到的会话日志行；输出是一段可折叠的摘要条。所有实时值都带来源/观测时间
+     * 或明确的「未知 / 未提供 / 未接入 / 未验证」。
+     *
+     * 渲染规则（设计与任务卡）：
+     * - 五类徽标只按模型里的单张映射表（`deviceDisplayStateOf`）显示，UI 不另算优先级；
+     * - 断线/过期时实时字段标「（已失效）」并保留最后观测时间；
+     * - 当前操作者/动作/阶段/进度/等待原因在批次 2 前一律「未提供」；
+     * - 最近验证「未验证（Host 无验证记录）」；外部编译 / IDE / 仪器「未接入」；
+     * - 证据只跳 Host 引用（`log`/`raw` 字节游标）；没有引用就显示「无法定位」，不猜位置。
+     */
+
+
+    const BINDING_LABEL_KEYS = Object.freeze({
+      confirmed: 'deviceBindingConfirmed',
+      candidate: 'deviceBindingCandidate',
+      ambiguous: 'deviceBindingAmbiguous',
+      offline: 'deviceBindingOffline',
+    });
+
+    const DISPLAY_LABEL_KEYS = Object.freeze({
+      'no-probe': 'deviceStateNoProbe',
+      'probe-only': 'deviceStateProbeOnly',
+      running: 'deviceStateRunning',
+      paused: 'deviceStatePaused',
+      disconnected: 'deviceStateDisconnected',
+      unknown: 'deviceStateUnknown',
+    });
+
+    /** 徽标颜色只作辅助：文字必须独立可读（灰度下也能分辨）。 */
+    const DISPLAY_TONE = Object.freeze({
+      'no-probe': 'neutral',
+      'probe-only': 'info',
+      running: 'ok',
+      paused: 'warn',
+      disconnected: 'danger',
+      unknown: 'neutral',
+    });
+
+    const BINDING_TONE = Object.freeze({
+      confirmed: 'ok',
+      candidate: 'warn',
+      ambiguous: 'danger',
+      offline: 'danger',
+    });
+
+    function bindingLabelOf(t, binding) {
+      const key = BINDING_LABEL_KEYS[binding];
+      return typeof key === 'string' ? t(key) : t('deviceBindingUnknown');
+    }
+
+    function displayStateLabelOf(t, state) {
+      const key = DISPLAY_LABEL_KEYS[state];
+      return typeof key === 'string' ? t(key) : t('deviceStateUnknown');
+    }
+
+    /** 绝对时间（本地时区）：最后观测不能只给相对时间。 */
+    function absoluteTimeText(value) {
+      const date = hostTimeDate(value);
+      if (date === null || Number.isNaN(date.getTime())) return null;
+      const pad = (number, length = 2) => String(number).padStart(length, '0');
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+        + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+    }
+
+    /** 一条轴的原值文案：`cpu=unknown(target-absent)`；缺原因时只写 `cpu=unknown`。 */
+    function axisTextOf(row) {
+      const name = typeof row?.name === 'string' ? row.name : '';
+      const value = typeof row?.value === 'string' ? row.value : 'unknown';
+      const reason = typeof row?.unavailableReason === 'string' && row.unavailableReason !== ''
+        ? `(${row.unavailableReason})`
+        : '';
+      return `${name}=${value}${reason}`;
+    }
+
+    /** 六轴原值的一行摘要（值为 Host 原样，不做归并）。 */
+    function axisSummaryText(rows) {
+      const list = Array.isArray(rows) ? rows : [];
+      return list.map(axisTextOf).join(' · ');
+    }
+
+    /** 一条轴的证据行：source / observedAt / validUntil / reason / 最后观测。 */
+    function axisEvidenceText(row) {
+      const parts = [];
+      parts.push(axisTextOf(row));
+      if (typeof row?.source === 'string' && row.source !== '') parts.push(`source=${row.source}`);
+      if (Number.isFinite(row?.observedAt)) parts.push(`observedAt=${absoluteTimeText(row.observedAt) ?? formatHostTime(row.observedAt, '—')}`);
+      if (Number.isFinite(row?.validUntil)) parts.push(`validUntil=${absoluteTimeText(row.validUntil) ?? formatHostTime(row.validUntil, '—')}`);
+      if (row?.lastObservation !== null && typeof row?.lastObservation === 'object'
+        && Number.isFinite(row.lastObservation.observedAt)) {
+        parts.push(`lastObservation=${absoluteTimeText(row.lastObservation.observedAt) ?? formatHostTime(row.lastObservation.observedAt, '—')}`);
+      }
+      return parts.join(' · ');
+    }
+
+    function badge(h, { label, tone, dataName, value }) {
+      return h('span', {
+        className: 'sh-device-badge',
+        'data-sh-device-badge': dataName,
+        'data-sh-device-tone': tone,
+        [dataName]: value,
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '4px',
+          padding: '1px 7px',
+          borderRadius: '999px',
+          border: '.5px solid var(--sh-border-3, var(--dsl-line-strong))',
+          font: 'var(--sh-font-12, 12px)',
+          whiteSpace: 'nowrap',
+        },
+      }, label);
+    }
+
+    function deviceStatusLine(h, key, children, data = {}) {
+      return h('div', {
+        key,
+        className: 'sh-device-status-line',
+        style: {
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'baseline',
+          gap: '6px 10px',
+          font: 'var(--sh-font-12, 12px)',
+          color: 'var(--sh-text-2, var(--dsl-text-2))',
+          minWidth: '0',
+        },
+        ...data,
+      }, ...children);
+    }
+
+    function feedbackNode(h, t, view) {
+      const feedback = view.recent !== null && typeof view.recent === 'object' && view.recent.feedback !== null
+        ? view.recent.feedback
+        : view.feedback;
+      const ref = view.recent !== null && typeof view.recent === 'object' && view.recent.evidenceRef !== null
+        ? view.recent.evidenceRef
+        : (view.evidenceRef ?? null);
+      if (feedback === null || typeof feedback !== 'object') {
+        return deviceStatusLine(h, 'feedback', [t('deviceNoFeedback')], {
+          'data-sh-device-feedback': 'none',
+        });
+      }
+      const time = Number.isFinite(feedback.hostTime) ? formatHostTime(feedback.hostTime, t('timeUnavailable')) : t('timeUnavailable');
+      const source = feedback.source === 'device' ? 'device' : t('deviceFeedbackUnknownSource');
+      const text = typeof feedback.text === 'string' ? feedback.text : '';
+      const staleTag = view.stale === true ? ` ${t('deviceStaleSuffix')}` : '';
+      return deviceStatusLine(h, 'feedback', [
+        h('span', { key: 'label' }, t('deviceRecentFeedback')),
+        h('span', { key: 'badge', className: 'sh-device-source', 'data-sh-device-feedback-source': feedback.source ?? 'unknown' },
+          `[${source}] ${time}${staleTag}`),
+        h('span', {
+          key: 'text',
+          className: 'sh-device-feedback-text',
+          title: text,
+          style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '52ch' },
+        }, text),
+        ref !== null && typeof ref === 'object'
+          ? h('span', {
+            key: 'evidence',
+            'data-sh-device-evidence': ref.kind,
+            title: `${ref.kind} · ${ref.sessionId ?? ''} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`,
+            style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
+          }, `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`)
+          : h('span', {
+            key: 'no-evidence',
+            'data-sh-device-evidence': 'missing',
+            style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
+          }, t('deviceEvidenceMissing')),
+        ref !== null && typeof ref === 'object' && typeof view.onOpenEvidence === 'function'
+          ? h('button', {
+            key: 'open',
+            type: 'button',
+            className: 'sh-btn',
+            'data-sh-device-evidence-open': ref.kind,
+            onClick: () => view.onOpenEvidence(ref),
+          }, ref.kind === 'log' ? t('deviceOpenInLog') : t('deviceOpenInHistory'))
+          : null,
+      ], { 'data-sh-device-feedback': 'present' });
+    }
+
+    /**
+     * 紧凑摘要条。`view` 为模型快照加上：
+     * - `feedback` / `evidenceRef`：面板从当前会话日志得来的兜底反馈（Host `recent` 优先）；
+     * - `onOpenEvidence(ref)` / `onRefresh()`：两个显式动作（打开现有日志/历史、重读投影）。
+     */
+    function renderDeviceStatusSummary(h, view, handlers = {}) {
+      const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
+      const source = view !== null && typeof view === 'object' ? view : {};
+      const status = typeof source.status === 'string' ? source.status : 'idle';
+      const refresh = typeof handlers.onRefresh === 'function' ? handlers.onRefresh : null;
+      const frame = (children, data = {}) => h('section', {
+        className: 'sh-device-status',
+        'data-sh-device-status': status,
+        'data-sh-device-stale': source.stale === true ? 'true' : 'false',
+        ...data,
+        style: {
+          flex: 'none',
+          display: 'grid',
+          gap: '4px',
+          padding: '8px 12px',
+          border: '.5px solid var(--sh-border-4, var(--dsl-line))',
+          borderRadius: 'var(--sh-radius-4, 10px)',
+          background: 'var(--sh-bg-2, var(--dsl-bg-elev))',
+          color: 'var(--sh-text-1, var(--dsl-text))',
+          minWidth: '0',
+        },
+      }, ...children);
+
+      if (status === 'idle' || status === 'loading') {
+        return frame([
+          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
+          h('span', { key: 'loading' }, t('deviceStatusLoading')),
+        ], { 'data-sh-device-empty': 'loading' });
+      }
+      if (status === 'unavailable') {
+        const error = source.error !== null && typeof source.error === 'object' ? source.error : {};
+        return frame([
+          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
+          h('span', { key: 'copy', 'data-sh-device-unavailable': error.code ?? 'unavailable' }, t('deviceStatusUnavailable')),
+          typeof error.code === 'string' && error.code !== ''
+            ? h('span', { key: 'code', style: { color: 'var(--sh-text-3, var(--dsl-text-3))' } }, `${error.code}${error.message ? `: ${error.message}` : ''}`)
+            : null,
+          refresh !== null
+            ? h('button', { key: 'retry', type: 'button', className: 'sh-btn', 'data-sh-device-refresh': 'true', onClick: refresh }, t('retry'))
+            : null,
+        ], { 'data-sh-device-unavailable': 'true' });
+      }
+
+      const selected = source.selected !== null && typeof source.selected === 'object' ? source.selected : null;
+      if (selected === null) {
+        return frame([
+          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
+          h('span', { key: 'empty', 'data-sh-device-empty': 'true' }, t('deviceStatusEmpty')),
+          refresh !== null
+            ? h('button', { key: 'refresh', type: 'button', className: 'sh-btn', 'data-sh-device-refresh': 'true', onClick: refresh }, t('retry'))
+            : null,
+        ]);
+      }
+
+      const binding = typeof source.binding === 'string' ? source.binding : null;
+      const displayState = typeof source.displayState === 'string' ? source.displayState : 'unknown';
+      const displayLabel = displayStateLabelOf(t, displayState);
+      const conflict = source.conflict === true;
+      const alias = typeof selected.alias === 'string' && selected.alias !== '' ? selected.alias : null;
+      const deviceId = typeof selected.deviceId === 'string' ? selected.deviceId : '';
+      const rows = Array.isArray(source.axisRows) ? source.axisRows : [];
+      const staleReason = rows.find((row) => typeof row.unavailableReason === 'string' && row.unavailableReason !== '')?.unavailableReason ?? null;
+      // 证据缺口是 Host 的账（droppedLines/连接丢帧），不是设备故障；单独成一句，不并入「异常」。
+      const droppedLines = Number.isFinite(source.droppedLines) ? Math.max(0, Math.round(source.droppedLines)) : 0;
+      const streamGapLines = Number.isFinite(source.streamGapLines) ? Math.max(0, Math.round(source.streamGapLines)) : 0;
+      const hasGap = droppedLines > 0 || streamGapLines > 0;
+      const interfaceRow = rows.find((row) => row.name === 'interface') ?? null;
+      // 无板夹具：轴来源以 `fixture` 开头时必须在画面上标注「夹具模拟」，不能当成实机结果。
+      const fixture = rows.some((row) => typeof row.source === 'string' && row.source.startsWith('fixture'));
+      const capturedAt = absoluteTimeText(source.capturedAt);
+      const lastObserved = absoluteTimeText(source.lastObservedAt);
+      const staleTag = source.stale === true ? t('deviceStaleSuffix') : '';
+
+      const onlineText = interfaceRow === null
+        ? t('deviceOnlineEvidence') + '：' + t('deviceUnknown')
+        : [
+          `${t('deviceOnlineEvidence')}：interface=${interfaceRow.value}`,
+          interfaceRow.unavailableReason !== null ? `(${interfaceRow.unavailableReason})` : null,
+          interfaceRow.source !== null ? `source=${interfaceRow.source}` : null,
+          Number.isFinite(interfaceRow.observedAt) ? `observedAt=${absoluteTimeText(interfaceRow.observedAt) ?? formatHostTime(interfaceRow.observedAt, '—')}` : null,
+          Number.isFinite(interfaceRow.validUntil) ? `validUntil=${absoluteTimeText(interfaceRow.validUntil) ?? formatHostTime(interfaceRow.validUntil, '—')}` : null,
+        ].filter((part) => part !== null).join(' · ');
+
+      return frame([
+        h('div', {
+          key: 'head',
+          className: 'sh-device-status-head',
+          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', minWidth: '0' },
+        },
+          h('span', { key: 'title', className: 'sh-device-status-title', 'data-sh-device-id': deviceId, style: { font: 'var(--sh-font-13-strong, 600 13px)' } },
+            `${t('deviceStatusHeading')} · ${alias ?? deviceId}`),
+          badge(h, {
+            label: binding === null ? t('deviceBindingUnknown') : bindingLabelOf(t, binding),
+            tone: BINDING_TONE[binding] ?? 'neutral',
+            dataName: 'data-sh-device-binding',
+            value: binding ?? 'unknown',
+          }),
+          badge(h, {
+            label: displayLabel,
+            tone: DISPLAY_TONE[displayState] ?? 'neutral',
+            dataName: 'data-sh-device-state',
+            value: displayState,
+          }),
+          conflict ? h('span', { key: 'conflict', 'data-sh-device-conflict': 'true', style: { color: 'var(--sh-danger, #e04a4a)' } }, t('deviceStateConflict')) : null,
+          fixture ? h('span', {
+            key: 'fixture',
+            className: 'sh-device-fixture',
+            'data-sh-device-fixture': 'true',
+            style: { color: 'var(--sh-warn, #e0a02a)' },
+          }, t('deviceFixtureTag')) : null,
+          source.stale === true
+            ? h('span', { key: 'stale', 'data-sh-device-stale-tag': 'true' }, `${t('deviceStaleSuffix')}${lastObserved !== null ? ` · ${t('deviceLastObserved')} ${lastObserved}` : ''}`)
+            : null,
+          capturedAt !== null
+            ? h('span', { key: 'captured', style: { color: 'var(--sh-text-3, var(--dsl-text-3))' } }, `${t('deviceCapturedAt')} ${capturedAt}`)
+            : null,
+          refresh !== null
+            ? h('button', {
+              key: 'refresh',
+              type: 'button',
+              className: 'sh-btn',
+              'data-sh-device-refresh': 'true',
+              onClick: refresh,
+            }, t('deviceRefresh'))
+            : null,
+        ),
+        deviceStatusLine(h, 'online', [onlineText], { 'data-sh-device-online': 'true' }),
+        deviceStatusLine(h, 'axes', [axisSummaryText(rows)], { 'data-sh-device-axes': 'true' }),
+        deviceStatusLine(h, 'operator', [
+          `${t('deviceOperator')} / ${t('deviceCurrentAction')} / ${t('devicePhase')} / ${t('deviceProgress')} / ${t('deviceWaitingReason')}：${t('deviceNotProvidedBatch2')}`,
+        ], { 'data-sh-device-operator': 'not-provided' }),
+        feedbackNode(h, t, { ...source, onOpenEvidence: handlers.onOpenEvidence }),
+        deviceStatusLine(h, 'verification', [
+          h('span', { key: 'label' }, `${t('deviceVerification')}：`),
+          h('span', { key: 'value', 'data-sh-device-verification': 'unverified' }, t('deviceUnverified')),
+          h('span', { key: 'exception-label' }, ` · ${t('deviceRecentException')}：`),
+          h('span', {
+            key: 'exception',
+            'data-sh-device-exception': source.error !== null && typeof source.error === 'object'
+              ? 'error'
+              : (source.stale === true ? 'stale' : (hasGap ? 'gap' : 'none')),
+          }, source.error !== null && typeof source.error === 'object' && typeof source.error.code === 'string'
+            ? source.error.code
+            : (source.stale === true
+              ? (binding === 'offline'
+                ? `${t('deviceStateDisconnected')}（binding=offline）`
+                : `${t('deviceStaleSuffix')}${staleReason !== null ? ` · ${staleReason}` : ''}`)
+              : (hasGap
+                ? `${t('deviceEvidenceGap')}：${droppedLines} 行 / ${streamGapLines} 连接丢帧`
+                : t('deviceNoException')))),
+        ]),
+        deviceStatusLine(h, 'external', [
+          `${t('deviceExternal')}：${t('deviceNotIntegrated')}`,
+        ], { 'data-sh-device-external': 'not-integrated' }),
+        h('details', { key: 'details', className: 'sh-device-status-details', 'data-sh-device-details': 'true' },
+          h('summary', { key: 'summary', style: { cursor: 'pointer', font: 'var(--sh-font-12, 12px)' } }, t('deviceExpandAxes')),
+          h('div', {
+            key: 'rows',
+            style: { display: 'grid', gap: '2px', paddingTop: '4px', font: 'var(--sh-font-12, 12px)', color: 'var(--sh-text-2, var(--dsl-text-2))' },
+          },
+            rows.map((row) => h('div', { key: row.name, 'data-sh-device-axis': row.name }, axisEvidenceText(row))),
+            source.selected !== null && typeof source.selected === 'object' && Array.isArray(source.selected.candidates)
+              ? h('div', { key: 'candidates', 'data-sh-device-candidates': String(source.selected.candidates.length) },
+                `${t('deviceCandidates')}：${source.selected.candidates.length}`)
+              : null,
+          ),
+        ),
+      ], {
+        'data-sh-device-id': deviceId,
+        'data-sh-device-binding': binding ?? 'unknown',
+        'data-sh-device-state': displayState,
+      });
+    }
+    // @client-src:end
     // @client-src:ui/panel
     // The workbench shell: rail, tab strip, terminal area, and the panel component.
     //
@@ -26299,6 +27244,65 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 阶段 4：壳侧设备状态模型（模块级一份，与树/退出面同样延迟创建）。
+     *
+     * 只读小型设备投影（`devices.list` / `devices.state`）；当前会话只用来做焦点选择与
+     * 日志兜底反馈，不参与绑定/状态结论。没有接缝就没有模型（DSH 形态不渲染摘要）。
+     */
+    let shellDeviceStatusModel = null;
+
+    function shellDeviceStatusOf(connectionSeam, logModel) {
+      if (shellDeviceStatusModel !== null) return shellDeviceStatusModel;
+      shellDeviceStatusModel = createDeviceStatusModel({
+        rpc: (action, params) => connectionSeam.rpc(action, params, {}),
+        getActiveSession: () => {
+          const snapshot = logModel.getSnapshot();
+          const activeId = snapshot !== null && typeof snapshot === 'object' ? snapshot.activeSessionId : null;
+          if (typeof activeId !== 'string' || activeId === '') return null;
+          const session = Array.isArray(snapshot.sessions)
+            ? snapshot.sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.id === activeId) ?? null
+            : null;
+          if (session === null) return null;
+          return {
+            id: session.id,
+            path: typeof session.path === 'string' ? session.path : '',
+            stableId: typeof session.stableId === 'string' ? session.stableId : '',
+          };
+        },
+      });
+      return shellDeviceStatusModel;
+    }
+
+    /**
+     * 证据跳转：只打开**现有**日志/历史面，不在摘要里重建查看器。
+     *
+     * - `log`：先切到该会话的现有日志标签（若开着），再用现有归档查看器打开对应目录；
+     * - `raw`：raw 没有独立 UI 查看器，打开现有历史浏览器（归档入口）；
+     * - 没有 Host 引用时由渲染层显示「无法定位」，这里不会被调用。
+     */
+    function openDeviceEvidence(ref, logModel) {
+      if (ref === null || typeof ref !== 'object') return;
+      const sessionId = typeof ref.sessionId === 'string' && ref.sessionId !== '' ? ref.sessionId : null;
+      if (sessionId === null) {
+        if (typeof logModel.openHistoryBrowser === 'function') logModel.openHistoryBrowser();
+        return;
+      }
+      if (typeof logModel.activateSession === 'function') logModel.activateSession(sessionId);
+      if (ref.kind === 'log' && typeof logModel.openLogViewer === 'function') {
+        void Promise.resolve(logModel.openLogViewer({
+          sessionId,
+          ...(typeof ref.directoryName === 'string' && ref.directoryName !== ''
+            ? { directoryName: ref.directoryName }
+            : {}),
+          title: sessionId,
+        })).catch(() => {});
+        return;
+      }
+      if (typeof logModel.openHistoryBrowser === 'function') logModel.openHistoryBrowser();
+    }
+
+
+    /**
      * U33 B1：壳侧栏树槽（`shell.sidebar.tree`）。壳模式下树不再画在会话页里，而是独立挂到
      * `#sh-tree-slot`；它共享总装的那条 `/events`，并消费 B3 的画面状态（骨架/只读）与
      * U26 的乐观 opening 行（先画后确认）。
@@ -26754,6 +27758,19 @@ window.__ModuleLoader__.load({
         : (shellTheme === null ? null : shellTheme.getSnapshot());
       const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
       const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
+      // 阶段 4：壳侧设备摘要。没有接缝就没有模型（DSH 形态不渲染）；模型只读小型设备投影。
+      const deviceStatusModel = shellSeam === null ? null : shellDeviceStatusOf(shellSeam, logModel);
+      const deviceStatusSnapshot = deviceStatusModel === null
+        ? null
+        : (useSync !== null
+          ? useSync(deviceStatusModel.subscribe, deviceStatusModel.getSnapshot)
+          : deviceStatusModel.getSnapshot());
+      // 摘要挂载即开始（打开时一次 + 2s 低频轮询），卸载即停；没有 useEffect 的测试宿主不启动。
+      useEffectSafe(() => {
+        if (deviceStatusModel === null) return undefined;
+        deviceStatusModel.start();
+        return () => deviceStatusModel.stop();
+      }, [deviceStatusModel]);
       // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
       const quittingModel = quittingSurface === null ? null : quittingSurface.model;
       const quittingSnapshot = useSync !== null && quittingModel !== null
@@ -26978,6 +27995,25 @@ window.__ModuleLoader__.load({
               t,
               onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
             }),
+          // 阶段 4：紧凑设备状态摘要（选中会话区域上方；只读、可折叠，不占工作区网格）。
+          deviceStatusSnapshot === null
+            ? null
+            : h('div', {
+              key: 'sh-device-status-slot',
+              className: 'sh-device-status-slot',
+              'data-sh-device-summary': 'true',
+            }, renderDeviceStatusSummary(h, {
+              ...deviceStatusSnapshot,
+              // UI 只在 Host 的 recent 缺位时用当前会话日志兜底；来源不明的行标「来源未验证」。
+              feedback: lastDeviceFeedbackOf(logSnapshot.lines),
+              // 证据缺口用 Host 的账（不走客户端第二本账）：droppedLines 真丢、streamGapLines 连接丢帧。
+              droppedLines: Number.isFinite(logSnapshot.droppedLines) ? logSnapshot.droppedLines : 0,
+              streamGapLines: Number.isFinite(logSnapshot.streamGapLines) ? logSnapshot.streamGapLines : 0,
+            }, {
+              t,
+              onRefresh: () => { void deviceStatusModel.refresh({ forceState: true }); },
+              onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
+            })),
           h('div', { className: workspaceClasses },
             // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
             // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。

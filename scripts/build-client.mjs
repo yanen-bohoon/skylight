@@ -122,6 +122,11 @@ export const CLIENT_REGIONS = Object.freeze([
     id: 'ui/shutdown',
     file: 'client-src/ui/shutdown.js',
   }),
+  // 阶段 4：紧凑设备状态摘要（纯渲染；模型在 model/device-status-model）。
+  Object.freeze({
+    id: 'ui/device-status',
+    file: 'client-src/ui/device-status.js',
+  }),
   Object.freeze({
     id: 'ui/panel',
     file: 'client-src/ui/panel.js',
@@ -159,6 +164,12 @@ export const CLIENT_REGIONS = Object.freeze([
   Object.freeze({
     id: 'host/protocol',
     file: 'host/protocol.js',
+  }),
+  // 阶段 4：壳只读设备动作名（devices.list / devices.state）。Host 的 F7 能力声明与
+  // 渲染层的设备状态模型读同一份名字；它是 L0 纯数据，不是公开动作表。
+  Object.freeze({
+    id: 'host/device-read-actions',
+    file: 'host/device-read-actions.js',
   }),
   Object.freeze({
     id: 'lib/transport',
@@ -209,6 +220,12 @@ export const CLIENT_REGIONS = Object.freeze([
   Object.freeze({
     id: 'model/port-list-model',
     file: 'client-src/model/port-list-model.js',
+  }),
+  // 阶段 4：壳侧设备状态的小投影模型（只读 devices.list / devices.state，2s 轮询）。
+  // 它读共享动作名与 L0 设备词汇（六轴/绑定），不 import 任何 Host 服务。
+  Object.freeze({
+    id: 'model/device-status-model',
+    file: 'client-src/model/device-status-model.js',
   }),
   Object.freeze({
     id: 'host/terminal-keys',

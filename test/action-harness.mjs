@@ -21,9 +21,14 @@ export const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (
  *   clients?: ClientRegistry,
  * }} [options]
  */
-export function actionHarness({ services = {}, bindings = {}, rootToken = ROOT_TOKEN, clients } = {}) {
+export function actionHarness({ services = {}, bindings = {}, rootToken = ROOT_TOKEN, clients, now } = {}) {
   const clientRegistry = clients ?? new ClientRegistry({ rootToken });
-  const dispatcher = createActionDispatcher({ clientRegistry, services, bindings });
+  const dispatcher = createActionDispatcher({
+    clientRegistry,
+    services,
+    bindings,
+    ...(typeof now === 'function' ? { now } : {}),
+  });
 
   /** 项目级令牌：`cli` 只作分类，读 `logs.*` / 串口动作与 mcp 同权。 */
   const tokenForProject = (projectKey, kind = 'cli') => {
@@ -41,8 +46,8 @@ export function actionHarness({ services = {}, bindings = {}, rootToken = ROOT_T
   );
 
   /**
-   * Host 内部动作（批次 1A `devices.*` / `runs.*`）：同一分派器、同一令牌/信封，
-   * 但不经过 `/rpc` 的公开动作表。
+   * Host 内部动作（批次 1A `runs.*`）：同一分派器、同一令牌/信封，但不经过 `/rpc`
+   * 的公开动作表。阶段 4 起 `devices.*` 不再走这里（见 `callShell`）。
    */
   const callInternal = (action, params = {}, options = {}) => dispatcher.dispatchInternal(
     {
@@ -53,5 +58,18 @@ export function actionHarness({ services = {}, bindings = {}, rootToken = ROOT_T
     { token: options.token ?? clientRegistry.rootToken },
   );
 
-  return { clients: clientRegistry, dispatcher, tokenForProject, call, callInternal };
+  /**
+   * 壳专用能力（阶段 4 `devices.list` / `devices.state`）：与 `/rpc` 的壳分派口同一
+   * 条管线。默认 root token + `client.kind:'shell'`；传项目令牌会得到 `host/unauthorized`。
+   */
+  const callShell = (action, params = {}, options = {}) => dispatcher.dispatchShell(
+    {
+      action,
+      params,
+      client: { kind: 'shell', pid: 1, ...(options.client ?? {}) },
+    },
+    { token: options.token ?? clientRegistry.rootToken },
+  );
+
+  return { clients: clientRegistry, dispatcher, tokenForProject, call, callInternal, callShell };
 }

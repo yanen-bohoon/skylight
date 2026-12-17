@@ -408,7 +408,15 @@ export function createHostServer({
       if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
         return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
       }
-      const result = await dispatcher.dispatch(body, {
+      // 阶段 4：壳专用能力（能力声明 entries: ['shell']）走同一条管线，但只有
+      // `dispatchShell` 认得它们；公开 41 动作与 /mcp 仍只走 `dispatch`。名字判断
+      // 只是选路，不是授权：令牌/身份/能力检查仍由 dispatchShell 里的分派器执行。
+      const shellAction = typeof body?.action === 'string'
+        && typeof dispatcher.handlesShell === 'function'
+        && dispatcher.handlesShell(body.action) === true
+        && typeof dispatcher.dispatchShell === 'function';
+      const run = shellAction ? dispatcher.dispatchShell : dispatcher.dispatch;
+      const result = await run.call(dispatcher, body, {
         token,
         operationId: operation.operationId,
         deadlineAt: operation.deadlineAt,

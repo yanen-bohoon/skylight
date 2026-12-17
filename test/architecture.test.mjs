@@ -65,6 +65,9 @@ const L0_MODULES = Object.freeze([
   // MCP v3 第一批：烧录参数表与行/在线事件投影，都是零依赖纯数据/纯函数。
   'host/flash-parameters.js',
   'host/serial-event.js',
+  // 阶段 4：壳只读设备动作名（devices.list / devices.state）。Host 的 F7 能力声明与
+  // 渲染层设备状态模型共读同一份名字；它不是公开 41 动作表。
+  'host/device-read-actions.js',
 ]);
 
 /**
@@ -82,6 +85,8 @@ const SHARED_KERNEL = Object.freeze([
   'host/stream-paths.js',
   // U23：传输接缝与壳桥接共读冻结常量（动作名/事件名/信封/端点），见 §2.1 §2.2。
   'host/protocol.js',
+  // 阶段 4：壳侧设备读取动作名与 Host 能力声明共读（L0 纯数据；不是公开动作表）。
+  'host/device-read-actions.js',
 ]);
 
 const toPosix = (value) => value.split(path.sep).join('/');
@@ -266,6 +271,8 @@ const NOT_A_REFERENCE = Object.freeze({
   'model/serial-log-history-store': new Set(['transport']),
   'model/serial-log-device-store': new Set(['transport']),
   'model/serial-log-model': new Set(['transport']),
+  // 阶段 4：设备模型里的 `transport` 只出现在既有错误码字面量 `transport/rpc-failed`。
+  'model/device-status-model': new Set(['transport']),
 });
 
 const KEYWORDS = new Set(('await async break case catch class const continue debugger default delete do else export ' +
