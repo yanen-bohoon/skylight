@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialPortTransport } from '../host/serial-transport.js';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
+import { actionHarness } from './action-harness.mjs';
 import {
   boot,
   byClass,
@@ -16,7 +16,7 @@ import {
 
 /**
  * 端到端：真 `SerialLogService` + 真 `SerialSession` + 真传输层（只有 OS 句柄是假的）
- * → 真 RPC handler → 真 `client.js` 面板。验收只认这里渲染出来的东西。
+ * → 真动作面 → 真 `client.js` 面板。验收只认这里渲染出来的东西。
  *
  * 评审看到的是：真路径上标题/正文根本没被用上（节点按 recovery 取文案），
  * 英文界面还会把 Host 的中文 message 贴出来。这两件事都在这个文件里钉住。
@@ -40,25 +40,26 @@ function hangingPort() {
 
 function createHost(transportFactory) {
   const service = new SerialLogService({ transportFactory });
-  const handler = createSerialLogRpcHandler({
-    service,
-    catalog: { list: async () => [] },
-    logger: { warn() {} },
-  });
-  return { service, handler };
+  // 面板的模型方言（`serialLog/session/*`）在壳里由 `host-service-map` 翻译成冻结动作；
+  // 这里用最小映射保持同一形状，宿主侧走真 dispatcher。会话开在默认项目（旧扁平 RPC
+  // 的默认作用域），所以模型也要拿到项目令牌，`session/list` 才会报回同一个 projectKey。
+  const harness = actionHarness({ services: { sessions: service } });
+  const token = harness.tokenForProject('uncategorized');
+  const call = (action, params) => harness.call(action, params, { token });
+  return { service, call };
 }
 
-function hostRouterOf(handler) {
+function hostRouterOf(call) {
   return makeRouter({
-    'serialLog/session/list': () => handler('session/list', {}, undefined, {}),
-    'serialLog/session/close': payload => handler('session/close', payload, undefined, {}),
+    'serialLog/session/list': () => call('sessions.list', {}),
+    'serialLog/session/close': payload => call('sessions.close', payload),
   });
 }
 
-/** 客户端与真实 Host 的 RPC 对上，然后打开一个会话（Host 侧）。 */
+/** 客户端与真实 Host 的动作面对上，然后打开一个会话（Host 侧）。 */
 async function bootWithHost(transportFactory) {
   const host = createHost(transportFactory);
-  const router = hostRouterOf(host.handler);
+  const router = hostRouterOf(host.call);
   const booted = await prepare(boot({ router }));
   const session = await host.service.open({ path: 'COM18', baudRate: 115200, channel: 'panel' });
   await booted.logModel.refreshSessions();

@@ -1,13 +1,12 @@
 /**
  * The parts of an operation result that every surface shares.
  *
- * Three surfaces expose `SerialLogService`: the Client RPC handler
- * (`host/rpc.js`), the four agent tools (`agent-tool`, `session-tool`,
- * `ssh-tool`, `flash-tool`), and the serial CLI bridge
- * (`host/serial-cli-bridge.js`, CONTEXT.md: 串口操作代理). Each one had grown
- * its own copy of the same predicates and projections, and the copies had
- * drifted: three different error-code allowlists meant the same service error
- * kept its code on one surface and lost it on another.
+ * Every surface that exposes `SerialLogService` shares this vocabulary: the
+ * action dispatcher (`host/actions.js`), the four agent tools (`agent-tool`,
+ * `session-tool`, `ssh-tool`, `flash-tool`), and the standalone CLI. Each one
+ * had grown its own copy of the same predicates and projections, and the copies
+ * had drifted: three different error-code allowlists meant the same service
+ * error kept its code on one surface and lost it on another.
  *
  * Argument parsing and action dispatch stay in each surface — those genuinely
  * differ. Only the shared vocabulary lives here.

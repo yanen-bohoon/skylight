@@ -134,7 +134,7 @@ test('.gitattributes 对产物与源码文本真实生效（text + eol=lf）', (
   const samples = [
     'client.js',
     'scripts/build-client.mjs',
-    'host/rpc.js',
+    'host/actions.js',
     'test/encoding.test.mjs',
     'README.md',
     'locale/en.json',

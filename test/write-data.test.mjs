@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeWriteData, MAX_WRITE_BYTES } from '../host/write-data.js';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry } from '../host/client-registry.js';
+import { actionHarness } from './action-harness.mjs';
 
 /**
  * 「data → 字节」的唯一解码器。
@@ -120,15 +120,23 @@ function entriesOf() {
   const cliWrite = [];
   const cliSshWrite = [];
 
-  const rpc = createSerialLogRpcHandler({
-    service: {
-      async write(sessionId, data) {
-        rpcWrite.push(data);
-        return { bytesWritten: data.length };
-      },
-      async writeTerminalInput(sessionId, data) {
-        sshInput.push(data);
-        return { bytesWritten: data.length };
+  // 旧扁平 RPC 的两个写端点已并入动作面：`serial.write` / `ssh.write`。
+  const { call } = actionHarness({
+    services: {
+      sessions: {
+        listSessions: () => [
+          { id: 's1', sessionType: 'serial', state: 'open' },
+          { id: 'ssh-1', sessionType: 'ssh', state: 'open' },
+        ],
+        async write(sessionId, data) {
+          rpcWrite.push(data);
+          return { bytesWritten: data.length };
+        },
+        async writeTerminalInput(sessionId, data) {
+          sshInput.push(data);
+          return { bytesWritten: data.length };
+        },
+        getSshTerminalSession: id => (id === 'ssh-1' ? { getInfo: () => ({ id }) } : null),
       },
     },
   });
@@ -153,10 +161,10 @@ function entriesOf() {
     cliSshWrite,
     /** 同一份 payload 依次过三个进程内入口（CLI 走 HTTP，见 bootCli）。 */
     async run(payload) {
-      const rpcSerial = await rpc('session/write', { sessionId: 's1', ...payload }, undefined, {});
-      const rpcSsh = await rpc('ssh/terminal/input', { sessionId: 'ssh-1', ...payload }, undefined, {});
+      const serial = await call('serial.write', { sessionId: 's1', ...payload });
+      const ssh = await call('ssh.write', { sessionId: 'ssh-1', ...payload });
       const toolResult = await tool.execute({ action: 'write', ...payload }, {});
-      return { rpcSerial, rpcSsh, toolResult };
+      return { serial, ssh, toolResult };
     },
   };
 }
@@ -215,19 +223,19 @@ test('write-data: 同一份 data 在四个入口解出同一份字节', async ()
     for (const entry of SHARED_CASES) {
       clearCaptures(entries);
 
-      const { rpcSerial, rpcSsh, toolResult } = await entries.run(entry.payload);
+      const { serial, ssh, toolResult } = await entries.run(entry.payload);
       const cliSerial = await cli.call({ action: 'write', sessionId: 's1', ...entry.payload });
       const cliSsh = await cli.call({ action: 'ssh-write', sessionId: 'ssh-1', ...entry.payload });
 
-      assert.equal(rpcSerial.ok, true, `session/write 拒绝了 ${entry.name}: ${JSON.stringify(rpcSerial)}`);
-      assert.equal(rpcSsh.ok, true, `ssh/terminal/input 拒绝了 ${entry.name}: ${JSON.stringify(rpcSsh)}`);
+      assert.equal(serial.ok, true, `serial.write 拒绝了 ${entry.name}: ${JSON.stringify(serial)}`);
+      assert.equal(ssh.ok, true, `ssh.write 拒绝了 ${entry.name}: ${JSON.stringify(ssh)}`);
       assert.equal(toolResult.ok, true, `serial_session 拒绝了 ${entry.name}: ${JSON.stringify(toolResult)}`);
       assert.equal(cliSerial.ok, true, `CLI write 拒绝了 ${entry.name}: ${JSON.stringify(cliSerial)}`);
       assert.equal(cliSsh.ok, true, `CLI ssh-write 拒绝了 ${entry.name}: ${JSON.stringify(cliSsh)}`);
 
       const seen = {
-        'session/write': entries.rpcWrite,
-        'ssh/terminal/input': entries.sshInput,
+        'serial.write': entries.rpcWrite,
+        'ssh.write': entries.sshInput,
         'serial_session write': entries.toolWrite,
         'CLI write': entries.cliWrite,
         'CLI ssh-write': entries.cliSshWrite,
@@ -248,13 +256,13 @@ test('write-data: 同一份非法 data 在四个入口同样被拒', async () =>
     for (const entry of SHARED_REJECTS) {
       clearCaptures(entries);
 
-      const { rpcSerial, rpcSsh, toolResult } = await entries.run(entry.payload);
+      const { serial, ssh, toolResult } = await entries.run(entry.payload);
       const cliSerial = await cli.call({ action: 'write', sessionId: 's1', ...entry.payload });
       const cliSsh = await cli.call({ action: 'ssh-write', sessionId: 'ssh-1', ...entry.payload });
 
       for (const [label, result] of Object.entries({
-        'session/write': rpcSerial,
-        'ssh/terminal/input': rpcSsh,
+        'serial.write': serial,
+        'ssh.write': ssh,
         'serial_session write': toolResult,
         'CLI write': cliSerial,
         'CLI ssh-write': cliSsh,
@@ -263,8 +271,8 @@ test('write-data: 同一份非法 data 在四个入口同样被拒', async () =>
         assert.equal(typeof result.error?.code, 'string', `${label} 的错误缺 code（${entry.name}）`);
       }
       for (const [label, captured] of Object.entries({
-        'session/write': entries.rpcWrite,
-        'ssh/terminal/input': entries.sshInput,
+        'serial.write': entries.rpcWrite,
+        'ssh.write': entries.sshInput,
         'serial_session write': entries.toolWrite,
         'CLI write': entries.cliWrite,
         'CLI ssh-write': entries.cliSshWrite,

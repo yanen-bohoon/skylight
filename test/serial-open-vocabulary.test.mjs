@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 import { SerialLogService } from '../host/serial-service.js';
@@ -8,10 +7,11 @@ import { SessionRegistry } from '../host/session-registry.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
+import { actionHarness } from './action-harness.mjs';
 
 /**
- * 打开串口只该有一套词汇：同一份入参在 RPC、Agent 工具、wait-online 建会话和
- * CLI 桥四个入口必须给出同样的接受/拒绝结论，拒绝时文案也必须是同一句。
+ * 打开串口只该有一套词汇：同一份入参在动作面、Agent 工具、wait-online 建会话和
+ * CLI 入口必须给出同样的接受/拒绝结论，拒绝时文案也必须是同一句。
  */
 
 const VALIDATION_CODE = 'session/validation-failed';
@@ -71,10 +71,11 @@ function outcome(result, options) {
   };
 }
 
-async function driveRpc(input) {
+async function driveHost(input) {
   const service = createFakeService();
-  const handler = createSerialLogRpcHandler({ service });
-  const result = await handler('session/open', input, undefined, {});
+  // 旧扁平 RPC 的 `session/open` 由冻结动作 `serial.open` 承载：同一份词汇表、同一个码。
+  const { call } = actionHarness({ services: { sessions: service } });
+  const result = await call('serial.open', input);
   return outcome(result, service.calls.at(-1));
 }
 
@@ -190,12 +191,18 @@ function rowsOf(matrix) {
   return rows;
 }
 
+/**
+ * 动作面在词汇表结论前加一个参数名前缀（`path：…`）。四入口比的是词汇表那一句，
+ * 所以只剥掉这一层入口自带的前缀，核心文案必须逐字相同。
+ */
+const vocabularyMessage = message => (typeof message === 'string' ? message.replace(/^[A-Za-z]+：/, '') : message);
+
 test('serial open: the same input gets the same verdict at all four entry points', async () => {
   {
     for (const row of rowsOf(FIELD_MATRIX)) {
       const label = `${row.field}/${row.variant}`;
       const results = {
-        rpc: await driveRpc(row.input),
+        host: await driveHost(row.input),
         toolOpen: await driveTool('open', row.input),
         waitOnline: await driveTool('wait-online', row.input),
         cli: await driveCli(row.input),
@@ -221,7 +228,7 @@ test('serial open: the same input gets the same verdict at all four entry points
 
       const codes = new Set(Object.values(results).map((result) => result.code));
       assert.deepEqual([...codes], [VALIDATION_CODE], `${label}: every entry keeps its own code family`);
-      const messages = new Set(Object.values(results).map((result) => result.message));
+      const messages = new Set(Object.values(results).map((result) => vocabularyMessage(result.message)));
       assert.equal(messages.size, 1, `${label}: one rejection sentence, got ${JSON.stringify([...messages])}`);
     }
   }
@@ -344,7 +351,7 @@ test('open: fallback name is COM3 #1 then COM3 #2 with no recycle', async () => 
 
 test('serial open: the agent tool now accepts full 7E1 framing', async () => {
   const input = { path: 'COM7', baudRate: 115200, dataBits: 7, parity: 'even', stopBits: 2 };
-  const rpc = await driveRpc(input);
+  const host = await driveHost(input);
   const toolOpen = await driveTool('open', input);
   const waitOnline = await driveTool('wait-online', {
     ...input,
@@ -353,7 +360,7 @@ test('serial open: the agent tool now accepts full 7E1 framing', async () => {
   });
   const cli = await driveCli(input);
 
-  for (const [name, result] of Object.entries({ rpc, toolOpen, waitOnline, cli })) {
+  for (const [name, result] of Object.entries({ host, toolOpen, waitOnline, cli })) {
     assert.equal(result.ok, true, `${name}: 7E1 must be accepted`);
     assert.equal(result.options.dataBits, 7, `${name}: dataBits`);
     assert.equal(result.options.parity, 'even', `${name}: parity`);

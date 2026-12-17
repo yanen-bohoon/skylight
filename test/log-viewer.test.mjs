@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { SerialLogArchive } from '../host/log-archive.js';
+import { actionHarness } from './action-harness.mjs';
 import {
   ArchiveViewerModel,
   MAX_VIEWER_BYTES,
@@ -56,6 +56,25 @@ async function settle() {
   for (let index = 0; index < 24; index += 1) {
     await new Promise(resolve => setTimeout(resolve, 0));
   }
+}
+
+/** 日志四个端点 → 冻结动作。作用域由令牌给（旧 handler 的 resolveCallerScope 已随扁平 RPC 删除）。 */
+const LOG_ACTION_OF = Object.freeze({
+  'logs/sessions': 'logs.sessions',
+  'logs/prune': 'logs.prune',
+  'logs/read': 'logs.read',
+  'logs/settings': 'logs.settings',
+});
+
+function logHandlerFor(archive, projectKey) {
+  const { call, tokenForProject } = actionHarness({
+    services: {
+      sessions: { open: async () => null, close: async () => true, listOpenSessionIds: () => [] },
+      logs: { archive },
+    },
+  });
+  const token = tokenForProject(projectKey);
+  return (endpoint, payload) => call(LOG_ACTION_OF[endpoint], payload, { token });
 }
 
 /**
@@ -179,12 +198,8 @@ test('item27 · 生效设置：logs/settings 只读给出 Host 真正在用的�
       // 是**真实生效值**，不是配置里写的那个数。
       drainTimeoutMs: 500,
     });
-    const handler = createSerialLogRpcHandler({
-      service: { open: async () => null, close: async () => true, listOpenSessionIds: () => [] },
-      logArchive: archive,
-      resolveCallerScope: () => 'proj-settings',
-    });
-    const result = await handler('logs/settings', {}, undefined, undefined);
+    const handler = logHandlerFor(archive, 'proj-settings');
+    const result = await handler('logs/settings', {});
     assert.equal(result.ok, true);
     assert.deepEqual(result.value.settings, {
       retentionDays: 1,
@@ -198,11 +213,8 @@ test('item27 · 生效设置：logs/settings 只读给出 Host 真正在用的�
     assert.equal(archive.drainTimeoutMs, 5000, 'drainTimeoutMs 也有实例 getter 了');
 
     // 归档不可用：如实失败，绝不回落到前端默认值。
-    const withoutArchive = createSerialLogRpcHandler({
-      service: { open: async () => null, close: async () => true },
-      resolveCallerScope: () => 'proj-settings',
-    });
-    const missing = await withoutArchive('logs/settings', {}, undefined, undefined);
+    const withoutArchive = logHandlerFor(undefined, 'proj-settings');
+    const missing = await withoutArchive('logs/settings', {});
     assert.equal(missing.ok, false);
     assert.equal(missing.error.code, 'session/log-archive-unavailable');
   } finally {
@@ -221,11 +233,7 @@ test('item27 · A4 真实链路：界面设 0 而 Host 构造值 3 时，5 天�
       records: [record(1)],
       closedAt: FIXED_NOW - 5 * DAY_MS,
     });
-    const handler = createSerialLogRpcHandler({
-      service: { open: async () => null, close: async () => true, listOpenSessionIds: () => [] },
-      logArchive: archive,
-      resolveCallerScope: () => 'proj-a4',
-    });
+    const handler = logHandlerFor(archive, 'proj-a4');
     // 界面设置：用户在设置里存了 0（不按天删）。
     const storage = memoryStorage();
     storage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ logRetentionDays: 0 }));
@@ -258,11 +266,7 @@ test('item27 · A4 真实链路：界面设 1 时只删超过 1 天的，2 天�
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, retentionDays: 30, compressOnClose: false });
     await seedSession(archive, { projectKey: 'proj-a4b', sessionId: 'two-days', records: [record(1)], closedAt: FIXED_NOW - 2 * DAY_MS });
     await seedSession(archive, { projectKey: 'proj-a4b', sessionId: 'today', records: [record(2)], closedAt: FIXED_NOW - 1000 });
-    const handler = createSerialLogRpcHandler({
-      service: { open: async () => null, close: async () => true, listOpenSessionIds: () => [] },
-      logArchive: archive,
-      resolveCallerScope: () => 'proj-a4b',
-    });
+    const handler = logHandlerFor(archive, 'proj-a4b');
     const storage = memoryStorage();
     storage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ logRetentionDays: 1 }));
     const { logModel } = await bootLogModel({ storage, handler });
@@ -293,11 +297,7 @@ test('item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 
     const fiveDays = await seedSession(archive, {
       projectKey: 'proj-a4-empty', sessionId: 'five-days', records: [record(1)], closedAt: FIXED_NOW - 5 * DAY_MS,
     });
-    const handler = createSerialLogRpcHandler({
-      service: { open: async () => null, close: async () => true, listOpenSessionIds: () => [] },
-      logArchive: archive,
-      resolveCallerScope: () => 'proj-a4-empty',
-    });
+    const handler = logHandlerFor(archive, 'proj-a4-empty');
     const storage = memoryStorage();
     const wire = [];
     const { logModel } = await bootLogModel({ storage, handler, wire });
@@ -348,11 +348,7 @@ test('item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值�
     const directory = tempDir('a4-cases');
     try {
       const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, retentionDays: 30, compressOnClose: false });
-      const handler = createSerialLogRpcHandler({
-        service: { open: async () => null, close: async () => true, listOpenSessionIds: () => [] },
-        logArchive: archive,
-        resolveCallerScope: () => 'proj-a4-cases',
-      });
+      const handler = logHandlerFor(archive, 'proj-a4-cases');
       const wire = [];
       const { logModel } = await bootLogModel({ storage: item.storage, handler, wire });
       try {
@@ -373,19 +369,17 @@ test('item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值�
   }
 });
 
-test('item27 · prune 失败（无会话上下文）如实进快照，不静默', async () => {
+test('item27 · prune 作用域冲突如实进快照，不静默', async () => {
   const directory = tempDir('prune-fail');
   try {
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
-    const handler = createSerialLogRpcHandler({
-      service: { open: async () => null, close: async () => true, listOpenSessionIds: () => [] },
-      logArchive: archive,
-      resolveCallerScope: () => null,
-    });
+    const handler = logHandlerFor(archive, 'proj-prune-fail');
     const browser = new HistoryBrowserModel({
       entries: () => [],
       viewer: new ArchiveViewerModel({ fetchSettings: async () => ({ ok: false, error: { code: 'session/log-archive-unavailable' } }) }),
-      pruneLogs: request => handler('logs/prune', request, undefined, undefined),
+      // 令牌绑定 proj-prune-fail，请求自称另一个项目：授权点当场拒成 session/scope-required
+      //（旧扁平 RPC 的「没有 dshSessionId」判据随 handler 一起删除）。
+      pruneLogs: request => handler('logs/prune', { ...request, projectKey: 'someone-elses-project' }),
     });
     const result = await browser.runPrune();
     assert.equal(result.ok, false);
@@ -694,7 +688,7 @@ test('item27 · 逐目录删除原因照抄 Host：4 目录混合（保留 + 容
   assert.equal(second.archiveStatusOf('never-seen', 'never-seen').state, 'unrecorded', '没记录的说「无记录」');
 });
 
-test('item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档）', async () => {
+test('item27 · 动作面链路：logs.prune 的 removed 逐目录透传到前端（真实 dispatcher + 真实归档）', async () => {
   const directory = tempDir('removed-rpc');
   try {
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, retentionDays: 30, compressOnClose: false });
@@ -719,16 +713,12 @@ test('item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（�
     const capacityArchive = new SerialLogArchive({
       directory, now: () => FIXED_NOW, retentionDays: 30, maxProjectBytes, compressOnClose: false,
     });
-    const handler = createSerialLogRpcHandler({
-      service: { open: async () => null, close: async () => true, listOpenSessionIds: () => [] },
-      logArchive: capacityArchive,
-      resolveCallerScope: () => projectKey,
-    });
+    const handler = logHandlerFor(capacityArchive, projectKey);
     const withScope = payload => ({ dshSessionId: 'ds-a4', ...payload });
     const browser = new HistoryBrowserModel({
       entries: () => [],
-      listLogSessions: payload => handler('logs/sessions', withScope(payload), undefined, undefined),
-      pruneLogs: payload => handler('logs/prune', withScope(payload), undefined, undefined),
+      listLogSessions: payload => handler('logs/sessions', withScope(payload)),
+      pruneLogs: payload => handler('logs/prune', withScope(payload)),
       readRetentionDays: () => 3,
       deletedLedger: new SerialLogDeletedLedger(memoryStorage()),
       now: () => FIXED_NOW,
@@ -738,11 +728,11 @@ test('item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（�
     await settle();
     assert.equal(summary.ok, true);
     assert.equal(summary.deleted, 3);
-    assert.equal(summary.deleted, summary.removed.length, 'RPC 之后 deleted 与 removed.length 仍自洽');
+    assert.equal(summary.deleted, summary.removed.length, '动作面之后 deleted 与 removed.length 仍自洽');
     assert.deepEqual(
       Object.fromEntries(summary.removed.map(item => [item.directoryName, item.reason])),
       { 'crash-old': 'crash-residue', 'ret-5d': 'retention', 'cap-1d': 'capacity' },
-      'RPC 不许把 removed 丢掉',
+      '动作面不许把 removed 丢掉',
     );
     assert.deepEqual(
       Object.fromEntries(['crash-old', 'ret-5d', 'cap-1d'].map(name => [name, browser.archiveStatusOf(name, name).reason])),

@@ -14,13 +14,13 @@ import {
   sessionStats,
   snapshotOf,
 } from '../host/operation-result.js';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
+import { actionHarness } from './action-harness.mjs';
 
 test('operationErrorMessage: the close timeout carries user-facing copy, other codes stay raw', () => {
   const timeout = Object.assign(new Error('Serial port close timed out; the operating system still holds the handle'), {
@@ -89,16 +89,19 @@ test('SSH_TERMINAL_CODE_FAMILIES: 保留/丢弃的判断与 RPC 里那四段内�
   }
 });
 
-test('SSH_TERMINAL_CODE_FAMILIES: ssh 终端路由把会话层与传输层的码都原样交给调用方', async () => {
+test('SSH_TERMINAL_CODE_FAMILIES: ssh 终端动作把会话层与传输层的码都原样交给调用方', async () => {
   for (const code of ['session/closed', 'ssh/auth-failed']) {
-    const handler = createSerialLogRpcHandler({
-      service: {
-        async writeTerminalInput() {
-          throw Object.assign(new Error(`boom ${code}`), { code });
+    const { call } = actionHarness({
+      services: {
+        sessions: {
+          getSshTerminalSession: id => ({ getInfo: () => ({ id, transport: 'ssh' }) }),
+          async writeTerminalInput() {
+            throw Object.assign(new Error(`boom ${code}`), { code });
+          },
         },
       },
     });
-    const result = await handler('ssh/terminal/input', { sessionId: 'ssh-terminal-1', data: 'x' }, undefined, {});
+    const result = await call('ssh.write', { sessionId: 'ssh-terminal-1', data: 'x' });
     assert.equal(result.ok, false, code);
     assert.equal(result.error.code, code);
   }

@@ -162,7 +162,7 @@ args = [
 
 ### 后台脚本
 
-`scripts/serial-cli.mjs` 通过 `127.0.0.1` 上带 token 的本地 JSON-RPC 代理执行操作，适合 Agent 的后台脚本，不产生聊天通知：
+`scripts/serial-cli.mjs` 通过独立主机的动作面（`POST /rpc`，`x-skylight-token` 保护）执行操作，适合 Agent 的后台脚本，不产生聊天通知：
 
 ```text
 status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
@@ -198,7 +198,7 @@ status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
 退出码 3 时 stdout 只有一行：
 
 ```json
-{"ok":false,"error":"host-not-running","action":"status","prompt":"Agent 想用 Skylight（status），但桌面端宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 node \"...\\scripts\\serial-cli.mjs\" host open --app desktop；不要自己决定启动。","canLaunch":["desktop"],"launchCommand":"node \"...\\scripts\\serial-cli.mjs\" host open --app desktop"}
+{"ok":false,"error":"host-not-running","action":"status","prompt":"Agent 想用 Skylight（status），但宿主没在运行。请先把这件事告诉 owner 并等他同意，同意后才执行 node \"...\\scripts\\serial-cli.mjs\" host open；不要自己决定启动。","canLaunch":["desktop"],"launchCommand":"node \"...\\scripts\\serial-cli.mjs\" host open"}
 ```
 
 `launchCommand` 是绝对路径（`fileURLToPath` 算出来的），Agent 的 cwd 不在仓库根也能直接执行。
@@ -207,13 +207,13 @@ status  open  ssh-open  ssh-write  ssh-exec  close  read  write  tail  flash
 
 ```text
 host status                                      宿主在不在（两种结果都是退出码 0）
-host open [--app desktop] [--wait 秒]            不在就启动，并等这一次启动写出的、/health 确认活着的接头文件（默认等 60 秒）
+host open [--wait 秒]                             不在就启动，并等这一次启动写出的、/health 确认活着的接头文件（默认等 60 秒）；`--app desktop` 仍被接受（旧脚本兼容），但没有别的取值
 host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启动要显式 --yes
 ```
 
 `host remember` 不带 `--yes` 只记路径、仍然每次先问；带 `--yes` 才写 `askBeforeLaunch:false`（此后宿主没开就静默启动，只在 stderr 留一行说明），所以 `--yes` 只在 owner 明确说过「以后不用问」时才许带。`--ask always` 改回每次都问。`--path` 必须指向已存在、CLI 能启动的类型（`.exe`/`.cmd`/`.bat`/`.mjs`/`.js`），否则退出码 64，绝不写一条「记住了但用不了」的偏好。
 
-**`host open` 现在拉的是哪个宿主（现状口径）**：仍然是 **DSH 桌面端**（CLI 宿主切换是后续卡片，不在本次改名范围），`--app` 只有 `desktop` 一个取值，可执行文件按「偏好 `appPath` → `DSH_SERIAL_APP_PATH` → 卸载项 → 开始菜单」逐级找。独立主机的启动实现已经落在 `app/launch.mjs`（壳与 stdio 代理都走它），但 CLI 还没改指过来——在它落地之前，`host open` 不会拉起 `app/main.mjs`，`launchCommand` 里也不会出现它。
+**`host open` 拉的是哪个宿主**：**Skylight 独立主机 `app/main.mjs`**（以当前 Node 加 `--shell=auto` 启动，与 stdio 代理同一条路）。可执行文件按「`DSH_SERIAL_CLI_LAUNCHER` 替身 → 记住的 `appPath` → `DSH_SERIAL_APP_PATH` → 默认 `app/main.mjs`」逐级找；不再探测或拉起已退役的 DSH 桌面端。
 
 记住的选择写在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；旧位置 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 在首次启动时自动迁移，新位置已存在时不覆盖，rename 失败时退化为复制并保留旧文件），里面只有 app / appPath / askBeforeLaunch / 时间，没有 token、没有 URL。
 
@@ -255,7 +255,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 后四条是老宿主与沙箱环境留下的：工人进程的 `TEMP` 被重定向到会话私有目录，老宿主写在未重定向的用户 Temp 里。**启动宿主时 CLI 仍会把 `TEMP`/`TMP` 还原成 `%LOCALAPPDATA%\Temp` 再传给它**，这样即使被拉起来的是老版本宿主，文件也落在别的会话看得见的地方。
 
-可执行文件**逐级**找：偏好里的 `appPath` → `DSH_SERIAL_APP_PATH` → 卸载项的 `DisplayIcon` → 开始菜单里名字含 `DeepSeek Harness` 的快捷方式；显式路径失效也继续往下试，全都不中才报 `not-found`，`tried` 里同时列出试过的具体路径与探测位置（`registry:` / `start-menu:` / `platform:` 前缀）。测试和高级用户用 `DSH_SERIAL_CLI_LAUNCHER` 指向替身，避免真的弹出桌面端。
+可执行文件**逐级**找：`DSH_SERIAL_CLI_LAUNCHER` 替身 → 记住的 `appPath` → `DSH_SERIAL_APP_PATH` → 默认 `app/main.mjs`；显式路径失效也继续往下试，全都不中才报 `not-found`，`tried` 里列出试过的具体路径。测试和高级用户用 `DSH_SERIAL_CLI_LAUNCHER` 指向替身，避免真的拉起主机。
 
 ## 项目隔离
 
@@ -343,7 +343,7 @@ Host 在 `bufferedAmount > 8 MiB` 时为保护自己而丢弃**除快照外**的
 ### 阈值与两条取舍
 
 - **阈值 8 MiB 默认不动**。它对应的是「消费者长时间停摆」而不是慢一拍：0.65 MB/s 要约 13 s 才触顶、2.7 MB/s 约 3.1 s、消费者 0.4 MB/s 时约 33 s；8 MiB ≈ 32 个满帧（2000 行 / 256 KB），按 33 ms 合帧也只够约 1 s 的满帧量，实测的小帧（242 行 × 80 字符）从触顶到恢复约 2 s——已是最小可用缓冲，再调小会把一次长重绘误判成停摆，调大只是让 Host 多占内存。**要改由 owner 定**，这里只给数据。
-- **丢 `state` 帧不重放，但不再假装无事**：2 s 的 `serialLog/session/list` 轮询只兜底 `state` 本身，不兜底被丢帧里的 `message`/`code`（串口的 list 条目不携带 error）。所以客户端用 `streamDroppedFrames` 增量识别「有非计数帧被丢」，并在丢行提示里明写「状态与错误原因可能不同步」；一帧完整 `state` 到达即解除。这样不扩 RPC 契约，也不用猜状态。`event`/`dropped` 帧同样不占 `streamSeq`，丢它们不会误报缺口。
+- **丢 `state` 帧不重放，但不再假装无事**：2 s 的 `sessions.list` 轮询只兜底 `state` 本身，不兜底被丢帧里的 `message`/`code`（串口的 list 条目不携带 error）。所以客户端用 `streamDroppedFrames` 增量识别「有非计数帧被丢」，并在丢行提示里明写「状态与错误原因可能不同步」；一帧完整 `state` 到达即解除。这样不扩 RPC 契约，也不用猜状态。`event`/`dropped` 帧同样不占 `streamSeq`，丢它们不会误报缺口。
 
 
 ## 安装与启动
@@ -432,12 +432,12 @@ node mcp/proxy.mjs
 | `logMaxProjectBytes` | `DSH_SERIAL_LOG_MAX_PROJECT_BYTES`（也认 `DSH_SERIAL_LOG_PROJECT_MAX_BYTES`） | `2147483648`（**2 GiB**） | 每项目容量上限。与「3 天」**两层同时生效、谁先触发谁删**；`0` = 关掉容量这一层 |
 | `logFsyncIntervalMs` | `DSH_SERIAL_LOG_FSYNC_INTERVAL_MS` | `1000` | fsync 间隔（200..5000 ms）⇒ **崩溃最多丢最近 1 秒**。**0 不是「关掉 fsync」**，会被当成默认值并告警 |
 | `logCompressOnClose` | `DSH_SERIAL_LOG_COMPRESS_ON_CLOSE` | `true` | 会话关闭后把 `lines.ndjson` 压成 `lines.ndjson.gz`（实测约 11.8×，容量压力主要靠它降） |
-| `logPruneIntervalMs` | `DSH_SERIAL_LOG_PRUNE_INTERVAL_MS` | `3600000` | 定时清理间隔（按小时级；最低 1 分钟）。每次只打一行汇总日志。打开面板时还会有一次（item 27 的查看器调 `serialLog/logs/prune`） |
+| `logPruneIntervalMs` | `DSH_SERIAL_LOG_PRUNE_INTERVAL_MS` | `3600000` | 定时清理间隔（按小时级；最低 1 分钟）。每次只打一行汇总日志。打开面板时还会有一次（item 27 的查看器调 `logs.prune`） |
 | `logDrainTimeoutMs` | `DSH_SERIAL_LOG_DRAIN_TIMEOUT_MS` | `5000` | `close()`/`flush()` 等写队列排空的上限；超时**如实报 `logs/drain-timeout`** 并把没写成的行记进丢失数（不许假装写完、不许让「断开」永远转圈） |
 | `rawEnabled` | `DSH_SERIAL_RAW_ENABLED` | `1`（开） | 原始 RX 字节落盘总开关（owner 裁定默认开）。只有 `0` 关闭；其它非法值告警后按开处理 |
 | `rawMaxBytesPerSession` | `DSH_SERIAL_RAW_MAX_BYTES_PER_SESSION` | `268435456`（**256 MiB**） | 每会话 raw 字节上限。到顶只写放得下的前缀，余下计入 `lostBytes`/`gaps` 并置 `truncated:true`，文本日志继续写。项目总容量仍由 `logMaxProjectBytes` 统一约束（raw 与文本同目录、一起计） |
 
-- **位置与格式**：`%LOCALAPPDATA%\skylight\logs/<项目 key 的 sha256 前 16 位>/<sessionId>/`（设置 `SKYLIGHT_HOME` 时为 `$SKYLIGHT_HOME/logs/`；其它平台为 `$XDG_STATE_HOME/skylight/logs` 或 `~/.local/state/skylight/logs`；首次启动从旧 `~/.dsh/storages/io-workbench/logs` 一次性迁移），`lines.ndjson` 一行一条 `{"t":毫秒,"s":"rx|tx|flash|sys","x":"该行文本\n"}`，`meta.json` 记 `sessionId/kind/path/baudRate/createdAt/closedAt`。收尾压缩后是 `lines.ndjson.gz` + `lines.ndjson.gz.index.json`（分段索引，供分页读随机定位），读取接口（`serialLog/logs/read`）对两种文件透明。
+- **位置与格式**：`%LOCALAPPDATA%\skylight\logs/<项目 key 的 sha256 前 16 位>/<sessionId>/`（设置 `SKYLIGHT_HOME` 时为 `$SKYLIGHT_HOME/logs/`；其它平台为 `$XDG_STATE_HOME/skylight/logs` 或 `~/.local/state/skylight/logs`；首次启动从旧 `~/.dsh/storages/io-workbench/logs` 一次性迁移），`lines.ndjson` 一行一条 `{"t":毫秒,"s":"rx|tx|flash|sys","x":"该行文本\n"}`，`meta.json` 记 `sessionId/kind/path/baudRate/createdAt/closedAt`。收尾压缩后是 `lines.ndjson.gz` + `lines.ndjson.gz.index.json`（分段索引，供分页读随机定位），读取接口（`logs.read`）对两种文件透明。
 - **原始字节同目录、独立管线**：`raw.bin` 只追加**未解码/未换行/未截断的 RX chunk**（TX、烧录输出、workflow 行都不进），`raw.index.ndjson` 一行一批 `{"t":毫秒,"o":逻辑流偏移,"f":文件偏移,"l":字节数}`，`raw.meta.json` 记 `{version:1,sessionId,enabled,streamBytes,persistedBytes,lostBytes,lostChunks,gaps,truncated?,repairedBytes?,createdAt,updatedAt,closedAt?}`。raw 不压缩、不做会话内轮转；`streamOffset` 是**逻辑 RX 流偏移（含丢失字节）**，`fileOffset` 是 `raw.bin` 内偏移，无丢失时两者相等。崩溃后首次打开会丢弃尾部坏索引行、校验 `f+l <= raw.bin 大小`、把未索引尾部截掉并累计到 `repairedBytes`，再重算计数（`logs/raw-not-found`/`logs/read-failed` 只在确实读不到时出现）。
 - **raw 的丢失与回压**：raw 队列与行队列**各有独立回压令牌**（`raw-persist`），越过高水位按住串口读、排空到低水位再放开，任何一条没排空都保持按住。队列 8 MiB 硬上限、每会话上限、打开/写失败、以及驱动侧回压丢读（复用 `read-paused-overflow` 的估计）都计入 `lostBytes`/`lostChunks` 并合并成连续 `gaps`（`{streamOffset,bytes}`）；到每会话上限置 `truncated:true`，**文本日志照常继续**。raw 打开/写失败只让 raw 不可用（`serial_read.raw.available:false`，`serial_raw_read` 返回 `logs/raw-unavailable`），绝不让会话打开失败、绝不影响文本日志、绝不往文本日志里注入错误行。
 - **崩溃最多丢最近 1 秒**：fsync 默认每 1 秒一次，断电/被杀时最坏丢最近 1 秒的行（115200 约 25 KB、1 Mbaud 约 216 KB）。关闭会话时会先排空写队列、再 fsync、再关文件；排空有 5 秒上限（`logDrainTimeoutMs`），超时如实报失败。崩溃窗口内丢的行**既不在文件里、也不在任何计数里**（进程都没了，没人记账）——这一点必须知道。会话诊断里的 `persistence.crashWindowMs`（= fsync 间隔）就是这句话的机器可读版本。
@@ -446,9 +446,9 @@ node mcp/proxy.mjs
 - **`dryRun` 口径（相对旧版的明确变化）**：`dryRun:true` 时 `deleted` 现在把**容量淘汰候选**也算进去（只报不删），与 `removed.length` 一致；旧版本 dryRun 只把保留期到期/崩溃残留算进 `deleted`、不含容量候选。真删时两种口径本来就一致；如果下游把 dryRun 的 `deleted` 当「严格会删掉的数量」用，请按本句更新预期。
 - **只清理能确认是自己创建的东西**：`meta.closedAt` 非空的目录才按天清理；`closedAt` 为空（崩溃）的要目录 mtime 早于 `max(days, 1 天)` 才当崩溃会话清理。活动判据是写者租约（`.writing` 的 pid + 2 秒心跳，6 秒不刷新即失效），**不是目录 mtime**。
 - **高码率下的物理边界**：写队列 256 KiB 越线会按住串口读，能吸收的字节上限由 `host/read-backpressure.js` 的 68 KiB 驱动缓冲决定，即**安全窗口 = 68 KiB ÷ 码率（baud/10）**：1 Mbaud 约 **0.70 秒**、921600 约 0.76 秒、115200 约 6.04 秒；把写队列攒满 256 KiB 的时间也算进去，1 Mbaud 下磁盘卡顿约 3.3 秒才会撞到安全窗口上限。到点会**先放行一个窗口再告警**（`read-paused-overflow`，文案写明「已先放行、此后分批放行」），因此长停摆不再把「可恢复的闸门丢帧」换成「不可恢复的驱动侧丢字节」——真丢只发生在计时器比窗口迟到的那几毫秒里（旧口径只按到点那一刻算，长停摆会把丢字节少报 2~3 个数量级）。注意 100 ms 放行只是把「无限期按住」换成「分批让路」，消费者一直不读时发送缓冲照样会涨：5 Mbaud 约 17.7 秒、921600 约 93 秒、115200 约 12 分钟顶到 8 MiB 兜底闸门（此后丢的是**已记账的帧**，不是设备侧字节）；而且「放行 100 ms」的依据只在 Windows + serialport→Duplex 上量过（`resume()` 到首个 `data` 回调是个位数毫秒），跨平台要自己量这个指标。回压也按不住时（传输层不支持暂停）写队列有 **8 MiB 硬上限**，到顶后新行明确拒绝并计入 `linesLost`、发一次 `logs/queue-overflow`，绝不无限涨内存。
-- **分页读契约**（`serialLog/logs/read`）：`{ bytes, eof, badLines, nextOffsetBytes }`。一页只含**完整行**（`maxBytes` 比一行小时自动放大到那一行），`bytes` 是 base64；撕裂写留下的坏行（有换行但 JSON 非法）会被**跳过并计入 `badLines`**，前后行照常返回；下一页起点用 `nextOffsetBytes`，不要用 `bytes.length`。
+- **分页读契约**（`logs.read`）：`{ bytes, eof, badLines, nextOffsetBytes }`。一页只含**完整行**（`maxBytes` 比一行小时自动放大到那一行），`bytes` 是 base64；撕裂写留下的坏行（有换行但 JSON 非法）会被**跳过并计入 `badLines`**，前后行照常返回；下一页起点用 `nextOffsetBytes`，不要用 `bytes.length`。
 - **`serial_raw_read` 的读取与安全边界**：按 `raw.bin` 的**文件偏移**分页（`byteOffset`/`maxBytes`，一页最多 1 MiB），活跃与已关闭会话走同一条项目作用域解析：项目 key 先哈希成目录名，再对会话目录与 `raw.bin` 做 realpath + 「必须是项目目录的直接子项」校验。`sessionId` 必须先过安全目录名校验（拒绝 `..`、`/`、`\`、空名）；`raw.bin` 若是符号链接/junction 或不是普通文件，按 `logs/raw-not-found` 处理，**绝不顺着链接读项目外**。默认/base64 响应与所有错误消息只含不透明 `fileRef`（`raw://<sessionId>/raw.bin`）与会话内的偏移/计数，不含宿主绝对路径、日志根或目录名；只有显式 `mode:"file"` 才返回该会话三个固定文件的 `paths`（`rawBin`/`rawIndex`/`rawMeta`，供本地 agent 直接读，MCP 载荷零字节）。跨项目一律 `session/not-found`；请求里没有客户端可传的路径字段。
-- **权限边界**：`serialLog/logs/prune` 与 `serialLog/logs/read` **只认 Host 从 `dshSessionId` 推出的项目**。没带会话上下文 → `session/scope-required`；payload 里的 `projectKey` 与派生值不一致 → `session/validation-failed`（伪造的 key 一个字节也读不到、一个目录也删不掉）。
+- **权限边界**：`logs.prune` 与 `logs.read` 的项目作用域**只由令牌给**（项目级令牌只能清/读绑定项目；root 未指定项目时落 `uncategorized`）。payload 里的 `projectKey` 只是提示：与令牌绑定值不一致 → `session/scope-required`（伪造的 key 一个字节也读不到、一个目录也删不掉）。
 - **统计口径**：`acceptedLines`（已入队）/ `persistedLines`（已写进文件）/ `durableLines`（已 fsync）三个数分开；只有第三个能叫「已经持久化」。`linesLost = (accepted − persisted) + rejected`。
 - **`queue-overflow` 里的 `lostLines` 是快照，不是总账**：写队列到 8 MiB 时只告警一次，那一行里的 `lostLines` 是「截至那一刻」的数；写入器随后仍在拒行（实测告警里 80000、最终 160000）。任何「一共丢了多少」的展示都必须取最终汇总（prune 汇总 + `persistence.lostLines`），不许拿告警里的数当总数。
 - **`MIN_DRAIN_TIMEOUT_MS = 1000` 是静默钳位**：`logDrainTimeoutMs` 传小于 1000 或大于 30000 的值会**整段退回默认 5000**（不是钳到边界）。想用 500 ms 快速造超时的验收脚本会实际等 5 秒。
@@ -456,11 +456,11 @@ node mcp/proxy.mjs
 
 ### 界面侧消费（item 27）
 
-- **生效设置只从 Host 读**：`serialLog/logs/settings`（只读，无参数）返回 `{ settings: { retentionDays, fsyncIntervalMs, maxProjectBytes, compressOnClose, pruneIntervalMs, drainTimeoutMs } }`，值就是 Host 构造归档时真正生效的那份。设置面板里「Host 生效值」、查看器里「保留 N 天」都来自这里；**读不到就写「读不到」，绝不显示前端默认值**（输入框里是用户自己存的值，未设置时为空）。`SerialLogArchive` 另有 `settings` 与 `drainTimeoutMs` 两个只读 getter。
-- **会话目录列表**：`serialLog/logs/sessions` 列出本项目目录下的每个会话目录（`sessionId` / `directoryName` / `directoryIndex` / `fileKind` / `bytes` / `createdAt` / `closedAt`）。同名会话重启产生的 `~2`…`~11` 目录**各自一条**，历史列表分别显示、分别可打开——只按 sessionId 合并会把旧的那份藏起来。
+- **生效设置只从 Host 读**：`logs.settings`（只读，无参数）返回 `{ settings: { retentionDays, fsyncIntervalMs, maxProjectBytes, compressOnClose, pruneIntervalMs, drainTimeoutMs } }`，值就是 Host 构造归档时真正生效的那份。设置面板里「Host 生效值」、查看器里「保留 N 天」都来自这里；**读不到就写「读不到」，绝不显示前端默认值**（输入框里是用户自己存的值，未设置时为空）。`SerialLogArchive` 另有 `settings` 与 `drainTimeoutMs` 两个只读 getter。
+- **会话目录列表**：`logs.sessions` 列出本项目目录下的每个会话目录（`sessionId` / `directoryName` / `directoryIndex` / `fileKind` / `bytes` / `createdAt` / `closedAt`）。同名会话重启产生的 `~2`…`~11` 目录**各自一条**，历史列表分别显示、分别可打开——只按 sessionId 合并会把旧的那份藏起来。
 - **落盘状态四态**：`有文件`（Host 报了 `fileKind`）、`无文件`（目录在但没有日志文件）、`已删除`（Host 里没有、但**持久化删除台账**里有记录，并带原因：保留期到期 / 容量超限淘汰 / 崩溃残留清理 / 原因无记录）、`无记录`（Host 里没有、台账里也没有——如实说不知道，不猜成「无文件」）。台账只在 localStorage 里记「谁、为什么、多大、什么时候」，不存日志内容，所以刷新页面/新开窗口之后仍分得清这四种状态。
-- **打开面板清一次**：历史面板打开时调一次 `serialLog/logs/prune`（`dryRun=false`）。**只有用户在设置里显式写过保留天数，请求才带 `days`**；键不存在 / storage 读异常 / 值非法一律**不带 `days`**，由 Host 用它自己的生效值执行（界面会写「未设置（跟随 Host 当前生效值：N 天）」，N 来自 `logs/settings`）。清理结果按原因分开报（保留期到期 / 容量超限淘汰 / 崩溃残留清理）；**逐目录原因照抄 Host**：`logs/prune` 新增 `removed: [{ directoryName, reason }]`，`reason` 由 Host 判定为 `retention` / `capacity` / `crash-residue`；旧 Host 没这个字段时逐目录显示「原因未知」，界面绝不按顺序猜。失败时把错误码和消息原样显示，不静默。
-- **只读查看器**：分页拉 `serialLog/logs/read`（固定 `maxBytes`，靠 `nextOffsetBytes` 推进），**不把整份文件读进内存**。驻留内存的内容有**两道闸门**，默认值都写死在这里：`MAX_VIEWER_LINES = 40000` 行与 `MAX_VIEWER_BYTES = 16 MiB`（`16777216` B，构造函数参数 `maxResidentLines` / `maxResidentBytes` 可覆盖）。任一超限就**从最旧的行开始释放**（顺序确定：只按驻留顺序从头丢，不挑「最占内存的那一行」；先丢再切一次片，不是逐条 shift）。**字节口径是 UTF-16**：JS 字符串在 V8 里每个码元 2 字节，所以每行按 `2 × text.length` 估算，**不拿字符数冒充字节数**；这个估算**只是字符串内容字节数**，不含每行对象的固定开销（头部/对齐），误差有三个方向：① 纯 ASCII 文本 V8 内部用 one-byte 表示（1 B/码元），按 2 B 计，这一项单独看是**偏保守 2 倍**（相对 ASCII 的字符数据）；② 中文等非 Latin-1 文本才是真的 2 B/码元，估算与字符数据基本相等；③ 每行对象的固定开销**完全没算**，实测 **93–163 B/行**（ASCII 12 码元 92.8 B、中文 6 码元 132.8 B、混合 15 码元 162.5 B；4 万行约 5.0–6.5 MiB，即名义 16 MiB 上限的约 1/3～1/2）。所以**整体误差方向是低估，不是偏安全**：中文长行实测低估约 1.5%（CJK 没有 ASCII 的那 2 倍余量来吸收固定开销），4 万行短行可低估 5–12 倍（估算只有实际的 0.08–0.21×），最坏组合（4 万行 × 200 中文字）实测真实占用 **22.24 MiB**，比名义 16 MiB 高约 6.24 MiB。**不要把 `2×length` 当成精确上界。** 但它仍然**有界**，而且有界性建立在**行数闸门**上、不建立在「估算偏保守」上：`MAX_VIEWER_LINES = 40000` 是硬闸门，每行对象的固定开销有上界（实测 ≤ 163 B/行，ConsString 节点也只有几十字节），所以真实占用上界 ≈ **22–25 MiB** 量级；相对它要挡的「一行 100 KB × 4 万行 ≈ 3.8 GiB（3906 MiB）」小约 155–175 倍，渲染进程不会被吃穿。**为什么必须有字节这道闸**：一行 100 KB 时 4 万行 ≈ 3.8 GiB，只按行数兜底会把渲染进程吃穿。两道闸门触发的是**同一条**界面提示（同一个 i18n key，`kept` 用真实驻留行数）：「仅显示最近 N 行（已丢弃更早的 K 行）；更早的内容请在文件里查看」——**不许静默丢**。按行号区间与按来源（`rx`/`tx`/`flash`/`sys`）过滤都在**客户端**做，只作用于已加载的页（Host 的分页只按字节切，要按行号/来源裁剪就得先知道每行是什么，那等于整份读一遍）；只要过滤生效，界面上就常驻提示「过滤只作用于已加载的 N 行」。行号是文件里的行号，不随过滤重排。长行沿用实时日志的 `nowrap` + 省略号，DOM 里始终是全文，复制取原文。
+- **打开面板清一次**：历史面板打开时调一次 `logs.prune`（`dryRun=false`）。**只有用户在设置里显式写过保留天数，请求才带 `days`**；键不存在 / storage 读异常 / 值非法一律**不带 `days`**，由 Host 用它自己的生效值执行（界面会写「未设置（跟随 Host 当前生效值：N 天）」，N 来自 `logs/settings`）。清理结果按原因分开报（保留期到期 / 容量超限淘汰 / 崩溃残留清理）；**逐目录原因照抄 Host**：`logs/prune` 新增 `removed: [{ directoryName, reason }]`，`reason` 由 Host 判定为 `retention` / `capacity` / `crash-residue`；旧 Host 没这个字段时逐目录显示「原因未知」，界面绝不按顺序猜。失败时把错误码和消息原样显示，不静默。
+- **只读查看器**：分页拉 `logs.read`（固定 `maxBytes`，靠 `nextOffsetBytes` 推进），**不把整份文件读进内存**。驻留内存的内容有**两道闸门**，默认值都写死在这里：`MAX_VIEWER_LINES = 40000` 行与 `MAX_VIEWER_BYTES = 16 MiB`（`16777216` B，构造函数参数 `maxResidentLines` / `maxResidentBytes` 可覆盖）。任一超限就**从最旧的行开始释放**（顺序确定：只按驻留顺序从头丢，不挑「最占内存的那一行」；先丢再切一次片，不是逐条 shift）。**字节口径是 UTF-16**：JS 字符串在 V8 里每个码元 2 字节，所以每行按 `2 × text.length` 估算，**不拿字符数冒充字节数**；这个估算**只是字符串内容字节数**，不含每行对象的固定开销（头部/对齐），误差有三个方向：① 纯 ASCII 文本 V8 内部用 one-byte 表示（1 B/码元），按 2 B 计，这一项单独看是**偏保守 2 倍**（相对 ASCII 的字符数据）；② 中文等非 Latin-1 文本才是真的 2 B/码元，估算与字符数据基本相等；③ 每行对象的固定开销**完全没算**，实测 **93–163 B/行**（ASCII 12 码元 92.8 B、中文 6 码元 132.8 B、混合 15 码元 162.5 B；4 万行约 5.0–6.5 MiB，即名义 16 MiB 上限的约 1/3～1/2）。所以**整体误差方向是低估，不是偏安全**：中文长行实测低估约 1.5%（CJK 没有 ASCII 的那 2 倍余量来吸收固定开销），4 万行短行可低估 5–12 倍（估算只有实际的 0.08–0.21×），最坏组合（4 万行 × 200 中文字）实测真实占用 **22.24 MiB**，比名义 16 MiB 高约 6.24 MiB。**不要把 `2×length` 当成精确上界。** 但它仍然**有界**，而且有界性建立在**行数闸门**上、不建立在「估算偏保守」上：`MAX_VIEWER_LINES = 40000` 是硬闸门，每行对象的固定开销有上界（实测 ≤ 163 B/行，ConsString 节点也只有几十字节），所以真实占用上界 ≈ **22–25 MiB** 量级；相对它要挡的「一行 100 KB × 4 万行 ≈ 3.8 GiB（3906 MiB）」小约 155–175 倍，渲染进程不会被吃穿。**为什么必须有字节这道闸**：一行 100 KB 时 4 万行 ≈ 3.8 GiB，只按行数兜底会把渲染进程吃穿。两道闸门触发的是**同一条**界面提示（同一个 i18n key，`kept` 用真实驻留行数）：「仅显示最近 N 行（已丢弃更早的 K 行）；更早的内容请在文件里查看」——**不许静默丢**。按行号区间与按来源（`rx`/`tx`/`flash`/`sys`）过滤都在**客户端**做，只作用于已加载的页（Host 的分页只按字节切，要按行号/来源裁剪就得先知道每行是什么，那等于整份读一遍）；只要过滤生效，界面上就常驻提示「过滤只作用于已加载的 N 行」。行号是文件里的行号，不随过滤重排。长行沿用实时日志的 `nowrap` + 省略号，DOM 里始终是全文，复制取原文。
 - **设置项「日志保留天数」**：**默认 3 天只是 Host 的出厂默认**；界面**未设置**时跟随 Host 生效值，不会替用户下发。输入框未设置时是空（显示「未设置」），存过才是一个具体数字，值存在 `dsh.serial-log.settings.v1` 的 `logRetentionDays`；`0` = 不自动删（仍受容量上限约束）。**改动保存后下次打开历史面板生效**。三种情况必须分开：**键不存在**（未设置 → 不下发）、**键存在且值 = 3**（用户设的就是 3 → 下发 `days:3`）、**值非法**（不下发，按 Host 生效值）；前两种绝不能混为一谈。
 - **`MAX_LOG_LINES = 2000` 不动**：实时滚动缓冲的语义是另一件事，本卡的查看器只读落盘文件。
 

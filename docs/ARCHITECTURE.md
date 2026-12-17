@@ -14,12 +14,12 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 
 | 层 | 职责 | 允许依赖 | 模块 |
 |---|---|---|---|
-| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` `stream-paths` `protocol` `session-state` `flash-parameters` `serial-event` |
+| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` `stream-paths` `protocol` `session-state` `flash-parameters` `serial-event` |
 | **L1 适配器** | 把外部世界翻译成 L0 的形状 | L0 与其他 L1 | `serial-transport` `serial-native-close` `port-catalog` `ssh-pty` `ssh-storage` `ssh-key-store` `ssh-profile-store` `ssh-bootstrap-service` `host-key-verifier` `ssh-terminal-archive` `terminal-screen` `raw-log` |
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配、串口会话的归档挂接、主机级审计 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect` `log-persister` `host-audit`；会话集合本身由 `session-registry` 承担 |
-| **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `rpc` `stream` `ssh-terminal-stream` `xterm-assets` `serial-cli-bridge` `agent-tool` `session-tool` `flash-tool` `ssh-tool` `host-events` `actions` `host-server` `mcp-face` `client-registry` |
-| **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `app/` 的 `main.mjs` / `launch.mjs` / `lock.mjs` / `announce.mjs` / `migrate.mjs` / `services.mjs`；`index.js` 是 DSH 插件形态的旧组合根，**保留**（owner 2026-12-13 取消退役） |
+| **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `stream` `ssh-terminal-stream` `xterm-assets` `agent-tool` `session-tool` `flash-tool` `ssh-tool` `host-events` `actions` `host-server` `mcp-face` `client-registry` |
+| **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `app/` 的 `main.mjs` / `launch.mjs` / `lock.mjs` / `announce.mjs` / `migrate.mjs` / `services.mjs`；DSH 插件形态的旧组合根 `index.js` 已随插件层退役删除（item 83） |
 | **C Client 半** | 状态层 + 界面，只通过传输接缝说话 | L0 的共享部分 | `client-src/lib/`（纯函数、常量、`transport.js` 接缝）、`client-src/model/`（状态）、`client-src/ui/`（呈现）、`client.js`（外壳 + 组合根，44 个生成区） |
 
 `app/`、`mcp/`、`shell/` 是三个**顶层目录**，它们不在 `host/` 的 L0–L4 里，而是各自一个进程（见下一节）。`host/`、`mcp/`、`shell/`、`client-src/` 与 `app/` 一起构成五个交付目录；`docs/`、`scripts/`、`test/` 与根文件不在这张分层表里。
@@ -37,7 +37,7 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 | `host/host-audit.js` | L3 | L0–L1 | 主机级审计文档 `host-audit.json`（打开/关闭/改名/agent 写入/烧录/退出主机 + 守卫命中），环形保留 2000 条。SSH 域审计仍归 `ssh-audit.json`，两者不重叠 |
 | `host/client-registry.js` | L4 | L0（外加登记过的 `app/announce.mjs` 一条） | 令牌 → 作用域的绑定表：`register` 发项目级令牌、`scopeOf(token)` 解析权威作用域、`revoke`。不 import 任何服务，只回答"这把令牌能看哪个项目" |
 
-L0 大约 2,800 行，是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日志长什么样、错误长什么样、终端屏幕怎么算、动作与事件叫什么名字"。换掉 `serialport` 或 `ssh2` 时 L0 一行都不用改。模块绝大多数**零 import**；目前只有四处例外：`terminal-wait` 调 `terminal-text`，`operation-result` 调 `project-scope`，`protocol` 转出 `stream-paths` 的两条路径常量，`flash-parameters` 调 `serial-open-options` 取默认波特率。
+L0 大约 2,800 行，是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日志长什么样、错误长什么样、终端屏幕怎么算、动作与事件叫什么名字"。换掉 `serialport` 或 `ssh2` 时 L0 一行都不用改。模块绝大多数**零 import**；目前只有五处例外：`terminal-wait` 调 `terminal-text`，`text` 也调 `terminal-text` 做控制字符清洗，`operation-result` 调 `project-scope`，`protocol` 转出 `stream-paths` 的两条路径常量，`flash-parameters` 调 `serial-open-options` 取默认波特率。
 
 `terminal-screen` 看起来像核心，其实不是：它包着 `@xterm/headless`，是适配器。**"纯逻辑"和"不依赖外部"是两件事**，这一层按后者划线。
 
@@ -94,7 +94,7 @@ L0 大约 2,800 行，是**稳定核心**：它不含任何"怎么连设备"的�
                    └────────────┘
 ```
 
-`shell/` 与 `mcp/` 是**客户端进程**，不在这张金字塔里：它们只许读两张纯数据表（`host/protocol.js`、`host/operation-result.js`），其余一律走动作面 / 事件面、`shell/bridge.mjs` 与 `app/` 的启动实现。`index.js` 是 DSH 插件形态的旧组合根，保留（owner 2026-12-13 取消 U38 退役）——守卫照旧把它纳入扫描集。
+`shell/` 与 `mcp/` 是**客户端进程**，不在这张金字塔里：它们只许读两张纯数据表（`host/protocol.js`、`host/operation-result.js`），其余一律走动作面 / 事件面、`shell/bridge.mjs` 与 `app/` 的启动实现。DSH 插件形态的旧组合根 `index.js` 已随插件层退役删除（item 83），守卫只扫五个交付目录。
 
 五条硬规则，`test/architecture.test.mjs` 会检查：
 
@@ -103,7 +103,7 @@ L0 大约 2,800 行，是**稳定核心**：它不含任何"怎么连设备"的�
 3. **L0 模块只能 import 其他 L0 模块**。不得 import npm 包、Node 内置模块或任何 L0 以外的 `host/` 模块。核心一旦认识适配器，它就不再是核心。
 4. **G1 壳隔离**：`shell/` 不得 import `host/`（只许 `host/protocol.js` 与 `host/operation-result.js`），也不得 import `serialport` / `ssh2` / `koffi` 或任何 `host/*transport*`。壳一旦能碰设备，就长出第二条设备路径。
 5. **G2 代理隔离**：`mcp/` 只能 import `host/mcp-face.js`、`host/protocol.js`、`host/operation-result.js`（外加 `app/` 的启动实现）。代理绕过动作面直接碰服务 = 第二条授权路径。
-6. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`，每格是「文件 + 类名 + 构造次数」，次数对不上（多一处或少一处）都要销账。扫描集是**产品入口与五层**（`app/` `host/` `mcp/` `shell/` `client-src/` 加根 `index.js`），**不含 `scripts/`**：`scripts/bench-serial-frame-rate.mjs` 与 `scripts/bench-serial-read-backpressure.mjs` 是开发基准 harness，不在进程入口集合里，不参与 G3。债②（`host/serial-service.js` 的默认 `SessionRegistry`）由 **U38** 承接：删默认值、改为构造注入（或显式 `requireRegistry`），并从 `COMPOSITION_ROOT_DEBT` 删掉该格；在那之前守卫按构造次数兜住文件内新增。
+6. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`，每格是「文件 + 类名 + 构造次数」，次数对不上（多一处或少一处）都要销账。扫描集是**产品入口与五层**（`app/` `host/` `mcp/` `shell/` `client-src/`），**不含 `scripts/`**：`scripts/bench-serial-frame-rate.mjs` 与 `scripts/bench-serial-read-backpressure.mjs` 是开发基准 harness，不在进程入口集合里，不参与 G3。债②（`host/serial-service.js` 的默认 `SessionRegistry`）由 **U38** 承接：删默认值、改为构造注入（或显式 `requireRegistry`），并从 `COMPOSITION_ROOT_DEBT` 删掉该格；在那之前守卫按构造次数兜住文件内新增。
 7. **G4 名字唯一来源**：动作名与事件名只能来自 `host/protocol.js` 的常量表；`host/actions.js` 的登记表与 §4.4 一一对应（**41** 动作 = A3+B6+C7+D8+E6+F11，**15** 事件）。**在现有族内**（`host`/`sessions`/`serial`/`ssh`/`logs`/`ports`/`session`）新造一个动作名写成字面量，在任何被扫描的产品文件里都会红；**全新族**（例如 `device.reboot`）不在静态守卫的族表里，是已知边界（靠评审兜，见 `test/architecture-guards.mjs` 的 `protocolNameViolations`）。
 
 前七条之外，`LAYERS` 守卫管的是层与层之间的方向（见上一节）；另外两条由构建期守卫保证：
@@ -147,21 +147,21 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 1. `host/<name>-tool.js`，导出 `create<Name>Tool({ service, ... })` 与 `register<Name>Tool(ctx, deps)`。
 2. 结果一律走 `host/operation-result.js` 的 `failure()` 和四个投影，不要自己拼 `{ ok, error }`。
 3. 参数解析与动作分发留在工具内部——`operation-result` 只管结果的形状（见 CONTEXT.md「操作结果」）。
-4. `index.js` 加一行 `register<Name>Tool(...)`。
+4. 由组合根（`app/main.mjs` / `app/services.mjs`）把工具装到动作面或 MCP 面。
 5. 测试用假 service，不起真进程：`test/<name>-tool.test.mjs`。
 
-### 新增一个 RPC 路由
+### 新增一个动作
 
-1. `host/rpc.js` 的 `SERIAL_LOG_ROUTES` 加 `{ path, method, endpoint }`——路由表同时驱动 fetch 注册和分发。
-2. 同一个 switch 里加 `case '<endpoint>'`。
-3. 真正的动作写在 `SerialLogService` 或它注入的服务里；RPC 只做校验和转发。
+1. 在 `host/protocol.js` 的 `ACTION_NAMES` 对应族里加名字（G4：动作名只有这一份）。
+2. 在 `host/actions.js` 的同一族登记表里加一行 `{ P, needsObject, run }`；参数表只写这一处。
+3. 真正的动作写在 `SerialLogService` 或它注入的服务里；动作层只做参数校验、作用域与错误包装。
 4. 新错误码要么落在 `operation-result.js` 的 `SERVICE_ERROR_PREFIXES` 覆盖范围内，要么像 `ssh/` 那样单独成族——「这个码属于哪族」只写在同文件的 `ERROR_CODE_FAMILIES` 里，入口不要自己判前缀。
 5. **人类可见的错误码必须同时加进 `client.js` 的错误表**，否则会退化成通用横幅。
 
 ### 新增一个 WebSocket 流
 
 1. `host/<name>-stream.js`，导出 `register<Name>Stream({ webServer, connection, service, WebSocketServer })`，返回 dispose 函数。
-2. `index.js` 用 `ctx.effect(...)` 挂上，label 用 `serial-log: <name>`。
+2. 组合根（`app/main.mjs`）把流挂到主机服务器上，label 用 `serial-log: <name>`。
 3. 帧格式与现有流同构（`ready` / `snapshot` / `output` / `error`），不要发明第二套握手。
 
 ### 新增一个 Client 状态模块
@@ -210,7 +210,7 @@ MCP 面**不推导默认项目**：12 个工具的 `inputSchema` 都由 `withPro
 1. `host/session-registry.js` 的 `SESSION_KINDS` 加一个种类；
 2. `host/serial-service.js` 加一个创建方法（像 `open` / `openSshTerminal`），注册时带上新种类；
 3. `listSessions` 加一个投影分支——这是**唯一**还按种类分支的地方，也是刻意保留的：不同种类的对外字段本来就不同；
-4. `host/rpc.js` 加路由、一个驱动面工具、`client-src` 加模型。
+4. `host/protocol.js` + `host/actions.js` 加动作与处理器、一个驱动面工具、`client-src` 加模型。
 
 `SerialLogService` 里的会话谓词已经没了：活动指针、查找、关闭、归档、presence 都走 `registry.active(kind)` / `registry.byKind(kind)` / `registry.get(id).kind`。所以第 2–3 步是**增量**，不是横切。
 
@@ -225,14 +225,14 @@ MCP 面**不推导默认项目**：12 个工具的 `inputSchema` 都由 `withPro
 | 依赖方向与核心纯度 | `test/architecture.test.mjs` | Host 反向依赖 Client、Client 越过共享内核白名单、L0 认识适配器、`client-src` 模块漏登记 `REGIONS`、生成区借用符号却不 import、会话种类谓词回流 |
 | **G1 壳隔离** | `test/architecture.test.mjs`（判据在 `test/architecture-guards.mjs`） | 壳 import 服务模块、原生包（`serialport`/`ssh2`/`koffi`）或 `host/*transport*`；说明符写成转义、常量模板插值、拼接、`createRequire`/`getBuiltinModule`、静态 `file:` URL 也一样拦 |
 | **G2 代理隔离** | 同上 | 代理 import `mcp-face` / `protocol` / `operation-result` 之外的 host 模块（同一套解码后的说明符判据） |
-| **G3 单一组合根** | 同上 | 三个服务类在扫描集（`app/` `host/` `mcp/` `shell/` `client-src/` 加 `index.js`，**不含 `scripts/`**）里被构造或引用（别名、跨行 `new`、动态 import 取属性、拼接出的类名都算）；已登记的第二处构造必须**按登记的构造次数**真实存在，多一处/少一处都红 |
+| **G3 单一组合根** | 同上 | 三个服务类在扫描集（`app/` `host/` `mcp/` `shell/` `client-src/`，**不含 `scripts/`**）里被构造或引用（别名、跨行 `new`、动态 import 取属性、拼接出的类名都算）；已登记的第二处构造必须**按登记的构造次数**真实存在，多一处/少一处都红 |
 | **G4 名字唯一来源** | 同上 | 协议表与 `host/actions.js` 登记表对不上（动作数 ≠ 41 / 事件数 ≠ 15 / 缺行 / 多行 / 重名）；**现有族内**的 `<族>.<成员>` 新名字以字面量出现在被扫描的产品文件里（全新族不在静态守卫范围，边界已明示） |
 | **分层 `LAYERS`** | 同上 | 五个交付目录之间反向或跨层 import（壳回指 `client-src/`、主机依赖客户端、渲染层碰 `shell/main.mjs`）；登记的反向边必须真实存在 |
 | 生成区 seam | `scripts/build-client.mjs` | 生成区读手写半 |
 | 共享块漂移 | `test/esp-log-drift.test.mjs` | `@esp-log` 块与 `host/esp-log.js` 不一致 |
 | 生成区隔离 | `test/client-src-isolation.test.mjs` | 生成区模块不能独立 `import`（`ui-runtime` 豁免）；区域间越权借用由 `architecture.test.mjs` 的依赖图检查拦 |
 | 会话查找必须带 scope | `test/architecture.test.mjs` | 注册表查找漏传 scope、`#registry` 的别名/括号/未登记方法、第二个「找活动串口会话」入口（含跨行与链上多跳取最后一个） |
-| 错误码族只有一处 | `test/architecture.test.mjs` | `rpc` / `flash-tool` 内联 `startsWith('ssh/')` 之类的族判断（单引号、双引号、模板串都算；族表在 `operation-result.js`） |
+| 错误码族只有一处 | `test/architecture.test.mjs` | `actions` / `flash-tool` 内联 `startsWith('ssh/')` 之类的族判断（单引号、双引号、模板串都算；族表在 `operation-result.js`） |
 | 等设备只有一个判定口 | `test/architecture.test.mjs` | 三个入口各自写死 `device/*` 的码（判定表在 `device-wait.js`；入口里残留的状态字面量不在这条守卫里） |
 | 打开规则只有一处 | `test/architecture.test.mjs` | 打开词汇表之外的第二份同规则校验（现存三份副本记在守卫的债务名单里，删一份要销账） |
 | 作用域规则只有一份 | `test/architecture.test.mjs` | `requireScope` 之外的重复校验、同一条报错文案出现两次 |

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { execOutputText } from '../host/serial-cli-bridge.js';
+import { execOutputText, stripAnsi } from '../host/text.js';
 import { createMainHost } from '../app/main.mjs';
 
 /**
@@ -655,4 +655,9 @@ test('read: 游标越界（会话重开/清空）按最新窗口重新定基，�
     assert.equal(empty.nextCursor, 0);
     assert.equal(empty.totalLines, 0);
   });
+});
+
+test('stripAnsi removes terminal colour codes from CLI output', () => {
+  assert.equal(stripAnsi('\u001b[0;32mI (1029) RX_ALIVE n=1029\u001b[0m'), 'I (1029) RX_ALIVE n=1029');
+  assert.equal(stripAnsi('plain text'), 'plain text');
 });

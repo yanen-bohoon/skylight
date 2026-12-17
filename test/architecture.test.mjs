@@ -49,6 +49,7 @@ const L0_MODULES = Object.freeze([
   'host/project-scope.js',
   'host/terminal-keys.js',
   'host/terminal-text.js',
+  'host/text.js',
   'host/terminal-wait.js',
   'host/terminal-shell-integration.js',
   'host/terminal-input-arbiter.js',
@@ -521,7 +522,9 @@ test('architecture: only ssh-storage.js turns a dataDir into stored state', () =
  */
 test('architecture: serial open request rules live only in serial-open-options.js', () => {
   const VOCABULARY = 'host/serial-open-options.js';
-  const ENTRY_FILES = ['host/rpc.js', 'host/session-tool.js', 'host/serial-cli-bridge.js'];
+  // 旧扁平 RPC（host/rpc.js）与旧 CLI 桥（host/serial-cli-bridge.js）已删除；
+  // 活着且能打开串口的入口只剩动作面与 Agent 工具，两个都必须走同一份词汇表。
+  const ENTRY_FILES = ['host/actions.js', 'host/session-tool.js'];
   for (const file of ENTRY_FILES) {
     const source = readFileSync(path.join(ROOT, file), 'utf8');
     assert.ok(
@@ -570,7 +573,7 @@ test('architecture: serial open request rules live only in serial-open-options.j
  * 不是给前端做语法分析；真出现别的判法，评审那一关还在。
  */
 test('architecture: the error-code family boundary lives only in operation-result.js', () => {
-  const FAMILY_ENTRIES = ['host/rpc.js', 'host/flash-tool.js'];
+  const FAMILY_ENTRIES = ['host/actions.js', 'host/flash-tool.js'];
   // 三种引号形态等价：只认单引号等于只拦一种拼法。
   const INLINE_FAMILY_PREFIX = /startsWith\(\s*(['"`])(ssh|session|device)\/\1\s*\)/g;
   const offenders = [];
@@ -712,6 +715,35 @@ test('G2 mcp isolation: mcp/ imports only mcp-face, protocol and operation-resul
 
 /** U34：`app/` 是组合根（§2.1 L5）。G3 扫的就是这半边。 */
 const appFiles = () => listSource(path.join(ROOT, 'app'));
+
+/**
+ * item 86：旧扁平 RPC 已整体退役。
+ *
+ * `/api/serialLog/*` 那 26 条 Fetch 路由（以及 `/api/ports.list` 别名）与
+ * `host/rpc.js`、`host/serial-cli-bridge.js` 都没有生产调用方，已删除。它们一旦
+ * 被 import 回来或重新挂上路由，主机就多出第二条驱动面——绕过动作面的校验、作用域
+ * 与错误码。判据是源码里的路由字面量与解析后的 import 目标（转义/拼接写法走
+ * `importSpecifiers` 同一条解码路径）。
+ */
+test('architecture: the retired flat /api/serialLog RPC surface stays out of production', () => {
+  const files = [...appFiles(), ...hostFiles(), ...shellFiles(), ...mcpFiles(), path.join(ROOT, 'client.js')];
+  const RETIRED_MODULES = Object.freeze(['host/rpc.js', 'host/serial-cli-bridge.js']);
+  const offenders = [];
+  for (const file of files) {
+    const relative = relOf(file);
+    const source = stripJsComments(readFileSync(file, 'utf8'));
+    if (source.includes('/api/serialLog')) offenders.push(`${relative}: /api/serialLog 路由字面量`);
+    for (const spec of importsOf(file)) {
+      const target = resolveImportTarget(spec, relative);
+      if (target !== null && RETIRED_MODULES.includes(target)) offenders.push(`${relative} -> ${target}`);
+    }
+  }
+  assert.deepEqual(
+    [...new Set(offenders)],
+    [],
+    '旧扁平 RPC（host/rpc.js）/ 旧 CLI 桥是死端点：生产入口不许再 import 或重挂路由',
+  );
+});
 
 /**
  * G3（§2.3）：三个服务只许在组合根里被构造。组合根分裂成两个的后果是两份会话表、两套活动

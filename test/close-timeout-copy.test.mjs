@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { errorDetails, failure, operationErrorMessage } from '../host/operation-result.js';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { SerialPortTransport } from '../host/serial-transport.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createHostServer } from '../host/host-server.js';
 import { TOKEN_HEADER } from '../host/protocol.js';
+import { actionHarness } from './action-harness.mjs';
 import { CONNECTION_ERROR_INFO } from '../client-src/lib/error-copy.js';
 import { en, zh } from '../client-src/lib/i18n.js';
 import { connectionErrorInfo } from '../client-src/ui/log-view.js';
@@ -98,39 +98,35 @@ test('details：cause 透出，既有调用方不传 details 时结果一字不�
   });
 });
 
-test('RPC：关闭超时与打不开端口在结果和日志里是两件事', async () => {
-  const lines = [];
-  const handler = createSerialLogRpcHandler({
-    catalog: { list: async () => [] },
-    logger: { warn: (line) => lines.push(line) },
-    service: {
-      async open() {
-        throw Object.assign(new Error('Opening COM19: Access denied'), {
-          code: 'session/open-failed',
-          details: { cause: 'PortOpenFailed' },
-        });
-      },
-      async close() {
-        throw Object.assign(new Error('Serial port close timed out'), {
-          code: CLOSE_TIMEOUT_CODE,
-          details: { cause: 'SessionClosePending' },
-        });
+test('动作面：关闭超时与打不开端口在结果里是两件事', async () => {
+  const { call } = actionHarness({
+    services: {
+      sessions: {
+        listSessions: () => [{ id: 'serial-log-1', sessionType: 'serial', state: 'open' }],
+        async open() {
+          throw Object.assign(new Error('Opening COM19: Access denied'), {
+            code: 'session/open-failed',
+            details: { cause: 'PortOpenFailed' },
+          });
+        },
+        async close() {
+          throw Object.assign(new Error('Serial port close timed out'), {
+            code: CLOSE_TIMEOUT_CODE,
+            details: { cause: 'SessionClosePending' },
+          });
+        },
       },
     },
   });
 
-  const closed = await handler('session/close', { sessionId: 'serial-log-1' }, undefined, {});
+  const closed = await call('sessions.close', { sessionId: 'serial-log-1' });
   assert.equal(closed.error.code, CLOSE_TIMEOUT_CODE);
   assert.equal(closed.error.message, `串口关闭超时：${zh[CONNECTION_ERROR_INFO[CLOSE_TIMEOUT_CODE].body]}`);
   assert.deepEqual(closed.error.details, { cause: 'SessionClosePending' });
 
-  const opened = await handler('session/open', { path: 'COM19', baudRate: 115200 }, undefined, {});
+  const opened = await call('serial.open', { path: 'COM19', baudRate: 115200 });
   assert.equal(opened.error.code, 'session/open-failed');
   assert.deepEqual(opened.error.details, { cause: 'PortOpenFailed' });
-
-  assert.equal(lines.length, 2);
-  assert.equal(lines[0], '[serial-log] session/close failed: code=session/close-timeout cause=SessionClosePending');
-  assert.equal(lines[1], '[serial-log] session/open failed: code=session/open-failed cause=PortOpenFailed');
 });
 
 test('串口关闭超时：传输层错误自带 cause，不再只有一句英文', async () => {

@@ -20,7 +20,7 @@ This release (v0.4.0) provides port discovery, multiple concurrent serial sessio
 - a one-row terminal-internal send composer with text/HEX, CRLF/LF/CR/none, UTF-8/ASCII, and a CLI mode with an inline `❯` prompt;
 - Host-side serial transmit (`session/write`) with human/agent source labels and TX lines in the same shared buffer;
 - SSH remote login in the same session list/tabs/panes, backed by one persistent terminal session and a shared transcript;
-- AI/human-equal `ssh_terminal` Agent tool (`open|list|snapshot|write|read|wait|interrupt|close`) and `serialLog/ssh/terminal/open` for the human form;
+- AI/human-equal `ssh_terminal` Agent tool (`open|list|snapshot|write|read|wait|interrupt|close`) and the `ssh.open` action for the human form;
 - SSH input markers labelled human/agent, remote output labelled device, and the same per-pane search/filter/pause/clear/save/AI controls;
 - automatic reconnect for native USB ports by stable identity, retrying from 500 ms up to a 2-second interval;
 - a bounded log stream with host timestamps, preserved ANSI colors, CR/LF handling, and streaming UTF-8 decoding;
@@ -104,7 +104,7 @@ Skylight（明窗）是独立的设备工作台：提供本机串口与 SSH 远�
 - 终端内单行发送栏：文本/HEX、CRLF/LF/CR/无、UTF-8/ASCII；另有内联 `❯` 命令行模式；
 - Host 串口发送（`session/write`），TX 行带 human/agent 来源，写回同一共享缓冲区；会话创建时会从端口目录补全设备身份（`kind`、`chip`，例如 `native` / `ESP32 USB Serial/JTAG`），写入策略据此选择；
 - SSH 远程登录与串口共用同一会话列表、标签和分栏，由持久终端会话和共享转录支撑；
-- AI 与人类同权的 `ssh_terminal` 工具（open/list/snapshot/write/read/wait/interrupt/close）及人类表单使用的 `serialLog/ssh/terminal/open`；
+- AI 与人类同权的 `ssh_terminal` 工具（open/list/snapshot/write/read/wait/interrupt/close）及人类表单使用的 `ssh.open` 动作；
 - SSH 输入标记带 human/agent 来源，远端输出标 device；每个 pane 的搜索/过滤/暂停/清空/保存/AI 操作同样适用；
 - 原生 USB 按稳定身份自动重连，从 500ms 起退避到 2 秒；
 - 有界日志流，带主机时间戳、ANSI 颜色、CR/LF 处理和流式 UTF-8 解码；

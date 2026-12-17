@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import { isProcessAlive, probeHostHealth, resolveHostDirectory } from '../app/announce.mjs';
 import { migrateLauncherPrefs, resolveLauncherPrefsFile } from '../app/migrate.mjs';
-import { stripAnsi } from '../host/serial-cli-bridge.js';
+import { stripAnsi } from '../host/text.js';
 import {
   ACTION_NAMES,
   ENDPOINTS,

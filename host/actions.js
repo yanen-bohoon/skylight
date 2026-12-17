@@ -576,7 +576,7 @@ const P_SSH_ARCHIVE_NOW = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
 };
 
-// F 表：字段名照抄 `main:host/rpc.js` 的 validate*Payload。
+// F 表：字段名照抄已删除的旧扁平 RPC（`host/rpc.js`）的 validate*Payload。
 const P_PORTS_LIST = {};
 const P_SSH_PROFILES_LIST = {
   projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
@@ -1445,7 +1445,7 @@ async function runSshExec(ctx) {
     await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'ssh' });
     return ok({
       // PTY 合并流：stdout 就是这份有界屏幕的行，stderr 恒为空字符串（§4.4 D）。
-      // 动作层不许按标记区间重拼 stdout——那套区间逻辑只属于 `serial-cli-bridge.js`。
+      // 动作层不许按标记区间重拼 stdout——那套区间逻辑只属于 `host/text.js`.
       stdout: screen.lines.join('\n'),
       stderr: '',
       exitCode: Number.isInteger(outcome.exitCode) ? outcome.exitCode : null,
@@ -1600,7 +1600,13 @@ async function runLogsRead(ctx) {
       ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
     }));
   } catch (error) {
-    return serviceFailure(error, 'logs/read');
+    // 归档层的失败自带域码与 details（如越界读的 offsetBytes/sizeBytes）：原样带出，
+    // 不在动作层折成只有 cause 的那一份。
+    return failure(
+      serviceErrorCode(error, 'logs/read'),
+      operationErrorMessage(error),
+      { details: error?.details },
+    );
   }
 }
 
@@ -1614,16 +1620,25 @@ async function runLogsPrune(ctx) {
     return failure('session/log-archive-unavailable', '日志归档不可用');
   }
   const projectKey = projectKeyOf(ctx);
-  return ok(await archive.prune({
-    projectKey,
-    ...ctx.params.days === undefined ? {} : { days: ctx.params.days },
-    ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
-    dryRun: ctx.params.dryRun === true,
-    // 活动会话由服务给：动作层不许猜"哪些还开着"。
-    activeSessionIds: typeof ctx.services.sessions?.listOpenSessionIds === 'function'
-      ? ctx.services.sessions.listOpenSessionIds()
-      : [],
-  }));
+  try {
+    return ok(await archive.prune({
+      projectKey,
+      ...ctx.params.days === undefined ? {} : { days: ctx.params.days },
+      ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
+      dryRun: ctx.params.dryRun === true,
+      // 活动会话由服务给：动作层不许猜"哪些还开着"。
+      activeSessionIds: typeof ctx.services.sessions?.listOpenSessionIds === 'function'
+        ? ctx.services.sessions.listOpenSessionIds()
+        : [],
+    }));
+  } catch (error) {
+    // 清理失败是领域失败（归档层的 session/* 码原样），不是 host/internal。
+    return failure(
+      serviceErrorCode(error, 'session/prune-failed'),
+      operationErrorMessage(error),
+      { details: error?.details },
+    );
+  }
 }
 
 /** `ssh.archive.get`（§4.4 E）：可见性按**归档记录自己的 `projectKey`** 判，不看活动会话。 */
@@ -1679,7 +1694,13 @@ async function runSshArchiveNow(ctx) {
 async function runPortsList(ctx) {
   const catalog = ctx.services.catalog;
   if (catalog === null || typeof catalog?.list !== 'function') return failure('port/list-failed', 'No port catalog is available');
-  const ports = await catalog.list({ signal: ctx.signal, peer: null });
+  let ports;
+  try {
+    ports = await catalog.list({ signal: ctx.signal, peer: null });
+  } catch (error) {
+    // 列端口失败是领域失败，不是 host/internal（旧扁平 RPC 的 `port/list-failed`）。
+    return failure('port/list-failed', errorMessage(error));
+  }
   const holdingStates = new Set(['connected', 'connecting', 'flashing', 'resuming']);
   const sessions = typeof ctx.services.sessions?.listSessions === 'function'
     ? ctx.services.sessions.listSessions({ scope: GLOBAL_SCOPE })
@@ -1844,14 +1865,14 @@ function runSessionsGet(ctx) {
   return ok(value);
 }
 
-/** `logs.sessions`（§4.4 E）：`archive.listSessions({projectKey})` 原样。 */
-function runLogsSessions(ctx) {
+/** `logs.sessions`（§4.4 E）：`archive.listSessions({projectKey})` 原样（归档层是异步，必须 await）。 */
+async function runLogsSessions(ctx) {
   const archive = ctx.services.logs?.archive;
   if (archive === null || typeof archive?.listSessions !== 'function') {
     return failure('session/log-archive-unavailable', '日志归档不可用');
   }
   try {
-    return ok({ sessions: archive.listSessions({ projectKey: projectKeyOf(ctx) }) });
+    return ok({ sessions: await archive.listSessions({ projectKey: projectKeyOf(ctx) }) });
   } catch (error) {
     return serviceFailure(error, 'session/log-read-failed');
   }

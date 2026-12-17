@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { writeFileAtomically } from '../host/ssh-storage.js';
 
 /**
- * 发现、存活与原子写——四个纯函数按契约 §8.1 从 `host/serial-cli-bridge.js` **原样搬来**，
+ * 发现、存活与原子写——四个纯函数按契约 §8.1 从旧的串口 CLI 桥**原样搬来**，
  * 逻辑一个字没改（`isProcessAlive` / `probeHostHealth` 及其私有判据、`resolveStableDiscoveryDirectory`
- * 的路径口径）。原文件本轮不删（U38 退役），新代码一律从这里 import。
+ * 的路径口径）。那座桥已随旧扁平 RPC 一起删除（item 86），新代码一律从这里 import。
  *
  * 另外补上契约 §4.1 / §3.7 的路径与线索文件：管道名、`host.lock.json`、发现文件。
  * 它们只是拼字符串与读写一份 JSON，不含任何"谁活着"的判断——那种判断只有一处。

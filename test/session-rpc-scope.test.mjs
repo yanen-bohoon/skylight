@@ -6,18 +6,21 @@ import { SerialLogSettingsStore } from '../client-src/model/serial-log-settings-
 import { SerialLogHistoryStore } from '../client-src/model/serial-log-history-store.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialPortTransport } from '../host/serial-transport.js';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { waitFor } from './client-harness.mjs';
+import { actionHarness } from './action-harness.mjs';
 
 /**
- * 会话级 RPC 的调用方作用域回归。
+ * 会话作用域回归（动作面）。
  *
- * 真 `SerialLogService` + 真 `createSerialLogRpcHandler` + 真 `SerialLogModel`：
+ * 真 `SerialLogService` + 真 `createActionDispatcher` + 真 `SerialLogModel`：
  * 客户端点「断开」必须真的把 Host 上的会话关掉，下一次 `session/list` 轮询不能再把它
  * 列回来；别的项目的会话仍然关不掉、写不进。
+ *
+ * 旧扁平 RPC 从 `dshSessionId` 派生项目；动作面把作用域移到令牌上（K3），所以这里按
+ * DSH Session 换出项目令牌，模型那一侧发出的 payload 不因此改变形状。
  */
 
 const PROJECT_A = 'C:/workspace/proj-a';
@@ -78,13 +81,36 @@ function createHost(resolveCallerScope, { sshArchiveStore } = {}) {
       closeTimeoutMs: 50,
     }),
   });
-  const handler = createSerialLogRpcHandler({
-    service,
-    catalog: { list: async () => [] },
-    resolveCallerScope,
-    logger: { warn() {} },
+  // 旧 handler 的 `resolveCallerScope(dshSessionId)` 在动作面就是「按会话换项目令牌」。
+  const harness = actionHarness({ services: { sessions: service } });
+  const tokenFor = (dshSessionId) => harness.tokenForProject(resolveCallerScope(dshSessionId));
+  /** 面板的模型方言 → 冻结动作。作用域由令牌给，payload 里的 scope 键只作提示。 */
+  const ACTION_OF_ENDPOINT = Object.freeze({
+    'session/open': 'serial.open',
+    'session/close': 'sessions.close',
+    'session/write': 'serial.write',
+    'session/list': 'sessions.list',
+    'session/current': 'sessions.list',
+    'ssh/terminal/input': 'ssh.write',
+    'ssh/terminal/resize': 'ssh.resize',
+    'ssh/terminal/active': 'sessions.activate',
+    'ssh/terminal/archive': 'ssh.archive.get',
+    'ssh/terminal/archive-now': 'ssh.archive.now',
+    'ssh/terminal/open': 'ssh.open',
   });
-  return { service, handler, ports };
+  /** 未分类归档按模型自己的规则走独立项目键；其余按 DSH Session 换令牌。 */
+  const tokenForPayload = (payload) => {
+    const claimed = typeof payload?.projectKey === 'string' ? payload.projectKey.trim() : '';
+    const hasSession = typeof payload?.dshSessionId === 'string' && payload.dshSessionId.trim() !== '';
+    if (!hasSession && claimed !== '') return harness.tokenForProject(claimed);
+    return tokenFor(payload?.dshSessionId);
+  };
+  const callEndpoint = (endpoint, payload, options = {}) => harness.call(
+    ACTION_OF_ENDPOINT[endpoint],
+    payload,
+    { token: options.token ?? tokenForPayload(payload) },
+  );
+  return { service, harness, tokenFor, callEndpoint, ports };
 }
 
 function memoryArchiveStore(initial = []) {
@@ -134,9 +160,8 @@ function historyStoreWith(entry) {
 function createModelWithHost(host, dshSessionId, options = {}) {
   const calls = [];
   const call = endpoint => (payload, signal) => {
-    // Handler 会就地把派生出的 projectKey 写进 payload；先留一份客户端真正发出的副本。
     calls.push({ endpoint, payload: payload !== null && typeof payload === 'object' ? { ...payload } : payload });
-    return host.handler(endpoint, payload, signal, {});
+    return host.callEndpoint(endpoint, payload, { signal });
   };
   const socket = { addEventListener() {}, close() {} };
   const seam = {
@@ -176,11 +201,11 @@ test('E2E scope: close really closes on the Host and the next poll does not re-l
   const host = createHost(id => (id === 'dsh-a' ? PROJECT_A : id === 'dsh-b' ? PROJECT_B : null));
   t.after(async () => { await host.service.dispose(); });
 
-  const opened = await host.handler('session/open', {
+  const opened = await host.callEndpoint('session/open', {
     path: 'COM18',
     baudRate: 115200,
     dshSessionId: 'dsh-a',
-  }, undefined, {});
+  });
   assert.equal(opened.ok, true, JSON.stringify(opened.error));
   const sessionId = opened.value.session.id;
   assert.deepEqual(host.service.listSessions({ scope: scopeA }).map(entry => entry.id), [sessionId]);
@@ -228,24 +253,24 @@ test('E2E scope: another project still cannot close or write the session', async
   const host = createHost(id => (id === 'dsh-a' ? PROJECT_A : id === 'dsh-b' ? PROJECT_B : null));
   t.after(async () => { await host.service.dispose(); });
 
-  const opened = await host.handler('session/open', {
+  const opened = await host.callEndpoint('session/open', {
     path: 'COM15',
     baudRate: 115200,
     dshSessionId: 'dsh-b',
-  }, undefined, {});
+  });
   assert.equal(opened.ok, true, JSON.stringify(opened.error));
   const otherId = opened.value.session.id;
 
   const fromA = {
     sessionId: otherId, scopeLevel: 'project', projectKey: PROJECT_A, dshSessionId: 'dsh-a',
   };
-  const deniedClose = await host.handler('session/close', fromA, undefined, {});
+  const deniedClose = await host.callEndpoint('session/close', fromA);
   assert.equal(deniedClose.ok, false);
   assert.equal(deniedClose.error.code, 'session/not-found');
 
-  const deniedWrite = await host.handler('session/write', {
+  const deniedWrite = await host.callEndpoint('session/write', {
     ...fromA, data: 'x', encoding: 'utf8',
-  }, undefined, {});
+  });
   assert.equal(deniedWrite.ok, false);
   assert.equal(deniedWrite.error.code, 'session/not-found');
 
@@ -255,9 +280,9 @@ test('E2E scope: another project still cannot close or write the session', async
     'the other project session must remain untouched',
   );
 
-  const ownClose = await host.handler('session/close', {
+  const ownClose = await host.callEndpoint('session/close', {
     sessionId: otherId, scopeLevel: 'project', projectKey: PROJECT_B, dshSessionId: 'dsh-b',
-  }, undefined, {});
+  });
   assert.equal(ownClose.ok, true, JSON.stringify(ownClose));
 });
 
@@ -428,47 +453,49 @@ test('E2E scope: project archives stay readable only within their own project', 
     { sshArchiveStore: archiveStore },
   );
   t.after(async () => { await host.service.dispose(); });
-  const read = (sessionId, payload) => host.handler(
-    'ssh/terminal/archive',
+  const tokenA = host.tokenFor('dsh-a');
+  const tokenB = host.tokenFor('dsh-b');
+  const read = (sessionId, payload = {}, token) => host.harness.call(
+    'ssh.archive.get',
     { sessionId, ...payload },
-    undefined,
-    {},
+    { token },
   );
 
   const aReadsA = await read('ssh-a', {
     scopeLevel: 'project', projectKey: PROJECT_A, dshSessionId: 'dsh-a',
-  });
+  }, tokenA);
   assert.equal(aReadsA.ok, true, JSON.stringify(aReadsA.error));
   assert.equal(aReadsA.value.archive.projectKey, PROJECT_A);
 
   const bReadsA = await read('ssh-a', {
     scopeLevel: 'project', projectKey: PROJECT_B, dshSessionId: 'dsh-b',
-  });
+  }, tokenB);
   assert.equal(bReadsA.ok, false);
   assert.equal(bReadsA.error.code, 'ssh/archive-not-found');
 
   const bReadsB = await read('ssh-b', {
     scopeLevel: 'project', projectKey: PROJECT_B, dshSessionId: 'dsh-b',
-  });
+  }, tokenB);
   assert.equal(bReadsB.ok, true, JSON.stringify(bReadsB.error));
   assert.equal(bReadsB.value.archive.projectKey, PROJECT_B);
 
   const aReadsB = await read('ssh-b', {
     scopeLevel: 'project', projectKey: PROJECT_A, dshSessionId: 'dsh-a',
-  });
+  }, tokenA);
   assert.equal(aReadsB.ok, false);
   assert.equal(aReadsB.error.code, 'ssh/archive-not-found');
 
-  // 调用方 B 自称项目 A 也不行：Host 以 dshSessionId 派生出的项目为准。
+  // 调用方 B 自称项目 A：动作面的授权点先拒（令牌绑定不可覆盖），档案一个字节都不给。
   const bClaimsA = await read('ssh-a', {
     scopeLevel: 'project', projectKey: PROJECT_A, dshSessionId: 'dsh-b',
-  });
+  }, tokenB);
   assert.equal(bClaimsA.ok, false);
-  assert.equal(bClaimsA.error.code, 'ssh/archive-not-found');
+  assert.equal(bClaimsA.error.code, 'session/scope-required');
 
-  const globalReadsA = await read('ssh-a', { scopeLevel: 'global' });
+  // root（壳）是全局视角：任何项目的归档都读得到。
+  const globalReadsA = await read('ssh-a', { scopeLevel: 'global' }, host.harness.clients.rootToken);
   assert.equal(globalReadsA.ok, true, JSON.stringify(globalReadsA.error));
-  const globalReadsU = await read('ssh-u', { scopeLevel: 'global' });
+  const globalReadsU = await read('ssh-u', { scopeLevel: 'global' }, host.harness.clients.rootToken);
   assert.equal(globalReadsU.ok, true, JSON.stringify(globalReadsU.error));
 });
 
