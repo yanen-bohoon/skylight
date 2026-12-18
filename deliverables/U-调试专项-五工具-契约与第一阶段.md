@@ -153,7 +153,7 @@
 
 ## 10. 提交与证据
 
-- HEAD：本文件所在提交（实现、契约、测试与证据同一条提交；分支 `yanen-bohoon/debug-product`）。具体哈希见 `git log -1 --oneline` 与最终汇报。
+- HEAD：实现提交 `9a7bf89`（v2.0 契约、五工具、测试与证据）；分支 `yanen-bohoon/debug-product` 的最终 HEAD 见最终汇报。
 - 证据目录：`deliverables/evidence/debug-five/`
   - `budget.txt` / `budget.json`：逐工具字节与总预算。
   - `a1-a8-tests.txt`：A1/A8 + 第一阶段 + trace + A6 数学可复跑结果。
