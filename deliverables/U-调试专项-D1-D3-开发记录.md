@@ -4,7 +4,7 @@
 - **分支**：`yanen-bohoon/debug-d0`。
 - **本线提交**：`6f08967`（`feat(debug-d1): simulated debug session, fake-process fault injection, 3-state evidence`）。到达时基线为 `babaa71`；期间 S2/S3 证据线在同一分支追加了 `1baecd3`、`b7a841e`（只动 `deliverables/evidence/debug-d0/`、`deliverables/U-调试专项-S*.md` 与 `scripts/debug-d0/`），本线未改写、未移除这两个提交，自己的提交在其之上。
 - **工作区**：`C:/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0`。
-- **性质**：只交开发线；未推送、未建 PR、未合入 main、未进入或连接稳定版 Host/安装目录。**模拟通过 ≠ 实机通过**；真实 JTAG/OpenOCD/目标控制未验，见 §8。
+- **性质**：只交开发线；未推送、未建 PR、未合入 main、未进入或连接稳定版 Host/安装目录。**模拟通过 ≠ 实机通过**；S2 驱动阻塞已解除、CPU0 真机链路已通（见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`，提交 `1baecd3`/`b7a841e`），真实调试适配器与开发版 MCP→Host→适配器→S3→窗口 e2e 未做，CPU1 未定、连接有 reset/halt 副作用，见 §8。
 
 ---
 
@@ -201,8 +201,8 @@ node scripts/debug-d1/run-d1-e2e.mjs --no-window
 
 ## 8. 未验/阻塞
 
-1. **真实 JTAG/目标控制 e2e**：S2 在 OpenOCD `init` 前被 Windows libusb/驱动阻塞（`LIBUSB_ERROR_NOT_FOUND`）；本线没有真实调试适配器连接 S3，**没有用模拟替代实机**。
-2. **真实 OpenOCD 运行期**：只做 `--version` 与配置哈希；未执行 `init/examine/reset`，未测真实进程数/内存/端口/目标影响。
+1. **真实调试适配器 / 开发版 e2e**：S2 的 Windows libusb/驱动阻塞已由协调方安装 oem37/libwdi WinUSB 解除，S2 已打通 CPU0 真机链路（CPU0 `Examination succeed`，PC/PS/A1 已读并 `resume`；提交 `1baecd3`），端口已改为 `disabled` 并在运行中/退出后采样验证无 TCP listener（提交 `b7a841e`）；仍未做的是**真实调试适配器**以及**开发版 MCP→Host→适配器→S3→窗口** 的 e2e。CPU1 为 `Unexpected OCD_ID=00000000`、`Examination failed`，原因未定；连接期间发生一次 reset/halt（Reset cause 21，USB UART reset）后 resume，**不能承诺无扰**。详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md` §5/§7。本线没有真实适配器连接 S3，**没有用模拟替代实机**。
+2. **真实 OpenOCD 运行期**：本线 D2 的真工具检查只做 `--version` 与配置哈希，未执行 `init/examine/reset`；S2 线已另行执行 `init/examine` 并打通 CPU0（见上条），但仍未执行 reset/flash/load/内存写/断点，真实 OpenOCD 的进程/内存/端口影响本线 D3 三态未测。
 3. **U5A5/STM32 第二适配目标**：未接板、未验。
 4. **GPU/首屏数值**：未新增调试 DOM、未改 `client-src`；窗口只证明既有摘要能显示模拟事实，未做 GPU 私有提交/首屏计时测量。
 5. **公开 MCP 第 13 个工具/公开动作名**：未通过；压缩后虽可放下，但需要改写 12 条公开描述并新增公开动作，属待评审冻结面。
@@ -269,5 +269,5 @@ node scripts/runtime-perf/manifest.mjs --evidence deliverables/evidence/debug-d1
 ## 10. 结论口径
 
 - **D1/D2/D3：模拟通过**（真实 Host、真实窗口、真实子进程夹具、真实三态资源），有复跑命令、负例与变异红证。
-- **实机未验**：真实 OpenOCD 连接/目标控制/寄存器/内存/烧录、U5A5/STM32、GPU/首屏数值均未做；不得把本记录的模拟结果写成实机通过。
+- **实机未验**：S2 已通 CPU0 链路（链路预检，不等于本线 e2e）；真实调试适配器与开发版 MCP→Host→适配器→S3→窗口 e2e、CPU1 状态、连接 reset/halt 副作用的接受边界、寄存器/内存/烧录控制、U5A5/STM32、GPU/首屏数值均未做；不得把本记录的模拟结果写成实机通过。
 - **发布决定**：D3 只交开发线，可用于接板前评审；不自动纳入稳定版，不推送、不合入 main。
