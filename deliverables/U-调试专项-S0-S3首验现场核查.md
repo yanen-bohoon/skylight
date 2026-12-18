@@ -85,7 +85,7 @@ python -m esptool --chip esp32s3 --port <PORT> --baud 460800 `
 
 - `[System.IO.Ports.SerialPort]::GetPortNames()` 为空；`VID_303A` PnP 无命中；`Win32_SerialPort` 为空；仅 ST-Link `0483:3748`（与本任务无关）。
 - 6 分钟监控（2026-12-18T06:46:49Z–06:52:44Z，55 次采样，5s 间隔）：`ports`/`esp` 全部为空。证据 `deliverables/evidence/debug-d0/s3/com-presence.ndjson`。
-- **后续**：owner 于 08:0x 让 COM19 枚举（`USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000`，MAC `CC:68:C7:8D:B4:0C`），S1 12 分钟观察完成；S2 驱动修复后 OpenOCD CPU0 链路成功、CPU1 examination 失败、GDB 临时端口发现；详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。
+- **后续**：owner 于 08:0x 让 COM19 枚举（`USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000`，MAC `CC:68:C7:8D:B4:0C`），S1 12 分钟观察完成；S2 驱动修复后 OpenOCD CPU0 链路成功、CPU1 examination 失败（未定）、gdb/telnet/tcl 已 disabled 并验证无 listener；详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。
 
 ### 4.2 历史记录（不作为当前身份）
 
@@ -175,7 +175,7 @@ RS `partitions.csv`（8MB）：
 | S0 当前设备唯一识别 | 已解除 | owner 后续让 COM19 枚举；MAC 与历史一致 |
 | S1 写入 | **未执行（按 owner 要求不重复刷写）** | 设备已由 owner 外部写入 |
 | S1 11 分钟观察 | **完成** | 12 分钟、145 次 RX ready、0 掉线/重枚举；见 S1/S2 报告 |
-| S2 JTAG 接入 | **部分成功** | CPU0 examine/halt/PC/PS/A1/resume 成功；CPU1 examine 失败；`gdb_port 0` 开临时 55347 |
+| S2 JTAG 接入 | **部分成功** | CPU0 examine/halt/PC/PS/A1/resume；CPU1 examine 失败（未定）；端口 disabled 验证无 listener |
 | S3 受控暂停/寄存器/ELF 定位 | 未执行 | 依赖 S2 |
 | 明窗 e2e | 未执行 | 无 debug 适配器/MCP 工具；不用模拟替代 |
 | 稳定版隔离 | 保持 | 未启动/连接/安装 |
@@ -200,7 +200,7 @@ RS `partitions.csv`（8MB）：
 ## 9. 最小下一步
 
 1. **不重复刷写**：owner 已外部写入接收机；S1 只做在线观察，未写/未擦。
-2. **S2 后续**：CPU1 examination 失败需单独确认（是否被应用/电源关闭，勿推断）；`gdb_port 0` 实际开了临时 55347，需显式禁用/绑定验证；CPU0 连接时有一次 reset/halt，需评估无扰边界。
+2. **S2 后续**：CPU1 examination 失败需单独确认（应用未启动/保持复位是候选解释，最终未定）；端口已 `disabled` 验证无 listener，绑定地址日志未证明；CPU0 连接时有 reset/halt，需评估无扰边界。
 3. S3 需在 CPU0 链路与 CPU1 状态澄清后继续。
 4. 明窗 dev Host/MCP/窗口 e2e 需要 D1–D3 debug 适配器；不能用模拟/串口输出替代。
 5. 全程不碰稳定版 Host/安装/真实用户数据；不操作 G030；不写 eFuse/安全配置；只交独立开发线。

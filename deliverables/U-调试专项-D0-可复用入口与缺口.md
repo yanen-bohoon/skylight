@@ -18,7 +18,7 @@
 5. **找到一个 OpenOCD 候选，但不是设计基准**：`C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp32\bin\openocd.exe`，4,131,328 B，SHA256 `46ffe44c…d14d878`，版本 `v0.12.0-esp32-20240318`。它带 `target/stm32u5x.cfg`（U5 家族级），但没有 U5A5/板级专门配置；其 `stm32x5x_common.cfg` 的 `examine-end` 确实写 DBGMCU（调试/看门狗）寄存器，`reset-init` 写 PLL/电压/FLASH_ACR——**不能声称“默认无扰”**；未在真实探针/板上验证（§8）。
 6. **无板可做/不可做已分开**：可做静态审计、源码导入计数、MCP 预算、候选脚本/哈希/事件钩子检查、假进程/模拟后端、夹具 UI 与性能方法演练；不可做真实探针/目标、USB/COM 枚举、OpenOCD `init/examine/reset`、寄存器/内存读写、烧录、U5A5 实板确认、稳定 Host 连接（§7、§8.7）。
 7. **等 D1 前需要澄清的重点**：用哪个 OpenOCD 发行包（xpack 0.12.0-7 未找到 vs ESP-IDF 构建）、debug 动作是否/何时进入公开动作面与 MCP 12 KB 如何取舍、日志/审计/会话种类/错误族的契约扩展、OpenOCD 配置副作用的可接受边界、ST-Link HLA vs dapdirect、以及资源仲裁模型（§9）。
-8. **v1.1 的 S3 首验后续进展**：接收机已确认为 **`D:/BHDJ/G030_TEVAE/TEVAE_ESP32_RS` 的 `receiver`**（产品接收机；C `tests/rx_keepalive_test.c` 仅台架备份，不写入）。RS receiver 已在隔离副本构建：ELF 219,484 B / app 91,424 B，写入计划 `0x10000..0x2651F`（app-only，不碰 NVS/分区表/thermal_base）。owner 后续让 COM19 枚举（MAC `CC:68:C7:8D:B4:0C`），S1 已完成 12 分钟在线观察（145 次 RX ready、0 掉线/重枚举）；owner 安装 oem37/libwdi 驱动后 **S2 CPU0 链路成功**（halt/PC/PS/A1/resume，PC 映射到 `<esp_hal::delay::Delay>::delay`），**CPU1 examination 失败**，并发现 `gdb_port 0` 实际开临时 GDB 端口。**未写入/未擦除**；详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`（S0 见 `deliverables/U-调试专项-S0-S3首验现场核查.md`）。
+8. **v1.1 的 S3 首验后续进展**：接收机已确认为 **`D:/BHDJ/G030_TEVAE/TEVAE_ESP32_RS` 的 `receiver`**（产品接收机；C `tests/rx_keepalive_test.c` 仅台架备份，不写入）。RS receiver 已在隔离副本构建：ELF 219,484 B / app 91,424 B，写入计划 `0x10000..0x2651F`（app-only，不碰 NVS/分区表/thermal_base）。owner 后续让 COM19 枚举（MAC `CC:68:C7:8D:B4:0C`），S1 已完成 12 分钟在线观察（145 次 RX ready、0 掉线/重枚举）；owner 安装 oem37/libwdi 驱动后 **S2 CPU0 链路成功**（halt/PC/PS/A1/resume，PC 映射到 `<esp_hal::delay::Delay>::delay`），**CPU1 examination 失败（原因未定）**；`gdb_port 0` 的临时端口问题已通过 `disabled` runner 复测消除（无 listener）。**未写入/未擦除**；详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`（S0 见 `deliverables/U-调试专项-S0-S3首验现场核查.md`）。
 
 ---
 
@@ -175,11 +175,11 @@ git merge --ff-only af059f4
 | 记录发送机可恢复构建/可信原件/恢复步骤 | C `build_prod`/`releases` app+full 哈希已登记；app-only `0x10000` 恢复命令已写 | 完成（未执行） |
 | S1 预置镜像+匹配 ELF/版本/摘要/活动分区/写入范围；优先 app-only；不猜偏移/不全擦/不改 eFuse/NVS | RS receiver ELF 219,484 B / app 91,424 B、RS 分区表/SHA256；写入范围 `0x10000..0x2651F`；不写 NVS/分区表/bootloader/thermal_base | 已备；未写入（owner 已外部写入） |
 | 11 分钟观察跨两个 ~298s 周期；记录掉线/重枚举/重启/串口/只读反馈 | 12 分钟、145 次 RX ready、0 掉线/重枚举/重启；frames=0，无 TEVA1/TEV_JSON | **完成**（见 S1/S2 报告） |
-| S2/S3 核对 USB Serial/JTAG CDC+JTAG、Espressif OpenOCD、`board/esp32s3-builtin.cfg`、工具链/脚本 | OpenOCD v0.12.0-esp32-20240318；`esp_usb_jtag` VID:PID 303A:1001；脚本哈希/事件钩子已登记；S2 CPU0 examine/halt/PC/PS/A1/resume；CPU1 `Unexpected OCD_ID=0`；`gdb_port 0` 开临时 55347 | S2 部分成功 |
+| S2/S3 核对 USB Serial/JTAG CDC+JTAG、Espressif OpenOCD、`board/esp32s3-builtin.cfg`、工具链/脚本 | OpenOCD v0.12.0-esp32-20240318；`esp_usb_jtag` VID:PID 303A:1001；脚本哈希/事件钩子已登记；S2 CPU0 examine/halt/PC/PS/A1/resume；CPU1 `Unexpected OCD_ID=0`（未定）；端口 disabled 复测无 listener | S2 部分成功 |
 | 明窗 e2e：MCP→Host→适配器→S3，窗口同源证据；断开回收；串口继续；接收机在线 | 无 debug 适配器/MCP 工具；未启动 Host；未用模拟替代 | 未验/阻塞 |
 | 保留接收机在线；留存发送机恢复办法；报告外部 G030 断电/USB 睡眠/驱动/工具链/多候选/无法无扰 | 接收机在线（S1/S2 后 RX ready）；恢复原件已登记；驱动阻塞已记录 | 见 S1/S2 报告 |
 
-**结论**：v1.1 不改变 D0 的底座结论；它把首验对象改为 S3，并要求真实写入/调试。S1 已完成 12 分钟在线观察；S2 驱动修复后 CPU0 链路成功、CPU1 examination 失败、发现临时 GDB 端口；未写入/未擦除任何镜像。详细证据与最小下一步见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`（S0 见 `deliverables/U-调试专项-S0-S3首验现场核查.md`）。
+**结论**：v1.1 不改变 D0 的底座结论；它把首验对象改为 S3，并要求真实写入/调试。S1 已完成 12 分钟在线观察；S2 驱动修复后 CPU0 链路成功、CPU1 examination 失败（未定）、端口 disabled 复测无 listener；未写入/未擦除任何镜像。详细证据与最小下一步见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`（S0 见 `deliverables/U-调试专项-S0-S3首验现场核查.md`）。
 
 ---
 
@@ -563,7 +563,7 @@ target/stm32u5x.cfg
 - 目录内有 `share/openocd/contrib/60-openocd.rules`（Linux udev 规则，未被候选自动安装）和 `OpenULINK/ulink_firmware.hex`（另一种探针的固件，未使用）。
 - 候选目录内**未发现** `LICENSE`/`COPYING`/`NOTICE`；`--version` 声明 GPL v2。若作为随包分发候选，需按正式设计补齐许可证/源码要约/第三方声明（D0 不判断合规）。
 - **未测**：运行期是否写文件、是否打开默认端口、是否枚举 USB、是否申请管理员权限、是否加载驱动；`--version` 不会连接探针，但 `init`/target config 未执行。
-- **默认端口风险**：候选脚本没有 `bindto`/`telnet_port`/`gdb_port`/`tcl_port` 设置；OpenOCD 默认会开启 Telnet/GDB/Tcl 服务。正式设计要求 GDB/Telnet 显式禁用、不能把端口 0 当可靠禁用；D1/D2 必须用显式启动参数/配置验证，D0 未运行。
+- **默认端口风险**：候选脚本没有 `bindto`/`telnet_port`/`gdb_port`/`tcl_port` 设置；OpenOCD 默认会开启 Telnet/GDB/Tcl 服务。正式设计要求 GDB/Telnet 显式禁用、不能把端口 0 当可靠禁用；S2 已实测：`gdb_port 0` 会自动开 55347，改为 `disabled` 后运行中/关闭后均无 listener（证据见 S1/S2 报告）。
 
 ### 8.7 没做什么 / 不能声称什么
 

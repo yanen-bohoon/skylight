@@ -8,6 +8,11 @@ from pathlib import Path
 
 root = Path(sys.argv[1] if len(sys.argv) > 1 else '.')
 run = root / 'deliverables/evidence/debug-d0/s3/s2/openocd-run.txt'
+err = root / 'deliverables/evidence/debug-d0/s3/s2/openocd-run.err.txt'
+# New runner writes OpenOCD's stderr log; stdout may be empty.
+if (not run.exists()) or (not run.read_text(encoding='utf-8-sig', errors='replace').strip()):
+    if err.exists():
+        run = err
 elf = root / 'deliverables/evidence/debug-d0/s3/s2/owner-receiver.elf'
 a2l = Path('/mnt/c/Users/Administrator/.rustup/toolchains/esp/xtensa-esp-elf/bin/xtensa-esp32s3-elf-addr2line.exe')
 
