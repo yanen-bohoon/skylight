@@ -1,9 +1,9 @@
 {
   "schema": "skylight-runtime-retest-sha256/1",
-  "generatedAt": "2026-12-18T14:32:37.510Z",
+  "generatedAt": "2026-12-18T14:32:53.900Z",
   "root": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-s3-demo",
-  "fileCount": 27,
-  "totalBytes": 1560799,
+  "fileCount": 28,
+  "totalBytes": 1563598,
   "files": [
     {
       "path": "desktop-window-before-open.png",
@@ -39,6 +39,11 @@
       "path": "final-residue-check.txt",
       "bytes": 437,
       "sha256": "2e9c94f3e0d8238fe698f2c1f7e7c9e4fc297f564fbd4caa90528b32c42d6ca8"
+    },
+    {
+      "path": "git-object-check-demo.txt",
+      "bytes": 2799,
+      "sha256": "b5196423af95bcbf09db20c36791cfcb0031337c8b822ea837d167c3cad399e6"
     },
     {
       "path": "host-stderr.txt",
