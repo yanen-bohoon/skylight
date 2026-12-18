@@ -98,7 +98,7 @@ node scripts/debug-d1/run-d1-e2e.mjs --no-window
   - **隔离 dev MCP**：`tools/list` 只有 1 个 dev-only `debug` 工具；`tools/call` 的 `initialize/list/open/run/state/cancel/read/close` 原始请求与响应记录在 `d1-mcp-exchange.json`；`state` 响应 `summary.command.operationId=op-d1-e2e-run`；`run` 终态 `{cancelled:true, code:'session/aborted', details.operationId:'op-d1-e2e-run', reason:'caller'}`；`read` 的 phases `started, progress×2, cancel-requested, cancelled`、operationIds 只有该 id；`close` 回 closed。
   - **真实窗口**：Electron 44.12.2 隔离 `SKYLIGHT_HOME`/`--user-data-dir`，CDP 读取既有设备摘要，内文包含
     `操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）`（保持原样）与
-    `最近设备反馈 [来源未验证] [sim] debug op=op-d1-e2e-run · action=debug.run · phase=running · progress=1/32 · session=sim-debug-1 · source=simulated`；
+    `最近设备反馈 [来源未验证] [sim] debug op=op-d1-e2e-run · action=debug.run · phase=running · progress=2/32 · session=sim-debug-1 · source=simulated`；
     `window.operationIdVisible=true`、`showsDebugFeedback=true`，截图 `window-device-summary.png`。关闭后 `windowSummaryAfterClose.operationIdVisible=true`（phase=cancelled）。
   - `crossSurface={operationId:'op-d1-e2e-run', hostRpcVisible:true, mcpVisible:true, windowVisible:true}`；**没有**新增调试卡/DOM/轮询，也没有改 client-src。
 - **公开面不变**：`publicFace={toolCount:12, toolsJsonBytes:11,791, guardBytes:12,288, actionCount:41, unchanged:true}`；dev MCP 的 `tools/list` 只有 1 个 `debug` 工具，**不是**产品 12 工具面。
