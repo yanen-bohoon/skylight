@@ -16,6 +16,7 @@
 | `openocd-u5-scripts.txt` | U5 include 链、关键脚本哈希、`examine-end`/`reset-init`/`halted`/`gdb-flash-erase-start`/tpiu 原文 |
 | `readonly-search.md` | 搜索范围、命中/未命中、未进入 `stable-install`、全 C 递归超时等限制 |
 | `version-and-boundary.txt` | 分支/HEAD/冻结 main/产品 commit/design-input 哈希/未做事项 |
+| `s3/` | v1.1 ESP32-S3 首验 S0 证据：RS receiver 构建、C 台架备份、发送机恢复、COM 监控、OpenOCD 脚本 |
 | `sha256-manifest.txt` | 交付物 + design-input + 证据 + 脚本的 SHA256 清单（清单自身不列入） |
 
 ## 复跑脚本

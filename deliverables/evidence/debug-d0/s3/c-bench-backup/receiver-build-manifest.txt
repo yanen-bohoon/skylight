@@ -1,4 +1,6 @@
-# S3 receiver build manifest（隔离构建，未写入设备）
+# C 台架接收固件构建清单（仅备份，不写入生产）
+
+> 本目录是 C 工作区未跟踪的 `tests/rx_keepalive_test.c`（LoRa receiver keepalive，bring-up 台架测试）的隔离构建产物。按协调方 2026-12-18 决定，**产品接收机使用 RS `TEVAE_ESP32_RS` 的 `receiver`**；本目录仅备用，未经 owner/专家明确同意不写入。
 
 - 构建时间：2026-12-18 14:50（本地）/ 06:50 UTC。
 - 构建位置：`C:\Users\Administrator\AppData\Local\Temp\skylight-debug-d0\TEVAE_ESP32_rx`（隔离副本；原工作区未改）。

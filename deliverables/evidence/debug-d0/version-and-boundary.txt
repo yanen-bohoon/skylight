@@ -33,5 +33,7 @@ installed_tool_or_driver=no
 
 ## S3 v1.1 status
 s3_com_presence_6min=none
+s3_receiver_firmware=RS_TEVAE_ESP32_RS_receiver
 s3_receiver_build=isolated_copy_ok
+s3_c_bench_build=isolated_copy_ok_backup_only
 s3_write=not_executed
