@@ -1,0 +1,31 @@
+[S3-B] isolated home: C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-e7eSEn
+[S3-B] preflight: tool hash/version/scripts
+[S3-B] preflight: isolation gate
+[S3-B] preflight: PnP
+[S3-B] preflight: processes
+[S3-B] preflight: serial COM19 before OpenOCD
+[S3-B] preflight passed
+[S3-B] starting isolated host (real OpenOCD enabled)
+[S3-B] starting isolated dev MCP
+[S3-B] starting visible Electron window before open
+[S3-B] window placement {"found":true,"pid":25868,"hwnd":3742092,"title":"Skylight","visible":true,"iconic":false,"foreground":true,"foregroundHandle":3742092,"rect":{"left":240,"top":70,"width":1440,"height":900},"screen":{"width":1920,"height":1080}}
+[S3-B] open via dev MCP (op-d4-real-open)
+[S3-B] open ok: mac=CC:68:C7:8D:B4:0C pid=37012 tclPort=52282 cpu1=failed
+[S3-B] state via dev MCP after open
+[S3-B] run via dev MCP (op-d4-real-run)
+[S3-B] run ok: resumed=true pc=0x42015a1a
+[S3-B] holding debug session open for 600000 ms (target running; window visible)
+[S3-B] hold 60s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 120s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 180s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 240s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 300s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 360s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 420s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 480s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 540s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold 600s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true
+[S3-B] hold completed; closing debug session
+[S3-B] close via dev MCP (op-d4-real-close)
+[S3-B] cross-surface ok: {"operationId":"op-d4-real-run","hostRpcVisible":true,"mcpVisible":true,"windowVisible":true,"windowRequested":true,"windowStatus":"ready"}
+[S3-B] post: reopening COM19

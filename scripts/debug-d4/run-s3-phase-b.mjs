@@ -41,6 +41,27 @@ const PS_EXE = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
 const args = new Set(outIndex >= 0
   ? rawArgs.filter((value, index) => index !== outIndex && index !== outIndex + 1)
   : rawArgs);
+const argValue = (name, fallback = null) => {
+  const index = rawArgs.indexOf(name);
+  return index >= 0 && rawArgs[index + 1] !== undefined ? rawArgs[index + 1] : fallback;
+};
+// 现场演示模式（test-only）：可见窗口、指定位置/尺寸、run 后保持 session 打开一段时间再 close。
+const DEMO = rawArgs.includes('--demo');
+const holdRaw = Number(argValue('--hold-ms', DEMO ? '600000' : '0'));
+const HOLD_MS = Number.isFinite(holdRaw) && holdRaw > 0 ? Math.floor(holdRaw) : 0;
+const WINDOW_RECT = (() => {
+  const raw = argValue('--window-rect', DEMO ? '240,70,1440,900' : null);
+  if (raw === null) return null;
+  const parts = String(raw).split(',').map((value) => Number(value.trim()));
+  return parts.length === 4 && parts.every((value) => Number.isFinite(value))
+    ? { x: parts[0], y: parts[1], width: parts[2], height: parts[3] }
+    : null;
+})();
+const WINDOW_BEFORE_OPEN = DEMO || rawArgs.includes('--window-before-open');
+const FOREGROUND = DEMO || rawArgs.includes('--foreground');
+if (argValue('--window-rect', null) !== null && WINDOW_RECT === null) {
+  throw new Error('--window-rect 需要 x,y,width,height 四个数字');
+}
 const WITH_WINDOW = process.platform === 'win32' && !args.has('--no-window');
 const require = createRequire(import.meta.url);
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
@@ -458,6 +479,8 @@ async function startWindow(home) {
     port,
     pid: child.pid,
     logs,
+    child,
+    alive: () => child.exitCode === null,
     summaryText: '',
     summaryBody: '',
     operationIdVisible: false,
@@ -544,6 +567,116 @@ async function startWindow(home) {
     });
     return evaluation.result?.value ?? { clicked: false, reason: 'no-result' };
   };
+  control.reload = async () => {
+    await call('Page.reload', { ignoreCache: true });
+    await sleep(1_000);
+  };
+  control.ensureText = async (needle, label, timeoutMs = 20_000) => {
+    // 产品没有轮询：先点既有刷新按钮；若空态没有按钮，再重载页面强制拉一次 devices.state。
+    let clicked = false;
+    try {
+      const refresh = await control.clickRefresh();
+      clicked = refresh?.clicked === true;
+    } catch { /* 下面按 missing 处理 */ }
+    if (!clicked) {
+      try { await control.reload(); } catch { /* 下面读取再看 */ }
+    }
+    await control.waitForText(needle, label, timeoutMs);
+    if (control.operationIdVisible === true) return true;
+    try { await control.reload(); } catch { /* 下面读取再看 */ }
+    await control.waitForText(needle, `${label} (reload)`, timeoutMs);
+    return control.operationIdVisible === true;
+  };
+  /** 把真实 Electron 窗口移到指定位置/尺寸并尝试前台显示；只读/操作窗口，不碰产品代码。 */
+  control.placeWindow = async (rect) => {
+    const script = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class SkylightWin32 {
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+}
+"@
+$targetPid = ${control.pid}
+$hwnd = [IntPtr]::Zero
+$proc = $null
+for ($i = 0; $i -lt 120; $i++) {
+  $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+  if ($proc -ne $null -and $proc.MainWindowHandle -ne 0) { $hwnd = [IntPtr]$proc.MainWindowHandle; break }
+  Start-Sleep -Milliseconds 100
+}
+if ($hwnd -eq [IntPtr]::Zero) {
+  [ordered]@{ found = $false; pid = $targetPid; visible = $false; foreground = $false } | ConvertTo-Json -Compress
+  exit 0
+}
+[void][SkylightWin32]::ShowWindow($hwnd, 9)
+[void][SkylightWin32]::MoveWindow($hwnd, ${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}, $true)
+[void][SkylightWin32]::BringWindowToTop($hwnd)
+try { $wshell = New-Object -ComObject WScript.Shell; [void]$wshell.AppActivate($targetPid) } catch { }
+[void][SkylightWin32]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002)
+[void][SkylightWin32]::SetForegroundWindow($hwnd)
+[SkylightWin32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+[void][SkylightWin32]::SetForegroundWindow($hwnd)
+[SkylightWin32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+[void][SkylightWin32]::SetWindowPos($hwnd, [IntPtr](-2), 0, 0, 0, 0, 0x0001 -bor 0x0002)
+Start-Sleep -Milliseconds 300
+$rectOut = New-Object SkylightWin32+RECT
+[void][SkylightWin32]::GetWindowRect($hwnd, [ref]$rectOut)
+$fg = [SkylightWin32]::GetForegroundWindow()
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+[ordered]@{
+  found = $true
+  pid = $targetPid
+  hwnd = [int64]$hwnd
+  title = [string]$proc.MainWindowTitle
+  visible = [bool][SkylightWin32]::IsWindowVisible($hwnd)
+  iconic = [bool][SkylightWin32]::IsIconic($hwnd)
+  foreground = ([int64]$fg -eq [int64]$hwnd)
+  foregroundHandle = [int64]$fg
+  rect = [ordered]@{ left = $rectOut.Left; top = $rectOut.Top; width = $rectOut.Right - $rectOut.Left; height = $rectOut.Bottom - $rectOut.Top }
+  screen = [ordered]@{ width = $screen.Width; height = $screen.Height }
+} | ConvertTo-Json -Depth 6 -Compress
+`;
+    const result = await psJson(script);
+    if (result.json === null) {
+      throw new Error(`window placement failed: ${(result.stderr || result.stdout).slice(-2000)}`);
+    }
+    return result.json;
+  };
+  /** 桌面级截图：证明窗口真的在屏幕上（不是只有 CDP 内容）。 */
+  control.desktopScreenshot = async (name) => {
+    const file = join(OUT, name);
+    const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($b.X, $b.Y, 0, 0, $b.Size)
+$bmp.Save('${file}', [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $bmp.Dispose()
+'ok'
+`;
+    const result = await runProcess(PS_EXE, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script]);
+    if (result.code !== 0) throw new Error(`desktop screenshot failed: ${(result.stderr || result.stdout).slice(-2000)}`);
+    control.screenshots.push(name);
+    return { file: name, bytes: existsSync(file) ? statSync(file).size : null };
+  };
   control.screenshot = async (name) => {
     const shot = await call('Page.captureScreenshot', { format: 'png' });
     await writeFile(join(OUT, name), Buffer.from(shot.data, 'base64'));
@@ -590,6 +723,16 @@ function makeEvidence() {
       note: 'Phase B 使用真实 ESP-IDF OpenOCD + 真实 USB-JTAG 探针/板；不设 SKYLIGHT_OPENOCD_PREFIX_ARGS。',
     },
     windowRequested: WITH_WINDOW,
+    demo: {
+      requested: DEMO,
+      holdMs: HOLD_MS,
+      windowRectRequested: WINDOW_RECT,
+      windowBeforeOpen: WINDOW_BEFORE_OPEN,
+      foregroundRequested: FOREGROUND,
+      windowPlacement: null,
+      desktopScreenshots: [],
+      hold: null,
+    },
     preflight: null,
     open: null,
     stateAfterOpen: null,
@@ -846,6 +989,39 @@ async function main() {
     };
     if (tools.length !== 1 || tools[0]?.name !== 'debug') throw new Error('dev MCP did not expose exactly one debug tool');
 
+    if (WITH_WINDOW && WINDOW_BEFORE_OPEN) {
+      log('[S3-B] starting visible Electron window before open');
+      windowCtl = await startWindow(home);
+      evidence.window = {
+        status: windowCtl.status,
+        pid: windowCtl.pid,
+        port: windowCtl.port,
+        screenshots: [],
+        note: '真实 Electron 窗口只读既有 devices.state.recent.feedback；不新增调试 DOM、不轮询。演示模式在 open 前启动窗口并置于前台。',
+      };
+      if (windowCtl.status !== 'ready') {
+        throw new Error(`window failed to start: ${windowCtl.status} ${windowCtl.reason ?? ''}`);
+      }
+      if (WINDOW_RECT !== null) {
+        const placement = await windowCtl.placeWindow(WINDOW_RECT);
+        evidence.window.placement = placement;
+        evidence.demo.windowPlacement = placement;
+        log(`[S3-B] window placement ${JSON.stringify(placement)}`);
+        if (placement?.found !== true || placement?.visible !== true) {
+          throw new Error(`window handle/visibility failed: ${JSON.stringify(placement)}`);
+        }
+      }
+      await windowCtl.readSummary();
+      evidence.window.beforeOpen = {
+        text: windowCtl.summaryText,
+        body: windowCtl.summaryBody,
+        hasDeviceSummary: windowCtl.hasDeviceSummary,
+      };
+      if (DEMO) {
+        evidence.demo.desktopScreenshots.push(await windowCtl.desktopScreenshot('desktop-window-before-open.png'));
+      }
+    }
+
     log(`[S3-B] open via dev MCP (${OPEN_ID})`);
     const open = await mcp.callDebug({ command: 'open', projectKey: PROJECT, operationId: OPEN_ID });
     const openResult = open.payload?.result;
@@ -968,6 +1144,23 @@ async function main() {
     }
     await deviceStateRpc('devices.state (after open)');
 
+    if (WITH_WINDOW && WINDOW_BEFORE_OPEN && windowCtl?.status === 'ready') {
+      const shown = await windowCtl.ensureText(OPEN_ID, `window summary shows ${OPEN_ID}`, 20_000);
+      evidence.window.afterOpen = {
+        text: windowCtl.summaryText,
+        body: windowCtl.summaryBody,
+        hasDeviceSummary: windowCtl.hasDeviceSummary,
+        showsDevice: windowCtl.showsDevice,
+        operationIdVisible: windowCtl.operationIdVisible,
+        showsOpenOcdFeedback: /action=debug\.open/.test(windowCtl.summaryText) && /source=openocd/.test(windowCtl.summaryText),
+      };
+      if (shown !== true) throw new Error(`window did not show ${OPEN_ID}`);
+      await windowCtl.screenshot('window-s3-open.png');
+      if (DEMO) {
+        evidence.demo.desktopScreenshots.push(await windowCtl.desktopScreenshot('desktop-window-open.png'));
+      }
+    }
+
     log(`[S3-B] run via dev MCP (${RUN_ID})`);
     const runStartedAt = Date.now();
     const runMcpPromise = mcp.callDebug({ command: 'run', projectKey: PROJECT, deviceId: DEVICE, operationId: RUN_ID });
@@ -999,9 +1192,8 @@ async function main() {
     }
     const runMcp = await runMcpPromise;
     const runResult = runMcp.payload?.result;
-    const inFlightSample = await runInFlightSamplePromise;
-    inFlightSample.runSettledWhenSampled = runDone;
-    evidence.resources.runIssued = inFlightSample;
+    // 先做 run 后的 Host RPC/state/read/窗口刷新，避免采样 PowerShell 把窗口快照拖过 5s 轴 TTL；
+    // 在途采样已经启动，稍后再收它的结果。
     // Host /rpc 面：即使 run 太快没被轮询捕捉，结束后立即再读一次摘要，仍以同一 operation id 为准。
     const postRunStateRpc = await collectHostRpc(host.discovery, 'debug.openocd', { command: 'state', projectKey: PROJECT, deviceId: DEVICE });
     rpcExchanges.push({
@@ -1080,30 +1272,29 @@ async function main() {
     };
     if (!evidence.read.operationIds.includes(RUN_ID)) throw new Error('cursor lost the run operation id');
 
-    const runDoneSample = await sample('run-done');
-    evidence.resources.runDone = runDoneSample;
-    if ((runDoneSample.os?.openocd ?? []).length !== 1) throw new Error('OpenOCD process disappeared after run');
-
     if (WITH_WINDOW) {
-      log('[S3-B] starting Electron window after run');
-      windowCtl = await startWindow(home);
-      evidence.window = {
-        status: windowCtl.status,
-        pid: windowCtl.pid,
-        port: windowCtl.port,
-        screenshots: [],
-        note: '真实 Electron 窗口只读既有 devices.state.recent.feedback；不新增调试 DOM、不轮询。在 run 完成后启动窗口，使首次 devices.state 快照包含 run operation id；如未出现，用既有“刷新设备投影”按钮再取。',
-      };
-      if (windowCtl.status === 'ready') {
-        await windowCtl.waitForText(RUN_ID, `window summary shows ${RUN_ID}`, 20_000);
-        if (windowCtl.operationIdVisible !== true) {
-          try {
-            evidence.window.refresh = await windowCtl.clickRefresh();
-          } catch (error) {
-            evidence.window.refreshError = error instanceof Error ? error.message : String(error);
+      if (!WINDOW_BEFORE_OPEN || windowCtl === null) {
+        log('[S3-B] starting Electron window after run');
+        windowCtl = await startWindow(home);
+        evidence.window = {
+          status: windowCtl.status,
+          pid: windowCtl.pid,
+          port: windowCtl.port,
+          screenshots: [],
+          note: '真实 Electron 窗口只读既有 devices.state.recent.feedback；不新增调试 DOM、不轮询。在 run 完成后启动窗口，使首次 devices.state 快照包含 run operation id；如未出现，用既有“刷新设备投影”按钮再取。',
+        };
+        if (windowCtl.status === 'ready' && WINDOW_RECT !== null) {
+          const placement = await windowCtl.placeWindow(WINDOW_RECT);
+          evidence.window.placement = placement;
+          evidence.demo.windowPlacement = placement;
+          log(`[S3-B] window placement ${JSON.stringify(placement)}`);
+          if (placement?.found !== true || placement?.visible !== true) {
+            throw new Error(`window handle/visibility failed: ${JSON.stringify(placement)}`);
           }
-          await windowCtl.waitForText(RUN_ID, `window summary shows ${RUN_ID} after refresh`, 20_000);
         }
+      }
+      if (windowCtl.status === 'ready') {
+        const shown = await windowCtl.ensureText(RUN_ID, `window summary shows ${RUN_ID}`, 20_000);
         evidence.window.afterRun = {
           text: windowCtl.summaryText,
           body: windowCtl.summaryBody,
@@ -1112,8 +1303,95 @@ async function main() {
           operationIdVisible: windowCtl.operationIdVisible,
           showsOpenOcdFeedback: /action=debug\.run/.test(windowCtl.summaryText) && /source=openocd/.test(windowCtl.summaryText),
         };
+        if (shown !== true) throw new Error(`window did not show ${RUN_ID}`);
         await windowCtl.screenshot('window-s3-device-summary.png');
+        if (DEMO) {
+          evidence.demo.desktopScreenshots.push(await windowCtl.desktopScreenshot('desktop-window-run.png'));
+        }
       }
+    }
+
+    const inFlightSample = await runInFlightSamplePromise;
+    inFlightSample.runSettledWhenSampled = runDone;
+    evidence.resources.runIssued = inFlightSample;
+
+    const runDoneSample = await sample('run-done');
+    evidence.resources.runDone = runDoneSample;
+    if ((runDoneSample.os?.openocd ?? []).length !== 1) throw new Error('OpenOCD process disappeared after run');
+
+    if (HOLD_MS > 0) {
+      const hold = {
+        requestedMs: HOLD_MS,
+        startedAt: new Date().toISOString(),
+        samples: [],
+        completed: false,
+        interruptedBy: null,
+      };
+      evidence.demo.hold = hold;
+      log(`[S3-B] holding debug session open for ${HOLD_MS} ms (target running; window visible)`);
+      const holdStart = Date.now();
+      while (Date.now() - holdStart < HOLD_MS) {
+        const remaining = HOLD_MS - (Date.now() - holdStart);
+        await sleep(Math.min(60_000, remaining));
+        const elapsedMs = Date.now() - holdStart;
+        const label = `${Math.round(elapsedMs / 1000)}s`;
+        let serviceStats = null;
+        let stateSummary = null;
+        let rpcError = null;
+        try {
+          serviceStats = await statsRpc(`debug.openocd stats (hold ${label})`);
+          const stateRpc = await collectHostRpc(host.discovery, 'debug.openocd', {
+            command: 'state', projectKey: PROJECT, deviceId: DEVICE,
+          });
+          rpcExchanges.push({
+            name: `debug.openocd state (hold ${label})`,
+            request: { action: 'debug.openocd', params: { command: 'state', projectKey: PROJECT, deviceId: DEVICE } },
+            response: stateRpc,
+          });
+          stateSummary = stateRpc.body?.value?.summary ?? null;
+        } catch (error) {
+          rpcError = error instanceof Error ? error.message : String(error);
+        }
+        const windowAlive = windowCtl === null ? null : windowCtl.alive();
+        const hostAlive = host.child.exitCode === null;
+        const row = {
+          at: new Date().toISOString(),
+          elapsedMs,
+          serviceStats,
+          sessionState: stateSummary?.state ?? null,
+          commandOperationId: stateSummary?.command?.operationId ?? null,
+          commandState: stateSummary?.command?.state ?? null,
+          pidAlive: openedPid === null ? null : pidAlive(openedPid),
+          tcp: openedPort === null ? null : await tcpProbe(openedPort),
+          windowAlive,
+          hostAlive,
+          rpcError,
+        };
+        hold.samples.push(row);
+        log(`[S3-B] hold ${label}: sessions=${row.serviceStats?.sessions ?? '-'} processes=${row.serviceStats?.processes ?? '-'} pending=${row.serviceStats?.pending ?? '-'} command=${row.commandState ?? '-'} pidAlive=${row.pidAlive} tcp=${row.tcp} windowAlive=${row.windowAlive} hostAlive=${row.hostAlive}${row.rpcError === null ? '' : ` rpcError=${row.rpcError}`}`);
+        if (windowAlive === false) { hold.interruptedBy = 'window-closed'; break; }
+        if (hostAlive !== true) { hold.interruptedBy = 'host-exited'; break; }
+        if (rpcError !== null) { hold.interruptedBy = 'host-rpc-failed'; break; }
+      }
+      hold.endedAt = new Date().toISOString();
+      hold.completed = hold.interruptedBy === null && Date.now() - holdStart >= HOLD_MS;
+      if (windowCtl?.status === 'ready' && hold.completed) {
+        await windowCtl.readSummary();
+        evidence.window.holdEnd = {
+          text: windowCtl.summaryText,
+          body: windowCtl.summaryBody,
+          hasDeviceSummary: windowCtl.hasDeviceSummary,
+          showsDevice: windowCtl.showsDevice,
+          operationIdVisible: windowCtl.summaryText.includes(RUN_ID),
+        };
+        await windowCtl.screenshot('window-s3-hold-end.png');
+        evidence.demo.desktopScreenshots.push(await windowCtl.desktopScreenshot('desktop-window-hold-end.png'));
+      }
+      if (hold.interruptedBy !== null) {
+        throw new Error(`demo hold interrupted: ${hold.interruptedBy}${hold.samples.at(-1)?.rpcError === null || hold.samples.at(-1)?.rpcError === undefined ? '' : ` (${hold.samples.at(-1).rpcError})`}`);
+      }
+      if (hold.completed !== true) throw new Error('demo hold did not complete');
+      log('[S3-B] hold completed; closing debug session');
     }
 
     log(`[S3-B] close via dev MCP (${CLOSE_ID})`);
@@ -1290,6 +1568,13 @@ async function main() {
       && evidence.crossSurface?.hostRpcVisible === true
       && evidence.crossSurface?.mcpVisible === true
       && (WITH_WINDOW ? evidence.crossSurface?.windowVisible === true : true)
+      && (DEMO
+        ? evidence.demo?.hold?.completed === true
+          && evidence.window?.placement?.visible === true
+          && evidence.window?.beforeOpen !== undefined
+          && evidence.window?.afterOpen?.operationIdVisible === true
+          && evidence.window?.afterRun?.operationIdVisible === true
+        : true)
       && evidence.serial.post?.opened === true
       && evidence.serial.post?.rxReady > 0
       && evidence.postChecks?.com19Present === true
