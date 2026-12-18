@@ -11,6 +11,8 @@
 
 **🔴 需返工/补证（产品代码未发现功能性阻断；2 项交付阻断）。**
 
+> **复评更新（HEAD `6025800`）**：作者已返工，B1/B2 与 N1–N4 已关闭；最终结论以文末《复评（返工后，HEAD 6025800）》为准，**🟢 可进入下一单元**，剩余均为非阻断残余。
+
 D1–D3 的主体实现质量高于本仓库既往同规模批次：F7 壳能力、默认关闭门、绑定/代次/Run、取消链、进度游标、closeOnce、真实子进程八类异常、三态资源与负例/变异红证都能复跑；41 动作 / 12 工具 / 11,791 B / 12,288 B 守卫、日志/审计/会话种类/错误族/DOM 均未被扩写。放入下一单元前必须先解决两项：**① D1 验收口径未满足却被写成“D1 完成”**（窗口不含 operation id，隔离 MCP 结构性不可达）；**② 证据 manifest 把两个被 `.gitignore` 忽略、未入库的 `.log` 当成证据文件**，fresh checkout 无法校验 2/13 条哈希。另有 12 项非阻断问题/风险（含一个会留下“幽灵 busy 设备”的 open 失败副作用、close 无界等待、同 id 晚到帧契约漏洞、Windows 子树回收未验等）。
 
 ---
@@ -218,3 +220,108 @@ D1–D3 的主体实现质量高于本仓库既往同规模批次：F7 壳能力
 - **D3 交付**：四态数字同源、可复跑，GC 噪声被正确限定；但“MB/MiB”要统一，“数据记录 vs 运行时资源”要分列，句柄证据可补进报告（N8/N9）。
 - **证据**：14 条负例与 3 条变异真实变红；但 manifest 含两个未入库 `.log`（B2），且校验器不覆盖 `real-tool-check.json`/pending/窗口失败硬门（N10）。
 - **发布决定**：维持“只交开发线、不自动纳入稳定版”；在 B1/B2 关闭前，不建议把本批标记为可进入下一单元。
+
+---
+
+# 复评（返工后，HEAD `6025800`）
+
+- **复评对象**：`addf236`（dev MCP + 窗口 operation id + N1–N4）、`9497c83`（最终证据/隔离 dispose）、`6025800`（窗口进度证据对齐）。基线为本评审原提交 `6f36a38`；工作区评审前 `git status --porcelain` 为空。
+- **复评范围**：只复核 B1、B2、N1–N4 与回归；不重新展开 N5–N13（开发记录 §11 已登记接受/待后续）。
+- **复评方式**：读 diff 与完整上下文；全量 `npm test`；定向 29 条新测/58 条受影响既有测/编码；Windows Node 复跑带真实 Electron 窗口的 D1 e2e；独立 24 项 dev MCP 协议/门禁/公开面探针；独立 N1–N4 生命周期探针；复跑 21 条负例、7 条变异；逐文件核对 manifest 与 HEAD。
+
+## 复评结论
+
+**🟢 可进入下一单元。** B1/B2 与 N1–N4 均已关闭；D1 在“隔离 dev MCP 是测试工具、不是产品 MCP 面；产品第 13 个工具仍未通过”的前提下可以记为完成；剩余 7 项为**非阻断**残余（见 §五），无一项改变冻结面、默认关闭、D1 三面同 operation id 或 N1–N4 的目标行为。
+
+## 一、B1：隔离 dev MCP + 窗口 operation id
+
+### 1.1 dev MCP 协议、门禁与公开面（独立探针 24/24）
+
+我未复用它自己的 e2e 客户端，而是另写 `/tmp` 探针：起一个真实 Host（临时 `SKYLIGHT_HOME`），起 `scripts/debug-d1/dev-mcp-server.mjs`，直接以 newline-delimited JSON-RPC 对话。结果：
+
+| 检查 | 结果 |
+|---|---|
+| 无 `SKYLIGHT_DEBUG_SIM` / 无 `SKYLIGHT_HOME` / 两者都无 | 均**退出码 2**，stderr 为 disabled 文案 |
+| `initialize` | `serverInfo.name=skylight-debug-dev-mcp`、`version=0.0.0-dev`、`protocolVersion=2024-11-05` |
+| `tools/list` | **恰好 1 个工具 `debug`**；`inputSchema.required=['projectKey','command']`；有 dev-only `operationId` |
+| `ping` | 正常空结果 |
+| `tools/call open/run/state/cancel/read/close` | 经 Host `/rpc` shell 身份完成；`run` 终态 `session/aborted`、`details.operationId=review-run-1`；`state`、Host RPC `state`、`devices.state.recent.feedback` 三处同号；`close` 后 `stats` 全 0 |
+| 未知工具 / 未知方法 / 缺 projectKey / 非法 JSON 行 | `-32602` / `-32601` / tool error / 存活并继续响应 |
+| 监听 | 该 dev MCP 进程 `Get-NetTCPConnection` 计数 **0**（纯 stdio） |
+| 产品公开面 | `TOOL_NAMES=12`、`JSON.stringify(TOOLS)=11,791 B`、`ACTION_LIST=41`、`TOOL_NAMES` 不含 `debug` |
+| 产品引用 | `host/ app/ mcp/ shell/ client-src/` 中无 `dev-mcp/devMcp/DEV_MCP` 引用；dev MCP 只存在于 `scripts/debug-d1/` 与测试 |
+
+`scripts/debug-d1/dev-mcp-server.mjs:31-35` 的门禁与产品 sim 一致（缺一 false）；`:116-127` 失败退出 2；`:145-200` 是标准 `initialize/tools/list/ping/tools/call`；`:131-143` 只读 discovery、带 root token 与 `client.kind:'shell'`，token 不出现在任何响应或证据里。`test/debug-dev-mcp.test.mjs` 只测门禁与声明，真实协议由 e2e/我的探针覆盖。
+
+### 1.2 窗口与 crossSurface
+
+- 我用 Windows Node 复跑完整 `run-d1-e2e.mjs`（**带真实 Electron 窗口**，不是 `--no-window`）：`simulatedPass:true`、`crossSurface={hostRpcVisible:true, mcpVisible:true, windowVisible:true}`、`window.status:ok`、`window.operationIdVisible:true`、`window.showsDebugFeedback:true`、`devMcpDisabledExit.exit:2`、`publicFace.unchanged:true`、`statsAfterClose` 全 0、两个 Host 退出码 0。
+- committed 截图我已看：既有摘要的“最近设备反馈”行在截图中可见
+  `[来源未验证] [sim] debug op=op-d1-e2e-run · action=debug.run · phase=r…`（既有 `maxWidth:52ch` 的省略号截断）；
+  `d1-e2e.json.window.summaryText` 的同一行是完整
+  `[来源未验证] 18:40:03.115 [sim] debug op=op-d1-e2e-run · action=debug.run · phase=running · progress=2/32 · session=sim-debug-1 · source=simulated`；
+  同一摘要的“操作者 / 当前动作 / 阶段 / 进度 / 等待原因”仍是“未提供（批次 2）”。`window.operationIdVisible=true`、`showsDebugFeedback=true`；`windowSummaryAfterClose.operationIdVisible=true`（phase=cancelled）。
+- `host/device-actions.js:376-404` 在既有 `recentProjectionOf` 里加 debug feedback 分支；`:295` 的 `feedbackTextOf` 做 ANSI/控制字符清理并截到 512 字符；`host/debug-service.js:481-505` 生成一行 bounded feedback。`client-src/` 零 diff，无新 DOM/卡片/轮询；窗口的 `[来源未验证]` 是既有客户端对非 `device` 来源的标签，文本里已写 `source=simulated`，开发记录 §3.3 如实列出。
+- **D1 判定**：在任务给定的前提下，**可以记为完成**——真实 Host RPC、隔离 dev MCP、真实窗口既有摘要三处看到同一 `op-d1-e2e-run`；窗口固定 operator 行仍“未提供（批次 2）”且被如实说明；产品 MCP 第 13 个工具仍未通过，报告 §0/§8.5/§10 没有把 dev MCP 写成产品 MCP，也没有把 S2 链路预检写成实机 e2e。
+
+### 1.3 `d1-mcp-exchange.json`
+
+- 已入库（HEAD、manifest 14 条之一）；55,207 B；`devMcp` 8 条（initialize/tools/list/open/run/state/cancel/read/close）、`hostRpc` 5 条（devices.state before/after、sim.debug state during/after、stats）。
+- 我逐字检查：无 `x-skylight-token` / `token":` / `bearer` / `authorization`；run 请求/响应含同一 `op-d1-e2e-run`；响应是经过 Host 的真实结果，不是脚本伪造的常量。可复核。
+
+## 二、B2：日志入库与 manifest
+
+- `git cat-file -e HEAD:deliverables/evidence/debug-d1/d1-e2e.log` 与 `npm-test.log` **均成功**；`git ls-files deliverables/evidence/debug-d1/` 共 15 个（14 证据 + manifest）。
+- `sha256-manifest.json` **fileCount 14 / files 14**；我用 Node 逐条重算工作区 SHA256，**14/14 全一致**；对 14 条逐个 `git cat-file -e HEAD:<path>`，**0 条缺失**；`git status --porcelain --ignored deliverables/evidence/debug-d1/` 无未入库文件。fresh checkout 语义下不再有 manifest 指向不存在文件的问题。
+- `npm-test.log` 与摘要均为最终返工后的 1901/1884/7/10；`d1-e2e.log` 是最终 e2e 的 `say` 行；manifest 在 `9497c83` 后重算，`root` 仍是 WSL 路径（跨机只影响可读性，不影响哈希）。
+
+## 三、N1–N4
+
+| 项 | 独立复跑/探针 | 结论 |
+|---|---|---|
+| N1 open 失败不留幽灵 | 失败 open（generation 99）后 `devices.state` 六轴为 `unknown(open-failed)`（interface/probe/target/cpu/occupancy），firmware `unknown(simulated)`；无 busy/running/reachable；设备记录保留（数据）；服务 `sessions=0`。测试 `test/debug-service.test.mjs:270` 与变异 M4 红 | ✅ 产品路径满足 |
+| N2 state 只读快照 | 固定时钟 open 后跳 10s 两次 `state`，target 仍 `unknown(stale)`；run 迁移点后 target 恢复 `reachable`；测试与变异 M5 红 | ✅ |
+| N3 close 3s 有界 + isolated | 无 `closeTimeoutMs` 的默认会话（hung adapter）实测 **3004ms** 返回 `{ok:false,isolated:true,reason:'close-timeout'}`；服务回 `device/outcome-unknown`、occupancy `unknown(close-timeout)`、不写 idle；测试 2 条 + 服务 1 条、变异 M6 红 | ✅ |
+| N4 已结算 id 复用/晚到帧 | 同 id 复用回 `session/validation-failed{reason:'request-id-reused'}`；旧晚到帧只增 `lateResponses`、不落新请求；换新 id 正常；测试与变异 M7 红 | ✅ |
+
+**残余（非阻断）**：
+- **N1 注入缝**：`createDebugService({adapterFactory})` 的工厂抛错时，`host/debug-service.js:298` 之前已经 `activeAxes`，open 抛出后六轴仍 busy/running、Run 仍 running、无会话。`app/services.mjs` 从不传 `adapterFactory`，模拟适配器构造不会抛，故当前产品路径不可达；接真实适配器前应把工厂创建包进 try/catch，失败时 `clearAxes` + `completeRun(unknown)`。
+- **N3 isolated 后的命令语义**：`host/debug-service.js:389-392` 先判 `session.state !== 'open'`，所以 isolated 后 `sim.debug run` 回 `session/closed`，而不是 `DebugSession` 的 `device/outcome-unknown`；`close` 回 `device/outcome-unknown`，`state.summary.state=isolated` 正确。隔离态下 `stats` 会显示 `sessions:1`、`pending:1`（资源未释放，符合“隔离”而非“关闭”）；没有恢复/清理入口。建议给 isolated 单独的错误码/恢复说明，或让 session 的 isolated 判断先于服务层 guard。
+- **N4 墓碑上限**：`DEBUG_SETTLED_ID_MAX=256`，超过后按插入顺序淘汰；若调用方在淘汰后复用同一 id，极晚帧理论上仍可能落进新请求。当前 `DebugSession` id 是 `sessionId:sequence:step`（单调唯一），生产路径不触发；可在真实适配器单元把上限/代次写进契约。
+
+## 四、回归
+
+| 项 | 复跑结果 |
+|---|---|
+| 全量 `npm test`（WSL Node 24.15.0，`GIT_DIR`/`GIT_WORK_TREE` 同一 worktree） | **tests 1901 / pass 1884 / fail 7 / skipped 10**，duration **353,522 ms**，exit 1 |
+| 7 红 | 与已知基线同名：`ensure-electron`×4、`host-composition`×2、`intermittent-tools`×1；无新增红；`shell-mount`/`host-migration` 绿 |
+| 新用例 | **29/29**（DebugSession 8、DebugService 11、进程适配器 9、dev MCP 1） |
+| 受影响既有用例 | **58/58**（device-actions/device-shell-entry/driver-contract/demo-driver/mcp-face） |
+| 编码守卫 | **6/6**（新文件已入库，按 index） |
+| 变异 | `run-mutations.mjs`：originalGreen/restored/allRed 均 true；**M1–M7 全红**，且逐条是生产行为改动（关适配器、id 配对、idle 轴、clearAxes、state 刷新、isolated 返回值、墓碑） |
+| 负例/校验 | 21/21 被拒、`missed:[]`、原件 `ok:true`；`validate-evidence` 覆盖 pending、dev MCP 交换、窗口硬门、real-tool `executed` 白名单 |
+| 公开面 | `TOOLS` 12 / 11,791 B / 守卫 12,288 B；`ACTION_LIST` 41；`mcp-face.test.mjs` 无 diff；`client-src`、`mcp/`、`shell/`、`app/`、`host/protocol.js`、`host/host-audit.js`、`host/log-archive.js` 等零 diff |
+| 隔离/边界 | 未连接稳定版 Host；e2e/资源脚本仍是临时 `SKYLIGHT_HOME` 与重定向 HOME/APPDATA/LOCALAPPDATA/TEMP；未接板、未运行 OpenOCD `init/examine/reset`、未改驱动/注册表；分支无 upstream、无 push/PR/merge；评审前后工作区干净 |
+| 报告口径 | §0.1 写“D1 无板模拟验收三处可见”，§3.3 列 `operationIdVisible/showsDebugFeedback/crossSurface`，§8.8 写窗口 op id 可见、固定 operator 行仍“未提供（批次 2）”，§10 写“D1/D2/D3：无板模拟通过”并明确“隔离 dev MCP 不是产品 MCP，也不构成第 13 个产品工具通过”、S2 只是链路预检；与实际证据一致，未见把 dev MCP 写成产品 MCP 或把链路预检写成实机 e2e |
+
+## 五、剩余非阻断/风险（不改变 🟢）
+
+1. **N1 adapterFactory 抛错**（§三残余）：测试注入缝；接真实适配器前修。
+2. **N3 isolated 后 run 回 `session/closed`**；隔离态无恢复入口；`stats` sessions 1/pending 1 是隔离而非泄漏，但建议在摘要/文档里直接暴露“isolated，需重启 Host”。
+3. **窗口来源标签**：客户端只认 `feedback.source === 'device'`，所以显示 `[来源未验证]`；文本已含 `source=simulated`。未改 `client-src` 是硬约束，属可接受但可读性可改进。
+4. **窗口可视截断**：既有 `maxWidth:52ch` 使截图中 `progress=2/32` 被省略号截掉；`summaryText`/DOM 全文有，operation id 可见。若要求截图里也看到 progress，需要 UI 宽度/文案变更（本批禁止）。
+5. **窗口 profile 警告**：committed 证据的窗口 stderr 有 `[shell] userData 迁移失败（Failed to get 'appData' path），继续启动`；窗口仍正常显示摘要，属隔离 profile 的启动噪声，不改变摘要证据，但严格说不是“干净 profile”。
+6. **dev MCP 的“隔离”只校验非空 `SKYLIGHT_HOME`**：与产品 gate 同一口径；它用 discovery root token，若指向真实 Host，只会打 `sim.debug`（未启用则 `device/unsupported`）。dev 工具可接受；若要把“隔离”做成强约束，需要校验根不在真实用户数据路径。
+7. **文档 N11 残余**：开发记录 §11 说“S2 提交范围已改为调试专项文档/证据/脚本”，但 §1/§8（`U-调试专项-D1-D3-开发记录.md:5`、`:209`）仍只写 `deliverables/U-调试专项-S*.md`，漏了同时被 `1baecd3`/`b7a841e` 改动的 `deliverables/U-调试专项-D0-可复用入口与缺口.md`。实质“无产品代码”结论不变，改一行措辞即可。
+
+## 六、未核对/无法核对
+
+1. **真实调试适配器 / 实机 e2e**：仍未做；S2 `1baecd3`/`b7a841e` 我只做文档/提交范围交叉核对，未复跑 OpenOCD/接板；CPU1、reset/halt 副作用未验。
+2. **真实 OpenOCD 运行期**：未执行 `init/examine/reset`；真工具只读检查的 `--version`/5 个配置哈希是脚本与证据层面，未连接探针。
+3. **真实进程树/内存/GPU**：D3 仍是 Host 树 + 模拟后端；真实 OpenOCD 整树、GPU 私有提交、首屏 DOM 未测。
+4. **窗口**：我复跑了一次带真实 Electron 的完整 e2e 并通过；但窗口日志有上述 userData 迁移警告，且该窗口是隔离临时 profile，不是用户日常 profile。
+5. **稳定版/安装/真实用户数据/G030/驱动/注册表**：未进入、未读写、未修改；未 push/合并。
+
+## 七、提交
+
+本次复评只追加本文件；未改产品代码、未改证据、未动设备/驱动/稳定版。复评提交后的 HEAD 由 worker_done 报回。
