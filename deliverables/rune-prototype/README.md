@@ -1,21 +1,29 @@
-# rune-prototype（第一单元交付索引）
+# rune-prototype（明窗 × Rune 复刻原型）
 
-明窗（Skylight 0.4.0）× Rune 的一比一复刻原型验证。**只做调研、冒烟与盘点**，不改明窗生产代码。
+明窗（Skylight 0.4.0）× Rune 的一比一复刻原型。不改明窗生产代码、不接真实设备。
+第一单元完成调研/构建冒烟/UI 盘点；**第二单元已实现第一批两态：主窗空闲 + 活跃日志**。
 
 ## 先读什么
 
 1. [`01-Rune调研与构建手册.md`](01-Rune调研与构建手册.md) —— Rune 固定 SHA、构建命令/耗时、GPU 证据、文档精读。
 2. [`02-明窗UI盘点与设计令牌.md`](02-明窗UI盘点与设计令牌.md) —— 全部界面→控件→状态→难度、设计令牌、中文/IME。
-3. [`03-原型实施计划.md`](03-原型实施计划.md) —— 阶段拆分、第一批（主窗空闲 + 活跃日志）验收、风险清单。
+3. [`03-原型实施计划.md`](03-原型实施计划.md) —— 阶段拆分、第一批验收、风险清单与第二批实施结果。
+4. [`app/README.md`](app/README.md) —— 原型的构建、运行、场景、交互与设计映射。
 
 ## 复跑（Windows，所有产物在 D 盘）
 
 ```powershell
 $env:CARGO_TARGET_DIR = 'D:\rune-target'
-Set-Location 'D:\rune-vendor'; cargo build -p hello          # 首次约 6 分钟
-D:\rune-target\debug\hello.exe                                # 官方示例窗口
-Set-Location 'C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\cjk-smoke'
-cargo build                                                   # 中文冒烟夹具
+# 原型（主窗两态）
+Set-Location '<repo>\deliverables\rune-prototype\app'
+cargo build                                                   # 约 223 s（复用已编译 Rune）
+D:\rune-target\debug\rune-skylight-prototype.exe --scene log-active
+D:\rune-target\debug\rune-skylight-prototype.exe --snap log-active.png --scene log-active --size 1280x820 --scale 1
+
+# 第一单元冒烟（按需）
+Set-Location 'D:\rune-vendor'; cargo build -p hello
+D:\rune-target\debug\hello.exe
+Set-Location '<repo>\deliverables\rune-prototype\cjk-smoke'; cargo build
 D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 ```
 
@@ -31,10 +39,11 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 | `evidence/hello-window/` | 官方 `hello` 窗口运行：`hello-window.png`、GPU（Dx12）日志、`hello.run.txt` |
 | `evidence/hello-window-prior-c-target/` | 上一轮（C 盘 target）同类证据，换 target 前后一致 |
 | `evidence/cjk-smoke/` | 中文冒烟：headless PNG、窗口截图、GPU 日志、`--tree` 摘要 |
-| `evidence/build/` | 两次构建的原始日志与耗时摘要 |
-| `screenshots/` | 0.4.0 实拍 S01–S06；R01–R07 为面板形态参考（非 0.4.0 壳） |
+| `evidence/build/` | Rune hello / cjk-smoke 构建的原始日志与耗时摘要 |
+| `evidence/p1p2/` | 第一批两态的 headless 截图、并排图、差异热图、差异度量、窗口实拍与交互证据；说明见 `REPORT.md` |
+| `screenshots/` | S01/S04/S05 安装版 0.4.0 实拍（深色闸门）；S02/S06 及 `-light` 为对照；R01–R08 为面板形态参考（非 0.4.0 壳） |
 
 ## 边界
 
 不合并主线、不替换安装、不接真实设备/私钥/生产数据、不重启/升级现有 Host。
-第一批只做两个画面：S01 空闲主窗、S04/S05 活跃日志。
+第一批两态（S01 空闲主窗、S04/S05 活跃日志）已由 `app/` 实现；其余界面在后续批次。

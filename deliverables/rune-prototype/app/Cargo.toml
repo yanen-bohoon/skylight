@@ -1,0 +1,9 @@
+[package]
+name = "rune-skylight-prototype"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 原型 crate：Rune 固定本地快照；构建产物必须落 D 盘（CARGO_TARGET_DIR=D:\rune-target）。
+[dependencies]
+rune = { path = "D:/rune-vendor/crates/rune" }
