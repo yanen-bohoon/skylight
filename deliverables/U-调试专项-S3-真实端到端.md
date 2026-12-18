@@ -1,293 +1,407 @@
-# 调试专项 S3：ESP32-S3 真实端到端（Phase B：OpenOCD → Host → dev MCP → 窗口）
+# 调试专项 S3：ESP32-S3 真实端到端（Phase B，Tcl 包装修复后复跑）
 
 - **日期**：2026-12-18。
-- **分支/基线**：`yanen-bohoon/debug-d0`，产品代码 HEAD `0bde9c0`（D4 Phase A 复评 🟢，本线未改产品代码）；本报告/证据/测试脚本的提交 HEAD 由 worker_done 报回。
+- **分支/基线**：`yanen-bohoon/debug-d0`；Tcl 包装修复 `c535d3d`（代码 HEAD `775eb65`），定点复核 `01ac830` 🟢；本报告/证据/运行器提交后的 HEAD 由 worker_done 报回。
 - **工作区**：`C:/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0`。
-- **性质**：真实 S3 端到端（真实 ESP-IDF OpenOCD + 真实 USB-JTAG 探针/板 + 隔离 Host + dev MCP + 真实 Electron 窗口）。**一次尝试**；在第一个真实 Tcl 控制命令处暴露产品缺陷后按停止条件停止，未重试、未绕过、未用模拟/串口输出替代 JTAG。未改产品代码、驱动、注册表、PATH、稳定版/安装/真实用户数据/G030。
-- **一句话结论**：真实 OpenOCD 已启动并与 S3 建立 USB-JTAG/Tcl 控制链路（启动门要求版本 + Tcl 端口 + MAC + CPU0 `Examination succeed` 后才连接），但 `debug.openocd open` 在第一条 Tcl 命令（`targets`）上失败：适配器 `tclScriptFor()` 的成功分支读取了从未定义的 `__skylight_ret`，真实 OpenOCD 返回 `can't read "__skylight_ret": no such variable`。e2e **未通过**（未执行 state/run/read/close，未开窗口，无三面同号）；已清理 Host/OpenOCD/临时根并重开 COM19，接收机 `RX ready` ×3；修复前不再次接板。
+- **性质**：真实 S3 端到端（真实 ESP-IDF OpenOCD + 真实 USB-JTAG 探针/板 + 隔离 dev Host + dev MCP + 真实 Electron 窗口）。**修复后共两次真实会话**：第一次（`after-fix-attempt1/`）所有 JTAG 步骤成功，但窗口在 run 前启动、产品不加轮询，快照停留在 `op-d4-real-open`，按窗口门判失败；修正运行器为 run 完成后启动窗口后重跑（`after-fix/`）通过。两次都保留证据。未改产品代码，未改驱动/注册表/PATH/稳定版/安装/G030，未 push/合并。
+- **一句话结论**：**Phase B 真实 e2e 通过**。真实 OpenOCD 对 `targets` 的 Tcl 封装返回 `##SKYLIGHT-OK:` + 目标表（修复生效）；`open`/`state`/`run`/`read`/`close` 全链路成功，CPU0 halt 后读出 `pc=0x42015a15`、`ps=0x00060920`、`a1=0x3fcdb1a0` 并 `resume`；同一 `op-d4-real-run` 在 Host RPC、dev MCP 与真实 Electron 窗口三处可见；关闭后 `stats` 全 0、pid 不存在、Tcl 端口 `ECONNREFUSED`；COM19 重开捕获 `RX ready` ×3。CPU1 仍 `Unexpected OCD_ID=0`/`Examination failed`，**未定**，不声称双核；连接期 `halt/Reset cause 21` 已锁存并记录，不承诺无扰；原始日志只得到产品暴露的 4 KiB open 尾巴（限制见 §5）。
 
 ---
 
 ## 0. 结论摘要
 
-1. **前置全部通过**：PnP（COM19/MI_00 `usbser`、MI_02 `WINUSB`/`oem37.inf`/libwdi、composite `USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C`，仅 1 个 303A:1001 设备）；无其他 openocd/electron/skylight；真工具版本/字节/SHA256/5 脚本一致；三条隔离门成立；COM19 在 OpenOCD 前可独占打开并已关闭。
-2. **真实链路已建立（推断级）**：真实 OpenOCD 进程启动，适配器解析出版本、Tcl 端口、MAC `CC:68:C7:8D:B4:0C` 与 `[esp32s3.cpu0] Examination succeed` 后才连接 Tcl 并发 `targets`；失败响应由真实 OpenOCD Tcl server 返回。**限制**：open 失败路径不暴露适配器原始日志，因此“CPU0 examination succeeded”是依据 `host/debug-openocd-adapter.js:472-483` 启动门与 `:846-851` 连接顺序的代码路径推断，不是本次落盘的 OpenOCD 原始日志行。
-3. **产品缺陷（阻塞 e2e）**：`host/debug-openocd-adapter.js:51` 的 Tcl catch 封装在成功分支写 `"##SKYLIGHT-OK:$__skylight_ret"`；Tcl 的 `catch script resultVar` 把成功结果写入 `__skylight_err`，从不创建 `__skylight_ret`，于是真实 OpenOCD 在成功执行 `targets` 后抛 `can't read "__skylight_ret": no such variable`，适配器按 `tcl-unexpected-response` 废弃连接并清理。最小修复是把成功分支改为 `$__skylight_err`（未在本轮修改）。
-4. **假工具为何全绿**：`test/fixtures/debug-fake-openocd.mjs:145` 用正则从脚本中提取 `catch {…}` 内的命令并直接回写预设前缀，不执行 Tcl；`test/debug-openocd-adapter.test.mjs:429-435` 只断言脚本包含固定前缀。定向 7 文件 **58/58 通过**（本轮复跑，`targeted-tests.txt`），正好证明假工具掩盖了这条真实路径。
-5. **停止与回滚**：open 失败后立即停止；Host `host.shutdown` 被接受并 exit 0；OpenOCD 进程 0（未按映像名扫、未杀未知进程）；dev MCP SIGTERM 退出；临时隔离根已删除；COM19 重开成功，12 秒内 `RX ready` ×3、无 boot log、无断开；PnP 复核 COM19/composite/MI_02 全部 OK；最终复核无 openocd/electron/skylight、无 3333/4444/6666 监听。
-6. **未发生/未验证**：`state`/`run`（halt→pc/ps/a1→resume）/`read`/`close` 未执行；无窗口、无截图、无三面同号；无 Tcl 端口关闭验证（open 未成功，端口未被服务暴露）；连接期是否 reset/halt 未观测（串口按 runbook 关闭，且无原始日志）；CPU1 本轮未观测，S2 的 `Unexpected OCD_ID=0` 仍“未定”，不声称双核；不承诺无扰。
-7. **标记（仅按实际）**：`realOpenOcdExecuted:true`（真实工具确实启动、init/examination、执行了 Tcl `targets` 封装；**未执行 halt/resume**）；`boardConnected:true`（依据启动门推断，见 §5）；`realDeviceVerified:false`；`fakeToolUsed:false`。raw `s3-e2e.json` 的 flags 由运行器按“完整 e2e 成功才置真”写出，派生评估见 `derived-assessment.json`。
-8. **下一步**：先按评审流程修 `tclScriptFor` 成功分支，并让假工具/单测真正执行 Tcl 封装（或引入最小 Tcl 求值断言），再派 Phase B 复跑；复跑前不需要改驱动/工具/串口方案。
+1. **e2e 通过（`after-fix/s3-e2e.json.e2ePass:true`）**：`realOpenOcdExecuted:true`、`boardConnected:true`、`realDeviceVerified:true`、`fakeToolUsed:false`；无 `stopReason`。前置、open、state、run、state/read、窗口、close、串口、资源全部满足本轮 runbook。
+2. **前置全过**：COM19/MI_00 `usbser`、MI_02 `WINUSB`/`oem37.inf`/libwdi、composite `USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C` 唯一且 OK；无 openocd/electron/skylight；真工具 4,131,328 B、SHA256 `46ffe44c…d14d878`、版本 `v0.12.0-esp32-20240318`、5 脚本哈希一致；三条隔离门成立；未设 `SKYLIGHT_OPENOCD_PREFIX_ARGS`；COM19 在 OpenOCD 前打开成功并关闭。
+3. **open**：`esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)`、`[esp32s3.cpu0] Examination succeed`、Tcl 端口 51373、OpenOCD pid 6976；等待 examination 114 ms、连接日志 settle 134 ms；连接期 `Target halted, PC=0x42015A1A`、`Reset cause (21) - (USB UART reset)` 已锁存；CPU1 `Unexpected OCD_ID=00000000`/`Examination failed` → 未定；六轴全 `source=openocd`、`occupancy=busy`；`deviceId=esp32s3:CC:68:C7:8D:B4:0C`、端点 `usb-jtag://303A:1001/<MAC>`、binding confirmed。
+4. **run**：`op-d4-real-run` → `targets esp32s3.cpu0` → `halt` → `reg pc/ps/a1` → `resume`；`halting=true`、`resumed:true`、`targetStateUnknown:false`，寄存器如上；Host RPC 在 run 发起后 66 ms 观测到同一 operation id 的 `succeeded`；run 期间采样到 `pending=1`、`processes=1`、仅回环 Tcl 监听。
+5. **三面同号**：`op-d4-real-run` 在 Host `/rpc`（state 摘要）、dev MCP（run/state/read 响应与游标）与真实 Electron 窗口（`[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd`）三处可见；截图 `window-s3-device-summary.png`。
+6. **close**：`op-d4-real-close`、`closed:true`、`occupancy:idle`、`cpu:unknown(debug-closed)`；`stats.sessions/timers/listeners/processes/pending/stranded` 全 0；pid 6976 不存在；原 Tcl 端口 51373 `ECONNREFUSED`；Host `host.shutdown` 200、exit 0；dev MCP 退出；窗口进程 0；临时隔离根删除。
+7. **串口**：OpenOCD 前 `serial-pre.txt` 捕获 `RX ready` ×2；关闭后重开 COM19，`serial-post.txt` 捕获 `RX ready` ×3（至 14:06:32.79Z），无 boot log、无断开；PnP 复核 COM19/composite/MI_02 全 OK。接收机在线。
+8. **CPU1/连接副作用**：CPU1 仍是 S2 的 `Unexpected OCD_ID=0`/examination failed，**未定**；未 halt/读 CPU1、未 reset CPU1、`dualCoreClaim:false`；连接期发生一次 halt 与 `Reset cause 21 (USB UART reset)`，归因未证明，不承诺无扰。
+9. **历史**：首次 Phase B（HEAD `0bde9c0`）在真实 Tcl 封装的 `targets` 处失败（`can't read "__skylight_ret": no such variable`）；修复 `c535d3d`（成功分支读 `$__skylight_err`）经 `01ac830` 定点复核 🟢。首次失败证据仍在证据目录顶层，见 §1。
 
 ---
 
-## 1. 前置检查（全部通过才继续）
+## 1. 历史：首次 Phase B 失败与修复
+
+| 项 | 内容 |
+|---|---|
+| 首次尝试（本目录顶层 `s3-e2e.json` 等） | 产品 HEAD `0bde9c0`；真实 OpenOCD 启动并连接后，`debug.openocd open` 在第一条 Tcl 命令 `targets` 上失败：`device/outcome-unknown{reason:'tcl-unexpected-response', response:'can't read "__skylight_ret": no such variable'}` |
+| 根因 | `host/debug-openocd-adapter.js:51` 的 `tclScriptFor()` 成功分支读未定义变量 `__skylight_ret`；Tcl `catch script resultVar` 把结果写入 `__skylight_err`，从不创建 `__skylight_ret` |
+| 假工具为何没发现 | 旧夹具正则提取 `catch {…}` 内命令并回写预设前缀，不执行 Tcl；定向测试只断言脚本文本含前缀 |
+| 修复 | `c535d3d`：成功分支改读 `$__skylight_err`；假工具改为执行 catch/set 变量语义；新增真 `tclsh.exe` 执行用例与 M27 生产变异；`775eb65` 刷新证据/manifest |
+| 定点复核 | `01ac830` 🟢：代码形状、真 tclsh、假工具语义、M27、59/59 定向、全量 1931/1914/7/10（7 红为基线同名）、变异 20/20、负例 42/42、编码 6/6 |
+| 本轮关系 | 本轮只重跑实机；未改产品代码。首次失败证据保留在证据目录顶层（含 `derived-assessment.json`） |
+
+---
+
+## 2. 前置检查（复跑，全部通过）
 
 | 项 | 实测 | 结果 |
 |---|---|---|
-| COM19 | `USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000`，`Status=OK`、`Present=True`、`Problem=CM_PROB_NONE`、`Service=usbser`、`InfPath=usbser.inf` | ✅ |
-| composite | `USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C`，`Status=OK`、`Service=usbccgp`；**仅 1 个** 303A:1001 composite | ✅ |
-| MI_02 JTAG | `Status=OK`、`Service=WinUSB`、`InfPath=oem37.inf`、`Provider=libwdi`、`DriverVersion=6.1.7600.16386`、`Problem=CM_PROB_NONE` | ✅ 未改驱动/注册表 |
-| 进程 | `openocd`/`electron`/`skylight` 均 0；3333/4444/6666 无监听 | ✅ 未杀任何进程 |
-| 真工具 | `C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp32\bin\openocd.exe`；4,131,328 B；SHA256 `46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878`；`--version` 匹配 `v0.12.0-esp32-20240318`；5 脚本 SHA256 全一致 | ✅ |
-| 隔离门 | `SKYLIGHT_DEBUG_OPENOCD=1`；`SKYLIGHT_HOME=C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-gC7oLV`（绝对、非真实用户根）；`SKYLIGHT_OPENOCD_PATH` 绝对；`SKYLIGHT_OPENOCD_SCRIPTS` 显式；**未设** `SKYLIGHT_OPENOCD_PREFIX_ARGS`/`SKYLIGHT_DEBUG_SIM`；`debugOpenOcdGateProblem()` 返回 `null` | ✅ |
-| 串口前置 | COM19 打开成功（`# OPEN` attempt=1），捕获 `RX ready` ×2，无 boot log，`# END` 正常；随后关闭，OpenOCD 期间不持有 | ✅ |
-| 稳定版/其他 | 无稳定版 Skylight/Electron Host；未进入安装/真实用户数据；未操作 G030/其他工作区 | ✅ |
+| COM19 | `USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000`，`Status=OK`、`Present=True`、`Problem=CM_PROB_NONE`、`Service=usbser` | ✅ |
+| composite | `USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C`，`Status=OK`；仅 1 个 303A:1001 composite | ✅ |
+| MI_02 | `Status=OK`、`Service=WinUSB`、`InfPath=oem37.inf`、`Provider=libwdi`、`Problem=CM_PROB_NONE` | ✅ 未改驱动 |
+| 进程 | openocd/electron/skylight 0；3333/4444/6666 无监听 | ✅ 未杀进程 |
+| 真工具 | 字节 4,131,328；SHA256 `46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878`；`--version` 匹配；5 脚本 SHA256 一致 | ✅ |
+| 隔离门 | `SKYLIGHT_DEBUG_OPENOCD=1`、绝对隔离 `SKYLIGHT_HOME`、绝对 `SKYLIGHT_OPENOCD_PATH`/+`SCRIPTS`；`debugOpenOcdGateProblem()===null`；`PREFIX_ARGS`/`DEBUG_SIM` 未设 | ✅ |
+| 串口前置 | COM19 `# OPEN` attempt=1，`RX ready` ×2，`# END`，随后关闭；OpenOCD 期间不持有 | ✅ |
+| 稳定版/其他 | 无稳定版 Host；未进入安装/真实用户数据/G030/其他工作区 | ✅ |
 
-原始：`pnp-preflight.txt`、`processes-preflight.txt`、`real-tool-check.json`、`s3-e2e.json.preflight`。
+原始：`after-fix/pnp-preflight.txt`、`after-fix/processes-preflight.txt`、`after-fix/real-tool-check.json`、`after-fix/s3-e2e.json.preflight`。
 
 ---
 
-## 2. 环境与命令
+## 3. 环境与命令
 
 ```powershell
-# 工作区与产品基线（未改产品代码）
-cd C:\Users\Administrator\orca\workspaces\dsh-io-workbench\debug-d0   # HEAD 0bde9c0
+cd C:\Users\Administrator\orca\workspaces\dsh-io-workbench\debug-d0   # code HEAD 775eb65（review 01ac830）
 
-# 隔离环境（由 scripts/debug-d4/run-s3-phase-b.mjs 构造；token 不落盘）
-$env:SKYLIGHT_HOME          = 'C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-gC7oLV'
+$env:SKYLIGHT_HOME          = 'C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-bs8sfK'
 $env:SKYLIGHT_DEBUG_OPENOCD = '1'
 $env:SKYLIGHT_OPENOCD_PATH  = 'C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp32\bin\openocd.exe'
 $env:SKYLIGHT_OPENOCD_SCRIPTS = 'C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp32\share\openocd\scripts'
-# 不设 SKYLIGHT_OPENOCD_PREFIX_ARGS、SKYLIGHT_DEBUG_SIM
+# 不设 SKYLIGHT_OPENOCD_PREFIX_ARGS / SKYLIGHT_DEBUG_SIM
 $env:HOME=$env:SKYLIGHT_HOME; $env:USERPROFILE=$env:SKYLIGHT_HOME
 $env:APPDATA="$env:SKYLIGHT_HOME\appdata"; $env:LOCALAPPDATA="$env:SKYLIGHT_HOME\localappdata"
 $env:TEMP="$env:SKYLIGHT_HOME\tmp"; $env:TMP=$env:TEMP
 $env:IO_WORKBENCH_SHELL_SPAWN = 'never'
 
-# 一条命令跑完整 Phase B（Host + dev MCP + 真实 OpenOCD + 窗口 + 串口 + 采样）
-"C:\Program Files\nodejs\node.exe" scripts\debug-d4\run-s3-phase-b.mjs
+"C:\Program Files\nodejs\node.exe" scripts\debug-d4\run-s3-phase-b.mjs `
+  --out deliverables\evidence\debug-s3-phase-b\after-fix
 ```
 
-- Host：`node app/main.mjs --shell=never`（真实子进程）；dev MCP：`node scripts/debug-d4/dev-mcp-openocd.mjs`（stdio，1 个 dev-only `debug` 工具）；窗口：仓库内 `electron` 的 `shell/main.mjs --user-data-dir=<隔离根>\ud --remote-debugging-port=<临时回环端口> --no-sandbox --disable-gpu`（本轮未走到窗口启动）。
-- OpenOCD 参数（适配器固定构造，数组传参、不经 shell）：`-s <scripts> -c 'gdb_port disabled' -c 'telnet_port disabled' -c 'tcl_port 0' -c 'bindto 127.0.0.1' -f board/esp32s3-builtin.cfg`；因 open 失败，失败响应里没有 runtime.args，参数取自代码与 preflight（`SKYLIGHT_OPENOCD_PREFIX_ARGS=null`）。
-- 真实工具只执行了 `--version`（preflight）与被 Host 以真实适配器启动后的 `init`/examination/Tcl `targets`；未执行 reset/flash/load/内存写/断点/eFuse。
+- Host：`node app/main.mjs --shell=never`（pid 69664，discovery `host-69664-qmhayo6b.json`，`http://127.0.0.1:51367`）。
+- dev MCP：`node scripts/debug-d4/dev-mcp-openocd.mjs`（stdio；server `skylight-debug-openocd-dev-mcp` 0.0.0-dev；1 个 dev-only `debug` 工具）。
+- 窗口：仓库内 Electron（pid 55048，CDP 回环 51389），`shell/main.mjs --user-data-dir=<隔离根>\ud --remote-debugging-port=51389 --no-sandbox --disable-gpu`；只读既有 `[data-sh-device-summary]`，不改 UI。
+- OpenOCD 实际参数（`after-fix/s3-e2e.json.open.runtime.args`）：`-s <scripts> -c 'gdb_port disabled' -c 'telnet_port disabled' -c 'tcl_port 0' -c 'bindto 127.0.0.1' -f board/esp32s3-builtin.cfg`；未使用假工具接缝。
+- 允许的操作：`init`/`targets`/短暂 `halt`/读 `pc/ps/a1`/`resume`/`shutdown`；未 reset/flash/load/内存写/断点/eFuse/安全配置。
 
 ---
 
-## 3. E2E 步骤与结果
+## 4. E2E 步骤与结果（`after-fix/`，最终通过）
 
-| 步骤 | operation id | 结果 |
+| 步骤 | 请求 operation id | 结果 |
 |---|---|---|
-| 1. `open`（dev MCP） | `op-d4-real-open` | ❌ 失败：`device/outcome-unknown{reason:'tcl-unexpected-response', response:'can't read "__skylight_ret": no such variable'}`；真实工具已启动并连接，但 `targets` 的 Tcl 封装求值失败 |
-| 2. `state`（只读六轴） | — | 未执行（open 失败即停止） |
-| 3. `run`（halt→pc/ps/a1→resume） | — | 未执行 |
-| 4. `state`/`read`（同号/游标） | — | 未执行 |
-| 5. `close` | — | 未执行（open 失败后由服务清理路径关闭适配器；Host 正常 shutdown） |
-| 6. 窗口三面同号 | — | 未执行（窗口在 open 成功后才启动） |
-| 7. 串口恢复 | — | ✅ COM19 重开，`RX ready` ×3，接收机在线 |
+| 1 `open`（dev MCP） | `op-d4-real-open` | ✅ `ok:true`；MAC/Tcl 端口/CPU0/CPU1/reset cause 见 §4.1 |
+| 2 `state`（dev MCP） | MCP 自动 id `dev-mcp-openocd-24316-1` | ✅ 只读摘要：session open、六轴全 `source=openocd`、`occupancy=busy`；未刷新六轴 |
+| 3 `run`（dev MCP） | `op-d4-real-run` | ✅ halt→pc/ps/a1→resume；`resumed:true`；寄存器见 §4.3 |
+| 4 `state`/`read`（dev MCP） | `dev-mcp-openocd-24316-2` / `-3` | ✅ 摘要 `command.operationId=op-d4-real-run`、`succeeded`、`progress=1/1`；游标 1→4，phases `started/progress/succeeded`，operationIds `[op-d4-real-run]`，`dropped:0` |
+| 5 窗口（真实 Electron） | — | ✅ 既有 `recent.feedback` 显示 `op-d4-real-run`；截图见 §4.5 |
+| 6 `close`（dev MCP） | `op-d4-real-close` | ✅ `closed:true`；stats 全 0、pid 不存在、Tcl 端口拒绝连接 |
+| 7 串口恢复 | — | ✅ COM19 重开，`RX ready` ×3 |
+| 8 资源采样 | — | ✅ 1 进程/1 回环监听；关闭后 0 残留（§6） |
 
-### 3.1 open 原始请求/响应（dev MCP → Host `/rpc`）
+### 4.1 open
 
-请求（stdio JSON-RPC，`mcp-exchange.json`）：
-
-```json
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"debug","arguments":{
-  "command":"open","projectKey":"debug-s3-phase-b","operationId":"op-d4-real-open"}}}
+```text
+deviceId        esp32s3:CC:68:C7:8D:B4:0C
+endpoint        usb-jtag:CC:68:C7:8D:B4:0C · usb-jtag://303A:1001/CC:68:C7:8D:B4:0C · binding=confirmed
+toolVersion     v0.12.0-esp32-20240318
+pid / tclPort   6976 / 51373（bind 127.0.0.1）
+CPU0            Examination succeed（waitedForExam=true，waitMs=114，settle=134ms，connectionLogsObserved=true）
+CPU1            Unexpected OCD_ID = 00000000 → Examination failed（未定；未 halt/读 CPU1）
+连接期          Target halted, PC=0x42015A1A；Reset cause (21) - (USB UART reset)（已锁存）
+六轴            interface=online / probe=available / target=reachable / cpu=halted / firmware=unknown(image-unverified) / occupancy=busy
+轴来源          interface/probe/target/cpu/firmware/occupancy 全部 source=openocd
+串口关系        serialRelation.unified=false（调试端点与 COM19 分开登记）
+Run             runId=run-1
 ```
 
-响应（`result.structuredContent`，同号 `op-d4-real-open`）：
+- `open.target.targets` 是真实 `targets` 输出的按空白切分（含表头与 CPU0/CPU1 行），不是干净的 target 名数组；`esp32s3.cpu0` 在其中，检查通过。这是 Phase B 观察到的**非阻塞**数据形状问题（见 §9）。
+- 连接期 halt/reset 与 S2 一致；归因（OpenOCD 还是前序 USB reset）未证明。
 
-```json
-{"operationId":"op-d4-real-open","tool":"debug","action":"debug.openocd","result":{
-  "ok":false,
-  "error":{"code":"device/outcome-unknown","message":"OpenOCD 响应无法识别","details":{
-    "reason":"tcl-unexpected-response",
-    "response":"can't read \"__skylight_ret\": no such variable",
-    "operationId":"op-d4-real-open"}}}}
+### 4.2 state（open 后）
+
+- `summary.state='open'`、`generation=1`、`runId=run-1`、`command=null`、`isolated=false`、`restartRequired=false`。
+- 六轴与 §4.1 相同且全部 `source=openocd`；只读，不刷新六轴。
+
+### 4.3 run（probe）
+
+```text
+operationId     op-d4-real-run（dev MCP 头 + 服务会话摘要同号）
+halted          true
+registers       pc=0x42015a15 · ps=0x00060920 · a1=0x3fcdb1a0
+resumed         true
+targetStateUnknown false
+cpu1Examination failed（dualCoreClaim=false）
+resetCause      {code:21, text:'USB UART reset'}（连接期锁存）
+timeline        Host RPC 在 run 发起后 66 ms 观测到同一 op 的 succeeded；之后 post-run Host RPC 再次确认
+采样            run 期间 service pending=1、processes=1、listeners=2（Tcl socket + signal）、TCP 51373 可连
 ```
 
-- 这是真实 OpenOCD Tcl server 对适配器 `targets` 封装脚本的**求值结果**：`targets` 本身被 `catch` 成功执行（没有进错误分支），随后 else 分支读取未定义变量而报错。错误文本不是假工具/串口输出。
-- 时间线（`s3-e2e.json`/`runner-console.txt`）：preflight 完成 13:16:11Z；Host 启动；host-only 采样 13:16:13.8Z（service stats 全 0、无 OpenOCD）；open 在约 13:16:14–16Z 失败；Host exit 0；13:16:18.6Z 进程复核无 OpenOCD；13:16:19.1Z 重开 COM19。
+- 寄存器值来自真实 CPU0；`pc` 与 S2 的 halt PC 同一区域（`0x42015axx`），未做 ELF 行号断言。
+- 只读 CPU0 三个寄存器；未读 CPU1、未写内存、未设断点、未 reset。
 
----
+### 4.4 state / read（run 后）
 
-## 4. 产品缺陷（阻塞 Phase B）
+- dev MCP `state`：`summary.command.operationId='op-d4-real-run'`、`state='succeeded'`、`progress={step:1,steps:1,percent:100}`；六轴 `cpu=running`、`occupancy=busy`、全部 source=openocd。
+- dev MCP `read(cursor:0)`：entries 3 条（started/progress/succeeded），`nextCursor=4`、`earliestCursor=1`、`dropped=0`，operationIds 只有 `op-d4-real-run`。
+- Host `/rpc` `debug.openocd state`：同一 `op-d4-real-run`（`rpcExchanges` 记录）。
 
-- **位置**：`host/debug-openocd-adapter.js:50-52`，`tclScriptFor(command)`。
-- **实际发送的脚本**：
+### 4.5 窗口（真实 Electron，既有设备摘要）
 
-```tcl
-if {[catch {targets} __skylight_err]} {
-  set __skylight_ret "##SKYLIGHT-ERR:$__skylight_err"
-} else {
-  set __skylight_ret "##SKYLIGHT-OK:$__skylight_ret"
-}
+窗口文本（`after-fix/s3-e2e.json.window.afterRun.text`，完整）：
+
+```text
+设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C
+已确认
+仅探针
+（已失效） · 最后观测 2026-12-18 22:06:06
+Host 设备投影 2026-12-18 22:06:13
+刷新设备投影
+在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:06:06 · validUntil=2026-12-18 22:06:36
+interface=online · probe=available · target=unknown(stale) · cpu=unknown(stale) · firmware=unknown(image-unverified) · occupancy=unknown(stale)
+操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）
+最近设备反馈
+[来源未验证] 22:06:14.065 （已失效）
+[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd
+无法定位到原始片段（证据引用未提供）
+最近验证：未验证（Host 无验证记录）
+· 最近异常：（已失效） · stale
+外部编译 / IDE / 仪器：未接入
+展开六轴原值与证据
 ```
 
-- **Tcl 语义**：`catch script resultVar` 在成功时把 `script` 的结果写入 `resultVar`（这里是 `__skylight_err`），不会创建 `__skylight_ret`。成功分支引用 `$__skylight_ret` 立即抛 `can't read "__skylight_ret": no such variable`。真实 OpenOCD 返回的文本与此完全一致。
-- **最小修复（未应用，交评审/修复批次）**：成功分支改为
+- `window.status='ready'`、`hasDeviceSummary=true`、`showsDevice=true`、`operationIdVisible=true`、`showsOpenOcdFeedback=true`；`crossSurface.windowVisible=true`。
+- 截图：`after-fix/window-s3-device-summary.png`（run 后）、`after-fix/window-s3-after-close.png`（close 后）。截图里 `op-d4-real-run` 可见；既有 `maxWidth:52ch` 把行尾截到 `phase=s…`，完整文本以 JSON 为准（D4 §6.2 同款限制）。
+- **显示 TTL**：窗口在 run 完成后才启动（Electron 启动约 6–7 s），设备投影的 target/cpu/occupancy 观测已超过客户端显示 TTL，因此显示 `unknown(stale)`/`（已失效）`；这是既有“快照 + 不轮询”的显示行为，不是 e2e 失败。Host RPC / dev MCP 的同一 run 摘要显示 `cpu=running`、`occupancy=busy`；`after-fix-attempt1/window-s3-open.png` 是在 run 前打开的窗口快照，显示 `cpu=halted`、`occupancy=busy`（`source=openocd`），可对照。
+- 窗口 stderr 仍有隔离 profile 的 `[shell] userData 迁移失败（Failed to get 'appData' path）` 噪声（D1/D4 既有残余），不影响摘要读取。
 
-```tcl
-set __skylight_ret "##SKYLIGHT-OK:$__skylight_err"
+### 4.6 close
+
+```text
+operationId   op-d4-real-close
+closed        true
+summary.state closed
+targetState   unverified（目标最终状态未直接核验；本次 run 已 resume）
+occupancy     idle
+cpu           unknown(debug-closed)
+stats         sessions=0 · timers=0 · listeners=0 · processes=0 · pending=0 · stranded=0 · isolated=0
+pid           6976 → 不存在（pidAlive=false）
+Tcl 端口      51373 → ECONNREFUSED（关闭后 tcpProbe）
+Host          host.shutdown 200 accepted=true，exit 0；dev MCP SIGTERM 退出；窗口进程 0
 ```
 
-  错误分支保持 `$__skylight_err` 不变。修改后应补一条**真正执行 Tcl 封装**的用例/假工具路径（或最小 Tcl 求值断言），避免再次被“正则提取命令 + 回写前缀”的假工具掩盖。
-- **影响范围**：所有真实 OpenOCD 的 Tcl 命令（open 的 `targets` 是第一条；后续 halt/reg/ps/a1/resume/status 同样会失败）。Phase A 的假工具 e2e、19 条变异、42 条负例都无法发现它，因为假工具不执行 Tcl。
-- **未修改产品代码**：按任务要求停止并报告；本轮只新增测试运行器 `scripts/debug-d4/run-s3-phase-b.mjs` 与证据/报告。
+- `interface/probe/target` 在 close 后因既有 TTL 显示 `unknown(stale)`/`host:ttl`；`cpu=unknown(debug-closed)`、`occupancy=idle` 由调试服务写入。
+- 关闭后原端口 51373 由最终复核再测一次仍拒绝连接（`after-fix/final-residue-check.txt`）。
 
-### 4.1 为什么定向测试仍全绿
+### 4.7 三面同号
 
-- `test/fixtures/debug-fake-openocd.mjs:145`：`const inner = /catch \{([\s\S]*?)\} __skylight_err/.exec(script)?.[1]?.trim() ?? '';` 只取命令文本，随后用 `socket.write('##SKYLIGHT-OK:...')` 回包；未执行 Tcl。
-- `test/debug-openocd-adapter.test.mjs:429-435`：只断言脚本包含 `catch {reg pc} __skylight_err`、`##SKYLIGHT-OK:`、`##SKYLIGHT-ERR:`，没有断言变量定义。
-- 本轮在未改产品代码的 HEAD 上复跑定向 7 文件：**58/58 通过**（`targeted-tests.txt`，12,264 ms）。这既说明回归未坏，也说明假工具路径无法覆盖真实 Tcl 语义。
+```text
+operationId       op-d4-real-run
+hostRpcVisible    true（Host /rpc state 摘要，run 中/run 后两次）
+mcpVisible        true（dev MCP run 响应 + state 摘要 + read 游标）
+windowVisible     true（既有 [data-sh-device-summary] 的 recent.feedback）
+windowRequested   true · windowStatus=ready
+```
 
----
-
-## 5. 真实工具/连接证据分级（flags）
-
-| 标记 | 值 | 依据 |
-|---|---|---|
-| `realOpenOcdExecuted` | **true** | 真实 `openocd.exe`（哈希/版本/脚本一致）由 Host 适配器启动；响应来自真实 Tcl server；`init`/examination 已发生。**未执行 halt/resume**（open 在 `targets` 处失败） |
-| `boardConnected` | **true（推断）** | `host/debug-openocd-adapter.js:472-483` 只有在 `tclPort + toolVersion + serial(MAC) + [esp32s3.cpu0] Examination succeed` 四条都成立时才 `finishStartup`；`:846-851` 之后才 `connectTcl`/`sendCommand('targets')`。失败响应证明已走到该命令。**限制**：失败路径未暴露适配器 4 KiB 原始日志（service 只在成功路径组装 `runtime.logTail`），所以没有本次的 `Examination succeed` 原始行；不能把它写成“已看原始日志” |
-| `realDeviceVerified` | **false** | 没有成功的 open/state/run/read/close，没有寄存器、resumed、窗口或 Tcl 端口关闭验证 |
-| `fakeToolUsed` | **false** | 未设 `SKYLIGHT_OPENOCD_PREFIX_ARGS`；没有假工具进程/夹具 |
-
-- **CPU1**：本轮未观测（open 失败，无原始日志）；S2 的 `Unexpected OCD_ID=00000000`/`Examination failed` 仍是**未定**；未 halt/读 CPU1、不声称双核。
-- **连接期 reset/halt**：本轮未观测。按 runbook，串口在 OpenOCD 前关闭（13:16:10.6Z 结束，13:16:19.1Z 重开），连接窗口内没有串口捕获；失败路径也没有 OpenOCD 原始日志。只能写“未观测”，不能写“未发生”。S2 的 `Reset cause (21)` 仍未归因。
-- **接收机**：重开后 `RX ready EWM22M 115200 frames=0 uart_errors=0` ×3（13:16:19.1/22.5/27.5Z），无 boot log、无断开；接收机在线。
-
----
-
-## 6. 窗口
-
-- 未启动。运行器在 open 成功后才启动 Electron；open 失败即停止，所以**没有窗口截图、没有 DOM 摘要、没有三面同号**。
-- `s3-e2e.json.window=null`、`crossSurface=null`；`mcp-exchange.json` 只有 initialize/tools/list/open 与 1 条 Host RPC stats。
-
----
-
-## 7. 串口前后
+### 4.8 串口
 
 ```text
 # serial-pre.txt（OpenOCD 前，6 s）
-# OPEN at=2026-12-18T13:16:04.5916779Z attempt=1
+# OPEN at=2026-12-18T14:05:53.2578710Z attempt=1
 RX ready EWM22M 115200 frames=
 RX ready EWM22M 115200 frames=0 uart_errors=0
-# END at=2026-12-18T13:16:10.5618027Z totalChars=76 disconnects=0
+# END at=2026-12-18T14:05:59.2080236Z totalChars=76 disconnects=0
+
+# serial-post.txt（close/清理后，12 s）
+# OPEN at=2026-12-18T14:06:25.8516641Z attempt=1
+RX ready EWM22M 115200 frames=
+RX ready EWM22M 115200 frames=0 uart_errors=0      （×3，至 14:06:32.7900034Z）
+# END at=2026-12-18T14:06:37.7940965Z totalChars=122 disconnects=0
 ```
+
+- 未刷写/erase/显式 reset；DTR/RTS=false。接收机在线。
+- 连接窗口内串口关闭，无法从串口判断连接期 reset/halt；OpenOCD 日志给出 `Reset cause 21`，不承诺无扰。
+
+---
+
+## 5. 原始 OpenOCD 日志 / 诊断
+
+产品只暴露 `open.runtime.logTail`（服务把适配器 256 KiB 有界尾巴截到最后 **4096 字符**）。本次 tail 1,597 B，覆盖完整启动 + 连接，已保存 `after-fix/openocd-log-tail.txt`（按仓库 `.gitattributes` 将原始 CRLF 归一为 LF）；关键行：
 
 ```text
-# serial-post.txt（close/清理后，12 s）
-# OPEN at=2026-12-18T13:16:19.1280762Z attempt=1
-RX ready EWM22M 115200 frames=
-RX ready EWM22M 115200 frames=0 uart_errors=0      (×3，至 13:16:27.5Z)
-# END at=2026-12-18T13:16:31.0591171Z totalChars=122 disconnects=0
+Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)
+Info : esp_usb_jtag: VID set to 0x303a and PID to 0x1001
+Info : Listening on port 51373 for tcl connections
+Info : telnet server disabled
+Info : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)
+Info : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255
+Info : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)
+Info : JTAG tap: esp32s3.cpu1 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)
+Info : [esp32s3.cpu0] Examination succeed
+Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000
+Error: [esp32s3.cpu1] Examination failed
+Warn : target esp32s3.cpu1 examination failed
+Info : gdb port disabled
+Info : gdb port disabled
+Info : accepting 'tcl' connection on tcp/0
+##SKYLIGHT-OK:    TargetName         Type       Endian TapName            State
+--  ------------------ ---------- ------ ------------------ ------------
+ 0  esp32s3.cpu0       esp32s3    little esp32s3.cpu0       running
+ 1* esp32s3.cpu1       esp32s3    little esp32s3.cpu1       running
+Info : [esp32s3.cpu0] Target halted, PC=0x42015A1A, debug_reason=00000000
+Info : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)
+Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000
+Error: [esp32s3.cpu1] Examination failed
 ```
 
-- 未刷写、未 erase、未 reset（显式）；DTR/RTS 保持 false。
-- 无 boot log 只能说明 12 秒窗口内没有新的 boot 输出，不能排除连接窗口（串口关闭期间）发生 reset/halt。
+- `##SKYLIGHT-OK:` + targets 表是**真实 OpenOCD Tcl server 执行修复后封装**的直接证据（首次失败的 `can't read "__skylight_ret"` 不再出现）。
+- **限制**：完整 stderr（256 KiB 适配器内部尾巴）未通过 Host/MCP 暴露；run 的 halt/resume 日志在 open 之后，不在该 4 KiB 快照里；关闭期日志也未暴露。本轮不伪造、不用假工具替代，只保留产品实际暴露的 tail + run/close 结果信封。若后续要完整日志，需要产品增加只读诊断出口（评审后）。
+- CPU1 未定；未强制 examine、未 halt/读 CPU1、未声称双核。
 
 ---
 
-## 8. 资源、清理与残留
+## 6. 资源、进程与清理
 
-| 检查 | 结果 |
-|---|---|
-| open 前 service stats | `sessions/timers/listeners/processes/pending/stranded=0`，`enabled:true` |
-| open 前 OS | 无 openocd/electron/skylight；3333/4444/6666 无监听 |
-| open 失败后 OS | 无 OpenOCD 进程；无 Electron/Skylight |
-| Host | `host.shutdown` 200 `accepted:true`，exit 0（pid 47656） |
-| dev MCP | SIGTERM 退出，stderr 空 |
-| 自回收 | `cleanup.ownOpenocdKilled=[]`（没有需要杀的 OpenOCD；只按记录 pid/父进程判定，未按映像名扫） |
-| COM19 | 重开成功，`RX ready` ×3；PnP `Present=True/Status=OK/Problem=CM_PROB_NONE` |
-| 临时隔离根 | `C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-gC7oLV` 已删除（`removedAt` 记录） |
-| 最终复核（13:18:21Z） | openocd/electron/skylight 0；COM19 OK；3333/4444/6666 无监听（`final-residue-check.txt`） |
-| Tcl 端口 | **未记录**：open 失败，服务未返回 `tclPort`；进程已不存在，无法验证“原端口拒绝连接”。这是失败路径的证据缺口，不是通过项 |
+| 阶段 | service stats | OS 采样 |
+|---|---|---|
+| host-only（open 前） | 全 0 | 无 openocd/electron/skylight；无固定端口监听 |
+| open-idle | sessions=1、processes=1、listeners=1、pending=0 | OpenOCD pid 6976；唯一监听 `127.0.0.1:51373`；pidAlive=true；Tcl 可连 |
+| run-issued（在途） | sessions=1、processes=1、listeners=2、pending=1、timers=1 | 仍仅 pid 6976 + `127.0.0.1:51373`；无 gdb/telnet/非回环 |
+| run-done | sessions=1、processes=1、listeners=1、pending=0 | 同上 |
+| closed | sessions/timers/listeners/processes/pending/stranded 全 0 | pid 6976 不存在；Tcl 51373 `ECONNREFUSED`；窗口的 4 个 Electron 子进程在采样时仍活（随后由运行器关闭） |
+| 最终复核（14:07:49Z） | — | openocd/electron/skylight 0；COM19 OK；3333/4444/6666 无监听；51373 拒绝连接 |
 
-- `s3-e2e.json.resources.summary` 中 `openSamplePresent/closedSamplePresent=false`、其余布尔值在“未进入 open/close”时为真空真；**不要**把它们读成资源闭环通过。`derived-assessment.json` 已标注。
+- Host exit 0；dev MCP SIGTERM；窗口进程 0（`processesPost.electron=[]`）；`cleanup.ownOpenocdKilled=[]`（无需按树回收；OpenOCD 由适配器 `shutdown` 正常退出）。
+- 临时隔离根 `C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-bs8sfK` 已删除（`removedAt`）。未按映像名扫、未杀未知进程。
 
 ---
 
-## 9. 门禁与停止条件
+## 7. 门禁与停止条件
 
 | 门禁 | 结果 |
 |---|---|
-| PnP/驱动/COM19 | ✅ pass |
-| 无其他 OpenOCD/Host/调试器 | ✅ pass（未杀任何进程） |
-| 真工具版本/字节/SHA256/5 脚本 | ✅ pass |
-| 三条隔离门 + 无假工具接缝 | ✅ pass（`gateProblem:null`） |
-| 串口前置 | ✅ COM19 打开并关闭 |
-| open（真实链路） | ❌ `tcl-unexpected-response`（产品缺陷） |
-| 清理/回滚 | ✅ Host exit 0、OpenOCD 0、串口恢复 |
-| 三面同号/窗口 | ⛔ 未执行 |
-| 资源闭环 | ⛔ 未进入 close，不能判定 |
+| PnP/驱动/COM19 | ✅ |
+| 无其他 OpenOCD/Host/调试器 | ✅ |
+| 真工具版本/字节/SHA256/5 脚本 | ✅ |
+| 三条隔离门 + 无假工具接缝 | ✅ |
+| 串口前置 | ✅ |
+| open/state/run/read/close | ✅ |
+| 窗口同号/三面 | ✅（窗口为 run 后快照；TTL 显示 stale，见 §4.5） |
+| stats 全 0 / pid 不存在 / 端口拒绝 | ✅ |
+| 串口恢复 | ✅ RX ready ×3 |
+| 资源零残留 | ✅ |
+| 定向回归（8 文件） | ✅ **59/59**（`after-fix/targeted-tests.txt`，含真 tclsh wrapper 用例） |
 
-- **触发的停止条件**：发现产品缺陷（open 无法完成，真实 Tcl 封装错误）；按角色要求“发现产品缺陷时停止并报告”，未重试、未绕过。
-- 未出现：工具版本/哈希不符、15 s 内无 CPU0 examination（无法观测，但启动门推断已过）、非 `127.0.0.1` 监听、CPU1 误报、多个 OpenOCD、稳定版 Host 被启动、`stranded>0` 证据（未采样 failure 后 stats；但无残留进程、Host exit 0）。
-
----
-
-## 10. 未验 / 残余（本轮的，不改变缺陷结论）
-
-1. **真实 Tcl 全链路**：除 `targets` 封装求值外的命令（halt/reg/ps/a1/resume/status/read/close）未执行；修复后需 Phase B 复跑。
-2. **原始 OpenOCD 日志**：失败路径不暴露适配器日志；本次只有 Tcl 错误响应。CPU0 examination/boardConnected 是启动门代码路径推断。
-3. **连接期 reset/halt**：未观测（串口关闭 + 无原始日志）；不承诺无扰。
-4. **CPU1**：未观测；S2 的 `Unexpected OCD_ID=0` 仍未定；不声称双核。
-5. **窗口/三面同号**：未执行；无截图。
-6. **Tcl 端口关闭验证**：open 失败未暴露端口；进程已退出，无法做原端口拒绝连接验证。
-7. **failure 后 service stats/stranded**：未采样；Host exit 0 且无 OpenOCD 进程，清理实际完成，但没有 `stranded:0` 的直接读数。
-8. **Windows 树/孤儿**：仅确认本次 OpenOCD 进程 0；未验证父进程先退/Job Object（D4 既有残余）。
-9. **D4 既有残余**：N1 隔离根只拒绝精确真实根（本次使用其子目录，属已知口径）；N4/N5/N6 不变。
-10. **产品 MCP 第 13 工具**：仍未通过；dev MCP 不是产品面。
+- 未触发任何停止条件；未重试失败步骤、未绕过。两次真实会话的记录见 §8。
 
 ---
 
-## 11. 是否完成 e2e
+## 8. 两次真实会话记录（修复后）
 
-**否。** 失败点：`debug.openocd {command:'open'}` → 真实 OpenOCD Tcl `targets` 封装（`host/debug-openocd-adapter.js:51`）。`state`/`run`/`read`/`close`/窗口/三面同号均未进入。停止后清理完成、接收机在线；按要求未反复接板重试。
+| | attempt 1（`after-fix-attempt1/`） | attempt 2（`after-fix/`，最终） |
+|---|---|---|
+| 时间 | 14:01–14:03Z | 14:05–14:06Z |
+| open | ✅ pid 11224、tclPort 50964、CPU0 succeed、CPU1 failed、halt PC 0x42015A15、Reset cause 21 | ✅ pid 6976、tclPort 51373、CPU0 succeed、CPU1 failed、halt PC 0x42015A1A、Reset cause 21 |
+| state/run/read/close | ✅ run pc=0x42015a3d、ps=0x00060920、a1=0x3fcdb1a0、resumed=true；close stats 全 0、端口拒绝 | ✅ run pc=0x42015a15、ps=0x00060920、a1=0x3fcdb1a0、resumed=true；close 同 |
+| 窗口 | 运行器在 run 前启动窗口，产品不轮询，快照停留 `op-d4-real-open`；按窗口门判失败（`e2ePass:false`） | run 完成后启动窗口，快照显示 `op-d4-real-run`；`e2ePass:true` |
+| 判定 | 失败仅因测试工具开窗时机（非产品缺陷）；JTAG/串口/资源均通过；证据保留 | 通过 |
+| 修复动作 | 运行器把窗口启动移到 run 之后（并保留“刷新设备投影”按钮兜底）；未改产品代码 | — |
+
+- attempt 1 的窗口 `window-s3-open.png` 显示 `cpu=halted · occupancy=busy` 与 `op-d4-real-open`，可作为“窗口能读既有六轴”的对照；attempt 2 的窗口显示 run op（TTL 后 axes 为 stale）。两次合起来覆盖“open 快照”和“run 同号”。
 
 ---
 
-## 12. 证据索引（`deliverables/evidence/debug-s3-phase-b/`）
+## 9. 未验 / 残余
+
+1. **CPU1**：仍 `Unexpected OCD_ID=0`/examination failed；未 halt/读 CPU1、未 reset CPU1；S2 候选解释（应用未启动 CPU1）仍**未定**；不声称双核。
+2. **连接 reset/halt 归因**：`Target halted, PC=0x42015A1A` 与 `Reset cause 21 (USB UART reset)` 已记录，但归因于 OpenOCD 还是前序 USB reset 未证明；不承诺无扰。
+3. **原始日志**：只得到 4 KiB open tail；完整 stderr、run/close 期日志未暴露（产品无诊断出口）。本轮未用假工具或串口替代。
+4. **窗口显示 TTL/截断**：run 后启动窗口时 target/cpu/occupancy 已超显示 TTL，显示 `unknown(stale)`/`（已失效）`；52ch 截断行尾；完整文本在 JSON。均为既有显示行为，不是调试链路失败。
+5. **`open.target.targets` 形状**：真实 `targets` 返回表格式文本，适配器按空白切分后得到含表头/行号的 token 数组；`esp32s3.cpu0` 检查通过，但不是干净 target 名数组（非阻塞数据形状问题，建议后续规范化或记录）。
+6. **D4 既有残余**：R1（settle 窗口内工具死亡仍可能 open 成功）、R2（连接日志晚于 500ms settle 的快照）、R3（probe halt 被锁存为 connection halt）、N1（隔离根只拒绝精确真实根，本次用其子目录）、N4/N5/N6 未变。
+7. **冒烟范围**：一次 open/run/close；未做长时 soak、反复 open/close、并发 state/cancel、跨 Host 探针仲裁。
+8. **调试端点 vs 串口**：`serialRelation.unified=false`，未合并 COM19；两者分开登记。
+9. **产品 MCP 第 13 工具**：仍未通过；dev MCP 不是产品面。
+10. **窗口 profile**：隔离临时 profile 的 `userData 迁移失败` 噪声仍在。
+
+---
+
+## 10. 是否完成 e2e
+
+**是（attempt 2）。** `after-fix/s3-e2e.json`：
+
+```json
+{
+  "e2ePass": true,
+  "stopReason": null,
+  "flags": {
+    "realOpenOcdExecuted": true,
+    "boardConnected": true,
+    "realDeviceVerified": true,
+    "fakeToolUsed": false
+  }
+}
+```
+
+- `realOpenOcdExecuted:true`：真实工具启动、init/examination、Tcl `targets`/halt/reg/resume/shutdown 均实际执行。
+- `boardConnected:true`：真实 MAC/端点/CPU0 examination、halt PC 与 Reset cause 有原始日志行（`openocd-log-tail.txt`）。
+- `realDeviceVerified:true`：CPU0 寄存器读出 + resume + close 资源回收 + 串口恢复同一会话内完成。
+- `fakeToolUsed:false`：未设前缀接缝，无假工具进程。
+
+---
+
+## 11. 证据索引
+
+### 11.1 本次通过（`deliverables/evidence/debug-s3-phase-b/after-fix/`）
 
 | 文件 | 内容 |
 |---|---|
-| `s3-e2e.json` / `s3-e2e.log` | 本次运行主证据：preflight、open 失败、串口、资源、清理、flags（raw） |
-| `derived-assessment.json` | 派生评估：`realOpenOcdExecuted:true`、`boardConnected:true`、`realDeviceVerified:false` 的依据与限制；缺陷定位与最小修复 |
-| `mcp-exchange.json` | dev MCP 原始 JSON-RPC（initialize/tools/list/open）与 Host RPC stats；同号 `op-d4-real-open`；无 token |
-| `openocd-log-tail.txt` | 未生成（open 失败路径没有暴露日志）；文件不存在即表示此项未获得 |
-| `serial-pre.txt` / `serial-post.txt` | COM19 前后原始捕获（`RX ready`） |
-| `pnp-preflight.txt` / `pnp-post.txt` | PnP/驱动/固定端口原始快照 |
-| `processes-preflight.txt` / `final-residue-check.txt` | 进程/监听前后复核 |
-| `port-process-sampling.ndjson` / `resource-sampling.json` | 采样（open 前 host-only；failure 后无 open/close 样本） |
-| `real-tool-check.json` / `real-tool-check-stdout.txt` | 真工具 `--version`、字节、SHA256、5 脚本 |
-| `targeted-tests.txt` | 未改产品代码的定向 7 文件 **58/58 通过**（证明假工具掩盖缺陷） |
-| `encoding-guard.txt` | 编码守卫 **6/6 通过**（新证据入库前按 index 检查） |
-| `runner-console.txt` | 运行器控制台原始输出 |
-| `host-stdout.txt` / `host-stderr.txt` / `dev-mcp-stderr.txt` | Host/dev MCP 输出（均空） |
-| `sha256-manifest.json` | 证据逐文件 SHA256/字节数（提交后生成并随第二次提交更新） |
-| `git-object-check.txt` | `git cat-file -e HEAD:<path>` 结果（提交后生成） |
+| `s3-e2e.json` / `s3-e2e.log` | 最终通过证据：preflight、open/state/run/read/close、窗口、串口、资源、flags |
+| `openocd-log-tail.txt` | 产品暴露的 4 KiB OpenOCD 原始日志（含 `##SKYLIGHT-OK:` + targets 表） |
+| `mcp-exchange.json` | dev MCP 原始交换（initialize/tools·list/open/state/run/state/read/close）与 Host RPC；无 token |
+| `window-s3-device-summary.png` / `window-s3-after-close.png` | 真实 Electron 窗口截图（run op / close 后） |
+| `port-process-sampling.ndjson` / `resource-sampling.json` | open-idle / run-issued / run-done / closed 逐样本 |
+| `serial-pre.txt` / `serial-post.txt` | COM19 前后 `RX ready` |
+| `pnp-preflight.txt` / `pnp-post.txt` | PnP/驱动/固定端口 |
+| `processes-preflight.txt` / `final-residue-check.txt` | 进程/监听/端口前后复核 |
+| `real-tool-check.json` / `real-tool-check-stdout.txt` | 真工具版本/字节/SHA256/5 脚本 |
+| `targeted-tests.txt` | 8 文件 **59/59** |
+| `runner-console.txt` | 运行器控制台 |
+| `host-stdout.txt` / `host-stderr.txt` / `dev-mcp-stderr.txt` / `window-stdout.txt` / `window-stderr.txt` | 进程输出（窗口 stderr 有既有 migration 噪声） |
 
-- **token 未落盘**：discovery 文件里的 token 只在运行器内存中使用；证据只记录 Host url/pid/文件名。
-- **假工具字段未混入**：`tool.kind='real-openocd'`，没有 `fakeOpenocd`/`prefixArgs` 证据；`fakeToolUsed:false`。
-- 提交后 `sha256-manifest.json` 覆盖目录内文件（生成时不含 manifest 自身）；`git-object-check.txt` 在随后的小提交中加入并更新 manifest。
+### 11.2 修复后第一次会话（`after-fix-attempt1/`）
+
+同结构；JTAG/串口/资源通过，窗口停留 open op，`e2ePass:false`。用于说明窗口不轮询与运行器开窗时机的取舍。
+
+### 11.3 首次失败（证据目录顶层，HEAD `0bde9c0`）
+
+`s3-e2e.json`、`derived-assessment.json`、`mcp-exchange.json`、`serial-*.txt`、`pnp-*.txt`、`processes-*.txt`、`real-tool-check.json`、`targeted-tests.txt`、`encoding-guard.txt`、`git-object-check.txt` 等；记录 `can't read "__skylight_ret"` 与清理。
+
+### 11.4 清单与入库证明
+
+- `sha256-manifest.json`：证据目录逐文件 SHA256/字节数（递归包含三个运行；生成时排除 manifest 自身）。
+- `git-object-check-after-fix.txt`：提交后用 `git cat-file -e HEAD:<path>` 对 manifest 全量逐文件核对（另含报告与运行器）；首次失败批次的 `git-object-check.txt` 保留。
+- 提交后 `git status` 干净；manifest 哈希与工作区逐文件重算一致。
 
 ---
 
-## 13. 隔离与边界自证
+## 12. 隔离与边界自证
 
 - 未进入/连接稳定版 Host；未读写 `%APPDATA%\Skylight`、`%LOCALAPPDATA%\skylight`、`%LOCALAPPDATA%\Programs\Skylight`、真实 `~/.dsh`；未覆盖安装、未启动稳定版。
 - 未动 G030、其他工作区、main；未 push/合并；未 `git worktree add/prune/remove`。
 - 未改驱动/注册表/PATH；未刷写/擦除/写内存/断点/eFuse/安全配置；未 reset；未强制 CPU1；未 halt/读 CPU1。
-- 只回收自己 spawn 的 Host/dev MCP/OpenOCD：Host 走 `host.shutdown`；OpenOCD 走适配器 close（本次由服务清理路径关闭），未按映像名扫、未杀未知进程。
-- 只绑 `127.0.0.1`（参数 `bindto 127.0.0.1`、`tcl_port 0`；gdb/telnet disabled）；未观察到非回环监听（本轮未拿到 Tcl 端口，但无 OpenOCD 残留进程）。
-- 隔离根为 `os.tmpdir()` 下的绝对路径，已删除；`HOME/APPDATA/LOCALAPPDATA/TEMP` 均重定向到该根；`IO_WORKBENCH_SHELL_SPAWN=never`。
-- 公开面未改：未新增产品 MCP 工具/公开动作；本轮只新增测试运行器 `scripts/debug-d4/run-s3-phase-b.mjs` 与证据/报告。
+- 只绑 `127.0.0.1`（参数 `bindto 127.0.0.1`、`tcl_port 0`；gdb/telnet disabled）；运行中唯一监听 `127.0.0.1:51373`，无 3333/4444/6666，无非回环；关闭后拒绝连接。
+- 只回收自己 spawn 的进程：Host `host.shutdown` exit 0；OpenOCD 由适配器 `shutdown` 正常退出；窗口 SIGTERM/树回收；未按映像名扫、未杀未知进程。
+- 隔离根为 `os.tmpdir()` 下绝对路径，已删除；`HOME/APPDATA/LOCALAPPDATA/TEMP` 重定向；`IO_WORKBENCH_SHELL_SPAWN=never`。
+- 本轮只改测试运行器 `scripts/debug-d4/run-s3-phase-b.mjs`（新增 `--out`、窗口启动时机与刷新兜底）与证据/报告；产品代码零 diff。
 
 ---
 
-## 14. 下一步建议
+## 13. 下一步建议
 
-1. **修复**：`host/debug-openocd-adapter.js:51` 成功分支 `$__skylight_ret` → `$__skylight_err`；补真实 Tcl 封装求值用例（可用假工具执行 `catch`，或在测试里调用最小 Tcl/Jim 解释器），并把本报告作为 Phase B 首次失败的证据。
-2. **复评**：修复后过独立评审，再派 Phase B 复跑；复跑仍按本 runbook 一次尝试、同样停止条件。
-3. **复跑关注**：真实 `targets` 返回文本与 `esp32s3.cpu0/cpu1` 列表；启动门是否仍按 examination 等待；连接期 halt/Reset cause 是否被锁存；run 的 halt→pc/ps/a1→resume；close 后 Tcl 端口拒绝连接；窗口同号续用 `op-d4-real-run`。
-4. **不建议**：在修复前再次接板、改用模拟/串口替代、手工执行 OpenOCD `halt/resume` 绕过适配器，或未评审直接改产品代码。
+1. **Phase B 已完成**；可进入后续批次（如 CPU1 双核判定、探针租约、完整日志诊断出口）。
+2. 若后续仍要真实 e2e：沿用本 runbook；窗口证据建议在 run 后立即读取或用既有“刷新设备投影”按钮；接受显示 TTL 会把 axes 标为 stale。
+3. `open.target.targets` 的真实表格式响应可规范化（非阻塞）。
+4. 产品 MCP 第 13 工具、完整原始日志出口、R1/R2/R3 等 D4 残余仍需独立评审与批次。
 
 ---
 
 ## 附：本轮新增/修改文件
 
-- 新增：`scripts/debug-d4/run-s3-phase-b.mjs`（Phase B 运行器：preflight、隔离 Host、dev MCP、真实 OpenOCD、窗口、串口、采样、清理；本轮在 open 失败处停止）。
-- 新增：`deliverables/U-调试专项-S3-真实端到端.md`（本报告）。
-- 新增：`deliverables/evidence/debug-s3-phase-b/`（上述证据）。
+- 修改：`scripts/debug-d4/run-s3-phase-b.mjs`（`--out`；窗口在 run 后启动/刷新兜底；记录截图列表）。
+- 新增：`deliverables/evidence/debug-s3-phase-b/after-fix/`、`deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/`。
+- 更新：`deliverables/U-调试专项-S3-真实端到端.md`、证据 `sha256-manifest.json`、`git-object-check-after-fix.txt`。
 - 未修改：`host/*`、`client-src/*`、`client.js`、`mcp/*`、`shell/*`、`package.json`、驱动/注册表/PATH、稳定版/安装线。

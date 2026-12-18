@@ -1,0 +1,18 @@
+== timestamp ==
+2026-12-18T14:07:49.8297250Z
+== openocd/electron/skylight processes ==
+none
+== COM19 ==
+
+
+Status       : OK
+Present      : True
+Problem      : CM_PROB_NONE
+FriendlyName : USB 串行设备 (COM19)
+
+
+
+== fixed ports 3333/4444/6666 ==
+none
+== tcl port 51373 ==
+refused: 使用“2”个参数调用“Connect”时发生异常:“No connection could be made because the target machine actively refused it 127.0.0.1:51373”

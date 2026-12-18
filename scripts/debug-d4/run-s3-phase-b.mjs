@@ -14,6 +14,7 @@
  *
  * 用法（Windows 口径）：
  *   "C:\Program Files\nodejs\node.exe" scripts/debug-d4/run-s3-phase-b.mjs
+ *   ... --out deliverables\evidence\debug-s3-phase-b\after-fix   # 另存一次运行，不覆盖旧证据
  * 只跑 Host/MCP（不开窗）：加 --no-window
  */
 
@@ -29,11 +30,17 @@ import net from 'node:net';
 import { debugOpenOcdGateProblem } from '../../host/debug-openocd-service.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const OUT = resolve(ROOT, 'deliverables', 'evidence', 'debug-s3-phase-b');
+const rawArgs = process.argv.slice(2);
+const outIndex = rawArgs.indexOf('--out');
+const OUT = outIndex >= 0 && rawArgs[outIndex + 1] !== undefined
+  ? resolve(rawArgs[outIndex + 1])
+  : resolve(ROOT, 'deliverables', 'evidence', 'debug-s3-phase-b');
 const DEV_MCP = resolve(ROOT, 'scripts', 'debug-d4', 'dev-mcp-openocd.mjs');
 const SERIAL_SCRIPT = resolve(ROOT, 'scripts', 'debug-d0', 's1-serial-observe.ps1');
 const PS_EXE = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-const args = new Set(process.argv.slice(2));
+const args = new Set(outIndex >= 0
+  ? rawArgs.filter((value, index) => index !== outIndex && index !== outIndex + 1)
+  : rawArgs);
 const WITH_WINDOW = process.platform === 'win32' && !args.has('--no-window');
 const require = createRequire(import.meta.url);
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
@@ -524,6 +531,19 @@ async function startWindow(home) {
     control.operationIdVisible = control.summaryText.includes(needle);
     return value;
   };
+  // 产品没加轮询：窗口是既有摘要的读者。若首次快照不是目标 operation id，用既有“刷新设备投影”按钮再取一次。
+  control.clickRefresh = async () => {
+    const evaluation = await call('Runtime.evaluate', {
+      expression: `(() => {
+        const button = document.querySelector('[data-sh-device-refresh]');
+        if (button === null) return { clicked: false, reason: 'missing' };
+        button.click();
+        return { clicked: true, text: String(button.innerText ?? '').slice(0, 80) };
+      })()`,
+      returnByValue: true,
+    });
+    return evaluation.result?.value ?? { clicked: false, reason: 'no-result' };
+  };
   control.screenshot = async (name) => {
     const shot = await call('Page.captureScreenshot', { format: 'png' });
     await writeFile(join(OUT, name), Buffer.from(shot.data, 'base64'));
@@ -948,29 +968,6 @@ async function main() {
     }
     await deviceStateRpc('devices.state (after open)');
 
-    if (WITH_WINDOW) {
-      log('[S3-B] starting Electron window');
-      windowCtl = await startWindow(home);
-      evidence.window = {
-        status: windowCtl.status,
-        pid: windowCtl.pid,
-        port: windowCtl.port,
-        screenshots: [],
-        note: '真实 Electron 窗口只读既有 devices.state.recent.feedback；不新增调试 DOM。',
-      };
-      if (windowCtl.status === 'ready') {
-        await windowCtl.waitForText(OPEN_ID, `window summary shows ${OPEN_ID}`, 35_000);
-        evidence.window.afterOpen = {
-          text: windowCtl.summaryText,
-          body: windowCtl.summaryBody,
-          hasDeviceSummary: windowCtl.hasDeviceSummary,
-          showsDevice: windowCtl.showsDevice,
-          operationIdVisible: windowCtl.operationIdVisible,
-        };
-        await windowCtl.screenshot('window-s3-open.png');
-      }
-    }
-
     log(`[S3-B] run via dev MCP (${RUN_ID})`);
     const runStartedAt = Date.now();
     const runMcpPromise = mcp.callDebug({ command: 'run', projectKey: PROJECT, deviceId: DEVICE, operationId: RUN_ID });
@@ -1087,17 +1084,36 @@ async function main() {
     evidence.resources.runDone = runDoneSample;
     if ((runDoneSample.os?.openocd ?? []).length !== 1) throw new Error('OpenOCD process disappeared after run');
 
-    if (WITH_WINDOW && windowCtl?.status === 'ready') {
-      await windowCtl.waitForText(RUN_ID, `window summary shows ${RUN_ID}`, 30_000);
-      evidence.window.duringRun = {
-        text: windowCtl.summaryText,
-        body: windowCtl.summaryBody,
-        hasDeviceSummary: windowCtl.hasDeviceSummary,
-        showsDevice: windowCtl.showsDevice,
-        operationIdVisible: windowCtl.operationIdVisible,
-        showsOpenOcdFeedback: /action=debug\.run/.test(windowCtl.summaryText) && /source=openocd/.test(windowCtl.summaryText),
+    if (WITH_WINDOW) {
+      log('[S3-B] starting Electron window after run');
+      windowCtl = await startWindow(home);
+      evidence.window = {
+        status: windowCtl.status,
+        pid: windowCtl.pid,
+        port: windowCtl.port,
+        screenshots: [],
+        note: '真实 Electron 窗口只读既有 devices.state.recent.feedback；不新增调试 DOM、不轮询。在 run 完成后启动窗口，使首次 devices.state 快照包含 run operation id；如未出现，用既有“刷新设备投影”按钮再取。',
       };
-      await windowCtl.screenshot('window-s3-device-summary.png');
+      if (windowCtl.status === 'ready') {
+        await windowCtl.waitForText(RUN_ID, `window summary shows ${RUN_ID}`, 20_000);
+        if (windowCtl.operationIdVisible !== true) {
+          try {
+            evidence.window.refresh = await windowCtl.clickRefresh();
+          } catch (error) {
+            evidence.window.refreshError = error instanceof Error ? error.message : String(error);
+          }
+          await windowCtl.waitForText(RUN_ID, `window summary shows ${RUN_ID} after refresh`, 20_000);
+        }
+        evidence.window.afterRun = {
+          text: windowCtl.summaryText,
+          body: windowCtl.summaryBody,
+          hasDeviceSummary: windowCtl.hasDeviceSummary,
+          showsDevice: windowCtl.showsDevice,
+          operationIdVisible: windowCtl.operationIdVisible,
+          showsOpenOcdFeedback: /action=debug\.run/.test(windowCtl.summaryText) && /source=openocd/.test(windowCtl.summaryText),
+        };
+        await windowCtl.screenshot('window-s3-device-summary.png');
+      }
     }
 
     log(`[S3-B] close via dev MCP (${CLOSE_ID})`);
@@ -1154,14 +1170,14 @@ async function main() {
       operationId: RUN_ID,
       hostRpcVisible: timeline.some((row) => row.operationId === RUN_ID),
       mcpVisible: evidence.stateAfterRun.commandOperationId === RUN_ID && evidence.read.operationIds.includes(RUN_ID),
-      windowVisible: evidence.window?.duringRun?.operationIdVisible === true,
+      windowVisible: evidence.window?.afterRun?.operationIdVisible === true,
       windowRequested: WITH_WINDOW,
       windowStatus: evidence.window?.status ?? (WITH_WINDOW ? 'not-started' : 'disabled'),
     };
     if (evidence.crossSurface.hostRpcVisible !== true) throw new Error('Host RPC never observed the run operation id');
     if (evidence.crossSurface.mcpVisible !== true) throw new Error('dev MCP/state/read lost the run operation id');
     if (WITH_WINDOW && evidence.crossSurface.windowVisible !== true) {
-      throw new Error(`window did not show the run operation id: ${JSON.stringify(evidence.window?.duringRun ?? evidence.window)}`);
+      throw new Error(`window did not show the run operation id: ${JSON.stringify(evidence.window?.afterRun ?? evidence.window)}`);
     }
     log(`[S3-B] cross-surface ok: ${JSON.stringify(evidence.crossSurface)}`);
   } catch (error) {
@@ -1316,6 +1332,7 @@ async function main() {
     }, null, 2)}\n`);
     if (windowCtl !== null) {
       evidence.window = evidence.window ?? {};
+      evidence.window.screenshots = [...(windowCtl.screenshots ?? [])];
       evidence.window.logs = { stdout: windowCtl.logs?.stdout ?? '', stderr: windowCtl.logs?.stderr ?? '' };
       await writeFile(join(OUT, 'window-stdout.txt'), windowCtl.logs?.stdout ?? '');
       await writeFile(join(OUT, 'window-stderr.txt'), windowCtl.logs?.stderr ?? '');

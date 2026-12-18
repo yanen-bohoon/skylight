@@ -1,0 +1,19 @@
+[S3-B] isolated home: C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-bs8sfK
+[S3-B] preflight: tool hash/version/scripts
+[S3-B] preflight: isolation gate
+[S3-B] preflight: PnP
+[S3-B] preflight: processes
+[S3-B] preflight: serial COM19 before OpenOCD
+[S3-B] preflight passed
+[S3-B] starting isolated host (real OpenOCD enabled)
+[S3-B] starting isolated dev MCP
+[S3-B] open via dev MCP (op-d4-real-open)
+[S3-B] open ok: mac=CC:68:C7:8D:B4:0C pid=6976 tclPort=51373 cpu1=failed
+[S3-B] state via dev MCP after open
+[S3-B] run via dev MCP (op-d4-real-run)
+[S3-B] run ok: resumed=true pc=0x42015a15
+[S3-B] starting Electron window after run
+[S3-B] close via dev MCP (op-d4-real-close)
+[S3-B] cross-surface ok: {"operationId":"op-d4-real-run","hostRpcVisible":true,"mcpVisible":true,"windowVisible":true,"windowRequested":true,"windowStatus":"ready"}
+[S3-B] post: reopening COM19
+{"e2ePass":true,"stopReason":null,"flags":{"realOpenOcdExecuted":true,"boardConnected":true,"realDeviceVerified":true,"fakeToolUsed":false},"serial":{"pre":{"file":"serial-pre.txt","opened":true,"openFailed":0,"rxReady":2,"disconnected":0,"bootLoaderLines":0,"note":"OpenOCD 前打开/关闭 COM19；打开成功证明当时没有其他进程持有该端口。"},"post":{"file":"serial-post.txt","opened":true,"openFailed":0,"rxReady":3,"disconnected":0,"bootLoaderLines":0,"bytes":388,"note":"关闭 OpenOCD 后重开 COM19 捕获 RX ready；不刷写、不 reset。"}},"resources":{"openSamplePresent":true,"closedSamplePresent":true,"exactlyOneProcessWhileOpen":true,"listenerLoopbackOnly":true,"tcpPortOpenWhileOpen":true,"fixedPortsClosed":true,"zeroRuntimeAfterClose":true,"pidGoneAfterClose":true,"portClosedAfterClose":true,"noOpenOcdAfterClose":true},"evidence":"C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-s3-phase-b\\after-fix\\s3-e2e.json"}

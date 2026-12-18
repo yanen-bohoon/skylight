@@ -1,10 +1,220 @@
 {
   "schema": "skylight-runtime-retest-sha256/1",
-  "generatedAt": "2026-12-18T13:23:15.843Z",
+  "generatedAt": "2026-12-18T14:11:04.018Z",
   "root": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-s3-phase-b",
-  "fileCount": 21,
-  "totalBytes": 45549,
+  "fileCount": 63,
+  "totalBytes": 632317,
   "files": [
+    {
+      "path": "after-fix/dev-mcp-stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "after-fix/encoding-guard.txt",
+      "bytes": 663,
+      "sha256": "c1f580ceda4eb5004e12001bef14d06ae856ef1a4fb4127f0d75a8b45dc013fd"
+    },
+    {
+      "path": "after-fix/final-residue-check.txt",
+      "bytes": 437,
+      "sha256": "9ba2855df0dba177e63afb3bd45e5af1cfbf2f507c62bd0a1aa05d79b1630c5c"
+    },
+    {
+      "path": "after-fix/host-stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "after-fix/host-stdout.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "after-fix/mcp-exchange.json",
+      "bytes": 85687,
+      "sha256": "c6499a3b117df87345b2630d804037dd9eb528253ca80cf9173afe6ba57aa8ae"
+    },
+    {
+      "path": "after-fix/openocd-log-tail.txt",
+      "bytes": 1568,
+      "sha256": "5560931e0d1b18fb4989ab1c7444d485d695797eef6670d0849b13b93d379a5c"
+    },
+    {
+      "path": "after-fix/pnp-post.txt",
+      "bytes": 1486,
+      "sha256": "fd8936d31781c74a7e7a88810fdeda1a198b9203f76c654de73be7f55ac24b38"
+    },
+    {
+      "path": "after-fix/pnp-preflight.txt",
+      "bytes": 1486,
+      "sha256": "2e49046464985f45de338c89c6d85720108396cd5321868f96d9673bef87fe02"
+    },
+    {
+      "path": "after-fix/port-process-sampling.ndjson",
+      "bytes": 5888,
+      "sha256": "3ccee7ba528296ceed9666a2f0dff2b51e7a55a53f7e0d5e2f110ee8b0cdbcc0"
+    },
+    {
+      "path": "after-fix/processes-preflight.txt",
+      "bytes": 140,
+      "sha256": "fab85b85c46cf2033dae13028b8c0dee61353f081e537a7623b6dcf72853a1e3"
+    },
+    {
+      "path": "after-fix/resource-sampling.json",
+      "bytes": 8977,
+      "sha256": "2165c3f9d0c65b48bf51d7c4bbf1463cca0082047fb149a69df7e28766f0f556"
+    },
+    {
+      "path": "after-fix/runner-console.txt",
+      "bytes": 1898,
+      "sha256": "f439c4b5deb7016abdff5f79821bb8a9f2b75a4f2a38600404c4bceaaaa28ab8"
+    },
+    {
+      "path": "after-fix/s3-e2e.json",
+      "bytes": 45594,
+      "sha256": "fca5aeedc6ea53ddf278b7245629883c4bb749545093ed6dd91d94f7aa6ff3f7"
+    },
+    {
+      "path": "after-fix/s3-e2e.log",
+      "bytes": 887,
+      "sha256": "c88fdaaa5f9ff0d34cab0cc4bdc61ade3436f2ac4e336b554b563bb7fbcf5d19"
+    },
+    {
+      "path": "after-fix/serial-post.txt",
+      "bytes": 386,
+      "sha256": "d8b689cccc63534d8df5f3ed2faf7aa77d5c711d12f1e62cf1041b323162e9c4"
+    },
+    {
+      "path": "after-fix/serial-pre.txt",
+      "bytes": 290,
+      "sha256": "7cbcdee0eaa8f0c6425850ad9c692c45e8ef064d363ab7a8ced3fc893c8f7ff2"
+    },
+    {
+      "path": "after-fix/targeted-tests.txt",
+      "bytes": 6165,
+      "sha256": "ff2eb86c0a884e2f3191c628f037c59aae01f493b039b7345577fd8ba4debfc8"
+    },
+    {
+      "path": "after-fix/window-s3-after-close.png",
+      "bytes": 51085,
+      "sha256": "4b85174644d30e9a8a55194e9a78de6cffa3ea192ee2f36040ef5bc722db79cb"
+    },
+    {
+      "path": "after-fix/window-s3-device-summary.png",
+      "bytes": 51105,
+      "sha256": "ea494e3da98b1de0e40ca1754dd122fa188cdecb6b78dbb780591fe9a296eef4"
+    },
+    {
+      "path": "after-fix/window-stderr.txt",
+      "bytes": 177,
+      "sha256": "79a796c07270700d7de6078bffb9b535d2a0822cb445cd1a694bd0febccd792d"
+    },
+    {
+      "path": "after-fix/window-stdout.txt",
+      "bytes": 1,
+      "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+    },
+    {
+      "path": "after-fix-attempt1/dev-mcp-stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "after-fix-attempt1/host-stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "after-fix-attempt1/host-stdout.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "after-fix-attempt1/mcp-exchange.json",
+      "bytes": 86444,
+      "sha256": "53a4269afcbc54c4e4efef081c670530c2f1351cc7f1f6f32c57a4875d70228e"
+    },
+    {
+      "path": "after-fix-attempt1/openocd-log-tail.txt",
+      "bytes": 1568,
+      "sha256": "b05d5448bf99b9dad2288fd4aef932a097f3ea88a4c5f6c2f8c1795d00e7d6d0"
+    },
+    {
+      "path": "after-fix-attempt1/pnp-post.txt",
+      "bytes": 1486,
+      "sha256": "8d15d6faa7d49ce59d672fbe93b3661eb8700b6010971178cd526cb60cc207ea"
+    },
+    {
+      "path": "after-fix-attempt1/pnp-preflight.txt",
+      "bytes": 1486,
+      "sha256": "daa838c17ffe3e96c92768f47eadd85f3ea26fb1de90302145a9c697b5e4cf62"
+    },
+    {
+      "path": "after-fix-attempt1/port-process-sampling.ndjson",
+      "bytes": 7141,
+      "sha256": "cf1b20341d1a7cec153458114673d6c5a7e381b9475649b7bebb470813dc2816"
+    },
+    {
+      "path": "after-fix-attempt1/processes-preflight.txt",
+      "bytes": 140,
+      "sha256": "62f050725ccbfd491629168aac0ab06c342ef5b05be3dfee547eba27c5ab6be2"
+    },
+    {
+      "path": "after-fix-attempt1/resource-sampling.json",
+      "bytes": 10760,
+      "sha256": "4027650659051302b2891ba2fa7d69bc3a7fcc101eed1dbb18d64aca6cc897d8"
+    },
+    {
+      "path": "after-fix-attempt1/runner-console.txt",
+      "bytes": 5845,
+      "sha256": "84d0d689912ccdec0bd01d1f8d72ab0c194b1724693c0dc459b701fc576a1166"
+    },
+    {
+      "path": "after-fix-attempt1/s3-e2e.json",
+      "bytes": 56916,
+      "sha256": "989c385faf4eaddd2f117ab8d3489c363b6cf405255bca79d8577b7a304c963e"
+    },
+    {
+      "path": "after-fix-attempt1/s3-e2e.log",
+      "bytes": 2754,
+      "sha256": "0c7f4437ff39017f9070e8c53342811cbf25d25bf45c8be4eecf7163a0daa6f5"
+    },
+    {
+      "path": "after-fix-attempt1/serial-post.txt",
+      "bytes": 386,
+      "sha256": "5ef3e8d16896b97bd8a1a114a9593cd82628ac675be86b326987db9d118f07ab"
+    },
+    {
+      "path": "after-fix-attempt1/serial-pre.txt",
+      "bytes": 290,
+      "sha256": "89083fc4069ef123b3f5dd39b8edd276dd99b0f3a4941426557fdf19d0cd8119"
+    },
+    {
+      "path": "after-fix-attempt1/window-s3-after-close.png",
+      "bytes": 49185,
+      "sha256": "429206fa5f6bb994af3cd5a71b26b33affb1010bda3e4b939fdae98ae52e795d"
+    },
+    {
+      "path": "after-fix-attempt1/window-s3-device-summary.png",
+      "bytes": 49140,
+      "sha256": "549786ecff66795908db5f4095931e04015ba106571ccdadef751f300dedc556"
+    },
+    {
+      "path": "after-fix-attempt1/window-s3-open.png",
+      "bytes": 49129,
+      "sha256": "c7484fe95d59e1616d2ad134f1ecf821d64dca4f753633b102e4248c858fbb00"
+    },
+    {
+      "path": "after-fix-attempt1/window-stderr.txt",
+      "bytes": 177,
+      "sha256": "79fb164509f801ebc841fb4c315857f8692f744542d7a0b64b3ac8fd3c6e01c4"
+    },
+    {
+      "path": "after-fix-attempt1/window-stdout.txt",
+      "bytes": 1,
+      "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+    },
     {
       "path": "derived-assessment.json",
       "bytes": 4667,
