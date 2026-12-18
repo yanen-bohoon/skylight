@@ -1,6 +1,6 @@
 # A/B 性能对照（自动生成）
 
-> 口径修订（专家复核）：本文件在自动生成后按专家复核口径人工修订，重新运行 `summarize.mjs` 会覆盖本注释（本轮不改脚本）；判定列的「未检出稳定差异」对应 `compare.json` 的原标签「持平（…）」（`compare.json` 未改动）；3 对交替只适合筛查，方向一致 + 范围不重叠只描述本轮，3 对不足以推断统计显著性，78 项指标不能按数量投票下结论。突发 MCP P50 本次每轮仅 2 个计时样本，本表按「证据不足（样本不足）」标注（`compare.json` 保留原「改善」）。
+> 口径修订（专家复核）：已按专家复核修复零差方向判定（`signs[0]`→`nonZero[0]`），原表保留原规则判定，修订版见 `compare-revised.json`（原 `compare.json` 与表体不改）。修订仅影响 3 项：`sustained-concurrent.domP50`（配对差 0/-1/-1）、`slow-websocket.throughput`（0/0/+2424.755）、`agent-reconnect.wsP95`（0/0/+1），均由「证据不足（方向不一致）」变为「未检出稳定差异（测量分辨率内）」；计数方向不一致 51→48、持平（分辨率内）9→12，其余不变。判定列的「未检出稳定差异」对应 `compare.json` 原标签「持平（…）」；3 对交替只适合筛查，方向一致 + 范围不重叠只描述本轮，3 对不足以推断统计显著性，78 项指标不能按数量投票下结论。突发 MCP P50 本次每轮仅 2 个计时样本，本表按「证据不足（样本不足）」标注（`compare.json` 保留原「改善」）。
 
 证据目录：`C:\Users\Administrator\orca\workspaces\dsh-io-workbench\wolffish\deliverables\evidence\runtime-main-retest`
 

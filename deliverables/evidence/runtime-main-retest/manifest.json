@@ -71,7 +71,7 @@
     "shell-launch.mjs": "707f146ef94ad6284dec1e556044c8e4dec6e1931000a60c159c51bfe4c5942a",
     "run-round.mjs": "a134374c985f116b2f9cba04add2875e115184727e8aeccdec4321b934288e04",
     "validate.mjs": "4e648f1982b4b18459f802dd0dcfafe3cf55d8b48c30e32cafe996d43a2069d1",
-    "summarize.mjs": "e604695d447737437013e8876736b0411028b501424fbd6c227b2669a4a6d06f",
+    "summarize.mjs": "362cb41277db470666381268ee39ffd1ac2d69aff98a84aa598cb759bf8938b9",
     "negatives.mjs": "7e18a2b354575a9896e622f3650f5210e08859cb5c30e9e377f6a537c085fc2f",
     "recompute.mjs": "c1e23b5c1ab818f6042168b67ce8b00674b8fe77686130e1227b21f44ca87593",
     "manifest.mjs": "c0afd5e316852def1c220c822da116ab369b148aa3b86b42469122d2c176f2fb",
@@ -116,11 +116,41 @@
   },
   "offlineScriptHashes": {
     "validate.mjs": "4e648f1982b4b18459f802dd0dcfafe3cf55d8b48c30e32cafe996d43a2069d1",
-    "summarize.mjs": "e604695d447737437013e8876736b0411028b501424fbd6c227b2669a4a6d06f",
+    "summarize.mjs": "362cb41277db470666381268ee39ffd1ac2d69aff98a84aa598cb759bf8938b9",
     "negatives.mjs": "7e18a2b354575a9896e622f3650f5210e08859cb5c30e9e377f6a537c085fc2f",
     "recompute.mjs": "c1e23b5c1ab818f6042168b67ce8b00674b8fe77686130e1227b21f44ca87593",
     "manifest.mjs": "c0afd5e316852def1c220c822da116ab369b148aa3b86b42469122d2c176f2fb",
     "drive.mjs": "ebf3173715edd4c33276fb3f60b91dedd234f36cc37558738c45d41e4b72aac9"
   },
-  "scriptNote": "measurementScriptHashes 是实际执行测量时的四个夹具；离线脚本在测量后仅修复了 recompute 的 sustained 段序列范围与分类规则，未改测量数据。"
+  "scriptNote": "测量后修复零差方向判定（signs[0]→nonZero[0]），原始 compare.json 保留修订前标签；measurementScriptHashes 是实际执行测量时的四个夹具，未改测量数据。",
+  "summarizeFix": {
+    "change": "signs[0]→nonZero[0]",
+    "description": "测量后修复零差方向判定（signs[0]→nonZero[0]），原始 compare.json 保留修订前标签",
+    "files": [
+      {
+        "path": "scripts/runtime-main-retest/summarize.mjs",
+        "sha256": "362cb41277db470666381268ee39ffd1ac2d69aff98a84aa598cb759bf8938b9"
+      },
+      {
+        "path": "scripts/runtime-perf/summarize.mjs",
+        "sha256": "78a80cf994f86c49ab1f88d90d5f42a6269ce6dadd3d130adcd2de8800b52453"
+      }
+    ],
+    "compareRevised": "compare-revised.json",
+    "affectedMetrics": [
+      "scenario.sustained-concurrent.domP50",
+      "scenario.slow-websocket.throughput",
+      "scenario.agent-reconnect.wsP95"
+    ],
+    "counts": {
+      "original": {
+        "directionInconsistent": 51,
+        "noStableDifference": 14
+      },
+      "revised": {
+        "directionInconsistent": 48,
+        "noStableDifference": 17
+      }
+    }
+  }
 }

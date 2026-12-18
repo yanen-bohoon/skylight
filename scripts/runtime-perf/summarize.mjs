@@ -219,7 +219,7 @@ function verdictFor(aStats, bStats, pairs, better, resolution = 0) {
   const diffs = pairs.map(pair => pair.b - pair.a);
   const signs = diffs.map(diff => Math.sign(diff));
   const nonZero = signs.filter(sign => sign !== 0);
-  const directionConsistent = nonZero.length === 0 || nonZero.every(sign => sign === signs[0]);
+  const directionConsistent = nonZero.length === 0 || nonZero.every(sign => sign === nonZero[0]);
   const medianDiff = stats(diffs).median;
   const noiseBand = Math.max(aStats.range ?? 0, bStats.range ?? 0);
   const rangesOverlap = !(aStats.max < bStats.min || bStats.max < aStats.min);
