@@ -705,5 +705,26 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 
 Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开动作与既有壳能力），五工具只经
 `/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。
-grant 由隔离根 `debug-grants.json` 或 `SKYLIGHT_DEBUG_GRANTS` 配置，`scripts/debug-five/grant.mjs`
-提供 issue/list/revoke。
+
+### 整改 R1（2026-12-19，仅离线修复与离线验证）
+
+- **S1 连接授权与探针选择**：`open` 现在必须先有覆盖 `action:"connect"`、`impact:"control"` 的有效
+  `grantRef`（可暂停/复位的连接不再允许无授权或只读授权）；`probeRef` 必须命中受控枚举里唯一、
+  身份可无损确认、与 `deviceRef` MAC 一致的候选，并转成适配器 `adapter serial <MAC>` 物理选择
+  参数；无 grant、只读 grant、错设备、错 probeRef、身份未知或目标不唯一均在 spawn/连接/目标命令前拒绝。
+- **S2 停止归属**：`capture` 由适配器日志停止台账关联“本次 halt”的 `debug-request` 停止身份；
+  并发断点/故障/复位/未知停止不接管、不 resume，保留现场并在顶层告警；清理前复核同一停止身份。
+  `inspect.read` 实时读前后比对停止身份而非仅 `halted` 状态，期间重新停止返回 `stale_stop`。
+- **S3 运行身份**：`reset` 与已证实固件变化创建新 `runId`，旧计划标 `stale`、旧 run 的 capture/control
+  与 `experiment.start` 拒绝；旧 snapshot 仍可按 `snapshotId` 历史读取并标 `staleRun:true/currentRunId`。
+- **S4 采集状态与预算**：独立 `capture: not_started|partial|failed|complete` 与 restore 状态；
+  `maxItems/maxBytes` 与剩余暂停预算实际执行（必需项超限在暂停前 `capture-budget-exceeded` 拒绝）；
+  读超时/取消/断连不盲 resume，顶层 `restore_failed` 且不标 complete。
+- **S7 grant 边界**：grant 必须显式绑定 `impact`（`all` 或合法影响）；缺省/非法 impact 明确拒绝，
+  `evaluateGrant` 不再抛 TypeError；开发 CLI 默认 impact=`all`。活动 Host 每次干预前重新加载 grant，
+  隔离根 `revoke` 在下一次干预前生效（无需重启）。**`scripts/debug-five/grant.mjs` 仅用于隔离开发
+  验证，不是正式 F1 人机审批/撤销入口；正式 F1 审批与审计撤销另行设计。**
+- **S8/Standards 1 关闭清理**：业务 close 入口即标 closing、停止新命令，所有并发 close 共享同一
+  清理 Promise：取消/等待在途采集与恢复 → 移除自有断点/观察点并读回核验 → 释放订阅 → 关闭进程 →
+  发布同一结论；移除未核验/失败不报成功，顶层 `state_unknown` 并保留 `repair` 修复引用。Host
+  `dispose` 复用同一业务清理，不绕过硬件清理。

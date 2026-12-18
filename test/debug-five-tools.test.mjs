@@ -28,6 +28,17 @@ const PROJECT = 'project-a';
 const T0 = 1_760_000_000_000;
 const MAC = 'CC:68:C7:8D:B4:0C';
 const DEVICE = `esp32s3:${MAC}`;
+const PROBE_REF = `usb-jtag:${MAC}`;
+const defaultProbeEnumerator = async () => [{
+  probeRef: PROBE_REF,
+  kind: 'usb-jtag',
+  locator: `usb-jtag://303A:1001/${MAC}`,
+  serial: MAC,
+  serialNumber: MAC,
+  mac: MAC,
+  present: true,
+  recognized: true,
+}];
 const HOME = join(tmpdir(), 'skylight-debug-five-tools');
 const ENV = Object.freeze({
   SKYLIGHT_DEBUG_OPENOCD: '1',
@@ -37,7 +48,7 @@ const ENV = Object.freeze({
 const OPEN_ARGS = Object.freeze({
   action: 'open',
   deviceRef: DEVICE,
-  probeRef: 'openocd',
+  probeRef: PROBE_REF,
   profileRef: 'esp32s3',
   requestId: 'open-1',
 });
@@ -55,6 +66,8 @@ function fakeAdapter(mode = 'normal', options = {}) {
     scriptsDir: process.cwd(),
     env: { ...process.env, FAKE_OPENOCD_MODE: mode },
     requestTimeoutMs: options.requestTimeoutMs ?? 1000,
+    expectedSerial: options.expectedSerial ?? null,
+    adapterSerial: options.adapterSerial ?? options.expectedSerial ?? null,
     startupTimeoutMs: 5000,
     connectTimeoutMs: 1000,
     connectionLogSettleMs: 100,
@@ -82,7 +95,7 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     id: 'g-test-all',
     projectKey: PROJECT,
     deviceId: DEVICE,
-    actions: ['capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment'],
+    actions: ['connect', 'capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment'],
     impact: ['all'],
     scope: 'device',
     issuedAt: T0,
@@ -97,11 +110,11 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     now,
     grants: grants ?? [defaultGrant],
     elfs,
-    enumerateProbes: enumerator,
+    enumerateProbes: enumerator ?? defaultProbeEnumerator,
     requestTimeoutMs: 300,
     closeTimeoutMs: 500,
-    adapterFactory: () => {
-      const fake = fakeAdapter(mode);
+    adapterFactory: (adapterOptions) => {
+      const fake = fakeAdapter(mode, adapterOptions);
       created.push(fake);
       return fake.adapter;
     },
@@ -122,7 +135,8 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
   );
   const call = (action, params = {}, options = {}) => {
     const needGrant = params.grantRef === undefined && (
-      action === 'debug.control'
+      (action === 'debug.session' && params.action === 'open')
+      || action === 'debug.control'
       || action === 'debug.inspect'
       || (action === 'debug.trace' && params.action === 'start')
       || (action === 'debug.experiment' && params.action === 'start')
@@ -306,9 +320,12 @@ test('A8: unauthorized reset, experiment capture, wrong core, stale stop, expire
     now: () => clock,
     audit,
     autoGrant: false,
-    grants: [{ id: 'g-reset', projectKey: PROJECT, deviceId: DEVICE, actions: ['reset'], expiresAt: T0 + 20 * 60_000 }],
+    grants: [
+      { id: 'g-connect', projectKey: PROJECT, deviceId: DEVICE, actions: ['connect'], impact: ['control'], expiresAt: T0 + 20 * 60_000 },
+      { id: 'g-reset', projectKey: PROJECT, deviceId: DEVICE, actions: ['reset'], impact: ['reset'], expiresAt: T0 + 20 * 60_000 },
+    ],
   });
-  const open = await call('debug.session', OPEN_ARGS);
+  const open = await call('debug.session', { ...OPEN_ARGS, grantRef: 'g-connect' });
   assert.equal(open.ok, true, JSON.stringify(open));
   const sessionId = open.value.session.sessionId;
   const generation = open.value.session.generation;
@@ -705,12 +722,13 @@ test('grent: action-scoped grants reject expired/wrong-action/missing before har
   const auditRows = [];
   const audit = { recordBestEffort(row) { auditRows.push(row); return row; } };
   const grants = [
+    { id: 'g-connect', projectKey: PROJECT, deviceId: DEVICE, actions: ['connect'], impact: ['control'], expiresAt: T0 + 60_000 },
     { id: 'g-expired', projectKey: PROJECT, deviceId: DEVICE, actions: ['capture'], impact: ['capture'], expiresAt: T0 - 1 },
     { id: 'g-wrong-action', projectKey: PROJECT, deviceId: DEVICE, actions: ['halt'], impact: ['control'], expiresAt: T0 + 60_000 },
     { id: 'g-ok', projectKey: PROJECT, deviceId: DEVICE, actions: ['capture'], impact: ['capture'], expiresAt: T0 + 60_000 },
   ];
   const { debugTools, created, call } = makeHarness({ grants, autoGrant: false, audit });
-  const open = await call('debug.session', OPEN_ARGS);
+  const open = await call('debug.session', { ...OPEN_ARGS, grantRef: 'g-connect' });
   assert.equal(open.ok, true, JSON.stringify(open));
   const sessionId = open.value.session.sessionId;
   const generation = open.value.session.generation;
@@ -879,7 +897,7 @@ test('A3/A4: expired snapshot, unsafe registers/memory, read failure restores, c
   assert.notEqual(failedRead.ok, true);
   assert.match(readFail.created[0].adapter.output().stderr, /cmd halt/);
   assert.match(readFail.created[0].adapter.output().stderr, /cmd resume/, '读取失败仍走恢复清理');
-  assert.equal(failedRead.capture, 'failed');
+  assert.equal(failedRead.capture, 'partial');
   assert.equal(failedRead.restore, 'resumed');
   await readFail.call('debug.session', { action: 'close', sessionId: failSession, generation: failGeneration });
   await readFail.debugTools.dispose();

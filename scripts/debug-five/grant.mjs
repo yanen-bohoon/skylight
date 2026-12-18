@@ -6,6 +6,10 @@
  * 项目+设备+动作+影响+有效期签发一条 grant。MCP/CLI 请求里的 grantRef 只能引用
  * 这里（或 SKYLIGHT_DEBUG_GRANTS）已经存在的记录，自称批准无效。
  *
+ * 重要边界：这只是**离线/隔离开发验证**用的配置签发脚本，不是正式 F1 人机审批或
+ * 审计撤销入口；正式 F1 审批/撤销需另行设计。活动 Host 在每次干预前重新读取隔离根
+ * 文件，因此 revoke 在**下一次干预前**生效（无需重启），但文件本身就是唯一事实源。
+ *
  * 用法：
  *   node scripts/debug-five/grant.mjs issue --home <隔离目录> --project demo \
  *     --device esp32s3:CC:68:C7:8D:B4:0C --actions capture,halt --impact capture,control \
@@ -72,8 +76,9 @@ if (command === 'issue') {
   const expiresAt = expiresRaw === null ? now + (Number.isFinite(ttl) && ttl > 0 ? ttl : 600_000) : Number(expiresRaw);
   if (!Number.isFinite(expiresAt) || expiresAt <= now) fail('expiresAt/ttl 必须是未来时间');
   const actions = actionsRaw.split(',').map((item) => item.trim()).filter(Boolean);
-  const impact = impactRaw === null ? null : impactRaw.split(',').map((item) => item.trim()).filter(Boolean);
-  if (impact !== null && impact.some((item) => !GRANT_IMPACTS.includes(item) && item !== 'all')) {
+  // 缺省影响显式绑定为 all（不是省略字段）：evaluateGrant 永远拿到已规范化的绑定。
+  const impact = (impactRaw === null ? 'all' : impactRaw).split(',').map((item) => item.trim()).filter(Boolean);
+  if (impact.length === 0 || impact.some((item) => !GRANT_IMPACTS.includes(item) && item !== 'all')) {
     fail(`impact 必须是 ${GRANT_IMPACTS.join('/')} 或 all`);
   }
   const id = flag('--id') ?? `grant-${randomBytes(6).toString('hex')}`;
@@ -82,7 +87,7 @@ if (command === 'issue') {
     projectKey: project,
     deviceId: device,
     actions,
-    ...impact === null ? {} : { impact },
+    impact,
     scope,
     issuedAt: now,
     expiresAt,

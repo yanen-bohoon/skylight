@@ -292,10 +292,28 @@ export class DebugSession {
         ...Number.isInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {},
       });
       if (current.cancelled) {
-        terminal = cancelledResult({
+        const cancelled = cancelledResult({
           operationId: current.operationId ?? undefined,
           reason: current.cancelReason ?? 'caller',
         });
+        const adapterDetails = reply !== null && typeof reply === 'object' && reply.ok === false
+          && reply.error?.details !== null && typeof reply.error?.details === 'object'
+          ? reply.error.details
+          : null;
+        // 取消意图由调用方给出，但适配器在安全点返回的采集/恢复事实（restore 未确认、
+        // captureStatus 等）不能丢掉，否则服务层会把恢复失败误读成普通取消。
+        terminal = adapterDetails === null ? cancelled : {
+          ...cancelled,
+          error: {
+            ...cancelled.error,
+            details: {
+              ...adapterDetails,
+              ...(cancelled.error?.details ?? {}),
+              ...adapterDetails.reason === undefined ? {} : { cancelCause: adapterDetails.reason },
+              ...adapterDetails.reason === undefined ? {} : { reason: adapterDetails.reason },
+            },
+          },
+        };
       } else if (reply === null || typeof reply !== 'object' || typeof reply.ok !== 'boolean') {
         terminal = failure('device/outcome-unknown', '调试适配器没有给出结果信封', {
           details: { reason: 'adapter-shape' },
@@ -464,6 +482,25 @@ export class DebugSession {
       // AbortController.abort 在旧运行时不接受 reason；意图已经记下。
     }
     return { cancelled: true, operationId: current.operationId, reason: current.cancelReason };
+  }
+
+  /**
+   * 关闭流程的“停新工作→取消并等待在途命令”步骤：先发取消意图，再在给定期限内
+   * 等当前命令按安全点返回（包含适配器自己的恢复清理）。不关闭适配器，让上层还能
+   * 在进程仍存活时移除自有断点/观察点并读回核验。
+   *
+   * @param {{ reason?: string, timeoutMs?: number }} [options]
+   */
+  async cancelAndWait({ reason = 'caller', timeoutMs = DEBUG_CLOSE_TIMEOUT_MS } = {}) {
+    if (this.#state === 'closed' || this.#state === 'isolated') return { idle: true, state: this.#state };
+    const current = this.#current;
+    if (current === null) return { idle: true, state: this.#state };
+    this.cancel({ reason, operationId: current.operationId });
+    const limit = Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEBUG_CLOSE_TIMEOUT_MS;
+    const waited = await this.#waitFor(current.done, limit);
+    return waited.timedOut === true
+      ? { idle: false, timedOut: true, state: this.#state, operationId: current.operationId ?? null }
+      : { idle: true, state: this.#state, operationId: current.operationId ?? null };
   }
 
   /**

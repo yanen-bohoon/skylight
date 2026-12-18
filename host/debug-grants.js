@@ -18,14 +18,16 @@ import { join, resolve } from 'node:path';
 
 export const DEBUG_GRANTS_FILENAME = 'debug-grants.json';
 export const GRANT_SCOPES = Object.freeze(['device']);
-export const GRANT_IMPACTS = Object.freeze(['read', 'control', 'capture', 'reset', 'step', 'breakpoint', 'watchpoint', 'trace', 'experiment']);
+export const GRANT_IMPACTS = Object.freeze(['read', 'control', 'connect', 'capture', 'reset', 'step', 'breakpoint', 'watchpoint', 'trace', 'experiment']);
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
 /**
  * 规范化一条 grant；失败返回原因字符串。
- * 必填：id/projectKey/deviceId/actions/expiresAt。`impact`/`scope` 可选，给了就必须匹配。
+ * 必填：id/projectKey/deviceId/actions/impact/expiresAt。impact 必须显式绑定
+ * （`all` 或 GRANT_IMPACTS 之一）；缺省/非法影响明确拒绝，不在评估时抛 TypeError。
+ * `scope` 可选，默认 device。
  */
 export function normalizeGrant(raw) {
   if (!isPlainObject(raw)) return { ok: false, reason: 'grant-shape' };
@@ -40,10 +42,15 @@ export function normalizeGrant(raw) {
     return { ok: false, reason: 'grant-actions' };
   }
   if (!Number.isFinite(raw.expiresAt)) return { ok: false, reason: 'grant-expiry' };
-  const impact = raw.impact === undefined || raw.impact === null
-    ? null
-    : Array.isArray(raw.impact) && raw.impact.every((item) => typeof item === 'string') ? [...raw.impact] : undefined;
-  if (impact === undefined) return { ok: false, reason: 'grant-impact' };
+  if (raw.impact === undefined || raw.impact === null) return { ok: false, reason: 'grant-impact-required' };
+  if (!Array.isArray(raw.impact) || raw.impact.length === 0
+    || raw.impact.some((item) => typeof item !== 'string' || item.trim() === '')) {
+    return { ok: false, reason: 'grant-impact-invalid' };
+  }
+  const impact = [...new Set(raw.impact.map((item) => item.trim()))];
+  if (impact.some((item) => item !== 'all' && !GRANT_IMPACTS.includes(item))) {
+    return { ok: false, reason: 'grant-impact-invalid' };
+  }
   const scope = raw.scope === undefined ? 'device' : raw.scope;
   if (!GRANT_SCOPES.includes(scope)) return { ok: false, reason: 'grant-scope' };
   const grant = {
@@ -51,7 +58,7 @@ export function normalizeGrant(raw) {
     projectKey,
     deviceId,
     actions: [...new Set(raw.actions.map((action) => action.trim()))],
-    ...impact === null ? {} : { impact },
+    impact,
     scope,
     expiresAt: raw.expiresAt,
     issuedAt: Number.isFinite(raw.issuedAt) ? raw.issuedAt : null,
@@ -117,15 +124,19 @@ export function loadGrants({ env = process.env, grants = null } = {}) {
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
 export function evaluateGrant(grant, { projectKey, deviceId, action, impact = null, now } = {}) {
-  if (grant === null || grant === undefined) return { ok: false, reason: 'grant-missing' };
+  if (grant === null || grant === undefined || !isPlainObject(grant)) return { ok: false, reason: 'grant-missing' };
   if (grant.projectKey !== projectKey) return { ok: false, reason: 'grant-project-mismatch' };
   if (grant.deviceId !== deviceId) return { ok: false, reason: 'grant-device-mismatch' };
-  if (!grant.actions.includes(action)) return { ok: false, reason: 'grant-action-mismatch' };
-  if (grant.impact !== null && impact !== null && !grant.impact.includes(impact) && !grant.impact.includes('all')) {
+  if (!Array.isArray(grant.actions) || !grant.actions.includes(action)) return { ok: false, reason: 'grant-action-mismatch' };
+  const impacts = Array.isArray(grant.impact) ? grant.impact : null;
+  if (impacts === null || impacts.length === 0) return { ok: false, reason: 'grant-impact-missing' };
+  if (impact !== null && impact !== undefined
+    && !impacts.includes(impact) && !impacts.includes('all')) {
     return { ok: false, reason: 'grant-impact-mismatch' };
   }
   if (grant.scope !== 'device') return { ok: false, reason: 'grant-scope-mismatch' };
   if (!Number.isFinite(grant.expiresAt)) return { ok: false, reason: 'grant-expiry-missing' };
+  if (!Number.isFinite(now)) return { ok: false, reason: 'grant-clock-invalid' };
   if (now > grant.expiresAt) return { ok: false, reason: 'grant-expired' };
   return { ok: true };
 }

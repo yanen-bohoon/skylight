@@ -11,7 +11,9 @@
  *   normal / port-before-examine / late-connection-logs / slow / bind-fail /
  *   exit-before-port / no-port / no-examine / no-serial / no-connect-halt /
  *   version-mismatch / crash-on-open / hang-halt / late-halt / halt-error /
- *   reg-error / malformed-reg / oversize / no-shutdown / child
+ *   reg-error / malformed-reg / oversize / no-shutdown / child /
+ *   race-probe / external-stop-precheck / reset-during-capture / fault-during-capture /
+ *   restop-during-read / remove-fail / remove-still-listed
  *
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
  *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1。
@@ -58,6 +60,16 @@ if (!process.env.FAKE_OPENOCD_ALLOW_MISSING_ARGS && problems.length > 0) {
   say(`Error: fake-openocd arguments invalid: missing ${problems.join(' | ')}`);
   process.exit(9);
 }
+let adapterSerial = null;
+for (let index = 0; index + 1 < argv.length; index += 1) {
+  if (argv[index] === '-c' && argv[index + 1].startsWith('adapter serial ')) {
+    adapterSerial = argv[index + 1].slice('adapter serial '.length).trim();
+  }
+}
+if (adapterSerial !== null && adapterSerial.toLowerCase() !== mac.toLowerCase()) {
+  say(`Error: no device found for adapter serial ${adapterSerial}`);
+  process.exit(10);
+}
 
 say(`Open On-Chip Debugger ${version} (2024-03-18-18:26) (fake)`);
 say('Licensed under GNU GPL v2');
@@ -101,6 +113,8 @@ function scheduleExamination() {
 let halted = false;
 let currentTarget = 'esp32s3.cpu1';
 let pcValue = process.env.FAKE_OPENOCD_PC ?? '0x42015a2b';
+let injected = false;
+const externalPc = process.env.FAKE_OPENOCD_EXT_PC ?? '0x42015a2b';
 const breakpoints = new Set();
 const watchpoints = new Map();
 let grandchild = null;
@@ -223,6 +237,13 @@ async function executeCommand(inner) {
   }
   if (inner.startsWith('read_memory ')) {
     if (!cpu0 || !halted) return { ok: false, error: 'Target not halted' };
+    if (!injected && mode === 'fault-during-capture') {
+      injected = true;
+      halted = true;
+      pcValue = '0x42000010';
+      say(`Info : [esp32s3.cpu0] Target halted due to fault, PC=${pcValue}`);
+      await sleep(15);
+    }
     if (mode === 'hang-read') return new Promise(() => {});
     const [, address, widthText, countText] = /^read_memory (0x[0-9a-fA-F]+) (\d+) (\d+)$/.exec(inner) ?? [];
     const width = Number(widthText);
@@ -243,7 +264,23 @@ async function executeCommand(inner) {
     if (mode === 'hang-halt') return new Promise(() => {});
     if (mode === 'halt-error') return { ok: false, error: 'Target not examined yet' };
     if (mode === 'late-halt') await sleep(lateMs);
-    halted = true;
+    if (mode === 'race-probe') {
+      // 外部断点在本次 halt 处理前抢先停止：只记录外部停止原因，不记录本次 debug-request。
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'external-stop-precheck') {
+      await sleep(60);
+      if (halted) return { ok: true, value: '' };
+    }
+    if (!halted) {
+      halted = true;
+      say(`Info : [esp32s3.cpu0] Target halted due to debug-request, PC=${pcValue}`);
+      await sleep(8);
+    }
     return { ok: true, value: '' };
   }
   if (inner === 'resume') {
@@ -252,9 +289,12 @@ async function executeCommand(inner) {
     if (mode === 'bp-hit' && breakpoints.size > 0) {
       halted = true;
       pcValue = [...breakpoints][0];
+      say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+      await sleep(8);
       return { ok: true, value: '' };
     }
     halted = false;
+    say('Info : [esp32s3.cpu0] Target resumed');
     return { ok: true, value: '' };
   }
   if (inner === 'step') {
@@ -291,6 +331,8 @@ async function executeCommand(inner) {
   if (inner.startsWith('rbp ')) {
     if (!cpu0) return { ok: false, error: '' };
     const address = inner.slice(4).trim().toLowerCase();
+    if (mode === 'remove-fail' && breakpoints.has(address)) return { ok: false, error: 'failed to remove breakpoint (fake)' };
+    if (mode === 'remove-still-listed' && breakpoints.has(address)) return { ok: true, value: '' };
     if (!breakpoints.delete(address)) return { ok: false, error: `Error during removal of breakpoint at address ${address}` };
     return { ok: true, value: '' };
   }
@@ -312,11 +354,35 @@ async function executeCommand(inner) {
   if (inner.startsWith('rwp ')) {
     if (!cpu0) return { ok: false, error: '' };
     const address = inner.slice(4).trim().toLowerCase();
+    if (mode === 'remove-fail' && watchpoints.has(address)) return { ok: false, error: 'failed to remove watchpoint (fake)' };
+    if (mode === 'remove-still-listed' && watchpoints.has(address)) return { ok: true, value: '' };
     if (!watchpoints.delete(address)) return { ok: false, error: `Error during removal of watchpoint at address ${address}` };
     return { ok: true, value: '' };
   }
   if (inner.startsWith('reg ')) {
     if (!cpu0 || !halted) return { ok: false, error: 'Target not examined yet' };
+    if (!injected && mode === 'reset-during-capture' && inner === 'reg ps') {
+      injected = true;
+      halted = true;
+      pcValue = '0x40000400';
+      say('Info : [esp32s3.cpu0] Reset cause (3) - (Software core reset)');
+      say(`Info : [esp32s3.cpu0] Target halted due to reset, PC=${pcValue}`);
+      await sleep(15);
+    }
+    if (!injected && mode === 'fault-during-capture' && inner === 'reg a1') {
+      injected = true;
+      halted = true;
+      pcValue = '0x42000010';
+      say(`Info : [esp32s3.cpu0] Target halted due to fault, PC=${pcValue}`);
+      await sleep(15);
+    }
+    if (!injected && mode === 'restop-during-read' && inner === 'reg ps') {
+      injected = true;
+      halted = true;
+      pcValue = '0x42000020';
+      say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+      await sleep(15);
+    }
     if (mode === 'reg-error' && inner === 'reg ps') return { ok: false, error: 'register ps unavailable' };
     if (mode === 'hang-read' && inner === 'reg pc') return new Promise(() => {});
     const name = inner.slice(4);
@@ -366,6 +432,15 @@ async function handle(script, socket) {
   const branch = result.ok ? wrapper.okBranch : wrapper.errBranch;
   const evaluated = evaluateSet(branch, { __skylight_err: result.ok ? result.value : result.error });
   writeRaw(socket, evaluated.output);
+  if (mode === 'external-stop-precheck' && inner === 'esp32s3.cpu0 curstate'
+    && !injected && !halted && result.ok === true && result.value === 'running') {
+    injected = true;
+    setTimeout(() => {
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+    }, 10);
+  }
 }
 
 server.on('error', (error) => {

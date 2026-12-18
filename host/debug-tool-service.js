@@ -193,7 +193,8 @@ export function createDebugToolService({
   }
   const gateProblem = debugOpenOcdGateProblem(env);
   const active = enabled === true && gateProblem === null;
-  const grantTable = loadGrants({ env, grants });
+  // grant 是隔离根/前缀环境里的配置：每次授权前重新加载，revoke 在下一次干预前生效。
+  const grantsNow = () => loadGrants({ env, grants });
   const elfRegistry = loadElfRegistry(env, elfs);
   const sessions = new Map();
   const closedSessions = new Map();
@@ -340,6 +341,93 @@ export function createDebugToolService({
     const next = (generationByTarget.get(key) ?? 0) + 1;
     generationByTarget.set(key, next);
     return next;
+  }
+
+  function closingProblem(record) {
+    if (record?.closing !== true && record?.session?.state !== 'closing') return null;
+    return debugError('stale_session', '会话正在关闭，不接受新命令', {
+      stage: 'validate', executed: false,
+      details: { reason: 'session-closing', sessionId: record?.session?.sessionId ?? null },
+    });
+  }
+
+  /** 在一次控制/采集底层请求期间登记在途 Promise，close 用同一状态取消并等待清理结束。 */
+  async function executeTracked(record, args) {
+    const pending = record.session.execute(args);
+    record.inFlight = pending;
+    try {
+      return await pending;
+    } finally {
+      if (record.inFlight === pending) record.inFlight = null;
+    }
+  }
+
+  function completeRunSafe(record, outcome) {
+    try {
+      devices.completeRun({ scope: record.scope, runId: record.runId, outcome, endedAt: now() });
+    } catch {
+      // 运行记录收尾失败不改变已观察到的硬件/会话事实。
+    }
+  }
+
+  function firmwareFingerprintOf(source) {
+    if (!isPlainObject(source)) return null;
+    const fw = source.firmware;
+    if (typeof fw === 'string' && fw.trim() !== '') return fw.trim();
+    if (isPlainObject(fw)) {
+      const parts = [fw.sha256, fw.buildId, fw.hash, fw.id, fw.version]
+        .filter((value) => typeof value === 'string' && value.trim() !== '');
+      if (parts.length > 0) return parts.join('|');
+    }
+    for (const key of ['firmwareHash', 'firmwareBuildId', 'firmwareId', 'buildId']) {
+      const value = textOf(source[key]);
+      if (value !== null) return value;
+    }
+    return null;
+  }
+
+  /**
+   * S3：reset 或已证实固件变化后创建新 runId；旧计划/实验预期失效（stale），
+   * 历史快照保留旧 runId 可读但不再是当前运行的控制凭据。
+   */
+  function rotateRun(record, reason) {
+    const previousRunId = record.runId;
+    try {
+      devices.completeRun({ scope: record.scope, runId: previousRunId, outcome: 'stopped', endedAt: now() });
+    } catch {
+      // 旧运行收尾失败不阻止创建新 run；下文仍以新 runId 隔离。
+    }
+    const bootEpoch = (Number.isInteger(record.bootEpoch) ? record.bootEpoch : 0) + 1;
+    const run = devices.createRun({
+      scope: record.scope,
+      deviceId: record.deviceId,
+      bootEpoch,
+      startedAt: now(),
+      now: now(),
+    });
+    record.previousRunIds = [...(record.previousRunIds ?? []), previousRunId];
+    record.runId = run.runId;
+    record.bootEpoch = bootEpoch;
+    record.runRotation = { previousRunId, runId: run.runId, reason, at: now() };
+    let stalePlans = 0;
+    for (const plan of plans.values()) {
+      if (plan.sessionId === record.session.sessionId && plan.runId === previousRunId
+        && (plan.state === 'planned' || plan.state === 'armed')) {
+        plan.state = 'stale';
+        plan.staleReason = `run-${reason}`;
+        plan.staleAt = now();
+        stalePlans += 1;
+      }
+    }
+    const cancelledExperiments = [];
+    for (const experiment of experiments.values()) {
+      if (experiment.sessionId === record.session.sessionId && experiment.runId === previousRunId
+        && !['completed', 'timed_out', 'cancelled', 'failed'].includes(experiment.state)) {
+        cancelExperiment(experiment, `run-${reason}`);
+        cancelledExperiments.push(experiment.experimentId);
+      }
+    }
+    return { run, previousRunId, bootEpoch, stalePlans, cancelledExperiments };
   }
 
   function nextStop(reason, owner, core, { before, after, haltedByUs, at = now() }) {
@@ -596,8 +684,8 @@ export function createDebugToolService({
       experiment: { plan: 'available', runtime: 'unsupported', reason: 'experiment runtime is not implemented in this unit' },
       authorization: {
         scheme: 'project token + action-scoped grantRef',
-        grants: grantTable.length,
-        requiredFor: ['capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect-live', 'trace', 'experiment'],
+        grants: grantsNow().length,
+        requiredFor: ['connect', 'capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect-live', 'trace', 'experiment'],
       },
     };
   }
@@ -670,14 +758,121 @@ export function createDebugToolService({
     return null;
   }
 
-  /** open 只检查“这把 grant 是否覆盖此项目/设备且未过期”；动作级检查留给具体控制动作。 */
+  const MAC_PATTERN = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
+  const MAC_IN_TEXT = /([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/;
+
+  function parseDeviceRefOf(deviceRef) {
+    const text = textOf(deviceRef);
+    const match = text === null ? null : /^esp32s3:([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})$/i.exec(text);
+    if (match === null) return null;
+    const mac = match[1].toUpperCase();
+    return { deviceId: `esp32s3:${mac}`, mac };
+  }
+
+  function probeMacOf(probe) {
+    if (!isPlainObject(probe)) return null;
+    for (const key of ['mac', 'deviceMac', 'serial', 'serialNumber']) {
+      const value = textOf(probe[key]);
+      if (value !== null && MAC_PATTERN.test(value)) return value.toUpperCase();
+    }
+    for (const key of ['locator', 'deviceId']) {
+      const value = textOf(probe[key]);
+      if (value === null) continue;
+      const match = MAC_IN_TEXT.exec(value);
+      if (match !== null) return match[1].toUpperCase();
+    }
+    return null;
+  }
+
+  /**
+   * S1：open 前把 probeRef/deviceRef 绑定到一个可验证的物理探针定位器。
+   * 没有枚举命中、重复候选、身份无法无损确认、与 deviceRef 不一致或目标不唯一时，
+   * 都在 spawn/连接/目标干预前明确拒绝；适配器另行用 adapter serial 选中该探针。
+   */
+  async function resolveProbeBinding(params, scope, target) {
+    const probeRef = textOf(params.probeRef);
+    const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
+    let probes = [];
+    try {
+      probes = await enumerator({ scope, now });
+    } catch {
+      probes = [];
+    }
+    const list = Array.isArray(probes) ? probes : [];
+    const matches = list.filter((entry) => textOf(entry?.probeRef) === probeRef);
+    if (matches.length === 0) {
+      return {
+        failure: debugError('permission_denied', `probeRef ${probeRef} 不在受控探针枚举里，拒绝连接`, {
+          stage: 'preflight', executed: false,
+          details: { reason: 'probe-ref-not-found', probeRef, enumerated: list.length },
+        }),
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        failure: debugError('permission_denied', `probeRef ${probeRef} 匹配到多个候选探针，目标不唯一`, {
+          stage: 'preflight', executed: false,
+          details: { reason: 'probe-ref-ambiguous', probeRef, candidates: matches.length },
+        }),
+      };
+    }
+    const probe = matches[0];
+    if (probe.present === false) {
+      return {
+        failure: debugError('disconnected', `probeRef ${probeRef} 当前不在线`, {
+          stage: 'preflight', executed: false,
+          details: { reason: 'probe-absent', probeRef },
+        }),
+      };
+    }
+    const mac = probeMacOf(probe);
+    if (mac === null) {
+      return {
+        failure: debugError('permission_denied', `probeRef ${probeRef} 无法无损确认物理身份，拒绝连接`, {
+          stage: 'preflight', executed: false,
+          details: { reason: 'probe-identity-unverified', probeRef },
+        }),
+      };
+    }
+    if (mac !== target.mac) {
+      return {
+        failure: debugError('permission_denied', `probeRef ${probeRef} 指向探针 ${mac} 与 deviceRef ${target.mac} 不一致`, {
+          stage: 'authorize', executed: false,
+          details: { reason: 'device-mismatch', expected: target.deviceId, actual: `esp32s3:${mac}`, probeRef, probeMac: mac },
+        }),
+      };
+    }
+    const sameTarget = list.filter((entry) => probeMacOf(entry) === target.mac);
+    if (sameTarget.length > 1) {
+      return {
+        failure: debugError('permission_denied', `目标 ${target.mac} 对应多个候选探针，目标不唯一`, {
+          stage: 'preflight', executed: false,
+          details: { reason: 'target-ambiguous', deviceId: target.deviceId, candidates: sameTarget.map((entry) => textOf(entry?.probeRef)) },
+        }),
+      };
+    }
+    const locator = textOf(probe.locator) ?? textOf(probe.serialNumber) ?? mac;
+    return {
+      ok: true,
+      binding: {
+        probeRef,
+        mac,
+        adapterSerial: mac,
+        locator,
+        kind: textOf(probe.kind) ?? 'probe',
+        serial: mac,
+      },
+    };
+  }
+
+  /** 旧辅助（保留给兼容路径）：按当前加载的 grant 表判断项目/设备/范围/有效期。 */
   function grantCoversDevice(grantRef, { projectKey, deviceId }) {
-    const grant = findGrant(grantTable, grantRef);
+    const grant = findGrant(grantsNow(), grantRef);
     if (grant === null) return false;
-    if (grant.projectKey !== projectKey) return false;
-    if (grant.deviceId !== deviceId) return false;
-    if (grant.scope !== 'device') return false;
-    return !(Number.isFinite(grant.expiresAt) && now() > grant.expiresAt);
+    const evaluation = evaluateGrant(grant, {
+      projectKey, deviceId, action: 'connect', impact: 'control', now: now(),
+    });
+    return evaluation.ok === true || evaluation.reason === 'grant-action-mismatch';
   }
 
   /**
@@ -686,10 +881,11 @@ export function createDebugToolService({
    */
   function requireGrant(ctx, params, scope, {
     auditAction, action, deviceId, impact = null, sessionId = null, runId = null, requestId = null,
+    actionAliases = [], impactAliases = [],
   }) {
     const grantRef = textOf(params?.grantRef);
-    const grant = findGrant(grantTable, grantRef);
-    const evaluation = grant === null
+    const grant = findGrant(grantsNow(), grantRef);
+    let evaluation = grant === null
       ? { ok: false, reason: grantRef === null ? 'grant-missing' : 'grant-not-found' }
       : evaluateGrant(grant, {
         projectKey: scope.projectKey,
@@ -698,6 +894,24 @@ export function createDebugToolService({
         impact,
         now: now(),
       });
+    if (evaluation.ok !== true && grant !== null) {
+      // 兼容“open/connect”动作与“connect/control”影响的等价命名；只做同一授权绑定上的
+      // 动作/影响别名匹配，不降低项目/设备/有效期/只读拒绝等检查。
+      for (const actionCandidate of [action, ...actionAliases]) {
+        for (const impactCandidate of [impact, ...impactAliases]) {
+          if (actionCandidate === action && impactCandidate === impact) continue;
+          const retry = evaluateGrant(grant, {
+            projectKey: scope.projectKey,
+            deviceId,
+            action: actionCandidate,
+            impact: impactCandidate,
+            now: now(),
+          });
+          if (retry.ok === true) { evaluation = retry; break; }
+        }
+        if (evaluation.ok === true) break;
+      }
+    }
     const auditDetails = {
       ...sessionId === null ? {} : { sessionId },
       ...runId === null ? {} : { runId },
@@ -772,14 +986,33 @@ export function createDebugToolService({
         details: { reason: 'session-limit', maxSessions: DEBUG_LIMITS.maxSessions },
       });
     }
-    if (params.grantRef !== undefined
-      && !grantCoversDevice(params.grantRef, { projectKey: scope.projectKey, deviceId: textOf(params.deviceRef) })) {
-      return debugError('permission_denied', 'open 的 grantRef 无效、已过期或不覆盖此设备', {
-        stage: 'authorize',
-        executed: false,
-        details: { reason: 'grant-invalid' },
+    const target = parseDeviceRefOf(params.deviceRef);
+    if (target === null) {
+      return debugError('invalid_argument', 'deviceRef 必须是 esp32s3:<MAC>', {
+        stage: 'validate', executed: false,
+        details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
     }
+    const probeBinding = await resolveProbeBinding(params, scope, target);
+    if (probeBinding.failure !== undefined) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
+        reason: probeBinding.failure.error.details?.reason ?? 'probe-binding-failed',
+        stage: probeBinding.failure.error.stage, requestId: params.requestId, deviceId: target.deviceId,
+      });
+      return probeBinding.failure;
+    }
+    const probe = probeBinding.binding;
+    // S1：连接可能暂停或复位，必须在 spawn/连接/目标干预之前核对 connect 动作与 control 影响授权。
+    const auth = requireGrant(ctx, params, scope, {
+      auditAction: DEBUG_TOOL_ACTIONS.debug_session,
+      action: 'connect',
+      deviceId: target.deviceId,
+      impact: 'control',
+      actionAliases: ['open'],
+      impactAliases: ['connect'],
+      requestId: params.requestId,
+    });
+    if (auth.failure !== undefined) return auth.failure;
     // ELF 只接受受控引用（配置表里的 key），不接任意路径；解析失败在连接前拒绝。
     let loadedElf = null;
     if (params.elfRef !== undefined) {
@@ -828,7 +1061,13 @@ export function createDebugToolService({
       ?? (toolPath === null ? null : openOcdScriptsDirFor(toolPath));
     try {
       adapter = typeof adapterFactory === 'function'
-        ? adapterFactory({ env, now, scope })
+        ? adapterFactory({
+          env, now, scope,
+          target: { ...target },
+          probe: { ...probe },
+          expectedSerial: probe.adapterSerial,
+          adapterSerial: probe.adapterSerial,
+        })
         : createOpenOcdAdapter({
           command: toolPath,
           prefixArgs: [],
@@ -837,6 +1076,8 @@ export function createDebugToolService({
           env,
           now,
           requestTimeoutMs,
+          expectedSerial: probe.adapterSerial,
+          adapterSerial: probe.adapterSerial,
         });
     } catch (error) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'unsupported', {
@@ -897,13 +1138,16 @@ export function createDebugToolService({
         details: { reason: 'open-evidence-invalid' },
       });
     }
-    const expectedDevice = textOf(params.deviceRef);
-    if (expectedDevice !== deviceId) {
+    const expectedDevice = target.deviceId;
+    if (expectedDevice !== deviceId || mac.toUpperCase() !== probe.mac) {
       await session.close({ reason: 'device-mismatch' }).catch(() => {});
-      return debugError('permission_denied', `打开到的设备 ${deviceId} 与 deviceRef ${expectedDevice} 不一致`, {
+      return debugError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
         stage: 'connect',
         executed: true,
-        details: { reason: 'device-mismatch', expected: expectedDevice, actual: deviceId },
+        details: {
+          reason: mac.toUpperCase() === probe.mac ? 'device-mismatch' : 'probe-serial-mismatch',
+          expected: expectedDevice, actual: deviceId, expectedSerial: probe.mac, actualSerial: mac,
+        },
       });
     }
     let registered;
@@ -940,10 +1184,19 @@ export function createDebugToolService({
       scope,
       projectKey: scope.projectKey,
       deviceId,
+      probeRef: probe.probeRef,
+      probeSerial: probe.mac,
+      probeLocator: probe.locator,
       endpointId: registered.endpoint.endpointId,
       endpointGeneration: registered.endpoint.generation,
       runId: run.runId,
+      bootEpoch: 0,
+      firmwareFingerprint: firmwareFingerprintOf(evidence),
       generation,
+      closing: false,
+      closePromise: null,
+      closeOutcome: null,
+      inFlight: null,
       openedAt: now(),
       observedAt: now(),
       evidence,
@@ -996,11 +1249,19 @@ export function createDebugToolService({
       deviceId,
       requestId: params.requestId,
       reason: 'open',
+      ...grantUsed(auth.grant, params.grantRef),
     });
     return debugOk({
       operationId,
       status: 'succeeded',
       session: sessionValue(record),
+      probe: {
+        probeRef: probe.probeRef,
+        serial: probe.mac,
+        locator: probe.locator,
+        selectedBy: 'adapter-serial',
+        verified: mac.toUpperCase() === probe.mac,
+      },
       target: {
         mac,
         deviceId,
@@ -1029,7 +1290,7 @@ export function createDebugToolService({
         symbolCount: loadedElf.symbolCount,
         match: loadedElf.match,
       },
-      authorization: { scheme: 'project token + action grantRef', grants: grantTable.length },
+      authorization: { scheme: 'project token + action grantRef', grants: grantsNow().length },
       capabilities: capabilityTable({ measured: true, record }),
       device: projectionOf(scope, deviceId),
       runtime: {
@@ -1117,6 +1378,8 @@ export function createDebugToolService({
         details: { reason: 'session-closed', sessionId: record.session.sessionId, closedAt: record.closedAt ?? null },
       });
     }
+    const stateClosing = closingProblem(record);
+    if (stateClosing !== null) return stateClosing;
     let refreshed = false;
     if (params.refresh === true) {
       if (!active) return disabledFailure();
@@ -1125,6 +1388,13 @@ export function createDebugToolService({
       }
       const reply = await record.session.execute({ method: 'state', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs });
       if (reply?.ok !== true) return mapFailure(reply, { stage: 'observe', executed: true });
+      const observedFirmware = firmwareFingerprintOf(reply.value);
+      if (observedFirmware !== null) {
+        if (record.firmwareFingerprint !== null && observedFirmware !== record.firmwareFingerprint) {
+          try { rotateRun(record, 'firmware-change'); } catch { /* 运行切换失败不伪造新身份 */ }
+        }
+        record.firmwareFingerprint = observedFirmware;
+      }
       for (const core of reply.value?.cores ?? []) {
         if (core.core !== 0) continue;
         const before = record.lastCores?.[0]?.state ?? 'unknown';
@@ -1186,7 +1456,7 @@ export function createDebugToolService({
   }
 
   function stopTrace(trace, reason) {
-    if (trace.state !== 'running') return;
+    if (trace.state !== 'running') return trace.unsubscribeError ?? null;
     trace.state = 'stopped';
     trace.stopReason = reason;
     trace.stoppedAt = now();
@@ -1195,12 +1465,15 @@ export function createDebugToolService({
       trace.timer = null;
     }
     if (typeof trace.unsubscribe === 'function') {
-      try { trace.unsubscribe(); } catch { /* 断开订阅失败不改变停止结论 */ }
+      try { trace.unsubscribe(); } catch (error) {
+        trace.unsubscribeError = error?.message ?? 'unsubscribe-failed';
+      }
       trace.unsubscribe = null;
     }
     if (trace.sourceKey !== null && sourceTraces.get(trace.sourceKey) === trace.traceId) {
       sourceTraces.delete(trace.sourceKey);
     }
+    return trace.unsubscribeError ?? null;
   }
 
   async function actionClose(ctx, params, scope) {
@@ -1215,23 +1488,36 @@ export function createDebugToolService({
     if (params.generation !== undefined && params.generation !== record.generation) {
       return debugError('stale_session', '代次不匹配', { stage: 'validate', details: { reason: 'generation-mismatch' } });
     }
-    if (record.session.state === 'isolated' && sessions.has(id) === false) {
-      const summary = record.session.summary();
-      return debugError('state_unknown', '会话处于隔离态，需要重启 Host 后才能继续', {
-        stage: 'close',
-        executed: true,
-        reference: id,
-        details: { reason: summary.closeReason ?? 'isolated', restartRequired: true },
-        next: 'restart the Host; the debug process may still hold the probe',
-        action: 'close',
-        closed: false,
-        alreadyClosed: true,
-        isolated: true,
-        session: sessionValue(record),
-        finalCores: coresOf(record),
-      });
-    }
+    // 并发 close：入口同步标 closing 并共享同一清理 Promise；所有调用得到同一份已核验结论。
+    if (record.closePromise !== null && sessions.has(id)) return record.closePromise;
     if (sessions.has(id) === false) {
+      if (record.closeOutcome !== null && record.closeOutcome !== undefined) {
+        const prior = record.closeOutcome;
+        if (prior.ok === true) {
+          return debugOk({ ...prior.value, closed: true, alreadyClosed: true });
+        }
+        return {
+          ...prior,
+          alreadyClosed: true,
+          error: { ...prior.error, details: { ...(prior.error?.details ?? {}), alreadyClosed: true } },
+        };
+      }
+      if (record.session.state === 'isolated') {
+        const summary = record.session.summary();
+        return debugError('state_unknown', '会话处于隔离态，需要重启 Host 后才能继续', {
+          stage: 'close',
+          executed: true,
+          reference: id,
+          details: { reason: summary.closeReason ?? 'isolated', restartRequired: true },
+          next: 'restart the Host; the debug process may still hold the probe',
+          action: 'close',
+          closed: false,
+          alreadyClosed: true,
+          isolated: true,
+          session: sessionValue(record),
+          finalCores: coresOf(record),
+        });
+      }
       return debugOk({
         action: 'close',
         closed: true,
@@ -1244,14 +1530,29 @@ export function createDebugToolService({
         simulated: false,
       });
     }
+    record.closing = true;
+    const pending = performClose(ctx, params, scope, record);
+    record.closePromise = pending;
+    return pending;
+  }
+
+  /** 业务 close 的单一实现：停止新命令→取消/等待在途采集与恢复→移除自有 bp/wp 并读回核验→释放→关进程→发布同一结论。 */
+  async function performClose(ctx, params, scope, record) {
+    const id = record.session.sessionId;
+    const operationId = textOf(ctx?.operationId);
+    const closeReason = textOf(params?.reason) ?? 'caller';
     const stoppedTraces = [];
+    const cancelledExperiments = [];
+    const cleanupErrors = [];
     for (const trace of traces.values()) {
       if (trace.sessionId === id) {
-        stopTrace(trace, 'session-close');
+        const unsubscribeError = stopTrace(trace, 'session-close');
         stoppedTraces.push(trace.traceId);
+        if (typeof unsubscribeError === 'string' && unsubscribeError !== '') {
+          cleanupErrors.push({ kind: 'trace', traceId: trace.traceId, reason: unsubscribeError });
+        }
       }
     }
-    const cancelledExperiments = [];
     for (const experiment of experiments.values()) {
       if (experiment.sessionId === id) {
         cancelExperiment(experiment, 'session-close');
@@ -1265,32 +1566,59 @@ export function createDebugToolService({
         if (!cancelledExperiments.includes(plan.planId)) cancelledExperiments.push(plan.planId);
       }
     }
-    // 先移除本会话自己的断点/观察点并核验；不删除别人的硬件调试资源。
+    // 先取消并等待在途采集/恢复结束，保证恢复动作与进程仍存活时才移除自有断点。
+    let inFlightTimeout = false;
+    if (typeof record.session.cancelAndWait === 'function' && sessions.has(id)) {
+      const drained = await record.session.cancelAndWait({
+        reason: 'close',
+        timeoutMs: Number.isInteger(closeTimeoutMs) ? closeTimeoutMs : 3000,
+      });
+      if (drained?.idle !== true) {
+        inFlightTimeout = true;
+        cleanupErrors.push({ kind: 'in-flight', reason: 'drain-timeout', operationId: drained?.operationId ?? null });
+      }
+    }
+    // 移除本会话自己的断点/观察点并读回核验；不删除别人的硬件调试资源。
     const breakpointsRemoved = [];
     const watchpointsRemoved = [];
-    const cleanupErrors = [];
     for (const breakpoint of [...record.breakpoints.values()]) {
-      const reply = await record.session.execute({
-        method: 'breakpoint-remove', params: { address: breakpoint.address },
-        operationId: textOf(ctx?.operationId), signal: null, timeoutMs: requestTimeoutMs,
-      });
-      if (reply?.ok === true && reply.value?.stillListed !== true) {
+      let reply;
+      try {
+        reply = await record.session.execute({
+          method: 'breakpoint-remove', params: { address: breakpoint.address },
+          operationId, signal: null, timeoutMs: requestTimeoutMs,
+        });
+      } catch (error) {
+        reply = { ok: false, error: { details: { reason: 'remove-threw', cause: error?.message ?? null } } };
+      }
+      if (reply?.ok === true && reply.value?.stillListed === false) {
         record.breakpoints.delete(breakpoint.handle);
         breakpointsRemoved.push(breakpoint.handle);
       } else {
-        cleanupErrors.push({ kind: 'breakpoint', handle: breakpoint.handle, address: breakpoint.address, reason: reply?.error?.details?.reason ?? 'remove-failed' });
+        const reason = reply?.ok === true
+          ? (reply.value?.stillListed === true ? 'breakpoint-still-listed' : 'breakpoint-verification-missing')
+          : (reply?.error?.details?.reason ?? 'remove-failed');
+        cleanupErrors.push({ kind: 'breakpoint', handle: breakpoint.handle, address: breakpoint.address, reason });
       }
     }
     for (const watchpoint of [...record.watchpoints.values()]) {
-      const reply = await record.session.execute({
-        method: 'watchpoint-remove', params: { address: watchpoint.address },
-        operationId: textOf(ctx?.operationId), signal: null, timeoutMs: requestTimeoutMs,
-      });
-      if (reply?.ok === true && reply.value?.stillListed !== true) {
+      let reply;
+      try {
+        reply = await record.session.execute({
+          method: 'watchpoint-remove', params: { address: watchpoint.address },
+          operationId, signal: null, timeoutMs: requestTimeoutMs,
+        });
+      } catch (error) {
+        reply = { ok: false, error: { details: { reason: 'remove-threw', cause: error?.message ?? null } } };
+      }
+      if (reply?.ok === true && reply.value?.stillListed === false) {
         record.watchpoints.delete(watchpoint.handle);
         watchpointsRemoved.push(watchpoint.handle);
       } else {
-        cleanupErrors.push({ kind: 'watchpoint', handle: watchpoint.handle, address: watchpoint.address, reason: reply?.error?.details?.reason ?? 'remove-failed' });
+        const reason = reply?.ok === true
+          ? (reply.value?.stillListed === true ? 'watchpoint-still-listed' : 'watchpoint-verification-missing')
+          : (reply?.error?.details?.reason ?? 'remove-failed');
+        cleanupErrors.push({ kind: 'watchpoint', handle: watchpoint.handle, address: watchpoint.address, reason });
       }
     }
     // 手动暂停策略：只有预约定为 resume_if_host_paused、且本次停止确由 Host 采集造成、
@@ -1304,12 +1632,17 @@ export function createDebugToolService({
         && core0.before === 'running'
         && core0.haltedByUs === true;
       if (resumable) {
-        const reply = await record.session.execute({
-          method: 'resume',
-          operationId: textOf(ctx?.operationId),
-          signal: null,
-          timeoutMs: requestTimeoutMs,
-        });
+        let reply;
+        try {
+          reply = await record.session.execute({
+            method: 'resume',
+            operationId,
+            signal: null,
+            timeoutMs: requestTimeoutMs,
+          });
+        } catch (error) {
+          reply = { ok: false, error: { code: 'device/outcome-unknown', message: error?.message ?? 'resume-threw' } };
+        }
         if (reply?.ok === true) {
           updateCore(record, 0, 'running');
           core0.after = 'running';
@@ -1322,13 +1655,16 @@ export function createDebugToolService({
         manualPause = stop.owner === 'manual' ? 'left_halted_manual' : 'left_halted';
       }
     }
-    const closed = await record.session.close({ reason: textOf(params.reason) ?? 'caller' });
+    // 清理核验动作（已取消等待、移除并读回、手动暂停策略）完成之后才 shutdown 进程。
+    const closed = await record.session.close({ reason: closeReason });
     const adapterStats = typeof record.adapter.stats === 'function' ? record.adapter.stats() : {};
+    const debugRegisterCleanupOk = cleanupErrors.length === 0;
     const finalStateUnknown = closed?.ok !== true || adapterStats.targetStateUnknown === true
-      || manualPause === 'resume_failed' || cleanupErrors.length > 0;
+      || manualPause === 'resume_failed' || record.lastRestore === 'unverified'
+      || !debugRegisterCleanupOk || inFlightTimeout;
     if (finalStateUnknown) {
-      updateCore(record, 0, 'unknown', { reason: closed?.ok === true ? 'outcome-unknown' : (closed?.reason ?? 'close-failed') });
-      observe(scope, record.deviceId, 'occupancy', 'unknown', { unavailableReason: closed?.reason ?? 'close-failed' });
+      updateCore(record, 0, 'unknown', { reason: closed?.ok === true ? (debugRegisterCleanupOk ? 'outcome-unknown' : 'cleanup-unverified') : (closed?.reason ?? 'close-failed') });
+      observe(scope, record.deviceId, 'occupancy', 'unknown', { unavailableReason: closed?.ok === true ? (debugRegisterCleanupOk ? 'outcome-unknown' : 'cleanup-unverified') : (closed?.reason ?? 'close-failed') });
     } else {
       observe(scope, record.deviceId, 'occupancy', 'idle');
       if (record.lastCores?.[0]?.state !== 'halted') {
@@ -1337,31 +1673,74 @@ export function createDebugToolService({
     }
     record.closedAt = now();
     record.observedAt = now();
+    record.closing = true;
+    const repair = debugRegisterCleanupOk && closed?.ok === true ? null : {
+      sessionId: id,
+      sessionClosed: closed?.ok === true,
+      pendingBreakpoints: [...record.breakpoints.values()].map((item) => ({ handle: item.handle, address: item.address, length: item.length })),
+      pendingWatchpoints: [...record.watchpoints.values()].map((item) => ({ handle: item.handle, address: item.address, length: item.length, access: item.access })),
+      errors: cleanupErrors,
+      next: 'inspect the target state and repair owned hardware breakpoints/watchpoints by handle/address before retrying',
+    };
+    record.repair = repair;
     sessions.delete(id);
     closedSessions.set(id, record);
     while (closedSessions.size > DEBUG_LIMITS.closedSessionCacheSize) {
       const oldest = closedSessions.keys().next().value;
       closedSessions.delete(oldest);
     }
-    try {
-      devices.completeRun({
-        scope,
-        runId: record.runId,
-        outcome: finalStateUnknown ? 'unknown' : 'stopped',
-        endedAt: now(),
+    completeRunSafe(record, finalStateUnknown ? 'unknown' : 'stopped');
+    const cleanupValue = {
+      tracesStopped: stoppedTraces,
+      experimentsCancelled: cancelledExperiments,
+      breakpointsRemoved,
+      watchpointsRemoved,
+      debugRegisterCleanup: { ok: debugRegisterCleanupOk, errors: cleanupErrors, verified: debugRegisterCleanupOk },
+      subscriptionsReleased: stoppedTraces.length,
+      manualPause,
+      inFlightDrained: !inFlightTimeout,
+      adapterClosed: closed?.ok === true,
+      runClosed: true,
+    };
+    if (!debugRegisterCleanupOk) {
+      // 进程即使已关，自有断点/观察点/订阅未核验清除也不能报成功；顶层明确并保留修复引用。
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'state_unknown', {
+        sessionId: id, runId: record.runId, deviceId: record.deviceId, reason: 'debug-register-cleanup-failed',
       });
-    } catch {
-      // 运行记录收尾失败不改变会话已关闭/隔离的事实。
+      mark(record, 'debug.session.close', 'failed', operationId);
+      const failureResult = debugError('state_unknown', `会话关闭但清理未完成核验（${cleanupErrors.length} 项）`, {
+        stage: 'close', executed: true, reference: id,
+        details: {
+          reason: 'debug-register-cleanup-failed',
+          cleanupErrors,
+          repair,
+          occupancy: 'unknown',
+          finalStateUnknown: true,
+          adapterClosed: closed?.ok === true,
+        },
+        next: 'inspect the target state and repair owned hardware breakpoints/watchpoints by handle/address',
+        action: 'close',
+        closed: closed?.ok === true,
+        alreadyClosed: false,
+        isolated: closed?.ok !== true,
+        session: sessionValue(record),
+        cleanup: cleanupValue,
+        repair,
+        finalCores: coresOf(record),
+        finalStateUnknown: true,
+        observedAt: now(),
+        source: 'real',
+        simulated: false,
+      });
+      record.closeOutcome = failureResult;
+      return failureResult;
     }
-    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, closed?.ok === true ? 'succeeded' : 'failed', closed?.ok === true ? null : 'state_unknown', {
-      sessionId: id,
-      runId: record.runId,
-      deviceId: record.deviceId,
-      reason: closed?.ok === true ? 'close' : (closed?.reason ?? 'close-failed'),
-    });
-    mark(record, 'debug.session.close', closed?.ok === true ? 'succeeded' : 'failed', textOf(ctx?.operationId));
     if (closed?.ok !== true) {
-      return debugError('state_unknown', `会话关闭失败：${closed?.reason ?? 'close-failed'}`, {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'state_unknown', {
+        sessionId: id, runId: record.runId, deviceId: record.deviceId, reason: closed?.reason ?? 'close-failed',
+      });
+      mark(record, 'debug.session.close', 'failed', operationId);
+      const failureResult = debugError('state_unknown', `会话关闭失败：${closed?.reason ?? 'close-failed'}`, {
         stage: 'close',
         executed: true,
         reference: id,
@@ -1370,39 +1749,39 @@ export function createDebugToolService({
           restartRequired: true,
           occupancy: 'unknown',
           processes: Number.isInteger(adapterStats.processes) ? adapterStats.processes : null,
+          cleanupErrors,
+          repair,
         },
         next: 'restart the Host; the debug process may still hold the probe',
         action: 'close',
         closed: false,
+        alreadyClosed: false,
         isolated: true,
         session: sessionValue(record),
-        cleanup: {
-          tracesStopped: stoppedTraces,
-          experimentsCancelled: cancelledExperiments,
-          breakpointsRemoved,
-          watchpointsRemoved,
-          debugRegisterCleanup: { ok: cleanupErrors.length === 0, errors: cleanupErrors },
-          manualPause,
-        },
+        cleanup: cleanupValue,
+        repair,
         finalCores: coresOf(record),
+        finalStateUnknown: true,
+        observedAt: now(),
+        source: 'real',
+        simulated: false,
       });
+      record.closeOutcome = failureResult;
+      return failureResult;
     }
-    return debugOk({
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
+      sessionId: id,
+      runId: record.runId,
+      deviceId: record.deviceId,
+      reason: 'close',
+    });
+    mark(record, 'debug.session.close', 'succeeded', operationId);
+    const okResult = debugOk({
       action: 'close',
       closed: true,
       alreadyClosed: false,
       session: sessionValue(record),
-      cleanup: {
-        tracesStopped: stoppedTraces,
-        experimentsCancelled: cancelledExperiments,
-        breakpointsRemoved,
-        watchpointsRemoved,
-        debugRegisterCleanup: { ok: cleanupErrors.length === 0, errors: cleanupErrors },
-        subscriptionsReleased: stoppedTraces.length,
-        manualPause,
-        adapterClosed: true,
-        runClosed: true,
-      },
+      cleanup: cleanupValue,
       finalCores: coresOf(record),
       finalStateUnknown,
       observedAt: now(),
@@ -1410,6 +1789,8 @@ export function createDebugToolService({
       source: 'real',
       simulated: false,
     });
+    record.closeOutcome = okResult;
+    return okResult;
   }
 
   /* ───────────────────────── debug_inspect ───────────────────────── */
@@ -1457,7 +1838,8 @@ export function createDebugToolService({
         elapsedMs: capture.capture?.elapsedMs ?? null,
       },
       consistency: capture.consistency ?? { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
-      completeness: capture.capture?.missing?.length > 0 ? 'partial' : 'complete',
+      captureStatus: capture.captureStatus ?? 'complete',
+      completeness: capture.captureStatus === 'partial' ? 'partial' : capture.captureStatus === 'complete' ? 'complete' : 'failed',
     });
     snapshots.set(id, snapshot);
     while (snapshots.size > DEBUG_LIMITS.maxSnapshots) {
@@ -1799,7 +2181,7 @@ export function createDebugToolService({
   }
 
   async function actionInspectRead(ctx, params, scope) {
-    const allowed = ['snapshotId', 'sessionId', 'generation', 'items', 'live', 'grantRef'];
+    const allowed = ['snapshotId', 'sessionId', 'generation', 'items', 'live', 'grantRef', 'runId', 'stopId'];
     const unknown = unknownKeyProblem(params, allowed);
     if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
     const normalized = normalizeItems(params.items);
@@ -1821,6 +2203,9 @@ export function createDebugToolService({
         stopId: snapshot.stopId,
         reason: 'snapshot-read',
       });
+      const ownerRecord = sessions.get(snapshot.sessionId) ?? closedSessions.get(snapshot.sessionId) ?? null;
+      const currentRunId = ownerRecord?.runId ?? null;
+      const staleRun = currentRunId !== null && currentRunId !== snapshot.runId;
       return debugOk({
         action: 'read',
         source: 'snapshot',
@@ -1828,10 +2213,14 @@ export function createDebugToolService({
         sessionId: snapshot.sessionId,
         generation: snapshot.generation,
         runId: snapshot.runId,
+        currentRunId,
+        staleRun,
+        historicalOnly: staleRun,
         stopId: snapshot.stopId,
         observedAt: snapshot.capturedAt,
         consistency: snapshot.consistency,
         completeness: snapshot.completeness,
+        captureStatus: snapshot.captureStatus ?? snapshot.completeness,
         items,
         summary: { requested: items.length, ok: okCount, notCaptured: items.filter((item) => item.status === 'not_captured').length, failed: items.filter((item) => item.status !== 'ok' && item.status !== 'not_captured').length },
       });
@@ -1840,6 +2229,14 @@ export function createDebugToolService({
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
     if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭，实时读不可用', { stage: 'validate', details: { reason: 'session-closed' } });
+    const inspectClosing = closingProblem(record);
+    if (inspectClosing !== null) return inspectClosing;
+    if (params.runId !== undefined && params.runId !== record.runId) {
+      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+    }
+    if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
+      return debugError('stale_stop', 'stopId 不匹配，停止现场已变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
+    }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_inspect,
       action: 'inspect',
@@ -1863,7 +2260,7 @@ export function createDebugToolService({
         if (!duplicate) memory.push(resolved.memory);
       }
     });
-    const reply = await record.session.execute({
+    const reply = await executeTracked(record, {
       method: 'live-read',
       params: { core: 0, registers, memory },
       operationId: textOf(ctx?.operationId),
@@ -2002,7 +2399,7 @@ export function createDebugToolService({
         const resolved = resolveSymbolRead(record, entry.kind, { name: entry.name, frame });
         if (resolved.ok !== true) {
           if (required) {
-            const code = resolved.reason === 'unsafe-memory' ? 'unsafe_read' : resolved.reason === 'frame-unwind-not-supported' ? 'unsupported' : 'unsupported';
+            const code = resolved.reason === 'unsafe-memory' ? 'unsafe_read' : 'unsupported';
             return {
               failure: debugError(code, `${entry.kind} 无法在暂停前解析：${resolved.reason}`, {
                 stage: 'preflight',
@@ -2034,7 +2431,10 @@ export function createDebugToolService({
     if (registers.size === 0) {
       return { failure: debugError('invalid_argument', 'capture 至少需要一组寄存器', { stage: 'validate', details: { reason: 'registers-required' } }) };
     }
-    return { plan: { registers: [...registers], memory, stackDepth, optional, variables, tasks } };
+    const memoryBytes = memory.reduce((sum, block) => sum + block.length, 0);
+    const requiredItems = registers.size + memory.length + (stackDepth === null ? 0 : 1);
+    const requiredBytes = registers.size * 4 + memoryBytes + (stackDepth === null ? 0 : stackDepth * 4);
+    return { plan: { registers: [...registers], memory, stackDepth, optional, variables, tasks, requiredItems, requiredBytes, totalBytes: requiredBytes } };
   }
 
   async function actionCapture(ctx, params, scope) {
@@ -2059,6 +2459,8 @@ export function createDebugToolService({
 
   async function captureValidated(ctx, params, scope, record) {
     if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    const captureClosing = closingProblem(record);
+    if (captureClosing !== null) return captureClosing;
     if (!active) return disabledFailure();
     const core = params.core === undefined ? 0 : params.core;
     if (!Number.isInteger(core) || core < 0 || core > 1) {
@@ -2085,6 +2487,7 @@ export function createDebugToolService({
     if (auth.failure !== undefined) return auth.failure;
     const normalized = normalizeInclude(params, record);
     if (normalized.failure !== undefined) return normalized.failure;
+    const plan = normalized.plan;
     const maxPauseMs = Number.isInteger(params.maxPauseMs) ? params.maxPauseMs : DEBUG_LIMITS.pauseBudgetDefaultMs;
     if (maxPauseMs < 50 || maxPauseMs > DEBUG_LIMITS.pauseBudgetMaxMs) {
       return debugError('invalid_argument', `maxPauseMs 必须是 50–${DEBUG_LIMITS.pauseBudgetMaxMs}`, { stage: 'validate', details: { reason: 'pause-budget' } });
@@ -2093,10 +2496,34 @@ export function createDebugToolService({
     if (maxItems < 1 || maxItems > DEBUG_LIMITS.maxItems) return debugError('invalid_argument', 'maxItems 超限', { stage: 'validate', details: { reason: 'items-limit' } });
     const maxBytes = Number.isInteger(params.maxBytes) ? params.maxBytes : DEBUG_LIMITS.maxCaptureBytes;
     if (maxBytes < 4 || maxBytes > DEBUG_LIMITS.maxCaptureBytes) return debugError('invalid_argument', 'maxBytes 超限', { stage: 'validate', details: { reason: 'bytes-limit' } });
-    return captureNow(ctx, params, scope, record, normalized.plan, maxPauseMs, auth.grant);
+    // S4：实际传入的 maxItems/maxBytes 在暂停前核对；必需项本身就超限时直接拒绝，不 halt。
+    if (plan.requiredItems > maxItems || plan.requiredBytes > maxBytes) {
+      return debugError('invalid_argument', `capture 预算不足：必需 ${plan.requiredItems} 项/${plan.requiredBytes} 字节，超过 maxItems=${maxItems}/maxBytes=${maxBytes}`, {
+        stage: 'preflight', executed: false,
+        details: {
+          reason: 'capture-budget-exceeded',
+          requiredItems: plan.requiredItems, maxItems,
+          requiredBytes: plan.requiredBytes, maxBytes,
+          capture: 'not_started', captureStatus: 'not_started',
+        },
+        operationId: textOf(ctx?.operationId),
+        capture: 'not_started',
+        captureStatus: 'not_started',
+        restore: 'not_needed',
+        restoreFailed: false,
+      });
+    }
+    return captureNow(ctx, params, scope, record, plan, maxPauseMs, auth.grant, { maxItems, maxBytes });
   }
 
-  async function captureNow(ctx, params, scope, record, plan, maxPauseMs, grant) {
+  function captureStatusFrom(value, details) {
+    const raw = typeof details?.captureStatus === 'string' ? details.captureStatus
+      : typeof value?.captureStatus === 'string' ? value.captureStatus : null;
+    if (raw === 'not_started' || raw === 'partial' || raw === 'failed' || raw === 'complete') return raw;
+    return null;
+  }
+
+  async function captureNow(ctx, params, scope, record, plan, maxPauseMs, grant, budget = {}) {
     const operationId = textOf(ctx?.operationId);
     if (record.session.state !== 'open') return debugError('stale_session', '会话不在 open 状态', { stage: 'validate', executed: false, details: { reason: 'session-not-open' } });
     const summary = record.session.summary();
@@ -2109,14 +2536,22 @@ export function createDebugToolService({
         details: { reason: 'command-in-flight' },
       });
     }
+    const initialRunId = record.runId;
+    const initialStopId = record.stop?.stopId ?? null;
     // 预检：先确认链路与 CPU0 状态，不 halt；必需项不可得就到此为止。
-    const preflight = await record.session.execute({
+    const preflight = await executeTracked(record, {
       method: 'state',
       operationId,
       signal: ctx?.signal ?? null,
       timeoutMs: requestTimeoutMs,
     });
     if (preflight?.ok !== true) return mapFailure(preflight, { stage: 'precheck', executed: true, reference: operationId });
+    if (record.runId !== initialRunId) {
+      return debugError('stale_session', '预检期间运行已切换，旧 capture 请求失效', { stage: 'precheck', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
+    }
+    if ((record.stop?.stopId ?? null) !== initialStopId) {
+      return debugError('stale_stop', '预检期间停止现场已变化', { stage: 'precheck', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
+    }
     const core0 = (preflight.value?.cores ?? []).find((core) => core.core === 0);
     if (core0 === undefined || core0.state === 'unknown') {
       return debugError('state_unknown', 'CPU0 原状态未知，拒绝自动暂停', {
@@ -2129,7 +2564,16 @@ export function createDebugToolService({
     if (core0.pc !== undefined) record.lastPc = core0.pc;
     recordHaltTransition(record, { before: beforeCapture, after: core0.state, pc: core0.pc ?? record.lastPc, source: 'capture-precheck' });
     updateCore(record, 0, core0.state, core0.state === 'unknown' ? { reason: 'state-unknown' } : {});
-    const reply = await record.session.execute({
+    // 锁内复核：真正下发 capture 前再次核对 run/stop 与关闭状态，迟到命令不得改绑到新现场。
+    const captureClosing = closingProblem(record);
+    if (captureClosing !== null) return captureClosing;
+    if (record.runId !== initialRunId) {
+      return debugError('stale_session', '执行前复核发现运行已切换，旧 capture 请求失效', { stage: 'preflight', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
+    }
+    if ((record.stop?.stopId ?? null) !== initialStopId) {
+      return debugError('stale_stop', '执行前复核发现停止现场已变化', { stage: 'preflight', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
+    }
+    const reply = await executeTracked(record, {
       method: 'capture',
       params: {
         core: 0,
@@ -2138,83 +2582,102 @@ export function createDebugToolService({
         stackDepth: plan.stackDepth,
         resume: 'if_running',
         pauseBudgetMs: maxPauseMs,
-        maxItems: params.maxItems,
-        maxBytes: params.maxBytes,
+        maxItems: budget.maxItems ?? params.maxItems ?? DEBUG_LIMITS.maxItems,
+        maxBytes: budget.maxBytes ?? params.maxBytes ?? DEBUG_LIMITS.maxCaptureBytes,
+        requiredItemCount: plan.requiredItems,
+        requiredBytes: plan.requiredBytes,
       },
       operationId,
       signal: ctx?.signal ?? null,
       timeoutMs: maxPauseMs + requestTimeoutMs,
     });
     const details = isPlainObject(reply?.error?.details) ? reply.error.details : {};
-    const captured = isPlainObject(details.capture) ? details.capture : null;
-    const before = details.before ?? reply?.value?.before ?? null;
-    const after = details.after ?? reply?.value?.after ?? null;
-    const restore = details.restore ?? reply?.value?.restore ?? 'unknown';
-    const haltedByUs = details.haltedByUs === true || reply?.value?.haltedByUs === true;
-    const haltDurationMs = details.haltDurationMs ?? reply?.value?.haltDurationMs ?? 0;
-    if (reply?.ok !== true) {
-      // 采集完成但恢复未确认：仍保留 snapshotId，恢复失败必须在顶层可见。
-      if (captured !== null && details.captureStatus === 'complete') {
-        const stop = nextStop('capture', 'host-capture', 0, { before, after: 'unknown', haltedByUs });
-        const snapshot = takeSnapshot(record, { core: 0, before, after: 'unknown', capture: captured, consistency: details.consistency }, stop, { variables: plan.variables, tasks: plan.tasks });
-        record.stop = stop;
-        record.lastRestore = 'unverified';
-        updateCore(record, 0, after === 'running' ? 'running' : 'unknown', { reason: 'restore-unverified' });
-        recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'failed', 'restore_failed', {
-          sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
-          snapshotId: snapshot.snapshotId, stopId: stop.stopId, core: 0, reason: 'restore-unverified', stage: 'verify_resume', requestId: params.requestId,
-          ...grantUsed(grant, params.grantRef),
-        });
-        mark(record, 'debug.control.capture', 'failed', operationId);
-        return debugError('restore_failed', '采集完成但恢复未确认', {
-          stage: 'verify_resume',
-          executed: true,
-          retryable: false,
-          reference: snapshot.snapshotId,
-          details: { reason: 'restore-unverified', stopId: stop.stopId },
-          next: 'inspect the target state; do not blind-resume',
-          operationId,
-          status: 'failed',
-          snapshotId: snapshot.snapshotId,
-          capture: 'complete',
-          core: 0,
-          before,
-          after: 'unknown',
-          restore: 'unverified',
-          stopId: stop.stopId,
-          haltDurationMs,
-          missing: [...(captured.missing ?? []), ...plan.optional],
-        });
+    const value = isPlainObject(reply?.value) ? reply.value : {};
+    const captured = isPlainObject(details.capture) ? details.capture : (isPlainObject(value.capture) ? value.capture : null);
+    const before = details.before ?? value.before ?? null;
+    const after = details.after ?? value.after ?? null;
+    const restore = details.restore ?? value.restore ?? 'unknown';
+    const haltedByUs = details.haltedByUs === true || value.haltedByUs === true;
+    const ownership = details.ownership ?? value.ownership ?? null;
+    const haltDurationMs = details.haltDurationMs ?? value.haltDurationMs ?? 0;
+    const warning = typeof details.warning === 'string' ? details.warning : typeof value.warning === 'string' ? value.warning : null;
+    const warnings = warning === null ? [] : [warning];
+    const restoreFailed = details.restoreFailed === true || restore === 'unverified';
+    const budgetExhausted = details.budgetExhausted === true || value.budgetExhausted === true || captured?.budgetExhausted === true;
+    const captureStatus = captureStatusFrom(value, details)
+      ?? (reply?.ok === true ? 'complete' : (Array.isArray(captured?.missing) && captured.missing.length > 0 ? 'partial' : 'failed'));
+    const missing = [...(Array.isArray(captured?.missing) ? captured.missing : []), ...plan.optional];
+    const observedFirmware = firmwareFingerprintOf(details) ?? firmwareFingerprintOf(value);
+    if (observedFirmware !== null) {
+      if (record.firmwareFingerprint !== null && observedFirmware !== record.firmwareFingerprint) {
+        try { rotateRun(record, 'firmware-change'); } catch { /* 运行切换失败不伪造新身份 */ }
       }
-      const mapped = mapFailure(reply, { stage: 'capture', executed: true, reference: operationId });
+      record.firmwareFingerprint = observedFirmware;
+    }
+
+    if (reply?.ok !== true) {
+      let snapshot = null;
+      let stop = null;
+      if (captured !== null && (captureStatus === 'complete' || captureStatus === 'partial')) {
+        const owner = ownership === 'owned' ? 'host-capture' : (ownership === 'pre-existing' ? 'pre-existing' : 'target');
+        stop = nextStop('capture', owner, 0, { before, after, haltedByUs });
+        snapshot = takeSnapshot(record, {
+          core: 0, before, after, capture: captured, consistency: details.consistency, captureStatus,
+        }, stop, { variables: plan.variables, tasks: plan.tasks });
+        record.stop = stop;
+      }
+      record.lastRestore = restore;
+      const coreState = after === 'running' ? 'running' : after === 'halted' ? 'halted' : 'unknown';
+      updateCore(record, 0, coreState, coreState === 'unknown' ? { reason: restoreFailed ? 'restore-unverified' : (warning ?? 'capture-failed') } : {});
+      const mapped = mapFailure(reply, { stage: restoreFailed ? 'verify_resume' : 'capture', executed: true, reference: snapshot?.snapshotId ?? operationId });
+      if (warning !== null) mapped.error.details = { ...(mapped.error.details ?? {}), warning };
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'failed', mapped.error.code, {
+        sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+        ...snapshot === null ? {} : { snapshotId: snapshot.snapshotId },
+        ...stop === null ? {} : { stopId: stop.stopId },
+        core: 0, reason: mapped.error.details?.reason ?? 'capture-failed', stage: mapped.error.stage,
+        requestId: params.requestId,
+        ...grantUsed(grant, params.grantRef),
+      });
+      mark(record, 'debug.control.capture', 'failed', operationId);
       return {
         ...mapped,
         operationId,
         status: 'failed',
-        snapshotId: null,
-        capture: details.captureStatus === 'complete' ? 'complete' : 'failed',
+        runId: record.runId,
+        snapshotId: snapshot?.snapshotId ?? null,
+        capture: captureStatus,
+        captureStatus,
+        completeness: captureStatus === 'complete' ? 'complete' : captureStatus === 'partial' ? 'partial' : 'failed',
         core: 0,
         before,
         after,
         restore,
-        stopId: record.stop?.stopId ?? null,
+        restoreStatus: restore,
+        restoreFailed,
+        haltedByUs,
+        ownership,
+        stopId: stop?.stopId ?? record.stop?.stopId ?? null,
         haltDurationMs,
-        missing: plan.optional,
+        missing,
+        budgetExhausted,
+        ...warning === null ? {} : { warning, warnings },
       };
     }
-    const value = reply.value ?? {};
-    const stop = nextStop('capture', 'host-capture', 0, { before: value.before, after: value.after, haltedByUs: value.haltedByUs === true });
+
+    const stop = nextStop('capture', 'host-capture', 0, { before, after, haltedByUs });
     const snapshot = takeSnapshot(record, {
       core: 0,
-      before: value.before,
-      after: value.after,
-      capture: value.capture,
+      before,
+      after,
+      capture: captured ?? { registers: {}, memory: [], stack: null, missing: [] },
       consistency: value.consistency,
+      captureStatus,
     }, stop, { variables: plan.variables, tasks: plan.tasks });
     record.stop = stop;
-    record.lastRestore = value.restore ?? 'unknown';
-    updateCore(record, 0, value.after === 'running' ? 'running' : value.after === 'halted' ? 'halted' : 'unknown', {
-      ...value.after === 'running' || value.after === 'halted' ? {} : { reason: 'state-unknown' },
+    record.lastRestore = restore;
+    updateCore(record, 0, after === 'running' ? 'running' : after === 'halted' ? 'halted' : 'unknown', {
+      ...after === 'running' || after === 'halted' ? {} : { reason: 'state-unknown' },
     });
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
       sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
@@ -2225,29 +2688,36 @@ export function createDebugToolService({
     return debugOk({
       operationId,
       status: 'succeeded',
+      runId: record.runId,
       snapshotId: snapshot.snapshotId,
-      capture: snapshot.completeness === 'partial' ? 'partial' : 'complete',
+      capture: captureStatus,
+      captureStatus,
       core: 0,
-      before: value.before,
-      after: value.after,
+      before,
+      after,
       stopId: stop.stopId,
       restore: {
-        status: value.restore,
-        haltedByUs: value.haltedByUs === true,
-        readBack: value.after,
+        status: restore,
+        haltedByUs,
+        readBack: after,
+        ownership,
+        stopIdentity: value.stopIdentity ?? null,
       },
-      haltDurationMs: value.haltDurationMs,
-      missing: [...(value.capture?.missing ?? []), ...plan.optional],
-      budgetExhausted: value.capture?.budgetExhausted === true,
+      ownership,
+      haltedByUs,
+      haltDurationMs,
+      missing,
+      budgetExhausted,
       consistency: value.consistency,
       completeness: snapshot.completeness,
+      ...warning === null ? {} : { warning, warnings },
       source: 'real',
       simulated: false,
     });
   }
 
   async function actionHalt(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'expectedState', 'grantRef'];
+    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'expectedState', 'grantRef', 'runId', 'stopId'];
     const unknown = unknownKeyProblem(params, allowed);
     if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
     if (textOf(params.requestId) === null) return debugError('invalid_argument', 'halt 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
@@ -2255,9 +2725,17 @@ export function createDebugToolService({
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
     if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    const haltClosing = closingProblem(record);
+    if (haltClosing !== null) return haltClosing;
     if (!active) return disabledFailure();
     const core = params.core === undefined ? 0 : params.core;
     if (core !== 0) return debugError(core === 1 ? 'unsupported' : 'invalid_argument', 'halt 只支持 CPU0', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    if (params.runId !== undefined && params.runId !== record.runId) {
+      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+    }
+    if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
+      return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
+    }
     if (params.expectedState !== undefined && record.lastCores?.[0]?.state !== params.expectedState) {
       return debugError('invalid_argument', 'expectedState 与当前核状态不一致', { stage: 'preflight', details: { reason: 'expected-state-mismatch', expected: params.expectedState, actual: record.lastCores?.[0]?.state ?? 'unknown' } });
     }
@@ -2295,7 +2773,7 @@ export function createDebugToolService({
   }
 
   async function actionResume(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'stopId', 'grantRef'];
+    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'stopId', 'grantRef', 'runId'];
     const unknown = unknownKeyProblem(params, allowed);
     if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
     if (textOf(params.requestId) === null) return debugError('invalid_argument', 'resume 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
@@ -2303,9 +2781,14 @@ export function createDebugToolService({
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
     if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    const resumeClosing = closingProblem(record);
+    if (resumeClosing !== null) return resumeClosing;
     if (!active) return disabledFailure();
     const core = params.core === undefined ? 0 : params.core;
     if (core !== 0) return debugError(core === 1 ? 'unsupported' : 'invalid_argument', 'resume 只支持 CPU0', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    if (params.runId !== undefined && params.runId !== record.runId) {
+      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+    }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
       return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
@@ -2380,7 +2863,12 @@ export function createDebugToolService({
     if (found.failure !== undefined) return { failure: found.failure };
     const record = found.record;
     if (sessions.has(record.session.sessionId) === false) return { failure: debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } }) };
+    const closing = closingProblem(record);
+    if (closing !== null) return { failure: closing };
     if (!active) return { failure: disabledFailure() };
+    if (params.runId !== undefined && params.runId !== record.runId) {
+      return { failure: debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } }) };
+    }
     const core = params.core === undefined ? 0 : params.core;
     if (core !== 0) {
       return { failure: debugError(core === 1 ? 'unsupported' : 'invalid_argument', `${verb} 只支持 CPU0`, { stage: 'preflight', details: { reason: 'core-not-examined', core } }) };
@@ -2389,7 +2877,7 @@ export function createDebugToolService({
   }
 
   async function actionReset(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'grantRef'], { verb: 'reset' });
+    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'grantRef', 'runId'], { verb: 'reset' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const resetType = textOf(params.resetType ?? params.type);
@@ -2417,8 +2905,18 @@ export function createDebugToolService({
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'reset', executed: true, reference: textOf(ctx?.operationId) });
         const value = reply.value ?? {};
         const after = value.state ?? 'unknown';
+        // S3：reset 成功即创建新 runId；旧计划/旧运行控制凭据失效，历史快照仍保留旧 runId。
+        let rotation;
+        try {
+          rotation = rotateRun(record, 'reset');
+        } catch (error) {
+          return debugError('state_unknown', `reset 后新运行身份创建失败：${error?.message ?? error}`, {
+            stage: 'reset', executed: true, reference: textOf(ctx?.operationId),
+            details: { reason: 'run-rotate-failed', resetType, before, after },
+          });
+        }
         const stop = nextStop('reset', 'host-reset', 0, { before, after, haltedByUs: false });
-        recordStop(record, stop, { reason: 'reset', resetType, pc: value.pc ?? null });
+        recordStop(record, stop, { reason: 'reset', resetType, pc: value.pc ?? null, runId: record.runId });
         updateCore(record, 0, after, after === 'unknown' ? { reason: 'reset-state-unknown' } : {});
         if (value.pc !== undefined && value.pc !== null) record.lastPc = value.pc;
         recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
@@ -2432,6 +2930,8 @@ export function createDebugToolService({
             stage: 'verify_reset', executed: true, reference: stop.stopId,
             details: { reason: 'expected-state-mismatch', resetType, before, after, expectedState },
             action: 'reset', resetType, before, after, expectedState, stopId: stop.stopId,
+            runId: record.runId, previousRunId: rotation.previousRunId,
+            stalePlans: rotation.stalePlans,
             rebind: { deviceId: record.deviceId, endpointId: record.endpointId, targets: value.targets ?? [], basis: 'targets table + curstate' },
             source: 'real', simulated: false,
           });
@@ -2439,6 +2939,10 @@ export function createDebugToolService({
         return debugOk({
           action: 'reset', operationId: textOf(ctx?.operationId), resetType, before, after, expectedState,
           pc: value.pc ?? null, stopId: stop.stopId,
+          runId: record.runId,
+          previousRunId: rotation.previousRunId,
+          stalePlans: rotation.stalePlans,
+          staleExperiments: rotation.cancelledExperiments,
           rebind: {
             deviceId: record.deviceId, endpointId: record.endpointId, targets: value.targets ?? [],
             cpu0Examined: true, basis: 'targets table + curstate',
@@ -2451,7 +2955,7 @@ export function createDebugToolService({
   }
 
   async function actionStep(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'grantRef'], { verb: 'step' });
+    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'grantRef', 'runId'], { verb: 'step' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const level = textOf(params.level ?? params.stepLevel) ?? 'instruction';
@@ -2509,7 +3013,7 @@ export function createDebugToolService({
   }
 
   async function actionBreakpointSet(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'grantRef'], { verb: 'breakpoint_set' });
+    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'grantRef', 'runId'], { verb: 'breakpoint_set' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const address = textOf(params.address);
@@ -2563,7 +3067,7 @@ export function createDebugToolService({
   }
 
   async function actionBreakpointRemove(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef'], { verb: 'breakpoint_remove' });
+    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'], { verb: 'breakpoint_remove' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const handle = textOf(params.handle);
@@ -2606,7 +3110,7 @@ export function createDebugToolService({
   }
 
   async function actionWatchpointSet(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'grantRef'], { verb: 'watchpoint_set' });
+    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'grantRef', 'runId'], { verb: 'watchpoint_set' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const address = textOf(params.address);
@@ -2665,7 +3169,7 @@ export function createDebugToolService({
   }
 
   async function actionWatchpointRemove(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef'], { verb: 'watchpoint_remove' });
+    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'], { verb: 'watchpoint_remove' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const handle = textOf(params.handle);
@@ -2802,6 +3306,8 @@ export function createDebugToolService({
       if (found.failure !== undefined) return found.failure;
       const record = found.record;
       if (!sessions.has(record.session.sessionId)) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+      const traceClosing = closingProblem(record);
+      if (traceClosing !== null) return traceClosing;
       if (!active) return disabledFailure();
       const auth = requireGrant(ctx, params, scope, {
         auditAction: DEBUG_TOOL_ACTIONS.debug_trace, action: 'trace', deviceId: record.deviceId, impact: 'trace',
@@ -3125,7 +3631,7 @@ export function createDebugToolService({
     }
     const sourceSeq = Number.isInteger(line?.seq) ? line.seq : null;
     const key = sourceSeq === null
-      ? `${Number.isFinite(line?.hostTime) ? line.hostTime : now()} ${text}`
+      ? `${Number.isFinite(line?.hostTime) ? line.hostTime : now()}\u0000${text}`
       : `seq:${sourceSeq}`;
     if (exp.eventKeys.has(key)) {
       exp.duplicates += 1;
@@ -3165,6 +3671,8 @@ export function createDebugToolService({
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
     if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    const planClosing = closingProblem(record);
+    if (planClosing !== null) return planClosing;
     if (!active) return disabledFailure();
     const trigger = isPlainObject(params.trigger) ? params.trigger : null;
     if (trigger === null || typeof trigger.source !== 'string' || typeof trigger.streamRef !== 'string') {
@@ -3186,7 +3694,7 @@ export function createDebugToolService({
       }
       if (item.kind === 'event_interval_ms') continue;
       if (item.kind === 'capture' || item.kind === 'snapshot') {
-        const grant = findGrant(grantTable, params.grantRef);
+        const grant = findGrant(grantsNow(), params.grantRef);
         const evaluation = grant === null
           ? { ok: false, reason: textOf(params.grantRef) === null ? 'grant-missing' : 'grant-not-found' }
           : evaluateGrant(grant, {
@@ -3352,6 +3860,22 @@ export function createDebugToolService({
     }
     if (plan.normalized.sessionId !== textOf(params.sessionId) || plan.normalized.generation !== params.generation) {
       return debugError('stale_session', '计划绑定的会话/代次与本次 start 不一致', { stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' } });
+    }
+    const planRecord = sessions.get(plan.normalized.sessionId) ?? null;
+    if (planRecord === null) {
+      return debugError('stale_session', '计划绑定的会话不可用', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
+    }
+    const experimentClosing = closingProblem(planRecord);
+    if (experimentClosing !== null) return experimentClosing;
+    // S3：执行前复核 plan.runId 与当前运行；reset/固件变化后的旧计划直接 stale。
+    if (plan.normalized.runId !== planRecord.runId || plan.state === 'stale') {
+      return debugError('stale_session', '计划绑定的运行已失效（reset/新运行），请重新 plan', {
+        stage: 'validate', executed: false, reference: planId,
+        details: {
+          reason: 'run-mismatch', expected: planRecord.runId, planRunId: plan.normalized.runId,
+          planState: plan.state, staleReason: plan.staleReason ?? null,
+        },
+      });
     }
     if (plan.state !== 'planned' || plan.experimentId !== undefined) {
       return debugError('busy', '计划已经启动或终止；每次运行使用新计划', { stage: 'preflight', executed: false, details: { reason: 'plan-consumed', state: plan.state } });
@@ -3579,28 +4103,31 @@ export function createDebugToolService({
       timers: traceList.reduce((total, trace) => total + (trace.timer === null ? 0 : 1), 0)
         + experimentList.reduce((total, experiment) => total + (experiment.timer === null ? 0 : 1), 0),
       requests: requestCache.size,
-      grants: grantTable.length,
+      grants: grantsNow().length,
     };
   }
 
   async function dispose() {
+    const results = [];
+    for (const record of [...sessions.values()]) {
+      const scope = record.scope;
+      const ctx = { scope, identity: record.owner, client: null, operationId: null };
+      let pending = record.closePromise;
+      if (pending === null) {
+        record.closing = true;
+        pending = performClose(ctx, { reason: 'host-shutdown' }, scope, record);
+        record.closePromise = pending;
+      }
+      results.push(await pending);
+    }
     for (const trace of traces.values()) stopTrace(trace, 'host-shutdown');
     for (const experiment of experiments.values()) cancelExperiment(experiment, 'host-shutdown');
     for (const plan of plans.values()) {
       if (plan.state === 'planned' || plan.state === 'armed') plan.state = 'cancelled';
     }
-    const records = [...sessions.values()];
-    sessions.clear();
-    for (const record of records) {
-      try {
-        await record.session.close({ reason: 'host-shutdown' });
-        devices.completeRun({ scope: record.scope, runId: record.runId, outcome: 'unknown', endedAt: now() });
-      } catch {
-        // 主机收尾尽力而为；隔离态/未知状态不回写成 idle。
-      }
-    }
+    const failed = results.filter((result) => result?.ok !== true);
+    return { ok: failed.length === 0, sessions: results.length, results, failed: failed.length };
   }
-
   return Object.freeze({ command, feedbackFor, stats, dispose });
 }
 

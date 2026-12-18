@@ -64,9 +64,13 @@ export function tclScriptFor(command) {
 export function buildOpenOcdArgs({
   scriptsDir,
   boardConfig = DEBUG_OPENOCD_BOARD_CONFIG,
+  adapterSerial = null,
 } = {}) {
   if (typeof scriptsDir !== 'string' || scriptsDir.trim() === '') {
     throw new TypeError('OpenOCD 适配器需要 scriptsDir');
+  }
+  if (adapterSerial !== null && (typeof adapterSerial !== 'string' || adapterSerial.trim() === '')) {
+    throw new TypeError('OpenOCD adapterSerial 必须是非空字符串或 null');
   }
   return [
     '-s', scriptsDir,
@@ -74,6 +78,7 @@ export function buildOpenOcdArgs({
     '-c', 'telnet_port disabled',
     '-c', 'tcl_port 0',
     '-c', 'bindto 127.0.0.1',
+    ...adapterSerial === null ? [] : ['-c', `adapter serial ${adapterSerial.trim()}`],
     '-f', boardConfig,
   ];
 }
@@ -237,6 +242,8 @@ export function createOpenOcdAdapter({
   closeGraceMs = DEBUG_OPENOCD_CLOSE_GRACE_MS,
   killWaitMs = DEBUG_OPENOCD_KILL_WAIT_MS,
   expectedVersion = DEBUG_OPENOCD_EXPECTED_VERSION,
+  expectedSerial = null,
+  adapterSerial = expectedSerial,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
 } = {}) {
@@ -246,8 +253,14 @@ export function createOpenOcdAdapter({
     throw new TypeError('OpenOCD prefixArgs 必须是字符串数组');
   }
   if (typeof spawn !== 'function') throw new TypeError('OpenOCD spawn 必须是函数');
+  if (expectedSerial !== null && (typeof expectedSerial !== 'string' || expectedSerial.trim() === '')) {
+    throw new TypeError('OpenOCD expectedSerial 必须是非空字符串或 null');
+  }
+  if (adapterSerial !== null && (typeof adapterSerial !== 'string' || adapterSerial.trim() === '')) {
+    throw new TypeError('OpenOCD adapterSerial 必须是非空字符串或 null');
+  }
 
-  const args = [...prefixArgs, ...buildOpenOcdArgs({ scriptsDir, boardConfig })];
+  const args = [...prefixArgs, ...buildOpenOcdArgs({ scriptsDir, boardConfig, adapterSerial })];
   let child = null;
   let startPromise = null;
   let startupTimer = null;
@@ -278,6 +291,77 @@ export function createOpenOcdAdapter({
     haltedDuringConnect: false,
     haltedPc: null,
   };
+  // 停止身份台账：从 OpenOCD 日志的 Target halted/Reset cause 行增量解析，用来判断
+  // “本次 halt 到底是谁造成的”和“清理前是否仍是同一次停止”，不只比对 halted 布尔值。
+  const stopLedger = {
+    seq: 0,
+    last: null,
+    resets: 0,
+    lastReset: null,
+    pendingReason: null,
+    logCarry: '',
+  };
+
+  function stopTokenSnapshot() {
+    return {
+      seq: stopLedger.seq,
+      resets: stopLedger.resets,
+      last: stopLedger.last === null ? null : { ...stopLedger.last },
+    };
+  }
+
+  function classifyReasonText(text) {
+    const lower = text.toLowerCase();
+    if (lower.includes('watchpoint')) return 'watchpoint';
+    if (lower.includes('breakpoint')) return 'breakpoint';
+    if (/fault|exception|panic/.test(lower)) return 'fault';
+    if (lower.includes('reset')) return 'reset';
+    if (lower.includes('debug-request') || /debug_reason=0{8}/.test(lower)) return 'debug-request';
+    return 'unknown';
+  }
+
+  function classifyStopLine(line, pendingReason = null) {
+    const lower = line.toLowerCase();
+    if (!lower.includes('target halted')) return null;
+    const own = classifyReasonText(line);
+    if (own !== 'unknown') return own;
+    if (pendingReason !== null) return classifyReasonText(pendingReason);
+    return 'unknown';
+  }
+
+  function observeStopLine(line) {
+    if (/Reset cause \(|Target reset|reset reason/i.test(line)) {
+      stopLedger.resets += 1;
+      stopLedger.lastReset = { seq: stopLedger.resets, at: now(), line: line.slice(0, 160) };
+    }
+    if (!/target halted/i.test(line)) {
+      // OpenOCD 可能把 "halted due to breakpoint" 与 "Target halted" 分两行打印；
+      // 先记下原因文本，供紧接着的停止行归类（不让 debug_reason 默认值掩盖外部停止）。
+      const due = /halted due to ([a-z_-]+)/i.exec(line);
+      if (due !== null) stopLedger.pendingReason = due[1];
+      return;
+    }
+    const reason = classifyStopLine(line, stopLedger.pendingReason) ?? 'unknown';
+    stopLedger.pendingReason = null;
+    const pc = /PC=(0x[0-9a-fA-F]+)/.exec(line)?.[1]?.toLowerCase() ?? null;
+    stopLedger.seq += 1;
+    stopLedger.last = { seq: stopLedger.seq, reason, pc, at: now(), line: line.slice(0, 160) };
+  }
+
+  function observeStopChunk(text) {
+    stopLedger.logCarry += text;
+    let end = stopLedger.logCarry.indexOf('\n');
+    while (end >= 0) {
+      const line = stopLedger.logCarry.slice(0, end).replace(/\r$/, '');
+      stopLedger.logCarry = stopLedger.logCarry.slice(end + 1);
+      observeStopLine(line);
+      end = stopLedger.logCarry.indexOf('\n');
+    }
+    if (stopLedger.logCarry.length > 8192) {
+      observeStopLine(stopLedger.logCarry);
+      stopLedger.logCarry = '';
+    }
+  }
   const outTail = createBoundedText(DEBUG_OPENOCD_OUTPUT_TAIL_CHARS);
   const errTail = createBoundedText(DEBUG_OPENOCD_OUTPUT_TAIL_CHARS);
   const counters = {
@@ -310,6 +394,8 @@ export function createOpenOcdAdapter({
       failed: failed !== null,
       linkFailed,
       targetStateUnknown,
+      stopSeq: stopLedger.seq,
+      stopResets: stopLedger.resets,
       ...counters,
     };
   }
@@ -342,6 +428,7 @@ export function createOpenOcdAdapter({
         resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
       },
       counters: { ...counters },
+      stopLedger: stopTokenSnapshot(),
       output: output(),
     };
   }
@@ -518,10 +605,19 @@ export function createOpenOcdAdapter({
   function onOutput(chunk, tail) {
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     tail.push(text);
+    observeStopChunk(text);
     // 整个生命周期持续增量解析；4 KiB carry 处理行被 chunk 切断的情况。
     const scanText = scanCarry + text;
     scanCarry = scanText.slice(-4096);
     applyLogText(scanText);
+    if (startPromise !== null && startPromise.resolve !== null
+      && expectedSerial !== null && evidence.serial !== null
+      && evidence.serial.toLowerCase() !== expectedSerial.trim().toLowerCase()) {
+      finishStartup(failure('device/target-absent', `OpenOCD 连到的探针序列 ${evidence.serial} 与预绑定 ${expectedSerial} 不一致`, {
+        details: { reason: 'probe-serial-mismatch', expected: expectedSerial, actual: evidence.serial },
+      }));
+      return;
+    }
     if (startPromise === null || startPromise.resolve === null) return;
     const textAll = combinedOutput();
     if (/couldn't bind tcp server|Address already in use|bind.*failed/i.test(textAll)) {
@@ -916,6 +1012,20 @@ export function createOpenOcdAdapter({
       if (started.cancelled === true) await closeNow();
       return decorate(started, operationId);
     }
+    if (expectedSerial !== null) {
+      scanTail();
+      if (evidence.serial === null || evidence.serial.toLowerCase() !== expectedSerial.trim().toLowerCase()) {
+        await closeNow();
+        return failure('device/target-absent', '打开到的探针身份与预绑定不一致', {
+          details: {
+            reason: 'probe-serial-mismatch',
+            expected: expectedSerial,
+            actual: evidence.serial,
+            ...typeof operationId === 'string' ? { operationId } : {},
+          },
+        });
+      }
+    }
     const connected = await waitWithSignal(connectTcl(tclPort, signal), signal, operationId);
     if (connected.ok !== true) {
       await closeNow();
@@ -969,6 +1079,7 @@ export function createOpenOcdAdapter({
         resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
         haltedDuringConnect: evidence.haltedDuringConnect,
         haltedPc: evidence.haltedPc,
+        ...expectedSerial === null ? {} : { probeSerial: expectedSerial },
         startup: {
           waitedForExam: true,
           waitMs: started.value?.startupWaitMs ?? null,
@@ -1098,24 +1209,30 @@ export function createOpenOcdAdapter({
     const core = Number.isInteger(params.core) ? params.core : 0;
     if (core !== 0) {
       return failure('device/unsupported', `只支持 CPU0 采集，收到 core=${core}`, {
-        details: { reason: 'core-not-supported', core, stage: 'preflight' },
+        details: { reason: 'core-not-supported', core, stage: 'preflight', captureStatus: 'not_started' },
       });
     }
     if (params.resume !== undefined && params.resume !== 'if_running') {
       return failure('session/validation-failed', `不支持的 resume 策略 ${String(params.resume)}`, {
-        details: { reason: 'resume-policy-unsupported', stage: 'preflight' },
+        details: { reason: 'resume-policy-unsupported', stage: 'preflight', captureStatus: 'not_started' },
       });
     }
     const pauseBudgetMs = Number.isInteger(params.pauseBudgetMs) ? params.pauseBudgetMs : 1500;
+    const maxItems = Number.isInteger(params.maxItems) && params.maxItems > 0 ? params.maxItems : 32;
+    const maxBytes = Number.isInteger(params.maxBytes) && params.maxBytes > 0 ? params.maxBytes : 4096;
     const startedAt = now();
     const deadline = startedAt + Math.max(50, pauseBudgetMs);
+    const opExtra = typeof operationId === 'string' ? { operationId } : {};
 
     // 真实 OpenOCD 默认 target 可能是 cpu1；先选中 cpu0，后续 halt/reg/read_memory 才作用于 cpu0。
     const selected = await selectCpu0({ operationId, signal, timeoutMs });
     if (selected !== null) {
       return {
         ...selected,
-        error: { ...selected.error, details: { ...(selected.error?.details ?? {}), stage: 'precheck', capture: 'not_started' } },
+        error: {
+          ...selected.error,
+          details: { ...(selected.error?.details ?? {}), stage: 'precheck', capture: 'not_started', captureStatus: 'not_started' },
+        },
       };
     }
 
@@ -1130,6 +1247,7 @@ export function createOpenOcdAdapter({
             ...(beforeState.reply.error?.details ?? {}),
             stage: 'precheck',
             capture: 'not_started',
+            captureStatus: 'not_started',
             before: 'unknown',
             after: 'unknown',
             restore: 'unknown',
@@ -1140,14 +1258,19 @@ export function createOpenOcdAdapter({
     const before = beforeState.state;
     if (before === 'unknown') {
       return failure('device/outcome-unknown', '目标原状态未知，拒绝自动暂停', {
-        details: { reason: 'state-unknown', stage: 'precheck', capture: 'not_started', before, after: before, restore: 'unknown' },
+        details: { reason: 'state-unknown', stage: 'precheck', capture: 'not_started', captureStatus: 'not_started', before, after: before, restore: 'unknown' },
       });
     }
 
     // ② 只在确认运行且调用方允许干预时 halt；原来已停只读，不改归属。
+    //    归属核验：发送 halt 后读回状态与停止台账；只有唯一一条本次 debug-request 新停止
+    //    （没有并发断点/故障/复位抢跑）才认定是我们造成的停止，否则保留现场绝不 resume。
     let haltedByUs = false;
+    let ownership = before === 'halted' ? 'pre-existing' : 'unconfirmed';
+    let ownedStop = null;
     let haltAt = null;
     if (before === 'running') {
+      const preHalt = stopTokenSnapshot();
       const halt = await sendCommand('halt', { operationId, signal, timeoutMs });
       if (halt.ok !== true) {
         targetStateUnknown = true;
@@ -1159,28 +1282,93 @@ export function createOpenOcdAdapter({
               ...(halt.error?.details ?? {}),
               stage: 'halt',
               capture: 'not_started',
+              captureStatus: 'not_started',
               before,
               after: 'unknown',
               restore: 'unknown',
+              haltedByUs: false,
+              ownership: 'unconfirmed',
               reason: halt.error?.details?.reason ?? 'halt-failed',
             },
           },
         };
       }
+      const afterHalt = await targetStateOf({ operationId, signal: signal?.aborted === true ? null : signal, timeoutMs });
+      const token = stopTokenSnapshot();
+      const newStops = token.seq - preHalt.seq;
+      const resetSeen = token.resets > preHalt.resets;
+      const lastReason = newStops === 1 && token.last !== null && token.last.seq === preHalt.seq + 1 ? token.last.reason : null;
+      const owned = afterHalt.ok === true && afterHalt.state === 'halted'
+        && !resetSeen && newStops === 1 && lastReason === 'debug-request';
+      if (!owned) {
+        const observedReason = newStops > 0 ? (lastReason ?? token.last?.reason ?? 'unknown') : 'unconfirmed';
+        ownership = observedReason === 'debug-request' ? 'unconfirmed' : 'external';
+        const afterObserved = afterHalt.ok === true ? afterHalt.state : 'unknown';
+        return failure('device/outcome-unknown', `halt 后停止归属未确认（${observedReason}），保留现场且不自动恢复`, {
+          details: {
+            ...opExtra,
+            stage: 'halt',
+            reason: 'stop-ownership-unconfirmed',
+            capture: 'not_started',
+            captureStatus: 'not_started',
+            before,
+            after: afterObserved,
+            restore: 'preserved',
+            haltedByUs: false,
+            ownership,
+            stopReason: observedReason,
+            warning: 'stop-ownership-unconfirmed',
+            stopToken: token,
+          },
+        });
+      }
       haltedByUs = true;
+      ownership = 'owned';
+      ownedStop = token.last === null ? { seq: token.seq, reason: 'debug-request', pc: null } : { ...token.last };
       haltAt = now();
     }
+    const ownedToken = stopTokenSnapshot();
 
-    // ③ 按预算采集：必需项失败保留首错，可选缺失只记 missing。
+    // ③ 按预算采集：必需项失败保留首错，可选缺失只记 missing；maxItems/maxBytes 与
+    //    剩余暂停预算真实执行，超限即停并让完整性反映为 partial/failed。
     const data = { registers: {}, memory: [], stack: null, missing: [] };
     let firstError = null;
     let budgetExhausted = false;
+    let itemsDone = 0;
+    let bytesDone = 0;
     const registerNames = Array.isArray(params.registers) && params.registers.length > 0
       ? params.registers
       : ['pc', 'ps', 'a1'];
+    const memoryBlocks = Array.isArray(params.memory) ? params.memory : [];
+    const stackDepth = Number.isInteger(params.stackDepth) && params.stackDepth > 0 ? params.stackDepth : 0;
+    const requiredItemCount = Number.isInteger(params.requiredItemCount)
+      ? params.requiredItemCount
+      : registerNames.length + memoryBlocks.length + (stackDepth > 0 ? 1 : 0);
+    const aborted = () => signal?.aborted === true;
+    const pauseLeft = () => deadline - now();
+    const readTimeout = () => Math.max(50, Math.min(
+      Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : requestTimeoutMs,
+      Math.max(50, pauseLeft()),
+    ));
+    const takeBudget = (bytes) => itemsDone + 1 <= maxItems && bytesDone + bytes <= maxBytes;
+    const noteCancelled = (missing) => {
+      data.missing.push(missing);
+      if (firstError === null) firstError = cancelledResult({ operationId, reason: 'caller' });
+    };
+
     for (const name of registerNames) {
-      if (now() > deadline) { budgetExhausted = true; break; }
-      const reply = await sendCommand(`reg ${name}`, { operationId, signal, timeoutMs });
+      if (aborted()) { noteCancelled({ kind: 'register', name, reason: 'cancelled' }); continue; }
+      if (pauseLeft() <= 0) {
+        budgetExhausted = true;
+        data.missing.push({ kind: 'register', name, reason: 'pause-budget-exhausted' });
+        continue;
+      }
+      if (!takeBudget(4)) {
+        budgetExhausted = true;
+        data.missing.push({ kind: 'register', name, reason: 'budget-exhausted' });
+        continue;
+      }
+      const reply = await sendCommand(`reg ${name}`, { operationId, signal, timeoutMs: readTimeout() });
       if (reply.ok !== true) {
         if (firstError === null) firstError = reply;
         data.missing.push({ kind: 'register', name, reason: reply.error?.details?.reason ?? 'read-failed' });
@@ -1197,15 +1385,27 @@ export function createOpenOcdAdapter({
         continue;
       }
       data.registers[name] = parsed.value;
+      itemsDone += 1;
+      bytesDone += 4;
     }
-    for (const block of Array.isArray(params.memory) ? params.memory : []) {
-      if (now() > deadline) { budgetExhausted = true; break; }
+    for (const block of memoryBlocks) {
+      if (aborted()) { noteCancelled({ kind: 'memory', address: block.address, length: block.length, reason: 'cancelled' }); continue; }
+      if (pauseLeft() <= 0) {
+        budgetExhausted = true;
+        data.missing.push({ kind: 'memory', address: block.address, length: block.length, reason: 'pause-budget-exhausted' });
+        continue;
+      }
+      if (!takeBudget(block.length)) {
+        budgetExhausted = true;
+        data.missing.push({ kind: 'memory', address: block.address, length: block.length, reason: 'budget-exhausted' });
+        continue;
+      }
       const read = await readMemoryBlock({
         address: block.address,
         length: block.length,
         operationId,
         signal,
-        timeoutMs,
+        timeoutMs: readTimeout(),
       });
       if (read.ok !== true) {
         if (firstError === null) firstError = read.failure;
@@ -1213,61 +1413,121 @@ export function createOpenOcdAdapter({
         continue;
       }
       data.memory.push(read.block);
+      itemsDone += 1;
+      bytesDone += block.length;
     }
-    if (Number.isInteger(params.stackDepth) && params.stackDepth > 0) {
+    if (stackDepth > 0) {
       const sp = data.registers.sp ?? data.registers.a1 ?? null;
-      if (sp === null) {
+      if (aborted()) {
+        noteCancelled({ kind: 'stack', reason: 'cancelled' });
+      } else if (sp === null) {
         data.missing.push({ kind: 'stack', reason: 'stack-pointer-not-captured' });
-      } else if (now() <= deadline) {
-        const length = Math.min(256, params.stackDepth * 4);
+      } else {
+        const length = Math.min(256, stackDepth * 4);
         const unsafe = memoryRangeProblem(sp, length);
         if (unsafe !== null) {
           data.missing.push({ kind: 'stack', reason: 'unsafe-stack-pointer', detail: unsafe });
+        } else if (pauseLeft() <= 0) {
+          budgetExhausted = true;
+          data.missing.push({ kind: 'stack', reason: 'pause-budget-exhausted' });
+        } else if (!takeBudget(length)) {
+          budgetExhausted = true;
+          data.missing.push({ kind: 'stack', reason: 'budget-exhausted' });
         } else {
-          const stack = await readMemoryBlock({ address: sp, length, operationId, signal, timeoutMs });
+          const stack = await readMemoryBlock({ address: sp, length, operationId, signal, timeoutMs: readTimeout() });
           if (stack.ok === true) {
-            data.stack = { pointer: sp, depth: Math.floor(length / 4), endian: 'little', words: stack.block.values };
+            data.stack = { pointer: sp, depth: Math.floor(length / 4), endian: 'little', words: stack.block.values, bytes: stack.block.bytes };
+            itemsDone += 1;
+            bytesDone += length;
           } else {
             if (firstError === null) firstError = stack.failure;
             data.missing.push({ kind: 'stack', reason: stack.failure?.error?.details?.reason ?? 'read-failed' });
           }
         }
-      } else {
-        budgetExhausted = true;
       }
     }
     data.budgetExhausted = budgetExhausted;
     data.elapsedMs = now() - startedAt;
 
-    // ④ 清理路径：只恢复本次确实暂停的核；取消/读失败也执行。恢复后读回核实。
+    // 独立采集状态：按必需项成功程度计算，不因恢复失败/读取失败改写成 complete。
+    const succeededItems = Object.keys(data.registers).length + data.memory.length + (data.stack === null ? 0 : 1);
+    let captureStatus;
+    if (succeededItems === 0) captureStatus = 'failed';
+    else if (succeededItems >= requiredItemCount && !budgetExhausted && data.missing.length === 0) captureStatus = 'complete';
+    else captureStatus = 'partial';
+    if (firstError === null && captureStatus !== 'complete') {
+      firstError = failure('device/outcome-unknown', `采集未完成必需项（${succeededItems}/${requiredItemCount}，${captureStatus}）`, {
+        details: { reason: budgetExhausted ? 'capture-budget-exhausted' : 'capture-incomplete' },
+      });
+    }
+
+    // ④ 清理路径：只恢复本次确实暂停且清理前仍属同一次停止的核；取消/读失败也执行。
+    //    外部断点/故障/复位/未知停止/链路断开一律不 resume，保留现场并在顶层告警。
     let after = before;
     let restore = 'not_needed';
+    let restoreWarning = null;
+    let ownershipLost = false;
+    const linkUsable = () => failed === null && linkFailed === null && socket !== null;
     if (haltedByUs) {
-      const resume = await sendCommand('resume', {
-        operationId,
-        signal: signal?.aborted === true ? null : signal,
-        timeoutMs: signal?.aborted === true
-          ? Math.min(1_000, requestTimeoutMs)
-          : Math.max(500, Math.min(timeoutMs ?? requestTimeoutMs, requestTimeoutMs)),
-      });
-      if (resume.ok !== true) {
-        targetStateUnknown = true;
+      let sameStop = false;
+      if (linkUsable()) {
+        const verifyState = await targetStateOf({ operationId, signal: null, timeoutMs });
+        const token = stopTokenSnapshot();
+        sameStop = verifyState.ok === true && verifyState.state === 'halted'
+          && token.seq === ownedToken.seq && token.resets === ownedToken.resets;
+        if (!sameStop) {
+          ownershipLost = true;
+          ownership = verifyState.ok === true && verifyState.state !== 'halted' ? 'changed' : 'lost';
+          after = verifyState.ok === true ? verifyState.state : 'unknown';
+          restore = 'unverified';
+          restoreWarning = 'stop-ownership-lost';
+          if (firstError === null) {
+            firstError = failure('device/outcome-unknown', '清理前停止归属已变化，保留现场且不恢复外部停止', {
+              details: { reason: 'stop-ownership-lost', stage: 'verify_restore', before, after, stopToken: token },
+            });
+          }
+        }
+      } else {
+        ownershipLost = true;
+        ownership = 'link-lost';
         after = 'unknown';
         restore = 'unverified';
-        if (firstError === null) firstError = resume;
-      } else {
-        const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
-        if (verify.ok === true && verify.state === 'running') {
-          after = 'running';
-          restore = 'resumed';
-        } else {
+        restoreWarning = 'link-unavailable-no-resume';
+        if (firstError === null) {
+          firstError = failure('device/outcome-unknown', '链路不可用，无法确认恢复，不盲 resume', {
+            details: { reason: 'restore-unconfirmed', stage: 'verify_resume' },
+          });
+        }
+      }
+      if (!ownershipLost) {
+        const resume = await sendCommand('resume', {
+          operationId,
+          signal: signal?.aborted === true ? null : signal,
+          timeoutMs: signal?.aborted === true
+            ? Math.min(1_000, requestTimeoutMs)
+            : Math.max(500, Math.min(timeoutMs ?? requestTimeoutMs, requestTimeoutMs)),
+        });
+        if (resume.ok !== true) {
           targetStateUnknown = true;
           after = 'unknown';
           restore = 'unverified';
-          if (firstError === null) {
-            firstError = failure('device/outcome-unknown', 'OpenOCD resume 后未能读回 running', {
-              details: { reason: 'resume-unconfirmed' },
-            });
+          restoreWarning = 'resume-failed';
+          if (firstError === null) firstError = resume;
+        } else {
+          const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
+          if (verify.ok === true && verify.state === 'running') {
+            after = 'running';
+            restore = 'resumed';
+          } else {
+            targetStateUnknown = true;
+            after = 'unknown';
+            restore = 'unverified';
+            restoreWarning = 'resume-unconfirmed';
+            if (firstError === null) {
+              firstError = failure('device/outcome-unknown', 'OpenOCD resume 后未能读回 running', {
+                details: { reason: 'resume-unconfirmed' },
+              });
+            }
           }
         }
       }
@@ -1276,36 +1536,59 @@ export function createOpenOcdAdapter({
       restore = 'not_needed';
     }
     const haltDurationMs = haltAt === null ? 0 : Math.max(0, now() - haltAt);
+    const restoreFailed = haltedByUs && restore === 'unverified';
     const evidenceValue = {
       core,
       before,
       after,
       haltedByUs,
       restore,
-      haltDurationMs,
+      restoreStatus: restore,
+      captureStatus,
       capture: data,
+      ownership,
+      stopIdentity: ownedStop === null ? null : { ...ownedStop },
+      stopToken: stopTokenSnapshot(),
+      haltedByUsStop: ownedStop === null ? null : { ...ownedStop },
+      haltDurationMs,
+      ...restoreWarning === null ? {} : { warning: restoreWarning },
+      ...ownershipLost ? { ownershipLost: true } : {},
       consistency: {
         capturedWhileHalted: haltedByUs || before === 'halted',
         dmaOrOtherCoreMayWrite: true,
         note: 'CPU0 halt does not stop DMA or CPU1; snapshot consistency is limited to the captured moment',
       },
-      ...typeof operationId === 'string' ? { operationId } : {},
+      ...opExtra,
     };
 
-    // ⑤ 采集成功与恢复成功是两个独立事实：恢复未确认必须顶层可见。
-    if (firstError !== null) {
-      const restoreFailed = restore === 'unverified';
+    // ⑤ 采集成功与恢复成功是两个独立事实：恢复失败必须顶层可见，且不能把采集失败标成 complete。
+    if (firstError !== null || captureStatus !== 'complete' || restoreFailed) {
+      let primary = firstError;
+      if (restoreFailed) {
+        primary = failure('device/outcome-unknown', restoreWarning === 'stop-ownership-lost'
+          ? '清理前停止归属已变化，未恢复外部停止现场'
+          : '恢复未确认，禁止盲 resume', {
+          details: { reason: restoreWarning ?? 'restore-unconfirmed', stage: restoreWarning === 'stop-ownership-lost' ? 'verify_restore' : 'verify_resume' },
+        });
+      } else if (primary === null) {
+        primary = failure('device/outcome-unknown', '采集未完成', {
+          details: { reason: 'capture-incomplete', stage: 'capture' },
+        });
+      }
       return {
-        ...firstError,
+        ...primary,
         error: {
-          ...firstError.error,
-          code: restoreFailed ? 'device/outcome-unknown' : firstError.error?.code,
+          ...primary.error,
+          code: restoreFailed ? 'device/outcome-unknown' : primary.error?.code,
           details: {
-            ...(firstError.error?.details ?? {}),
-            stage: restoreFailed ? 'verify_resume' : 'capture',
-            captureStatus: restoreFailed ? 'complete' : 'failed',
+            ...(primary.error?.details ?? {}),
+            ...opExtra,
+            stage: restoreFailed ? (restoreWarning === 'stop-ownership-lost' ? 'verify_restore' : 'verify_resume') : 'capture',
+            captureStatus,
             ...evidenceValue,
+            capture: data,
             restoreFailed,
+            ...firstError === null || primary === firstError ? {} : { causeCode: firstError.error?.code ?? null },
           },
         },
       };
@@ -1328,6 +1611,8 @@ export function createOpenOcdAdapter({
         },
       });
     }
+    // 停止身份：读前记录停止台账；读后必须仍是同一次停止，不只比对 halted 状态。
+    const stopBefore = stopTokenSnapshot();
     const data = { registers: {}, memory: [], stack: null, missing: [] };
     let firstError = null;
     for (const name of Array.isArray(params.registers) ? params.registers : []) {
@@ -1359,9 +1644,18 @@ export function createOpenOcdAdapter({
       data.memory.push(read.block);
     }
     const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
-    if (verify.ok !== true || verify.state !== 'halted') {
-      return failure('device/outcome-unknown', '实时读期间目标状态发生变化', {
-        details: { reason: 'stale-stop', stage: 'verify_read', after: verify.ok === true ? verify.state : 'unknown', data },
+    const stopAfter = stopTokenSnapshot();
+    const sameStop = stopAfter.seq === stopBefore.seq && stopAfter.resets === stopBefore.resets;
+    if (verify.ok !== true || verify.state !== 'halted' || !sameStop) {
+      return failure('device/outcome-unknown', '实时读期间目标停止身份发生变化', {
+        details: {
+          reason: 'stale-stop',
+          stage: 'verify_read',
+          after: verify.ok === true ? verify.state : 'unknown',
+          stopBefore,
+          stopAfter,
+          data,
+        },
       });
     }
     if (firstError !== null) {
@@ -1379,6 +1673,8 @@ export function createOpenOcdAdapter({
         core: 0,
         state: 'halted',
         capture: data,
+        stopIdentity: stopBefore.last === null ? null : { ...stopBefore.last },
+        stopToken: stopAfter,
         consistency: { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
         ...typeof operationId === 'string' ? { operationId } : {},
       },
