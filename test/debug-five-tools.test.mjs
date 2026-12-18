@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
@@ -74,9 +75,19 @@ function fakeAdapter(mode = 'normal', options = {}) {
   };
 }
 
-function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, serial = null, enumerator = null, audit = null } = {}) {
+function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true } = {}) {
   const devices = createDeviceService({ now });
   const created = [];
+  const defaultGrant = {
+    id: 'g-test-all',
+    projectKey: PROJECT,
+    deviceId: DEVICE,
+    actions: ['capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment'],
+    impact: ['all'],
+    scope: 'device',
+    issuedAt: T0,
+    expiresAt: T0 + 60 * 60 * 1000,
+  };
   const debugTools = createDebugToolService({
     enabled,
     devices,
@@ -84,7 +95,8 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     audit,
     env: ENV,
     now,
-    grants,
+    grants: grants ?? [defaultGrant],
+    elfs,
     enumerateProbes: enumerator,
     requestTimeoutMs: 300,
     closeTimeoutMs: 500,
@@ -96,16 +108,30 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
   });
   const harness = actionHarness({ services: { devices, debugTools }, now });
   const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
-  const call = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
+  const harnessCall = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
     {
       action,
       params: { projectKey: PROJECT, ...params },
       client: { kind: 'mcp', pid: 1 },
     },
-    { token: options.token ?? token, ...options.operationId === undefined ? {} : { operationId: options.operationId } },
+    {
+      token: options.token ?? token,
+      ...options.operationId === undefined ? {} : { operationId: options.operationId },
+      ...options.signal === undefined ? {} : { signal: options.signal },
+    },
   );
+  const call = (action, params = {}, options = {}) => {
+    const needGrant = params.grantRef === undefined && (
+      action === 'debug.control'
+      || action === 'debug.inspect'
+      || (action === 'debug.trace' && params.action === 'start')
+      || (action === 'debug.experiment' && params.action === 'start')
+    );
+    return harnessCall(action, needGrant && autoGrant ? { ...params, grantRef: defaultGrant.id } : params, options);
+  };
+  const rawCall = (action, params = {}, options = {}) => harnessCall(action, params, options);
   return {
-    devices, debugTools, created, call, callShell: harness.callShell,
+    devices, debugTools, created, call, rawCall, callShell: harness.callShell,
     clients: harness.clients, dispatcher: harness.dispatcher, token,
   };
 }
@@ -196,6 +222,12 @@ test('phase 1: open → state → capture → inspect(snapshot) → close, no ha
   assert.equal(capture.value.restore.haltedByUs, true);
   assert.equal(capture.value.stopId.startsWith('stop-'), true);
   assert.ok(adapter.count() > requestsAfterOpen, 'capture 真的走了适配器');
+  const commandLog = adapter.adapter.output().stderr;
+  assert.match(commandLog, /cmd targets esp32s3\.cpu0/);
+  assert.match(commandLog, /cmd esp32s3\.cpu0 curstate/);
+  assert.match(commandLog, /cmd read_memory 0x3fc88000 32 4/);
+  assert.doesNotMatch(commandLog, /cmd target-state/);
+  assert.doesNotMatch(commandLog, /cmd read-memory /);
   const feedback = (await callShell('devices.state', { deviceId: DEVICE })).value.recent.feedback;
   assert.match(feedback.text, /debug\.control\.capture/);
   assert.match(feedback.text, /source=real/);
@@ -273,6 +305,7 @@ test('A8: unauthorized reset, experiment capture, wrong core, stale stop, expire
   const { debugTools, created, call } = makeHarness({
     now: () => clock,
     audit,
+    autoGrant: false,
     grants: [{ id: 'g-reset', projectKey: PROJECT, deviceId: DEVICE, actions: ['reset'], expiresAt: T0 + 20 * 60_000 }],
   });
   const open = await call('debug.session', OPEN_ARGS);
@@ -282,7 +315,9 @@ test('A8: unauthorized reset, experiment capture, wrong core, stale stop, expire
   const adapter = created[0];
   const before = adapter.count();
 
-  const reset = await call('debug.control', { action: 'reset', sessionId, generation, core: 0 });
+  const reset = await call('debug.control', {
+    action: 'reset', sessionId, generation, core: 0, requestId: 'reset-denied', resetType: 'halt',
+  });
   assert.equal(reset.ok, false);
   assert.equal(reset.error.code, 'permission_denied');
   assert.equal(reset.error.executed, false);
@@ -343,22 +378,13 @@ test('A8: unauthorized reset, experiment capture, wrong core, stale stop, expire
   assert.equal(expired.error.executed, false);
   assert.equal(adapter.count(), before, '过期计划不触碰硬件');
 
-  // 授权的 reset 仍明确 not-implemented，而不是假成功。
-  const authorizedReset = await call('debug.control', {
-    action: 'reset', sessionId, generation, core: 0, grantRef: 'g-reset',
-  });
-  assert.equal(authorizedReset.ok, false);
-  assert.equal(authorizedReset.error.code, 'unsupported');
-  assert.equal(authorizedReset.error.details.reason, 'not-implemented');
-  assert.equal(adapter.count(), before, '未实现的 reset 仍不触碰硬件');
-
   // 审计可追溯：拒绝发生在触碰硬件之前，且 details.reason 能说明是哪一条授权没过。
   const blockedRows = auditRows.filter((row) => row.action === 'debug.control' && row.outcome === 'blocked');
   assert.ok(blockedRows.length >= 1, 'A8 拒绝必须有审计行');
   assert.ok(blockedRows.some((row) => row.code === 'permission_denied'));
-  assert.ok(blockedRows.some((row) => row.details?.reason === 'grant-required'));
+  assert.ok(blockedRows.some((row) => row.details?.reason === 'grant-missing'));
   const experimentRows = auditRows.filter((row) => row.action === 'debug.experiment' && row.outcome === 'blocked');
-  assert.ok(experimentRows.some((row) => row.details?.reason === 'capture-not-authorized'));
+  assert.ok(experimentRows.some((row) => row.details?.reason === 'grant-missing'));
   await debugTools.dispose();
 });
 
@@ -541,3 +567,330 @@ test('A1: real /mcp path lists and calls the five debug tools with an MCP projec
     await debugTools.dispose();
   }
 });
+
+/** 合成最小 ELF32 Xtensa（仅符号表），用于验证变量/任务符号匹配逻辑；不是真实固件。 */
+function buildElf(symbols) {
+  const shstr = Buffer.from('\0.shstrtab\0.strtab\0.symtab\0', 'utf8');
+  const shstrOff = (name) => shstr.indexOf(Buffer.from(`\0${name}\0`)) + 1;
+  const names = symbols.map((symbol) => symbol.name);
+  const strtab = Buffer.concat([Buffer.from([0]), ...names.map((name) => Buffer.from(`${name}\0`, 'utf8'))]);
+  const nameOffsets = new Map();
+  let cursor = 1;
+  for (const name of names) { nameOffsets.set(name, cursor); cursor += Buffer.byteLength(name) + 1; }
+  const symtab = Buffer.alloc(16 * (symbols.length + 1));
+  symbols.forEach((symbol, index) => {
+    const at = 16 * (index + 1);
+    symtab.writeUInt32LE(nameOffsets.get(symbol.name), at);
+    symtab.writeUInt32LE(symbol.address >>> 0, at + 4);
+    symtab.writeUInt32LE(symbol.size ?? 0, at + 8);
+    symtab[at + 12] = (1 << 4) | (symbol.type ?? 1);
+    symtab[at + 13] = 0;
+    symtab.writeUInt16LE(1, at + 14);
+  });
+  const shstrOffValue = 52;
+  const strtabOffValue = shstrOffValue + shstr.length;
+  const symtabOffValue = strtabOffValue + strtab.length;
+  const shoff = symtabOffValue + symtab.length;
+  const header = Buffer.alloc(52);
+  header[0] = 0x7f; header[1] = 0x45; header[2] = 0x4c; header[3] = 0x46;
+  header[4] = 1; header[5] = 1; header[6] = 1;
+  header.writeUInt16LE(2, 16);
+  header.writeUInt16LE(94, 18);
+  header.writeUInt32LE(1, 20);
+  header.writeUInt32LE(shoff, 32);
+  header.writeUInt16LE(52, 40);
+  header.writeUInt16LE(40, 46);
+  header.writeUInt16LE(4, 48);
+  header.writeUInt16LE(1, 50);
+  const sections = Buffer.alloc(40 * 4);
+  const writeSection = (index, nameOffset, type, offset, size, link = 0, entsize = 0) => {
+    const at = 40 * index;
+    sections.writeUInt32LE(nameOffset, at);
+    sections.writeUInt32LE(type, at + 4);
+    sections.writeUInt32LE(0, at + 8);
+    sections.writeUInt32LE(0, at + 12);
+    sections.writeUInt32LE(offset, at + 16);
+    sections.writeUInt32LE(size, at + 20);
+    sections.writeUInt32LE(link, at + 24);
+    sections.writeUInt32LE(1, at + 32);
+    sections.writeUInt32LE(entsize, at + 36);
+  };
+  writeSection(1, shstrOff('.shstrtab'), 3, shstrOffValue, shstr.length, 0, 0);
+  writeSection(2, shstrOff('.strtab'), 3, strtabOffValue, strtab.length, 0, 0);
+  writeSection(3, shstrOff('.symtab'), 2, symtabOffValue, symtab.length, 2, 16);
+  return Buffer.concat([header, shstr, strtab, symtab, sections]);
+}
+
+test('control: reset/step, owned hardware breakpoint hit with stopId, watchpoint set/remove, close cleanup', async () => {
+  const { debugTools, created, call } = makeHarness({ mode: 'bp-hit' });
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+
+  const reset = await call('debug.control', {
+    action: 'reset', sessionId, generation, requestId: 'reset-1', resetType: 'halt',
+  });
+  assert.equal(reset.ok, true, JSON.stringify(reset));
+  assert.equal(reset.value.after, 'halted');
+  assert.match(reset.value.stopId, /^stop-/);
+  assert.equal(reset.value.rebind.deviceId, DEVICE);
+  const resetEvent = reset.value.stopId;
+  const stateAfterReset = await call('debug.session', { action: 'state', sessionId, generation });
+  assert.ok(stateAfterReset.value.stopEvents.some((event) => event.stopId === resetEvent && event.reason === 'reset'));
+
+  const step = await call('debug.control', {
+    action: 'step', sessionId, generation, requestId: 'step-1', level: 'instruction', stopId: reset.value.stopId,
+  });
+  assert.equal(step.ok, true, JSON.stringify(step));
+  assert.notEqual(step.value.beforePc, step.value.afterPc);
+  assert.match(step.value.stopId, /^stop-/);
+
+  const bp = await call('debug.control', {
+    action: 'breakpoint_set', sessionId, generation, requestId: 'bp-1',
+    address: step.value.afterPc, length: 4, type: 'hw',
+  });
+  assert.equal(bp.ok, true, JSON.stringify(bp));
+  assert.match(bp.value.handle, /^bp-/);
+  assert.equal(bp.value.owner.kind, 'mcp');
+  const resume = await call('debug.control', {
+    action: 'resume', sessionId, generation, requestId: 'resume-hit-1', stopId: step.value.stopId,
+  });
+  assert.equal(resume.ok, true, JSON.stringify(resume));
+  assert.equal(resume.value.after, 'halted');
+  assert.equal(resume.value.hit.reason, 'breakpoint_hit');
+  assert.equal(resume.value.hit.handle, bp.value.handle);
+  const stateHit = await call('debug.session', { action: 'state', sessionId, generation });
+  assert.ok(stateHit.value.stopEvents.some((event) => event.stopId === resume.value.stopId && event.reason === 'breakpoint_hit'));
+
+  const removed = await call('debug.control', {
+    action: 'breakpoint_remove', sessionId, generation, requestId: 'bp-remove-1', handle: bp.value.handle,
+  });
+  assert.equal(removed.ok, true, JSON.stringify(removed));
+
+  const wp = await call('debug.control', {
+    action: 'watchpoint_set', sessionId, generation, requestId: 'wp-1',
+    address: '0x3fc88000', length: 4, access: 'w',
+  });
+  assert.equal(wp.ok, true, JSON.stringify(wp));
+  assert.match(wp.value.handle, /^wp-/);
+  const wpRemoved = await call('debug.control', {
+    action: 'watchpoint_remove', sessionId, generation, requestId: 'wp-remove-1', handle: wp.value.handle,
+  });
+  assert.equal(wpRemoved.ok, true, JSON.stringify(wpRemoved));
+
+  const close = await call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assert.deepEqual(close.value.cleanup.breakpointsRemoved, []);
+  assert.deepEqual(close.value.cleanup.watchpointsRemoved, []);
+  assert.equal(close.value.cleanup.debugRegisterCleanup.ok, true);
+  const log = created[0].adapter.output().stderr;
+  assert.match(log, /cmd targets esp32s3\.cpu0/);
+  assert.match(log, /cmd reset halt/);
+  assert.match(log, /cmd step/);
+  assert.match(log, /cmd bp 0x[0-9a-f]+ 4 hw/);
+  assert.match(log, /cmd wp 0x3fc88000 4 w/);
+  await debugTools.dispose();
+});
+
+test('grent: action-scoped grants reject expired/wrong-action/missing before hardware', async () => {
+  const auditRows = [];
+  const audit = { recordBestEffort(row) { auditRows.push(row); return row; } };
+  const grants = [
+    { id: 'g-expired', projectKey: PROJECT, deviceId: DEVICE, actions: ['capture'], impact: ['capture'], expiresAt: T0 - 1 },
+    { id: 'g-wrong-action', projectKey: PROJECT, deviceId: DEVICE, actions: ['halt'], impact: ['control'], expiresAt: T0 + 60_000 },
+    { id: 'g-ok', projectKey: PROJECT, deviceId: DEVICE, actions: ['capture'], impact: ['capture'], expiresAt: T0 + 60_000 },
+  ];
+  const { debugTools, created, call } = makeHarness({ grants, autoGrant: false, audit });
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const adapter = created[0];
+  const before = adapter.count();
+  const include = [{ kind: 'registers', names: ['pc'] }];
+  for (const [grantRef, reason] of [['g-expired', 'grant-expired'], ['g-wrong-action', 'grant-action-mismatch']]) {
+    const denied = await call('debug.control', { action: 'capture', sessionId, generation, requestId: `deny-${grantRef}`, grantRef, include });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error.code, 'permission_denied');
+    assert.equal(denied.error.executed, false);
+    assert.equal(denied.error.details.reason, reason);
+    assert.equal(adapter.count(), before, `${reason} 不得触碰硬件`);
+  }
+  const missing = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'deny-missing', include });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'permission_denied');
+  assert.equal(missing.error.details.reason, 'grant-missing');
+  assert.equal(adapter.count(), before);
+  const allowed = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'allow-ok', grantRef: 'g-ok', include });
+  assert.equal(allowed.ok, true, JSON.stringify(allowed));
+  assert.ok(adapter.count() > before);
+  assert.ok(auditRows.some((row) => row.action === 'debug.control' && row.outcome === 'blocked' && row.details?.reason === 'grant-expired'));
+  assert.ok(auditRows.some((row) => row.details?.grantResult === 'grant-expired'));
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+});
+
+test('inspect: ELF variables/tasks decode from captured memory, missing variables stay not_captured', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'skylight-debug-elf-'));
+  try {
+    const elfPath = join(dir, 'receiver.elf');
+    await writeFile(elfPath, buildElf([
+      { name: 'ESP_HAL_WAKE_LOCK_COUNT', address: 0x3fc88000, size: 4, type: 1 },
+      { name: 'pxCurrentTCBs', address: 0x3fc88010, size: 8, type: 1 },
+    ]));
+    const { debugTools, call } = makeHarness({ elfs: { receiver: elfPath } });
+    const open = await call('debug.session', { ...OPEN_ARGS, elfRef: 'receiver' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    assert.equal(open.value.elf.ref, 'receiver');
+    assert.equal(open.value.elf.match.verified, false);
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const capture = await call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'elf-capture',
+      include: [
+        { kind: 'registers', names: ['pc', 'ps', 'a1'] },
+        { kind: 'variable', name: 'ESP_HAL_WAKE_LOCK_COUNT', frame: 0 },
+        { kind: 'tasks' },
+      ],
+    });
+    assert.equal(capture.ok, true, JSON.stringify(capture));
+    const inspect = await call('debug.inspect', {
+      action: 'read', snapshotId: capture.value.snapshotId,
+      items: [
+        { kind: 'variable', name: 'ESP_HAL_WAKE_LOCK_COUNT', frame: 0 },
+        { kind: 'tasks' },
+        { kind: 'variable', name: 'missing_variable', frame: 0 },
+      ],
+    });
+    assert.equal(inspect.ok, true, JSON.stringify(inspect));
+    assert.equal(inspect.value.items[0].status, 'ok');
+    assert.equal(inspect.value.items[0].value, '0x3fc88000');
+    assert.equal(inspect.value.items[0].symbolMatch.verified, false);
+    assert.equal(inspect.value.items[1].status, 'ok');
+    assert.equal(inspect.value.items[1].currentTcbPointer, '0x3fc88010');
+    assert.equal(inspect.value.items[2].status, 'not_captured');
+    await call('debug.session', { action: 'close', sessionId, generation });
+    await debugTools.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('A2: no target, device mismatch, same-device contention, stale generation never misoperate', async () => {
+  // 无目标/无探针身份：真实适配器启动失败，服务不建会话/设备，进程清理。
+  const noTarget = makeHarness({ mode: 'no-serial' });
+  const probes = await noTarget.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true);
+  const failed = await noTarget.call('debug.session', { ...OPEN_ARGS, requestId: 'no-target-open' });
+  assert.equal(failed.ok, false);
+  assert.ok(['unsupported', 'state_unknown', 'disconnected'].includes(failed.error.code), JSON.stringify(failed.error));
+  assert.equal(noTarget.debugTools.stats().sessions, 0);
+  await noTarget.debugTools.dispose();
+
+  const { debugTools, created, call } = makeHarness();
+  const wrong = await call('debug.session', {
+    ...OPEN_ARGS, requestId: 'wrong-device', deviceRef: 'esp32s3:00:00:00:00:00:00',
+  });
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.error.code, 'permission_denied');
+  assert.equal(wrong.error.details.reason, 'device-mismatch');
+  assert.equal(debugTools.stats().sessions, 0);
+
+  const open = await call('debug.session', { ...OPEN_ARGS, requestId: 'contention-open' });
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const processesBeforeSecondOpen = created.length;
+  const second = await call('debug.session', { ...OPEN_ARGS, requestId: 'contention-open-2' });
+  assert.equal(second.ok, false);
+  assert.equal(second.error.code, 'busy');
+  assert.equal(created.length, processesBeforeSecondOpen, '同设备竞争不得启动第二个进程');
+  const close = await call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true);
+  const stale = await call('debug.session', { action: 'state', sessionId, generation: generation + 1 });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error.code, 'stale_session');
+  await debugTools.dispose();
+});
+
+test('A3/A4: expired snapshot, unsafe registers/memory, read failure restores, capture idempotency and busy during in-flight', async () => {
+  let clock = T0;
+  const { debugTools, created, call } = makeHarness({ now: () => clock });
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const include = [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }];
+  const capture = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'expiry-cap', include });
+  assert.equal(capture.ok, true, JSON.stringify(capture));
+  const requestsAfterCapture = created[0].count();
+  const repeated = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'expiry-cap', include });
+  assert.equal(repeated.ok, true);
+  assert.equal(repeated.value.snapshotId, capture.value.snapshotId, '同 requestId 重试不得二次暂停');
+  assert.equal(created[0].count(), requestsAfterCapture, '幂等重放不发硬件命令');
+  clock += 10 * 60 * 1000 + 1;
+  const expired = await call('debug.inspect', { action: 'read', snapshotId: capture.value.snapshotId, items: [{ kind: 'registers', names: ['pc'] }] });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.error.code, 'expired');
+  const unsafeRegister = await call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'fifo-reg', include: [{ kind: 'registers', names: ['fifo'] }],
+  });
+  assert.equal(unsafeRegister.ok, false);
+  assert.equal(unsafeRegister.error.code, 'invalid_argument'); // 只有未知可选项，preflight 拒绝为无有效寄存器
+  const unsafeMemory = await call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'unsafe-mem', include: [{ kind: 'memory', address: '0x50000000', length: 4 }],
+  });
+  assert.equal(unsafeMemory.ok, false);
+  assert.equal(unsafeMemory.error.code, 'unsafe_read');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+
+  const readFail = makeHarness({ mode: 'reg-error' });
+  const openFail = await readFail.call('debug.session', OPEN_ARGS);
+  assert.equal(openFail.ok, true, JSON.stringify(openFail));
+  const failSession = openFail.value.session.sessionId;
+  const failGeneration = openFail.value.session.generation;
+  const failedRead = await readFail.call('debug.control', {
+    action: 'capture', sessionId: failSession, generation: failGeneration, requestId: 'read-fail',
+    include: [{ kind: 'registers', names: ['pc', 'ps'] }],
+  });
+  assert.equal(failedRead.ok, false);
+  assert.notEqual(failedRead.ok, true);
+  assert.match(readFail.created[0].adapter.output().stderr, /cmd halt/);
+  assert.match(readFail.created[0].adapter.output().stderr, /cmd resume/, '读取失败仍走恢复清理');
+  assert.equal(failedRead.capture, 'failed');
+  assert.equal(failedRead.restore, 'resumed');
+  await readFail.call('debug.session', { action: 'close', sessionId: failSession, generation: failGeneration });
+  await readFail.debugTools.dispose();
+
+  const busy = makeHarness({ mode: 'hang-read' });
+  const openBusy = await busy.call('debug.session', OPEN_ARGS);
+  assert.equal(openBusy.ok, true, JSON.stringify(openBusy));
+  const busySession = openBusy.value.session.sessionId;
+  const busyGeneration = openBusy.value.session.generation;
+  const controller = new AbortController();
+  const inFlight = busy.call('debug.control', {
+    action: 'capture', sessionId: busySession, generation: busyGeneration, requestId: 'in-flight', include,
+  }, { signal: controller.signal });
+  await until(async () => /cmd reg pc/.test(busy.created[0].adapter.output().stderr), 'in-flight capture read');
+  const busyReply = await busy.call('debug.control', {
+    action: 'breakpoint_set', sessionId: busySession, generation: busyGeneration, requestId: 'concurrent-bp',
+    address: '0x42000000', length: 4, type: 'hw',
+  });
+  assert.equal(busyReply.ok, false);
+  assert.ok(['busy', 'invalid_argument'].includes(busyReply.error.code), JSON.stringify(busyReply.error));
+  controller.abort();
+  await inFlight;
+  await busy.call('debug.session', { action: 'close', sessionId: busySession, generation: busyGeneration });
+  await busy.debugTools.dispose();
+});
+
+async function until(predicate, label, timeoutMs = 3000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await predicate()) return true;
+    await new Promise((done) => { setTimeout(done, 10); });
+  }
+  throw new Error(`timeout waiting for ${label}`);
+}

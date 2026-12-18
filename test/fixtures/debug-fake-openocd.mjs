@@ -99,6 +99,10 @@ function scheduleExamination() {
 }
 
 let halted = false;
+let currentTarget = 'esp32s3.cpu1';
+let pcValue = process.env.FAKE_OPENOCD_PC ?? '0x42015a2b';
+const breakpoints = new Set();
+const watchpoints = new Map();
 let grandchild = null;
 if (mode === 'child') {
   grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
@@ -191,6 +195,13 @@ function evaluateSet(branch, variables) {
 
 /** 执行内层命令，返回 {ok,value|error}；挂起模式返回永不 resolve 的 Promise。 */
 async function executeCommand(inner) {
+  const cpu0 = currentTarget === 'esp32s3.cpu0';
+  const targetsTable = () => [
+    '    TargetName         Type       Endian TapName            State       ',
+    '--  ------------------ ---------- ------ ------------------ ------------',
+    ` 0${currentTarget === 'esp32s3.cpu0' ? '*' : ' '} esp32s3.cpu0       esp32s3    little esp32s3.cpu0       ${halted ? 'halted' : 'running'}`,
+    ` 1${currentTarget === 'esp32s3.cpu1' ? '*' : ' '} esp32s3.cpu1       esp32s3    little esp32s3.cpu1       ${halted ? 'halted' : 'running'}`,
+  ].join('\n');
   if (inner === 'targets') {
     await examinedPromise;
     if (connectLogged !== true) {
@@ -199,53 +210,128 @@ async function executeCommand(inner) {
       else printConnectLogs();
     }
     if (mode === 'oversize') return { ok: true, value: 'x'.repeat(70 * 1024) };
-    return { ok: true, value: 'esp32s3.cpu0 esp32s3.cpu1' };
+    return { ok: true, value: targetsTable() };
   }
   if (inner === 'targets esp32s3.cpu0') {
     await examinedPromise;
-    return { ok: true, value: 'esp32s3.cpu0' };
+    currentTarget = 'esp32s3.cpu0';
+    return { ok: true, value: '' };
   }
-  if (inner === 'target-state esp32s3.cpu0') {
+  if (inner === 'esp32s3.cpu0 curstate') {
     if (mode === 'state-unknown') return { ok: true, value: 'unknown' };
     return { ok: true, value: halted ? 'halted' : 'running' };
   }
-  if (inner.startsWith('read-memory ')) {
-    if (!halted) return { ok: false, error: 'Target not halted' };
-    const [, address, lengthText] = /^read-memory (0x[0-9a-fA-F]+) (\d+)$/.exec(inner) ?? [];
-    const length = Number(lengthText);
-    if (address === undefined || !Number.isInteger(length) || length <= 0) {
-      return { ok: false, error: 'invalid read-memory arguments' };
+  if (inner.startsWith('read_memory ')) {
+    if (!cpu0 || !halted) return { ok: false, error: 'Target not halted' };
+    if (mode === 'hang-read') return new Promise(() => {});
+    const [, address, widthText, countText] = /^read_memory (0x[0-9a-fA-F]+) (\d+) (\d+)$/.exec(inner) ?? [];
+    const width = Number(widthText);
+    const count = Number(countText);
+    if (address === undefined || width !== 32 || !Number.isInteger(count) || count <= 0) {
+      return { ok: false, error: 'invalid read_memory arguments' };
     }
     // 合成数据只用于测试夹具：按字返回可预测的地址派生值，不读真实内存。
     const base = Number.parseInt(address.slice(2), 16);
     const words = [];
-    for (let offset = 0; offset < length; offset += 4) {
-      words.push(`0x${((base + offset) >>> 0).toString(16).padStart(8, '0')}`);
+    for (let index = 0; index < count; index += 1) {
+      words.push(`0x${((base + index * 4) >>> 0).toString(16).padStart(8, '0')}`);
     }
     return { ok: true, value: words.join(' ') };
   }
   if (inner === 'halt') {
+    if (!cpu0) return { ok: false, error: '' };
     if (mode === 'hang-halt') return new Promise(() => {});
     if (mode === 'halt-error') return { ok: false, error: 'Target not examined yet' };
     if (mode === 'late-halt') await sleep(lateMs);
     halted = true;
     return { ok: true, value: '' };
   }
-  if (inner === 'reg pc' || inner === 'reg ps' || inner === 'reg a1') {
-    if (!halted) return { ok: false, error: 'Target not examined yet' };
-    if (mode === 'reg-error' && inner === 'reg ps') return { ok: false, error: 'register ps unavailable' };
-    const name = inner.slice(4);
-    const values = {
-      pc: process.env.FAKE_OPENOCD_PC ?? '0x42015a2b',
-      ps: process.env.FAKE_OPENOCD_PS ?? '0x00060920',
-      a1: process.env.FAKE_OPENOCD_A1 ?? '0x3fcdb1a0',
-    };
-    return { ok: true, value: `${name} (/32): ${values[name]}` };
-  }
   if (inner === 'resume') {
+    if (!cpu0) return { ok: false, error: '' };
     if (mode === 'hang-resume') return new Promise(() => {});
+    if (mode === 'bp-hit' && breakpoints.size > 0) {
+      halted = true;
+      pcValue = [...breakpoints][0];
+      return { ok: true, value: '' };
+    }
     halted = false;
     return { ok: true, value: '' };
+  }
+  if (inner === 'step') {
+    if (!cpu0 || !halted) return { ok: false, error: 'Target not halted' };
+    if (mode === 'step-fail') return { ok: false, error: 'step failed' };
+    const next = Number.parseInt(pcValue.slice(2), 16) + 4;
+    pcValue = `0x${(next >>> 0).toString(16)}`;
+    return { ok: true, value: '' };
+  }
+  if (inner.startsWith('reset')) {
+    const resetType = inner.trim().split(/\s+/)[1] ?? '';
+    if (!['halt', 'run', 'init'].includes(resetType)) return { ok: false, error: 'invalid reset mode' };
+    if (mode === 'reset-fail') return { ok: false, error: 'reset failed' };
+    halted = resetType !== 'run';
+    if (resetType !== 'run') pcValue = '0x40000400';
+    return { ok: true, value: '' };
+  }
+  if (inner === 'bp') {
+    if (breakpoints.size === 0) return { ok: true, value: '' };
+    return {
+      ok: true,
+      value: [...breakpoints].map((address) => `Hardware breakpoint(IVA): addr=${address}, len=0x4, num=0`).join('\n'),
+    };
+  }
+  if (inner.startsWith('bp ')) {
+    if (!cpu0) return { ok: false, error: '' };
+    if (mode === 'bp-full') return { ok: false, error: 'Can not find free hw breakpoint' };
+    const [, address, lengthText, kind] = /^bp (0x[0-9a-fA-F]+) (\d+) (\S+)$/.exec(inner) ?? [];
+    if (address === undefined || kind !== 'hw') return { ok: false, error: 'length option value not valid' };
+    if (breakpoints.has(address.toLowerCase())) return { ok: false, error: 'breakpoint already set' };
+    breakpoints.add(address.toLowerCase());
+    return { ok: true, value: `breakpoint set at ${address}` };
+  }
+  if (inner.startsWith('rbp ')) {
+    if (!cpu0) return { ok: false, error: '' };
+    const address = inner.slice(4).trim().toLowerCase();
+    if (!breakpoints.delete(address)) return { ok: false, error: `Error during removal of breakpoint at address ${address}` };
+    return { ok: true, value: '' };
+  }
+  if (inner === 'wp') {
+    if (watchpoints.size === 0) return { ok: true, value: '' };
+    return {
+      ok: true,
+      value: [...watchpoints.entries()].map(([address, info]) => `address: ${address}, len: 0x0000000${info.length}, r/w/a: ${info.access}, value: 0x00000000, mask: 0xffffffffffffffff`).join('\n'),
+    };
+  }
+  if (inner.startsWith('wp ')) {
+    if (!cpu0) return { ok: false, error: '' };
+    if (mode === 'wp-full' || watchpoints.size >= 2) return { ok: false, error: 'Hardware resource already used.' };
+    const [, address, lengthText, access] = /^wp (0x[0-9a-fA-F]+) (\d+) ([rwa])$/.exec(inner) ?? [];
+    if (address === undefined) return { ok: false, error: 'invalid watchpoint arguments' };
+    watchpoints.set(address.toLowerCase(), { length: Number(lengthText), access });
+    return { ok: true, value: '' };
+  }
+  if (inner.startsWith('rwp ')) {
+    if (!cpu0) return { ok: false, error: '' };
+    const address = inner.slice(4).trim().toLowerCase();
+    if (!watchpoints.delete(address)) return { ok: false, error: `Error during removal of watchpoint at address ${address}` };
+    return { ok: true, value: '' };
+  }
+  if (inner.startsWith('reg ')) {
+    if (!cpu0 || !halted) return { ok: false, error: 'Target not examined yet' };
+    if (mode === 'reg-error' && inner === 'reg ps') return { ok: false, error: 'register ps unavailable' };
+    if (mode === 'hang-read' && inner === 'reg pc') return new Promise(() => {});
+    const name = inner.slice(4);
+    const values = {
+      pc: pcValue,
+      ps: process.env.FAKE_OPENOCD_PS ?? '0x00060920',
+      a1: process.env.FAKE_OPENOCD_A1 ?? '0x3fcdb1a0',
+      a0: '0x82012883',
+      a15: '0x00fdfefb',
+      epc1: '0x42015210',
+      exccause: '0x00000000',
+      excvaddr: '0x00000000',
+    };
+    if (!Object.hasOwn(values, name)) return { ok: false, error: `register ${name} not found in current target` };
+    return { ok: true, value: `${name} (/32): ${values[name]}` };
   }
   return { ok: false, error: `invalid command name "${inner}"` };
 }
@@ -269,6 +355,11 @@ async function handle(script, socket) {
   if (mode === 'malformed-reg' && inner === 'reg pc') {
     // 故意注入畸形响应，验证适配器对非前缀响应的处理；不伪装成正常包装结果。
     writeRaw(socket, 'garbage-not-a-prefix');
+    return;
+  }
+  if (mode === 'disconnect-on-read' && (inner.startsWith('reg ') || inner.startsWith('read_memory '))) {
+    socket.destroy();
+    setTimeout(() => process.exit(3), 20);
     return;
   }
   const result = await executeCommand(inner);

@@ -85,6 +85,9 @@ export const DEBUG_LIMITS = Object.freeze({
   planTtlMs: 5 * 60 * 1000,
   requestCacheSize: 64,
   closedSessionCacheSize: 16,
+  maxStopEvents: 32,
+  maxBreakpointsOwned: 16,
+  maxWatchpointsOwned: 8,
 });
 
 /** 可读内存区：只声明 S3 内部 SRAM；未知 MMIO 一律 `unsafe_read`。 */

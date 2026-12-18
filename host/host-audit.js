@@ -135,7 +135,7 @@ export const HOST_AUDIT_DETAIL_KEYS = Object.freeze(['rule', 'usage', 'command',
  */
 export const INTERNAL_AUDIT_DETAIL_KEYS = Object.freeze(['deviceId', 'endpointId', 'runId', 'binding']);
 /** v2.0 五工具的审计明细键：只放不透明 id、核号、阶段与原因，不放参数值/数据内容。 */
-export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze(['snapshotId', 'stopId', 'core', 'stage', 'requestId']);
+export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze(['snapshotId', 'stopId', 'core', 'stage', 'requestId', 'grantId', 'grantResult', 'elfRef', 'resetType', 'operationId']);
 
 /** 某个动作能写的 `details` 键：公开动作只有 §6 那 6 个，内部动作再并上批次 1 的 4 个。 */
 function detailKeysFor(action) {

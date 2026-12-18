@@ -70,14 +70,14 @@ const TOOL_PARAMETERS = {
     'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
     'sessionId', 'generation', 'refresh', 'onClose', 'reason',
   ],
-  debug_inspect: ['project', 'action', 'snapshotId', 'sessionId', 'generation', 'live', 'items'],
+  debug_inspect: ['project', 'action', 'snapshotId', 'sessionId', 'generation', 'live', 'grantRef', 'items'],
   debug_control: [
     'project', 'action', 'requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include',
     'resume', 'grantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'planId', 'address',
-    'length', 'kind', 'type',
+    'length', 'width', 'kind', 'type', 'resetType', 'level', 'access', 'handle',
   ],
   debug_trace: [
-    'project', 'action', 'requestId', 'sessionId', 'generation', 'source', 'streamRef', 'filter',
+    'project', 'action', 'requestId', 'grantRef', 'sessionId', 'generation', 'source', 'streamRef', 'filter',
     'durationMs', 'maxEvents', 'intervalMs', 'traceId', 'after', 'limit',
   ],
   debug_experiment: [

@@ -131,7 +131,7 @@ function parseRegister(raw, name) {
   return value === null ? null : { name, value: value.toLowerCase(), raw: text.slice(0, 128) };
 }
 
-/** `target-state` 的三种合法读数；其它文本一律 unknown，不猜。 */
+/** `esp32s3.cpu0 curstate` 的读数；其它文本一律 unknown，不猜。 */
 function parseTargetState(raw) {
   const text = String(raw ?? '').trim().toLowerCase();
   if (/\bhalted\b|\bstopped\b/.test(text)) return 'halted';
@@ -139,11 +139,65 @@ function parseTargetState(raw) {
   return 'unknown';
 }
 
-/** 读内存的回包按 0x 词法拆；长度不合约按畸形处理，交给调用方报 unknown。 */
+/**
+ * OpenOCD 的 `targets` 在真实板上返回表格（TargetName/Type/Endian/TapName/State），
+ * 假工具可以返回裸名字。两种形状都归一成干净的名字数组，避免把表头当目标名。
+ */
+function parseTargetsOutput(raw) {
+  const text = String(raw ?? '');
+  const names = [];
+  const states = {};
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\*?\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$/.exec(line);
+    if (match === null) continue;
+    names.push(match[2]);
+    states[match[2]] = parseTargetState(match[6]);
+  }
+  if (names.length > 0) return { names, states };
+  const bare = text.trim().split(/\s+/).filter(Boolean);
+  return { names: bare, states };
+}
+
+/** `read_memory <addr> 32 <count>` 的回包按 0x 词法拆；长度不合约按畸形处理。 */
 function parseMemoryWords(raw, expectedBytes) {
   const words = [...String(raw ?? '').matchAll(/0x[0-9a-fA-F]+/g)].map((match) => match[0].toLowerCase());
   if (words.length * 4 < expectedBytes) return null;
   return words;
+}
+
+/** `bp` / `wp` 列表里的地址（真实 OpenOCD 的输出格式见 Phase 2A 证据）。 */
+function parseAddressList(raw, pattern) {
+  const addresses = [];
+  for (const line of String(raw ?? '').split(/\r?\n/)) {
+    const match = pattern.exec(line);
+    if (match !== null) addresses.push(match[1].toLowerCase());
+  }
+  return addresses;
+}
+
+const BP_ADDRESS_PATTERN = /addr=(0x[0-9a-fA-F]+)/;
+const WP_ADDRESS_PATTERN = /address:\s*(0x[0-9a-fA-F]+)/;
+
+/** OpenOCD Tcl 错误里的资源/重复语义映射到既有 device/*；其它错误保持 unknown。 */
+function debugCommandFailure(reply, { address = null, kind = 'command' } = {}) {
+  const details = reply?.error?.details ?? {};
+  const text = String(details.tclError ?? reply?.error?.message ?? '');
+  if (/no free|Can not find free|Hardware resource already used|resource/i.test(text)) {
+    return failure('device/busy', `OpenOCD ${kind} 资源不足：${text.slice(0, 200)}`, {
+      details: { ...details, reason: 'no-free-slot', address },
+    });
+  }
+  if (/already set|already configured/i.test(text)) {
+    return failure('device/busy', `OpenOCD ${kind} 已存在：${text.slice(0, 200)}`, {
+      details: { ...details, reason: `${kind}-exists`, address },
+    });
+  }
+  if (/no (breakpoint|watchpoint) at address|not found/i.test(text)) {
+    return failure('device/not-found', `OpenOCD 没有可移除的 ${kind}：${text.slice(0, 200)}`, {
+      details: { ...details, reason: `${kind}-not-found`, address },
+    });
+  }
+  return reply;
 }
 
 /**
@@ -873,7 +927,8 @@ export function createOpenOcdAdapter({
       await closeNow();
       return result;
     }
-    const list = String(targets.value ?? '').trim().split(/\s+/).filter(Boolean);
+    const parsedTargets = parseTargetsOutput(targets.value);
+    const list = parsedTargets.names;
     if (!list.includes(DEBUG_OPENOCD_CPU0)) {
       await closeNow();
       return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
@@ -931,7 +986,7 @@ export function createOpenOcdAdapter({
   async function statusImpl({ operationId, signal, timeoutMs }) {
     const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
     if (targets.ok !== true) return targets;
-    const list = String(targets.value ?? '').trim().split(/\s+/).filter(Boolean);
+    const list = parseTargetsOutput(targets.value).names;
     if (!list.includes(DEBUG_OPENOCD_CPU0)) {
       return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
         details: { reason: 'cpu0-target-missing', targets: list },
@@ -940,9 +995,16 @@ export function createOpenOcdAdapter({
     return { ok: true, value: { targets: list, cpu0Reachable: true } };
   }
 
-  /** 目标状态查询；读不到就回 unknown，绝不把“没读到”当成 running。 */
+  /** 选中 CPU0：真实 OpenOCD 的默认 target 可能是 cpu1，halt/reg/read_memory 都作用于当前 target。 */
+  async function selectCpu0({ operationId, signal, timeoutMs }) {
+    const selected = await sendCommand(`targets ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
+    if (selected.ok !== true) return selected;
+    return null;
+  }
+
+  /** 目标状态查询（真实 Tcl：`esp32s3.cpu0 curstate`）；读不到就回 unknown，不猜。 */
   async function targetStateOf({ operationId, signal, timeoutMs }) {
-    const reply = await sendCommand(`target-state ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
+    const reply = await sendCommand(`${DEBUG_OPENOCD_CPU0} curstate`, { operationId, signal, timeoutMs });
     if (reply.ok !== true) {
       return { ok: false, state: 'unknown', reply };
     }
@@ -962,7 +1024,7 @@ export function createOpenOcdAdapter({
   async function stateImpl({ operationId, signal, timeoutMs }) {
     const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
     if (targets.ok !== true) return targets;
-    const list = String(targets.value ?? '').trim().split(/\s+/).filter(Boolean);
+    const list = parseTargetsOutput(targets.value).names;
     if (!list.includes(DEBUG_OPENOCD_CPU0)) {
       return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
         details: { reason: 'cpu0-target-missing', targets: list },
@@ -970,12 +1032,23 @@ export function createOpenOcdAdapter({
     }
     const current = await targetStateOf({ operationId, signal, timeoutMs });
     if (current.ok !== true) return current.reply;
+    let pc = null;
+    if (current.state === 'halted') {
+      const reply = await sendCommand('reg pc', { operationId, signal, timeoutMs });
+      if (reply.ok === true) {
+        const parsed = parseRegister(reply.value, 'pc');
+        if (parsed !== null) pc = parsed.value;
+      }
+    }
     return {
       ok: true,
       value: {
         source: DEBUG_OPENOCD_SOURCE,
         cores: [
-          coreEvidence(current.state, current.state === 'unknown' ? { reason: 'target-state-unreadable' } : {}),
+          coreEvidence(current.state, {
+            ...current.state === 'unknown' ? { reason: 'target-state-unreadable' } : {},
+            ...pc === null ? {} : { pc },
+          }),
           coreEvidence('unknown', {
             core: 1,
             target: 'esp32s3.cpu1',
@@ -990,10 +1063,12 @@ export function createOpenOcdAdapter({
 
   /** 有界读一段内存；只读适配器，不 halt、不 resume。 */
   async function readMemoryBlock({ address, length, operationId, signal, timeoutMs }) {
-    const reply = await sendCommand(`read-memory ${address} ${length}`, { operationId, signal, timeoutMs });
+    // 真实 OpenOCD Tcl：`read_memory <address> <width_bits> <count>`；内存读取按 32 位字。
+    const count = Math.floor(length / 4);
+    const reply = await sendCommand(`read_memory ${address} 32 ${count}`, { operationId, signal, timeoutMs });
     if (reply.ok !== true) return { ok: false, failure: reply };
     const words = parseMemoryWords(reply.value, length);
-    if (words === null) {
+    if (words === null || words.length < count) {
       return {
         ok: false,
         failure: failure('device/outcome-unknown', `OpenOCD 返回的内存块 ${address} 长度不足`, {
@@ -1001,7 +1076,17 @@ export function createOpenOcdAdapter({
         }),
       };
     }
-    return { ok: true, block: { kind: 'memory', address, length, endian: 'little', values: words } };
+    const trimmed = words.slice(0, count);
+    // 附带小端字节串，inspect 侧按字节序返回有效长度；words 仍是原始 32 位值。
+    const bytes = [];
+    for (const word of trimmed) {
+      const value = Number.parseInt(word.slice(2), 16);
+      bytes.push(`0x${(value & 0xff).toString(16).padStart(2, '0')}`);
+      bytes.push(`0x${((value >>> 8) & 0xff).toString(16).padStart(2, '0')}`);
+      bytes.push(`0x${((value >>> 16) & 0xff).toString(16).padStart(2, '0')}`);
+      bytes.push(`0x${((value >>> 24) & 0xff).toString(16).padStart(2, '0')}`);
+    }
+    return { ok: true, block: { kind: 'memory', address, length, endian: 'little', values: trimmed, bytes } };
   }
 
   /**
@@ -1024,6 +1109,15 @@ export function createOpenOcdAdapter({
     const pauseBudgetMs = Number.isInteger(params.pauseBudgetMs) ? params.pauseBudgetMs : 1500;
     const startedAt = now();
     const deadline = startedAt + Math.max(50, pauseBudgetMs);
+
+    // 真实 OpenOCD 默认 target 可能是 cpu1；先选中 cpu0，后续 halt/reg/read_memory 才作用于 cpu0。
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) {
+      return {
+        ...selected,
+        error: { ...selected.error, details: { ...(selected.error?.details ?? {}), stage: 'precheck', capture: 'not_started' } },
+      };
+    }
 
     // ① 预检：原状态读不到就拒绝自动暂停；这是 v2.0 “原状态未知不得自动恢复”的起点。
     const beforeState = await targetStateOf({ operationId, signal, timeoutMs });
@@ -1221,6 +1315,8 @@ export function createOpenOcdAdapter({
 
   /** 实时读：只在确认已停的核上执行；运行核返回 needs-halt，不隐式暂停。 */
   async function liveReadImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
     const state = await targetStateOf({ operationId, signal, timeoutMs });
     if (state.ok !== true) return state.reply;
     if (state.state !== 'halted') {
@@ -1291,6 +1387,8 @@ export function createOpenOcdAdapter({
 
   /** 手动 halt：只改执行状态，不生成 snapshot；调用方负责 stopId 归属。 */
   async function haltImpl({ operationId, signal, timeoutMs }) {
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
     const state = await targetStateOf({ operationId, signal, timeoutMs });
     if (state.ok !== true) return state.reply;
     if (state.state === 'halted') return { ok: true, value: { changed: false, alreadyHalted: true, state: 'halted' } };
@@ -1309,6 +1407,8 @@ export function createOpenOcdAdapter({
 
   /** 手动 resume：先读回，只有确认已停才恢复；原状态未知不盲目恢复。 */
   async function resumeImpl({ operationId, signal, timeoutMs }) {
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
     const state = await targetStateOf({ operationId, signal, timeoutMs });
     if (state.ok !== true) return state.reply;
     if (state.state === 'running') return { ok: true, value: { changed: false, alreadyRunning: true, state: 'running' } };
@@ -1323,7 +1423,26 @@ export function createOpenOcdAdapter({
       return resume;
     }
     const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
-    if (verify.ok !== true || verify.state !== 'running') {
+    if (verify.ok !== true) {
+      targetStateUnknown = true;
+      return failure('device/outcome-unknown', 'resume 后未能读回状态', {
+        details: { reason: 'resume-unconfirmed', stage: 'verify_resume' },
+      });
+    }
+    if (verify.state === 'halted') {
+      // 断点/观察点命中会让 resume 后立即 halted；读回 pc 交给服务层匹配自有断点。
+      let pc = null;
+      const pcReply = await sendCommand('reg pc', { operationId, signal: null, timeoutMs });
+      if (pcReply.ok === true) {
+        const parsed = parseRegister(pcReply.value, 'pc');
+        if (parsed !== null) pc = parsed.value;
+      }
+      return {
+        ok: true,
+        value: { changed: true, alreadyRunning: false, state: 'halted', halted: true, pc },
+      };
+    }
+    if (verify.state !== 'running') {
       targetStateUnknown = true;
       return failure('device/outcome-unknown', 'resume 后未能读回 running', {
         details: { reason: 'resume-unconfirmed', stage: 'verify_resume' },
@@ -1332,6 +1451,203 @@ export function createOpenOcdAdapter({
     return { ok: true, value: { changed: true, alreadyRunning: false, state: 'running' } };
   }
 
+
+  /** 指令级 step：只允许已停核；真实 Tcl `step`，前后各读一次 pc。 */
+  async function stepImpl({ operationId, signal, timeoutMs }) {
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
+    const state = await targetStateOf({ operationId, signal, timeoutMs });
+    if (state.ok !== true) return state.reply;
+    if (state.state !== 'halted') {
+      return failure('device/unsupported', '目标未确认停止，step 拒绝隐式暂停', {
+        details: { reason: state.state === 'running' ? 'needs-halt' : 'state-unknown', stage: 'precheck', before: state.state },
+      });
+    }
+    const readPc = async () => {
+      const reply = await sendCommand('reg pc', { operationId, signal, timeoutMs });
+      if (reply.ok !== true) return { ok: false, reply };
+      const parsed = parseRegister(reply.value, 'pc');
+      return parsed === null ? { ok: false, reply: failure('device/outcome-unknown', 'pc 无法解析', { details: { reason: 'register-malformed', register: 'pc' } }) } : { ok: true, pc: parsed.value };
+    };
+    const before = await readPc();
+    if (before.ok !== true) return before.reply;
+    const stepped = await sendCommand('step', { operationId, signal, timeoutMs });
+    if (stepped.ok !== true) return stepped;
+    const afterState = await targetStateOf({ operationId, signal: null, timeoutMs });
+    const after = await readPc();
+    if (afterState.ok !== true || afterState.state !== 'halted') {
+      targetStateUnknown = true;
+      return failure('device/outcome-unknown', 'step 后未读回 halted', {
+        details: { reason: 'step-unconfirmed', stage: 'verify_step', after: afterState.ok === true ? afterState.state : 'unknown' },
+      });
+    }
+    if (after.ok !== true) return after.reply;
+    return {
+      ok: true,
+      value: {
+        core: 0,
+        stepLevel: 'instruction',
+        beforePc: before.pc,
+        afterPc: after.pc,
+        changed: before.pc !== after.pc,
+        state: 'halted',
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  /** reset：真实 Tcl `reset <halt|run|init>`；不写 Flash/内存数据。 */
+  async function resetImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const resetType = typeof params.resetType === 'string' ? params.resetType : '';
+    if (!['halt', 'run', 'init'].includes(resetType)) {
+      return failure('session/validation-failed', `不支持的 resetType ${resetType}`, {
+        details: { reason: 'reset-type-unsupported', stage: 'preflight' },
+      });
+    }
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
+    const reset = await sendCommand(`reset ${resetType}`, { operationId, signal, timeoutMs });
+    if (reset.ok !== true) {
+      targetStateUnknown = true;
+      return reset;
+    }
+    const state = await targetStateOf({ operationId, signal: null, timeoutMs });
+    if (state.ok !== true) {
+      targetStateUnknown = true;
+      return state.reply;
+    }
+    let pc = null;
+    if (state.state === 'halted') {
+      const reply = await sendCommand('reg pc', { operationId, signal: null, timeoutMs });
+      if (reply.ok === true) {
+        const parsed = parseRegister(reply.value, 'pc');
+        if (parsed !== null) pc = parsed.value;
+      }
+    }
+    const table = await sendCommand('targets', { operationId, signal: null, timeoutMs });
+    const targets = table.ok === true ? parseTargetsOutput(table.value) : { names: [], states: {} };
+    return {
+      ok: true,
+      value: {
+        core: 0,
+        resetType,
+        state: state.state,
+        pc,
+        targets: targets.names,
+        observedTargetStates: targets.states,
+        targetStateUnknown,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  async function listDebugRegisters({ kind, operationId, signal, timeoutMs }) {
+    const command = kind === 'watchpoint' ? 'wp' : 'bp';
+    const reply = await sendCommand(command, { operationId, signal, timeoutMs });
+    if (reply.ok !== true) return { ok: false, reply };
+    const addresses = parseAddressList(reply.value, kind === 'watchpoint' ? WP_ADDRESS_PATTERN : BP_ADDRESS_PATTERN);
+    return { ok: true, addresses };
+  }
+
+  async function breakpointSetImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const address = typeof params.address === 'string' ? params.address.toLowerCase() : '';
+    const length = Number.isInteger(params.length) ? params.length : 4;
+    if (params.type !== undefined && params.type !== 'hw') {
+      return failure('device/unsupported', '只允许硬件断点；软件断点会改写内存数据', {
+        details: { reason: 'software-breakpoint-not-allowed', stage: 'preflight' },
+      });
+    }
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
+    const reply = await sendCommand(`bp ${address} ${length} hw`, { operationId, signal, timeoutMs });
+    if (reply.ok !== true) return debugCommandFailure(reply, { address, kind: 'breakpoint' });
+    const listed = await listDebugRegisters({ kind: 'breakpoint', operationId, signal, timeoutMs });
+    return {
+      ok: true,
+      value: {
+        kind: 'breakpoint',
+        address,
+        length,
+        type: 'hw',
+        listed: listed.ok === true ? listed.addresses.includes(address) : null,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  async function breakpointRemoveImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const address = typeof params.address === 'string' ? params.address.toLowerCase() : '';
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
+    const reply = await sendCommand(`rbp ${address}`, { operationId, signal, timeoutMs });
+    if (reply.ok !== true) return debugCommandFailure(reply, { address, kind: 'breakpoint' });
+    const listed = await listDebugRegisters({ kind: 'breakpoint', operationId, signal, timeoutMs });
+    return {
+      ok: true,
+      value: {
+        kind: 'breakpoint',
+        address,
+        removed: true,
+        stillListed: listed.ok === true ? listed.addresses.includes(address) : null,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  async function watchpointSetImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const address = typeof params.address === 'string' ? params.address.toLowerCase() : '';
+    const length = Number.isInteger(params.length) ? params.length : 4;
+    const access = typeof params.access === 'string' ? params.access : 'w';
+    if (!['r', 'w', 'a'].includes(access)) {
+      return failure('session/validation-failed', `不支持的 watchpoint access ${access}`, {
+        details: { reason: 'watchpoint-access-unsupported', stage: 'preflight' },
+      });
+    }
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
+    const reply = await sendCommand(`wp ${address} ${length} ${access}`, { operationId, signal, timeoutMs });
+    if (reply.ok !== true) {
+      const mapped = debugCommandFailure(reply, { address, kind: 'watchpoint' });
+      // 真实 OpenOCD 在硬件槽耗尽时可能返回空 Tcl 错误；按资源不足处理并保留日志尾巴。
+      if (mapped === reply) {
+        return failure('device/busy', 'OpenOCD watchpoint 设置失败（可能无可用硬件槽）', {
+          details: { ...(reply.error?.details ?? {}), reason: 'no-free-slot', address, kind: 'watchpoint' },
+        });
+      }
+      return mapped;
+    }
+    const listed = await listDebugRegisters({ kind: 'watchpoint', operationId, signal, timeoutMs });
+    return {
+      ok: true,
+      value: {
+        kind: 'watchpoint',
+        address,
+        length,
+        access,
+        listed: listed.ok === true ? listed.addresses.includes(address) : null,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  async function watchpointRemoveImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const address = typeof params.address === 'string' ? params.address.toLowerCase() : '';
+    const selected = await selectCpu0({ operationId, signal, timeoutMs });
+    if (selected !== null) return selected;
+    const reply = await sendCommand(`rwp ${address}`, { operationId, signal, timeoutMs });
+    if (reply.ok !== true) return debugCommandFailure(reply, { address, kind: 'watchpoint' });
+    const listed = await listDebugRegisters({ kind: 'watchpoint', operationId, signal, timeoutMs });
+    return {
+      ok: true,
+      value: {
+        kind: 'watchpoint',
+        address,
+        removed: true,
+        stillListed: listed.ok === true ? listed.addresses.includes(address) : null,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
 
   async function probeImpl({ operationId, signal, timeoutMs }) {
     const selected = await sendCommand(`targets ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
@@ -1468,7 +1784,10 @@ export function createOpenOcdAdapter({
     const operationIdOf = typeof operationId === 'string' && operationId !== ''
       ? operationId
       : typeof id === 'string' && id !== '' ? id : undefined;
-    const METHODS = ['open', 'status', 'state', 'probe', 'capture', 'live-read', 'halt', 'resume'];
+    const METHODS = [
+      'open', 'status', 'state', 'probe', 'capture', 'live-read', 'halt', 'resume',
+      'step', 'reset', 'breakpoint-set', 'breakpoint-remove', 'watchpoint-set', 'watchpoint-remove',
+    ];
     if (!METHODS.includes(name)) {
       return Promise.resolve(failure('session/validation-failed', `未知 OpenOCD 调试方法 ${name}`, {
         details: { reason: 'unknown-method', method: name },
@@ -1491,6 +1810,12 @@ export function createOpenOcdAdapter({
       if (name === 'live-read') return liveReadImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'halt') return haltImpl({ operationId: operationIdOf, signal, timeoutMs });
       if (name === 'resume') return resumeImpl({ operationId: operationIdOf, signal, timeoutMs });
+      if (name === 'step') return stepImpl({ operationId: operationIdOf, signal, timeoutMs });
+      if (name === 'reset') return resetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      if (name === 'breakpoint-set') return breakpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      if (name === 'breakpoint-remove') return breakpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      if (name === 'watchpoint-set') return watchpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      if (name === 'watchpoint-remove') return watchpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       return probeImpl({ operationId: operationIdOf, signal, timeoutMs });
     });
   }

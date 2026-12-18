@@ -87,7 +87,7 @@ const SERIAL_WAIT_DESCRIPTION = 'Wait for presence (online/offline/ambiguous/sus
 
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
 const SERIAL_FLASH_DESCRIPTION = 'Download firmware to an ESP32 through the shared session: probe, plan, flash one '
-  + 'raw .bin at an explicit offset (flash to COM19 at 0x10000), or erase. verify defaults true; verify:false passes '
+  + 'raw .bin at an explicit offset (flash to COM19 at 0x10000). verify defaults true; verify:false passes '
   + '--no-verify. esptool output uses the same log; the session suspends while esptool runs and resumes afterwards '
   + "with esptool's default reset. Example: serial_flash({project:\"demo\",action:\"plan\",firmwarePath:\"app.bin\","
   + 'offset:"0x10000"}) → {ok,action,port,verify}.';
@@ -299,11 +299,11 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_session',
-    description: 'Manage the debug session: probes (read-only enumeration; never starts OpenOCD or opens '
-      + 'serial), open (explicit; deviceRef/probeRef/profileRef/requestId), state (cached; refresh:true re-reads the '
-      + 'link), capabilities (hardware/driver/device/callable), close (idempotent cleanup; manual pause is not '
-      + 'auto-resumed). Real debug is off by default; open returns unsupported without a process. Reuse '
-      + 'sessionId+generation. Example: debug_session({project:"demo",action:"probes"}) → {ok,probes}.',
+    description: 'Manage the debug session: probes (read-only enumeration), open (explicit; deviceRef/probeRef/'
+      + 'profileRef/requestId/elfRef), state (cached; refresh:true re-reads), capabilities (four dimensions and '
+      + 'hardware slots), close (idempotent; removes own breakpoints/watchpoints; manual pause not auto-resumed). '
+      + 'Off by default; open returns unsupported without a process. Example: '
+      + 'debug_session({project:"demo",action:"probes"}) → {ok,probes}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -325,10 +325,10 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_inspect',
-    description: 'Read evidence by snapshotId, or live by sessionId+generation. items are '
-      + 'registers/memory/stack/fault/variable/tasks. Snapshot reads never touch hardware; missing items return '
-      + 'not_captured; expired returns expired. Live reads need a verified halted core and never pause/reset/connect. '
-      + 'Bad memory or side-effect registers return unsafe_read. Example: '
+    description: 'Read evidence by snapshotId, or live by sessionId+generation with grantRef action=inspect. items are '
+      + 'registers/memory/stack/fault/variable/tasks. Snapshot reads never touch hardware; missing items are '
+      + 'not_captured; variables/tasks need an ELF captured with the snapshot and are marked verified:false until '
+      + 'proven. Live reads need a verified halted core. Example: '
       + 'debug_inspect({project:"demo",action:"read",snapshotId:"snap-1",items:[{kind:"registers",names:["pc"]}]}) → '
       + '{ok,items}.',
     inputSchema: withProject({
@@ -339,6 +339,7 @@ const TOOL_DEFINITIONS = [
         sessionId: sessionIdSchema,
         generation: { type: 'integer' },
         live: { type: 'boolean' },
+        grantRef: { type: 'string' },
         items: { type: 'array' },
       },
       required: ['action', 'items'],
@@ -346,12 +347,11 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_control',
-    description: 'Change execution state and capture one snapshot. capture: preflight, record original state, halt '
-      + 'only if confirmed running and allowed, capture within the pause budget, resume only the core this call '
-      + 'halted in the same stop, then read back; a failed resume is top-level restore_failed with snapshotId. '
-      + 'Needs requestId; takes ids/core/include/grantRef. halt/resume are CPU0 '
-      + 'only. reset/step/breakpoints/watchpoints need their own grantRef and currently return unsupported without '
-      + 'hardware. plan computes impact only. Example: '
+    description: 'Change execution state. capture preflights, records the original state, halts only '
+      + 'if running and allowed, captures within the pause budget, resumes only this call halted core; a failed resume is top-level restore_failed. Every state-changing action needs requestId and an '
+      + 'action-scoped grantRef. reset uses resetType halt|run|init; step is instruction-level (source without DWARF '
+      + 'is unsupported); breakpoint/watchpoint set/remove use hardware slots only and never write memory. plan is '
+      + 'pure. Example: '
       + 'debug_control({project:"demo",action:"plan",sessionId:"dbg-1",generation:1}) → {ok,planId}.',
     inputSchema: withProject({
       type: 'object',
@@ -373,26 +373,31 @@ const TOOL_DEFINITIONS = [
         planId: { type: 'string' },
         address: { type: 'string' },
         length: { type: 'integer' },
+        width: { type: 'integer' },
         kind: { type: 'string' },
         type: { type: 'string' },
+        resetType: { type: 'string' },
+        level: { type: 'string' },
+        access: { type: 'string' },
+        handle: { type: 'string' },
       },
       required: ['action'],
     }),
   },
   {
     name: 'debug_trace',
-    description: 'Continuous observation from a real source. start needs sessionId/generation, '
-      + 'source:"serial_event", streamRef (existing serial session id), optional filter.contains, durationMs and '
-      + 'maxEvents; bounded RX ring. read(traceId,after,limit) returns later events, '
-      + 'next cursor, retained range and gaps. status reports produced/retained/overwritten/filtered/source-lost; '
-      + 'stop is idempotent and saved events stay readable. Host logs are never hardware trace. Example: '
-      + 'debug_trace({project:"demo",action:"start",sessionId:"dbg-1",generation:1,requestId:"q8",'
+    description: 'Real-source observation. start needs sessionId/generation, grantRef action=trace, '
+      + 'source:"serial_event", streamRef, filter.contains, durationMs and maxEvents; bounded RX ring. '
+      + 'read(traceId,after,limit) returns later events, next cursor, range and gaps; status reports retained/'
+      + 'overwritten/filtered/source-lost; stop is idempotent. Host logs are never hardware trace. Example: '
+      + 'debug_trace({project:"demo",action:"start",sessionId:"dbg-1",generation:1,requestId:"q8",grantRef:"g1",'
       + 'source:"serial_event",streamRef:"s1"}) → {ok,traceId}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_trace] },
         requestId: { type: 'string' },
+        grantRef: { type: 'string' },
         sessionId: sessionIdSchema,
         generation: { type: 'integer' },
         source: { type: 'string' },
@@ -410,14 +415,14 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_experiment',
-    description: 'Plan reproducible experiments. plan normalizes trigger/collect/compare/repeat/timeout and returns '
-      + 'fingerprint and expiry; it rejects scripts, recursion and capture/snapshot without a '
-      + 'capture grantRef. Baseline first: 6 events form 5 intervals. Gaps are invalid, no samples never '
-      + 'pass, timeout keeps samples, clock is host-observed. start validates plan/generation; live runtime returns '
-      + 'unsupported without hardware. Example: '
+    description: 'Experiment plan. plan normalizes trigger/collect/compare/repeat/timeout and returns '
+      + 'fingerprint and expiry; it rejects scripts, recursion and capture/snapshot without '
+      + 'grantRef action=capture. 6 events form 5 intervals; gaps invalid, no samples never pass, timeout keeps '
+      + 'samples, clock host-observed. start needs grantRef action=experiment (plus capture when planned) and '
+      + 'validates plan/generation; live runtime is unsupported without hardware. Example: '
       + 'debug_experiment({project:"demo",action:"plan",sessionId:"dbg-1",generation:1,'
       + 'trigger:{source:"serial_event",streamRef:"s1"},collect:[{kind:"event_interval_ms"}],'
-      + 'compare:{metric:"event_interval_ms",op:"gt",threshold:2000},repeat:5}) → {ok,planId,fingerprint}.',
+      + 'compare:{metric:"event_interval_ms",op:"gt",threshold:2000}}) → {ok,planId,fingerprint}.',
     inputSchema: withProject({
       type: 'object',
       properties: {

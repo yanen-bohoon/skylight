@@ -506,6 +506,10 @@ export function createHostLink({
     if (target.ok !== true) return { kind: 'refused', error: target.error };
     const pass = await ensureProjectToken(target, project);
     if (pass.ok !== true) return { kind: 'refused', error: pass.error };
+    // §8.1：debug.* 不进入公开 /rpc 动作面；MCP 工具经 /mcp 的 tools/call 进入同一个 Host 服务。
+    if (toolName.startsWith('debug_')) {
+      return client.mcp({ url: target.url, token: pass.token }, toolName, request.params, { signal });
+    }
     return client.rpc({ url: target.url, token: pass.token }, request.action, request.params, { signal });
   }
 
@@ -571,7 +575,11 @@ export function createHostLink({
       if (allowSet.size > 0 && !allowSet.has(project)) {
         return failure('session/scope-required', `project is not allowed by the proxy allowlist: ${project}`);
       }
-      const request = rpcRequest(toolName, withoutIdentity(source));
+      const debugTool = toolName.startsWith('debug_');
+      // debug 工具走 /mcp：/rpc 只保留既有 41 个公开动作面。参数仍做同样的身份剥离。
+      const request = debugTool
+        ? { action: rpcRequest(toolName, withoutIdentity(source)).action, params: withoutIdentity(source) }
+        : rpcRequest(toolName, withoutIdentity(source));
       const result = await exchange(toolName, request, project, false, options?.signal ?? null);
       if (toolName !== 'serial_status' || result.ok !== true) return result;
       const value = result.value !== null && typeof result.value === 'object' ? result.value : {};

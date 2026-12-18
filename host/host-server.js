@@ -411,20 +411,13 @@ export function createHostServer({
       // 阶段 4：壳专用能力（能力声明 entries: ['shell']）走同一条管线，但只有
       // `dispatchShell` 认得它们；公开 41 动作与 /mcp 仍只走 `dispatch`。名字判断
       // 只是选路，不是授权：令牌/身份/能力检查仍由 dispatchShell 里的分派器执行。
-      // v2.0 五工具同理：`debug.*` 只换一张登记表，仍走同一个 runRequest。
+      // v2.0 五工具不从公开 /rpc 动作面进入（/rpc 仍只认 41 个公开动作与壳能力）；
+      // MCP 工具走 /mcp 的 tools/call，再进 dispatchDebug。见 Phase 2A §8.1。
       const shellAction = typeof body?.action === 'string'
         && typeof dispatcher.handlesShell === 'function'
         && dispatcher.handlesShell(body.action) === true
         && typeof dispatcher.dispatchShell === 'function';
-      const debugAction = typeof body?.action === 'string'
-        && typeof dispatcher.handlesDebug === 'function'
-        && dispatcher.handlesDebug(body.action) === true
-        && typeof dispatcher.dispatchDebug === 'function';
-      const run = shellAction
-        ? dispatcher.dispatchShell
-        : debugAction
-          ? dispatcher.dispatchDebug
-          : dispatcher.dispatch;
+      const run = shellAction ? dispatcher.dispatchShell : dispatcher.dispatch;
       const result = await run.call(dispatcher, body, {
         token,
         operationId: operation.operationId,
