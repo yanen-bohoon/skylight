@@ -1,19 +1,19 @@
 == M8 probe-skips-resume ==
 exit=1
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (4.7945ms)
-✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (120.202194ms)
-✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (804.381058ms)
-✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (227.540089ms)
-✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (942.628151ms)
-✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (912.438653ms)
-✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.632991ms)
-✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1220.652137ms)
-✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (910.548853ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (86.617896ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (213.338788ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1363.196448ms)
-✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (3119.502124ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.3325ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (4.0497ms)
+✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (117.901124ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (800.398266ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (216.091245ms)
+✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (1032.479885ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (935.479096ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.393317ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1218.981025ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (909.785294ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (81.952909ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (204.926421ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1354.998839ms)
+✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (3115.203495ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.4239ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 12
@@ -21,12 +21,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 10270.379974
+ℹ duration_ms 10319.89774
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:97:1
-✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (120.202194ms)
+✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (117.901124ms)
   AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"details":{"target":"esp32s3.cpu0","halted":true,"resumed":false,"registers":{"pc":"0x42015a2b","ps":"0x00060920","a1":"0x3fcdb1a0"},"cpu1Examination":"failed","resetCause":{"code":21,"text":"USB UART reset"},"haltedDuringConnect":true,"haltedPc":"0x42015a50","targetStateUnknown":true,"operationId":"op-d4-run"}}}
   
   false !== true
@@ -44,7 +44,7 @@ test at test/debug-openocd-adapter.test.mjs:97:1
   }
 
 test at test/debug-openocd-adapter.test.mjs:390:1
-✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (3119.502124ms)
+✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (3115.203495ms)
   Error: timed out waiting for probe resume in flight
       at until (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:59:49)
       at async TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:404:3)
@@ -54,20 +54,20 @@ test at test/debug-openocd-adapter.test.mjs:390:1
 
 == M9 command-timeout-has-no-terminal ==
 exit=1
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (7.237799ms)
-✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (147.939997ms)
-✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (609.704785ms)
-✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (227.124194ms)
-✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (981.440876ms)
-✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (892.689279ms)
-✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.353796ms)
-✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1213.026157ms)
-✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (905.92564ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (85.731294ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (207.382787ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1366.738009ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (128.360091ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.5995ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.5308ms)
+✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (144.0243ms)
+✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (620.287001ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (201.015301ms)
+✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (956.012102ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (915.455101ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.188801ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1219.726202ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (913.233302ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (81.2587ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (206.189501ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1340.860803ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (121.6536ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.1894ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 13
@@ -75,12 +75,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 7093.9843
+ℹ duration_ms 7027.560715
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:151:1
-✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (609.704785ms)
+✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (620.287001ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   true !== false
@@ -100,20 +100,20 @@ test at test/debug-openocd-adapter.test.mjs:151:1
 
 == M10 tree-kill-only-direct-child ==
 exit=1
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (4.0393ms)
-✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (142.29229ms)
-✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (800.011847ms)
-✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (200.344587ms)
-✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (932.829538ms)
-✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (903.12594ms)
-✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (161.969889ms)
-✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1206.97682ms)
-✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (908.941658ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (90.140898ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (210.777894ms)
-✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (4355.841581ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (125.582496ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.1867ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (5.0036ms)
+✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (154.538606ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (802.154833ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (204.209008ms)
+✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (983.80924ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (914.998038ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (163.148706ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1228.73005ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (907.689237ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (84.019104ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (205.656908ms)
+✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (4328.453699ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (117.4552ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2275ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 13
@@ -121,12 +121,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 10184.89473
+ℹ duration_ms 10235.765633
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:355:1
-✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (4355.841581ms)
+✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (4328.453699ms)
   Error: timed out waiting for tree grandchild gone
       at until (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:59:49)
       at async TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:378:5)
@@ -136,7 +136,7 @@ test at test/debug-openocd-adapter.test.mjs:355:1
 
 == M11 gdb-port-not-disabled ==
 exit=1
- (69.743698ms)
+视为已退出 (75.7751ms)
   AssertionError [ERR_ASSERTION]: unexpected crash reason: tool-start-failed
       at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:335:10)
       at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
@@ -151,7 +151,7 @@ exit=1
   }
 
 test at test/debug-openocd-adapter.test.mjs:344:1
-✖ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (72.150298ms)
+✖ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (76.5953ms)
   AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"device/outcome-unknown","message":"OpenOCD 启动失败","details":{"reason":"tool-start-failed","exitCode":9,"operationId":"op-open-no-halt"}}}
   
   false !== true
@@ -169,7 +169,7 @@ test at test/debug-openocd-adapter.test.mjs:344:1
   }
 
 test at test/debug-openocd-adapter.test.mjs:355:1
-✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (66.645199ms)
+✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (115.5154ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   false !== true
@@ -187,7 +187,7 @@ test at test/debug-openocd-adapter.test.mjs:355:1
   }
 
 test at test/debug-openocd-adapter.test.mjs:390:1
-✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (68.130098ms)
+✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (83.841901ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   false !== true
@@ -207,7 +207,7 @@ test at test/debug-openocd-adapter.test.mjs:390:1
 
 == M12 tcl-port-hardcoded ==
 exit=1
-ected crash reason: tcl-connect-refused
+unexpected crash reason: tcl-connect-refused
       at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:335:10)
       at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
       at async Test.run (node:internal/test_runner/test:1208:7)
@@ -221,7 +221,7 @@ ected crash reason: tcl-connect-refused
   }
 
 test at test/debug-openocd-adapter.test.mjs:344:1
-✖ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (108.625699ms)
+✖ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (93.2072ms)
   AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"device/outcome-unknown","message":"连接 OpenOCD Tcl 控制口失败","details":{"reason":"tcl-connect-refused","host":"127.0.0.1","port":6666,"cause":"ECONNREFUSED","operationId":"op-open-no-halt"}}}
   
   false !== true
@@ -239,7 +239,7 @@ test at test/debug-openocd-adapter.test.mjs:344:1
   }
 
 test at test/debug-openocd-adapter.test.mjs:355:1
-✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (90.484098ms)
+✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (87.5849ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   false !== true
@@ -257,7 +257,7 @@ test at test/debug-openocd-adapter.test.mjs:355:1
   }
 
 test at test/debug-openocd-adapter.test.mjs:390:1
-✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (83.604299ms)
+✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (91.564301ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   false !== true
@@ -277,20 +277,20 @@ test at test/debug-openocd-adapter.test.mjs:390:1
 
 == M13 tool-version-not-enforced ==
 exit=1
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (4.0696ms)
-✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (148.857398ms)
-✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (801.574589ms)
-✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (215.241697ms)
-✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (189.895897ms)
-✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (900.024487ms)
-✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.375998ms)
-✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1213.937083ms)
-✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (903.511488ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (84.732098ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (212.828997ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1360.252882ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (127.109798ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2926ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.3301ms)
+✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (155.859901ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (799.602802ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (207.090501ms)
+✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (175.440101ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (879.28431ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (163.222602ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1210.468714ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (907.15431ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (86.285401ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (205.501802ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1409.335216ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (137.127302ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2376ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 13
@@ -298,12 +298,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 6478.445609
+ℹ duration_ms 6485.691862
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:194:1
-✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (189.895897ms)
+✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (175.440101ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   true !== false
@@ -322,20 +322,20 @@ test at test/debug-openocd-adapter.test.mjs:194:1
 
 == M14 malformed-response-accepted ==
 exit=1
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (6.417399ms)
-✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (150.696698ms)
-✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (797.003192ms)
-✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (109.904799ms)
-✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (949.726194ms)
-✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (899.084294ms)
-✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.142999ms)
-✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1215.471692ms)
-✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (917.035395ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (88.267299ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (206.652299ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1378.097791ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (130.880899ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.1708ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (6.197401ms)
+✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (170.207701ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (807.23421ms)
+✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (112.972001ms)
+✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (939.984711ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (877.470739ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.609712ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1208.880189ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (903.610467ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (87.416006ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (216.222616ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1375.586402ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (134.90291ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.6783ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 13
@@ -343,12 +343,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 7148.664049
+ℹ duration_ms 7167.238668
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:173:1
-✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (109.904799ms)
+✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (112.972001ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   + actual - expected
   
@@ -370,7 +370,7 @@ test at test/debug-openocd-adapter.test.mjs:173:1
 
 == M15 simulated-identity-instead-of-mac ==
 exit=1
-ASSERTION]: Expected values to be strictly equal:
+SSERTION]: Expected values to be strictly equal:
   
   false !== true
   
@@ -387,7 +387,7 @@ ASSERTION]: Expected values to be strictly equal:
   }
 
 test at test/debug-openocd-service.test.mjs:371:1
-✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (62.1604ms)
+✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (62.379304ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   false !== true
@@ -404,7 +404,7 @@ test at test/debug-openocd-service.test.mjs:371:1
   }
 
 test at test/debug-openocd-service.test.mjs:408:1
-✖ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (130.785599ms)
+✖ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (138.07561ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   false !== true
@@ -422,7 +422,7 @@ test at test/debug-openocd-service.test.mjs:408:1
   }
 
 test at test/debug-openocd-service.test.mjs:432:1
-✖ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (207.916698ms)
+✖ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (223.307816ms)
   AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"device/ambiguous","message":"USB-JTAG 端点没有与 MAC 形成确定绑定","details":{"reason":"binding-not-confirmed","deviceId":"esp32s3:CC:68:C7:8D:B4:0C","endpointId":"usb-jtag:CC:68:C7:8D:B4:0C","binding":"candidate","operationId":"op-d4-no-halt"}}}
   
   false !== true
@@ -442,19 +442,19 @@ test at test/debug-openocd-service.test.mjs:432:1
 
 == M16 gate-ignored-by-constructor ==
 exit=1
-✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (3.3563ms)
-✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.1894ms)
-✖ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (5.3383ms)
-✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (174.270301ms)
-✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (120.4415ms)
-✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (138.381801ms)
-✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.4219ms)
-✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (125.618ms)
-✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (139.763701ms)
-✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (209.899801ms)
-✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (89.8212ms)
-✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.3648ms)
-✔ D4 错误码只用既有 device/* / session/* 前缀 (308.383401ms)
+✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.799801ms)
+✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (2.1757ms)
+✖ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (7.3714ms)
+✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (162.509912ms)
+✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (122.321109ms)
+✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (135.08901ms)
+✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.2506ms)
+✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (123.325205ms)
+✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (126.958601ms)
+✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (205.990201ms)
+✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (82.097601ms)
+✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.3625ms)
+✔ D4 错误码只用既有 device/* / session/* 前缀 (305.618002ms)
 ℹ tests 13
 ℹ suites 0
 ℹ pass 12
@@ -462,12 +462,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 1815.045207
+ℹ duration_ms 1735.445175
 
 ✖ failing tests:
 
 test at test/debug-openocd-service.test.mjs:166:1
-✖ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (5.3383ms)
+✖ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (7.3714ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   true !== false
@@ -486,19 +486,19 @@ test at test/debug-openocd-service.test.mjs:166:1
 
 == M17 axes-marked-simulated ==
 exit=1
-✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.6482ms)
-✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (2.3008ms)
-✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.868701ms)
-✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (120.7657ms)
-✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (144.298401ms)
-✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (135.865ms)
-✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.4658ms)
-✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (124.603401ms)
-✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (138.9842ms)
-✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (206.245301ms)
-✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (79.7503ms)
-✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.1192ms)
-✔ D4 错误码只用既有 device/* / session/* 前缀 (308.530401ms)
+✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (3.4027ms)
+✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.3275ms)
+✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (6.4454ms)
+✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (131.440401ms)
+✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (134.689001ms)
+✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (142.705801ms)
+✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.2868ms)
+✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (124.3579ms)
+✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (141.610501ms)
+✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (250.343702ms)
+✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (97.7663ms)
+✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.8053ms)
+✔ D4 错误码只用既有 device/* / session/* 前缀 (314.850102ms)
 ℹ tests 13
 ℹ suites 0
 ℹ pass 12
@@ -506,12 +506,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 1800.333906
+ℹ duration_ms 1878.318811
 
 ✖ failing tests:
 
 test at test/debug-openocd-service.test.mjs:202:1
-✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (120.7657ms)
+✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (131.440401ms)
   AssertionError [ERR_ASSERTION]: interface 必须标真实来源
   + actual - expected
   
@@ -532,19 +532,19 @@ test at test/debug-openocd-service.test.mjs:202:1
 
 == M18 target-unknown-close-writes-idle ==
 exit=1
-✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.5606ms)
-✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.3109ms)
-✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (5.6049ms)
-✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (163.6925ms)
-✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (132.810701ms)
-✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (143.619501ms)
-✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.3827ms)
-✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (124.3072ms)
-✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (131.566301ms)
-✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (219.9091ms)
-✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (86.115401ms)
-✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.1114ms)
-✔ D4 错误码只用既有 device/* / session/* 前缀 (305.404501ms)
+✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (4.3332ms)
+✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (4.6971ms)
+✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (8.7337ms)
+✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (199.536501ms)
+✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (141.035501ms)
+✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (146.522601ms)
+✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (2.3773ms)
+✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (124.565501ms)
+✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (135.1411ms)
+✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (221.716902ms)
+✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (93.8045ms)
+✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.0721ms)
+✔ D4 错误码只用既有 device/* / session/* 前缀 (307.391502ms)
 ℹ tests 13
 ℹ suites 0
 ℹ pass 12
@@ -552,12 +552,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 1814.030807
+ℹ duration_ms 1950.258611
 
 ✖ failing tests:
 
 test at test/debug-openocd-service.test.mjs:298:1
-✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (132.810701ms)
+✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (141.035501ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   'idle' !== 'unknown'
@@ -577,19 +577,19 @@ test at test/debug-openocd-service.test.mjs:298:1
 
 == M19 close-timeout-writes-idle ==
 exit=1
-✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.7131ms)
-✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (3.67ms)
-✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.6308ms)
-✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (177.492501ms)
-✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (123.844ms)
-✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (138.438501ms)
-✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (4.7472ms)
-✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (66.7502ms)
-✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (135.149301ms)
-✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (214.704201ms)
-✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (86.0056ms)
-✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.1632ms)
-✔ D4 错误码只用既有 device/* / session/* 前缀 (305.234801ms)
+✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.9694ms)
+✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.3618ms)
+✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (6.724501ms)
+✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (165.6613ms)
+✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (121.282701ms)
+✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (131.925801ms)
+✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.8812ms)
+✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (64.4755ms)
+✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (129.018401ms)
+✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (214.079501ms)
+✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (80.570101ms)
+✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (0.9847ms)
+✔ D4 错误码只用既有 device/* / session/* 前缀 (306.773001ms)
 ℹ tests 13
 ℹ suites 0
 ℹ pass 12
@@ -597,12 +597,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 1745.239107
+ℹ duration_ms 1710.577909
 
 ✖ failing tests:
 
 test at test/debug-openocd-service.test.mjs:371:1
-✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (66.7502ms)
+✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (64.4755ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   'idle' !== 'unknown'
@@ -621,19 +621,19 @@ test at test/debug-openocd-service.test.mjs:371:1
 
 == M20 isolated-summary-loses-restart-marker ==
 exit=1
-✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.5858ms)
-✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.1636ms)
-✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (8.4787ms)
-✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (169.498ms)
-✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (130.650899ms)
-✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (137.494ms)
-✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.2838ms)
-✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (63.9011ms)
-✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (134.122ms)
-✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (211.6765ms)
-✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (81.1736ms)
-✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.6301ms)
-✔ D4 错误码只用既有 device/* / session/* 前缀 (304.7283ms)
+✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (3.0354ms)
+✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.2623ms)
+✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.5381ms)
+✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (192.174299ms)
+✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (152.343399ms)
+✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (144.168199ms)
+✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (2.6256ms)
+✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (65.1199ms)
+✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (139.492099ms)
+✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (221.678799ms)
+✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (88.8942ms)
+✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (1.5635ms)
+✔ D4 错误码只用既有 device/* / session/* 前缀 (307.251298ms)
 ℹ tests 13
 ℹ suites 0
 ℹ pass 12
@@ -641,12 +641,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 1751.2632
+ℹ duration_ms 1798.232191
 
 ✖ failing tests:
 
 test at test/debug-openocd-service.test.mjs:371:1
-✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (63.9011ms)
+✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (65.1199ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   false !== true
@@ -665,18 +665,18 @@ test at test/debug-openocd-service.test.mjs:371:1
 
 == M21 sim-adapter-factory-failure-keeps-busy-axes ==
 exit=1
-✔ D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.7628ms)
-✔ D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备 (8.737ms)
-✔ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (35.3161ms)
-✔ D1 sim.debug: 调用方期限到点走统一 timeout 终态，计时器/监听归零 (63.2222ms)
-✔ D1 sim.debug: 壳专属入口——项目令牌/MCP/公开动作都到不了 (1.1726ms)
-✔ D1 sim.debug: 绑定真实设备被拒；预期代次不符按 device/stale；重新枚举后控制失效 (2.9336ms)
-✔ D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计动作/字段 (1.3273ms)
-✔ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (2.0175ms)
-✔ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (5.0682ms)
-✔ N3: 服务层 close 超时进入隔离态，occupancy 不写 idle (65.7299ms)
-✖ N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run (2.9494ms)
-✔ B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度 (34.3654ms)
+✔ D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (5.5895ms)
+✔ D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备 (7.157ms)
+✔ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (42.5264ms)
+✔ D1 sim.debug: 调用方期限到点走统一 timeout 终态，计时器/监听归零 (65.4954ms)
+✔ D1 sim.debug: 壳专属入口——项目令牌/MCP/公开动作都到不了 (1.9245ms)
+✔ D1 sim.debug: 绑定真实设备被拒；预期代次不符按 device/stale；重新枚举后控制失效 (4.4623ms)
+✔ D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计动作/字段 (1.8043ms)
+✔ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (2.4304ms)
+✔ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (4.3712ms)
+✔ N3: 服务层 close 超时进入隔离态，occupancy 不写 idle (66.426699ms)
+✖ N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run (3.3062ms)
+✔ B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度 (30.558ms)
 ℹ tests 12
 ℹ suites 0
 ℹ pass 11
@@ -684,12 +684,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 704.2081
+ℹ duration_ms 779.440696
 
 ✖ failing tests:
 
 test at test/debug-service.test.mjs:343:1
-✖ N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run (2.9494ms)
+✖ N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run (3.3062ms)
   AssertionError [ERR_ASSERTION]: 工厂失败不能留下 busy
       at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-service.test.mjs:354:10)
       at async Test.run (node:internal/test_runner/test:1208:7)
@@ -705,15 +705,15 @@ test at test/debug-service.test.mjs:343:1
 
 == M22 startup-does-not-wait-exam ==
 exit=1
- 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (339.3932ms)
-✖ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (1076.2968ms)
-✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1212.2099ms)
-✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (915.770593ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (84.549ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (211.037197ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1349.851387ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (120.287699ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2025ms)
+port-before-examine 0/100/400ms 都要等 examination (339.612098ms)
+✖ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (1086.075395ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1209.077885ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (942.955986ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (89.004299ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (213.269997ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1373.836181ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (134.188498ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2325ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 11
@@ -721,12 +721,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 7871.359476
+ℹ duration_ms 8074.573125
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:194:1
-✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (1238.6669ms)
+✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (1263.645993ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   + actual - expected
   
@@ -746,8 +746,8 @@ test at test/debug-openocd-adapter.test.mjs:194:1
   }
 
 test at test/debug-openocd-adapter.test.mjs:249:1
-✖ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (339.3932ms)
-  AssertionError [ERR_ASSERTION]: waitMs 76 < 100
+✖ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (339.612098ms)
+  AssertionError [ERR_ASSERTION]: waitMs 87 < 100
       at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:263:12)
       at async Test.run (node:internal/test_runner/test:1208:7)
       at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
@@ -760,7 +760,7 @@ test at test/debug-openocd-adapter.test.mjs:249:1
   }
 
 test at test/debug-openocd-adapter.test.mjs:274:1
-✖ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (1076.2968ms)
+✖ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (1086.075395ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   + actual - expected
   
@@ -782,20 +782,20 @@ test at test/debug-openocd-adapter.test.mjs:274:1
 
 == M23 stop-log-scan-after-startup ==
 exit=1
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.6607ms)
-✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (143.853698ms)
-✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (796.187092ms)
-✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (184.283398ms)
-✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (939.203191ms)
-✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (896.933891ms)
-✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.098699ms)
-✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1214.795088ms)
-✖ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (882.488991ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (79.074299ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (206.604395ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1366.697063ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (122.119096ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2765ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (5.3961ms)
+✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (156.408198ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (802.648889ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (199.932697ms)
+✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (930.273987ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (882.977288ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (161.796198ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1206.127404ms)
+✖ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (882.65422ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (87.452002ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (222.080405ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1389.907832ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (131.521203ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2415ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 13
@@ -803,12 +803,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 7134.7025
+ℹ duration_ms 7208.824222
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:312:1
-✖ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (882.488991ms)
+✖ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (882.65422ms)
   AssertionError [ERR_ASSERTION]: open 之后的连接日志必须持续扫描
   
   false !== true
@@ -827,20 +827,20 @@ test at test/debug-openocd-adapter.test.mjs:312:1
 
 == M24 no-connection-log-settle ==
 exit=1
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (4.0064ms)
-✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (119.367297ms)
-✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (778.811578ms)
-✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (180.391895ms)
-✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (938.374275ms)
-✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (818.540977ms)
-✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (161.982796ms)
-✖ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (86.131298ms)
-✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (811.484377ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (74.620298ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (111.208697ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1279.838765ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (99.760398ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.328ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.7046ms)
+✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (129.244303ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (774.896518ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (177.779704ms)
+✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (926.958821ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (803.287218ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.129104ms)
+✖ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (77.377501ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (813.637619ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (92.180302ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (107.540102ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1309.258415ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (101.845001ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.1932ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 13
@@ -848,12 +848,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 5610.639747
+ℹ duration_ms 5640.987311
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:290:1
-✖ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (86.131298ms)
+✖ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (77.377501ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   false !== true
@@ -873,20 +873,20 @@ test at test/debug-openocd-adapter.test.mjs:290:1
 
 == M25 spawn-error-not-treated-as-exit ==
 exit=1
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.3926ms)
-✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (143.982296ms)
-✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (797.412689ms)
-✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (197.441598ms)
-✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (75.1978ms)
-✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (908.245793ms)
-✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (162.187698ms)
-✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1209.735791ms)
-✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (911.821493ms)
-✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (79.6429ms)
-✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (233.364798ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1417.376289ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (122.1958ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2045ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (6.0339ms)
+✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (155.390902ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (811.581408ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (208.496202ms)
+✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (81.755601ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (898.413408ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (161.681202ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1210.199612ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (905.185709ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (81.661201ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (211.710202ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1437.916415ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (133.147103ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2744ms)
 ℹ tests 14
 ℹ suites 0
 ℹ pass 13
@@ -894,12 +894,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 6382.240342
+ℹ duration_ms 6424.247966
 
 ✖ failing tests:
 
 test at test/debug-openocd-adapter.test.mjs:194:1
-✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (75.1978ms)
+✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (81.755601ms)
   AssertionError [ERR_ASSERTION]: spawn 失败后 close 必须视为已退出
   
   false !== true
@@ -919,19 +919,19 @@ test at test/debug-openocd-adapter.test.mjs:194:1
 
 == M26 stranded-adapter-record-dropped ==
 exit=1
-✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (8.6021ms)
-✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.1414ms)
-✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.4267ms)
-✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (162.522799ms)
-✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (122.485799ms)
-✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (140.374299ms)
-✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (3.126799ms)
-✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (125.9454ms)
-✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (138.514299ms)
-✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (218.138099ms)
-✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (88.572399ms)
-✖ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (4.8375ms)
-✔ D4 错误码只用既有 device/* / session/* 前缀 (306.048198ms)
+✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (5.6752ms)
+✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.5605ms)
+✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (5.564701ms)
+✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (183.331003ms)
+✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (143.478002ms)
+✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (147.859503ms)
+✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.8402ms)
+✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (123.008602ms)
+✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (148.303503ms)
+✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (227.975004ms)
+✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (89.201102ms)
+✖ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (3.9991ms)
+✔ D4 错误码只用既有 device/* / session/* 前缀 (305.412505ms)
 ℹ tests 13
 ℹ suites 0
 ℹ pass 12
@@ -939,12 +939,12 @@ exit=1
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 1855.815086
+ℹ duration_ms 1908.662134
 
 ✖ failing tests:
 
 test at test/debug-openocd-service.test.mjs:477:1
-✖ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (4.8375ms)
+✖ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (3.9991ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   
   0 !== 1
@@ -957,6 +957,81 @@ test at test/debug-openocd-service.test.mjs:477:1
     code: 'ERR_ASSERTION',
     actual: 0,
     expected: 1,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+
+== M27 tcl-wrapper-success-reads-ret ==
+exit=1
+test/debug-openocd-adapter.test.mjs:347:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-openocd-adapter.test.mjs:355:1
+✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (81.446101ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:358:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-openocd-adapter.test.mjs:390:1
+✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (88.685802ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:401:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-openocd-tcl-wrapper.test.mjs:46:1
+✖ D4 Tcl wrapper: 真 tclsh 执行成功/错误分支，旧 $__skylight_ret 必红 (88.086502ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + ''
+  - '##SKYLIGHT-OK:value-42'
+  
+      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-tcl-wrapper.test.mjs:56:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '',
+    expected: '##SKYLIGHT-OK:value-42',
     operator: 'strictEqual',
     diff: 'simple'
   }

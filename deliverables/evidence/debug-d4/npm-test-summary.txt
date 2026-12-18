@@ -1,10 +1,10 @@
 schema: skylight-debug-d4-npm-test-summary/1
-generatedAt: 2026-12-18T12:48:00Z
-ℹ tests 1930
-ℹ pass 1913
+generatedAt: 2026-12-18T13:43:38Z
+ℹ tests 1931
+ℹ pass 1914
 ℹ fail 7
 ℹ skipped 10
-ℹ duration_ms 354317.091679
+ℹ duration_ms 352740.932029
 knownFailures:
   - ✖ composition: every registered action reaches a real dependency (no *-unavailable)
   - ✖ composition: profiles, guard and log settings are real files, not placeholders
@@ -13,6 +13,6 @@ knownFailures:
   - ✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪
   - ✖ 版本一致 + 二进制在 → 不调用安装，结果 ok
   - ✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本
-newTests: 9 (B1 2 + B2 2 + N7 4 + N3 1); D4 total 29
-targeted: 58 files include adapter/service/dev-mcp-openocd/debug-service/debug-session/debug-process-adapter/dev-mcp
-baseline: 1921 total / 1904 pass / 7 fail / 10 skipped (D4 pre-rework)
+newTests: 1 (tclsh wrapper); D4 total 30
+targeted: 59 (8 files)
+baseline: 1930 total / 1913 pass / 7 fail / 10 skipped (D4 pre-wrapper-fix)

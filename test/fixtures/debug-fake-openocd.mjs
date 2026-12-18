@@ -3,16 +3,18 @@
  * D4 假 OpenOCD（测试夹具，不是产品代码，也不是真实工具）。
  *
  * 它启动一个真实的子进程与真实的 `127.0.0.1` TCP 监听，按 OpenOCD 的 Tcl RPC 口径
- * 用 0x1A 分帧，验证适配器的启动参数、端口解析、Tcl 命令序列、超时/畸形/超长响应、
- * 崩溃与关闭回收。它不连接任何真实探针/串口/板，不写文件。
+ * 用 0x1A 分帧，**忠实执行适配器的 catch/set 包装语义**（不是只正则取内层命令）：
+ * 成功结果来自 `__skylight_err`，成功分支引用未定义的 `$__skylight_ret` 会像真实 Tcl
+ * 一样报 `can't read ...: no such variable`。它不连接任何真实探针/串口/板，不写文件。
  *
  * 模式由 `FAKE_OPENOCD_MODE` 选择（默认 normal）：
- *   normal / slow / bind-fail / exit-before-port / no-port / no-examine / no-serial /
- *   no-connect-halt / version-mismatch / crash-on-open / hang-halt / late-halt /
- *   halt-error / reg-error / malformed-reg / oversize / no-shutdown / child
+ *   normal / port-before-examine / late-connection-logs / slow / bind-fail /
+ *   exit-before-port / no-port / no-examine / no-serial / no-connect-halt /
+ *   version-mismatch / crash-on-open / hang-halt / late-halt / halt-error /
+ *   reg-error / malformed-reg / oversize / no-shutdown / child
  *
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
- *          FAKE_LATE_MS、FAKE_OPENOCD_PC/PS/A1。
+ *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1。
  */
 
 import { spawn } from 'node:child_process';
@@ -127,12 +129,107 @@ const server = net.createServer((socket) => {
   socket.on('error', () => {});
 });
 
-const respond = (socket, value) => {
-  try { socket.write(`##SKYLIGHT-OK:${value}${FRAME}`); } catch { /* closed */ }
+const writeRaw = (socket, text) => {
+  try { socket.write(`${text}${FRAME}`); } catch { /* closed */ }
 };
-const respondError = (socket, message) => {
-  try { socket.write(`##SKYLIGHT-ERR:${message}${FRAME}`); } catch { /* closed */ }
-};
+
+/**
+ * 忠实执行适配器的 Tcl 包装语义（不是只正则取内层命令）。
+ *
+ * 包装形状：
+ *   if {[catch {<inner>} __skylight_err]} {set __skylight_ret "##SKYLIGHT-ERR:$__skylight_err"}
+ *   else {set __skylight_ret "##SKYLIGHT-OK:$__skylight_err"}
+ *
+ * Tcl 的 `catch script resultVar` 在成功/失败时都把结果/错误写进 `__skylight_err`，
+ * 从不创建 `__skylight_ret`。因此成功分支若错误地引用 `$__skylight_ret`，这里会像
+ * 真实 Tcl 一样返回 `can't read "__skylight_ret": no such variable`，旧 bug 即变红。
+ */
+function parseWrapper(script) {
+  const text = script.trim();
+  const match = /^if \{\[catch \{([\s\S]*?)\} __skylight_err\]\} \{([\s\S]*?)\} else \{([\s\S]*?)\}$/.exec(text);
+  if (match === null) return null;
+  return { inner: match[1].trim(), errBranch: match[2].trim(), okBranch: match[3].trim() };
+}
+
+/** 执行 `set __skylight_ret "<pattern>"` 的变量替换；未定义变量按 Tcl 语义报错。 */
+function evaluateSet(branch, variables) {
+  const match = /^set __skylight_ret "([\s\S]*)"$/.exec(branch);
+  if (match === null) return { ok: false, output: 'invalid command name in wrapper' };
+  const pattern = match[1];
+  let out = '';
+  for (let index = 0; index < pattern.length;) {
+    if (pattern[index] !== '$') {
+      out += pattern[index];
+      index += 1;
+      continue;
+    }
+    let cursor = index + 1;
+    let name = '';
+    if (pattern[cursor] === '{') {
+      const end = pattern.indexOf('}', cursor);
+      if (end < 0) return { ok: false, output: 'unterminated variable name in wrapper' };
+      name = pattern.slice(cursor + 1, end);
+      index = end + 1;
+    } else {
+      while (cursor < pattern.length && /[A-Za-z0-9_]/.test(pattern[cursor])) {
+        name += pattern[cursor];
+        cursor += 1;
+      }
+      index = cursor;
+    }
+    if (name === '') {
+      out += '$';
+      continue;
+    }
+    if (!Object.hasOwn(variables, name)) {
+      return { ok: false, output: `can't read "${name}": no such variable` };
+    }
+    out += variables[name];
+  }
+  return { ok: true, output: out };
+}
+
+/** 执行内层命令，返回 {ok,value|error}；挂起模式返回永不 resolve 的 Promise。 */
+async function executeCommand(inner) {
+  if (inner === 'targets') {
+    await examinedPromise;
+    if (connectLogged !== true) {
+      connectLogged = true;
+      if (mode === 'late-connection-logs') setTimeout(printConnectLogs, lateLogsMs);
+      else printConnectLogs();
+    }
+    if (mode === 'oversize') return { ok: true, value: 'x'.repeat(70 * 1024) };
+    return { ok: true, value: 'esp32s3.cpu0 esp32s3.cpu1' };
+  }
+  if (inner === 'targets esp32s3.cpu0') {
+    await examinedPromise;
+    return { ok: true, value: 'esp32s3.cpu0' };
+  }
+  if (inner === 'halt') {
+    if (mode === 'hang-halt') return new Promise(() => {});
+    if (mode === 'halt-error') return { ok: false, error: 'Target not examined yet' };
+    if (mode === 'late-halt') await sleep(lateMs);
+    halted = true;
+    return { ok: true, value: '' };
+  }
+  if (inner === 'reg pc' || inner === 'reg ps' || inner === 'reg a1') {
+    if (!halted) return { ok: false, error: 'Target not examined yet' };
+    if (mode === 'reg-error' && inner === 'reg ps') return { ok: false, error: 'register ps unavailable' };
+    const name = inner.slice(4);
+    const values = {
+      pc: process.env.FAKE_OPENOCD_PC ?? '0x42015a2b',
+      ps: process.env.FAKE_OPENOCD_PS ?? '0x00060920',
+      a1: process.env.FAKE_OPENOCD_A1 ?? '0x3fcdb1a0',
+    };
+    return { ok: true, value: `${name} (/32): ${values[name]}` };
+  }
+  if (inner === 'resume') {
+    if (mode === 'hang-resume') return new Promise(() => {});
+    halted = false;
+    return { ok: true, value: '' };
+  }
+  return { ok: false, error: `invalid command name "${inner}"` };
+}
 
 async function handle(script, socket) {
   if (script === 'shutdown') {
@@ -142,69 +239,23 @@ async function handle(script, socket) {
     setTimeout(() => process.exit(0), 20);
     return;
   }
-  const inner = /catch \{([\s\S]*?)\} __skylight_err/.exec(script)?.[1]?.trim() ?? '';
+  const wrapper = parseWrapper(script);
+  if (wrapper === null) {
+    writeRaw(socket, 'invalid command name in wrapper');
+    return;
+  }
+  const { inner } = wrapper;
   say(`Info : [fake] cmd ${inner} examined=${examined ? 1 : 0}`);
   if (delayMs > 0) await sleep(delayMs);
-  if (mode === 'oversize' && inner === 'targets') {
-    await examinedPromise;
-    try { socket.write(`##SKYLIGHT-OK:${'x'.repeat(70 * 1024)}${FRAME}`); } catch { /* closed */ }
+  if (mode === 'malformed-reg' && inner === 'reg pc') {
+    // 故意注入畸形响应，验证适配器对非前缀响应的处理；不伪装成正常包装结果。
+    writeRaw(socket, 'garbage-not-a-prefix');
     return;
   }
-  if (inner === 'targets') {
-    await examinedPromise;
-    if (connectLogged !== true) {
-      connectLogged = true;
-      if (mode === 'late-connection-logs') setTimeout(printConnectLogs, lateLogsMs);
-      else printConnectLogs();
-    }
-    respond(socket, 'esp32s3.cpu0 esp32s3.cpu1');
-    return;
-  }
-  if (inner === 'targets esp32s3.cpu0') {
-    await examinedPromise;
-    respond(socket, 'esp32s3.cpu0');
-    return;
-  }
-  if (inner === 'halt') {
-    if (mode === 'hang-halt') return;
-    if (mode === 'halt-error') {
-      respondError(socket, 'Target not examined yet');
-      return;
-    }
-    if (mode === 'late-halt') await sleep(lateMs);
-    halted = true;
-    respond(socket, '');
-    return;
-  }
-  if (inner === 'reg pc' || inner === 'reg ps' || inner === 'reg a1') {
-    if (mode === 'malformed-reg') {
-      try { socket.write(`garbage-not-a-prefix${FRAME}`); } catch { /* closed */ }
-      return;
-    }
-    if (!halted) {
-      respondError(socket, 'Target not examined yet');
-      return;
-    }
-    if (mode === 'reg-error' && inner === 'reg ps') {
-      respondError(socket, 'register ps unavailable');
-      return;
-    }
-    const name = inner.slice(4);
-    const values = {
-      pc: process.env.FAKE_OPENOCD_PC ?? '0x42015a2b',
-      ps: process.env.FAKE_OPENOCD_PS ?? '0x00060920',
-      a1: process.env.FAKE_OPENOCD_A1 ?? '0x3fcdb1a0',
-    };
-    respond(socket, `${name} (/32): ${values[name]}`);
-    return;
-  }
-  if (inner === 'resume') {
-    if (mode === 'hang-resume') return;
-    halted = false;
-    respond(socket, '');
-    return;
-  }
-  respondError(socket, `invalid command name "${inner}"`);
+  const result = await executeCommand(inner);
+  const branch = result.ok ? wrapper.okBranch : wrapper.errBranch;
+  const evaluated = evaluateSet(branch, { __skylight_err: result.ok ? result.value : result.error });
+  writeRaw(socket, evaluated.output);
 }
 
 server.on('error', (error) => {

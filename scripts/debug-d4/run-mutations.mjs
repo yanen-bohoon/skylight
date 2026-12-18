@@ -10,13 +10,51 @@
  * 每处只动一个字符串；恢复失败会保留 `.mutbak` 并以非 0 退出。
  */
 
-import { copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const OUT = join(ROOT, 'deliverables', 'evidence', 'debug-d4');
+
+/** drvfs/杀软偶尔把短暂的共享冲突报成 EINVAL；读写都重试几次，避免把工作区留在变异态。 */
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function writeRetry(file, content) {
+  let last = null;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      writeFileSync(file, content);
+      return;
+    } catch (error) {
+      last = error;
+      sleepSync(250);
+    }
+  }
+  throw last;
+}
+function readRetry(file) {
+  let last = null;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      return readFileSync(file, 'utf8');
+    } catch (error) {
+      last = error;
+      sleepSync(250);
+    }
+  }
+  throw last;
+}
+function removeRetry(file) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      rmSync(file, { force: true });
+      return;
+    } catch {
+      sleepSync(250);
+    }
+  }
+}
 
 const ADAPTER_TESTS = ['test/debug-openocd-adapter.test.mjs'];
 const SERVICE_TESTS = ['test/debug-openocd-service.test.mjs'];
@@ -192,6 +230,13 @@ const MUTATIONS = [
     to: '      // mutation: stranded adapter record dropped',
     tests: SERVICE_TESTS,
   },
+  {
+    name: 'M27 tcl-wrapper-success-reads-ret',
+    file: 'host/debug-openocd-adapter.js',
+    from: '${TCL_OK}$__skylight_err',
+    to: '${TCL_OK}$__skylight_ret',
+    tests: [...ADAPTER_TESTS, 'test/debug-openocd-tcl-wrapper.test.mjs'],
+  },
 ];
 
 function restoreAll() {
@@ -200,9 +245,9 @@ function restoreAll() {
     const file = join(ROOT, mutation.file);
     const backup = `${file}.mutbak`;
     if (!existsSync(backup)) continue;
-    copyFileSync(backup, file);
-    rmSync(backup);
-    if (readFileSync(file, 'utf8').includes(mutation.to)) restored = false;
+    writeRetry(file, readRetry(backup));
+    removeRetry(backup);
+    if (readRetry(file).includes(mutation.to)) restored = false;
   }
   return restored;
 }
@@ -221,15 +266,17 @@ try {
     windowsHide: true,
   });
   originalGreen = baseline.status === 0;
+  sleepSync(250);
   for (const mutation of MUTATIONS) {
     const file = join(ROOT, mutation.file);
     const backup = `${file}.mutbak`;
-    copyFileSync(file, backup);
-    const source = readFileSync(file, 'utf8');
+    const originalSource = readRetry(file);
+    writeRetry(backup, originalSource);
+    const source = originalSource;
     if (source.split(mutation.from).length - 1 !== 1) {
       throw new Error(`${mutation.name}: expected exactly one occurrence in ${mutation.file}`);
     }
-    writeFileSync(file, source.replace(mutation.from, mutation.to));
+    writeRetry(file, source.replace(mutation.from, mutation.to));
     const run = spawnSync(process.execPath, [
       '--test', '--test-isolation=none', '--test-timeout=30000', ...mutation.tests,
     ], {
@@ -239,6 +286,7 @@ try {
       windowsHide: true,
     });
     const output = `${run.stdout ?? ''}${run.stderr ?? ''}`;
+    sleepSync(250);
     results.push({
       name: mutation.name,
       file: mutation.file,
@@ -248,8 +296,8 @@ try {
       failing: output.split('\n').filter((line) => line.startsWith('✖') || line.includes('AssertionError')).slice(0, 8),
       outputTail: output.slice(-3000),
     });
-    copyFileSync(backup, file);
-    rmSync(backup);
+    writeRetry(file, originalSource);
+    removeRetry(backup);
   }
 } finally {
   restoreOk = restoreAll();
@@ -266,8 +314,8 @@ const report = {
   mutations: results,
   allRed: results.length === MUTATIONS.length && results.every((row) => row.red === true),
 };
-await import('node:fs/promises').then(({ writeFile }) => writeFile(join(OUT, 'mutations.json'), `${JSON.stringify(report, null, 2)}\n`));
-writeFileSync(
+writeRetry(join(OUT, 'mutations.json'), `${JSON.stringify(report, null, 2)}\n`);
+writeRetry(
   join(OUT, 'mutations.txt'),
   `${results.map((row) => `== ${row.name} ==\nexit=${row.exitCode}\n${row.outputTail}\n`).join('\n')}\n`,
 );

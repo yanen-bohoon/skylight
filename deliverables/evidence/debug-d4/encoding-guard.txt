@@ -1,9 +1,9 @@
-✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (22.5756ms)
-✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (828.518799ms)
-✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (151.5101ms)
-✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (9770.799895ms)
-✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (26242.76781ms)
-✔ build-client.mjs 写 client.js 时显式指定 utf8 (6.3176ms)
+✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (21.0798ms)
+✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (818.735784ms)
+✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (158.547597ms)
+✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (9712.031142ms)
+✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (25602.314959ms)
+✔ build-client.mjs 写 client.js 时显式指定 utf8 (5.178ms)
 ℹ tests 6
 ℹ suites 0
 ℹ pass 6
@@ -11,4 +11,4 @@
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 37176.523007
+ℹ duration_ms 36493.743979

@@ -4,7 +4,7 @@
 - **分支/基线**：`yanen-bohoon/debug-d0`，到达 HEAD `e6a44a4`（D1–D3 复评 🟢）；本单元提交后的 HEAD 由 worker_done 报回。
 - **工作区**：`C:/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0`。
 - **性质**：只做 **Phase A**。未接板、未运行真实 OpenOCD 的 `init/examine/reset/halt/resume/shutdown`，未枚举 USB/COM，未改驱动/注册表/PATH，未进入稳定版安装/真实用户数据/G030/串口；未 push/合并/动 main 或其他工作区。
-- **一句话结论**：`debug.openocd` 真实适配器/服务已实现并默认关闭；用**真实子进程 + 真实 127.0.0.1 Tcl socket 的假 OpenOCD** 跑通 open→probe→state→read→close，同一 `op-d4-run-1` 在真实 Host RPC、隔离 dev MCP 与真实 Electron 窗口的既有设备摘要三处可见；关闭后进程/监听/会话/在途/计时器归零。**这不等于实机通过**：真实 S3 e2e、真实 OpenOCD 运行期、CPU1 与 reset/halt 副作用仍未验，产品 MCP 第 13 个工具仍未通过。
+- **一句话结论**：`debug.openocd` 真实适配器/服务已实现并默认关闭；用**真实子进程 + 真实 127.0.0.1 Tcl socket 的假 OpenOCD** 跑通 open→probe→state→read→close，同一 `op-d4-run-1` 在真实 Host RPC、隔离 dev MCP 与真实 Electron 窗口的既有设备摘要三处可见；关闭后进程/监听/会话/在途/计时器归零。Phase B 首次真实 open 暴露的 `tclScriptFor` 成功分支缺陷已在本轮修复（§0B），并用真 tclsh + 忠实执行包装的假工具做了红证；**这不等于实机通过**：Phase B 重跑、真实 OpenOCD 运行期、CPU1 与 reset/halt 副作用仍未验，产品 MCP 第 13 个工具仍未通过。
 
 ---
 
@@ -14,7 +14,7 @@
 2. **控制通道**：`spawn` 用数组传参、不经 shell；参数含 `-s <scripts>`、`gdb_port disabled`、`telnet_port disabled`、`tcl_port 0`、`bindto 127.0.0.1`、`-f board/esp32s3-builtin.cfg`。`tcl_port 0` 是自动挑端口，实际端口只从 `Listening on port <n> for tcl connections` 解析；只连 `127.0.0.1`；Tcl 以 `0x1A` 分帧，命令串行、单在途，超时/取消/畸形/超长/断链一律废弃连接并回收自己 spawn 的进程树。
 3. **进程/监听生命周期**：默认关闭与无会话时 0 进程/0 监听；活跃时恰好 1 个 OpenOCD 进程 + 1 个仅回环的 Tcl 监听；干净关闭后 `sessions/timers/listeners/processes/pending` 全 0，pid 不存在，原 Tcl 端口 `ECONNREFUSED`；关闭超时进入隔离态，`occupancy=unknown(close-timeout)`、`restartRequired:true`，不写 idle。
 4. **e2e 证据**：假工具 e2e 的 `op-d4-run-1` 在 Host RPC（state 进度）、dev MCP（tools/call 响应）与真实 Electron 窗口既有摘要（`[ocd] debug op=op-d4-run-1 · action=debug.run · phase=running · progress=0/1 · session=openocd-debug-1 · source=openocd`）三处同号；窗口 `operationIdVisible=true`。测试全部标 `fake-openocd`、`realOpenOcdExecuted:false`、`boardConnected:false`、`realDeviceVerified:false`。
-5. **测试/变异/负例（返工后）**：D4 累计新增 29 条用例（本轮 +9：B1 2、B2 2、N7 4、N3 1；适配器 14、服务 13、dev MCP 1、D1 工厂回滚残余 1），定向 58/58 绿；Windows Node 复跑 28/28 绿（含 `taskkill /T` 孙进程回收）；变异 **19/19 红**；负例 **42/42 被拒**；全量 `npm test` **1930 总 / 1913 过 / 7 红 / 10 跳过**（354,317 ms），7 红与基线同名（`ensure-electron ×4`、`host-composition ×2`、`intermittent-tools ×1`），无新增红；编码守卫 6/6。
+5. **测试/变异/负例（返工后）**：D4 累计新增 30 条用例（含本轮 Tcl 包装修复 +1；B1 2、B2 2、N7 4、N3 1；适配器 14、服务 13、dev MCP 1、D1 工厂回滚残余 1、真 Tcl 1），定向 59/59 绿；Windows Node 复跑 29/29 绿（含 `taskkill /T` 孙进程回收）；变异 **20/20 红**；负例 **42/42 被拒**；全量 `npm test` **1931 总 / 1914 过 / 7 红 / 10 跳过**（352,740 ms），7 红与基线同名（`ensure-electron ×4`、`host-composition ×2`、`intermittent-tools ×1`），无新增红；编码守卫 6/6。
 6. **冻结面**：未新增 `SESSION_KINDS`、日志 `source:"debug"`、审计 `debug` 词汇、`debug/` 错误族、公开动作、**产品** MCP 工具或调试 DOM；产品面仍 `TOOLS` 12、`JSON.stringify(TOOLS)=11,791 B`、守卫 12,288 B、`ACTION_LIST` 41。**产品 MCP 第 13 个工具仍未通过**；`scripts/debug-d4/dev-mcp-openocd.mjs` 是测试工具，不是产品 MCP 面。
 7. **复评返工**：B1 启动顺序（等 CPU0 examination 后再 `targets`）与 B2 连接期日志（全生命周期扫描/锁存 + `targets` 后有界 settle）已修，假工具默认顺序改成真实顺序并新增 `port-before-examine`/`late-connection-logs` 用例与 4 条证据负例；N2 spawn 失败 `close()` 回 ok、N3 open 失败清理失败进 `stranded` 且 stats 不丢进程、N7 `crash-on-open`/`no-connect-halt` 用例、N8 报告/证据订正均已处理。N1/N4/N5/N6 留 Phase B 记录。此前的 `adapterFactory` 回滚、`isolated` `restart-host`、N11 措辞、home 隔离、窗口标签/截断也保持。
 8. **未验**：真实 S3 e2e、真实 OpenOCD `init/examine/reset`、CPU1（S2 为 `Unexpected OCD_ID=0`，未定）、连接 reset/halt 与 Reset cause 21 的归因、真实 Tcl 端口日志格式/错误语义、Windows 父进程先退的孙进程、Host 硬崩溃孤儿、探针租约/目标仲裁、GPU/首屏/整树内存预算。Phase B runbook 见 §12。
@@ -28,8 +28,23 @@
 - **N2**：spawn 的异步 `error` 事件写 `exitInfo`，`stats.processes` 不再把无 pid 的失败 spawn 当活进程；`close()` 回 `ok:true`，有用例断言。
 - **N3**：open 的所有失败路径都检查 `closeAdapter` 结果；清理失败把适配器放进服务内 `stranded` 记录，`stats` 仍计入其 `processes/listeners/pending/timers`，后续 `open` 回 `device/busy{reason:'stranded-adapter'}` + `restartRequired`，不丢进程再起第二个；用例覆盖。
 - **N7**：补 `crash-on-open`（适配器/服务）与 `no-connect-halt`（适配器/服务）用例；不再只列模式。
-- **N8**：报告订正 devMcp 实际 7 条（无 cancel）；定向复跑命令补齐 7 个文件/58 条；写明 `debug.openocd` 使 `shellActions()` 3→4（`ACTION_LIST` 仍 41）；§5 表头写明 Host 自身 `/rpc` 监听不计入；`real-tool-check.json` 以 Windows Node 复跑，`platform:win32`、`command:C:\Espressif\...`，不再是 WSL 口径。
+- **N8**：报告订正 devMcp 实际 7 条（无 cancel）；定向复跑命令补齐全部调试文件（当前 8 个文件/59 条）；写明 `debug.openocd` 使 `shellActions()` 3→4（`ACTION_LIST` 仍 41）；§5 表头写明 Host 自身 `/rpc` 监听不计入；`real-tool-check.json` 以 Windows Node 复跑，`platform:win32`、`command:C:\Espressif\...`，不再是 WSL 口径。
 - **边界不变**：仍未接板、未运行真实 OpenOCD `init/examine/reset`；B1/B2 的修复只在假工具上验证，真实日志顺序/格式仍需 Phase B 复核。
+
+## 0B. Phase B 缺陷修复（Tcl 包装，本轮）
+
+- **来源**：Phase B 第一次真实 `open` 在 `targets` 上失败，记录在 `deliverables/U-调试专项-S3-真实端到端.md` §4：真实 OpenOCD 返回 `can't read "__skylight_ret": no such variable`，适配器映射 `device/outcome-unknown{reason:'tcl-unexpected-response'}`。
+- **根因**：`tclScriptFor()` 的成功分支写成 `set __skylight_ret "##SKYLIGHT-OK:$__skylight_ret"`。Tcl 的 `catch script resultVar` 在成功时把结果写入 `resultVar`（这里是 `__skylight_err`），`__skylight_ret` 尚未定义；成功分支读取它必然报 `no such variable`。这是所有 Tcl 命令的共性缺陷，`targets` 只是第一条。
+- **为何 Phase A 全绿**：旧假工具只用正则从脚本里取 `catch {...}` 的内层命令，然后直接回写 `##SKYLIGHT-OK/ERR` 前缀，从不执行 Tcl；旧单测也只断言脚本包含固定字符串。真实 Tcl 语义完全没有被覆盖。
+- **修复**：成功分支改为 `set __skylight_ret "##SKYLIGHT-OK:$__skylight_err"`；错误分支保持 `$__skylight_err`。代码注释写明 catch 语义与 Phase B 现场。
+- **真正的 Tcl 执行用例**：新增 `test/debug-openocd-tcl-wrapper.test.mjs`，用本机真实 `C:\Espressif\tools\idf-git\2.44.0\mingw64\bin\tclsh.exe`（WSL 走 `/mnt/c/...`；找不到时跳过）执行生成的包装：
+  - `stub_ok` → `##SKYLIGHT-OK:value-42`；
+  - `stub_err` → `##SKYLIGHT-ERR:boom`；
+  - 旧形状（成功分支 `$__skylight_ret`）在全新解释器里报 `can't read "__skylight_ret": no such variable`，且不产生成功前缀。
+- **假工具不再无视包装**：`test/fixtures/debug-fake-openocd.mjs` 现在解析 `if {[catch {...} __skylight_err]} {...} else {...}`，按 Tcl 语义执行 `set __skylight_ret` 的变量替换；成功结果来自 `__skylight_err`，成功分支引用未定义变量时按真实 Tcl 返回 `can't read ...: no such variable`。旧 bug 会让假工具单测/e2e 变红。
+- **变异红证**：新增 `M27 tcl-wrapper-success-reads-ret`（恢复 `$__skylight_ret`）。20/20 变异全红；M27 的失败列表包含适配器 open 用例与 tclsh 用例（`mutations.json`/`mutations.txt` 记录 `actual:'' vs expected:'##SKYLIGHT-OK:value-42'`）。
+- **计数**：定向 **59/59**（8 个文件）、Windows **29/29**、全量 **1931/1914/7/10**、编码 6/6、变异 **20/20**、负例 **42/42**。
+- **边界**：本轮只做修复与无板验证；未接板、未运行真实 OpenOCD `init/examine/reset`。Phase B 重跑等定点复核后由 Phase B worker 执行；S3 报告仍保留第一次失败记录。
 
 ---
 
@@ -46,7 +61,7 @@
 | 宿主投影 | `host/device-actions.js` | 既有 `devices.state.recent.feedback` 同时支持模拟与真实调试；不新增 DOM/卡片/轮询 |
 | D1 修复 | `host/debug-service.js` | `adapterFactory` 抛错/无效时 `clearAxes` + `completeRun(unknown)`，不再留幽灵 busy/Run |
 | D1 门禁 | `scripts/debug-d1/dev-mcp-server.mjs` | 改用共用隔离根判定（拒绝真实用户根/相对路径） |
-| 测试 | `test/debug-openocd-adapter.test.mjs`、`test/debug-openocd-service.test.mjs`、`test/debug-dev-mcp-openocd.test.mjs`、`test/fixtures/debug-fake-openocd.mjs` | 新增 28 条；另 `test/debug-service.test.mjs` +1 条工厂回滚（共 29）；两处壳能力名单同步为 4 个 |
+| 测试 | `test/debug-openocd-adapter.test.mjs`、`test/debug-openocd-service.test.mjs`、`test/debug-dev-mcp-openocd.test.mjs`、`test/fixtures/debug-fake-openocd.mjs` | 新增 29 条（含 1 条真 tclsh 包装用例）；另 `test/debug-service.test.mjs` +1 条工厂回滚（共 30）；两处壳能力名单同步为 4 个 |
 | dev MCP | `scripts/debug-d4/dev-mcp-openocd.mjs` | stdio JSON-RPC，1 个 dev-only `debug` 工具，转发 `debug.openocd`；三条门禁 |
 | 脚本 | `scripts/debug-d4/run-d4-e2e.mjs`、`real-tool-check.mjs`、`resource-sampling.mjs`、`evidence-checks.mjs`、`validate-evidence.mjs`、`negatives.mjs`、`run-mutations.mjs` | e2e/只读检查/采样/校验/负例/变异 |
 | 证据 | `deliverables/evidence/debug-d4/` | e2e、dev MCP 原始交换、窗口截图、真工具只读、采样、校验、负例、变异、全量日志、Windows 复跑、manifest |
@@ -125,15 +140,15 @@
 ### 4.2 Tcl 控制口
 
 - **分帧**：命令文本 + `0x1A`；响应以 `0x1A` 结束。响应上限 64 KiB（可配置），超限映射 `device/unsupported{reason:'tcl-response-too-large'}`。
-- **错误语义不靠猜**：每条命令包一层固定 Tcl：
+- **错误语义不靠猜**：每条命令包一层固定 Tcl。`catch script resultVar` 在成功和失败时都把结果/错误写进 `__skylight_err`；`__skylight_ret` 只由包装创建：
   ```tcl
   if {[catch {<command>} __skylight_err]} {
     set __skylight_ret "##SKYLIGHT-ERR:$__skylight_err"
   } else {
-    set __skylight_ret "##SKYLIGHT-OK:$__skylight_ret"
+    set __skylight_ret "##SKYLIGHT-OK:$__skylight_err"
   }
   ```
-  响应只接受这两个前缀；其他文本映射 `device/outcome-unknown{reason:'tcl-unexpected-response'}`。命令来自固定白名单，不拼接调用方输入。
+  响应只接受这两个前缀；其他文本映射 `device/outcome-unknown{reason:'tcl-unexpected-response'}`。命令来自固定白名单，不拼接调用方输入。**成功分支曾误读 `$__skylight_ret`，Phase B 实机在第一条 `targets` 上失败；修复与红证见 §0B。**
 - **串行**：内部 Promise 队列，一条在途；`DebugSession.execute` 也保证单在途。
 - **超时/取消/畸形/超长/断链**：立即结算在途命令 → 销毁 socket → 回收自己 spawn 的进程树；绝不把连接留给下一条命令。超时用统一 `deadlineExceededResult`（`session/aborted`、`timeout:true`、同 operation id）；取消用 `cancelledResult`。
 - **晚到回应**：socket 已销毁，晚到帧没有可投递的对象；若在销毁前到达，`pending===null` 时只计 `lateResponses` 丢弃。
@@ -161,7 +176,7 @@
 
 - **Windows**：`taskkill /PID <pid> /T /F`（只针对自己 spawn 的 pid；不按映像名扫）。
 - **POSIX**：子进程以 `detached:true` 启动（自成一个进程组），`process.kill(-pid,'SIGKILL')`；失败回退直接 pid。
-- 测试证明：假工具派生子进程时，close 后父/孙都不存在；另一个适配器的进程仍存活。Windows Node 复跑 28/28 绿（`windows-debug-tests.txt`）。
+- 测试证明：假工具派生子进程时，close 后父/孙都不存在；另一个适配器的进程仍存活。Windows Node 复跑 29/29 绿（`windows-debug-tests.txt`）。
 - **未实现 Job Object**：若真实工具在 `shutdown` 时优雅退出却留下脱离的孙进程，父 pid 已不存在，`taskkill /T` 找不到它们。Phase B 必须观察并记录；这是已知残余，不伪装成完整树保证。
 
 ### 4.5 错误映射
@@ -241,6 +256,7 @@
 假工具 `test/fixtures/debug-fake-openocd.mjs` 是**真实子进程 + 真实 127.0.0.1 TCP 监听**：
 
 - 校验启动参数（缺 `-s`/三个 `-c`/`-f` 即退出 9），打印与真实构建同形的版本、`esp_usb_jtag: serial (<MAC>)`、`Listening on port <n> for tcl connections`、`bind 127.0.0.1:<port>`，**之后**（按 `FAKE_EXAMINE_DELAY_MS`）打印 CPU0 examination/CPU1 失败；`targets` 在 examination 后回包。连接期 halt/Reset cause 在 `targets` 时或之后打印。
+- **忠实执行包装**：解析 `if {[catch {...} __skylight_err]} {...} else {...}`，按 Tcl 语义执行 `set __skylight_ret` 的变量替换；成功结果来自 `__skylight_err`，成功分支引用未定义的 `$__skylight_ret` 时返回 `can't read ...: no such variable`。因此旧 bug 会让假工具单测/e2e 变红（M27）。
 - 模式：`normal/port-before-examine/late-connection-logs/slow/bind-fail/exit-before-port/no-port/no-examine/no-serial/no-connect-halt/version-mismatch/crash-on-open/hang-halt/late-halt/halt-error/reg-error/malformed-reg/oversize/no-shutdown/child`。
 - Tcl 服务按 0x1A 分帧，解析适配器的 catch 包装，返回同样前缀；`shutdown` 正常退出（`no-shutdown/child` 故意不配合）。命令日志带 `examined=0/1`，用于断言 `targets` 没有早于 examination。
 
@@ -250,7 +266,8 @@
 | 服务 13 条 | F7 声明/公开面；三门槛；默认关闭零成本；open→state→run→read→close 同号/六轴/资源；probe 在途取消两次、target unknown 不写 idle；generation 不符不发 probe；工厂抛错/接口不完整；关闭超时隔离 `restart-host`；审计只 `runs.create` + 公开/项目令牌不可达；错误前缀；**N7 `no-connect-halt`/`crash-on-open`**；**N3 stranded 记录/stats/二次 open 拒绝** | 13/13 绿 |
 | dev MCP 1 条 | 门禁/动作名/工具声明/产品面分离 | 1/1 绿 |
 | D1 残余 1 条 | `adapterFactory` 抛错/返回不完整对象：无 busy 轴、Run unknown、sessions 0 | 1/1 绿 |
-| Windows 复跑 | 适配器 14 + 服务 13 + dev MCP 1 在 Windows Node v24.15.0：28/28 绿，含 `taskkill /T` 孙进程回收 | 28/28 |
+| 真 Tcl 1 条 | `test/debug-openocd-tcl-wrapper.test.mjs`：真 `tclsh` 执行生成的包装；成功/错误前缀；旧形状在全新解释器报 `no such variable` | 1/1 绿 |
+| Windows 复跑 | 适配器 14 + 服务 13 + dev MCP 1 + 真 Tcl 1 在 Windows Node v24.15.0：29/29 绿，含 `taskkill /T` 孙进程回收 | 29/29 |
 
 ---
 
@@ -273,7 +290,7 @@
 
 ### 8.2 生产实现变异（`mutations.json` / `mutations.txt`）
 
-19/19 红，原件绿、恢复成功（`originalGreen:true`、`restored:true`、`allRed:true`）：
+20/20 红，原件绿、恢复成功（`originalGreen:true`、`restored:true`、`allRed:true`）：
 
 | 变异 | 破坏点 | 变红用例 |
 |---|---|---|
@@ -296,6 +313,7 @@
 | M24 no-connection-log-settle | 不做连接期 settle | B2 300 ms 晚到用例 |
 | M25 spawn-error-not-treated-as-exit | spawn error 不视为已退出 | N2 close 用例 |
 | M26 stranded-adapter-record-dropped | 丢弃清理失败记录 | N3 stranded 用例 |
+| M27 tcl-wrapper-success-reads-ret | 成功分支恢复 `$__skylight_ret` | 适配器 open + 真 tclsh 用例（actual 空字符串 vs `##SKYLIGHT-OK:value-42`） |
 
 ---
 
@@ -303,16 +321,16 @@
 
 | 项 | 结果 |
 |---|---|
-| 全量 `npm test`（WSL Node 24.15.0，`GIT_DIR`/`GIT_WORK_TREE` 指向同一 worktree） | **1930 总 / 1913 过 / 7 红 / 10 跳过**，354,317 ms，exit 1 |
+| 全量 `npm test`（WSL Node 24.15.0，`GIT_DIR`/`GIT_WORK_TREE` 指向同一 worktree） | **1931 总 / 1914 过 / 7 红 / 10 跳过**，352,740 ms，exit 1 |
 | 已知 7 红（与基线同名） | `ensure-electron ×4`、`host-composition ×2`（其中一条仍为 `spawn udevadm ENOENT`）、`intermittent-tools ×1`；无新增红 |
-| 新增用例 | **29/29 绿**（本轮 +9；适配器 14、服务 13、dev MCP 1、D1 残余 1） |
-| 定向调试用例 | **58/58 绿**（D1/D2 原有 29 + D4 29；命令见下，7 个文件） |
+| 新增用例 | **30/30 绿**（含本轮 Tcl 修复 +1；适配器 14、服务 13、dev MCP 1、D1 残余 1、真 Tcl 1） |
+| 定向调试用例 | **59/59 绿**（D1/D2 原有 29 + D4 30；命令见下，8 个文件） |
 | 受影响既有用例 | **58/58 绿**（device-actions/device-shell-entry/driver-contract/demo-driver/mcp-face） |
 | 编码守卫 | **6/6 绿**（新文件已先 `git add`，按 index 取样本） |
 | 证据校验 | `validation.json` `ok:true`、problems/warnings 空 |
 | 负例 | **42/42 被拒**、`missed:[]` |
-| 变异 | **19/19 红**、恢复成功 |
-| 平台 | Windows Node v24.15.0 复跑 28/28；假工具/真子进程/真实 socket |
+| 变异 | **20/20 红**、恢复成功 |
+| 平台 | Windows Node v24.15.0 复跑 29/29；假工具/真子进程/真实 socket/真 tclsh |
 
 证据索引（`deliverables/evidence/debug-d4/`，manifest 16 个文件）：
 
@@ -324,10 +342,10 @@
 | `real-tool-check.json` | 真工具 `--version`、5 个脚本 SHA256；未执行清单 |
 | `resource-sampling.json` / `port-process-sampling.ndjson` | open/run/close 逐样本 stats/pid/TCP；关闭后全 0 |
 | `validation.json` / `negatives.json` | 证据自洽校验与 42 条负例 |
-| `mutations.json` / `mutations.txt` | 19 条生产变异红证与输出尾巴 |
-| `npm-test.log` / `npm-test-summary.txt` | 全量 1930/1913/7/10 原始日志与摘要 |
-| `targeted-tests.txt` / `encoding-guard.txt` | 定向 58/58、编码 6/6 |
-| `windows-debug-tests.txt` | Windows Node 28/28（含孙进程回收） |
+| `mutations.json` / `mutations.txt` | 20 条生产变异红证与输出尾巴（含 M27 Tcl 包装） |
+| `npm-test.log` / `npm-test-summary.txt` | 全量 1931/1914/7/10 原始日志与摘要 |
+| `targeted-tests.txt` / `encoding-guard.txt` | 定向 59/59、编码 6/6 |
+| `windows-debug-tests.txt` | Windows Node 29/29（含孙进程回收与真 tclsh） |
 | `sha256-manifest.json` | 证据目录逐文件 SHA256（复用 runtime-perf 清单格式） |
 
 复跑命令：
@@ -335,12 +353,12 @@
 ```bash
 cd /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0
 
-# 新增/定向（7 个文件，58 条）
+# 新增/定向（8 个文件，59 条）
 node --test --test-isolation=none --test-timeout=30000 \
   test/debug-openocd-adapter.test.mjs test/debug-openocd-service.test.mjs \
   test/debug-dev-mcp-openocd.test.mjs test/debug-service.test.mjs \
   test/debug-session.test.mjs test/debug-process-adapter.test.mjs \
-  test/debug-dev-mcp.test.mjs
+  test/debug-dev-mcp.test.mjs test/debug-openocd-tcl-wrapper.test.mjs
 
 # e2e（Windows 口径，含真实 Electron 窗口；不接板）
 "C:\Program Files\nodejs\node.exe" scripts/debug-d4/run-d4-e2e.mjs
@@ -375,7 +393,8 @@ GIT_WORK_TREE=$PWD npm test
 | **N2 spawn error close** | spawn 异步 `error` 写 `exitInfo`；`stats.processes` 不把无 pid 的失败 spawn 当活进程；`close().ok:true` 有用例断言 | 适配器“工具缺失”用例；M25 红 |
 | **N3 open 失败清理** | 所有 open 失败路径检查 `closeAdapter`；失败进 `stranded`，`stats` 保留进程/监听/在途；后续 open 回 `device/busy{reason:'stranded-adapter'}` + `restartRequired` | 服务 N3 用例；M26 红 |
 | **N7 模式覆盖** | 补 `crash-on-open`（适配器/服务）与 `no-connect-halt`（适配器/服务）用例 | 适配器 2 条、服务 2 条 |
-| **N8 报告/证据** | devMcp 实为 7 条（无 cancel）；定向命令补 7 文件/58 条；写明 `shellActions()` 3→4；§5 注明 Host `/rpc` 监听不计入；`real-tool-check` 以 Windows Node 复跑 `platform:win32` | 本报告 §6.3/§9、`real-tool-check.json` |
+| **N8 报告/证据** | devMcp 实为 7 条（无 cancel）；定向命令补 8 文件/59 条；写明 `shellActions()` 3→4；§5 注明 Host `/rpc` 监听不计入；`real-tool-check` 以 Windows Node 复跑 `platform:win32` | 本报告 §6.3/§9、`real-tool-check.json` |
+| **Phase B Tcl 包装缺陷** | 成功分支改读 `$__skylight_err`；假工具解析并执行 catch/set 变量语义；新增真 tclsh 用例；M27 恢复旧分支必红 | §0B、`test/debug-openocd-tcl-wrapper.test.mjs`、`mutations.json` M27 |
 | N11 文档措辞 | `U-调试专项-D1-D3-开发记录.md` §1/§8 补上 `U-调试专项-D0-可复用入口与缺口.md`，改为“调试专项文档/证据/脚本” | 本提交 diff |
 | dev MCP/产品模拟门 home 隔离只校验非空 | 新增 `host/debug-gate.js`：要求非空、绝对路径、拒绝真实用户数据根（`os.userInfo().homedir`，不受 HOME/USERPROFILE 重定向影响）与 `~/.dsh`/`%APPDATA%\Skylight`/`%LOCALAPPDATA%\skylight`/`Programs\Skylight`；D1/D4 两个 dev MCP 与 `sim.debug` 产品门共用；单测覆盖真实根/相对路径 | `test/debug-service.test.mjs`、`test/debug-dev-mcp.test.mjs`、`test/debug-dev-mcp-openocd.test.mjs` |
 | 窗口来源标签/截断 | 报告写明 `[来源未验证]` 是既有客户端对非 `device` 来源的标签，文本带 `source=openocd`；`op=<id>` 置于短前缀后，52ch 内可见；完整文本在证据；未改 `client-src` | §6.2、`d4-e2e.json.window`、截图 |
@@ -384,7 +403,7 @@ GIT_WORK_TREE=$PWD npm test
 
 ## 11. 未验 / 残余（不改变 Phase A 结论）
 
-1. **真实 S3 e2e 未做**：Phase B 由协调方在独立评审通过后另行派工；本轮未接板、未开 COM19、未运行真实 OpenOCD `init/examine/reset/halt/resume/shutdown`。真实工具只做了 `--version` 与脚本哈希。
+1. **真实 S3 e2e 未通过/未重跑**：Phase B 第一次真实尝试在 `open` 的第一条 Tcl 命令上失败（`can't read "__skylight_ret": no such variable`，见 `deliverables/U-调试专项-S3-真实端到端.md` §4）。本轮已修复该包装缺陷并用真 tclsh + 假工具红证，但**未接板、未重跑 Phase B**；重跑等定点复核后由 Phase B worker 执行。真实工具只做了 `--version` 与脚本哈希。
 2. **CPU1 未定**：S2 为 `Unexpected OCD_ID=00000000` / `Examination failed`；本适配器不 examine/halt/读 CPU1，`dualCoreClaim:false`。不声称双核。
 3. **连接 reset/halt 与 Reset cause 未归因**：S2 见 `Reset cause (21) - (USB UART reset)` 与 CPU0 halted；本适配器在 open 记录 `haltedDuringConnect`/`haltedPc`/`resetCause`，但归因于 OpenOCD 还是前序 USB reset 仍未证明；不承诺无扰。
 4. **真实 Tcl 端口/日志顺序**：B1/B2 已按 OpenOCD 源码顺序（`server_init` 先于 `init`，examination 在 `init` 内）在假工具上验证：启动等版本+端口+MAC+examination，连接期日志持续锁存并在 `targets` 后有界 settle。真实 OpenOCD 的 `tcl connections` 文本、examination 与 `targets` 的实际时序仍需 Phase B 用真实日志确认；若端口格式不同，open 会按 `tcl-port-timeout` 失败（不会误连）。

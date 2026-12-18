@@ -1,6 +1,6 @@
 {
   "schema": "skylight-debug-d4-resource-sampling/1",
-  "generatedAt": "2026-12-18T12:51:32.451Z",
+  "generatedAt": "2026-12-18T13:43:36.860Z",
   "tool": {
     "kind": "fake-openocd",
     "fixture": "test/fixtures/debug-fake-openocd.mjs",
@@ -9,11 +9,11 @@
   },
   "open": {
     "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
-    "pid": 3289175,
-    "tclPort": 36721,
+    "pid": 3306109,
+    "tclPort": 44121,
     "runtime": {
-      "pid": 3289175,
-      "tclPort": 36721,
+      "pid": 3306109,
+      "tclPort": 44121,
       "toolVersion": "v0.12.0-esp32-20240318",
       "args": [
         "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/fixtures/debug-fake-openocd.mjs",
@@ -33,7 +33,7 @@
       "source": "openocd",
       "startup": {
         "waitedForExam": true,
-        "waitMs": 86,
+        "waitMs": 72,
         "connectionLogSettleMs": 25,
         "connectionLogsObserved": true
       },
@@ -47,7 +47,7 @@
           "text": "USB UART reset"
         }
       },
-      "logTail": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26) (fake)\nLicensed under GNU GPL v2\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5\nInfo : [fake] bind 127.0.0.1:36721\nInfo : Listening on port 36721 for tcl connections\nInfo : [esp32s3.cpu0] Examination succeed\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\nError: [esp32s3.cpu1] Examination failed\nInfo : [fake] cmd targets examined=1\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\n"
+      "logTail": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26) (fake)\nLicensed under GNU GPL v2\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5\nInfo : [fake] bind 127.0.0.1:44121\nInfo : Listening on port 44121 for tcl connections\nInfo : [esp32s3.cpu0] Examination succeed\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\nError: [esp32s3.cpu1] Examination failed\nInfo : [fake] cmd targets examined=1\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\n"
     }
   },
   "run": {
@@ -74,7 +74,7 @@
   "last": {
     "schema": "skylight-debug-d4-port-process-sample/1",
     "seq": 12,
-    "at": "2026-12-18T12:51:34.082Z",
+    "at": "2026-12-18T13:43:38.465Z",
     "phase": "closed",
     "stats": {
       "enabled": true,
@@ -89,7 +89,7 @@
       "isolated": 0,
       "stranded": 0
     },
-    "pid": 3289175,
+    "pid": 3306109,
     "pidAlive": false,
     "tcp": "ECONNREFUSED"
   }

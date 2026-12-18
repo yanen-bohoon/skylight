@@ -48,7 +48,10 @@ const TCL_ERR = '##SKYLIGHT-ERR:';
 const STATE_CHANGING = new Set(['halt', 'resume']);
 
 export function tclScriptFor(command) {
-  return `if {[catch {${command}} __skylight_err]} {set __skylight_ret "${TCL_ERR}$__skylight_err"} else {set __skylight_ret "${TCL_OK}$__skylight_ret"}`;
+  // Tcl 的 `catch script resultVar` 在成功和失败时都把结果/错误写进 __skylight_err；
+  // __skylight_ret 只由本包装创建。成功分支必须读 __skylight_err（Phase B 实机曾在
+  // 这里误读 __skylight_ret，真实 OpenOCD 返回 can't read ...: no such variable）。
+  return `if {[catch {${command}} __skylight_err]} {set __skylight_ret "${TCL_ERR}$__skylight_err"} else {set __skylight_ret "${TCL_OK}$__skylight_err"}`;
 }
 
 /**
