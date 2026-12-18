@@ -3,7 +3,7 @@
 - **日期**：2026-12-18。
 - **依据**：v1.1 ESP32-S3 首验设计；owner 已确认 COM19 已枚举、接收机程序已刷好。
 - **边界**：未重复刷写/擦除；未动 bootloader/分区/NVS/thermal_base/eFuse；未改驱动；未碰稳定版 Host/安装/真实数据/G030；只使用开发线工具与只读/短停操作。
-- **当前状态**：S1 完成（12 分钟在线观察）；S2 在 OpenOCD `init` 前被 libusb/驱动阻塞；未写入/未擦除；接收机保持在线。结果见 §3/§5。
+- **当前状态**：S1 完成（12 分钟在线观察）；S2 驱动修复后 **CPU0 链路成功**（CPU1 examination 失败），连接造成一次 reset/halt 后已 resume，接收机保持在线；未写入/未擦除。结果见 §3/§5。
 
 ---
 
@@ -56,29 +56,23 @@
 
 ## 5. S2 结果
 
-**结论：真实 USB Serial/JTAG 链路未建立；OpenOCD 在 `init` 前被 Windows 驱动/后端阻塞。未取得目标/核心/寄存器/PC，未做 ELF 定位。**
+**结论：驱动修复后真实 USB Serial/JTAG 链路已建立到 CPU0；CPU1 examination 失败；连接造成一次 reset/halt，随后 resume 且接收机恢复在线。未做 Flash/断点/eFuse。另发现 `gdb_port 0` 实际开了临时 GDB 端口，需记录。**
 
-- 仪器/脚本：Espressif OpenOCD `v0.12.0-esp32-20240318`；`board/esp32s3-builtin.cfg` → `interface/esp_usb_jtag.cfg`（VID:PID 303A:1001）；`telnet_port 0`/`gdb_port 0`/`tcl_port 0`/`bindto 127.0.0.1`；`s2-openocd-probe.tcl`。
-- 实际输出（`openocd-run.txt`）：
-
-```text
-== S2 probe begin ==
-Error: libusb_open() failed with LIBUSB_ERROR_NOT_FOUND
-Error: esp_usb_jtag: could not find or open device!
-init failed:
-shutdown command invoked
-```
-
-- 驱动/接口事实（只读 PnP）：
-  - JTAG MI_02 `USB\VID_303A&PID_1001&MI_02\7&2A87C208&0&0002`，`Status=OK`，`Service=WINUSB`，`DEVPKEY_Device_DriverInfPath=winusb.inf`，`DriverProvider=Microsoft`，`DriverVersion=10.0.19041.1`，`ProblemCode=0`，`LocationInfo=0001.0000.0000.012...`。
-  - CDC MI_00 `usbser` + COM19 正常；复合设备序列号 `CC:68:C7:8D:B4:0C`。
-- libusb 调试（`libusb-debug.txt`，`LIBUSB_DEBUG=4`）：
-  - `libusb v1.0.26.11724`；`WinUSB DLL available (with isoch support)`；`libusbK DLL is not available`；`UsbDk backend is not available`。
-  - 枚举到 ESP32 复合设备 `(bus:1, addr:45) 'USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C'`，随后 `libusb_open` `open 1.45 returns -5`（`LIBUSB_ERROR_NOT_FOUND`）。
-  - 降低 `adapter speed 1000` 后同样失败（`openocd-debug.txt` / `libusb-debug.txt`）。
-- 影响：`init` 失败在 target 创建/连接前；未 halt/reset 目标（OpenOCD 失败后无进程），接收机仍在线（`serial-post-openocd.txt`：`RX ready` 连续；`resources-post.txt`：`openocd_processes=0`、COM19 仍 Present）。
-- 未做：`targets`/`curstate`/`reg pc`/CPU1/`resume`/ELF `addr2line` 均未执行（因为 `init` 失败）；无 flash/load/eFuse/断点操作。
-- **最小阻塞原因**：当前 Windows 上 JTAG MI_02 虽绑定 `winusb.inf`，但 Espressif OpenOCD 的 libusb 后端无法打开该复合设备（libusbK/UsbDk 后端不可用）。需要 owner/管理员在 JTAG 接口上提供 libusb 兼容驱动/后端（例如 WinUSB 经 Zadig 绑定、libusbK 或 UsbDk），或换用支持该复合设备的 OpenOCD/主机；本线未安装/改动任何驱动。完成后再重跑同一 S2 脚本。
+- 驱动事实（安装后，`resources-pre-retry.txt`）：JTAG MI_02 `USB\VID_303A&PID_1001&MI_02\7&2A87C208&0&0002`，`Status=OK`，`Service=WinUSB`，`InfPath=oem37.inf`，`Provider=libwdi`，`DriverVersion=6.1.7600.16386`，`ProblemCode=0`；COM19 仍 `Status=OK`。本线未改驱动。
+- OpenOCD `v0.12.0-esp32-20240318`；`board/esp32s3-builtin.cfg`；`telnet_port 0`/`gdb_port 0`/`tcl_port 0`/`bindto 127.0.0.1`（wrapper 未改）。
+- **识别**：`esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)`；`Device found`；JTAG tap **CPU0 与 CPU1** 都读回 `0x120034e5`（Tensilica，part 0x2003）。
+- **核心可达性**：`[esp32s3.cpu0] Examination succeed`；`[esp32s3.cpu1] Unexpected OCD_ID = 00000000` → `Examination failed`。因此 **CPU0 可达；CPU1 未确认，不能声称双核运行**。
+- **连接影响**：OpenOCD `targets`/examine 期间报告 `[esp32s3.cpu0] Debug controller was reset.`、`Core was reset.`、`Target halted, PC=0x42015AA2`，并读 `Reset cause (21) - (USB UART reset)`。这是一次 **connection-time reset/halt**；归因于 OpenOCD 还是前序 USB reset 未证明，已标记；随后脚本显式 `halt` 得 PC=0x42015A2B，再 `resume`。
+- **CPU0 寄存器**（halted）：
+  - `pc (/32): 0x42015a2b`
+  - `ps (/32): 0x00060920`
+  - `a1 (/32): 0x3fcdb1a0`
+- **ELF 定位**：owner 现有 `receiver.elf` 与隔离构建 `receiver.elf` 都把 `0x42015a2b`/`0x42015aa2` 解析为 `<esp_hal::delay::Delay>::delay`（`receiver.8226ca29f71cbf15-cgu.0`，无源码行）；因设备镜像 hash 未校验，符号映射是 best-effort。证据 `addr2line.txt`。
+- **恢复/串口同步**：`resume ok`；OpenOCD 后 COM19 捕获到 5 次 `RX ready EWM22M 115200 frames=0 uart_errors=0`（`serial-post-retry.txt`），接收机恢复在线。
+- **资源**：`openocd_processes=0`；COM19/PnP 三设备仍 OK；临时 GDB 端口 55347 在 shutdown 后 `listener_55347_count=0`（`resources-post-retry.txt`）。
+- **脚本限制**：该 OpenOCD 构建没有 `curstate` 命令（`invalid command name "curstate"`）；状态从 `Target halted` 日志与串口反馈判定；`s2-openocd-probe.tcl` 语义未改。
+- **GDB 端口发现**：尽管传了 `gdb_port 0`，OpenOCD 仍输出 `starting gdb server for esp32s3.cpu0 on 0` 与 `Listening on port 55347`。这与正式设计“不能把端口 0 当可靠禁用”一致；本次未改脚本，会话 shutdown 后端口已关闭；绑定地址是否严格为 127.0.0.1 未在日志中证明。后续应使用明确的禁用设置/防火墙验证。
+- 未执行：`reset`/flash/load/eFuse/断点/内存写；CPU1 未 examine，故无 CPU1 寄存器；S3 的暂停/ELF 深入留待后续。
 
 ---
 
@@ -87,24 +81,25 @@ shutdown command invoked
 **本轮不执行 e2e，不能冒充 e2e。**
 
 - D0 报告已确认仓库当前没有 `debug.*` 动作、debug 会话/适配器、OpenOCD RPC、debug MCP 工具；MCP 12 KB 余量也不支持直接加第 13 个工具（见 D0 §5）。
-- 因此“开发版 MCP → Host → 适配器 → S3 → 窗口”没有可用的调试适配器链路；单独 OpenOCD 成功（本轮也未成功）也只能算链路预检，不能替代 e2e。
+- 本轮 S2 只到“OpenOCD CPU0 真实链路”这一层，且 CPU1 examination 失败、GDB 临时端口问题待处理；这只能算链路预检，不能替代“MCP→Host→适配器→S3→窗口”的 e2e。
 - 本轮只用串口输出证明接收机在线，不把串口输出或模拟数据写成真实 JTAG/e2e 证据。
-- D1–D3 另派工；S3 物理设备控制权本轮结束时交回。当前状态：**可接开发版 e2e 的前置条件未满足**（debug 适配器未实现 + S2 JTAG 被驱动阻塞）。
+- D1–D3 另派工；S3 物理设备控制权本轮结束时交回。当前状态：**可接开发版 e2e 的前置条件仍未满足**（debug 适配器未实现 + S2 只有 CPU0 且连接副作用未定）。
 
 ---
 
 ## 7. 未验/阻塞
 
-1. **S2 真实 JTAG 链路**：OpenOCD `init` 前 `LIBUSB_ERROR_NOT_FOUND`；未取到目标、CPU0/CPU1、PC、寄存器、单/双核状态、串口同步；需要 owner/管理员提供 libusb 兼容驱动/后端或换主机/工具后重跑。
-2. **外部写入镜像哈希**：设备由 owner 外部写入；本线只看到 boot log 段形状与 RS receiver 一致，未读 Flash 校验完整哈希，不能声称是本线构建的 `bc89acb5…` 或 owner ELF 的精确匹配。
-3. **无线接收**：`frames=0`，无 `TEVA1`/`TEV_JSON`；没有发射源时不能验证 LoRa 接收链路。
-4. **外部 G030 定时断电/USB 睡眠**：12 分钟内无掉线/重枚举，不能排除更长时间或实际断电；首次打开串口前有一次 `USB_UART_CHIP_RESET`，归因未证明。
-5. **S1 “常在线”**：12 分钟（跨两个约 298s 周期）稳定；未做 >12 min soak、不同 USB 口/主机、深度睡眠/断电组合。
-6. **S2 连接影响**：未建立连接，无法评估 OpenOCD 初始化是否暂停/复位目标；未承诺无扰。
-7. **e2e/D1–D3**：未实现 debug 适配器/动作/MCP 工具；本轮不执行、不以模拟/串口输出替代。
-8. **稳定版/安装/G030**：未连接/未启动稳定版 Host，未进入安装线，未操作 G030；未改驱动/PATH/注册表。
-9. **S3 断点/Flash**：未设置/清除断点，未写 Flash/eFuse/安全配置；S3 的 PC/核心控制留待 S2 打通后另行执行。
-10. **资源**：OpenOCD 进程 0、COM19 仍在、接收机 `RX ready` 继续；未验证长时间资源趋势。
+1. **S2 CPU0 链路已通、CPU1 未通**：CPU0 examination succeed，PC/PS/A1 已读；CPU1 两个 tap 都在，但 `Unexpected OCD_ID=00000000`、`Examination failed`，没有 CPU1 状态/PC。不能声称双核运行，也不能推断 CPU1 是否被应用关闭。
+2. **连接影响**：OpenOCD `targets`/examine 报告 debug controller + core reset、CPU0 halted PC=0x42015AA2、Reset cause 21 (USB UART reset)；归因于 OpenOCD 还是前序 USB reset 未证明。当前只能写“连接期间发生一次 reset/halt，随后 resume”；不能承诺无扰。
+3. **GDB 临时端口**：`gdb_port 0` 仍打开 55347 临时 GDB server；shutdown 后无监听。绑定地址是否严格 127.0.0.1 未证明；后续应显式禁用/防火墙验证，不能把端口 0 当可靠禁用。
+4. **外部写入镜像哈希**：设备由 owner 外部写入；本线未读 Flash 校验完整哈希；boot 段形状与 RS receiver 一致，但不能声称是本线 `bc89acb5…` 或 owner ELF 的精确匹配。ELF 符号映射是 best-effort。
+5. **无线接收**：`frames=0`，无 `TEVA1`/`TEV_JSON`；没有发射源时不能验证 LoRa 接收链路。
+6. **外部 G030 定时断电/USB 睡眠**：S1 12 分钟内无掉线/重枚举，不能排除更长时间或实际断电；首次打开串口前有一次 `USB_UART_CHIP_RESET`，归因未证明。
+7. **S1 “常在线”**：12 分钟（跨两个约 298s 周期）稳定；未做 >12 min soak、不同 USB 口/主机、深度睡眠/断电组合。
+8. **e2e/D1–D3**：未实现 debug 适配器/动作/MCP 工具；本轮不执行、不以模拟/串口输出替代。
+9. **稳定版/安装/G030**：未连接/未启动稳定版 Host，未进入安装线，未操作 G030；未改驱动/PATH/注册表（owner 已安装 oem37/libwdi 驱动，本线未改）。
+10. **S3 断点/Flash/寄存器写**：未设置/清除断点，未写 Flash/eFuse/安全配置，未写内存；S3 的进一步暂停/ELF 源码行定位留待后续。
+11. **资源**：OpenOCD 进程 0、COM19 仍在、接收机 `RX ready` 继续；临时 GDB 端口 55347 已无监听；未验证长时间资源趋势。
 
 ---
 
@@ -117,13 +112,19 @@ shutdown command invoked
 | `.../s1/pnp-11min.ndjson` | 12 分钟 PnP 稳定性 |
 | `.../s1/pnp-pre.txt` / `pnp-properties.txt` | 端口/USB 物理路径/驱动属性 |
 | `.../s1/summary.json` | S1 汇总 |
-| `.../s2/openocd-run.txt` | OpenOCD 原始输出（`init` 前 libusb 失败） |
-| `.../s2/openocd-debug.txt` | OpenOCD `-d3` 调试输出 |
-| `.../s2/libusb-debug.txt` | `LIBUSB_DEBUG=4` 输出（枚举/open -5） |
-| `.../s2/owner-receiver.elf` | owner 现有 RS receiver ELF（best-effort 符号化；未校验设备哈希） |
+| `.../s2/resources-pre-retry.txt` | 驱动安装后、S2 前：oem37/libwdi/WinUSB + COM19 |
+| `.../s2/serial-pre-retry.txt` | S2 前接收机在线输出 |
+| `.../s2/openocd-run.txt` | 驱动修复后 OpenOCD 原始输出（CPU0 成功、CPU1 失败、临时 GDB 端口） |
+| `.../s2/openocd-run-pre-driver.txt` | 驱动修复前的 libusb 失败原始输出（保留） |
+| `.../s2/openocd-debug.txt` / `libusb-debug.txt` | 驱动修复前的调试输出（原文件，保留） |
+| `.../s2/openocd-debug-pre-driver.txt` / `libusb-debug-pre-driver.txt` | 驱动修复前的调试输出（保留） |
+| `.../s2/summary-retry.json` | S2 重跑汇总：CPU0 PC/addr2line、CPU1 错误 |
+| `.../s2/summary.json` | S2 驱动前失败汇总（保留） |
+| `.../s2/addr2line.txt` | 0x42015a2b/0x42015aa2 → `<esp_hal::delay::Delay>::delay` |
+| `.../s2/owner-receiver.elf` | owner 现有 RS receiver ELF（best-effort；未校验设备哈希） |
 | `.../s2/owner-image-facts.md` | 外部镜像段形状/分区事实 |
-| `.../s2/summary.json` | S2 状态/寄存器/addr2line 汇总（本轮无 target/PC） |
-| `.../s2/chip-id.txt` | esptool chip_id（已执行；ESP32-S3 + MAC） |
+| `.../s2/chip-id.txt` | esptool chip_id（ESP32-S3 + MAC） |
 | `.../s2/serial-post-chipid.txt` | chip_id 重启后串口复核 |
-| `.../s2/serial-post-openocd.txt` | OpenOCD 失败后串口复核（接收机仍在线） |
-| `.../s2/resources-post.txt` | OpenOCD 进程 0 / COM19 / PnP |
+| `.../s2/serial-post-retry.txt` | S2 resume 后接收机 `RX ready`（5 次） |
+| `.../s2/resources-post-retry.txt` | openocd 进程 0、COM19、临时 GDB 端口无监听 |
+| `.../s2/serial-post-openocd.txt` / `resources-post.txt` | 驱动修复前失败后的串口/资源复核（保留） |

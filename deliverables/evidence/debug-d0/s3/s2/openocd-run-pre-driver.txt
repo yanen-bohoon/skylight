@@ -1,0 +1,18 @@
+openocd.exe : Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)
+所在位置 C:\Users\Administrator\orca\workspaces\dsh-io-workbench\debug-d0\scripts\debug-d0\s2-openocd-run.ps1:8 字符: 1
++ & $ocd -s $scripts -c 'telnet_port 0' -c 'gdb_port 0' -c 'tcl_port 0' ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Open On-Chip De...24-03-18-18:26):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Licensed under GNU GPL v2
+For bug reports, read
+	http://openocd.org/doc/doxygen/bugs.html
+Info : only one transport option; autoselecting 'jtag'
+Info : esp_usb_jtag: VID set to 0x303a and PID to 0x1001
+Info : esp_usb_jtag: capabilities descriptor set to 0x2000
+== S2 probe begin ==
+Error: libusb_open() failed with LIBUSB_ERROR_NOT_FOUND
+Error: esp_usb_jtag: could not find or open device!
+init failed: 
+shutdown command invoked

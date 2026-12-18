@@ -18,7 +18,7 @@
 5. **找到一个 OpenOCD 候选，但不是设计基准**：`C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp32\bin\openocd.exe`，4,131,328 B，SHA256 `46ffe44c…d14d878`，版本 `v0.12.0-esp32-20240318`。它带 `target/stm32u5x.cfg`（U5 家族级），但没有 U5A5/板级专门配置；其 `stm32x5x_common.cfg` 的 `examine-end` 确实写 DBGMCU（调试/看门狗）寄存器，`reset-init` 写 PLL/电压/FLASH_ACR——**不能声称“默认无扰”**；未在真实探针/板上验证（§8）。
 6. **无板可做/不可做已分开**：可做静态审计、源码导入计数、MCP 预算、候选脚本/哈希/事件钩子检查、假进程/模拟后端、夹具 UI 与性能方法演练；不可做真实探针/目标、USB/COM 枚举、OpenOCD `init/examine/reset`、寄存器/内存读写、烧录、U5A5 实板确认、稳定 Host 连接（§7、§8.7）。
 7. **等 D1 前需要澄清的重点**：用哪个 OpenOCD 发行包（xpack 0.12.0-7 未找到 vs ESP-IDF 构建）、debug 动作是否/何时进入公开动作面与 MCP 12 KB 如何取舍、日志/审计/会话种类/错误族的契约扩展、OpenOCD 配置副作用的可接受边界、ST-Link HLA vs dapdirect、以及资源仲裁模型（§9）。
-8. **v1.1 的 S3 首验后续进展**：接收机已确认为 **`D:/BHDJ/G030_TEVAE/TEVAE_ESP32_RS` 的 `receiver`**（产品接收机；C `tests/rx_keepalive_test.c` 仅台架备份，不写入）。RS receiver 已在隔离副本构建：ELF 219,484 B / app 91,424 B，写入计划 `0x10000..0x2651F`（app-only，不碰 NVS/分区表/thermal_base）。owner 后续让 COM19 枚举（MAC `CC:68:C7:8D:B4:0C`），S1 已完成 12 分钟在线观察（145 次 RX ready、0 掉线/重枚举）；**S2 OpenOCD 在 libusb `LIBUSB_ERROR_NOT_FOUND` 处阻塞**，未连接目标。**未写入/未擦除**；详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`（S0 见 `deliverables/U-调试专项-S0-S3首验现场核查.md`）。
+8. **v1.1 的 S3 首验后续进展**：接收机已确认为 **`D:/BHDJ/G030_TEVAE/TEVAE_ESP32_RS` 的 `receiver`**（产品接收机；C `tests/rx_keepalive_test.c` 仅台架备份，不写入）。RS receiver 已在隔离副本构建：ELF 219,484 B / app 91,424 B，写入计划 `0x10000..0x2651F`（app-only，不碰 NVS/分区表/thermal_base）。owner 后续让 COM19 枚举（MAC `CC:68:C7:8D:B4:0C`），S1 已完成 12 分钟在线观察（145 次 RX ready、0 掉线/重枚举）；owner 安装 oem37/libwdi 驱动后 **S2 CPU0 链路成功**（halt/PC/PS/A1/resume，PC 映射到 `<esp_hal::delay::Delay>::delay`），**CPU1 examination 失败**，并发现 `gdb_port 0` 实际开临时 GDB 端口。**未写入/未擦除**；详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`（S0 见 `deliverables/U-调试专项-S0-S3首验现场核查.md`）。
 
 ---
 
@@ -171,15 +171,15 @@ git merge --ff-only af059f4
 | 当前接入的 G030 TEV 发送机 ESP32-S3，允许刷入 `D:/BHDJ/G030_TEVAE/TEVAE_ESP32` 的接收机固件使其常在线 | 协调方已确认：接收机用 **RS 工作区 `TEVAE_ESP32_RS` 的 `receiver`**（产品接收机，COM19 接收机）；C 工作区 `tests/rx_keepalive_test.c` 是 bring-up 台架，仅备份、不写入 | **已确认**；RS receiver 已隔离构建，未写入 |
 | S0 核实实际工作区/构建说明/发送接收角色；尊重未提交内容；隔离构建；不默认分支/历史 bin 猜测 | C `main@fac91e1`（15 个未提交修改）是发送/深睡节点；RS `main@c02089c`（12 个未提交修改）有 receiver；隔离副本构建；未改原工作区；未使用历史 bin | 完成（见 S0 报告） |
 | 核对同一 PCB 引脚/供电/外设/分区/睡眠/USB 引脚/USB Serial/JTAG | `app_config.h` 与 HANDOFF 引脚一致；USB IO19/20；UART2 LoRa；UART1 G030；C 分区 `nvs 0x9000`/`phy 0xF000`/`app 0x10000+0x100000`；RS 分区另有 `factory 0x10000+0x3E0000`/`thermal_base 0x3F0000+0x6000`；`CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y`；生产发送固件 deep sleep；receiver 常在线 | 完成；G030 UART 波特率 921600 vs HANDOFF 115200 漂移已记录 |
-| 用稳定标识/物理路径/历史记录交叉确认；运行时核对芯片 ESP32-S3；多候选停止写入 | S0 当时 6 分钟无枚举；owner 后续让 COM19 枚举（MAC `CC:68:C7:8D:B4:0C`）；S1 完成，S2 被 libusb 驱动阻塞 | S0 停止写入；S1/S2 见实测报告 |
+| 用稳定标识/物理路径/历史记录交叉确认；运行时核对芯片 ESP32-S3；多候选停止写入 | S0 当时 6 分钟无枚举；owner 后续让 COM19 枚举（MAC `CC:68:C7:8D:B4:0C`）；S1 完成；S2 CPU0 成功、CPU1 失败（见实测报告） | S0 停止写入；S1/S2 见实测报告 |
 | 记录发送机可恢复构建/可信原件/恢复步骤 | C `build_prod`/`releases` app+full 哈希已登记；app-only `0x10000` 恢复命令已写 | 完成（未执行） |
 | S1 预置镜像+匹配 ELF/版本/摘要/活动分区/写入范围；优先 app-only；不猜偏移/不全擦/不改 eFuse/NVS | RS receiver ELF 219,484 B / app 91,424 B、RS 分区表/SHA256；写入范围 `0x10000..0x2651F`；不写 NVS/分区表/bootloader/thermal_base | 已备；未写入（owner 已外部写入） |
 | 11 分钟观察跨两个 ~298s 周期；记录掉线/重枚举/重启/串口/只读反馈 | 12 分钟、145 次 RX ready、0 掉线/重枚举/重启；frames=0，无 TEVA1/TEV_JSON | **完成**（见 S1/S2 报告） |
-| S2/S3 核对 USB Serial/JTAG CDC+JTAG、Espressif OpenOCD、`board/esp32s3-builtin.cfg`、工具链/脚本 | OpenOCD v0.12.0-esp32-20240318；`esp_usb_jtag` VID:PID 303A:1001；脚本哈希/事件钩子已登记；S2 `init` 前 `LIBUSB_ERROR_NOT_FOUND` | 只读完成；S2 阻塞 |
+| S2/S3 核对 USB Serial/JTAG CDC+JTAG、Espressif OpenOCD、`board/esp32s3-builtin.cfg`、工具链/脚本 | OpenOCD v0.12.0-esp32-20240318；`esp_usb_jtag` VID:PID 303A:1001；脚本哈希/事件钩子已登记；S2 CPU0 examine/halt/PC/PS/A1/resume；CPU1 `Unexpected OCD_ID=0`；`gdb_port 0` 开临时 55347 | S2 部分成功 |
 | 明窗 e2e：MCP→Host→适配器→S3，窗口同源证据；断开回收；串口继续；接收机在线 | 无 debug 适配器/MCP 工具；未启动 Host；未用模拟替代 | 未验/阻塞 |
 | 保留接收机在线；留存发送机恢复办法；报告外部 G030 断电/USB 睡眠/驱动/工具链/多候选/无法无扰 | 接收机在线（S1/S2 后 RX ready）；恢复原件已登记；驱动阻塞已记录 | 见 S1/S2 报告 |
 
-**结论**：v1.1 不改变 D0 的底座结论；它把首验对象改为 S3，并要求真实写入/调试。S1 已完成 12 分钟在线观察；S2 在 OpenOCD libusb 打开 JTAG 接口前阻塞；未写入/未擦除任何镜像。详细证据与最小下一步见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`（S0 见 `deliverables/U-调试专项-S0-S3首验现场核查.md`）。
+**结论**：v1.1 不改变 D0 的底座结论；它把首验对象改为 S3，并要求真实写入/调试。S1 已完成 12 分钟在线观察；S2 驱动修复后 CPU0 链路成功、CPU1 examination 失败、发现临时 GDB 端口；未写入/未擦除任何镜像。详细证据与最小下一步见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`（S0 见 `deliverables/U-调试专项-S0-S3首验现场核查.md`）。
 
 ---
 
@@ -578,7 +578,7 @@ v1.1 把首验对象改为 ESP32-S3，使用同一 `C:\Espressif` 工具树中�
 - OpenOCD 仍是 `v0.12.0-esp32-20240318`（§8.1），但 S3 路径是 `board/esp32s3-builtin.cfg` → `interface/esp_usb_jtag.cfg`（`adapter driver esp_usb_jtag`、`espusbjtag vid_pid 0x303a 0x1001`）→ `target/esp32s3.cfg`（`_CPUTAPID 0x120034e5`，默认双核）→ `target/esp_common.cfg` / `xtensa-core-esp32s3.cfg`。
 - 关键脚本点：`examine-end` 启用 semihosting；`gdb-attach` 在特定条件下 `reset halt`；`reset-assert-post` 调 `soft_reset_halt`；`program_esp` 会 `reset init`/`reset run`。连接可能暂停/复位目标，不能承诺无扰。
 - 工具链版本：ESP-IDF `v5.2.2-dirty`、esptool `4.14.0`、Python `3.11.2`；Rust esp 工具链 1.100.0-nightly / espflash 4.7.0。产品接收机（RS `receiver`）在隔离副本构建成功（ELF 219,484 B / app 91,424 B）；C `tests/rx_keepalive_test.c` 台架仅备份（app 246,656 B）。SHA256/分区见 S0 报告。
-- 当前设备已由 owner 让 COM19 枚举；S1 完成、S2 被 libusb/驱动阻塞；未启动 OpenOCD 目标会话；详细证据在 `deliverables/evidence/debug-d0/s3/toolchain-openocd.md`、`deliverables/U-调试专项-S0-S3首验现场核查.md` 与 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。
+- 当前设备已由 owner 让 COM19 枚举；S1 完成、S2 CPU0 链路成功/CPU1 失败；详细证据在 `deliverables/evidence/debug-d0/s3/toolchain-openocd.md`、`deliverables/U-调试专项-S0-S3首验现场核查.md` 与 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。
 
 ---
 
@@ -636,7 +636,7 @@ sed -n '1,200p' deliverables/evidence/debug-d0/openocd-u5-scripts.txt
 | `deliverables/evidence/debug-d0/version-and-boundary.txt` | 分支/HEAD/冻结 main/产品 commit/design-input 哈希/未做事项 |
 | `deliverables/evidence/debug-d0/sha256-manifest.txt` | 证据包与交付物的 SHA256 清单（见 §10.3） |
 | `deliverables/U-调试专项-S0-S3首验现场核查.md` | v1.1 S0 现场核查、设备/固件阻塞、接收台架构建与恢复记录 |
-| `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md` | S1 12 分钟在线观察、chip ID、S2 OpenOCD libusb 阻塞与资源复核 |
+| `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md` | S1 12 分钟在线观察、chip ID、S2 CPU0 链路/CPU1 失败/GDB 端口与资源复核 |
 | `deliverables/evidence/debug-d0/s3/rs-receiver/` | RS receiver 匹配 ELF/app-only/分区表/源/依赖/构建日志（产品接收镜像，未写入） |
 | `deliverables/evidence/debug-d0/s3/c-bench-backup/` | C `tests/rx_keepalive_test.c` 台架 app/ELF/源（仅备份，不写入） |
 | `deliverables/evidence/debug-d0/s3/recovery/` | C 发送机可恢复 app/full bin |

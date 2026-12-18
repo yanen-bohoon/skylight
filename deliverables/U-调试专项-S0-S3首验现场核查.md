@@ -3,7 +3,7 @@
 - **日期**：2026-12-18。
 - **依据**：`deliverables/design-input/明窗嵌入式调试专项设计-v1.1-ESP32-S3首验.md`（SHA256 `4277a93b…05825f`）；与 v1.0 合读，冲突处 v1.1 优先。
 - **最新协调决定（2026-12-18）**：接收机固件用 **`D:/BHDJ/G030_TEVAE/TEVAE_ESP32_RS` 的 `firmware`/`receiver`**（产品接收机；`receiver` 是 COM19 接收机）。C 工作区 `tests/rx_keepalive_test.c` 的 README 写明是 bring-up 台架测试、非生产固件，**只作备用，未经 owner/专家明确同意不写入**。
-- **结论**：S0 只读核查完成；接收机已按 RS 工作区隔离构建（`receiver` ELF 219,484 B / app 91,424 B，哈希见 §5）。S0 当时（06:46–06:52）6 分钟 55 次采样没有任何 ESP32-S3 COM/`303A:1001`；后续 owner 让 COM19 枚举，S1/S2 实测记录见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。**未烧录、未擦除、未改 eFuse/NVS/驱动。**
+- **结论**：S0 只读核查完成；接收机已按 RS 工作区隔离构建（`receiver` ELF 219,484 B / app 91,424 B，哈希见 §5）。S0 当时（06:46–06:52）6 分钟 55 次采样没有任何 ESP32-S3 COM/`303A:1001`；后续 owner 让 COM19 枚举，S1/S2 实测记录见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。**未烧录、未擦除、未改 eFuse/NVS；本线未改驱动（owner 已安装 oem37/libwdi）。**
 - **未做**：串口打开、芯片 ID 读取、烧录、11 分钟观察、JTAG 连接、复位/读寄存器、明窗 e2e。
 
 ---
@@ -15,11 +15,11 @@
 | 当前接入的 G030 TEV 发送机 ESP32-S3；刷接收机固件使其常在线 | C 工作区 `main` @ `fac91e1` 是发送/深睡节点，没有产品级 receiver；RS 工作区 `TEVAE_ESP32_RS` 有 `firmware/src/bin/receiver.rs` + `receiver` bin，文档明确 `receiver` 是 COM19 接收机 | **已确认用 RS `receiver`**；C 台架仅备用 |
 | S0 核实实际工作区/构建说明/发送接收角色；尊重未提交内容；隔离构建；不默认分支/历史 bin 猜测 | C/RS 两工作区均已核实；RS `main` @ `c02089c` + 12 个未提交文件；隔离副本构建；未改原工作区；未使用历史 bin | 完成 |
 | 核对同一 PCB 引脚/供电/外设/分区/睡眠/USB 引脚/USB Serial/JTAG | USB IO19/20；LoRa UART2；G030 UART1；RS 分区 `nvs 0x9000`/`phy 0xF000`/`factory 0x10000+0x3E0000`/`thermal_base 0x3F0000+0x6000`；8MB Flash；生产发送固件 deep sleep；receiver 常在线 | 完成；见 §2 |
-| 稳定标识/物理路径/历史记录交叉确认；运行时核对 ESP32-S3；多候选停止写入 | S0 当时 6 分钟无 COM/303A 枚举；后续 owner 让 COM19 枚举（MAC `CC:68:C7:8D:B4:0C`，与历史一致） | S0 停止写入；S1 在线观察完成；S2 驱动阻塞 |
+| 稳定标识/物理路径/历史记录交叉确认；运行时核对 ESP32-S3；多候选停止写入 | S0 当时 6 分钟无 COM/303A 枚举；后续 owner 让 COM19 枚举（MAC `CC:68:C7:8D:B4:0C`，与历史一致） | S0 停止写入；S1 在线观察完成；S2 驱动修复后 CPU0 通、CPU1 失败 |
 | 记录发送机可恢复构建/可信原件/恢复步骤 | C `build_prod`/`releases` app+full 哈希已登记；app-only 0x10000 恢复命令已写 | 完成（未执行） |
 | S1 预置镜像+匹配 ELF/版本/摘要/活动分区/写入范围；优先 app-only；不猜偏移/不全擦/不改 eFuse/NVS | RS receiver ELF/app/分区表/SHA256 已备；app-only 范围 `0x10000..0x2651F`；不写 NVS/分区表/bootloader/thermal_base | 已备；未写入 |
 | 11 分钟观察跨两个 ~298s 周期；记录掉线/重枚举/重启/串口/只读反馈 | 未执行（设备不在线/未写入） | 未验 |
-| S2/S3 核对 USB Serial/JTAG CDC+JTAG、Espressif OpenOCD、`board/esp32s3-builtin.cfg`、工具链/脚本 | OpenOCD v0.12.0-esp32-20240318；`esp_usb_jtag` VID:PID 303A:1001；脚本哈希/事件钩子已登记；未连接 | 只读完成 |
+| S2/S3 核对 USB Serial/JTAG CDC+JTAG、Espressif OpenOCD、`board/esp32s3-builtin.cfg`、工具链/脚本 | OpenOCD v0.12.0-esp32-20240318；`esp_usb_jtag` VID:PID 303A:1001；脚本哈希/事件钩子已登记；S2 CPU0 连接、CPU1 examine 失败 | S2 部分成功（见 S1/S2 报告） |
 | 明窗 e2e：MCP→Host→适配器→S3，窗口同源证据；断开回收；串口继续；接收机在线 | 未启动 Host；未连接 | 未验 |
 | 保留接收机在线；留存发送机恢复办法；报告外部 G030 断电/USB 睡眠/驱动/工具链/多候选/无法无扰 | 恢复原件已登记；其余未验 | 见 §8 |
 
@@ -85,7 +85,7 @@ python -m esptool --chip esp32s3 --port <PORT> --baud 460800 `
 
 - `[System.IO.Ports.SerialPort]::GetPortNames()` 为空；`VID_303A` PnP 无命中；`Win32_SerialPort` 为空；仅 ST-Link `0483:3748`（与本任务无关）。
 - 6 分钟监控（2026-12-18T06:46:49Z–06:52:44Z，55 次采样，5s 间隔）：`ports`/`esp` 全部为空。证据 `deliverables/evidence/debug-d0/s3/com-presence.ndjson`。
-- **后续**：owner 于 08:0x 让 COM19 枚举（`USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000`，MAC `CC:68:C7:8D:B4:0C`），S1 12 分钟观察完成；S2 OpenOCD 被 libusb/驱动阻塞。详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。
+- **后续**：owner 于 08:0x 让 COM19 枚举（`USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000`，MAC `CC:68:C7:8D:B4:0C`），S1 12 分钟观察完成；S2 驱动修复后 OpenOCD CPU0 链路成功、CPU1 examination 失败、GDB 临时端口发现；详见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。
 
 ### 4.2 历史记录（不作为当前身份）
 
@@ -175,7 +175,7 @@ RS `partitions.csv`（8MB）：
 | S0 当前设备唯一识别 | 已解除 | owner 后续让 COM19 枚举；MAC 与历史一致 |
 | S1 写入 | **未执行（按 owner 要求不重复刷写）** | 设备已由 owner 外部写入 |
 | S1 11 分钟观察 | **完成** | 12 分钟、145 次 RX ready、0 掉线/重枚举；见 S1/S2 报告 |
-| S2 JTAG 接入 | **阻塞** | OpenOCD libusb `LIBUSB_ERROR_NOT_FOUND`；未连接 target |
+| S2 JTAG 接入 | **部分成功** | CPU0 examine/halt/PC/PS/A1/resume 成功；CPU1 examine 失败；`gdb_port 0` 开临时 55347 |
 | S3 受控暂停/寄存器/ELF 定位 | 未执行 | 依赖 S2 |
 | 明窗 e2e | 未执行 | 无 debug 适配器/MCP 工具；不用模拟替代 |
 | 稳定版隔离 | 保持 | 未启动/连接/安装 |
@@ -184,9 +184,9 @@ RS `partitions.csv`（8MB）：
 
 ## 8. 风险/未验清单
 
-1. **设备唯一性**：S0 当时无 ESP32-S3 枚举；后续 owner 让 COM19 枚举，MAC `CC:68:C7:8D:B4:0C` 与历史一致；S1 已完成。S2 仍需驱动修复。
+1. **设备唯一性**：S0 当时无 ESP32-S3 枚举；后续 owner 让 COM19 枚举，MAC `CC:68:C7:8D:B4:0C` 与历史一致；S1 已完成；owner 安装 oem37/libwdi 后 S2 CPU0 通、CPU1 失败。
 2. **外部 G030 定时断电**：receiver 不睡，但整板可能被 G030 断电；12 分钟观察无掉线/重枚举，不能排除更长时间。
-3. **USB Serial/JTAG 驱动/接口**：CDC MI_00 `usbser` 与 JTAG MI_02 `WINUSB` 均 Present/OK；但 OpenOCD libusb `libusb_open` 返回 `LIBUSB_ERROR_NOT_FOUND`，S2 被驱动/后端阻塞；未自动改驱动。
+3. **USB Serial/JTAG 驱动/接口**：CDC MI_00 `usbser` 与 JTAG MI_02 `WINUSB` 均 Present/OK；owner 安装 oem37/libwdi WinUSB 后 OpenOCD 可打开；CPU0 通、CPU1 `Unexpected OCD_ID=0` examination 失败；本线未改驱动。
 4. **OpenOCD 连接副作用**：`examine-end` 启 semihosting、`gdb-attach` 条件 `reset halt`、`reset-assert-post` soft reset；可能暂停/复位目标；未实测。
 5. **分区兼容**：RS 分区表含 `thermal_base`；receiver 不使用 Flash 分区，app-only 与现有 C 分区表兼容。不得写 RS 分区表/thermal_base/NVS/eFuse，除非单独评审。
 6. **C 台架固件**：`tests/rx_keepalive_test.c` 仅为 bring-up 台架，非生产；仅备份，不写入（除非 owner/专家明确同意）。
@@ -200,8 +200,8 @@ RS `partitions.csv`（8MB）：
 ## 9. 最小下一步
 
 1. **不重复刷写**：owner 已外部写入接收机；S1 只做在线观察，未写/未擦。
-2. **S2 阻塞**：owner/管理员在 JTAG MI_02 上提供 libusb 兼容驱动/后端（WinUSB 经 Zadig、libusbK 或 UsbDk），或换用支持复合设备的 OpenOCD/主机；之后重跑 `scripts/debug-d0/s2-openocd-run.ps1`。
-3. S2 打通后记录目标/CPU0/CPU1/PC/寄存器/ELF 定位，短暂停并恢复；继续 S3。
+2. **S2 后续**：CPU1 examination 失败需单独确认（是否被应用/电源关闭，勿推断）；`gdb_port 0` 实际开了临时 55347，需显式禁用/绑定验证；CPU0 连接时有一次 reset/halt，需评估无扰边界。
+3. S3 需在 CPU0 链路与 CPU1 状态澄清后继续。
 4. 明窗 dev Host/MCP/窗口 e2e 需要 D1–D3 debug 适配器；不能用模拟/串口输出替代。
 5. 全程不碰稳定版 Host/安装/真实用户数据；不操作 G030；不写 eFuse/安全配置；只交独立开发线。
 
