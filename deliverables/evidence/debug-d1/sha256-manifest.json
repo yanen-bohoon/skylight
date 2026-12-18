@@ -1,0 +1,74 @@
+{
+  "schema": "skylight-runtime-retest-sha256/1",
+  "generatedAt": "2026-12-18T09:30:24.391Z",
+  "root": "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/deliverables/evidence/debug-d1",
+  "fileCount": 13,
+  "totalBytes": 279166,
+  "files": [
+    {
+      "path": "d1-e2e.json",
+      "bytes": 5794,
+      "sha256": "719fd22ca9c33b35fd9c6a4ee79a7110bcbe2133a697b6dad4a9a03706372f61"
+    },
+    {
+      "path": "d1-e2e.log",
+      "bytes": 441,
+      "sha256": "7d8319640c60911aef3ad6af35533ff4b7a46b50a49ffb82681a057b614c443c"
+    },
+    {
+      "path": "mcp-budget-13.json",
+      "bytes": 2889,
+      "sha256": "70396724226658ec13b461104186c75d83c25dfe5d273630fbe45ac503be873b"
+    },
+    {
+      "path": "mcp-budget-13.md",
+      "bytes": 1196,
+      "sha256": "462c1548ea60796ecc82db2913c0745802a6efd7a0dc1a56cc0afe714f2f933c"
+    },
+    {
+      "path": "mutations.json",
+      "bytes": 5685,
+      "sha256": "1baae82d48107dbd271860df268a8248c3a41965fbae7a054d69a963c3f03ed7"
+    },
+    {
+      "path": "mutations.txt",
+      "bytes": 3947,
+      "sha256": "5f5643af544418ed96c9cccb22526b01f62cb4235f99fb35fb009482388779c5"
+    },
+    {
+      "path": "negatives.json",
+      "bytes": 2836,
+      "sha256": "58873129b6b6e719268dad3e8a2262b8acd568c3ad179e00d780b39ef871cb4f"
+    },
+    {
+      "path": "npm-test-summary.txt",
+      "bytes": 287,
+      "sha256": "cd4a24e8757afa8c8aa2d25632f8c9fa24e842974e2a661978ca472d76adf582"
+    },
+    {
+      "path": "npm-test.log",
+      "bytes": 190493,
+      "sha256": "bd9a3367fa71622af1f65fa0c59a67d18dd377b0fba6d8d970f80fb9d8bfc820"
+    },
+    {
+      "path": "real-tool-check.json",
+      "bytes": 1985,
+      "sha256": "76ca26a06ab984176149deb6d5bcbeaa2ecfcba5b1c6748df5e217071696b797"
+    },
+    {
+      "path": "resource-3state.json",
+      "bytes": 18120,
+      "sha256": "abbbab24b4011690a77fcac88089b834d63408d0e6181ddfaf1f310fa61d5f6d"
+    },
+    {
+      "path": "validation.json",
+      "bytes": 823,
+      "sha256": "815733cb96f567b0dd2bdf62773645f4a6e1b034c44bb0376abe47ea3e10588c"
+    },
+    {
+      "path": "window-device-summary.png",
+      "bytes": 44670,
+      "sha256": "4f1b6dae23ebedc03b91cc16418a508272c0d8c6d55ed63689b31a7531f4024e"
+    }
+  ]
+}

@@ -1,0 +1,231 @@
+{
+  "schema": "skylight-debug-d1-e2e/1",
+  "generatedAt": "2026-12-18T09:17:00.694Z",
+  "platform": "win32",
+  "node": "v24.15.0",
+  "workspace": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0",
+  "simulatedPass": true,
+  "realDeviceVerified": false,
+  "windowRequested": true,
+  "host": {
+    "pid": 15268,
+    "discoveryFile": "host-15268-41fzmuek.json",
+    "url": "http://127.0.0.1:59014",
+    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d1-enabled-pkVqfN",
+    "simulated": true
+  },
+  "open": {
+    "sessionId": "sim-debug-1",
+    "runId": "run-1",
+    "endpointId": "sim-probe:sim-board-1",
+    "endpointGeneration": 1,
+    "binding": "confirmed",
+    "simulated": true
+  },
+  "existingSummary": {
+    "binding": "confirmed",
+    "axes": {
+      "interface": {
+        "value": "online",
+        "source": "sim:debug"
+      },
+      "probe": {
+        "value": "available",
+        "source": "sim:debug"
+      },
+      "target": {
+        "value": "reachable",
+        "source": "sim:debug"
+      },
+      "cpu": {
+        "value": "running",
+        "source": "sim:debug"
+      },
+      "firmware": {
+        "value": "unknown",
+        "source": "sim:debug"
+      },
+      "occupancy": {
+        "value": "busy",
+        "source": "sim:debug"
+      }
+    },
+    "allSourcesSimulated": true
+  },
+  "window": {
+    "status": "ok",
+    "port": 59019,
+    "logs": {
+      "stdout": "\r\n",
+      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:59019/devtools/browser/e9508e1e-c5a8-49f1-b883-efd7e883280d\r\n"
+    },
+    "hasDeviceSummary": true,
+    "summaryText": "设备状态 · [sim] sim-board-1\n已确认\n真实运行\nHost 设备投影 2026-12-18 17:17:02\n刷新设备投影\n在线证据：interface=online · source=sim:debug · observedAt=2026-12-18 17:17:01 · validUntil=2026-12-18 17:17:31\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(simulated) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n尚未观测到设备输出（不代表设备无输出）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "showsSimulatedDevice": true,
+    "screenshot": "window-device-summary.png"
+  },
+  "progress": [
+    {
+      "at": 1797585422510,
+      "step": 0,
+      "operationId": "op-d1-e2e-run"
+    },
+    {
+      "at": 1797585422547,
+      "step": 1,
+      "operationId": "op-d1-e2e-run"
+    },
+    {
+      "at": 1797585422595,
+      "step": 2,
+      "operationId": "op-d1-e2e-run"
+    }
+  ],
+  "run": {
+    "cancelled": true,
+    "code": "session/aborted",
+    "operationId": "op-d1-e2e-run",
+    "reason": "caller"
+  },
+  "cursor": {
+    "nextCursor": 7,
+    "phases": [
+      "started",
+      "progress",
+      "progress",
+      "progress",
+      "cancel-requested",
+      "cancelled"
+    ],
+    "operationIds": [
+      "op-d1-e2e-run"
+    ]
+  },
+  "close": {
+    "closed": true,
+    "state": "closed",
+    "simulated": true
+  },
+  "afterClose": {
+    "state": "closed",
+    "occupancy": "idle",
+    "occupancySource": "sim:debug"
+  },
+  "statsAfterClose": {
+    "simulated": true,
+    "enabled": true,
+    "sessions": 0,
+    "totalSessions": 1,
+    "timers": 0,
+    "listeners": 0,
+    "processes": 0,
+    "pending": 0
+  },
+  "steps": [
+    {
+      "name": "probe",
+      "status": 200,
+      "ok": true,
+      "code": null
+    },
+    {
+      "name": "open",
+      "status": 200,
+      "ok": true,
+      "code": null
+    },
+    {
+      "name": "devices.state (before)",
+      "status": 200,
+      "ok": true,
+      "code": null
+    },
+    {
+      "name": "cancel",
+      "status": 200,
+      "ok": true,
+      "code": null
+    },
+    {
+      "name": "run result",
+      "status": 400,
+      "ok": false,
+      "code": "session/aborted"
+    },
+    {
+      "name": "read",
+      "status": 200,
+      "ok": true,
+      "code": null
+    },
+    {
+      "name": "close",
+      "status": 200,
+      "ok": true,
+      "code": null
+    },
+    {
+      "name": "state (after close)",
+      "status": 200,
+      "ok": true,
+      "code": null
+    },
+    {
+      "name": "stats (after close)",
+      "status": 200,
+      "ok": true,
+      "code": null
+    }
+  ],
+  "hostLogs": {
+    "stdout": "",
+    "stderr": ""
+  },
+  "hostExit": {
+    "exit": 0
+  },
+  "disabledStats": {
+    "simulated": true,
+    "enabled": false,
+    "sessions": 0,
+    "totalSessions": 0,
+    "timers": 0,
+    "listeners": 0,
+    "processes": 0,
+    "pending": 0
+  },
+  "disabledProbe": {
+    "ok": false,
+    "code": "device/unsupported",
+    "reason": "debug-sim-disabled"
+  },
+  "disabledDevices": [],
+  "disabledSteps": [
+    {
+      "name": "stats",
+      "status": 200,
+      "ok": true,
+      "code": null
+    },
+    {
+      "name": "probe",
+      "status": 400,
+      "ok": false,
+      "code": "device/unsupported"
+    },
+    {
+      "name": "devices.list",
+      "status": 200,
+      "ok": true,
+      "code": null
+    }
+  ],
+  "disabledHostLogs": {
+    "stdout": "",
+    "stderr": ""
+  },
+  "disabledHostExit": {
+    "exit": 0
+  },
+  "log": "[D1] starting isolated host (enabled)\n[D1] probe → 200 ok\n[D1] open → 200 ok\n[D1] devices.state (before) → 200 ok\n[D1] cancel → 200 ok\n[D1] run result → 400 session/aborted\n[D1] read → 200 ok\n[D1] close → 200 ok\n[D1] state (after close) → 200 ok\n[D1] stats (after close) → 200 ok\n[D1] starting isolated host (default off)\n[D1-off] stats → 200 ok\n[D1-off] probe → 400 device/unsupported\n[D1-off] devices.list → 200 ok"
+}

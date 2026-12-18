@@ -1,5 +1,5 @@
 /**
- * 主机组合根：把 §4.4 的 39 个动作实际依赖的服务**真的造出来**（§2.1 L5）。
+ * 主机组合根：把 §4.4 的 41 个动作实际依赖的服务**真的造出来**（§2.1 L5）。
  *
  * 这一层只做三件事：解析目录、`new` 实例、把实例按动作面的名字交出去。**不写业务逻辑**，
  * 也不 import 旧的 `index.js`（那是 DSH 插件形态的装配，§8.3 会退役）——这里照它同样的
@@ -17,6 +17,7 @@ import { listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
+import { createDebugService, debugSimEnabled } from '../host/debug-service.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -203,6 +204,16 @@ export function createHostServices({
   // 仍然保留（DeviceService #syncSessions），两条路都到位。
   devices.attachSessionService(serial);
 
+  // ⑦ D1：模拟调试会话。默认关闭：只有显式 `SKYLIGHT_DEBUG_SIM=1` 且设置隔离
+  //    `SKYLIGHT_HOME` 时才启用；关闭时只是一个小对象，无进程/计时器/监听/DOM。
+  //    入口是 F7 壳能力（`sim.debug`），不开公开动作、不开 MCP 工具。
+  const debug = createDebugService({
+    enabled: debugSimEnabled(env),
+    devices,
+    audit: hostAudit,
+    now,
+  });
+
   return {
     sessions: serial,
     ssh,
@@ -213,10 +224,12 @@ export function createHostServices({
     flash,
     audit: hostAudit,
     devices,
+    debug,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
+      await debug.dispose?.();
       devices.dispose?.();
       await serial.dispose();
     },

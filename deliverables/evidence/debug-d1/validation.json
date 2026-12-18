@@ -1,0 +1,42 @@
+{
+  "schema": "skylight-debug-d1-validation/1",
+  "generatedAt": "2026-12-18T09:30:17.272Z",
+  "ok": true,
+  "problems": [],
+  "warnings": [],
+  "parts": {
+    "e2e": {
+      "ok": true,
+      "problems": [],
+      "warnings": []
+    },
+    "resource": {
+      "ok": true,
+      "problems": [],
+      "warnings": []
+    },
+    "budget": {
+      "ok": true,
+      "problems": [],
+      "warnings": []
+    }
+  },
+  "evidence": {
+    "e2e": {
+      "simulatedPass": true,
+      "window": "ok"
+    },
+    "resource": {
+      "verdict": {
+        "defaultOffZeroRuntime": true,
+        "closeReleasesRuntime": true,
+        "processCountBackToBaseline": true,
+        "note": "模拟通过；真实 OpenOCD 进程/内存预算未验。"
+      }
+    },
+    "budget": {
+      "toolCount": 12,
+      "jsonBytes": 11791
+    }
+  }
+}
