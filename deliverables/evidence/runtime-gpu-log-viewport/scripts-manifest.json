@@ -1,0 +1,81 @@
+{
+  "schema": "skylight-gpu-log-viewport-scripts/1",
+  "generatedAt": "2026-12-18T05:35:39.267Z",
+  "local": {
+    "config.json": {
+      "bytes": 4437,
+      "sha256": "45d079aa346a91de92073cadac9fb816a9436332a721d8ca7459d6d769bc0ffb"
+    },
+    "font-profile.json": {
+      "bytes": 746,
+      "sha256": "8eb65dbe4d2ce64b34f24a1239c26d10c247f494b90585ea815aa7ea4d5e38d8"
+    },
+    "README.md": {
+      "bytes": 11523,
+      "sha256": "8860960a547874b4f1379894ec8d5bb435745c39b49a2d8e2f838cb7d394b7f9"
+    },
+    "prepare.mjs": {
+      "bytes": 10109,
+      "sha256": "3164f749baacb290898a81daed4660cc0ec6dbe9e517c4aaff56046a47792886"
+    },
+    "fixture-log-viewport.mjs": {
+      "bytes": 11549,
+      "sha256": "7e25ef157220d298d0579fbac85001c5f7f3e138187e838eea1b22e1fc854014"
+    },
+    "shell-probe.mjs": {
+      "bytes": 5273,
+      "sha256": "6b593523972d4cb9c0b29c50bd8574e424b85ce1e2de6927610ec10dd297eccd"
+    },
+    "run.mjs": {
+      "bytes": 53693,
+      "sha256": "1e9040928717da336808d03ceb7959eb736d295525a5bdcf33aec79e7818937f"
+    },
+    "suite.mjs": {
+      "bytes": 8780,
+      "sha256": "2e831142889ab2e1423194b6bcb274c1986657eea16715dccae64417b7b3a01b"
+    },
+    "summarize.mjs": {
+      "bytes": 41547,
+      "sha256": "188906c4dda93385a19f136e5129c3412413619cfac8d799bd693546d90ff4d9"
+    },
+    "version-check.mjs": {
+      "bytes": 4885,
+      "sha256": "2d268e9dccac70390692a9a16c5a0c430909e874c4441f41d33c88027d7bad4f"
+    },
+    "manifest.mjs": {
+      "bytes": 4848,
+      "sha256": "31439d54d462bb9298ace576b2080dd038b68e4b8936d53228a89f9b17355ae4"
+    }
+  },
+  "shared": {
+    "scripts/runtime-gpu-diagnose/sampler.ps1": {
+      "bytes": 7771,
+      "sha256": "5290bc3c62d3766cbb9403de32ee844532138d4c6f89f2f19eca7bf4522673c9"
+    },
+    "scripts/runtime-gpu-diagnose/probe-common.mjs": {
+      "bytes": 6598,
+      "sha256": "6cbcad62c0a2ea58d3dcb5dcb470ddf105cf5397d89c679ec3dae71b4806a58f"
+    },
+    "scripts/runtime-gpu-diagnose/manifest.mjs": {
+      "bytes": 1343,
+      "sha256": "ffeb90484cc88332e7d68fda89004c43d607910b95ade18c50fb0aa1ca4c2802"
+    },
+    "scripts/runtime-perf/prepare.mjs": {
+      "bytes": 7975,
+      "sha256": "926b4d9266f3e77a8425f6c03d857cbc0081749722aa31e6ec0c8bc88a3b2fde"
+    },
+    "scripts/runtime-perf/fixture.mjs": {
+      "bytes": 9852,
+      "sha256": "b58b472ba5cb5afcb3990436c47a0c655cd3bb62fc1fd502a7df257e70d13dd9"
+    },
+    "scripts/runtime-perf/common.mjs": {
+      "bytes": 6049,
+      "sha256": "3f0c006fbbcdbb434e0ce8cdab2a0979c3c3e0c923fc30fec71b0b5e8306dcb1"
+    }
+  },
+  "report": {
+    "path": "deliverables/U-GPU日志视口验证-报告.md",
+    "bytes": 28706,
+    "sha256": "8edcbe866f2bbd29bf78d0502f1a7f7fe7c61e1ea23237be00a5125559e9aebd"
+  }
+}

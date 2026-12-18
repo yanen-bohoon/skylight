@@ -1,0 +1,13 @@
+{
+  "schema": "skylight-gpu-log-viewport-font/1",
+  "source": "产品 CSS：.dsl-log / .dsl-log-virtual（本套件不修改字体，只逐轮实测并校验）",
+  "family": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+  "size": "12px",
+  "lineHeight": "19.8px",
+  "rowHeightPx": 27,
+  "columns": 158,
+  "logRect": { "x": 302, "y": 229.84375, "width": 978, "height": 553.15625 },
+  "visibleRowsAtTop": 21,
+  "measuredFrom": "12 轮 log-states.json；base/ov0/ov128/repeat 的 fontFamily/fontSize/lineHeight/rect/columns/rowHeight 完全一致",
+  "note": "字体由产品 CSS 固定，不是本轮变量；记录在这里是为了让复跑时能核对可见内容/字体是否被意外改变。"
+}

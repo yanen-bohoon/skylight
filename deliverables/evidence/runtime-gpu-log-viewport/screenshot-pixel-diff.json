@@ -1,0 +1,403 @@
+{
+  "schema": "skylight-gpu-log-viewport-screenshot-diff/1",
+  "method": "Pillow ImageChops.difference; exact RGB pixel inequality; bbox is [left,top,right,bottom]",
+  "pairs": [
+    {
+      "cycle": 1,
+      "state": "top",
+      "left": "base-ov8-r1",
+      "right": "ov0-r1",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 0,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0,
+      "bbox": null,
+      "identical": true
+    },
+    {
+      "cycle": 1,
+      "state": "top",
+      "left": "base-ov8-r1",
+      "right": "ov128-r1",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 14,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0013,
+      "bbox": [
+        316,
+        795,
+        317,
+        809
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 1,
+      "state": "top",
+      "left": "base-ov8-r1",
+      "right": "repeat-r1",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 69871,
+      "totalPixels": 1049600,
+      "diffPercent": 6.6569,
+      "bbox": [
+        311,
+        219,
+        827,
+        809
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 1,
+      "state": "bottom",
+      "left": "base-ov8-r1",
+      "right": "ov0-r1",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 14,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0013,
+      "bbox": [
+        316,
+        795,
+        317,
+        809
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 1,
+      "state": "bottom",
+      "left": "base-ov8-r1",
+      "right": "ov128-r1",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 0,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0,
+      "bbox": null,
+      "identical": true
+    },
+    {
+      "cycle": 1,
+      "state": "bottom",
+      "left": "base-ov8-r1",
+      "right": "repeat-r1",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 68396,
+      "totalPixels": 1049600,
+      "diffPercent": 6.5164,
+      "bbox": [
+        311,
+        248,
+        827,
+        769
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 2,
+      "state": "top",
+      "left": "base-ov8-r2",
+      "right": "ov0-r2",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 14,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0013,
+      "bbox": [
+        316,
+        795,
+        317,
+        809
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 2,
+      "state": "top",
+      "left": "base-ov8-r2",
+      "right": "ov128-r2",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 14,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0013,
+      "bbox": [
+        316,
+        795,
+        317,
+        809
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 2,
+      "state": "top",
+      "left": "base-ov8-r2",
+      "right": "repeat-r2",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 69857,
+      "totalPixels": 1049600,
+      "diffPercent": 6.6556,
+      "bbox": [
+        311,
+        219,
+        827,
+        763
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 2,
+      "state": "bottom",
+      "left": "base-ov8-r2",
+      "right": "ov0-r2",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 0,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0,
+      "bbox": null,
+      "identical": true
+    },
+    {
+      "cycle": 2,
+      "state": "bottom",
+      "left": "base-ov8-r2",
+      "right": "ov128-r2",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 0,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0,
+      "bbox": null,
+      "identical": true
+    },
+    {
+      "cycle": 2,
+      "state": "bottom",
+      "left": "base-ov8-r2",
+      "right": "repeat-r2",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 68396,
+      "totalPixels": 1049600,
+      "diffPercent": 6.5164,
+      "bbox": [
+        311,
+        248,
+        827,
+        769
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 3,
+      "state": "top",
+      "left": "base-ov8-r3",
+      "right": "ov0-r3",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 0,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0,
+      "bbox": null,
+      "identical": true
+    },
+    {
+      "cycle": 3,
+      "state": "top",
+      "left": "base-ov8-r3",
+      "right": "ov128-r3",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 14,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0013,
+      "bbox": [
+        316,
+        795,
+        317,
+        809
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 3,
+      "state": "top",
+      "left": "base-ov8-r3",
+      "right": "repeat-r3",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 69871,
+      "totalPixels": 1049600,
+      "diffPercent": 6.6569,
+      "bbox": [
+        311,
+        219,
+        827,
+        809
+      ],
+      "identical": false
+    },
+    {
+      "cycle": 3,
+      "state": "bottom",
+      "left": "base-ov8-r3",
+      "right": "ov0-r3",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 0,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0,
+      "bbox": null,
+      "identical": true
+    },
+    {
+      "cycle": 3,
+      "state": "bottom",
+      "left": "base-ov8-r3",
+      "right": "ov128-r3",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 0,
+      "totalPixels": 1049600,
+      "diffPercent": 0.0,
+      "bbox": null,
+      "identical": true
+    },
+    {
+      "cycle": 3,
+      "state": "bottom",
+      "left": "base-ov8-r3",
+      "right": "repeat-r3",
+      "sizeLeft": [
+        1280,
+        820
+      ],
+      "sizeRight": [
+        1280,
+        820
+      ],
+      "diffPixels": 68410,
+      "totalPixels": 1049600,
+      "diffPercent": 6.5177,
+      "bbox": [
+        311,
+        248,
+        827,
+        809
+      ],
+      "identical": false
+    }
+  ]
+}

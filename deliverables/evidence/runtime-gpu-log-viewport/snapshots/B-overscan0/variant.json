@@ -1,0 +1,38 @@
+{
+  "schema": "skylight-gpu-log-viewport-variant/1",
+  "label": "B-overscan0",
+  "kind": "overscan",
+  "createdAt": "2026-12-18T05:00:45.838Z",
+  "sourceCommit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+  "sourceTree": "2151c50daf5d81fc033fff279928c211297b62b5",
+  "sourceArchiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+  "modifiedPaths": [
+    "client.js"
+  ],
+  "files": {
+    "client.js": {
+      "beforeBytes": 1365434,
+      "beforeSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+      "afterBytes": 1365434,
+      "afterSha256": "78c9af9650505db6db38126c2cc31d758b1ef2135297861b11a6b8dfe4a839cc"
+    }
+  },
+  "parameter": {
+    "name": "LOG_OVERSCAN_ROWS",
+    "before": 8,
+    "after": 0
+  },
+  "diff": {
+    "anchor": "const LOG_OVERSCAN_ROWS = 8;",
+    "replacement": "const LOG_OVERSCAN_ROWS = 0;",
+    "line": 3408,
+    "lines": [
+      {
+        "line": 3408,
+        "before": "    const LOG_OVERSCAN_ROWS = 8;",
+        "after": "    const LOG_OVERSCAN_ROWS = 0;"
+      }
+    ]
+  },
+  "note": "只在可写快照副本的已构建 client.js 中替换一处常量；产品仓库与其余快照文件不变。"
+}
