@@ -1,7 +1,8 @@
 # rune-prototype（明窗 × Rune 复刻原型）
 
 明窗（Skylight 0.4.0）× Rune 的一比一复刻原型。不改明窗生产代码、不接真实设备。
-第一单元完成调研/构建冒烟/UI 盘点；**第二单元已实现第一批两态：主窗空闲 + 活跃日志**。
+第一单元完成调研/构建冒烟/UI 盘点；第二单元实现第一批两态（主窗空闲 + 活跃日志）；
+**第三单元实现设置/新建会话/设备抽屉/烧录中、浅色主题、系统三键、高 DPI、IME/复制/滚动条与 release 骨架**。
 
 ## 先读什么
 
@@ -18,6 +19,11 @@ $env:CARGO_TARGET_DIR = 'D:\rune-target'
 Set-Location '<repo>\deliverables\rune-prototype\app'
 cargo build                                                   # 约 223 s（复用已编译 Rune）
 D:\rune-target\debug\rune-skylight-prototype.exe --scene log-active
+D:\rune-target\debug\rune-skylight-prototype.exe --scene settings
+D:\rune-target\debug\rune-skylight-prototype.exe --scene new-session
+D:\rune-target\debug\rune-skylight-prototype.exe --scene device-drawer
+D:\rune-target\debug\rune-skylight-prototype.exe --scene flashing
+D:\rune-target\debug\rune-skylight-prototype.exe --scene log-light
 D:\rune-target\debug\rune-skylight-prototype.exe --snap log-active.png --scene log-active --size 1280x820 --scale 1
 
 # 第一单元冒烟（按需）
@@ -41,6 +47,7 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 | `evidence/cjk-smoke/` | 中文冒烟：headless PNG、窗口截图、GPU 日志、`--tree` 摘要 |
 | `evidence/build/` | Rune hello / cjk-smoke 构建的原始日志与耗时摘要 |
 | `evidence/p1p2/` | 第一批两态的 headless 截图、并排图、差异热图、差异度量、窗口实拍与交互证据；说明见 `REPORT.md` |
+| `evidence/p3/` | 设置/新建会话/设备抽屉/烧录中与浅色日志的闸门图/热图/度量；IME、复制、滚动条、2000 行、DPI、标题栏与 release/perf 骨架证据；说明见 `REPORT.md` |
 | `screenshots/` | S01/S04/S05 安装版 0.4.0 实拍（深色闸门）；S02/S06 及 `-light` 为对照；R01–R08 为面板形态参考（非 0.4.0 壳） |
 
 ## 边界

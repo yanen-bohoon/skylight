@@ -5,7 +5,8 @@ param(
   [Parameter(Mandatory = $true)][string]$Exe,
   [Parameter(Mandatory = $true)][string]$OutDir,
   [string]$WindowTitle = 'Skylight Prototype',
-  [string]$Scene = ''
+  [string]$Scene = '',
+  [string]$ScriptPath = ''
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -42,6 +43,7 @@ public class RuneLiveWin {
 [void][RuneLiveWin]::SetProcessDpiAwarenessContext([IntPtr](-4))
 $argList = @()
 if ($Scene -ne '') { $argList += @('--scene', $Scene) }
+if ($ScriptPath -ne '') { $argList += @('--window-script', $ScriptPath) }
 if ($argList.Count -gt 0) {
   $p = Start-Process -FilePath $Exe -ArgumentList $argList -PassThru
 } else {

@@ -1,0 +1,5 @@
+虚拟滚动（log-2000 场景）
+- 模型行数：2000（fixture）
+- 元素树里实际挂载的 log-<i> 行：42（视口 + overscan）
+- 说明：El::virtual_rows 只构建可见/overscan 行；2000 行不会全部挂到树里。
+证据：log-2000.png、log-2000.json

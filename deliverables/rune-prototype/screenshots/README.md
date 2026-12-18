@@ -39,6 +39,20 @@ node deliverables\rune-prototype\scripts\capture-refs.mjs
 
 > 说明：`capture-refs.mjs` 依赖本机路径（仓库、快照、安装目录），是取证脚本不是产品代码。
 
+## 第三批新增（S07–S12，安装版 0.4.0）
+
+| 文件 | 内容 | 实拍条件 |
+|---|---|---|
+| `S07-settings-dark-0.4.0.png` | 设置弹窗（深，空背景） | 安装版 CDP，1280×820，DPR1，隔离 profile + fixture Host |
+| `S08-new-session-dark-0.4.0.png` | 新建会话内联卡（深） | 同上；0.4.0 壳把新会话卡放在侧栏，不是居中弹窗 |
+| `S09-device-drawer-dark-0.4.0.png` | 设备抽屉（深，COM20/COM19） | 同上；设备记录是隔离 profile 的 localStorage 夹具 |
+| `S10-flashing-dark-0.4.0.png` | 烧录中（深，黄条 + 烧录日志 + 发送禁用） | 同上；fixture 模拟烧录，进度步进 800ms；0.4.0 黄条只在前 ~600ms 出现，取 t=600ms |
+| `S11-settings-light-0.4.0.png` | 设置弹窗（浅，空背景） | 同上，light 主题 |
+| `S12-log-active-light-0.4.0.png` | 活跃日志（浅，底部，1,000 行） | 同上，light 主题 |
+
+> **闸门掩膜**：安装版参考图来自 CDP，不含 OS 绘制的标题栏三键；原型用 Rune `App::titlebar`
+> 把三键画在内容里。img-diff 统一用 `--mask 1142,0,138,40` 排除尾随系统按钮区。
+
 ## 其他参考图
 
 | 文件 | 来源 | 说明 |
@@ -55,4 +69,4 @@ node deliverables\rune-prototype\scripts\capture-refs.mjs
 - S01/S04/S05 的 1280×820 是**客户端内容区**，不是含边框的窗口外框（外框约 1296×828）。
 - 旧 S04/S05 是浅色，不是文件名里的「dark」；本轮已用安装版深色实拍替换为 S04/S05，
   旧图保留为 `-light` 版本。
-- S03 旧图是 DSH 面板形态，不能作为 0.4.0 闸门；0.4.0 浅色空态目前没有实拍。
+- S03 旧图是 DSH 面板形态，不能作为 0.4.0 闸门；0.4.0 浅色空态已由 S11 补上（空背景设置）。

@@ -25,6 +25,12 @@ enum Scene {
     Idle,
     LogActive,
     LogScrolled,
+    Settings,
+    SettingsLight,
+    NewSession,
+    DeviceDrawer,
+    Flashing,
+    LogLight,
 }
 
 struct State {
@@ -45,10 +51,34 @@ struct State {
     last_visible: usize,
     /// 视觉滚动条滑块距日志视口顶部的距离（参考图是 6px 宽、约 11px 高的拇指）。
     thumb_top: f32,
+    /// 拖动滚动条时的起点（指针在轨道内的 y）与拇指起始位置。
+    thumb_drag_y: f32,
+    thumb_drag_base: f32,
+    /// 性能采样模式的追加速率（行/秒，0 = 关闭）；由 `SKYLIGHT_PERF_FEED` 开启。
+    perf_feed: f64,
+    perf_accum: f64,
+    perf_last: f64,
     send: TextEdit,
     search: TextEdit,
     send_focused: bool,
     filter_count: u32,
+    // 第三批：主题与代表性界面。
+    dark: bool,
+    settings_open: bool,
+    new_session_open: bool,
+    drawer_open: bool,
+    flashing: bool,
+    appearance_choice: usize,
+    scope_choice: usize,
+    send_mode_choice: usize,
+    parse_on: bool,
+    timestamps_on: bool,
+    levels_on: bool,
+    max_lines: TextEdit,
+    max_bytes: TextEdit,
+    retention: TextEdit,
+    blacklist: [bool; 4],
+    new_session_type: u8,
 }
 
 const TOTAL_LINES: usize = 1000;
@@ -73,7 +103,7 @@ impl Default for State {
             selected: true,
             tab_open: true,
             lines: fixture_lines(),
-            live: true,
+            live: std::env::var("SKYLIGHT_PERF_FEED").is_err(),
             next_append: 0.0,
             auto_scroll: true,
             pin_bottom: true,
@@ -81,10 +111,35 @@ impl Default for State {
             first_visible: 0,
             last_visible: 0,
             thumb_top: 524.0,
+            thumb_drag_y: 0.0,
+            thumb_drag_base: 0.0,
+            perf_feed: std::env::var("SKYLIGHT_PERF_FEED")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| *value > 0.0)
+                .unwrap_or(0.0),
+            perf_accum: 0.0,
+            perf_last: 0.0,
             send: TextEdit::new(""),
             search: TextEdit::new(""),
             send_focused: false,
             filter_count: 0,
+            dark: true,
+            settings_open: false,
+            new_session_open: false,
+            drawer_open: false,
+            flashing: false,
+            appearance_choice: 1,
+            scope_choice: 0,
+            send_mode_choice: 0,
+            parse_on: true,
+            timestamps_on: false,
+            levels_on: false,
+            max_lines: TextEdit::new("100000"),
+            max_bytes: TextEdit::new("33554432"),
+            retention: TextEdit::new(""),
+            blacklist: [true, false, false, false],
+            new_session_type: 0,
         }
     }
 }
@@ -96,6 +151,20 @@ impl State {
         if self.lines.len() > MAX_LINES {
             self.lines.remove(0);
         }
+    }
+
+    fn append_perf_line(&mut self) {
+        let index = self.lines.len();
+        let mut line = format!("B{index:08} ");
+        line.extend(std::iter::repeat_n('x', 990 - line.len()));
+        self.lines.push(line);
+        if self.lines.len() > MAX_LINES {
+            self.lines.remove(0);
+        }
+    }
+
+    fn total_rows(&self) -> usize {
+        self.lines.len() + if self.flashing { 3 } else { 0 }
     }
 }
 
@@ -137,6 +206,83 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.thumb_top = 524.0;
         s.send_focused = true;
     }),
+    ("settings", |s| {
+        s.scene = Scene::Settings;
+        s.dark = true;
+        s.settings_open = true;
+        s.appearance_choice = 1;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+    }),
+    ("settings-light", |s| {
+        s.scene = Scene::SettingsLight;
+        s.dark = false;
+        s.settings_open = true;
+        s.appearance_choice = 0;
+        // 对齐 O1b：浅色设置的空背景基准（不建会话）。
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+    }),
+    ("new-session", |s| {
+        s.scene = Scene::NewSession;
+        s.dark = true;
+        s.new_session_open = true;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+    }),
+    ("device-drawer", |s| {
+        s.scene = Scene::DeviceDrawer;
+        s.dark = true;
+        s.drawer_open = true;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+    }),
+    ("flashing", |s| {
+        s.scene = Scene::Flashing;
+        s.dark = true;
+        s.selected = true;
+        s.tab_open = true;
+        s.flashing = true;
+        s.live = false;
+        s.auto_scroll = true;
+        s.pin_bottom = true;
+        s.pending_bottom = true;
+        s.first_visible = 982;
+        s.last_visible = 1003;
+        s.thumb_top = 524.0;
+        s.send_focused = false;
+    }),
+    ("log-2000", |s| {
+        s.scene = Scene::LogActive;
+        s.dark = true;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+        s.lines = (0..2000).map(fixture_line).collect();
+        s.auto_scroll = false;
+        s.pin_bottom = false;
+        s.first_visible = 0;
+        s.last_visible = 21;
+        s.thumb_top = 13.0;
+    }),
+    ("log-light", |s| {
+        s.scene = Scene::LogLight;
+        s.dark = false;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+        s.auto_scroll = true;
+        s.pin_bottom = true;
+        s.pending_bottom = true;
+        s.first_visible = 979;
+        s.last_visible = TOTAL_LINES;
+        s.thumb_top = 524.0;
+        s.send_focused = true;
+    }),
 ];
 
 fn with_commas(value: usize) -> String {
@@ -158,6 +304,29 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         tx.scroll_to_bottom_instant("log");
         changed = true;
     }
+    if s.perf_feed > 0.0 {
+        if s.perf_last <= 0.0 {
+            s.perf_last = now;
+            tx.wake_at(now + 1.0 / 60.0);
+        } else {
+            let dt = (now - s.perf_last).max(0.0);
+            s.perf_last = now;
+            s.perf_accum += dt * s.perf_feed;
+            let batches = (s.perf_accum / 30.0).floor();
+            if batches >= 1.0 {
+                // 对齐仓库 perf 口径：900 行/s、每 33ms 一批（约 30 行）。
+                s.perf_accum -= batches * 30.0;
+                let count = (batches as usize).min(30);
+                for _ in 0..count {
+                    for _ in 0..30 {
+                        s.append_perf_line();
+                    }
+                }
+                changed = true;
+            }
+            tx.wake_at(now + 1.0 / 60.0);
+        }
+    }
     if s.live {
         if s.next_append <= 0.0 {
             s.next_append = now + 0.35;
@@ -174,14 +343,15 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
 
 // ────────────────────────────── 壳层 ──────────────────────────────
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tokens::dark();
-    col()
-        .key("root")
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let t = if s.dark { tokens::dark() } else { tokens::light() };
+    let trailing = cx.chrome_insets().trailing.max(138.0);
+    let mut root = col()
+        .key("window")
         .w_full()
         .h_full()
         .fill(t.bg0)
-        .child(topbar(s, &t))
+        .child(topbar(s, &t, trailing))
         .child(
             row()
                 .key("body")
@@ -190,10 +360,19 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .min_h(0.0)
                 .child(sidebar(s, &t))
                 .child(content(s, &t)),
-        )
+        );
+    if s.settings_open {
+        root = root
+            .child(scrim(&t))
+            .child(settings_dialog(s, &t));
+    }
+    if s.drawer_open {
+        root = root.child(device_drawer(s, &t));
+    }
+    root
 }
 
-fn topbar(s: &State, t: &tokens::Tokens) -> El {
+fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
     row()
         .key("sh-topbar")
         .w_full()
@@ -233,12 +412,12 @@ fn topbar(s: &State, t: &tokens::Tokens) -> El {
         )
         .child(el().key("titlebar-drag").h_full().grow(1.0).window_drag())
         // 参考图右侧 138px 是 Windows titleBarOverlay 的系统三键预留区。
-        .child(el().key("titlebar-system-inset").w(138.0).h_full())
+        .child(el().key("titlebar-system-inset").w(trailing).h_full())
 }
 
 fn sidebar(s: &State, t: &tokens::Tokens) -> El {
     let width = if s.sidebar_open { 302.0 } else { 0.0 };
-    col()
+    let mut sb = col()
         .key("sh-sidebar")
         .w(width)
         .h_full()
@@ -246,11 +425,14 @@ fn sidebar(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.sidebar)
         .clip_x()
         .child(brand_row(t))
-        .child(new_session_button(t))
-        .child(section_header(t))
+        .child(new_session_button(s, t));
+    if s.new_session_open {
+        sb = sb.child(new_session_card(s, t));
+    }
+    sb.child(section_header(t))
         .child(tree(s, t))
         .child(el().grow(1.0))
-        .child(sidebar_bottom(t))
+        .child(sidebar_bottom(s, t))
 }
 
 fn brand_row(t: &tokens::Tokens) -> El {
@@ -285,7 +467,7 @@ fn brand_row(t: &tokens::Tokens) -> El {
         )
 }
 
-fn new_session_button(t: &tokens::Tokens) -> El {
+fn new_session_button(_s: &State, t: &tokens::Tokens) -> El {
     row()
         .key("new-session")
         .w(286.0)
@@ -300,6 +482,11 @@ fn new_session_button(t: &tokens::Tokens) -> El {
         .focusable(true)
         .role("button")
         .label("新会话")
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+            s.new_session_open = !s.new_session_open;
+            s.selected = false;
+            s.tab_open = false;
+        })
         .child(icons::icon(icons::PLUS_CIRCLE, 16.0, t.text1))
         .child(text("新会话").font(tokens::UI_14).color(t.text1))
 }
@@ -348,7 +535,7 @@ fn header_icon(
 }
 
 fn tree(s: &State, t: &tokens::Tokens) -> El {
-    if s.scene == Scene::Idle {
+    if !s.selected && !s.tab_open {
         return col().key("tree").w_full().mt(8.0);
     }
     col()
@@ -424,7 +611,7 @@ fn session_row(s: &State, t: &tokens::Tokens) -> El {
                         .center()
                         .child(text("human").font(tokens::UI_11).color(t.human)),
                 )
-                .child(icons::dot(6.0, t.success))
+                .child(icons::dot(6.0, if s.flashing { t.accent } else { t.success }))
                 .child(
                     text("log viewport simulated serial")
                         .font(tokens::UI_14)
@@ -441,7 +628,7 @@ fn session_row(s: &State, t: &tokens::Tokens) -> El {
         )
 }
 
-fn sidebar_bottom(t: &tokens::Tokens) -> El {
+fn sidebar_bottom(_s: &State, t: &tokens::Tokens) -> El {
     row()
         .key("sidebar-bottom")
         .w(281.0)
@@ -464,6 +651,7 @@ fn sidebar_bottom(t: &tokens::Tokens) -> El {
                 .focusable(true)
                 .role("button")
                 .label("设备管理")
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| s.drawer_open = !s.drawer_open)
                 .child(icons::icon(icons::CHIP, 14.0, t.text2))
                 .child(text("设备管理").font(tokens::UI_14).color(t.text1)),
         )
@@ -484,7 +672,7 @@ fn sidebar_bottom(t: &tokens::Tokens) -> El {
 // ────────────────────────────── 内容区 ──────────────────────────────
 
 fn content(s: &State, t: &tokens::Tokens) -> El {
-    let mut body = col()
+    let body = col()
         .key("sh-content")
         .grow(1.0)
         .h_full()
@@ -494,15 +682,32 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .corners([16.0, 0.0, 0.0, 0.0])
         .clip_corners([16.0, 0.0, 0.0, 0.0])
         .child(device_card(t));
-    body = match s.scene {
-        Scene::Idle => body.child(empty_state(t)),
-        Scene::LogActive | Scene::LogScrolled => body
-            .child(tabs(s, t))
-            .child(pane_actions(s, t))
+    if s.selected || s.tab_open {
+        let mut page = body.child(tabs(s, t));
+        if s.flashing {
+            page = page.child(flash_banner(t));
+        }
+        page.child(pane_actions(s, t))
             .child(log_area(s, t))
-            .child(send_bar(s, t)),
-    };
-    body
+            .child(send_bar(s, t))
+    } else {
+        body.child(empty_state(t))
+    }
+}
+
+fn flash_banner(t: &tokens::Tokens) -> El {
+    row()
+        .key("flash-banner")
+        .w_full()
+        .h(30.0)
+        .mt(1.0)
+        .fill(t.warn.alpha(0.12))
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.warn.alpha(0.35))
+        .pl(14.0)
+        .gap(7.0)
+        .items_center()
+        .child(icons::dot(6.0, t.warn))
+        .child(text("烧录中").font(tokens::UI_12_MED).color(t.warn))
 }
 
 fn device_card(t: &tokens::Tokens) -> El {
@@ -547,7 +752,7 @@ fn empty_state(t: &tokens::Tokens) -> El {
         .child(icons::icon_stroke(icons::TERMINAL, 40.0, t.text3, 1.6))
 }
 
-fn tabs(_s: &State, t: &tokens::Tokens) -> El {
+fn tabs(s: &State, t: &tokens::Tokens) -> El {
     row()
         .key("tabs")
         .w_full()
@@ -569,7 +774,7 @@ fn tabs(_s: &State, t: &tokens::Tokens) -> El {
                 .border_sides([0.0, 0.0, 2.0, 0.0], t.accent)
                 .items_center()
                 .gap(6.0)
-                .child(icons::dot(6.0, t.success))
+                .child(icons::dot(6.0, if s.flashing { t.accent } else { t.success }))
                 .child(
                     text("BENCH-SIMULATED")
                         .font(tokens::UI_12_STRONG)
@@ -605,7 +810,7 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
         .child(text("0 B/s").font(tokens::MONO_12_STRONG).color(t.text1))
         .child(el().w(0.5).h(14.0).fill(t.border2))
         .child(
-            text(format!("{} 行", with_commas(s.lines.len())))
+            text(format!("{} 行", with_commas(s.total_rows())))
                 .font(tokens::UI_12)
                 .color(t.text1),
         )
@@ -729,7 +934,7 @@ fn pane_icon_button(
 }
 
 fn log_area(s: &State, t: &tokens::Tokens) -> El {
-    let hidden_above = s.first_visible;
+    let hidden_above = if s.flashing { s.total_rows().saturating_sub(21) } else { s.first_visible };
     let hidden_below = s
         .lines
         .len()
@@ -796,6 +1001,24 @@ fn log_stack(s: &State, t: &tokens::Tokens) -> El {
                 .w(10.0)
                 .h_full()
                 .fill(t.bg2)
+                .on_drag(|s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                    match drag.phase {
+                        rune::Phase::Down => {
+                            s.thumb_drag_y = drag.y;
+                            s.thumb_drag_base = s.thumb_top;
+                        }
+                        rune::Phase::Move => {
+                            let top =
+                                (s.thumb_drag_base + (drag.y - s.thumb_drag_y)).clamp(13.0, 527.0);
+                            let frac = (top - 13.0) / 514.0;
+                            let visible =
+                                s.last_visible.saturating_sub(s.first_visible).max(1);
+                            let max_index = s.total_rows().saturating_sub(visible);
+                            tx.scroll_to_instant("log", 0.0, frac * max_index as f32 * 27.0);
+                        }
+                        rune::Phase::Up => {}
+                    }
+                })
                 .child(
                     el().key("log-thumb")
                         .absolute(2.0, thumb)
@@ -809,6 +1032,8 @@ fn log_stack(s: &State, t: &tokens::Tokens) -> El {
 fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
     let text_color = t.success_ink;
     let row_border = t.border1;
+    let flash_tag_bg = t.success_soft;
+    let agent_color = t.agent;
     col()
         .key("log")
         .w_full()
@@ -827,21 +1052,66 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
                 .pb(1.0)
                 .growth(GrowthSpec::default())
                 .virtual_rows(
-                    s.lines.len(),
+                    s.total_rows(),
                     27.0,
                     |_: &State, i| format!("log-{i}").into(),
                     move |s: &State, i| {
-                        let line = s.lines.get(i).map(String::as_str).unwrap_or("");
+                        if i < s.lines.len() {
+                            let line = s.lines.get(i).map(String::as_str).unwrap_or("");
+                            return row()
+                                .key(format!("log-row-{i}"))
+                                .w_full()
+                                .h(27.0)
+                                .pl(10.0)
+                                .pr(8.0)
+                                .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
+                                .items_center()
+                                .child(
+                                    text(line)
+                                        .font(tokens::MONO_12)
+                                        .color(text_color)
+                                        .selectable(true)
+                                        .max_lines(1),
+                                );
+                        }
+                        if i == s.lines.len() {
+                            return row()
+                                .key("log-workflow")
+                                .w_full()
+                                .h(27.0)
+                                .pl(10.0)
+                                .pr(8.0)
+                                .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
+                                .items_center()
+                                .child(
+                                    text("benchmark-simulation started; serial session suspended for esptool.")
+                                        .font(tokens::MONO_12)
+                                        .color(agent_color)
+                                        .selectable(true)
+                                        .max_lines(1),
+                                );
+                        }
+                        let percent = (i - s.lines.len() - 1) * 10;
                         row()
-                            .key(format!("log-row-{i}"))
+                            .key(format!("log-flash-{i}"))
                             .w_full()
                             .h(27.0)
                             .pl(10.0)
                             .pr(8.0)
                             .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
                             .items_center()
+                            .gap(8.0)
                             .child(
-                                text(line)
+                                row()
+                                    .h(18.0)
+                                    .px(4.0)
+                                    .radius(4.0)
+                                    .fill(flash_tag_bg)
+                                    .center()
+                                    .child(text("烧录").font(tokens::UI_11).color(text_color)),
+                            )
+                            .child(
+                                text(format!("SIMULATED {percent}%"))
                                     .font(tokens::MONO_12)
                                     .color(text_color)
                                     .selectable(true)
@@ -868,8 +1138,13 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn send_bar(s: &State, t: &tokens::Tokens) -> El {
-    let border = if s.send_focused { 1.0 } else { 0.5 };
-    let border_color = if s.send_focused { t.accent } else { t.border2 };
+    let border = if s.send_focused && !s.flashing { 1.0 } else { 0.5 };
+    let border_color = if s.send_focused && !s.flashing { t.accent } else { t.border2 };
+    let placeholder = if s.flashing {
+        "烧录中，串口暂停，不能发送"
+    } else {
+        "输入要发送的内容…"
+    };
     row()
         .key("send-bar")
         .w_full()
@@ -889,7 +1164,7 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .fill(t.bg3)
                 .border(border, border_color)
                 .px(8.0)
-                .placeholder("输入要发送的内容…", t.text3)
+                .placeholder(placeholder, t.text3)
                 .placeholder_font(tokens::UI_12)
                 .on_edit(|s: &mut State| &mut s.send),
         )
@@ -930,10 +1205,10 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .h(28.0)
                 .px(14.0)
                 .radius(8.0)
-                .fill(t.accent)
+                .fill(if s.flashing { t.accent.alpha(0.4) } else { t.accent })
                 .center()
                 .hover_fill(t.accent_hover)
-                .focusable(true)
+                .focusable(!s.flashing)
                 .role("button")
                 .label("发送")
                 .child(text("发送").font(tokens::UI_12_MED).color(Color::WHITE)),
@@ -958,6 +1233,411 @@ fn select_box(key: &'static str, value: &'static str, t: &tokens::Tokens) -> El 
         .child(icons::icon(icons::CHEVRON, 12.0, t.text3))
 }
 
+
+// ────────────────────────── 第三批：代表性界面 ──────────────────────────
+
+fn scrim(t: &tokens::Tokens) -> El {
+    el()
+        .key("scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+            s.settings_open = false;
+            s.drawer_open = false;
+        })
+}
+
+fn settings_dialog(s: &State, t: &tokens::Tokens) -> El {
+    let dialog_bg = t.bg2;
+    let selected_border = if s.dark {
+        Color::srgb(0x979DA6)
+    } else {
+        Color::srgb(0x61666B)
+    };
+    let scope = ["全部项目", "当前项目", "当前会话"][s.scope_choice.min(2)];
+    let send_mode = ["发送栏", "命令行"][s.send_mode_choice.min(1)];
+    col()
+        .key("settings")
+        .absolute(360.0, 95.0)
+        .w(560.0)
+        .h(633.0)
+        .radius(28.0)
+        .fill(dialog_bg)
+        .border(0.5, t.border2)
+        .shadow(12.0, 48.0, Color::srgba(0x00000073))
+        .px(12.0)
+        .pt(12.0)
+        .pb(14.0)
+        .child(
+            row()
+                .key("settings-head")
+                .h(36.0)
+                .items_center()
+                .gap(8.0)
+                .child(icons::icon(icons::SLIDERS, 14.0, t.text2))
+                .child(text("设置").font(tokens::UI_16_MED).color(t.text1))
+                .child(el().grow(1.0))
+                .child(
+                    el()
+                        .key("settings-close")
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .center()
+                        .hover_fill(t.hover)
+                        .focusable(true)
+                        .role("button")
+                        .label("关闭设置")
+                        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.settings_open = false)
+                        .child(icons::icon(icons::CLOSE, 14.0, t.text2)),
+                ),
+        )
+        .child(
+            text("外观")
+                .font(tokens::UI_13_MED)
+                .color(t.text1)
+                .mt(20.0),
+        )
+        .child(
+            row()
+                .key("appearance")
+                .w_full()
+                .h(72.0)
+                .mt(6.0)
+                .gap(8.0)
+                .child(appearance_card(0, icons::SUN, "浅色", s, t, selected_border))
+                .child(appearance_card(1, icons::MOON, "深色", s, t, selected_border))
+                .child(appearance_card(2, icons::MONITOR, "跟随系统", s, t, selected_border)),
+        )
+        .child(
+            field_row(
+                "可见范围",
+                select_control("settings-scope", scope, t)
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                        s.scope_choice = (s.scope_choice + 1) % 3;
+                    }),
+                t,
+            )
+            .mt(30.0),
+        )
+        .child(field_row(
+            "发送方式",
+            select_control("settings-send-mode", send_mode, t).on_press(
+                |s: &mut State, _tx: &mut rune::Tx| {
+                    s.send_mode_choice = (s.send_mode_choice + 1) % 2;
+                },
+            ),
+            t,
+        ))
+        .child(check_row("解析", s.parse_on, t).on_press(
+            |s: &mut State, _tx: &mut rune::Tx| s.parse_on = !s.parse_on,
+        ))
+        .child(check_row("时间戳", s.timestamps_on, t).on_press(
+            |s: &mut State, _tx: &mut rune::Tx| s.timestamps_on = !s.timestamps_on,
+        ))
+        .child(check_row("级别", s.levels_on, t).on_press(
+            |s: &mut State, _tx: &mut rune::Tx| s.levels_on = !s.levels_on,
+        ))
+        .child(field_row(
+            "最大日志行数",
+            number_input(&s.max_lines, "settings-max-lines", t)
+                .on_edit(|s: &mut State| &mut s.max_lines),
+            t,
+        ))
+        .child(field_row(
+            "最大日志字节数",
+            number_input(&s.max_bytes, "settings-max-bytes", t)
+                .on_edit(|s: &mut State| &mut s.max_bytes),
+            t,
+        ))
+        .child(field_row(
+            "日志保留天数",
+            number_input(&s.retention, "settings-retention", t)
+                .placeholder("未设置", t.text3)
+                .on_edit(|s: &mut State| &mut s.retention),
+            t,
+        ))
+        .child(
+            text("SSH 命令黑名单")
+                .font(tokens::UI_13_MED)
+                .color(t.text1)
+                .mt(12.0),
+        )
+        .child(
+            row()
+                .key("blacklist")
+                .w_full()
+                .h(26.0)
+                .mt(4.0)
+                .pl(34.0)
+                .gap(14.0)
+                .items_center()
+                .child(blacklist_item(0, "A类", s, t))
+                .child(blacklist_item(1, "B类", s, t))
+                .child(blacklist_item(2, "C类", s, t))
+                .child(blacklist_item(3, "自定义", s, t)),
+        )
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("settings-footer")
+                .w_full()
+                .h(28.0)
+                .justify_end()
+                .child(
+                    row()
+                        .key("settings-save")
+                        .h(28.0)
+                        .px(14.0)
+                        .radius(8.0)
+                        .fill(t.accent)
+                        .center()
+                        .hover_fill(t.accent_hover)
+                        .focusable(true)
+                        .role("button")
+                        .label("保存设置")
+                        .child(text("保存设置").font(tokens::UI_13_MED).color(Color::WHITE)),
+                ),
+        )
+}
+
+fn appearance_card(
+    choice: usize,
+    path: &'static str,
+    label: &'static str,
+    s: &State,
+    t: &tokens::Tokens,
+    selected_border: Color,
+) -> El {
+    let selected = s.appearance_choice == choice;
+    col()
+        .key(format!("appearance-{choice}"))
+        .grow(1.0)
+        .h(72.0)
+        .radius(8.0)
+        .fill(if selected { t.bg4 } else if s.dark { t.bg3 } else { t.bg2 })
+        .border(0.5, if selected { selected_border } else { t.border2 })
+        .center()
+        .gap(4.0)
+        .hover_fill(t.hover)
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.appearance_choice = choice;
+            s.dark = choice != 0;
+        })
+        .child(icons::icon(path, 16.0, t.text1))
+        .child(text(label).font(tokens::UI_13).color(t.text1))
+}
+
+fn field_row(label: &'static str, control: El, t: &tokens::Tokens) -> El {
+    row()
+        .w_full()
+        .h(38.0)
+        .items_center()
+        .gap(10.0)
+        .child(text(label).font(tokens::UI_13).color(t.text1).w(156.0))
+        .child(control.grow(1.0))
+}
+
+fn select_control(key: &'static str, value: &'static str, t: &tokens::Tokens) -> El {
+    row()
+        .key(key)
+        .h(28.0)
+        .w_full()
+        .radius(8.0)
+        .fill(t.bg3)
+        .border(0.5, t.border2)
+        .px(8.0)
+        .items_center()
+        .justify_between()
+        .hover_fill(t.hover)
+        .focusable(true)
+        .role("button")
+        .label(value)
+        .child(text(value).font(tokens::UI_13).color(t.text1))
+        .child(icons::icon(icons::CHEVRON, 12.0, t.text3))
+}
+
+fn check_row(label: &'static str, on: bool, t: &tokens::Tokens) -> El {
+    row()
+        .w_full()
+        .h(38.0)
+        .items_center()
+        .child(text(label).font(tokens::UI_13).color(t.text1).w(156.0))
+        .child(
+            row()
+                .w_full()
+                .pl(181.0)
+                .items_center()
+                .child(checkbox(on, t)),
+        )
+}
+
+fn checkbox(on: bool, t: &tokens::Tokens) -> El {
+    el()
+        .size(16.0, 16.0)
+        .radius(4.0)
+        .fill(if on { t.accent } else { Color::TRANSPARENT })
+        .border(0.5, if on { t.accent } else { t.border3 })
+        .center()
+        .child(if on {
+            icons::icon_stroke(icons::CHECK, 11.0, Color::WHITE, 2.0)
+        } else {
+            el()
+        })
+}
+
+fn blacklist_item(index: usize, label: &'static str, s: &State, t: &tokens::Tokens) -> El {
+    let on = s.blacklist[index];
+    row()
+        .key(format!("blacklist-{index}"))
+        .h(24.0)
+        .gap(6.0)
+        .items_center()
+        .focusable(true)
+        .role("checkbox")
+        .label(label)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.blacklist[index] = !s.blacklist[index];
+        })
+        .child(checkbox(on, t))
+        .child(text(label).font(tokens::UI_13).color(t.text1))
+}
+
+fn number_input<'a>(edit: &'a TextEdit, key: &'static str, t: &tokens::Tokens) -> El {
+    text_input(edit, tokens::UI_13)
+        .key(key)
+        .h(28.0)
+        .w_full()
+        .radius(8.0)
+        .fill(t.bg3)
+        .border(0.5, t.border2)
+        .px(8.0)
+}
+
+fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
+    col()
+        .key("new-session-card")
+        .w(284.0)
+        .mx(10.0)
+        .mt(8.0)
+        .h(157.0)
+        .radius(12.0)
+        .fill(t.bg2)
+        .border(0.5, t.accent)
+        .child(
+            row()
+                .h(36.0)
+                .pl(10.0)
+                .gap(7.0)
+                .items_center()
+                .child(icons::dot(6.0, t.accent))
+                .child(text("新建会话").font(tokens::UI_14_MED).color(t.text1)),
+        )
+        .child(
+            row()
+                .h(52.0)
+                .mt(12.0)
+                .px(10.0)
+                .gap(6.0)
+                .child(new_type_card(0, icons::CHIP, "COM 口连接", s, t))
+                .child(new_type_card(1, icons::TERMINAL, "SSH 远程登录", s, t)),
+        )
+        .child(
+            row()
+                .key("new-session-cancel")
+                .h(29.0)
+                .mt(20.0)
+                .mx(10.0)
+                .radius(8.0)
+                .border(0.5, t.border2)
+                .center()
+                .hover_fill(t.hover)
+                .focusable(true)
+                .role("button")
+                .label("取消")
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| s.new_session_open = false)
+                .child(text("取消").font(tokens::UI_13_MED).color(t.text1)),
+        )
+}
+
+fn new_type_card(
+    kind: u8,
+    path: &'static str,
+    label: &'static str,
+    s: &State,
+    t: &tokens::Tokens,
+) -> El {
+    let selected = s.new_session_type == kind;
+    col()
+        .key(format!("new-type-{kind}"))
+        .grow(1.0)
+        .h(52.0)
+        .radius(8.0)
+        .fill(t.bg3)
+        .border(if selected { 1.0 } else { 0.5 }, if selected { t.accent } else { t.border2 })
+        .pl(8.0)
+        .pt(6.0)
+        .gap(2.0)
+        .hover_fill(t.bg4)
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| s.new_session_type = kind)
+        .child(icons::icon(path, 16.0, if selected { t.accent } else { t.text2 }))
+        .child(text(label).font(tokens::UI_12_MED).color(t.text1))
+}
+
+fn device_drawer(_s: &State, t: &tokens::Tokens) -> El {
+    col()
+        .key("device-drawer")
+        .absolute(8.0, 454.0)
+        .w(288.0)
+        .h(318.0)
+        .radius(12.0)
+        .fill(t.bg2)
+        .border(0.5, t.border2)
+        .shadow(8.0, 24.0, Color::srgba(0x00000059))
+        .py(8.0)
+        .child(device_row("COM20", "COM20", t))
+        .child(device_row("COM19", "COM19", t))
+}
+
+fn device_row(title: &'static str, endpoint: &'static str, t: &tokens::Tokens) -> El {
+    row()
+        .key(format!("device-{title}"))
+        .w_full()
+        .h(52.0)
+        .pl(4.0)
+        .pr(4.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .gap(1.0)
+                .child(text(title).font(tokens::UI_13_MED).color(t.text1))
+                .child(text(endpoint).font(tokens::MONO_11).color(t.text2)),
+        )
+        .child(device_action("连接", t))
+        .child(device_action("删除", t))
+}
+
+fn device_action(label: &'static str, t: &tokens::Tokens) -> El {
+    row()
+        .h(24.0)
+        .px(6.0)
+        .radius(6.0)
+        .center()
+        .hover_fill(t.hover)
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .child(text(label).font(tokens::UI_11).color(t.text1))
+}
+
 fn main() {
     let app = rune::App::new(AppSpec::<State> {
         scenes: SCENES,
@@ -969,6 +1649,10 @@ fn main() {
         poll: Some(poll),
         ..AppSpec::new("Skylight Prototype", (1280.0, 820.0), State::default, view)
     });
+    // Windows：无原生标题栏，Rune 自己画 40px 标题栏带并叠加系统样式的三键
+    // （最小化/最大化/关闭），同时保留缩放边、Aero Snap 与 Alt+Space 窗口菜单。
+    // 等价于 Electron 的 titleBarStyle:'hidden' + titleBarOverlay，视觉与参考一致。
+    let app = app.titlebar(rune::Titlebar::new(40.0));
     // 参考图是 Chromium 的 Windows 文本栅格（DirectWrite + Skia gamma）；用同一模式，
     // 字形覆盖率与像素相位才对得上。
     app.font_smoothing(rune::FontSmoothing::ClearType).run();

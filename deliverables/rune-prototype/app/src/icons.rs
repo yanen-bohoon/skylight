@@ -41,3 +41,9 @@ pub fn icon_stroke(path: &'static str, size: f32, color: Color, width: f32) -> E
 pub fn dot(size: f32, color: Color) -> El {
     el().size(size, size).radius(size / 2.0).fill(color)
 }
+
+pub const SLIDERS: &str = "M4 7h8 M16 7h4 M4 12h2 M10 12h10 M4 17h10 M18 17h2 M14 5.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z M8 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z M16 15.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z";
+pub const SUN: &str = "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z M12 2v2 M12 20v2 M2 12h2 M20 12h2 M4.9 4.9l1.4 1.4 M17.7 17.7l1.4 1.4 M19.1 4.9l-1.4 1.4 M6.3 17.7l-1.4 1.4";
+pub const MOON: &str = "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z";
+pub const MONITOR: &str = "M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M8 21h8 M12 17v4";
+pub const CHECK: &str = "M5 12.5l4.5 4.5L19 7.5";

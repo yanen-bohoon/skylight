@@ -1,0 +1,5 @@
+{"events": [
+  {"t": 0.2, "focus_key": "send-input"},
+  {"t": 0.4, "type": "ime", "commit": "明"},
+  {"t": 0.6, "type": "type", "text": "窗"}
+]}

@@ -27,10 +27,19 @@ cargo build
 ```powershell
 $exe = 'D:\rune-target\debug\rune-skylight-prototype.exe'
 
-# 静态两态（窗口）
+# 主窗两态（窗口）
 & $exe --scene idle
 & $exe --scene log-active
 & $exe --scene log-scrolled
+
+# 第三批代表性界面
+& $exe --scene settings          # 设置（深）
+& $exe --scene settings-light    # 设置（浅）
+& $exe --scene new-session       # 侧栏内联新建会话卡
+& $exe --scene device-drawer     # 设备抽屉（夹具 COM20/COM19）
+& $exe --scene flashing          # 烧录中（黄条 + 烧录行 + 发送禁用）
+& $exe --scene log-light         # 浅色活跃日志（底部）
+& $exe --scene log-2000          # 2000 行虚拟滚动
 
 # 交互态：默认打开活跃日志，每 350 ms 追加一行，自动贴底
 & $exe
@@ -55,9 +64,15 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 
 | scene | 内容 |
 |---|---|
-| `idle` | 空树、无会话、设备状态卡「未发现设备」、空终端图标（对齐 S01） |
-| `log-active` | 项目/会话树选中、标签栏、pane 动作行、1000 行日志顶部态、`下方还有 979 行 · 跳到底部`、发送栏（对齐 S04） |
-| `log-scrolled` | 滚到底、`上方还有 979 行`、最后 20 行（对齐 S05） |
+| `idle` | 空树、无会话、设备状态卡「未发现设备」、空终端图标（S01） |
+| `log-active` | 树选中、标签栏、动作行、1000 行顶部态、`下方还有 979 行 · 跳到底部`、发送栏（S04） |
+| `log-scrolled` | 滚到底、`上方还有 979 行`、最后 20 行（S05） |
+| `settings` / `settings-light` | 设置弹窗；外观卡片可切换深浅，勾选/下拉可点（S07 / S11） |
+| `new-session` | 侧栏内联新建会话卡；COM/SSH 类型可切换，取消关闭（S08） |
+| `device-drawer` | 侧栏设备抽屉（夹具 COM20/COM19，连接/删除为视觉按钮）（S09） |
+| `flashing` | 烧录中：黄条、蓝色标签点、烧录来源行、发送禁用（S10；0.4.0 黄条只在前 ~600ms 出现） |
+| `log-light` | 浅色主题、底部 1000 行、上方 979 行（S12） |
+| `log-2000` | 2000 行虚拟滚动，元素树只挂载视口+overscan（42 行） |
 
 默认（无 `--scene`）是活跃日志 + 持续追加；日志计数随追加增长，自动滚动保持贴底。
 
@@ -65,13 +80,19 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 
 - 侧栏开关（顶栏左侧）收起/展开 302px 侧栏。
 - 项目行/会话行 hover 可见；点击会话行选中并保留会话页。
-- 日志区滚轮滚动；自动滚动药丸可开关；底部提示条点击回到底部并恢复自动滚动。
-- 发送框 / 搜索框是真实 Rune `text_input`（`TextEdit`），可输入、选择、Ctrl+A/C。
-- 设置、搜索/历史/新建、设备管理、布局键目前只有视觉与 hover，没有后续界面（下一批）。
+- 日志区滚轮滚动；自动滚动药丸可开关；底部提示条点击回到底部并恢复自动滚动；右侧滚动条可拖动。
+- 发送框 / 搜索框是真实 Rune `text_input`（`TextEdit`）；日志文本可拖选，真实窗口 Ctrl+C 写系统剪贴板。
+- 设置：外观三卡切换深浅；范围/发送方式循环；解析/时间戳/级别/黑名单勾选；数字框可输入；关闭 X/遮罩。
+- 新建会话：COM/SSH 类型切换、取消；设备抽屉由底部「设备管理」开关；烧录场景由场景切换。
+- 标题栏使用 Rune `App::titlebar(Titlebar::new(40))`：Rune 画最小化/最大化/关闭三键，保留原生缩放边、
+  Aero Snap、Alt+Space 窗口菜单；`Cx::chrome_insets().trailing` 为 138px 系统按钮预留。
+- 无头工具：`--scene` / `--snap` / `--tree` / `--script`；IME 脚本事件 `{"type":"ime","preedit"/"commit":…}`。
+- 性能骨架：`SKYLIGHT_PERF_FEED=900` 开启 900 行/s、33ms 批、~1000 字符/行的追加载荷；脚本见
+  `../scripts/perf-sample.ps1`。release 不含 Rune tooling，性能采样默认走窗口进程采样。
 
 ## 设计映射
 
-- 令牌：`src/tokens.rs`（颜色/字号/行高，来自 02 号文档；深色一套）
+- 令牌：`src/tokens.rs`（颜色/字号/行高，来自 02 号文档；深/浅两套，`--scene` 或设置外观卡片切换）
 - 图标：`src/icons.rs`（`client-src/ui/glyphs.js` 的 24×24 描边路径）
 - 布局：顶栏 40 / 侧栏 302 / 内容卡 93 / 标签栏 41 / 动作行 35 / 日志行 27 / 提示条 20 / 发送栏 37
 - 字体：`Microsoft YaHei UI/Microsoft YaHei/Segoe UI` + `Cascadia Mono/Consolas/Courier New`
@@ -79,7 +100,7 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 
 ## 与参考的已知差异
 
-- 窗口用系统原生标题栏；参考图是客户端区域，右侧 138px 系统按钮预留区为空（自绘三键待 owner 拍板）。
-- 文字栅格与 Chromium 不是逐像素一致（见 `../evidence/p1p2/REPORT.md` 的阈值 8/32 对比）。
-- 滚动条是视觉同步的轨道/滑块，不可拖动。
+- 标题栏是 Rune 自绘三键（App::titlebar）；参考图来自 CDP 不含 OS 三键，闸门用 138×40 掩膜。
+- 文字栅格与 Chromium 不是逐像素一致（见 `../evidence/p1p2/REPORT.md`、`../evidence/p3/REPORT.md` 的阈值 8/32 对比）。
+- 滚动条支持拖动；点击轨道空白处不跳转。
 - 只使用确定性夹具（`BENCH-SIMULATED`），未接 Host / 真实设备。
