@@ -1,0 +1,335 @@
+{
+  "t": 0.0,
+  "anim_t": 0.0,
+  "viewport": [
+    640.0,
+    360.0
+  ],
+  "scale": 1.0,
+  "dark_system": true,
+  "reduced_motion": false,
+  "time_scale": 1.0,
+  "animating": false,
+  "elements": [
+    {
+      "path": "#0",
+      "role": "group",
+      "rect": [
+        0.0,
+        0.0,
+        640.0,
+        360.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#121314ff",
+      "baseline": 37.0
+    },
+    {
+      "path": "#0/#0",
+      "role": "text",
+      "rect": [
+        24.0,
+        24.0,
+        592.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "明窗 Skylight：中文渲染冒烟",
+      "color": "#eff0f2ff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 600.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        171.38,
+        16.25
+      ],
+      "baseline": 37.0
+    },
+    {
+      "path": "#0/#1",
+      "role": "text",
+      "rect": [
+        24.0,
+        54.25,
+        592.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "设备温度 23.5℃ · 湿度 41% · 状态：已连接",
+      "color": "#eff0f2ff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        253.84,
+        16.25
+      ],
+      "baseline": 67.25
+    },
+    {
+      "path": "#0/#2",
+      "role": "text",
+      "rect": [
+        24.0,
+        84.5,
+        592.0,
+        15.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "COM3 · 115200 · 中文回退：波特率、校验位、流控",
+      "color": "#eff0f2ff",
+      "textStyle": {
+        "size": 12.0,
+        "weight": 500.0,
+        "lineHeight": 15.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Inter"
+      },
+      "textSize": [
+        276.64,
+        15.0
+      ],
+      "baseline": 96.5
+    },
+    {
+      "path": "#0/#3",
+      "role": "text",
+      "rect": [
+        24.0,
+        113.5,
+        592.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "日志：AT+RESET → ready；等待下一次心跳",
+      "color": "#eff0f2ff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        262.36,
+        16.25
+      ],
+      "baseline": 126.5
+    },
+    {
+      "path": "#0/#4",
+      "role": "group",
+      "rect": [
+        24.0,
+        143.75,
+        592.0,
+        32.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 8.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#1c1d20ff",
+      "baseline": 164.75
+    },
+    {
+      "path": "#0/#4/#0",
+      "role": "textbox",
+      "rect": [
+        32.0,
+        151.75,
+        576.0,
+        16.25
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "明窗：串口就绪 (COM3 · 115200)",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 13.0,
+        "weight": 400.0,
+        "lineHeight": 16.25,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        197.03,
+        16.25
+      ],
+      "baseline": 164.75
+    }
+  ],
+  "warnings": [],
+  "title": "Rune CJK Smoke",
+  "accessibility": {
+    "bounds": [
+      0.0,
+      0.0,
+      640.0,
+      360.0
+    ],
+    "children": [
+      {
+        "bounds": [
+          24.0,
+          24.0,
+          592.0,
+          16.3
+        ],
+        "name": "明窗 Skylight：中文渲染冒烟",
+        "role": "label"
+      },
+      {
+        "bounds": [
+          24.0,
+          54.3,
+          592.0,
+          16.3
+        ],
+        "name": "设备温度 23.5℃ · 湿度 41% · 状态：已连接",
+        "role": "label"
+      },
+      {
+        "bounds": [
+          24.0,
+          84.5,
+          592.0,
+          15.0
+        ],
+        "name": "COM3 · 115200 · 中文回退：波特率、校验位、流控",
+        "role": "label"
+      },
+      {
+        "bounds": [
+          24.0,
+          113.5,
+          592.0,
+          16.3
+        ],
+        "name": "日志：AT+RESET → ready；等待下一次心跳",
+        "role": "label"
+      },
+      {
+        "actions": [
+          "click",
+          "focus",
+          "set-value",
+          "replace-selected-text",
+          "set-text-selection"
+        ],
+        "bounds": [
+          32.0,
+          151.8,
+          576.0,
+          16.3
+        ],
+        "role": "multiline-text-input",
+        "selection": [
+          1,
+          23,
+          1,
+          23
+        ],
+        "value": "明窗：串口就绪 (COM3 · 115200)"
+      },
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "role": "status",
+        "states": [
+          "live-polite"
+        ]
+      }
+    ],
+    "name": "Rune CJK Smoke",
+    "role": "window"
+  }
+}

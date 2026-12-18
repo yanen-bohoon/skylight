@@ -1,0 +1,24 @@
+﻿START 2026-12-19T01:06:35+08:00
+EXE D:\rune-target\debug\rune-cjk-smoke.exe
+PID 49952
+WINDOWS_SEEN 7
+WINDOW_RECT 104,104,760,543
+WINDOW_TEXT Rune CJK Smoke
+CLOSE_MAIN_WINDOW True
+DURATION_MS 5733
+SCREEN 1920x1080
+GPU_LOG_LINES 5
+--- PROCESS WINDOWS ---
+49482512|False|0,0,16,16|
+28448644|False|0,0,16,16|
+26279990|True|104,104,760,543|Rune CJK Smoke
+14355254|True|0,0,16,16|Rune Event Target
+37552534|True|78,78,1071,597|D:\rune-target\debug\rune-cjk-smoke.exe
+6691950|False|0,0,0,0|MSCTFIME UI
+18291250|False|0,0,0,0|Default IME
+--- GPU / BACKEND LINES ---
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): #0/#4/#0 (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: first frame took 544 ms (setup 216 ms, init 0 ms, first view 90 ms, window and GPU 237 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: a surface draws with wgpu Dx12 on AMD Radeon R5 430

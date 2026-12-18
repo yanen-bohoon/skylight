@@ -1,0 +1,4 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: first frame took 473 ms (setup 237 ms, init 0 ms, first view 36 ms, window and GPU 199 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: a surface draws with wgpu Dx12 on AMD Radeon R5 430

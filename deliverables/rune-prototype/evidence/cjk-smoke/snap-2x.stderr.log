@@ -1,0 +1,5 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU a window would get (it drives the primary display)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): #0/#4/#0 (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: 1 frames at 60 fps, gpu init 292.1 ms, first frame 178.67 ms, frame cpu mean 178.674 ms p50 178.674 p95 178.674 max 178.674, 113 instances
+rune: frame cpu p99 178.674 ms, over budget 0 of 0 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 0 (cpu p50 0.000 p95 0.000 ms), at-rest frames 0 (the window draws none; forced cpu p50 0.000 p95 0.000 ms), layout nodes 7, glyphs 111
