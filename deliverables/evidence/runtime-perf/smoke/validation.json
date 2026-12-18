@@ -1,0 +1,22 @@
+{
+  "ok": true,
+  "profile": "smoke",
+  "checkedAt": "2026-12-18T00:27:40.603Z",
+  "rounds": [
+    {
+      "dir": "rounds/round-01-A",
+      "label": "A",
+      "round": 1,
+      "ok": true,
+      "failures": []
+    },
+    {
+      "dir": "rounds/round-02-B",
+      "label": "B",
+      "round": 2,
+      "ok": true,
+      "failures": []
+    }
+  ],
+  "failures": []
+}

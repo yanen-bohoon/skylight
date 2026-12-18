@@ -1,0 +1,2991 @@
+{
+  "schema": "skylight-runtime-retest-summary/1",
+  "generatedAt": "2026-12-18T00:27:40.682Z",
+  "evidence": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-perf-clean\\deliverables\\evidence\\runtime-perf\\smoke",
+  "groups": {
+    "A": {
+      "rounds": [
+        {
+          "round": 1,
+          "dir": "rounds/round-01-A",
+          "attempt": 1
+        }
+      ],
+      "startup": {
+        "hostReadyMs": {
+          "n": 1,
+          "median": 1246.0313,
+          "min": 1246.0313,
+          "max": 1246.0313,
+          "range": 0,
+          "values": [
+            1246.0313
+          ]
+        },
+        "frontendColdMs": {
+          "n": 1,
+          "median": 927.2857000000004,
+          "min": 927.2857000000004,
+          "max": 927.2857000000004,
+          "range": 0,
+          "values": [
+            927.2857000000004
+          ]
+        },
+        "frontendReadyColdMs": {
+          "n": 1,
+          "median": 1164.4718000000003,
+          "min": 1164.4718000000003,
+          "max": 1164.4718000000003,
+          "range": 0,
+          "values": [
+            1164.4718000000003
+          ]
+        },
+        "frontendWarmMs": {
+          "n": 1,
+          "median": 825.2184999999954,
+          "min": 825.2184999999954,
+          "max": 825.2184999999954,
+          "range": 0,
+          "values": [
+            825.2184999999954
+          ]
+        },
+        "frontendReadyWarmMs": {
+          "n": 1,
+          "median": 851.174500000001,
+          "min": 851.174500000001,
+          "max": 851.174500000001,
+          "range": 0,
+          "values": [
+            851.174500000001
+          ]
+        },
+        "flashMs": {
+          "n": 1,
+          "median": 336.04759999999806,
+          "min": 336.04759999999806,
+          "max": 336.04759999999806,
+          "range": 0,
+          "values": [
+            336.04759999999806
+          ]
+        },
+        "hostElectronNode": [
+          "24.23.0"
+        ],
+        "electron": [
+          "44.12.2"
+        ]
+      },
+      "scenarios": [
+        {
+          "name": "sustained-concurrent",
+          "count": 50,
+          "delayMs": 2,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 6633.499170812604,
+            "min": 6633.499170812604,
+            "max": 6633.499170812604,
+            "range": 0,
+            "values": [
+              6633.499170812604
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 6825.938566552902,
+            "min": 6825.938566552902,
+            "max": 6825.938566552902,
+            "range": 0,
+            "values": [
+              6825.938566552902
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 32,
+            "min": 32,
+            "max": 32,
+            "range": 0,
+            "values": [
+              32
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 48,
+            "min": 48,
+            "max": 48,
+            "range": 0,
+            "values": [
+              48
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 50,
+            "min": 50,
+            "max": 50,
+            "range": 0,
+            "values": [
+              50
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 3.163800000000265,
+            "min": 3.163800000000265,
+            "max": 3.163800000000265,
+            "range": 0,
+            "values": [
+              3.163800000000265
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 4.31919999999991,
+            "min": 4.31919999999991,
+            "max": 4.31919999999991,
+            "range": 0,
+            "values": [
+              4.31919999999991
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 15,
+            "min": 15,
+            "max": 15,
+            "range": 0,
+            "values": [
+              15
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 71,
+            "min": 71,
+            "max": 71,
+            "range": 0,
+            "values": [
+              71
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 143,
+            "min": 143,
+            "max": 143,
+            "range": 0,
+            "values": [
+              143
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 50,
+            "min": 50,
+            "max": 50,
+            "range": 0,
+            "values": [
+              50
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "burst-concurrent",
+          "count": 50,
+          "delayMs": 0,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 97560.97560975609,
+            "min": 97560.97560975609,
+            "max": 97560.97560975609,
+            "range": 0,
+            "values": [
+              97560.97560975609
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 4000000,
+            "min": 4000000,
+            "max": 4000000,
+            "range": 0,
+            "values": [
+              4000000
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 41,
+            "min": 41,
+            "max": 41,
+            "range": 0,
+            "values": [
+              41
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 41,
+            "min": 41,
+            "max": 41,
+            "range": 0,
+            "values": [
+              41
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 50,
+            "min": 50,
+            "max": 50,
+            "range": 0,
+            "values": [
+              50
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 1.9650000000001455,
+            "min": 1.9650000000001455,
+            "max": 1.9650000000001455,
+            "range": 0,
+            "values": [
+              1.9650000000001455
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 3.1640000000006694,
+            "min": 3.1640000000006694,
+            "max": 3.1640000000006694,
+            "range": 0,
+            "values": [
+              3.1640000000006694
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 2,
+            "min": 2,
+            "max": 2,
+            "range": 0,
+            "values": [
+              2
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 47,
+            "min": 47,
+            "max": 47,
+            "range": 0,
+            "values": [
+              47
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 48,
+            "min": 48,
+            "max": 48,
+            "range": 0,
+            "values": [
+              48
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 32,
+            "min": 32,
+            "max": 32,
+            "range": 0,
+            "values": [
+              32
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "slow-agent",
+          "count": 100,
+          "delayMs": 0,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 190476.19047619047,
+            "min": 190476.19047619047,
+            "max": 190476.19047619047,
+            "range": 0,
+            "values": [
+              190476.19047619047
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 4000000,
+            "min": 4000000,
+            "max": 4000000,
+            "range": 0,
+            "values": [
+              4000000
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 40,
+            "min": 40,
+            "max": 40,
+            "range": 0,
+            "values": [
+              40
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 40,
+            "min": 40,
+            "max": 40,
+            "range": 0,
+            "values": [
+              40
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 100,
+            "min": 100,
+            "max": 100,
+            "range": 0,
+            "values": [
+              100
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.0855000000010477,
+            "min": 2.0855000000010477,
+            "max": 2.0855000000010477,
+            "range": 0,
+            "values": [
+              2.0855000000010477
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 2.6274999999986903,
+            "min": 2.6274999999986903,
+            "max": 2.6274999999986903,
+            "range": 0,
+            "values": [
+              2.6274999999986903
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 2,
+            "min": 2,
+            "max": 2,
+            "range": 0,
+            "values": [
+              2
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 47,
+            "min": 47,
+            "max": 47,
+            "range": 0,
+            "values": [
+              47
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 48,
+            "min": 48,
+            "max": 48,
+            "range": 0,
+            "values": [
+              48
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 32,
+            "min": 32,
+            "max": 32,
+            "range": 0,
+            "values": [
+              32
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "slow-websocket",
+          "count": 100,
+          "delayMs": 0,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 6600.660066006601,
+            "min": 6600.660066006601,
+            "max": 6600.660066006601,
+            "range": 0,
+            "values": [
+              6600.660066006601
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 2666666.6666666665,
+            "min": 2666666.6666666665,
+            "max": 2666666.6666666665,
+            "range": 0,
+            "values": [
+              2666666.6666666665
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 1210,
+            "min": 1210,
+            "max": 1210,
+            "range": 0,
+            "values": [
+              1210
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 1211,
+            "min": 1211,
+            "max": 1211,
+            "range": 0,
+            "values": [
+              1211
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 100,
+            "min": 100,
+            "max": 100,
+            "range": 0,
+            "values": [
+              100
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.226599999998143,
+            "min": 2.226599999998143,
+            "max": 2.226599999998143,
+            "range": 0,
+            "values": [
+              2.226599999998143
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 2.2841000000007625,
+            "min": 2.2841000000007625,
+            "max": 2.2841000000007625,
+            "range": 0,
+            "values": [
+              2.2841000000007625
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 2,
+            "min": 2,
+            "max": 2,
+            "range": 0,
+            "values": [
+              2
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 44,
+            "min": 44,
+            "max": 44,
+            "range": 0,
+            "values": [
+              44
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 44,
+            "min": 44,
+            "max": 44,
+            "range": 0,
+            "values": [
+              44
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 32,
+            "min": 32,
+            "max": 32,
+            "range": 0,
+            "values": [
+              32
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "agent-reconnect",
+          "count": 20,
+          "delayMs": 2,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 7079.646017699115,
+            "min": 7079.646017699115,
+            "max": 7079.646017699115,
+            "range": 0,
+            "values": [
+              7079.646017699115
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 7079.646017699115,
+            "min": 7079.646017699115,
+            "max": 7079.646017699115,
+            "range": 0,
+            "values": [
+              7079.646017699115
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 19,
+            "min": 19,
+            "max": 19,
+            "range": 0,
+            "values": [
+              19
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 47,
+            "min": 47,
+            "max": 47,
+            "range": 0,
+            "values": [
+              47
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 20,
+            "min": 20,
+            "max": 20,
+            "range": 0,
+            "values": [
+              20
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.7932999999975436,
+            "min": 2.7932999999975436,
+            "max": 2.7932999999975436,
+            "range": 0,
+            "values": [
+              2.7932999999975436
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 4.425699999999779,
+            "min": 4.425699999999779,
+            "max": 4.425699999999779,
+            "range": 0,
+            "values": [
+              4.425699999999779
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 7,
+            "min": 7,
+            "max": 7,
+            "range": 0,
+            "values": [
+              7
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 70,
+            "min": 70,
+            "max": 70,
+            "range": 0,
+            "values": [
+              70
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 134,
+            "min": 134,
+            "max": 134,
+            "range": 0,
+            "values": [
+              134
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 20,
+            "min": 20,
+            "max": 20,
+            "range": 0,
+            "values": [
+              20
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "flash-recovery",
+          "count": 10,
+          "delayMs": 2,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 8791.208791208792,
+            "min": 8791.208791208792,
+            "max": 8791.208791208792,
+            "range": 0,
+            "values": [
+              8791.208791208792
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 8791.208791208792,
+            "min": 8791.208791208792,
+            "max": 8791.208791208792,
+            "range": 0,
+            "values": [
+              8791.208791208792
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 32,
+            "min": 32,
+            "max": 32,
+            "range": 0,
+            "values": [
+              32
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 46,
+            "min": 46,
+            "max": 46,
+            "range": 0,
+            "values": [
+              46
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 10,
+            "min": 10,
+            "max": 10,
+            "range": 0,
+            "values": [
+              10
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.5464000000029046,
+            "min": 2.5464000000029046,
+            "max": 2.5464000000029046,
+            "range": 0,
+            "values": [
+              2.5464000000029046
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 5.1009999999987485,
+            "min": 5.1009999999987485,
+            "max": 5.1009999999987485,
+            "range": 0,
+            "values": [
+              5.1009999999987485
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 4,
+            "min": 4,
+            "max": 4,
+            "range": 0,
+            "values": [
+              4
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 53,
+            "min": 53,
+            "max": 53,
+            "range": 0,
+            "values": [
+              53
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 159,
+            "min": 159,
+            "max": 159,
+            "range": 0,
+            "values": [
+              159
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 10,
+            "min": 10,
+            "max": 10,
+            "range": 0,
+            "values": [
+              10
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        }
+      ],
+      "memory": [
+        {
+          "phase": "idle-end",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 91.890625,
+            "min": 91.890625,
+            "max": 91.890625,
+            "range": 0,
+            "values": [
+              91.890625
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 337.9140625,
+            "min": 337.9140625,
+            "max": 337.9140625,
+            "range": 0,
+            "values": [
+              337.9140625
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "sustained-concurrent",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 90.015625,
+            "min": 90.015625,
+            "max": 90.015625,
+            "range": 0,
+            "values": [
+              90.015625
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 489.7734375,
+            "min": 489.7734375,
+            "max": 489.7734375,
+            "range": 0,
+            "values": [
+              489.7734375
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "burst-concurrent",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 90.33203125,
+            "min": 90.33203125,
+            "max": 90.33203125,
+            "range": 0,
+            "values": [
+              90.33203125
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 504.55078125,
+            "min": 504.55078125,
+            "max": 504.55078125,
+            "range": 0,
+            "values": [
+              504.55078125
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "slow-agent",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 90.609375,
+            "min": 90.609375,
+            "max": 90.609375,
+            "range": 0,
+            "values": [
+              90.609375
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 508.65625,
+            "min": 508.65625,
+            "max": 508.65625,
+            "range": 0,
+            "values": [
+              508.65625
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "slow-websocket",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 90.55078125,
+            "min": 90.55078125,
+            "max": 90.55078125,
+            "range": 0,
+            "values": [
+              90.55078125
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 522.98046875,
+            "min": 522.98046875,
+            "max": 522.98046875,
+            "range": 0,
+            "values": [
+              522.98046875
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "agent-reconnect",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 89.3515625,
+            "min": 89.3515625,
+            "max": 89.3515625,
+            "range": 0,
+            "values": [
+              89.3515625
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 538.65234375,
+            "min": 538.65234375,
+            "max": 538.65234375,
+            "range": 0,
+            "values": [
+              538.65234375
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "flash-recovery",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 90.24609375,
+            "min": 90.24609375,
+            "max": 90.24609375,
+            "range": 0,
+            "values": [
+              90.24609375
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 569.2265625,
+            "min": 569.2265625,
+            "max": 569.2265625,
+            "range": 0,
+            "values": [
+              569.2265625
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "warm-frontend",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 87.55859375,
+            "min": 87.55859375,
+            "max": 87.55859375,
+            "range": 0,
+            "values": [
+              87.55859375
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 463.74609375,
+            "min": 463.74609375,
+            "max": 463.74609375,
+            "range": 0,
+            "values": [
+              463.74609375
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        }
+      ],
+      "cpu": [
+        {
+          "phase": "idle",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 0.7559264634736332,
+            "min": 0.7559264634736332,
+            "max": 0.7559264634736332,
+            "range": 0,
+            "values": [
+              0.7559264634736332
+            ]
+          },
+          "seconds": [
+            4.134
+          ]
+        },
+        {
+          "phase": "sustained-concurrent",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 2.220511605873993,
+            "min": 2.220511605873993,
+            "max": 2.220511605873993,
+            "range": 0,
+            "values": [
+              2.220511605873993
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 14.063240170535291,
+            "min": 14.063240170535291,
+            "max": 14.063240170535291,
+            "range": 0,
+            "values": [
+              14.063240170535291
+            ]
+          },
+          "seconds": [
+            2.111
+          ]
+        },
+        {
+          "phase": "burst-concurrent",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 7.291666666666667,
+            "min": 7.291666666666667,
+            "max": 7.291666666666667,
+            "range": 0,
+            "values": [
+              7.291666666666667
+            ]
+          },
+          "seconds": [
+            1.5
+          ]
+        },
+        {
+          "phase": "slow-agent",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 1.7393320964749537,
+            "min": 1.7393320964749537,
+            "max": 1.7393320964749537,
+            "range": 0,
+            "values": [
+              1.7393320964749537
+            ]
+          },
+          "seconds": [
+            2.695
+          ]
+        },
+        {
+          "phase": "slow-websocket",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 0.5653039073806079,
+            "min": 0.5653039073806079,
+            "max": 0.5653039073806079,
+            "range": 0,
+            "values": [
+              0.5653039073806079
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 5.087735166425471,
+            "min": 5.087735166425471,
+            "max": 5.087735166425471,
+            "range": 0,
+            "values": [
+              5.087735166425471
+            ]
+          },
+          "seconds": [
+            2.764
+          ]
+        },
+        {
+          "phase": "agent-reconnect",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 1.8349970640046973,
+            "min": 1.8349970640046973,
+            "max": 1.8349970640046973,
+            "range": 0,
+            "values": [
+              1.8349970640046973
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 8.257486788021138,
+            "min": 8.257486788021138,
+            "max": 8.257486788021138,
+            "range": 0,
+            "values": [
+              8.257486788021138
+            ]
+          },
+          "seconds": [
+            1.703
+          ]
+        },
+        {
+          "phase": "flash-recovery",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 3.7993920972644375,
+            "min": 3.7993920972644375,
+            "max": 3.7993920972644375,
+            "range": 0,
+            "values": [
+              3.7993920972644375
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 13.297872340425531,
+            "min": 13.297872340425531,
+            "max": 13.297872340425531,
+            "range": 0,
+            "values": [
+              13.297872340425531
+            ]
+          },
+          "seconds": [
+            1.645
+          ]
+        }
+      ],
+      "persistence": [
+        {
+          "round": 1,
+          "accepted": 343,
+          "persisted": 343,
+          "durable": 333,
+          "rejected": 0,
+          "failure": null,
+          "drainTimedOut": false,
+          "rawStreamBytes": 26400,
+          "rawPersistedBytes": 26400,
+          "rawLostBytes": 0,
+          "shutdownBeforeDurable": 343,
+          "shutdownAfterDurable": 343
+        }
+      ],
+      "noise": [
+        {
+          "round": 1,
+          "before": {
+            "processCounts": [
+              {
+                "Name": "node",
+                "Count": 12
+              },
+              {
+                "Name": "Orca",
+                "Count": 7
+              }
+            ],
+            "totalCpuPercent": 14,
+            "capturedAt": "2026-12-18T00:26:14.8003837Z"
+          },
+          "after": {
+            "processCounts": [
+              {
+                "Name": "node",
+                "Count": 12
+              },
+              {
+                "Name": "Orca",
+                "Count": 7
+              }
+            ],
+            "totalCpuPercent": 14,
+            "capturedAt": "2026-12-18T00:26:53.3881237Z"
+          }
+        }
+      ]
+    },
+    "B": {
+      "rounds": [
+        {
+          "round": 2,
+          "dir": "rounds/round-02-B",
+          "attempt": 1
+        }
+      ],
+      "startup": {
+        "hostReadyMs": {
+          "n": 1,
+          "median": 1351.8991,
+          "min": 1351.8991,
+          "max": 1351.8991,
+          "range": 0,
+          "values": [
+            1351.8991
+          ]
+        },
+        "frontendColdMs": {
+          "n": 1,
+          "median": 886.1098000000002,
+          "min": 886.1098000000002,
+          "max": 886.1098000000002,
+          "range": 0,
+          "values": [
+            886.1098000000002
+          ]
+        },
+        "frontendReadyColdMs": {
+          "n": 1,
+          "median": 1129.6444000000001,
+          "min": 1129.6444000000001,
+          "max": 1129.6444000000001,
+          "range": 0,
+          "values": [
+            1129.6444000000001
+          ]
+        },
+        "frontendWarmMs": {
+          "n": 1,
+          "median": 725.3621000000057,
+          "min": 725.3621000000057,
+          "max": 725.3621000000057,
+          "range": 0,
+          "values": [
+            725.3621000000057
+          ]
+        },
+        "frontendReadyWarmMs": {
+          "n": 1,
+          "median": 785.5194000000047,
+          "min": 785.5194000000047,
+          "max": 785.5194000000047,
+          "range": 0,
+          "values": [
+            785.5194000000047
+          ]
+        },
+        "flashMs": {
+          "n": 1,
+          "median": 343.92229999999836,
+          "min": 343.92229999999836,
+          "max": 343.92229999999836,
+          "range": 0,
+          "values": [
+            343.92229999999836
+          ]
+        },
+        "hostElectronNode": [
+          "24.23.0"
+        ],
+        "electron": [
+          "44.12.2"
+        ]
+      },
+      "scenarios": [
+        {
+          "name": "sustained-concurrent",
+          "count": 50,
+          "delayMs": 2,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 6666.666666666667,
+            "min": 6666.666666666667,
+            "max": 6666.666666666667,
+            "range": 0,
+            "values": [
+              6666.666666666667
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 7017.543859649123,
+            "min": 7017.543859649123,
+            "max": 7017.543859649123,
+            "range": 0,
+            "values": [
+              7017.543859649123
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 32,
+            "min": 32,
+            "max": 32,
+            "range": 0,
+            "values": [
+              32
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 47,
+            "min": 47,
+            "max": 47,
+            "range": 0,
+            "values": [
+              47
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 50,
+            "min": 50,
+            "max": 50,
+            "range": 0,
+            "values": [
+              50
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 3.0133999999998196,
+            "min": 3.0133999999998196,
+            "max": 3.0133999999998196,
+            "range": 0,
+            "values": [
+              3.0133999999998196
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 4.96849999999904,
+            "min": 4.96849999999904,
+            "max": 4.96849999999904,
+            "range": 0,
+            "values": [
+              4.96849999999904
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 14,
+            "min": 14,
+            "max": 14,
+            "range": 0,
+            "values": [
+              14
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 57,
+            "min": 57,
+            "max": 57,
+            "range": 0,
+            "values": [
+              57
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 143,
+            "min": 143,
+            "max": 143,
+            "range": 0,
+            "values": [
+              143
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 50,
+            "min": 50,
+            "max": 50,
+            "range": 0,
+            "values": [
+              50
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "burst-concurrent",
+          "count": 50,
+          "delayMs": 0,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 111111.11111111112,
+            "min": 111111.11111111112,
+            "max": 111111.11111111112,
+            "range": 0,
+            "values": [
+              111111.11111111112
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 4000000,
+            "min": 4000000,
+            "max": 4000000,
+            "range": 0,
+            "values": [
+              4000000
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 34,
+            "min": 34,
+            "max": 34,
+            "range": 0,
+            "values": [
+              34
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 35,
+            "min": 35,
+            "max": 35,
+            "range": 0,
+            "values": [
+              35
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 50,
+            "min": 50,
+            "max": 50,
+            "range": 0,
+            "values": [
+              50
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.34150000000227,
+            "min": 2.34150000000227,
+            "max": 2.34150000000227,
+            "range": 0,
+            "values": [
+              2.34150000000227
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 4.8496999999988475,
+            "min": 4.8496999999988475,
+            "max": 4.8496999999988475,
+            "range": 0,
+            "values": [
+              4.8496999999988475
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 2,
+            "min": 2,
+            "max": 2,
+            "range": 0,
+            "values": [
+              2
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 41,
+            "min": 41,
+            "max": 41,
+            "range": 0,
+            "values": [
+              41
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 42,
+            "min": 42,
+            "max": 42,
+            "range": 0,
+            "values": [
+              42
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 29,
+            "min": 29,
+            "max": 29,
+            "range": 0,
+            "values": [
+              29
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "slow-agent",
+          "count": 100,
+          "delayMs": 0,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 195121.95121951218,
+            "min": 195121.95121951218,
+            "max": 195121.95121951218,
+            "range": 0,
+            "values": [
+              195121.95121951218
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 4000000,
+            "min": 4000000,
+            "max": 4000000,
+            "range": 0,
+            "values": [
+              4000000
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 40,
+            "min": 40,
+            "max": 40,
+            "range": 0,
+            "values": [
+              40
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 40,
+            "min": 40,
+            "max": 40,
+            "range": 0,
+            "values": [
+              40
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 100,
+            "min": 100,
+            "max": 100,
+            "range": 0,
+            "values": [
+              100
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.519000000000233,
+            "min": 2.519000000000233,
+            "max": 2.519000000000233,
+            "range": 0,
+            "values": [
+              2.519000000000233
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 5.533800000001065,
+            "min": 5.533800000001065,
+            "max": 5.533800000001065,
+            "range": 0,
+            "values": [
+              5.533800000001065
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 2,
+            "min": 2,
+            "max": 2,
+            "range": 0,
+            "values": [
+              2
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 45,
+            "min": 45,
+            "max": 45,
+            "range": 0,
+            "values": [
+              45
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 46,
+            "min": 46,
+            "max": 46,
+            "range": 0,
+            "values": [
+              46
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 29,
+            "min": 29,
+            "max": 29,
+            "range": 0,
+            "values": [
+              29
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "slow-websocket",
+          "count": 100,
+          "delayMs": 0,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 6584.3621399176955,
+            "min": 6584.3621399176955,
+            "max": 6584.3621399176955,
+            "range": 0,
+            "values": [
+              6584.3621399176955
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 4000000,
+            "min": 4000000,
+            "max": 4000000,
+            "range": 0,
+            "values": [
+              4000000
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 1213,
+            "min": 1213,
+            "max": 1213,
+            "range": 0,
+            "values": [
+              1213
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 1214,
+            "min": 1214,
+            "max": 1214,
+            "range": 0,
+            "values": [
+              1214
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 100,
+            "min": 100,
+            "max": 100,
+            "range": 0,
+            "values": [
+              100
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.297999999998865,
+            "min": 2.297999999998865,
+            "max": 2.297999999998865,
+            "range": 0,
+            "values": [
+              2.297999999998865
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 2.4292999999997846,
+            "min": 2.4292999999997846,
+            "max": 2.4292999999997846,
+            "range": 0,
+            "values": [
+              2.4292999999997846
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 2,
+            "min": 2,
+            "max": 2,
+            "range": 0,
+            "values": [
+              2
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 48,
+            "min": 48,
+            "max": 48,
+            "range": 0,
+            "values": [
+              48
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 48,
+            "min": 48,
+            "max": 48,
+            "range": 0,
+            "values": [
+              48
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 29,
+            "min": 29,
+            "max": 29,
+            "range": 0,
+            "values": [
+              29
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "agent-reconnect",
+          "count": 20,
+          "delayMs": 2,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 7017.543859649122,
+            "min": 7017.543859649122,
+            "max": 7017.543859649122,
+            "range": 0,
+            "values": [
+              7017.543859649122
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 7079.646017699115,
+            "min": 7079.646017699115,
+            "max": 7079.646017699115,
+            "range": 0,
+            "values": [
+              7079.646017699115
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 33,
+            "min": 33,
+            "max": 33,
+            "range": 0,
+            "values": [
+              33
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 46,
+            "min": 46,
+            "max": 46,
+            "range": 0,
+            "values": [
+              46
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 20,
+            "min": 20,
+            "max": 20,
+            "range": 0,
+            "values": [
+              20
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.9328999999997905,
+            "min": 2.9328999999997905,
+            "max": 2.9328999999997905,
+            "range": 0,
+            "values": [
+              2.9328999999997905
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 3.989399999998568,
+            "min": 3.989399999998568,
+            "max": 3.989399999998568,
+            "range": 0,
+            "values": [
+              3.989399999998568
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 7,
+            "min": 7,
+            "max": 7,
+            "range": 0,
+            "values": [
+              7
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 72,
+            "min": 72,
+            "max": 72,
+            "range": 0,
+            "values": [
+              72
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 156,
+            "min": 156,
+            "max": 156,
+            "range": 0,
+            "values": [
+              156
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 20,
+            "min": 20,
+            "max": 20,
+            "range": 0,
+            "values": [
+              20
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        },
+        {
+          "name": "flash-recovery",
+          "count": 10,
+          "delayMs": 2,
+          "throughputBytesPerSecond": {
+            "n": 1,
+            "median": 6299.212598425197,
+            "min": 6299.212598425197,
+            "max": 6299.212598425197,
+            "range": 0,
+            "values": [
+              6299.212598425197
+            ]
+          },
+          "inputRateBytesPerSecond": {
+            "n": 1,
+            "median": 7142.857142857143,
+            "min": 7142.857142857143,
+            "max": 7142.857142857143,
+            "range": 0,
+            "values": [
+              7142.857142857143
+            ]
+          },
+          "wsP50Ms": {
+            "n": 1,
+            "median": 30,
+            "min": 30,
+            "max": 30,
+            "range": 0,
+            "values": [
+              30
+            ]
+          },
+          "wsP95Ms": {
+            "n": 1,
+            "median": 46,
+            "min": 46,
+            "max": 46,
+            "range": 0,
+            "values": [
+              46
+            ]
+          },
+          "wsSamples": {
+            "n": 1,
+            "median": 10,
+            "min": 10,
+            "max": 10,
+            "range": 0,
+            "values": [
+              10
+            ]
+          },
+          "mcpRttP50Ms": {
+            "n": 1,
+            "median": 2.3442999999970198,
+            "min": 2.3442999999970198,
+            "max": 2.3442999999970198,
+            "range": 0,
+            "values": [
+              2.3442999999970198
+            ]
+          },
+          "mcpRttP95Ms": {
+            "n": 1,
+            "median": 2.9932999999982712,
+            "min": 2.9932999999982712,
+            "max": 2.9932999999982712,
+            "range": 0,
+            "values": [
+              2.9932999999982712
+            ]
+          },
+          "mcpSamples": {
+            "n": 1,
+            "median": 4,
+            "min": 4,
+            "max": 4,
+            "range": 0,
+            "values": [
+              4
+            ]
+          },
+          "domP50Ms": {
+            "n": 1,
+            "median": 97,
+            "min": 97,
+            "max": 97,
+            "range": 0,
+            "values": [
+              97
+            ]
+          },
+          "domP95Ms": {
+            "n": 1,
+            "median": 158,
+            "min": 158,
+            "max": 158,
+            "range": 0,
+            "values": [
+              158
+            ]
+          },
+          "domSamples": {
+            "n": 1,
+            "median": 10,
+            "min": 10,
+            "max": 10,
+            "range": 0,
+            "values": [
+              10
+            ]
+          },
+          "wsLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "wsDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpLoss": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "mcpDuplicates": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          }
+        }
+      ],
+      "memory": [
+        {
+          "phase": "idle-end",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 88.87109375,
+            "min": 88.87109375,
+            "max": 88.87109375,
+            "range": 0,
+            "values": [
+              88.87109375
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 418.328125,
+            "min": 418.328125,
+            "max": 418.328125,
+            "range": 0,
+            "values": [
+              418.328125
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "sustained-concurrent",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 89.1171875,
+            "min": 89.1171875,
+            "max": 89.1171875,
+            "range": 0,
+            "values": [
+              89.1171875
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 494.55859375,
+            "min": 494.55859375,
+            "max": 494.55859375,
+            "range": 0,
+            "values": [
+              494.55859375
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "burst-concurrent",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 89.25,
+            "min": 89.25,
+            "max": 89.25,
+            "range": 0,
+            "values": [
+              89.25
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 524.3515625,
+            "min": 524.3515625,
+            "max": 524.3515625,
+            "range": 0,
+            "values": [
+              524.3515625
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "slow-agent",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 90.375,
+            "min": 90.375,
+            "max": 90.375,
+            "range": 0,
+            "values": [
+              90.375
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 528.84765625,
+            "min": 528.84765625,
+            "max": 528.84765625,
+            "range": 0,
+            "values": [
+              528.84765625
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "slow-websocket",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 91.50390625,
+            "min": 91.50390625,
+            "max": 91.50390625,
+            "range": 0,
+            "values": [
+              91.50390625
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 558.140625,
+            "min": 558.140625,
+            "max": 558.140625,
+            "range": 0,
+            "values": [
+              558.140625
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "agent-reconnect",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 93.5703125,
+            "min": 93.5703125,
+            "max": 93.5703125,
+            "range": 0,
+            "values": [
+              93.5703125
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 590.37109375,
+            "min": 590.37109375,
+            "max": 590.37109375,
+            "range": 0,
+            "values": [
+              590.37109375
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "flash-recovery",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 83.06640625,
+            "min": 83.06640625,
+            "max": 83.06640625,
+            "range": 0,
+            "values": [
+              83.06640625
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 591.4609375,
+            "min": 591.4609375,
+            "max": 591.4609375,
+            "range": 0,
+            "values": [
+              591.4609375
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        },
+        {
+          "phase": "warm-frontend",
+          "runtimeMiB": {
+            "n": 1,
+            "median": 82.99609375,
+            "min": 82.99609375,
+            "max": 82.99609375,
+            "range": 0,
+            "values": [
+              82.99609375
+            ]
+          },
+          "treeMiB": {
+            "n": 1,
+            "median": 460.84765625,
+            "min": 460.84765625,
+            "max": 460.84765625,
+            "range": 0,
+            "values": [
+              460.84765625
+            ]
+          },
+          "processCounts": [
+            5
+          ]
+        }
+      ],
+      "cpu": [
+        {
+          "phase": "idle",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 1.065098841172461,
+            "min": 1.065098841172461,
+            "max": 1.065098841172461,
+            "range": 0,
+            "values": [
+              1.065098841172461
+            ]
+          },
+          "seconds": [
+            4.401
+          ]
+        },
+        {
+          "phase": "sustained-concurrent",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 12.932083739045765,
+            "min": 12.932083739045765,
+            "max": 12.932083739045765,
+            "range": 0,
+            "values": [
+              12.932083739045765
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 28.907010710808184,
+            "min": 28.907010710808184,
+            "max": 28.907010710808184,
+            "range": 0,
+            "values": [
+              28.907010710808184
+            ]
+          },
+          "seconds": [
+            2.054
+          ]
+        },
+        {
+          "phase": "burst-concurrent",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 1.0702054794520548,
+            "min": 1.0702054794520548,
+            "max": 1.0702054794520548,
+            "range": 0,
+            "values": [
+              1.0702054794520548
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 6.421232876712329,
+            "min": 6.421232876712329,
+            "max": 6.421232876712329,
+            "range": 0,
+            "values": [
+              6.421232876712329
+            ]
+          },
+          "seconds": [
+            1.46
+          ]
+        },
+        {
+          "phase": "slow-agent",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 1.1638733705772812,
+            "min": 1.1638733705772812,
+            "max": 1.1638733705772812,
+            "range": 0,
+            "values": [
+              1.1638733705772812
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 4.655493482309125,
+            "min": 4.655493482309125,
+            "max": 4.655493482309125,
+            "range": 0,
+            "values": [
+              4.655493482309125
+            ]
+          },
+          "seconds": [
+            2.685
+          ]
+        },
+        {
+          "phase": "slow-websocket",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 0.5620503597122303,
+            "min": 0.5620503597122303,
+            "max": 0.5620503597122303,
+            "range": 0,
+            "values": [
+              0.5620503597122303
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 2.8102517985611515,
+            "min": 2.8102517985611515,
+            "max": 2.8102517985611515,
+            "range": 0,
+            "values": [
+              2.8102517985611515
+            ]
+          },
+          "seconds": [
+            2.78
+          ]
+        },
+        {
+          "phase": "agent-reconnect",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 0,
+            "min": 0,
+            "max": 0,
+            "range": 0,
+            "values": [
+              0
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 9.229178972238628,
+            "min": 9.229178972238628,
+            "max": 9.229178972238628,
+            "range": 0,
+            "values": [
+              9.229178972238628
+            ]
+          },
+          "seconds": [
+            1.693
+          ]
+        },
+        {
+          "phase": "flash-recovery",
+          "runtimeOneCorePercent": {
+            "n": 1,
+            "median": 4.998400511836213,
+            "min": 4.998400511836213,
+            "max": 4.998400511836213,
+            "range": 0,
+            "values": [
+              4.998400511836213
+            ]
+          },
+          "treeOneCorePercent": {
+            "n": 1,
+            "median": 9.996801023672425,
+            "min": 9.996801023672425,
+            "max": 9.996801023672425,
+            "range": 0,
+            "values": [
+              9.996801023672425
+            ]
+          },
+          "seconds": [
+            1.563
+          ]
+        }
+      ],
+      "persistence": [
+        {
+          "round": 2,
+          "accepted": 343,
+          "persisted": 343,
+          "durable": 333,
+          "rejected": 0,
+          "failure": null,
+          "drainTimedOut": false,
+          "rawStreamBytes": 26400,
+          "rawPersistedBytes": 26400,
+          "rawLostBytes": 0,
+          "shutdownBeforeDurable": 343,
+          "shutdownAfterDurable": 343
+        }
+      ],
+      "noise": [
+        {
+          "round": 2,
+          "before": {
+            "processCounts": [
+              {
+                "Name": "node",
+                "Count": 12
+              },
+              {
+                "Name": "Orca",
+                "Count": 7
+              }
+            ],
+            "totalCpuPercent": 11,
+            "capturedAt": "2026-12-18T00:26:54.5177467Z"
+          },
+          "after": {
+            "processCounts": [
+              {
+                "Name": "node",
+                "Count": 12
+              },
+              {
+                "Name": "Orca",
+                "Count": 7
+              }
+            ],
+            "totalCpuPercent": 10,
+            "capturedAt": "2026-12-18T00:27:39.5524853Z"
+          }
+        }
+      ]
+    }
+  },
+  "rawRounds": [
+    {
+      "round": 1,
+      "pair": 1,
+      "position": 1,
+      "label": "A",
+      "dir": "rounds/round-01-A",
+      "hostReadyMs": 1246.0313,
+      "frontendColdMs": 927.2857000000004,
+      "frontendWarmMs": 825.2184999999954,
+      "flashMs": 336.04759999999806,
+      "noiseBefore": {
+        "processCounts": [
+          {
+            "Name": "node",
+            "Count": 12
+          },
+          {
+            "Name": "Orca",
+            "Count": 7
+          }
+        ],
+        "totalCpuPercent": 14,
+        "capturedAt": "2026-12-18T00:26:14.8003837Z"
+      },
+      "noiseAfter": {
+        "processCounts": [
+          {
+            "Name": "node",
+            "Count": 12
+          },
+          {
+            "Name": "Orca",
+            "Count": 7
+          }
+        ],
+        "totalCpuPercent": 14,
+        "capturedAt": "2026-12-18T00:26:53.3881237Z"
+      }
+    },
+    {
+      "round": 2,
+      "pair": 1,
+      "position": 2,
+      "label": "B",
+      "dir": "rounds/round-02-B",
+      "hostReadyMs": 1351.8991,
+      "frontendColdMs": 886.1098000000002,
+      "frontendWarmMs": 725.3621000000057,
+      "flashMs": 343.92229999999836,
+      "noiseBefore": {
+        "processCounts": [
+          {
+            "Name": "node",
+            "Count": 12
+          },
+          {
+            "Name": "Orca",
+            "Count": 7
+          }
+        ],
+        "totalCpuPercent": 11,
+        "capturedAt": "2026-12-18T00:26:54.5177467Z"
+      },
+      "noiseAfter": {
+        "processCounts": [
+          {
+            "Name": "node",
+            "Count": 12
+          },
+          {
+            "Name": "Orca",
+            "Count": 7
+          }
+        ],
+        "totalCpuPercent": 10,
+        "capturedAt": "2026-12-18T00:27:39.5524853Z"
+      }
+    }
+  ]
+}

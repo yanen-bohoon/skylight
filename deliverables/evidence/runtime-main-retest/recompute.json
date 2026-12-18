@@ -1,6 +1,6 @@
 {
   "schema": "skylight-runtime-retest-recompute/1",
-  "generatedAt": "2026-12-18T00:14:12.525Z",
+  "generatedAt": "2026-12-18T00:27:47.470Z",
   "evidence": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\wolffish\\deliverables\\evidence\\runtime-main-retest",
   "pair": 1,
   "note": "本脚本从逐轮 raw JSON 独立重算；不读取 summary 作为输入。复核者可对任意一对运行同一命令。",
