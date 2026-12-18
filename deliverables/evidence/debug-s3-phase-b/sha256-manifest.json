@@ -1,9 +1,9 @@
 {
   "schema": "skylight-runtime-retest-sha256/1",
-  "generatedAt": "2026-12-18T14:11:04.018Z",
+  "generatedAt": "2026-12-18T14:11:27.838Z",
   "root": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-s3-phase-b",
-  "fileCount": 63,
-  "totalBytes": 632317,
+  "fileCount": 64,
+  "totalBytes": 639060,
   "files": [
     {
       "path": "after-fix/dev-mcp-stderr.txt",
@@ -234,6 +234,11 @@
       "path": "final-residue-check.txt",
       "bytes": 323,
       "sha256": "09918e4bab9cf5306db71bb736a33ab3ddb7e3287e6dd9b49b80271e305de48d"
+    },
+    {
+      "path": "git-object-check-after-fix.txt",
+      "bytes": 6743,
+      "sha256": "6e8e6453c398c2435288a4ec468b40a8c79ef1af426ca89a9675cd51871f88ee"
     },
     {
       "path": "git-object-check.txt",
