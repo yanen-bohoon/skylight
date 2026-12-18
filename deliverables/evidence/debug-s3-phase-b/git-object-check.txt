@@ -1,0 +1,27 @@
+# schema: skylight-debug-s3-phase-b-git-object-check/1
+# head: b62936143deeeffff1c6c9e759118db3a8fae908
+# generatedAt: 2026-12-18T13:22:26Z
+# command: git cat-file -e HEAD:<path>; sha256sum <worktree path>
+# columns: object=OK|MISSING  hash=MATCH|MISMATCH  bytes=MATCH|MISMATCH  path
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/derived-assessment.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/dev-mcp-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/encoding-guard.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/final-residue-check.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/host-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/host-stdout.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/mcp-exchange.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/pnp-post.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/pnp-preflight.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/port-process-sampling.ndjson
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/processes-preflight.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/real-tool-check-stdout.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/real-tool-check.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/resource-sampling.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/runner-console.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/s3-e2e.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/s3-e2e.log
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/serial-post.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/serial-pre.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/targeted-tests.txt
+object=OK deliverables/U-调试专项-S3-真实端到端.md
+object=OK scripts/debug-d4/run-s3-phase-b.mjs

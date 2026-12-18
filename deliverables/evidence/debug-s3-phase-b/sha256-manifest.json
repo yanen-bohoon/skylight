@@ -1,9 +1,9 @@
 {
   "schema": "skylight-runtime-retest-sha256/1",
-  "generatedAt": "2026-12-18T13:21:39.442Z",
+  "generatedAt": "2026-12-18T13:23:15.843Z",
   "root": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-s3-phase-b",
-  "fileCount": 20,
-  "totalBytes": 43333,
+  "fileCount": 21,
+  "totalBytes": 45549,
   "files": [
     {
       "path": "derived-assessment.json",
@@ -17,13 +17,18 @@
     },
     {
       "path": "encoding-guard.txt",
-      "bytes": 659,
-      "sha256": "e458d81fdfa2de584bb4be8e089980a743b38567fc98c0c0885aa8316b5dace8"
+      "bytes": 662,
+      "sha256": "300b3d12cc31c5413b2ae859bcab4d90f4b28d65ba04ab3b0db1371731a1b46a"
     },
     {
       "path": "final-residue-check.txt",
       "bytes": 323,
       "sha256": "09918e4bab9cf5306db71bb736a33ab3ddb7e3287e6dd9b49b80271e305de48d"
+    },
+    {
+      "path": "git-object-check.txt",
+      "bytes": 2213,
+      "sha256": "7ac9d236de5b6e3f57fe44412482c41eef809a7c599c1b57770579a97d1b4587"
     },
     {
       "path": "host-stderr.txt",
