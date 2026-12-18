@@ -1,0 +1,7 @@
+# ref: screenshots/S01-main-dark-empty-0.4.0.png
+# candidate: evidence/r2/proto/idle.png
+# command: python3 /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/scripts/img-diff.py /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/screenshots/S01-main-dark-empty-0.4.0.png /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/proto/idle.png --threshold 8 --max-ratio 0.02 --mask 1142,0,138,40 --tree /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/proto/idle.json --out /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/diff/idle.png --text-mask-out /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/textmask/idle.png
+SIZE 1280x820 TOTAL 1044080 CHANGED 3117 RATIO 0.002985 MAX_DELTA 234 MEAN_DELTA 0.229 THRESHOLD 8 MASKED 5520 HEATMAP /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/diff/idle.png
+TEXT_TOTAL 9381 TEXT_CHANGED 2524 TEXT_RATIO 0.269054 TEXT_MAX_DELTA 234 TEXT_MEAN_DELTA 22.725
+NONTEXT_TOTAL 1034699 NONTEXT_CHANGED 593 NONTEXT_RATIO 0.000573 NONTEXT_MAX_DELTA 185 NONTEXT_MEAN_DELTA 0.025
+EXIT 0

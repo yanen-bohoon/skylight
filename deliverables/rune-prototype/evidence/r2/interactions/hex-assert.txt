@@ -1,0 +1,5 @@
+HEX toggle: renders UTF-8 bytes as lowercase hex (formatHexBytes; 2048-byte cap + ellipsis)
+hex_rows_mounted=62
+first_hex_row='42 30 30 30 30 30 30 30 30 20 78 78 78 78 78 78 78 78 78 78 '
+expected_prefix="42 30 30 30 30 30 30 30 30 20" (B00000000 )
+ASSERT PASS

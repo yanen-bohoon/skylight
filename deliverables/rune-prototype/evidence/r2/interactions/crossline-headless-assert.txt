@@ -1,0 +1,5 @@
+cross-line drag selection headless tree (rows 0..2 partial):
+  log-0: '000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+  log-1: 'B00000001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+  log-2: 'B00000'
+ASSERT PASS

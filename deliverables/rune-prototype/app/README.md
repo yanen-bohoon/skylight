@@ -82,10 +82,16 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 
 - 侧栏开关（顶栏左侧）收起/展开 302px 侧栏。
 - 项目行/会话行 hover 可见；点击会话行选中并保留会话页。
-- 日志区滚轮滚动；自动滚动药丸可开关；底部提示条点击回到底部并恢复自动滚动；右侧滚动条可拖动。
-- 发送框 / 搜索框是真实 Rune `text_input`（`TextEdit`）；日志文本可拖选，真实窗口 Ctrl+C 写系统剪贴板。
+- 日志区滚轮滚动；自动滚动药丸可开关；手动滚离底部会关闭自动滚动，回到底部恢复追尾；
+  底部提示条点击回到底部并恢复自动滚动；右侧滚动条可拖动。
+- 发送框 / 搜索框是真实 Rune `text_input`（`TextEdit`）；搜索对可见日志做大小写不敏感高亮（不筛选）；
+  日志文本可拖选、Ctrl+A 选全文（虚拟文档模型按逻辑行拼全文，跨未挂载行不丢字），真实窗口 Ctrl+C 写系统剪贴板；
+  工具栏支持复制全文 / 暂停（冻结可见行并累计待显示）/ 继续 / 清空，HEX 切换为 UTF-8 字节十六进制视图。
 - 设置：外观三卡切换深浅；范围/发送方式循环；解析/时间戳/级别/黑名单勾选；数字框可输入；关闭 X/遮罩。
-- 新建会话：COM/SSH 类型切换、取消；设备抽屉由底部「设备管理」开关；烧录场景由场景切换。
+  这些表单仅是本地草稿（不写 Host/不持久化）；「保存设置」明确禁用并标「原型未实现」。
+- 新建会话：类型卡为未实现动作（禁用并标「原型未实现」），取消可关闭；设备抽屉由底部「设备管理」开关，
+  抽屉内「连接/删除」禁用；烧录场景由场景切换（发送栏禁用）；过滤/历史/布局循环/标签关闭等一律禁用并标注。
+- 未支持动作（过滤浮层、归档/历史/查看器、退出主机、SSH 终端页）在原型中不提供可点假按钮。
 - 标题栏使用 Rune `App::titlebar(Titlebar::new(40))`：Rune 画最小化/最大化/关闭三键，保留原生缩放边、
   Aero Snap、Alt+Space 窗口菜单；`Cx::chrome_insets().trailing` 为 138px 系统按钮预留。
 - 无头工具：`--scene` / `--snap` / `--tree` / `--script`；IME 脚本事件 `{"type":"ime","preedit"/"commit":…}`。
@@ -95,7 +101,7 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 ## 设计映射
 
 - 令牌：`src/tokens.rs`（颜色/字号/行高，来自 02 号文档；深/浅两套，`--scene` 或设置外观卡片切换）
-- 图标：`src/icons.rs`（`client-src/ui/glyphs.js` 的 24×24 描边路径）
+- 图标：`src/icons.rs`（`client-src/ui/glyphs.js` 与 `shell/window.html` 原文路径；展开/闭合文件夹分别为填充/描边两态）
 - 布局：顶栏 40 / 侧栏 302 / 内容卡 93 / 标签栏 41 / 动作行 35 / 日志行 27 / 提示条 20 / 发送栏 37
 - 字体：`Microsoft YaHei UI/Microsoft YaHei/Segoe UI` + `Cascadia Mono/Consolas/Courier New`
 - 文本平滑：`App::font_smoothing(ClearType)`（headless 下与默认一致；窗口路径生效）
@@ -121,8 +127,8 @@ powershell -File ..\scripts\host-isolated.ps1 stop -Clean
 
 - 原型只调用 `host.status`、`sessions.list`，订阅 `/events` 与 `/serialLog/stream`；**不发 open/write/close**。
   第五批把这条边界固化成 `host_source.rs` 的运行期白名单 + `readonly_guard` 测试（静态扫调用点、禁用词、动态拒绝写动作）。
-- 当前只读接入把**第一个串口会话**的日志流画进现有日志页；多个会话时切换行只是视觉选中（日志仍是第一条），
-  已在 `evidence/p4/REPORT.md` 列为限制。
+- 当前只读接入固定订阅**首个串口会话**的日志流并显式标注订阅源 ID；未订阅的其他会话行禁用并标「未订阅」，
+  不能把其他会话的日志挂在错误标题下（R1 整改；见 `evidence/p5/REPORT.md` 与隔离测试）。
 - Host 模式状态药丸显示 `HOST 只读` / `HOST 连接中` / `HOST 错误`；新会话按钮、发送栏、只读按钮均禁用。
 - 隔离 Host 的 `--instance` 只给管道名加后缀；存储/发现文件仍由 `SKYLIGHT_HOME` 隔离；无 `--instance` 时行为不变
   （`test/host-instance.test.mjs` + 既有 `host-lock`/`host-rpc` 测试）。
@@ -155,3 +161,27 @@ GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50
 - 滚动条支持拖动；点击轨道空白处不跳转。
 - 默认数据源是确定性夹具（`BENCH-SIMULATED`）；`SKYLIGHT_SOURCE=host` 时改为真实 Host 只读接入（见上节），
   仍不接真实设备/写动作。
+
+## 第六批（R2）：S2 视觉重对照 + S3 真实交互 + 最小终端回放
+
+- 视觉：令牌/字体（实际命中的 `Microsoft YaHei` + `Consolas`，区分面板 `#67D690`/`#1C6232` 与壳
+  `#4ED17E`/`#166534` 成功墨色）、全部 SVG 图标恢复 `glyphs.js`/`window.html` 原文路径、壳/弹层/抽屉/
+  新建会话/烧录态盒模型按 0.4.0 CSS 对齐（含 scrim `backdrop-filter: blur(2px)`、禁用态 opacity .7、
+  native checkbox 颜色、按钮/输入字体继承 13px 的真实效果）。度量与拆解见 `../evidence/r2/REPORT.md`。
+- 交互（`scripts/r2-interaction-*.json`，headless `--script` + 真实窗口 `--window-script` 证据在
+  `../evidence/r2/interactions/`）：
+  - 搜索框对可见日志做大小写不敏感高亮（不筛选，对齐 0.4.0）；HEX 切换为 UTF-8 字节十六进制视图；
+  - 暂停/继续冻结可见行并继续累计待显示行（头部行数含待显示）、清空缓冲但保持行号单调；
+  - 日志 `selection_group(true)` + `freeze_while_selected(true)` + `virtual_document_copy` + 稳定行 key：
+    跨行拖选、Ctrl+A 全文（1000 行）、工具栏复制、滚离后冻结复制、2000 行溢出跨虚拟挂载复制；
+  - 手动滚离底部关闭 `auto_scroll`，回底恢复追尾（`on_at_bottom` 实现）；「跳到底部」恢复追尾。
+- 未支持动作显式禁用并标「原型未实现」（过滤浮层、历史/归档/查看器、发送/保存/创建/连接/删除、
+  布局分栏、标签关闭、SSH 终端页等）；这些表单控件仅本地草稿，不写 Host。发送键/下拉保留参考视觉
+  但 `disabled`，不产生任何网络/串口写。
+- **最小终端回放**：`--scene terminal-replay` 读取固定 `TerminalScreen` 录制
+  `app/fixtures/terminal-screen-recording.json`（由 `scripts/make-terminal-recording.mjs` 用产品
+  `host/terminal-screen.js` 对固定字节生成），只读绘制一行；文本与像素断言见
+  `../evidence/r2/terminal-replay/assertions.txt`。**完整终端/PTY/VT/输入/altScreen 明确延期**。
+- 节流/阈值现状：t8 整体差异 idle 0.30%、设置 0.71%/0.75%、新建会话 0.46%、设备抽屉 0.49% 达标（≤2%）；
+  日志类 4.57%–5.22% 未过（几乎全为文字子像素栅格），非文字 0.057%–0.190% 部分略超 0.1%；
+  **未放宽暂定阈值，待 owner 拍板**，逐项拆解见 `../evidence/r2/REPORT.md` §1.3/§1.4。

@@ -1,0 +1,6 @@
+follow tail: wheel back to bottom -> auto_scroll restored and tail-follow resumes (appends present)
+auto_scroll_label_color=#67d690ff (expected pressed success #67d690ff)
+hints=['… 上方还有 988 行']
+counts=['1,009']
+last_visible=B00001008  (tail after new appends)
+ASSERT PASS

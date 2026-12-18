@@ -1,0 +1,19 @@
+scene=settings-light  ref=S11-settings-light-0.4.0.png
+method: per-text-element box (tree rect/textSize + pad1; textbox uses +8px inset); ink = pixels whose max-channel difference from the box's modal background color > 25; bbox = ink bounding box; core color = most frequent ink color by count.
+total: changed=6315 / box_px=32396 ratio=0.1949
+flagged structural (bbox delta >1px or core color delta >25): 2
+  FLAG ch=319 ['BBOX_DELTA>1'] text='PANE' size=11.0 wt=700.0 fam=Microsoft YaHei refbbox=(97, 64, 129, 72) ourbbox=(97, 62, 129, 71) refcore=None ourcore=None
+  FLAG ch=308 ['BBOX_DELTA>1'] text='设备状态' size=13.0 wt=500.0 fam=Microsoft YaHei refbbox=(316, 53, 365, 64) ourbbox=(316, 51, 365, 64) refcore=None ourcore=None
+top text items by changed pixels (same-geometry raster differences unless flagged):
+  ratio=0.663 ch= 319/ 481 size=11.0 wt=700.0 fam=Microsoft YaHei text='PANE' refbbox=(97, 64, 129, 72) ourbbox=(97, 62, 129, 71) refcore=None ourcore=None
+  ratio=0.428 ch= 532/1242 size=13.0 wt=400.0 fam=Microsoft YaHei text='全部项目' refbbox=(547, 304, 596, 315) ourbbox=(546, 305, 595, 316) refcore=(31, 35, 40) ourcore=(31, 35, 40)
+  ratio=0.415 ch= 391/ 943 size=13.0 wt=400.0 fam=Microsoft YaHei text='发送栏' refbbox=(547, 343, 585, 354) ourbbox=(546, 344, 584, 355) refcore=(31, 35, 40) ourcore=(31, 35, 40)
+  ratio=0.372 ch= 391/1050 size=12.0 wt=400.0 fam=Microsoft YaHei text='发送方式' refbbox=(374, 344, 421, 354) ourbbox=(374, 345, 421, 355) refcore=(74, 85, 99) ourcore=(74, 85, 99)
+  ratio=0.366 ch= 568/1554 size=12.0 wt=400.0 fam=Microsoft YaHei text='日志保留天数' refbbox=(375, 578, 445, 588) ourbbox=(375, 579, 445, 589) refcore=(74, 85, 99) ourcore=(74, 85, 99)
+  ratio=0.359 ch= 196/ 546 size=12.0 wt=400.0 fam=Microsoft YaHei text='级别' refbbox=(374, 461, 396, 471) ourbbox=(374, 462, 396, 472) refcore=(134, 142, 152) ourcore=(134, 142, 151)
+  ratio=0.357 ch= 195/ 546 size=12.0 wt=400.0 fam=Microsoft YaHei text='解析' refbbox=(374, 383, 397, 393) ourbbox=(374, 384, 397, 394) refcore=(74, 85, 99) ourcore=(74, 85, 99)
+  ratio=0.342 ch= 531/1554 size=12.0 wt=400.0 fam=Microsoft YaHei text='最大日志行数' refbbox=(374, 500, 445, 510) ourbbox=(374, 501, 445, 511) refcore=(74, 85, 99) ourcore=(74, 85, 99)
+  ratio=0.341 ch= 615/1806 size=12.0 wt=400.0 fam=Microsoft YaHei text='最大日志字节数' refbbox=(374, 538, 457, 549) ourbbox=(374, 539, 457, 550) refcore=(74, 85, 99) ourcore=(74, 85, 99)
+  ratio=0.325 ch= 343/1056 size=13.0 wt=400.0 fam=Microsoft YaHei text='100000' refbbox=(545, 491, 592, 510) ourbbox=(545, 491, 592, 510) refcore=(83, 87, 91) ourcore=(86, 89, 94)
+  ratio=0.321 ch= 256/ 798 size=12.0 wt=400.0 fam=Microsoft YaHei text='时间戳' refbbox=(374, 422, 409, 432) ourbbox=(374, 423, 409, 433) refcore=(74, 85, 99) ourcore=(74, 85, 99)
+  ratio=0.312 ch= 660/2112 size=13.0 wt=500.0 fam=Microsoft YaHei text='SSH 命令黑名单' refbbox=(374, 633, 467, 644) ourbbox=(374, 632, 467, 643) refcore=(31, 35, 40) ourcore=(31, 35, 40)

@@ -1,0 +1,7 @@
+# ref: screenshots/S08-new-session-dark-0.4.0.png
+# candidate: evidence/r2/proto/new-session.png
+# command: python3 /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/scripts/img-diff.py /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/screenshots/S08-new-session-dark-0.4.0.png /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/proto/new-session.png --threshold 8 --max-ratio 0.02 --mask 1142,0,138,40 --tree /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/proto/new-session.json --out /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/diff/new-session.png --text-mask-out /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/textmask/new-session.png
+SIZE 1280x820 TOTAL 1044080 CHANGED 4824 RATIO 0.004620 MAX_DELTA 234 MEAN_DELTA 0.389 THRESHOLD 8 MASKED 5520 HEATMAP /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/diff/new-session.png
+TEXT_TOTAL 14049 TEXT_CHANGED 3936 TEXT_RATIO 0.280162 TEXT_MAX_DELTA 234 TEXT_MEAN_DELTA 25.978
+NONTEXT_TOTAL 1030031 NONTEXT_CHANGED 888 NONTEXT_RATIO 0.000862 NONTEXT_MAX_DELTA 209 NONTEXT_MEAN_DELTA 0.040
+EXIT 0

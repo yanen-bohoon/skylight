@@ -1,0 +1,5 @@
+{"events":[
+ {"t":0.6,"type":"drag","x":350,"y":223,"dx":10,"dy":0,"dur":0.2},
+ {"t":1.0,"type":"key","name":"a","cmd":true},
+ {"t":1.6,"type":"key","name":"c","cmd":true}
+]}

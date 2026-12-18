@@ -1,0 +1,7 @@
+# ref: screenshots/S12-log-active-light-0.4.0.png
+# candidate: evidence/r2/proto/log-light.png
+# command: python3 /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/scripts/img-diff.py /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/screenshots/S12-log-active-light-0.4.0.png /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/proto/log-light.png --threshold 8 --max-ratio 0.02 --mask 1142,0,138,40 --tree /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/proto/log-light.json --out /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/diff/log-light.png --text-mask-out /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/textmask/log-light.png --text-box 906,183,100,18 --text-box 312,791,110,20
+SIZE 1280x820 TOTAL 1044080 CHANGED 54471 RATIO 0.052171 MAX_DELTA 224 MEAN_DELTA 3.053 THRESHOLD 8 MASKED 5520 HEATMAP /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/diff/log-light.png
+TEXT_TOTAL 341878 TEXT_CHANGED 53167 TEXT_RATIO 0.155515 TEXT_MAX_DELTA 224 TEXT_MEAN_DELTA 9.011
+NONTEXT_TOTAL 702202 NONTEXT_CHANGED 1304 NONTEXT_RATIO 0.001857 NONTEXT_MAX_DELTA 211 NONTEXT_MEAN_DELTA 0.153
+EXIT 1

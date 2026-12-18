@@ -1,0 +1,41 @@
+Disabled / unsupported controls audit (from evidence/r2/proto/*.json + app/src/main.rs)
+
+key='#0' disabled=True label=None scenes=device-drawer,flashing,idle,log-active,log-light,log-scrolled,new-session,settings,settings-light
+key='#1' disabled=True label=None scenes=flashing,log-active,log-light,log-scrolled,new-session
+key='#2' disabled=True label='连接（原型未实现）' scenes=device-drawer
+key='#3' disabled=True label='删除（原型未实现）' scenes=device-drawer
+key='device-retry' disabled=True label='重试（原型未实现）' scenes=device-drawer,flashing,idle,log-active,log-light,log-scrolled,new-session,settings,settings-light
+key='filter-summary' disabled=True label='过滤（原型未实现）' scenes=flashing,log-active,log-light,log-scrolled
+key='layout-toggle' disabled=True label='切换布局（原型未实现）' scenes=device-drawer,flashing,idle,log-active,log-light,log-scrolled,new-session,settings,settings-light
+key='new-type-0' disabled=True label='COM 口连接（原型未实现）' scenes=new-session
+key='new-type-1' disabled=True label='SSH 远程登录（原型未实现）' scenes=new-session
+key='send-button' disabled=True label='发送（原型未实现）' scenes=flashing,log-active,log-light,log-scrolled
+key='send-encoding' disabled=True label='UTF-8（原型未实现）' scenes=flashing,log-active,log-light,log-scrolled
+key='send-ending' disabled=True label='CRLF（原型未实现）' scenes=flashing,log-active,log-light,log-scrolled
+key='settings-save' disabled=True label='保存设置（原型未实现）' scenes=settings,settings-light
+key='tab-close' disabled=True label='关闭会话（原型未实现）' scenes=flashing,log-active,log-light,log-scrolled
+key='tree-history' disabled=True label='历史会话（原型未实现）' scenes=device-drawer,flashing,idle,log-active,log-light,log-scrolled,new-session,settings,settings-light
+key='tree-search' disabled=True label='搜索会话（原型未实现）' scenes=device-drawer,flashing,idle,log-active,log-light,log-scrolled,new-session,settings,settings-light
+
+Source occurrences of 原型未实现 (grep -n):
+1007:                    "搜索会话（原型未实现）",
+1014:                    "历史会话（原型未实现）",
+1042:        .help(if enabled { label } else { "原型未实现" })
+1292:                .label("切换布局（原型未实现）")
+1293:                .help("原型未实现")
+1490:                .label("重试（原型未实现）")
+1491:                .help("原型未实现")
+1618:                                .label("关闭会话（原型未实现）")
+1619:                                .help("原型未实现")
+1772:                .label("过滤（原型未实现）")
+1773:                .help("原型未实现：过滤浮层")
+2219:                .label("发送（原型未实现）")
+2220:                .help("原型未实现：只读原型不发送")
+2272:        .label(format!("{value}（原型未实现）"))
+2273:        .help("原型未实现：只读下拉")
+2464:                        .label("保存设置（原型未实现）")
+2465:                        .help("原型未实现：只读原型不写 Host 设置")
+2736:        .label(format!("{label}（原型未实现）"))
+2737:        .help("原型未实现：需要写 Host")
+2822:        .label(format!("{label}（原型未实现）"))
+2823:        .help("原型未实现")

@@ -1,0 +1,10 @@
+scene | overall(t8,mask) | text | nontext | gate overall<=2% | gate nontext<=0.1%
+idle | 0.002985 | 0.269054 | 0.000573 | PASS | PASS
+log-active | 0.051091 | 0.187398 | 0.001733 | FAIL | FAIL
+log-scrolled | 0.050052 | 0.148962 | 0.001895 | FAIL | FAIL
+settings | 0.007052 | 0.192040 | 0.000916 | PASS | PASS
+settings-light | 0.007523 | 0.199141 | 0.001168 | PASS | FAIL
+new-session | 0.004620 | 0.280162 | 0.000862 | PASS | PASS
+device-drawer | 0.004876 | 0.289331 | 0.000649 | PASS | PASS
+flashing | 0.045717 | 0.143413 | 0.001746 | FAIL | FAIL
+log-light | 0.052171 | 0.155515 | 0.001857 | FAIL | FAIL

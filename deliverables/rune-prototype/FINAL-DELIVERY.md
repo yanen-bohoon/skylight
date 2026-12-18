@@ -243,8 +243,9 @@ stream 设备侧是等价模拟夹具（900 行/s、~1000 字符/行、33 ms 批
 | `evidence/p3/REPORT.md`、`SHA256SUMS.txt` | 第三批代表性界面、主题/DPI/IME/标题栏、release 构建；**66/66 OK**（`sha256sum -c`） |
 | `evidence/p4/REPORT.md`、`evidence/p4/SHA256SUMS.txt`、`evidence/p4/perf/README.md` | 第四批溢出复现/修复、Host 只读接入、性能原始数据；**32/32 OK**（`sha256sum -c`；第五批改 `REPORT.md` 后已同步更新该清单） |
 | `evidence/p5/REPORT.md`、`evidence/p5/SHA256SUMS.txt` | 第五批收口证据索引与校验清单；**12/12 OK**（`sha256sum -c`） |
+| `evidence/r2/REPORT.md` | **第六批/R2 整改**：S2 视觉重对照/分类度量/真实差异修复 + S3 真实交互 + 最小终端回放；度量、脚本回放、测试与未过阈值如实拆解 |
 | `screenshots/README.md` | 截图画廊来源与实拍条件 |
-| `03-原型实施计划.md` | 阶段/风险/未覆盖项（已更新至第五批） |
+| `03-原型实施计划.md` | 阶段/风险/未覆盖项（已更新至 R2 第六批；临时阈值未改，未过项待 owner 拍板） |
 
 校验命令（WSL / Git Bash）：
 

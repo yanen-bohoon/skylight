@@ -1,48 +1,168 @@
-//! 明窗图标：把 `client-src/ui/glyphs.js` 的 24×24 描边路径搬到 Rune 的 `Shape`。
-//! 不依赖图标字体，任何 DPI 下都是矢量。
+//! 明窗图标：逐条对照 0.4.0 的 SVG（`client-src/ui/glyphs.js` 与 `shell/window.html`）。
+//! 不依赖图标字体，任何 DPI 下都是矢量；路径原文照搬，不画近似简化图形。
 
 use rune::{Color, El, LineCap, Shape, canvas, el};
 
+/// 顶栏侧栏开关（shell/window.html: 17×17、1.7 描边、24 视框）。
 pub const TOGGLE: &str = "M6.2 4.6h11.6a3 3 0 0 1 3 3v8.8a3 3 0 0 1-3 3H6.2a3 3 0 0 1-3-3V7.6a3 3 0 0 1 3-3Z M9.4 4.6v14.8";
-pub const PLUS_CIRCLE: &str =
-    "M12 3.2a8.8 8.8 0 1 0 0 17.6 8.8 8.8 0 0 0 0-17.6Z M12 8.2v7.6 M8.2 12h7.6";
+/// `SearchGlyph`：circle cx=10.5 cy=10.5 r=5.75 + 斜线。
 pub const SEARCH: &str = "M10.5 4.75a5.75 5.75 0 1 0 0 11.5 5.75 5.75 0 0 0 0-11.5Z M15 15l4.2 4.2";
-pub const HISTORY: &str =
-    "M20 11a8 8 0 0 0-14.9-4L3 10 M3 5v5h5 M4 13a8 8 0 0 0 14.9 4L21 14 M21 19v-5h-5";
-pub const FOLDER_PLUS: &str = "M3.4 8.2a2 2 0 0 1 2-2h3.2l1.7 2h7.3a2 2 0 0 1 2 2v6.6a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2V8.2Z M12 12.1v4.2 M9.9 14.2h4.2";
-pub const FOLDER: &str =
-    "M3.4 8.2a2 2 0 0 1 2-2h3.2l1.7 2h7.3a2 2 0 0 1 2 2v6.6a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2V8.2Z";
-pub const TERMINAL: &str = "M4 5.5h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z M7 9.5l3 3-3 3 M13 15h4";
-pub const CHIP: &str = "M6 8h12a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2Z M9 11v2 M12 11v2 M15 11v2";
-pub const LAYOUT: &str =
-    "M5.5 6.5h13a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z";
-pub const COPY: &str = "M9 9h9a2 2 0 0 1 2 2v9H11a2 2 0 0 1-2-2V9Z M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1";
-pub const PAUSE: &str = "M8.5 5v14 M15.5 5v14";
-pub const CLEAR: &str = "M5 7h14 M9 7V5.5h6V7 M6.5 7l.8 12h9.4l.8-12 M10 10.5v5 M14 10.5v5";
+/// `HistoryGlyph`。
+pub const HISTORY: &str = "M4 12a8 8 0 1 0 2.3-5.7L4 8 M4 4v4h4";
+/// `FolderPlusGlyph`。
+pub const FOLDER_PLUS: &str =
+    "M3.4 8.2a2 2 0 0 1 2-2h3.2l1.7 2h7.3a2 2 0 0 1 2 2v6.6a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2V8.2Z M12 12.1v4.2 M9.9 14.2h4.2";
+/// `FolderClosedGlyph`（16 视框、1px 描边；shell 项目行 16px）。
+pub const FOLDER_CLOSED: &str = "M1.50439 3.11059C1.50439 2.55831 1.95211 2.1106 2.50439 2.1106H5.43389C5.67773 2.1106 5.91318 2.19969 6.09593 2.36113L7.71649 3.79265C7.89924 3.95409 8.1347 4.04319 8.3785 4.04319H13.4958C14.0481 4.04319 14.4958 4.4909 14.4958 5.04319V12.8894C14.4958 13.4417 14.0481 13.8894 13.4958 13.8894H2.50439C1.95211 13.8894 1.50439 13.4417 1.50439 12.8894V4.04319V3.11059Z M3.63501 7.66614H12.3647";
+/// `FolderOpenGlyph`：展开态是填充路径（soft 16% + front + back），由 `folder_open` 使用。
+const FOLDER_OPEN_SOFT: &str = "M2.55912 7.93683C2.67584 7.49906 3.0723 7.19446 3.52536 7.19446H13.6491C14.3061 7.19446 14.7846 7.81725 14.6153 8.45209L13.4411 12.856C13.3244 13.2938 12.9279 13.5984 12.4748 13.5984H2.35113C1.69411 13.5984 1.21562 12.9756 1.38489 12.3407L2.55912 7.93683Z";
+const FOLDER_OPEN_FRONT: &str = "M13.6491 6.69446C14.6346 6.69453 15.3522 7.62895 15.0983 8.58118L13.9245 12.9845C13.7494 13.6412 13.1539 14.0988 12.4743 14.0988H2.35126C1.36574 14.0988 0.648153 13.1643 0.902044 12.212L2.07587 7.80774C2.25102 7.15128 2.84567 6.69455 3.52509 6.69446H13.6491ZM3.52509 7.69446C3.29865 7.69455 3.10004 7.84674 3.04169 8.06555L1.86786 12.4698C1.78345 12.7872 2.02285 13.0988 2.35126 13.0988H12.4743C12.7007 13.0988 12.8992 12.9463 12.9577 12.7277L14.1325 8.32336C14.2171 8.00598 13.9776 7.69453 13.6491 7.69446H3.52509Z";
+const FOLDER_OPEN_BACK: &str = "M4.7666 1.90137C5.13227 1.90144 5.48571 2.03525 5.75977 2.27734L7.27246 3.61328C7.36379 3.69382 7.48174 3.73828 7.60352 3.73828H12.3994C13.2276 3.73841 13.8993 4.41005 13.8994 5.23828V6.7168C13.8183 6.70327 13.735 6.69436 13.6494 6.69434H12.8994V5.23828C12.8993 4.96233 12.6754 4.73841 12.3994 4.73828H7.60352C7.23781 4.73828 6.88446 4.60438 6.61035 4.3623L5.09766 3.02637C5.00636 2.94576 4.88838 2.90144 4.7666 2.90137H2.0498C1.77366 2.90137 1.5498 3.12523 1.5498 3.40137V9.78223L0.902344 12.2119C0.648452 13.1642 1.36604 14.0986 2.35156 14.0986H2.0498C1.2214 14.0986 0.549838 13.427 0.549805 12.5986V3.40137C0.549805 2.57294 1.22138 1.90137 2.0498 1.90137H4.7666Z";
+/// `TerminalGlyph`：rect x=3 y=4 w=18 h=16 rx=2 + 提示符。
+pub const TERMINAL: &str = "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z M7 9l3 3-3 3 M12 15h5";
+/// `CopyGlyph`。
+pub const COPY: &str = "M10 8h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3";
+/// `PauseGlyph`：两根 3×14、rx=1 的竖条。
+pub const PAUSE: &str = "M7.5 5h1a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-1a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z M15.5 5h1a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-1a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z";
+/// `PlayGlyph`（暂停状态下切回继续）。
+pub const PLAY: &str = "m8 5 10 7-10 7V5Z";
+/// `ClearGlyph`。
+pub const CLEAR: &str = "M5 7h14M9 7V5.5h6V7m-8 0 .8 12h8.4L17 7 M10 10.5v5M14 10.5v5";
+/// `FilterGlyph`。
 pub const FILTER: &str = "M4 5h16l-6.5 7.5V19l-3 1v-7.5L4 5Z";
-pub const CLOSE: &str = "m6 6 12 12 M18 6 6 18";
-pub const CHEVRON: &str = "m7 10 5 5 5-5";
-pub const BRAND: &str = "M6.2 5.6h11.6a2.6 2.6 0 0 1 2.6 2.6v7.6a2.6 2.6 0 0 1-2.6 2.6H6.2a2.6 2.6 0 0 1-2.6-2.6V8.2a2.6 2.6 0 0 1 2.6-2.6Z M7.4 13.3h1.4l1-2.2 1.4 3.8 1.1-2.6.9 1h1.4";
+/// `CloseGlyph`。
+pub const CLOSE: &str = "m6 6 12 12M18 6 6 18";
+/// `ChevronGlyph`。
+pub const CHEVRON: &str = "m6 9 6 6 6-6";
+/// `CHECK`（自绘复选框勾）。
+pub const CHECK: &str = "M5 12.5l4.5 4.5L19 7.5";
+/// `NewChatGlyph`：16 视框、1px 描边的对话气泡加号（新会话大按钮）。
+pub const NEW_CHAT: &str = "M2.37091 11.2501C1.58745 9.89288 1.32067 8.29835 1.61969 6.76006C1.91872 5.22177 2.76342 3.8433 3.99826 2.87846C5.2331 1.91362 6.77494 1.42737 8.33988 1.50925C9.90482 1.59113 11.3875 2.23562 12.5149 3.32406C13.6425 4.41269 14.3387 5.87206 14.4754 7.4334C14.612 8.99474 14.18 10.5529 13.2587 11.8209C12.3375 13.0888 10.9891 13.9813 9.46194 14.3337C8.18691 14.628 6.85895 14.5294 5.64989 14.0605C5.1712 13.8748 4.76962 13.4932 4.26534 13.3967C3.67413 13.2835 2.95257 13.5598 2.03794 14.3337 M8 5V11 M5 8H11";
+/// `SettingsGlyph`（设置弹层标题图标）。
+pub const SETTINGS: &str = "M4 7h16M4 17h16 M9 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z M15 15a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z";
+/// 侧栏底部「设备管理」入口图标（shell/window.html 16×16、1.6 描边、24 视框）。
+pub const DEVICE_TOGGLE: &str = "M5.6 5.2h12.8a2.4 2.4 0 0 1 2.4 2.4v7.8a2.4 2.4 0 0 1-2.4 2.4H5.6a2.4 2.4 0 0 1-2.4-2.4V7.6a2.4 2.4 0 0 1 2.4-2.4Z M7.4 20.4h9.2 M9.6 9.2v.5 M14.4 9.2v.5 M8.6 13.4h6.8";
+/// `LayoutGlyph(mode: single)`：16 视框、1.8 描边。
+pub const LAYOUT_SINGLE: &str = "M5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-13A1.5 1.5 0 0 1 5.5 4Z";
+/// 品牌图标 36 视框各部件（shell/window.html 内联 SVG）。
+const BRAND_FRAME: &str = "M8.8 6.4h18.4a4.6 4.6 0 0 1 4.6 4.6v14a4.6 4.6 0 0 1-4.6 4.6H8.8a4.6 4.6 0 0 1-4.6-4.6v-14a4.6 4.6 0 0 1 4.6-4.6Z";
+const BRAND_TICKS: &str = "M8.2 9.4v1.7M11.4 9.4v1.1M14.6 9.4v1.7M17.8 9.4v1.1M21 9.4v1.7M24.2 9.4v1.1M27.4 9.4v1.7";
+const BRAND_WAVE: &str = "M7.6 20.6h3.1l1.9-4.3 2.6 7.5 2.3-5.4 1.7 2.2h2.4";
+const BRAND_CURSOR: &str = "M23.4 14.1v10.7l2.7-2.4 1.5 3.4 1.9-.8-1.5-3.4h3.2z";
+/// `SerialLogIcon`（新会话卡 SSH 项/标签等）：24 视框、1.5 描边 + 实心光标。
+const SERIAL_FRAME: &str = "M6.2 4.2h13.2a3.2 3.2 0 0 1 3.2 3.2v9.2a3.2 3.2 0 0 1-3.2 3.2H6.2A3.2 3.2 0 0 1 3 16.6V7.4a3.2 3.2 0 0 1 3.2-3.2Z";
+const SERIAL_WAVE: &str = "M4.8 14.6h1.8l1.1-2.7 1.6 4.6 1.4-3.3 1 1.4h1.6";
+const SERIAL_CURSOR: &str = "M15.4 9.6v7.5l1.9-1.7 1.1 2.4 1.4-.6-1.1-2.4h2.3z";
 
+/// 外观三选一 ThemeGlyph 的 16 网格素材（1.3px 描边）。
+const THEME_LIGHT: &[&str] = &[
+    "M8.00007 11.8117C10.1052 11.8117 11.8117 10.1052 11.8117 8.00007C11.8117 5.89499 10.1052 4.18848 8.00007 4.18848C5.89499 4.18848 4.18848 5.89499 4.18848 8.00007C4.18848 10.1052 5.89499 11.8117 8.00007 11.8117Z",
+    "M13.3899 8H15.1499 M11.8115 11.8115L13.0556 13.0556 M8 13.3901V15.1501 M4.18868 11.8115L2.94458 13.0556 M2.6101 8H0.850098 M4.18868 4.18856L2.94458 2.94446 M8 2.6101V0.850098 M11.8115 4.18856L13.0556 2.94446",
+];
+const THEME_DARK: &str = "M14.1127 8.70663C14.2576 8.60602 14.4627 8.71355 14.4386 8.88834C14.2901 9.96567 13.8731 10.9912 13.2229 11.8692C12.479 12.8735 11.4613 13.6421 10.2917 14.0829C9.1222 14.5236 7.85038 14.6179 6.62865 14.3543C5.40692 14.0907 4.28709 13.4805 3.40332 12.5967C2.51955 11.7129 1.90931 10.5931 1.64572 9.37135C1.38212 8.14962 1.47635 6.87779 1.91711 5.70825C2.35787 4.5387 3.12647 3.52103 4.13083 2.77714C5.00878 2.12689 6.03433 1.70994 7.11166 1.5614C7.28645 1.5373 7.39397 1.74238 7.29337 1.88734C6.68703 2.76099 6.37885 3.81241 6.42313 4.88345C6.47392 6.11194 6.98471 7.27645 7.85413 8.14587C8.72355 9.01529 9.88805 9.52608 11.1166 9.57687C12.1876 9.62114 13.239 9.31296 14.1127 8.70663Z";
+const THEME_SYSTEM: &str = "M13.5 2.5H2.5C1.94772 2.5 1.5 2.94772 1.5 3.5V11.5C1.5 12.0523 1.94772 12.5 2.5 12.5H13.5C14.0523 12.5 14.5 12.0523 14.5 11.5V3.5C14.5 2.94772 14.0523 2.5 13.5 2.5Z M5 14.5H11";
+
+/// ToolGlyph 默认：24 视框、1.8 描边（单位随元素尺寸缩放，与 SVG 一致）。
 pub fn icon(path: &'static str, size: f32, color: Color) -> El {
-    icon_stroke(path, size, color, 1.7)
+    icon_stroke(path, size, color, 1.8)
 }
 
+/// 24 视框、给定用户单位描边宽度；画到 `size` 点时按 `size/24` 缩放。
 pub fn icon_stroke(path: &'static str, size: f32, color: Color, width: f32) -> El {
-    canvas(
+    let points = width * size / 24.0;
+    icon_box(
         Shape::new()
             .view_box(24.0, 24.0)
-            .stroke_svg(path, width, LineCap::Round, color),
+            .stroke_svg(path, points, LineCap::Round, color),
+        size,
     )
-    .size(size, size)
+}
+
+/// 16 视框图标（新会话按钮 1px、项目文件夹 1px），描边按 `size/16` 缩放。
+pub fn icon16(path: &'static str, size: f32, color: Color, width: f32) -> El {
+    let points = width * size / 16.0;
+    icon_box(
+        Shape::new()
+            .view_box(16.0, 16.0)
+            .stroke_svg(path, points, LineCap::Round, color),
+        size,
+    )
+}
+
+pub fn icon_box(shape: Shape, size: f32) -> El {
+    canvas(shape).size(size, size)
+}
+
+/// 品牌图标（36 视框，四层路径：外框 1.8 / 刻度 1.0×.55 / 波形 2.0 / 实心光标）。
+pub fn brand(size: f32, color: Color) -> El {
+    let k = size / 36.0;
+    let shape = Shape::new()
+        .view_box(36.0, 36.0)
+        .stroke_svg(BRAND_FRAME, 1.8 * k, LineCap::Round, color)
+        .stroke_svg(BRAND_TICKS, 1.0 * k, LineCap::Round, color.alpha(0.55))
+        .stroke_svg(BRAND_WAVE, 2.0 * k, LineCap::Round, color)
+        .fill_svg(BRAND_CURSOR, color);
+    canvas(shape).size(size, size)
+}
+
+/// SerialLogIcon（24 视框、1.5 描边 + 实心光标）。
+pub fn serial_log(size: f32, color: Color) -> El {
+    let k = size / 24.0;
+    let shape = Shape::new()
+        .view_box(24.0, 24.0)
+        .stroke_svg(SERIAL_FRAME, 1.5 * k, LineCap::Round, color)
+        .stroke_svg(SERIAL_WAVE, 1.5 * k, LineCap::Round, color)
+        .fill_svg(SERIAL_CURSOR, color);
+    canvas(shape).size(size, size)
+}
+
+/// ThemeGlyph（16 视框、1.3 描边）。
+pub fn theme(mode: usize, size: f32, color: Color) -> El {
+    let k = 1.05 * size / 16.0;
+    let mut shape = Shape::new().view_box(16.0, 16.0);
+    match mode {
+        0 => {
+            for path in THEME_LIGHT {
+                shape = shape.stroke_svg(path, k, LineCap::Round, color);
+            }
+        }
+        1 => {
+            shape = shape.stroke_svg(THEME_DARK, k, LineCap::Round, color);
+        }
+        _ => {
+            shape = shape.stroke_svg(THEME_SYSTEM, k, LineCap::Round, color);
+        }
+    }
+    canvas(shape).size(size, size)
+}
+
+/// 展开态项目文件夹（`FolderOpenGlyph`，填充路径：front-soft 16% + front + back）。
+pub fn folder_open(size: f32, color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(16.0, 16.0)
+        .fill_svg(FOLDER_OPEN_SOFT, color.alpha(0.16))
+        .fill_svg(FOLDER_OPEN_FRONT, color)
+        .fill_svg(FOLDER_OPEN_BACK, color);
+    canvas(shape).size(size, size)
 }
 
 pub fn dot(size: f32, color: Color) -> El {
     el().size(size, size).radius(size / 2.0).fill(color)
 }
 
-pub const SLIDERS: &str = "M4 7h8 M16 7h4 M4 12h2 M10 12h10 M4 17h10 M18 17h2 M14 5.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z M8 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z M16 15.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z";
-pub const SUN: &str = "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z M12 2v2 M12 20v2 M2 12h2 M20 12h2 M4.9 4.9l1.4 1.4 M17.7 17.7l1.4 1.4 M19.1 4.9l-1.4 1.4 M6.3 17.7l-1.4 1.4";
-pub const MOON: &str = "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z";
-pub const MONITOR: &str = "M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M8 21h8 M12 17v4";
-pub const CHECK: &str = "M5 12.5l4.5 4.5L19 7.5";
+/// 原生 select 的实心下拉三角（宽 w、高 h）。
+pub fn tri_down(w: f32, h: f32, color: Color) -> El {
+    let path = format!("M0 0H{w}L{} {h}Z", w / 2.0);
+    let shape = Shape::new()
+        .view_box(w, h)
+        .fill_svg(&path, color);
+    canvas(shape).size(w, h)
+}
+
+/// 原生复选框的勾（13 网格路径，描边约 1.7px）。
+pub fn check_mark(size: f32, color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(13.0, 13.0)
+        .stroke_svg("M2.2 6.9L4.8 9.4L10.4 2.6", 1.8 * size / 13.0, LineCap::Round, color);
+    canvas(shape).size(size, size)
+}

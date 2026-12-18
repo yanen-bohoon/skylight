@@ -1,0 +1,6 @@
+search: local read-only highlight (0.4.0 does not filter; search highlights matches)
+input_value='B00000002'
+log_rows_still_mounted=62 first=B00000000  last=B00000061  (no filtering)
+highlight_mark_elements=1 e.g. ['B00000002']
+row2_hit_tint_pixels(y264..290,x312..460; r-b>10 & g-b>10)=451 (expected > 0)
+ASSERT PASS
