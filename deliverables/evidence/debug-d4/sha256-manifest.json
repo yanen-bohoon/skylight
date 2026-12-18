@@ -1,6 +1,6 @@
 {
   "schema": "skylight-runtime-retest-sha256/1",
-  "generatedAt": "2026-12-18T13:45:23.400Z",
+  "generatedAt": "2026-12-18T13:46:10.608Z",
   "root": "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/deliverables/evidence/debug-d4",
   "fileCount": 16,
   "totalBytes": 477883,
@@ -38,7 +38,7 @@
     {
       "path": "negatives.json",
       "bytes": 9883,
-      "sha256": "36ab2a9480e940aa31615c0ef642b02bcfb85e42c21701897de8c225f266c993"
+      "sha256": "5426fb1080d2b34e224a663f8beb59775282987b75fbf66f99ef20555d4c686f"
     },
     {
       "path": "npm-test-summary.txt",
@@ -73,7 +73,7 @@
     {
       "path": "validation.json",
       "bytes": 788,
-      "sha256": "c75a196cd453721980a95ddaa5fda9ae41870282b2c7e331cb25a976e0c5a18b"
+      "sha256": "94495abccb236c6bf0ea5fd6b70d3f65fbe4aa10a318f5aef55109a2c7737bbf"
     },
     {
       "path": "window-d4-device-summary.png",
