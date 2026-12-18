@@ -30,7 +30,11 @@ export function compareOf(op, value, threshold) {
 /**
  * 事件数组 → 间隔样本。
  *
- * @param {Array<{hostTime?: number, time?: number, seq?: number}>} events
+ * 时间域优先使用 `hostMonotonic`（同一次主机启动内的单调时钟）；事件没有单调时间时
+ * 退到 `hostTime` 墙钟并在样本/结果里如实标注 `host-observed`。墙钟回拨（end < start）
+ * 不夹成 0，而是 `deltaMs:null`、`valid:false`、`invalidReason:'clock-rollback'`。
+ *
+ * @param {Array<{hostTime?: number, hostMonotonic?: number, time?: number, seq?: number}>} events
  * @param {{ gapThresholdMs?: number }} [options]
  */
 export function intervalsFromEvents(events, { gapThresholdMs = null } = {}) {
@@ -39,9 +43,17 @@ export function intervalsFromEvents(events, { gapThresholdMs = null } = {}) {
   for (let index = 1; index < list.length; index += 1) {
     const previous = list[index - 1];
     const current = list[index];
-    const start = Number.isFinite(previous?.hostTime) ? previous.hostTime : previous?.time;
-    const end = Number.isFinite(current?.hostTime) ? current.hostTime : current?.time;
-    const deltaMs = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : null;
+    const monotonic = Number.isFinite(previous?.hostMonotonic) && Number.isFinite(current?.hostMonotonic);
+    const start = monotonic
+      ? previous.hostMonotonic
+      : (Number.isFinite(previous?.hostTime) ? previous.hostTime : previous?.time);
+    const end = monotonic
+      ? current.hostMonotonic
+      : (Number.isFinite(current?.hostTime) ? current.hostTime : current?.time);
+    const hasTime = Number.isFinite(start) && Number.isFinite(end);
+    const rawDelta = hasTime ? end - start : null;
+    const rollback = rawDelta !== null && rawDelta < 0;
+    const deltaMs = rawDelta !== null && !rollback ? rawDelta : null;
     const seqGap = Number.isInteger(previous?.seq) && Number.isInteger(current?.seq)
       ? current.seq - previous.seq > 1
       : false;
@@ -53,9 +65,13 @@ export function intervalsFromEvents(events, { gapThresholdMs = null } = {}) {
       toSeq: Number.isInteger(current?.seq) ? current.seq : null,
       deltaMs,
       valid,
+      clock: monotonic ? 'host-monotonic' : 'host-observed',
+      ...rollback ? { rawDeltaMs: rawDelta } : {},
     };
     if (!valid) {
-      sample.invalidReason = seqGap ? 'sequence-gap' : timeGap ? 'time-gap' : 'time-unknown';
+      sample.invalidReason = rollback
+        ? 'clock-rollback'
+        : seqGap ? 'sequence-gap' : timeGap ? 'time-gap' : 'time-unknown';
     }
     samples.push(sample);
   }
@@ -78,6 +94,10 @@ export function intervalStats(samples) {
 /**
  * 按比较规则汇总一次实验。
  *
+ * 时钟域由实际参与计算的样本决定：事件有 `hostMonotonic` 时标注 `host-monotonic`，
+ * 只用主机到达墙钟时标注 `host-observed`。结果同时给出有效/通过/异常/无效计数，
+ * 其中 `passedCount = validCount - abnormalCount`（异常样本是有效样本的子集）。
+ *
  * @param {{
  *   events: Array<object>,
  *   compare: { metric?: string, op: string, threshold: number },
@@ -87,21 +107,30 @@ export function intervalStats(samples) {
  * }} input
  */
 export function summarizeExperiment({ events, compare, gapThresholdMs = null, onGap = 'invalidate', status = 'completed' } = {}) {
-  const samples = intervalsFromEvents(events, { gapThresholdMs });
+  const list = Array.isArray(events) ? events : [];
+  const samples = intervalsFromEvents(list, { gapThresholdMs });
   const stats = intervalStats(samples);
   const invalid = samples.filter((sample) => !sample.valid);
   const abnormal = samples.filter((sample) => sample.valid && compareOf(compare?.op, sample.deltaMs, compare?.threshold));
   const noSamples = stats.count === 0;
   const gapFailed = onGap === 'fail' && invalid.length > 0;
+  const clock = samples.length > 0 && samples.every((sample) => sample.clock === 'host-monotonic')
+    ? 'host-monotonic'
+    : 'host-observed';
+  const precision = clock === 'host-monotonic'
+    ? 'millisecond host monotonic time; not device time'
+    : 'millisecond host wall arrival time; not device time';
+  const passedCount = Math.max(0, stats.count - abnormal.length);
   return {
     status,
-    clock: EXPERIMENT_CLOCK,
-    precision: 'millisecond host arrival time; not device time',
-    eventCount: Array.isArray(events) ? events.length : 0,
+    clock,
+    precision,
+    eventCount: list.length,
     intervalCount: samples.length,
     validCount: stats.count,
     invalidCount: invalid.length,
     abnormalCount: abnormal.length,
+    passedCount,
     minMs: stats.min,
     maxMs: stats.max,
     meanMs: stats.mean,

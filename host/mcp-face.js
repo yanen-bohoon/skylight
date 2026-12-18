@@ -78,19 +78,15 @@ const nameSchema = Object.freeze({
 });
 
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
-const SERIAL_WAIT_DESCRIPTION = 'Wait for presence (online/offline/ambiguous/suspended) on an existing session '
-  + '(sessionId or stableId); it never creates a session. event defaults online. afterCursor is the presence '
-  + 'event.cursor, never serial_read.nextCursor. With a current match and no afterCursor it returns '
-  + 'status:"current" with observedAt, never the call time. If no session exists, call serial_open with '
-  + 'presencePolicy:"intermittent" plus stableId first. Example: serial_wait({project:"demo",sessionId:"serial-1"}) → '
-  + '{ok,status:"current",observedAt}.';
-
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
-const SERIAL_FLASH_DESCRIPTION = 'Download firmware to an ESP32 through the shared session: probe, plan, flash one '
-  + 'raw .bin at an explicit offset (flash to COM19 at 0x10000). verify defaults true; verify:false passes '
-  + '--no-verify. esptool output uses the same log; the session suspends while esptool runs and resumes afterwards '
-  + "with esptool's default reset. Example: serial_flash({project:\"demo\",action:\"plan\",firmwarePath:\"app.bin\","
-  + 'offset:"0x10000"}) → {ok,action,port,verify}.';
+const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin: probe, plan, flash to COM19 at 0x10000; '
+  + 'verify default true, verify:false=--no-verify; suspend/resume, default reset. '
+  + 'Example: serial_flash({project:"d",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,action,port,verify}.';
+
+const SERIAL_WAIT_DESCRIPTION = 'Wait for presence on existing session; never creates a session; afterCursor is '
+  + 'event.cursor, never serial_read.nextCursor; current match gives status:"current", observedAt, never the '
+  + 'call time; no session needs serial_open presencePolicy:"intermittent"+stableId. '
+  + 'Example: serial_wait({project:"d",sessionId:"s1"}) → {ok,status:"current",observedAt}.';
 
 /**
  * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致；v3 所有工具显式必填 `project`，
@@ -100,22 +96,80 @@ const SERIAL_FLASH_DESCRIPTION = 'Download firmware to an ESP32 through the shar
  * 字段含义、长示例与动态能力放在 `docs/MCP-TOOLS.md` 与 `debug_session.capabilities`，
  * 参数名/类型/必填/枚举仍逐字保留。`FLASH_PARAMETERS` 是共享冻结对象，这里只读它。
  */
+const debugItemProperties = Object.freeze({
+  kind: { type: 'string', enum: ['registers', 'memory', 'stack', 'fault', 'variable', 'tasks'] },
+  core: { type: 'integer', enum: [0, 1] },
+  names: { type: 'array', minItems: 1, maxItems: 16, items: { type: 'string' } },
+  address: { type: 'string' },
+  length: { type: 'integer', minimum: 1, maximum: 256 },
+  depth: { type: 'integer', minimum: 1, maximum: 16 },
+  name: { type: 'string' },
+  frame: { type: 'integer', minimum: 0, maximum: 16 },
+});
+const debugItemsSchema = (maxItems) => ({
+  type: 'array',
+  minItems: 1,
+  maxItems,
+  items: {
+    type: 'object',
+    required: ['kind'],
+    properties: debugItemProperties,
+  },
+});
+const debugTraceFilterSchema = {
+  type: 'object',
+  required: ['contains'],
+  properties: {
+    contains: { type: 'string', minLength: 1, maxLength: 128 },
+  },
+};
+const debugExperimentTriggerSchema = {
+  type: 'object',
+  required: ['source', 'streamRef', 'contains'],
+  properties: {
+    source: { type: 'string', enum: ['serial_event'] },
+    streamRef: { type: 'string', minLength: 1 },
+    contains: { type: 'string', minLength: 1, maxLength: 128 },
+    gapThresholdMs: { type: 'integer', minimum: 1, maximum: 600000 },
+  },
+};
+const debugExperimentCollectSchema = {
+  type: 'array',
+  minItems: 1,
+  maxItems: 24,
+  items: {
+    type: 'object',
+    required: ['kind'],
+    properties: {
+      kind: { type: 'string', enum: ['event_interval_ms', 'capture', 'snapshot'] },
+    },
+  },
+};
+const debugExperimentCompareSchema = {
+  type: 'object',
+  required: ['metric', 'op', 'threshold'],
+  properties: {
+    metric: { type: 'string', enum: ['event_interval_ms'] },
+    op: { type: 'string', enum: ['gt', 'gte', 'lt', 'lte', 'eq'] },
+    threshold: { type: 'number' },
+  },
+};
+
 const TOOL_DEFINITIONS = [
   {
     name: 'serial_status',
-    description: 'Report Host state and this project\'s sessions. Read-only. Example: serial_status({project:"demo"}) → {ok,host,sessions}.',
+    description: 'Host status; read-only. Example: serial_status({project:"d"}) → {ok,host,sessions}.',
     inputSchema: withProject({ type: 'object', properties: {}, required: [] }),
   },
   {
     name: 'serial_list',
-    description: "List this project's sessions; reuse a sessionId. Example: serial_list({project:\"demo\"}) → {ok,sessions}.",
+    description: 'List sessions. Example: serial_list({project:"d"}) → {ok,sessions}.',
     inputSchema: withProject({ type: 'object', properties: {}, required: [] }),
   },
   {
     name: 'serial_open',
-    description: 'Open a shared serial port (never a second COM handle). name optional; '
-      + 'presencePolicy:"intermittent"+stableId survives device absences; warnings is always []. '
-      + 'Example: serial_open({project:"demo",port:"COM3",baudRate:' + DEFAULT_BAUD_RATE + '}) → {ok,session}.',
+    description: 'Open serial; name optional; presencePolicy:"intermittent"+stableId; warnings []. '
+      + 'Example: serial_open({project:"d",port:"COM3",baudRate:' + DEFAULT_BAUD_RATE + '}) → {ok,session}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -141,8 +195,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_write',
-    description: "Write text to a serial session; CR/LF is the caller's job. Example: "
-      + 'serial_write({project:"demo",sessionId:"serial-1",text:"help\\r\\n"}) → {ok,bytesWritten}.',
+    description: "Write text; CR/LF caller. Example: serial_write({project:\"d\",sessionId:\"s1\",text:\"x\"}) → {ok,bytesWritten}.",
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -154,9 +207,8 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_read',
-    description: 'Read lines after an opaque cursor; pass nextCursor back. include:"both"|"text"|"events"; '
-      + 'maxLines and maxBytes bound one read. Example: serial_read({project:"demo",sessionId:"serial-1",cursor:0}) → '
-      + '{ok,text,events,nextCursor}.',
+    description: 'Read after cursor; pass nextCursor; include both|text|events; maxLines bound. '
+      + 'Example: serial_read({project:"d",sessionId:"s",cursor:0}) → {ok,text,events,nextCursor}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -184,14 +236,12 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_close',
-    description: 'Close a serial session and release the port. Example: '
-      + 'serial_close({project:"demo",sessionId:"serial-1"}) → {ok,closed}.',
+    description: 'Close serial session. Example: serial_close({project:"d",sessionId:"s1"}) → {ok,closed}.',
     inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
   },
   {
     name: 'ssh_open',
-    description: 'Open a shared SSH terminal; name and keyPath optional, port defaults 22. Example: '
-      + 'ssh_open({project:"demo",host:"10.0.0.5",username:"root"}) → {ok,session}.',
+    description: 'Open SSH; name/keyPath optional. Example: ssh_open({project:"d",host:"h",username:"root"}) → {ok,session}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -206,8 +256,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'ssh_exec',
-    description: 'Run one command in an SSH session; returns real stdout, stderr "" and exitCode. Example: '
-      + 'ssh_exec({project:"demo",sessionId:"ssh-1",command:"uname -a"}) → {ok,stdout,stderr,exitCode}.',
+    description: 'Run command; real stdout, stderr "" and exitCode. Example: ssh_exec({project:"d",sessionId:"s",command:"uname"}) → {ok,stdout,stderr,exitCode}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -220,7 +269,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'ssh_close',
-    description: 'Close an SSH terminal session. Example: ssh_close({project:"demo",sessionId:"ssh-1"}) → {ok,closed}.',
+    description: 'Close SSH. Example: ssh_close({project:"d",sessionId:"s1"}) → {ok,closed}.',
     inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
   },
   {
@@ -266,10 +315,8 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_raw_read',
-    description: 'Read raw RX bytes (base64, no decoding, TX excluded) by raw.bin file offset; pass nextOffset back '
-      + 'until eof. mode default "base64"; explicit mode:"file" returns no bytes, only host-local paths for a local '
-      + 'agent. Errors never contain host paths. Example: serial_raw_read({project:"demo",sessionId:"serial-1",'
-      + 'byteOffset:0}) → {ok,bytes,nextOffset,eof}.',
+    description: 'Read raw RX bytes (base64, TX excluded) by offset; pass nextOffset until eof; mode:"file" gives '
+      + 'host-local paths for a local agent. Example: serial_raw_read({project:"d",sessionId:"s",byteOffset:0}) → {ok,bytes,nextOffset,eof}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -299,11 +346,9 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_session',
-    description: 'Manage the debug session: probes (read-only enumeration), open (explicit; deviceRef/probeRef/'
-      + 'profileRef/requestId/elfRef), state (cached; refresh:true re-reads), capabilities (four dimensions and '
-      + 'hardware slots), close (idempotent; removes own breakpoints/watchpoints; manual pause not auto-resumed). '
-      + 'Off by default; open returns unsupported without a process. Example: '
-      + 'debug_session({project:"demo",action:"probes"}) → {ok,probes}.',
+    description: 'Debug session probes/open/state/capabilities/close; open needs deviceRef/probeRef/profileRef/requestId; '
+      + 'close idempotent, removes own bp/wp, keeps manual pause. Example: '
+      + 'debug_session({project:"d",action:"probes"}) → {ok,probes}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -315,7 +360,7 @@ const TOOL_DEFINITIONS = [
         grantRef: { type: 'string' },
         elfRef: { type: 'string' },
         sessionId: sessionIdSchema,
-        generation: { type: 'integer' },
+        generation: { type: 'integer', minimum: 0 },
         refresh: { type: 'boolean' },
         onClose: { type: 'string' },
         reason: { type: 'string' },
@@ -325,55 +370,49 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_inspect',
-    description: 'Read evidence by snapshotId, or live by sessionId+generation with grantRef action=inspect. items are '
-      + 'registers/memory/stack/fault/variable/tasks. Snapshot reads never touch hardware; missing items are '
-      + 'not_captured; variables/tasks need an ELF captured with the snapshot and are marked verified:false until '
-      + 'proven. Live reads need a verified halted core. Example: '
-      + 'debug_inspect({project:"demo",action:"read",snapshotId:"snap-1",items:[{kind:"registers",names:["pc"]}]}) → '
-      + '{ok,items}.',
+    description: 'Read by snapshotId or live sessionId+generation; items registers/memory/stack/'
+      + 'fault/variable/tasks; snapshot never touches hardware; missing=not_captured; live needs halted core. Example: '
+      + 'debug_inspect({project:"d",action:"read",snapshotId:"snap-1",items:[{kind:"registers",names:["pc"]}]}) → {ok,items}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_inspect] },
         snapshotId: { type: 'string' },
         sessionId: sessionIdSchema,
-        generation: { type: 'integer' },
+        generation: { type: 'integer', minimum: 0 },
         live: { type: 'boolean' },
         grantRef: { type: 'string' },
-        items: { type: 'array' },
+        items: debugItemsSchema(32),
       },
       required: ['action', 'items'],
     }),
   },
   {
     name: 'debug_control',
-    description: 'Change execution state. capture preflights, records the original state, halts only '
-      + 'if running and allowed, captures within the pause budget, resumes only this call halted core; a failed resume is top-level restore_failed. Every state-changing action needs requestId and an '
-      + 'action-scoped grantRef. reset uses resetType halt|run|init; step is instruction-level (source without DWARF '
-      + 'is unsupported); breakpoint/watchpoint set/remove use hardware slots only and never write memory. plan is '
-      + 'pure. Example: '
-      + 'debug_control({project:"demo",action:"plan",sessionId:"dbg-1",generation:1}) → {ok,planId}.',
+    description: 'Control: capture preflight/halt/budget/resume (failed resume=restore_failed); changes need '
+      + 'requestId+grantRef; reset/step/bp/wp hw only; plan pure. Example: '
+      + 'debug_control({project:"d",action:"plan",sessionId:"s",generation:1}) → {ok,planId}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_control] },
         requestId: { type: 'string' },
         sessionId: sessionIdSchema,
-        generation: { type: 'integer' },
+        generation: { type: 'integer', minimum: 0 },
         runId: { type: 'string' },
         stopId: { type: 'string' },
-        core: { type: 'integer' },
-        include: { type: 'array' },
+        core: { type: 'integer', minimum: 0, maximum: 1 },
+        include: debugItemsSchema(24),
         resume: { type: 'string' },
         grantRef: { type: 'string' },
-        maxPauseMs: { type: 'integer' },
-        maxItems: { type: 'integer' },
-        maxBytes: { type: 'integer' },
+        maxPauseMs: { type: 'integer', minimum: 50, maximum: 5000 },
+        maxItems: { type: 'integer', minimum: 1, maximum: 32 },
+        maxBytes: { type: 'integer', minimum: 4, maximum: 4096 },
         expectedState: { type: 'string' },
         planId: { type: 'string' },
         address: { type: 'string' },
-        length: { type: 'integer' },
-        width: { type: 'integer' },
+        length: { type: 'integer', minimum: 1, maximum: 256 },
+        width: { type: 'integer', minimum: 1, maximum: 8 },
         kind: { type: 'string' },
         type: { type: 'string' },
         resetType: { type: 'string' },
@@ -386,12 +425,10 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_trace',
-    description: 'Real-source observation. start needs sessionId/generation, grantRef action=trace, '
-      + 'source:"serial_event", streamRef, filter.contains, durationMs and maxEvents; bounded RX ring. '
-      + 'read(traceId,after,limit) returns later events, next cursor, range and gaps; status reports retained/'
-      + 'overwritten/filtered/source-lost; stop is idempotent. Host logs are never hardware trace. Example: '
-      + 'debug_trace({project:"demo",action:"start",sessionId:"dbg-1",generation:1,requestId:"q8",grantRef:"g1",'
-      + 'source:"serial_event",streamRef:"s1"}) → {ok,traceId}.',
+    description: 'Real trace: start needs grantRef action=trace, source:"serial_event", streamRef, filter.contains, '
+      + 'durationMs, maxEvents; read after/limit returns exclusive nextCursor+gaps; stop idempotent. Example: '
+      + 'debug_trace({project:"d",action:"start",sessionId:"s",generation:1,requestId:"q8",grantRef:"g1",'
+      + 'source:"serial_event",streamRef:"s"}) → {ok,traceId}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -399,43 +436,41 @@ const TOOL_DEFINITIONS = [
         requestId: { type: 'string' },
         grantRef: { type: 'string' },
         sessionId: sessionIdSchema,
-        generation: { type: 'integer' },
+        generation: { type: 'integer', minimum: 0 },
         source: { type: 'string' },
         streamRef: { type: 'string' },
-        filter: { type: 'object' },
-        durationMs: { type: 'integer' },
-        maxEvents: { type: 'integer' },
-        intervalMs: { type: 'integer' },
+        filter: debugTraceFilterSchema,
+        durationMs: { type: 'integer', minimum: 1000, maximum: 600000 },
+        maxEvents: { type: 'integer', minimum: 4, maximum: 4096 },
+        intervalMs: { type: 'integer', minimum: 1 },
         traceId: { type: 'string' },
-        after: { type: 'integer' },
-        limit: { type: 'integer' },
+        after: { type: 'integer', minimum: 0 },
+        limit: { type: 'integer', minimum: 1, maximum: 512 },
       },
       required: ['action'],
     }),
   },
   {
     name: 'debug_experiment',
-    description: 'Plan normalizes trigger/collect/compare/repeat/timeout; returns fingerprint/expiry; rejects '
-      + 'scripts/recursion and capture without grantRef action=capture. 6 events form 5 intervals; gaps invalid, no samples never pass, timeout keeps '
-      + 'samples, clock host-observed. start needs grantRef action=experiment (+capture); validates '
-      + 'plan/generation; live runtime records intervals; capture collect unsupported. Example: '
-      + 'debug_experiment({project:"demo",action:"plan",sessionId:"dbg-1",'
-      + 'trigger:{source:"serial_event",streamRef:"s1"},collect:[{kind:"event_interval_ms"}],'
-      + 'compare:{metric:"event_interval_ms",op:"gt",threshold:2000}}) → {ok,planId,fingerprint}.',
+    description: 'Experiment: plan trigger/collect/compare/repeat/timeout; gaps invalid, no samples never pass; '
+      + 'start needs requestId+grantRef action=experiment. Example: '
+      + 'debug_experiment({project:"d",action:"plan",sessionId:"s",generation:1,'
+      + 'trigger:{source:"serial_event",streamRef:"s",contains:"RX"},collect:[{kind:"event_interval_ms"}],'
+      + 'compare:{metric:"event_interval_ms",op:"gt",threshold:1}}) → {ok,planId,fingerprint}.',
     inputSchema: withProject({
       type: 'object',
       properties: {
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_experiment] },
         requestId: { type: 'string' },
         sessionId: sessionIdSchema,
-        generation: { type: 'integer' },
+        generation: { type: 'integer', minimum: 0 },
         planId: { type: 'string' },
         experimentId: { type: 'string' },
-        trigger: { type: 'object' },
-        collect: { type: 'array' },
-        compare: { type: 'object' },
-        repeat: { type: 'integer' },
-        timeoutMs: { type: 'integer' },
+        trigger: debugExperimentTriggerSchema,
+        collect: debugExperimentCollectSchema,
+        compare: debugExperimentCompareSchema,
+        repeat: { type: 'integer', minimum: 1, maximum: 100 },
+        timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
         onGap: { type: 'string' },
         grantRef: { type: 'string' },
       },
@@ -569,7 +604,62 @@ const TYPES = Object.freeze({
   array: (value) => Array.isArray(value),
 });
 
-/** 只校验顶层必填与类型：够挡住 agent 传错的参数，又不为一个工具长一段校验代码。 */
+/** 递归校验嵌套 schema（items/include/filter/trigger/collect/compare 等）：类型、枚举、上下限、必填。 */
+export function nestedSchemaProblem(schema, value, path) {
+  if (schema === null || typeof schema !== 'object') return null;
+  if (schema.type !== undefined) {
+    const check = TYPES[schema.type];
+    if (check !== undefined && !check(value)) return `argument ${path} must be ${schema.type}`;
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    return `argument ${path} must be one of ${schema.enum.join(', ')}`;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (Number.isFinite(schema.minimum) && value < schema.minimum) {
+      return `argument ${path} must be >= ${schema.minimum}`;
+    }
+    if (Number.isFinite(schema.maximum) && value > schema.maximum) {
+      return `argument ${path} must be <= ${schema.maximum}`;
+    }
+  }
+  if (typeof value === 'string') {
+    if (Number.isInteger(schema.minLength) && value.length < schema.minLength) {
+      return `argument ${path} must be at least ${schema.minLength} chars`;
+    }
+    if (Number.isInteger(schema.maxLength) && value.length > schema.maxLength) {
+      return `argument ${path} must be at most ${schema.maxLength} chars`;
+    }
+  }
+  if (Array.isArray(value)) {
+    if (Number.isInteger(schema.minItems) && value.length < schema.minItems) {
+      return `argument ${path} must have at least ${schema.minItems} items`;
+    }
+    if (Number.isInteger(schema.maxItems) && value.length > schema.maxItems) {
+      return `argument ${path} must have at most ${schema.maxItems} items`;
+    }
+    if (schema.items !== undefined) {
+      for (let index = 0; index < value.length; index += 1) {
+        const problem = nestedSchemaProblem(schema.items, value[index], `${path}[${index}]`);
+        if (problem !== null) return problem;
+      }
+    }
+  }
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    for (const key of schema.required ?? []) {
+      if (value[key] === undefined || value[key] === null) {
+        return `argument ${path} missing required field ${key}`;
+      }
+    }
+    for (const [key, propertySchema] of Object.entries(schema.properties ?? {})) {
+      if (value[key] === undefined) continue;
+      const problem = nestedSchemaProblem(propertySchema, value[key], `${path}.${key}`);
+      if (problem !== null) return problem;
+    }
+  }
+  return null;
+}
+
+/** 顶层校验：必填与类型（消息保持既有口径）；对象/数组属性的内部形状递归校验。 */
 export function argumentProblem(schema, args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
   for (const key of schema.required ?? []) {
@@ -579,6 +669,38 @@ export function argumentProblem(schema, args) {
     if (args[key] === undefined) continue;
     const check = TYPES[propertySchema.type];
     if (check !== undefined && !check(args[key])) return `argument ${key} must be ${propertySchema.type}`;
+    if (propertySchema.type === 'object' || propertySchema.type === 'array') {
+      const nested = nestedSchemaProblem(propertySchema, args[key], key);
+      if (nested !== null) return nested;
+    }
+  }
+  return null;
+}
+
+/** 五工具顶层枚举/上下限在工具层也拒绝（在触碰任何资源之前）；既有工具保留原有跨字段文案。 */
+function debugScalarProblem(schema, args) {
+  for (const [key, propertySchema] of Object.entries(schema.properties ?? {})) {
+    const value = args[key];
+    if (value === undefined) continue;
+    if (Array.isArray(propertySchema.enum) && !propertySchema.enum.includes(value)) {
+      return `argument ${key} must be one of ${propertySchema.enum.join(', ')}`;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      if (Number.isFinite(propertySchema.minimum) && value < propertySchema.minimum) {
+        return `argument ${key} must be >= ${propertySchema.minimum}`;
+      }
+      if (Number.isFinite(propertySchema.maximum) && value > propertySchema.maximum) {
+        return `argument ${key} must be <= ${propertySchema.maximum}`;
+      }
+    }
+    if (typeof value === 'string') {
+      if (Number.isInteger(propertySchema.minLength) && value.length < propertySchema.minLength) {
+        return `argument ${key} must be at least ${propertySchema.minLength} chars`;
+      }
+      if (Number.isInteger(propertySchema.maxLength) && value.length > propertySchema.maxLength) {
+        return `argument ${key} must be at most ${propertySchema.maxLength} chars`;
+      }
+    }
   }
   return null;
 }
@@ -599,6 +721,10 @@ export function toolArgumentProblem(tool, args) {
   }
   const problem = argumentProblem(tool?.inputSchema, args);
   if (problem !== null) return problem;
+  if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
+    const scalar = debugScalarProblem(tool.inputSchema, args);
+    if (scalar !== null) return scalar;
+  }
   if (tool?.name === 'serial_open') {
     const policy = args?.presencePolicy;
     if (policy !== undefined && policy !== 'strict' && policy !== 'intermittent') {

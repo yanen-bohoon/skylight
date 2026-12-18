@@ -386,19 +386,48 @@ export function recentProjectionOf(ctx, view) {
         now: typeof ctx.now === 'function' ? ctx.now() : Date.now(),
       });
       if (feedback !== null && typeof feedback === 'object' && typeof feedback.text === 'string' && feedback.text !== '') {
+        const observedAt = Number.isFinite(feedback.observedAt)
+          ? feedback.observedAt
+          : (Number.isFinite(feedback.hostTime) ? feedback.hostTime : null);
+        const evidenceRef = feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
+          ? Object.freeze({ ...feedback.evidenceRef })
+          : null;
+        const result = feedback.result !== null && typeof feedback.result === 'object'
+          ? Object.freeze({ ...feedback.result, evidenceRef: feedback.result.evidenceRef ?? evidenceRef })
+          : null;
         return Object.freeze({
           feedback: Object.freeze({
             text: feedbackTextOf(feedback.text),
-            hostTime: Number.isFinite(feedback.hostTime) ? feedback.hostTime : null,
+            hostTime: observedAt,
+            observedAt,
             source: 'debug',
             sessionId: typeof feedback.sessionId === 'string' ? feedback.sessionId : null,
             operationId: typeof feedback.operationId === 'string' ? feedback.operationId : null,
+            action: typeof feedback.action === 'string' ? feedback.action : null,
             phase: typeof feedback.phase === 'string' ? feedback.phase : null,
+            coreState: typeof feedback.coreState === 'string' ? feedback.coreState : null,
+            restore: typeof feedback.restore === 'string' ? feedback.restore : null,
+            snapshotId: typeof feedback.snapshotId === 'string' ? feedback.snapshotId : null,
+            snapshotState: typeof feedback.snapshotState === 'string' ? feedback.snapshotState : null,
+            snapshotExpiresAt: Number.isFinite(feedback.snapshotExpiresAt) ? feedback.snapshotExpiresAt : null,
+            expired: feedback.expired === true,
+            expiredReason: typeof feedback.expiredReason === 'string' ? feedback.expiredReason : null,
+            stale: feedback.stale === true,
+            staleReason: typeof feedback.staleReason === 'string' ? feedback.staleReason : null,
+            captureStatus: typeof feedback.captureStatus === 'string' ? feedback.captureStatus : null,
+            before: typeof feedback.before === 'string' ? feedback.before : null,
+            after: typeof feedback.after === 'string' ? feedback.after : null,
+            stopId: typeof feedback.stopId === 'string' ? feedback.stopId : null,
+            error: typeof feedback.error === 'string' ? feedback.error : null,
+            warning: typeof feedback.warning === 'string' ? feedback.warning : null,
+            evidenceRef,
+            result,
+            simulated: false,
             step: Number.isInteger(feedback.step) ? feedback.step : null,
             steps: Number.isInteger(feedback.steps) ? feedback.steps : null,
           }),
-          evidenceRef: null,
-          capturedAt: typeof ctx.now === 'function' ? ctx.now() : Date.now(),
+          evidenceRef,
+          capturedAt: observedAt ?? (typeof ctx.now === 'function' ? ctx.now() : Date.now()),
         });
       }
     } catch {

@@ -700,8 +700,8 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 `retryable`、`reference`、`next`。五工具的返回摘要还带 `source: "real"`、`simulated:false`、
 `operationId`、适用的 `sessionId/generation/runId/stopId/snapshotId/traceId/planId`。
 
-12 KB 预算：工具描述与参数级 description 已压缩，Phase 2A/2B 后 `JSON.stringify(TOOLS)`
-为 **12,214 B / 12,288 B（余 74 B）**；测量脚本：`scripts/debug-five/budget.mjs`。
+12 KB 预算：工具描述与参数级 description 已压缩，R2 补嵌套 schema 后 `JSON.stringify(TOOLS)`
+为 **12,286 B / 12,288 B（余 2 B）**；测量脚本：`scripts/debug-five/budget.mjs`。未修改 12,288 守卫、未删工具、未弱化校验。
 
 Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开动作与既有壳能力），五工具只经
 `/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。
@@ -728,3 +728,95 @@ Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开�
   清理 Promise：取消/等待在途采集与恢复 → 移除自有断点/观察点并读回核验 → 释放订阅 → 关闭进程 →
   发布同一结论；移除未核验/失败不报成功，顶层 `state_unknown` 并保留 `repair` 修复引用。Host
   `dispose` 复用同一业务清理，不绕过硬件清理。
+
+
+### 整改 R2（2026-12-19，仅离线修复与离线验证）
+
+- **S5 trace 游标**：统一 exclusive-after 语义。`read(after,limit)` 返回严格晚于 `after` 的时间；`nextCursor`
+  是最后已交付的 seq（空读保持原消费位置 `after`，不跳到 `nextSeq+1`）；重复同 `after` 返回同页由调用方
+  按 seq 去重；状态与停止响应给出 `cursorSemantics`。两个读者共享生产者但各自携带游标。历史 2B JSON 中
+  `1→3` 漏 seq2 的反例按新语义复验。
+- **S6 统一幂等生命周期**：`open`/`capture`/控制动作/`trace.start`/`experiment.start` 按可信客户端主体
+  （验证后的 token clientId/root 身份）+ 项目 + 目标（会话/代次/设备）+ `requestId` 登记；同号同参数返回
+  原 operation 与结果，参数不同 `request_conflict`；`requestCache` 淘汰跳过在途项；隔离根
+  `debug-request-ledger.json` 保存未确认在途项，进程重启后先对账为 `state_unknown`，不自动重放。
+  `trace.start` 与 `experiment.start` 都要求 `requestId`。
+- **S9 experiment 终态/计数/时钟/清理**：先判最终样本有效性与 `onGap` 再决终态（最后一条触发缺口时
+  `state`/`reason`/`verdict`/审计一致，不再出现 completed+gap_failed+audit success）；计数补
+  `passed = valid - abnormal`（`counts.passed`/`passed`）；时间优先 `hostMonotonic`，只用墙钟时标
+  `host-observed`，墙钟回拨 `deltaMs:null/clock-rollback` 不夹 0；终态后迟到/重复事件进入 `lateAudit`
+  窗口并同步计数但不改写样本；`unsubscribe` 失败保留 `cleaning`/`cleanupError` 且审计记失败。
+- **S10 资源预算**：单会话活动 trace 上限 `maxTracesPerSession=2`（第三个 `busy/trace-limit`）；历史按
+  TTL、条数（trace/plan/experiment 各 64）与全局 `maxHistoryBytes=1 MiB` 淘汰；`stats()` 分开报告活动
+  定时器与历史字节；保留期内可读、淘汰后 `expired`；close/dispose 后不无限保留。
+- **S11 窗口摘要**：`devices.state.recent.feedback` 提供结构化 operationId/action/phase/core/restore/
+  snapshotId/evidenceRef/observedAt/stale/expired/cleanup 等字段；`observedAt` 固定为操作真实完成时间，
+  不随查询重取 now；过期按快照存储裁决，不借 `view.stale`。既有 `[data-sh-device-summary]` 中保留完整
+  operation id，显示真实观测时间与过期/失效标记，并用原生 `<details>` 提供点击/键盘展开的完整结果。
+- **S12 嵌套 schema**：`host/mcp-face.js` 在 12,288 B 内补 `items`/`include`（kind/core/names/address/
+  length/depth/name/frame）、`filter.contains`、`trigger`、`collect`、`compare` 的 properties/required/
+  enum/min/max，并修正 experiment 示例的 `generation` 与 `trigger.contains`；`toolArgumentProblem` 递归
+  校验嵌套形状，在主机动作/资源之前拒绝；`debug_session.capabilities.parameters` 列出同一形状。
+- **S13 资源模板与分类**：见 `deliverables/U-调试专项-五工具-整改R2.md`；本单元仅假 OpenOCD/隔离 Host
+  离线采样，真实 S3 60 秒与真实硬件残留 bp/wp 核验标未验。
+
+#### 五工具嵌套参数形状（与 `tools/list` 及 `debug_session.capabilities.parameters` 同源）
+
+```json
+{
+  "items": {
+    "required": ["kind"],
+    "properties": {
+      "kind": {"enum": ["registers", "memory", "stack", "fault", "variable", "tasks"]},
+      "core": {"type": "integer", "enum": [0, 1]},
+      "names": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string"}},
+      "address": {"type": "string", "pattern": "^0x[0-9a-fA-F]+$"},
+      "length": {"type": "integer", "minimum": 1, "maximum": 256},
+      "depth": {"type": "integer", "minimum": 1, "maximum": 16},
+      "name": {"type": "string"},
+      "frame": {"type": "integer", "minimum": 0, "maximum": 16}
+    }
+  },
+  "include": {"sameItem": "items", "maxItems": 24},
+  "filter": {"required": ["contains"], "properties": {"contains": {"type": "string", "minLength": 1, "maxLength": 128}}},
+  "trigger": {
+    "required": ["source", "streamRef", "contains"],
+    "properties": {
+      "source": {"type": "string", "enum": ["serial_event"]},
+      "streamRef": {"type": "string", "minLength": 1},
+      "contains": {"type": "string", "minLength": 1, "maxLength": 128},
+      "gapThresholdMs": {"type": "integer", "minimum": 1, "maximum": 600000}
+    }
+  },
+  "collect": {"type": "array", "minItems": 1, "maxItems": 24, "items": {"type": "object", "required": ["kind"], "properties": {"kind": {"enum": ["event_interval_ms", "capture", "snapshot"]}}}},
+  "compare": {
+    "required": ["metric", "op", "threshold"],
+    "properties": {
+      "metric": {"type": "string", "enum": ["event_interval_ms"]},
+      "op": {"type": "string", "enum": ["gt", "gte", "lt", "lte", "eq"]},
+      "threshold": {"type": "number"}
+    }
+  },
+  "bounds": {
+    "maxEvents": {"minimum": 4, "maximum": 4096},
+    "durationMs": {"minimum": 1000, "maximum": 600000},
+    "after": {"minimum": 0},
+    "limit": {"minimum": 1, "maximum": 512},
+    "repeat": {"minimum": 1, "maximum": 100},
+    "timeoutMs": {"minimum": 1000, "maximum": 600000},
+    "maxPauseMs": {"minimum": 50, "maximum": 5000},
+    "maxItems": {"minimum": 1, "maximum": 32},
+    "maxBytes": {"minimum": 4, "maximum": 4096}
+  }
+}
+```
+
+`debug_control.include` 与 `debug_inspect.items` 共用上表 `items` 形状（`include.maxItems=24`，
+`items.maxItems=32`）。`experiment` 合法示例包含 `generation` 与 `trigger.contains`：
+
+```json
+{"project":"demo","action":"plan","sessionId":"dbg-1","generation":1,
+ "trigger":{"source":"serial_event","streamRef":"s1","contains":"RX ready"},
+ "collect":[{"kind":"event_interval_ms"}],
+ "compare":{"metric":"event_interval_ms","op":"gt","threshold":2000}}
+```

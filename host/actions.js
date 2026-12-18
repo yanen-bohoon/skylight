@@ -2074,7 +2074,7 @@ export function createActionDispatcher({
   // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
   const operationRegistry = operations ?? createOperationRegistry({ now });
 
-  const context = (row, body, scope, client, clientRecord, identity, operation) => ({
+  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null) => ({
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
     // 请求体里的 `client` 只保留展示字段（name/pid/display kind）——不得用于权限或人机守卫。
@@ -2084,6 +2084,8 @@ export function createActionDispatcher({
     capabilities: identity.capabilities,
     // 令牌记录（`/client/register` 时定死）：只用来取 `agent` 身份，不是第二份作用域。
     clientRecord: clientRecord ?? null,
+    // 验证后的登记主体编号（root 为 null）：只用于幂等缓存/审计隔离，不是授权判据。
+    clientId: Number.isInteger(clientId) ? clientId : null,
     scope,
     services,
     bindings,
@@ -2145,7 +2147,7 @@ export function createActionDispatcher({
     } catch (error) {
       return authorizeFailure(error);
     }
-    const { scope, record } = authorized ?? {};
+    const { scope, record, clientId } = authorized ?? {};
     if (scope === null || typeof scope !== 'object') {
       return failure('host/unauthorized', 'token is missing, unknown, or revoked');
     }
@@ -2219,7 +2221,7 @@ export function createActionDispatcher({
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
     try {
-      result = await row.run(context(row, request, scope, client, record, identity, operation));
+      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId));
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }

@@ -1022,7 +1022,7 @@ test('A6 experiment: 6 events -> 5 intervals mean 1300, only third 2500 abnormal
   });
   assert.equal(plan.ok, true, JSON.stringify(plan));
   const started = await call('debug.experiment', {
-    action: 'start', planId: plan.value.planId, sessionId, generation,
+    action: 'start', planId: plan.value.planId, sessionId, generation, requestId: 'exp-start-1',
   });
   assert.equal(started.ok, true, JSON.stringify(started));
   assert.equal(started.value.state, 'armed');
@@ -1061,7 +1061,7 @@ test('A6 experiment: gap invalid, zero samples timeout retains events, cancel st
     compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
     repeat: 2, timeoutMs: 30_000, onGap: 'invalidate',
   });
-  const start = await call('debug.experiment', { action: 'start', planId: plan.value.planId, sessionId, generation });
+  const start = await call('debug.experiment', { action: 'start', planId: plan.value.planId, sessionId, generation, requestId: 'exp-start-gap' });
   assert.equal(start.ok, true, JSON.stringify(start));
   const listener = listeners.get('serial-1');
   listener({ type: 'data', lines: [{ text: 'RX', hostTime: T0, seq: 1 }] });
@@ -1086,7 +1086,7 @@ test('A6 experiment: gap invalid, zero samples timeout retains events, cancel st
     collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
     repeat: 1, timeoutMs: 1000,
   });
-  const zeroStart = await zeroHarness.call('debug.experiment', { action: 'start', planId: zeroPlan.value.planId, sessionId: zeroSession, generation: zeroGeneration });
+  const zeroStart = await zeroHarness.call('debug.experiment', { action: 'start', planId: zeroPlan.value.planId, sessionId: zeroSession, generation: zeroGeneration, requestId: 'exp-start-zero' });
   assert.equal(zeroStart.ok, true, JSON.stringify(zeroStart));
   await new Promise((done) => { setTimeout(done, 1150); });
   const timed = await zeroHarness.call('debug.experiment', { action: 'status', planId: zeroPlan.value.planId });
@@ -1108,7 +1108,7 @@ test('A6 experiment: gap invalid, zero samples timeout retains events, cancel st
     collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
     repeat: 5, timeoutMs: 30_000,
   });
-  const cancelStart = await cancelHarness.call('debug.experiment', { action: 'start', planId: cancelPlan.value.planId, sessionId: cancelSession, generation: cancelGeneration });
+  const cancelStart = await cancelHarness.call('debug.experiment', { action: 'start', planId: cancelPlan.value.planId, sessionId: cancelSession, generation: cancelGeneration, requestId: 'exp-start-cancel' });
   assert.equal(cancelStart.ok, true, JSON.stringify(cancelStart));
   const cancelListener = cancel.listeners.get('serial-1');
   cancelListener({ type: 'data', lines: [{ text: 'RX', hostTime: T0, seq: 1 }] });

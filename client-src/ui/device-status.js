@@ -134,11 +134,51 @@ function deviceStatusLine(h, key, children, data = {}) {
   }, ...children);
 }
 
+function feedbackFullTextOf(feedback, ref, t) {
+  const result = feedback.result !== null && typeof feedback.result === 'object' ? feedback.result : {};
+  const pick = (key) => (
+    feedback[key] !== undefined && feedback[key] !== null
+      ? feedback[key]
+      : (result[key] !== undefined && result[key] !== null ? result[key] : null)
+  );
+  const observedAt = pick('observedAt') ?? (Number.isFinite(feedback.hostTime) ? feedback.hostTime : null);
+  const rows = [
+    ['operationId', pick('operationId')],
+    ['action', pick('action')],
+    ['phase', pick('phase')],
+    ['core', pick('coreState')],
+    ['restore', pick('restore')],
+    ['snapshotId', pick('snapshotId')],
+    ['snapshotState', pick('snapshotState')],
+    ['expired', pick('expired')],
+    ['expiredReason', pick('expiredReason')],
+    ['observedAt', observedAt],
+    ['stale', pick('stale')],
+    ['staleReason', pick('staleReason')],
+    ['captureStatus', pick('captureStatus')],
+    ['before', pick('before')],
+    ['after', pick('after')],
+    ['stopId', pick('stopId')],
+    ['error', pick('error')],
+    ['warning', pick('warning')],
+    ['evidenceRef', ref],
+  ];
+  const lines = [];
+  for (const [key, value] of rows) {
+    if (value === null || value === undefined) continue;
+    lines.push(`${key}=${typeof value === 'object' ? JSON.stringify(value) : String(value)}`);
+  }
+  const fullText = typeof feedback.fullText === 'string' ? feedback.fullText
+    : (typeof feedback.text === 'string' ? feedback.text : '');
+  if (fullText !== '') lines.push(`${t('deviceFeedbackFullResult') ?? 'text'}=${fullText}`);
+  return lines.join('\n');
+}
+
 function feedbackNode(h, t, view) {
   const feedback = view.recent !== null && typeof view.recent === 'object' && view.recent.feedback !== null
     ? view.recent.feedback
     : view.feedback;
-  const ref = view.recent !== null && typeof view.recent === 'object' && view.recent.evidenceRef !== null
+  const legacyRef = view.recent !== null && typeof view.recent === 'object' && view.recent.evidenceRef !== null
     ? view.recent.evidenceRef
     : (view.evidenceRef ?? null);
   if (feedback === null || typeof feedback !== 'object') {
@@ -146,16 +186,109 @@ function feedbackNode(h, t, view) {
       'data-sh-device-feedback': 'none',
     });
   }
-  const time = Number.isFinite(feedback.hostTime) ? formatHostTime(feedback.hostTime, t('timeUnavailable')) : t('timeUnavailable');
+  const ref = feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
+    ? feedback.evidenceRef
+    : legacyRef;
+  const debugFeedback = typeof feedback.operationId === 'string' || feedback.source === 'debug'
+    || feedback.snapshotId !== undefined || feedback.result !== undefined;
+  const observedAt = Number.isFinite(feedback.observedAt)
+    ? feedback.observedAt
+    : (Number.isFinite(feedback.hostTime) ? feedback.hostTime : null);
+  const time = observedAt !== null ? formatHostTime(observedAt, t('timeUnavailable')) : t('timeUnavailable');
   const source = feedback.source === 'device'
     ? 'device'
     : feedback.source === 'debug' ? t('deviceFeedbackDebugSource') : t('deviceFeedbackUnknownSource');
   const text = typeof feedback.text === 'string' ? feedback.text : '';
-  const staleTag = view.stale === true ? ` ${t('deviceStaleSuffix')}` : '';
+  const staleFlag = debugFeedback ? feedback.stale === true : view.stale === true;
+  const staleTag = staleFlag ? ` ${t('deviceStaleSuffix')}` : '';
+  const expired = debugFeedback && feedback.expired === true;
+  const expiredReason = typeof feedback.expiredReason === 'string' && feedback.expiredReason !== ''
+    ? feedback.expiredReason
+    : null;
+  const operationId = typeof feedback.operationId === 'string' && feedback.operationId !== '' ? feedback.operationId : null;
+  const snapshotId = typeof feedback.snapshotId === 'string' && feedback.snapshotId !== ''
+    ? feedback.snapshotId
+    : (ref !== null && typeof ref === 'object' && typeof ref.snapshotId === 'string' ? ref.snapshotId : null);
+  const observedText = observedAt !== null ? (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—')) : null;
+
+  let evidenceText = t('deviceEvidenceMissing');
+  if (ref !== null && typeof ref === 'object') {
+    if (ref.kind === 'snapshot') {
+      evidenceText = `${t('deviceEvidence')}：snapshot · snapshotId=${ref.snapshotId ?? snapshotId ?? ''}`;
+    } else if (ref.kind === 'operation') {
+      evidenceText = `${t('deviceEvidence')}：operation · operationId=${ref.operationId ?? operationId ?? ''}`;
+    } else {
+      evidenceText = `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`;
+    }
+  }
+  const evidenceTitle = ref !== null && typeof ref === 'object'
+    ? `${ref.kind} · ${ref.sessionId ?? ''} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`
+    : undefined;
+  const openable = ref !== null && typeof ref === 'object' && (ref.kind === 'log' || ref.kind === 'raw');
+  const showDetails = debugFeedback || snapshotId !== null || ref !== null || typeof feedback.fullText === 'string';
+  const details = showDetails
+    ? h('details', {
+      key: 'feedback-details',
+      className: 'sh-device-feedback-details',
+      'data-sh-device-feedback-details': 'true',
+      style: { width: '100%', minWidth: '0' },
+    },
+      h('summary', {
+        key: 'summary',
+        style: { cursor: 'pointer', font: 'var(--sh-font-12, 12px)' },
+      }, t('deviceExpandResult')),
+      h('pre', {
+        key: 'full',
+        className: 'sh-device-feedback-full',
+        'data-sh-device-feedback-full': 'true',
+        style: {
+          whiteSpace: 'pre-wrap',
+          wordBreak: 'break-word',
+          margin: '4px 0 0',
+          font: 'var(--sh-font-12, 12px)',
+          color: 'var(--sh-text-2, var(--dsl-text-2))',
+        },
+      }, feedbackFullTextOf(feedback, ref, t)))
+    : null;
+
   return deviceStatusLine(h, 'feedback', [
     h('span', { key: 'label' }, t('deviceRecentFeedback')),
     h('span', { key: 'badge', className: 'sh-device-source', 'data-sh-device-feedback-source': feedback.source ?? 'unknown' },
       `[${source}] ${time}${staleTag}`),
+    operationId !== null
+      ? h('span', {
+        key: 'operation',
+        className: 'sh-device-operation',
+        'data-sh-device-operation-id': operationId,
+        style: { whiteSpace: 'nowrap', font: 'var(--sh-font-12, 12px)' },
+      }, `${t('deviceFeedbackOperation')}：${operationId}`)
+      : null,
+    observedAt !== null
+      ? h('span', {
+        key: 'observed',
+        className: 'sh-device-observed-at',
+        'data-sh-device-feedback-observed-at': String(observedAt),
+        title: observedText ?? time,
+        style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
+      }, `${t('deviceFeedbackObservedAt')}：${observedText ?? time}`)
+      : null,
+    snapshotId !== null
+      ? h('span', {
+        key: 'snapshot',
+        className: 'sh-device-snapshot',
+        'data-sh-device-snapshot-id': snapshotId,
+        style: { font: 'var(--sh-font-12, 12px)' },
+      }, `${t('deviceFeedbackSnapshot')}：${snapshotId}`)
+      : null,
+    expired
+      ? h('span', {
+        key: 'expired',
+        className: 'sh-device-expired',
+        'data-sh-device-feedback-expired': 'true',
+        ...expiredReason === null ? {} : { 'data-sh-device-feedback-expired-reason': expiredReason },
+        style: { color: 'var(--sh-danger, #e04a4a)' },
+      }, `${t('deviceFeedbackExpired')}${expiredReason === null ? '' : `（${expiredReason}）`}`)
+      : null,
     h('span', {
       key: 'text',
       className: 'sh-device-feedback-text',
@@ -166,15 +299,15 @@ function feedbackNode(h, t, view) {
       ? h('span', {
         key: 'evidence',
         'data-sh-device-evidence': ref.kind,
-        title: `${ref.kind} · ${ref.sessionId ?? ''} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`,
+        title: evidenceTitle,
         style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-      }, `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`)
+      }, evidenceText)
       : h('span', {
         key: 'no-evidence',
         'data-sh-device-evidence': 'missing',
         style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
       }, t('deviceEvidenceMissing')),
-    ref !== null && typeof ref === 'object' && typeof view.onOpenEvidence === 'function'
+    openable && typeof view.onOpenEvidence === 'function'
       ? h('button', {
         key: 'open',
         type: 'button',
@@ -183,6 +316,7 @@ function feedbackNode(h, t, view) {
         onClick: () => view.onOpenEvidence(ref),
       }, ref.kind === 'log' ? t('deviceOpenInLog') : t('deviceOpenInHistory'))
       : null,
+    details,
   ], { 'data-sh-device-feedback': 'present' });
 }
 

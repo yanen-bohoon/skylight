@@ -464,7 +464,7 @@ test('S3 reset rotates runId; old plan/control stale; old snapshot stays readabl
 
   // 旧实验计划 start 必须 stale。
   const oldStart = await h.call('debug.experiment', {
-    action: 'start', planId: plan.value.planId, sessionId, generation,
+    action: 'start', planId: plan.value.planId, sessionId, generation, requestId: 'r1-old-start',
   });
   assert.equal(oldStart.ok, false, JSON.stringify(oldStart));
   assert.equal(oldStart.error.code, 'stale_session');

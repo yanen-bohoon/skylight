@@ -34,6 +34,7 @@ export function createSerialEventSource({ serial, scope, streamRef, onEvent, onS
   if (typeof streamRef !== 'string' || streamRef.trim() === '') throw new TypeError('串口事件源需要 streamRef');
   if (typeof onEvent !== 'function') throw new TypeError('串口事件源需要 onEvent');
   let closed = false;
+  let cleanupError = null;
   const unsubscribe = serial.subscribe(streamRef, (frame) => {
     if (closed) return;
     if (frame?.type === 'snapshot') {
@@ -53,28 +54,36 @@ export function createSerialEventSource({ serial, scope, streamRef, onEvent, onS
   return Object.freeze({
     streamRef,
     close() {
-      if (closed) return;
+      if (closed) return cleanupError;
       closed = true;
       try {
-        unsubscribe?.();
-      } catch {
-        // 断开订阅失败不改变调用方的停止结论。
+        const result = unsubscribe?.();
+        if (typeof result === 'string' && result.trim() !== '') cleanupError = result.trim();
+        else if (result !== null && typeof result === 'object' && typeof result.message === 'string') cleanupError = result.message;
+      } catch (error) {
+        // 不吞释放失败：调用方（trace/experiment）据此保留 cleaning 与失败原因。
+        cleanupError = typeof error?.message === 'string' && error.message !== '' ? error.message : 'unsubscribe-failed';
       }
+      return cleanupError;
     },
+    get cleanupError() { return cleanupError; },
   });
 }
 
 /** 一行串口数据 → trace 事件视图；序号由调用方分配。 */
 export function serialTraceEventOf(line, { streamRef, generation, runId, evidenceRef, now = Date.now, monotonic = null } = {}) {
+  const hostMonotonic = Number.isFinite(monotonic)
+    ? monotonic
+    : (Number.isFinite(line?.hostMonotonic) ? line.hostMonotonic : null);
+  // 时钟域与真实携带的时间一致：有单调时间才标 host-monotonic，否则如实标 host-observed 墙钟。
   return {
     source: SERIAL_EVENT_SOURCE,
     streamRef,
     generation,
     runId,
     hostTime: Number.isFinite(line?.hostTime) ? line.hostTime : now(),
-    // 主机单调时间与墙上时间分开：跨时钟缺同步依据时只比较同源单调时间。
-    hostMonotonic: Number.isFinite(monotonic) ? monotonic : (typeof performance !== 'undefined' ? performance.now() : now()),
-    clock: 'host-monotonic',
+    hostMonotonic,
+    clock: hostMonotonic !== null ? 'host-monotonic' : 'host-observed',
     deviceTime: null,
     evidenceRef,
     text: typeof line?.text === 'string' ? line.text : String(line?.text ?? ''),

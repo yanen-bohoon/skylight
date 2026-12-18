@@ -83,6 +83,16 @@ export const DEBUG_LIMITS = Object.freeze({
   traceDurationDefaultMs: 30_000,
   traceDurationMaxMs: 600_000,
   planTtlMs: 5 * 60 * 1000,
+  // S10 历史保留预算：活动任务与历史字节分开计量；历史按 TTL 与全局字节/条数封顶。
+  maxRetainedTraces: 64,
+  maxRetainedPlans: 64,
+  maxRetainedExperiments: 64,
+  maxHistoryBytes: 1024 * 1024,
+  traceRetentionMs: 5 * 60 * 1000,
+  experimentRetentionMs: 5 * 60 * 1000,
+  planRetentionMs: 5 * 60 * 1000,
+  // S9 迟到审计窗口：终态后同帧/短窗口内的迟到事件单独记账，不改写已冻结样本。
+  experimentLateAuditWindowMs: 1_000,
   requestCacheSize: 64,
   closedSessionCacheSize: 16,
   maxStopEvents: 32,
