@@ -1,27 +1,36 @@
-✔ D4 dev MCP: 门禁、动作名与产品公开面分离 (8.4594ms)
-✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (2.5429ms)
-✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (170.5246ms)
-✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (1287.9883ms)
-✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (1538.9991ms)
-✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (2072.5878ms)
-✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (2147.5349ms)
-✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (793.0388ms)
-✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.4929ms)
-✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (0.7899ms)
-✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.4018ms)
-✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.867ms)
-✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (181.0561ms)
-✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (818.5914ms)
-✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (163.5956ms)
-✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.2542ms)
-✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (129.0015ms)
-✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (153.3801ms)
-✔ D4 错误码只用既有 device/* / session/* 前缀 (154.0176ms)
-ℹ tests 19
+✔ D4 dev MCP: 门禁、动作名与产品公开面分离 (5.6608ms)
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (2.7761ms)
+✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (212.4199ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (1223.239ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (1644.5816ms)
+✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (3055.8823ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (1093.3963ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (524.7066ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1304.7561ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (983.4845ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (796.9113ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (299.3351ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (2217.0181ms)
+✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (821.6285ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.192ms)
+✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (0.2424ms)
+✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.5966ms)
+✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (6.8298ms)
+✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (216.2751ms)
+✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (863.705ms)
+✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (196.2164ms)
+✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (3.124ms)
+✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (126.9338ms)
+✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (181.6431ms)
+✔ D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零 (284.686ms)
+✔ D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded (784.7014ms)
+✔ D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝 (3.1883ms)
+✔ D4 错误码只用既有 device/* / session/* 前缀 (962.8273ms)
+ℹ tests 28
 ℹ suites 0
-ℹ pass 19
+ℹ pass 28
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 9749.8108
+ℹ duration_ms 17959.0553

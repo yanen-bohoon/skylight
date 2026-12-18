@@ -110,6 +110,12 @@ test('D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 hal
   assert.deepEqual(opened.value.resetCause, { code: 21, text: 'USB UART reset' });
   assert.equal(opened.value.haltedDuringConnect, true);
   assert.equal(opened.value.haltedPc, '0x42015a50');
+  assert.equal(opened.value.startup.waitedForExam, true);
+  const startupLog = adapter.output().stderr;
+  const examAt = startupLog.indexOf('[esp32s3.cpu0] Examination succeed');
+  const targetsAt = startupLog.indexOf('[fake] cmd targets examined=1');
+  assert.ok(examAt >= 0 && targetsAt > examAt, 'targets 必须在 examination 之后发送');
+  assert.equal(startupLog.includes('cmd targets examined=0'), false, '适配器不得在 examination 前发 targets');
   assert.ok(Number.isInteger(opened.value.tclPort) && opened.value.tclPort > 0);
   assert.ok(Number.isInteger(opened.value.pid));
   assert.equal(adapter.stats().processes, 1);
@@ -203,7 +209,9 @@ test('D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/
   assert.equal(missingResult.ok, false);
   assert.equal(missingResult.error.code, 'device/unsupported');
   assert.equal(missingResult.error.details.reason, 'tool-missing');
-  await missing.close();
+  const missingClosed = await missing.close();
+  assert.equal(missingClosed.ok, true, 'spawn 失败后 close 必须视为已退出');
+  assert.equal(missing.stats().processes, 0);
 
   const version = adapterFor('version-mismatch', { env: { FAKE_OPENOCD_VERSION: 'v9.9.9-fake' } });
   const versionResult = await version.request({ id: 'version', method: 'open' });
@@ -213,7 +221,7 @@ test('D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/
   await until(() => version.stats().processes === 0, 'version-mismatch tool killed');
   await version.close();
 
-  const noExamine = adapterFor('no-examine');
+  const noExamine = adapterFor('no-examine', { startupTimeoutMs: 300 });
   const noExamineResult = await noExamine.request({ id: 'no-examine', method: 'open' });
   assert.equal(noExamineResult.ok, false);
   assert.equal(noExamineResult.error.code, 'device/target-absent');
@@ -221,7 +229,7 @@ test('D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/
   await until(() => noExamine.stats().processes === 0, 'no-examine tool killed');
   await noExamine.close();
 
-  const noSerial = adapterFor('no-serial');
+  const noSerial = adapterFor('no-serial', { startupTimeoutMs: 300 });
   const noSerialResult = await noSerial.request({ id: 'no-serial', method: 'open' });
   assert.equal(noSerialResult.ok, false);
   assert.equal(noSerialResult.error.code, 'device/outcome-unknown');
@@ -236,6 +244,112 @@ test('D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/
   assert.equal(noPortResult.error.details.reason, 'tcl-port-timeout');
   await until(() => noPort.stats().processes === 0, 'no-port tool killed');
   await noPort.close();
+});
+
+test('D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination', async () => {
+  for (const delay of [0, 100, 400]) {
+    const adapter = adapterFor('port-before-examine', {
+      env: { FAKE_EXAMINE_DELAY_MS: String(delay) },
+      connectionLogSettleMs: 100,
+    });
+    const started = Date.now();
+    const opened = await adapter.request({
+      id: `open-pbe-${delay}`, operationId: `op-pbe-${delay}`, method: 'open',
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(opened.ok, true, `${delay}ms: ${JSON.stringify(opened)}`);
+    assert.equal(opened.value.cpu0Examined, true);
+    assert.equal(opened.value.startup.waitedForExam, true);
+    assert.ok(opened.value.startup.waitMs >= delay - 10, `waitMs ${opened.value.startup.waitMs} < ${delay}`);
+    assert.ok(elapsed >= delay - 10, `elapsed ${elapsed} < ${delay}`);
+    const log = adapter.output().stderr;
+    const examAt = log.indexOf('[esp32s3.cpu0] Examination succeed');
+    const targetsAt = log.indexOf('[fake] cmd targets examined=1');
+    assert.ok(examAt >= 0 && targetsAt > examAt, `${delay}ms: targets 必须在 examination 后\n${log.slice(-800)}`);
+    assert.equal(log.includes('cmd targets examined=0'), false, `${delay}ms: targets 在 examination 前发出`);
+    await adapter.close();
+  }
+});
+
+test('D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理', async () => {
+  const adapter = adapterFor('port-before-examine', {
+    startupTimeoutMs: 150,
+    env: { FAKE_EXAMINE_DELAY_MS: '1000' },
+  });
+  const result = await adapter.request({ id: 'open-pbe-timeout', operationId: 'op-pbe-timeout', method: 'open' });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/target-absent');
+  assert.equal(result.error.details.reason, 'cpu0-not-examined');
+  assert.equal(result.error.details.operationId, 'op-pbe-timeout');
+  await until(() => adapter.stats().processes === 0, 'examination timeout tool killed');
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true);
+  assert.equal(adapter.stats().timers, 0);
+});
+
+test('D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存', async () => {
+  const adapter = adapterFor('late-connection-logs', {
+    connectionLogSettleMs: 700,
+    env: { FAKE_LATE_LOGS_MS: '300' },
+  });
+  const opened = await adapter.request({ id: 'open-late-logs', operationId: 'op-late-logs', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.haltedDuringConnect, true);
+  assert.equal(opened.value.haltedPc, '0x42015a50');
+  assert.deepEqual(opened.value.resetCause, { code: 21, text: 'USB UART reset' });
+  assert.equal(opened.value.startup.connectionLogsObserved, true);
+  assert.ok(opened.value.startup.connectionLogSettleMs >= 250, `settle ${opened.value.startup.connectionLogSettleMs}`);
+  const log = adapter.output().stderr;
+  const targetsAt = log.indexOf('[fake] cmd targets examined=1');
+  const haltedAt = log.indexOf('Target halted');
+  assert.ok(targetsAt >= 0 && haltedAt > targetsAt, 'halt 日志应在 targets 之后');
+  await sleep(800);
+  assert.equal(adapter.diagnostics().evidence.haltedDuringConnect, true, '锁存的 halt 证据不能被尾巴淘汰');
+  assert.deepEqual(adapter.diagnostics().evidence.resetCause, { code: 21, text: 'USB UART reset' });
+  await adapter.close();
+});
+
+test('D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存', async () => {
+  const adapter = adapterFor('late-connection-logs', {
+    connectionLogSettleMs: 100,
+    env: { FAKE_LATE_LOGS_MS: '400' },
+  });
+  const opened = await adapter.request({ id: 'open-late-after-settle', operationId: 'op-late-after-settle', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.startup.connectionLogsObserved, false, '100ms settle 不应看到 400ms 的日志');
+  assert.equal(opened.value.haltedDuringConnect, false);
+  await sleep(700);
+  const evidence = adapter.diagnostics().evidence;
+  assert.equal(evidence.haltedDuringConnect, true, 'open 之后的连接日志必须持续扫描');
+  assert.deepEqual(evidence.resetCause, { code: 21, text: 'USB UART reset' });
+  assert.equal(evidence.haltedPc, '0x42015a50');
+  await adapter.close();
+});
+
+test('D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出', async () => {
+  const adapter = adapterFor('crash-on-open');
+  const result = await adapter.request({ id: 'open-crash', operationId: 'op-open-crash', method: 'open' });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  // 进程退出与 socket 关闭谁先到达由 OS 调度决定；两者都要如实归到既有族。
+  assert.ok(
+    ['tool-crashed', 'tcl-link-closed'].includes(result.error.details.reason),
+    `unexpected crash reason: ${result.error.details.reason}`,
+  );
+  await until(() => adapter.stats().processes === 0, 'crash-on-open tool exited');
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true);
+});
+
+test('D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause', async () => {
+  const adapter = adapterFor('no-connect-halt', { connectionLogSettleMs: 100 });
+  const opened = await adapter.request({ id: 'open-no-halt', operationId: 'op-open-no-halt', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.haltedDuringConnect, false);
+  assert.equal(opened.value.haltedPc, null);
+  assert.equal(opened.value.resetCause, null);
+  assert.equal(opened.value.startup.connectionLogsObserved, false);
+  await adapter.close();
 });
 
 test('D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器', async () => {

@@ -1,8 +1,8 @@
 {
   "schema": "skylight-debug-d4-real-tool-check/1",
-  "generatedAt": "2026-12-18T11:42:17.814Z",
-  "platform": "linux",
-  "command": "/mnt/c/Espressif/tools/openocd-esp32/v0.12.0-esp32-20240318/openocd-esp32/bin/openocd.exe",
+  "generatedAt": "2026-12-18T12:40:26.828Z",
+  "platform": "win32",
+  "command": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
   "available": true,
   "bytes": 4131328,
   "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878",
@@ -48,7 +48,7 @@
       "sha256": "dd8efa7799d0523073acc4b7ee8ad65624627912e3b26cf942a2e912f9a6962c"
     }
   ],
-  "scriptsRoot": "/mnt/c/Espressif/tools/openocd-esp32/v0.12.0-esp32-20240318/openocd-esp32/share/openocd/scripts",
+  "scriptsRoot": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
   "tclProtocol": {
     "framing": "0x1A (ASCII SUB) terminates both command and response",
     "tclPort": "tcl_port 0 is auto-assign, not disabled; actual port parsed from \"Listening on port <n> for tcl connections\"",

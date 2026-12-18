@@ -359,6 +359,8 @@ async function runEnabledScenario(home, options, evidence) {
       serialRelation: openValue.target.serialRelation,
       runId: openValue.run.runId,
       runtime: openValue.runtime ?? null,
+      startup: openValue.runtime?.startup ?? openValue.target.startup ?? null,
+      connectionEvidence: openValue.runtime?.connectionEvidence ?? null,
       axes: Object.fromEntries(Object.entries(openValue.device.axes).map(([axis, view]) => [axis, view.value])),
       axisSources: Object.fromEntries(Object.entries(openValue.device.axes).map(([axis, view]) => [axis, view.source])),
     };
@@ -369,6 +371,24 @@ async function runEnabledScenario(home, options, evidence) {
     if (evidence.open.endpointLocator !== ENDPOINT_LOCATOR) throw new Error('endpoint locator differs');
     if (evidence.open.axisSources.occupancy !== 'openocd') throw new Error('axes are not marked openocd');
     if (evidence.open.serialRelation.unified !== false) throw new Error('debug endpoint claims serial unification');
+    const startupLog = String(evidence.open.runtime?.logTail ?? '');
+    const examAt = startupLog.indexOf('[esp32s3.cpu0] Examination succeed');
+    const targetsAt = startupLog.indexOf('[fake] cmd targets examined=1');
+    evidence.open.startupLogOrder = {
+      examBeforeTargets: examAt >= 0 && targetsAt > examAt,
+      targetsBeforeExam: startupLog.includes('[fake] cmd targets examined=0'),
+      connectLogsLatched: evidence.open.connectionEvidence?.haltedDuringConnect === true,
+    };
+    if (evidence.open.startup?.waitedForExam !== true) throw new Error('open did not wait for CPU0 examination');
+    if (evidence.open.connectionEvidence?.cpu0Examined !== true) throw new Error('startup evidence lacks CPU0 examination');
+    if (evidence.open.startupLogOrder.examBeforeTargets !== true || evidence.open.startupLogOrder.targetsBeforeExam !== false) {
+      throw new Error(`fake log order is not real: ${JSON.stringify(evidence.open.startupLogOrder)}`);
+    }
+    if (evidence.open.connectionEvidence?.haltedDuringConnect !== true
+      || evidence.open.connectionEvidence?.resetCause?.code !== 21
+      || evidence.open.connectionEvidence?.haltedPc !== '0x42015a50') {
+      throw new Error(`connection logs were not latched: ${JSON.stringify(evidence.open.connectionEvidence)}`);
+    }
 
     await deviceStateRpc('devices.state (after open)');
 
@@ -483,7 +503,7 @@ async function runEnabledScenario(home, options, evidence) {
       feedbackAfterClose: afterCloseState?.recent?.feedback?.text ?? null,
     };
     const stats = evidence.close.statsAfterClose;
-    for (const key of ['sessions', 'timers', 'listeners', 'processes', 'pending']) {
+    for (const key of ['sessions', 'timers', 'listeners', 'processes', 'pending', 'stranded']) {
       if (stats?.[key] !== 0) throw new Error(`resource ${key} not released: ${JSON.stringify(stats)}`);
     }
     if (evidence.close.pidAliveAfterClose !== false) throw new Error('fake OpenOCD pid is still alive after close');
@@ -645,7 +665,7 @@ async function runDisabledScenario(home, options, evidence) {
       devMcpExit: null,
     };
     if (stats.body?.value?.enabled !== false) throw new Error('default-off host reports enabled');
-    for (const key of ['sessions', 'timers', 'listeners', 'processes', 'pending']) {
+    for (const key of ['sessions', 'timers', 'listeners', 'processes', 'pending', 'stranded']) {
       if (stats.body?.value?.[key] !== 0) throw new Error(`default-off stats ${key} is not zero`);
     }
     const open = await call({ action: 'debug.openocd', params: { command: 'open', projectKey: PROJECT } });

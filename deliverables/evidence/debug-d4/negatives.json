@@ -1,10 +1,10 @@
 {
   "schema": "skylight-debug-d4-negatives/1",
-  "generatedAt": "2026-12-18T11:56:00.533Z",
+  "generatedAt": "2026-12-18T12:51:50.031Z",
   "originalGreen": true,
   "originalProblems": [],
-  "total": 37,
-  "rejected": 37,
+  "total": 42,
+  "rejected": 42,
   "missed": [],
   "results": [
     {
@@ -82,6 +82,14 @@
     },
     {
       "name": "close-resource-leak",
+      "rejected": true,
+      "problem": "e2e: runtime resources remain after close",
+      "problems": [
+        "e2e: runtime resources remain after close"
+      ]
+    },
+    {
+      "name": "close-stranded-leftover",
       "rejected": true,
       "problem": "e2e: runtime resources remain after close",
       "problems": [
@@ -254,6 +262,39 @@
       "problem": "e2e: CPU0 was not examined",
       "problems": [
         "e2e: CPU0 was not examined"
+      ]
+    },
+    {
+      "name": "startup-does-not-wait-exam",
+      "rejected": true,
+      "problem": "e2e: open did not wait for CPU0 examination (B1)",
+      "problems": [
+        "e2e: open did not wait for CPU0 examination (B1)"
+      ]
+    },
+    {
+      "name": "targets-before-examination",
+      "rejected": true,
+      "problem": "e2e: fake log shows targets before examination (B1)",
+      "problems": [
+        "e2e: fake log shows targets before examination (B1)",
+        "e2e: targets were sent before examination (B1)"
+      ]
+    },
+    {
+      "name": "connection-halt-lost",
+      "rejected": true,
+      "problem": "e2e: connection halt was not latched (B2)",
+      "problems": [
+        "e2e: connection halt was not latched (B2)"
+      ]
+    },
+    {
+      "name": "connection-reset-cause-lost",
+      "rejected": true,
+      "problem": "e2e: connection reset cause was not latched (B2)",
+      "problems": [
+        "e2e: connection reset cause was not latched (B2)"
       ]
     },
     {

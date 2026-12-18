@@ -23,6 +23,8 @@ const mac = process.env.FAKE_OPENOCD_MAC ?? 'CC:68:C7:8D:B4:0C';
 const version = process.env.FAKE_OPENOCD_VERSION ?? 'v0.12.0-esp32-20240318';
 const delayMs = Number(process.env.FAKE_OPENOCD_DELAY_MS ?? 0) || 0;
 const lateMs = Number(process.env.FAKE_LATE_MS ?? 500) || 500;
+const examDelayMs = Number(process.env.FAKE_EXAMINE_DELAY_MS ?? 0) || 0;
+const lateLogsMs = Number(process.env.FAKE_LATE_LOGS_MS ?? 300) || 300;
 const FRAME = '\x1a';
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 const say = (line) => process.stderr.write(`${line}\n`);
@@ -70,12 +72,28 @@ if (mode === 'exit-before-port') {
 if (mode !== 'no-serial') say(`Info : esp_usb_jtag: serial (${mac})`);
 say('Info : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255');
 say('Info : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5');
-if (mode !== 'no-examine') say('Info : [esp32s3.cpu0] Examination succeed');
-say('Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000');
-say('Error: [esp32s3.cpu1] Examination failed');
-if (mode !== 'no-connect-halt') {
+
+let examined = false;
+let connectLogged = false;
+let resolveExamined = null;
+const examinedPromise = new Promise((resolve) => { resolveExamined = resolve; });
+
+function printConnectLogs() {
+  if (mode === 'no-connect-halt') return;
   say('Info : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000');
   say('Info : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)');
+}
+
+/** 真实顺序：先有 Tcl 监听，再有 init/examination；examination 可延迟。 */
+function scheduleExamination() {
+  setTimeout(() => {
+    if (mode === 'no-examine') return;
+    say('Info : [esp32s3.cpu0] Examination succeed');
+    say('Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000');
+    say('Error: [esp32s3.cpu1] Examination failed');
+    examined = true;
+    resolveExamined();
+  }, examDelayMs);
 }
 
 let halted = false;
@@ -91,7 +109,8 @@ if (mode === 'child') {
 const server = net.createServer((socket) => {
   socket.setNoDelay?.(true);
   if (mode === 'crash-on-open') {
-    setTimeout(() => process.exit(3), 5);
+    socket.on('error', () => {});
+    socket.once('data', () => process.exit(3));
     return;
   }
   let buffer = '';
@@ -124,17 +143,25 @@ async function handle(script, socket) {
     return;
   }
   const inner = /catch \{([\s\S]*?)\} __skylight_err/.exec(script)?.[1]?.trim() ?? '';
-  say(`Info : [fake] cmd ${inner}`);
+  say(`Info : [fake] cmd ${inner} examined=${examined ? 1 : 0}`);
   if (delayMs > 0) await sleep(delayMs);
   if (mode === 'oversize' && inner === 'targets') {
+    await examinedPromise;
     try { socket.write(`##SKYLIGHT-OK:${'x'.repeat(70 * 1024)}${FRAME}`); } catch { /* closed */ }
     return;
   }
   if (inner === 'targets') {
+    await examinedPromise;
+    if (connectLogged !== true) {
+      connectLogged = true;
+      if (mode === 'late-connection-logs') setTimeout(printConnectLogs, lateLogsMs);
+      else printConnectLogs();
+    }
     respond(socket, 'esp32s3.cpu0 esp32s3.cpu1');
     return;
   }
   if (inner === 'targets esp32s3.cpu0') {
+    await examinedPromise;
     respond(socket, 'esp32s3.cpu0');
     return;
   }
@@ -189,6 +216,7 @@ server.listen(0, '127.0.0.1', () => {
   const address = server.address();
   say(`Info : [fake] bind 127.0.0.1:${address.port}`);
   if (mode !== 'no-port') say(`Info : Listening on port ${address.port} for tcl connections`);
+  scheduleExamination();
 });
 
 process.on('uncaughtException', (error) => {

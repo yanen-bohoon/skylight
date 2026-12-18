@@ -37,6 +37,8 @@ export const DEBUG_OPENOCD_OUTPUT_TAIL_CHARS = 256 * 1024;
 export const DEBUG_OPENOCD_STARTUP_TIMEOUT_MS = 15_000;
 export const DEBUG_OPENOCD_COMMAND_TIMEOUT_MS = 5_000;
 export const DEBUG_OPENOCD_CONNECT_TIMEOUT_MS = 3_000;
+/** 连接期日志（Target halted / Reset cause）在 targets 回包后可能晚到；有界 settle 窗口。 */
+export const DEBUG_OPENOCD_CONNECTION_LOG_SETTLE_MS = 500;
 export const DEBUG_OPENOCD_CLOSE_GRACE_MS = 1_000;
 export const DEBUG_OPENOCD_KILL_WAIT_MS = 1_500;
 
@@ -137,6 +139,7 @@ function parseRegister(raw, name) {
  *   startupTimeoutMs?: number,
  *   requestTimeoutMs?: number,
  *   connectTimeoutMs?: number,
+ *   connectionLogSettleMs?: number,
  *   responseLimitBytes?: number,
  *   closeGraceMs?: number,
  *   killWaitMs?: number,
@@ -156,6 +159,7 @@ export function createOpenOcdAdapter({
   startupTimeoutMs = DEBUG_OPENOCD_STARTUP_TIMEOUT_MS,
   requestTimeoutMs = DEBUG_OPENOCD_COMMAND_TIMEOUT_MS,
   connectTimeoutMs = DEBUG_OPENOCD_CONNECT_TIMEOUT_MS,
+  connectionLogSettleMs = DEBUG_OPENOCD_CONNECTION_LOG_SETTLE_MS,
   responseLimitBytes = DEBUG_OPENOCD_RESPONSE_LIMIT_BYTES,
   closeGraceMs = DEBUG_OPENOCD_CLOSE_GRACE_MS,
   killWaitMs = DEBUG_OPENOCD_KILL_WAIT_MS,
@@ -178,6 +182,8 @@ export function createOpenOcdAdapter({
   let socket = null;
   let decoder = null;
   let buffer = '';
+  let scanCarry = '';
+  let startupStartedAt = null;
   let pending = null;
   let closing = false;
   let closePromise = null;
@@ -217,7 +223,8 @@ export function createOpenOcdAdapter({
   const combinedOutput = () => `${outTail.text()}\n${errTail.text()}`;
 
   function stats() {
-    const alive = child !== null && exitInfo === null && child.exitCode === null;
+    // spawn 失败时 child.pid 可能不存在：不能把它当成"还活着"的进程。
+    const alive = child !== null && Number.isInteger(child.pid) && exitInfo === null && child.exitCode === null;
     return {
       processes: alive ? 1 : 0,
       timers,
@@ -383,24 +390,43 @@ export function createOpenOcdAdapter({
     if (!closing) void forceKill();
   }
 
-  function scanLogs() {
-    const text = combinedOutput();
+  /**
+   * 增量解析日志并**锁存**第一条证据。
+   *
+   * 真实 OpenOCD 的顺序是 server_init（Tcl 监听）先于 init/examination，连接期的
+   * Target halted / Reset cause 还可能在 targets 回包之后才打印。因此这里在整个
+   * 适配器生命周期持续解析每个输出块（带上 4 KiB 行边界），一旦看到就保持，
+   * 不让有界尾巴的淘汰把已经观测到的证据改回 false。
+   */
+  function applyLogText(text) {
     if (evidence.toolVersion === null) {
       const version = /Open On-Chip Debugger ([^\s(]+)/.exec(text)?.[1] ?? null;
       if (version !== null) evidence.toolVersion = version;
     }
     if (evidence.serial === null) evidence.serial = macMatchOf(text);
-    evidence.cpu0Examined = /\[esp32s3\.cpu0\] Examination succeed/.test(text);
-    if (/\[esp32s3\.cpu1\] Examination succeed/.test(text)) evidence.cpu1Examination = 'succeeded';
-    else if (/\[esp32s3\.cpu1\] Examination failed|Unexpected OCD_ID/.test(text)) evidence.cpu1Examination = 'failed';
-    const halted = /\[esp32s3\.cpu0\] Target halted, PC=(0x[0-9A-Fa-f]+)/.exec(text);
-    if (halted !== null) {
-      evidence.haltedDuringConnect = true;
-      evidence.haltedPc = halted[1].toLowerCase();
+    if (evidence.cpu0Examined !== true) {
+      evidence.cpu0Examined = /\[esp32s3\.cpu0\] Examination succeed/.test(text);
     }
-    const reset = /Reset cause \((\d+)\) - \(([^)]*)\)/.exec(text);
-    if (reset !== null) evidence.resetCause = { code: Number(reset[1]), text: reset[2].trim() };
+    if (evidence.cpu1Examination === 'not-observed') {
+      if (/\[esp32s3\.cpu1\] Examination succeed/.test(text)) evidence.cpu1Examination = 'succeeded';
+      else if (/\[esp32s3\.cpu1\] Examination failed|Unexpected OCD_ID/.test(text)) evidence.cpu1Examination = 'failed';
+    }
+    if (evidence.haltedDuringConnect !== true) {
+      const halted = /\[esp32s3\.cpu0\] Target halted, PC=(0x[0-9A-Fa-f]+)/.exec(text);
+      if (halted !== null) {
+        evidence.haltedDuringConnect = true;
+        evidence.haltedPc = halted[1].toLowerCase();
+      }
+    }
+    if (evidence.resetCause === null) {
+      const reset = /Reset cause \((\d+)\) - \(([^)]*)\)/.exec(text);
+      if (reset !== null) evidence.resetCause = { code: Number(reset[1]), text: reset[2].trim() };
+    }
     return evidence;
+  }
+
+  function scanTail() {
+    return applyLogText(combinedOutput());
   }
 
   function finishStartup(result) {
@@ -419,33 +445,45 @@ export function createOpenOcdAdapter({
   function onOutput(chunk, tail) {
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     tail.push(text);
-    if (startPromise !== null && startPromise.resolve !== null) {
-      scanLogs();
-      const textAll = combinedOutput();
-      if (/couldn't bind tcp server|Address already in use|bind.*failed/i.test(textAll)) {
-        finishStartup(classifyStartupFailure(textAll, null));
-        return;
+    // 整个生命周期持续增量解析；4 KiB carry 处理行被 chunk 切断的情况。
+    const scanText = scanCarry + text;
+    scanCarry = scanText.slice(-4096);
+    applyLogText(scanText);
+    if (startPromise === null || startPromise.resolve === null) return;
+    const textAll = combinedOutput();
+    if (/couldn't bind tcp server|Address already in use|bind.*failed/i.test(textAll)) {
+      finishStartup(classifyStartupFailure(textAll, null));
+      return;
+    }
+    if (evidence.toolVersion !== null && expectedVersion !== null && evidence.toolVersion !== expectedVersion) {
+      finishStartup(failure('device/unsupported', `OpenOCD 版本不符：期望 ${expectedVersion}，实际 ${evidence.toolVersion}`, {
+        details: { reason: 'tool-version-mismatch', expected: expectedVersion, actual: evidence.toolVersion },
+      }));
+      return;
+    }
+    if (tclPort === null) {
+      const port = /Listening on port (\d+) for tcl connections/.exec(textAll)?.[1];
+      if (port !== undefined) {
+        const number = Number(port);
+        if (Number.isInteger(number) && number > 0 && number < 65_536) tclPort = number;
       }
-      if (evidence.toolVersion !== null && expectedVersion !== null && evidence.toolVersion !== expectedVersion) {
-        finishStartup(failure('device/unsupported', `OpenOCD 版本不符：期望 ${expectedVersion}，实际 ${evidence.toolVersion}`, {
-          details: { reason: 'tool-version-mismatch', expected: expectedVersion, actual: evidence.toolVersion },
-        }));
-        return;
-      }
-      if (tclPort === null) {
-        const port = /Listening on port (\d+) for tcl connections/.exec(textAll)?.[1];
-        if (port !== undefined) {
-          const number = Number(port);
-          if (Number.isInteger(number) && number > 0 && number < 65_536) tclPort = number;
-        }
-      }
-      if (tclPort !== null && evidence.toolVersion !== null) {
-        finishStartup({ ok: true, value: { pid: child?.pid ?? null, tclPort, toolVersion: evidence.toolVersion } });
-        return;
-      }
-      if (/no device found|unable to open.*(?:device|libusb)|LIBUSB_ERROR|Failed to open.*device/i.test(textAll)) {
-        finishStartup(classifyStartupFailure(textAll, null));
-      }
+    }
+    // B1：真实 OpenOCD 的 Tcl 监听先于 init/examination；只看到端口和版本不能算启动完成。
+    if (tclPort !== null && evidence.toolVersion !== null
+      && evidence.serial !== null && evidence.cpu0Examined === true) {
+      finishStartup({
+        ok: true,
+        value: {
+          pid: child?.pid ?? null,
+          tclPort,
+          toolVersion: evidence.toolVersion,
+          startupWaitMs: startupStartedAt === null ? null : now() - startupStartedAt,
+        },
+      });
+      return;
+    }
+    if (/no device found|unable to open.*(?:device|libusb)|LIBUSB_ERROR|Failed to open.*device/i.test(textAll)) {
+      finishStartup(classifyStartupFailure(textAll, null));
     }
   }
 
@@ -453,15 +491,34 @@ export function createOpenOcdAdapter({
     if (closing) return Promise.resolve(failure('session/closed', 'OpenOCD 适配器已关闭', { details: { reason: 'adapter-closed' } }));
     if (startPromise !== null) return startPromise.promise;
     counters.starts += 1;
+    startupStartedAt = now();
     const holder = { resolve: null, promise: null };
     holder.promise = new Promise((resolveStart) => { holder.resolve = resolveStart; });
     startPromise = holder;
     startupTimer = setTimer(() => {
       startupTimer = null;
       timers -= 1;
-      finishStartup(failure('device/outcome-unknown', 'OpenOCD 未在期限内公布 Tcl 控制口', {
-        details: { reason: 'tcl-port-timeout', timeoutMs: startupTimeoutMs },
-      }));
+      // 端口/版本/串口都到齐但 examination 没到，才归 cpu0-not-examined；否则仍是端口超时。
+      let result;
+      if (tclPort === null) {
+        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内公布 Tcl 控制口', {
+          details: { reason: 'tcl-port-timeout', timeoutMs: startupTimeoutMs },
+        });
+      } else if (evidence.serial === null) {
+        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内给出设备 MAC', {
+          details: { reason: 'identity-missing', timeoutMs: startupTimeoutMs, tclPort },
+        });
+      } else {
+        result = failure('device/target-absent', 'OpenOCD 未在期限内完成 CPU0 examination', {
+          details: {
+            reason: 'cpu0-not-examined',
+            timeoutMs: startupTimeoutMs,
+            tclPort,
+            cpu1: evidence.cpu1Examination,
+          },
+        });
+      }
+      finishStartup(result);
     }, startupTimeoutMs);
     timers += 1;
     try {
@@ -483,6 +540,9 @@ export function createOpenOcdAdapter({
     child.stderr?.on('data', (chunk) => onOutput(chunk, errTail));
     child.once('error', (error) => {
       counters.spawnErrors += 1;
+      // N2：spawn 的异步 error（ENOENT/EACCES 等）之后不会再有 exit；视为已退出，
+      // 否则 close() 会误报 process-kill-timeout、服务误报"需重启 Host"。
+      exitInfo = exitInfo ?? { code: null, signal: null, spawnError: error?.code ?? null };
       const missing = error?.code === 'ENOENT';
       finishStartup(failure(missing ? 'device/unsupported' : 'device/outcome-unknown', `OpenOCD 启动失败：${error?.message ?? error}`, {
         details: { reason: missing ? 'tool-missing' : 'tool-start-failed', cause: error?.code ?? null },
@@ -491,8 +551,17 @@ export function createOpenOcdAdapter({
     child.once('exit', (code, signal) => {
       exitInfo = { code: Number.isInteger(code) ? code : null, signal: signal ?? null };
       if (startPromise !== null && startPromise.resolve !== null) {
-        scanLogs();
-        finishStartup(classifyStartupFailure(combinedOutput(), exitInfo.code));
+        scanTail();
+        const textAll = combinedOutput();
+        let result;
+        if (tclPort !== null && evidence.serial !== null && evidence.cpu0Examined !== true) {
+          result = failure('device/target-absent', 'OpenOCD 在 CPU0 examination 前退出', {
+            details: { reason: 'cpu0-not-examined', exitCode: exitInfo.code, tclPort },
+          });
+        } else {
+          result = classifyStartupFailure(textAll, exitInfo.code);
+        }
+        finishStartup(result);
       }
       if (!closing && failed === null) {
         const crash = failure('device/outcome-unknown', 'OpenOCD 进程已退出', {
@@ -669,7 +738,7 @@ export function createOpenOcdAdapter({
   }
 
   function scanEvidenceOrFailure() {
-    scanLogs();
+    scanTail();
     if (!evidence.cpu0Examined) {
       return failure('device/target-absent', 'OpenOCD 未能完成 CPU0 的 examination', {
         details: { reason: 'cpu0-not-examined', cpu1: evidence.cpu1Examination },
@@ -681,6 +750,66 @@ export function createOpenOcdAdapter({
       });
     }
     return null;
+  }
+
+  function connectionEvidenceComplete() {
+    return evidence.haltedDuringConnect === true && evidence.resetCause !== null;
+  }
+
+  function connectionEvidenceSnapshot() {
+    return {
+      cpu0Examined: evidence.cpu0Examined,
+      cpu1Examination: evidence.cpu1Examination,
+      haltedDuringConnect: evidence.haltedDuringConnect,
+      haltedPc: evidence.haltedPc,
+      resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
+    };
+  }
+
+  /**
+   * 连接期日志（halt/Reset cause）在 targets 回包之后可能晚到；在 open 返回前做一个
+   * 有界 settle，看到两条都到就提前结束，否则最多等 connectionLogSettleMs。
+   */
+  function waitConnectionLogs(signal) {
+    scanTail();
+    if (connectionLogSettleMs <= 0) {
+      return Promise.resolve({ observed: connectionEvidenceComplete(), waitedMs: 0 });
+    }
+    return new Promise((done) => {
+      const startedAt = now();
+      let settled = false;
+      let timer = null;
+      let listener = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        timer = dropTimer(timer);
+        if (listener !== null) {
+          signal?.removeEventListener?.('abort', listener);
+          listener = null;
+          signalListeners -= 1;
+        }
+        done({ observed: connectionEvidenceComplete(), waitedMs: now() - startedAt });
+      };
+      const tick = () => {
+        timer = null;
+        timers -= 1;
+        scanTail();
+        if (connectionEvidenceComplete() || now() - startedAt >= connectionLogSettleMs || signal?.aborted === true) {
+          finish();
+          return;
+        }
+        timer = setTimer(tick, 25);
+        timers += 1;
+      };
+      if (signal !== null && signal !== undefined && typeof signal.addEventListener === 'function') {
+        listener = () => finish();
+        signal.addEventListener('abort', listener, { once: true });
+        signalListeners += 1;
+      }
+      timer = setTimer(tick, 25);
+      timers += 1;
+    });
   }
 
   /** 启动/连接阶段也要能取消：调用方 signal 一到就杀自己 spawn 的树，不等启动超时。 */
@@ -733,7 +862,17 @@ export function createOpenOcdAdapter({
       });
     }
     evidence.targets = list;
-    const problem = scanEvidenceOrFailure();
+    let problem = scanEvidenceOrFailure();
+    if (problem !== null) {
+      await closeNow();
+      return decorate(problem, operationId);
+    }
+    const settle = await waitConnectionLogs(signal);
+    if (signal?.aborted === true) {
+      await closeNow();
+      return cancelledResult({ operationId, reason: 'caller' });
+    }
+    problem = scanEvidenceOrFailure();
     if (problem !== null) {
       await closeNow();
       return decorate(problem, operationId);
@@ -756,6 +895,13 @@ export function createOpenOcdAdapter({
         resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
         haltedDuringConnect: evidence.haltedDuringConnect,
         haltedPc: evidence.haltedPc,
+        startup: {
+          waitedForExam: true,
+          waitMs: started.value?.startupWaitMs ?? null,
+          connectionLogSettleMs: settle.waitedMs,
+          connectionLogsObserved: settle.observed,
+        },
+        connectionEvidence: connectionEvidenceSnapshot(),
         tclPort,
         pid: child?.pid ?? null,
         ...typeof operationId === 'string' ? { operationId } : {},

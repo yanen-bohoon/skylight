@@ -1,7 +1,7 @@
 {
   "schema": "skylight-debug-d4-e2e/1",
   "phase": "A",
-  "generatedAt": "2026-12-18T11:55:31.718Z",
+  "generatedAt": "2026-12-18T12:51:18.209Z",
   "platform": "win32",
   "node": "v24.15.0",
   "workspace": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0",
@@ -43,10 +43,10 @@
     "unchanged": true
   },
   "host": {
-    "pid": 68260,
-    "discoveryFile": "host-68260-blggkr98.json",
-    "url": "http://127.0.0.1:57103",
-    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d4-enabled-jwtfuG",
+    "pid": 26580,
+    "discoveryFile": "host-26580-kyqhdwue.json",
+    "url": "http://127.0.0.1:62046",
+    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d4-enabled-1NNZO8",
     "fakeTool": true
   },
   "mcp": {
@@ -72,8 +72,8 @@
     "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
     "binding": "confirmed",
     "toolVersion": "v0.12.0-esp32-20240318",
-    "tclPort": 57107,
-    "pid": 52516,
+    "tclPort": 62049,
+    "pid": 20092,
     "cpu0Examined": true,
     "cpu1Examination": "failed",
     "dualCoreClaim": false,
@@ -89,13 +89,13 @@
     },
     "runId": "run-1",
     "runtime": {
-      "pid": 52516,
-      "tclPort": 57107,
+      "pid": 20092,
+      "tclPort": 62049,
       "toolVersion": "v0.12.0-esp32-20240318",
       "args": [
         "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\test\\fixtures\\debug-fake-openocd.mjs",
         "-s",
-        "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d4-enabled-jwtfuG\\ocd-scripts",
+        "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d4-enabled-1NNZO8\\ocd-scripts",
         "-c",
         "gdb_port disabled",
         "-c",
@@ -107,7 +107,40 @@
         "-f",
         "board/esp32s3-builtin.cfg"
       ],
-      "source": "openocd"
+      "source": "openocd",
+      "startup": {
+        "waitedForExam": true,
+        "waitMs": 124,
+        "connectionLogSettleMs": 27,
+        "connectionLogsObserved": true
+      },
+      "connectionEvidence": {
+        "cpu0Examined": true,
+        "cpu1Examination": "failed",
+        "haltedDuringConnect": true,
+        "haltedPc": "0x42015a50",
+        "resetCause": {
+          "code": 21,
+          "text": "USB UART reset"
+        }
+      },
+      "logTail": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26) (fake)\nLicensed under GNU GPL v2\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5\nInfo : [fake] bind 127.0.0.1:62049\nInfo : Listening on port 62049 for tcl connections\nInfo : [esp32s3.cpu0] Examination succeed\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\nError: [esp32s3.cpu1] Examination failed\nInfo : [fake] cmd targets examined=1\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\n"
+    },
+    "startup": {
+      "waitedForExam": true,
+      "waitMs": 124,
+      "connectionLogSettleMs": 27,
+      "connectionLogsObserved": true
+    },
+    "connectionEvidence": {
+      "cpu0Examined": true,
+      "cpu1Examination": "failed",
+      "haltedDuringConnect": true,
+      "haltedPc": "0x42015a50",
+      "resetCause": {
+        "code": 21,
+        "text": "USB UART reset"
+      }
     },
     "axes": {
       "interface": "online",
@@ -124,11 +157,16 @@
       "cpu": "openocd",
       "firmware": "openocd",
       "occupancy": "openocd"
+    },
+    "startupLogOrder": {
+      "examBeforeTargets": true,
+      "targetsBeforeExam": false,
+      "connectLogsLatched": true
     }
   },
   "progress": [
     {
-      "at": 1797594933279,
+      "at": 1797598279785,
       "phase": "running",
       "operationId": "op-d4-run-1"
     }
@@ -146,7 +184,8 @@
       "processes": 1,
       "pending": 1,
       "opening": false,
-      "isolated": 0
+      "isolated": 0,
+      "stranded": 0
     },
     "tcpPortOpen": "open",
     "pidAlive": true
@@ -159,13 +198,13 @@
   },
   "window": {
     "status": "ok",
-    "port": 57121,
+    "port": 62064,
     "logs": {
       "stdout": "\r\n",
-      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:57121/devtools/browser/03a35057-e552-49c7-9a0d-3b332541ca67\r\n"
+      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:62064/devtools/browser/570e5b31-3e8a-4b9d-a53b-ffdba4100958\r\n"
     },
     "hasDeviceSummary": true,
-    "summaryText": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n已暂停\nHost 设备投影 2026-12-18 19:55:34\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 19:55:33 · validUntil=2026-12-18 19:56:03\ninterface=online · probe=available · target=reachable · cpu=halted · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 19:55:34.456\n[ocd] debug op=op-d4-run-1 · action=debug.run · phase=running · progress=0/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "summaryText": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n已暂停\nHost 设备投影 2026-12-18 20:51:20\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 20:51:19 · validUntil=2026-12-18 20:51:49\ninterface=online · probe=available · target=reachable · cpu=halted · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 20:51:20.830\n[ocd] debug op=op-d4-run-1 · action=debug.run · phase=running · progress=0/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
     "showsOpenOcdDevice": true,
     "operationIdVisible": true,
     "showsOpenOcdFeedback": true,
@@ -226,11 +265,12 @@
       "processes": 0,
       "pending": 0,
       "opening": false,
-      "isolated": 0
+      "isolated": 0,
+      "stranded": 0
     },
-    "pid": 52516,
+    "pid": 20092,
     "pidAliveAfterClose": false,
-    "tcpPort": 57107,
+    "tcpPort": 62049,
     "tcpPortAfterClose": "ECONNREFUSED",
     "deviceAxesAfterClose": {
       "interface": {
@@ -287,7 +327,8 @@
       "processes": 0,
       "pending": 0,
       "opening": false,
-      "isolated": 0
+      "isolated": 0,
+      "stranded": 0
     },
     "open": {
       "ok": false,

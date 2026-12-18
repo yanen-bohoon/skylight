@@ -74,15 +74,15 @@ const MUTATIONS = [
   {
     name: 'M12 tcl-port-hardcoded',
     file: 'host/debug-openocd-adapter.js',
-    from: '          if (Number.isInteger(number) && number > 0 && number < 65_536) tclPort = number;',
-    to: '          if (Number.isInteger(number) && number > 0 && number < 65_536) tclPort = 6666; // mutation',
+    from: '        if (Number.isInteger(number) && number > 0 && number < 65_536) tclPort = number;',
+    to: '        if (Number.isInteger(number) && number > 0 && number < 65_536) tclPort = 6666; // mutation',
     tests: ADAPTER_TESTS,
   },
   {
     name: 'M13 tool-version-not-enforced',
     file: 'host/debug-openocd-adapter.js',
-    from: '      if (evidence.toolVersion !== null && expectedVersion !== null && evidence.toolVersion !== expectedVersion) {',
-    to: '      if (false) { // mutation: version not enforced',
+    from: '    if (evidence.toolVersion !== null && expectedVersion !== null && evidence.toolVersion !== expectedVersion) {',
+    to: '    if (false) { // mutation: version not enforced',
     tests: ADAPTER_TESTS,
   },
   {
@@ -146,6 +146,51 @@ const MUTATIONS = [
     from: "      clearAxes(scope, deviceId, 'adapter-create-failed');",
     to: '      void clearAxes; // mutation: no rollback',
     tests: SIM_TESTS,
+  },
+  {
+    name: 'M22 startup-does-not-wait-exam',
+    file: 'host/debug-openocd-adapter.js',
+    from: `    if (tclPort !== null && evidence.toolVersion !== null
+      && evidence.serial !== null && evidence.cpu0Examined === true) {`,
+    to: '    if (tclPort !== null && evidence.toolVersion !== null) { // mutation: no exam/serial wait',
+    tests: ADAPTER_TESTS,
+  },
+  {
+    name: 'M23 stop-log-scan-after-startup',
+    file: 'host/debug-openocd-adapter.js',
+    from: `    const scanText = scanCarry + text;
+    scanCarry = scanText.slice(-4096);
+    applyLogText(scanText);`,
+    to: `    const scanText = scanCarry + text;
+    scanCarry = scanText.slice(-4096);
+    if (startPromise !== null && startPromise.resolve !== null) applyLogText(scanText); // mutation`,
+    tests: ADAPTER_TESTS,
+  },
+  {
+    name: 'M24 no-connection-log-settle',
+    file: 'host/debug-openocd-adapter.js',
+    from: '    const settle = await waitConnectionLogs(signal);',
+    to: '    const settle = { observed: connectionEvidenceComplete(), waitedMs: 0 }; // mutation: no settle',
+    tests: ADAPTER_TESTS,
+  },
+  {
+    name: 'M25 spawn-error-not-treated-as-exit',
+    file: 'host/debug-openocd-adapter.js',
+    from: '      exitInfo = exitInfo ?? { code: null, signal: null, spawnError: error?.code ?? null };',
+    to: '      // mutation: spawn error not treated as exit',
+    tests: ADAPTER_TESTS,
+  },
+  {
+    name: 'M26 stranded-adapter-record-dropped',
+    file: 'host/debug-openocd-service.js',
+    from: `      stranded.push({
+        adapter,
+        reason: closed.reason ?? reason ?? 'close-failed',
+        at: now(),
+        ...details,
+      });`,
+    to: '      // mutation: stranded adapter record dropped',
+    tests: SERVICE_TESTS,
   },
 ];
 

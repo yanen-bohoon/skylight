@@ -31,7 +31,7 @@ const hasTokenField = (value, path = '$') => {
 
 const zeroStats = (stats) => stats !== null && typeof stats === 'object'
   && stats.sessions === 0 && stats.timers === 0 && stats.listeners === 0 && stats.processes === 0
-  && stats.pending === 0;
+  && stats.pending === 0 && (stats.stranded === undefined || stats.stranded === 0);
 
 export function validateD4E2E(evidence) {
   const problems = [];
@@ -60,6 +60,14 @@ export function validateD4E2E(evidence) {
     if (open.axisSources?.[axis] !== 'openocd') problems.push(`axis ${axis} source is ${String(open.axisSources?.[axis])}, not openocd`);
   }
   if (open.cpu0Examined !== true) problems.push('CPU0 was not examined');
+  if (open.startup?.waitedForExam !== true) problems.push('open did not wait for CPU0 examination (B1)');
+  if (open.startupLogOrder?.examBeforeTargets !== true) problems.push('fake log shows targets before examination (B1)');
+  if (open.startupLogOrder?.targetsBeforeExam === true) problems.push('targets were sent before examination (B1)');
+  if (open.connectionEvidence?.cpu0Examined !== true) problems.push('connection evidence lacks CPU0 examination');
+  if (open.connectionEvidence?.haltedDuringConnect !== true) problems.push('connection halt was not latched (B2)');
+  if (open.connectionEvidence?.resetCause?.code !== 21) problems.push('connection reset cause was not latched (B2)');
+  if (open.connectionEvidence?.haltedPc !== '0x42015a50') problems.push('connection halted PC was not latched (B2)');
+  if (open.startupLogOrder?.connectLogsLatched !== true) problems.push('connection logs were not latched in the log order evidence (B2)');
 
   const run = evidence.run ?? {};
   if (run.operationId !== D4_OPERATION_ID) problems.push('run operation id differs');

@@ -59,7 +59,7 @@ after(async () => {
   for (const adapter of adapters) await adapter.close().catch(() => {});
 });
 
-function fakeFactory(mode = 'normal', envOverride = {}) {
+function fakeFactory(mode = 'normal', envOverride = {}, adapterOptions = {}) {
   const created = [];
   const factory = () => {
     const adapter = createOpenOcdAdapter({
@@ -72,6 +72,7 @@ function fakeFactory(mode = 'normal', envOverride = {}) {
       connectTimeoutMs: 1_000,
       closeGraceMs: 300,
       killWaitMs: 2_000,
+      ...adapterOptions,
     });
     created.push(adapter);
     adapters.add(adapter);
@@ -428,8 +429,86 @@ test('D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 
   await debugOpenocd.dispose();
 });
 
+test('D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零', async () => {
+  const { factory } = fakeFactory('no-connect-halt', {}, { connectionLogSettleMs: 100 });
+  const { debugOpenocd, call, callShell } = makeHarness({ factory });
+  const open = await call({ command: 'open' }, 'op-d4-no-halt');
+  assert.equal(open.ok, true, JSON.stringify(open));
+  assert.equal(open.value.target.haltedDuringConnect, false);
+  assert.equal(open.value.target.resetCause, null);
+  assert.equal(open.value.device.axes.cpu.value, 'unknown');
+  assert.equal(open.value.device.axes.cpu.unavailableReason, 'cpu-state-not-observed');
+  const state = (await callShell('devices.state', { deviceId: DEVICE })).value;
+  assert.equal(state.axes.cpu.value, 'unknown');
+  assert.equal(state.axes.target.value, 'reachable');
+  const close = await call({ command: 'close', deviceId: DEVICE });
+  assert.equal(close.ok, true);
+  assert.deepEqual(
+    {
+      sessions: debugOpenocd.stats().sessions,
+      timers: debugOpenocd.stats().timers,
+      listeners: debugOpenocd.stats().listeners,
+      processes: debugOpenocd.stats().processes,
+      pending: debugOpenocd.stats().pending,
+    },
+    { sessions: 0, timers: 0, listeners: 0, processes: 0, pending: 0 },
+  );
+  await debugOpenocd.dispose();
+});
+
+test('D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded', async () => {
+  const { factory } = fakeFactory('crash-on-open');
+  const { debugOpenocd, call, devices } = makeHarness({ factory });
+  const open = await call({ command: 'open' }, 'op-d4-crash');
+  assert.equal(open.ok, false);
+  assert.equal(open.error.code, 'device/outcome-unknown');
+  assert.ok(
+    ['tool-crashed', 'tcl-link-closed'].includes(open.error.details.reason),
+    `unexpected crash reason: ${open.error.details.reason}`,
+  );
+  assert.equal(open.error.details.operationId, 'op-d4-crash');
+  assert.equal(debugOpenocd.stats().sessions, 0);
+  assert.equal(debugOpenocd.stats().processes, 0);
+  assert.equal(debugOpenocd.stats().stranded, 0);
+  assert.deepEqual(devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices, []);
+  await debugOpenocd.dispose();
+});
+
+test('D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝', async () => {
+  const strandedStub = {
+    request({ method }) {
+      if (method === 'open') {
+        return Promise.resolve({ ok: true, value: { ...OPEN_VALUE, mac: null, deviceId: null } });
+      }
+      return new Promise(() => {});
+    },
+    close() {
+      return Promise.resolve({ ok: false, reason: 'kill-failed' });
+    },
+    stats() {
+      return { timers: 0, listeners: 0, processes: 1, pending: 0, targetStateUnknown: false };
+    },
+  };
+  const { debugOpenocd, call } = makeHarness({ factory: () => strandedStub });
+  const open = await call({ command: 'open' }, 'op-d4-stranded');
+  assert.equal(open.ok, false);
+  assert.equal(open.error.code, 'device/outcome-unknown');
+  assert.equal(open.error.details.reason, 'open-failed-cleanup-failed');
+  assert.equal(open.error.details.restartRequired, true);
+  assert.equal(open.error.details.recovery, 'restart-host');
+  assert.equal(open.error.details.operationId, 'op-d4-stranded');
+  assert.equal(debugOpenocd.stats().stranded, 1);
+  assert.equal(debugOpenocd.stats().processes, 1, '清理失败仍在的进程不能从 stats 丢掉');
+  const second = await call({ command: 'open' }, 'op-d4-stranded-2');
+  assert.equal(second.ok, false);
+  assert.equal(second.error.code, 'device/busy');
+  assert.equal(second.error.details.reason, 'stranded-adapter');
+  assert.equal(second.error.details.restartRequired, true);
+  await debugOpenocd.dispose();
+});
+
 test('D4 错误码只用既有 device/* / session/* 前缀', async () => {
-  const { factory } = fakeFactory('no-examine');
+  const { factory } = fakeFactory('no-examine', {}, { startupTimeoutMs: 300 });
   const { debugOpenocd, call } = makeHarness({ factory });
   const open = await call({ command: 'open' });
   assert.equal(open.ok, false);

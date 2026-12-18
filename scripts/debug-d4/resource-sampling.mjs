@@ -147,7 +147,8 @@ summary.verdict = {
   pidAliveWhileOpen: openSamples.every((row) => row.pidAlive === true),
   portOpenWhileOpen: openSamples.every((row) => row.tcp === 'open'),
   zeroRuntimeAfterClose: closedSamples.every((row) => row.stats.sessions === 0 && row.stats.timers === 0
-    && row.stats.listeners === 0 && row.stats.processes === 0 && row.stats.pending === 0),
+    && row.stats.listeners === 0 && row.stats.processes === 0 && row.stats.pending === 0
+    && row.stats.stranded === 0),
   pidGoneAfterClose: closedSamples.every((row) => row.pidAlive === false),
   portClosedAfterClose: closedSamples.every((row) => row.tcp !== 'open'),
 };

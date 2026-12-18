@@ -33,6 +33,7 @@ const MUTATIONS = [
   ['cpu1-claimed', (e) => { e.open.cpu1Examination = 'succeeded'; }],
   ['probe-no-resume', (e) => { e.run.resumed = false; }],
   ['close-resource-leak', (e) => { e.close.statsAfterClose.processes = 1; }],
+  ['close-stranded-leftover', (e) => { e.close.statsAfterClose.stranded = 1; }],
   ['close-pid-alive', (e) => { e.close.pidAliveAfterClose = true; }],
   ['close-port-listening', (e) => { e.close.tcpPortAfterClose = 'open'; }],
   ['close-occupancy-busy', (e) => { e.close.occupancy = 'busy'; }],
@@ -44,8 +45,14 @@ const MUTATIONS = [
     e.windowRequested = true;
     e.window = { status: 'failed', reason: 'mutated' };
   }],
-  ['window-no-operation-id', (e) => { e.window.operationIdVisible = false; }],
-  ['window-no-device', (e) => { e.window.showsOpenOcdDevice = false; }],
+  ['window-no-operation-id', (e) => {
+    e.windowRequested = true;
+    e.window = { status: 'ok', showsOpenOcdDevice: true, showsOpenOcdFeedback: true, screenshot: 'x.png', operationIdVisible: false };
+  }],
+  ['window-no-device', (e) => {
+    e.windowRequested = true;
+    e.window = { status: 'ok', showsOpenOcdDevice: false, showsOpenOcdFeedback: true, screenshot: 'x.png', operationIdVisible: true };
+  }],
   ['thirteen-product-tools', (e) => { e.publicFace.toolCount = 13; }],
   ['action-42', (e) => { e.publicFace.actionCount = 42; }],
   ['dev-mcp-two-tools', (e) => { e.mcp.toolCount = 2; }],
@@ -57,6 +64,13 @@ const MUTATIONS = [
   ['serial-endpoints-unified', (e) => { e.open.serialRelation.unified = true; }],
   ['simulated-evidence-mixed-in', (e) => { e.note = 'sim:debug'; }],
   ['cpu0-not-examined', (e) => { e.open.cpu0Examined = false; }],
+  ['startup-does-not-wait-exam', (e) => { e.open.startup.waitedForExam = false; }],
+  ['targets-before-examination', (e) => {
+    e.open.startupLogOrder.examBeforeTargets = false;
+    e.open.startupLogOrder.targetsBeforeExam = true;
+  }],
+  ['connection-halt-lost', (e) => { e.open.connectionEvidence.haltedDuringConnect = false; }],
+  ['connection-reset-cause-lost', (e) => { e.open.connectionEvidence.resetCause = null; }],
   ['real-tool-init-executed', (_e, real) => { real.executed = ['--version', 'init']; }],
   ['real-tool-version-mismatch', (_e, real) => { real.version.matchesExpected = false; }],
   ['real-tool-board-connected', (_e, real) => { real.boardConnected = true; }],

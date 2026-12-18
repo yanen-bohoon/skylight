@@ -140,6 +140,7 @@ export function createOpenOcdDebugService({
     ?? (toolPath === null ? null : openOcdScriptsDirFor(toolPath));
   const prefix = prefixArgsOf(env);
   const sessions = new Map();
+  const stranded = [];
   let opening = null;
   let sessionSequence = 0;
   let openSequence = 0;
@@ -284,6 +285,7 @@ export function createOpenOcdDebugService({
       haltedPc: openValue.haltedPc ?? null,
       tclPort: openValue.tclPort,
       pid: openValue.pid,
+      startup: openValue.startup === undefined || openValue.startup === null ? null : { ...openValue.startup },
       // 调试端点与串口端点分开登记；不把 COM19 或 PnP 线索并进来，也不声称统一。
       serialRelation: Object.freeze({
         unified: false,
@@ -370,17 +372,60 @@ export function createOpenOcdDebugService({
     });
   }
 
+  /**
+   * N3：open 失败时的清理结果必须检查。close 失败就把适配器留在 stranded 里，
+   * stats 仍能看见它的进程/监听/在途；后续 open 拒绝再起第二个，直到重启 Host。
+   */
+  async function cleanupOrStrand(adapter, reason, details = {}) {
+    const closed = await closeAdapter(adapter);
+    if (closed?.ok === false) {
+      stranded.push({
+        adapter,
+        reason: closed.reason ?? reason ?? 'close-failed',
+        at: now(),
+        ...details,
+      });
+      return { ok: false, reason: closed.reason ?? 'close-failed' };
+    }
+    return { ok: true };
+  }
+
+  function openFailure(result, operationId, cleanup, details = {}) {
+    if (cleanup?.ok !== false) return result;
+    return failure('device/outcome-unknown', 'OpenOCD 打开失败且清理未完成，需要重启 Host', {
+      details: {
+        ...details,
+        reason: 'open-failed-cleanup-failed',
+        cleanup: cleanup.reason ?? null,
+        restartRequired: true,
+        recovery: 'restart-host',
+        ...typeof operationId === 'string' && operationId !== '' ? { operationId } : {},
+      },
+    });
+  }
+
   async function openSession(ctx, scope, params) {
+    const operationId = typeof ctx?.operationId === 'string' && ctx.operationId !== '' ? ctx.operationId : null;
     const running = [...sessions.values()].filter((record) => record.session.state !== 'closed');
     if (opening !== null || running.length >= maxSessions) {
       return failure('device/busy', '已有活跃的真实调试会话', {
         details: { reason: opening !== null ? 'open-in-flight' : 'session-limit', maxSessions },
       });
     }
+    if (stranded.length > 0) {
+      return failure('device/busy', '上一次调试工具清理未完成，需要重启 Host 后再打开', {
+        details: {
+          reason: 'stranded-adapter',
+          count: stranded.length,
+          restartRequired: true,
+          recovery: 'restart-host',
+          ...operationId === null ? {} : { operationId },
+        },
+      });
+    }
     if (prefix.problem !== undefined) {
       return failure('device/unsupported', prefix.problem, { details: { reason: 'prefix-args-invalid' } });
     }
-    const operationId = typeof ctx?.operationId === 'string' && ctx.operationId !== '' ? ctx.operationId : null;
     if (adapterFactory === null) {
       if (toolPath === null || scriptsDir === null) {
         return failure('device/unsupported', 'OpenOCD 路径未配置', { details: { reason: 'debug-openocd-disabled' } });
@@ -412,8 +457,8 @@ export function createOpenOcdDebugService({
       });
     }
     if (adapter === null || typeof adapter.request !== 'function' || typeof adapter.close !== 'function') {
-      await closeAdapter(adapter);
-      return failure('device/unsupported', '调试适配器接口不完整', { details: { reason: 'adapter-invalid' } });
+      const cleanup = await cleanupOrStrand(adapter, 'adapter-invalid');
+      return openFailure(failure('device/unsupported', '调试适配器接口不完整', { details: { reason: 'adapter-invalid' } }), operationId, cleanup);
     }
     opening = adapter;
     let opened;
@@ -427,32 +472,27 @@ export function createOpenOcdDebugService({
         timeoutMs: openTimeoutMs,
       });
     } catch (error) {
-      await closeAdapter(adapter);
+      const cleanup = await cleanupOrStrand(adapter, 'adapter-threw');
       opening = null;
-      return failure('device/outcome-unknown', `OpenOCD 打开异常：${operationErrorMessage(error)}`, {
+      return openFailure(failure('device/outcome-unknown', `OpenOCD 打开异常：${operationErrorMessage(error)}`, {
         details: { reason: 'adapter-threw', cause: error instanceof Error ? error.name : 'unknown' },
-      });
+      }), operationId, cleanup);
     }
     if (opened === null || typeof opened !== 'object' || opened.ok !== true) {
       const result = opened !== null && typeof opened === 'object' && opened.ok === false
         ? withOperationId(opened, operationId)
         : failure('device/outcome-unknown', 'OpenOCD 打开没有返回结果信封', { details: { reason: 'adapter-shape' } });
-      const closed = await closeAdapter(adapter);
+      const cleanup = await cleanupOrStrand(adapter, 'open-failed');
       opening = null;
-      if (closed?.ok === false) {
-        return failure('device/outcome-unknown', 'OpenOCD 打开失败且清理未完成，需要重启 Host', {
-          details: { reason: 'open-failed-cleanup-failed', restartRequired: true, recovery: 'restart-host' },
-        });
-      }
-      return result;
+      return openFailure(result, operationId, cleanup);
     }
     const invalid = validateOpenValue(opened.value);
     if (invalid !== null) {
-      await closeAdapter(adapter);
+      const cleanup = await cleanupOrStrand(adapter, 'open-evidence-invalid');
       opening = null;
-      return failure('device/outcome-unknown', `OpenOCD 打开证据不完整（${invalid}）`, {
-        details: { reason: invalid, ...operationId === null ? {} : { operationId } },
-      });
+      return openFailure(failure('device/outcome-unknown', `OpenOCD 打开证据不完整（${invalid}）`, {
+        details: { reason: invalid },
+      }), operationId, cleanup, { invalid });
     }
     const openValue = opened.value;
     const mac = normalizeMac(openValue.mac);
@@ -460,17 +500,17 @@ export function createOpenOcdDebugService({
     try {
       registered = registerDevice(scope, openValue);
     } catch (error) {
-      await closeAdapter(adapter);
+      const cleanup = await cleanupOrStrand(adapter, 'device-register-failed');
       opening = null;
-      return failure(serviceErrorCode(error, 'device/outcome-unknown'), operationErrorMessage(error), {
+      return openFailure(failure(serviceErrorCode(error, 'device/outcome-unknown'), operationErrorMessage(error), {
         details: { ...errorDetails(error), reason: 'device-register-failed' },
-      });
+      }), operationId, cleanup);
     }
     if (registered.failure !== undefined) {
       clearAxes(scope, registered.failure.error?.details?.deviceId ?? `esp32s3:${mac}`, 'registration-failed');
-      await closeAdapter(adapter);
+      const cleanup = await cleanupOrStrand(adapter, 'registration-failed');
       opening = null;
-      return withOperationId(registered.failure, operationId);
+      return openFailure(withOperationId(registered.failure, operationId), operationId, cleanup);
     }
     const { deviceId, endpoint } = registered;
     try {
@@ -485,22 +525,22 @@ export function createOpenOcdDebugService({
       });
     } catch (error) {
       clearAxes(scope, deviceId, 'control-failed');
-      await closeAdapter(adapter);
+      const cleanup = await cleanupOrStrand(adapter, 'open-control-failed');
       opening = null;
-      return failure(serviceErrorCode(error, 'device/stale'), operationErrorMessage(error), {
+      return openFailure(failure(serviceErrorCode(error, 'device/stale'), operationErrorMessage(error), {
         details: { ...errorDetails(error), reason: 'open-control-failed' },
-      });
+      }), operationId, cleanup);
     }
     let run;
     try {
       run = devices.createRun({ scope, deviceId, bootEpoch: 0, startedAt: now(), now: now() });
     } catch (error) {
       clearAxes(scope, deviceId, 'run-create-failed');
-      await closeAdapter(adapter);
+      const cleanup = await cleanupOrStrand(adapter, 'run-create-failed');
       opening = null;
-      return failure(serviceErrorCode(error, 'device/run-create-failed'), operationErrorMessage(error), {
+      return openFailure(failure(serviceErrorCode(error, 'device/run-create-failed'), operationErrorMessage(error), {
         details: errorDetails(error),
-      });
+      }), operationId, cleanup);
     }
     const key = sessionKey(scope.projectKey, deviceId);
     const previous = sessions.get(key) ?? null;
@@ -527,11 +567,11 @@ export function createOpenOcdDebugService({
       } catch {
         // 收尾失败不改变"会话没有建立"的事实。
       }
-      await closeAdapter(adapter);
+      const cleanup = await cleanupOrStrand(adapter, 'session-create-failed');
       opening = null;
-      return failure('device/unsupported', `调试会话创建失败：${operationErrorMessage(error)}`, {
+      return openFailure(failure('device/unsupported', `调试会话创建失败：${operationErrorMessage(error)}`, {
         details: { reason: 'session-create-failed' },
-      });
+      }), operationId, cleanup);
     }
     const evidence = evidenceOf({ ...openValue, mac, deviceId });
     const diagnostics = typeof adapter.diagnostics === 'function' ? adapter.diagnostics() : null;
@@ -541,6 +581,15 @@ export function createOpenOcdDebugService({
       toolVersion: diagnostics.evidence?.toolVersion ?? null,
       args: Array.isArray(diagnostics.args) ? [...diagnostics.args] : [],
       source: DEBUG_OPENOCD_SOURCE,
+      startup: openValue.startup === undefined || openValue.startup === null ? null : { ...openValue.startup },
+      connectionEvidence: diagnostics.evidence === null || diagnostics.evidence === undefined ? null : {
+        cpu0Examined: diagnostics.evidence.cpu0Examined,
+        cpu1Examination: diagnostics.evidence.cpu1Examination,
+        haltedDuringConnect: diagnostics.evidence.haltedDuringConnect,
+        haltedPc: diagnostics.evidence.haltedPc,
+        resetCause: diagnostics.evidence.resetCause === null ? null : { ...diagnostics.evidence.resetCause },
+      },
+      logTail: typeof diagnostics.output?.stderr === 'string' ? diagnostics.output.stderr.slice(-4096) : '',
     };
     sessions.set(key, {
       session,
@@ -803,8 +852,12 @@ export function createOpenOcdDebugService({
     const all = [...sessions.values()];
     const each = all.map((record) => record.session.stats());
     const openingStats = opening !== null && typeof opening.stats === 'function' ? opening.stats() : null;
+    const strandedStats = stranded
+      .map((entry) => (typeof entry.adapter?.stats === 'function' ? entry.adapter.stats() : null))
+      .filter((item) => item !== null && typeof item === 'object');
     const sum = (key) => each.reduce((total, item) => total + (Number.isInteger(item[key]) ? item[key] : 0), 0)
-      + (openingStats !== null && Number.isInteger(openingStats[key]) ? openingStats[key] : 0);
+      + (openingStats !== null && Number.isInteger(openingStats[key]) ? openingStats[key] : 0)
+      + strandedStats.reduce((total, item) => total + (Number.isInteger(item[key]) ? item[key] : 0), 0);
     return {
       enabled: active,
       gate: active ? 'enabled' : (gateProblem ?? 'disabled'),
@@ -816,6 +869,7 @@ export function createOpenOcdDebugService({
       pending: sum('pending'),
       opening: opening !== null,
       isolated: all.filter((record) => record.session.state === 'isolated').length,
+      stranded: stranded.length,
     };
   }
 
@@ -825,6 +879,8 @@ export function createOpenOcdDebugService({
     const adapters = new Set(all.map((record) => record.adapter));
     if (opening !== null) adapters.add(opening);
     opening = null;
+    for (const entry of stranded) adapters.add(entry.adapter);
+    stranded.length = 0;
     await Promise.all(all.map(async (record) => {
       const summary = record.session.summary();
       const closed = record.session.state !== 'closed'
