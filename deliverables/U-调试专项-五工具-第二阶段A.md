@@ -3,7 +3,7 @@
 - 日期：2026-12-18
 - 分支：`yanen-bohoon/debug-product`
 - 工作区：`C:/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0`
-- 基线：第一阶段 `f58c926`；WIP checkpoint `3455bf8`；最终 HEAD 见最终汇报
+- 基线：第一阶段 `f58c926`；WIP checkpoint `3455bf8`；实现提交 `9048774`；最终 HEAD 见最终汇报
 - 性质：真实 ESP32-S3（COM19，MAC `CC:68:C7:8D:B4:0C`）+ 真实 ESP-IDF OpenOCD（`v0.12.0-esp32-20240318`，SHA256 `46ffe44c…d14d878`）。未刷写/擦除/写内存/改驱动/eFuse/安全配置；不碰稳定版/G030/其他工作区；未 push/合 main/打包/安装。
 - 一句话：**Phase 2A 真实 S3 核心路径全部检查通过**（run-final3 69/69 checks，0 失败）；A2–A4/A7–A8 的真实/模拟边界、12 KB 与 §8 决策见下。trace 真实源与 experiment 运行器仍留 2B，未改其契约。
 
