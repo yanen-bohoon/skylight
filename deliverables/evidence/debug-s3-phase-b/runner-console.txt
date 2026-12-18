@@ -1,0 +1,13 @@
+[S3-B] isolated home: C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-gC7oLV
+[S3-B] preflight: tool hash/version/scripts
+[S3-B] preflight: isolation gate
+[S3-B] preflight: PnP
+[S3-B] preflight: processes
+[S3-B] preflight: serial COM19 before OpenOCD
+[S3-B] preflight passed
+[S3-B] starting isolated host (real OpenOCD enabled)
+[S3-B] starting isolated dev MCP
+[S3-B] open via dev MCP (op-d4-real-open)
+[S3-B] STOPPED: MCP open failed: {"operationId":"op-d4-real-open","tool":"debug","action":"debug.openocd","result":{"ok":false,"error":{"code":"device/outcome-unknown","message":"OpenOCD 响应无法识别","details":{"reason":"tcl-unexpected-response","response":"can't read \"__skylight_ret\": no such variable","operationId":"op-d4-real-open"}}}}
+[S3-B] post: reopening COM19
+{"e2ePass":false,"stopReason":"MCP open failed: {\"operationId\":\"op-d4-real-open\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":false,\"error\":{\"code\":\"device/outcome-unknown\",\"message\":\"OpenOCD 响应无法识别\",\"details\":{\"reason\":\"tcl-unexpected-response\",\"response\":\"can't read \\\"__skylight_ret\\\": no such variable\",\"operationId\":\"op-d4-real-open\"}}}}","flags":{"realOpenOcdExecuted":false,"boardConnected":false,"realDeviceVerified":false,"fakeToolUsed":false},"serial":{"pre":null,"post":{"file":"serial-post.txt","opened":true,"openFailed":0,"rxReady":3,"disconnected":0,"bootLoaderLines":0,"bytes":388,"note":"关闭 OpenOCD 后重开 COM19 捕获 RX ready；不刷写、不 reset。"}},"resources":{"openSamplePresent":false,"closedSamplePresent":false,"exactlyOneProcessWhileOpen":true,"listenerLoopbackOnly":true,"tcpPortOpenWhileOpen":true,"fixedPortsClosed":true,"zeroRuntimeAfterClose":true,"pidGoneAfterClose":true,"portClosedAfterClose":true,"noOpenOcdAfterClose":true},"evidence":"C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-s3-phase-b\\s3-e2e.json"}

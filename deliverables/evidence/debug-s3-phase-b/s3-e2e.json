@@ -1,0 +1,408 @@
+{
+  "schema": "skylight-debug-s3-phase-b-e2e/1",
+  "phase": "B",
+  "generatedAt": "2026-12-18T13:15:41.742Z",
+  "platform": "win32",
+  "node": "v24.15.0",
+  "workspace": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0",
+  "tool": {
+    "kind": "real-openocd",
+    "command": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+    "scriptsDir": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+    "expectedVersion": "v0.12.0-esp32-20240318",
+    "expectedBytes": 4131328,
+    "expectedSha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878",
+    "realOpenOcdExecuted": false,
+    "boardConnected": false,
+    "realDeviceVerified": false,
+    "note": "Phase B 使用真实 ESP-IDF OpenOCD + 真实 USB-JTAG 探针/板；不设 SKYLIGHT_OPENOCD_PREFIX_ARGS。",
+    "bytes": 4131328,
+    "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878",
+    "version": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)"
+  },
+  "windowRequested": true,
+  "preflight": {
+    "at": "2026-12-18T13:16:11.431Z",
+    "tool": {
+      "command": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+      "exists": true,
+      "bytes": 4131328,
+      "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878",
+      "version": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)",
+      "versionOk": true,
+      "versionMatches": true,
+      "scriptsDir": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+      "scripts": [
+        {
+          "relative": "board/esp32s3-builtin.cfg",
+          "exists": true,
+          "bytes": 411,
+          "sha256": "62f5bb4f81cf28455bab48d158227c3f4f280dcaab0838e0472c4249e7696611",
+          "expected": {
+            "bytes": 411,
+            "sha256": "62f5bb4f81cf28455bab48d158227c3f4f280dcaab0838e0472c4249e7696611"
+          },
+          "match": true
+        },
+        {
+          "relative": "interface/esp_usb_jtag.cfg",
+          "exists": true,
+          "bytes": 213,
+          "sha256": "3e67427070e6cc2b8a66db24f9e1b4aa871de2df6f6bb6ea0471fbe922fcd645",
+          "expected": {
+            "bytes": 213,
+            "sha256": "3e67427070e6cc2b8a66db24f9e1b4aa871de2df6f6bb6ea0471fbe922fcd645"
+          },
+          "match": true
+        },
+        {
+          "relative": "target/esp32s3.cfg",
+          "exists": true,
+          "bytes": 2105,
+          "sha256": "e0fdfb026acd3153e7a323110ec50acb9bfed420317bd58cc21418cc6757c385",
+          "expected": {
+            "bytes": 2105,
+            "sha256": "e0fdfb026acd3153e7a323110ec50acb9bfed420317bd58cc21418cc6757c385"
+          },
+          "match": true
+        },
+        {
+          "relative": "target/esp_common.cfg",
+          "exists": true,
+          "bytes": 16880,
+          "sha256": "1602a5b9dc1c32bf155b6fd356e93b104dbf19ad58c07a226131cf191e758451",
+          "expected": {
+            "bytes": 16880,
+            "sha256": "1602a5b9dc1c32bf155b6fd356e93b104dbf19ad58c07a226131cf191e758451"
+          },
+          "match": true
+        },
+        {
+          "relative": "target/xtensa-core-esp32s3.cfg",
+          "exists": true,
+          "bytes": 8143,
+          "sha256": "dd8efa7799d0523073acc4b7ee8ad65624627912e3b26cf942a2e912f9a6962c",
+          "expected": {
+            "bytes": 8143,
+            "sha256": "dd8efa7799d0523073acc4b7ee8ad65624627912e3b26cf942a2e912f9a6962c"
+          },
+          "match": true
+        }
+      ],
+      "versionExit": 0,
+      "hashMatch": true,
+      "scriptsMatch": true
+    },
+    "isolation": {
+      "SKYLIGHT_HOME": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-gC7oLV",
+      "SKYLIGHT_DEBUG_OPENOCD": "1",
+      "SKYLIGHT_OPENOCD_PATH": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+      "SKYLIGHT_OPENOCD_SCRIPTS": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+      "SKYLIGHT_OPENOCD_PREFIX_ARGS": null,
+      "SKYLIGHT_DEBUG_SIM": null,
+      "HOME": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-gC7oLV",
+      "APPDATA": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-gC7oLV\\appdata",
+      "LOCALAPPDATA": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-gC7oLV\\localappdata",
+      "TEMP": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-gC7oLV\\tmp",
+      "IO_WORKBENCH_SHELL_SPAWN": "never",
+      "gateProblem": null,
+      "enabled": true,
+      "homeIsRealUserRoot": false
+    },
+    "pnp": {
+      "timestamp": "2026-12-18T13:15:42.2399513Z",
+      "devices": [
+        {
+          "instanceId": "USB\\VID_303A&PID_1001&MI_02\\7&2A87C208&0&0002",
+          "status": "OK",
+          "class": "USBDevice",
+          "friendlyName": "USB JTAG/serial debug unit",
+          "problem": "CM_PROB_NONE",
+          "service": "WinUSB",
+          "present": true,
+          "DEVPKEY_Device_DriverInfPath": "oem37.inf",
+          "DEVPKEY_Device_DriverProvider": "libwdi",
+          "DEVPKEY_Device_DriverVersion": "6.1.7600.16386",
+          "DEVPKEY_Device_DriverDesc": "USB JTAG debug unit"
+        },
+        {
+          "instanceId": "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C",
+          "status": "OK",
+          "class": "USB",
+          "friendlyName": "USB Composite Device",
+          "problem": "CM_PROB_NONE",
+          "service": "usbccgp",
+          "present": true,
+          "DEVPKEY_Device_DriverInfPath": "usb.inf",
+          "DEVPKEY_Device_DriverProvider": "Microsoft",
+          "DEVPKEY_Device_DriverVersion": "10.0.19041.6456",
+          "DEVPKEY_Device_DriverDesc": "USB Composite Device"
+        },
+        {
+          "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+          "status": "OK",
+          "class": "Ports",
+          "friendlyName": "USB 串行设备 (COM19)",
+          "problem": "CM_PROB_NONE",
+          "service": "usbser",
+          "present": true,
+          "DEVPKEY_Device_DriverInfPath": "usbser.inf",
+          "DEVPKEY_Device_DriverProvider": "Microsoft",
+          "DEVPKEY_Device_DriverVersion": "10.0.19041.3636",
+          "DEVPKEY_Device_DriverDesc": "USB 串行设备"
+        }
+      ],
+      "com19": [
+        {
+          "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+          "status": "OK",
+          "present": true,
+          "problem": "CM_PROB_NONE",
+          "service": "usbser",
+          "friendlyName": "USB 串行设备 (COM19)"
+        }
+      ],
+      "fixedPortListeners": []
+    },
+    "processes": {
+      "timestamp": "2026-12-18T13:16:03.8864027Z",
+      "targetPid": 0,
+      "openocd": [],
+      "electron": [],
+      "skylight": [],
+      "listeners": [],
+      "fixedPortListeners": []
+    },
+    "serial": {
+      "file": "serial-pre.txt",
+      "opened": true,
+      "openFailed": 0,
+      "rxReady": 2,
+      "disconnected": 0,
+      "bootLoaderLines": 0,
+      "note": "OpenOCD 前打开/关闭 COM19；打开成功证明当时没有其他进程持有该端口。"
+    },
+    "passed": true
+  },
+  "open": {
+    "operationId": "op-d4-real-open",
+    "result": {
+      "ok": false,
+      "error": {
+        "code": "device/outcome-unknown",
+        "message": "OpenOCD 响应无法识别",
+        "details": {
+          "reason": "tcl-unexpected-response",
+          "response": "can't read \"__skylight_ret\": no such variable",
+          "operationId": "op-d4-real-open"
+        }
+      }
+    }
+  },
+  "stateAfterOpen": null,
+  "run": null,
+  "stateAfterRun": null,
+  "read": null,
+  "window": null,
+  "close": null,
+  "crossSurface": null,
+  "serial": {
+    "pre": null,
+    "post": {
+      "file": "serial-post.txt",
+      "opened": true,
+      "openFailed": 0,
+      "rxReady": 3,
+      "disconnected": 0,
+      "bootLoaderLines": 0,
+      "bytes": 388,
+      "note": "关闭 OpenOCD 后重开 COM19 捕获 RX ready；不刷写、不 reset。"
+    }
+  },
+  "resources": {
+    "samples": [
+      {
+        "seq": 1,
+        "at": "2026-12-18T13:16:13.807Z",
+        "phase": "host-only-before-open",
+        "serviceStats": {
+          "source": "openocd",
+          "simulated": false,
+          "enabled": true,
+          "gate": "enabled",
+          "sessions": 0,
+          "totalSessions": 0,
+          "timers": 0,
+          "listeners": 0,
+          "processes": 0,
+          "pending": 0,
+          "opening": false,
+          "isolated": 0,
+          "stranded": 0
+        },
+        "os": {
+          "timestamp": "2026-12-18T13:16:13.6888782Z",
+          "targetPid": 0,
+          "openocd": [],
+          "electron": [],
+          "skylight": [],
+          "listeners": [],
+          "fixedPortListeners": []
+        },
+        "pid": null,
+        "pidAlive": null,
+        "tcp": null
+      }
+    ],
+    "summary": {
+      "openSamplePresent": false,
+      "closedSamplePresent": false,
+      "exactlyOneProcessWhileOpen": true,
+      "listenerLoopbackOnly": true,
+      "tcpPortOpenWhileOpen": true,
+      "fixedPortsClosed": true,
+      "zeroRuntimeAfterClose": true,
+      "pidGoneAfterClose": true,
+      "portClosedAfterClose": true,
+      "noOpenOcdAfterClose": true
+    }
+  },
+  "pnpPost": {
+    "timestamp": "2026-12-18T13:16:31.6402067Z",
+    "devices": [
+      {
+        "instanceId": "USB\\VID_303A&PID_1001&MI_02\\7&2A87C208&0&0002",
+        "status": "OK",
+        "class": "USBDevice",
+        "friendlyName": "USB JTAG/serial debug unit",
+        "problem": "CM_PROB_NONE",
+        "service": "WinUSB",
+        "present": true,
+        "DEVPKEY_Device_DriverInfPath": "oem37.inf",
+        "DEVPKEY_Device_DriverProvider": "libwdi",
+        "DEVPKEY_Device_DriverVersion": "6.1.7600.16386",
+        "DEVPKEY_Device_DriverDesc": "USB JTAG debug unit"
+      },
+      {
+        "instanceId": "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C",
+        "status": "OK",
+        "class": "USB",
+        "friendlyName": "USB Composite Device",
+        "problem": "CM_PROB_NONE",
+        "service": "usbccgp",
+        "present": true,
+        "DEVPKEY_Device_DriverInfPath": "usb.inf",
+        "DEVPKEY_Device_DriverProvider": "Microsoft",
+        "DEVPKEY_Device_DriverVersion": "10.0.19041.6456",
+        "DEVPKEY_Device_DriverDesc": "USB Composite Device"
+      },
+      {
+        "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+        "status": "OK",
+        "class": "Ports",
+        "friendlyName": "USB 串行设备 (COM19)",
+        "problem": "CM_PROB_NONE",
+        "service": "usbser",
+        "present": true,
+        "DEVPKEY_Device_DriverInfPath": "usbser.inf",
+        "DEVPKEY_Device_DriverProvider": "Microsoft",
+        "DEVPKEY_Device_DriverVersion": "10.0.19041.3636",
+        "DEVPKEY_Device_DriverDesc": "USB 串行设备"
+      }
+    ],
+    "com19": [
+      {
+        "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+        "status": "OK",
+        "present": true,
+        "problem": "CM_PROB_NONE",
+        "service": "usbser",
+        "friendlyName": "USB 串行设备 (COM19)"
+      }
+    ],
+    "fixedPortListeners": []
+  },
+  "processesPost": {
+    "timestamp": "2026-12-18T13:16:18.5712866Z",
+    "targetPid": 0,
+    "openocd": [],
+    "electron": [],
+    "skylight": [],
+    "listeners": [],
+    "fixedPortListeners": []
+  },
+  "host": {
+    "pid": 47656,
+    "discoveryFile": "host-47656-nmuvpr8w.json",
+    "url": "http://127.0.0.1:63885",
+    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-gC7oLV",
+    "realTool": true,
+    "tokenStored": false
+  },
+  "hostExit": {
+    "exit": 0,
+    "shutdown": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "value": {
+          "accepted": true,
+          "total": 0
+        }
+      }
+    },
+    "killed": false
+  },
+  "mcp": {
+    "serverName": "skylight-debug-openocd-dev-mcp",
+    "serverVersion": "0.0.0-dev",
+    "toolCount": 1,
+    "toolNames": [
+      "debug"
+    ],
+    "action": "debug.openocd",
+    "gate": "SKYLIGHT_DEBUG_OPENOCD=1 && isolated SKYLIGHT_HOME && explicit SKYLIGHT_OPENOCD_PATH",
+    "notProductSurface": "stdio dev server under scripts/debug-d4; host/mcp-face.js TOOLS/ACTION_LIST unchanged",
+    "stderr": "",
+    "exit": {
+      "code": null,
+      "signal": "SIGTERM",
+      "stderr": ""
+    }
+  },
+  "e2ePass": false,
+  "stopReason": "MCP open failed: {\"operationId\":\"op-d4-real-open\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":false,\"error\":{\"code\":\"device/outcome-unknown\",\"message\":\"OpenOCD 响应无法识别\",\"details\":{\"reason\":\"tcl-unexpected-response\",\"response\":\"can't read \\\"__skylight_ret\\\": no such variable\",\"operationId\":\"op-d4-real-open\"}}}}",
+  "logs": "[S3-B] isolated home: C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-gC7oLV\n[S3-B] preflight: tool hash/version/scripts\n[S3-B] preflight: isolation gate\n[S3-B] preflight: PnP\n[S3-B] preflight: processes\n[S3-B] preflight: serial COM19 before OpenOCD\n[S3-B] preflight passed\n[S3-B] starting isolated host (real OpenOCD enabled)\n[S3-B] starting isolated dev MCP\n[S3-B] open via dev MCP (op-d4-real-open)\n[S3-B] STOPPED: MCP open failed: {\"operationId\":\"op-d4-real-open\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":false,\"error\":{\"code\":\"device/outcome-unknown\",\"message\":\"OpenOCD 响应无法识别\",\"details\":{\"reason\":\"tcl-unexpected-response\",\"response\":\"can't read \\\"__skylight_ret\\\": no such variable\",\"operationId\":\"op-d4-real-open\"}}}}\n[S3-B] post: reopening COM19",
+  "flags": {
+    "realOpenOcdExecuted": false,
+    "boardConnected": false,
+    "realDeviceVerified": false,
+    "fakeToolUsed": false
+  },
+  "isolatedHome": {
+    "path": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-gC7oLV",
+    "createdAt": "2026-12-18T13:15:41.745Z",
+    "removedAt": "2026-12-18T13:16:50.873Z"
+  },
+  "hostLogs": {
+    "stdout": "",
+    "stderr": ""
+  },
+  "cleanup": {
+    "openocdAfterHostExit": [],
+    "ownOpenocdKilled": [],
+    "note": "只按记录 pid 或父进程 pid 回收；不按映像名扫、不杀未知进程。"
+  },
+  "postChecks": {
+    "com19Present": true,
+    "compositeOk": true,
+    "openocdProcesses": [],
+    "electronProcesses": [],
+    "fixedPortListeners": []
+  },
+  "e2eFailureReasons": [
+    "stop: MCP open failed: {\"operationId\":\"op-d4-real-open\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":false,\"error\":{\"code\":\"device/outcome-unknown\",\"message\":\"OpenOCD 响应无法识别\",\"details\":{\"reason\":\"tcl-unexpected-response\",\"response\":\"can't read \\\"__skylight_ret\\\": no such variable\",\"operationId\":\"op-d4-real-open\"}}}}",
+    "resource gates: openSamplePresent,closedSamplePresent"
+  ],
+  "finishedAt": "2026-12-18T13:16:50.862Z"
+}

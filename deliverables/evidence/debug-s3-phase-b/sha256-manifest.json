@@ -1,0 +1,109 @@
+{
+  "schema": "skylight-runtime-retest-sha256/1",
+  "generatedAt": "2026-12-18T13:21:39.442Z",
+  "root": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-s3-phase-b",
+  "fileCount": 20,
+  "totalBytes": 43333,
+  "files": [
+    {
+      "path": "derived-assessment.json",
+      "bytes": 4667,
+      "sha256": "bd2fc2a03c71f9386c8070098c1c92bad4ad9468557c80955dd7ecaba23af872"
+    },
+    {
+      "path": "dev-mcp-stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "encoding-guard.txt",
+      "bytes": 659,
+      "sha256": "e458d81fdfa2de584bb4be8e089980a743b38567fc98c0c0885aa8316b5dace8"
+    },
+    {
+      "path": "final-residue-check.txt",
+      "bytes": 323,
+      "sha256": "09918e4bab9cf5306db71bb736a33ab3ddb7e3287e6dd9b49b80271e305de48d"
+    },
+    {
+      "path": "host-stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "host-stdout.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "mcp-exchange.json",
+      "bytes": 5557,
+      "sha256": "efbc8608f280e9d05762b3d4b101562d74cf099a70862dedbf30d5ce0da0791f"
+    },
+    {
+      "path": "pnp-post.txt",
+      "bytes": 1486,
+      "sha256": "e4a5e5a3f9b0930987255e225ea60eeaf5064f3d626aa8f319b2da4d5bf8fb27"
+    },
+    {
+      "path": "pnp-preflight.txt",
+      "bytes": 1486,
+      "sha256": "fa495113e33563f34fe5923ab6def6ba0984859b4b568b69ea97295a24f82090"
+    },
+    {
+      "path": "port-process-sampling.ndjson",
+      "bytes": 466,
+      "sha256": "62ae6c9ffe04238030e43f3ddc1105a2e8d93586a8eb59b84f62b9b01f7319ea"
+    },
+    {
+      "path": "processes-preflight.txt",
+      "bytes": 140,
+      "sha256": "d571049ba0c852b69d5676a545ce5271b21fa44ad7a396c26e634c3e30a0fa41"
+    },
+    {
+      "path": "real-tool-check-stdout.txt",
+      "bytes": 226,
+      "sha256": "c703c5f96ebd58287ba33c4b17b9ca66dc07d63a5063d929a4bca7fe4884c89f"
+    },
+    {
+      "path": "real-tool-check.json",
+      "bytes": 2462,
+      "sha256": "0be3d0afcd8e7352e5a62b5ed34bdffc5ff077c542f144ab77546ddb4ed12603"
+    },
+    {
+      "path": "resource-sampling.json",
+      "bytes": 1251,
+      "sha256": "7fc624765763bd9a091a514285e25347cedf217ef2fc977c09cd91575743e130"
+    },
+    {
+      "path": "runner-console.txt",
+      "bytes": 1974,
+      "sha256": "f05f2f2262fec801f6aced221fd1c4f53ae1c5453b29a5cae0412b14671b7281"
+    },
+    {
+      "path": "s3-e2e.json",
+      "bytes": 15075,
+      "sha256": "e30b31868cd5a76dfa238a8ad4da2b5d71dbcff48716c2fd058a13f3e4e21543"
+    },
+    {
+      "path": "s3-e2e.log",
+      "bytes": 795,
+      "sha256": "30b2a67b410ab6c5930ef42f29559e70027bfa538a50597a94ec3625eb7989f9"
+    },
+    {
+      "path": "serial-post.txt",
+      "bytes": 386,
+      "sha256": "c9a8ea3439dad342fbeddd550cf3e82d74d7b52af89ea5da4589027963daf1f1"
+    },
+    {
+      "path": "serial-pre.txt",
+      "bytes": 290,
+      "sha256": "bf49657194c3f9d8a9d9f5a7d76ac2a138e6de15e2494091d5be37ecef50b81c"
+    },
+    {
+      "path": "targeted-tests.txt",
+      "bytes": 6090,
+      "sha256": "56bb186ba347166a403f6a1021559d4a4e7ecf364a05ffb0f0a074d53f811ca1"
+    }
+  ]
+}
