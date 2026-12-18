@@ -415,11 +415,10 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_experiment',
-    description: 'Experiment plan. plan normalizes trigger/collect/compare/repeat/timeout and returns '
-      + 'fingerprint and expiry; it rejects scripts, recursion and capture/snapshot without '
-      + 'grantRef action=capture. 6 events form 5 intervals; gaps invalid, no samples never pass, timeout keeps '
-      + 'samples, clock host-observed. start needs grantRef action=experiment (plus capture when planned) and '
-      + 'validates plan/generation; live runtime unsupported. Example: '
+    description: 'Plan normalizes trigger/collect/compare/repeat/timeout; returns fingerprint/expiry; rejects '
+      + 'scripts/recursion and capture without grantRef action=capture. 6 events form 5 intervals; gaps invalid, no samples never pass, timeout keeps '
+      + 'samples, clock host-observed. start needs grantRef action=experiment (+capture); validates '
+      + 'plan/generation; live runtime records intervals; capture collect unsupported. Example: '
       + 'debug_experiment({project:"demo",action:"plan",sessionId:"dbg-1",'
       + 'trigger:{source:"serial_event",streamRef:"s1"},collect:[{kind:"event_interval_ms"}],'
       + 'compare:{metric:"event_interval_ms",op:"gt",threshold:2000}}) → {ok,planId,fingerprint}.',

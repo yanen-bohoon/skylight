@@ -1,5 +1,5 @@
-tools=17 bytes=12236 limit=12288 margin=52 baseline=11791 delta=+445
-longest=debug_experiment:670 chars
+tools=17 bytes=12214 limit=12288 margin=74 baseline=11791 delta=+423
+longest=debug_experiment:648 chars
 serial_status	desc=120	schema=141	total=263
 serial_list	desc=104	schema=139	total=245
 serial_open	desc=240	schema=459	total=701
@@ -16,4 +16,4 @@ debug_session	desc=432	schema=557	total=991
 debug_inspect	desc=482	schema=382	total=866
 debug_control	desc=593	schema=962	total=1557
 debug_trace	desc=533	schema=611	total=1146
-debug_experiment	desc=670	schema=594	total=1266
+debug_experiment	desc=648	schema=594	total=1244

@@ -914,3 +914,191 @@ async function until(predicate, label, timeoutMs = 3000) {
   }
   throw new Error(`timeout waiting for ${label}`);
 }
+
+test('A5 trace: capacity 4 with 6 events retains 4 and reports 2 overwritten; two readers; stop/read; source lost', async () => {
+  const listeners = new Map();
+  const serial = {
+    listSessions: ({ scope }) => (scope.projectKey === PROJECT ? [{ id: 'serial-1' }] : []),
+    subscribe: (id, listener, { scope }) => {
+      assert.equal(scope.projectKey, PROJECT);
+      listeners.set(id, listener);
+      return () => listeners.delete(id);
+    },
+  };
+  const { debugTools, call } = makeHarness({ serial });
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const started = await call('debug.trace', {
+    action: 'start', sessionId, generation, requestId: 'a5-trace-1', source: 'serial_event', streamRef: 'serial-1',
+    maxEvents: 4, durationMs: 60_000, filter: { contains: 'RX' },
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  const listener = listeners.get('serial-1');
+  for (let index = 1; index <= 6; index += 1) {
+    listener({ type: 'data', lines: [{ text: `RX ${index}`, hostTime: T0 + index * 1000, seq: index }] });
+  }
+  const readA = await call('debug.trace', { action: 'read', traceId: started.value.traceId, after: 0, limit: 128 });
+  assert.equal(readA.ok, true);
+  assert.equal(readA.value.events.length, 4);
+  assert.equal(readA.value.lost.bufferOverwrite, 2);
+  assert.deepEqual(readA.value.gaps, [{ from: 1, to: 2, reason: 'buffer-overwrite' }]);
+  assert.deepEqual(readA.value.events.map((event) => event.seq), [3, 4, 5, 6]);
+  const readB = await call('debug.trace', { action: 'read', traceId: started.value.traceId, after: 3, limit: 128 });
+  assert.deepEqual(readB.value.events.map((event) => event.seq), [4, 5, 6], '第二个读者从自己的游标读取');
+  const stopped = await call('debug.trace', { action: 'stop', traceId: started.value.traceId });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.value.state, 'stopped');
+  const afterStop = await call('debug.trace', { action: 'read', traceId: started.value.traceId, after: 0, limit: 128 });
+  assert.equal(afterStop.value.events.length, 4, '停后回读保留期记录');
+  const stoppedAgain = await call('debug.trace', { action: 'stop', traceId: started.value.traceId });
+  assert.equal(stoppedAgain.value.alreadyStopped, true);
+
+  const lostStart = await call('debug.trace', {
+    action: 'start', sessionId, generation, requestId: 'a5-trace-lost', source: 'serial_event', streamRef: 'serial-1',
+    maxEvents: 4, durationMs: 60_000,
+  });
+  assert.equal(lostStart.ok, true, JSON.stringify(lostStart));
+  const lostListener = listeners.get('serial-1');
+  lostListener({ type: 'data', lines: [{ text: 'RX before lost', hostTime: T0 + 100, seq: 1 }] });
+  lostListener({ type: 'state', state: 'error', code: 'device/lost' });
+  const lostStatus = await call('debug.trace', { action: 'status', traceId: lostStart.value.traceId });
+  assert.equal(lostStatus.value.state, 'stopped');
+  assert.equal(lostStatus.value.stopReason, 'source-lost');
+  assert.equal(lostStatus.value.lost.sourceLost, true);
+  const rtt = await call('debug.trace', {
+    action: 'start', sessionId, generation, requestId: 'a5-rtt', source: 'rtt', streamRef: 'serial-1',
+  });
+  assert.equal(rtt.ok, false);
+  assert.equal(rtt.error.code, 'unsupported');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+});
+
+function experimentHarness() {
+  const listeners = new Map();
+  const serial = {
+    listSessions: ({ scope }) => (scope.projectKey === PROJECT ? [{ id: 'serial-1' }] : []),
+    subscribe: (id, listener, { scope }) => {
+      assert.equal(scope.projectKey, PROJECT);
+      listeners.set(id, listener);
+      return () => listeners.delete(id);
+    },
+  };
+  return { serial, listeners };
+}
+
+test('A6 experiment: 6 events -> 5 intervals mean 1300, only third 2500 abnormal; context and result', async () => {
+  const { serial, listeners } = experimentHarness();
+  const { debugTools, call } = makeHarness({ serial });
+  const open = await call('debug.session', OPEN_ARGS);
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const plan = await call('debug.experiment', {
+    action: 'plan', sessionId, generation,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX ready', gapThresholdMs: 3000 },
+    collect: [{ kind: 'event_interval_ms' }],
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 5, timeoutMs: 30_000,
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  const started = await call('debug.experiment', {
+    action: 'start', planId: plan.value.planId, sessionId, generation,
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.value.state, 'armed');
+  assert.equal(started.value.requiredEvents, 6);
+  const listener = listeners.get('serial-1');
+  for (const [index, hostTime] of [0, 1000, 2000, 4500, 5500, 6500].entries()) {
+    listener({ type: 'data', lines: [{ text: 'RX ready', hostTime: T0 + hostTime, seq: index + 1 }] });
+  }
+  const status = await call('debug.experiment', { action: 'status', planId: plan.value.planId });
+  assert.equal(status.value.state, 'completed');
+  const result = await call('debug.experiment', { action: 'result', planId: plan.value.planId });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.value.result.counts.events, 6);
+  assert.equal(result.value.result.counts.valid, 5);
+  assert.equal(result.value.result.stats.meanMs, 1300);
+  assert.equal(result.value.result.counts.abnormal, 1);
+  assert.equal(result.value.result.abnormal[0].index, 3);
+  assert.equal(result.value.result.abnormal[0].deltaMs, 2500);
+  assert.equal(result.value.result.pass, false);
+  assert.equal(result.value.result.clock, 'host-observed');
+  assert.ok(typeof result.value.result.context.runId === 'string');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+});
+
+test('A6 experiment: gap invalid, zero samples timeout retains events, cancel stops next round', async () => {
+  const { serial, listeners } = experimentHarness();
+  const { debugTools, call } = makeHarness({ serial });
+  const open = await call('debug.session', OPEN_ARGS);
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const plan = await call('debug.experiment', {
+    action: 'plan', sessionId, generation,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX', gapThresholdMs: 1000 },
+    collect: [{ kind: 'event_interval_ms' }],
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 2, timeoutMs: 30_000, onGap: 'invalidate',
+  });
+  const start = await call('debug.experiment', { action: 'start', planId: plan.value.planId, sessionId, generation });
+  assert.equal(start.ok, true, JSON.stringify(start));
+  const listener = listeners.get('serial-1');
+  listener({ type: 'data', lines: [{ text: 'RX', hostTime: T0, seq: 1 }] });
+  listener({ type: 'data', lines: [{ text: 'RX', hostTime: T0 + 1000, seq: 2 }] });
+  listener({ type: 'data', lines: [{ text: 'RX', hostTime: T0 + 5000, seq: 4 }] });
+  const result = await call('debug.experiment', { action: 'result', planId: plan.value.planId });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.value.result.counts.valid, 1);
+  assert.equal(result.value.result.counts.invalid, 1);
+  assert.equal(result.value.result.invalid[0].invalidReason, 'sequence-gap');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+
+  const zero = experimentHarness();
+  const zeroHarness = makeHarness({ serial: zero.serial });
+  const zeroOpen = await zeroHarness.call('debug.session', OPEN_ARGS);
+  const zeroSession = zeroOpen.value.session.sessionId;
+  const zeroGeneration = zeroOpen.value.session.generation;
+  const zeroPlan = await zeroHarness.call('debug.experiment', {
+    action: 'plan', sessionId: zeroSession, generation: zeroGeneration,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'NEVER' },
+    collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 1, timeoutMs: 1000,
+  });
+  const zeroStart = await zeroHarness.call('debug.experiment', { action: 'start', planId: zeroPlan.value.planId, sessionId: zeroSession, generation: zeroGeneration });
+  assert.equal(zeroStart.ok, true, JSON.stringify(zeroStart));
+  await new Promise((done) => { setTimeout(done, 1150); });
+  const timed = await zeroHarness.call('debug.experiment', { action: 'status', planId: zeroPlan.value.planId });
+  assert.equal(timed.value.state, 'timed_out');
+  const zeroResult = await zeroHarness.call('debug.experiment', { action: 'result', planId: zeroPlan.value.planId });
+  assert.equal(zeroResult.value.result.verdict, 'no_samples');
+  assert.equal(zeroResult.value.result.pass, false);
+  await zeroHarness.call('debug.session', { action: 'close', sessionId: zeroSession, generation: zeroGeneration });
+  await zeroHarness.debugTools.dispose();
+
+  const cancel = experimentHarness();
+  const cancelHarness = makeHarness({ serial: cancel.serial });
+  const cancelOpen = await cancelHarness.call('debug.session', OPEN_ARGS);
+  const cancelSession = cancelOpen.value.session.sessionId;
+  const cancelGeneration = cancelOpen.value.session.generation;
+  const cancelPlan = await cancelHarness.call('debug.experiment', {
+    action: 'plan', sessionId: cancelSession, generation: cancelGeneration,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX' },
+    collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 5, timeoutMs: 30_000,
+  });
+  const cancelStart = await cancelHarness.call('debug.experiment', { action: 'start', planId: cancelPlan.value.planId, sessionId: cancelSession, generation: cancelGeneration });
+  assert.equal(cancelStart.ok, true, JSON.stringify(cancelStart));
+  const cancelListener = cancel.listeners.get('serial-1');
+  cancelListener({ type: 'data', lines: [{ text: 'RX', hostTime: T0, seq: 1 }] });
+  const cancelled = await cancelHarness.call('debug.experiment', { action: 'cancel', planId: cancelPlan.value.planId });
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.value.state, 'cancelled');
+  assert.equal(cancelled.value.noNextRound, true);
+  assert.equal(cancel.listeners.has('serial-1'), false, '取消后释放订阅，不再开下一轮');
+  await cancelHarness.call('debug.session', { action: 'close', sessionId: cancelSession, generation: cancelGeneration });
+  await cancelHarness.debugTools.dispose();
+});

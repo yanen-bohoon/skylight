@@ -1,0 +1,6 @@
+# OPEN at=2026-12-18T17:22:38.9712104Z attempt=1
+# CHUNK at=2026-12-18T17:22:38.9914137Z chars=30
+RX ready EWM22M 115200 frames=
+# CHUNK at=2026-12-18T17:22:40.9895816Z chars=46
+RX ready EWM22M 115200 frames=0 uart_errors=0
+# END at=2026-12-18T17:22:44.9308977Z totalChars=76 disconnects=0

@@ -24,9 +24,10 @@ const LOST_STATES = Object.freeze(['error', 'disconnected', 'waiting-device']);
  *   streamRef: string,
  *   onEvent: (line: object) => void,
  *   onSourceLost?: (state: string) => void,
+ *   onSnapshot?: (frame: object) => void,
  * }} options
  */
-export function createSerialEventSource({ serial, scope, streamRef, onEvent, onSourceLost = null } = {}) {
+export function createSerialEventSource({ serial, scope, streamRef, onEvent, onSourceLost = null, onSnapshot = null } = {}) {
   if (serial === null || typeof serial?.subscribe !== 'function') {
     throw new TypeError('串口事件源需要 serial.subscribe');
   }
@@ -35,6 +36,10 @@ export function createSerialEventSource({ serial, scope, streamRef, onEvent, onS
   let closed = false;
   const unsubscribe = serial.subscribe(streamRef, (frame) => {
     if (closed) return;
+    if (frame?.type === 'snapshot') {
+      if (typeof onSnapshot === 'function') onSnapshot(frame);
+      return;
+    }
     if (frame?.type === 'data' && Array.isArray(frame.lines)) {
       for (const line of frame.lines) {
         if (line?.kind === 'tx' || line?.source === 'agent' || line?.source === 'flash') continue;
@@ -60,13 +65,16 @@ export function createSerialEventSource({ serial, scope, streamRef, onEvent, onS
 }
 
 /** 一行串口数据 → trace 事件视图；序号由调用方分配。 */
-export function serialTraceEventOf(line, { streamRef, generation, runId, evidenceRef, now = Date.now } = {}) {
+export function serialTraceEventOf(line, { streamRef, generation, runId, evidenceRef, now = Date.now, monotonic = null } = {}) {
   return {
     source: SERIAL_EVENT_SOURCE,
     streamRef,
     generation,
     runId,
     hostTime: Number.isFinite(line?.hostTime) ? line.hostTime : now(),
+    // 主机单调时间与墙上时间分开：跨时钟缺同步依据时只比较同源单调时间。
+    hostMonotonic: Number.isFinite(monotonic) ? monotonic : (typeof performance !== 'undefined' ? performance.now() : now()),
+    clock: 'host-monotonic',
     deviceTime: null,
     evidenceRef,
     text: typeof line?.text === 'string' ? line.text : String(line?.text ?? ''),

@@ -45,7 +45,7 @@ import {
   memoryRangeProblem,
   registerNameHasSideEffect,
 } from './debug-tools-contract.js';
-import { summarizeExperiment } from './debug-experiment-math.js';
+import { intervalsFromEvents, summarizeExperiment } from './debug-experiment-math.js';
 import { createSerialEventSource, serialTraceEventOf } from './debug-event-source.js';
 import { evaluateGrant, findGrant, loadGrants } from './debug-grants.js';
 import { loadElfFile } from './debug-elf.js';
@@ -200,6 +200,7 @@ export function createDebugToolService({
   const snapshots = new Map();
   const traces = new Map();
   const plans = new Map();
+  const experiments = new Map();
   const requestCache = new Map();
   const generationByTarget = new Map();
   const sourceTraces = new Map();
@@ -210,6 +211,7 @@ export function createDebugToolService({
   let stopSequence = 0;
   let traceSequence = 0;
   let planSequence = 0;
+  let experimentSequence = 0;
 
   const disabledFailure = () => debugError('unsupported', '真实调试默认关闭', {
     stage: 'preflight',
@@ -505,6 +507,27 @@ export function createDebugToolService({
     };
   }
 
+  /** trace 来源能力：serial_event 真实可用；RTT/SWO 按当前 OpenOCD/板卡/固件如实标 unknown/unsupported。 */
+  function traceSourceTable() {
+    return [
+      {
+        source: 'serial_event',
+        status: serial === null ? 'unsupported' : 'available',
+        detail: 'existing serial session RX events; host monotonic clock; no device time',
+      },
+      {
+        source: 'rtt',
+        status: 'unknown',
+        reason: 'OpenOCD build/firmware RTT channel not verified; no fake Host-log trace',
+      },
+      {
+        source: 'swo',
+        status: 'unsupported',
+        reason: 'ESP32-S3 Xtensa does not expose SWO in this setup',
+      },
+    ];
+  }
+
   function capabilityTable({ measured = false, record = null } = {}) {
     const callable = active ? 'available' : 'unsupported';
     const gateReason = gateProblem ?? (enabled ? 'enabled=false' : 'debug-disabled');
@@ -561,11 +584,7 @@ export function createDebugToolService({
           actions: {},
         },
       ],
-      traceSources: [
-        { source: 'serial_event', status: serial === null ? 'unsupported' : 'available', detail: 'existing serial session RX events; host clock' },
-        { source: 'rtt', status: 'unsupported', reason: 'not verified on this board/firmware' },
-        { source: 'swo', status: 'unsupported', reason: 'not verified on this board/firmware' },
-      ],
+      traceSources: traceSourceTable(),
       symbols: {
         elf: record?.elf === null || record?.elf === undefined
           ? 'not-loaded'
@@ -1233,11 +1252,17 @@ export function createDebugToolService({
       }
     }
     const cancelledExperiments = [];
+    for (const experiment of experiments.values()) {
+      if (experiment.sessionId === id) {
+        cancelExperiment(experiment, 'session-close');
+        cancelledExperiments.push(experiment.experimentId);
+      }
+    }
     for (const plan of plans.values()) {
       if (plan.sessionId === id && (plan.state === 'planned' || plan.state === 'armed')) {
         plan.state = 'cancelled';
         plan.cancelledAt = now();
-        cancelledExperiments.push(plan.planId);
+        if (!cancelledExperiments.includes(plan.planId)) cancelledExperiments.push(plan.planId);
       }
     }
     // 先移除本会话自己的断点/观察点并核验；不删除别人的硬件调试资源。
@@ -2788,7 +2813,7 @@ export function createDebugToolService({
         return debugError('unsupported', `trace 来源 ${source} 不可用`, {
           stage: 'preflight',
           executed: false,
-          details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'] },
+          details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'], capabilities: traceSourceTable() },
         });
       }
       if (params.intervalMs !== undefined) {
@@ -2814,7 +2839,7 @@ export function createDebugToolService({
         });
       }
       const maxEvents = Number.isInteger(params.maxEvents) ? params.maxEvents : 256;
-      if (maxEvents < 8 || maxEvents > DEBUG_LIMITS.maxTraceEvents) {
+      if (maxEvents < 4 || maxEvents > DEBUG_LIMITS.maxTraceEvents) {
         return debugError('invalid_argument', `maxEvents 必须是 8–${DEBUG_LIMITS.maxTraceEvents}`, { stage: 'validate', details: { reason: 'trace-capacity' } });
       }
       const durationMs = Number.isInteger(params.durationMs) ? params.durationMs : DEBUG_LIMITS.traceDurationDefaultMs;
@@ -2955,6 +2980,183 @@ export function createDebugToolService({
     return now() > plan.expiresAt;
   }
 
+  function experimentSamples(exp) {
+    return intervalsFromEvents(
+      exp.events.map((event) => ({ hostTime: event.hostTime, seq: Number.isInteger(event.sourceSeq) ? event.sourceSeq : event.seq })),
+      { gapThresholdMs: exp.normalized.gapThresholdMs ?? null },
+    );
+  }
+
+  function experimentProgress(exp) {
+    const samples = experimentSamples(exp);
+    return {
+      triggered: exp.triggerCount,
+      events: exp.events.length,
+      validSamples: samples.filter((sample) => sample.valid).length,
+      invalidSamples: samples.filter((sample) => !sample.valid).length,
+      duplicates: exp.duplicates,
+      filtered: exp.filtered,
+      lateEvents: exp.lateEvents,
+      missedTriggers: exp.missedTriggers,
+      remainingBudgetMs: Math.max(0, exp.normalized.timeoutMs - (now() - exp.startedAt)),
+    };
+  }
+
+  function experimentResultValue(exp, state, reason) {
+    const samples = experimentSamples(exp);
+    const summary = summarizeExperiment({
+      events: exp.events.map((event) => ({ hostTime: event.hostTime, seq: Number.isInteger(event.sourceSeq) ? event.sourceSeq : event.seq })),
+      compare: exp.normalized.compare,
+      gapThresholdMs: exp.normalized.gapThresholdMs ?? null,
+      onGap: exp.normalized.onGap,
+      status: state,
+    });
+    const record = exp.record ?? null;
+    const elf = record?.elf === null || record?.elf === undefined
+      ? null
+      : { ref: record.elf.ref, sha256: record.elf.sha256, match: record.elf.match };
+    return {
+      experimentId: exp.experimentId,
+      planId: exp.planId,
+      state,
+      reason,
+      planFingerprint: exp.fingerprint,
+      sessionId: exp.sessionId,
+      generation: exp.generation,
+      runId: exp.runId,
+      source: 'serial_event',
+      clock: 'host-observed',
+      precision: 'millisecond host arrival time; device time not provided',
+      window: {
+        startedAt: exp.startedAt, endedAt: exp.endedAt, timeoutMs: exp.normalized.timeoutMs,
+        startCursor: exp.startCursor, cursorAvailable: exp.startCursor !== null,
+        cursorNote: exp.startCursor === null ? 'serial_event push source exposed no retained line cursor' : 'serial snapshot cursor',
+      },
+      counts: {
+        triggered: exp.triggerCount,
+        events: exp.events.length,
+        valid: summary.validCount,
+        invalid: summary.invalidCount,
+        abnormal: summary.abnormalCount,
+        duplicates: exp.duplicates,
+        filtered: exp.filtered,
+        lateEvents: exp.lateEvents,
+        missedTriggers: exp.missedTriggers,
+      },
+      samples: summary.samples,
+      stats: { minMs: summary.minMs, maxMs: summary.maxMs, meanMs: summary.meanMs },
+      abnormal: summary.abnormal,
+      invalid: summary.invalid,
+      verdict: summary.verdict,
+      pass: summary.pass,
+      events: exp.events.map((event) => ({ ...event })),
+      snapshots: exp.snapshots.map((item) => ({ ...item })),
+      context: {
+        runId: exp.runId,
+        generation: exp.generation,
+        firmware: record?.evidence ? {
+          cpu0Examined: record.evidence.cpu0Examined,
+          cpu1Examination: record.evidence.cpu1Examination,
+          resetCause: record.evidence.resetCause ?? null,
+        } : null,
+        elf,
+        clock: 'host-observed',
+        crossRunNote: 'cross-run comparison must account for firmware, configuration and clock differences; this result carries its own context',
+      },
+      samplesRetainedOnTimeout: state === 'timed_out' ? exp.events.length : undefined,
+      cleaning: false,
+    };
+  }
+
+  /** 停止实验的监听与计时器；取消/超时/完成都走同一清理。 */
+  function stopExperimentSource(exp) {
+    if (exp.timer !== null) {
+      clearTimeout(exp.timer);
+      exp.timer = null;
+    }
+    if (typeof exp.unsubscribe === 'function') {
+      try { exp.unsubscribe(); } catch { /* 源已断开 */ }
+      exp.unsubscribe = null;
+    }
+    exp.sourceClosed = true;
+  }
+
+  function finalizeExperiment(exp, state, reason) {
+    if (['completed', 'timed_out', 'cancelled', 'failed'].includes(exp.state)) return exp.result;
+    exp.cleaning = true;
+    stopExperimentSource(exp);
+    exp.state = state;
+    exp.reason = reason ?? null;
+    exp.endedAt = now();
+    exp.plan.state = state;
+    exp.plan.experimentState = state;
+    const result = experimentResultValue(exp, state, reason);
+    exp.result = result;
+    exp.cleaning = false;
+    const auditCtx = exp.auditCtx ?? {};
+    recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_experiment,
+      state === 'completed' ? 'succeeded' : 'failed',
+      state === 'completed' ? null : (state === 'timed_out' ? 'timeout' : state === 'cancelled' ? 'cancelled' : 'state_unknown'), {
+        sessionId: exp.sessionId, runId: exp.runId, deviceId: exp.deviceId,
+        reason: `experiment-${state}`, stage: 'result',
+        ...exp.grant === null ? {} : { grantId: exp.grant.id, grantResult: 'used' },
+      });
+    const record = exp.record ?? null;
+    if (record !== null) mark(record, 'debug.experiment', state, exp.operationId ?? null);
+    return result;
+  }
+
+  function cancelExperiment(exp, reason = 'caller') {
+    if (['completed', 'timed_out', 'cancelled', 'failed'].includes(exp.state)) {
+      return { alreadyTerminal: true, result: exp.result };
+    }
+    return finalizeExperiment(exp, 'cancelled', reason);
+  }
+
+  function onExperimentEvent(exp, line) {
+    if (exp.state !== 'armed' && exp.state !== 'collecting') {
+      exp.lateEvents += 1;
+      return;
+    }
+    const text = typeof line?.text === 'string' ? line.text : String(line?.text ?? '');
+    if (!text.includes(exp.normalized.trigger.contains)) {
+      exp.filtered += 1;
+      return;
+    }
+    const sourceSeq = Number.isInteger(line?.seq) ? line.seq : null;
+    const key = sourceSeq === null
+      ? `${Number.isFinite(line?.hostTime) ? line.hostTime : now()} ${text}`
+      : `seq:${sourceSeq}`;
+    if (exp.eventKeys.has(key)) {
+      exp.duplicates += 1;
+      return;
+    }
+    exp.eventKeys.add(key);
+    exp.triggerCount += 1;
+    exp.events.push({
+      seq: exp.events.length + 1,
+      sourceSeq,
+      source: 'serial_event',
+      generation: exp.generation,
+      runId: exp.runId,
+      hostTime: Number.isFinite(line?.hostTime) ? line.hostTime : now(),
+      hostMonotonic: typeof performance !== 'undefined' ? performance.now() : now(),
+      clock: 'host-monotonic',
+      deviceTime: null,
+      text,
+      evidenceRef: exp.experimentId,
+    });
+    if (exp.state === 'armed') exp.state = 'collecting';
+    if (exp.events.length >= exp.normalized.requiredEvents) {
+      finalizeExperiment(exp, 'completed', 'required-events');
+      return;
+    }
+    if (exp.normalized.onGap === 'fail') {
+      const invalid = experimentSamples(exp).filter((sample) => !sample.valid);
+      if (invalid.length > 0) finalizeExperiment(exp, 'failed', 'gap');
+    }
+  }
+
   async function actionExperimentPlan(ctx, params, scope) {
     const allowed = ['sessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef'];
     const unknown = unknownKeyProblem(params, allowed);
@@ -3028,11 +3230,15 @@ export function createDebugToolService({
       const streams = serial.listSessions({ scope }) ?? [];
       if (!streams.some((entry) => entry.id === trigger.streamRef)) missingConditions.push('streamRef-not-found');
     }
+    const gapThresholdMs = Number.isFinite(trigger.gapThresholdMs) ? trigger.gapThresholdMs : null;
+    if (gapThresholdMs !== null && (gapThresholdMs < 1 || gapThresholdMs > 600_000)) {
+      return debugError('invalid_argument', 'trigger.gapThresholdMs 必须是 1–600000', { stage: 'validate', details: { reason: 'gap-threshold-range' } });
+    }
     const normalized = {
       sessionId: record.session.sessionId,
       generation: record.generation,
       runId: record.runId,
-      trigger: { source: trigger.source, streamRef: trigger.streamRef, contains: trigger.contains },
+      trigger: { source: trigger.source, streamRef: trigger.streamRef, contains: trigger.contains, gapThresholdMs },
       collect: collect.map((item) => ({ ...item })),
       compare: { metric: 'event_interval_ms', op: compare.op, threshold: compare.threshold },
       repeat,
@@ -3071,87 +3277,189 @@ export function createDebugToolService({
     const action = params.action;
     if (action === 'plan') return actionExperimentPlan(ctx, params, scope);
     const allowed = action === 'start'
-      ? ['planId', 'sessionId', 'generation', 'grantRef']
+      ? ['planId', 'sessionId', 'generation', 'grantRef', 'requestId']
       : action === 'result'
         ? ['experimentId', 'planId']
         : ['planId', 'experimentId'];
     const unknown = unknownKeyProblem(params, allowed);
     if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    const planId = textOf(params.planId ?? params.experimentId);
-    if (planId === null) return debugError('invalid_argument', `${action} 需要 planId/experimentId`, { stage: 'validate', details: { reason: 'plan-id-required' } });
+    const idParam = textOf(params.experimentId ?? params.planId);
+    if (idParam === null) return debugError('invalid_argument', `${action} 需要 planId/experimentId`, { stage: 'validate', details: { reason: 'plan-id-required' } });
+    const existingExperiment = experiments.get(idParam)
+      ?? [...experiments.values()].find((entry) => entry.planId === idParam) ?? null;
+    const planId = existingExperiment?.planId ?? idParam;
     const plan = plans.get(planId) ?? null;
     if (plan === null) return debugError('expired', `没有计划 ${planId}`, { stage: 'validate', details: { reason: 'plan-not-found' } });
     if (plan.projectKey !== scope.projectKey) return debugError('permission_denied', '计划不属于当前项目', { stage: 'authorize', details: { reason: 'plan-project-mismatch' } });
-    if (planExpired(plan)) {
-      plan.state = 'expired';
-      return debugError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
-    }
+
     if (action === 'cancel') {
+      if (existingExperiment !== null) {
+        const alreadyTerminal = ['completed', 'timed_out', 'cancelled', 'failed'].includes(existingExperiment.state);
+        const result = alreadyTerminal ? existingExperiment.result : cancelExperiment(existingExperiment, 'caller');
+        return debugOk({
+          action: 'cancel', planId, experimentId: existingExperiment.experimentId,
+          state: result?.state ?? existingExperiment.state, terminal: true, cleaning: existingExperiment.cleaning === true,
+          alreadyCancelled: existingExperiment.state === 'cancelled', noNextRound: true,
+          result: result ?? null,
+        });
+      }
       const already = plan.state === 'cancelled';
       plan.state = 'cancelled';
       plan.cancelledAt = now();
-      return debugOk({
-        action: 'cancel', planId, state: 'cancelled', terminal: true, cleaning: false,
-        alreadyCancelled: already, noNextRound: true,
-      });
+      return debugOk({ action: 'cancel', planId, state: 'cancelled', terminal: true, cleaning: false, alreadyCancelled: already, noNextRound: true });
     }
     if (action === 'status') {
+      if (existingExperiment !== null) {
+        return debugOk({
+          action: 'status', planId, experimentId: existingExperiment.experimentId,
+          state: existingExperiment.state, cleaning: existingExperiment.cleaning === true,
+          fingerprint: existingExperiment.fingerprint, planFingerprint: existingExperiment.fingerprint,
+          sessionId: existingExperiment.sessionId, generation: existingExperiment.generation, runId: existingExperiment.runId,
+          progress: experimentProgress(existingExperiment),
+          result: ['completed', 'timed_out', 'cancelled', 'failed'].includes(existingExperiment.state) ? existingExperiment.result : null,
+        });
+      }
       return debugOk({
         action: 'status', ...planValue(plan),
-        progress: { triggered: 0, validSamples: 0, invalidSamples: 0, remainingBudget: plan.normalized.timeoutMs },
+        progress: { triggered: 0, events: 0, validSamples: 0, invalidSamples: 0, remainingBudgetMs: plan.normalized.timeoutMs },
         cleaning: false,
       });
     }
     if (action === 'result') {
-      return debugError('unsupported', '实验尚未运行，不能给出结果', {
-        stage: 'preflight', executed: false, reference: planId,
-        details: { reason: 'experiment-not-run', noSamples: true },
-      });
+      if (existingExperiment === null) {
+        return debugError('unsupported', '实验尚未运行，不能给出结果', {
+          stage: 'preflight', executed: false, reference: planId,
+          details: { reason: 'experiment-not-run', noSamples: true },
+        });
+      }
+      if (!['completed', 'timed_out', 'cancelled', 'failed'].includes(existingExperiment.state)) {
+        return debugError('busy', '实验仍在运行，结果尚未确定', {
+          stage: 'operation', executed: false, retryable: true, reference: existingExperiment.experimentId,
+          details: { reason: 'experiment-running', state: existingExperiment.state },
+        });
+      }
+      return debugOk({ action: 'result', planId, result: existingExperiment.result });
     }
-    // start：所有校验（权限、代次、能力、计划有效期）都在触碰硬件前完成；真实运行
-    // 留给后续单元，本单元明确 unsupported，不产生假样本。
+
+    // start：所有校验（权限、代次、能力、计划有效期）都在 armed 前完成。
+    if (planExpired(plan)) {
+      plan.state = 'expired';
+      return debugError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
+    }
     if (!active) return disabledFailure();
     if (!sessions.has(plan.normalized.sessionId)) {
-      return debugError('stale_session', '计划绑定的会话已关闭', {
-        stage: 'validate', executed: false, details: { reason: 'session-closed' },
-      });
+      return debugError('stale_session', '计划绑定的会话已关闭', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
     }
     if (plan.normalized.sessionId !== textOf(params.sessionId) || plan.normalized.generation !== params.generation) {
-      return debugError('stale_session', '计划绑定的会话/代次与本次 start 不一致', {
-        stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' },
+      return debugError('stale_session', '计划绑定的会话/代次与本次 start 不一致', { stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' } });
+    }
+    if (plan.state !== 'planned' || plan.experimentId !== undefined) {
+      return debugError('busy', '计划已经启动或终止；每次运行使用新计划', { stage: 'preflight', executed: false, details: { reason: 'plan-consumed', state: plan.state } });
+    }
+    if (plan.expectedInterventions.includes('capture')) {
+      return debugError('unsupported', '实验的 capture 采集尚未实现；事件间隔采集可用', {
+        stage: 'preflight', executed: false, reference: planId,
+        details: { reason: 'capture-collect-not-implemented', collect: plan.normalized.collect },
       });
     }
     const planDevice = recordDeviceOf(plan);
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_experiment, action: 'experiment', deviceId: planDevice, impact: 'experiment',
-      sessionId: plan.sessionId, runId: plan.runId, requestId: textOf(ctx?.operationId),
+      sessionId: plan.sessionId, runId: plan.runId, requestId: textOf(params.requestId ?? ctx?.operationId),
     });
     if (auth.failure !== undefined) return auth.failure;
-    if (plan.expectedInterventions.includes('capture')) {
-      const evaluation = evaluateGrant(auth.grant, {
-        projectKey: scope.projectKey, deviceId: planDevice, action: 'capture', impact: 'capture', now: now(),
-      });
-      if (evaluation.ok !== true) {
-        recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_experiment, 'blocked', 'permission_denied', {
-          sessionId: plan.sessionId, runId: plan.runId, deviceId: planDevice,
-          reason: evaluation.reason, stage: 'authorize', grantId: auth.grant.id, grantResult: evaluation.reason,
-        });
-        return debugError('permission_denied', '计划含 capture，start 需要覆盖 capture 的 grantRef', {
-          stage: 'authorize', executed: false, details: { reason: evaluation.reason },
-        });
-      }
+    if (serial === null || typeof serial.listSessions !== 'function' || typeof serial.subscribe !== 'function') {
+      return debugError('unsupported', 'serial_event 来源未装配', { stage: 'preflight', executed: false, details: { reason: 'experiment-source-unavailable' } });
     }
-    // 运行器未实现：计划保持 planned，不得假装已武装。
-    return debugError('unsupported', '实验运行器尚未实现；已校验计划与授权，未触碰硬件', {
-      stage: 'preflight',
-      executed: false,
-      reference: planId,
-      details: { reason: 'experiment-runtime-not-implemented' },
-      next: 'experiment runtime will be delivered in a later unit',
-      action: 'start',
-      planId,
-      state: plan.state,
+    const streams = serial.listSessions({ scope }) ?? [];
+    if (!streams.some((entry) => entry.id === plan.normalized.trigger.streamRef)) {
+      return debugError('disconnected', `串口流 ${plan.normalized.trigger.streamRef} 不在当前项目`, {
+        stage: 'preflight', executed: false, details: { reason: 'stream-not-found', streamRef: plan.normalized.trigger.streamRef },
+      });
+    }
+    const record = sessions.get(plan.normalized.sessionId) ?? null;
+    const experiment = {
+      experimentId: `experiment-${++experimentSequence}`,
+      planId: plan.planId,
+      projectKey: scope.projectKey,
+      sessionId: plan.normalized.sessionId,
+      generation: plan.normalized.generation,
+      runId: plan.normalized.runId,
+      deviceId: planDevice,
+      normalized: plan.normalized,
       fingerprint: plan.fingerprint,
+      state: 'arming',
+      reason: null,
+      startedAt: now(),
+      endedAt: null,
+      startCursor: null,
+      events: [],
+      eventKeys: new Set(),
+      triggerCount: 0,
+      filtered: 0,
+      duplicates: 0,
+      lateEvents: 0,
+      missedTriggers: 0,
+      sourceLost: false,
+      snapshots: [],
+      timer: null,
+      unsubscribe: null,
+      cleaning: false,
+      result: null,
+      plan,
+      record,
+      grant: auth.grant,
+      auditCtx: { scope, identity: identityOf(ctx), client: ctx?.client ?? null, operationId: textOf(ctx?.operationId) },
+      operationId: textOf(ctx?.operationId),
+    };
+    try {
+      const source = createSerialEventSource({
+        serial,
+        scope,
+        streamRef: plan.normalized.trigger.streamRef,
+        onSnapshot: (frame) => {
+          let cursor = 0;
+          for (const line of Array.isArray(frame?.lines) ? frame.lines : []) {
+            if (Number.isInteger(line?.seq)) cursor = Math.max(cursor, line.seq);
+          }
+          experiment.startCursor = cursor === 0 ? null : cursor;
+        },
+        onEvent: (line) => onExperimentEvent(experiment, line),
+        onSourceLost: () => {
+          experiment.sourceLost = true;
+          finalizeExperiment(experiment, 'failed', 'source-lost');
+        },
+      });
+      experiment.unsubscribe = () => source.close();
+    } catch (error) {
+      return debugError('disconnected', `实验订阅串口流失败：${error?.message ?? error}`, {
+        stage: 'subscribe', executed: false, details: { reason: 'subscribe-failed', streamRef: plan.normalized.trigger.streamRef },
+      });
+    }
+    experiments.set(experiment.experimentId, experiment);
+    plan.experimentId = experiment.experimentId;
+    plan.state = 'armed';
+    experiment.state = 'armed';
+    experiment.timer = setTimeout(() => finalizeExperiment(experiment, 'timed_out', 'timeout'), plan.normalized.timeoutMs);
+    if (typeof experiment.timer?.unref === 'function') experiment.timer.unref();
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_experiment, 'succeeded', null, {
+      sessionId: plan.normalized.sessionId, runId: plan.normalized.runId, deviceId: planDevice,
+      reason: 'experiment-start', stage: 'start', requestId: textOf(params.requestId ?? ctx?.operationId),
+      ...grantUsed(auth.grant, params.grantRef),
+    });
+    if (record !== null) mark(record, 'debug.experiment', 'armed', textOf(ctx?.operationId));
+    return debugOk({
+      action: 'start', experimentId: experiment.experimentId, planId: plan.planId,
+      state: experiment.state, fingerprint: plan.fingerprint, planFingerprint: plan.fingerprint,
+      startCursor: experiment.startCursor,
+      cursorAvailable: experiment.startCursor !== null,
+      requiredEvents: plan.normalized.requiredEvents,
+      timeoutMs: plan.normalized.timeoutMs,
+      source: 'serial_event',
+      clock: 'host-observed',
+      precision: 'millisecond host arrival time; device time not provided',
+      evidenceRef: experiment.experimentId,
+      cleaning: false,
     });
   }
 
@@ -3255,6 +3563,7 @@ export function createDebugToolService({
 
   function stats() {
     const traceList = [...traces.values()];
+    const experimentList = [...experiments.values()];
     return {
       enabled: active,
       gate: active ? 'enabled' : (gateProblem ?? 'enabled=false'),
@@ -3265,7 +3574,10 @@ export function createDebugToolService({
       traces: traceList.filter((trace) => trace.state === 'running').length,
       totalTraces: traceList.length,
       plans: plans.size,
-      timers: traceList.reduce((total, trace) => total + (trace.timer === null ? 0 : 1), 0),
+      experiments: experimentList.filter((experiment) => !['completed', 'timed_out', 'cancelled', 'failed'].includes(experiment.state)).length,
+      totalExperiments: experimentList.length,
+      timers: traceList.reduce((total, trace) => total + (trace.timer === null ? 0 : 1), 0)
+        + experimentList.reduce((total, experiment) => total + (experiment.timer === null ? 0 : 1), 0),
       requests: requestCache.size,
       grants: grantTable.length,
     };
@@ -3273,6 +3585,7 @@ export function createDebugToolService({
 
   async function dispose() {
     for (const trace of traces.values()) stopTrace(trace, 'host-shutdown');
+    for (const experiment of experiments.values()) cancelExperiment(experiment, 'host-shutdown');
     for (const plan of plans.values()) {
       if (plan.state === 'planned' || plan.state === 'armed') plan.state = 'cancelled';
     }

@@ -687,12 +687,12 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 6553
   `resetType:halt|run|init`；`step` 只做指令级，source level 缺 DWARF 明确 unsupported；
   断点/观察点只用硬件槽、返回自有句柄、close 前移除并核验，软件断点明确拒绝（不写内存）。`plan` 只计算。
 - `debug_trace`：`start` 需要 `grantRef action=trace`；只接真实 `serial_event`（既有串口会话 RX 事件），有界环形缓冲、独立游标、
-  覆盖/过滤/源丢失区分；RTT/SWO/采样模式未验证前明确 `unsupported`。禁止拿 Host 日志冒充
-  硬件跟踪，禁止循环 halt/resume。
+  覆盖/过滤/源丢失区分；RTT 当前标 `unknown`（OpenOCD/固件通道未验），SWO 在 S3 上
+  `unsupported`，不拿 Host 日志冒充硬件跟踪，禁止循环 halt/resume。
 - `debug_experiment`：`plan` 规范化声明式条件/采集/比较/预算，返回指纹、有效期、缺失条件；
   拒绝任意脚本、递归、未授权 capture。首个事件只建立基准（6 个事件 = 5 个间隔）；缺口间隔
-  无效、无样本不判通过、超时保留样本、时钟标为 `host-observed`。`start` 本期在全部校验后
-  明确 `unsupported`（运行器后续单元补齐）；`start` 需 `grantRef action=experiment`，计划含 capture 时同一 grant 还需覆盖 capture。
+  无效、无样本不判通过、超时保留样本、时钟标为 `host-observed`。`start` 先完成全部校验再
+  真实运行：先注册监听/起始游标再 armed，按 serial_event 触发收集 `event_interval_ms`，超时保留样本、取消释放订阅、缺口无效、无样本不通过；`start` 需 `grantRef action=experiment`。计划含 capture 时同一 grant 还需覆盖 capture，但 capture 采集本身仍明确 `unsupported`。
 
 错误码：`invalid_argument / unsupported / permission_denied / request_conflict / busy /
 stale_session / stale_stop / needs_halt / unsafe_read / not_captured / expired / timeout /
@@ -700,8 +700,8 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 `retryable`、`reference`、`next`。五工具的返回摘要还带 `source: "real"`、`simulated:false`、
 `operationId`、适用的 `sessionId/generation/runId/stopId/snapshotId/traceId/planId`。
 
-12 KB 预算：工具描述与参数级 description 已压缩，Phase 2A 新增字段后 `JSON.stringify(TOOLS)`
-为 **12,236 B / 12,288 B（余 52 B）**；测量脚本：`scripts/debug-five/budget.mjs`。
+12 KB 预算：工具描述与参数级 description 已压缩，Phase 2A/2B 后 `JSON.stringify(TOOLS)`
+为 **12,214 B / 12,288 B（余 74 B）**；测量脚本：`scripts/debug-five/budget.mjs`。
 
 Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开动作与既有壳能力），五工具只经
 `/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。

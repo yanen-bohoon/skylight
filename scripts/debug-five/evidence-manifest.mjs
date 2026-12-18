@@ -16,9 +16,12 @@ import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const ROOT = resolve(import.meta.dirname, '..', '..');
-const OUT = join(ROOT, 'deliverables', 'evidence', 'debug-five', 'phase2a', 'run-final3');
-const EVIDENCE = join(OUT, 's3-phase2a.json');
-const FILES = [
+const PHASE = process.argv.includes('--phase') ? process.argv[process.argv.indexOf('--phase') + 1] : '2a';
+const OUT = PHASE === '2b'
+  ? join(ROOT, 'deliverables', 'evidence', 'debug-five', 'phase2b', 'run-final')
+  : join(ROOT, 'deliverables', 'evidence', 'debug-five', 'phase2a', 'run-final3');
+const EVIDENCE = join(OUT, PHASE === '2b' ? 's3-phase2b.json' : 's3-phase2a.json');
+const FILES_2A = [
   'specs/debug-five-tools-contract.md',
   'host/debug-tool-service.js',
   'host/debug-openocd-adapter.js',
@@ -44,6 +47,25 @@ const FILES = [
   'deliverables/evidence/debug-five/phase2a/run-final3/serial-pre.txt',
   'deliverables/evidence/debug-five/phase2a/run-final3/serial-post.txt',
 ];
+const FILES_2B = [
+  'specs/debug-five-tools-contract.md',
+  'host/debug-tool-service.js',
+  'host/debug-event-source.js',
+  'host/debug-experiment-math.js',
+  'host/debug-tools-contract.js',
+  'host/mcp-face.js',
+  'scripts/debug-five/run-s3-phase2b.mjs',
+  'test/debug-five-tools.test.mjs',
+  'deliverables/U-调试专项-五工具-第二阶段B.md',
+  'deliverables/evidence/debug-five/budget.txt',
+  'deliverables/evidence/debug-five/budget.json',
+  'deliverables/evidence/debug-five/a1-a8-tests.txt',
+  'deliverables/evidence/debug-five/full-test-summary-phase2b.txt',
+  'deliverables/evidence/debug-five/phase2b/run-final/s3-phase2b.json',
+  'deliverables/evidence/debug-five/phase2b/run-final/serial-pre.txt',
+  'deliverables/evidence/debug-five/phase2b/run-final/serial-post.txt',
+];
+const FILES = PHASE === '2b' ? FILES_2B : FILES_2A;
 
 const sha256 = (file) => createHash('sha256').update(readFileSync(join(ROOT, file))).digest('hex');
 const git = (args) => spawnSync('git', args, {

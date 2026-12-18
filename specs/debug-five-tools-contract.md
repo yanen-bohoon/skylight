@@ -271,12 +271,12 @@ Host 在一条本地操作内按下列次序执行。
 | 项 | 值 |
 |---|---|
 | 本期前 12 工具基线 | 11,791 B（单条最长 887，既有记录） |
-| 本期 17 工具、压缩后（Phase 2A 新增字段后） | **12,236 B**（余量 52 B） |
+| 本期 17 工具、压缩后（Phase 2A/2B 后） | **12,214 B**（余量 74 B） |
 | 单条最长 | `debug_experiment` 684 字符；既有最长 `serial_flash` 453 |
 | 测量脚本 | `scripts/debug-five/budget.mjs` |
 | 压缩手段 | 参数级 `description` 导出前统一剥掉；工具描述压缩；长示例/字段说明放 `docs/MCP-TOOLS.md` 与 `debug_session.capabilities` |
 
-余量只有 52 B，后续任何工具描述/参数新增都必须先压缩或单独评审预算；本期不私改 12,288。
+余量只有 74 B，后续任何工具描述/参数新增都必须先压缩或单独评审预算；本期不私改 12,288。
 
 ## A.7 外部语义差异/决策（评审前先报）
 
@@ -385,3 +385,50 @@ examination 本次实测为 `succeeded`，但本单元不读/不 halt CPU1，状
 - 源码级 step、DWARF 行表、完整 FreeRTOS TCB 任务列表；当前明确 unsupported/not_captured。
 - CPU1 未读/未 halt；examination succeeded 只是 OpenOCD 事实，不是双核运行证据。
 - 真实 reset 的 CPU1/串口副作用按现场记录；不承诺无扰。
+
+---
+
+# 附录 C：Phase 2B 真实 trace / experiment 运行器（2026-12-18）
+
+## C.1 debug_trace
+
+- 真实来源：`serial_event`（既有串口会话 RX 事件），每来源一个 trace 生产者；多个读者用
+  `read(traceId, after, limit)` 各自游标。事件带 `seq/source/generation/hostTime/hostMonotonic/clock/
+  deviceTime(null)/evidenceRef`；主机到达时间不推断设备时间。
+- 有界环形缓冲（`maxEvents`，A5 最小 4）；覆盖计入 `lost.bufferOverwrite`，`read` 返回保留范围和
+  gap；过滤单独计数，不冒充丢失；源状态错误/断开时 `sourceLost:true` 并停止，无法测得的源丢失
+  写 `'unknown'`。`stop` 幂等、释放订阅，停后保留期仍可读；没有活动 trace 时没有采样计时器。
+- RTT：当前 OpenOCD 构建/固件通道未验证，能力表 `unknown`，`start source:"rtt"` 明确
+  `unsupported{reason:'trace-source-unavailable'}`，不产生假事件。SWO：ESP32-S3 Xtensa 当前
+  设置 `unsupported`。禁止 Host 日志冒充设备指令跟踪，禁止循环 halt/resume 采样。
+
+## C.2 debug_experiment
+
+- `plan` 规范化、指纹、有效期、触发来源、缺失条件；`start` 绑定计划/代次/授权，先在 serial
+  会话上注册监听（`createSerialEventSource` 的 snapshot 只用于起始游标，不消费历史），再 armed；
+  serial_event 推送源没有可用的设备序号时记录 `startCursor:null`/`cursorAvailable:false`，
+  不伪造游标。
+- 状态 `planned → armed → collecting → completed/timed_out/cancelled/failed`；清理进行中
+  `cleaning`。首个事件只建立基准，`repeat+1` 个有效事件形成 `repeat` 个间隔。按来源序号去重
+  （无序号时用主机时间+文本兜底）；重复/迟到/过滤分别计数；触发过快不无限排队。
+- 超时停止源/计时器但保留已有样本；取消后不再开下一轮，清理完成才终态；无样本 `pass:false`；
+  跨缺口间隔无效（`onGap`）；`onGap:"fail"` 在首个无效间隔失败。结果带计划指纹、运行/固件/ELF
+  依据、样本范围、min/max/mean、异常/无效样本、原始事件、宿主观测时钟和跨运行比较注记。
+- 授权：`start` 需 `grantRef action=experiment`；计划含 capture 时同一 grant 还需覆盖 capture。
+  `capture` 采集本身在本单元明确 `unsupported{reason:'capture-collect-not-implemented'}`，不绕过
+  单次 capture 授权，不递归实验；事件字段采集可用。
+- A6 真实 S3：接收机周期 `RX ready` 约 5s；plan repeat 3、阈值 10s、gap 15s，real run-final 收到
+  4 个事件/3 个间隔，均值 5001ms，全部有效、无异常、pass；RTT/SWO 启动按能力表拒绝。
+
+## C.3 A5/A6 证据与未验
+
+- A5 真实：serial_event trace 收到 3 个 `RX ready`（间隔 4998/5000ms），双读者游标、stop 幂等、
+  停后回读；`lost.sourceLost:'unknown'`（无源丢失证据）。
+- A5 模拟：容量 4 + 6 事件保留 4、覆盖 2、gap 1–2；双读者；stop/停后回读；注入源 error 后
+  `sourceLost:true` 并停止。
+- A6 合成：0/1000/2000/4500/5500/6500 → 5 间隔、mean 1300、仅第 3 个 2500 异常；序列缺口无效；
+  零样本超时 no_samples；取消释放订阅、不再开下一轮。
+- 未验/边界：RTT 真实通道（当前 unknown）、SWO（S3 unsupported）、experiment capture 采集、
+  源码级/DWARF、跨运行自动比较（只提供 context 注记）、真实源丢失（当前只能写 unknown）。
+- 全量 `npm test`：1952 总 / 1935 过 / 7 红 / 10 跳过；7 红与既有基线同名（ensure-electron 4、host-composition 2、intermittent-tools 1）。
+- 12 KB：Phase 2A/2B 后 `JSON.stringify(TOOLS)` = 12,214 / 12,288 B（余 74 B）。

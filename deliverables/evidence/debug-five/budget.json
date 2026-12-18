@@ -21,15 +21,15 @@
   ],
   "limitBytes": 12288,
   "baselineBytes": 11791,
-  "totalBytes": 12236,
-  "marginBytes": 52,
-  "deltaFromBaseline": 445,
+  "totalBytes": 12214,
+  "marginBytes": 74,
+  "deltaFromBaseline": 423,
   "longestDescription": {
     "name": "debug_experiment",
-    "descriptionChars": 670,
-    "descriptionBytes": 672,
+    "descriptionChars": 648,
+    "descriptionBytes": 650,
     "schemaBytes": 594,
-    "totalBytes": 1266
+    "totalBytes": 1244
   },
   "rows": [
     {
@@ -146,10 +146,10 @@
     },
     {
       "name": "debug_experiment",
-      "descriptionChars": 670,
-      "descriptionBytes": 672,
+      "descriptionChars": 648,
+      "descriptionBytes": 650,
       "schemaBytes": 594,
-      "totalBytes": 1266
+      "totalBytes": 1244
     }
   ]
 }
