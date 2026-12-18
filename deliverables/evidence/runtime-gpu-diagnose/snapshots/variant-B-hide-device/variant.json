@@ -1,0 +1,11 @@
+{
+  "schema": "skylight-gpu-diagnose-variant/1",
+  "label": "B-hide-device",
+  "source": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-gpu-diag\\snap-B",
+  "sourceCommit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+  "sourceTree": "2151c50daf5d81fc033fff279928c211297b62b5",
+  "css": "[data-sh-device-summary], [data-sh-device-status], .sh-device-status, .sh-device-status-slot { display:none !important; }",
+  "windowHtmlSha256Before": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+  "windowHtmlSha256After": "e86ab45c325996393b73f1dce87f45d01fa8daebc8f56aea2fb8af65240f43bf",
+  "createdAt": "2026-12-18T01:55:09.185Z"
+}

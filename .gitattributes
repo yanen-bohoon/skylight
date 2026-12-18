@@ -124,3 +124,7 @@ build/*.ico binary
 
 # 性能复测证据：tar.gz 归档是二进制，按 binary 钉住（编码守卫按内容判定）。
 *.tar.gz binary
+# GPU 内存专项诊断证据（runtime-gpu-diagnose）：NDJSON 采样、CSV 展开与控制器/壳日志是文本，按 LF 钉住。
+*.ndjson text eol=lf
+*.csv text eol=lf
+*.log text eol=lf

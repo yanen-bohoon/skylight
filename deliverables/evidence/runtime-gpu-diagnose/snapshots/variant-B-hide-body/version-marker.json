@@ -1,0 +1,27 @@
+{
+  "schema": "skylight-runtime-retest-version/1",
+  "label": "B",
+  "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+  "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+  "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+  "packageVersion": "0.4.0",
+  "productName": "Skylight",
+  "main": "shell/main.mjs",
+  "createdAt": "2026-12-18T01:44:06.495Z",
+  "attributionHashes": {
+    "app/main.mjs": "67cd9482bad234b92da10553014cb86325c6c05fe84d985910add48031510508",
+    "app/services.mjs": "55a175ddd834cb18785590b19306c91c19c2d7c480b8beb4beabe61958650803",
+    "host/serial-session.js": "cec1067c83b9f234ab7826eefd73e3baf9a498b5ab4bca4ae881fb5b7bed23e7",
+    "host/serial-service.js": "86ad5db10f53aae1d379c6a1da277d384d42fcee59840174723f06ca8c22a0aa",
+    "host/host-server.js": "138baa3cdcdc3dd2864f651c0338f50287daf7a5cf0d82daffba0056d24fc5ae",
+    "host/protocol.js": "22b1cdf012edc196f44036dda0345d3913aa2b7487e01b0d4569b415823ac15a",
+    "host/actions.js": "26b516734ff5cc0c660a79713e9ed09cb528a55f8bf224a287b28995c8cc30f9",
+    "shell/main.mjs": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b",
+    "shell/bridge.mjs": "2ad92938289d22743babdf8c1c974a160d6cbbb3ead345be75079a7bde864823",
+    "mcp/proxy.mjs": "3673a8493ad19b9fd05ef7a7e0118affc8fd82f7f6093b1459ae651b817b02cc",
+    "client.js": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+    "client-src/ui/panel.js": "72c543684ce0fe70416ff5108014cfead72fbbb575bb2dcfa2f7f7c0646ba5e1",
+    "client-src/lib/i18n.js": "9a1483fd64c54847905975be0a89a07f9def9f1c5b733f683b8b37f8498b87cf",
+    "package.json": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489"
+  }
+}
