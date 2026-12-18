@@ -1,0 +1,3 @@
+idf_component_register(SRCS "rx_keepalive_test.c"
+                    INCLUDE_DIRS "."
+                    REQUIRES driver esp_timer esp_system freertos nvs_flash bsp_power bsp_lora)

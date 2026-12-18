@@ -1,0 +1,108 @@
+{
+  "generatedAt": "2026-12-18T06:38:42.358Z",
+  "method": {
+    "source": "host/mcp-face.js TOOLS",
+    "serialization": "JSON.stringify(TOOLS) as UTF-8 bytes",
+    "guard": "test/mcp-face.test.mjs:423-437 (description <=1200 chars; JSON <=12*1024 bytes)"
+  },
+  "current": {
+    "toolCount": 12,
+    "jsonBytes": 11791,
+    "guardBytes": 12288,
+    "headroomBytes": 497,
+    "headroomPct": 4.04,
+    "maxDescriptionChars": 887,
+    "maxDescriptionBytes": 889,
+    "maxDescriptionTool": "serial_raw_read",
+    "descriptionGuardChars": 1200,
+    "totalDescriptionChars": 5267,
+    "totalSchemaBytes": 5738
+  },
+  "descriptions": [
+    {
+      "name": "serial_raw_read",
+      "chars": 887,
+      "bytes": 889
+    },
+    {
+      "name": "serial_flash",
+      "chars": 883,
+      "bytes": 885
+    },
+    {
+      "name": "serial_wait",
+      "chars": 881,
+      "bytes": 883
+    },
+    {
+      "name": "serial_read",
+      "chars": 595,
+      "bytes": 597
+    },
+    {
+      "name": "serial_open",
+      "chars": 461,
+      "bytes": 463
+    },
+    {
+      "name": "serial_status",
+      "chars": 349,
+      "bytes": 351
+    },
+    {
+      "name": "ssh_open",
+      "chars": 276,
+      "bytes": 278
+    },
+    {
+      "name": "ssh_exec",
+      "chars": 253,
+      "bytes": 255
+    },
+    {
+      "name": "serial_list",
+      "chars": 207,
+      "bytes": 209
+    },
+    {
+      "name": "serial_write",
+      "chars": 183,
+      "bytes": 185
+    },
+    {
+      "name": "serial_close",
+      "chars": 157,
+      "bytes": 159
+    },
+    {
+      "name": "ssh_close",
+      "chars": 135,
+      "bytes": 137
+    }
+  ],
+  "hypotheticalDebugTool": {
+    "note": "假设性结构，不是候选实现；只用于证明 12 KB 余量是否够第 13 个工具",
+    "schemaBytes": 1073,
+    "entries": {
+      "desc400Bytes": 1521,
+      "desc900Bytes": 2021,
+      "desc1200Bytes": 2321,
+      "emptyDescBytes": 1121,
+      "actionOnlyBytes": 349
+    },
+    "totalsWithCurrentTools": {
+      "desc400Bytes": 13312,
+      "desc900Bytes": 13812,
+      "desc1200Bytes": 14112,
+      "emptyDescBytes": 12912,
+      "actionOnlyBytes": 12140
+    },
+    "fitsGuard": {
+      "desc400Bytes": false,
+      "desc900Bytes": false,
+      "desc1200Bytes": false,
+      "emptyDescBytes": false,
+      "actionOnlyBytes": true
+    }
+  }
+}

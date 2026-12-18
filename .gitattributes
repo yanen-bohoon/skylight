@@ -122,6 +122,16 @@ deliverables/evidence/npm-test-workspace.txt binary
 # electron-builder 的 Windows 图标（由 scripts/generate-icon.mjs 从 icon.svg 生成，多尺寸 PNG 条目）。
 build/*.ico binary
 
+# 调试专项 D0 的接收/恢复镜像与匹配 ELF 是二进制证据，按 binary 钉住。
+deliverables/evidence/debug-d0/s3/receiver/TEVAE_ESP32.bin binary
+deliverables/evidence/debug-d0/s3/receiver/TEVAE_ESP32.elf binary
+deliverables/evidence/debug-d0/s3/receiver/partition-table.bin binary
+deliverables/evidence/debug-d0/s3/recovery/TEVAE_ESP32.bin binary
+deliverables/evidence/debug-d0/s3/recovery/TEVAE_PROD_full.bin binary
+# 调试专项 D0 的只读脚本与接收源是文本，按 LF 钉住（不改产品源码策略）。
+scripts/debug-d0/openocd-inventory.sh text eol=lf
+deliverables/evidence/debug-d0/s3/receiver/rx_keepalive_test.c text eol=lf
+
 # 性能复测证据：tar.gz 归档是二进制，按 binary 钉住（编码守卫按内容判定）。
 *.tar.gz binary
 # GPU 内存专项诊断证据（runtime-gpu-diagnose）：NDJSON 采样、CSV 展开与控制器/壳日志是文本，按 LF 钉住。

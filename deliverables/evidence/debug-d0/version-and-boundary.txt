@@ -1,0 +1,37 @@
+# D0 version and read-only boundary
+generated_at=2026-12-18T06:59:43Z
+
+## git
+branch=yanen-bohoon/debug-d0
+head=af059f405772152380c7365e3e400f03cfaa714c
+head_subject=docs(gpu-log-viewport): 按专家复核限定结论口径
+frozen_main=af059f405772152380c7365e3e400f03cfaa714c
+product_commit=f1630e0252bc4f6054f33adf46f40b464a3259e3
+worktree_base_before_ff=f50b2bcca4a0cb33cf569fd6e89e8a5bfb9a4cd6
+worktree_status_after_ff_and_before_deliverables:
+  ?? "deliverables/U-\350\260\203\350\257\225\344\270\223\351\241\271-D0-\345\217\257\345\244\215\347\224\250\345\205\245\345\217\243\344\270\216\347\274\272\345\217\243.md"
+  ?? "deliverables/U-\350\260\203\350\257\225\344\270\223\351\241\271-S0-S3\351\246\226\351\252\214\347\216\260\345\234\272\346\240\270\346\237\245.md"
+  ?? deliverables/design-input/
+  ?? deliverables/evidence/debug-d0/
+  ?? scripts/debug-d0/
+
+## design input
+6e29f73177e05a1ccbc04442f669eddc3fd63f9e966ddfd59311e99bf5ad8a54  deliverables/design-input/明窗嵌入式调试专项设计-v1.0.md
+801b86df68bf19e49f501ecbcefe35704eae57d8b30d56711395fa7d2ca27ff3  deliverables/design-input/明窗嵌入式调试专项设计-v1.0.pdf
+4277a93b2f00f7b9f3353df4d5dc7681b2dfbcff556fcfc391b4bca04905825f  deliverables/design-input/明窗嵌入式调试专项设计-v1.1-ESP32-S3首验.md
+
+## no stable-install entry
+stable_install_path_not_accessed=/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/stable-install
+
+## no Host / device commands run
+started_host=no
+connected_probe_or_target=no
+opened_usb_or_com_device=no
+opened_serial_or_ssh=no
+flashed=no
+installed_tool_or_driver=no
+
+## S3 v1.1 status
+s3_com_presence_6min=none
+s3_receiver_build=isolated_copy_ok
+s3_write=not_executed
