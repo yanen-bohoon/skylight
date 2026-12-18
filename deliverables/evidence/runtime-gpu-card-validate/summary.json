@@ -1,0 +1,6296 @@
+{
+  "schema": "skylight-gpu-card-validate-summary/1",
+  "generatedAt": "2026-12-18T04:33:30.079Z",
+  "evidenceRoot": "<evidence>",
+  "decision": "stop-no-intermediate-state",
+  "decisionReason": "首绘到稳定之间没有可观察的卡片中间态绘制：loading DOM 存在，但在窗口可见/首次内容绘制之前已被 ready 态替换；没有候选可改，按 owner 规则停止。",
+  "primary": {
+    "runs": 5,
+    "noIntermediatePaintRuns": 5,
+    "loadingAtMedian": 559.8,
+    "readyAtMedian": 613.8,
+    "firstCardPaintMedian": 826.1,
+    "visibleShowMedian": 811.8,
+    "loadingPaintTotal": 0,
+    "loadingRafFrameTotal": 0,
+    "layoutsAfterFirstCardPaintTotal": 0,
+    "geometry": [
+      {
+        "run": "B-first-paint-r1",
+        "loadingRect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "readyRect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "loadingOffset": [
+          978,
+          61
+        ],
+        "readyOffset": [
+          978,
+          95
+        ]
+      },
+      {
+        "run": "B-first-paint-r2",
+        "loadingRect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "readyRect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "loadingOffset": [
+          978,
+          61
+        ],
+        "readyOffset": [
+          978,
+          95
+        ]
+      },
+      {
+        "run": "B-first-paint-r3",
+        "loadingRect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "readyRect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "loadingOffset": [
+          978,
+          61
+        ],
+        "readyOffset": [
+          978,
+          95
+        ]
+      },
+      {
+        "run": "B-first-paint-r4",
+        "loadingRect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "readyRect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "loadingOffset": [
+          978,
+          61
+        ],
+        "readyOffset": [
+          978,
+          95
+        ]
+      },
+      {
+        "run": "B-first-paint-r5",
+        "loadingRect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "readyRect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "loadingOffset": [
+          978,
+          61
+        ],
+        "readyOffset": [
+          978,
+          95
+        ]
+      }
+    ]
+  },
+  "captureRuns": [
+    {
+      "run": "B-first-paint-capture-r1",
+      "stateCaptures": 3,
+      "allStateCapturesIdentical": false,
+      "stateCaptureShas": [
+        "eeadf3d232613a00d00125f17c8871399a79cb312f3ae9d30e337230556572e5",
+        "ddc3539dca41ed8078116a58ec54eb8ea9357dc3bb0914b6ecd30721a424979e"
+      ],
+      "readyToShowSha256": "ddc3539dca41ed8078116a58ec54eb8ea9357dc3bb0914b6ecd30721a424979e",
+      "stateCapturesEqualReadyToShow": false,
+      "conclusion": {
+        "intermediateDomStatePresent": true,
+        "intermediateStatePainted": false,
+        "intermediateStateVisible": false,
+        "firstPaintedCardState": "ready-empty",
+        "loadingPaintCount": 0,
+        "loadingRafFrameCount": 0,
+        "firstCardPaintT": 868.8,
+        "firstCardPaintNode": "#document",
+        "layoutsAfterFirstCardPaint": 0,
+        "candidateNeeded": false
+      }
+    }
+  ],
+  "matrix": {
+    "executed": false,
+    "reason": "按 owner 的停止规则：无卡首绘中间态 → 不做候选、不跑 B 原样 vs 候选三对矩阵、不做门槛计算。",
+    "gate": {
+      "savingsThresholdMiB": 40,
+      "requireSameDirectionAllPairs": true,
+      "requireNoTransfer": true,
+      "functionalChecksMustPass": true
+    }
+  },
+  "runs": [
+    {
+      "name": "B-first-paint-capture-r1",
+      "startedAt": "2026-12-18T04:30:38.114Z",
+      "finishedAt": "2026-12-18T04:30:55.723Z",
+      "flags": {
+        "captureStates": true,
+        "captures": true,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      },
+      "electron": {
+        "exe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+        "packageElectron": "44.12.2"
+      },
+      "conditions": {
+        "page": {
+          "innerWidth": 1280,
+          "innerHeight": 820,
+          "devicePixelRatio": 1,
+          "visibilityState": "visible",
+          "hasFocus": true,
+          "status": "ready",
+          "cardText": "设备状态未发现设备重试"
+        },
+        "display": {
+          "id": 4221878568,
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080
+          },
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1040
+          },
+          "workAreaSize": {
+            "width": 1920,
+            "height": 1040
+          },
+          "size": {
+            "width": 1920,
+            "height": 1080
+          },
+          "scaleFactor": 1,
+          "rotation": 0,
+          "internal": false
+        },
+        "window": {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        },
+        "gpuFeatureStatus": {
+          "2d_canvas": "enabled",
+          "direct_rendering_display_compositor": "disabled_off_ok",
+          "gpu_compositing": "enabled",
+          "multiple_raster_threads": "enabled_on",
+          "opengl": "enabled_on",
+          "rasterization": "enabled",
+          "raw_draw": "disabled_off_ok",
+          "skia_graphite": "unavailable_off",
+          "trees_in_viz": "disabled_off",
+          "video_decode": "enabled",
+          "video_encode": "enabled",
+          "webgl": "enabled",
+          "webgpu": "enabled",
+          "webnn": "disabled_off"
+        }
+      },
+      "states": [
+        {
+          "t": 425.2,
+          "wall": 1797568241148,
+          "source": "mutation",
+          "kind": "none",
+          "status": null,
+          "empty": null,
+          "text": null,
+          "rect": null,
+          "offset": null,
+          "buttons": null
+        },
+        {
+          "t": 591.7,
+          "wall": 1797568241315,
+          "source": "mutation",
+          "kind": "loading",
+          "status": "idle",
+          "empty": "loading",
+          "text": "设备状态正在读取设备投影…",
+          "rect": [
+            302,
+            40,
+            978,
+            61
+          ],
+          "offset": [
+            978,
+            61
+          ],
+          "buttons": []
+        },
+        {
+          "t": 649.9,
+          "wall": 1797568241373,
+          "source": "mutation-card",
+          "kind": "ready-empty",
+          "status": "ready",
+          "empty": "true",
+          "text": "设备状态未发现设备重试",
+          "rect": [
+            302,
+            40,
+            978,
+            95
+          ],
+          "offset": [
+            978,
+            95
+          ],
+          "buttons": [
+            "重试"
+          ]
+        }
+      ],
+      "paintCountsByState": [
+        {
+          "kind": "none",
+          "t": 425.2,
+          "nextT": 591.7,
+          "paints": [
+            {
+              "t": 496.9,
+              "nodeName": "#document"
+            }
+          ]
+        },
+        {
+          "kind": "loading",
+          "t": 591.7,
+          "nextT": 649.9,
+          "paints": []
+        },
+        {
+          "kind": "ready-empty",
+          "t": 649.9,
+          "nextT": null,
+          "paints": [
+            {
+              "t": 868.8,
+              "nodeName": "#document"
+            },
+            {
+              "t": 868.8,
+              "nodeName": "HTML"
+            },
+            {
+              "t": 882.2,
+              "nodeName": "#document"
+            },
+            {
+              "t": 882.4,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            },
+            {
+              "t": 1050.2,
+              "nodeName": "#document"
+            },
+            {
+              "t": 1050.3,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            }
+          ]
+        }
+      ],
+      "paints": [
+        {
+          "ts": 1171319765172,
+          "dur": 603,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 496.9,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320137092,
+          "dur": 392,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 868.8,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320137110,
+          "dur": 368,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 868.8,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320150419,
+          "dur": 455,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 882.2,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320150644,
+          "dur": 204,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 882.4,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320318500,
+          "dur": 177,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 1050.2,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320318589,
+          "dur": 78,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 1050.3,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "layouts": [
+        {
+          "ts": 1171319734038,
+          "dur": 30106,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 50,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 50
+          },
+          "endData": null,
+          "t": 465.8
+        },
+        {
+          "ts": 1171319876953,
+          "dur": 4873,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 608.7
+        },
+        {
+          "ts": 1171319901313,
+          "dur": 1002,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 633.1
+        },
+        {
+          "ts": 1171319909437,
+          "dur": 1804,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 641.2
+        },
+        {
+          "ts": 1171319925517,
+          "dur": 1380,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 21,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 88
+          },
+          "endData": null,
+          "t": 657.3
+        },
+        {
+          "ts": 1171319939417,
+          "dur": 1423,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 15,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 96
+          },
+          "endData": null,
+          "t": 671.2
+        }
+      ],
+      "totalPaints": 7,
+      "totalLayouts": 6,
+      "loading": {
+        "t": 591.7,
+        "wall": 1797568241315,
+        "source": "mutation",
+        "kind": "loading",
+        "status": "idle",
+        "empty": "loading",
+        "text": "设备状态正在读取设备投影…",
+        "rect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "offset": [
+          978,
+          61
+        ],
+        "buttons": []
+      },
+      "ready": {
+        "t": 649.9,
+        "wall": 1797568241373,
+        "source": "mutation-card",
+        "kind": "ready-empty",
+        "status": "ready",
+        "empty": "true",
+        "text": "设备状态未发现设备重试",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "buttons": [
+          "重试"
+        ]
+      },
+      "loadingPaints": [],
+      "readyPaints": [
+        {
+          "ts": 1171320137092,
+          "dur": 392,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 868.8,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320137110,
+          "dur": 368,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 868.8,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320150419,
+          "dur": 455,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 882.2,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320150644,
+          "dur": 204,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 882.4,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320318500,
+          "dur": 177,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 1050.2,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171320318589,
+          "dur": 78,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 1050.3,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "firstCardPaint": {
+        "ts": 1171320137092,
+        "dur": 392,
+        "ph": "X",
+        "pid": 17884,
+        "tid": 66604,
+        "data": {
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "frame": "88128838486669BB9ED5D6924908F44C",
+          "layerId": 0,
+          "nodeId": 2,
+          "nodeName": "#document"
+        },
+        "beginData": null,
+        "t": 868.8,
+        "nodeName": "#document",
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "layerId": 0
+      },
+      "layoutsAfterFirstCardPaint": [],
+      "layoutsBetweenLoadingAndReady": [
+        {
+          "ts": 1171319876953,
+          "dur": 4873,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 608.7
+        },
+        {
+          "ts": 1171319901313,
+          "dur": 1002,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 633.1
+        },
+        {
+          "ts": 1171319909437,
+          "dur": 1804,
+          "ph": "X",
+          "pid": 17884,
+          "tid": 66604,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "88128838486669BB9ED5D6924908F44C",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 641.2
+        }
+      ],
+      "rAF": {
+        "frames": 742,
+        "loadingFrames": 0,
+        "readyFrames": 738,
+        "firstReadyFrameT": 845,
+        "firstFrameT": 438.9,
+        "lastFrameT": 13272.9
+      },
+      "paintEntries": {
+        "firstPaint": {
+          "name": "first-paint",
+          "startTime": 856,
+          "duration": 0,
+          "t": 856
+        },
+        "firstContentfulPaint": {
+          "name": "first-contentful-paint",
+          "startTime": 856,
+          "duration": 0,
+          "t": 856
+        }
+      },
+      "window": {
+        "readyToShowT": 845.6,
+        "visibleShowT": 863.6,
+        "windowVisibleDuringLoading": false
+      },
+      "captures": {
+        "total": 5,
+        "stateCaptures": 3,
+        "stateCaptureShas": [
+          "eeadf3d232613a00d00125f17c8871399a79cb312f3ae9d30e337230556572e5",
+          "ddc3539dca41ed8078116a58ec54eb8ea9357dc3bb0914b6ecd30721a424979e"
+        ],
+        "allStateCapturesIdentical": false,
+        "firstStateCapture": {
+          "name": "state-01-none",
+          "requestedAt": 1797568241149,
+          "capturedAt": 1797568241743,
+          "pageT": 425.2,
+          "status": "none",
+          "sha256": "eeadf3d232613a00d00125f17c8871399a79cb312f3ae9d30e337230556572e5",
+          "bytes": 11343
+        },
+        "readyToShowCapture": {
+          "name": "ready-to-show",
+          "at": 1797568241851,
+          "sha256": "ddc3539dca41ed8078116a58ec54eb8ea9357dc3bb0914b6ecd30721a424979e",
+          "bytes": 18416
+        },
+        "stateCapturesEqualReadyToShow": false
+      },
+      "trace": {
+        "file": "trace-summary.json",
+        "totalEvents": 105198,
+        "layoutCount": 6,
+        "paintCount": 7,
+        "screenshotCount": 0
+      },
+      "conclusion": {
+        "intermediateDomStatePresent": true,
+        "intermediateStatePainted": false,
+        "intermediateStateVisible": false,
+        "firstPaintedCardState": "ready-empty",
+        "loadingPaintCount": 0,
+        "loadingRafFrameCount": 0,
+        "firstCardPaintT": 868.8,
+        "firstCardPaintNode": "#document",
+        "layoutsAfterFirstCardPaint": 0,
+        "candidateNeeded": false
+      },
+      "errors": [],
+      "warnings": []
+    },
+    {
+      "name": "B-first-paint-r1",
+      "startedAt": "2026-12-18T04:28:46.924Z",
+      "finishedAt": "2026-12-18T04:29:09.353Z",
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      },
+      "electron": {
+        "exe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+        "packageElectron": "44.12.2"
+      },
+      "conditions": {
+        "page": {
+          "innerWidth": 1280,
+          "innerHeight": 820,
+          "devicePixelRatio": 1,
+          "visibilityState": "visible",
+          "hasFocus": true,
+          "status": "ready",
+          "cardText": "设备状态未发现设备重试"
+        },
+        "display": {
+          "id": 4221878568,
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080
+          },
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1040
+          },
+          "workAreaSize": {
+            "width": 1920,
+            "height": 1040
+          },
+          "size": {
+            "width": 1920,
+            "height": 1080
+          },
+          "scaleFactor": 1,
+          "rotation": 0,
+          "internal": false
+        },
+        "window": {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        },
+        "gpuFeatureStatus": {
+          "2d_canvas": "enabled",
+          "direct_rendering_display_compositor": "disabled_off_ok",
+          "gpu_compositing": "enabled",
+          "multiple_raster_threads": "enabled_on",
+          "opengl": "enabled_on",
+          "rasterization": "enabled",
+          "raw_draw": "disabled_off_ok",
+          "skia_graphite": "unavailable_off",
+          "trees_in_viz": "disabled_off",
+          "video_decode": "enabled",
+          "video_encode": "enabled",
+          "webgl": "enabled",
+          "webgpu": "enabled",
+          "webnn": "disabled_off"
+        }
+      },
+      "states": [
+        {
+          "t": 426.8,
+          "wall": 1797568131454,
+          "source": "mutation",
+          "kind": "none",
+          "status": null,
+          "empty": null,
+          "text": null,
+          "rect": null,
+          "offset": null,
+          "buttons": null
+        },
+        {
+          "t": 714.1,
+          "wall": 1797568131741,
+          "source": "mutation",
+          "kind": "loading",
+          "status": "idle",
+          "empty": "loading",
+          "text": "设备状态正在读取设备投影…",
+          "rect": [
+            302,
+            40,
+            978,
+            61
+          ],
+          "offset": [
+            978,
+            61
+          ],
+          "buttons": []
+        },
+        {
+          "t": 767.4,
+          "wall": 1797568131795,
+          "source": "mutation-card",
+          "kind": "ready-empty",
+          "status": "ready",
+          "empty": "true",
+          "text": "设备状态未发现设备重试",
+          "rect": [
+            302,
+            40,
+            978,
+            95
+          ],
+          "offset": [
+            978,
+            95
+          ],
+          "buttons": [
+            "重试"
+          ]
+        }
+      ],
+      "paintCountsByState": [
+        {
+          "kind": "none",
+          "t": 426.8,
+          "nextT": 714.1,
+          "paints": [
+            {
+              "t": 539.8,
+              "nodeName": "#document"
+            }
+          ]
+        },
+        {
+          "kind": "loading",
+          "t": 714.1,
+          "nextT": 767.4,
+          "paints": []
+        },
+        {
+          "kind": "ready-empty",
+          "t": 767.4,
+          "nextT": null,
+          "paints": [
+            {
+              "t": 930.8,
+              "nodeName": "#document"
+            },
+            {
+              "t": 930.8,
+              "nodeName": "HTML"
+            },
+            {
+              "t": 935,
+              "nodeName": "#document"
+            },
+            {
+              "t": 935,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            },
+            {
+              "t": 951.4,
+              "nodeName": "#document"
+            },
+            {
+              "t": 951.5,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            },
+            {
+              "t": 1120.3,
+              "nodeName": "#document"
+            },
+            {
+              "t": 1120.4,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            }
+          ]
+        }
+      ],
+      "paints": [
+        {
+          "ts": 1171210110540,
+          "dur": 380,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 539.8,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210501506,
+          "dur": 717,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 930.8,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210501529,
+          "dur": 681,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 930.8,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210505692,
+          "dur": 199,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 935,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210505768,
+          "dur": 109,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 935,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210522128,
+          "dur": 317,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 951.4,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210522271,
+          "dur": 153,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 951.5,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210691002,
+          "dur": 184,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 1120.3,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210691089,
+          "dur": 86,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 1120.4,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "layouts": [
+        {
+          "ts": 1171210079571,
+          "dur": 30499,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 50,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 50
+          },
+          "endData": null,
+          "t": 508.8
+        },
+        {
+          "ts": 1171210305087,
+          "dur": 4261,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 734.3
+        },
+        {
+          "ts": 1171210326780,
+          "dur": 869,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 756
+        },
+        {
+          "ts": 1171210334045,
+          "dur": 2181,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 763.3
+        },
+        {
+          "ts": 1171210352209,
+          "dur": 2467,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 21,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 88
+          },
+          "endData": null,
+          "t": 781.5
+        },
+        {
+          "ts": 1171210361205,
+          "dur": 1651,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 15,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 96
+          },
+          "endData": null,
+          "t": 790.5
+        }
+      ],
+      "totalPaints": 9,
+      "totalLayouts": 6,
+      "loading": {
+        "t": 714.1,
+        "wall": 1797568131741,
+        "source": "mutation",
+        "kind": "loading",
+        "status": "idle",
+        "empty": "loading",
+        "text": "设备状态正在读取设备投影…",
+        "rect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "offset": [
+          978,
+          61
+        ],
+        "buttons": []
+      },
+      "ready": {
+        "t": 767.4,
+        "wall": 1797568131795,
+        "source": "mutation-card",
+        "kind": "ready-empty",
+        "status": "ready",
+        "empty": "true",
+        "text": "设备状态未发现设备重试",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "buttons": [
+          "重试"
+        ]
+      },
+      "loadingPaints": [],
+      "readyPaints": [
+        {
+          "ts": 1171210501506,
+          "dur": 717,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 930.8,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210501529,
+          "dur": 681,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 930.8,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210505692,
+          "dur": 199,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 935,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210505768,
+          "dur": 109,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 935,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210522128,
+          "dur": 317,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 951.4,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210522271,
+          "dur": 153,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 951.5,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210691002,
+          "dur": 184,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 1120.3,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171210691089,
+          "dur": 86,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 1120.4,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "firstCardPaint": {
+        "ts": 1171210501506,
+        "dur": 717,
+        "ph": "X",
+        "pid": 30772,
+        "tid": 70100,
+        "data": {
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+          "layerId": 0,
+          "nodeId": 2,
+          "nodeName": "#document"
+        },
+        "beginData": null,
+        "t": 930.8,
+        "nodeName": "#document",
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "layerId": 0
+      },
+      "layoutsAfterFirstCardPaint": [],
+      "layoutsBetweenLoadingAndReady": [
+        {
+          "ts": 1171210305087,
+          "dur": 4261,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 734.3
+        },
+        {
+          "ts": 1171210326780,
+          "dur": 869,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 756
+        },
+        {
+          "ts": 1171210334045,
+          "dur": 2181,
+          "ph": "X",
+          "pid": 30772,
+          "tid": 70100,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "D56DD3EC7AD4BE5A6C9B9AEFE6A793E5",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 763.3
+        }
+      ],
+      "rAF": {
+        "frames": 842,
+        "loadingFrames": 0,
+        "readyFrames": 839,
+        "firstReadyFrameT": 904.9,
+        "firstFrameT": 480.9,
+        "lastFrameT": 15006
+      },
+      "paintEntries": {
+        "firstPaint": {
+          "name": "first-paint",
+          "startTime": 908,
+          "duration": 0,
+          "t": 908
+        },
+        "firstContentfulPaint": {
+          "name": "first-contentful-paint",
+          "startTime": 908,
+          "duration": 0,
+          "t": 908
+        }
+      },
+      "window": {
+        "readyToShowT": 906.2,
+        "visibleShowT": 921.2,
+        "windowVisibleDuringLoading": false
+      },
+      "captures": {
+        "total": 0,
+        "stateCaptures": 0,
+        "stateCaptureShas": [],
+        "allStateCapturesIdentical": false,
+        "firstStateCapture": null,
+        "readyToShowCapture": null,
+        "stateCapturesEqualReadyToShow": false
+      },
+      "trace": {
+        "file": "trace-summary.json",
+        "totalEvents": 118132,
+        "layoutCount": 6,
+        "paintCount": 9,
+        "screenshotCount": 0
+      },
+      "conclusion": {
+        "intermediateDomStatePresent": true,
+        "intermediateStatePainted": false,
+        "intermediateStateVisible": false,
+        "firstPaintedCardState": "ready-empty",
+        "loadingPaintCount": 0,
+        "loadingRafFrameCount": 0,
+        "firstCardPaintT": 930.8,
+        "firstCardPaintNode": "#document",
+        "layoutsAfterFirstCardPaint": 0,
+        "candidateNeeded": false
+      },
+      "errors": [],
+      "warnings": []
+    },
+    {
+      "name": "B-first-paint-r2",
+      "startedAt": "2026-12-18T04:29:10.409Z",
+      "finishedAt": "2026-12-18T04:29:31.321Z",
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      },
+      "electron": {
+        "exe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+        "packageElectron": "44.12.2"
+      },
+      "conditions": {
+        "page": {
+          "innerWidth": 1280,
+          "innerHeight": 820,
+          "devicePixelRatio": 1,
+          "visibilityState": "visible",
+          "hasFocus": true,
+          "status": "ready",
+          "cardText": "设备状态未发现设备重试"
+        },
+        "display": {
+          "id": 4221878568,
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080
+          },
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1040
+          },
+          "workAreaSize": {
+            "width": 1920,
+            "height": 1040
+          },
+          "size": {
+            "width": 1920,
+            "height": 1080
+          },
+          "scaleFactor": 1,
+          "rotation": 0,
+          "internal": false
+        },
+        "window": {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        },
+        "gpuFeatureStatus": {
+          "2d_canvas": "enabled",
+          "direct_rendering_display_compositor": "disabled_off_ok",
+          "gpu_compositing": "enabled",
+          "multiple_raster_threads": "enabled_on",
+          "opengl": "enabled_on",
+          "rasterization": "enabled",
+          "raw_draw": "disabled_off_ok",
+          "skia_graphite": "unavailable_off",
+          "trees_in_viz": "disabled_off",
+          "video_decode": "enabled",
+          "video_encode": "enabled",
+          "webgl": "enabled",
+          "webgpu": "enabled",
+          "webnn": "disabled_off"
+        }
+      },
+      "states": [
+        {
+          "t": 388.5,
+          "wall": 1797568153476,
+          "source": "mutation",
+          "kind": "none",
+          "status": null,
+          "empty": null,
+          "text": null,
+          "rect": null,
+          "offset": null,
+          "buttons": null
+        },
+        {
+          "t": 559.8,
+          "wall": 1797568153648,
+          "source": "mutation",
+          "kind": "loading",
+          "status": "idle",
+          "empty": "loading",
+          "text": "设备状态正在读取设备投影…",
+          "rect": [
+            302,
+            40,
+            978,
+            61
+          ],
+          "offset": [
+            978,
+            61
+          ],
+          "buttons": []
+        },
+        {
+          "t": 613.8,
+          "wall": 1797568153701,
+          "source": "mutation-card",
+          "kind": "ready-empty",
+          "status": "ready",
+          "empty": "true",
+          "text": "设备状态未发现设备重试",
+          "rect": [
+            302,
+            40,
+            978,
+            95
+          ],
+          "offset": [
+            978,
+            95
+          ],
+          "buttons": [
+            "重试"
+          ]
+        }
+      ],
+      "paintCountsByState": [
+        {
+          "kind": "none",
+          "t": 388.5,
+          "nextT": 559.8,
+          "paints": [
+            {
+              "t": 470,
+              "nodeName": "#document"
+            }
+          ]
+        },
+        {
+          "kind": "loading",
+          "t": 559.8,
+          "nextT": 613.8,
+          "paints": []
+        },
+        {
+          "kind": "ready-empty",
+          "t": 613.8,
+          "nextT": null,
+          "paints": [
+            {
+              "t": 826.1,
+              "nodeName": "#document"
+            },
+            {
+              "t": 826.1,
+              "nodeName": "HTML"
+            },
+            {
+              "t": 829.7,
+              "nodeName": "#document"
+            },
+            {
+              "t": 829.8,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            },
+            {
+              "t": 845.4,
+              "nodeName": "#document"
+            },
+            {
+              "t": 845.5,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            },
+            {
+              "t": 1005.5,
+              "nodeName": "#document"
+            },
+            {
+              "t": 1005.6,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            }
+          ]
+        }
+      ],
+      "paints": [
+        {
+          "ts": 1171232094666,
+          "dur": 379,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 470,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232450728,
+          "dur": 491,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 826.1,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232450748,
+          "dur": 463,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 826.1,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232454294,
+          "dur": 346,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 829.7,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232454476,
+          "dur": 145,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 829.8,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232470049,
+          "dur": 223,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 845.4,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232470138,
+          "dur": 118,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 845.5,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232630117,
+          "dur": 222,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 1005.5,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232630188,
+          "dur": 117,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 1005.6,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "layouts": [
+        {
+          "ts": 1171232063141,
+          "dur": 30987,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "beginData": {
+            "dirtyObjects": 50,
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "partialLayout": false,
+            "totalObjects": 50
+          },
+          "endData": null,
+          "t": 438.5
+        },
+        {
+          "ts": 1171232209312,
+          "dur": 5872,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 584.7
+        },
+        {
+          "ts": 1171232236705,
+          "dur": 1134,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 612.1
+        },
+        {
+          "ts": 1171232244955,
+          "dur": 1813,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 620.3
+        },
+        {
+          "ts": 1171232261017,
+          "dur": 1136,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "beginData": {
+            "dirtyObjects": 21,
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "partialLayout": false,
+            "totalObjects": 88
+          },
+          "endData": null,
+          "t": 636.4
+        },
+        {
+          "ts": 1171232268239,
+          "dur": 1434,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "beginData": {
+            "dirtyObjects": 15,
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "partialLayout": false,
+            "totalObjects": 96
+          },
+          "endData": null,
+          "t": 643.6
+        }
+      ],
+      "totalPaints": 9,
+      "totalLayouts": 6,
+      "loading": {
+        "t": 559.8,
+        "wall": 1797568153648,
+        "source": "mutation",
+        "kind": "loading",
+        "status": "idle",
+        "empty": "loading",
+        "text": "设备状态正在读取设备投影…",
+        "rect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "offset": [
+          978,
+          61
+        ],
+        "buttons": []
+      },
+      "ready": {
+        "t": 613.8,
+        "wall": 1797568153701,
+        "source": "mutation-card",
+        "kind": "ready-empty",
+        "status": "ready",
+        "empty": "true",
+        "text": "设备状态未发现设备重试",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "buttons": [
+          "重试"
+        ]
+      },
+      "loadingPaints": [],
+      "readyPaints": [
+        {
+          "ts": 1171232450728,
+          "dur": 491,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 826.1,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232450748,
+          "dur": 463,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 826.1,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232454294,
+          "dur": 346,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 829.7,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232454476,
+          "dur": 145,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 829.8,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232470049,
+          "dur": 223,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 845.4,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232470138,
+          "dur": 118,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 845.5,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232630117,
+          "dur": 222,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 1005.5,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171232630188,
+          "dur": 117,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 1005.6,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "firstCardPaint": {
+        "ts": 1171232450728,
+        "dur": 491,
+        "ph": "X",
+        "pid": 19532,
+        "tid": 28112,
+        "data": {
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "frame": "2A92D4FC909E27F46042CE343AF3468C",
+          "layerId": 0,
+          "nodeId": 2,
+          "nodeName": "#document"
+        },
+        "beginData": null,
+        "t": 826.1,
+        "nodeName": "#document",
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "layerId": 0
+      },
+      "layoutsAfterFirstCardPaint": [],
+      "layoutsBetweenLoadingAndReady": [
+        {
+          "ts": 1171232209312,
+          "dur": 5872,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 584.7
+        },
+        {
+          "ts": 1171232236705,
+          "dur": 1134,
+          "ph": "X",
+          "pid": 19532,
+          "tid": 28112,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "2A92D4FC909E27F46042CE343AF3468C",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 612.1
+        }
+      ],
+      "rAF": {
+        "frames": 851,
+        "loadingFrames": 0,
+        "readyFrames": 847,
+        "firstReadyFrameT": 793.9,
+        "firstFrameT": 403.5,
+        "lastFrameT": 15011.5
+      },
+      "paintEntries": {
+        "firstPaint": {
+          "name": "first-paint",
+          "startTime": 796,
+          "duration": 0,
+          "t": 796
+        },
+        "firstContentfulPaint": {
+          "name": "first-contentful-paint",
+          "startTime": 796,
+          "duration": 0,
+          "t": 796
+        }
+      },
+      "window": {
+        "readyToShowT": 795.8,
+        "visibleShowT": 811.8,
+        "windowVisibleDuringLoading": false
+      },
+      "captures": {
+        "total": 0,
+        "stateCaptures": 0,
+        "stateCaptureShas": [],
+        "allStateCapturesIdentical": false,
+        "firstStateCapture": null,
+        "readyToShowCapture": null,
+        "stateCapturesEqualReadyToShow": false
+      },
+      "trace": {
+        "file": "trace-summary.json",
+        "totalEvents": 119007,
+        "layoutCount": 6,
+        "paintCount": 9,
+        "screenshotCount": 0
+      },
+      "conclusion": {
+        "intermediateDomStatePresent": true,
+        "intermediateStatePainted": false,
+        "intermediateStateVisible": false,
+        "firstPaintedCardState": "ready-empty",
+        "loadingPaintCount": 0,
+        "loadingRafFrameCount": 0,
+        "firstCardPaintT": 826.1,
+        "firstCardPaintNode": "#document",
+        "layoutsAfterFirstCardPaint": 0,
+        "candidateNeeded": false
+      },
+      "errors": [],
+      "warnings": []
+    },
+    {
+      "name": "B-first-paint-r3",
+      "startedAt": "2026-12-18T04:29:32.396Z",
+      "finishedAt": "2026-12-18T04:29:53.280Z",
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      },
+      "electron": {
+        "exe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+        "packageElectron": "44.12.2"
+      },
+      "conditions": {
+        "page": {
+          "innerWidth": 1280,
+          "innerHeight": 820,
+          "devicePixelRatio": 1,
+          "visibilityState": "visible",
+          "hasFocus": true,
+          "status": "ready",
+          "cardText": "设备状态未发现设备重试"
+        },
+        "display": {
+          "id": 4221878568,
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080
+          },
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1040
+          },
+          "workAreaSize": {
+            "width": 1920,
+            "height": 1040
+          },
+          "size": {
+            "width": 1920,
+            "height": 1080
+          },
+          "scaleFactor": 1,
+          "rotation": 0,
+          "internal": false
+        },
+        "window": {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        },
+        "gpuFeatureStatus": {
+          "2d_canvas": "enabled",
+          "direct_rendering_display_compositor": "disabled_off_ok",
+          "gpu_compositing": "enabled",
+          "multiple_raster_threads": "enabled_on",
+          "opengl": "enabled_on",
+          "rasterization": "enabled",
+          "raw_draw": "disabled_off_ok",
+          "skia_graphite": "unavailable_off",
+          "trees_in_viz": "disabled_off",
+          "video_decode": "enabled",
+          "video_encode": "enabled",
+          "webgl": "enabled",
+          "webgpu": "enabled",
+          "webnn": "disabled_off"
+        }
+      },
+      "states": [
+        {
+          "t": 399.7,
+          "wall": 1797568175473,
+          "source": "mutation",
+          "kind": "none",
+          "status": null,
+          "empty": null,
+          "text": null,
+          "rect": null,
+          "offset": null,
+          "buttons": null
+        },
+        {
+          "t": 570.4,
+          "wall": 1797568175643,
+          "source": "mutation",
+          "kind": "loading",
+          "status": "idle",
+          "empty": "loading",
+          "text": "设备状态正在读取设备投影…",
+          "rect": [
+            302,
+            40,
+            978,
+            61
+          ],
+          "offset": [
+            978,
+            61
+          ],
+          "buttons": []
+        },
+        {
+          "t": 623.1,
+          "wall": 1797568175696,
+          "source": "mutation-card",
+          "kind": "ready-empty",
+          "status": "ready",
+          "empty": "true",
+          "text": "设备状态未发现设备重试",
+          "rect": [
+            302,
+            40,
+            978,
+            95
+          ],
+          "offset": [
+            978,
+            95
+          ],
+          "buttons": [
+            "重试"
+          ]
+        }
+      ],
+      "paintCountsByState": [
+        {
+          "kind": "none",
+          "t": 399.7,
+          "nextT": 570.4,
+          "paints": [
+            {
+              "t": 468.8,
+              "nodeName": "#document"
+            }
+          ]
+        },
+        {
+          "kind": "loading",
+          "t": 570.4,
+          "nextT": 623.1,
+          "paints": []
+        },
+        {
+          "kind": "ready-empty",
+          "t": 623.1,
+          "nextT": null,
+          "paints": [
+            {
+              "t": 836.9,
+              "nodeName": "#document"
+            },
+            {
+              "t": 836.9,
+              "nodeName": "HTML"
+            },
+            {
+              "t": 856.7,
+              "nodeName": "#document"
+            },
+            {
+              "t": 856.9,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            },
+            {
+              "t": 1021.4,
+              "nodeName": "#document"
+            },
+            {
+              "t": 1021.5,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            }
+          ]
+        }
+      ],
+      "paints": [
+        {
+          "ts": 1171254084550,
+          "dur": 537,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 468.8,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254452561,
+          "dur": 307,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 836.9,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254452582,
+          "dur": 282,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 836.9,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254472388,
+          "dur": 543,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 856.7,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254472626,
+          "dur": 271,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 856.9,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254637137,
+          "dur": 154,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 1021.4,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254637209,
+          "dur": 72,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 1021.5,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "layouts": [
+        {
+          "ts": 1171254054423,
+          "dur": 29203,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "beginData": {
+            "dirtyObjects": 50,
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "partialLayout": false,
+            "totalObjects": 50
+          },
+          "endData": null,
+          "t": 438.7
+        },
+        {
+          "ts": 1171254207193,
+          "dur": 4042,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 591.5
+        },
+        {
+          "ts": 1171254230348,
+          "dur": 882,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 614.6
+        },
+        {
+          "ts": 1171254240081,
+          "dur": 1850,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 624.4
+        },
+        {
+          "ts": 1171254253620,
+          "dur": 1511,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "beginData": {
+            "dirtyObjects": 21,
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "partialLayout": false,
+            "totalObjects": 88
+          },
+          "endData": null,
+          "t": 637.9
+        },
+        {
+          "ts": 1171254263074,
+          "dur": 1066,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "beginData": {
+            "dirtyObjects": 15,
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "partialLayout": false,
+            "totalObjects": 96
+          },
+          "endData": null,
+          "t": 647.4
+        }
+      ],
+      "totalPaints": 7,
+      "totalLayouts": 6,
+      "loading": {
+        "t": 570.4,
+        "wall": 1797568175643,
+        "source": "mutation",
+        "kind": "loading",
+        "status": "idle",
+        "empty": "loading",
+        "text": "设备状态正在读取设备投影…",
+        "rect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "offset": [
+          978,
+          61
+        ],
+        "buttons": []
+      },
+      "ready": {
+        "t": 623.1,
+        "wall": 1797568175696,
+        "source": "mutation-card",
+        "kind": "ready-empty",
+        "status": "ready",
+        "empty": "true",
+        "text": "设备状态未发现设备重试",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "buttons": [
+          "重试"
+        ]
+      },
+      "loadingPaints": [],
+      "readyPaints": [
+        {
+          "ts": 1171254452561,
+          "dur": 307,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 836.9,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254452582,
+          "dur": 282,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 836.9,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254472388,
+          "dur": 543,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 856.7,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254472626,
+          "dur": 271,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 856.9,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254637137,
+          "dur": 154,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 1021.4,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171254637209,
+          "dur": 72,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 1021.5,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "firstCardPaint": {
+        "ts": 1171254452561,
+        "dur": 307,
+        "ph": "X",
+        "pid": 23532,
+        "tid": 52492,
+        "data": {
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "frame": "01E75BC05DA72DF761364A24C473D292",
+          "layerId": 0,
+          "nodeId": 2,
+          "nodeName": "#document"
+        },
+        "beginData": null,
+        "t": 836.9,
+        "nodeName": "#document",
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "layerId": 0
+      },
+      "layoutsAfterFirstCardPaint": [],
+      "layoutsBetweenLoadingAndReady": [
+        {
+          "ts": 1171254207193,
+          "dur": 4042,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 591.5
+        },
+        {
+          "ts": 1171254230348,
+          "dur": 882,
+          "ph": "X",
+          "pid": 23532,
+          "tid": 52492,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "01E75BC05DA72DF761364A24C473D292",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 614.6
+        }
+      ],
+      "rAF": {
+        "frames": 848,
+        "loadingFrames": 0,
+        "readyFrames": 844,
+        "firstReadyFrameT": 810.2,
+        "firstFrameT": 410.3,
+        "lastFrameT": 15009.1
+      },
+      "paintEntries": {
+        "firstPaint": {
+          "name": "first-paint",
+          "startTime": 828,
+          "duration": 0,
+          "t": 828
+        },
+        "firstContentfulPaint": {
+          "name": "first-contentful-paint",
+          "startTime": 828,
+          "duration": 0,
+          "t": 828
+        }
+      },
+      "window": {
+        "readyToShowT": 811.6,
+        "visibleShowT": 832.6,
+        "windowVisibleDuringLoading": false
+      },
+      "captures": {
+        "total": 0,
+        "stateCaptures": 0,
+        "stateCaptureShas": [],
+        "allStateCapturesIdentical": false,
+        "firstStateCapture": null,
+        "readyToShowCapture": null,
+        "stateCapturesEqualReadyToShow": false
+      },
+      "trace": {
+        "file": "trace-summary.json",
+        "totalEvents": 118552,
+        "layoutCount": 6,
+        "paintCount": 7,
+        "screenshotCount": 0
+      },
+      "conclusion": {
+        "intermediateDomStatePresent": true,
+        "intermediateStatePainted": false,
+        "intermediateStateVisible": false,
+        "firstPaintedCardState": "ready-empty",
+        "loadingPaintCount": 0,
+        "loadingRafFrameCount": 0,
+        "firstCardPaintT": 836.9,
+        "firstCardPaintNode": "#document",
+        "layoutsAfterFirstCardPaint": 0,
+        "candidateNeeded": false
+      },
+      "errors": [],
+      "warnings": []
+    },
+    {
+      "name": "B-first-paint-r4",
+      "startedAt": "2026-12-18T04:29:54.308Z",
+      "finishedAt": "2026-12-18T04:30:15.143Z",
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      },
+      "electron": {
+        "exe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+        "packageElectron": "44.12.2"
+      },
+      "conditions": {
+        "page": {
+          "innerWidth": 1280,
+          "innerHeight": 820,
+          "devicePixelRatio": 1,
+          "visibilityState": "visible",
+          "hasFocus": true,
+          "status": "ready",
+          "cardText": "设备状态未发现设备重试"
+        },
+        "display": {
+          "id": 4221878568,
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080
+          },
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1040
+          },
+          "workAreaSize": {
+            "width": 1920,
+            "height": 1040
+          },
+          "size": {
+            "width": 1920,
+            "height": 1080
+          },
+          "scaleFactor": 1,
+          "rotation": 0,
+          "internal": false
+        },
+        "window": {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        },
+        "gpuFeatureStatus": {
+          "2d_canvas": "enabled",
+          "direct_rendering_display_compositor": "disabled_off_ok",
+          "gpu_compositing": "enabled",
+          "multiple_raster_threads": "enabled_on",
+          "opengl": "enabled_on",
+          "rasterization": "enabled",
+          "raw_draw": "disabled_off_ok",
+          "skia_graphite": "unavailable_off",
+          "trees_in_viz": "disabled_off",
+          "video_decode": "enabled",
+          "video_encode": "enabled",
+          "webgl": "enabled",
+          "webgpu": "enabled",
+          "webnn": "disabled_off"
+        }
+      },
+      "states": [
+        {
+          "t": 195.6,
+          "wall": 1797568197138,
+          "source": "mutation",
+          "kind": "none",
+          "status": null,
+          "empty": null,
+          "text": null,
+          "rect": null,
+          "offset": null,
+          "buttons": null
+        },
+        {
+          "t": 371.3,
+          "wall": 1797568197313,
+          "source": "mutation",
+          "kind": "loading",
+          "status": "idle",
+          "empty": "loading",
+          "text": "设备状态正在读取设备投影…",
+          "rect": [
+            302,
+            40,
+            978,
+            61
+          ],
+          "offset": [
+            978,
+            61
+          ],
+          "buttons": []
+        },
+        {
+          "t": 445,
+          "wall": 1797568197387,
+          "source": "mutation-card",
+          "kind": "ready-empty",
+          "status": "ready",
+          "empty": "true",
+          "text": "设备状态未发现设备重试",
+          "rect": [
+            302,
+            40,
+            978,
+            95
+          ],
+          "offset": [
+            978,
+            95
+          ],
+          "buttons": [
+            "重试"
+          ]
+        }
+      ],
+      "paintCountsByState": [
+        {
+          "kind": "none",
+          "t": 195.6,
+          "nextT": 371.3,
+          "paints": [
+            {
+              "t": 275.2,
+              "nodeName": "#document"
+            }
+          ]
+        },
+        {
+          "kind": "loading",
+          "t": 371.3,
+          "nextT": 445,
+          "paints": []
+        },
+        {
+          "kind": "ready-empty",
+          "t": 445,
+          "nextT": null,
+          "paints": [
+            {
+              "t": 508.6,
+              "nodeName": "#document"
+            },
+            {
+              "t": 508.6,
+              "nodeName": "HTML"
+            },
+            {
+              "t": 514.7,
+              "nodeName": "#document"
+            },
+            {
+              "t": 514.8,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            },
+            {
+              "t": 906.3,
+              "nodeName": "#document"
+            },
+            {
+              "t": 906.4,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            }
+          ]
+        }
+      ],
+      "paints": [
+        {
+          "ts": 1171275762198,
+          "dur": 532,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 275.2,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171275995603,
+          "dur": 288,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 508.6,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171275995622,
+          "dur": 258,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 508.6,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171276001666,
+          "dur": 279,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 514.7,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171276001784,
+          "dur": 118,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 514.8,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171276393290,
+          "dur": 147,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 906.3,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171276393356,
+          "dur": 73,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 906.4,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "layouts": [
+        {
+          "ts": 1171275723689,
+          "dur": 37875,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 50,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 50
+          },
+          "endData": null,
+          "t": 236.7
+        },
+        {
+          "ts": 1171275877137,
+          "dur": 4027,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 390.1
+        },
+        {
+          "ts": 1171275898880,
+          "dur": 1363,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 411.9
+        },
+        {
+          "ts": 1171275911307,
+          "dur": 2990,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 424.3
+        },
+        {
+          "ts": 1171275942117,
+          "dur": 2219,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 21,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 88
+          },
+          "endData": null,
+          "t": 455.1
+        },
+        {
+          "ts": 1171275953822,
+          "dur": 1411,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 15,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 96
+          },
+          "endData": null,
+          "t": 466.8
+        }
+      ],
+      "totalPaints": 7,
+      "totalLayouts": 6,
+      "loading": {
+        "t": 371.3,
+        "wall": 1797568197313,
+        "source": "mutation",
+        "kind": "loading",
+        "status": "idle",
+        "empty": "loading",
+        "text": "设备状态正在读取设备投影…",
+        "rect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "offset": [
+          978,
+          61
+        ],
+        "buttons": []
+      },
+      "ready": {
+        "t": 445,
+        "wall": 1797568197387,
+        "source": "mutation-card",
+        "kind": "ready-empty",
+        "status": "ready",
+        "empty": "true",
+        "text": "设备状态未发现设备重试",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "buttons": [
+          "重试"
+        ]
+      },
+      "loadingPaints": [],
+      "readyPaints": [
+        {
+          "ts": 1171275995603,
+          "dur": 288,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 508.6,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171275995622,
+          "dur": 258,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 508.6,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171276001666,
+          "dur": 279,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 514.7,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171276001784,
+          "dur": 118,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 514.8,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171276393290,
+          "dur": 147,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 906.3,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171276393356,
+          "dur": 73,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 906.4,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "firstCardPaint": {
+        "ts": 1171275995603,
+        "dur": 288,
+        "ph": "X",
+        "pid": 4620,
+        "tid": 60924,
+        "data": {
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+          "layerId": 0,
+          "nodeId": 2,
+          "nodeName": "#document"
+        },
+        "beginData": null,
+        "t": 508.6,
+        "nodeName": "#document",
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "layerId": 0
+      },
+      "layoutsAfterFirstCardPaint": [],
+      "layoutsBetweenLoadingAndReady": [
+        {
+          "ts": 1171275877137,
+          "dur": 4027,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 390.1
+        },
+        {
+          "ts": 1171275898880,
+          "dur": 1363,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 411.9
+        },
+        {
+          "ts": 1171275911307,
+          "dur": 2990,
+          "ph": "X",
+          "pid": 4620,
+          "tid": 60924,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "ABE59E02DD4B35FADE40F14B556CF68D",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 424.3
+        }
+      ],
+      "rAF": {
+        "frames": 843,
+        "loadingFrames": 0,
+        "readyFrames": 842,
+        "firstReadyFrameT": 484.1,
+        "firstFrameT": 210.1,
+        "lastFrameT": 15005.5
+      },
+      "paintEntries": {
+        "firstPaint": {
+          "name": "first-paint",
+          "startTime": 892,
+          "duration": 0,
+          "t": 892
+        },
+        "firstContentfulPaint": {
+          "name": "first-contentful-paint",
+          "startTime": 892,
+          "duration": 0,
+          "t": 892
+        }
+      },
+      "window": {
+        "readyToShowT": 484.3,
+        "visibleShowT": 500.3,
+        "windowVisibleDuringLoading": false
+      },
+      "captures": {
+        "total": 0,
+        "stateCaptures": 0,
+        "stateCaptureShas": [],
+        "allStateCapturesIdentical": false,
+        "firstStateCapture": null,
+        "readyToShowCapture": null,
+        "stateCapturesEqualReadyToShow": false
+      },
+      "trace": {
+        "file": "trace-summary.json",
+        "totalEvents": 118171,
+        "layoutCount": 6,
+        "paintCount": 7,
+        "screenshotCount": 0
+      },
+      "conclusion": {
+        "intermediateDomStatePresent": true,
+        "intermediateStatePainted": false,
+        "intermediateStateVisible": false,
+        "firstPaintedCardState": "ready-empty",
+        "loadingPaintCount": 0,
+        "loadingRafFrameCount": 0,
+        "firstCardPaintT": 508.6,
+        "firstCardPaintNode": "#document",
+        "layoutsAfterFirstCardPaint": 0,
+        "candidateNeeded": false
+      },
+      "errors": [],
+      "warnings": []
+    },
+    {
+      "name": "B-first-paint-r5",
+      "startedAt": "2026-12-18T04:30:16.203Z",
+      "finishedAt": "2026-12-18T04:30:37.154Z",
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      },
+      "electron": {
+        "exe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+        "packageElectron": "44.12.2"
+      },
+      "conditions": {
+        "page": {
+          "innerWidth": 1280,
+          "innerHeight": 820,
+          "devicePixelRatio": 1,
+          "visibilityState": "visible",
+          "hasFocus": true,
+          "status": "ready",
+          "cardText": "设备状态未发现设备重试"
+        },
+        "display": {
+          "id": 4221878568,
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080
+          },
+          "workArea": {
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1040
+          },
+          "workAreaSize": {
+            "width": 1920,
+            "height": 1040
+          },
+          "size": {
+            "width": 1920,
+            "height": 1080
+          },
+          "scaleFactor": 1,
+          "rotation": 0,
+          "internal": false
+        },
+        "window": {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        },
+        "gpuFeatureStatus": {
+          "2d_canvas": "enabled",
+          "direct_rendering_display_compositor": "disabled_off_ok",
+          "gpu_compositing": "enabled",
+          "multiple_raster_threads": "enabled_on",
+          "opengl": "enabled_on",
+          "rasterization": "enabled",
+          "raw_draw": "disabled_off_ok",
+          "skia_graphite": "unavailable_off",
+          "trees_in_viz": "disabled_off",
+          "video_decode": "enabled",
+          "video_encode": "enabled",
+          "webgl": "enabled",
+          "webgpu": "enabled",
+          "webnn": "disabled_off"
+        }
+      },
+      "states": [
+        {
+          "t": 228.2,
+          "wall": 1797568219140,
+          "source": "mutation",
+          "kind": "none",
+          "status": null,
+          "empty": null,
+          "text": null,
+          "rect": null,
+          "offset": null,
+          "buttons": null
+        },
+        {
+          "t": 412,
+          "wall": 1797568219324,
+          "source": "mutation",
+          "kind": "loading",
+          "status": "idle",
+          "empty": "loading",
+          "text": "设备状态正在读取设备投影…",
+          "rect": [
+            302,
+            40,
+            978,
+            61
+          ],
+          "offset": [
+            978,
+            61
+          ],
+          "buttons": []
+        },
+        {
+          "t": 475.9,
+          "wall": 1797568219388,
+          "source": "mutation-card",
+          "kind": "ready-empty",
+          "status": "ready",
+          "empty": "true",
+          "text": "设备状态未发现设备重试",
+          "rect": [
+            302,
+            40,
+            978,
+            95
+          ],
+          "offset": [
+            978,
+            95
+          ],
+          "buttons": [
+            "重试"
+          ]
+        }
+      ],
+      "paintCountsByState": [
+        {
+          "kind": "none",
+          "t": 228.2,
+          "nextT": 412,
+          "paints": [
+            {
+              "t": 305.2,
+              "nodeName": "#document"
+            }
+          ]
+        },
+        {
+          "kind": "loading",
+          "t": 412,
+          "nextT": 475.9,
+          "paints": []
+        },
+        {
+          "kind": "ready-empty",
+          "t": 475.9,
+          "nextT": null,
+          "paints": [
+            {
+              "t": 542.2,
+              "nodeName": "#document"
+            },
+            {
+              "t": 542.2,
+              "nodeName": "HTML"
+            },
+            {
+              "t": 545.8,
+              "nodeName": "#document"
+            },
+            {
+              "t": 545.9,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            },
+            {
+              "t": 929.7,
+              "nodeName": "#document"
+            },
+            {
+              "t": 929.8,
+              "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+            }
+          ]
+        }
+      ],
+      "paints": [
+        {
+          "ts": 1171297760412,
+          "dur": 541,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 305.2,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171297997329,
+          "dur": 280,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 542.2,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171297997347,
+          "dur": 258,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 542.2,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171298000960,
+          "dur": 263,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 545.8,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171298001086,
+          "dur": 121,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 545.9,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171298384887,
+          "dur": 206,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 929.7,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171298384975,
+          "dur": 106,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 929.8,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "layouts": [
+        {
+          "ts": 1171297724110,
+          "dur": 35470,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 50,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 50
+          },
+          "endData": null,
+          "t": 268.9
+        },
+        {
+          "ts": 1171297887026,
+          "dur": 4483,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 431.9
+        },
+        {
+          "ts": 1171297911897,
+          "dur": 1197,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 456.7
+        },
+        {
+          "ts": 1171297921810,
+          "dur": 1955,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 466.6
+        },
+        {
+          "ts": 1171297945806,
+          "dur": 1438,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 21,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 88
+          },
+          "endData": null,
+          "t": 490.6
+        },
+        {
+          "ts": 1171297953740,
+          "dur": 1766,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 15,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 96
+          },
+          "endData": null,
+          "t": 498.6
+        }
+      ],
+      "totalPaints": 7,
+      "totalLayouts": 6,
+      "loading": {
+        "t": 412,
+        "wall": 1797568219324,
+        "source": "mutation",
+        "kind": "loading",
+        "status": "idle",
+        "empty": "loading",
+        "text": "设备状态正在读取设备投影…",
+        "rect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "offset": [
+          978,
+          61
+        ],
+        "buttons": []
+      },
+      "ready": {
+        "t": 475.9,
+        "wall": 1797568219388,
+        "source": "mutation-card",
+        "kind": "ready-empty",
+        "status": "ready",
+        "empty": "true",
+        "text": "设备状态未发现设备重试",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "buttons": [
+          "重试"
+        ]
+      },
+      "loadingPaints": [],
+      "readyPaints": [
+        {
+          "ts": 1171297997329,
+          "dur": 280,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 542.2,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171297997347,
+          "dur": 258,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 11,
+            "nodeName": "HTML"
+          },
+          "beginData": null,
+          "t": 542.2,
+          "nodeName": "HTML",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171298000960,
+          "dur": 263,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 545.8,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171298001086,
+          "dur": 121,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 545.9,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171298384887,
+          "dur": 206,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              1280,
+              0,
+              1280,
+              820,
+              0,
+              820
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 2,
+            "nodeName": "#document"
+          },
+          "beginData": null,
+          "t": 929.7,
+          "nodeName": "#document",
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "layerId": 0
+        },
+        {
+          "ts": 1171298384975,
+          "dur": 106,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "data": {
+            "clip": [
+              0,
+              0,
+              301,
+              0,
+              301,
+              780,
+              0,
+              780
+            ],
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "layerId": 0,
+            "nodeId": 9,
+            "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+          },
+          "beginData": null,
+          "t": 929.8,
+          "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'",
+          "clip": [
+            0,
+            0,
+            301,
+            0,
+            301,
+            780,
+            0,
+            780
+          ],
+          "layerId": 0
+        }
+      ],
+      "firstCardPaint": {
+        "ts": 1171297997329,
+        "dur": 280,
+        "ph": "X",
+        "pid": 5764,
+        "tid": 36124,
+        "data": {
+          "clip": [
+            0,
+            0,
+            1280,
+            0,
+            1280,
+            820,
+            0,
+            820
+          ],
+          "frame": "0659B395E83A94951931DF788D584BFA",
+          "layerId": 0,
+          "nodeId": 2,
+          "nodeName": "#document"
+        },
+        "beginData": null,
+        "t": 542.2,
+        "nodeName": "#document",
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "layerId": 0
+      },
+      "layoutsAfterFirstCardPaint": [],
+      "layoutsBetweenLoadingAndReady": [
+        {
+          "ts": 1171297887026,
+          "dur": 4483,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 9,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 43
+          },
+          "endData": null,
+          "t": 431.9
+        },
+        {
+          "ts": 1171297911897,
+          "dur": 1197,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 45,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 90
+          },
+          "endData": null,
+          "t": 456.7
+        },
+        {
+          "ts": 1171297921810,
+          "dur": 1955,
+          "ph": "X",
+          "pid": 5764,
+          "tid": 36124,
+          "beginData": {
+            "dirtyObjects": 28,
+            "frame": "0659B395E83A94951931DF788D584BFA",
+            "partialLayout": false,
+            "totalObjects": 108
+          },
+          "endData": null,
+          "t": 466.6
+        }
+      ],
+      "rAF": {
+        "frames": 841,
+        "loadingFrames": 0,
+        "readyFrames": 840,
+        "firstReadyFrameT": 516.4,
+        "firstFrameT": 241.3,
+        "lastFrameT": 15001.8
+      },
+      "paintEntries": {
+        "firstPaint": {
+          "name": "first-paint",
+          "startTime": 920,
+          "duration": 0,
+          "t": 920
+        },
+        "firstContentfulPaint": {
+          "name": "first-contentful-paint",
+          "startTime": 920,
+          "duration": 0,
+          "t": 920
+        }
+      },
+      "window": {
+        "readyToShowT": 516.9,
+        "visibleShowT": 537.9,
+        "windowVisibleDuringLoading": false
+      },
+      "captures": {
+        "total": 0,
+        "stateCaptures": 0,
+        "stateCaptureShas": [],
+        "allStateCapturesIdentical": false,
+        "firstStateCapture": null,
+        "readyToShowCapture": null,
+        "stateCapturesEqualReadyToShow": false
+      },
+      "trace": {
+        "file": "trace-summary.json",
+        "totalEvents": 117751,
+        "layoutCount": 6,
+        "paintCount": 7,
+        "screenshotCount": 0
+      },
+      "conclusion": {
+        "intermediateDomStatePresent": true,
+        "intermediateStatePainted": false,
+        "intermediateStateVisible": false,
+        "firstPaintedCardState": "ready-empty",
+        "loadingPaintCount": 0,
+        "loadingRafFrameCount": 0,
+        "firstCardPaintT": 542.2,
+        "firstCardPaintNode": "#document",
+        "layoutsAfterFirstCardPaint": 0,
+        "candidateNeeded": false
+      },
+      "errors": [],
+      "warnings": []
+    }
+  ]
+}

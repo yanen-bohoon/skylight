@@ -1,0 +1,97 @@
+{
+  "pid": 49008,
+  "versions": {
+    "node": "24.23.0",
+    "acorn": "8.19.0",
+    "ada": "4.0.0",
+    "amaro": "1.1.11",
+    "ares": "1.34.9",
+    "brotli": "1.2.0",
+    "cldr": "48.0",
+    "icu": "78.2",
+    "llhttp": "9.4.4",
+    "merve": "1.2.2",
+    "modules": "149",
+    "napi": "10",
+    "nbytes": "0.1.4",
+    "ncrypto": "0.0.1",
+    "nghttp2": "1.71.0",
+    "nghttp3": "",
+    "ngtcp2": "",
+    "openssl": "0.0.0",
+    "simdjson": "5.1.1",
+    "simdutf": "7.7.0",
+    "sqlite": "3.54.1",
+    "tz": "2026e",
+    "undici": "7.30.2",
+    "unicode": "17.0",
+    "uv": "1.52.1",
+    "uvwasi": "0.0.23",
+    "v8": "15.2.124.45-electron.0",
+    "zlib": "1.3.2.1-motley",
+    "zstd": "1.6.0",
+    "electron": "44.12.2",
+    "chrome": "152.0.7977.169"
+  },
+  "appData": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-card-validate-observe-B-nKmBmx\\roaming",
+  "userData": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-card-validate-observe-B-nKmBmx\\ud",
+  "appPath": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate",
+  "execPath": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+  "argv": [
+    "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+    "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate\\shell-probe.mjs",
+    "--user-data-dir=C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-card-validate-observe-B-nKmBmx\\ud",
+    "--remote-debugging-port=57597"
+  ],
+  "cwd": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-gpu-card-validate\\snap-B",
+  "source": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-gpu-card-validate\\snap-B",
+  "marker": {
+    "label": "B",
+    "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+    "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+    "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81"
+  },
+  "variant": null,
+  "loaded": {
+    "entryUrl": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/main.mjs",
+    "entryPath": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-gpu-card-validate\\snap-B\\shell\\main.mjs",
+    "entrySha256": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b",
+    "clientSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+    "windowSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+    "hashes": {
+      "app/main.mjs": "67cd9482bad234b92da10553014cb86325c6c05fe84d985910add48031510508",
+      "app/services.mjs": "55a175ddd834cb18785590b19306c91c19c2d7c480b8beb4beabe61958650803",
+      "host/serial-session.js": "cec1067c83b9f234ab7826eefd73e3baf9a498b5ab4bca4ae881fb5b7bed23e7",
+      "host/serial-service.js": "86ad5db10f53aae1d379c6a1da277d384d42fcee59840174723f06ca8c22a0aa",
+      "host/host-server.js": "138baa3cdcdc3dd2864f651c0338f50287daf7a5cf0d82daffba0056d24fc5ae",
+      "host/protocol.js": "22b1cdf012edc196f44036dda0345d3913aa2b7487e01b0d4569b415823ac15a",
+      "host/actions.js": "26b516734ff5cc0c660a79713e9ed09cb528a55f8bf224a287b28995c8cc30f9",
+      "shell/main.mjs": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b",
+      "shell/bridge.mjs": "2ad92938289d22743babdf8c1c974a160d6cbbb3ead345be75079a7bde864823",
+      "mcp/proxy.mjs": "3673a8493ad19b9fd05ef7a7e0118affc8fd82f7f6093b1459ae651b817b02cc",
+      "client.js": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+      "client-src/ui/panel.js": "72c543684ce0fe70416ff5108014cfead72fbbb575bb2dcfa2f7f7c0646ba5e1",
+      "client-src/lib/i18n.js": "9a1483fd64c54847905975be0a89a07f9def9f1c5b733f683b8b37f8498b87cf",
+      "package.json": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489"
+    }
+  },
+  "factsPort": 57598,
+  "switches": [],
+  "earlyInjection": null,
+  "earlyPreload": {
+    "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate\\early-observe-preload.mjs",
+    "registered": true,
+    "preloadsBefore": [],
+    "preloadsAfter": [
+      {
+        "filePath": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate\\early-observe-preload.mjs",
+        "id": "8471052e-aa4c-423f-abf1-b030578b0ec8",
+        "type": "frame"
+      }
+    ],
+    "errors": [],
+    "id": "8471052e-aa4c-423f-abf1-b030578b0ec8"
+  },
+  "captures": [],
+  "writeAt": "2026-12-18T04:28:50.836Z"
+}

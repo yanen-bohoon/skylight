@@ -1,0 +1,17 @@
+kind,t,node,clip,durationUs,status,text
+paint,496.9,"#document","[0,0,1280,0,1280,820,0,820]",603,,
+paint,868.8,"#document","[0,0,1280,0,1280,820,0,820]",392,,
+paint,868.8,"HTML","[0,0,1280,0,1280,820,0,820]",368,,
+paint,882.2,"#document","[0,0,1280,0,1280,820,0,820]",455,,
+paint,882.4,"ASIDE id='sh-sidebar' class='sh-sidebar'","[0,0,301,0,301,780,0,780]",204,,
+paint,1050.2,"#document","[0,0,1280,0,1280,820,0,820]",177,,
+paint,1050.3,"ASIDE id='sh-sidebar' class='sh-sidebar'","[0,0,301,0,301,780,0,780]",78,,
+layout,465.8,,,30106,,
+layout,608.7,,,4873,,
+layout,633.1,,,1002,,
+layout,641.2,,,1804,,
+layout,657.3,,,1380,,
+layout,671.2,,,1423,,
+state,425.2,,,,none,""
+state,591.7,,,,loading,"设备状态正在读取设备投影…"
+state,649.9,,,,ready-empty,"设备状态未发现设备重试"

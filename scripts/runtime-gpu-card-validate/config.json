@@ -1,0 +1,115 @@
+{
+  "schema": "skylight-runtime-perf-config/1",
+  "name": "skylight-runtime-gpu-card-validate",
+  "description": "明窗 GPU 设备状态摘要卡首绘验证：B 原样 vs 等视觉候选，隔离快照、独立临时 home、交替三对；复用 runtime-perf 的 Host/壳/模拟串口与 runtime-gpu-diagnose 的采样口径。",
+  "project": "baseline-main",
+  "hostEngine": "electron",
+  "agentTransport": "http",
+  "versions": {
+    "product": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+    "productLabel": "B（阶段 0-4 收口，当前产品代码）",
+    "expectedMain": "18f5dd77021e79f77bbe76cadcabd79f5a0f0086",
+    "expectedMainSubject": "docs(gpu-diag): 按专家复核收紧归因并更新下一步验证范围"
+  },
+  "input": {
+    "linePrefix": "B",
+    "idWidth": 8,
+    "separator": " ",
+    "fillerChar": "x",
+    "fillerLength": 68,
+    "lineEnding": "\r\n",
+    "lineBytes": 80
+  },
+  "scenarios": [
+    {
+      "name": "card-validate",
+      "title": "设备卡首绘最小矩阵",
+      "delayMs": 2,
+      "stopReadMs": 0,
+      "note": "仅用于复用 runtime-perf fixture 的配置校验；实际阶段由 cardValidate.phases 定义。"
+    }
+  ],
+  "flash": {
+    "progressSteps": 11,
+    "progressStepMs": 20,
+    "workflowRecords": 2
+  },
+  "profiles": {
+    "validate": {
+      "name": "validate",
+      "description": "最小矩阵：基线 B 原样 vs 等视觉候选，交替三对；每轮 60s 空闲 → 空会话 → 100 行 → 1000 行 → 停流 60s。",
+      "counts": [1],
+      "pairs": 3,
+      "minRoundsPerLabel": 3,
+      "warmRestart": false,
+      "screenshots": true
+    }
+  },
+  "sampling": {
+    "intervalMs": 500,
+    "idleMs": 60000,
+    "openSettleMs": 2000,
+    "postFeedMs": 60000,
+    "factsIntervalMs": 1000,
+    "idleMinMs": 5000
+  },
+  "cardValidate": {
+    "window": {
+      "width": 1280,
+      "height": 820,
+      "contentPixels": "1280x820",
+      "dpr": 1,
+      "scaleFactor": 1,
+      "display": "1920x1080",
+      "note": "与 shell/main.mjs 默认窗口一致；每轮记录 contentBounds/innerWidth/devicePixelRatio/scaleFactor。"
+    },
+    "phases": {
+      "idleMs": 60000,
+      "emptySessionHoldMs": 15000,
+      "openSettleMs": 2000,
+      "feed100": { "count": 100, "delayMs": 2, "holdMs": 12000 },
+      "feed1000": { "count": 1000, "delayMs": 2, "holdMs": 12000 },
+      "stopHoldMs": 60000,
+      "lastWindowMs": 10000
+    },
+    "matrix": {
+      "variants": ["baseline", "candidate"],
+      "pairs": 3,
+      "order": [
+        ["baseline", "candidate"],
+        ["candidate", "baseline"],
+        ["baseline", "candidate"]
+      ],
+      "independentHomePerRound": true,
+      "note": "交替三对；每轮独立临时 SKYLIGHT_HOME/USERPROFILE/APPDATA/LOCALAPPDATA/TEMP/TMP。"
+    },
+    "candidate": {
+      "enabled": true,
+      "switch": "candidate",
+      "description": "等视觉候选：仅改隔离快照副本的 client.js；保持卡片外框、栏宽、行高与位置，首次只提交一份完整可用快照，后续仅更新变化字段。",
+      "modifiedPaths": ["client.js"],
+      "patchFile": "candidate.patch"
+    },
+    "gate": {
+      "idleMetric": "treePrivateMiB",
+      "savingsThresholdMiB": 40,
+      "requireSameDirectionAllPairs": true,
+      "transfer": {
+        "maxNonGpuIncreaseMiB": 5,
+        "minTreeSavingRatioOfGpuSaving": 0.8
+      },
+      "interaction": {
+        "stages": ["empty-session", "feed-100", "feed-1000", "stop-60"],
+        "maxWorseMiB": 10,
+        "maxWorseRatio": 0.1,
+        "repeatablePairs": 2,
+        "functionalChecksMustPass": true
+      }
+    },
+    "postGate": {
+      "dpi150": { "enabledWhenPassed": true, "scaleFactor": 1.5, "note": "通过后用 150% 缩放核对实际像素与等视觉。" },
+      "soak10m": { "enabledWhenPassed": true, "stopMs": 600000, "note": "通过后追加一次 10 分钟停流及恢复检查增长趋势。" },
+      "warmReopen": { "enabled": false, "windows": 5, "note": "暖重开不阻塞首个验证；通过后可选补测。" }
+    }
+  }
+}
