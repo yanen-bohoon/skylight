@@ -210,7 +210,7 @@
 | 干净关闭后 | 0 | 0（原端口 `ECONNREFUSED`） | 0/0/0/0/0 | `d4-e2e.json.close.*`；采样 seq 9–12 |
 | 关闭超时（隔离） | 可能仍为 1 | 可能仍在 | 隔离态不归零，`isolated:1`；`occupancy=unknown(close-timeout)`、`restartRequired:true` | 服务隔离用例；D1 N3 同口径 |
 
-本次 Windows e2e 示例：`tclPort=62049`、假工具 `pid=20092`；`open.startup.waitMs=124`、`connectionLogSettleMs=27`；关闭后 `pidAliveAfterClose=false`、`tcpPortAfterClose=ECONNREFUSED`。运行中 `processes:1`、`listeners:3`（1 TCP + 2 signal 监听）、`pending:1`；关闭后全 0。端口/pid 是本次运行值，不是固定端口。
+本次 Windows e2e 示例：`tclPort=64724`、假工具 `pid=57376`；`open.startup.waitMs=105`、`connectionLogSettleMs=30`；关闭后 `pidAliveAfterClose=false`、`tcpPortAfterClose=ECONNREFUSED`。运行中 `processes:1`、`listeners:3`（1 TCP + 2 signal 监听）、`pending:1`；关闭后全 0。端口/pid 是本次运行值，不是固定端口。
 **口径**：本表是 `debug.openocd` 服务的统计口径，不含 Host 自身的 `/rpc`/`/health` 监听和 Host 进程；Host 仍需 `/rpc` 才能被 dev MCP/窗口调用，所以“0 监听”指**调试服务/OpenOCD 侧**，不是 OS 级零监听。
 
 ---
@@ -231,7 +231,7 @@
 真实 Electron 44.12.2（Windows，隔离 `--user-data-dir`）读到既有设备摘要：
 
 ```text
-[来源未验证] 20:51:20.830
+[来源未验证] 21:28:12.847
 [ocd] debug op=op-d4-run-1 · action=debug.run · phase=running · progress=0/1 · session=openocd-debug-1 · source=openocd
 ```
 
@@ -246,7 +246,7 @@
 - `scripts/debug-d4/dev-mcp-openocd.mjs`：stdio JSON-RPC，`serverInfo.name='skylight-debug-openocd-dev-mcp'`，`tools/list` 恰好 1 个 `debug` 工具，动作 `debug.openocd`；`tools/call` 经真实 Host `/rpc` 的 root+shell 身份。
 - 原始请求/响应在 `d4-mcp-exchange.json`（devMcp **7 条**：initialize/tools/list/open/run/state/read/close，**没有 cancel**；cancel 只在单测/服务用例覆盖。hostRpc 若干 state/stats/devices.state）；无 token。
 - 三处同一 `op-d4-run-1`：Host RPC 的 `debug.openocd state`（running）、dev MCP 的 run/state 响应、窗口摘要。`crossSurface={hostRpcVisible:true,mcpVisible:true,windowVisible:true}`。
-- **B1/B2 e2e 证据**：`open.startup={waitedForExam:true,waitMs:124,connectionLogSettleMs:27,connectionLogsObserved:true}`；`open.startupLogOrder={examBeforeTargets:true,targetsBeforeExam:false,connectLogsLatched:true}`；`open.connectionEvidence={cpu0Examined:true,haltedDuringConnect:true,haltedPc:'0x42015a50',resetCause:{code:21,text:'USB UART reset'}}`。`open.runtime.logTail` 保留假工具 stderr 尾部供复核。
+- **B1/B2 e2e 证据**：`open.startup={waitedForExam:true,waitMs:105,connectionLogSettleMs:30,connectionLogsObserved:true}`；`open.startupLogOrder={examBeforeTargets:true,targetsBeforeExam:false,connectLogsLatched:true}`；`open.connectionEvidence={cpu0Examined:true,haltedDuringConnect:true,haltedPc:'0x42015a50',resetCause:{code:21,text:'USB UART reset'}}`。`open.runtime.logTail` 保留假工具 stderr 尾部供复核。
 - **产品面不变**：`TOOLS` 12、`JSON.stringify(TOOLS)=11,791 B`、守卫 12,288 B、`ACTION_LIST` 41；`TOOL_NAMES` 不含 `debug`。第 13 个产品工具**未通过**。
 
 ---
