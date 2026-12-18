@@ -1,6 +1,6 @@
 {
   "schema": "skylight-debug-d1-e2e/1",
-  "generatedAt": "2026-12-18T10:22:12.331Z",
+  "generatedAt": "2026-12-18T10:40:00.309Z",
   "platform": "win32",
   "node": "v24.15.0",
   "workspace": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0",
@@ -29,10 +29,10 @@
     "unchanged": true
   },
   "host": {
-    "pid": 66724,
-    "discoveryFile": "host-66724-fcy6prns.json",
-    "url": "http://127.0.0.1:64730",
-    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d1-enabled-7dYTb8",
+    "pid": 61244,
+    "discoveryFile": "host-61244-aj8m2bil.json",
+    "url": "http://127.0.0.1:49736",
+    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d1-enabled-mTR3ox",
     "simulated": true
   },
   "mcp": {
@@ -89,25 +89,25 @@
   },
   "progress": [
     {
-      "at": 1797589333095,
+      "at": 1797590401095,
       "step": 0,
       "operationId": "op-d1-e2e-run"
     },
     {
-      "at": 1797589334100,
+      "at": 1797590402095,
       "step": 1,
       "operationId": "op-d1-e2e-run"
     }
   ],
   "window": {
     "status": "ok",
-    "port": 64766,
+    "port": 49774,
     "logs": {
       "stdout": "\r\n",
-      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:64766/devtools/browser/a828fcd6-5d66-4167-8280-080f33449720\r\n"
+      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:49774/devtools/browser/14495156-c0d5-4279-8843-02dd8b2f5333\r\n"
     },
     "hasDeviceSummary": true,
-    "summaryText": "设备状态 · [sim] sim-board-1\n已确认\n真实运行\nHost 设备投影 2026-12-18 18:22:14\n刷新设备投影\n在线证据：interface=online · source=sim:debug · observedAt=2026-12-18 18:22:13 · validUntil=2026-12-18 18:22:43\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(simulated) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 18:22:15.012\n[sim] debug op=op-d1-e2e-run · action=debug.run · phase=running · progress=1/32 · session=sim-debug-1 · source=simulated\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "summaryText": "设备状态 · [sim] sim-board-1\n已确认\n真实运行\nHost 设备投影 2026-12-18 18:40:03\n刷新设备投影\n在线证据：interface=online · source=sim:debug · observedAt=2026-12-18 18:40:01 · validUntil=2026-12-18 18:40:31\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(simulated) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 18:40:03.115\n[sim] debug op=op-d1-e2e-run · action=debug.run · phase=running · progress=2/32 · session=sim-debug-1 · source=simulated\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
     "showsSimulatedDevice": true,
     "operationIdVisible": true,
     "showsDebugFeedback": true,

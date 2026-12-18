@@ -1,6 +1,6 @@
 {
   "schema": "skylight-debug-d1-resource-3state/1",
-  "generatedAt": "2026-12-18T10:22:30.506Z",
+  "generatedAt": "2026-12-18T10:40:18.999Z",
   "platform": "win32",
   "node": "v24.15.0",
   "workspace": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0",
@@ -27,139 +27,139 @@
   "simulatedOnly": true,
   "realToolProcessVerified": false,
   "host": {
-    "pid": 51668,
-    "url": "http://127.0.0.1:64914",
-    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d3-enabled-bzlVhk"
+    "pid": 36532,
+    "url": "http://127.0.0.1:49896",
+    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d3-enabled-EEsAaz"
   },
   "unused": {
     "name": "unused",
     "samples": [
       {
-        "at": 1797589354199,
-        "atIso": "2026-12-18T10:22:34.199Z",
+        "at": 1797590422564,
+        "atIso": "2026-12-18T10:40:22.564Z",
         "processes": 2,
-        "workingSet": 100638720,
-        "privateBytes": 114954240,
-        "cpuSeconds": 0.59375,
+        "workingSet": 100024320,
+        "privateBytes": 113651712,
+        "cpuSeconds": 0.65625,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 88567808,
-            "privateBytes": 108376064,
-            "cpuSeconds": 0.53125,
+            "workingSet": 87953408,
+            "privateBytes": 107077632,
+            "cpuSeconds": 0.640625,
             "handles": 263
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589355584,
-        "atIso": "2026-12-18T10:22:35.584Z",
+        "at": 1797590423978,
+        "atIso": "2026-12-18T10:40:23.978Z",
         "processes": 2,
-        "workingSet": 100638720,
-        "privateBytes": 114954240,
-        "cpuSeconds": 0.59375,
+        "workingSet": 100024320,
+        "privateBytes": 113651712,
+        "cpuSeconds": 0.65625,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 88567808,
-            "privateBytes": 108376064,
-            "cpuSeconds": 0.53125,
+            "workingSet": 87953408,
+            "privateBytes": 107077632,
+            "cpuSeconds": 0.640625,
             "handles": 263
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589356992,
-        "atIso": "2026-12-18T10:22:36.992Z",
+        "at": 1797590425398,
+        "atIso": "2026-12-18T10:40:25.398Z",
         "processes": 2,
-        "workingSet": 100638720,
-        "privateBytes": 114954240,
-        "cpuSeconds": 0.59375,
+        "workingSet": 100024320,
+        "privateBytes": 113651712,
+        "cpuSeconds": 0.65625,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 88567808,
-            "privateBytes": 108376064,
-            "cpuSeconds": 0.53125,
+            "workingSet": 87953408,
+            "privateBytes": 107077632,
+            "cpuSeconds": 0.640625,
             "handles": 263
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589358427,
-        "atIso": "2026-12-18T10:22:38.427Z",
+        "at": 1797590426854,
+        "atIso": "2026-12-18T10:40:26.854Z",
         "processes": 2,
-        "workingSet": 100638720,
-        "privateBytes": 114954240,
-        "cpuSeconds": 0.59375,
+        "workingSet": 100024320,
+        "privateBytes": 113651712,
+        "cpuSeconds": 0.65625,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 88567808,
-            "privateBytes": 108376064,
-            "cpuSeconds": 0.53125,
+            "workingSet": 87953408,
+            "privateBytes": 107077632,
+            "cpuSeconds": 0.640625,
             "handles": 263
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589359838,
-        "atIso": "2026-12-18T10:22:39.838Z",
+        "at": 1797590428275,
+        "atIso": "2026-12-18T10:40:28.275Z",
         "processes": 2,
-        "workingSet": 92860416,
-        "privateBytes": 98258944,
-        "cpuSeconds": 0.59375,
+        "workingSet": 93356032,
+        "privateBytes": 97538048,
+        "cpuSeconds": 0.65625,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 80789504,
-            "privateBytes": 91680768,
-            "cpuSeconds": 0.53125,
+            "workingSet": 81285120,
+            "privateBytes": 90963968,
+            "cpuSeconds": 0.640625,
             "handles": 263
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
@@ -171,14 +171,14 @@
         "max": 2
       },
       "workingSetBytes": {
-        "median": 100638720,
-        "min": 92860416,
-        "max": 100638720
+        "median": 100024320,
+        "min": 93356032,
+        "max": 100024320
       },
       "privateBytes": {
-        "median": 114954240,
-        "min": 98258944,
-        "max": 114954240
+        "median": 113651712,
+        "min": 97538048,
+        "max": 113651712
       },
       "cpuCorePercent": 0
     },
@@ -198,131 +198,131 @@
     "name": "used",
     "samples": [
       {
-        "at": 1797589360827,
-        "atIso": "2026-12-18T10:22:40.827Z",
+        "at": 1797590429251,
+        "atIso": "2026-12-18T10:40:29.251Z",
         "processes": 2,
-        "workingSet": 93528064,
-        "privateBytes": 98258944,
-        "cpuSeconds": 0.625,
+        "workingSet": 93016064,
+        "privateBytes": 97402880,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81457152,
-            "privateBytes": 91680768,
-            "cpuSeconds": 0.5625,
+            "workingSet": 80945152,
+            "privateBytes": 90828800,
+            "cpuSeconds": 0.671875,
             "handles": 264
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589362249,
-        "atIso": "2026-12-18T10:22:42.249Z",
+        "at": 1797590430650,
+        "atIso": "2026-12-18T10:40:30.650Z",
         "processes": 2,
-        "workingSet": 93601792,
-        "privateBytes": 98258944,
-        "cpuSeconds": 0.625,
+        "workingSet": 93089792,
+        "privateBytes": 97402880,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81530880,
-            "privateBytes": 91680768,
-            "cpuSeconds": 0.5625,
+            "workingSet": 81018880,
+            "privateBytes": 90828800,
+            "cpuSeconds": 0.671875,
             "handles": 264
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589363698,
-        "atIso": "2026-12-18T10:22:43.698Z",
+        "at": 1797590432076,
+        "atIso": "2026-12-18T10:40:32.076Z",
         "processes": 2,
-        "workingSet": 93609984,
-        "privateBytes": 98529280,
-        "cpuSeconds": 0.625,
+        "workingSet": 93097984,
+        "privateBytes": 97673216,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81539072,
-            "privateBytes": 91951104,
-            "cpuSeconds": 0.5625,
+            "workingSet": 81027072,
+            "privateBytes": 91099136,
+            "cpuSeconds": 0.671875,
             "handles": 264
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589365130,
-        "atIso": "2026-12-18T10:22:45.130Z",
+        "at": 1797590433514,
+        "atIso": "2026-12-18T10:40:33.514Z",
         "processes": 2,
-        "workingSet": 93630464,
-        "privateBytes": 98529280,
-        "cpuSeconds": 0.625,
+        "workingSet": 93118464,
+        "privateBytes": 97673216,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81559552,
-            "privateBytes": 91951104,
-            "cpuSeconds": 0.5625,
+            "workingSet": 81047552,
+            "privateBytes": 91099136,
+            "cpuSeconds": 0.671875,
             "handles": 264
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589366638,
-        "atIso": "2026-12-18T10:22:46.638Z",
+        "at": 1797590434931,
+        "atIso": "2026-12-18T10:40:34.931Z",
         "processes": 2,
-        "workingSet": 93630464,
-        "privateBytes": 98529280,
-        "cpuSeconds": 0.625,
+        "workingSet": 93118464,
+        "privateBytes": 97673216,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81559552,
-            "privateBytes": 91951104,
-            "cpuSeconds": 0.5625,
+            "workingSet": 81047552,
+            "privateBytes": 91099136,
+            "cpuSeconds": 0.671875,
             "handles": 264
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12070912,
-            "privateBytes": 6578176,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6574080,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
@@ -334,14 +334,14 @@
         "max": 2
       },
       "workingSetBytes": {
-        "median": 93609984,
-        "min": 93528064,
-        "max": 93630464
+        "median": 93097984,
+        "min": 93016064,
+        "max": 93118464
       },
       "privateBytes": {
-        "median": 98529280,
-        "min": 98258944,
-        "max": 98529280
+        "median": 97673216,
+        "min": 97402880,
+        "max": 97673216
       },
       "cpuCorePercent": 0
     },
@@ -360,131 +360,131 @@
     "name": "closed-60s",
     "samples": [
       {
-        "at": 1797589427600,
-        "atIso": "2026-12-18T10:23:47.600Z",
+        "at": 1797590495893,
+        "atIso": "2026-12-18T10:41:35.893Z",
         "processes": 2,
-        "workingSet": 93954048,
-        "privateBytes": 98643968,
-        "cpuSeconds": 0.640625,
+        "workingSet": 93388800,
+        "privateBytes": 97517568,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81911808,
-            "privateBytes": 92123136,
-            "cpuSeconds": 0.578125,
+            "workingSet": 81346560,
+            "privateBytes": 91000832,
+            "cpuSeconds": 0.671875,
             "handles": 262
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12042240,
-            "privateBytes": 6520832,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6516736,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589429036,
-        "atIso": "2026-12-18T10:23:49.036Z",
+        "at": 1797590497294,
+        "atIso": "2026-12-18T10:41:37.294Z",
         "processes": 2,
-        "workingSet": 93954048,
-        "privateBytes": 98643968,
-        "cpuSeconds": 0.640625,
+        "workingSet": 93388800,
+        "privateBytes": 97517568,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81911808,
-            "privateBytes": 92123136,
-            "cpuSeconds": 0.578125,
+            "workingSet": 81346560,
+            "privateBytes": 91000832,
+            "cpuSeconds": 0.671875,
             "handles": 262
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12042240,
-            "privateBytes": 6520832,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6516736,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589430523,
-        "atIso": "2026-12-18T10:23:50.523Z",
+        "at": 1797590498756,
+        "atIso": "2026-12-18T10:41:38.756Z",
         "processes": 2,
-        "workingSet": 93954048,
-        "privateBytes": 98643968,
-        "cpuSeconds": 0.640625,
+        "workingSet": 93388800,
+        "privateBytes": 97517568,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81911808,
-            "privateBytes": 92123136,
-            "cpuSeconds": 0.578125,
+            "workingSet": 81346560,
+            "privateBytes": 91000832,
+            "cpuSeconds": 0.671875,
             "handles": 262
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12042240,
-            "privateBytes": 6520832,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6516736,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589432004,
-        "atIso": "2026-12-18T10:23:52.004Z",
+        "at": 1797590500182,
+        "atIso": "2026-12-18T10:41:40.182Z",
         "processes": 2,
-        "workingSet": 93954048,
-        "privateBytes": 98643968,
-        "cpuSeconds": 0.640625,
+        "workingSet": 93388800,
+        "privateBytes": 97517568,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81911808,
-            "privateBytes": 92123136,
-            "cpuSeconds": 0.578125,
+            "workingSet": 81346560,
+            "privateBytes": 91000832,
+            "cpuSeconds": 0.671875,
             "handles": 262
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12042240,
-            "privateBytes": 6520832,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6516736,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589433441,
-        "atIso": "2026-12-18T10:23:53.441Z",
+        "at": 1797590501579,
+        "atIso": "2026-12-18T10:41:41.579Z",
         "processes": 2,
-        "workingSet": 93954048,
-        "privateBytes": 98643968,
-        "cpuSeconds": 0.640625,
+        "workingSet": 93388800,
+        "privateBytes": 97517568,
+        "cpuSeconds": 0.6875,
         "rows": [
           {
-            "pid": 51668,
+            "pid": 36532,
             "name": "node",
-            "workingSet": 81911808,
-            "privateBytes": 92123136,
-            "cpuSeconds": 0.578125,
+            "workingSet": 81346560,
+            "privateBytes": 91000832,
+            "cpuSeconds": 0.671875,
             "handles": 262
           },
           {
-            "pid": 69260,
+            "pid": 52088,
             "name": "conhost",
             "workingSet": 12042240,
-            "privateBytes": 6520832,
-            "cpuSeconds": 0.0625,
+            "privateBytes": 6516736,
+            "cpuSeconds": 0.015625,
             "handles": 108
           }
         ]
@@ -496,14 +496,14 @@
         "max": 2
       },
       "workingSetBytes": {
-        "median": 93954048,
-        "min": 93954048,
-        "max": 93954048
+        "median": 93388800,
+        "min": 93388800,
+        "max": 93388800
       },
       "privateBytes": {
-        "median": 98643968,
-        "min": 98643968,
-        "max": 98643968
+        "median": 97517568,
+        "min": 97517568,
+        "max": 97517568
       },
       "cpuCorePercent": 0
     },
@@ -528,131 +528,131 @@
     "name": "disabled",
     "samples": [
       {
-        "at": 1797589436967,
-        "atIso": "2026-12-18T10:23:56.967Z",
+        "at": 1797590505023,
+        "atIso": "2026-12-18T10:41:45.023Z",
         "processes": 2,
-        "workingSet": 99983360,
-        "privateBytes": 113049600,
-        "cpuSeconds": 0.484375,
+        "workingSet": 100151296,
+        "privateBytes": 112549888,
+        "cpuSeconds": 0.53125,
         "rows": [
           {
-            "pid": 50540,
+            "pid": 45760,
             "name": "node",
-            "workingSet": 87920640,
-            "privateBytes": 106467328,
-            "cpuSeconds": 0.4375,
+            "workingSet": 88092672,
+            "privateBytes": 105971712,
+            "cpuSeconds": 0.46875,
             "handles": 263
           },
           {
-            "pid": 14936,
+            "pid": 52176,
             "name": "conhost",
-            "workingSet": 12062720,
-            "privateBytes": 6582272,
-            "cpuSeconds": 0.046875,
+            "workingSet": 12058624,
+            "privateBytes": 6578176,
+            "cpuSeconds": 0.0625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589438389,
-        "atIso": "2026-12-18T10:23:58.389Z",
+        "at": 1797590506450,
+        "atIso": "2026-12-18T10:41:46.450Z",
         "processes": 2,
-        "workingSet": 99983360,
-        "privateBytes": 113049600,
-        "cpuSeconds": 0.484375,
+        "workingSet": 100151296,
+        "privateBytes": 112549888,
+        "cpuSeconds": 0.53125,
         "rows": [
           {
-            "pid": 50540,
+            "pid": 45760,
             "name": "node",
-            "workingSet": 87920640,
-            "privateBytes": 106467328,
-            "cpuSeconds": 0.4375,
+            "workingSet": 88092672,
+            "privateBytes": 105971712,
+            "cpuSeconds": 0.46875,
             "handles": 263
           },
           {
-            "pid": 14936,
+            "pid": 52176,
             "name": "conhost",
-            "workingSet": 12062720,
-            "privateBytes": 6582272,
-            "cpuSeconds": 0.046875,
+            "workingSet": 12058624,
+            "privateBytes": 6578176,
+            "cpuSeconds": 0.0625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589439800,
-        "atIso": "2026-12-18T10:23:59.800Z",
+        "at": 1797590507885,
+        "atIso": "2026-12-18T10:41:47.885Z",
         "processes": 2,
-        "workingSet": 99983360,
-        "privateBytes": 113049600,
-        "cpuSeconds": 0.484375,
+        "workingSet": 100151296,
+        "privateBytes": 112549888,
+        "cpuSeconds": 0.53125,
         "rows": [
           {
-            "pid": 50540,
+            "pid": 45760,
             "name": "node",
-            "workingSet": 87920640,
-            "privateBytes": 106467328,
-            "cpuSeconds": 0.4375,
+            "workingSet": 88092672,
+            "privateBytes": 105971712,
+            "cpuSeconds": 0.46875,
             "handles": 263
           },
           {
-            "pid": 14936,
+            "pid": 52176,
             "name": "conhost",
-            "workingSet": 12062720,
-            "privateBytes": 6582272,
-            "cpuSeconds": 0.046875,
+            "workingSet": 12058624,
+            "privateBytes": 6578176,
+            "cpuSeconds": 0.0625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589441314,
-        "atIso": "2026-12-18T10:24:01.314Z",
+        "at": 1797590509323,
+        "atIso": "2026-12-18T10:41:49.323Z",
         "processes": 2,
-        "workingSet": 99983360,
-        "privateBytes": 113049600,
-        "cpuSeconds": 0.484375,
+        "workingSet": 100151296,
+        "privateBytes": 112549888,
+        "cpuSeconds": 0.53125,
         "rows": [
           {
-            "pid": 50540,
+            "pid": 45760,
             "name": "node",
-            "workingSet": 87920640,
-            "privateBytes": 106467328,
-            "cpuSeconds": 0.4375,
+            "workingSet": 88092672,
+            "privateBytes": 105971712,
+            "cpuSeconds": 0.46875,
             "handles": 263
           },
           {
-            "pid": 14936,
+            "pid": 52176,
             "name": "conhost",
-            "workingSet": 12062720,
-            "privateBytes": 6582272,
-            "cpuSeconds": 0.046875,
+            "workingSet": 12058624,
+            "privateBytes": 6578176,
+            "cpuSeconds": 0.0625,
             "handles": 108
           }
         ]
       },
       {
-        "at": 1797589442730,
-        "atIso": "2026-12-18T10:24:02.730Z",
+        "at": 1797590510856,
+        "atIso": "2026-12-18T10:41:50.856Z",
         "processes": 2,
-        "workingSet": 93429760,
-        "privateBytes": 98271232,
-        "cpuSeconds": 0.5,
+        "workingSet": 93396992,
+        "privateBytes": 96473088,
+        "cpuSeconds": 0.53125,
         "rows": [
           {
-            "pid": 50540,
+            "pid": 45760,
             "name": "node",
-            "workingSet": 81367040,
-            "privateBytes": 91688960,
-            "cpuSeconds": 0.453125,
+            "workingSet": 81338368,
+            "privateBytes": 89894912,
+            "cpuSeconds": 0.46875,
             "handles": 263
           },
           {
-            "pid": 14936,
+            "pid": 52176,
             "name": "conhost",
-            "workingSet": 12062720,
-            "privateBytes": 6582272,
-            "cpuSeconds": 0.046875,
+            "workingSet": 12058624,
+            "privateBytes": 6578176,
+            "cpuSeconds": 0.0625,
             "handles": 108
           }
         ]
@@ -664,16 +664,16 @@
         "max": 2
       },
       "workingSetBytes": {
-        "median": 99983360,
-        "min": 93429760,
-        "max": 99983360
+        "median": 100151296,
+        "min": 93396992,
+        "max": 100151296
       },
       "privateBytes": {
-        "median": 113049600,
-        "min": 98271232,
-        "max": 113049600
+        "median": 112549888,
+        "min": 96473088,
+        "max": 112549888
       },
-      "cpuCorePercent": 0.27
+      "cpuCorePercent": 0
     },
     "stats": {
       "simulated": true,
@@ -693,28 +693,28 @@
   "disabledHostExit": 0,
   "comparisons": {
     "unusedVsDisabled": {
-      "workingSetDeltaBytes": 655360,
-      "privateBytesDelta": 1904640,
+      "workingSetDeltaBytes": -126976,
+      "privateBytesDelta": 1101824,
       "processDelta": 0,
-      "cpuCorePercentDelta": -0.27
+      "cpuCorePercentDelta": 0
     },
     "usedVsUnused": {
-      "workingSetDeltaBytes": -7028736,
-      "privateBytesDelta": -16424960,
+      "workingSetDeltaBytes": -6926336,
+      "privateBytesDelta": -15978496,
       "processDelta": 0,
       "cpuCorePercentDelta": 0
     },
     "closed60sVsUnused": {
-      "workingSetDeltaBytes": -6684672,
-      "privateBytesDelta": -16310272,
+      "workingSetDeltaBytes": -6635520,
+      "privateBytesDelta": -16134144,
       "processDelta": 0,
       "cpuCorePercentDelta": 0
     },
     "closed60sVsDisabled": {
-      "workingSetDeltaBytes": -6029312,
-      "privateBytesDelta": -14405632,
+      "workingSetDeltaBytes": -6762496,
+      "privateBytesDelta": -15032320,
       "processDelta": 0,
-      "cpuCorePercentDelta": -0.27
+      "cpuCorePercentDelta": 0
     }
   },
   "verdict": {
@@ -723,5 +723,5 @@
     "processCountBackToBaseline": true,
     "note": "模拟通过；真实 OpenOCD 进程/内存预算未验。"
   },
-  "finishedAt": "2026-12-18T10:24:02.763Z"
+  "finishedAt": "2026-12-18T10:41:50.892Z"
 }

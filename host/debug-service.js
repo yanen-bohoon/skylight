@@ -522,13 +522,15 @@ export function createDebugService({
     const all = [...sessions.values()];
     sessions.clear();
     await Promise.all(all.map(async (session) => {
-      if (session.state !== 'closed') await session.close({ reason: 'host-shutdown' });
+      const closed = session.state !== 'closed'
+        ? await session.close({ reason: 'host-shutdown' })
+        : { ok: true, alreadyClosed: true };
       const summary = session.summary();
       try {
         devices.completeRun({
           scope: resolveScope({ level: 'project', projectKey: summary.projectKey }),
           runId: summary.runId,
-          outcome: 'stopped',
+          outcome: closed.ok === true ? 'stopped' : 'unknown',
           endedAt: now(),
         });
       } catch {
