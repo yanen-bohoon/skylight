@@ -1,9 +1,9 @@
 {
   "schema": "skylight-runtime-retest-sha256/1",
-  "generatedAt": "2026-12-18T00:29:25.699Z",
+  "generatedAt": "2026-12-18T00:33:29.047Z",
   "root": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\wolffish\\deliverables\\evidence\\runtime-main-retest",
   "fileCount": 44,
-  "totalBytes": 17415504,
+  "totalBytes": 17416457,
   "files": [
     {
       "path": "compare.json",
@@ -222,8 +222,8 @@
     },
     {
       "path": "../../U-架构整改性能复测-报告.md",
-      "bytes": 40284,
-      "sha256": "aa5cf4b5698bb699f609b1a53c88fa61fbe6cec528609bb2bca427777dc2f141"
+      "bytes": 41237,
+      "sha256": "de29f088eb9305df78a26db69d32b1b3bbb45ba9d5f86c6fcfd31883a87a8fa5"
     }
   ]
 }
