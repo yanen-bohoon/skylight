@@ -178,3 +178,76 @@
 
 - 所有临时探针/复跑输出在 `/tmp/review-d4/`（不在仓库）：`fake-real-order.mjs`、`fake-late-haltlog.mjs`、`fake-port.mjs`、`fake-flood.mjs`、`hold-open.mjs`、`rerun/`。
 - 仓库内未留下探针、变异备份（`.mutbak`）或复跑证据改动；`deliverables/evidence/debug-d4/` 已还原到 HEAD。
+
+---
+
+# 复评（返工后，HEAD `274dc26`）
+
+- **复评对象**：`274dc26`（`fix(debug-d4): real startup order and connection-log latching`）；上一版为本评审 `a854a57`，被审实现提交 `db01251`。
+- **工作区**：评审前 `git status --porcelain` 为空；到达时只剩 `negatives.json`/`validation.json` 的 `generatedAt` 两处生成物差异，已按协调方说明恢复到 HEAD；manifest 16/16 与 HEAD 一致。
+- **复评方式**：读 `git diff db01251..274dc26` 与完整上下文；独立复跑定向/Windows/全量/编码/变异/负例/校验；Windows Node 复跑完整假工具 e2e（真实 Electron 窗口）；独立构造 B1/B2、spawn 失败、settle 失败窗口、Run/设备轴等探针；独立重算 manifest。
+- **边界不变**：未接板、未运行真实 OpenOCD `init/examine/reset/halt/resume/shutdown`，真工具只执行 `--version`/哈希；未改产品代码、驱动、稳定版；只提交评审文档。
+
+## 一、结论
+
+**🟢 可进入 Phase B。** 上一轮 B1/B2 与 N2/N3/N7/N8 均已关闭，回归结果与作者报告一致；剩余 1 项**非阻断**的新残余（settle 窗口内工具/链路死亡时 `open` 仍可能成功）建议在 Phase B 前顺手修掉，另有 N1/N4/N5/N6 等既有残余留给 Phase B 记录。
+
+## 二、B1/B2 与 N2/N3/N7/N8 核对
+
+### B1 启动顺序
+
+- **代码**：`host/debug-openocd-adapter.js:471-484` 的启动完成条件已改为“`tclPort` + `toolVersion` + `serial` + `cpu0Examined` 四条都到”；满足前不 connect、不发 `targets`（`openImpl` 在 `:837-880`）。启动超时按 `tcl-port-timeout` / `identity-missing` / `cpu0-not-examined` 分类（`:490-522`）。
+- **假工具顺序**：`test/fixtures/debug-fake-openocd.mjs:87-97` 的 `scheduleExamination` 在 `server.listen`（`:215-220`）之后按 `FAKE_EXAMINE_DELAY_MS` 打印 examination；`targets` 处理器等待 `examinedPromise`（`:143-165`）。默认 normal 已经是“Tcl 端口先于 examination”，不再是上一版的“全部日志先于 listen”。
+- **用例**：`test/debug-openocd-adapter.test.mjs` 新增 `port-before-examine` 的 0/100/400ms 成功用例与 150ms 期限/1000ms examination 的超时用例；断言 `targets` 日志在 `Examination succeed` 之后（`examined=1`），超时回 `device/target-absent{cpu0-not-examined}` 并清理。定向 58/58、Windows 28/28 均绿。
+- **独立探针**（不依赖作者夹具，`/tmp/review-d4/fake-real-order.mjs`：端口先、examination 延迟、`targets` 立即回包）：延迟 0/100/400ms 均 `ok:true`，`waitMs=98/153/459`，`halted/resetCause` 正常捕获；日志证明 `targets` 在 examination 之后。与上一轮同一探针的 `cpu0-not-examined` 失败形成对照，确认修复有效。
+- **失败清理**：超时/无 MAC/未 examine 的用例都断言 `close().ok:true`、进程/计时器归零；独立端口洪峰/缺工具探针仍正常清理。
+
+### B2 连接期日志
+
+- **代码**：`host/debug-openocd-adapter.js:401-425` 的 `applyLogText` 对整个生命周期每个 stdout/stderr 块增量解析（4 KiB carry），`serial/cpu0Examined/cpu1Examination/haltedDuringConnect/haltedPc/resetCause/toolVersion` 均锁存；`:445-452` 不再只在启动阶段扫描；`:773-812` 在 `targets` 后做有界 `connectionLogSettleMs`（默认 500ms，halt+Reset cause 齐即提前结束）；`:870-904` 把 settle 结果与连接证据写入 open 值。
+- **用例**：`late-connection-logs` 300ms + settle 700ms 捕获；settle 100ms、日志 400ms 的第二条用例证明 open 之后仍持续扫描并锁存；`crash-on-open`/`no-connect-halt` 覆盖。Windows 28/28 绿。
+- **独立探针**（`/tmp/review-d4b/fake-late-halt2.mjs`，先 examination、targets 后 300/400ms 打印 halt/reset）：300ms/settle 700 → `open ok`，`haltedDuringConnect:true`、`haltedPc:0x42015a50`、`resetCause:{code:21,...}`；400ms/settle 100 → `open ok` 但 open 值 `halted:false`（本用例的预期，settle 未覆盖），900ms 后 `diagnostics().evidence` 已锁存 `halted:true/resetCause 21/haltedPc`。服务层用默认 500ms + 300ms 日志独立探针：`open ok`、`axes.cpu=halted`、`occupancy=busy`、`connectionEvidence` 完整；`no-connect-halt` 服务用例 `cpu=unknown(cpu-state-not-observed)`，不伪造。
+- **e2e 证据**：`d4-e2e.json.open.startup={waitedForExam:true,waitMs:124,connectionLogSettleMs:27,connectionLogsObserved:true}`；`startupLogOrder={examBeforeTargets:true,targetsBeforeExam:false,connectLogsLatched:true}`；`connectionEvidence={cpu0Examined:true,cpu1Examination:'failed',haltedDuringConnect:true,haltedPc:'0x42015a50',resetCause:{code:21,text:'USB UART reset'}}`；`axes.cpu='halted'`；`logTail` 保留完整假工具顺序。
+
+### N2/N3/N7/N8
+
+- **N2**：`host/debug-openocd-adapter.js:541-549` 在 spawn 的异步 `error` 事件写 `exitInfo`；`:222-226` 的 `stats.processes` 不再把无 pid 的 child 当活进程。独立探针：不存在路径 `open → device/unsupported{tool-missing}`，`close → {ok:true, closed:true}`，`stats.processes=0`；作者用例断言一致。
+- **N3**：`host/debug-openocd-service.js:375-405` 的 `cleanupOrStrand`/`openFailure` 覆盖所有 open 失败路径；清理失败进 `stranded`，`stats()` 的 `processes/listeners/pending/timers` 仍计入（`:851-873`），第二次 open 回 `device/busy{reason:'stranded-adapter',restartRequired:true}`（`:415-424`）；`dispose` 关闭 stranded（`:876-883`）。服务用例独立通过。
+- **N7**：`crash-on-open` 适配器/服务用例、`no-connect-halt` 适配器/服务用例均新增并通过；Windows 28/28 包含。
+- **N8**：报告已订正 devMcp 实际 7 条（无 cancel）、定向 7 文件/58 条、`shellActions()` 3→4（`ACTION_LIST` 仍 41）、Host 自身 `/rpc` 不计入服务 stats、`real-tool-check.json` 为 Windows 口径 `platform:'win32'`、`command:'C:\\Espressif\\...'`；证据 `d4-mcp-exchange.json` 实际 devMcp 7 条、`real-tool-check.json` 为 win32；均与报告一致。
+
+## 三、回归与证据复跑
+
+| 项 | 独立复跑结果 |
+|---|---|
+| 定向 7 文件 | **58/58 pass**（12,322.1ms），与 `targeted-tests.txt` 一致 |
+| Windows Node 3 文件 | **28/28 pass**（17,802.6ms），含 `taskkill /T` 孙进程用例 |
+| 全量 `npm test`（WSL Node v24.15.0，`GIT_DIR`/`GIT_WORK_TREE` 同一 worktree） | **1930 tests / 1913 pass / 7 fail / 10 skipped**（389,504.5ms，exit 1）；7 红与基线同名：`ensure-electron ×4`、`host-composition ×2`、`intermittent-tools ×1`；无新增红 |
+| 编码守卫（同上 GIT_DIR） | **6/6 pass**（52,144.1ms） |
+| 变异 `run-mutations.mjs` | `originalGreen:true`、`restored:true`、`allRed:true`，**19/19 红**（M8–M26；逐条读 `from/to`，均改生产实现，不是改断言） |
+| 负例 `negatives.mjs` + 校验 | **42/42 被拒**、`missed:[]`、`originalGreen:true`；原件 `validation.json` `ok:true`、problems/warnings 空 |
+| Windows 假工具 e2e（真实 Electron，未加 `--no-window`） | `fakePass:true`；`crossSurface={operationId:'op-d4-run-1',hostRpcVisible:true,mcpVisible:true,windowVisible:true}`；`window.status:'ok'`、`operationIdVisible:true`；关闭后 `sessions/timers/listeners/processes/pending/stranded` 全 0、`pidAliveAfterClose:false`、`tcpPortAfterClose:'ECONNREFUSED'`；disabled Host `enabled:false` 全 0、`devices:[]`、dev MCP exit 2；两个 Host exit 0 |
+| 证据 manifest | 16/16 文件 SHA256/字节数独立重算一致；16 条全部在 HEAD；`git ls-files` 17（16 证据 + manifest），工作区干净 |
+| 真工具只读 | Windows Node 复跑：`platform:'win32'`、`C:\Espressif\...\openocd.exe`、`available:true`、`executed:['--version']`、`boardConnected:false`、5 脚本 SHA256 与 `real-tool-check.json` 一致；未执行 init/examine |
+| 冻结面 | `TOOLS=12`、`JSON.stringify(TOOLS)=11,791 B`、守卫 12,288 B、`ACTION_LIST=41`；`test/mcp-face.test.mjs`、`host/protocol.js`、`host/mcp-face.js`、`host/actions.js`、`host/session-registry.js`、`host/log-archive.js`、`host/host-audit.js`、`host/operation-result.js`、`client-src/`、`client.js`、`mcp/`、`shell/`、`package.json`、`.gitattributes` 均零 diff；`debug.openocd` 仍 `action:null`/`entries:['shell']`/`mcp:null`/`front:null`，`shellActions()` 3→4（非公开动作） |
+| 隔离/git | 评审前后工作区干净；HEAD `274dc26`；无 upstream、`git log --merges db01251..HEAD` 为空；未见新增 worktree；未接板、未改驱动/注册表/串口/稳定版；e2e/测试使用临时 `SKYLIGHT_HOME` 并还原证据 |
+
+## 四、剩余非阻断/风险
+
+1. **R1（新残余，建议 Phase B 前修）**：`waitConnectionLogs`（`host/debug-openocd-adapter.js:773-812`）不检查 `failed/exitInfo/linkFailed`；如果工具在 `targets` 回包后、settle 结束前退出或 Tcl 链路断开，`openImpl` 仍会在 `:870-880` 用已有的 cpu0/serial 证据返回 `ok:true`。我用独立假工具复现：进程在 settle 中退出 → `open ok:true`、`stats.failed:true`、`processes:0`；链路断开 → `open ok:true`、`linkFailed:'tcl-link-closed'`。服务层会把死工具登记为在线设备（`stats.sessions:1`、`processes:0`），下一次 `run` 才回 `tool-crashed`。它不造成目标控制/资源泄漏（close 可收尾），但违反“open 成功即工具可用”；最小修复是在 settle 的 `tick/finish` 与 open 返回前检查 `failed !== null || exitInfo !== null || linkFailed !== null`，回 `device/outcome-unknown{tool-crashed|tcl-link-closed}` 并清理，补 `crash-during-settle`/`link-drop-settle` 用例。**非阻断**（常规假工具/Phase A 不触发，后续命令会失败并停止）。
+2. **R2（既有口径）**：settle 默认 500ms；若真实 OpenOCD 的 `Target halted`/`Reset cause` 在 500ms 后才到，适配器会持续锁存到 `diagnostics`，但服务 `open` 已用当时的 `openValue.haltedDuringConnect` 写六轴（`host/debug-openocd-service.js:515-519`），因此 open 快照可能仍是 `cpu=unknown`。这是保守的“未知”，不是伪造；Phase B 已把 500ms 窗口写进预期（报告 §12.3），若真实日志更慢需记录并调整窗口。**非阻断**。
+3. **R3（诊断语义）**：`applyLogText` 全生命周期锁存 `haltedDuringConnect`（`host/debug-openocd-adapter.js:414-420`），后续 `probe` 的 `halt` 日志也会命中；service 的 `record.evidence` 在 open 时冻结，所以用户可见的 open 证据不受影响，但 `adapter.diagnostics().evidence` 在 run 之后可能把 probe halt 说成 connection halt。建议按 `opened` 前后分段或改名为 `haltObserved`；**非阻断**。
+4. **既有 N1/N4/N5/N6**：门禁只精确拒绝真实根（子目录/符号链接仍可通过，`host/debug-gate.js:57-66`）、Windows 父进程先退的孙进程/Job Object、`runProbe` 的 `status` 请求绕过 `DebugSession` 在途统计、监听地址仅参数保证——均未在本轮改变；报告 §0A/§11 已列为 Phase B 记录。**非阻断**。
+5. **小项**：启动超时在“版本缺失但端口/MAC/examination 都有”时会归 `cpu0-not-examined`（`host/debug-openocd-adapter.js:490-522`），真实工具版本行正常时不可达；MAC 若被真实工具打成小写，适配器 open 值 `deviceId` 与服务 `normalizeMac` 的大写比较可能触发 `identity-invalid`（S2 实测为大写）。**非阻断**，Phase B 记录。
+
+## 五、未核对 / 无法核对
+
+1. **真实 OpenOCD / 实机 Phase B**：未接板、未执行 `init/examine/reset/halt/resume/shutdown`；B1/B2 只在假工具上验证。真实 Tcl 端口日志格式/顺序、真实 Tcl 错误语义、真实 `targets` 输出、真实 halt/reset 时延仍由 Phase B 确认。
+2. **S3 实机 e2e**：未做；CPU1 仍为 S2 `Unexpected OCD_ID=0`/未定；连接 reset/halt 与 Reset cause 21 归因未证明；不能承诺无扰。
+3. **Windows 树/孤儿**：父进程先退的孙进程、Job Object、Host 硬崩溃孤儿未验；真实资源（整树内存/CPU、GPU/首屏）未测。
+4. **探针租约/跨 Host 仲裁**：未实现/未验；稳定版/真实用户数据/驱动/注册表/PATH 未进入、未修改（依据脚本与操作边界，不是全机取证）。
+5. **窗口**：独立复跑一次完整 Windows Electron e2e 通过，截图与文本已看；未做多分辨率/DPI/长期 profile 验证。
+
+## 六、提交
+
+本轮只追加本“复评”节到 `deliverables/U-调试专项-D4-评审.md`；未改产品代码、证据、驱动或稳定版；评审提交 HEAD 由 worker_done 报回。
