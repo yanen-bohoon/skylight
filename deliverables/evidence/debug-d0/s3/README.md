@@ -2,7 +2,9 @@
 
 - 依据：`deliverables/design-input/明窗嵌入式调试专项设计-v1.1-ESP32-S3首验.md`。
 - 现场核查：`deliverables/U-调试专项-S0-S3首验现场核查.md`。
-- **状态：S0 只读完成；S1 写入未执行**（当前无 ESP32-S3 COM/`303A:1001` 枚举）。接收机已确认为 **RS `TEVAE_ESP32_RS` 的 `receiver`**；C `tests/rx_keepalive_test.c` 仅台架备份，不写入。
+- 实测记录：`deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`。
+- **状态：S1 12 分钟在线观察完成；S2 OpenOCD 被 libusb/驱动阻塞；未重复刷写/擦除。** 接收机为 **RS `TEVAE_ESP32_RS` 的 `receiver`**（owner 外部写入；本线未校验镜像哈希）；C `tests/rx_keepalive_test.c` 仅台架备份，不写入。
+- 设备：COM19 / `USB\VID_303A&PID_1001` / MAC `CC:68:C7:8D:B4:0C`；CDC MI_00 `usbser`，JTAG MI_02 `WINUSB`。
 
 | 路径 | 内容 |
 |---|---|
@@ -19,7 +21,15 @@
 | `recovery/TEVAE_ESP32.bin` | C 发送机恢复 app（440,640 B） |
 | `recovery/TEVAE_PROD_full.bin` | C 发送机恢复 merged（506,176 B） |
 | `recovery/README.md` | 发送机恢复步骤 |
-| `com-presence.ndjson` | 6 分钟 COM/303A 监控（55 次，全空） |
+| `com-presence.ndjson` | 6 分钟 COM/303A 监控（55 次，全空；S0 当时） |
+| `s1/serial-11min.txt` / `pnp-11min.ndjson` / `summary.json` | S1 12 分钟在线观察与 PnP 稳定性 |
+| `s1/serial-pre.txt` | 首次打开时的既有输出 + reset/boot log |
+| `s1/pnp-pre.txt` / `pnp-properties.txt` | COM19/USB 物理路径/驱动属性 |
+| `s2/openocd-run.txt` / `openocd-debug.txt` / `libusb-debug.txt` | OpenOCD S2 失败证据（libusb open -5） |
+| `s2/chip-id.txt` | esptool chip_id（ESP32-S3, MAC） |
+| `s2/serial-post-chipid.txt` / `serial-post-openocd.txt` | 重启/失败后接收机仍在线 |
+| `s2/resources-post.txt` | openocd 进程 0、COM19/PnP |
+| `s2/owner-receiver.elf` / `owner-image-facts.md` | owner 现有 ELF 与外部镜像段形状（未校验哈希） |
 | `source-facts.txt` | C 工作区/角色/分区/历史端口/MAC |
 | `toolchain-openocd.md` | ESP32-S3 OpenOCD 脚本/哈希/事件钩子 |
 
@@ -29,7 +39,8 @@
 - 不写：bootloader `0x0`、分区表 `0x8000`、NVS `0x9000–0xEFFF`、phy_init `0xF000`、thermal_base `0x3F0000–0x3F5FFF`；不全片擦除。
 - 当前 C 分区表（factory 0x10000/0x100000）也能容纳 RS app；receiver 不使用 `flash_store`/`thermal_base`，app-only 兼容。若要写 RS 完整分区表，需单独评审并保留 NVS。
 
-## 未执行
+## 未执行/阻塞
 
-- 未烧录、未擦除、未读芯片 ID、未打开串口、未连接 JTAG、未复位。
-- 未启动 Host/MCP/窗口 e2e；未碰稳定版 Host/安装/真实用户数据；未操作 G030。
+- 未烧录、未擦除、未改 bootloader/分区/NVS/thermal_base/eFuse。
+- S1 已打开 COM19 观察 12 分钟；S2 OpenOCD 在 `init` 前被 libusb `LIBUSB_ERROR_NOT_FOUND` 阻塞，未取得 target/PC/寄存器。
+- 未启动 Host/MCP/窗口 e2e；未碰稳定版 Host/安装/真实用户数据；未操作 G030；未改驱动/PATH/注册表。

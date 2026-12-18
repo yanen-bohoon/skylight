@@ -1,0 +1,43 @@
+{
+  "serial": {
+    "open_count": 1,
+    "open_times": [
+      "2026-12-18T08:06:10.4023336Z"
+    ],
+    "disconnect_or_open_failed_count": 0,
+    "disconnect_or_open_failed_times": [],
+    "end_times": [
+      "2026-12-18T08:18:10.3488999Z"
+    ],
+    "rx_ready_count": 145,
+    "rx_ready_first": "2026-12-18T08:06:10.432741+00:00",
+    "rx_ready_last": "2026-12-18T08:18:07.388987+00:00",
+    "rx_ready_span_sec": 716.956,
+    "max_rx_gap_sec": 5.06,
+    "gaps_over_7s": [],
+    "reset_or_boot_lines": [],
+    "teva_or_tev_json_lines": 0,
+    "frames_nonzero_lines": [],
+    "frames_partial_lines": [
+      "RX ready EWM22M 115200 frames=",
+      "RX ready EWM22M 115200 frames=",
+      "RX ready EWM22M 115200 frames=",
+      "RX ready EWM22M 115200 frames="
+    ]
+  },
+  "pnp": {
+    "rows": 69,
+    "ports_sets": [
+      [
+        "COM19"
+      ]
+    ],
+    "device_ids": [
+      "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+      "USB\\VID_303A&PID_1001&MI_02\\7&2A87C208&0&0002",
+      "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C"
+    ],
+    "first": "2026-12-18T08:05:04.7442824Z",
+    "last": "2026-12-18T08:16:54.6869884Z"
+  }
+}

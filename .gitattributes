@@ -138,6 +138,11 @@ deliverables/evidence/debug-d0/s3/rs-receiver/receiver.rs text eol=lf
 deliverables/evidence/debug-d0/s3/rs-receiver/*.toml text eol=lf
 deliverables/evidence/debug-d0/s3/rs-receiver/Cargo.lock text eol=lf
 deliverables/evidence/debug-d0/s3/rs-receiver/partitions.csv text eol=lf
+deliverables/evidence/debug-d0/s3/s2/owner-receiver.elf binary
+scripts/debug-d0/s2-openocd-probe.tcl text eol=lf
+scripts/debug-d0/s2-openocd-run.ps1 text eol=lf
+scripts/debug-d0/s1-summarize.py text eol=lf
+scripts/debug-d0/s2-summarize.py text eol=lf
 
 # 性能复测证据：tar.gz 归档是二进制，按 binary 钉住（编码守卫按内容判定）。
 *.tar.gz binary
