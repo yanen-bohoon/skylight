@@ -1,7 +1,7 @@
 # U-调试专项-五工具-第二阶段B：真实 trace 与 experiment 运行器
 
 - 日期：2026-12-18
-- 分支：`yanen-bohoon/debug-product`；基线 `2c6fdca`；最终 HEAD 见最终汇报
+- 分支：`yanen-bohoon/debug-product`；基线 `2c6fdca`；实现提交 `4be02d8`；最终 HEAD 见最终汇报
 - 工作区：`C:/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0`
 - 真实设备：ESP32-S3 COM19，MAC `CC:68:C7:8D:B4:0C`；真实 ESP-IDF OpenOCD `v0.12.0-esp32-20240318`（SHA256 `46ffe44c…d14d878`）
 - 结论：**Phase 2B 真实 serial_event trace 与 experiment 事件间隔运行器通过**（run-final 30/30 checks，0 失败）；RTT 能力按当前 OpenOCD/固件标 unknown，SWO 在 S3 标 unsupported；不伪造事件、不循环 halt/resume、不拿 Host 日志冒充。capture 采集本身仍明确 unsupported，未绕过授权；五项工具均有可用路径（experiment 的事件间隔路径）。最终与 Rune 原型齐备后交专家 item 122。

@@ -91,7 +91,7 @@ for (const entry of entries) {
   checkLines.push(`${ok ? 'OK' : 'MISSING'} ${entry.file}`);
 }
 const manifest = {
-  phase: '2A',
+  phase: PHASE === '2b' ? '2B' : '2A',
   gitHead: headHash,
   evidenceChecks: evidence.checks?.length ?? null,
   evidenceFailures: evidence.checks?.filter((row) => row.ok !== true).length ?? null,

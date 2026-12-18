@@ -38,3 +38,5 @@ npm run budget:debug
 - 真机最终证据：`phase2b/run-final/s3-phase2b.json`（30/30 checks）、`serial-pre.txt`、`serial-post.txt`
 - 内容：真实 serial_event trace（3 个 RX ready，间隔 4998/5000ms）、双读者/停后回读；真实 experiment（4 事件/3 间隔，均值 5001ms，pass）；RTT unknown/SWO unsupported 明确拒绝；experiment capture 采集仍 unsupported。
 - `full-test-summary-phase2b.txt`：全量 1952/1935/7/10，7 红同名。
+
+- `phase2b/run-final/manifest.json` / `git-cat-file-check.txt`：实现提交 `4be02d8` 的文件哈希与 `git cat-file -e` 16/16 OK。
