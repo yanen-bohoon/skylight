@@ -1,0 +1,31 @@
+== backup 20261218-141957.438 ==
+Now: 2026-12-18T14:19:57.4877149+08:00
+
+ROBOCOPY: C:\Users\Administrator\AppData\Local\Programs\Skylight -> D:\Skylight-backup\20261218-before-stable\app
+ROBOCOPY-EXIT: 1  duration_ms=2069
+
+ROBOCOPY: C:\Users\Administrator\AppData\Roaming\Skylight -> D:\Skylight-backup\20261218-before-stable\userdata-roaming
+ROBOCOPY-EXIT: 1  duration_ms=1060
+
+ROBOCOPY: C:\Users\Administrator\AppData\Local\skylight -> D:\Skylight-backup\20261218-before-stable\userdata-local
+ROBOCOPY-EXIT: 0  duration_ms=1074
+
+== copy verification ==
+APP      src files=418 bytes=411543384 | dst files=418 bytes=411543384
+ROAMING  src files=82 bytes=15298862 | dst files=82 bytes=15298862
+LOCAL    src files=0 bytes=0 | dst files=0 bytes=0
+
+== key file hash comparison (source vs backup) ==
+Skylight.exe	src=1ee8d49a7c50f1da4eda68134f89dad5666cd9c3065eaa662009b736e689a6e7	dst=1ee8d49a7c50f1da4eda68134f89dad5666cd9c3065eaa662009b736e689a6e7	match=True
+resources\app.asar	src=5590c62f1c6325ecd05eb1e0de0548800d44a93b4b8860524ffe102effed63da	dst=5590c62f1c6325ecd05eb1e0de0548800d44a93b4b8860524ffe102effed63da	match=True
+Uninstall Skylight.exe	src=92d4ee94cf214b3c88a351e4f4aff2382218717a6945456e6cc35f500c33e48c	dst=92d4ee94cf214b3c88a351e4f4aff2382218717a6945456e6cc35f500c33e48c	match=True
+
+== backup full sha256 manifests ==
+MANIFEST app: 418 files -> D:\Skylight-backup\20261218-before-stable\manifest-app-sha256.txt
+MANIFEST userdata-roaming: 82 files -> D:\Skylight-backup\20261218-before-stable\manifest-userdata-roaming-sha256.txt
+MANIFEST userdata-local: 0 files -> D:\Skylight-backup\20261218-before-stable\manifest-userdata-local-sha256.txt
+
+== old installer copy ==
+COPIED (non-Skylight, dsh-pane product) D:\Skylight-backup\20261218-before-stable\old-installer\dsh-pane-0.4.0-setup.exe bytes=125456385 sha256=b78f0a5bb1cf22be2a8f551cf811a8627a5b94cf622f6a85473fa28e86bc6111
+NOTE: no Skylight-*-setup.exe exists in searched locations; this dsh-pane installer is preserved as found, not a Skylight rollback artifact.
+SKYLIGHT-INSTALLER: NOT FOUND (will be reported as such; rollback is app-dir + userdata copies)

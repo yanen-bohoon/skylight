@@ -1,0 +1,10 @@
+== npm ci 20261218-142037.767 ==
+Now: 2026-12-18T14:20:37.8158373+08:00
+Node: v24.15.0
+npm: 11.12.1
+CWD: C:\Users\Administrator\orca\workspaces\dsh-io-workbench\stable-install
+CMD: npm ci
+EXITCODE: 0
+DURATION_MS: 42564
+STDOUT_LOG: C:\Users\Administrator\AppData\Local\Temp\skylight-release-20261218\scripts\..\logs\npm-ci-20261218-142037.767.out.log
+STDERR_LOG: C:\Users\Administrator\AppData\Local\Temp\skylight-release-20261218\scripts\..\logs\npm-ci-20261218-142037.767.err.log
