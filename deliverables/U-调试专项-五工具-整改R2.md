@@ -59,7 +59,7 @@
 ## 5. 冻结提交与证据
 
 - 分支：`yanen-bohoon/debug-product`；基线 HEAD `f3607da`。
-- 代码/测试/文档/脚本/证据冻结提交：`__FREEZE_COMMIT__`；本报告随后单独提交为最终 HEAD（仅更新报告；实现/测试/证据冻结在上列提交，未 push、未合 main）。
+- 代码/测试/文档/脚本/证据冻结提交：`b9cc5201a95c0daf9338fa6f023eb5fc30434726`；本报告随后单独提交为最终 HEAD（仅更新报告；实现/测试/证据冻结在上列提交，未 push、未合 main）。
 - 证据目录：`deliverables/evidence/debug-five/rework-r2/`（见其中 `README.md` 文件清单与复跑命令）。
 - 改动文件：`host/debug-tool-service.js`、`host/debug-tools-contract.js`、`host/debug-experiment-math.js`、`host/debug-event-source.js`、`host/mcp-face.js`、`host/actions.js`、`host/client-registry.js`、`host/device-actions.js`、`client-src/ui/device-status.js`、`client-src/lib/i18n.js`、`client.js`、`docs/MCP-TOOLS.md`、`test/debug-five-tools.test.mjs`、`test/debug-five-rework-r1.test.mjs`、`test/debug-five-rework-r2.test.mjs`（新增）、`scripts/debug-five/r2-fixture-host.mjs`、`scripts/debug-five/r2-host-harness.mjs`、`scripts/debug-five/resources-r2.mjs`、`scripts/debug-five/run-r2-window.mjs`、`deliverables/evidence/debug-five/rework-r2/*`、本报告。
 
