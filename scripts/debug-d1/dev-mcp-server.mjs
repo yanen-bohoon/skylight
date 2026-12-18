@@ -20,6 +20,7 @@ import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { debugGateProblem } from '../../host/debug-gate.js';
 
 export const DEV_MCP_SERVER_NAME = 'skylight-debug-dev-mcp';
 export const DEV_MCP_SERVER_VERSION = '0.0.0-dev';
@@ -29,9 +30,7 @@ const PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 
 export function devMcpEnabled(env = process.env) {
-  return env?.SKYLIGHT_DEBUG_SIM === '1'
-    && typeof env.SKYLIGHT_HOME === 'string'
-    && env.SKYLIGHT_HOME.trim() !== '';
+  return debugGateProblem({ env, flag: 'SKYLIGHT_DEBUG_SIM' }) === null;
 }
 
 const TOOL = Object.freeze({

@@ -1,0 +1,89 @@
+{
+  "schema": "skylight-runtime-retest-sha256/1",
+  "generatedAt": "2026-12-18T11:56:00.759Z",
+  "root": "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/deliverables/evidence/debug-d4",
+  "fileCount": 16,
+  "totalBytes": 421462,
+  "files": [
+    {
+      "path": "d4-e2e.json",
+      "bytes": 9169,
+      "sha256": "38acdb7ad2b84305941cc718901e67cfa83bdeb1d4e57ac8b78d81a8b697579e"
+    },
+    {
+      "path": "d4-e2e.log",
+      "bytes": 142,
+      "sha256": "b3bb10219b06ffc133cf38bf1d7880d3c1741e5e98e7a1f645c6e0c2b4f45045"
+    },
+    {
+      "path": "d4-mcp-exchange.json",
+      "bytes": 66384,
+      "sha256": "f8a173b70244c810affeee767bc372af40e6bf58e67bbac847568d1d89f2bcde"
+    },
+    {
+      "path": "encoding-guard.txt",
+      "bytes": 662,
+      "sha256": "0ee227ab5b06ec51627c1d0f8e500d304f29ad73248034154510336122d0676e"
+    },
+    {
+      "path": "mutations.json",
+      "bytes": 43751,
+      "sha256": "eccffadf05b5c821cf008a66d77a90f3c4e5d83337e02d88a8ee2d876513a322"
+    },
+    {
+      "path": "mutations.txt",
+      "bytes": 32530,
+      "sha256": "dfc3cd36b0350f456c06515b1e2f7bc4eec2e49aebda6daa8a8304c36b44332c"
+    },
+    {
+      "path": "negatives.json",
+      "bytes": 8670,
+      "sha256": "534a90f3ea9b9d23901a83a179381eedb7b451b6306c13b775f2e207da692095"
+    },
+    {
+      "path": "npm-test-summary.txt",
+      "bytes": 959,
+      "sha256": "f6444c8f953544366390be4d277b017c62351a8be7647cedd9272d292b817f9b"
+    },
+    {
+      "path": "npm-test.log",
+      "bytes": 193614,
+      "sha256": "c79a88346b8bb8d6a5676fb022f09d9f13733295ef55bc6af4996a0466708acb"
+    },
+    {
+      "path": "port-process-sampling.ndjson",
+      "bytes": 3750,
+      "sha256": "5b7a810adfc69bfefbd381e70cfe7fc18d9a4d0882c6653350119cf51f2e23c3"
+    },
+    {
+      "path": "real-tool-check.json",
+      "bytes": 2455,
+      "sha256": "0c9fd5fc6c86263d04f3dbe3e43f3baf27ba4a9342a613ce790f931d3200140d"
+    },
+    {
+      "path": "resource-sampling.json",
+      "bytes": 1892,
+      "sha256": "986c389acf64990a12045573188db37050f76299c6c58cf1a2cfc3e2a871e8da"
+    },
+    {
+      "path": "targeted-tests.txt",
+      "bytes": 5180,
+      "sha256": "866ac7eb9e5e19cf082258f22ae966395301809ba35b85ac69a23e7e406b86e7"
+    },
+    {
+      "path": "validation.json",
+      "bytes": 788,
+      "sha256": "d3ac1ef0c9e2697b916f8ee26c372cb728c4f262270ef02cefdd12eb2b6b217a"
+    },
+    {
+      "path": "window-d4-device-summary.png",
+      "bytes": 49308,
+      "sha256": "accf4ed47d4087aab9715b9c77fdc22b7695eb38a2d2552624fbba2ba2c72142"
+    },
+    {
+      "path": "windows-debug-tests.txt",
+      "bytes": 2208,
+      "sha256": "9bde0f5c45752af720c7e697ecef120ce821659630e87c8fe64ca657a0c97b04"
+    }
+  ]
+}

@@ -174,19 +174,8 @@ export class DebugSession {
     deadlineAt = null,
     onProgress = null,
   } = {}) {
-    if (this.#state === 'isolated') {
-      return failure('device/outcome-unknown', '调试会话处于隔离态，不能再发起命令', {
-        details: { sessionId: this.#sessionId, reason: this.#closeReason ?? 'isolated' },
-      });
-    }
-    if (this.#state !== 'open') {
-      return failure('session/closed', '调试会话已关闭，不能再发起命令', { details: { sessionId: this.#sessionId } });
-    }
-    if (this.#current !== null) {
-      return failure('device/busy', '调试会话已有在途命令', {
-        details: { reason: 'command-in-flight', operationId: this.#current.operationId ?? null },
-      });
-    }
+    const guard = this.#guardCommand();
+    if (guard !== null) return guard;
     if (!Number.isInteger(steps) || steps < 1 || steps > DEBUG_MAX_STEPS) {
       return failure('session/validation-failed', `steps 必须是 1–${DEBUG_MAX_STEPS} 的整数`);
     }
@@ -194,41 +183,8 @@ export class DebugSession {
       return failure('session/validation-failed', 'intervalMs 必须是 0–1000 的整数');
     }
 
-    const current = {
-      sequence: ++this.#sequence,
-      operationId: typeof operationId === 'string' && operationId !== '' ? operationId : null,
-      state: 'running',
-      step: 0,
-      steps,
-      startedAt: this.#now(),
-      endedAt: null,
-      cancelReason: null,
-      cancelled: false,
-      settled: false,
-      result: null,
-      controller: new AbortController(),
-      done: null,
-      resolveDone: null,
-    };
-    current.done = new Promise((resolve) => { current.resolveDone = resolve; });
-    this.#current = current;
-    this.#counters.commands += 1;
-    this.#record({ operationId: current.operationId, phase: 'started', step: 0, steps });
-
-    // F2：调用方的 signal/期限由分派器给；这里只记录取消意图并中止适配器请求。
-    let externalListener = null;
-    const onExternalAbort = (reason) => {
-      this.cancel({ reason, operationId: current.operationId });
-    };
-    if (signal !== null && signal !== undefined && typeof signal.addEventListener === 'function') {
-      if (signal.aborted === true) {
-        onExternalAbort('caller');
-      } else {
-        externalListener = () => onExternalAbort('caller');
-        signal.addEventListener('abort', externalListener, { once: true });
-        this.#listeners += 1;
-      }
-    }
+    const current = this.#beginCommand({ operationId, steps });
+    const detach = this.#watchExternal(signal, current);
     // 期限计时器由分派器/操作登记表持有，本层不再造第二个：deadlineAt 只用于摘要/测试断言。
     void deadlineAt;
 
@@ -284,40 +240,202 @@ export class DebugSession {
         details: { reason: 'adapter-threw', cause: error instanceof Error ? error.name : 'unknown' },
       });
     } finally {
-      if (externalListener !== null) {
-        signal?.removeEventListener?.('abort', externalListener);
-        this.#listeners -= 1;
-      }
-      if (!current.settled) {
-        current.settled = true;
-        current.state = terminal?.ok === true
-          ? 'succeeded'
-          : current.cancelled || terminal?.cancelled === true || terminal?.timeout === true ? 'cancelled' : 'failed';
-        current.endedAt = this.#now();
-        current.result = terminal;
-        this.#counters[current.state === 'succeeded' ? 'succeeded' : current.state === 'cancelled' ? 'cancelled' : 'failed'] += 1;
-        this.#record({
-          operationId: current.operationId,
-          phase: current.state,
-          step: current.step,
-          steps,
-          note: terminal?.ok === false ? terminal?.error?.code ?? null : null,
-        });
-        this.#lastCommand = {
-          sequence: current.sequence,
-          operationId: current.operationId,
-          state: current.state,
-          step: current.step,
-          steps,
-          startedAt: current.startedAt,
-          endedAt: current.endedAt,
-          cancelReason: current.cancelReason,
-        };
-        this.#current = null;
-        current.resolveDone(current);
-      }
+      detach();
+      this.#settleCommand(current, terminal);
     }
     return terminal;
+  }
+
+  /**
+   * 跑一条单命令（D4 真实适配器用）：`open`/`probe`/`status` 这类一次请求一次回包的
+   * 操作也走同一套状态机——单在途、取消、期限、closeOnce、进度游标与摘要都不另写一份。
+   * 适配器仍只看到 `request({ method, params, id, signal, timeoutMs })`。
+   *
+   * @param {{
+   *   method?: string,
+   *   params?: object,
+   *   operationId?: string | null,
+   *   signal?: AbortSignal | null,
+   *   deadlineAt?: number | null,
+   *   timeoutMs?: number | null,
+   * }} [options]
+   */
+  async execute({
+    method = '',
+    params = {},
+    operationId = null,
+    signal = null,
+    deadlineAt = null,
+    timeoutMs = null,
+  } = {}) {
+    const guard = this.#guardCommand();
+    if (guard !== null) return guard;
+    const name = typeof method === 'string' ? method.trim() : '';
+    if (name === '' || name.length > 64) {
+      return failure('session/validation-failed', 'method 必须是非空字符串（至多 64 字符）');
+    }
+    if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+      return failure('session/validation-failed', 'params 必须是对象');
+    }
+    const current = this.#beginCommand({ operationId, steps: 1 });
+    const detach = this.#watchExternal(signal, current);
+    // 同 run()：期限由分派器持有；本层只把它留在摘要语义里。
+    void deadlineAt;
+    let terminal = null;
+    try {
+      const reply = await this.#adapter.request({
+        id: `${this.#sessionId}:${current.sequence}:${name}`,
+        operationId: current.operationId ?? undefined,
+        method: name,
+        params,
+        signal: current.controller.signal,
+        ...Number.isInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {},
+      });
+      if (current.cancelled) {
+        terminal = cancelledResult({
+          operationId: current.operationId ?? undefined,
+          reason: current.cancelReason ?? 'caller',
+        });
+      } else if (reply === null || typeof reply !== 'object' || typeof reply.ok !== 'boolean') {
+        terminal = failure('device/outcome-unknown', '调试适配器没有给出结果信封', {
+          details: { reason: 'adapter-shape' },
+        });
+      } else {
+        current.step = 1;
+        this.#record({ operationId: current.operationId, phase: 'progress', step: 1, steps: 1 });
+        if (reply.ok === true) {
+          const value = reply.value !== null && typeof reply.value === 'object' && !Array.isArray(reply.value)
+            ? reply.value
+            : {};
+          terminal = {
+            ...reply,
+            value: {
+              ...value,
+              sessionId: this.#sessionId,
+              ...current.operationId === null ? {} : { operationId: current.operationId },
+              completed: true,
+            },
+          };
+        } else {
+          terminal = current.operationId === null
+            ? reply
+            : {
+              ...reply,
+              error: {
+                ...reply.error,
+                details: { ...(reply.error?.details ?? {}), operationId: current.operationId },
+              },
+            };
+        }
+      }
+    } catch (error) {
+      terminal = failure('device/outcome-unknown', '调试适配器异常结束', {
+        details: { reason: 'adapter-threw', cause: error instanceof Error ? error.name : 'unknown' },
+      });
+    } finally {
+      detach();
+      this.#settleCommand(current, terminal);
+    }
+    return terminal;
+  }
+
+  /** 状态/在途统一守卫：隔离态先于 closed 判断，避免把"需重启 Host"说成普通关闭。 */
+  #guardCommand() {
+    if (this.#state === 'isolated') {
+      return failure('device/outcome-unknown', '调试会话处于隔离态，不能再发起命令', {
+        details: {
+          sessionId: this.#sessionId,
+          reason: this.#closeReason ?? 'isolated',
+          restartRequired: true,
+          recovery: 'restart-host',
+        },
+      });
+    }
+    if (this.#state !== 'open') {
+      return failure('session/closed', '调试会话已关闭，不能再发起命令', { details: { sessionId: this.#sessionId } });
+    }
+    if (this.#current !== null) {
+      return failure('device/busy', '调试会话已有在途命令', {
+        details: { reason: 'command-in-flight', operationId: this.#current.operationId ?? null },
+      });
+    }
+    return null;
+  }
+
+  #beginCommand({ operationId, steps }) {
+    const current = {
+      sequence: ++this.#sequence,
+      operationId: typeof operationId === 'string' && operationId !== '' ? operationId : null,
+      state: 'running',
+      step: 0,
+      steps,
+      startedAt: this.#now(),
+      endedAt: null,
+      cancelReason: null,
+      cancelled: false,
+      settled: false,
+      result: null,
+      controller: new AbortController(),
+      done: null,
+      resolveDone: null,
+    };
+    current.done = new Promise((resolve) => { current.resolveDone = resolve; });
+    this.#current = current;
+    this.#counters.commands += 1;
+    this.#record({ operationId: current.operationId, phase: 'started', step: 0, steps });
+    return current;
+  }
+
+  /** F2：调用方的 signal/期限由分派器给；这里只记录取消意图并中止适配器请求。 */
+  #watchExternal(signal, current) {
+    if (signal === null || signal === undefined || typeof signal.addEventListener !== 'function') {
+      return () => {};
+    }
+    const onExternalAbort = (reason) => {
+      this.cancel({ reason, operationId: current.operationId });
+    };
+    if (signal.aborted === true) {
+      onExternalAbort('caller');
+      return () => {};
+    }
+    const listener = () => onExternalAbort('caller');
+    signal.addEventListener('abort', listener, { once: true });
+    this.#listeners += 1;
+    return () => {
+      signal.removeEventListener?.('abort', listener);
+      this.#listeners -= 1;
+    };
+  }
+
+  /** 只结算一次：成功/失败/取消都在这里落终态、写游标、resolve 在途 Promise。 */
+  #settleCommand(current, terminal) {
+    if (current.settled) return;
+    current.settled = true;
+    current.state = terminal?.ok === true
+      ? 'succeeded'
+      : current.cancelled || terminal?.cancelled === true || terminal?.timeout === true ? 'cancelled' : 'failed';
+    current.endedAt = this.#now();
+    current.result = terminal;
+    this.#counters[current.state === 'succeeded' ? 'succeeded' : current.state === 'cancelled' ? 'cancelled' : 'failed'] += 1;
+    this.#record({
+      operationId: current.operationId,
+      phase: current.state,
+      step: current.step,
+      steps: current.steps,
+      note: terminal?.ok === false ? terminal?.error?.code ?? null : null,
+    });
+    this.#lastCommand = {
+      sequence: current.sequence,
+      operationId: current.operationId,
+      state: current.state,
+      step: current.step,
+      steps: current.steps,
+      startedAt: current.startedAt,
+      endedAt: current.endedAt,
+      cancelReason: current.cancelReason,
+    };
+    this.#current = null;
+    current.resolveDone(current);
   }
 
   /**
@@ -465,6 +583,9 @@ export class DebugSession {
       source: this.#source,
       simulated: this.#source === 'simulated',
       isolated: this.#state === 'isolated',
+      // 隔离态不是"已关闭"：进程/在途可能仍未回收，唯一恢复路径是重启 Host。
+      restartRequired: this.#state === 'isolated',
+      recovery: this.#state === 'isolated' ? 'restart-host' : null,
       openedAt: this.#openedAt,
       closedAt: this.#closedAt,
       closeReason: this.#closeReason,

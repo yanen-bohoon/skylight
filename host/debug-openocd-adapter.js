@@ -1,0 +1,948 @@
+/**
+ * D4 真实 OpenOCD 适配器（Phase A：只接假工具，不接板）。
+ *
+ * 这一层只做"进程 + 本机 Tcl 控制口"的 I/O 边界，不解释设备模型：
+ * - 参数用数组传给 `spawn`，不经 shell 拼接；`gdb_port`/`telnet_port` 显式 disabled，
+ *   `tcl_port 0` 由 OpenOCD 自动挑端口，实际端口只从日志里解析（0 不等于禁用）；
+ * - 只连 `127.0.0.1`；Tcl 命令以 0x1A 分帧，响应也以 0x1A 结束；
+ * - 命令串行（内部队列），一条在途响应；超时/取消/畸形/超长响应立即废弃整条连接
+ *   并回收自己 spawn 的进程树，绝不让晚到帧落到下一条命令；
+ * - 只回收自己拥有的进程：Windows 用 `taskkill /PID <pid> /T /F`，POSIX 用独立进程组；
+ * - 输出有界（复用 F3 的 `createBoundedText`，64 KiB 响应上限 / 256 KiB 尾巴）。
+ *
+ * 错误只映射到既有 `device/*` / `session/*`；未知方法用 `session/validation-failed`。
+ * 这里不 import 服务、不碰 UI、不写日志、不枚举 USB。
+ *
+ * L1：外部世界适配器；只 import L0 与既有的有界文本工具。
+ */
+
+import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
+import { connect as netConnect } from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
+import { dirname, resolve } from 'node:path';
+import { createBoundedText } from './flash-tool.js';
+import {
+  cancelledResult,
+  deadlineExceededResult,
+  failure,
+} from './operation-result.js';
+
+export const DEBUG_OPENOCD_SOURCE = 'openocd';
+export const DEBUG_OPENOCD_BOARD_CONFIG = 'board/esp32s3-builtin.cfg';
+export const DEBUG_OPENOCD_CPU0 = 'esp32s3.cpu0';
+export const DEBUG_OPENOCD_EXPECTED_VERSION = 'v0.12.0-esp32-20240318';
+export const DEBUG_OPENOCD_FRAME = '\x1a';
+export const DEBUG_OPENOCD_RESPONSE_LIMIT_BYTES = 64 * 1024;
+export const DEBUG_OPENOCD_OUTPUT_TAIL_CHARS = 256 * 1024;
+export const DEBUG_OPENOCD_STARTUP_TIMEOUT_MS = 15_000;
+export const DEBUG_OPENOCD_COMMAND_TIMEOUT_MS = 5_000;
+export const DEBUG_OPENOCD_CONNECT_TIMEOUT_MS = 3_000;
+export const DEBUG_OPENOCD_CLOSE_GRACE_MS = 1_000;
+export const DEBUG_OPENOCD_KILL_WAIT_MS = 1_500;
+
+/** Tcl RPC 的结果包一层 catch：错误和正常结果都以固定前缀回来，不靠猜。 */
+const TCL_OK = '##SKYLIGHT-OK:';
+const TCL_ERR = '##SKYLIGHT-ERR:';
+const STATE_CHANGING = new Set(['halt', 'resume']);
+
+export function tclScriptFor(command) {
+  return `if {[catch {${command}} __skylight_err]} {set __skylight_ret "${TCL_ERR}$__skylight_err"} else {set __skylight_ret "${TCL_OK}$__skylight_ret"}`;
+}
+
+/**
+ * OpenOCD 启动参数（数组，不经 shell）。
+ *
+ * `-c` 的顺序就是 OpenOCD 的处理顺序：先把三个服务器配置好，再加载板级配置；
+ * `tcl_port 0` 的含义是自动挑一个端口，不是禁用——实际端口从日志解析。
+ */
+export function buildOpenOcdArgs({
+  scriptsDir,
+  boardConfig = DEBUG_OPENOCD_BOARD_CONFIG,
+} = {}) {
+  if (typeof scriptsDir !== 'string' || scriptsDir.trim() === '') {
+    throw new TypeError('OpenOCD 适配器需要 scriptsDir');
+  }
+  return [
+    '-s', scriptsDir,
+    '-c', 'gdb_port disabled',
+    '-c', 'telnet_port disabled',
+    '-c', 'tcl_port 0',
+    '-c', 'bindto 127.0.0.1',
+    '-f', boardConfig,
+  ];
+}
+
+/** OpenOCD 安装树里的 scripts 目录：`<root>/bin/openocd.exe` → `<root>/share/openocd/scripts`。 */
+export function openOcdScriptsDirFor(command) {
+  return resolve(dirname(command), '..', 'share', 'openocd', 'scripts');
+}
+
+function macMatchOf(text) {
+  return /esp_usb_jtag: serial \(([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\)/.exec(text)?.[1] ?? null;
+}
+
+function classifyStartupFailure(text, exitCode) {
+  if (/couldn't bind tcp server|Address already in use|bind.*failed|already listening/i.test(text)) {
+    return failure('device/busy', 'OpenOCD 的 Tcl 控制口绑定失败（端口占用或 bindto 被拒）', {
+      details: { reason: 'tcl-port-busy', exitCode },
+    });
+  }
+  if (/no device found|unable to open.*(?:device|libusb)|LIBUSB_ERROR|Failed to open.*device|no matching device/i.test(text)) {
+    return failure('device/unsupported', 'OpenOCD 没有找到可用的 USB JTAG 设备', {
+      details: { reason: 'probe-not-found', exitCode },
+    });
+  }
+  if (/Open On-Chip Debugger/.test(text) && exitCode !== null) {
+    return failure('device/outcome-unknown', 'OpenOCD 在 Tcl 控制口就绪前退出', {
+      details: { reason: 'tool-exited-before-tcl-port', exitCode },
+    });
+  }
+  return failure('device/outcome-unknown', 'OpenOCD 启动失败', {
+    details: { reason: 'tool-start-failed', exitCode },
+  });
+}
+
+function tclFailureOf(message, command, operationId) {
+  const text = String(message ?? '').trim();
+  const notExamined = /not examined|no target|invalid target|target.*not.*examined/i.test(text);
+  return failure(
+    notExamined ? 'device/target-absent' : 'device/outcome-unknown',
+    `OpenOCD 命令 ${command} 失败：${text === '' ? '未给出原因' : text}`,
+    {
+      details: {
+        reason: notExamined ? 'target-not-examined' : 'tcl-command-failed',
+        command,
+        tclError: text.slice(0, 512),
+        ...typeof operationId === 'string' && operationId !== '' ? { operationId } : {},
+      },
+    },
+  );
+}
+
+function parseRegister(raw, name) {
+  const text = String(raw ?? '');
+  const value = /0x[0-9a-fA-F]+/.exec(text)?.[0] ?? null;
+  return value === null ? null : { name, value: value.toLowerCase(), raw: text.slice(0, 128) };
+}
+
+/**
+ * @param {{
+ *   command: string,
+ *   prefixArgs?: string[],
+ *   scriptsDir: string,
+ *   boardConfig?: string,
+ *   env?: object,
+ *   spawn?: Function,
+ *   now?: () => number,
+ *   startupTimeoutMs?: number,
+ *   requestTimeoutMs?: number,
+ *   connectTimeoutMs?: number,
+ *   responseLimitBytes?: number,
+ *   closeGraceMs?: number,
+ *   killWaitMs?: number,
+ *   expectedVersion?: string,
+ *   setTimer?: Function,
+ *   clearTimer?: Function,
+ * }} options
+ */
+export function createOpenOcdAdapter({
+  command,
+  prefixArgs = [],
+  scriptsDir,
+  boardConfig = DEBUG_OPENOCD_BOARD_CONFIG,
+  env = process.env,
+  spawn = nodeSpawn,
+  now = Date.now,
+  startupTimeoutMs = DEBUG_OPENOCD_STARTUP_TIMEOUT_MS,
+  requestTimeoutMs = DEBUG_OPENOCD_COMMAND_TIMEOUT_MS,
+  connectTimeoutMs = DEBUG_OPENOCD_CONNECT_TIMEOUT_MS,
+  responseLimitBytes = DEBUG_OPENOCD_RESPONSE_LIMIT_BYTES,
+  closeGraceMs = DEBUG_OPENOCD_CLOSE_GRACE_MS,
+  killWaitMs = DEBUG_OPENOCD_KILL_WAIT_MS,
+  expectedVersion = DEBUG_OPENOCD_EXPECTED_VERSION,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+} = {}) {
+  if (typeof command !== 'string' || command.trim() === '') throw new TypeError('OpenOCD 适配器需要 command');
+  if (typeof scriptsDir !== 'string' || scriptsDir.trim() === '') throw new TypeError('OpenOCD 适配器需要 scriptsDir');
+  if (!Array.isArray(prefixArgs) || prefixArgs.some((arg) => typeof arg !== 'string')) {
+    throw new TypeError('OpenOCD prefixArgs 必须是字符串数组');
+  }
+  if (typeof spawn !== 'function') throw new TypeError('OpenOCD spawn 必须是函数');
+
+  const args = [...prefixArgs, ...buildOpenOcdArgs({ scriptsDir, boardConfig })];
+  let child = null;
+  let startPromise = null;
+  let startupTimer = null;
+  let exitInfo = null;
+  let socket = null;
+  let decoder = null;
+  let buffer = '';
+  let pending = null;
+  let closing = false;
+  let closePromise = null;
+  let opened = false;
+  let failed = null;
+  let linkFailed = null;
+  let targetStateUnknown = false;
+  let tclPort = null;
+  let signalListeners = 0;
+  let timers = 0;
+  let queue = Promise.resolve();
+  const evidence = {
+    toolVersion: null,
+    serial: null,
+    targets: [],
+    cpu0Examined: false,
+    cpu1Examination: 'not-observed',
+    resetCause: null,
+    haltedDuringConnect: false,
+    haltedPc: null,
+  };
+  const outTail = createBoundedText(DEBUG_OPENOCD_OUTPUT_TAIL_CHARS);
+  const errTail = createBoundedText(DEBUG_OPENOCD_OUTPUT_TAIL_CHARS);
+  const counters = {
+    starts: 0,
+    commands: 0,
+    tclResponses: 0,
+    lateResponses: 0,
+    malformedResponses: 0,
+    oversizedResponses: 0,
+    timeouts: 0,
+    cancels: 0,
+    kills: 0,
+    spawnErrors: 0,
+  };
+
+  const combinedOutput = () => `${outTail.text()}\n${errTail.text()}`;
+
+  function stats() {
+    const alive = child !== null && exitInfo === null && child.exitCode === null;
+    return {
+      processes: alive ? 1 : 0,
+      timers,
+      listeners: (socket === null ? 0 : 1) + signalListeners,
+      pending: pending === null ? 0 : 1,
+      pid: child?.pid ?? null,
+      tclPort,
+      opened,
+      closing,
+      failed: failed !== null,
+      linkFailed,
+      targetStateUnknown,
+      ...counters,
+    };
+  }
+
+  function output() {
+    return {
+      stdout: outTail.text(),
+      stderr: errTail.text(),
+      stdoutChars: outTail.total(),
+      stdoutOmittedChars: outTail.omitted(),
+      stderrChars: errTail.total(),
+      stderrOmittedChars: errTail.omitted(),
+    };
+  }
+
+  function diagnostics() {
+    return {
+      source: DEBUG_OPENOCD_SOURCE,
+      command,
+      prefixArgs: [...prefixArgs],
+      args: [...args],
+      scriptsDir,
+      boardConfig,
+      expectedVersion,
+      tclPort,
+      pid: child?.pid ?? null,
+      evidence: {
+        ...evidence,
+        targets: [...evidence.targets],
+        resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
+      },
+      counters: { ...counters },
+      output: output(),
+    };
+  }
+
+  function decorate(result, operationId) {
+    if (operationId === undefined || operationId === '') return result;
+    if (result !== null && typeof result === 'object' && result.ok === false) {
+      return {
+        ...result,
+        error: {
+          ...result.error,
+          details: { ...(result.error?.details ?? {}), operationId },
+        },
+      };
+    }
+    return result;
+  }
+
+  function failedFor(operationId) {
+    if (failed === null) return failure('device/outcome-unknown', 'OpenOCD 控制链路不可用', { details: { reason: 'tcl-link-failed' } });
+    return decorate(failed, operationId);
+  }
+
+  function dropTimer(timer) {
+    if (timer === null) return null;
+    clearTimer(timer);
+    timers -= 1;
+    return null;
+  }
+
+  function settlePending(result) {
+    const entry = pending;
+    if (entry === null) return false;
+    pending = null;
+    entry.timer = dropTimer(entry.timer);
+    if (entry.listener !== null) {
+      entry.signal?.removeEventListener?.('abort', entry.listener);
+      entry.listener = null;
+      signalListeners -= 1;
+    }
+    entry.resolve(result);
+    return true;
+  }
+
+  function destroySocket() {
+    if (socket === null) return;
+    const target = socket;
+    socket = null;
+    target.removeAllListeners?.('data');
+    target.removeAllListeners?.('error');
+    target.removeAllListeners?.('close');
+    try {
+      target.destroy();
+    } catch {
+      // 已经关闭。
+    }
+    buffer = '';
+    decoder = null;
+  }
+
+  function waitForExit(timeoutMs) {
+    if (exitInfo !== null) return Promise.resolve(true);
+    if (child === null) return Promise.resolve(true);
+    if (!(timeoutMs > 0)) return Promise.resolve(false);
+    return new Promise((done) => {
+      let settled = false;
+      const timer = setTimer(() => finish(false), timeoutMs);
+      timers += 1;
+      const onExit = () => finish(true);
+      function finish(value) {
+        if (settled) return;
+        settled = true;
+        dropTimer(timer);
+        child?.removeListener?.('exit', onExit);
+        done(value);
+      }
+      child.once('exit', onExit);
+    });
+  }
+
+  /** 只回收自己 spawn 的那棵树：Windows 用 taskkill /T，POSIX 用独立进程组。 */
+  async function forceKill() {
+    if (exitInfo !== null) return true;
+    const pid = child?.pid;
+    if (!Number.isInteger(pid)) return exitInfo !== null;
+    counters.kills += 1;
+    if (process.platform === 'win32') {
+      try {
+        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 5_000,
+        });
+      } catch {
+        // 进程可能已退出；下面统一等 exit。
+      }
+    } else {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // 已经退出。
+        }
+      }
+    }
+    return waitForExit(killWaitMs);
+  }
+
+  function poison(reason, result = null) {
+    if (linkFailed === null) linkFailed = reason;
+    const stateChanging = pending !== null && STATE_CHANGING.has(pending.command);
+    if (stateChanging) targetStateUnknown = true;
+    settlePending(result ?? failure('device/outcome-unknown', `OpenOCD 控制链路已废弃（${reason}）`, {
+      details: { reason: 'tcl-link-failed', cause: reason },
+    }));
+    destroySocket();
+    if (!closing) void forceKill();
+  }
+
+  function scanLogs() {
+    const text = combinedOutput();
+    if (evidence.toolVersion === null) {
+      const version = /Open On-Chip Debugger ([^\s(]+)/.exec(text)?.[1] ?? null;
+      if (version !== null) evidence.toolVersion = version;
+    }
+    if (evidence.serial === null) evidence.serial = macMatchOf(text);
+    evidence.cpu0Examined = /\[esp32s3\.cpu0\] Examination succeed/.test(text);
+    if (/\[esp32s3\.cpu1\] Examination succeed/.test(text)) evidence.cpu1Examination = 'succeeded';
+    else if (/\[esp32s3\.cpu1\] Examination failed|Unexpected OCD_ID/.test(text)) evidence.cpu1Examination = 'failed';
+    const halted = /\[esp32s3\.cpu0\] Target halted, PC=(0x[0-9A-Fa-f]+)/.exec(text);
+    if (halted !== null) {
+      evidence.haltedDuringConnect = true;
+      evidence.haltedPc = halted[1].toLowerCase();
+    }
+    const reset = /Reset cause \((\d+)\) - \(([^)]*)\)/.exec(text);
+    if (reset !== null) evidence.resetCause = { code: Number(reset[1]), text: reset[2].trim() };
+    return evidence;
+  }
+
+  function finishStartup(result) {
+    if (startPromise === null) return;
+    const resolveStart = startPromise.resolve;
+    if (resolveStart === null) return;
+    startPromise.resolve = null;
+    startupTimer = dropTimer(startupTimer);
+    if (result.ok !== true) {
+      failed = result;
+      void forceKill();
+    }
+    resolveStart(result);
+  }
+
+  function onOutput(chunk, tail) {
+    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    tail.push(text);
+    if (startPromise !== null && startPromise.resolve !== null) {
+      scanLogs();
+      const textAll = combinedOutput();
+      if (/couldn't bind tcp server|Address already in use|bind.*failed/i.test(textAll)) {
+        finishStartup(classifyStartupFailure(textAll, null));
+        return;
+      }
+      if (evidence.toolVersion !== null && expectedVersion !== null && evidence.toolVersion !== expectedVersion) {
+        finishStartup(failure('device/unsupported', `OpenOCD 版本不符：期望 ${expectedVersion}，实际 ${evidence.toolVersion}`, {
+          details: { reason: 'tool-version-mismatch', expected: expectedVersion, actual: evidence.toolVersion },
+        }));
+        return;
+      }
+      if (tclPort === null) {
+        const port = /Listening on port (\d+) for tcl connections/.exec(textAll)?.[1];
+        if (port !== undefined) {
+          const number = Number(port);
+          if (Number.isInteger(number) && number > 0 && number < 65_536) tclPort = number;
+        }
+      }
+      if (tclPort !== null && evidence.toolVersion !== null) {
+        finishStartup({ ok: true, value: { pid: child?.pid ?? null, tclPort, toolVersion: evidence.toolVersion } });
+        return;
+      }
+      if (/no device found|unable to open.*(?:device|libusb)|LIBUSB_ERROR|Failed to open.*device/i.test(textAll)) {
+        finishStartup(classifyStartupFailure(textAll, null));
+      }
+    }
+  }
+
+  function start() {
+    if (closing) return Promise.resolve(failure('session/closed', 'OpenOCD 适配器已关闭', { details: { reason: 'adapter-closed' } }));
+    if (startPromise !== null) return startPromise.promise;
+    counters.starts += 1;
+    const holder = { resolve: null, promise: null };
+    holder.promise = new Promise((resolveStart) => { holder.resolve = resolveStart; });
+    startPromise = holder;
+    startupTimer = setTimer(() => {
+      startupTimer = null;
+      timers -= 1;
+      finishStartup(failure('device/outcome-unknown', 'OpenOCD 未在期限内公布 Tcl 控制口', {
+        details: { reason: 'tcl-port-timeout', timeoutMs: startupTimeoutMs },
+      }));
+    }, startupTimeoutMs);
+    timers += 1;
+    try {
+      child = spawn(command, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+        detached: process.platform !== 'win32',
+      });
+    } catch (error) {
+      counters.spawnErrors += 1;
+      finishStartup(failure('device/unsupported', `OpenOCD 无法启动：${error?.message ?? error}`, {
+        details: { reason: error?.code === 'ENOENT' ? 'tool-missing' : 'tool-start-failed' },
+      }));
+      return startPromise.promise;
+    }
+    child.stdout?.on('data', (chunk) => onOutput(chunk, outTail));
+    child.stderr?.on('data', (chunk) => onOutput(chunk, errTail));
+    child.once('error', (error) => {
+      counters.spawnErrors += 1;
+      const missing = error?.code === 'ENOENT';
+      finishStartup(failure(missing ? 'device/unsupported' : 'device/outcome-unknown', `OpenOCD 启动失败：${error?.message ?? error}`, {
+        details: { reason: missing ? 'tool-missing' : 'tool-start-failed', cause: error?.code ?? null },
+      }));
+    });
+    child.once('exit', (code, signal) => {
+      exitInfo = { code: Number.isInteger(code) ? code : null, signal: signal ?? null };
+      if (startPromise !== null && startPromise.resolve !== null) {
+        scanLogs();
+        finishStartup(classifyStartupFailure(combinedOutput(), exitInfo.code));
+      }
+      if (!closing && failed === null) {
+        const crash = failure('device/outcome-unknown', 'OpenOCD 进程已退出', {
+          details: { reason: 'tool-crashed', exitCode: exitInfo.code, signal: exitInfo.signal },
+        });
+        failed = crash;
+        if (pending !== null && STATE_CHANGING.has(pending.command)) targetStateUnknown = true;
+        settlePending(crash);
+        destroySocket();
+      }
+    });
+    return startPromise.promise;
+  }
+
+  function onSocketData(chunk) {
+    if (linkFailed !== null) {
+      counters.lateResponses += 1;
+      return;
+    }
+    // decoder 在连接建立时创建；连接销毁后迟到的 data 不再解析。
+    if (decoder === null) return;
+    decoder ??= new StringDecoder('utf8');
+    const text = decoder.write(chunk);
+    if (text === '') return;
+    buffer += text;
+    if (Buffer.byteLength(buffer, 'utf8') > responseLimitBytes) {
+      counters.oversizedResponses += 1;
+      if (pending !== null && STATE_CHANGING.has(pending.command)) targetStateUnknown = true;
+      settlePending(failure('device/unsupported', 'OpenOCD 响应超过单帧上限', {
+        details: { reason: 'tcl-response-too-large', limitBytes: responseLimitBytes },
+      }));
+      poison('tcl-response-too-large');
+      return;
+    }
+    let end = buffer.indexOf(DEBUG_OPENOCD_FRAME);
+    while (end >= 0) {
+      const raw = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      if (pending === null) {
+        counters.lateResponses += 1;
+      } else {
+        counters.tclResponses += 1;
+        const entry = pending;
+        if (raw.startsWith(TCL_OK)) {
+          settlePending({ ok: true, value: raw.slice(TCL_OK.length) });
+        } else if (raw.startsWith(TCL_ERR)) {
+          settlePending(tclFailureOf(raw.slice(TCL_ERR.length), entry.command, entry.operationId));
+        } else {
+          counters.malformedResponses += 1;
+          if (STATE_CHANGING.has(entry.command)) targetStateUnknown = true;
+          settlePending(failure('device/outcome-unknown', 'OpenOCD 响应无法识别', {
+            details: { reason: 'tcl-unexpected-response', response: raw.slice(0, 512) },
+          }));
+          poison('tcl-unexpected-response');
+          return;
+        }
+      }
+      end = buffer.indexOf(DEBUG_OPENOCD_FRAME);
+    }
+  }
+
+  function onSocketFailure(error) {
+    if (closing || linkFailed !== null) return;
+    if (pending !== null && STATE_CHANGING.has(pending.command)) targetStateUnknown = true;
+    const cause = typeof error?.code === 'string' ? error.code : (error?.message ?? 'socket-error');
+    poison('tcl-link-closed', failure('device/outcome-unknown', 'OpenOCD Tcl 连接已断开', {
+      details: { reason: 'tcl-link-closed', cause },
+    }));
+  }
+
+  function connectTcl(port, signal) {
+    if (signal?.aborted === true) return Promise.resolve(cancelledResult({ reason: 'caller' }));
+    return new Promise((done) => {
+      let settled = false;
+      const target = netConnect({ host: '127.0.0.1', port });
+      let timer = setTimer(() => finish(failure('device/outcome-unknown', '连接 OpenOCD Tcl 控制口超时', {
+        details: { reason: 'tcl-connect-timeout', host: '127.0.0.1', port },
+      })), connectTimeoutMs);
+      timers += 1;
+      function finish(result) {
+        if (settled) return;
+        settled = true;
+        timer = dropTimer(timer);
+        target.removeListener('connect', onConnect);
+        target.removeListener('error', onError);
+        if (result.ok !== true) {
+          try { target.destroy(); } catch { /* closed */ }
+        }
+        done(result);
+      }
+      function onConnect() {
+        socket = target;
+        decoder = new StringDecoder('utf8');
+        target.setNoDelay?.(true);
+        target.on('data', onSocketData);
+        target.on('error', onSocketFailure);
+        target.on('close', () => onSocketFailure());
+        finish({ ok: true, value: { host: '127.0.0.1', port } });
+      }
+      function onError(error) {
+        finish(failure('device/outcome-unknown', '连接 OpenOCD Tcl 控制口失败', {
+          details: {
+            reason: error?.code === 'ECONNREFUSED' ? 'tcl-connect-refused' : 'tcl-connect-failed',
+            host: '127.0.0.1',
+            port,
+            cause: error?.code ?? null,
+          },
+        }));
+      }
+      target.once('connect', onConnect);
+      target.once('error', onError);
+    });
+  }
+
+  function sendCommand(command, { operationId = undefined, signal = null, timeoutMs = requestTimeoutMs } = {}) {
+    return new Promise((done) => {
+      if (failed !== null) {
+        done(failedFor(operationId));
+        return;
+      }
+      if (socket === null) {
+        done(failure('device/outcome-unknown', 'OpenOCD Tcl 连接不可用', {
+          details: { reason: 'tcl-link-closed', ...typeof operationId === 'string' ? { operationId } : {} },
+        }));
+        return;
+      }
+      if (signal?.aborted === true) {
+        done(cancelledResult({ operationId: typeof operationId === 'string' ? operationId : undefined, reason: 'caller' }));
+        return;
+      }
+      counters.commands += 1;
+      const entry = {
+        command,
+        operationId: typeof operationId === 'string' ? operationId : undefined,
+        signal,
+        timer: null,
+        listener: null,
+        resolve: done,
+      };
+      pending = entry;
+      const limit = Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : requestTimeoutMs;
+      entry.timer = setTimer(() => {
+        entry.timer = null;
+        timers -= 1;
+        if (pending !== entry) return;
+        counters.timeouts += 1;
+        if (STATE_CHANGING.has(command)) targetStateUnknown = true;
+        settlePending(deadlineExceededResult({
+          operationId: entry.operationId,
+        }));
+        poison('tcl-command-timeout');
+      }, limit);
+      timers += 1;
+      if (signal !== null && signal !== undefined && typeof signal.addEventListener === 'function') {
+        entry.listener = () => {
+          if (pending !== entry) return;
+          counters.cancels += 1;
+          if (STATE_CHANGING.has(command)) targetStateUnknown = true;
+          settlePending(cancelledResult({ operationId: entry.operationId, reason: 'caller' }));
+          poison('tcl-command-cancelled');
+        };
+        signal.addEventListener('abort', entry.listener, { once: true });
+        signalListeners += 1;
+      }
+      try {
+        socket.write(`${tclScriptFor(command)}${DEBUG_OPENOCD_FRAME}`);
+      } catch (error) {
+        settlePending(failure('device/outcome-unknown', `OpenOCD 命令写入失败：${error?.message ?? error}`, {
+          details: { reason: 'tcl-write-failed' },
+        }));
+        poison('tcl-write-failed');
+      }
+    });
+  }
+
+  function scanEvidenceOrFailure() {
+    scanLogs();
+    if (!evidence.cpu0Examined) {
+      return failure('device/target-absent', 'OpenOCD 未能完成 CPU0 的 examination', {
+        details: { reason: 'cpu0-not-examined', cpu1: evidence.cpu1Examination },
+      });
+    }
+    if (evidence.serial === null) {
+      return failure('device/outcome-unknown', 'OpenOCD 日志里没有可用的设备 MAC', {
+        details: { reason: 'identity-missing', toolVersion: evidence.toolVersion },
+      });
+    }
+    return null;
+  }
+
+  /** 启动/连接阶段也要能取消：调用方 signal 一到就杀自己 spawn 的树，不等启动超时。 */
+  function waitWithSignal(promise, signal, operationId) {
+    if (signal === null || signal === undefined || typeof signal.addEventListener !== 'function') return promise;
+    if (signal.aborted === true) return Promise.resolve(cancelledResult({ operationId, reason: 'caller' }));
+    return new Promise((done) => {
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener?.('abort', onAbort);
+        signalListeners -= 1;
+        done(result);
+      };
+      const onAbort = () => finish(cancelledResult({ operationId, reason: 'caller' }));
+      signal.addEventListener('abort', onAbort, { once: true });
+      signalListeners += 1;
+      promise.then(finish, (error) => finish(failure('device/outcome-unknown', 'OpenOCD 适配器异常结束', {
+        details: { reason: 'adapter-threw', cause: error instanceof Error ? error.name : 'unknown' },
+      })));
+    });
+  }
+
+  async function openImpl({ operationId, signal, timeoutMs }) {
+    if (opened) {
+      return failure('session/validation-failed', 'OpenOCD 会话已经打开', { details: { reason: 'already-open' } });
+    }
+    const started = await waitWithSignal(start(), signal, operationId);
+    if (started.ok !== true) {
+      if (started.cancelled === true) await closeNow();
+      return decorate(started, operationId);
+    }
+    const connected = await waitWithSignal(connectTcl(tclPort, signal), signal, operationId);
+    if (connected.ok !== true) {
+      await closeNow();
+      return decorate(connected, operationId);
+    }
+    const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
+    if (targets.ok !== true) {
+      const result = decorate(targets, operationId);
+      await closeNow();
+      return result;
+    }
+    const list = String(targets.value ?? '').trim().split(/\s+/).filter(Boolean);
+    if (!list.includes(DEBUG_OPENOCD_CPU0)) {
+      await closeNow();
+      return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
+        details: { reason: 'cpu0-target-missing', targets: list, ...typeof operationId === 'string' ? { operationId } : {} },
+      });
+    }
+    evidence.targets = list;
+    const problem = scanEvidenceOrFailure();
+    if (problem !== null) {
+      await closeNow();
+      return decorate(problem, operationId);
+    }
+    opened = true;
+    return {
+      ok: true,
+      value: {
+        source: DEBUG_OPENOCD_SOURCE,
+        toolVersion: evidence.toolVersion,
+        mac: evidence.serial,
+        deviceId: `esp32s3:${evidence.serial}`,
+        endpointLocator: `usb-jtag://303A:1001/${evidence.serial}`,
+        target: DEBUG_OPENOCD_CPU0,
+        targets: [...evidence.targets],
+        cpu0Reachable: true,
+        cpu0Examined: true,
+        cpu1Examination: evidence.cpu1Examination,
+        dualCoreClaim: false,
+        resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
+        haltedDuringConnect: evidence.haltedDuringConnect,
+        haltedPc: evidence.haltedPc,
+        tclPort,
+        pid: child?.pid ?? null,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  async function statusImpl({ operationId, signal, timeoutMs }) {
+    const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
+    if (targets.ok !== true) return targets;
+    const list = String(targets.value ?? '').trim().split(/\s+/).filter(Boolean);
+    if (!list.includes(DEBUG_OPENOCD_CPU0)) {
+      return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
+        details: { reason: 'cpu0-target-missing', targets: list },
+      });
+    }
+    return { ok: true, value: { targets: list, cpu0Reachable: true } };
+  }
+
+  async function probeImpl({ operationId, signal, timeoutMs }) {
+    const selected = await sendCommand(`targets ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
+    if (selected.ok !== true) return selected;
+    const halt = await sendCommand('halt', { operationId, signal, timeoutMs });
+    if (halt.ok !== true) return halt;
+    let halted = true;
+    let firstError = null;
+    const registers = {};
+    for (const name of ['pc', 'ps', 'a1']) {
+      const reply = await sendCommand(`reg ${name}`, { operationId, signal, timeoutMs });
+      if (reply.ok !== true) {
+        if (firstError === null) firstError = reply;
+        continue;
+      }
+      const parsed = parseRegister(reply.value, name);
+      if (parsed === null) {
+        if (firstError === null) {
+          firstError = failure('device/outcome-unknown', `OpenOCD 返回的 ${name} 无法解析`, {
+            details: { reason: 'register-malformed', register: name, raw: String(reply.value ?? '').slice(0, 128) },
+          });
+        }
+        continue;
+      }
+      registers[name] = parsed.value;
+    }
+    let resumed = false;
+    if (halted) {
+      // 取消/断链后仍要尝试恢复：CPU 是我们 halt 的，不能静默留在暂停态。
+      const resume = await sendCommand('resume', {
+        operationId,
+        signal: signal?.aborted === true ? null : signal,
+        timeoutMs: signal?.aborted === true
+          ? Math.min(1_000, requestTimeoutMs)
+          : Math.max(500, Math.min(timeoutMs ?? requestTimeoutMs, requestTimeoutMs)),
+      });
+      resumed = resume.ok === true;
+      if (!resumed && firstError === null) {
+        firstError = resume.ok === false
+          ? resume
+          : failure('device/outcome-unknown', 'OpenOCD resume 未确认', { details: { reason: 'resume-unconfirmed' } });
+      }
+      if (!resumed) targetStateUnknown = true;
+    }
+    const summary = {
+      target: DEBUG_OPENOCD_CPU0,
+      halted: true,
+      resumed,
+      registers: { ...registers },
+      cpu1Examination: evidence.cpu1Examination,
+      resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
+      haltedDuringConnect: evidence.haltedDuringConnect,
+      haltedPc: evidence.haltedPc,
+      targetStateUnknown,
+      ...typeof operationId === 'string' ? { operationId } : {},
+    };
+    if (firstError !== null) {
+      return {
+        ...firstError,
+        error: {
+          ...firstError.error,
+          details: { ...(firstError.error?.details ?? {}), ...summary },
+        },
+      };
+    }
+    return { ok: true, value: summary };
+  }
+
+  async function closeImpl() {
+    closing = true;
+    if (pending !== null) {
+      if (STATE_CHANGING.has(pending.command)) targetStateUnknown = true;
+      settlePending(cancelledResult({ operationId: pending.operationId, reason: 'close' }));
+    }
+    const graceful = socket !== null && linkFailed === null && exitInfo === null;
+    if (graceful) {
+      try {
+        socket.write(`shutdown${DEBUG_OPENOCD_FRAME}`);
+      } catch {
+        // 连接已断；直接走 kill。
+      }
+    }
+    let exited = exitInfo !== null || child === null;
+    if (!exited) exited = await waitForExit(graceful ? closeGraceMs : 0);
+    if (!exited) exited = await forceKill();
+    destroySocket();
+    startupTimer = dropTimer(startupTimer);
+    decoder = null;
+    if (startPromise !== null && startPromise.resolve !== null) {
+      const resolveStart = startPromise.resolve;
+      startPromise.resolve = null;
+      resolveStart(failure('session/closed', 'OpenOCD 适配器已关闭', { details: { reason: 'adapter-closed' } }));
+    }
+    opened = false;
+    const value = {
+      closed: exited,
+      tclPort,
+      pid: child?.pid ?? null,
+      exitCode: exitInfo?.code ?? null,
+      targetStateUnknown,
+      counters: { ...counters },
+    };
+    if (!exited) {
+      return { ok: false, reason: 'process-kill-timeout', value };
+    }
+    return { ok: true, value: { ...value, alreadyClosed: false } };
+  }
+
+  function enqueue(task) {
+    const next = queue.then(task, task);
+    queue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  /**
+   * @param {{
+   *   id?: string | null,
+   *   operationId?: string | null,
+   *   method?: string,
+   *   params?: object,
+   *   signal?: AbortSignal | null,
+   *   timeoutMs?: number,
+   * }} request
+   */
+  function request({
+    id = null,
+    operationId = null,
+    method = '',
+    signal = null,
+    timeoutMs = requestTimeoutMs,
+  } = {}) {
+    const name = typeof method === 'string' ? method.trim() : '';
+    const operationIdOf = typeof operationId === 'string' && operationId !== ''
+      ? operationId
+      : typeof id === 'string' && id !== '' ? id : undefined;
+    if (name !== 'open' && name !== 'status' && name !== 'probe') {
+      return Promise.resolve(failure('session/validation-failed', `未知 OpenOCD 调试方法 ${name}`, {
+        details: { reason: 'unknown-method', method: name },
+      }));
+    }
+    return enqueue(async () => {
+      if (closing) return cancelledResult({ operationId: operationIdOf, reason: 'close' });
+      if (failed !== null) return failedFor(operationIdOf);
+      if (signal?.aborted === true) {
+        await forceKill();
+        return cancelledResult({ operationId: operationIdOf, reason: 'caller' });
+      }
+      if (name === 'open') return openImpl({ operationId: operationIdOf, signal, timeoutMs });
+      if (!opened) {
+        return failure('device/unsupported', 'OpenOCD 会话尚未打开', { details: { reason: 'session-not-open' } });
+      }
+      if (name === 'status') return statusImpl({ operationId: operationIdOf, signal, timeoutMs });
+      return probeImpl({ operationId: operationIdOf, signal, timeoutMs });
+    });
+  }
+
+  /** 关闭只跑一份；openImpl 失败时也直接复用它，避免把自己排进同一条队列造成互等。 */
+  function closeNow() {
+    if (closePromise === null) closePromise = closeImpl();
+    return closePromise;
+  }
+
+  function close() {
+    return enqueue(() => closeNow());
+  }
+
+  function ownsPid(pid) {
+    return child !== null && child.pid === pid;
+  }
+
+  return Object.freeze({ request, close, stats, output, diagnostics, ownsPid });
+}

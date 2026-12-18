@@ -1,0 +1,218 @@
+{
+  "schema": "skylight-debug-d4-mutations/1",
+  "generatedAt": "2026-12-18T11:44:34.610Z",
+  "originalGreen": true,
+  "restored": true,
+  "mutations": [
+    {
+      "name": "M8 probe-skips-resume",
+      "file": "host/debug-openocd-adapter.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (89.7801ms)",
+        "✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (3082.220661ms)",
+        "✖ failing tests:",
+        "✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (89.7801ms)",
+        "  AssertionError [ERR_ASSERTION]: {\"ok\":false,\"error\":{\"details\":{\"target\":\"esp32s3.cpu0\",\"halted\":true,\"resumed\":false,\"registers\":{\"pc\":\"0x42015a2b\",\"ps\":\"0x00060920\",\"a1\":\"0x3fcdb1a0\"},\"cpu1Examination\":\"failed\",\"resetCause\":{\"code\":21,\"text\":\"USB UART reset\"},\"haltedDuringConnect\":true,\"haltedPc\":\"0x42015a50\",\"targetStateUnknown\":true,\"operationId\":\"op-d4-run\"}}}",
+        "✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (3082.220661ms)"
+      ],
+      "outputTail": "✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.1567ms)\n✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (89.7801ms)\n✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (770.878303ms)\n✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (165.784501ms)\n✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (532.649802ms)\n✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1284.779005ms)\n✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (3082.220661ms)\n✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.3895ms)\nℹ tests 8\nℹ suites 0\nℹ pass 6\nℹ fail 2\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 6093.210174\n\n✖ failing tests:\n\ntest at test/debug-openocd-adapter.test.mjs:97:1\n✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (89.7801ms)\n  AssertionError [ERR_ASSERTION]: {\"ok\":false,\"error\":{\"details\":{\"target\":\"esp32s3.cpu0\",\"halted\":true,\"resumed\":false,\"registers\":{\"pc\":\"0x42015a2b\",\"ps\":\"0x00060920\",\"a1\":\"0x3fcdb1a0\"},\"cpu1Examination\":\"failed\",\"resetCause\":{\"code\":21,\"text\":\"USB UART reset\"},\"haltedDuringConnect\":true,\"haltedPc\":\"0x42015a50\",\"targetStateUnknown\":true,\"operationId\":\"op-d4-run\"}}}\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:120:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-adapter.test.mjs:276:1\n✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (3082.220661ms)\n  Error: timed out waiting for probe resume in flight\n      at until (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:59:49)\n      at async TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:290:3)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7)\n"
+    },
+    {
+      "name": "M9 command-timeout-has-no-terminal",
+      "file": "host/debug-openocd-adapter.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (583.980911ms)",
+        "✖ failing tests:",
+        "✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (583.980911ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+      ],
+      "outputTail": "✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.0301ms)\n✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (127.921903ms)\n✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (583.980911ms)\n✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (173.900903ms)\n✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (522.72431ms)\n✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1289.214825ms)\n✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (95.899602ms)\n✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2784ms)\nℹ tests 8\nℹ suites 0\nℹ pass 7\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 2936.659057\n\n✖ failing tests:\n\ntest at test/debug-openocd-adapter.test.mjs:145:1\n✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (583.980911ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  true !== false\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:151:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: true,\n    expected: false,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M10 tree-kill-only-direct-child",
+      "file": "host/debug-openocd-adapter.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (4265.399112ms)",
+        "✖ failing tests:",
+        "✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (4265.399112ms)"
+      ],
+      "outputTail": "✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.2147ms)\n✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (118.985702ms)\n✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (772.609415ms)\n✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (169.515903ms)\n✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (520.71931ms)\n✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (4265.399112ms)\n✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (102.073112ms)\n✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2856ms)\nℹ tests 8\nℹ suites 0\nℹ pass 7\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 6096.869562\n\n✖ failing tests:\n\ntest at test/debug-openocd-adapter.test.mjs:241:1\n✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (4265.399112ms)\n  Error: timed out waiting for tree grandchild gone\n      at until (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:59:49)\n      at async TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:264:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7)\n"
+    },
+    {
+      "name": "M11 gdb-port-not-disabled",
+      "file": "host/debug-openocd-adapter.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (3.1609ms)",
+        "✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (83.49641ms)",
+        "✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (65.084608ms)",
+        "✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (76.194609ms)",
+        "✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (66.366308ms)",
+        "✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (84.25431ms)",
+        "✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (69.663308ms)",
+        "✖ failing tests:"
+      ],
+      "outputTail": "废弃链接 (76.194609ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:170:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-adapter.test.mjs:188:1\n✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (66.366308ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  + actual - expected\n  \n  + 'device/outcome-unknown'\n  - 'device/busy'\n            ^\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:192:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'device/outcome-unknown',\n    expected: 'device/busy',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-adapter.test.mjs:241:1\n✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (84.25431ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:244:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-adapter.test.mjs:276:1\n✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (69.663308ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:287:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M12 tcl-port-hardcoded",
+      "file": "host/debug-openocd-adapter.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (84.19541ms)",
+        "✖ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (82.60871ms)",
+        "✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (77.914109ms)",
+        "✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (223.828127ms)",
+        "✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (82.434409ms)",
+        "✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (83.887111ms)",
+        "✖ failing tests:",
+        "✖ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (84.19541ms)"
+      ],
+      "outputTail": " AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:170:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-adapter.test.mjs:188:1\n✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (223.828127ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  + actual - expected\n  \n  + 'device/outcome-unknown'\n  - 'device/target-absent'\n            ^\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:219:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'device/outcome-unknown',\n    expected: 'device/target-absent',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-adapter.test.mjs:241:1\n✖ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (82.434409ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:244:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-adapter.test.mjs:276:1\n✖ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (83.887111ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:287:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M13 tool-version-not-enforced",
+      "file": "host/debug-openocd-adapter.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (174.469221ms)",
+        "✖ failing tests:",
+        "✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (174.469221ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+      ],
+      "outputTail": "✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (6.3395ms)\n✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (118.722515ms)\n✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (774.139193ms)\n✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (166.22432ms)\n✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (174.469221ms)\n✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1285.457701ms)\n✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (102.040303ms)\n✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2356ms)\nℹ tests 8\nℹ suites 0\nℹ pass 7\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 2762.219767\n\n✖ failing tests:\n\ntest at test/debug-openocd-adapter.test.mjs:188:1\n✖ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (174.469221ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  true !== false\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:210:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: true,\n    expected: false,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M14 malformed-response-accepted",
+      "file": "host/debug-openocd-adapter.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (84.652702ms)",
+        "✖ failing tests:",
+        "✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (84.652702ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+      ],
+      "outputTail": "✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (2.9604ms)\n✔ D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听 (114.850404ms)\n✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (774.276426ms)\n✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (84.652702ms)\n✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (513.213617ms)\n✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1277.809943ms)\n✔ D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零 (100.146703ms)\n✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.2641ms)\nℹ tests 8\nℹ suites 0\nℹ pass 7\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 3026.0105\n\n✖ failing tests:\n\ntest at test/debug-openocd-adapter.test.mjs:167:1\n✖ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (84.652702ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  + actual - expected\n  \n  + 'register-malformed'\n  - 'tcl-unexpected-response'\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-adapter.test.mjs:174:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'register-malformed',\n    expected: 'tcl-unexpected-response',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M15 simulated-identity-instead-of-mac",
+      "file": "host/debug-openocd-service.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (116.587404ms)",
+        "✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (104.262804ms)",
+        "✖ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (105.764303ms)",
+        "✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (63.613702ms)",
+        "✖ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (103.392604ms)",
+        "✖ failing tests:",
+        "✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (116.587404ms)",
+        "  AssertionError [ERR_ASSERTION]: {\"ok\":false,\"error\":{\"code\":\"device/ambiguous\",\"message\":\"USB-JTAG 端点没有与 MAC 形成确定绑定\",\"details\":{\"reason\":\"binding-not-confirmed\",\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"binding\":\"candidate\",\"operationId\":\"op-d4-open-1\"}}}"
+      ],
+      "outputTail": "ror [ERR_ASSERTION]: {\"ok\":false,\"error\":{\"code\":\"device/ambiguous\",\"message\":\"USB-JTAG 端点没有与 MAC 形成确定绑定\",\"details\":{\"reason\":\"binding-not-confirmed\",\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"binding\":\"candidate\",\"operationId\":\"op-d4-open-2\"}}}\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:301:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-service.test.mjs:334:1\n✖ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (105.764303ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:338:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-service.test.mjs:370:1\n✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (63.613702ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:386:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-openocd-service.test.mjs:407:1\n✖ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (103.392604ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:413:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M16 gate-ignored-by-constructor",
+      "file": "host/debug-openocd-service.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (5.6556ms)",
+        "✖ failing tests:",
+        "✖ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (5.6556ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+      ],
+      "outputTail": "✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.8506ms)\n✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.3265ms)\n✖ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (5.6556ms)\n✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (133.866905ms)\n✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (98.276303ms)\n✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (110.313404ms)\n✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.1337ms)\n✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (124.579504ms)\n✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (106.374003ms)\n✔ D4 错误码只用既有 device/* / session/* 前缀 (116.111504ms)\nℹ tests 10\nℹ suites 0\nℹ pass 9\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1248.783741\n\n✖ failing tests:\n\ntest at test/debug-openocd-service.test.mjs:165:1\n✖ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (5.6556ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  true !== false\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:192:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: true,\n    expected: false,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M17 axes-marked-simulated",
+      "file": "host/debug-openocd-service.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (93.017003ms)",
+        "✖ failing tests:",
+        "✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (93.017003ms)",
+        "  AssertionError [ERR_ASSERTION]: interface 必须标真实来源"
+      ],
+      "outputTail": "✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (3.94ms)\n✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.2573ms)\n✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.482801ms)\n✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (93.017003ms)\n✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (100.572303ms)\n✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (108.329404ms)\n✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (2.612ms)\n✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (128.331704ms)\n✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (110.850504ms)\n✔ D4 错误码只用既有 device/* / session/* 前缀 (107.541303ms)\nℹ tests 10\nℹ suites 0\nℹ pass 9\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1202.33044\n\n✖ failing tests:\n\ntest at test/debug-openocd-service.test.mjs:201:1\n✖ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (93.017003ms)\n  AssertionError [ERR_ASSERTION]: interface 必须标真实来源\n  + actual - expected\n  \n  + 'sim:debug'\n  - 'openocd'\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:221:12)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: 'sim:debug',\n    expected: 'openocd',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M18 target-unknown-close-writes-idle",
+      "file": "host/debug-openocd-service.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (102.917802ms)",
+        "✖ failing tests:",
+        "✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (102.917802ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+      ],
+      "outputTail": "✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (3.802701ms)\n✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.2533ms)\n✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.9111ms)\n✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (144.668203ms)\n✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (102.917802ms)\n✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (115.048903ms)\n✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.3019ms)\n✔ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (122.878803ms)\n✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (106.963902ms)\n✔ D4 错误码只用既有 device/* / session/* 前缀 (109.337802ms)\nℹ tests 10\nℹ suites 0\nℹ pass 9\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1225.534229\n\n✖ failing tests:\n\ntest at test/debug-openocd-service.test.mjs:297:1\n✖ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (102.917802ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  'idle' !== 'unknown'\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:327:10)\n      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'idle',\n    expected: 'unknown',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M19 close-timeout-writes-idle",
+      "file": "host/debug-openocd-service.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (66.498502ms)",
+        "✖ failing tests:",
+        "✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (66.498502ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+      ],
+      "outputTail": "✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.7698ms)\n✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.1418ms)\n✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.3118ms)\n✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (138.883003ms)\n✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (105.355603ms)\n✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (105.405302ms)\n✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (4.3201ms)\n✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (66.498502ms)\n✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (104.173002ms)\n✔ D4 错误码只用既有 device/* / session/* 前缀 (110.022302ms)\nℹ tests 10\nℹ suites 0\nℹ pass 9\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1156.208726\n\n✖ failing tests:\n\ntest at test/debug-openocd-service.test.mjs:370:1\n✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (66.498502ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  'idle' !== 'unknown'\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:397:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'idle',\n    expected: 'unknown',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M20 isolated-summary-loses-restart-marker",
+      "file": "host/debug-session.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (63.590701ms)",
+        "✖ failing tests:",
+        "✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (63.590701ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+      ],
+      "outputTail": "✔ D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.5457ms)\n✔ D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝 (1.267ms)\n✔ D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器 (4.4544ms)\n✔ D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零 (143.039803ms)\n✔ D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle (95.917803ms)\n✔ D4 generation 不匹配：device/stale，且没有真的发 probe 命令 (104.106202ms)\n✔ D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0 (1.3107ms)\n✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (63.590701ms)\n✔ D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd (108.235703ms)\n✔ D4 错误码只用既有 device/* / session/* 前缀 (112.585102ms)\nℹ tests 10\nℹ suites 0\nℹ pass 9\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1146.147325\n\n✖ failing tests:\n\ntest at test/debug-openocd-service.test.mjs:370:1\n✖ D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed (63.590701ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-openocd-service.test.mjs:395:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M21 sim-adapter-factory-failure-keeps-busy-axes",
+      "file": "host/debug-service.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run (3.0842ms)",
+        "✖ failing tests:",
+        "✖ N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run (3.0842ms)",
+        "  AssertionError [ERR_ASSERTION]: 工厂失败不能留下 busy"
+      ],
+      "outputTail": "✔ D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (4.3738ms)\n✔ D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备 (8.2534ms)\n✔ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (37.832501ms)\n✔ D1 sim.debug: 调用方期限到点走统一 timeout 终态，计时器/监听归零 (63.003002ms)\n✔ D1 sim.debug: 壳专属入口——项目令牌/MCP/公开动作都到不了 (1.322ms)\n✔ D1 sim.debug: 绑定真实设备被拒；预期代次不符按 device/stale；重新枚举后控制失效 (3.0024ms)\n✔ D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计动作/字段 (1.3121ms)\n✔ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (3.2568ms)\n✔ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (4.2067ms)\n✔ N3: 服务层 close 超时进入隔离态，occupancy 不写 idle (64.315001ms)\n✖ N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run (3.0842ms)\n✔ B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度 (29.696001ms)\nℹ tests 12\nℹ suites 0\nℹ pass 11\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 678.975615\n\n✖ failing tests:\n\ntest at test/debug-service.test.mjs:343:1\n✖ N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run (3.0842ms)\n  AssertionError [ERR_ASSERTION]: 工厂失败不能留下 busy\n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-service.test.mjs:354:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: 'busy',\n    expected: 'busy',\n    operator: 'notStrictEqual',\n    diff: 'simple'\n  }\n"
+    }
+  ],
+  "allRed": true
+}

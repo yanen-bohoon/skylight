@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { actionHarness } from './action-harness.mjs';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugService, debugSimEnabled } from '../host/debug-service.js';
@@ -61,9 +63,12 @@ test('D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都
 });
 
 test('D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备', async () => {
+  const isolatedHome = join(tmpdir(), 'skylight-debug-gate');
   assert.equal(debugSimEnabled({}), false);
   assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1' }), false, '没有隔离 SKYLIGHT_HOME 不启用');
-  assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: 'C:\\tmp\\skylight' }), true);
+  assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: isolatedHome }), true);
+  assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: homedir() }), false, '真实用户根不启用');
+  assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: 'relative/home' }), false, '相对路径不启用');
 
   const devices = createDeviceService({ now: () => T0 });
   const debug = createDebugService({ enabled: false, devices, now: () => T0 });
@@ -333,6 +338,37 @@ test('N3: 服务层 close 超时进入隔离态，occupancy 不写 idle', async 
   const debugState = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-n3' });
   assert.equal(debugState.value.summary.state, 'isolated');
   await debug.dispose();
+});
+
+test('N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run', async () => {
+  const scope = { level: 'project', projectKey: PROJECT };
+  const thrown = makeHarness({
+    adapterFactory: () => { throw new Error('factory exploded'); },
+  });
+  const failed = await thrown.callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-factory' });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, 'device/unsupported');
+  assert.equal(failed.error.details.reason, 'adapter-create-failed');
+  assert.equal(thrown.debug.stats().sessions, 0);
+  const state = await thrown.callShell('devices.state', { deviceId: 'board-factory' });
+  assert.notEqual(state.value.axes.occupancy.value, 'busy', '工厂失败不能留下 busy');
+  assert.notEqual(state.value.axes.cpu.value, 'running', '工厂失败不能留下 running');
+  assert.equal(state.value.axes.occupancy.source, 'sim:debug');
+  const runs = thrown.devices.listRuns({ scope });
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].outcome, 'unknown', '未建立的会话不能留下 running Run');
+  await thrown.debug.dispose();
+
+  const invalid = makeHarness({ adapterFactory: () => ({}) });
+  const rejected = await invalid.callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-invalid' });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, 'device/unsupported');
+  assert.equal(rejected.error.details.reason, 'adapter-invalid');
+  assert.equal(invalid.debug.stats().sessions, 0);
+  const invalidState = await invalid.callShell('devices.state', { deviceId: 'board-invalid' });
+  assert.notEqual(invalidState.value.axes.occupancy.value, 'busy');
+  assert.equal(invalid.devices.listRuns({ scope })[0].outcome, 'unknown');
+  await invalid.debug.dispose();
 });
 
 test('B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度', async () => {

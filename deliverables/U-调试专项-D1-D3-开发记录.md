@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-18（UTC 证据时间见 `deliverables/evidence/debug-d1/sha256-manifest.json`）。
 - **分支**：`yanen-bohoon/debug-d0`。
-- **本线提交**：`6f08967`（`feat(debug-d1): simulated debug session, fake-process fault injection, 3-state evidence`）。到达时基线为 `babaa71`；期间 S2/S3 证据线在同一分支追加了 `1baecd3`、`b7a841e`（只动 `deliverables/evidence/debug-d0/`、`deliverables/U-调试专项-S*.md` 与 `scripts/debug-d0/`），本线未改写、未移除这两个提交，自己的提交在其之上。
+- **本线提交**：`6f08967`（`feat(debug-d1): simulated debug session, fake-process fault injection, 3-state evidence`）。到达时基线为 `babaa71`；期间 S2/S3 证据线在同一分支追加了 `1baecd3`、`b7a841e`（只动调试专项文档/证据/脚本：`deliverables/evidence/debug-d0/`、`deliverables/U-调试专项-D0-可复用入口与缺口.md`、`deliverables/U-调试专项-S*.md` 与 `scripts/debug-d0/`），本线未改写、未移除这两个提交，自己的提交在其之上。
 - **工作区**：`C:/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0`。
 - **评审返工**：针对 `deliverables/U-调试专项-D1-D3-评审.md`（评审提交 `6f36a38`）的 B1/B2 与 N1–N4 已完成；N5–N13 记录为已接受/待后续（见 §11）。返工提交与记录同批，最终 HEAD 由 worker_done 给出。
 - **性质**：只交开发线；未推送、未建 PR、未合入 main、未进入或连接稳定版 Host/安装目录。**模拟通过 ≠ 实机通过**；S2 驱动阻塞已解除、CPU0 真机链路已通（见 `deliverables/U-调试专项-S1-S2-ESP32-S3实测记录.md`，提交 `1baecd3`/`b7a841e`），真实调试适配器与开发版 MCP→Host→适配器→S3→窗口 e2e 未做，CPU1 未定、连接有 reset/halt 副作用，见 §8。
@@ -206,7 +206,7 @@ node scripts/debug-d1/run-d1-e2e.mjs --no-window
   - 未动 G030、真实串口/探针、驱动、注册表、PATH；未烧录/擦除。
   - 未操作 `seasnake`/`wrasse`/`packaging` 工作区、main 或稳定版；未 `git worktree add/prune/remove`；未推送/PR/合入。
   - e2e/资源脚本只在 `os.tmpdir()` 下建临时根并删除；跑全量前检查过本机无常驻 Skylight/Electron Host（未杀任何进程）。
-- **同分支并发提交说明**：`1baecd3`、`b7a841e` 是 S2/S3 证据线在本线工作期间追加的，只动 `deliverables/evidence/debug-d0/`、`deliverables/U-调试专项-S*.md` 与 `scripts/debug-d0/`；本线提交 `6f08967` 在其上，未改写/删除它们。
+- **同分支并发提交说明**：`1baecd3`、`b7a841e` 是 S2/S3 证据线在本线工作期间追加的，只动调试专项文档/证据/脚本（`deliverables/evidence/debug-d0/`、`deliverables/U-调试专项-D0-可复用入口与缺口.md`、`deliverables/U-调试专项-S*.md` 与 `scripts/debug-d0/`）；本线提交 `6f08967` 在其上，未改写/删除它们。
 
 ---
 

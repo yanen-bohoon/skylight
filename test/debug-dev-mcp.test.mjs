@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   DEV_MCP_SERVER_NAME,
   DEV_MCP_TOOL,
@@ -15,10 +17,12 @@ import { ACTION_LIST } from '../host/protocol.js';
  */
 
 test('B1 dev MCP: 门禁与产品公开面分离', () => {
+  const isolatedHome = join(tmpdir(), 'skylight-debug-gate');
   assert.equal(devMcpEnabled({}), false);
   assert.equal(devMcpEnabled({ SKYLIGHT_DEBUG_SIM: '1' }), false, '没有隔离 SKYLIGHT_HOME 不启用');
-  assert.equal(devMcpEnabled({ SKYLIGHT_HOME: 'C:\\tmp\\skylight' }), false, '没有 SKYLIGHT_DEBUG_SIM 不启用');
-  assert.equal(devMcpEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: 'C:\\tmp\\skylight' }), true);
+  assert.equal(devMcpEnabled({ SKYLIGHT_HOME: isolatedHome }), false, '没有 SKYLIGHT_DEBUG_SIM 不启用');
+  assert.equal(devMcpEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: isolatedHome }), true);
+  assert.equal(devMcpEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: homedir() }), false, '拒绝真实用户数据根');
   assert.equal(DEV_MCP_SERVER_NAME, 'skylight-debug-dev-mcp');
   assert.equal(DEV_MCP_TOOL.name, DEV_MCP_TOOL_NAME);
   assert.equal(DEV_MCP_TOOL_NAME, 'debug');

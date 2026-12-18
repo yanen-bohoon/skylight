@@ -1,0 +1,78 @@
+{
+  "schema": "skylight-debug-d4-resource-sampling/1",
+  "generatedAt": "2026-12-18T11:45:24.786Z",
+  "tool": {
+    "kind": "fake-openocd",
+    "fixture": "test/fixtures/debug-fake-openocd.mjs",
+    "realOpenOcdExecuted": false,
+    "boardConnected": false
+  },
+  "open": {
+    "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+    "pid": 3272055,
+    "tclPort": 38971,
+    "runtime": {
+      "pid": 3272055,
+      "tclPort": 38971,
+      "toolVersion": "v0.12.0-esp32-20240318",
+      "args": [
+        "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/fixtures/debug-fake-openocd.mjs",
+        "-s",
+        "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0",
+        "-c",
+        "gdb_port disabled",
+        "-c",
+        "telnet_port disabled",
+        "-c",
+        "tcl_port 0",
+        "-c",
+        "bindto 127.0.0.1",
+        "-f",
+        "board/esp32s3-builtin.cfg"
+      ],
+      "source": "openocd"
+    }
+  },
+  "run": {
+    "registers": {
+      "pc": "0x42015a2b",
+      "ps": "0x00060920",
+      "a1": "0x3fcdb1a0"
+    },
+    "resumed": true
+  },
+  "closed": {
+    "targetState": "unverified",
+    "occupancy": "idle"
+  },
+  "verdict": {
+    "exactlyOneProcessWhileOpen": true,
+    "listenerWhileOpen": true,
+    "pidAliveWhileOpen": true,
+    "portOpenWhileOpen": true,
+    "zeroRuntimeAfterClose": true,
+    "pidGoneAfterClose": true,
+    "portClosedAfterClose": true
+  },
+  "last": {
+    "schema": "skylight-debug-d4-port-process-sample/1",
+    "seq": 12,
+    "at": "2026-12-18T11:45:26.379Z",
+    "phase": "closed",
+    "stats": {
+      "enabled": true,
+      "gate": "enabled",
+      "sessions": 0,
+      "totalSessions": 1,
+      "timers": 0,
+      "listeners": 0,
+      "processes": 0,
+      "pending": 0,
+      "opening": false,
+      "isolated": 0
+    },
+    "pid": 3272055,
+    "pidAlive": false,
+    "tcp": "ECONNREFUSED"
+  }
+}

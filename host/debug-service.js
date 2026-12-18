@@ -21,14 +21,17 @@ import { errorDetails, failure, operationErrorMessage, serviceErrorCode } from '
 import { resolveScope } from './project-scope.js';
 import { createDebugSession } from './debug-session.js';
 import { createSimDebugAdapter } from './debug-sim-adapter.js';
+import { debugGateProblem } from './debug-gate.js';
 
 /** 只在显式设置且隔离根存在时启用；两个条件缺一不可。 */
 export const DEBUG_SIM_ENV = 'SKYLIGHT_DEBUG_SIM';
 
+export function debugSimGateProblem(env = process.env) {
+  return debugGateProblem({ env, flag: DEBUG_SIM_ENV });
+}
+
 export function debugSimEnabled(env = process.env) {
-  return env?.[DEBUG_SIM_ENV] === '1'
-    && typeof env.SKYLIGHT_HOME === 'string'
-    && env.SKYLIGHT_HOME.trim() !== '';
+  return debugSimGateProblem(env) === null;
 }
 
 const SIM_LOCATOR_PREFIX = 'sim://';
@@ -295,22 +298,53 @@ export function createDebugService({
     }
     activeAxes(scope, deviceId);
     const generation = existing === null ? 1 : existing.generation + 1;
-    const adapter = typeof adapterFactory === 'function'
-      ? adapterFactory({ scope, deviceId, endpoint: ensured.endpoint })
-      : createSimDebugAdapter({ now });
-    const session = createDebugSession({
-      sessionId: `sim-debug-${++sequence}`,
-      projectKey: scope.projectKey,
-      deviceId,
-      endpointId: ensured.endpoint.endpointId,
-      endpointGeneration: ensured.endpoint.generation,
-      runId: run.runId,
-      generation,
-      source: 'simulated',
-      adapter,
-      now,
-      ...closeTimeoutMs === undefined ? {} : { closeTimeoutMs },
-    });
+    // 复评残余 1：适配器工厂可能在 activeAxes/createRun 之后才抛错。这里必须回滚
+    // 六轴与 Run，否则会留下一块没有会话却在 busy/running 的幽灵设备。
+    let adapter;
+    try {
+      adapter = typeof adapterFactory === 'function'
+        ? adapterFactory({ scope, deviceId, endpoint: ensured.endpoint })
+        : createSimDebugAdapter({ now });
+    } catch (error) {
+      clearAxes(scope, deviceId, 'adapter-create-failed');
+      try {
+        devices.completeRun({ scope, runId: run.runId, outcome: 'unknown', endedAt: now() });
+      } catch {
+        // 运行记录收尾失败不改变"会话没有建立"的结论。
+      }
+      return failure('device/unsupported', `调试适配器创建失败：${operationErrorMessage(error)}`, {
+        details: { reason: 'adapter-create-failed', cause: error instanceof Error ? error.name : 'unknown' },
+      });
+    }
+    let session;
+    try {
+      session = createDebugSession({
+        sessionId: `sim-debug-${++sequence}`,
+        projectKey: scope.projectKey,
+        deviceId,
+        endpointId: ensured.endpoint.endpointId,
+        endpointGeneration: ensured.endpoint.generation,
+        runId: run.runId,
+        generation,
+        source: 'simulated',
+        adapter,
+        now,
+        ...closeTimeoutMs === undefined ? {} : { closeTimeoutMs },
+      });
+    } catch (error) {
+      clearAxes(scope, deviceId, 'adapter-invalid');
+      try {
+        devices.completeRun({ scope, runId: run.runId, outcome: 'unknown', endedAt: now() });
+      } catch {
+        // 同上。
+      }
+      if (adapter !== null && typeof adapter?.close === 'function') {
+        Promise.resolve().then(() => adapter.close()).catch(() => {});
+      }
+      return failure('device/unsupported', `调试适配器接口不完整：${operationErrorMessage(error)}`, {
+        details: { reason: 'adapter-invalid' },
+      });
+    }
     sessions.set(key, session);
     recordOpenAudit(ctx, run, deviceId, scope.projectKey);
     return {
