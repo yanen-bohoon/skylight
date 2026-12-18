@@ -19,6 +19,7 @@ import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugService, debugSimEnabled } from '../host/debug-service.js';
 import { createOpenOcdDebugService, debugOpenOcdEnabled } from '../host/debug-openocd-service.js';
+import { createDebugToolService } from '../host/debug-tool-service.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -217,8 +218,17 @@ export function createHostServices({
   // ⑧ D4：真实 OpenOCD 适配器（无板 Phase A 只接假工具）。默认关闭：三条门
   //    （SKYLIGHT_DEBUG_OPENOCD=1、隔离 SKYLIGHT_HOME、显式 SKYLIGHT_OPENOCD_PATH）
   //    缺一即 false；与 sim.debug 互斥，不会同时启用。关闭时只是一个不建资源的对象。
-  const debugOpenocd = createOpenOcdDebugService({
+  //    五工具路径（v2.0）启用时，旧壳入口关掉，避免同一个 Host 对同一探针开第二个进程。
+  const debugTools = createDebugToolService({
     enabled: debugOpenOcdEnabled(env),
+    devices,
+    serial,
+    audit: hostAudit,
+    env,
+    now,
+  });
+  const debugOpenocd = createOpenOcdDebugService({
+    enabled: debugOpenOcdEnabled(env) && debugTools.stats().enabled !== true,
     devices,
     audit: hostAudit,
     now,
@@ -237,10 +247,12 @@ export function createHostServices({
     devices,
     debug,
     debugOpenocd,
+    debugTools,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
+      await debugTools.dispose?.();
       await debugOpenocd.dispose?.();
       await debug.dispose?.();
       devices.dispose?.();

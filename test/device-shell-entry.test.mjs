@@ -89,8 +89,8 @@ test('4A: devices.list/state 以 shell-only 能力声明注册，不属于公开
     assert.equal(typeof capability.params.checks, 'object');
   }
   assert.deepEqual(DRIVER_REGISTRY.mcpMapping(), [], '能力声明没有新增 MCP 映射');
-  assert.deepEqual(TOOLS.map((tool) => tool.name).filter((name) => name.includes('device')), [], '12 个工具里没有设备工具');
-  assert.equal(TOOLS.length, 12);
+  assert.deepEqual(TOOLS.map((tool) => tool.name).filter((name) => name.includes('device')), [], '17 个工具里没有设备工具');
+  assert.equal(TOOLS.length, 17);
 });
 
 /* ─────────────────────────── 入口与权限 ─────────────────────────── */
@@ -165,7 +165,7 @@ test('4A: /rpc 壳入口可读；MCP/CLI/项目令牌与未知动作都被拒', 
   }
 });
 
-test('4A: MCP 面没有设备工具，tools/call 回未知工具（不新增第 13 个工具）', async () => {
+test('4A: MCP 面没有设备工具，tools/call 回未知工具（不新增设备工具）', async () => {
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const mcpToken = clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
   const devices = makeDevices();
@@ -181,7 +181,7 @@ test('4A: MCP 面没有设备工具，tools/call 回未知工具（不新增第 
   try {
     const listed = await call({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     const tools = (await listed.json()).result.tools;
-    assert.equal(tools.length, 12);
+    assert.equal(tools.length, 17);
     assert.equal(tools.some((tool) => tool.name.startsWith('devices')), false);
 
     const unknown = await call({

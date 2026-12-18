@@ -136,7 +136,7 @@ const connectResult = (port) => new Promise((resolve) => {
   socket.once('error', (error) => { clearTimeout(timer); resolve(error?.code ?? 'error'); });
 });
 
-test('D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个', () => {
+test('D4 debug.openocd: F7 壳能力声明；公开 41 动作、17 个 MCP 工具（含 v2.0 五工具）', () => {
   const capability = DRIVER_REGISTRY.getCapability('debug.openocd');
   assert.ok(capability !== null);
   assert.equal(capability.action, null);
@@ -148,8 +148,8 @@ test('D4 debug.openocd: F7 壳能力声明；公开 41 动作、12 个 MCP 工�
   assert.equal(DRIVER_REGISTRY.mcpMapping().some((entry) => entry.capability === 'debug.openocd'), false);
   assert.ok(DRIVERS.some((driver) => driver.id === 'debug-openocd'));
   assert.equal(ACTION_LIST.length, 41);
-  assert.equal(TOOL_NAMES.length, 12);
-  assert.equal(TOOL_NAMES.some((name) => name.includes('debug')), false);
+  assert.equal(TOOL_NAMES.length, 17);
+  assert.deepEqual(TOOL_NAMES.filter((name) => name.startsWith('debug_')), ['debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment']);
 });
 
 test('D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝', () => {

@@ -5,7 +5,7 @@
  * - `action: null`：不在 `protocol.js` 的 41 个冻结动作里；
  * - `entries: ['shell']` + `requires: { humanTerminalInput: true }`：只有 root token +
  *   已验证的壳身份能经 `/rpc` 的壳专用分派口调用，普通 CLI/项目令牌/MCP 都到不了；
- * - `mcp: null`：12 个工具与 12 KB 预算原样不动，第 13 个工具未通过（见 D1 报告）。
+ * - `mcp: null`：不新增 MCP 工具；v2.0 五工具走独立 debug.* 表，12 KB 预算仍由 mcp-face 守卫。
  *
  * 默认关闭由 `host/debug-service.js` 的 `enabled` 决定（`SKYLIGHT_DEBUG_SIM=1` 且显式
  * `SKYLIGHT_HOME`）；关闭时处理器只回既有 `device/unsupported`，不建会话/进程/计时器。

@@ -46,7 +46,7 @@ function makeHarness({
   return { devices: deviceService, debug, ...harness };
 }
 
-test('D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个', () => {
+test('D1 sim.debug: F7 壳能力声明；公开 41 动作、17 个 MCP 工具（含 v2.0 五工具）', () => {
   const capability = DRIVER_REGISTRY.getCapability('sim.debug');
   assert.ok(capability !== null, 'sim.debug 必须经 F7 契约注册');
   assert.equal(capability.action, null, '不占公开动作');
@@ -58,8 +58,8 @@ test('D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都
   assert.equal(DRIVER_REGISTRY.mcpMapping().some((entry) => entry.capability === 'sim.debug'), false);
   assert.ok(DRIVERS.some((driver) => driver.id === 'debug-sim'));
   assert.equal(ACTION_LIST.length, 41);
-  assert.equal(TOOL_NAMES.length, 12);
-  assert.equal(TOOL_NAMES.some((name) => name.includes('debug')), false);
+  assert.equal(TOOL_NAMES.length, 17);
+  assert.deepEqual(TOOL_NAMES.filter((name) => name.startsWith('debug_')), ['debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment']);
 });
 
 test('D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备', async () => {

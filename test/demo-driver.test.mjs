@@ -15,7 +15,7 @@ test('demo driver: registered through the contract, default-hidden from every pu
   assert.ok(capability !== null, '模拟驱动必须经契约注册');
   assert.deepEqual([...capability.entries], [], '没有声明任何外部入口');
   assert.equal(capability.action, null, '不占 41 个公开动作');
-  assert.equal(capability.mcp, null, '不占 12 个 MCP 工具');
+  assert.equal(capability.mcp, null, '不占五个 v2.0 调试工具之外的新工具');
   assert.equal(capability.front, null, '不改前端调用面');
   assert.equal(DRIVER_REGISTRY.actionRowFor('sim.probe'), null, '动作面没有它的行');
   assert.ok(DRIVERS.some((driver) => driver.id === 'demo-probe'), '装配清单里包含演示驱动');

@@ -87,6 +87,9 @@ import {
 import { INTERNAL_ACTION_PARAMS, INTERNAL_ROWS } from './device-actions.js';
 // F7：能力声明装配表。驱动声明参数表与处理器，本文件只把行挂到 protocol.js 的名字上。
 import { DRIVER_REGISTRY } from './driver-catalog.js';
+// v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 41 个公开动作。
+import { DEBUG_ROWS } from './debug-tool-actions.js';
+import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -115,8 +118,15 @@ const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUI
  *
  * 其余动作（等待、读取、端口枚举、SSH exec/wait…）都用同一个可中止信号，取消后由分派器
  * 统一折成 `session/aborted`。名字按 `ACTION_NAMES` 的下标取，不在本文件重写动作名（G4）。
+ *
+ * v2.0 五工具也列入 FINISH：capture 的清理路径必须在取消/断连时仍完成恢复并如实报
+ * `restore_failed`；若让分派器把它折成 `session/aborted`，恢复失败这一事实就被盖掉了。
  */
-const FINISH_OPERATION_ACTIONS = Object.freeze([ACTION_NAMES.SERIAL[4], ACTION_NAMES.HOST[1]]);
+const FINISH_OPERATION_ACTIONS = Object.freeze([
+  ACTION_NAMES.SERIAL[4],
+  ACTION_NAMES.HOST[1],
+  ...DEBUG_ACTION_LIST,
+]);
 
 const operationPolicyOf = (action) => (FINISH_OPERATION_ACTIONS.includes(action)
   ? OPERATION_POLICIES.FINISH
@@ -841,6 +851,25 @@ for (const capability of DRIVER_REGISTRY.capabilities) {
 
 /** 41 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
 export const ACTION_PARAMS = Object.freeze(Object.fromEntries(BOUND.map(({ action, P }) => [action, Object.freeze(P)])));
+
+/**
+ * 五工具动作面（v2.0）：五个独立 `debug.*` 动作，不并入 41 个公开动作。
+ *
+ * 它与壳能力一样只多一条**选路**，不是第二套授权：`host-server` 的 `/rpc` 与 `/mcp`
+ * 选到这条路后仍调用同一个 `runRequest`（令牌、参数、作用域、身份、操作登记不变）。
+ */
+const DEBUG_BOUND = new Map(DEBUG_ROWS.map((row) => [row.action, Object.freeze(row)]));
+for (const action of DEBUG_BOUND.keys()) {
+  if (ACTION_LIST.includes(action) || INTERNAL_BOUND.has(action) || SHELL_BOUND.has(action)) {
+    throw new TypeError(`五工具动作 ${action} 与公开/内部/壳动作重名`);
+  }
+}
+if (DEBUG_BOUND.size !== DEBUG_ACTION_LIST.length) {
+  throw new TypeError('五工具动作名重复或缺失');
+}
+
+/** 五工具动作的冻结参数表（仅供阅读/测试；不在 41 个公开动作表里）。 */
+export const DEBUG_ACTION_PARAMS = Object.freeze(Object.fromEntries(DEBUG_ROWS.map(({ action, P }) => [action, P])));
 
 /**
  * 处理器名册：登记表的 `run:` 与实现之间只这一层。
@@ -2224,10 +2253,26 @@ export function createActionDispatcher({
     return runRequest(body, options, SHELL_BOUND, { internal: true });
   }
 
+  /**
+   * 五工具动作面（v2.0）：`debug.session` / `debug.inspect` / `debug.control` /
+   * `debug.trace` / `debug.experiment`。
+   *
+   * 与 `dispatchShell` 同形：选择这条路只决定登记表，授权仍由 `runRequest` 统一执行。
+   * 公开 41 动作与 `dispatchInternal()` 都不经过它。
+   */
+  function dispatchDebug(body, options = {}) {
+    return runRequest(body, options, DEBUG_BOUND, { internal: true });
+  }
+
   return {
     dispatch,
     dispatchInternal,
     dispatchShell,
+    dispatchDebug,
+    /** 名字是否属于五工具动作面（`/rpc` 与 `/mcp` 用它选路；不是授权判据）。 */
+    handlesDebug: (action) => typeof action === 'string' && DEBUG_BOUND.has(action),
+    /** 五工具动作名（阅读顺序 = 工具顺序）。 */
+    debugActions: () => [...DEBUG_BOUND.keys()],
     /** 名字是否属于壳专用能力面（`/rpc` 用它选择分派口；不是授权判据）。 */
     handlesShell: (action) => typeof action === 'string' && SHELL_BOUND.has(action),
     /** 壳专用能力名（阅读顺序 = 驱动声明顺序）。 */

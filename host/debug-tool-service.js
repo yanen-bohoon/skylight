@@ -1,0 +1,2352 @@
+/**
+ * Debug 五工具的共享执行路径与第一阶段实现（L3）。
+ *
+ * 这一层只做 v2.0 §2 的“Host 负责时序、权限、资源、恢复和证据”：
+ * - 五个动作进入同一个服务、同一把会话/探针锁；一条会话同时只有一条底层控制命令
+ *   （复用 `DebugSession` 的单在途/取消/关闭状态机）。
+ * - `debug_session`：系统枚举、显式打开、缓存/刷新状态、四维能力、逐项关闭。
+ * - `debug_control.capture`：把 v2.0 §4.2 的序列交给 OpenOCD 适配器在一条本地操作内
+ *   执行（预检→记录原状态→按条件 halt→预算内采集→只恢复本次暂停的核→读回核实），
+ *   服务层只生成不可变 `snapshotId` 并保存逐核 before/after/缺失/暂停时长/恢复结果。
+ * - `debug_inspect.read`：只从同一 capture 的 snapshot 解析；缺项 `not_captured`，
+ *   过期 `expired`，绝不访问当前硬件补读。`sessionId+generation` 才走实时读，且只对
+ *   已确认停止的核执行，绝不隐式 pause/reset/连接。
+ * - `debug_trace`：真实串口事件源的有界环形缓冲与独立游标；没有真实来源就明确拒绝，
+ *   不拿 Host 日志冒充硬件跟踪。
+ * - `debug_experiment`：计划规范化/指纹/有效期/授权校验与样本有效性计算；真实运行
+ *   在本单元明确 `unsupported`，不产生假数据。
+ *
+ * 默认关闭：只有既有 D4 三道门同时满足才会构造适配器；关闭时本服务只是一个不建
+ * 进程/计时器/监听的普通对象，五个工具仍出现在 tools/list 里，可查能力与枚举。
+ *
+ * L3：只 import L0–L3；不碰 DOM、不新增第二条日志/轮询。
+ */
+
+import { createHash } from 'node:crypto';
+import { createDebugSession } from './debug-session.js';
+import { debugOpenOcdGateProblem } from './debug-openocd-service.js';
+import {
+  DEBUG_OPENOCD_BOARD_CONFIG,
+  DEBUG_OPENOCD_SOURCE,
+  createOpenOcdAdapter,
+  openOcdScriptsDirFor,
+} from './debug-openocd-adapter.js';
+import {
+  DEBUG_LIMITS,
+  DEBUG_READ_RANGES,
+  DEBUG_REGISTER_NAMES,
+  DEBUG_ACTIONS,
+  DEBUG_TOOL_ACTIONS,
+  canonicalJson,
+  debugError,
+  debugOk,
+  memoryRangeProblem,
+  registerNameHasSideEffect,
+} from './debug-tools-contract.js';
+import { summarizeExperiment } from './debug-experiment-math.js';
+import { createSerialEventSource, serialTraceEventOf } from './debug-event-source.js';
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+
+
+/** 内部 device/* / session/* → v2.0 建议错误码。旧入口不改名，只在五工具边界映射。 */
+const ERROR_MAP = Object.freeze({
+  'device/unsupported': 'unsupported',
+  'device/busy': 'busy',
+  'device/target-absent': 'disconnected',
+  'device/outcome-unknown': 'state_unknown',
+  'device/not-found': 'stale_session',
+  'session/closed': 'stale_session',
+  'session/aborted': 'cancelled',
+  'session/validation-failed': 'invalid_argument',
+  'session/scope-required': 'permission_denied',
+  'host/unauthorized': 'permission_denied',
+});
+
+function stageOf(details, fallback = 'preflight') {
+  return typeof details?.stage === 'string' ? details.stage : fallback;
+}
+
+function nextOf(code) {
+  if (code === 'permission_denied') return 'request an authorized grant and retry';
+  if (code === 'stale_session' || code === 'stale_stop') return 'call debug_session open/state and retry with the current ids';
+  if (code === 'needs_halt') return 'call debug_control halt first, then retry the read';
+  if (code === 'busy') return 'wait for the in-flight operation, then retry';
+  if (code === 'expired') return 'capture a new snapshot';
+  if (code === 'state_unknown' || code === 'restore_failed') return 'inspect the target state; do not blind-resume';
+  if (code === 'unsupported') return 'check debug_session capabilities';
+  return 'inspect error.details and retry only if retryable';
+}
+
+/** 适配器/会话结果 → v2 错误信封；保留采集证据与 operationId。 */
+function mapFailure(result, {
+  stage = null,
+  executed = false,
+  reference = null,
+  extra = {},
+} = {}) {
+  const details = isPlainObject(result?.error?.details) ? result.error.details : {};
+  const internalCode = typeof result?.error?.code === 'string' ? result.error.code : 'device/outcome-unknown';
+  let code = ERROR_MAP[internalCode] ?? 'state_unknown';
+  const reason = typeof details.reason === 'string' ? details.reason : '';
+  if (details.restoreFailed === true || details.restore === 'unverified') code = 'restore_failed';
+  else if (reason === 'needs-halt') code = 'needs_halt';
+  else if (reason === 'state-unknown') code = 'state_unknown';
+  else if (reason === 'stale-stop') code = 'stale_stop';
+  else if (reason === 'request-conflict') code = 'request_conflict';
+  if (result?.cancelled === true) code = details.restore === 'unverified' ? 'restore_failed' : 'cancelled';
+  if (result?.timeout === true || result?.error?.code === 'session/aborted') {
+    code = details.restore === 'unverified' ? 'restore_failed' : (result?.timeout === true ? 'timeout' : 'cancelled');
+  }
+  return debugError(code, result?.error?.message ?? 'debug operation failed', {
+    stage: stageOf(details, stage ?? 'operation'),
+    executed: executed === true || details.executed === true,
+    retryable: code === 'busy' || code === 'timeout' || code === 'cancelled',
+    reference,
+    next: nextOf(code),
+    details,
+    ...extra,
+  });
+}
+
+/** 只接受 v2.0 五工具允许的参数键；多余键在触碰任何资源前拒绝。 */
+function unknownKeyProblem(params, allowed) {
+  for (const key of Object.keys(params ?? {})) {
+    if (key === 'projectKey' || key === 'action') continue;
+    if (!allowed.includes(key)) return key;
+  }
+  return null;
+}
+
+
+function freezeDeep(value) {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  for (const child of Object.values(value)) freezeDeep(child);
+  return Object.freeze(value);
+}
+
+function loadGrants(env) {
+  const raw = textOf(env?.SKYLIGHT_DEBUG_GRANTS);
+  if (raw === null) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((grant) => isPlainObject(grant)
+    && typeof grant.id === 'string'
+    && typeof grant.projectKey === 'string'
+    && Array.isArray(grant.actions)
+    && grant.actions.every((action) => typeof action === 'string')
+    && (grant.expiresAt === undefined || Number.isFinite(grant.expiresAt)));
+}
+
+/**
+ * @param {{
+ *   enabled?: boolean,
+ *   devices?: object | null,
+ *   serial?: object | null,
+ *   audit?: object | null,
+ *   env?: object,
+ *   now?: () => number,
+ *   adapterFactory?: Function | null,
+ *   enumerateProbes?: Function | null,
+ *   grants?: Array<object>,
+ *   closeTimeoutMs?: number,
+ *   openTimeoutMs?: number,
+ *   requestTimeoutMs?: number,
+ * }} [options]
+ */
+export function createDebugToolService({
+  enabled = false,
+  devices = null,
+  serial = null,
+  audit = null,
+  env = process.env,
+  now = Date.now,
+  adapterFactory = null,
+  enumerateProbes = null,
+  grants = null,
+  closeTimeoutMs = undefined,
+  openTimeoutMs = 20_000,
+  requestTimeoutMs = 5_000,
+} = {}) {
+  if (typeof now !== 'function') throw new TypeError('createDebugToolService now 必须是函数');
+  if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
+    throw new TypeError('createDebugToolService 启用时需要 DeviceService');
+  }
+  const gateProblem = debugOpenOcdGateProblem(env);
+  const active = enabled === true && gateProblem === null;
+  const grantTable = Array.isArray(grants) ? grants.filter((grant) => isPlainObject(grant)) : loadGrants(env);
+  const sessions = new Map();
+  const closedSessions = new Map();
+  const snapshots = new Map();
+  const traces = new Map();
+  const plans = new Map();
+  const requestCache = new Map();
+  const generationByTarget = new Map();
+  const sourceTraces = new Map();
+  let adapterSequence = 0;
+  let sessionSequence = 0;
+  let snapshotSequence = 0;
+  let stopSequence = 0;
+  let traceSequence = 0;
+  let planSequence = 0;
+
+  const disabledFailure = () => debugError('unsupported', '真实调试默认关闭', {
+    stage: 'preflight',
+    executed: false,
+    retryable: false,
+    details: { reason: 'debug-disabled', gate: gateProblem ?? 'enabled=false' },
+    next: 'enable the isolated debug gate (SKYLIGHT_DEBUG_OPENOCD=1 + isolated SKYLIGHT_HOME + SKYLIGHT_OPENOCD_PATH)',
+  });
+
+  function scopeOf(ctx, params) {
+    const requested = textOf(params?.projectKey);
+    const scope = isPlainObject(ctx?.scope) ? ctx.scope : null;
+    // 项目令牌：projectKey 必须与绑定值逐字一致。root/global 令牌（壳/CLI）可以显式
+    // 指定项目；这仍是既有“令牌定作用域”的一条路，不是第二套授权。
+    if (scope !== null && scope.level === 'global' && requested !== null) {
+      return { scope: { level: 'project', projectKey: requested }, projectKey: requested };
+    }
+    if (scope === null || scope.level !== 'project' || requested === null || scope.projectKey !== requested) {
+      return {
+        failure: debugError('permission_denied', '需要与令牌一致的项目作用域与 project 参数', {
+          stage: 'authorize',
+          executed: false,
+          details: { reason: 'scope-mismatch' },
+        }),
+      };
+    }
+    return { scope: { level: 'project', projectKey: requested }, projectKey: requested };
+  }
+
+  function identityOf(ctx) {
+    const identity = isPlainObject(ctx?.identity) ? ctx.identity : {};
+    return {
+      actor: typeof identity.actor === 'string' ? identity.actor : 'agent',
+      kind: typeof identity.kind === 'string' ? identity.kind : 'cli',
+    };
+  }
+
+  function recordAudit(ctx, action, outcome, code, details = {}) {
+    if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
+    const identity = identityOf(ctx);
+    const client = isPlainObject(ctx?.client) ? ctx.client : {};
+    try {
+      const pending = audit.recordBestEffort({
+        client: {
+          kind: identity.kind,
+          pid: Number.isInteger(client.pid) ? client.pid : process.pid,
+          ...textOf(client.name) === null ? {} : { name: textOf(client.name) },
+        },
+        sessionId: textOf(details.sessionId)
+          ?? textOf(details.runId)
+          ?? textOf(details.requestId)
+          ?? 'debug',
+        sessionType: 'device',
+        project: typeof ctx?.scope?.projectKey === 'string' ? ctx.scope.projectKey : null,
+        action,
+        outcome,
+        code: code ?? null,
+        details: {
+          ...textOf(details.runId) === null ? {} : { runId: textOf(details.runId) },
+          ...textOf(details.deviceId) === null ? {} : { deviceId: textOf(details.deviceId) },
+          ...textOf(details.snapshotId) === null ? {} : { snapshotId: textOf(details.snapshotId) },
+          ...textOf(details.stopId) === null ? {} : { stopId: textOf(details.stopId) },
+          ...Number.isInteger(details.core) ? { core: details.core } : {},
+          ...textOf(details.reason) === null ? {} : { reason: textOf(details.reason) },
+          ...textOf(details.stage) === null ? {} : { stage: textOf(details.stage) },
+          ...textOf(details.requestId) === null ? {} : { requestId: textOf(details.requestId) },
+        },
+      });
+      if (pending !== null && typeof pending?.catch === 'function') pending.catch(() => {});
+    } catch {
+      // 审计写失败不改变已经发生的动作；服务层不把审计异常塞进工具信封。
+    }
+  }
+
+  /** 同主体同项目同请求号：同参数回原结果，参数不同报 request_conflict。 */
+  async function idempotent({ ctx, projectKey, requestId, action, params, run }) {
+    const id = textOf(requestId);
+    if (id === null) {
+      return debugError('invalid_argument', '有副作用的动作必须提供 requestId', {
+        stage: 'validate',
+        details: { reason: 'request-id-required', action },
+      });
+    }
+    const key = `${projectKey}\u0000${id}`;
+    const digest = createHash('sha256').update(canonicalJson({ action, params })).digest('hex');
+    const existing = requestCache.get(key);
+    if (existing !== undefined) {
+      if (existing.digest !== digest) {
+        return debugError('request_conflict', '同一 requestId 已被不同参数使用', {
+          stage: 'validate',
+          executed: existing.state === 'done',
+          reference: existing.operationId ?? null,
+          details: { reason: 'request-conflict', requestId: id, action },
+        });
+      }
+      if (existing.state === 'running') {
+        return debugError('busy', '同一 requestId 的操作仍在进行中', {
+          stage: 'operation',
+          executed: true,
+          retryable: true,
+          reference: existing.operationId ?? null,
+          details: { reason: 'request-in-progress', requestId: id },
+        });
+      }
+      return existing.result;
+    }
+    const entry = { digest, state: 'running', result: null, operationId: textOf(ctx?.operationId) };
+    requestCache.set(key, entry);
+    while (requestCache.size > DEBUG_LIMITS.requestCacheSize) {
+      const oldest = requestCache.keys().next().value;
+      requestCache.delete(oldest);
+    }
+    const result = await run();
+    entry.state = 'done';
+    entry.result = result;
+    return result;
+  }
+
+  function nextGeneration(projectKey, deviceId) {
+    const key = `${projectKey}\u0000${deviceId}`;
+    const next = (generationByTarget.get(key) ?? 0) + 1;
+    generationByTarget.set(key, next);
+    return next;
+  }
+
+  function nextStop(reason, owner, core, { before, after, haltedByUs, at = now() }) {
+    return {
+      stopId: `stop-${++stopSequence}`,
+      reason,
+      owner,
+      at,
+      cores: {
+        [core]: { before, after, haltedByUs: haltedByUs === true, at },
+      },
+    };
+  }
+
+  function recordOf(params, scope) {
+    const id = textOf(params?.sessionId);
+    if (id === null) {
+      return { failure: debugError('invalid_argument', 'sessionId 必须是非空字符串', { stage: 'validate', details: { reason: 'session-id-required' } }) };
+    }
+    const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
+    if (record === null) {
+      return { failure: debugError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found', sessionId: id } }) };
+    }
+    if (record.projectKey !== scope.projectKey) {
+      return { failure: debugError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } }) };
+    }
+    if (params.generation !== undefined && params.generation !== record.generation) {
+      return {
+        failure: debugError('stale_session', '代次不匹配，旧现场已失效', {
+          stage: 'validate',
+          details: { reason: 'generation-mismatch', expected: record.generation, received: params.generation },
+        }),
+      };
+    }
+    if (record.session.state === 'closed' && sessions.has(id)) {
+      return { failure: debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed', sessionId: id } }) };
+    }
+    return { record };
+  }
+
+  function projectionOf(scope, deviceId) {
+    const view = devices.deviceState({ scope, deviceId, now: now() });
+    return {
+      deviceId: view.deviceId,
+      projectKey: view.projectKey,
+      binding: view.binding,
+      control: view.control,
+      endpoints: view.endpoints.map((endpoint) => ({
+        endpointId: endpoint.endpointId,
+        kind: endpoint.kind,
+        locator: endpoint.locator,
+        generation: endpoint.generation,
+        binding: endpoint.binding,
+        present: endpoint.present,
+      })),
+      axes: view.axes,
+      capturedAt: view.capturedAt,
+    };
+  }
+
+  function observe(scope, deviceId, axis, value, extra = {}) {
+    return devices.observeAxis({ scope, deviceId, axis, value, source: DEBUG_OPENOCD_SOURCE, ...extra });
+  }
+
+  function coresOf(record) {
+    const core0 = record?.lastCores?.[0] ?? { core: 0, state: 'unknown', source: DEBUG_OPENOCD_SOURCE, reason: 'not-observed' };
+    const core1 = record?.lastCores?.[1] ?? {
+      core: 1,
+      state: 'unknown',
+      source: DEBUG_OPENOCD_SOURCE,
+      reason: record?.evidence?.cpu1Examination === 'failed' ? 'examination-failed' : 'not-examined',
+    };
+    return [{ ...core0 }, { ...core1 }];
+  }
+
+  function mark(record, action, phase, operationId = null) {
+    record.lastAction = action;
+    record.lastPhase = phase;
+    record.lastOperationId = textOf(operationId) ?? record.lastOperationId ?? null;
+    record.lastAt = now();
+  }
+
+  function updateCore(record, core, state, extra = {}) {
+    record.lastCores = record.lastCores ?? {};
+    record.lastCores[core] = {
+      core,
+      state,
+      source: DEBUG_OPENOCD_SOURCE,
+      observedAt: now(),
+      ...extra,
+    };
+    record.observedAt = now();
+    if (core === 0) {
+      observe(record.scope, record.deviceId, 'cpu', state === 'halted' || state === 'running' ? state : 'unknown', {
+        ...state === 'halted' || state === 'running' ? {} : { unavailableReason: extra.reason ?? 'state-unknown' },
+      });
+    }
+  }
+
+  function sessionValue(record) {
+    return {
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      runId: record.runId,
+      source: 'real',
+      simulated: false,
+      state: record.session.state,
+      deviceId: record.deviceId,
+      endpointId: record.endpointId,
+      endpointGeneration: record.endpointGeneration,
+      openedAt: record.openedAt,
+      observedAt: record.observedAt,
+      stop: record.stop === null ? null : { ...record.stop, cores: { ...record.stop.cores } },
+      cores: coresOf(record),
+      onClose: record.onClose,
+      owner: { ...record.owner },
+    };
+  }
+
+  function capabilityTable({ measured = false, record = null } = {}) {
+    const callable = active ? 'available' : 'unsupported';
+    const gateReason = gateProblem ?? (enabled ? 'enabled=false' : 'debug-disabled');
+    const core0Actions = {
+      capture: active ? 'requires_halt' : 'unsupported',
+      read: active ? (record?.lastCores?.[0]?.state === 'halted' ? 'available' : 'requires_halt') : 'unsupported',
+      registers: active ? 'requires_halt' : 'unsupported',
+      memory: active ? 'requires_halt' : 'unsupported',
+      halt: active ? 'available' : 'unsupported',
+      resume: active ? 'available' : 'unsupported',
+      reset: active ? 'requires_approval' : 'unsupported',
+      step: 'unsupported',
+      breakpoint: active ? 'requires_approval' : 'unsupported',
+      watchpoint: active ? 'requires_approval' : 'unsupported',
+    };
+    return {
+      source: measured ? 'measured' : 'declared',
+      capturedAt: now(),
+      dimensions: {
+        hardware: { status: 'declared', detail: 'ESP32-S3 CPU0 via OpenOCD; no dual-core claim' },
+        driver: { status: 'implemented', detail: 'OpenOCD adapter; capture/live-read/state implemented, reset/step/breakpoints not implemented' },
+        device: { status: measured ? 'observed' : 'unverified', detail: measured ? 'this session' : 'open a session to measure' },
+        callable: { status: callable, reason: active ? null : gateReason },
+      },
+      cores: [
+        {
+          core: 0,
+          status: active ? 'available' : 'unsupported',
+          reason: active ? null : gateReason,
+          actions: core0Actions,
+          readRanges: DEBUG_READ_RANGES.map((range) => ({ ...range, start: `0x${range.start.toString(16)}`, end: `0x${range.end.toString(16)}` })),
+          breakpointSlots: 'unknown',
+          sampling: 'push events only; no polling/halt-resume sampling',
+        },
+        {
+          core: 1,
+          status: 'unknown',
+          reason: 'not examined (S3 first-pass evidence only proves CPU0)',
+          actions: {},
+        },
+      ],
+      traceSources: [
+        { source: 'serial_event', status: serial === null ? 'unsupported' : 'available', detail: 'existing serial session RX events; host clock' },
+        { source: 'rtt', status: 'unsupported', reason: 'not verified on this board/firmware' },
+        { source: 'swo', status: 'unsupported', reason: 'not verified on this board/firmware' },
+      ],
+      experiment: { plan: 'available', runtime: 'unsupported', reason: 'experiment runtime is not implemented in this unit' },
+      authorization: { scheme: 'project token + durable grantRef', grants: grantTable.length },
+    };
+  }
+
+  /* ───────────────────────── debug_session ───────────────────────── */
+
+  async function defaultEnumerateProbes() {
+    // 只读系统枚举：serialport.list() 不打开端口、不启动 OpenOCD；动态 import 避免
+    // 默认关闭时把原生串口模块带进启动路径。
+    try {
+      const { SerialPort } = await import('serialport');
+      const ports = await SerialPort.list();
+      return ports.map((port) => ({
+        probeRef: `usb-serial:${port.path}`,
+        kind: 'usb-serial-function',
+        locator: port.path,
+        vendorId: port.vendorId ?? null,
+        productId: port.productId ?? null,
+        serialNumber: port.serialNumber ?? null,
+        manufacturer: port.manufacturer ?? null,
+        recognized: ['0483', '303A', '0403', '1366'].includes(String(port.vendorId ?? '').toUpperCase()),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  async function actionProbes(ctx, params, scope) {
+    const unknown = unknownKeyProblem(params, []);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
+    let probes = [];
+    try {
+      probes = await enumerator({ scope, now });
+    } catch {
+      probes = [];
+    }
+    return debugOk({
+      source: 'system-enumeration',
+      touchedHardware: false,
+      startedOpenOcd: false,
+      openedSerial: false,
+      capturedAt: now(),
+      enabled: active,
+      gate: active ? 'enabled' : (gateProblem ?? 'enabled=false'),
+      probes: (Array.isArray(probes) ? probes : []).slice(0, 32),
+      unenumerated: (Array.isArray(probes) ? probes : []).length === 0 ? 'no-debug-probe-enumerated' : null,
+      limitations: 'system enumeration only; HID/CMSIS-DAP debug interfaces may not appear here',
+    });
+  }
+
+  function validateOpenParams(params) {
+    const allowed = ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef', 'onClose'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'open 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    if (textOf(params.deviceRef) === null) return debugError('invalid_argument', 'open 需要 deviceRef', { stage: 'validate', details: { reason: 'device-ref-required' } });
+    if (textOf(params.probeRef) === null) return debugError('invalid_argument', 'open 需要 probeRef', { stage: 'validate', details: { reason: 'probe-ref-required' } });
+    if (textOf(params.profileRef) === null) return debugError('invalid_argument', 'open 需要 profileRef', { stage: 'validate', details: { reason: 'profile-ref-required' } });
+    if (textOf(params.profileRef) !== 'esp32s3') {
+      return debugError('unsupported', `不支持的调试配置 ${params.profileRef}`, { stage: 'preflight', details: { reason: 'profile-unsupported' } });
+    }
+    const onClose = params.onClose ?? 'leave';
+    if (!['leave', 'resume_if_host_paused'].includes(onClose)) {
+      return debugError('invalid_argument', 'onClose 必须是 leave / resume_if_host_paused', { stage: 'validate', details: { reason: 'on-close-invalid' } });
+    }
+    if (params.grantRef !== undefined && textOf(params.grantRef) === null) {
+      return debugError('invalid_argument', 'grantRef 必须是非空字符串', { stage: 'validate', details: { reason: 'grant-ref-invalid' } });
+    }
+    return null;
+  }
+
+  /** open 只检查“这把 grant 是否覆盖此项目/设备且未过期”；动作级检查留给具体控制动作。 */
+  function grantCoversDevice(grantRef, { projectKey, deviceId }) {
+    const id = textOf(grantRef);
+    if (id === null) return false;
+    const grant = grantTable.find((candidate) => candidate.id === id);
+    if (grant === undefined || grant.projectKey !== projectKey) return false;
+    if (textOf(grant.deviceId) !== null && textOf(grant.deviceId) !== deviceId) return false;
+    return !(Number.isFinite(grant.expiresAt) && now() > grant.expiresAt);
+  }
+
+  function grantOf(grantRef, { projectKey, deviceId, action }) {
+    const id = textOf(grantRef);
+    if (id === null) return null;
+    const grant = grantTable.find((candidate) => candidate.id === id);
+    if (grant === undefined) return null;
+    if (grant.projectKey !== projectKey) return null;
+    if (textOf(grant.deviceId) !== null && textOf(grant.deviceId) !== deviceId) return null;
+    if (!Array.isArray(grant.actions) || !grant.actions.includes(action)) return null;
+    if (Number.isFinite(grant.expiresAt) && now() > grant.expiresAt) return null;
+    return grant;
+  }
+
+  async function actionOpen(ctx, params, scope) {
+    const problem = validateOpenParams(params);
+    if (problem !== null) return problem;
+    if (!active) return disabledFailure();
+    // 先走请求号：同一 requestId 的重试要拿到原结果（包括原 sessionId），不能被
+    // “已有活跃会话”挡成 busy；真正的新请求在 openSession 里再判会话上限。
+    return idempotent({
+      ctx,
+      projectKey: scope.projectKey,
+      requestId: params.requestId,
+      action: DEBUG_TOOL_ACTIONS.debug_session,
+      params: { action: 'open', ...params },
+      run: () => openSession(ctx, params, scope),
+    });
+  }
+
+  async function openSession(ctx, params, scope) {
+    if (sessions.size > 0) {
+      return debugError('busy', '已有活跃调试会话；一个 Host 同时只开一个探针会话', {
+        stage: 'preflight',
+        details: { reason: 'session-limit', maxSessions: DEBUG_LIMITS.maxSessions },
+      });
+    }
+    if (params.grantRef !== undefined
+      && !grantCoversDevice(params.grantRef, { projectKey: scope.projectKey, deviceId: textOf(params.deviceRef) })) {
+      return debugError('permission_denied', 'open 的 grantRef 无效、已过期或不覆盖此设备', {
+        stage: 'authorize',
+        executed: false,
+        details: { reason: 'grant-invalid' },
+      });
+    }
+    const operationId = textOf(ctx?.operationId);
+    let adapter;
+    const toolPath = textOf(env?.SKYLIGHT_OPENOCD_PATH);
+    const scriptsDir = textOf(env?.SKYLIGHT_OPENOCD_SCRIPTS)
+      ?? (toolPath === null ? null : openOcdScriptsDirFor(toolPath));
+    try {
+      adapter = typeof adapterFactory === 'function'
+        ? adapterFactory({ env, now, scope })
+        : createOpenOcdAdapter({
+          command: toolPath,
+          prefixArgs: [],
+          scriptsDir,
+          boardConfig: DEBUG_OPENOCD_BOARD_CONFIG,
+          env,
+          now,
+          requestTimeoutMs,
+        });
+    } catch (error) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'unsupported', {
+        reason: 'adapter-create-failed',
+        stage: 'preflight',
+        requestId: params.requestId,
+      });
+      return debugError('unsupported', `调试适配器创建失败：${error?.message ?? error}`, {
+        stage: 'preflight',
+        details: { reason: 'adapter-create-failed' },
+      });
+    }
+    if (adapter === null || typeof adapter.request !== 'function' || typeof adapter.close !== 'function') {
+      return debugError('unsupported', '调试适配器接口不完整', { stage: 'preflight', details: { reason: 'adapter-invalid' } });
+    }
+    let session;
+    try {
+      session = createDebugSession({
+        sessionId: `dbg-${++sessionSequence}`,
+        projectKey: scope.projectKey,
+        deviceId: `pending:${++adapterSequence}`,
+        source: DEBUG_OPENOCD_SOURCE,
+        adapter,
+        now,
+        ...closeTimeoutMs === undefined ? {} : { closeTimeoutMs },
+      });
+    } catch (error) {
+      await adapter.close().catch(() => {});
+      return debugError('unsupported', `调试会话创建失败：${error?.message ?? error}`, {
+        stage: 'preflight',
+        details: { reason: 'session-create-failed' },
+      });
+    }
+    const opened = await session.execute({
+      method: 'open',
+      operationId,
+      signal: ctx?.signal ?? null,
+      timeoutMs: openTimeoutMs,
+    });
+    if (opened?.ok !== true) {
+      await session.close({ reason: 'open-failed' }).catch(() => {});
+      const mapped = mapFailure(opened, { stage: 'connect', executed: true, reference: operationId });
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', mapped.error.code, {
+        reason: 'open-failed',
+        stage: 'connect',
+        requestId: params.requestId,
+      });
+      return mapped;
+    }
+    const evidence = opened.value ?? {};
+    const mac = textOf(evidence.mac);
+    const deviceId = mac === null ? null : `esp32s3:${mac.toUpperCase()}`;
+    if (deviceId === null || evidence.cpu0Examined !== true || evidence.cpu0Reachable !== true) {
+      await session.close({ reason: 'evidence-invalid' }).catch(() => {});
+      return debugError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
+        stage: 'connect',
+        executed: true,
+        details: { reason: 'open-evidence-invalid' },
+      });
+    }
+    const expectedDevice = textOf(params.deviceRef);
+    if (expectedDevice !== deviceId) {
+      await session.close({ reason: 'device-mismatch' }).catch(() => {});
+      return debugError('permission_denied', `打开到的设备 ${deviceId} 与 deviceRef ${expectedDevice} 不一致`, {
+        stage: 'connect',
+        executed: true,
+        details: { reason: 'device-mismatch', expected: expectedDevice, actual: deviceId },
+      });
+    }
+    let registered;
+    try {
+      registered = registerDevice(scope, evidence, deviceId);
+    } catch (error) {
+      await session.close({ reason: 'register-failed' }).catch(() => {});
+      return debugError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
+        stage: 'connect',
+        executed: true,
+        details: { reason: 'device-register-failed' },
+      });
+    }
+    if (registered.failure !== undefined) {
+      await session.close({ reason: 'binding-failed' }).catch(() => {});
+      return registered.failure;
+    }
+    let run;
+    try {
+      run = devices.createRun({ scope, deviceId, bootEpoch: 0, startedAt: now(), now: now() });
+    } catch (error) {
+      await session.close({ reason: 'run-create-failed' }).catch(() => {});
+      return debugError('state_unknown', `运行记录创建失败：${error?.message ?? error}`, {
+        stage: 'connect',
+        executed: true,
+        details: { reason: 'run-create-failed' },
+      });
+    }
+    const generation = nextGeneration(scope.projectKey, deviceId);
+    const sessionId = session.sessionId;
+    const record = {
+      session,
+      adapter,
+      scope,
+      projectKey: scope.projectKey,
+      deviceId,
+      endpointId: registered.endpoint.endpointId,
+      endpointGeneration: registered.endpoint.generation,
+      runId: run.runId,
+      generation,
+      openedAt: now(),
+      observedAt: now(),
+      evidence,
+      owner: identityOf(ctx),
+      onClose: params.onClose ?? 'leave',
+      lastCores: {
+        0: {
+          core: 0,
+          state: evidence.haltedDuringConnect === true ? 'halted' : 'unknown',
+          source: DEBUG_OPENOCD_SOURCE,
+          observedAt: now(),
+          ...evidence.haltedDuringConnect === true ? {} : { reason: 'cpu-state-not-observed' },
+        },
+        1: {
+          core: 1,
+          state: 'unknown',
+          source: DEBUG_OPENOCD_SOURCE,
+          observedAt: now(),
+          reason: evidence.cpu1Examination === 'failed' ? 'examination-failed' : 'not-examined',
+        },
+      },
+      stop: evidence.haltedDuringConnect === true
+        ? nextStop('connect_halt', 'host-connect', 0, { before: 'unknown', after: 'halted', haltedByUs: false })
+        : null,
+      requestId: params.requestId,
+      lastAction: 'debug.session.open',
+      lastPhase: 'succeeded',
+      lastOperationId: operationId,
+      lastAt: now(),
+    };
+    // `DebugSession` 在构造时绑定了占位 deviceId；会话摘要用会话自己的字段，记录用真实值。
+    sessions.set(sessionId, record);
+    observe(scope, deviceId, 'interface', 'online');
+    observe(scope, deviceId, 'probe', 'available');
+    observe(scope, deviceId, 'target', 'reachable');
+    observe(scope, deviceId, 'firmware', 'unknown', { unavailableReason: 'image-unverified' });
+    observe(scope, deviceId, 'occupancy', 'busy');
+    updateCore(record, 0, record.lastCores[0].state, record.lastCores[0].reason === undefined ? {} : { reason: record.lastCores[0].reason });
+    updateCore(record, 1, 'unknown', { reason: record.lastCores[1].reason });
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
+      sessionId,
+      runId: run.runId,
+      deviceId,
+      requestId: params.requestId,
+      reason: 'open',
+    });
+    return debugOk({
+      operationId,
+      status: 'succeeded',
+      session: sessionValue(record),
+      target: {
+        mac,
+        deviceId,
+        endpointLocator: evidence.endpointLocator,
+        targets: Array.isArray(evidence.targets) ? [...evidence.targets] : [],
+        toolVersion: evidence.toolVersion ?? null,
+        cpu0Reachable: true,
+        cpu0Examined: true,
+        cpu1Examination: evidence.cpu1Examination ?? 'unknown',
+        dualCoreClaim: false,
+      },
+      pauseImpact: {
+        haltedDuringConnect: evidence.haltedDuringConnect === true,
+        resetCause: evidence.resetCause ?? null,
+        automaticResume: false,
+        note: evidence.haltedDuringConnect === true
+          ? 'target was halted during connect; original state unknown, so the service will not auto-resume'
+          : 'no connect-time halt observed',
+      },
+      authorization: { scheme: 'project token', grants: grantTable.length },
+      capabilities: capabilityTable({ measured: true, record }),
+      device: projectionOf(scope, deviceId),
+      runtime: {
+        pid: typeof adapter.stats === 'function' ? adapter.stats().pid ?? null : null,
+        tclPort: typeof adapter.stats === 'function' ? adapter.stats().tclPort ?? null : null,
+        source: DEBUG_OPENOCD_SOURCE,
+      },
+      source: 'real',
+      simulated: false,
+    });
+  }
+
+  function registerDevice(scope, evidence, deviceId) {
+    const mac = textOf(evidence.mac)?.toUpperCase();
+    let existing = null;
+    try {
+      existing = devices.deviceState({ scope, deviceId, now: now() });
+    } catch (error) {
+      if (error?.code !== 'device/not-found') throw error;
+    }
+    if (existing === null) {
+      devices.addDevice({
+        projectKey: scope.projectKey,
+        deviceId,
+        alias: `ESP32-S3 ${mac}`,
+        identityEvidence: [{ kind: 'device-identity', value: mac, source: DEBUG_OPENOCD_SOURCE, observedAt: now() }],
+        createdAt: now(),
+      });
+    }
+    const endpoint = devices.observeEndpoint({
+      projectKey: scope.projectKey,
+      endpointId: `usb-jtag:${mac}`,
+      kind: 'probe',
+      locator: `usb-jtag://303A:1001/${mac}`,
+      generation: 1,
+      deviceId,
+      bindingEvidence: [{ kind: 'device-identity', value: mac, source: DEBUG_OPENOCD_SOURCE, observedAt: now() }],
+      present: true,
+      observedAt: now(),
+      source: DEBUG_OPENOCD_SOURCE,
+    });
+    if (endpoint.binding !== 'confirmed') {
+      return {
+        failure: debugError('permission_denied', 'USB-JTAG 端点没有与设备身份形成确定绑定', {
+          stage: 'connect',
+          executed: true,
+          details: { reason: 'binding-not-confirmed', deviceId, endpointId: endpoint.endpointId, binding: endpoint.binding },
+        }),
+      };
+    }
+    // 控制权复核要求目标可达；先写三项已由本次 OpenOCD 证据确认的事实，再复核。
+    observe(scope, deviceId, 'interface', 'online');
+    observe(scope, deviceId, 'probe', 'available');
+    observe(scope, deviceId, 'target', 'reachable');
+    try {
+      devices.requireControl({
+        scope,
+        deviceId,
+        endpointId: endpoint.endpointId,
+        expectedGeneration: endpoint.generation,
+        now: now(),
+      });
+    } catch (error) {
+      return {
+        failure: debugError('stale_session', `控制权复核失败：${error?.message ?? error}`, {
+          stage: 'connect',
+          executed: true,
+          details: { reason: 'control-failed' },
+        }),
+      };
+    }
+    return { endpoint };
+  }
+
+  async function actionState(ctx, params, scope) {
+    const allowed = ['sessionId', 'generation', 'refresh'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const found = recordOf(params, scope);
+    if (found.failure !== undefined) return found.failure;
+    const record = found.record;
+    if (sessions.has(record.session.sessionId) === false) {
+      return debugError('stale_session', '会话已关闭', {
+        stage: 'validate',
+        details: { reason: 'session-closed', sessionId: record.session.sessionId, closedAt: record.closedAt ?? null },
+      });
+    }
+    let refreshed = false;
+    if (params.refresh === true) {
+      if (!active) return disabledFailure();
+      if (record.session.state !== 'open') {
+        return debugError('stale_session', '会话不在 open 状态，不能刷新', { stage: 'validate', details: { reason: 'session-not-open' } });
+      }
+      const reply = await record.session.execute({ method: 'state', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs });
+      if (reply?.ok !== true) return mapFailure(reply, { stage: 'observe', executed: true });
+      for (const core of reply.value?.cores ?? []) {
+        if (core.core === 0) updateCore(record, 0, core.state, core.state === 'unknown' ? { reason: core.reason ?? 'state-unknown' } : {});
+      }
+      refreshed = true;
+    }
+    const observedAt = record.observedAt ?? record.openedAt;
+    const stale = now() - observedAt > 5_000;
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
+      sessionId: record.session.sessionId,
+      runId: record.runId,
+      deviceId: record.deviceId,
+      reason: refreshed ? 'state-refresh' : 'state-cached',
+    });
+    return debugOk({
+      action: 'state',
+      session: sessionValue(record),
+      observedAt,
+      stale,
+      reason: stale ? 'cache-older-than-5s' : 'cache',
+      refreshed,
+      probe: { endpointId: record.endpointId, generation: record.endpointGeneration, link: 'online' },
+      link: { state: 'online', source: DEBUG_OPENOCD_SOURCE },
+      target: {
+        deviceId: record.deviceId,
+        mac: record.evidence.mac,
+        cpu0Examined: true,
+        cpu1Examination: record.evidence.cpu1Examination ?? 'unknown',
+        dualCoreClaim: false,
+      },
+      cores: coresOf(record),
+      resources: {
+        occupancy: 'busy',
+        pendingOperation: record.session.summary().command?.state === 'running' ? record.session.summary().command.operationId : null,
+        snapshots: snapshots.size,
+        traces: [...traces.values()].filter((trace) => trace.sessionId === record.session.sessionId && trace.state === 'running').length,
+      },
+      source: 'real',
+      simulated: false,
+    });
+  }
+
+  async function actionCapabilities(ctx, params, scope) {
+    const allowed = ['sessionId', 'generation'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    let record = null;
+    if (params.sessionId !== undefined) {
+      const found = recordOf(params, scope);
+      if (found.failure !== undefined) return found.failure;
+      record = found.record;
+    }
+    return debugOk(capabilityTable({ measured: record !== null, record }));
+  }
+
+  function stopTrace(trace, reason) {
+    if (trace.state !== 'running') return;
+    trace.state = 'stopped';
+    trace.stopReason = reason;
+    trace.stoppedAt = now();
+    if (trace.timer !== null) {
+      clearTimeout(trace.timer);
+      trace.timer = null;
+    }
+    if (typeof trace.unsubscribe === 'function') {
+      try { trace.unsubscribe(); } catch { /* 断开订阅失败不改变停止结论 */ }
+      trace.unsubscribe = null;
+    }
+    if (trace.sourceKey !== null && sourceTraces.get(trace.sourceKey) === trace.traceId) {
+      sourceTraces.delete(trace.sourceKey);
+    }
+  }
+
+  async function actionClose(ctx, params, scope) {
+    const allowed = ['sessionId', 'generation', 'reason'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const id = textOf(params.sessionId);
+    if (id === null) return debugError('invalid_argument', 'close 需要 sessionId', { stage: 'validate', details: { reason: 'session-id-required' } });
+    const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
+    if (record === null) return debugError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found' } });
+    if (record.projectKey !== scope.projectKey) return debugError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } });
+    if (params.generation !== undefined && params.generation !== record.generation) {
+      return debugError('stale_session', '代次不匹配', { stage: 'validate', details: { reason: 'generation-mismatch' } });
+    }
+    if (record.session.state === 'isolated' && sessions.has(id) === false) {
+      const summary = record.session.summary();
+      return debugError('state_unknown', '会话处于隔离态，需要重启 Host 后才能继续', {
+        stage: 'close',
+        executed: true,
+        reference: id,
+        details: { reason: summary.closeReason ?? 'isolated', restartRequired: true },
+        next: 'restart the Host; the debug process may still hold the probe',
+        action: 'close',
+        closed: false,
+        alreadyClosed: true,
+        isolated: true,
+        session: sessionValue(record),
+        finalCores: coresOf(record),
+      });
+    }
+    if (sessions.has(id) === false) {
+      return debugOk({
+        action: 'close',
+        closed: true,
+        alreadyClosed: true,
+        session: sessionValue(record),
+        cleanup: { alreadyClosed: true },
+        finalCores: coresOf(record),
+        observedAt: record.observedAt ?? now(),
+        source: 'real',
+        simulated: false,
+      });
+    }
+    const stoppedTraces = [];
+    for (const trace of traces.values()) {
+      if (trace.sessionId === id) {
+        stopTrace(trace, 'session-close');
+        stoppedTraces.push(trace.traceId);
+      }
+    }
+    const cancelledExperiments = [];
+    for (const plan of plans.values()) {
+      if (plan.sessionId === id && plan.state === 'planned') {
+        plan.state = 'cancelled';
+        plan.cancelledAt = now();
+        cancelledExperiments.push(plan.planId);
+      }
+    }
+    // 手动暂停策略：只有预约定为 resume_if_host_paused、且本次停止确由 Host 采集造成、
+    // 且原本运行、同一 stopId 时才恢复；用户手动 halt 一律保留。
+    let manualPause = 'not_applicable';
+    const stop = record.stop;
+    const core0 = stop?.cores?.[0];
+    if (core0 !== undefined && core0.after === 'halted') {
+      const resumable = record.onClose === 'resume_if_host_paused'
+        && stop.owner === 'host-capture'
+        && core0.before === 'running'
+        && core0.haltedByUs === true;
+      if (resumable) {
+        const reply = await record.session.execute({
+          method: 'resume',
+          operationId: textOf(ctx?.operationId),
+          signal: null,
+          timeoutMs: requestTimeoutMs,
+        });
+        if (reply?.ok === true) {
+          updateCore(record, 0, 'running');
+          core0.after = 'running';
+          manualPause = 'resumed';
+        } else {
+          updateCore(record, 0, 'unknown', { reason: 'resume-failed' });
+          manualPause = 'resume_failed';
+        }
+      } else {
+        manualPause = stop.owner === 'manual' ? 'left_halted_manual' : 'left_halted';
+      }
+    }
+    const closed = await record.session.close({ reason: textOf(params.reason) ?? 'caller' });
+    const adapterStats = typeof record.adapter.stats === 'function' ? record.adapter.stats() : {};
+    const finalStateUnknown = closed?.ok !== true || adapterStats.targetStateUnknown === true || manualPause === 'resume_failed';
+    if (finalStateUnknown) {
+      updateCore(record, 0, 'unknown', { reason: closed?.ok === true ? 'outcome-unknown' : (closed?.reason ?? 'close-failed') });
+      observe(scope, record.deviceId, 'occupancy', 'unknown', { unavailableReason: closed?.reason ?? 'close-failed' });
+    } else {
+      observe(scope, record.deviceId, 'occupancy', 'idle');
+      if (record.lastCores?.[0]?.state !== 'halted') {
+        observe(scope, record.deviceId, 'cpu', 'unknown', { unavailableReason: 'debug-closed' });
+      }
+    }
+    record.closedAt = now();
+    record.observedAt = now();
+    sessions.delete(id);
+    closedSessions.set(id, record);
+    while (closedSessions.size > DEBUG_LIMITS.closedSessionCacheSize) {
+      const oldest = closedSessions.keys().next().value;
+      closedSessions.delete(oldest);
+    }
+    try {
+      devices.completeRun({
+        scope,
+        runId: record.runId,
+        outcome: finalStateUnknown ? 'unknown' : 'stopped',
+        endedAt: now(),
+      });
+    } catch {
+      // 运行记录收尾失败不改变会话已关闭/隔离的事实。
+    }
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, closed?.ok === true ? 'succeeded' : 'failed', closed?.ok === true ? null : 'state_unknown', {
+      sessionId: id,
+      runId: record.runId,
+      deviceId: record.deviceId,
+      reason: closed?.ok === true ? 'close' : (closed?.reason ?? 'close-failed'),
+    });
+    mark(record, 'debug.session.close', closed?.ok === true ? 'succeeded' : 'failed', textOf(ctx?.operationId));
+    if (closed?.ok !== true) {
+      return debugError('state_unknown', `会话关闭失败：${closed?.reason ?? 'close-failed'}`, {
+        stage: 'close',
+        executed: true,
+        reference: id,
+        details: {
+          reason: closed?.reason ?? 'close-failed',
+          restartRequired: true,
+          occupancy: 'unknown',
+          processes: Number.isInteger(adapterStats.processes) ? adapterStats.processes : null,
+        },
+        next: 'restart the Host; the debug process may still hold the probe',
+        action: 'close',
+        closed: false,
+        isolated: true,
+        session: sessionValue(record),
+        cleanup: { tracesStopped: stoppedTraces, experimentsCancelled: cancelledExperiments, manualPause },
+        finalCores: coresOf(record),
+      });
+    }
+    return debugOk({
+      action: 'close',
+      closed: true,
+      alreadyClosed: false,
+      session: sessionValue(record),
+      cleanup: {
+        tracesStopped: stoppedTraces,
+        experimentsCancelled: cancelledExperiments,
+        breakpointsRemoved: 0,
+        subscriptionsReleased: stoppedTraces.length,
+        manualPause,
+        adapterClosed: true,
+        runClosed: true,
+      },
+      finalCores: coresOf(record),
+      finalStateUnknown,
+      observedAt: now(),
+      restartRequired: closed.summary?.restartRequired === true,
+      source: 'real',
+      simulated: false,
+    });
+  }
+
+  /* ───────────────────────── debug_inspect ───────────────────────── */
+
+  function takeSnapshot(record, capture, stop) {
+    const id = `snap-${++snapshotSequence}`;
+    const snapshot = freezeDeep({
+      snapshotId: id,
+      capturedAt: now(),
+      expiresAt: now() + DEBUG_LIMITS.snapshotTtlMs,
+      projectKey: record.projectKey,
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      runId: record.runId,
+      stopId: stop?.stopId ?? null,
+      core: capture.core ?? 0,
+      source: 'real',
+      hardware: { deviceId: record.deviceId, endpointId: record.endpointId, target: 'esp32s3.cpu0' },
+      before: capture.before ?? null,
+      after: capture.after ?? null,
+      capture: {
+        registers: { ...(capture.capture?.registers ?? {}) },
+        memory: Array.isArray(capture.capture?.memory) ? capture.capture.memory.map((block) => ({ ...block, values: [...block.values] })) : [],
+        stack: capture.capture?.stack ?? null,
+        missing: Array.isArray(capture.capture?.missing) ? capture.capture.missing.map((item) => ({ ...item })) : [],
+        budgetExhausted: capture.capture?.budgetExhausted === true,
+        elapsedMs: capture.capture?.elapsedMs ?? null,
+      },
+      consistency: capture.consistency ?? { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
+      completeness: capture.capture?.missing?.length > 0 ? 'partial' : 'complete',
+    });
+    snapshots.set(id, snapshot);
+    while (snapshots.size > DEBUG_LIMITS.maxSnapshots) {
+      const oldest = snapshots.keys().next().value;
+      snapshots.delete(oldest);
+    }
+    return snapshot;
+  }
+
+  function snapshotProblem(snapshot, projectKey) {
+    if (snapshot === null || snapshot === undefined) {
+      return debugError('expired', '快照不存在或已被淘汰', { stage: 'validate', details: { reason: 'snapshot-not-found' } });
+    }
+    if (snapshot.projectKey !== projectKey) {
+      return debugError('permission_denied', '快照不属于当前项目', { stage: 'authorize', details: { reason: 'snapshot-project-mismatch' } });
+    }
+    if (now() > snapshot.expiresAt) {
+      return debugError('expired', '快照已过期', { stage: 'validate', details: { reason: 'snapshot-expired', snapshotId: snapshot.snapshotId } });
+    }
+    return null;
+  }
+
+  function normalizeItems(items) {
+    if (!Array.isArray(items) || items.length === 0) return { failure: debugError('invalid_argument', 'items 必须是非空数组', { stage: 'validate', details: { reason: 'items-required' } }) };
+    if (items.length > DEBUG_LIMITS.maxItems) return { failure: debugError('invalid_argument', `items 最多 ${DEBUG_LIMITS.maxItems} 项`, { stage: 'validate', details: { reason: 'items-limit' } }) };
+    const normalized = [];
+    for (const item of items) {
+      if (!isPlainObject(item) || typeof item.kind !== 'string') {
+        return { failure: debugError('invalid_argument', '每个 item 必须是带 kind 的对象', { stage: 'validate', details: { reason: 'item-shape' } }) };
+      }
+      if (item.kind === 'registers' || item.kind === 'fault') {
+        const names = item.kind === 'fault'
+          ? ['epc1', 'exccause', 'excvaddr']
+          : (Array.isArray(item.names) ? item.names : []);
+        if (names.length === 0 || names.length > DEBUG_LIMITS.maxRegistersPerItem) {
+          return { failure: debugError('invalid_argument', '寄存器项需要 1–16 个 names', { stage: 'validate', details: { reason: 'register-names' } }) };
+        }
+        for (const name of names) {
+          if (typeof name !== 'string' || !DEBUG_REGISTER_NAMES.includes(name)) {
+            return { failure: debugError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
+          }
+          if (registerNameHasSideEffect(name)) {
+            return { failure: debugError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
+          }
+        }
+        normalized.push({ kind: item.kind, core: Number.isInteger(item.core) ? item.core : 0, names });
+        continue;
+      }
+      if (item.kind === 'memory') {
+        const problem = memoryRangeProblem(item.address, item.length);
+        if (problem !== null) {
+          return { failure: debugError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: item.address, length: item.length, problem } }) };
+        }
+        normalized.push({ kind: 'memory', core: Number.isInteger(item.core) ? item.core : 0, address: item.address, length: item.length });
+        continue;
+      }
+      if (item.kind === 'stack') {
+        const depth = Number.isInteger(item.depth) ? item.depth : 8;
+        if (depth < 1 || depth > 16) {
+          return { failure: debugError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
+        }
+        normalized.push({ kind: 'stack', core: Number.isInteger(item.core) ? item.core : 0, depth });
+        continue;
+      }
+      if (item.kind === 'variable' || item.kind === 'tasks') {
+        normalized.push({ kind: item.kind, core: Number.isInteger(item.core) ? item.core : 0, name: item.name ?? null, frame: item.frame ?? 0 });
+        continue;
+      }
+      return { failure: debugError('unsupported', `不支持的读取类型 ${item.kind}`, { stage: 'preflight', details: { reason: 'item-kind-unsupported', kind: item.kind } }) };
+    }
+    return { items: normalized };
+  }
+
+  function readSnapshotItem(snapshot, item) {
+    if (item.core !== 0) {
+      return { kind: item.kind, core: item.core, status: 'unsupported', reason: 'core-not-examined' };
+    }
+    if (item.kind === 'registers' || item.kind === 'fault') {
+      const values = {};
+      const missing = [];
+      for (const name of item.names) {
+        if (Object.hasOwn(snapshot.capture.registers, name)) values[name] = snapshot.capture.registers[name];
+        else missing.push(name);
+      }
+      if (missing.length === 0) return { kind: item.kind, core: 0, status: 'ok', values };
+      return {
+        kind: item.kind,
+        core: 0,
+        status: 'not_captured',
+        values,
+        missing,
+        suggestion: `capture include registers names:${missing.join(',')}`,
+      };
+    }
+    if (item.kind === 'memory') {
+      const block = snapshot.capture.memory.find((candidate) => candidate.address === item.address && candidate.length === item.length);
+      if (block !== undefined) return { kind: 'memory', core: 0, status: 'ok', ...block };
+      return {
+        kind: 'memory',
+        core: 0,
+        status: 'not_captured',
+        address: item.address,
+        length: item.length,
+        suggestion: `capture include memory address:${item.address} length:${item.length}`,
+      };
+    }
+    if (item.kind === 'stack') {
+      if (snapshot.capture.stack === null) {
+        return { kind: 'stack', core: 0, status: 'not_captured', suggestion: 'capture include stack depth' };
+      }
+      const words = snapshot.capture.stack.words.slice(0, item.depth);
+      return { kind: 'stack', core: 0, status: 'ok', pointer: snapshot.capture.stack.pointer, depth: words.length, endian: 'little', words };
+    }
+    return {
+      kind: item.kind,
+      core: 0,
+      status: 'not_captured',
+      reason: 'symbols-not-captured',
+      suggestion: 'capture a snapshot with an ELF match; symbol/frame resolution is not available in this unit',
+    };
+  }
+
+  async function actionInspectRead(ctx, params, scope) {
+    const allowed = ['snapshotId', 'sessionId', 'generation', 'items', 'live'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const normalized = normalizeItems(params.items);
+    if (normalized.failure !== undefined) return normalized.failure;
+    const snapshotId = textOf(params.snapshotId);
+    if (snapshotId !== null) {
+      if (params.sessionId !== undefined || params.live === true) {
+        return debugError('invalid_argument', 'snapshotId 与 sessionId/live 只能二选一', { stage: 'validate', details: { reason: 'read-source-ambiguous' } });
+      }
+      const snapshot = snapshots.get(snapshotId) ?? null;
+      const problem = snapshotProblem(snapshot, scope.projectKey);
+      if (problem !== null) return problem;
+      const items = normalized.items.map((item) => readSnapshotItem(snapshot, item));
+      const okCount = items.filter((item) => item.status === 'ok').length;
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_inspect, 'succeeded', null, {
+        sessionId: snapshot.sessionId,
+        runId: snapshot.runId,
+        snapshotId,
+        stopId: snapshot.stopId,
+        reason: 'snapshot-read',
+      });
+      return debugOk({
+        action: 'read',
+        source: 'snapshot',
+        snapshotId,
+        sessionId: snapshot.sessionId,
+        generation: snapshot.generation,
+        runId: snapshot.runId,
+        stopId: snapshot.stopId,
+        observedAt: snapshot.capturedAt,
+        consistency: snapshot.consistency,
+        completeness: snapshot.completeness,
+        items,
+        summary: { requested: items.length, ok: okCount, notCaptured: items.filter((item) => item.status === 'not_captured').length, failed: items.filter((item) => item.status !== 'ok' && item.status !== 'not_captured').length },
+      });
+    }
+    const found = recordOf(params, scope);
+    if (found.failure !== undefined) return found.failure;
+    const record = found.record;
+    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭，实时读不可用', { stage: 'validate', details: { reason: 'session-closed' } });
+    // 实时读只对已停核；不隐式 pause/reset/连接。调用方必须显式给 sessionId+generation。
+    const registers = [...new Set(normalized.items.filter((item) => item.kind === 'registers' || item.kind === 'fault').flatMap((item) => item.names))];
+    const memory = normalized.items.filter((item) => item.kind === 'memory').map((item) => ({ address: item.address, length: item.length }));
+    const reply = await record.session.execute({
+      method: 'live-read',
+      params: { core: 0, registers, memory },
+      operationId: textOf(ctx?.operationId),
+      signal: ctx?.signal ?? null,
+      timeoutMs: requestTimeoutMs,
+    });
+    if (reply?.ok !== true) return mapFailure(reply, { stage: 'read', executed: true, reference: record.session.sessionId });
+    const data = reply.value?.capture ?? {};
+    const items = normalized.items.map((item) => {
+      if (item.core !== 0) return { kind: item.kind, core: item.core, status: 'unsupported', reason: 'core-not-examined' };
+      if (item.kind === 'registers' || item.kind === 'fault') {
+        const values = {};
+        const missing = [];
+        for (const name of item.names) {
+          if (Object.hasOwn(data.registers ?? {}, name)) values[name] = data.registers[name];
+          else missing.push(name);
+        }
+        return missing.length === 0
+          ? { kind: item.kind, core: 0, status: 'ok', values }
+          : { kind: item.kind, core: 0, status: 'not_captured', values, missing };
+      }
+      if (item.kind === 'memory') {
+        const block = (data.memory ?? []).find((candidate) => candidate.address === item.address && candidate.length === item.length);
+        return block === undefined
+          ? { kind: 'memory', core: 0, status: 'not_captured', address: item.address, length: item.length }
+          : { kind: 'memory', core: 0, status: 'ok', ...block };
+      }
+      if (item.kind === 'stack') {
+        return data.stack === undefined || data.stack === null
+          ? { kind: 'stack', core: 0, status: 'not_captured' }
+          : { kind: 'stack', core: 0, status: 'ok', pointer: data.stack.pointer, depth: Math.min(item.depth, data.stack.depth), words: data.stack.words.slice(0, item.depth) };
+      }
+      return { kind: item.kind, core: 0, status: 'not_captured', reason: 'symbols-not-captured' };
+    });
+    updateCore(record, 0, 'halted');
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_inspect, 'succeeded', null, {
+      sessionId: record.session.sessionId,
+      runId: record.runId,
+      stopId: record.stop?.stopId ?? null,
+      reason: 'live-read',
+    });
+    return debugOk({
+      action: 'read',
+      source: 'live',
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      runId: record.runId,
+      stopId: record.stop?.stopId ?? null,
+      observedAt: now(),
+      consistency: reply.value?.consistency ?? { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
+      items,
+      summary: { requested: items.length, ok: items.filter((item) => item.status === 'ok').length, notCaptured: items.filter((item) => item.status === 'not_captured').length, failed: 0 },
+    });
+  }
+
+  /* ───────────────────────── debug_control ───────────────────────── */
+
+  function normalizeInclude(params) {
+    if (!Array.isArray(params.include) || params.include.length === 0) {
+      return { failure: debugError('invalid_argument', 'capture 需要非空 include', { stage: 'validate', details: { reason: 'include-required' } }) };
+    }
+    if (params.include.length > DEBUG_LIMITS.maxCaptureItems) {
+      return { failure: debugError('invalid_argument', 'include 项过多', { stage: 'validate', details: { reason: 'include-limit' } }) };
+    }
+    const registers = new Set();
+    const memory = [];
+    const optional = [];
+    let stackDepth = null;
+    let totalBytes = 0;
+    for (const entry of params.include) {
+      if (!isPlainObject(entry) || typeof entry.kind !== 'string') {
+        return { failure: debugError('invalid_argument', 'include 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'include-shape' } }) };
+      }
+      const required = entry.required === true;
+      if (entry.kind === 'registers' || entry.kind === 'fault') {
+        const names = entry.kind === 'fault' ? ['epc1', 'exccause', 'excvaddr'] : (Array.isArray(entry.names) ? entry.names : ['pc', 'ps', 'a1']);
+        for (const name of names) {
+          if (typeof name !== 'string' || !DEBUG_REGISTER_NAMES.includes(name)) {
+            if (required) return { failure: debugError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
+            optional.push({ kind: 'register', name, reason: 'register-unsupported' });
+            continue;
+          }
+          if (registerNameHasSideEffect(name)) {
+            return { failure: debugError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
+          }
+          registers.add(name);
+        }
+        continue;
+      }
+      if (entry.kind === 'memory') {
+        const problem = memoryRangeProblem(entry.address, entry.length);
+        if (problem !== null) {
+          return { failure: debugError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: entry.address, length: entry.length, problem } }) };
+        }
+        totalBytes += entry.length;
+        memory.push({ address: entry.address, length: entry.length });
+        continue;
+      }
+      if (entry.kind === 'stack') {
+        const depth = Number.isInteger(entry.depth) ? entry.depth : 8;
+        if (depth < 1 || depth > 16) return { failure: debugError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
+        stackDepth = depth;
+        totalBytes += depth * 4;
+        continue;
+      }
+      if (entry.kind === 'variable' || entry.kind === 'tasks') {
+        if (required) {
+          return { failure: debugError('unsupported', `${entry.kind} 需要符号/ELF 匹配，本单元不支持`, { stage: 'preflight', details: { reason: 'symbols-unsupported', kind: entry.kind } }) };
+        }
+        optional.push({ kind: entry.kind, reason: 'symbols-unsupported' });
+        continue;
+      }
+      return { failure: debugError('unsupported', `不支持的采集类型 ${entry.kind}`, { stage: 'preflight', details: { reason: 'include-kind-unsupported', kind: entry.kind } }) };
+    }
+    if (totalBytes > DEBUG_LIMITS.maxCaptureBytes) {
+      return { failure: debugError('invalid_argument', `采集预算超限（${totalBytes} > ${DEBUG_LIMITS.maxCaptureBytes} 字节）`, { stage: 'validate', details: { reason: 'capture-budget' } }) };
+    }
+    if (registers.size === 0) {
+      return { failure: debugError('invalid_argument', 'capture 至少需要一组寄存器', { stage: 'validate', details: { reason: 'registers-required' } }) };
+    }
+    return { plan: { registers: [...registers], memory, stackDepth, optional } };
+  }
+
+  async function actionCapture(ctx, params, scope) {
+    const allowed = ['requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume', 'grantRef', 'maxPauseMs', 'maxItems', 'maxBytes'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'capture 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const found = recordOf(params, scope);
+    if (found.failure !== undefined) return found.failure;
+    const record = found.record;
+    // 先按 requestId 判重放；只有新请求才做 stopId/generation 等现场校验，避免同一
+    // 请求重试因现场已推进而被误判为陈旧。
+    return idempotent({
+      ctx,
+      projectKey: scope.projectKey,
+      requestId: params.requestId,
+      action: DEBUG_TOOL_ACTIONS.debug_control,
+      params: { action: 'capture', ...params },
+      run: () => captureValidated(ctx, params, scope, record),
+    });
+  }
+
+  async function captureValidated(ctx, params, scope, record) {
+    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (!active) return disabledFailure();
+    const core = params.core === undefined ? 0 : params.core;
+    if (!Number.isInteger(core) || core < 0 || core > 1) {
+      return debugError('invalid_argument', 'core 必须是 0 或 1', { stage: 'validate', details: { reason: 'core-invalid', core } });
+    }
+    if (core !== 0) return debugError('unsupported', 'CPU1 未确认可达，不能采集', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    if (params.runId !== undefined && params.runId !== record.runId) {
+      return debugError('stale_session', 'runId 不匹配', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId } });
+    }
+    if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
+      return debugError('stale_stop', 'stopId 不匹配，停止现场已经变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
+    }
+    const resume = params.resume ?? 'if_running';
+    if (resume !== 'if_running') return debugError('invalid_argument', 'resume 必须是 if_running', { stage: 'validate', details: { reason: 'resume-policy-unsupported' } });
+    const normalized = normalizeInclude(params);
+    if (normalized.failure !== undefined) return normalized.failure;
+    const maxPauseMs = Number.isInteger(params.maxPauseMs) ? params.maxPauseMs : DEBUG_LIMITS.pauseBudgetDefaultMs;
+    if (maxPauseMs < 50 || maxPauseMs > DEBUG_LIMITS.pauseBudgetMaxMs) {
+      return debugError('invalid_argument', `maxPauseMs 必须是 50–${DEBUG_LIMITS.pauseBudgetMaxMs}`, { stage: 'validate', details: { reason: 'pause-budget' } });
+    }
+    const maxItems = Number.isInteger(params.maxItems) ? params.maxItems : DEBUG_LIMITS.maxItems;
+    if (maxItems < 1 || maxItems > DEBUG_LIMITS.maxItems) return debugError('invalid_argument', 'maxItems 超限', { stage: 'validate', details: { reason: 'items-limit' } });
+    const maxBytes = Number.isInteger(params.maxBytes) ? params.maxBytes : DEBUG_LIMITS.maxCaptureBytes;
+    if (maxBytes < 4 || maxBytes > DEBUG_LIMITS.maxCaptureBytes) return debugError('invalid_argument', 'maxBytes 超限', { stage: 'validate', details: { reason: 'bytes-limit' } });
+    const grant = grantOf(params.grantRef, { projectKey: scope.projectKey, deviceId: record.deviceId, action: 'capture' });
+    if (params.grantRef !== undefined && grant === null) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'blocked', 'permission_denied', {
+        sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+        reason: 'grant-invalid', stage: 'authorize', requestId: params.requestId,
+      });
+      return debugError('permission_denied', 'grantRef 无效、已过期或不覆盖本次 capture', {
+        stage: 'authorize',
+        executed: false,
+        details: { reason: 'grant-invalid' },
+      });
+    }
+    if (identityOf(ctx).actor !== record.owner.actor && grant === null) {
+      return debugError('permission_denied', '只有会话发起者或持有有效 grant 的调用方可以采集', {
+        stage: 'authorize',
+        executed: false,
+        details: { reason: 'capture-not-authorized' },
+      });
+    }
+    return captureNow(ctx, params, scope, record, normalized.plan, maxPauseMs);
+  }
+
+  async function captureNow(ctx, params, scope, record, plan, maxPauseMs) {
+    const operationId = textOf(ctx?.operationId);
+    if (record.session.state !== 'open') return debugError('stale_session', '会话不在 open 状态', { stage: 'validate', executed: false, details: { reason: 'session-not-open' } });
+    const summary = record.session.summary();
+    if (summary.command?.state === 'running') {
+      return debugError('busy', '会话已有在途控制命令', {
+        stage: 'preflight',
+        executed: false,
+        retryable: true,
+        reference: summary.command.operationId ?? null,
+        details: { reason: 'command-in-flight' },
+      });
+    }
+    // 预检：先确认链路与 CPU0 状态，不 halt；必需项不可得就到此为止。
+    const preflight = await record.session.execute({
+      method: 'state',
+      operationId,
+      signal: ctx?.signal ?? null,
+      timeoutMs: requestTimeoutMs,
+    });
+    if (preflight?.ok !== true) return mapFailure(preflight, { stage: 'precheck', executed: true, reference: operationId });
+    const core0 = (preflight.value?.cores ?? []).find((core) => core.core === 0);
+    if (core0 === undefined || core0.state === 'unknown') {
+      return debugError('state_unknown', 'CPU0 原状态未知，拒绝自动暂停', {
+        stage: 'precheck',
+        executed: false,
+        details: { reason: 'state-unknown' },
+      });
+    }
+    const reply = await record.session.execute({
+      method: 'capture',
+      params: {
+        core: 0,
+        registers: plan.registers,
+        memory: plan.memory,
+        stackDepth: plan.stackDepth,
+        resume: 'if_running',
+        pauseBudgetMs: maxPauseMs,
+        maxItems: params.maxItems,
+        maxBytes: params.maxBytes,
+      },
+      operationId,
+      signal: ctx?.signal ?? null,
+      timeoutMs: maxPauseMs + requestTimeoutMs,
+    });
+    const details = isPlainObject(reply?.error?.details) ? reply.error.details : {};
+    const captured = isPlainObject(details.capture) ? details.capture : null;
+    const before = details.before ?? reply?.value?.before ?? null;
+    const after = details.after ?? reply?.value?.after ?? null;
+    const restore = details.restore ?? reply?.value?.restore ?? 'unknown';
+    const haltedByUs = details.haltedByUs === true || reply?.value?.haltedByUs === true;
+    const haltDurationMs = details.haltDurationMs ?? reply?.value?.haltDurationMs ?? 0;
+    if (reply?.ok !== true) {
+      // 采集完成但恢复未确认：仍保留 snapshotId，恢复失败必须在顶层可见。
+      if (captured !== null && details.captureStatus === 'complete') {
+        const stop = nextStop('capture', 'host-capture', 0, { before, after: 'unknown', haltedByUs });
+        const snapshot = takeSnapshot(record, { core: 0, before, after: 'unknown', capture: captured, consistency: details.consistency }, stop);
+        record.stop = stop;
+        updateCore(record, 0, after === 'running' ? 'running' : 'unknown', { reason: 'restore-unverified' });
+        recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'failed', 'restore_failed', {
+          sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+          snapshotId: snapshot.snapshotId, stopId: stop.stopId, core: 0, reason: 'restore-unverified', stage: 'verify_resume', requestId: params.requestId,
+        });
+        mark(record, 'debug.control.capture', 'failed', operationId);
+        return debugError('restore_failed', '采集完成但恢复未确认', {
+          stage: 'verify_resume',
+          executed: true,
+          retryable: false,
+          reference: snapshot.snapshotId,
+          details: { reason: 'restore-unverified', stopId: stop.stopId },
+          next: 'inspect the target state; do not blind-resume',
+          operationId,
+          status: 'failed',
+          snapshotId: snapshot.snapshotId,
+          capture: 'complete',
+          core: 0,
+          before,
+          after: 'unknown',
+          restore: 'unverified',
+          stopId: stop.stopId,
+          haltDurationMs,
+          missing: [...(captured.missing ?? []), ...plan.optional],
+        });
+      }
+      const mapped = mapFailure(reply, { stage: 'capture', executed: true, reference: operationId });
+      return {
+        ...mapped,
+        operationId,
+        status: 'failed',
+        snapshotId: null,
+        capture: details.captureStatus === 'complete' ? 'complete' : 'failed',
+        core: 0,
+        before,
+        after,
+        restore,
+        stopId: record.stop?.stopId ?? null,
+        haltDurationMs,
+        missing: plan.optional,
+      };
+    }
+    const value = reply.value ?? {};
+    const stop = nextStop('capture', 'host-capture', 0, { before: value.before, after: value.after, haltedByUs: value.haltedByUs === true });
+    const snapshot = takeSnapshot(record, {
+      core: 0,
+      before: value.before,
+      after: value.after,
+      capture: value.capture,
+      consistency: value.consistency,
+    }, stop);
+    record.stop = stop;
+    updateCore(record, 0, value.after === 'running' ? 'running' : value.after === 'halted' ? 'halted' : 'unknown', {
+      ...value.after === 'running' || value.after === 'halted' ? {} : { reason: 'state-unknown' },
+    });
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+      sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+      snapshotId: snapshot.snapshotId, stopId: stop.stopId, core: 0, reason: 'capture', stage: 'complete', requestId: params.requestId,
+    });
+    mark(record, 'debug.control.capture', 'succeeded', operationId);
+    return debugOk({
+      operationId,
+      status: 'succeeded',
+      snapshotId: snapshot.snapshotId,
+      capture: snapshot.completeness === 'partial' ? 'partial' : 'complete',
+      core: 0,
+      before: value.before,
+      after: value.after,
+      stopId: stop.stopId,
+      restore: {
+        status: value.restore,
+        haltedByUs: value.haltedByUs === true,
+        readBack: value.after,
+      },
+      haltDurationMs: value.haltDurationMs,
+      missing: [...(value.capture?.missing ?? []), ...plan.optional],
+      budgetExhausted: value.capture?.budgetExhausted === true,
+      consistency: value.consistency,
+      completeness: snapshot.completeness,
+      source: 'real',
+      simulated: false,
+    });
+  }
+
+  async function actionHalt(ctx, params, scope) {
+    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'expectedState', 'grantRef'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'halt 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const found = recordOf(params, scope);
+    if (found.failure !== undefined) return found.failure;
+    const record = found.record;
+    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (!active) return disabledFailure();
+    const core = params.core === undefined ? 0 : params.core;
+    if (core !== 0) return debugError(core === 1 ? 'unsupported' : 'invalid_argument', 'halt 只支持 CPU0', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    if (params.expectedState !== undefined && record.lastCores?.[0]?.state !== params.expectedState) {
+      return debugError('invalid_argument', 'expectedState 与当前核状态不一致', { stage: 'preflight', details: { reason: 'expected-state-mismatch', expected: params.expectedState, actual: record.lastCores?.[0]?.state ?? 'unknown' } });
+    }
+    return idempotent({
+      ctx, projectKey: scope.projectKey, requestId: params.requestId,
+      action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'halt', ...params },
+      run: async () => {
+        const reply = await record.session.execute({ method: 'halt', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs });
+        if (reply?.ok !== true) return mapFailure(reply, { stage: 'halt', executed: true });
+        const before = record.lastCores?.[0]?.state ?? 'unknown';
+        if (reply.value?.changed === true) {
+          record.stop = nextStop('manual_halt', 'manual', 0, { before, after: 'halted', haltedByUs: true });
+        }
+        updateCore(record, 0, 'halted');
+        recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+          sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+          stopId: record.stop?.stopId ?? null, core: 0, reason: 'halt', stage: 'complete', requestId: params.requestId,
+        });
+        mark(record, 'debug.control.halt', 'succeeded', textOf(ctx?.operationId));
+        return debugOk({
+          action: 'halt', operationId: textOf(ctx?.operationId), core: 0,
+          changed: reply.value?.changed === true,
+          alreadyHalted: reply.value?.alreadyHalted === true,
+          before, after: 'halted', stopId: record.stop?.stopId ?? null,
+          source: 'real', simulated: false,
+        });
+      },
+    });
+  }
+
+  async function actionResume(ctx, params, scope) {
+    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'stopId', 'grantRef'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'resume 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const found = recordOf(params, scope);
+    if (found.failure !== undefined) return found.failure;
+    const record = found.record;
+    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (!active) return disabledFailure();
+    const core = params.core === undefined ? 0 : params.core;
+    if (core !== 0) return debugError(core === 1 ? 'unsupported' : 'invalid_argument', 'resume 只支持 CPU0', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
+      return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
+    }
+    return idempotent({
+      ctx, projectKey: scope.projectKey, requestId: params.requestId,
+      action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'resume', ...params },
+      run: async () => {
+        const reply = await record.session.execute({ method: 'resume', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs });
+        if (reply?.ok !== true) return mapFailure(reply, { stage: 'resume', executed: true });
+        updateCore(record, 0, 'running');
+        if (record.stop?.cores?.[0] !== undefined) record.stop.cores[0].after = 'running';
+        mark(record, 'debug.control.resume', 'succeeded', textOf(ctx?.operationId));
+        recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+          sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+          stopId: record.stop?.stopId ?? null, core: 0, reason: 'resume', stage: 'complete', requestId: params.requestId,
+        });
+        return debugOk({
+          action: 'resume', operationId: textOf(ctx?.operationId), core: 0,
+          changed: reply.value?.changed === true,
+          alreadyRunning: reply.value?.alreadyRunning === true,
+          after: 'running', stopId: record.stop?.stopId ?? null,
+          source: 'real', simulated: false,
+        });
+      },
+    });
+  }
+
+  function approvalAction(ctx, params, action, scope) {
+    const unknown = unknownKeyProblem(params, ['requestId', 'sessionId', 'generation', 'core', 'grantRef', 'address', 'length', 'kind', 'type', 'expectedState', 'planId']);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const zd = textOf(params.sessionId);
+    if (zd === null) return debugError('invalid_argument', `${action} 需要 sessionId`, { stage: 'validate', details: { reason: 'session-id-required' } });
+    const found = recordOf(params, scope);
+    if (found.failure !== undefined) return found.failure;
+    if (!active) return disabledFailure();
+    const grant = grantOf(params.grantRef, { projectKey: scope.projectKey, deviceId: found.record.deviceId, action });
+    if (grant === null) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'blocked', 'permission_denied', {
+        sessionId: found.record.session.sessionId, runId: found.record.runId, deviceId: found.record.deviceId,
+        reason: 'grant-required', stage: 'authorize',
+      });
+      return debugError('permission_denied', `${action} 需要独立的 grantRef 授权`, {
+        stage: 'authorize',
+        executed: false,
+        details: { reason: 'grant-required', action },
+      });
+    }
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'blocked', 'unsupported', {
+      sessionId: found.record.session.sessionId, runId: found.record.runId, deviceId: found.record.deviceId,
+      reason: 'not-implemented', stage: 'preflight',
+    });
+    return debugError('unsupported', `${action} 尚未实现；授权已校验，未触碰硬件`, {
+      stage: 'preflight',
+      executed: false,
+      details: { reason: 'not-implemented', action },
+      next: 'this action is planned for a later unit; no hardware command was sent',
+    });
+  }
+
+  function actionControlPlan(ctx, params, scope) {
+    const allowed = ['sessionId', 'generation', 'core', 'include', 'actionName'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    let record = null;
+    if (params.sessionId !== undefined) {
+      const found = recordOf(params, scope);
+      if (found.failure !== undefined) return found.failure;
+      record = found.record;
+    }
+    return debugOk({
+      action: 'plan',
+      planId: `ctrl-plan-${now()}`,
+      executable: false,
+      note: 'plan 只计算影响/能力/权限，不触碰硬件；计划号不能替代授权',
+      session: record === null ? null : { sessionId: record.session.sessionId, generation: record.generation, runId: record.runId },
+      impact: {
+        changesExecution: params.actionName === 'capture' || params.actionName === undefined ? 'halt-then-resume-if-running' : String(params.actionName),
+        writesMemory: false,
+        writesFlash: false,
+        affectsOtherCore: false,
+        pauseBudgetMs: DEBUG_LIMITS.pauseBudgetDefaultMs,
+      },
+      required: {
+        authorization: params.actionName === 'capture' ? 'session owner or capture grantRef' : 'project token',
+        capabilities: ['cpu0 examined', 'target state readable'],
+      },
+      capabilities: capabilityTable({ measured: record !== null, record }),
+    });
+  }
+
+  /* ───────────────────────── debug_trace ───────────────────────── */
+
+  function traceRingAppend(trace, event) {
+    trace.produced += 1;
+    trace.nextSeq += 1;
+    event.seq = trace.nextSeq;
+    trace.events.push(event);
+    while (trace.events.length > trace.maxEvents) {
+      trace.events.shift();
+      trace.overwritten += 1;
+    }
+  }
+
+  function traceStatusValue(trace) {
+    const from = trace.events.length > 0 ? trace.events[0].seq : trace.nextSeq + 1;
+    const to = trace.events.length > 0 ? trace.events[trace.events.length - 1].seq : trace.nextSeq;
+    const elapsedMs = Math.max(1, (trace.stoppedAt ?? now()) - trace.startedAt);
+    return {
+      traceId: trace.traceId,
+      state: trace.state,
+      source: trace.source,
+      streamRef: trace.streamRef,
+      sessionId: trace.sessionId,
+      generation: trace.generation,
+      runId: trace.runId,
+      clock: 'host-monotonic',
+      precision: 'millisecond host arrival time',
+      actualInterval: 'push-events',
+      dataRatePerSecond: Math.round((trace.produced / elapsedMs) * 1000 * 1000) / 1000,
+      maxEvents: trace.maxEvents,
+      produced: trace.produced,
+      retained: trace.events.length,
+      retainedRange: { from, to },
+      nextCursor: trace.nextSeq + 1,
+      lost: {
+        bufferOverwrite: trace.overwritten,
+        sourceLost: trace.sourceLost === true ? true : 'unknown',
+        filtered: trace.filtered,
+        pausedSampling: 0,
+      },
+      filter: trace.filter,
+      stopReason: trace.stopReason,
+      stoppedAt: trace.stoppedAt,
+      startedAt: trace.startedAt,
+      durationMs: trace.durationMs,
+    };
+  }
+
+  async function actionTrace(ctx, params, scope) {
+    const action = params.action;
+    const startKeys = ['action', 'requestId', 'sessionId', 'generation', 'source', 'streamRef', 'filter', 'durationMs', 'maxEvents', 'intervalMs'];
+    const readKeys = ['action', 'traceId', 'after', 'limit'];
+    const statusKeys = ['action', 'traceId'];
+    const allowed = action === 'start' ? startKeys : action === 'read' ? readKeys : statusKeys;
+    const unknown = unknownKeyProblem(params, allowed.slice(1));
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    if (action === 'start') {
+      if (textOf(params.requestId) === null) return debugError('invalid_argument', 'trace.start 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+      const found = recordOf(params, scope);
+      if (found.failure !== undefined) return found.failure;
+      const record = found.record;
+      if (!sessions.has(record.session.sessionId)) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+      if (!active) return disabledFailure();
+      const source = textOf(params.source) ?? 'serial_event';
+      if (source !== 'serial_event') {
+        return debugError('unsupported', `trace 来源 ${source} 不可用`, {
+          stage: 'preflight',
+          executed: false,
+          details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'] },
+        });
+      }
+      if (params.intervalMs !== undefined) {
+        return debugError('unsupported', 'serial_event 是推事件源，不支持采样间隔', {
+          stage: 'preflight', executed: false, details: { reason: 'sampling-not-supported', source },
+        });
+      }
+      if (serial === null || typeof serial.listSessions !== 'function' || typeof serial.subscribe !== 'function') {
+        return debugError('unsupported', '串口事件源未装配', { stage: 'preflight', executed: false, details: { reason: 'serial-source-unavailable' } });
+      }
+      const streamRef = textOf(params.streamRef);
+      if (streamRef === null) return debugError('invalid_argument', 'trace.start 需要 streamRef', { stage: 'validate', details: { reason: 'stream-ref-required' } });
+      const sessionsList = serial.listSessions({ scope }) ?? [];
+      const serialSession = sessionsList.find((entry) => entry.id === streamRef) ?? null;
+      if (serialSession === null) {
+        return debugError('disconnected', `串口流 ${streamRef} 不在当前项目`, { stage: 'preflight', executed: false, details: { reason: 'stream-not-found', streamRef } });
+      }
+      const sourceKey = `${scope.projectKey}\u0000${streamRef}`;
+      if (sourceTraces.has(sourceKey)) {
+        return debugError('busy', '该串口流已有活动 trace；一个来源只允许一个生产者', {
+          stage: 'preflight', executed: false, retryable: true,
+          details: { reason: 'source-busy', traceId: sourceTraces.get(sourceKey) },
+        });
+      }
+      const maxEvents = Number.isInteger(params.maxEvents) ? params.maxEvents : 256;
+      if (maxEvents < 8 || maxEvents > DEBUG_LIMITS.maxTraceEvents) {
+        return debugError('invalid_argument', `maxEvents 必须是 8–${DEBUG_LIMITS.maxTraceEvents}`, { stage: 'validate', details: { reason: 'trace-capacity' } });
+      }
+      const durationMs = Number.isInteger(params.durationMs) ? params.durationMs : DEBUG_LIMITS.traceDurationDefaultMs;
+      if (durationMs < 1_000 || durationMs > DEBUG_LIMITS.traceDurationMaxMs) {
+        return debugError('invalid_argument', `durationMs 必须是 1000–${DEBUG_LIMITS.traceDurationMaxMs}`, { stage: 'validate', details: { reason: 'trace-duration' } });
+      }
+      const filter = isPlainObject(params.filter) && typeof params.filter.contains === 'string'
+        ? { contains: params.filter.contains.slice(0, 128) }
+        : null;
+      const trace = {
+        traceId: `trace-${++traceSequence}`,
+        state: 'running',
+        source: 'serial_event',
+        sourceKey,
+        streamRef,
+        sessionId: record.session.sessionId,
+        generation: record.generation,
+        runId: record.runId,
+        projectKey: scope.projectKey,
+        startedAt: now(),
+        stoppedAt: null,
+        stopReason: null,
+        durationMs,
+        maxEvents,
+        filter,
+        events: [],
+        nextSeq: 0,
+        produced: 0,
+        overwritten: 0,
+        filtered: 0,
+        sourceLost: false,
+        timer: null,
+        unsubscribe: null,
+      };
+      traces.set(trace.traceId, trace);
+      sourceTraces.set(sourceKey, trace.traceId);
+      try {
+        const source = createSerialEventSource({
+          serial,
+          scope,
+          streamRef,
+          onEvent: (line) => {
+            if (trace.state !== 'running') return;
+            const text = typeof line?.text === 'string' ? line.text : String(line?.text ?? '');
+            if (trace.filter !== null && !text.includes(trace.filter.contains)) {
+              trace.filtered += 1;
+              return;
+            }
+            traceRingAppend(trace, serialTraceEventOf(line, {
+              streamRef,
+              generation: record.generation,
+              runId: record.runId,
+              evidenceRef: trace.traceId,
+              now,
+            }));
+          },
+          onSourceLost: () => {
+            trace.sourceLost = true;
+            stopTrace(trace, 'source-lost');
+          },
+        });
+        trace.unsubscribe = () => source.close();
+      } catch (error) {
+        sourceTraces.delete(sourceKey);
+        traces.delete(trace.traceId);
+        return debugError('disconnected', `订阅串口流失败：${error?.message ?? error}`, { stage: 'subscribe', executed: false, details: { reason: 'subscribe-failed', streamRef } });
+      }
+      trace.timer = setTimeout(() => stopTrace(trace, 'duration'), durationMs);
+      if (typeof trace.timer?.unref === 'function') trace.timer.unref();
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_trace, 'succeeded', null, {
+        sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+        reason: 'trace-start', stage: 'start', requestId: params.requestId,
+      });
+      mark(record, 'debug.trace.start', 'running', textOf(ctx?.operationId));
+      return debugOk({ action: 'start', ...traceStatusValue(trace) });
+    }
+    const traceId = textOf(params.traceId);
+    if (traceId === null) return debugError('invalid_argument', `${action} 需要 traceId`, { stage: 'validate', details: { reason: 'trace-id-required' } });
+    const trace = traces.get(traceId) ?? null;
+    if (trace === null) return debugError('expired', `没有 trace ${traceId}`, { stage: 'validate', details: { reason: 'trace-not-found' } });
+    if (trace.projectKey !== scope.projectKey) return debugError('permission_denied', 'trace 不属于当前项目', { stage: 'authorize', details: { reason: 'trace-project-mismatch' } });
+    if (action === 'status') return debugOk({ action: 'status', ...traceStatusValue(trace) });
+    if (action === 'stop') {
+      const alreadyStopped = trace.state !== 'running';
+      stopTrace(trace, 'caller');
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_trace, 'succeeded', null, {
+        sessionId: trace.sessionId, runId: trace.runId, reason: 'trace-stop', stage: 'stop',
+      });
+      return debugOk({ action: 'stop', alreadyStopped, ...traceStatusValue(trace) });
+    }
+    if (action === 'read') {
+      const after = Number.isInteger(params.after) ? params.after : 0;
+      if (after < 0) return debugError('invalid_argument', 'after 必须是非负整数', { stage: 'validate', details: { reason: 'cursor-invalid' } });
+      const limit = Number.isInteger(params.limit) ? params.limit : 128;
+      if (limit < 1 || limit > DEBUG_LIMITS.maxTraceRead) return debugError('invalid_argument', `limit 必须是 1–${DEBUG_LIMITS.maxTraceRead}`, { stage: 'validate', details: { reason: 'limit-invalid' } });
+      const from = trace.events.length > 0 ? trace.events[0].seq : trace.nextSeq + 1;
+      const to = trace.events.length > 0 ? trace.events[trace.events.length - 1].seq : trace.nextSeq;
+      const events = trace.events.filter((event) => event.seq > after).slice(0, limit);
+      const gaps = after < from - 1
+        ? [{ from: after + 1, to: from - 1, reason: 'buffer-overwrite' }]
+        : [];
+      return debugOk({
+        action: 'read',
+        traceId,
+        state: trace.state,
+        events: events.map((event) => ({ ...event })),
+        nextCursor: events.length > 0 ? events[events.length - 1].seq + 1 : Math.max(after, trace.nextSeq + 1),
+        retainedRange: { from, to },
+        gaps,
+        lost: { bufferOverwrite: trace.overwritten, sourceLost: trace.sourceLost === true ? true : 'unknown', filtered: trace.filtered },
+      });
+    }
+    return debugError('invalid_argument', `未知 trace 动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
+  }
+
+  /* ───────────────────────── debug_experiment ───────────────────────── */
+
+  function planValue(plan) {
+    return {
+      planId: plan.planId,
+      state: plan.state,
+      fingerprint: plan.fingerprint,
+      createdAt: plan.createdAt,
+      expiresAt: plan.expiresAt,
+      sessionId: plan.sessionId,
+      generation: plan.generation,
+      runId: plan.runId,
+      normalized: plan.normalized,
+      expectedInterventions: plan.expectedInterventions,
+      triggerSource: plan.normalized.trigger.source,
+      missingConditions: plan.missingConditions,
+      grant: plan.grant,
+    };
+  }
+
+  function planExpired(plan) {
+    return now() > plan.expiresAt;
+  }
+
+  async function actionExperimentPlan(ctx, params, scope) {
+    const allowed = ['sessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const found = recordOf(params, scope);
+    if (found.failure !== undefined) return found.failure;
+    const record = found.record;
+    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (!active) return disabledFailure();
+    const trigger = isPlainObject(params.trigger) ? params.trigger : null;
+    if (trigger === null || typeof trigger.source !== 'string' || typeof trigger.streamRef !== 'string') {
+      return debugError('invalid_argument', 'trigger 需要 source/streamRef', { stage: 'validate', details: { reason: 'trigger-shape' } });
+    }
+    if (trigger.source !== 'serial_event') {
+      return debugError('unsupported', `实验触发源 ${trigger.source} 不可用`, { stage: 'preflight', details: { reason: 'trigger-source-unavailable', supported: ['serial_event'] } });
+    }
+    if (typeof trigger.contains !== 'string' || trigger.contains === '' || trigger.contains.length > 128) {
+      return debugError('invalid_argument', 'trigger.contains 必须是 1–128 字符', { stage: 'validate', details: { reason: 'trigger-contains' } });
+    }
+    const collect = Array.isArray(params.collect) ? params.collect : null;
+    if (collect === null || collect.length === 0) {
+      return debugError('invalid_argument', 'collect 必须是非空数组', { stage: 'validate', details: { reason: 'collect-required' } });
+    }
+    for (const item of collect) {
+      if (!isPlainObject(item) || typeof item.kind !== 'string') {
+        return debugError('invalid_argument', 'collect 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'collect-shape' } });
+      }
+      if (item.kind === 'event_interval_ms') continue;
+      if (item.kind === 'capture' || item.kind === 'snapshot') {
+        const grant = grantOf(params.grantRef, { projectKey: scope.projectKey, deviceId: record.deviceId, action: 'capture' });
+        if (grant === null) {
+          recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_experiment, 'blocked', 'permission_denied', {
+            sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+            reason: 'capture-not-authorized', stage: 'authorize',
+          });
+          return debugError('permission_denied', '实验夹带 capture/snapshot 需要覆盖 capture 的 grantRef', {
+            stage: 'authorize',
+            executed: false,
+            details: { reason: 'capture-not-authorized', kind: item.kind },
+          });
+        }
+        continue;
+      }
+      return debugError('unsupported', `不支持的采集项 ${item.kind}；不允许任意脚本或递归实验`, {
+        stage: 'preflight', executed: false, details: { reason: 'collect-kind-unsupported', kind: item.kind },
+      });
+    }
+    const compare = isPlainObject(params.compare) ? params.compare : null;
+    if (compare === null || compare.metric !== 'event_interval_ms'
+      || !['gt', 'gte', 'lt', 'lte', 'eq'].includes(compare.op)
+      || !Number.isFinite(compare.threshold)) {
+      return debugError('invalid_argument', 'compare 需要 metric:event_interval_ms、op 与数值 threshold', { stage: 'validate', details: { reason: 'compare-shape' } });
+    }
+    const repeat = Number.isInteger(params.repeat) ? params.repeat : 5;
+    if (repeat < 1 || repeat > 100) return debugError('invalid_argument', 'repeat 必须是 1–100', { stage: 'validate', details: { reason: 'repeat-range' } });
+    const timeoutMs = Number.isInteger(params.timeoutMs) ? params.timeoutMs : 30_000;
+    if (timeoutMs < 1_000 || timeoutMs > 600_000) return debugError('invalid_argument', 'timeoutMs 必须是 1000–600000', { stage: 'validate', details: { reason: 'timeout-range' } });
+    const onGap = params.onGap ?? 'invalidate';
+    if (!['invalidate', 'fail'].includes(onGap)) return debugError('invalid_argument', 'onGap 必须是 invalidate / fail', { stage: 'validate', details: { reason: 'on-gap-invalid' } });
+    const missingConditions = [];
+    if (serial === null || typeof serial.listSessions !== 'function') {
+      missingConditions.push('serial-event-source-unavailable');
+    } else {
+      const streams = serial.listSessions({ scope }) ?? [];
+      if (!streams.some((entry) => entry.id === trigger.streamRef)) missingConditions.push('streamRef-not-found');
+    }
+    const normalized = {
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      runId: record.runId,
+      trigger: { source: trigger.source, streamRef: trigger.streamRef, contains: trigger.contains },
+      collect: collect.map((item) => ({ ...item })),
+      compare: { metric: 'event_interval_ms', op: compare.op, threshold: compare.threshold },
+      repeat,
+      requiredEvents: repeat + 1,
+      timeoutMs,
+      onGap,
+      noRecursive: true,
+      noArbitraryScript: true,
+    };
+    const fingerprint = createHash('sha256').update(canonicalJson(normalized)).digest('hex');
+    const plan = {
+      planId: `plan-${++planSequence}`,
+      projectKey: scope.projectKey,
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      runId: record.runId,
+      normalized,
+      fingerprint,
+      state: 'planned',
+      createdAt: now(),
+      expiresAt: now() + DEBUG_LIMITS.planTtlMs,
+      expectedInterventions: collect.some((item) => item.kind === 'capture') ? ['capture'] : [],
+      missingConditions,
+      grant: params.grantRef === undefined ? null : { checked: true },
+      ctx: { kind: identityOf(ctx).kind, actor: identityOf(ctx).actor },
+    };
+    plans.set(plan.planId, plan);
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_experiment, 'succeeded', null, {
+      sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+      reason: 'experiment-plan', stage: 'plan',
+    });
+    return debugOk({ action: 'plan', ...planValue(plan) });
+  }
+
+  async function actionExperiment(ctx, params, scope) {
+    const action = params.action;
+    if (action === 'plan') return actionExperimentPlan(ctx, params, scope);
+    const allowed = action === 'start'
+      ? ['planId', 'sessionId', 'generation', 'grantRef']
+      : action === 'result'
+        ? ['experimentId', 'planId']
+        : ['planId', 'experimentId'];
+    const unknown = unknownKeyProblem(params, allowed);
+    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const planId = textOf(params.planId ?? params.experimentId);
+    if (planId === null) return debugError('invalid_argument', `${action} 需要 planId/experimentId`, { stage: 'validate', details: { reason: 'plan-id-required' } });
+    const plan = plans.get(planId) ?? null;
+    if (plan === null) return debugError('expired', `没有计划 ${planId}`, { stage: 'validate', details: { reason: 'plan-not-found' } });
+    if (plan.projectKey !== scope.projectKey) return debugError('permission_denied', '计划不属于当前项目', { stage: 'authorize', details: { reason: 'plan-project-mismatch' } });
+    if (planExpired(plan)) {
+      plan.state = 'expired';
+      return debugError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
+    }
+    if (action === 'cancel') {
+      const already = plan.state === 'cancelled';
+      plan.state = 'cancelled';
+      plan.cancelledAt = now();
+      return debugOk({
+        action: 'cancel', planId, state: 'cancelled', terminal: true, cleaning: false,
+        alreadyCancelled: already, noNextRound: true,
+      });
+    }
+    if (action === 'status') {
+      return debugOk({
+        action: 'status', ...planValue(plan),
+        progress: { triggered: 0, validSamples: 0, invalidSamples: 0, remainingBudget: plan.normalized.timeoutMs },
+        cleaning: false,
+      });
+    }
+    if (action === 'result') {
+      return debugError('unsupported', '实验尚未运行，不能给出结果', {
+        stage: 'preflight', executed: false, reference: planId,
+        details: { reason: 'experiment-not-run', noSamples: true },
+      });
+    }
+    // start：所有校验（权限、代次、能力、计划有效期）都在触碰硬件前完成；真实运行
+    // 留给后续单元，本单元明确 unsupported，不产生假样本。
+    if (!active) return disabledFailure();
+    if (!sessions.has(plan.normalized.sessionId)) {
+      return debugError('stale_session', '计划绑定的会话已关闭', {
+        stage: 'validate', executed: false, details: { reason: 'session-closed' },
+      });
+    }
+    if (plan.normalized.sessionId !== textOf(params.sessionId) || plan.normalized.generation !== params.generation) {
+      return debugError('stale_session', '计划绑定的会话/代次与本次 start 不一致', {
+        stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' },
+      });
+    }
+    const grant = grantOf(params.grantRef, { projectKey: scope.projectKey, deviceId: recordDeviceOf(plan), action: 'capture' });
+    if (plan.expectedInterventions.includes('capture') && grant === null) {
+      return debugError('permission_denied', '计划含 capture，start 需要覆盖 capture 的 grantRef', {
+        stage: 'authorize', executed: false, details: { reason: 'capture-not-authorized' },
+      });
+    }
+    // 运行器未实现：计划保持 planned，不得假装已武装。
+    return debugError('unsupported', '实验运行器尚未实现；已校验计划与授权，未触碰硬件', {
+      stage: 'preflight',
+      executed: false,
+      reference: planId,
+      details: { reason: 'experiment-runtime-not-implemented' },
+      next: 'experiment runtime will be delivered in a later unit',
+      action: 'start',
+      planId,
+      state: plan.state,
+      fingerprint: plan.fingerprint,
+    });
+  }
+
+  function recordDeviceOf(plan) {
+    const record = sessions.get(plan.sessionId) ?? closedSessions.get(plan.sessionId) ?? null;
+    return record?.deviceId ?? null;
+  }
+
+  /* ───────────────────────── 入口 ───────────────────────── */
+
+  /**
+   * 五工具的唯一入口。`action` 是 debug.* 动作名；`params.action` 是工具内动作。
+   * 所有动作先过项目作用域与动作词表，再触碰任何资源。
+   */
+  async function command({ ctx, action, params } = {}) {
+    const source = isPlainObject(params) ? params : {};
+    const toolEntry = Object.entries(DEBUG_TOOL_ACTIONS).find(([, value]) => value === action) ?? null;
+    if (toolEntry === null) {
+      return debugError('invalid_argument', `未知调试动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unknown' } });
+    }
+    const [toolName] = toolEntry;
+    const verb = textOf(source.action);
+    if (verb === null || !DEBUG_ACTIONS[toolName].includes(verb)) {
+      return debugError('invalid_argument', `${toolName} 的动作必须是 ${DEBUG_ACTIONS[toolName].join(' / ')} 之一`, {
+        stage: 'validate',
+        details: { reason: 'tool-action-invalid', action: source.action ?? null },
+      });
+    }
+    const scoped = scopeOf(ctx, source);
+    if (scoped.failure !== undefined) {
+      recordAudit(ctx, action, 'blocked', scoped.failure.error.code, { reason: 'scope-mismatch', stage: 'authorize' });
+      return scoped.failure;
+    }
+    try {
+      switch (toolName) {
+        case 'debug_session':
+          if (verb === 'probes') return await actionProbes(ctx, source, scoped.scope);
+          if (verb === 'open') return await actionOpen(ctx, source, scoped.scope);
+          if (verb === 'state') return await actionState(ctx, source, scoped.scope);
+          if (verb === 'capabilities') return await actionCapabilities(ctx, source, scoped.scope);
+          return await actionClose(ctx, source, scoped.scope);
+        case 'debug_inspect':
+          return await actionInspectRead(ctx, source, scoped.scope);
+        case 'debug_control':
+          if (verb === 'plan') return actionControlPlan(ctx, source, scoped.scope);
+          if (verb === 'capture') return await actionCapture(ctx, source, scoped.scope);
+          if (verb === 'halt') return await actionHalt(ctx, source, scoped.scope);
+          if (verb === 'resume') return await actionResume(ctx, source, scoped.scope);
+          return approvalAction(ctx, source, verb, scoped.scope);
+        case 'debug_trace':
+          return await actionTrace(ctx, source, scoped.scope);
+        default:
+          return await actionExperiment(ctx, source, scoped.scope);
+      }
+    } catch (error) {
+      recordAudit(ctx, action, 'failed', 'state_unknown', { reason: 'unhandled', stage: 'operation' });
+      return debugError('state_unknown', `调试服务内部异常：${error?.message ?? error}`, {
+        stage: 'operation',
+        executed: true,
+        details: { reason: 'unhandled', cause: error instanceof Error ? error.name : 'unknown' },
+      });
+    }
+  }
+
+  /**
+   * 窗口同源摘要：只读本服务最近操作的 operation id/动作/阶段/会话，交给既有
+   * `devices.state.recent.feedback` 显示；不新增调试卡/DOM/第二条日志。
+   */
+  function feedbackFor({ projectKey, deviceId, now: at } = {}) {
+    if (typeof projectKey !== 'string' || projectKey.trim() === ''
+      || typeof deviceId !== 'string' || deviceId.trim() === '') return null;
+    let latest = null;
+    for (const record of [...sessions.values(), ...closedSessions.values()]) {
+      if (record.projectKey !== projectKey || record.deviceId !== deviceId) continue;
+      if (latest === null || (record.lastAt ?? record.openedAt) > (latest.lastAt ?? latest.openedAt)) latest = record;
+    }
+    if (latest === null) return null;
+    const operationId = latest.lastOperationId ?? null;
+    const action = latest.lastAction ?? 'debug.session.open';
+    const phase = latest.lastPhase ?? latest.session.state;
+    return {
+      text: `[dbg] op=${operationId ?? '-'} · action=${action} · phase=${phase} · session=${latest.session.sessionId} · source=real`,
+      hostTime: Number.isInteger(at) ? at : now(),
+      source: 'debug',
+      sessionId: latest.session.sessionId,
+      operationId,
+      phase,
+      step: 1,
+      steps: 1,
+      simulated: false,
+    };
+  }
+
+  function stats() {
+    const traceList = [...traces.values()];
+    return {
+      enabled: active,
+      gate: active ? 'enabled' : (gateProblem ?? 'enabled=false'),
+      sessions: sessions.size,
+      closedSessions: closedSessions.size,
+      snapshots: snapshots.size,
+      traces: traceList.filter((trace) => trace.state === 'running').length,
+      totalTraces: traceList.length,
+      plans: plans.size,
+      timers: traceList.reduce((total, trace) => total + (trace.timer === null ? 0 : 1), 0),
+      requests: requestCache.size,
+      grants: grantTable.length,
+    };
+  }
+
+  async function dispose() {
+    for (const trace of traces.values()) stopTrace(trace, 'host-shutdown');
+    for (const plan of plans.values()) {
+      if (plan.state === 'planned' || plan.state === 'armed') plan.state = 'cancelled';
+    }
+    const records = [...sessions.values()];
+    sessions.clear();
+    for (const record of records) {
+      try {
+        await record.session.close({ reason: 'host-shutdown' });
+        devices.completeRun({ scope: record.scope, runId: record.runId, outcome: 'unknown', endedAt: now() });
+      } catch {
+        // 主机收尾尽力而为；隔离态/未知状态不回写成 idle。
+      }
+    }
+  }
+
+  return Object.freeze({ command, feedbackFor, stats, dispose });
+}
+
+/** 供测试直接验证样本口径（A6 的纯计算部分）。 */
+export { summarizeExperiment };

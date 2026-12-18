@@ -41,7 +41,7 @@ test('D4 dev MCP: 门禁、动作名与产品公开面分离', () => {
     ['open', 'state', 'read', 'cancel', 'close', 'run', 'stats'],
   );
   assert.deepEqual([...DEV_MCP_OPENOCD_TOOL.inputSchema.required], ['projectKey', 'command']);
-  assert.equal(TOOL_NAMES.includes(DEV_MCP_TOOL_NAME), false, '不在产品 12 工具里');
-  assert.equal(TOOLS.length, 12);
+  assert.equal(TOOL_NAMES.includes(DEV_MCP_TOOL_NAME), false, '不在产品 17 工具里');
+  assert.equal(TOOLS.length, 17);
   assert.equal(ACTION_LIST.length, 41);
 });

@@ -1,0 +1,155 @@
+{
+  "tools": 17,
+  "names": [
+    "serial_status",
+    "serial_list",
+    "serial_open",
+    "serial_write",
+    "serial_read",
+    "serial_close",
+    "ssh_open",
+    "ssh_exec",
+    "ssh_close",
+    "serial_flash",
+    "serial_wait",
+    "serial_raw_read",
+    "debug_session",
+    "debug_inspect",
+    "debug_control",
+    "debug_trace",
+    "debug_experiment"
+  ],
+  "limitBytes": 12288,
+  "baselineBytes": 11791,
+  "totalBytes": 12193,
+  "marginBytes": 95,
+  "deltaFromBaseline": 402,
+  "longestDescription": {
+    "name": "debug_experiment",
+    "descriptionChars": 684,
+    "descriptionBytes": 686,
+    "schemaBytes": 594,
+    "totalBytes": 1280
+  },
+  "rows": [
+    {
+      "name": "serial_status",
+      "descriptionChars": 120,
+      "descriptionBytes": 122,
+      "schemaBytes": 141,
+      "totalBytes": 263
+    },
+    {
+      "name": "serial_list",
+      "descriptionChars": 104,
+      "descriptionBytes": 106,
+      "schemaBytes": 139,
+      "totalBytes": 245
+    },
+    {
+      "name": "serial_open",
+      "descriptionChars": 240,
+      "descriptionBytes": 242,
+      "schemaBytes": 459,
+      "totalBytes": 701
+    },
+    {
+      "name": "serial_write",
+      "descriptionChars": 156,
+      "descriptionBytes": 158,
+      "schemaBytes": 220,
+      "totalBytes": 378
+    },
+    {
+      "name": "serial_read",
+      "descriptionChars": 226,
+      "descriptionBytes": 228,
+      "schemaBytes": 394,
+      "totalBytes": 622
+    },
+    {
+      "name": "serial_close",
+      "descriptionChars": 120,
+      "descriptionBytes": 122,
+      "schemaBytes": 184,
+      "totalBytes": 306
+    },
+    {
+      "name": "ssh_open",
+      "descriptionChars": 156,
+      "descriptionBytes": 158,
+      "schemaBytes": 291,
+      "totalBytes": 449
+    },
+    {
+      "name": "ssh_exec",
+      "descriptionChars": 183,
+      "descriptionBytes": 185,
+      "schemaBytes": 253,
+      "totalBytes": 438
+    },
+    {
+      "name": "ssh_close",
+      "descriptionChars": 100,
+      "descriptionBytes": 102,
+      "schemaBytes": 181,
+      "totalBytes": 283
+    },
+    {
+      "name": "serial_flash",
+      "descriptionChars": 453,
+      "descriptionBytes": 455,
+      "schemaBytes": 571,
+      "totalBytes": 1026
+    },
+    {
+      "name": "serial_wait",
+      "descriptionChars": 522,
+      "descriptionBytes": 524,
+      "schemaBytes": 423,
+      "totalBytes": 947
+    },
+    {
+      "name": "serial_raw_read",
+      "descriptionChars": 350,
+      "descriptionBytes": 352,
+      "schemaBytes": 392,
+      "totalBytes": 744
+    },
+    {
+      "name": "debug_session",
+      "descriptionChars": 485,
+      "descriptionBytes": 487,
+      "schemaBytes": 557,
+      "totalBytes": 1044
+    },
+    {
+      "name": "debug_inspect",
+      "descriptionChars": 468,
+      "descriptionBytes": 470,
+      "schemaBytes": 353,
+      "totalBytes": 823
+    },
+    {
+      "name": "debug_control",
+      "descriptionChars": 616,
+      "descriptionBytes": 618,
+      "schemaBytes": 825,
+      "totalBytes": 1443
+    },
+    {
+      "name": "debug_trace",
+      "descriptionChars": 601,
+      "descriptionBytes": 603,
+      "schemaBytes": 580,
+      "totalBytes": 1183
+    },
+    {
+      "name": "debug_experiment",
+      "descriptionChars": 684,
+      "descriptionBytes": 686,
+      "schemaBytes": 594,
+      "totalBytes": 1280
+    }
+  ]
+}

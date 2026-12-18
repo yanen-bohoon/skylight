@@ -26,6 +26,7 @@ import {
   deadlineExceededResult,
   failure,
 } from './operation-result.js';
+import { memoryRangeProblem } from './debug-tools-contract.js';
 
 export const DEBUG_OPENOCD_SOURCE = 'openocd';
 export const DEBUG_OPENOCD_BOARD_CONFIG = 'board/esp32s3-builtin.cfg';
@@ -128,6 +129,21 @@ function parseRegister(raw, name) {
   const text = String(raw ?? '');
   const value = /0x[0-9a-fA-F]+/.exec(text)?.[0] ?? null;
   return value === null ? null : { name, value: value.toLowerCase(), raw: text.slice(0, 128) };
+}
+
+/** `target-state` 的三种合法读数；其它文本一律 unknown，不猜。 */
+function parseTargetState(raw) {
+  const text = String(raw ?? '').trim().toLowerCase();
+  if (/\bhalted\b|\bstopped\b/.test(text)) return 'halted';
+  if (/\brunning\b|\bresumed\b/.test(text)) return 'running';
+  return 'unknown';
+}
+
+/** 读内存的回包按 0x 词法拆；长度不合约按畸形处理，交给调用方报 unknown。 */
+function parseMemoryWords(raw, expectedBytes) {
+  const words = [...String(raw ?? '').matchAll(/0x[0-9a-fA-F]+/g)].map((match) => match[0].toLowerCase());
+  if (words.length * 4 < expectedBytes) return null;
+  return words;
 }
 
 /**
@@ -924,6 +940,399 @@ export function createOpenOcdAdapter({
     return { ok: true, value: { targets: list, cpu0Reachable: true } };
   }
 
+  /** 目标状态查询；读不到就回 unknown，绝不把“没读到”当成 running。 */
+  async function targetStateOf({ operationId, signal, timeoutMs }) {
+    const reply = await sendCommand(`target-state ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
+    if (reply.ok !== true) {
+      return { ok: false, state: 'unknown', reply };
+    }
+    return { ok: true, state: parseTargetState(reply.value), reply };
+  }
+
+  function coreEvidence(state, extra = {}) {
+    return {
+      core: 0,
+      target: DEBUG_OPENOCD_CPU0,
+      state,
+      source: DEBUG_OPENOCD_SOURCE,
+      ...extra,
+    };
+  }
+
+  async function stateImpl({ operationId, signal, timeoutMs }) {
+    const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
+    if (targets.ok !== true) return targets;
+    const list = String(targets.value ?? '').trim().split(/\s+/).filter(Boolean);
+    if (!list.includes(DEBUG_OPENOCD_CPU0)) {
+      return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
+        details: { reason: 'cpu0-target-missing', targets: list },
+      });
+    }
+    const current = await targetStateOf({ operationId, signal, timeoutMs });
+    if (current.ok !== true) return current.reply;
+    return {
+      ok: true,
+      value: {
+        source: DEBUG_OPENOCD_SOURCE,
+        cores: [
+          coreEvidence(current.state, current.state === 'unknown' ? { reason: 'target-state-unreadable' } : {}),
+          coreEvidence('unknown', {
+            core: 1,
+            target: 'esp32s3.cpu1',
+            reason: evidence.cpu1Examination === 'failed' ? 'examination-failed' : 'not-examined',
+          }),
+        ],
+        targetStateUnknown,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  /** 有界读一段内存；只读适配器，不 halt、不 resume。 */
+  async function readMemoryBlock({ address, length, operationId, signal, timeoutMs }) {
+    const reply = await sendCommand(`read-memory ${address} ${length}`, { operationId, signal, timeoutMs });
+    if (reply.ok !== true) return { ok: false, failure: reply };
+    const words = parseMemoryWords(reply.value, length);
+    if (words === null) {
+      return {
+        ok: false,
+        failure: failure('device/outcome-unknown', `OpenOCD 返回的内存块 ${address} 长度不足`, {
+          details: { reason: 'memory-malformed', address, length, raw: String(reply.value ?? '').slice(0, 128) },
+        }),
+      };
+    }
+    return { ok: true, block: { kind: 'memory', address, length, endian: 'little', values: words } };
+  }
+
+  /**
+   * v2.0 §4.2 的本地采集序列：预检 → 记录原状态 → 只在确认运行且允许干预时 halt →
+   * 按预算采集 → 只恢复本次暂停的核 → 读回核实。整个序列在适配器内部队列里一次跑完，
+   * 中间不给第二条控制命令插队。
+   */
+  async function captureImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const core = Number.isInteger(params.core) ? params.core : 0;
+    if (core !== 0) {
+      return failure('device/unsupported', `只支持 CPU0 采集，收到 core=${core}`, {
+        details: { reason: 'core-not-supported', core, stage: 'preflight' },
+      });
+    }
+    if (params.resume !== undefined && params.resume !== 'if_running') {
+      return failure('session/validation-failed', `不支持的 resume 策略 ${String(params.resume)}`, {
+        details: { reason: 'resume-policy-unsupported', stage: 'preflight' },
+      });
+    }
+    const pauseBudgetMs = Number.isInteger(params.pauseBudgetMs) ? params.pauseBudgetMs : 1500;
+    const startedAt = now();
+    const deadline = startedAt + Math.max(50, pauseBudgetMs);
+
+    // ① 预检：原状态读不到就拒绝自动暂停；这是 v2.0 “原状态未知不得自动恢复”的起点。
+    const beforeState = await targetStateOf({ operationId, signal, timeoutMs });
+    if (beforeState.ok !== true) {
+      return {
+        ...beforeState.reply,
+        error: {
+          ...beforeState.reply.error,
+          details: {
+            ...(beforeState.reply.error?.details ?? {}),
+            stage: 'precheck',
+            capture: 'not_started',
+            before: 'unknown',
+            after: 'unknown',
+            restore: 'unknown',
+          },
+        },
+      };
+    }
+    const before = beforeState.state;
+    if (before === 'unknown') {
+      return failure('device/outcome-unknown', '目标原状态未知，拒绝自动暂停', {
+        details: { reason: 'state-unknown', stage: 'precheck', capture: 'not_started', before, after: before, restore: 'unknown' },
+      });
+    }
+
+    // ② 只在确认运行且调用方允许干预时 halt；原来已停只读，不改归属。
+    let haltedByUs = false;
+    let haltAt = null;
+    if (before === 'running') {
+      const halt = await sendCommand('halt', { operationId, signal, timeoutMs });
+      if (halt.ok !== true) {
+        targetStateUnknown = true;
+        return {
+          ...halt,
+          error: {
+            ...halt.error,
+            details: {
+              ...(halt.error?.details ?? {}),
+              stage: 'halt',
+              capture: 'not_started',
+              before,
+              after: 'unknown',
+              restore: 'unknown',
+              reason: halt.error?.details?.reason ?? 'halt-failed',
+            },
+          },
+        };
+      }
+      haltedByUs = true;
+      haltAt = now();
+    }
+
+    // ③ 按预算采集：必需项失败保留首错，可选缺失只记 missing。
+    const data = { registers: {}, memory: [], stack: null, missing: [] };
+    let firstError = null;
+    let budgetExhausted = false;
+    const registerNames = Array.isArray(params.registers) && params.registers.length > 0
+      ? params.registers
+      : ['pc', 'ps', 'a1'];
+    for (const name of registerNames) {
+      if (now() > deadline) { budgetExhausted = true; break; }
+      const reply = await sendCommand(`reg ${name}`, { operationId, signal, timeoutMs });
+      if (reply.ok !== true) {
+        if (firstError === null) firstError = reply;
+        data.missing.push({ kind: 'register', name, reason: reply.error?.details?.reason ?? 'read-failed' });
+        continue;
+      }
+      const parsed = parseRegister(reply.value, name);
+      if (parsed === null) {
+        if (firstError === null) {
+          firstError = failure('device/outcome-unknown', `OpenOCD 返回的 ${name} 无法解析`, {
+            details: { reason: 'register-malformed', register: name, raw: String(reply.value ?? '').slice(0, 128) },
+          });
+        }
+        data.missing.push({ kind: 'register', name, reason: 'register-malformed' });
+        continue;
+      }
+      data.registers[name] = parsed.value;
+    }
+    for (const block of Array.isArray(params.memory) ? params.memory : []) {
+      if (now() > deadline) { budgetExhausted = true; break; }
+      const read = await readMemoryBlock({
+        address: block.address,
+        length: block.length,
+        operationId,
+        signal,
+        timeoutMs,
+      });
+      if (read.ok !== true) {
+        if (firstError === null) firstError = read.failure;
+        data.missing.push({ kind: 'memory', address: block.address, length: block.length, reason: read.failure?.error?.details?.reason ?? 'read-failed' });
+        continue;
+      }
+      data.memory.push(read.block);
+    }
+    if (Number.isInteger(params.stackDepth) && params.stackDepth > 0) {
+      const sp = data.registers.sp ?? data.registers.a1 ?? null;
+      if (sp === null) {
+        data.missing.push({ kind: 'stack', reason: 'stack-pointer-not-captured' });
+      } else if (now() <= deadline) {
+        const length = Math.min(256, params.stackDepth * 4);
+        const unsafe = memoryRangeProblem(sp, length);
+        if (unsafe !== null) {
+          data.missing.push({ kind: 'stack', reason: 'unsafe-stack-pointer', detail: unsafe });
+        } else {
+          const stack = await readMemoryBlock({ address: sp, length, operationId, signal, timeoutMs });
+          if (stack.ok === true) {
+            data.stack = { pointer: sp, depth: Math.floor(length / 4), endian: 'little', words: stack.block.values };
+          } else {
+            if (firstError === null) firstError = stack.failure;
+            data.missing.push({ kind: 'stack', reason: stack.failure?.error?.details?.reason ?? 'read-failed' });
+          }
+        }
+      } else {
+        budgetExhausted = true;
+      }
+    }
+    data.budgetExhausted = budgetExhausted;
+    data.elapsedMs = now() - startedAt;
+
+    // ④ 清理路径：只恢复本次确实暂停的核；取消/读失败也执行。恢复后读回核实。
+    let after = before;
+    let restore = 'not_needed';
+    if (haltedByUs) {
+      const resume = await sendCommand('resume', {
+        operationId,
+        signal: signal?.aborted === true ? null : signal,
+        timeoutMs: signal?.aborted === true
+          ? Math.min(1_000, requestTimeoutMs)
+          : Math.max(500, Math.min(timeoutMs ?? requestTimeoutMs, requestTimeoutMs)),
+      });
+      if (resume.ok !== true) {
+        targetStateUnknown = true;
+        after = 'unknown';
+        restore = 'unverified';
+        if (firstError === null) firstError = resume;
+      } else {
+        const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
+        if (verify.ok === true && verify.state === 'running') {
+          after = 'running';
+          restore = 'resumed';
+        } else {
+          targetStateUnknown = true;
+          after = 'unknown';
+          restore = 'unverified';
+          if (firstError === null) {
+            firstError = failure('device/outcome-unknown', 'OpenOCD resume 后未能读回 running', {
+              details: { reason: 'resume-unconfirmed' },
+            });
+          }
+        }
+      }
+    } else {
+      after = before;
+      restore = 'not_needed';
+    }
+    const haltDurationMs = haltAt === null ? 0 : Math.max(0, now() - haltAt);
+    const evidenceValue = {
+      core,
+      before,
+      after,
+      haltedByUs,
+      restore,
+      haltDurationMs,
+      capture: data,
+      consistency: {
+        capturedWhileHalted: haltedByUs || before === 'halted',
+        dmaOrOtherCoreMayWrite: true,
+        note: 'CPU0 halt does not stop DMA or CPU1; snapshot consistency is limited to the captured moment',
+      },
+      ...typeof operationId === 'string' ? { operationId } : {},
+    };
+
+    // ⑤ 采集成功与恢复成功是两个独立事实：恢复未确认必须顶层可见。
+    if (firstError !== null) {
+      const restoreFailed = restore === 'unverified';
+      return {
+        ...firstError,
+        error: {
+          ...firstError.error,
+          code: restoreFailed ? 'device/outcome-unknown' : firstError.error?.code,
+          details: {
+            ...(firstError.error?.details ?? {}),
+            stage: restoreFailed ? 'verify_resume' : 'capture',
+            captureStatus: restoreFailed ? 'complete' : 'failed',
+            ...evidenceValue,
+            restoreFailed,
+          },
+        },
+      };
+    }
+    return { ok: true, value: evidenceValue };
+  }
+
+  /** 实时读：只在确认已停的核上执行；运行核返回 needs-halt，不隐式暂停。 */
+  async function liveReadImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const state = await targetStateOf({ operationId, signal, timeoutMs });
+    if (state.ok !== true) return state.reply;
+    if (state.state !== 'halted') {
+      return failure('device/unsupported', '目标未确认停止，实时读拒绝隐式暂停', {
+        details: {
+          reason: state.state === 'running' ? 'needs-halt' : 'state-unknown',
+          stage: 'precheck',
+          before: state.state,
+        },
+      });
+    }
+    const data = { registers: {}, memory: [], stack: null, missing: [] };
+    let firstError = null;
+    for (const name of Array.isArray(params.registers) ? params.registers : []) {
+      const reply = await sendCommand(`reg ${name}`, { operationId, signal, timeoutMs });
+      if (reply.ok !== true) {
+        if (firstError === null) firstError = reply;
+        data.missing.push({ kind: 'register', name, reason: reply.error?.details?.reason ?? 'read-failed' });
+        continue;
+      }
+      const parsed = parseRegister(reply.value, name);
+      if (parsed === null) {
+        if (firstError === null) {
+          firstError = failure('device/outcome-unknown', `OpenOCD 返回的 ${name} 无法解析`, {
+            details: { reason: 'register-malformed', register: name },
+          });
+        }
+        data.missing.push({ kind: 'register', name, reason: 'register-malformed' });
+        continue;
+      }
+      data.registers[name] = parsed.value;
+    }
+    for (const block of Array.isArray(params.memory) ? params.memory : []) {
+      const read = await readMemoryBlock({ address: block.address, length: block.length, operationId, signal, timeoutMs });
+      if (read.ok !== true) {
+        if (firstError === null) firstError = read.failure;
+        data.missing.push({ kind: 'memory', address: block.address, length: block.length, reason: read.failure?.error?.details?.reason ?? 'read-failed' });
+        continue;
+      }
+      data.memory.push(read.block);
+    }
+    const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
+    if (verify.ok !== true || verify.state !== 'halted') {
+      return failure('device/outcome-unknown', '实时读期间目标状态发生变化', {
+        details: { reason: 'stale-stop', stage: 'verify_read', after: verify.ok === true ? verify.state : 'unknown', data },
+      });
+    }
+    if (firstError !== null) {
+      return {
+        ...firstError,
+        error: {
+          ...firstError.error,
+          details: { ...(firstError.error?.details ?? {}), stage: 'capture', capture: data },
+        },
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        core: 0,
+        state: 'halted',
+        capture: data,
+        consistency: { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  /** 手动 halt：只改执行状态，不生成 snapshot；调用方负责 stopId 归属。 */
+  async function haltImpl({ operationId, signal, timeoutMs }) {
+    const state = await targetStateOf({ operationId, signal, timeoutMs });
+    if (state.ok !== true) return state.reply;
+    if (state.state === 'halted') return { ok: true, value: { changed: false, alreadyHalted: true, state: 'halted' } };
+    if (state.state !== 'running') {
+      return failure('device/outcome-unknown', '目标状态未知，拒绝 halt', {
+        details: { reason: 'state-unknown', stage: 'precheck', state: state.state },
+      });
+    }
+    const halt = await sendCommand('halt', { operationId, signal, timeoutMs });
+    if (halt.ok !== true) {
+      targetStateUnknown = true;
+      return halt;
+    }
+    return { ok: true, value: { changed: true, alreadyHalted: false, state: 'halted' } };
+  }
+
+  /** 手动 resume：先读回，只有确认已停才恢复；原状态未知不盲目恢复。 */
+  async function resumeImpl({ operationId, signal, timeoutMs }) {
+    const state = await targetStateOf({ operationId, signal, timeoutMs });
+    if (state.ok !== true) return state.reply;
+    if (state.state === 'running') return { ok: true, value: { changed: false, alreadyRunning: true, state: 'running' } };
+    if (state.state !== 'halted') {
+      return failure('device/outcome-unknown', '目标状态未知，拒绝 resume', {
+        details: { reason: 'state-unknown', stage: 'precheck', state: state.state },
+      });
+    }
+    const resume = await sendCommand('resume', { operationId, signal, timeoutMs });
+    if (resume.ok !== true) {
+      targetStateUnknown = true;
+      return resume;
+    }
+    const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
+    if (verify.ok !== true || verify.state !== 'running') {
+      targetStateUnknown = true;
+      return failure('device/outcome-unknown', 'resume 后未能读回 running', {
+        details: { reason: 'resume-unconfirmed', stage: 'verify_resume' },
+      });
+    }
+    return { ok: true, value: { changed: true, alreadyRunning: false, state: 'running' } };
+  }
+
+
   async function probeImpl({ operationId, signal, timeoutMs }) {
     const selected = await sendCommand(`targets ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
     if (selected.ok !== true) return selected;
@@ -1051,6 +1460,7 @@ export function createOpenOcdAdapter({
     id = null,
     operationId = null,
     method = '',
+    params = {},
     signal = null,
     timeoutMs = requestTimeoutMs,
   } = {}) {
@@ -1058,7 +1468,8 @@ export function createOpenOcdAdapter({
     const operationIdOf = typeof operationId === 'string' && operationId !== ''
       ? operationId
       : typeof id === 'string' && id !== '' ? id : undefined;
-    if (name !== 'open' && name !== 'status' && name !== 'probe') {
+    const METHODS = ['open', 'status', 'state', 'probe', 'capture', 'live-read', 'halt', 'resume'];
+    if (!METHODS.includes(name)) {
       return Promise.resolve(failure('session/validation-failed', `未知 OpenOCD 调试方法 ${name}`, {
         details: { reason: 'unknown-method', method: name },
       }));
@@ -1075,6 +1486,11 @@ export function createOpenOcdAdapter({
         return failure('device/unsupported', 'OpenOCD 会话尚未打开', { details: { reason: 'session-not-open' } });
       }
       if (name === 'status') return statusImpl({ operationId: operationIdOf, signal, timeoutMs });
+      if (name === 'state') return stateImpl({ operationId: operationIdOf, signal, timeoutMs });
+      if (name === 'capture') return captureImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      if (name === 'live-read') return liveReadImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      if (name === 'halt') return haltImpl({ operationId: operationIdOf, signal, timeoutMs });
+      if (name === 'resume') return resumeImpl({ operationId: operationIdOf, signal, timeoutMs });
       return probeImpl({ operationId: operationIdOf, signal, timeoutMs });
     });
   }

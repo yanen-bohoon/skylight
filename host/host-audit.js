@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ACTION_NAMES } from './protocol.js';
 import { DEVICE_READ_ACTION_NAMES } from './device-read-actions.js';
+import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 import { UNCATEGORIZED_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
 import { originForChannel } from './session-origin.js';
 
@@ -88,6 +89,8 @@ export const INTERNAL_AUDIT_ACTIONS = Object.freeze([
   'runs.create',
   DEVICE_READ_ACTION_NAMES.LIST,
   DEVICE_READ_ACTION_NAMES.STATE,
+  // v2.0 五工具：调试动作也要可追溯（尤其是触碰硬件前被拒绝的 reset/capture）。
+  ...DEBUG_ACTION_LIST,
 ]);
 
 const ALL_AUDIT_ACTIONS = Object.freeze([...HOST_AUDIT_ACTIONS, ...INTERNAL_AUDIT_ACTIONS]);
@@ -131,9 +134,14 @@ export const HOST_AUDIT_DETAIL_KEYS = Object.freeze(['rule', 'usage', 'command',
  * 不含路径或内容。
  */
 export const INTERNAL_AUDIT_DETAIL_KEYS = Object.freeze(['deviceId', 'endpointId', 'runId', 'binding']);
+/** v2.0 五工具的审计明细键：只放不透明 id、核号、阶段与原因，不放参数值/数据内容。 */
+export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze(['snapshotId', 'stopId', 'core', 'stage', 'requestId']);
 
 /** 某个动作能写的 `details` 键：公开动作只有 §6 那 6 个，内部动作再并上批次 1 的 4 个。 */
 function detailKeysFor(action) {
+  if (DEBUG_ACTION_LIST.includes(action)) {
+    return [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS, ...DEBUG_AUDIT_DETAIL_KEYS];
+  }
   return INTERNAL_AUDIT_ACTIONS.includes(action)
     ? [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS]
     : HOST_AUDIT_DETAIL_KEYS;

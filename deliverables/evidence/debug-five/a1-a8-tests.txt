@@ -1,0 +1,22 @@
+
+> @local/skylight@0.4.0 test:debug-five
+> node --test --test-isolation=none test/debug-five-tools.test.mjs
+
+✔ A1: tools/list has five independent debug tools; no sixth universal debug (2.9125ms)
+✔ A1: disabled real debug does not start a process or secretly enable (8.101899ms)
+✔ phase 1: open → state → capture → inspect(snapshot) → close, no hardware on history read (428.350185ms)
+✔ capture restore failure: top-level restore_failed with snapshotId; close does not claim idle (627.032579ms)
+✔ A8: unauthorized reset, experiment capture, wrong core, stale stop, expired plan fail before hardware (144.544894ms)
+✔ A6 math: six events form five intervals; only the third is abnormal; gaps/no samples (1.3228ms)
+✔ trace: real serial_event ring, cursors, overwrite accounting, stop idempotent (137.824896ms)
+✔ capture preconditions: idempotent open, live read needs halt, unknown state refuses auto-halt, manual pause survives close (142.592495ms)
+✔ capture refuses auto-halt when the original state is unknown (136.745295ms)
+✔ A1: real /mcp path lists and calls the five debug tools with an MCP project token (267.277191ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2499.263913

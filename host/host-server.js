@@ -411,11 +411,20 @@ export function createHostServer({
       // 阶段 4：壳专用能力（能力声明 entries: ['shell']）走同一条管线，但只有
       // `dispatchShell` 认得它们；公开 41 动作与 /mcp 仍只走 `dispatch`。名字判断
       // 只是选路，不是授权：令牌/身份/能力检查仍由 dispatchShell 里的分派器执行。
+      // v2.0 五工具同理：`debug.*` 只换一张登记表，仍走同一个 runRequest。
       const shellAction = typeof body?.action === 'string'
         && typeof dispatcher.handlesShell === 'function'
         && dispatcher.handlesShell(body.action) === true
         && typeof dispatcher.dispatchShell === 'function';
-      const run = shellAction ? dispatcher.dispatchShell : dispatcher.dispatch;
+      const debugAction = typeof body?.action === 'string'
+        && typeof dispatcher.handlesDebug === 'function'
+        && dispatcher.handlesDebug(body.action) === true
+        && typeof dispatcher.dispatchDebug === 'function';
+      const run = shellAction
+        ? dispatcher.dispatchShell
+        : debugAction
+          ? dispatcher.dispatchDebug
+          : dispatcher.dispatch;
       const result = await run.call(dispatcher, body, {
         token,
         operationId: operation.operationId,
@@ -477,8 +486,16 @@ export function createHostServer({
       return mcpReply(id, mcpResult(failure(INTERNAL, '动作面尚未装配'), tool.name));
     }
     try {
-      const result = await dispatcher.dispatch(
-        { ...rpcRequest(tool.name, args), client: { kind: 'mcp' } },
+      const request = { ...rpcRequest(tool.name, args), client: { kind: 'mcp' } };
+      // 五个 debug 工具各自映射到独立的 debug.* 动作，走 dispatchDebug 这张登记表；
+      // 仍然是同一个 runRequest（令牌/作用域/身份/操作登记），不是第二套授权。
+      const run = typeof dispatcher.handlesDebug === 'function'
+        && dispatcher.handlesDebug(request.action) === true
+        && typeof dispatcher.dispatchDebug === 'function'
+        ? dispatcher.dispatchDebug
+        : dispatcher.dispatch;
+      const result = await run.call(dispatcher,
+        request,
         {
           token,
           operationId: operation?.operationId,

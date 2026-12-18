@@ -205,6 +205,25 @@ async function executeCommand(inner) {
     await examinedPromise;
     return { ok: true, value: 'esp32s3.cpu0' };
   }
+  if (inner === 'target-state esp32s3.cpu0') {
+    if (mode === 'state-unknown') return { ok: true, value: 'unknown' };
+    return { ok: true, value: halted ? 'halted' : 'running' };
+  }
+  if (inner.startsWith('read-memory ')) {
+    if (!halted) return { ok: false, error: 'Target not halted' };
+    const [, address, lengthText] = /^read-memory (0x[0-9a-fA-F]+) (\d+)$/.exec(inner) ?? [];
+    const length = Number(lengthText);
+    if (address === undefined || !Number.isInteger(length) || length <= 0) {
+      return { ok: false, error: 'invalid read-memory arguments' };
+    }
+    // 合成数据只用于测试夹具：按字返回可预测的地址派生值，不读真实内存。
+    const base = Number.parseInt(address.slice(2), 16);
+    const words = [];
+    for (let offset = 0; offset < length; offset += 4) {
+      words.push(`0x${((base + offset) >>> 0).toString(16).padStart(8, '0')}`);
+    }
+    return { ok: true, value: words.join(' ') };
+  }
   if (inner === 'halt') {
     if (mode === 'hang-halt') return new Promise(() => {});
     if (mode === 'halt-error') return { ok: false, error: 'Target not examined yet' };
