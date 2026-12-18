@@ -27,6 +27,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
+import { TOOLS } from '../../host/mcp-face.js';
+import { ACTION_LIST } from '../../host/protocol.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const OUT = resolve(ROOT, 'deliverables', 'evidence', 'debug-d1');
@@ -152,6 +154,88 @@ async function stopHost(host) {
   return { exit: exited };
 }
 
+/** 隔离 dev MCP：stdio JSON-RPC，只把 dev-only debug 工具转发到真实 Host 的 /rpc。 */
+async function startDevMcp(home) {
+  const child = spawn(process.execPath, [join(ROOT, 'scripts', 'debug-d1', 'dev-mcp-server.mjs')], {
+    cwd: ROOT,
+    env: makeHostEnv(home, { enabled: true }),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const state = { pending: new Map(), exchanges: [], stderr: '', stdout: '', nextId: 0 };
+  let buffer = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    state.stdout = (state.stdout + chunk).slice(-64 * 1024);
+    buffer += chunk;
+    let newline = buffer.indexOf('\n');
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      newline = buffer.indexOf('\n');
+      if (line === '') continue;
+      let message;
+      try { message = JSON.parse(line); } catch { continue; }
+      const pending = state.pending.get(message.id);
+      if (pending === undefined) continue;
+      state.pending.delete(message.id);
+      pending.record.response = message;
+      pending.resolve(message);
+    }
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { state.stderr = (state.stderr + chunk).slice(-64 * 1024); });
+  await new Promise((resolveSpawn, rejectSpawn) => {
+    child.once('spawn', resolveSpawn);
+    child.once('error', rejectSpawn);
+  });
+
+  function send(method, params = {}, { timeoutMs = 120_000 } = {}) {
+    const id = ++state.nextId;
+    const request = { jsonrpc: '2.0', id, method, params };
+    const record = { request, response: null };
+    state.exchanges.push(record);
+    return new Promise((resolveSend, rejectSend) => {
+      const timer = setTimeout(() => {
+        state.pending.delete(id);
+        record.error = 'timeout';
+        rejectSend(new Error(`dev mcp ${method} timed out`));
+      }, timeoutMs);
+      state.pending.set(id, {
+        record,
+        resolve: (message) => { clearTimeout(timer); resolveSend(message); },
+      });
+      child.stdin.write(`${JSON.stringify(request)}\n`);
+      child.stdin.on('error', () => {});
+    });
+  }
+
+  async function callDebug(args) {
+    const message = await send('tools/call', { name: 'debug', arguments: args });
+    const payload = message?.result?.structuredContent
+      ?? JSON.parse(message?.result?.content?.[0]?.text ?? '{}');
+    return { message, payload };
+  }
+
+  async function close() {
+    try { child.stdin.end(); } catch { /* already closed */ }
+    try { child.kill('SIGTERM'); } catch { /* already exited */ }
+    await Promise.race([
+      new Promise((resolveExit) => child.once('exit', resolveExit)),
+      sleep(3000),
+    ]);
+    if (child.exitCode === null) child.kill('SIGKILL');
+  }
+
+  const initialized = await send('initialize', {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: 'skylight-debug-d1-e2e', version: '1.0.0' },
+  });
+  const listed = await send('tools/list', {});
+  return { child, state, initialized, listed, send, callDebug, close };
+}
+
 async function runEnabledScenario(home, evidence) {
   say('[D1] starting isolated host (enabled)');
   const host = await startHost(home, { enabled: true });
@@ -163,33 +247,47 @@ async function runEnabledScenario(home, evidence) {
     simulated: true,
   };
   const call = (body, options) => rpc(host.discovery, body, options);
-  const steps = [];
-  const record = (name, result) => {
-    steps.push({ name, status: result.status, body: result.body });
-    say(`[D1] ${name} → ${result.status} ${result.body?.ok === true ? 'ok' : result.body?.error?.code ?? ''}`);
+  const rpcExchanges = [];
+  const rpcRecord = async (name, body, options) => {
+    const result = await call(body, options);
+    rpcExchanges.push({ name, request: body, response: result });
     return result;
   };
-
+  let mcp = null;
   try {
-    record('probe', await call({ action: 'sim.debug', params: { command: 'probe', projectKey: 'debug-d1' } }));
-    const open = record('open', await call({
-      action: 'sim.debug',
-      params: { command: 'open', projectKey: 'debug-d1', deviceId: 'sim-board-1' },
-    }));
-    if (open.body?.ok !== true) throw new Error(`open failed: ${JSON.stringify(open.body)}`);
+    mcp = await startDevMcp(home);
+    const tools = mcp.listed?.result?.tools ?? [];
+    evidence.mcp = {
+      serverName: mcp.initialized?.result?.serverInfo?.name ?? null,
+      serverVersion: mcp.initialized?.result?.serverInfo?.version ?? null,
+      toolCount: tools.length,
+      toolNames: tools.map((tool) => tool.name),
+      isolatedGate: 'SKYLIGHT_DEBUG_SIM=1 && explicit SKYLIGHT_HOME',
+      notProductSurface: 'stdio dev server under scripts/debug-d1; host/mcp-face.js TOOLS/ACTION_LIST unchanged',
+    };
+    if (tools.length !== 1 || tools[0]?.name !== 'debug') throw new Error('dev MCP did not expose exactly one debug tool');
+    say('[D1] dev MCP initialized with one dev-only debug tool');
+
+    const open = await mcp.callDebug({
+      command: 'open', projectKey: 'debug-d1', deviceId: 'sim-board-1', operationId: 'op-d1-open-1',
+    });
+    const openResult = open.payload?.result;
+    if (openResult?.ok !== true) throw new Error(`MCP open failed: ${JSON.stringify(open.payload)}`);
     evidence.open = {
-      sessionId: open.body.value.summary.sessionId,
-      runId: open.body.value.run.runId,
-      endpointId: open.body.value.endpoint.endpointId,
-      endpointGeneration: open.body.value.endpoint.generation,
-      binding: open.body.value.device.binding,
-      simulated: open.body.value.simulated,
+      sessionId: openResult.value.summary.sessionId,
+      runId: openResult.value.run.runId,
+      endpointId: openResult.value.endpoint.endpointId,
+      endpointGeneration: openResult.value.endpoint.generation,
+      binding: openResult.value.device.binding,
+      simulated: openResult.value.simulated,
+      via: 'dev-mcp',
+      operationId: open.payload.operationId ?? null,
     };
 
-    // 既有摘要（窗口读的是同一份 devices.state）：六轴来源必须是 sim:debug。
-    const summaryBefore = record('devices.state (before)', await call({
+    // 既有摘要（窗口读同一份 devices.state）：六轴来源必须是 sim:debug。
+    const summaryBefore = await rpcRecord('devices.state (before run)', {
       action: 'devices.state', params: { deviceId: 'sim-board-1' },
-    }));
+    });
     const axes = summaryBefore.body?.value?.axes ?? {};
     evidence.existingSummary = {
       binding: summaryBefore.body?.value?.binding ?? null,
@@ -198,93 +296,150 @@ async function runEnabledScenario(home, evidence) {
     };
     if (evidence.existingSummary.allSourcesSimulated !== true) throw new Error('device axes are not marked simulated');
 
-    // 窗口只读既有设备摘要：在会话打开时截一张（六轴为 busy/running），不改 UI、不加调试卡。
-    if (WITH_WINDOW) {
-      evidence.window = await captureWindow(home, host, 'sim-board-1');
-    }
-
-    const runPromise = call({
-      action: 'sim.debug',
-      params: { command: 'run', projectKey: 'debug-d1', deviceId: 'sim-board-1', steps: 20, intervalMs: 25 },
-    }, { operationId: 'op-d1-e2e-run', deadlineAt: Date.now() + 20_000 });
+    // 同一 operation id 的 run 从隔离 MCP 发起；窗口捕获期间保持运行。
+    const runOperationId = 'op-d1-e2e-run';
+    const runMcpPromise = mcp.callDebug({
+      command: 'run', projectKey: 'debug-d1', deviceId: 'sim-board-1', steps: 32, intervalMs: 1000,
+      operationId: runOperationId,
+    });
     const timeline = [];
+    let hostState = null;
+    let lastStep = -1;
     await waitFor(async () => {
-      const state = await call({
+      hostState = await call({
         action: 'sim.debug',
         params: { command: 'state', projectKey: 'debug-d1', deviceId: 'sim-board-1' },
       });
-      const summary = state.body?.value?.summary;
-      if (summary?.command?.operationId === 'op-d1-e2e-run' && summary.command.state === 'running') {
-        timeline.push({ at: Date.now(), step: summary.progress?.step ?? 0, operationId: summary.command.operationId });
-        return timeline.length >= 2 && (summary.progress?.step ?? 0) >= 2;
+      const summary = hostState.body?.value?.summary;
+      if (summary?.command?.operationId === runOperationId && summary.command.state === 'running') {
+        const step = summary.progress?.step ?? 0;
+        if (step !== lastStep) {
+          lastStep = step;
+          timeline.push({ at: Date.now(), step, operationId: summary.command.operationId });
+        }
+        return step >= 1;
       }
       return false;
-    }, 'visible progress on the same operation id', 10_000);
+    }, 'host RPC progress on the run operation id', 15_000);
+    rpcExchanges.push({
+      name: 'sim.debug state (during run, Host /rpc)',
+      request: { action: 'sim.debug', params: { command: 'state', projectKey: 'debug-d1', deviceId: 'sim-board-1' } },
+      response: hostState,
+    });
     evidence.progress = timeline;
 
-    const cancel = record('cancel', await call({
-      action: 'sim.debug',
-      params: { command: 'cancel', projectKey: 'debug-d1', deviceId: 'sim-board-1' },
-    }));
-    if (cancel.body?.value?.cancel?.operationId !== 'op-d1-e2e-run') throw new Error('cancel did not target the running operation');
-    const run = record('run result', await runPromise);
-    evidence.run = {
-      cancelled: run.body?.cancelled === true,
-      code: run.body?.error?.code ?? null,
-      operationId: run.body?.error?.details?.operationId ?? null,
-      reason: run.body?.error?.details?.reason ?? null,
-    };
-    if (evidence.run.cancelled !== true || evidence.run.operationId !== 'op-d1-e2e-run') {
-      throw new Error(`run was not cancelled with the same operation id: ${JSON.stringify(run.body)}`);
+    const mcpState = await mcp.callDebug({
+      command: 'state', projectKey: 'debug-d1', deviceId: 'sim-board-1', operationId: 'op-d1-state-1',
+    });
+    const mcpStateSummary = mcpState.payload?.result?.value?.summary;
+    if (mcpStateSummary?.command?.operationId !== runOperationId) {
+      throw new Error(`MCP state did not see the run operation id: ${JSON.stringify(mcpState.payload)}`);
     }
 
-    const read = record('read', await call({
-      action: 'sim.debug',
-      params: { command: 'read', projectKey: 'debug-d1', deviceId: 'sim-board-1', cursor: 0 },
-    }));
-    evidence.cursor = {
-      nextCursor: read.body?.value?.nextCursor ?? null,
-      phases: (read.body?.value?.entries ?? []).map((entry) => entry.phase),
-      operationIds: [...new Set((read.body?.value?.entries ?? []).map((entry) => entry.operationId).filter(Boolean))],
-    };
-    if (evidence.cursor.operationIds.includes('op-d1-e2e-run') !== true) throw new Error('progress cursor lost the operation id');
+    // 窗口：既有设备摘要的 recent.feedback 行必须显示同一 operation id/动作/阶段/进度。
+    if (WITH_WINDOW) {
+      evidence.window = await captureWindow(home, host, 'sim-board-1', runOperationId);
+    }
 
-    const closed = record('close', await call({
-      action: 'sim.debug',
-      params: { command: 'close', projectKey: 'debug-d1', deviceId: 'sim-board-1' },
-    }));
-    evidence.close = {
-      closed: closed.body?.value?.closed === true,
-      state: closed.body?.value?.summary?.state ?? null,
-      simulated: closed.body?.value?.summary?.simulated === true,
+    const cancel = await mcp.callDebug({
+      command: 'cancel', projectKey: 'debug-d1', deviceId: 'sim-board-1', operationId: 'op-d1-cancel-1',
+    });
+    const cancelInfo = cancel.payload?.result?.value?.cancel;
+    if (cancelInfo?.operationId !== runOperationId) {
+      throw new Error(`MCP cancel did not target the run operation id: ${JSON.stringify(cancel.payload)}`);
+    }
+    const runMcp = await runMcpPromise;
+    const runResult = runMcp.payload?.result;
+    evidence.run = {
+      cancelled: runResult?.cancelled === true,
+      code: runResult?.error?.code ?? null,
+      operationId: runResult?.error?.details?.operationId ?? null,
+      reason: runResult?.error?.details?.reason ?? null,
+      via: 'dev-mcp',
     };
-    const stateAfter = record('state (after close)', await call({
-      action: 'sim.debug',
-      params: { command: 'state', projectKey: 'debug-d1', deviceId: 'sim-board-1' },
-    }));
+    if (evidence.run.cancelled !== true || evidence.run.operationId !== runOperationId) {
+      throw new Error(`run was not cancelled with the same operation id: ${JSON.stringify(runMcp.payload)}`);
+    }
+
+    const read = await mcp.callDebug({
+      command: 'read', projectKey: 'debug-d1', deviceId: 'sim-board-1', cursor: 0, operationId: 'op-d1-read-1',
+    });
+    const readEntries = read.payload?.result?.value?.entries ?? [];
+    evidence.cursor = {
+      nextCursor: read.payload?.result?.value?.nextCursor ?? null,
+      phases: readEntries.map((entry) => entry.phase),
+      operationIds: [...new Set(readEntries.map((entry) => entry.operationId).filter(Boolean))],
+      via: 'dev-mcp',
+    };
+    if (evidence.cursor.operationIds.includes(runOperationId) !== true) throw new Error('MCP cursor lost the operation id');
+
+    const closed = await mcp.callDebug({
+      command: 'close', projectKey: 'debug-d1', deviceId: 'sim-board-1', operationId: 'op-d1-close-1',
+    });
+    const closedResult = closed.payload?.result;
+    evidence.close = {
+      closed: closedResult?.value?.closed === true,
+      state: closedResult?.value?.summary?.state ?? null,
+      simulated: closedResult?.value?.summary?.simulated === true,
+      via: 'dev-mcp',
+    };
+    const stateAfter = await rpcRecord('sim.debug state (after close)', {
+      action: 'sim.debug', params: { command: 'state', projectKey: 'debug-d1', deviceId: 'sim-board-1' },
+    });
     evidence.afterClose = {
       state: stateAfter.body?.value?.summary?.state ?? null,
       occupancy: stateAfter.body?.value?.device?.axes?.occupancy?.value ?? null,
       occupancySource: stateAfter.body?.value?.device?.axes?.occupancy?.source ?? null,
     };
-    const stats = record('stats (after close)', await call({
+    const summaryAfter = await rpcRecord('devices.state (after close)', {
+      action: 'devices.state', params: { deviceId: 'sim-board-1' },
+    });
+    evidence.windowSummaryAfterClose = {
+      feedback: summaryAfter.body?.value?.recent?.feedback?.text ?? null,
+      operationIdVisible: String(summaryAfter.body?.value?.recent?.feedback?.text ?? '').includes(runOperationId),
+    };
+    const stats = await rpcRecord('sim.debug stats (after close)', {
       action: 'sim.debug', params: { command: 'stats', projectKey: 'debug-d1' },
-    }));
+    });
     evidence.statsAfterClose = stats.body?.value ?? null;
     if (stats.body?.value?.timers !== 0 || stats.body?.value?.listeners !== 0
       || stats.body?.value?.processes !== 0 || stats.body?.value?.sessions !== 0) {
       throw new Error(`resources not released: ${JSON.stringify(stats.body?.value)}`);
     }
 
-    evidence.steps = steps.map((step) => ({ name: step.name, status: step.status, ok: step.body?.ok ?? null, code: step.body?.error?.code ?? null }));
+    const windowText = evidence.window?.summaryText ?? '';
+    evidence.crossSurface = {
+      operationId: runOperationId,
+      hostRpcVisible: timeline.some((row) => row.operationId === runOperationId),
+      mcpVisible: mcpStateSummary?.command?.operationId === runOperationId
+        && runResult?.error?.details?.operationId === runOperationId,
+      windowVisible: windowText.includes(runOperationId),
+      windowRequested: WITH_WINDOW,
+    };
+    if (evidence.crossSurface.hostRpcVisible !== true || evidence.crossSurface.mcpVisible !== true) {
+      throw new Error(`cross-surface operation id missing: ${JSON.stringify(evidence.crossSurface)}`);
+    }
+    evidence.mcp.exchanges = undefined;
+    evidence.mcp.rawExchangeFile = 'd1-mcp-exchange.json';
     evidence.hostLogs = host.logs;
+    await writeFile(join(OUT, 'd1-mcp-exchange.json'), `${JSON.stringify({
+      schema: 'skylight-debug-d1-mcp-exchange/1',
+      generatedAt: new Date().toISOString(),
+      operationId: runOperationId,
+      devMcp: mcp.state.exchanges,
+      hostRpc: rpcExchanges,
+    }, null, 2)}\n`);
   } finally {
+    if (mcp !== null) {
+      evidence.mcp.stderr = mcp.state.stderr;
+      await mcp.close();
+    }
     evidence.hostExit = await stopHost(host);
   }
 }
 
 /** 真实 Electron 窗口：只读 DOM 里的既有设备摘要，不改 UI、不加调试卡。 */
-async function captureWindow(home, host, deviceId) {
+async function captureWindow(home, host, deviceId, expectedOperationId = null) {
   let electronPath = null;
   try {
     electronPath = require('electron');
@@ -367,11 +522,18 @@ async function captureWindow(home, host, deviceId) {
     };
     const summary = await waitFor(async () => {
       const value = await readSummary();
-      return value.hasSlot && value.text.includes(deviceId) ? value : null;
-    }, 'existing device summary showing the simulated device', 25_000).catch(async () => readSummary());
+      const hasDevice = value.hasSlot && value.text.includes(deviceId);
+      const hasOperation = expectedOperationId === null || value.text.includes(expectedOperationId);
+      return hasDevice && hasOperation ? value : null;
+    }, 'existing device summary showing the simulated device and operation id', 30_000).catch(async () => readSummary());
     result.hasDeviceSummary = summary.hasSlot === true;
     result.summaryText = String(summary.text ?? '').slice(0, 2000);
     result.showsSimulatedDevice = result.summaryText.includes(deviceId);
+    result.operationIdVisible = expectedOperationId === null ? null : result.summaryText.includes(expectedOperationId);
+    result.showsDebugFeedback = /action=debug\.run/.test(result.summaryText);
+    if (expectedOperationId !== null && result.operationIdVisible !== true) {
+      throw new Error(`window summary did not show operation id ${expectedOperationId}`);
+    }
     const shot = await call('Page.captureScreenshot', { format: 'png' });
     await writeFile(join(OUT, 'window-device-summary.png'), Buffer.from(shot.data, 'base64'));
     result.screenshot = 'window-device-summary.png';
@@ -413,6 +575,22 @@ async function runDisabledScenario(home, evidence) {
     const devices = await record('devices.list', call({ action: 'devices.list', params: {} }));
     evidence.disabledDevices = devices.body?.value?.devices?.map((device) => device.deviceId) ?? [];
     if (evidence.disabledDevices.length !== 0) throw new Error('default-off host created simulated devices');
+    const gate = spawn(process.execPath, [join(ROOT, 'scripts', 'debug-d1', 'dev-mcp-server.mjs')], {
+      cwd: ROOT,
+      env: makeHostEnv(home, { enabled: false }),
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+    let gateStderr = '';
+    gate.stderr.setEncoding('utf8');
+    gate.stderr.on('data', (chunk) => { gateStderr = (gateStderr + chunk).slice(-2000); });
+    const gateExit = await Promise.race([
+      new Promise((resolveExit) => gate.once('exit', (code) => resolveExit(code))),
+      sleep(5000).then(() => 'timeout'),
+    ]);
+    if (gateExit === 'timeout') gate.kill('SIGKILL');
+    evidence.devMcpDisabledExit = { exit: gateExit, stderr: gateStderr };
+    if (gateExit !== 2) throw new Error(`dev MCP was reachable with the gate off: ${JSON.stringify(evidence.devMcpDisabledExit)}`);
     evidence.disabledSteps = steps.map((step) => ({ name: step.name, status: step.status, ok: step.body?.ok ?? null, code: step.body?.error?.code ?? null }));
     evidence.disabledHostLogs = host.logs;
   } finally {
@@ -441,6 +619,16 @@ async function main() {
     windowRequested: WITH_WINDOW,
   };
   try {
+    const toolsJson = JSON.stringify(TOOLS);
+    evidence.publicFace = {
+      toolCount: TOOLS.length,
+      toolNames: TOOLS.map((tool) => tool.name),
+      toolsJsonBytes: Buffer.byteLength(toolsJson),
+      toolsGuardBytes: 12 * 1024,
+      actionCount: ACTION_LIST.length,
+      unchanged: TOOLS.length === 12 && Buffer.byteLength(toolsJson) <= 12 * 1024 && ACTION_LIST.length === 41,
+    };
+    if (evidence.publicFace.unchanged !== true) throw new Error('stable public MCP/action face changed');
     await runEnabledScenario(homeEnabled, evidence);
     await runDisabledScenario(homeDisabled, evidence);
     evidence.simulatedPass = true;

@@ -29,6 +29,8 @@ export const DEBUG_FRAME_LIMIT_BYTES = 64 * 1024;
 export const DEBUG_REQUEST_TIMEOUT_MS = 2000;
 export const DEBUG_OUTPUT_TAIL_CHARS = 256 * 1024;
 export const DEBUG_CLOSE_GRACE_MS = 500;
+/** 已结算请求 id 的墓碑上限：晚到帧/同 id 复用都不能再落进新请求。 */
+export const DEBUG_SETTLED_ID_MAX = 256;
 
 /** 工具报告的错误码 → 既有 Host 域码。表外的一律 `device/outcome-unknown`。 */
 const TOOL_ERROR_MAP = Object.freeze({
@@ -101,6 +103,7 @@ export function createDebugProcessAdapter({
   let discardUntilNewline = false;
   const decoder = new StringDecoder('utf8');
   const pending = new Map();
+  const settledIds = new Set();
   const outTail = createBoundedText(tailChars);
   const errTail = createBoundedText(tailChars);
   let timers = 0;
@@ -143,6 +146,12 @@ export function createDebugProcessAdapter({
     const entry = pending.get(id);
     if (entry === undefined) return false;
     pending.delete(id);
+    settledIds.add(id);
+    while (settledIds.size > DEBUG_SETTLED_ID_MAX) {
+      const oldest = settledIds.values().next().value;
+      if (oldest === undefined) break;
+      settledIds.delete(oldest);
+    }
     if (entry.timer !== null) {
       clearTimer(entry.timer);
       entry.timer = null;
@@ -191,8 +200,8 @@ export function createDebugProcessAdapter({
       return;
     }
     const id = String(frame.id);
-    if (!pending.has(id)) {
-      // 晚到/未知响应：丢弃，绝不匹配给下一条请求。
+    if (settledIds.has(id) || !pending.has(id)) {
+      // 晚到/未知/同 id 复用后的旧响应：丢弃，绝不匹配给下一条请求。
       counters.lateResponses += 1;
       return;
     }
@@ -303,7 +312,11 @@ export function createDebugProcessAdapter({
     const requestId = typeof id === 'string' && id !== '' ? id : `debug-req-${++sequence}`;
     const terminalId = typeof operationId === 'string' && operationId !== '' ? operationId : requestId;
     if (pending.has(requestId)) {
-      return failure('session/validation-failed', `调试请求号 ${requestId} 已在途`);
+      return failure('session/validation-failed', `调试请求号 ${requestId} 已在途`, { details: { reason: 'request-in-flight', requestId } });
+    }
+    if (settledIds.has(requestId)) {
+      // N4：同 id 复用会让旧晚到帧和新响应无法区分；已结算的 id 必须换新。
+      return failure('session/validation-failed', `调试请求号 ${requestId} 已结算，不能复用`, { details: { reason: 'request-id-reused', requestId } });
     }
     counters.requests += 1;
     return new Promise((resolve) => {

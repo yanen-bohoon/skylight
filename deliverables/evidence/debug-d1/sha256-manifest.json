@@ -1,74 +1,79 @@
 {
   "schema": "skylight-runtime-retest-sha256/1",
-  "generatedAt": "2026-12-18T09:33:21.333Z",
+  "generatedAt": "2026-12-18T10:38:00.667Z",
   "root": "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/deliverables/evidence/debug-d1",
-  "fileCount": 13,
-  "totalBytes": 279166,
+  "fileCount": 14,
+  "totalBytes": 360386,
   "files": [
     {
       "path": "d1-e2e.json",
-      "bytes": 5794,
-      "sha256": "719fd22ca9c33b35fd9c6a4ee79a7110bcbe2133a697b6dad4a9a03706372f61"
+      "bytes": 6263,
+      "sha256": "7cfdb31cfce70db5049135f433ef88f2c98a088df864e4e958a2e5b0aef326db"
     },
     {
       "path": "d1-e2e.log",
-      "bytes": 441,
-      "sha256": "7d8319640c60911aef3ad6af35533ff4b7a46b50a49ffb82681a057b614c443c"
+      "bytes": 235,
+      "sha256": "915052f6c3a4c01fc01dba2744ffe21f04e9692f4710a2d59fcc0854dac88283"
+    },
+    {
+      "path": "d1-mcp-exchange.json",
+      "bytes": 55217,
+      "sha256": "d945dd40d8521201dbac85af3bf6819657af744ada783558fbe3e2023046de16"
     },
     {
       "path": "mcp-budget-13.json",
       "bytes": 2889,
-      "sha256": "70396724226658ec13b461104186c75d83c25dfe5d273630fbe45ac503be873b"
+      "sha256": "00f5fb03821ecdcd94d6d9205b307fd3d3472ed60d79695afc549ad148ace5c5"
     },
     {
       "path": "mcp-budget-13.md",
       "bytes": 1196,
-      "sha256": "462c1548ea60796ecc82db2913c0745802a6efd7a0dc1a56cc0afe714f2f933c"
+      "sha256": "3155849a841b128f2d3614a75c553788db336ca6c9d2c94620557903a9f2e388"
     },
     {
       "path": "mutations.json",
-      "bytes": 5685,
-      "sha256": "1baae82d48107dbd271860df268a8248c3a41965fbae7a054d69a963c3f03ed7"
+      "bytes": 16724,
+      "sha256": "2e05dc9656fdf4e0178bd4b97d9668fa7033866c4ccb3ad4b08d64a64ee06ebe"
     },
     {
       "path": "mutations.txt",
-      "bytes": 3947,
-      "sha256": "5f5643af544418ed96c9cccb22526b01f62cb4235f99fb35fb009482388779c5"
+      "bytes": 12484,
+      "sha256": "5629c71b9630934df99bc28cf461b4fd2f395a15f82c590ff312777ee071b401"
     },
     {
       "path": "negatives.json",
-      "bytes": 2836,
-      "sha256": "58873129b6b6e719268dad3e8a2262b8acd568c3ad179e00d780b39ef871cb4f"
+      "bytes": 4135,
+      "sha256": "00cd4c59c01e19ddf07dd62a5a325f988fcb5d25f9bf7bb30372040e5189b084"
     },
     {
       "path": "npm-test-summary.txt",
       "bytes": 287,
-      "sha256": "cd4a24e8757afa8c8aa2d25632f8c9fa24e842974e2a661978ca472d76adf582"
+      "sha256": "7a6b683331114dc190bf5996d89252264762c3dbeb0bcfd70481aad5da9e03cd"
     },
     {
       "path": "npm-test.log",
-      "bytes": 190493,
-      "sha256": "bd9a3367fa71622af1f65fa0c59a67d18dd377b0fba6d8d970f80fb9d8bfc820"
+      "bytes": 191394,
+      "sha256": "b02e9db398dc437f38c9622cf3bfd2b31f729d2c7173a37e185cb81bfd5beb0c"
     },
     {
       "path": "real-tool-check.json",
       "bytes": 1985,
-      "sha256": "76ca26a06ab984176149deb6d5bcbeaa2ecfcba5b1c6748df5e217071696b797"
+      "sha256": "e4b4bf20b2ba432b89ba80497e9d156b02e44745906f74896f9650e5186d430b"
     },
     {
       "path": "resource-3state.json",
-      "bytes": 18120,
-      "sha256": "abbbab24b4011690a77fcac88089b834d63408d0e6181ddfaf1f310fa61d5f6d"
+      "bytes": 18079,
+      "sha256": "c1cef89b0a0e20846ca640d5c7ddbff164b5b3938cfe0aa7bb18b23aacbc4853"
     },
     {
       "path": "validation.json",
       "bytes": 823,
-      "sha256": "815733cb96f567b0dd2bdf62773645f4a6e1b034c44bb0376abe47ea3e10588c"
+      "sha256": "e2ecf276aa9be6c4b7ea42af5e0e50aacce0960aafae1a45b8a385c01a8257bb"
     },
     {
       "path": "window-device-summary.png",
-      "bytes": 44670,
-      "sha256": "4f1b6dae23ebedc03b91cc16418a508272c0d8c6d55ed63689b31a7531f4024e"
+      "bytes": 48675,
+      "sha256": "ad9ac320724207f9670f72bb02b5bc9390409105f1f281cad02b2de3808368dd"
     }
   ]
 }

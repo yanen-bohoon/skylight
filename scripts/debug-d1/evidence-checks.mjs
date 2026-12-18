@@ -31,7 +31,8 @@ const hasTokenField = (value, path = '$') => {
 };
 
 const zeroStats = (stats) => stats !== null && typeof stats === 'object'
-  && stats.sessions === 0 && stats.timers === 0 && stats.listeners === 0 && stats.processes === 0;
+  && stats.sessions === 0 && stats.timers === 0 && stats.listeners === 0 && stats.processes === 0
+  && (stats.pending === undefined || stats.pending === 0);
 
 export function validateE2E(evidence) {
   const problems = [];
@@ -65,12 +66,29 @@ export function validateE2E(evidence) {
   if (evidence.hostExit?.exit !== 0 && evidence.hostExit?.exit !== null) problems.push(`enabled host exit ${String(evidence.hostExit?.exit)}`);
   if (evidence.disabledHostExit?.exit !== 0 && evidence.disabledHostExit?.exit !== null) problems.push(`disabled host exit ${String(evidence.disabledHostExit?.exit)}`);
 
+  // B1：稳定公开面与隔离 dev MCP 的边界。
+  if (evidence.publicFace?.unchanged !== true) problems.push('public MCP/action face is not marked unchanged');
+  if (evidence.publicFace?.toolCount !== 12 || evidence.publicFace?.actionCount !== 41) problems.push('public tool/action count differs');
+  if (!(evidence.publicFace?.toolsJsonBytes <= MCP_BUDGET_BYTES)) problems.push('public TOOLS JSON is over budget');
+  if (evidence.mcp?.toolCount !== 1 || !(evidence.mcp?.toolNames ?? []).includes('debug')) problems.push('dev MCP is not exactly one debug tool');
+  if (evidence.mcp?.serverName !== 'skylight-debug-dev-mcp') problems.push('dev MCP server name differs');
+  if (evidence.devMcpDisabledExit?.exit !== 2) problems.push('dev MCP is not gated off without the isolated env');
+  if (evidence.afterClose?.state !== 'closed') problems.push('session did not stay closed after close');
+  if (evidence.windowSummaryAfterClose?.operationIdVisible !== true) problems.push('existing summary lost the operation id after close');
+
+  const cross = evidence.crossSurface ?? {};
+  if (cross.operationId !== D1_OPERATION_ID) problems.push('cross-surface operation id differs');
+  if (cross.hostRpcVisible !== true) problems.push('operation id not visible on Host RPC');
+  if (cross.mcpVisible !== true) problems.push('operation id not visible on isolated dev MCP');
   if (evidence.windowRequested === true) {
     if (evidence.window?.status !== 'ok') {
-      warnings.push(`window not verified: ${String(evidence.window?.reason ?? evidence.window?.status ?? 'missing')}`);
+      problems.push(`window not verified: ${String(evidence.window?.reason ?? evidence.window?.status ?? 'missing')}`);
     } else {
       if (evidence.window.showsSimulatedDevice !== true) problems.push('window summary does not show the simulated device');
+      if (evidence.window.operationIdVisible !== true) problems.push('window summary does not show the operation id');
+      if (evidence.window.showsDebugFeedback !== true) problems.push('window summary does not show debug feedback');
       if (typeof evidence.window.screenshot !== 'string' || evidence.window.screenshot === '') problems.push('window evidence has no screenshot');
+      if (cross.windowVisible !== true) problems.push('cross-surface window visibility is not true');
     }
   }
   return { ok: problems.length === 0, problems, warnings };

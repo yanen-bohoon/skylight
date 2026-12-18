@@ -25,17 +25,17 @@
  * L0：只 import `operation-result.js`。
  */
 
-import { cancelledResult, deadlineExceededResult, failure } from './operation-result.js';
+import { cancelledResult, failure } from './operation-result.js';
 
-export const DEBUG_SESSION_STATES = Object.freeze(['open', 'closing', 'closed']);
+export const DEBUG_SESSION_STATES = Object.freeze(['open', 'closing', 'closed', 'isolated']);
 export const DEBUG_COMMAND_STATES = Object.freeze(['running', 'succeeded', 'failed', 'cancelled']);
 
 /** 事件/详情上限按设计建议（最新状态 1 份 + 最近 16 条摘要，单条 ≤4 KiB）取更轻的一档。 */
 export const DEBUG_MAX_ENTRIES = 16;
 export const DEBUG_ENTRY_NOTE_MAX_CHARS = 512;
 export const DEBUG_MAX_STEPS = 32;
-
-const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+/** 正常关闭预算（设计 §8：关闭目标 3 秒）；超时进入隔离态，不宣布空闲。 */
+export const DEBUG_CLOSE_TIMEOUT_MS = 3000;
 
 function assertText(value, label) {
   if (typeof value !== 'string' || value.trim() === '') throw new TypeError(`${label} 必须是非空字符串`);
@@ -50,8 +50,10 @@ function boundedNote(value) {
 /**
  * 一次调试会话。
  *
- * 状态机只有 open → closing → closed；命令级状态是 `running → succeeded|failed|cancelled`。
- * 同一时刻只允许一条在途命令（控制队列串行），`close()` 先取消在途命令再释放适配器。
+ * 状态机 open → closing → closed|isolated；命令级状态是 `running → succeeded|failed|cancelled`。
+ * 同一时刻只允许一条在途命令（控制队列串行），`close()` 先取消在途命令再释放适配器；
+ * 关闭等待有上限（默认 3s），超时或适配器关闭失败进入 `isolated`，由服务层如实透出，
+ * 不把隔离态伪装成 idle/closed。
  */
 export class DebugSession {
   #sessionId;
@@ -65,6 +67,9 @@ export class DebugSession {
   #adapter;
   #now;
   #maxEntries;
+  #setTimer;
+  #clearTimer;
+  #closeTimeoutMs;
 
   #state = 'open';
   #openedAt;
@@ -109,6 +114,9 @@ export class DebugSession {
     adapter,
     now = Date.now,
     maxEntries = DEBUG_MAX_ENTRIES,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+    closeTimeoutMs = DEBUG_CLOSE_TIMEOUT_MS,
   } = {}) {
     this.#sessionId = assertText(sessionId, 'sessionId');
     this.#projectKey = assertText(projectKey, 'projectKey');
@@ -123,9 +131,14 @@ export class DebugSession {
       throw new TypeError('DebugSession 需要带 request()/close() 的适配器');
     }
     if (typeof now !== 'function') throw new TypeError('DebugSession now 必须是函数');
+    if (typeof setTimer !== 'function' || typeof clearTimer !== 'function') throw new TypeError('DebugSession 需要 setTimer/clearTimer');
+    if (!Number.isInteger(closeTimeoutMs) || closeTimeoutMs <= 0) throw new TypeError('DebugSession closeTimeoutMs 必须是正整数');
     this.#adapter = adapter;
     this.#now = now;
     this.#maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEBUG_MAX_ENTRIES;
+    this.#setTimer = setTimer;
+    this.#clearTimer = clearTimer;
+    this.#closeTimeoutMs = closeTimeoutMs;
     this.#openedAt = now();
   }
 
@@ -159,7 +172,13 @@ export class DebugSession {
     intervalMs = 40,
     signal = null,
     deadlineAt = null,
+    onProgress = null,
   } = {}) {
+    if (this.#state === 'isolated') {
+      return failure('device/outcome-unknown', '调试会话处于隔离态，不能再发起命令', {
+        details: { sessionId: this.#sessionId, reason: this.#closeReason ?? 'isolated' },
+      });
+    }
     if (this.#state !== 'open') {
       return failure('session/closed', '调试会话已关闭，不能再发起命令', { details: { sessionId: this.#sessionId } });
     }
@@ -235,6 +254,13 @@ export class DebugSession {
         }
         current.step = step;
         this.#record({ operationId: current.operationId, phase: 'progress', step, steps });
+        if (typeof onProgress === 'function') {
+          try {
+            onProgress({ operationId: current.operationId, step, steps });
+          } catch {
+            // 进度回调失败不能中断命令；服务层自己记录错误。
+          }
+        }
       }
       if (terminal === null) {
         terminal = current.cancelled
@@ -299,7 +325,9 @@ export class DebugSession {
    * @param {{ reason?: string, operationId?: string | null }} [options]
    */
   cancel({ reason = 'caller', operationId = null } = {}) {
-    if (this.#state === 'closed') return { cancelled: false, reason: 'session-closed' };
+    if (this.#state === 'closed' || this.#state === 'isolated') {
+      return { cancelled: false, reason: this.#state === 'isolated' ? 'session-isolated' : 'session-closed' };
+    }
     const current = this.#current;
     if (current === null || current.settled) return { cancelled: false, reason: 'no-command' };
     if (typeof operationId === 'string' && operationId !== '' && current.operationId !== operationId) {
@@ -330,20 +358,39 @@ export class DebugSession {
     if (this.#state === 'closed') {
       return { ok: true, closed: true, alreadyClosed: true, summary: this.summary() };
     }
+    if (this.#state === 'isolated') {
+      return { ok: false, closed: false, isolated: true, alreadyClosed: true, reason: this.#closeReason, summary: this.summary() };
+    }
     // 并发关闭只跑一份收尾：第二次调用拿到同一个 Promise（F5 closeOnce 口径）。
     if (this.#closePromise !== null) return this.#closePromise;
     this.#state = 'closing';
     this.#closeReason = typeof reason === 'string' && reason !== '' ? reason : 'caller';
     this.#closePromise = (async () => {
+      const started = this.#now();
+      const remaining = () => Math.max(0, this.#closeTimeoutMs - (this.#now() - started));
+      let failureReason = null;
       const current = this.#current;
       if (current !== null) {
         this.cancel({ reason: 'close', operationId: current.operationId });
-        await current.done;
+        const waited = await this.#waitFor(current.done, remaining());
+        if (waited.timedOut === true) failureReason = 'close-timeout';
       }
-      try {
-        await this.#adapter.close();
-      } catch {
-        // 适配器关闭失败不改变"会话已关闭"这个事实；错误由适配器自己的证据记录。
+      if (failureReason === null) {
+        const closed = await this.#waitFor(Promise.resolve().then(() => this.#adapter.close()), remaining());
+        if (closed.timedOut === true) failureReason = 'close-timeout';
+        else if (closed.error !== undefined) failureReason = 'close-failed';
+        else if (closed.value !== null && typeof closed.value === 'object' && closed.value.ok === false) {
+          failureReason = typeof closed.value.reason === 'string' && closed.value.reason !== ''
+            ? closed.value.reason
+            : 'close-failed';
+        }
+      }
+      if (failureReason !== null) {
+        this.#state = 'isolated';
+        this.#closeReason = failureReason;
+        this.#closedAt = this.#now();
+        this.#record({ phase: 'isolated', operationId: null, note: failureReason });
+        return { ok: false, closed: false, isolated: true, reason: failureReason, summary: this.summary() };
       }
       this.#state = 'closed';
       this.#closedAt = this.#now();
@@ -351,6 +398,33 @@ export class DebugSession {
       return { ok: true, closed: true, alreadyClosed: false, summary: this.summary() };
     })();
     return this.#closePromise;
+  }
+
+  /**
+   * 有界等待：到点回 `{timedOut:true}`，正常回 `{timedOut:false,value|error}`。
+   * 计时器在两条路径上都会摘掉，close 后 stats.timers 归零。
+   */
+  #waitFor(promise, timeoutMs) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          this.#clearTimer(timer);
+          timer = null;
+          this.#timers -= 1;
+        }
+        resolve(result);
+      };
+      timer = this.#setTimer(() => finish({ timedOut: true }), timeoutMs);
+      this.#timers += 1;
+      Promise.resolve(promise).then(
+        (value) => finish({ timedOut: false, value }),
+        (error) => finish({ timedOut: false, error: error ?? new Error('close failed') }),
+      );
+    });
   }
 
   /** 按游标读紧凑进度摘要。游标是绝对序号；环形缓冲溢出时 `dropped` 只增不回退。 */
@@ -390,6 +464,7 @@ export class DebugSession {
       runId: this.#runId,
       source: this.#source,
       simulated: this.#source === 'simulated',
+      isolated: this.#state === 'isolated',
       openedAt: this.#openedAt,
       closedAt: this.#closedAt,
       closeReason: this.#closeReason,

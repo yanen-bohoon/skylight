@@ -1,6 +1,6 @@
 {
   "schema": "skylight-debug-d1-real-tool-check/1",
-  "generatedAt": "2026-12-18T09:19:09.275Z",
+  "generatedAt": "2026-12-18T10:24:54.506Z",
   "platform": "win32",
   "command": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
   "available": true,

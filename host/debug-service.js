@@ -65,6 +65,7 @@ export function createDebugService({
   now = Date.now,
   maxSessions = DEBUG_SIM_MAX_SESSIONS,
   adapterFactory = null,
+  closeTimeoutMs = undefined,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('createDebugService now 必须是函数');
   if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
@@ -140,11 +141,19 @@ export function createDebugService({
     });
   }
 
-  /** 模拟后端的"连接"事实：全部标 `sim:debug`，写进既有六轴，不生成第二条状态源。 */
-  function refreshAxes(scope, deviceId) {
+  /**
+   * 控制前的最小事实：只写 requireControl 需要的 interface/probe/target。
+   * 设备/端点创建成功但 open 失败时，用 `clearAxes` 把这些轴写成 unknown，避免窗口
+   * 看到一块没有会话却在 busy/running 的幽灵设备（N1）。
+   */
+  function prepareAxes(scope, deviceId) {
     observe(scope, deviceId, 'interface', 'online');
     observe(scope, deviceId, 'probe', 'available');
     observe(scope, deviceId, 'target', 'reachable');
+  }
+
+  /** 控制通过后的活动事实：全部标 `sim:debug`，写进既有六轴，不生成第二条状态源。 */
+  function activeAxes(scope, deviceId) {
     observe(scope, deviceId, 'cpu', 'running');
     observe(scope, deviceId, 'firmware', 'unknown', { unavailableReason: 'simulated' });
     observe(scope, deviceId, 'occupancy', 'busy');
@@ -153,6 +162,20 @@ export function createDebugService({
   function idleAxes(scope, deviceId) {
     observe(scope, deviceId, 'cpu', 'unknown', { unavailableReason: 'debug-closed' });
     observe(scope, deviceId, 'occupancy', 'idle');
+  }
+
+  /** 失败/回滚：不留下 busy/running 假事实；设备记录保留，轴明确写 unknown。 */
+  function clearAxes(scope, deviceId, reason = 'open-failed') {
+    for (const axis of ['interface', 'probe', 'target', 'cpu', 'occupancy']) {
+      observe(scope, deviceId, axis, 'unknown', { unavailableReason: reason });
+    }
+    observe(scope, deviceId, 'firmware', 'unknown', { unavailableReason: 'simulated' });
+  }
+
+  /** 关闭失败/超时：进入隔离态，occupancy 不能宣布 idle。 */
+  function isolatedAxes(scope, deviceId, reason = 'close-failed') {
+    observe(scope, deviceId, 'cpu', 'unknown', { unavailableReason: reason });
+    observe(scope, deviceId, 'occupancy', 'unknown', { unavailableReason: reason });
   }
 
   /**
@@ -243,7 +266,7 @@ export function createDebugService({
     }
     const ensured = ensureSimulatedDevice(scope, deviceId, typeof params.endpointId === 'string' ? params.endpointId : null);
     if (ensured.failure !== undefined) return ensured.failure;
-    refreshAxes(scope, deviceId);
+    prepareAxes(scope, deviceId);
     let view;
     try {
       view = devices.requireControl({
@@ -254,6 +277,7 @@ export function createDebugService({
         now: now(),
       });
     } catch (error) {
+      clearAxes(scope, deviceId, 'open-failed');
       return failure(serviceErrorCode(error, 'device/unsupported'), operationErrorMessage(error), { details: errorDetails(error) });
     }
     let run;
@@ -266,8 +290,10 @@ export function createDebugService({
         now: now(),
       });
     } catch (error) {
+      clearAxes(scope, deviceId, 'run-create-failed');
       return failure(serviceErrorCode(error, 'device/run-create-failed'), operationErrorMessage(error), { details: errorDetails(error) });
     }
+    activeAxes(scope, deviceId);
     const generation = existing === null ? 1 : existing.generation + 1;
     const adapter = typeof adapterFactory === 'function'
       ? adapterFactory({ scope, deviceId, endpoint: ensured.endpoint })
@@ -283,6 +309,7 @@ export function createDebugService({
       source: 'simulated',
       adapter,
       now,
+      ...closeTimeoutMs === undefined ? {} : { closeTimeoutMs },
     });
     sessions.set(key, session);
     recordOpenAudit(ctx, run, deviceId, scope.projectKey);
@@ -344,7 +371,8 @@ export function createDebugService({
       if (name === 'read') {
         return { ok: true, value: { simulated: true, ...session.read({ cursor: source.cursor, maxEntries: source.maxEntries }) } };
       }
-      if (session.state === 'open') refreshAxes(scope, deviceId);
+      // N2：state 只读已有快照（含 TTL/stale），不在这里重新观测；刷新发生在
+      // open/run 的迁移点与 run 的进度回调上。
       return {
         ok: true,
         value: {
@@ -358,27 +386,31 @@ export function createDebugService({
       if (session === null) {
         return failure('device/not-found', `没有设备 ${deviceId} 的调试会话`, { details: { reason: 'debug-session-not-found', deviceId } });
       }
+      const snapshot = session.summary();
       if (session.state !== 'open') {
         return failure('session/closed', '调试会话已关闭，不能再发起命令', { details: { sessionId: session.sessionId } });
       }
-      refreshAxes(scope, deviceId);
+      prepareAxes(scope, deviceId);
       try {
         devices.requireControl({
           scope,
           deviceId,
-          endpointId: session.summary().endpointId,
-          expectedGeneration: session.summary().endpointGeneration,
+          endpointId: snapshot.endpointId,
+          expectedGeneration: snapshot.endpointGeneration,
           now: now(),
         });
       } catch (error) {
+        clearAxes(scope, deviceId, 'control-failed');
         return failure(serviceErrorCode(error, 'device/stale'), operationErrorMessage(error), { details: errorDetails(error) });
       }
+      activeAxes(scope, deviceId);
       return session.run({
         operationId: ctx?.operationId ?? null,
         steps: source.steps,
         intervalMs: source.intervalMs,
         signal: ctx?.signal ?? null,
         deadlineAt: ctx?.deadlineAt ?? null,
+        onProgress: () => activeAxes(scope, deviceId),
       });
     }
     if (name === 'cancel') {
@@ -395,7 +427,26 @@ export function createDebugService({
       if (session === null) {
         return failure('device/not-found', `没有设备 ${deviceId} 的调试会话`, { details: { reason: 'debug-session-not-found', deviceId } });
       }
-      const closed = await session.close({ reason: 'caller' });
+      const closed = await session.close({
+        reason: typeof source.reason === 'string' && source.reason !== '' ? source.reason : 'caller',
+      });
+      if (closed.ok !== true) {
+        // N3：关闭超时/适配器失败进入隔离态；occupancy 不能写 idle，错误如实透出。
+        isolatedAxes(scope, deviceId, closed.reason ?? 'close-failed');
+        try {
+          devices.completeRun({
+            scope,
+            runId: closed.summary.runId,
+            outcome: 'unknown',
+            endedAt: now(),
+          });
+        } catch {
+          // 运行记录收尾失败不改变隔离态结论。
+        }
+        return failure('device/outcome-unknown', `调试会话关闭失败：${closed.reason ?? 'close-failed'}`, {
+          details: { reason: closed.reason ?? 'close-failed', sessionId: session.sessionId },
+        });
+      }
       idleAxes(scope, deviceId);
       try {
         // 运行记录随调试会话收尾（stopped），不留下永远 running 的 Run。
@@ -420,6 +471,37 @@ export function createDebugService({
       };
     }
     return failure('session/validation-failed', `未知模拟调试命令 ${name}`);
+  }
+
+  /**
+   * 隔离开发入口的窗口证据：把最近会话的 operation id / 动作 / 阶段 / 进度压成一条
+   * bounded feedback，交给既有 `devices.state.recent.feedback` 显示。不是第二套日志：
+   * 只有一行内存字符串，不落盘、不开流、不新增 DOM。
+   */
+  function feedbackFor({ projectKey, deviceId, now: at } = {}) {
+    if (typeof projectKey !== 'string' || projectKey.trim() === ''
+      || typeof deviceId !== 'string' || deviceId.trim() === '') return null;
+    const session = sessions.get(sessionKey(projectKey, deviceId));
+    if (session === undefined) return null;
+    const summary = session.summary();
+    const command = summary.command;
+    const operationId = typeof command?.operationId === 'string' && command.operationId !== ''
+      ? command.operationId
+      : null;
+    const step = Number.isInteger(command?.step) ? command.step : 0;
+    const steps = Number.isInteger(command?.steps) ? command.steps : 0;
+    const phase = typeof command?.state === 'string' ? command.state : summary.state;
+    return {
+      text: `[sim] debug op=${operationId ?? '-'} · action=debug.run · phase=${phase} · progress=${step}/${steps} · session=${summary.sessionId} · source=simulated`,
+      hostTime: Number.isInteger(at) ? at : now(),
+      source: 'debug',
+      sessionId: summary.sessionId,
+      operationId,
+      phase,
+      step,
+      steps,
+      simulated: true,
+    };
   }
 
   function stats() {
@@ -455,5 +537,5 @@ export function createDebugService({
     }));
   }
 
-  return Object.freeze({ command, stats, dispose });
+  return Object.freeze({ command, feedbackFor, stats, dispose });
 }

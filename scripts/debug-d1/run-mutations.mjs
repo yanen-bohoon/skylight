@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 变异红证（D1/D2）：对生产实现做 3 处受控破坏，确认新增用例真的会变红，然后恢复。
+ * 变异红证（D1/D2）：对生产实现做 7 处受控破坏（含评审 N1–N4），确认新增用例真的会变红，然后恢复。
  * 每处只动一个字符串；恢复失败会保留 `.mutbak` 并以非 0 退出，避免把破坏留在工作区。
  *
  * 不碰冻结动作表、MCP 守卫、设备模型或既有测试。
@@ -18,8 +18,8 @@ const MUTATIONS = [
   {
     name: 'M1 close-does-not-close-adapter',
     file: 'host/debug-session.js',
-    from: '      await this.#adapter.close();',
-    to: '      void this.#adapter.close;',
+    from: '        const closed = await this.#waitFor(Promise.resolve().then(() => this.#adapter.close()), remaining());',
+    to: '        const closed = { timedOut: false, value: { ok: true } }; // mutation: skip adapter.close()',
     tests: ['test/debug-session.test.mjs'],
   },
   {
@@ -35,6 +35,34 @@ const MUTATIONS = [
     from: '      idleAxes(scope, deviceId);',
     to: '      void idleAxes;',
     tests: ['test/debug-service.test.mjs'],
+  },
+  {
+    name: 'M4 N1 open-failure-keeps-busy-axes',
+    file: 'host/debug-service.js',
+    from: "      clearAxes(scope, deviceId, 'open-failed');",
+    to: '      void clearAxes;',
+    tests: ['test/debug-service.test.mjs'],
+  },
+  {
+    name: 'M5 N2 state-refreshes-axes',
+    file: 'host/debug-service.js',
+    from: "      // N2：state 只读已有快照（含 TTL/stale），不在这里重新观测；刷新发生在\n      // open/run 的迁移点与 run 的进度回调上。\n      return {",
+    to: "      // N2：state 只读已有快照（含 TTL/stale），不在这里重新观测；刷新发生在\n      // open/run 的迁移点与 run 的进度回调上。\n      prepareAxes(scope, deviceId);\n      return {",
+    tests: ['test/debug-service.test.mjs'],
+  },
+  {
+    name: 'M6 N3 close-timeout-claims-closed',
+    file: 'host/debug-session.js',
+    from: '        return { ok: false, closed: false, isolated: true, reason: failureReason, summary: this.summary() };',
+    to: '        return { ok: true, closed: true, isolated: false, reason: failureReason, summary: this.summary() };',
+    tests: ['test/debug-session.test.mjs'],
+  },
+  {
+    name: 'M7 N4 reused-request-id-allowed',
+    file: 'host/debug-process-adapter.js',
+    from: "    if (settledIds.has(requestId)) {\n      // N4：同 id 复用会让旧晚到帧和新响应无法区分；已结算的 id 必须换新。\n      return failure('session/validation-failed', `调试请求号 ${requestId} 已结算，不能复用`, { details: { reason: 'request-id-reused', requestId } });\n    }",
+    to: '    // mutation: reused request id allowed\n    void settledIds;',
+    tests: ['test/debug-process-adapter.test.mjs'],
   },
 ];
 

@@ -37,6 +37,13 @@ const cases = [
   { name: 'thirteenth-tool', apply: (v) => { v.budget.toolCount = 13; } },
   { name: 'budget-passed-without-approval', apply: (v) => { v.budget.conclusion.publicMcpItemPassed = true; } },
   { name: 'public-actions-grew', apply: (v) => { v.budget.publicActionCount = 42; } },
+  { name: 'leftover-pending', apply: (v) => { v.e2e.statsAfterClose.pending = 1; } },
+  { name: 'mcp-cross-surface-lost', apply: (v) => { v.e2e.crossSurface.mcpVisible = false; } },
+  { name: 'window-operation-id-lost', apply: (v) => { v.e2e.window.operationIdVisible = false; } },
+  { name: 'window-failed', apply: (v) => { v.e2e.window.status = 'failed'; } },
+  { name: 'dev-mcp-ungated', apply: (v) => { v.e2e.devMcpDisabledExit.exit = 0; } },
+  { name: 'public-face-grew', apply: (v) => { v.e2e.publicFace.unchanged = false; } },
+  { name: 'mcp-tools-many', apply: (v) => { v.e2e.mcp.toolCount = 2; } },
 ];
 
 const original = validateAll(originals);

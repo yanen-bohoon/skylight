@@ -1,6 +1,6 @@
 {
   "schema": "skylight-debug-d1-negatives/1",
-  "generatedAt": "2026-12-18T09:30:17.378Z",
+  "generatedAt": "2026-12-18T10:29:01.925Z",
   "original": {
     "ok": true,
     "problems": [],
@@ -117,6 +117,62 @@
       "rejected": true,
       "problems": [
         "budget: public action count is 42, expected 41"
+      ]
+    },
+    {
+      "name": "leftover-pending",
+      "expected": "rejected",
+      "rejected": true,
+      "problems": [
+        "e2e: resources remain after close"
+      ]
+    },
+    {
+      "name": "mcp-cross-surface-lost",
+      "expected": "rejected",
+      "rejected": true,
+      "problems": [
+        "e2e: operation id not visible on isolated dev MCP"
+      ]
+    },
+    {
+      "name": "window-operation-id-lost",
+      "expected": "rejected",
+      "rejected": true,
+      "problems": [
+        "e2e: window summary does not show the operation id"
+      ]
+    },
+    {
+      "name": "window-failed",
+      "expected": "rejected",
+      "rejected": true,
+      "problems": [
+        "e2e: window not verified: failed"
+      ]
+    },
+    {
+      "name": "dev-mcp-ungated",
+      "expected": "rejected",
+      "rejected": true,
+      "problems": [
+        "e2e: dev MCP is not gated off without the isolated env"
+      ]
+    },
+    {
+      "name": "public-face-grew",
+      "expected": "rejected",
+      "rejected": true,
+      "problems": [
+        "e2e: public MCP/action face is not marked unchanged"
+      ]
+    },
+    {
+      "name": "mcp-tools-many",
+      "expected": "rejected",
+      "rejected": true,
+      "problems": [
+        "e2e: dev MCP is not exactly one debug tool"
       ]
     }
   ],

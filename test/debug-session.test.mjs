@@ -252,3 +252,68 @@ test('D1 DebugSession: 参数错误回既有 validation 码，不创建在途命
   }
   assert.equal(session.stats().pending, 0);
 });
+
+test('N3 DebugSession: 适配器不响应 abort 时有界关闭并进入隔离态，不宣布 closed', async () => {
+  const hungAdapter = {
+    request() {
+      return new Promise(() => {});
+    },
+    close() {
+      return new Promise(() => {});
+    },
+    stats() {
+      return { timers: 0, listeners: 0, processes: 0, pending: 1 };
+    },
+  };
+  const session = createDebugSession({
+    sessionId: 'sim-debug-hung',
+    projectKey: 'project-a',
+    deviceId: 'board-sim',
+    adapter: hungAdapter,
+    closeTimeoutMs: 60,
+  });
+  void session.run({ operationId: 'op-hung', steps: 4 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const started = Date.now();
+  const closed = await session.close({ reason: 'test-close' });
+  assert.ok(Date.now() - started < 1000, '关闭必须在有界预算内返回');
+  assert.equal(closed.ok, false);
+  assert.equal(closed.closed, false);
+  assert.equal(closed.isolated, true);
+  assert.equal(closed.reason, 'close-timeout');
+  assert.equal(session.state, 'isolated');
+  assert.equal(session.summary().state, 'isolated');
+  assert.equal(session.summary().isolated, true);
+  assert.equal(session.stats().state, 'isolated');
+  assert.equal(session.stats().timers, 0);
+  const runAfter = await session.run({ operationId: 'op-after-isolated', steps: 1 });
+  assert.equal(runAfter.ok, false);
+  assert.equal(runAfter.error.code, 'device/outcome-unknown');
+});
+
+test('N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed', async () => {
+  const adapter = {
+    async request() {
+      return { ok: true, value: { step: 1 } };
+    },
+    async close() {
+      throw new Error('adapter close failed');
+    },
+    stats() {
+      return { timers: 0, listeners: 0, processes: 0 };
+    },
+  };
+  const session = createDebugSession({
+    sessionId: 'sim-debug-close-fail',
+    projectKey: 'project-a',
+    deviceId: 'board-sim',
+    adapter,
+    closeTimeoutMs: 500,
+  });
+  const closed = await session.close({ reason: 'test-close' });
+  assert.equal(closed.ok, false);
+  assert.equal(closed.isolated, true);
+  assert.equal(closed.reason, 'close-failed');
+  assert.equal(session.state, 'isolated');
+  assert.equal(session.stats().timers, 0);
+});

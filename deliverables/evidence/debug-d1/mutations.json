@@ -1,6 +1,6 @@
 {
   "schema": "skylight-debug-d1-mutations/1",
-  "generatedAt": "2026-12-18T09:29:02.826Z",
+  "generatedAt": "2026-12-18T10:29:01.641Z",
   "originalGreen": true,
   "restored": true,
   "mutations": [
@@ -11,12 +11,15 @@
       "exitCode": 1,
       "red": true,
       "failing": [
-        "✖ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (1.6707ms)",
+        "✖ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (2.7322ms)",
+        "✖ N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed (0.8401ms)",
         "✖ failing tests:",
-        "✖ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (1.6707ms)",
-        "  AssertionError [ERR_ASSERTION]: 适配器只关闭一次"
+        "✖ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (2.7322ms)",
+        "  AssertionError [ERR_ASSERTION]: 适配器只关闭一次",
+        "✖ N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed (0.8401ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
       ],
-      "outputTail": "✔ D1 DebugSession: 进度按步骤推进，游标可增量读，摘要带同一 operation id (9.831999ms)\n✔ D1 DebugSession: 环形摘要只留最近 N 条，游标不回退 (14.789099ms)\n✔ D1 DebugSession: 取消只登记一次，run 以同一 operation id 收尾，监听归零 (1.0366ms)\n✖ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (1.6707ms)\n✔ D1 DebugSession: 调用方 signal 中止走同一条取消终态，不残留监听 (0.4933ms)\n✔ D1 DebugSession: 参数错误回既有 validation 码，不创建在途命令 (0.3693ms)\nℹ tests 6\nℹ suites 0\nℹ pass 5\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 137.321493\n\n✖ failing tests:\n\ntest at test/debug-session.test.mjs:180:1\n✖ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (1.6707ms)\n  AssertionError [ERR_ASSERTION]: 适配器只关闭一次\n  \n  0 !== 1\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-session.test.mjs:204:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: 0,\n    expected: 1,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+      "outputTail": "✔ D1 DebugSession: 进度按步骤推进，游标可增量读，摘要带同一 operation id (8.3194ms)\n✔ D1 DebugSession: 环形摘要只留最近 N 条，游标不回退 (12.6645ms)\n✔ D1 DebugSession: 取消只登记一次，run 以同一 operation id 收尾，监听归零 (1.3929ms)\n✖ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (2.7322ms)\n✔ D1 DebugSession: 调用方 signal 中止走同一条取消终态，不残留监听 (0.5985ms)\n✔ D1 DebugSession: 参数错误回既有 validation 码，不创建在途命令 (0.416ms)\n✔ N3 DebugSession: 适配器不响应 abort 时有界关闭并进入隔离态，不宣布 closed (71.433ms)\n✖ N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed (0.8401ms)\nℹ tests 8\nℹ suites 0\nℹ pass 6\nℹ fail 2\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 158.4491\n\n✖ failing tests:\n\ntest at test/debug-session.test.mjs:180:1\n✖ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (2.7322ms)\n  AssertionError [ERR_ASSERTION]: 适配器只关闭一次\n  \n  0 !== 1\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-session.test.mjs:204:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: 0,\n    expected: 1,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-session.test.mjs:294:1\n✖ N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed (0.8401ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  true !== false\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-session.test.mjs:314:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: true,\n    expected: false,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
     },
     {
       "name": "M2 late-frame-settles-first-pending",
@@ -25,10 +28,10 @@
       "exitCode": 1,
       "red": true,
       "failing": [
-        "✖ D2 假进程：超时后的晚到回应不会污染下一条，晚到计数可见 (565.217272ms)",
-        "✖ D2 与 D1 共用接口：适配器超时只结束当前命令，下一条命令拿自己的回应 (565.814073ms)"
+        "✖ D2 假进程：超时后的晚到回应不会污染下一条，晚到计数可见 (565.172699ms)",
+        "✖ D2 与 D1 共用接口：适配器超时只结束当前命令，下一条命令拿自己的回应 (569.228799ms)"
       ],
-      "outputTail": "✔ D2 假进程：拆帧与并帧都按 id 配对 (170.020492ms)\n✔ D2 假进程：超长帧按既有族拒绝，丢弃后下一条请求仍能成功 (66.940197ms)\n✖ D2 假进程：超时后的晚到回应不会污染下一条，晚到计数可见 (565.217272ms)\n✔ D2 假进程：崩溃回既有 device/outcome-unknown，挂起请求与计时器全部清掉 (74.901797ms)\n✔ D2 假进程：工具缺失是 device/unsupported(tool-missing)，端口占用是 device/busy (65.536997ms)\n✔ D2 假进程：关闭只回收自己拥有的子进程，挂起请求以 close 取消结算 (11.049699ms)\n✔ D2 与 D1 共用接口：DebugSession + 假进程的进度/取消/关闭 (77.776696ms)\n✖ D2 与 D1 共用接口：适配器超时只结束当前命令，下一条命令拿自己的回应 (565.814073ms)\n"
+      "outputTail": "✔ D2 假进程：拆帧与并帧都按 id 配对 (175.6934ms)\n✔ D2 假进程：超长帧按既有族拒绝，丢弃后下一条请求仍能成功 (68.89ms)\n✖ D2 假进程：超时后的晚到回应不会污染下一条，晚到计数可见 (565.172699ms)\n✔ D2 假进程：崩溃回既有 device/outcome-unknown，挂起请求与计时器全部清掉 (84.3189ms)\n✔ D2 假进程：工具缺失是 device/unsupported(tool-missing)，端口占用是 device/busy (70.138399ms)\n✔ D2 假进程：关闭只回收自己拥有的子进程，挂起请求以 close 取消结算 (12.4295ms)\n✔ D2 与 D1 共用接口：DebugSession + 假进程的进度/取消/关闭 (83.3968ms)\n✖ D2 与 D1 共用接口：适配器超时只结束当前命令，下一条命令拿自己的回应 (569.228799ms)\n✔ N4 假进程：同 id 复用被墓碑拒绝，晚到帧不会落进新请求 (969.777898ms)\n"
     },
     {
       "name": "M3 close-skips-idle-axes",
@@ -37,12 +40,68 @@
       "exitCode": 1,
       "red": true,
       "failing": [
-        "✖ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (78.909312ms)",
+        "✖ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (40.1158ms)",
         "✖ failing tests:",
-        "✖ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (78.909312ms)",
+        "✖ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (40.1158ms)",
         "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
       ],
-      "outputTail": "✔ D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (2.939101ms)\n✔ D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备 (4.278801ms)\n✖ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (78.909312ms)\n✔ D1 sim.debug: 调用方期限到点走统一 timeout 终态，计时器/监听归零 (62.38641ms)\n✔ D1 sim.debug: 壳专属入口——项目令牌/MCP/公开动作都到不了 (1.2317ms)\n✔ D1 sim.debug: 绑定真实设备被拒；预期代次不符按 device/stale；重新枚举后控制失效 (6.179001ms)\n✔ D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计动作/字段 (1.3411ms)\nℹ tests 7\nℹ suites 0\nℹ pass 6\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 957.962054\n\n✖ failing tests:\n\ntest at test/debug-service.test.mjs:70:1\n✖ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (78.909312ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  'busy' !== 'idle'\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-service.test.mjs:141:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'busy',\n    expected: 'idle',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+      "outputTail": "✔ D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (3.333ms)\n✔ D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备 (5.5488ms)\n✖ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (40.1158ms)\n✔ D1 sim.debug: 调用方期限到点走统一 timeout 终态，计时器/监听归零 (63.570301ms)\n✔ D1 sim.debug: 壳专属入口——项目令牌/MCP/公开动作都到不了 (2.4291ms)\n✔ D1 sim.debug: 绑定真实设备被拒；预期代次不符按 device/stale；重新枚举后控制失效 (3.7474ms)\n✔ D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计动作/字段 (4.8816ms)\n✔ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (2.1073ms)\n✔ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (2.9435ms)\n✔ N3: 服务层 close 超时进入隔离态，occupancy 不写 idle (62.7107ms)\n✔ B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度 (29.629301ms)\nℹ tests 11\nℹ suites 0\nℹ pass 10\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 654.959705\n\n✖ failing tests:\n\ntest at test/debug-service.test.mjs:85:1\n✖ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (40.1158ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  'busy' !== 'idle'\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-service.test.mjs:156:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'busy',\n    expected: 'idle',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M4 N1 open-failure-keeps-busy-axes",
+      "file": "host/debug-service.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (3.3688ms)",
+        "✖ failing tests:",
+        "✖ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (3.3688ms)",
+        "  AssertionError [ERR_ASSERTION]: 失败的 open 不能留下 reachable"
+      ],
+      "outputTail": "✔ D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (3.4695ms)\n✔ D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备 (4.4976ms)\n✔ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (39.1039ms)\n✔ D1 sim.debug: 调用方期限到点走统一 timeout 终态，计时器/监听归零 (63.1082ms)\n✔ D1 sim.debug: 壳专属入口——项目令牌/MCP/公开动作都到不了 (1.0084ms)\n✔ D1 sim.debug: 绑定真实设备被拒；预期代次不符按 device/stale；重新枚举后控制失效 (4.33ms)\n✔ D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计动作/字段 (2.408301ms)\n✖ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (3.3688ms)\n✔ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (1.801ms)\n✔ N3: 服务层 close 超时进入隔离态，occupancy 不写 idle (62.802ms)\n✔ B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度 (31.3748ms)\nℹ tests 11\nℹ suites 0\nℹ pass 10\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 667.054405\n\n✖ failing tests:\n\ntest at test/debug-service.test.mjs:270:1\n✖ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (3.3688ms)\n  AssertionError [ERR_ASSERTION]: 失败的 open 不能留下 reachable\n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-service.test.mjs:282:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: 'reachable',\n    expected: 'reachable',\n    operator: 'notStrictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M5 N2 state-refreshes-axes",
+      "file": "host/debug-service.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (1.9462ms)",
+        "✖ failing tests:",
+        "✖ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (1.9462ms)",
+        "  AssertionError [ERR_ASSERTION]: 超过 TTL 后 state 必须显示 stale/unknown"
+      ],
+      "outputTail": "✔ D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个 (3.0957ms)\n✔ D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备 (4.1269ms)\n✔ D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要 (40.2815ms)\n✔ D1 sim.debug: 调用方期限到点走统一 timeout 终态，计时器/监听归零 (62.5465ms)\n✔ D1 sim.debug: 壳专属入口——项目令牌/MCP/公开动作都到不了 (1.8779ms)\n✔ D1 sim.debug: 绑定真实设备被拒；预期代次不符按 device/stale；重新枚举后控制失效 (4.654501ms)\n✔ D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计动作/字段 (1.697ms)\n✔ N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown (1.9759ms)\n✖ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (1.9462ms)\n✔ N3: 服务层 close 超时进入隔离态，occupancy 不写 idle (62.4632ms)\n✔ B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度 (28.7999ms)\nℹ tests 11\nℹ suites 0\nℹ pass 10\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 694.166205\n\n✖ failing tests:\n\ntest at test/debug-service.test.mjs:288:1\n✖ N2: state 只读快照，不刷新六轴；run 的迁移点才刷新 (1.9462ms)\n  AssertionError [ERR_ASSERTION]: 超过 TTL 后 state 必须显示 stale/unknown\n  + actual - expected\n  \n  + 'reachable'\n  - 'unknown'\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-service.test.mjs:296:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: 'reachable',\n    expected: 'unknown',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M6 N3 close-timeout-claims-closed",
+      "file": "host/debug-session.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ N3 DebugSession: 适配器不响应 abort 时有界关闭并进入隔离态，不宣布 closed (73.6575ms)",
+        "✖ N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed (0.5934ms)",
+        "✖ failing tests:",
+        "✖ N3 DebugSession: 适配器不响应 abort 时有界关闭并进入隔离态，不宣布 closed (73.6575ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+        "✖ N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed (0.5934ms)",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+      ],
+      "outputTail": "✔ D1 DebugSession: 进度按步骤推进，游标可增量读，摘要带同一 operation id (10.108ms)\n✔ D1 DebugSession: 环形摘要只留最近 N 条，游标不回退 (10.8456ms)\n✔ D1 DebugSession: 取消只登记一次，run 以同一 operation id 收尾，监听归零 (1.8265ms)\n✔ D1 DebugSession: 同一时刻只有一条在途命令，关闭中止在途命令且只结束一次 (2.027ms)\n✔ D1 DebugSession: 调用方 signal 中止走同一条取消终态，不残留监听 (0.981501ms)\n✔ D1 DebugSession: 参数错误回既有 validation 码，不创建在途命令 (0.6543ms)\n✖ N3 DebugSession: 适配器不响应 abort 时有界关闭并进入隔离态，不宣布 closed (73.6575ms)\n✖ N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed (0.5934ms)\nℹ tests 8\nℹ suites 0\nℹ pass 6\nℹ fail 2\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 157.611301\n\n✖ failing tests:\n\ntest at test/debug-session.test.mjs:256:1\n✖ N3 DebugSession: 适配器不响应 abort 时有界关闭并进入隔离态，不宣布 closed (73.6575ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  true !== false\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-session.test.mjs:280:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: true,\n    expected: false,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n\ntest at test/debug-session.test.mjs:294:1\n✖ N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 closed (0.5934ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  true !== false\n  \n      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/debug-session.test.mjs:314:10)\n      at async Test.run (node:internal/test_runner/test:1208:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: true,\n    expected: false,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+    },
+    {
+      "name": "M7 N4 reused-request-id-allowed",
+      "file": "host/debug-process-adapter.js",
+      "expected": "red",
+      "exitCode": 1,
+      "red": true,
+      "failing": [
+        "✖ N4 假进程：同 id 复用被墓碑拒绝，晚到帧不会落进新请求 (126.421936ms)"
+      ],
+      "outputTail": "✔ D2 假进程：拆帧与并帧都按 id 配对 (187.153701ms)\n✔ D2 假进程：超长帧按既有族拒绝，丢弃后下一条请求仍能成功 (69.0292ms)\n✔ D2 假进程：超时后的晚到回应不会污染下一条，晚到计数可见 (771.994145ms)\n✔ D2 假进程：崩溃回既有 device/outcome-unknown，挂起请求与计时器全部清掉 (69.145265ms)\n✔ D2 假进程：工具缺失是 device/unsupported(tool-missing)，端口占用是 device/busy (65.345567ms)\n✔ D2 假进程：关闭只回收自己拥有的子进程，挂起请求以 close 取消结算 (12.610294ms)\n✔ D2 与 D1 共用接口：DebugSession + 假进程的进度/取消/关闭 (71.095064ms)\n✔ D2 与 D1 共用接口：适配器超时只结束当前命令，下一条命令拿自己的回应 (707.667041ms)\n✖ N4 假进程：同 id 复用被墓碑拒绝，晚到帧不会落进新请求 (126.421936ms)\n"
     }
   ],
   "allRed": true

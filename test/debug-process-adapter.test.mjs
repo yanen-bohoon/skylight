@@ -213,3 +213,22 @@ test('D2 与 D1 共用接口：适配器超时只结束当前命令，下一条�
   assert.equal(adapter.stats().lateResponses >= 1, true);
   await session.close();
 });
+
+test('N4 假进程：同 id 复用被墓碑拒绝，晚到帧不会落进新请求', async () => {
+  const adapter = adapterFor('late', { requestTimeoutMs: 60 });
+  const first = await adapter.request({ id: 'reuse-1', method: 'step', params: { step: 1 } });
+  assert.equal(first.ok, false);
+  assert.equal(first.timeout, true);
+  const reuse = await adapter.request({ id: 'reuse-1', method: 'step', params: { step: 2 } });
+  assert.equal(reuse.ok, false);
+  assert.equal(reuse.error.code, 'session/validation-failed');
+  assert.equal(reuse.error.details.reason, 'request-id-reused');
+  // 第一条的晚到帧在 500ms 后回来；它只能计入 lateResponses，不能污染任何在途请求。
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.ok(adapter.stats().lateResponses >= 1);
+  assert.equal(adapter.stats().pending, 0);
+  const fresh = await adapter.request({ id: 'reuse-2', method: 'step', params: { step: 3 }, timeoutMs: 1500 });
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.value.step, 3);
+  await adapter.close();
+});

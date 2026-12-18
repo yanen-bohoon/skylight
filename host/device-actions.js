@@ -374,6 +374,36 @@ function serialSessionsOf(ctx, endpoints) {
  * 不生成第二条真相。
  */
 export function recentProjectionOf(ctx, view) {
+  // D1 隔离开发入口：调试会话把最近一条 operation id/动作/阶段/进度压成一行 feedback，
+  // 复用既有 `recent.feedback` 字段与窗口摘要；不是第二套日志/新 DOM。
+  const debug = ctx?.services?.debug;
+  if (debug !== null && debug !== undefined && typeof debug.feedbackFor === 'function') {
+    try {
+      const feedback = debug.feedbackFor({
+        projectKey: view?.projectKey,
+        deviceId: view?.deviceId,
+        now: typeof ctx.now === 'function' ? ctx.now() : Date.now(),
+      });
+      if (feedback !== null && typeof feedback === 'object' && typeof feedback.text === 'string' && feedback.text !== '') {
+        return Object.freeze({
+          feedback: Object.freeze({
+            text: feedbackTextOf(feedback.text),
+            hostTime: Number.isFinite(feedback.hostTime) ? feedback.hostTime : null,
+            source: 'debug',
+            sessionId: typeof feedback.sessionId === 'string' ? feedback.sessionId : null,
+            operationId: typeof feedback.operationId === 'string' ? feedback.operationId : null,
+            phase: typeof feedback.phase === 'string' ? feedback.phase : null,
+            step: Number.isInteger(feedback.step) ? feedback.step : null,
+            steps: Number.isInteger(feedback.steps) ? feedback.steps : null,
+          }),
+          evidenceRef: null,
+          capturedAt: typeof ctx.now === 'function' ? ctx.now() : Date.now(),
+        });
+      }
+    } catch {
+      // 调试反馈失败时退回既有串口反馈路径，不阻断设备摘要。
+    }
+  }
   const matched = serialSessionsOf(ctx, view?.endpoints);
   let best = null;
   for (const { projection, session } of matched) {

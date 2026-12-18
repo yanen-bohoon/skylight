@@ -23,10 +23,25 @@ const until = async (predicate, label, timeoutMs = 3000) => {
   }
 };
 
-function makeHarness({ enabled = true, devices = createDeviceService({ now: () => T0 }), audit = null } = {}) {
-  const debug = createDebugService({ enabled, devices, audit, now: () => T0 });
-  const harness = actionHarness({ services: { devices, debug }, now: () => T0 });
-  return { devices, debug, ...harness };
+function makeHarness({
+  enabled = true,
+  devices = null,
+  audit = null,
+  now = () => T0,
+  adapterFactory = null,
+  closeTimeoutMs = undefined,
+} = {}) {
+  const deviceService = devices ?? createDeviceService({ now });
+  const debug = createDebugService({
+    enabled,
+    devices: deviceService,
+    audit,
+    now,
+    adapterFactory,
+    ...closeTimeoutMs === undefined ? {} : { closeTimeoutMs },
+  });
+  const harness = actionHarness({ services: { devices: deviceService, debug }, now });
+  return { devices: deviceService, debug, ...harness };
 }
 
 test('D1 sim.debug: F7 壳能力声明；公开 41 动作、12 个 MCP 工具都不多一个', () => {
@@ -249,5 +264,108 @@ test('D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计
   assert.equal(rows[0].sessionType, 'device');
   assert.equal(rows[0].project, PROJECT);
   assert.deepEqual(rows[0].details, { runId: opened.value.run.runId, deviceId: 'board-sim' });
+  await debug.dispose();
+});
+
+test('N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown', async () => {
+  const { devices, debug, callShell } = makeHarness();
+  const failed = await callShell('sim.debug', {
+    command: 'open', projectKey: PROJECT, deviceId: 'ghost-board', generation: 99,
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, 'device/stale');
+  assert.equal(debug.stats().sessions, 0);
+  const state = await callShell('devices.state', { deviceId: 'ghost-board' });
+  assert.equal(state.ok, true);
+  assert.notEqual(state.value.axes.occupancy.value, 'busy', '失败的 open 不能留下 busy');
+  assert.notEqual(state.value.axes.cpu.value, 'running', '失败的 open 不能留下 running');
+  assert.notEqual(state.value.axes.target.value, 'reachable', '失败的 open 不能留下 reachable');
+  assert.equal(state.value.axes.target.source, 'sim:debug');
+  assert.equal(devices.listDevices({ scope: { level: 'project', projectKey: PROJECT }, now: T0 }).devices.length, 1, '设备记录可以保留，但状态必须如实');
+  await debug.dispose();
+});
+
+test('N2: state 只读快照，不刷新六轴；run 的迁移点才刷新', async () => {
+  let clock = T0;
+  const { debug, callShell } = makeHarness({ now: () => clock });
+  const opened = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-n2' });
+  assert.equal(opened.ok, true);
+  clock = T0 + 10_000;
+  const stale = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-n2' });
+  assert.equal(stale.ok, true);
+  assert.equal(stale.value.device.axes.target.value, 'unknown', '超过 TTL 后 state 必须显示 stale/unknown');
+  assert.equal(stale.value.device.axes.target.unavailableReason, 'stale');
+  assert.ok(stale.value.summary.state === 'open');
+  const run = await callShell('sim.debug', {
+    command: 'run', projectKey: PROJECT, deviceId: 'board-n2', steps: 1, intervalMs: 0,
+  });
+  assert.equal(run.ok, true);
+  const fresh = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-n2' });
+  assert.equal(fresh.value.device.axes.target.value, 'reachable', 'run 迁移点刷新后才恢复 reachable');
+  await debug.dispose();
+});
+
+test('N3: 服务层 close 超时进入隔离态，occupancy 不写 idle', async () => {
+  const hungAdapter = {
+    request() {
+      return new Promise(() => {});
+    },
+    close() {
+      return new Promise(() => {});
+    },
+    stats() {
+      return { timers: 0, listeners: 0, processes: 0, pending: 1 };
+    },
+  };
+  const { debug, callShell } = makeHarness({
+    closeTimeoutMs: 60,
+    adapterFactory: () => hungAdapter,
+  });
+  const opened = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-n3' });
+  assert.equal(opened.ok, true);
+  const closed = await callShell('sim.debug', { command: 'close', projectKey: PROJECT, deviceId: 'board-n3' });
+  assert.equal(closed.ok, false);
+  assert.equal(closed.error.code, 'device/outcome-unknown');
+  assert.equal(closed.error.details.reason, 'close-timeout');
+  const state = await callShell('devices.state', { deviceId: 'board-n3' });
+  assert.equal(state.value.axes.occupancy.value, 'unknown', '关闭失败不能宣布 idle');
+  assert.equal(state.value.axes.occupancy.unavailableReason, 'close-timeout');
+  const debugState = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-n3' });
+  assert.equal(debugState.value.summary.state, 'isolated');
+  await debug.dispose();
+});
+
+test('B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度', async () => {
+  const { debug, callShell, dispatcher, clients } = makeHarness();
+  await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-b1' });
+  const running = dispatcher.dispatchShell(
+    {
+      action: 'sim.debug',
+      params: { command: 'run', projectKey: PROJECT, deviceId: 'board-b1', steps: 20, intervalMs: 25 },
+      client: { kind: 'shell', pid: 1 },
+    },
+    { token: clients.rootToken, operationId: 'op-window-feedback-1' },
+  );
+  let feedback = null;
+  const started = Date.now();
+  while (Date.now() - started < 3000) {
+    const state = await callShell('devices.state', { deviceId: 'board-b1' });
+    feedback = state.value?.recent?.feedback ?? null;
+    if (feedback?.text?.includes('op-window-feedback-1') && feedback.phase === 'running' && feedback.step >= 1) break;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.equal(feedback?.source, 'debug');
+  assert.equal(feedback?.sessionId, 'sim-debug-1');
+  assert.match(feedback.text, /op-window-feedback-1/);
+  assert.match(feedback.text, /action=debug\.run/);
+  assert.match(feedback.text, /phase=running/);
+  assert.ok(feedback.step >= 1, `expected a progressed step, got ${feedback.step}`);
+  assert.match(feedback.text, /progress=[1-9]\d*\/20/);
+  assert.match(feedback.text, /source=simulated/);
+  await callShell('sim.debug', { command: 'cancel', projectKey: PROJECT, deviceId: 'board-b1' });
+  await running;
+  await callShell('sim.debug', { command: 'close', projectKey: PROJECT, deviceId: 'board-b1' });
+  const after = await callShell('devices.state', { deviceId: 'board-b1' });
+  assert.match(after.value.recent.feedback.text, /op-window-feedback-1/, '关闭后仍可在既有摘要看到同一个 operation id');
   await debug.dispose();
 });

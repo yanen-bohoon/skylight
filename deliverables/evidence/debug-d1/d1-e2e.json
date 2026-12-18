@@ -1,18 +1,51 @@
 {
   "schema": "skylight-debug-d1-e2e/1",
-  "generatedAt": "2026-12-18T09:17:00.694Z",
+  "generatedAt": "2026-12-18T10:22:12.331Z",
   "platform": "win32",
   "node": "v24.15.0",
   "workspace": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0",
   "simulatedPass": true,
   "realDeviceVerified": false,
   "windowRequested": true,
+  "publicFace": {
+    "toolCount": 12,
+    "toolNames": [
+      "serial_status",
+      "serial_list",
+      "serial_open",
+      "serial_write",
+      "serial_read",
+      "serial_close",
+      "ssh_open",
+      "ssh_exec",
+      "ssh_close",
+      "serial_flash",
+      "serial_wait",
+      "serial_raw_read"
+    ],
+    "toolsJsonBytes": 11791,
+    "toolsGuardBytes": 12288,
+    "actionCount": 41,
+    "unchanged": true
+  },
   "host": {
-    "pid": 15268,
-    "discoveryFile": "host-15268-41fzmuek.json",
-    "url": "http://127.0.0.1:59014",
-    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d1-enabled-pkVqfN",
+    "pid": 66724,
+    "discoveryFile": "host-66724-fcy6prns.json",
+    "url": "http://127.0.0.1:64730",
+    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d1-enabled-7dYTb8",
     "simulated": true
+  },
+  "mcp": {
+    "serverName": "skylight-debug-dev-mcp",
+    "serverVersion": "0.0.0-dev",
+    "toolCount": 1,
+    "toolNames": [
+      "debug"
+    ],
+    "isolatedGate": "SKYLIGHT_DEBUG_SIM=1 && explicit SKYLIGHT_HOME",
+    "notProductSurface": "stdio dev server under scripts/debug-d1; host/mcp-face.js TOOLS/ACTION_LIST unchanged",
+    "rawExchangeFile": "d1-mcp-exchange.json",
+    "stderr": ""
   },
   "open": {
     "sessionId": "sim-debug-1",
@@ -20,7 +53,9 @@
     "endpointId": "sim-probe:sim-board-1",
     "endpointGeneration": 1,
     "binding": "confirmed",
-    "simulated": true
+    "simulated": true,
+    "via": "dev-mcp",
+    "operationId": "op-d1-open-1"
   },
   "existingSummary": {
     "binding": "confirmed",
@@ -52,46 +87,43 @@
     },
     "allSourcesSimulated": true
   },
-  "window": {
-    "status": "ok",
-    "port": 59019,
-    "logs": {
-      "stdout": "\r\n",
-      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:59019/devtools/browser/e9508e1e-c5a8-49f1-b883-efd7e883280d\r\n"
-    },
-    "hasDeviceSummary": true,
-    "summaryText": "设备状态 · [sim] sim-board-1\n已确认\n真实运行\nHost 设备投影 2026-12-18 17:17:02\n刷新设备投影\n在线证据：interface=online · source=sim:debug · observedAt=2026-12-18 17:17:01 · validUntil=2026-12-18 17:17:31\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(simulated) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n尚未观测到设备输出（不代表设备无输出）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
-    "showsSimulatedDevice": true,
-    "screenshot": "window-device-summary.png"
-  },
   "progress": [
     {
-      "at": 1797585422510,
+      "at": 1797589333095,
       "step": 0,
       "operationId": "op-d1-e2e-run"
     },
     {
-      "at": 1797585422547,
+      "at": 1797589334100,
       "step": 1,
-      "operationId": "op-d1-e2e-run"
-    },
-    {
-      "at": 1797585422595,
-      "step": 2,
       "operationId": "op-d1-e2e-run"
     }
   ],
+  "window": {
+    "status": "ok",
+    "port": 64766,
+    "logs": {
+      "stdout": "\r\n",
+      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:64766/devtools/browser/a828fcd6-5d66-4167-8280-080f33449720\r\n"
+    },
+    "hasDeviceSummary": true,
+    "summaryText": "设备状态 · [sim] sim-board-1\n已确认\n真实运行\nHost 设备投影 2026-12-18 18:22:14\n刷新设备投影\n在线证据：interface=online · source=sim:debug · observedAt=2026-12-18 18:22:13 · validUntil=2026-12-18 18:22:43\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(simulated) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 18:22:15.012\n[sim] debug op=op-d1-e2e-run · action=debug.run · phase=running · progress=1/32 · session=sim-debug-1 · source=simulated\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "showsSimulatedDevice": true,
+    "operationIdVisible": true,
+    "showsDebugFeedback": true,
+    "screenshot": "window-device-summary.png"
+  },
   "run": {
     "cancelled": true,
     "code": "session/aborted",
     "operationId": "op-d1-e2e-run",
-    "reason": "caller"
+    "reason": "caller",
+    "via": "dev-mcp"
   },
   "cursor": {
-    "nextCursor": 7,
+    "nextCursor": 6,
     "phases": [
       "started",
-      "progress",
       "progress",
       "progress",
       "cancel-requested",
@@ -99,17 +131,23 @@
     ],
     "operationIds": [
       "op-d1-e2e-run"
-    ]
+    ],
+    "via": "dev-mcp"
   },
   "close": {
     "closed": true,
     "state": "closed",
-    "simulated": true
+    "simulated": true,
+    "via": "dev-mcp"
   },
   "afterClose": {
     "state": "closed",
     "occupancy": "idle",
     "occupancySource": "sim:debug"
+  },
+  "windowSummaryAfterClose": {
+    "feedback": "[sim] debug op=op-d1-e2e-run · action=debug.run · phase=cancelled · progress=2/32 · session=sim-debug-1 · source=simulated",
+    "operationIdVisible": true
   },
   "statsAfterClose": {
     "simulated": true,
@@ -121,62 +159,13 @@
     "processes": 0,
     "pending": 0
   },
-  "steps": [
-    {
-      "name": "probe",
-      "status": 200,
-      "ok": true,
-      "code": null
-    },
-    {
-      "name": "open",
-      "status": 200,
-      "ok": true,
-      "code": null
-    },
-    {
-      "name": "devices.state (before)",
-      "status": 200,
-      "ok": true,
-      "code": null
-    },
-    {
-      "name": "cancel",
-      "status": 200,
-      "ok": true,
-      "code": null
-    },
-    {
-      "name": "run result",
-      "status": 400,
-      "ok": false,
-      "code": "session/aborted"
-    },
-    {
-      "name": "read",
-      "status": 200,
-      "ok": true,
-      "code": null
-    },
-    {
-      "name": "close",
-      "status": 200,
-      "ok": true,
-      "code": null
-    },
-    {
-      "name": "state (after close)",
-      "status": 200,
-      "ok": true,
-      "code": null
-    },
-    {
-      "name": "stats (after close)",
-      "status": 200,
-      "ok": true,
-      "code": null
-    }
-  ],
+  "crossSurface": {
+    "operationId": "op-d1-e2e-run",
+    "hostRpcVisible": true,
+    "mcpVisible": true,
+    "windowVisible": true,
+    "windowRequested": true
+  },
   "hostLogs": {
     "stdout": "",
     "stderr": ""
@@ -200,6 +189,10 @@
     "reason": "debug-sim-disabled"
   },
   "disabledDevices": [],
+  "devMcpDisabledExit": {
+    "exit": 2,
+    "stderr": "[dev-mcp] disabled: SKYLIGHT_DEBUG_SIM=1 and an explicit SKYLIGHT_HOME are required\n"
+  },
   "disabledSteps": [
     {
       "name": "stats",
@@ -227,5 +220,5 @@
   "disabledHostExit": {
     "exit": 0
   },
-  "log": "[D1] starting isolated host (enabled)\n[D1] probe → 200 ok\n[D1] open → 200 ok\n[D1] devices.state (before) → 200 ok\n[D1] cancel → 200 ok\n[D1] run result → 400 session/aborted\n[D1] read → 200 ok\n[D1] close → 200 ok\n[D1] state (after close) → 200 ok\n[D1] stats (after close) → 200 ok\n[D1] starting isolated host (default off)\n[D1-off] stats → 200 ok\n[D1-off] probe → 400 device/unsupported\n[D1-off] devices.list → 200 ok"
+  "log": "[D1] starting isolated host (enabled)\n[D1] dev MCP initialized with one dev-only debug tool\n[D1] starting isolated host (default off)\n[D1-off] stats → 200 ok\n[D1-off] probe → 400 device/unsupported\n[D1-off] devices.list → 200 ok"
 }
