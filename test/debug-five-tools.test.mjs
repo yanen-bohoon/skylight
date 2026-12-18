@@ -562,6 +562,14 @@ test('A1: real /mcp path lists and calls the five debug tools with an MCP projec
       params: { name: 'debug', arguments: { project: PROJECT, action: 'probes' } },
     });
     assert.equal(universal.error.code, -32602, '不存在第六个万能 debug 工具');
+    const viaRpc = await fetch(`http://127.0.0.1:${port}${ENDPOINTS.RPC}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-skylight-token': token },
+      body: JSON.stringify({ action: 'debug.session', params: { projectKey: PROJECT, action: 'probes' }, client: { kind: 'mcp' } }),
+    });
+    const rpcBody = await viaRpc.json();
+    assert.equal(rpcBody.ok, false, 'debug.* 不进入公开 /rpc 动作面');
+    assert.equal(rpcBody.error.code, 'host/internal');
   } finally {
     await host.close();
     await debugTools.dispose();
@@ -787,6 +795,18 @@ test('A2: no target, device mismatch, same-device contention, stale generation n
   assert.ok(['unsupported', 'state_unknown', 'disconnected'].includes(failed.error.code), JSON.stringify(failed.error));
   assert.equal(noTarget.debugTools.stats().sessions, 0);
   await noTarget.debugTools.dispose();
+
+  // 并发 open：opening 锁在 adapter 前，两个请求只能有一个启动 OpenOCD。
+  const concurrent = makeHarness();
+  const [firstOpen, secondOpen] = await Promise.all([
+    concurrent.call('debug.session', { ...OPEN_ARGS, requestId: 'concurrent-1' }),
+    concurrent.call('debug.session', { ...OPEN_ARGS, requestId: 'concurrent-2' }),
+  ]);
+  assert.equal([firstOpen, secondOpen].filter((result) => result.ok === true).length, 1, '并发 open 只能成功一个');
+  assert.equal(concurrent.created.length, 1, '并发 open 只允许一个适配器/OpenOCD');
+  const winner = firstOpen.ok === true ? firstOpen : secondOpen;
+  await concurrent.call('debug.session', { action: 'close', sessionId: winner.value.session.sessionId, generation: winner.value.session.generation });
+  await concurrent.debugTools.dispose();
 
   const { debugTools, created, call } = makeHarness();
   const wrong = await call('debug.session', {

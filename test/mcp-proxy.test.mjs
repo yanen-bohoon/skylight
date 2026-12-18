@@ -40,6 +40,7 @@ const ROOT_TOKEN = token43(9);
 async function startFakeHost(t, { pid = HOST_PID, rootToken = ROOT_TOKEN, registerGate = null } = {}) {
   const health = { pid, state: 'running', protocol: PROTOCOL_VERSION };
   const actions = [];
+  const mcpCalls = [];
   const registers = [];
   const issued = [];
   const expired = new Set();
@@ -102,6 +103,17 @@ async function startFakeHost(t, { pid = HOST_PID, rootToken = ROOT_TOKEN, regist
       });
       return;
     }
+    if (request.method === 'POST' && url.pathname === '/mcp') {
+      onBody(request, (body) => {
+        const token = request.headers[TOKEN_HEADER];
+        mcpCalls.push({ body, token });
+        if (!issued.includes(token) || expired.has(token)) return unauthorized(response);
+        const id = body?.id;
+        const text = JSON.stringify({ ok: true, tool: body?.params?.name, probes: [] });
+        send(response, 200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } });
+      });
+      return;
+    }
     if (request.method === 'POST' && url.pathname === '/rpc') {
       onBody(request, (body) => {
         const token = request.headers[TOKEN_HEADER];
@@ -127,6 +139,7 @@ async function startFakeHost(t, { pid = HOST_PID, rootToken = ROOT_TOKEN, regist
     url,
     health,
     actions,
+    mcpCalls,
     registers,
     issued,
     /** 主机重启的替身：换一把 root token，已发的项目级令牌全部失效（§4.1）。 */
@@ -942,4 +955,20 @@ test('validation: callTool rejects missing/invalid project before touching the h
   assert.equal(arrayArgs.error.code, 'tool/invalid-arguments');
   assert.equal(host.registers.length, 0, '非法 project 不注册');
   assert.equal(host.actions.length, 0, '非法 project 不落 /rpc');
+});
+
+
+test('debug tools: stdio proxy routes debug.* to /mcp, never public /rpc', async (t) => {
+  const directory = await tempDir(t, 'u22-debug-mcp-');
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+  const link = linkFor({ directory, hello: async () => helloFor(discoveryFile) });
+  const result = await link.callTool('debug_session', { project: 'C:/work/a', action: 'probes' });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.equal(result.value.tool, 'debug_session');
+  assert.equal(host.mcpCalls.length, 1, 'debug 工具只走 /mcp');
+  assert.equal(host.mcpCalls[0].body?.method, 'tools/call');
+  assert.equal(host.mcpCalls[0].body?.params?.name, 'debug_session');
+  assert.equal(host.mcpCalls[0].body?.params?.arguments?.project, 'C:/work/a');
+  assert.deepEqual(host.actions, [], 'debug 工具不得走公开 /rpc');
 });

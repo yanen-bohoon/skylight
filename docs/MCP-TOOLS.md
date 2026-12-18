@@ -674,23 +674,25 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 6553
 "debug-disabled"`），不构造适配器、不启动进程。
 
 - `debug_session`：`probes`（只读系统枚举，不启动 OpenOCD/不开串口）、`open`（显式连接，
-  需要 `deviceRef/probeRef/profileRef/requestId`）、`state`（默认缓存，`refresh:true` 显式
-  刷新链路）、`capabilities`（硬件/驱动/实机/当前可调用四维）、`close`（幂等，逐项清理；
-  手动暂停不无条件 resume）。
-- `debug_inspect.read`：`snapshotId` 或 `sessionId+generation` 二选一。历史快照只从同一次
-  capture 解析，缺项 `not_captured`、过期 `expired`，绝不访问当前硬件补读。实时读只对已
-  验证停止的核，运行核 `needs_halt`；不隐式 pause/reset/连接。
+  需要 `deviceRef/probeRef/profileRef/requestId`，可带受控 `elfRef`）、`state`（默认缓存，
+  `refresh:true` 显式刷新链路）、`capabilities`（硬件/驱动/实机/当前可调用四维，含硬件槽）、
+  `close`（幂等，移除自有断点/观察点并逐项清理；手动暂停不无条件 resume）。
+- `debug_inspect.read`：`snapshotId` 或 `sessionId+generation`（实时读需 `grantRef action=inspect`）
+  二选一。历史快照只从同一次 capture 解析，缺项 `not_captured`、过期 `expired`，绝不访问
+  当前硬件补读；变量/任务按同一快照里的 ELF 符号本地解码，未证明固件匹配时 `verified:false`。
+  实时读只对已验证停止的核，运行核 `needs_halt`；不隐式 pause/reset/连接。
 - `debug_control`：`capture` 在一条本地操作内完成预检→记录原状态→条件 halt→预算采集→
-  只恢复本次暂停的核→读回核实；恢复未确认时顶层 `restore_failed`，仍带 `snapshotId`。
-  `halt/resume` 只支持 CPU0。`reset/step/breakpoint_*/watchpoint_*` 需要独立 `grantRef`，
-  本期授权通过后明确 `unsupported`/`not-implemented`，不发硬件命令。`plan` 只计算。
-- `debug_trace`：只接真实 `serial_event`（既有串口会话 RX 事件），有界环形缓冲、独立游标、
+  只恢复本次暂停的核→读回核实；恢复未确认时顶层 `restore_failed`。`halt/resume/reset/step/
+  breakpoint_*/watchpoint_*` 都要 `requestId` 与 action-scoped `grantRef`。`reset` 用
+  `resetType:halt|run|init`；`step` 只做指令级，source level 缺 DWARF 明确 unsupported；
+  断点/观察点只用硬件槽、返回自有句柄、close 前移除并核验，软件断点明确拒绝（不写内存）。`plan` 只计算。
+- `debug_trace`：`start` 需要 `grantRef action=trace`；只接真实 `serial_event`（既有串口会话 RX 事件），有界环形缓冲、独立游标、
   覆盖/过滤/源丢失区分；RTT/SWO/采样模式未验证前明确 `unsupported`。禁止拿 Host 日志冒充
   硬件跟踪，禁止循环 halt/resume。
 - `debug_experiment`：`plan` 规范化声明式条件/采集/比较/预算，返回指纹、有效期、缺失条件；
   拒绝任意脚本、递归、未授权 capture。首个事件只建立基准（6 个事件 = 5 个间隔）；缺口间隔
   无效、无样本不判通过、超时保留样本、时钟标为 `host-observed`。`start` 本期在全部校验后
-  明确 `unsupported`（运行器后续单元补齐）。
+  明确 `unsupported`（运行器后续单元补齐）；`start` 需 `grantRef action=experiment`，计划含 capture 时同一 grant 还需覆盖 capture。
 
 错误码：`invalid_argument / unsupported / permission_denied / request_conflict / busy /
 stale_session / stale_stop / needs_halt / unsafe_read / not_captured / expired / timeout /
@@ -698,5 +700,10 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 `retryable`、`reference`、`next`。五工具的返回摘要还带 `source: "real"`、`simulated:false`、
 `operationId`、适用的 `sessionId/generation/runId/stopId/snapshotId/traceId/planId`。
 
-12 KB 预算：工具描述与参数级 description 已压缩，`JSON.stringify(TOOLS)` 当前 12,193 B
-（上限 12,288 B）。测量脚本：`scripts/debug-five/budget.mjs`。
+12 KB 预算：工具描述与参数级 description 已压缩，Phase 2A 新增字段后 `JSON.stringify(TOOLS)`
+为 **12,236 B / 12,288 B（余 52 B）**；测量脚本：`scripts/debug-five/budget.mjs`。
+
+Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开动作与既有壳能力），五工具只经
+`/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。
+grant 由隔离根 `debug-grants.json` 或 `SKYLIGHT_DEBUG_GRANTS` 配置，`scripts/debug-five/grant.mjs`
+提供 issue/list/revoke。

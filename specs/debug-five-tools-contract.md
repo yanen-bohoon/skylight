@@ -158,8 +158,11 @@ Host 在一条本地操作内按下列次序执行。
 
 五个动作**不加入** `host/protocol.js` 的既有 41 个公开动作表；`host/actions.js` 新增
 `dispatchDebug()`，与 `dispatch()` / `dispatchShell()` 共用同一个 `runRequest`（令牌、
-参数、作用域、身份、操作登记、信封都不另写）。`/rpc` 与 `/mcp` 按动作名选择这条登记表；
-选择登记表不是授权。`debug.*` 是新的动作族，不在既有 G4 静态守卫的族表内（G4 的已知边界），因此动作名只由 `host/debug-tools-contract.js` 一份来源提供，并由本契约与测试逐项核对。
+参数、作用域、身份、操作登记、信封都不另写）。Phase 2A 决策：**`/rpc` 不接受 `debug.*`**
+（仍只认 41 个公开动作与既有壳能力），`/mcp` 的 tools/call 选择这条登记表；stdio MCP 代理把
+五工具改走 `/mcp`。选择登记表不是授权。`debug.*` 是新的动作族，不在既有 G4 静态守卫的族表内
+（G4 的已知边界），因此动作名只由 `host/debug-tools-contract.js` 一份来源提供，并由本契约与
+测试逐项核对。
 
 ## A.2 既有字段 → v2.0 字段
 
@@ -227,7 +230,7 @@ Host 在一条本地操作内按下列次序执行。
 | 2 | 历史快照补读 | 无快照；每次 `run` 都读当前寄存器。 | `snapshotId` 不可变；`debug_inspect.read` 只按同一 capture 的 snapshot 解析；缺项 `not_captured`；过期 `expired`；历史读不发硬件命令；实时读只对已验证已停核，运行核 `needs_halt`，不隐式 pause/reset/connect。 | 已实现；测试用适配器请求计数断言历史读 0 次硬件调用。 |
 | 3 | 真实 trace 来源 | 无 trace；只有 Host 日志/进度摘要。 | 只接真实 `serial_event`（既有串口会话 RX 事件）；有界环形缓冲、独立游标、覆盖/过滤/源丢失区分；禁止 Host 日志冒充；禁止循环 halt/resume；RTT/SWO 未验证前明确 `unsupported`。 | trace 真实串口事件路径已实现；RTT/SWO 保留未支持标记。 |
 | 4 | experiment 样本有效性 | 无实验。 | 6 事件 5 间隔（0/1000/2000/4500/5500/6500 → 均值 1300ms，仅第 3 个 2500ms 异常）；序号/时间缺口无效；无样本不判通过；超时保留样本；取消后不再开下一轮；禁止任意脚本/递归；跨运行标注固件/配置/时钟差异；主机到达时间不推断微秒因果。 | 计划/指纹/有效期/授权/取消与纯计算已实现；真实运行器明确 `unsupported`，后续单元补齐。 |
-| 5 | 入口 | `action:null`、`entries:['shell']`、`mcp:null`；只有 root+shell 能经 `/rpc` 壳分派口。 | 五个独立公开 MCP 工具；项目级 MCP 令牌可调用；`/rpc` 同一 `dispatchDebug` 路径；不再要求 `humanTerminalInput`，但默认关闭与 grantRef 仍在。 | 新增 `DEBUG_ACTION_LIST` 与 `dispatchDebug`；D4 壳入口保留为开发/回归，生产组合根在五工具启用时关闭 D4 旧入口，避免第二个进程。 |
+| 5 | 入口 | `action:null`、`entries:['shell']`、`mcp:null`；只有 root+shell 能经 `/rpc` 壳分派口。 | 五个独立公开 MCP 工具；项目级 MCP 令牌经 `/mcp` 调用；`/rpc` **不**接受 `debug.*`；不再要求 `humanTerminalInput`，但默认关闭与 grantRef 仍在。 | 新增 `DEBUG_ACTION_LIST` 与 `dispatchDebug`；stdio 代理把 debug 工具切到 `/mcp`；D4 壳入口保留为开发/回归，生产组合根在五工具启用时关闭 D4 旧入口，避免第二个进程。 |
 | 6 | 授权 | root+shell 人类能力。 | 既有项目令牌/作用域 + `grantRef`（绑定项目/设备/动作/有效期，`SKYLIGHT_DEBUG_GRANTS` 配置）；capture 未带 grant 时只允许会话发起者（`actor`）；reset/step/断点/观察点必须独立 grant。 | 没有第二套令牌或第二个人机门；grant 只做 v2.0 要求的动作级/有效期绑定。 |
 | 7 | 错误码 | `device/*`/`session/*`。 | v2.0 建议集合；新增 `request_conflict`（v2.0 §2.4 点名）与 `cancelled`；错误含 `stage/executed/retryable/reference/next`。 | 五工具边界做显式映射；D4 旧入口不改名。 |
 | 8 | 默认关闭 | 三条门（flag+隔离 HOME+工具路径）。 | 完全复用同一门；关闭时 `probes` 只读枚举、`open` 回 `unsupported`、不构造适配器/进程/计时器。 | 已实现并测试。 |
@@ -268,17 +271,17 @@ Host 在一条本地操作内按下列次序执行。
 | 项 | 值 |
 |---|---|
 | 本期前 12 工具基线 | 11,791 B（单条最长 887，既有记录） |
-| 本期 17 工具、压缩后 | **12,193 B**（余量 95 B） |
+| 本期 17 工具、压缩后（Phase 2A 新增字段后） | **12,236 B**（余量 52 B） |
 | 单条最长 | `debug_experiment` 684 字符；既有最长 `serial_flash` 453 |
 | 测量脚本 | `scripts/debug-five/budget.mjs` |
 | 压缩手段 | 参数级 `description` 导出前统一剥掉；工具描述压缩；长示例/字段说明放 `docs/MCP-TOOLS.md` 与 `debug_session.capabilities` |
 
-余量只有 95 B，后续任何工具描述/参数新增都必须先压缩或单独评审预算；本期不私改 12,288。
+余量只有 52 B，后续任何工具描述/参数新增都必须先压缩或单独评审预算；本期不私改 12,288。
 
 ## A.7 外部语义差异/决策（评审前先报）
 
-1. **五个 debug 动作不在既有 41 个公开动作表内。** 它们有独立的 `DEBUG_ACTION_LIST`，经 `dispatchDebug()` 可达；`/rpc` 会接受这五个动作名。若评审把“`/rpc` 只接受 41 个动作名”视为冻结外部契约，这是一处新增；替代方案是把五工具只接到 `/mcp` 与壳内部调用，不给 `/rpc` 选路。本期选择前者以复用同一管线并满足“MCP/窗口/CLI 同一 Host 服务”。
-2. **grantRef 的配置方式。** v2.0 要求授权绑定项目/设备/动作/影响/范围/有效期，但未给签发者。本期用 `SKYLIGHT_DEBUG_GRANTS`（隔离开发配置）提供 `{id,projectKey,deviceId,actions,expiresAt}`；没有 grant 时 capture 允许会话发起者（`actor`）执行，reset/step/断点/观察点必须 grant。若评审要求 capture 也必须每次 grant，需要新增签发/配置入口。
+1. **五个 debug 动作不在既有 41 个公开动作表内。** 它们有独立的 `DEBUG_ACTION_LIST`，经 `dispatchDebug()` 可达。**Phase 2A 收紧：`/rpc` 不接受 `debug.*`，只经 `/mcp` 与壳/测试内部 `dispatchDebug()` 可达；stdio MCP 代理把五工具改走 `/mcp`。** 避免 `/rpc` 公开动作面从 41 个悄悄变成 46 个。若评审认为 MCP 之外的 CLI 也必须走 `/rpc`，替代方案是给壳增加一条内部调试入口，而不是把 `debug.*` 加入公开动作表。
+2. **grantRef 的配置方式。** v2.0 要求授权绑定项目/设备/动作/影响/范围/有效期，但未给签发者。Phase 2A 用隔离根 `debug-grants.json` 或 `SKYLIGHT_DEBUG_GRANTS` 提供 `{id,projectKey,deviceId,actions,impact,scope,expiresAt}`，并提供 `scripts/debug-five/grant.mjs issue/list/revoke`。**已收紧：capture/control/inspect-live/trace/experiment start 都需要 action-scoped grant，不再允许会话发起者隐式放行。** 若评审要求账户级审批，需另行设计入口，不能把请求体自称当授权。
 3. **错误码集合。** v2.0 §2 的“建议错误码”未列 `request_conflict`（§2.4 点名）与 `cancelled`；本期都纳入并写进错误文档，未改 v2.0 已有码。
 4. **trace/experiment 本期边界。** trace 只接 `serial_event`；experiment 只做 plan/校验/纯计算。v2.0 允许按能力声明未支持，但“五项全部有可用路径”需后续单元补齐真实 trace 丢失核算与 experiment 运行器。
 5. **生产组合根互斥。** 五工具启用时关闭 D4 旧壳入口，避免同一 Host 对同一探针开第二个 OpenOCD 进程；D4 代码与测试保留作回归基线。若评审要求同时保留两个入口，需要加跨服务探针锁。
@@ -291,3 +294,94 @@ Host 在一条本地操作内按下列次序执行。
 3. **experiment 单元**：真实事件触发、样本窗口、超时/取消清理、跨运行比较；A6 实机原始序号与异常引用。
 4. **授权/审计单元**：grant 签发/配置文件/过期清理；A8 扩展到断点/观察点；审核日志字段复核。
 5. **A7 资源/UI 单元**：窗口/MCP/归档同源摘要；关闭后 60 秒资源与句柄复查；12 KB 余量重新测量。
+
+---
+
+# 附录 B：Phase 2A 实现与真实 S3 记录（2026-12-18）
+
+本附录记录第二阶段 A 的实现约定、真实 S3 结果与 §8 决策状态；不改变 v2.0 第 1–7 节。
+
+## B.1 真实 Tcl 命令映射（已用真实 S3 验证）
+
+| 动作 | 真实 OpenOCD Tcl | 说明 |
+|---|---|---|
+| 选中 CPU0 | `targets esp32s3.cpu0` | 真实 OpenOCD 默认 current target 可能是 cpu1；Halt/reg/read_memory 都作用于 current target，所以 capture/step/reset/bp/wp 前必须选中 CPU0。 |
+| 状态 | `esp32s3.cpu0 curstate` | 返回 `running`/`halted`；`targets` 表格也带 State，但 `curstate` 更直接。 |
+| halt/resume | `halt` / `resume` | 选中 CPU0 后执行；状态读回。 |
+| 内存 | `read_memory <addr> 32 <count>` | 32 位字、count=length/4；适配器按小端还原 bytes；只读、不写。 |
+| step | `step` | 指令级；服务层 `level:"source"` 在缺 DWARF 时明确 `unsupported`，不静默降级。 |
+| reset | `reset halt|run|init` | CPU0/CPU1 都可能被 SoC reset 影响；服务只报告 CPU1 `unknown`，不宣称双核。 |
+| 断点 | `bp <addr> <len> hw` / `rbp <addr>` / `bp` | 只允许 `hw`（软件断点会写内存，明确拒绝）；句柄由服务分配，close 前移除并核验。 |
+| 观察点 | `wp <addr> <len> r|w|a` / `rwp <addr>` / `wp` | 只读/写/访问类型；真实 S3 观察到 2 个硬件观察点可设，第 3 个失败；总数写 `unknown`。 |
+| 断点列表 | `bp` / `wp` | 用于设后/移除后的核验，不作为容量硬编码。 |
+
+真实 S3 上 `reg epc1/exccause/excvaddr` 可读；`reg sp` 不存在（Xtensa SP 是 `a1`）。CPU1
+examination 本次实测为 `succeeded`，但本单元不读/不 halt CPU1，状态仍为 `unknown`，
+`dualCoreClaim:false`——这是“观察到 examination 成功”与“未验证双核运行”的区别。
+
+## B.2 grant（授权）收紧
+
+- grant 配置：受控 `SKYLIGHT_DEBUG_GRANTS` JSON 或隔离 `SKYLIGHT_HOME/debug-grants.json`；
+  `scripts/debug-five/grant.mjs` 提供 issue/list/revoke。文件只写隔离根，不接任意路径。
+- 绑定：`projectKey`、`deviceId`、`actions[]`、可选 `impact[]`、`scope:"device"`、`expiresAt`；
+  每次动作重新校验项目/设备/动作/影响/范围/有效期。
+- 动作词：`capture/halt/resume/reset/step/breakpoint/watchpoint/inspect/trace/experiment`。
+- **收紧**：不再有“会话发起者隐式放行”。capture/control/inspect-live/trace/experiment start
+  都必须带有效 grantRef；reset/step/断点/观察点按动作分别授权；实验夹带 capture 还要求同一
+  grant 覆盖 capture。
+- 审计：拒绝与使用都在既有 host-audit 行记录 `grantId`/`grantResult`/`operationId`（不写完整
+  grant、不写令牌）；过期/动作/设备/项目不匹配分别可追溯。
+
+## B.3 inspect 符号/ELF
+
+- `elfRef` 只接受受控配置（`SKYLIGHT_DEBUG_ELFS` 或隔离根 `debug-elfs.json`）里的 key，
+  不接任意路径；ELF32 Xtensa 解析 `.symtab`、build-id。
+- capture 时按 ELF 符号地址把变量/`pxCurrentTCBs`（或 `pxCurrentTCB`）所需内存加入同一
+  快照；inspect 只用快照内存本地解码，缺变量/缺符号 `not_captured`，不访问当前硬件补齐。
+- 设备固件 build-id 未读时所有符号标 `symbolMatch.verified:false`；只给原始地址/未验证值。
+- `tasks` 只在 CPU0 解 `pxCurrentTCBs[0]`/`pxCurrentTCB` 指针，不解 TCB 全布局；当前
+  receiver 固件 ELF 无该符号，真机明确 `not_captured`。变量真机用 `owner-receiver.elf` 的
+  `ESP_HAL_WAKE_LOCK_COUNT` 验证。
+
+## B.4 Phase 2A 真实 S3 结果（run-final3，69/69 检查通过）
+
+- 前置：COM19/MI_00/PnP、MI_02、真工具 SHA256/4,131,328 B、无其他 OpenOCD/electron/skylight；
+  serial pre/post COM19 均打开并有 `RX ready`。
+- 真实路径：probes（不启动 OpenOCD）→ open（MAC、CPU0 examined、CPU1 examination 实测
+  succeeded 但状态 unknown、connect halt/Reset cause 3 如实记录）→ state/capabilities →
+  capture（before running/after running/restore resumed、pause duration）→ snapshot inspect（PC/PS/A1、
+  ELF 变量、缺变量 not_captured、tasks not_captured）→ 实时读 running 拒绝 needs_halt、halt 后
+  成功 → reset halt（stopId/rebind、CPU1 unknown）→ step → hardware breakpoint hit stopId →
+  watchpoint set/remove → close（debug register cleanup、pid 不存在、Tcl 端口拒绝、串口恢复）。
+- A7：真实 Electron 窗口既有 `[data-sh-device-summary]` 显示同一 capture operationId、
+  `core=running`、`restore=resumed`、`source=real`；MCP/窗口/审计同一摘要。
+- A8：无 grant reset、错误核、陈旧 stopId、未知 MMIO、实验未授权 capture、无 grant 断点都
+  在触碰硬件前失败；host-audit 记录 debug 动作与 grant 拒绝。
+- 失败注入（假工具）：读取失败仍 resume、hang-resume 顶层 restore_failed、并发 open 只启一个
+  适配器、并发 capture 控制 busy、过期快照、未授权/过期/wrong-action grant、断点/观察点
+  资源与移除、ELF 合成变量/任务。
+
+## B.5 §8 决策状态（Phase 2A，仍待专家评审）
+
+1. `/rpc` 不接 debug.*；MCP-only + 壳内部 dispatch；stdio 代理改走 `/mcp`。替代方案见 §A.7。
+2. grant 收紧为 action-scoped；无会话发起者隐式放行。签发入口为隔离根 CLI/配置；若评审要求
+   账户级审批，需要另行设计入口，不能把请求体自称当授权。
+3. 错误码保留 `request_conflict`（v2.0 §2.4 点名）与 `cancelled`（取消终态）；其余用 v2.0
+   建议集合。
+4. 生产组合根在五工具启用时关闭 D4 旧壳入口，避免同探针第二个 OpenOCD；替代方案是跨服务
+   探针锁，当前不引入。
+5. `onClose:"leave"|"resume_if_host_paused"` 保留；默认 leave，手动暂停不自动恢复。
+6. trace/experiment 真实运行器仍留 2B；本单元未改其契约/接口。
+
+## B.6 测试与未实现/未验（2B 与后续）
+
+全量 `npm test`：1949 总 / 1932 过 / 7 红 / 10 跳过；7 红与既有基线同名（ensure-electron 4、host-composition 2、intermittent-tools 1）。五工具定向 15/15、grant 2/2、MCP face/proxy、编码 drift 9/9。
+
+### 未实现/未验
+
+- 真实 trace RTT/SWO/源丢失核算、experiment 真实运行器。
+- 真实断点命中当前用“halt 后 PC 匹配自有断点地址”推断；watchpoint 命中/Stop 原因未由
+  OpenOCD 事件流直接证明，写 `watchpoint_or_halt`/unknown，不冒充。
+- 源码级 step、DWARF 行表、完整 FreeRTOS TCB 任务列表；当前明确 unsupported/not_captured。
+- CPU1 未读/未 halt；examination succeeded 只是 OpenOCD 事实，不是双核运行证据。
+- 真实 reset 的 CPU1/串口副作用按现场记录；不承诺无扰。

@@ -147,7 +147,9 @@ function feedbackNode(h, t, view) {
     });
   }
   const time = Number.isFinite(feedback.hostTime) ? formatHostTime(feedback.hostTime, t('timeUnavailable')) : t('timeUnavailable');
-  const source = feedback.source === 'device' ? 'device' : t('deviceFeedbackUnknownSource');
+  const source = feedback.source === 'device'
+    ? 'device'
+    : feedback.source === 'debug' ? t('deviceFeedbackDebugSource') : t('deviceFeedbackUnknownSource');
   const text = typeof feedback.text === 'string' ? feedback.text : '';
   const staleTag = view.stale === true ? ` ${t('deviceStaleSuffix')}` : '';
   return deviceStatusLine(h, 'feedback', [

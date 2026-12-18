@@ -40,7 +40,7 @@ export function normalizeGrant(raw) {
     return { ok: false, reason: 'grant-actions' };
   }
   if (!Number.isFinite(raw.expiresAt)) return { ok: false, reason: 'grant-expiry' };
-  const impact = raw.impact === undefined
+  const impact = raw.impact === undefined || raw.impact === null
     ? null
     : Array.isArray(raw.impact) && raw.impact.every((item) => typeof item === 'string') ? [...raw.impact] : undefined;
   if (impact === undefined) return { ok: false, reason: 'grant-impact' };
@@ -51,7 +51,7 @@ export function normalizeGrant(raw) {
     projectKey,
     deviceId,
     actions: [...new Set(raw.actions.map((action) => action.trim()))],
-    impact,
+    ...impact === null ? {} : { impact },
     scope,
     expiresAt: raw.expiresAt,
     issuedAt: Number.isFinite(raw.issuedAt) ? raw.issuedAt : null,

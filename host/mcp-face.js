@@ -419,8 +419,8 @@ const TOOL_DEFINITIONS = [
       + 'fingerprint and expiry; it rejects scripts, recursion and capture/snapshot without '
       + 'grantRef action=capture. 6 events form 5 intervals; gaps invalid, no samples never pass, timeout keeps '
       + 'samples, clock host-observed. start needs grantRef action=experiment (plus capture when planned) and '
-      + 'validates plan/generation; live runtime is unsupported without hardware. Example: '
-      + 'debug_experiment({project:"demo",action:"plan",sessionId:"dbg-1",generation:1,'
+      + 'validates plan/generation; live runtime unsupported. Example: '
+      + 'debug_experiment({project:"demo",action:"plan",sessionId:"dbg-1",'
       + 'trigger:{source:"serial_event",streamRef:"s1"},collect:[{kind:"event_interval_ms"}],'
       + 'compare:{metric:"event_interval_ms",op:"gt",threshold:2000}}) → {ok,planId,fingerprint}.',
     inputSchema: withProject({
@@ -542,7 +542,8 @@ export const INSTRUCTIONS = 'Every tool call requires an explicit project argume
   + 'agent to read directly; the default response and every error never contain host paths. Real debugging is '
   + 'available only through the five independent tools debug_session, debug_inspect, debug_control, debug_trace and '
   + 'debug_experiment; it is off by default, and open returns unsupported without starting a process until the '
-  + 'isolated debug gate is enabled. Never use Host logs as hardware trace. If a call returns host-not-running, the proxy may start the Host once; if that '
+  + 'isolated debug gate is enabled. State-changing debug actions require an action-scoped grantRef issued in the '
+  + 'isolated home; debug.* is not a public /rpc action. Never use Host logs as hardware trace. If a call returns host-not-running, the proxy may start the Host once; if that '
   + 'returns host-launch-failed, tell the owner and wait for their decision.';
 
 /**

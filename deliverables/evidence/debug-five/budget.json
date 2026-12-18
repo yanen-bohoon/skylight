@@ -21,15 +21,15 @@
   ],
   "limitBytes": 12288,
   "baselineBytes": 11791,
-  "totalBytes": 12193,
-  "marginBytes": 95,
-  "deltaFromBaseline": 402,
+  "totalBytes": 12236,
+  "marginBytes": 52,
+  "deltaFromBaseline": 445,
   "longestDescription": {
     "name": "debug_experiment",
-    "descriptionChars": 684,
-    "descriptionBytes": 686,
+    "descriptionChars": 670,
+    "descriptionBytes": 672,
     "schemaBytes": 594,
-    "totalBytes": 1280
+    "totalBytes": 1266
   },
   "rows": [
     {
@@ -97,10 +97,10 @@
     },
     {
       "name": "serial_flash",
-      "descriptionChars": 453,
-      "descriptionBytes": 455,
+      "descriptionChars": 443,
+      "descriptionBytes": 445,
       "schemaBytes": 571,
-      "totalBytes": 1026
+      "totalBytes": 1016
     },
     {
       "name": "serial_wait",
@@ -118,38 +118,38 @@
     },
     {
       "name": "debug_session",
-      "descriptionChars": 485,
-      "descriptionBytes": 487,
+      "descriptionChars": 432,
+      "descriptionBytes": 434,
       "schemaBytes": 557,
-      "totalBytes": 1044
+      "totalBytes": 991
     },
     {
       "name": "debug_inspect",
-      "descriptionChars": 468,
-      "descriptionBytes": 470,
-      "schemaBytes": 353,
-      "totalBytes": 823
+      "descriptionChars": 482,
+      "descriptionBytes": 484,
+      "schemaBytes": 382,
+      "totalBytes": 866
     },
     {
       "name": "debug_control",
-      "descriptionChars": 616,
-      "descriptionBytes": 618,
-      "schemaBytes": 825,
-      "totalBytes": 1443
+      "descriptionChars": 593,
+      "descriptionBytes": 595,
+      "schemaBytes": 962,
+      "totalBytes": 1557
     },
     {
       "name": "debug_trace",
-      "descriptionChars": 601,
-      "descriptionBytes": 603,
-      "schemaBytes": 580,
-      "totalBytes": 1183
+      "descriptionChars": 533,
+      "descriptionBytes": 535,
+      "schemaBytes": 611,
+      "totalBytes": 1146
     },
     {
       "name": "debug_experiment",
-      "descriptionChars": 684,
-      "descriptionBytes": 686,
+      "descriptionChars": 670,
+      "descriptionBytes": 672,
       "schemaBytes": 594,
-      "totalBytes": 1280
+      "totalBytes": 1266
     }
   ]
 }

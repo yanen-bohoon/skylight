@@ -204,6 +204,7 @@ export function createDebugToolService({
   const generationByTarget = new Map();
   const sourceTraces = new Map();
   let adapterSequence = 0;
+  let opening = null;
   let sessionSequence = 0;
   let snapshotSequence = 0;
   let stopSequence = 0;
@@ -719,16 +720,30 @@ export function createDebugToolService({
     const problem = validateOpenParams(params);
     if (problem !== null) return problem;
     if (!active) return disabledFailure();
-    // 先走请求号：同一 requestId 的重试要拿到原结果（包括原 sessionId），不能被
-    // “已有活跃会话”挡成 busy；真正的新请求在 openSession 里再判会话上限。
-    return idempotent({
-      ctx,
-      projectKey: scope.projectKey,
-      requestId: params.requestId,
-      action: DEBUG_TOOL_ACTIONS.debug_session,
-      params: { action: 'open', ...params },
-      run: () => openSession(ctx, params, scope),
-    });
+    // 同设备/同探针锁必须在 adapter/spawn 之前：并发两个 open 都看到 sessions.size=0
+    // 时会各自建适配器，第二个 OpenOCD 就开了。opening 只保护 open 的构造阶段。
+    if (opening !== null) {
+      return debugError('busy', '已有 open 在途；同设备/同探针不能并发启动第二个 OpenOCD', {
+        stage: 'preflight',
+        retryable: true,
+        details: { reason: 'open-in-flight', requestId: opening.requestId },
+      });
+    }
+    opening = { requestId: params.requestId, at: now() };
+    try {
+      // 同一 requestId 的重试要拿到原结果（包括原 sessionId）；真正的新请求在
+      // openSession 里再判会话上限。
+      return await idempotent({
+        ctx,
+        projectKey: scope.projectKey,
+        requestId: params.requestId,
+        action: DEBUG_TOOL_ACTIONS.debug_session,
+        params: { action: 'open', ...params },
+        run: () => openSession(ctx, params, scope),
+      });
+    } finally {
+      opening = null;
+    }
   }
 
   async function openSession(ctx, params, scope) {
@@ -2463,8 +2478,9 @@ export function createDebugToolService({
     if (typeof address !== 'string' || !/^0x[0-9a-fA-F]+$/.test(address)) return 'address must be hex (0x...)';
     if (![2, 4].includes(length)) return 'breakpoint length must be 2 or 4';
     const value = Number.parseInt(address.slice(2), 16);
-    if (!Number.isSafeInteger(value) || value % length !== 0) return `address must be aligned to ${length}`;
-    return null;
+    // Xtensa 的 PC 可以是奇数地址（真实 step 实测 0x403c8ab9）；断点地址是否可用由
+    // OpenOCD/hardware 决定，Host 不先按 2/4 字节强行拒绝。内存/观察点仍严格对齐。
+    return Number.isSafeInteger(value) ? null : 'address is out of range';
   }
 
   async function actionBreakpointSet(ctx, params, scope) {
@@ -3242,6 +3258,7 @@ export function createDebugToolService({
     return {
       enabled: active,
       gate: active ? 'enabled' : (gateProblem ?? 'enabled=false'),
+      opening: opening !== null,
       sessions: sessions.size,
       closedSessions: closedSessions.size,
       snapshots: snapshots.size,

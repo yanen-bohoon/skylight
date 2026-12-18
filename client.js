@@ -724,6 +724,7 @@ window.__ModuleLoader__.load({
       deviceRecentFeedback: '最近设备反馈',
       deviceNoFeedback: '尚未观测到设备输出（不代表设备无输出）',
       deviceFeedbackUnknownSource: '来源未验证',
+      deviceFeedbackDebugSource: '调试',
       deviceVerification: '最近验证',
       deviceUnverified: '未验证（Host 无验证记录）',
       deviceRecentException: '最近异常',
@@ -1365,6 +1366,7 @@ window.__ModuleLoader__.load({
       deviceRecentFeedback: 'Latest device output',
       deviceNoFeedback: 'No device output observed yet (not proof of silence)',
       deviceFeedbackUnknownSource: 'Source unverified',
+      deviceFeedbackDebugSource: 'debug',
       deviceVerification: 'Latest verification',
       deviceUnverified: 'Unverified (no host verification record)',
       deviceRecentException: 'Latest exception',
@@ -26503,7 +26505,9 @@ window.__ModuleLoader__.load({
         });
       }
       const time = Number.isFinite(feedback.hostTime) ? formatHostTime(feedback.hostTime, t('timeUnavailable')) : t('timeUnavailable');
-      const source = feedback.source === 'device' ? 'device' : t('deviceFeedbackUnknownSource');
+      const source = feedback.source === 'device'
+        ? 'device'
+        : feedback.source === 'debug' ? t('deviceFeedbackDebugSource') : t('deviceFeedbackUnknownSource');
       const text = typeof feedback.text === 'string' ? feedback.text : '';
       const staleTag = view.stale === true ? ` ${t('deviceStaleSuffix')}` : '';
       return deviceStatusLine(h, 'feedback', [

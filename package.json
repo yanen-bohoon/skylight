@@ -14,6 +14,7 @@
     "test": "node --test --test-isolation=none \"test/*.test.mjs\"",
     "test:debug-five": "node --test --test-isolation=none test/debug-five-tools.test.mjs",
     "budget:debug": "node scripts/debug-five/budget.mjs",
+    "grant:debug": "node scripts/debug-five/grant.mjs",
     "demo:agent-loop": "node demo/agent-loop/run.mjs",
     "bench:log-render": "node scripts/bench-log-render.mjs",
     "ensure-electron": "node scripts/ensure-electron.mjs",

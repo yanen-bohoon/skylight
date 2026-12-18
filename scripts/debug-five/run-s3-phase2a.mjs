@@ -440,6 +440,14 @@ async function main() {
     check('open ELF loaded unverified', open.value.elf?.match?.verified === false && open.value.elf?.symbolCount > 0);
     check('connection pause/reset truthfully recorded', open.value.pauseImpact !== undefined && open.value.pauseImpact.automaticResume === false);
     check('open process is real OpenOCD', typeof runtime.pid === 'number' && pidAlive(runtime.pid));
+    const contention = await mcpCall('debug_session', {
+      project: PROJECT, action: 'open', deviceRef: DEVICE, probeRef: 'openocd', profileRef: 'esp32s3',
+      requestId: 'req-2a-open-contention',
+    });
+    step('open-contention', summarize(contention));
+    check('A2 same-device contention returns busy before second OpenOCD', contention.ok === false && contention.error?.code === 'busy');
+    const processesDuring = (await processSnapshot()).filter((row) => /openocd/i.test(row.ProcessName ?? ''));
+    check('A2 contention did not start second OpenOCD', processesDuring.length === 1, processesDuring);
 
     const state0 = await mcpCall('debug_session', { project: PROJECT, action: 'state', sessionId, generation });
     step('state-after-open', summarize(state0));
@@ -553,6 +561,9 @@ async function main() {
     check('watchpoint removed', wpRemove.ok === true);
     const resumeLast = await mcpCall('debug_control', { project: PROJECT, action: 'resume', sessionId, generation, requestId: 'req-2a-resume-last', grantRef: GRANT_ID });
     step('resume-last', summarize(resumeLast));
+    const resetRun = await mcpCall('debug_control', { project: PROJECT, action: 'reset', sessionId, generation, requestId: 'req-2a-reset-run', resetType: 'run', grantRef: GRANT_ID });
+    step('reset-run', summarize(resetRun));
+    check('reset run ok and leaves CPU0 running', resetRun.ok === true && resetRun.value?.after === 'running');
 
     // 8. A8 授权/参数负例（全部在触碰硬件前；adapter 已 open，但动作不应发命令）
     const noGrantReset = await mcpCall('debug_control', { project: PROJECT, action: 'reset', sessionId, generation, requestId: 'req-2a-reset-denied', resetType: 'halt' });
@@ -593,8 +604,18 @@ async function main() {
     // 10. audit + feedback (窗口/MCP 同源)
     const auditFile = join(home, 'ssh', 'host-audit.json');
     const audit = await readFile(auditFile, 'utf8').catch(() => '');
-    evidence.audit = { file: auditFile, hasDebugRows: /"debug\.(session|inspect|control|trace|experiment)"/.test(audit), bytes: audit.length, rows: (() => { try { const parsed = JSON.parse(audit); return Array.isArray(parsed?.entries) ? parsed.entries.slice(-12) : null; } catch { return null; } })() };
+    let auditEntries = [];
+    try { auditEntries = JSON.parse(audit)?.entries ?? []; } catch { auditEntries = []; }
+    evidence.audit = {
+      file: auditFile,
+      hasDebugRows: /"debug\.(session|inspect|control|trace|experiment)"/.test(audit),
+      bytes: audit.length,
+      operationIds: [...new Set(auditEntries.map((row) => row?.details?.operationId).filter((id) => typeof id === 'string'))],
+      grantDenials: auditEntries.filter((row) => row?.outcome === 'blocked' && row?.code === 'permission_denied').map((row) => ({ action: row.action, reason: row?.details?.reason, grantResult: row?.details?.grantResult })),
+      rows: auditEntries.slice(-16),
+    };
     check('audit records debug actions', evidence.audit.hasDebugRows);
+    check('audit carries capture operationId and grant denials', evidence.audit.operationIds.includes(CAP_ID) && evidence.audit.grantDenials.length >= 1, { operationIds: evidence.audit.operationIds, denials: evidence.audit.grantDenials });
     const feedback = await rpc({ action: 'devices.state', params: { deviceId: DEVICE } });
     evidence.feedback = summarize(feedback);
     check('devices.state recent.feedback exists', feedback.ok === true && typeof feedback.value?.recent?.feedback?.text === 'string');

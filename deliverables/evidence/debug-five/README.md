@@ -23,3 +23,11 @@ npm run budget:debug
 - 只用假 OpenOCD 进程（真子进程 + 真本机 TCP）与合成数据，不接板、不跑真 OpenOCD。
 - 真实 S3/OpenOCD 的 `target-state` / `read-memory` 命令映射未验，后续实机单元重跑 A2–A7。
 - `deliverables/evidence/debug-s3-demo-2/` 是既有 WIP，本单元未删除、未改动。
+
+## Phase 2A（2026-12-18）
+
+- 报告：`deliverables/U-调试专项-五工具-第二阶段A.md`
+- 真机最终证据：`phase2a/run-final3/s3-phase2a.json`（69/69 checks）、`serial-pre.txt`、`serial-post.txt`
+- `phase2a/run-1`/`run-2` 为中途失败记录，`run-final`/`run-final2` 为中途记录；以 `run-final3` 为准。
+- 复跑：Windows Node `scripts/debug-five/run-s3-phase2a.mjs --out ...`；前置要求 COM19/MAC/真 OpenOCD，未授权环境不要跑。
+- `manifest.json` / `git-cat-file-check.txt` 在最终提交后生成。
