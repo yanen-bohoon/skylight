@@ -10,14 +10,16 @@
 //! 截图：
 //!   rune-skylight-prototype.exe --snap out.png --scene log-active --size 1280x820 --scale 1
 
+mod host_source;
 mod icons;
 mod tokens;
 
 use std::ops::Range;
+use std::sync::mpsc::Receiver;
 
 use rune::tok::type_;
 use rune::{
-    AppSpec, Color, Cx, El, GrowthSpec, ScrollSpec, TextEdit, col, el, row, text, text_input,
+    AppSpec, Color, Cx, El, GrowthSpec, ScrollSpec, TextEdit, Waker, col, el, row, text, text_input,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,12 +35,20 @@ enum Scene {
     LogLight,
 }
 
+#[derive(Clone)]
+struct LogLine {
+    /// 玩家模型里的稳定行号：溢出丢最旧行后，存活行的 seq 不变（虚拟行 key 用它）。
+    seq: u64,
+    text: String,
+}
+
 struct State {
     scene: Scene,
     sidebar_open: bool,
     selected: bool,
     tab_open: bool,
-    lines: Vec<String>,
+    lines: Vec<LogLine>,
+    next_seq: u64,
     /// 交互模式下持续追加；场景下关闭，保证截图确定性。
     live: bool,
     next_append: f64,
@@ -79,6 +89,14 @@ struct State {
     retention: TextEdit,
     blacklist: [bool; 4],
     new_session_type: u8,
+    // 第四批：Host 只读接入。
+    host_mode: bool,
+    host_running: bool,
+    host_version: String,
+    host_sessions: Vec<host_source::SessionInfo>,
+    host_selected: Option<String>,
+    host_error: Option<String>,
+    host_rx: Option<Receiver<host_source::HostEvent>>,
 }
 
 const TOTAL_LINES: usize = 1000;
@@ -91,19 +109,32 @@ fn fixture_line(index: usize) -> String {
     line
 }
 
-fn fixture_lines() -> Vec<String> {
-    (0..TOTAL_LINES).map(fixture_line).collect()
+fn fixture_line_entry(seq: u64) -> LogLine {
+    LogLine { seq, text: fixture_line(seq as usize) }
+}
+
+fn fixture_lines() -> Vec<LogLine> {
+    (0..TOTAL_LINES as u64).map(fixture_line_entry).collect()
 }
 
 impl Default for State {
     fn default() -> Self {
+        let host_mode = std::env::var("SKYLIGHT_SOURCE")
+            .map(|value| value.eq_ignore_ascii_case("host"))
+            .unwrap_or(false);
+        let perf_feed = std::env::var("SKYLIGHT_PERF_FEED")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| *value > 0.0)
+            .unwrap_or(0.0);
         Self {
             scene: Scene::LogActive,
             sidebar_open: true,
-            selected: true,
-            tab_open: true,
-            lines: fixture_lines(),
-            live: std::env::var("SKYLIGHT_PERF_FEED").is_err(),
+            selected: !host_mode,
+            tab_open: !host_mode,
+            lines: if host_mode { Vec::new() } else { fixture_lines() },
+            next_seq: if host_mode { 1 } else { TOTAL_LINES as u64 },
+            live: !host_mode && perf_feed == 0.0,
             next_append: 0.0,
             auto_scroll: true,
             pin_bottom: true,
@@ -113,11 +144,7 @@ impl Default for State {
             thumb_top: 524.0,
             thumb_drag_y: 0.0,
             thumb_drag_base: 0.0,
-            perf_feed: std::env::var("SKYLIGHT_PERF_FEED")
-                .ok()
-                .and_then(|value| value.parse::<f64>().ok())
-                .filter(|value| *value > 0.0)
-                .unwrap_or(0.0),
+            perf_feed,
             perf_accum: 0.0,
             perf_last: 0.0,
             send: TextEdit::new(""),
@@ -140,24 +167,33 @@ impl Default for State {
             retention: TextEdit::new(""),
             blacklist: [true, false, false, false],
             new_session_type: 0,
+            host_mode,
+            host_running: false,
+            host_version: String::new(),
+            host_sessions: Vec::new(),
+            host_selected: None,
+            host_error: None,
+            host_rx: None,
         }
     }
 }
 
 impl State {
     fn append_line(&mut self) {
-        let index = self.lines.len();
-        self.lines.push(fixture_line(index));
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.lines.push(fixture_line_entry(seq));
         if self.lines.len() > MAX_LINES {
             self.lines.remove(0);
         }
     }
 
     fn append_perf_line(&mut self) {
-        let index = self.lines.len();
-        let mut line = format!("B{index:08} ");
-        line.extend(std::iter::repeat_n('x', 990 - line.len()));
-        self.lines.push(line);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let mut text = format!("B{seq:08} ");
+        text.extend(std::iter::repeat_n('x', 990 - text.len()));
+        self.lines.push(LogLine { seq, text });
         if self.lines.len() > MAX_LINES {
             self.lines.remove(0);
         }
@@ -262,7 +298,25 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.selected = true;
         s.tab_open = true;
         s.live = false;
-        s.lines = (0..2000).map(fixture_line).collect();
+        s.lines = (0..2000u64).map(fixture_line_entry).collect();
+        s.next_seq = 2000;
+        s.auto_scroll = false;
+        s.pin_bottom = false;
+        s.first_visible = 0;
+        s.last_visible = 21;
+        s.thumb_top = 13.0;
+    }),
+    ("log-overflow", |s| {
+        s.scene = Scene::LogActive;
+        s.dark = true;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+        s.lines = (0..(MAX_LINES + 5) as u64).map(fixture_line_entry).collect();
+        while s.lines.len() > MAX_LINES {
+            s.lines.remove(0);
+        }
+        s.next_seq = (MAX_LINES + 5) as u64;
         s.auto_scroll = false;
         s.pin_bottom = false;
         s.first_visible = 0;
@@ -297,8 +351,94 @@ fn with_commas(value: usize) -> String {
     out
 }
 
+fn setup_host(s: &mut State, waker: Waker) {
+    if !s.host_mode {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.host_rx = Some(rx);
+    let discovery = std::env::var("SKYLIGHT_DISCOVERY").ok();
+    host_source::spawn(discovery, tx, waker);
+}
+
+fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
+    match event {
+        host_source::HostEvent::Status { running, version } => {
+            s.host_running = running;
+            s.host_version = version;
+            if running {
+                s.host_error = None;
+            }
+        }
+        host_source::HostEvent::Sessions(list) => {
+            let first = list.first().map(|session| session.id.clone());
+            s.host_sessions = list;
+            if s.host_sessions.is_empty() {
+                s.host_selected = None;
+                s.selected = false;
+                s.tab_open = false;
+                s.lines.clear();
+                s.next_seq = 1;
+            } else {
+                let keep = s
+                    .host_selected
+                    .as_ref()
+                    .is_some_and(|id| s.host_sessions.iter().any(|session| &session.id == id));
+                if !keep {
+                    s.host_selected = first;
+                    s.lines.clear();
+                    s.next_seq = 1;
+                }
+                s.selected = true;
+                s.tab_open = true;
+            }
+        }
+        host_source::HostEvent::LogReset(lines) => {
+            s.next_seq = 1;
+            s.lines = lines
+                .into_iter()
+                .map(|(seq, text)| {
+                    s.next_seq = s.next_seq.max(seq + 1);
+                    LogLine { seq, text }
+                })
+                .collect();
+            s.pin_bottom = true;
+            s.pending_bottom = true;
+            s.auto_scroll = true;
+            s.first_visible = 0;
+            s.last_visible = s.lines.len();
+            s.thumb_top = 13.0;
+        }
+        host_source::HostEvent::LogAppend(lines) => {
+            for (seq, text) in lines {
+                s.next_seq = s.next_seq.max(seq + 1);
+                s.lines.push(LogLine { seq, text });
+            }
+            while s.lines.len() > MAX_LINES {
+                s.lines.remove(0);
+            }
+        }
+        host_source::HostEvent::Error(message) => {
+            s.host_error = Some(message);
+            s.host_running = false;
+        }
+    }
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = false;
+    let host_events: Vec<_> = s
+        .host_rx
+        .as_ref()
+        .map(|rx| rx.try_iter().collect())
+        .unwrap_or_default();
+    if !host_events.is_empty() {
+        for event in host_events {
+            apply_host_event(s, event);
+        }
+        tx.instant();
+        changed = true;
+    }
     if s.pending_bottom {
         s.pending_bottom = false;
         tx.scroll_to_bottom_instant("log");
@@ -424,7 +564,7 @@ fn sidebar(s: &State, t: &tokens::Tokens) -> El {
         .min_w(0.0)
         .fill(t.sidebar)
         .clip_x()
-        .child(brand_row(t))
+        .child(brand_row(s, t))
         .child(new_session_button(s, t));
     if s.new_session_open {
         sb = sb.child(new_session_card(s, t));
@@ -435,7 +575,7 @@ fn sidebar(s: &State, t: &tokens::Tokens) -> El {
         .child(sidebar_bottom(s, t))
 }
 
-fn brand_row(t: &tokens::Tokens) -> El {
+fn brand_row(s: &State, t: &tokens::Tokens) -> El {
     row()
         .key("brand")
         .w_full()
@@ -455,20 +595,37 @@ fn brand_row(t: &tokens::Tokens) -> El {
                 .center()
                 .child(text("PANE").font(tokens::BRAND_BADGE).color(t.bg0)),
         )
-        .child(
-            row()
-                .key("host-status")
-                .h(18.0)
-                .px(8.0)
-                .radius(9.0)
-                .fill(t.success_soft)
-                .center()
-                .child(text("已连接").font(tokens::UI_11).color(t.success_ink)),
-        )
+        .child(host_status_pill(s, t))
 }
 
-fn new_session_button(_s: &State, t: &tokens::Tokens) -> El {
+fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
+    let (label, ink, fill) = if !s.host_mode {
+        ("已连接".to_string(), t.success_ink, t.success_soft)
+    } else if let Some(_error) = &s.host_error {
+        ("HOST 错误".to_string(), t.danger, t.danger_soft)
+    } else if !s.host_running {
+        ("HOST 连接中".to_string(), t.warn, t.warn_soft)
+    } else {
+        ("HOST 只读".to_string(), t.success_ink, t.success_soft)
+    };
     row()
+        .key("host-status")
+        .h(18.0)
+        .px(8.0)
+        .radius(9.0)
+        .fill(fill)
+        .center()
+        .help(if s.host_mode {
+            "数据源：Host（只读；discovery/rpc/events）"
+        } else {
+            "数据源：夹具（BENCH-SIMULATED）"
+        })
+        .child(text(label).font(tokens::UI_11).color(ink))
+}
+
+fn new_session_button(s: &State, t: &tokens::Tokens) -> El {
+    let readonly = s.host_mode;
+    let mut button = row()
         .key("new-session")
         .w(286.0)
         .h(38.0)
@@ -479,16 +636,25 @@ fn new_session_button(_s: &State, t: &tokens::Tokens) -> El {
         .center()
         .gap(6.0)
         .hover_fill(t.bg3)
-        .focusable(true)
+        .focusable(!readonly)
         .role("button")
-        .label("新会话")
-        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+        .label(if readonly { "新会话（只读）" } else { "新会话" })
+        .child(icons::icon(icons::PLUS_CIRCLE, 16.0, if readonly { t.text3 } else { t.text1 }))
+        .child(
+            text(if readonly { "新会话（只读）" } else { "新会话" })
+                .font(tokens::UI_14)
+                .color(if readonly { t.text3 } else { t.text1 }),
+        );
+    if readonly {
+        button = button.opacity(0.55).disabled(true);
+    } else {
+        button = button.on_press(|s: &mut State, _tx: &mut rune::Tx| {
             s.new_session_open = !s.new_session_open;
             s.selected = false;
             s.tab_open = false;
-        })
-        .child(icons::icon(icons::PLUS_CIRCLE, 16.0, t.text1))
-        .child(text("新会话").font(tokens::UI_14).color(t.text1))
+        });
+    }
+    button
 }
 
 fn section_header(t: &tokens::Tokens) -> El {
@@ -535,6 +701,9 @@ fn header_icon(
 }
 
 fn tree(s: &State, t: &tokens::Tokens) -> El {
+    if s.host_mode {
+        return host_tree(s, t);
+    }
     if !s.selected && !s.tab_open {
         return col().key("tree").w_full().mt(8.0);
     }
@@ -545,6 +714,92 @@ fn tree(s: &State, t: &tokens::Tokens) -> El {
         .gap(2.0)
         .child(project_row(t))
         .child(session_row(s, t))
+}
+
+fn host_selected_session(s: &State) -> Option<&host_source::SessionInfo> {
+    let id = s.host_selected.as_deref()?;
+    s.host_sessions.iter().find(|session| session.id == id)
+}
+
+fn host_tree(s: &State, t: &tokens::Tokens) -> El {
+    let mut tree = col().key("tree").w_full().mt(8.0).gap(2.0);
+    if s.host_sessions.is_empty() {
+        return tree;
+    }
+    let project = s
+        .host_sessions
+        .iter()
+        .map(|session| session.project.as_str())
+        .find(|project| !project.is_empty())
+        .unwrap_or("未分类");
+    tree = tree.child(
+        row()
+            .key("host-project")
+            .w(286.0)
+            .h(32.0)
+            .mx(8.0)
+            .pl(16.0)
+            .pr(8.0)
+            .radius(8.0)
+            .items_center()
+            .gap(8.0)
+            .child(icons::icon(icons::FOLDER, 16.0, t.accent))
+            .child(text(project.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1)),
+    );
+    for session in &s.host_sessions {
+        tree = tree.child(host_session_row(s, session, t));
+    }
+    tree
+}
+
+fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
+    let selected = s.host_selected.as_deref() == Some(session.id.as_str());
+    let dot = if session.online() {
+        t.success
+    } else if session.state == "error" {
+        t.danger
+    } else if session.presence == "suspended" {
+        t.accent
+    } else {
+        t.warn
+    };
+    let id = session.id.clone();
+    row()
+        .key(format!("host-session-{}", session.id))
+        .w(280.0)
+        .h(34.0)
+        .mx(10.0)
+        .pl(12.0)
+        .pr(8.0)
+        .radius(12.0)
+        .fill(if selected { t.hover } else { Color::TRANSPARENT })
+        .hover_fill(t.hover)
+        .focusable(true)
+        .role("treeitem")
+        .label(session.title())
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.host_selected = Some(id.clone());
+            s.selected = true;
+            s.tab_open = true;
+        })
+        .child(icons::dot(6.0, dot))
+        .child(
+            col()
+                .grow(1.0)
+                .gap(1.0)
+                .child(
+                    text(session.title())
+                        .font(tokens::UI_14)
+                        .color(t.text1)
+                        .max_lines(1),
+                )
+                .child(
+                    text(session.endpoint())
+                        .font(tokens::MONO_12)
+                        .color(t.text2)
+                        .max_lines(1),
+                ),
+        )
 }
 
 fn project_row(t: &tokens::Tokens) -> El {
@@ -681,7 +936,7 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg0)
         .corners([16.0, 0.0, 0.0, 0.0])
         .clip_corners([16.0, 0.0, 0.0, 0.0])
-        .child(device_card(t));
+        .child(device_card(s, t));
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
         if s.flashing {
@@ -710,7 +965,23 @@ fn flash_banner(t: &tokens::Tokens) -> El {
         .child(text("烧录中").font(tokens::UI_12_MED).color(t.warn))
 }
 
-fn device_card(t: &tokens::Tokens) -> El {
+fn device_card(s: &State, t: &tokens::Tokens) -> El {
+    let (subtitle, subtitle_color) = if s.host_mode {
+        if s.host_error.is_some() {
+            ("Host 连接失败".to_string(), t.danger)
+        } else if let Some(session) = host_selected_session(s) {
+            (
+                format!("{} · {}", session.endpoint(), session.presence),
+                t.text1,
+            )
+        } else if !s.host_running {
+            ("正在连接 Host…".to_string(), t.warn)
+        } else {
+            ("未发现设备".to_string(), t.text1)
+        }
+    } else {
+        ("未发现设备".to_string(), t.text1)
+    };
     col()
         .key("device-card")
         .w_full()
@@ -723,7 +994,12 @@ fn device_card(t: &tokens::Tokens) -> El {
         .px(16.0)
         .pb(8.0)
         .child(text("设备状态").font(tokens::UI_13_MED).color(t.text1))
-        .child(text("未发现设备").font(tokens::UI_13).color(t.text1))
+        .child(
+            text(subtitle)
+                .font(tokens::UI_13)
+                .color(subtitle_color)
+                .max_lines(1),
+        )
         .child(el().grow(1.0))
         .child(
             row()
@@ -737,8 +1013,13 @@ fn device_card(t: &tokens::Tokens) -> El {
                 .hover_fill(t.bg3)
                 .focusable(true)
                 .role("button")
-                .label("重试")
-                .child(text("重试").font(tokens::UI_13_MED).color(t.text1)),
+                .label(if s.host_mode { "只读" } else { "重试" })
+                .disabled(s.host_mode)
+                .child(
+                    text(if s.host_mode { "只读" } else { "重试" })
+                        .font(tokens::UI_13_MED)
+                        .color(if s.host_mode { t.text3 } else { t.text1 }),
+                ),
         )
 }
 
@@ -753,6 +1034,31 @@ fn empty_state(t: &tokens::Tokens) -> El {
 }
 
 fn tabs(s: &State, t: &tokens::Tokens) -> El {
+    let (tab_label, tab_dot) = if s.host_mode {
+        match host_selected_session(s) {
+            Some(session) => {
+                let dot = if session.online() {
+                    t.success
+                } else if session.state == "error" {
+                    t.danger
+                } else if session.presence == "suspended" {
+                    t.accent
+                } else {
+                    t.warn
+                };
+                (
+                    if session.path.is_empty() { session.title() } else { session.path.clone() },
+                    dot,
+                )
+            }
+            None => ("HOST".to_string(), t.text3),
+        }
+    } else {
+        (
+            "BENCH-SIMULATED".to_string(),
+            if s.flashing { t.accent } else { t.success },
+        )
+    };
     row()
         .key("tabs")
         .w_full()
@@ -774,9 +1080,9 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
                 .border_sides([0.0, 0.0, 2.0, 0.0], t.accent)
                 .items_center()
                 .gap(6.0)
-                .child(icons::dot(6.0, if s.flashing { t.accent } else { t.success }))
+                .child(icons::dot(6.0, tab_dot))
                 .child(
-                    text("BENCH-SIMULATED")
+                    text(tab_label)
                         .font(tokens::UI_12_STRONG)
                         .color(t.accent)
                         .max_w(76.0)
@@ -1054,10 +1360,13 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
                 .virtual_rows(
                     s.total_rows(),
                     27.0,
-                    |_: &State, i| format!("log-{i}").into(),
+                    |s: &State, i| {
+                        let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
+                        format!("log-{seq}").into()
+                    },
                     move |s: &State, i| {
                         if i < s.lines.len() {
-                            let line = s.lines.get(i).map(String::as_str).unwrap_or("");
+                            let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
                             return row()
                                 .key(format!("log-row-{i}"))
                                 .w_full()
@@ -1138,9 +1447,12 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn send_bar(s: &State, t: &tokens::Tokens) -> El {
-    let border = if s.send_focused && !s.flashing { 1.0 } else { 0.5 };
-    let border_color = if s.send_focused && !s.flashing { t.accent } else { t.border2 };
-    let placeholder = if s.flashing {
+    let editable = !s.flashing && !s.host_mode;
+    let border = if s.send_focused && editable { 1.0 } else { 0.5 };
+    let border_color = if s.send_focused && editable { t.accent } else { t.border2 };
+    let placeholder = if s.host_mode {
+        "只读接入：不发送"
+    } else if s.flashing {
         "烧录中，串口暂停，不能发送"
     } else {
         "输入要发送的内容…"
@@ -1166,6 +1478,7 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .px(8.0)
                 .placeholder(placeholder, t.text3)
                 .placeholder_font(tokens::UI_12)
+                .read_only(s.host_mode)
                 .on_edit(|s: &mut State| &mut s.send),
         )
         .child(
@@ -1205,10 +1518,10 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .h(28.0)
                 .px(14.0)
                 .radius(8.0)
-                .fill(if s.flashing { t.accent.alpha(0.4) } else { t.accent })
+                .fill(if editable { t.accent } else { t.accent.alpha(0.4) })
                 .center()
                 .hover_fill(t.accent_hover)
-                .focusable(!s.flashing)
+                .focusable(editable)
                 .role("button")
                 .label("发送")
                 .child(text("发送").font(tokens::UI_12_MED).color(Color::WHITE)),
@@ -1638,10 +1951,14 @@ fn device_action(label: &'static str, t: &tokens::Tokens) -> El {
         .child(text(label).font(tokens::UI_11).color(t.text1))
 }
 
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() {
+    let _ = PROCESS_START.set(std::time::Instant::now());
     let app = rune::App::new(AppSpec::<State> {
         scenes: SCENES,
         min_size: Some((1024.0, 640.0)),
+        setup: Some(setup_host),
         families: (
             "Microsoft YaHei UI,Microsoft YaHei,Segoe UI,sans-serif",
             "Cascadia Mono,Consolas,Courier New,monospace",
@@ -1652,8 +1969,41 @@ fn main() {
     // Windows：无原生标题栏，Rune 自己画 40px 标题栏带并叠加系统样式的三键
     // （最小化/最大化/关闭），同时保留缩放边、Aero Snap 与 Alt+Space 窗口菜单。
     // 等价于 Electron 的 titleBarStyle:'hidden' + titleBarOverlay，视觉与参考一致。
-    let app = app.titlebar(rune::Titlebar::new(40.0));
+    let app = app
+        .titlebar(rune::Titlebar::new(40.0))
+        .on_ready(|_| {
+            if let Some(start) = PROCESS_START.get() {
+                eprintln!("FIRST_SCREEN_MS={}", start.elapsed().as_millis());
+            }
+        });
     // 参考图是 Chromium 的 Windows 文本栅格（DirectWrite + Skia gamma）；用同一模式，
     // 字形覆盖率与像素相位才对得上。
     app.font_smoothing(rune::FontSmoothing::ClearType).run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：环形缓冲溢出丢最旧行后，存活行的 seq（虚拟行 key）不得变。
+    /// 旧实现用 Vec 下标当 key，remove(0) 后所有 key 平移，已挂载行会被错误复用。
+    #[test]
+    fn overflow_keeps_stable_line_keys() {
+        let mut s = State::default();
+        s.lines.clear();
+        s.next_seq = 0;
+        for _ in 0..(MAX_LINES + 5) {
+            s.append_line();
+        }
+        assert_eq!(s.lines.len(), MAX_LINES);
+        assert_eq!(s.lines[0].seq, 5);
+        assert_eq!(s.lines[MAX_LINES - 1].seq, (MAX_LINES + 4) as u64);
+        let survivor = s.lines[10].seq;
+        let survivor_text = s.lines[10].text.clone();
+        s.append_line();
+        // 丢一行后，原 index 10 的行落到 index 9，seq 与文本不变。
+        assert_eq!(s.lines[9].seq, survivor);
+        assert_eq!(s.lines[9].text, survivor_text);
+        assert_eq!(s.lines[MAX_LINES - 1].seq, (MAX_LINES + 5) as u64);
+    }
 }

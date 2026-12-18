@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "pid": 55780,
+  "url": "http://127.0.0.1:63262",
+  "token": "<redacted>",
+  "startedAt": 1797620648542,
+  "protocol": 2,
+  "lock": "D:\\skylight-p4-host\\home\\skylight\\host.lock.json"
+}

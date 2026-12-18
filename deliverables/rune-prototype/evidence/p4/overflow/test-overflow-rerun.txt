@@ -1,0 +1,23 @@
+# 2000 行溢出单测：收尾复跑（第四批）
+
+- 日期：2026-12-19（本机）
+- 环境：Windows 11；`CARGO_TARGET_DIR=D:\rune-target`；Rune `D:\rune-vendor` @ `7fca48d6`
+- 命令：
+
+```powershell
+Set-Location deliverables\rune-prototype\app
+$env:CARGO_TARGET_DIR='D:\rune-target'
+cargo test --bin rune-skylight-prototype overflow_keeps_stable_line_keys
+```
+
+- 结果（增量 `Finished test profile in 0.35s`）：
+
+```
+running 1 test
+test tests::overflow_keeps_stable_line_keys ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+EXIT=0
+```
+
+说明：单测断言 `MAX_LINES=2000` 后丢 5 行，存活行 `seq` 与文本不变（新行 seq 单调）。

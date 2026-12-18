@@ -2,7 +2,8 @@
 
 明窗（Skylight 0.4.0）× Rune 的一比一复刻原型。不改明窗生产代码、不接真实设备。
 第一单元完成调研/构建冒烟/UI 盘点；第二单元实现第一批两态（主窗空闲 + 活跃日志）；
-**第三单元实现设置/新建会话/设备抽屉/烧录中、浅色主题、系统三键、高 DPI、IME/复制/滚动条与 release 骨架**。
+第三单元实现设置/新建会话/设备抽屉/烧录中、浅色主题、系统三键、高 DPI、IME/复制/滚动条；
+**第四单元修复 2000 行溢出、接入 Host 只读隔离、完成 release 性能采样**。
 
 ## 先读什么
 
@@ -24,6 +25,7 @@ D:\rune-target\debug\rune-skylight-prototype.exe --scene new-session
 D:\rune-target\debug\rune-skylight-prototype.exe --scene device-drawer
 D:\rune-target\debug\rune-skylight-prototype.exe --scene flashing
 D:\rune-target\debug\rune-skylight-prototype.exe --scene log-light
+D:\rune-target\debug\rune-skylight-prototype.exe --scene log-overflow
 D:\rune-target\debug\rune-skylight-prototype.exe --snap log-active.png --scene log-active --size 1280x820 --scale 1
 
 # 第一单元冒烟（按需）
@@ -36,7 +38,10 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 - Rune：`dev` @ `7fca48d6336c57deee185f34d11bdedbe36d8d48`；源码在 `D:\rune-vendor`（工作区外，别提交）。
 - C 盘只剩约 4.5 GB：**不要**用默认 target 目录。
 - 窗口证据采集：`scripts/run-rune-smoke.ps1 -Exe <exe> -OutDir <dir> -WindowTitle <title> -Prefix <name>`。
-- 截图差异：`python3 scripts/img-diff.py 参考.png 候选.png --out diff.png --threshold 8 --max-ratio 0.02`。
+- 截图差异：`python3 scripts/img-diff.py 参考.png 候选.png --out diff.png --threshold 8 --max-ratio 0.02`
+  （系统三键闸门加 `--mask 1142,0,138,40`）。
+- Host 只读隔离：`scripts/host-isolated.ps1 start|status|stop -Clean`，原型用 `SKYLIGHT_SOURCE=host`；
+  性能：`scripts/perf-p4.ps1 -Mode idle|stream|scroll|startup`。
 
 ## 证据
 
@@ -48,6 +53,7 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 | `evidence/build/` | Rune hello / cjk-smoke 构建的原始日志与耗时摘要 |
 | `evidence/p1p2/` | 第一批两态的 headless 截图、并排图、差异热图、差异度量、窗口实拍与交互证据；说明见 `REPORT.md` |
 | `evidence/p3/` | 设置/新建会话/设备抽屉/烧录中与浅色日志的闸门图/热图/度量；IME、复制、滚动条、2000 行、DPI、标题栏与 release/perf 骨架证据；说明见 `REPORT.md` |
+| `evidence/p4/` | 溢出稳定性复现/回归、Host 只读隔离接入（产品空 Host + fixture 流）与 release 性能原始数据；说明见 `REPORT.md` 与 `perf/README.md` |
 | `screenshots/` | S01/S04/S05 安装版 0.4.0 实拍（深色闸门）；S02/S06 及 `-light` 为对照；R01–R08 为面板形态参考（非 0.4.0 壳） |
 
 ## 边界

@@ -40,6 +40,7 @@ $exe = 'D:\rune-target\debug\rune-skylight-prototype.exe'
 & $exe --scene flashing          # 烧录中（黄条 + 烧录行 + 发送禁用）
 & $exe --scene log-light         # 浅色活跃日志（底部）
 & $exe --scene log-2000          # 2000 行虚拟滚动
+& $exe --scene log-overflow      # 2005 行丢 5 行后的稳定 seq/key（回归用）
 
 # 交互态：默认打开活跃日志，每 350 ms 追加一行，自动贴底
 & $exe
@@ -73,6 +74,7 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 | `flashing` | 烧录中：黄条、蓝色标签点、烧录来源行、发送禁用（S10；0.4.0 黄条只在前 ~600ms 出现） |
 | `log-light` | 浅色主题、底部 1000 行、上方 979 行（S12） |
 | `log-2000` | 2000 行虚拟滚动，元素树只挂载视口+overscan（42 行） |
+| `log-overflow` | 2005 行丢 5 行后挂载 key 仍是 `log-5..`（seq 身份不随窗口平移） |
 
 默认（无 `--scene`）是活跃日志 + 持续追加；日志计数随追加增长，自动滚动保持贴底。
 
@@ -88,7 +90,7 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
   Aero Snap、Alt+Space 窗口菜单；`Cx::chrome_insets().trailing` 为 138px 系统按钮预留。
 - 无头工具：`--scene` / `--snap` / `--tree` / `--script`；IME 脚本事件 `{"type":"ime","preedit"/"commit":…}`。
 - 性能骨架：`SKYLIGHT_PERF_FEED=900` 开启 900 行/s、33ms 批、~1000 字符/行的追加载荷；脚本见
-  `../scripts/perf-sample.ps1`。release 不含 Rune tooling，性能采样默认走窗口进程采样。
+  `../scripts/perf-sample.ps1` / `perf-p4.ps1`。本批 release 已启用 Rune tooling（正式发布可关）。
 
 ## 设计映射
 
@@ -97,6 +99,50 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 - 布局：顶栏 40 / 侧栏 302 / 内容卡 93 / 标签栏 41 / 动作行 35 / 日志行 27 / 提示条 20 / 发送栏 37
 - 字体：`Microsoft YaHei UI/Microsoft YaHei/Segoe UI` + `Cascadia Mono/Consolas/Courier New`
 - 文本平滑：`App::font_smoothing(ClearType)`（headless 下与默认一致；窗口路径生效）
+
+## Host 只读接入（第四批）
+
+数据源默认是夹具；用环境变量切到 **真实 Host 的只读通路**（不改默认行为）：
+
+```powershell
+# 1) 启动隔离 Host（实例 p4；默认生产管道/存储不受影响）
+powershell -File ..\scripts\host-isolated.ps1 start
+powershell -File ..\scripts\host-isolated.ps1 status
+
+# 2) 原型只读接入（discovery → /rpc host.status/sessions.list → /events + /serialLog/stream）
+$env:SKYLIGHT_SOURCE = 'host'
+$env:SKYLIGHT_HOME = 'D:\skylight-p4-host\home'   # 或 SKYLIGHT_DISCOVERY=<host-*.json>
+& D:\rune-target\debug\rune-skylight-prototype.exe
+
+# 3) 清理
+Remove-Item Env:SKYLIGHT_SOURCE, Env:SKYLIGHT_HOME
+powershell -File ..\scripts\host-isolated.ps1 stop -Clean
+```
+
+- 原型只调用 `host.status`、`sessions.list`，订阅 `/events` 与 `/serialLog/stream`；**不发 open/write/close**。
+- 当前只读接入把**第一个串口会话**的日志流画进现有日志页；多个会话时切换行只是视觉选中（日志仍是第一条），
+  已在 `evidence/p4/REPORT.md` 列为限制。
+- Host 模式状态药丸显示 `HOST 只读` / `HOST 连接中` / `HOST 错误`；新会话按钮、发送栏、只读按钮均禁用。
+- 隔离 Host 的 `--instance` 只给管道名加后缀；存储/发现文件仍由 `SKYLIGHT_HOME` 隔离；无 `--instance` 时行为不变
+  （`test/host-instance.test.mjs` + 既有 `host-lock`/`host-rpc` 测试）。
+
+## 性能采样（第四批骨架）
+
+```powershell
+# 先构建 release（本批含 Rune tooling，供 --frames/--trace）
+cargo build --release   # 本批 Rune 依赖启用 tooling，支持 --frames/--trace
+# 空闲：真实隔离 Host（空会话）
+powershell -File ..\scripts\perf-p4.ps1 -Mode idle -HostHome D:\skylight-p4-host\home -Seconds 10
+# 持续日志：fixture Host 以 900 行/s 喂（等价负载；需先启动 host-fixture-load.mjs）
+powershell -File ..\scripts\perf-p4.ps1 -Mode stream -HostHome D:\skylight-retest-round-p4 -Seconds 20
+# 滚动帧：release headless，2000 行 + 80 次滚轮
+powershell -File ..\scripts\perf-p4.ps1 -Mode scroll -Seconds 10
+# 启动：窗口可见 + on_ready 的 FIRST_SCREEN_MS
+powershell -File ..\scripts\perf-p4.ps1 -Mode startup -HostHome D:\skylight-p4-host\home
+```
+
+口径：CPU 为进程累计 CPU 秒差/墙钟（100% = 单核）；内存为单进程 `PrivateMemorySize64`/`WorkingSet64`；
+GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50/p95。数值见 `evidence/p4/perf/`。
 
 ## 与参考的已知差异
 

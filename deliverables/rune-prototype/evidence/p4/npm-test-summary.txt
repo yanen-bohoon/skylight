@@ -1,0 +1,37 @@
+# 第四批收尾：仓库全量测试（Windows 11）
+
+- 日期：2026-12-19（本机）
+- 环境：Windows 11 / Node v24.15.0 / npm test（`node --test --test-isolation=none "test/*.test.mjs"`）
+- 最终全量：
+
+```
+tests 1874
+pass 1866
+fail 4
+skipped 4
+cancelled 0
+todo 0
+duration_ms 284259.2
+```
+
+- 4 项失败均为本批之前 HEAD（`35a3b36`）既有红，已在 HEAD 干净 worktree 逐文件复现
+  （host-composition 8/9、intermittent-tools 20/21、skylight-migration 35/36、
+  storage-root-migration 47/48），与本批改动无关：
+
+| 测试 | 现象 |
+|---|---|
+| `test/host-composition.test.mjs:161`（断言在 :221） | 项目级 token 的 `sessions.list` 返回非 ok |
+| `test/intermittent-tools.test.mjs:95`（断言在 :110） | 期望的 open 参数少了源码已带的 `agent`/`scope`（断言漂移） |
+| `test/skylight-migration.test.mjs:611` | Windows 下路径分隔符/权限语义，`status` 为 `moved` 而非 `failed` |
+| `test/storage-root-migration.test.mjs:1196` | `chmod 0o555` 在 Windows 不生效，`status` 为 `copied` 而非 `failed` |
+
+- 本批修复：`test/encoding.test.mjs` 的全仓 `git check-attr` 在 Windows 上因 argv 超过命令行长度
+  报 `ENAMETOOLONG`；改为 `--stdin`（路径经临时文件 fd 传入）后该文件 6/6 通过（修复前全量 5 红，
+  修复后 4 红）。
+- 本批相关测试：
+  - `test/host-instance.test.mjs`：2/2 通过。
+  - `test/host-lock.test.mjs` + `test/host-rpc.test.mjs`：Windows 证据 50/50（`host/host-default-regression.txt`）；
+    WSL 复跑 45 pass + 5 skip、0 fail。
+  - `test/encoding.test.mjs`：6/6 通过（Windows）。
+  - `cargo test --bin rune-skylight-prototype overflow_keeps_stable_line_keys`：1 passed
+    （`overflow/test-overflow-rerun.txt`）。

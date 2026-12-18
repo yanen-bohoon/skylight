@@ -1,0 +1,6 @@
+﻿EXE D:\rune-target\debug\rune-skylight-prototype.exe
+PID 29708
+WINDOW_RECT 234,234,1530,1062
+SHOT1 D:\rune-ref-work\proto4\host-empty\live-1.png|234,234,1530,1062
+SHOT2 D:\rune-ref-work\proto4\host-empty\live-2.png|234,234,1530,1062
+CANCEL_HINT CloseMainWindow=True

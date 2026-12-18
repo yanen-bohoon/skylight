@@ -1,4 +1,4 @@
-# 启动原型：可选先构建，再按场景开窗。
+﻿# 启动原型：可选先构建，再按场景开窗。
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File run-prototype.ps1
 #   powershell -NoProfile -ExecutionPolicy Bypass -File run-prototype.ps1 -Scene idle

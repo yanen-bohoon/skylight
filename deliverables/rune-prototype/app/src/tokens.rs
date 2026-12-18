@@ -6,6 +6,7 @@
 use rune::Color;
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // 令牌表保持完整（浅色/后续界面会用到的语义色）
 pub struct Tokens {
     pub bg0: Color,
     pub bg1: Color,
@@ -94,7 +95,6 @@ pub const UI_18: rune::TextStyle = rune::TextStyle::new(18.0, 600.0).lh(24.0);
 pub const BRAND_BADGE: rune::TextStyle = rune::TextStyle::new(11.0, 700.0).lh(14.0).tracking(0.9);
 pub const MONO_11: rune::TextStyle = rune::TextStyle::new(11.0, 400.0).lh(16.0).mono();
 pub const MONO_12: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(18.0).mono();
-pub const MONO_12_MED: rune::TextStyle = rune::TextStyle::new(12.0, 500.0).lh(18.0).mono();
 pub const MONO_12_STRONG: rune::TextStyle = rune::TextStyle::new(12.0, 600.0).lh(18.0).mono();
 
 pub fn light() -> Tokens {

@@ -1,0 +1,7 @@
+fixture Host（隔离实例 p4-fixture，SKYLIGHT_HOME=D:\skylight-retest-round-p4）
+- 控制器：scripts/host-fixture-load.mjs（产品 0.4.0 源码的 createMainHost + 模拟串口 Device）
+- 会话：serial-log-1 / log viewport simulated serial / BENCH-SIMULATED · 921600
+- 初始注入 1,000 行，之后 900 行/s（33ms 批）
+- 原型 Host 只读接入：日志窗口显示 2,000 行（Client 模型上限），可见行从 B00001740..1759
+  推进到 B00002063..2082，自动贴底；设备卡显示 BENCH-SIMULATED · 921600 · online。
+- 证据：fixture-host-live-1.png / fixture-host-live-2.png / fixture-load.log

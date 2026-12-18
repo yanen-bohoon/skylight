@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, openSync, closeSync, unlinkSync } from 'node:fs';
+import { readFileSync, readdirSync, openSync, closeSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,12 +36,28 @@ function sourceFiles(dir, out = []) {
 /**
  * 沙箱里子进程接不了管道（spawn EPERM），所以让 git 把 stdout 写进临时文件再读回来。
  * 读的是字节而不是字符串：路径与值里可能有中文。
+ *
+ * `input` 非空时同样走临时文件（而不是管道）：Windows 的命令行长度上限约 32K，
+ * 把全仓 1,800+ 个路径直接放进 argv 会 ENAMETOOLONG（2026-12 第四批收尾实测），
+ * 所以批量查询改用 `git check-attr --stdin`，路径从文件描述符喂进去。
  */
-function gitStdout(args) {
-  const out = path.join(os.tmpdir(), `dsh-git-${process.pid}-${Math.random().toString(16).slice(2)}.bin`);
+function gitStdout(args, input = null) {
+  const stamp = `${process.pid}-${Math.random().toString(16).slice(2)}`;
+  const out = path.join(os.tmpdir(), `dsh-git-${stamp}.bin`);
   const fd = openSync(out, 'w');
-  const spawned = spawnSync('git', args, { cwd: root, stdio: ['ignore', fd, 'ignore'] });
+  let inputPath = null;
+  let inputFd = 'ignore';
+  if (input !== null) {
+    inputPath = path.join(os.tmpdir(), `dsh-git-in-${stamp}.bin`);
+    writeFileSync(inputPath, input);
+    inputFd = openSync(inputPath, 'r');
+  }
+  const spawned = spawnSync('git', args, { cwd: root, stdio: [inputFd, fd, 'ignore'] });
   closeSync(fd);
+  if (inputPath !== null) {
+    closeSync(inputFd);
+    unlinkSync(inputPath);
+  }
   try {
     assert.equal(spawned.error, undefined, `git ${args[0]} 没能启动：${spawned.error?.code ?? ''}`);
     assert.equal(spawned.status, 0, `git ${args[0]} 退出码 ${spawned.status}`);
@@ -60,7 +76,9 @@ function trackedFiles() {
  * 那种锁是空锁。-z 让路径/属性名/值都以 NUL 分隔，路径里有空格也不用转义。
  */
 function effectiveAttributes(patterns, paths) {
-  const fields = gitStdout(['check-attr', '-z', ...patterns, '--', ...paths]).toString('utf8').split('\0');
+  // --stdin 走 fd 而不是 argv：Windows 上全仓路径会超过命令行上限（ENAMETOOLONG）。
+  const input = Buffer.from(`${paths.join('\0')}\0`);
+  const fields = gitStdout(['check-attr', '-z', '--stdin', ...patterns], input).toString('utf8').split('\0');
   const table = new Map();
   for (let i = 0; i + 2 < fields.length; i += 3) {
     const [file, attribute, value] = [fields[i], fields[i + 1], fields[i + 2]];

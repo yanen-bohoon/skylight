@@ -1,0 +1,11 @@
+﻿MODE stream
+EXE D:\rune-target\release\rune-skylight-prototype.exe
+HOST_HOME D:\skylight-retest-round-p4
+SECONDS 20
+WINDOW_VISIBLE_MS 136
+FIRST_SCREEN_MS 224
+CPU_DELTA_S 4.203
+WALL_S 20.612
+CPU_CORE_PERCENT 20.4
+LAST_SAMPLE 20054,4.90625,212869120,201285632,15,363,66879488,46428160
+SAMPLES D:\rune-ref-work\perf-p4-final\stream-samples-20261219-033328.csv

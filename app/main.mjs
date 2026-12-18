@@ -499,6 +499,8 @@ export async function createMainHost({
   dataDir,
   logsDir,
   shellMode = 'never',
+  /** 测试/并行隔离用的实例后缀；空 = 契约默认管道名（生产行为不变）。 */
+  instance = '',
   token = randomBytes(32).toString('base64url'),
   now = Date.now,
   migrate,
@@ -529,7 +531,7 @@ export async function createMainHost({
   // （测试显式注入临时目录时不能拿真实 ~/.dsh 去迁）。
   const migrateSsh = dataDir === undefined;
   const migrateLogs = logsDir === undefined;
-  const paths = resolveLockPaths({ directory });
+  const paths = resolveLockPaths({ directory, instance });
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
   const host = {
@@ -832,6 +834,7 @@ function invokedDirectly() {
 }
 
 const SHELL_SWITCH = '--shell=';
+const INSTANCE_SWITCH = '--instance=';
 
 /**
  * 只认 `--shell=never|auto`（缺省 `auto`，§4.3 末句）。别的 `--shell...` 一律报错：猜一个值
@@ -840,6 +843,30 @@ const SHELL_SWITCH = '--shell=';
  * @param {string[]} argv
  * @returns {'never'|'auto'}
  */
+/**
+ * 可选的实例标识：`--instance=NAME`（也接受 `--instance NAME`）。空 = 默认管道名。
+ * 只影响命名管道后缀 `skylight.<homedir哈希>.<NAME>`；存储根仍由 SKYLIGHT_HOME 隔离。
+ * 名字限制在 1..64 的 `[A-Za-z0-9._-]`，避免管道名出现分隔符。
+ *
+ * @param {string[]} argv
+ * @returns {string}
+ */
+export function instanceFrom(argv = []) {
+  let instance = '';
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (typeof arg !== 'string' || !arg.startsWith('--instance')) continue;
+    const value = arg.startsWith(INSTANCE_SWITCH)
+      ? arg.slice(INSTANCE_SWITCH.length)
+      : (typeof argv[index + 1] === 'string' && !argv[index + 1].startsWith('--') ? argv[++index] : '');
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(value)) {
+      throw new TypeError(`app/main.mjs --instance needs 1..64 of [A-Za-z0-9._-] (got ${JSON.stringify(value)})`);
+    }
+    instance = value;
+  }
+  return instance;
+}
+
 function shellModeFrom(argv = []) {
   let mode = 'auto';
   for (const arg of argv) {
@@ -892,8 +919,10 @@ function installShutdownRunner(host) {
  */
 async function main() {
   let shellMode;
+  let instance;
   try {
     shellMode = shellModeFrom(process.argv.slice(2));
+    instance = instanceFrom(process.argv.slice(2));
   } catch (error) {
     process.stderr.write(`[host] ${error.message}\n`);
     process.exitCode = 1;
@@ -904,6 +933,7 @@ async function main() {
   try {
     host = await createMainHost({
       shellMode,
+      instance,
       // 入口进程自己就是"抢到锁"的那一个：只把结果告诉组合根，不再重复 L3 的 spawn。
       acquire: async () => ({ ok: true, mode: 'spawn', pid: process.pid, takeover: false }),
     });

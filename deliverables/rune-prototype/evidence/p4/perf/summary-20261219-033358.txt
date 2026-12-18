@@ -1,0 +1,7 @@
+﻿MODE scroll
+EXE D:\rune-target\release\rune-skylight-prototype.exe
+FRAMES 600
+TRACE D:\rune-ref-work\perf-p4-final\scroll-trace-20261219-033358.jsonl
+FRAME_CPU rune: 600 frames at 60 fps, gpu init 575.1 ms, first frame 54.25 ms, frame cpu mean 2.059 ms p50 1.421 p95 6.890 max 54.251, 2086 instances
+FRAME_CPU_P99 rune: frame cpu p99 10.073 ms, over budget 1 of 599 frames after the first (16.67 ms a frame at 60 fps)
+EXIT 0

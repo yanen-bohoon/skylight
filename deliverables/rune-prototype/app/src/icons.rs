@@ -22,7 +22,6 @@ pub const CLEAR: &str = "M5 7h14 M9 7V5.5h6V7 M6.5 7l.8 12h9.4l.8-12 M10 10.5v5 
 pub const FILTER: &str = "M4 5h16l-6.5 7.5V19l-3 1v-7.5L4 5Z";
 pub const CLOSE: &str = "m6 6 12 12 M18 6 6 18";
 pub const CHEVRON: &str = "m7 10 5 5 5-5";
-pub const PLUS: &str = "M12 5v14 M5 12h14";
 pub const BRAND: &str = "M6.2 5.6h11.6a2.6 2.6 0 0 1 2.6 2.6v7.6a2.6 2.6 0 0 1-2.6 2.6H6.2a2.6 2.6 0 0 1-2.6-2.6V8.2a2.6 2.6 0 0 1 2.6-2.6Z M7.4 13.3h1.4l1-2.2 1.4 3.8 1.1-2.6.9 1h1.4";
 
 pub fn icon(path: &'static str, size: f32, color: Color) -> El {
