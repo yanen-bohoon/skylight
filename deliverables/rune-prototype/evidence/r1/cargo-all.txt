@@ -1,0 +1,28 @@
+Finished `test` profile [unoptimized + debuginfo] target(s) in 20.89s
+     Running unittests src\main.rs (D:\rune-target\debug\build\rune-skylight-prototype/5c0e10f9d324b5b1\out\rune_skylight_prototype-5c0e10f9d324b5b1.exe)
+
+running 22 tests
+test host_source::r1_review_fixes::json_rejects_lone_or_broken_surrogates ... ok
+test host_source::r1_review_fixes::split_url_accepts_only_loopback ... ok
+test host_source::readonly_guard::whitelist_is_exactly_two_readonly_actions ... ok
+test host_source::r1_review_fixes::bounded_queue_counts_overflow_events_and_lines ... ok
+test host_source::r1_review_fixes::json_raw_chinese_emoji_and_surrogate_pairs ... ok
+test host_source::r1_review_fixes::stream_snapshot_truncates_to_limit_and_reports_rebaseline ... ok
+test host_source::r1_review_fixes::stream_reports_server_side_dropped_lines_from_frame_accounting ... ok
+test host_source::r1_review_fixes::stream_reports_ignored_frames_and_duplicate_or_gap_sequences ... ok
+test host_source::r1_review_fixes::r1_pure_event_fixture_replay ... ok
+test tests::poll_batch_limits_host_events ... ok
+test host_source::readonly_guard::rpc_call_sites_stay_readonly ... ok
+test host_source::readonly_guard::production_source_has_no_write_tokens ... ok
+test host_source::readonly_guard::rpc_rejects_write_action_before_network ... ok
+test tests::host_events_bind_source_and_generation ... ok
+test tests::unsubscribed_sessions_cannot_be_selected_and_close_rebuild_clears_log ... ok
+test tests::snapshot_does_not_interrupt_scrolled_view ... ok
+test tests::log_reset_trims_to_max_lines_and_counts_client_drops ... ok
+test tests::overflow_keeps_stable_line_keys ... ok
+test host_source::r1_review_fixes::discovery_ignores_other_pid_even_if_newer_and_rejects_non_loopback ... ok
+test host_source::r1_review_fixes::discovery_rejects_outside_path_pid_mismatch_token_mismatch_and_ambiguous ... ok
+test host_source::r1_review_fixes::discovery_rejects_missing_marker_wrong_instance_and_wrong_home ... ok
+test host_source::r1_review_fixes::discovery_accepts_only_isolated_marker_home_instance_and_pid ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s

@@ -1,0 +1,12 @@
+== A: missing marker, stop -Clean ==
+REFUSE_STOP D:\rune-r1-script-check\home 没有本脚本的隔离标记（D:\rune-r1-script-check\home\.host-isolated.json）；只操作 start 创建并记录过的目录
+exit=1
+keep.txt present: YES
+== B: marker instance p4-other vs -Instance p4, stop -Clean ==
+REFUSE_STOP 标记实例 'p4-other' 与 -Instance 'p4' 不一致
+exit=1
+keep.txt present: YES
+== C: marker p4 but pid 4 is System (argv/name mismatch), stop -Clean ==
+REFUSE_STOP discovery pid=4 不是本脚本的 --instance=p4 / 标记 pid=4 拥有进程
+exit=1
+keep.txt present: YES

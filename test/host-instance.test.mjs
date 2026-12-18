@@ -4,6 +4,10 @@
 // 存储/发现文件目录仍由 SKYLIGHT_HOME（resolveHostDirectory）决定。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { instanceFrom } from '../app/main.mjs';
 import { pipePathFor, resolveLockPaths } from '../app/announce.mjs';
 
@@ -58,4 +62,35 @@ test('默认管道名/存储路径不变；实例只加后缀', () => {
   const posix = resolveLockPaths({ directory: '/tmp/host-home', platform: 'linux', home: '/home/user', instance: 'p4' });
   assert.match(posix.pipe, /skylight\.[0-9a-f]{12}\.p4\.sock$/);
   assert.equal(pipePathFor({ platform: 'win32', home: HOME, instance: 'p4' }), `${pipePathFor({ platform: 'win32', home: HOME })}.p4`);
+});
+
+function findPowerShell() {
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
+    const full = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    return existsSync(full) ? full : 'powershell.exe';
+  }
+  // WSL/容器里若挂了 Windows 盘，可调用 Windows PowerShell 跑纯字符串自测。
+  const wsl = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe';
+  return existsSync(wsl) ? wsl : null;
+}
+
+function toWindowsPath(target) {
+  if (process.platform === 'win32') return target;
+  const converted = spawnSync('wslpath', ['-w', target], { encoding: 'utf8' });
+  return converted.status === 0 ? converted.stdout.trim() : target;
+}
+
+test('host-isolated.ps1 纯字符串单测：p4 与 p4-other 精确匹配（不启 Host 进程）', () => {
+  const ps = findPowerShell();
+  assert.ok(ps !== null, '找不到 PowerShell，无法运行 host-isolated.ps1 -Action selftest');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const script = toWindowsPath(path.join(root, 'deliverables', 'rune-prototype', 'scripts', 'host-isolated.ps1'));
+  const result = spawnSync(
+    ps,
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'selftest'],
+    { encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(result.status, 0, `selftest 失败：\n${result.stdout ?? ''}\n${result.stderr ?? ''}`);
+  assert.match(result.stdout ?? '', /SELFTEST_OK \d+/);
 });

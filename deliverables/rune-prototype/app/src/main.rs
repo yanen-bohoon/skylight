@@ -97,11 +97,29 @@ struct State {
     host_selected: Option<String>,
     host_error: Option<String>,
     host_rx: Option<Receiver<host_source::HostEvent>>,
+    /// 当前固定订阅（首个串口会话）与订阅代次；UI 只接受同源同代次事件。
+    host_subscription: Option<HostSubscription>,
+    /// 当前日志流连接代次；旧连接事件丢弃。
+    host_connection: u64,
+    host_status: host_source::LogStatus,
+    /// 客户端因 2000 行上限丢掉的最旧行累计数。
+    host_dropped_lines: u64,
+    /// 被丢弃的旧会话/旧代次/旧连接事件数（诊断用）。
+    host_stale_discarded: u64,
+}
+
+#[derive(Clone, Debug)]
+struct HostSubscription {
+    session_id: String,
+    generation: u64,
 }
 
 const TOTAL_LINES: usize = 1000;
 const LINE_BYTES: usize = 78;
 const MAX_LINES: usize = 2000;
+/// Host 事件队列容量（有界）与每帧最多处理事件数（批量上限）。
+const HOST_EVENT_QUEUE: usize = 256;
+const MAX_HOST_EVENTS_PER_POLL: usize = 64;
 
 fn fixture_line(index: usize) -> String {
     let mut line = format!("B{index:08} ");
@@ -174,6 +192,11 @@ impl Default for State {
             host_selected: None,
             host_error: None,
             host_rx: None,
+            host_subscription: None,
+            host_connection: 0,
+            host_status: host_source::LogStatus::default(),
+            host_dropped_lines: 0,
+            host_stale_discarded: 0,
         }
     }
 }
@@ -355,10 +378,42 @@ fn setup_host(s: &mut State, waker: Waker) {
     if !s.host_mode {
         return;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(HOST_EVENT_QUEUE);
     s.host_rx = Some(rx);
     let discovery = std::env::var("SKYLIGHT_DISCOVERY").ok();
     host_source::spawn(discovery, tx, waker);
+}
+
+fn host_event_is_current(s: &State, session_id: &str, generation: u64, connection: u64) -> bool {
+    let Some(sub) = &s.host_subscription else { return false };
+    if connection == 0 || sub.session_id != session_id || sub.generation != generation {
+        return false;
+    }
+    connection >= s.host_connection
+}
+
+fn host_subscribed_to(s: &State, id: &str) -> bool {
+    s.host_subscription
+        .as_ref()
+        .is_some_and(|sub| sub.session_id == id)
+}
+
+fn select_host_session(s: &mut State, id: &str) -> bool {
+    if s.host_mode && !host_subscribed_to(s, id) {
+        return false;
+    }
+    s.host_selected = Some(id.to_string());
+    s.selected = true;
+    s.tab_open = true;
+    true
+}
+
+fn clear_host_log(s: &mut State) {
+    s.lines.clear();
+    s.next_seq = 1;
+    s.host_connection = 0;
+    s.host_status = host_source::LogStatus::default();
+    s.host_dropped_lines = 0;
 }
 
 fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
@@ -371,51 +426,114 @@ fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
             }
         }
         host_source::HostEvent::Sessions(list) => {
-            let first = list.first().map(|session| session.id.clone());
+            let subscribed = s.host_subscription.as_ref().map(|sub| sub.session_id.clone());
             s.host_sessions = list;
-            if s.host_sessions.is_empty() {
+            match subscribed {
+                Some(id) => {
+                    s.host_selected = Some(id);
+                    s.selected = true;
+                    s.tab_open = true;
+                }
+                None => {
+                    s.host_selected = None;
+                    s.selected = false;
+                    s.tab_open = false;
+                }
+            }
+        }
+        host_source::HostEvent::Subscription {
+            session_id,
+            generation,
+        } => match session_id {
+            Some(id) => {
+                let same = s
+                    .host_subscription
+                    .as_ref()
+                    .is_some_and(|sub| sub.session_id == id && sub.generation == generation);
+                if !same {
+                    s.host_subscription = Some(HostSubscription {
+                        session_id: id.clone(),
+                        generation,
+                    });
+                    s.host_selected = Some(id);
+                    s.selected = true;
+                    s.tab_open = true;
+                    clear_host_log(s);
+                }
+            }
+            None => {
+                s.host_subscription = None;
                 s.host_selected = None;
                 s.selected = false;
                 s.tab_open = false;
-                s.lines.clear();
-                s.next_seq = 1;
-            } else {
-                let keep = s
-                    .host_selected
-                    .as_ref()
-                    .is_some_and(|id| s.host_sessions.iter().any(|session| &session.id == id));
-                if !keep {
-                    s.host_selected = first;
-                    s.lines.clear();
-                    s.next_seq = 1;
-                }
-                s.selected = true;
-                s.tab_open = true;
+                clear_host_log(s);
             }
+        },
+        host_source::HostEvent::LogState {
+            session_id,
+            generation,
+            connection,
+            status,
+        } => {
+            if !host_event_is_current(s, &session_id, generation, connection) {
+                s.host_stale_discarded += 1;
+                return;
+            }
+            s.host_connection = connection;
+            s.host_status = status;
         }
-        host_source::HostEvent::LogReset(lines) => {
-            s.next_seq = 1;
+        host_source::HostEvent::LogReset {
+            session_id,
+            generation,
+            connection,
+            lines,
+        } => {
+            if !host_event_is_current(s, &session_id, generation, connection) {
+                s.host_stale_discarded += 1;
+                return;
+            }
+            s.host_connection = connection;
+            let next_seq = lines
+                .iter()
+                .fold(1u64, |acc, (seq, _)| acc.max(seq.saturating_add(1)));
+            let trimmed = lines.len().saturating_sub(MAX_LINES);
+            s.host_dropped_lines += trimmed as u64;
             s.lines = lines
                 .into_iter()
-                .map(|(seq, text)| {
-                    s.next_seq = s.next_seq.max(seq + 1);
-                    LogLine { seq, text }
-                })
+                .skip(trimmed)
+                .map(|(seq, text)| LogLine { seq, text })
                 .collect();
-            s.pin_bottom = true;
-            s.pending_bottom = true;
-            s.auto_scroll = true;
-            s.first_visible = 0;
-            s.last_visible = s.lines.len();
-            s.thumb_top = 13.0;
+            s.next_seq = next_seq;
+            // snapshot 不打断查看：只有跟随态（auto_scroll 且 pin_bottom）才吸底。
+            let following = s.auto_scroll && s.pin_bottom;
+            if following {
+                s.pin_bottom = true;
+                s.pending_bottom = true;
+                s.auto_scroll = true;
+                s.first_visible = 0;
+                s.last_visible = s.lines.len();
+                s.thumb_top = 13.0;
+            }
         }
-        host_source::HostEvent::LogAppend(lines) => {
+        host_source::HostEvent::LogAppend {
+            session_id,
+            generation,
+            connection,
+            lines,
+        } => {
+            if !host_event_is_current(s, &session_id, generation, connection) {
+                s.host_stale_discarded += 1;
+                return;
+            }
+            s.host_connection = connection;
             for (seq, text) in lines {
-                s.next_seq = s.next_seq.max(seq + 1);
+                s.next_seq = s.next_seq.max(seq.saturating_add(1));
                 s.lines.push(LogLine { seq, text });
             }
-            while s.lines.len() > MAX_LINES {
-                s.lines.remove(0);
+            if s.lines.len() > MAX_LINES {
+                let excess = s.lines.len() - MAX_LINES;
+                s.lines.drain(0..excess);
+                s.host_dropped_lines += excess as u64;
             }
         }
         host_source::HostEvent::Error(message) => {
@@ -425,19 +543,35 @@ fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
     }
 }
 
+fn take_host_events(
+    rx: Option<&Receiver<host_source::HostEvent>>,
+    limit: usize,
+) -> (Vec<host_source::HostEvent>, bool) {
+    let mut events = Vec::new();
+    let Some(rx) = rx else { return (events, false) };
+    while events.len() < limit {
+        match rx.try_recv() {
+            Ok(event) => events.push(event),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+            | Err(std::sync::mpsc::TryRecvError::Disconnected) => return (events, false),
+        }
+    }
+    (events, true)
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = false;
-    let host_events: Vec<_> = s
-        .host_rx
-        .as_ref()
-        .map(|rx| rx.try_iter().collect())
-        .unwrap_or_default();
+    let (host_events, more_host_events) =
+        take_host_events(s.host_rx.as_ref(), MAX_HOST_EVENTS_PER_POLL);
     if !host_events.is_empty() {
         for event in host_events {
             apply_host_event(s, event);
         }
         tx.instant();
         changed = true;
+    }
+    if more_host_events {
+        tx.wake_at(now + 1.0 / 60.0);
     }
     if s.pending_bottom {
         s.pending_bottom = false;
@@ -605,6 +739,8 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
         ("HOST 错误".to_string(), t.danger, t.danger_soft)
     } else if !s.host_running {
         ("HOST 连接中".to_string(), t.warn, t.warn_soft)
+    } else if s.host_status.state == host_source::LogStreamState::Reconnecting {
+        ("HOST 重连中".to_string(), t.warn, t.warn_soft)
     } else {
         ("HOST 只读".to_string(), t.success_ink, t.success_soft)
     };
@@ -753,7 +889,8 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
-    let selected = s.host_selected.as_deref() == Some(session.id.as_str());
+    let subscribed = host_subscribed_to(s, &session.id);
+    let selected = subscribed && s.host_selected.as_deref() == Some(session.id.as_str());
     let dot = if session.online() {
         t.success
     } else if session.state == "error" {
@@ -764,7 +901,9 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         t.warn
     };
     let id = session.id.clone();
-    row()
+    let tag = if subscribed { "已订阅" } else { "未订阅" };
+    let accessibility = format!("{}（{tag}）", session.title());
+    let row = row()
         .key(format!("host-session-{}", session.id))
         .w(280.0)
         .h(34.0)
@@ -773,14 +912,13 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         .pr(8.0)
         .radius(12.0)
         .fill(if selected { t.hover } else { Color::TRANSPARENT })
-        .hover_fill(t.hover)
-        .focusable(true)
+        .hover_fill(if subscribed { t.hover } else { Color::TRANSPARENT })
+        .focusable(subscribed)
         .role("treeitem")
-        .label(session.title())
+        .label(accessibility)
+        .disabled(!subscribed)
         .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-            s.host_selected = Some(id.clone());
-            s.selected = true;
-            s.tab_open = true;
+            let _ = select_host_session(s, &id);
         })
         .child(icons::dot(6.0, dot))
         .child(
@@ -790,16 +928,17 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
                 .child(
                     text(session.title())
                         .font(tokens::UI_14)
-                        .color(t.text1)
+                        .color(if subscribed { t.text1 } else { t.text3 })
                         .max_lines(1),
                 )
                 .child(
-                    text(session.endpoint())
+                    text(format!("{} · {}", session.endpoint(), tag))
                         .font(tokens::MONO_12)
-                        .color(t.text2)
+                        .color(if subscribed { t.text2 } else { t.text3 })
                         .max_lines(1),
                 ),
-        )
+        );
+    if subscribed { row } else { row.opacity(0.6) }
 }
 
 fn project_row(t: &tokens::Tokens) -> El {
@@ -926,6 +1065,88 @@ fn sidebar_bottom(_s: &State, t: &tokens::Tokens) -> El {
 
 // ────────────────────────────── 内容区 ──────────────────────────────
 
+fn host_stream_banner(s: &State, t: &tokens::Tokens) -> El {
+    use host_source::LogStreamState;
+    let (summary, color) = if let Some(sub) = &s.host_subscription {
+        let st = &s.host_status;
+        let state_text = match st.state {
+            LogStreamState::Connecting => "连接中",
+            LogStreamState::Streaming => "已连接",
+            LogStreamState::Reconnecting => "重连中（stale）",
+        };
+        let mut parts = vec![format!(
+            "订阅源 {} · 日志流：{}",
+            sub.session_id, state_text
+        )];
+        if matches!(st.state, LogStreamState::Reconnecting) && !st.reason.is_empty() {
+            parts.push(st.reason.clone());
+        }
+        if st.reconnects > 0 {
+            parts.push(format!("重连 {}", st.reconnects));
+        }
+        if st.snapshot_rebaseline {
+            parts.push("snapshot 重新基线（无 since 回放）".to_string());
+        }
+        if st.snapshot_truncated_lines > 0 || st.snapshot_archived_lines > 0 {
+            parts.push(format!(
+                "snapshot 截断 {} 行/归档 {} 行",
+                st.snapshot_truncated_lines, st.snapshot_archived_lines
+            ));
+        }
+        if st.gap_lines > 0 {
+            parts.push(format!("缺口 {} 行", st.gap_lines));
+        }
+        if st.duplicate_seq > 0 {
+            parts.push(format!("重复 {} 行", st.duplicate_seq));
+        }
+        if st.ignored_frames > 0 {
+            parts.push(format!(
+                "忽略帧 {}（{}）",
+                st.ignored_frames, st.last_ignored_type
+            ));
+        }
+        if st.server_dropped_lines > 0 {
+            parts.push(format!("服务端丢行 {}", st.server_dropped_lines));
+        }
+        if s.host_dropped_lines > 0 {
+            parts.push(format!("客户端丢行 {}", s.host_dropped_lines));
+        }
+        if st.queue_dropped_events > 0 || st.queue_dropped_lines > 0 {
+            parts.push(format!(
+                "队列溢出 {} 事件/{} 行",
+                st.queue_dropped_events, st.queue_dropped_lines
+            ));
+        }
+        let warn = matches!(st.state, LogStreamState::Reconnecting)
+            || st.snapshot_truncated_lines > 0
+            || st.gap_lines > 0
+            || st.duplicate_seq > 0
+            || st.ignored_frames > 0
+            || st.server_dropped_lines > 0
+            || s.host_dropped_lines > 0
+            || st.queue_dropped_events > 0
+            || st.queue_dropped_lines > 0;
+        (parts.join(" · "), if warn { t.warn } else { t.text2 })
+    } else {
+        ("未订阅（固定订阅首个串口会话）".to_string(), t.text3)
+    };
+    row()
+        .key("host-stream-banner")
+        .w_full()
+        .h(24.0)
+        .fill(t.bg2)
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+        .pl(14.0)
+        .pr(8.0)
+        .items_center()
+        .child(
+            text(summary)
+                .font(tokens::MONO_11)
+                .color(color)
+                .max_lines(1),
+        )
+}
+
 fn content(s: &State, t: &tokens::Tokens) -> El {
     let body = col()
         .key("sh-content")
@@ -939,6 +1160,9 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .child(device_card(s, t));
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
+        if s.host_mode {
+            page = page.child(host_stream_banner(s, t));
+        }
         if s.flashing {
             page = page.child(flash_banner(t));
         }
@@ -946,7 +1170,11 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             .child(log_area(s, t))
             .child(send_bar(s, t))
     } else {
-        body.child(empty_state(t))
+        let mut page = body;
+        if s.host_mode {
+            page = page.child(host_stream_banner(s, t));
+        }
+        page.child(empty_state(t))
     }
 }
 
@@ -971,13 +1199,23 @@ fn device_card(s: &State, t: &tokens::Tokens) -> El {
             ("Host 连接失败".to_string(), t.danger)
         } else if let Some(session) = host_selected_session(s) {
             (
-                format!("{} · {}", session.endpoint(), session.presence),
+                format!(
+                    "{} · {} · 源 {}",
+                    session.endpoint(),
+                    session.presence,
+                    session.id
+                ),
                 t.text1,
+            )
+        } else if let Some(sub) = &s.host_subscription {
+            (
+                format!("等待会话 {} · 源 {}", sub.session_id, sub.session_id),
+                t.warn,
             )
         } else if !s.host_running {
             ("正在连接 Host…".to_string(), t.warn)
         } else {
-            ("未发现设备".to_string(), t.text1)
+            ("未订阅会话（固定订阅首个串口会话）".to_string(), t.text2)
         }
     } else {
         ("未发现设备".to_string(), t.text1)
@@ -2005,5 +2243,294 @@ mod tests {
         assert_eq!(s.lines[9].seq, survivor);
         assert_eq!(s.lines[9].text, survivor_text);
         assert_eq!(s.lines[MAX_LINES - 1].seq, (MAX_LINES + 5) as u64);
+    }
+
+    fn host_state() -> State {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.selected = false;
+        s.tab_open = false;
+        s.lines.clear();
+        s.next_seq = 1;
+        s.live = false;
+        s.auto_scroll = true;
+        s.pin_bottom = true;
+        s.pending_bottom = false;
+        s.host_subscription = None;
+        s.host_connection = 0;
+        s.host_status = host_source::LogStatus::default();
+        s.host_dropped_lines = 0;
+        s.host_stale_discarded = 0;
+        s
+    }
+
+    fn host_si(id: &str, session_type: &str) -> host_source::SessionInfo {
+        host_source::SessionInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            path: format!("COM-{id}"),
+            baud: 115200,
+            project: "demo".to_string(),
+            session_type: session_type.to_string(),
+            state: "open".to_string(),
+            presence: "online".to_string(),
+        }
+    }
+
+    fn status_with(state: host_source::LogStreamState) -> host_source::LogStatus {
+        let mut status = host_source::LogStatus::default();
+        status.state = state;
+        status
+    }
+
+    fn subscribe(s: &mut State, id: &str, generation: u64) {
+        apply_host_event(
+            s,
+            host_source::HostEvent::Subscription {
+                session_id: Some(id.to_string()),
+                generation,
+            },
+        );
+    }
+
+    fn log_state(
+        s: &mut State,
+        id: &str,
+        generation: u64,
+        connection: u64,
+        status: host_source::LogStatus,
+    ) {
+        apply_host_event(
+            s,
+            host_source::HostEvent::LogState {
+                session_id: id.to_string(),
+                generation,
+                connection,
+                status,
+            },
+        );
+    }
+
+    fn log_reset(
+        s: &mut State,
+        id: &str,
+        generation: u64,
+        connection: u64,
+        lines: Vec<(u64, String)>,
+    ) {
+        apply_host_event(
+            s,
+            host_source::HostEvent::LogReset {
+                session_id: id.to_string(),
+                generation,
+                connection,
+                lines,
+            },
+        );
+    }
+
+    fn log_append(
+        s: &mut State,
+        id: &str,
+        generation: u64,
+        connection: u64,
+        lines: Vec<(u64, String)>,
+    ) {
+        apply_host_event(
+            s,
+            host_source::HostEvent::LogAppend {
+                session_id: id.to_string(),
+                generation,
+                connection,
+                lines,
+            },
+        );
+    }
+
+    #[test]
+    fn host_events_bind_source_and_generation() {
+        let mut s = host_state();
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![
+                host_si("S", "ssh"),
+                host_si("A", "serial"),
+                host_si("B", "serial"),
+            ]),
+        );
+        assert!(!s.selected, "未订阅时不选任何会话");
+        subscribe(&mut s, "A", 1);
+        assert_eq!(s.host_selected.as_deref(), Some("A"));
+        assert!(s.selected && s.tab_open);
+        log_state(&mut s, "A", 1, 1, status_with(host_source::LogStreamState::Streaming));
+        log_reset(
+            &mut s,
+            "A",
+            1,
+            1,
+            vec![(1, "a1".into()), (2, "a2".into())],
+        );
+        assert_eq!(s.lines.len(), 2);
+
+        // 旧订阅代次 / 非当前源 / 旧连接代次的事件全部丢弃，不混入当前日志。
+        log_reset(&mut s, "A", 0, 1, vec![(9, "old-gen".into())]);
+        log_append(&mut s, "B", 1, 1, vec![(3, "wrong-source".into())]);
+        log_append(&mut s, "A", 1, 0, vec![(3, "conn-zero".into())]);
+        assert_eq!(s.lines.len(), 2);
+        assert_eq!(s.host_stale_discarded, 3);
+
+        // 断线：状态可见（Reconnecting），旧行保留但标记 stale；旧连接追加仍被丢弃。
+        let mut down = status_with(host_source::LogStreamState::Reconnecting);
+        down.reason = "读取失败: timed out".into();
+        down.reconnects = 1;
+        log_state(&mut s, "A", 1, 2, down);
+        assert_eq!(s.host_status.state, host_source::LogStreamState::Reconnecting);
+        assert_eq!(s.host_status.reconnects, 1);
+        assert_eq!(s.lines.len(), 2);
+        log_append(&mut s, "A", 1, 1, vec![(3, "stale-conn".into())]);
+        assert_eq!(s.lines.len(), 2);
+        assert_eq!(s.host_stale_discarded, 4);
+
+        // 重连后新连接 snapshot + 追加正常接收。
+        let mut up = status_with(host_source::LogStreamState::Streaming);
+        up.reconnects = 1;
+        up.snapshot_rebaseline = true;
+        up.snapshot_truncated_lines = 4;
+        log_state(&mut s, "A", 1, 2, up);
+        log_reset(&mut s, "A", 1, 2, vec![(10, "a10".into())]);
+        log_append(&mut s, "A", 1, 2, vec![(11, "a11".into())]);
+        assert_eq!(
+            s.lines.iter().map(|line| line.seq).collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert!(s.host_status.snapshot_rebaseline);
+        assert_eq!(s.host_status.snapshot_truncated_lines, 4);
+    }
+
+    #[test]
+    fn unsubscribed_sessions_cannot_be_selected_and_close_rebuild_clears_log() {
+        let mut s = host_state();
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![
+                host_si("A", "serial"),
+                host_si("B", "serial"),
+                host_si("S", "ssh"),
+            ]),
+        );
+        subscribe(&mut s, "A", 1);
+        log_state(&mut s, "A", 1, 1, status_with(host_source::LogStreamState::Streaming));
+        log_append(&mut s, "A", 1, 1, vec![(1, "a1".into())]);
+
+        assert!(!select_host_session(&mut s, "B"), "B 不是订阅源，禁止选择");
+        assert!(!select_host_session(&mut s, "S"), "SSH 不是订阅源，禁止选择");
+        assert_eq!(s.host_selected.as_deref(), Some("A"));
+        assert_eq!(s.lines.len(), 1);
+        assert_eq!(s.lines[0].text, "a1");
+        assert!(select_host_session(&mut s, "A"));
+
+        // A 关闭（无串口）→ 未订阅并清空日志
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Subscription {
+                session_id: None,
+                generation: 2,
+            },
+        );
+        assert!(s.host_subscription.is_none());
+        assert!(s.host_selected.is_none());
+        assert!(!s.selected && !s.tab_open);
+        assert!(s.lines.is_empty());
+
+        // 旧 A 事件（旧代次）仍然被丢弃
+        log_append(&mut s, "A", 1, 1, vec![(2, "stale".into())]);
+        assert!(s.lines.is_empty());
+
+        // A 重建：新代次、新连接，snapshot 可用
+        subscribe(&mut s, "A", 3);
+        log_state(&mut s, "A", 3, 1, status_with(host_source::LogStreamState::Streaming));
+        log_append(&mut s, "A", 3, 1, vec![(9, "a9".into())]);
+        assert_eq!(s.lines.len(), 1);
+        assert_eq!(s.lines[0].seq, 9);
+        assert_eq!(s.host_selected.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn log_reset_trims_to_max_lines_and_counts_client_drops() {
+        let mut s = host_state();
+        subscribe(&mut s, "A", 1);
+        log_state(&mut s, "A", 1, 1, status_with(host_source::LogStreamState::Streaming));
+        let lines: Vec<(u64, String)> = (0..(MAX_LINES as u64 + 5))
+            .map(|index| (index, format!("L{index}")))
+            .collect();
+        log_reset(&mut s, "A", 1, 1, lines);
+        assert_eq!(s.lines.len(), MAX_LINES);
+        assert_eq!(s.lines[0].seq, 5);
+        assert_eq!(s.lines[MAX_LINES - 1].seq, MAX_LINES as u64 + 4);
+        assert_eq!(s.next_seq, MAX_LINES as u64 + 5);
+        assert_eq!(s.host_dropped_lines, 5);
+
+        log_append(
+            &mut s,
+            "A",
+            1,
+            1,
+            vec![
+                (MAX_LINES as u64 + 5, "n1".into()),
+                (MAX_LINES as u64 + 6, "n2".into()),
+                (MAX_LINES as u64 + 7, "n3".into()),
+            ],
+        );
+        assert_eq!(s.lines.len(), MAX_LINES);
+        assert_eq!(s.lines[0].seq, 8);
+        assert_eq!(s.host_dropped_lines, 8);
+    }
+
+    #[test]
+    fn snapshot_does_not_interrupt_scrolled_view() {
+        let mut s = host_state();
+        subscribe(&mut s, "A", 1);
+        log_state(&mut s, "A", 1, 1, status_with(host_source::LogStreamState::Streaming));
+        s.auto_scroll = false;
+        s.pin_bottom = false;
+        s.pending_bottom = false;
+        s.first_visible = 7;
+        s.last_visible = 20;
+        s.thumb_top = 123.0;
+        log_reset(
+            &mut s,
+            "A",
+            1,
+            1,
+            vec![(1, "x1".into()), (2, "x2".into()), (3, "x3".into())],
+        );
+        assert_eq!(s.first_visible, 7, "滚离状态保持");
+        assert_eq!(s.last_visible, 20);
+        assert_eq!(s.thumb_top, 123.0);
+        assert!(!s.pin_bottom && !s.auto_scroll && !s.pending_bottom);
+
+        // 跟随态才吸底
+        s.auto_scroll = true;
+        s.pin_bottom = true;
+        log_reset(&mut s, "A", 1, 1, vec![(4, "x4".into())]);
+        assert!(s.pin_bottom);
+        assert!(s.pending_bottom);
+        assert_eq!(s.last_visible, 1);
+    }
+
+    #[test]
+    fn poll_batch_limits_host_events() {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<host_source::HostEvent>(MAX_HOST_EVENTS_PER_POLL * 2);
+        for index in 0..(MAX_HOST_EVENTS_PER_POLL + 5) {
+            tx.try_send(host_source::HostEvent::Error(format!("e{index}")))
+                .unwrap();
+        }
+        let (first, more) = take_host_events(Some(&rx), MAX_HOST_EVENTS_PER_POLL);
+        assert_eq!(first.len(), MAX_HOST_EVENTS_PER_POLL);
+        assert!(more, "达到批量上限时标记还有剩余事件");
+        let (second, more_after) = take_host_events(Some(&rx), MAX_HOST_EVENTS_PER_POLL);
+        assert_eq!(second.len(), 5);
+        assert!(!more_after);
     }
 }

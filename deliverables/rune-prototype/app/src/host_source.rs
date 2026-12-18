@@ -1,15 +1,20 @@
 //! Host 只读接入：discovery → /rpc（host.status / sessions.list）→ /events 与 /serialLog/stream。
 //!
 //! 只依赖 std（HTTP/1.1 + WebSocket 客户端都手写）。所有动作都是只读的；不调用 open/write/close。
-//! 数据源通过 `SKYLIGHT_SOURCE=host` 打开，discovery 文件由 `SKYLIGHT_DISCOVERY` 指定，或从
-//! `SKYLIGHT_HOME\skylight\host-*.json` 里取最新一份。
+//! 数据源通过 `SKYLIGHT_SOURCE=host` 打开。隔离约定（R1）：
+//! - 必须设置 `SKYLIGHT_HOME`（隔离 home）与 `SKYLIGHT_INSTANCE`（与隔离 Host 的 `--instance` 一致）；
+//! - 只接受该 home 下 `.host-isolated.json` 标记所记录的 pid 对应的
+//!   `skylight/host-<pid>-<token8>.json`；显式 `SKYLIGHT_DISCOVERY` 也必须在同一目录且 pid 一致；
+//! - 不按修改时间挑「最新 discovery」；URL 只接受回环地址（127.0.0.1 / ::1）。
 
 use rune::Waker;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -19,6 +24,14 @@ use std::time::{Duration, SystemTime};
 /// write / close / activate / shutdown…）都会让 `cargo test` 变红。新增只读动作也必须
 /// 显式改这里并重新评审只读边界。
 const ALLOWED_RPC_ACTIONS: &[&str] = &["host.status", "sessions.list"];
+
+/// 客户端日志模型硬上限；snapshot 进入事件队列前也裁到这里，避免一次事件过大。
+const MAX_SNAPSHOT_LINES: usize = 2000;
+
+/// 回环 URL 的唯一合法形式提示；`split_url` 的报错文案与它保持一致。
+const LOOPBACK_URL_HINT: &str =
+    "Host URL 必须是回环地址 http://127.0.0.1:端口 或 http://[::1]:端口";
+
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionInfo {
@@ -56,37 +69,145 @@ impl SessionInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogStreamState {
+    Connecting,
+    Streaming,
+    Reconnecting,
+}
+
+impl Default for LogStreamState {
+    fn default() -> Self {
+        Self::Connecting
+    }
+}
+
+/// 日志流可见状态（R1）：连接态、忽略帧、重复/缺口、snapshot 截断、队列溢出。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogStatus {
+    pub state: LogStreamState,
+    pub reason: String,
+    pub ignored_frames: u64,
+    pub duplicate_seq: u64,
+    pub gap_lines: u64,
+    pub server_dropped_lines: u64,
+    pub snapshot_truncated_lines: u64,
+    pub snapshot_archived_lines: u64,
+    pub snapshot_rebaseline: bool,
+    pub reconnects: u64,
+    pub queue_dropped_events: u64,
+    pub queue_dropped_lines: u64,
+    pub last_ignored_type: String,
+}
+
+impl Default for LogStatus {
+    fn default() -> Self {
+        Self {
+            state: LogStreamState::Connecting,
+            reason: String::new(),
+            ignored_frames: 0,
+            duplicate_seq: 0,
+            gap_lines: 0,
+            server_dropped_lines: 0,
+            snapshot_truncated_lines: 0,
+            snapshot_archived_lines: 0,
+            snapshot_rebaseline: false,
+            reconnects: 0,
+            queue_dropped_events: 0,
+            queue_dropped_lines: 0,
+            last_ignored_type: String::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum HostEvent {
     Status { running: bool, version: String },
     Sessions(Vec<SessionInfo>),
-    LogReset(Vec<(u64, String)>),
-    LogAppend(Vec<(u64, String)>),
+    /// 固定订阅的首个串口会话与订阅代次；`None` 表示当前无可订阅串口会话。
+    Subscription { session_id: Option<String>, generation: u64 },
+    /// 日志流状态（连接/重连、忽略帧、重复/缺口、snapshot 截断、队列溢出）。
+    LogState {
+        session_id: String,
+        generation: u64,
+        connection: u64,
+        status: LogStatus,
+    },
+    LogReset {
+        session_id: String,
+        generation: u64,
+        connection: u64,
+        lines: Vec<(u64, String)>,
+    },
+    LogAppend {
+        session_id: String,
+        generation: u64,
+        connection: u64,
+        lines: Vec<(u64, String)>,
+    },
     Error(String),
 }
 
-/// 后台启动只读接入；数据通过 `tx` 回传，每次回传后 `waker` 唤醒 UI。
-pub fn spawn(discovery: Option<String>, tx: Sender<HostEvent>, waker: Waker) {
+/// 后台启动只读接入；数据通过有界 `tx` 回传，每次回传后 `waker` 唤醒 UI。
+pub fn spawn(discovery: Option<String>, tx: SyncSender<HostEvent>, waker: Waker) {
     thread::spawn(move || run(discovery, tx, waker));
 }
 
-fn run(discovery: Option<String>, tx: Sender<HostEvent>, waker: Waker) {
-    let file = match discovery_file(discovery) {
-        Ok(file) => file,
-        Err(error) => {
-            let _ = tx.send(HostEvent::Error(error));
+fn send_main(tx: &SyncSender<HostEvent>, event: HostEvent) {
+    // 控制事件（订阅/状态/会话/错误）走阻塞 send，队列满时给 UI 反压而不是静默丢订阅；
+    // 日志数据帧在 LogEmitter 里走 try_send，溢出计入缺口统计。
+    let _ = tx.send(event);
+}
+
+fn run(discovery: Option<String>, tx: SyncSender<HostEvent>, waker: Waker) {
+    let home = match std::env::var("SKYLIGHT_HOME") {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+        _ => {
+            send_main(
+                &tx,
+                HostEvent::Error(
+                    "Host 只读接入需要 SKYLIGHT_HOME（隔离 home）与 SKYLIGHT_INSTANCE（与隔离 Host 的 --instance 一致）"
+                        .to_string(),
+                ),
+            );
+            (waker)();
+            return;
+        }
+    };
+    let instance = match std::env::var("SKYLIGHT_INSTANCE") {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => {
+            send_main(
+                &tx,
+                HostEvent::Error(
+                    "Host 只读接入需要 SKYLIGHT_HOME（隔离 home）与 SKYLIGHT_INSTANCE（与隔离 Host 的 --instance 一致）"
+                        .to_string(),
+                ),
+            );
             (waker)();
             return;
         }
     };
     let mut last_error = String::new();
-    let mut log_started = false;
+    let active = Arc::new(AtomicU64::new(0));
+    let mut next_generation = 0u64;
+    let mut subscription: Option<(u64, String)> = None;
+    let mut last_endpoint: Option<(String, u16, String)> = None;
     loop {
-        let discovered = match read_discovery(&file) {
+        let discovered = match load_discovery(discovery.as_deref(), &home, &instance) {
             Ok(value) => value,
             Err(error) => {
+                if let Some((_, _)) = subscription.take() {
+                    active.store(0, Ordering::SeqCst);
+                    next_generation += 1;
+                    send_main(
+                        &tx,
+                        HostEvent::Subscription { session_id: None, generation: next_generation },
+                    );
+                    last_endpoint = None;
+                }
                 if error != last_error {
-                    let _ = tx.send(HostEvent::Error(error.clone()));
+                    send_main(&tx, HostEvent::Error(error.clone()));
                     last_error = error;
                     (waker)();
                 }
@@ -97,13 +218,26 @@ fn run(discovery: Option<String>, tx: Sender<HostEvent>, waker: Waker) {
         let (host, port) = match split_url(&discovered.url) {
             Ok(pair) => pair,
             Err(error) => {
-                let _ = tx.send(HostEvent::Error(error));
+                send_main(&tx, HostEvent::Error(error));
                 (waker)();
                 return;
             }
         };
-        let status = rpc(&host, port, &discovered.token, "host.status", "{}");
-        if let Ok(value) = status {
+        let endpoint = (host.clone(), port, discovered.token.clone());
+        if last_endpoint.as_ref() != Some(&endpoint) {
+            if last_endpoint.is_some() || subscription.is_some() {
+                active.store(0, Ordering::SeqCst);
+                next_generation += 1;
+                send_main(
+                    &tx,
+                    HostEvent::Subscription { session_id: None, generation: next_generation },
+                );
+                subscription = None;
+                (waker)();
+            }
+            last_endpoint = Some(endpoint);
+        }
+        if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
             let running = value
                 .get("host")
                 .and_then(|host| host.get("state"))
@@ -116,23 +250,31 @@ fn run(discovery: Option<String>, tx: Sender<HostEvent>, waker: Waker) {
                 .and_then(Json::as_str)
                 .unwrap_or("")
                 .to_string();
-            let _ = tx.send(HostEvent::Status { running, version });
+            send_main(&tx, HostEvent::Status { running, version });
             (waker)();
         }
-        let mut sessions = fetch_sessions(&host, port, &discovered.token).unwrap_or_default();
-        let _ = tx.send(HostEvent::Sessions(sessions.clone()));
-        (waker)();
-        if !log_started {
-            if let Some(first) = sessions.iter().find(|session| session.session_type == "serial") {
-                start_log(
-                    host.clone(),
+        match fetch_sessions(&host, port, &discovered.token) {
+            Ok(sessions) => {
+                send_main(&tx, HostEvent::Sessions(sessions.clone()));
+                maybe_subscribe(
+                    &mut subscription,
+                    &mut next_generation,
+                    &active,
+                    &sessions,
+                    &host,
                     port,
-                    discovered.token.clone(),
-                    first.id.clone(),
-                    tx.clone(),
-                    waker.clone(),
+                    &discovered.token,
+                    &tx,
+                    &waker,
                 );
-                log_started = true;
+                (waker)();
+            }
+            Err(error) => {
+                if error != last_error {
+                    send_main(&tx, HostEvent::Error(error.clone()));
+                    last_error = error;
+                    (waker)();
+                }
             }
         }
         // /events：首帧 sessions.reset；之后任何 session/host 事件都重新拉一次只读快照。
@@ -142,7 +284,7 @@ fn run(discovery: Option<String>, tx: Sender<HostEvent>, waker: Waker) {
                 Ok(stream) => stream,
                 Err(error) => {
                     if error != last_error {
-                        let _ = tx.send(HostEvent::Error(error.clone()));
+                        send_main(&tx, HostEvent::Error(error.clone()));
                         last_error = error;
                         (waker)();
                     }
@@ -169,21 +311,28 @@ fn run(discovery: Option<String>, tx: Sender<HostEvent>, waker: Waker) {
                         .and_then(Json::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let _ = tx.send(HostEvent::Status { running, version });
+                    send_main(&tx, HostEvent::Status { running, version });
                 }
-                sessions = fetch_sessions(&host, port, &discovered.token).unwrap_or_default();
-                let _ = tx.send(HostEvent::Sessions(sessions.clone()));
-                if !log_started {
-                    if let Some(first) = sessions.iter().find(|session| session.session_type == "serial") {
-                        start_log(
-                            host.clone(),
+                match fetch_sessions(&host, port, &discovered.token) {
+                    Ok(sessions) => {
+                        send_main(&tx, HostEvent::Sessions(sessions.clone()));
+                        maybe_subscribe(
+                            &mut subscription,
+                            &mut next_generation,
+                            &active,
+                            &sessions,
+                            &host,
                             port,
-                            discovered.token.clone(),
-                            first.id.clone(),
-                            tx.clone(),
-                            waker.clone(),
+                            &discovered.token,
+                            &tx,
+                            &waker,
                         );
-                        log_started = true;
+                    }
+                    Err(error) => {
+                        if error != last_error {
+                            send_main(&tx, HostEvent::Error(error.clone()));
+                            last_error = error;
+                        }
                     }
                 }
                 (waker)();
@@ -193,61 +342,483 @@ fn run(discovery: Option<String>, tx: Sender<HostEvent>, waker: Waker) {
     }
 }
 
-fn start_log(host: String, port: u16, token: String, session_id: String, tx: Sender<HostEvent>, waker: Waker) {
-    thread::spawn(move || loop {
-        let path = format!(
-            "/serialLog/stream?sessionId={}&token={}",
-            percent(&session_id),
-            percent(&token)
-        );
-        let mut stream = match ws_connect(&host, port, &path) {
-            Ok(stream) => stream,
-            Err(_) => {
-                thread::sleep(Duration::from_secs(1));
-                continue;
-            }
-        };
-        let mut next_seq = 1u64;
-        while let Ok(Some(text)) = ws_read_text(&mut stream) {
-            let Ok(frame) = parse_json(&text) else { continue };
-            let kind = frame.get("type").and_then(Json::as_str).unwrap_or("");
-            if kind != "snapshot" && kind != "data" {
-                continue;
-            }
-            let lines = frame
-                .get("lines")
-                .and_then(Json::as_array)
-                .map(|rows| {
-                    rows.iter()
-                        .filter_map(|row| {
-                            let text = row.get("text").and_then(Json::as_str)?;
-                            let seq = row.get("seq").and_then(Json::as_f64).map(|n| n as u64);
-                            Some((seq, strip_ansi(text)))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if kind == "snapshot" {
-                next_seq = 1;
-                let mut out = Vec::with_capacity(lines.len());
-                for (seq, text) in lines {
-                    let seq = seq.unwrap_or(next_seq);
-                    next_seq = seq + 1;
-                    out.push((seq, text));
-                }
-                let _ = tx.send(HostEvent::LogReset(out));
-            } else if !lines.is_empty() {
-                let mut out = Vec::with_capacity(lines.len());
-                for (seq, text) in lines {
-                    let seq = seq.unwrap_or(next_seq);
-                    next_seq = next_seq.max(seq + 1);
-                    out.push((seq, text));
-                }
-                let _ = tx.send(HostEvent::LogAppend(out));
-            }
-            (waker)();
+#[derive(Debug, PartialEq, Eq)]
+enum SubscriptionPlan {
+    Keep,
+    Subscribe(String),
+    Unsubscribe,
+}
+
+/// 固定订阅列表里第一个串口会话；列表变化（关闭/重建/出现新首串口）时给出新计划。
+fn plan_subscription(current: Option<&str>, sessions: &[SessionInfo]) -> SubscriptionPlan {
+    let target = sessions
+        .iter()
+        .find(|session| session.session_type == "serial")
+        .map(|session| session.id.as_str());
+    match (current, target) {
+        (Some(cur), Some(next)) if cur == next => SubscriptionPlan::Keep,
+        (None, None) => SubscriptionPlan::Keep,
+        (_, Some(next)) => SubscriptionPlan::Subscribe(next.to_string()),
+        (_, None) => SubscriptionPlan::Unsubscribe,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_subscribe(
+    subscription: &mut Option<(u64, String)>,
+    next_generation: &mut u64,
+    active: &Arc<AtomicU64>,
+    sessions: &[SessionInfo],
+    host: &str,
+    port: u16,
+    token: &str,
+    tx: &SyncSender<HostEvent>,
+    waker: &Waker,
+) {
+    let current = subscription.as_ref().map(|(_, id)| id.as_str());
+    match plan_subscription(current, sessions) {
+        SubscriptionPlan::Keep => return,
+        SubscriptionPlan::Unsubscribe => {
+            active.store(0, Ordering::SeqCst);
+            *next_generation += 1;
+            send_main(
+                tx,
+                HostEvent::Subscription {
+                    session_id: None,
+                    generation: *next_generation,
+                },
+            );
+            *subscription = None;
         }
-        thread::sleep(Duration::from_secs(1));
+        SubscriptionPlan::Subscribe(session_id) => {
+            active.store(0, Ordering::SeqCst);
+            *next_generation += 1;
+            let generation = *next_generation;
+            active.store(generation, Ordering::SeqCst);
+            send_main(
+                tx,
+                HostEvent::Subscription {
+                    session_id: Some(session_id.clone()),
+                    generation,
+                },
+            );
+            start_log(
+                host.to_string(),
+                port,
+                token.to_string(),
+                session_id.clone(),
+                generation,
+                active.clone(),
+                tx.clone(),
+                waker.clone(),
+            );
+            *subscription = Some((generation, session_id));
+        }
+    }
+}
+
+// ────────────────────────────── 日志流帧与缺口统计（R1） ──────────────────────────────
+
+struct FrameResult {
+    snapshot: Option<Vec<(u64, String)>>,
+    append: Vec<(u64, String)>,
+    status_changed: bool,
+}
+
+struct StreamTracker {
+    max_lines: usize,
+    status: LogStatus,
+    next_seq: u64,
+    last_seq: Option<u64>,
+    first_snapshot_seen: bool,
+    received_data_lines: u64,
+    server_baseline_seen: bool,
+}
+
+fn nonneg_u64(value: Option<&Json>) -> Option<u64> {
+    value.and_then(Json::as_f64).map(|n| {
+        if n.is_finite() && n > 0.0 { n as u64 } else { 0 }
+    })
+}
+
+impl StreamTracker {
+    fn new(max_lines: usize) -> Self {
+        Self {
+            max_lines,
+            status: LogStatus::default(),
+            next_seq: 1,
+            last_seq: None,
+            first_snapshot_seen: false,
+            received_data_lines: 0,
+            server_baseline_seen: false,
+        }
+    }
+
+    fn mark_connecting(&mut self) {
+        self.status.state = LogStreamState::Connecting;
+        self.status.reason.clear();
+    }
+
+    fn mark_reconnecting(&mut self, reason: String) {
+        self.status.state = LogStreamState::Reconnecting;
+        self.status.reason = reason;
+        self.status.reconnects += 1;
+        self.last_seq = None;
+        self.received_data_lines = 0;
+        self.server_baseline_seen = false;
+    }
+
+    fn note_ignored(&mut self, kind: &str) {
+        self.status.ignored_frames += 1;
+        self.status.last_ignored_type = kind.to_string();
+    }
+
+    fn note_malformed(&mut self) {
+        self.note_ignored("<malformed>");
+    }
+
+    fn apply_stream_accounting(&mut self, frame: &Json, delivered_lines: u64) -> bool {
+        let mut changed = false;
+        if let Some(dropped) = nonneg_u64(frame.get("streamDroppedLines")) {
+            if dropped > self.status.server_dropped_lines {
+                self.status.server_dropped_lines = dropped;
+                changed = true;
+            }
+        }
+        if let Some(expected) = nonneg_u64(frame.get("streamLines")) {
+            if !self.server_baseline_seen {
+                self.server_baseline_seen = true;
+                self.received_data_lines = 0;
+            }
+            self.received_data_lines = self.received_data_lines.saturating_add(delivered_lines);
+            if expected > self.received_data_lines {
+                let deficit = expected - self.received_data_lines;
+                self.status.gap_lines += deficit;
+                self.received_data_lines = expected;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn process(&mut self, frame: &Json) -> FrameResult {
+        let kind = frame.get("type").and_then(Json::as_str).unwrap_or("");
+        match kind {
+            "snapshot" => self.process_snapshot(frame),
+            "data" => self.process_data(frame),
+            _ => {
+                let label = if kind.is_empty() { "<missing>" } else { kind };
+                self.note_ignored(label);
+                self.apply_stream_accounting(frame, 0);
+                FrameResult {
+                    snapshot: None,
+                    append: Vec::new(),
+                    status_changed: true,
+                }
+            }
+        }
+    }
+
+    fn process_snapshot(&mut self, frame: &Json) -> FrameResult {
+        let rows = frame.get("lines").and_then(Json::as_array).unwrap_or(&[]);
+        let mut lines: Vec<(u64, String)> = Vec::with_capacity(rows.len());
+        let mut next = 1u64;
+        for row in rows {
+            let Some(text) = row.get("text").and_then(Json::as_str) else { continue };
+            let seq = row
+                .get("seq")
+                .and_then(Json::as_f64)
+                .map(|n| n as u64)
+                .unwrap_or(next);
+            next = seq.saturating_add(1);
+            lines.push((seq, strip_ansi(text)));
+        }
+        let frame_dropped = nonneg_u64(frame.get("droppedLines")).unwrap_or(0);
+        let archived = nonneg_u64(frame.get("archivedLines")).unwrap_or(0);
+        let trimmed = lines.len().saturating_sub(self.max_lines);
+        if trimmed > 0 {
+            lines.drain(0..trimmed);
+        }
+        let rebaseline = self.first_snapshot_seen;
+        self.first_snapshot_seen = true;
+        self.status.snapshot_rebaseline = rebaseline;
+        self.status.snapshot_truncated_lines = frame_dropped.saturating_add(trimmed as u64);
+        self.status.snapshot_archived_lines = archived;
+        self.last_seq = lines.last().map(|(seq, _)| *seq);
+        self.next_seq = self.last_seq.map(|seq| seq.saturating_add(1)).unwrap_or(1);
+        // 新连接/新 snapshot 的流计数器从这一帧重新起算。
+        self.server_baseline_seen = true;
+        self.received_data_lines = nonneg_u64(frame.get("streamLines")).unwrap_or(0);
+        if let Some(dropped) = nonneg_u64(frame.get("streamDroppedLines")) {
+            self.status.server_dropped_lines = self.status.server_dropped_lines.max(dropped);
+        }
+        self.status.state = LogStreamState::Streaming;
+        self.status.reason.clear();
+        FrameResult {
+            snapshot: Some(lines),
+            append: Vec::new(),
+            status_changed: true,
+        }
+    }
+
+    fn process_data(&mut self, frame: &Json) -> FrameResult {
+        let rows = frame.get("lines").and_then(Json::as_array).unwrap_or(&[]);
+        let mut out = Vec::with_capacity(rows.len());
+        let mut duplicates = 0u64;
+        let mut gaps = 0u64;
+        let mut next = self.next_seq;
+        let mut last = self.last_seq;
+        for row in rows {
+            let Some(text) = row.get("text").and_then(Json::as_str) else { continue };
+            let text = strip_ansi(text);
+            let seq_opt = row.get("seq").and_then(Json::as_f64).map(|n| n as u64);
+            let seq = seq_opt.unwrap_or(next);
+            if let Some(prev) = last {
+                if seq <= prev {
+                    duplicates += 1;
+                    continue;
+                }
+                if seq > prev.saturating_add(1) {
+                    gaps += seq - prev - 1;
+                }
+            }
+            out.push((seq, text));
+            last = Some(seq);
+            next = seq.saturating_add(1);
+        }
+        self.last_seq = last;
+        self.next_seq = next;
+        self.status.duplicate_seq += duplicates;
+        self.status.gap_lines += gaps;
+        let mut changed = duplicates > 0 || gaps > 0;
+        changed |= self.apply_stream_accounting(frame, rows.len() as u64);
+        FrameResult {
+            snapshot: None,
+            append: out,
+            status_changed: changed,
+        }
+    }
+}
+
+struct LogEmitter {
+    tx: SyncSender<HostEvent>,
+    dropped_events: u64,
+    dropped_lines: u64,
+}
+
+impl LogEmitter {
+    fn new(tx: SyncSender<HostEvent>) -> Self {
+        Self {
+            tx,
+            dropped_events: 0,
+            dropped_lines: 0,
+        }
+    }
+
+    fn send(&mut self, event: HostEvent) -> bool {
+        let lines = match &event {
+            HostEvent::LogReset { lines, .. } | HostEvent::LogAppend { lines, .. } => lines.len() as u64,
+            _ => 0,
+        };
+        match self.tx.try_send(event) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped_events += 1;
+                self.dropped_lines += lines;
+                false
+            }
+        }
+    }
+}
+
+fn status_with_queue(tracker: &StreamTracker, emitter: &LogEmitter) -> LogStatus {
+    let mut status = tracker.status.clone();
+    status.queue_dropped_events = emitter.dropped_events;
+    status.queue_dropped_lines = emitter.dropped_lines;
+    status
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_status_if_changed(
+    tracker: &StreamTracker,
+    emitter: &mut LogEmitter,
+    last_sent: &mut Option<LogStatus>,
+    session_id: &str,
+    generation: u64,
+    connection: u64,
+) -> bool {
+    let status = status_with_queue(tracker, emitter);
+    if last_sent.as_ref() == Some(&status) {
+        return false;
+    }
+    let sent = emitter.send(HostEvent::LogState {
+        session_id: session_id.to_string(),
+        generation,
+        connection,
+        status: status.clone(),
+    });
+    if sent {
+        *last_sent = Some(status);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_log(
+    host: String,
+    port: u16,
+    token: String,
+    session_id: String,
+    generation: u64,
+    active: Arc<AtomicU64>,
+    tx: SyncSender<HostEvent>,
+    waker: Waker,
+) {
+    thread::spawn(move || {
+        let mut tracker = StreamTracker::new(MAX_SNAPSHOT_LINES);
+        let mut emitter = LogEmitter::new(tx);
+        let mut last_status: Option<LogStatus> = None;
+        let mut connection = 0u64;
+        loop {
+            if active.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            connection += 1;
+            let path = format!(
+                "/serialLog/stream?sessionId={}&token={}",
+                percent(&session_id),
+                percent(&token)
+            );
+            let mut stream = match ws_connect(&host, port, &path) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if active.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    tracker.mark_reconnecting(format!("连接失败: {error}"));
+                    emit_status_if_changed(
+                        &tracker,
+                        &mut emitter,
+                        &mut last_status,
+                        &session_id,
+                        generation,
+                        connection,
+                    );
+                    (waker)();
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            tracker.mark_connecting();
+            emit_status_if_changed(
+                &tracker,
+                &mut emitter,
+                &mut last_status,
+                &session_id,
+                generation,
+                connection,
+            );
+            (waker)();
+            loop {
+                if active.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                match ws_read_text(&mut stream) {
+                    Ok(Some(text)) => {
+                        if active.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        let frame = match parse_json(&text) {
+                            Ok(frame) => frame,
+                            Err(_) => {
+                                tracker.note_malformed();
+                                emit_status_if_changed(
+                                    &tracker,
+                                    &mut emitter,
+                                    &mut last_status,
+                                    &session_id,
+                                    generation,
+                                    connection,
+                                );
+                                (waker)();
+                                continue;
+                            }
+                        };
+                        let result = tracker.process(&frame);
+                        if result.status_changed || result.snapshot.is_some() {
+                            emit_status_if_changed(
+                                &tracker,
+                                &mut emitter,
+                                &mut last_status,
+                                &session_id,
+                                generation,
+                                connection,
+                            );
+                        }
+                        if let Some(lines) = result.snapshot {
+                            emitter.send(HostEvent::LogReset {
+                                session_id: session_id.clone(),
+                                generation,
+                                connection,
+                                lines,
+                            });
+                        }
+                        if !result.append.is_empty() {
+                            emitter.send(HostEvent::LogAppend {
+                                session_id: session_id.clone(),
+                                generation,
+                                connection,
+                                lines: result.append,
+                            });
+                        }
+                        // 入队失败由 emitter 累计；补发一次状态，把队列溢出计数带出去。
+                        emit_status_if_changed(
+                            &tracker,
+                            &mut emitter,
+                            &mut last_status,
+                            &session_id,
+                            generation,
+                            connection,
+                        );
+                        (waker)();
+                    }
+                    Ok(None) => {
+                        if active.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        tracker.mark_reconnecting("日志流已关闭".to_string());
+                        emit_status_if_changed(
+                            &tracker,
+                            &mut emitter,
+                            &mut last_status,
+                            &session_id,
+                            generation,
+                            connection,
+                        );
+                        (waker)();
+                        thread::sleep(Duration::from_secs(1));
+                        break;
+                    }
+                    Err(error) => {
+                        if active.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        tracker.mark_reconnecting(format!("读取失败: {error}"));
+                        emit_status_if_changed(
+                            &tracker,
+                            &mut emitter,
+                            &mut last_status,
+                            &session_id,
+                            generation,
+                            connection,
+                        );
+                        (waker)();
+                        thread::sleep(Duration::from_secs(1));
+                        break;
+                    }
+                }
+            }
+        }
     });
 }
 
@@ -270,55 +841,241 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
         .collect())
 }
 
-// ────────────────────────────── discovery ──────────────────────────────
+// ────────────────────────────── discovery 与隔离校验（R1） ──────────────────────────────
 
+#[derive(Clone, Debug)]
 struct Discovery {
     url: String,
     token: String,
 }
 
-fn discovery_file(explicit: Option<String>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit.filter(|value| !value.trim().is_empty()) {
-        return Ok(PathBuf::from(path));
+#[derive(Clone, Debug)]
+struct IsolationMarker {
+    pid: u64,
+}
+
+fn valid_instance_name(instance: &str) -> bool {
+    let len = instance.len();
+    (1..=64).contains(&len)
+        && instance != "."
+        && instance != ".."
+        && instance.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn normalize_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = resolved.to_string_lossy().replace('/', "\\");
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
     }
-    let home = std::env::var("SKYLIGHT_HOME")
-        .map_err(|_| "Host 只读接入需要 SKYLIGHT_DISCOVERY 或 SKYLIGHT_HOME".to_string())?;
-    let directory = Path::new(&home).join("skylight");
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for entry in fs::read_dir(&directory).map_err(|error| format!("读不到 {}: {error}", directory.display()))? {
+    if cfg!(windows) { text.to_ascii_lowercase() } else { text }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    normalize_path(left) == normalize_path(right)
+}
+
+/// discovery 文件名的约定：`host-<pid>-<token8>.json`；返回 `(pid, token8)`。
+fn parse_discovery_filename(name: &str) -> Option<(u64, String)> {
+    let rest = name.strip_prefix("host-")?.strip_suffix(".json")?;
+    let (pid_text, suffix) = rest.split_once('-')?;
+    if suffix.is_empty() || suffix.len() > 8 || !suffix.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let pid = pid_text.parse::<u64>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    Some((pid, suffix.to_ascii_lowercase()))
+}
+
+fn discovery_token_suffix(token: &str) -> String {
+    let cleaned: String = token
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        "anon".to_string()
+    } else {
+        cleaned.chars().take(8).collect()
+    }
+}
+
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+fn read_isolation_marker(home: &Path, expected_instance: &str) -> Result<IsolationMarker, String> {
+    if !valid_instance_name(expected_instance) {
+        return Err(format!(
+            "SKYLIGHT_INSTANCE '{expected_instance}' 不是隔离 Host 接受的实例名（1..64 的 [A-Za-z0-9._-]，且不能是 . / ..）"
+        ));
+    }
+    let marker_path = home.join(".host-isolated.json");
+    let text = fs::read_to_string(&marker_path).map_err(|_| {
+        format!(
+            "隔离校验失败：{} 缺少隔离标记 .host-isolated.json（只接受 host-isolated.ps1 start 创建的隔离 Host）",
+            home.display()
+        )
+    })?;
+    let value = parse_json(strip_bom(&text)).map_err(|error| format!("隔离标记 JSON 无效: {error}"))?;
+    let tool = value.get("tool").and_then(Json::as_str).unwrap_or("");
+    if tool != "host-isolated.ps1" {
+        return Err(format!("隔离标记 tool='{tool}' 不是 host-isolated.ps1"));
+    }
+    let instance = value.get("instance").and_then(Json::as_str).unwrap_or("").to_string();
+    if instance != expected_instance {
+        return Err(format!(
+            "隔离标记实例 '{instance}' 与 SKYLIGHT_INSTANCE '{expected_instance}' 不一致"
+        ));
+    }
+    let recorded_home = value.get("hostHome").and_then(Json::as_str).unwrap_or("");
+    if recorded_home.trim().is_empty() {
+        return Err("隔离标记缺少 hostHome，无法证明目录归属".to_string());
+    }
+    if !same_path(Path::new(recorded_home), home) {
+        return Err(format!(
+            "隔离标记 hostHome '{recorded_home}' 与 SKYLIGHT_HOME '{}' 不一致",
+            home.display()
+        ));
+    }
+    let host_entry = value.get("hostEntry").and_then(Json::as_str).unwrap_or("");
+    if host_entry.trim().is_empty() {
+        return Err("隔离标记缺少 hostEntry，无法证明入口归属".to_string());
+    }
+    let pid = nonneg_u64(value.get("pid")).ok_or_else(|| "隔离标记缺少 pid".to_string())?;
+    if pid == 0 {
+        return Err("隔离标记 pid 无效".to_string());
+    }
+    Ok(IsolationMarker { pid })
+}
+
+fn resolve_discovery_file(
+    home: &Path,
+    marker: &IsolationMarker,
+    explicit: Option<&str>,
+) -> Result<PathBuf, String> {
+    let directory = home.join("skylight");
+    let canonical_dir = fs::canonicalize(&directory)
+        .map_err(|error| format!("读不到 {}: {error}", directory.display()))?;
+    if let Some(path) = explicit.filter(|value| !value.trim().is_empty()) {
+        let candidate = PathBuf::from(path);
+        let canonical = fs::canonicalize(&candidate)
+            .map_err(|error| format!("读 discovery 失败 {}: {error}", candidate.display()))?;
+        if canonical.parent() != Some(canonical_dir.as_path()) {
+            return Err(format!(
+                "SKYLIGHT_DISCOVERY 必须是 SKYLIGHT_HOME/skylight 下的隔离发现文件：{}",
+                candidate.display()
+            ));
+        }
+        let name = canonical.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let Some((pid, _)) = parse_discovery_filename(name) else {
+            return Err(format!("discovery 文件名不符合 host-<pid>-<token8>.json：{name}"));
+        };
+        if pid != marker.pid {
+            return Err(format!(
+                "discovery pid {pid} 与隔离标记 pid {} 不一致",
+                marker.pid
+            ));
+        }
+        return Ok(canonical);
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&directory)
+        .map_err(|error| format!("读不到 {}: {error}", directory.display()))?
+    {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with("host-") && name.ends_with(".json")) {
-            continue;
-        }
-        let modified = entry.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-        if best.as_ref().map_or(true, |(at, _)| modified > *at) {
-            best = Some((modified, entry.path()));
+        if let Some((pid, _)) = parse_discovery_filename(&name) {
+            if pid == marker.pid {
+                found.push(entry.path());
+            }
         }
     }
-    best.map(|(_, path)| path)
-        .ok_or_else(|| format!("{} 里没有 host-*.json（Host 未启动或已被清理）", directory.display()))
+    match found.len() {
+        0 => Err(format!(
+            "{} 里没有隔离标记 pid {} 的 host-<pid>-<token8>.json（Host 未启动或已被清理）",
+            directory.display(),
+            marker.pid
+        )),
+        1 => Ok(found.remove(0)),
+        count => Err(format!(
+            "{} 里隔离标记 pid {} 对应 {count} 份 discovery，拒绝按最新修改时间猜测",
+            directory.display(),
+            marker.pid
+        )),
+    }
 }
 
-fn read_discovery(path: &PathBuf) -> Result<Discovery, String> {
+fn read_discovery(path: &Path, home: &Path, marker: &IsolationMarker) -> Result<Discovery, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("读 discovery 失败: {error}"))?;
-    let value = parse_json(&text).map_err(|error| format!("discovery JSON 无效: {error}"))?;
+    let value = parse_json(strip_bom(&text)).map_err(|error| format!("discovery JSON 无效: {error}"))?;
     let url = value.get("url").and_then(Json::as_str).unwrap_or("").to_string();
     let token = value.get("token").and_then(Json::as_str).unwrap_or("").to_string();
     if !url.starts_with("http://") || token.is_empty() {
         return Err("discovery 缺少 http url 或 token".to_string());
     }
+    let pid = nonneg_u64(value.get("pid")).ok_or_else(|| "discovery 缺少 pid".to_string())?;
+    if pid != marker.pid {
+        return Err(format!(
+            "discovery pid {pid} 与隔离标记 pid {} 不一致",
+            marker.pid
+        ));
+    }
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let Some((_, suffix)) = parse_discovery_filename(name) else {
+        return Err(format!("discovery 文件名不符合 host-<pid>-<token8>.json：{name}"));
+    };
+    if suffix != discovery_token_suffix(&token) {
+        return Err(format!(
+            "discovery 文件名 token 后缀 {suffix} 与 discovery.token 不一致"
+        ));
+    }
+    let directory = fs::canonicalize(home.join("skylight"))
+        .map_err(|error| format!("读不到隔离 discovery 目录: {error}"))?;
+    let canonical = fs::canonicalize(path).map_err(|error| format!("读 discovery 失败: {error}"))?;
+    if canonical.parent() != Some(directory.as_path()) {
+        return Err("discovery 不在 SKYLIGHT_HOME/skylight 下".to_string());
+    }
+    let _ = split_url(&url)?;
     Ok(Discovery { url, token })
+}
+
+fn load_discovery(explicit: Option<&str>, home: &Path, instance: &str) -> Result<Discovery, String> {
+    let marker = read_isolation_marker(home, instance)?;
+    let path = resolve_discovery_file(home, &marker, explicit)?;
+    read_discovery(&path, home, &marker)
 }
 
 // ────────────────────────────── HTTP ──────────────────────────────
 
 fn split_url(url: &str) -> Result<(String, u16), String> {
-    let rest = url.strip_prefix("http://").ok_or("只支持 http://127.0.0.1 Host")?;
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| LOOPBACK_URL_HINT.to_string())?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
     let (host, port) = rest.rsplit_once(':').ok_or("Host URL 缺少端口")?;
-    let port = port.trim_end_matches('/').parse::<u16>().map_err(|_| "Host 端口无效".to_string())?;
-    Ok((host.to_string(), port))
+    let port = port.parse::<u16>().map_err(|_| "Host 端口无效".to_string())?;
+    if port == 0 {
+        return Err("Host 端口无效".to_string());
+    }
+    let host = host.trim();
+    let normalized = match host {
+        "127.0.0.1" => "127.0.0.1",
+        "[::1]" | "::1" => "::1",
+        _ => return Err(format!("{LOOPBACK_URL_HINT}（实际：{url}）")),
+    };
+    Ok((normalized.to_string(), port))
+}
+
+fn host_authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 fn rpc(host: &str, port: u16, token: &str, action: &str, params: &str) -> Result<Json, String> {
@@ -346,8 +1103,9 @@ fn http_request(host: &str, port: u16, path: &str, token: Option<&str>, body: Op
         .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|error| error.to_string())?;
     let body = body.unwrap_or("");
+    let authority = host_authority(host, port);
     let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     if let Some(token) = token {
@@ -415,8 +1173,9 @@ fn ws_connect(host: &str, port: u16, path: &str) -> Result<TcpStream, String> {
         .set_read_timeout(Some(Duration::from_secs(15)))
         .map_err(|error| error.to_string())?;
     let key = websocket_key();
+    let authority = host_authority(host, port);
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).map_err(|error| error.to_string())?;
     let mut head = Vec::new();
@@ -689,6 +1448,18 @@ impl Parser<'_> {
             Err("JSON 字面量无效".to_string())
         }
     }
+    fn hex4(&mut self) -> Result<u16, String> {
+        let mut unit = 0u16;
+        for _ in 0..4 {
+            let digit = self
+                .peek()
+                .and_then(|b| (b as char).to_digit(16))
+                .ok_or("JSON \\u 无效")?;
+            self.at += 1;
+            unit = unit * 16 + digit as u16;
+        }
+        Ok(unit)
+    }
     fn string(&mut self) -> Result<String, String> {
         if self.peek() != Some(b'"') { return Err("JSON 字符串缺少引号".to_string()); }
         self.at += 1;
@@ -710,16 +1481,33 @@ impl Parser<'_> {
                         b'r' => out.push(b'\r'),
                         b't' => out.push(b'\t'),
                         b'u' => {
-                            let mut code = 0u32;
-                            for _ in 0..4 {
-                                let digit = self.peek().and_then(|b| (b as char).to_digit(16)).ok_or("JSON \\u 无效")?;
+                            let unit = self.hex4()?;
+                            let code = if (0xD800..=0xDBFF).contains(&unit) {
+                                // UTF-16 高代理：必须紧跟 \u 低代理，组合成 U+10000..U+10FFFF。
+                                if self.peek() != Some(b'\\') {
+                                    return Err("JSON 非法代理对：高代理后缺少低代理".to_string());
+                                }
                                 self.at += 1;
-                                code = code * 16 + digit;
-                            }
-                            if let Some(ch) = char::from_u32(code) {
-                                let mut buf = [0u8; 4];
-                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                            }
+                                if self.peek() != Some(b'u') {
+                                    return Err("JSON 非法代理对：高代理后缺少 \\u 低代理".to_string());
+                                }
+                                self.at += 1;
+                                let low = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("JSON 非法代理对：低代理超出范围".to_string());
+                                }
+                                0x10000
+                                    + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
+                            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                return Err("JSON 非法代理：孤立低代理".to_string());
+                            } else {
+                                unit as u32
+                            };
+                            let Some(ch) = char::from_u32(code) else {
+                                return Err("JSON \\u 码点无效".to_string());
+                            };
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         }
                         _ => return Err("JSON 转义无效".to_string()),
                     }
@@ -938,5 +1726,438 @@ mod readonly_guard {
         drop(listener);
         let error = super::rpc("127.0.0.1", port, "token", "serial.write", "{}").unwrap_err();
         assert!(error.contains("只读守卫"), "写动作必须在发起连接前被拒绝，实际：{error}");
+    }
+}
+
+// ────────────────────────────── R1：编码 / 隔离 / 流缺口 / 纯事件夹具测试 ──────────────────────────────
+
+#[cfg(test)]
+mod r1_review_fixes {
+    use super::*;
+    use std::sync::atomic::AtomicU64 as TestAtomicU64;
+
+    static TEMP_COUNTER: TestAtomicU64 = TestAtomicU64::new(0);
+
+    struct TempHome(PathBuf);
+
+    impl TempHome {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_home(label: &str) -> TempHome {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "rune-r1-{}-{label}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("skylight")).expect("create temp skylight dir");
+        TempHome(dir)
+    }
+
+    fn json_escape(text: &str) -> String {
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    fn write_marker(home: &Path, instance: &str, pid: u64, recorded_home: &Path) {
+        let body = format!(
+            "{{\"tool\":\"host-isolated.ps1\",\"instance\":\"{instance}\",\"hostHome\":\"{}\",\"hostEntry\":\"C:\\\\repo\\\\app\\\\main.mjs\",\"pid\":{pid},\"startedAt\":\"2026-12-19T00:00:00Z\"}}",
+            json_escape(&recorded_home.display().to_string())
+        );
+        fs::write(home.join(".host-isolated.json"), body).expect("write marker");
+    }
+
+    fn write_discovery(home: &Path, pid: u64, token: &str, url: &str, body_pid: Option<u64>) -> PathBuf {
+        let suffix = discovery_token_suffix(token);
+        let path = home.join("skylight").join(format!("host-{pid}-{suffix}.json"));
+        let body_pid = body_pid.unwrap_or(pid);
+        let body = format!(
+            "{{\"v\":1,\"pid\":{body_pid},\"url\":\"{}\",\"token\":\"{}\",\"startedAt\":1,\"protocol\":2}}",
+            json_escape(url),
+            json_escape(token)
+        );
+        fs::write(&path, body).expect("write discovery");
+        path
+    }
+
+    const TOKEN: &str = "abcdefgh_ijklmnopqrstuvwxyz0123456789ABC-DEF";
+    const TOKEN2: &str = "zyxwvuts_ijklmnopqrstuvwxyz0123456789ABC-DEF";
+    const LOOPBACK_URL: &str = "http://127.0.0.1:45678";
+
+    // ── S5-7：UTF-16 代理对 ──
+
+    #[test]
+    fn json_raw_chinese_emoji_and_surrogate_pairs() {
+        assert_eq!(parse_json("\"中文日志\"").unwrap().as_str(), Some("中文日志"));
+        assert_eq!(parse_json("\"😀\"").unwrap().as_str(), Some("😀"));
+        assert_eq!(parse_json(r#""\uD83D\uDE00""#).unwrap().as_str(), Some("😀"));
+        assert_eq!(parse_json(r#""\ud83d\ude00""#).unwrap().as_str(), Some("😀"));
+        assert_eq!(
+            parse_json(r#""中文\uD83D\uDE00混排😀""#).unwrap().as_str(),
+            Some("中文😀混排😀")
+        );
+        assert_eq!(parse_json(r#""\u4e2d\u6587""#).unwrap().as_str(), Some("中文"));
+    }
+
+    #[test]
+    fn json_rejects_lone_or_broken_surrogates() {
+        for bad in [
+            r#""\uD83D""#,
+            r#""\uDE00""#,
+            r#""\uD83Dx""#,
+            r#""\uD83D\u0041""#,
+            r#""\uD83D\uDE0""#,
+            r#""\uDC00\uD800""#,
+            r#""\uZZZZ""#,
+        ] {
+            assert!(parse_json(bad).is_err(), "应当拒绝非法代理/转义：{bad}");
+        }
+    }
+
+    // ── S5-8：回环强制 ──
+
+    #[test]
+    fn split_url_accepts_only_loopback() {
+        assert_eq!(
+            split_url("http://127.0.0.1:1234").unwrap(),
+            ("127.0.0.1".to_string(), 1234)
+        );
+        assert_eq!(
+            split_url("http://[::1]:1234").unwrap(),
+            ("::1".to_string(), 1234)
+        );
+        assert_eq!(split_url("http://127.0.0.1:1234/").unwrap().1, 1234);
+        for bad in [
+            "http://192.0.2.1:1234",
+            "https://127.0.0.1:1234",
+            "http://localhost:1234",
+            "http://127.0.0.1.evil:1234",
+            "http://0.0.0.0:1234",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+        ] {
+            assert!(split_url(bad).is_err(), "应当拒绝非回环/无效 URL：{bad}");
+        }
+        let error = split_url("http://192.0.2.1:1234").unwrap_err();
+        assert!(error.contains("回环"), "错误文案应说明回环约束，实际：{error}");
+    }
+
+    // ── S5-9：discovery 隔离校验 ──
+
+    #[test]
+    fn discovery_accepts_only_isolated_marker_home_instance_and_pid() {
+        let temp = temp_home("valid");
+        let home = temp.path();
+        write_marker(home, "p4", 4242, home);
+        let file = write_discovery(home, 4242, TOKEN, LOOPBACK_URL, None);
+
+        let explicit = load_discovery(Some(file.to_str().unwrap()), home, "p4").expect("显式 discovery 通过");
+        assert_eq!(explicit.url, LOOPBACK_URL);
+        let scanned = load_discovery(None, home, "p4").expect("按标记 pid 找到 discovery");
+        assert_eq!(scanned.url, LOOPBACK_URL);
+
+        // Windows PowerShell 5.1 的 Set-Content -Encoding UTF8 会带 BOM；标记解析必须兼容。
+        let marker_path = home.join(".host-isolated.json");
+        let marker_text = fs::read_to_string(&marker_path).unwrap();
+        fs::write(&marker_path, format!("{}{}", '\u{feff}', marker_text)).unwrap();
+        let with_bom = load_discovery(Some(file.to_str().unwrap()), home, "p4")
+            .expect("带 BOM 的隔离标记也应接受");
+        assert_eq!(with_bom.url, LOOPBACK_URL);
+    }
+
+    #[test]
+    fn discovery_rejects_missing_marker_wrong_instance_and_wrong_home() {
+        let temp = temp_home("marker");
+        let home = temp.path();
+        write_discovery(home, 4242, TOKEN, LOOPBACK_URL, None);
+        let error = load_discovery(None, home, "p4").unwrap_err();
+        assert!(error.contains("隔离标记"), "缺标记应拒绝：{error}");
+
+        write_marker(home, "p4", 4242, home);
+        let error = load_discovery(None, home, "p5").unwrap_err();
+        assert!(error.contains("不一致"), "实例不匹配应拒绝：{error}");
+
+        let other = temp_home("other");
+        write_marker(home, "p4", 4242, other.path());
+        let error = load_discovery(None, home, "p4").unwrap_err();
+        assert!(error.contains("hostHome"), "目录不匹配应拒绝：{error}");
+
+        let error = load_discovery(None, home, "../bad").unwrap_err();
+        assert!(error.contains("实例名"), "非法实例名应拒绝：{error}");
+    }
+
+    #[test]
+    fn discovery_rejects_outside_path_pid_mismatch_token_mismatch_and_ambiguous() {
+        let temp = temp_home("pids");
+        let home = temp.path();
+        write_marker(home, "p4", 4242, home);
+        let valid = write_discovery(home, 4242, TOKEN, LOOPBACK_URL, None);
+
+        // 显式路径不在 SKYLIGHT_HOME/skylight 下
+        let outside = temp_home("outside");
+        let outside_file = write_discovery(outside.path(), 4242, TOKEN, LOOPBACK_URL, None);
+        let error = load_discovery(Some(outside_file.to_str().unwrap()), home, "p4").unwrap_err();
+        assert!(error.contains("SKYLIGHT_HOME/skylight"), "目录外应拒绝：{error}");
+
+        // 文件名 pid 与标记 pid 不一致
+        let wrong_pid = write_discovery(home, 9999, TOKEN, LOOPBACK_URL, None);
+        let error = load_discovery(Some(wrong_pid.to_str().unwrap()), home, "p4").unwrap_err();
+        assert!(error.contains("pid"), "pid 不一致应拒绝：{error}");
+
+        // discovery 内容 pid 与标记不一致
+        fs::write(&valid, format!("{{\"pid\":9999,\"url\":\"{LOOPBACK_URL}\",\"token\":\"{TOKEN}\"}}")).unwrap();
+        let error = load_discovery(Some(valid.to_str().unwrap()), home, "p4").unwrap_err();
+        assert!(error.contains("discovery pid"), "内容 pid 不一致应拒绝：{error}");
+
+        // token 后缀与文件名不一致
+        fs::write(&valid, format!("{{\"pid\":4242,\"url\":\"{LOOPBACK_URL}\",\"token\":\"{TOKEN2}\"}}")).unwrap();
+        let error = load_discovery(Some(valid.to_str().unwrap()), home, "p4").unwrap_err();
+        assert!(error.contains("token"), "token 后缀不一致应拒绝：{error}");
+
+        // 同 pid 两份 discovery：拒绝按最新修改时间猜
+        fs::write(&valid, format!("{{\"pid\":4242,\"url\":\"{LOOPBACK_URL}\",\"token\":\"{TOKEN}\"}}")).unwrap();
+        write_discovery(home, 4242, TOKEN2, LOOPBACK_URL, None);
+        let error = load_discovery(None, home, "p4").unwrap_err();
+        assert!(error.contains("拒绝按最新"), "多份 discovery 应拒绝：{error}");
+    }
+
+    #[test]
+    fn discovery_ignores_other_pid_even_if_newer_and_rejects_non_loopback() {
+        let temp = temp_home("scan");
+        let home = temp.path();
+        write_marker(home, "p4", 100, home);
+        let mine = write_discovery(home, 100, TOKEN, LOOPBACK_URL, None);
+        // 其他 pid 的文件（哪怕更晚写出）不得被挑中
+        write_discovery(home, 200, TOKEN2, "http://127.0.0.1:45679", None);
+        let found = load_discovery(None, home, "p4").expect("只匹配标记 pid");
+        assert_eq!(found.url, LOOPBACK_URL);
+        assert!(mine.exists());
+
+        // discovery URL 不是回环：即使文件/标记都匹配也拒绝
+        fs::write(&mine, format!("{{\"pid\":100,\"url\":\"http://192.0.2.1:1234\",\"token\":\"{TOKEN}\"}}")).unwrap();
+        let error = load_discovery(None, home, "p4").unwrap_err();
+        assert!(error.contains("回环"), "非回环 URL 应拒绝：{error}");
+    }
+
+    // ── S4-3/4：流跟踪与缺口/重复/忽略/截断 ──
+
+    fn snapshot_json(lines: &[(Option<u64>, &str)], extra: &str) -> Json {
+        let rows = lines
+            .iter()
+            .map(|(seq, text)| match seq {
+                Some(seq) => format!("{{\"seq\":{seq},\"text\":\"{text}\"}}"),
+                None => format!("{{\"text\":\"{text}\"}}"),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let extra = if extra.is_empty() { String::new() } else { format!(",{extra}") };
+        parse_json(&format!("{{\"type\":\"snapshot\",\"lines\":[{rows}]{extra}}}")).unwrap()
+    }
+
+    fn data_json(lines: &[(Option<u64>, &str)], extra: &str) -> Json {
+        let rows = lines
+            .iter()
+            .map(|(seq, text)| match seq {
+                Some(seq) => format!("{{\"seq\":{seq},\"text\":\"{text}\"}}"),
+                None => format!("{{\"text\":\"{text}\"}}"),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let extra = if extra.is_empty() { String::new() } else { format!(",{extra}") };
+        parse_json(&format!("{{\"type\":\"data\",\"lines\":[{rows}]{extra}}}")).unwrap()
+    }
+
+    #[test]
+    fn stream_snapshot_truncates_to_limit_and_reports_rebaseline() {
+        let mut tracker = StreamTracker::new(5);
+        let lines: Vec<(Option<u64>, String)> = (1..=8).map(|n| (None, format!("L{n}"))).collect();
+        let refs: Vec<(Option<u64>, &str)> = lines.iter().map(|(s, t)| (*s, t.as_str())).collect();
+        let frame = snapshot_json(&refs, "\"droppedLines\":3,\"archivedLines\":2");
+        let result = tracker.process(&frame);
+        let out = result.snapshot.expect("snapshot output");
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[0].0, 4, "保留最新 5 行");
+        assert_eq!(tracker.status.snapshot_truncated_lines, 3 + 3);
+        assert_eq!(tracker.status.snapshot_archived_lines, 2);
+        assert!(!tracker.status.snapshot_rebaseline);
+        assert_eq!(tracker.status.state, LogStreamState::Streaming);
+
+        tracker.mark_reconnecting("断开".to_string());
+        assert_eq!(tracker.status.state, LogStreamState::Reconnecting);
+        assert_eq!(tracker.status.reconnects, 1);
+        let second = snapshot_json(&[(None, "R1"), (None, "R2")], "\"droppedLines\":7");
+        let result = tracker.process(&second);
+        let out = result.snapshot.expect("reconnect snapshot");
+        assert_eq!(out.len(), 2);
+        assert!(tracker.status.snapshot_rebaseline, "重连后的 snapshot 标记为重新基线");
+        assert_eq!(tracker.status.snapshot_truncated_lines, 7);
+    }
+
+    #[test]
+    fn stream_reports_ignored_frames_and_duplicate_or_gap_sequences() {
+        let mut tracker = StreamTracker::new(2000);
+        tracker.process(&snapshot_json(&[(Some(1), "a"), (Some(2), "b")], ""));
+        assert_eq!(tracker.status.duplicate_seq, 0);
+        assert_eq!(tracker.status.gap_lines, 0);
+
+        let ignored_frames: Vec<Json> = vec![
+            parse_json("{\"type\":\"stats\",\"totalLines\":2}").unwrap(),
+            parse_json("{\"type\":\"state\",\"state\":\"connected\"}").unwrap(),
+            parse_json("{\"type\":\"dropped\",\"count\":1}").unwrap(),
+        ];
+        for frame in &ignored_frames {
+            let result = tracker.process(frame);
+            assert!(result.status_changed);
+            assert!(result.snapshot.is_none());
+            assert!(result.append.is_empty());
+        }
+        assert_eq!(tracker.status.ignored_frames, 3);
+        assert_eq!(tracker.status.last_ignored_type, "dropped");
+        tracker.note_malformed();
+        assert_eq!(tracker.status.ignored_frames, 4);
+
+        let ok = tracker.process(&data_json(&[(Some(3), "c")], ""));
+        assert_eq!(ok.append.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![3]);
+
+        let dup = tracker.process(&data_json(&[(Some(3), "dup")], ""));
+        assert!(dup.append.is_empty(), "重复 seq 不得追加");
+        assert_eq!(tracker.status.duplicate_seq, 1);
+
+        let gap = tracker.process(&data_json(&[(Some(5), "e")], ""));
+        assert_eq!(gap.append.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(tracker.status.gap_lines, 1, "缺 seq 4");
+
+        let mixed = tracker.process(&data_json(&[(Some(9), "i"), (Some(8), "old")], ""));
+        assert_eq!(mixed.append.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![9]);
+        assert_eq!(tracker.status.gap_lines, 4, "缺 6,7,8");
+        assert_eq!(tracker.status.duplicate_seq, 2);
+    }
+
+    #[test]
+    fn stream_reports_server_side_dropped_lines_from_frame_accounting() {
+        let mut tracker = StreamTracker::new(2000);
+        tracker.process(&parse_json(
+            "{\"type\":\"snapshot\",\"lines\":[],\"streamSeq\":1,\"streamLines\":0,\"streamDroppedLines\":0}",
+        ).unwrap());
+        tracker.process(&data_json(&[(None, "a"), (None, "b")], "\"streamSeq\":2,\"streamLines\":2,\"streamDroppedLines\":0"));
+        assert_eq!(tracker.status.gap_lines, 0);
+        // 服务端掉了 2 行：streamLines 从 2 跳到 6，但本帧只带来 2 行
+        tracker.process(&data_json(&[(None, "e"), (None, "f")], "\"streamSeq\":4,\"streamLines\":6,\"streamDroppedLines\":2"));
+        assert_eq!(tracker.status.gap_lines, 2);
+        assert_eq!(tracker.status.server_dropped_lines, 2);
+    }
+
+    #[test]
+    fn bounded_queue_counts_overflow_events_and_lines() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<HostEvent>(1);
+        let mut emitter = LogEmitter::new(tx);
+        assert!(emitter.send(HostEvent::Status { running: true, version: "0.4.0".into() }));
+        assert!(!emitter.send(HostEvent::LogAppend {
+            session_id: "A".into(),
+            generation: 1,
+            connection: 1,
+            lines: vec![(1, "a".into()), (2, "b".into())],
+        }));
+        assert!(!emitter.send(HostEvent::LogReset {
+            session_id: "A".into(),
+            generation: 1,
+            connection: 1,
+            lines: vec![(3, "c".into()), (4, "d".into()), (5, "e".into())],
+        }));
+        assert_eq!(emitter.dropped_events, 2);
+        assert_eq!(emitter.dropped_lines, 5);
+        match rx.try_recv().unwrap() {
+            HostEvent::Status { running, .. } => assert!(running),
+            other => panic!("unexpected first event: {other:?}"),
+        }
+        let tracker = StreamTracker::new(2000);
+        let status = status_with_queue(&tracker, &emitter);
+        assert_eq!(status.queue_dropped_events, 2);
+        assert_eq!(status.queue_dropped_lines, 5);
+    }
+
+    // ── S4-1/6：纯事件夹具（A/B/SSH、关闭重建、断线、重复与跳号）──
+
+    fn session(id: &str, kind: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            path: format!("COM-{id}"),
+            baud: if kind == "serial" { 115200 } else { 0 },
+            project: "demo".to_string(),
+            session_type: kind.to_string(),
+            state: "open".to_string(),
+            presence: "online".to_string(),
+        }
+    }
+
+    #[test]
+    fn r1_pure_event_fixture_replay() {
+        // TEMP 纯事件夹具：不启窗口、不启 Host、不连网络，只用真实函数串联复验评审场景。
+        let mut trace = Vec::new();
+        let a = session("A", "serial");
+        let b = session("B", "serial");
+        let ssh = session("S", "ssh");
+        let list = vec![ssh.clone(), a.clone(), b.clone()];
+
+        let mut plan = plan_subscription(None, &list);
+        assert_eq!(plan, SubscriptionPlan::Subscribe("A".to_string()));
+        trace.push("A/B/SSH: 首个串口=A（跳过 SSH，固定订阅 A）".to_string());
+        plan = plan_subscription(Some("A"), &list);
+        assert_eq!(plan, SubscriptionPlan::Keep);
+        trace.push("点击/刷新 B/SSH: 仍订阅 A，不换源".to_string());
+
+        // A 关闭：B 成为首个串口 → 新订阅（代次递增在 maybe_subscribe 里）
+        let closed = vec![ssh.clone(), b.clone()];
+        plan = plan_subscription(Some("A"), &closed);
+        assert_eq!(plan, SubscriptionPlan::Subscribe("B".to_string()));
+        trace.push("A 关闭: 切到首个串口 B 并提升代次（旧 A 事件被丢弃）".to_string());
+
+        // 全部串口关闭 → 未订阅
+        plan = plan_subscription(Some("B"), &[ssh.clone()]);
+        assert_eq!(plan, SubscriptionPlan::Unsubscribe);
+        trace.push("串口全关: 未订阅，清空日志".to_string());
+
+        // A 重建（同 id） → 新订阅，重新 snapshot
+        plan = plan_subscription(None, &[ssh.clone(), a.clone()]);
+        assert_eq!(plan, SubscriptionPlan::Subscribe("A".to_string()));
+        trace.push("A 重建: 新订阅 + 新代次 + snapshot 重新基线".to_string());
+
+        // 流层：断线 → 重连 snapshot；重复/跳号/忽略帧计数
+        let mut tracker = StreamTracker::new(2000);
+        tracker.process(&snapshot_json(&[(Some(10), "A10"), (Some(11), "A11")], "\"droppedLines\":0"));
+        tracker.process(&data_json(&[(Some(11), "A11-dup")], ""));
+        let gap = tracker.process(&data_json(&[(Some(14), "A14")], ""));
+        assert_eq!(gap.append.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![14]);
+        tracker.process(&parse_json("{\"type\":\"stats\"}").unwrap());
+        assert_eq!(tracker.status.duplicate_seq, 1);
+        assert_eq!(tracker.status.gap_lines, 2);
+        assert_eq!(tracker.status.ignored_frames, 1);
+        tracker.mark_reconnecting("断线".to_string());
+        let rebaseline = tracker.process(&snapshot_json(&[(Some(20), "A20")], "\"droppedLines\":5"));
+        assert!(tracker.status.snapshot_rebaseline);
+        assert_eq!(tracker.status.snapshot_truncated_lines, 5);
+        assert_eq!(tracker.status.reconnects, 1);
+        assert_eq!(rebaseline.snapshot.unwrap().len(), 1);
+        trace.push(format!(
+            "断线/重复/跳号/忽略: dup={} gap={} ignored={} reconnects={} snapshot_truncated={} rebaseline={}",
+            tracker.status.duplicate_seq,
+            tracker.status.gap_lines,
+            tracker.status.ignored_frames,
+            tracker.status.reconnects,
+            tracker.status.snapshot_truncated_lines,
+            tracker.status.snapshot_rebaseline
+        ));
+        for line in &trace {
+            println!("FIXTURE_R1 {line}");
+        }
     }
 }

@@ -41,7 +41,7 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 - 窗口证据采集：`scripts/run-rune-smoke.ps1 -Exe <exe> -OutDir <dir> -WindowTitle <title> -Prefix <name>`。
 - 截图差异：`python3 scripts/img-diff.py 参考.png 候选.png --out diff.png --threshold 8 --max-ratio 0.02`
   （系统三键闸门加 `--mask 1142,0,138,40`）。
-- Host 只读隔离：`scripts/host-isolated.ps1 start|status|stop -Clean`，原型用 `SKYLIGHT_SOURCE=host`；
+- Host 只读隔离：`scripts/host-isolated.ps1 start|status|stop -Clean`，原型用 `SKYLIGHT_SOURCE=host` + `SKYLIGHT_HOME` + `SKYLIGHT_INSTANCE`（与 `--instance` 一致，校验隔离标记与回环）；
   性能：`scripts/perf-p4.ps1 -Mode idle|stream|scroll|startup`。
 
 ## 证据

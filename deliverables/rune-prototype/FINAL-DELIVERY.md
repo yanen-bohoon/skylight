@@ -87,11 +87,14 @@ powershell -File scripts\host-isolated.ps1 stop   -HostHome D:\rune-p5-host\home
 & D:\rune-target\release\rune-skylight-prototype.exe --scene settings
 # 无头截图（PNG）：
 & D:\rune-target\debug\rune-skylight-prototype.exe --snap out.png --scene log-active --size 1280x820 --scale 1
-# 只读接入真实隔离 Host（数据源切换；发现文件由 SKYLIGHT_HOME 或 SKYLIGHT_DISCOVERY 指定）：
-$env:SKYLIGHT_SOURCE = 'host'
-$env:SKYLIGHT_HOME   = 'D:\rune-p5-host\home'
+# 只读接入真实隔离 Host（R1 起：必须同时设 SKYLIGHT_HOME + SKYLIGHT_INSTANCE；
+# 隔离 home 必须带 host-isolated.ps1 start 写出的 .host-isolated.json，只接受该标记 pid 对应的
+# skylight/host-<pid>-<token8>.json 与回环 URL，不再按最新修改时间猜 discovery）：
+$env:SKYLIGHT_SOURCE   = 'host'
+$env:SKYLIGHT_HOME     = 'D:\rune-p5-host\home'
+$env:SKYLIGHT_INSTANCE = 'p5'
 & D:\rune-target\debug\rune-skylight-prototype.exe --scene idle
-Remove-Item Env:SKYLIGHT_SOURCE, Env:SKYLIGHT_HOME
+Remove-Item Env:SKYLIGHT_SOURCE, Env:SKYLIGHT_HOME, Env:SKYLIGHT_INSTANCE
 ```
 
 ### 性能采样（release；第四批口径，第五批未重采）
