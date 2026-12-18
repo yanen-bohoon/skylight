@@ -251,3 +251,56 @@
 ## 六、提交
 
 本轮只追加本“复评”节到 `deliverables/U-调试专项-D4-评审.md`；未改产品代码、证据、驱动或稳定版；评审提交 HEAD 由 worker_done 报回。
+
+---
+
+# 修复复评（Tcl 包装缺陷，HEAD `775eb65`）
+
+- **复核对象**：`775eb65`（`chore(debug-d4): refresh validation and evidence manifest`，含 `c535d3d` 成功分支修复、`c83123b` 证据对齐、`775eb65` manifest 刷新）；上一版复评 HEAD 为 `0bde9c0`。工作区干净。
+- **复核边界**：只做本任务要求的定点复核；`0bde9c0..775eb65` 里还包含 Phase B 尝试/证据提交（`b629361`/`594d414`）与 `run-s3-phase-b.mjs`，本轮**不重新展开 Phase B**，只在 diff 层面检查产品/冻结面。未接板、未运行真实 OpenOCD `init/examine/reset` 或 Phase B。
+
+## 一、结论
+
+**🟢 修复成立，可让 Phase B worker 用同一 runbook 重跑真实 S3 e2e。** `tclScriptFor` 成功分支已改读 `$__skylight_err`，真 `tclsh.exe` 执行用例、假工具包装语义、M27 生产变异红证和全部回归均通过；无新增阻塞项。
+
+## 二、Tcl 包装修复核对
+
+1. **代码形状（要求 1）**：`host/debug-openocd-adapter.js:50-54` 的生成脚本为
+   `if {[catch {<command>} __skylight_err]} {set __skylight_ret "##SKYLIGHT-ERR:$__skylight_err"} else {set __skylight_ret "##SKYLIGHT-OK:$__skylight_err"}`。
+   成功/错误分支都读 `$__skylight_err`；成功分支**不再**读 `$__skylight_ret`。全文件 `rg` 后，生产代码里只有注释和测试中的旧形状字符串提到 `$__skylight_ret`，生成分支无此变量。`git diff 0bde9c0..775eb65 -- host/debug-openocd-adapter.js` 只有这段字符串 + 注释（5 行）。
+2. **真实 tclsh 执行（要求 2）**：`test/debug-openocd-tcl-wrapper.test.mjs:19-28` 查找 `C:\Espressif\tools\idf-git\2.44.0\mingw64\bin\tclsh.exe`（WSL 为 `/mnt/c/...`），`:31-43` 用 `spawnSync` 把脚本从 stdin 交给真 `tclsh`，`:46-70` 断言：
+   - 成功分支输出 `##SKYLIGHT-OK:value-42`；
+   - 错误分支输出 `##SKYLIGHT-ERR:boom`；
+   - 硬编码旧形状在**全新解释器**里 stderr 含 `no such variable`/`__skylight_ret`，且不产生成功前缀。
+   我单独在 WSL Node 与 Windows Node 各跑一次：均 **1/1 pass、skipped 0**（不是字符串断言；旧形状确实被执行并报错）。`targeted-tests.txt`/`windows-debug-tests.txt` 也记录该用例 pass、skipped 0。
+3. **假工具不再只正则取内层命令**：`test/fixtures/debug-fake-openocd.mjs:136-190` 的 `parseWrapper` 解析 `if {[catch ...]}` 两个分支，`evaluateSet` 执行 `set __skylight_ret "<pattern>"` 的变量替换；未定义变量按 Tcl 语义返回 `can't read "...": no such variable`。`:234-258` 先执行内层命令，再按成功/失败选分支、求值、写回带前缀的响应。旧 bug 会让假工具单测/e2e 变红（而不是被正则吞掉）。
+4. **M27 生产变异**：`scripts/debug-d4/run-mutations.mjs:233-239` 把成功分支从 `${TCL_OK}$__skylight_err` 恢复为 `${TCL_OK}$__skylight_ret`，测试集含适配器用例与真 tclsh 用例。独立复跑 **20/20 全红、originalGreen/restored true**；M27 的失败列表包含多个适配器 open/probe 用例，输出尾巴包含 wrapper 用例 `actual:'' vs expected:'##SKYLIGHT-OK:value-42'`，是生产行为改动，不是改断言/标签。
+
+## 三、回归与差异
+
+| 项 | 独立复跑结果 |
+|---|---|
+| 定向 8 文件 | **59/59 pass**（12,456ms，skipped 0） |
+| Windows Node 4 文件 | **29/29 pass**（17,550ms，skipped 0） |
+| 全量 `npm test`（WSL Node v24.15.0） | **1931 tests / 1914 pass / 7 fail / 10 skipped**（381,221ms，exit 1）；7 红仍为基线同名 `ensure-electron ×4`、`host-composition ×2`、`intermittent-tools ×1`；日志第 228 行显示 Tcl wrapper 用例 pass |
+| 编码守卫 | **6/6 pass**（64,058ms） |
+| 变异 | **20/20 红**、恢复成功；M27 red，见上 |
+| 负例/校验 | **42/42 被拒**、`missed:[]`、`originalGreen:true`；`validation.json` `ok:true`、problems/warnings 空 |
+| Windows 假工具 e2e（真实 Electron） | `fakePass:true`；`crossSurface={operationId:'op-d4-run-1',hostRpcVisible:true,mcpVisible:true,windowVisible:true}`；`window.status:'ok'`、`operationIdVisible:true`；关闭后 `sessions/timers/listeners/processes/pending/stranded` 全 0、`pidAliveAfterClose:false`、`tcpPortAfterClose:'ECONNREFUSED'`；disabled Host `enabled:false` 全 0、dev MCP exit 2、两个 Host exit 0；`open.startup`/`connectionEvidence`/`startupLogOrder` 与上一轮 B1/B2 证据一致 |
+| 证据 manifest | 16/16 哈希/字节数独立重算一致；16 条全部在 HEAD；`git ls-files` 17 |
+| 产品/冻结面 diff | `host/debug-openocd-adapter.js` 仅 wrapper 5 行；`app/services.mjs`、`host/driver-catalog.js`、`host/debug-openocd-service.js`、`host/debug-service.js`、`host/device-actions.js`、`host/protocol.js`、`host/mcp-face.js`、`host/actions.js`、`host/session-registry.js`、`host/log-archive.js`、`host/host-audit.js`、`host/operation-result.js`、`client-src/`、`client.js`、`mcp/`、`shell/`、`package.json`、`.gitattributes` 均零 diff；`TOOLS=12`、`11,791 B`、`ACTION_LIST=41` 不变 |
+| 隔离 | 未接板、未运行真实 OpenOCD 控制命令、未改驱动/注册表/串口/稳定版；评审前后工作区干净；`HEAD=775eb65`；无 upstream/merge |
+
+`0bde9c0..775eb65` 还新增了 Phase B 报告/证据与 `scripts/debug-d4/run-s3-phase-b.mjs`；这些**不是产品面**，本轮按任务边界未复核其内容，只确认它们没有改动 Host/客户端/协议冻结文件。
+
+## 四、剩余风险（非阻断）
+
+1. **真 tclsh 用例在找不到 tclsh 的环境会 skip**；本机路径存在，WSL/Windows 均实跑 pass、skipped 0。若换机运行，仍由假工具的包装语义与 M27 兜底，但证据里应如实写 skip，不能把它当“真 Tcl 已验证”。
+2. **假工具的包装执行是 Tcl 子集实现**（只覆盖本包装的 `catch` 结果变量与简单 `$name`/`${name}` 替换），不是完整 Tcl；真实 `tclsh` 用例是语义权威。若未来包装形状变化，假工具会返回 invalid 并让测试红，属于有意的耦合，不是产品缺陷。
+3. **上一轮复评的既有残余未变**：R1（settle 窗口内工具/链路死亡时 `open` 仍可能返回成功，建议 Phase B 前修）、R2（连接日志晚于 500ms settle 时服务 open 快照可能仍为 unknown）、R3（后续 probe halt 可能被锁存为 connection halt）、N1/N4/N5/N6（门禁子目录/父先退孙进程/status 在途统计/监听地址仅参数保证）。本轮 Tcl 修复不涉及这些。
+4. **真实 OpenOCD/Phase B 未重跑**：本轮的验证是“真 tclsh + 忠实执行包装的假工具 + 假工具 e2e”，不是实机；Phase B 首次真实 open 的 `can't read "__skylight_ret"` 修复仍需 Phase B worker 用同一 runbook 复跑确认。
+5. **Phase B 现场证据/报告本轮未复核**（任务边界），且 `s3-e2e.json` 等属于失败/停止现场，不能当成修复后通过证据；重跑后的新证据才是判据。
+
+## 五、提交
+
+本轮只追加本“修复复评”节到 `deliverables/U-调试专项-D4-评审.md`；未改产品代码、证据、驱动或稳定版；评审提交 HEAD 由 worker_done 报回。
