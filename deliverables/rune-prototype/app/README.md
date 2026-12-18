@@ -120,11 +120,15 @@ powershell -File ..\scripts\host-isolated.ps1 stop -Clean
 ```
 
 - 原型只调用 `host.status`、`sessions.list`，订阅 `/events` 与 `/serialLog/stream`；**不发 open/write/close**。
+  第五批把这条边界固化成 `host_source.rs` 的运行期白名单 + `readonly_guard` 测试（静态扫调用点、禁用词、动态拒绝写动作）。
 - 当前只读接入把**第一个串口会话**的日志流画进现有日志页；多个会话时切换行只是视觉选中（日志仍是第一条），
   已在 `evidence/p4/REPORT.md` 列为限制。
 - Host 模式状态药丸显示 `HOST 只读` / `HOST 连接中` / `HOST 错误`；新会话按钮、发送栏、只读按钮均禁用。
 - 隔离 Host 的 `--instance` 只给管道名加后缀；存储/发现文件仍由 `SKYLIGHT_HOME` 隔离；无 `--instance` 时行为不变
   （`test/host-instance.test.mjs` + 既有 `host-lock`/`host-rpc` 测试）。
+- **第五批护栏**：只带 `--instance` 而存储根仍是平台默认时，入口直接拒绝启动（否则会共享并在退出时删除生产
+  `host.lock.json`）；隔离实例跳过存储根/launcher 偏好迁移，启动期不写 `SKYLIGHT_HOME` 之外。
+  见 `test/host-isolation.test.mjs` 与 `REPORT-第五单元.md`。
 
 ## 性能采样（第四批骨架）
 
@@ -149,4 +153,5 @@ GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50
 - 标题栏是 Rune 自绘三键（App::titlebar）；参考图来自 CDP 不含 OS 三键，闸门用 138×40 掩膜。
 - 文字栅格与 Chromium 不是逐像素一致（见 `../evidence/p1p2/REPORT.md`、`../evidence/p3/REPORT.md` 的阈值 8/32 对比）。
 - 滚动条支持拖动；点击轨道空白处不跳转。
-- 只使用确定性夹具（`BENCH-SIMULATED`），未接 Host / 真实设备。
+- 默认数据源是确定性夹具（`BENCH-SIMULATED`）；`SKYLIGHT_SOURCE=host` 时改为真实 Host 只读接入（见上节），
+  仍不接真实设备/写动作。

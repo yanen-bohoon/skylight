@@ -1,0 +1,8 @@
+== status ==
+RUNNING pid=44700 url=http://127.0.0.1:58776 state=running version=0.4.0
+== stop -Clean ==
+SHUTDOWN_REQUESTED {"ok":true,"value":{"accepted":true,"total":0}}
+CLEANED D:\rune-p5-host\home
+STOPPED
+== exists after ==
+GONE

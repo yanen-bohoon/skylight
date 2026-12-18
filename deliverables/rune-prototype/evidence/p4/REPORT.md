@@ -19,7 +19,9 @@
 
 ### 2.1 Host 现有入口与命名规则
 
-- Host 入口：`app/main.mjs`，生产只认 `--shell=never|auto`；管道即锁。
+- Host 入口：`app/main.mjs`，生产只认 `--shell=never|auto`；第四批新增 `--instance=NAME`
+  （只改管道后缀，存储仍由 `SKYLIGHT_HOME` 隔离；第五批补了「单独 `--instance` 拒绝启动」护栏，
+  见 `../p5/` 与 `REPORT-第五单元.md`）；管道即锁。
 - 管道：`\\.\pipe\skylight.<sha256(os.homedir())[:12]>`；`app/announce.mjs:156-161` 已留
   `instance` 后缀（此前只给测试用）。
 - 存储/发现文件：`resolveHostDirectory()` → `<SKYLIGHT_HOME>/skylight`；发现文件

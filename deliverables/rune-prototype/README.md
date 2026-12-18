@@ -3,7 +3,8 @@
 明窗（Skylight 0.4.0）× Rune 的一比一复刻原型。不改明窗生产代码、不接真实设备。
 第一单元完成调研/构建冒烟/UI 盘点；第二单元实现第一批两态（主窗空闲 + 活跃日志）；
 第三单元实现设置/新建会话/设备抽屉/烧录中、浅色主题、系统三键、高 DPI、IME/复制/滚动条；
-**第四单元修复 2000 行溢出、接入 Host 只读隔离、完成 release 性能采样**。
+**第四单元修复 2000 行溢出、接入 Host 只读隔离、完成 release 性能采样**；
+**第五单元收口隔离护栏/只读守卫/解析收紧并产出最终交付清单（`FINAL-DELIVERY.md`）**。
 
 ## 先读什么
 
@@ -54,7 +55,13 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 | `evidence/p1p2/` | 第一批两态的 headless 截图、并排图、差异热图、差异度量、窗口实拍与交互证据；说明见 `REPORT.md` |
 | `evidence/p3/` | 设置/新建会话/设备抽屉/烧录中与浅色日志的闸门图/热图/度量；IME、复制、滚动条、2000 行、DPI、标题栏与 release/perf 骨架证据；说明见 `REPORT.md` |
 | `evidence/p4/` | 溢出稳定性复现/回归、Host 只读隔离接入（产品空 Host + fixture 流）与 release 性能原始数据；说明见 `REPORT.md` 与 `perf/README.md` |
+| `evidence/p5/` | 第五批收口证据：隔离护栏测试、隔离外目录前后快照、脚本所有权拒绝、只读守卫绿/变异红、全量测试；说明见 `REPORT.md` |
 | `screenshots/` | S01/S04/S05 安装版 0.4.0 实拍（深色闸门）；S02/S06 及 `-light` 为对照；R01–R08 为面板形态参考（非 0.4.0 壳） |
+
+## 最终交付
+
+- [`FINAL-DELIVERY.md`](FINAL-DELIVERY.md) —— 按联合评审五项组织的最终交付清单（路径/版本、复跑步骤、入口与截图/性能索引、未验项、边界与证据索引）。
+- [`REPORT-第五单元.md`](REPORT-第五单元.md) —— 第五批逐项收口与验证记录；第四批评审意见见 `REVIEW-第四单元.md`。
 
 ## 边界
 

@@ -13,6 +13,13 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+/// 原型对 Host 允许的 RPC 动作白名单（第五批只读守卫）。
+///
+/// `rpc()` 在发请求前强制检查，仓库测试同时静态扫描所有调用点：加任何写动作（open /
+/// write / close / activate / shutdown…）都会让 `cargo test` 变红。新增只读动作也必须
+/// 显式改这里并重新评审只读边界。
+const ALLOWED_RPC_ACTIONS: &[&str] = &["host.status", "sessions.list"];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionInfo {
     pub id: String,
@@ -315,6 +322,9 @@ fn split_url(url: &str) -> Result<(String, u16), String> {
 }
 
 fn rpc(host: &str, port: u16, token: &str, action: &str, params: &str) -> Result<Json, String> {
+    if !ALLOWED_RPC_ACTIONS.contains(&action) {
+        return Err(format!("只读守卫：不允许的 Host 动作 {action}"));
+    }
     let body = format!(
         "{{\"action\":\"{}\",\"params\":{},\"client\":{{\"kind\":\"shell\"}}}}",
         action, params
@@ -726,5 +736,207 @@ impl Parser<'_> {
         }
         let slice = std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_| "JSON 数字无效".to_string())?;
         slice.parse::<f64>().map(Json::Number).map_err(|_| "JSON 数字无效".to_string())
+    }
+}
+
+// ────────────────────────────── 只读守卫测试（第五批） ──────────────────────────────
+
+#[cfg(test)]
+mod readonly_guard {
+    use super::ALLOWED_RPC_ACTIONS;
+
+    /// 评审口径的动作白名单：只有两条只读查询。改动这里 = 改只读边界，必须重新评审。
+    const EXPECTED_RPC_ACTIONS: &[&str] = &["host.status", "sessions.list"];
+
+    /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
+    const FORBIDDEN_TOKENS: &[&str] = &[
+        "serial.open",
+        "serial.write",
+        "serial.close",
+        "serial.reset",
+        "serial.setsignals",
+        "sessions.open",
+        "sessions.close",
+        "sessions.activate",
+        "host.shutdown",
+        "host.restart",
+        "ssh.open",
+        "ssh.write",
+        "ssh.close",
+    ];
+
+    /// 守卫只扫生产代码：`#[cfg(test)]` 之前的全文（守卫自己的字面量不参与）。
+    fn production_source() -> &'static str {
+        let source = include_str!("host_source.rs");
+        match source.find("#[cfg(test)]") {
+            Some(at) => &source[..at],
+            None => source,
+        }
+    }
+
+    fn find_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+        haystack.get(from..)?.windows(needle.len()).position(|window| window == needle).map(|at| at + from)
+    }
+
+    /// 从 `(` 开始找配对的 `)`；跳过字符串字面量里的括号（RPC 参数里可能有 JSON）。
+    fn matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut index = open;
+        let mut in_string = false;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if in_string {
+                if byte == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if byte == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(index);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// 按顶层逗号切参数；字符串里的逗号与嵌套括号不切。
+    fn split_top_level(text: &str) -> Vec<&str> {
+        let bytes = text.as_bytes();
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if in_string {
+                if byte == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if byte == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b',' if depth == 0 => {
+                        parts.push(&text[start..index]);
+                        start = index + 1;
+                    }
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        parts.push(&text[start..]);
+        parts
+    }
+
+    fn string_literals(text: &str) -> Vec<String> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if bytes[index] == b'"' {
+                index += 1;
+                let mut value = String::new();
+                while index < bytes.len() && bytes[index] != b'"' {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                        if index >= bytes.len() {
+                            break;
+                        }
+                    }
+                    value.push(bytes[index] as char);
+                    index += 1;
+                }
+                out.push(value);
+            }
+            index += 1;
+        }
+        out
+    }
+
+    /// 所有 `rpc(...)` 调用的第 4 个参数（动作名）。动态表达式记为 `<dynamic:…>`，测试按红处理。
+    fn rpc_call_actions(source: &str) -> Vec<String> {
+        let bytes = source.as_bytes();
+        let mut actions = Vec::new();
+        let mut from = 0usize;
+        while let Some(found) = find_from(bytes, b"rpc(", from) {
+            from = found + 4;
+            // 注释里的 `rpc()` 不是调用（文档会提到它）。
+            let line_start = source[..found].rfind('\n').map_or(0, |at| at + 1);
+            if source[line_start..found].contains("//") {
+                continue;
+            }
+            let before = source[..found].trim_end();
+            if before.ends_with("fn") {
+                continue; // 函数定义，不是调用
+            }
+            if before.chars().last().is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+                continue; // 更长标识符（如 myrpc()）
+            }
+            let Some(close) = matching_paren(bytes, found + 3) else { continue };
+            let args = split_top_level(&source[found + 4..close]);
+            match args.get(3) {
+                Some(action) => {
+                    let literals = string_literals(action);
+                    if literals.len() == 1 {
+                        actions.push(literals[0].clone());
+                    } else {
+                        actions.push(format!("<dynamic:{}>", action.trim()));
+                    }
+                }
+                None => actions.push("<missing-action>".to_string()),
+            }
+        }
+        actions
+    }
+
+    #[test]
+    fn whitelist_is_exactly_two_readonly_actions() {
+        assert_eq!(ALLOWED_RPC_ACTIONS, EXPECTED_RPC_ACTIONS, "只读白名单被改动：新增动作必须重新评审");
+    }
+
+    #[test]
+    fn rpc_call_sites_stay_readonly() {
+        let mut actions = rpc_call_actions(production_source());
+        actions.sort();
+        actions.dedup();
+        let expected: Vec<String> = EXPECTED_RPC_ACTIONS.iter().map(|action| action.to_string()).collect();
+        assert_eq!(actions, expected, "host_source.rs 的 rpc 调用出现白名单之外/无法静态判定的动作");
+    }
+
+    #[test]
+    fn production_source_has_no_write_tokens() {
+        let source = production_source().to_ascii_lowercase();
+        for token in FORBIDDEN_TOKENS {
+            assert!(!source.contains(*token), "只读守卫：生产代码出现写动作 {token}");
+        }
+    }
+
+    #[test]
+    fn rpc_rejects_write_action_before_network() {
+        // 端口取一个刚释放的本地端口：守卫若失效，错误会是“连接 Host 失败”，断言随即变红。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let error = super::rpc("127.0.0.1", port, "token", "serial.write", "{}").unwrap_err();
+        assert!(error.contains("只读守卫"), "写动作必须在发起连接前被拒绝，实际：{error}");
     }
 }

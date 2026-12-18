@@ -4,7 +4,7 @@ import { realpathSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, win32 as win32Path } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { createActionDispatcher } from '../host/actions.js';
@@ -492,7 +492,8 @@ function eventsSnapshotOf(host, scope) {
  * @returns {Promise<object>} 运行期句柄；`acquireError` 有值时 `state === 'error'`。
  */
 export async function createMainHost({
-  directory = resolveHostDirectory(),
+  /** 锁/发现目录；缺省按 `env`/`platform`/`home` 解析（与 `SKYLIGHT_HOME` 一致）。 */
+  directory,
   env = process.env,
   home = homedir(),
   platform = process.platform,
@@ -525,13 +526,29 @@ export async function createMainHost({
   if (shellMode !== 'never' && shellMode !== 'auto') {
     throw new TypeError('app/main.mjs only knows --shell=never|auto');
   }
+  const resolvedDirectory = directory ?? resolveHostDirectory({ env, platform, home });
+  // 隔离护栏（第五批，评审问题①）：必须在任何迁移/建目录/拿锁之前拒绝，否则已经写了
+  // 隔离外的东西再退出就晚了。instance 为空时行为与之前完全一致。
+  const isolationRefusal = instanceIsolationRefusal({
+    instance,
+    directory: resolvedDirectory,
+    env,
+    platform,
+    home,
+  });
+  if (isolationRefusal !== null) {
+    const error = new TypeError(isolationRefusal);
+    error.code = 'EINSTANCE_ISOLATION';
+    throw error;
+  }
+  const isolatedInstance = instance !== '';
   const resolvedDataDir = dataDir ?? resolveSshDataDirectory({ env, platform, home });
   const resolvedLogsDir = logsDir ?? resolveLogArchiveDirectory({ env, platform, home });
   // 按目录分别决定是否迁：显式传了 dataDir 就不碰 ssh 旧源，显式传了 logsDir 就不碰 logs 旧源
   // （测试显式注入临时目录时不能拿真实 ~/.dsh 去迁）。
   const migrateSsh = dataDir === undefined;
   const migrateLogs = logsDir === undefined;
-  const paths = resolveLockPaths({ directory, instance });
+  const paths = resolveLockPaths({ directory: resolvedDirectory, instance });
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
   const host = {
@@ -605,7 +622,13 @@ export async function createMainHost({
   // ① 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根。
   //    必须先于 U6 迁移（后者在 dataDir 里写标记/改写档案）：迁移完旧数据再跑它。
   //    在拿锁与构造存储之前执行一次；只告警，绝不阻断启动。
-  if ((migrateSsh || migrateLogs) && typeof storageMigration === 'function') {
+  //
+  //    隔离实例（--instance）跳过：迁移源在用户主目录（隔离存储之外），跑一次就会把
+  //    生产旧数据搬进隔离根并从原处删掉。第五批收口，评审问题②。
+  if (isolatedInstance && (typeof storageMigration === 'function' || typeof launcherMigration === 'function')) {
+    warn('[host] 隔离实例（--instance）：跳过存储根与启动器偏好迁移（迁移源在隔离存储之外）');
+  }
+  if (!isolatedInstance && (migrateSsh || migrateLogs) && typeof storageMigration === 'function') {
     try {
       await storageMigration({ env, platform, home, warn, migrateSsh, migrateLogs });
     } catch (error) {
@@ -620,7 +643,9 @@ export async function createMainHost({
   }
 
   // ①c 改名 Skylight：旧 CLI 启动器偏好迁到新目录（只告警，绝不阻断启动）。
-  if (typeof launcherMigration === 'function') {
+  //     隔离实例跳过：新旧位置都在 `%LOCALAPPDATA%`/家目录（隔离存储之外），
+  //     否则隔离实例启动就会改写生产目录（评审问题②）。
+  if (!isolatedInstance && typeof launcherMigration === 'function') {
     try {
       await launcherMigration({ env, warn });
     } catch (error) {
@@ -648,7 +673,7 @@ export async function createMainHost({
     return host;
   }
 
-  const announcement = createAnnouncement({ directory, token, lock: paths.lockFile, now });
+  const announcement = createAnnouncement({ directory: resolvedDirectory, token, lock: paths.lockFile, now });
 
   // ③ 真实服务（§2.1 L5）：缺省装配 `app/services.mjs`（生产就是它），测试可换替身或显式
   //    `services: null`（U5 的启动顺序用例只看迁移/锁与占位）。这里**不造 null 占位**：
@@ -834,19 +859,16 @@ function invokedDirectly() {
 }
 
 const SHELL_SWITCH = '--shell=';
+const INSTANCE_FLAG = '--instance';
 const INSTANCE_SWITCH = '--instance=';
 
 /**
- * 只认 `--shell=never|auto`（缺省 `auto`，§4.3 末句）。别的 `--shell...` 一律报错：猜一个值
- * 等于让 `buildHostSpawn` 的冻结开关（§4.3 L3）在主机侧被悄悄改写。无关参数不看。
- *
- * @param {string[]} argv
- * @returns {'never'|'auto'}
- */
-/**
- * 可选的实例标识：`--instance=NAME`（也接受 `--instance NAME`）。空 = 默认管道名。
- * 只影响命名管道后缀 `skylight.<homedir哈希>.<NAME>`；存储根仍由 SKYLIGHT_HOME 隔离。
- * 名字限制在 1..64 的 `[A-Za-z0-9._-]`，避免管道名出现分隔符。
+ * 可选的实例标识：`--instance=NAME`（也接受空格分隔的完整参数 `--instance NAME`）。
+ * 只认这两种写法：`--instancefoo`/`--instancex=1` 这类近似前缀一律报错，不把后面的参数
+ * 猜成实例名（第五批收紧；此前 `--instancefoo bar` 会把 `bar` 当实例名）。
+ * 空 = 契约默认管道名。NAME 只加在管道后缀 `skylight.<homedir哈希>.<NAME>` 上，
+ * **不**改变锁/发现目录；所以 `instanceIsolationRefusal` 会拒绝「存储根仍是平台默认」的组合。
+ * 名字限制在 1..64 的 `[A-Za-z0-9._-]`，且拒绝单独的 `.`/`..`（避免看起来像路径分量）。
  *
  * @param {string[]} argv
  * @returns {string}
@@ -855,11 +877,26 @@ export function instanceFrom(argv = []) {
   let instance = '';
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    if (typeof arg !== 'string' || !arg.startsWith('--instance')) continue;
-    const value = arg.startsWith(INSTANCE_SWITCH)
-      ? arg.slice(INSTANCE_SWITCH.length)
-      : (typeof argv[index + 1] === 'string' && !argv[index + 1].startsWith('--') ? argv[++index] : '');
-    if (!/^[A-Za-z0-9._-]{1,64}$/.test(value)) {
+    if (typeof arg !== 'string' || !arg.startsWith(INSTANCE_FLAG)) continue;
+    let value;
+    if (arg === INSTANCE_FLAG) {
+      const next = argv[index + 1];
+      // 下一个 token 是开关就不猜：`--instance --shell=never` 是缺值，不是实例名。
+      if (typeof next !== 'string' || next.startsWith('-')) {
+        throw new TypeError(
+          `app/main.mjs ${INSTANCE_FLAG} needs a value (got ${JSON.stringify(typeof next === 'string' ? next : '')})`,
+        );
+      }
+      value = next;
+      index += 1;
+    } else if (arg.startsWith(INSTANCE_SWITCH)) {
+      value = arg.slice(INSTANCE_SWITCH.length);
+    } else {
+      throw new TypeError(
+        `app/main.mjs only knows ${INSTANCE_FLAG}=NAME or ${INSTANCE_FLAG} NAME (got ${arg})`,
+      );
+    }
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(value) || value === '.' || value === '..') {
       throw new TypeError(`app/main.mjs --instance needs 1..64 of [A-Za-z0-9._-] (got ${JSON.stringify(value)})`);
     }
     instance = value;
@@ -867,6 +904,49 @@ export function instanceFrom(argv = []) {
   return instance;
 }
 
+/** 路径比较口径：win32 用 win32 规则（分隔符归一 + 大小写不敏感）；其它平台用本机规则。 */
+function normalizeFsPath(value, platform) {
+  const absolute = platform === 'win32' ? win32Path.resolve(value) : resolve(value);
+  return platform === 'win32' ? absolute.toLowerCase() : absolute;
+}
+
+/**
+ * `--instance` 的隔离护栏（第五批收口，评审问题①）。
+ *
+ * 实例后缀只改管道名；`host.lock.json` 与发现文件仍在存储根里。只带 `--instance` 而
+ * 存储根还是平台默认（`%LOCALAPPDATA%\skylight` / `~/.local/state/skylight`）时：
+ * 同目录并行会互相覆盖锁，任一实例退出还会无条件删掉共享锁（生产 Host 的锁也在这里）。
+ * 因此这种组合直接拒绝启动；要并行/隔离必须把存储根指到别处（`SKYLIGHT_HOME` 或显式
+ * `directory`），并且每个实例各用一个根。
+ *
+ * @returns {string|null} 拒绝原因；null = 允许启动。
+ */
+export function instanceIsolationRefusal({
+  instance = '',
+  directory,
+  env = process.env,
+  platform = process.platform,
+  home = homedir(),
+} = {}) {
+  if (instance === '') return null;
+  const actual = directory ?? resolveHostDirectory({ env, platform, home });
+  // 平台默认根 = 忽略显式覆盖（SKYLIGHT_HOME / 旧名）后再算一遍；SKYLIGHT_HOME 指回
+  // 默认根时同样算「没有隔离」。
+  const bare = { ...env };
+  delete bare.SKYLIGHT_HOME;
+  delete bare.IO_WORKBENCH_HOME;
+  const defaultRoot = resolveHostDirectory({ env: bare, platform, home });
+  if (normalizeFsPath(actual, platform) !== normalizeFsPath(defaultRoot, platform)) return null;
+  return `app/main.mjs --instance only namespaces the pipe; the lock/discovery directory is still the shared default ${defaultRoot}. Set SKYLIGHT_HOME to a dedicated directory (one per instance) before using --instance.`;
+}
+
+/**
+ * 只认 `--shell=never|auto`（缺省 `auto`，§4.3 末句）。别的 `--shell...` 一律报错：猜一个值
+ * 等于让 `buildHostSpawn` 的冻结开关（§4.3 L3）在主机侧被悄悄改写。无关参数不看。
+ *
+ * @param {string[]} argv
+ * @returns {'never'|'auto'}
+ */
 function shellModeFrom(argv = []) {
   let mode = 'auto';
   for (const arg of argv) {
