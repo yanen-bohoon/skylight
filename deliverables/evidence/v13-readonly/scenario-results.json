@@ -1,0 +1,2168 @@
+{
+  "scenarioCount": 8,
+  "ok": 8,
+  "records": [
+    {
+      "id": "V13-S1-IDLE",
+      "ok": true,
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S1-IDLE-v1.3-readonly-S1-未发起-切换会话-1440x900.png",
+      "viewport": "1440x900",
+      "calls": [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "sessions.list",
+        "devices.list"
+      ],
+      "debugCalls": [],
+      "hostCallSnapshots": [
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "devices.state",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list"
+        ]
+      ],
+      "probes": [
+        {
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 0,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [],
+              "recordsOpen": 0,
+              "logHeight": 748,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s2",
+              "text": "human\nLoRa 接收\nCOM15 · 115200",
+              "dot": "sh-tree-dot"
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        }
+      ],
+      "measures": {
+        "[data-dsl-log-session=\"s1\"]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-log-frame",
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 115,
+            "width": 1138,
+            "height": 748
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": 39
+          }
+        },
+        ".dsl-split-area": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "relative",
+          "parentChain": [
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner",
+            "section.dsl-panel.dsl-shell",
+            "main#sh-content-slot.sh-content"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 81,
+            "width": 1138,
+            "height": 819
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": 41
+          }
+        }
+      }
+    },
+    {
+      "id": "V13-S1-OLD-SCENE",
+      "ok": true,
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S1-OLD-SCENE-v1.3-readonly-S1-未发起-回看旧现场-1440x900.png",
+      "viewport": "1440x900",
+      "calls": [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "sessions.list"
+      ],
+      "debugCalls": [],
+      "hostCallSnapshots": [
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list"
+        ]
+      ],
+      "probes": [
+        {
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 1,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-old-close-01"
+              ],
+              "recordsOpen": 0,
+              "logHeight": 695,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-old-close-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:15\ndebug.session.close\nsucceeded\nop-old-close-01\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-old-close-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        },
+        {
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 1,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-old-close-01"
+              ],
+              "recordsOpen": 1,
+              "logHeight": 208,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-old-close-01",
+              "generation": "1",
+              "open": true,
+              "summary": "2025-10-09 16:53:15\ndebug.session.close\nsucceeded\nop-old-close-01\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-old-close-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": "已采变量与插桩值\n未采集：本操作没有快照。"
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": "硬件寄存器原值与位域\n未采集：本操作没有快照。"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        }
+      ],
+      "measures": {
+        "[data-dsh-debug-records]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 115,
+            "width": 1138,
+            "height": 540
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": -65
+          }
+        },
+        "[data-dsl-log-session=\"s1\"]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-log-frame",
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 655,
+            "width": 1138,
+            "height": 208
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": 309
+          }
+        }
+      }
+    },
+    {
+      "id": "V13-S2-NO-CLICKS",
+      "ok": true,
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S2-NO-CLICKS-v1.3-readonly-S2-全程无人点击-LoRa双栏-1440x900.png",
+      "viewport": "1440x900",
+      "calls": [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state"
+      ],
+      "debugCalls": [],
+      "hostCallSnapshots": [
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "devices.state",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ]
+      ],
+      "probes": [
+        {
+          "summaryCount": 1,
+          "debugChipCount": 1,
+          "debugHintCount": 0,
+          "debugRecordCount": 4,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": "调试中\nop-lora-exp-01\ncore=running\nrestore=none\nsource=real\n观测时间 2025-10-09 16:53:19\n证据：operation · operationId=op-lora-exp-01",
+              "chipGeneration": "1",
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-lora-open-01",
+                "op:op-lora-bp-01",
+                "op:op-lora-cap-01",
+                "op:op-lora-exp-01"
+              ],
+              "recordsOpen": 0,
+              "logHeight": 495,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            },
+            {
+              "id": "s2",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [],
+              "recordsOpen": 0,
+              "logHeight": 736,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-lora-open-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:19\ndebug.session.open\nwaiting\nop-lora-open-01\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-lora-open-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-lora-bp-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:19\ndebug.control.resume\nsucceeded\nop-lora-bp-01\ncore=halted\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-lora-bp-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-lora-cap-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:19\ndebug.control.capture\nsucceeded\nop-lora-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-lora-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-lora-01",
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-lora-exp-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:19\ndebug.experiment\ncompleted\nop-lora-exp-01\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-lora-exp-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-condition": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-result": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-anomaly": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s2",
+              "text": "human\nLoRa 接收\nCOM15 · 115200",
+              "dot": "sh-tree-dot"
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        }
+      ],
+      "measures": {
+        "[data-dsh-debug-records]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 308,
+            "y": 139,
+            "width": 563,
+            "height": 223
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": -131,
+            "y": -200
+          }
+        },
+        "[data-dsl-log-session=\"s1\"]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-log-frame",
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app"
+          ],
+          "rect": {
+            "x": 308,
+            "y": 362,
+            "width": 563,
+            "height": 495
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": -131,
+            "y": 159
+          }
+        },
+        "[data-dsl-log-session=\"s2\"]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-log-frame",
+            "div.dsl-pane.dsl-pane-secondary-split",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app"
+          ],
+          "rect": {
+            "x": 872,
+            "y": 121,
+            "width": 563,
+            "height": 736
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 433,
+            "y": 39
+          }
+        }
+      }
+    },
+    {
+      "id": "V13-S3-AFTER-END",
+      "ok": true,
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S3-AFTER-END-v1.3-readonly-S3-结束后查看-展开旧现场-1440x900.png",
+      "viewport": "1440x900",
+      "calls": [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "sessions.list"
+      ],
+      "debugCalls": [],
+      "hostCallSnapshots": [
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list"
+        ]
+      ],
+      "probes": [
+        {
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 2,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-after-cap-01",
+                "op:op-after-close-01"
+              ],
+              "recordsOpen": 0,
+              "logHeight": 670,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-after-cap-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:15\ndebug.control.capture\nsucceeded\nop-after-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-after-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-after-01",
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-after-close-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:18\ndebug.session.close\nsucceeded\nop-after-close-01\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-after-close-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        },
+        {
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 2,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-after-cap-01",
+                "op:op-after-close-01"
+              ],
+              "recordsOpen": 1,
+              "logHeight": 208,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-after-cap-01",
+              "generation": "1",
+              "open": true,
+              "summary": "2025-10-09 16:53:15\ndebug.control.capture\nsucceeded\nop-after-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-after-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-after-01",
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                  },
+                  "variables": {
+                    "state": "not-provided",
+                    "text": "已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。"
+                  },
+                  "registers": {
+                    "state": "not-provided",
+                    "text": "硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-after-close-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:18\ndebug.session.close\nsucceeded\nop-after-close-01\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-after-close-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        },
+        {
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 2,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-after-cap-01",
+                "op:op-after-close-01"
+              ],
+              "recordsOpen": 0,
+              "logHeight": 670,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-after-cap-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:15\ndebug.control.capture\nsucceeded\nop-after-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-after-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-after-01",
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-after-close-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:18\ndebug.session.close\nsucceeded\nop-after-close-01\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-after-close-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        },
+        {
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 2,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-after-cap-01",
+                "op:op-after-close-01"
+              ],
+              "recordsOpen": 1,
+              "logHeight": 208,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-after-cap-01",
+              "generation": "1",
+              "open": true,
+              "summary": "2025-10-09 16:53:15\ndebug.control.capture\nsucceeded\nop-after-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-after-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-after-01",
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                  },
+                  "variables": {
+                    "state": "not-provided",
+                    "text": "已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。"
+                  },
+                  "registers": {
+                    "state": "not-provided",
+                    "text": "硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-after-close-01",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:18\ndebug.session.close\nsucceeded\nop-after-close-01\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-after-close-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        }
+      ],
+      "measures": {
+        "[data-dsh-debug-records]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 115,
+            "width": 1138,
+            "height": 540
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": -65
+          }
+        },
+        "[data-dsl-log-session=\"s1\"]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-log-frame",
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 655,
+            "width": 1138,
+            "height": 208
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": 309
+          }
+        }
+      }
+    },
+    {
+      "id": "V13-S3-NEW-EVENT",
+      "ok": true,
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S3-NEW-EVENT-v1.3-readonly-S3-新事件不抢占旧现场-1440x900.png",
+      "viewport": "1440x900",
+      "calls": [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state"
+      ],
+      "debugCalls": [],
+      "hostCallSnapshots": [
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ]
+      ],
+      "probes": [
+        {
+          "summaryCount": 1,
+          "debugChipCount": 1,
+          "debugHintCount": 0,
+          "debugRecordCount": 1,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": "调试中\nop-new-cap-01\ncore=running\nrestore=resumed\nsource=real\n快照 snap-new-01\n观测时间 2025-10-09 16:53:19\n证据：snapshot · snapshotId=snap-new-01",
+              "chipGeneration": "1",
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-new-cap-01"
+              ],
+              "recordsOpen": 1,
+              "logHeight": 208,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-new-cap-01",
+              "generation": "1",
+              "open": true,
+              "summary": "2025-10-09 16:53:19\ndebug.control.capture\nsucceeded\nop-new-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-new-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-new-01",
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                  },
+                  "variables": {
+                    "state": "not-provided",
+                    "text": "已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。"
+                  },
+                  "registers": {
+                    "state": "not-provided",
+                    "text": "硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        },
+        {
+          "summaryCount": 1,
+          "debugChipCount": 1,
+          "debugHintCount": 0,
+          "debugRecordCount": 2,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": "调试中\nop-new-halt-02\ncore=halted\nrestore=none\nsource=real\n观测时间 2025-10-09 16:53:19\n证据：operation · operationId=op-new-halt-02",
+              "chipGeneration": "1",
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-new-cap-01",
+                "op:op-new-halt-02"
+              ],
+              "recordsOpen": 1,
+              "logHeight": 208,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-new-cap-01",
+              "generation": "1",
+              "open": true,
+              "summary": "2025-10-09 16:53:19\ndebug.control.capture\nsucceeded\nop-new-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-new-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-new-01",
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                  },
+                  "variables": {
+                    "state": "not-provided",
+                    "text": "已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。"
+                  },
+                  "registers": {
+                    "state": "not-provided",
+                    "text": "硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-new-halt-02",
+              "generation": "1",
+              "open": false,
+              "summary": "2025-10-09 16:53:19\ndebug.control.halt\nsucceeded\nop-new-halt-02\ncore=halted\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-new-halt-02",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        }
+      ],
+      "measures": {
+        "[data-dsh-debug-records]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 115,
+            "width": 1138,
+            "height": 540
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": -65
+          }
+        },
+        "[data-dsl-log-session=\"s1\"]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-log-frame",
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 655,
+            "width": 1138,
+            "height": 208
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": 309
+          }
+        }
+      }
+    },
+    {
+      "id": "V13-S4-STOPPING",
+      "ok": true,
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S4-STOPPING-v1.3-readonly-S4-对话停止-停止中-1440x900.png",
+      "viewport": "1440x900",
+      "calls": [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list"
+      ],
+      "debugCalls": [],
+      "hostCallSnapshots": [
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate"
+        ]
+      ],
+      "probes": [
+        {
+          "summaryCount": 0,
+          "debugChipCount": 1,
+          "debugHintCount": 1,
+          "debugRecordCount": 1,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": "stopping",
+              "hintGeneration": "1",
+              "hintText": "停止中\n已请求停止，等待 Host 清理确认；确认前不显示停止完成。\nphase=closing\n操作：op-stop-wait-01",
+              "records": [
+                "op:op-stop-wait-01"
+              ],
+              "recordsOpen": 1,
+              "logHeight": 102,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-stop-wait-01",
+              "generation": "1",
+              "open": true,
+              "summary": "2025-10-09 16:53:19\ndebug.session.close\nclosing\nop-stop-wait-01\ncore=unknown\nrestore=unknown\n停止中",
+              "stopState": "stopping",
+              "scene": {
+                "operationId": "op-stop-wait-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": "已采变量与插桩值\n未采集：本操作没有快照。"
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": "硬件寄存器原值与位域\n未采集：本操作没有快照。"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        }
+      ],
+      "measures": {
+        "[data-dsh-debug-records]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 201,
+            "width": 1138,
+            "height": 540
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": 21
+          }
+        },
+        "[data-dsh-debug-hint]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 81,
+            "width": 1138,
+            "height": 86
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": -326
+          }
+        }
+      }
+    },
+    {
+      "id": "V13-S4-CLEANUP-COMPLETE",
+      "ok": true,
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S4-CLEANUP-COMPLETE-v1.3-readonly-S4-对话停止-清理完成-1440x900.png",
+      "viewport": "1440x900",
+      "calls": [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list"
+      ],
+      "debugCalls": [],
+      "hostCallSnapshots": [
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate"
+        ]
+      ],
+      "probes": [
+        {
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 1,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "records": [
+                "op:op-stop-done-01"
+              ],
+              "recordsOpen": 1,
+              "logHeight": 208,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-stop-done-01",
+              "generation": "1",
+              "open": true,
+              "summary": "2025-10-09 16:53:19\ndebug.session.close\nsucceeded\nop-stop-done-01\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-stop-done-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": "已采变量与插桩值\n未采集：本操作没有快照。"
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": "硬件寄存器原值与位域\n未采集：本操作没有快照。"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        }
+      ],
+      "measures": {
+        "[data-dsh-debug-records]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 115,
+            "width": 1138,
+            "height": 540
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": -65
+          }
+        },
+        "[data-dsl-log-session=\"s1\"]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-log-frame",
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 655,
+            "width": 1138,
+            "height": 208
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": 309
+          }
+        }
+      }
+    },
+    {
+      "id": "V13-S4-RESTORE-UNVERIFIED",
+      "ok": true,
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S4-RESTORE-UNVERIFIED-v1.3-readonly-S4-对话停止-恢复未确认-1440x900.png",
+      "viewport": "1440x900",
+      "calls": [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list"
+      ],
+      "debugCalls": [],
+      "hostCallSnapshots": [
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate"
+        ]
+      ],
+      "probes": [
+        {
+          "summaryCount": 0,
+          "debugChipCount": 1,
+          "debugHintCount": 1,
+          "debugRecordCount": 1,
+          "panes": [
+            {
+              "id": "s1",
+              "chip": null,
+              "chipGeneration": null,
+              "hint": "restore-unverified",
+              "hintGeneration": "1",
+              "hintText": "恢复未确认\nHost 未确认目标恢复；不显示停止完成，也不擅自恢复。\nphase=succeeded\n操作：op-stop-unver-01",
+              "records": [
+                "op:op-stop-unver-01"
+              ],
+              "recordsOpen": 1,
+              "logHeight": 102,
+              "buttons": [
+                "autoscroll",
+                "hex-view",
+                "filter",
+                "copy-log",
+                "pause",
+                "clear",
+                "send"
+              ]
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-stop-unver-01",
+              "generation": "1",
+              "open": true,
+              "summary": "2025-10-09 16:53:19\ndebug.session.close\nsucceeded\nop-stop-unver-01\ncore=unknown\nrestore=unverified\n恢复未确认",
+              "stopState": "restore-unverified",
+              "scene": {
+                "operationId": "op-stop-unver-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": "已采变量与插桩值\n未采集：本操作没有快照。"
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": "硬件寄存器原值与位域\n未采集：本操作没有快照。"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ]
+        }
+      ],
+      "measures": {
+        "[data-dsh-debug-records]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 201,
+            "width": 1138,
+            "height": 540
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": 21
+          }
+        },
+        "[data-dsh-debug-hint]": {
+          "borderRadius": "0px",
+          "borderWidth": "0px",
+          "borderStyle": "none",
+          "inlineBorder": "",
+          "inlineRadius": "",
+          "position": "static",
+          "parentChain": [
+            "div.dsl-pane.dsl-pane-active",
+            "div.dsl-split-area",
+            "main.dsl-terminal-card",
+            "div.dsl-workspace.dsl-workspace-solo",
+            "div.dsl-app",
+            "div.dsl-panel-inner"
+          ],
+          "rect": {
+            "x": 302,
+            "y": 81,
+            "width": 1138,
+            "height": 86
+          },
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          },
+          "centerDelta": {
+            "x": 151,
+            "y": -326
+          }
+        }
+      }
+    }
+  ]
+}

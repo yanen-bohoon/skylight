@@ -75,6 +75,9 @@ export function feedbackFullTextOf(feedback, ref, t = translateZh) {
     ['operationId', operationId],
     ['action', fieldOf(feedback, 'action')],
     ['phase', fieldOf(feedback, 'phase')],
+    ['sessionId', fieldOf(feedback, 'sessionId')],
+    ['generation', fieldOf(feedback, 'generation')],
+    ['runId', fieldOf(feedback, 'runId')],
     ['core', fieldOf(feedback, 'coreState')],
     ['coreState', fieldOf(feedback, 'coreState')],
     ['restore', restoreOf(feedback)],
@@ -176,6 +179,7 @@ function renderStopHint(h, view, record, t) {
   const dotClass = kind === 'stopping' ? 'dsl-dot-amber' : (kind === 'unknown' ? 'dsl-dot-gray' : 'dsl-dot-red');
   const operationId = record?.operationId ?? (view.feedback?.operationId ?? null);
   const phase = record?.phase ?? (view.feedback?.phase ?? null);
+  const generation = Number.isInteger(record?.generation) ? record.generation : null;
   return h('div', {
     key: 'debug-hint',
     className: `dsl-presence dsl-presence-debug dsl-presence-debug-${kind}`,
@@ -183,6 +187,7 @@ function renderStopHint(h, view, record, t) {
     'aria-live': 'polite',
     'data-dsh-debug-hint': kind,
     'data-dsh-debug-session': view.sessionId,
+    'data-dsh-debug-generation': generation === null ? undefined : String(generation),
     'data-dsl-session-id': view.sessionId,
   },
     h('span', { key: 'dot', className: `dsl-dot ${dotClass}` }),
@@ -236,6 +241,7 @@ export function renderPaneDebugStatus(h, view, handlers = {}) {
   const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
   const snapshotId = snapshotIdOf(feedback, ref);
   const core = typeof feedback.coreState === 'string' && feedback.coreState !== '' ? feedback.coreState : null;
+  const generation = Number.isInteger(fieldOf(feedback, 'generation')) ? fieldOf(feedback, 'generation') : null;
   const restore = restoreOf(feedback);
   const source = sourceOf(feedback);
   const stale = feedback.stale === true;
@@ -301,6 +307,7 @@ export function renderPaneDebugStatus(h, view, handlers = {}) {
     'data-sh-device-feedback-details': 'true',
     'data-sh-device-session-id': view.sessionId,
     'data-dsh-debug-session': view.sessionId,
+    'data-dsh-debug-generation': generation === null ? undefined : String(generation),
     'data-dsh-debug-kind': view.kind ?? 'debugging',
     'data-sh-device-feedback-source': typeof feedback.source === 'string' ? feedback.source : 'unknown',
     // 展开完整证据是按需刷新点：只重读设备投影，不发任何调试动作。
@@ -347,6 +354,7 @@ export function renderPaneDebugStatus(h, view, handlers = {}) {
       'aria-live': 'polite',
       'data-dsh-debug-hint': view.kind,
       'data-dsh-debug-session': view.sessionId,
+      'data-dsh-debug-generation': generation === null ? undefined : String(generation),
       'data-dsl-session-id': view.sessionId,
     },
       h('span', { key: 'dot', className: `dsl-dot ${view.kind === 'resume-failed' ? 'dsl-dot-red' : 'dsl-dot-amber'}` }),
@@ -393,6 +401,9 @@ function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
     ? record.evidenceRef
     : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
   const operationId = record.operationId ?? fieldOf(feedback, 'operationId');
+  const debugSessionId = record.debugSessionId ?? fieldOf(feedback, 'sessionId');
+  const generationRaw = Number.isInteger(record.generation) ? record.generation : fieldOf(feedback, 'generation');
+  const generation = Number.isInteger(generationRaw) ? generationRaw : null;
   const action = record.action ?? fieldOf(feedback, 'action');
   const phase = record.phase ?? fieldOf(feedback, 'phase');
   const observedAt = record.observedAt ?? observedAtOf(feedback);
@@ -431,6 +442,12 @@ function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
     sceneFieldRow(h, 'operation', t('debugSceneOperation'),
       operationId ?? t('debugSceneNotProvided'),
       operationId === null ? {} : { 'data-dsh-scene-operation-id': operationId }),
+    sceneFieldRow(h, 'session', t('debugSceneSession'),
+      debugSessionId ?? t('debugSceneNotProvided'),
+      debugSessionId === null ? {} : { 'data-dsh-scene-session': debugSessionId }),
+    sceneFieldRow(h, 'generation', t('debugSceneGeneration'),
+      generation === null ? t('debugSceneNotProvided') : String(generation),
+      generation === null ? {} : { 'data-dsh-scene-generation': String(generation) }),
     sceneFieldRow(h, 'action', t('debugSceneAction'),
       action ?? t('debugSceneNotProvided'),
       action === null ? {} : { 'data-dsh-scene-action': action }),
@@ -524,6 +541,8 @@ function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
     'data-dsh-debug-scene': 'true',
     'data-dsh-debug-scene-key': record.key,
     'data-dsh-debug-scene-operation-id': operationId ?? undefined,
+    'data-dsh-debug-scene-session': debugSessionId ?? undefined,
+    'data-dsh-debug-scene-generation': generation === null ? undefined : String(generation),
     'data-dsh-debug-scene-snapshot-id': snapshotId ?? undefined,
     'data-dsh-debug-scene-expired': expired ? 'true' : undefined,
     'data-dsh-debug-scene-stale': stale ? 'true' : undefined,
@@ -593,6 +612,7 @@ function renderDebugRecord(h, record, { t, sessionId, open, onOpenEvidence, onTo
     'data-dsh-debug-record': 'true',
     'data-dsh-debug-record-key': record.key,
     'data-dsh-debug-record-session': sessionId,
+    'data-dsh-debug-record-generation': Number.isInteger(record.generation) ? String(record.generation) : undefined,
     'data-dsh-debug-record-operation-id': record.operationId ?? undefined,
     'data-dsh-debug-record-action': record.action ?? undefined,
     'data-dsh-debug-record-phase': record.phase ?? undefined,

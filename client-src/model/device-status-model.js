@@ -450,6 +450,11 @@ export function paneDebugRecordOf(feedback, evidenceRef = null, {
     key,
     deviceId: recordTextOf(deviceId),
     debugSessionId: recordTextOf(feedback.sessionId) ?? recordTextOf(result.sessionId),
+    // 代次/运行号只透传 Host 已有事实，用于按目标/会话/代次关联；缺就留 null，不推断。
+    generation: Number.isInteger(feedback.generation)
+      ? feedback.generation
+      : (Number.isInteger(result.generation) ? result.generation : null),
+    runId: recordTextOf(feedback.runId) ?? recordTextOf(result.runId),
     operationId: recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId),
     action: recordTextOf(feedback.action) ?? recordTextOf(result.action),
     phase: recordTextOf(feedback.phase) ?? recordTextOf(result.phase),

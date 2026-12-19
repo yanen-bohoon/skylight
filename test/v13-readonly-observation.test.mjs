@@ -306,6 +306,39 @@ test('v1.3 记录模型：阅读键只改本地状态，新事件不抢占、展
   model.dispose();
 });
 
+test('v1.3 记录模型：关闭窗口/浏览不改变调试状态，dispose 零请求，重开仍读到同一反馈', async () => {
+  let current = captureFeedback({ operationId: 'op-close-win-1' });
+  const { rpc, calls } = paneRpc(() => current);
+  const model = new PaneDebugStatusModel({
+    rpc,
+    getSessions: () => [S1],
+    now: () => T0,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+  });
+  await model.refresh();
+  const before = calls.length;
+  model.dispose();
+  await tick(30);
+  assert.equal(calls.length, before, '关闭窗口/dispose 不得再发 Host 请求');
+  assert.equal(calls.some((call) => call.action.startsWith('debug.')), false);
+
+  // 「重开窗口」= 新模型从 Host 只读投影重新读；调试状态由 Host 决定，浏览/关闭不改它。
+  const reopened = new PaneDebugStatusModel({
+    rpc,
+    getSessions: () => [S1],
+    now: () => T0,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+  });
+  await reopened.refresh();
+  const view = reopened.getSnapshot().bySession.s1;
+  assert.equal(view.active, true);
+  assert.equal(view.feedback.operationId, 'op-close-win-1');
+  assert.equal(calls.some((call) => call.action.startsWith('debug.')), false);
+  reopened.dispose();
+});
+
 test('v1.3 记录键：无 operationId 时按动作/阶段/时间/快照/文本哈希区分，记录上限受控', () => {
   const noOp = captureFeedback({ operationId: null, action: 'debug.control.resume', result: { action: 'debug.control.resume', phase: 'succeeded', observedAt: T0 + 1 } });
   const key1 = paneDebugRecordKeyOf(noOp, noOp.evidenceRef);
@@ -371,8 +404,12 @@ test('v1.3 只读现场：可用字段如实展示，源码/变量/寄存器/位
   const scene = findAll(record, (node) => node?.props?.['data-dsh-debug-scene'] === 'true')[0];
   assert.ok(scene);
   assert.equal(scene.props['data-dsh-debug-scene-operation-id'], 'op-cap-01');
+  assert.equal(scene.props['data-dsh-debug-scene-session'], 'dbg-1');
+  assert.equal(scene.props['data-dsh-debug-scene-generation'], '1');
   assert.equal(scene.props['data-dsh-debug-scene-snapshot-id'], 'snap-01');
   assert.equal(sceneField(scene, 'operation').props.children[1].props['data-dsh-scene-operation-id'], 'op-cap-01');
+  assert.equal(sceneField(scene, 'session').props.children[1].props['data-dsh-scene-session'], 'dbg-1');
+  assert.equal(sceneField(scene, 'generation').props.children[1].props['data-dsh-scene-generation'], '1');
   assert.equal(sceneField(scene, 'time').props.children[1].props['data-dsh-scene-observed-at'], String(T0 + 1000));
   assert.equal(sceneField(scene, 'core').props.children[1].props['data-dsh-scene-core'], 'running');
   assert.equal(sceneField(scene, 'completeness').props.children[1].props['data-dsh-scene-completeness'], 'complete');
@@ -537,6 +574,14 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     createdAt: T0,
   });
   const created = [];
+  // 归档侧同 operationId 对照：Host 审计只记录不透明 id / 核号 / 阶段。
+  const auditEntries = [];
+  const audit = {
+    recordBestEffort(entry) {
+      auditEntries.push(entry);
+      return null;
+    },
+  };
   const grant = {
     id: 'g-v13-ro', projectKey: PROJECT, deviceId: DEVICE,
     actions: ['connect', 'capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment'],
@@ -546,7 +591,7 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     enabled: true,
     devices,
     serial: null,
-    audit: null,
+    audit,
     env: { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: home, SKYLIGHT_OPENOCD_PATH: process.execPath },
     now: () => T0,
     grants: [grant],
@@ -628,6 +673,17 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     assert.equal(feedback.action, 'debug.control.capture');
     assert.equal(feedback.snapshotId, captured.value.snapshotId);
     assert.equal(feedback.evidenceRef.kind, 'snapshot');
+    // UI / MCP / 归档（Host 审计）三处对同一次取证使用同一个 operationId 与 snapshotId。
+    assert.equal(captured.value.operationId, 'op-agent-cap');
+    const captureAudit = auditEntries.find((entry) => entry.action === 'debug.control'
+      && entry.details?.operationId === 'op-agent-cap');
+    assert.ok(captureAudit, '归档必须有同 operationId 的 capture 审计');
+    assert.equal(captureAudit.outcome, 'succeeded');
+    assert.equal(captureAudit.details.snapshotId, captured.value.snapshotId);
+    assert.equal(feedback.result.generation, generation, '反馈的代次与会话代次一致');
+    assert.equal(feedback.result.sessionId, sessionId, '反馈的调试会话号与会话一致');
+    assert.ok(auditEntries.some((entry) => entry.action === 'debug.session'
+      && entry.details?.operationId === 'op-agent-open'), '归档保留 open 操作号');
     assert.equal(created[0].count(), commandsBeforeWindowRead, '窗口只读 devices.state 不向目标发调试命令');
 
     // 窗口模型消费同一反馈，只发 devices.list/state。
@@ -653,7 +709,10 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     assert.equal(view.active, true);
     assert.equal(view.records.length, 1);
     assert.equal(view.records[0].operationId, 'op-agent-cap');
+    assert.equal(view.records[0].debugSessionId, sessionId);
+    assert.equal(view.records[0].generation, generation);
     assert.equal(view.records[0].feedback.snapshotId, captured.value.snapshotId);
+    assert.equal(view.records[0].feedback.result.generation, generation);
     assert.equal(calls.some((call) => call.action.startsWith('debug.')), false, '窗口模型零 debug.* 调用');
     model.dispose();
 

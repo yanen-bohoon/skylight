@@ -273,6 +273,7 @@ const PROBE = `(() => {
     return {
       key: record.getAttribute('data-dsh-debug-record-key'),
       session: record.getAttribute('data-dsh-debug-record-session'),
+      generation: record.getAttribute('data-dsh-debug-record-generation'),
       operationId: record.getAttribute('data-dsh-debug-record-operation-id'),
       action: record.getAttribute('data-dsh-debug-record-action'),
       phase: record.getAttribute('data-dsh-debug-record-phase'),
@@ -281,6 +282,8 @@ const PROBE = `(() => {
       stopState: record.querySelector('[data-dsh-debug-record-stop-state]')?.getAttribute('data-dsh-debug-record-stop-state') ?? null,
       scene: scene === null ? null : {
         operationId: scene.getAttribute('data-dsh-debug-scene-operation-id'),
+        session: scene.getAttribute('data-dsh-debug-scene-session'),
+        generation: scene.getAttribute('data-dsh-debug-scene-generation'),
         snapshotId: scene.getAttribute('data-dsh-debug-scene-snapshot-id'),
         expired: scene.getAttribute('data-dsh-debug-scene-expired'),
         text: clip(scene.innerText, 1800),
@@ -304,9 +307,11 @@ const PROBE = `(() => {
       id,
       chipCount: node.querySelectorAll('[data-sh-device-summary]').length,
       chipSession: chip ? chip.getAttribute('data-dsh-debug-session') : null,
+      chipGeneration: chip ? chip.getAttribute('data-dsh-debug-generation') : null,
       chipText: chip ? clip(chip.innerText, 300) : null,
       hintKind: hint ? hint.getAttribute('data-dsh-debug-hint') : null,
       hintSession: hint ? hint.getAttribute('data-dsh-debug-session') : null,
+      hintGeneration: hint ? hint.getAttribute('data-dsh-debug-generation') : null,
       hintText: hint ? clip(hint.innerText, 300) : null,
       recordsCount: paneRecords.length,
       recordsOpen: paneRecords.filter((r) => r.open === true).length,
@@ -469,29 +474,48 @@ export const SCENARIOS = [
     viewport: '1440x900',
     needs: 'scripted',
     sessions: [SESSIONS[0]],
-    script: frozenListScript([TX_DEVICE], {
-      'dev-lora-tx': stateOf(TX_DEVICE, captureFeedbackOf('op-after-cap-01', NOW - 120, 'snap-after-01')),
-    }, [SESSIONS[0]]),
+    script: (() => {
+      let listCalls = 0;
+      let stateCalls = 0;
+      return deviceScript([TX_DEVICE], {
+        'dev-lora-tx': () => {
+          stateCalls += 1;
+          // 第一次留一次 capture 的旧现场，随后是对话停止后的 close；两次都只是 Host 已有证据。
+          return stateOf(TX_DEVICE, stateCalls <= 1
+            ? captureFeedbackOf('op-after-cap-01', NOW - 5000, 'snap-after-01')
+            : closeFeedbackOf('op-after-close-01', NOW - 1200));
+        },
+      }, [SESSIONS[0]], {
+        // close 落地、目录轮询已有时，冻结后续 list：展开/收起前后的 Host 调用快照才有对照意义。
+        'devices.list': () => {
+          listCalls += 1;
+          const envelope = ok({ projectKey: 'dsh-io-workbench', devices: [TX_DEVICE], unboundEndpoints: [], capturedAt: NOW });
+          if (listCalls > 2) return { delayMs: 30_000, envelope };
+          return envelope;
+        },
+      });
+    })(),
     streams: (id) => (id === 's1' ? [streamSnapshot(SESSIONS[0])] : []),
     steps: [
       ...openSingle,
-      until('[data-dsh-debug-record]', 20_000),
+      until('[data-dsh-debug-record-key="op:op-after-cap-01"]', 20_000),
+      until('[data-dsh-debug-record-key="op:op-after-close-01"]', 20_000),
       wait(2_500),
-      hostCalls(),
       probeStep,
-      click('[data-dsh-debug-record] > summary'),
+      hostCalls(),
+      click('[data-dsh-debug-record-key="op:op-after-cap-01"] > summary'),
       wait(400),
       hostCalls(),
       probeStep,
-      click('[data-dsh-debug-record] > summary'),
+      click('[data-dsh-debug-record-key="op:op-after-cap-01"] > summary'),
       wait(300),
       hostCalls(),
       probeStep,
-      click('[data-dsh-debug-record] > summary'),
+      click('[data-dsh-debug-record-key="op:op-after-cap-01"] > summary'),
       wait(400),
       probeStep,
     ],
-    expect: ['旧记录展开显示同一 operationId/snapshotId/恢复/完整性，缺数据项如实标注', '展开/收起零新增 Host 调用'],
+    expect: ['结束后标题行不显示「调试中」；旧 capture 现场可展开：同一 operationId/snapshotId/会话/代次/恢复/完整性', '缺数据项如实标注；展开/收起零新增设备/调试 Host 调用'],
     measure: ['[data-dsh-debug-records]', '[data-dsl-log-session="s1"]'],
   },
   {

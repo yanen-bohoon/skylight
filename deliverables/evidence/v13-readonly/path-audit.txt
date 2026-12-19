@@ -1,0 +1,96 @@
+# v1.3 item 130 只读观测 · 窗口发起/控制入口审计
+# 工作区 /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron
+# 窗口侧代码指 client-src/、client.js、shell/、app/；Host 五工具本身仍在 host/（授权 Agent 入口，不在窗口面）。
+
+## 1. 窗口模型的 Host 读调用（PaneDebugStatusModel）
+723:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+767:          stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
+992:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+1022:            stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId: selected.deviceId });
+
+DEVICE_READ_ACTION_NAMES 定义：
+14:export const DEVICE_READ_ACTION_NAMES = Object.freeze({
+15-  LIST: 'devices.list',
+16-  STATE: 'devices.state',
+17-});
+18-
+19-/** 扁平顺序表（阅读顺序：先目录，后单设备）。 */
+20:export const DEVICE_READ_ACTION_LIST = Object.freeze(Object.values(DEVICE_READ_ACTION_NAMES));
+
+## 2. client-src 中任何 debug.* 动作字面量（只允许只读判定比较，不允许发起调用）
+client-src/model/device-status-model.js:279:  if (action === 'debug.session.close') return false;
+client-src/model/device-status-model.js:380:  if (action !== 'debug.session.close') return null;
+
+## 3. shell/ 菜单、快捷键、命令注册、调试专用 preload/IPC
+Menu/globalShortcut/accelerator/registerShortcut/before-input-event：
+shell/tokens.mjs:79:  /* 会话行右键菜单（DSH MenuSurface / Menu）：半透明模糊面 + elevation-prominent。 */
+shell/vendor/react-dom.production.min.js:227:ck=ka(dl),el=E({},Yb,{data:0}),qh=ka(el),fk=qh,fl={Esc:"Escape",Spacebar:" ",Left:"ArrowLeft",Up:"ArrowUp",Right:"ArrowRight",Down:"ArrowDown",Del:"Delete",Win:"OS",Menu:"ContextMenu",Apps:"ContextMenu",Scroll:"ScrollLock",MozPrintableKey:"Unidentified"},gl={8:"Backspace",9:"Tab",12:"Clear",13:"Enter",16:"Shift",17:"Control",18:"Alt",19:"Pause",20:"CapsLock",27:"Escape",32:" ",33:"PageUp",34:"PageDown",35:"End",36:"Home",37:"ArrowLeft",38:"ArrowUp",39:"ArrowRight",40:"ArrowDown",45:"Insert",46:"Delete",
+shell/ + app/ 中的调试动作字面量：
+app/services.mjs:209:  //    关闭时只是不建适配器/进程/计时器/监听的普通对象。v1.3 起旧 D1 sim.debug /
+app/services.mjs:210:  //    D4 debug.openocd 壳入口与专用服务已删除，五工具关闭时不再回退到旧入口。
+
+## 4. 窗口 UI 中的调试控制按钮/动作名（应为空）
+(无)
+
+## 5. 窗口实际 Host 调用（Electron 剧本证据 shots-report.json 的 calls 汇总）
+union: devices.list, devices.state, ports.list, sessions.activate, sessions.list, ssh.guard.get, ssh.profiles.list
+debug.* 次数: 0
+V13-S1-IDLE debug.*= 0
+V13-S1-OLD-SCENE debug.*= 0
+V13-S2-NO-CLICKS debug.*= 0
+V13-S3-AFTER-END debug.*= 0
+V13-S3-NEW-EVENT debug.*= 0
+V13-S4-STOPPING debug.*= 0
+V13-S4-CLEANUP-COMPLETE debug.*= 0
+V13-S4-RESTORE-UNVERIFIED debug.*= 0
+
+## 6. client.js（构建产物）：debug.session 只出现在只读判定比较，不是动作调用
+      2 'debug.session.
+      1 `debug.session
+      2 `debug.session.
+上下文（构建后为压缩行，取匹配前后 60 字符）：
+
+## 7. Host 边界：窗口壳路径不可达 debug.*（test/v13-readonly-observation.test.mjs）
+    const deniedCalls = [
+      ['debug.session', { action: 'open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3', requestId: 'win-1', grantRef: grant.id }],
+      ['debug.control', { action: 'capture', sessionId: 's1', generation: 1, requestId: 'win-2', core: 0, include: [{ kind: 'registers', names: ['pc'] }], grantRef: grant.id }],
+      ['debug.inspect', { action: 'read', snapshotId: 'snap-x', items: [{ kind: 'registers', names: ['pc'] }] }],
+      ['debug.experiment', { action: 'plan', sessionId: 's1', generation: 1, trigger: { source: 'serial_event', streamRef: 's1', contains: 'RX' }, collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 1000 }, repeat: 1, timeoutMs: 1000 }],
+    ];
+    for (const [action, params] of deniedCalls) {
+      const denied = await harness.callShell(action, params);
+      assert.equal(denied.ok, false, `${action} 必须被窗口壳路径拒绝`);
+      assert.equal(denied.error.code, 'host/internal');
+    }
+    assert.equal(debugTools.stats().sessions, 0, '窗口读通道/壳路径不能创建调试会话');
+    assert.equal(created.length, 0, '窗口读通道不能启动调试器进程');
+
+## 8. 调试相关的暂停/继续/单步/停止/断点/寄存器/重试/接管/Watch 配置入口（应为空）
+client-src/lib/panel-css.js:1410:.dsl-presence-debug-breakpoint {
+client-src/lib/panel-css.js:1414:.dsl-presence-debug-breakpoint b { color: var(--dsl-warn); }
+client-src/lib/panel-css.js:1415:.dsl-presence-debug-resume-failed {
+client-src/lib/panel-css.js:1419:.dsl-presence-debug-resume-failed b { color: var(--dsl-danger); }
+client-src/model/device-status-model.js:376:export function paneDebugStopStateOf(feedback) {
+client-src/model/device-status-model.js:463:    stop: paneDebugStopStateOf(feedback),
+client-src/ui/device-status.js:6: * 一枚「调试中」细节块，只有等待/命中断点/恢复失败/未知才多一条局部提示。
+client-src/ui/device-status.js:15:import { paneDebugActiveOf, paneDebugStopStateOf } from '../model/device-status-model.js';
+client-src/ui/device-status.js:175:    : (view.feedback !== null && typeof view.feedback === 'object' ? paneDebugStopStateOf(view.feedback) : null);
+client-src/ui/device-status.js:229:    // 调试结束/停止后标题行不保留「调试中」，但停止中/清理失败/恢复未确认仍需一条局部提示。
+
+## 9. 串口/SSH/烧录既有入口（保留，不属于调试控制）
+client-src/ui/terminal-view.js:427:      'data-dsl-action': 'retry',
+client-src/ui/terminal-view.js:431:    }, t('retry')),
+client-src/ui/terminal-view.js:452:    'data-dsl-action': 'reload-stream',
+client-src/ui/terminal-view.js:597:          }, t('retry')),
+client-src/ui/terminal-view.js:734:        session.sendError !== '' ? session.sendError : t('send'))
+client-src/ui/terminal-view.js:736:    h('span', { className: 'dsl-tc-seg', role: 'group', 'aria-label': t('send') },
+client-src/ui/terminal-view.js:784:      title: sendBlocked ? sendBlockedTitle : (sendError === '' ? t('send') : sendError),
+client-src/ui/terminal-view.js:785:      'data-dsl-action': 'send',
+client-src/ui/terminal-view.js:788:    }, t('send')),
+client-src/ui/terminal-view.js:869:          'data-dsl-action': 'autoscroll',
+client-src/ui/terminal-view.js:882:          'data-dsl-action': 'hex-view',
+client-src/ui/terminal-view.js:919:        'data-dsl-action': 'filter',
+client-src/ui/terminal-view.js:927:        actionButton('copy-log', `${t('copyVisible')} ${session.path}`, h(CopyGlyph, { size: 14 }), {
+client-src/ui/terminal-view.js:935:          'pause',
+client-src/ui/terminal-view.js:936:          `${session.paused ? t('resume') : t('pause')} ${session.path}`,
+client-src/ui/terminal-view.js:940:        actionButton('clear', `${t('clear')} ${session.path}`, h(ClearGlyph, { size: 14 }), {

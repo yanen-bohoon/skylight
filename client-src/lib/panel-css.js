@@ -1447,6 +1447,8 @@ export const PANEL_CSS = `.dsl-panel,
   background: var(--dsl-surface-muted);
   font-size: 12px;
 }
+/* 收起时只占一条目高度；展开阅读现场时给足空间，不把源码/缺口区挤进 240px 滚动条。 */
+.dsl-debug-records:has(.dsl-debug-record[open]) { max-height: min(60vh, 560px); }
 .dsl-debug-records-head {
   display: flex;
   align-items: center;

@@ -713,7 +713,7 @@ window.__ModuleLoader__.load({
       debugHintRestoreUnverifiedTitle: '恢复未确认',
       debugHintRestoreUnverifiedBody: 'Host 未确认目标恢复；不显示停止完成，也不擅自恢复。',
       debugRecordsTitle: '过程记录',
-      debugRecordActive: '调试中',
+      debugRecordActive: '调试操作',
       debugRecordStopping: '停止中',
       debugRecordCleanupComplete: '清理完成',
       debugRecordCleanupFailed: '清理未确认',
@@ -722,6 +722,8 @@ window.__ModuleLoader__.load({
       debugRecordExpired: '已过期',
       debugRecordStale: '已失效',
       debugSceneOperation: '操作号',
+      debugSceneSession: '调试会话',
+      debugSceneGeneration: '代次',
       debugSceneAction: '动作',
       debugScenePhase: '阶段',
       debugSceneTime: '时间',
@@ -1388,7 +1390,7 @@ window.__ModuleLoader__.load({
       debugHintRestoreUnverifiedTitle: 'Restore unconfirmed',
       debugHintRestoreUnverifiedBody: 'The host did not confirm the target resumed; stop is not reported complete and nothing is auto-resumed.',
       debugRecordsTitle: 'Process record',
-      debugRecordActive: 'Debugging',
+      debugRecordActive: 'Debug action',
       debugRecordStopping: 'Stopping',
       debugRecordCleanupComplete: 'Cleanup complete',
       debugRecordCleanupFailed: 'Cleanup unconfirmed',
@@ -1397,6 +1399,8 @@ window.__ModuleLoader__.load({
       debugRecordExpired: 'Expired',
       debugRecordStale: 'Stale',
       debugSceneOperation: 'Operation',
+      debugSceneSession: 'Debug session',
+      debugSceneGeneration: 'Generation',
       debugSceneAction: 'Action',
       debugScenePhase: 'Phase',
       debugSceneTime: 'Time',
@@ -5299,6 +5303,11 @@ window.__ModuleLoader__.load({
         key,
         deviceId: recordTextOf(deviceId),
         debugSessionId: recordTextOf(feedback.sessionId) ?? recordTextOf(result.sessionId),
+        // 代次/运行号只透传 Host 已有事实，用于按目标/会话/代次关联；缺就留 null，不推断。
+        generation: Number.isInteger(feedback.generation)
+          ? feedback.generation
+          : (Number.isInteger(result.generation) ? result.generation : null),
+        runId: recordTextOf(feedback.runId) ?? recordTextOf(result.runId),
         operationId: recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId),
         action: recordTextOf(feedback.action) ?? recordTextOf(result.action),
         phase: recordTextOf(feedback.phase) ?? recordTextOf(result.phase),
@@ -14852,6 +14861,8 @@ window.__ModuleLoader__.load({
       background: var(--dsl-surface-muted);
       font-size: 12px;
     }
+    /* 收起时只占一条目高度；展开阅读现场时给足空间，不把源码/缺口区挤进 240px 滚动条。 */
+    .dsl-debug-records:has(.dsl-debug-record[open]) { max-height: min(60vh, 560px); }
     .dsl-debug-records-head {
       display: flex;
       align-items: center;
@@ -27308,6 +27319,9 @@ window.__ModuleLoader__.load({
         ['operationId', operationId],
         ['action', fieldOf(feedback, 'action')],
         ['phase', fieldOf(feedback, 'phase')],
+        ['sessionId', fieldOf(feedback, 'sessionId')],
+        ['generation', fieldOf(feedback, 'generation')],
+        ['runId', fieldOf(feedback, 'runId')],
         ['core', fieldOf(feedback, 'coreState')],
         ['coreState', fieldOf(feedback, 'coreState')],
         ['restore', restoreOf(feedback)],
@@ -27409,6 +27423,7 @@ window.__ModuleLoader__.load({
       const dotClass = kind === 'stopping' ? 'dsl-dot-amber' : (kind === 'unknown' ? 'dsl-dot-gray' : 'dsl-dot-red');
       const operationId = record?.operationId ?? (view.feedback?.operationId ?? null);
       const phase = record?.phase ?? (view.feedback?.phase ?? null);
+      const generation = Number.isInteger(record?.generation) ? record.generation : null;
       return h('div', {
         key: 'debug-hint',
         className: `dsl-presence dsl-presence-debug dsl-presence-debug-${kind}`,
@@ -27416,6 +27431,7 @@ window.__ModuleLoader__.load({
         'aria-live': 'polite',
         'data-dsh-debug-hint': kind,
         'data-dsh-debug-session': view.sessionId,
+        'data-dsh-debug-generation': generation === null ? undefined : String(generation),
         'data-dsl-session-id': view.sessionId,
       },
         h('span', { key: 'dot', className: `dsl-dot ${dotClass}` }),
@@ -27469,6 +27485,7 @@ window.__ModuleLoader__.load({
       const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
       const snapshotId = snapshotIdOf(feedback, ref);
       const core = typeof feedback.coreState === 'string' && feedback.coreState !== '' ? feedback.coreState : null;
+      const generation = Number.isInteger(fieldOf(feedback, 'generation')) ? fieldOf(feedback, 'generation') : null;
       const restore = restoreOf(feedback);
       const source = sourceOf(feedback);
       const stale = feedback.stale === true;
@@ -27534,6 +27551,7 @@ window.__ModuleLoader__.load({
         'data-sh-device-feedback-details': 'true',
         'data-sh-device-session-id': view.sessionId,
         'data-dsh-debug-session': view.sessionId,
+        'data-dsh-debug-generation': generation === null ? undefined : String(generation),
         'data-dsh-debug-kind': view.kind ?? 'debugging',
         'data-sh-device-feedback-source': typeof feedback.source === 'string' ? feedback.source : 'unknown',
         // 展开完整证据是按需刷新点：只重读设备投影，不发任何调试动作。
@@ -27580,6 +27598,7 @@ window.__ModuleLoader__.load({
           'aria-live': 'polite',
           'data-dsh-debug-hint': view.kind,
           'data-dsh-debug-session': view.sessionId,
+          'data-dsh-debug-generation': generation === null ? undefined : String(generation),
           'data-dsl-session-id': view.sessionId,
         },
           h('span', { key: 'dot', className: `dsl-dot ${view.kind === 'resume-failed' ? 'dsl-dot-red' : 'dsl-dot-amber'}` }),
@@ -27626,6 +27645,9 @@ window.__ModuleLoader__.load({
         ? record.evidenceRef
         : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
       const operationId = record.operationId ?? fieldOf(feedback, 'operationId');
+      const debugSessionId = record.debugSessionId ?? fieldOf(feedback, 'sessionId');
+      const generationRaw = Number.isInteger(record.generation) ? record.generation : fieldOf(feedback, 'generation');
+      const generation = Number.isInteger(generationRaw) ? generationRaw : null;
       const action = record.action ?? fieldOf(feedback, 'action');
       const phase = record.phase ?? fieldOf(feedback, 'phase');
       const observedAt = record.observedAt ?? observedAtOf(feedback);
@@ -27664,6 +27686,12 @@ window.__ModuleLoader__.load({
         sceneFieldRow(h, 'operation', t('debugSceneOperation'),
           operationId ?? t('debugSceneNotProvided'),
           operationId === null ? {} : { 'data-dsh-scene-operation-id': operationId }),
+        sceneFieldRow(h, 'session', t('debugSceneSession'),
+          debugSessionId ?? t('debugSceneNotProvided'),
+          debugSessionId === null ? {} : { 'data-dsh-scene-session': debugSessionId }),
+        sceneFieldRow(h, 'generation', t('debugSceneGeneration'),
+          generation === null ? t('debugSceneNotProvided') : String(generation),
+          generation === null ? {} : { 'data-dsh-scene-generation': String(generation) }),
         sceneFieldRow(h, 'action', t('debugSceneAction'),
           action ?? t('debugSceneNotProvided'),
           action === null ? {} : { 'data-dsh-scene-action': action }),
@@ -27757,6 +27785,8 @@ window.__ModuleLoader__.load({
         'data-dsh-debug-scene': 'true',
         'data-dsh-debug-scene-key': record.key,
         'data-dsh-debug-scene-operation-id': operationId ?? undefined,
+        'data-dsh-debug-scene-session': debugSessionId ?? undefined,
+        'data-dsh-debug-scene-generation': generation === null ? undefined : String(generation),
         'data-dsh-debug-scene-snapshot-id': snapshotId ?? undefined,
         'data-dsh-debug-scene-expired': expired ? 'true' : undefined,
         'data-dsh-debug-scene-stale': stale ? 'true' : undefined,
@@ -27826,6 +27856,7 @@ window.__ModuleLoader__.load({
         'data-dsh-debug-record': 'true',
         'data-dsh-debug-record-key': record.key,
         'data-dsh-debug-record-session': sessionId,
+        'data-dsh-debug-record-generation': Number.isInteger(record.generation) ? String(record.generation) : undefined,
         'data-dsh-debug-record-operation-id': record.operationId ?? undefined,
         'data-dsh-debug-record-action': record.action ?? undefined,
         'data-dsh-debug-record-phase': record.phase ?? undefined,
