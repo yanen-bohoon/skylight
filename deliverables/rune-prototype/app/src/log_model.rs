@@ -132,8 +132,8 @@ impl State {
     }
 
     pub(crate) fn send_placeholder(&self) -> &'static str {
-        if self.host_mode {
-            "只读接入：不发送"
+        if self.host_mode && crate::serial::target(self).is_none() {
+            "当前会话不可发送"
         } else if self.flashing {
             "烧录中，串口暂停，不能发送"
         } else {

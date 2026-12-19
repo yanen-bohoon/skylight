@@ -11,6 +11,7 @@
 //! - 本文件：共享状态定义、场景夹具、轮询循环、可选的 R3 帧日志与测试。
 
 mod display;
+mod serial;
 mod host_adapter;
 mod host_lifecycle;
 mod host_runtime;
@@ -72,6 +73,7 @@ struct State {
     perf_feed: f64,
     perf_accum: f64,
     perf_last: f64,
+    serial: serial::Panel,
     send: TextEdit,
     search: TextEdit,
     send_focused: bool,
@@ -227,6 +229,7 @@ impl Default for State {
             perf_feed,
             perf_accum: 0.0,
             perf_last: 0.0,
+            serial: serial::Panel::default(),
             send: TextEdit::new(""),
             search: TextEdit::new(""),
             send_focused: false,
@@ -442,6 +445,8 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         tx.instant();
         changed = true;
     }
+    serial::sync_draft(s);
+    serial::poll(s,now,tx);
     if more_host_events {
         tx.wake_at(now + 1.0 / 60.0);
     }

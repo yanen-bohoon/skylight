@@ -1,6 +1,4 @@
-//! Host 只读接入：discovery → /rpc（host.status / sessions.list）→ /events 与 /serialLog/stream。
-//!
-//! 只依赖 std（HTTP/1.1 + WebSocket 客户端都手写）。所有动作都是只读的；不调用 open/write/close。
+//! Host 回环 RPC 白名单、事件和日志订阅。
 //! 数据源通过 `SKYLIGHT_SOURCE=host` 打开。隔离约定（R1）：
 //! - 必须设置 `SKYLIGHT_HOME`（隔离 home）与 `SKYLIGHT_INSTANCE`（与隔离 Host 的 `--instance` 一致）；
 //! - 只接受该 home 下 `.host-isolated.json` 标记所记录的 pid 对应的
@@ -19,11 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-/// 原型对 Host 允许的 RPC 动作白名单（第五批只读守卫）。
-///
-/// `rpc()` 在发请求前强制检查，仓库测试同时静态扫描所有调用点：加任何写动作（open /
-/// write / close / activate / shutdown…）都会让 `cargo test` 变红。新增只读动作也必须
-/// 显式改这里并重新评审只读边界。
+/// B3：会话控制和串口数据面。
 const ALLOWED_RPC_ACTIONS: &[&str] = &[
     "host.status",
     "sessions.list",
@@ -32,6 +26,7 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
     "sessions.rename",
     "sessions.close",
     "sessions.retry",
+        "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read",
 ];
 
 /// 客户端日志模型硬上限；snapshot 进入事件队列前也裁到这里，避免一次事件过大。
@@ -133,6 +128,7 @@ impl Default for LogStatus {
 
 #[derive(Debug)]
 pub enum HostEvent {
+    Serial(String, crate::serial::Op, Result<Json,String>),
     Status { running: bool, version: String },
     Sessions(Vec<SessionInfo>),
     /// B2：某会话已订阅（`Some`，带代次）；`None` 表示 Host 端点变化，全部订阅已清空。
@@ -163,9 +159,10 @@ pub enum HostEvent {
     Error(String),
 }
 
-/// B2：会话控制命令。只允许会话模型动作；串口/SSH 写动作仍不在白名单。
+/// B2：会话控制命令。只允许会话模型动作；SSH 写动作仍不在白名单。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostCommand {
+    Serial(String, crate::serial::Op),
     Activate(Option<String>),
     Rename { session_id: String, name: String },
     Close { session_id: String },
@@ -232,6 +229,31 @@ fn run_commands(
 ) {
     while let Ok(command) = commands.recv() {
         let current = endpoint.lock().ok().and_then(|guard| guard.clone());
+        if let HostCommand::Serial(id, op) = command {
+            use crate::serial::Op;
+            let result = current.as_ref().ok_or_else(|| "Host 尚未就绪".to_owned()).and_then(|ep| {
+                let (h,p,t) = (&ep.host,ep.port,&ep.token);
+                let id = json_escape(&id);
+                match &op {
+                    Op::Open(baud) => rpc(h,p,t,"serial.open",&format!(r#"{{"path":"{id}","baudRate":{baud}}}"#)),
+                    Op::Write(data) => rpc(h,p,t,"serial.write",&format!(r#"{{"sessionId":"{id}","encoding":"base64","data":"{data}"}}"#)),
+                    Op::Read => rpc(h,p,t,"serial.read",&format!(r#"{{"sessionId":"{id}","maxLines":32,"maxBytes":8192}}"#)),
+                    Op::Snapshot => rpc(h,p,t,"serial.snapshot",&format!(r#"{{"sessionId":"{id}","maxLines":32}}"#)),
+                    Op::Wait => rpc(h,p,t,"serial.wait",&format!(r#"{{"sessionId":"{id}","timeoutMs":500}}"#)),
+                    Op::Raw(offset) => rpc(h,p,t,"serial.raw.read",&format!(r#"{{"sessionId":"{id}","byteOffset":{offset},"maxBytes":32768}}"#)),
+                }
+            });
+            if matches!(op,Op::Open(_)) && result.is_ok() {
+                if let Some(ep)=current {
+                    if let Ok(list)=fetch_sessions(&ep.host,ep.port,&ep.token) {
+                        send_main(&tx,HostEvent::Sessions(list));
+                    }
+                }
+            }
+            send_main(&tx,HostEvent::Serial(id,op,result));
+            (waker)();
+            continue;
+        }
         let Some(ep) = current else {
             send_main(&tx, HostEvent::ActionError("Host 尚未就绪".to_string()));
             (waker)();
@@ -252,6 +274,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
+        HostCommand::Serial(..) => unreachable!(),
         HostCommand::Activate(target) => {
             let params = match target {
                 Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
@@ -1720,7 +1743,7 @@ mod readonly_guard {
     use super::ALLOWED_RPC_ACTIONS;
 
     /// B2 评审口径：Host 查询 + 会话模型控制（activate/rename/close/retry）。
-    /// 串口/SSH 写动作与 host.shutdown/host.restart 仍禁止；改动这里必须重新评审。
+    /// SSH 写动作与 host.shutdown/host.restart 仍禁止；改动这里必须重新评审。
     const EXPECTED_RPC_ACTIONS: &[&str] = &[
         "host.status",
         "sessions.list",
@@ -1729,6 +1752,7 @@ mod readonly_guard {
         "sessions.rename",
         "sessions.close",
         "sessions.retry",
+        "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read",
     ];
     /// host_source.rs 里静态出现的 rpc 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
     const EXPECTED_CALL_SITES: &[&str] = &[
@@ -1738,13 +1762,13 @@ mod readonly_guard {
         "sessions.rename",
         "sessions.close",
         "sessions.retry",
+        "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read",
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
     const FORBIDDEN_TOKENS: &[&str] = &[
-        "serial.open",
-        "serial.write",
         "serial.close",
+        "serial.flash",
         "serial.reset",
         "serial.setsignals",
         "sessions.open",
@@ -1899,12 +1923,12 @@ mod readonly_guard {
     }
 
     #[test]
-    fn whitelist_is_exactly_b2_session_actions() {
+    fn whitelist_is_exactly_b3_serial_actions() {
         assert_eq!(ALLOWED_RPC_ACTIONS, EXPECTED_RPC_ACTIONS, "动作白名单被改动：新增动作必须重新评审");
     }
 
     #[test]
-    fn rpc_call_sites_stay_in_b2_whitelist() {
+    fn rpc_call_sites_stay_in_b3_whitelist() {
         let mut actions = rpc_call_actions(production_source());
         actions.sort();
         actions.dedup();
@@ -1914,7 +1938,7 @@ mod readonly_guard {
     }
 
     #[test]
-    fn production_source_has_no_data_plane_write_tokens() {
+    fn production_source_has_no_unapproved_write_tokens() {
         let source = production_source().to_ascii_lowercase();
         for token in FORBIDDEN_TOKENS {
             assert!(!source.contains(*token), "只读守卫：生产代码出现写动作 {token}");
@@ -1922,12 +1946,12 @@ mod readonly_guard {
     }
 
     #[test]
-    fn rpc_rejects_serial_write_before_network() {
+    fn rpc_rejects_serial_flash_before_network() {
         // 端口取一个刚释放的本地端口：守卫若失效，错误会是“连接 Host 失败”，断言随即变红。
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
-        let error = super::rpc("127.0.0.1", port, "token", "serial.write", "{}").unwrap_err();
+        let error = super::rpc("127.0.0.1", port, "token", "serial.flash", "{}").unwrap_err();
         assert!(error.contains("只读守卫"), "写动作必须在发起连接前被拒绝，实际：{error}");
     }
 }

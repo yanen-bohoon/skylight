@@ -157,9 +157,8 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
     } else if s.host_status.state == host_source::LogStreamState::Reconnecting {
         ("HOST 重连中".to_string(), t.warn_ink, t.warn_soft)
     } else if s.host_legacy {
-        ("HOST 只读".to_string(), t.shell_success_ink, t.success_soft)
+        ("HOST 隔离".to_string(), t.shell_success_ink, t.success_soft)
     } else {
-        // B1：生产入口已接通 Host 生命周期；数据面此时仍是只读骨架（写能力按批次接入）。
         ("HOST 已连接".to_string(), t.shell_success_ink, t.success_soft)
     };
     row()
@@ -171,9 +170,9 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
         .center()
         .help(if s.host_mode {
             if s.host_legacy {
-                "数据源：Host（隔离只读；discovery/rpc/events）"
+                "数据源：Host（隔离实例；discovery/rpc/events）"
             } else {
-                "数据源：Host（生产入口；discovery/rpc/events；B1 只读数据面）"
+                "数据源：Host（生产入口；discovery/rpc/events；串口可写）"
             }
         } else {
             "数据源：夹具（BENCH-SIMULATED）"
@@ -182,8 +181,7 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn new_session_button(s: &State, t: &tokens::Tokens) -> El {
-    let readonly = s.host_mode;
-    let mut button = row()
+    row()
         .key("new-session")
         .w(277.0)
         .h(38.0)
@@ -196,25 +194,21 @@ fn new_session_button(s: &State, t: &tokens::Tokens) -> El {
         .center()
         .gap(6.0)
         .hover_fill(t.bg3)
-        .focusable(!readonly)
+        .focusable(true)
         .role("button")
-        .label(if readonly { "新会话（只读）" } else { "新会话" })
-        .child(icons::icon16(icons::NEW_CHAT, 16.0, if readonly { t.text3 } else { t.text1 }, 1.0))
+        .label("新会话")
+        .child(icons::icon16(icons::NEW_CHAT, 16.0, t.text1, 1.0))
         .child(
-            text(if readonly { "新会话（只读）" } else { "新会话" })
+            text("新会话")
                 .font(tokens::UI_14_MED22)
-                .color(if readonly { t.text3 } else { t.text1 }),
-        );
-    if readonly {
-        button = button.opacity(0.55).disabled(true);
-    } else {
-        button = button.on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                .color(t.text1),
+        )
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+            if s.host_mode {s.serial.opening=!s.serial.opening;return;}
             s.new_session_open = !s.new_session_open;
             s.selected = false;
             s.tab_open = false;
-        });
-    }
-    button
+        })
 }
 
 fn section_header(s: &State, t: &tokens::Tokens) -> El {
@@ -714,6 +708,7 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg0)
         .corners([16.0, 0.0, 0.0, 0.0])
         .clip_corners([16.0, 0.0, 0.0, 0.0]);
+    let body=if s.host_mode && (s.serial.opening || serial::target(s).is_some()) {body.child(serial_tools(s,t))}else{body};
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
         if s.host_mode {
@@ -1431,6 +1426,15 @@ fn pane_icon_button(
 }
 
 fn log_area(s: &State, t: &tokens::Tokens) -> El {
+    if s.serial.vt.is_some() && s.serial.vt==serial::target(s){
+        let screen=s.serial.parser.screen();
+        let mut pane=col().key("serial-vt").grow(1.).min_h(0.).fill(t.bg0).padding(8.).focusable(true).on_key(serial::key);
+        let (rows,cols)=screen.size();
+        let (y,x)=screen.cursor_position();
+        pane=pane.child(text(format!("VT {cols}×{rows} · {} · 光标 {},{}",if screen.alternate_screen(){"ALT"}else{"主屏"},y+1,x+1)).font(tokens::UI_12).color(t.accent));
+        for r in 0..rows {pane=pane.child(vt_row(screen,r,t));}
+        return pane;
+    }
     let hidden_above = s.first_visible;
     let visible = s.visible_count();
     let hidden_below = s
@@ -1735,10 +1739,10 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn send_bar(s: &State, t: &tokens::Tokens) -> El {
-    let readonly = s.host_mode || s.flashing;
+    let readonly = s.flashing || (s.host_mode && serial::target(s).is_none());
     let border = if s.send_focused && !readonly { 1.0 } else { 0.5 };
     let border_color = if s.send_focused && !readonly { t.accent } else { t.border4 };
-    let send_bg = if s.flashing || s.host_mode {
+    let send_bg = if readonly {
         if s.dark {
             Color::srgb(0x333B4B)
         } else {
@@ -1747,7 +1751,7 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
     } else {
         t.accent
     };
-    let send_fg = if s.flashing || s.host_mode { t.text2 } else { Color::WHITE };
+    let send_fg = if readonly { t.text2 } else { Color::WHITE };
     row()
         .key("send-bar")
         .w_full()
@@ -1775,7 +1779,7 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .placeholder_font(tokens::UI_12)
                 .read_only(readonly)
                 .opacity(if s.flashing { 0.7 } else { 1.0 })
-                .on_edit(|s: &mut State| &mut s.send),
+                .on_edit(|s: &mut State| &mut s.send).on_submit(|s: &mut State,_|serial::send(s)),
         )
         .child(
             row()
@@ -1791,8 +1795,8 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .child(send_mode_button(0, "文本", s, t))
                 .child(send_mode_button(1, "HEX", s, t)),
         )
-        .child(tc_select("send-ending", "CRLF", t, s.flashing))
-        .child(tc_select("send-encoding", "UTF-8", t, s.flashing))
+        .child(tc_select("send-ending", ["CRLF","LF","CR","无"][s.serial.ending], t, readonly || s.send_mode==1))
+        .child(tc_select("send-encoding", if s.serial.ascii {"ASCII"}else{"UTF-8"}, t, readonly || s.send_mode==1))
         .child(
             row()
                 .key("send-button")
@@ -1802,10 +1806,11 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .fill(send_bg)
                 .center()
                 .focusable(false)
-                .disabled(true)
+                .disabled(readonly || !s.host_mode)
+                .on_press(|s:&mut State,_:&mut rune::Tx|serial::send(s))
                 .role("button")
-                .label("发送（原型未实现）")
-                .help("原型未实现：只读原型不发送")
+                .label("发送")
+                .help("发送到当前串口")
                 .child(text("发送").font(tokens::UI_13).color(send_fg)),
         )
 }
@@ -1855,10 +1860,11 @@ fn tc_select(key: &'static str, value: &'static str, t: &tokens::Tokens, dimmed:
         .items_center()
         .justify_between()
         .focusable(false)
-        .disabled(true)
+        .disabled(dimmed)
+        .on_press(move |s:&mut State,_:&mut rune::Tx|if key=="send-ending"{s.serial.ending=(s.serial.ending+1)%4}else{s.serial.ascii=!s.serial.ascii})
         .role("button")
-        .label(format!("{value}（原型未实现）"))
-        .help("原型未实现：只读下拉")
+        .label(value)
+        .help("点击切换")
         .child(text(value).font(tokens::UI_13).color(t.text1))
         .child(icons::tri_down(10.0, 6.0, t.text1));
     if dimmed { button.opacity(0.7) } else { button }
@@ -2410,4 +2416,158 @@ fn device_action(label: &'static str, title: &'static str, t: &tokens::Tokens) -
         .label(format!("{label}（原型未实现）"))
         .help("原型未实现")
         .child(text(label).font(tokens::UI_11).color(t.text1))
+}
+
+fn serial_tools(s: &State, t: &tokens::Tokens) -> El {
+    use serial::Op;
+    let bar = row()
+        .key("serial-tools")
+        .w_full()
+        .h(38.)
+        .items_center()
+        .px(10.)
+        .gap(6.)
+        .fill(t.bg1);
+    let button = |id: &'static str, label: &'static str, f: fn(&mut State)| {
+        row()
+            .key(id)
+            .h(26.)
+            .px(9.)
+            .radius(7.)
+            .fill(t.bg3)
+            .hover_fill(t.hover)
+            .center()
+            .role("button")
+            .label(label)
+            .on_press(move |s: &mut State, _: &mut rune::Tx| f(s))
+            .child(text(label).font(tokens::UI_12).color(t.text1))
+    };
+    if s.serial.opening {
+        return bar
+            .child(text("串口").font(tokens::UI_12).color(t.text2))
+            .child(
+                text_input(&s.serial.path, tokens::MONO_12)
+                    .key("serial-path")
+                    .w(180.)
+                    .h(26.)
+                    .fill(t.bg3)
+                    .color(t.text1)
+                    .on_edit(|s: &mut State| &mut s.serial.path),
+            )
+            .child(text("波特率").font(tokens::UI_12).color(t.text2))
+            .child(
+                text_input(&s.serial.baud, tokens::MONO_12)
+                    .key("serial-baud")
+                    .w(90.)
+                    .h(26.)
+                    .fill(t.bg3)
+                    .color(t.text1)
+                    .on_edit(|s: &mut State| &mut s.serial.baud),
+            )
+            .child(button("serial-open", "连接", serial::open))
+            .child(button("serial-cancel", "取消", |s| {
+                s.serial.opening = false
+            }));
+    }
+    let mut bar = bar
+        .child(button(
+            "serial-toggle",
+            if s.serial.vt.is_some() {
+                "日志"
+            } else {
+                "VT 终端"
+            },
+            serial::toggle,
+        ))
+        .child(button("serial-read", "读取", |s| {
+            serial::request(s, Op::Read)
+        }))
+        .child(button("serial-snapshot", "快照", |s| {
+            serial::request(s, Op::Snapshot)
+        }))
+        .child(button("serial-wait", "等待状态", |s| {
+            serial::request(s, Op::Wait)
+        }));
+    if s.serial.vt.is_some() {
+        bar = bar.child(button("serial-size", "切换尺寸", |s| {
+            let screen = s.serial.parser.screen_mut();
+            if screen.size().1 == 80 {
+                screen.set_size(30, 100)
+            } else {
+                screen.set_size(24, 80)
+            }
+        }));
+    }
+    bar.child(
+        text(s.serial.note.clone())
+            .font(tokens::UI_12)
+            .color(t.text2),
+    )
+}
+
+fn vt_color(c: vt100::Color, default: Color) -> Color {
+    let rgb = match c {
+        vt100::Color::Default => return default,
+        vt100::Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        vt100::Color::Idx(n @ 0..=15) => [
+            0x151820, 0xcc4747, 0x249457, 0xb18c27, 0x5077d0, 0xa653b0, 0x308d9f, 0xbfc3cc,
+            0x747c88, 0xff6666, 0x4ed780, 0xffdf61, 0x669eff, 0xee88ff, 0x56d9e7, 0xffffff,
+        ][n as usize],
+        vt100::Color::Idx(n @ 16..=231) => {
+            let v = n - 16;
+            let component = |i: u8| [0, 95, 135, 175, 215, 255][i as usize];
+            u32::from_be_bytes([0, component(v / 36), component(v / 6 % 6), component(v % 6)])
+        }
+        vt100::Color::Idx(n) => u32::from(8 + (n - 232) * 10) * 0x010101,
+    };
+    Color::srgb(rgb)
+}
+
+// Group adjacent cells by style. Width comes from terminal columns, including CJK continuations.
+fn vt_row(screen: &vt100::Screen, r: u16, t: &tokens::Tokens) -> El {
+    let mut line = row().h(16.);
+    let cols = screen.size().1;
+    let style = |x| {
+        let cell = screen.cell(r, x).unwrap();
+        (
+            cell.fgcolor(),
+            cell.bgcolor(),
+            cell.bold(),
+            cell.inverse() ^ (!screen.hide_cursor() && screen.cursor_position() == (r, x)),
+        )
+    };
+    let mut x = 0;
+    while x < cols {
+        let start = x;
+        let attr = style(x);
+        let mut run = String::new();
+        while x < cols && style(x) == attr {
+            let c = screen.cell(r, x).unwrap();
+            if !c.is_wide_continuation() {
+                run.push_str(if c.contents().is_empty() {
+                    " "
+                } else {
+                    c.contents()
+                });
+            }
+            x += 1;
+        }
+        let mut fg = vt_color(attr.0, t.text1);
+        let mut bg = vt_color(attr.1, t.bg0);
+        if attr.3 {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        line = line.child(
+            row().w(f32::from(x - start) * 7.25).h(16.).fill(bg).child(
+                text(run)
+                    .font(if attr.2 {
+                        tokens::MONO_12_MED
+                    } else {
+                        tokens::MONO_12
+                    })
+                    .color(fg),
+            ),
+        );
+    }
+    line
 }

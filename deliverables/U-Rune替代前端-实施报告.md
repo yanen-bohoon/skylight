@@ -20,7 +20,7 @@
    MCP stdio（initialize/tools/list/serial_status）、CLI `status`、原生模块 ABI（serialport/koffi/ssh2）、
    缺运行时明确报错。B2 为多会话模型/标签/分栏/切换/恢复（§3 B2、§6.1）：隔离假 Host 下真实 Rune 窗口
    3 会话（2 串口 + 1 SSH）项目分组、独立日志缓冲、分栏、改名/重试/关闭、重启恢复；`cargo test` 47/47、
-   编码+架构守卫 37/37。断点：**B3 串口数据面 + 完整终端**。
+   编码+架构守卫 37/37。B3 串口与 VT 验证进度见 §6，下一批为 B4。
 5. 最终替代验收**必须在含 `devicebar-electron` v1.3 只读投影冻结的新树上复核**；B6 已并入专家要求
    （四场景、跨 16 条窗口级验证、归档引用语义、隔离 Host + 模拟探针、不得用 Electron 通过代替 Rune 验收，§3 B6/§4）。
    另按专家/协调者仓库瘦身口径，§6.6 列出拟随合入/不随合入清单：原始 evidence 与批量截图原图不随合入进 main，
@@ -334,29 +334,38 @@ B7（B1–B6 完成 + Owner 授权）──► B8
     布局切换图标）；
   - 新增 `scripts/b2-fake-host.mjs`、`scripts/b2-window-e2e.ps1`；证据 `evidence/b2/`（README、7 张窗口截图、
     审计 actions.log、window/progress 日志、cargo test/build、守卫日志、脚本副本）。
+- **B3**：新增 `app/src/serial.rs`，`host_source.rs` 白名单只增 serial.open/write/read/snapshot/wait/raw.read，关闭复用 sessions.close。
+  写入使用 shell 身份，绑定提交时的会话 ID，走 32 槽有界命令队列。日志保留 B2 的独立订阅、2000 行上限与丢失计数。
+  读取和快照显示行数及末行摘要，wait 用 500 ms 等待在线状态。VT 以 150 ms 间隔单飞读取最多 32 KiB 原始 RX，
+  从归档起点解析，显示缺失提示。支持 ANSI 色、光标、主副屏、80×24 / 100×30、方向键及应用光标模式、Ctrl 组合与常用编辑键。
+  历史录制仍供原型夹具使用。旧 Client 对照与实拍见 `evidence/b3/README.md`。
+  - 验证：cargo test 49/49、cargo build 通过、编码与架构守卫 37/37。两轮隔离窗口仅向假会话 T 写入 hello + CRLF 和 41 42 0D 0A，覆盖连接、回显、读取、快照、等待、ALT 屏、尺寸切换和关闭。
+  - 契约差异：`host/actions.js` 的 runSerialWrite 只调用 sessions.write，串行化交给服务。TerminalInputArbiter 接在 ssh-terminal-session，
+    未提供串口 agent 租约、抢占、撤销或 PTY resize 动作。没有模拟这些权限，跨主体仲裁未验，B4 在 SSH PTY 路径验证。
 - **未改**：`app/`（Node Host）、`host/`、`shell/`、`client-src/`、`client.js`、`package.json` 启动/打包、任何 Debug 线。
 
 ### 6.2 未开始
 
-- B3–B8：串口写路径与仲裁、SSH、烧录、Debug 只读与历史、入口/打包切换、全量替代验收。
+- B4–B8：SSH 与 PTY 输入仲裁、烧录、Debug 只读与历史、入口/打包切换、全量替代验收。
 - 未执行合入 main、未 push、未安装替换、未接硬件、未跑专项性能、未修改 `devicebar-electron`/`debug-d0`。
 
 ### 6.3 断点（交给下一个 worker）
 
-从 **B3 串口数据面 + 完整终端** 开始。建议先读：
+从 **B4 SSH 终端** 开始，复用 B3 的 VT 内核并接入 SSH 的 PTY、resize、仲裁和守卫。建议先读：
 
-1. 本报告 §2/§3（B3 范围与验收）、§3 B6 专家五项要求、§6.5（运行时记录）、§6.6（合入差异清单）；
+1. 本报告 §2/§3（B4 范围与验收）、§3 B6 专家五项要求、§6.5（运行时记录）、§6.6（合入差异清单）；
 2. `CONTEXT.md`（Host/动作面/事件面/会话/串口/终端定义）；
-3. `host/serial-actions.js`、`host/serial-log.js`、`host/session-registry.js`、`host/actions.js`、`host/host-events.js`；
+3. `host/ssh-terminal-session.js`、`host/terminal-input-arbiter.js`、`host/ssh-failure.js`、`host/actions.js`、`host/host-events.js`；
 4. `deliverables/rune-prototype/app/src/{host_adapter.rs,host_source.rs,host_lifecycle.rs,display.rs,main.rs}` 与
-   `deliverables/rune-prototype/evidence/b2/README.md`（B2 复跑命令与证据）；
+   `deliverables/rune-prototype/evidence/b3/README.md`（B3 复跑命令与证据）；
 5. `deliverables/rune-prototype/evidence/b1/README.md`（B1 复跑命令与证据）。
 
 ### 6.4 提交
 
 - B0：`dff55f36`（基线验证、差距清单与分批计划）。
 - B1：`8acef49`（正式入口接入 Host 生命周期与随包 Node 运行时）。
-- B2：本提交（会话模型与分栏：源码 + 脚本 + 证据 + 本报告更新）；提交后 HEAD 与工作区状态在 worker_done 中报告。
+- B3：本提交（串口数据面与 VT 终端、隔离假 Host 验证）。
+- B2：489f8de（会话模型与分栏：源码 + 脚本 + 证据 + 本报告更新）；提交后 HEAD 与工作区状态在 worker_done 中报告。
 
 ### 6.5 B1 Host 运行时记录（Owner 定案：随包官方 Node.js LTS `node.exe`）
 
@@ -383,7 +392,7 @@ B7（B1–B6 完成 + Owner 授权）──► B8
 | 类别 | 路径 | 当前规模/说明 |
 |---|---|---|
 | app 源码与资源 | `deliverables/rune-prototype/app/**` | ~0.36MB：`src/`、`Cargo.toml`、`fixtures/`（含终端录制等资源）、`README.md`；界面资源/图标不误排 |
-| 脚本 | `deliverables/rune-prototype/scripts/**` | ~0.28MB：构建/取证/假 Host/窗口 E2E/视觉 diff 工具与脚本；B1/B2 脚本随合入 |
+| 脚本 | `deliverables/rune-prototype/scripts/**` | ~0.28MB：构建/取证/假 Host/窗口 E2E/视觉 diff 工具与脚本；B1/B2/B3 脚本和 b3-window.json 随合入 |
 | 文档 | `deliverables/U-Rune替代前端-实施报告.md`、`deliverables/rune-prototype/*.md` | 实施报告、调研/设计/计划、各单元 REPORT、FINAL-DELIVERY、整改处理表、README |
 | 必要视觉测试基准 | `deliverables/rune-prototype/screenshots/**` | 22 文件 / 1,133,732 字节（21 PNG / 1,128,490 字节）：img-diff 参考基准，保留不误排 |
 | 小型冒烟资源 | `deliverables/rune-prototype/cjk-smoke/**` | ~20KB，中文冒烟最小工程资源（若 B7 评估不需要可再列明，不属原始 evidence） |
@@ -394,6 +403,8 @@ B7（B1–B6 完成 + Owner 授权）──► B8
 |---|---|---|
 | 原始 evidence | `deliverables/rune-prototype/evidence/**` | 583 文件 / 26,925,451 字节（约 25.7MiB），含 `b1`、`b2`、`merge-prep`、`p1p2`、`p3`、`p4`、`r1`、`r2`、`r3`、`r4`、`r5-devicebar`、`cjk-smoke`、`build`、`gate-refs`、`hello-window*` 等 |
 | 批量截图原图 | `deliverables/rune-prototype/evidence/**` 下 PNG | 151 PNG / 8,073,426 字节（约 7.7MiB）：属于原始 evidence 的批量采集原图，不随合入 |
+
+B3 增量沿用此规则，app/src/serial.rs 和 Cargo 依赖清单随合入，evidence/b3/ 全目录仅保留分支原件。上表体积是 B2 快照。
 
 **合入时逐项校验**：不误排 `app/src`、`icons`/UI 资源、`Cargo.toml`/`Cargo.lock`、`app/fixtures`、`scripts`、
 文档、`screenshots/` 参考基准；`evidence/**` 与其中批量 PNG 原图不进入 `main` 差异；分支原件保留不删除；
@@ -407,7 +418,7 @@ B7（B1–B6 完成 + Owner 授权）──► B8
 | 旧 Electron 前端不在正常启动/分发路径 | ❌ 未开始 | 现状仍是 `electron shell/main.mjs`（`package.json`） | 打包/入口切换；B7 |
 | 会话分栏：多会话、切换、恢复 | 🟡 部分已验（B2，隔离假 Host + 单测） | `evidence/b2/`：3 会话项目分组/标签/独立订阅/分栏/切换/改名/重试/关闭/重启恢复 7 张实拍 + `actions.log`；Rust 47/47；编码+架构守卫 37/37 | 正式入口 + 真实 Host 多会话联合 E2E、断连重连多订阅实拍归 B7/B8 |
 | 终端顶部无常驻设备摘要栏 | ✅ 已验 | R5 证据 + 本轮 `--tree`：`device-card=0`，`tabs`/`log-area` 几何一致 | 替代时回归锁定（B8） |
-| 串口：发送、输入、归属/仲裁 | ❌ 未开始 | 发送按钮禁用（`display.rs`） | 写路径/仲裁/终端；B3 |
+| 串口：发送、输入、归属/仲裁 | 🟡 B3 部分已验 | evidence/b3/ 假串口连接、文本与 HEX 回显、读取、快照、等待、VT 和关闭 | 真实设备未验，串口无租约契约，SSH 仲裁归 B4 |
 | SSH：手动输入、仲裁、守卫/黑名单 | ❌ 未开始 | 仅设置文案/类型卡（`display.rs`） | SSH 协议/终端/守卫；B4 |
 | 烧录：入口、进度、日志、有界输出 | ❌ 未开始 | 静态 `flashing` 场景 | `serial.flash`/进度/有界输出；B5 |
 | Agent Debug 只读（v1.3） | ❌ 未开始 | 无 `devices.*` 调用 | 壳专用契约 + v1.3 冻结；B6 含四场景/跨 16 条/归档引用/隔离 Host+模拟探针/不以 Electron 代验 |

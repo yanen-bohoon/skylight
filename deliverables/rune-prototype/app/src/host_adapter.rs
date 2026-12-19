@@ -172,6 +172,7 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
         });
     }
     s.host_selected = Some(id.to_string());
+    crate::serial::sync_draft(s);
     load_active_buffer(s, id);
     s.selected = true;
     s.tab_open = true;
@@ -533,6 +534,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             }
             normalize_split(s);
         }
+        HostEvent::Serial(id,op,result) => crate::serial::receive(s,id,op,result),
         HostEvent::ActionError(message) => {
             s.host_action_error = Some(message);
         }

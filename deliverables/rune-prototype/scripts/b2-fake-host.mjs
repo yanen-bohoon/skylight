@@ -33,6 +33,9 @@ const logs = new Map([
   ['B', Array.from({ length: 12 }, (_, i) => `B boot ${i + 1}`)],
 ]);
 let tick = 0;
+// B3 only. In-memory loopback, no transport or hardware modules.
+let rxBytes = Buffer.from('\x1b[?1049h\x1b[2J\x1b[HRune B3   FAKE-RX\r\n');
+
 
 const eventClients = new Set();
 const logClients = new Map(); // sessionId -> Set<ws>
@@ -78,6 +81,35 @@ const server = http.createServer((req, res) => {
       try { body = JSON.parse(raw); } catch { sendReply(res, 200, fail('host/internal', 'bad json')); return; }
       const { action, params = {} } = body;
       record({ action: String(action), params });
+      if (args.includes('--serial-loopback') && action.startsWith('serial.')) {
+        const reply = value => sendReply(res, 200, ok(value));
+        if (action === 'serial.open' && params.path === 'FAKE-RX' && !logs.has('T')) {
+          const session = { ...sessions[0], id:'T', name:'Loopback', path:params.path, baudRate:params.baudRate };
+          sessions.push(session);
+          setActive('T');
+          logs.set('T',['FAKE-RX online']);
+          broadcast('session.opened',{session});
+          broadcast('session.active',{activeSessionId:'T',unreadCleared:[]});
+          return reply({session});
+        }
+        if (params.sessionId !== 'T' || !sessions.some(s=>s.id==='T')) return sendReply(res,200,fail('session/not-found','fake only'));
+        const lines = logs.get('T');
+        if (action === 'serial.write') {
+          const bytes = Buffer.from(params.data,params.encoding);
+          rxBytes = Buffer.concat([rxBytes,bytes]);
+          const text = 'RX  '+bytes.toString().trim()+'  ['+bytes.toString('hex')+']';
+          lines.push(text);
+          for (const ws of logClients.get('T')||[]) ws.send(JSON.stringify({type:'data',lines:[{seq:lines.length,text}]}));
+          return reply({sessionId:'T',bytesWritten:bytes.length});
+        }
+        if (action==='serial.raw.read') {
+          const byteOffset=params.byteOffset;
+          const bytes=rxBytes.subarray(byteOffset,byteOffset+params.maxBytes);
+          return reply({byteOffset,bytes:bytes.toString('base64'),nextOffset:byteOffset+bytes.length,lostBytes:0});
+        }
+        if (action==='serial.wait') return reply({event:'online'});
+        if (['serial.read','serial.snapshot'].includes(action)) return reply({lines:lines.map(text=>({text}))});
+      }
       if (action === 'host.status') {
         sendReply(res, 200, ok({ host: { state: 'running', version: '0.4.0-b2-fake' }, sessions: publicSessions() }));
         return;

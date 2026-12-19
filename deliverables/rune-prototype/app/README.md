@@ -3,12 +3,18 @@
 明窗（Skylight 0.4.0）主窗的第一批 Rune 复刻原型：**主窗空闲态 + 活跃日志态**。
 所有可见元素都是 Rune 原生控件 / `Shape` 矢量图标，没有整图贴图。
 
+## B3 串口操作
+
+正式 Host 模式下点击新会话，填串口路径和波特率连接。仅在线串口可发送。点击结束符或编码循环切换，Enter 或发送按钮提交，HEX 忽略空白且不附加结束符。关闭标签走 sessions.close。发送结果显示 Host 回执，日志中的 RX 来自 Host 订阅。
+
+点击 VT 终端从 raw.bin 起点分页回放并跟读，点击屏幕后输入按键。终端尺寸只改变本地网格。原始归档不可用时返回日志并提示错误。独立假 Host 验证见 scripts/b3-window.ps1（从上级目录运行），不需要硬件。旧原型章节保留为基线。
+
 ## 依赖
 
 - Windows 11、Rust 1.100.1 MSVC（cargo/rustc 在 Windows 侧）
 - Rune `dev` @ `7fca48d6336c57deee185f34d11bdedbe36d8d48`，源码在 `D:\rune-vendor`
 - 构建产物必须落 D 盘：`CARGO_TARGET_DIR=D:\rune-target`（C 盘只剩 ~4.5 GB）
-- 不需要 `npm install`、不需要网络（依赖已在本机 target 缓存）
+- 不需要 `npm install`、首次构建需能取得 Cargo.lock 中的 vt100、base64 等依赖
 
 ## 构建
 
