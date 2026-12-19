@@ -1,0 +1,6 @@
+tests 1872
+pass 1855
+fail 7
+skipped 10
+duration_ms 376160.332019
+exit_code 1 (only the 7 known baseline reds)

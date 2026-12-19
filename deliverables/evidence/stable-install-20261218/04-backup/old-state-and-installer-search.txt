@@ -1,0 +1,111 @@
+== old state 20261218-141926.598 ==
+Now: 2026-12-18T14:19:26.6489346+08:00
+
+== App dir: C:\Users\Administrator\AppData\Local\Programs\Skylight ==
+TOP-LEVEL:
+chrome_100_percent.pak	719717	2026-12-17T16:55:36.0000000+08:00	Archive
+chrome_200_percent.pak	1269080	2026-12-17T16:55:36.0000000+08:00	Archive
+d3dcompiler_47.dll	4741488	2026-12-17T16:55:36.0000000+08:00	Archive
+dxcompiler.dll	25747968	2026-12-17T16:55:36.0000000+08:00	Archive
+dxil.dll	1509760	2026-12-17T16:55:36.0000000+08:00	Archive
+ffmpeg.dll	3113472	2026-12-17T16:55:36.0000000+08:00	Archive
+icudtl.dat	10824576	2026-12-17T16:55:36.0000000+08:00	Archive
+LICENSE.electron.txt	1096	2026-12-17T16:55:36.0000000+08:00	Archive
+LICENSES.chromium.html	20488091	2026-12-17T16:55:36.0000000+08:00	Archive
+locales	DIR	2026-12-17T16:57:10.3165858+08:00	Directory
+resources	DIR	2026-12-17T16:57:10.3535792+08:00	Directory
+resources.pak	12260949	2026-12-17T16:55:36.0000000+08:00	Archive
+Skylight.exe	247711232	2026-12-17T16:55:36.0000000+08:00	Archive
+snapshot_blob.bin	369488	2026-12-17T16:55:36.0000000+08:00	Archive
+Uninstall Skylight.exe	181578	2026-12-17T16:55:40.0000000+08:00	Archive
+v8_context_snapshot.bin	742904	2026-12-17T16:55:36.0000000+08:00	Archive
+vk_swiftshader.dll	5519872	2026-12-17T16:55:36.0000000+08:00	Archive
+vk_swiftshader_icd.json	106	2026-12-17T16:55:36.0000000+08:00	Archive
+vulkan-1.dll	939520	2026-12-17T16:55:36.0000000+08:00	Archive
+FILE-COUNT: 418
+TOTAL-BYTES: 411543384
+HASH	Skylight.exe	247711232	1ee8d49a7c50f1da4eda68134f89dad5666cd9c3065eaa662009b736e689a6e7	2026-12-17T16:55:36.0000000+08:00
+HASH	resources\app.asar	13518971	5590c62f1c6325ecd05eb1e0de0548800d44a93b4b8860524ffe102effed63da	2026-12-17T16:55:36.0000000+08:00
+HASH	Uninstall Skylight.exe	181578	92d4ee94cf214b3c88a351e4f4aff2382218717a6945456e6cc35f500c33e48c	2026-12-17T16:55:40.0000000+08:00
+VERSIONINFO:
+FileDescription: Skylight
+ProductName: Skylight
+FileVersion: 0.4.0
+ProductVersion: 0.4.0.0
+InternalName: Skylight
+CompanyName: GitHub, Inc.
+LegalCopyright: Copyright © 2026 Skylight
+OriginalFilename: 
+
+== Roaming user data: C:\Users\Administrator\AppData\Roaming\Skylight ==
+TOP-LEVEL:
+blob_storage	DIR	2026-12-17T09:44:52.6389532+08:00	Directory
+Cache	DIR	2026-12-15T08:02:15.4755730+08:00	Directory
+Code Cache	DIR	2026-12-15T08:02:15.4740660+08:00	Directory
+DawnGraphiteCache	DIR	2026-12-15T08:02:15.5615212+08:00	Directory
+DawnWebGPUCache	DIR	2026-12-15T08:02:15.5324039+08:00	Directory
+declarative_performance_observer.db	32768	2026-12-15T08:02:15.7421040+08:00	Archive
+declarative_performance_observer.db-journal	0	2026-12-15T08:02:15.7451034+08:00	Archive
+DevToolsActivePort	59	2026-12-16T21:32:03.8341667+08:00	Archive
+Dictionaries	DIR	2026-12-15T08:02:16.1791885+08:00	Directory
+DIPS	36864	2026-12-17T09:44:54.4580249+08:00	Archive
+GPUCache	DIR	2026-12-15T08:02:15.5068343+08:00	Directory
+GPUPersistentCache	DIR	2026-12-15T08:02:14.5159907+08:00	Directory
+GrShaderCache	DIR	2026-12-16T12:23:51.2237128+08:00	Directory
+Local State	490	2026-12-15T08:02:24.4157026+08:00	Archive
+Local Storage	DIR	2026-12-15T08:02:15.4720061+08:00	Directory
+Network	DIR	2026-12-15T08:03:25.8438545+08:00	Directory
+Preferences	57	2026-12-17T09:44:54.4560259+08:00	Archive
+Session Storage	DIR	2026-12-17T09:44:53.3725894+08:00	Directory
+ShaderCache	DIR	2026-12-15T08:02:14.5834459+08:00	Directory
+Shared Dictionary	DIR	2026-12-15T08:02:15.6499430+08:00	Directory
+FILE-COUNT: 82
+TOTAL-BYTES: 15298862
+
+== Local user data: C:\Users\Administrator\AppData\Local\skylight ==
+TOP-LEVEL:
+FILE-COUNT: 0
+TOTAL-BYTES: 
+
+== Home .dsh (top-level) ==
+.anonymous-user-id	37	2026-10-28T08:11:58.9257265+08:00	Archive
+.credentials.yaml	9673	2026-12-16T08:45:19.5551830+08:00	Archive
+.env	26	2026-12-13T12:49:46.3906362+08:00	Archive
+attachments	DIR	2026-10-28T15:09:13.0803423+08:00	Directory
+cache	DIR	2026-12-10T06:54:13.4893225+08:00	Directory
+compaction-spine	DIR	2026-11-13T20:19:43.3910587+08:00	Directory
+dsh-design-studio	DIR	2026-12-10T06:53:25.0261532+08:00	Directory
+dsh-remote	DIR	2026-11-02T20:01:56.2586873+08:00	Directory
+dsh-runtimes	DIR	2026-12-17T11:43:53.7979697+08:00	Directory
+dsh-skills-manager.log	282	2026-11-02T09:40:43.9961127+08:00	Archive
+llm-deepseek	DIR	2026-10-28T15:12:22.6687571+08:00	Directory
+logs	DIR	2026-12-18T08:45:52.7363760+08:00	Directory
+office-kit	DIR	2026-12-03T16:12:57.3510142+08:00	Directory
+phone-sshd-visitor.ini	244	2026-11-01T12:44:22.9527709+08:00	Archive
+profiles	DIR	2026-12-13T02:10:26.7176615+08:00	Directory
+sessions	DIR	2026-12-14T17:44:44.4405261+08:00	Directory
+settings.yaml	2036	2026-12-18T08:46:00.0627076+08:00	Archive
+settings.yaml.imported	2036	2026-12-18T08:44:00.0745425+08:00	Archive
+settings.yaml.imported.kept	3	2026-12-13T12:49:46.3696252+08:00	Archive
+skills	DIR	2026-11-02T15:16:50.1389124+08:00	Directory
+skills-manager	DIR	2026-11-02T10:26:44.3769830+08:00	Directory
+storages	DIR	2026-12-18T12:00:00.0858258+08:00	Directory
+synapse	DIR	2026-11-08T10:45:02.8865857+08:00	Directory
+
+== Old installer search (known locations) ==
+SEARCH: C:\Users\Administrator\Desktop
+SEARCH: C:\Users\Administrator\Downloads
+SEARCH: C:\Users\Administrator\AppData\Local\Temp
+SEARCH: C:\Users\Administrator\AppData\Local\Temp
+SEARCH: C:\Users\Administrator\orca\workspaces\dsh-io-workbench
+HIT	C:\Users\Administrator\orca\workspaces\dsh-io-workbench\packaging\dist\dsh-pane-0.4.0-setup.exe	125456385	2026-12-16T17:10:49.3931738+08:00
+
+== Installed-app related registry (HKCU uninstall) ==
+KEY: Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\44e2f3b8-26e9-5190-8ef7-f4d54d85aff0
+  DisplayName = Skylight 0.4.0
+  DisplayVersion = 0.4.0
+  InstallLocation = 
+  UninstallString = "C:\Users\Administrator\AppData\Local\Programs\Skylight\Uninstall Skylight.exe" /currentuser
+  Publisher = 
+  EstimatedSize = 401616
+  DisplayIcon = C:\Users\Administrator\AppData\Local\Programs\Skylight\Skylight.exe,0
