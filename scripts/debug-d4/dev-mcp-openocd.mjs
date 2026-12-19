@@ -22,7 +22,7 @@ import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { debugOpenOcdGateProblem } from '../../host/debug-openocd-service.js';
+import { debugOpenOcdGateProblem } from '../../host/debug-gate.js';
 
 export const DEV_MCP_SERVER_NAME = 'skylight-debug-openocd-dev-mcp';
 export const DEV_MCP_SERVER_VERSION = '0.0.0-dev';

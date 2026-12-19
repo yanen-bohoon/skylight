@@ -16,8 +16,9 @@
  * - `debug_experiment`：计划规范化/指纹/有效期/授权校验与样本有效性计算；真实运行
  *   在本单元明确 `unsupported`，不产生假数据。
  *
- * 默认关闭：只有既有 D4 三道门同时满足才会构造适配器；关闭时本服务只是一个不建
+ * 默认关闭：只有共用调试门的三道条件同时满足才会构造适配器；关闭时本服务只是一个不建
  * 进程/计时器/监听的普通对象，五个工具仍出现在 tools/list 里，可查能力与枚举。
+ * v1.3 起旧 D1/D4 壳入口已删除，本服务是唯一真实调试执行入口。
  *
  * L3：只 import L0–L3；不碰 DOM、不新增第二条日志/轮询。
  */
@@ -26,7 +27,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createDebugSession } from './debug-session.js';
-import { debugOpenOcdGateProblem } from './debug-openocd-service.js';
+import { debugOpenOcdGateProblem } from './debug-gate.js';
 import {
   DEBUG_OPENOCD_BOARD_CONFIG,
   DEBUG_OPENOCD_SOURCE,
@@ -71,7 +72,7 @@ function principalKeyOf(ctx) {
 }
 
 
-/** 内部 device/* / session/* → v2.0 建议错误码。旧入口不改名，只在五工具边界映射。 */
+/** 内部 device/* / session/* → v2.0 建议错误码。五工具边界统一映射，旧 D1/D4 入口已删除。 */
 const ERROR_MAP = Object.freeze({
   'device/unsupported': 'unsupported',
   'device/busy': 'busy',

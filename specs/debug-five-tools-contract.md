@@ -133,6 +133,7 @@ Host 在一条本地操作内按下列次序执行。
 - 原文版本：v2.0；本文件第 1–7 节与来源逐字相同（sha256 `b53ea8777380e928c5f3eff4bd7df168852e4d7d52d560f409b44f6ed85c6aca`）。
 - 本附录是实现约定，不改变 v2.0；任何对外行为差异在 §A.7 单独列出。
 - 本期仓库分支：`yanen-bohoon/debug-product`；工作区 `debug-d0`。
+- **v1.3（item 131，2026-12-19）更新**：旧 D1 `sim.debug` / D4 `debug.openocd` 壳能力、驱动与专用服务已删除；下文 A.4/A.7/B.5 中“D4 壳入口保留/组合根互斥关闭”是 v2.0 时期历史决策，已被本条取代。五工具名称/动作、授权与拒绝规则、只读证据通道不变；执行器/适配器/会话共享部分保留。
 
 ## A.1 五个公开工具与内部类名
 
@@ -230,7 +231,7 @@ Host 在一条本地操作内按下列次序执行。
 | 2 | 历史快照补读 | 无快照；每次 `run` 都读当前寄存器。 | `snapshotId` 不可变；`debug_inspect.read` 只按同一 capture 的 snapshot 解析；缺项 `not_captured`；过期 `expired`；历史读不发硬件命令；实时读只对已验证已停核，运行核 `needs_halt`，不隐式 pause/reset/connect。 | 已实现；测试用适配器请求计数断言历史读 0 次硬件调用。 |
 | 3 | 真实 trace 来源 | 无 trace；只有 Host 日志/进度摘要。 | 只接真实 `serial_event`（既有串口会话 RX 事件）；有界环形缓冲、独立游标、覆盖/过滤/源丢失区分；禁止 Host 日志冒充；禁止循环 halt/resume；RTT/SWO 未验证前明确 `unsupported`。 | trace 真实串口事件路径已实现；RTT/SWO 保留未支持标记。 |
 | 4 | experiment 样本有效性 | 无实验。 | 6 事件 5 间隔（0/1000/2000/4500/5500/6500 → 均值 1300ms，仅第 3 个 2500ms 异常）；序号/时间缺口无效；无样本不判通过；超时保留样本；取消后不再开下一轮；禁止任意脚本/递归；跨运行标注固件/配置/时钟差异；主机到达时间不推断微秒因果。 | 计划/指纹/有效期/授权/取消与纯计算已实现；真实运行器明确 `unsupported`，后续单元补齐。 |
-| 5 | 入口 | `action:null`、`entries:['shell']`、`mcp:null`；只有 root+shell 能经 `/rpc` 壳分派口。 | 五个独立公开 MCP 工具；项目级 MCP 令牌经 `/mcp` 调用；`/rpc` **不**接受 `debug.*`；不再要求 `humanTerminalInput`，但默认关闭与 grantRef 仍在。 | 新增 `DEBUG_ACTION_LIST` 与 `dispatchDebug`；stdio 代理把 debug 工具切到 `/mcp`；D4 壳入口保留为开发/回归，生产组合根在五工具启用时关闭 D4 旧入口，避免第二个进程。 |
+| 5 | 入口 | `action:null`、`entries:['shell']`、`mcp:null`；只有 root+shell 能经 `/rpc` 壳分派口。 | 五个独立公开 MCP 工具；项目级 MCP 令牌经 `/mcp` 调用；`/rpc` **不**接受 `debug.*`；不再要求 `humanTerminalInput`，但默认关闭与 grantRef 仍在。 | 新增 `DEBUG_ACTION_LIST` 与 `dispatchDebug`；stdio 代理把 debug 工具切到 `/mcp`；v1.3 item 131 起旧 D4 壳入口已删除，不再作为第二个进程入口保留。 |
 | 6 | 授权 | root+shell 人类能力。 | 既有项目令牌/作用域 + `grantRef`（绑定项目/设备/动作/有效期，`SKYLIGHT_DEBUG_GRANTS` 配置）；capture 未带 grant 时只允许会话发起者（`actor`）；reset/step/断点/观察点必须独立 grant。 | 没有第二套令牌或第二个人机门；grant 只做 v2.0 要求的动作级/有效期绑定。 |
 | 7 | 错误码 | `device/*`/`session/*`。 | v2.0 建议集合；新增 `request_conflict`（v2.0 §2.4 点名）与 `cancelled`；错误含 `stage/executed/retryable/reference/next`。 | 五工具边界做显式映射；D4 旧入口不改名。 |
 | 8 | 默认关闭 | 三条门（flag+隔离 HOME+工具路径）。 | 完全复用同一门；关闭时 `probes` 只读枚举、`open` 回 `unsupported`、不构造适配器/进程/计时器。 | 已实现并测试。 |
@@ -284,7 +285,7 @@ Host 在一条本地操作内按下列次序执行。
 2. **grantRef 的配置方式。** v2.0 要求授权绑定项目/设备/动作/影响/范围/有效期，但未给签发者。Phase 2A 用隔离根 `debug-grants.json` 或 `SKYLIGHT_DEBUG_GRANTS` 提供 `{id,projectKey,deviceId,actions,impact,scope,expiresAt}`，并提供 `scripts/debug-five/grant.mjs issue/list/revoke`。**已收紧：capture/control/inspect-live/trace/experiment start 都需要 action-scoped grant，不再允许会话发起者隐式放行。** 若评审要求账户级审批，需另行设计入口，不能把请求体自称当授权。
 3. **错误码集合。** v2.0 §2 的“建议错误码”未列 `request_conflict`（§2.4 点名）与 `cancelled`；本期都纳入并写进错误文档，未改 v2.0 已有码。
 4. **trace/experiment 本期边界。** trace 只接 `serial_event`；experiment 只做 plan/校验/纯计算。v2.0 允许按能力声明未支持，但“五项全部有可用路径”需后续单元补齐真实 trace 丢失核算与 experiment 运行器。
-5. **生产组合根互斥。** 五工具启用时关闭 D4 旧壳入口，避免同一 Host 对同一探针开第二个 OpenOCD 进程；D4 代码与测试保留作回归基线。若评审要求同时保留两个入口，需要加跨服务探针锁。
+5. **生产组合根互斥（v1.3 已收口）。** v2.0 曾在五工具启用时关闭 D4 旧壳入口；v1.3 item 131 起旧 D1/D4 壳入口、驱动与专用服务已直接删除，五工具是唯一真实调试入口；共享适配器/DebugSession/隔离测试保留，不再保留第二个进程入口。
 6. **`onClose` 自定义字段。** v2.0 只要求“按会话预先约定的策略处理”，未给字段名；本期用 `onClose:"leave"|"resume_if_host_paused"`，默认 leave。
 
 ## A.8 后续拆单建议
@@ -368,8 +369,8 @@ examination 本次实测为 `succeeded`，但本单元不读/不 halt CPU1，状
    账户级审批，需要另行设计入口，不能把请求体自称当授权。
 3. 错误码保留 `request_conflict`（v2.0 §2.4 点名）与 `cancelled`（取消终态）；其余用 v2.0
    建议集合。
-4. 生产组合根在五工具启用时关闭 D4 旧壳入口，避免同探针第二个 OpenOCD；替代方案是跨服务
-   探针锁，当前不引入。
+4. v1.3 item 131 起旧 D1/D4 壳入口已删除（v2.0 曾为互斥在五工具启用时关闭 D4 入口）；
+   五工具是唯一真实调试入口，共享适配器/DebugSession/隔离测试保留。
 5. `onClose:"leave"|"resume_if_host_paused"` 保留；默认 leave，手动暂停不自动恢复。
 6. trace/experiment 真实运行器仍留 2B；本单元未改其契约/接口。
 

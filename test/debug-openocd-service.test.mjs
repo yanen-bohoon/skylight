@@ -1,17 +1,19 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import net from 'node:net';
 import { createDeviceService } from '../host/device-service.js';
 import {
   DEBUG_OPENOCD_FLAG,
   DEBUG_OPENOCD_PATH_ENV,
-  createOpenOcdDebugService,
   debugOpenOcdEnabled,
   debugOpenOcdGateProblem,
-} from '../host/debug-openocd-service.js';
+} from '../host/debug-gate.js';
+import { createDebugToolService } from '../host/debug-tool-service.js';
+import { createHostServices } from '../app/services.mjs';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { DRIVER_REGISTRY, DRIVERS } from '../host/driver-catalog.js';
 import { ACTION_LIST } from '../host/protocol.js';
@@ -19,8 +21,12 @@ import { TOOL_NAMES } from '../host/mcp-face.js';
 import { actionHarness } from './action-harness.mjs';
 
 /**
- * D4：真实 OpenOCD 服务（Phase A 假工具）。走真分派器、真 DeviceService 与真
- * DebugSession，只把假 OpenOCD 进程当适配器；不接板、不跑真实 OpenOCD。
+ * v1.3 item 131：旧 D4 debug.openocd 壳入口清理 + 五工具仍可用的防回归。
+ *
+ * 旧 D4 入口已删除：壳/窗口（root+shell）不能经 /rpc 发起、附加、控制、重试或代发调试；
+ * 五工具关闭时也不会回退到旧服务。真实调试只由获授权的 Agent 经 MCP 五工具发起，
+ * 窗口只消费 `devices.state.recent.feedback` 的只读证据。授权/拒绝规则与门禁保持。
+ * 只接假 OpenOCD 进程，不接板、不跑真实 OpenOCD。
  */
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
@@ -28,493 +34,517 @@ const PROJECT = 'project-a';
 const T0 = 1_760_000_000_000;
 const MAC = 'CC:68:C7:8D:B4:0C';
 const DEVICE = `esp32s3:${MAC}`;
-const HOME = join(tmpdir(), 'skylight-debug-d4-service');
-const ENV = Object.freeze({
-  [DEBUG_OPENOCD_FLAG]: '1',
-  SKYLIGHT_HOME: HOME,
-  [DEBUG_OPENOCD_PATH_ENV]: process.execPath,
-});
-const OPEN_VALUE = Object.freeze({
-  source: 'openocd',
-  toolVersion: 'v0.12.0-esp32-20240318',
-  mac: MAC,
-  deviceId: DEVICE,
-  endpointLocator: `usb-jtag://303A:1001/${MAC}`,
-  target: 'esp32s3.cpu0',
-  targets: ['esp32s3.cpu0', 'esp32s3.cpu1'],
-  cpu0Reachable: true,
-  cpu0Examined: true,
-  cpu1Examination: 'failed',
-  dualCoreClaim: false,
-  resetCause: { code: 21, text: 'USB UART reset' },
-  haltedDuringConnect: true,
-  haltedPc: '0x42015a50',
-  tclPort: 4567,
-  pid: 4242,
-});
+const PROBE_REF = `usb-jtag:${MAC}`;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
-const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
+const tempDirs = [];
 const adapters = new Set();
+function tempHome() {
+  const dir = mkdtempSync(join(tmpdir(), 'skylight-v13-debug-d4-'));
+  tempDirs.push(dir);
+  return dir;
+}
 after(async () => {
   for (const adapter of adapters) await adapter.close().catch(() => {});
+  for (const dir of tempDirs) await rm(dir, { recursive: true, force: true }).catch(() => {});
 });
 
-function fakeFactory(mode = 'normal', envOverride = {}, adapterOptions = {}) {
-  const created = [];
-  const factory = () => {
-    const adapter = createOpenOcdAdapter({
-      command: process.execPath,
-      prefixArgs: [FIXTURE],
-      scriptsDir: process.cwd(),
-      env: { ...process.env, FAKE_OPENOCD_MODE: mode, ...envOverride },
-      requestTimeoutMs: 1_000,
-      startupTimeoutMs: 5_000,
-      connectTimeoutMs: 1_000,
-      closeGraceMs: 300,
-      killWaitMs: 2_000,
-      ...adapterOptions,
-    });
-    created.push(adapter);
-    adapters.add(adapter);
-    return adapter;
+const defaultProbeEnumerator = async () => [{
+  probeRef: PROBE_REF,
+  kind: 'usb-jtag',
+  locator: `usb-jtag://303A:1001/${MAC}`,
+  serial: MAC,
+  serialNumber: MAC,
+  mac: MAC,
+  present: true,
+  recognized: true,
+}];
+
+const OPEN_ARGS = Object.freeze({
+  action: 'open',
+  deviceRef: DEVICE,
+  probeRef: PROBE_REF,
+  profileRef: 'esp32s3',
+  requestId: 'open-1',
+});
+
+function gateEnv(home = tempHome()) {
+  return {
+    SKYLIGHT_DEBUG_OPENOCD: '1',
+    SKYLIGHT_HOME: home,
+    SKYLIGHT_OPENOCD_PATH: process.execPath,
   };
-  return { factory, created };
 }
 
-function makeHarness({ enabled = true, env = ENV, factory = null, closeTimeoutMs = undefined, audit = null } = {}) {
-  const devices = createDeviceService({ now: () => T0 });
-  const debugOpenocd = createOpenOcdDebugService({
+function fakeAdapter(mode = 'normal') {
+  const raw = createOpenOcdAdapter({
+    command: process.execPath,
+    prefixArgs: [FIXTURE],
+    scriptsDir: process.cwd(),
+    env: { ...process.env, FAKE_OPENOCD_MODE: mode },
+    expectedSerial: MAC,
+    adapterSerial: MAC,
+    requestTimeoutMs: 1000,
+    startupTimeoutMs: 5000,
+    connectTimeoutMs: 1000,
+    connectionLogSettleMs: 100,
+    closeGraceMs: 300,
+    killWaitMs: 2000,
+  });
+  adapters.add(raw);
+  return raw;
+}
+
+function defaultGrant() {
+  return {
+    id: 'g-v13-all',
+    projectKey: PROJECT,
+    deviceId: DEVICE,
+    actions: ['connect', 'capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment'],
+    impact: ['all'],
+    scope: 'device',
+    issuedAt: T0,
+    expiresAt: T0 + 60 * 60 * 1000,
+  };
+}
+
+function makeFiveHarness({
+  enabled = true,
+  env = null,
+  grants = null,
+  adapterFactory = null,
+  autoGrant = true,
+  now = () => T0,
+} = {}) {
+  const home = tempHome();
+  const resolvedEnv = env ?? gateEnv(home);
+  const devices = createDeviceService({ now });
+  const created = [];
+  const grantsList = grants ?? [defaultGrant()];
+  const debugTools = createDebugToolService({
     enabled,
     devices,
-    env,
-    now: () => T0,
-    adapterFactory: factory,
-    audit,
-    ...closeTimeoutMs === undefined ? {} : { closeTimeoutMs },
-  });
-  const harness = actionHarness({ services: { devices, debugOpenocd }, now: () => T0 });
-  const call = (params, operationId = null) => harness.dispatcher.dispatchShell(
-    {
-      action: 'debug.openocd',
-      params: { projectKey: PROJECT, ...params },
-      client: { kind: 'shell', pid: 1 },
+    serial: null,
+    audit: null,
+    env: resolvedEnv,
+    now,
+    grants: grantsList,
+    enumerateProbes: defaultProbeEnumerator,
+    requestTimeoutMs: 500,
+    closeTimeoutMs: 500,
+    adapterFactory: (adapterOptions) => {
+      const adapter = typeof adapterFactory === 'function'
+        ? adapterFactory(adapterOptions)
+        : fakeAdapter();
+      created.push(adapter);
+      return adapter;
     },
-    { token: harness.clients.rootToken, ...operationId === null ? {} : { operationId } },
+  });
+  const harness = actionHarness({ services: { devices, debugTools }, now });
+  const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
+  const dispatch = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
+    {
+      action,
+      params: { projectKey: PROJECT, ...params },
+      client: { kind: 'mcp', pid: 1 },
+    },
+    {
+      token: options.token ?? token,
+      ...options.operationId === undefined ? {} : { operationId: options.operationId },
+    },
   );
+  const call = (action, params = {}, options = {}) => {
+    const needGrant = params.grantRef === undefined && (action === 'debug.session'
+      ? params.action === 'open'
+      : action === 'debug.control' || action === 'debug.inspect');
+    return dispatch(action, needGrant && autoGrant ? { ...params, grantRef: grantsList[0]?.id ?? 'missing' } : params, options);
+  };
   return {
+    home,
+    env: resolvedEnv,
     devices,
-    debugOpenocd,
+    debugTools,
+    created,
     call,
+    dispatch,
     callShell: harness.callShell,
-    publicCall: harness.call,
-    dispatcher: harness.dispatcher,
-    clients: harness.clients,
   };
 }
 
-async function until(predicate, label, timeoutMs = 4_000) {
-  const started = Date.now();
-  while (!(await predicate())) {
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
-    await sleep(10);
-  }
-}
-
-function pidAlive(pid) {
+async function withHost(env, run) {
+  const root = tempHome();
+  let services = null;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code !== 'ESRCH';
+    services = createHostServices({
+      env,
+      dataDir: join(root, 'data'),
+      logsDir: join(root, 'logs'),
+      warn: () => {},
+    });
+    return await run(services);
+  } finally {
+    await services?.dispose?.();
   }
 }
 
-const connectResult = (port) => new Promise((resolve) => {
-  const socket = net.connect({ host: '127.0.0.1', port });
-  const timer = setTimeout(() => { socket.destroy(); resolve('timeout'); }, 1_000);
-  socket.once('connect', () => { clearTimeout(timer); socket.destroy(); resolve('open'); });
-  socket.once('error', (error) => { clearTimeout(timer); resolve(error?.code ?? 'error'); });
-});
-
-test('D4 debug.openocd: F7 壳能力声明；公开 41 动作、17 个 MCP 工具（含 v2.0 五工具）', () => {
-  const capability = DRIVER_REGISTRY.getCapability('debug.openocd');
-  assert.ok(capability !== null);
-  assert.equal(capability.action, null);
-  assert.deepEqual([...capability.entries], ['shell']);
-  assert.deepEqual({ ...capability.requires }, { humanTerminalInput: true });
-  assert.equal(capability.mcp, null);
-  assert.equal(capability.front, null);
+test('v1.3 清理：旧 D4 debug.openocd 壳能力与 debug-openocd 驱动已删除；公开 41/17 不变', () => {
+  assert.equal(DRIVER_REGISTRY.getCapability('debug.openocd'), null, '旧 D4 壳能力已删除');
+  assert.equal(DRIVERS.some((driver) => driver.id === 'debug-openocd'), false, '驱动清单不再含 debug-openocd');
+  const { dispatcher } = actionHarness();
+  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state'], '壳能力只剩只读设备投影');
   assert.equal(DRIVER_REGISTRY.actionRowFor('debug.openocd'), null);
   assert.equal(DRIVER_REGISTRY.mcpMapping().some((entry) => entry.capability === 'debug.openocd'), false);
-  assert.ok(DRIVERS.some((driver) => driver.id === 'debug-openocd'));
   assert.equal(ACTION_LIST.length, 41);
   assert.equal(TOOL_NAMES.length, 17);
-  assert.deepEqual(TOOL_NAMES.filter((name) => name.startsWith('debug_')), ['debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment']);
+  assert.deepEqual(TOOL_NAMES.filter((name) => name.startsWith('debug_')), [
+    'debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment',
+  ]);
 });
 
-test('D4 门禁：三条缺一不可；真实用户根/相对路径/与 sim 同开都拒绝', () => {
+test('v1.3 清理：旧 D4 模块文件已删除，调试门移入 debug-gate 且门禁规则保留', () => {
+  for (const relative of ['host/drivers/debug-openocd.js', 'host/debug-openocd-service.js']) {
+    assert.equal(existsSync(join(ROOT, relative)), false, `${relative} 必须已删除`);
+  }
+  assert.equal(DEBUG_OPENOCD_FLAG, 'SKYLIGHT_DEBUG_OPENOCD');
+  assert.equal(DEBUG_OPENOCD_PATH_ENV, 'SKYLIGHT_OPENOCD_PATH');
   assert.equal(debugOpenOcdEnabled({}), false);
   assert.equal(debugOpenOcdEnabled({ [DEBUG_OPENOCD_FLAG]: '1' }), false);
-  assert.equal(debugOpenOcdEnabled({ [DEBUG_OPENOCD_FLAG]: '1', SKYLIGHT_HOME: HOME }), false, '缺工具路径');
-  assert.equal(debugOpenOcdEnabled({ [DEBUG_OPENOCD_FLAG]: '1', SKYLIGHT_HOME: HOME, [DEBUG_OPENOCD_PATH_ENV]: 'relative/openocd.exe' }), false, '相对路径');
+  assert.equal(debugOpenOcdEnabled({ [DEBUG_OPENOCD_FLAG]: '1', SKYLIGHT_HOME: join(tmpdir(), 'skylight-gate') }), false, '缺工具路径');
+  assert.equal(debugOpenOcdEnabled({ [DEBUG_OPENOCD_FLAG]: '1', SKYLIGHT_HOME: join(tmpdir(), 'skylight-gate'), [DEBUG_OPENOCD_PATH_ENV]: 'relative/openocd.exe' }), false, '相对路径');
   assert.equal(debugOpenOcdEnabled({ [DEBUG_OPENOCD_FLAG]: '1', SKYLIGHT_HOME: homedir(), [DEBUG_OPENOCD_PATH_ENV]: process.execPath }), false, '真实用户根');
-  assert.equal(debugOpenOcdEnabled({ ...ENV, SKYLIGHT_DEBUG_SIM: '1' }), false, '与 sim 互斥');
-  assert.equal(debugOpenOcdEnabled(ENV), true);
+  assert.equal(debugOpenOcdEnabled({ ...gateEnv(), SKYLIGHT_DEBUG_SIM: '1' }), false, '保留与旧 sim 开关的互斥拒绝规则');
+  assert.equal(debugOpenOcdEnabled(gateEnv()), true);
   assert.match(debugOpenOcdGateProblem({}), /SKYLIGHT_DEBUG_OPENOCD/);
 });
 
-test('D4 默认关闭：stats 全 0、open 回 device/unsupported、不注册设备/不建适配器', async () => {
-  let created = 0;
-  const { debugOpenocd, call, devices } = makeHarness({
-    enabled: false,
-    factory: () => { created += 1; return null; },
+test('v1.3 清理：旧 D4 壳入口不可达——即使注入旧服务替身也不调起、不落审计/设备/进程', async () => {
+  const devices = createDeviceService({ now: () => T0 });
+  const rows = [];
+  let legacyCalls = 0;
+  const legacyService = {
+    async command() {
+      legacyCalls += 1;
+      return { ok: true, value: { source: 'openocd' } };
+    },
+    stats() {
+      return { enabled: true, processes: 1 };
+    },
+  };
+  const audit = { async recordBestEffort(row) { rows.push(row); return row; } };
+  const { callShell, call } = actionHarness({
+    services: { devices, debugOpenocd: legacyService, audit },
+    now: () => T0,
   });
-  const stats = await call({ command: 'stats' });
-  assert.equal(stats.ok, true);
-  assert.equal(stats.value.enabled, false);
-  for (const key of ['sessions', 'timers', 'listeners', 'processes', 'pending']) {
-    assert.equal(stats.value[key], 0, key);
-  }
-  const open = await call({ command: 'open' });
-  assert.equal(open.ok, false);
-  assert.equal(open.error.code, 'device/unsupported');
-  assert.equal(open.error.details.reason, 'debug-openocd-disabled');
-  assert.equal(created, 0, '默认关闭不得构造适配器');
+  const shell = await callShell('debug.openocd', { command: 'open', projectKey: PROJECT });
+  assert.equal(shell.ok, false);
+  assert.equal(shell.error.code, 'host/internal');
+  const pub = await call('debug.openocd', { command: 'open', projectKey: PROJECT });
+  assert.equal(pub.ok, false);
+  assert.equal(pub.error.code, 'host/internal');
+  assert.equal(legacyCalls, 0, '旧服务对象不能被旧入口动作面调起');
   assert.deepEqual(devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices, []);
-  await debugOpenocd.dispose();
+  assert.deepEqual(rows, []);
+});
 
-  // enabled:true 但没有三条门（例如缺工具路径）时仍然是 disabled，不能靠构造参数绕过。
-  let bypassCreated = 0;
-  const bypass = makeHarness({
+test('v1.3 清理：五工具动作不能经壳 /rpc 或公开动作进入，只保留 dispatchDebug 登记表', async () => {
+  const devices = createDeviceService({ now: () => T0 });
+  let toolCalls = 0;
+  const debugTools = {
+    command() {
+      toolCalls += 1;
+      return { ok: true, value: { source: 'openocd' } };
+    },
+  };
+  const { dispatcher, callShell, call } = actionHarness({ services: { devices, debugTools }, now: () => T0 });
+  for (const action of ['debug.session', 'debug.inspect', 'debug.control', 'debug.trace', 'debug.experiment']) {
+    const shell = await callShell(action, { projectKey: PROJECT, action: 'probes' });
+    assert.equal(shell.ok, false, action);
+    assert.equal(shell.error.code, 'host/internal', `${action} 不能经壳分派口调用`);
+    const pub = await call(action, { projectKey: PROJECT, action: 'probes' });
+    assert.equal(pub.ok, false, action);
+    assert.equal(pub.error.code, 'host/internal', `${action} 不在公开 41 动作里`);
+  }
+  assert.equal(toolCalls, 0);
+  assert.equal(dispatcher.debugActions().length, 5, '五工具动作面仍只供 /mcp dispatchDebug');
+  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state']);
+});
+
+test('v1.3 清理：组合根开启真实调试时只装配五工具，不创建旧 D4 服务', async () => {
+  const env = gateEnv();
+  await withHost(env, async (services) => {
+    assert.equal(services.debugOpenocd, undefined, '组合根不再创建旧 D4 服务');
+    assert.equal(services.debug, undefined);
+    assert.equal(services.debugTools.stats().enabled, true);
+    const stats = services.debugTools.stats();
+    for (const key of ['sessions', 'closedSessions', 'snapshots', 'traces', 'plans', 'experiments', 'activeTimers', 'subscriptions', 'requests']) {
+      assert.equal(stats[key], 0, key);
+    }
+  });
+});
+
+test('v1.3 清理：五工具关闭时已授权 MCP open 只回 unsupported，不启动适配器；旧壳入口仍不可达', async () => {
+  let created = 0;
+  const h = makeFiveHarness({
+    enabled: false,
+    adapterFactory: () => {
+      created += 1;
+      return fakeAdapter();
+    },
+  });
+  const probes = await h.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.startedOpenOcd, false);
+  assert.equal(probes.value.openedSerial, false);
+  const open = await h.call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, false);
+  assert.equal(open.error.code, 'unsupported');
+  assert.equal(open.error.details.reason, 'debug-disabled');
+  assert.equal(created, 0, '关闭态不构造适配器/进程');
+  const oldShell = await h.callShell('debug.openocd', { command: 'open', projectKey: PROJECT });
+  assert.equal(oldShell.ok, false);
+  assert.equal(oldShell.error.code, 'host/internal');
+  const oldSim = await h.callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-sim' });
+  assert.equal(oldSim.ok, false);
+  assert.equal(oldSim.error.code, 'host/internal');
+  await h.debugTools.dispose();
+});
+
+test('v1.3 清理：构造参数 enabled:true 不能绕过调试门，缺隔离根/工具路径仍禁用且零进程', async () => {
+  let created = 0;
+  const h = makeFiveHarness({
     enabled: true,
     env: {},
-    factory: () => { bypassCreated += 1; return null; },
+    grants: [defaultGrant()],
+    adapterFactory: () => {
+      created += 1;
+      return fakeAdapter();
+    },
   });
-  assert.equal(bypass.debugOpenocd.stats().enabled, false);
-  const bypassOpen = await bypass.call({ command: 'open' });
-  assert.equal(bypassOpen.ok, false);
-  assert.equal(bypassOpen.error.code, 'device/unsupported');
-  assert.equal(bypassOpen.error.details.reason, 'debug-openocd-disabled');
-  assert.equal(bypassCreated, 0, '门禁失败不得构造适配器');
-  await bypass.debugOpenocd.dispose();
+  assert.equal(h.debugTools.stats().enabled, false);
+  const open = await h.call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, false);
+  assert.equal(open.error.code, 'unsupported');
+  assert.equal(open.error.details.reason, 'debug-disabled');
+  assert.equal(created, 0);
+  assert.equal(h.debugTools.stats().sessions, 0);
+  await h.debugTools.dispose();
 });
 
-test('D4 open→state→run→read→close：真实身份/六轴/operation id/资源归零', async () => {
-  const { factory, created } = fakeFactory('normal');
-  const { debugOpenocd, call, callShell, devices } = makeHarness({ factory });
-  const open = await call({ command: 'open' }, 'op-d4-open-1');
+test('v1.3 清理：五工具开启态已授权 Agent 仍可 open→capture→inspect→close，窗口读到当前与历史证据', async () => {
+  const h = makeFiveHarness();
+  const open = await h.call('debug.session', OPEN_ARGS, { operationId: 'op-v13-open' });
   assert.equal(open.ok, true, JSON.stringify(open));
-  assert.equal(open.value.source, 'openocd');
-  assert.equal(open.value.simulated, false);
+  assert.equal(open.value.session.source, 'real');
+  assert.equal(open.value.session.simulated, false);
   assert.equal(open.value.target.mac, MAC);
-  assert.equal(open.value.target.deviceId, DEVICE);
-  assert.equal(open.value.target.endpointLocator, `usb-jtag://303A:1001/${MAC}`);
   assert.equal(open.value.target.dualCoreClaim, false);
-  assert.equal(open.value.target.cpu1Examination, 'failed');
-  assert.equal(open.value.target.serialRelation.unified, false, '调试端点与串口端点不合并');
-  assert.equal(open.value.endpoint.locator, `usb-jtag://303A:1001/${MAC}`);
-  assert.equal(open.value.device.binding, 'confirmed');
-  assert.equal(open.value.run.outcome, 'running');
-  assert.equal(open.value.summary.source, 'openocd');
-  assert.equal(open.value.summary.simulated, false);
-  assert.equal(open.value.summary.restartRequired, false);
-  for (const axis of ['interface', 'probe', 'target', 'cpu', 'occupancy']) {
-    assert.equal(open.value.device.axes[axis].source, 'openocd', `${axis} 必须标真实来源`);
-  }
-  assert.equal(open.value.device.axes.cpu.value, 'halted');
-  assert.equal(open.value.device.axes.occupancy.value, 'busy');
-  assert.equal(created.length, 1);
-  const pid = created[0].stats().pid;
-  const port = created[0].stats().tclPort;
-  assert.equal(created[0].stats().processes, 1);
-  assert.equal(await connectResult(port), 'open');
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const runId = open.value.session.runId;
+  const adapter = h.created[0];
 
-  const afterOpen = await call({ command: 'state', deviceId: DEVICE });
-  assert.equal(afterOpen.value.summary.command, null);
-  const feedbackOpen = (await callShell('devices.state', { deviceId: DEVICE })).value.recent.feedback;
-  assert.match(feedbackOpen.text, /op-d4-open-1/);
-  assert.match(feedbackOpen.text, /action=debug\.open/);
-  assert.match(feedbackOpen.text, /source=openocd/);
-  assert.ok(feedbackOpen.text.indexOf('op-d4-open-1') < 52, 'operation id 必须在 52ch 截断前可见');
+  const state = await h.call('debug.session', { action: 'state', sessionId, generation });
+  assert.equal(state.ok, true, JSON.stringify(state));
+  assert.equal(state.value.cores[0].core, 0);
+  assert.equal(state.value.cores[1].state, 'unknown');
 
-  const run = await call({ command: 'run', deviceId: DEVICE }, 'op-d4-run-1');
-  assert.equal(run.ok, true, JSON.stringify(run));
-  assert.equal(run.value.halted, true);
-  assert.equal(run.value.resumed, true);
-  assert.deepEqual(run.value.registers, { pc: '0x42015a2b', ps: '0x00060920', a1: '0x3fcdb1a0' });
-  assert.equal(run.value.operationId, 'op-d4-run-1');
-  assert.equal(run.value.deviceId, DEVICE);
-  assert.equal(run.value.device.axes.cpu.value, 'running');
-  assert.equal(run.value.device.axes.occupancy.value, 'busy');
+  const capture = await h.call('debug.control', {
+    action: 'capture', sessionId, generation, runId, requestId: 'cap-v13-1',
+    core: 0, include: [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }],
+  }, { operationId: 'op-v13-cap' });
+  assert.equal(capture.ok, true, JSON.stringify(capture));
+  assert.equal(capture.value.before, 'running');
+  assert.equal(capture.value.after, 'running');
+  assert.equal(capture.value.restore.status, 'resumed');
+  assert.ok(capture.value.snapshotId.startsWith('snap-'));
 
-  const state = await call({ command: 'state', deviceId: DEVICE });
-  assert.equal(state.value.summary.command.operationId, 'op-d4-run-1');
-  assert.equal(state.value.summary.command.state, 'succeeded');
-  assert.deepEqual(state.value.summary.progress, { step: 1, steps: 1, percent: 100 });
-  assert.equal(state.value.target.mac, MAC);
-  assert.equal(state.value.restartRequired, false);
-  const feedbackRun = (await callShell('devices.state', { deviceId: DEVICE })).value.recent.feedback;
-  assert.match(feedbackRun.text, /op-d4-run-1/);
-  assert.match(feedbackRun.text, /action=debug\.run/);
-  assert.match(feedbackRun.text, /phase=succeeded/);
-  assert.match(feedbackRun.text, /progress=1\/1/);
-  assert.match(feedbackRun.text, /source=openocd/);
+  const current = await h.callShell('devices.state', { deviceId: DEVICE });
+  const feedback = current.value.recent.feedback;
+  assert.equal(feedback.source, 'debug', '窗口只读同一份调试反馈');
+  assert.equal(feedback.operationId, 'op-v13-cap');
+  assert.equal(feedback.action, 'debug.control.capture');
+  assert.equal(feedback.phase, 'succeeded');
+  assert.equal(feedback.snapshotId, capture.value.snapshotId);
+  assert.equal(feedback.evidenceRef.kind, 'snapshot');
+  assert.equal(feedback.evidenceRef.snapshotId, capture.value.snapshotId);
+  assert.match(feedback.text, /source=real/);
 
-  const read = await call({ command: 'read', deviceId: DEVICE, cursor: 0 });
-  assert.deepEqual(read.value.entries.map((entry) => entry.phase), ['started', 'progress', 'succeeded']);
-  assert.deepEqual([...new Set(read.value.entries.map((entry) => entry.operationId))], ['op-d4-run-1']);
+  const commandsBeforeRead = adapter.stats().commands;
+  const inspect = await h.call('debug.inspect', {
+    action: 'read',
+    snapshotId: capture.value.snapshotId,
+    items: [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }],
+  }, { operationId: 'op-v13-inspect' });
+  assert.equal(inspect.ok, true, JSON.stringify(inspect));
+  assert.equal(inspect.value.source, 'snapshot');
+  assert.equal(inspect.value.items[0].status, 'ok');
+  assert.equal(inspect.value.items[0].values.pc, '0x42015a2b');
+  assert.equal(adapter.stats().commands, commandsBeforeRead, '历史快照读取不发硬件命令');
 
-  const close = await call({ command: 'close', deviceId: DEVICE }, 'op-d4-close-1');
+  const close = await h.call('debug.session', { action: 'close', sessionId, generation }, { operationId: 'op-v13-close' });
   assert.equal(close.ok, true, JSON.stringify(close));
   assert.equal(close.value.closed, true);
-  assert.equal(close.value.summary.state, 'closed');
-  assert.equal(close.value.summary.restartRequired, false);
-  assert.equal(close.value.targetState, 'unverified');
-  assert.equal(close.value.occupancy, 'idle');
-  const afterClose = (await callShell('devices.state', { deviceId: DEVICE })).value;
-  assert.equal(afterClose.axes.cpu.value, 'unknown');
-  assert.equal(afterClose.axes.cpu.unavailableReason, 'debug-closed');
-  assert.equal(afterClose.axes.occupancy.value, 'idle');
-  assert.match(afterClose.recent.feedback.text, /op-d4-run-1/, '关闭后既有摘要仍能看见最后一个 operation id');
-  await until(() => debugOpenocd.stats().processes === 0, 'adapter process released');
-  assert.deepEqual(
-    {
-      sessions: debugOpenocd.stats().sessions,
-      timers: debugOpenocd.stats().timers,
-      listeners: debugOpenocd.stats().listeners,
-      processes: debugOpenocd.stats().processes,
-      pending: debugOpenocd.stats().pending,
-    },
-    { sessions: 0, timers: 0, listeners: 0, processes: 0, pending: 0 },
-  );
-  await until(() => !pidAlive(pid), 'pid gone');
-  await until(async () => (await connectResult(port)) !== 'open', 'tcl listener gone');
-  const afterRun = await call({ command: 'run', deviceId: DEVICE }, 'op-d4-after-close');
-  assert.equal(afterRun.ok, false);
-  assert.equal(afterRun.error.code, 'session/closed');
-  await debugOpenocd.dispose();
+  assert.equal(close.value.cleanup.adapterClosed, true);
+  const afterClose = await h.callShell('devices.state', { deviceId: DEVICE });
+  assert.equal(afterClose.value.recent.feedback.source, 'debug', '关闭后窗口仍能读到已有证据');
+  assert.equal(afterClose.value.recent.feedback.action, 'debug.session.close');
+  const commandsBeforeHistory = adapter.stats().commands;
+  const history = await h.call('debug.inspect', {
+    action: 'read', snapshotId: capture.value.snapshotId,
+    items: [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }],
+  });
+  assert.equal(history.ok, true, JSON.stringify(history));
+  assert.equal(history.value.source, 'snapshot', '关闭后历史快照仍可按 id 回看');
+  assert.equal(history.value.items[0].values.pc, '0x42015a2b');
+  assert.equal(adapter.stats().commands, commandsBeforeHistory, '关闭后回看历史仍不发硬件命令');
+  assert.equal(adapter.stats().processes, 0, '关闭后自有进程归零');
+  await h.debugTools.dispose();
 });
 
-test('D4 probe 在途 close/cancel 两次：取消终态同一 operation id；resume 未确认时 occupancy 不写 idle', async () => {
-  const { factory, created } = fakeFactory('hang-resume');
-  const { debugOpenocd, call, callShell, devices } = makeHarness({ factory });
-  const open = await call({ command: 'open' }, 'op-d4-open-2');
-  assert.equal(open.ok, true, JSON.stringify(open));
-  const running = call({ command: 'run', deviceId: DEVICE }, 'op-d4-cancel-1');
-  await until(() => /\[fake\] cmd resume/.test(created[0].output().stderr), 'probe reached resume');
-  const state = await call({ command: 'state', deviceId: DEVICE });
-  assert.equal(state.value.summary.command.operationId, 'op-d4-cancel-1');
-  assert.equal(state.value.summary.command.state, 'running');
-  const first = await call({ command: 'cancel', deviceId: DEVICE, operationId: 'op-d4-cancel-1' }, 'op-d4-cancel-a');
-  assert.equal(first.value.cancel.cancelled, true);
-  assert.equal(first.value.cancel.operationId, 'op-d4-cancel-1');
-  const second = await call({ command: 'cancel', deviceId: DEVICE, operationId: 'op-d4-cancel-1' }, 'op-d4-cancel-b');
-  assert.equal(second.value.cancel.cancelled, true);
-  assert.equal(second.value.cancel.alreadyRequested, true);
-  const terminal = await running;
-  assert.equal(terminal.ok, false);
-  assert.equal(terminal.cancelled, true);
-  assert.equal(terminal.error.code, 'session/aborted');
-  assert.equal(terminal.error.details.operationId, 'op-d4-cancel-1');
-  const feedback = (await callShell('devices.state', { deviceId: DEVICE })).value.recent.feedback;
-  assert.match(feedback.text, /op-d4-cancel-1/);
-  assert.match(feedback.text, /phase=cancelled/);
-
-  const close = await call({ command: 'close', deviceId: DEVICE }, 'op-d4-close-2');
-  assert.equal(close.ok, true, JSON.stringify(close));
-  assert.equal(close.value.targetState, 'unknown', 'resume 未确认不能假装目标状态已知');
-  assert.equal(close.value.occupancy, 'unknown', '关闭不能宣布 idle');
-  const afterClose = (await callShell('devices.state', { deviceId: DEVICE })).value;
-  assert.equal(afterClose.axes.occupancy.value, 'unknown');
-  assert.equal(afterClose.axes.occupancy.unavailableReason, 'outcome-unknown');
-  assert.equal(debugOpenocd.stats().processes, 0);
-  assert.equal(debugOpenocd.stats().pending, 0);
-  await debugOpenocd.dispose();
-});
-
-test('D4 generation 不匹配：device/stale，且没有真的发 probe 命令', async () => {
-  const { factory } = fakeFactory('normal');
-  const { debugOpenocd, call } = makeHarness({ factory });
-  const open = await call({ command: 'open' });
-  assert.equal(open.ok, true);
-  const run = await call({ command: 'run', deviceId: DEVICE, generation: 99 }, 'op-d4-stale');
-  assert.equal(run.ok, false);
-  assert.equal(run.error.code, 'device/stale');
-  assert.equal(run.error.details.operationId, 'op-d4-stale');
-  const state = await call({ command: 'state', deviceId: DEVICE });
-  assert.equal(state.value.summary.command, null, '控制复核失败时没有会话命令');
-  assert.equal(state.value.summary.counters.commands, 0);
-  await call({ command: 'close', deviceId: DEVICE });
-  await debugOpenocd.dispose();
-});
-
-test('D4 adapterFactory 抛错/接口不完整：open 失败但设备记录不出现、stats 全 0', async () => {
-  const thrown = makeHarness({ factory: () => { throw new Error('factory exploded'); } });
-  const failed = await thrown.call({ command: 'open' }, 'op-d4-open-throw');
-  assert.equal(failed.ok, false);
-  assert.equal(failed.error.code, 'device/unsupported');
-  assert.equal(failed.error.details.reason, 'adapter-create-failed');
-  assert.equal(thrown.debugOpenocd.stats().sessions, 0);
-  assert.equal(thrown.debugOpenocd.stats().processes, 0);
-  assert.deepEqual(thrown.devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices, []);
-  await thrown.debugOpenocd.dispose();
-
-  const invalid = makeHarness({ factory: () => ({}) });
-  const rejected = await invalid.call({ command: 'open' });
-  assert.equal(rejected.ok, false);
-  assert.equal(rejected.error.code, 'device/unsupported');
-  assert.equal(rejected.error.details.reason, 'adapter-invalid');
-  assert.equal(invalid.debugOpenocd.stats().sessions, 0);
-  await invalid.debugOpenocd.dispose();
-});
-
-test('D4 关闭超时进入隔离态：isolated 摘要明确 restart-host，不写 idle、不再当 closed', async () => {
-  const hung = {
-    request({ method }) {
-      if (method === 'open') return Promise.resolve({ ok: true, value: { ...OPEN_VALUE } });
-      if (method === 'status') return Promise.resolve({ ok: true, value: { targets: [...OPEN_VALUE.targets], cpu0Reachable: true } });
-      return new Promise(() => {});
-    },
-    close() {
-      return new Promise(() => {});
-    },
-    stats() {
-      return { timers: 0, listeners: 0, processes: 0, pending: 1, targetStateUnknown: false };
-    },
-  };
-  const { debugOpenocd, call, devices } = makeHarness({ factory: () => hung, closeTimeoutMs: 60 });
-  const open = await call({ command: 'open' });
-  assert.equal(open.ok, true);
-  const closed = await call({ command: 'close', deviceId: DEVICE }, 'op-d4-close-isolated');
-  assert.equal(closed.ok, false);
-  assert.equal(closed.error.code, 'device/outcome-unknown');
-  assert.equal(closed.error.details.reason, 'close-timeout');
-  assert.equal(closed.error.details.restartRequired, true);
-  assert.equal(closed.error.details.recovery, 'restart-host');
-  const state = await call({ command: 'state', deviceId: DEVICE });
-  assert.equal(state.value.summary.state, 'isolated');
-  assert.equal(state.value.summary.restartRequired, true);
-  assert.equal(state.value.summary.recovery, 'restart-host');
-  assert.equal(state.value.device.axes.occupancy.value, 'unknown');
-  assert.equal(state.value.device.axes.occupancy.unavailableReason, 'close-timeout');
-  const run = await call({ command: 'run', deviceId: DEVICE }, 'op-d4-isolated-run');
-  assert.equal(run.ok, false);
-  assert.equal(run.error.code, 'device/outcome-unknown', '隔离态不能再当 closed');
-  assert.equal(run.error.details.restartRequired, true);
-  assert.equal(run.error.details.recovery, 'restart-host');
-  await debugOpenocd.dispose();
-});
-
-test('D4 审计只复用 runs.create；公开动作面/项目令牌都到不了 debug.openocd', async () => {
-  const rows = [];
-  const audit = { async recordBestEffort(row) { rows.push(row); return row; } };
-  const { factory } = fakeFactory('normal');
-  const { debugOpenocd, call, callShell, publicCall, clients } = makeHarness({ factory, audit });
-  const open = await call({ command: 'open' });
-  assert.equal(open.ok, true);
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].action, 'runs.create');
-  assert.equal(rows[0].sessionType, 'device');
-  assert.equal(rows[0].project, PROJECT);
-  assert.deepEqual(rows[0].details, { runId: open.value.run.runId, deviceId: DEVICE });
-
-  const projectToken = clients.register({ kind: 'cli', projectKey: PROJECT }).token;
-  const denied = await callShell('debug.openocd', { command: 'stats', projectKey: PROJECT }, { token: projectToken });
-  assert.equal(denied.ok, false);
-  assert.equal(denied.error.code, 'host/unauthorized');
-  const viaPublic = await publicCall('debug.openocd', { command: 'stats', projectKey: PROJECT });
-  assert.equal(viaPublic.ok, false);
-  assert.equal(viaPublic.error.code, 'host/internal');
-  await call({ command: 'close', deviceId: DEVICE });
-  await debugOpenocd.dispose();
-});
-
-test('D4 N7：no-connect-halt 时 cpu 不误写 running/halted，close 仍归零', async () => {
-  const { factory } = fakeFactory('no-connect-halt', {}, { connectionLogSettleMs: 100 });
-  const { debugOpenocd, call, callShell } = makeHarness({ factory });
-  const open = await call({ command: 'open' }, 'op-d4-no-halt');
-  assert.equal(open.ok, true, JSON.stringify(open));
-  assert.equal(open.value.target.haltedDuringConnect, false);
-  assert.equal(open.value.target.resetCause, null);
-  assert.equal(open.value.device.axes.cpu.value, 'unknown');
-  assert.equal(open.value.device.axes.cpu.unavailableReason, 'cpu-state-not-observed');
-  const state = (await callShell('devices.state', { deviceId: DEVICE })).value;
-  assert.equal(state.axes.cpu.value, 'unknown');
-  assert.equal(state.axes.target.value, 'reachable');
-  const close = await call({ command: 'close', deviceId: DEVICE });
-  assert.equal(close.ok, true);
-  assert.deepEqual(
-    {
-      sessions: debugOpenocd.stats().sessions,
-      timers: debugOpenocd.stats().timers,
-      listeners: debugOpenocd.stats().listeners,
-      processes: debugOpenocd.stats().processes,
-      pending: debugOpenocd.stats().pending,
-    },
-    { sessions: 0, timers: 0, listeners: 0, processes: 0, pending: 0 },
-  );
-  await debugOpenocd.dispose();
-});
-
-test('D4 N7：crash-on-open 不建会话/设备，进程回收且不进入 stranded', async () => {
-  const { factory } = fakeFactory('crash-on-open');
-  const { debugOpenocd, call, devices } = makeHarness({ factory });
-  const open = await call({ command: 'open' }, 'op-d4-crash');
-  assert.equal(open.ok, false);
-  assert.equal(open.error.code, 'device/outcome-unknown');
-  assert.ok(
-    ['tool-crashed', 'tcl-link-closed'].includes(open.error.details.reason),
-    `unexpected crash reason: ${open.error.details.reason}`,
-  );
-  assert.equal(open.error.details.operationId, 'op-d4-crash');
-  assert.equal(debugOpenocd.stats().sessions, 0);
-  assert.equal(debugOpenocd.stats().processes, 0);
-  assert.equal(debugOpenocd.stats().stranded, 0);
-  assert.deepEqual(devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices, []);
-  await debugOpenocd.dispose();
-});
-
-test('D4 N3：open 失败且清理失败时保留 stranded 记录，stats 不丢进程，后续 open 拒绝', async () => {
-  const strandedStub = {
-    request({ method }) {
-      if (method === 'open') {
-        return Promise.resolve({ ok: true, value: { ...OPEN_VALUE, mac: null, deviceId: null } });
-      }
-      return new Promise(() => {});
-    },
-    close() {
-      return Promise.resolve({ ok: false, reason: 'kill-failed' });
-    },
-    stats() {
-      return { timers: 0, listeners: 0, processes: 1, pending: 0, targetStateUnknown: false };
-    },
-  };
-  const { debugOpenocd, call } = makeHarness({ factory: () => strandedStub });
-  const open = await call({ command: 'open' }, 'op-d4-stranded');
-  assert.equal(open.ok, false);
-  assert.equal(open.error.code, 'device/outcome-unknown');
-  assert.equal(open.error.details.reason, 'open-failed-cleanup-failed');
-  assert.equal(open.error.details.restartRequired, true);
-  assert.equal(open.error.details.recovery, 'restart-host');
-  assert.equal(open.error.details.operationId, 'op-d4-stranded');
-  assert.equal(debugOpenocd.stats().stranded, 1);
-  assert.equal(debugOpenocd.stats().processes, 1, '清理失败仍在的进程不能从 stats 丢掉');
-  const second = await call({ command: 'open' }, 'op-d4-stranded-2');
-  assert.equal(second.ok, false);
-  assert.equal(second.error.code, 'device/busy');
-  assert.equal(second.error.details.reason, 'stranded-adapter');
-  assert.equal(second.error.details.restartRequired, true);
-  await debugOpenocd.dispose();
-});
-
-test('D4 错误码只用既有 device/* / session/* 前缀', async () => {
-  const { factory } = fakeFactory('no-examine', {}, { startupTimeoutMs: 300 });
-  const { debugOpenocd, call } = makeHarness({ factory });
-  const open = await call({ command: 'open' });
-  assert.equal(open.ok, false);
-  assert.ok(['device/', 'session/'].some((prefix) => open.error.code.startsWith(prefix)), open.error.code);
-  for (const result of [open]) {
-    assert.ok(!/^(host|ssh|flash|tool|logs|port|terminal)\//.test(result.error?.code ?? ''), result.error?.code);
+test('v1.3 清理：五工具开启态窗口/壳仍不能发起、控制或重试调试，只有 MCP dispatchDebug 可达', async () => {
+  const h = makeFiveHarness();
+  const env = { ...h.env };
+  const shellCalls = [
+    ['debug.session', { action: 'open', ...OPEN_ARGS }],
+    ['debug.control', { action: 'capture', sessionId: 's1', generation: 1, requestId: 'r1', core: 0 }],
+    ['debug.control', { action: 'resume', sessionId: 's1', generation: 1, requestId: 'r2', core: 0 }],
+    ['debug.openocd', { command: 'open', projectKey: PROJECT }],
+    ['sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-sim' }],
+  ];
+  for (const [action, params] of shellCalls) {
+    const denied = await h.callShell(action, params);
+    assert.equal(denied.ok, false, `${action} 必须被壳路径拒绝`);
+    assert.equal(denied.error.code, 'host/internal');
   }
-  await debugOpenocd.dispose();
+  assert.equal(h.created.length, 0, '窗口壳路径没有启动任何调试适配器/进程');
+  assert.equal(h.debugTools.stats().sessions, 0);
+  assert.ok(env.SKYLIGHT_DEBUG_OPENOCD === '1');
+});
+
+test('v1.3 清理：共享适配器已删除旧 D4 probe/status 方法，五工具 capture/state 方法保留', async () => {
+  let raw = null;
+  const h = makeFiveHarness({
+    adapterFactory: () => {
+      raw = fakeAdapter();
+      return raw;
+    },
+  });
+  const open = await h.call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  for (const method of ['probe', 'status']) {
+    const legacy = await raw.request({ id: `legacy-${method}`, operationId: `op-${method}`, method });
+    assert.equal(legacy.ok, false);
+    assert.equal(legacy.error.code, 'session/validation-failed');
+    assert.equal(legacy.error.details.reason, 'unknown-method');
+  }
+  const state = await raw.request({ id: 'state-1', operationId: 'op-state', method: 'state' });
+  assert.equal(state.ok, true, JSON.stringify(state));
+  assert.equal(state.value.cores[0].core, 0);
+  const close = await h.call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  await h.debugTools.dispose();
+});
+
+test('v1.3 清理：授权与拒绝规则保留——无授权 open/capture 在触碰适配器前拒绝', async () => {
+  let created = 0;
+  const connectOnly = {
+    id: 'g-connect-only',
+    projectKey: PROJECT,
+    deviceId: DEVICE,
+    actions: ['connect'],
+    impact: ['control'],
+    scope: 'device',
+    issuedAt: T0,
+    expiresAt: T0 + 60 * 60 * 1000,
+  };
+  const h = makeFiveHarness({
+    grants: [connectOnly],
+    autoGrant: false,
+    adapterFactory: () => {
+      created += 1;
+      return fakeAdapter();
+    },
+  });
+  const open = await h.call('debug.session', { ...OPEN_ARGS, grantRef: 'g-connect-only' });
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const adapter = h.created[0];
+  const before = adapter.stats().commands;
+  const capture = await h.call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'cap-no-grant', core: 0,
+    include: [{ kind: 'registers', names: ['pc'] }],
+  });
+  assert.equal(capture.ok, false);
+  assert.equal(capture.error.code, 'permission_denied');
+  assert.equal(capture.error.executed, false);
+  assert.equal(adapter.stats().commands, before, '未授权 capture 不触碰硬件');
+  await h.call('debug.session', { action: 'close', sessionId, generation });
+  await h.debugTools.dispose();
+
+  let createdWithoutGrant = 0;
+  const denied = makeFiveHarness({
+    grants: [],
+    autoGrant: false,
+    adapterFactory: () => {
+      createdWithoutGrant += 1;
+      return fakeAdapter();
+    },
+  });
+  const openDenied = await denied.call('debug.session', { ...OPEN_ARGS, grantRef: 'missing' });
+  assert.equal(openDenied.ok, false);
+  assert.equal(openDenied.error.code, 'permission_denied');
+  assert.equal(openDenied.error.executed, false);
+  assert.equal(createdWithoutGrant, 0, '无授权 open 不构造适配器');
+  assert.equal(denied.created.length, 0);
+  void created;
+  await denied.debugTools.dispose();
+});
+
+test('v1.3 清理：SKYLIGHT_DEBUG_SIM 互斥规则在五工具开启时仍生效，不产生旧入口回退', async () => {
+  const home = tempHome();
+  const env = { ...gateEnv(home), SKYLIGHT_DEBUG_SIM: '1' };
+  let created = 0;
+  const h = makeFiveHarness({
+    enabled: true,
+    env,
+    adapterFactory: () => {
+      created += 1;
+      return fakeAdapter();
+    },
+  });
+  assert.equal(h.debugTools.stats().enabled, false);
+  const open = await h.call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, false);
+  assert.equal(open.error.code, 'unsupported');
+  assert.equal(open.error.details.reason, 'debug-disabled');
+  assert.equal(created, 0);
+  const oldOpen = await h.callShell('debug.openocd', { command: 'open', projectKey: PROJECT });
+  assert.equal(oldOpen.ok, false);
+  assert.equal(oldOpen.error.code, 'host/internal');
+  await h.debugTools.dispose();
+});
+
+test('v1.3 清理：失效配置 SKYLIGHT_OPENOCD_PREFIX_ARGS 与旧调试服务装配不再出现在产品代码', () => {
+  const banned = ['SKYLIGHT_OPENOCD_PREFIX_ARGS', 'createOpenOcdDebugService', 'debug-openocd-service', 'debug-service.js'];
+  const files = [];
+  const walk = (relative) => {
+    for (const entry of readdirSync(join(ROOT, relative), { withFileTypes: true })) {
+      if (entry.name === 'vendor') continue;
+      const child = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) walk(child);
+      else if (/\.(?:js|mjs)$/.test(entry.name)) files.push(child);
+    }
+  };
+  for (const dir of ['host', 'app', 'mcp', 'shell', 'client-src']) walk(dir);
+  const offenders = [];
+  for (const file of files) {
+    const text = readFileSync(join(ROOT, file), 'utf8');
+    for (const name of banned) {
+      if (text.includes(name)) offenders.push(`${file}: ${name}`);
+    }
+  }
+  assert.deepEqual(offenders, [], `产品代码不得重新出现旧 D4 配置/服务：${offenders.join(', ')}`);
 });

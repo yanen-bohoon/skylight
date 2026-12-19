@@ -1,5 +1,8 @@
 /**
- * D4 真实 OpenOCD 适配器（Phase A：只接假工具，不接板）。
+ * 真实 OpenOCD 适配器（五工具共享；Phase A 只接假工具，不接板）。
+ *
+ * v1.3 起旧 D4 壳入口的 `probe`/`status` 专用方法已删除；五工具只经 `open`/`state`/
+ * `capture`/`live-read`/`halt`/`resume`/`step`/`reset`/断点/观察点这些共享方法调用。
  *
  * 这一层只做"进程 + 本机 Tcl 控制口"的 I/O 边界，不解释设备模型：
  * - 参数用数组传给 `spawn`，不经 shell 拼接；`gdb_port`/`telnet_port` 显式 disabled，
@@ -1165,18 +1168,6 @@ export function createOpenOcdAdapter({
     };
   }
 
-  async function statusImpl({ operationId, signal, timeoutMs }) {
-    const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
-    if (targets.ok !== true) return targets;
-    const list = parseTargetsOutput(targets.value).names;
-    if (!list.includes(DEBUG_OPENOCD_CPU0)) {
-      return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
-        details: { reason: 'cpu0-target-missing', targets: list },
-      });
-    }
-    return { ok: true, value: { targets: list, cpu0Reachable: true } };
-  }
-
   /** 选中 CPU0：真实 OpenOCD 的默认 target 可能是 cpu1，halt/reg/read_memory 都作用于当前 target。 */
   async function selectCpu0({ operationId, signal, timeoutMs }) {
     const selected = await sendCommand(`targets ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
@@ -2020,73 +2011,6 @@ export function createOpenOcdAdapter({
     };
   }
 
-  async function probeImpl({ operationId, signal, timeoutMs }) {
-    const selected = await sendCommand(`targets ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
-    if (selected.ok !== true) return selected;
-    const halt = await sendCommand('halt', { operationId, signal, timeoutMs });
-    if (halt.ok !== true) return halt;
-    let halted = true;
-    let firstError = null;
-    const registers = {};
-    for (const name of ['pc', 'ps', 'a1']) {
-      const reply = await sendCommand(`reg ${name}`, { operationId, signal, timeoutMs });
-      if (reply.ok !== true) {
-        if (firstError === null) firstError = reply;
-        continue;
-      }
-      const parsed = parseRegister(reply.value, name);
-      if (parsed === null) {
-        if (firstError === null) {
-          firstError = failure('device/outcome-unknown', `OpenOCD 返回的 ${name} 无法解析`, {
-            details: { reason: 'register-malformed', register: name, raw: String(reply.value ?? '').slice(0, 128) },
-          });
-        }
-        continue;
-      }
-      registers[name] = parsed.value;
-    }
-    let resumed = false;
-    if (halted) {
-      // 取消/断链后仍要尝试恢复：CPU 是我们 halt 的，不能静默留在暂停态。
-      const resume = await sendCommand('resume', {
-        operationId,
-        signal: signal?.aborted === true ? null : signal,
-        timeoutMs: signal?.aborted === true
-          ? Math.min(1_000, requestTimeoutMs)
-          : Math.max(500, Math.min(timeoutMs ?? requestTimeoutMs, requestTimeoutMs)),
-      });
-      resumed = resume.ok === true;
-      if (!resumed && firstError === null) {
-        firstError = resume.ok === false
-          ? resume
-          : failure('device/outcome-unknown', 'OpenOCD resume 未确认', { details: { reason: 'resume-unconfirmed' } });
-      }
-      if (!resumed) targetStateUnknown = true;
-    }
-    const summary = {
-      target: DEBUG_OPENOCD_CPU0,
-      halted: true,
-      resumed,
-      registers: { ...registers },
-      cpu1Examination: evidence.cpu1Examination,
-      resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
-      haltedDuringConnect: evidence.haltedDuringConnect,
-      haltedPc: evidence.haltedPc,
-      targetStateUnknown,
-      ...typeof operationId === 'string' ? { operationId } : {},
-    };
-    if (firstError !== null) {
-      return {
-        ...firstError,
-        error: {
-          ...firstError.error,
-          details: { ...(firstError.error?.details ?? {}), ...summary },
-        },
-      };
-    }
-    return { ok: true, value: summary };
-  }
-
   async function closeImpl() {
     closing = true;
     if (pending !== null) {
@@ -2156,7 +2080,7 @@ export function createOpenOcdAdapter({
       ? operationId
       : typeof id === 'string' && id !== '' ? id : undefined;
     const METHODS = [
-      'open', 'status', 'state', 'probe', 'capture', 'live-read', 'halt', 'resume',
+      'open', 'state', 'capture', 'live-read', 'halt', 'resume',
       'step', 'reset', 'breakpoint-set', 'breakpoint-remove', 'watchpoint-set', 'watchpoint-remove',
     ];
     if (!METHODS.includes(name)) {
@@ -2175,7 +2099,6 @@ export function createOpenOcdAdapter({
       if (!opened) {
         return failure('device/unsupported', 'OpenOCD 会话尚未打开', { details: { reason: 'session-not-open' } });
       }
-      if (name === 'status') return statusImpl({ operationId: operationIdOf, signal, timeoutMs });
       if (name === 'state') return stateImpl({ operationId: operationIdOf, signal, timeoutMs });
       if (name === 'capture') return captureImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'live-read') return liveReadImpl({ operationId: operationIdOf, signal, timeoutMs, params });
@@ -2186,8 +2109,7 @@ export function createOpenOcdAdapter({
       if (name === 'breakpoint-set') return breakpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'breakpoint-remove') return breakpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'watchpoint-set') return watchpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      if (name === 'watchpoint-remove') return watchpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      return probeImpl({ operationId: operationIdOf, signal, timeoutMs });
+      return watchpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
     });
   }
 

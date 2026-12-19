@@ -706,6 +706,11 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开动作与既有壳能力），五工具只经
 `/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。
 
+v1.3（item 131）存量清理：旧 D1 `sim.debug` / D4 `debug.openocd` 壳能力、驱动与专用服务已删除；
+`/rpc` 壳能力只剩只读 `devices.list` / `devices.state`，五工具关闭时也不会回退旧入口。窗口不发起/
+控制/重试/代发调试，只消费已有证据（`devices.state.recent.feedback` 与日志/历史查看）；串口发送、
+SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机分工见 `docs/ARCHITECTURE.md` 评审规则。
+
 ### 整改 R1（2026-12-19，仅离线修复与离线验证）
 
 - **S1 连接授权与探针选择**：`open` 现在必须先有覆盖 `action:"connect"`、`impact:"control"` 的有效

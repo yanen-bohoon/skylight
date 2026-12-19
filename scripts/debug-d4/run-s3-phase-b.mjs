@@ -27,7 +27,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
-import { debugOpenOcdGateProblem } from '../../host/debug-openocd-service.js';
+import { debugOpenOcdGateProblem } from '../../host/debug-gate.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const rawArgs = process.argv.slice(2);

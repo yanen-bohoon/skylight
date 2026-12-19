@@ -1,9 +1,9 @@
 /**
- * 调试开发门的共用判定（D1 模拟 / D4 真实 OpenOCD）。
+ * 调试开发门的共用判定（v2.0 真实 OpenOCD 调试 / 五工具共用；v1.3 起旧 D1/D4 壳入口已删除）。
  *
- * 为什么单独一份：两个入口此前各自只校验 `SKYLIGHT_HOME` 非空，评审残余要求
- * "至少拒绝真实用户数据根"。把"隔离根"的判据收在一处，避免两边漂移；本模块只读
- * env/路径，不建目录、不碰进程，默认关闭时不产生任何运行时资源。
+ * 为什么单独一份：门禁此前由多个入口各自校验，评审残余要求"至少拒绝真实用户数据根"。
+ * 把"隔离根"的判据收在一处，避免漂移；本模块只读 env/路径，不建目录、不碰进程，
+ * 默认关闭时不产生任何运行时资源。
  *
  * L0/L1 边界：只用 Node 内置的 `os`/`path`，不 import 任何 host 模块。
  */
@@ -74,6 +74,32 @@ export function debugGateProblem({ env = process.env, flag, home = env?.SKYLIGHT
     if (typeof value !== 'string' || value.trim() === '') return `${name} 必须显式设置`;
   }
   return null;
+}
+
+/** 真实 OpenOCD 调试门（v2.0 五工具与历史 D4 共用；v1.3 只保留五工具调用方）。 */
+export const DEBUG_OPENOCD_FLAG = 'SKYLIGHT_DEBUG_OPENOCD';
+export const DEBUG_OPENOCD_PATH_ENV = 'SKYLIGHT_OPENOCD_PATH';
+
+/** 门禁原因：`null` 才是启用。UI/证据可以把它原样写出来，不靠猜。 */
+export function debugOpenOcdGateProblem(env = process.env) {
+  const base = debugGateProblem({
+    env,
+    flag: DEBUG_OPENOCD_FLAG,
+    extra: [[DEBUG_OPENOCD_PATH_ENV, env?.[DEBUG_OPENOCD_PATH_ENV]]],
+  });
+  if (base !== null) return base;
+  if (!isAbsolute(env[DEBUG_OPENOCD_PATH_ENV].trim())) {
+    return `${DEBUG_OPENOCD_PATH_ENV} 必须是绝对路径`;
+  }
+  // 旧 D1 开关已不再启用任何入口；保留这条拒绝规则，避免旧配置同时打开两条调试路径。
+  if (env.SKYLIGHT_DEBUG_SIM === '1') {
+    return 'SKYLIGHT_DEBUG_SIM 与 SKYLIGHT_DEBUG_OPENOCD 不能同时启用';
+  }
+  return null;
+}
+
+export function debugOpenOcdEnabled(env = process.env) {
+  return debugOpenOcdGateProblem(env) === null;
 }
 
 export { textOf };

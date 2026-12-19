@@ -16,8 +16,6 @@ import { assembleDriverRegistry } from './driver-contract.js';
 import { serialPortCatalogDriver } from './drivers/serial-port-catalog.js';
 import { demoProbeDriver } from './drivers/demo-probe.js';
 import { deviceProjectionDriver } from './drivers/device-projection.js';
-import { debugSimDriver } from './drivers/debug-sim.js';
-import { debugOpenOcdDriver } from './drivers/debug-openocd.js';
 
 /** 参与 Host 装配的驱动。新增驱动只在这里加一行（测试/生成文件另列）。 */
 export const DRIVERS = Object.freeze([
@@ -25,10 +23,7 @@ export const DRIVERS = Object.freeze([
   demoProbeDriver,
   // 阶段 4：devices.list / devices.state 的壳只读入口（action: null，entries: ['shell']）。
   deviceProjectionDriver,
-  // D1：模拟调试会话（action: null，entries: ['shell']，默认关闭；不开公开动作/MCP）。
-  debugSimDriver,
-  // D4：真实 OpenOCD 会话（同样壳专用、默认关闭；与模拟互斥选择）。
-  debugOpenOcdDriver,
+  // v1.3 起旧 D1 sim.debug / D4 debug.openocd 壳能力已删除；真实调试只经 v2.0 五工具。
 ]);
 
 export const DRIVER_REGISTRY = assembleDriverRegistry({

@@ -71,7 +71,7 @@ test('device reads: 不进公开 41、不走 dispatchInternal，只经壳专用�
   assert.equal(ACTION_LIST.length, 41, '公开动作仍是 41 个');
   assert.equal(dispatcher.actions().length, 41);
   assert.deepEqual(dispatcher.internalActions(), ['runs.create', 'runs.evidence']);
-  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'sim.debug', 'debug.openocd'], 'D1/D4 只多了默认关闭的调试能力');
+  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state'], 'v1.3 起壳能力只剩只读设备投影；旧 D1/D4 调试入口已删除');
 
   const viaPublic = await call('devices.list', {});
   assert.equal(viaPublic.ok, false);

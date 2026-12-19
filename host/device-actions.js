@@ -374,11 +374,11 @@ function serialSessionsOf(ctx, endpoints) {
  * 不生成第二条真相。
  */
 export function recentProjectionOf(ctx, view) {
-  // D1/D4 隔离开发入口：调试会话把最近一条 operation id/动作/阶段/进度压成一行 feedback，
-  // 复用既有 `recent.feedback` 字段与窗口摘要；不是第二套日志/新 DOM。两个后端按
-  // "有会话才返回" 的约定各自判断，模拟与真实不会同时命中同一块设备。
-  for (const debug of [ctx?.services?.debug, ctx?.services?.debugOpenocd, ctx?.services?.debugTools]) {
-    if (debug === null || debug === undefined || typeof debug.feedbackFor !== 'function') continue;
+  // 五工具调试服务把最近一条 operation id/动作/阶段/进度压成一行 feedback，复用既有
+  // `recent.feedback` 字段与窗口摘要；不是第二套日志/新 DOM。窗口只消费已有证据，
+  // 不发起/控制/重试调试；旧 D1/D4 壳入口的 feedback 已随 v1.3 清理删除。
+  const debug = ctx?.services?.debugTools;
+  if (debug !== null && debug !== undefined && typeof debug.feedbackFor === 'function') {
     try {
       const feedback = debug.feedbackFor({
         projectKey: view?.projectKey,

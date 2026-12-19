@@ -1,407 +1,285 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { actionHarness } from './action-harness.mjs';
 import { createDeviceService } from '../host/device-service.js';
-import { createDebugService, debugSimEnabled } from '../host/debug-service.js';
 import { DRIVER_REGISTRY, DRIVERS } from '../host/driver-catalog.js';
 import { ACTION_LIST } from '../host/protocol.js';
 import { TOOL_NAMES } from '../host/mcp-face.js';
+import { recentProjectionOf } from '../host/device-actions.js';
+import {
+  debugGateProblem,
+  debugOpenOcdEnabled,
+  isolatedDebugHomeProblem,
+} from '../host/debug-gate.js';
+import { createHostServices } from '../app/services.mjs';
 
 /**
- * D1：模拟调试能力（F7 shell-only，默认关闭）+ DebugService 的绑定/代次/取消/关闭。
- * 走真分派器与真 DeviceService，只把模拟调试服务当被测对象；不启动 Host/窗口。
+ * v1.3 item 131：旧 D1 sim.debug 壳入口清理后的防回归。
+ *
+ * 这些用例替换原先只验证“旧入口能工作”的 D1 测试：现在只允许 v2.0 五工具经 MCP
+ * 发起真实调试；窗口/壳只能读设备投影与已有证据。仍走真分派器、真 DeviceService、
+ * 真组合根；不启动 Host/窗口/真实工具。
  */
 
 const T0 = 1_760_000_000_000;
 const PROJECT = 'project-a';
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
-const until = async (predicate, label, timeoutMs = 3000) => {
-  const started = Date.now();
-  while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
-    await new Promise((resolve) => setTimeout(resolve, 2));
+async function withHost(env, run) {
+  const root = await mkdtemp(join(tmpdir(), 'skylight-v13-debug-sim-'));
+  let services = null;
+  try {
+    services = createHostServices({
+      env,
+      dataDir: join(root, 'data'),
+      logsDir: join(root, 'logs'),
+      warn: () => {},
+    });
+    return await run(services);
+  } finally {
+    await services?.dispose?.();
+    await rm(root, { recursive: true, force: true });
   }
-};
-
-function makeHarness({
-  enabled = true,
-  devices = null,
-  audit = null,
-  now = () => T0,
-  adapterFactory = null,
-  closeTimeoutMs = undefined,
-} = {}) {
-  const deviceService = devices ?? createDeviceService({ now });
-  const debug = createDebugService({
-    enabled,
-    devices: deviceService,
-    audit,
-    now,
-    adapterFactory,
-    ...closeTimeoutMs === undefined ? {} : { closeTimeoutMs },
-  });
-  const harness = actionHarness({ services: { devices: deviceService, debug }, now });
-  return { devices: deviceService, debug, ...harness };
 }
 
-test('D1 sim.debug: F7 壳能力声明；公开 41 动作、17 个 MCP 工具（含 v2.0 五工具）', () => {
-  const capability = DRIVER_REGISTRY.getCapability('sim.debug');
-  assert.ok(capability !== null, 'sim.debug 必须经 F7 契约注册');
-  assert.equal(capability.action, null, '不占公开动作');
-  assert.deepEqual([...capability.entries], ['shell'], '只有壳入口');
-  assert.deepEqual({ ...capability.requires }, { humanTerminalInput: true }, 'root + shell 才可达');
-  assert.equal(capability.mcp, null, '不新增 MCP 工具');
-  assert.equal(capability.front, null, '不改前端调用面');
-  assert.equal(DRIVER_REGISTRY.actionRowFor('sim.debug'), null, '动作面没有它');
+function sourceFilesOf(dir) {
+  const out = [];
+  const walk = (relative) => {
+    for (const entry of readdirSync(join(ROOT, relative), { withFileTypes: true })) {
+      if (entry.name === 'vendor') continue;
+      const child = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) walk(child);
+      else if (/\.(?:js|mjs|html)$/.test(entry.name)) out.push(child);
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+test('v1.3 清理：旧 D1 sim.debug 壳能力与 debug-sim 驱动已删除，公开面不变', () => {
+  assert.equal(DRIVER_REGISTRY.getCapability('sim.debug'), null, '旧 D1 壳能力已删除');
+  assert.equal(DRIVERS.some((driver) => driver.id === 'debug-sim'), false, '驱动清单不再含 debug-sim');
+  const { dispatcher } = actionHarness();
+  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state'], '壳能力只剩只读设备投影');
+  assert.equal(DRIVER_REGISTRY.actionRowFor('sim.debug'), null, '动作面没有旧入口');
   assert.equal(DRIVER_REGISTRY.mcpMapping().some((entry) => entry.capability === 'sim.debug'), false);
-  assert.ok(DRIVERS.some((driver) => driver.id === 'debug-sim'));
   assert.equal(ACTION_LIST.length, 41);
   assert.equal(TOOL_NAMES.length, 17);
-  assert.deepEqual(TOOL_NAMES.filter((name) => name.startsWith('debug_')), ['debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment']);
+  assert.deepEqual(TOOL_NAMES.filter((name) => name.startsWith('debug_')), [
+    'debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment',
+  ]);
 });
 
-test('D1 sim.debug: 默认关闭时只回既有 device/unsupported，不建会话/计时器/设备', async () => {
-  const isolatedHome = join(tmpdir(), 'skylight-debug-gate');
-  assert.equal(debugSimEnabled({}), false);
-  assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1' }), false, '没有隔离 SKYLIGHT_HOME 不启用');
-  assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: isolatedHome }), true);
-  assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: homedir() }), false, '真实用户根不启用');
-  assert.equal(debugSimEnabled({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: 'relative/home' }), false, '相对路径不启用');
+test('v1.3 清理：旧 D1 模块文件已删除，组合根不再创建 debug/debugOpenocd', async () => {
+  for (const relative of ['host/drivers/debug-sim.js', 'host/debug-service.js', 'host/debug-sim-adapter.js']) {
+    assert.equal(existsSync(join(ROOT, relative)), false, `${relative} 必须已删除`);
+  }
+  const isolated = join(tmpdir(), 'skylight-debug-gate');
+  await withHost({ SKYLIGHT_DEBUG_SIM: '1', SKYLIGHT_HOME: isolated }, async (services) => {
+    assert.equal(services.debug, undefined, '组合根不再暴露旧 debug 服务');
+    assert.equal(services.debugOpenocd, undefined, '组合根不再暴露旧 debugOpenocd 服务');
+    assert.equal(typeof services.debugTools, 'object', '五工具服务仍装配');
+    assert.equal(services.debugTools.stats().enabled, false, '旧 sim 开关不能启用真实调试');
+    assert.equal(services.debugTools.stats().sessions, 0);
+    assert.equal(services.debugTools.stats().activeTimers, 0);
+    assert.equal(services.debugTools.stats().subscriptions, 0);
+  });
+});
 
+test('v1.3 清理：sim.debug 壳入口不可达，root shell 调用只回 host/internal 且零副作用', async () => {
   const devices = createDeviceService({ now: () => T0 });
-  const debug = createDebugService({ enabled: false, devices, now: () => T0 });
-  const { callShell } = actionHarness({ services: { devices, debug }, now: () => T0 });
-  const probe = await callShell('sim.debug', { command: 'probe', projectKey: PROJECT });
-  assert.equal(probe.ok, false);
-  assert.equal(probe.error.code, 'device/unsupported');
-  assert.equal(probe.error.details.reason, 'debug-sim-disabled');
-  const open = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-sim' });
-  assert.equal(open.ok, false);
-  assert.equal(open.error.code, 'device/unsupported');
-  assert.deepEqual(debug.stats(), {
-    enabled: false, sessions: 0, totalSessions: 0, timers: 0, listeners: 0, processes: 0, pending: 0,
-  });
-  assert.deepEqual(devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices, [], '没有创建模拟设备');
-  await debug.dispose();
-});
+  const rows = [];
+  const audit = { async recordBestEffort(row) { rows.push(row); return row; } };
+  const { callShell, call } = actionHarness({ services: { devices, audit }, now: () => T0 });
 
-test('D1 sim.debug: 壳入口可 open/run/cancel/close；同一 operation id 出现在进度、取消与摘要', async () => {
-  const { devices, debug, callShell, dispatcher, clients } = makeHarness();
-  const open = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-sim' });
-  assert.equal(open.ok, true);
-  assert.equal(open.value.simulated, true);
-  assert.equal(open.value.summary.sessionId, 'sim-debug-1');
-  assert.equal(open.value.summary.endpointId, 'sim-probe:board-sim');
-  assert.equal(open.value.endpoint.generation, 1);
-  assert.equal(open.value.device.binding, 'confirmed');
-  assert.equal(open.value.run.outcome, 'running');
-
-  // 六轴观测写进既有设备摘要，来源明确是模拟。
-  const axes = open.value.device.axes;
-  for (const axis of ['interface', 'probe', 'target', 'cpu', 'occupancy']) {
-    assert.equal(axes[axis].source, 'sim:debug', `${axis} 必须标模拟来源`);
+  for (const command of ['probe', 'open', 'stats']) {
+    const result = await callShell('sim.debug', {
+      command, projectKey: PROJECT, ...command === 'open' ? { deviceId: 'board-sim' } : {},
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'host/internal', `${command} 不能经壳入口到达`);
   }
-  assert.equal(axes.probe.value, 'available');
-  assert.equal(axes.target.value, 'reachable');
-  assert.equal(axes.cpu.value, 'running');
-
-  // 先用一条长命令占住会话，再取消：run 的终态必须带同一个操作号。
-  const running = dispatcher.dispatchShell(
-    { action: 'sim.debug', params: { command: 'run', projectKey: PROJECT, deviceId: 'board-sim', steps: 20, intervalMs: 25 }, client: { kind: 'shell', pid: 1 } },
-    { token: clients.rootToken, operationId: 'op-d1-run-1' },
-  );
-  await until(() => dispatcher.operationStats().active === 1, 'run operation active');
-  let state = null;
-  const progressStarted = Date.now();
-  while (Date.now() - progressStarted < 3000) {
-    state = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-sim' });
-    if (state.ok === true && state.value.summary.command?.operationId === 'op-d1-run-1'
-      && state.value.summary.progress?.step >= 1) break;
-    await new Promise((resolve) => setTimeout(resolve, 2));
-  }
-  assert.equal(state?.ok, true);
-  assert.equal(state.value.summary.command?.operationId, 'op-d1-run-1');
-  assert.equal(state.value.summary.simulated, true);
-  const cancel = await callShell('sim.debug', { command: 'cancel', projectKey: PROJECT, deviceId: 'board-sim' });
-  assert.equal(cancel.ok, true);
-  assert.equal(cancel.value.cancel.cancelled, true);
-  assert.equal(cancel.value.cancel.operationId, 'op-d1-run-1');
-
-  const result = await running;
-  assert.equal(result.ok, false);
-  assert.equal(result.cancelled, true);
-  assert.equal(result.error.code, 'session/aborted');
-  assert.equal(result.error.details.operationId, 'op-d1-run-1');
-  assert.deepEqual(dispatcher.operationStats(), { active: 0, retained: 1, timers: 0, listeners: 0 });
-
-  const read = await callShell('sim.debug', { command: 'read', projectKey: PROJECT, deviceId: 'board-sim', cursor: 0 });
-  assert.equal(read.ok, true);
-  assert.ok(read.value.entries.some((entry) => entry.operationId === 'op-d1-run-1'));
-  assert.ok(read.value.entries.some((entry) => entry.phase === 'cancel-requested'));
-
-  const closed = await callShell('sim.debug', { command: 'close', projectKey: PROJECT, deviceId: 'board-sim' });
-  assert.equal(closed.ok, true);
-  assert.equal(closed.value.closed, true);
-  assert.equal(closed.value.summary.state, 'closed');
-  assert.equal(closed.value.summary.simulated, true);
-  assert.deepEqual(debug.stats(), {
-    enabled: true, sessions: 0, totalSessions: 1, timers: 0, listeners: 0, processes: 0, pending: 0,
-  });
-  const runEvidence = devices.runsEvidence({ scope: { level: 'project', projectKey: PROJECT }, runId: open.value.run.runId });
-  assert.equal(runEvidence.run.outcome, 'stopped', '关闭会话时 Run 收尾，不留下永远 running 的记录');
-  // 关闭后同一设备再开命令按既有 session/closed 拒绝，不偷偷重开。
-  const after = await callShell('sim.debug', { command: 'run', projectKey: PROJECT, deviceId: 'board-sim', steps: 1 });
-  assert.equal(after.ok, false);
-  assert.equal(after.error.code, 'session/closed');
-  const afterState = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-sim' });
-  assert.equal(afterState.ok, true);
-  assert.equal(afterState.value.summary.state, 'closed');
-  assert.equal(afterState.value.device.axes.occupancy.value, 'idle');
-  assert.equal(afterState.value.device.axes.occupancy.source, 'sim:debug');
-  await debug.dispose();
+  const viaPublic = await call('sim.debug', { command: 'probe', projectKey: PROJECT });
+  assert.equal(viaPublic.ok, false);
+  assert.equal(viaPublic.error.code, 'host/internal');
+  assert.deepEqual(devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices, [], '不创建模拟设备');
+  assert.deepEqual(rows, [], '不落任何审计行');
 });
 
-test('D1 sim.debug: 调用方期限到点走统一 timeout 终态，计时器/监听归零', async () => {
-  const { debug, callShell, dispatcher, clients } = makeHarness();
-  await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-deadline' });
-  const result = await dispatcher.dispatchShell(
-    { action: 'sim.debug', params: { command: 'run', projectKey: PROJECT, deviceId: 'board-deadline', steps: 8, intervalMs: 100 }, client: { kind: 'shell', pid: 1 } },
-    { token: clients.rootToken, operationId: 'op-d1-deadline', deadlineAt: T0 + 60 },
-  );
-  assert.equal(result.ok, false);
-  assert.equal(result.timeout, true);
-  assert.equal(result.error.code, 'session/aborted');
-  assert.equal(result.error.details.reason, 'deadline');
-  assert.equal(result.error.details.operationId, 'op-d1-deadline');
-  assert.deepEqual(dispatcher.operationStats(), { active: 0, retained: 1, timers: 0, listeners: 0 });
-  const closed = await callShell('sim.debug', { command: 'close', projectKey: PROJECT, deviceId: 'board-deadline' });
-  assert.equal(closed.value.summary.state, 'closed');
-  assert.deepEqual(debug.stats(), {
-    enabled: true, sessions: 0, totalSessions: 1, timers: 0, listeners: 0, processes: 0, pending: 0,
-  });
-  await debug.dispose();
-});
-
-test('D1 sim.debug: 壳专属入口——项目令牌/MCP/公开动作都到不了', async () => {
-  const { debug, callShell, call, clients } = makeHarness();
+test('v1.3 清理：sim.debug 的项目令牌/MCP/契约 invoke 路径都不存在', async () => {
+  const devices = createDeviceService({ now: () => T0 });
+  const { callShell, call, clients } = actionHarness({ services: { devices }, now: () => T0 });
   const projectToken = clients.register({ kind: 'cli', projectKey: PROJECT }).token;
   const denied = await callShell('sim.debug', { command: 'probe', projectKey: PROJECT }, { token: projectToken });
   assert.equal(denied.ok, false);
-  assert.equal(denied.error.code, 'host/unauthorized');
-
+  assert.equal(denied.error.code, 'host/internal');
   const publicCall = await call('sim.debug', { command: 'probe', projectKey: PROJECT });
   assert.equal(publicCall.ok, false);
-  assert.equal(publicCall.error.code, 'host/internal', '不在公开 41 动作里');
-
-  await debug.dispose();
+  assert.equal(publicCall.error.code, 'host/internal');
+  assert.throws(() => DRIVER_REGISTRY.invoke('sim.debug', { params: { command: 'stats' } }), /unknown capability/);
+  assert.equal(TOOL_NAMES.includes('sim_debug'), false);
+  assert.equal(TOOL_NAMES.includes('debug'), false);
 });
 
-test('D1 sim.debug: 绑定真实设备被拒；预期代次不符按 device/stale；重新枚举后控制失效', async () => {
+test('v1.3 清理：SKYLIGHT_DEBUG_SIM 不能重新启用旧入口，也不绕过五工具门禁', async () => {
+  const isolated = join(tmpdir(), 'skylight-debug-gate');
+  const base = {
+    SKYLIGHT_DEBUG_OPENOCD: '1',
+    SKYLIGHT_HOME: isolated,
+    SKYLIGHT_OPENOCD_PATH: process.execPath,
+  };
+  assert.equal(debugOpenOcdEnabled(base), true);
+  assert.equal(debugOpenOcdEnabled({ ...base, SKYLIGHT_DEBUG_SIM: '1' }), false, '保留与旧 sim 开关的互斥拒绝规则');
+  await withHost({ ...base, SKYLIGHT_DEBUG_SIM: '1' }, async (services) => {
+    assert.equal(services.debugTools.stats().enabled, false, '互斥门禁下五工具也保持关闭');
+    assert.equal(services.debugTools.stats().sessions, 0);
+    assert.equal(services.debugTools.stats().activeTimers, 0);
+    assert.equal(services.debugTools.stats().subscriptions, 0);
+    assert.equal(services.debug, undefined);
+    assert.equal(services.debugOpenocd, undefined);
+  });
+});
+
+test('v1.3 清理：五工具关闭态组合根零资源，旧服务键不存在', async () => {
+  await withHost({}, async (services) => {
+    assert.equal('debug' in services, false);
+    assert.equal('debugOpenocd' in services, false);
+    assert.equal(services.debugTools.stats().enabled, false);
+    const stats = services.debugTools.stats();
+    for (const key of ['sessions', 'closedSessions', 'snapshots', 'traces', 'plans', 'experiments', 'activeTimers', 'subscriptions', 'requests']) {
+      assert.equal(stats[key], 0, key);
+    }
+  });
+});
+
+test('v1.3 清理：五工具开启态组合根只装配 debugTools，旧 D4 服务不创建且无进程', async () => {
+  const isolated = await mkdtemp(join(tmpdir(), 'skylight-v13-debug-gate-'));
+  try {
+    await withHost({
+      SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: isolated,
+      SKYLIGHT_OPENOCD_PATH: process.execPath,
+    }, async (services) => {
+      assert.equal(services.debugTools.stats().enabled, true);
+      const stats = services.debugTools.stats();
+      for (const key of ['sessions', 'closedSessions', 'snapshots', 'traces', 'plans', 'experiments', 'activeTimers', 'subscriptions', 'requests']) {
+        assert.equal(stats[key], 0, key);
+      }
+      assert.equal(services.debug, undefined);
+      assert.equal(services.debugOpenocd, undefined);
+    });
+  } finally {
+    await rm(isolated, { recursive: true, force: true });
+  }
+});
+
+test('v1.3 清理：设备反馈投影只消费 debugTools，不读取旧 debug/debugOpenocd', () => {
+  const calls = [];
+  const legacy = {
+    feedbackFor() {
+      calls.push('legacy');
+      throw new Error('旧入口反馈不得再被调用');
+    },
+  };
+  const debugTools = {
+    feedbackFor({ projectKey, deviceId }) {
+      calls.push('tools');
+      assert.equal(projectKey, PROJECT);
+      assert.equal(deviceId, 'esp32s3:AA');
+      return {
+        text: '[dbg] op=op-1 · action=debug.control.capture · phase=succeeded',
+        hostTime: T0,
+        observedAt: T0,
+        sessionId: 'dbg-1',
+        operationId: 'op-1',
+        action: 'debug.control.capture',
+        phase: 'succeeded',
+        coreState: 'running',
+        restore: 'resumed',
+      };
+    },
+  };
+  const projected = recentProjectionOf(
+    { services: { debug: legacy, debugOpenocd: legacy, debugTools }, now: () => T0 },
+    { projectKey: PROJECT, deviceId: 'esp32s3:AA', endpoints: [] },
+  );
+  assert.equal(projected.feedback.source, 'debug');
+  assert.equal(projected.feedback.operationId, 'op-1');
+  assert.equal(projected.feedback.action, 'debug.control.capture');
+  assert.match(projected.feedback.text, /debug\.control\.capture/);
+  assert.deepEqual(calls, ['tools']);
+
+  const onlyLegacy = recentProjectionOf(
+    { services: { debug: legacy, debugOpenocd: legacy }, now: () => T0 },
+    { projectKey: PROJECT, deviceId: 'esp32s3:AA', endpoints: [] },
+  );
+  assert.equal(onlyLegacy, null, '没有 debugTools 时旧服务反馈也不能顶替');
+  assert.deepEqual(calls, ['tools'], '旧服务 feedbackFor 一次都不调用');
+});
+
+test('v1.3 清理：窗口只读设备投影仍可用，且不触发调试服务', async () => {
   const devices = createDeviceService({ now: () => T0 });
   devices.addDevice({
     projectKey: PROJECT,
-    deviceId: 'real-board',
-    identityEvidence: [{ kind: 'device-identity', value: 'REAL-1', source: 'test', observedAt: T0 }],
+    deviceId: 'board-1',
+    identityEvidence: [{ kind: 'device-identity', value: 'B1', source: 'test', observedAt: T0 }],
+    createdAt: T0,
   });
-  devices.addEndpoint({
-    projectKey: PROJECT,
-    endpointId: 'serial:real',
-    kind: 'serial',
-    locator: 'COM3',
-    generation: 1,
-    binding: 'candidate',
-    deviceId: 'real-board',
-    bindingEvidence: [{ kind: 'session-port', value: 'COM3' }],
-    present: true,
-    observedAt: T0,
-    source: 'test',
-  });
-  const debug = createDebugService({ enabled: true, devices, now: () => T0 });
-  const { callShell } = actionHarness({ services: { devices, debug }, now: () => T0 });
-
-  const refused = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'real-board' });
-  assert.equal(refused.ok, false);
-  assert.equal(refused.error.code, 'device/unsupported');
-  assert.equal(refused.error.details.reason, 'not-simulated');
-  assert.equal(debug.stats().sessions, 0);
-
-  const wrongGeneration = await callShell('sim.debug', {
-    command: 'open', projectKey: PROJECT, deviceId: 'board-sim', generation: 99,
-  });
-  assert.equal(wrongGeneration.ok, false);
-  assert.equal(wrongGeneration.error.code, 'device/stale');
-  assert.equal(debug.stats().sessions, 0, '失败的 open 不留下会话');
-
-  const opened = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-sim' });
-  assert.equal(opened.ok, true);
-  // 重新枚举同一端点：generation 递增，旧用户绑定失效，控制必须重新确认。
-  devices.observeEndpoint({
-    projectKey: PROJECT,
-    endpointId: 'sim-probe:board-sim',
-    kind: 'probe',
-    locator: 'sim://probe/board-sim-v2',
-    deviceId: 'board-sim',
-    bindingEvidence: [{ kind: 'user-binding', value: 'board-sim', source: 'sim:debug' }],
-    present: true,
-    observedAt: T0 + 1,
-    source: 'sim:debug',
-  });
-  const blocked = await callShell('sim.debug', {
-    command: 'run', projectKey: PROJECT, deviceId: 'board-sim', steps: 1, intervalMs: 0,
-  });
-  assert.equal(blocked.ok, false);
-  assert.ok(['device/ambiguous', 'device/stale', 'device/target-absent'].includes(blocked.error.code), blocked.error.code);
-  const state = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-sim' });
-  assert.equal(state.value.summary.counters.commands, 0, '控制复核失败时没有真的发命令');
-  await debug.dispose();
-});
-
-test('D1 sim.debug: open 只落既有 runs.create 审计词汇，不新增审计动作/字段', async () => {
-  const rows = [];
-  const audit = { async recordBestEffort(row) { rows.push(row); return row; } };
-  const { debug, callShell } = makeHarness({ audit });
-  const opened = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-sim' });
-  assert.equal(opened.ok, true);
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].action, 'runs.create');
-  assert.equal(rows[0].sessionType, 'device');
-  assert.equal(rows[0].project, PROJECT);
-  assert.deepEqual(rows[0].details, { runId: opened.value.run.runId, deviceId: 'board-sim' });
-  await debug.dispose();
-});
-
-test('N1: open 失败不留下幽灵 busy/running 设备，六轴写 unknown', async () => {
-  const { devices, debug, callShell } = makeHarness();
-  const failed = await callShell('sim.debug', {
-    command: 'open', projectKey: PROJECT, deviceId: 'ghost-board', generation: 99,
-  });
-  assert.equal(failed.ok, false);
-  assert.equal(failed.error.code, 'device/stale');
-  assert.equal(debug.stats().sessions, 0);
-  const state = await callShell('devices.state', { deviceId: 'ghost-board' });
-  assert.equal(state.ok, true);
-  assert.notEqual(state.value.axes.occupancy.value, 'busy', '失败的 open 不能留下 busy');
-  assert.notEqual(state.value.axes.cpu.value, 'running', '失败的 open 不能留下 running');
-  assert.notEqual(state.value.axes.target.value, 'reachable', '失败的 open 不能留下 reachable');
-  assert.equal(state.value.axes.target.source, 'sim:debug');
-  assert.equal(devices.listDevices({ scope: { level: 'project', projectKey: PROJECT }, now: T0 }).devices.length, 1, '设备记录可以保留，但状态必须如实');
-  await debug.dispose();
-});
-
-test('N2: state 只读快照，不刷新六轴；run 的迁移点才刷新', async () => {
-  let clock = T0;
-  const { debug, callShell } = makeHarness({ now: () => clock });
-  const opened = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-n2' });
-  assert.equal(opened.ok, true);
-  clock = T0 + 10_000;
-  const stale = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-n2' });
-  assert.equal(stale.ok, true);
-  assert.equal(stale.value.device.axes.target.value, 'unknown', '超过 TTL 后 state 必须显示 stale/unknown');
-  assert.equal(stale.value.device.axes.target.unavailableReason, 'stale');
-  assert.ok(stale.value.summary.state === 'open');
-  const run = await callShell('sim.debug', {
-    command: 'run', projectKey: PROJECT, deviceId: 'board-n2', steps: 1, intervalMs: 0,
-  });
-  assert.equal(run.ok, true);
-  const fresh = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-n2' });
-  assert.equal(fresh.value.device.axes.target.value, 'reachable', 'run 迁移点刷新后才恢复 reachable');
-  await debug.dispose();
-});
-
-test('N3: 服务层 close 超时进入隔离态，occupancy 不写 idle', async () => {
-  const hungAdapter = {
-    request() {
-      return new Promise(() => {});
+  let commandCalls = 0;
+  let feedbackCalls = 0;
+  const debugTools = {
+    command() {
+      commandCalls += 1;
+      throw new Error('窗口不得调用调试动作');
     },
-    close() {
-      return new Promise(() => {});
-    },
-    stats() {
-      return { timers: 0, listeners: 0, processes: 0, pending: 1 };
+    feedbackFor() {
+      feedbackCalls += 1;
+      return null;
     },
   };
-  const { debug, callShell } = makeHarness({
-    closeTimeoutMs: 60,
-    adapterFactory: () => hungAdapter,
-  });
-  const opened = await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-n3' });
-  assert.equal(opened.ok, true);
-  const closed = await callShell('sim.debug', { command: 'close', projectKey: PROJECT, deviceId: 'board-n3' });
-  assert.equal(closed.ok, false);
-  assert.equal(closed.error.code, 'device/outcome-unknown');
-  assert.equal(closed.error.details.reason, 'close-timeout');
-  const state = await callShell('devices.state', { deviceId: 'board-n3' });
-  assert.equal(state.value.axes.occupancy.value, 'unknown', '关闭失败不能宣布 idle');
-  assert.equal(state.value.axes.occupancy.unavailableReason, 'close-timeout');
-  const debugState = await callShell('sim.debug', { command: 'state', projectKey: PROJECT, deviceId: 'board-n3' });
-  assert.equal(debugState.value.summary.state, 'isolated');
-  await debug.dispose();
+  const { callShell } = actionHarness({ services: { devices, debugTools }, now: () => T0 });
+  const list = await callShell('devices.list', {});
+  assert.equal(list.ok, true);
+  assert.equal(list.value.devices.length, 1);
+  const state = await callShell('devices.state', { deviceId: 'board-1' });
+  assert.equal(state.ok, true);
+  assert.equal(state.value.recent, null);
+  assert.equal(commandCalls, 0, '只读投影不调用 debugTools.command');
+  assert.equal(feedbackCalls, 1, '只读投影只读取已有 feedback');
 });
 
-test('N1 残余: adapterFactory 抛错/返回不完整对象也不留 busy 轴或 running Run', async () => {
-  const scope = { level: 'project', projectKey: PROJECT };
-  const thrown = makeHarness({
-    adapterFactory: () => { throw new Error('factory exploded'); },
-  });
-  const failed = await thrown.callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-factory' });
-  assert.equal(failed.ok, false);
-  assert.equal(failed.error.code, 'device/unsupported');
-  assert.equal(failed.error.details.reason, 'adapter-create-failed');
-  assert.equal(thrown.debug.stats().sessions, 0);
-  const state = await thrown.callShell('devices.state', { deviceId: 'board-factory' });
-  assert.notEqual(state.value.axes.occupancy.value, 'busy', '工厂失败不能留下 busy');
-  assert.notEqual(state.value.axes.cpu.value, 'running', '工厂失败不能留下 running');
-  assert.equal(state.value.axes.occupancy.source, 'sim:debug');
-  const runs = thrown.devices.listRuns({ scope });
-  assert.equal(runs.length, 1);
-  assert.equal(runs[0].outcome, 'unknown', '未建立的会话不能留下 running Run');
-  await thrown.debug.dispose();
-
-  const invalid = makeHarness({ adapterFactory: () => ({}) });
-  const rejected = await invalid.callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-invalid' });
-  assert.equal(rejected.ok, false);
-  assert.equal(rejected.error.code, 'device/unsupported');
-  assert.equal(rejected.error.details.reason, 'adapter-invalid');
-  assert.equal(invalid.debug.stats().sessions, 0);
-  const invalidState = await invalid.callShell('devices.state', { deviceId: 'board-invalid' });
-  assert.notEqual(invalidState.value.axes.occupancy.value, 'busy');
-  assert.equal(invalid.devices.listRuns({ scope })[0].outcome, 'unknown');
-  await invalid.debug.dispose();
+test('v1.3 清理：共用调试门禁拒绝规则保留（真实用户根/相对路径/缺条件）', () => {
+  const isolated = join(tmpdir(), 'skylight-debug-gate');
+  assert.match(debugGateProblem({ env: {}, flag: 'SKYLIGHT_DEBUG_SIM' }), /SKYLIGHT_DEBUG_SIM/);
+  assert.equal(isolatedDebugHomeProblem(isolated, {}), null);
+  assert.match(isolatedDebugHomeProblem(homedir(), {}), /真实用户数据根/);
+  assert.match(isolatedDebugHomeProblem('relative/home', {}), /绝对路径/);
+  assert.match(debugGateProblem({ env: { SKYLIGHT_DEBUG_OPENOCD: '1' }, flag: 'SKYLIGHT_DEBUG_OPENOCD' }), /SKYLIGHT_HOME/);
+  assert.equal(debugOpenOcdEnabled({}), false);
+  assert.equal(debugOpenOcdEnabled({ SKYLIGHT_DEBUG_OPENOCD: '1' }), false);
 });
 
-test('B1: 既有设备摘要的 recent.feedback 带同一 operation id/动作/阶段/进度', async () => {
-  const { debug, callShell, dispatcher, clients } = makeHarness();
-  await callShell('sim.debug', { command: 'open', projectKey: PROJECT, deviceId: 'board-b1' });
-  const running = dispatcher.dispatchShell(
-    {
-      action: 'sim.debug',
-      params: { command: 'run', projectKey: PROJECT, deviceId: 'board-b1', steps: 20, intervalMs: 25 },
-      client: { kind: 'shell', pid: 1 },
-    },
-    { token: clients.rootToken, operationId: 'op-window-feedback-1' },
-  );
-  let feedback = null;
-  const started = Date.now();
-  while (Date.now() - started < 3000) {
-    const state = await callShell('devices.state', { deviceId: 'board-b1' });
-    feedback = state.value?.recent?.feedback ?? null;
-    if (feedback?.text?.includes('op-window-feedback-1') && feedback.phase === 'running' && feedback.step >= 1) break;
-    await new Promise((resolve) => setTimeout(resolve, 2));
+test('v1.3 清理：共享 DebugSession 保留，旧 D1 模拟适配器已删除', () => {
+  assert.equal(existsSync(join(ROOT, 'host/debug-session.js')), true, '五工具共享 DebugSession 保留');
+  assert.equal(existsSync(join(ROOT, 'host/debug-sim-adapter.js')), false, '旧 D1 模拟适配器已删除');
+  assert.equal(existsSync(join(ROOT, 'host/debug-process-adapter.js')), true, '通用假进程适配器仅隔离测试，不是窗口入口');
+});
+
+test('v1.3 清理：窗口/壳/代理源码不含旧调试入口名（防回归）', () => {
+  const legacyNames = ['sim.debug', 'debug.openocd', 'SKYLIGHT_DEBUG_SIM', 'SKYLIGHT_DEBUG_OPENOCD'];
+  const files = [...sourceFilesOf('shell'), ...sourceFilesOf('client-src'), ...sourceFilesOf('mcp')];
+  assert.ok(files.length > 0);
+  const offenders = [];
+  for (const file of files) {
+    const text = readFileSync(join(ROOT, file), 'utf8');
+    for (const name of legacyNames) {
+      if (text.includes(name)) offenders.push(`${file}: ${name}`);
+    }
   }
-  assert.equal(feedback?.source, 'debug');
-  assert.equal(feedback?.sessionId, 'sim-debug-1');
-  assert.match(feedback.text, /op-window-feedback-1/);
-  assert.match(feedback.text, /action=debug\.run/);
-  assert.match(feedback.text, /phase=running/);
-  assert.ok(feedback.step >= 1, `expected a progressed step, got ${feedback.step}`);
-  assert.match(feedback.text, /progress=[1-9]\d*\/20/);
-  assert.match(feedback.text, /source=simulated/);
-  await callShell('sim.debug', { command: 'cancel', projectKey: PROJECT, deviceId: 'board-b1' });
-  await running;
-  await callShell('sim.debug', { command: 'close', projectKey: PROJECT, deviceId: 'board-b1' });
-  const after = await callShell('devices.state', { deviceId: 'board-b1' });
-  assert.match(after.value.recent.feedback.text, /op-window-feedback-1/, '关闭后仍可在既有摘要看到同一个 operation id');
-  await debug.dispose();
+  assert.deepEqual(offenders, [], `窗口/壳/代理不得重新出现旧调试入口名：${offenders.join(', ')}`);
 });

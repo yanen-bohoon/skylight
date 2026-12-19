@@ -1,5 +1,5 @@
 /**
- * 调试会话的内部模型（D1）：一个会话绑定 Device / Endpoint / Run，带代次、状态机、
+ * 调试会话的内部模型（五工具共享）：一个会话绑定 Device / Endpoint / Run，带代次、状态机、
  * 单条在途命令、取消/超时、只结束一次、进度游标与紧凑摘要。
  *
  * 为什么不在这一批新增 `SESSION_KINDS.DEBUG` / `source:"debug"` / `debug/` 错误族：
@@ -11,7 +11,7 @@
  * 由适配器在安全点确认；终态信封复用 `operation-result.js` 的 `cancelledResult` /
  * `deadlineExceededResult`，不新造码族。
  *
- * 适配器契约（同一条接口给 D1 模拟后端与 D2 假进程）：
+ * 适配器契约（同一条接口给五工具真实 OpenOCD 适配器与测试假适配器）：
  *
  * ```text
  * request({ method, params, id, signal, timeoutMs }) → Promise<{ ok, value?, error? }>

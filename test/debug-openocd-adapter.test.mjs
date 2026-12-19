@@ -94,7 +94,7 @@ test('D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁�
   assert.equal(idle.stats().processes, 0);
 });
 
-test('D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 halt→reg→resume；close 归零且端口不再监听', async () => {
+test('共享适配器：open 解析实际 Tcl 端口/MAC/targets；capture 完成 halt→reg→resume；close 归零且端口不再监听', async () => {
   const adapter = adapterFor('normal');
   const opened = await adapter.request({ id: 'open-1', operationId: 'op-d4-open', method: 'open' });
   assert.equal(opened.ok, true, JSON.stringify(opened));
@@ -122,11 +122,18 @@ test('D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 hal
   assert.equal(adapter.stats().listeners, 1);
   assert.equal(await connectResult(opened.value.tclPort), 'open', '运行中 Tcl 端口只在 127.0.0.1 上可连');
 
-  const probe = await adapter.request({ id: 'probe-1', operationId: 'op-d4-run', method: 'probe' });
-  assert.equal(probe.ok, true, JSON.stringify(probe));
-  assert.equal(probe.value.halted, true);
-  assert.equal(probe.value.resumed, true);
-  assert.deepEqual(probe.value.registers, {
+  const captured = await adapter.request({
+    id: 'capture-1',
+    operationId: 'op-d4-run',
+    method: 'capture',
+    params: { registers: ['pc', 'ps', 'a1'] },
+  });
+  assert.equal(captured.ok, true, JSON.stringify(captured));
+  assert.equal(captured.value.before, 'running');
+  assert.equal(captured.value.after, 'running');
+  assert.equal(captured.value.restore, 'resumed');
+  assert.equal(captured.value.captureStatus, 'complete');
+  assert.deepEqual(captured.value.capture.registers, {
     pc: '0x42015a2b',
     ps: '0x00060920',
     a1: '0x3fcdb1a0',
@@ -134,6 +141,13 @@ test('D4 适配器：open 解析实际 Tcl 端口/MAC/targets；probe 完成 hal
   assert.match(adapter.output().stderr, /\[fake\] cmd halt/);
   assert.match(adapter.output().stderr, /\[fake\] cmd reg pc/);
   assert.match(adapter.output().stderr, /\[fake\] cmd resume/);
+  // v1.3：旧 D4 壳入口的 probe/status 专用方法已删除，五工具共享方法才可用。
+  for (const legacyMethod of ['probe', 'status']) {
+    const legacy = await adapter.request({ id: `${legacyMethod}-1`, operationId: `op-${legacyMethod}`, method: legacyMethod });
+    assert.equal(legacy.ok, false);
+    assert.equal(legacy.error.code, 'session/validation-failed');
+    assert.equal(legacy.error.details.reason, 'unknown-method');
+  }
 
   const pid = opened.value.pid;
   const port = opened.value.tclPort;
@@ -153,15 +167,21 @@ test('D4 适配器：halt 超时按统一期限终态返回，链路废弃、进
   const opened = await adapter.request({ id: 'open-late', operationId: 'op-late-open', method: 'open' });
   assert.equal(opened.ok, true);
   const pid = opened.value.pid;
-  const probe = await adapter.request({ id: 'probe-late', operationId: 'op-late-run', method: 'probe', timeoutMs: 80 });
-  assert.equal(probe.ok, false);
-  assert.equal(probe.timeout, true);
-  assert.equal(probe.error.code, 'session/aborted');
-  assert.equal(isDomainCode(probe.error.code), true);
-  assert.equal(probe.error.details.operationId, 'op-late-run');
+  const capture = await adapter.request({
+    id: 'capture-late',
+    operationId: 'op-late-run',
+    method: 'capture',
+    params: { registers: ['pc'] },
+    timeoutMs: 80,
+  });
+  assert.equal(capture.ok, false);
+  assert.equal(capture.timeout, true);
+  assert.equal(capture.error.code, 'session/aborted');
+  assert.equal(isDomainCode(capture.error.code), true);
+  assert.equal(capture.error.details.operationId, 'op-late-run');
   assert.equal(adapter.stats().targetStateUnknown, true, 'halt 在途超时，目标状态不能假装已知');
   await until(() => adapter.stats().processes === 0, 'tool killed after timeout');
-  const after = await adapter.request({ id: 'after-late', operationId: 'op-after-late', method: 'status' });
+  const after = await adapter.request({ id: 'after-late', operationId: 'op-after-late', method: 'state' });
   assert.equal(after.ok, false, '超时后的旧链接不能继续成功');
   assert.equal(isDomainCode(after.error.code), true);
   await sleep(600);
@@ -174,11 +194,13 @@ test('D4 适配器：畸形/超长响应映射到既有族并废弃链接', asyn
   const bad = adapterFor('malformed-reg');
   const badOpen = await bad.request({ id: 'open-bad', method: 'open' });
   assert.equal(badOpen.ok, true);
-  const badProbe = await bad.request({ id: 'probe-bad', operationId: 'op-bad', method: 'probe' });
-  assert.equal(badProbe.ok, false);
-  assert.equal(badProbe.error.code, 'device/outcome-unknown');
-  assert.equal(badProbe.error.details.reason, 'tcl-unexpected-response');
+  const badCapture = await bad.request({
+    id: 'capture-bad', operationId: 'op-bad', method: 'capture', params: { registers: ['pc'] },
+  });
+  assert.equal(badCapture.ok, false);
+  assert.equal(isDomainCode(badCapture.error.code), true);
   assert.equal(bad.stats().malformedResponses, 1);
+  await until(() => bad.stats().processes === 0, '畸形响应废弃链路后进程回收');
   await bad.close();
 
   const oversize = adapterFor('oversize');
@@ -387,7 +409,7 @@ test('D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程�
   await until(() => !pidAlive(otherOpen.value.pid), 'other pid gone');
 });
 
-test('D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel 两次幂等、关闭后归零', async () => {
+test('五工具共享 DebugSession.execute：capture 在途 close 取消、cancel 两次幂等、关闭后归零', async () => {
   const adapter = adapterFor('hang-resume');
   const session = createDebugSession({
     sessionId: 'd4-exec',
@@ -400,8 +422,13 @@ test('D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel
   const opened = await adapter.request({ id: 'open-exec', method: 'open' });
   assert.equal(opened.ok, true);
   const pid = opened.value.pid;
-  const running = session.execute({ method: 'probe', operationId: 'op-d4-exec', timeoutMs: 2_000 });
-  await until(() => /\[fake\] cmd resume/.test(adapter.output().stderr) && adapter.stats().pending === 1, 'probe resume in flight');
+  const running = session.execute({
+    method: 'capture',
+    params: { registers: ['pc'] },
+    operationId: 'op-d4-exec',
+    timeoutMs: 2_000,
+  });
+  await until(() => /\[fake\] cmd resume/.test(adapter.output().stderr) && adapter.stats().pending === 1, 'capture resume in flight');
   const first = session.cancel({ reason: 'caller', operationId: 'op-d4-exec' });
   const second = session.cancel({ reason: 'caller', operationId: 'op-d4-exec' });
   assert.equal(first.cancelled, true);
@@ -414,7 +441,7 @@ test('D4 与 D1 共用 DebugSession.execute：probe 在途 close 取消、cancel
   assert.equal(closed.ok, true);
   assert.equal(session.summary().state, 'closed');
   assert.equal(adapter.stats().targetStateUnknown, true, 'resume 未确认时不能宣布目标状态已知');
-  await until(() => adapter.stats().processes === 0, 'probe close killed process');
+  await until(() => adapter.stats().processes === 0, 'capture close killed process');
   await until(() => !pidAlive(pid), 'pid gone after close');
   assert.deepEqual(
     { timers: session.stats().timers, listeners: session.stats().listeners, pending: session.stats().pending },

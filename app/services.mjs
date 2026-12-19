@@ -17,8 +17,7 @@ import { listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
-import { createDebugService, debugSimEnabled } from '../host/debug-service.js';
-import { createOpenOcdDebugService, debugOpenOcdEnabled } from '../host/debug-openocd-service.js';
+import { debugOpenOcdEnabled } from '../host/debug-gate.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
@@ -206,19 +205,9 @@ export function createHostServices({
   // 仍然保留（DeviceService #syncSessions），两条路都到位。
   devices.attachSessionService(serial);
 
-  // ⑦ D1：模拟调试会话。默认关闭：只有显式 `SKYLIGHT_DEBUG_SIM=1` 且设置隔离
-  //    `SKYLIGHT_HOME` 时才启用；关闭时只是一个小对象，无进程/计时器/监听/DOM。
-  //    入口是 F7 壳能力（`sim.debug`），不开公开动作、不开 MCP 工具。
-  const debug = createDebugService({
-    enabled: debugSimEnabled(env),
-    devices,
-    audit: hostAudit,
-    now,
-  });
-  // ⑧ D4：真实 OpenOCD 适配器（无板 Phase A 只接假工具）。默认关闭：三条门
-  //    （SKYLIGHT_DEBUG_OPENOCD=1、隔离 SKYLIGHT_HOME、显式 SKYLIGHT_OPENOCD_PATH）
-  //    缺一即 false；与 sim.debug 互斥，不会同时启用。关闭时只是一个不建资源的对象。
-  //    五工具路径（v2.0）启用时，旧壳入口关掉，避免同一个 Host 对同一探针开第二个进程。
+  // ⑦ v2.0 五工具：唯一真实调试执行入口。默认关闭（三条门见 host/debug-gate.js）；
+  //    关闭时只是不建适配器/进程/计时器/监听的普通对象。v1.3 起旧 D1 sim.debug /
+  //    D4 debug.openocd 壳入口与专用服务已删除，五工具关闭时不再回退到旧入口。
   const debugTools = createDebugToolService({
     enabled: debugOpenOcdEnabled(env),
     devices,
@@ -226,13 +215,6 @@ export function createHostServices({
     audit: hostAudit,
     env,
     now,
-  });
-  const debugOpenocd = createOpenOcdDebugService({
-    enabled: debugOpenOcdEnabled(env) && debugTools.stats().enabled !== true,
-    devices,
-    audit: hostAudit,
-    now,
-    env,
   });
 
   return {
@@ -245,16 +227,12 @@ export function createHostServices({
     flash,
     audit: hostAudit,
     devices,
-    debug,
-    debugOpenocd,
     debugTools,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
       await debugTools.dispose?.();
-      await debugOpenocd.dispose?.();
-      await debug.dispose?.();
       devices.dispose?.();
       await serial.dispose();
     },

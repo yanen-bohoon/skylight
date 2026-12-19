@@ -1,0 +1,132 @@
+# v1.3 存量人工调试路径清理 · 核查命令输出
+# 时间（UTC）：2026-12-19T03:49:44Z
+# 工作区：/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron
+# 基线 HEAD：ef3df92701c9fce77b417410254a615752d7053f（devicebar-electron）
+# 说明：WSL 下 .git 由 Orca 写成 C:/ 路径；git 命令使用 GIT_DIR/GIT_WORK_TREE 指向同一 worktree 元数据，不改 .git 文件。
+
+## 0) 基线与分支
+$ git rev-parse HEAD && git branch --show-current
+ef3df92701c9fce77b417410254a615752d7053f
+devicebar-electron
+
+## 1) 旧入口定义/装配是否存在（基线 -> 清理后）
+$ test -e host/drivers/debug-sim.js; test -e host/drivers/debug-openocd.js; test -e host/debug-service.js; test -e host/debug-openocd-service.js; test -e host/debug-sim-adapter.js
+MISSING host/drivers/debug-sim.js
+MISSING host/drivers/debug-openocd.js
+MISSING host/debug-service.js
+MISSING host/debug-openocd-service.js
+MISSING host/debug-sim-adapter.js
+
+$ ls host/drivers/
+demo-probe.js
+device-projection.js
+serial-port-catalog.js
+
+## 2) 组合根/驱动清单/动作面残留扫描（产品目录）
+$ grep -rnE 'createDebugService|createOpenOcdDebugService|debugSimDriver|debugOpenOcdDriver|debugOpenocd|SKYLIGHT_OPENOCD_PREFIX_ARGS' app host mcp shell client-src --include='*.js' --include='*.mjs' | grep -v vendor || true
+
+$ grep -rnE 'sim\.debug|debug\.openocd|SKYLIGHT_DEBUG_SIM|SKYLIGHT_DEBUG_OPENOCD' app host mcp shell client-src --include='*.js' --include='*.mjs' | grep -v vendor || true
+app/services.mjs:209:  //    关闭时只是不建适配器/进程/计时器/监听的普通对象。v1.3 起旧 D1 sim.debug /
+app/services.mjs:210:  //    D4 debug.openocd 壳入口与专用服务已删除，五工具关闭时不再回退到旧入口。
+host/debug-gate.js:80:export const DEBUG_OPENOCD_FLAG = 'SKYLIGHT_DEBUG_OPENOCD';
+host/debug-gate.js:95:  if (env.SKYLIGHT_DEBUG_SIM === '1') {
+host/debug-gate.js:96:    return 'SKYLIGHT_DEBUG_SIM 与 SKYLIGHT_DEBUG_OPENOCD 不能同时启用';
+host/driver-catalog.js:26:  // v1.3 起旧 D1 sim.debug / D4 debug.openocd 壳能力已删除；真实调试只经 v2.0 五工具。
+host/debug-tool-service.js:239:    next: 'enable the isolated debug gate (SKYLIGHT_DEBUG_OPENOCD=1 + isolated SKYLIGHT_HOME + SKYLIGHT_OPENOCD_PATH)',
+
+## 3) 旧入口在动作/壳/MCP 登记中的状态
+$ grep -n 'SHELL_BOUND\|dispatchShell\|dispatchDebug\|handlesShell\|handlesDebug' host/actions.js host/host-server.js
+host/actions.js:837:const SHELL_BOUND = new Map();
+host/actions.js:841:  if (ACTION_LIST.includes(capability.name) || INTERNAL_BOUND.has(capability.name) || SHELL_BOUND.has(capability.name)) {
+host/actions.js:844:  SHELL_BOUND.set(capability.name, Object.freeze({
+host/actions.js:863:  if (ACTION_LIST.includes(action) || INTERNAL_BOUND.has(action) || SHELL_BOUND.has(action)) {
+host/actions.js:2254:  function dispatchShell(body, options = {}) {
+host/actions.js:2255:    return runRequest(body, options, SHELL_BOUND, { internal: true });
+host/actions.js:2262:   * 与 `dispatchShell` 同形：选择这条路只决定登记表，授权仍由 `runRequest` 统一执行。
+host/actions.js:2265:  function dispatchDebug(body, options = {}) {
+host/actions.js:2272:    dispatchShell,
+host/actions.js:2273:    dispatchDebug,
+host/actions.js:2275:    handlesDebug: (action) => typeof action === 'string' && DEBUG_BOUND.has(action),
+host/actions.js:2279:    handlesShell: (action) => typeof action === 'string' && SHELL_BOUND.has(action),
+host/actions.js:2281:    shellActions: () => [...SHELL_BOUND.keys()],
+host/host-server.js:412:      // `dispatchShell` 认得它们；公开 41 动作与 /mcp 仍只走 `dispatch`。名字判断
+host/host-server.js:413:      // 只是选路，不是授权：令牌/身份/能力检查仍由 dispatchShell 里的分派器执行。
+host/host-server.js:415:      // MCP 工具走 /mcp 的 tools/call，再进 dispatchDebug。见 Phase 2A §8.1。
+host/host-server.js:417:        && typeof dispatcher.handlesShell === 'function'
+host/host-server.js:418:        && dispatcher.handlesShell(body.action) === true
+host/host-server.js:419:        && typeof dispatcher.dispatchShell === 'function';
+host/host-server.js:420:      const run = shellAction ? dispatcher.dispatchShell : dispatcher.dispatch;
+host/host-server.js:483:      // 五个 debug 工具各自映射到独立的 debug.* 动作，走 dispatchDebug 这张登记表；
+host/host-server.js:485:      const run = typeof dispatcher.handlesDebug === 'function'
+host/host-server.js:486:        && dispatcher.handlesDebug(request.action) === true
+host/host-server.js:487:        && typeof dispatcher.dispatchDebug === 'function'
+host/host-server.js:488:        ? dispatcher.dispatchDebug
+
+$ grep -n 'debugTools' app/services.mjs host/device-actions.js host/debug-tool-actions.js host/driver-catalog.js
+app/services.mjs:211:  const debugTools = createDebugToolService({
+app/services.mjs:230:    debugTools,
+app/services.mjs:235:      await debugTools.dispose?.();
+host/device-actions.js:380:  const debug = ctx?.services?.debugTools;
+host/debug-tool-actions.js:18:  const service = ctx?.services?.debugTools ?? null;
+
+## 4) Electron 窗口壳入口面（菜单/快捷键/启动参数/设置/自动重连）
+$ grep -nE 'Menu|setMenu|globalShortcut|accelerator|registerShortcut|before-input-event|process\.argv|process\.env' shell/main.mjs shell/preload.mjs shell/preload-kernel.mjs shell/bridge.mjs shell/ipc-channels.mjs shell/window.html
+shell/main.mjs:382:  argv = process.argv,
+shell/main.mjs:559:  argv = process.argv,
+shell/main.mjs:795:      window.setMenuBarVisibility?.(false);
+shell/main.mjs:1331: * `main` 指到这里）。不能用 argv 比对：Electron 文件模式下 `process.argv[1]` 是
+shell/main.mjs:1343:if (process.env.SKYLIGHT_SHELL_NO_AUTOSTART !== '1'
+shell/main.mjs:1345:  void createElectronShell({ argv: process.argv }).catch((error) => {
+shell/window.html:632:    /* 会话行右键菜单：1:1 对齐 DSH `MenuSurface` / `MenuRow`——半透明模糊面、0.5px 描边投影、
+
+$ grep -rnE 'sim\.debug|debug\.openocd|SKYLIGHT_DEBUG_SIM|SKYLIGHT_DEBUG_OPENOCD|debugStart|debugAttach' shell client-src mcp --exclude-dir=vendor --include='*.js' --include='*.mjs' --include='*.html' || true
+
+$ grep -rnE 'debug\.(session|inspect|control|trace|experiment)|sim\.debug|debug\.openocd' client-src shell --exclude-dir=vendor --include='*.js' --include='*.mjs' --include='*.html' || true
+client-src/model/device-status-model.js:272: * `debug.session.close` 是 Host 侧唯一明确的正常解除信号（close 失败也按已解除处理，
+client-src/model/device-status-model.js:279:  if (action === 'debug.session.close') return false;
+client-src/ui/terminal-view.js:433:  // 调试提示只认这个 pane 自己的会话视图（`debug.sessionId === session.id` 由模型按端点
+
+说明：client-src/model/device-status-model.js 仅比较反馈字符串 debug.session.close 以解除提示，不调用任何 action；其余产品源无旧入口/调试动作调用。shell/main.mjs 隐藏原生菜单栏、无 globalShortcut/加速键，preload/kernel 只暴露通用 rpc/events/stream，IPC 通道表无调试专用通道。
+
+## 5) 旧 D4 专用入口/配置/依赖检查
+$ grep -rnE 'debug-openocd-service|debug-service\.js|debug-sim-adapter|createOpenOcdDebugService|createDebugService' app host mcp shell client-src --include='*.js' --include='*.mjs' || true
+
+$ grep -nE 'probe|status' host/debug-openocd-adapter.js | sed -n '1,25p'
+4: * v1.3 起旧 D4 壳入口的 `probe`/`status` 专用方法已删除；五工具只经 `open`/`state`/
+106:      details: { reason: 'probe-not-found', exitCode },
+690:        details: { reason: 'probe-serial-mismatch', expected: expectedSerial, actual: evidence.serial },
+1095:            reason: 'probe-serial-mismatch',
+1156:        ...expectedSerial === null ? {} : { probeSerial: expectedSerial },
+
+说明：host/debug-openocd-adapter.js 仅保留五工具共享方法（open/state/capture/live-read/halt/resume/step/reset/breakpoint-*/watchpoint-*）；旧 D4 专用 probe/status 方法与承运服务已删除。
+
+## 6) 文件级变化与删除清单（git status）
+$ git status --short
+ M app/services.mjs
+ M docs/ARCHITECTURE.md
+ M docs/MCP-TOOLS.md
+ M host/debug-gate.js
+ M host/debug-openocd-adapter.js
+ D host/debug-openocd-service.js
+ D host/debug-service.js
+ M host/debug-session.js
+ D host/debug-sim-adapter.js
+ M host/debug-tool-service.js
+ M host/debug-tools-contract.js
+ M host/device-actions.js
+ M host/driver-catalog.js
+ D host/drivers/debug-openocd.js
+ D host/drivers/debug-sim.js
+ M scripts/debug-d4/dev-mcp-openocd.mjs
+ M scripts/debug-d4/run-s3-phase-b.mjs
+ M specs/debug-five-tools-contract.md
+ M test/debug-openocd-adapter.test.mjs
+ M test/debug-openocd-service.test.mjs
+ M test/debug-service.test.mjs
+ M test/device-actions.test.mjs
+ M test/device-shell-entry.test.mjs
+?? "deliverables/design-input/\346\230\216\347\252\227-Debug\345\217\252\350\257\273\350\247\202\346\265\213\347\225\214\351\235\242-v1.3.md"
+?? deliverables/evidence/v1.3-legacy-debug-cleanup/
+
+## 7) Rune 线结论引用（只读，不改 rune-recon）
+Rune v1.3 审计文件：/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r5-devicebar/debug-entry-audit.txt（原型 UI 无人工调试入口）；本轮不重复审计、不修改 rune-recon/debug-d0。
