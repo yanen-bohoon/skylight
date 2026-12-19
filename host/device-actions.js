@@ -366,6 +366,40 @@ function serialSessionsOf(ctx, endpoints) {
   return matched;
 }
 
+/** 有界操作列表上限：与 Host 服务 `operationsFor` 的内部上限同口径（多取不放大）。 */
+const SHELL_DEBUG_OPERATION_LIMIT = 16;
+
+function debugExcerptOf(value) {
+  // Host 服务已把摘要构造为 JSON 安全、深冻结的普通对象；这里只做顶层校验与冻结，
+  // 不把服务内部引用直接交给窗口层，也不在窗口读取路径上补读/调用调试动作。
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? Object.freeze({ ...value })
+    : null;
+}
+
+/**
+ * 窗口只读调试操作小列表（N1）：只读 `debugTools.operationsFor` 的内存副本。
+ * 老 Host 没有这个方法时返回 null，窗口按原 feedback 单条路径工作。
+ */
+function debugOperationsOf(debug, { projectKey, deviceId, now }) {
+  if (debug === null || debug === undefined || typeof debug.operationsFor !== 'function') return null;
+  try {
+    const listed = debug.operationsFor({ projectKey, deviceId, now, limit: SHELL_DEBUG_OPERATION_LIMIT });
+    if (listed === null || typeof listed !== 'object') return null;
+    const operations = Array.isArray(listed.operations) ? listed.operations : [];
+    return Object.freeze({
+      operations: Object.freeze(operations
+        .slice(0, SHELL_DEBUG_OPERATION_LIMIT)
+        .filter((operation) => operation !== null && typeof operation === 'object')
+        .map((operation) => Object.freeze({ ...operation }))),
+      truncated: listed.truncated === true,
+      limit: Number.isInteger(listed.limit) ? listed.limit : SHELL_DEBUG_OPERATION_LIMIT,
+    });
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 壳侧 `devices.state` 的附加小投影：最近一条设备输出 + 该会话最新的 raw 字节游标。
  *
@@ -395,6 +429,12 @@ export function recentProjectionOf(ctx, view) {
         const result = feedback.result !== null && typeof feedback.result === 'object'
           ? Object.freeze({ ...feedback.result, evidenceRef: feedback.result.evidenceRef ?? evidenceRef })
           : null;
+        const now = typeof ctx.now === 'function' ? ctx.now() : Date.now();
+        const debugOperations = debugOperationsOf(debug, {
+          projectKey: view?.projectKey,
+          deviceId: view?.deviceId,
+          now,
+        });
         return Object.freeze({
           feedback: Object.freeze({
             text: feedbackTextOf(feedback.text),
@@ -402,6 +442,7 @@ export function recentProjectionOf(ctx, view) {
             observedAt,
             source: 'debug',
             sessionId: typeof feedback.sessionId === 'string' ? feedback.sessionId : null,
+            operationKey: typeof feedback.operationKey === 'string' ? feedback.operationKey : null,
             operationId: typeof feedback.operationId === 'string' ? feedback.operationId : null,
             action: typeof feedback.action === 'string' ? feedback.action : null,
             phase: typeof feedback.phase === 'string' ? feedback.phase : null,
@@ -422,12 +463,16 @@ export function recentProjectionOf(ctx, view) {
             warning: typeof feedback.warning === 'string' ? feedback.warning : null,
             evidenceRef,
             result,
+            // v1.3 B1：只读现场正文摘要（Host 已有快照）；无摘要时保持 null，窗口不编值。
+            snapshotExcerpt: debugExcerptOf(feedback.snapshotExcerpt),
+            experimentExcerpt: debugExcerptOf(feedback.experimentExcerpt),
             simulated: false,
             step: Number.isInteger(feedback.step) ? feedback.step : null,
             steps: Number.isInteger(feedback.steps) ? feedback.steps : null,
           }),
           evidenceRef,
-          capturedAt: observedAt ?? (typeof ctx.now === 'function' ? ctx.now() : Date.now()),
+          debugOperations,
+          capturedAt: observedAt ?? now,
         });
       }
     } catch {

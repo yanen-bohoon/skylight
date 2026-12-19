@@ -148,6 +148,41 @@ function freezeDeep(value) {
   return Object.freeze(value);
 }
 
+/**
+ * 窗口只读投影的上限（v1.3 B1/N1）。
+ *
+ * 这里只处理**已有**会话记录/快照/实验的内存副本：不新建会话、不向目标发命令、
+ * 不调用任何 debug 动作。上限存在的意义是窗口每次 polling 都拿一份有界摘要，
+ * 而不是把服务变成第二套日志或把整份快照搬进 `devices.state`。
+ */
+const SHELL_OPERATION_LIMIT = 16;
+const SNAPSHOT_EXCERPT_LIMITS = Object.freeze({
+  registers: 24,
+  variables: 8,
+  tasks: 2,
+  memoryBlocks: 2,
+  memoryBytesPerBlock: 64,
+  memoryBytes: 128,
+  stackWords: 8,
+  missing: 16,
+  abnormalSamples: 3,
+  invalidSamples: 3,
+  stringChars: 96,
+});
+
+const excerptTextOf = (value) => (typeof value === 'string' && value.trim() !== ''
+  ? (value.length > SNAPSHOT_EXCERPT_LIMITS.stringChars
+    ? `${value.slice(0, SNAPSHOT_EXCERPT_LIMITS.stringChars)}…`
+    : value)
+  : null);
+
+const hexNumber = (value) => {
+  if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) return Number.parseInt(value.slice(2), 16);
+  return null;
+};
+
+const hex32Of = (value) => `0x${(value >>> 0).toString(16).padStart(8, '0')}`;
+
 /** ELF 引用表：只接受受控配置（显式 elfs / SKYLIGHT_DEBUG_ELFS / 隔离根 debug-elfs.json），不接任意路径。 */
 function loadElfRegistry(env, elfs) {
   if (isPlainObject(elfs)) return { ...elfs };
@@ -903,6 +938,43 @@ export function createDebugToolService({
     return [{ ...core0 }, { ...core1 }];
   }
 
+  /**
+   * 有界操作日志（N1）。
+   *
+   * 窗口的 2s 轮询原本只能看到「设备最新一条反馈」；两个轮询之间完成的动作会永远
+   * 从窗口记录里消失。这里在**会话记录内部**保留最近若干次操作的元数据（不落盘、
+   * 不发命令），`devices.state.recent.debugOperations` 只读它。同一 operationId 的
+   * 阶段推进合并为一条；没有操作号的旧/替代调用按 `auto:<sessionId>:<n>` 稳定区分。
+   */
+  function appendOperation(record, action, phase, operationId, detail = null) {
+    const at = now();
+    const id = textOf(operationId);
+    const key = id === null ? `auto:${record.session.sessionId}:${record.operationSeq + 1}` : `op:${id}`;
+    record.operationSeq = (record.operationSeq ?? 0) + 1;
+    const previous = record.operationLog.length > 0 ? record.operationLog[record.operationLog.length - 1] : null;
+    const explicitRestore = detail?.restoreStatus ?? detail?.restore;
+    const restore = explicitRestore !== undefined && explicitRestore !== null
+      ? (typeof explicitRestore === 'object' ? (explicitRestore.status ?? 'unknown') : explicitRestore)
+      : (record.lastRestore ?? (record.stop ? 'unknown' : 'none'));
+    const entry = {
+      key,
+      operationId: id,
+      action,
+      phase,
+      observedAt: at,
+      coreState: record.lastCores?.[0]?.state ?? 'unknown',
+      restore,
+      detail: { ...(isPlainObject(detail) ? detail : {}), observedAt: at },
+    };
+    if (id !== null && previous !== null && previous.key === key) {
+      record.operationLog[record.operationLog.length - 1] = entry;
+    } else {
+      record.operationLog.push(entry);
+      while (record.operationLog.length > SHELL_OPERATION_LIMIT) record.operationLog.shift();
+    }
+    return entry;
+  }
+
   function mark(record, action, phase, operationId = null, detail = null) {
     record.lastAction = action;
     record.lastPhase = phase;
@@ -913,6 +985,7 @@ export function createDebugToolService({
       ...(isPlainObject(detail) ? detail : {}),
       observedAt: record.lastAt,
     };
+    appendOperation(record, action, phase, operationId, detail);
   }
 
   const TERMINAL_EXPERIMENT_STATES = ['completed', 'timed_out', 'cancelled', 'failed'];
@@ -1756,6 +1829,9 @@ export function createDebugToolService({
       lastPhase: 'succeeded',
       lastOperationId: operationId,
       lastAt: now(),
+      // N1：窗口只读投影的有界操作列表（内存副本，不新增日志/文件/轮询）。
+      operationLog: [],
+      operationSeq: 0,
     };
     // `DebugSession` 在构造时绑定了占位 deviceId；会话摘要用会话自己的字段，记录用真实值。
     sessions.set(sessionId, record);
@@ -1766,6 +1842,7 @@ export function createDebugToolService({
     observe(scope, deviceId, 'occupancy', 'busy');
     updateCore(record, 0, record.lastCores[0].state, record.lastCores[0].reason === undefined ? {} : { reason: record.lastCores[0].reason });
     updateCore(record, 1, 'unknown', { reason: record.lastCores[1].reason });
+    appendOperation(record, 'debug.session.open', 'succeeded', operationId, { open: true });
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId,
       runId: run.runId,
@@ -4804,79 +4881,417 @@ export function createDebugToolService({
     }
   }
 
-  /**
-   * 窗口同源摘要：只读本服务最近操作的结构化结果与真实观测时间，交给既有
-   * `devices.state.recent.feedback` 显示；不新增调试卡/DOM/第二条日志。
-   *
-   * S11：`observedAt/hostTime` 固定为该操作完成时的记录，不随查询时钟重取 now；
-   * snapshotId/evidenceRef 与过期/淘汰状态按快照存储核对，不借用视图 `view.stale`。
-   */
-  function feedbackFor({ projectKey, deviceId, now: at } = {}) {
-    if (typeof projectKey !== 'string' || projectKey.trim() === ''
-      || typeof deviceId !== 'string' || deviceId.trim() === '') return null;
-    pruneHistory();
-    let latest = null;
-    for (const record of [...sessions.values(), ...closedSessions.values()]) {
-      if (record.projectKey !== projectKey || record.deviceId !== deviceId) continue;
-      if (latest === null || (record.lastAt ?? record.openedAt) > (latest.lastAt ?? latest.openedAt)) latest = record;
+  /* ───────────── 窗口只读现场摘要（v1.3 B1/N1；只读已有快照，不碰目标） ───────────── */
+
+  /** 快照在查询时刻的状态：与 `feedbackFor`/`debug_inspect.read` 同一 TTL 口径。 */
+  function snapshotStatusOf(snapshotId, queryNow) {
+    if (snapshotId === null) {
+      return { snapshot: null, snapshotState: 'none', expired: false, expiredReason: null, snapshotExpiresAt: null };
     }
-    if (latest === null) return null;
-    const queryNow = Number.isFinite(at) ? at : now();
-    const operationId = latest.lastOperationId ?? null;
-    const action = latest.lastAction ?? 'debug.session.open';
-    const phase = latest.lastPhase ?? latest.session.state;
-    const coreState = latest.lastCores?.[0]?.state ?? 'unknown';
-    const detail = isPlainObject(latest.lastDetail) ? latest.lastDetail : {};
-    let restore = detail.restoreStatus ?? detail.restore ?? latest.lastRestore ?? (latest.stop ? 'unknown' : 'none');
-    if (restore !== null && typeof restore === 'object') restore = restore.status ?? 'unknown';
-    const observedAt = Number.isFinite(detail.observedAt) ? detail.observedAt : (latest.lastAt ?? latest.openedAt);
-    const snapshotId = textOf(detail.snapshotId);
-    let snapshotState = 'none';
-    let expired = false;
-    let expiredReason = null;
-    let snapshotExpiresAt = Number.isFinite(detail.snapshotExpiresAt) ? detail.snapshotExpiresAt : null;
-    if (snapshotId !== null) {
-      const snapshot = snapshots.get(snapshotId) ?? null;
-      if (snapshot === null) {
-        snapshotState = 'evicted';
-        expired = true;
-        expiredReason = 'snapshot-not-found';
+    const snapshot = snapshots.get(snapshotId) ?? null;
+    if (snapshot === null) {
+      return { snapshot: null, snapshotState: 'evicted', expired: true, expiredReason: 'snapshot-not-found', snapshotExpiresAt: null };
+    }
+    if (queryNow > snapshot.expiresAt) {
+      return { snapshot, snapshotState: 'expired', expired: true, expiredReason: 'snapshot-expired', snapshotExpiresAt: snapshot.expiresAt };
+    }
+    return { snapshot, snapshotState: 'available', expired: false, expiredReason: null, snapshotExpiresAt: snapshot.expiresAt };
+  }
+
+  /** 每个会话的 ELF 符号按地址排序一次：窗口摘要只做只读查找，不重新解析 ELF。 */
+  function symbolIndexFor(record) {
+    const elf = record?.elf;
+    if (elf === null || elf === undefined || !(elf.symbols instanceof Map)) return null;
+    if (!Array.isArray(elf.sortedSymbols)) {
+      elf.sortedSymbols = [...elf.symbols.values()]
+        .filter((symbol) => Number.isInteger(symbol?.address) && symbol.address > 0
+          && symbol.type !== 'SECTION' && symbol.type !== 'FILE')
+        .sort((left, right) => left.address - right.address);
+    }
+    return elf.sortedSymbols;
+  }
+
+  /** PC → 最近的 ELF 符号 + 偏移；没有行表/DWARF 时只给符号，不冒充源码位置。 */
+  function nearestSymbolOf(record, pc) {
+    const index = symbolIndexFor(record);
+    if (index === null) return { status: 'elf-not-retained', symbol: null };
+    if (index.length === 0) return { status: 'no-symbol', symbol: null };
+    let low = 0;
+    let high = index.length - 1;
+    let found = -1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (index[mid].address <= pc) {
+        found = mid;
+        low = mid + 1;
       } else {
-        snapshotExpiresAt = snapshot.expiresAt;
-        if (queryNow > snapshot.expiresAt) {
-          snapshotState = 'expired';
-          expired = true;
-          expiredReason = 'snapshot-expired';
-        } else {
-          snapshotState = 'available';
-        }
+        high = mid - 1;
       }
     }
+    if (found < 0) return { status: 'no-symbol', symbol: null };
+    const symbol = index[found];
+    const offset = pc - symbol.address;
+    return {
+      status: 'ok',
+      symbol: {
+        name: excerptTextOf(symbol.name),
+        address: hex32Of(symbol.address),
+        offset,
+        size: Number.isInteger(symbol.size) ? symbol.size : null,
+        type: excerptTextOf(symbol.type),
+        // size=0 的符号仍按最近符号展示；是否严格包含 PC 由 containsPc 单独说明。
+        containsPc: symbol.size > 0 ? offset < symbol.size : null,
+      },
+    };
+  }
+
+  /** 把 capture.memory 的值/字节块切成有界小切片。 */
+  function blockBytesOf(block, maxBytes) {
+    if (Array.isArray(block?.bytes)) return block.bytes.slice(0, maxBytes).filter((byte) => typeof byte === 'string');
+    if (!Array.isArray(block?.values)) return [];
+    const bytes = [];
+    for (const word of block.values) {
+      const value = Number.parseInt(String(word).slice(2), 16);
+      if (!Number.isFinite(value)) break;
+      bytes.push(`0x${(value & 0xff).toString(16).padStart(2, '0')}`);
+      bytes.push(`0x${((value >>> 8) & 0xff).toString(16).padStart(2, '0')}`);
+      bytes.push(`0x${((value >>> 16) & 0xff).toString(16).padStart(2, '0')}`);
+      bytes.push(`0x${((value >>> 24) & 0xff).toString(16).padStart(2, '0')}`);
+      if (bytes.length >= maxBytes) break;
+    }
+    return bytes.slice(0, maxBytes);
+  }
+
+  function experimentSampleOf(sample, experimentId) {
+    if (!isPlainObject(sample)) return null;
+    return {
+      ref: Number.isInteger(sample.index) ? `experiment:${experimentId}#sample:${sample.index}` : null,
+      index: Number.isInteger(sample.index) ? sample.index : null,
+      fromSeq: Number.isInteger(sample.fromSeq) ? sample.fromSeq : null,
+      toSeq: Number.isInteger(sample.toSeq) ? sample.toSeq : null,
+      deltaMs: Number.isFinite(sample.deltaMs) ? sample.deltaMs : null,
+      clock: excerptTextOf(sample.clock),
+      ...excerptTextOf(sample.invalidReason) === null ? {} : { invalidReason: excerptTextOf(sample.invalidReason) },
+    };
+  }
+
+  /**
+   * 实验复验摘要：条件、判定、计数与异常样本引用。
+   * 只读 `experiments` 里的已有结果；实验已被 TTL/条数淘汰时如实标 evicted。
+   */
+  function excerptOfExperiment(record, experimentId) {
+    const id = textOf(experimentId);
+    if (id === null) return null;
+    const experiment = experiments.get(id) ?? null;
+    if (experiment === null) {
+      return freezeDeep({ available: false, experimentId: id, state: 'evicted', reason: 'experiment-not-found' });
+    }
+    if (experiment.projectKey !== record.projectKey
+      || experiment.deviceId !== record.deviceId
+      || experiment.sessionId !== record.session.sessionId
+      || experiment.generation !== record.generation) {
+      return freezeDeep({ available: false, experimentId: id, state: 'mismatch', reason: 'scope-mismatch' });
+    }
+    const result = isPlainObject(experiment.result) ? experiment.result : null;
+    const normalized = isPlainObject(experiment.normalized) ? experiment.normalized : {};
+    const trigger = isPlainObject(normalized.trigger) ? normalized.trigger : {};
+    const compare = isPlainObject(normalized.compare) ? normalized.compare : {};
+    const counts = isPlainObject(result?.counts) ? result.counts : {};
+    const abnormal = Array.isArray(result?.abnormal) ? result.abnormal : [];
+    const invalid = Array.isArray(result?.invalid) ? result.invalid : [];
+    const pickCount = (key) => (Number.isFinite(counts[key]) ? counts[key] : null);
+    const summary = {
+      available: true,
+      experimentId: id,
+      planId: excerptTextOf(experiment.planId),
+      state: excerptTextOf(experiment.state) ?? 'unknown',
+      reason: excerptTextOf(experiment.reason),
+      startedAt: Number.isFinite(experiment.startedAt) ? experiment.startedAt : null,
+      endedAt: Number.isFinite(experiment.endedAt) ? experiment.endedAt : null,
+      conditions: {
+        trigger: {
+          source: excerptTextOf(trigger.source),
+          streamRef: excerptTextOf(trigger.streamRef),
+          contains: excerptTextOf(trigger.contains),
+          gapThresholdMs: Number.isFinite(trigger.gapThresholdMs) ? trigger.gapThresholdMs : null,
+        },
+        compare: {
+          metric: excerptTextOf(compare.metric),
+          op: excerptTextOf(compare.op),
+          threshold: Number.isFinite(compare.threshold) ? compare.threshold : null,
+        },
+        repeat: Number.isInteger(normalized.repeat) ? normalized.repeat : null,
+        requiredEvents: Number.isInteger(normalized.requiredEvents) ? normalized.requiredEvents : null,
+        timeoutMs: Number.isInteger(normalized.timeoutMs) ? normalized.timeoutMs : null,
+        onGap: excerptTextOf(normalized.onGap),
+      },
+      verdict: result === null ? null : excerptTextOf(result.verdict),
+      pass: typeof result?.pass === 'boolean' ? result.pass : null,
+      counts: {
+        triggered: pickCount('triggered'),
+        events: pickCount('events'),
+        valid: pickCount('valid'),
+        invalid: pickCount('invalid'),
+        abnormal: pickCount('abnormal'),
+        passed: pickCount('passed'),
+        duplicates: pickCount('duplicates'),
+        filtered: pickCount('filtered'),
+        missedTriggers: pickCount('missedTriggers'),
+      },
+      stats: {
+        minMs: Number.isFinite(result?.stats?.minMs) ? result.stats.minMs : null,
+        maxMs: Number.isFinite(result?.stats?.maxMs) ? result.stats.maxMs : null,
+        meanMs: Number.isFinite(result?.stats?.meanMs) ? result.stats.meanMs : null,
+      },
+      abnormal: {
+        count: abnormal.length,
+        samples: abnormal.slice(0, SNAPSHOT_EXCERPT_LIMITS.abnormalSamples)
+          .map((sample) => experimentSampleOf(sample, id)).filter((sample) => sample !== null),
+      },
+      invalid: {
+        count: invalid.length,
+        samples: invalid.slice(0, SNAPSHOT_EXCERPT_LIMITS.invalidSamples)
+          .map((sample) => experimentSampleOf(sample, id)).filter((sample) => sample !== null),
+      },
+      lateAudit: isPlainObject(result?.lateAudit) ? {
+        received: Number.isFinite(result.lateAudit.received) ? result.lateAudit.received : null,
+        duplicates: Number.isFinite(result.lateAudit.duplicates) ? result.lateAudit.duplicates : null,
+      } : null,
+    };
+    summary.sizeBytes = jsonBytesOf(summary);
+    return freezeDeep(summary);
+  }
+
+  /**
+   * 快照正文的有界只读摘要（B1 的核心）。
+   *
+   * 全部来自 `takeSnapshot()` 已经保存的 `variables/tasks/capture.registers/capture.memory/
+   * capture.stack`；这里不发起 capture、不补读、不暂停/恢复、不新建会话。作用域不匹配
+   * （项目/设备/会话/代次）直接返回 mismatch；过期/淘汰分别返回 expired/evicted。
+   */
+  function excerptOfSnapshot(record, snapshotId, queryNow) {
+    const status = snapshotStatusOf(snapshotId, queryNow);
+    if (status.snapshot === null) {
+      return freezeDeep({
+        available: false,
+        snapshotId,
+        state: status.snapshotState,
+        reason: status.expiredReason,
+      });
+    }
+    const snapshot = status.snapshot;
+    if (snapshot.projectKey !== record.projectKey
+      || snapshot.hardware?.deviceId !== record.deviceId
+      || snapshot.sessionId !== record.session.sessionId
+      || snapshot.generation !== record.generation) {
+      return freezeDeep({ available: false, snapshotId, state: 'mismatch', reason: 'scope-mismatch' });
+    }
+    if (status.expired) {
+      return freezeDeep({
+        available: false,
+        snapshotId,
+        state: 'expired',
+        reason: status.expiredReason,
+        expiresAt: snapshot.expiresAt,
+      });
+    }
+    const captured = isPlainObject(snapshot.capture) ? snapshot.capture : {};
+    const registers = isPlainObject(captured.registers) ? captured.registers : {};
+    const registerNames = Object.keys(registers).filter((name) => typeof registers[name] === 'string');
+    const registerItems = registerNames.slice(0, SNAPSHOT_EXCERPT_LIMITS.registers)
+      .map((name) => ({ name, value: registers[name] }));
+    const missingAll = Array.isArray(captured.missing) ? captured.missing : [];
+    const missing = missingAll.slice(0, SNAPSHOT_EXCERPT_LIMITS.missing).map((item) => ({
+      kind: excerptTextOf(item?.kind),
+      name: excerptTextOf(item?.name),
+      reason: excerptTextOf(item?.reason),
+    }));
+    const pcValue = typeof registers.pc === 'string' ? registers.pc : null;
+    const pc = pcValue === null ? null : hexNumber(pcValue);
+    const nearest = pc === null ? { status: 'no-pc', symbol: null } : nearestSymbolOf(record, pc);
+
+    const variableItems = [];
+    const variableSource = Array.isArray(snapshot.variables) ? snapshot.variables : [];
+    for (const metadata of variableSource) {
+      if (variableItems.length >= SNAPSHOT_EXCERPT_LIMITS.variables) break;
+      // 单个变量最多展示 8 字节：更大的对象只给有界前缀，不把 256B 原样搬给窗口。
+      const bounded = {
+        ...metadata,
+        size: Math.min(Number.isInteger(metadata?.size) && metadata.size > 0 ? metadata.size : 4, 8),
+      };
+      const decoded = readVariableFromData(captured, bounded, snapshot.elf);
+      variableItems.push({
+        status: excerptTextOf(decoded.status) ?? 'unknown',
+        name: excerptTextOf(decoded.name) ?? excerptTextOf(metadata?.name),
+        frame: Number.isInteger(decoded.frame) ? decoded.frame : (Number.isInteger(metadata?.frame) ? metadata.frame : null),
+        address: excerptTextOf(decoded.address) ?? excerptTextOf(metadata?.address),
+        size: Number.isInteger(decoded.size) ? decoded.size : null,
+        value: excerptTextOf(decoded.value),
+        symbolMatch: excerptTextOf(decoded.symbolMatch),
+        ...Number.isInteger(metadata?.size) && metadata.size > 8 ? { truncatedValue: true } : {},
+      });
+    }
+
+    const taskItems = [];
+    const taskSource = Array.isArray(snapshot.tasks) ? snapshot.tasks : [];
+    for (const metadata of taskSource) {
+      if (taskItems.length >= SNAPSHOT_EXCERPT_LIMITS.tasks) break;
+      const decoded = readTasksFromData(captured, metadata, snapshot.elf);
+      taskItems.push({
+        status: excerptTextOf(decoded.status) ?? 'unknown',
+        currentTcbPointer: excerptTextOf(decoded.currentTcbPointer),
+        symbolMatch: excerptTextOf(decoded.symbolMatch),
+        note: excerptTextOf(decoded.note),
+      });
+    }
+
+    const memory = [];
+    let memoryBudget = SNAPSHOT_EXCERPT_LIMITS.memoryBytes;
+    const memorySource = Array.isArray(captured.memory) ? captured.memory : [];
+    for (const block of memorySource) {
+      if (memory.length >= SNAPSHOT_EXCERPT_LIMITS.memoryBlocks || memoryBudget <= 0) break;
+      const length = Number.isInteger(block?.length) ? block.length : 0;
+      if (typeof block?.address !== 'string' || length <= 0) continue;
+      const take = Math.min(length, SNAPSHOT_EXCERPT_LIMITS.memoryBytesPerBlock, memoryBudget);
+      const bytes = blockBytesOf(block, take);
+      memory.push({
+        address: block.address,
+        length,
+        capturedBytes: bytes.length,
+        bytes,
+        truncated: bytes.length < length,
+      });
+      memoryBudget -= bytes.length;
+    }
+
+    const stackValue = isPlainObject(captured.stack) ? captured.stack : null;
+    const stackWords = Array.isArray(stackValue?.words) ? stackValue.words : [];
+    const stack = stackValue === null ? null : {
+      pointer: excerptTextOf(stackValue.pointer),
+      depth: stackWords.length,
+      words: stackWords.slice(0, SNAPSHOT_EXCERPT_LIMITS.stackWords),
+      truncated: stackWords.length > SNAPSHOT_EXCERPT_LIMITS.stackWords,
+    };
+
+    const stopId = excerptTextOf(snapshot.stopId);
+    const stopEvent = stopId === null ? null
+      : (Array.isArray(record.stopEvents) ? record.stopEvents.find((event) => event?.stopId === stopId) ?? null : null)
+        ?? (record.stop?.stopId === stopId ? record.stop : null);
+    const stop = stopId === null ? null : {
+      stopId,
+      matched: stopEvent !== null,
+      reason: excerptTextOf(stopEvent?.reason),
+      at: Number.isFinite(stopEvent?.at) ? stopEvent.at : null,
+      source: excerptTextOf(stopEvent?.source),
+      ...excerptTextOf(stopEvent?.handle) === null ? {} : { handle: excerptTextOf(stopEvent.handle) },
+      ...excerptTextOf(stopEvent?.address) === null ? {} : { address: excerptTextOf(stopEvent.address) },
+    };
+
+    const excerpt = {
+      available: true,
+      snapshotId,
+      capturedAt: snapshot.capturedAt,
+      expiresAt: snapshot.expiresAt,
+      runId: excerptTextOf(snapshot.runId),
+      // 运行已切换（reset/新 run）时旧快照仍是历史现场：如实标记，不冒充当前。
+      staleRun: snapshot.runId !== record.runId,
+      stopId,
+      captureStatus: excerptTextOf(snapshot.captureStatus) ?? excerptTextOf(snapshot.completeness) ?? 'unknown',
+      completeness: excerptTextOf(snapshot.completeness),
+      consistency: isPlainObject(snapshot.consistency) ? { ...snapshot.consistency } : null,
+      source: {
+        captured: pcValue !== null,
+        pc: pcValue,
+        pcRegister: pcValue === null ? null : 'pc',
+        symbol: nearest.symbol,
+        symbolStatus: nearest.status,
+        elf: snapshot.elf === null || snapshot.elf === undefined ? null : {
+          ref: excerptTextOf(snapshot.elf.ref),
+          sha256: excerptTextOf(snapshot.elf.sha256),
+          match: isPlainObject(snapshot.elf.match) ? { ...snapshot.elf.match } : null,
+        },
+        // Host 只解析 ELF 符号表，没有 DWARF/行表：行号与源码上下文如实标未采集。
+        line: { available: false, reason: 'no-line-table', note: 'Host 仅解析 ELF 符号表，不含 DWARF/行表' },
+        context: null,
+      },
+      variables: {
+        captured: variableSource.length > 0,
+        total: variableSource.length,
+        truncated: variableSource.length > variableItems.length,
+        reason: variableSource.length === 0
+          ? (snapshot.elf === null || snapshot.elf === undefined ? 'elf-not-captured' : 'not-requested')
+          : null,
+        items: variableItems,
+      },
+      tasks: {
+        captured: taskSource.length > 0,
+        total: taskSource.length,
+        reason: taskSource.length === 0
+          ? (snapshot.elf === null || snapshot.elf === undefined ? 'elf-not-captured' : 'not-requested')
+          : null,
+        items: taskItems,
+      },
+      registers: {
+        captured: registerItems.length > 0,
+        total: registerNames.length,
+        truncated: registerNames.length > registerItems.length,
+        reason: registerItems.length > 0 ? null : 'not-requested',
+        items: registerItems,
+      },
+      memory,
+      stack,
+      stop,
+      missing,
+      missingTotal: missingAll.length,
+      budgetExhausted: captured.budgetExhausted === true,
+      elapsedMs: Number.isFinite(captured.elapsedMs) ? captured.elapsedMs : null,
+      limits: { ...SNAPSHOT_EXCERPT_LIMITS },
+    };
+    excerpt.sizeBytes = jsonBytesOf(excerpt);
+    return freezeDeep(excerpt);
+  }
+
+  /** 一条操作记录 → 窗口反馈形状（含可选快照/实验摘要）；旧 operationLog 不存在时合成一条。 */
+  function operationOf(record, entry, queryNow) {
+    const detail = isPlainObject(entry?.detail) ? entry.detail : {};
+    const operationId = entry?.operationId ?? null;
+    const action = entry?.action ?? 'debug.session.open';
+    const phase = entry?.phase ?? record.session.state;
+    const coreState = entry?.coreState ?? record.lastCores?.[0]?.state ?? 'unknown';
+    let restore = entry?.restore ?? detail.restoreStatus ?? detail.restore
+      ?? record.lastRestore ?? (record.stop ? 'unknown' : 'none');
+    if (restore !== null && typeof restore === 'object') restore = restore.status ?? 'unknown';
+    const observedAt = Number.isFinite(detail.observedAt)
+      ? detail.observedAt
+      : (Number.isFinite(entry?.observedAt) ? entry.observedAt : (record.lastAt ?? record.openedAt));
+    const snapshotId = textOf(detail.snapshotId);
+    const snapshot = snapshotStatusOf(snapshotId, queryNow);
+    const experimentId = textOf(detail.experimentId);
     let evidenceRef;
     if (snapshotId !== null) {
       evidenceRef = {
         kind: 'snapshot',
         snapshotId,
-        sessionId: latest.session.sessionId,
+        sessionId: record.session.sessionId,
         operationId,
         capturedAt: observedAt,
         observedAt,
-        expiresAt: snapshotExpiresAt,
-        expired,
-        ...expiredReason === null ? {} : { reason: expiredReason },
+        expiresAt: snapshot.snapshotExpiresAt,
+        expired: snapshot.expired,
+        ...snapshot.expiredReason === null ? {} : { reason: snapshot.expiredReason },
       };
     } else {
       evidenceRef = {
         kind: 'operation',
         operationId,
-        sessionId: latest.session.sessionId,
+        sessionId: record.session.sessionId,
         observedAt,
       };
     }
     const stale = queryNow - observedAt > 5_000;
     const staleReason = stale ? 'observed-older-than-5s' : null;
     const text = `[dbg] op=${operationId ?? '-'} · action=${action} · phase=${phase} · core=${coreState}`
-      + ` · restore=${restore} · session=${latest.session.sessionId} · source=real${expired ? ' · expired' : ''}`;
+      + ` · restore=${restore} · session=${record.session.sessionId} · source=real${snapshot.expired ? ' · expired' : ''}`;
     const result = {
       operationId,
       action,
@@ -4884,17 +5299,17 @@ export function createDebugToolService({
       coreState,
       restore,
       snapshotId,
-      snapshotState,
-      expired,
-      expiredReason,
-      snapshotExpiresAt,
+      snapshotState: snapshot.snapshotState,
+      expired: snapshot.expired,
+      expiredReason: snapshot.expiredReason,
+      snapshotExpiresAt: snapshot.snapshotExpiresAt,
       observedAt,
       hostTime: observedAt,
       stale,
       staleReason,
-      sessionId: latest.session.sessionId,
-      generation: latest.generation,
-      runId: latest.runId,
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      runId: record.runId,
       source: 'real',
       simulated: false,
       captureStatus: detail.captureStatus ?? null,
@@ -4910,7 +5325,9 @@ export function createDebugToolService({
       hostTime: observedAt,
       observedAt,
       source: 'debug',
-      sessionId: latest.session.sessionId,
+      sessionId: record.session.sessionId,
+      // 无 operationId 的操作（旧/替代调用）用 Host 侧稳定键，窗口据此合并阶段推进。
+      operationKey: entry?.key ?? null,
       operationId,
       action,
       phase,
@@ -4922,10 +5339,10 @@ export function createDebugToolService({
       stale,
       staleReason,
       snapshotId,
-      snapshotState,
-      expired,
-      expiredReason,
-      snapshotExpiresAt,
+      snapshotState: snapshot.snapshotState,
+      expired: snapshot.expired,
+      expiredReason: snapshot.expiredReason,
+      snapshotExpiresAt: snapshot.snapshotExpiresAt,
       captureStatus: detail.captureStatus ?? null,
       before: detail.before ?? null,
       after: detail.after ?? null,
@@ -4934,7 +5351,91 @@ export function createDebugToolService({
       warning: detail.warning ?? null,
       evidenceRef,
       result,
+      snapshotExcerpt: snapshotId === null ? null : excerptOfSnapshot(record, snapshotId, queryNow),
+      experimentExcerpt: experimentId === null ? null : excerptOfExperiment(record, experimentId),
     };
+  }
+
+  /**
+   * 窗口同源摘要：只读本服务最近操作的结构化结果与真实观测时间，交给既有
+   * `devices.state.recent.feedback` 显示；不新增调试卡/DOM/第二条日志。
+   *
+   * S11：`observedAt/hostTime` 固定为该操作完成时的记录，不随查询时钟重取 now；
+   * snapshotId/evidenceRef 与过期/淘汰状态按快照存储核对，不借用视图 `view.stale`。
+   * v1.3 B1：附加有界 `snapshotExcerpt`（源码/变量/寄存器/内存/停止原因/完整性）。
+   */
+  function feedbackFor({ projectKey, deviceId, now: at } = {}) {
+    if (typeof projectKey !== 'string' || projectKey.trim() === ''
+      || typeof deviceId !== 'string' || deviceId.trim() === '') return null;
+    pruneHistory();
+    let latest = null;
+    for (const record of [...sessions.values(), ...closedSessions.values()]) {
+      if (record.projectKey !== projectKey || record.deviceId !== deviceId) continue;
+      if (latest === null || (record.lastAt ?? record.openedAt) > (latest.lastAt ?? latest.openedAt)) latest = record;
+    }
+    if (latest === null) return null;
+    const queryNow = Number.isFinite(at) ? at : now();
+    const log = Array.isArray(latest.operationLog) ? latest.operationLog : [];
+    const entry = log.length > 0
+      ? log[log.length - 1]
+      : {
+        key: `auto:${latest.session.sessionId}:0`,
+        operationId: latest.lastOperationId ?? null,
+        action: latest.lastAction ?? 'debug.session.open',
+        phase: latest.lastPhase ?? latest.session.state,
+        observedAt: latest.lastAt ?? latest.openedAt,
+        coreState: latest.lastCores?.[0]?.state ?? 'unknown',
+        restore: latest.lastRestore ?? (latest.stop ? 'unknown' : 'none'),
+        detail: isPlainObject(latest.lastDetail) ? latest.lastDetail : {},
+      };
+    return operationOf(latest, entry, queryNow);
+  }
+
+  /**
+   * 有界操作列表（N1）：窗口 2s 轮询漏掉的快速操作仍能按 operationId 回看；
+   * 每条操作按需附带同一份 `snapshotExcerpt`/`experimentExcerpt`，并有总字节预算。
+   * 只读会话记录/快照/实验的内存副本，不新建会话、不发命令、不调用 `debug.command`。
+   */
+  function operationsFor({ projectKey, deviceId, now: at, limit } = {}) {
+    if (typeof projectKey !== 'string' || projectKey.trim() === ''
+      || typeof deviceId !== 'string' || deviceId.trim() === '') return null;
+    pruneHistory();
+    const queryNow = Number.isFinite(at) ? at : now();
+    const max = Number.isInteger(limit)
+      ? Math.max(1, Math.min(limit, SHELL_OPERATION_LIMIT))
+      : SHELL_OPERATION_LIMIT;
+    const records = [...sessions.values(), ...closedSessions.values()]
+      .filter((record) => record.projectKey === projectKey && record.deviceId === deviceId)
+      .sort((left, right) => (right.lastAt ?? right.openedAt) - (left.lastAt ?? left.openedAt));
+    const total = records.reduce((sum, record) => (
+      sum + (Array.isArray(record.operationLog) ? record.operationLog.length : 0)
+    ), 0);
+    const operations = [];
+    let excerptBytes = 0;
+    for (const record of records) {
+      const log = Array.isArray(record.operationLog) ? record.operationLog : [];
+      for (let index = log.length - 1; index >= 0; index -= 1) {
+        if (operations.length >= max) break;
+        const value = operationOf(record, log[index], queryNow);
+        const excerptSize = Number.isFinite(value.snapshotExcerpt?.sizeBytes)
+          ? value.snapshotExcerpt.sizeBytes
+          : 0;
+        // 总预算保护：快照摘要按新→旧装填，超预算的旧条目只留元数据。
+        if (excerptSize > 0 && excerptBytes + excerptSize > 16 * 1024) {
+          operations.push(Object.freeze({ ...value, snapshotExcerpt: null, excerptOmitted: true }));
+        } else {
+          excerptBytes += excerptSize;
+          operations.push(value);
+        }
+      }
+      if (operations.length >= max) break;
+    }
+    return Object.freeze({
+      operations: Object.freeze(operations),
+      truncated: total > operations.length,
+      limit: max,
+      total,
+    });
   }
 
   function stats() {
@@ -5045,7 +5546,7 @@ export function createDebugToolService({
     return { ok: failed.length === 0, sessions: results.length, results, failed: failed.length };
   }
   loadRequestLedger();
-  return Object.freeze({ command, feedbackFor, stats, dispose });
+  return Object.freeze({ command, feedbackFor, operationsFor, stats, dispose });
 }
 
 /** 供测试直接验证样本口径（A6 的纯计算部分）。 */

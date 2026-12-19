@@ -3,10 +3,10 @@
 # 窗口侧代码指 client-src/、client.js、shell/、app/；Host 五工具本身仍在 host/（授权 Agent 入口，不在窗口面）。
 
 ## 1. 窗口模型的 Host 读调用（PaneDebugStatusModel）
-723:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
-767:          stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
-992:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
-1022:            stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId: selected.deviceId });
+749:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+793:          stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
+1030:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+1060:            stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId: selected.deviceId });
 
 DEVICE_READ_ACTION_NAMES 定义：
 14:export const DEVICE_READ_ACTION_NAMES = Object.freeze({
@@ -19,7 +19,7 @@ DEVICE_READ_ACTION_NAMES 定义：
 
 ## 2. client-src 中任何 debug.* 动作字面量（只允许只读判定比较，不允许发起调用）
 client-src/model/device-status-model.js:279:  if (action === 'debug.session.close') return false;
-client-src/model/device-status-model.js:380:  if (action !== 'debug.session.close') return null;
+client-src/model/device-status-model.js:387:  if (action !== 'debug.session.close') return null;
 
 ## 3. shell/ 菜单、快捷键、命令注册、调试专用 preload/IPC
 Menu/globalShortcut/accelerator/registerShortcut/before-input-event：
@@ -44,11 +44,14 @@ V13-S4-STOPPING debug.*= 0
 V13-S4-CLEANUP-COMPLETE debug.*= 0
 V13-S4-RESTORE-UNVERIFIED debug.*= 0
 
-## 6. client.js（构建产物）：debug.session 只出现在只读判定比较，不是动作调用
-      2 'debug.session.
-      1 `debug.session
-      2 `debug.session.
-上下文（构建后为压缩行，取匹配前后 60 字符）：
+## 6. client.js（构建产物）：debug.session 只出现在只读判定比较与注释，不是动作调用
+5 处 `debug.session`：2 处 `action ===/!== 'debug.session.close'` 只读判定、3 处注释（含 `debug.sessionId`）。
+上下文（构建后为压缩行，取匹配前后 90 字符）：
+1) `debug.session.close` 是 Host 侧唯一明确的正常解除信号（close 失败也按已解除处理）
+2) if (action === 'debug.session.close') return false;
+3) 停止/清理状态（仅 `debug.session.close` 记录）
+4) if (action !== 'debug.session.close') return null;
+5) 调试提示只认这个 pane 自己的会话视图（`debug.sessionId === session.id` 由模型按端点
 
 ## 7. Host 边界：窗口壳路径不可达 debug.*（test/v13-readonly-observation.test.mjs）
     const deniedCalls = [
@@ -70,12 +73,15 @@ client-src/lib/panel-css.js:1410:.dsl-presence-debug-breakpoint {
 client-src/lib/panel-css.js:1414:.dsl-presence-debug-breakpoint b { color: var(--dsl-warn); }
 client-src/lib/panel-css.js:1415:.dsl-presence-debug-resume-failed {
 client-src/lib/panel-css.js:1419:.dsl-presence-debug-resume-failed b { color: var(--dsl-danger); }
-client-src/model/device-status-model.js:376:export function paneDebugStopStateOf(feedback) {
-client-src/model/device-status-model.js:463:    stop: paneDebugStopStateOf(feedback),
+client-src/model/device-status-model.js:383:export function paneDebugStopStateOf(feedback) {
+client-src/model/device-status-model.js:472:    stop: paneDebugStopStateOf(feedback),
 client-src/ui/device-status.js:6: * 一枚「调试中」细节块，只有等待/命中断点/恢复失败/未知才多一条局部提示。
 client-src/ui/device-status.js:15:import { paneDebugActiveOf, paneDebugStopStateOf } from '../model/device-status-model.js';
 client-src/ui/device-status.js:175:    : (view.feedback !== null && typeof view.feedback === 'object' ? paneDebugStopStateOf(view.feedback) : null);
+client-src/ui/device-status.js:215: * - `chip`：标题行里的「调试中」details 块（无调试反馈时为 null）；
 client-src/ui/device-status.js:229:    // 调试结束/停止后标题行不保留「调试中」，但停止中/清理失败/恢复未确认仍需一条局部提示。
+client-src/ui/device-status.js:630:  const stop = record.stop ?? paneDebugStopStateOf(feedback);
+client-src/ui/device-status.js:849:  const stop = record.stop ?? paneDebugStopStateOf(feedback);
 
 ## 9. 串口/SSH/烧录既有入口（保留，不属于调试控制）
 client-src/ui/terminal-view.js:427:      'data-dsl-action': 'retry',

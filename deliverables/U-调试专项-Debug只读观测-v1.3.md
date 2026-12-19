@@ -3,29 +3,44 @@
 - 工作区：`C:\Users\Administrator\orca\workspaces\dsh-io-workbench\devicebar-electron`（WSL：`/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron`）
 - 分支 / 基线：`devicebar-electron`；接手基线 `9e56f9292ec116fbcf8780796ad3d7c3ef31d7c1`，先以 `3c311ace925c31c6ae59a122b56217dff829e34e` 保存上一 worker 的 WIP checkpoint，再在其上完成。
 - 依据：`deliverables/design-input/明窗-Debug只读观测界面-v1.3.md`、v2.0 五工具契约/A1–A8、item 128（设备摘要栏移除/右栏入口）、item 131（旧 D1/D4 人工调试入口清理）、`docs/ARCHITECTURE.md` 评审约定。
-- 范围：只改本工作区窗口侧只读观测（三处展示 + 四场景）与证据工具；未改 Host 五工具/授权/快照契约，未接真机、未跑真实 OpenOCD、未打开真实串口/SSH、未 push/合 main/打包/安装，未碰 `debug-d0`、`rune-recon`。
+- 范围：窗口侧只读观测（三处展示 + 四场景）与证据工具；v1.3 整改（B1/N1）新增 Host 内部 shell-only 只读投影（`devices.state.recent.snapshotExcerpt` / `debugOperations`），从 Host 已有快照/实验/会话记录生成有界正文摘要，**不新增公开动作、不新建调试会话、不向目标发命令、窗口零 `debug.*`**。未改五工具/授权/快照契约，未接真机、未跑真实 OpenOCD、未打开真实串口/SSH、未 push/合 main/打包/安装，未碰 `debug-d0`、`rune-recon`。
 - 证据：`deliverables/evidence/v13-readonly/`（8 张真 Electron 截图 + 报告、UI/MCP/归档对照、零请求调用快照、入口审计、定向/全量测试原文、变异、编码、12KB）。
+
+## 0. v1.3 整改记录（B1/N1，2026-12-19）
+
+独立评审（`deliverables/U-调试专项-Debug只读观测-v1.3-评审.md`，`c4908bc`）唯一阻塞 B1：窗口只读通道只带调试元数据，宿主已有 `variables/tasks/capture.registers/capture.memory/capture.stack` 却全部显示「未采集/未提供」，S3「结束后查看」未达成。本整改只补只读投影与渲染，不加入口/不接设备/不改授权。
+
+| 项 | 整改 |
+|---|---|
+| **B1 Host 只读正文投影** | `debugTools.operationsFor()`（`host/debug-tool-service.js`）从已存在的会话记录 / 快照 / 实验内存副本生成有界 `snapshotExcerpt`：`source`（pc + 最近 ELF 符号；无 DWARF/行表时行号/上下文单独标未采集）、`variables`/`tasks`、`capture.registers` 原值、`capture.memory` 小切片、`capture.stack` 前 8 字、`stopReason`（按 stopId 对停止事件）、`captureStatus`/`completeness`/`consistency`；实验附 `experimentExcerpt`（条件、verdict/pass、valid/abnormal/invalid/passed 计数、异常样本引用 `experiment:<id>#sample:<n>`）。`recentProjectionOf`（`host/device-actions.js`）把同一次查询的操作列表与摘要放进既有 `devices.state.recent`（`debugOperations` + `snapshotExcerpt`/`experimentExcerpt`）。 |
+| **边界与上限** | 只读 `sessions/closedSessions/snapshots/experiments` 的已有副本；不调用 `command()`、不建会话、不连目标、不暂停/恢复/补读。按 project/device/session/generation 裁剪，运行号变化标 `staleRun`；每设备最近 16 次操作，单快照寄存器 24/变量 8/任务 2/内存 2 块×64B（总量 128B）/栈 8 字/缺失 16；每次响应快照摘要总预算 16 KiB，超预算的旧条目只留元数据（`excerptOmitted`）；过期/淘汰/未匹配/无快照如实返回。 |
+| **UI 渲染** | `renderDebugRecordScene` 优先渲染 `snapshotExcerpt`：PC + 最近符号（`app_main+0x2b`）、ELF ref/sha256/match、变量/插桩值、寄存器原值、内存切片、停止原因、完整性与一致性；行号/上下文单独标「未采集（Host 无 DWARF/行表）」，不再与变量/寄存器的「未提供」混写。`experimentExcerpt` 渲染条件/判定/计数/异常样本引用。只有投影明确 `expired/evicted/mismatch`、无快照或旧 Host 未返回摘要时才保留缺口文案。新事件不抢占阅读、展开/收起仍零 Host 请求、零人工调试按钮。 |
+| **N1 有界操作列表** | 同一 `devices.state.recent.debugOperations` 通道给最近 16 次操作元数据，窗口按 operationId 合并（无 operationId 用 Host `operationKey`），轮询之间完成的动作可补进过程记录。未新增常驻轮询或第二套日志。 |
+
+整改后同一 `snapshotId` 的 **MCP `debug_inspect.read` / 窗口投影 / UI DOM** 三方正文一致（寄存器 pc/ps/a1、变量 `rx_count`、PC/最近符号），S3 结束后展开旧 capture 仍显示寄存器原值而非 gap：见 `operation-crosscheck.json` 的 `content` 段与 `shots/V13-S3-AFTER-END-*.png`、`shots-report.json` 的 `scene.snapshot` 探针。**本整改不宣称评审通过**；交回同一独立评审员定点复核 B1/N1 后再专家复审。
 
 ## 1. 改动摘要
 
 | 文件 | 改动 |
 |---|---|
-| `client-src/model/device-status-model.js` | 新增只读过程记录模型：按 operationId 合并重复采样/阶段推进，无操作号时按动作/阶段/时间/快照/文本哈希稳定区分；每条记录保留 Host 已有字段（action/phase/core/restore/snapshot/stop/evidenceRef/generation/runId），每设备上限 64 条。新增 `paneDebugStopStateOf`（停止中/清理完成/清理未确认/恢复未确认/未知）与每会话唯一「正在阅读」键 `toggleReadingRecord`（纯本地，不发 Host 请求）。 |
-| `client-src/ui/device-status.js` | 新增 `renderPaneDebugRecords`：所属会话 pane 内的过程记录 + 原生 details 就地展开的只读现场。现场逐项显示时间/核/停止编号/完整性/恢复/来源/证据引用，源码位置、变量/插桩值、寄存器原值与位域、复验条件/结果/异常等窗口读通道不提供的项**如实标未采集/未提供/已过期/已淘汰**，不伪造值。停止/清理三态在标题与现场分开显示；chip/hint/record/scene 增加 `data-dsh-debug-session` / `data-dsh-debug-generation` 关联属性。 |
+| `host/debug-tool-service.js` | **整改新增**：会话记录内有界操作日志（最近 16 条，N1）与 `operationsFor()` 只读投影；从已有快照/实验生成有界 `snapshotExcerpt`（源码 PC/符号、变量/任务、寄存器、内存/栈小切片、停止原因、完整性/一致性）与 `experimentExcerpt`（条件/判定/计数/异常样本引用）。无公开动作、无会话/进程/目标命令、无 `debug.*` 调用。 |
+| `host/device-actions.js` | **整改新增**：`recentProjectionOf` 把 `operationsFor()` 的 `debugOperations` 与快照/实验摘要放进既有 `devices.state.recent`；仍只读 `debugTools` 已有内存，不发调试命令。 |
+| `client-src/model/device-status-model.js` | 新增只读过程记录模型：按 operationId 合并重复采样/阶段推进，无操作号时用 Host `operationKey`，再退回动作/阶段/时间/快照/文本哈希；每条记录保留 Host 已有字段（action/phase/core/restore/snapshot/stop/evidenceRef/generation/runId），每设备上限 64 条。消费 `recent.debugOperations` 与 `snapshotExcerpt`/`experimentExcerpt`（N1/B1）。新增 `paneDebugStopStateOf` 与每会话唯一「正在阅读」键 `toggleReadingRecord`（纯本地，不发 Host 请求）。 |
+| `client-src/ui/device-status.js` | 新增 `renderPaneDebugRecords`：所属会话 pane 内的过程记录 + 原生 details 就地展开的只读现场。**整改后优先渲染 `snapshotExcerpt`**（源码 PC/最近符号、变量/插桩、寄存器原值、内存切片、停止原因、完整性/一致性）与 `experimentExcerpt`（条件/判定/计数/异常样本引用）；行号/上下文单独标「未采集」，只有 `expired/evicted/mismatch`、无快照或旧 Host 无摘要时才保留缺口文案，不伪造值。停止/清理三态在标题与现场分开显示；chip/hint/record/scene 增加 `data-dsh-debug-session` / `data-dsh-debug-generation` 关联属性。 |
 | `client-src/ui/terminal-view.js` | 在所属会话 pane 的终端时间线上方挂过程记录；SSH 终端模式保持原样，不新增高度。 |
 | `client-src/ui/panel.js` | 展开/收起记录只调用 `PaneDebugStatusModel.toggleReadingRecord`（本地阅读键），不触发刷新。 |
 | `client-src/lib/i18n.js` | zh/en 对称新增过程记录/只读现场/停止三态/缺口文案与「调试会话/代次」字段（记录标签由「调试中」改为「调试操作」，避免把历史操作误读成当前状态）。 |
 | `client-src/lib/panel-css.js` | 过程记录与只读现场样式；收起时紧凑，展开时最高 `min(60vh, 560px)`，不再把源码/缺口区挤进 240px 滚动条。 |
 | `client.js` | `node scripts/build-client.mjs` 重建（生成区与源码一致）。 |
-| `test/v13-readonly-observation.test.mjs` | 新增 10 项离线回归：记录合并/上限、阅读键与新事件不抢占、停止三态、现场字段与缺口/过期/淘汰、复验缺口、无人工按钮、窗口关闭/重开不改调试状态、真挂载层（jsdom + React + 真 `client.js`）展开/收起零请求、真 `debugTools` + 假 OpenOCD 的窗口只读隔离与 UI/MCP/归档同 operationId 对照。 |
-| `scripts/v1.3-readonly-observation/scenarios.mjs` | 四场景 8 个真 Electron 剧本：S1 未发起/回看旧现场、S2 全程无人点击双栏、S3 结束后查看/新事件不抢占、S4 停止中/清理完成/恢复未确认。 |
+| `test/v13-readonly-observation.test.mjs` | 10 项离线回归：记录合并/上限、阅读键与新事件不抢占、停止三态、现场字段与缺口/过期/淘汰、复验条件/结果/异常、无人工按钮、窗口关闭/重开不改调试状态、真挂载层（jsdom + React + 真 `client.js`）展开/收起零请求、真 `debugTools` + 假 OpenOCD 的窗口只读隔离与 UI/MCP/归档同 operationId 对照。**整改扩展**（不增加用例数）：摘要可用时显示寄存器/变量原值且不再出现对应缺口、行号单独标未采集；`debugOperations` 补回遗漏操作；真 `debugTools` 下 S3 关闭后旧 capture 仍显示寄存器原值。 |
+| `scripts/v1.3-readonly-observation/scenarios.mjs` | 四场景 8 个真 Electron 剧本：S1 未发起/回看旧现场、S2 全程无人点击双栏、S3 结束后查看/新事件不抢占、S4 停止中/清理完成/恢复未确认。**整改扩展**：剧本 Host 提供与 Host 同形的 `debugOperations`/`snapshotExcerpt`/`experimentExcerpt`；探针增加 `scene.snapshot`（PC/符号/行号/寄存器/变量/内存/复验）。 |
 | `scripts/v1.3-readonly-observation/mutations.mjs` | 6 条生产行为变异：窗口发起调试、人工停止按钮、展开触发补读、新事件覆盖阅读键、伪造寄存器值、停止冒充完成。 |
-| `test/v13-readonly-crosscheck.mjs` | 证据辅助：真 `debugTools` + 假 OpenOCD，输出 UI/MCP/归档同 operationId 的字段对照 JSON（不参与 `npm test` 的 `*.test.mjs` 收集）。 |
+| `test/v13-readonly-crosscheck.mjs` | 证据辅助：真 `debugTools` + 假 OpenOCD + 合成 ELF 符号表；输出同一 `snapshotId` 的 **MCP `debug_inspect.read` / 窗口投影 / UI DOM** 正文对照（寄存器 pc/ps/a1、变量 `rx_count`、PC/最近符号、行号缺口），以及 UI/MCP/归档同 operationId 标识符对照与 S3 关闭后旧现场断言（不参与 `npm test` 的 `*.test.mjs` 收集）。 |
 | `scripts/u36/capture/main.mjs`、`steps.mjs` | 证据工具扩展 `hostCalls` 步骤：只记录当前剧本主机调用快照，不产生新请求；其余行为不变。 |
 | `docs/MCP-TOOLS.md` | S11 增补 v1.3 item 130 只读过程记录/现场口径（窗口仍零 `debug.*`）。 |
 | `deliverables/U-调试专项-Debug只读观测-v1.3.md`、`deliverables/evidence/v13-readonly/*` | 本报告与证据。 |
 
-Host 侧行为 0 改动：`host/`、`app/`、`mcp/`、`shell/` 无 diff（`docs/` 仅说明）。窗口仍只调用 `devices.list` / `devices.state` 两个既有只读设备投影。
+Host 侧：五工具动作/授权/grant/快照 TTL 契约与 `app/`、`mcp/`、`shell/` 无改动；整改只在 `host/debug-tool-service.js` 增加内部只读投影方法、在 `host/device-actions.js` 的既有 `devices.state` 附加字段。窗口仍只调用 `devices.list` / `devices.state` 两个既有只读设备投影，零 `debug.*`。
 
 ## 2. 三处展示
 
@@ -48,11 +63,16 @@ Host 侧行为 0 改动：`host/`、`app/`、`mcp/`、`shell/` 无 diff（`docs/
 ### 2.3 只读现场
 
 - 点击一条记录用原生 `<details>` 就地展开：时间/核/停止编号/停止原因/完整性/恢复结果/来源/证据引用/前后状态；停止类记录另列停止/清理状态与清理结果。
-- 源码位置及上下文、已采变量与插桩值、硬件寄存器原值与位域、复验条件/结果/异常：窗口只读通道 `devices.state.recent.feedback` **不携带**这些内容（快照正文只在 Host，经 MCP `debug_inspect.read` 读取）。界面按 v1.3「未采集/无法匹配/过期/未知如实显示」逐项标注，不伪造十六进制值/变量名/verdict；快照过期/淘汰分别标「已过期/已淘汰」。
-- 复验（`debug.experiment`）记录列出条件/结果/异常相关现场缺口，并保留证据引用供回看。
+- **源码位置及上下文（B1）**：Host 只读投影从快照寄存器取 `pc`，从当前/已关闭会话保留的 ELF 符号表找最近符号（如 `app_main+0x2b`），并给 ELF ref/sha256/`match=unverified`。Host 只解析符号表、没有 DWARF/行表，因此行号/上下文**单独**标「未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表」，与变量/寄存器的「未提供」分开。
+- **已采变量与插桩值（B1）**：显示快照里实际解码的变量名/值/地址/大小/符号匹配；单变量最多展示前 8 字节，超出标「仅前 8 字节」；本次 capture 未包含变量时标「未采集：本次 capture 未包含变量」。
+- **硬件寄存器原值与位域（B1）**：显示快照 `capture.registers` 的原值（pc/ps/a1 等）与未采到的寄存器/原因；位域定义不在 Host 快照里，仍标「未提供：Host 未提供寄存器位域定义」，不推断。
+- **内存/栈（B1）**：最多 2 块 × 64B（总量 128B）内存小切片与栈前 8 字，标明截断。
+- **停止原因（B1）**：按快照 `stopId` 在 Host 停止事件里找原因（如 `capture（stop-snap-…）`）；事件里没有该 stopId 时标「未匹配」，不把 action/before/after 猜成原因。
+- **复验（B1）**：`debug.experiment` 记录显示 Host 已有实验摘要的条件（trigger/compare/repeat/timeout/onGap）、verdict/pass、valid/abnormal/invalid/passed 计数与异常样本引用（`experiment:<id>#sample:<n>`）；实验被淘汰/作用域不匹配/尚未产生结果时分别如实标注。
+- **缺口兜底**：只有快照 `expired/evicted`、作用域 `mismatch`、本操作无快照或旧 Host 未返回摘要时，才保留「未采集/未提供/已过期/已淘汰」；不伪造十六进制值/变量名/verdict。
 - **新事件不抢占**：阅读键只存在窗口模型；新记录默认收起，正在阅读的旧记录保持展开且内容仍是旧 operationId/snapshotId（单测 + `V13-S3-NEW-EVENT` + 真挂载层）。
-- **展开/收起零请求**：只改本地阅读键；`V13-S1-OLD-SCENE` 的 Host 调用快照 9→9，`V13-S3-AFTER-END` 为 12→12→12（完全一致）；单测断言 toggle 前后调用数不变。
-- 关闭窗口/重开：只清本地定时器/订阅，不发 Host 请求；重开模型仍从 Host 读到同一反馈（单测）。浏览/关闭不改变调试状态，也不提供停止/恢复动作。
+- **展开/收起零请求**：只改本地阅读键；`V13-S1-OLD-SCENE` 的 Host 调用快照 9→9（含新增操作列表的同一次 `devices.state`，不新增请求），`V13-S3-AFTER-END` 为 12→12→12；单测断言 toggle 前后调用数不变。
+- 关闭窗口/重开：只清本地定时器/订阅，不发 Host 请求；重开模型仍从 Host 读到同一反馈与操作列表。浏览/关闭不改变调试状态，也不提供停止/恢复动作。
 
 ## 3. 四场景结果（真 Electron 1440×900 + 剧本主机）
 
@@ -60,9 +80,9 @@ Host 侧行为 0 改动：`host/`、`app/`、`mcp/`、`shell/` 无 diff（`docs/
 
 | 场景 | 剧本/步骤 | 实测结果 |
 |---|---|---|
-| **Agent 尚未发起** | `V13-S1-IDLE`：打开界面、s1↔s2 切换会话、等 2.6s；`V13-S1-OLD-SCENE`：只有一条旧 close 记录，展开/收起；隔离测试：真 `debugTools` + 假 OpenOCD | 0 调试 chip/hint/记录；两树行仍在线；窗口调用只有 `devices.list/state`、`sessions.*`、`ports.list`、`ssh.*`，`debug.*` **0**；旧记录展开 Host 调用 9→9，零调试按钮；隔离测试中壳路径 `debug.session/control/inspect/experiment` 全部 `host/internal` 拒绝，`sessions=0`、适配器进程 0；授权 Agent（MCP 令牌）仍可 `open→capture`，窗口用同一 feedback 观察。 |
-| **全程无人点击** | `V13-S2-NO-CLICKS`：LoRa 双栏；剧本按 Host 已有反馈推进 open(waiting)→resume(core=halted)→capture→experiment(completed)；人只切分栏/看日志 | s1 过程记录 **4** 条（等待/停机/取证/复验），s2 **0** 条不串台；两张会话卡在线（树行有在线圆点）；无等待人工处理的步骤；`debug.*` 0；Host 调用 25 次全部是只读发现/会话投影。 |
-| **调试结束后才查看** | `V13-S3-AFTER-END`：先 capture 留下旧现场，随后 close；再展开/收起旧 capture；`V13-S3-NEW-EVENT`：展开旧记录后到达新的 halt 记录 | 结束后 pane 无「调试中」；记录 2 条（capture + close）；展开现场显示同一 `op-after-cap-01` / `snap-after-01` / 会话 `dbg-lora-tx` / 代次 `1` / `restore=resumed` / `captureStatus=complete`，缺数据项如实标未采集/未提供；Host 调用 12→12→12；新事件后旧记录仍展开且 operation/snapshot 不变，新记录默认收起。 |
+| **Agent 尚未发起** | `V13-S1-IDLE`：打开界面、s1↔s2 切换会话、等 2.6s；`V13-S1-OLD-SCENE`：只有旧 capture + 旧 close 记录，展开/收起；隔离测试：真 `debugTools` + 假 OpenOCD | 0 调试 chip/hint/记录；两树行仍在线；窗口调用只有 `devices.list/state`、`sessions.*`、`ports.list`、`ssh.*`，`debug.*` **0**；旧 capture 记录展开后显示 Host 已有快照的 PC/符号、变量与寄存器原值（行号单独标未采集），展开 Host 调用 9→9，零调试按钮；隔离测试中壳路径 `debug.session/control/inspect/experiment` 全部 `host/internal` 拒绝，`sessions=0`、适配器进程 0；授权 Agent（MCP 令牌）仍可 `open→capture`，窗口用同一 feedback/操作列表观察。 |
+| **全程无人点击** | `V13-S2-NO-CLICKS`：LoRa 双栏；剧本按 Host 已有反馈推进 open(waiting)→resume(core=halted)→capture→experiment(completed)；人只切分栏/看日志 | s1 过程记录 **4** 条（等待/停机/取证/复验），s2 **0** 条不串台；捕获记录带快照正文摘要，复验记录带条件/判定/计数；两张会话卡在线（树行有在线圆点）；无等待人工处理的步骤；`debug.*` 0；Host 调用 25 次全部是只读发现/会话投影。 |
+| **调试结束后才查看** | `V13-S3-AFTER-END`：先 capture 留下旧现场，随后 close；再展开/收起旧 capture；`V13-S3-NEW-EVENT`：展开旧记录后到达新的 halt 记录 | 结束后 pane 无「调试中」；记录 2 条（capture + close）；展开旧现场显示同一 `op-after-cap-01` / `snap-after-01` / 会话 `dbg-lora-tx` / 代次 `1` / `restore=resumed` / `captureStatus=complete`，并显示 **PC `0x42015a2b` + 最近符号 `app_main`、寄存器 pc/ps/a1 原值、变量 `rx_count=0x2a`/`tx_dropped=0x00000000`、内存切片、停止原因 `capture`**；行号单独标未采集，只有位域定义标未提供。Host 调用 12→12→12；新事件后旧记录仍展开且 operation/snapshot/正文不变，新记录默认收起。 |
 | **通过对话停止** | `V13-S4-STOPPING`（phase=closing）、`V13-S4-CLEANUP-COMPLETE`（succeeded+resumed）、`V13-S4-RESTORE-UNVERIFIED`（succeeded+core=unknown/restore=unverified） | 停止中：局部提示「停止中」+ 记录标签 `stopping`，不显示「调试中」，无停止按钮；清理完成：提示收起，记录标「清理完成」并写明逐项清理明细未提供；恢复未确认：提示「恢复未确认」，不出现「已停止」，无恢复按钮。窗口关闭/浏览不改调试状态由单测覆盖。 |
 
 ## 4. 禁止从明窗发起调试
@@ -76,9 +96,23 @@ Host 侧行为 0 改动：`host/`、`app/`、`mcp/`、`shell/` 无 diff（`docs/
 - **无人工控制入口**：无新建调试会话/附加探针/启动/重发/重试/代发；无暂停/继续/单步/停止/断点编辑/读写寄存器/接管/实验取消；无人工 Watch 配置/采集建议/复制复查/提交 Agent/手动比较/确认放行/独立工作台。记录/现场内按钮数为 0（快照或 operation 证据）；只有既有的日志/历史证据入口与只读刷新在 chip 上，二者都只打开已有查看器/重读设备投影。
 - 普通串口「暂停」是暂停日志自动滚动，不是 CPU 停机；串口发送、SSH 输入/输入权仲裁、设备管理、烧录按既有规则保留。
 
-## 5. UI / MCP / 归档同 operationId 对照
+## 5. UI / MCP / 归档对照（标识符 + 正文）
 
-`test/v13-readonly-crosscheck.mjs`（真 `debugTools` + 假 OpenOCD 子进程；窗口模型只读 `devices.list/state`）输出见 `deliverables/evidence/v13-readonly/operation-crosscheck.json`：
+`test/v13-readonly-crosscheck.mjs`（真 `debugTools` + 假 OpenOCD 子进程 + 合成 ELF 符号表；窗口模型只读 `devices.list/state`）输出见 `deliverables/evidence/v13-readonly/operation-crosscheck.json`。
+
+### 5.1 同一 `snapshotId` 的正文三方对照（B1）
+
+| 字段 | MCP `debug_inspect.read` | 窗口只读投影 `snapshotExcerpt` | UI DOM | 一致 |
+|---|---|---|---|---|
+| snapshotId | `snap-1` | `snap-1` | `snap-1` | ✅ |
+| registers pc/ps/a1 | `0x42015a2b` / `0x00060920` / `0x3fcdb1a0` | 同 | 同（`data-dsh-scene-register`） | ✅ |
+| variable `rx_count` | `0x3fcdb1a0` | 同 | 同（`data-dsh-scene-variable`） | ✅ |
+| source pc / symbol | —（inspect 不返回源码位置） | `0x42015a2b` / `app_main` | 同 | ✅（投影/UI） |
+| source line | — | `line.available=false`（`no-line-table`） | `data-dsh-scene-source-line=not-captured` | ✅（行号单独标未采集） |
+| variables/registers 缺口 | — | — | 无 gap 节点（只有位域定义未提供） | ✅ |
+| S3 关闭后旧 capture | — | `snapshotExcerpt.available=true`，pc/变量仍可读 | 旧记录显示寄存器/变量原值、无对应 gap | ✅ |
+
+### 5.2 标识符 / 归档对照
 
 | 字段 | MCP 返回 | 窗口只读反馈 | UI 过程记录 | Host 审计（归档） | 一致 |
 |---|---|---|---|---|---|
@@ -86,17 +120,17 @@ Host 侧行为 0 改动：`host/`、`app/`、`mcp/`、`shell/` 无 diff（`docs/
 | snapshotId | `snap-1` | `snap-1` | `snap-1` | `snap-1` | ✅ |
 | sessionId | `dbg-1`（open） | `dbg-1` | `dbg-1` | —（审计白名单不含） | ✅（MCP/反馈/UI） |
 | generation | `1`（open） | `1` | `1` | — | ✅（MCP/反馈/UI） |
-| action / phase | `capture` / `succeeded` | `debug.control.capture` / `succeeded` | 同反馈 | 审计 `debug.control` / `succeeded` | ✅ |
+| action / phase | `debug.control/capture` / `succeeded` | `debug.control.capture` / `succeeded` | 同反馈 | 审计 `debug.control` / `succeeded` | ✅ |
 | core / restore | `running` / `resumed` | `running` / `resumed` | `running` / `resumed` | 审计有 core=0 阶段信息 | ✅ |
 | close operationId | — | `op-cross-close` | `op-cross-close` | `op-cross-close` | ✅ |
 
-单测同时断言 capture 审计的 `details.snapshotId` 等于 MCP/窗口的 snapshotId，open/capture/close 三个 operationId 在归档里齐全；UI 记录保留 capture 与 close 两条，close 后 `active=false`、停止态 `cleanup-complete`。
+单测同时断言 capture 审计的 `details.snapshotId` 等于 MCP/窗口的 snapshotId，open/capture/close 三个 operationId 在归档里齐全；UI 记录保留 open/capture/close 三条（N1 有界操作列表），close 后 `active=false`、停止态 `cleanup-complete`。
 
 ## 6. 零硬件请求 / 零调试调用证据
 
-- `V13-S1-OLD-SCENE`：展开前/展开后 Host 调用快照完全一致（9 条：`ssh.guard.get,ports.list,sessions.list,ssh.profiles.list,devices.list,devices.state,sessions.activate,sessions.list,devices.list`）。
+- `V13-S1-OLD-SCENE`：展开前/展开后 Host 调用快照完全一致（9 条：`ssh.guard.get,ports.list,sessions.list,ssh.profiles.list,devices.list,devices.state,sessions.activate,sessions.list,devices.list`）；新增的 `debugOperations`/`snapshotExcerpt` 只是同一次 `devices.state` 响应里的数据，不产生新请求。
 - `V13-S3-AFTER-END`：收起→展开→收起三次快照均为 12 条且完全一致；无 `debug.*`。
-- 单测：`toggleReadingRecord` 前后 `rpc` 调用数不变；新事件刷新最多一次 `devices.list` + 一次 `devices.state`，零 `debug.*`。
+- 单测：`toggleReadingRecord` 前后 `rpc` 调用数不变；新事件刷新最多一次 `devices.list` + 一次 `devices.state`，零 `debug.*`；真 `debugTools` 隔离用例断言 `created[0].count()` 在窗口读取前后不变（不向目标发调试命令）。
 - 8 个剧本 `debug.*` 全为 0；窗口浏览不触发 `serial.read/logs.read/serial.raw.read` 补读。
 - 说明：现有 chip 的 details 展开会按 item 128 既有行为重读一次 `devices.state`（只读设备投影，非硬件调试命令）；记录自身的展开/收起不触发任何 Host 调用。
 
@@ -112,7 +146,7 @@ Host 侧行为 0 改动：`host/`、`app/`、`mcp/`、`shell/` 无 diff（`docs/
 | T3 架构/守卫/契约：`test/architecture.test.mjs test/architecture-guard-mutations.test.mjs test/client-src-isolation.test.mjs test/client-src-drift.test.mjs test/mcp-face.test.mjs test/driver-contract.test.mjs` | **122 tests / 122 pass / 0 fail** |
 | 变异（`node scripts/v1.3-readonly-observation/mutations.mjs`） | **6/6 全部被定向用例捕获；源码 SHA-256 全部逐字节还原**（原始输出 `mutations.txt`） |
 | `test/encoding.test.mjs` | **5 pass / 1 fail**：唯一失败为基线 `4f74a5b` 带入的 `deliverables/design-input/rereview-125/budget.mjs` 与 `deliverables/evidence/debug-five/rework-r3/adapted/budget.mjs`（`git ls-files --eol` 为 `i/none`），与 item 131 报告一致；本单元新增/修改文件均被 `.gitattributes` 钉住且 LF 入库 |
-| 全量 `npm test`（`node --test --test-isolation=none "test/*.test.mjs"`） | **2024 tests / 2006 pass / 8 fail / 10 skipped / exit=1**（`duration_ms 390556.8`，原始输出 `full-test.txt`）；8 红与 item 131 基线逐条同名：`ensure-electron` 4 项（已装 Electron 45.7.0 vs 固定 44.12.2）、`host-composition` 2 项、`intermittent-tools` 1 项、`encoding` 1 项（上述两个 `budget.mjs` 的 `i/none`）。本单元新增 10 项全部通过，无新增红、无用例删除 |
+| 全量 `npm test`（`node --test --test-isolation=none "test/*.test.mjs"`） | **2024 tests / 2006 pass / 8 fail / 10 skipped / exit=1**（`duration_ms 389926.5`，原始输出 `full-test.txt`）；8 红与 item 131 基线逐条同名：`ensure-electron` 4 项（已装 Electron 45.7.0 vs 固定 44.12.2）、`host-composition` 2 项、`intermittent-tools` 1 项、`encoding` 1 项（上述两个 `budget.mjs` 的 `i/none`）。本单元新增 10 项全部通过，无新增红、无用例删除 |
 
 变异明细：
 
@@ -132,15 +166,17 @@ Host 侧行为 0 改动：`host/`、`app/`、`mcp/`、`shell/` 无 diff（`docs/
 ## 9. 未验 / 残余 / 边界
 
 - **未接真机/真实 OpenOCD/真实串口/SSH**：Electron 截图与四场景使用 `scripts/u36/capture` 的剧本主机（隔离假数据）；五工具隔离使用假 OpenOCD 子进程（真子进程、本机临时端口、合成数据）。既有真实 S3 证据仅作历史基线，未重跑。
-- **窗口读通道的能力边界**：`devices.state.recent.feedback` 不提供源码位置/上下文、已采变量/插桩值、寄存器原值/位域定义、复验 verdict/计数；界面因此按 v1.3 如实标「未采集/未提供/已过期/已淘汰」。若评审要求窗口内直接看到这些快照正文，需要另行设计只读快照投影（会触碰 Host 契约/授权边界），本单元没有新增 Host 路由或 `debug.*` 调用。
-- **真实 Agent 进程与真 Electron 窗口联调未做**：隔离测试用真 `debugTools` + MCP 令牌走同一 `dispatchDebug` 反馈形状；真实 MCP 客户端接入窗口运行期的端到端留待后续。
+- **窗口只读投影的边界（整改后）**：`devices.state.recent` 现在带 `snapshotExcerpt`/`experimentExcerpt` 与有界 `debugOperations`，数据全部来自 Host 已有快照/实验/会话记录；仍不提供 DWARF/行表，因此源码行号/上下文固定标「未采集」（Host 仅解析 ELF 符号表）。位域定义不在快照契约里，固定标「未提供」且不推断。摘要按 16 KiB/次预算与新→旧装填，超出预算的旧操作只留元数据（`excerptOmitted`）——窗口可继续用 MCP `debug_inspect.read` 读完整快照。没有新增公开动作、Host 路由或 `debug.*` 调用。
+- **真实 Agent 进程与真 Electron 窗口联调未做**：隔离测试用真 `debugTools` + MCP 令牌走同一 `dispatchDebug` 反馈形状；四场景用剧本 Host 合成与 Host 同形的 `debugOperations`/摘要；真实 MCP 客户端接入窗口运行期的端到端留待后续。
 - **烧录分阶段日志**：沿用既有实现，本单元未改；只由 T2/全量既有用例回归，没有新增烧录剧本。
 - 记录按 Host 提供的 `observedAt` 排序；Host 未提供代次/运行号时字段留空（不推断）。历史日志查看器/源码查看器没有在本单元重新做端到端（窗口不新增相关入口）。
 - 12KB 余量仅 2 B 是既有基线状态；后续任何 MCP 工具面改动都需要先处理预算。
+- **评审 N2–N7 处置**：N2（停止提示取最后一条记录）、N3（close 的 cleanup/finalCores 未进投影）、N4（64 条上限/设备消失清理用例偏弱）、N5（`scenario-results.json` 缺入库生成器）、N6（报告文字精度，已在本整改中修正 §2.3/S2 调用描述）、N7（窗口级关闭未端到端）记录为**已接受/后续**，本单元不扩大改动面；其中 N1 已在本整改内处理。
 
 ## 10. 提交与工作区
 
 - WIP checkpoint（接手前原样保存）：`3c311ace925c31c6ae59a122b56217dff829e34e`。
 - 实现提交：`46cbcc0ceab5015f888b6fdfcc2bd573acce5096`（含代码、`client.js`、测试、剧本、变异/对照脚本、文档、报告与证据）。
-- 报告回填提交：见 `git log -1`（仅回填提交 sha 与工作区状态）。
+- v1.3 整改提交：见 `git log -1`（B1/N1：Host shell-only 只读正文投影、窗口渲染、操作列表、测试/剧本/证据；本整改不宣称评审通过）。
+- 报告回填提交：见后续提交（仅回填提交 sha 与工作区状态）。
 - 提交后 `git status --short`：为空（工作区干净）。未 push、未合 main、未打包/安装。

@@ -1508,6 +1508,25 @@ export const PANEL_CSS = `.dsl-panel,
 .dsl-debug-scene-gap { display: flex; flex-direction: column; gap: 1px; }
 .dsl-debug-scene-gap b { color: var(--dsl-muted); font-weight: 600; }
 .dsl-debug-scene-gap span { color: var(--dsl-text); }
+/* B1：有快照摘要时按段展示源码/变量/寄存器/内存；高度交给外层记录区滚动，不嵌套第二层裁切。 */
+.dsl-debug-scene-snapshot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 6px;
+  border: var(--dsl-hairline) solid var(--dsl-line);
+  border-radius: var(--dsl-radius-md);
+  background: var(--dsl-surface);
+}
+.dsl-debug-scene-snapshot-section { display: flex; flex-direction: column; gap: 1px; }
+.dsl-debug-scene-snapshot-label { color: var(--dsl-muted); font-weight: 600; }
+.dsl-debug-scene-value {
+  font-family: var(--dsl-font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  color: var(--dsl-text);
+}
 .dsl-debug-scene-full {
   width: 100%;
   max-height: 200px;

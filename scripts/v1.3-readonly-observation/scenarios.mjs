@@ -104,6 +104,91 @@ const deviceFeedback = {
 };
 
 /**
+ * 合成 Host `snapshotExcerpt`（与 host/debug-tool-service.js 的只读投影同形）。
+ * 这些值来自剧本替身的"Host 已有快照"，窗口不得自行补值。
+ */
+const snapshotExcerptOf = (snapshotId, overrides = {}) => ({
+  available: true,
+  snapshotId,
+  capturedAt: NOW - 5000,
+  expiresAt: NOW + 595_000,
+  captureStatus: 'complete',
+  completeness: 'complete',
+  consistency: { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
+  runId: 'run-lora-01',
+  staleRun: false,
+  stopId: `stop-${snapshotId}`,
+  source: {
+    captured: true,
+    pc: '0x42015a2b',
+    pcRegister: 'pc',
+    symbol: { name: 'app_main', address: '0x42015a00', offset: 0x2b, size: 0x100, type: 'FUNC', containsPc: true },
+    symbolStatus: 'ok',
+    elf: { ref: 'lora-tx', sha256: 'ab'.repeat(32), match: { verified: false } },
+    line: { available: false, reason: 'no-line-table', note: 'fixture' },
+    context: null,
+  },
+  variables: {
+    captured: true,
+    total: 2,
+    truncated: false,
+    reason: null,
+    items: [
+      { status: 'ok', name: 'rx_count', frame: 0, address: '0x3fcdb1a0', size: 4, value: '0x2a', symbolMatch: null },
+      { status: 'ok', name: 'tx_dropped', frame: 0, address: '0x3fcdb1a4', size: 4, value: '0x00000000', symbolMatch: null },
+    ],
+  },
+  tasks: { captured: false, total: 0, reason: 'not-requested', items: [] },
+  registers: {
+    captured: true,
+    total: 3,
+    truncated: false,
+    reason: null,
+    items: [
+      { name: 'pc', value: '0x42015a2b' },
+      { name: 'ps', value: '0x00060920' },
+      { name: 'a1', value: '0x3fcdb1a0' },
+    ],
+  },
+  memory: [{ address: '0x3fcdb1a0', length: 8, capturedBytes: 8, bytes: ['0x2a', '0x00', '0x00', '0x00', '0x00', '0x00', '0x00', '0x00'], truncated: false }],
+  stack: null,
+  stop: { stopId: `stop-${snapshotId}`, matched: true, reason: 'capture', at: NOW - 5000, source: 'capture-precheck' },
+  missing: [],
+  missingTotal: 0,
+  budgetExhausted: false,
+  elapsedMs: 12,
+  limits: {},
+  ...overrides,
+});
+
+/** 合成 Host `experimentExcerpt`（v1.3 B1：复验条件/判定/计数/异常样本引用）。 */
+const experimentExcerptOf = (experimentId, overrides = {}) => ({
+  available: true,
+  experimentId,
+  planId: 'plan-lora-01',
+  state: 'completed',
+  reason: 'trigger-complete',
+  startedAt: NOW - 1000,
+  endedAt: NOW - 100,
+  conditions: {
+    trigger: { source: 'serial_event', streamRef: 's1', contains: '+EVT:SENDED', gapThresholdMs: null },
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 1000 },
+    repeat: 4,
+    requiredEvents: 5,
+    timeoutMs: 30_000,
+    onGap: 'invalidate',
+  },
+  verdict: 'pass',
+  pass: true,
+  counts: { triggered: 5, events: 5, valid: 4, invalid: 0, abnormal: 0, passed: 4, duplicates: 0, filtered: 0, missedTriggers: 0 },
+  stats: { minMs: 990, maxMs: 1050, meanMs: 1012.5 },
+  abnormal: { count: 0, samples: [] },
+  invalid: { count: 0, samples: [] },
+  lateAudit: { received: 0, duplicates: 0 },
+  ...overrides,
+});
+
+/**
  * 合成 Host `devices.state.recent.feedback`（与 host/device-actions.js recentProjectionOf
  * 透传的字段同形）。缺省字段保持 null，不补假值。
  */
@@ -172,6 +257,9 @@ const dbgFeedback = (overrides = {}) => {
     warning,
     evidenceRef,
     result,
+    operationKey: null,
+    snapshotExcerpt: overrides.snapshotExcerpt ?? null,
+    experimentExcerpt: overrides.experimentExcerpt ?? null,
     simulated: false,
     step: 1,
     steps: 1,
@@ -190,7 +278,8 @@ const captureFeedbackOf = (operationId, observedAt, snapshotId) => dbgFeedback({
   captureStatus: 'complete',
   before: 'running',
   after: 'running',
-  stopId: `stop-${operationId}`,
+  stopId: `stop-${snapshotId}`,
+  snapshotExcerpt: snapshotExcerptOf(snapshotId),
 });
 
 const closeFeedbackOf = (operationId, observedAt, overrides = {}) => dbgFeedback({
@@ -221,11 +310,20 @@ const baseScript = (overrides = {}, sessions = SESSIONS) => ({
   ...overrides,
 });
 
-const stateOf = (device, feedback) => ({
+/**
+ * `stateOf` 额外接受 Host 的有界操作列表（`debugOperations`，新的在前或旧的在前都按
+ * 窗口模型的实际读取顺序处理；这里按时间顺序给）。这是 N1 的窗口侧投影形状。
+ */
+const stateOf = (device, feedback, operations = null) => ({
   ...device,
-  recent: feedback === null
+  recent: feedback === null && operations === null
     ? null
-    : { feedback, evidenceRef: feedback.evidenceRef ?? null, capturedAt: NOW },
+    : {
+      feedback,
+      evidenceRef: feedback?.evidenceRef ?? null,
+      capturedAt: NOW,
+      ...operations === null ? {} : { debugOperations: { operations, truncated: false, limit: 16 } },
+    },
 });
 
 /**
@@ -289,6 +387,35 @@ const PROBE = `(() => {
         text: clip(scene.innerText, 1800),
         fields,
         gaps,
+        // B1：快照正文探针（源码 PC/符号、变量、寄存器、内存、停止原因、复验摘要）。
+        snapshot: {
+          state: scene.getAttribute('data-dsh-debug-scene-snapshot-excerpt'),
+          container: scene.querySelector('[data-dsh-scene-snapshot]')?.getAttribute('data-dsh-scene-snapshot') ?? null,
+          sourcePc: scene.querySelector('[data-dsh-scene-source-pc]')?.getAttribute('data-dsh-scene-source-pc') ?? null,
+          sourceSymbol: scene.querySelector('[data-dsh-scene-source-pc]')?.getAttribute('data-dsh-scene-source-symbol') ?? null,
+          sourceLine: scene.querySelector('[data-dsh-scene-source-line]')?.getAttribute('data-dsh-scene-source-line') ?? null,
+          stopReason: scene.querySelector('[data-dsh-scene-field="stop-reason"] dd')?.getAttribute('data-dsh-scene-stop-reason') ?? null,
+          registers: Array.from(scene.querySelectorAll('[data-dsh-scene-register]')).map((node) => ({
+            name: node.getAttribute('data-dsh-scene-register'),
+            value: node.getAttribute('data-dsh-scene-register-value'),
+          })),
+          variables: Array.from(scene.querySelectorAll('[data-dsh-scene-variable]')).map((node) => ({
+            name: node.getAttribute('data-dsh-scene-variable'),
+            value: node.getAttribute('data-dsh-scene-variable-value'),
+            state: node.getAttribute('data-dsh-scene-variable-state'),
+          })),
+          memory: Array.from(scene.querySelectorAll('[data-dsh-scene-memory]')).map((node) => ({
+            address: node.getAttribute('data-dsh-scene-memory-address'),
+            bytes: clip(node.getAttribute('data-dsh-scene-memory-bytes'), 160),
+          })),
+          experiment: {
+            condition: clip(scene.querySelector('[data-dsh-scene-experiment-condition]')?.getAttribute('data-dsh-scene-experiment-condition'), 240),
+            result: scene.querySelector('[data-dsh-scene-experiment-result]')?.getAttribute('data-dsh-scene-experiment-result') ?? null,
+            counts: clip(scene.querySelector('[data-dsh-scene-experiment-counts]')?.getAttribute('data-dsh-scene-experiment-counts'), 200),
+            abnormal: scene.querySelector('[data-dsh-scene-experiment-abnormal]')?.getAttribute('data-dsh-scene-experiment-abnormal') ?? null,
+            sampleRef: scene.querySelector('[data-dsh-scene-experiment-sample-ref]')?.getAttribute('data-dsh-scene-experiment-sample-ref') ?? null,
+          },
+        },
         buttons: Array.from(scene.querySelectorAll('button')).map((b) => ({
           text: clip(b.innerText, 80),
           action: b.getAttribute('data-dsl-action'),
@@ -415,9 +542,14 @@ export const SCENARIOS = [
     viewport: '1440x900',
     needs: 'scripted',
     sessions: [SESSIONS[0]],
-    script: frozenListScript([TX_DEVICE], {
-      'dev-lora-tx': stateOf(TX_DEVICE, closeFeedbackOf('op-old-close-01', NOW - 5000)),
-    }, [SESSIONS[0]]),
+    script: (() => {
+      // 旧现场来自 Host 已有证据：一条旧 capture + 随后的 close；窗口只读这两条。
+      const oldCapture = captureFeedbackOf('op-old-cap-01', NOW - 8000, 'snap-old-01');
+      const oldClose = closeFeedbackOf('op-old-close-01', NOW - 5000);
+      return frozenListScript([TX_DEVICE], {
+        'dev-lora-tx': stateOf(TX_DEVICE, oldClose, [oldCapture, oldClose]),
+      }, [SESSIONS[0]]);
+    })(),
     streams: (id) => (id === 's1' ? [streamSnapshot(SESSIONS[0])] : []),
     steps: [
       ...openSingle,
@@ -430,7 +562,7 @@ export const SCENARIOS = [
       hostCalls(),
       probeStep,
     ],
-    expect: ['旧记录可展开，缺口如实显示，展开产生零新增 Host 调用', '无调试发起入口/无停止按钮'],
+    expect: ['旧记录可展开：源码 PC/符号、变量与寄存器原值来自 Host 已有快照，展开产生零新增 Host 调用', '无调试发起入口/无停止按钮；行号单独标未采集'],
     measure: ['[data-dsh-debug-records]', '[data-dsl-log-session="s1"]'],
   },
   {
@@ -445,14 +577,23 @@ export const SCENARIOS = [
         dbgFeedback({ operationId: 'op-lora-open-01', observedAt: NOW - 900, action: 'debug.session.open', phase: 'waiting', coreState: 'running', restore: 'none' }),
         dbgFeedback({ operationId: 'op-lora-bp-01', observedAt: NOW - 700, action: 'debug.control.resume', phase: 'succeeded', coreState: 'halted', restore: 'none' }),
         captureFeedbackOf('op-lora-cap-01', NOW - 400, 'snap-lora-01'),
-        dbgFeedback({ operationId: 'op-lora-exp-01', observedAt: NOW - 100, action: 'debug.experiment', phase: 'completed', coreState: 'running', restore: 'none' }),
+        dbgFeedback({
+          operationId: 'op-lora-exp-01',
+          observedAt: NOW - 100,
+          action: 'debug.experiment',
+          phase: 'completed',
+          coreState: 'running',
+          restore: 'none',
+          experimentExcerpt: experimentExcerptOf('experiment-lora-01'),
+        }),
       ];
       let txCalls = 0;
       return deviceScript([TX_DEVICE, RX_DEVICE], {
         'dev-lora-tx': () => {
           const item = sequence[Math.min(txCalls, sequence.length - 1)];
           txCalls += 1;
-          return stateOf(TX_DEVICE, item);
+          // N1：每次投影都带截至当前的 Host 操作小列表；窗口即使错过一次轮询也能补回。
+          return stateOf(TX_DEVICE, item, sequence.slice(0, Math.min(txCalls, sequence.length)));
         },
         'dev-lora-rx': stateOf(RX_DEVICE, deviceFeedback),
       });
@@ -477,13 +618,16 @@ export const SCENARIOS = [
     script: (() => {
       let listCalls = 0;
       let stateCalls = 0;
+      const capture = captureFeedbackOf('op-after-cap-01', NOW - 5000, 'snap-after-01');
+      const close = closeFeedbackOf('op-after-close-01', NOW - 1200);
       return deviceScript([TX_DEVICE], {
         'dev-lora-tx': () => {
           stateCalls += 1;
           // 第一次留一次 capture 的旧现场，随后是对话停止后的 close；两次都只是 Host 已有证据。
-          return stateOf(TX_DEVICE, stateCalls <= 1
-            ? captureFeedbackOf('op-after-cap-01', NOW - 5000, 'snap-after-01')
-            : closeFeedbackOf('op-after-close-01', NOW - 1200));
+          // 操作列表让「结束后才打开窗口」也能补回旧 capture（N1 + S3）。
+          return stateCalls <= 1
+            ? stateOf(TX_DEVICE, capture, [capture])
+            : stateOf(TX_DEVICE, close, [capture, close]);
         },
       }, [SESSIONS[0]], {
         // close 落地、目录轮询已有时，冻结后续 list：展开/收起前后的 Host 调用快照才有对照意义。
@@ -515,7 +659,7 @@ export const SCENARIOS = [
       wait(400),
       probeStep,
     ],
-    expect: ['结束后标题行不显示「调试中」；旧 capture 现场可展开：同一 operationId/snapshotId/会话/代次/恢复/完整性', '缺数据项如实标注；展开/收起零新增设备/调试 Host 调用'],
+    expect: ['结束后标题行不显示「调试中」；旧 capture 现场可展开：同一 operationId/snapshotId/会话/代次/恢复/完整性，且显示寄存器/变量原值', '展开/收起零新增设备/调试 Host 调用'],
     measure: ['[data-dsh-debug-records]', '[data-dsl-log-session="s1"]'],
   },
   {
@@ -527,16 +671,17 @@ export const SCENARIOS = [
     sessions: [SESSIONS[0]],
     script: (() => {
       let stateCalls = 0;
+      const capture = captureFeedbackOf('op-new-cap-01', NOW - 200, 'snap-new-01');
+      const halt = dbgFeedback({
+        operationId: 'op-new-halt-02', observedAt: NOW - 50,
+        action: 'debug.control.halt', phase: 'succeeded', coreState: 'halted', restore: 'none',
+      });
       return deviceScript([TX_DEVICE], {
         'dev-lora-tx': () => {
           stateCalls += 1;
-          const item = stateCalls <= 1
-            ? captureFeedbackOf('op-new-cap-01', NOW - 200, 'snap-new-01')
-            : dbgFeedback({
-              operationId: 'op-new-halt-02', observedAt: NOW - 50,
-              action: 'debug.control.halt', phase: 'succeeded', coreState: 'halted', restore: 'none',
-            });
-          return stateOf(TX_DEVICE, item);
+          return stateCalls <= 1
+            ? stateOf(TX_DEVICE, capture, [capture])
+            : stateOf(TX_DEVICE, halt, [capture, halt]);
         },
       }, [SESSIONS[0]]);
     })(),

@@ -761,11 +761,16 @@ SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机�
   不按当前焦点猜），显示完整 operation id、真实观测时间与过期/失效标记，并用原生 details 提供
   点击/键盘展开的完整结果；普通运行不渲染该节点。
 - **S11（v1.3 item 130）过程记录与只读现场**：所属 pane 的终端时间线上方增加只读「过程记录」，
-  消费同一 `devices.state.recent.feedback`：同一 operationId 的重复采样/阶段推进合并为一条；
-  点击记录用原生 details 就地展开当时的时间/核/停止编号/完整性/恢复/证据引用，新事件不抢占
-  正在阅读的旧记录，展开/收起零 Host 请求。源码位置、已采变量/插桩值、硬件寄存器原值与位域
-  等窗口只读通道未提供的项如实标「未采集/未提供/已过期/已淘汰」，不伪造值；窗口侧仍零 `debug.*`
-  调用，发起/控制/重试只由获授权 Agent 经 MCP 五工具执行。
+  消费同一 `devices.state.recent.feedback`，并读取新增的有界 `recent.debugOperations` 小列表
+  （最近 16 次操作的元数据，补回 2s 轮询之间完成的动作）：同一 operationId 的重复采样/阶段推进
+  合并为一条；点击记录用原生 details 就地展开当时的时间/核/停止编号/停止原因/完整性/恢复/证据
+  引用，新事件不抢占正在阅读的旧记录，展开/收起零 Host 请求。`recent.feedback` 与操作列表条目
+  可附带 Host 已有快照的有界 `snapshotExcerpt`（源码 PC + 最近 ELF 符号、变量/任务、寄存器
+  原值、内存小切片、停止原因、完整性/一致性；Host 无 DWARF/行表时行号/上下文单独标「未采集」）
+  与实验 `experimentExcerpt`（条件、verdict/pass、有效/异常/无效计数、异常样本引用）。投影按
+  项目/设备/会话/代次裁剪并设条目/字节上限，过期/淘汰/未匹配如实返回；窗口只读这些内存副本，
+  不新建调试会话、不向目标发命令、窗口侧仍零 `debug.*` 调用，发起/控制/重试只由获授权 Agent
+  经 MCP 五工具执行。
 - **S12 嵌套 schema**：`host/mcp-face.js` 在 12,288 B 内补 `items`/`include`（kind/core/names/address/
   length/depth/name/frame）、`filter.contains`、`trigger`、`collect`、`compare` 的 properties/required/
   enum/min/max，并修正 experiment 示例的 `generation` 与 `trigger.contains`；`toolArgumentProblem` 递归

@@ -318,7 +318,7 @@
           "step": "until",
           "selector": "[data-dsl-log-session=\"s1\"]",
           "ok": true,
-          "waited": 0
+          "waited": 1
         },
         {
           "step": "until",
@@ -352,8 +352,97 @@
           "summaryCount": 0,
           "debugChipCount": 0,
           "debugHintCount": 0,
-          "debugRecordCount": 1,
+          "debugRecordCount": 2,
           "records": [
+            {
+              "key": "op:op-old-cap-01",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-old-cap-01",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:12\ndebug.control.capture\nsucceeded\nop-old-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-old-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-old-01",
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  }
+                },
+                "buttons": []
+              }
+            },
             {
               "key": "op:op-old-close-01",
               "session": "s1",
@@ -407,6 +496,24 @@
                     "text": ""
                   }
                 },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  }
+                },
                 "buttons": []
               }
             }
@@ -451,12 +558,13 @@
               "hintSession": null,
               "hintGeneration": null,
               "hintText": null,
-              "recordsCount": 1,
+              "recordsCount": 2,
               "recordsOpen": 0,
               "recordKeys": [
+                "op:op-old-cap-01",
                 "op:op-old-close-01"
               ],
-              "logHeight": 695,
+              "logHeight": 670,
               "logLines": 6,
               "presence": null,
               "buttons": [
@@ -556,8 +664,97 @@
           "summaryCount": 0,
           "debugChipCount": 0,
           "debugHintCount": 0,
-          "debugRecordCount": 1,
+          "debugRecordCount": 2,
           "records": [
+            {
+              "key": "op:op-old-cap-01",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-old-cap-01",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": true,
+              "summaryText": "2025-10-09 16:53:12\ndebug.control.capture\nsucceeded\nop-old-cap-01\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-old-cap-01",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-old-01",
+                "expired": null,
+                "text": "操作号\nop-old-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:12\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-old-01\n停止原因\ncapture（stop-snap-old-01）\n完整性\ncaptureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-old-01\n源码位置及上下文\nPC 0x42015a2b · 最近符号 app_main+0x2b\nELF lora-tx · sha256=abababababab… · match=unverified\n未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。\n已采变量与插桩值\nrx_count = 0x2a（0x3fcdb1a0 · size=4）\ntx_dropped = 0x00000000（0x3fcdb1a4 · size=4）\n硬件寄存器原值与位域\npc = 0x42015a2b\nps = 0x00060920\na1 = 0x3fcdb1a0\n内存小切片\n0x3fcdb1a0 · 8/8B：0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-old-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-old-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999992000\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-old-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-old-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-old-cap-01\",\"capturedAt\":1759999992000,\"observedAt\":1759999992000,\"expiresAt\":1760000592000,\"expired\":false}\ntext=[dbg] op=op-old-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
+                "fields": {
+                  "operation": "op-old-cap-01",
+                  "session": "dbg-lora-tx",
+                  "generation": "1",
+                  "action": "debug.control.capture",
+                  "phase": "succeeded",
+                  "time": "2025-10-09 16:53:12",
+                  "core": "running",
+                  "before-after": "running → running",
+                  "stop-id": "stop-snap-old-01",
+                  "stop-reason": "capture（stop-snap-old-01）",
+                  "completeness": "captureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true",
+                  "restore": "resumed",
+                  "source": "real",
+                  "evidence": "证据：snapshot · snapshotId=snap-old-01"
+                },
+                "gaps": {
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  }
+                },
+                "buttons": []
+              }
+            },
             {
               "key": "op:op-old-close-01",
               "session": "s1",
@@ -565,7 +762,7 @@
               "operationId": "op-old-close-01",
               "action": "debug.session.close",
               "phase": "succeeded",
-              "open": true,
+              "open": false,
               "summaryText": "2025-10-09 16:53:15\ndebug.session.close\nsucceeded\nop-old-close-01\ncore=running\nrestore=resumed\n清理完成",
               "stopState": "cleanup-complete",
               "scene": {
@@ -574,41 +771,59 @@
                 "generation": "1",
                 "snapshotId": null,
                 "expired": null,
-                "text": "操作号\nop-old-close-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.session.close\n阶段\nsucceeded\n时间\n2025-10-09 16:53:15\n核\nrunning\n前后状态\n未提供\n停止编号\n未提供\n停止原因\n未提供：只读反馈不含停止原因。\n完整性\n未提供\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：operation · operationId=op-old-close-01\n停止/清理状态\n清理完成\n清理结果\n清理完成（Host phase=succeeded；逐项清理明细未提供）\n源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。\n已采变量与插桩值\n未采集：本操作没有快照。\n硬件寄存器原值与位域\n未采集：本操作没有快照。\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-old-close-01\naction=debug.session.close\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotState=none\nexpired=false\nobservedAt=1759999995000\nstale=false\nevidenceRef={\"kind\":\"operation\",\"operationId\":\"op-old-close-01\",\"sessionId\":\"dbg-lora-tx\",\"observedAt\":1759999995000}\ntext=[dbg] op=op-old-close-01 · action=debug.session.close · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
+                "text": "",
                 "fields": {
-                  "operation": "op-old-close-01",
-                  "session": "dbg-lora-tx",
-                  "generation": "1",
-                  "action": "debug.session.close",
-                  "phase": "succeeded",
-                  "time": "2025-10-09 16:53:15",
-                  "core": "running",
-                  "before-after": "未提供",
-                  "stop-id": "未提供",
-                  "stop-reason": "未提供：只读反馈不含停止原因。",
-                  "completeness": "未提供",
-                  "restore": "resumed",
-                  "source": "real",
-                  "evidence": "证据：operation · operationId=op-old-close-01",
-                  "stop-state": "清理完成",
-                  "cleanup": "清理完成（Host phase=succeeded；逐项清理明细未提供）"
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
                 },
                 "gaps": {
                   "source-context": {
                     "state": "not-captured",
-                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
+                    "text": ""
                   },
                   "variables": {
                     "state": "not-captured",
-                    "text": "已采变量与插桩值\n未采集：本操作没有快照。"
+                    "text": ""
                   },
                   "registers": {
                     "state": "not-captured",
-                    "text": "硬件寄存器原值与位域\n未采集：本操作没有快照。"
+                    "text": ""
                   },
                   "bitfields": {
                     "state": "not-provided",
-                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -655,9 +870,10 @@
               "hintSession": null,
               "hintGeneration": null,
               "hintText": null,
-              "recordsCount": 1,
+              "recordsCount": 2,
               "recordsOpen": 1,
               "recordKeys": [
+                "op:op-old-cap-01",
                 "op:op-old-close-01"
               ],
               "logHeight": 208,
@@ -958,6 +1174,24 @@
                     "text": ""
                   }
                 },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  }
+                },
                 "buttons": []
               }
             },
@@ -1012,6 +1246,24 @@
                     "text": ""
                   }
                 },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  }
+                },
                 "buttons": []
               }
             },
@@ -1049,21 +1301,56 @@
                   "evidence": ""
                 },
                 "gaps": {
-                  "source-context": {
-                    "state": "not-captured",
-                    "text": ""
-                  },
-                  "variables": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
-                  "registers": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
                   "bitfields": {
                     "state": "not-provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -1119,21 +1406,27 @@
                     "state": "not-provided",
                     "text": ""
                   },
-                  "reverify-condition": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
-                  "reverify-result": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
-                  "reverify-anomaly": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
                   "reverify-evidence": {
                     "state": "provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
                   }
                 },
                 "buttons": []
@@ -1497,13 +1790,13 @@
           "step": "until",
           "selector": "[data-dsh-debug-record-key=\"op:op-after-cap-01\"]",
           "ok": true,
-          "waited": 0
+          "waited": 1
         },
         {
           "step": "until",
           "selector": "[data-dsh-debug-record-key=\"op:op-after-close-01\"]",
           "ok": true,
-          "waited": 1115
+          "waited": 1118
         },
         {
           "step": "wait",
@@ -1551,21 +1844,56 @@
                   "evidence": ""
                 },
                 "gaps": {
-                  "source-context": {
-                    "state": "not-captured",
-                    "text": ""
-                  },
-                  "variables": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
-                  "registers": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
                   "bitfields": {
                     "state": "not-provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -1622,6 +1950,24 @@
                   "bitfields": {
                     "state": "not-provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -1814,7 +2160,7 @@
                 "generation": "1",
                 "snapshotId": "snap-after-01",
                 "expired": null,
-                "text": "操作号\nop-after-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:15\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-op-after-cap-01\n停止原因\n未提供：只读反馈不含停止原因。\n完整性\ncaptureStatus=complete · snapshotState=available\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-after-01\n源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。\n已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。\n硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-after-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-after-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999995000\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-op-after-cap-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-after-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-after-cap-01\",\"capturedAt\":1759999995000,\"observedAt\":1759999995000,\"expiresAt\":1760000595000,\"expired\":false}\ntext=[dbg] op=op-after-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
+                "text": "操作号\nop-after-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:15\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-after-01\n停止原因\ncapture（stop-snap-after-01）\n完整性\ncaptureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-after-01\n源码位置及上下文\nPC 0x42015a2b · 最近符号 app_main+0x2b\nELF lora-tx · sha256=abababababab… · match=unverified\n未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。\n已采变量与插桩值\nrx_count = 0x2a（0x3fcdb1a0 · size=4）\ntx_dropped = 0x00000000（0x3fcdb1a4 · size=4）\n硬件寄存器原值与位域\npc = 0x42015a2b\nps = 0x00060920\na1 = 0x3fcdb1a0\n内存小切片\n0x3fcdb1a0 · 8/8B：0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-after-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-after-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999995000\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-after-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-after-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-after-cap-01\",\"capturedAt\":1759999995000,\"observedAt\":1759999995000,\"expiresAt\":1760000595000,\"expired\":false}\ntext=[dbg] op=op-after-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
                 "fields": {
                   "operation": "op-after-cap-01",
                   "session": "dbg-lora-tx",
@@ -1824,29 +2170,64 @@
                   "time": "2025-10-09 16:53:15",
                   "core": "running",
                   "before-after": "running → running",
-                  "stop-id": "stop-op-after-cap-01",
-                  "stop-reason": "未提供：只读反馈不含停止原因。",
-                  "completeness": "captureStatus=complete · snapshotState=available",
+                  "stop-id": "stop-snap-after-01",
+                  "stop-reason": "capture（stop-snap-after-01）",
+                  "completeness": "captureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true",
                   "restore": "resumed",
                   "source": "real",
                   "evidence": "证据：snapshot · snapshotId=snap-after-01"
                 },
                 "gaps": {
-                  "source-context": {
-                    "state": "not-captured",
-                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
-                  },
-                  "variables": {
-                    "state": "not-provided",
-                    "text": "已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。"
-                  },
-                  "registers": {
-                    "state": "not-provided",
-                    "text": "硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。"
-                  },
                   "bitfields": {
                     "state": "not-provided",
                     "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -1903,6 +2284,24 @@
                   "bitfields": {
                     "state": "not-provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -2094,21 +2493,56 @@
                   "evidence": ""
                 },
                 "gaps": {
-                  "source-context": {
-                    "state": "not-captured",
-                    "text": ""
-                  },
-                  "variables": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
-                  "registers": {
-                    "state": "not-provided",
-                    "text": ""
-                  },
                   "bitfields": {
                     "state": "not-provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -2165,6 +2599,24 @@
                   "bitfields": {
                     "state": "not-provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -2319,7 +2771,7 @@
                 "generation": "1",
                 "snapshotId": "snap-after-01",
                 "expired": null,
-                "text": "操作号\nop-after-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:15\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-op-after-cap-01\n停止原因\n未提供：只读反馈不含停止原因。\n完整性\ncaptureStatus=complete · snapshotState=available\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-after-01\n源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。\n已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。\n硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-after-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-after-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999995000\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-op-after-cap-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-after-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-after-cap-01\",\"capturedAt\":1759999995000,\"observedAt\":1759999995000,\"expiresAt\":1760000595000,\"expired\":false}\ntext=[dbg] op=op-after-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
+                "text": "操作号\nop-after-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:15\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-after-01\n停止原因\ncapture（stop-snap-after-01）\n完整性\ncaptureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-after-01\n源码位置及上下文\nPC 0x42015a2b · 最近符号 app_main+0x2b\nELF lora-tx · sha256=abababababab… · match=unverified\n未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。\n已采变量与插桩值\nrx_count = 0x2a（0x3fcdb1a0 · size=4）\ntx_dropped = 0x00000000（0x3fcdb1a4 · size=4）\n硬件寄存器原值与位域\npc = 0x42015a2b\nps = 0x00060920\na1 = 0x3fcdb1a0\n内存小切片\n0x3fcdb1a0 · 8/8B：0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-after-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-after-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999995000\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-after-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-after-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-after-cap-01\",\"capturedAt\":1759999995000,\"observedAt\":1759999995000,\"expiresAt\":1760000595000,\"expired\":false}\ntext=[dbg] op=op-after-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
                 "fields": {
                   "operation": "op-after-cap-01",
                   "session": "dbg-lora-tx",
@@ -2329,29 +2781,64 @@
                   "time": "2025-10-09 16:53:15",
                   "core": "running",
                   "before-after": "running → running",
-                  "stop-id": "stop-op-after-cap-01",
-                  "stop-reason": "未提供：只读反馈不含停止原因。",
-                  "completeness": "captureStatus=complete · snapshotState=available",
+                  "stop-id": "stop-snap-after-01",
+                  "stop-reason": "capture（stop-snap-after-01）",
+                  "completeness": "captureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true",
                   "restore": "resumed",
                   "source": "real",
                   "evidence": "证据：snapshot · snapshotId=snap-after-01"
                 },
                 "gaps": {
-                  "source-context": {
-                    "state": "not-captured",
-                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
-                  },
-                  "variables": {
-                    "state": "not-provided",
-                    "text": "已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。"
-                  },
-                  "registers": {
-                    "state": "not-provided",
-                    "text": "硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。"
-                  },
                   "bitfields": {
                     "state": "not-provided",
                     "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -2408,6 +2895,24 @@
                   "bitfields": {
                     "state": "not-provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -2678,7 +3183,7 @@
                 "generation": "1",
                 "snapshotId": "snap-new-01",
                 "expired": null,
-                "text": "操作号\nop-new-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:19\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-op-new-cap-01\n停止原因\n未提供：只读反馈不含停止原因。\n完整性\ncaptureStatus=complete · snapshotState=available\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-new-01\n源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。\n已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。\n硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-new-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-new-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999999800\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-op-new-cap-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-new-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-new-cap-01\",\"capturedAt\":1759999999800,\"observedAt\":1759999999800,\"expiresAt\":1760000599800,\"expired\":false}\ntext=[dbg] op=op-new-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
+                "text": "操作号\nop-new-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:19\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-new-01\n停止原因\ncapture（stop-snap-new-01）\n完整性\ncaptureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-new-01\n源码位置及上下文\nPC 0x42015a2b · 最近符号 app_main+0x2b\nELF lora-tx · sha256=abababababab… · match=unverified\n未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。\n已采变量与插桩值\nrx_count = 0x2a（0x3fcdb1a0 · size=4）\ntx_dropped = 0x00000000（0x3fcdb1a4 · size=4）\n硬件寄存器原值与位域\npc = 0x42015a2b\nps = 0x00060920\na1 = 0x3fcdb1a0\n内存小切片\n0x3fcdb1a0 · 8/8B：0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-new-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-new-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999999800\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-new-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-new-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-new-cap-01\",\"capturedAt\":1759999999800,\"observedAt\":1759999999800,\"expiresAt\":1760000599800,\"expired\":false}\ntext=[dbg] op=op-new-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
                 "fields": {
                   "operation": "op-new-cap-01",
                   "session": "dbg-lora-tx",
@@ -2688,29 +3193,64 @@
                   "time": "2025-10-09 16:53:19",
                   "core": "running",
                   "before-after": "running → running",
-                  "stop-id": "stop-op-new-cap-01",
-                  "stop-reason": "未提供：只读反馈不含停止原因。",
-                  "completeness": "captureStatus=complete · snapshotState=available",
+                  "stop-id": "stop-snap-new-01",
+                  "stop-reason": "capture（stop-snap-new-01）",
+                  "completeness": "captureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true",
                   "restore": "resumed",
                   "source": "real",
                   "evidence": "证据：snapshot · snapshotId=snap-new-01"
                 },
                 "gaps": {
-                  "source-context": {
-                    "state": "not-captured",
-                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
-                  },
-                  "variables": {
-                    "state": "not-provided",
-                    "text": "已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。"
-                  },
-                  "registers": {
-                    "state": "not-provided",
-                    "text": "硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。"
-                  },
                   "bitfields": {
                     "state": "not-provided",
                     "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -2884,7 +3424,7 @@
                 "generation": "1",
                 "snapshotId": "snap-new-01",
                 "expired": null,
-                "text": "操作号\nop-new-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:19\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-op-new-cap-01\n停止原因\n未提供：只读反馈不含停止原因。\n完整性\ncaptureStatus=complete · snapshotState=available\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-new-01\n源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。\n已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。\n硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-new-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-new-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999999800\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-op-new-cap-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-new-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-new-cap-01\",\"capturedAt\":1759999999800,\"observedAt\":1759999999800,\"expiresAt\":1760000599800,\"expired\":false}\ntext=[dbg] op=op-new-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
+                "text": "操作号\nop-new-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:19\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-new-01\n停止原因\ncapture（stop-snap-new-01）\n完整性\ncaptureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-new-01\n源码位置及上下文\nPC 0x42015a2b · 最近符号 app_main+0x2b\nELF lora-tx · sha256=abababababab… · match=unverified\n未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。\n已采变量与插桩值\nrx_count = 0x2a（0x3fcdb1a0 · size=4）\ntx_dropped = 0x00000000（0x3fcdb1a4 · size=4）\n硬件寄存器原值与位域\npc = 0x42015a2b\nps = 0x00060920\na1 = 0x3fcdb1a0\n内存小切片\n0x3fcdb1a0 · 8/8B：0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-new-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-new-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999999800\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-new-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-new-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-new-cap-01\",\"capturedAt\":1759999999800,\"observedAt\":1759999999800,\"expiresAt\":1760000599800,\"expired\":false}\ntext=[dbg] op=op-new-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
                 "fields": {
                   "operation": "op-new-cap-01",
                   "session": "dbg-lora-tx",
@@ -2894,29 +3434,64 @@
                   "time": "2025-10-09 16:53:19",
                   "core": "running",
                   "before-after": "running → running",
-                  "stop-id": "stop-op-new-cap-01",
-                  "stop-reason": "未提供：只读反馈不含停止原因。",
-                  "completeness": "captureStatus=complete · snapshotState=available",
+                  "stop-id": "stop-snap-new-01",
+                  "stop-reason": "capture（stop-snap-new-01）",
+                  "completeness": "captureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true",
                   "restore": "resumed",
                   "source": "real",
                   "evidence": "证据：snapshot · snapshotId=snap-new-01"
                 },
                 "gaps": {
-                  "source-context": {
-                    "state": "not-captured",
-                    "text": "源码位置及上下文\n未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。"
-                  },
-                  "variables": {
-                    "state": "not-provided",
-                    "text": "已采变量与插桩值\n未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。"
-                  },
-                  "registers": {
-                    "state": "not-provided",
-                    "text": "硬件寄存器原值与位域\n未提供：窗口只读通道不返回寄存器原值。"
-                  },
                   "bitfields": {
                     "state": "not-provided",
                     "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -2971,6 +3546,24 @@
                   "bitfields": {
                     "state": "not-provided",
                     "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []
@@ -3297,6 +3890,24 @@
                     "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
                   }
                 },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  }
+                },
                 "buttons": []
               }
             }
@@ -3611,6 +4222,24 @@
                     "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
                   }
                 },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  }
+                },
                 "buttons": []
               }
             }
@@ -3923,6 +4552,24 @@
                   "bitfields": {
                     "state": "not-provided",
                     "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
                   }
                 },
                 "buttons": []

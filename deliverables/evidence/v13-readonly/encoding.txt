@@ -1,9 +1,9 @@
-✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (24.1047ms)
-✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (876.192803ms)
-✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (142.4878ms)
-✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (10230.214001ms)
-✖ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (28038.751766ms)
-✔ build-client.mjs 写 client.js 时显式指定 utf8 (4.3626ms)
+✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (23.125199ms)
+✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (866.959944ms)
+✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (156.38389ms)
+✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (10548.275372ms)
+✖ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (27872.949716ms)
+✔ build-client.mjs 写 client.js 时显式指定 utf8 (4.5732ms)
 ℹ tests 6
 ℹ suites 0
 ℹ pass 5
@@ -11,12 +11,12 @@
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 39380.40607
+ℹ duration_ms 39537.165818
 
 ✖ failing tests:
 
 test at test/encoding.test.mjs:190:1
-✖ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (28038.751766ms)
+✖ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (27872.949716ms)
   AssertionError [ERR_ASSERTION]: 这些文本文件入库的行尾不是纯 LF：
     deliverables/design-input/rereview-125/budget.mjs: 仓库里存的是 i/none（应为 i/lf）
     deliverables/evidence/debug-five/rework-r3/adapted/budget.mjs: 仓库里存的是 i/none（应为 i/lf）

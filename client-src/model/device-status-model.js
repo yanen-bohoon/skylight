@@ -317,6 +317,10 @@ function recordTextOf(value) {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
+function recordExcerptOf(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
 function recordResultOf(feedback) {
   return feedback !== null && typeof feedback === 'object'
     && feedback.result !== null && typeof feedback.result === 'object'
@@ -354,6 +358,9 @@ export function paneDebugRecordKeyOf(feedback, evidenceRef = null) {
   const result = recordResultOf(feedback);
   const operationId = recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId);
   if (operationId !== null) return `op:${operationId}`;
+  // 没有 operationId 的旧/替代调用：Host 只读投影给稳定键时用它合并阶段推进。
+  const operationKey = recordTextOf(feedback.operationKey);
+  if (operationKey !== null) return `host:${operationKey}`;
   const ref = evidenceRef !== null && typeof evidenceRef === 'object'
     ? evidenceRef
     : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
@@ -438,6 +445,8 @@ export function paneDebugRecordOf(feedback, evidenceRef = null, {
   deviceId = null,
   at = null,
   firstSeenAt = null,
+  snapshotExcerpt = null,
+  experimentExcerpt = null,
 } = {}) {
   if (feedback === null || typeof feedback !== 'object') return null;
   const key = paneDebugRecordKeyOf(feedback, evidenceRef);
@@ -461,6 +470,9 @@ export function paneDebugRecordOf(feedback, evidenceRef = null, {
     observedAt: recordObservedAtOf(feedback),
     active: paneDebugActiveOf(feedback),
     stop: paneDebugStopStateOf(feedback),
+    // v1.3 B1：Host 只读投影附带的现场正文摘要；缺省保持 null，渲染层据此如实标缺口。
+    snapshotExcerpt: recordExcerptOf(snapshotExcerpt) ?? recordExcerptOf(feedback.snapshotExcerpt),
+    experimentExcerpt: recordExcerptOf(experimentExcerpt) ?? recordExcerptOf(feedback.experimentExcerpt),
     feedback,
     evidenceRef: ref,
     firstSeenAt: Number.isFinite(firstSeenAt) ? firstSeenAt : (Number.isFinite(at) ? at : null),
@@ -578,7 +590,7 @@ export class PaneDebugStatusModel {
     });
   }
 
-  #rememberRecord(deviceId, feedback, evidenceRef, at) {
+  #rememberRecord(deviceId, feedback, evidenceRef, at, excerpts = {}) {
     if (typeof deviceId !== 'string' || deviceId === '') return;
     if (feedback === null || typeof feedback !== 'object' || feedback.source !== 'debug') return;
     const key = paneDebugRecordKeyOf(feedback, evidenceRef);
@@ -586,10 +598,24 @@ export class PaneDebugStatusModel {
     const list = this.#records.get(deviceId) ?? [];
     const index = list.findIndex((record) => record.key === key);
     const existing = index >= 0 ? list[index] : null;
+    // 新投影带摘要就用新的（含 expired/evicted 状态）；本次没带（旧 Host/非 capture 操作）
+    // 则保留窗口已缓存的同一操作摘要，避免轮询抖动把已看到的现场擦掉。
+    const incomingSnapshotExcerpt = recordExcerptOf(excerpts.snapshotExcerpt)
+      ?? recordExcerptOf(feedback.snapshotExcerpt);
+    const snapshotExcerpt = incomingSnapshotExcerpt
+      ?? recordExcerptOf(existing?.snapshotExcerpt)
+      ?? null;
+    const incomingExperimentExcerpt = recordExcerptOf(excerpts.experimentExcerpt)
+      ?? recordExcerptOf(feedback.experimentExcerpt);
+    const experimentExcerpt = incomingExperimentExcerpt
+      ?? recordExcerptOf(existing?.experimentExcerpt)
+      ?? null;
     const next = paneDebugRecordOf(feedback, evidenceRef, {
       deviceId,
       at,
       firstSeenAt: existing?.firstSeenAt ?? at,
+      snapshotExcerpt,
+      experimentExcerpt,
     });
     if (next === null) return;
     let updated;
@@ -779,6 +805,18 @@ export class PaneDebugStatusModel {
           const evidenceRef = feedback !== null && feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
             ? feedback.evidenceRef
             : (recent?.evidenceRef !== null && typeof recent?.evidenceRef === 'object' ? recent.evidenceRef : null);
+          // v1.3 N1：Host 的有界操作列表按时间顺序合并；即使 2s 轮询漏掉某次操作，
+          // 只要它还在 Host 的最近列表里就能补进过程记录（含旧 capture 的现场摘要）。
+          const operations = Array.isArray(recent?.debugOperations?.operations)
+            ? recent.debugOperations.operations.slice(0, PANE_DEBUG_RECORD_LIMIT)
+            : [];
+          for (const operation of operations.slice().reverse()) {
+            if (operation === null || typeof operation !== 'object') continue;
+            const operationRef = operation.evidenceRef !== null && typeof operation.evidenceRef === 'object'
+              ? operation.evidenceRef
+              : null;
+            this.#rememberRecord(deviceId, operation, operationRef, this.#now());
+          }
           // 过程记录保留全部调试反馈（含关闭/结束后的旧现场）；active 只决定标题行提示。
           this.#rememberRecord(deviceId, raw, evidenceRef, this.#now());
           if (feedback === null) this.#lastFeedback.delete(deviceId);

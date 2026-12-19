@@ -2,17 +2,18 @@
 
 - 报告：`deliverables/U-调试专项-Debug只读观测-v1.3.md`
 - 分支/基线：`devicebar-electron`；接手基线 `9e56f92`（WIP checkpoint `3c311ac`），最终提交见报告 §10。
-- 范围：窗口侧当前状态 / 过程记录 / 只读现场与四场景；Host 五工具、授权与快照契约未改。未接真机、未跑真实 OpenOCD、未打开真实串口/SSH、未 push/合 main/打包/安装。
-- 真实/模拟分类：8 张 PNG 来自**真 Electron 44 整窗**（`shell/window.html` 原样加载，真 React/真 `host.mjs`/真 `client.js`），主机侧替换为 `scripts/u36/capture/scripted-host.mjs` 剧本替身；五工具隔离证据使用**真 `debugTools` + 假 OpenOCD 子进程**（真子进程、本机临时端口、合成数据）；串口/SSH 回归使用既有离线替身。
+- 范围：窗口侧当前状态 / 过程记录 / 只读现场与四场景；**整改（B1/N1）**在 Host 内部新增 shell-only 只读投影（`devices.state.recent.snapshotExcerpt` / `debugOperations` / `experimentExcerpt`），不新增公开动作/调试会话/目标命令；窗口仍零 `debug.*`。未接真机、未跑真实 OpenOCD、未打开真实串口/SSH、未 push/合 main/打包/安装。
+- 真实/模拟分类：8 张 PNG 来自**真 Electron 44 整窗**（`shell/window.html` 原样加载，真 React/真 `host.mjs`/真 `client.js`），主机侧替换为 `scripts/u36/capture/scripted-host.mjs` 剧本替身（含与 Host 同形的 `debugOperations`/快照摘要）；五工具/正文对照使用**真 `debugTools` + 假 OpenOCD 子进程**（真子进程、本机临时端口、合成数据、合成 ELF 符号表）；串口/SSH 回归使用既有离线替身。
 
 ## 文件
 
 | 文件 | 内容 |
 |---|---|
-| `shots/*.png` | 8 个真 Electron 剧本截图（S1 未发起/旧现场、S2 无人点击双栏、S3 结束后/新事件、S4 停止三态），1440×900 |
-| `capture.log`、`shots-report.json` | 每个剧本的步骤结果、DOM 探针原始数据、`hostCalls` 调用快照、截图尺寸/measure |
-| `scenario-results.json` | 从 `shots-report.json` 抽取的四场景摘要：记录数、chip/hint、展开/收起调用快照、debug 调用数 |
-| `operation-crosscheck.json` | UI / MCP / 归档同 operationId、snapshotId、sessionId、generation 字段对照（真 debugTools + 假 OpenOCD） |
+| `shots/*.png` | 8 个真 Electron 剧本截图（S1 未发起/旧现场、S2 无人点击双栏、S3 结束后/新事件、S4 停止三态），1440×900；S1/S3 的旧现场截图显示 PC/符号、变量与寄存器原值 |
+| `capture.log`、`shots-report.json` | 每个剧本的步骤结果、DOM 探针原始数据（`scene.snapshot` 含 PC/符号/行号/寄存器/变量/内存/复验摘要）、`hostCalls` 调用快照、截图尺寸/measure |
+| `scenario-results.json` | 从 `shots-report.json` 抽取的四场景摘要：记录数、chip/hint、展开/收起调用快照、debug 调用数、`scene.snapshot` 正文 |
+| `s3-old-scene.json` | S3 结束后旧现场的单条记录原文：同一 `operationId`/`snapshotId` 的 PC/符号/行号缺口、寄存器/变量原值、停止原因与 Host 调用快照（展开截图的 DOM/JSON 对照） |
+| `operation-crosscheck.json` | 同一 `snapshotId` 的 **MCP `debug_inspect.read` / 窗口投影 / UI DOM** 正文对照（寄存器 pc/ps/a1、变量 `rx_count`、PC/最近符号、行号缺口、S3 关闭后旧现场），以及 UI / MCP / 归档同 operationId、snapshotId、sessionId、generation 字段对照（真 debugTools + 假 OpenOCD + 合成 ELF） |
 | `path-audit.txt` | 窗口发起/控制入口审计：client-src 调用面、菜单/快捷键/preload/IPC、UI 动作名、8 剧本调用并集、Host 边界拒绝 |
 | `targeted-tests.txt` | 定向测试原文：本单元 10 项、窗口/模型/五工具 93 项、串口/SSH 82 项、架构/守卫/契约 T3 |
 | `mutations.txt` | 6 条生产行为变异（窗口发起调试/人工控制/历史补读/新事件覆盖/伪造现场/停止冒充完成）与还原哈希 |

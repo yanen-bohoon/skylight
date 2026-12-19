@@ -192,20 +192,76 @@ const closeFeedback = (overrides = {}) => {
   return merged;
 };
 
-function paneRpc(getFeedback) {
+/** v1.3 B1 的窗口侧快照摘要夹具（形状与 host/debug-tool-service.js 的 snapshotExcerpt 同口径）。 */
+const snapshotExcerptFixture = (snapshotId = 'snap-01', overrides = {}) => ({
+  available: true,
+  snapshotId,
+  capturedAt: T0 + 1000,
+  expiresAt: T0 + 601_000,
+  captureStatus: 'complete',
+  completeness: 'complete',
+  consistency: { capturedWhileHalted: true, dmaOrOtherCoreMayWrite: true },
+  runId: 'run-1',
+  staleRun: false,
+  stopId: 'stop-01',
+  source: {
+    captured: true,
+    pc: '0x42015a2b',
+    pcRegister: 'pc',
+    symbol: { name: 'app_main', address: '0x42015a00', offset: 0x2b, size: 0x100, type: 'FUNC', containsPc: true },
+    symbolStatus: 'ok',
+    elf: { ref: 'receiver', sha256: 'ab'.repeat(32), match: { verified: false } },
+    line: { available: false, reason: 'no-line-table', note: 'fixture' },
+    context: null,
+  },
+  variables: {
+    captured: true,
+    total: 1,
+    truncated: false,
+    reason: null,
+    items: [{ status: 'ok', name: 'rx_count', frame: 0, address: '0x3fcdb1a0', size: 4, value: '0x2a', symbolMatch: null }],
+  },
+  tasks: { captured: false, total: 0, reason: 'not-requested', items: [] },
+  registers: {
+    captured: true,
+    total: 2,
+    truncated: false,
+    reason: null,
+    items: [{ name: 'pc', value: '0x42015a2b' }, { name: 'ps', value: '0x00060920' }],
+  },
+  memory: [{ address: '0x3fcdb1a0', length: 4, capturedBytes: 4, bytes: ['0x2a', '0x00', '0x00', '0x00'], truncated: false }],
+  stack: null,
+  stop: { stopId: 'stop-01', matched: true, reason: 'capture', at: T0 + 1000, source: 'capture-precheck' },
+  missing: [],
+  missingTotal: 0,
+  budgetExhausted: false,
+  elapsedMs: 12,
+  limits: {},
+  ...overrides,
+});
+
+function paneRpc(getFeedback, getOperations = () => null) {
   const calls = [];
   const rpc = async (action, params) => {
     calls.push({ action, params });
     if (action === 'devices.list') return { ok: true, value: { devices: [TX_DEVICE] } };
     if (action === 'devices.state') {
       const feedback = getFeedback();
+      const operations = getOperations();
       return {
         ok: true,
         value: {
           deviceId: params.deviceId,
-          recent: feedback === null
+          recent: feedback === null && operations === null
             ? null
-            : { feedback, evidenceRef: feedback.evidenceRef ?? null, capturedAt: T0 },
+            : {
+              feedback,
+              evidenceRef: feedback?.evidenceRef ?? null,
+              capturedAt: T0,
+              ...operations === null ? {} : {
+                debugOperations: { operations, truncated: false, limit: 16 },
+              },
+            },
         },
       };
     }
@@ -218,7 +274,8 @@ function paneRpc(getFeedback) {
 
 test('v1.3 记录模型：重复采样合并、按 operationId 更新、关闭后仍保留旧记录且只读', async () => {
   let current = captureFeedback({ operationId: 'op-1', phase: 'waiting', snapshotId: null, snapshotState: 'none', evidenceRef: { kind: 'operation', operationId: 'op-1', sessionId: 'dbg-1', observedAt: T0 + 1000 } });
-  const { rpc, calls } = paneRpc(() => current);
+  let operations = null;
+  const { rpc, calls } = paneRpc(() => current, () => operations);
   const model = new PaneDebugStatusModel({
     rpc,
     getSessions: () => [S1],
@@ -258,6 +315,24 @@ test('v1.3 记录模型：重复采样合并、按 operationId 更新、关闭�
   current = null;
   await model.refresh({ force: true });
   assert.equal(model.getSnapshot().bySession.s1.records.length, 2, '旧现场仍可回看');
+
+  // N1/B1：Host 有界操作列表把轮询间完成的旧 capture 补进记录，并带上现场摘要。
+  operations = [captureFeedback({
+    operationId: 'op-old-cap-01',
+    observedAt: T0 + 1500,
+    snapshotExcerpt: snapshotExcerptFixture('snap-old-01'),
+  })];
+  await model.refresh({ force: true });
+  const withOld = model.getSnapshot().bySession.s1.records.find((record) => record.operationId === 'op-old-cap-01');
+  assert.ok(withOld, '有界操作列表补回遗漏的操作');
+  assert.equal(withOld.snapshotExcerpt.available, true, '旧操作携带快照摘要');
+  assert.equal(withOld.snapshotExcerpt.registers.items.find((item) => item.name === 'pc').value, '0x42015a2b');
+  assert.equal(withOld.snapshotExcerpt.variables.items[0].value, '0x2a');
+  // 同一操作再次投影（不带摘要）不会擦掉窗口已缓存的现场。
+  operations = [captureFeedback({ operationId: 'op-old-cap-01', observedAt: T0 + 1500, snapshotExcerpt: null })];
+  await model.refresh({ force: true });
+  const kept = model.getSnapshot().bySession.s1.records.find((record) => record.operationId === 'op-old-cap-01');
+  assert.equal(kept.snapshotExcerpt.available, true, '摘要缺失时保留已观测现场');
 
   // 全程只有只读设备投影调用，零 debug.* / 写动作。
   for (const call of calls) {
@@ -423,13 +498,49 @@ test('v1.3 只读现场：可用字段如实展示，源码/变量/寄存器/位
   assert.equal(gapNode(scene, 'registers').props['data-dsh-scene-gap-state'], 'not-provided');
   assert.equal(gapNode(scene, 'bitfields').props['data-dsh-scene-gap-state'], 'not-provided');
   const text = flattenText(scene);
-  for (const needle of ['未采集', '未提供', 'MCP debug_inspect.read', '不返回寄存器原值', '位域']) {
+  for (const needle of ['未采集', '未提供', 'MCP debug_inspect.read', '读取寄存器原值', '位域']) {
     assert.ok(text.includes(needle), `缺口文案缺 ${needle}`);
   }
   // 没有数据就不能出现编造的寄存器/变量值（例如 0x… 十六进制或变量名）。
   assert.equal(/0x[0-9a-f]{4,}/i.test(text), false, '不得伪造寄存器/变量十六进制值');
   assert.equal(text.includes('rx_count'), false, '不得伪造变量名');
   assert.equal(findAll(tree, (node) => node.type === 'button').length, 0, '只读现场没有停止/继续/读写寄存器/重试等动作按钮');
+
+  // B1：同一记录带上 Host 只读快照摘要时，优先显示源码 PC/最近符号、变量/寄存器原值与停止原因；
+  // 行号/上下文单独标「未采集」，不再和变量/寄存器混为一谈。
+  const excerptView = recordView(captureFeedback({ snapshotExcerpt: snapshotExcerptFixture() }));
+  const excerptTree = renderPaneDebugRecords(h, excerptView, { t: translateZh, onToggleRecord: () => {} });
+  const excerptScene = findAll(excerptTree, (node) => node?.props?.['data-dsh-debug-scene'] === 'true')[0];
+  assert.equal(excerptScene.props['data-dsh-debug-scene-snapshot-excerpt'], 'available');
+  assert.equal(gapNode(excerptScene, 'variables'), null, '有摘要时不再显示变量缺口');
+  assert.equal(gapNode(excerptScene, 'registers'), null, '有摘要时不再显示寄存器缺口');
+  assert.ok(gapNode(excerptScene, 'bitfields'), '位域定义仍如实标缺口');
+  const registerPc = findAll(excerptScene, (node) => node?.props?.['data-dsh-scene-register'] === 'pc')[0];
+  assert.equal(registerPc.props['data-dsh-scene-register-value'], '0x42015a2b', '寄存器原值来自快照摘要');
+  const variable = findAll(excerptScene, (node) => node?.props?.['data-dsh-scene-variable'] === 'rx_count')[0];
+  assert.equal(variable.props['data-dsh-scene-variable-value'], '0x2a', '变量值来自快照摘要');
+  const sourcePc = findAll(excerptScene, (node) => node?.props?.['data-dsh-scene-source-pc'] !== undefined)[0];
+  assert.equal(sourcePc.props['data-dsh-scene-source-pc'], '0x42015a2b');
+  assert.equal(sourcePc.props['data-dsh-scene-source-symbol'], 'app_main');
+  const sourceLine = findAll(excerptScene, (node) => node?.props?.['data-dsh-scene-source-line'] !== undefined)[0];
+  assert.equal(sourceLine.props['data-dsh-scene-source-line'], 'not-captured', '行号/上下文单独标未采集');
+  assert.ok(flattenText(excerptScene).includes('行号/上下文'), '行号缺口文案独立');
+  assert.equal(sceneField(excerptScene, 'stop-reason').props.children[1].props['data-dsh-scene-stop-reason'], 'captured');
+  assert.ok(flattenText(excerptScene).includes('capture'), '停止原因来自 Host 已有停止事件');
+  assert.equal(findAll(excerptTree, (node) => node.type === 'button').length, 0, '有摘要也不出现人工调试按钮');
+
+  // 摘要明确 expired/evicted 时保留缺口文案，不把旧值冒充当前。
+  const expiredView = recordView(captureFeedback({
+    snapshotState: 'expired',
+    expired: true,
+    expiredReason: 'snapshot-expired',
+    snapshotExcerpt: { available: false, snapshotId: 'snap-01', state: 'expired', reason: 'snapshot-expired' },
+  }));
+  const expiredTree = renderPaneDebugRecords(h, expiredView, { t: translateZh });
+  const expiredScene = findAll(expiredTree, (node) => node?.props?.['data-dsh-debug-scene'] === 'true')[0];
+  assert.equal(gapNode(expiredScene, 'variables').props['data-dsh-scene-gap-state'], 'expired');
+  assert.equal(gapNode(expiredScene, 'registers').props['data-dsh-scene-gap-state'], 'expired');
+  assert.equal(/0x[0-9a-f]{4,}/i.test(flattenText(expiredScene)), false, '过期摘要不显示旧十六进制值');
 });
 
 test('v1.3 只读现场：快照过期/淘汰/无快照分别如实显示，实验复验列出条件/结果/异常缺口', () => {
@@ -473,6 +584,44 @@ test('v1.3 只读现场：快照过期/淘汰/无快照分别如实显示，实�
   const expText = flattenText(expScene);
   assert.ok(expText.includes('phase=completed'));
   assert.equal(/\bpass=(true|false)\b/.test(expText), false, '不得伪造 verdict/pass');
+
+  // B1：Host 带回实验摘要时列出条件、判定/计数与异常样本引用，不再显示复验缺口。
+  const experimentWithResult = closeFeedback({
+    action: 'debug.experiment', phase: 'completed', restore: 'none', coreState: 'running',
+    operationId: 'op-exp-02',
+    evidenceRef: { kind: 'operation', operationId: 'op-exp-02', sessionId: 'dbg-1', observedAt: T0 },
+    experimentExcerpt: {
+      available: true,
+      experimentId: 'experiment-1',
+      planId: 'plan-1',
+      state: 'completed',
+      verdict: 'abnormal',
+      pass: false,
+      conditions: {
+        trigger: { source: 'serial_event', streamRef: 's1', contains: 'RX', gapThresholdMs: null },
+        compare: { metric: 'event_interval_ms', op: 'gt', threshold: 1000 },
+        repeat: 2,
+        requiredEvents: 3,
+        timeoutMs: 5000,
+        onGap: 'invalidate',
+      },
+      counts: { events: 3, valid: 2, invalid: 0, abnormal: 1, passed: 1 },
+      abnormal: { count: 1, samples: [{ ref: 'experiment:experiment-1#sample:2', index: 2, deltaMs: 1500 }] },
+      invalid: { count: 0, samples: [] },
+    },
+  });
+  const resultScene = findAll(renderPaneDebugRecords(h, recordView(experimentWithResult), { t: translateZh }),
+    (node) => node?.props?.['data-dsh-debug-scene'] === 'true')[0];
+  for (const key of ['reverify-condition', 'reverify-result', 'reverify-anomaly']) {
+    assert.equal(gapNode(resultScene, key), null, `${key} 有 Host 摘要时不再标缺口`);
+  }
+  const condition = findAll(resultScene, (node) => node?.props?.['data-dsh-scene-experiment-condition'] !== undefined)[0];
+  assert.ok(condition.props['data-dsh-scene-experiment-condition'].includes('gt 1000'));
+  const resultRow = findAll(resultScene, (node) => node?.props?.['data-dsh-scene-experiment-result'] !== undefined)[0];
+  assert.equal(resultRow.props['data-dsh-scene-experiment-result'], 'abnormal|false');
+  const abnormalRow = findAll(resultScene, (node) => node?.props?.['data-dsh-scene-experiment-abnormal'] !== undefined)[0];
+  assert.equal(abnormalRow.props['data-dsh-scene-experiment-abnormal'], '1');
+  assert.equal(abnormalRow.props['data-dsh-scene-experiment-sample-ref'], 'experiment:experiment-1#sample:2');
 });
 
 test('v1.3 过程记录：点击摘要只走本地回调；停止中/清理完成/恢复未确认在标题与现场分开显示', () => {
@@ -686,6 +835,17 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
       && entry.details?.operationId === 'op-agent-open'), '归档保留 open 操作号');
     assert.equal(created[0].count(), commandsBeforeWindowRead, '窗口只读 devices.state 不向目标发调试命令');
 
+    // B1：窗口只读反馈现在带 Host 已有快照的有界正文摘要（寄存器原值）。
+    const excerpt = feedback.snapshotExcerpt;
+    assert.equal(excerpt?.available, true, '窗口反馈携带快照摘要');
+    assert.equal(excerpt.snapshotId, captured.value.snapshotId);
+    const excerptPc = excerpt.registers.items.find((item) => item.name === 'pc');
+    assert.equal(excerptPc?.value, '0x42015a2b', '寄存器原值来自 Host 快照');
+    assert.equal(excerpt.source.pc, '0x42015a2b');
+    assert.equal(excerpt.source.line.available, false, 'Host 无行表：行号单独标未采集');
+    assert.equal(observed.value.recent.debugOperations.operations.some((operation) => operation.operationId === 'op-agent-open'), true,
+      'N1：有界操作列表包含更早的 open');
+
     // 窗口模型消费同一反馈，只发 devices.list/state。
     const calls = [];
     const model = new PaneDebugStatusModel({
@@ -707,19 +867,36 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     await model.refresh();
     const view = model.getSnapshot().bySession.s1;
     assert.equal(view.active, true);
-    assert.equal(view.records.length, 1);
-    assert.equal(view.records[0].operationId, 'op-agent-cap');
-    assert.equal(view.records[0].debugSessionId, sessionId);
-    assert.equal(view.records[0].generation, generation);
-    assert.equal(view.records[0].feedback.snapshotId, captured.value.snapshotId);
-    assert.equal(view.records[0].feedback.result.generation, generation);
+    assert.equal(view.records.length, 2, '有界操作列表包含 open 与 capture');
+    const captureRecord = view.records.find((record) => record.operationId === 'op-agent-cap');
+    assert.ok(captureRecord);
+    assert.equal(captureRecord.debugSessionId, sessionId);
+    assert.equal(captureRecord.generation, generation);
+    assert.equal(captureRecord.feedback.snapshotId, captured.value.snapshotId);
+    assert.equal(captureRecord.feedback.result.generation, generation);
+    assert.equal(captureRecord.snapshotExcerpt.available, true);
     assert.equal(calls.some((call) => call.action.startsWith('debug.')), false, '窗口模型零 debug.* 调用');
-    model.dispose();
 
     const closed = await dispatch('debug.session', { action: 'close', sessionId, generation }, { operationId: 'op-agent-close' });
     assert.equal(closed.ok, true, JSON.stringify(closed));
     const afterClose = await harness.callShell('devices.state', { deviceId: DEVICE });
     assert.equal(afterClose.value.recent.feedback.action, 'debug.session.close', '关闭后窗口仍可读到已有证据');
+
+    // S3：结束后展开旧 capture 记录，仍能看到当次 capture 的寄存器原值（不是 gap）。
+    await model.refresh({ force: true });
+    const closedView = model.getSnapshot().bySession.s1;
+    const oldCapture = closedView.records.find((record) => record.operationId === 'op-agent-cap');
+    assert.ok(oldCapture, '关闭后旧 capture 记录仍在');
+    assert.equal(oldCapture.snapshotExcerpt.available, true);
+    const s3Tree = renderPaneDebugRecords(h, closedView, { t: translateZh, onToggleRecord: () => {} });
+    const s3Scene = findAll(s3Tree, (node) => node?.props?.['data-dsh-debug-scene'] === 'true')
+      .find((node) => node?.props?.['data-dsh-debug-scene-operation-id'] === 'op-agent-cap');
+    assert.ok(s3Scene);
+    const s3Pc = findAll(s3Scene, (node) => node?.props?.['data-dsh-scene-register'] === 'pc')[0];
+    assert.equal(s3Pc?.props?.['data-dsh-scene-register-value'], '0x42015a2b', 'S3 旧现场显示寄存器原值');
+    assert.equal(findAll(s3Scene, (node) => node?.props?.['data-dsh-scene-gap'] === 'registers').length, 0, 'S3 不再显示寄存器缺口');
+    assert.equal(calls.some((call) => call.action.startsWith('debug.')), false, '窗口模型零 debug.* 调用');
+    model.dispose();
     await debugTools.dispose();
   } finally {
     await debugTools.dispose().catch(() => {});

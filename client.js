@@ -754,14 +754,45 @@ window.__ModuleLoader__.load({
       debugGapSource: '未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。',
       debugGapSourceUnmatched: '无法匹配：未提供快照或证据引用；窗口只读通道不提供源码位置。',
       debugGapNoSnapshot: '未采集：本操作没有快照。',
-      debugGapVariables: '未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。',
-      debugGapRegisters: '未提供：窗口只读通道不返回寄存器原值。',
+      debugGapVariables: '未提供：Host 未返回该快照摘要（旧 Host 或非 capture 操作）；仍可用 MCP debug_inspect.read 读取变量与插桩值。',
+      debugGapRegisters: '未提供：Host 未返回该快照摘要（旧 Host 或非 capture 操作）；仍可用 MCP debug_inspect.read 读取寄存器原值。',
       debugGapBitfields: '未提供：Host 未提供寄存器位域定义，无法验证位域。',
       debugGapStopReason: '未提供：只读反馈不含停止原因。',
       debugGapReverifyCondition: '未提供：只读反馈不含复验条件/触发配置。',
       debugGapReverifyResult: '未提供：只读反馈不含判定结果（verdict/pass/计数）',
       debugGapReverifyAnomaly: '未提供：只读反馈不含异常样本/异常计数。',
       debugGapReverifyEvidence: '未提供：只读反馈不含相关现场引用。',
+      debugSceneSnapshot: '快照摘要',
+      debugSceneSourcePc: 'PC',
+      debugSceneSourceSymbol: '最近符号',
+      debugSceneSourceLine: '行号/上下文',
+      debugSceneSourceLineGap: '未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。',
+      debugSceneSourcePcGap: '未采集：本快照未包含 pc 寄存器。',
+      debugSceneSourceSymbolGap: '未采集：Host 无法从 ELF 符号表定位 PC 附近的符号。',
+      debugSceneVariablesEmpty: '未采集：本次 capture 未包含变量。',
+      debugSceneTasks: '任务/TCB 指针',
+      debugSceneTasksEmpty: '未采集：本次 capture 未包含任务。',
+      debugSceneRegistersEmpty: '未采集：本次 capture 未包含寄存器。',
+      debugSceneMemory: '内存小切片',
+      debugSceneMemoryEmpty: '未采集：本次 capture 未包含内存切片。',
+      debugSceneStack: '栈字',
+      debugSceneStopReasonUnmatched: '未匹配：Host 停止事件里没有该 stopId。',
+      debugSceneSnapshotMismatch: '无法匹配：快照与会话/代次作用域不一致。',
+      debugSceneSnapshotUnavailable: '未提供：Host 未返回该快照摘要（旧 Host 或非 capture 操作）；仍可用 MCP debug_inspect.read 读取。',
+      debugSceneExcerptOmitted: '摘要超预算未附带；可用 MCP debug_inspect.read 读取。',
+      debugSceneExperimentState: '状态',
+      debugSceneExperimentVerdict: '判定',
+      debugSceneExperimentCounts: '计数',
+      debugSceneExperimentAbnormal: '异常样本',
+      debugSceneExperimentNone: '无',
+      debugSceneExperimentUnavailable: '未提供：Host 未返回该实验摘要。',
+      debugSceneExperimentEvicted: '已淘汰：实验摘要已不在 Host。',
+      debugSceneExperimentMismatch: '无法匹配：实验与会话/代次作用域不一致。',
+      debugSceneExperimentRunning: '进行中：Host 尚无判定结果。',
+      debugSceneNotCapturedShort: '未采集',
+      debugSceneSymbolNearestOnly: '（最近符号，不包含 PC）',
+      debugSceneValueFirst8: '仅前 8 字节',
+      debugSceneTruncated: '截断',
       debugCleanupStopping: '清理中（Host 尚未确认完成）',
       debugCleanupComplete: '清理完成（Host phase=succeeded；逐项清理明细未提供）',
       debugCleanupFailed: '清理未确认（Host phase=failed）',
@@ -1431,14 +1462,45 @@ window.__ModuleLoader__.load({
       debugGapSource: 'Not captured: the window read channel does not provide source locations/context (the snapshot has no DWARF/line table).',
       debugGapSourceUnmatched: 'Cannot match: no snapshot or evidence reference was provided; the window read channel does not provide source locations.',
       debugGapNoSnapshot: 'Not captured: this operation has no snapshot.',
-      debugGapVariables: 'Not provided: snapshot content is kept only on the Host and read via MCP debug_inspect.read; the window read channel does not return variables or instrumentation values.',
-      debugGapRegisters: 'Not provided: the window read channel does not return raw register values.',
+      debugGapVariables: 'Not provided: the Host returned no excerpt for this snapshot (older Host or a non-capture operation); MCP debug_inspect.read can still read variables and instrumentation values.',
+      debugGapRegisters: 'Not provided: the Host returned no excerpt for this snapshot (older Host or a non-capture operation); MCP debug_inspect.read can still read raw registers.',
       debugGapBitfields: 'Not provided: the Host provides no register bitfield definitions, so bitfields cannot be verified.',
       debugGapStopReason: 'Not provided: the read-only feedback has no stop reason.',
       debugGapReverifyCondition: 'Not provided: the read-only feedback has no re-verification condition/trigger configuration.',
       debugGapReverifyResult: 'Not provided: the read-only feedback has no verdict/pass/counts',
       debugGapReverifyAnomaly: 'Not provided: the read-only feedback has no anomalous samples/counts.',
       debugGapReverifyEvidence: 'Not provided: the read-only feedback has no related scene reference.',
+      debugSceneSnapshot: 'Snapshot excerpt',
+      debugSceneSourcePc: 'PC',
+      debugSceneSourceSymbol: 'Nearest symbol',
+      debugSceneSourceLine: 'Line/context',
+      debugSceneSourceLineGap: 'Not captured: the Host only parses the ELF symbol table (no DWARF/line table), so source line/context is unavailable.',
+      debugSceneSourcePcGap: 'Not captured: this snapshot did not include the pc register.',
+      debugSceneSourceSymbolGap: 'Not captured: the Host cannot resolve a symbol near PC from the ELF symbol table.',
+      debugSceneVariablesEmpty: 'Not captured: this capture did not include variables.',
+      debugSceneTasks: 'Tasks/TCB pointer',
+      debugSceneTasksEmpty: 'Not captured: this capture did not include tasks.',
+      debugSceneRegistersEmpty: 'Not captured: this capture did not include registers.',
+      debugSceneMemory: 'Memory slice',
+      debugSceneMemoryEmpty: 'Not captured: this capture did not include memory slices.',
+      debugSceneStack: 'Stack words',
+      debugSceneStopReasonUnmatched: 'Not matched: the Host stop events contain no such stopId.',
+      debugSceneSnapshotMismatch: 'Cannot match: snapshot scope differs from the session/generation.',
+      debugSceneSnapshotUnavailable: 'Not provided: the Host returned no excerpt for this snapshot (older Host or a non-capture operation); MCP debug_inspect.read can still read it.',
+      debugSceneExcerptOmitted: 'Excerpt omitted by the size budget; use MCP debug_inspect.read.',
+      debugSceneExperimentState: 'State',
+      debugSceneExperimentVerdict: 'Verdict',
+      debugSceneExperimentCounts: 'Counts',
+      debugSceneExperimentAbnormal: 'Anomalous samples',
+      debugSceneExperimentNone: 'none',
+      debugSceneExperimentUnavailable: 'Not provided: the Host returned no excerpt for this experiment.',
+      debugSceneExperimentEvicted: 'Evicted: the experiment excerpt is no longer on the Host.',
+      debugSceneExperimentMismatch: 'Cannot match: experiment scope differs from the session/generation.',
+      debugSceneExperimentRunning: 'Running: the Host has no verdict yet.',
+      debugSceneNotCapturedShort: 'Not captured',
+      debugSceneSymbolNearestOnly: ' (nearest symbol, does not contain PC)',
+      debugSceneValueFirst8: 'first 8 bytes only',
+      debugSceneTruncated: 'truncated',
       debugCleanupStopping: 'Cleaning up (the Host has not confirmed completion)',
       debugCleanupComplete: 'Cleanup complete (Host phase=succeeded; itemized cleanup details not provided)',
       debugCleanupFailed: 'Cleanup unconfirmed (Host phase=failed)',
@@ -5170,6 +5232,10 @@ window.__ModuleLoader__.load({
       return typeof value === 'string' && value !== '' ? value : null;
     }
 
+    function recordExcerptOf(value) {
+      return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    }
+
     function recordResultOf(feedback) {
       return feedback !== null && typeof feedback === 'object'
         && feedback.result !== null && typeof feedback.result === 'object'
@@ -5207,6 +5273,9 @@ window.__ModuleLoader__.load({
       const result = recordResultOf(feedback);
       const operationId = recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId);
       if (operationId !== null) return `op:${operationId}`;
+      // 没有 operationId 的旧/替代调用：Host 只读投影给稳定键时用它合并阶段推进。
+      const operationKey = recordTextOf(feedback.operationKey);
+      if (operationKey !== null) return `host:${operationKey}`;
       const ref = evidenceRef !== null && typeof evidenceRef === 'object'
         ? evidenceRef
         : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
@@ -5291,6 +5360,8 @@ window.__ModuleLoader__.load({
       deviceId = null,
       at = null,
       firstSeenAt = null,
+      snapshotExcerpt = null,
+      experimentExcerpt = null,
     } = {}) {
       if (feedback === null || typeof feedback !== 'object') return null;
       const key = paneDebugRecordKeyOf(feedback, evidenceRef);
@@ -5314,6 +5385,9 @@ window.__ModuleLoader__.load({
         observedAt: recordObservedAtOf(feedback),
         active: paneDebugActiveOf(feedback),
         stop: paneDebugStopStateOf(feedback),
+        // v1.3 B1：Host 只读投影附带的现场正文摘要；缺省保持 null，渲染层据此如实标缺口。
+        snapshotExcerpt: recordExcerptOf(snapshotExcerpt) ?? recordExcerptOf(feedback.snapshotExcerpt),
+        experimentExcerpt: recordExcerptOf(experimentExcerpt) ?? recordExcerptOf(feedback.experimentExcerpt),
         feedback,
         evidenceRef: ref,
         firstSeenAt: Number.isFinite(firstSeenAt) ? firstSeenAt : (Number.isFinite(at) ? at : null),
@@ -5431,7 +5505,7 @@ window.__ModuleLoader__.load({
         });
       }
 
-      #rememberRecord(deviceId, feedback, evidenceRef, at) {
+      #rememberRecord(deviceId, feedback, evidenceRef, at, excerpts = {}) {
         if (typeof deviceId !== 'string' || deviceId === '') return;
         if (feedback === null || typeof feedback !== 'object' || feedback.source !== 'debug') return;
         const key = paneDebugRecordKeyOf(feedback, evidenceRef);
@@ -5439,10 +5513,24 @@ window.__ModuleLoader__.load({
         const list = this.#records.get(deviceId) ?? [];
         const index = list.findIndex((record) => record.key === key);
         const existing = index >= 0 ? list[index] : null;
+        // 新投影带摘要就用新的（含 expired/evicted 状态）；本次没带（旧 Host/非 capture 操作）
+        // 则保留窗口已缓存的同一操作摘要，避免轮询抖动把已看到的现场擦掉。
+        const incomingSnapshotExcerpt = recordExcerptOf(excerpts.snapshotExcerpt)
+          ?? recordExcerptOf(feedback.snapshotExcerpt);
+        const snapshotExcerpt = incomingSnapshotExcerpt
+          ?? recordExcerptOf(existing?.snapshotExcerpt)
+          ?? null;
+        const incomingExperimentExcerpt = recordExcerptOf(excerpts.experimentExcerpt)
+          ?? recordExcerptOf(feedback.experimentExcerpt);
+        const experimentExcerpt = incomingExperimentExcerpt
+          ?? recordExcerptOf(existing?.experimentExcerpt)
+          ?? null;
         const next = paneDebugRecordOf(feedback, evidenceRef, {
           deviceId,
           at,
           firstSeenAt: existing?.firstSeenAt ?? at,
+          snapshotExcerpt,
+          experimentExcerpt,
         });
         if (next === null) return;
         let updated;
@@ -5632,6 +5720,18 @@ window.__ModuleLoader__.load({
               const evidenceRef = feedback !== null && feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
                 ? feedback.evidenceRef
                 : (recent?.evidenceRef !== null && typeof recent?.evidenceRef === 'object' ? recent.evidenceRef : null);
+              // v1.3 N1：Host 的有界操作列表按时间顺序合并；即使 2s 轮询漏掉某次操作，
+              // 只要它还在 Host 的最近列表里就能补进过程记录（含旧 capture 的现场摘要）。
+              const operations = Array.isArray(recent?.debugOperations?.operations)
+                ? recent.debugOperations.operations.slice(0, PANE_DEBUG_RECORD_LIMIT)
+                : [];
+              for (const operation of operations.slice().reverse()) {
+                if (operation === null || typeof operation !== 'object') continue;
+                const operationRef = operation.evidenceRef !== null && typeof operation.evidenceRef === 'object'
+                  ? operation.evidenceRef
+                  : null;
+                this.#rememberRecord(deviceId, operation, operationRef, this.#now());
+              }
               // 过程记录保留全部调试反馈（含关闭/结束后的旧现场）；active 只决定标题行提示。
               this.#rememberRecord(deviceId, raw, evidenceRef, this.#now());
               if (feedback === null) this.#lastFeedback.delete(deviceId);
@@ -14922,6 +15022,25 @@ window.__ModuleLoader__.load({
     .dsl-debug-scene-gap { display: flex; flex-direction: column; gap: 1px; }
     .dsl-debug-scene-gap b { color: var(--dsl-muted); font-weight: 600; }
     .dsl-debug-scene-gap span { color: var(--dsl-text); }
+    /* B1：有快照摘要时按段展示源码/变量/寄存器/内存；高度交给外层记录区滚动，不嵌套第二层裁切。 */
+    .dsl-debug-scene-snapshot {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 4px 6px;
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: var(--dsl-radius-md);
+      background: var(--dsl-surface);
+    }
+    .dsl-debug-scene-snapshot-section { display: flex; flex-direction: column; gap: 1px; }
+    .dsl-debug-scene-snapshot-label { color: var(--dsl-muted); font-weight: 600; }
+    .dsl-debug-scene-value {
+      font-family: var(--dsl-font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+      color: var(--dsl-text);
+    }
     .dsl-debug-scene-full {
       width: 100%;
       max-height: 200px;
@@ -27639,6 +27758,210 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function snapshotStateTextOf(state, reason, t) {
+      if (state === 'expired') return `${t('debugSceneExpired')}${reason === null ? '' : `（${reason}）`}`;
+      if (state === 'evicted') return `${t('debugSceneEvicted')}${reason === null ? '' : `（${reason}）`}`;
+      if (state === 'mismatch') return t('debugSceneSnapshotMismatch');
+      return t('debugSceneSnapshotUnavailable');
+    }
+
+    function sceneSnapshotSection(h, key, label, children, attrs = {}) {
+      return h('section', {
+        key: `snapshot-${key}`,
+        className: 'dsl-debug-scene-snapshot-section',
+        'data-dsh-scene-snapshot-section': key,
+        ...attrs,
+      },
+        h('b', { key: 'label', className: 'dsl-debug-scene-snapshot-label' }, label),
+        ...(Array.isArray(children) ? children : [children]).filter((child) => child !== null && child !== undefined),
+      );
+    }
+
+    function sceneValueLine(h, key, text, attrs = {}) {
+      return h('div', { key, className: 'dsl-debug-scene-value', ...attrs }, text);
+    }
+
+    function symbolTextOf(source, t) {
+      const symbol = source?.symbol ?? null;
+      if (symbol === null) {
+        return source?.captured === false ? t('debugSceneSourcePcGap') : t('debugSceneSourceSymbolGap');
+      }
+      const offset = Number.isInteger(symbol.offset) ? `+0x${symbol.offset.toString(16)}` : '';
+      const nearest = symbol.containsPc === false ? t('debugSceneSymbolNearestOnly') : '';
+      return `${symbol.name ?? '?'}${offset}${nearest}`;
+    }
+
+    /**
+     * 快照正文（B1）：只渲染 Host 只读投影给的有界 `snapshotExcerpt`。
+     * 有值就显示原值；行号/上下文单独标“未采集”，与变量/寄存器的“未提供”分开。
+     */
+    function renderSnapshotExcerpt(h, excerpt, t) {
+      const source = excerpt.source !== null && typeof excerpt.source === 'object' ? excerpt.source : {};
+      const elf = source.elf !== null && typeof source.elf === 'object' ? source.elf : null;
+      const registerItems = Array.isArray(excerpt.registers?.items) ? excerpt.registers.items : [];
+      const variableItems = Array.isArray(excerpt.variables?.items) ? excerpt.variables.items : [];
+      const taskItems = Array.isArray(excerpt.tasks?.items) ? excerpt.tasks.items : [];
+      const memoryBlocks = Array.isArray(excerpt.memory) ? excerpt.memory : [];
+      const missingRegisters = Array.isArray(excerpt.missing)
+        ? excerpt.missing.filter((item) => item?.kind === 'register' && typeof item?.name === 'string')
+        : [];
+      const sections = [];
+
+      sections.push(sceneSnapshotSection(h, 'source', t('debugSceneSourceContext'), [
+        sceneValueLine(h, 'pc',
+          source.captured === true
+            ? `${t('debugSceneSourcePc')} ${source.pc} · ${t('debugSceneSourceSymbol')} ${symbolTextOf(source, t)}`
+            : t('debugSceneSourcePcGap'),
+          {
+            'data-dsh-scene-source-pc': typeof source.pc === 'string' ? source.pc : 'not-captured',
+            'data-dsh-scene-source-symbol': typeof source.symbol?.name === 'string' ? source.symbol.name : 'not-captured',
+          }),
+        elf === null
+          ? null
+          : sceneValueLine(h, 'elf',
+            `ELF ${elf.ref ?? '—'} · sha256=${typeof elf.sha256 === 'string' ? elf.sha256.slice(0, 12) : '—'}… · `
+            + `match=${elf.match?.verified === true ? 'verified' : 'unverified'}`,
+            { 'data-dsh-scene-source-elf': typeof elf.ref === 'string' ? elf.ref : 'unknown' }),
+        sceneValueLine(h, 'line',
+          source.line?.available === true
+            ? `${t('debugSceneSourceLine')} ${source.line.text ?? ''}`
+            : t('debugSceneSourceLineGap'),
+          { 'data-dsh-scene-source-line': source.line?.available === true ? 'available' : 'not-captured' }),
+      ], {
+        'data-dsh-scene-source': source.captured === true ? 'available' : 'not-captured',
+      }));
+
+      sections.push(sceneSnapshotSection(h, 'variables', t('debugSceneVariables'),
+        variableItems.length === 0
+          ? [sceneValueLine(h, 'empty', t('debugSceneVariablesEmpty'), { 'data-dsh-scene-variables-gap': 'not-captured' })]
+          : variableItems.map((item) => sceneValueLine(h, `var-${item.name ?? item.address ?? 'x'}`,
+            `${item.name ?? '?'} = ${item.status === 'ok' ? (item.value ?? '—') : t('debugSceneNotCapturedShort')}`
+            + `（${item.address ?? '—'} · size=${item.size ?? '—'}${item.truncatedValue === true ? ' · ' + t('debugSceneValueFirst8') : ''}`
+            + `${item.symbolMatch === null || item.symbolMatch === undefined ? '' : ` · match=${item.symbolMatch}`}）`,
+            {
+              'data-dsh-scene-variable': item.name ?? 'unknown',
+              'data-dsh-scene-variable-state': item.status ?? 'unknown',
+              ...typeof item.value === 'string' ? { 'data-dsh-scene-variable-value': item.value } : {},
+            })),
+        { 'data-dsh-scene-variables': variableItems.length > 0 ? 'available' : 'not-captured' }));
+
+      sections.push(sceneSnapshotSection(h, 'registers', t('debugSceneRegisters'),
+        registerItems.length === 0
+          ? [sceneValueLine(h, 'empty', t('debugSceneRegistersEmpty'), { 'data-dsh-scene-registers-gap': 'not-captured' })]
+          : [
+            ...registerItems.map((item) => sceneValueLine(h, `reg-${item.name}`,
+              `${item.name} = ${item.value}`,
+              {
+                'data-dsh-scene-register': item.name,
+                'data-dsh-scene-register-value': item.value,
+              })),
+            ...missingRegisters.length === 0
+              ? []
+              : [sceneValueLine(h, 'missing',
+                `${t('debugSceneNotCapturedShort')}：${missingRegisters.map((item) => `${item.name}（${item.reason ?? '—'}）`).join('、')}`,
+                { 'data-dsh-scene-registers-missing': missingRegisters.map((item) => item.name).join(',') })],
+          ],
+        { 'data-dsh-scene-registers': registerItems.length > 0 ? 'available' : 'not-captured' }));
+
+      if (taskItems.length > 0) {
+        sections.push(sceneSnapshotSection(h, 'tasks', t('debugSceneTasks'),
+          taskItems.map((item, index) => sceneValueLine(h, `task-${index}`,
+            item.status === 'ok'
+              ? `TCB ${item.currentTcbPointer ?? '—'}（${item.note ?? 'CPU0 current-TCB pointer'}）`
+              : `未采集：${item.status ?? 'unknown'}`,
+            {
+              'data-dsh-scene-task': String(index),
+              'data-dsh-scene-task-value': item.currentTcbPointer ?? 'not-captured',
+            })),
+          { 'data-dsh-scene-tasks': 'available' }));
+      }
+
+      if (memoryBlocks.length > 0) {
+        sections.push(sceneSnapshotSection(h, 'memory', t('debugSceneMemory'),
+          memoryBlocks.map((block, index) => sceneValueLine(h, `mem-${index}`,
+            `${block.address ?? '—'} · ${block.capturedBytes ?? 0}/${block.length ?? 0}B`
+            + `${block.truncated === true ? t('debugSceneTruncated') : ''}：${Array.isArray(block.bytes) ? block.bytes.join(' ') : ''}`,
+            {
+              'data-dsh-scene-memory': String(index),
+              'data-dsh-scene-memory-address': block.address ?? 'unknown',
+              'data-dsh-scene-memory-bytes': Array.isArray(block.bytes) ? block.bytes.join(' ') : '',
+            })),
+          { 'data-dsh-scene-memory-state': 'available' }));
+      } else {
+        sections.push(sceneSnapshotSection(h, 'memory', t('debugSceneMemory'),
+          [sceneValueLine(h, 'empty', t('debugSceneMemoryEmpty'), { 'data-dsh-scene-memory-gap': 'not-captured' })],
+          { 'data-dsh-scene-memory-state': 'not-captured' }));
+      }
+
+      if (excerpt.stack !== null && excerpt.stack !== undefined) {
+        const stack = excerpt.stack;
+        sections.push(sceneSnapshotSection(h, 'stack', t('debugSceneStack'),
+          [sceneValueLine(h, 'stack',
+            `${stack.pointer ?? '—'} · depth=${stack.depth ?? 0}${stack.truncated === true ? t('debugSceneTruncated') : ''}：`
+            + `${Array.isArray(stack.words) ? stack.words.join(' ') : ''}`,
+            { 'data-dsh-scene-stack': 'available' })],
+          { 'data-dsh-scene-stack-state': 'available' }));
+      }
+
+      return sections;
+    }
+
+    /** 复验正文（B1）：条件/判定/计数/异常样本引用，全部来自 Host 已有实验摘要。 */
+    function renderExperimentExcerpt(h, excerpt, t) {
+      if (excerpt.available !== true) {
+        const state = excerpt.state === 'expired' || excerpt.state === 'evicted'
+          ? 'evicted'
+          : (excerpt.state === 'mismatch' ? 'mismatch' : 'not-provided');
+        const text = state === 'evicted' ? t('debugSceneExperimentEvicted')
+          : state === 'mismatch' ? t('debugSceneExperimentMismatch')
+            : t('debugSceneExperimentUnavailable');
+        return [
+          sceneGapNode(h, 'reverify-condition', `${t('debugSceneReverify')} · ${t('debugSceneReverifyCondition')}`, state, text),
+          sceneGapNode(h, 'reverify-result', `${t('debugSceneReverify')} · ${t('debugSceneReverifyResult')}`, state, text),
+          sceneGapNode(h, 'reverify-anomaly', `${t('debugSceneReverify')} · ${t('debugSceneReverifyAnomaly')}`, state, text),
+        ];
+      }
+      const conditions = excerpt.conditions !== null && typeof excerpt.conditions === 'object' ? excerpt.conditions : {};
+      const compare = conditions.compare !== null && typeof conditions.compare === 'object' ? conditions.compare : {};
+      const trigger = conditions.trigger !== null && typeof conditions.trigger === 'object' ? conditions.trigger : {};
+      const counts = excerpt.counts !== null && typeof excerpt.counts === 'object' ? excerpt.counts : {};
+      const samples = Array.isArray(excerpt.abnormal?.samples) ? excerpt.abnormal.samples : [];
+      const conditionText = `${compare.metric ?? '—'} ${compare.op ?? '—'} ${compare.threshold ?? '—'}`
+        + ` · repeat=${conditions.repeat ?? '—'} · requiredEvents=${conditions.requiredEvents ?? '—'}`
+        + ` · timeoutMs=${conditions.timeoutMs ?? '—'} · onGap=${conditions.onGap ?? '—'}`
+        + ` · trigger.contains=${trigger.contains ?? '—'}`;
+      const resultText = excerpt.verdict === null || excerpt.verdict === undefined
+        ? `${t('debugSceneExperimentState')} ${excerpt.state ?? '—'} · ${t('debugSceneExperimentRunning')}`
+        : `${t('debugSceneExperimentState')} ${excerpt.state ?? '—'} · ${t('debugSceneExperimentVerdict')} `
+          + `${excerpt.verdict} · pass=${excerpt.pass === null || excerpt.pass === undefined ? '—' : String(excerpt.pass)}`;
+      const countText = `${t('debugSceneExperimentCounts')} valid=${counts.valid ?? '—'}`
+        + ` · abnormal=${counts.abnormal ?? '—'} · invalid=${counts.invalid ?? '—'}`
+        + ` · passed=${counts.passed ?? '—'} · events=${counts.events ?? '—'}`;
+      const abnormalText = `${t('debugSceneExperimentAbnormal')} count=${excerpt.abnormal?.count ?? 0}`
+        + (samples.length === 0 ? `（${t('debugSceneExperimentNone')}）` : `：${samples.map((sample) => (
+          `${sample.ref ?? '—'} Δ=${sample.deltaMs ?? '—'}ms`
+        )).join('；')}`);
+      return [
+        sceneSnapshotSection(h, 'experiment-condition', `${t('debugSceneReverify')} · ${t('debugSceneReverifyCondition')}`,
+          [sceneValueLine(h, 'condition', conditionText, { 'data-dsh-scene-experiment-condition': conditionText })],
+          { 'data-dsh-scene-experiment': 'available' }),
+        sceneSnapshotSection(h, 'experiment-result', `${t('debugSceneReverify')} · ${t('debugSceneReverifyResult')}`,
+          [sceneValueLine(h, 'result', resultText, {
+            'data-dsh-scene-experiment-result': `${excerpt.verdict ?? 'pending'}|${excerpt.pass === null || excerpt.pass === undefined ? 'null' : String(excerpt.pass)}`,
+          })],
+          { 'data-dsh-scene-experiment-result-state': excerpt.verdict === null || excerpt.verdict === undefined ? 'pending' : 'available' }),
+        sceneSnapshotSection(h, 'experiment-counts', `${t('debugSceneReverify')} · ${t('debugSceneExperimentCounts')}`,
+          [sceneValueLine(h, 'counts', countText, { 'data-dsh-scene-experiment-counts': countText })],
+          {}),
+        sceneSnapshotSection(h, 'experiment-anomaly', `${t('debugSceneReverify')} · ${t('debugSceneReverifyAnomaly')}`,
+          [sceneValueLine(h, 'anomaly', abnormalText, {
+            'data-dsh-scene-experiment-abnormal': String(excerpt.abnormal?.count ?? 0),
+            'data-dsh-scene-experiment-sample-ref': samples[0]?.ref ?? '',
+          })],
+          {}),
+      ];
+    }
+
     function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
       const feedback = record.feedback !== null && typeof record.feedback === 'object' ? record.feedback : {};
       const ref = record.evidenceRef !== null && typeof record.evidenceRef === 'object'
@@ -27668,9 +27991,46 @@ window.__ModuleLoader__.load({
       const error = fieldOf(feedback, 'error');
       const warning = fieldOf(feedback, 'warning');
       const stop = record.stop ?? paneDebugStopStateOf(feedback);
+      // B1：优先渲染 Host 只读投影带回的快照/实验正文；只有投影明确 unavailable 或缺失时才保留缺口。
+      const snapshotExcerpt = record.snapshotExcerpt !== null && typeof record.snapshotExcerpt === 'object'
+        ? record.snapshotExcerpt
+        : null;
+      const experimentExcerpt = record.experimentExcerpt !== null && typeof record.experimentExcerpt === 'object'
+        ? record.experimentExcerpt
+        : null;
+      const excerptAvailable = snapshotExcerpt?.available === true;
+      const excerptState = snapshotExcerpt !== null && snapshotExcerpt.available === false
+        ? (typeof snapshotExcerpt.state === 'string' ? snapshotExcerpt.state : 'unavailable')
+        : null;
+      const excerptReason = snapshotExcerpt !== null && typeof snapshotExcerpt.reason === 'string'
+        ? snapshotExcerpt.reason
+        : null;
+      const stopReason = excerptAvailable && snapshotExcerpt.stop !== null && typeof snapshotExcerpt.stop === 'object'
+        ? snapshotExcerpt.stop
+        : null;
+      const stopReasonText = stopReason === null
+        ? t('debugGapStopReason')
+        : (typeof stopReason.reason === 'string' && stopReason.reason !== ''
+          ? `${stopReason.reason}${typeof stopReason.stopId === 'string' ? `（${stopReason.stopId}）` : ''}`
+          : (stopReason.matched === false ? t('debugSceneStopReasonUnmatched') : t('debugSceneNotProvided')));
+      const stopReasonState = stopReason === null
+        ? 'not-provided'
+        : (typeof stopReason.reason === 'string' && stopReason.reason !== ''
+          ? 'captured'
+          : (stopReason.matched === false ? 'unmatched' : 'not-captured'));
       const completenessParts = [];
       if (captureStatus !== null) completenessParts.push(`captureStatus=${captureStatus}`);
       if (snapshotState !== null && snapshotState !== 'none') completenessParts.push(`snapshotState=${snapshotState}`);
+      if (excerptAvailable) {
+        if (typeof snapshotExcerpt.completeness === 'string' && snapshotExcerpt.completeness !== '') {
+          completenessParts.push(`completeness=${snapshotExcerpt.completeness}`);
+        }
+        const consistency = snapshotExcerpt.consistency;
+        if (consistency !== null && typeof consistency === 'object') {
+          if (consistency.capturedWhileHalted === true) completenessParts.push('capturedWhileHalted=true');
+          if (consistency.dmaOrOtherCoreMayWrite === true) completenessParts.push('dmaOrOtherCoreMayWrite=true');
+        }
+      }
       const completeness = completenessParts.length > 0
         ? completenessParts.join(' · ')
         : t('debugSceneNotProvided');
@@ -27712,10 +28072,11 @@ window.__ModuleLoader__.load({
         sceneFieldRow(h, 'stop-id', t('debugSceneStopId'),
           stopId ?? t('debugSceneNotProvided'),
           stopId === null ? {} : { 'data-dsh-scene-stop-id': stopId }),
-        // 只读反馈不含 stop reason：如实写缺口，不把 before/after 或 action 猜成停止原因。
+        // 有快照摘要就给 Host 实际记录的停止原因；没有摘要时如实写缺口，不把
+        // before/after 或 action 猜成停止原因。
         sceneFieldRow(h, 'stop-reason', t('debugSceneStop'),
-          t('debugGapStopReason'),
-          { 'data-dsh-scene-stop-reason': 'not-provided' }),
+          stopReasonText,
+          { 'data-dsh-scene-stop-reason': stopReasonState }),
         sceneFieldRow(h, 'completeness', t('debugSceneCompleteness'),
           completeness,
           { 'data-dsh-scene-completeness': captureStatus ?? (snapshotState ?? 'not-provided') }),
@@ -27744,36 +28105,55 @@ window.__ModuleLoader__.load({
       }
 
       const gaps = [];
-      if (snapshotKnown || ref !== null) {
-        gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'), 'not-captured', t('debugGapSource')));
+      const snapshotSections = [];
+      if (excerptAvailable) {
+        snapshotSections.push(...renderSnapshotExcerpt(h, snapshotExcerpt, t));
       } else {
-        gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'), 'unmatched', t('debugGapSourceUnmatched')));
+        const unavailableState = excerptState === 'expired' || excerptState === 'evicted' || excerptState === 'mismatch'
+          ? excerptState
+          : null;
+        const unavailableText = unavailableState === null
+          ? null
+          : snapshotStateTextOf(unavailableState, excerptReason, t);
+        if (snapshotKnown || ref !== null) {
+          gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'),
+            unavailableState ?? 'not-captured', unavailableText ?? t('debugGapSource')));
+        } else {
+          gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'), 'unmatched', t('debugGapSourceUnmatched')));
+        }
+        const contentGapState = unavailableState !== null
+          ? unavailableState
+          : (snapshotExpiredState !== null ? snapshotExpiredState : (snapshotKnown ? 'not-provided' : 'not-captured'));
+        const contentGapText = contentGapState === 'expired' || contentGapState === 'evicted'
+          ? snapshotStateTextOf(contentGapState, expiredReason, t)
+          : (contentGapState === 'mismatch'
+            ? t('debugSceneSnapshotMismatch')
+            : (snapshotKnown ? t('debugGapVariables') : t('debugGapNoSnapshot')));
+        gaps.push(sceneGapNode(h, 'variables', t('debugSceneVariables'), contentGapState, contentGapText));
+        const registerGapText = contentGapState === 'expired' || contentGapState === 'evicted'
+          ? snapshotStateTextOf(contentGapState, expiredReason, t)
+          : (contentGapState === 'mismatch'
+            ? t('debugSceneSnapshotMismatch')
+            : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot')));
+        gaps.push(sceneGapNode(h, 'registers', t('debugSceneRegisters'), contentGapState, registerGapText));
       }
-      const contentGapState = snapshotExpiredState !== null
-        ? snapshotExpiredState
-        : (snapshotKnown ? 'not-provided' : 'not-captured');
-      const contentGapText = snapshotExpiredState === 'expired'
-        ? `${t('debugSceneExpired')}${expiredReason === null ? '' : `（${expiredReason}）`}`
-        : (snapshotExpiredState === 'evicted'
-          ? `${t('debugSceneEvicted')}${expiredReason === null ? '' : `（${expiredReason}）`}`
-          : (snapshotKnown ? t('debugGapVariables') : t('debugGapNoSnapshot')));
-      gaps.push(sceneGapNode(h, 'variables', t('debugSceneVariables'), contentGapState, contentGapText));
-      const registerGapText = snapshotExpiredState === 'expired'
-        ? `${t('debugSceneExpired')}${expiredReason === null ? '' : `（${expiredReason}）`}`
-        : (snapshotExpiredState === 'evicted'
-          ? `${t('debugSceneEvicted')}${expiredReason === null ? '' : `（${expiredReason}）`}`
-          : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot')));
-      gaps.push(sceneGapNode(h, 'registers', t('debugSceneRegisters'), contentGapState, registerGapText));
+      // 位域定义不在 Host 快照里：无论寄存器是否可见都不推断位域，单独如实标注。
       gaps.push(sceneGapNode(h, 'bitfields', t('debugSceneBitfields'), 'not-provided', t('debugGapBitfields')));
 
       const reverify = typeof action === 'string' && /(^|[._-])experiment/i.test(action);
       if (reverify) {
-        gaps.push(sceneGapNode(h, 'reverify-condition', `${t('debugSceneReverify')} · ${t('debugSceneReverifyCondition')}`,
-          'not-provided', t('debugGapReverifyCondition')));
-        gaps.push(sceneGapNode(h, 'reverify-result', `${t('debugSceneReverify')} · ${t('debugSceneReverifyResult')}`,
-          'not-provided', `${t('debugGapReverifyResult')}（phase=${phase ?? t('debugSceneNotProvided')}）`));
-        gaps.push(sceneGapNode(h, 'reverify-anomaly', `${t('debugSceneReverify')} · ${t('debugSceneReverifyAnomaly')}`,
-          'not-provided', t('debugGapReverifyAnomaly')));
+        if (experimentExcerpt !== null) {
+          const experimentNodes = renderExperimentExcerpt(h, experimentExcerpt, t);
+          if (experimentExcerpt.available === true) snapshotSections.push(...experimentNodes);
+          else gaps.push(...experimentNodes);
+        } else {
+          gaps.push(sceneGapNode(h, 'reverify-condition', `${t('debugSceneReverify')} · ${t('debugSceneReverifyCondition')}`,
+            'not-provided', t('debugGapReverifyCondition')));
+          gaps.push(sceneGapNode(h, 'reverify-result', `${t('debugSceneReverify')} · ${t('debugSceneReverifyResult')}`,
+            'not-provided', `${t('debugGapReverifyResult')}（phase=${phase ?? t('debugSceneNotProvided')}）`));
+          gaps.push(sceneGapNode(h, 'reverify-anomaly', `${t('debugSceneReverify')} · ${t('debugSceneReverifyAnomaly')}`,
+            'not-provided', t('debugGapReverifyAnomaly')));
+        }
         gaps.push(sceneGapNode(h, 'reverify-evidence', `${t('debugSceneReverify')} · ${t('debugSceneReverifyEvidence')}`,
           ref === null ? 'not-provided' : 'provided',
           ref === null ? t('debugGapReverifyEvidence') : evidenceText));
@@ -27788,10 +28168,20 @@ window.__ModuleLoader__.load({
         'data-dsh-debug-scene-session': debugSessionId ?? undefined,
         'data-dsh-debug-scene-generation': generation === null ? undefined : String(generation),
         'data-dsh-debug-scene-snapshot-id': snapshotId ?? undefined,
+        'data-dsh-debug-scene-snapshot-excerpt': excerptAvailable
+          ? 'available'
+          : (excerptState ?? 'missing'),
         'data-dsh-debug-scene-expired': expired ? 'true' : undefined,
         'data-dsh-debug-scene-stale': stale ? 'true' : undefined,
       },
         h('dl', { key: 'fields', className: 'dsl-debug-scene-fields' }, ...rows),
+        snapshotSections.length === 0
+          ? null
+          : h('div', {
+            key: 'snapshot',
+            className: 'dsl-debug-scene-snapshot',
+            'data-dsh-scene-snapshot': excerptAvailable ? 'available' : (excerptState ?? 'missing'),
+          }, ...snapshotSections),
         h('div', { key: 'gaps', className: 'dsl-debug-scene-gaps' }, ...gaps),
         h('pre', {
           key: 'full',

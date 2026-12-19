@@ -1,20 +1,24 @@
 /**
- * v1.3 item 130 证据：同一操作的 UI / MCP / 归档（Host 审计）字段对照。
+ * v1.3 item 130 证据：同一 `snapshotId` 的 MCP `debug_inspect.read` 内容 / 窗口只读投影 /
+ * UI DOM 三方对照，外加 UI / MCP / 归档（Host 审计）标识符对照。
  *
  * 真 `debugTools` + 隔离假 OpenOCD 子进程；不接真机、不打开真实串口。
- * 输出 JSON：operationId、snapshotId、sessionId、generation、action/phase/core/restore
- * 在 MCP 返回、窗口只读反馈/过程记录、Host 审计三处的取值与一致性。
+ * 输出 JSON：内容对照（寄存器原值、变量值、PC/最近符号）与标识符对照
+ * （operationId、snapshotId、sessionId、generation、action/phase/core/restore）。
  *
  * 用法：node test/v13-readonly-crosscheck.mjs
  */
 import { fileURLToPath } from 'node:url';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createElement as h, findAll, flattenText } from './client-harness.mjs';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { PaneDebugStatusModel } from '../client-src/model/device-status-model.js';
+import { renderPaneDebugRecords } from '../client-src/ui/device-status.js';
+import { translateZh } from '../client-src/lib/i18n.js';
 import { actionHarness } from './action-harness.mjs';
 
 const T0 = 1_760_000_000_000;
@@ -24,6 +28,9 @@ const MAC = 'CC:68:C7:8D:B4:0C';
 const DEVICE = `esp32s3:${MAC}`;
 const PROBE_REF = `usb-jtag:${MAC}`;
 const S1 = Object.freeze({ id: 's1', transport: 'serial', terminal: false, path: 'COM18', stableId: 'PNP-TX' });
+const PC = '0x42015a2b';
+const VARIABLE = 'rx_count';
+const VARIABLE_ADDRESS = 0x3fcdb1a0;
 
 function fakeAdapter(options = {}) {
   return createOpenOcdAdapter({
@@ -43,12 +50,77 @@ function fakeAdapter(options = {}) {
   });
 }
 
+/** 合成最小 ELF32 Xtensa（仅符号表）；与 test/debug-five-tools.test.mjs 的夹具同口径。 */
+function buildElf(symbols) {
+  const shstr = Buffer.from('\0.shstrtab\0.strtab\0.symtab\0', 'utf8');
+  const shstrOff = (name) => shstr.indexOf(Buffer.from(`\0${name}\0`)) + 1;
+  const names = symbols.map((symbol) => symbol.name);
+  const strtab = Buffer.concat([Buffer.from([0]), ...names.map((name) => Buffer.from(`${name}\0`, 'utf8'))]);
+  const nameOffsets = new Map();
+  let cursor = 1;
+  for (const name of names) { nameOffsets.set(name, cursor); cursor += Buffer.byteLength(name) + 1; }
+  const symtab = Buffer.alloc(16 * (symbols.length + 1));
+  symbols.forEach((symbol, index) => {
+    const at = 16 * (index + 1);
+    symtab.writeUInt32LE(nameOffsets.get(symbol.name), at);
+    symtab.writeUInt32LE(symbol.address >>> 0, at + 4);
+    symtab.writeUInt32LE(symbol.size ?? 0, at + 8);
+    symtab[at + 12] = (1 << 4) | (symbol.type ?? 1);
+    symtab[at + 13] = 0;
+    symtab.writeUInt16LE(1, at + 14);
+  });
+  const shstrOffValue = 52;
+  const strtabOffValue = shstrOffValue + shstr.length;
+  const symtabOffValue = strtabOffValue + strtab.length;
+  const shoff = symtabOffValue + symtab.length;
+  const header = Buffer.alloc(52);
+  header[0] = 0x7f; header[1] = 0x45; header[2] = 0x4c; header[3] = 0x46;
+  header[4] = 1; header[5] = 1; header[6] = 1;
+  header.writeUInt16LE(2, 16);
+  header.writeUInt16LE(94, 18);
+  header.writeUInt32LE(1, 20);
+  header.writeUInt32LE(shoff, 32);
+  header.writeUInt16LE(52, 40);
+  header.writeUInt16LE(40, 46);
+  header.writeUInt16LE(4, 48);
+  header.writeUInt16LE(1, 50);
+  const sections = Buffer.alloc(40 * 4);
+  const writeSection = (index, nameOffset, type, offset, size, link = 0, entsize = 0) => {
+    const at = 40 * index;
+    sections.writeUInt32LE(nameOffset, at);
+    sections.writeUInt32LE(type, at + 4);
+    sections.writeUInt32LE(0, at + 8);
+    sections.writeUInt32LE(0, at + 12);
+    sections.writeUInt32LE(offset, at + 16);
+    sections.writeUInt32LE(size, at + 20);
+    sections.writeUInt32LE(link, at + 24);
+    sections.writeUInt32LE(1, at + 32);
+    sections.writeUInt32LE(entsize, at + 36);
+  };
+  writeSection(1, shstrOff('.shstrtab'), 3, shstrOffValue, shstr.length, 0, 0);
+  writeSection(2, shstrOff('.strtab'), 3, strtabOffValue, strtab.length, 0, 0);
+  writeSection(3, shstrOff('.symtab'), 2, symtabOffValue, symtab.length, 2, 16);
+  return Buffer.concat([header, shstr, strtab, symtab, sections]);
+}
+
 const same = (values) => {
   const distinct = [...new Set(values.map((value) => JSON.stringify(value ?? null)))];
   return distinct.length === 1;
 };
 
+/** 从渲染树里按数据属性取值：跨 MCP / 投影 / DOM 同一字段的安全探针。 */
+function propsWhere(tree, key, value) {
+  return findAll(tree, (node) => node?.props?.[key] === value).map((node) => node.props);
+}
+
 const home = await mkdtemp(join(tmpdir(), 'skylight-v13-cross-'));
+const elfPath = join(home, 'receiver.elf');
+await writeFile(elfPath, buildElf([
+  { name: 'app_main', address: 0x42015a00, size: 0x100, type: 2 },
+  { name: VARIABLE, address: VARIABLE_ADDRESS, size: 4, type: 1 },
+  { name: 'pxCurrentTCBs', address: 0x3fcdb120, size: 8, type: 1 },
+]));
+let clock = T0;
 const adapters = [];
 const devices = createDeviceService({ now: () => T0 });
 devices.addDevice({
@@ -71,8 +143,9 @@ const debugTools = createDebugToolService({
   serial: null,
   audit,
   env: { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: home, SKYLIGHT_OPENOCD_PATH: process.execPath },
-  now: () => T0,
+  now: () => clock,
   grants: [grant],
+  elfs: { receiver: elfPath },
   enumerateProbes: async () => [{
     probeRef: PROBE_REF, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`,
     serial: MAC, serialNumber: MAC, mac: MAC, present: true, recognized: true,
@@ -85,7 +158,7 @@ const debugTools = createDebugToolService({
     return adapter;
   },
 });
-const harness = actionHarness({ services: { devices, debugTools }, now: () => T0 });
+const harness = actionHarness({ services: { devices, debugTools }, now: () => clock });
 const mcpToken = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
 const dispatch = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
   { action, params: { projectKey: PROJECT, ...params }, client: { kind: 'mcp', pid: 1 } },
@@ -95,16 +168,22 @@ const dispatch = (action, params = {}, options = {}) => harness.dispatcher.dispa
 let output;
 try {
   const opened = await dispatch('debug.session', {
-    action: 'open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3', requestId: 'cross-open-1', grantRef: grant.id,
+    action: 'open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3',
+    elfRef: 'receiver', requestId: 'cross-open-1', grantRef: grant.id,
   }, { operationId: 'op-cross-open' });
   if (opened.ok !== true) throw new Error(`open failed: ${JSON.stringify(opened)}`);
   const sessionId = opened.value.session.sessionId;
   const generation = opened.value.session.generation;
   const captured = await dispatch('debug.control', {
     action: 'capture', sessionId, generation, requestId: 'cross-cap-1', core: 0,
-    include: [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }], grantRef: grant.id,
+    include: [
+      { kind: 'registers', names: ['pc', 'ps', 'a1'] },
+      { kind: 'variable', name: VARIABLE, frame: 0 },
+    ],
+    grantRef: grant.id,
   }, { operationId: 'op-cross-cap' });
   if (captured.ok !== true) throw new Error(`capture failed: ${JSON.stringify(captured)}`);
+  const snapshotId = captured.value.snapshotId;
   devices.addEndpoint({
     projectKey: PROJECT,
     endpointId: 'serial:PNP-TX',
@@ -119,85 +198,202 @@ try {
     source: 'test',
   });
 
+  // 1) MCP 侧：同一 snapshotId 的正文读取。
+  const inspected = await dispatch('debug.inspect', {
+    action: 'read', snapshotId,
+    items: [
+      { kind: 'registers', names: ['pc', 'ps', 'a1'] },
+      { kind: 'variable', name: VARIABLE, frame: 0 },
+    ],
+  }, { operationId: 'op-cross-inspect' });
+  if (inspected.ok !== true) throw new Error(`inspect failed: ${JSON.stringify(inspected)}`);
+  const mcpRegisters = inspected.value.items.find((item) => item.kind === 'registers');
+  const mcpVariable = inspected.value.items.find((item) => item.kind === 'variable');
+
+  const windowCalls = [];
   const model = new PaneDebugStatusModel({
-    rpc: async (action, params) => (action === 'devices.list'
-      ? { ok: true, value: { devices: devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices } }
-      : harness.callShell(action, params)),
+    rpc: async (action, params) => {
+      windowCalls.push({ action, params });
+      return action === 'devices.list'
+        ? { ok: true, value: { devices: devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices } }
+        : harness.callShell(action, params);
+    },
     getSessions: () => [S1],
     now: () => T0,
     setInterval: () => ({ unref() {} }),
     clearInterval: () => {},
   });
   await model.refresh();
+  model.toggleReadingRecord('s1', 'op:op-cross-cap', true);
   const captureView = model.getSnapshot().bySession.s1;
   const captureRecord = captureView.records.find((record) => record.operationId === 'op-cross-cap');
-  const captureAudit = auditEntries.find((entry) => entry.action === 'debug.control'
-    && entry.details?.operationId === 'op-cross-cap');
   const captureFeedback = captureView.feedback;
+  const excerpt = captureRecord?.snapshotExcerpt ?? null;
+
+  // 2) UI DOM：同一记录展开后的现场正文（渲染树，不启动 Electron）。
+  const tree = renderPaneDebugRecords(h, captureView, { t: translateZh, onToggleRecord: () => {} });
+  const scene = findAll(tree, (node) => node?.props?.['data-dsh-debug-scene'] === 'true')
+    .find((node) => node?.props?.['data-dsh-debug-scene-operation-id'] === 'op-cross-cap') ?? null;
+  const domRegisters = propsWhere(scene, 'data-dsh-scene-register', 'pc')[0] ?? null;
+  const domRegisterRows = findAll(scene, (node) => typeof node?.props?.['data-dsh-scene-register'] === 'string')
+    .map((node) => node.props);
+  const domVariable = propsWhere(scene, 'data-dsh-scene-variable', VARIABLE)[0] ?? null;
+  const domPc = findAll(scene, (node) => node?.props?.['data-dsh-scene-source-pc'] !== undefined)[0]?.props ?? null;
+  const domLine = findAll(scene, (node) => node?.props?.['data-dsh-scene-source-line'] !== undefined)[0]?.props ?? null;
+  const varsGap = findAll(scene, (node) => node?.props?.['data-dsh-scene-gap'] === 'variables')[0]?.props ?? null;
+  const regsGap = findAll(scene, (node) => node?.props?.['data-dsh-scene-gap'] === 'registers')[0]?.props ?? null;
+
+  const windowRegisterValues = Object.fromEntries(
+    (Array.isArray(excerpt?.registers?.items) ? excerpt.registers.items : []).map((item) => [item.name, item.value]),
+  );
+  const windowVariableValue = (Array.isArray(excerpt?.variables?.items) ? excerpt.variables.items : [])
+    .find((item) => item.name === VARIABLE)?.value ?? null;
+  const domRegisterValues = Object.fromEntries(
+    domRegisterRows.map((props) => [props['data-dsh-scene-register'], props['data-dsh-scene-register-value']]),
+  );
 
   const closed = await dispatch('debug.session', { action: 'close', sessionId, generation }, { operationId: 'op-cross-close' });
   if (closed.ok !== true) throw new Error(`close failed: ${JSON.stringify(closed)}`);
   await model.refresh({ force: true });
   const closeView = model.getSnapshot().bySession.s1;
   const closeRecord = closeView.records.find((record) => record.operationId === 'op-cross-close');
+  const captureAfterClose = closeView.records.find((record) => record.operationId === 'op-cross-cap');
+  const afterCloseTree = renderPaneDebugRecords(h, closeView, { t: translateZh, onToggleRecord: () => {} });
+  const afterCloseScene = findAll(afterCloseTree, (node) => node?.props?.['data-dsh-debug-scene'] === 'true')
+    .find((node) => node?.props?.['data-dsh-debug-scene-operation-id'] === 'op-cross-cap') ?? null;
+  const afterCloseRegister = findAll(afterCloseScene, (node) => node?.props?.['data-dsh-scene-register'] === 'pc')[0]?.props ?? null;
+  const afterCloseVariable = findAll(afterCloseScene, (node) => node?.props?.['data-dsh-scene-variable'] === VARIABLE)[0]?.props ?? null;
+  const afterCloseVarsGap = findAll(afterCloseScene, (node) => node?.props?.['data-dsh-scene-gap'] === 'variables')[0]?.props ?? null;
+  const afterCloseRegsGap = findAll(afterCloseScene, (node) => node?.props?.['data-dsh-scene-gap'] === 'registers')[0]?.props ?? null;
+  const captureAudit = auditEntries.find((entry) => entry.action === 'debug.control'
+    && entry.details?.operationId === 'op-cross-cap');
   const closeAudit = auditEntries.find((entry) => entry.action === 'debug.session'
     && entry.details?.operationId === 'op-cross-close');
+  const projectedOperations = (await harness.callShell('devices.state', { deviceId: DEVICE })).value.recent?.debugOperations ?? null;
+  // 快照 TTL 过期后：同一操作仍可见，但摘要如实变 expired，不继续吐旧值。
+  clock = T0 + 10 * 60 * 1000 + 1;
+  const expiredState = await harness.callShell('devices.state', { deviceId: DEVICE });
+  const expiredCapture = expiredState.value.recent?.debugOperations?.operations
+    ?.find((operation) => operation.operationId === 'op-cross-cap') ?? null;
   model.dispose();
 
   output = {
-    fixture: '真 debugTools + 假 OpenOCD 子进程；窗口模型只读 devices.list/devices.state',
-    capture: {
-      operationId: {
-        mcp: captured.value.operationId,
-        feedback: captureFeedback?.operationId ?? null,
-        ui: captureRecord?.operationId ?? null,
-        audit: captureAudit?.details?.operationId ?? null,
-        same: same([captured.value.operationId, captureFeedback?.operationId, captureRecord?.operationId, captureAudit?.details?.operationId]),
-      },
+    fixture: '真 debugTools + 假 OpenOCD 子进程；窗口模型只读 devices.list/devices.state；ELF 为合成符号表',
+    content: {
       snapshotId: {
-        mcp: captured.value.snapshotId,
-        feedback: captureFeedback?.snapshotId ?? null,
-        ui: captureRecord?.feedback?.snapshotId ?? null,
-        audit: captureAudit?.details?.snapshotId ?? null,
-        same: same([captured.value.snapshotId, captureFeedback?.snapshotId, captureRecord?.feedback?.snapshotId, captureAudit?.details?.snapshotId]),
+        mcp: inspected.value.snapshotId,
+        excerpt: excerpt?.snapshotId ?? null,
+        ui: scene?.props?.['data-dsh-debug-scene-snapshot-id'] ?? null,
+        same: same([inspected.value.snapshotId, excerpt?.snapshotId, scene?.props?.['data-dsh-debug-scene-snapshot-id']]),
       },
-      sessionId: {
-        mcpOpen: sessionId,
-        feedback: captureFeedback?.result?.sessionId ?? null,
-        ui: captureRecord?.debugSessionId ?? null,
-        same: same([sessionId, captureFeedback?.result?.sessionId, captureRecord?.debugSessionId]),
+      registers: {
+        mcp: mcpRegisters?.values ?? null,
+        excerpt: windowRegisterValues,
+        ui: domRegisterValues,
+        same: same([mcpRegisters?.values ?? null, windowRegisterValues, domRegisterValues]),
       },
-      generation: {
-        mcpOpen: generation,
-        feedback: captureFeedback?.result?.generation ?? null,
-        ui: captureRecord?.generation ?? null,
-        same: same([generation, captureFeedback?.result?.generation, captureRecord?.generation]),
+      variable: {
+        name: VARIABLE,
+        mcp: mcpVariable?.value ?? null,
+        excerpt: windowVariableValue,
+        ui: domVariable?.['data-dsh-scene-variable-value'] ?? null,
+        same: same([mcpVariable?.value ?? null, windowVariableValue, domVariable?.['data-dsh-scene-variable-value'] ?? null]),
       },
-      action: { mcp: 'debug.control/capture', feedback: captureFeedback?.action ?? null, ui: captureRecord?.action ?? null },
-      phase: { mcp: captured.value.status ?? null, feedback: captureFeedback?.phase ?? null, ui: captureRecord?.phase ?? null },
-      core: { mcp: captured.value.after ?? null, feedback: captureFeedback?.coreState ?? null, ui: captureRecord?.feedback?.coreState ?? null },
-      restore: { mcp: captured.value.restore?.status ?? null, feedback: captureFeedback?.restore ?? null, ui: captureRecord?.feedback?.restore ?? null },
-      auditOutcome: captureAudit?.outcome ?? null,
-      auditClientKind: captureAudit?.client?.kind ?? null,
+      source: {
+        pc: { excerpt: excerpt?.source?.pc ?? null, ui: domPc?.['data-dsh-scene-source-pc'] ?? null },
+        symbol: { excerpt: excerpt?.source?.symbol?.name ?? null, ui: domPc?.['data-dsh-scene-source-symbol'] ?? null },
+        line: { excerpt: excerpt?.source?.line?.reason ?? null, ui: domLine?.['data-dsh-scene-source-line'] ?? null },
+        // Host 没有 DWARF/行表：行号/上下文单独标未采集，不冒充变量/寄存器缺口。
+        lineNotCapturedSeparate: excerpt?.source?.line?.available === false
+          && domLine?.['data-dsh-scene-source-line'] === 'not-captured',
+      },
+      gaps: {
+        variables: varsGap?.props?.['data-dsh-scene-gap-state'] ?? null,
+        registers: regsGap?.props?.['data-dsh-scene-gap-state'] ?? null,
+        absentWhenExcerptAvailable: varsGap === null && regsGap === null,
+      },
+      afterClose: {
+        captureRecordStillVisible: captureAfterClose !== undefined,
+        excerptAvailable: captureAfterClose?.snapshotExcerpt?.available ?? null,
+        registerPc: afterCloseRegister?.['data-dsh-scene-register-value'] ?? null,
+        variableValue: afterCloseVariable?.['data-dsh-scene-variable-value'] ?? null,
+        variablesGap: afterCloseVarsGap?.['data-dsh-scene-gap-state'] ?? null,
+        registersGap: afterCloseRegsGap?.['data-dsh-scene-gap-state'] ?? null,
+        // S3 断言：结束后展开旧 capture 记录看到寄存器/变量原值，而不是 gap。
+        showsContentNotGap: afterCloseRegister !== null && afterCloseVariable !== null
+          && afterCloseVarsGap === null && afterCloseRegsGap === null,
+      },
+      expiredAfterTtl: {
+        operationStillListed: expiredCapture !== null,
+        snapshotState: expiredCapture?.snapshotState ?? null,
+        excerptAvailable: expiredCapture?.snapshotExcerpt?.available ?? null,
+        excerptState: expiredCapture?.snapshotExcerpt?.state ?? null,
+        // 过期后不再返回正文（不把旧值冒充当前），UI 侧据 unavailable 显示已过期缺口。
+        contentWithheld: expiredCapture?.snapshotState === 'expired'
+          && expiredCapture?.snapshotExcerpt?.available === false
+          && expiredCapture?.snapshotExcerpt?.state === 'expired',
+      },
+      zeroDebugCalls: windowCalls.every((call) => !call.action.startsWith('debug.')),
+      windowCallActions: [...new Set(windowCalls.map((call) => call.action))],
+      operationsProjected: Array.isArray(projectedOperations?.operations)
+        ? projectedOperations.operations.map((operation) => operation.operationId)
+        : null,
+      excerptBytes: excerpt?.sizeBytes ?? null,
     },
-    close: {
-      operationId: {
-        feedback: closeView.feedback?.operationId ?? closeRecord?.operationId ?? null,
-        ui: closeRecord?.operationId ?? null,
-        audit: closeAudit?.details?.operationId ?? null,
-        same: same([closeRecord?.operationId, closeAudit?.details?.operationId]),
+    identifiers: {
+      capture: {
+        operationId: {
+          mcp: captured.value.operationId,
+          feedback: captureFeedback?.operationId ?? null,
+          ui: captureRecord?.operationId ?? null,
+          audit: captureAudit?.details?.operationId ?? null,
+          same: same([captured.value.operationId, captureFeedback?.operationId, captureRecord?.operationId, captureAudit?.details?.operationId]),
+        },
+        snapshotId: {
+          mcp: captured.value.snapshotId,
+          feedback: captureFeedback?.snapshotId ?? null,
+          ui: captureRecord?.feedback?.snapshotId ?? null,
+          audit: captureAudit?.details?.snapshotId ?? null,
+          same: same([captured.value.snapshotId, captureFeedback?.snapshotId, captureRecord?.feedback?.snapshotId, captureAudit?.details?.snapshotId]),
+        },
+        sessionId: {
+          mcpOpen: sessionId,
+          feedback: captureFeedback?.result?.sessionId ?? null,
+          ui: captureRecord?.debugSessionId ?? null,
+          same: same([sessionId, captureFeedback?.result?.sessionId, captureRecord?.debugSessionId]),
+        },
+        generation: {
+          mcpOpen: generation,
+          feedback: captureFeedback?.result?.generation ?? null,
+          ui: captureRecord?.generation ?? null,
+          same: same([generation, captureFeedback?.result?.generation, captureRecord?.generation]),
+        },
+        action: { mcp: 'debug.control/capture', feedback: captureFeedback?.action ?? null, ui: captureRecord?.action ?? null },
+        phase: { mcp: captured.value.status ?? null, feedback: captureFeedback?.phase ?? null, ui: captureRecord?.phase ?? null },
+        core: { mcp: captured.value.after ?? null, feedback: captureFeedback?.coreState ?? null, ui: captureRecord?.feedback?.coreState ?? null },
+        restore: { mcp: captured.value.restore?.status ?? null, feedback: captureFeedback?.restore ?? null, ui: captureRecord?.feedback?.restore ?? null },
+        auditOutcome: captureAudit?.outcome ?? null,
+        auditClientKind: captureAudit?.client?.kind ?? null,
       },
-      mcpClosed: closed.value.closed ?? true,
-      uiStopState: closeRecord?.stop?.state ?? null,
-      uiActiveRecord: closeView.active,
-      recordsVisible: closeView.records.map((record) => record.operationId),
+      close: {
+        operationId: {
+          feedback: closeView.feedback?.operationId ?? closeRecord?.operationId ?? null,
+          ui: closeRecord?.operationId ?? null,
+          audit: closeAudit?.details?.operationId ?? null,
+          same: same([closeRecord?.operationId, closeAudit?.details?.operationId]),
+        },
+        mcpClosed: closed.value.closed ?? true,
+        uiStopState: closeRecord?.stop?.state ?? null,
+        uiActiveRecord: closeView.active,
+        recordsVisible: closeView.records.map((record) => record.operationId),
+      },
+      auditActions: auditEntries.map((entry) => ({
+        action: entry.action,
+        outcome: entry.outcome,
+        operationId: entry.details?.operationId ?? null,
+        snapshotId: entry.details?.snapshotId ?? null,
+      })),
     },
-    auditActions: auditEntries.map((entry) => ({
-      action: entry.action,
-      outcome: entry.outcome,
-      operationId: entry.details?.operationId ?? null,
-      snapshotId: entry.details?.snapshotId ?? null,
-    })),
   };
   console.log(JSON.stringify(output, null, 2));
 } finally {
