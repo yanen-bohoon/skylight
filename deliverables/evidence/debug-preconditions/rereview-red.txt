@@ -1,0 +1,14 @@
+eio 1 {"phase":"eio","pid":69292,"lists":0,"starts":0,"commands":[],"reason":"request-ledger-unreadable"}  [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+... Skipped lines
+
++ Buffer(21) [Uint8Array] [
+- Buffer(702) [Ui
+race 1 {"phase":"unknown","pid":51496,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc"],"delta":7,"code":"restore_failed","reason":"link-unavailable-no-resume","ownership":"link-lost","after":"unknown","restore":"unverified"}
+{"phase":"contender","pid":70116,"lists":0,"starts":0,"commands":[],"reason":"request-ledger-unreadable"}  [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+... Skipped lines
+
++ Buffer(21) [Uint8Array] [
+- Buffer(702) [Ui
+halt-none 1 {"phase":"halt-none","pid":21132,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"tail":["esp32s3.cpu0 curstate","reg pc","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"after":"running","restore":{"status":"resumed","haltedByUs":true,"readBack":"running","ownership":"owned","stopIdentity":{"seq":2,"reason":"debug-request","pc":"0x42015a2b","at":1797680618266,"line":"Info : [esp32s3.cpu0] Target halted due to debug-request, PC=0x42015a2b"}}}  [ERR_ASSERTION]: {"ok":true,"operationId":"op-21132-3","status":"succeeded","runId":"run-1","observedAt":1797680618436,"snapshotId":"snap-1","capture
