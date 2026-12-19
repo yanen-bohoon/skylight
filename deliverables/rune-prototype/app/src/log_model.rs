@@ -1,6 +1,8 @@
 //! 日志模型层（R4 Standards 2 拆分）：稳定行模型、追加/溢出、暂停/复制、
 //! 搜索/HEX 投影与格式化。行为与拆分前 `main.rs` 完全一致（纯结构移动）。
 use std::ops::Range;
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{LINE_BYTES, MAX_LINES, State, TOTAL_LINES};
 
@@ -8,7 +10,21 @@ use crate::{LINE_BYTES, MAX_LINES, State, TOTAL_LINES};
 #[derive(Clone)]
 pub(crate) struct LogLine {
     pub(crate) seq: u64,
-    pub(crate) text: String,
+    pub(crate) text: Rc<String>,
+    pub(crate) identity: u64,
+}
+
+impl LogLine {
+    pub(crate) fn new(seq: u64, text: String) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self { seq, text: Rc::new(text), identity: NEXT_ID.fetch_add(1, Ordering::Relaxed) }
+    }
+}
+
+/// Only the current document is cached; selection owns its frozen Rc independently.
+#[derive(Default)]
+pub(crate) struct CopySnapshot {
+    cache: RefCell<Option<((u64, usize, bool), Rc<Vec<Rc<String>>>)>>,
 }
 
 pub(crate) fn fixture_line(index: usize) -> String {
@@ -18,10 +34,10 @@ pub(crate) fn fixture_line(index: usize) -> String {
 }
 
 pub(crate) fn fixture_line_entry(seq: u64) -> LogLine {
-    LogLine { seq, text: fixture_line(seq as usize) }
+    LogLine::new(seq, fixture_line(seq as usize))
 }
 
-pub(crate) fn fixture_lines() -> Vec<LogLine> {
+pub(crate) fn fixture_lines() -> VecDeque<LogLine> {
     (0..TOTAL_LINES as u64).map(fixture_line_entry).collect()
 }
 
@@ -46,12 +62,12 @@ impl State {
     pub(crate) fn append_line(&mut self) {
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.lines.push(fixture_line_entry(seq));
+        self.lines.push_back(fixture_line_entry(seq));
         if self.lines.len() > MAX_LINES {
-            self.lines.remove(0);
+            self.lines.pop_front();
         }
         if self.paused {
-            self.pending_count += 1;
+            self.pending_count = self.pending_count.saturating_add(1).min(MAX_LINES);
         }
         self.log_revision = self.log_revision.wrapping_add(1);
     }
@@ -61,12 +77,12 @@ impl State {
         self.next_seq += 1;
         let mut text = format!("B{seq:08} ");
         text.extend(std::iter::repeat_n('x', 990 - text.len()));
-        self.lines.push(LogLine { seq, text });
+        self.lines.push_back(LogLine::new(seq, text));
         if self.lines.len() > MAX_LINES {
-            self.lines.remove(0);
+            self.lines.pop_front();
         }
         if self.paused {
-            self.pending_count += 1;
+            self.pending_count = self.pending_count.saturating_add(1).min(MAX_LINES);
         }
         self.log_revision = self.log_revision.wrapping_add(1);
     }
@@ -74,7 +90,7 @@ impl State {
     pub(crate) fn row_text(&self, i: usize) -> String {
         let visible = self.visible_count();
         if i < visible {
-            return self.lines.get(i).map(|line| line.text.clone()).unwrap_or_default();
+            return self.lines.get(i).map(|line| line.text.as_ref().clone()).unwrap_or_default();
         }
         if self.flashing {
             if i == visible {
@@ -87,20 +103,28 @@ impl State {
     }
 
     pub(crate) fn copy_payload(&self) -> String {
-        let visible = self.visible_count();
-        let mut out = Vec::with_capacity(visible + if self.flashing { 3 } else { 0 });
-        for i in 0..self.total_rows() {
-            if i < visible {
-                out.push(self.lines[i].text.clone());
-            } else if self.flashing {
-                if i == visible {
-                    out.push("benchmark-simulation started; serial session suspended for esptool.".to_string());
-                } else {
-                    out.push(format!("SIMULATED {}%", (i - visible - 1) * 10));
-                }
-            }
+        let rows = self.copy_snapshot();
+        let mut out = String::new();
+        for (i, text) in rows.iter().enumerate() {
+            if i > 0 { out.push('\n'); }
+            out.push_str(text);
         }
-        out.join("\n")
+        out
+    }
+
+    pub(crate) fn copy_snapshot(&self) -> Rc<Vec<Rc<String>>> {
+        let key = (self.log_revision, self.visible_count(), self.flashing);
+        let mut cache = self.copy_snapshot.cache.borrow_mut();
+        if let Some((old, rows)) = cache.as_ref() {
+            if *old == key { return rows.clone(); }
+        }
+        let mut rows: Vec<_> = self.lines.iter().take(key.1).map(|line| line.text.clone()).collect();
+        if self.flashing {
+            for i in key.1..self.total_rows() { rows.push(Rc::new(self.row_text(i))); }
+        }
+        let rows = Rc::new(rows);
+        *cache = Some((key, rows.clone()));
+        rows
     }
 
     pub(crate) fn search_term(&self) -> &str {

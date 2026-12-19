@@ -136,7 +136,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
             s.lines = lines
                 .into_iter()
                 .skip(trimmed)
-                .map(|(seq, text)| LogLine { seq, text })
+                .map(|(seq, text)| LogLine::new(seq, text))
                 .collect();
             s.next_seq = next_seq;
             s.pending_count = if s.paused { s.lines.len() } else { 0 };
@@ -166,7 +166,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
             let added = lines.len();
             for (seq, text) in lines {
                 s.next_seq = s.next_seq.max(seq.saturating_add(1));
-                s.lines.push(LogLine { seq, text });
+                s.lines.push_back(LogLine::new(seq, text));
             }
             if s.lines.len() > MAX_LINES {
                 let excess = s.lines.len() - MAX_LINES;
@@ -174,7 +174,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
                 s.host_dropped_lines += excess as u64;
             }
             if s.paused {
-                s.pending_count += added;
+                s.pending_count = s.pending_count.saturating_add(added).min(MAX_LINES);
             }
             s.log_revision = s.log_revision.wrapping_add(1);
         }

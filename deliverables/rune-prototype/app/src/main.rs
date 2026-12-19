@@ -46,7 +46,8 @@ struct State {
     project_open: bool,
     selected: bool,
     tab_open: bool,
-    lines: Vec<LogLine>,
+    lines: std::collections::VecDeque<LogLine>,
+    copy_snapshot: CopySnapshot,
     next_seq: u64,
     /// 交互模式下持续追加；场景下关闭，保证截图确定性。
     live: bool,
@@ -152,7 +153,8 @@ impl Default for State {
             project_open: true,
             selected: !host_mode,
             tab_open: !host_mode,
-            lines: if host_mode { Vec::new() } else { fixture_lines() },
+            lines: if host_mode { Default::default() } else { fixture_lines() },
+            copy_snapshot: CopySnapshot::default(),
             next_seq: if host_mode { 1 } else { TOTAL_LINES as u64 },
             live: !host_mode && perf_feed == 0.0,
             next_append: 0.0,
@@ -572,6 +574,38 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_snapshot_reuses_text_and_freezes_across_overflow_and_reset() {
+        use std::rc::Rc;
+        let mut s = State::default();
+        s.lines = (0..MAX_LINES as u64).map(fixture_line_entry).collect();
+        let frozen = s.copy_snapshot();
+        assert!(Rc::ptr_eq(&frozen, &s.copy_snapshot()));
+        assert!(Rc::ptr_eq(&frozen[1], &s.lines[1].text));
+        let old_identity = s.lines[0].identity;
+        s.next_seq = MAX_LINES as u64;
+        s.append_line();
+        let current = s.copy_snapshot();
+        assert_eq!(current.len(), MAX_LINES);
+        assert_eq!(frozen[0].as_str(), fixture_line(0));
+        assert!(Rc::ptr_eq(&current[0], &frozen[1]));
+        s.lines.clear();
+        s.lines.push_back(LogLine::new(0, "中文😀 replacement".into()));
+        s.log_revision += 1;
+        assert_ne!(s.lines[0].identity, old_identity);
+        assert_eq!(s.copy_payload(), "中文😀 replacement");
+        assert_eq!(frozen.len(), MAX_LINES);
+    }
+
+    #[test]
+    fn pending_count_stays_bounded_during_overflow() {
+        let mut s = State::default();
+        s.paused = true;
+        s.pending_count = MAX_LINES;
+        s.append_line();
+        assert_eq!(s.pending_count, MAX_LINES);
+        assert_eq!(s.visible_count(), 0);
+    }
     use super::*;
 
     /// 回归：环形缓冲溢出丢最旧行后，存活行的 seq（虚拟行 key）不得变。
@@ -772,7 +806,7 @@ mod tests {
         assert!(!select_host_session(&mut s, "S"), "SSH 不是订阅源，禁止选择");
         assert_eq!(s.host_selected.as_deref(), Some("A"));
         assert_eq!(s.lines.len(), 1);
-        assert_eq!(s.lines[0].text, "a1");
+        assert_eq!(s.lines[0].text.as_str(), "a1");
         assert!(select_host_session(&mut s, "A"));
 
         apply_host_event(
@@ -959,9 +993,9 @@ mod tests {
     fn copy_payload_joins_lines_without_ui_chrome() {
         let mut s = State::default();
         s.lines = vec![
-            LogLine { seq: 1, text: "line one".into() },
-            LogLine { seq: 2, text: "line two".into() },
-        ];
+            LogLine::new(1, "line one".into()),
+            LogLine::new(2, "line two".into()),
+        ].into();
         s.flashing = false;
         assert_eq!(s.copy_payload(), "line one\nline two");
         s.paused = true;

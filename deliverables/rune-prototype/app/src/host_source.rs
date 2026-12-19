@@ -499,7 +499,10 @@ impl StreamTracker {
 
     fn process_snapshot(&mut self, frame: &Json) -> FrameResult {
         let rows = frame.get("lines").and_then(Json::as_array).unwrap_or(&[]);
-        let mut lines: Vec<(u64, String)> = Vec::with_capacity(rows.len());
+        // Keep raw references until the retained tail is known; discarded snapshot rows
+        // need sequence accounting, but no ANSI decoding or owned text.
+        let mut retained = std::collections::VecDeque::with_capacity(self.max_lines);
+        let mut valid = 0usize;
         let mut next = 1u64;
         for row in rows {
             let Some(text) = row.get("text").and_then(Json::as_str) else { continue };
@@ -509,14 +512,14 @@ impl StreamTracker {
                 .map(|n| n as u64)
                 .unwrap_or(next);
             next = seq.saturating_add(1);
-            lines.push((seq, strip_ansi(text)));
+            valid += 1;
+            retained.push_back((seq, text));
+            if retained.len() > self.max_lines { retained.pop_front(); }
         }
         let frame_dropped = nonneg_u64(frame.get("droppedLines")).unwrap_or(0);
         let archived = nonneg_u64(frame.get("archivedLines")).unwrap_or(0);
-        let trimmed = lines.len().saturating_sub(self.max_lines);
-        if trimmed > 0 {
-            lines.drain(0..trimmed);
-        }
+        let trimmed = valid.saturating_sub(self.max_lines);
+        let lines: Vec<_> = retained.into_iter().map(|(seq, text)| (seq, strip_ansi(text))).collect();
         let rebaseline = self.first_snapshot_seen;
         self.first_snapshot_seen = true;
         self.status.snapshot_rebaseline = rebaseline;
@@ -548,7 +551,6 @@ impl StreamTracker {
         let mut last = self.last_seq;
         for row in rows {
             let Some(text) = row.get("text").and_then(Json::as_str) else { continue };
-            let text = strip_ansi(text);
             let seq_opt = row.get("seq").and_then(Json::as_f64).map(|n| n as u64);
             let seq = seq_opt.unwrap_or(next);
             if let Some(prev) = last {
@@ -560,7 +562,7 @@ impl StreamTracker {
                     gaps += seq - prev - 1;
                 }
             }
-            out.push((seq, text));
+            out.push((seq, strip_ansi(text)));
             last = Some(seq);
             next = seq.saturating_add(1);
         }
@@ -593,7 +595,14 @@ impl LogEmitter {
         }
     }
 
-    fn send(&mut self, event: HostEvent) -> bool {
+    fn send(&mut self, mut event: HostEvent) -> bool {
+        if let HostEvent::LogReset { lines, .. } | HostEvent::LogAppend { lines, .. } = &mut event {
+            let excess = lines.len().saturating_sub(MAX_SNAPSHOT_LINES);
+            if excess > 0 {
+                lines.drain(..excess);
+                self.dropped_lines += excess as u64;
+            }
+        }
         let lines = match &event {
             HostEvent::LogReset { lines, .. } | HostEvent::LogAppend { lines, .. } => lines.len() as u64,
             _ => 0,
@@ -723,8 +732,9 @@ fn start_log(
                             }
                         };
                         let result = tracker.process(&frame);
+                        let mut notify = false;
                         if result.status_changed || result.snapshot.is_some() {
-                            emit_status_if_changed(
+                            notify |= emit_status_if_changed(
                                 &tracker,
                                 &mut emitter,
                                 &mut last_status,
@@ -734,6 +744,7 @@ fn start_log(
                             );
                         }
                         if let Some(lines) = result.snapshot {
+                            notify = true;
                             emitter.send(HostEvent::LogReset {
                                 session_id: session_id.clone(),
                                 generation,
@@ -742,6 +753,7 @@ fn start_log(
                             });
                         }
                         if !result.append.is_empty() {
+                            notify = true;
                             emitter.send(HostEvent::LogAppend {
                                 session_id: session_id.clone(),
                                 generation,
@@ -750,15 +762,20 @@ fn start_log(
                             });
                         }
                         // 入队失败由 emitter 累计；补发一次状态，把队列溢出计数带出去。
-                        emit_status_if_changed(
-                            &tracker,
-                            &mut emitter,
-                            &mut last_status,
-                            &session_id,
-                            generation,
-                            connection,
-                        );
-                        (waker)();
+                        if last_status.as_ref().is_none_or(|status|
+                            status.queue_dropped_events != emitter.dropped_events ||
+                            status.queue_dropped_lines != emitter.dropped_lines
+                        ) {
+                            notify |= emit_status_if_changed(
+                                &tracker,
+                                &mut emitter,
+                                &mut last_status,
+                                &session_id,
+                                generation,
+                                connection,
+                            );
+                        }
+                        if notify { (waker)(); }
                     }
                     Ok(None) => {
                         if active.load(Ordering::SeqCst) != generation {
@@ -2077,6 +2094,22 @@ mod r1_review_fixes {
         let status = status_with_queue(&tracker, &emitter);
         assert_eq!(status.queue_dropped_events, 2);
         assert_eq!(status.queue_dropped_lines, 5);
+    }
+
+    #[test]
+    fn queued_append_retains_bounded_tail_and_accounts_discarded_prefix() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut emitter = LogEmitter::new(tx);
+        assert!(emitter.send(HostEvent::LogAppend {
+            session_id: "fixture".into(), generation: 1, connection: 1,
+            lines: (0..MAX_SNAPSHOT_LINES as u64 + 7).map(|seq| (seq, format!("中文{seq}"))).collect(),
+        }));
+        let HostEvent::LogAppend { lines, .. } = rx.recv().unwrap() else { panic!("append") };
+        assert_eq!(lines.len(), MAX_SNAPSHOT_LINES);
+        assert_eq!(lines.first().unwrap().0, 7);
+        assert_eq!(lines.last().unwrap().0, MAX_SNAPSHOT_LINES as u64 + 6);
+        assert_eq!(emitter.dropped_lines, 7);
+        assert_eq!(emitter.dropped_events, 0);
     }
 
     // ── S4-1/6：纯事件夹具（A/B/SSH、关闭重建、断线、重复与跳号）──

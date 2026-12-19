@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use rune::{
     Color, Cx, El, GrowthSpec, ScrollSpec, Shadow, TextEdit, TextHighlight, col, el, row, text,
-    text_input,
+    text_input, memo,
 };
 
 use crate::Scene;
@@ -1184,8 +1184,9 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
     let visible = s.visible_count();
     let hex_view = s.hex_view;
     let revision = s.log_revision;
-    let texts: Vec<String> = (0..total_rows).map(|i| s.row_text(i)).collect();
-    let copy_texts = texts.clone();
+    let dark = s.dark;
+    let flashing = s.flashing;
+    let copy_texts = s.copy_snapshot();
     col()
         .key("log")
         .w_full()
@@ -1241,42 +1242,46 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
                     },
                     move |s: &State, i| {
                         if i < visible {
-                            let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
+                            let identity = s.lines.get(i).map_or(0, |line| line.identity);
                             let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
-                            let display = if hex_view {
-                                format_hex_bytes(line)
-                            } else {
-                                line.to_string()
-                            };
-                            let color = if hex_view { accent_ink } else { text_color };
-                            let mut label = text(display)
-                                .font(tokens::MONO_12)
-                                .color(color)
-                                .selectable(true)
-                                .max_lines(1);
-                            if !hex_view && !term.is_empty() {
-                                let highlights: Vec<TextHighlight> = match_ranges(line, &term)
-                                    .into_iter()
-                                    .map(|range| {
-                                        TextHighlight::new(range, hit_bg)
-                                            .pad(0.0)
-                                            .radius(2.0)
-                                            .vpad(0.0)
-                                    })
-                                    .collect();
-                                if !highlights.is_empty() {
-                                    label = label.text_highlights(highlights);
+                            return memo(format!("log-row-{seq}"), (identity, hex_view, dark, &term), || {
+                                let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
+                                let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
+                                let display = if hex_view {
+                                    format_hex_bytes(line)
+                                } else {
+                                    line.to_string()
+                                };
+                                let color = if hex_view { accent_ink } else { text_color };
+                                let mut label = text(display)
+                                    .font(tokens::MONO_12)
+                                    .color(color)
+                                    .selectable(true)
+                                    .max_lines(1);
+                                if !hex_view && !term.is_empty() {
+                                    let highlights: Vec<TextHighlight> = match_ranges(line, &term)
+                                        .into_iter()
+                                        .map(|range| {
+                                            TextHighlight::new(range, hit_bg)
+                                                .pad(0.0)
+                                                .radius(2.0)
+                                                .vpad(0.0)
+                                        })
+                                        .collect();
+                                    if !highlights.is_empty() {
+                                        label = label.text_highlights(highlights);
+                                    }
                                 }
-                            }
-                            return row()
-                                .key(format!("log-row-{seq}"))
-                                .w_full()
-                                .h(27.0)
-                                .pl(10.0)
-                                .pr(10.0)
-                                .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
-                                .items_center()
-                                .child(label);
+                                row()
+                                    .key(format!("log-row-{seq}"))
+                                    .w_full()
+                                    .h(27.0)
+                                    .pl(10.0)
+                                    .pr(10.0)
+                                    .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
+                                    .items_center()
+                                    .child(label)
+                            });
                         }
                         if i == visible {
                             return row()
@@ -1324,6 +1329,7 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
                             )
                     },
                 )
+                .virtual_rows_version((revision, visible, flashing))
                 .virtual_document_copy(revision, move |range| {
                     let start = range.start();
                     let end = range.end();
