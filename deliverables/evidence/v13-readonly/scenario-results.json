@@ -180,7 +180,8 @@
           "devices.state",
           "sessions.activate",
           "sessions.list",
-          "devices.list"
+          "devices.list",
+          "sessions.list"
         ]
       ],
       "probes": [

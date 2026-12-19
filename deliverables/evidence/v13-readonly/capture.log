@@ -30,3 +30,35 @@ once the app is packaged.
 · V13-S5-NATURAL-TTL-WITHDRAW start
 ✓ V13-S5-NATURAL-TTL-WITHDRAW → V13-S5-NATURAL-TTL-WITHDRAW-v1.3-readonly-S5-自然发现-TTL过期撤回-1440x900.png (1440×900)
 10/10 captured → C:\Users\Administrator\orca\workspaces\dsh-io-workbench\devicebar-electron\deliverables\evidence\v13-readonly\shots
+wanted 10: V13-S1-IDLE,V13-S1-OLD-SCENE,V13-S2-NO-CLICKS,V13-S3-AFTER-END,V13-S3-NEW-EVENT,V13-S4-STOPPING,V13-S4-CLEANUP-COMPLETE,V13-S4-RESTORE-UNVERIFIED,V13-S5-NATURAL-DISCOVERY,V13-S5-NATURAL-TTL-WITHDRAW
+· V13-S1-IDLE start
+  [renderer:2] %cElectron Security Warning (Insecure Content-Security-Policy) font-weight: bold; This renderer process has either no Content Security
+  Policy set or a policy with "unsafe-eval" enabled. This exposes users of
+  this app to unnecessary security risks.
+
+For more information and help, consult
+https://electronjs.org/docs/tutorial/security.
+This warning will not show up
+once the app is packaged.
+✓ V13-S1-IDLE → V13-S1-IDLE-v1.3-readonly-S1-未发起-切换会话-1440x900.png (1440×900)
+· V13-S1-OLD-SCENE start
+✓ V13-S1-OLD-SCENE → V13-S1-OLD-SCENE-v1.3-readonly-S1-未发起-回看旧现场-1440x900.png (1440×900)
+· V13-S2-NO-CLICKS start
+✓ V13-S2-NO-CLICKS → V13-S2-NO-CLICKS-v1.3-readonly-S2-全程无人点击-LoRa双栏-1440x900.png (1440×900)
+· V13-S3-AFTER-END start
+✓ V13-S3-AFTER-END → V13-S3-AFTER-END-v1.3-readonly-S3-结束后查看-展开旧现场-1440x900.png (1440×900)
+· V13-S3-NEW-EVENT start
+✓ V13-S3-NEW-EVENT → V13-S3-NEW-EVENT-v1.3-readonly-S3-新事件不抢占旧现场-1440x900.png (1440×900)
+· V13-S4-STOPPING start
+  [renderer:3] ResizeObserver loop completed with undelivered notifications.
+✓ V13-S4-STOPPING → V13-S4-STOPPING-v1.3-readonly-S4-对话停止-停止中-1440x900.png (1440×900)
+· V13-S4-CLEANUP-COMPLETE start
+✓ V13-S4-CLEANUP-COMPLETE → V13-S4-CLEANUP-COMPLETE-v1.3-readonly-S4-对话停止-清理完成-1440x900.png (1440×900)
+· V13-S4-RESTORE-UNVERIFIED start
+  [renderer:3] ResizeObserver loop completed with undelivered notifications.
+✓ V13-S4-RESTORE-UNVERIFIED → V13-S4-RESTORE-UNVERIFIED-v1.3-readonly-S4-对话停止-恢复未确认-1440x900.png (1440×900)
+· V13-S5-NATURAL-DISCOVERY start
+✓ V13-S5-NATURAL-DISCOVERY → V13-S5-NATURAL-DISCOVERY-v1.3-readonly-S5-自然发现-两轮TX自动补齐-1440x900.png (1440×900)
+· V13-S5-NATURAL-TTL-WITHDRAW start
+✓ V13-S5-NATURAL-TTL-WITHDRAW → V13-S5-NATURAL-TTL-WITHDRAW-v1.3-readonly-S5-自然发现-TTL过期撤回-1440x900.png (1440×900)
+10/10 captured → C:\Users\Administrator\orca\workspaces\dsh-io-workbench\devicebar-electron\deliverables\evidence\v13-readonly\shots

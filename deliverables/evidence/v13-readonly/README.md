@@ -5,6 +5,10 @@
 - 范围：窗口侧当前状态 / 过程记录 / 只读现场与四场景；**整改（B1/N1）**在 Host 内部新增 shell-only 只读投影（`devices.state.recent.snapshotExcerpt` / `debugOperations` / `experimentExcerpt`），不新增公开动作/调试会话/目标命令；窗口仍零 `debug.*`。**专家复审返工（2026-12-19）**：P1 自然发现（每拍有界读 state，不按设备签名跳读）、持久归档 reopen 同源、P2 17 条/超 16 KiB 截断与集合级提示。未接真机、未跑真实 OpenOCD、未打开真实串口/SSH、未 push/合 main/打包/安装。
 - 真实/模拟分类：10 张 PNG 来自**真 Electron 44 整窗**（`shell/window.html` 原样加载，真 React/真 `host.mjs`/真 `client.js`），主机侧替换为 `scripts/u36/capture/scripted-host.mjs` 剧本替身（含与 Host 同形的 `debugOperations`/快照摘要）；五工具/正文对照与**持久归档 reopen** 使用**真 `debugTools` + 假 OpenOCD 子进程 + 真实 `HostAuditLog`/磁盘 `host-audit.json`**（真子进程、本机临时端口、合成数据、合成 ELF 符号表）；串口/SSH 回归使用既有离线替身。
 
+## 同步 main 后复验
+
+见 [534b575 复验报告](merge-review.md) 与 merge-targeted.txt。下方原始基线说明保留供追溯。
+
 ## 文件
 
 | 文件 | 内容 |
@@ -18,8 +22,8 @@
 | `path-audit.txt` | 窗口发起/控制入口审计：client-src 调用面、菜单/快捷键/preload/IPC、UI 动作名、10 剧本调用并集、Host 边界拒绝 |
 | `targeted-tests.txt` | 定向测试原文：本单元 10 项、窗口/模型/五工具 93 项、串口/SSH 82 项、架构/守卫/契约 T3 122 项 |
 | `mutations.txt` | 6 条生产行为变异（窗口发起调试/人工控制/历史补读/新事件覆盖/伪造现场/停止冒充完成）与还原哈希 |
-| `encoding.txt` | `test/encoding.test.mjs` 原文（5/6；唯一失败为基线的两个 `budget.mjs` `i/none`） |
-| `full-test.txt` | 全量 `npm test` 原文与 `EXIT:` 行（2024/2006/8/10，8 红与基线同名） |
+| `encoding.txt` | `test/encoding.test.mjs` 原文（5/6；Windows check-attr 参数超长） |
+| `full-test.txt` | 全量 `npm test` 输出（2024/2013/5/6，5 红与 main 稳定失败同名） |
 | `budget-12kb.txt` | `scripts/debug-five/budget.mjs` 原始输出（17 工具 / 12286 B / 上限 12288 B） |
 | `SHA256SUMS` | 本目录除自身外全部文件的 SHA-256 |
 

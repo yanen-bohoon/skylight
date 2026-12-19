@@ -16,7 +16,7 @@
           "step": "until",
           "selector": "[data-sh-tree-row=\"s:s1\"]",
           "ok": true,
-          "waited": 1
+          "waited": 0
         },
         {
           "step": "click",
@@ -332,7 +332,7 @@
           "step": "until",
           "selector": "[data-dsh-debug-record]",
           "ok": true,
-          "waited": 0
+          "waited": 1
         },
         {
           "step": "wait",
@@ -678,9 +678,10 @@
             "devices.state",
             "sessions.activate",
             "sessions.list",
-            "devices.list"
+            "devices.list",
+            "sessions.list"
           ],
-          "count": 9
+          "count": 10
         },
         {
           "step": "eval",
@@ -1101,7 +1102,7 @@
           "step": "until",
           "selector": "[data-dsl-log-session=\"s2\"]",
           "ok": true,
-          "waited": 1
+          "waited": 0
         },
         {
           "step": "click",
@@ -1877,7 +1878,7 @@
           "step": "until",
           "selector": "[data-dsh-debug-record-key=\"op:op-after-close-01\"]",
           "ok": true,
-          "waited": 1092
+          "waited": 1119
         },
         {
           "step": "wait",
@@ -3293,7 +3294,7 @@
           "step": "until",
           "selector": "[data-dsh-debug-record-key=\"op:op-new-cap-01\"]",
           "ok": true,
-          "waited": 1
+          "waited": 0
         },
         {
           "step": "click",
@@ -4641,7 +4642,7 @@
           "step": "until",
           "selector": "[data-sh-tree-row=\"s:s1\"]",
           "ok": true,
-          "waited": 0
+          "waited": 1
         },
         {
           "step": "click",
@@ -8734,7 +8735,7 @@
           "step": "until",
           "selector": "[data-sh-tree-row=\"s:s1\"]",
           "ok": true,
-          "waited": 0
+          "waited": 1
         },
         {
           "step": "click",
