@@ -718,6 +718,13 @@ SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机�
 `approve` 需提供唯一 id、同项目 projectKey、规范大写 MAC 的 esp32s3 设备号 deviceId、
 actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 只需 grant.id 和外层项目键。
 决定记入原 host-audit.json，生效配置在隔离根 debug-approvals.json。生产组合忽略开发 grant 文件和环境授权。
+
+可为 `debug_control.capture` 单独签发同项目、同设备、仅含动作 `cleanup`、影响为 `control` 的授权，
+调用时通过可选的 `cleanupGrantRef` 指明，不能复用 `grantRef` 或用普通 `resume` 授权代替。
+主授权失效后停止采集。清理授权仅允许核验本次暂停的归属、恢复仍属本次的停止并读回状态，
+不允许发起暂停或采集。缺少有效清理权时保留现场，收到 `manual-intervention-required` 时需人工检查。
+台账按隔离目录独占。异常退出可能遗留 `debug-request-ledger.json.lock`，须确认所有使用该目录的 Host
+均已退出并核对台账后再人工清理锁文件，保留原 JSON 台账。
 此接口只管理授权，没有窗口交互或设备命令。撤销后下一次干预重新验权。
 
 默认 probes 只返回本项目有连接授权、USB 303A:1001 且序列号为唯一完整 MAC 的候选。

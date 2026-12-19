@@ -213,6 +213,7 @@ export function createHostServices({
   const approvals = enabled ? createDebugApprovals({ home: env.SKYLIGHT_HOME, audit: hostAudit, now }) : null;
   const debugTools = createDebugToolService({
     enabled,
+    deferLedger: true,
     approvedGrants: approvals?.grants ?? (() => []),
     devices,
     serial,

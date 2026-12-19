@@ -1,5 +1,7 @@
 // Node 24. Each phase is a separate Host process. Intercept only OS USB and process boundaries.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
 import cp from 'node:child_process';
 import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -11,13 +13,25 @@ const [, , phase, home] = process.argv;
 if (!phase) {
   const root = mkdtempSync(join(tmpdir(), 'offline-A-'));
   try {
-    for (const name of ['disabled', 'scope', 'external', 'unknown', 'restart', 'reordered']) {
-      const result = cp.spawnSync(process.execPath, [fileURLToPath(import.meta.url), name, root],
+    for (const name of ['disabled', 'scope', 'external', 'race', 'restart', 'eio', 'reordered',
+      ...['entry', 'before', 'halt', 'read'].flatMap(key => [key + '-none', key + '-clean']), 'halt-resume']) {
+      const result = cp.spawnSync(process.execPath, [fileURLToPath(import.meta.url), name, name.includes('-') ? join(root, name) : root],
         { stdio: 'inherit', timeout: 35000 });
       if (result.status !== 0) process.exitCode = 1;
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 } else {
+  fs.mkdirSync(home, { recursive: true });
+  const ledger = join(home, 'debug-request-ledger.json');
+  const original = fs.readFileSync;
+  const bytes = () => original(ledger);
+  const previous = phase === 'eio' ? bytes() : null;
+  if (previous) fs.readFileSync = (file, ...args) => {
+    if (file === ledger) throw Object.assign(new Error('read fault'), { code: 'EIO' });
+    return original(file, ...args);
+  };
+  const [point, right] = phase.split('-');
+  const trigger = { before: 'esp32s3.cpu0 curstate', halt: 'halt', read: 'reg pc' }[point];
   const mac = 'CC:68:C7:8D:B4:0C', deviceId = 'esp32s3:' + mac, projectKey = 'project-a';
   const port = { path: 'COM91', vendorId: '303A', productId: '1001', serialNumber: mac };
   let ports = [port, { ...port, path: 'COM92', serialNumber: 'AA:BB:CC:DD:EE:FF' },
@@ -35,7 +49,7 @@ if (!phase) {
     starts++;
     assert.equal(exe, command);
     assert.ok(args.includes('adapter serial ' + mac));
-    const child = spawn(process.execPath, [resolve('test/fixtures/debug-fake-openocd.mjs'), ...args], opts);
+    const child = spawn(process.execPath, [resolve('test/fixtures/debug-fake-openocd.mjs'), ...args], { ...opts, env: { ...opts.env, FAKE_DELAY_COMMAND: trigger ?? '' } });
     let buffer = '';
     child.stderr.on('data', data => {
       buffer += data;
@@ -62,8 +76,8 @@ if (!phase) {
   const url = 'http://127.0.0.1:' + await host.listen();
   const post = async (path, body, auth) => (await fetch(url + path, { method: 'POST',
     headers: { 'content-type': 'application/json', 'x-skylight-token': auth }, body: JSON.stringify(body) })).json();
-  const rpc = (decision, auth = ROOT_TOKEN, kind = 'shell') => post('/rpc',
-    { action: 'debug.approval', client: { kind, pid: 1 }, params: { projectKey, decision, grant } }, auth);
+  const rpc = (decision, auth = ROOT_TOKEN, kind = 'shell', approval = grant) => post('/rpc',
+    { action: 'debug.approval', client: { kind, pid: 1 }, params: { projectKey, decision, grant: approval } }, auth);
   let seq = 0;
   const call = async (args, project = projectKey, auth = token) => {
     const result = await post('/mcp?token=' + encodeURIComponent(auth), { jsonrpc: '2.0', id: ++seq, method: 'tools/call',
@@ -79,7 +93,58 @@ if (!phase) {
   const disk = file => JSON.parse(readFileSync(join(home, file + '.json'), 'utf8')).entries;
   const log = details => console.log(JSON.stringify({ phase, pid: process.pid, lists, starts, commands, ...details }));
   try {
-    if (phase === 'disabled' || phase === 'scope') {
+    if (phase === 'race') {
+      // Construct loser first, hold winner bind across the loser shutdown.
+      const winner = net.createServer();
+      const pipe = process.platform === 'win32' ? '\\\\.\\pipe\\offline-A-' + process.pid : join(home, 'host.sock');
+      await new Promise(done => winner.listen(pipe, done));
+      try {
+        const run = cp.spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'unknown', home],
+          { stdio: 'inherit', timeout: 35000 });
+        assert.equal(run.status, 0);
+        const snapshot = bytes();
+        const loser = net.createServer();
+        await assert.rejects(new Promise((done, reject) => {
+          loser.on('error', reject).listen(pipe, done);
+        }), { code: 'EADDRINUSE' });
+        await services.dispose();
+        assert.deepEqual(bytes(), snapshot);
+        log({ bind: 'EADDRINUSE', unchanged: true });
+      } finally { winner.close(); }
+    } else if (phase === 'eio' || phase === 'contender') {
+      const reason = deny(await call(open)).details.reason;
+      assert.equal(reason, 'request-ledger-unreadable');
+      assert.equal(starts, 0);
+      log({ reason });
+    } else if (right) {
+      check(await rpc('approve'));
+      if (right !== 'none') check(await rpc('approve', ROOT_TOKEN, 'shell', {
+        ...grant, id: 'clean', actions: [right === 'resume' ? 'resume' : 'cleanup'], impact: ['control'],
+      }));
+      const { sessionId, generation } = check(await call(open)).session;
+      const request = { action: 'capture', sessionId, generation, requestId: phase, grantRef: grant.id,
+        ...(right === 'none' ? {} : { cleanupGrantRef: 'clean' }),
+        maxPauseMs: 800, include: [{ kind: 'registers', names: ['pc'] }] };
+      let pending;
+      if (trigger) {
+        pending = call(request);
+        const deadline = Date.now() + 3000;
+        while (!commands.includes(trigger) && Date.now() < deadline) await new Promise(done => setTimeout(done, 2));
+        assert.ok(commands.includes(trigger));
+      }
+      check(await rpc('revoke'));
+      const boundary = commands.length;
+      if (trigger) assert.equal(commands.at(-1), trigger);
+      const result = await (pending ?? call(request));
+      const tail = commands.slice(boundary);
+      log({ tail, after: result.after, restore: result.restore, reason: result.error?.details?.reason });
+      deny(result);
+      const cleanup = right === 'clean' && ['halt','read'].includes(point);
+      const state = 'esp32s3.cpu0 curstate';
+      assert.deepEqual(tail, cleanup ? [...(point === 'halt' ? [state] : []), state, 'resume', state] : []);
+      if (cleanup) assert.equal(result.restore, 'resumed');
+      else if (['halt','read'].includes(point)) assert.equal(result.error.details.warning, 'manual-intervention-required');
+    } else if (phase === 'disabled' || phase === 'scope') {
       const visible = check(await call(probes)).probes;
       log({ visible });
       assert.deepEqual(visible, []);
@@ -140,6 +205,11 @@ if (!phase) {
         assert.ok(!commands.some(c => /^(resume|reg |reset)/.test(c)));
         log({ cleanup: closed.cleanup, final: closed.finalCores[0].state });
       } else if (phase === 'unknown') {
+        const snapshot = bytes();
+        const contender = cp.spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'contender', home],
+          { stdio: 'inherit', timeout: 15000 });
+        assert.equal(contender.status, 0);
+        assert.deepEqual(bytes(), snapshot);
         const row = disk('debug-request-ledger').find(r => r.requestId === 'retry-A');
         assert.deepEqual([error.code, result.after, result.restore, row.state], ['restore_failed','unknown','unverified','unknown']);
       } else {
@@ -149,6 +219,15 @@ if (!phase) {
       }
     }
   } finally { await host.close(); await services.dispose(); }
+  if (previous) {
+    assert.deepEqual(bytes(), previous);
+    log({ unchanged: true });
+  }
+  if (right) {
+    const used = disk('host-audit').filter(r => r.details.grantId === 'clean' && r.details.grantResult === 'used');
+    assert.equal(used.length, Number(right === 'clean' && ['halt','read'].includes(point)));
+    log({ cleanupUses: used.length });
+  }
   if (phase === 'external') {
     const records = disk('host-audit');
     const decisions = records.filter(r => r.action === 'debug.approval' && r.outcome === 'succeeded');

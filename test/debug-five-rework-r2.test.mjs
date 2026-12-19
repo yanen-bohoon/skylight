@@ -339,6 +339,14 @@ test('S6: restart reconciliation marks in-flight ledger unknown and refuses auto
   const ledgerFile = join(home, 'debug-request-ledger.json');
   const ledger = JSON.parse(readFileSync(ledgerFile, 'utf8'));
   assert.ok(ledger.entries.some((entry) => entry.requestId === 's6-restart-cap' && entry.state === 'running'));
+  // A live owner excludes a second instance. Restore the crash image only
+  // after shutdown, so the restarted service reads the original running row.
+  controller.abort();
+  const firstResult = await pending;
+  assert.equal(firstResult.ok, false);
+  await h1.call('debug.session', { action: 'close', sessionId: opened1.sessionId, generation: opened1.generation });
+  await h1.debugTools.dispose();
+  writeFileSync(ledgerFile, JSON.stringify(ledger));
   const h2 = makeHarness({ home, mode: 'normal' });
   const opened2 = await openSession(h2);
   const adapter2 = h2.created[0];
@@ -351,12 +359,7 @@ test('S6: restart reconciliation marks in-flight ledger unknown and refuses auto
   assert.equal(retried.error.code, 'state_unknown');
   assert.equal(retried.error.details.reason, 'operation-reconciliation-required');
   assert.equal(adapter2.count(), before, '重启后的未确认请求不得自动重放/触碰硬件');
-  controller.abort();
-  const firstResult = await pending;
-  assert.equal(firstResult.ok, false);
-  await h1.call('debug.session', { action: 'close', sessionId: opened1.sessionId, generation: opened1.generation });
   await h2.call('debug.session', { action: 'close', sessionId: opened2.sessionId, generation: opened2.generation });
-  await h1.debugTools.dispose();
   await h2.debugTools.dispose();
 });
 

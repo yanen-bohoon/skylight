@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { normalizeGrant } from './debug-grants.js';
 
-const actions = new Set(['connect', 'open', 'capture', 'halt', 'resume', 'reset', 'step',
+const actions = new Set(['connect', 'cleanup', 'open', 'capture', 'halt', 'resume', 'reset', 'step',
   'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment']);
 
 export function createDebugApprovals({ home, audit, now }) {

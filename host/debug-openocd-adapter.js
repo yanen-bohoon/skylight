@@ -1194,7 +1194,20 @@ export function createOpenOcdAdapter({
     };
   }
 
-  async function stateImpl({ operationId, signal, timeoutMs }) {
+  function revokedCapture(before = 'unknown', after = before, owned = false) {
+    const manual = owned || after === 'unknown' || after === 'halted';
+    return failure('host/unauthorized', manual
+      ? 'Capture authorization lost. Inspect target manually before resuming.'
+      : 'Capture authorization lost.', {
+      details: { reason: 'capture-authorization-lost', before, after, haltedByUs: owned,
+        ownership: owned ? 'owned' : 'unconfirmed', captureStatus: 'failed',
+        restore: manual ? 'preserved' : 'not_needed',
+        ...(manual ? { warning: 'manual-intervention-required' } : {}) },
+    });
+  }
+
+  async function stateImpl({ operationId, signal, timeoutMs, params = {} }) {
+    if (params.canCapture?.() === false) return revokedCapture();
     const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
     if (targets.ok !== true) return targets;
     const list = parseTargetsOutput(targets.value).names;
@@ -1203,8 +1216,10 @@ export function createOpenOcdAdapter({
         details: { reason: 'cpu0-target-missing', targets: list },
       });
     }
+    if (params.canCapture?.() === false) return revokedCapture();
     const current = await targetStateOf({ operationId, signal, timeoutMs });
     if (current.ok !== true) return current.reply;
+    if (params.canCapture?.() === false) return revokedCapture(current.state);
     let pc = null;
     if (current.state === 'halted') {
       const reply = await sendCommand('reg pc', { operationId, signal, timeoutMs });
@@ -1287,6 +1302,8 @@ export function createOpenOcdAdapter({
     const opExtra = typeof operationId === 'string' ? { operationId } : {};
 
     // 真实 OpenOCD 默认 target 可能是 cpu1；先选中 cpu0，后续 halt/reg/read_memory 才作用于 cpu0。
+    const { canCapture = () => true, canClean = () => false } = params;
+    if (!canCapture()) return revokedCapture();
     const selected = await selectCpu0({ operationId, signal, timeoutMs });
     if (selected !== null) {
       return {
@@ -1299,6 +1316,7 @@ export function createOpenOcdAdapter({
     }
 
     // ① 预检：原状态读不到就拒绝自动暂停；这是 v2.0 “原状态未知不得自动恢复”的起点。
+    if (!canCapture()) return revokedCapture();
     const beforeState = await targetStateOf({ operationId, signal, timeoutMs });
     if (beforeState.ok !== true) {
       return {
@@ -1318,6 +1336,7 @@ export function createOpenOcdAdapter({
       };
     }
     const before = beforeState.state;
+    if (!canCapture()) return revokedCapture(before);
     if (before === 'unknown') {
       return failure('device/outcome-unknown', '目标原状态未知，拒绝自动暂停', {
         details: { reason: 'state-unknown', stage: 'precheck', capture: 'not_started', captureStatus: 'not_started', before, after: before, restore: 'unknown' },
@@ -1355,6 +1374,7 @@ export function createOpenOcdAdapter({
           },
         };
       }
+      if (!canCapture() && !canClean()) return revokedCapture(before, 'unknown');
       const afterHalt = await targetStateOf({ operationId, signal: signal?.aborted === true ? null : signal, timeoutMs });
       const token = stopTokenSnapshot();
       const newStops = token.seq - preHalt.seq;
@@ -1419,6 +1439,7 @@ export function createOpenOcdAdapter({
     };
 
     for (const name of registerNames) {
+      if (!canCapture()) break;
       if (aborted()) { noteCancelled({ kind: 'register', name, reason: 'cancelled' }); continue; }
       if (pauseLeft() <= 0) {
         budgetExhausted = true;
@@ -1451,6 +1472,7 @@ export function createOpenOcdAdapter({
       bytesDone += 4;
     }
     for (const block of memoryBlocks) {
+      if (!canCapture()) break;
       if (aborted()) { noteCancelled({ kind: 'memory', address: block.address, length: block.length, reason: 'cancelled' }); continue; }
       if (pauseLeft() <= 0) {
         budgetExhausted = true;
@@ -1478,7 +1500,7 @@ export function createOpenOcdAdapter({
       itemsDone += 1;
       bytesDone += block.length;
     }
-    if (stackDepth > 0) {
+    if (stackDepth > 0 && canCapture()) {
       const sp = data.registers.sp ?? data.registers.a1 ?? null;
       if (aborted()) {
         noteCancelled({ kind: 'stack', reason: 'cancelled' });
@@ -1532,6 +1554,7 @@ export function createOpenOcdAdapter({
     const linkUsable = () => failed === null && linkFailed === null && socket !== null;
     if (haltedByUs) {
       let sameStop = false;
+      if (!canCapture() && !canClean()) return revokedCapture(before, 'halted', true);
       if (linkUsable()) {
         const verifyState = await targetStateOf({ operationId, signal: null, timeoutMs });
         const token = stopTokenSnapshot();
@@ -1565,6 +1588,7 @@ export function createOpenOcdAdapter({
         }
       }
       if (!ownershipLost) {
+        if (!canCapture() && !canClean(true)) return revokedCapture(before, 'halted', true);
         const resume = await sendCommand('resume', {
           operationId,
           signal: signal?.aborted === true ? null : signal,
@@ -1579,6 +1603,7 @@ export function createOpenOcdAdapter({
           restoreWarning = 'resume-failed';
           if (firstError === null) firstError = resume;
         } else {
+          if (!canCapture() && !canClean()) return revokedCapture(before, 'unknown', true);
           const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
           if (verify.ok === true && verify.state === 'running') {
             after = 'running';
@@ -1599,6 +1624,13 @@ export function createOpenOcdAdapter({
     } else {
       after = before;
       restore = 'not_needed';
+    }
+    if (!canCapture()) {
+      firstError = revokedCapture(before, after, haltedByUs);
+      captureStatus = 'failed';
+      data.registers = {};
+      data.memory = [];
+      data.stack = null;
     }
     const haltDurationMs = haltAt === null ? 0 : Math.max(0, now() - haltAt);
     const restoreFailed = haltedByUs && restore === 'unverified';
@@ -2099,7 +2131,7 @@ export function createOpenOcdAdapter({
       if (!opened) {
         return failure('device/unsupported', 'OpenOCD 会话尚未打开', { details: { reason: 'session-not-open' } });
       }
-      if (name === 'state') return stateImpl({ operationId: operationIdOf, signal, timeoutMs });
+      if (name === 'state') return stateImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'capture') return captureImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'live-read') return liveReadImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'halt') return haltImpl({ operationId: operationIdOf, signal, timeoutMs });

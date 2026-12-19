@@ -55,3 +55,45 @@ git diff --cached --check
 - 不新增后台扫描或第二套日志。无完整 MAC 即拒绝，未验 USB 复合父设备关联、真实序列号格式、热插拔竞态、
   实物多探针选择、真实停止日志或硬件清理。未启动 Electron 窗口，未接硬件、真实 OpenOCD、串口或 SSH，
   未打包、安装、替换、推送、合并或做性能实验。
+
+## 复核返工 1
+
+基线 `1de9112`，以上为原轮结果。本轮在 Windows、Node v24.15.0 复跑独立评审末尾五条命令，
+另跑 `node deliverables/evidence/debug-preconditions/red.mjs`。证据仍在同目录，前缀为 `rework-`。
+
+1. **读失败后退出清空未决记录**。去掉存在性预查，读取仅在 ENOENT 时按空账处理。加载失败后
+   所有持久化路径均拒写。check 的 unknown 用真实服务和挂起的假探针生成未决 retry-A。
+   restart 后在 eio 进程仅拦截该文件读取并抛 EIO，open 返回 request-ledger-unreadable，
+   正常退出后逐字节比对相同。reordered 进程重新排序注册并显式 open，原号返回
+   operation-reconciliation-required，命令增量 0。见 rework-check.txt。去掉写保护后
+   文件从 702 B 变成 21 B，见 rework-red.txt。
+2. **未持锁实例退出覆盖新快照**。生产装配推迟到首次需登记的请求，在同一 SKYLIGHT_HOME 以 wx
+   独占创建台账锁才加载，退出最后写完再释放。未取得锁的服务不能加载或写入。
+   race 先构造输家，子进程写入 unknown，持锁期间 contender 的 open 被拒且零启动，
+   子进程退出后输家在独立 Windows 命名管道上得到 EADDRINUSE 并 dispose。两次均核对原字节，
+   后续 restart 重试增量 0。见 rework-check.txt。模拟无锁加载旧快照时只余 21 B，见 rework-red.txt。
+   原 R2 S6 夹具曾让两个写者同时存活，现先保存 running 快照，在首实例退出后还原该快照再启动第二实例，
+   仍断言同号不触碰硬件。专家 S6 首次也因两个写者同时存活报 EEXIST，expert.mjs 在临时副本中
+   于第二实例构造前补首实例 dispose，未改专家原件、台账内容或断言。
+3. **在途撤权仍执行命令**。将实时验权传到预检与适配器，逐次核查签发时间、项目、设备、动作、
+   影响和有效期。新增可选 cleanupGrantRef，对应独立的单动作 cleanup 授权（control 影响）。
+   撤权后仅在清理权有效时核验停止，只有本次 debug-request 且停止令牌未变才允许 resume，
+   审计记录清理授权 ID，随后核验状态。无权时不继续读取，保留现场并提示人工处理。
+   check 通过 /rpc 审批和撤销，假探针对指定命令延迟回包 150 ms，以撤销响应为界。
+   表内为 rework-check.txt 的新增命令，C 为 curstate，U 为 resume。两次 U 各有一条 clean 使用记录。
+
+| 撤销点 | 无清理权 | 有清理权 |
+|---|---|---|
+| 请求前 | 0 | 0 |
+| 预检读状态后 | 0 | 0 |
+| halt 后 | 0 | C C U C |
+| reg pc 后 | 0 | C U C |
+
+普通 resume 授权对照 halt-resume 为 0。关闭实时检查后 halt-none 再发 reg pc 和 resume，
+见 rework-red.txt。red.mjs 只在子进程内存变异，三个断言均捕获回退。
+
+定向 rework-tests.txt 为 116 过、0 失败、1 跳过（Windows 不适用 POSIX 0600），
+rework-arch.txt 含变异 62/62，rework-expert.txt 为 3/3，17 工具 12,286 / 12,288 B。
+rework-encoding.txt 6/6，沿用分批脚本。未跑全仓，未启动 Electron 或接触设备。管道测试隔离模拟启动顺序，
+没有启动完整生产主进程。强杀或断电可能留下锁文件，需确认无存活写者后人工处理，不自动抢锁。
+已发命令无法撤回，动作审计仍为尽力写入，未检验真机时序。

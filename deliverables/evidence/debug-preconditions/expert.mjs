@@ -9,6 +9,8 @@ const dir = mkdtempSync(join(tmpdir(), 'offline-expert-'));
 try {
   for (const name of ['review.test.mjs', 'split.test.mjs', 'budget.mjs']) {
     const script = readFileSync(new URL(name, input), 'utf8')
+      // A restart releases the exclusive home lock before the next writer opens.
+      .replace(' h2=makeHarness(', ' await h1.debugTools.dispose(); h2=makeHarness(')
       .replace(/^import \{ renderDeviceStatusSummary \} from .*;$/m, '')
       .replaceAll('file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/', root.href)
       .replace(/const FIXTURE = '.*split-stop-fixture.mjs';/,
