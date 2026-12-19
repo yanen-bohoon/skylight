@@ -141,6 +141,6 @@ Host 侧行为 0 改动：`host/`、`app/`、`mcp/`、`shell/` 无 diff（`docs/
 ## 10. 提交与工作区
 
 - WIP checkpoint（接手前原样保存）：`3c311ace925c31c6ae59a122b56217dff829e34e`。
-- 实现提交：`【实现提交待回填】`（含代码、`client.js`、测试、剧本、变异/对照脚本、文档、报告与证据）。
+- 实现提交：`46cbcc0ceab5015f888b6fdfcc2bd573acce5096`（含代码、`client.js`、测试、剧本、变异/对照脚本、文档、报告与证据）。
 - 报告回填提交：见 `git log -1`（仅回填提交 sha 与工作区状态）。
-- 提交后 `git status --short`：`【状态待回填】`。未 push、未合 main、未打包/安装。
+- 提交后 `git status --short`：为空（工作区干净）。未 push、未合 main、未打包/安装。
