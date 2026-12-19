@@ -1,0 +1,224 @@
+// B2 fake Host for Rune session-model / split-pane evidence.
+// Implements the minimal Host surface Rune consumes: /rpc (host.status, sessions.*),
+// /events (WebSocket), /serialLog/stream (WebSocket snapshot + data), plus the
+// legacy isolated discovery marker/files so the real Rune binary can attach.
+// Usage: node b2-fake-host.mjs --home <dir> --instance <name>
+import http from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { WebSocketServer } from 'ws';
+
+const args = process.argv.slice(2);
+const arg = (name) => {
+  const index = args.indexOf(name);
+  return index >= 0 ? args[index + 1] : undefined;
+};
+const home = arg('--home');
+const instance = arg('--instance') || 'b2fake';
+if (!home) throw new Error('usage: b2-fake-host.mjs --home <dir> --instance <name>');
+const dir = join(home, 'skylight');
+mkdirSync(dir, { recursive: true });
+const actionsLog = join(home, 'actions.log');
+const token = randomBytes(32).toString('base64url');
+const suffix = token.replace(/[^0-9a-z]/gi, '').slice(0, 8).toLowerCase();
+
+const sessions = [
+  { id: 'A', sessionType: 'serial', name: '板卡 A', project: 'demo', path: 'COM7', baudRate: 115200, state: 'open', presence: 'online', active: true, unread: false },
+  { id: 'B', sessionType: 'serial', name: '板卡 B', project: 'demo', path: 'COM11', baudRate: 921600, state: 'open', presence: 'online', active: false, unread: false },
+  { id: 'S', sessionType: 'ssh', name: '远端 shell', project: 'hardware', path: 'user@192.0.2.10', baudRate: 0, state: 'error', presence: 'offline', active: false, unread: false },
+];
+const logs = new Map([
+  ['A', Array.from({ length: 30 }, (_, i) => `A boot ${i + 1}`)],
+  ['B', Array.from({ length: 12 }, (_, i) => `B boot ${i + 1}`)],
+]);
+let tick = 0;
+
+const eventClients = new Set();
+const logClients = new Map(); // sessionId -> Set<ws>
+
+function record(entry) {
+  appendFileSync(actionsLog, `${JSON.stringify({ at: Date.now(), ...entry })}\n`);
+}
+function activeId() { return sessions.find((s) => s.active)?.id ?? null; }
+function setActive(id) {
+  for (const s of sessions) s.active = s.id === id;
+}
+function publicSessions() {
+  return sessions.map((s) => ({ ...s, openedAt: 1700000000000 }));
+}
+function broadcast(type, data) {
+  const frame = JSON.stringify({ type, ...data, at: Date.now() });
+  for (const ws of eventClients) {
+    if (ws.readyState === 1) ws.send(frame);
+  }
+}
+function sendReply(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+const ok = (value) => ({ ok: true, value });
+const fail = (code, message) => ({ ok: false, error: { code, message } });
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  if (req.method === 'GET' && url.pathname === '/health') {
+    sendReply(res, 200, { ok: true, pid: process.pid, protocol: 2, state: 'running' });
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/rpc') {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const header = req.headers['x-skylight-token'];
+      if (header !== token) { sendReply(res, 200, fail('host/unauthorized', 'bad token')); return; }
+      let body;
+      try { body = JSON.parse(raw); } catch { sendReply(res, 200, fail('host/internal', 'bad json')); return; }
+      const { action, params = {} } = body;
+      record({ action: String(action), params });
+      if (action === 'host.status') {
+        sendReply(res, 200, ok({ host: { state: 'running', version: '0.4.0-b2-fake' }, sessions: publicSessions() }));
+        return;
+      }
+      if (action === 'sessions.list') {
+        sendReply(res, 200, ok({ projectKey: null, sessions: publicSessions() }));
+        return;
+      }
+      if (action === 'sessions.get') {
+        const session = sessions.find((s) => s.id === params.sessionId);
+        sendReply(res, 200, session ? ok({ session: { ...session } }) : fail('session/not-found', `no session ${params.sessionId}`));
+        return;
+      }
+      if (action === 'sessions.activate') {
+        const target = params.sessionId ?? null;
+        if (target !== null && !sessions.some((s) => s.id === target)) {
+          sendReply(res, 200, fail('session/not-found', `no session ${target}`));
+          return;
+        }
+        setActive(target);
+        broadcast('session.active', { activeSessionId: target, unreadCleared: [] });
+        sendReply(res, 200, ok({ activeSessionId: target, unreadCleared: [] }));
+        return;
+      }
+      if (action === 'sessions.rename') {
+        const session = sessions.find((s) => s.id === params.sessionId);
+        const name = typeof params.name === 'string' ? params.name.trim() : '';
+        if (!session || name.length < 1 || name.length > 40) {
+          sendReply(res, 200, fail('session/validation-failed', 'name/not-found'));
+          return;
+        }
+        session.name = name;
+        broadcast('session.renamed', { session: { ...session } });
+        sendReply(res, 200, ok({ session: { ...session } }));
+        return;
+      }
+      if (action === 'sessions.close') {
+        const index = sessions.findIndex((s) => s.id === params.sessionId);
+        if (index < 0) { sendReply(res, 200, fail('session/not-found', 'no session')); return; }
+        const [removed] = sessions.splice(index, 1);
+        logs.delete(removed.id);
+        broadcast('session.closed', { id: removed.id });
+        if (removed.active && sessions.length > 0) {
+          setActive(sessions[0].id);
+          broadcast('session.active', { activeSessionId: sessions[0].id, unreadCleared: [] });
+        }
+        sendReply(res, 200, ok({ sessionId: removed.id, closed: true }));
+        return;
+      }
+      if (action === 'sessions.retry') {
+        const session = sessions.find((s) => s.id === params.sessionId);
+        if (!session) { sendReply(res, 200, fail('session/not-found', 'no session')); return; }
+        if (session.state !== 'error') { sendReply(res, 200, fail('session/validation-failed', 'not error')); return; }
+        session.state = 'open';
+        session.presence = 'online';
+        broadcast('session.opened', { session: { ...session } });
+        sendReply(res, 200, ok({ session: { ...session } }));
+        return;
+      }
+      if (action === 'host.shutdown') {
+        sendReply(res, 200, ok({ accepted: true, total: 0 }));
+        setTimeout(() => { server.close(); process.exit(0); }, 150);
+        return;
+      }
+      sendReply(res, 200, fail('host/internal', `unsupported ${action}`));
+    });
+    return;
+  }
+  sendReply(res, 404, { error: 'not found' });
+});
+
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  const queryToken = url.searchParams.get('token');
+  if (queryToken !== token) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    if (url.pathname === '/events') {
+      eventClients.add(ws);
+      ws.on('close', () => eventClients.delete(ws));
+      ws.send(JSON.stringify({ type: 'sessions.reset', sessions: publicSessions(), at: Date.now() }));
+      return;
+    }
+    if (url.pathname === '/serialLog/stream') {
+      const sessionId = url.searchParams.get('sessionId');
+      const lines = logs.get(sessionId) || [];
+      const set = logClients.get(sessionId) || new Set();
+      logClients.set(sessionId, set);
+      set.add(ws);
+      ws.on('close', () => set.delete(ws));
+      ws.send(JSON.stringify({
+        type: 'snapshot',
+        lines: lines.map((text, index) => ({ seq: index + 1, text })),
+        streamSeq: lines.length,
+        streamLines: lines.length,
+        streamDroppedLines: 0,
+      }));
+      return;
+    }
+    ws.close();
+  });
+});
+
+server.listen(0, '127.0.0.1', () => {
+  const port = server.address().port;
+  const url = `http://127.0.0.1:${port}`;
+  const discovery = {
+    v: 1,
+    pid: process.pid,
+    url,
+    token,
+    startedAt: 1700000000000,
+    protocol: 2,
+    lock: join(dir, 'host.lock.json'),
+  };
+  writeFileSync(join(dir, `host-${process.pid}-${suffix}.json`), JSON.stringify(discovery));
+  writeFileSync(join(dir, 'host.lock.json'), JSON.stringify({ v: 1, pid: process.pid, discoveryFile: join(dir, `host-${process.pid}-${suffix}.json`) }));
+  writeFileSync(join(home, '.host-isolated.json'), JSON.stringify({
+    tool: 'host-isolated.ps1',
+    instance,
+    hostHome: home,
+    hostEntry: 'b2-fake-host.mjs',
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+  }));
+  setInterval(() => {
+    if (sessions.find((s) => s.id === 'A')) {
+      tick += 1;
+      const lines = logs.get('A');
+      lines.push(`A tick ${tick}`);
+      for (const ws of logClients.get('A') || []) {
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'data', lines: [{ seq: lines.length, text: lines[lines.length - 1] }] }));
+      }
+    }
+    if (tick % 2 === 0 && sessions.find((s) => s.id === 'B')) {
+      const lines = logs.get('B');
+      lines.push(`B tick ${tick}`);
+      for (const ws of logClients.get('B') || []) {
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'data', lines: [{ seq: lines.length, text: lines[lines.length - 1] }] }));
+      }
+    }
+  }, 400).unref();
+  process.stdout.write(`B2_FAKE_HOST pid=${process.pid} url=${url} home=${home} instance=${instance}\n`);
+});

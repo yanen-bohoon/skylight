@@ -8,13 +8,14 @@
 //! - 不按修改时间挑「最新 discovery」；URL 只接受回环地址（127.0.0.1 / ::1）。
 
 use rune::Waker;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -23,7 +24,15 @@ use std::time::{Duration, SystemTime};
 /// `rpc()` 在发请求前强制检查，仓库测试同时静态扫描所有调用点：加任何写动作（open /
 /// write / close / activate / shutdown…）都会让 `cargo test` 变红。新增只读动作也必须
 /// 显式改这里并重新评审只读边界。
-const ALLOWED_RPC_ACTIONS: &[&str] = &["host.status", "sessions.list"];
+const ALLOWED_RPC_ACTIONS: &[&str] = &[
+    "host.status",
+    "sessions.list",
+    "sessions.get",
+    "sessions.activate",
+    "sessions.rename",
+    "sessions.close",
+    "sessions.retry",
+];
 
 /// 客户端日志模型硬上限；snapshot 进入事件队列前也裁到这里，避免一次事件过大。
 const MAX_SNAPSHOT_LINES: usize = 2000;
@@ -43,6 +52,8 @@ pub struct SessionInfo {
     pub session_type: String,
     pub state: String,
     pub presence: String,
+    pub active: bool,
+    pub unread: bool,
 }
 
 impl SessionInfo {
@@ -124,8 +135,12 @@ impl Default for LogStatus {
 pub enum HostEvent {
     Status { running: bool, version: String },
     Sessions(Vec<SessionInfo>),
-    /// 固定订阅的首个串口会话与订阅代次；`None` 表示当前无可订阅串口会话。
+    /// B2：某会话已订阅（`Some`，带代次）；`None` 表示 Host 端点变化，全部订阅已清空。
     Subscription { session_id: Option<String>, generation: u64 },
+    /// B2：某会话已取消订阅（关闭/不再在列表中）。
+    Unsubscribed { session_id: String },
+    /// B2：会话控制动作失败（不把 Host 判为断开）。
+    ActionError(String),
     /// 日志流状态（连接/重连、忽略帧、重复/缺口、snapshot 截断、队列溢出）。
     LogState {
         session_id: String,
@@ -148,15 +163,135 @@ pub enum HostEvent {
     Error(String),
 }
 
-/// 后台启动只读接入；数据通过有界 `tx` 回传，每次回传后 `waker` 唤醒 UI。
-pub fn spawn(discovery: Option<String>, tx: SyncSender<HostEvent>, waker: Waker) {
-    thread::spawn(move || run(DiscoverySource::Legacy { explicit: discovery }, tx, waker));
+/// B2：会话控制命令。只允许会话模型动作；串口/SSH 写动作仍不在白名单。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostCommand {
+    Activate(Option<String>),
+    Rename { session_id: String, name: String },
+    Close { session_id: String },
+    Retry { session_id: String },
 }
 
-/// B1：生产入口的生命周期模块已经把 discovery 解析/校验完（hello + /health + 发现文件），
-/// 这里直接用固定地址连只读数据面；不再要求 `SKYLIGHT_HOME`/隔离标记。
-pub(crate) fn spawn_resolved(url: String, token: String, tx: SyncSender<HostEvent>, waker: Waker) {
-    thread::spawn(move || run(DiscoverySource::Fixed(Discovery { url, token }), tx, waker));
+#[derive(Clone, Debug)]
+struct Endpoint {
+    host: String,
+    port: u16,
+    token: String,
+}
+
+type SharedEndpoint = Arc<Mutex<Option<Endpoint>>>;
+
+/// 后台启动 Host 数据面（含多会话订阅与会话控制命令）；数据通过有界 `tx` 回传。
+pub fn spawn(
+    discovery: Option<String>,
+    tx: SyncSender<HostEvent>,
+    waker: Waker,
+    commands: Receiver<HostCommand>,
+) {
+    spawn_with_commands(DiscoverySource::Legacy { explicit: discovery }, tx, waker, Some(commands));
+}
+
+/// B1/B2：生产入口的生命周期模块已经把 discovery 解析/校验完（hello + /health + 发现文件），
+/// 这里直接用固定地址连数据面；不再要求 `SKYLIGHT_HOME`/隔离标记。
+pub(crate) fn spawn_resolved(
+    url: String,
+    token: String,
+    tx: SyncSender<HostEvent>,
+    waker: Waker,
+    commands: Receiver<HostCommand>,
+) {
+    spawn_with_commands(
+        DiscoverySource::Fixed(Discovery { url, token }),
+        tx,
+        waker,
+        Some(commands),
+    );
+}
+
+fn spawn_with_commands(
+    source: DiscoverySource,
+    tx: SyncSender<HostEvent>,
+    waker: Waker,
+    commands: Option<Receiver<HostCommand>>,
+) {
+    let endpoint: SharedEndpoint = Arc::new(Mutex::new(None));
+    let worker_endpoint = Arc::clone(&endpoint);
+    let run_tx = tx.clone();
+    let run_waker = waker.clone();
+    thread::spawn(move || run(source, run_tx, run_waker, worker_endpoint));
+    if let Some(receiver) = commands {
+        thread::spawn(move || run_commands(receiver, endpoint, tx, waker));
+    }
+}
+
+fn run_commands(
+    commands: Receiver<HostCommand>,
+    endpoint: SharedEndpoint,
+    tx: SyncSender<HostEvent>,
+    waker: Waker,
+) {
+    while let Ok(command) = commands.recv() {
+        let current = endpoint.lock().ok().and_then(|guard| guard.clone());
+        let Some(ep) = current else {
+            send_main(&tx, HostEvent::ActionError("Host 尚未就绪".to_string()));
+            (waker)();
+            continue;
+        };
+        let outcome = run_one_command(&ep, command);
+        match outcome {
+            Ok(()) => {
+                if let Ok(sessions) = fetch_sessions(&ep.host, ep.port, &ep.token) {
+                    send_main(&tx, HostEvent::Sessions(sessions));
+                }
+            }
+            Err(error) => send_main(&tx, HostEvent::ActionError(error)),
+        }
+        (waker)();
+    }
+}
+
+fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
+    match command {
+        HostCommand::Activate(target) => {
+            let params = match target {
+                Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
+                None => "{\"sessionId\":null}".to_string(),
+            };
+            rpc(&ep.host, ep.port, &ep.token, "sessions.activate", &params).map(|_| ())
+        }
+        HostCommand::Rename { session_id, name } => {
+            let params = format!(
+                "{{\"sessionId\":\"{}\",\"name\":\"{}\"}}",
+                json_escape(&session_id),
+                json_escape(&name)
+            );
+            rpc(&ep.host, ep.port, &ep.token, "sessions.rename", &params).map(|_| ())
+        }
+        HostCommand::Close { session_id } => {
+            let params = format!("{{\"sessionId\":\"{}\"}}", json_escape(&session_id));
+            rpc(&ep.host, ep.port, &ep.token, "sessions.close", &params).map(|_| ())
+        }
+        HostCommand::Retry { session_id } => {
+            let params = format!("{{\"sessionId\":\"{}\"}}", json_escape(&session_id));
+            rpc(&ep.host, ep.port, &ep.token, "sessions.retry", &params).map(|_| ())
+        }
+    }
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// discovery 来源：旧的隔离只读路径每次重读文件；生产入口用生命周期层给的一份固定结果。
@@ -200,24 +335,26 @@ fn send_main(tx: &SyncSender<HostEvent>, event: HostEvent) {
     let _ = tx.send(event);
 }
 
-fn run(source: DiscoverySource, tx: SyncSender<HostEvent>, waker: Waker) {
+fn run(
+    source: DiscoverySource,
+    tx: SyncSender<HostEvent>,
+    waker: Waker,
+    shared_endpoint: SharedEndpoint,
+) {
     let mut last_error = String::new();
-    let active = Arc::new(AtomicU64::new(0));
     let mut next_generation = 0u64;
-    let mut subscription: Option<(u64, String)> = None;
+    let mut subscriptions: HashMap<String, (u64, Arc<AtomicU64>)> = HashMap::new();
     let mut last_endpoint: Option<(String, u16, String)> = None;
     loop {
         let discovered = match source.load() {
             Ok(value) => value,
             Err(error) => {
-                if let Some((_, _)) = subscription.take() {
-                    active.store(0, Ordering::SeqCst);
-                    next_generation += 1;
-                    send_main(
-                        &tx,
-                        HostEvent::Subscription { session_id: None, generation: next_generation },
-                    );
+                if !subscriptions.is_empty() {
+                    cancel_all_subscriptions(&mut subscriptions, &mut next_generation, &tx);
                     last_endpoint = None;
+                    if let Ok(mut guard) = shared_endpoint.lock() {
+                        *guard = None;
+                    }
                 }
                 if error != last_error {
                     send_main(&tx, HostEvent::Error(error.clone()));
@@ -238,17 +375,18 @@ fn run(source: DiscoverySource, tx: SyncSender<HostEvent>, waker: Waker) {
         };
         let endpoint = (host.clone(), port, discovered.token.clone());
         if last_endpoint.as_ref() != Some(&endpoint) {
-            if last_endpoint.is_some() || subscription.is_some() {
-                active.store(0, Ordering::SeqCst);
-                next_generation += 1;
-                send_main(
-                    &tx,
-                    HostEvent::Subscription { session_id: None, generation: next_generation },
-                );
-                subscription = None;
+            if last_endpoint.is_some() || !subscriptions.is_empty() {
+                cancel_all_subscriptions(&mut subscriptions, &mut next_generation, &tx);
                 (waker)();
             }
             last_endpoint = Some(endpoint);
+        }
+        if let Ok(mut guard) = shared_endpoint.lock() {
+            *guard = Some(Endpoint {
+                host: host.clone(),
+                port,
+                token: discovered.token.clone(),
+            });
         }
         if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
             let (running, version) = project_host_status(&value);
@@ -258,10 +396,9 @@ fn run(source: DiscoverySource, tx: SyncSender<HostEvent>, waker: Waker) {
         match fetch_sessions(&host, port, &discovered.token) {
             Ok(sessions) => {
                 send_main(&tx, HostEvent::Sessions(sessions.clone()));
-                maybe_subscribe(
-                    &mut subscription,
+                reconcile_subscriptions(
+                    &mut subscriptions,
                     &mut next_generation,
-                    &active,
                     &sessions,
                     &host,
                     port,
@@ -279,7 +416,7 @@ fn run(source: DiscoverySource, tx: SyncSender<HostEvent>, waker: Waker) {
                 }
             }
         }
-        // /events：首帧 sessions.reset；之后任何 session/host 事件都重新拉一次只读快照。
+        // /events：首帧 sessions.reset；之后任何 session/host 事件都重新拉一次快照并核对订阅。
         loop {
             let path = format!("/events?token={}", percent(&discovered.token));
             let mut stream = match ws_connect(&host, port, &path) {
@@ -307,10 +444,9 @@ fn run(source: DiscoverySource, tx: SyncSender<HostEvent>, waker: Waker) {
                 match fetch_sessions(&host, port, &discovered.token) {
                     Ok(sessions) => {
                         send_main(&tx, HostEvent::Sessions(sessions.clone()));
-                        maybe_subscribe(
-                            &mut subscription,
+                        reconcile_subscriptions(
+                            &mut subscriptions,
                             &mut next_generation,
-                            &active,
                             &sessions,
                             &host,
                             port,
@@ -333,32 +469,49 @@ fn run(source: DiscoverySource, tx: SyncSender<HostEvent>, waker: Waker) {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SubscriptionPlan {
-    Keep,
-    Subscribe(String),
-    Unsubscribe,
-}
-
-/// 固定订阅列表里第一个串口会话；列表变化（关闭/重建/出现新首串口）时给出新计划。
-fn plan_subscription(current: Option<&str>, sessions: &[SessionInfo]) -> SubscriptionPlan {
-    let target = sessions
-        .iter()
-        .find(|session| session.session_type == "serial")
-        .map(|session| session.id.as_str());
-    match (current, target) {
-        (Some(cur), Some(next)) if cur == next => SubscriptionPlan::Keep,
-        (None, None) => SubscriptionPlan::Keep,
-        (_, Some(next)) => SubscriptionPlan::Subscribe(next.to_string()),
-        (_, None) => SubscriptionPlan::Unsubscribe,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn maybe_subscribe(
-    subscription: &mut Option<(u64, String)>,
+fn cancel_all_subscriptions(
+    subscriptions: &mut HashMap<String, (u64, Arc<AtomicU64>)>,
     next_generation: &mut u64,
-    active: &Arc<AtomicU64>,
+    tx: &SyncSender<HostEvent>,
+) {
+    for (_, (_, active)) in subscriptions.drain() {
+        active.store(0, Ordering::SeqCst);
+    }
+    *next_generation += 1;
+    send_main(
+        tx,
+        HostEvent::Subscription {
+            session_id: None,
+            generation: *next_generation,
+        },
+    );
+}
+
+/// B2：订阅集合的纯计划（便于单测）：返回 (要新增订阅的串口 id, 要取消的旧 id)。
+fn plan_subscriptions(subscribed: &[String], sessions: &[SessionInfo]) -> (Vec<String>, Vec<String>) {
+    let desired: Vec<String> = sessions
+        .iter()
+        .filter(|session| session.session_type == "serial")
+        .map(|session| session.id.clone())
+        .collect();
+    let subscribe = desired
+        .iter()
+        .filter(|id| !subscribed.iter().any(|current| current == *id))
+        .cloned()
+        .collect();
+    let unsubscribe = subscribed
+        .iter()
+        .filter(|id| !desired.iter().any(|next| next == *id))
+        .cloned()
+        .collect();
+    (subscribe, unsubscribe)
+}
+
+/// B2：所有串口会话都订阅日志流（多会话同时订阅）；SSH 日志/终端流归 B4。
+#[allow(clippy::too_many_arguments)]
+fn reconcile_subscriptions(
+    subscriptions: &mut HashMap<String, (u64, Arc<AtomicU64>)>,
+    next_generation: &mut u64,
     sessions: &[SessionInfo],
     host: &str,
     port: u16,
@@ -366,45 +519,36 @@ fn maybe_subscribe(
     tx: &SyncSender<HostEvent>,
     waker: &Waker,
 ) {
-    let current = subscription.as_ref().map(|(_, id)| id.as_str());
-    match plan_subscription(current, sessions) {
-        SubscriptionPlan::Keep => return,
-        SubscriptionPlan::Unsubscribe => {
+    let current: Vec<String> = subscriptions.keys().cloned().collect();
+    let (subscribe, unsubscribe) = plan_subscriptions(&current, sessions);
+    for session_id in unsubscribe {
+        if let Some((_, active)) = subscriptions.remove(&session_id) {
             active.store(0, Ordering::SeqCst);
-            *next_generation += 1;
-            send_main(
-                tx,
-                HostEvent::Subscription {
-                    session_id: None,
-                    generation: *next_generation,
-                },
-            );
-            *subscription = None;
+            send_main(tx, HostEvent::Unsubscribed { session_id });
         }
-        SubscriptionPlan::Subscribe(session_id) => {
-            active.store(0, Ordering::SeqCst);
-            *next_generation += 1;
-            let generation = *next_generation;
-            active.store(generation, Ordering::SeqCst);
-            send_main(
-                tx,
-                HostEvent::Subscription {
-                    session_id: Some(session_id.clone()),
-                    generation,
-                },
-            );
-            start_log(
-                host.to_string(),
-                port,
-                token.to_string(),
-                session_id.clone(),
+    }
+    for session_id in subscribe {
+        *next_generation += 1;
+        let generation = *next_generation;
+        let active = Arc::new(AtomicU64::new(generation));
+        send_main(
+            tx,
+            HostEvent::Subscription {
+                session_id: Some(session_id.clone()),
                 generation,
-                active.clone(),
-                tx.clone(),
-                waker.clone(),
-            );
-            *subscription = Some((generation, session_id));
-        }
+            },
+        );
+        start_log(
+            host.to_string(),
+            port,
+            token.to_string(),
+            session_id.clone(),
+            generation,
+            active.clone(),
+            tx.clone(),
+            waker.clone(),
+        );
+        subscriptions.insert(session_id, (generation, active));
     }
 }
 
@@ -861,6 +1005,8 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
             session_type: row.get("sessionType").and_then(Json::as_str).unwrap_or("").to_string(),
             state: row.get("state").and_then(Json::as_str).unwrap_or("").to_string(),
             presence: row.get("presence").and_then(Json::as_str).unwrap_or("").to_string(),
+            active: row.get("active").and_then(Json::as_bool).unwrap_or(false),
+            unread: row.get("unread").and_then(Json::as_bool).unwrap_or(false),
         })
         .filter(|session| !session.id.is_empty())
         .collect())
@@ -1573,8 +1719,26 @@ impl Parser<'_> {
 mod readonly_guard {
     use super::ALLOWED_RPC_ACTIONS;
 
-    /// 评审口径的动作白名单：只有两条只读查询。改动这里 = 改只读边界，必须重新评审。
-    const EXPECTED_RPC_ACTIONS: &[&str] = &["host.status", "sessions.list"];
+    /// B2 评审口径：Host 查询 + 会话模型控制（activate/rename/close/retry）。
+    /// 串口/SSH 写动作与 host.shutdown/host.restart 仍禁止；改动这里必须重新评审。
+    const EXPECTED_RPC_ACTIONS: &[&str] = &[
+        "host.status",
+        "sessions.list",
+        "sessions.get",
+        "sessions.activate",
+        "sessions.rename",
+        "sessions.close",
+        "sessions.retry",
+    ];
+    /// host_source.rs 里静态出现的 rpc 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
+    const EXPECTED_CALL_SITES: &[&str] = &[
+        "host.status",
+        "sessions.list",
+        "sessions.activate",
+        "sessions.rename",
+        "sessions.close",
+        "sessions.retry",
+    ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
     const FORBIDDEN_TOKENS: &[&str] = &[
@@ -1584,8 +1748,6 @@ mod readonly_guard {
         "serial.reset",
         "serial.setsignals",
         "sessions.open",
-        "sessions.close",
-        "sessions.activate",
         "host.shutdown",
         "host.restart",
         "ssh.open",
@@ -1737,21 +1899,22 @@ mod readonly_guard {
     }
 
     #[test]
-    fn whitelist_is_exactly_two_readonly_actions() {
-        assert_eq!(ALLOWED_RPC_ACTIONS, EXPECTED_RPC_ACTIONS, "只读白名单被改动：新增动作必须重新评审");
+    fn whitelist_is_exactly_b2_session_actions() {
+        assert_eq!(ALLOWED_RPC_ACTIONS, EXPECTED_RPC_ACTIONS, "动作白名单被改动：新增动作必须重新评审");
     }
 
     #[test]
-    fn rpc_call_sites_stay_readonly() {
+    fn rpc_call_sites_stay_in_b2_whitelist() {
         let mut actions = rpc_call_actions(production_source());
         actions.sort();
         actions.dedup();
-        let expected: Vec<String> = EXPECTED_RPC_ACTIONS.iter().map(|action| action.to_string()).collect();
+        let mut expected: Vec<String> = EXPECTED_CALL_SITES.iter().map(|action| action.to_string()).collect();
+        expected.sort();
         assert_eq!(actions, expected, "host_source.rs 的 rpc 调用出现白名单之外/无法静态判定的动作");
     }
 
     #[test]
-    fn production_source_has_no_write_tokens() {
+    fn production_source_has_no_data_plane_write_tokens() {
         let source = production_source().to_ascii_lowercase();
         for token in FORBIDDEN_TOKENS {
             assert!(!source.contains(*token), "只读守卫：生产代码出现写动作 {token}");
@@ -1759,7 +1922,7 @@ mod readonly_guard {
     }
 
     #[test]
-    fn rpc_rejects_write_action_before_network() {
+    fn rpc_rejects_serial_write_before_network() {
         // 端口取一个刚释放的本地端口：守卫若失效，错误会是“连接 Host 失败”，断言随即变红。
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local addr").port();
@@ -2152,6 +2315,8 @@ mod r1_review_fixes {
             session_type: kind.to_string(),
             state: "open".to_string(),
             presence: "online".to_string(),
+            active: false,
+            unread: false,
         }
     }
 
@@ -2164,27 +2329,33 @@ mod r1_review_fixes {
         let ssh = session("S", "ssh");
         let list = vec![ssh.clone(), a.clone(), b.clone()];
 
-        let mut plan = plan_subscription(None, &list);
-        assert_eq!(plan, SubscriptionPlan::Subscribe("A".to_string()));
-        trace.push("A/B/SSH: 首个串口=A（跳过 SSH，固定订阅 A）".to_string());
-        plan = plan_subscription(Some("A"), &list);
-        assert_eq!(plan, SubscriptionPlan::Keep);
-        trace.push("点击/刷新 B/SSH: 仍订阅 A，不换源".to_string());
+        let (subscribe, unsubscribe) = plan_subscriptions(&[], &list);
+        assert_eq!(subscribe, vec!["A".to_string(), "B".to_string()]);
+        assert!(unsubscribe.is_empty());
+        trace.push("A/B/SSH: 串口 A、B 同时订阅（SSH 不订阅）".to_string());
 
-        // A 关闭：B 成为首个串口 → 新订阅（代次递增在 maybe_subscribe 里）
+        let current = vec!["A".to_string(), "B".to_string()];
+        let (subscribe, unsubscribe) = plan_subscriptions(&current, &list);
+        assert!(subscribe.is_empty() && unsubscribe.is_empty());
+        trace.push("点击/刷新 B/SSH: 订阅集合不变".to_string());
+
+        // A 关闭：B 保持订阅，只取消 A
         let closed = vec![ssh.clone(), b.clone()];
-        plan = plan_subscription(Some("A"), &closed);
-        assert_eq!(plan, SubscriptionPlan::Subscribe("B".to_string()));
-        trace.push("A 关闭: 切到首个串口 B 并提升代次（旧 A 事件被丢弃）".to_string());
+        let (subscribe, unsubscribe) = plan_subscriptions(&current, &closed);
+        assert!(subscribe.is_empty());
+        assert_eq!(unsubscribe, vec!["A".to_string()]);
+        trace.push("A 关闭: 只取消 A，B 保持订阅（旧 A 事件按代次丢弃）".to_string());
 
-        // 全部串口关闭 → 未订阅
-        plan = plan_subscription(Some("B"), &[ssh.clone()]);
-        assert_eq!(plan, SubscriptionPlan::Unsubscribe);
-        trace.push("串口全关: 未订阅，清空日志".to_string());
+        // 全部串口关闭 → 取消 B
+        let (subscribe, unsubscribe) = plan_subscriptions(&["B".to_string()], &[ssh.clone()]);
+        assert!(subscribe.is_empty());
+        assert_eq!(unsubscribe, vec!["B".to_string()]);
+        trace.push("串口全关: 取消全部日志订阅".to_string());
 
-        // A 重建（同 id） → 新订阅，重新 snapshot
-        plan = plan_subscription(None, &[ssh.clone(), a.clone()]);
-        assert_eq!(plan, SubscriptionPlan::Subscribe("A".to_string()));
+        // A 重建（同 id） → 新增订阅重新 snapshot
+        let (subscribe, unsubscribe) = plan_subscriptions(&[], &[ssh.clone(), a.clone()]);
+        assert_eq!(subscribe, vec!["A".to_string()]);
+        assert!(unsubscribe.is_empty());
         trace.push("A 重建: 新订阅 + 新代次 + snapshot 重新基线".to_string());
 
         // 流层：断线 → 重连 snapshot；重复/跳号/忽略帧计数
@@ -2226,4 +2397,71 @@ mod r1_review_fixes {
         assert_eq!(project_host_status(&missing), (false, String::new()));
     }
 
+
+    fn capture_command(command: HostCommand) -> (String, Json) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).expect("read");
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buffer[..head_end]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buffer.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let split = buffer.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+            let body = String::from_utf8_lossy(&buffer[split + 4..]).to_string();
+            let reply = "{\"ok\":true,\"value\":{}}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+            body
+        });
+        let endpoint = Endpoint { host: "127.0.0.1".to_string(), port, token: "t".to_string() };
+        run_one_command(&endpoint, command).expect("command ok");
+        let body = handle.join().expect("server thread");
+        let value = parse_json(&body).expect("request json");
+        let action = value.get("action").and_then(Json::as_str).unwrap_or("").to_string();
+        (action, value.get("params").cloned().unwrap_or(Json::Null))
+    }
+
+    #[test]
+    fn b2_commands_send_exact_action_and_escaped_params() {
+        let (action, params) = capture_command(HostCommand::Activate(Some("a\"b".to_string())));
+        assert_eq!(action, "sessions.activate");
+        assert_eq!(params.get("sessionId").and_then(Json::as_str), Some("a\"b"));
+        let (action, params) = capture_command(HostCommand::Activate(None));
+        assert_eq!(action, "sessions.activate");
+        assert!(matches!(params.get("sessionId"), Some(Json::Null)));
+        let (action, params) = capture_command(HostCommand::Rename {
+            session_id: "s1".to_string(),
+            name: "新 \"名\"\n".to_string(),
+        });
+        assert_eq!(action, "sessions.rename");
+        assert_eq!(params.get("name").and_then(Json::as_str), Some("新 \"名\"\n"));
+        let (action, _) = capture_command(HostCommand::Close { session_id: "s2".to_string() });
+        assert_eq!(action, "sessions.close");
+        let (action, _) = capture_command(HostCommand::Retry { session_id: "s3".to_string() });
+        assert_eq!(action, "sessions.retry");
+        assert_eq!(super::json_escape("a\"b\\c\nd\u{1}"), "a\\\"b\\\\c\\nd\\u0001");
+    }
 }

@@ -119,8 +119,17 @@ struct State {
     host_selected: Option<String>,
     host_error: Option<String>,
     host_rx: Option<Receiver<host_source::HostEvent>>,
-    /// 当前固定订阅（首个串口会话）与订阅代次；UI 只接受同源同代次事件。
-    host_subscription: Option<HostSubscription>,
+    /// B2：全部已订阅会话 id → 代次；UI 只接受同源同代次事件。
+    host_subscriptions: std::collections::HashMap<String, u64>,
+    /// B2：已打开的会话 tab（按 Host 打开顺序）与分栏第二会话。
+    host_tabs: Vec<String>,
+    host_split: Option<String>,
+    /// B2：非当前会话的日志缓冲（当前会话用 s.lines 等字段；切换时存取）。
+    host_buffers: std::collections::HashMap<String, SessionBuffer>,
+    /// B2：会话控制命令发送端（activate/rename/close/retry）。
+    host_cmd: Option<std::sync::mpsc::SyncSender<host_source::HostCommand>>,
+    host_action_error: Option<String>,
+    host_rename: Option<(String, TextEdit)>,
     /// 当前日志流连接代次；旧连接事件丢弃。
     host_connection: u64,
     host_status: host_source::LogStatus,
@@ -130,10 +139,42 @@ struct State {
     host_stale_discarded: u64,
 }
 
-#[derive(Clone, Debug)]
-struct HostSubscription {
-    session_id: String,
-    generation: u64,
+/// 单个会话的日志视图状态（切换会话时与 State 的活动字段互换）。
+#[derive(Clone)]
+struct SessionBuffer {
+    lines: std::collections::VecDeque<LogLine>,
+    next_seq: u64,
+    host_connection: u64,
+    host_status: host_source::LogStatus,
+    host_dropped_lines: u64,
+    pending_count: usize,
+    paused: bool,
+    auto_scroll: bool,
+    pin_bottom: bool,
+    pending_bottom: bool,
+    first_visible: usize,
+    last_visible: usize,
+    thumb_top: f32,
+}
+
+impl Default for SessionBuffer {
+    fn default() -> Self {
+        Self {
+            lines: std::collections::VecDeque::new(),
+            next_seq: 1,
+            host_connection: 0,
+            host_status: host_source::LogStatus::default(),
+            host_dropped_lines: 0,
+            pending_count: 0,
+            paused: false,
+            auto_scroll: true,
+            pin_bottom: true,
+            pending_bottom: false,
+            first_visible: 0,
+            last_visible: 0,
+            thumb_top: 13.0,
+        }
+    }
 }
 
 const TOTAL_LINES: usize = 1000;
@@ -227,7 +268,13 @@ impl Default for State {
             host_selected: None,
             host_error: None,
             host_rx: None,
-            host_subscription: None,
+            host_subscriptions: std::collections::HashMap::new(),
+            host_tabs: Vec::new(),
+            host_split: None,
+            host_buffers: std::collections::HashMap::new(),
+            host_cmd: None,
+            host_action_error: None,
+            host_rename: None,
             host_connection: 0,
             host_status: host_source::LogStatus::default(),
             host_dropped_lines: 0,
@@ -666,7 +713,13 @@ mod tests {
         s.auto_scroll = true;
         s.pin_bottom = true;
         s.pending_bottom = false;
-        s.host_subscription = None;
+        s.host_subscriptions.clear();
+        s.host_tabs.clear();
+        s.host_split = None;
+        s.host_buffers.clear();
+        s.host_cmd = None;
+        s.host_action_error = None;
+        s.host_rename = None;
         s.host_connection = 0;
         s.host_status = host_source::LogStatus::default();
         s.host_dropped_lines = 0;
@@ -684,6 +737,8 @@ mod tests {
             session_type: session_type.to_string(),
             state: "open".to_string(),
             presence: "online".to_string(),
+            active: false,
+            unread: false,
         }
     }
 
@@ -694,6 +749,9 @@ mod tests {
     }
 
     fn subscribe(s: &mut State, id: &str, generation: u64) {
+        if !s.host_sessions.iter().any(|session| session.id == id) {
+            s.host_sessions.push(host_si(id, "serial"));
+        }
         apply_host_event(
             s,
             host_source::HostEvent::Subscription {
@@ -768,7 +826,9 @@ mod tests {
                 host_si("B", "serial"),
             ]),
         );
-        assert!(!s.selected, "未订阅时不选任何会话");
+        assert_eq!(s.host_selected.as_deref(), Some("A"), "默认选首个串口会话");
+        assert!(s.selected && s.tab_open);
+        assert_eq!(s.host_tabs, vec!["S".to_string(), "A".to_string(), "B".to_string()]);
         subscribe(&mut s, "A", 1);
         assert_eq!(s.host_selected.as_deref(), Some("A"));
         assert!(s.selected && s.tab_open);
@@ -815,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn unsubscribed_sessions_cannot_be_selected_and_close_rebuild_clears_log() {
+    fn b2_multi_session_buffers_are_isolated_and_restore_on_switch() {
         let mut s = host_state();
         apply_host_event(
             &mut s,
@@ -826,37 +886,103 @@ mod tests {
             ]),
         );
         subscribe(&mut s, "A", 1);
+        subscribe(&mut s, "B", 2);
         log_state(&mut s, "A", 1, 1, status_with(host_source::LogStreamState::Streaming));
+        log_state(&mut s, "B", 2, 1, status_with(host_source::LogStreamState::Streaming));
         log_append(&mut s, "A", 1, 1, vec![(1, "a1".into())]);
-
-        assert!(!select_host_session(&mut s, "B"), "B 不是订阅源，禁止选择");
-        assert!(!select_host_session(&mut s, "S"), "SSH 不是订阅源，禁止选择");
+        log_append(&mut s, "B", 2, 1, vec![(1, "b1".into()), (2, "b2".into())]);
         assert_eq!(s.host_selected.as_deref(), Some("A"));
         assert_eq!(s.lines.len(), 1);
-        assert_eq!(s.lines[0].text.as_str(), "a1");
-        assert!(select_host_session(&mut s, "A"));
+        assert_eq!(s.host_buffers["B"].lines.len(), 2, "非活动会话写入独立缓冲");
 
+        assert!(select_host_session(&mut s, "B"));
+        assert_eq!(s.lines.len(), 2);
+        assert_eq!(s.lines[1].text.as_str(), "b2");
+        log_append(&mut s, "A", 1, 1, vec![(2, "a2".into())]);
+        assert_eq!(s.lines.len(), 2, "活动会话 B 不受 A 事件影响");
+        assert_eq!(s.host_buffers["A"].lines.len(), 2);
+
+        log_append(&mut s, "B", 2, 1, vec![(3, "b3".into())]);
+        assert_eq!(s.lines.len(), 3);
+
+        assert!(select_host_session(&mut s, "A"));
+        assert_eq!(s.lines.len(), 2);
+        assert_eq!(s.lines[1].text.as_str(), "a2");
+
+        assert!(select_host_session(&mut s, "S"), "SSH 会话可作为 tab 选中（终端 B4）");
+        assert!(s.lines.is_empty());
+        assert!(select_host_session(&mut s, "A"));
+        assert_eq!(s.lines.len(), 2);
+    }
+
+    #[test]
+    fn b2_unsubscribed_active_falls_back_and_stale_generation_is_dropped() {
+        let mut s = host_state();
         apply_host_event(
             &mut s,
-            host_source::HostEvent::Subscription {
-                session_id: None,
-                generation: 2,
-            },
+            host_source::HostEvent::Sessions(vec![host_si("A", "serial"), host_si("B", "serial")]),
         );
-        assert!(s.host_subscription.is_none());
-        assert!(s.host_selected.is_none());
-        assert!(!s.selected && !s.tab_open);
-        assert!(s.lines.is_empty());
+        subscribe(&mut s, "A", 1);
+        subscribe(&mut s, "B", 2);
+        log_append(&mut s, "A", 1, 1, vec![(1, "a1".into())]);
+        log_append(&mut s, "B", 2, 1, vec![(1, "b1".into())]);
 
-        log_append(&mut s, "A", 1, 1, vec![(2, "stale".into())]);
-        assert!(s.lines.is_empty());
+        apply_host_event(&mut s, host_source::HostEvent::Unsubscribed { session_id: "A".into() });
+        assert!(!s.host_subscriptions.contains_key("A"));
+        assert_eq!(s.host_selected.as_deref(), Some("B"));
+        assert_eq!(s.lines.len(), 1);
+        assert_eq!(s.lines[0].text.as_str(), "b1");
 
-        subscribe(&mut s, "A", 3);
-        log_state(&mut s, "A", 3, 1, status_with(host_source::LogStreamState::Streaming));
-        log_append(&mut s, "A", 3, 1, vec![(9, "a9".into())]);
+        log_append(&mut s, "A", 1, 1, vec![(2, "stale-a".into())]);
+        assert_eq!(s.host_selected.as_deref(), Some("B"));
+        assert!(s.host_stale_discarded >= 1);
+
+        apply_host_event(&mut s, host_source::HostEvent::Subscription { session_id: None, generation: 3 });
+        assert!(s.host_subscriptions.is_empty());
+        assert!(s.lines.is_empty());
+        subscribe(&mut s, "B", 4);
+        log_state(&mut s, "B", 4, 1, status_with(host_source::LogStreamState::Streaming));
+        log_append(&mut s, "B", 4, 1, vec![(9, "b9".into())]);
         assert_eq!(s.lines.len(), 1);
         assert_eq!(s.lines[0].seq, 9);
+    }
+
+    #[test]
+    fn b2_split_toggle_and_active_follow_host_active_flag() {
+        let mut s = host_state();
+        let mut a = host_si("A", "serial");
+        let mut b = host_si("B", "serial");
+        b.active = true;
+        a.active = false;
+        apply_host_event(&mut s, host_source::HostEvent::Sessions(vec![a.clone(), b.clone()]));
+        assert_eq!(s.host_selected.as_deref(), Some("B"), "Host active 优先作为活动会话");
+        host_toggle_split(&mut s);
+        assert_eq!(s.host_split.as_deref(), Some("A"), "分栏第二会话取另一个 tab");
+        assert!(select_host_session(&mut s, "A"));
+        assert_eq!(s.host_split.as_deref(), Some("B"), "分栏自动对调，保持两屏不同会话");
+        host_toggle_split(&mut s);
+        assert!(s.host_split.is_none());
+
+        // Host 广播 active 切换到 A：自动跟随，并保留旧活动缓冲。
+        subscribe(&mut s, "A", 1);
+        subscribe(&mut s, "B", 2);
+        log_append(&mut s, "B", 2, 1, vec![(1, "b1".into())]);
+        let mut a_active = a;
+        a_active.active = true;
+        let mut b_inactive = b;
+        b_inactive.active = false;
+        apply_host_event(&mut s, host_source::HostEvent::Sessions(vec![a_active, b_inactive]));
         assert_eq!(s.host_selected.as_deref(), Some("A"));
+        assert_eq!(s.host_buffers["B"].lines.len(), 1);
+    }
+
+    #[test]
+    fn b2_action_error_keeps_connection_and_rename_command_validates() {
+        let mut s = host_state();
+        s.host_running = true;
+        apply_host_event(&mut s, host_source::HostEvent::ActionError("session/not-found".into()));
+        assert_eq!(s.host_action_error.as_deref(), Some("session/not-found"));
+        assert!(s.host_running, "动作失败不把 Host 判为断开");
     }
 
     #[test]

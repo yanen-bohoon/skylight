@@ -1,26 +1,28 @@
-//! Host 适配层（R4 Standards 2 拆分）：Host 事件 → UI 状态投影、
-//! 固定订阅选择、日志清空、有界队列批取。行为与拆分前 `main.rs` 完全一致。
-use rune::Waker;
+//! Host 适配层（B2）：全部已订阅会话的日志事件路由、会话 tab/分栏状态、
+//! 会话控制命令（activate/rename/close/retry）与有界队列批取。
+use rune::{TextEdit, Waker};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
 
 use crate::host_lifecycle::{self, HostControl};
-use crate::host_source;
+use crate::host_source::{self, HostCommand, HostEvent, LogStatus, SessionInfo};
 use crate::log_model::LogLine;
-use crate::{HOST_EVENT_QUEUE, HostSubscription, MAX_LINES, State};
+use crate::{HOST_EVENT_QUEUE, MAX_LINES, SessionBuffer, State};
 
 pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     if !s.host_mode {
         return;
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel(HOST_EVENT_QUEUE);
+    let (tx, rx) = sync_channel(HOST_EVENT_QUEUE);
+    let (cmd_tx, cmd_rx) = sync_channel::<HostCommand>(32);
     s.host_rx = Some(rx);
+    s.host_cmd = Some(cmd_tx);
     if s.host_legacy {
         // 旧的隔离只读路径（R1）：要求 SKYLIGHT_HOME/INSTANCE + `.host-isolated.json`，
-        // 保留给定向测试与历史证据；正常入口不走这里。
+        // 保留给定向测试与历史证据；正常入口不走这里。B2 起也接受会话控制命令。
         let discovery = std::env::var("SKYLIGHT_DISCOVERY").ok();
-        host_source::spawn(discovery, tx, waker);
+        host_source::spawn(discovery, tx, waker, cmd_rx);
         return;
     }
     // 生产入口：先解析/拉起/附着 Host（可能耗时），不能阻塞 UI 线程，因此整体放到后台线程。
@@ -32,11 +34,11 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
             // 窗口可能在启动期间关闭：install 返回 false 时它会关掉刚拉起的 Host，
             // 这里不能再起数据面线程（否则会连一个正在退出的 Host）。
             if control.install(session) {
-                host_source::spawn_resolved(discovery.url, discovery.token, tx, waker);
+                host_source::spawn_resolved(discovery.url, discovery.token, tx, waker, cmd_rx);
             }
         }
         Err(error) => {
-            let _ = tx.send(host_source::HostEvent::Error(error));
+            let _ = tx.send(HostEvent::Error(error));
             (waker)();
         }
     });
@@ -50,168 +52,500 @@ pub(crate) fn on_close(s: &mut State) {
     }
 }
 
-pub(crate) fn host_event_is_current(s: &State, session_id: &str, generation: u64, connection: u64) -> bool {
-    let Some(sub) = &s.host_subscription else { return false };
-    if connection == 0 || sub.session_id != session_id || sub.generation != generation {
+pub(crate) fn host_subscribed_to(s: &State, id: &str) -> bool {
+    s.host_subscriptions.contains_key(id)
+}
+
+pub(crate) fn host_session<'a>(s: &'a State, id: &str) -> Option<&'a SessionInfo> {
+    s.host_sessions.iter().find(|session| session.id == id)
+}
+
+fn save_active_buffer(s: &mut State) {
+    let Some(id) = s.host_selected.clone() else {
+        return;
+    };
+    if !s.host_sessions.iter().any(|session| session.id == id) {
+        return;
+    }
+    let buffer = SessionBuffer {
+        lines: std::mem::take(&mut s.lines),
+        next_seq: s.next_seq,
+        host_connection: s.host_connection,
+        host_status: s.host_status.clone(),
+        host_dropped_lines: s.host_dropped_lines,
+        pending_count: s.pending_count,
+        paused: s.paused,
+        auto_scroll: s.auto_scroll,
+        pin_bottom: s.pin_bottom,
+        pending_bottom: s.pending_bottom,
+        first_visible: s.first_visible,
+        last_visible: s.last_visible,
+        thumb_top: s.thumb_top,
+    };
+    s.host_buffers.insert(id, buffer);
+}
+
+fn load_active_buffer(s: &mut State, id: &str) {
+    let buffer = s.host_buffers.remove(id).unwrap_or_default();
+    s.lines = buffer.lines;
+    s.next_seq = buffer.next_seq;
+    s.host_connection = buffer.host_connection;
+    s.host_status = buffer.host_status;
+    s.host_dropped_lines = buffer.host_dropped_lines;
+    s.pending_count = buffer.pending_count;
+    s.paused = buffer.paused;
+    s.auto_scroll = buffer.auto_scroll;
+    s.pin_bottom = buffer.pin_bottom;
+    s.pending_bottom = buffer.pending_bottom;
+    s.first_visible = buffer.first_visible;
+    s.last_visible = buffer.last_visible;
+    s.thumb_top = buffer.thumb_top;
+    s.log_revision = s.log_revision.wrapping_add(1);
+}
+
+/// 清空当前活动视图（不影响其他会话的缓冲）。
+pub(crate) fn clear_host_log(s: &mut State) {
+    let buffer = SessionBuffer::default();
+    s.lines = buffer.lines;
+    s.next_seq = buffer.next_seq;
+    s.host_connection = buffer.host_connection;
+    s.host_status = buffer.host_status;
+    s.host_dropped_lines = buffer.host_dropped_lines;
+    s.pending_count = buffer.pending_count;
+    s.paused = buffer.paused;
+    s.auto_scroll = buffer.auto_scroll;
+    s.pin_bottom = buffer.pin_bottom;
+    s.pending_bottom = buffer.pending_bottom;
+    s.first_visible = buffer.first_visible;
+    s.last_visible = buffer.last_visible;
+    s.thumb_top = buffer.thumb_top;
+    s.log_revision = s.log_revision.wrapping_add(1);
+}
+
+fn reset_buffer(s: &mut State, id: &str) {
+    if let Some(buffer) = s.host_buffers.get_mut(id) {
+        *buffer = SessionBuffer::default();
+    }
+}
+
+fn send_command(s: &mut State, command: HostCommand) {
+    if let Some(tx) = &s.host_cmd {
+        if tx.try_send(command).is_err() {
+            s.host_action_error = Some("会话命令队列已满或 Host 未就绪".to_string());
+        }
+    } else {
+        s.host_action_error = Some("Host 命令通道未就绪".to_string());
+    }
+}
+
+/// 选择会话（不向 Host 发 activate；事件驱动的自动选择走这里）。
+pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
+    if !s.host_mode {
+        s.host_selected = Some(id.to_string());
+        s.selected = true;
+        s.tab_open = true;
+        return true;
+    }
+    if !s.host_sessions.iter().any(|session| session.id == id) {
         return false;
     }
-    connection >= s.host_connection
-}
-
-pub(crate) fn host_subscribed_to(s: &State, id: &str) -> bool {
-    s.host_subscription
-        .as_ref()
-        .is_some_and(|sub| sub.session_id == id)
-}
-
-pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
-    if s.host_mode && !host_subscribed_to(s, id) {
-        return false;
+    if s.host_selected.as_deref() == Some(id) {
+        s.selected = true;
+        s.tab_open = true;
+        return true;
+    }
+    let previous = s.host_selected.clone();
+    save_active_buffer(s);
+    if let Some(prev) = previous.as_deref() {
+        if s.host_sessions.iter().any(|session| session.id == prev)
+            && !s.host_tabs.iter().any(|tab| tab == prev)
+        {
+            s.host_tabs.push(prev.to_string());
+        }
+    }
+    if !s.host_tabs.iter().any(|tab| tab == id) {
+        s.host_tabs.push(id.to_string());
+    }
+    if s.host_split.as_deref() == Some(id) {
+        s.host_split = previous.filter(|prev| {
+            prev != id && s.host_sessions.iter().any(|session| &session.id == prev)
+        });
     }
     s.host_selected = Some(id.to_string());
+    load_active_buffer(s, id);
     s.selected = true;
     s.tab_open = true;
     true
 }
 
-pub(crate) fn clear_host_log(s: &mut State) {
-    s.lines.clear();
-    s.next_seq = 1;
-    s.host_connection = 0;
-    s.host_status = host_source::LogStatus::default();
-    s.host_dropped_lines = 0;
-    s.pending_count = 0;
+/// 用户点击会话/ tab：选择并向 Host 发 `sessions.activate`（E12 的写入仍走这一条）。
+pub(crate) fn activate_host_session(s: &mut State, id: &str) -> bool {
+    let ok = select_host_session(s, id);
+    if ok && s.host_mode {
+        send_command(s, HostCommand::Activate(Some(id.to_string())));
+    }
+    ok
+}
+
+pub(crate) fn host_close_session(s: &mut State, id: &str) {
+    if s.host_mode {
+        send_command(s, HostCommand::Close { session_id: id.to_string() });
+    }
+}
+
+pub(crate) fn host_retry_session(s: &mut State, id: &str) {
+    if s.host_mode {
+        send_command(s, HostCommand::Retry { session_id: id.to_string() });
+    }
+}
+
+pub(crate) fn host_open_rename(s: &mut State) {
+    let Some(id) = s.host_selected.clone() else { return };
+    let Some(session) = host_session(s, &id) else { return };
+    let name = session.name.clone();
+    s.host_rename = Some((id, TextEdit::new(name)));
+}
+
+pub(crate) fn host_submit_rename(s: &mut State) {
+    let Some((id, edit)) = s.host_rename.take() else { return };
+    let name = edit.text.trim().to_string();
+    if name.is_empty() {
+        s.host_action_error = Some("改名后的名字不能为空".to_string());
+        return;
+    }
+    if name.chars().count() > 40 {
+        s.host_action_error = Some("改名后的名字必须是 1–40 个字符".to_string());
+        return;
+    }
+    send_command(s, HostCommand::Rename { session_id: id, name });
+}
+
+pub(crate) fn host_cancel_rename(s: &mut State) {
+    s.host_rename = None;
+}
+
+pub(crate) fn host_toggle_split(s: &mut State) {
+    if !s.host_mode {
+        return;
+    }
+    if s.host_split.is_some() {
+        s.host_split = None;
+        return;
+    }
+    let active = s.host_selected.as_deref();
+    let other = s
+        .host_tabs
+        .iter()
+        .find(|id| Some(id.as_str()) != active && s.host_sessions.iter().any(|session| &session.id == *id))
+        .cloned();
+    s.host_split = other;
+}
+
+/// 分栏第一屏只能有一个会话：如果分栏目标变成活动会话，自动换成另一个 tab。
+fn normalize_split(s: &mut State) {
+    let active = s.host_selected.clone();
+    let needs_new = match &s.host_split {
+        Some(id) => {
+            Some(id) != active.as_ref()
+                && s.host_sessions.iter().any(|session| &session.id == id)
+                && s.host_tabs.iter().any(|tab| tab == id)
+        }
+        None => return,
+    };
+    if needs_new {
+        return;
+    }
+    let replacement = s
+        .host_tabs
+        .iter()
+        .find(|id| Some(*id) != active.as_ref() && s.host_sessions.iter().any(|session| &session.id == *id))
+        .cloned();
+    s.host_split = replacement;
+}
+
+fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
+    let previous = s.host_selected.clone();
+    s.host_sessions = list;
+    let ids: Vec<String> = s.host_sessions.iter().map(|session| session.id.clone()).collect();
+    s.host_tabs.retain(|id| ids.contains(id));
+    for id in &ids {
+        if !s.host_tabs.contains(id) {
+            s.host_tabs.push(id.clone());
+        }
+    }
+    s.host_buffers.retain(|id, _| ids.contains(id));
+    s.host_action_error = None;
+
+    let host_active = s
+        .host_sessions
+        .iter()
+        .find(|session| session.active)
+        .map(|session| session.id.clone());
+    let previous_present = previous.as_ref().is_some_and(|id| ids.contains(id));
+    let desired = if previous_present {
+        previous.clone()
+    } else {
+        host_active
+            .or_else(|| {
+                s.host_sessions
+                    .iter()
+                    .find(|session| session.session_type == "serial")
+                    .map(|session| session.id.clone())
+            })
+            .or_else(|| ids.first().cloned())
+    };
+    match desired {
+        Some(id) => {
+            if previous.as_deref() != Some(id.as_str()) {
+                if previous_present {
+                    save_active_buffer(s);
+                    if let Some(prev) = previous.as_deref() {
+                        if !s.host_tabs.iter().any(|tab| tab == prev) {
+                            s.host_tabs.push(prev.to_string());
+                        }
+                    }
+                } else {
+                    clear_host_log(s);
+                }
+                s.host_selected = Some(id.clone());
+                load_active_buffer(s, &id);
+            }
+            s.selected = true;
+            s.tab_open = true;
+        }
+        None => {
+            clear_host_log(s);
+            s.host_selected = None;
+            s.selected = false;
+            s.tab_open = false;
+        }
+    }
+    normalize_split(s);
+}
+
+fn event_generation_ok(s: &State, session_id: &str, generation: u64) -> bool {
+    s.host_subscriptions.get(session_id).copied() == Some(generation)
+}
+
+fn apply_buffer_log_state(s: &mut State, id: &str, connection: u64, status: LogStatus) {
+    let buffer = s.host_buffers.entry(id.to_string()).or_default();
+    buffer.host_connection = connection;
+    buffer.host_status = status;
+}
+
+fn apply_buffer_log_reset(s: &mut State, id: &str, connection: u64, lines: Vec<(u64, String)>) {
+    let buffer = s.host_buffers.entry(id.to_string()).or_default();
+    buffer.host_connection = connection;
+    let next_seq = lines.iter().fold(1u64, |acc, (seq, _)| acc.max(seq.saturating_add(1)));
+    let trimmed = lines.len().saturating_sub(MAX_LINES);
+    buffer.host_dropped_lines += trimmed as u64;
+    buffer.lines = lines
+        .into_iter()
+        .skip(trimmed)
+        .map(|(seq, text)| LogLine::new(seq, text))
+        .collect();
+    buffer.next_seq = next_seq;
+    buffer.pending_count = if buffer.paused { buffer.lines.len() } else { 0 };
     s.log_revision = s.log_revision.wrapping_add(1);
 }
 
-pub(crate) fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
+fn apply_buffer_log_append(s: &mut State, id: &str, connection: u64, lines: Vec<(u64, String)>) {
+    let buffer = s.host_buffers.entry(id.to_string()).or_default();
+    buffer.host_connection = connection;
+    let added = lines.len();
+    for (seq, text) in lines {
+        buffer.next_seq = buffer.next_seq.max(seq.saturating_add(1));
+        buffer.lines.push_back(LogLine::new(seq, text));
+    }
+    if buffer.lines.len() > MAX_LINES {
+        let excess = buffer.lines.len() - MAX_LINES;
+        buffer.lines.drain(0..excess);
+        buffer.host_dropped_lines += excess as u64;
+    }
+    if buffer.paused {
+        buffer.pending_count = buffer.pending_count.saturating_add(added).min(MAX_LINES);
+    }
+    s.log_revision = s.log_revision.wrapping_add(1);
+}
+
+fn apply_log_state(s: &mut State, session_id: &str, generation: u64, connection: u64, status: LogStatus) {
+    if !event_generation_ok(s, session_id, generation) || connection == 0 {
+        s.host_stale_discarded += 1;
+        return;
+    }
+    if s.host_selected.as_deref() == Some(session_id) {
+        if connection < s.host_connection {
+            s.host_stale_discarded += 1;
+            return;
+        }
+        s.host_connection = connection;
+        s.host_status = status;
+    } else {
+        let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);
+        if connection < current {
+            s.host_stale_discarded += 1;
+            return;
+        }
+        apply_buffer_log_state(s, session_id, connection, status);
+    }
+}
+
+fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection: u64, lines: Vec<(u64, String)>) {
+    if !event_generation_ok(s, session_id, generation) || connection == 0 {
+        s.host_stale_discarded += 1;
+        return;
+    }
+    if s.host_selected.as_deref() == Some(session_id) {
+        if connection < s.host_connection {
+            s.host_stale_discarded += 1;
+            return;
+        }
+        s.host_connection = connection;
+        let next_seq = lines.iter().fold(1u64, |acc, (seq, _)| acc.max(seq.saturating_add(1)));
+        let trimmed = lines.len().saturating_sub(MAX_LINES);
+        s.host_dropped_lines += trimmed as u64;
+        s.lines = lines
+            .into_iter()
+            .skip(trimmed)
+            .map(|(seq, text)| LogLine::new(seq, text))
+            .collect();
+        s.next_seq = next_seq;
+        s.pending_count = if s.paused { s.lines.len() } else { 0 };
+        s.log_revision = s.log_revision.wrapping_add(1);
+        let following = s.auto_scroll && s.pin_bottom;
+        if following {
+            s.pin_bottom = true;
+            s.pending_bottom = true;
+            s.auto_scroll = true;
+            s.first_visible = 0;
+            s.last_visible = s.lines.len();
+            s.thumb_top = 13.0;
+        }
+    } else {
+        let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);
+        if connection < current {
+            s.host_stale_discarded += 1;
+            return;
+        }
+        apply_buffer_log_reset(s, session_id, connection, lines);
+    }
+}
+
+fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection: u64, lines: Vec<(u64, String)>) {
+    if !event_generation_ok(s, session_id, generation) || connection == 0 {
+        s.host_stale_discarded += 1;
+        return;
+    }
+    if s.host_selected.as_deref() == Some(session_id) {
+        if connection < s.host_connection {
+            s.host_stale_discarded += 1;
+            return;
+        }
+        s.host_connection = connection;
+        let added = lines.len();
+        for (seq, text) in lines {
+            s.next_seq = s.next_seq.max(seq.saturating_add(1));
+            s.lines.push_back(LogLine::new(seq, text));
+        }
+        if s.lines.len() > MAX_LINES {
+            let excess = s.lines.len() - MAX_LINES;
+            s.lines.drain(0..excess);
+            s.host_dropped_lines += excess as u64;
+        }
+        if s.paused {
+            s.pending_count = s.pending_count.saturating_add(added).min(MAX_LINES);
+        }
+        s.log_revision = s.log_revision.wrapping_add(1);
+    } else {
+        let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);
+        if connection < current {
+            s.host_stale_discarded += 1;
+            return;
+        }
+        apply_buffer_log_append(s, session_id, connection, lines);
+    }
+}
+
+pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
     match event {
-        host_source::HostEvent::Status { running, version } => {
+        HostEvent::Status { running, version } => {
             s.host_running = running;
             s.host_version = version;
             if running {
                 s.host_error = None;
             }
         }
-        host_source::HostEvent::Sessions(list) => {
-            let subscribed = s.host_subscription.as_ref().map(|sub| sub.session_id.clone());
-            s.host_sessions = list;
-            match subscribed {
-                Some(id) => {
-                    s.host_selected = Some(id);
-                    s.selected = true;
-                    s.tab_open = true;
+        HostEvent::Sessions(list) => apply_sessions(s, list),
+        HostEvent::Subscription { session_id, generation } => match session_id {
+            Some(id) => {
+                if s.host_subscriptions.get(&id).copied() == Some(generation) {
+                    return;
                 }
-                None => {
+                s.host_subscriptions.insert(id.clone(), generation);
+                if s.host_selected.as_deref() == Some(id.as_str()) {
+                    clear_host_log(s);
+                } else {
+                    reset_buffer(s, &id);
+                }
+                if s.host_selected.is_none() && s.host_sessions.iter().any(|session| session.id == id) {
+                    select_host_session(s, &id);
+                }
+            }
+            None => {
+                s.host_subscriptions.clear();
+                s.host_buffers.clear();
+                clear_host_log(s);
+                let active_present = s
+                    .host_selected
+                    .as_ref()
+                    .is_some_and(|id| s.host_sessions.iter().any(|session| &session.id == id));
+                if !active_present {
                     s.host_selected = None;
                     s.selected = false;
                     s.tab_open = false;
                 }
             }
-        }
-        host_source::HostEvent::Subscription {
-            session_id,
-            generation,
-        } => match session_id {
-            Some(id) => {
-                let same = s
-                    .host_subscription
-                    .as_ref()
-                    .is_some_and(|sub| sub.session_id == id && sub.generation == generation);
-                if !same {
-                    s.host_subscription = Some(HostSubscription {
-                        session_id: id.clone(),
-                        generation,
-                    });
-                    s.host_selected = Some(id);
-                    s.selected = true;
-                    s.tab_open = true;
-                    clear_host_log(s);
+        },
+        HostEvent::Unsubscribed { session_id } => {
+            s.host_subscriptions.remove(&session_id);
+            s.host_buffers.remove(&session_id);
+            s.host_tabs.retain(|id| id != &session_id);
+            if s.host_split.as_deref() == Some(session_id.as_str()) {
+                s.host_split = None;
+            }
+            if s.host_selected.as_deref() == Some(session_id.as_str()) {
+                clear_host_log(s);
+                let next = s
+                    .host_tabs
+                    .iter()
+                    .find(|id| s.host_sessions.iter().any(|session| &session.id == *id))
+                    .cloned();
+                s.host_selected = None;
+                match next {
+                    Some(id) => {
+                        select_host_session(s, &id);
+                    }
+                    None => {
+                        s.selected = false;
+                        s.tab_open = false;
+                    }
                 }
             }
-            None => {
-                s.host_subscription = None;
-                s.host_selected = None;
-                s.selected = false;
-                s.tab_open = false;
-                clear_host_log(s);
-            }
-        },
-        host_source::HostEvent::LogState {
-            session_id,
-            generation,
-            connection,
-            status,
-        } => {
-            if !host_event_is_current(s, &session_id, generation, connection) {
-                s.host_stale_discarded += 1;
-                return;
-            }
-            s.host_connection = connection;
-            s.host_status = status;
+            normalize_split(s);
         }
-        host_source::HostEvent::LogReset {
-            session_id,
-            generation,
-            connection,
-            lines,
-        } => {
-            if !host_event_is_current(s, &session_id, generation, connection) {
-                s.host_stale_discarded += 1;
-                return;
-            }
-            s.host_connection = connection;
-            let next_seq = lines
-                .iter()
-                .fold(1u64, |acc, (seq, _)| acc.max(seq.saturating_add(1)));
-            let trimmed = lines.len().saturating_sub(MAX_LINES);
-            s.host_dropped_lines += trimmed as u64;
-            s.lines = lines
-                .into_iter()
-                .skip(trimmed)
-                .map(|(seq, text)| LogLine::new(seq, text))
-                .collect();
-            s.next_seq = next_seq;
-            s.pending_count = if s.paused { s.lines.len() } else { 0 };
-            s.log_revision = s.log_revision.wrapping_add(1);
-            // snapshot 不打断查看：只有跟随态（auto_scroll 且 pin_bottom）才吸底。
-            let following = s.auto_scroll && s.pin_bottom;
-            if following {
-                s.pin_bottom = true;
-                s.pending_bottom = true;
-                s.auto_scroll = true;
-                s.first_visible = 0;
-                s.last_visible = s.lines.len();
-                s.thumb_top = 13.0;
-            }
+        HostEvent::ActionError(message) => {
+            s.host_action_error = Some(message);
         }
-        host_source::HostEvent::LogAppend {
-            session_id,
-            generation,
-            connection,
-            lines,
-        } => {
-            if !host_event_is_current(s, &session_id, generation, connection) {
-                s.host_stale_discarded += 1;
-                return;
-            }
-            s.host_connection = connection;
-            let added = lines.len();
-            for (seq, text) in lines {
-                s.next_seq = s.next_seq.max(seq.saturating_add(1));
-                s.lines.push_back(LogLine::new(seq, text));
-            }
-            if s.lines.len() > MAX_LINES {
-                let excess = s.lines.len() - MAX_LINES;
-                s.lines.drain(0..excess);
-                s.host_dropped_lines += excess as u64;
-            }
-            if s.paused {
-                s.pending_count = s.pending_count.saturating_add(added).min(MAX_LINES);
-            }
-            s.log_revision = s.log_revision.wrapping_add(1);
+        HostEvent::LogState { session_id, generation, connection, status } => {
+            apply_log_state(s, &session_id, generation, connection, status);
         }
-        host_source::HostEvent::Error(message) => {
+        HostEvent::LogReset { session_id, generation, connection, lines } => {
+            apply_log_reset(s, &session_id, generation, connection, lines);
+        }
+        HostEvent::LogAppend { session_id, generation, connection, lines } => {
+            apply_log_append(s, &session_id, generation, connection, lines);
+        }
+        HostEvent::Error(message) => {
             s.host_error = Some(message);
             s.host_running = false;
         }
@@ -219,9 +553,9 @@ pub(crate) fn apply_host_event(s: &mut State, event: host_source::HostEvent) {
 }
 
 pub(crate) fn take_host_events(
-    rx: Option<&Receiver<host_source::HostEvent>>,
+    rx: Option<&Receiver<HostEvent>>,
     limit: usize,
-) -> (Vec<host_source::HostEvent>, bool) {
+) -> (Vec<HostEvent>, bool) {
     let mut events = Vec::new();
     let Some(rx) = rx else { return (events, false) };
     while events.len() < limit {

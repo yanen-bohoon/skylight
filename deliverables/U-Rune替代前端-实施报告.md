@@ -15,12 +15,16 @@
 3. 本轮**没有改动生产启动/分发入口与打包**：Electron 仍是默认构建/分发前端，Rune 仍在 `deliverables/`；
    但 B1 已让 Rune 以正常入口（无 `SKYLIGHT_SOURCE`/无 `--scene`）自行拉起/接管真实 Host 并干净关闭。
    入口切换与打包仍归 B7（门禁 B1–B6 完成 + Owner 授权）。
-4. **B0 与 B1 已完成并提交**：B0 为基线证据/差距清单/计划；B1 为生产 Host 生命周期 + 随包官方 Node LTS
+4. **B0、B1、B2 已完成并提交**：B0 为基线证据/差距清单/计划；B1 为生产 Host 生命周期 + 随包官方 Node LTS
    运行时适配（§6.1、§6.5）。B1 验证含：隔离发布目录、PATH 无系统 Node、中文与空格路径、Host 单实例与重连、
    MCP stdio（initialize/tools/list/serial_status）、CLI `status`、原生模块 ABI（serialport/koffi/ssh2）、
-   缺运行时明确报错。断点：**B2 会话模型与分栏（多会话/切换/恢复）**。
+   缺运行时明确报错。B2 为多会话模型/标签/分栏/切换/恢复（§3 B2、§6.1）：隔离假 Host 下真实 Rune 窗口
+   3 会话（2 串口 + 1 SSH）项目分组、独立日志缓冲、分栏、改名/重试/关闭、重启恢复；`cargo test` 47/47、
+   编码+架构守卫 37/37。断点：**B3 串口数据面 + 完整终端**。
 5. 最终替代验收**必须在含 `devicebar-electron` v1.3 只读投影冻结的新树上复核**；B6 已并入专家要求
    （四场景、跨 16 条窗口级验证、归档引用语义、隔离 Host + 模拟探针、不得用 Electron 通过代替 Rune 验收，§3 B6/§4）。
+   另按专家/协调者仓库瘦身口径，§6.6 列出拟随合入/不随合入清单：原始 evidence 与批量截图原图不随合入进 main，
+   分支原件保留至归档验收；源码/脚本/文档/必要视觉基准不误排。
 
 ## 1. 已复用/已完成的基线验证
 
@@ -173,13 +177,45 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
 - 未验/缺口：正式安装包/安装目录/快捷方式/入口切换归 B7；Host 写动作、项目/会话模型归 B2+；
   旧 Electron 前端仍在正常启动与分发路径上（B7 才移除）。
 
-### B2 会话模型与分栏（多会话/切换/恢复）
+### B2（已完成，2026-12-19）会话模型与分栏（多会话/切换/恢复）
 
 - 范围：`sessions.get/activate/rename/close/retry`、打开顺序、项目分组、tab 生命周期；
   多会话同时订阅/切换（替换“固定首个串口会话”）；左右/上下分栏与激活态；重启后的会话恢复；
   事件面 `sessions.*` 全量对账（gap/重复/重基线沿用现语义）。
 - 验收：用 Host 测试替身/隔离 Host 开多个串口/SSH 会话（测试传输，无硬件），验证切换/关闭/重试/
   分栏/恢复；事件丢包与重连行为有测试。规模：L。
+- 实际实现：
+  1. `host_source.rs`：动作白名单扩为 `host.status` + `sessions.{list,get,activate,rename,close,retry}`
+     （仍禁 serial/ssh 写与 host.shutdown/restart）；新增有界命令通道 `HostCommand::{Activate,Rename,Close,Retry}`
+     与共享 `Endpoint`，命令线程执行后刷新 `sessions.list` 并以 `ActionError` 隔离失败（不断连接）；
+     订阅状态机从“首个串口会话”改为按会话 `HashMap<id,(generation,active)>`，`plan_subscriptions` 对所有
+     串口会话独立订阅、对移除/关闭会话取消订阅，断点/换端点时清理；日志帧按会话 generation 路由，
+     过期代/未知会话丢弃计数；参数 JSON 转义；守卫测试锁死动作白名单、调用点与写动作词禁入。
+  2. `main.rs`/`host_adapter.rs`：`host_subscriptions`、`host_tabs`、`host_split`、`host_buffers`
+     （`SessionBuffer` 保存每会话日志/行号/连接态/丢弃数/待显示/暂停/滚动状态）；切换时保存活跃视图、
+     加载目标缓冲；`select_host_session`（事件自动选择）与 `activate_host_session`（用户动作发 activate）；
+     `host_close_session`/`host_retry_session`/改名打开-提交-取消；分栏开关与归一（活跃与分栏不重复，
+     分栏目标关闭后回退到下一个 tab）；`apply_sessions` 按 Host 顺序保留/追加 tab 与缓冲、跟随 Host active；
+     `Subscription`/`Unsubscribed`/`LogState|Reset|Append` 按代路由到活跃视图或对应缓冲。
+  3. `display.rs`/`icons.rs`：侧栏按项目分组（`demo`/`hardware`），会话行可选中并标 SSH/已订阅/连接中，
+     error 会话显示重试、行尾关闭；标签栏多 tab（活跃下划线、关闭、改名入口）；左右分栏
+     （活跃 pane + 分栏 pane 各显示独立缓冲、点击分栏头激活、SSH 占位）；布局切换仅多 tab 可用；
+     动作错误横幅可关闭；改名内联卡（输入/保存/取消，按钮改用 `el()` 修复命中）。
+  4. 新增 `scripts/b2-fake-host.mjs`（隔离假 Host：3 会话、串口日志快照+tick、事件 WS、动作审计日志）
+     与 `scripts/b2-window-e2e.ps1`（真实窗口 + `--window-script`，`wait_s` 等动态 key，截图与进度日志）。
+- 已验（证据 `evidence/b2/`）：
+  - `cargo test --target-dir D:\rune-target` → **47 passed / 0 failed**（B2 新增 4 个多会话/分栏/命令/错误测试，
+    含本地 TCP 捕获 `sessions.rename` 请求参数与转义）；
+  - `cargo build --target-dir D:\rune-target` 通过（既有 7 warning）；编码+架构守卫 **37/37**；
+  - 真实 Rune 窗口 + 隔离假 Host 两轮实拍（7 张截图）：三会话/项目分组/标签与独立订阅 → 切 B 整页显示 B 日志
+    → 分栏 A+B 各自缓冲、点分栏 A 激活、改名卡编辑 → 保存改名 `A → 板卡 A-主控`、重试 S error→open
+    → 关闭 Rune 重启后标签/改名/订阅/日志快照恢复 → 分栏关闭 B 后回退到 SSH 占位；
+  - 假 Host 审计动作日志只有 `host.status`/`sessions.list` + `sessions.activate B/A`、`sessions.rename A`、
+    `sessions.retry S`、`sessions.close B`，无 serial/ssh 写/重启动作。
+- 未验/缺口：正式入口 + 真实 Host 多会话联合 E2E 归 B7/B8（B1 已验正式入口/生命周期单会话，B2 UI 证据用隔离
+  假 Host，不接硬件、不碰真实 Host）；Host 断连重连期间多会话订阅重建已由 `plan_subscriptions/reconcile`
+  单测与 B1 生命周期重连覆盖，真窗口杀/重启假 Host 实拍列为 B8 回归项；SSH 终端（B4）、发送仲裁（B5）、
+  烧录/Debug/历史（B5/B6）不在本批。
 
 ### B3 串口数据面 + 完整终端
 
@@ -291,27 +327,36 @@ B7（B1–B6 完成 + Owner 授权）──► B8
     （接入生命周期与关闭）、`host_source.rs`（固定 discovery 入口、通用 HTTP 请求）、`display.rs`（连接态文案）；
   - 新增 `scripts/b1-close-e2e.ps1`、`scripts/b1-release-e2e.ps1`；证据 `evidence/b1/`（debug spawn/attach/close、
     release 隔离目录 E2E/截图/MCP/CLI/ABI/编码与架构守卫/cargo 测试/exe hash）。
+- **B2**：
+  - 改 `host_source.rs`（会话动作白名单 + 有界命令通道 + 共享 Endpoint + 多会话独立订阅/代际路由/取消/重连清理 +
+    参数转义 + 守卫测试）、`host_adapter.rs`/`main.rs`（per-session 缓冲、tabs/split、activate/rename/retry/close、
+    分栏归一/回退、apply_sessions 对账）、`display.rs`/`icons.rs`（项目分组、多标签、分栏、改名卡、错误横幅、
+    布局切换图标）；
+  - 新增 `scripts/b2-fake-host.mjs`、`scripts/b2-window-e2e.ps1`；证据 `evidence/b2/`（README、7 张窗口截图、
+    审计 actions.log、window/progress 日志、cargo test/build、守卫日志、脚本副本）。
 - **未改**：`app/`（Node Host）、`host/`、`shell/`、`client-src/`、`client.js`、`package.json` 启动/打包、任何 Debug 线。
 
 ### 6.2 未开始
 
-- B2–B8：会话模型/分栏、串口写路径与仲裁、SSH、烧录、Debug 只读与历史、入口/打包切换、全量替代验收。
+- B3–B8：串口写路径与仲裁、SSH、烧录、Debug 只读与历史、入口/打包切换、全量替代验收。
 - 未执行合入 main、未 push、未安装替换、未接硬件、未跑专项性能、未修改 `devicebar-electron`/`debug-d0`。
 
 ### 6.3 断点（交给下一个 worker）
 
-从 **B2 会话模型与分栏** 开始。建议先读：
+从 **B3 串口数据面 + 完整终端** 开始。建议先读：
 
-1. 本报告 §2/§3（B2 范围与门禁）、§6.5（运行时记录）；
-2. `CONTEXT.md`（Host/动作面/事件面/会话/SSH/烧录定义）；
-3. `host/session-registry.js`、`host/actions.js`、`host/host-events.js`（会话/事件契约）；
-4. `deliverables/rune-prototype/app/src/{host_adapter.rs,host_source.rs,host_lifecycle.rs,display.rs,main.rs}`；
+1. 本报告 §2/§3（B3 范围与验收）、§3 B6 专家五项要求、§6.5（运行时记录）、§6.6（合入差异清单）；
+2. `CONTEXT.md`（Host/动作面/事件面/会话/串口/终端定义）；
+3. `host/serial-actions.js`、`host/serial-log.js`、`host/session-registry.js`、`host/actions.js`、`host/host-events.js`；
+4. `deliverables/rune-prototype/app/src/{host_adapter.rs,host_source.rs,host_lifecycle.rs,display.rs,main.rs}` 与
+   `deliverables/rune-prototype/evidence/b2/README.md`（B2 复跑命令与证据）；
 5. `deliverables/rune-prototype/evidence/b1/README.md`（B1 复跑命令与证据）。
 
 ### 6.4 提交
 
 - B0：`dff55f36`（基线验证、差距清单与分批计划）。
-- B1：本提交（代码 + 脚本 + 证据 + 本报告更新）；提交后 HEAD 与工作区状态在 worker_done 中报告。
+- B1：`8acef49`（正式入口接入 Host 生命周期与随包 Node 运行时）。
+- B2：本提交（会话模型与分栏：源码 + 脚本 + 证据 + 本报告更新）；提交后 HEAD 与工作区状态在 worker_done 中报告。
 
 ### 6.5 B1 Host 运行时记录（Owner 定案：随包官方 Node.js LTS `node.exe`）
 
@@ -328,13 +373,39 @@ B7（B1–B6 完成 + Owner 授权）──► B8
 | 原生 ABI | 同运行时下实际加载：`@serialport/bindings-cpp` prebuilt win32-x64 `.node`（serialport 13.0.0）、`koffi` 3.4.0、`ssh2` 1.17.0 `sshcrypto.node`、`cpu-features`；`require.resolve('electron')` 失败，Host/MCP 无静态 electron import |
 | 未决/后续 | B7 落地安装包整套更新/回滚（运行时+依赖+Host+Rune 同版本，不混版）；不再为 Electron ABI 构建原生件（Host 已改由随包 Node 承载） |
 
+### 6.6 合入 main 差异清单（仓库瘦身口径，2026-12-19 专家/协调者要求）
+
+> 依据 msg_9d6d83003648：合入差异优先排除原始 evidence 与批量截图；勿误排源码、界面资源及视觉测试基准；
+> 分支原件保留至归档验收。**本阶段不执行合入/删除/push**；下表为 B2 交回时点的拟合入清单，B3–B8 持续维护。
+
+**拟随合入（合入 main 差异只带这些）**
+
+| 类别 | 路径 | 当前规模/说明 |
+|---|---|---|
+| app 源码与资源 | `deliverables/rune-prototype/app/**` | ~0.36MB：`src/`、`Cargo.toml`、`fixtures/`（含终端录制等资源）、`README.md`；界面资源/图标不误排 |
+| 脚本 | `deliverables/rune-prototype/scripts/**` | ~0.28MB：构建/取证/假 Host/窗口 E2E/视觉 diff 工具与脚本；B1/B2 脚本随合入 |
+| 文档 | `deliverables/U-Rune替代前端-实施报告.md`、`deliverables/rune-prototype/*.md` | 实施报告、调研/设计/计划、各单元 REPORT、FINAL-DELIVERY、整改处理表、README |
+| 必要视觉测试基准 | `deliverables/rune-prototype/screenshots/**` | 22 文件 / 1,133,732 字节（21 PNG / 1,128,490 字节）：img-diff 参考基准，保留不误排 |
+| 小型冒烟资源 | `deliverables/rune-prototype/cjk-smoke/**` | ~20KB，中文冒烟最小工程资源（若 B7 评估不需要可再列明，不属原始 evidence） |
+
+**不随合入（仅保留 `rune-recon` 分支原件，待归档验收后再处理）**
+
+| 类别 | 路径 | 当前规模/说明 |
+|---|---|---|
+| 原始 evidence | `deliverables/rune-prototype/evidence/**` | 583 文件 / 26,925,451 字节（约 25.7MiB），含 `b1`、`b2`、`merge-prep`、`p1p2`、`p3`、`p4`、`r1`、`r2`、`r3`、`r4`、`r5-devicebar`、`cjk-smoke`、`build`、`gate-refs`、`hello-window*` 等 |
+| 批量截图原图 | `deliverables/rune-prototype/evidence/**` 下 PNG | 151 PNG / 8,073,426 字节（约 7.7MiB）：属于原始 evidence 的批量采集原图，不随合入 |
+
+**合入时逐项校验**：不误排 `app/src`、`icons`/UI 资源、`Cargo.toml`/`Cargo.lock`、`app/fixtures`、`scripts`、
+文档、`screenshots/` 参考基准；`evidence/**` 与其中批量 PNG 原图不进入 `main` 差异；分支原件保留不删除；
+新增证据默认不随合入，新增必要视觉基准须先在清单列明。合入动作与归档清理另行执行（待授权/归档验收）。
+
 ## 7. 替代验收台账（最终按项填写“已验/未验/缺口”）
 
 | 验收项 | 当前状态 | 已验（证据） | 未验/缺口 |
 |---|---|---|---|
 | 正式入口（无开关）启动并拉起/连接真实 Host | 🟡 部分已验（B1） | `evidence/b1/release/release-e2e.json` + 三张 release 截图 + `runtime-identity.txt`：隔离发布目录、无系统 Node、中文/空格路径，正常入口拉起/附着/关窗清理；`attach.json`/`spawn.json`（debug 口径） | 正式安装包/构建脚本/入口切换/回滚归 B7 |
 | 旧 Electron 前端不在正常启动/分发路径 | ❌ 未开始 | 现状仍是 `electron shell/main.mjs`（`package.json`） | 打包/入口切换；B7 |
-| 会话分栏：多会话、切换、恢复 | ❌ 未开始 | 单 tab/固定首串口会话（`host_source.rs` `plan_subscription`）；B1 只读数据面 | 多会话状态机/分栏/恢复；B2 |
+| 会话分栏：多会话、切换、恢复 | 🟡 部分已验（B2，隔离假 Host + 单测） | `evidence/b2/`：3 会话项目分组/标签/独立订阅/分栏/切换/改名/重试/关闭/重启恢复 7 张实拍 + `actions.log`；Rust 47/47；编码+架构守卫 37/37 | 正式入口 + 真实 Host 多会话联合 E2E、断连重连多订阅实拍归 B7/B8 |
 | 终端顶部无常驻设备摘要栏 | ✅ 已验 | R5 证据 + 本轮 `--tree`：`device-card=0`，`tabs`/`log-area` 几何一致 | 替代时回归锁定（B8） |
 | 串口：发送、输入、归属/仲裁 | ❌ 未开始 | 发送按钮禁用（`display.rs`） | 写路径/仲裁/终端；B3 |
 | SSH：手动输入、仲裁、守卫/黑名单 | ❌ 未开始 | 仅设置文案/类型卡（`display.rs`） | SSH 协议/终端/守卫；B4 |
@@ -377,6 +448,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\
 # B1 Rust 测试与守卫
 cargo test --target-dir D:\rune-target
 node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+
+# 6) B2 会话模型与分栏（隔离假 Host + 真实 Rune 窗口）
+# 假 Host：node deliverables\rune-prototype\scripts\b2-fake-host.mjs --home D:\rune-b2\home --instance b2fake
+# 窗口 E2E（脚本在 evidence/b2/scripts/；用 wait_s 等待动态 key）：
+powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\scripts\b2-window-e2e.ps1 `
+  -Exe 'D:\rune-target\debug\rune-skylight-prototype.exe' -HostHome D:\rune-b2\home -Instance b2fake `
+  -ScriptPath D:\rune-b2\b2-evidence-actions.json -OutDir D:\rune-b2\e2e\run1 -ShotMs '2600,5400,7600,9600'
+powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\scripts\b2-window-e2e.ps1 `
+  -Exe 'D:\rune-target\debug\rune-skylight-prototype.exe' -HostHome D:\rune-b2\home -Instance b2fake `
+  -ScriptPath D:\rune-b2\b2-evidence-close.json -OutDir D:\rune-b2\e2e\run2 -ShotMs '2400,5000,6600'
 ```
 
 ## 附录 B：证据索引
@@ -394,3 +475,7 @@ node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.
   - `release/release-e2e.json`、`release-spawn.png`、`release-attach.png`、`release-missing-runtime.png`
   - `release/runtime-identity.txt`、`native-abi.json`、`electron-imports.txt`
   - `release/mcp-stdio.jsonl`、`cli-status.log`、`second-host.err.log`、`attach-host.err.log`
+- B2：`deliverables/rune-prototype/evidence/b2/README.md`（逐文件说明/复跑；按瘦身口径不随合入 main）
+  - `screenshots/01-initial-three-sessions.png` … `07-close-b-fallback-split-ssh.png`
+  - `actions.log`、`cargo-test.txt`（47/47）、`cargo-build.txt`、`guards.txt`（37/37）
+  - `run1/`、`run2/` 的 `progress.log` + `b2-window.json`；`scripts/` 窗口脚本副本

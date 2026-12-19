@@ -44,6 +44,7 @@ pub const SETTINGS: &str = "M4 7h16M4 17h16 M9 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z M1
 pub const DEVICE_TOGGLE: &str = "M5.6 5.2h12.8a2.4 2.4 0 0 1 2.4 2.4v7.8a2.4 2.4 0 0 1-2.4 2.4H5.6a2.4 2.4 0 0 1-2.4-2.4V7.6a2.4 2.4 0 0 1 2.4-2.4Z M7.4 20.4h9.2 M9.6 9.2v.5 M14.4 9.2v.5 M8.6 13.4h6.8";
 /// `LayoutGlyph(mode: single)`：16 视框、1.8 描边。
 pub const LAYOUT_SINGLE: &str = "M5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-13A1.5 1.5 0 0 1 5.5 4Z";
+pub const LAYOUT_SPLIT: &str = "M5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-13A1.5 1.5 0 0 1 5.5 4Z M12 4.5v15";
 /// 品牌图标 36 视框各部件（shell/window.html 内联 SVG）。
 const BRAND_FRAME: &str = "M8.8 6.4h18.4a4.6 4.6 0 0 1 4.6 4.6v14a4.6 4.6 0 0 1-4.6 4.6H8.8a4.6 4.6 0 0 1-4.6-4.6v-14a4.6 4.6 0 0 1 4.6-4.6Z";
 const BRAND_TICKS: &str = "M8.2 9.4v1.7M11.4 9.4v1.1M14.6 9.4v1.7M17.8 9.4v1.1M21 9.4v1.7M24.2 9.4v1.1M27.4 9.4v1.7";

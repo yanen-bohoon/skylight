@@ -1,7 +1,11 @@
 //! 展示层（R4 Standards 2 拆分）：Rune 原生控件/图标/树/日志视口/弹层/抽屉
 //! 的视图构建。只读取模型状态，不改行为与视觉（纯结构移动）。
 use super::*;
-use crate::host_adapter::{host_subscribed_to, select_host_session};
+use crate::SessionBuffer;
+use crate::host_adapter::{
+    activate_host_session, host_cancel_rename, host_close_session, host_open_rename, host_retry_session,
+    host_submit_rename, host_subscribed_to, host_toggle_split,
+};
 use crate::log_model::{
     format_hex_bytes, format_rate, match_ranges, truncate_tab_name, with_commas,
 };
@@ -102,6 +106,9 @@ fn sidebar(s: &State, t: &tokens::Tokens) -> El {
         .child(new_session_button(s, t));
     if s.new_session_open {
         sb = sb.child(new_session_card(s, t));
+    }
+    if s.host_rename.is_some() {
+        sb = sb.child(host_rename_card(s, t));
     }
     sb.child(section_header(s, t))
         .child(tree(s, t))
@@ -394,35 +401,41 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
     if s.host_sessions.is_empty() {
         return tree;
     }
-    let project = s
-        .host_sessions
-        .iter()
-        .map(|session| session.project.as_str())
-        .find(|project| !project.is_empty())
-        .unwrap_or("未分类");
-    tree = tree.child(
-        row()
-            .key("host-project")
-            .w(280.0)
-            .h(32.0)
-            .mx(10.0)
-            .pl(16.0)
-            .pr(8.0)
-            .radius(8.0)
-            .items_center()
-            .gap(8.0)
-            .child(icons::folder_open(16.0, t.accent))
-            .child(text(project.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1)),
-    );
+    let mut projects: Vec<&str> = Vec::new();
     for session in &s.host_sessions {
-        tree = tree.child(host_session_row(s, session, t));
+        let project = if session.project.is_empty() { "未分类" } else { session.project.as_str() };
+        if !projects.contains(&project) {
+            projects.push(project);
+        }
+    }
+    for project in projects {
+        tree = tree.child(
+            row()
+                .key(format!("host-project-{project}"))
+                .w(280.0)
+                .h(32.0)
+                .mx(10.0)
+                .pl(16.0)
+                .pr(8.0)
+                .radius(8.0)
+                .items_center()
+                .gap(8.0)
+                .child(icons::folder_open(16.0, t.accent))
+                .child(text(project.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1)),
+        );
+        for session in s.host_sessions.iter().filter(|session| {
+            let key = if session.project.is_empty() { "未分类" } else { session.project.as_str() };
+            key == project
+        }) {
+            tree = tree.child(host_session_row(s, session, t));
+        }
     }
     tree
 }
 
 fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
     let subscribed = host_subscribed_to(s, &session.id);
-    let selected = subscribed && s.host_selected.as_deref() == Some(session.id.as_str());
+    let selected = s.host_selected.as_deref() == Some(session.id.as_str());
     let dot = if session.online() {
         t.success
     } else if session.state == "error" {
@@ -433,9 +446,17 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         t.warn
     };
     let id = session.id.clone();
-    let tag = if subscribed { "已订阅" } else { "未订阅" };
+    let id_for_close = session.id.clone();
+    let id_for_retry = session.id.clone();
+    let tag = if session.session_type == "ssh" {
+        "SSH"
+    } else if subscribed {
+        "已订阅"
+    } else {
+        "连接中"
+    };
     let accessibility = format!("{}（{tag}）", session.title());
-    let row = row()
+    let mut row = row()
         .key(format!("host-session-{}", session.id))
         .w(280.0)
         .h(42.0)
@@ -444,13 +465,12 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         .pr(8.0)
         .radius(12.0)
         .fill(if selected { t.hover } else { Color::TRANSPARENT })
-        .hover_fill(if subscribed { t.hover } else { Color::TRANSPARENT })
-        .focusable(subscribed)
+        .hover_fill(t.hover)
+        .focusable(true)
         .role("treeitem")
         .label(accessibility)
-        .disabled(!subscribed)
         .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-            let _ = select_host_session(s, &id);
+            let _ = activate_host_session(s, &id);
         })
         .child(icons::dot(6.0, dot))
         .child(
@@ -460,17 +480,50 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
                 .child(
                     text(session.title())
                         .font(tokens::UI_14)
-                        .color(if subscribed { t.text1 } else { t.text3 })
+                        .color(t.text1)
                         .truncate(),
                 )
                 .child(
                     text(format!("{} · {}", session.endpoint(), tag))
                         .font(tokens::UI_12)
-                        .color(if subscribed { t.text2 } else { t.text3 })
+                        .color(t.text2)
                         .truncate(),
                 ),
         );
-    if subscribed { row } else { row.opacity(0.6) }
+    if session.state == "error" {
+        row = row.child(
+            el().key(format!("host-retry-{}", session.id))
+                .h(24.0)
+                .px(6.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(t.hover)
+                .focusable(true)
+                .role("button")
+                .label(format!("重试 {}", session.title()))
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    host_retry_session(s, &id_for_retry);
+                })
+                .child(text("重试").font(tokens::UI_12).color(t.warn)),
+        );
+    }
+    if session.state != "closing" {
+        row = row.child(
+            el().key(format!("host-close-row-{}", session.id))
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(t.hover)
+                .focusable(true)
+                .role("button")
+                .label(format!("关闭 {}", session.title()))
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    host_close_session(s, &id_for_close);
+                })
+                .child(icons::icon(icons::CLOSE, 11.0, t.text3)),
+        );
+    }
+    row
 }
 
 fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
@@ -502,7 +555,10 @@ fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
                 .child(icons::icon_stroke(icons::DEVICE_TOGGLE, 16.0, t.text2, 1.6))
                 .child(text("设备管理").font(tokens::UI_14).color(t.text2)),
         )
-        .child(
+        .child({
+            let can_split = s.host_mode && s.host_tabs.len() > 1;
+            let split_on = s.host_split.is_some();
+            let icon = if split_on { icons::LAYOUT_SPLIT } else { icons::LAYOUT_SINGLE };
             el().key("layout-toggle")
                 .size(36.0, 36.0)
                 .radius(18.0)
@@ -510,13 +566,19 @@ fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
                 .border(0.5, t.border3)
                 .center()
                 .hover_fill(t.bg3)
-                .focusable(false)
-                .disabled(true)
+                .focusable(can_split)
+                .disabled(!can_split)
                 .role("button")
-                .label("切换布局（原型未实现）")
-                .help("原型未实现")
-                .child(icons::icon_stroke(icons::LAYOUT_SINGLE, 16.0, t.text2, 1.8)),
-        )
+                .label(if can_split { if split_on { "退出分栏" } else { "左右分栏" } } else { "切换布局（需要至少两个会话）" })
+                .help(if can_split { "左右分栏" } else { "需要至少两个会话" })
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| host_toggle_split(s))
+                .child(icons::icon_stroke(
+                    icon,
+                    16.0,
+                    if can_split { t.text2 } else { t.text3 },
+                    1.8,
+                ))
+        })
 }
 
 // ────────────────────────────── 内容区 ──────────────────────────────
@@ -540,7 +602,10 @@ pub(crate) fn host_stream_banner_state(s: &State) -> Option<(String, HostBannerT
     if !s.host_running {
         return Some(("正在连接 Host…".to_string(), HostBannerTone::Muted));
     }
-    let sub = s.host_subscription.as_ref()?;
+    let active_id = s.host_selected.as_deref()?;
+    if !s.host_subscriptions.contains_key(active_id) {
+        return None;
+    }
     let st = &s.host_status;
     let state_text = match st.state {
         LogStreamState::Connecting => "连接中",
@@ -549,7 +614,7 @@ pub(crate) fn host_stream_banner_state(s: &State) -> Option<(String, HostBannerT
     };
     let mut parts = vec![format!(
         "订阅源 {} · 日志流：{}",
-        sub.session_id, state_text
+        active_id, state_text
     )];
     if matches!(st.state, LogStreamState::Reconnecting) && !st.reason.is_empty() {
         parts.push(st.reason.clone());
@@ -655,9 +720,38 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             if let Some(banner) = host_stream_banner(s, t) {
                 page = page.child(banner);
             }
+            if let Some(banner) = host_action_error_banner(s, t) {
+                page = page.child(banner);
+            }
         }
         if s.flashing {
             page = page.child(flash_banner(t));
+        }
+        if s.host_mode {
+            if let Some(split_id) = s.host_split.clone() {
+                page = page.child(
+                    row()
+                        .key("split-panes")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .gap(0.5)
+                        .fill(t.border1)
+                        .child(
+                            col()
+                                .key("pane-active")
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .min_h(0.0)
+                                .fill(t.bg0)
+                                .child(pane_actions(s, t))
+                                .child(log_area(s, t))
+                                .child(send_bar(s, t)),
+                        )
+                        .child(split_pane(s, &split_id, t)),
+                );
+                return page;
+            }
         }
         page.child(pane_actions(s, t))
             .child(log_area(s, t))
@@ -668,6 +762,9 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             if let Some(banner) = host_stream_banner(s, t) {
                 page = page.child(banner);
             }
+            if let Some(banner) = host_action_error_banner(s, t) {
+                page = page.child(banner);
+            }
         }
         if s.scene == Scene::TerminalReplay {
             page.child(terminal_replay_view(s, t))
@@ -675,6 +772,210 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             page.child(empty_state(t))
         }
     }
+}
+
+fn host_action_error_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
+    let message = s.host_action_error.as_ref()?;
+    Some(
+        row()
+            .key("host-action-error")
+            .w_full()
+            .h(30.0)
+            .fill(t.danger.alpha(0.12))
+            .border_sides([0.0, 0.0, 0.5, 0.0], t.danger.alpha(0.4))
+            .pl(9.0)
+            .pr(6.0)
+            .gap(7.0)
+            .items_center()
+            .child(icons::dot(6.0, t.danger))
+            .child(
+                text(format!("会话操作失败：{message}"))
+                    .font(tokens::UI_12)
+                    .color(t.danger)
+                    .grow(1.0)
+                    .truncate(),
+            )
+            .child(
+                el().key("host-action-error-dismiss")
+                    .h(22.0)
+                    .px(6.0)
+                    .radius(6.0)
+                    .center()
+                    .hover_fill(t.hover)
+                    .focusable(true)
+                    .role("button")
+                    .label("关闭错误提示")
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| s.host_action_error = None)
+                    .child(text("知道了").font(tokens::UI_12).color(t.text2)),
+            ),
+    )
+}
+
+fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
+    let session = host_session(s, id);
+    let title = session.map(|s| s.title()).unwrap_or_else(|| id.to_string());
+    let dot = match session {
+        Some(session) if session.online() => t.success,
+        Some(session) if session.state == "error" => t.danger,
+        Some(session) if session.session_type == "ssh" => t.accent,
+        _ => t.warn,
+    };
+    let id_click = id.to_string();
+    let buffer: Option<&SessionBuffer> = s.host_buffers.get(id);
+    let line_count = buffer.map_or(0, |b| b.lines.len());
+    let mut log = col()
+        .key(format!("split-log-{id}"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(10.0)
+        .pt(6.0)
+        .gap(2.0);
+    if let Some(buffer) = buffer {
+        let skip = buffer.lines.len().saturating_sub(120);
+        for (seq, line) in buffer.lines.iter().enumerate().skip(skip) {
+            log = log.child(
+                text(line.text.to_string())
+                    .key(format!("split-line-{id}-{seq}"))
+                    .font(tokens::MONO_12)
+                    .color(t.success_ink)
+                    .max_lines(1)
+                    .selectable(true),
+            );
+        }
+    }
+    if line_count == 0 {
+        log = log.child(
+            text(if session.is_some_and(|session| session.session_type == "ssh") {
+                "SSH 终端（B4 接入）"
+            } else {
+                "等待该会话日志…"
+            })
+            .font(tokens::UI_12)
+            .color(t.text3),
+        );
+    }
+    let state_text = match session.map(|session| session.state.as_str()) {
+        Some(state) => state.to_string(),
+        None => "unknown".to_string(),
+    };
+    col()
+        .key(format!("split-pane-{id}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(t.bg0)
+        .child(
+            row()
+                .key(format!("split-head-{id}"))
+                .w_full()
+                .h(34.0)
+                .fill(t.bg2)
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                .pl(9.0)
+                .pr(8.0)
+                .gap(6.0)
+                .items_center()
+                .hover_fill(t.bg3)
+                .focusable(true)
+                .role("button")
+                .label(format!("激活分栏会话 {title}"))
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    let _ = activate_host_session(s, &id_click);
+                })
+                .child(icons::dot(6.0, dot))
+                .child(
+                    text(truncate_tab_name(&title))
+                        .font(tokens::UI_12_STRONG)
+                        .color(t.text1)
+                        .grow(1.0)
+                        .max_lines(1),
+                )
+                .child(text("点击激活").font(tokens::UI_12).color(t.text3)),
+        )
+        .child(log)
+        .child(
+            row()
+                .key(format!("split-foot-{id}"))
+                .w_full()
+                .h(24.0)
+                .fill(t.bg1)
+                .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+                .pl(10.0)
+                .items_center()
+                .child(
+                    text(format!("{} · {state_text} · {line_count} 行", id))
+                        .font(tokens::UI_12)
+                        .color(t.text3),
+                ),
+        )
+}
+
+fn host_rename_card(s: &State, t: &tokens::Tokens) -> El {
+    let edit = &s.host_rename.as_ref().expect("rename").1;
+    col()
+        .key("host-rename-card")
+        .w(285.0)
+        .ml(8.0)
+        .mb(8.0)
+        .radius(12.0)
+        .fill(t.bg1)
+        .border(0.5, t.accent)
+        .px(10.0)
+        .py(9.0)
+        .gap(7.0)
+        .child(text("重命名会话").font(tokens::UI_12_MED).color(t.text1))
+        .child(
+            text_input(edit, tokens::UI_13)
+            .key("host-rename-input")
+            .label("会话名称")
+            .w_full()
+            .h(28.0)
+            .radius(8.0)
+            .fill(t.bg3)
+            .border(0.5, t.border4)
+            .px(7.0)
+            .pt(4.0)
+            .color(t.text1)
+            .placeholder("1–40 个字符", t.text3)
+            .placeholder_font(tokens::UI_12)
+            .on_edit(|s: &mut State| &mut s.host_rename.as_mut().expect("rename").1),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(28.0)
+                .gap(6.0)
+                .child(
+                    el()
+                        .key("host-rename-save")
+                        .grow(1.0)
+                        .h(28.0)
+                        .radius(8.0)
+                        .fill(t.accent)
+                        .center()
+                        .focusable(true)
+                        .role("button")
+                        .label("保存名称")
+                        .on_press(|s: &mut State, _tx: &mut rune::Tx| host_submit_rename(s))
+                        .child(text("保存").font(tokens::UI_12).color(Color::WHITE)),
+                )
+                .child(
+                    el()
+                        .key("host-rename-cancel")
+                        .grow(1.0)
+                        .h(28.0)
+                        .radius(8.0)
+                        .border(0.5, t.border4)
+                        .fill(t.bg2)
+                        .center()
+                        .focusable(true)
+                        .role("button")
+                        .label("取消改名")
+                        .on_press(|s: &mut State, _tx: &mut rune::Tx| host_cancel_rename(s))
+                        .child(text("取消").font(tokens::UI_12).color(t.text1)),
+                ),
+        )
 }
 
 fn flash_banner(t: &tokens::Tokens) -> El {
@@ -741,32 +1042,7 @@ fn terminal_replay_view(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn tabs(s: &State, t: &tokens::Tokens) -> El {
-    let (tab_label, tab_dot) = if s.host_mode {
-        match host_selected_session(s) {
-            Some(session) => {
-                let dot = if session.online() {
-                    t.success
-                } else if session.state == "error" {
-                    t.danger
-                } else if session.presence == "suspended" {
-                    t.accent
-                } else {
-                    t.warn
-                };
-                (
-                    if session.path.is_empty() { session.title() } else { session.path.clone() },
-                    dot,
-                )
-            }
-            None => ("HOST".to_string(), t.text3),
-        }
-    } else {
-        (
-            "BENCH-SIMULATED".to_string(),
-            if s.flashing { t.accent } else { t.success },
-        )
-    };
-    row()
+    let mut bar = row()
         .key("tabs")
         .w_full()
         .h(41.0)
@@ -775,8 +1051,12 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
         .pl(8.0)
         .pr(8.0)
         .pt(5.0)
-        .gap(6.0)
-        .child(
+        .gap(6.0);
+    if !s.host_mode {
+        return bar.child(fixture_tab(s, t));
+    }
+    if s.host_tabs.is_empty() {
+        return bar.child(
             col()
                 .key("tab-active")
                 .h(30.0)
@@ -784,7 +1064,6 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
                 .radius(8.0)
                 .fill(t.bg3)
                 .border(0.5, t.border3)
-                .clip_corners([8.0, 8.0, 8.0, 8.0])
                 .child(
                     row()
                         .h(26.0)
@@ -792,30 +1071,139 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
                         .pr(7.0)
                         .items_center()
                         .gap(6.0)
-                        .child(icons::dot(6.0, tab_dot))
-                        .child(
-                            text(truncate_tab_name(&tab_label))
-                                .font(tokens::UI_12_STRONG)
-                                .color(t.accent)
-                                .max_w(96.0)
-                                .max_lines(1),
-                        )
-                        .child(
-                            el().key("tab-close")
-                                .size(24.0, 24.0)
-                                .radius(4.0)
-                                .center()
-                                .hover_fill(t.hover)
-                                .focusable(false)
-                                .disabled(true)
-                                .role("button")
-                                .label("关闭会话（原型未实现）")
-                                .help("原型未实现")
-                                .child(icons::icon(icons::CLOSE, 11.0, t.accent)),
-                        ),
+                        .child(icons::dot(6.0, t.text3))
+                        .child(text("HOST").font(tokens::UI_12_STRONG).color(t.text3)),
+                ),
+        );
+    }
+    for id in &s.host_tabs {
+        let session = host_session(s, id);
+        let title = match session {
+            Some(session) => {
+                if session.path.is_empty() { session.title() } else { session.path.clone() }
+            }
+            None => id.clone(),
+        };
+        let dot = match session {
+            Some(session) if session.online() => t.success,
+            Some(session) if session.state == "error" => t.danger,
+            Some(session) if session.session_type == "ssh" => t.accent,
+            _ => t.warn,
+        };
+        let active = s.host_selected.as_deref() == Some(id.as_str());
+        let id_click = id.clone();
+        let id_close = id.clone();
+        let mut tab = col()
+            .key(format!("tab-{id}"))
+            .h(30.0)
+            .pt(1.0)
+            .radius(8.0)
+            .fill(if active { t.bg3 } else { Color::TRANSPARENT })
+            .border(0.5, if active { t.border3 } else { Color::TRANSPARENT })
+            .clip_corners([8.0, 8.0, 8.0, 8.0])
+            .hover_fill(t.bg2)
+            .focusable(true)
+            .role("tab")
+            .label(format!("会话 {title}"))
+            .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                let _ = activate_host_session(s, &id_click);
+            })
+            .child(
+                row()
+                    .h(26.0)
+                    .pl(11.0)
+                    .pr(7.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(icons::dot(6.0, dot))
+                    .child(
+                        text(truncate_tab_name(&title))
+                            .font(tokens::UI_12_STRONG)
+                            .color(if active { t.accent } else { t.text2 })
+                            .max_w(96.0)
+                            .max_lines(1),
+                    )
+                    .child(
+                        el().key(format!("tab-close-{id}"))
+                            .size(24.0, 24.0)
+                            .radius(4.0)
+                            .center()
+                            .hover_fill(t.hover)
+                            .focusable(true)
+                            .role("button")
+                            .label(format!("关闭会话 {title}"))
+                            .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                                host_close_session(s, &id_close);
+                            })
+                            .child(icons::icon(icons::CLOSE, 11.0, if active { t.accent } else { t.text3 })),
+                    ),
+            );
+        if active {
+            tab = tab.child(el().w_full().h(2.0).fill(t.accent));
+        }
+        bar = bar.child(tab);
+    }
+    if s.host_selected.is_some() {
+        bar = bar.child(el().grow(1.0)).child(
+            el().key("host-rename-open")
+                .h(26.0)
+                .px(8.0)
+                .radius(8.0)
+                .center()
+                .hover_fill(t.bg3)
+                .focusable(true)
+                .role("button")
+                .label("重命名当前会话")
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| host_open_rename(s))
+                .child(text("改名").font(tokens::UI_12).color(t.text2)),
+        );
+    }
+    bar
+}
+
+fn fixture_tab(s: &State, t: &tokens::Tokens) -> El {
+    let (tab_label, tab_dot) = (
+        "BENCH-SIMULATED".to_string(),
+        if s.flashing { t.accent } else { t.success },
+    );
+    col()
+        .key("tab-active")
+        .h(30.0)
+        .pt(1.0)
+        .radius(8.0)
+        .fill(t.bg3)
+        .border(0.5, t.border3)
+        .clip_corners([8.0, 8.0, 8.0, 8.0])
+        .child(
+            row()
+                .h(26.0)
+                .pl(11.0)
+                .pr(7.0)
+                .items_center()
+                .gap(6.0)
+                .child(icons::dot(6.0, tab_dot))
+                .child(
+                    text(truncate_tab_name(&tab_label))
+                        .font(tokens::UI_12_STRONG)
+                        .color(t.accent)
+                        .max_w(96.0)
+                        .max_lines(1),
                 )
-                .child(el().w_full().h(2.0).fill(t.accent)),
+                .child(
+                    el().key("tab-close")
+                        .size(24.0, 24.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(t.hover)
+                        .focusable(false)
+                        .disabled(true)
+                        .role("button")
+                        .label("关闭会话（原型未实现）")
+                        .help("原型未实现")
+                        .child(icons::icon(icons::CLOSE, 11.0, t.accent)),
+                ),
         )
+        .child(el().w_full().h(2.0).fill(t.accent))
 }
 
 fn pane_actions(s: &State, t: &tokens::Tokens) -> El {

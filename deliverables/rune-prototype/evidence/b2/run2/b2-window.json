@@ -1,0 +1,10 @@
+﻿{
+    "Exited":  true,
+    "Pid":  28036,
+    "CloseMainWindow":  true,
+    "Shots":  [
+                  "D:\\rune-b2\\e2e\\run2\\b2-2400ms.png",
+                  "D:\\rune-b2\\e2e\\run2\\b2-5000ms.png",
+                  "D:\\rune-b2\\e2e\\run2\\b2-6600ms.png"
+              ]
+}
