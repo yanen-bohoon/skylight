@@ -1,0 +1,20 @@
+全量 npm test（R3 稳定重跑，工作区 debug-d0，分支 yanen-bohoon/debug-product）
+command: GIT_DIR=<worktree gitdir> GIT_WORK_TREE=. npm test (node --test --test-isolation=none "test/*.test.mjs")
+exit_code: 1
+ℹ tests 2006
+ℹ pass 1989
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 10
+ℹ duration_ms 590197.50801
+
+failing_tests (7，均为既有基线同名):
+composition: every registered action reaches a real dependency (no *-unavailable)
+composition: profiles, guard and log settings are real files, not placeholders
+dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过
+serial_session open forwards presence options and permits an intermittent open without portPath
+已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪
+版本一致 + 二进制在 → 不调用安装，结果 ok
+重装后版本仍不对 → 结果失败，原因含实际版本与固定版本
+
+环境波动说明：npm-test-full-wsl-git-env-missing.txt（未设 worktree git env，3 条 encoding 因 git 退出 128 额外红）与 npm-test-full-load-variance.txt（重载下 4 条无关时序波动）不改变上述稳定计数。
