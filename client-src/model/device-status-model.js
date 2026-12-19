@@ -313,6 +313,159 @@ export function paneDebugHintOf(feedback) {
   return null;
 }
 
+function recordTextOf(value) {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+function recordResultOf(feedback) {
+  return feedback !== null && typeof feedback === 'object'
+    && feedback.result !== null && typeof feedback.result === 'object'
+    ? feedback.result
+    : {};
+}
+
+function recordObservedAtOf(feedback) {
+  if (Number.isFinite(feedback?.observedAt)) return feedback.observedAt;
+  if (Number.isFinite(feedback?.hostTime)) return feedback.hostTime;
+  return null;
+}
+
+function recordRestoreOf(feedback) {
+  const result = recordResultOf(feedback);
+  const raw = feedback?.restore ?? result.restore ?? null;
+  if (raw !== null && typeof raw === 'object') return recordTextOf(raw.status) ?? 'unknown';
+  return recordTextOf(raw);
+}
+
+function shortTextHash(text) {
+  let hash = 5381;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = ((hash * 33) + text.charCodeAt(index)) >>> 0;
+  }
+  return hash.toString(36);
+}
+
+/**
+ * 一条过程记录的稳定键：同一 operationId 的重复采样/阶段推进合并为一条；
+ * 没有 operationId 的旧/替代后端按动作/阶段/时间/快照/文本哈希区分。
+ */
+export function paneDebugRecordKeyOf(feedback, evidenceRef = null) {
+  if (feedback === null || typeof feedback !== 'object') return null;
+  const result = recordResultOf(feedback);
+  const operationId = recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId);
+  if (operationId !== null) return `op:${operationId}`;
+  const ref = evidenceRef !== null && typeof evidenceRef === 'object'
+    ? evidenceRef
+    : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
+  const action = recordTextOf(feedback.action) ?? recordTextOf(result.action) ?? '';
+  const phase = recordTextOf(feedback.phase) ?? recordTextOf(result.phase) ?? '';
+  const observedAt = recordObservedAtOf(feedback);
+  const snapshotId = recordTextOf(feedback.snapshotId) ?? recordTextOf(ref?.snapshotId) ?? '';
+  const sessionId = recordTextOf(feedback.sessionId) ?? recordTextOf(result.sessionId) ?? '';
+  const text = typeof feedback.text === 'string' ? feedback.text : '';
+  return `fb:${action}|${phase}|${observedAt ?? ''}|${snapshotId}|${sessionId}|${shortTextHash(text)}`;
+}
+
+/**
+ * 停止/清理状态（仅 `debug.session.close` 记录）。
+ *
+ * 窗口只按 Host 实际反馈判定：未收到终态（stopping/pending/…）显示「停止中」，
+ * 终态 failed 显示「清理未确认」，终态 succeeded 但恢复未确认/最终核未知时显示
+ * 「恢复未确认」——都不冒充「已停止」，也不提供任何恢复动作。
+ */
+export function paneDebugStopStateOf(feedback) {
+  if (feedback === null || typeof feedback !== 'object' || feedback.source !== 'debug') return null;
+  const result = recordResultOf(feedback);
+  const action = recordTextOf(feedback.action) ?? recordTextOf(result.action);
+  if (action !== 'debug.session.close') return null;
+  const phase = recordTextOf(feedback.phase) ?? recordTextOf(result.phase);
+  const coreState = recordTextOf(feedback.coreState) ?? recordTextOf(result.coreState);
+  const restore = recordRestoreOf(feedback);
+  const error = recordTextOf(feedback.error) ?? recordTextOf(result.error);
+  const restoreFailed = feedback.restoreFailed === true || result.restoreFailed === true
+    || restore === 'unverified' || restore === 'failed' || error === 'restore_failed';
+  if (phase === 'succeeded' || phase === 'completed') {
+    if (restoreFailed || coreState === 'unknown') {
+      return Object.freeze({
+        state: 'restore-unverified',
+        confirmed: true,
+        cleanup: 'complete',
+        restore: restore ?? null,
+        coreState: coreState ?? null,
+      });
+    }
+    return Object.freeze({
+      state: 'cleanup-complete',
+      confirmed: true,
+      cleanup: 'complete',
+      restore: restore ?? null,
+      coreState: coreState ?? null,
+    });
+  }
+  if (phase === 'failed' || phase === 'error') {
+    return Object.freeze({
+      state: 'cleanup-failed',
+      confirmed: false,
+      cleanup: 'failed',
+      restore: restore ?? null,
+      coreState: coreState ?? null,
+    });
+  }
+  if (phase === 'pending' || phase === 'waiting' || phase === 'armed'
+    || phase === 'queued' || phase === 'closing' || phase === 'stopping' || phase === 'running') {
+    return Object.freeze({
+      state: 'stopping',
+      confirmed: false,
+      cleanup: 'in-progress',
+      restore: restore ?? null,
+      coreState: coreState ?? null,
+    });
+  }
+  return Object.freeze({
+    state: 'unknown',
+    confirmed: false,
+    cleanup: null,
+    restore: restore ?? null,
+    coreState: coreState ?? null,
+  });
+}
+
+/**
+ * 把一条 Host 调试反馈转成只读过程记录（不新增任何调试字段，只保留 Host 给的事实）。
+ * `firstSeenAt/lastSeenAt` 是窗口侧观测时间，用于稳定排序与合并。
+ */
+export function paneDebugRecordOf(feedback, evidenceRef = null, {
+  deviceId = null,
+  at = null,
+  firstSeenAt = null,
+} = {}) {
+  if (feedback === null || typeof feedback !== 'object') return null;
+  const key = paneDebugRecordKeyOf(feedback, evidenceRef);
+  if (key === null) return null;
+  const result = recordResultOf(feedback);
+  const ref = evidenceRef !== null && typeof evidenceRef === 'object'
+    ? evidenceRef
+    : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
+  return Object.freeze({
+    key,
+    deviceId: recordTextOf(deviceId),
+    debugSessionId: recordTextOf(feedback.sessionId) ?? recordTextOf(result.sessionId),
+    operationId: recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId),
+    action: recordTextOf(feedback.action) ?? recordTextOf(result.action),
+    phase: recordTextOf(feedback.phase) ?? recordTextOf(result.phase),
+    observedAt: recordObservedAtOf(feedback),
+    active: paneDebugActiveOf(feedback),
+    stop: paneDebugStopStateOf(feedback),
+    feedback,
+    evidenceRef: ref,
+    firstSeenAt: Number.isFinite(firstSeenAt) ? firstSeenAt : (Number.isFinite(at) ? at : null),
+    lastSeenAt: Number.isFinite(at) ? at : null,
+  });
+}
+
+/** 每条设备最多保留的过程记录数（窗口侧只读缓存，超出丢最旧）。 */
+export const PANE_DEBUG_RECORD_LIMIT = 64;
+
 /** 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现；空闲只读目录，调试中才读状态。 */
 export const PANE_DEBUG_POLL_MS = DEVICE_STATUS_POLL_MS;
 
@@ -350,6 +503,9 @@ export class PaneDebugStatusModel {
   #lastFeedback = new Map();
   #lastState = new Map();
   #deviceSignatures = new Map();
+  #records = new Map();
+  #reading = new Map();
+  #lastViews = [];
 
   constructor({
     rpc,
@@ -375,6 +531,86 @@ export class PaneDebugStatusModel {
   };
 
   getSnapshot = () => this.#snapshot;
+
+  /**
+   * 记录展开/收起只是本地阅读动作：不读写 Host、不刷新、不改变调试状态。
+   * 每个 pane 会话只保留一个「正在阅读」的记录键；新事件到达不会改写它。
+   */
+  toggleReadingRecord = (sessionId, key, open = true) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return;
+    const next = new Map(this.#reading);
+    if (open === false) {
+      if (key === undefined || key === null || next.get(sessionId) === key) next.delete(sessionId);
+      else return;
+    } else if (typeof key === 'string' && key !== '') {
+      next.set(sessionId, key);
+    } else {
+      return;
+    }
+    this.#reading = next;
+    this.#republishViews();
+  };
+
+  setReadingRecord = (sessionId, key) => {
+    this.toggleReadingRecord(sessionId, key, true);
+  };
+
+  clearReadingRecord = (sessionId) => {
+    this.toggleReadingRecord(sessionId, null, false);
+  };
+
+  #republishViews() {
+    if (this.#lastViews.length === 0) return;
+    const views = this.#lastViews.map((view) => Object.freeze({
+      ...view,
+      readingKey: this.#reading.get(view.sessionId) ?? null,
+    }));
+    const bySession = {};
+    for (const view of views) bySession[view.sessionId] = view;
+    this.#publish({
+      sessions: Object.freeze(views),
+      bySession: Object.freeze(bySession),
+    });
+  }
+
+  #rememberRecord(deviceId, feedback, evidenceRef, at) {
+    if (typeof deviceId !== 'string' || deviceId === '') return;
+    if (feedback === null || typeof feedback !== 'object' || feedback.source !== 'debug') return;
+    const key = paneDebugRecordKeyOf(feedback, evidenceRef);
+    if (key === null) return;
+    const list = this.#records.get(deviceId) ?? [];
+    const index = list.findIndex((record) => record.key === key);
+    const existing = index >= 0 ? list[index] : null;
+    const next = paneDebugRecordOf(feedback, evidenceRef, {
+      deviceId,
+      at,
+      firstSeenAt: existing?.firstSeenAt ?? at,
+    });
+    if (next === null) return;
+    let updated;
+    if (index >= 0) {
+      updated = list.slice();
+      updated[index] = next;
+    } else {
+      updated = [...list, next];
+    }
+    while (updated.length > PANE_DEBUG_RECORD_LIMIT) updated.shift();
+    this.#records.set(deviceId, Object.freeze(updated));
+  }
+
+  #recordsFor(deviceId) {
+    if (typeof deviceId !== 'string' || deviceId === '') return Object.freeze([]);
+    const list = this.#records.get(deviceId);
+    if (!Array.isArray(list) || list.length === 0) return Object.freeze([]);
+    // 按 Host 观测时间升序（同时间保持先来后到）；只读副本，不改内部顺序。
+    const sorted = list.slice().sort((left, right) => {
+      const leftAt = Number.isFinite(left.observedAt) ? left.observedAt : (left.firstSeenAt ?? 0);
+      const rightAt = Number.isFinite(right.observedAt) ? right.observedAt : (right.firstSeenAt ?? 0);
+      if (leftAt !== rightAt) return leftAt - rightAt;
+      return (left.firstSeenAt ?? 0) - (right.firstSeenAt ?? 0);
+    });
+    return Object.freeze(sorted);
+  }
 
   /** 打开时一次读取；有串口会话时才保留低频发现轮询（空窗口零请求）。 */
   start = () => {
@@ -470,6 +706,9 @@ export class PaneDebugStatusModel {
         this.#lastFeedback.clear();
         this.#lastState.clear();
         this.#deviceSignatures.clear();
+        this.#records.clear();
+        this.#reading.clear();
+        this.#lastViews = [];
         this.#publish({ ...EMPTY_PANE_DEBUG_STATUS, status: 'ready', observedAt: this.#now(), pollMs: this.#pollMs });
         return this.#snapshot;
       }
@@ -486,6 +725,7 @@ export class PaneDebugStatusModel {
         this.#lastFeedback.clear();
         this.#lastState.clear();
         this.#deviceSignatures.clear();
+        this.#lastViews = [];
         this.#publish({
           ...EMPTY_PANE_DEBUG_STATUS,
           status: 'unavailable',
@@ -534,6 +774,8 @@ export class PaneDebugStatusModel {
           const evidenceRef = feedback !== null && feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
             ? feedback.evidenceRef
             : (recent?.evidenceRef !== null && typeof recent?.evidenceRef === 'object' ? recent.evidenceRef : null);
+          // 过程记录保留全部调试反馈（含关闭/结束后的旧现场）；active 只决定标题行提示。
+          this.#rememberRecord(deviceId, raw, evidenceRef, this.#now());
           if (feedback === null) this.#lastFeedback.delete(deviceId);
           else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
           const record = { feedback, evidenceRef, error: null };
@@ -555,8 +797,14 @@ export class PaneDebugStatusModel {
           this.#deviceSignatures.delete(deviceId);
         }
       }
+      for (const deviceId of [...this.#records.keys()]) {
+        if (!wanted.has(deviceId)) this.#records.delete(deviceId);
+      }
+      const sessionIds = new Set(sessions.map((session) => session.id));
+      for (const sessionId of [...this.#reading.keys()]) {
+        if (!sessionIds.has(sessionId)) this.#reading.delete(sessionId);
+      }
       const views = [];
-      const bySession = {};
       for (const { session, device } of matches) {
         const deviceId = device !== null && typeof device.deviceId === 'string' ? device.deviceId : null;
         const record = deviceId !== null ? byDevice.get(deviceId) ?? null : null;
@@ -571,10 +819,14 @@ export class PaneDebugStatusModel {
           stale: feedback?.stale === true,
           expired: feedback?.expired === true,
           readError: record?.error ?? null,
+          records: this.#recordsFor(deviceId),
+          readingKey: this.#reading.get(session.id) ?? null,
         });
-        bySession[session.id] = view;
         views.push(view);
       }
+      this.#lastViews = views;
+      const bySession = {};
+      for (const view of views) bySession[view.sessionId] = view;
       this.#publish({
         status: 'ready',
         sessions: Object.freeze(views),

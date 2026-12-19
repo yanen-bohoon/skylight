@@ -306,6 +306,10 @@ async function captureScenario(scenario, window, index) {
       await host.crash();
     }
     const steps = await runSteps((code) => tryRun(window, code), scenario.steps ?? [], () => {}, async (step) => {
+      // 证据用：记录当前 Host 调用快照（不产生新请求），用于证明展开/收起等阅读动作零请求。
+      if (step.kind === 'hostCalls') {
+        return { ok: true, calls: host.calls.map((entry) => entry.action), count: host.calls.length };
+      }
       host.publish(step.event, step.data ?? {});
       return { ok: true };
     });

@@ -353,6 +353,7 @@ export function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch,
     debug: paneDebug === null ? null : paneDebug.bySession?.[session.id] ?? null,
     onOpenDebugEvidence: paneDebug === null ? null : paneDebug.onOpenEvidence,
     onRefreshDebug: paneDebug === null ? null : paneDebug.onRefresh,
+    onToggleDebugRecord: paneDebug === null ? null : paneDebug.onToggleRecord,
   });
   const paneNodes = [
     ...terminalSessions.map(session => renderTerminalPane({
@@ -1091,6 +1092,8 @@ function SerialLogPanel(props) {
       bySession: paneDebugSnapshot.bySession ?? {},
       onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
       onRefresh: () => { void paneDebugModel.refresh({ force: true }); },
+      // 展开/收起过程记录只是本地阅读动作：只改模型里的阅读键，不发任何 Host 请求。
+      onToggleRecord: (sessionId, key, open) => { paneDebugModel.toggleReadingRecord(sessionId, key, open); },
     };
   // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
   const quittingModel = quittingSurface === null ? null : quittingSurface.model;

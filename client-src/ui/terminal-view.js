@@ -13,7 +13,7 @@ import { ClearGlyph, CopyGlyph, FilterGlyph, PauseGlyph, PlayGlyph, RefreshGlyph
 import { CONNECTION_ERROR_INFO } from '../lib/error-copy.js';
 import { SSH_TERMINAL_CSS, connectionErrorInfo, copyLogText,
    copyStatusLabel, formatCount, formatRate, presenceStatusBits, renderLogViewport, sendErrorLabel } from './log-view.js';
-import { renderPaneDebugStatus } from './device-status.js';
+import { renderPaneDebugRecords, renderPaneDebugStatus } from './device-status.js';
 import { SshTerminalControls } from './terminal-input.js';
 import { createSshTerminalOptions, defaultLoadXterm, readSshTerminalTheme } from './terminal-runtime.js';
 import { activeSearchInput } from './ui-state.js';
@@ -340,6 +340,7 @@ export function renderTerminalPane({
   debug = null,
   onOpenDebugEvidence = null,
   onRefreshDebug = null,
+  onToggleDebugRecord = null,
 }) {
   const activate = () => {
     if (!active) logModel.activateSession(session.id);
@@ -436,6 +437,11 @@ export function renderTerminalPane({
     t,
     onOpenEvidence: onOpenDebugEvidence,
     onRefresh: onRefreshDebug,
+  });
+  const paneDebugRecords = renderPaneDebugRecords(h, debug, {
+    t,
+    onOpenEvidence: onOpenDebugEvidence,
+    onToggleRecord: onToggleDebugRecord,
   });
   // 三条流提示语义不同，各自常驻、可以同时出现（评审 B1/S1/S2）：
   //   断流（一帧都收不到）、丢行（收到帧但中间少了行）、永久丢失（Host 缓冲溢出）。
@@ -939,6 +945,9 @@ export function renderTerminalPane({
     ),
     terminalView !== null
       ? terminalView
+      : paneDebugRecords,
+    terminalView !== null
+      ? null
       : renderLogViewport({ t, logModel, session, emptyNode, children: cliNode, logRefs }),
     composerNode,
   );

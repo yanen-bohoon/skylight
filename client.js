@@ -706,6 +706,65 @@ window.__ModuleLoader__.load({
       debugHintResumeFailedBody: 'Host 未确认目标已恢复；请检查调试会话与目标状态。',
       debugHintUnknownTitle: '调试状态未知',
       debugHintUnknownBody: 'Host 未提供可判定的 CPU 状态，按未知如实标注，不猜测。',
+      debugHintStoppingTitle: '停止中',
+      debugHintStoppingBody: '已请求停止，等待 Host 清理确认；确认前不显示停止完成。',
+      debugHintCleanupFailedTitle: '清理未确认',
+      debugHintCleanupFailedBody: 'Host 未确认清理完成；不显示停止完成，也不擅自恢复。',
+      debugHintRestoreUnverifiedTitle: '恢复未确认',
+      debugHintRestoreUnverifiedBody: 'Host 未确认目标恢复；不显示停止完成，也不擅自恢复。',
+      debugRecordsTitle: '过程记录',
+      debugRecordActive: '调试中',
+      debugRecordStopping: '停止中',
+      debugRecordCleanupComplete: '清理完成',
+      debugRecordCleanupFailed: '清理未确认',
+      debugRecordRestoreUnverified: '恢复未确认',
+      debugRecordStopUnknown: '停止状态未知',
+      debugRecordExpired: '已过期',
+      debugRecordStale: '已失效',
+      debugSceneOperation: '操作号',
+      debugSceneAction: '动作',
+      debugScenePhase: '阶段',
+      debugSceneTime: '时间',
+      debugSceneCore: '核',
+      debugSceneStop: '停止原因',
+      debugSceneStopId: '停止编号',
+      debugSceneStopState: '停止/清理状态',
+      debugSceneCleanup: '清理结果',
+      debugSceneCompleteness: '完整性',
+      debugSceneRestore: '恢复结果',
+      debugSceneSource: '来源',
+      debugSceneBeforeAfter: '前后状态',
+      debugSceneEvidence: '证据引用',
+      debugSceneError: '错误',
+      debugSceneWarning: '告警',
+      debugSceneSourceContext: '源码位置及上下文',
+      debugSceneVariables: '已采变量与插桩值',
+      debugSceneRegisters: '硬件寄存器原值与位域',
+      debugSceneBitfields: '寄存器位域',
+      debugSceneReverify: '复验',
+      debugSceneReverifyCondition: '条件',
+      debugSceneReverifyResult: '结果',
+      debugSceneReverifyAnomaly: '异常',
+      debugSceneReverifyEvidence: '相关现场',
+      debugSceneNotProvided: '未提供',
+      debugSceneExpired: '已过期，无法回看',
+      debugSceneEvicted: '已淘汰，无法回看',
+      debugGapSource: '未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。',
+      debugGapSourceUnmatched: '无法匹配：未提供快照或证据引用；窗口只读通道不提供源码位置。',
+      debugGapNoSnapshot: '未采集：本操作没有快照。',
+      debugGapVariables: '未提供：快照内容仅保存在 Host，需经 MCP debug_inspect.read 读取；窗口只读通道不返回变量与插桩值。',
+      debugGapRegisters: '未提供：窗口只读通道不返回寄存器原值。',
+      debugGapBitfields: '未提供：Host 未提供寄存器位域定义，无法验证位域。',
+      debugGapStopReason: '未提供：只读反馈不含停止原因。',
+      debugGapReverifyCondition: '未提供：只读反馈不含复验条件/触发配置。',
+      debugGapReverifyResult: '未提供：只读反馈不含判定结果（verdict/pass/计数）',
+      debugGapReverifyAnomaly: '未提供：只读反馈不含异常样本/异常计数。',
+      debugGapReverifyEvidence: '未提供：只读反馈不含相关现场引用。',
+      debugCleanupStopping: '清理中（Host 尚未确认完成）',
+      debugCleanupComplete: '清理完成（Host phase=succeeded；逐项清理明细未提供）',
+      debugCleanupFailed: '清理未确认（Host phase=failed）',
+      debugCleanupRestoreUnverified: '清理完成，但恢复未确认（Host phase=succeeded）',
+      debugCleanupUnknown: '清理状态未知（未收到 Host 确认）',
       deviceStaleSuffix: '（已失效）',
       deviceEvidence: '证据',
       deviceEvidenceMissing: '无法定位到原始片段（证据引用未提供）',
@@ -1322,6 +1381,65 @@ window.__ModuleLoader__.load({
       debugHintResumeFailedBody: 'The host did not confirm the target resumed; check the debug session and target state.',
       debugHintUnknownTitle: 'Debug state unknown',
       debugHintUnknownBody: 'The host provided no decidable CPU state; shown as unknown rather than guessed.',
+      debugHintStoppingTitle: 'Stopping',
+      debugHintStoppingBody: 'Stop requested; waiting for the host to confirm cleanup. Stop is not reported complete before confirmation.',
+      debugHintCleanupFailedTitle: 'Cleanup unconfirmed',
+      debugHintCleanupFailedBody: 'The host did not confirm cleanup; stop is not reported complete and nothing is auto-resumed.',
+      debugHintRestoreUnverifiedTitle: 'Restore unconfirmed',
+      debugHintRestoreUnverifiedBody: 'The host did not confirm the target resumed; stop is not reported complete and nothing is auto-resumed.',
+      debugRecordsTitle: 'Process record',
+      debugRecordActive: 'Debugging',
+      debugRecordStopping: 'Stopping',
+      debugRecordCleanupComplete: 'Cleanup complete',
+      debugRecordCleanupFailed: 'Cleanup unconfirmed',
+      debugRecordRestoreUnverified: 'Restore unconfirmed',
+      debugRecordStopUnknown: 'Stop state unknown',
+      debugRecordExpired: 'Expired',
+      debugRecordStale: 'Stale',
+      debugSceneOperation: 'Operation',
+      debugSceneAction: 'Action',
+      debugScenePhase: 'Phase',
+      debugSceneTime: 'Time',
+      debugSceneCore: 'Core',
+      debugSceneStop: 'Stop reason',
+      debugSceneStopId: 'Stop ID',
+      debugSceneStopState: 'Stop/cleanup state',
+      debugSceneCleanup: 'Cleanup result',
+      debugSceneCompleteness: 'Completeness',
+      debugSceneRestore: 'Restore result',
+      debugSceneSource: 'Source',
+      debugSceneBeforeAfter: 'Before/after',
+      debugSceneEvidence: 'Evidence ref',
+      debugSceneError: 'Error',
+      debugSceneWarning: 'Warning',
+      debugSceneSourceContext: 'Source location and context',
+      debugSceneVariables: 'Captured variables and instrumentation values',
+      debugSceneRegisters: 'Raw hardware registers and bitfields',
+      debugSceneBitfields: 'Register bitfields',
+      debugSceneReverify: 'Re-verification',
+      debugSceneReverifyCondition: 'Condition',
+      debugSceneReverifyResult: 'Result',
+      debugSceneReverifyAnomaly: 'Anomaly',
+      debugSceneReverifyEvidence: 'Related scene',
+      debugSceneNotProvided: 'Not provided',
+      debugSceneExpired: 'Expired; cannot review',
+      debugSceneEvicted: 'Evicted; cannot review',
+      debugGapSource: 'Not captured: the window read channel does not provide source locations/context (the snapshot has no DWARF/line table).',
+      debugGapSourceUnmatched: 'Cannot match: no snapshot or evidence reference was provided; the window read channel does not provide source locations.',
+      debugGapNoSnapshot: 'Not captured: this operation has no snapshot.',
+      debugGapVariables: 'Not provided: snapshot content is kept only on the Host and read via MCP debug_inspect.read; the window read channel does not return variables or instrumentation values.',
+      debugGapRegisters: 'Not provided: the window read channel does not return raw register values.',
+      debugGapBitfields: 'Not provided: the Host provides no register bitfield definitions, so bitfields cannot be verified.',
+      debugGapStopReason: 'Not provided: the read-only feedback has no stop reason.',
+      debugGapReverifyCondition: 'Not provided: the read-only feedback has no re-verification condition/trigger configuration.',
+      debugGapReverifyResult: 'Not provided: the read-only feedback has no verdict/pass/counts',
+      debugGapReverifyAnomaly: 'Not provided: the read-only feedback has no anomalous samples/counts.',
+      debugGapReverifyEvidence: 'Not provided: the read-only feedback has no related scene reference.',
+      debugCleanupStopping: 'Cleaning up (the Host has not confirmed completion)',
+      debugCleanupComplete: 'Cleanup complete (Host phase=succeeded; itemized cleanup details not provided)',
+      debugCleanupFailed: 'Cleanup unconfirmed (Host phase=failed)',
+      debugCleanupRestoreUnverified: 'Cleanup complete, but restore unconfirmed (Host phase=succeeded)',
+      debugCleanupUnknown: 'Cleanup state unknown (no Host confirmation)',
       deviceStaleSuffix: ' (stale)',
       deviceEvidence: 'Evidence',
       deviceEvidenceMissing: 'Cannot locate the source clip (no evidence reference)',
@@ -5044,6 +5162,159 @@ window.__ModuleLoader__.load({
       return null;
     }
 
+    function recordTextOf(value) {
+      return typeof value === 'string' && value !== '' ? value : null;
+    }
+
+    function recordResultOf(feedback) {
+      return feedback !== null && typeof feedback === 'object'
+        && feedback.result !== null && typeof feedback.result === 'object'
+        ? feedback.result
+        : {};
+    }
+
+    function recordObservedAtOf(feedback) {
+      if (Number.isFinite(feedback?.observedAt)) return feedback.observedAt;
+      if (Number.isFinite(feedback?.hostTime)) return feedback.hostTime;
+      return null;
+    }
+
+    function recordRestoreOf(feedback) {
+      const result = recordResultOf(feedback);
+      const raw = feedback?.restore ?? result.restore ?? null;
+      if (raw !== null && typeof raw === 'object') return recordTextOf(raw.status) ?? 'unknown';
+      return recordTextOf(raw);
+    }
+
+    function shortTextHash(text) {
+      let hash = 5381;
+      for (let index = 0; index < text.length; index += 1) {
+        hash = ((hash * 33) + text.charCodeAt(index)) >>> 0;
+      }
+      return hash.toString(36);
+    }
+
+    /**
+     * 一条过程记录的稳定键：同一 operationId 的重复采样/阶段推进合并为一条；
+     * 没有 operationId 的旧/替代后端按动作/阶段/时间/快照/文本哈希区分。
+     */
+    function paneDebugRecordKeyOf(feedback, evidenceRef = null) {
+      if (feedback === null || typeof feedback !== 'object') return null;
+      const result = recordResultOf(feedback);
+      const operationId = recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId);
+      if (operationId !== null) return `op:${operationId}`;
+      const ref = evidenceRef !== null && typeof evidenceRef === 'object'
+        ? evidenceRef
+        : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
+      const action = recordTextOf(feedback.action) ?? recordTextOf(result.action) ?? '';
+      const phase = recordTextOf(feedback.phase) ?? recordTextOf(result.phase) ?? '';
+      const observedAt = recordObservedAtOf(feedback);
+      const snapshotId = recordTextOf(feedback.snapshotId) ?? recordTextOf(ref?.snapshotId) ?? '';
+      const sessionId = recordTextOf(feedback.sessionId) ?? recordTextOf(result.sessionId) ?? '';
+      const text = typeof feedback.text === 'string' ? feedback.text : '';
+      return `fb:${action}|${phase}|${observedAt ?? ''}|${snapshotId}|${sessionId}|${shortTextHash(text)}`;
+    }
+
+    /**
+     * 停止/清理状态（仅 `debug.session.close` 记录）。
+     *
+     * 窗口只按 Host 实际反馈判定：未收到终态（stopping/pending/…）显示「停止中」，
+     * 终态 failed 显示「清理未确认」，终态 succeeded 但恢复未确认/最终核未知时显示
+     * 「恢复未确认」——都不冒充「已停止」，也不提供任何恢复动作。
+     */
+    function paneDebugStopStateOf(feedback) {
+      if (feedback === null || typeof feedback !== 'object' || feedback.source !== 'debug') return null;
+      const result = recordResultOf(feedback);
+      const action = recordTextOf(feedback.action) ?? recordTextOf(result.action);
+      if (action !== 'debug.session.close') return null;
+      const phase = recordTextOf(feedback.phase) ?? recordTextOf(result.phase);
+      const coreState = recordTextOf(feedback.coreState) ?? recordTextOf(result.coreState);
+      const restore = recordRestoreOf(feedback);
+      const error = recordTextOf(feedback.error) ?? recordTextOf(result.error);
+      const restoreFailed = feedback.restoreFailed === true || result.restoreFailed === true
+        || restore === 'unverified' || restore === 'failed' || error === 'restore_failed';
+      if (phase === 'succeeded' || phase === 'completed') {
+        if (restoreFailed || coreState === 'unknown') {
+          return Object.freeze({
+            state: 'restore-unverified',
+            confirmed: true,
+            cleanup: 'complete',
+            restore: restore ?? null,
+            coreState: coreState ?? null,
+          });
+        }
+        return Object.freeze({
+          state: 'cleanup-complete',
+          confirmed: true,
+          cleanup: 'complete',
+          restore: restore ?? null,
+          coreState: coreState ?? null,
+        });
+      }
+      if (phase === 'failed' || phase === 'error') {
+        return Object.freeze({
+          state: 'cleanup-failed',
+          confirmed: false,
+          cleanup: 'failed',
+          restore: restore ?? null,
+          coreState: coreState ?? null,
+        });
+      }
+      if (phase === 'pending' || phase === 'waiting' || phase === 'armed'
+        || phase === 'queued' || phase === 'closing' || phase === 'stopping' || phase === 'running') {
+        return Object.freeze({
+          state: 'stopping',
+          confirmed: false,
+          cleanup: 'in-progress',
+          restore: restore ?? null,
+          coreState: coreState ?? null,
+        });
+      }
+      return Object.freeze({
+        state: 'unknown',
+        confirmed: false,
+        cleanup: null,
+        restore: restore ?? null,
+        coreState: coreState ?? null,
+      });
+    }
+
+    /**
+     * 把一条 Host 调试反馈转成只读过程记录（不新增任何调试字段，只保留 Host 给的事实）。
+     * `firstSeenAt/lastSeenAt` 是窗口侧观测时间，用于稳定排序与合并。
+     */
+    function paneDebugRecordOf(feedback, evidenceRef = null, {
+      deviceId = null,
+      at = null,
+      firstSeenAt = null,
+    } = {}) {
+      if (feedback === null || typeof feedback !== 'object') return null;
+      const key = paneDebugRecordKeyOf(feedback, evidenceRef);
+      if (key === null) return null;
+      const result = recordResultOf(feedback);
+      const ref = evidenceRef !== null && typeof evidenceRef === 'object'
+        ? evidenceRef
+        : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
+      return Object.freeze({
+        key,
+        deviceId: recordTextOf(deviceId),
+        debugSessionId: recordTextOf(feedback.sessionId) ?? recordTextOf(result.sessionId),
+        operationId: recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId),
+        action: recordTextOf(feedback.action) ?? recordTextOf(result.action),
+        phase: recordTextOf(feedback.phase) ?? recordTextOf(result.phase),
+        observedAt: recordObservedAtOf(feedback),
+        active: paneDebugActiveOf(feedback),
+        stop: paneDebugStopStateOf(feedback),
+        feedback,
+        evidenceRef: ref,
+        firstSeenAt: Number.isFinite(firstSeenAt) ? firstSeenAt : (Number.isFinite(at) ? at : null),
+        lastSeenAt: Number.isFinite(at) ? at : null,
+      });
+    }
+
+    /** 每条设备最多保留的过程记录数（窗口侧只读缓存，超出丢最旧）。 */
+    const PANE_DEBUG_RECORD_LIMIT = 64;
+
     /** 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现；空闲只读目录，调试中才读状态。 */
     const PANE_DEBUG_POLL_MS = DEVICE_STATUS_POLL_MS;
 
@@ -5081,6 +5352,9 @@ window.__ModuleLoader__.load({
       #lastFeedback = new Map();
       #lastState = new Map();
       #deviceSignatures = new Map();
+      #records = new Map();
+      #reading = new Map();
+      #lastViews = [];
 
       constructor({
         rpc,
@@ -5106,6 +5380,86 @@ window.__ModuleLoader__.load({
       };
 
       getSnapshot = () => this.#snapshot;
+
+      /**
+       * 记录展开/收起只是本地阅读动作：不读写 Host、不刷新、不改变调试状态。
+       * 每个 pane 会话只保留一个「正在阅读」的记录键；新事件到达不会改写它。
+       */
+      toggleReadingRecord = (sessionId, key, open = true) => {
+        if (typeof sessionId !== 'string' || sessionId === '') return;
+        const next = new Map(this.#reading);
+        if (open === false) {
+          if (key === undefined || key === null || next.get(sessionId) === key) next.delete(sessionId);
+          else return;
+        } else if (typeof key === 'string' && key !== '') {
+          next.set(sessionId, key);
+        } else {
+          return;
+        }
+        this.#reading = next;
+        this.#republishViews();
+      };
+
+      setReadingRecord = (sessionId, key) => {
+        this.toggleReadingRecord(sessionId, key, true);
+      };
+
+      clearReadingRecord = (sessionId) => {
+        this.toggleReadingRecord(sessionId, null, false);
+      };
+
+      #republishViews() {
+        if (this.#lastViews.length === 0) return;
+        const views = this.#lastViews.map((view) => Object.freeze({
+          ...view,
+          readingKey: this.#reading.get(view.sessionId) ?? null,
+        }));
+        const bySession = {};
+        for (const view of views) bySession[view.sessionId] = view;
+        this.#publish({
+          sessions: Object.freeze(views),
+          bySession: Object.freeze(bySession),
+        });
+      }
+
+      #rememberRecord(deviceId, feedback, evidenceRef, at) {
+        if (typeof deviceId !== 'string' || deviceId === '') return;
+        if (feedback === null || typeof feedback !== 'object' || feedback.source !== 'debug') return;
+        const key = paneDebugRecordKeyOf(feedback, evidenceRef);
+        if (key === null) return;
+        const list = this.#records.get(deviceId) ?? [];
+        const index = list.findIndex((record) => record.key === key);
+        const existing = index >= 0 ? list[index] : null;
+        const next = paneDebugRecordOf(feedback, evidenceRef, {
+          deviceId,
+          at,
+          firstSeenAt: existing?.firstSeenAt ?? at,
+        });
+        if (next === null) return;
+        let updated;
+        if (index >= 0) {
+          updated = list.slice();
+          updated[index] = next;
+        } else {
+          updated = [...list, next];
+        }
+        while (updated.length > PANE_DEBUG_RECORD_LIMIT) updated.shift();
+        this.#records.set(deviceId, Object.freeze(updated));
+      }
+
+      #recordsFor(deviceId) {
+        if (typeof deviceId !== 'string' || deviceId === '') return Object.freeze([]);
+        const list = this.#records.get(deviceId);
+        if (!Array.isArray(list) || list.length === 0) return Object.freeze([]);
+        // 按 Host 观测时间升序（同时间保持先来后到）；只读副本，不改内部顺序。
+        const sorted = list.slice().sort((left, right) => {
+          const leftAt = Number.isFinite(left.observedAt) ? left.observedAt : (left.firstSeenAt ?? 0);
+          const rightAt = Number.isFinite(right.observedAt) ? right.observedAt : (right.firstSeenAt ?? 0);
+          if (leftAt !== rightAt) return leftAt - rightAt;
+          return (left.firstSeenAt ?? 0) - (right.firstSeenAt ?? 0);
+        });
+        return Object.freeze(sorted);
+      }
 
       /** 打开时一次读取；有串口会话时才保留低频发现轮询（空窗口零请求）。 */
       start = () => {
@@ -5201,6 +5555,9 @@ window.__ModuleLoader__.load({
             this.#lastFeedback.clear();
             this.#lastState.clear();
             this.#deviceSignatures.clear();
+            this.#records.clear();
+            this.#reading.clear();
+            this.#lastViews = [];
             this.#publish({ ...EMPTY_PANE_DEBUG_STATUS, status: 'ready', observedAt: this.#now(), pollMs: this.#pollMs });
             return this.#snapshot;
           }
@@ -5217,6 +5574,7 @@ window.__ModuleLoader__.load({
             this.#lastFeedback.clear();
             this.#lastState.clear();
             this.#deviceSignatures.clear();
+            this.#lastViews = [];
             this.#publish({
               ...EMPTY_PANE_DEBUG_STATUS,
               status: 'unavailable',
@@ -5265,6 +5623,8 @@ window.__ModuleLoader__.load({
               const evidenceRef = feedback !== null && feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
                 ? feedback.evidenceRef
                 : (recent?.evidenceRef !== null && typeof recent?.evidenceRef === 'object' ? recent.evidenceRef : null);
+              // 过程记录保留全部调试反馈（含关闭/结束后的旧现场）；active 只决定标题行提示。
+              this.#rememberRecord(deviceId, raw, evidenceRef, this.#now());
               if (feedback === null) this.#lastFeedback.delete(deviceId);
               else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
               const record = { feedback, evidenceRef, error: null };
@@ -5286,8 +5646,14 @@ window.__ModuleLoader__.load({
               this.#deviceSignatures.delete(deviceId);
             }
           }
+          for (const deviceId of [...this.#records.keys()]) {
+            if (!wanted.has(deviceId)) this.#records.delete(deviceId);
+          }
+          const sessionIds = new Set(sessions.map((session) => session.id));
+          for (const sessionId of [...this.#reading.keys()]) {
+            if (!sessionIds.has(sessionId)) this.#reading.delete(sessionId);
+          }
           const views = [];
-          const bySession = {};
           for (const { session, device } of matches) {
             const deviceId = device !== null && typeof device.deviceId === 'string' ? device.deviceId : null;
             const record = deviceId !== null ? byDevice.get(deviceId) ?? null : null;
@@ -5302,10 +5668,14 @@ window.__ModuleLoader__.load({
               stale: feedback?.stale === true,
               expired: feedback?.expired === true,
               readError: record?.error ?? null,
+              records: this.#recordsFor(deviceId),
+              readingKey: this.#reading.get(session.id) ?? null,
             });
-            bySession[session.id] = view;
             views.push(view);
           }
+          this.#lastViews = views;
+          const bySession = {};
+          for (const view of views) bySession[view.sessionId] = view;
           this.#publish({
             status: 'ready',
             sessions: Object.freeze(views),
@@ -14457,6 +14827,107 @@ window.__ModuleLoader__.load({
       background: color-mix(in srgb, var(--dsl-muted) 8%, var(--dsl-surface));
     }
     .dsl-presence-debug-unknown b { color: var(--dsl-muted); }
+    .dsl-presence-debug-stopping {
+      border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+      background: var(--dsl-warn-soft);
+    }
+    .dsl-presence-debug-stopping b { color: var(--dsl-warn); }
+    .dsl-presence-debug-cleanup-failed,
+    .dsl-presence-debug-restore-unverified {
+      border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
+      background: var(--dsl-danger-soft);
+    }
+    .dsl-presence-debug-cleanup-failed b,
+    .dsl-presence-debug-restore-unverified b { color: var(--dsl-danger); }
+    /* 过程记录：条件出现，普通运行不渲染；行内 details 点击就地展开只读现场。 */
+    .dsl-debug-records {
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      max-height: 240px;
+      padding: 4px 8px;
+      overflow: auto;
+      border-bottom: var(--dsl-hairline) solid var(--dsl-line);
+      background: var(--dsl-surface-muted);
+      font-size: 12px;
+    }
+    .dsl-debug-records-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--dsl-muted);
+    }
+    .dsl-debug-records-title { color: var(--dsl-heading); font-weight: 600; }
+    .dsl-debug-records-count { font-variant-numeric: tabular-nums; }
+    .dsl-debug-records-list { display: flex; flex-direction: column; gap: 2px; }
+    .dsl-debug-record {
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: var(--dsl-radius-md);
+      background: var(--dsl-surface);
+    }
+    .dsl-debug-record > summary {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 6px;
+      cursor: pointer;
+      list-style: none;
+    }
+    .dsl-debug-record > summary::-webkit-details-marker { display: none; }
+    .dsl-debug-record > summary:focus-visible { outline: 2px solid var(--dsl-primary); outline-offset: 1px; }
+    .dsl-debug-record-time { color: var(--dsl-muted); font-family: var(--dsl-font-mono); }
+    .dsl-debug-record-action { font-family: var(--dsl-font-mono); color: var(--dsl-text); }
+    .dsl-debug-record-phase { color: var(--dsl-muted); }
+    .dsl-debug-record-tag { font-weight: 600; }
+    .dsl-debug-record-tag-stopping { color: var(--dsl-warn); }
+    .dsl-debug-record-tag-cleanup-complete { color: var(--dsl-success-ink); }
+    .dsl-debug-record-tag-cleanup-failed,
+    .dsl-debug-record-tag-restore-unverified { color: var(--dsl-danger); }
+    .dsl-debug-record-tag-unknown { color: var(--dsl-muted); }
+    .dsl-debug-scene {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 6px 8px;
+      border-top: var(--dsl-hairline) solid var(--dsl-line);
+    }
+    .dsl-debug-scene-fields {
+      display: grid;
+      grid-template-columns: max-content minmax(0, 1fr);
+      gap: 1px 8px;
+      margin: 0;
+    }
+    .dsl-debug-scene-row { display: contents; }
+    .dsl-debug-scene-fields dt { color: var(--dsl-muted); }
+    .dsl-debug-scene-fields dd {
+      margin: 0;
+      min-width: 0;
+      font-family: var(--dsl-font-mono);
+      overflow-wrap: anywhere;
+    }
+    .dsl-debug-scene-gaps { display: flex; flex-direction: column; gap: 4px; }
+    .dsl-debug-scene-gap { display: flex; flex-direction: column; gap: 1px; }
+    .dsl-debug-scene-gap b { color: var(--dsl-muted); font-weight: 600; }
+    .dsl-debug-scene-gap span { color: var(--dsl-text); }
+    .dsl-debug-scene-full {
+      width: 100%;
+      max-height: 200px;
+      margin: 0;
+      padding: 5px 7px;
+      overflow: auto;
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: var(--dsl-radius-md);
+      background: var(--dsl-surface);
+      color: var(--dsl-text);
+      font: var(--dsl-font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .dsl-debug-scene .sh-btn { width: auto; flex: none; }
     .dsl-term-composer.dsl-offline .dsl-tc-input,
     .dsl-term-input-line.dsl-offline .dsl-term-entry { opacity: .7; }
     .dsl-term-composer.dsl-offline .dsl-tc-input:disabled { cursor: not-allowed; }
@@ -18931,6 +19402,7 @@ window.__ModuleLoader__.load({
       debug = null,
       onOpenDebugEvidence = null,
       onRefreshDebug = null,
+      onToggleDebugRecord = null,
     }) {
       const activate = () => {
         if (!active) logModel.activateSession(session.id);
@@ -19027,6 +19499,11 @@ window.__ModuleLoader__.load({
         t,
         onOpenEvidence: onOpenDebugEvidence,
         onRefresh: onRefreshDebug,
+      });
+      const paneDebugRecords = renderPaneDebugRecords(h, debug, {
+        t,
+        onOpenEvidence: onOpenDebugEvidence,
+        onToggleRecord: onToggleDebugRecord,
       });
       // 三条流提示语义不同，各自常驻、可以同时出现（评审 B1/S1/S2）：
       //   断流（一帧都收不到）、丢行（收到帧但中间少了行）、永久丢失（Host 缓冲溢出）。
@@ -19530,6 +20007,9 @@ window.__ModuleLoader__.load({
         ),
         terminalView !== null
           ? terminalView
+          : paneDebugRecords,
+        terminalView !== null
+          ? null
           : renderLogViewport({ t, logModel, session, emptyNode, children: cliNode, logRefs }),
         composerNode,
       );
@@ -26876,6 +27356,86 @@ window.__ModuleLoader__.load({
       unknown: Object.freeze({ title: 'debugHintUnknownTitle', body: 'debugHintUnknownBody' }),
     });
 
+    const STOP_HINT_COPY = Object.freeze({
+      stopping: Object.freeze({ title: 'debugHintStoppingTitle', body: 'debugHintStoppingBody' }),
+      'cleanup-failed': Object.freeze({ title: 'debugHintCleanupFailedTitle', body: 'debugHintCleanupFailedBody' }),
+      'restore-unverified': Object.freeze({ title: 'debugHintRestoreUnverifiedTitle', body: 'debugHintRestoreUnverifiedBody' }),
+      unknown: Object.freeze({ title: 'debugHintUnknownTitle', body: 'debugHintUnknownBody' }),
+    });
+
+    function stopHintKindOf(stop) {
+      if (stop === null || typeof stop !== 'object') return null;
+      if (stop.state === 'stopping' || stop.state === 'cleanup-failed' || stop.state === 'restore-unverified') return stop.state;
+      if (stop.state === 'unknown') return 'unknown';
+      return null;
+    }
+
+    function stopStateTextOf(stop, t) {
+      if (stop === null || typeof stop !== 'object') return null;
+      if (stop.state === 'stopping') return `${t('debugRecordStopping')}（${t('debugCleanupStopping')}）`;
+      if (stop.state === 'cleanup-complete') return t('debugRecordCleanupComplete');
+      if (stop.state === 'cleanup-failed') return t('debugRecordCleanupFailed');
+      if (stop.state === 'restore-unverified') return t('debugRecordRestoreUnverified');
+      if (stop.state === 'unknown') return t('debugRecordStopUnknown');
+      return null;
+    }
+
+    function stopTagOf(stop, t) {
+      if (stop === null || typeof stop !== 'object') return null;
+      if (stop.state === 'stopping') return t('debugRecordStopping');
+      if (stop.state === 'cleanup-complete') return t('debugRecordCleanupComplete');
+      if (stop.state === 'cleanup-failed') return t('debugRecordCleanupFailed');
+      if (stop.state === 'restore-unverified') return t('debugRecordRestoreUnverified');
+      if (stop.state === 'unknown') return t('debugRecordStopUnknown');
+      return null;
+    }
+
+    function cleanupTextOf(stop, t) {
+      if (stop === null || typeof stop !== 'object') return null;
+      if (stop.state === 'stopping') return t('debugCleanupStopping');
+      if (stop.state === 'cleanup-complete') return t('debugCleanupComplete');
+      if (stop.state === 'cleanup-failed') return t('debugCleanupFailed');
+      if (stop.state === 'restore-unverified') return t('debugCleanupRestoreUnverified');
+      return t('debugCleanupUnknown');
+    }
+
+    function renderStopHint(h, view, record, t) {
+      const stop = record !== null && record.stop !== null && record.stop !== undefined
+        ? record.stop
+        : (view.feedback !== null && typeof view.feedback === 'object' ? paneDebugStopStateOf(view.feedback) : null);
+      const kind = stopHintKindOf(stop);
+      if (kind === null) return null;
+      const copy = STOP_HINT_COPY[kind];
+      const dotClass = kind === 'stopping' ? 'dsl-dot-amber' : (kind === 'unknown' ? 'dsl-dot-gray' : 'dsl-dot-red');
+      const operationId = record?.operationId ?? (view.feedback?.operationId ?? null);
+      const phase = record?.phase ?? (view.feedback?.phase ?? null);
+      return h('div', {
+        key: 'debug-hint',
+        className: `dsl-presence dsl-presence-debug dsl-presence-debug-${kind}`,
+        role: kind === 'stopping' || kind === 'unknown' ? 'status' : 'alert',
+        'aria-live': 'polite',
+        'data-dsh-debug-hint': kind,
+        'data-dsh-debug-session': view.sessionId,
+        'data-dsl-session-id': view.sessionId,
+      },
+        h('span', { key: 'dot', className: `dsl-dot ${dotClass}` }),
+        h('div', { key: 'main', className: 'dsl-presence-main' },
+          h('b', null, t(copy.title)),
+          h('span', { className: 'dsl-presence-sub' }, t(copy.body)),
+          phase === null ? null : h('span', { className: 'dsl-presence-sub' }, `phase=${phase}`),
+          operationId === null
+            ? null
+            : h('span', { className: 'dsl-presence-sub' }, `${t('deviceFeedbackOperation')}：${operationId}`),
+        ),
+      );
+    }
+
+    function renderInactiveStopHint(h, view, t) {
+      const records = Array.isArray(view.records) ? view.records : [];
+      const latest = records.length > 0 ? records[records.length - 1] : null;
+      return renderStopHint(h, view, latest, t);
+    }
+
     /**
      * 单会话调试提示。
      *
@@ -26889,9 +27449,15 @@ window.__ModuleLoader__.load({
     function renderPaneDebugStatus(h, view, handlers = {}) {
       const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
       const none = Object.freeze({ chip: null, hint: null });
-      if (view === null || typeof view !== 'object' || view.active !== true
-        || view.feedback === null || typeof view.feedback !== 'object'
-        || !paneDebugActiveOf(view.feedback)) return none;
+      if (view === null || typeof view !== 'object') return none;
+      const active = view.active === true
+        && view.feedback !== null && typeof view.feedback === 'object'
+        && paneDebugActiveOf(view.feedback);
+      if (!active) {
+        // 调试结束/停止后标题行不保留「调试中」，但停止中/清理失败/恢复未确认仍需一条局部提示。
+        const stopHint = renderInactiveStopHint(h, view, t);
+        return stopHint === null ? none : Object.freeze({ chip: null, hint: stopHint });
+      }
       const feedback = view.feedback;
       const ref = feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
         ? feedback.evidenceRef
@@ -27027,6 +27593,295 @@ window.__ModuleLoader__.load({
         );
 
       return Object.freeze({ chip, hint });
+    }
+
+    /* ───────────────────────── 过程记录与只读现场 ───────────────────────── */
+
+    function sceneGapNode(h, key, label, state, text) {
+      return h('div', {
+        key: `gap-${key}`,
+        className: 'dsl-debug-scene-gap',
+        'data-dsh-scene-gap': key,
+        'data-dsh-scene-gap-state': state,
+      },
+        h('b', null, label),
+        h('span', null, text),
+      );
+    }
+
+    function sceneFieldRow(h, key, label, value, attrs = {}) {
+      return h('div', {
+        key: `field-${key}`,
+        className: 'dsl-debug-scene-row',
+        'data-dsh-scene-field': key,
+      },
+        h('dt', null, label),
+        h('dd', attrs, value),
+      );
+    }
+
+    function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
+      const feedback = record.feedback !== null && typeof record.feedback === 'object' ? record.feedback : {};
+      const ref = record.evidenceRef !== null && typeof record.evidenceRef === 'object'
+        ? record.evidenceRef
+        : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
+      const operationId = record.operationId ?? fieldOf(feedback, 'operationId');
+      const action = record.action ?? fieldOf(feedback, 'action');
+      const phase = record.phase ?? fieldOf(feedback, 'phase');
+      const observedAt = record.observedAt ?? observedAtOf(feedback);
+      const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
+      const core = fieldOf(feedback, 'coreState');
+      const restore = restoreOf(feedback);
+      const source = sourceOf(feedback);
+      const snapshotId = snapshotIdOf(feedback, ref);
+      const snapshotState = fieldOf(feedback, 'snapshotState');
+      const expired = fieldOf(feedback, 'expired') === true || ref?.expired === true
+        || snapshotState === 'expired' || snapshotState === 'evicted';
+      const expiredReason = fieldOf(feedback, 'expiredReason') ?? ref?.reason ?? null;
+      const stale = fieldOf(feedback, 'stale') === true;
+      const captureStatus = fieldOf(feedback, 'captureStatus');
+      const before = fieldOf(feedback, 'before');
+      const after = fieldOf(feedback, 'after');
+      const stopId = fieldOf(feedback, 'stopId');
+      const error = fieldOf(feedback, 'error');
+      const warning = fieldOf(feedback, 'warning');
+      const stop = record.stop ?? paneDebugStopStateOf(feedback);
+      const completenessParts = [];
+      if (captureStatus !== null) completenessParts.push(`captureStatus=${captureStatus}`);
+      if (snapshotState !== null && snapshotState !== 'none') completenessParts.push(`snapshotState=${snapshotState}`);
+      const completeness = completenessParts.length > 0
+        ? completenessParts.join(' · ')
+        : t('debugSceneNotProvided');
+      const evidenceText = evidenceTextOf(ref, snapshotId, operationId, t);
+      const openable = ref !== null && ref.kind !== undefined && (ref.kind === 'log' || ref.kind === 'raw');
+      const fullText = feedbackFullTextOf(feedback, ref, t);
+      const snapshotKnown = snapshotId !== null || (ref !== null && ref.kind === 'snapshot');
+      const snapshotExpiredState = snapshotState === 'evicted' || expiredReason === 'snapshot-not-found'
+        ? 'evicted'
+        : ((expired || snapshotState === 'expired') ? 'expired' : null);
+
+      const rows = [
+        sceneFieldRow(h, 'operation', t('debugSceneOperation'),
+          operationId ?? t('debugSceneNotProvided'),
+          operationId === null ? {} : { 'data-dsh-scene-operation-id': operationId }),
+        sceneFieldRow(h, 'action', t('debugSceneAction'),
+          action ?? t('debugSceneNotProvided'),
+          action === null ? {} : { 'data-dsh-scene-action': action }),
+        sceneFieldRow(h, 'phase', t('debugScenePhase'),
+          phase ?? t('debugSceneNotProvided'),
+          phase === null ? {} : { 'data-dsh-scene-phase': phase }),
+        sceneFieldRow(h, 'time', t('debugSceneTime'),
+          observedText ?? t('debugSceneNotProvided'),
+          observedAt === null ? {} : { 'data-dsh-scene-observed-at': String(observedAt) }),
+        sceneFieldRow(h, 'core', t('debugSceneCore'),
+          core ?? t('debugSceneNotProvided'),
+          core === null ? {} : { 'data-dsh-scene-core': core }),
+        sceneFieldRow(h, 'before-after', t('debugSceneBeforeAfter'),
+          before !== null || after !== null
+            ? `${before ?? t('debugSceneNotProvided')} → ${after ?? t('debugSceneNotProvided')}`
+            : t('debugSceneNotProvided'),
+          { 'data-dsh-scene-before-after': `${before ?? ''}|${after ?? ''}` }),
+        sceneFieldRow(h, 'stop-id', t('debugSceneStopId'),
+          stopId ?? t('debugSceneNotProvided'),
+          stopId === null ? {} : { 'data-dsh-scene-stop-id': stopId }),
+        // 只读反馈不含 stop reason：如实写缺口，不把 before/after 或 action 猜成停止原因。
+        sceneFieldRow(h, 'stop-reason', t('debugSceneStop'),
+          t('debugGapStopReason'),
+          { 'data-dsh-scene-stop-reason': 'not-provided' }),
+        sceneFieldRow(h, 'completeness', t('debugSceneCompleteness'),
+          completeness,
+          { 'data-dsh-scene-completeness': captureStatus ?? (snapshotState ?? 'not-provided') }),
+        sceneFieldRow(h, 'restore', t('debugSceneRestore'),
+          restore ?? t('debugSceneNotProvided'),
+          restore === null ? {} : { 'data-dsh-scene-restore': restore }),
+        sceneFieldRow(h, 'source', t('debugSceneSource'),
+          source ?? t('debugSceneNotProvided'),
+          source === null ? {} : { 'data-dsh-scene-source': source }),
+        sceneFieldRow(h, 'evidence', t('debugSceneEvidence'), evidenceText,
+          { 'data-dsh-scene-evidence': ref === null ? 'missing' : ref.kind }),
+      ];
+      if (error !== null) {
+        rows.push(sceneFieldRow(h, 'error', t('debugSceneError'), String(error), { 'data-dsh-scene-error': String(error) }));
+      }
+      if (warning !== null) {
+        rows.push(sceneFieldRow(h, 'warning', t('debugSceneWarning'), String(warning), { 'data-dsh-scene-warning': String(warning) }));
+      }
+      if (stop !== null) {
+        rows.push(sceneFieldRow(h, 'stop-state', t('debugSceneStopState'),
+          stopStateTextOf(stop, t) ?? t('debugSceneNotProvided'),
+          { 'data-dsh-scene-stop-state': stop.state }));
+        rows.push(sceneFieldRow(h, 'cleanup', t('debugSceneCleanup'),
+          cleanupTextOf(stop, t) ?? t('debugSceneNotProvided'),
+          { 'data-dsh-scene-cleanup': stop.cleanup ?? 'unknown' }));
+      }
+
+      const gaps = [];
+      if (snapshotKnown || ref !== null) {
+        gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'), 'not-captured', t('debugGapSource')));
+      } else {
+        gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'), 'unmatched', t('debugGapSourceUnmatched')));
+      }
+      const contentGapState = snapshotExpiredState !== null
+        ? snapshotExpiredState
+        : (snapshotKnown ? 'not-provided' : 'not-captured');
+      const contentGapText = snapshotExpiredState === 'expired'
+        ? `${t('debugSceneExpired')}${expiredReason === null ? '' : `（${expiredReason}）`}`
+        : (snapshotExpiredState === 'evicted'
+          ? `${t('debugSceneEvicted')}${expiredReason === null ? '' : `（${expiredReason}）`}`
+          : (snapshotKnown ? t('debugGapVariables') : t('debugGapNoSnapshot')));
+      gaps.push(sceneGapNode(h, 'variables', t('debugSceneVariables'), contentGapState, contentGapText));
+      const registerGapText = snapshotExpiredState === 'expired'
+        ? `${t('debugSceneExpired')}${expiredReason === null ? '' : `（${expiredReason}）`}`
+        : (snapshotExpiredState === 'evicted'
+          ? `${t('debugSceneEvicted')}${expiredReason === null ? '' : `（${expiredReason}）`}`
+          : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot')));
+      gaps.push(sceneGapNode(h, 'registers', t('debugSceneRegisters'), contentGapState, registerGapText));
+      gaps.push(sceneGapNode(h, 'bitfields', t('debugSceneBitfields'), 'not-provided', t('debugGapBitfields')));
+
+      const reverify = typeof action === 'string' && /(^|[._-])experiment/i.test(action);
+      if (reverify) {
+        gaps.push(sceneGapNode(h, 'reverify-condition', `${t('debugSceneReverify')} · ${t('debugSceneReverifyCondition')}`,
+          'not-provided', t('debugGapReverifyCondition')));
+        gaps.push(sceneGapNode(h, 'reverify-result', `${t('debugSceneReverify')} · ${t('debugSceneReverifyResult')}`,
+          'not-provided', `${t('debugGapReverifyResult')}（phase=${phase ?? t('debugSceneNotProvided')}）`));
+        gaps.push(sceneGapNode(h, 'reverify-anomaly', `${t('debugSceneReverify')} · ${t('debugSceneReverifyAnomaly')}`,
+          'not-provided', t('debugGapReverifyAnomaly')));
+        gaps.push(sceneGapNode(h, 'reverify-evidence', `${t('debugSceneReverify')} · ${t('debugSceneReverifyEvidence')}`,
+          ref === null ? 'not-provided' : 'provided',
+          ref === null ? t('debugGapReverifyEvidence') : evidenceText));
+      }
+
+      return h('div', {
+        key: 'scene',
+        className: 'dsl-debug-scene',
+        'data-dsh-debug-scene': 'true',
+        'data-dsh-debug-scene-key': record.key,
+        'data-dsh-debug-scene-operation-id': operationId ?? undefined,
+        'data-dsh-debug-scene-snapshot-id': snapshotId ?? undefined,
+        'data-dsh-debug-scene-expired': expired ? 'true' : undefined,
+        'data-dsh-debug-scene-stale': stale ? 'true' : undefined,
+      },
+        h('dl', { key: 'fields', className: 'dsl-debug-scene-fields' }, ...rows),
+        h('div', { key: 'gaps', className: 'dsl-debug-scene-gaps' }, ...gaps),
+        h('pre', {
+          key: 'full',
+          className: 'dsl-debug-scene-full',
+          'data-dsh-debug-scene-full': 'true',
+        }, fullText),
+        openable && typeof onOpenEvidence === 'function'
+          ? h('button', {
+            key: 'open-evidence',
+            type: 'button',
+            className: 'sh-btn',
+            'data-dsh-debug-record-evidence-open': ref.kind,
+            onClick: () => onOpenEvidence(ref),
+          }, ref.kind === 'log' ? t('deviceOpenInLog') : t('deviceOpenInHistory'))
+          : null,
+      );
+    }
+
+    function renderDebugRecord(h, record, { t, sessionId, open, onOpenEvidence, onToggleRecord }) {
+      const feedback = record.feedback !== null && typeof record.feedback === 'object' ? record.feedback : {};
+      const observedAt = record.observedAt ?? observedAtOf(feedback);
+      const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
+      const core = fieldOf(feedback, 'coreState');
+      const restore = restoreOf(feedback);
+      const snapshotState = fieldOf(feedback, 'snapshotState');
+      const expired = fieldOf(feedback, 'expired') === true || snapshotState === 'expired' || snapshotState === 'evicted';
+      const stale = fieldOf(feedback, 'stale') === true;
+      const stop = record.stop ?? paneDebugStopStateOf(feedback);
+      const stopTag = stopTagOf(stop, t);
+      const summaryChildren = [
+        h('span', {
+          key: 'time',
+          className: 'dsl-debug-record-time',
+          ...(observedAt === null ? {} : { 'data-dsh-debug-record-observed-at': String(observedAt) }),
+        }, observedText ?? t('debugSceneNotProvided')),
+        h('span', { key: 'action', className: 'dsl-debug-record-action' }, record.action ?? t('debugSceneNotProvided')),
+        record.phase === null
+          ? null
+          : h('span', { key: 'phase', className: 'dsl-debug-record-phase' }, record.phase),
+        record.operationId === null
+          ? null
+          : h('span', { key: 'operation', className: 'dsl-debug-chip-op' }, record.operationId),
+        core === null ? null : h('span', { key: 'core' }, `core=${core}`),
+        restore === null ? null : h('span', { key: 'restore' }, `restore=${restore}`),
+        record.active === true
+          ? h('span', { key: 'active', className: 'dsl-debug-chip-tag' }, t('debugRecordActive'))
+          : null,
+        stopTag === null
+          ? null
+          : h('span', {
+            key: 'stop',
+            className: `dsl-debug-record-tag dsl-debug-record-tag-${stop.state}`,
+            'data-dsh-debug-record-stop-state': stop.state,
+          }, stopTag),
+        expired ? h('span', { key: 'expired', className: 'dsl-debug-chip-expired' }, t('debugRecordExpired')) : null,
+        stale ? h('span', { key: 'stale', className: 'dsl-debug-chip-stale' }, t('debugRecordStale')) : null,
+      ].filter((part) => part !== null);
+
+      const detailsProps = {
+        key: record.key,
+        className: 'dsl-debug-record',
+        'data-dsh-debug-record': 'true',
+        'data-dsh-debug-record-key': record.key,
+        'data-dsh-debug-record-session': sessionId,
+        'data-dsh-debug-record-operation-id': record.operationId ?? undefined,
+        'data-dsh-debug-record-action': record.action ?? undefined,
+        'data-dsh-debug-record-phase': record.phase ?? undefined,
+      };
+      if (typeof onToggleRecord === 'function') {
+        detailsProps.open = open === true;
+        detailsProps.onToggle = (event) => {
+          const nextOpen = event !== null && typeof event === 'object'
+            && event.currentTarget !== null && event.currentTarget !== undefined
+            && event.currentTarget.open === true;
+          onToggleRecord(sessionId, record.key, nextOpen);
+        };
+      }
+      return h('details', detailsProps,
+        h('summary', { key: 'summary', className: 'dsl-debug-record-summary' }, ...summaryChildren),
+        renderDebugRecordScene(h, record, { t, onOpenEvidence }),
+      );
+    }
+
+    /**
+     * 右栏过程记录（挂在所属会话 pane 内、终端时间线之上；普通运行没有记录时不渲染）。
+     * 每条记录是一个原生 details：点击就地展开只读现场，展开/收起只走本地阅读状态。
+     */
+    function renderPaneDebugRecords(h, view, handlers = {}) {
+      if (view === null || typeof view !== 'object') return null;
+      const records = Array.isArray(view.records) ? view.records : [];
+      if (records.length === 0) return null;
+      const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
+      const sessionId = view.sessionId;
+      const readingKey = typeof view.readingKey === 'string' ? view.readingKey : null;
+      const onOpenEvidence = typeof handlers.onOpenEvidence === 'function' ? handlers.onOpenEvidence : null;
+      const onToggleRecord = typeof handlers.onToggleRecord === 'function' ? handlers.onToggleRecord : null;
+      return h('section', {
+        key: 'debug-records',
+        className: 'dsl-debug-records',
+        'data-dsh-debug-records': 'true',
+        'data-dsh-debug-record-session': sessionId,
+        'aria-label': t('debugRecordsTitle'),
+      },
+        h('div', { key: 'head', className: 'dsl-debug-records-head' },
+          h('b', { className: 'dsl-debug-records-title' }, t('debugRecordsTitle')),
+          h('span', {
+            className: 'dsl-debug-records-count',
+            'data-dsh-debug-record-count': String(records.length),
+          }, String(records.length)),
+        ),
+        h('div', { key: 'list', className: 'dsl-debug-records-list' },
+          ...records.map((record) => renderDebugRecord(h, record, {
+            t,
+            sessionId,
+            open: readingKey !== null && readingKey === record.key,
+            onOpenEvidence,
+            onToggleRecord,
+          })),
+        ),
+      );
     }
     // @client-src:end
     // @client-src:ui/panel
@@ -27365,6 +28220,7 @@ window.__ModuleLoader__.load({
         debug: paneDebug === null ? null : paneDebug.bySession?.[session.id] ?? null,
         onOpenDebugEvidence: paneDebug === null ? null : paneDebug.onOpenEvidence,
         onRefreshDebug: paneDebug === null ? null : paneDebug.onRefresh,
+        onToggleDebugRecord: paneDebug === null ? null : paneDebug.onToggleRecord,
       });
       const paneNodes = [
         ...terminalSessions.map(session => renderTerminalPane({
@@ -28103,6 +28959,8 @@ window.__ModuleLoader__.load({
           bySession: paneDebugSnapshot.bySession ?? {},
           onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
           onRefresh: () => { void paneDebugModel.refresh({ force: true }); },
+          // 展开/收起过程记录只是本地阅读动作：只改模型里的阅读键，不发任何 Host 请求。
+          onToggleRecord: (sessionId, key, open) => { paneDebugModel.toggleReadingRecord(sessionId, key, open); },
         };
       // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
       const quittingModel = quittingSurface === null ? null : quittingSurface.model;

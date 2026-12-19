@@ -97,9 +97,9 @@ export function stepScript(step) {
 export async function runSteps(run, steps, log = () => {}, hostStep = null) {
   const results = [];
   for (const step of steps) {
-    if (step.kind === 'hostEvent' && typeof hostStep === 'function') {
+    if ((step.kind === 'hostEvent' || step.kind === 'hostCalls') && typeof hostStep === 'function') {
       const outcome = await hostStep(step);
-      results.push({ step: 'hostEvent', type: step.event, ...(outcome ?? {}) });
+      results.push({ step: step.kind, type: step.event, ...(outcome ?? {}) });
       if (outcome !== null && typeof outcome === 'object' && outcome.ok === false) return { ok: false, step, results };
       continue;
     }
