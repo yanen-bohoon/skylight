@@ -91,6 +91,7 @@ export const INTERNAL_AUDIT_ACTIONS = Object.freeze([
   DEVICE_READ_ACTION_NAMES.STATE,
   // v2.0 五工具：调试动作也要可追溯（尤其是触碰硬件前被拒绝的 reset/capture）。
   ...DEBUG_ACTION_LIST,
+  'debug.approval',
 ]);
 
 const ALL_AUDIT_ACTIONS = Object.freeze([...HOST_AUDIT_ACTIONS, ...INTERNAL_AUDIT_ACTIONS]);
@@ -139,6 +140,9 @@ export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze(['snapshotId', 'stopId', 'c
 
 /** 某个动作能写的 `details` 键：公开动作只有 §6 那 6 个，内部动作再并上批次 1 的 4 个。 */
 function detailKeysFor(action) {
+  if (action === 'debug.approval') {
+    return ['grantId', 'grantResult', 'deviceId', 'actions', 'impact', 'scope', 'expiresAt', 'maxPauseMs'];
+  }
   if (DEBUG_ACTION_LIST.includes(action)) {
     return [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS, ...DEBUG_AUDIT_DETAIL_KEYS];
   }

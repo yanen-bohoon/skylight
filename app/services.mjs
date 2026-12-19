@@ -19,6 +19,7 @@ import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
 import { debugOpenOcdEnabled } from '../host/debug-gate.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
+import { createDebugApprovals } from '../host/debug-approvals.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -208,8 +209,11 @@ export function createHostServices({
   // ⑦ v2.0 五工具：唯一真实调试执行入口。默认关闭（三条门见 host/debug-gate.js）；
   //    关闭时只是不建适配器/进程/计时器/监听的普通对象。v1.3 起旧 D1 sim.debug /
   //    D4 debug.openocd 壳入口与专用服务已删除，五工具关闭时不再回退到旧入口。
+  const enabled = debugOpenOcdEnabled(env);
+  const approvals = enabled ? createDebugApprovals({ home: env.SKYLIGHT_HOME, audit: hostAudit, now }) : null;
   const debugTools = createDebugToolService({
-    enabled: debugOpenOcdEnabled(env),
+    enabled,
+    approvedGrants: approvals?.grants ?? (() => []),
     devices,
     serial,
     audit: hostAudit,
@@ -228,6 +232,7 @@ export function createHostServices({
     audit: hostAudit,
     devices,
     debugTools,
+    debugApproval: approvals?.decide,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {

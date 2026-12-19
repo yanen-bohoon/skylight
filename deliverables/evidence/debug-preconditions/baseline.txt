@@ -1,0 +1,248 @@
+{"phase":"disabled","pid":5304,"lists":1,"starts":0,"commands":[],"visible":[{"probeRef":"usb-serial:COM91","kind":"usb-serial-function","locator":"COM91","vendorId":"303A","productId":"1001","serialNumber":"CC:68:C7:8D:B4:0C","manufacturer":null,"recognized":true},{"probeRef":"usb-serial:COM92","kind":"usb-serial-function","locator":"COM92","vendorId":"303A","productId":"1001","serialNumber":"AA:BB:CC:DD:EE:FF","manufacturer":null,"recognized":true},{"probeRef":"usb-serial:COM93","kind":"usb-serial-function","locator":"COM93","vendorId":"1234","productId":"1001","serialNumber":"CC:68:C7:8D:B4:0C","manufacturer":null,"recognized":false}]}
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+System.Management.Automation.RemoteException
+AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+System.Management.Automation.RemoteException
++ [
++   {
++     kind: 'usb-serial-function',
++     locator: 'COM91',
++     manufacturer: null,
++     probeRef: 'usb-serial:COM91',
++     productId: '1001',
++     recognized: true,
++     serialNumber: 'CC:68:C7:8D:B4:0C',
++     vendorId: '303A'
++   },
++   {
++     kind: 'usb-serial-function',
++     locator: 'COM92',
++     manufacturer: null,
++     probeRef: 'usb-serial:COM92',
++     productId: '1001',
++     recognized: true,
++     serialNumber: 'AA:BB:CC:DD:EE:FF',
++     vendorId: '303A'
++   },
++   {
++     kind: 'usb-serial-function',
++     locator: 'COM93',
++     manufacturer: null,
++     probeRef: 'usb-serial:COM93',
++     productId: '1001',
++     recognized: false,
++     serialNumber: 'CC:68:C7:8D:B4:0C',
++     vendorId: '1234'
++   }
++ ]
+- []
+System.Management.Automation.RemoteException
+    at file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:85:14
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  generatedMessage: true,
+  code: 'ERR_ASSERTION',
+  actual: [
+    {
+      probeRef: 'usb-serial:COM91',
+      kind: 'usb-serial-function',
+      locator: 'COM91',
+      vendorId: '303A',
+      productId: '1001',
+      serialNumber: 'CC:68:C7:8D:B4:0C',
+      manufacturer: null,
+      recognized: true
+    },
+    {
+      probeRef: 'usb-serial:COM92',
+      kind: 'usb-serial-function',
+      locator: 'COM92',
+      vendorId: '303A',
+      productId: '1001',
+      serialNumber: 'AA:BB:CC:DD:EE:FF',
+      manufacturer: null,
+      recognized: true
+    },
+    {
+      probeRef: 'usb-serial:COM93',
+      kind: 'usb-serial-function',
+      locator: 'COM93',
+      vendorId: '1234',
+      productId: '1001',
+      serialNumber: 'CC:68:C7:8D:B4:0C',
+      manufacturer: null,
+      recognized: false
+    }
+  ],
+  expected: [],
+  operator: 'deepStrictEqual',
+  diff: 'simple'
+}
+System.Management.Automation.RemoteException
+Node.js v24.15.0
+{"phase":"scope","pid":18208,"lists":1,"starts":0,"commands":[],"visible":[{"probeRef":"usb-serial:COM91","kind":"usb-serial-function","locator":"COM91","vendorId":"303A","productId":"1001","serialNumber":"CC:68:C7:8D:B4:0C","manufacturer":null,"recognized":true},{"probeRef":"usb-serial:COM92","kind":"usb-serial-function","locator":"COM92","vendorId":"303A","productId":"1001","serialNumber":"AA:BB:CC:DD:EE:FF","manufacturer":null,"recognized":true},{"probeRef":"usb-serial:COM93","kind":"usb-serial-function","locator":"COM93","vendorId":"1234","productId":"1001","serialNumber":"CC:68:C7:8D:B4:0C","manufacturer":null,"recognized":false}]}
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+System.Management.Automation.RemoteException
+AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+System.Management.Automation.RemoteException
++ [
++   {
++     kind: 'usb-serial-function',
++     locator: 'COM91',
++     manufacturer: null,
++     probeRef: 'usb-serial:COM91',
++     productId: '1001',
++     recognized: true,
++     serialNumber: 'CC:68:C7:8D:B4:0C',
++     vendorId: '303A'
++   },
++   {
++     kind: 'usb-serial-function',
++     locator: 'COM92',
++     manufacturer: null,
++     probeRef: 'usb-serial:COM92',
++     productId: '1001',
++     recognized: true,
++     serialNumber: 'AA:BB:CC:DD:EE:FF',
++     vendorId: '303A'
++   },
++   {
++     kind: 'usb-serial-function',
++     locator: 'COM93',
++     manufacturer: null,
++     probeRef: 'usb-serial:COM93',
++     productId: '1001',
++     recognized: false,
++     serialNumber: 'CC:68:C7:8D:B4:0C',
++     vendorId: '1234'
++   }
++ ]
+- []
+System.Management.Automation.RemoteException
+    at file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:85:14
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  generatedMessage: true,
+  code: 'ERR_ASSERTION',
+  actual: [
+    {
+      probeRef: 'usb-serial:COM91',
+      kind: 'usb-serial-function',
+      locator: 'COM91',
+      vendorId: '303A',
+      productId: '1001',
+      serialNumber: 'CC:68:C7:8D:B4:0C',
+      manufacturer: null,
+      recognized: true
+    },
+    {
+      probeRef: 'usb-serial:COM92',
+      kind: 'usb-serial-function',
+      locator: 'COM92',
+      vendorId: '303A',
+      productId: '1001',
+      serialNumber: 'AA:BB:CC:DD:EE:FF',
+      manufacturer: null,
+      recognized: true
+    },
+    {
+      probeRef: 'usb-serial:COM93',
+      kind: 'usb-serial-function',
+      locator: 'COM93',
+      vendorId: '1234',
+      productId: '1001',
+      serialNumber: 'CC:68:C7:8D:B4:0C',
+      manufacturer: null,
+      recognized: false
+    }
+  ],
+  expected: [],
+  operator: 'deepStrictEqual',
+  diff: 'simple'
+}
+System.Management.Automation.RemoteException
+Node.js v24.15.0
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+System.Management.Automation.RemoteException
+AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"host/internal","message":"未知动作 debug.approval"}}
+System.Management.Automation.RemoteException
+false !== true
+System.Management.Automation.RemoteException
+    at check (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:77:31)
+    at file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:112:51
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: 'strictEqual',
+  diff: 'simple'
+}
+System.Management.Automation.RemoteException
+Node.js v24.15.0
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+System.Management.Automation.RemoteException
+AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"host/internal","message":"未知动作 debug.approval"}}
+System.Management.Automation.RemoteException
+false !== true
+System.Management.Automation.RemoteException
+    at check (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:77:31)
+    at file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:112:51
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: 'strictEqual',
+  diff: 'simple'
+}
+System.Management.Automation.RemoteException
+Node.js v24.15.0
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+System.Management.Automation.RemoteException
+AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"permission_denied","message":"目标 CC:68:C7:8D:B4:0C 对应多个候选探针，目标不唯一","stage":"preflight","executed":false,"retryable":false,"details":{"reason":"target-ambiguous","deviceId":"esp32s3:CC:68:C7:8D:B4:0C","candidates":["usb-serial:COM91","usb-serial:COM93"]}}}
+System.Management.Automation.RemoteException
+false !== true
+System.Management.Automation.RemoteException
+    at check (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:77:31)
+    at file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:114:41
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: 'strictEqual',
+  diff: 'simple'
+}
+System.Management.Automation.RemoteException
+Node.js v24.15.0
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+System.Management.Automation.RemoteException
+AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"permission_denied","message":"目标 CC:68:C7:8D:B4:0C 对应多个候选探针，目标不唯一","stage":"preflight","executed":false,"retryable":false,"details":{"reason":"target-ambiguous","deviceId":"esp32s3:CC:68:C7:8D:B4:0C","candidates":["usb-serial:COM91","usb-serial:COM93"]}}}
+System.Management.Automation.RemoteException
+false !== true
+System.Management.Automation.RemoteException
+    at check (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:77:31)
+    at file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/devicebar-electron/deliverables/evidence/debug-preconditions/check.mjs:114:41
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: 'strictEqual',
+  diff: 'simple'
+}
+System.Management.Automation.RemoteException
+Node.js v24.15.0

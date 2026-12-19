@@ -1,0 +1,170 @@
+// Node 24. Each phase is a separate Host process. Intercept only OS USB and process boundaries.
+import assert from 'node:assert/strict';
+import cp from 'node:child_process';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const [, , phase, home] = process.argv;
+if (!phase) {
+  const root = mkdtempSync(join(tmpdir(), 'offline-A-'));
+  try {
+    for (const name of ['disabled', 'scope', 'external', 'unknown', 'restart', 'reordered']) {
+      const result = cp.spawnSync(process.execPath, [fileURLToPath(import.meta.url), name, root],
+        { stdio: 'inherit', timeout: 35000 });
+      if (result.status !== 0) process.exitCode = 1;
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+} else {
+  const mac = 'CC:68:C7:8D:B4:0C', deviceId = 'esp32s3:' + mac, projectKey = 'project-a';
+  const port = { path: 'COM91', vendorId: '303A', productId: '1001', serialNumber: mac };
+  let ports = [port, { ...port, path: 'COM92', serialNumber: 'AA:BB:CC:DD:EE:FF' },
+    { ...port, path: 'COM93', vendorId: '1234' }];
+  let lists = 0, starts = 0;
+  globalThis.fakeList = async () => { lists++; return ports; };
+  registerHooks({ resolve(specifier, context, next) {
+    if (specifier === 'serialport') return { shortCircuit: true,
+      url: 'data:text/javascript,export class SerialPort { static list() {return globalThis.fakeList()} }' };
+    return next(specifier, context);
+  } });
+  const command = join(home, 'offline-only.exe'), commands = [];
+  const spawn = cp.spawn;
+  cp.spawn = (exe, args, opts) => {
+    starts++;
+    assert.equal(exe, command);
+    assert.ok(args.includes('adapter serial ' + mac));
+    const child = spawn(process.execPath, [resolve('test/fixtures/debug-fake-openocd.mjs'), ...args], opts);
+    let buffer = '';
+    child.stderr.on('data', data => {
+      buffer += data;
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const line of lines) if (line.includes('[fake] cmd ')) commands.push(line.split('[fake] cmd ')[1].split(' examined=')[0]);
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  const { createHostServices } = await import('../../../app/services.mjs');
+  const { createHostServer } = await import('../../../host/host-server.js');
+  const { actionHarness, ROOT_TOKEN } = await import('../../../test/action-harness.mjs');
+  const grant = { id: 'test-A', projectKey, deviceId, actions: ['connect','capture'], impact: ['connect','capture'],
+    expiresAt: Date.now() + 300000 };
+  const env = { SKYLIGHT_HOME: home, SKYLIGHT_DEBUG_GRANTS: JSON.stringify([{ ...grant, id: 'dev' }]),
+    FAKE_OPENOCD_MODE: phase === 'external' ? 'split-race-probe' : phase === 'unknown' ? 'hang-read' : 'normal',
+    SKYLIGHT_DEBUG_OPENOCD: phase === 'disabled' ? '0' : '1', SKYLIGHT_OPENOCD_PATH: command };
+  const services = createHostServices({ env, dataDir: home, logsDir: join(home, 'logs') });
+  const { dispatcher, clients, tokenForProject } = actionHarness({ services });
+  if (phase === 'reordered') tokenForProject('other', 'mcp');
+  const token = tokenForProject(projectKey, 'mcp');
+  const host = createHostServer({ dispatcher, clientRegistry: clients });
+  const url = 'http://127.0.0.1:' + await host.listen();
+  const post = async (path, body, auth) => (await fetch(url + path, { method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-skylight-token': auth }, body: JSON.stringify(body) })).json();
+  const rpc = (decision, auth = ROOT_TOKEN, kind = 'shell') => post('/rpc',
+    { action: 'debug.approval', client: { kind, pid: 1 }, params: { projectKey, decision, grant } }, auth);
+  let seq = 0;
+  const call = async (args, project = projectKey, auth = token) => {
+    const result = await post('/mcp?token=' + encodeURIComponent(auth), { jsonrpc: '2.0', id: ++seq, method: 'tools/call',
+      params: { name: args.action === 'capture' ? 'debug_control' : 'debug_session', arguments: { project, ...args } } }, auth);
+    assert.ok(result.result, JSON.stringify(result));
+    return JSON.parse(result.result.content[0].text);
+  };
+  const probes = { action: 'probes' };
+  const open = { action: 'open', deviceRef: deviceId, probeRef: 'usb-serial:COM91', profileRef: 'esp32s3',
+    grantRef: grant.id, requestId: 'open-' + phase };
+  const check = r => { assert.equal(r.ok, true, JSON.stringify(r)); return r; };
+  const deny = r => { assert.equal(r.ok, false, JSON.stringify(r)); return r.error; };
+  const disk = file => JSON.parse(readFileSync(join(home, file + '.json'), 'utf8')).entries;
+  const log = details => console.log(JSON.stringify({ phase, pid: process.pid, lists, starts, commands, ...details }));
+  try {
+    if (phase === 'disabled' || phase === 'scope') {
+      const visible = check(await call(probes)).probes;
+      log({ visible });
+      assert.deepEqual(visible, []);
+      if (phase === 'disabled') {
+        deny(await call(open));
+        assert.equal(lists, 0);
+      } else {
+        assert.equal(deny(await call({ ...open, grantRef: 'dev' })).details.reason, 'grant-not-found');
+        assert.equal(deny(await rpc('approve', token)).code, 'host/unauthorized');
+        assert.equal(deny(await rpc('approve', ROOT_TOKEN, 'cli')).code, 'host/unauthorized');
+        check(await rpc('approve'));
+        const allowed = check(await call(probes)).probes;
+        assert.deepEqual(allowed.map(p => p.probeRef), [open.probeRef]);
+        assert.deepEqual(check(await call(probes, 'other', tokenForProject('other','mcp'))).probes, []);
+        for (const [name, candidates] of Object.entries({
+          wrong: [ { ...port, serialNumber: 'AA:BB:CC:DD:EE:FF' } ], missing: [{ ...port, serialNumber: null }],
+          wrongVendor: [{ ...port, vendorId: '1234' }], duplicate: [port, port], ambiguous: [port, { ...port, path: 'COM94' }],
+        })) {
+          ports = candidates;
+          const error = deny(await call({ ...open, requestId: name }));
+          log({ name, reason: error.details.reason });
+          assert.equal(error.code, 'permission_denied');
+          assert.deepEqual(check(await call(probes)).probes, []);
+        }
+        check(await rpc('revoke'));
+      }
+      assert.equal(starts, 0);
+      assert.equal(commands.length, 0);
+    } else {
+      if (['external','unknown'].includes(phase)) check(await rpc('approve'));
+      assert.equal(starts, 0);
+      if (phase === 'restart' || phase === 'reordered') {
+        const stale = deny(await call({ action: 'capture', sessionId: 'dbg-1', generation: 1,
+          requestId: 'retry-A', grantRef: grant.id, maxPauseMs: 800, include: [{ kind: 'registers', names: ['pc'] }] }));
+        assert.equal(stale.code, 'stale_session');
+        assert.equal(starts + commands.length, 0);
+        log({ beforeExplicitOpen: stale.code });
+      }
+      const { sessionId, generation } = check(await call(open)).session;
+      const capture = { action: 'capture', sessionId, generation, requestId: phase === 'external' ? 'external' : 'retry-A',
+        grantRef: grant.id, maxPauseMs: 800, include: [{ kind: 'registers', names: ['pc'] }] };
+      const before = commands.length;
+      const result = await call(capture);
+      const delta = commands.length - before;
+      log({ delta, code: result.error?.code, reason: result.error?.details?.reason, ownership: result.ownership,
+        after: result.after, restore: result.restore });
+      const error = deny(result);
+      if (phase === 'external') {
+        assert.deepEqual([result.ownership, result.after, result.restore], ['external','halted','preserved']);
+        check(await rpc('revoke'));
+        const count = commands.length;
+        assert.equal(deny(await call({ ...capture, requestId: 'revoked' })).details.reason, 'grant-not-found');
+        assert.equal(commands.length, count);
+        assert.deepEqual(check(await call(probes)).probes, []);
+        const closed = check(await call({ action: 'close', sessionId, generation }));
+        assert.equal(closed.finalCores[0].state, 'halted');
+        assert.equal(commands.filter(c => /^halt/.test(c)).length, 1);
+        assert.ok(!commands.some(c => /^(resume|reg |reset)/.test(c)));
+        log({ cleanup: closed.cleanup, final: closed.finalCores[0].state });
+      } else if (phase === 'unknown') {
+        const row = disk('debug-request-ledger').find(r => r.requestId === 'retry-A');
+        assert.deepEqual([error.code, result.after, result.restore, row.state], ['restore_failed','unknown','unverified','unknown']);
+      } else {
+        assert.equal(delta, 0);
+        assert.equal(error.details.reason, 'operation-reconciliation-required');
+        assert.equal(starts, 1);
+      }
+    }
+  } finally { await host.close(); await services.dispose(); }
+  if (phase === 'external') {
+    const records = disk('host-audit');
+    const decisions = records.filter(r => r.action === 'debug.approval' && r.outcome === 'succeeded');
+    assert.deepEqual(decisions.map(r => r.details.grantResult), ['approved','revoked','approved','revoked']);
+    for (const row of decisions) {
+      assert.equal(row.actor, 'human');
+      assert.equal(row.project, projectKey);
+      assert.equal(row.details.deviceId, deviceId);
+      assert.equal(row.details.scope, 'device');
+      assert.equal(row.details.actions, 'connect,capture');
+      assert.equal(row.details.impact, 'connect,capture');
+      assert.ok(row.details.expiresAt > row.at);
+    }
+    const audit = records.map(({ actor, action, outcome, details }) =>
+      [actor, action, outcome, details.grantId, details.grantResult, details.requestId]);
+    log({ audit });
+    for (const expected of ['approved','used','revoked','grant-not-found']) assert.ok(audit.some(row => row[4] === expected));
+  }
+}

@@ -218,6 +218,7 @@ function loadElfRegistry(env, elfs) {
  *   adapterFactory?: Function | null,
  *   enumerateProbes?: Function | null,
  *   grants?: Array<object>,
+ *   approvedGrants?: Function | null,
  *   elfs?: object | null,
  *   closeTimeoutMs?: number,
  *   openTimeoutMs?: number,
@@ -234,6 +235,7 @@ export function createDebugToolService({
   adapterFactory = null,
   enumerateProbes = null,
   grants = null,
+  approvedGrants = null,
   elfs = null,
   closeTimeoutMs = undefined,
   openTimeoutMs = 20_000,
@@ -245,8 +247,8 @@ export function createDebugToolService({
   }
   const gateProblem = debugOpenOcdGateProblem(env);
   const active = enabled === true && gateProblem === null;
-  // grant 是隔离根/前缀环境里的配置：每次授权前重新加载，revoke 在下一次干预前生效。
-  const grantsNow = () => loadGrants({ env, grants });
+  // 生产组合只读 F1 审批状态。每次授权前重新加载，撤销在下一次干预前生效。
+  const grantsNow = approvedGrants ?? (() => loadGrants({ env, grants }));
   const elfRegistry = loadElfRegistry(env, elfs);
   const sessions = new Map();
   const closedSessions = new Map();
@@ -350,6 +352,12 @@ export function createDebugToolService({
     ? join(resolve(ledgerHome), 'debug-request-ledger.json')
     : null;
   const ledgerEntries = new Map();
+  // 登记序号、会话号及代次都可能在重启后重新分配。旧进程未决项只用于
+  // 阻止重放，不把别的主体的引用、结果或参数返回给新登记的客户端。
+  const unresolvedAfterRestart = new Set();
+  function restartKey(project, target, id) {
+    return JSON.stringify([project, target.split(/:session:|:probe:/, 1)[0], id]);
+  }
   let ledgerPersistError = null;
   let ledgerLoadError = null;
   const UNCERTAIN_OUTCOME_CODES = new Set(['state_unknown', 'restore_failed', 'timeout', 'cancelled', 'disconnected']);
@@ -433,6 +441,10 @@ export function createDebugToolService({
           ?? (row.instanceId === instanceId ? 'previous-instance-in-flight' : 'previous-process-in-flight'),
       };
       loaded.set(entry.key, entry);
+      const project = entry.key.split('\u0000')[1];
+      if (project && entry.targetKey && entry.requestId) {
+        unresolvedAfterRestart.add(restartKey(project, entry.targetKey, entry.requestId));
+      }
     }
     for (const [key, entry] of loaded) ledgerEntries.set(key, entry);
     const persisted = persistRequestLedger();
@@ -619,6 +631,12 @@ export function createDebugToolService({
         });
       }
       return reconcileLedgerEntry(ledgerEntry, id);
+    }
+    if (unresolvedAfterRestart.has(restartKey(projectKey, String(targetKey), id))) {
+      return debugError('state_unknown', '上次 Host 有同项目、设备和请求号的未决操作，请先对账', {
+        stage: 'operation', executed: false, retryable: false,
+        details: { reason: 'operation-reconciliation-required', requestId: id },
+      });
     }
     const operationId = textOf(ctx?.operationId);
     const entry = { digest, state: 'running', result: null, operationId };
@@ -1295,21 +1313,33 @@ export function createDebugToolService({
 
   /* ───────────────────────── debug_session ───────────────────────── */
 
-  async function defaultEnumerateProbes() {
+  async function defaultEnumerateProbes({ scope }) {
+    if (!active) return [];
     // 只读系统枚举：serialport.list() 不打开端口、不启动 OpenOCD；动态 import 避免
     // 默认关闭时把原生串口模块带进启动路径。
     try {
       const { SerialPort } = await import('serialport');
       const ports = await SerialPort.list();
-      return ports.map((port) => ({
+      const grants = grantsNow();
+      const candidates = ports.filter(port => String(port.vendorId).toUpperCase() === '303A'
+        && String(port.productId) === '1001' && textOf(port.path) !== null);
+      return candidates.filter(port => {
+        const mac = textOf(port.serialNumber)?.toUpperCase();
+        if (!mac || !MAC_PATTERN.test(mac)) return false;
+        // 在授权过滤和展示截断之前判重，不能隐藏歧义后再认领目标。
+        if (candidates.filter(other => other.path === port.path
+          || textOf(other.serialNumber)?.toUpperCase() === mac).length !== 1) return false;
+        return grants.some(grant => ['connect', 'open'].some(action => ['connect', 'control'].some(impact =>
+          evaluateGrant(grant, { projectKey: scope.projectKey, deviceId: `esp32s3:${mac}`, action, impact, now: now() }).ok)));
+      }).map((port) => ({
         probeRef: `usb-serial:${port.path}`,
         kind: 'usb-serial-function',
         locator: port.path,
         vendorId: port.vendorId ?? null,
         productId: port.productId ?? null,
         serialNumber: port.serialNumber ?? null,
-        manufacturer: port.manufacturer ?? null,
-        recognized: ['0483', '303A', '0403', '1366'].includes(String(port.vendorId ?? '').toUpperCase()),
+        recognized: true,
+        identitySource: 'usb-serial-number',
       }));
     } catch {
       return [];
@@ -1537,7 +1567,7 @@ export function createDebugToolService({
             ...impact === null ? {} : { impact },
             ...grantRef === null ? {} : { grantId: grantRef },
           },
-          next: 'issue a matching grant via scripts/debug-five/grant.mjs and retry',
+          next: approvedGrants ? 'request human approval via debug.approval' : 'issue a matching grant via scripts/debug-five/grant.mjs and retry',
         }),
       };
     }
@@ -1597,25 +1627,27 @@ export function createDebugToolService({
         details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
     }
+    const authorizeConnect = () => requireGrant(ctx, params, scope, {
+      auditAction: DEBUG_TOOL_ACTIONS.debug_session,
+      action: 'connect', deviceId: target.deviceId, impact: 'control',
+      actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
+    });
+    if (approvedGrants) {
+      const initial = authorizeConnect();
+      if (initial.failure !== undefined) return initial.failure;
+    }
     const probeBinding = await resolveProbeBinding(params, scope, target);
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
         reason: probeBinding.failure.error.details?.reason ?? 'probe-binding-failed',
         stage: probeBinding.failure.error.stage, requestId: params.requestId, deviceId: target.deviceId,
+        grantId: params.grantRef,
       });
       return probeBinding.failure;
     }
     const probe = probeBinding.binding;
     // S1：连接可能暂停或复位，必须在 spawn/连接/目标干预之前核对 connect 动作与 control 影响授权。
-    const auth = requireGrant(ctx, params, scope, {
-      auditAction: DEBUG_TOOL_ACTIONS.debug_session,
-      action: 'connect',
-      deviceId: target.deviceId,
-      impact: 'control',
-      actionAliases: ['open'],
-      impactAliases: ['connect'],
-      requestId: params.requestId,
-    });
+    const auth = authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
     // ELF 只接受受控引用（配置表里的 key），不接任意路径；解析失败在连接前拒绝。
     let loadedElf = null;
