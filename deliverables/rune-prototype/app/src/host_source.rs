@@ -150,7 +150,48 @@ pub enum HostEvent {
 
 /// 后台启动只读接入；数据通过有界 `tx` 回传，每次回传后 `waker` 唤醒 UI。
 pub fn spawn(discovery: Option<String>, tx: SyncSender<HostEvent>, waker: Waker) {
-    thread::spawn(move || run(discovery, tx, waker));
+    thread::spawn(move || run(DiscoverySource::Legacy { explicit: discovery }, tx, waker));
+}
+
+/// B1：生产入口的生命周期模块已经把 discovery 解析/校验完（hello + /health + 发现文件），
+/// 这里直接用固定地址连只读数据面；不再要求 `SKYLIGHT_HOME`/隔离标记。
+pub(crate) fn spawn_resolved(url: String, token: String, tx: SyncSender<HostEvent>, waker: Waker) {
+    thread::spawn(move || run(DiscoverySource::Fixed(Discovery { url, token }), tx, waker));
+}
+
+/// discovery 来源：旧的隔离只读路径每次重读文件；生产入口用生命周期层给的一份固定结果。
+enum DiscoverySource {
+    Legacy { explicit: Option<String> },
+    Fixed(Discovery),
+}
+
+impl DiscoverySource {
+    fn load(&self) -> Result<Discovery, String> {
+        match self {
+            DiscoverySource::Fixed(discovery) => Ok(discovery.clone()),
+            DiscoverySource::Legacy { explicit } => {
+                let home = match std::env::var("SKYLIGHT_HOME") {
+                    Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+                    _ => {
+                        return Err(
+                            "Host 只读接入需要 SKYLIGHT_HOME（隔离 home）与 SKYLIGHT_INSTANCE（与隔离 Host 的 --instance 一致）"
+                                .to_string(),
+                        );
+                    }
+                };
+                let instance = match std::env::var("SKYLIGHT_INSTANCE") {
+                    Ok(value) if !value.trim().is_empty() => value,
+                    _ => {
+                        return Err(
+                            "Host 只读接入需要 SKYLIGHT_HOME（隔离 home）与 SKYLIGHT_INSTANCE（与隔离 Host 的 --instance 一致）"
+                                .to_string(),
+                        );
+                    }
+                };
+                load_discovery(explicit.as_deref(), &home, &instance)
+            }
+        }
+    }
 }
 
 fn send_main(tx: &SyncSender<HostEvent>, event: HostEvent) {
@@ -159,42 +200,14 @@ fn send_main(tx: &SyncSender<HostEvent>, event: HostEvent) {
     let _ = tx.send(event);
 }
 
-fn run(discovery: Option<String>, tx: SyncSender<HostEvent>, waker: Waker) {
-    let home = match std::env::var("SKYLIGHT_HOME") {
-        Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
-        _ => {
-            send_main(
-                &tx,
-                HostEvent::Error(
-                    "Host 只读接入需要 SKYLIGHT_HOME（隔离 home）与 SKYLIGHT_INSTANCE（与隔离 Host 的 --instance 一致）"
-                        .to_string(),
-                ),
-            );
-            (waker)();
-            return;
-        }
-    };
-    let instance = match std::env::var("SKYLIGHT_INSTANCE") {
-        Ok(value) if !value.trim().is_empty() => value,
-        _ => {
-            send_main(
-                &tx,
-                HostEvent::Error(
-                    "Host 只读接入需要 SKYLIGHT_HOME（隔离 home）与 SKYLIGHT_INSTANCE（与隔离 Host 的 --instance 一致）"
-                        .to_string(),
-                ),
-            );
-            (waker)();
-            return;
-        }
-    };
+fn run(source: DiscoverySource, tx: SyncSender<HostEvent>, waker: Waker) {
     let mut last_error = String::new();
     let active = Arc::new(AtomicU64::new(0));
     let mut next_generation = 0u64;
     let mut subscription: Option<(u64, String)> = None;
     let mut last_endpoint: Option<(String, u16, String)> = None;
     loop {
-        let discovered = match load_discovery(discovery.as_deref(), &home, &instance) {
+        let discovered = match source.load() {
             Ok(value) => value,
             Err(error) => {
                 if let Some((_, _)) = subscription.take() {
@@ -1063,7 +1076,7 @@ fn load_discovery(explicit: Option<&str>, home: &Path, instance: &str) -> Result
 
 // ────────────────────────────── HTTP ──────────────────────────────
 
-fn split_url(url: &str) -> Result<(String, u16), String> {
+pub(crate) fn split_url(url: &str) -> Result<(String, u16), String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| LOOPBACK_URL_HINT.to_string())?;
@@ -1110,14 +1123,29 @@ fn rpc(host: &str, port: u16, token: &str, action: &str, params: &str) -> Result
 }
 
 fn http_request(host: &str, port: u16, path: &str, token: Option<&str>, body: Option<&str>) -> Result<(u16, String), String> {
+    http_request_with(host, port, "POST", path, token, body, Duration::from_secs(10))
+}
+
+/// B1 生命周期层复用：/health 用 GET 且要 1.5s 超时；/rpc 的关闭动作用 POST。
+/// 只暴露底层请求原语，动作白名单仍由 `rpc()` 与生命周期模块各自把关。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn http_request_with(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect((host, port)).map_err(|error| format!("连接 Host 失败: {error}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(timeout))
         .map_err(|error| error.to_string())?;
     let body = body.unwrap_or("");
     let authority = host_authority(host, port);
     let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     if let Some(token) = token {

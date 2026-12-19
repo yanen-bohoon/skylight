@@ -1,8 +1,11 @@
 //! Host 适配层（R4 Standards 2 拆分）：Host 事件 → UI 状态投影、
 //! 固定订阅选择、日志清空、有界队列批取。行为与拆分前 `main.rs` 完全一致。
 use rune::Waker;
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::thread;
 
+use crate::host_lifecycle::{self, HostControl};
 use crate::host_source;
 use crate::log_model::LogLine;
 use crate::{HOST_EVENT_QUEUE, HostSubscription, MAX_LINES, State};
@@ -13,8 +16,38 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(HOST_EVENT_QUEUE);
     s.host_rx = Some(rx);
-    let discovery = std::env::var("SKYLIGHT_DISCOVERY").ok();
-    host_source::spawn(discovery, tx, waker);
+    if s.host_legacy {
+        // 旧的隔离只读路径（R1）：要求 SKYLIGHT_HOME/INSTANCE + `.host-isolated.json`，
+        // 保留给定向测试与历史证据；正常入口不走这里。
+        let discovery = std::env::var("SKYLIGHT_DISCOVERY").ok();
+        host_source::spawn(discovery, tx, waker);
+        return;
+    }
+    // 生产入口：先解析/拉起/附着 Host（可能耗时），不能阻塞 UI 线程，因此整体放到后台线程。
+    let control = Arc::new(HostControl::new());
+    s.host_control = Some(Arc::clone(&control));
+    thread::spawn(move || match host_lifecycle::ensure_host() {
+        Ok(session) => {
+            let discovery = session.discovery.clone();
+            // 窗口可能在启动期间关闭：install 返回 false 时它会关掉刚拉起的 Host，
+            // 这里不能再起数据面线程（否则会连一个正在退出的 Host）。
+            if control.install(session) {
+                host_source::spawn_resolved(discovery.url, discovery.token, tx, waker);
+            }
+        }
+        Err(error) => {
+            let _ = tx.send(host_source::HostEvent::Error(error));
+            (waker)();
+        }
+    });
+}
+
+/// 窗口关闭：只有本进程拉起的 Host 才发 `host.shutdown`；附着到别人的 Host 不动。
+/// 由 `App::on_close` 调用（同步、最多等待约 5s，失败才终止自己拉起的子进程）。
+pub(crate) fn on_close(s: &mut State) {
+    if let Some(control) = s.host_control.take() {
+        control.shutdown("window-close");
+    }
 }
 
 pub(crate) fn host_event_is_current(s: &State, session_id: &str, generation: u64, connection: u64) -> bool {

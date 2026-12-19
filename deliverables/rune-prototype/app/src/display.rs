@@ -149,8 +149,11 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
         ("HOST 连接中".to_string(), t.warn_ink, t.warn_soft)
     } else if s.host_status.state == host_source::LogStreamState::Reconnecting {
         ("HOST 重连中".to_string(), t.warn_ink, t.warn_soft)
-    } else {
+    } else if s.host_legacy {
         ("HOST 只读".to_string(), t.shell_success_ink, t.success_soft)
+    } else {
+        // B1：生产入口已接通 Host 生命周期；数据面此时仍是只读骨架（写能力按批次接入）。
+        ("HOST 已连接".to_string(), t.shell_success_ink, t.success_soft)
     };
     row()
         .key("host-status")
@@ -160,7 +163,11 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
         .fill(fill)
         .center()
         .help(if s.host_mode {
-            "数据源：Host（只读；discovery/rpc/events）"
+            if s.host_legacy {
+                "数据源：Host（隔离只读；discovery/rpc/events）"
+            } else {
+                "数据源：Host（生产入口；discovery/rpc/events；B1 只读数据面）"
+            }
         } else {
             "数据源：夹具（BENCH-SIMULATED）"
         })

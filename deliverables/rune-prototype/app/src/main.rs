@@ -12,6 +12,8 @@
 
 mod display;
 mod host_adapter;
+mod host_lifecycle;
+mod host_runtime;
 mod host_source;
 mod icons;
 mod log_model;
@@ -19,6 +21,8 @@ mod terminal_replay;
 mod tokens;
 
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::Duration;
 
 use host_adapter::*;
 use log_model::*;
@@ -103,8 +107,12 @@ struct State {
     terminal_cols: usize,
     terminal_rows: usize,
     terminal_alt_screen: bool,
-    // Host 只读接入。
+    // Host 接入。
     host_mode: bool,
+    /// 旧隔离只读路径（SKYLIGHT_SOURCE=host）：保留给定向测试/历史证据，正常入口为 false。
+    host_legacy: bool,
+    /// 生产生命周期句柄（拉起/附着/关闭）；只有生产 Host 模式有值。
+    host_control: Option<Arc<crate::host_lifecycle::HostControl>>,
     host_running: bool,
     host_version: String,
     host_sessions: Vec<host_source::SessionInfo>,
@@ -137,14 +145,23 @@ const MAX_HOST_EVENTS_PER_POLL: usize = 64;
 
 impl Default for State {
     fn default() -> Self {
-        let host_mode = std::env::var("SKYLIGHT_SOURCE")
-            .map(|value| value.eq_ignore_ascii_case("host"))
-            .unwrap_or(false);
         let perf_feed = std::env::var("SKYLIGHT_PERF_FEED")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| *value > 0.0)
             .unwrap_or(0.0);
+        let source = std::env::var("SKYLIGHT_SOURCE").unwrap_or_default();
+        let scene_requested = std::env::args().skip(1).any(|arg| {
+            arg == "--scene" || arg.starts_with("--scene=")
+        });
+        // 生产入口：正常启动（无 --scene/无测试 env）就是 Host 模式。
+        // 保留两种测试路径：SKYLIGHT_SOURCE=host（旧隔离只读）与 --scene /
+        // SKYLIGHT_SOURCE=fixture / 性能夹具（确定性夹具，用于视觉与性能证据）。
+        let host_legacy = source.eq_ignore_ascii_case("host");
+        let host_mode = host_legacy
+            || (!scene_requested
+                && !source.eq_ignore_ascii_case("fixture")
+                && perf_feed == 0.0);
         let recording = terminal_replay::load_recording();
         Self {
             scene: Scene::LogActive,
@@ -202,6 +219,8 @@ impl Default for State {
             terminal_rows: recording.rows,
             terminal_alt_screen: recording.alt_screen,
             host_mode,
+            host_legacy,
+            host_control: None,
             host_running: false,
             host_version: String::new(),
             host_sessions: Vec::new(),
@@ -507,7 +526,7 @@ fn main() {
         poll: Some(poll),
         ..AppSpec::new("Skylight Prototype", (1280.0, 820.0), State::default, display::view)
     });
-    let mut app = app.titlebar(rune::Titlebar::new(40.0)).on_ready(move |_| {
+    let app = app.titlebar(rune::Titlebar::new(40.0)).on_ready(move |_| {
         if let Some(start) = PROCESS_START.get() {
             eprintln!("FIRST_SCREEN_MS={}", start.elapsed().as_millis());
             if let Some(log) = &r3_log_ready {
@@ -522,6 +541,14 @@ fn main() {
             }
         }
     });
+    // B1：关窗时只关闭本进程拉起的 Host；附着到别人的 Host 不动。
+    let app = app
+        .on_close(|s: &mut State, _tx: &mut rune::Tx| host_adapter::on_close(s))
+        // headless 截图/证据：--settle 等到 Host 接入完成（或明确报错）再取帧，避免拍到"连接中"。
+        .settle_ready(Duration::from_secs(20), |s: &State| {
+            !s.host_mode || s.host_running || s.host_error.is_some()
+        });
+    let mut app = app;
     if let Some(log) = r3_log_encoded {
         app = app.on_frame_encoded(move |f| {
             let seq = f.seq();

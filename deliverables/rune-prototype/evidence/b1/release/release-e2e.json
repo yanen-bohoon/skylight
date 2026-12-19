@@ -1,0 +1,54 @@
+﻿{
+    "SystemNodeOnPath":  false,
+    "Path":  "C:\\Windows\\System32;C:\\Windows",
+    "NodeVersion":  "v24.15.0",
+    "OwnedSpawn":  {
+                       "HostPid":  69972,
+                       "DiscoveryCount":  1,
+                       "HostExe":  "D:\\rune-b1-release\\明窗 发布验证\\runtime\\node.exe",
+                       "HostCommandLine":  "\"D:\\rune-b1-release\\明窗 发布验证\\runtime\\node.exe\" \"D:\\rune-b1-release\\明窗 发布验证\\app\\main.mjs\" --shell=never",
+                       "ExeIsBundled":  true,
+                       "EntryIsBundled":  true,
+                       "ShellNever":  true,
+                       "NoInstanceArg":  true,
+                       "Screenshot":  true,
+                       "CloseMainWindow":  true,
+                       "RuneExited":  true,
+                       "HostExited":  true
+                   },
+    "Mcp":  {
+                "ExitCode":  0,
+                "Init":  true,
+                "ToolCount":  12,
+                "StatusCallOk":  true,
+                "StatusCall":  "{\"ok\":true,\"host\":{\"running\":true},\"sessions\":[]}",
+                "Stdout":  "D:\\rune-b1-release\\明窗 发布验证\\验证 数据\\mcp-stdio.jsonl"
+            },
+    "Cli":  {
+                "ExitCode":  0,
+                "Ok":  true,
+                "Output":  "{\"ok\":true,\"action\":\"status\",\"sessions\":[]}"
+            },
+    "Attach":  {
+                   "HostPid":  19508,
+                   "DiscoveryCount":  1,
+                   "SameHost":  true,
+                   "Screenshot":  true,
+                   "RuneExited":  true,
+                   "HostAliveBeforeClose":  true,
+                   "HostAliveAfterClose":  true
+               },
+    "ExternalHostShutdown":  {
+                                 "Answer":  "{\"ok\":true,\"value\":{\"accepted\":true,\"total\":0}}",
+                                 "Exited":  true
+                             },
+    "MissingRuntime":  {
+                           "DiscoveryCount":  0,
+                           "Screenshot":  true,
+                           "RuneExited":  true
+                       },
+    "Failures":  [
+
+                 ],
+    "Pass":  true
+}
