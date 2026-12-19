@@ -378,62 +378,81 @@ test('v1.3 记录模型：重复采样合并、按 operationId 更新、关闭�
   const roundOne = [naturalOpen(1), naturalCapture(1), naturalExperiment(1), naturalClose(1)];
   const roundTwo = [naturalOpen(2), naturalCapture(2), naturalExperiment(2), naturalClose(2)];
   const naturalCalls = [];
-  let naturalPhase = 0;
-  let naturalStateReads = 0;
-  const naturalRpc = async (action, params) => {
-    naturalCalls.push({ action, params });
-    if (action === 'devices.list') return { ok: true, value: { devices: [TX_DEVICE] } };
-    if (action !== 'devices.state') return { ok: false, error: { code: 'x', message: action } };
-    naturalStateReads += 1;
-    if (naturalPhase === 0) return { ok: true, value: { deviceId: 'dev-tx', recent: null } };
-    const live = naturalPhase === 1 ? roundOne : [...roundOne, ...roundTwo];
-    const listed = naturalPhase === 3 ? expiredOperations(live) : live;
-    const feedback = naturalPhase === 1 ? naturalClose(1) : naturalClose(2);
-    return {
-      ok: true,
-      value: {
-        deviceId: 'dev-tx',
-        recent: {
-          feedback,
-          evidenceRef: feedback.evidenceRef,
-          capturedAt: T0,
-          debugOperations: { operations: listed, total: live.length, truncated: false, limit: 16 },
-        },
-      },
-    };
-  };
+  let hostRecent = null;
+  let clock = T0;
+  let tick;
   const naturalModel = new PaneDebugStatusModel({
-    rpc: naturalRpc,
+    rpc: async (action) => {
+      naturalCalls.push({ action });
+      if (action === 'devices.list') return { ok: true, value: { devices: [TX_DEVICE] } };
+      return { ok: true, value: { deviceId: 'dev-tx', recent: hostRecent } };
+    },
     getSessions: () => [S1],
-    now: () => T0,
-    setInterval: () => ({ unref() {} }),
+    now: () => clock,
+    setInterval: (callback) => {
+      assert.equal(tick, undefined, '只有一个发现定时器');
+      tick = callback;
+      return { unref() {} };
+    },
     clearInterval: () => {},
   });
-  await naturalModel.refresh();
-  assert.equal(naturalStateReads, 1);
-  assert.equal(naturalModel.getSnapshot().bySession.s1.records.length, 0, '首读为空');
-  naturalPhase = 1;
-  await naturalModel.refresh();
-  assert.equal(naturalStateReads, 2, '设备签名未变也必须读 devices.state（P1：不得跳读）');
-  assert.deepEqual(
-    naturalModel.getSnapshot().bySession.s1.records.map((record) => record.operationId),
-    ['op-nat-open-1', 'op-nat-cap-1', 'op-nat-exp-1', 'op-nat-close-1'],
-    '两次刷新之间完成的一整轮 TX 自动补齐',
-  );
-  assert.equal(naturalModel.getSnapshot().bySession.s1.active, false, '轮次以 close 结束：标题行不显示调试中');
-  assert.equal(naturalModel.getSnapshot().bySession.s1.records[3].stop.state, 'cleanup-complete', '对话停止结果来自 Host close 反馈');
-  await naturalModel.refresh();
-  assert.equal(naturalModel.getSnapshot().bySession.s1.records.length, 4, '重复轮询按 operationId 去重');
-  naturalPhase = 2;
-  await naturalModel.refresh();
-  assert.equal(naturalModel.getSnapshot().bySession.s1.records.length, 8, '第二轮 TX 同样自动补齐');
-  const captureOne = naturalModel.getSnapshot().bySession.s1.records.find((record) => record.operationId === 'op-nat-cap-1');
-  assert.equal(captureOne.snapshotExcerpt.available, true, '轮询间完成的 capture 带现场摘要');
+  const beat = async (history) => {
+    const before = naturalCalls.length;
+    if (history === null) {
+      naturalModel.start();
+    } else {
+      const feedback = history.at(-1);
+      const operations = history.slice(-16).reverse();
+      hostRecent = {
+        feedback, evidenceRef: feedback.evidenceRef, capturedAt: clock,
+        debugOperations: { operations, total: history.length, truncated: history.length > 16, limit: 16 },
+      };
+      tick();
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    const actions = naturalCalls.slice(before).map((call) => call.action);
+    for (const action of actions) {
+      assert.ok(action === 'devices.list' || action === 'devices.state', `意外调用 ${action}`);
+    }
+    assert.deepEqual(actions, ['devices.list', 'devices.state']);
+    return naturalModel.getSnapshot().bySession.s1;
+  };
+  assert.equal((await beat(null)).records.length, 0, '首读为空');
+  const first = await beat(roundOne);
+  assert.deepEqual(first.records.map((record) => record.operationId),
+    ['op-nat-open-1', 'op-nat-cap-1', 'op-nat-exp-1', 'op-nat-close-1']);
+  assert.equal(first.active, false);
+  assert.equal(first.records[3].stop.state, 'cleanup-complete');
+  assert.equal((await beat(roundOne)).records.length, 4, '重复轮询按 operationId 去重');
+  const two = [...roundOne, ...roundTwo];
+  const stopping = await beat([...two.slice(0, -1), { ...naturalClose(2), phase: 'closing' }]);
+  assert.equal(stopping.records.at(-1).stop.state, 'stopping');
+  const done = await beat(two);
+  assert.equal(done.records.length, 8);
+  assert.equal(done.records.at(-1).stop.state, 'cleanup-complete');
+  const captureOne = done.records.find((record) => record.operationId === 'op-nat-cap-1');
+  assert.equal(captureOne.snapshotExcerpt.available, true);
   assert.equal(captureOne.snapshotExcerpt.registers.items.find((item) => item.name === 'pc').value, '0x42015a2b');
-  naturalPhase = 3;
-  await naturalModel.refresh();
-  const expiredView = naturalModel.getSnapshot().bySession.s1;
-  assert.equal(expiredView.records.length, 8, 'TTL 更新只改摘要，不丢记录');
+  const beforeReading = naturalCalls.length;
+  naturalModel.toggleReadingRecord('s1', captureOne.key, true);
+  assert.equal(naturalCalls.length, beforeReading);
+  const twenty = [...two, ...[3, 4, 5].flatMap((n) =>
+    [naturalOpen(n), naturalCapture(n), naturalExperiment(n), naturalClose(n)])];
+  const full = await beat(twenty.slice(0, 17));
+  assert.deepEqual([full.operationsTotal, full.operationsReturned, full.operationsTruncated], [17, 16, true]);
+  assert.deepEqual([full.records.length, full.recordsTotal, full.recordsTruncated], [17, 17, false]);
+  const render = (view) => renderPaneDebugRecords(h, view, { t: translateZh });
+  assert.equal(findAll(render(full), (node) => node?.props?.['data-dsh-debug-records-truncated'] === 'true').length, 0);
+  const live = await beat(twenty);
+  assert.equal(live.records.length, 20);
+  assert.equal(live.recordsTruncated, false);
+  assert.equal(live.readingKey, captureOne.key);
+  const liveScene = findAll(render(live), (node) => node?.props?.['data-dsh-debug-scene-operation-id'] === 'op-nat-cap-1')[0];
+  assert.match(flattenText(liveScene), /0x42015a2b/);
+  clock += 700_000;
+  const expiredView = await beat(expiredOperations(twenty));
+  assert.equal(expiredView.records.length, 20);
+  assert.equal(expiredView.readingKey, captureOne.key);
   const expiredCapture = expiredView.records.find((record) => record.operationId === 'op-nat-cap-1');
   assert.equal(expiredCapture.snapshotExcerpt.available, false, '过期现场自动撤回正文');
   assert.equal(expiredCapture.snapshotExcerpt.state, 'expired');
@@ -442,12 +461,24 @@ test('v1.3 记录模型：重复采样合并、按 operationId 更新、关闭�
   assert.equal(gapNode(expiredScene, 'registers').props['data-dsh-scene-gap-state'], 'expired');
   assert.equal(gapNode(expiredScene, 'variables').props['data-dsh-scene-gap-state'], 'expired');
   assert.equal(/0x[0-9a-f]{4,}/i.test(flattenText(expiredScene)), false, '过期后不再显示旧寄存器值');
+  assert.equal(expiredCapture.feedback.snapshotState, 'expired');
+  assert.equal(expiredCapture.evidenceRef.expired, true);
+  assert.doesNotMatch(JSON.stringify(expiredCapture), /rx_count|0x42015a2b/);
+  const gap = await beat([...expiredOperations(twenty), ...Array.from({ length: 18 }, (_, i) => naturalOpen(i + 6))]);
+  assert.deepEqual([gap.records.length, gap.recordsTotal, gap.recordsTruncated], [36, 38, true]);
+  assert.match(flattenText(render(gap)), /窗口已收录 36 条，共 38 条/);
   const beforeToggle = naturalCalls.length;
   naturalModel.toggleReadingRecord('s1', 'op:op-nat-cap-1', true);
   assert.equal(naturalCalls.length, beforeToggle, '展开旧现场零 Host 请求');
-  for (const call of naturalCalls) {
-    assert.ok(call.action === 'devices.list' || call.action === 'devices.state', `意外调用 ${call.action}`);
-  }
+  const undated = naturalCapture(24);
+  delete undated.snapshotExcerpt.expiresAt;
+  delete undated.evidenceRef.expiresAt;
+  await beat([undated]);
+  const unknown = await beat(Array.from({ length: 16 }, (_, i) => naturalOpen(i + 25)));
+  const uncertain = unknown.records.find((record) => record.operationId === undated.operationId);
+  assert.equal(uncertain.snapshotExcerpt.state, 'unknown');
+  assert.equal(uncertain.snapshotExcerpt.available, false);
+  assert.match(flattenText(render(unknown)), /无法确认快照是否仍有效/);
   naturalModel.dispose();
 
   // 全程只有只读设备投影调用，零 debug.* / 写动作。
@@ -882,7 +913,7 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     createdAt: T0,
   });
   const created = [];
-  // 归档侧同 operationId 对照：Host 审计只记录不透明 id / 核号 / 阶段。
+  // 审计回调侧同 operationId 对照：Host 审计只记录不透明 id / 核号 / 阶段。
   const auditEntries = [];
   const audit = {
     recordBestEffort(entry) {
@@ -981,17 +1012,17 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     assert.equal(feedback.action, 'debug.control.capture');
     assert.equal(feedback.snapshotId, captured.value.snapshotId);
     assert.equal(feedback.evidenceRef.kind, 'snapshot');
-    // UI / MCP / 归档（Host 审计）三处对同一次取证使用同一个 operationId 与 snapshotId。
+    // UI / MCP / 审计回调三处对同一次取证使用同一个 operationId 与 snapshotId。
     assert.equal(captured.value.operationId, 'op-agent-cap');
     const captureAudit = auditEntries.find((entry) => entry.action === 'debug.control'
       && entry.details?.operationId === 'op-agent-cap');
-    assert.ok(captureAudit, '归档必须有同 operationId 的 capture 审计');
+    assert.ok(captureAudit, '审计回调必须有同 operationId 的 capture 审计');
     assert.equal(captureAudit.outcome, 'succeeded');
     assert.equal(captureAudit.details.snapshotId, captured.value.snapshotId);
     assert.equal(feedback.result.generation, generation, '反馈的代次与会话代次一致');
     assert.equal(feedback.result.sessionId, sessionId, '反馈的调试会话号与会话一致');
     assert.ok(auditEntries.some((entry) => entry.action === 'debug.session'
-      && entry.details?.operationId === 'op-agent-open'), '归档保留 open 操作号');
+      && entry.details?.operationId === 'op-agent-open'), '审计回调保留 open 操作号');
     assert.equal(created[0].count(), commandsBeforeWindowRead, '窗口只读 devices.state 不向目标发调试命令');
 
     // B1：窗口只读反馈现在带 Host 已有快照的有界正文摘要（寄存器原值）。

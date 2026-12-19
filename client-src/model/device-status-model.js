@@ -636,6 +636,33 @@ export class PaneDebugStatusModel {
     }
     while (updated.length > PANE_DEBUG_RECORD_LIMIT) updated.shift();
     this.#records.set(deviceId, Object.freeze(updated));
+    return incomingSnapshotExcerpt === null ? null : key;
+  }
+
+  // 本拍未重新裁决的快照（含滑出最近 16 条的记录）只在有效期内保留正文。
+  #validateCachedSnapshots(deviceId, fresh) {
+    const list = this.#records.get(deviceId);
+    if (!list) return;
+    const now = this.#now();
+    const checked = list.map((record) => {
+      const { snapshotExcerpt: excerpt, evidenceRef: ref, feedback } = record;
+      if (excerpt?.available !== true) return record;
+      const state = feedback.snapshotState ?? feedback.result?.snapshotState;
+      const invalid = state === 'evicted' || state === 'expired' || feedback.expired === true || ref?.expired === true;
+      const deadline = excerpt.expiresAt ?? ref?.expiresAt;
+      const trusted = Number.isFinite(deadline) && Number.isFinite(now) && now >= record.lastSeenAt;
+      if (!invalid && (fresh.has(record.key) || (trusted && now <= deadline))) return record;
+      const snapshotState = state === 'evicted' ? 'evicted' : (invalid || trusted ? 'expired' : 'unknown');
+      const expired = snapshotState !== 'unknown';
+      const reason = snapshotState === 'evicted' ? 'snapshot-not-found'
+        : (expired ? 'snapshot-expired' : 'snapshot-validity-unknown');
+      const snapshotExcerpt = Object.freeze({ available: false, snapshotId: excerpt.snapshotId, state: snapshotState, reason });
+      const evidenceRef = ref && Object.freeze({ ...ref, expired, reason });
+      const patch = { snapshotState, expired, expiredReason: expired ? reason : null, snapshotExcerpt, evidenceRef };
+      const result = feedback.result && Object.freeze({ ...feedback.result, ...patch });
+      return Object.freeze({ ...record, snapshotExcerpt, evidenceRef, feedback: Object.freeze({ ...feedback, ...patch, result }) });
+    });
+    this.#records.set(deviceId, Object.freeze(checked));
   }
 
   #recordsFor(deviceId) {
@@ -762,6 +789,7 @@ export class PaneDebugStatusModel {
       const byDevice = new Map();
       let readError = null;
       for (const [deviceId] of wanted) {
+        const fresh = new Set();
         let stateResult;
         try {
           stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
@@ -784,25 +812,23 @@ export class PaneDebugStatusModel {
           const operations = Array.isArray(recent?.debugOperations?.operations)
             ? recent.debugOperations.operations.slice(0, PANE_DEBUG_RECORD_LIMIT)
             : [];
-          // P2：Host 环形上限可能已经丢过更早的操作；保留它给的原总数/截断标记，
-          // 让窗口能说清「只显示最近 N 次（共 M 次）」，而不是把截断后的列表当全集。
+          // Host 单拍统计与窗口累计覆盖分开保留。
           const operationsTotal = Number.isInteger(recent?.debugOperations?.total)
             ? recent.debugOperations.total
             : null;
           const operationsLimit = Number.isInteger(recent?.debugOperations?.limit)
             ? recent.debugOperations.limit
             : null;
-          const operationsTruncated = recent?.debugOperations?.truncated === true
-            || (operationsTotal !== null && operationsTotal > operations.length);
+          const operationsTruncated = recent?.debugOperations?.truncated === true;
           for (const operation of operations.slice().reverse()) {
             if (operation === null || typeof operation !== 'object') continue;
             const operationRef = operation.evidenceRef !== null && typeof operation.evidenceRef === 'object'
               ? operation.evidenceRef
               : null;
-            this.#rememberRecord(deviceId, operation, operationRef, this.#now());
+            fresh.add(this.#rememberRecord(deviceId, operation, operationRef, this.#now()));
           }
           // 过程记录保留全部调试反馈（含关闭/结束后的旧现场）；active 只决定标题行提示。
-          this.#rememberRecord(deviceId, raw, evidenceRef, this.#now());
+          fresh.add(this.#rememberRecord(deviceId, raw, evidenceRef, this.#now()));
           if (feedback === null) this.#lastFeedback.delete(deviceId);
           else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
           const record = {
@@ -810,6 +836,7 @@ export class PaneDebugStatusModel {
             evidenceRef,
             error: null,
             operationsTotal,
+            operationsReturned: recent?.debugOperations?.returned ?? operations.length,
             operationsLimit,
             operationsTruncated,
           };
@@ -828,6 +855,7 @@ export class PaneDebugStatusModel {
           };
           byDevice.set(deviceId, { ...kept, error: readError });
         }
+        this.#validateCachedSnapshots(deviceId, fresh);
       }
       for (const deviceId of [...this.#lastFeedback.keys()]) {
         if (!wanted.has(deviceId)) this.#lastFeedback.delete(deviceId);
@@ -866,7 +894,10 @@ export class PaneDebugStatusModel {
           records,
           recordsTotal,
           recordsLimit: Number.isInteger(record?.operationsLimit) ? record.operationsLimit : null,
-          recordsTruncated: record?.operationsTruncated === true || recordsTotal > records.length,
+          operationsTotal: record?.operationsTotal ?? null,
+          operationsReturned: record?.operationsReturned ?? 0,
+          operationsTruncated: record?.operationsTruncated === true,
+          recordsTruncated: recordsTotal > records.length,
           readingKey: this.#reading.get(session.id) ?? null,
         });
         views.push(view);

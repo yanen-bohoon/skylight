@@ -784,7 +784,8 @@ window.__ModuleLoader__.load({
       debugSceneRegistersTruncated: '集合截断：共 {total} 个寄存器，仅显示前 {shown} 个。',
       debugSceneTasksTruncated: '集合截断：共 {total} 个任务，仅显示前 {shown} 个。',
       debugSceneMissingTruncated: '集合截断：共 {total} 项缺失，仅显示前 {shown} 项。',
-      debugSceneOpsTruncated: '仅显示最近 {returned} 次操作（Host 记录共 {total} 次；更早的已被环形/每拍上限省略）。',
+      debugSceneValidityUnknown: '无法确认快照是否仍有效，正文已隐藏。',
+      debugSceneOpsTruncated: '窗口已收录 {returned} 条，共 {total} 条。',
       debugSceneExperimentState: '状态',
       debugSceneExperimentVerdict: '判定',
       debugSceneExperimentCounts: '计数',
@@ -1497,7 +1498,8 @@ window.__ModuleLoader__.load({
       debugSceneRegistersTruncated: 'Collection truncated: {total} registers total, showing the first {shown}.',
       debugSceneTasksTruncated: 'Collection truncated: {total} tasks total, showing the first {shown}.',
       debugSceneMissingTruncated: 'Collection truncated: {total} missing items total, showing the first {shown}.',
-      debugSceneOpsTruncated: 'Showing the latest {returned} operations (the Host recorded {total}; older ones were omitted by the ring/per-poll limit).',
+      debugSceneValidityUnknown: 'Snapshot validity is unknown. Contents hidden.',
+      debugSceneOpsTruncated: 'This window has collected {returned} of {total} operations.',
       debugSceneExperimentState: 'State',
       debugSceneExperimentVerdict: 'Verdict',
       debugSceneExperimentCounts: 'Counts',
@@ -5561,6 +5563,33 @@ window.__ModuleLoader__.load({
         }
         while (updated.length > PANE_DEBUG_RECORD_LIMIT) updated.shift();
         this.#records.set(deviceId, Object.freeze(updated));
+        return incomingSnapshotExcerpt === null ? null : key;
+      }
+
+      // 本拍未重新裁决的快照（含滑出最近 16 条的记录）只在有效期内保留正文。
+      #validateCachedSnapshots(deviceId, fresh) {
+        const list = this.#records.get(deviceId);
+        if (!list) return;
+        const now = this.#now();
+        const checked = list.map((record) => {
+          const { snapshotExcerpt: excerpt, evidenceRef: ref, feedback } = record;
+          if (excerpt?.available !== true) return record;
+          const state = feedback.snapshotState ?? feedback.result?.snapshotState;
+          const invalid = state === 'evicted' || state === 'expired' || feedback.expired === true || ref?.expired === true;
+          const deadline = excerpt.expiresAt ?? ref?.expiresAt;
+          const trusted = Number.isFinite(deadline) && Number.isFinite(now) && now >= record.lastSeenAt;
+          if (!invalid && (fresh.has(record.key) || (trusted && now <= deadline))) return record;
+          const snapshotState = state === 'evicted' ? 'evicted' : (invalid || trusted ? 'expired' : 'unknown');
+          const expired = snapshotState !== 'unknown';
+          const reason = snapshotState === 'evicted' ? 'snapshot-not-found'
+            : (expired ? 'snapshot-expired' : 'snapshot-validity-unknown');
+          const snapshotExcerpt = Object.freeze({ available: false, snapshotId: excerpt.snapshotId, state: snapshotState, reason });
+          const evidenceRef = ref && Object.freeze({ ...ref, expired, reason });
+          const patch = { snapshotState, expired, expiredReason: expired ? reason : null, snapshotExcerpt, evidenceRef };
+          const result = feedback.result && Object.freeze({ ...feedback.result, ...patch });
+          return Object.freeze({ ...record, snapshotExcerpt, evidenceRef, feedback: Object.freeze({ ...feedback, ...patch, result }) });
+        });
+        this.#records.set(deviceId, Object.freeze(checked));
       }
 
       #recordsFor(deviceId) {
@@ -5687,6 +5716,7 @@ window.__ModuleLoader__.load({
           const byDevice = new Map();
           let readError = null;
           for (const [deviceId] of wanted) {
+            const fresh = new Set();
             let stateResult;
             try {
               stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
@@ -5709,25 +5739,23 @@ window.__ModuleLoader__.load({
               const operations = Array.isArray(recent?.debugOperations?.operations)
                 ? recent.debugOperations.operations.slice(0, PANE_DEBUG_RECORD_LIMIT)
                 : [];
-              // P2：Host 环形上限可能已经丢过更早的操作；保留它给的原总数/截断标记，
-              // 让窗口能说清「只显示最近 N 次（共 M 次）」，而不是把截断后的列表当全集。
+              // Host 单拍统计与窗口累计覆盖分开保留。
               const operationsTotal = Number.isInteger(recent?.debugOperations?.total)
                 ? recent.debugOperations.total
                 : null;
               const operationsLimit = Number.isInteger(recent?.debugOperations?.limit)
                 ? recent.debugOperations.limit
                 : null;
-              const operationsTruncated = recent?.debugOperations?.truncated === true
-                || (operationsTotal !== null && operationsTotal > operations.length);
+              const operationsTruncated = recent?.debugOperations?.truncated === true;
               for (const operation of operations.slice().reverse()) {
                 if (operation === null || typeof operation !== 'object') continue;
                 const operationRef = operation.evidenceRef !== null && typeof operation.evidenceRef === 'object'
                   ? operation.evidenceRef
                   : null;
-                this.#rememberRecord(deviceId, operation, operationRef, this.#now());
+                fresh.add(this.#rememberRecord(deviceId, operation, operationRef, this.#now()));
               }
               // 过程记录保留全部调试反馈（含关闭/结束后的旧现场）；active 只决定标题行提示。
-              this.#rememberRecord(deviceId, raw, evidenceRef, this.#now());
+              fresh.add(this.#rememberRecord(deviceId, raw, evidenceRef, this.#now()));
               if (feedback === null) this.#lastFeedback.delete(deviceId);
               else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
               const record = {
@@ -5735,6 +5763,7 @@ window.__ModuleLoader__.load({
                 evidenceRef,
                 error: null,
                 operationsTotal,
+                operationsReturned: recent?.debugOperations?.returned ?? operations.length,
                 operationsLimit,
                 operationsTruncated,
               };
@@ -5753,6 +5782,7 @@ window.__ModuleLoader__.load({
               };
               byDevice.set(deviceId, { ...kept, error: readError });
             }
+            this.#validateCachedSnapshots(deviceId, fresh);
           }
           for (const deviceId of [...this.#lastFeedback.keys()]) {
             if (!wanted.has(deviceId)) this.#lastFeedback.delete(deviceId);
@@ -5791,7 +5821,10 @@ window.__ModuleLoader__.load({
               records,
               recordsTotal,
               recordsLimit: Number.isInteger(record?.operationsLimit) ? record.operationsLimit : null,
-              recordsTruncated: record?.operationsTruncated === true || recordsTotal > records.length,
+              operationsTotal: record?.operationsTotal ?? null,
+              operationsReturned: record?.operationsReturned ?? 0,
+              operationsTruncated: record?.operationsTruncated === true,
+              recordsTruncated: recordsTotal > records.length,
               readingKey: this.#reading.get(session.id) ?? null,
             });
             views.push(view);
@@ -27777,6 +27810,7 @@ window.__ModuleLoader__.load({
     function snapshotStateTextOf(state, reason, t) {
       if (state === 'expired') return `${t('debugSceneExpired')}${reason === null ? '' : `（${reason}）`}`;
       if (state === 'evicted') return `${t('debugSceneEvicted')}${reason === null ? '' : `（${reason}）`}`;
+      if (state === 'unknown') return t('debugSceneValidityUnknown');
       if (state === 'mismatch') return t('debugSceneSnapshotMismatch');
       return t('debugSceneSnapshotUnavailable');
     }
@@ -28164,7 +28198,7 @@ window.__ModuleLoader__.load({
       if (excerptAvailable) {
         snapshotSections.push(...renderSnapshotExcerpt(h, snapshotExcerpt, t));
       } else {
-        const unavailableState = excerptState === 'expired' || excerptState === 'evicted' || excerptState === 'mismatch'
+        const unavailableState = excerptState === 'expired' || excerptState === 'evicted' || excerptState === 'mismatch' || excerptState === 'unknown'
           ? excerptState
           : null;
         const unavailableText = unavailableState === null
@@ -28185,7 +28219,7 @@ window.__ModuleLoader__.load({
             : (snapshotExpiredState !== null ? snapshotExpiredState : (snapshotKnown ? 'not-provided' : 'not-captured')));
         const contentGapText = contentGapState === 'omitted'
           ? t('debugSceneExcerptOmitted')
-          : (contentGapState === 'expired' || contentGapState === 'evicted'
+          : (contentGapState === 'expired' || contentGapState === 'evicted' || contentGapState === 'unknown'
             ? snapshotStateTextOf(contentGapState, expiredReason, t)
             : (contentGapState === 'mismatch'
               ? t('debugSceneSnapshotMismatch')
@@ -28193,7 +28227,7 @@ window.__ModuleLoader__.load({
         gaps.push(sceneGapNode(h, 'variables', t('debugSceneVariables'), contentGapState, contentGapText));
         const registerGapText = contentGapState === 'omitted'
           ? t('debugSceneExcerptOmitted')
-          : (contentGapState === 'expired' || contentGapState === 'evicted'
+          : (contentGapState === 'expired' || contentGapState === 'evicted' || contentGapState === 'unknown'
             ? snapshotStateTextOf(contentGapState, expiredReason, t)
             : (contentGapState === 'mismatch'
               ? t('debugSceneSnapshotMismatch')
@@ -28346,7 +28380,7 @@ window.__ModuleLoader__.load({
       const recordsTotal = Number.isInteger(view.recordsTotal)
         ? Math.max(view.recordsTotal, records.length)
         : records.length;
-      const recordsTruncated = view.recordsTruncated === true || recordsTotal > records.length;
+      const recordsTruncated = recordsTotal > records.length;
       return h('section', {
         key: 'debug-records',
         className: 'dsl-debug-records',

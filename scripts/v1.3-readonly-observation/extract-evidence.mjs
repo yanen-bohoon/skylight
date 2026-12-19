@@ -11,6 +11,7 @@
  *
  * 用法：node scripts/v1.3-readonly-observation/extract-evidence.mjs
  */
+import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -55,6 +56,7 @@ const probesOf = (record) => (record.steps?.results ?? [])
       .filter((row) => row.scene !== null && row.scene !== undefined)
       .map((row) => ({
         key: row.key,
+        stopState: row.stopState,
         open: row.open,
         operationId: row.scene.operationId,
         snapshotId: row.scene.snapshotId,
@@ -79,6 +81,12 @@ const scenarios = report.map((record) => ({
   probes: probesOf(record),
   measures: record.measures ?? null,
 }));
+
+assert.equal(scenarios.length, 10);
+for (const scenario of scenarios) {
+  assert.equal(scenario.ok, true, scenario.id);
+  assert.deepEqual(scenario.debugCalls, [], scenario.id);
+}
 
 writeJson('scenario-results.json', {
   scenarioCount: scenarios.length,
@@ -127,19 +135,62 @@ const discoveryProbes = probesOf(discovery);
 const ttlProbes = probesOf(ttl);
 const discoveryCalls = hostCallSnapshotsOf(discovery);
 const ttlCalls = hostCallSnapshotsOf(ttl);
-const discoveryKeys = discoveryProbes[0]?.panes.find((pane) => pane.id === 's1')?.recordKeys ?? [];
+const discoveryKeys = discoveryProbes.at(-2)?.panes.find((pane) => pane.id === 's1')?.recordKeys ?? [];
 const ttlLast = ttlProbes.at(-1);
 const ttlCaptureStates = (ttlLast?.scenes ?? [])
   .filter((scene) => scene.key.includes('-cap'))
   .map((scene) => ({ key: scene.key, snapshotState: scene.snapshotState, registers: scene.registers.length }));
 const roundKeys = (round) => discoveryKeys.filter((key) => key.includes(`-${round}-`));
+// 布置窗格后的首次空读作为屏障。各拍只取既有轮询，最后才允许展开。
+function verifyBeats(record, probes, calls, devices) {
+  const phases = ['empty', 'first', 'stopping', 'complete'];
+  if (devices === 1) phases.push('expired');
+  const steps = record.steps.results;
+  const start = steps.findIndex((step) => step.step === 'fixture');
+  assert.deepEqual(steps.slice(start).map((step) => step.step), [
+    ...phases.flatMap(() => ['fixture', 'wait', 'hostCalls', 'eval']),
+    'click', 'wait', 'hostCalls', 'eval',
+  ]);
+  assert.deepEqual(steps.filter((step) => step.step === 'fixture').map((step) => step.phase), phases);
+  assert.equal(probes.length, phases.length + 1);
+  assert.equal(calls.length, probes.length);
+  assert.deepEqual(calls.at(-1), calls.at(-2));
+  const poll = ['devices.list', ...Array(devices).fill('devices.state')];
+  return phases.map((phase, index) => {
+    const probe = probes[index];
+    const delta = calls[index].slice(index ? calls[index - 1].length : -poll.length);
+    // sessions.list 属于窗口已有的会话刷新，与设备读取独立。
+    assert.deepEqual(delta.filter((name) => name !== 'sessions.list'), poll);
+    assert.equal(probe.debugRecordCount, [0, 4, 8, 8, 8][index]);
+    assert.equal(probe.debugHintCount, phase === 'stopping' ? 1 : 0);
+    const keys = probe.panes.find((pane) => pane.id === 's1').recordKeys;
+    assert.deepEqual(keys, discoveryKeys.slice(0, probe.debugRecordCount));
+    if (devices === 2) assert.equal(probe.panes.find((pane) => pane.id === 's2').records, 0);
+    const stops = probe.scenes.filter((scene) => scene.key.endsWith('-close')).map((scene) => scene.stopState);
+    const captures = probe.scenes.filter((scene) => scene.key.endsWith('-cap'));
+    assert.equal(captures.length, probe.debugRecordCount / 4);
+    assert.deepEqual(stops, captures.map((_, i) => i === 1 && phase === 'stopping' ? 'stopping' : 'cleanup-complete'));
+    for (const scene of captures) {
+      assert.equal(scene.snapshotState, phase === 'expired' ? 'expired' : 'available');
+      assert.equal(scene.registers.length, phase === 'expired' ? 0 : 3);
+      assert.equal(scene.variables.length > 0, phase !== 'expired');
+      if (phase === 'expired') {
+        assert.equal(scene.gaps.variables.state, 'expired');
+        assert.equal(scene.gaps.registers.state, 'expired');
+      }
+    }
+    return { phase, keys, stops, registers: captures.map((scene) => scene.registers.length), delta };
+  });
+}
+
 const natural = {
   scenario: ['V13-S5-NATURAL-DISCOVERY', 'V13-S5-NATURAL-TTL-WITHDRAW'],
   screenshots: [discovery.file, ttl.file].map((file) => String(file ?? '').split(/[\\/]/).at(-1) ?? null),
   discovery: {
+    beats: verifyBeats(discovery, discoveryProbes, discoveryCalls, 2),
     hostCallSnapshots: discoveryCalls,
     callsBeforeAfterExpandSame: discoveryCalls.length >= 2
-      && JSON.stringify(discoveryCalls[0]) === JSON.stringify(discoveryCalls[1]),
+      && JSON.stringify(discoveryCalls.at(-2)) === JSON.stringify(discoveryCalls.at(-1)),
     debugCalls: debugCallsOf(discovery),
     rounds: [1, 2].map((round) => ({
       round,
@@ -150,16 +201,17 @@ const natural = {
         && roundKeys(round)[2].endsWith('-exp')
         && roundKeys(round)[3].endsWith('-close'),
     })),
-    panes: discoveryProbes[0]?.panes ?? [],
-    recordCount: discoveryProbes[0]?.debugRecordCount ?? null,
-    deDuplicated: discoveryProbes[0]?.debugRecordCount === 8 && discoveryProbes.at(-1)?.debugRecordCount === 8,
-    chips: discoveryProbes[0]?.debugChipCount ?? null,
-    hints: discoveryProbes[0]?.debugHintCount ?? null,
-    captureScenes: (discoveryProbes[0]?.scenes ?? []).filter((scene) => scene.key.includes('-cap')),
+    panes: discoveryProbes.at(-2)?.panes ?? [],
+    recordCount: discoveryProbes.at(-2)?.debugRecordCount ?? null,
+    deDuplicated: discoveryProbes.at(-2)?.debugRecordCount === 8 && discoveryProbes.at(-1)?.debugRecordCount === 8,
+    chips: discoveryProbes.at(-2)?.debugChipCount ?? null,
+    hints: discoveryProbes.at(-2)?.debugHintCount ?? null,
+    captureScenes: (discoveryProbes.at(-2)?.scenes ?? []).filter((scene) => scene.key.includes('-cap')),
   },
   ttlWithdraw: {
+    beats: verifyBeats(ttl, ttlProbes, ttlCalls, 1),
     hostCallSnapshots: ttlCalls,
-    callsBeforeAfterExpandSame: ttlCalls.length >= 2 && JSON.stringify(ttlCalls[0]) === JSON.stringify(ttlCalls[1]),
+    callsBeforeAfterExpandSame: ttlCalls.length >= 2 && JSON.stringify(ttlCalls.at(-2)) === JSON.stringify(ttlCalls.at(-1)),
     debugCalls: debugCallsOf(ttl),
     recordCount: ttlLast?.debugRecordCount ?? null,
     captureStates: ttlCaptureStates,

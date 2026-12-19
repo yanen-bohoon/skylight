@@ -25,9 +25,9 @@
 
 | 专家点 | 修法 | 证据 | 未验边界 |
 |---|---|---|---|
-| **P1（阻塞合入）自然发现刷新不可漏**：首读为空、或 close 后设备签名不变时，窗口可能一直跳过 `devices.state`，短调试整轮漏报，快照 TTL 过期也不撤回。 | `PaneDebugStatusModel.refresh` 不再按设备目录签名跳读：有串口会话且文档可见时，既有 2s 发现轮询每拍读一次 `devices.list` + 每台匹配设备至多一次 `devices.state`（有界；没有新增常驻扫描、第二套日志或计时器）。Host 操作列表与快照 TTL 状态因此最迟下一拍可见。 | 单测：首读为空 → 两次刷新之间完成两轮 open→capture→复验→close，自动补齐 8 条、去重、close 后 TTL 过期撤回正文；真 Electron `V13-S5-NATURAL-DISCOVERY`（8 条、接收端 0 条、展开前后 Host 调用 30→30）、`V13-S5-NATURAL-TTL-WITHDRAW`（两条 capture 均 `expired`、寄存器 0、22→22）；`evidence/v13-readonly/s5-natural-discovery.json`。 | 真实 Agent + 真实 MCP 客户端 + 真 Electron 运行期端到端仍未做；“限时”是剧本/单测的 2s 轮询断言，不是实机时延测量。 |
+| **P1（阻塞合入）自然发现刷新不可漏**：首读为空、或 close 后设备签名不变时，窗口可能一直跳过 `devices.state`，短调试整轮漏报，快照 TTL 过期也不撤回。 | `PaneDebugStatusModel.refresh` 不再按设备目录签名跳读：有串口会话且文档可见时，既有 2s 发现轮询每拍读一次 `devices.list` + 每台匹配设备至多一次 `devices.state`（有界；没有新增常驻扫描、第二套日志或计时器）。Host 操作列表与快照 TTL 状态因此最迟下一拍可见。 | 单测：首读为空 → 两次刷新之间完成两轮 open→capture→复验→close，自动补齐 8 条、去重、close 后 TTL 过期撤回正文；真 Electron `V13-S5-NATURAL-DISCOVERY`（8 条、接收端 0 条、展开前后 Host 调用 26→26）、`V13-S5-NATURAL-TTL-WITHDRAW`（两条 capture 均 `expired`、寄存器 0、22→22）；`evidence/v13-readonly/s5-natural-discovery.json`。 | 真实 Agent + 真实 MCP 客户端 + 真 Electron 运行期端到端仍未做；“限时”是剧本/单测的 2s 轮询断言，不是实机时延测量。 |
 | **P1 持久归档正文同源**：跨查脚本用内存审计替身核 ID，不能证明**持久归档**正文与窗口同源。 | `test/v13-readonly-crosscheck.mjs` 改用真实 `HostAuditLog` + `JsonFileDocumentStore` 写临时 `host-audit.json`；写后换新 store **重新打开**归档，按归档里的 `snapshotId` 再走 MCP `debug_inspect.read` 解析正文，与窗口投影/UI DOM 同值。**结论明确缩小**：归档按契约只存 `operationId/snapshotId/core/stage` 等白名单引用，正文在 Host 快照存储（内存，受 TTL/条数上限约束）；“同源”指引用同源且可按 `snapshotId` 解析回同一正文，不是正文持久化。 | `operation-crosscheck.json` 的 `archive` 段：`reopened=true`、`sameSnapshotAsWindow=true`、`archiveStoresReferenceOnly=true`、`resolvedByArchivedSnapshotId.sameAsWindow=true`；既有 `snap-1` 三方圆值断言保留。 | 归档不是可离线重放的正文库；Host 重启或快照被 TTL/条数淘汰后，归档只能证明“当时引用过哪份快照”，不能恢复正文。报告不把该结论扩大到正文持久化。 |
-| **P2 截断用例补齐与文案**：单记录环形截断 `truncated` 可能 false、壳投影丢 `total`；集合级截断与预算省略文案不完整。 | Host `appendOperation` 维护 `operationTotal/operationDropped`，`operationsFor` 返回原始 `total`/`omitted`/`truncated`（单记录环形截断不再 false）；`debugOperationsOf` 保留 `total`/`omitted`；窗口视图带 `recordsTotal/recordsTruncated`，UI 显示「最近 N 次/共 M 次」；快照摘要的 `tasks` 补 `truncated`，窗口对变量/寄存器/任务/缺失集合分别给集合级截断提示，`excerptOmitted` 改用「16 KiB 预算已用完」的专门文案。 | 单测：17 次操作 `total=17/returned=16/truncated/omitted=1`；超 16 KiB 时 8 条 `excerptOmitted`、附带摘要 14797 B ≤ 16384；UI 出现「共 17 次」「16 KiB」。`operation-crosscheck.json` 的 `truncation` 段（独立 project-b/设备隔离，不污染 snap-1）。 | 16 KiB 预算只累加 `snapshotExcerpt`，实验摘要另有独立硬上限但不计入该预算；属既有有界策略，本轮未做性能实验。 |
+| **P2 截断用例补齐与文案**：单记录环形截断 `truncated` 可能 false、壳投影丢 `total`；集合级截断与预算省略文案不完整。 | Host `appendOperation` 维护 `operationTotal/operationDropped`，`operationsFor` 返回原始 `total`/`omitted`/`truncated`（单记录环形截断不再 false）；`debugOperationsOf` 保留 `total`/`omitted`；窗口视图带 `recordsTotal/recordsTruncated`，UI 仅在窗口覆盖不足时显示「窗口已收录 N 条，共 M 条」；快照摘要的 `tasks` 补 `truncated`，窗口对变量/寄存器/任务/缺失集合分别给集合级截断提示，`excerptOmitted` 改用「16 KiB 预算已用完」的专门文案。 | 单测：17 次操作 `total=17/returned=16/truncated/omitted=1`；超 16 KiB 时 8 条 `excerptOmitted`、附带摘要 14797 B ≤ 16384；UI 出现「共 17 条」「16 KiB」。`operation-crosscheck.json` 的 `truncation` 段（独立 project-b/设备隔离，不污染 snap-1）。 | 16 KiB 预算只累加 `snapshotExcerpt`，实验摘要另有独立硬上限但不计入该预算；属既有有界策略，本轮未做性能实验。 |
 
 ## 1. 改动摘要
 
@@ -42,7 +42,7 @@
 | `client-src/lib/i18n.js` | zh/en 对称新增过程记录/只读现场/停止三态/缺口文案与「调试会话/代次」字段（记录标签由「调试中」改为「调试操作」，避免把历史操作误读成当前状态）。 |
 | `client-src/lib/panel-css.js` | 过程记录与只读现场样式；收起时紧凑，展开时最高 `min(60vh, 560px)`，不再把源码/缺口区挤进 240px 滚动条。 |
 | `client.js` | `node scripts/build-client.mjs` 重建（生成区与源码一致）。 |
-| `test/v13-readonly-observation.test.mjs` | 10 项离线回归：记录合并/上限、阅读键与新事件不抢占、停止三态、现场字段与缺口/过期/淘汰、复验条件/结果/异常、无人工按钮、窗口关闭/重开不改调试状态、真挂载层（jsdom + React + 真 `client.js`）展开/收起零请求、真 `debugTools` + 假 OpenOCD 的窗口只读隔离与 UI/MCP/归档同 operationId 对照。**整改扩展**（不增加用例数）：摘要可用时显示寄存器/变量原值且不再出现对应缺口、行号单独标未采集；`debugOperations` 补回遗漏操作；真 `debugTools` 下 S3 关闭后旧 capture 仍显示寄存器原值。**返工扩展（P1/P2）**：自然发现首读为空/签名恒定两轮 TX 与 TTL 撤回；17 次操作原总数/截断标记；>16 KiB 预算省略与集合级截断文案。 |
+| `test/v13-readonly-observation.test.mjs` | 10 项离线回归：记录合并/上限、阅读键与新事件不抢占、停止三态、现场字段与缺口/过期/淘汰、复验条件/结果/异常、无人工按钮、窗口关闭/重开不改调试状态、真挂载层（jsdom + React + 真 `client.js`）展开/收起零请求、真 `debugTools` + 假 OpenOCD 的窗口只读隔离与 UI/MCP/审计回调同 operationId 对照。**整改扩展**（不增加用例数）：摘要可用时显示寄存器/变量原值且不再出现对应缺口、行号单独标未采集；`debugOperations` 补回遗漏操作；真 `debugTools` 下 S3 关闭后旧 capture 仍显示寄存器原值。**返工扩展（P1/P2）**：自然发现首读为空/签名恒定两轮 TX 与 TTL 撤回；17 次操作原总数/截断标记；>16 KiB 预算省略与集合级截断文案。 |
 | `scripts/v1.3-readonly-observation/scenarios.mjs` | 四场景原 8 个 + 返工 2 个，共 10 个真 Electron 剧本：S1 未发起/回看旧现场、S2 全程无人点击双栏、S3 结束后查看/新事件不抢占、S4 停止中/清理完成/恢复未确认。**整改扩展**：剧本 Host 提供与 Host 同形的 `debugOperations`/`snapshotExcerpt`/`experimentExcerpt`；探针增加 `scene.snapshot`（PC/符号/行号/寄存器/变量/内存/复验）。**返工新增**：`V13-S5-NATURAL-DISCOVERY`（首读为空、签名恒定、两轮 TX 自动补齐 + 展开零请求）与 `V13-S5-NATURAL-TTL-WITHDRAW`（TTL 到期自动撤回），探针增加集合截断/预算省略字段。 |
 | `scripts/v1.3-readonly-observation/mutations.mjs` | 6 条生产行为变异：窗口发起调试、人工停止按钮、展开触发补读、新事件覆盖阅读键、伪造寄存器值、停止冒充完成。 |
 | `test/v13-readonly-crosscheck.mjs` | 证据辅助：真 `debugTools` + 假 OpenOCD + 合成 ELF 符号表；输出同一 `snapshotId` 的 **MCP `debug_inspect.read` / 窗口投影 / UI DOM** 正文对照（寄存器 pc/ps/a1、变量 `rx_count`、PC/最近符号、行号缺口），以及 UI/MCP/归档同 operationId 标识符对照与 S3 关闭后旧现场断言（不参与 `npm test` 的 `*.test.mjs` 收集）。**返工**：归档改用真实 `HostAuditLog` + 磁盘 `host-audit.json`，重新打开后按 `snapshotId` 解析正文；新增独立项目的 17 次操作/超 16 KiB 预算截断对照。 |
@@ -81,7 +81,7 @@ Host 侧：五工具动作/授权/grant/快照 TTL 契约与 `app/`、`mcp/`、`
 - **内存/栈（B1）**：最多 2 块 × 64B（总量 128B）内存小切片与栈前 8 字，标明截断。
 - **停止原因（B1）**：按快照 `stopId` 在 Host 停止事件里找原因（如 `capture（stop-snap-…）`）；事件里没有该 stopId 时标「未匹配」，不把 action/before/after 猜成原因。
 - **复验（B1）**：`debug.experiment` 记录显示 Host 已有实验摘要的条件（trigger/compare/repeat/timeout/onGap）、verdict/pass、valid/abnormal/invalid/passed 计数与异常样本引用（`experiment:<id>#sample:<n>`）；实验被淘汰/作用域不匹配/尚未产生结果时分别如实标注。
-- **缺口兜底**：只有快照 `expired/evicted`、作用域 `mismatch`、本操作无快照或旧 Host 未返回摘要时，才保留「未采集/未提供/已过期/已淘汰」；不伪造十六进制值/变量名/verdict。**P2 返工**：①`debugOperations` 有截断时，记录标题区显示「仅显示最近 N 次操作（Host 记录共 M 次）」，不再把 16 条环形上限当全集；②变量/寄存器/任务/缺失项只要集合被截断，分别显示「共 N 个/项，仅显示前 M 个/项」；③Host 明确因单次响应 16 KiB 摘要预算省略时（`excerptOmitted`），显示「摘要超预算未附带（16 KiB 预算已用完）」并提示可用 MCP `debug_inspect.read` 按 `snapshotId` 读取完整正文，不再误写成「旧 Host 或非 capture 操作」。
+- **缺口兜底**：只有快照 `expired/evicted`、作用域 `mismatch`、本操作无快照或旧 Host 未返回摘要时，才保留「未采集/未提供/已过期/已淘汰」；不伪造十六进制值/变量名/verdict。**P2 返工**：①窗口累计记录数不足 Host 总数时，记录标题区显示「窗口已收录 N 条，共 M 条」，不再把 16 条环形上限当全集；②变量/寄存器/任务/缺失项只要集合被截断，分别显示「共 N 个/项，仅显示前 M 个/项」；③Host 明确因单次响应 16 KiB 摘要预算省略时（`excerptOmitted`），显示「摘要超预算未附带（16 KiB 预算已用完）」并提示可用 MCP `debug_inspect.read` 按 `snapshotId` 读取完整正文，不再误写成「旧 Host 或非 capture 操作」。
 - **新事件不抢占**：阅读键只存在窗口模型；新记录默认收起，正在阅读的旧记录保持展开且内容仍是旧 operationId/snapshotId（单测 + `V13-S3-NEW-EVENT` + 真挂载层）。
 - **展开/收起零请求**：只改本地阅读键；`V13-S1-OLD-SCENE` 的 Host 调用快照 9→9（含新增操作列表的同一次 `devices.state`，不新增请求），`V13-S3-AFTER-END` 为 12→12→12；单测断言 toggle 前后调用数不变。
 - 关闭窗口/重开：只清本地定时器/订阅，不发 Host 请求；重开模型仍从 Host 读到同一反馈与操作列表。浏览/关闭不改变调试状态，也不提供停止/恢复动作。
@@ -101,7 +101,7 @@ Host 侧：五工具动作/授权/grant/快照 TTL 契约与 `app/`、`mcp/`、`
 
 | 剧本/步骤 | 实测结果 |
 |---|---|
-| `V13-S5-NATURAL-DISCOVERY`：LoRa 双栏；`devices.state` 首读为空；`devices.list` 每拍返回同一份设备目录（签名恒定）；剧本按时间在两次刷新之间完成两轮 TX（open→capture→复验→close）；人只打开分栏，不点刷新/记录、不 force、不重挂载，等 9.6s 后展开第一条 capture。 | s1 **8** 条记录（两轮各 4 条，operationId 无重复）、s2 **0** 条不串台；标题行无 chip/hint（两轮都以 close 结束）；两条 capture 均带快照正文（PC `0x42015a2b`、寄存器 3 条），复验带条件/判定；展开前后 Host 调用 **30→30**，`debug.*` **0**。 |
+| `V13-S5-NATURAL-DISCOVERY`：LoRa 双栏；`devices.state` 首读为空；`devices.list` 每拍返回同一份设备目录（签名恒定）；空读屏障后剧本分拍推进两轮 TX（open→capture→复验→close）；人只打开分栏，不点刷新/记录、不 force、不重挂载，第二轮清理完成后展开第一条 capture。 | s1 **8** 条记录（两轮各 4 条，operationId 无重复）、s2 **0** 条不串台；标题行无 chip/hint（两轮都以 close 结束）；两条 capture 均带快照正文（PC `0x42015a2b`、寄存器 3 条），复验带条件/判定；展开前后 Host 调用 **26→26**，`debug.*` **0**。 |
 | `V13-S5-NATURAL-TTL-WITHDRAW`：同上两轮；随后剧本模拟 Host 快照 TTL 到期（同一批 operationId、摘要变 `expired`），窗口不点击，等下一拍后展开旧 capture。 | 记录仍 **8** 条（不因 TTL 丢记录/重复）；两条 capture 的 `snapshotExcerpt.state=expired`、寄存器 **0** 条、变量/寄存器缺口均标「已过期，无法回看」；不再显示旧十六进制值；展开前后 Host 调用 **22→22**，`debug.*` **0**。 |
 
 ## 4. 禁止从明窗发起调试
@@ -162,7 +162,7 @@ Host 侧：五工具动作/授权/grant/快照 TTL 契约与 `app/`、`mcp/`、`
 
 - `V13-S1-OLD-SCENE`：展开前/展开后 Host 调用快照完全一致（9 条：`ssh.guard.get,ports.list,sessions.list,ssh.profiles.list,devices.list,devices.state,sessions.activate,sessions.list,devices.list`）；新增的 `debugOperations`/`snapshotExcerpt` 只是同一次 `devices.state` 响应里的数据，不产生新请求。
 - `V13-S3-AFTER-END`：收起→展开→收起三次快照均为 12 条且完全一致；无 `debug.*`。
-- `V13-S5-NATURAL-DISCOVERY` / `V13-S5-NATURAL-TTL-WITHDRAW`：展开前后 Host 调用分别为 30→30、22→22；两轮自动补齐与 TTL 撤回都不需要点击/force/重挂载；`debug.*` 均为 0。
+- `V13-S5-NATURAL-DISCOVERY` / `V13-S5-NATURAL-TTL-WITHDRAW`：展开前后 Host 调用分别为 26→26、22→22；两轮自动补齐与 TTL 撤回都不需要点击/force/重挂载；`debug.*` 均为 0。
 - 单测：`toggleReadingRecord` 前后 `rpc` 调用数不变；每拍刷新只有 `devices.list` + 每设备一次 `devices.state`（无额外扫描），零 `debug.*`；真 `debugTools` 隔离用例断言 `created[0].count()` 在窗口读取前后不变（不向目标发调试命令）。
 - 10 个剧本 `debug.*` 全为 0；窗口浏览不触发 `serial.read/logs.read/serial.raw.read` 补读。
 - 说明：现有 chip 的 details 展开会按 item 128 既有行为重读一次 `devices.state`（只读设备投影，非硬件调试命令）；记录自身的展开/收起不触发任何 Host 调用。
@@ -180,7 +180,7 @@ Host 侧：五工具动作/授权/grant/快照 TTL 契约与 `app/`、`mcp/`、`
 | 跨查（`node test/v13-readonly-crosscheck.mjs`） | **archive.reopened=true / sameSnapshotAsWindow=true / resolvedByArchivedSnapshotId.sameAsWindow=true**；**truncation：17 次操作 total=17 / returned=16 / truncated=true / omitted=1，8 条预算省略，附带摘要 14797 B ≤ 16384**；既有 snap-1 三方圆值断言通过 |
 | 变异（`node scripts/v1.3-readonly-observation/mutations.mjs`） | **6/6 全部被定向用例捕获；源码 SHA-256 全部逐字节还原**（原始输出 `mutations.txt`） |
 | `test/encoding.test.mjs` | **5 pass / 1 fail**：唯一失败为基线 `4f74a5b` 带入的 `deliverables/design-input/rereview-125/budget.mjs` 与 `deliverables/evidence/debug-five/rework-r3/adapted/budget.mjs`（`git ls-files --eol` 为 `i/none`），与 item 131 报告一致；本单元新增/修改文件均被 `.gitattributes` 钉住且 LF 入库 |
-| 全量 `npm test`（`node --test --test-isolation=none "test/*.test.mjs"`，带 `GIT_DIR`/`GIT_WORK_TREE` 指向本 worktree） | **2024 tests / 2006 pass / 8 fail / 10 skipped / exit=1**（`duration_ms 463462.3`，原始输出 `full-test.txt`）；8 红与 item 131 基线逐条同名：`ensure-electron` 4 项（已装 Electron 45.7.0 vs 固定 44.12.2）、`host-composition` 2 项、`intermittent-tools` 1 项、`encoding` 1 项（上述两个 `budget.mjs` 的 `i/none`）。本单元新增 10 项全部通过，无新增红、无用例删除 |
+| 全量 `npm test`（`node --test --test-isolation=none "test/*.test.mjs"`，带 `GIT_DIR`/`GIT_WORK_TREE` 指向本 worktree） | **2024 tests / 2006 pass / 8 fail / 10 skipped / exit=1**（`duration_ms 453194.763806`，原始输出 `full-test.txt`）；8 红与 item 131 基线逐条同名：`ensure-electron` 4 项（已装 Electron 45.7.0 vs 固定 44.12.2）、`host-composition` 2 项、`intermittent-tools` 1 项、`encoding` 1 项（上述两个 `budget.mjs` 的 `i/none`）。本单元新增 10 项全部通过，无新增红、无用例删除 |
 
 变异明细：
 
@@ -215,5 +215,23 @@ Host 侧：五工具动作/授权/grant/快照 TTL 契约与 `app/`、`mcp/`、`
 - 实现提交：`46cbcc0ceab5015f888b6fdfcc2bd573acce5096`（含代码、`client.js`、测试、剧本、变异/对照脚本、文档、报告与证据）。
 - v1.3 整改提交：`ba501765265cb82954f020cd9f78dce5fc85df9f`（B1/N1：Host shell-only 只读正文投影、窗口渲染、操作列表、测试/剧本/证据；本整改不宣称评审通过）。
 - 专家复审返工提交：`c8faf056ff35b8c489672fc02347d1c42ab3142c`（P1 自然发现每拍有界读 state、持久归档 reopen 同源、P2 截断补齐；含代码/测试/剧本/证据/报告）。
-- 报告回填提交：见 `git log -1`（仅回填返工提交 sha 与工作区状态）。
+- 报告回填提交：`8d1bd9d`（仅回填返工提交 sha 与工作区状态）。
 - 提交后 `git status --short`：为空（工作区干净）。未 push、未合 main、未打包/安装。
+
+## 11. 复审返工 2（item 130，2026-12-19）
+
+以复核报告提交 `404d6b5` 为基线。下列证据均在 `deliverables/evidence/v13-readonly/`。跨上限用例由真实窗口模型与渲染函数验证，Electron 剧本验证自然轮询及 Host 主动返回过期裁决，两者的覆盖范围不同。
+
+| 项目与现象 | 修法 | 断言与证据 |
+|---|---|---|
+| P1 第一轮滑出 Host 最近 16 条后，展开的旧现场越过 TTL 仍能看到正文。 | 每次设备读取后遍历该设备最多 64 条缓存。本拍未重新裁决的可用快照按本机 Host 与窗口共用的毫秒时间比较，超过摘要或引用的 `expiresAt` 后清除正文，同步反馈、结果与引用状态。无有效期限、时钟无效或回退到记录观测时间之前时显示无法确认。保留操作号与阅读键。 | `test/v13-readonly-observation.test.mjs` 首项在空读后推进到 20 条，第一轮 capture 保持展开，本拍只含第 2–5 轮。推进 700000 ms 后仍有 20 条，旧现场从 PC 可见变为变量和寄存器均 expired，缓存不含旧值。无期限分支显示 unknown。逐拍仅有一次 list 和一次 state。见 `targeted-tests.txt`。 |
+| P2 Host 单拍有截断，窗口已收齐仍误报省略，断档又被写成连续的最近记录。 | 视图保留单拍 `operationsTotal/operationsReturned/operationsTruncated`，缺少 returned 时按本拍数组长度计。窗口按去重后的实际条数与总数比较，只有缺口才提示收录数。 | 同窗 17/17 时单拍仍为 16 条且 truncated 为真，窗口无提示。20/20 亦无缺口。跳过两条后显示“窗口已收录 36 条，共 38 条”。重开 16/17 与 16 KiB 预算省略仍通过。见 `targeted-tests.txt`、`operation-crosscheck.json`。 |
+| 分拍验证原先只观察等待后的最终结果，可能跳过首轮与停止中。 | 窗格布置完成后先等一次空读，主进程剧本独立切换模拟 Host 数据，每拍等下一次 TX 自然读取，超时 3500 ms 即失败。探针采集后才推进下一拍，最后才点击展开。 | 真 Electron 44.12.2 共 10/10。两组 S5 均为 0→4→8→8，第二轮同一 close 从 stopping 变为 cleanup-complete，提示数 0→0→1→0。TTL 组再读一拍，两条 capture 各从 3 个寄存器变为 0，变量和寄存器缺口均 expired。双栏调用数 14→18→22→26，单栏 10→13→16→19→22，每拍含既有 sessions.list、一次 devices.list 和每设备一次 devices.state。展开增量均为 0，全部剧本零 `debug.*`。见 `shots-report.json`、`s5-natural-discovery.json` 的 beats 和 `shots/V13-S5-*.png`。 |
+
+验证使用 Node 24.15.0。定向 10/10、T1 93/93、T2 82/82、T3 122/122。隔离副本首轮变异中 M1 触发了新的请求序列断言，诊断文本不匹配。将逐项非法请求检查前移后，原变异脚本 6/6 命中，源码逐字节还原。工具 17 个，12286/12288 B。未增加生产定时器、逐条补读或窗口调试动作。
+
+WSL 全量 `npm test` 共 2024 项，2006 通过、8 失败、10 跳过，退出码 1。去掉耗时后，8 个失败名与 `404d6b5` 及 item 131 两份基线逐项相同，见 `full-test.txt`。全量启动后仅对定向测试补了无期限分支及请求诊断顺序，生产实现未变，最终测试文件另经上述四组与变异复跑。
+
+从原始 `shots-report.json` 重跑 `extract-evidence.mjs` 后，`scenario-results.json`、`s3-old-scene.json`、`s5-natural-discovery.json` 均逐字节一致。10 张 PNG 均为 1440×900。`capture.log` 保留开发窗口 CSP 警告与两次 ResizeObserver 通知告警，全部步骤和 DOM 断言通过。
+
+未接设备、真实 OpenOCD、串口或 SSH。未验证真实 Agent、MCP 客户端与 Electron 同一运行期端到端。归档重开验证依赖同一 Host 内尚有效的快照，未验证 Host 重启、TTL 过期或容量淘汰后恢复正文。未合 main、push、打包、安装或替换。

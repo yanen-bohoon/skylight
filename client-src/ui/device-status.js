@@ -398,6 +398,7 @@ function sceneFieldRow(h, key, label, value, attrs = {}) {
 function snapshotStateTextOf(state, reason, t) {
   if (state === 'expired') return `${t('debugSceneExpired')}${reason === null ? '' : `（${reason}）`}`;
   if (state === 'evicted') return `${t('debugSceneEvicted')}${reason === null ? '' : `（${reason}）`}`;
+  if (state === 'unknown') return t('debugSceneValidityUnknown');
   if (state === 'mismatch') return t('debugSceneSnapshotMismatch');
   return t('debugSceneSnapshotUnavailable');
 }
@@ -785,7 +786,7 @@ function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
   if (excerptAvailable) {
     snapshotSections.push(...renderSnapshotExcerpt(h, snapshotExcerpt, t));
   } else {
-    const unavailableState = excerptState === 'expired' || excerptState === 'evicted' || excerptState === 'mismatch'
+    const unavailableState = excerptState === 'expired' || excerptState === 'evicted' || excerptState === 'mismatch' || excerptState === 'unknown'
       ? excerptState
       : null;
     const unavailableText = unavailableState === null
@@ -806,7 +807,7 @@ function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
         : (snapshotExpiredState !== null ? snapshotExpiredState : (snapshotKnown ? 'not-provided' : 'not-captured')));
     const contentGapText = contentGapState === 'omitted'
       ? t('debugSceneExcerptOmitted')
-      : (contentGapState === 'expired' || contentGapState === 'evicted'
+      : (contentGapState === 'expired' || contentGapState === 'evicted' || contentGapState === 'unknown'
         ? snapshotStateTextOf(contentGapState, expiredReason, t)
         : (contentGapState === 'mismatch'
           ? t('debugSceneSnapshotMismatch')
@@ -814,7 +815,7 @@ function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
     gaps.push(sceneGapNode(h, 'variables', t('debugSceneVariables'), contentGapState, contentGapText));
     const registerGapText = contentGapState === 'omitted'
       ? t('debugSceneExcerptOmitted')
-      : (contentGapState === 'expired' || contentGapState === 'evicted'
+      : (contentGapState === 'expired' || contentGapState === 'evicted' || contentGapState === 'unknown'
         ? snapshotStateTextOf(contentGapState, expiredReason, t)
         : (contentGapState === 'mismatch'
           ? t('debugSceneSnapshotMismatch')
@@ -967,7 +968,7 @@ export function renderPaneDebugRecords(h, view, handlers = {}) {
   const recordsTotal = Number.isInteger(view.recordsTotal)
     ? Math.max(view.recordsTotal, records.length)
     : records.length;
-  const recordsTruncated = view.recordsTruncated === true || recordsTotal > records.length;
+  const recordsTruncated = recordsTotal > records.length;
   return h('section', {
     key: 'debug-records',
     className: 'dsl-debug-records',

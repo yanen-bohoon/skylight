@@ -46,8 +46,7 @@
           "sessions.list",
           "devices.list",
           "devices.state",
-          "devices.state",
-          "sessions.list"
+          "devices.state"
         ]
       ],
       "probes": [
@@ -215,6 +214,7 @@
           "scenes": [
             {
               "key": "op:op-old-cap-01",
+              "stopState": null,
               "open": false,
               "operationId": "op-old-cap-01",
               "snapshotId": "snap-old-01",
@@ -256,6 +256,7 @@
             },
             {
               "key": "op:op-old-close-01",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-old-close-01",
               "snapshotId": null,
@@ -315,6 +316,7 @@
           "scenes": [
             {
               "key": "op:op-old-cap-01",
+              "stopState": null,
               "open": true,
               "operationId": "op-old-cap-01",
               "snapshotId": "snap-old-01",
@@ -356,6 +358,7 @@
             },
             {
               "key": "op:op-old-close-01",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-old-close-01",
               "snapshotId": null,
@@ -564,6 +567,7 @@
           "scenes": [
             {
               "key": "op:op-lora-open-01",
+              "stopState": null,
               "open": false,
               "operationId": "op-lora-open-01",
               "snapshotId": null,
@@ -593,6 +597,7 @@
             },
             {
               "key": "op:op-lora-bp-01",
+              "stopState": null,
               "open": false,
               "operationId": "op-lora-bp-01",
               "snapshotId": null,
@@ -622,6 +627,7 @@
             },
             {
               "key": "op:op-lora-cap-01",
+              "stopState": null,
               "open": false,
               "operationId": "op-lora-cap-01",
               "snapshotId": "snap-lora-01",
@@ -663,6 +669,7 @@
             },
             {
               "key": "op:op-lora-exp-01",
+              "stopState": null,
               "open": false,
               "operationId": "op-lora-exp-01",
               "snapshotId": null,
@@ -887,6 +894,7 @@
           "scenes": [
             {
               "key": "op:op-after-cap-01",
+              "stopState": null,
               "open": false,
               "operationId": "op-after-cap-01",
               "snapshotId": "snap-after-01",
@@ -928,6 +936,7 @@
             },
             {
               "key": "op:op-after-close-01",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-after-close-01",
               "snapshotId": null,
@@ -987,6 +996,7 @@
           "scenes": [
             {
               "key": "op:op-after-cap-01",
+              "stopState": null,
               "open": true,
               "operationId": "op-after-cap-01",
               "snapshotId": "snap-after-01",
@@ -1028,6 +1038,7 @@
             },
             {
               "key": "op:op-after-close-01",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-after-close-01",
               "snapshotId": null,
@@ -1087,6 +1098,7 @@
           "scenes": [
             {
               "key": "op:op-after-cap-01",
+              "stopState": null,
               "open": false,
               "operationId": "op-after-cap-01",
               "snapshotId": "snap-after-01",
@@ -1128,6 +1140,7 @@
             },
             {
               "key": "op:op-after-close-01",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-after-close-01",
               "snapshotId": null,
@@ -1187,6 +1200,7 @@
           "scenes": [
             {
               "key": "op:op-after-cap-01",
+              "stopState": null,
               "open": true,
               "operationId": "op-after-cap-01",
               "snapshotId": "snap-after-01",
@@ -1228,6 +1242,7 @@
             },
             {
               "key": "op:op-after-close-01",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-after-close-01",
               "snapshotId": null,
@@ -1390,6 +1405,7 @@
           "scenes": [
             {
               "key": "op:op-new-cap-01",
+              "stopState": null,
               "open": true,
               "operationId": "op-new-cap-01",
               "snapshotId": "snap-new-01",
@@ -1461,6 +1477,7 @@
           "scenes": [
             {
               "key": "op:op-new-cap-01",
+              "stopState": null,
               "open": true,
               "operationId": "op-new-cap-01",
               "snapshotId": "snap-new-01",
@@ -1502,6 +1519,7 @@
             },
             {
               "key": "op:op-new-halt-02",
+              "stopState": null,
               "open": false,
               "operationId": "op-new-halt-02",
               "snapshotId": null,
@@ -1655,6 +1673,7 @@
           "scenes": [
             {
               "key": "op:op-stop-wait-01",
+              "stopState": "stopping",
               "open": true,
               "operationId": "op-stop-wait-01",
               "snapshotId": null,
@@ -1808,6 +1827,7 @@
           "scenes": [
             {
               "key": "op:op-stop-done-01",
+              "stopState": "cleanup-complete",
               "open": true,
               "operationId": "op-stop-done-01",
               "snapshotId": null,
@@ -1961,6 +1981,7 @@
           "scenes": [
             {
               "key": "op:op-stop-unver-01",
+              "stopState": "restore-unverified",
               "open": true,
               "operationId": "op-stop-unver-01",
               "snapshotId": null,
@@ -2086,10 +2107,6 @@
         "sessions.list",
         "devices.list",
         "devices.state",
-        "devices.state",
-        "sessions.list",
-        "devices.list",
-        "devices.state",
         "devices.state"
       ],
       "debugCalls": [],
@@ -2108,7 +2125,63 @@
           "sessions.list",
           "devices.list",
           "devices.state",
+          "devices.state"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
           "devices.state",
+          "devices.state",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "devices.state"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "devices.state",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "devices.state"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "devices.state",
+          "sessions.activate",
+          "sessions.activate",
+          "sessions.activate",
           "sessions.list",
           "devices.list",
           "devices.state",
@@ -2152,14 +2225,539 @@
           "sessions.list",
           "devices.list",
           "devices.state",
-          "devices.state",
-          "sessions.list",
-          "devices.list",
-          "devices.state",
           "devices.state"
         ]
       ],
       "probes": [
+        {
+          "debugRecordCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "panes": [
+            {
+              "id": "devices",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": null
+            },
+            {
+              "id": "s1",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": 736
+            },
+            {
+              "id": "s2",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": 736
+            }
+          ],
+          "scenes": []
+        },
+        {
+          "debugRecordCount": 4,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "panes": [
+            {
+              "id": "devices",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": null
+            },
+            {
+              "id": "s1",
+              "records": 4,
+              "recordsOpen": 0,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close"
+              ],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": 513
+            },
+            {
+              "id": "s2",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": 736
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-nat-1-open",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-open",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-cap",
+              "snapshotId": "snap-nat-1",
+              "snapshotState": "available",
+              "sourcePc": "0x42015a2b",
+              "sourceSymbol": "app_main",
+              "registers": [
+                {
+                  "name": "pc",
+                  "value": "0x42015a2b"
+                },
+                {
+                  "name": "ps",
+                  "value": "0x00060920"
+                },
+                {
+                  "name": "a1",
+                  "value": "0x3fcdb1a0"
+                }
+              ],
+              "variables": [
+                {
+                  "name": "rx_count",
+                  "value": "0x2a",
+                  "state": "ok"
+                },
+                {
+                  "name": "tx_dropped",
+                  "value": "0x00000000",
+                  "state": "ok"
+                }
+              ],
+              "gaps": {
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-exp",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                },
+                "reverify-evidence": {
+                  "state": "provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
+              "open": false,
+              "operationId": "op-nat-1-close",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            }
+          ]
+        },
+        {
+          "debugRecordCount": 8,
+          "debugChipCount": 1,
+          "debugHintCount": 1,
+          "panes": [
+            {
+              "id": "devices",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": null
+            },
+            {
+              "id": "s1",
+              "records": 8,
+              "recordsOpen": 0,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close",
+                "op:op-nat-2-open",
+                "op:op-nat-2-cap",
+                "op:op-nat-2-exp",
+                "op:op-nat-2-close"
+              ],
+              "recordsTruncated": null,
+              "hint": "stopping",
+              "logHeight": 410
+            },
+            {
+              "id": "s2",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": 736
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-nat-1-open",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-open",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-cap",
+              "snapshotId": "snap-nat-1",
+              "snapshotState": "available",
+              "sourcePc": "0x42015a2b",
+              "sourceSymbol": "app_main",
+              "registers": [
+                {
+                  "name": "pc",
+                  "value": "0x42015a2b"
+                },
+                {
+                  "name": "ps",
+                  "value": "0x00060920"
+                },
+                {
+                  "name": "a1",
+                  "value": "0x3fcdb1a0"
+                }
+              ],
+              "variables": [
+                {
+                  "name": "rx_count",
+                  "value": "0x2a",
+                  "state": "ok"
+                },
+                {
+                  "name": "tx_dropped",
+                  "value": "0x00000000",
+                  "state": "ok"
+                }
+              ],
+              "gaps": {
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-exp",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                },
+                "reverify-evidence": {
+                  "state": "provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
+              "open": false,
+              "operationId": "op-nat-1-close",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-open",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-open",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-cap",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-cap",
+              "snapshotId": "snap-nat-2",
+              "snapshotState": "available",
+              "sourcePc": "0x42015a2b",
+              "sourceSymbol": "app_main",
+              "registers": [
+                {
+                  "name": "pc",
+                  "value": "0x42015a2b"
+                },
+                {
+                  "name": "ps",
+                  "value": "0x00060920"
+                },
+                {
+                  "name": "a1",
+                  "value": "0x3fcdb1a0"
+                }
+              ],
+              "variables": [
+                {
+                  "name": "rx_count",
+                  "value": "0x2a",
+                  "state": "ok"
+                },
+                {
+                  "name": "tx_dropped",
+                  "value": "0x00000000",
+                  "state": "ok"
+                }
+              ],
+              "gaps": {
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-exp",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-exp",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                },
+                "reverify-evidence": {
+                  "state": "provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-close",
+              "stopState": "stopping",
+              "open": false,
+              "operationId": "op-nat-2-close",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            }
+          ]
+        },
         {
           "debugRecordCount": 8,
           "debugChipCount": 0,
@@ -2205,6 +2803,7 @@
           "scenes": [
             {
               "key": "op:op-nat-1-open",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-open",
               "snapshotId": null,
@@ -2234,6 +2833,7 @@
             },
             {
               "key": "op:op-nat-1-cap",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-cap",
               "snapshotId": "snap-nat-1",
@@ -2275,6 +2875,7 @@
             },
             {
               "key": "op:op-nat-1-exp",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-exp",
               "snapshotId": null,
@@ -2308,6 +2909,7 @@
             },
             {
               "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-nat-1-close",
               "snapshotId": null,
@@ -2337,6 +2939,7 @@
             },
             {
               "key": "op:op-nat-2-open",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-open",
               "snapshotId": null,
@@ -2366,6 +2969,7 @@
             },
             {
               "key": "op:op-nat-2-cap",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-cap",
               "snapshotId": "snap-nat-2",
@@ -2407,6 +3011,7 @@
             },
             {
               "key": "op:op-nat-2-exp",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-exp",
               "snapshotId": null,
@@ -2440,6 +3045,7 @@
             },
             {
               "key": "op:op-nat-2-close",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-nat-2-close",
               "snapshotId": null,
@@ -2514,6 +3120,7 @@
           "scenes": [
             {
               "key": "op:op-nat-1-open",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-open",
               "snapshotId": null,
@@ -2543,6 +3150,7 @@
             },
             {
               "key": "op:op-nat-1-cap",
+              "stopState": null,
               "open": true,
               "operationId": "op-nat-1-cap",
               "snapshotId": "snap-nat-1",
@@ -2584,6 +3192,7 @@
             },
             {
               "key": "op:op-nat-1-exp",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-exp",
               "snapshotId": null,
@@ -2617,6 +3226,7 @@
             },
             {
               "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-nat-1-close",
               "snapshotId": null,
@@ -2646,6 +3256,7 @@
             },
             {
               "key": "op:op-nat-2-open",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-open",
               "snapshotId": null,
@@ -2675,6 +3286,7 @@
             },
             {
               "key": "op:op-nat-2-cap",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-cap",
               "snapshotId": "snap-nat-2",
@@ -2716,6 +3328,7 @@
             },
             {
               "key": "op:op-nat-2-exp",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-exp",
               "snapshotId": null,
@@ -2749,6 +3362,7 @@
             },
             {
               "key": "op:op-nat-2-close",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-nat-2-close",
               "snapshotId": null,
@@ -2884,6 +3498,72 @@
           "sessions.activate",
           "sessions.list",
           "devices.list",
+          "devices.state"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ],
+        [
+          "ssh.guard.get",
+          "ports.list",
+          "sessions.list",
+          "ssh.profiles.list",
+          "devices.list",
+          "devices.state",
+          "sessions.activate",
+          "sessions.list",
+          "devices.list",
           "devices.state",
           "sessions.list",
           "devices.list",
@@ -2925,6 +3605,508 @@
       ],
       "probes": [
         {
+          "debugRecordCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "panes": [
+            {
+              "id": "devices",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": null
+            },
+            {
+              "id": "s1",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": 748
+            }
+          ],
+          "scenes": []
+        },
+        {
+          "debugRecordCount": 4,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "panes": [
+            {
+              "id": "devices",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": null
+            },
+            {
+              "id": "s1",
+              "records": 4,
+              "recordsOpen": 0,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close"
+              ],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": 619
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-nat-1-open",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-open",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-cap",
+              "snapshotId": "snap-nat-1",
+              "snapshotState": "available",
+              "sourcePc": "0x42015a2b",
+              "sourceSymbol": "app_main",
+              "registers": [
+                {
+                  "name": "pc",
+                  "value": "0x42015a2b"
+                },
+                {
+                  "name": "ps",
+                  "value": "0x00060920"
+                },
+                {
+                  "name": "a1",
+                  "value": "0x3fcdb1a0"
+                }
+              ],
+              "variables": [
+                {
+                  "name": "rx_count",
+                  "value": "0x2a",
+                  "state": "ok"
+                },
+                {
+                  "name": "tx_dropped",
+                  "value": "0x00000000",
+                  "state": "ok"
+                }
+              ],
+              "gaps": {
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-exp",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                },
+                "reverify-evidence": {
+                  "state": "provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
+              "open": false,
+              "operationId": "op-nat-1-close",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            }
+          ]
+        },
+        {
+          "debugRecordCount": 8,
+          "debugChipCount": 1,
+          "debugHintCount": 1,
+          "panes": [
+            {
+              "id": "devices",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": null
+            },
+            {
+              "id": "s1",
+              "records": 8,
+              "recordsOpen": 0,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close",
+                "op:op-nat-2-open",
+                "op:op-nat-2-cap",
+                "op:op-nat-2-exp",
+                "op:op-nat-2-close"
+              ],
+              "recordsTruncated": null,
+              "hint": "stopping",
+              "logHeight": 432
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-nat-1-open",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-open",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-cap",
+              "snapshotId": "snap-nat-1",
+              "snapshotState": "available",
+              "sourcePc": "0x42015a2b",
+              "sourceSymbol": "app_main",
+              "registers": [
+                {
+                  "name": "pc",
+                  "value": "0x42015a2b"
+                },
+                {
+                  "name": "ps",
+                  "value": "0x00060920"
+                },
+                {
+                  "name": "a1",
+                  "value": "0x3fcdb1a0"
+                }
+              ],
+              "variables": [
+                {
+                  "name": "rx_count",
+                  "value": "0x2a",
+                  "state": "ok"
+                },
+                {
+                  "name": "tx_dropped",
+                  "value": "0x00000000",
+                  "state": "ok"
+                }
+              ],
+              "gaps": {
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-exp",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                },
+                "reverify-evidence": {
+                  "state": "provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
+              "open": false,
+              "operationId": "op-nat-1-close",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-open",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-open",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-cap",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-cap",
+              "snapshotId": "snap-nat-2",
+              "snapshotState": "available",
+              "sourcePc": "0x42015a2b",
+              "sourceSymbol": "app_main",
+              "registers": [
+                {
+                  "name": "pc",
+                  "value": "0x42015a2b"
+                },
+                {
+                  "name": "ps",
+                  "value": "0x00060920"
+                },
+                {
+                  "name": "a1",
+                  "value": "0x3fcdb1a0"
+                }
+              ],
+              "variables": [
+                {
+                  "name": "rx_count",
+                  "value": "0x2a",
+                  "state": "ok"
+                },
+                {
+                  "name": "tx_dropped",
+                  "value": "0x00000000",
+                  "state": "ok"
+                }
+              ],
+              "gaps": {
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-exp",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-exp",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                },
+                "reverify-evidence": {
+                  "state": "provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-close",
+              "stopState": "stopping",
+              "open": false,
+              "operationId": "op-nat-2-close",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            }
+          ]
+        },
+        {
           "debugRecordCount": 8,
           "debugChipCount": 0,
           "debugHintCount": 0,
@@ -2960,6 +4142,7 @@
           "scenes": [
             {
               "key": "op:op-nat-1-open",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-open",
               "snapshotId": null,
@@ -2989,27 +4172,40 @@
             },
             {
               "key": "op:op-nat-1-cap",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-cap",
               "snapshotId": "snap-nat-1",
-              "snapshotState": "expired",
-              "sourcePc": null,
-              "sourceSymbol": null,
-              "registers": [],
-              "variables": [],
+              "snapshotState": "available",
+              "sourcePc": "0x42015a2b",
+              "sourceSymbol": "app_main",
+              "registers": [
+                {
+                  "name": "pc",
+                  "value": "0x42015a2b"
+                },
+                {
+                  "name": "ps",
+                  "value": "0x00060920"
+                },
+                {
+                  "name": "a1",
+                  "value": "0x3fcdb1a0"
+                }
+              ],
+              "variables": [
+                {
+                  "name": "rx_count",
+                  "value": "0x2a",
+                  "state": "ok"
+                },
+                {
+                  "name": "tx_dropped",
+                  "value": "0x00000000",
+                  "state": "ok"
+                }
+              ],
               "gaps": {
-                "source-context": {
-                  "state": "expired",
-                  "text": ""
-                },
-                "variables": {
-                  "state": "expired",
-                  "text": ""
-                },
-                "registers": {
-                  "state": "expired",
-                  "text": ""
-                },
                 "bitfields": {
                   "state": "not-provided",
                   "text": ""
@@ -3018,6 +4214,7 @@
             },
             {
               "key": "op:op-nat-1-exp",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-exp",
               "snapshotId": null,
@@ -3051,6 +4248,7 @@
             },
             {
               "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-nat-1-close",
               "snapshotId": null,
@@ -3080,6 +4278,7 @@
             },
             {
               "key": "op:op-nat-2-open",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-open",
               "snapshotId": null,
@@ -3109,27 +4308,40 @@
             },
             {
               "key": "op:op-nat-2-cap",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-cap",
               "snapshotId": "snap-nat-2",
-              "snapshotState": "expired",
-              "sourcePc": null,
-              "sourceSymbol": null,
-              "registers": [],
-              "variables": [],
+              "snapshotState": "available",
+              "sourcePc": "0x42015a2b",
+              "sourceSymbol": "app_main",
+              "registers": [
+                {
+                  "name": "pc",
+                  "value": "0x42015a2b"
+                },
+                {
+                  "name": "ps",
+                  "value": "0x00060920"
+                },
+                {
+                  "name": "a1",
+                  "value": "0x3fcdb1a0"
+                }
+              ],
+              "variables": [
+                {
+                  "name": "rx_count",
+                  "value": "0x2a",
+                  "state": "ok"
+                },
+                {
+                  "name": "tx_dropped",
+                  "value": "0x00000000",
+                  "state": "ok"
+                }
+              ],
               "gaps": {
-                "source-context": {
-                  "state": "expired",
-                  "text": ""
-                },
-                "variables": {
-                  "state": "expired",
-                  "text": ""
-                },
-                "registers": {
-                  "state": "expired",
-                  "text": ""
-                },
                 "bitfields": {
                   "state": "not-provided",
                   "text": ""
@@ -3138,6 +4350,7 @@
             },
             {
               "key": "op:op-nat-2-exp",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-exp",
               "snapshotId": null,
@@ -3171,6 +4384,291 @@
             },
             {
               "key": "op:op-nat-2-close",
+              "stopState": "cleanup-complete",
+              "open": false,
+              "operationId": "op-nat-2-close",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            }
+          ]
+        },
+        {
+          "debugRecordCount": 8,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "panes": [
+            {
+              "id": "devices",
+              "records": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": null
+            },
+            {
+              "id": "s1",
+              "records": 8,
+              "recordsOpen": 0,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close",
+                "op:op-nat-2-open",
+                "op:op-nat-2-cap",
+                "op:op-nat-2-exp",
+                "op:op-nat-2-close"
+              ],
+              "recordsTruncated": null,
+              "hint": null,
+              "logHeight": 517
+            }
+          ],
+          "scenes": [
+            {
+              "key": "op:op-nat-1-open",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-open",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-cap",
+              "snapshotId": "snap-nat-1",
+              "snapshotState": "expired",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "expired",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "expired",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "expired",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-1-exp",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                },
+                "reverify-evidence": {
+                  "state": "provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
+              "open": false,
+              "operationId": "op-nat-1-close",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-open",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-open",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-cap",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-cap",
+              "snapshotId": "snap-nat-2",
+              "snapshotState": "expired",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "expired",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "expired",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "expired",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-exp",
+              "stopState": null,
+              "open": false,
+              "operationId": "op-nat-2-exp",
+              "snapshotId": null,
+              "snapshotState": "missing",
+              "sourcePc": null,
+              "sourceSymbol": null,
+              "registers": [],
+              "variables": [],
+              "gaps": {
+                "source-context": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "variables": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "registers": {
+                  "state": "not-captured",
+                  "text": ""
+                },
+                "bitfields": {
+                  "state": "not-provided",
+                  "text": ""
+                },
+                "reverify-evidence": {
+                  "state": "provided",
+                  "text": ""
+                }
+              }
+            },
+            {
+              "key": "op:op-nat-2-close",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-nat-2-close",
               "snapshotId": null,
@@ -3236,6 +4734,7 @@
           "scenes": [
             {
               "key": "op:op-nat-1-open",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-open",
               "snapshotId": null,
@@ -3265,6 +4764,7 @@
             },
             {
               "key": "op:op-nat-1-cap",
+              "stopState": null,
               "open": true,
               "operationId": "op-nat-1-cap",
               "snapshotId": "snap-nat-1",
@@ -3294,6 +4794,7 @@
             },
             {
               "key": "op:op-nat-1-exp",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-1-exp",
               "snapshotId": null,
@@ -3327,6 +4828,7 @@
             },
             {
               "key": "op:op-nat-1-close",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-nat-1-close",
               "snapshotId": null,
@@ -3356,6 +4858,7 @@
             },
             {
               "key": "op:op-nat-2-open",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-open",
               "snapshotId": null,
@@ -3385,6 +4888,7 @@
             },
             {
               "key": "op:op-nat-2-cap",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-cap",
               "snapshotId": "snap-nat-2",
@@ -3414,6 +4918,7 @@
             },
             {
               "key": "op:op-nat-2-exp",
+              "stopState": null,
               "open": false,
               "operationId": "op-nat-2-exp",
               "snapshotId": null,
@@ -3447,6 +4952,7 @@
             },
             {
               "key": "op:op-nat-2-close",
+              "stopState": "cleanup-complete",
               "open": false,
               "operationId": "op-nat-2-close",
               "snapshotId": null,

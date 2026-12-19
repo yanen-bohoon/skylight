@@ -8,7 +8,111 @@
     "V13-S5-NATURAL-TTL-WITHDRAW-v1.3-readonly-S5-自然发现-TTL过期撤回-1440x900.png"
   ],
   "discovery": {
+    "beats": [
+      {
+        "phase": "empty",
+        "keys": [],
+        "stops": [],
+        "registers": [],
+        "delta": [
+          "devices.list",
+          "devices.state",
+          "devices.state"
+        ]
+      },
+      {
+        "phase": "first",
+        "keys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close"
+        ],
+        "stops": [
+          "cleanup-complete"
+        ],
+        "registers": [
+          3
+        ],
+        "delta": [
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "devices.state"
+        ]
+      },
+      {
+        "phase": "stopping",
+        "keys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close",
+          "op:op-nat-2-open",
+          "op:op-nat-2-cap",
+          "op:op-nat-2-exp",
+          "op:op-nat-2-close"
+        ],
+        "stops": [
+          "cleanup-complete",
+          "stopping"
+        ],
+        "registers": [
+          3,
+          3
+        ],
+        "delta": [
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "devices.state"
+        ]
+      },
+      {
+        "phase": "complete",
+        "keys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close",
+          "op:op-nat-2-open",
+          "op:op-nat-2-cap",
+          "op:op-nat-2-exp",
+          "op:op-nat-2-close"
+        ],
+        "stops": [
+          "cleanup-complete",
+          "cleanup-complete"
+        ],
+        "registers": [
+          3,
+          3
+        ],
+        "delta": [
+          "sessions.list",
+          "devices.list",
+          "devices.state",
+          "devices.state"
+        ]
+      }
+    ],
     "hostCallSnapshots": [
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state"
+      ],
       [
         "ssh.guard.get",
         "ports.list",
@@ -27,7 +131,19 @@
         "sessions.list",
         "devices.list",
         "devices.state",
+        "devices.state"
+      ],
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
         "devices.state",
+        "devices.state",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.activate",
         "sessions.list",
         "devices.list",
         "devices.state",
@@ -56,6 +172,30 @@
         "devices.list",
         "devices.state",
         "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state"
+      ],
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.activate",
         "sessions.list",
         "devices.list",
         "devices.state",
@@ -143,6 +283,7 @@
     "captureScenes": [
       {
         "key": "op:op-nat-1-cap",
+        "stopState": null,
         "open": false,
         "operationId": "op-nat-1-cap",
         "snapshotId": "snap-nat-1",
@@ -184,6 +325,7 @@
       },
       {
         "key": "op:op-nat-2-cap",
+        "stopState": null,
         "open": false,
         "operationId": "op-nat-2-cap",
         "snapshotId": "snap-nat-2",
@@ -226,7 +368,183 @@
     ]
   },
   "ttlWithdraw": {
+    "beats": [
+      {
+        "phase": "empty",
+        "keys": [],
+        "stops": [],
+        "registers": [],
+        "delta": [
+          "devices.list",
+          "devices.state"
+        ]
+      },
+      {
+        "phase": "first",
+        "keys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close"
+        ],
+        "stops": [
+          "cleanup-complete"
+        ],
+        "registers": [
+          3
+        ],
+        "delta": [
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ]
+      },
+      {
+        "phase": "stopping",
+        "keys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close",
+          "op:op-nat-2-open",
+          "op:op-nat-2-cap",
+          "op:op-nat-2-exp",
+          "op:op-nat-2-close"
+        ],
+        "stops": [
+          "cleanup-complete",
+          "stopping"
+        ],
+        "registers": [
+          3,
+          3
+        ],
+        "delta": [
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ]
+      },
+      {
+        "phase": "complete",
+        "keys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close",
+          "op:op-nat-2-open",
+          "op:op-nat-2-cap",
+          "op:op-nat-2-exp",
+          "op:op-nat-2-close"
+        ],
+        "stops": [
+          "cleanup-complete",
+          "cleanup-complete"
+        ],
+        "registers": [
+          3,
+          3
+        ],
+        "delta": [
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ]
+      },
+      {
+        "phase": "expired",
+        "keys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close",
+          "op:op-nat-2-open",
+          "op:op-nat-2-cap",
+          "op:op-nat-2-exp",
+          "op:op-nat-2-close"
+        ],
+        "stops": [
+          "cleanup-complete",
+          "cleanup-complete"
+        ],
+        "registers": [
+          0,
+          0
+        ],
+        "delta": [
+          "sessions.list",
+          "devices.list",
+          "devices.state"
+        ]
+      }
+    ],
     "hostCallSnapshots": [
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state"
+      ],
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state"
+      ],
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state"
+      ],
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state"
+      ],
       [
         "ssh.guard.get",
         "ports.list",

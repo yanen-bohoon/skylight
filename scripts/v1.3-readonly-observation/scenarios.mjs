@@ -586,6 +586,55 @@ const frozenListScript = (devices, stateHandlers, sessions = SESSIONS) => {
   });
 };
 
+// 窗格布置完成才开始空读。每次先独立更改模拟 Host，再等待窗口自己的下一次读取。
+const observedRounds = (dual) => {
+  const live = discoveryRounds();
+  const expired = discoveryRounds({ expired: true });
+  const closing = closeFeedbackOf('op-nat-2-close', live.second.close.observedAt, {
+    phase: 'closing', coreState: 'unknown', restore: 'unknown',
+  });
+  let current = stateOf(TX_DEVICE, null);
+  let onRead;
+  const beat = (phase, operations) => [
+    {
+      kind: 'fixture',
+      phase,
+      run: async () => {
+        current = stateOf(TX_DEVICE, operations.at(-1) ?? null,
+          operations.length ? [...operations].reverse() : null, { total: operations.length });
+        await new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('未自动读到 ' + phase)), 3500);
+          onRead = () => {
+            clearTimeout(timeout);
+            onRead = null;
+            resolve();
+          };
+        });
+      },
+    },
+    wait(300), hostCalls(), probeStep,
+  ];
+  return {
+    script: deviceScript(dual ? [TX_DEVICE, RX_DEVICE] : [TX_DEVICE], {
+      'dev-lora-tx': () => {
+        onRead?.();
+        return current;
+      },
+      'dev-lora-rx': stateOf(RX_DEVICE, deviceFeedback),
+    }, dual ? SESSIONS : [SESSIONS[0]]),
+    steps: [
+      ...(dual ? splitSteps : openSingle),
+      ...beat('empty', []),
+      ...beat('first', live.first.operations),
+      ...beat('stopping', [...live.operations.slice(0, -1), closing]),
+      ...beat('complete', live.operations),
+      ...(dual ? [] : beat('expired', expired.operations)),
+      click('[data-dsh-debug-record-key="op:op-nat-1-cap"] > summary'),
+      wait(400), hostCalls(), probeStep,
+    ],
+  };
+};
+
 export const SCENARIOS = [
   {
     id: 'V13-S1-IDLE',
@@ -859,36 +908,8 @@ export const SCENARIOS = [
     viewport: '1440x900',
     needs: 'scripted',
     sessions: SESSIONS,
-    script: (() => {
-      const { first, second, operations } = discoveryRounds();
-      let startedAt = null;
-      let txStateCalls = 0;
-      return deviceScript([TX_DEVICE, RX_DEVICE], {
-        'dev-lora-tx': () => {
-          txStateCalls += 1;
-          if (startedAt === null) startedAt = Date.now();
-          // 首读为空：窗口打开时 Host 还没有任何调试操作。
-          if (txStateCalls === 1) return stateOf(TX_DEVICE, null, null);
-          const elapsed = Date.now() - startedAt;
-          // 设备目录（devices.list）每拍都相同，签名恒定；轮次按时间在两次刷新之间完成。
-          if (elapsed < 2_200) return stateOf(TX_DEVICE, first.close, first.operations, { total: 4 });
-          return stateOf(TX_DEVICE, second.close, operations, { total: 8 });
-        },
-        'dev-lora-rx': stateOf(RX_DEVICE, deviceFeedback),
-      });
-    })(),
+    ...observedRounds(true),
     streams: (id) => [streamSnapshot(SESSIONS.find((row) => row.id === id) ?? SESSIONS[0])],
-    steps: [
-      ...splitSteps,
-      wait(9_600),
-      hostCalls(),
-      probeStep,
-      // 展开只读现场：只改本地阅读键，不产生任何 Host 调用。
-      click('[data-dsh-debug-record-key="op:op-nat-1-cap"] > summary'),
-      wait(400),
-      hostCalls(),
-      probeStep,
-    ],
     expect: [
       '首读为空、设备签名恒定；不点击/不 force/不重挂载，两轮 TX（open→capture→复验→close）自动补齐且去重',
       '发送端两轮记录齐全、接收端 0 条不串台；展开旧现场零新增 Host 调用；窗口 debug.* 调用为 0',
@@ -903,35 +924,8 @@ export const SCENARIOS = [
     viewport: '1440x900',
     needs: 'scripted',
     sessions: SESSIONS,
-    script: (() => {
-      const live = discoveryRounds();
-      const expired = discoveryRounds({ expired: true });
-      let startedAt = null;
-      let txStateCalls = 0;
-      return deviceScript([TX_DEVICE], {
-        'dev-lora-tx': () => {
-          txStateCalls += 1;
-          if (startedAt === null) startedAt = Date.now();
-          if (txStateCalls === 1) return stateOf(TX_DEVICE, null, null);
-          const elapsed = Date.now() - startedAt;
-          if (elapsed < 2_200) return stateOf(TX_DEVICE, live.first.close, live.first.operations, { total: 4 });
-          if (elapsed < 4_400) return stateOf(TX_DEVICE, live.second.close, live.operations, { total: 8 });
-          // TTL 到期（模拟 Host 的快照过期裁决）：同一批 operationId 仍列出，摘要如实变 expired。
-          return stateOf(TX_DEVICE, expired.second.close, expired.operations, { total: 8 });
-        },
-      }, [SESSIONS[0]]);
-    })(),
+    ...observedRounds(false),
     streams: (id) => (id === 's1' ? [streamSnapshot(SESSIONS[0])] : []),
-    steps: [
-      ...openSingle,
-      wait(9_600),
-      hostCalls(),
-      probeStep,
-      click('[data-dsh-debug-record-key="op:op-nat-1-cap"] > summary'),
-      wait(400),
-      hostCalls(),
-      probeStep,
-    ],
     expect: [
       'TTL 到期后过期现场自动撤回：寄存器/变量不再显示旧值，缺口如实标「已过期」',
       '记录仍保留（同一 operationId 未去重丢失），展开零新增 Host 调用，窗口 debug.* 调用为 0',
