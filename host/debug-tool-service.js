@@ -314,40 +314,66 @@ export function createDebugToolService({
     ? join(resolve(ledgerHome), 'debug-request-ledger.json')
     : null;
   const ledgerEntries = new Map();
+  let ledgerPersistError = null;
+  let ledgerLoadError = null;
+  const UNCERTAIN_OUTCOME_CODES = new Set(['state_unknown', 'restore_failed', 'timeout', 'cancelled', 'disconnected']);
+
+  function ledgerErrorValue(error) {
+    return {
+      at: now(),
+      message: error?.message ?? String(error),
+      code: typeof error?.code === 'string' ? error.code : null,
+    };
+  }
 
   function ledgerSnapshot() {
     return [...ledgerEntries.values()].map((entry) => ({ ...entry }));
   }
 
   function persistRequestLedger() {
-    if (ledgerFile === null) return;
+    if (ledgerFile === null) return { ok: true, skipped: true };
+    const temp = `${ledgerFile}.${instanceId}.tmp`;
     try {
       mkdirSync(dirname(ledgerFile), { recursive: true });
-      const temp = `${ledgerFile}.${instanceId}.tmp`;
       writeFileSync(temp, `${JSON.stringify({ v: 1, entries: ledgerSnapshot() })}\n`, { encoding: 'utf8', mode: 0o600 });
       renameSync(temp, ledgerFile);
-    } catch {
-      // 幂等台账落盘失败不伪造成功；本进程内缓存仍按内存语义工作。
+      ledgerPersistError = null;
+      return { ok: true };
+    } catch (error) {
+      ledgerPersistError = ledgerErrorValue(error);
+      try { unlinkSync(temp); } catch { /* 临时文件可能尚未创建 */ }
+      return { ok: false, error: ledgerPersistError };
     }
   }
 
   /**
-   * 进程重启对账：隔离根台账只保存未确认（在途/未知）请求。上一个实例留下的在途项
+   * 进程重启对账：隔离根台账保存未确认（在途/未知/部分）请求。上一个实例留下的在途项
    * 标成 unknown，同号重试先对账、不自动重放；已终态结果仍由本进程 requestCache 提供。
+   * 台账不可读/形状损坏时保持 fail-closed：不把它当空台账继续执行有副作用动作。
    */
   function loadRequestLedger() {
     if (ledgerFile === null || existsSync(ledgerFile) !== true) return;
     let parsed = null;
     try {
       parsed = JSON.parse(readFileSync(ledgerFile, 'utf8'));
-    } catch {
+    } catch (error) {
+      ledgerLoadError = { ...ledgerErrorValue(error), ledger: ledgerFile };
       return;
     }
-    const rows = Array.isArray(parsed?.entries) ? parsed.entries : [];
-    let changed = false;
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.entries)) {
+      ledgerLoadError = { at: now(), message: 'ledger-shape-invalid', code: null, ledger: ledgerFile };
+      return;
+    }
+    const rows = parsed.entries;
+    const loaded = new Map();
     for (const row of rows) {
-      if (!isPlainObject(row) || typeof row.key !== 'string' || typeof row.digest !== 'string') continue;
+      if (!isPlainObject(row) || typeof row.key !== 'string' || typeof row.digest !== 'string') {
+        ledgerLoadError = { at: now(), message: 'ledger-entry-invalid', code: null, ledger: ledgerFile };
+        return;
+      }
       if (row.state === 'done') continue;
+      const previousState = typeof row.state === 'string' && row.state !== '' ? row.state : 'unknown';
+      const state = previousState === 'partial' ? 'partial' : 'unknown';
       const entry = {
         key: row.key,
         digest: row.digest,
@@ -356,16 +382,25 @@ export function createDebugToolService({
         operationId: textOf(row.operationId) ?? null,
         targetKey: textOf(row.targetKey) ?? null,
         instanceId,
-        state: 'unknown',
+        state,
+        outcome: textOf(row.outcome) ?? (previousState === 'running' ? 'in-flight' : state),
+        code: textOf(row.code) ?? null,
+        reason: textOf(row.reason) ?? null,
+        reference: textOf(row.reference) ?? textOf(row.operationId) ?? null,
+        restore: textOf(row.restore) ?? null,
+        after: textOf(row.after) ?? null,
+        captureStatus: textOf(row.captureStatus) ?? null,
+        warning: textOf(row.warning) ?? null,
         createdAt: Number.isInteger(row.createdAt) ? row.createdAt : now(),
         reconciledAt: Number.isInteger(row.reconciledAt) ? row.reconciledAt : now(),
         reconcileReason: textOf(row.reconcileReason)
           ?? (row.instanceId === instanceId ? 'previous-instance-in-flight' : 'previous-process-in-flight'),
       };
-      ledgerEntries.set(entry.key, entry);
-      changed = true;
+      loaded.set(entry.key, entry);
     }
-    if (changed) persistRequestLedger();
+    for (const [key, entry] of loaded) ledgerEntries.set(key, entry);
+    const persisted = persistRequestLedger();
+    if (persisted.ok !== true) ledgerLoadError = { ...persisted.error, ledger: ledgerFile };
   }
 
   function reconcileLedgerEntry(entry, id) {
@@ -373,23 +408,122 @@ export function createDebugToolService({
       stage: 'operation',
       executed: true,
       retryable: false,
-      reference: entry.operationId ?? null,
+      reference: entry.reference ?? entry.operationId ?? null,
       details: {
         reason: 'operation-reconciliation-required',
         requestId: id,
         operationId: entry.operationId ?? null,
         reconciled: true,
         previousState: entry.state,
+        outcome: entry.outcome ?? entry.state,
+        recordedCode: entry.code ?? null,
+        recordedReason: entry.reason ?? null,
         reconcileReason: entry.reconcileReason ?? 'unknown-operation',
         action: entry.action ?? null,
+        ...entry.restore == null ? {} : { restore: entry.restore },
+        ...entry.after == null ? {} : { after: entry.after },
+        ...entry.captureStatus == null ? {} : { captureStatus: entry.captureStatus },
       },
       next: 'reconcile the recorded operation and device state before issuing a new requestId',
     });
   }
 
+  function restoreStateOf(result, details, value) {
+    if (typeof details.restore === 'string') return details.restore;
+    if (typeof result?.restore === 'string') return result.restore;
+    if (typeof result?.restoreStatus === 'string') return result.restoreStatus;
+    if (isPlainObject(result?.restore) && typeof result.restore.status === 'string') return result.restore.status;
+    if (typeof value.restore === 'string') return value.restore;
+    if (isPlainObject(value.restore) && typeof value.restore.status === 'string') return value.restore.status;
+    return null;
+  }
+
+  function captureStatusOf(result, details, value) {
+    for (const candidate of [
+      details.captureStatus,
+      result?.captureStatus,
+      typeof result?.capture === 'string' ? result.capture : null,
+      value.captureStatus,
+      typeof value.capture === 'string' ? value.capture : null,
+    ]) {
+      if (typeof candidate === 'string' && candidate !== '') return candidate;
+    }
+    return null;
+  }
+
+  /**
+   * 按执行确定性决定台账保留：
+   * - 明确完成且无未决副作用（成功或执行前确定拒绝）才可删除；
+   * - restore_failed / after:unknown / restore:unverified / partial / 超时 / 取消 / 断连 /
+   *   异常等可能已执行或结果未确认的结果必须保留，并带 unknown/partial 标记与可复查引用。
+   */
+  function ledgerOutcomeOf(result) {
+    const error = isPlainObject(result?.error) ? result.error : null;
+    const details = isPlainObject(error?.details) ? error.details : {};
+    const value = isPlainObject(result?.value) ? result.value : {};
+    const restore = restoreStateOf(result, details, value);
+    const rawAfter = typeof details.after === 'string' ? details.after
+      : typeof result?.after === 'string' ? result.after
+        : typeof value.after === 'string' ? value.after : null;
+    const after = rawAfter ?? (typeof value.state === 'string' ? value.state : null);
+    const captureStatus = captureStatusOf(result, details, value);
+    const warning = typeof details.warning === 'string' ? details.warning
+      : typeof result?.warning === 'string' ? result.warning : null;
+    const restoreFailed = details.restoreFailed === true || result?.restoreFailed === true
+      || restore === 'unverified' || restore === 'unknown';
+    const partial = captureStatus === 'partial';
+    const afterUnknown = rawAfter === 'unknown' || value.state === 'unknown';
+    const uncertain = restoreFailed || afterUnknown || partial
+      || warning === 'stop-ownership-unconfirmed' || warning === 'stop-ownership-lost'
+      || (typeof details.reason === 'string'
+        && /unknown|unconfirmed|unverified|timeout|cancel|disconnect|link|restore|partial/i.test(details.reason));
+    const code = typeof error?.code === 'string' ? error.code : (result?.ok === true ? null : 'state_unknown');
+    const reason = typeof details.reason === 'string' ? details.reason : null;
+    const reference = textOf(error?.reference) ?? textOf(result?.reference)
+      ?? textOf(result?.operationId) ?? textOf(details.operationId) ?? null;
+    if (result?.ok === true) {
+      if (!uncertain) return { retain: false };
+      return {
+        retain: true,
+        state: partial ? 'partial' : 'unknown',
+        outcome: partial ? 'partial' : (restoreFailed ? 'restore_failed' : 'unknown'),
+        code: 'state_unknown',
+        reason: reason ?? 'unresolved-result',
+        reference,
+        restore,
+        after,
+        captureStatus,
+        warning,
+      };
+    }
+    const executed = error?.executed === true;
+    const uncertainCode = code !== null && UNCERTAIN_OUTCOME_CODES.has(code);
+    if (!uncertain && !executed && !uncertainCode) return { retain: false };
+    let outcome;
+    if (partial) outcome = 'partial';
+    else if (reason === 'operation-threw' || reason === 'adapter-threw') outcome = 'exception';
+    else if (restoreFailed) outcome = 'restore_failed';
+    else if (code === 'timeout') outcome = 'timeout';
+    else if (code === 'cancelled') outcome = 'cancelled';
+    else if (code === 'disconnected') outcome = 'disconnected';
+    else outcome = code ?? 'unknown';
+    return {
+      retain: true,
+      state: partial ? 'partial' : 'unknown',
+      outcome,
+      code,
+      reason,
+      reference,
+      restore,
+      after,
+      captureStatus,
+      warning,
+    };
+  }
+
   /**
    * 同主体同项目同目标同请求号：同参数回原结果，参数不同报 request_conflict；
-   * 在途不可淘汰；进程重启后的未确认项先对账、不自动重放。
+   * 在途不可淘汰；进程重启后的未确认项先对账、不自动重放；台账落盘失败 fail-closed。
    */
   async function idempotent({ ctx, projectKey, targetKey = 'default', requestId, action, params, run }) {
     const id = textOf(requestId);
@@ -397,6 +531,21 @@ export function createDebugToolService({
       return debugError('invalid_argument', '有副作用的动作必须提供 requestId', {
         stage: 'validate',
         details: { reason: 'request-id-required', action },
+      });
+    }
+    if (ledgerLoadError !== null) {
+      return debugError('state_unknown', '幂等台账不可读，拒绝在未对账情况下执行有副作用操作', {
+        stage: 'operation',
+        executed: false,
+        retryable: false,
+        details: {
+          reason: 'request-ledger-unreadable',
+          action,
+          requestId: id,
+          ledger: ledgerFile,
+          loadError: { ...ledgerLoadError },
+        },
+        next: 'inspect or repair the isolated ledger file before retrying; do not assume no unknown request exists',
       });
     }
     const principal = principalKeyOf(ctx);
@@ -441,10 +590,31 @@ export function createDebugToolService({
     const stored = {
       key, digest, requestId: id, action, operationId: operationId ?? null, targetKey: String(targetKey ?? 'default'),
       instanceId, pid: process.pid, state: 'running',
+      outcome: 'in-flight', code: null, reason: null, reference: operationId ?? null,
+      restore: null, after: null, captureStatus: null, warning: null,
       createdAt: now(), reconciledAt: null, reconcileReason: null,
     };
     ledgerEntries.set(key, stored);
-    persistRequestLedger();
+    const registered = persistRequestLedger();
+    if (registered.ok !== true) {
+      requestCache.delete(key);
+      ledgerEntries.delete(key);
+      return debugError('state_unknown', '幂等台账无法持久化，拒绝在未登记情况下执行有副作用操作', {
+        stage: 'operation',
+        executed: false,
+        retryable: false,
+        reference: operationId ?? null,
+        details: {
+          reason: 'request-ledger-persist-failed',
+          action,
+          requestId: id,
+          ledger: ledgerFile,
+          isolated: true,
+          persistError: registered.error ?? null,
+        },
+        next: 'repair the isolated home/ledger path, then retry; the request was not registered or executed',
+      });
+    }
     while (requestCache.size > DEBUG_LIMITS.requestCacheSize) {
       const oldestKey = [...requestCache.entries()].find(([, value]) => value.state !== 'running')?.[0];
       if (oldestKey === undefined) break;
@@ -454,20 +624,66 @@ export function createDebugToolService({
     try {
       result = await run();
     } catch (error) {
-      entry.state = 'done';
-      entry.result = debugError('state_unknown', `调试操作异常：${error?.message ?? error}`, {
+      result = debugError('state_unknown', `调试操作异常：${error?.message ?? error}`, {
         stage: 'operation', executed: true, reference: operationId ?? null,
-        details: { reason: 'operation-threw' },
+        details: { reason: 'operation-threw', error: error?.message ?? String(error) },
       });
-      ledgerEntries.delete(key);
-      persistRequestLedger();
-      return entry.result;
     }
     entry.state = 'done';
+    const outcome = ledgerOutcomeOf(result);
+    if (outcome.retain) {
+      ledgerEntries.set(key, {
+        ...stored,
+        instanceId,
+        state: outcome.state,
+        outcome: outcome.outcome,
+        code: outcome.code ?? null,
+        reason: outcome.reason ?? null,
+        reference: outcome.reference ?? operationId ?? null,
+        restore: outcome.restore ?? null,
+        after: outcome.after ?? null,
+        captureStatus: outcome.captureStatus ?? null,
+        warning: outcome.warning ?? null,
+        reconciledAt: null,
+        reconcileReason: null,
+      });
+    } else {
+      ledgerEntries.delete(key);
+    }
+    const persisted = persistRequestLedger();
+    if (persisted.ok !== true) {
+      if (!outcome.retain) {
+        // 落盘仍可能保留旧的在途记录：内存中也保留保守 unknown 标记，不把未持久化当已清理。
+        ledgerEntries.set(key, {
+          ...stored,
+          instanceId,
+          state: 'unknown',
+          outcome: 'ledger-persist-failed',
+          code: 'state_unknown',
+          reason: 'request-ledger-persist-failed',
+          reference: operationId ?? null,
+          reconciledAt: null,
+          reconcileReason: null,
+        });
+      }
+      const persistErrorDetail = {
+        message: persisted.error?.message ?? 'ledger persist failed',
+        code: persisted.error?.code ?? null,
+        ledger: ledgerFile,
+      };
+      if (result?.ok === false && isPlainObject(result.error)) {
+        result = {
+          ...result,
+          error: {
+            ...result.error,
+            details: { ...(result.error.details ?? {}), ledgerPersistError: persistErrorDetail },
+          },
+        };
+      } else {
+        result = { ...result, warning: 'request-ledger-persist-failed', ledgerPersistError: persistErrorDetail };
+      }
+    }
     entry.result = result;
-    // 已得到确定结果后从不确定台账移除；结果由本进程 requestCache 提供（同号重试不重复执行）。
-    ledgerEntries.delete(key);
-    persistRequestLedger();
     return result;
   }
 
@@ -4760,6 +4976,8 @@ export function createDebugToolService({
       },
       requests: requestCache.size,
       ledgerEntries: ledgerEntries.size,
+      ledgerPersistError: ledgerPersistError === null ? null : { ...ledgerPersistError },
+      ledgerLoadError: ledgerLoadError === null ? null : { ...ledgerLoadError },
       grants: grantsNow().length,
       limits: {
         maxTracesPerSession: DEBUG_LIMITS.maxTracesPerSession,
@@ -4805,8 +5023,20 @@ export function createDebugToolService({
     experiments.clear();
     snapshots.clear();
     closedSessions.clear();
+    // 未确认/部分/恢复失败台账跨重启保留：只把本实例仍在途项降级为 unknown，不删除未决项。
     for (const [key, entry] of [...ledgerEntries.entries()]) {
-      if (entry.instanceId === instanceId) ledgerEntries.delete(key);
+      if (entry.state === 'running') {
+        ledgerEntries.set(key, {
+          ...entry,
+          instanceId,
+          state: 'unknown',
+          outcome: 'host-disposed-in-flight',
+          code: 'state_unknown',
+          reason: 'host-disposed-in-flight',
+          reconciledAt: now(),
+          reconcileReason: 'host-disposed-in-flight',
+        });
+      }
     }
     requestCache.clear();
     persistRequestLedger();

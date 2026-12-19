@@ -760,6 +760,29 @@ Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开�
 - **S13 资源模板与分类**：见 `deliverables/U-调试专项-五工具-整改R2.md`；本单元仅假 OpenOCD/隔离 Host
   离线采样，真实 S3 60 秒与真实硬件残留 bp/wp 核验标未验。
 
+### 整改 R3（2026-12-19，仅离线修复与离线验证）
+
+- **S2 拆分停止原因**：停止日志台账先提取明确原因（`watchpoint/breakpoint/fault/reset/debug-request`）
+  与通用默认值 `debug_reason=00000000`；明确外部原因优先于默认值。原因行与停止行可跨行、跨分块、
+  跨 stdout/stderr 或乱序到达，按相邻同一停止事件关联；多个原因冲突、原因缺失或归属不确定时
+  **不认领停止**，不发 `reg`/`resume`，保留 `halted/unknown` 现场并顶层 `stop-ownership-unconfirmed` 告警。
+  清理前与实时读前后除 stop seq/reset 计数外还比对停止原因，原因被改写同样按归属变化处理。
+- **S6 未确认台账保留**：`open`/`capture`/控制动作/`trace.start`/`experiment.start` 的持久台账
+  （隔离根 `debug-request-ledger.json`）只在“确定完成且无未决副作用”时移除；`restore_failed`、
+  `after:unknown`、`restore:unverified`、`partial`、超时、取消、断连、异常或进程退出时仍在途的项
+  保留 `state: unknown|partial` 与 `outcome/code/reason/reference` 供复查。重启后同主体/项目/目标/请求号
+  先对账，返回 `state_unknown` + `details.reason: "operation-reconciliation-required"`，不新增硬件请求；
+  不同请求号/主体/参数仍按既有幂等规则处理（异参 `request_conflict`）。确定结果只保留在本进程
+  `requestCache`，不写入持久台账，因此重启后同号不会返回旧结果，而是要求重新发起新请求号。
+- **落盘/读取失败 fail-closed**：台账写入失败时，在登记阶段直接拒绝（`state_unknown` +
+  `details.reason: "request-ledger-persist-failed"`，`executed:false`，明确“未登记/未执行”），
+  不把未持久化当作已登记；执行后清理写入失败会保留保守 `unknown` 标记并把 `ledgerPersistError`
+  附在结果上。台账 JSON 不可读/形状损坏时返回 `request-ledger-unreadable` 并拒绝有副作用动作，
+  不把损坏台账当成空台账继续执行；`stats()` 暴露 `ledgerPersistError`/`ledgerLoadError`。
+- **边界**：以上仍是隔离开发组合的本地文件语义，**不是正式 F1 审批/审计撤销链，也不是产品级持久
+  幂等存储**。正式 F1/产品闭环需另行确定多进程锁、崩溃一致性、保留/清理与人工对账流程；本单元
+  不接设备，真实 S3 的崩溃/断电/物理副作用未验。
+
 #### 五工具嵌套参数形状（与 `tools/list` 及 `debug_session.capabilities.parameters` 同源）
 
 ```json

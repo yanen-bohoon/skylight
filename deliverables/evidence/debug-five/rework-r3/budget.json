@@ -1,0 +1,25 @@
+{
+  "tools": 17,
+  "names": [
+    "serial_status",
+    "serial_list",
+    "serial_open",
+    "serial_write",
+    "serial_read",
+    "serial_close",
+    "ssh_open",
+    "ssh_exec",
+    "ssh_close",
+    "serial_flash",
+    "serial_wait",
+    "serial_raw_read",
+    "debug_session",
+    "debug_inspect",
+    "debug_control",
+    "debug_trace",
+    "debug_experiment"
+  ],
+  "bytes": 12286,
+  "limit": 12288,
+  "margin": 2
+}

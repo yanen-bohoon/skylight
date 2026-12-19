@@ -12,8 +12,11 @@
  *   exit-before-port / no-port / no-examine / no-serial / no-connect-halt /
  *   version-mismatch / crash-on-open / hang-halt / late-halt / halt-error /
  *   reg-error / malformed-reg / oversize / no-shutdown / child /
- *   race-probe / external-stop-precheck / reset-during-capture / fault-during-capture /
- *   restop-during-read / remove-fail / remove-still-listed
+ *   race-probe / race-probe-default / split-race-probe / split-race-out-of-order /
+ *   split-race-conflict / split-race-missing / split-race-watchpoint / split-race-fault /
+ *   split-race-reset / split-race-chunked / split-race-stdout /
+ *   external-stop-precheck / reset-during-capture / fault-during-capture /
+ *   restop-during-read / disconnect-on-read / remove-fail / remove-still-listed
  *
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
  *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1。
@@ -269,6 +272,100 @@ async function executeCommand(inner) {
       halted = true;
       pcValue = externalPc;
       say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'race-probe-default') {
+      // 单行同时带明确外部原因与通用 debug_reason=00000000：外部原因必须优先。
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}, debug_reason=00000000`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-probe') {
+      // 原因行与停止行拆分，停止行只带 debug_reason 默认值。
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] halted due to breakpoint`);
+      say(`Info : [esp32s3.cpu0] Target halted, PC=${pcValue}, debug_reason=00000000`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-out-of-order') {
+      // 乱序：停止行先到，原因行紧随其后。
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] Target halted, PC=${pcValue}, debug_reason=00000000`);
+      await sleep(5);
+      say(`Info : [esp32s3.cpu0] halted due to breakpoint`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-conflict') {
+      // 原因冲突：原因行 breakpoint 与停止行 reset 冲突，不得认领停止。
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] halted due to breakpoint`);
+      say(`Info : [esp32s3.cpu0] Target halted due to reset, PC=${pcValue}, debug_reason=00000000`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-missing') {
+      // 原因缺失：只有停止行，没有任何原因或 debug_reason。
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] Target halted, PC=${pcValue}`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-watchpoint') {
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] halted due to watchpoint`);
+      say(`Info : [esp32s3.cpu0] Target halted, PC=${pcValue}, debug_reason=00000000`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-fault') {
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] halted due to fault`);
+      say(`Info : [esp32s3.cpu0] Target halted, PC=${pcValue}, debug_reason=00000000`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-reset') {
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] halted due to reset`);
+      say(`Info : [esp32s3.cpu0] Target halted, PC=${pcValue}, debug_reason=00000000`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-chunked') {
+      // 跨分块：两行与行内都跨多次 stderr 写入。
+      halted = true;
+      pcValue = externalPc;
+      process.stderr.write('Info : [esp32s3.cpu0] halted due to ');
+      await sleep(10);
+      process.stderr.write('breakpoint\n');
+      await sleep(10);
+      process.stderr.write('Info : [esp32s3.cpu0] Target halted, PC=');
+      await sleep(10);
+      process.stderr.write(`${pcValue}, debug_reason=00000000\n`);
+      await sleep(15);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'split-race-stdout') {
+      // 跨 stdout/stderr：原因行走 stdout，停止行跨 stderr 分块。
+      halted = true;
+      pcValue = externalPc;
+      process.stdout.write('Info : [esp32s3.cpu0] halted due to breakpoint\n');
+      await sleep(15);
+      process.stderr.write('Info : [esp32s3.cpu0] Target halted, PC=');
+      await sleep(10);
+      process.stderr.write(`${pcValue}, debug_reason=00000000\n`);
       await sleep(15);
       return { ok: true, value: '' };
     }

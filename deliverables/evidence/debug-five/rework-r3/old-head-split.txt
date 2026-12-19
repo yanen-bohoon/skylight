@@ -1,0 +1,30 @@
+old HEAD: 82a9a373a11246b6c806ccd40dee2da62d55acde
+command: node --test --test-isolation=none deliverables/evidence/debug-five/rework-r3/adapted/split.test.mjs
+REVIEW_SPLIT_STOP {"ok":true,"ownership":"owned","restore":{"status":"resumed","haltedByUs":true,"readBack":"running","ownership":"owned","stopIdentity":{"seq":2,"reason":"debug-request","pc":"0x42015a2b","at":1797641805822,"line":"Info : [esp32s3.cpu0] Target halted, PC=0x42015a2b, debug_reason=00000000"}},"resume":true,"stopLines":["Info : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000","Info : [esp32s3.cpu0] halted due to breakpoint","Info : [esp32s3.cpu0] Target halted, PC=0x42015a2b, debug_reason=00000000"]}
+✖ review S2 split external reason overrides generic stop debug_reason default (211.023996ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1003.766181
+
+✖ failing tests:
+
+test at deliverables/evidence/debug-five/rework-r3/adapted/split.test.mjs:179:1
+✖ review S2 split external reason overrides generic stop debug_reason default (211.023996ms)
+  AssertionError [ERR_ASSERTION]: external breakpoint must not resume
+      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/deliverables/evidence/debug-five/rework-r3/adapted/split.test.mjs:184:9)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 'Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26) (fake)\nLicensed under GNU GPL v2\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5\nInfo : [fake] bind 127.0.0.1:35081\nInfo : Listening on port 35081 for tcl connections\nInfo : [esp32s3.cpu0] Examination succeed\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\nError: [esp32s3.cpu1] Examination failed\n...',
+    expected: /cmd resume/,
+    operator: 'doesNotMatch',
+    diff: 'simple'
+  }
+exit_code: 1

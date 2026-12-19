@@ -39,7 +39,7 @@ const defaultProbeEnumerator = async () => [{
   present: true,
   recognized: true,
 }];
-const HOME = join(tmpdir(), 'skylight-debug-five-tools');
+const HOME = await mkdtemp(join(tmpdir(), 'skylight-debug-five-tools-'));
 const ENV = Object.freeze({
   SKYLIGHT_DEBUG_OPENOCD: '1',
   SKYLIGHT_HOME: HOME,
@@ -57,6 +57,7 @@ const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 const adapters = new Set();
 after(async () => {
   for (const adapter of adapters) await adapter.close().catch(() => {});
+  await rm(HOME, { recursive: true, force: true }).catch(() => {});
 });
 
 function fakeAdapter(mode = 'normal', options = {}) {

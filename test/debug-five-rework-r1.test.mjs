@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtempSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
@@ -28,10 +29,8 @@ const T0 = 1_760_000_000_000;
 const MAC = 'CC:68:C7:8D:B4:0C';
 const DEVICE = `esp32s3:${MAC}`;
 const PROBE_REF = `usb-jtag:${MAC}`;
-const HOME = join(tmpdir(), 'skylight-debug-five-rework-r1');
 const ENV = Object.freeze({
   SKYLIGHT_DEBUG_OPENOCD: '1',
-  SKYLIGHT_HOME: HOME,
   SKYLIGHT_OPENOCD_PATH: process.execPath,
 });
 const OPEN_ARGS = Object.freeze({
@@ -54,8 +53,15 @@ const DEFAULT_GRANT = Object.freeze({
 
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 const adapters = new Set();
+const tempDirs = [];
+function tempHome() {
+  const dir = mkdtempSync(join(tmpdir(), 'skylight-debug-five-rework-r1-harness-'));
+  tempDirs.push(dir);
+  return dir;
+}
 after(async () => {
   for (const adapter of adapters) await adapter.adapter.close().catch(() => {});
+  for (const dir of tempDirs) await rm(dir, { recursive: true, force: true }).catch(() => {});
 });
 
 const defaultProbeEnumerator = async () => [{
@@ -114,13 +120,16 @@ function makeHarness({
   serial = null,
   enumerator = null,
   audit = null,
-  env = ENV,
+  env = null,
+  home = null,
   autoGrant = true,
   closeTimeoutMs = 500,
   fakeEnv = {},
   requestTimeoutMs = 300,
   adapterFactory = null,
 } = {}) {
+  const isolatedHome = home ?? tempHome();
+  const effectiveEnv = env ?? { ...ENV, SKYLIGHT_HOME: isolatedHome };
   const devices = createDeviceService({ now });
   const created = [];
   const grantList = grants === undefined ? [DEFAULT_GRANT] : grants;
@@ -129,7 +138,7 @@ function makeHarness({
     devices,
     serial,
     audit,
-    env,
+    env: effectiveEnv,
     now,
     grants: grantList,
     elfs,

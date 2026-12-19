@@ -293,14 +293,20 @@ export function createOpenOcdAdapter({
   };
   // 停止身份台账：从 OpenOCD 日志的 Target halted/Reset cause 行增量解析，用来判断
   // “本次 halt 到底是谁造成的”和“清理前是否仍是同一次停止”，不只比对 halted 布尔值。
+  // 明确外部原因（breakpoint/watchpoint/fault/reset）优先于 debug_reason=00000000 默认值；
+  // 拆分/跨行/跨分块/乱序日志按同一停止事件关联，冲突/缺失/未知一律不认领。
   const stopLedger = {
     seq: 0,
     last: null,
     resets: 0,
     lastReset: null,
     pendingReason: null,
+    lastEvidence: null,
+    provisionalSeq: null,
+    linesSinceStop: 0,
     logCarry: '',
   };
+  const EXTERNAL_STOP_REASONS = new Set(['watchpoint', 'breakpoint', 'fault', 'reset']);
 
   function stopTokenSnapshot() {
     return {
@@ -310,42 +316,99 @@ export function createOpenOcdAdapter({
     };
   }
 
-  function classifyReasonText(text) {
-    const lower = text.toLowerCase();
+  function reasonFromToken(token) {
+    const lower = String(token ?? '').toLowerCase();
     if (lower.includes('watchpoint')) return 'watchpoint';
     if (lower.includes('breakpoint')) return 'breakpoint';
     if (/fault|exception|panic/.test(lower)) return 'fault';
     if (lower.includes('reset')) return 'reset';
-    if (lower.includes('debug-request') || /debug_reason=0{8}/.test(lower)) return 'debug-request';
+    if (lower.includes('debug-request') || lower.includes('debug_request')) return 'debug-request';
     return 'unknown';
   }
 
-  function classifyStopLine(line, pendingReason = null) {
-    const lower = line.toLowerCase();
-    if (!lower.includes('target halted')) return null;
-    const own = classifyReasonText(line);
-    if (own !== 'unknown') return own;
-    if (pendingReason !== null) return classifyReasonText(pendingReason);
-    return 'unknown';
+  /** 提取一行中的原因证据：明确原因集合 + 通用 debug_reason=00000000 默认标记。 */
+  function reasonEvidenceOf(text) {
+    const lower = String(text ?? '').toLowerCase();
+    const reasons = new Set();
+    for (const match of lower.matchAll(/halted due to\s+([a-z0-9_-]+)/g)) {
+      reasons.add(reasonFromToken(match[1]));
+    }
+    if (lower.includes('watchpoint')) reasons.add('watchpoint');
+    if (lower.includes('breakpoint')) reasons.add('breakpoint');
+    if (/fault|exception|panic/.test(lower)) reasons.add('fault');
+    if (lower.includes('reset')) reasons.add('reset');
+    if (/debug-request|debug_request/.test(lower)) reasons.add('debug-request');
+    const genericDefault = /debug_reason\s*=\s*(?:0x)?0{8}\b/i.test(lower);
+    return { reasons, genericDefault };
+  }
+
+  function mergeReasonEvidence(...parts) {
+    const reasons = new Set();
+    let genericDefault = false;
+    for (const part of parts) {
+      if (part === null || part === undefined) continue;
+      for (const reason of part.reasons) reasons.add(reason);
+      if (part.genericDefault === true) genericDefault = true;
+    }
+    return { reasons, genericDefault };
+  }
+
+  /** 明确原因优先于通用默认值；多原因冲突/未知原因不认领。 */
+  function decideStopReason(evidence) {
+    const reasons = [...evidence.reasons];
+    if (reasons.length > 1) return { reason: 'conflict', provisional: false };
+    if (reasons.length === 1) {
+      return reasons[0] === 'unknown'
+        ? { reason: 'unknown', provisional: false }
+        : { reason: reasons[0], provisional: false };
+    }
+    if (evidence.genericDefault === true) return { reason: 'debug-request', provisional: true };
+    return { reason: 'unknown', provisional: true };
   }
 
   function observeStopLine(line) {
+    if (stopLedger.last !== null) stopLedger.linesSinceStop += 1;
     if (/Reset cause \(|Target reset|reset reason/i.test(line)) {
       stopLedger.resets += 1;
       stopLedger.lastReset = { seq: stopLedger.resets, at: now(), line: line.slice(0, 160) };
+      stopLedger.pendingReason = null;
+      stopLedger.lastEvidence = null;
+      stopLedger.provisionalSeq = null;
+      stopLedger.linesSinceStop = 0;
+      return;
     }
     if (!/target halted/i.test(line)) {
       // OpenOCD 可能把 "halted due to breakpoint" 与 "Target halted" 分两行打印；
       // 先记下原因文本，供紧接着的停止行归类（不让 debug_reason 默认值掩盖外部停止）。
-      const due = /halted due to ([a-z_-]+)/i.exec(line);
-      if (due !== null) stopLedger.pendingReason = due[1];
+      if (/halted due to\s+[a-z0-9_-]+/i.test(line)) {
+        const evidence = reasonEvidenceOf(line);
+        // 乱序到达：停止行先到且原因仅来自默认值/缺失，紧随其后的原因行回填同一事件。
+        if (stopLedger.provisionalSeq !== null && stopLedger.last !== null
+          && stopLedger.last.seq === stopLedger.provisionalSeq && stopLedger.linesSinceStop <= 1) {
+          const merged = mergeReasonEvidence(stopLedger.lastEvidence, evidence);
+          const decided = decideStopReason(merged);
+          stopLedger.last = { ...stopLedger.last, reason: decided.reason };
+          stopLedger.lastEvidence = merged;
+          stopLedger.provisionalSeq = decided.provisional ? stopLedger.last.seq : null;
+          return;
+        }
+        stopLedger.pendingReason = stopLedger.pendingReason === null
+          ? evidence
+          : mergeReasonEvidence(stopLedger.pendingReason, evidence);
+      }
       return;
     }
-    const reason = classifyStopLine(line, stopLedger.pendingReason) ?? 'unknown';
+    const lineEvidence = reasonEvidenceOf(line);
+    const pending = stopLedger.pendingReason;
     stopLedger.pendingReason = null;
+    const merged = mergeReasonEvidence(lineEvidence, pending);
+    const decided = decideStopReason(merged);
     const pc = /PC=(0x[0-9a-fA-F]+)/.exec(line)?.[1]?.toLowerCase() ?? null;
     stopLedger.seq += 1;
-    stopLedger.last = { seq: stopLedger.seq, reason, pc, at: now(), line: line.slice(0, 160) };
+    stopLedger.last = { seq: stopLedger.seq, reason: decided.reason, pc, at: now(), line: line.slice(0, 160) };
+    stopLedger.lastEvidence = merged;
+    stopLedger.provisionalSeq = decided.provisional ? stopLedger.seq : null;
+    stopLedger.linesSinceStop = 0;
   }
 
   function observeStopChunk(text) {
@@ -361,6 +424,13 @@ export function createOpenOcdAdapter({
       observeStopLine(stopLedger.logCarry);
       stopLedger.logCarry = '';
     }
+  }
+
+  function flushStopCarry() {
+    if (stopLedger.logCarry === '') return;
+    const line = stopLedger.logCarry.replace(/\r$/, '');
+    stopLedger.logCarry = '';
+    observeStopLine(line);
   }
   const outTail = createBoundedText(DEBUG_OPENOCD_OUTPUT_TAIL_CHARS);
   const errTail = createBoundedText(DEBUG_OPENOCD_OUTPUT_TAIL_CHARS);
@@ -707,6 +777,7 @@ export function createOpenOcdAdapter({
     }
     child.stdout?.on('data', (chunk) => onOutput(chunk, outTail));
     child.stderr?.on('data', (chunk) => onOutput(chunk, errTail));
+    child.once('close', () => flushStopCarry());
     child.once('error', (error) => {
       counters.spawnErrors += 1;
       // N2：spawn 的异步 error（ENOENT/EACCES 等）之后不会再有 exit；视为已退出，
@@ -1302,7 +1373,7 @@ export function createOpenOcdAdapter({
         && !resetSeen && newStops === 1 && lastReason === 'debug-request';
       if (!owned) {
         const observedReason = newStops > 0 ? (lastReason ?? token.last?.reason ?? 'unknown') : 'unconfirmed';
-        ownership = observedReason === 'debug-request' ? 'unconfirmed' : 'external';
+        ownership = EXTERNAL_STOP_REASONS.has(observedReason) ? 'external' : 'unconfirmed';
         const afterObserved = afterHalt.ok === true ? afterHalt.state : 'unknown';
         return failure('device/outcome-unknown', `halt 后停止归属未确认（${observedReason}），保留现场且不自动恢复`, {
           details: {
@@ -1473,11 +1544,14 @@ export function createOpenOcdAdapter({
       if (linkUsable()) {
         const verifyState = await targetStateOf({ operationId, signal: null, timeoutMs });
         const token = stopTokenSnapshot();
+        const sameReason = (token.last?.reason ?? null) === (ownedToken.last?.reason ?? null);
         sameStop = verifyState.ok === true && verifyState.state === 'halted'
-          && token.seq === ownedToken.seq && token.resets === ownedToken.resets;
+          && token.seq === ownedToken.seq && token.resets === ownedToken.resets && sameReason;
         if (!sameStop) {
           ownershipLost = true;
-          ownership = verifyState.ok === true && verifyState.state !== 'halted' ? 'changed' : 'lost';
+          if (verifyState.ok === true && verifyState.state !== 'halted') ownership = 'changed';
+          else if (!sameReason && EXTERNAL_STOP_REASONS.has(token.last?.reason)) ownership = 'external';
+          else ownership = 'lost';
           after = verifyState.ok === true ? verifyState.state : 'unknown';
           restore = 'unverified';
           restoreWarning = 'stop-ownership-lost';
@@ -1645,7 +1719,8 @@ export function createOpenOcdAdapter({
     }
     const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
     const stopAfter = stopTokenSnapshot();
-    const sameStop = stopAfter.seq === stopBefore.seq && stopAfter.resets === stopBefore.resets;
+    const sameStop = stopAfter.seq === stopBefore.seq && stopAfter.resets === stopBefore.resets
+      && (stopAfter.last?.reason ?? null) === (stopBefore.last?.reason ?? null);
     if (verify.ok !== true || verify.state !== 'halted' || !sameStop) {
       return failure('device/outcome-unknown', '实时读期间目标停止身份发生变化', {
         details: {
