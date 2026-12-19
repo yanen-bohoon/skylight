@@ -56,10 +56,18 @@ powershell -File scripts\host-isolated.ps1 stop -Clean
 收尾复验见 `host/host-isolated-rerun.txt`（pid 9544 / 127.0.0.1:51236，同样 accepted total 0；
 用户数据清单 SHA256 前后一致）。
 
+**边界更正（R3）**：第四批实跑在第五批（`8f05439`）补隔离护栏、跳过隔离外迁移之前；p4 的隔离是
+`SKYLIGHT_HOME` + `--instance` 管道后缀约定，**不能用第五批源码追溯证明第四批当时绝不外写**；
+上述“真实用户数据不变”只说明前后指纹一致，不构成“技术上不能外写”的证明。
+
 ### 2.4 原型只读通路与数据源标注
 
 - discovery → `host.status` + `sessions.list` → `/events`（`sessions.reset`/`session.*`/`host.state`）
-  → `/serialLog/stream`（`snapshot`/`data`）。**只调用只读动作，没有 open/write/close/activate**。
+  → `/serialLog/stream`（`snapshot`/`data`）。**原型只调用只读动作，没有 open/write/close/activate**
+  （当前 `host_source.rs` 的运行期白名单冻结为这两条 RPC）。
+- **夹具脚本与原型动作面分开**：`scripts/host-fixture-load.mjs` 是测试夹具脚本，会对隔离 Host 调用
+  `serial.open` 建模拟会话、结束时 `host.shutdown`/stop；这些写动作只属于隔离测试夹具，不属于原型
+  只读动作面。
 - 界面：状态药丸 `HOST 只读` / `HOST 连接中` / `HOST 错误`；悬停 help 写明数据源。
   新会话按钮、发送栏、重试键在 Host 模式禁用。
 - 实测（产品隔离 Host，空）：HOST 只读、空树、未发现设备、发送/新会话禁用；`product-host-empty.png`、
@@ -68,29 +76,37 @@ powershell -File scripts\host-isolated.ps1 stop -Clean
   客户端 2,000 行上限，可见行 B1740→B2063 持续推进；`fixture-host-live-1/2.png`、`fixture-load.log`。
 - 限制：固定订阅第一个串口会话；多会话切换仅视觉；断线 1s 重连、snapshot 重新基线；不接 SSH 终端/写动作。
 
-## 3. release 性能采样（口径与结果）
+## 3. release 性能采样（历史数据；R3 口径更正）
 
 - release：首次全量 `cargo build --release` **395.5 s**；最终增量 20.8 s；exe **49,735,680 B**
   （含 Rune `tooling`，启用 `--frames/--trace`）。
 - 环境：Ryzen Threadripper 1950X / 32 GiB / Radeon R5 430；单进程原型（无 Electron 分进程），
-  “前端整树私有内存”= 进程 `PrivateMemorySize64`，不能与 Electron 多进程逐项等号。
-- 负载：idle = 真实隔离 Host（空会话）；stream = fixture Host + 模拟串口 **900 行/s、~1000 字符/行、
-  33ms 批**（对齐 `scripts/bench-log-render.mjs`，设备侧模拟，标注等价夹具）；scroll = release headless
-  `log-2000` + 80 次滚轮、600 帧；startup = 3 次中位。
+  下列内存/CPU/GPU 数值**仅计 Rune 前端单进程**，不含隔离 Host/fixture，也不含整树，不能与 Electron
+  多进程/整树逐项等号。
+- **负载更正（R3/S1）**：第四批 stream 实际使用 `runtime-perf.config.json`（`fillerLength=68`、
+  `lineBytes=80`、CRLF），`common.mjs` 生成 **80 B/行（含 CRLF；去 CRLF 78 字符）**；900 行/s 名义
+  **72,000 B/s**。原脚本把配置临时复制进 HOME 且无配置哈希/行样本，**不能证明当时是约 1000 字符/行**；
+  本表 stream 只能作为「**短行负载 80 B/行（名义 72,000 B/s）**、33ms 批、模拟串口」的历史单次参考，
+  不能支持长行等价性能。idle = 真实隔离 Host（空会话）；scroll = release **离屏 headless**
+  `log-2000` + 80 次滚轮、600 帧（虚拟时钟，非显示测量）；startup = 3 次中位（句柄非零轮询/on_ready，非像素可见）。
 
-| 指标 | idle（真实 Host 空） | stream（900 行/s 夹具） |
+| 指标 | idle（真实隔离 Host 空） | stream（fixture Host，**短行 80 B/行、名义 72,000 B/s**） |
 |---|---|---|
-| PrivateMemorySize64 | **156,704,768 B ≈ 149.4 MiB** | **201,285,632 B ≈ 192.0 MiB** |
-| WorkingSet64 | 166,830,080 B ≈ 159.1 MiB | 212,869,120 B ≈ 203.0 MiB |
-| GPU Dedicated / Shared | 62,476,288 / 43,606,016 B ≈ 59.6 / 41.6 MiB | 66,879,488 / 46,428,160 B ≈ 63.8 / 44.3 MiB |
-| CPU（平均） | **0.0 s / 10 s → 0%**（低于分辨率） | **4.203 s / 20.612 s = 20.4% 单核** |
-| 启动窗口可见（中位） | **135 ms**（135/135/136） | 136 ms（单次） |
-| FIRST_SCREEN_MS（中位） | **179 ms**（155/179/182） | 224 ms（单次） |
-| 滚动 frame cpu | — | **mean 2.059 / p50 1.421 / p95 6.890 / p99 10.073 ms**；除首帧外 1/599 帧 >16.67ms |
-| 启动后 Private（可见后） | ~180.5 MB | — |
+| Rune 前端单进程 PrivateMemorySize64 | **156,704,768 B ≈ 149.4 MiB** | **201,285,632 B ≈ 192.0 MiB** |
+| Rune 前端单进程 WorkingSet64 | 166,830,080 B ≈ 159.1 MiB | 212,869,120 B ≈ 203.0 MiB |
+| 该 PID GPU Dedicated / Shared（非全 GPU） | 62,476,288 / 43,606,016 B ≈ 59.6 / 41.6 MiB | 66,879,488 / 46,428,160 B ≈ 63.8 / 44.3 MiB |
+| CPU（该进程平均） | **0.0 s / 10 s → 0%**（低于分辨率） | **4.203 s / 20.612 s = 20.4% 单核**（end 端点未入 CSV 的历史值） |
+| 启动句柄出现（中位；非像素可见） | **135 ms**（135/135/136；Start-Process 返回到 MainWindowHandle 非零） | 136 ms（单次） |
+| FIRST_SCREEN_MS（中位；on_ready 自报，非像素上屏） | **179 ms**（155/179/182） | 224 ms（单次） |
+| 离屏 headless 滚动 frame cpu（虚拟时钟，非显示帧间隔） | — | **mean 2.059（剔首帧）/ p50 1.421 / p95 6.890 / p99 10.073 ms**；除首帧外 1/599 帧 >16.67ms；346 at-rest 帧被强制绘制 |
+| 启动后 Private（句柄出现后） | ~180.5 MB | — |
 
 原始数据与脚本：`perf/`（README、summary/CSV、scroll err/trace）与 `scripts/perf-p4.ps1`。
-限制：单次运行（启动 3 次中位）；未做冻结后的重复/配对矩阵；GPU 计数器是进程维度；stream 设备侧是模拟。
+边界：历史 CPU 端点（`perf-p4.ps1:108`）在 CSV 末样本后另取且未写入 CSV，故 4.203 s 不能仅凭 CSV 复原；
+`MainWindowHandle != 0` 不证明像素可见、计时点在 Start-Process 返回之后；GPU 是该 PID 的进程计数器而非
+全 GPU 显存/利用率；滚动 6.89 ms 是离屏 headless 的 CPU 帧耗时（虚拟时钟、at-rest 强制绘制，236.6 fps
+不是显示帧率），不是显示帧间隔/掉帧率，**不能推导接近 60 Hz 预算的显示流畅，也不能估算节省比例**。
+第四批为单次运行（启动 3 次中位）；冻结后同负载交替复测见 `evidence/r3/`。
 
 ## 4. 未覆盖项 / 差异清单更新
 

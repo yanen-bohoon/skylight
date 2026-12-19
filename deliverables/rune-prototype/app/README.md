@@ -95,8 +95,11 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 - 标题栏使用 Rune `App::titlebar(Titlebar::new(40))`：Rune 画最小化/最大化/关闭三键，保留原生缩放边、
   Aero Snap、Alt+Space 窗口菜单；`Cx::chrome_insets().trailing` 为 138px 系统按钮预留。
 - 无头工具：`--scene` / `--snap` / `--tree` / `--script`；IME 脚本事件 `{"type":"ime","preedit"/"commit":…}`。
-- 性能骨架：`SKYLIGHT_PERF_FEED=900` 开启 900 行/s、33ms 批、~1000 字符/行的追加载荷；脚本见
+- 性能骨架：`SKYLIGHT_PERF_FEED=900` 开启 900 行/s、33ms 批、990 字符/行的内存追加载荷；脚本见
   `../scripts/perf-sample.ps1` / `perf-p4.ps1`。本批 release 已启用 Rune tooling（正式发布可关）。
+  注意：第四批 `host-fixture-load.mjs` 的历史 stream 实际是 80 B/行短行（见 `evidence/p4/perf/README.md`）；
+  R3 起持久化长行配置为 `scripts/runtime-perf/runtime-perf.longline.config.json`（1000 字符 + CRLF =
+  1002 B/行）并用于 `evidence/r3/` 的同负载复测。
 
 ## 设计映射
 

@@ -106,21 +106,28 @@ npm test   # 仓库全量（Windows）：tests 1874 / pass 1866 / fail 4 / skipp
   `log-overflow` 场景 2005 行丢 5 行后挂载 key 为 `log-5..log-46`，首行 B00000005。
 - 证据：`overflow/test-overflow.log`、`overflow/test-overflow-rerun.txt`（收尾复跑 1 passed）、`log-overflow.json/.png`。
 
-### release 性能（口径见 `perf/README.md`）
+### release 性能（口径见 `perf/README.md`；R3 已更正负载/范围声明）
 
-| 指标 | idle（真实 Host 空） | stream（900 行/s 等价夹具） |
+> **R3 更正**：第四批 stream 提交脚本是 **短行负载 80 B/行（fillerLength=68、lineBytes=80 含 CRLF；
+> 名义 72,000 B/s）**，不是「约 1000 字符/行」；下表数值仅计 Rune **前端单进程** Private/WS/CPU/GPU
+> （不含 Host/整树）；GPU 是该 PID 计数器而非全 GPU；滚动 6.89 ms 是离屏 headless 的 CPU 帧耗时
+> （虚拟时钟、at-rest 帧强制绘制，236.6 fps 不是显示帧率），不是显示帧间隔/掉帧率，不能推导
+> 「接近 60 Hz 预算的显示流畅」或估算节省比例。启动数值是 MainWindowHandle 非零轮询（非像素可见）
+> 与应用 `on_ready` 自报；历史 CPU end 端点未写入 CSV，不能仅凭 CSV 复原 4.203 s。
+
+| 指标 | idle（真实隔离 Host 空） | stream（fixture Host，**短行 80 B/行、名义 72,000 B/s**） |
 |---|---|---|
-| PrivateMemorySize64（前端整树/单进程） | **149.4 MiB** | **192.0 MiB** |
-| WorkingSet64 | 159.1 MiB | 203.0 MiB |
-| GPU Dedicated / Shared | 59.6 / 41.6 MiB | 63.8 / 44.3 MiB |
-| CPU（平均） | **0%**（10s 内 0.0s，低于分辨率） | **20.4% 单核**（4.203s / 20.612s） |
-| 启动窗口可见（中位 3 次） | **135 ms** | 136 ms（单次） |
-| FIRST_SCREEN_MS（中位） | **179 ms** | 224 ms（单次） |
-| 滚动 frame cpu（release，600 帧） | — | mean 2.059 / p50 1.421 / p95 6.890 / p99 10.073 ms；除首帧外 1/599 帧 >16.67ms |
+| Rune 前端单进程 PrivateMemorySize64 | **149.4 MiB** | **192.0 MiB** |
+| Rune 前端单进程 WorkingSet64 | 159.1 MiB | 203.0 MiB |
+| 该 PID GPU Dedicated / Shared | 59.6 / 41.6 MiB | 63.8 / 44.3 MiB |
+| CPU（该进程平均） | **0%**（10s 内 0.0s，低于分辨率） | **20.4% 单核**（4.203s / 20.612s，历史端点口径） |
+| 启动句柄出现（中位 3 次；非像素可见） | **135 ms** | 136 ms（单次） |
+| FIRST_SCREEN_MS（中位；on_ready 自报，非像素上屏） | **179 ms** | 224 ms（单次） |
+| 离屏 headless 滚动 frame cpu（虚拟时钟，非显示帧间隔） | — | mean 2.059（剔首帧）/ p50 1.421 / p95 6.890 / p99 10.073 ms；除首帧外 1/599 帧 >16.67ms；346 at-rest 帧被强制绘制 |
 
 release：首次全量 395.5 s、最终增量 20.8 s、exe 49,735,680 B。原始数据：`perf/`。
-口径注意：单进程原型（无 Electron 分进程）；内存不能与 Electron 多进程逐项等号；stream 设备侧是模拟，
-Host 协议真实；单次采样（启动 3 次中位），冻结后的重复/配对矩阵留待统一测。
+口径注意：单进程原型（无 Electron 分进程），内存不能与 Electron 多进程/整树逐项等号；stream 设备侧是模拟，
+Host 协议真实；单次采样（启动 3 次中位）；冻结后的同负载交替复测见 `evidence/r3/`。
 
 ## ④ 未验项与 Host 接口缺口
 

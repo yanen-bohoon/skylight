@@ -174,23 +174,27 @@ npm test     # = node --test --test-isolation=none "test/*.test.mjs"
 
 差异集中在字形栅格（ClearType vs 灰度 AA）；布局/颜色/控件位置对齐，详见各 `REPORT.md`。
 
-### Release 性能表（第四批单次参考；口径注明）
+### Release 性能表（第四批历史单次参考；R3 口径更正）
 
-| 指标 | idle（真实隔离 Host，空会话） | stream（fixture Host，模拟串口 900 行/s） |
+| 指标 | idle（真实隔离 Host，空会话） | stream（fixture Host，**短行 80 B/行、名义 72,000 B/s**） |
 |---|---|---|
-| PrivateMemorySize64（整树/单进程） | **156,704,768 B ≈ 149.4 MiB** | **201,285,632 B ≈ 192.0 MiB** |
-| WorkingSet64 | 166,830,080 B ≈ 159.1 MiB | 212,869,120 B ≈ 203.0 MiB |
-| GPU Dedicated / Shared | 62,476,288 / 43,606,016 B ≈ 59.6 / 41.6 MiB | 66,879,488 / 46,428,160 B ≈ 63.8 / 44.3 MiB |
-| CPU（平均） | **0.0 s / 10 s → 0%**（低于分辨率） | **4.203 s / 20.612 s = 20.4% 单核** |
-| 启动窗口可见（中位，3 次） | **135 ms**（135/135/136） | 136 ms（单次） |
-| FIRST_SCREEN_MS（中位） | **179 ms**（155/179/182） | 224 ms（单次） |
-| 滚动 frame cpu（600 帧） | — | **mean 2.059 / p50 1.421 / p95 6.890 / p99 10.073 ms**；除首帧外 1/599 帧 >16.67 ms |
+| Rune 前端单进程 PrivateMemorySize64（**不含 Host/整树**） | **156,704,768 B ≈ 149.4 MiB** | **201,285,632 B ≈ 192.0 MiB** |
+| Rune 前端单进程 WorkingSet64 | 166,830,080 B ≈ 159.1 MiB | 212,869,120 B ≈ 203.0 MiB |
+| 该 PID GPU Dedicated / Shared（非全 GPU） | 62,476,288 / 43,606,016 B ≈ 59.6 / 41.6 MiB | 66,879,488 / 46,428,160 B ≈ 63.8 / 44.3 MiB |
+| CPU（该进程平均） | **0.0 s / 10 s → 0%**（低于分辨率） | **4.203 s / 20.612 s = 20.4% 单核**（历史 end 端点未入 CSV） |
+| 启动句柄出现（中位，3 次；非像素可见） | **135 ms**（135/135/136；Start-Process 返回→MainWindowHandle 非零） | 136 ms（单次） |
+| FIRST_SCREEN_MS（中位；on_ready 自报，非像素上屏） | **179 ms**（155/179/182） | 224 ms（单次） |
+| 离屏 headless 滚动 frame cpu（600 帧；**非显示帧间隔**） | — | **mean 2.059（剔首帧）/ p50 1.421 / p95 6.890 / p99 10.073 ms**；除首帧外 1/599 帧 >16.67 ms；346 at-rest 帧被强制绘制 |
 
-口径：单进程 Rune 原型（无 Electron 分进程），内存/CPU 是原型进程整树维度，**不能与 Electron 多进程数值逐项等号**；
-CPU = 进程累计 CPU 秒差 / 墙钟（100% = 单核）；GPU 取 `GPUProcessMemory` 的 Dedicated/Shared（进程维度）；
-stream 设备侧是等价模拟夹具（900 行/s、~1000 字符/行、33 ms 批），Host 协议真实；启动取 3 次中位、其余单次；
-滚动为 release headless `log-2000` + 80 次滚轮、600 帧（`evidence/p4/perf/`、`perf/README.md`）。
-未做冻结后的重复/配对矩阵。
+口径（R3 更正）：第四批 stream 实际是 **短行 80 B/行（含 CRLF；去 CRLF 78 字符），900 行/s 名义 72,000 B/s**，
+**不是「约 1000 字符/行」**；原脚本把配置临时复制进 HOME 且无配置哈希/行样本，不能证明曾调成长行。
+`149.4 / 192.0 MiB` 只是 Rune **前端单进程** Private（不含隔离 Host/fixture、不含整树）；CPU = 该进程累计
+CPU 秒差 / 墙钟（100% = 单核）；GPU 是该 PID 的 `GPUProcessMemory` 计数器，不是全 GPU 显存/利用率；
+`6.89 ms` 是**离屏 headless 的 CPU 帧耗时**（虚拟时钟、at-rest 帧被强制绘制；236.6 fps 不是显示帧率），
+不是显示帧间隔/掉帧率，**不能推导「接近 60 Hz 预算的显示流畅」，也不能估算节省比例**；启动数值不证明像素可见；
+历史 CPU end 端点未写入 CSV，不能仅凭 CSV 复原 4.203 s；p4 隔离在 p5 护栏之前，不能用 p5 源码追溯证明 p4 不外写。
+stream 设备侧是模拟夹具、Host 协议真实；滚动为离屏 headless `log-2000` + 80 次滚轮、600 帧
+（`evidence/p4/perf/`、`perf/README.md`）。冻结后同负载交替复测见 `evidence/r3/`；对比与缺口以 r3 报告为准。
 
 ## ④ 未验项清单 + Host 接口缺口
 
@@ -203,7 +207,7 @@ stream 设备侧是等价模拟夹具（900 行/s、~1000 字符/行、33 ms 批
   日志（其余浮层未做）；IME **候选窗**定位/真机 IME 未验（headless 组合/提交已验）；系统三键最小化/还原、
   拖拽/Aero Snap 自动化未验（最大化/关闭有实测）；无障碍（Narrator/UIA）、托盘/菜单未验；
   `rune bundle` 打包/签名未做。
-- **性能**：单次参考（启动 3 次中位）；未做冻结后重复/配对、长时 soak、4K/高 DPI 性能；GPU 计数器为进程维度。
+- **性能**：第四批历史单次参考仅短行 80 B/行 + 前端单进程口径（见上）；冻结后同负载交替复测见 `evidence/r3/`；长时 soak、4K/高 DPI 性能未测；GPU 计数器为进程维度。
 - **测试**：`npm test` 4 项既有红与本批全量串行下的 1 项偶发红（见 ②）；Windows 之外的平台未跑全量。
 - **隔离脚本**：同一 `SKYLIGHT_HOME` 下多个不同 `--instance` 仍共享锁/发现目录（契约要求每实例独立根）；
   单独 `--instance` 在默认根已拒绝启动。

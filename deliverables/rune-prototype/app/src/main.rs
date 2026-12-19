@@ -2826,8 +2826,77 @@ fn device_action(label: &'static str, title: &'static str, t: &tokens::Tokens) -
 
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// R3 性能复测用的可选真窗口帧日志（仅设置 `SKYLIGHT_R3_FRAME_LOG` 时打开/注册回调；
+/// 未设置时应用路径不打开文件、不注册 frame hook，避免影响正常原型运行）。
+struct R3FrameLog {
+    out: std::io::BufWriter<std::fs::File>,
+}
+
+impl R3FrameLog {
+    fn line(&mut self, text: &str) {
+        use std::io::Write;
+        let _ = self.out.write_all(text.as_bytes());
+        let _ = self.out.write_all(b"\n");
+        let _ = self.out.flush();
+    }
+}
+
+fn r3_epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn r3_ms_since(at: std::time::Instant, start: std::time::Instant) -> f64 {
+    at.checked_duration_since(start)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(-1.0)
+}
+
+fn r3_opt_ms(value: Option<std::time::Instant>, start: std::time::Instant) -> String {
+    value
+        .map(|at| format!("{:.3}", r3_ms_since(at, start)))
+        .unwrap_or_default()
+}
+
+fn r3_opt_f64(value: Option<f64>) -> String {
+    value.map(|v| format!("{v:.3}")).unwrap_or_default()
+}
+
+fn r3_row(fields: &[String]) -> String {
+    fields.join(",")
+}
+
+fn open_r3_frame_log(path: &str) -> Option<std::rc::Rc<std::cell::RefCell<R3FrameLog>>> {
+    match std::fs::File::create(path) {
+        Ok(file) => {
+            let mut log = R3FrameLog {
+                out: std::io::BufWriter::new(file),
+            };
+            log.line("kind,seq,epoch_ms,elapsed_ms,outcome,started_ms,at_ms,update_ms,encode_ms,present_returned_ms,target_ms,presented_ms,refresh_hz,exec,pacing,drawable");
+            Some(std::rc::Rc::new(std::cell::RefCell::new(log)))
+        }
+        Err(error) => {
+            eprintln!("R3_FRAME_LOG_OPEN_FAILED path={path} error={error}");
+            None
+        }
+    }
+}
+
 fn main() {
     let _ = PROCESS_START.set(std::time::Instant::now());
+    let start = PROCESS_START
+        .get()
+        .copied()
+        .unwrap_or_else(std::time::Instant::now);
+    let r3_log_path = std::env::var("SKYLIGHT_R3_FRAME_LOG")
+        .ok()
+        .filter(|path| !path.trim().is_empty());
+    let r3_log = r3_log_path.as_deref().and_then(open_r3_frame_log);
+    let r3_log_ready = r3_log.clone();
+    let r3_log_encoded = r3_log.clone();
+    let r3_log_presented = r3_log;
     let app = rune::App::new(AppSpec::<State> {
         scenes: SCENES,
         min_size: Some((1024.0, 640.0)),
@@ -2842,13 +2911,68 @@ fn main() {
         poll: Some(poll),
         ..AppSpec::new("Skylight Prototype", (1280.0, 820.0), State::default, view)
     });
-    let app = app
-        .titlebar(rune::Titlebar::new(40.0))
-        .on_ready(|_| {
-            if let Some(start) = PROCESS_START.get() {
-                eprintln!("FIRST_SCREEN_MS={}", start.elapsed().as_millis());
+    let mut app = app.titlebar(rune::Titlebar::new(40.0)).on_ready(move |_| {
+        if let Some(start) = PROCESS_START.get() {
+            eprintln!("FIRST_SCREEN_MS={}", start.elapsed().as_millis());
+            if let Some(log) = &r3_log_ready {
+                let mut fields = vec![
+                    "ready".to_string(),
+                    String::new(),
+                    r3_epoch_ms().to_string(),
+                    format!("{:.3}", start.elapsed().as_secs_f64() * 1000.0),
+                ];
+                fields.resize(16, String::new());
+                log.borrow_mut().line(&r3_row(&fields));
             }
+        }
+    });
+    if let Some(log) = r3_log_encoded {
+        app = app.on_frame_encoded(move |f| {
+            let seq = f.seq();
+            let outcome = match f.outcome() {
+                rune::FrameOutcome::Drawn => "Drawn",
+                rune::FrameOutcome::Unchanged => "Unchanged",
+                rune::FrameOutcome::Skipped => "Skipped",
+                _ => "Other",
+            };
+            let fields = vec![
+                "enc".to_string(),
+                seq.to_string(),
+                r3_epoch_ms().to_string(),
+                format!("{:.3}", r3_ms_since(f.at(), start)),
+                outcome.to_string(),
+                r3_opt_ms(f.started(), start),
+                r3_opt_ms(Some(f.at()), start),
+                r3_opt_f64(f.update_ms()),
+                r3_opt_f64(f.encode_ms()),
+                r3_opt_ms(f.present_returned(), start),
+                r3_opt_ms(f.presents_at(), start),
+                String::new(),
+                r3_opt_f64(f.refresh_hz()),
+                f.exec_path().as_str().to_string(),
+                f.pacing_code().as_str().to_string(),
+                f.drawable_seq().map(|v| v.to_string()).unwrap_or_default(),
+            ];
+            log.borrow_mut().line(&r3_row(&fields));
         });
+    }
+    if let Some(log) = r3_log_presented {
+        app = app.on_frame_presented(move |p| {
+            let presented = p.presented_at().map(|at| r3_ms_since(at, start));
+            let presented_text = presented.map(|v| format!("{v:.3}")).unwrap_or_default();
+            let mut fields = vec![
+                "pres".to_string(),
+                p.seq().to_string(),
+                r3_epoch_ms().to_string(),
+                presented_text.clone(),
+                if presented.is_some() { "presented" } else { "none" }.to_string(),
+            ];
+            fields.resize(11, String::new());
+            fields.push(presented_text); // presented_ms (column 12)
+            fields.resize(16, String::new());
+            log.borrow_mut().line(&r3_row(&fields));
+        });
+    }
     app.font_smoothing(rune::FontSmoothing::ClearType).run();
 }
 
