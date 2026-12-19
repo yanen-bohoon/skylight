@@ -1,6 +1,6 @@
 # 明窗（Skylight 0.4.0）× Rune 原型 · 最终交付清单
 
-> 日期：2026-12-19　分支：`rune-recon`　状态：五批交付完成，第四批独立红线评审 🟢（非阻塞项已在第五批收口）
+> 日期：2026-12-19　分支：`rune-recon`　状态：五批交付 + **R1–R4 整改完成并冻结**（第四批独立红线评审 🟢；R1 `f04ac09`、R2 `5284fe8`、R3 `c0f3457`/`2bf13dd`、R4 本文件所在提交；不合 `main`、不替换安装）
 
 ## ① 工作区 / 基准 / 最终 HEAD / 文件清单
 
@@ -10,14 +10,20 @@
 | 分支 | `rune-recon` |
 | 基准 `main` | `73120cf4386108dd919562fcb21afcdbd33b5a5f`（2026-12-18，`docs(release): Skylight 0.4.0 稳定版打包安装记录与证据`） |
 | 第四批交付（本批父提交） | `ed211b178154d57313b9d237de81a35bd8ada0f3` |
-| 最终 HEAD | 本文件所在提交（自引用无法内嵌自身哈希）；用 `git log -1 --format=%H -- deliverables/rune-prototype/FINAL-DELIVERY.md` 或 `git rev-parse HEAD` 读取 |
-| git range | `main..HEAD`（`73120cf..HEAD`，共 8 个提交：前四批 7 个 + 第五批 1 个）；实测清单用 `git log --oneline 73120cf..HEAD` 与 `git diff --stat 73120cf..HEAD` |
-| 工作区状态 | 干净（`git status --short` 空；`REVIEW-第四单元.md` 已随第五批入档） |
+| 最终 HEAD（= R4 复审冻结提交） | 本文件所在提交（自引用无法内嵌自身哈希）；用 `git log -1 --format=%H -- deliverables/rune-prototype/FINAL-DELIVERY.md` 或 `git rev-parse HEAD` 读取；提交信息「整改 R4：Standards 拆分 + 逐项处理表 + 复验清单」 |
+| R3 冻结提交（性能测量对象） | `c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e`（「整改 R3：S1 声明更正 + 性能工具（冻结测量点）」）；证据提交 `2bf13dd` |
+| git range | `main..HEAD`（`73120cf..HEAD`，共 13 个提交：前四批 7 个 + 第五批 1 个 + R1 1 个 + R2 1 个 + R3 2 个 + R4 1 个）；实测清单用 `git log --oneline 73120cf..HEAD` 与 `git diff --stat 73120cf..HEAD` |
+| 工作区状态 | 干净（`git status --short` 空、`git ls-files --others --exclude-standard` 空；`REVIEW-第四单元.md` 已随第五批入档；R4 证据/临时文件已归档或清理） |
 
 提交序列（`git log --oneline 73120cf..HEAD`）：
 
 ```
-<第五批 HEAD> 第五批：评审收口（隔离护栏 + 只读守卫 + 解析收紧 + 最终交付清单）
+<R4 HEAD>     整改 R4：Standards 拆分 + 逐项处理表 + 复验清单
+2bf13dd      整改 R3：S1 声明更正 + 性能工具 + 同负载交替复测
+c0f3457      整改 R3：S1 声明更正 + 性能工具（冻结测量点）
+5284fe8      整改 R2：S2 视觉重对照 + S3 真实交互 + 最小终端回放
+f04ac09      整改 R1：S4 会话一致性 + S5 边界 + 隔离脚本归属
+8f05439      第五批：评审收口（隔离护栏 + 只读守卫 + 解析收紧 + 最终交付清单）
 ed211b1      第四批：Host 只读隔离接入 + 2000 行修复 + 性能采样
 35a3b36      docs(rune-prototype): 第三单元报告（代表性界面与交互/主题/DPI）
 607dba0      feat(rune-prototype): 第三批代表性界面与主题/DPI/IME/标题栏能力
@@ -32,15 +38,15 @@ d31cdb8      feat(rune-prototype): 第一批两态 1:1 原型（主窗空闲 + �
 | 分类 | 路径 | 说明 |
 |---|---|---|
 | 仓库级代码/测试 | `app/main.mjs`、`.gitattributes`、`test/encoding.test.mjs`、`test/host-instance.test.mjs`、`test/host-isolation.test.mjs`、`scripts/runtime-perf/fixture.mjs` | 仅 Host 隔离相关最小改动与编码守卫；未改 `client-src/`、`shell/` 生产 UI |
-| 原型应用 | `deliverables/rune-prototype/app/{Cargo.toml,README.md,src/{main.rs,tokens.rs,icons.rs,host_source.rs}}` | 独立 Rune crate（`rune-skylight-prototype`），Rune 走 `D:/rune-vendor` path 依赖 |
-| 原型脚本 | `deliverables/rune-prototype/scripts/*` | `host-isolated.ps1`、`host-fixture-load.mjs`、`perf-p4.ps1`、`capture-*.mjs/ps1`、`run-*.ps1`、`img-diff.py`、`img-side-by-side.py`、`interaction-*.json` |
-| 文档/报告 | `deliverables/rune-prototype/{README.md,01-Rune调研与构建手册.md,02-明窗UI盘点与设计令牌.md,03-原型实施计划.md,REPORT-第一..五单元.md,REVIEW-第四单元.md,FINAL-DELIVERY.md}` | 计划/实施/评审/交付 |
-| 证据 | `deliverables/rune-prototype/evidence/{hello-window,cjk-smoke,build,gate-refs,p1p2,p3,p4,p5}/` | 冒烟、三批闸门、第四批溢出/Host/性能、第五批收口；主要目录含 `REPORT.md` 与 `SHA256SUMS.txt` |
+| 原型应用 | `deliverables/rune-prototype/app/{Cargo.toml,README.md,fixtures/,src/{main.rs,display.rs,log_model.rs,host_adapter.rs,tokens.rs,icons.rs,host_source.rs,terminal_replay.rs}}` | 独立 Rune crate（`rune-skylight-prototype`），Rune 走 `D:/rune-vendor` path 依赖；R4 拆分为展示/日志模型/Host 适配层 |
+| 原型脚本 | `deliverables/rune-prototype/scripts/*` | `host-isolated.ps1`、`host-fixture-load.mjs`、`perf-p4.ps1`、`perf-sampler.ps1`、`r3/*`、`capture-*.mjs/ps1`、`run-*.ps1`、`img-diff.py`、`img-side-by-side.py`、`test-img-diff.py`、`r2-interaction-*.json`、`runtime-perf/*.json` |
+| 文档/报告 | `deliverables/rune-prototype/{README.md,01-Rune调研与构建手册.md,02-明窗UI盘点与设计令牌.md,03-原型实施计划.md,REPORT-第一..五单元.md,REVIEW-第四单元.md,整改处理表.md,FINAL-DELIVERY.md}` | 计划/实施/评审/整改处理表/交付 |
+| 证据 | `deliverables/rune-prototype/evidence/{hello-window,cjk-smoke,build,gate-refs,p1p2,p3,p4,p5,r1,r2,r3,r4}/` | 冒烟、各批闸门/整改/复验；主要目录含 `REPORT.md`（r1–r4）与 `SHA256SUMS.txt` |
 | 截图基准 | `deliverables/rune-prototype/screenshots/` | `S01`–`S12`（安装版 0.4.0 实拍/对照）、`R01`–`R08`（形态参考，非 0.4.0 壳）、`README.md` |
 | 冒烟夹具 | `deliverables/rune-prototype/cjk-smoke/` | 第一单元中文冒烟 crate |
 | 外部依赖 | `D:\rune-vendor`（不在仓库、不提交） | Rune `dev` @ `7fca48d6336c57deee185f34d11bdedbe36d8d48` |
 
-统计（含本文件）：`git diff --stat 73120cf..HEAD` → **240 files changed, 84,703 insertions(+), 11 deletions(-)**；其中第五批 `ed211b1..HEAD` → **26 files changed, 5,817 insertions(+), 42 deletions(-)**。大部分改动是 `deliverables/rune-prototype/evidence/` 与 `screenshots/` 的二进制证据图。
+统计（含本文件）：`git diff --stat 73120cf..HEAD` → **556 files changed, 334,123 insertions(+), 11 deletions(-)**（含 R1–R4 多批整改证据；其中 R4 `2bf13dd..HEAD` → **37 files changed, 19,118 insertions(+), 2,481 deletions(-)**，删除主要来自 R4 将 `main.rs` 视图/模型函数移入新模块）。大部分改动是 `deliverables/rune-prototype/evidence/` 与 `screenshots/` 的二进制证据图。
 
 ## ② Windows 运行与复跑步骤
 
@@ -97,7 +103,7 @@ $env:SKYLIGHT_INSTANCE = 'p5'
 Remove-Item Env:SKYLIGHT_SOURCE, Env:SKYLIGHT_HOME, Env:SKYLIGHT_INSTANCE
 ```
 
-### 性能采样（release；第四批口径，第五批未重采）
+### 性能采样（release；第四批历史单次 + R3 冻结后复测；R4 未追加测量）
 
 ```powershell
 # idle：真实隔离 Host（空会话）
@@ -111,28 +117,27 @@ powershell -File scripts\perf-p4.ps1 -Mode scroll -Seconds 10
 powershell -File scripts\perf-p4.ps1 -Mode startup -HostHome D:\skylight-p4-host\home
 ```
 
-### 测试 / 回归命令（Windows Node 24 + cargo，本批已复跑）
+### 测试 / 回归命令（Windows Node 24 + cargo，R4 已复跑）
 
 ```powershell
 Set-Location C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon
-node --test test\host-instance.test.mjs test\host-isolation.test.mjs    # 9 pass / 0 fail
-node --test test\host-lock.test.mjs test\host-rpc.test.mjs              # 50 pass / 0 fail（~73 s）
+node --test test\host-instance.test.mjs test\host-isolation.test.mjs    # 10 pass / 0 fail（含 selftest 纯字符串）
+node --test test\host-lock.test.mjs test\host-rpc.test.mjs              # 50 pass / 0 fail
 node --test test\encoding.test.mjs                                      # 6 pass / 0 fail
 node --test test\host-entry.test.mjs test\architecture.test.mjs test\architecture-guard-mutations.test.mjs   # 65 pass
 Set-Location deliverables\rune-prototype\app
-cargo test --target-dir "D:\rune-target" --bin rune-skylight-prototype readonly    # 4 pass（只读守卫）
-cargo test --target-dir "D:\rune-target" --bin rune-skylight-prototype overflow_keeps_stable_line_keys  # 1 pass
+cargo test --offline --target-dir "D:\rune-target" --bin rune-skylight-prototype                         # 30 pass
+cargo test --offline --target-dir "D:\rune-target" --bin rune-skylight-prototype readonly                # 4 pass（只读守卫）
+cargo test --offline --target-dir "D:\rune-target" --bin rune-skylight-prototype overflow_keeps_stable_line_keys  # 1 pass
 Set-Location ..\..\..
 npm test     # = node --test --test-isolation=none "test/*.test.mjs"
 ```
 
-`npm test` 结果：**1881 tests / 1872 pass / 5 fail / 4 skipped**（第五批两次全量一致；证据
-`evidence/p5/tests/npm-test.txt`、`npm-test-rerun.txt`）。其中 4 项为第四批已确认的既有红
-（`host-composition`、`intermittent-tools`、`skylight-migration`、`storage-root-migration`）；第 5 项两次
-各不相同（`userdata-migration-electron.test.mjs:154` / `host-migration.test.mjs:187`），单独运行均全绿
-（3/3、6/6，`evidence/p5/tests/flaky-standalone.txt`），且相关模块本批未改，属 `--test-isolation=none`
-全量串行下的既有偶发，无本批新增红。只读守卫变异自证见 `evidence/p5/readonly/guard-mutation-red.txt`
-（加 `serial.write` → 2 failed，已还原）。
+`npm test` 结果（R4 复跑，证据 `evidence/r4/tests/npm-test.txt`）：**1882 tests / 1874 pass / 4 fail / 4 skipped**；
+4 红均为既有基线（`host-composition`、`intermittent-tools`、`skylight-migration`、`storage-root-migration`），
+无新增红（与 R3 `evidence/r3/tests/npm-test.txt` 相同）。定向证据见 `evidence/r4/tests/`；python img-diff 13/13；
+拆分/交互/反例复验见 `evidence/r4/split/`、`evidence/r4/recheck/`（详见 `evidence/r4/REPORT.md`、`复验清单.md`）。
+只读守卫变异自证见 `evidence/p5/readonly/guard-mutation-red.txt`（加 `serial.write` → 2 failed，已还原）。
 
 ## ③ 原型入口 / 截图索引 / 性能表
 
@@ -174,7 +179,7 @@ npm test     # = node --test --test-isolation=none "test/*.test.mjs"
 
 差异集中在字形栅格（ClearType vs 灰度 AA）；布局/颜色/控件位置对齐，详见各 `REPORT.md`。
 
-### Release 性能表（第四批历史单次参考；R3 口径更正）
+### Release 性能表（第四批历史单次参考；R3 口径更正；R4 未新增性能实验）
 
 | 指标 | idle（真实隔离 Host，空会话） | stream（fixture Host，**短行 80 B/行、名义 72,000 B/s**） |
 |---|---|---|
@@ -196,6 +201,15 @@ CPU 秒差 / 墙钟（100% = 单核）；GPU 是该 PID 的 `GPUProcessMemory` �
 stream 设备侧是模拟夹具、Host 协议真实；滚动为离屏 headless `log-2000` + 80 次滚轮、600 帧
 （`evidence/p4/perf/`、`perf/README.md`）。冻结后同负载交替复测见 `evidence/r3/`；对比与缺口以 r3 报告为准。
 
+**R3 冻结后同负载交替复测（引用现有数据，不新增实验）**：冻结提交 `c0f3457…`、release exe SHA256
+`31f5137b…`、持久化长行配置 `2170567b…`（1002 B/行 = 1000 字符 + CRLF）、4 对 AB/BA/AB/BA=8 轮、每轮隔离
+`SKYLIGHT_HOME`/profile、实际 899.8–899.9 行/s 与 901,605–901,710 B/s。中位数 [min,max]（n=4，保留异常值）：
+前端 Private Electron 560,265,216 B vs Rune 215,908,352 B（配对差 −344,997,888 B，4/4 Rune<）；整树 Private
+712,263,680 vs 372,037,632 B（−339,384,320 B，4/4 Rune<）；整树 CPU 67.52% vs 48.84% 单核（−19.455 pp，4/4 Rune<）；
+真实窗口帧间隔中位 116.629 ms vs 49.992 ms、p95 150.065 vs 66.634 ms（仪器/节流不同，仅该负载窗口事实）。
+口径不等价（进程数 5 vs 1、GPU 逐 PID 计数器非全 GPU、Dedicated/Shared 方向相反、Electron 100 ms 发布节流、
+插桩不同），**不计算节省比例、不推断 60 Hz 流畅**；原始 CSV/负载/方法/缺口见 `evidence/r3/`。
+
 ## ④ 未验项清单 + Host 接口缺口
 
 **未验/未做（以实际为限）**：
@@ -207,10 +221,11 @@ stream 设备侧是模拟夹具、Host 协议真实；滚动为离屏 headless `
   日志（其余浮层未做）；IME **候选窗**定位/真机 IME 未验（headless 组合/提交已验）；系统三键最小化/还原、
   拖拽/Aero Snap 自动化未验（最大化/关闭有实测）；无障碍（Narrator/UIA）、托盘/菜单未验；
   `rune bundle` 打包/签名未做。
-- **性能**：第四批历史单次参考仅短行 80 B/行 + 前端单进程口径（见上）；冻结后同负载交替复测见 `evidence/r3/`；长时 soak、4K/高 DPI 性能未测；GPU 计数器为进程维度。
-- **测试**：`npm test` 4 项既有红与本批全量串行下的 1 项偶发红（见 ②）；Windows 之外的平台未跑全量。
+- **性能**：第四批历史单次参考仅短行 80 B/行 + 前端单进程口径（见上）；冻结后同负载交替复测见 `evidence/r3/`（R4 未追加任何性能实验/矩阵复跑）；长时 soak、4K/高 DPI 性能、启动配对未测；GPU 计数器为进程 PID 维度、非全 GPU。
+- **测试**：`npm test` 4 项既有红（`host-composition`、`intermittent-tools`、`skylight-migration`、`storage-root-migration`，R4 复跑 1882/1874 pass/4 fail/4 skip，无新增红）未做因果隔离；Windows 之外的平台未跑全量；只读守卫是静态+运行期白名单，非网络写入审计。
+- **R1–R4 整改保留边界**：S2 暂定阈值未改，整体≤2% 在 4 个日志密集场景（4.57–5.22%）、非文字≤0.1% 在 5 场景（0.1168–0.1895%）未过，待 owner（`evidence/r2/REPORT.md` §1.3/§1.4）；完整终端/PTY/VT/输入/altScreen/SSH 页延期（仅最小 `TerminalScreen` 一行只读回放）；真实微软拼音候选窗/系统缩放高 DPI/无障碍未验；多会话切换与 `since` 回放无 Host 协议支持；R4 拆分保留 `State` 聚合与 `main.rs` 帧日志（见 `evidence/r4/REPORT.md`）。
 - **隔离脚本**：同一 `SKYLIGHT_HOME` 下多个不同 `--instance` 仍共享锁/发现目录（契约要求每实例独立根）；
-  单独 `--instance` 在默认根已拒绝启动。
+  单独 `--instance` 在默认根已拒绝启动；R4 未重启任何 Host。
 
 **Host 接口缺口（原型只读所依赖面）**：
 
@@ -247,14 +262,21 @@ stream 设备侧是模拟夹具、Host 协议真实；滚动为离屏 headless `
 | `evidence/p3/REPORT.md`、`SHA256SUMS.txt` | 第三批代表性界面、主题/DPI/IME/标题栏、release 构建；**66/66 OK**（`sha256sum -c`） |
 | `evidence/p4/REPORT.md`、`evidence/p4/SHA256SUMS.txt`、`evidence/p4/perf/README.md` | 第四批溢出复现/修复、Host 只读接入、性能原始数据；**32/32 OK**（`sha256sum -c`；第五批改 `REPORT.md` 后已同步更新该清单） |
 | `evidence/p5/REPORT.md`、`evidence/p5/SHA256SUMS.txt` | 第五批收口证据索引与校验清单；**12/12 OK**（`sha256sum -c`） |
-| `evidence/r2/REPORT.md` | **第六批/R2 整改**：S2 视觉重对照/分类度量/真实差异修复 + S3 真实交互 + 最小终端回放；度量、脚本回放、测试与未过阈值如实拆解 |
-| `evidence/r3/REPORT.md`、`METHOD.md`、`summary.md`、`rounds/` | **第七批/R3 整改**：S1 声明更正 + 性能工具修正 + 冻结后同负载交替复测（冻结提交 `c0f3457…`，Electron 0.4.0 安装版 vs Rune release 4 对 8 轮；原始 CSV/负载/构建/测试/缺口） |
+| `evidence/r1/REPORT.md` | **R1 整改**：S4 会话一致性/断线缺口、S5 代理对/回环/discovery 隔离、隔离脚本精确归属（`f04ac09`）；证据目录 `evidence/r1/` |
+| `evidence/r2/REPORT.md` | **第六批/R2 整改**：S2 视觉重对照/分类度量/真实差异修复 + S3 真实交互 + 最小终端回放；度量、脚本回放、测试与未过阈值如实拆解（`5284fe8`） |
+| `evidence/r3/REPORT.md`、`METHOD.md`、`summary.md`、`SHA256SUMS.txt`、`rounds/` | **第七批/R3 整改**：S1 声明更正 + 性能工具修正 + 冻结后同负载交替复测（冻结提交 `c0f3457…`，Electron 0.4.0 安装版 vs Rune release 4 对 8 轮；原始 CSV/负载/构建/测试/缺口）；清单 104/104 OK |
+| `整改处理表.md` | **R4 逐项处理表**：复核记录 Standards 1–2、Spec S1–S5、已核实证据与交付边界逐小项（复核原文→提交→证据→失败转通过→保留边界） |
+| `evidence/r4/REPORT.md`、`复验清单.md`、`tests/`、`split/`、`recheck/`、`SHA256SUMS.txt` | **第八批/R4 收口**：Standards 2 拆分（display/log_model/host_adapter + 投影去重）、逐项复验（cargo 30/node 定向/python 13/npm 基线、专家反例前后、S01 命令前后、纯色区、哈希清单、快照/交互抽查）；不新增性能实验 |
 | `screenshots/README.md` | 截图画廊来源与实拍条件 |
-| `03-原型实施计划.md` | 阶段/风险/未覆盖项（已更新至 R3 第七批；临时阈值未改，未过项待 owner 拍板） |
+| `03-原型实施计划.md` | 阶段/风险/未覆盖项（已更新至 R4 第八批；临时阈值未改，未过项待 owner 拍板） |
 
 校验命令（WSL / Git Bash）：
 
 ```bash
 cd /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/p4 && sha256sum -c SHA256SUMS.txt
 cd ../p5 && sha256sum -c SHA256SUMS.txt
+cd ../r3 && sha256sum -c SHA256SUMS.txt
+cd ../r4 && sha256sum -c SHA256SUMS.txt
+# gate-refs 清单相对 screenshots/ 根解析：
+cd ../../screenshots && sha256sum -c ../evidence/gate-refs/SHA256SUMS.txt
 ```

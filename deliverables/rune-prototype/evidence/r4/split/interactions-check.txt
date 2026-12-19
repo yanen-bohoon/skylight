@@ -1,0 +1,12 @@
+INTERACTION search scene=log-active exit=0
+  tree_sha256=9b483dc1eb09c7e2d24ec1d887362b0a63afa14341366ff816c4c4030646a5f8 MATCH_R2_INTERACTIONS(search.json)
+INTERACTION hex scene=log-active exit=0
+  tree_sha256=6907ebb71b25f0baed508cd258621d0bcc62376bb21c6486f76876440fcdf2e4 MATCH_R2_INTERACTIONS(hex.json)
+INTERACTION clear scene=log-active exit=0
+  tree_sha256=21e6ae203288f06f684bd5d88783f1b42adf8e18b2fc6c02a1540aed6367fa1e MATCH_R2_INTERACTIONS(clear.json)
+INTERACTION copy-crossline scene=log-active exit=0
+  tree_sha256=25a858bfc8b6bd80ae1949b2e9ae0921d34441e10ba9ff36215a08f486ba43c6 MATCH_R2_INTERACTIONS(crossline-headless.json)
+INTERACTION freeze-roundtrip scene=log-active exit=0
+  tree_sha256=97b971d29b1fa140e84dff1d529167dd4c0a7956eb48b5bedd3e36314de8dab4 MATCH_R2_INTERACTIONS(freeze-roundtrip.json)
+INTERACTION copy-overflow-all scene=log-overflow exit=0
+  tree_sha256=ff10ed92bd3657316dc277b4440fa3c442bb2c222531bc2b7c5ddb979341d31e (overflow; baseline is window clipboard only)

@@ -4,7 +4,12 @@
 第一单元完成调研/构建冒烟/UI 盘点；第二单元实现第一批两态（主窗空闲 + 活跃日志）；
 第三单元实现设置/新建会话/设备抽屉/烧录中、浅色主题、系统三键、高 DPI、IME/复制/滚动条；
 **第四单元修复 2000 行溢出、接入 Host 只读隔离、完成 release 性能采样**；
-**第五单元收口隔离护栏/只读守卫/解析收紧并产出最终交付清单（`FINAL-DELIVERY.md`）**。
+**第五单元收口隔离护栏/只读守卫/解析收紧并产出最终交付清单（`FINAL-DELIVERY.md`）**；
+**R1–R4 整改完成（`rune-recon` 分支，最终冻结见 `FINAL-DELIVERY.md`）**：
+R1（`f04ac09`）会话一致性/断线与缺口/代理对/回环/隔离脚本归属；
+R2（`5284fe8`）S2 视觉重对照与真实差异修复、S3 真实交互、最小 TerminalScreen 回放；
+R3（`c0f3457`/`2bf13dd`）S1 负载声明更正、性能工具修正、冻结后同负载交替复测；
+R4（最终 HEAD）Standards 2 拆分（`display`/`log_model`/`host_adapter`）、`host.status` 投影去重、逐项处理表（`整改处理表.md`）与复验清单。
 
 ## 先读什么
 
@@ -56,13 +61,16 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 | `evidence/p3/` | 设置/新建会话/设备抽屉/烧录中与浅色日志的闸门图/热图/度量；IME、复制、滚动条、2000 行、DPI、标题栏与 release/perf 骨架证据；说明见 `REPORT.md` |
 | `evidence/p4/` | 溢出稳定性复现/回归、Host 只读隔离接入（产品空 Host + fixture 流）与 release 性能原始数据；说明见 `REPORT.md` 与 `perf/README.md` |
 | `evidence/p5/` | 第五批收口证据：隔离护栏测试、隔离外目录前后快照、脚本所有权拒绝、只读守卫绿/变异红、全量测试；说明见 `REPORT.md` |
+| `evidence/r1/` | R1 整改：S4 会话一致性/断线缺口、S5 代理对/回环/discovery 隔离、隔离脚本精确归属与只读/溢出复跑；说明见 `REPORT.md` |
 | `evidence/r2/` | R2 整改：S2 视觉重对照/分类度量、S3 交互回放、最小终端回放；说明见 `REPORT.md` |
 | `evidence/r3/` | R3 整改：S1 声明更正、性能工具修正、冻结后同负载交替复测（Electron 0.4.0 安装版 vs Rune release，4 对 8 轮原始 CSV/摘要/方法/缺口）；说明见 `REPORT.md`、`METHOD.md` |
+| `evidence/r4/` | R4 整改：Standards 2 分层拆分与投影去重、逐项复验（cargo/node/img-diff/npm、专家反例前后、S01 命令前后、纯色区、哈希清单、快照/交互抽查）；说明见 `REPORT.md`、`复验清单.md` |
 | `screenshots/` | S01/S04/S05 安装版 0.4.0 实拍（深色闸门）；S02/S06 及 `-light` 为对照；R01–R08 为面板形态参考（非 0.4.0 壳） |
 
 ## 最终交付
 
-- [`FINAL-DELIVERY.md`](FINAL-DELIVERY.md) —— 按联合评审五项组织的最终交付清单（路径/版本、复跑步骤、入口与截图/性能索引、未验项、边界与证据索引）。
+- [`FINAL-DELIVERY.md`](FINAL-DELIVERY.md) —— 按联合评审五项组织的最终交付清单（路径/版本、复跑步骤、入口与截图/性能索引、未验项、边界与证据索引；已含 R1–R4 整改与冻结提交）。
+- [`整改处理表.md`](整改处理表.md) —— R1–R4 逐项处理表（复核原文→提交→证据→失败转通过→保留边界），覆盖 Standards 1–2、Spec S1–S5 与「已核实证据与交付边界」全部小项。
 - [`REPORT-第五单元.md`](REPORT-第五单元.md) —— 第五批逐项收口与验证记录；第四批评审意见见 `REVIEW-第四单元.md`。
 
 ## 边界

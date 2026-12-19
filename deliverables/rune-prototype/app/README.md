@@ -119,13 +119,15 @@ powershell -File ..\scripts\host-isolated.ps1 start
 powershell -File ..\scripts\host-isolated.ps1 status
 
 # 2) 原型只读接入（discovery → /rpc host.status/sessions.list → /events + /serialLog/stream）
+#    必须同时设 SKYLIGHT_HOME（隔离 home）与 SKYLIGHT_INSTANCE（与隔离 Host --instance 一致）；
+#    只接受该 home 下 .host-isolated.json 标记 pid 对应的 discovery 与回环 URL（R1）。
 $env:SKYLIGHT_SOURCE = 'host'
-$env:SKYLIGHT_HOME = 'D:\skylight-p4-host\home'   # 或 SKYLIGHT_DISCOVERY=<host-*.json>
-& D:\rune-target\debug\rune-skylight-prototype.exe
+$env:SKYLIGHT_HOME = 'D:\rune-p4-host\home'
+$env:SKYLIGHT_INSTANCE = 'p4'
+& D:\rune-target\debug\rune-skylight-prototype.exe --scene idle
 
 # 3) 清理
-Remove-Item Env:SKYLIGHT_SOURCE, Env:SKYLIGHT_HOME
-powershell -File ..\scripts\host-isolated.ps1 stop -Clean
+Remove-Item Env:SKYLIGHT_SOURCE, Env:SKYLIGHT_HOME, Env:SKYLIGHT_INSTANCE
 ```
 
 - 原型只调用 `host.status`、`sessions.list`，订阅 `/events` 与 `/serialLog/stream`；**不发 open/write/close**。
@@ -188,3 +190,20 @@ GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50
 - 节流/阈值现状：t8 整体差异 idle 0.30%、设置 0.71%/0.75%、新建会话 0.46%、设备抽屉 0.49% 达标（≤2%）；
   日志类 4.57%–5.22% 未过（几乎全为文字子像素栅格），非文字 0.057%–0.190% 部分略超 0.1%；
   **未放宽暂定阈值，待 owner 拍板**，逐项拆解见 `../evidence/r2/REPORT.md` §1.3/§1.4。
+
+
+## 第八批（R4）：Standards 2 拆分（行为不变）
+
+`app/src/` 按评审建议拆为分层模块（纯结构移动 + 投影去重，视觉/交互/协议行为零变化）：
+
+| 模块 | 行数 | 职责 |
+|---|---:|---|
+| `main.rs` | 982 | 共享 `State` 聚合格、场景/夹具、`poll`、R3 env-gated 帧日志、`main`、测试 |
+| `display.rs` | 2042 | 展示层：`view`、顶栏/侧栏/树/日志视口/弹层/抽屉视图构建 |
+| `log_model.rs` | 190 | 日志模型：稳定 `seq` 行、追加/溢出、暂停/复制/搜索/HEX 投影与格式化、夹具行 |
+| `host_adapter.rs` | 202 | Host 适配：事件来源/代次/连接过滤、日志/状态投影、有界队列批取 |
+| `host_source.rs` | 2168 | Host 只读协议/发现/解析；`project_host_status` 统一 `host.status` JSON 投影（两处调用去重） |
+
+验证：`cargo test --offline --target-dir "D:\rune-target" --bin rune-skylight-prototype` 30 passed（既有 29 + 投影单测 1）；
+readonly 4/4、overflow 1/1；11 个 headless 场景快照中 9 场景 PNG/JSON 与 `evidence/r2/proto/` 逐字节一致，terminal-replay 一致，
+5 个确定性交互树与 r2 一致。详见 `../evidence/r4/REPORT.md` 与 `../整改处理表.md`。

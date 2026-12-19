@@ -238,18 +238,7 @@ fn run(discovery: Option<String>, tx: SyncSender<HostEvent>, waker: Waker) {
             last_endpoint = Some(endpoint);
         }
         if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
-            let running = value
-                .get("host")
-                .and_then(|host| host.get("state"))
-                .and_then(Json::as_str)
-                .map(|state| state == "running")
-                .unwrap_or(false);
-            let version = value
-                .get("host")
-                .and_then(|host| host.get("version"))
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string();
+            let (running, version) = project_host_status(&value);
             send_main(&tx, HostEvent::Status { running, version });
             (waker)();
         }
@@ -299,18 +288,7 @@ fn run(discovery: Option<String>, tx: SyncSender<HostEvent>, waker: Waker) {
                     continue;
                 }
                 if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
-                    let running = value
-                        .get("host")
-                        .and_then(|host| host.get("state"))
-                        .and_then(Json::as_str)
-                        .map(|state| state == "running")
-                        .unwrap_or(false);
-                    let version = value
-                        .get("host")
-                        .and_then(|host| host.get("version"))
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let (running, version) = project_host_status(&value);
                     send_main(&tx, HostEvent::Status { running, version });
                 }
                 match fetch_sessions(&host, port, &discovered.token) {
@@ -820,6 +798,23 @@ fn start_log(
             }
         }
     });
+}
+
+/// 唯一的 host.status JSON 投影（R4 Standards 2 去重）：状态是否 running 与版本字符串。
+fn project_host_status(value: &Json) -> (bool, String) {
+    let running = value
+        .get("host")
+        .and_then(|host| host.get("state"))
+        .and_then(Json::as_str)
+        .map(|state| state == "running")
+        .unwrap_or(false);
+    let version = value
+        .get("host")
+        .and_then(|host| host.get("version"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+    (running, version)
 }
 
 fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>, String> {
@@ -2160,4 +2155,14 @@ mod r1_review_fixes {
             println!("FIXTURE_R1 {line}");
         }
     }
+    #[test]
+    fn project_host_status_reads_running_and_version() {
+        let running = parse_json(r#"{"host":{"state":"running","version":"0.4.0"}}"#).unwrap();
+        assert_eq!(project_host_status(&running), (true, "0.4.0".to_string()));
+        let stopped = parse_json(r#"{"host":{"state":"stopped"}}"#).unwrap();
+        assert_eq!(project_host_status(&stopped), (false, String::new()));
+        let missing = parse_json("{}").unwrap();
+        assert_eq!(project_host_status(&missing), (false, String::new()));
+    }
+
 }

@@ -1,0 +1,6 @@
+rect x24..99 y100..119 = 1520 pixels
+reference S01: (1520, [((67, 69, 74), 1520)])
+before R2 (evidence/p3/proto-idle.png): (1520, [((44, 44, 46), 1520)])
+after  R2 (evidence/r2/proto/idle.png): (1520, [((67, 69, 74), 1520)])
+before p3: changed(>8)=1520 max_channel_delta=28
+after r2: changed(>8)=0 max_channel_delta=0

@@ -1,0 +1,2 @@
+log-2000 mounted_log_rows= 42 min_seq= 0 max_seq= 41
+log-overflow mounted_log_rows= 42 min_seq= 5 max_seq= 46

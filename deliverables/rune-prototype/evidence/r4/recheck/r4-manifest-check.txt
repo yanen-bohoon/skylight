@@ -1,0 +1,27 @@
+REPORT.md: OK
+recheck/expert-after-test.txt: OK
+recheck/expert-before-test.txt: OK
+recheck/hash-checks.txt: OK
+recheck/pure-color-region.txt: OK
+recheck/s01-command-after.txt: OK
+recheck/s01-command-before.txt: OK
+recheck/s01-idle-after-diff.png: OK
+recheck/s01-idle-before-diff.png: OK
+split/interactions-check.txt: OK
+split/line-counts.txt: OK
+split/module-map.txt: OK
+split/projection-dedup.txt: OK
+split/snapshot-hashes.txt: OK
+split/virtualization-check.txt: OK
+tests/cargo-all.txt: OK
+tests/cargo-overflow.txt: OK
+tests/cargo-readonly.txt: OK
+tests/node-encoding.txt: OK
+tests/node-host-entry-architecture-mutations.txt: OK
+tests/node-host-instance-isolation.txt: OK
+tests/node-host-lock-rpc.txt: OK
+tests/npm-test.txt: OK
+tests/python-img-diff.txt: OK
+复验清单.md: OK
+EXIT=0
+SUMMARY OK=25 EXIT=0 (manifest excludes itself and this check log)
