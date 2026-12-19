@@ -162,4 +162,6 @@ i18n 键集一致性由 `test/client.test.mjs` 的 en/zh 键排序断言看守�
   - 本次涉及/新增的测试（`test/device-status-ui.test.mjs` 19 项、`test/debug-five-rework-r2.test.mjs` 14 项、`test/client.test.mjs` 50 项、`client-src-isolation`/`drift`/`architecture` 等）在全量里全部通过；全量期间只读 `devices.list`/`devices.state` 的窗口用例与其余测试无额外失败。
   - 运行环境：WSL Linux Node v24.15.0；为绕过 Orca 写入的 `C:/...` `.git` 路径，用 `GIT_DIR`/`GIT_WORK_TREE` 指向同一 worktree 元数据（不改 `.git` 文件）。
 
-<!-- COMMIT_INFO -->
+- **实现提交**：`5e81365218432ceb90fd54580729f5fe4c7959cd`（分支 `devicebar-electron`，中文提交信息 `fix(panel): 移除顶部常驻设备摘要，调试提示归所属终端 pane`；含代码、`client.js`、测试、文档、证据与本报告）。
+- **报告回填提交**：见 `git log -1`（仅把上面的提交 sha 与工作区状态回填进本文件）。
+- **提交后 `git status --short`**：实现提交后为空；工作区干净（`.u36-probe/` 为本地忽略目录，未入库）。未 push、未合 main、未打包/安装。
