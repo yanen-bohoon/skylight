@@ -214,5 +214,6 @@ Host 侧：五工具动作/授权/grant/快照 TTL 契约与 `app/`、`mcp/`、`
 - WIP checkpoint（接手前原样保存）：`3c311ace925c31c6ae59a122b56217dff829e34e`。
 - 实现提交：`46cbcc0ceab5015f888b6fdfcc2bd573acce5096`（含代码、`client.js`、测试、剧本、变异/对照脚本、文档、报告与证据）。
 - v1.3 整改提交：`ba501765265cb82954f020cd9f78dce5fc85df9f`（B1/N1：Host shell-only 只读正文投影、窗口渲染、操作列表、测试/剧本/证据；本整改不宣称评审通过）。
-- 报告回填提交：见 `git log -1`（仅回填提交 sha 与工作区状态）。
+- 专家复审返工提交：`c8faf056ff35b8c489672fc02347d1c42ab3142c`（P1 自然发现每拍有界读 state、持久归档 reopen 同源、P2 截断补齐；含代码/测试/剧本/证据/报告）。
+- 报告回填提交：见 `git log -1`（仅回填返工提交 sha 与工作区状态）。
 - 提交后 `git status --short`：为空（工作区干净）。未 push、未合 main、未打包/安装。
