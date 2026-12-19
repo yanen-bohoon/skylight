@@ -1,0 +1,4 @@
+[ensure-electron] 重装失败：已装版本 45.7.0 ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 命令失败：npm.cmd install --no-save --ignore-scripts electron@44.12.2（错误 ENOENT）
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs

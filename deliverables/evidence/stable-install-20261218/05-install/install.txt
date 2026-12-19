@@ -1,0 +1,66 @@
+== install 20261218-145807.248 ==
+Now: 2026-12-18T14:58:07.2892359+08:00
+
+== pre-install checks ==
+Skylight/dsh-pane processes: none
+serial/flash/ssh processes (esptool/avrdude/stlink/putty/plink/ssh.exe): none
+DSH-PIDS-BEFORE: 31516,51768,63896,67220,67224,67316
+ORCA-PIDS-BEFORE: 672,2264,20100,30524,45488,54788,63080,68556
+
+== backup presence ==
+EXISTS	D:\Skylight-backup\20261218-before-stable\app\Skylight.exe
+EXISTS	D:\Skylight-backup\20261218-before-stable\app\resources\app.asar
+EXISTS	D:\Skylight-backup\20261218-before-stable\manifest-app-sha256.txt
+EXISTS	D:\Skylight-backup\20261218-before-stable\userdata-roaming
+EXISTS	D:\Skylight-backup\20261218-before-stable\new-stable\Skylight-0.4.0-setup.exe
+
+== pre-install real user data manifests ==
+roaming top-level entries: 20
+local top-level entries: 0
+dsh top-level entries: 23
+dsh storages entries: 2587
+
+== pre-install running app ==
+OLD Skylight.exe	247711232	1ee8d49a7c50f1da4eda68134f89dad5666cd9c3065eaa662009b736e689a6e7
+OLD resources\app.asar	13518971	5590c62f1c6325ecd05eb1e0de0548800d44a93b4b8860524ffe102effed63da
+OLD Uninstall Skylight.exe	181578	92d4ee94cf214b3c88a351e4f4aff2382218717a6945456e6cc35f500c33e48c
+
+== silent install ==
+INSTALLER: C:\Users\Administrator\orca\workspaces\dsh-io-workbench\stable-install\dist\Skylight-0.4.0-setup.exe
+INSTALL-EXITCODE: 0
+INSTALL-DURATION_MS: 25136
+INSTALL-START: 2026-12-18T14:58:09.7548346+08:00
+INSTALL-END: 2026-12-18T14:58:34.8911671+08:00
+
+== post-install files ==
+INSTALLED Skylight.exe	247711232	4387587ac3aa4124f0fadc2bbb20e6ccdda8cc583542a5e37f871dee61267438	match-build=True
+INSTALLED resources\app.asar	13793794	10beacf5a2689d88271f5ff917481245ef5d1e8b720d9979f17c247d782b3a0f	match-build=True
+INSTALLED Uninstall Skylight.exe	181578	92d4ee94cf214b3c88a351e4f4aff2382218717a6945456e6cc35f500c33e48c	match-build=n/a
+
+== installed VersionInfo ==
+FileDescription: Skylight
+ProductName: Skylight
+FileVersion: 0.4.0
+ProductVersion: 0.4.0.0
+InternalName: Skylight
+CompanyName: GitHub, Inc.
+LegalCopyright: Copyright © 2026 Skylight
+
+== shortcuts ==
+LNK C:\Users\Administrator\Desktop\Skylight.lnk	target=C:\Users\Administrator\AppData\Local\Programs\Skylight\Skylight.exe	workdir=C:\Users\Administrator\AppData\Local\Programs\Skylight	icon=C:\Users\Administrator\AppData\Local\Programs\Skylight\Skylight.exe,0
+LNK C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Skylight.lnk	target=C:\Users\Administrator\AppData\Local\Programs\Skylight\Skylight.exe	workdir=C:\Users\Administrator\AppData\Local\Programs\Skylight	icon=C:\Users\Administrator\AppData\Local\Programs\Skylight\Skylight.exe,0
+LNK MISSING C:\Users\Administrator\Desktop\dsh-pane.lnk
+LNK MISSING C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\dsh-pane.lnk
+
+== uninstall registry entries ==
+REG Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\44e2f3b8-26e9-5190-8ef7-f4d54d85aff0	DisplayName=Skylight 0.4.0	DisplayVersion=0.4.0	InstallLocation=	UninstallString="C:\Users\Administrator\AppData\Local\Programs\Skylight\Uninstall Skylight.exe" /currentuser
+
+== post-install real user data manifests ==
+ROAMING-DIFF-COUNT: 0
+LOCAL-DIFF-COUNT: 0
+DSH-TOP-DIFF-COUNT: 0
+
+== post-install process check ==
+Skylight/dsh-pane processes: 0
+DSH-PIDS-AFTER: 31516,51768,63896,67220,67224,67316
+ORCA-PIDS-AFTER: 672,2264,20100,30524,45488,54788,63080,68556

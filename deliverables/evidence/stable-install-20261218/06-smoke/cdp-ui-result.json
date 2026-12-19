@@ -1,0 +1,23 @@
+{
+  "before": {
+    "title": "",
+    "readyState": "loading",
+    "appearance": "dark",
+    "dark": null
+  },
+  "devices": {
+    "open": "false",
+    "text": "",
+    "rows": [
+      "",
+      ""
+    ]
+  },
+  "devicesShot": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-release-20261218\\logs\\smoke-window-devices.png",
+  "settingsClicked": true,
+  "settings": {
+    "hasSettingsHeading": true,
+    "excerpt": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态\n未发现设备\n重试\n设置\n外观\n浅色\n深色\n跟随系统\n可见范围\n全部项目\n当前项目\n当前会话\n发送方式\n发送栏\n命令行\n解析\n时间戳\n级别\n最大日志行数\n最大日志字节数\n日志保留天数\nSSH 命令黑名单\nA类\nB类\nC类\n自定义\n保存设置"
+  },
+  "settingsShot": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-release-20261218\\logs\\smoke-window-settings.png"
+}

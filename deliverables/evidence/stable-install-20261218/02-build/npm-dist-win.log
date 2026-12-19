@@ -1,0 +1,27 @@
+
+> @local/skylight@0.4.0 dist:win
+> electron-builder --win nsis
+
+  • electron-builder  version=26.18.1 os=10.0.19044
+  • loaded configuration  file=package.json ("build" field)
+  • author is missed in the package.json  appPackageFile=C:\Users\Administrator\orca\workspaces\dsh-io-workbench\stable-install\package.json
+  • executing @electron/rebuild  electronVersion=44.12.2 arch=x64 buildFromSource=false workspaceRoot=C:\Users\Administrator\orca\workspaces\dsh-io-workbench\stable-install projectDir=./ appDir=./
+  • installing native dependencies  arch=x64
+  • preparing       moduleName=@serialport/bindings-cpp arch=x64
+  • finished        moduleName=@serialport/bindings-cpp arch=x64
+  • preparing       moduleName=cpu-features arch=x64
+  • finished        moduleName=cpu-features arch=x64
+  • completed installing native dependencies
+  • packaging       platform=win32 arch=x64 electron=44.12.2 appOutDir=dist\win-unpacked
+  • downloaded      label=electron progress=100%
+  • downloaded electron zip extracted successfully  output=C:\Users\Administrator\orca\workspaces\dsh-io-workbench\stable-install\dist\win-unpacked
+  • searching for node modules  pm=npm searchDir=C:\Users\Administrator\orca\workspaces\dsh-io-workbench\stable-install
+  • duplicate dependency references  dependencies=["debug@4.4.0","debug@4.4.0","debug@4.4.0"]
+  • updating asar integrity executable resource  executablePath=dist\win-unpacked\Skylight.exe
+  • no code signing certificate configured, signing is skipped  path=dist\win-unpacked\Skylight.exe
+  • no code signing certificate configured, signing is skipped  path=dist\win-unpacked\resources\app.asar.unpacked\node_modules\ssh2\util\pagent.exe
+  • building        target=nsis file=dist\Skylight-0.4.0-setup.exe archs=x64 oneClick=false perMachine=false
+  • no code signing certificate configured, signing is skipped  path=C:\Users\Administrator\AppData\Local\Temp\t-NAIalA\elevate-staging-1\resources\elevate.exe
+  • no code signing certificate configured, signing is skipped  path=dist\Skylight-0.4.0-setup.__uninstaller.exe
+  • no code signing certificate configured, signing is skipped  path=dist\Skylight-0.4.0-setup.exe
+  • building block map  blockMapFile=dist\Skylight-0.4.0-setup.exe.blockmap
