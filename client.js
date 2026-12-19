@@ -779,7 +779,12 @@ window.__ModuleLoader__.load({
       debugSceneStopReasonUnmatched: '未匹配：Host 停止事件里没有该 stopId。',
       debugSceneSnapshotMismatch: '无法匹配：快照与会话/代次作用域不一致。',
       debugSceneSnapshotUnavailable: '未提供：Host 未返回该快照摘要（旧 Host 或非 capture 操作）；仍可用 MCP debug_inspect.read 读取。',
-      debugSceneExcerptOmitted: '摘要超预算未附带；可用 MCP debug_inspect.read 读取。',
+      debugSceneExcerptOmitted: '摘要超预算未附带（本次响应的 16 KiB 摘要预算已用完，旧操作只保留元数据）；可用 MCP debug_inspect.read 按 snapshotId 读取完整正文。',
+      debugSceneVariablesTruncated: '集合截断：共 {total} 个变量，仅显示前 {shown} 个。',
+      debugSceneRegistersTruncated: '集合截断：共 {total} 个寄存器，仅显示前 {shown} 个。',
+      debugSceneTasksTruncated: '集合截断：共 {total} 个任务，仅显示前 {shown} 个。',
+      debugSceneMissingTruncated: '集合截断：共 {total} 项缺失，仅显示前 {shown} 项。',
+      debugSceneOpsTruncated: '仅显示最近 {returned} 次操作（Host 记录共 {total} 次；更早的已被环形/每拍上限省略）。',
       debugSceneExperimentState: '状态',
       debugSceneExperimentVerdict: '判定',
       debugSceneExperimentCounts: '计数',
@@ -1487,7 +1492,12 @@ window.__ModuleLoader__.load({
       debugSceneStopReasonUnmatched: 'Not matched: the Host stop events contain no such stopId.',
       debugSceneSnapshotMismatch: 'Cannot match: snapshot scope differs from the session/generation.',
       debugSceneSnapshotUnavailable: 'Not provided: the Host returned no excerpt for this snapshot (older Host or a non-capture operation); MCP debug_inspect.read can still read it.',
-      debugSceneExcerptOmitted: 'Excerpt omitted by the size budget; use MCP debug_inspect.read.',
+      debugSceneExcerptOmitted: 'Excerpt omitted by the size budget (this response used its 16 KiB excerpt budget; older operations keep metadata only); use MCP debug_inspect.read with the snapshotId for the full body.',
+      debugSceneVariablesTruncated: 'Collection truncated: {total} variables total, showing the first {shown}.',
+      debugSceneRegistersTruncated: 'Collection truncated: {total} registers total, showing the first {shown}.',
+      debugSceneTasksTruncated: 'Collection truncated: {total} tasks total, showing the first {shown}.',
+      debugSceneMissingTruncated: 'Collection truncated: {total} missing items total, showing the first {shown}.',
+      debugSceneOpsTruncated: 'Showing the latest {returned} operations (the Host recorded {total}; older ones were omitted by the ring/per-poll limit).',
       debugSceneExperimentState: 'State',
       debugSceneExperimentVerdict: 'Verdict',
       debugSceneExperimentCounts: 'Counts',
@@ -5388,6 +5398,9 @@ window.__ModuleLoader__.load({
         // v1.3 B1：Host 只读投影附带的现场正文摘要；缺省保持 null，渲染层据此如实标缺口。
         snapshotExcerpt: recordExcerptOf(snapshotExcerpt) ?? recordExcerptOf(feedback.snapshotExcerpt),
         experimentExcerpt: recordExcerptOf(experimentExcerpt) ?? recordExcerptOf(feedback.experimentExcerpt),
+        // P2：Host 因 16 KiB 预算只返回元数据、没有摘要时，窗口要显示「超预算」而不是
+        // 笼统的「旧 Host/非 capture 操作」；不伪造正文。
+        excerptOmitted: feedback.excerptOmitted === true,
         feedback,
         evidenceRef: ref,
         firstSeenAt: Number.isFinite(firstSeenAt) ? firstSeenAt : (Number.isFinite(at) ? at : null),
@@ -5398,7 +5411,13 @@ window.__ModuleLoader__.load({
     /** 每条设备最多保留的过程记录数（窗口侧只读缓存，超出丢最旧）。 */
     const PANE_DEBUG_RECORD_LIMIT = 64;
 
-    /** 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现；空闲只读目录，调试中才读状态。 */
+    /**
+     * 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现。
+     *
+     * 每一拍都会为「与串口会话匹配的设备」各读一次 `devices.state`（每设备每拍最多一次）；
+     * 这是 v1.3 专家复审返工的有界更新保证——不能靠设备目录签名跳过状态读取，否则两次
+     * 轮询之间完成的整轮调试（open→capture→复验→close）会整轮漏报，快照 TTL 过期也不会撤回。
+     */
     const PANE_DEBUG_POLL_MS = DEVICE_STATUS_POLL_MS;
 
     const EMPTY_PANE_DEBUG_STATUS = Object.freeze({
@@ -5416,9 +5435,10 @@ window.__ModuleLoader__.load({
      *
      * 与 `DeviceStatusModel` 的关键区别：设备按**每条会话自己的**端点匹配，不看
      * `activeSessionId`。窗口不能发起调试，但 Agent 发起后必须自动展示，所以保留
-     * 一条只读的低频发现轮询——只对有串口会话且文档可见的窗口生效；`devices.state`
-     * 只在设备投影变化、调试进行中或用户展开/刷新时读取。它不调用任何调试动作，
-     * 也不新增调试会话。
+     * 一条只读的低频发现轮询——只对有串口会话且文档可见的窗口生效。**每一拍都读一次
+     * `devices.state`**（每设备每拍至多一次，有界）：Host 的操作列表和快照 TTL 状态
+     * 只有读状态才能看到；不能因为设备目录签名没变就跳过，否则短调试会整轮漏报。
+     * 它不调用任何调试动作，也不新增调试会话。
      */
     class PaneDebugStatusModel {
       #rpc;
@@ -5434,7 +5454,6 @@ window.__ModuleLoader__.load({
       #inFlight = null;
       #lastFeedback = new Map();
       #lastState = new Map();
-      #deviceSignatures = new Map();
       #records = new Map();
       #reading = new Map();
       #lastViews = [];
@@ -5614,36 +5633,14 @@ window.__ModuleLoader__.load({
         this.#timer = null;
       }
 
-      #signatureOf(device) {
-        if (device === null || typeof device !== 'object') return '';
-        try {
-          const endpoints = Array.isArray(device.endpoints) ? device.endpoints : [];
-          const axes = device.axes !== null && typeof device.axes === 'object' ? device.axes : {};
-          // 只看身份/值/原因，不看时间戳：轴 TTL 过期时 Host 会用 now 重算 observedAt/validUntil，
-          // 值没变就不该把每个 2s 拍都变成一次 devices.state 读取。
-          return JSON.stringify({
-            binding: device.binding ?? null,
-            endpoints: endpoints.map((endpoint) => ({
-              kind: endpoint?.kind ?? null,
-              locator: endpoint?.locator ?? null,
-              binding: endpoint?.binding ?? null,
-              present: endpoint?.present ?? null,
-              deviceId: endpoint?.deviceId ?? null,
-              clues: Array.isArray(endpoint?.bindingEvidence)
-                ? endpoint.bindingEvidence.map((clue) => clue?.value ?? null)
-                : [],
-            })),
-            axes: Object.fromEntries(Object.entries(axes).map(([name, row]) => [name, {
-              value: row?.value ?? null,
-              reason: row?.unavailableReason ?? null,
-            }])),
-          });
-        } catch {
-          return '';
-        }
-      }
-
-      refresh = async ({ force = false } = {}) => {
+      /**
+       * 一次发现刷新：`devices.list` 一次 + 每台与串口会话匹配的设备各一次 `devices.state`。
+       *
+       * 不按设备目录签名跳读状态（P1）：签名恒定不代表没有新的调试操作或快照 TTL 变化；
+       * 跳读会让轮询之间完成的整轮调试漏报、过期现场不撤回。更新仍有界——每设备每拍至多
+       * 一次 state，且只读 `devices.*`。
+       */
+      refresh = async () => {
         if (this.#inFlight !== null) return this.#inFlight;
         this.#inFlight = (async () => {
           const sessions = this.#serialSessions();
@@ -5651,7 +5648,6 @@ window.__ModuleLoader__.load({
             this.#stopTimer();
             this.#lastFeedback.clear();
             this.#lastState.clear();
-            this.#deviceSignatures.clear();
             this.#records.clear();
             this.#reading.clear();
             this.#lastViews = [];
@@ -5670,7 +5666,6 @@ window.__ModuleLoader__.load({
             // 列表读取失败只清展示数据、不停止发现轮询：有会话时下一拍继续重试，恢复后自动出现。
             this.#lastFeedback.clear();
             this.#lastState.clear();
-            this.#deviceSignatures.clear();
             this.#lastViews = [];
             this.#publish({
               ...EMPTY_PANE_DEBUG_STATUS,
@@ -5691,18 +5686,7 @@ window.__ModuleLoader__.load({
           }
           const byDevice = new Map();
           let readError = null;
-          for (const [deviceId, device] of wanted) {
-            const signature = this.#signatureOf(device);
-            const changed = this.#deviceSignatures.get(deviceId) !== signature;
-            this.#deviceSignatures.set(deviceId, signature);
-            const active = this.#lastFeedback.has(deviceId);
-            // 投影没变且没有进行中的调试时复用上一条读取：发现轮询只读目录，不刷状态。
-            // 手动刷新（展开/点刷新/窗口重新聚焦）用 force 显式重读。
-            if (!force && !changed && !active) {
-              const known = this.#lastState.get(deviceId) ?? null;
-              byDevice.set(deviceId, known ?? { feedback: null, evidenceRef: null, error: null });
-              continue;
-            }
+          for (const [deviceId] of wanted) {
             let stateResult;
             try {
               stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
@@ -5725,6 +5709,16 @@ window.__ModuleLoader__.load({
               const operations = Array.isArray(recent?.debugOperations?.operations)
                 ? recent.debugOperations.operations.slice(0, PANE_DEBUG_RECORD_LIMIT)
                 : [];
+              // P2：Host 环形上限可能已经丢过更早的操作；保留它给的原总数/截断标记，
+              // 让窗口能说清「只显示最近 N 次（共 M 次）」，而不是把截断后的列表当全集。
+              const operationsTotal = Number.isInteger(recent?.debugOperations?.total)
+                ? recent.debugOperations.total
+                : null;
+              const operationsLimit = Number.isInteger(recent?.debugOperations?.limit)
+                ? recent.debugOperations.limit
+                : null;
+              const operationsTruncated = recent?.debugOperations?.truncated === true
+                || (operationsTotal !== null && operationsTotal > operations.length);
               for (const operation of operations.slice().reverse()) {
                 if (operation === null || typeof operation !== 'object') continue;
                 const operationRef = operation.evidenceRef !== null && typeof operation.evidenceRef === 'object'
@@ -5736,13 +5730,27 @@ window.__ModuleLoader__.load({
               this.#rememberRecord(deviceId, raw, evidenceRef, this.#now());
               if (feedback === null) this.#lastFeedback.delete(deviceId);
               else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
-              const record = { feedback, evidenceRef, error: null };
+              const record = {
+                feedback,
+                evidenceRef,
+                error: null,
+                operationsTotal,
+                operationsLimit,
+                operationsTruncated,
+              };
               this.#lastState.set(deviceId, record);
               byDevice.set(deviceId, record);
             } else {
               readError = failureOf(stateResult, 'device/query-failed');
               // 一次读失败不清掉上一条真实反馈：保留并让渲染层如实标失效，不伪造新状态。
-              const kept = this.#lastState.get(deviceId) ?? { feedback: null, evidenceRef: null, error: null };
+              const kept = this.#lastState.get(deviceId) ?? {
+                feedback: null,
+                evidenceRef: null,
+                error: null,
+                operationsTotal: null,
+                operationsLimit: null,
+                operationsTruncated: false,
+              };
               byDevice.set(deviceId, { ...kept, error: readError });
             }
           }
@@ -5750,10 +5758,7 @@ window.__ModuleLoader__.load({
             if (!wanted.has(deviceId)) this.#lastFeedback.delete(deviceId);
           }
           for (const deviceId of [...this.#lastState.keys()]) {
-            if (!wanted.has(deviceId)) {
-              this.#lastState.delete(deviceId);
-              this.#deviceSignatures.delete(deviceId);
-            }
+            if (!wanted.has(deviceId)) this.#lastState.delete(deviceId);
           }
           for (const deviceId of [...this.#records.keys()]) {
             if (!wanted.has(deviceId)) this.#records.delete(deviceId);
@@ -5767,6 +5772,12 @@ window.__ModuleLoader__.load({
             const deviceId = device !== null && typeof device.deviceId === 'string' ? device.deviceId : null;
             const record = deviceId !== null ? byDevice.get(deviceId) ?? null : null;
             const feedback = record?.feedback ?? null;
+            const records = this.#recordsFor(deviceId);
+            // P2：Host 报的原总数可能大于窗口拿到的条数（环形/每拍上限/窗口 64 条上限）；
+            // 视图如实带上总数与截断标记，UI 才能显示集合级省略提示。
+            const recordsTotal = Number.isInteger(record?.operationsTotal)
+              ? Math.max(record.operationsTotal, records.length)
+              : records.length;
             const view = Object.freeze({
               sessionId: session.id,
               deviceId,
@@ -5777,7 +5788,10 @@ window.__ModuleLoader__.load({
               stale: feedback?.stale === true,
               expired: feedback?.expired === true,
               readError: record?.error ?? null,
-              records: this.#recordsFor(deviceId),
+              records,
+              recordsTotal,
+              recordsLimit: Number.isInteger(record?.operationsLimit) ? record.operationsLimit : null,
+              recordsTruncated: record?.operationsTruncated === true || recordsTotal > records.length,
               readingKey: this.#reading.get(session.id) ?? null,
             });
             views.push(view);
@@ -14971,6 +14985,8 @@ window.__ModuleLoader__.load({
     }
     .dsl-debug-records-title { color: var(--dsl-heading); font-weight: 600; }
     .dsl-debug-records-count { font-variant-numeric: tabular-nums; }
+    /* P2：集合级省略提示（Host 原总数 > 窗口拿到条数），不藏截断事实。 */
+    .dsl-debug-records-truncated { color: var(--dsl-muted); line-height: 1.35; }
     .dsl-debug-records-list { display: flex; flex-direction: column; gap: 2px; }
     .dsl-debug-record {
       border: var(--dsl-hairline) solid var(--dsl-line);
@@ -27834,15 +27850,26 @@ window.__ModuleLoader__.load({
       sections.push(sceneSnapshotSection(h, 'variables', t('debugSceneVariables'),
         variableItems.length === 0
           ? [sceneValueLine(h, 'empty', t('debugSceneVariablesEmpty'), { 'data-dsh-scene-variables-gap': 'not-captured' })]
-          : variableItems.map((item) => sceneValueLine(h, `var-${item.name ?? item.address ?? 'x'}`,
-            `${item.name ?? '?'} = ${item.status === 'ok' ? (item.value ?? '—') : t('debugSceneNotCapturedShort')}`
-            + `（${item.address ?? '—'} · size=${item.size ?? '—'}${item.truncatedValue === true ? ' · ' + t('debugSceneValueFirst8') : ''}`
-            + `${item.symbolMatch === null || item.symbolMatch === undefined ? '' : ` · match=${item.symbolMatch}`}）`,
-            {
-              'data-dsh-scene-variable': item.name ?? 'unknown',
-              'data-dsh-scene-variable-state': item.status ?? 'unknown',
-              ...typeof item.value === 'string' ? { 'data-dsh-scene-variable-value': item.value } : {},
-            })),
+          : [
+            ...variableItems.map((item) => sceneValueLine(h, `var-${item.name ?? item.address ?? 'x'}`,
+              `${item.name ?? '?'} = ${item.status === 'ok' ? (item.value ?? '—') : t('debugSceneNotCapturedShort')}`
+              + `（${item.address ?? '—'} · size=${item.size ?? '—'}${item.truncatedValue === true ? ' · ' + t('debugSceneValueFirst8') : ''}`
+              + `${item.symbolMatch === null || item.symbolMatch === undefined ? '' : ` · match=${item.symbolMatch}`}）`,
+              {
+                'data-dsh-scene-variable': item.name ?? 'unknown',
+                'data-dsh-scene-variable-state': item.status ?? 'unknown',
+                ...typeof item.value === 'string' ? { 'data-dsh-scene-variable-value': item.value } : {},
+              })),
+            // P2：集合级截断要写清「共 N 个、只显示前 M 个」，别让有界摘要看起来像全集。
+            ...excerpt.variables?.truncated === true
+              ? [sceneValueLine(h, 'variables-truncated',
+                t('debugSceneVariablesTruncated', {
+                  total: Number.isInteger(excerpt.variables.total) ? excerpt.variables.total : variableItems.length,
+                  shown: variableItems.length,
+                }),
+                { 'data-dsh-scene-variables-truncated': 'true' })]
+              : [],
+          ],
         { 'data-dsh-scene-variables': variableItems.length > 0 ? 'available' : 'not-captured' }));
 
       sections.push(sceneSnapshotSection(h, 'registers', t('debugSceneRegisters'),
@@ -27855,17 +27882,34 @@ window.__ModuleLoader__.load({
                 'data-dsh-scene-register': item.name,
                 'data-dsh-scene-register-value': item.value,
               })),
+            ...excerpt.registers?.truncated === true
+              ? [sceneValueLine(h, 'registers-truncated',
+                t('debugSceneRegistersTruncated', {
+                  total: Number.isInteger(excerpt.registers.total) ? excerpt.registers.total : registerItems.length,
+                  shown: registerItems.length,
+                }),
+                { 'data-dsh-scene-registers-truncated': 'true' })]
+              : [],
             ...missingRegisters.length === 0
               ? []
               : [sceneValueLine(h, 'missing',
                 `${t('debugSceneNotCapturedShort')}：${missingRegisters.map((item) => `${item.name}（${item.reason ?? '—'}）`).join('、')}`,
                 { 'data-dsh-scene-registers-missing': missingRegisters.map((item) => item.name).join(',') })],
+            // P2：missing 自身也有条数上限；只在确有省略时补集合级提示。
+            ...Number.isInteger(excerpt.missingTotal) && Array.isArray(excerpt.missing) && excerpt.missingTotal > excerpt.missing.length
+              ? [sceneValueLine(h, 'missing-truncated',
+                t('debugSceneMissingTruncated', {
+                  total: excerpt.missingTotal,
+                  shown: excerpt.missing.length,
+                }),
+                { 'data-dsh-scene-missing-truncated': 'true' })]
+              : [],
           ],
         { 'data-dsh-scene-registers': registerItems.length > 0 ? 'available' : 'not-captured' }));
 
       if (taskItems.length > 0) {
-        sections.push(sceneSnapshotSection(h, 'tasks', t('debugSceneTasks'),
-          taskItems.map((item, index) => sceneValueLine(h, `task-${index}`,
+        sections.push(sceneSnapshotSection(h, 'tasks', t('debugSceneTasks'), [
+          ...taskItems.map((item, index) => sceneValueLine(h, `task-${index}`,
             item.status === 'ok'
               ? `TCB ${item.currentTcbPointer ?? '—'}（${item.note ?? 'CPU0 current-TCB pointer'}）`
               : `未采集：${item.status ?? 'unknown'}`,
@@ -27873,7 +27917,15 @@ window.__ModuleLoader__.load({
               'data-dsh-scene-task': String(index),
               'data-dsh-scene-task-value': item.currentTcbPointer ?? 'not-captured',
             })),
-          { 'data-dsh-scene-tasks': 'available' }));
+          ...excerpt.tasks?.truncated === true
+            ? [sceneValueLine(h, 'tasks-truncated',
+              t('debugSceneTasksTruncated', {
+                total: Number.isInteger(excerpt.tasks.total) ? excerpt.tasks.total : taskItems.length,
+                shown: taskItems.length,
+              }),
+              { 'data-dsh-scene-tasks-truncated': 'true' })]
+            : [],
+        ], { 'data-dsh-scene-tasks': 'available' }));
       }
 
       if (memoryBlocks.length > 0) {
@@ -27998,6 +28050,9 @@ window.__ModuleLoader__.load({
       const experimentExcerpt = record.experimentExcerpt !== null && typeof record.experimentExcerpt === 'object'
         ? record.experimentExcerpt
         : null;
+      // P2：Host 明确说「摘要因 16 KiB 预算未附带」时，缺口文案要说明预算原因，
+      // 不能写成「旧 Host 或非 capture 操作」；仍不伪造任何正文。
+      const excerptOmitted = record.excerptOmitted === true || feedback.excerptOmitted === true;
       const excerptAvailable = snapshotExcerpt?.available === true;
       const excerptState = snapshotExcerpt !== null && snapshotExcerpt.available === false
         ? (typeof snapshotExcerpt.state === 'string' ? snapshotExcerpt.state : 'unavailable')
@@ -28115,26 +28170,34 @@ window.__ModuleLoader__.load({
         const unavailableText = unavailableState === null
           ? null
           : snapshotStateTextOf(unavailableState, excerptReason, t);
+        const omittedGap = excerptOmitted && unavailableState === null;
         if (snapshotKnown || ref !== null) {
           gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'),
-            unavailableState ?? 'not-captured', unavailableText ?? t('debugGapSource')));
+            omittedGap ? 'omitted' : (unavailableState ?? 'not-captured'),
+            omittedGap ? t('debugSceneExcerptOmitted') : (unavailableText ?? t('debugGapSource'))));
         } else {
           gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'), 'unmatched', t('debugGapSourceUnmatched')));
         }
-        const contentGapState = unavailableState !== null
-          ? unavailableState
-          : (snapshotExpiredState !== null ? snapshotExpiredState : (snapshotKnown ? 'not-provided' : 'not-captured'));
-        const contentGapText = contentGapState === 'expired' || contentGapState === 'evicted'
-          ? snapshotStateTextOf(contentGapState, expiredReason, t)
-          : (contentGapState === 'mismatch'
-            ? t('debugSceneSnapshotMismatch')
-            : (snapshotKnown ? t('debugGapVariables') : t('debugGapNoSnapshot')));
+        const contentGapState = omittedGap
+          ? 'omitted'
+          : (unavailableState !== null
+            ? unavailableState
+            : (snapshotExpiredState !== null ? snapshotExpiredState : (snapshotKnown ? 'not-provided' : 'not-captured')));
+        const contentGapText = contentGapState === 'omitted'
+          ? t('debugSceneExcerptOmitted')
+          : (contentGapState === 'expired' || contentGapState === 'evicted'
+            ? snapshotStateTextOf(contentGapState, expiredReason, t)
+            : (contentGapState === 'mismatch'
+              ? t('debugSceneSnapshotMismatch')
+              : (snapshotKnown ? t('debugGapVariables') : t('debugGapNoSnapshot'))));
         gaps.push(sceneGapNode(h, 'variables', t('debugSceneVariables'), contentGapState, contentGapText));
-        const registerGapText = contentGapState === 'expired' || contentGapState === 'evicted'
-          ? snapshotStateTextOf(contentGapState, expiredReason, t)
-          : (contentGapState === 'mismatch'
-            ? t('debugSceneSnapshotMismatch')
-            : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot')));
+        const registerGapText = contentGapState === 'omitted'
+          ? t('debugSceneExcerptOmitted')
+          : (contentGapState === 'expired' || contentGapState === 'evicted'
+            ? snapshotStateTextOf(contentGapState, expiredReason, t)
+            : (contentGapState === 'mismatch'
+              ? t('debugSceneSnapshotMismatch')
+              : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot'))));
         gaps.push(sceneGapNode(h, 'registers', t('debugSceneRegisters'), contentGapState, registerGapText));
       }
       // 位域定义不在 Host 快照里：无论寄存器是否可见都不推断位域，单独如实标注。
@@ -28279,6 +28342,11 @@ window.__ModuleLoader__.load({
       const readingKey = typeof view.readingKey === 'string' ? view.readingKey : null;
       const onOpenEvidence = typeof handlers.onOpenEvidence === 'function' ? handlers.onOpenEvidence : null;
       const onToggleRecord = typeof handlers.onToggleRecord === 'function' ? handlers.onToggleRecord : null;
+      // P2：Host 原总数可能大于窗口拿到的条数（环形/每拍上限/窗口上限）；有省略就明说。
+      const recordsTotal = Number.isInteger(view.recordsTotal)
+        ? Math.max(view.recordsTotal, records.length)
+        : records.length;
+      const recordsTruncated = view.recordsTruncated === true || recordsTotal > records.length;
       return h('section', {
         key: 'debug-records',
         className: 'dsl-debug-records',
@@ -28293,6 +28361,14 @@ window.__ModuleLoader__.load({
             'data-dsh-debug-record-count': String(records.length),
           }, String(records.length)),
         ),
+        recordsTruncated
+          ? h('div', {
+            key: 'truncated',
+            className: 'dsl-debug-records-truncated',
+            'data-dsh-debug-records-truncated': 'true',
+            'data-dsh-debug-records-total': String(recordsTotal),
+          }, t('debugSceneOpsTruncated', { returned: records.length, total: recordsTotal }))
+          : null,
         h('div', { key: 'list', className: 'dsl-debug-records-list' },
           ...records.map((record) => renderDebugRecord(h, record, {
             t,
@@ -29349,7 +29425,8 @@ window.__ModuleLoader__.load({
         : (useSync !== null
           ? useSync(paneDebugModel.subscribe, paneDebugModel.getSnapshot)
           : paneDebugModel.getSnapshot());
-      // 跟着串口会话集合走：开/关 tab 或端点变化时重读一次（发现轮询只读目录，state 按变化/进行中读取）。
+      // 跟着串口会话集合走：开/关 tab 或端点变化时重读一次（发现轮询每拍只读一次
+      // devices.list + 每设备一次 devices.state，有界但不再按设备签名跳读）。
       const paneDebugSessionsKey = logSnapshot.sessions
         .filter(session => session !== null && typeof session === 'object'
           && session.transport === 'serial' && session.terminal !== true)

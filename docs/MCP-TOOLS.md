@@ -771,6 +771,15 @@ SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机�
   项目/设备/会话/代次裁剪并设条目/字节上限，过期/淘汰/未匹配如实返回；窗口只读这些内存副本，
   不新建调试会话、不向目标发命令、窗口侧仍零 `debug.*` 调用，发起/控制/重试只由获授权 Agent
   经 MCP 五工具执行。
+- **S11 返工（v1.3 专家复审，2026-12-19）**：有串口会话且文档可见时，既有 2s 发现轮询每拍读一次
+  `devices.list` + 每台匹配设备各一次 `devices.state`（每拍每设备至多一次，有界；不按设备目录签名
+  跳读），保证两次刷新之间完成的整轮调试（open→capture→复验→close）自动补齐、快照 TTL 到期后
+  过期现场自动撤回；没有新增常驻扫描或计时器，窗口仍零 `debug.*`。`devices.state.recent.debugOperations`
+  保留 Host 原始 `total`/`omitted`/`truncated`（单记录 16 条环形截断同样如实标记），窗口与 UI 显示
+  「最近 N 次/共 M 次」；变量/寄存器/任务/缺失集合的截断与单次响应 16 KiB 预算省略分别给出集合级
+  提示，不把有界摘要当全集。持久归档（`host-audit.json`）按契约只存 `operationId`/`snapshotId` 等
+  白名单引用，正文仍在 Host 快照存储；证据以「重新打开归档 → 按 snapshotId 经 MCP 读回同一正文」
+  核对，不把内存审计替身当持久归档。
 - **S12 嵌套 schema**：`host/mcp-face.js` 在 12,288 B 内补 `items`/`include`（kind/core/names/address/
   length/depth/name/frame）、`filter.contains`、`trigger`、`collect`、`compare` 的 properties/required/
   enum/min/max，并修正 experiment 示例的 `generation` 与 `trigger.contains`；`toolArgumentProblem` 递归

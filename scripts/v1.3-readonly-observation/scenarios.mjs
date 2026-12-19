@@ -292,6 +292,64 @@ const closeFeedbackOf = (operationId, observedAt, overrides = {}) => dbgFeedback
   ...overrides,
 });
 
+/** 快照 TTL 过期的只读摘要形状（与 Host `excerptOfSnapshot` 的 expired 返回同形）。 */
+const expiredExcerptOf = (snapshotId) => ({
+  available: false,
+  snapshotId,
+  state: 'expired',
+  reason: 'snapshot-expired',
+});
+
+/**
+ * 自然发现（P1）的一整轮 TX 调试：open → capture → 复验 → close。
+ * 全部是 Host 已有证据；窗口只通过 `devices.state` 读，不点击、不 force。
+ */
+const discoveryRoundOf = (round, { expired = false } = {}) => {
+  const base = NOW - 6000 + round * 2000;
+  const snapshotId = `snap-nat-${round}`;
+  const open = dbgFeedback({
+    operationId: `op-nat-${round}-open`,
+    observedAt: base,
+    action: 'debug.session.open',
+    phase: 'waiting',
+    coreState: 'running',
+    restore: 'none',
+  });
+  const capture = captureFeedbackOf(`op-nat-${round}-cap`, base + 300, snapshotId);
+  const captureOp = expired
+    ? {
+      ...capture,
+      snapshotState: 'expired',
+      expired: true,
+      expiredReason: 'snapshot-expired',
+      snapshotExcerpt: expiredExcerptOf(snapshotId),
+      result: {
+        ...capture.result,
+        snapshotState: 'expired',
+        expired: true,
+        expiredReason: 'snapshot-expired',
+      },
+    }
+    : capture;
+  const experiment = dbgFeedback({
+    operationId: `op-nat-${round}-exp`,
+    observedAt: base + 600,
+    action: 'debug.experiment',
+    phase: 'completed',
+    coreState: 'running',
+    restore: 'none',
+    experimentExcerpt: experimentExcerptOf(`experiment-nat-${round}`),
+  });
+  const close = closeFeedbackOf(`op-nat-${round}-close`, base + 900);
+  return { open, capture: captureOp, experiment, close, operations: [open, captureOp, experiment, close] };
+};
+
+const discoveryRounds = (options = {}) => {
+  const first = discoveryRoundOf(1, options);
+  const second = discoveryRoundOf(2, options);
+  return { first, second, operations: [...first.operations, ...second.operations] };
+};
+
 const baseScript = (overrides = {}, sessions = SESSIONS) => ({
   'ports.list': () => ok({ ports: PORTS }),
   'sessions.list': () => ok({ sessions, projectKey: 'dsh-io-workbench' }),
@@ -312,9 +370,10 @@ const baseScript = (overrides = {}, sessions = SESSIONS) => ({
 
 /**
  * `stateOf` 额外接受 Host 的有界操作列表（`debugOperations`，新的在前或旧的在前都按
- * 窗口模型的实际读取顺序处理；这里按时间顺序给）。这是 N1 的窗口侧投影形状。
+ * 窗口模型的实际读取顺序处理；这里按时间顺序给）。`meta` 可带 Host 原总数/截断标记
+ * （P2）；缺省时保持旧 Host 形状（不补 total）。
  */
-const stateOf = (device, feedback, operations = null) => ({
+const stateOf = (device, feedback, operations = null, meta = null) => ({
   ...device,
   recent: feedback === null && operations === null
     ? null
@@ -322,7 +381,15 @@ const stateOf = (device, feedback, operations = null) => ({
       feedback,
       evidenceRef: feedback?.evidenceRef ?? null,
       capturedAt: NOW,
-      ...operations === null ? {} : { debugOperations: { operations, truncated: false, limit: 16 } },
+      ...operations === null ? {} : {
+        debugOperations: {
+          operations,
+          truncated: meta?.truncated === true || (Number.isInteger(meta?.total) && meta.total > operations.length),
+          limit: Number.isInteger(meta?.limit) ? meta.limit : 16,
+          ...Number.isInteger(meta?.total) ? { total: meta.total } : {},
+          ...Number.isInteger(meta?.omitted) ? { omitted: meta.omitted } : {},
+        },
+      },
     },
 });
 
@@ -415,6 +482,14 @@ const PROBE = `(() => {
             abnormal: scene.querySelector('[data-dsh-scene-experiment-abnormal]')?.getAttribute('data-dsh-scene-experiment-abnormal') ?? null,
             sampleRef: scene.querySelector('[data-dsh-scene-experiment-sample-ref]')?.getAttribute('data-dsh-scene-experiment-sample-ref') ?? null,
           },
+          // P2：集合级截断与预算省略的 DOM 证据（有就取原文）。
+          truncated: {
+            variables: scene.querySelector('[data-dsh-scene-variables-truncated]') !== null,
+            registers: scene.querySelector('[data-dsh-scene-registers-truncated]') !== null,
+            tasks: scene.querySelector('[data-dsh-scene-tasks-truncated]') !== null,
+            missing: scene.querySelector('[data-dsh-scene-missing-truncated]') !== null,
+          },
+          excerptOmitted: Object.values(gaps).some((gap) => gap?.state === 'omitted'),
         },
         buttons: Array.from(scene.querySelectorAll('button')).map((b) => ({
           text: clip(b.innerText, 80),
@@ -443,6 +518,10 @@ const PROBE = `(() => {
       recordsCount: paneRecords.length,
       recordsOpen: paneRecords.filter((r) => r.open === true).length,
       recordKeys: paneRecords.map((r) => r.getAttribute('data-dsh-debug-record-key')),
+      recordsTruncated: (() => {
+        const note = node.querySelector('[data-dsh-debug-records-truncated]');
+        return note ? clip(note.innerText, 240) : null;
+      })(),
       logHeight: log ? Math.round(log.getBoundingClientRect().height) : null,
       logLines: node.querySelectorAll('[data-dsl-line]').length,
       presence: (() => {
@@ -770,5 +849,93 @@ export const SCENARIOS = [
     ],
     expect: ['恢复未确认：局部提示「恢复未确认」+ 记录现场 restore=unverified/core=unknown', '不显示已停止/无恢复按钮'],
     measure: ['[data-dsh-debug-records]', '[data-dsh-debug-hint]'],
+  },
+  {
+    // P1 专家复审返工：首读为空 + 设备目录签名恒定；两轮完整 TX 在两次刷新之间独立完成。
+    // 窗口不点击、不 force、不重挂载，只靠既有 2s 只读发现轮询自动补齐。
+    id: 'V13-S5-NATURAL-DISCOVERY',
+    page: 'v1.3-readonly',
+    state: 'S5-自然发现-两轮TX自动补齐',
+    viewport: '1440x900',
+    needs: 'scripted',
+    sessions: SESSIONS,
+    script: (() => {
+      const { first, second, operations } = discoveryRounds();
+      let startedAt = null;
+      let txStateCalls = 0;
+      return deviceScript([TX_DEVICE, RX_DEVICE], {
+        'dev-lora-tx': () => {
+          txStateCalls += 1;
+          if (startedAt === null) startedAt = Date.now();
+          // 首读为空：窗口打开时 Host 还没有任何调试操作。
+          if (txStateCalls === 1) return stateOf(TX_DEVICE, null, null);
+          const elapsed = Date.now() - startedAt;
+          // 设备目录（devices.list）每拍都相同，签名恒定；轮次按时间在两次刷新之间完成。
+          if (elapsed < 2_200) return stateOf(TX_DEVICE, first.close, first.operations, { total: 4 });
+          return stateOf(TX_DEVICE, second.close, operations, { total: 8 });
+        },
+        'dev-lora-rx': stateOf(RX_DEVICE, deviceFeedback),
+      });
+    })(),
+    streams: (id) => [streamSnapshot(SESSIONS.find((row) => row.id === id) ?? SESSIONS[0])],
+    steps: [
+      ...splitSteps,
+      wait(9_600),
+      hostCalls(),
+      probeStep,
+      // 展开只读现场：只改本地阅读键，不产生任何 Host 调用。
+      click('[data-dsh-debug-record-key="op:op-nat-1-cap"] > summary'),
+      wait(400),
+      hostCalls(),
+      probeStep,
+    ],
+    expect: [
+      '首读为空、设备签名恒定；不点击/不 force/不重挂载，两轮 TX（open→capture→复验→close）自动补齐且去重',
+      '发送端两轮记录齐全、接收端 0 条不串台；展开旧现场零新增 Host 调用；窗口 debug.* 调用为 0',
+    ],
+    measure: ['[data-dsh-debug-records]', '[data-dsl-log-session="s1"]'],
+  },
+  {
+    // P1 专家复审返工：快照 TTL 到期后，既有轮询自动把旧现场撤回（不继续显示旧值）。
+    id: 'V13-S5-NATURAL-TTL-WITHDRAW',
+    page: 'v1.3-readonly',
+    state: 'S5-自然发现-TTL过期撤回',
+    viewport: '1440x900',
+    needs: 'scripted',
+    sessions: SESSIONS,
+    script: (() => {
+      const live = discoveryRounds();
+      const expired = discoveryRounds({ expired: true });
+      let startedAt = null;
+      let txStateCalls = 0;
+      return deviceScript([TX_DEVICE], {
+        'dev-lora-tx': () => {
+          txStateCalls += 1;
+          if (startedAt === null) startedAt = Date.now();
+          if (txStateCalls === 1) return stateOf(TX_DEVICE, null, null);
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 2_200) return stateOf(TX_DEVICE, live.first.close, live.first.operations, { total: 4 });
+          if (elapsed < 4_400) return stateOf(TX_DEVICE, live.second.close, live.operations, { total: 8 });
+          // TTL 到期（模拟 Host 的快照过期裁决）：同一批 operationId 仍列出，摘要如实变 expired。
+          return stateOf(TX_DEVICE, expired.second.close, expired.operations, { total: 8 });
+        },
+      }, [SESSIONS[0]]);
+    })(),
+    streams: (id) => (id === 's1' ? [streamSnapshot(SESSIONS[0])] : []),
+    steps: [
+      ...openSingle,
+      wait(9_600),
+      hostCalls(),
+      probeStep,
+      click('[data-dsh-debug-record-key="op:op-nat-1-cap"] > summary'),
+      wait(400),
+      hostCalls(),
+      probeStep,
+    ],
+    expect: [
+      'TTL 到期后过期现场自动撤回：寄存器/变量不再显示旧值，缺口如实标「已过期」',
+      '记录仍保留（同一 operationId 未去重丢失），展开零新增 Host 调用，窗口 debug.* 调用为 0',
+    ],
+    measure: ['[data-dsh-debug-records]', '[data-dsl-log-session="s1"]'],
   },
 ];

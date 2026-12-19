@@ -3,10 +3,10 @@
 # 窗口侧代码指 client-src/、client.js、shell/、app/；Host 五工具本身仍在 host/（授权 Agent 入口，不在窗口面）。
 
 ## 1. 窗口模型的 Host 读调用（PaneDebugStatusModel）
-749:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
-793:          stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
-1030:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
-1060:            stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId: selected.deviceId });
+735:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+767:          stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
+1034:        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+1064:            stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId: selected.deviceId });
 
 DEVICE_READ_ACTION_NAMES 定义：
 14:export const DEVICE_READ_ACTION_NAMES = Object.freeze({
@@ -43,6 +43,8 @@ V13-S3-NEW-EVENT debug.*= 0
 V13-S4-STOPPING debug.*= 0
 V13-S4-CLEANUP-COMPLETE debug.*= 0
 V13-S4-RESTORE-UNVERIFIED debug.*= 0
+V13-S5-NATURAL-DISCOVERY debug.*= 0
+V13-S5-NATURAL-TTL-WITHDRAW debug.*= 0
 
 ## 6. client.js（构建产物）：debug.session 只出现在只读判定比较与注释，不是动作调用
 5 处 `debug.session`：2 处 `action ===/!== 'debug.session.close'` 只读判定、3 处注释（含 `debug.sessionId`）。

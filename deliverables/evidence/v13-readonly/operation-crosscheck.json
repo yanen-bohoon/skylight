@@ -78,7 +78,59 @@
       "op-cross-cap",
       "op-cross-open"
     ],
-    "excerptBytes": 1857
+    "excerptBytes": 1875
+  },
+  "archive": {
+    "file": "host-audit.json",
+    "reopened": true,
+    "persistedEntries": 4,
+    "captureEntry": {
+      "action": "debug.control",
+      "outcome": "succeeded",
+      "operationId": "op-cross-cap",
+      "snapshotId": "snap-1",
+      "core": 0,
+      "stage": "complete"
+    },
+    "closeEntry": {
+      "action": "debug.session",
+      "outcome": "succeeded",
+      "operationId": "op-cross-close"
+    },
+    "sameSnapshotAsWindow": true,
+    "archiveStoresReferenceOnly": true,
+    "bodyLocation": "Host snapshot store (in-memory, bounded by snapshot TTL/count limits); the archive stores only whitelisted metadata (snapshotId/operationId/core/stage/grantId...)",
+    "resolvedByArchivedSnapshotId": {
+      "inspectOk": true,
+      "registers": {
+        "pc": "0x42015a2b",
+        "ps": "0x00060920",
+        "a1": "0x3fcdb1a0"
+      },
+      "variable": "0x3fcdb1a0",
+      "sameAsWindow": true
+    }
+  },
+  "truncation": {
+    "operationCount": 17,
+    "returned": 16,
+    "limit": 16,
+    "truncated": true,
+    "omittedByRing": 1,
+    "oldestDropped": true,
+    "budgetOmittedOperations": 8,
+    "includedExcerptBytes": 14797,
+    "budgetLimitBytes": 16384,
+    "budgetWithinLimit": true,
+    "omittedRecordsKeepMetadata": true,
+    "window": {
+      "records": 16,
+      "recordsTotal": 17,
+      "recordsTruncated": true,
+      "note": "17",
+      "omittedGapState": "omitted",
+      "zeroDebugCalls": true
+    }
   },
   "identifiers": {
     "capture": {
@@ -129,7 +181,8 @@
         "ui": "resumed"
       },
       "auditOutcome": "succeeded",
-      "auditClientKind": "mcp"
+      "auditClientKind": null,
+      "auditPersisted": true
     },
     "close": {
       "operationId": {

@@ -967,10 +967,18 @@ export function createDebugToolService({
       detail: { ...(isPlainObject(detail) ? detail : {}), observedAt: at },
     };
     if (id !== null && previous !== null && previous.key === key) {
+      // 同一 operationId 的阶段推进合并为一条：原总数不变（它一直只算一次操作）。
       record.operationLog[record.operationLog.length - 1] = entry;
     } else {
+      // P2：环形上限会挤掉最旧条目；`operationTotal` 记「曾经记录过的操作总数」，
+      // 让只读投影能如实返回 total/truncated，而不是把截断后的 16 条当成全集。
+      const retained = record.operationLog.length;
+      record.operationTotal = (Number.isInteger(record.operationTotal) ? record.operationTotal : retained) + 1;
       record.operationLog.push(entry);
-      while (record.operationLog.length > SHELL_OPERATION_LIMIT) record.operationLog.shift();
+      while (record.operationLog.length > SHELL_OPERATION_LIMIT) {
+        record.operationLog.shift();
+        record.operationDropped = (Number.isInteger(record.operationDropped) ? record.operationDropped : 0) + 1;
+      }
     }
     return entry;
   }
@@ -5226,6 +5234,8 @@ export function createDebugToolService({
       tasks: {
         captured: taskSource.length > 0,
         total: taskSource.length,
+        // 集合级截断标记：窗口必须能说清「只显示了前 N 个任务」。
+        truncated: taskSource.length > taskItems.length,
         reason: taskSource.length === 0
           ? (snapshot.elf === null || snapshot.elf === undefined ? 'elf-not-captured' : 'not-requested')
           : null,
@@ -5407,9 +5417,13 @@ export function createDebugToolService({
     const records = [...sessions.values(), ...closedSessions.values()]
       .filter((record) => record.projectKey === projectKey && record.deviceId === deviceId)
       .sort((left, right) => (right.lastAt ?? right.openedAt) - (left.lastAt ?? left.openedAt));
-    const total = records.reduce((sum, record) => (
-      sum + (Array.isArray(record.operationLog) ? record.operationLog.length : 0)
-    ), 0);
+    // P2：`operationTotal` 包含已被环形上限挤掉的旧操作（旧记录没有该字段时按
+    // 「当前日志条数 + 已挤掉条数」回退），所以 total 永远是原始操作数，不是截断后的条数。
+    const total = records.reduce((sum, record) => {
+      const log = Array.isArray(record.operationLog) ? record.operationLog : [];
+      const dropped = Number.isInteger(record.operationDropped) ? record.operationDropped : 0;
+      return sum + (Number.isInteger(record.operationTotal) ? record.operationTotal : log.length + dropped);
+    }, 0);
     const operations = [];
     let excerptBytes = 0;
     for (const record of records) {
@@ -5433,6 +5447,7 @@ export function createDebugToolService({
     return Object.freeze({
       operations: Object.freeze(operations),
       truncated: total > operations.length,
+      omitted: Math.max(0, total - operations.length),
       limit: max,
       total,
     });

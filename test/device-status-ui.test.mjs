@@ -367,7 +367,7 @@ test('pane debug: 反馈按会话端点绑定，接收端不串台、不按当�
   model.dispose();
 });
 
-test('pane debug: 空闲保留只读发现轮询，但只读目录；状态只在变化/调试中读取', async () => {
+test('pane debug: 空闲保留只读发现轮询，但每拍只读一次目录+一次状态（有界更新）', async () => {
   let active = false;
   let occupancy = 'idle';
   const timers = [];
@@ -410,32 +410,31 @@ test('pane debug: 空闲保留只读发现轮询，但只读目录；状态只�
   assert.equal(timers[0].ms, DEVICE_STATUS_POLL_MS);
   assert.deepEqual(calls.map((call) => call.action), ['devices.list', 'devices.state']);
 
-  // 一拍空闲轮询：只读目录，设备投影没变就不重复读 state。
+  // 一拍空闲轮询：目录仍读一次，状态也必须读一次——P1 不能再按设备目录签名跳读，
+  // 否则两次刷新之间完成的整轮调试会漏报、快照 TTL 过期也不会撤回。
   timers[0].callback();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.map((call) => call.action), ['devices.list', 'devices.state', 'devices.list']);
+  assert.deepEqual(calls.map((call) => call.action), ['devices.list', 'devices.state', 'devices.list', 'devices.state']);
   assert.deepEqual(calls.filter((call) => /logs|raw|snapshot|serial\.read/.test(call.action)), []);
+  assert.equal(calls.filter((call) => call.action === 'devices.state').length, 2, '每拍每设备至多一次 state');
 
-  // 手动刷新（点刷新/展开证据）用 force 显式重读状态。
+  // 手动刷新（点刷新/展开证据）同样只读同一对入口。
   await model.refresh({ force: true });
-  assert.equal(calls.at(-1).action, 'devices.state', 'force 刷新必须重读状态');
+  assert.equal(calls.at(-1).action, 'devices.state', '显式刷新读状态');
+  assert.equal(calls.filter((call) => call.action === 'devices.state').length, 3, '显式刷新不放大 state 读取');
 
-  // 调试进行中：每拍都读 state（跟随进度/失效时间）；调试投影变化由 Host 的 axes 带动。
+  // 调试进行中：每拍都读 state（跟随进度/失效时间）。
   active = true;
   occupancy = 'busy';
   timers[0].callback();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.map((call) => call.action), [
-    'devices.list', 'devices.state', 'devices.list',
-    'devices.list', 'devices.state',
-    'devices.list', 'devices.state',
-  ]);
   assert.equal(model.getSnapshot().bySession.s1.active, true);
   timers[0].callback();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls.at(-1).action, 'devices.state', '调试进行中持续读状态');
+  assert.equal(calls.filter((call) => call.action === 'devices.state').length, 5, '每拍一次、无额外扫描');
 
-  // 解除：Host 的 axes 变化（occupancy 回 idle）带出一次 state 读取并清掉提示。
+  // 解除：Host 的反馈变回普通设备输出，下一拍清掉提示。
   active = false;
   occupancy = 'idle';
   timers[0].callback();
@@ -462,7 +461,7 @@ test('pane debug: 空闲保留只读发现轮询，但只读目录；状态只�
   idle.dispose();
 });
 
-test('pane debug: 轴时间戳随 now 刷新但值不变时不重复读 state；列表失败保留只读重试', async () => {
+test('pane debug: 轴时间戳变化不影响每拍有界 state 读取；列表失败保留只读重试', async () => {
   let tick = 0;
   let failing = false;
   let active = false;
@@ -505,10 +504,12 @@ test('pane debug: 轴时间戳随 now 刷新但值不变时不重复读 state；
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, ['devices.list', 'devices.state']);
 
-  // Host 在轴 TTL 过期后按 now 重算 observedAt/validUntil；值/原因没变就不该重复读 state。
+  // Host 在轴 TTL 过期后会按 now 重算 observedAt/validUntil；P1 的有界更新要求
+  // 每拍仍读一次 state——设备目录时间戳变化与否都不能成为跳读依据。
   timers[0].callback();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls, ['devices.list', 'devices.state', 'devices.list']);
+  assert.deepEqual(calls, ['devices.list', 'devices.state', 'devices.list', 'devices.state']);
+  assert.equal(calls.filter((action) => action === 'devices.state').length, 2, '每拍一次 state，无额外扫描');
 
   // 列表读取失败：如实 unavailable（不伪造视图），但保留发现轮询以便恢复。
   failing = true;

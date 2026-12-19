@@ -1061,7 +1061,8 @@ function SerialLogPanel(props) {
     : (useSync !== null
       ? useSync(paneDebugModel.subscribe, paneDebugModel.getSnapshot)
       : paneDebugModel.getSnapshot());
-  // 跟着串口会话集合走：开/关 tab 或端点变化时重读一次（发现轮询只读目录，state 按变化/进行中读取）。
+  // 跟着串口会话集合走：开/关 tab 或端点变化时重读一次（发现轮询每拍只读一次
+  // devices.list + 每设备一次 devices.state，有界但不再按设备签名跳读）。
   const paneDebugSessionsKey = logSnapshot.sessions
     .filter(session => session !== null && typeof session === 'object'
       && session.transport === 'serial' && session.terminal !== true)

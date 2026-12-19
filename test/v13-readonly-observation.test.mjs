@@ -334,6 +334,122 @@ test('v1.3 记录模型：重复采样合并、按 operationId 更新、关闭�
   const kept = model.getSnapshot().bySession.s1.records.find((record) => record.operationId === 'op-old-cap-01');
   assert.equal(kept.snapshotExcerpt.available, true, '摘要缺失时保留已观测现场');
 
+  // P1（专家复审返工）：首读为空、设备目录签名恒定；两次刷新之间独立完成一整轮 TX
+  // （open → capture → 复验 → close），连续两轮，全程不 force、不点击、不重挂载。
+  const naturalOpen = (n) => captureFeedback({
+    operationId: `op-nat-open-${n}`,
+    observedAt: T0 + 10_000 + n * 1000,
+    action: 'debug.session.open',
+    phase: 'waiting',
+    snapshotId: null,
+    snapshotState: 'none',
+    evidenceRef: { kind: 'operation', operationId: `op-nat-open-${n}`, sessionId: 'dbg-1', observedAt: T0 + 10_000 + n * 1000 },
+  });
+  const naturalCapture = (n) => captureFeedback({
+    operationId: `op-nat-cap-${n}`,
+    observedAt: T0 + 10_300 + n * 1000,
+    snapshotId: `snap-nat-${n}`,
+    snapshotExcerpt: snapshotExcerptFixture(`snap-nat-${n}`),
+    evidenceRef: { kind: 'snapshot', snapshotId: `snap-nat-${n}`, sessionId: 'dbg-1', operationId: `op-nat-cap-${n}`, observedAt: T0 + 10_300 + n * 1000, expiresAt: T0 + 610_300, expired: false },
+  });
+  const naturalExperiment = (n) => captureFeedback({
+    operationId: `op-nat-exp-${n}`,
+    observedAt: T0 + 10_600 + n * 1000,
+    action: 'debug.experiment',
+    phase: 'completed',
+    snapshotId: null,
+    snapshotState: 'none',
+    experimentExcerpt: { available: true, experimentId: `experiment-nat-${n}`, state: 'completed', verdict: 'pass', pass: true },
+    evidenceRef: { kind: 'operation', operationId: `op-nat-exp-${n}`, sessionId: 'dbg-1', observedAt: T0 + 10_600 + n * 1000 },
+  });
+  const naturalClose = (n) => closeFeedback({
+    operationId: `op-nat-close-${n}`,
+    observedAt: T0 + 10_900 + n * 1000,
+  });
+  const expiredOperations = (list) => list.map((operation) => (
+    operation.snapshotId === null ? operation : {
+      ...operation,
+      snapshotState: 'expired',
+      expired: true,
+      expiredReason: 'snapshot-expired',
+      snapshotExcerpt: { available: false, snapshotId: operation.snapshotId, state: 'expired', reason: 'snapshot-expired' },
+    }
+  ));
+  const roundOne = [naturalOpen(1), naturalCapture(1), naturalExperiment(1), naturalClose(1)];
+  const roundTwo = [naturalOpen(2), naturalCapture(2), naturalExperiment(2), naturalClose(2)];
+  const naturalCalls = [];
+  let naturalPhase = 0;
+  let naturalStateReads = 0;
+  const naturalRpc = async (action, params) => {
+    naturalCalls.push({ action, params });
+    if (action === 'devices.list') return { ok: true, value: { devices: [TX_DEVICE] } };
+    if (action !== 'devices.state') return { ok: false, error: { code: 'x', message: action } };
+    naturalStateReads += 1;
+    if (naturalPhase === 0) return { ok: true, value: { deviceId: 'dev-tx', recent: null } };
+    const live = naturalPhase === 1 ? roundOne : [...roundOne, ...roundTwo];
+    const listed = naturalPhase === 3 ? expiredOperations(live) : live;
+    const feedback = naturalPhase === 1 ? naturalClose(1) : naturalClose(2);
+    return {
+      ok: true,
+      value: {
+        deviceId: 'dev-tx',
+        recent: {
+          feedback,
+          evidenceRef: feedback.evidenceRef,
+          capturedAt: T0,
+          debugOperations: { operations: listed, total: live.length, truncated: false, limit: 16 },
+        },
+      },
+    };
+  };
+  const naturalModel = new PaneDebugStatusModel({
+    rpc: naturalRpc,
+    getSessions: () => [S1],
+    now: () => T0,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+  });
+  await naturalModel.refresh();
+  assert.equal(naturalStateReads, 1);
+  assert.equal(naturalModel.getSnapshot().bySession.s1.records.length, 0, '首读为空');
+  naturalPhase = 1;
+  await naturalModel.refresh();
+  assert.equal(naturalStateReads, 2, '设备签名未变也必须读 devices.state（P1：不得跳读）');
+  assert.deepEqual(
+    naturalModel.getSnapshot().bySession.s1.records.map((record) => record.operationId),
+    ['op-nat-open-1', 'op-nat-cap-1', 'op-nat-exp-1', 'op-nat-close-1'],
+    '两次刷新之间完成的一整轮 TX 自动补齐',
+  );
+  assert.equal(naturalModel.getSnapshot().bySession.s1.active, false, '轮次以 close 结束：标题行不显示调试中');
+  assert.equal(naturalModel.getSnapshot().bySession.s1.records[3].stop.state, 'cleanup-complete', '对话停止结果来自 Host close 反馈');
+  await naturalModel.refresh();
+  assert.equal(naturalModel.getSnapshot().bySession.s1.records.length, 4, '重复轮询按 operationId 去重');
+  naturalPhase = 2;
+  await naturalModel.refresh();
+  assert.equal(naturalModel.getSnapshot().bySession.s1.records.length, 8, '第二轮 TX 同样自动补齐');
+  const captureOne = naturalModel.getSnapshot().bySession.s1.records.find((record) => record.operationId === 'op-nat-cap-1');
+  assert.equal(captureOne.snapshotExcerpt.available, true, '轮询间完成的 capture 带现场摘要');
+  assert.equal(captureOne.snapshotExcerpt.registers.items.find((item) => item.name === 'pc').value, '0x42015a2b');
+  naturalPhase = 3;
+  await naturalModel.refresh();
+  const expiredView = naturalModel.getSnapshot().bySession.s1;
+  assert.equal(expiredView.records.length, 8, 'TTL 更新只改摘要，不丢记录');
+  const expiredCapture = expiredView.records.find((record) => record.operationId === 'op-nat-cap-1');
+  assert.equal(expiredCapture.snapshotExcerpt.available, false, '过期现场自动撤回正文');
+  assert.equal(expiredCapture.snapshotExcerpt.state, 'expired');
+  const expiredTree = renderPaneDebugRecords(h, expiredView, { t: translateZh });
+  const expiredScene = findAll(expiredTree, (node) => node?.props?.['data-dsh-debug-scene-operation-id'] === 'op-nat-cap-1')[0];
+  assert.equal(gapNode(expiredScene, 'registers').props['data-dsh-scene-gap-state'], 'expired');
+  assert.equal(gapNode(expiredScene, 'variables').props['data-dsh-scene-gap-state'], 'expired');
+  assert.equal(/0x[0-9a-f]{4,}/i.test(flattenText(expiredScene)), false, '过期后不再显示旧寄存器值');
+  const beforeToggle = naturalCalls.length;
+  naturalModel.toggleReadingRecord('s1', 'op:op-nat-cap-1', true);
+  assert.equal(naturalCalls.length, beforeToggle, '展开旧现场零 Host 请求');
+  for (const call of naturalCalls) {
+    assert.ok(call.action === 'devices.list' || call.action === 'devices.state', `意外调用 ${call.action}`);
+  }
+  naturalModel.dispose();
+
   // 全程只有只读设备投影调用，零 debug.* / 写动作。
   for (const call of calls) {
     assert.ok(call.action === 'devices.list' || call.action === 'devices.state', `意外调用 ${call.action}`);
@@ -528,6 +644,49 @@ test('v1.3 只读现场：可用字段如实展示，源码/变量/寄存器/位
   assert.equal(sceneField(excerptScene, 'stop-reason').props.children[1].props['data-dsh-scene-stop-reason'], 'captured');
   assert.ok(flattenText(excerptScene).includes('capture'), '停止原因来自 Host 已有停止事件');
   assert.equal(findAll(excerptTree, (node) => node.type === 'button').length, 0, '有摘要也不出现人工调试按钮');
+
+  // P2：集合级截断标签必须完整——变量/寄存器/任务/缺失各自写明「共 N、只显示前 M」。
+  const truncatedView = recordView(captureFeedback({
+    snapshotExcerpt: snapshotExcerptFixture('snap-trunc', {
+      variables: {
+        captured: true,
+        total: 12,
+        truncated: true,
+        reason: null,
+        items: [{ status: 'ok', name: 'rx_count', frame: 0, address: '0x3fcdb1a0', size: 4, value: '0x2a', symbolMatch: null }],
+      },
+      registers: {
+        captured: true,
+        total: 40,
+        truncated: true,
+        reason: null,
+        items: [{ name: 'pc', value: '0x42015a2b' }],
+      },
+      tasks: {
+        captured: true,
+        total: 5,
+        truncated: true,
+        reason: null,
+        items: [{ status: 'ok', currentTcbPointer: '0x3fcdb120', symbolMatch: null, note: null }],
+      },
+      missing: [{ kind: 'register', name: 'a2', reason: 'not-requested' }],
+      missingTotal: 20,
+    }),
+  }));
+  const truncatedScene = findAll(renderPaneDebugRecords(h, truncatedView, { t: translateZh }),
+    (node) => node?.props?.['data-dsh-debug-scene'] === 'true')[0];
+  assert.ok(findAll(truncatedScene, (node) => node?.props?.['data-dsh-scene-variables-truncated'] === 'true').length > 0,
+    '变量集合截断要有提示');
+  assert.ok(findAll(truncatedScene, (node) => node?.props?.['data-dsh-scene-registers-truncated'] === 'true').length > 0,
+    '寄存器集合截断要有提示');
+  assert.ok(findAll(truncatedScene, (node) => node?.props?.['data-dsh-scene-tasks-truncated'] === 'true').length > 0,
+    '任务集合截断要有提示');
+  assert.ok(findAll(truncatedScene, (node) => node?.props?.['data-dsh-scene-missing-truncated'] === 'true').length > 0,
+    '缺失项集合截断要有提示');
+  const truncatedText = flattenText(truncatedScene);
+  for (const needle of ['共 12 个变量', '共 40 个寄存器', '共 5 个任务', '共 20 项缺失']) {
+    assert.ok(truncatedText.includes(needle), `集合级省略文案缺「${needle}」`);
+  }
 
   // 摘要明确 expired/evicted 时保留缺口文案，不把旧值冒充当前。
   const expiredView = recordView(captureFeedback({
@@ -877,6 +1036,27 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     assert.equal(captureRecord.snapshotExcerpt.available, true);
     assert.equal(calls.some((call) => call.action.startsWith('debug.')), false, '窗口模型零 debug.* 调用');
 
+    // P2：再补 14 次 capture，让同一调试会话共有 17 次操作（open + 16 capture + close
+    // 中环形只留最近 16 次），同时让快照摘要总量超过单次响应 16 KiB 预算。
+    // 每次 capture 取 8 个寄存器 + 内存 + 栈，摘要体量与真实 v1.3 投影同阶。
+    const bulkInclude = [
+      { kind: 'registers', names: ['pc', 'ps', 'a1', 'a0', 'a15', 'epc1', 'exccause', 'excvaddr'] },
+      { kind: 'memory', address: '0x3fcdb1a0', length: 16 },
+      { kind: 'stack', depth: 4 },
+    ];
+    for (let index = 1; index <= 14; index += 1) {
+      const extra = await dispatch('debug.control', {
+        action: 'capture',
+        sessionId,
+        generation,
+        requestId: `agent-cap-bulk-${index}`,
+        core: 0,
+        include: bulkInclude,
+        grantRef: grant.id,
+      }, { operationId: `op-agent-bulk-${index}` });
+      assert.equal(extra.ok, true, JSON.stringify(extra));
+    }
+
     const closed = await dispatch('debug.session', { action: 'close', sessionId, generation }, { operationId: 'op-agent-close' });
     assert.equal(closed.ok, true, JSON.stringify(closed));
     const afterClose = await harness.callShell('devices.state', { deviceId: DEVICE });
@@ -897,6 +1077,66 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     assert.equal(findAll(s3Scene, (node) => node?.props?.['data-dsh-scene-gap'] === 'registers').length, 0, 'S3 不再显示寄存器缺口');
     assert.equal(calls.some((call) => call.action.startsWith('debug.')), false, '窗口模型零 debug.* 调用');
     model.dispose();
+
+    // P2：17 次操作 + 超 16 KiB 摘要预算——Host 必须保留原总数/truncated 标记，
+    // 壳投影不能丢 total；窗口/UI 显示集合级省略，不把截断后的 16 条当全集。
+    const truncState = await harness.callShell('devices.state', { deviceId: DEVICE });
+    const projectedOps = truncState.value.recent.debugOperations;
+    assert.equal(truncState.ok, true, JSON.stringify(truncState));
+    assert.equal(projectedOps.total, 17, 'Host 保留原操作总数（open + 16 capture + close - 环形其它）');
+    assert.equal(projectedOps.operations.length, 16, '环形只返回最近 16 条');
+    assert.equal(projectedOps.truncated, true, '单记录环形截断后 truncated 必须为 true');
+    assert.equal(projectedOps.omitted, 1);
+    assert.equal(projectedOps.operations.some((operation) => operation.operationId === 'op-agent-open'), false,
+      '最旧的一条已被环形挤掉');
+    assert.equal(projectedOps.operations.some((operation) => operation.operationId === 'op-agent-close'), true);
+    const omittedOps = projectedOps.operations.filter((operation) => operation.excerptOmitted === true);
+    assert.ok(omittedOps.length >= 1, '超 16 KiB 预算的旧操作只留元数据');
+    assert.ok(omittedOps.every((operation) => operation.snapshotExcerpt === null && typeof operation.operationId === 'string'
+      && typeof operation.snapshotId === 'string'), '预算省略仍保留 operationId/snapshotId 元数据');
+    const includedExcerptBytes = projectedOps.operations.reduce((sum, operation) => (
+      sum + (Number.isFinite(operation.snapshotExcerpt?.sizeBytes) ? operation.snapshotExcerpt.sizeBytes : 0)
+    ), 0);
+    assert.ok(includedExcerptBytes <= 16 * 1024, `随响应附带的摘要总量 ${includedExcerptBytes}B 不得超过 16 KiB`);
+
+    // 新开窗口（模拟事后重开）只能拿到 16 条，但必须知道 Host 原始总数是 17。
+    const reopenedCalls = [];
+    const reopened = new PaneDebugStatusModel({
+      rpc: async (action, params) => {
+        reopenedCalls.push({ action, params });
+        if (action === 'devices.list') {
+          return { ok: true, value: { devices: devices.listDevices({ scope: { level: 'global' }, now: T0 }).devices } };
+        }
+        if (action === 'devices.state') return harness.callShell(action, params);
+        return { ok: false, error: { code: 'x', message: action } };
+      },
+      getSessions: () => [{
+        id: 's1', transport: 'serial', terminal: false, path: 'COM18', stableId: 'PNP-TX',
+      }],
+      now: () => T0,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+    });
+    await reopened.refresh();
+    const truncView = reopened.getSnapshot().bySession.s1;
+    assert.equal(truncView.records.length, 16);
+    assert.equal(truncView.recordsTotal, 17);
+    assert.equal(truncView.recordsTruncated, true);
+    assert.equal(truncView.records.some((record) => record.operationId === 'op-agent-open'), false);
+    const truncTree = renderPaneDebugRecords(h, truncView, { t: translateZh, onToggleRecord: () => {} });
+    const truncNote = findAll(truncTree, (node) => node?.props?.['data-dsh-debug-records-truncated'] === 'true')[0];
+    assert.ok(truncNote, 'UI 必须有集合级省略提示');
+    assert.ok(flattenText(truncNote).includes('17'), '省略提示写明 Host 原总数');
+    const omittedRecord = truncView.records.find((record) => record.excerptOmitted === true);
+    assert.ok(omittedRecord, '窗口保留预算省略记录（含元数据）');
+    assert.equal(omittedRecord.snapshotExcerpt, null);
+    const omittedScene = findAll(truncTree, (node) => node?.props?.['data-dsh-debug-scene-operation-id'] === omittedRecord.operationId)[0];
+    assert.ok(omittedScene, '省略记录仍可展开');
+    const omittedGap = findAll(omittedScene, (node) => node?.props?.['data-dsh-scene-gap'] === 'variables')[0];
+    assert.equal(omittedGap?.props?.['data-dsh-scene-gap-state'], 'omitted', '预算省略显示专门文案而不是笼统缺口');
+    assert.ok(flattenText(omittedScene).includes('16 KiB'), '预算省略文案写明 16 KiB');
+    assert.equal(reopenedCalls.some((call) => call.action.startsWith('debug.')), false, '窗口模型零 debug.* 调用');
+    reopened.dispose();
     await debugTools.dispose();
   } finally {
     await debugTools.dispose().catch(() => {});

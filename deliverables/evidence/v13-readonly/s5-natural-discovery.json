@@ -1,0 +1,320 @@
+{
+  "scenario": [
+    "V13-S5-NATURAL-DISCOVERY",
+    "V13-S5-NATURAL-TTL-WITHDRAW"
+  ],
+  "screenshots": [
+    "V13-S5-NATURAL-DISCOVERY-v1.3-readonly-S5-自然发现-两轮TX自动补齐-1440x900.png",
+    "V13-S5-NATURAL-TTL-WITHDRAW-v1.3-readonly-S5-自然发现-TTL过期撤回-1440x900.png"
+  ],
+  "discovery": {
+    "hostCallSnapshots": [
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state"
+      ],
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "devices.state"
+      ]
+    ],
+    "callsBeforeAfterExpandSame": true,
+    "debugCalls": [],
+    "rounds": [
+      {
+        "round": 1,
+        "keys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close"
+        ],
+        "complete": true
+      },
+      {
+        "round": 2,
+        "keys": [
+          "op:op-nat-2-open",
+          "op:op-nat-2-cap",
+          "op:op-nat-2-exp",
+          "op:op-nat-2-close"
+        ],
+        "complete": true
+      }
+    ],
+    "panes": [
+      {
+        "id": "devices",
+        "records": 0,
+        "recordsOpen": 0,
+        "recordKeys": [],
+        "recordsTruncated": null,
+        "hint": null,
+        "logHeight": null
+      },
+      {
+        "id": "s1",
+        "records": 8,
+        "recordsOpen": 0,
+        "recordKeys": [
+          "op:op-nat-1-open",
+          "op:op-nat-1-cap",
+          "op:op-nat-1-exp",
+          "op:op-nat-1-close",
+          "op:op-nat-2-open",
+          "op:op-nat-2-cap",
+          "op:op-nat-2-exp",
+          "op:op-nat-2-close"
+        ],
+        "recordsTruncated": null,
+        "hint": null,
+        "logHeight": 496
+      },
+      {
+        "id": "s2",
+        "records": 0,
+        "recordsOpen": 0,
+        "recordKeys": [],
+        "recordsTruncated": null,
+        "hint": null,
+        "logHeight": 736
+      }
+    ],
+    "recordCount": 8,
+    "deDuplicated": true,
+    "chips": 0,
+    "hints": 0,
+    "captureScenes": [
+      {
+        "key": "op:op-nat-1-cap",
+        "open": false,
+        "operationId": "op-nat-1-cap",
+        "snapshotId": "snap-nat-1",
+        "snapshotState": "available",
+        "sourcePc": "0x42015a2b",
+        "sourceSymbol": "app_main",
+        "registers": [
+          {
+            "name": "pc",
+            "value": "0x42015a2b"
+          },
+          {
+            "name": "ps",
+            "value": "0x00060920"
+          },
+          {
+            "name": "a1",
+            "value": "0x3fcdb1a0"
+          }
+        ],
+        "variables": [
+          {
+            "name": "rx_count",
+            "value": "0x2a",
+            "state": "ok"
+          },
+          {
+            "name": "tx_dropped",
+            "value": "0x00000000",
+            "state": "ok"
+          }
+        ],
+        "gaps": {
+          "bitfields": {
+            "state": "not-provided",
+            "text": ""
+          }
+        }
+      },
+      {
+        "key": "op:op-nat-2-cap",
+        "open": false,
+        "operationId": "op-nat-2-cap",
+        "snapshotId": "snap-nat-2",
+        "snapshotState": "available",
+        "sourcePc": "0x42015a2b",
+        "sourceSymbol": "app_main",
+        "registers": [
+          {
+            "name": "pc",
+            "value": "0x42015a2b"
+          },
+          {
+            "name": "ps",
+            "value": "0x00060920"
+          },
+          {
+            "name": "a1",
+            "value": "0x3fcdb1a0"
+          }
+        ],
+        "variables": [
+          {
+            "name": "rx_count",
+            "value": "0x2a",
+            "state": "ok"
+          },
+          {
+            "name": "tx_dropped",
+            "value": "0x00000000",
+            "state": "ok"
+          }
+        ],
+        "gaps": {
+          "bitfields": {
+            "state": "not-provided",
+            "text": ""
+          }
+        }
+      }
+    ]
+  },
+  "ttlWithdraw": {
+    "hostCallSnapshots": [
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state"
+      ],
+      [
+        "ssh.guard.get",
+        "ports.list",
+        "sessions.list",
+        "ssh.profiles.list",
+        "devices.list",
+        "devices.state",
+        "sessions.activate",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state",
+        "sessions.list",
+        "devices.list",
+        "devices.state"
+      ]
+    ],
+    "callsBeforeAfterExpandSame": true,
+    "debugCalls": [],
+    "recordCount": 8,
+    "captureStates": [
+      {
+        "key": "op:op-nat-1-cap",
+        "snapshotState": "expired",
+        "registers": 0
+      },
+      {
+        "key": "op:op-nat-2-cap",
+        "snapshotState": "expired",
+        "registers": 0
+      }
+    ],
+    "allCapturesExpired": true,
+    "gaps": [
+      {
+        "key": "op:op-nat-1-cap",
+        "variables": {
+          "state": "expired",
+          "text": "已采变量与插桩值\n已过期，无法回看（snapshot-expired）"
+        },
+        "registers": {
+          "state": "expired",
+          "text": "硬件寄存器原值与位域\n已过期，无法回看（snapshot-expired）"
+        }
+      },
+      {
+        "key": "op:op-nat-2-cap",
+        "variables": {
+          "state": "expired",
+          "text": ""
+        },
+        "registers": {
+          "state": "expired",
+          "text": ""
+        }
+      }
+    ]
+  }
+}

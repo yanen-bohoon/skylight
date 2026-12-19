@@ -473,6 +473,9 @@ export function paneDebugRecordOf(feedback, evidenceRef = null, {
     // v1.3 B1：Host 只读投影附带的现场正文摘要；缺省保持 null，渲染层据此如实标缺口。
     snapshotExcerpt: recordExcerptOf(snapshotExcerpt) ?? recordExcerptOf(feedback.snapshotExcerpt),
     experimentExcerpt: recordExcerptOf(experimentExcerpt) ?? recordExcerptOf(feedback.experimentExcerpt),
+    // P2：Host 因 16 KiB 预算只返回元数据、没有摘要时，窗口要显示「超预算」而不是
+    // 笼统的「旧 Host/非 capture 操作」；不伪造正文。
+    excerptOmitted: feedback.excerptOmitted === true,
     feedback,
     evidenceRef: ref,
     firstSeenAt: Number.isFinite(firstSeenAt) ? firstSeenAt : (Number.isFinite(at) ? at : null),
@@ -483,7 +486,13 @@ export function paneDebugRecordOf(feedback, evidenceRef = null, {
 /** 每条设备最多保留的过程记录数（窗口侧只读缓存，超出丢最旧）。 */
 export const PANE_DEBUG_RECORD_LIMIT = 64;
 
-/** 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现；空闲只读目录，调试中才读状态。 */
+/**
+ * 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现。
+ *
+ * 每一拍都会为「与串口会话匹配的设备」各读一次 `devices.state`（每设备每拍最多一次）；
+ * 这是 v1.3 专家复审返工的有界更新保证——不能靠设备目录签名跳过状态读取，否则两次
+ * 轮询之间完成的整轮调试（open→capture→复验→close）会整轮漏报，快照 TTL 过期也不会撤回。
+ */
 export const PANE_DEBUG_POLL_MS = DEVICE_STATUS_POLL_MS;
 
 export const EMPTY_PANE_DEBUG_STATUS = Object.freeze({
@@ -501,9 +510,10 @@ export const EMPTY_PANE_DEBUG_STATUS = Object.freeze({
  *
  * 与 `DeviceStatusModel` 的关键区别：设备按**每条会话自己的**端点匹配，不看
  * `activeSessionId`。窗口不能发起调试，但 Agent 发起后必须自动展示，所以保留
- * 一条只读的低频发现轮询——只对有串口会话且文档可见的窗口生效；`devices.state`
- * 只在设备投影变化、调试进行中或用户展开/刷新时读取。它不调用任何调试动作，
- * 也不新增调试会话。
+ * 一条只读的低频发现轮询——只对有串口会话且文档可见的窗口生效。**每一拍都读一次
+ * `devices.state`**（每设备每拍至多一次，有界）：Host 的操作列表和快照 TTL 状态
+ * 只有读状态才能看到；不能因为设备目录签名没变就跳过，否则短调试会整轮漏报。
+ * 它不调用任何调试动作，也不新增调试会话。
  */
 export class PaneDebugStatusModel {
   #rpc;
@@ -519,7 +529,6 @@ export class PaneDebugStatusModel {
   #inFlight = null;
   #lastFeedback = new Map();
   #lastState = new Map();
-  #deviceSignatures = new Map();
   #records = new Map();
   #reading = new Map();
   #lastViews = [];
@@ -699,36 +708,14 @@ export class PaneDebugStatusModel {
     this.#timer = null;
   }
 
-  #signatureOf(device) {
-    if (device === null || typeof device !== 'object') return '';
-    try {
-      const endpoints = Array.isArray(device.endpoints) ? device.endpoints : [];
-      const axes = device.axes !== null && typeof device.axes === 'object' ? device.axes : {};
-      // 只看身份/值/原因，不看时间戳：轴 TTL 过期时 Host 会用 now 重算 observedAt/validUntil，
-      // 值没变就不该把每个 2s 拍都变成一次 devices.state 读取。
-      return JSON.stringify({
-        binding: device.binding ?? null,
-        endpoints: endpoints.map((endpoint) => ({
-          kind: endpoint?.kind ?? null,
-          locator: endpoint?.locator ?? null,
-          binding: endpoint?.binding ?? null,
-          present: endpoint?.present ?? null,
-          deviceId: endpoint?.deviceId ?? null,
-          clues: Array.isArray(endpoint?.bindingEvidence)
-            ? endpoint.bindingEvidence.map((clue) => clue?.value ?? null)
-            : [],
-        })),
-        axes: Object.fromEntries(Object.entries(axes).map(([name, row]) => [name, {
-          value: row?.value ?? null,
-          reason: row?.unavailableReason ?? null,
-        }])),
-      });
-    } catch {
-      return '';
-    }
-  }
-
-  refresh = async ({ force = false } = {}) => {
+  /**
+   * 一次发现刷新：`devices.list` 一次 + 每台与串口会话匹配的设备各一次 `devices.state`。
+   *
+   * 不按设备目录签名跳读状态（P1）：签名恒定不代表没有新的调试操作或快照 TTL 变化；
+   * 跳读会让轮询之间完成的整轮调试漏报、过期现场不撤回。更新仍有界——每设备每拍至多
+   * 一次 state，且只读 `devices.*`。
+   */
+  refresh = async () => {
     if (this.#inFlight !== null) return this.#inFlight;
     this.#inFlight = (async () => {
       const sessions = this.#serialSessions();
@@ -736,7 +723,6 @@ export class PaneDebugStatusModel {
         this.#stopTimer();
         this.#lastFeedback.clear();
         this.#lastState.clear();
-        this.#deviceSignatures.clear();
         this.#records.clear();
         this.#reading.clear();
         this.#lastViews = [];
@@ -755,7 +741,6 @@ export class PaneDebugStatusModel {
         // 列表读取失败只清展示数据、不停止发现轮询：有会话时下一拍继续重试，恢复后自动出现。
         this.#lastFeedback.clear();
         this.#lastState.clear();
-        this.#deviceSignatures.clear();
         this.#lastViews = [];
         this.#publish({
           ...EMPTY_PANE_DEBUG_STATUS,
@@ -776,18 +761,7 @@ export class PaneDebugStatusModel {
       }
       const byDevice = new Map();
       let readError = null;
-      for (const [deviceId, device] of wanted) {
-        const signature = this.#signatureOf(device);
-        const changed = this.#deviceSignatures.get(deviceId) !== signature;
-        this.#deviceSignatures.set(deviceId, signature);
-        const active = this.#lastFeedback.has(deviceId);
-        // 投影没变且没有进行中的调试时复用上一条读取：发现轮询只读目录，不刷状态。
-        // 手动刷新（展开/点刷新/窗口重新聚焦）用 force 显式重读。
-        if (!force && !changed && !active) {
-          const known = this.#lastState.get(deviceId) ?? null;
-          byDevice.set(deviceId, known ?? { feedback: null, evidenceRef: null, error: null });
-          continue;
-        }
+      for (const [deviceId] of wanted) {
         let stateResult;
         try {
           stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
@@ -810,6 +784,16 @@ export class PaneDebugStatusModel {
           const operations = Array.isArray(recent?.debugOperations?.operations)
             ? recent.debugOperations.operations.slice(0, PANE_DEBUG_RECORD_LIMIT)
             : [];
+          // P2：Host 环形上限可能已经丢过更早的操作；保留它给的原总数/截断标记，
+          // 让窗口能说清「只显示最近 N 次（共 M 次）」，而不是把截断后的列表当全集。
+          const operationsTotal = Number.isInteger(recent?.debugOperations?.total)
+            ? recent.debugOperations.total
+            : null;
+          const operationsLimit = Number.isInteger(recent?.debugOperations?.limit)
+            ? recent.debugOperations.limit
+            : null;
+          const operationsTruncated = recent?.debugOperations?.truncated === true
+            || (operationsTotal !== null && operationsTotal > operations.length);
           for (const operation of operations.slice().reverse()) {
             if (operation === null || typeof operation !== 'object') continue;
             const operationRef = operation.evidenceRef !== null && typeof operation.evidenceRef === 'object'
@@ -821,13 +805,27 @@ export class PaneDebugStatusModel {
           this.#rememberRecord(deviceId, raw, evidenceRef, this.#now());
           if (feedback === null) this.#lastFeedback.delete(deviceId);
           else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
-          const record = { feedback, evidenceRef, error: null };
+          const record = {
+            feedback,
+            evidenceRef,
+            error: null,
+            operationsTotal,
+            operationsLimit,
+            operationsTruncated,
+          };
           this.#lastState.set(deviceId, record);
           byDevice.set(deviceId, record);
         } else {
           readError = failureOf(stateResult, 'device/query-failed');
           // 一次读失败不清掉上一条真实反馈：保留并让渲染层如实标失效，不伪造新状态。
-          const kept = this.#lastState.get(deviceId) ?? { feedback: null, evidenceRef: null, error: null };
+          const kept = this.#lastState.get(deviceId) ?? {
+            feedback: null,
+            evidenceRef: null,
+            error: null,
+            operationsTotal: null,
+            operationsLimit: null,
+            operationsTruncated: false,
+          };
           byDevice.set(deviceId, { ...kept, error: readError });
         }
       }
@@ -835,10 +833,7 @@ export class PaneDebugStatusModel {
         if (!wanted.has(deviceId)) this.#lastFeedback.delete(deviceId);
       }
       for (const deviceId of [...this.#lastState.keys()]) {
-        if (!wanted.has(deviceId)) {
-          this.#lastState.delete(deviceId);
-          this.#deviceSignatures.delete(deviceId);
-        }
+        if (!wanted.has(deviceId)) this.#lastState.delete(deviceId);
       }
       for (const deviceId of [...this.#records.keys()]) {
         if (!wanted.has(deviceId)) this.#records.delete(deviceId);
@@ -852,6 +847,12 @@ export class PaneDebugStatusModel {
         const deviceId = device !== null && typeof device.deviceId === 'string' ? device.deviceId : null;
         const record = deviceId !== null ? byDevice.get(deviceId) ?? null : null;
         const feedback = record?.feedback ?? null;
+        const records = this.#recordsFor(deviceId);
+        // P2：Host 报的原总数可能大于窗口拿到的条数（环形/每拍上限/窗口 64 条上限）；
+        // 视图如实带上总数与截断标记，UI 才能显示集合级省略提示。
+        const recordsTotal = Number.isInteger(record?.operationsTotal)
+          ? Math.max(record.operationsTotal, records.length)
+          : records.length;
         const view = Object.freeze({
           sessionId: session.id,
           deviceId,
@@ -862,7 +863,10 @@ export class PaneDebugStatusModel {
           stale: feedback?.stale === true,
           expired: feedback?.expired === true,
           readError: record?.error ?? null,
-          records: this.#recordsFor(deviceId),
+          records,
+          recordsTotal,
+          recordsLimit: Number.isInteger(record?.operationsLimit) ? record.operationsLimit : null,
+          recordsTruncated: record?.operationsTruncated === true || recordsTotal > records.length,
           readingKey: this.#reading.get(session.id) ?? null,
         });
         views.push(view);

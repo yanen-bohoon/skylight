@@ -471,15 +471,26 @@ function renderSnapshotExcerpt(h, excerpt, t) {
   sections.push(sceneSnapshotSection(h, 'variables', t('debugSceneVariables'),
     variableItems.length === 0
       ? [sceneValueLine(h, 'empty', t('debugSceneVariablesEmpty'), { 'data-dsh-scene-variables-gap': 'not-captured' })]
-      : variableItems.map((item) => sceneValueLine(h, `var-${item.name ?? item.address ?? 'x'}`,
-        `${item.name ?? '?'} = ${item.status === 'ok' ? (item.value ?? '—') : t('debugSceneNotCapturedShort')}`
-        + `（${item.address ?? '—'} · size=${item.size ?? '—'}${item.truncatedValue === true ? ' · ' + t('debugSceneValueFirst8') : ''}`
-        + `${item.symbolMatch === null || item.symbolMatch === undefined ? '' : ` · match=${item.symbolMatch}`}）`,
-        {
-          'data-dsh-scene-variable': item.name ?? 'unknown',
-          'data-dsh-scene-variable-state': item.status ?? 'unknown',
-          ...typeof item.value === 'string' ? { 'data-dsh-scene-variable-value': item.value } : {},
-        })),
+      : [
+        ...variableItems.map((item) => sceneValueLine(h, `var-${item.name ?? item.address ?? 'x'}`,
+          `${item.name ?? '?'} = ${item.status === 'ok' ? (item.value ?? '—') : t('debugSceneNotCapturedShort')}`
+          + `（${item.address ?? '—'} · size=${item.size ?? '—'}${item.truncatedValue === true ? ' · ' + t('debugSceneValueFirst8') : ''}`
+          + `${item.symbolMatch === null || item.symbolMatch === undefined ? '' : ` · match=${item.symbolMatch}`}）`,
+          {
+            'data-dsh-scene-variable': item.name ?? 'unknown',
+            'data-dsh-scene-variable-state': item.status ?? 'unknown',
+            ...typeof item.value === 'string' ? { 'data-dsh-scene-variable-value': item.value } : {},
+          })),
+        // P2：集合级截断要写清「共 N 个、只显示前 M 个」，别让有界摘要看起来像全集。
+        ...excerpt.variables?.truncated === true
+          ? [sceneValueLine(h, 'variables-truncated',
+            t('debugSceneVariablesTruncated', {
+              total: Number.isInteger(excerpt.variables.total) ? excerpt.variables.total : variableItems.length,
+              shown: variableItems.length,
+            }),
+            { 'data-dsh-scene-variables-truncated': 'true' })]
+          : [],
+      ],
     { 'data-dsh-scene-variables': variableItems.length > 0 ? 'available' : 'not-captured' }));
 
   sections.push(sceneSnapshotSection(h, 'registers', t('debugSceneRegisters'),
@@ -492,17 +503,34 @@ function renderSnapshotExcerpt(h, excerpt, t) {
             'data-dsh-scene-register': item.name,
             'data-dsh-scene-register-value': item.value,
           })),
+        ...excerpt.registers?.truncated === true
+          ? [sceneValueLine(h, 'registers-truncated',
+            t('debugSceneRegistersTruncated', {
+              total: Number.isInteger(excerpt.registers.total) ? excerpt.registers.total : registerItems.length,
+              shown: registerItems.length,
+            }),
+            { 'data-dsh-scene-registers-truncated': 'true' })]
+          : [],
         ...missingRegisters.length === 0
           ? []
           : [sceneValueLine(h, 'missing',
             `${t('debugSceneNotCapturedShort')}：${missingRegisters.map((item) => `${item.name}（${item.reason ?? '—'}）`).join('、')}`,
             { 'data-dsh-scene-registers-missing': missingRegisters.map((item) => item.name).join(',') })],
+        // P2：missing 自身也有条数上限；只在确有省略时补集合级提示。
+        ...Number.isInteger(excerpt.missingTotal) && Array.isArray(excerpt.missing) && excerpt.missingTotal > excerpt.missing.length
+          ? [sceneValueLine(h, 'missing-truncated',
+            t('debugSceneMissingTruncated', {
+              total: excerpt.missingTotal,
+              shown: excerpt.missing.length,
+            }),
+            { 'data-dsh-scene-missing-truncated': 'true' })]
+          : [],
       ],
     { 'data-dsh-scene-registers': registerItems.length > 0 ? 'available' : 'not-captured' }));
 
   if (taskItems.length > 0) {
-    sections.push(sceneSnapshotSection(h, 'tasks', t('debugSceneTasks'),
-      taskItems.map((item, index) => sceneValueLine(h, `task-${index}`,
+    sections.push(sceneSnapshotSection(h, 'tasks', t('debugSceneTasks'), [
+      ...taskItems.map((item, index) => sceneValueLine(h, `task-${index}`,
         item.status === 'ok'
           ? `TCB ${item.currentTcbPointer ?? '—'}（${item.note ?? 'CPU0 current-TCB pointer'}）`
           : `未采集：${item.status ?? 'unknown'}`,
@@ -510,7 +538,15 @@ function renderSnapshotExcerpt(h, excerpt, t) {
           'data-dsh-scene-task': String(index),
           'data-dsh-scene-task-value': item.currentTcbPointer ?? 'not-captured',
         })),
-      { 'data-dsh-scene-tasks': 'available' }));
+      ...excerpt.tasks?.truncated === true
+        ? [sceneValueLine(h, 'tasks-truncated',
+          t('debugSceneTasksTruncated', {
+            total: Number.isInteger(excerpt.tasks.total) ? excerpt.tasks.total : taskItems.length,
+            shown: taskItems.length,
+          }),
+          { 'data-dsh-scene-tasks-truncated': 'true' })]
+        : [],
+    ], { 'data-dsh-scene-tasks': 'available' }));
   }
 
   if (memoryBlocks.length > 0) {
@@ -635,6 +671,9 @@ function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
   const experimentExcerpt = record.experimentExcerpt !== null && typeof record.experimentExcerpt === 'object'
     ? record.experimentExcerpt
     : null;
+  // P2：Host 明确说「摘要因 16 KiB 预算未附带」时，缺口文案要说明预算原因，
+  // 不能写成「旧 Host 或非 capture 操作」；仍不伪造任何正文。
+  const excerptOmitted = record.excerptOmitted === true || feedback.excerptOmitted === true;
   const excerptAvailable = snapshotExcerpt?.available === true;
   const excerptState = snapshotExcerpt !== null && snapshotExcerpt.available === false
     ? (typeof snapshotExcerpt.state === 'string' ? snapshotExcerpt.state : 'unavailable')
@@ -752,26 +791,34 @@ function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
     const unavailableText = unavailableState === null
       ? null
       : snapshotStateTextOf(unavailableState, excerptReason, t);
+    const omittedGap = excerptOmitted && unavailableState === null;
     if (snapshotKnown || ref !== null) {
       gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'),
-        unavailableState ?? 'not-captured', unavailableText ?? t('debugGapSource')));
+        omittedGap ? 'omitted' : (unavailableState ?? 'not-captured'),
+        omittedGap ? t('debugSceneExcerptOmitted') : (unavailableText ?? t('debugGapSource'))));
     } else {
       gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'), 'unmatched', t('debugGapSourceUnmatched')));
     }
-    const contentGapState = unavailableState !== null
-      ? unavailableState
-      : (snapshotExpiredState !== null ? snapshotExpiredState : (snapshotKnown ? 'not-provided' : 'not-captured'));
-    const contentGapText = contentGapState === 'expired' || contentGapState === 'evicted'
-      ? snapshotStateTextOf(contentGapState, expiredReason, t)
-      : (contentGapState === 'mismatch'
-        ? t('debugSceneSnapshotMismatch')
-        : (snapshotKnown ? t('debugGapVariables') : t('debugGapNoSnapshot')));
+    const contentGapState = omittedGap
+      ? 'omitted'
+      : (unavailableState !== null
+        ? unavailableState
+        : (snapshotExpiredState !== null ? snapshotExpiredState : (snapshotKnown ? 'not-provided' : 'not-captured')));
+    const contentGapText = contentGapState === 'omitted'
+      ? t('debugSceneExcerptOmitted')
+      : (contentGapState === 'expired' || contentGapState === 'evicted'
+        ? snapshotStateTextOf(contentGapState, expiredReason, t)
+        : (contentGapState === 'mismatch'
+          ? t('debugSceneSnapshotMismatch')
+          : (snapshotKnown ? t('debugGapVariables') : t('debugGapNoSnapshot'))));
     gaps.push(sceneGapNode(h, 'variables', t('debugSceneVariables'), contentGapState, contentGapText));
-    const registerGapText = contentGapState === 'expired' || contentGapState === 'evicted'
-      ? snapshotStateTextOf(contentGapState, expiredReason, t)
-      : (contentGapState === 'mismatch'
-        ? t('debugSceneSnapshotMismatch')
-        : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot')));
+    const registerGapText = contentGapState === 'omitted'
+      ? t('debugSceneExcerptOmitted')
+      : (contentGapState === 'expired' || contentGapState === 'evicted'
+        ? snapshotStateTextOf(contentGapState, expiredReason, t)
+        : (contentGapState === 'mismatch'
+          ? t('debugSceneSnapshotMismatch')
+          : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot'))));
     gaps.push(sceneGapNode(h, 'registers', t('debugSceneRegisters'), contentGapState, registerGapText));
   }
   // 位域定义不在 Host 快照里：无论寄存器是否可见都不推断位域，单独如实标注。
@@ -916,6 +963,11 @@ export function renderPaneDebugRecords(h, view, handlers = {}) {
   const readingKey = typeof view.readingKey === 'string' ? view.readingKey : null;
   const onOpenEvidence = typeof handlers.onOpenEvidence === 'function' ? handlers.onOpenEvidence : null;
   const onToggleRecord = typeof handlers.onToggleRecord === 'function' ? handlers.onToggleRecord : null;
+  // P2：Host 原总数可能大于窗口拿到的条数（环形/每拍上限/窗口上限）；有省略就明说。
+  const recordsTotal = Number.isInteger(view.recordsTotal)
+    ? Math.max(view.recordsTotal, records.length)
+    : records.length;
+  const recordsTruncated = view.recordsTruncated === true || recordsTotal > records.length;
   return h('section', {
     key: 'debug-records',
     className: 'dsl-debug-records',
@@ -930,6 +982,14 @@ export function renderPaneDebugRecords(h, view, handlers = {}) {
         'data-dsh-debug-record-count': String(records.length),
       }, String(records.length)),
     ),
+    recordsTruncated
+      ? h('div', {
+        key: 'truncated',
+        className: 'dsl-debug-records-truncated',
+        'data-dsh-debug-records-truncated': 'true',
+        'data-dsh-debug-records-total': String(recordsTotal),
+      }, t('debugSceneOpsTruncated', { returned: records.length, total: recordsTotal }))
+      : null,
     h('div', { key: 'list', className: 'dsl-debug-records-list' },
       ...records.map((record) => renderDebugRecord(h, record, {
         t,

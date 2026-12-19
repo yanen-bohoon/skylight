@@ -70,9 +70,12 @@
             "sessions.activate",
             "sessions.activate",
             "sessions.list",
-            "devices.list"
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list"
           ],
-          "count": 12
+          "count": 15
         },
         {
           "step": "eval",
@@ -96,6 +99,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -135,6 +139,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": 748,
               "logLines": 6,
               "presence": null,
@@ -224,8 +229,12 @@
       "sessions.activate",
       "sessions.list",
       "devices.list",
+      "devices.state",
+      "devices.state",
       "sessions.list",
-      "devices.list"
+      "devices.list",
+      "devices.state",
+      "devices.state"
     ],
     "measures": {
       "[data-dsl-log-session=\"s1\"]": {
@@ -318,7 +327,7 @@
           "step": "until",
           "selector": "[data-dsl-log-session=\"s1\"]",
           "ok": true,
-          "waited": 1
+          "waited": 0
         },
         {
           "step": "until",
@@ -438,7 +447,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -512,7 +528,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -532,6 +555,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -564,6 +588,7 @@
                 "op:op-old-cap-01",
                 "op:op-old-close-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 670,
               "logLines": 6,
               "presence": null,
@@ -750,7 +775,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -824,7 +856,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -844,6 +883,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -876,6 +916,7 @@
                 "op:op-old-cap-01",
                 "op:op-old-close-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 208,
               "logLines": 6,
               "presence": null,
@@ -1100,20 +1141,25 @@
             "sessions.list",
             "devices.list",
             "devices.state",
-            "sessions.list",
-            "devices.list",
             "devices.state",
             "sessions.list",
             "devices.list",
             "devices.state",
-            "sessions.list",
-            "devices.list",
             "devices.state",
             "sessions.list",
             "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
             "devices.state"
           ],
-          "count": 25
+          "count": 30
         },
         {
           "step": "eval",
@@ -1190,7 +1236,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -1262,7 +1315,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -1351,7 +1411,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -1427,7 +1494,14 @@
                     "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
                     "abnormal": "0",
                     "sampleRef": ""
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -1447,6 +1521,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -1491,6 +1566,7 @@
                 "op:op-lora-cap-01",
                 "op:op-lora-exp-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 495,
               "logLines": 6,
               "presence": null,
@@ -1560,6 +1636,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": 736,
               "logLines": 6,
               "presence": null,
@@ -1650,17 +1727,22 @@
       "sessions.list",
       "devices.list",
       "devices.state",
-      "sessions.list",
-      "devices.list",
       "devices.state",
       "sessions.list",
       "devices.list",
       "devices.state",
-      "sessions.list",
-      "devices.list",
       "devices.state",
       "sessions.list",
       "devices.list",
+      "devices.state",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
       "devices.state"
     ],
     "measures": {
@@ -1790,13 +1872,13 @@
           "step": "until",
           "selector": "[data-dsh-debug-record-key=\"op:op-after-cap-01\"]",
           "ok": true,
-          "waited": 1
+          "waited": 0
         },
         {
           "step": "until",
           "selector": "[data-dsh-debug-record-key=\"op:op-after-close-01\"]",
           "ok": true,
-          "waited": 1118
+          "waited": 1158
         },
         {
           "step": "wait",
@@ -1894,7 +1976,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -1968,7 +2057,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -1988,6 +2084,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -2020,6 +2117,7 @@
                 "op:op-after-cap-01",
                 "op:op-after-close-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 670,
               "logLines": 6,
               "presence": null,
@@ -2228,7 +2326,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -2302,7 +2407,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -2322,6 +2434,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -2354,6 +2467,7 @@
                 "op:op-after-cap-01",
                 "op:op-after-close-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 208,
               "logLines": 6,
               "presence": null,
@@ -2543,7 +2657,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -2617,7 +2738,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -2637,6 +2765,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -2669,6 +2798,7 @@
                 "op:op-after-cap-01",
                 "op:op-after-close-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 670,
               "logLines": 6,
               "presence": null,
@@ -2839,7 +2969,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -2913,7 +3050,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -2933,6 +3077,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -2965,6 +3110,7 @@
                 "op:op-after-cap-01",
                 "op:op-after-close-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 208,
               "logLines": 6,
               "presence": null,
@@ -3251,7 +3397,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -3271,6 +3424,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -3302,6 +3456,7 @@
               "recordKeys": [
                 "op:op-new-cap-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 208,
               "logLines": 6,
               "presence": null,
@@ -3492,7 +3647,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -3564,7 +3726,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -3584,6 +3753,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -3616,6 +3786,7 @@
                 "op:op-new-cap-01",
                 "op:op-new-halt-02"
               ],
+              "recordsTruncated": null,
               "logHeight": 208,
               "logLines": 6,
               "presence": null,
@@ -3906,7 +4077,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -3926,6 +4104,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -3957,6 +4136,7 @@
               "recordKeys": [
                 "op:op-stop-wait-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 102,
               "logLines": 6,
               "presence": null,
@@ -4037,7 +4217,8 @@
       "devices.state",
       "sessions.activate",
       "sessions.list",
-      "devices.list"
+      "devices.list",
+      "devices.state"
     ],
     "measures": {
       "[data-dsh-debug-records]": {
@@ -4119,7 +4300,7 @@
           "step": "until",
           "selector": "[data-sh-tree-row=\"s:s1\"]",
           "ok": true,
-          "waited": 0
+          "waited": 1
         },
         {
           "step": "click",
@@ -4136,7 +4317,7 @@
           "step": "until",
           "selector": "[data-dsh-debug-record]",
           "ok": true,
-          "waited": 0
+          "waited": 1
         },
         {
           "step": "click",
@@ -4238,7 +4419,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -4258,6 +4446,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -4289,6 +4478,7 @@
               "recordKeys": [
                 "op:op-stop-done-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 208,
               "logLines": 6,
               "presence": null,
@@ -4369,7 +4559,8 @@
       "devices.state",
       "sessions.activate",
       "sessions.list",
-      "devices.list"
+      "devices.list",
+      "devices.state"
     ],
     "measures": {
       "[data-dsh-debug-records]": {
@@ -4570,7 +4761,14 @@
                     "counts": null,
                     "abnormal": null,
                     "sampleRef": null
-                  }
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
                 },
                 "buttons": []
               }
@@ -4590,6 +4788,7 @@
               "recordsCount": 0,
               "recordsOpen": 0,
               "recordKeys": [],
+              "recordsTruncated": null,
               "logHeight": null,
               "logLines": 0,
               "presence": null,
@@ -4621,6 +4820,7 @@
               "recordKeys": [
                 "op:op-stop-unver-01"
               ],
+              "recordsTruncated": null,
               "logHeight": 102,
               "logLines": 6,
               "presence": null,
@@ -4701,7 +4901,8 @@
       "devices.state",
       "sessions.activate",
       "sessions.list",
-      "devices.list"
+      "devices.list",
+      "devices.state"
     ],
     "measures": {
       "[data-dsh-debug-records]": {
@@ -4762,6 +4963,3779 @@
         "centerDelta": {
           "x": 151,
           "y": -326
+        }
+      }
+    }
+  },
+  {
+    "id": "V13-S5-NATURAL-DISCOVERY",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S5-NATURAL-DISCOVERY-v1.3-readonly-S5-自然发现-两轮TX自动补齐-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "v1.3-readonly",
+    "state": "S5-自然发现-两轮TX自动补齐",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 1
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s2\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s2\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-sidebar-pane-cycle]",
+          "ok": true
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "hostCalls",
+          "ok": true,
+          "calls": [
+            "ssh.guard.get",
+            "ports.list",
+            "sessions.list",
+            "ssh.profiles.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.activate",
+            "sessions.activate",
+            "sessions.activate",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state"
+          ],
+          "count": 30
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 8,
+          "records": [
+            {
+              "key": "op:op-nat-1-open",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-open",
+              "action": "debug.session.open",
+              "phase": "waiting",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.session.open\nwaiting\nop-nat-1-open\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-open",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-cap",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.control.capture\nsucceeded\nop-nat-1-cap\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-cap",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-nat-1",
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-exp",
+              "action": "debug.experiment",
+              "phase": "completed",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.experiment\ncompleted\nop-nat-1-exp\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-exp",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-close",
+              "action": "debug.session.close",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.session.close\nsucceeded\nop-nat-1-close\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-nat-1-close",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-open",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-open",
+              "action": "debug.session.open",
+              "phase": "waiting",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.session.open\nwaiting\nop-nat-2-open\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-open",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-cap",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-cap",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.control.capture\nsucceeded\nop-nat-2-cap\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-cap",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-nat-2",
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-exp",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-exp",
+              "action": "debug.experiment",
+              "phase": "completed",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.experiment\ncompleted\nop-nat-2-exp\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-exp",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-close",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-close",
+              "action": "debug.session.close",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.session.close\nsucceeded\nop-nat-2-close\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-nat-2-close",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "panes": [
+            {
+              "id": "devices",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "logHeight": null,
+              "logLines": 0,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "",
+                  "action": "reusable-connect",
+                  "aria": null
+                },
+                {
+                  "text": "",
+                  "action": "reusable-delete",
+                  "aria": null
+                },
+                {
+                  "text": "",
+                  "action": "reusable-connect",
+                  "aria": null
+                },
+                {
+                  "text": "",
+                  "action": "reusable-delete",
+                  "aria": null
+                }
+              ]
+            },
+            {
+              "id": "s1",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 8,
+              "recordsOpen": 0,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close",
+                "op:op-nat-2-open",
+                "op:op-nat-2-cap",
+                "op:op-nat-2-exp",
+                "op:op-nat-2-close"
+              ],
+              "recordsTruncated": null,
+              "logHeight": 496,
+              "logLines": 6,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "自动滚动",
+                  "action": "autoscroll",
+                  "aria": "自动滚动"
+                },
+                {
+                  "text": "HEX",
+                  "action": "hex-view",
+                  "aria": "HEX"
+                },
+                {
+                  "text": "过滤\n0",
+                  "action": "filter",
+                  "aria": "过滤 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "copy-log",
+                  "aria": "复制日志 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "pause",
+                  "aria": "暂停 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "clear",
+                  "aria": "清空 COM18"
+                },
+                {
+                  "text": "文本",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "HEX",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "发送",
+                  "action": "send",
+                  "aria": null
+                }
+              ]
+            },
+            {
+              "id": "s2",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "logHeight": 736,
+              "logLines": 6,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "自动滚动",
+                  "action": "autoscroll",
+                  "aria": "自动滚动"
+                },
+                {
+                  "text": "HEX",
+                  "action": "hex-view",
+                  "aria": "HEX"
+                },
+                {
+                  "text": "过滤\n0",
+                  "action": "filter",
+                  "aria": "过滤 COM15"
+                },
+                {
+                  "text": "",
+                  "action": "copy-log",
+                  "aria": "复制日志 COM15"
+                },
+                {
+                  "text": "",
+                  "action": "pause",
+                  "aria": "暂停 COM15"
+                },
+                {
+                  "text": "",
+                  "action": "clear",
+                  "aria": "清空 COM15"
+                },
+                {
+                  "text": "文本",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "HEX",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "发送",
+                  "action": "send",
+                  "aria": null
+                }
+              ]
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s2",
+              "text": "human\nLoRa 接收\nCOM15 · 115200",
+              "dot": "sh-tree-dot"
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        },
+        {
+          "step": "click",
+          "selector": "[data-dsh-debug-record-key=\"op:op-nat-1-cap\"] > summary",
+          "ok": true
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "hostCalls",
+          "ok": true,
+          "calls": [
+            "ssh.guard.get",
+            "ports.list",
+            "sessions.list",
+            "ssh.profiles.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.activate",
+            "sessions.activate",
+            "sessions.activate",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "devices.state"
+          ],
+          "count": 30
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 8,
+          "records": [
+            {
+              "key": "op:op-nat-1-open",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-open",
+              "action": "debug.session.open",
+              "phase": "waiting",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.session.open\nwaiting\nop-nat-1-open\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-open",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-cap",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": true,
+              "summaryText": "2025-10-09 16:53:16\ndebug.control.capture\nsucceeded\nop-nat-1-cap\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-cap",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-nat-1",
+                "expired": null,
+                "text": "操作号\nop-nat-1-cap\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:16\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-nat-1\n停止原因\ncapture（stop-snap-nat-1）\n完整性\ncaptureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-nat-1\n源码位置及上下文\nPC 0x42015a2b · 最近符号 app_main+0x2b\nELF lora-tx · sha256=abababababab… · match=unverified\n未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。\n已采变量与插桩值\nrx_count = 0x2a（0x3fcdb1a0 · size=4）\ntx_dropped = 0x00000000（0x3fcdb1a4 · size=4）\n硬件寄存器原值与位域\npc = 0x42015a2b\nps = 0x00060920\na1 = 0x3fcdb1a0\n内存小切片\n0x3fcdb1a0 · 8/8B：0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-nat-1-cap\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-nat-1\nsnapshotState=available\nexpired=false\nobservedAt=1759999996300\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-nat-1\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-nat-1\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-nat-1-cap\",\"capturedAt\":1759999996300,\"observedAt\":1759999996300,\"expiresAt\":1760000596300,\"expired\":false}\ntext=[dbg] op=op-nat-1-cap · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
+                "fields": {
+                  "operation": "op-nat-1-cap",
+                  "session": "dbg-lora-tx",
+                  "generation": "1",
+                  "action": "debug.control.capture",
+                  "phase": "succeeded",
+                  "time": "2025-10-09 16:53:16",
+                  "core": "running",
+                  "before-after": "running → running",
+                  "stop-id": "stop-snap-nat-1",
+                  "stop-reason": "capture（stop-snap-nat-1）",
+                  "completeness": "captureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true",
+                  "restore": "resumed",
+                  "source": "real",
+                  "evidence": "证据：snapshot · snapshotId=snap-nat-1"
+                },
+                "gaps": {
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-exp",
+              "action": "debug.experiment",
+              "phase": "completed",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.experiment\ncompleted\nop-nat-1-exp\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-exp",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-close",
+              "action": "debug.session.close",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.session.close\nsucceeded\nop-nat-1-close\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-nat-1-close",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-open",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-open",
+              "action": "debug.session.open",
+              "phase": "waiting",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.session.open\nwaiting\nop-nat-2-open\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-open",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-cap",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-cap",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.control.capture\nsucceeded\nop-nat-2-cap\ncore=running\nrestore=resumed\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-cap",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-nat-2",
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "available",
+                  "container": "available",
+                  "sourcePc": "0x42015a2b",
+                  "sourceSymbol": "app_main",
+                  "sourceLine": "not-captured",
+                  "stopReason": "captured",
+                  "registers": [
+                    {
+                      "name": "pc",
+                      "value": "0x42015a2b"
+                    },
+                    {
+                      "name": "ps",
+                      "value": "0x00060920"
+                    },
+                    {
+                      "name": "a1",
+                      "value": "0x3fcdb1a0"
+                    }
+                  ],
+                  "variables": [
+                    {
+                      "name": "rx_count",
+                      "value": "0x2a",
+                      "state": "ok"
+                    },
+                    {
+                      "name": "tx_dropped",
+                      "value": "0x00000000",
+                      "state": "ok"
+                    }
+                  ],
+                  "memory": [
+                    {
+                      "address": "0x3fcdb1a0",
+                      "bytes": "0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+                    }
+                  ],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-exp",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-exp",
+              "action": "debug.experiment",
+              "phase": "completed",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.experiment\ncompleted\nop-nat-2-exp\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-exp",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-close",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-close",
+              "action": "debug.session.close",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.session.close\nsucceeded\nop-nat-2-close\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-nat-2-close",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "panes": [
+            {
+              "id": "devices",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "logHeight": null,
+              "logLines": 0,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "",
+                  "action": "reusable-connect",
+                  "aria": null
+                },
+                {
+                  "text": "",
+                  "action": "reusable-delete",
+                  "aria": null
+                },
+                {
+                  "text": "",
+                  "action": "reusable-connect",
+                  "aria": null
+                },
+                {
+                  "text": "",
+                  "action": "reusable-delete",
+                  "aria": null
+                }
+              ]
+            },
+            {
+              "id": "s1",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 8,
+              "recordsOpen": 1,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close",
+                "op:op-nat-2-open",
+                "op:op-nat-2-cap",
+                "op:op-nat-2-exp",
+                "op:op-nat-2-close"
+              ],
+              "recordsTruncated": null,
+              "logHeight": 196,
+              "logLines": 6,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "自动滚动",
+                  "action": "autoscroll",
+                  "aria": "自动滚动"
+                },
+                {
+                  "text": "HEX",
+                  "action": "hex-view",
+                  "aria": "HEX"
+                },
+                {
+                  "text": "过滤\n0",
+                  "action": "filter",
+                  "aria": "过滤 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "copy-log",
+                  "aria": "复制日志 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "pause",
+                  "aria": "暂停 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "clear",
+                  "aria": "清空 COM18"
+                },
+                {
+                  "text": "文本",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "HEX",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "发送",
+                  "action": "send",
+                  "aria": null
+                }
+              ]
+            },
+            {
+              "id": "s2",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "logHeight": 736,
+              "logLines": 6,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "自动滚动",
+                  "action": "autoscroll",
+                  "aria": "自动滚动"
+                },
+                {
+                  "text": "HEX",
+                  "action": "hex-view",
+                  "aria": "HEX"
+                },
+                {
+                  "text": "过滤\n0",
+                  "action": "filter",
+                  "aria": "过滤 COM15"
+                },
+                {
+                  "text": "",
+                  "action": "copy-log",
+                  "aria": "复制日志 COM15"
+                },
+                {
+                  "text": "",
+                  "action": "pause",
+                  "aria": "暂停 COM15"
+                },
+                {
+                  "text": "",
+                  "action": "clear",
+                  "aria": "清空 COM15"
+                },
+                {
+                  "text": "文本",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "HEX",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "发送",
+                  "action": "send",
+                  "aria": null
+                }
+              ]
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s2",
+              "text": "human\nLoRa 接收\nCOM15 · 115200",
+              "dot": "sh-tree-dot"
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.list",
+      "devices.state",
+      "devices.state",
+      "sessions.activate",
+      "sessions.activate",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "devices.state"
+    ],
+    "measures": {
+      "[data-dsh-debug-records]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app",
+          "div.dsl-panel-inner"
+        ],
+        "rect": {
+          "x": 308,
+          "y": 121,
+          "width": 563,
+          "height": 540
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": -131,
+          "y": -59
+        }
+      },
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 308,
+          "y": 661,
+          "width": 563,
+          "height": 196
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": -131,
+          "y": 309
+        }
+      }
+    }
+  },
+  {
+    "id": "V13-S5-NATURAL-TTL-WITHDRAW",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S5-NATURAL-TTL-WITHDRAW-v1.3-readonly-S5-自然发现-TTL过期撤回-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "v1.3-readonly",
+    "state": "S5-自然发现-TTL过期撤回",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "hostCalls",
+          "ok": true,
+          "calls": [
+            "ssh.guard.get",
+            "ports.list",
+            "sessions.list",
+            "ssh.profiles.list",
+            "devices.list",
+            "devices.state",
+            "sessions.activate",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state"
+          ],
+          "count": 22
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 8,
+          "records": [
+            {
+              "key": "op:op-nat-1-open",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-open",
+              "action": "debug.session.open",
+              "phase": "waiting",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.session.open\nwaiting\nop-nat-1-open\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-open",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-cap",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.control.capture\nsucceeded\nop-nat-1-cap\ncore=running\nrestore=resumed\n调试操作\n已过期",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-cap",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-nat-1",
+                "expired": "true",
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "expired",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-exp",
+              "action": "debug.experiment",
+              "phase": "completed",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.experiment\ncompleted\nop-nat-1-exp\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-exp",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-close",
+              "action": "debug.session.close",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.session.close\nsucceeded\nop-nat-1-close\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-nat-1-close",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-open",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-open",
+              "action": "debug.session.open",
+              "phase": "waiting",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.session.open\nwaiting\nop-nat-2-open\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-open",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-cap",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-cap",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.control.capture\nsucceeded\nop-nat-2-cap\ncore=running\nrestore=resumed\n调试操作\n已过期",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-cap",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-nat-2",
+                "expired": "true",
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "expired",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-exp",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-exp",
+              "action": "debug.experiment",
+              "phase": "completed",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.experiment\ncompleted\nop-nat-2-exp\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-exp",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-close",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-close",
+              "action": "debug.session.close",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.session.close\nsucceeded\nop-nat-2-close\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-nat-2-close",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "panes": [
+            {
+              "id": "devices",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "logHeight": null,
+              "logLines": 0,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "",
+                  "action": "reusable-connect",
+                  "aria": null
+                },
+                {
+                  "text": "",
+                  "action": "reusable-delete",
+                  "aria": null
+                }
+              ]
+            },
+            {
+              "id": "s1",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 8,
+              "recordsOpen": 0,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close",
+                "op:op-nat-2-open",
+                "op:op-nat-2-cap",
+                "op:op-nat-2-exp",
+                "op:op-nat-2-close"
+              ],
+              "recordsTruncated": null,
+              "logHeight": 517,
+              "logLines": 6,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "自动滚动",
+                  "action": "autoscroll",
+                  "aria": "自动滚动"
+                },
+                {
+                  "text": "HEX",
+                  "action": "hex-view",
+                  "aria": "HEX"
+                },
+                {
+                  "text": "过滤\n0",
+                  "action": "filter",
+                  "aria": "过滤 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "copy-log",
+                  "aria": "复制日志 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "pause",
+                  "aria": "暂停 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "clear",
+                  "aria": "清空 COM18"
+                },
+                {
+                  "text": "文本",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "HEX",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "发送",
+                  "action": "send",
+                  "aria": null
+                }
+              ]
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s2",
+              "text": "human\nLoRa 接收\nCOM15 · 115200",
+              "dot": "sh-tree-dot"
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        },
+        {
+          "step": "click",
+          "selector": "[data-dsh-debug-record-key=\"op:op-nat-1-cap\"] > summary",
+          "ok": true
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "hostCalls",
+          "ok": true,
+          "calls": [
+            "ssh.guard.get",
+            "ports.list",
+            "sessions.list",
+            "ssh.profiles.list",
+            "devices.list",
+            "devices.state",
+            "sessions.activate",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state",
+            "sessions.list",
+            "devices.list",
+            "devices.state"
+          ],
+          "count": 22
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 0,
+          "debugChipCount": 0,
+          "debugHintCount": 0,
+          "debugRecordCount": 8,
+          "records": [
+            {
+              "key": "op:op-nat-1-open",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-open",
+              "action": "debug.session.open",
+              "phase": "waiting",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.session.open\nwaiting\nop-nat-1-open\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-open",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-cap",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-cap",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": true,
+              "summaryText": "2025-10-09 16:53:16\ndebug.control.capture\nsucceeded\nop-nat-1-cap\ncore=running\nrestore=resumed\n调试操作\n已过期",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-cap",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-nat-1",
+                "expired": "true",
+                "text": "操作号\nop-nat-1-cap\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:16\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-nat-1\n停止原因\n未提供：只读反馈不含停止原因。\n完整性\ncaptureStatus=complete · snapshotState=expired\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-nat-1\n源码位置及上下文\n已过期，无法回看（snapshot-expired）\n已采变量与插桩值\n已过期，无法回看（snapshot-expired）\n硬件寄存器原值与位域\n已过期，无法回看（snapshot-expired）\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-nat-1-cap\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-nat-1\nsnapshotState=expired\nexpired=true\nexpiredReason=snapshot-expired\nobservedAt=1759999996300\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-nat-1\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-nat-1\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-nat-1-cap\",\"capturedAt\":1759999996300,\"observedAt\":1759999996300,\"expiresAt\":1760000596300,\"expired\":false}\ntext=[dbg] op=op-nat-1-cap · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
+                "fields": {
+                  "operation": "op-nat-1-cap",
+                  "session": "dbg-lora-tx",
+                  "generation": "1",
+                  "action": "debug.control.capture",
+                  "phase": "succeeded",
+                  "time": "2025-10-09 16:53:16",
+                  "core": "running",
+                  "before-after": "running → running",
+                  "stop-id": "stop-snap-nat-1",
+                  "stop-reason": "未提供：只读反馈不含停止原因。",
+                  "completeness": "captureStatus=complete · snapshotState=expired",
+                  "restore": "resumed",
+                  "source": "real",
+                  "evidence": "证据：snapshot · snapshotId=snap-nat-1"
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "expired",
+                    "text": "源码位置及上下文\n已过期，无法回看（snapshot-expired）"
+                  },
+                  "variables": {
+                    "state": "expired",
+                    "text": "已采变量与插桩值\n已过期，无法回看（snapshot-expired）"
+                  },
+                  "registers": {
+                    "state": "expired",
+                    "text": "硬件寄存器原值与位域\n已过期，无法回看（snapshot-expired）"
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
+                  }
+                },
+                "snapshot": {
+                  "state": "expired",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-exp",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-exp",
+              "action": "debug.experiment",
+              "phase": "completed",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.experiment\ncompleted\nop-nat-1-exp\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-1-exp",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-1-close",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-1-close",
+              "action": "debug.session.close",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:16\ndebug.session.close\nsucceeded\nop-nat-1-close\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-nat-1-close",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-open",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-open",
+              "action": "debug.session.open",
+              "phase": "waiting",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.session.open\nwaiting\nop-nat-2-open\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-open",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-cap",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-cap",
+              "action": "debug.control.capture",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.control.capture\nsucceeded\nop-nat-2-cap\ncore=running\nrestore=resumed\n调试操作\n已过期",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-cap",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": "snap-nat-2",
+                "expired": "true",
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "expired",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "expired",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-exp",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-exp",
+              "action": "debug.experiment",
+              "phase": "completed",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.experiment\ncompleted\nop-nat-2-exp\ncore=running\nrestore=none\n调试操作",
+              "stopState": null,
+              "scene": {
+                "operationId": "op-nat-2-exp",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  },
+                  "reverify-evidence": {
+                    "state": "provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": "missing",
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": "event_interval_ms gt 1000 · repeat=4 · requiredEvents=5 · timeoutMs=30000 · onGap=invalidate · trigger.contains=+EVT:SENDED",
+                    "result": "pass|true",
+                    "counts": "计数 valid=4 · abnormal=0 · invalid=0 · passed=4 · events=5",
+                    "abnormal": "0",
+                    "sampleRef": ""
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            },
+            {
+              "key": "op:op-nat-2-close",
+              "session": "s1",
+              "generation": "1",
+              "operationId": "op-nat-2-close",
+              "action": "debug.session.close",
+              "phase": "succeeded",
+              "open": false,
+              "summaryText": "2025-10-09 16:53:18\ndebug.session.close\nsucceeded\nop-nat-2-close\ncore=running\nrestore=resumed\n清理完成",
+              "stopState": "cleanup-complete",
+              "scene": {
+                "operationId": "op-nat-2-close",
+                "session": "dbg-lora-tx",
+                "generation": "1",
+                "snapshotId": null,
+                "expired": null,
+                "text": "",
+                "fields": {
+                  "operation": "",
+                  "session": "",
+                  "generation": "",
+                  "action": "",
+                  "phase": "",
+                  "time": "",
+                  "core": "",
+                  "before-after": "",
+                  "stop-id": "",
+                  "stop-reason": "",
+                  "completeness": "",
+                  "restore": "",
+                  "source": "",
+                  "evidence": "",
+                  "stop-state": "",
+                  "cleanup": ""
+                },
+                "gaps": {
+                  "source-context": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "variables": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "registers": {
+                    "state": "not-captured",
+                    "text": ""
+                  },
+                  "bitfields": {
+                    "state": "not-provided",
+                    "text": ""
+                  }
+                },
+                "snapshot": {
+                  "state": "missing",
+                  "container": null,
+                  "sourcePc": null,
+                  "sourceSymbol": null,
+                  "sourceLine": null,
+                  "stopReason": "not-provided",
+                  "registers": [],
+                  "variables": [],
+                  "memory": [],
+                  "experiment": {
+                    "condition": null,
+                    "result": null,
+                    "counts": null,
+                    "abnormal": null,
+                    "sampleRef": null
+                  },
+                  "truncated": {
+                    "variables": false,
+                    "registers": false,
+                    "tasks": false,
+                    "missing": false
+                  },
+                  "excerptOmitted": false
+                },
+                "buttons": []
+              }
+            }
+          ],
+          "panes": [
+            {
+              "id": "devices",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 0,
+              "recordsOpen": 0,
+              "recordKeys": [],
+              "recordsTruncated": null,
+              "logHeight": null,
+              "logLines": 0,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "",
+                  "action": "reusable-connect",
+                  "aria": null
+                },
+                {
+                  "text": "",
+                  "action": "reusable-delete",
+                  "aria": null
+                }
+              ]
+            },
+            {
+              "id": "s1",
+              "chipCount": 0,
+              "chipSession": null,
+              "chipGeneration": null,
+              "chipText": null,
+              "hintKind": null,
+              "hintSession": null,
+              "hintGeneration": null,
+              "hintText": null,
+              "recordsCount": 8,
+              "recordsOpen": 1,
+              "recordKeys": [
+                "op:op-nat-1-open",
+                "op:op-nat-1-cap",
+                "op:op-nat-1-exp",
+                "op:op-nat-1-close",
+                "op:op-nat-2-open",
+                "op:op-nat-2-cap",
+                "op:op-nat-2-exp",
+                "op:op-nat-2-close"
+              ],
+              "recordsTruncated": null,
+              "logHeight": 208,
+              "logLines": 6,
+              "presence": null,
+              "buttons": [
+                {
+                  "text": "自动滚动",
+                  "action": "autoscroll",
+                  "aria": "自动滚动"
+                },
+                {
+                  "text": "HEX",
+                  "action": "hex-view",
+                  "aria": "HEX"
+                },
+                {
+                  "text": "过滤\n0",
+                  "action": "filter",
+                  "aria": "过滤 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "copy-log",
+                  "aria": "复制日志 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "pause",
+                  "aria": "暂停 COM18"
+                },
+                {
+                  "text": "",
+                  "action": "clear",
+                  "aria": "清空 COM18"
+                },
+                {
+                  "text": "文本",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "HEX",
+                  "action": null,
+                  "aria": null
+                },
+                {
+                  "text": "发送",
+                  "action": "send",
+                  "aria": null
+                }
+              ]
+            }
+          ],
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s2",
+              "text": "human\nLoRa 接收\nCOM15 · 115200",
+              "dot": "sh-tree-dot"
+            },
+            {
+              "key": "s:s1",
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.list",
+      "devices.state",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state",
+      "sessions.list",
+      "devices.list",
+      "devices.state"
+    ],
+    "measures": {
+      "[data-dsh-debug-records]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app",
+          "div.dsl-panel-inner"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 115,
+          "width": 1138,
+          "height": 540
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": -65
+        }
+      },
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 655,
+          "width": 1138,
+          "height": 208
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 309
         }
       }
     }

@@ -16,6 +16,8 @@ import { createElement as h, findAll, flattenText } from './client-harness.mjs';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
+import { HostAuditLog } from '../host/host-audit.js';
+import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { PaneDebugStatusModel } from '../client-src/model/device-status-model.js';
 import { renderPaneDebugRecords } from '../client-src/ui/device-status.js';
 import { translateZh } from '../client-src/lib/i18n.js';
@@ -24,9 +26,13 @@ import { actionHarness } from './action-harness.mjs';
 const T0 = 1_760_000_000_000;
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROJECT = 'project-a';
+const PROJECT_B = 'project-b';
 const MAC = 'CC:68:C7:8D:B4:0C';
+const MAC_B = 'DD:55:AA:12:34:56';
 const DEVICE = `esp32s3:${MAC}`;
+const DEVICE_B = `esp32s3:${MAC_B}`;
 const PROBE_REF = `usb-jtag:${MAC}`;
+const PROBE_REF_B = `usb-jtag:${MAC_B}`;
 const S1 = Object.freeze({ id: 's1', transport: 'serial', terminal: false, path: 'COM18', stableId: 'PNP-TX' });
 const PC = '0x42015a2b';
 const VARIABLE = 'rx_count';
@@ -37,7 +43,12 @@ function fakeAdapter(options = {}) {
     command: process.execPath,
     prefixArgs: [FIXTURE],
     scriptsDir: process.cwd(),
-    env: { ...process.env, FAKE_OPENOCD_MODE: 'normal' },
+    env: {
+      ...process.env,
+      FAKE_OPENOCD_MODE: 'normal',
+      // 真适配器会把探针序列传给 OpenOCD；夹具用同一序列启动，两个设备各一条。
+      FAKE_OPENOCD_MAC: options.expectedSerial ?? MAC,
+    },
     requestTimeoutMs: 1000,
     expectedSerial: MAC,
     adapterSerial: MAC,
@@ -122,7 +133,7 @@ await writeFile(elfPath, buildElf([
 ]));
 let clock = T0;
 const adapters = [];
-const devices = createDeviceService({ now: () => T0 });
+const devices = createDeviceService({ now: () => clock });
 devices.addDevice({
   projectKey: PROJECT,
   deviceId: DEVICE,
@@ -130,13 +141,34 @@ devices.addDevice({
   identityEvidence: [{ kind: 'device-identity', value: MAC, source: 'test', observedAt: T0 }],
   createdAt: T0,
 });
+devices.addDevice({
+  projectKey: PROJECT_B,
+  deviceId: DEVICE_B,
+  alias: 'ESP32-S3 truncation fixture',
+  identityEvidence: [{ kind: 'device-identity', value: MAC_B, source: 'test', observedAt: T0 }],
+  createdAt: T0,
+});
 const grant = {
   id: 'g-v13-cross', projectKey: PROJECT, deviceId: DEVICE,
   actions: ['connect', 'capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment'],
   impact: ['all'], scope: 'device', issuedAt: T0, expiresAt: T0 + 60 * 60 * 1000,
 };
-const auditEntries = [];
-const audit = { recordBestEffort: (entry) => { auditEntries.push(entry); return null; } };
+const grantB = { ...grant, id: 'g-v13-cross-b', projectKey: PROJECT_B, deviceId: DEVICE_B };
+// 真实持久归档：HostAuditLog + JsonFileDocumentStore（临时目录里的 host-audit.json）。
+// 不用内存替身——证据要能证明「离线写入、重新打开」后的归档行仍可按 snapshotId 解析。
+const auditPath = join(home, 'host-audit.json');
+const auditLog = new HostAuditLog({
+  documentStore: new JsonFileDocumentStore({ path: auditPath }),
+  now: () => clock,
+});
+const auditPending = [];
+const audit = {
+  recordBestEffort(entry) {
+    const pending = auditLog.recordBestEffort(entry);
+    auditPending.push(pending);
+    return pending;
+  },
+};
 const debugTools = createDebugToolService({
   enabled: true,
   devices,
@@ -144,26 +176,41 @@ const debugTools = createDebugToolService({
   audit,
   env: { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: home, SKYLIGHT_OPENOCD_PATH: process.execPath },
   now: () => clock,
-  grants: [grant],
+  grants: [grant, grantB],
   elfs: { receiver: elfPath },
   enumerateProbes: async () => [{
     probeRef: PROBE_REF, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`,
     serial: MAC, serialNumber: MAC, mac: MAC, present: true, recognized: true,
+  }, {
+    probeRef: PROBE_REF_B, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC_B}`,
+    serial: MAC_B, serialNumber: MAC_B, mac: MAC_B, present: true, recognized: true,
   }],
   requestTimeoutMs: 500,
   closeTimeoutMs: 500,
   adapterFactory: (options) => {
-    const adapter = fakeAdapter(options);
+    // 服务把自身 env（SKYLIGHT_*）交给适配器；夹具的 MAC/MODE 必须在合并后的 env 里，
+    // 否则第二个探针会按默认 MAC 启动，adapter serial 对不上。
+    const adapter = fakeAdapter({
+      ...options,
+      env: {
+        ...process.env,
+        ...(options.env ?? {}),
+        FAKE_OPENOCD_MODE: 'normal',
+        FAKE_OPENOCD_MAC: options.expectedSerial ?? MAC,
+      },
+    });
     adapters.push(adapter);
     return adapter;
   },
 });
 const harness = actionHarness({ services: { devices, debugTools }, now: () => clock });
 const mcpToken = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
-const dispatch = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
-  { action, params: { projectKey: PROJECT, ...params }, client: { kind: 'mcp', pid: 1 } },
-  { token: mcpToken, ...(options.operationId === undefined ? {} : { operationId: options.operationId }) },
+const mcpTokenB = harness.clients.register({ kind: 'mcp', projectKey: PROJECT_B }).token;
+const dispatchFor = (projectKey, token, action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
+  { action, params: { projectKey, ...params }, client: { kind: 'mcp', pid: 1 } },
+  { token, ...(options.operationId === undefined ? {} : { operationId: options.operationId }) },
 );
+const dispatch = (action, params = {}, options = {}) => dispatchFor(PROJECT, mcpToken, action, params, options);
 
 let output;
 try {
@@ -265,16 +312,116 @@ try {
   const afterCloseVariable = findAll(afterCloseScene, (node) => node?.props?.['data-dsh-scene-variable'] === VARIABLE)[0]?.props ?? null;
   const afterCloseVarsGap = findAll(afterCloseScene, (node) => node?.props?.['data-dsh-scene-gap'] === 'variables')[0]?.props ?? null;
   const afterCloseRegsGap = findAll(afterCloseScene, (node) => node?.props?.['data-dsh-scene-gap'] === 'registers')[0]?.props ?? null;
-  const captureAudit = auditEntries.find((entry) => entry.action === 'debug.control'
-    && entry.details?.operationId === 'op-cross-cap');
-  const closeAudit = auditEntries.find((entry) => entry.action === 'debug.session'
-    && entry.details?.operationId === 'op-cross-close');
   const projectedOperations = (await harness.callShell('devices.state', { deviceId: DEVICE })).value.recent?.debugOperations ?? null;
+  // P1/P2 归档同源：等真实 host-audit.json 写盘完成，再换一个新的 document store 重新打开。
+  // 归档按契约只存白名单元数据（operationId/snapshotId/core/stage…），正文在 Host 快照存储；
+  // 因此结论要按「归档存引用、按 snapshotId 可解析回同一正文」来核对，不能拿内存替身冒充持久归档。
+  await Promise.all(auditPending);
+  const reopenedAuditStore = new JsonFileDocumentStore({ path: auditPath });
+  const archiveDocument = await reopenedAuditStore.read();
+  const archivedEntries = Array.isArray(archiveDocument?.entries) ? archiveDocument.entries : [];
+  const captureAudit = archivedEntries.find((entry) => entry.action === 'debug.control'
+    && entry.details?.operationId === 'op-cross-cap');
+  const closeAudit = archivedEntries.find((entry) => entry.action === 'debug.session'
+    && entry.details?.operationId === 'op-cross-close');
+  const archivedSnapshotId = typeof captureAudit?.details?.snapshotId === 'string'
+    ? captureAudit.details.snapshotId
+    : null;
+  // 按归档里的 snapshotId 重新走 MCP 读取：证明归档引用能解析回与窗口同源的正文。
+  const archivedInspected = archivedSnapshotId === null ? null : await dispatch('debug.inspect', {
+    action: 'read',
+    snapshotId: archivedSnapshotId,
+    items: [
+      { kind: 'registers', names: ['pc', 'ps', 'a1'] },
+      { kind: 'variable', name: VARIABLE, frame: 0 },
+    ],
+  }, { operationId: 'op-cross-archive-read' });
+  const archivedRegisters = archivedInspected?.ok === true
+    ? archivedInspected.value.items.find((item) => item.kind === 'registers') ?? null
+    : null;
+  const archivedVariable = archivedInspected?.ok === true
+    ? archivedInspected.value.items.find((item) => item.kind === 'variable') ?? null
+    : null;
   // 快照 TTL 过期后：同一操作仍可见，但摘要如实变 expired，不继续吐旧值。
   clock = T0 + 10 * 60 * 1000 + 1;
   const expiredState = await harness.callShell('devices.state', { deviceId: DEVICE });
   const expiredCapture = expiredState.value.recent?.debugOperations?.operations
     ?.find((operation) => operation.operationId === 'op-cross-cap') ?? null;
+
+  // P2：17 条操作（open + 15 capture + close）与超 16 KiB 快照摘要预算。
+  // 用独立项目/设备隔离，避免污染上面的 snap-1 三方同值断言。
+  const openedB = await dispatchFor(PROJECT_B, mcpTokenB, 'debug.session', {
+    action: 'open', deviceRef: DEVICE_B, probeRef: PROBE_REF_B, profileRef: 'esp32s3',
+    elfRef: 'receiver', requestId: 'cross-trunc-open', grantRef: grantB.id,
+  }, { operationId: 'op-trunc-open' });
+  if (openedB.ok !== true) throw new Error(`truncation open failed: ${JSON.stringify(openedB)}`);
+  const sessionIdB = openedB.value.session.sessionId;
+  const generationB = openedB.value.session.generation;
+  const bulkInclude = [
+    { kind: 'registers', names: ['pc', 'ps', 'a1', 'a0', 'a15', 'epc1', 'exccause', 'excvaddr'] },
+    { kind: 'memory', address: '0x3fcdb1a0', length: 16 },
+    { kind: 'stack', depth: 4 },
+  ];
+  for (let index = 1; index <= 15; index += 1) {
+    const extra = await dispatchFor(PROJECT_B, mcpTokenB, 'debug.control', {
+      action: 'capture', sessionId: sessionIdB, generation: generationB,
+      requestId: `cross-trunc-cap-${index}`, core: 0, include: bulkInclude, grantRef: grantB.id,
+    }, { operationId: `op-trunc-cap-${index}` });
+    if (extra.ok !== true) throw new Error(`truncation capture ${index} failed: ${JSON.stringify(extra)}`);
+  }
+  const closedB = await dispatchFor(PROJECT_B, mcpTokenB, 'debug.session', {
+    action: 'close', sessionId: sessionIdB, generation: generationB,
+  }, { operationId: 'op-trunc-close' });
+  if (closedB.ok !== true) throw new Error(`truncation close failed: ${JSON.stringify(closedB)}`);
+  devices.addEndpoint({
+    projectKey: PROJECT_B,
+    endpointId: 'serial:PNP-TRUNC',
+    kind: 'serial',
+    locator: 'COM19',
+    generation: 1,
+    binding: 'confirmed',
+    deviceId: DEVICE_B,
+    bindingEvidence: [{ kind: 'pnp', value: 'PNP-TRUNC' }, { kind: 'session-port', value: 'COM19' }],
+    present: true,
+    observedAt: T0,
+    source: 'test',
+  });
+  const truncState = await harness.callShell('devices.state', { deviceId: DEVICE_B });
+  const truncOperations = truncState.value.recent?.debugOperations ?? null;
+  const includedExcerptBytes = Array.isArray(truncOperations?.operations)
+    ? truncOperations.operations.reduce((sum, operation) => (
+      sum + (Number.isFinite(operation.snapshotExcerpt?.sizeBytes) ? operation.snapshotExcerpt.sizeBytes : 0)
+    ), 0)
+    : 0;
+  const omittedOperations = Array.isArray(truncOperations?.operations)
+    ? truncOperations.operations.filter((operation) => operation.excerptOmitted === true)
+    : [];
+  const truncCalls = [];
+  const truncModel = new PaneDebugStatusModel({
+    rpc: async (action, params) => {
+      truncCalls.push({ action, params });
+      if (action === 'devices.list') {
+        return { ok: true, value: { devices: devices.listDevices({ scope: { level: 'global' }, now: clock }).devices } };
+      }
+      if (action === 'devices.state') return harness.callShell(action, params);
+      return { ok: false, error: { code: 'x', message: action } };
+    },
+    getSessions: () => [{ id: 'sB', transport: 'serial', terminal: false, path: 'COM19', stableId: 'PNP-TRUNC' }],
+    now: () => clock,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+  });
+  await truncModel.refresh();
+  const truncView = truncModel.getSnapshot().bySession.sB;
+  const truncTree = renderPaneDebugRecords(h, truncView, { t: translateZh, onToggleRecord: () => {} });
+  const truncNote = findAll(truncTree, (node) => node?.props?.['data-dsh-debug-records-truncated'] === 'true')[0] ?? null;
+  const omittedRecord = truncView.records.find((record) => record.excerptOmitted === true) ?? null;
+  const omittedScene = omittedRecord === null ? null
+    : findAll(truncTree, (node) => node?.props?.['data-dsh-debug-scene-operation-id'] === omittedRecord.operationId)[0] ?? null;
+  const omittedVariablesGap = omittedScene === null ? null
+    : findAll(omittedScene, (node) => node?.props?.['data-dsh-scene-gap'] === 'variables')[0] ?? null;
+  truncModel.dispose();
+  await Promise.all(auditPending);
   model.dispose();
 
   output = {
@@ -340,6 +487,72 @@ try {
         : null,
       excerptBytes: excerpt?.sizeBytes ?? null,
     },
+    // P1：持久归档（host-audit.json）同源证据。归档按契约只存不透明引用；
+    // 正文在 Host 快照存储，按归档 snapshotId 经 MCP 重新读取后与窗口/UI 同值。
+    archive: {
+      file: 'host-audit.json',
+      reopened: archiveDocument !== null && archiveDocument !== undefined,
+      persistedEntries: archivedEntries.length,
+      captureEntry: {
+        action: captureAudit?.action ?? null,
+        outcome: captureAudit?.outcome ?? null,
+        operationId: captureAudit?.details?.operationId ?? null,
+        snapshotId: archivedSnapshotId,
+        core: captureAudit?.details?.core ?? null,
+        stage: captureAudit?.details?.stage ?? null,
+      },
+      closeEntry: {
+        action: closeAudit?.action ?? null,
+        outcome: closeAudit?.outcome ?? null,
+        operationId: closeAudit?.details?.operationId ?? null,
+      },
+      sameSnapshotAsWindow: same([
+        archivedSnapshotId,
+        inspected.value.snapshotId,
+        excerpt?.snapshotId ?? null,
+        scene?.props?.['data-dsh-debug-scene-snapshot-id'] ?? null,
+      ]),
+      // 归档落盘的是引用而非正文：文件里的 capture 行不得出现寄存器/变量值。
+      archiveStoresReferenceOnly: JSON.stringify(captureAudit ?? {}).includes('0x42015a2b') === false
+        && JSON.stringify(captureAudit ?? {}).includes(VARIABLE) === false,
+      bodyLocation: 'Host snapshot store (in-memory, bounded by snapshot TTL/count limits); the archive stores only whitelisted metadata (snapshotId/operationId/core/stage/grantId...)',
+      resolvedByArchivedSnapshotId: {
+        inspectOk: archivedInspected?.ok === true,
+        registers: archivedRegisters?.values ?? null,
+        variable: archivedVariable?.value ?? null,
+        sameAsWindow: same([
+          archivedRegisters?.values ?? null,
+          windowRegisterValues,
+          domRegisterValues,
+        ]) && same([archivedVariable?.value ?? null, windowVariableValue, domVariable?.['data-dsh-scene-variable-value'] ?? null]),
+      },
+    },
+    // P2：17 条与超 16 KiB 预算的截断证据（独立项目/设备，不污染 snap-1 对照）。
+    truncation: {
+      operationCount: truncView.recordsTotal,
+      returned: truncOperations?.operations?.length ?? null,
+      limit: truncOperations?.limit ?? null,
+      truncated: truncOperations?.truncated === true,
+      omittedByRing: truncOperations?.omitted ?? null,
+      oldestDropped: Array.isArray(truncOperations?.operations)
+        ? truncOperations.operations.some((operation) => operation.operationId === 'op-trunc-open') === false
+        : null,
+      budgetOmittedOperations: omittedOperations.length,
+      includedExcerptBytes,
+      budgetLimitBytes: 16 * 1024,
+      budgetWithinLimit: includedExcerptBytes <= 16 * 1024,
+      omittedRecordsKeepMetadata: omittedOperations.every((operation) => (
+        operation.snapshotExcerpt === null && typeof operation.operationId === 'string' && typeof operation.snapshotId === 'string'
+      )),
+      window: {
+        records: truncView.records.length,
+        recordsTotal: truncView.recordsTotal,
+        recordsTruncated: truncView.recordsTruncated,
+        note: truncNote === null ? null : truncNote.props?.['data-dsh-debug-records-total'] ?? null,
+        omittedGapState: omittedVariablesGap?.props?.['data-dsh-scene-gap-state'] ?? null,
+        zeroDebugCalls: truncCalls.every((call) => !call.action.startsWith('debug.')),
+      },
+    },
     identifiers: {
       capture: {
         operationId: {
@@ -374,6 +587,7 @@ try {
         restore: { mcp: captured.value.restore?.status ?? null, feedback: captureFeedback?.restore ?? null, ui: captureRecord?.feedback?.restore ?? null },
         auditOutcome: captureAudit?.outcome ?? null,
         auditClientKind: captureAudit?.client?.kind ?? null,
+        auditPersisted: captureAudit !== undefined,
       },
       close: {
         operationId: {
@@ -387,7 +601,7 @@ try {
         uiActiveRecord: closeView.active,
         recordsVisible: closeView.records.map((record) => record.operationId),
       },
-      auditActions: auditEntries.map((entry) => ({
+      auditActions: archivedEntries.map((entry) => ({
         action: entry.action,
         outcome: entry.outcome,
         operationId: entry.details?.operationId ?? null,

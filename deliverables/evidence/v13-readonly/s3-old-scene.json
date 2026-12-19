@@ -1,6 +1,6 @@
 {
   "scenario": "V13-S3-AFTER-END",
-  "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\deliverables\\evidence\\v13-readonly\\shots\\V13-S3-AFTER-END-v1.3-readonly-S3-结束后查看-展开旧现场-1440x900.png",
+  "screenshot": "V13-S3-AFTER-END-v1.3-readonly-S3-结束后查看-展开旧现场-1440x900.png",
   "hostCallSnapshots": [
     [
       "ssh.guard.get",
@@ -96,21 +96,6 @@
         "text": "寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。"
       }
     },
-    "sceneText": "操作号\nop-after-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:15\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-after-01\n停止原因\ncapture（stop-snap-after-01）\n完整性\ncaptureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-after-01\n源码位置及上下文\nPC 0x42015a2b · 最近符号 app_main+0x2b\nELF lora-tx · sha256=abababababab… · match=unverified\n未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。\n已采变量与插桩值\nrx_count = 0x2a（0x3fcdb1a0 · size=4）\ntx_dropped = 0x00000000（0x3fcdb1a4 · size=4）\n硬件寄存器原值与位域\npc = 0x42015a2b\nps = 0x00060920\na1 = 0x3fcdb1a0\n内存小切片\n0x3fcdb1a0 · 8/8B：0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-after-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-after-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999995000\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-after-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-after-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-after-cap-01\",\"capturedAt\":1759999995000,\"observedAt\":1759999995000,\"expiresAt\":1760000595000,\"expired\":false}\ntext=[dbg] op=op-after-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real",
-    "buttons": []
-  },
-  "closeRecord": {
-    "key": "op:op-after-close-01",
-    "stopState": "cleanup-complete"
-  },
-  "assertions": {
-    "excerptAvailable": true,
-    "hasRegisters": true,
-    "hasVariables": true,
-    "lineNotCapturedSeparate": true,
-    "variablesGapAbsent": true,
-    "registersGapAbsent": true,
-    "zeroDebugCalls": true,
-    "zeroButtons": true
+    "sceneText": "操作号\nop-after-cap-01\n调试会话\ndbg-lora-tx\n代次\n1\n动作\ndebug.control.capture\n阶段\nsucceeded\n时间\n2025-10-09 16:53:15\n核\nrunning\n前后状态\nrunning → running\n停止编号\nstop-snap-after-01\n停止原因\ncapture（stop-snap-after-01）\n完整性\ncaptureStatus=complete · snapshotState=available · completeness=complete · capturedWhileHalted=true · dmaOrOtherCoreMayWrite=true\n恢复结果\nresumed\n来源\nreal\n证据引用\n证据：snapshot · snapshotId=snap-after-01\n源码位置及上下文\nPC 0x42015a2b · 最近符号 app_main+0x2b\nELF lora-tx · sha256=abababababab… · match=unverified\n未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。\n已采变量与插桩值\nrx_count = 0x2a（0x3fcdb1a0 · size=4）\ntx_dropped = 0x00000000（0x3fcdb1a4 · size=4）\n硬件寄存器原值与位域\npc = 0x42015a2b\nps = 0x00060920\na1 = 0x3fcdb1a0\n内存小切片\n0x3fcdb1a0 · 8/8B：0x2a 0x00 0x00 0x00 0x00 0x00 0x00 0x00\n寄存器位域\n未提供：Host 未提供寄存器位域定义，无法验证位域。\noperationId=op-after-cap-01\naction=debug.control.capture\nphase=succeeded\nsessionId=dbg-lora-tx\ngeneration=1\nrunId=run-lora-01\ncore=running\ncoreState=running\nrestore=resumed\nsource=real\nsnapshotId=snap-after-01\nsnapshotState=available\nexpired=false\nobservedAt=1759999995000\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-snap-after-01\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-after-01\",\"sessionId\":\"dbg-lora-tx\",\"operationId\":\"op-after-cap-01\",\"capturedAt\":1759999995000,\"observedAt\":1759999995000,\"expiresAt\":1760000595000,\"expired\":false}\ntext=[dbg] op=op-after-cap-01 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-lora-tx · source=real"
   }
 }

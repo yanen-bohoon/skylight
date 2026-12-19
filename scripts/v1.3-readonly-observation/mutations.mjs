@@ -69,8 +69,8 @@ const MUTATIONS = [
   {
     name: 'M5 伪造现场：寄存器缺口被写成编造的 0x40000000',
     file: UI,
-    from: "        : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot')));",
-    to: "        : (snapshotKnown ? `${t('debugGapRegisters')} · 0x40000000` : t('debugGapNoSnapshot')));",
+    from: "          : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot'))));",
+    to: "          : (snapshotKnown ? `${t('debugGapRegisters')} · 0x40000000` : t('debugGapNoSnapshot'))));",
     expectTest: 'v1.3 只读现场：可用字段如实展示',
     expectText: '不得伪造寄存器/变量十六进制值',
   },

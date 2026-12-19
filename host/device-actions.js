@@ -394,6 +394,10 @@ function debugOperationsOf(debug, { projectKey, deviceId, now }) {
         .map((operation) => Object.freeze({ ...operation }))),
       truncated: listed.truncated === true,
       limit: Number.isInteger(listed.limit) ? listed.limit : SHELL_DEBUG_OPERATION_LIMIT,
+      // P2：保留 Host 的原总数与省略条数；窗口据此显示「最近 N 次 / 共 M 次」，
+      // 不再把截断后的列表当成全集。
+      total: Number.isInteger(listed.total) ? listed.total : null,
+      omitted: Number.isInteger(listed.omitted) ? listed.omitted : null,
     });
   } catch {
     return null;

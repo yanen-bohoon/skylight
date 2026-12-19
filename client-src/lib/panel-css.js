@@ -1457,6 +1457,8 @@ export const PANEL_CSS = `.dsl-panel,
 }
 .dsl-debug-records-title { color: var(--dsl-heading); font-weight: 600; }
 .dsl-debug-records-count { font-variant-numeric: tabular-nums; }
+/* P2：集合级省略提示（Host 原总数 > 窗口拿到条数），不藏截断事实。 */
+.dsl-debug-records-truncated { color: var(--dsl-muted); line-height: 1.35; }
 .dsl-debug-records-list { display: flex; flex-direction: column; gap: 2px; }
 .dsl-debug-record {
   border: var(--dsl-hairline) solid var(--dsl-line);
