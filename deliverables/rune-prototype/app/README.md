@@ -65,15 +65,15 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 
 | scene | 内容 |
 |---|---|
-| `idle` | 空树、无会话、设备状态卡「未发现设备」、空终端图标（S01） |
-| `log-active` | 树选中、标签栏、动作行、1000 行顶部态、`下方还有 979 行 · 跳到底部`、发送栏（S04） |
-| `log-scrolled` | 滚到底、`上方还有 979 行`、最后 20 行（S05） |
+| `idle` | 空树、无会话、空终端图标（S01；R5 起顶部不再有设备摘要卡） |
+| `log-active` | 树选中、标签栏、动作行、1000 行顶部态、`下方还有 976 行 · 跳到底部`、发送栏（S04） |
+| `log-scrolled` | 滚到底、`上方还有 976 行`、最后 24 行（S05） |
 | `settings` / `settings-light` | 设置弹窗；外观卡片可切换深浅，勾选/下拉可点（S07 / S11） |
 | `new-session` | 侧栏内联新建会话卡；COM/SSH 类型可切换，取消关闭（S08） |
 | `device-drawer` | 侧栏设备抽屉（夹具 COM20/COM19，连接/删除为视觉按钮）（S09） |
 | `flashing` | 烧录中：黄条、蓝色标签点、烧录来源行、发送禁用（S10；0.4.0 黄条只在前 ~600ms 出现） |
 | `log-light` | 浅色主题、底部 1000 行、上方 979 行（S12） |
-| `log-2000` | 2000 行虚拟滚动，元素树只挂载视口+overscan（42 行） |
+| `log-2000` | 2000 行虚拟滚动，元素树只挂载视口+overscan（R5 后视口 648px → 49 行；不挂 2000 行） |
 | `log-overflow` | 2005 行丢 5 行后挂载 key 仍是 `log-5..`（seq 身份不随窗口平移） |
 
 默认（无 `--scene`）是活跃日志 + 持续追加；日志计数随追加增长，自动滚动保持贴底。
@@ -105,7 +105,7 @@ python3 ../scripts/img-diff.py ../screenshots/S04-log-active-dark-0.4.0.png log-
 
 - 令牌：`src/tokens.rs`（颜色/字号/行高，来自 02 号文档；深/浅两套，`--scene` 或设置外观卡片切换）
 - 图标：`src/icons.rs`（`client-src/ui/glyphs.js` 与 `shell/window.html` 原文路径；展开/闭合文件夹分别为填充/描边两态）
-- 布局：顶栏 40 / 侧栏 302 / 内容卡 93 / 标签栏 41 / 动作行 35 / 日志行 27 / 提示条 20 / 发送栏 37
+- 布局：顶栏 40 / 侧栏 302 / 标签栏 41 / 动作行 35 / 日志行 27 / 提示条 20 / 发送栏 37（R5 起内容区顶部不再有 95px 设备摘要卡）
 - 字体：`Microsoft YaHei UI/Microsoft YaHei/Segoe UI` + `Cascadia Mono/Consolas/Courier New`
 - 文本平滑：`App::font_smoothing(ClearType)`（headless 下与默认一致；窗口路径生效）
 
@@ -207,3 +207,10 @@ GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50
 验证：`cargo test --offline --target-dir "D:\rune-target" --bin rune-skylight-prototype` 30 passed（既有 29 + 投影单测 1）；
 readonly 4/4、overflow 1/1；11 个 headless 场景快照中 9 场景 PNG/JSON 与 `evidence/r2/proto/` 逐字节一致，terminal-replay 一致，
 5 个确定性交互树与 r2 一致。详见 `../evidence/r4/REPORT.md` 与 `../整改处理表.md`。
+
+## R5：移除终端顶部常驻设备摘要栏
+
+- 删除 `content()` 顶部 95px `device_card`（在线/离线/无设备均不再占常驻行）；1280×820 下日志区高度 +95px。
+- `host_stream_banner` 改为按需：正常「已连接」与未订阅收起；连接中/重连中（stale）/Host 错误/缺口/截断/归档/重基线/重连计数/重复/忽略帧/服务端与客户端丢行/队列溢出仍显示，证据不丢。
+- 保留 tab 栏、在线圆点、悬浮 label/help、设备抽屉、发送/搜索/复制/暂停/HEX/滚动/追尾；多会话分栏等仍标「原型未实现」。
+- 证据：`../evidence/r5-devicebar/`；报告：`../REPORT-设备摘要栏移除.md`。

@@ -280,3 +280,11 @@ cd ../r4 && sha256sum -c SHA256SUMS.txt
 # gate-refs 清单相对 screenshots/ 根解析：
 cd ../../screenshots && sha256sum -c ../evidence/gate-refs/SHA256SUMS.txt
 ```
+
+## ⑥ R5 追加：移除终端顶部常驻设备摘要栏（2026-12-19）
+
+- 提交：本项提交（`git log -1 --format=%H -- deliverables/rune-prototype/REPORT-设备摘要栏移除.md`），分支 `rune-recon`；未 push、未合 `main`、未替换安装。
+- 改动：删除 `display.rs` `content()` 顶部 95px `device-card` 与 `host_stream_banner` 的常驻「已连接/未订阅」分支（改为仅异常/证据态按需显示）；新增 1 条单测；`app/README.md` 修正场景/布局描述。未改 `host_source.rs` 的 discovery/白名单/回环限制。
+- 结果（1280×820、`--scale 1`）：`log-area` y 210→115、h 573→668（+95px）；`device-card` 键 0 次；`log-2000` 挂载 42→49 行（视口增长的有据变化，仍虚拟）；定向测试 34/4/1 全绿。
+- 证据：`REPORT-设备摘要栏移除.md`、`evidence/r5-devicebar/`（新目录；旧 `evidence/p1p2..r4`、`screenshots/` 未改）。
+- 边界：构建/运行仅用 `D:\rune-devicebar-target`，未写入 `D:\rune-target`；未接真机/生产数据；未移植 Debug UI（v1.3 审计见 `evidence/r5-devicebar/debug-entry-audit.txt`）；旧窗口 PID 25016 开工时在、收尾时已不在（详见 R5 报告 §8，本任务未 kill/未触碰该 exe）。

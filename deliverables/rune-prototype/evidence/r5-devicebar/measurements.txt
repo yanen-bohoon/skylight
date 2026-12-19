@@ -1,0 +1,230 @@
+### scene=log-active
+== BEFORE (viewport=[1280.0, 820.0] scale=1.0)
+content_children n=5
+  child key=device-card rect[x=302 y=40 w=978 h=95]
+  child key=tabs rect[x=302 y=135 w=978 h=41]
+  child key=pane-actions rect[x=302 y=176 w=978 h=34]
+  child key=log-area rect[x=302 y=210 w=978 h=573]
+  child key=send-bar rect[x=302 y=783 w=978 h=37]
+  key=device-card rect[x=302 y=40 w=978 h=95] path=rune-frame/window/body/sh-content/device-card
+  key=host-stream-banner MISSING
+  key=tabs rect[x=302 y=135 w=978 h=41] path=rune-frame/window/body/sh-content/tabs
+  key=tab-active rect[x=310 y=140 w=131.22 h=30] path=rune-frame/window/body/sh-content/tabs/tab-active
+  key=pane-actions rect[x=302 y=176 w=978 h=34] path=rune-frame/window/body/sh-content/pane-actions
+  key=log-area rect[x=302 y=210 w=978 h=573] path=rune-frame/window/body/sh-content/log-area
+  key=log-stack rect[x=302 y=210 w=978 h=553] path=rune-frame/window/body/sh-content/log-area/log-stack
+  key=log rect[x=302 y=210 w=968 h=553] path=rune-frame/window/body/sh-content/log-area/log-stack/log
+  key=send-bar rect[x=302 y=783 w=978 h=37] path=rune-frame/window/body/sh-content/send-bar
+  key=empty-state MISSING
+  key=device-drawer MISSING
+  key=device-COM20 MISSING
+  key=device-COM19 MISSING
+  key=device-manage rect[x=8 y=778 w=245 h=36] path=rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage
+  key=session-row rect[x=11 y=206 w=279 h=46] path=rune-frame/window/body/sh-sidebar/tree/session-row
+  text[设备状态] count=1
+  text[未发现设备] count=1
+  mounted_log_rows=42 seq=0..41
+  first_row_rect[x=302 y=210 w=968 h=27] last_row_rect[x=302 y=1317 w=968 h=27]
+
+== AFTER (viewport=[1280.0, 820.0] scale=1.0)
+content_children n=4
+  child key=tabs rect[x=302 y=40 w=978 h=41]
+  child key=pane-actions rect[x=302 y=81 w=978 h=34]
+  child key=log-area rect[x=302 y=115 w=978 h=668]
+  child key=send-bar rect[x=302 y=783 w=978 h=37]
+  key=device-card MISSING
+  key=host-stream-banner MISSING
+  key=tabs rect[x=302 y=40 w=978 h=41] path=rune-frame/window/body/sh-content/tabs
+  key=tab-active rect[x=310 y=45 w=131.22 h=30] path=rune-frame/window/body/sh-content/tabs/tab-active
+  key=pane-actions rect[x=302 y=81 w=978 h=34] path=rune-frame/window/body/sh-content/pane-actions
+  key=log-area rect[x=302 y=115 w=978 h=668] path=rune-frame/window/body/sh-content/log-area
+  key=log-stack rect[x=302 y=115 w=978 h=648] path=rune-frame/window/body/sh-content/log-area/log-stack
+  key=log rect[x=302 y=115 w=968 h=648] path=rune-frame/window/body/sh-content/log-area/log-stack/log
+  key=send-bar rect[x=302 y=783 w=978 h=37] path=rune-frame/window/body/sh-content/send-bar
+  key=empty-state MISSING
+  key=device-drawer MISSING
+  key=device-COM20 MISSING
+  key=device-COM19 MISSING
+  key=device-manage rect[x=8 y=778 w=245 h=36] path=rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage
+  key=session-row rect[x=11 y=206 w=279 h=46] path=rune-frame/window/body/sh-sidebar/tree/session-row
+  text[设备状态] count=0
+  text[未发现设备] count=0
+  mounted_log_rows=49 seq=0..48
+  first_row_rect[x=302 y=115 w=968 h=27] last_row_rect[x=302 y=1411 w=968 h=27]
+
+== DELTA (after - before)
+  device-card: before=present after=absent
+  tabs: dx=0 dy=-95 dw=0 dh=0
+  pane-actions: dx=0 dy=-95 dw=0 dh=0
+  log-area: dx=0 dy=-95 dw=0 dh=95
+  log: dx=0 dy=-95 dw=0 dh=95
+  send-bar: dx=0 dy=0 dw=0 dh=0
+  mounted_log_rows: before=42 after=49 delta=7
+  device_card_mentions: before=5 after=0
+
+### scene=idle
+== BEFORE (viewport=[1280.0, 820.0] scale=1.0)
+content_children n=2
+  child key=device-card rect[x=302 y=40 w=978 h=95]
+  child key=empty-state rect[x=302 y=135 w=978 h=685]
+  key=device-card rect[x=302 y=40 w=978 h=95] path=rune-frame/window/body/sh-content/device-card
+  key=host-stream-banner MISSING
+  key=tabs MISSING
+  key=tab-active MISSING
+  key=pane-actions MISSING
+  key=log-area MISSING
+  key=log-stack MISSING
+  key=log MISSING
+  key=send-bar MISSING
+  key=empty-state rect[x=302 y=135 w=978 h=685] path=rune-frame/window/body/sh-content/empty-state
+  key=device-drawer MISSING
+  key=device-COM20 MISSING
+  key=device-COM19 MISSING
+  key=device-manage rect[x=8 y=778 w=245 h=36] path=rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage
+  key=session-row MISSING
+  text[设备状态] count=1
+  text[未发现设备] count=1
+  mounted_log_rows=0
+
+== AFTER (viewport=[1280.0, 820.0] scale=1.0)
+content_children n=1
+  child key=empty-state rect[x=302 y=40 w=978 h=780]
+  key=device-card MISSING
+  key=host-stream-banner MISSING
+  key=tabs MISSING
+  key=tab-active MISSING
+  key=pane-actions MISSING
+  key=log-area MISSING
+  key=log-stack MISSING
+  key=log MISSING
+  key=send-bar MISSING
+  key=empty-state rect[x=302 y=40 w=978 h=780] path=rune-frame/window/body/sh-content/empty-state
+  key=device-drawer MISSING
+  key=device-COM20 MISSING
+  key=device-COM19 MISSING
+  key=device-manage rect[x=8 y=778 w=245 h=36] path=rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage
+  key=session-row MISSING
+  text[设备状态] count=0
+  text[未发现设备] count=0
+  mounted_log_rows=0
+
+== DELTA (after - before)
+  device-card: before=present after=absent
+  mounted_log_rows: before=0 after=0 delta=0
+  device_card_mentions: before=5 after=0
+
+### scene=device-drawer
+== BEFORE (viewport=[1280.0, 820.0] scale=1.0)
+content_children n=2
+  child key=device-card rect[x=302 y=40 w=978 h=95]
+  child key=empty-state rect[x=302 y=135 w=978 h=685]
+  key=device-card rect[x=302 y=40 w=978 h=95] path=rune-frame/window/body/sh-content/device-card
+  key=host-stream-banner MISSING
+  key=tabs MISSING
+  key=tab-active MISSING
+  key=pane-actions MISSING
+  key=log-area MISSING
+  key=log-stack MISSING
+  key=log MISSING
+  key=send-bar MISSING
+  key=empty-state rect[x=302 y=135 w=978 h=685] path=rune-frame/window/body/sh-content/empty-state
+  key=device-drawer rect[x=6 y=452 w=289 h=320] path=rune-frame/window/device-drawer
+  key=device-COM20 rect[x=11 y=459 w=279 h=44] path=rune-frame/window/device-drawer/#0/device-COM20
+  key=device-COM19 rect[x=11 y=511 w=279 h=44] path=rune-frame/window/device-drawer/#0/device-COM19
+  key=device-manage rect[x=8 y=778 w=245 h=36] path=rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage
+  key=session-row MISSING
+  text[设备状态] count=1
+  text[未发现设备] count=1
+  mounted_log_rows=0
+
+== AFTER (viewport=[1280.0, 820.0] scale=1.0)
+content_children n=1
+  child key=empty-state rect[x=302 y=40 w=978 h=780]
+  key=device-card MISSING
+  key=host-stream-banner MISSING
+  key=tabs MISSING
+  key=tab-active MISSING
+  key=pane-actions MISSING
+  key=log-area MISSING
+  key=log-stack MISSING
+  key=log MISSING
+  key=send-bar MISSING
+  key=empty-state rect[x=302 y=40 w=978 h=780] path=rune-frame/window/body/sh-content/empty-state
+  key=device-drawer rect[x=6 y=452 w=289 h=320] path=rune-frame/window/device-drawer
+  key=device-COM20 rect[x=11 y=459 w=279 h=44] path=rune-frame/window/device-drawer/#0/device-COM20
+  key=device-COM19 rect[x=11 y=511 w=279 h=44] path=rune-frame/window/device-drawer/#0/device-COM19
+  key=device-manage rect[x=8 y=778 w=245 h=36] path=rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage
+  key=session-row MISSING
+  text[设备状态] count=0
+  text[未发现设备] count=0
+  mounted_log_rows=0
+
+== DELTA (after - before)
+  device-card: before=present after=absent
+  mounted_log_rows: before=0 after=0 delta=0
+  device_card_mentions: before=5 after=0
+
+### scene=log-2000
+== BEFORE (viewport=[1280.0, 820.0] scale=1.0)
+content_children n=5
+  child key=device-card rect[x=302 y=40 w=978 h=95]
+  child key=tabs rect[x=302 y=135 w=978 h=41]
+  child key=pane-actions rect[x=302 y=176 w=978 h=34]
+  child key=log-area rect[x=302 y=210 w=978 h=573]
+  child key=send-bar rect[x=302 y=783 w=978 h=37]
+  key=device-card rect[x=302 y=40 w=978 h=95] path=rune-frame/window/body/sh-content/device-card
+  key=host-stream-banner MISSING
+  key=tabs rect[x=302 y=135 w=978 h=41] path=rune-frame/window/body/sh-content/tabs
+  key=tab-active rect[x=310 y=140 w=131.22 h=30] path=rune-frame/window/body/sh-content/tabs/tab-active
+  key=pane-actions rect[x=302 y=176 w=978 h=34] path=rune-frame/window/body/sh-content/pane-actions
+  key=log-area rect[x=302 y=210 w=978 h=573] path=rune-frame/window/body/sh-content/log-area
+  key=log-stack rect[x=302 y=210 w=978 h=553] path=rune-frame/window/body/sh-content/log-area/log-stack
+  key=log rect[x=302 y=210 w=968 h=553] path=rune-frame/window/body/sh-content/log-area/log-stack/log
+  key=send-bar rect[x=302 y=783 w=978 h=37] path=rune-frame/window/body/sh-content/send-bar
+  key=empty-state MISSING
+  key=device-drawer MISSING
+  key=device-COM20 MISSING
+  key=device-COM19 MISSING
+  key=device-manage rect[x=8 y=778 w=245 h=36] path=rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage
+  key=session-row rect[x=11 y=206 w=279 h=46] path=rune-frame/window/body/sh-sidebar/tree/session-row
+  text[设备状态] count=1
+  text[未发现设备] count=1
+  mounted_log_rows=42 seq=0..41
+  first_row_rect[x=302 y=210 w=968 h=27] last_row_rect[x=302 y=1317 w=968 h=27]
+
+== AFTER (viewport=[1280.0, 820.0] scale=1.0)
+content_children n=4
+  child key=tabs rect[x=302 y=40 w=978 h=41]
+  child key=pane-actions rect[x=302 y=81 w=978 h=34]
+  child key=log-area rect[x=302 y=115 w=978 h=668]
+  child key=send-bar rect[x=302 y=783 w=978 h=37]
+  key=device-card MISSING
+  key=host-stream-banner MISSING
+  key=tabs rect[x=302 y=40 w=978 h=41] path=rune-frame/window/body/sh-content/tabs
+  key=tab-active rect[x=310 y=45 w=131.22 h=30] path=rune-frame/window/body/sh-content/tabs/tab-active
+  key=pane-actions rect[x=302 y=81 w=978 h=34] path=rune-frame/window/body/sh-content/pane-actions
+  key=log-area rect[x=302 y=115 w=978 h=668] path=rune-frame/window/body/sh-content/log-area
+  key=log-stack rect[x=302 y=115 w=978 h=648] path=rune-frame/window/body/sh-content/log-area/log-stack
+  key=log rect[x=302 y=115 w=968 h=648] path=rune-frame/window/body/sh-content/log-area/log-stack/log
+  key=send-bar rect[x=302 y=783 w=978 h=37] path=rune-frame/window/body/sh-content/send-bar
+  key=empty-state MISSING
+  key=device-drawer MISSING
+  key=device-COM20 MISSING
+  key=device-COM19 MISSING
+  key=device-manage rect[x=8 y=778 w=245 h=36] path=rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage
+  key=session-row rect[x=11 y=206 w=279 h=46] path=rune-frame/window/body/sh-sidebar/tree/session-row
+  text[设备状态] count=0
+  text[未发现设备] count=0
+  mounted_log_rows=49 seq=0..48
+  first_row_rect[x=302 y=115 w=968 h=27] last_row_rect[x=302 y=1411 w=968 h=27]
+
+== DELTA (after - before)
+  device-card: before=present after=absent
+  tabs: dx=0 dy=-95 dw=0 dh=0
+  pane-actions: dx=0 dy=-95 dw=0 dh=0
+  log-area: dx=0 dy=-95 dw=0 dh=95
+  log: dx=0 dy=-95 dw=0 dh=95
+  send-bar: dx=0 dy=0 dw=0 dh=0
+  mounted_log_rows: before=42 after=49 delta=7
+  device_card_mentions: before=5 after=0
+

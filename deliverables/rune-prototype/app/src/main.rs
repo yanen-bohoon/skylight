@@ -910,6 +910,78 @@ mod tests {
         assert!(!more_after);
     }
 
+    #[test]
+    fn host_banner_is_on_demand_and_keeps_abnormal_evidence() {
+        use display::HostBannerTone;
+
+        let mut s = host_state();
+        assert_eq!(
+            display::host_stream_banner_state(&s),
+            Some(("正在连接 Host…".to_string(), HostBannerTone::Muted)),
+            "Host 未运行时显示连接中"
+        );
+
+        s.host_running = true;
+        assert_eq!(
+            display::host_stream_banner_state(&s),
+            None,
+            "运行中但未订阅是正常空态，不占常驻行"
+        );
+
+        subscribe(&mut s, "A", 1);
+        let (text, tone) = display::host_stream_banner_state(&s).expect("订阅后连接中");
+        assert_eq!(tone, HostBannerTone::Muted);
+        assert!(text.contains("日志流：连接中"));
+
+        log_state(&mut s, "A", 1, 1, status_with(host_source::LogStreamState::Streaming));
+        assert_eq!(
+            display::host_stream_banner_state(&s),
+            None,
+            "正常已连接且无证据时收起"
+        );
+
+        let mut reconnecting = status_with(host_source::LogStreamState::Reconnecting);
+        reconnecting.reason = "读取失败: timed out".into();
+        reconnecting.reconnects = 1;
+        log_state(&mut s, "A", 1, 2, reconnecting);
+        let (text, tone) = display::host_stream_banner_state(&s).expect("重连中必须显示");
+        assert_eq!(tone, HostBannerTone::Warn);
+        assert!(text.contains("重连中（stale）"));
+        assert!(text.contains("读取失败: timed out"));
+        assert!(text.contains("重连 1"));
+
+        let mut evidence = status_with(host_source::LogStreamState::Streaming);
+        evidence.snapshot_truncated_lines = 2;
+        evidence.snapshot_archived_lines = 1;
+        evidence.gap_lines = 3;
+        evidence.duplicate_seq = 4;
+        evidence.ignored_frames = 5;
+        evidence.last_ignored_type = "ping".into();
+        evidence.server_dropped_lines = 6;
+        evidence.queue_dropped_events = 7;
+        evidence.queue_dropped_lines = 8;
+        s.host_dropped_lines = 9;
+        log_state(&mut s, "A", 1, 3, evidence);
+        let (text, tone) = display::host_stream_banner_state(&s).expect("异常证据必须显示");
+        assert_eq!(tone, HostBannerTone::Warn);
+        for needle in [
+            "snapshot 截断 2 行/归档 1 行",
+            "缺口 3 行",
+            "重复 4 行",
+            "忽略帧 5（ping）",
+            "服务端丢行 6",
+            "客户端丢行 9",
+            "队列溢出 7 事件/8 行",
+        ] {
+            assert!(text.contains(needle), "缺少证据：{needle} / {text}");
+        }
+
+        s.host_error = Some("discovery 缺失".into());
+        let (text, tone) = display::host_stream_banner_state(&s).expect("Host 错误必须显示");
+        assert_eq!(tone, HostBannerTone::Danger);
+        assert!(text.starts_with("Host 连接失败：discovery 缺失"));
+    }
+
     // ────────── S3：本地交互模型测试 ──────────
 
     #[test]

@@ -514,86 +514,122 @@ fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
 
 // ────────────────────────────── 内容区 ──────────────────────────────
 
-fn host_stream_banner(s: &State, t: &tokens::Tokens) -> El {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostBannerTone {
+    Muted,
+    Warn,
+    Danger,
+}
+
+/// 只有异常/证据性状态才返回内容；正常「已连接」与未订阅都不占常驻行。
+pub(crate) fn host_stream_banner_state(s: &State) -> Option<(String, HostBannerTone)> {
     use host_source::LogStreamState;
-    let (summary, color) = if let Some(sub) = &s.host_subscription {
-        let st = &s.host_status;
-        let state_text = match st.state {
-            LogStreamState::Connecting => "连接中",
-            LogStreamState::Streaming => "已连接",
-            LogStreamState::Reconnecting => "重连中（stale）",
-        };
-        let mut parts = vec![format!(
-            "订阅源 {} · 日志流：{}",
-            sub.session_id, state_text
-        )];
-        if matches!(st.state, LogStreamState::Reconnecting) && !st.reason.is_empty() {
-            parts.push(st.reason.clone());
-        }
-        if st.reconnects > 0 {
-            parts.push(format!("重连 {}", st.reconnects));
-        }
-        if st.snapshot_rebaseline {
-            parts.push("snapshot 重新基线（无 since 回放）".to_string());
-        }
-        if st.snapshot_truncated_lines > 0 || st.snapshot_archived_lines > 0 {
-            parts.push(format!(
-                "snapshot 截断 {} 行/归档 {} 行",
-                st.snapshot_truncated_lines, st.snapshot_archived_lines
-            ));
-        }
-        if st.gap_lines > 0 {
-            parts.push(format!("缺口 {} 行", st.gap_lines));
-        }
-        if st.duplicate_seq > 0 {
-            parts.push(format!("重复 {} 行", st.duplicate_seq));
-        }
-        if st.ignored_frames > 0 {
-            parts.push(format!(
-                "忽略帧 {}（{}）",
-                st.ignored_frames, st.last_ignored_type
-            ));
-        }
-        if st.server_dropped_lines > 0 {
-            parts.push(format!("服务端丢行 {}", st.server_dropped_lines));
-        }
-        if s.host_dropped_lines > 0 {
-            parts.push(format!("客户端丢行 {}", s.host_dropped_lines));
-        }
-        if st.queue_dropped_events > 0 || st.queue_dropped_lines > 0 {
-            parts.push(format!(
-                "队列溢出 {} 事件/{} 行",
-                st.queue_dropped_events, st.queue_dropped_lines
-            ));
-        }
-        let warn = matches!(st.state, LogStreamState::Reconnecting)
-            || st.snapshot_truncated_lines > 0
-            || st.gap_lines > 0
-            || st.duplicate_seq > 0
-            || st.ignored_frames > 0
-            || st.server_dropped_lines > 0
-            || s.host_dropped_lines > 0
-            || st.queue_dropped_events > 0
-            || st.queue_dropped_lines > 0;
-        (parts.join(" · "), if warn { t.warn } else { t.text2 })
-    } else {
-        ("未订阅（固定订阅首个串口会话）".to_string(), t.text3)
+    if !s.host_mode {
+        return None;
+    }
+    if let Some(error) = &s.host_error {
+        return Some((format!("Host 连接失败：{error}"), HostBannerTone::Danger));
+    }
+    if !s.host_running {
+        return Some(("正在连接 Host…".to_string(), HostBannerTone::Muted));
+    }
+    let sub = s.host_subscription.as_ref()?;
+    let st = &s.host_status;
+    let state_text = match st.state {
+        LogStreamState::Connecting => "连接中",
+        LogStreamState::Streaming => "已连接",
+        LogStreamState::Reconnecting => "重连中（stale）",
     };
-    row()
-        .key("host-stream-banner")
-        .w_full()
-        .h(24.0)
-        .fill(t.bg2)
-        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
-        .pl(14.0)
-        .pr(8.0)
-        .items_center()
-        .child(
-            text(summary)
-                .font(tokens::MONO_11)
-                .color(color)
-                .truncate(),
-        )
+    let mut parts = vec![format!(
+        "订阅源 {} · 日志流：{}",
+        sub.session_id, state_text
+    )];
+    if matches!(st.state, LogStreamState::Reconnecting) && !st.reason.is_empty() {
+        parts.push(st.reason.clone());
+    }
+    if st.reconnects > 0 {
+        parts.push(format!("重连 {}", st.reconnects));
+    }
+    if st.snapshot_rebaseline {
+        parts.push("snapshot 重新基线（无 since 回放）".to_string());
+    }
+    if st.snapshot_truncated_lines > 0 || st.snapshot_archived_lines > 0 {
+        parts.push(format!(
+            "snapshot 截断 {} 行/归档 {} 行",
+            st.snapshot_truncated_lines, st.snapshot_archived_lines
+        ));
+    }
+    if st.gap_lines > 0 {
+        parts.push(format!("缺口 {} 行", st.gap_lines));
+    }
+    if st.duplicate_seq > 0 {
+        parts.push(format!("重复 {} 行", st.duplicate_seq));
+    }
+    if st.ignored_frames > 0 {
+        parts.push(format!(
+            "忽略帧 {}（{}）",
+            st.ignored_frames, st.last_ignored_type
+        ));
+    }
+    if st.server_dropped_lines > 0 {
+        parts.push(format!("服务端丢行 {}", st.server_dropped_lines));
+    }
+    if s.host_dropped_lines > 0 {
+        parts.push(format!("客户端丢行 {}", s.host_dropped_lines));
+    }
+    if st.queue_dropped_events > 0 || st.queue_dropped_lines > 0 {
+        parts.push(format!(
+            "队列溢出 {} 事件/{} 行",
+            st.queue_dropped_events, st.queue_dropped_lines
+        ));
+    }
+    let warn = matches!(st.state, LogStreamState::Reconnecting)
+        || st.snapshot_truncated_lines > 0
+        || st.gap_lines > 0
+        || st.duplicate_seq > 0
+        || st.ignored_frames > 0
+        || st.server_dropped_lines > 0
+        || s.host_dropped_lines > 0
+        || st.queue_dropped_events > 0
+        || st.queue_dropped_lines > 0;
+    let evidential = warn
+        || matches!(st.state, LogStreamState::Connecting)
+        || st.reconnects > 0
+        || st.snapshot_rebaseline
+        || st.snapshot_archived_lines > 0;
+    if !evidential {
+        return None;
+    }
+    Some((
+        parts.join(" · "),
+        if warn { HostBannerTone::Warn } else { HostBannerTone::Muted },
+    ))
+}
+
+fn host_stream_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
+    let (summary, tone) = host_stream_banner_state(s)?;
+    let color = match tone {
+        HostBannerTone::Muted => t.text2,
+        HostBannerTone::Warn => t.warn,
+        HostBannerTone::Danger => t.danger,
+    };
+    Some(
+        row()
+            .key("host-stream-banner")
+            .w_full()
+            .h(24.0)
+            .fill(t.bg2)
+            .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+            .pl(14.0)
+            .pr(8.0)
+            .items_center()
+            .child(
+                text(summary)
+                    .font(tokens::MONO_11)
+                    .color(color)
+                    .truncate(),
+            ),
+    )
 }
 
 fn content(s: &State, t: &tokens::Tokens) -> El {
@@ -605,12 +641,13 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .min_h(0.0)
         .fill(t.bg0)
         .corners([16.0, 0.0, 0.0, 0.0])
-        .clip_corners([16.0, 0.0, 0.0, 0.0])
-        .child(device_card(s, t));
+        .clip_corners([16.0, 0.0, 0.0, 0.0]);
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
         if s.host_mode {
-            page = page.child(host_stream_banner(s, t));
+            if let Some(banner) = host_stream_banner(s, t) {
+                page = page.child(banner);
+            }
         }
         if s.flashing {
             page = page.child(flash_banner(t));
@@ -621,7 +658,9 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
     } else {
         let mut page = body;
         if s.host_mode {
-            page = page.child(host_stream_banner(s, t));
+            if let Some(banner) = host_stream_banner(s, t) {
+                page = page.child(banner);
+            }
         }
         if s.scene == Scene::TerminalReplay {
             page.child(terminal_replay_view(s, t))
@@ -643,75 +682,6 @@ fn flash_banner(t: &tokens::Tokens) -> El {
         .items_center()
         .child(icons::dot(6.0, t.warn))
         .child(text("烧录中").font(tokens::UI_12_MED).color(t.warn))
-}
-
-fn device_card(s: &State, t: &tokens::Tokens) -> El {
-    let (subtitle, subtitle_color) = if s.host_mode {
-        if s.host_error.is_some() {
-            ("Host 连接失败".to_string(), t.danger)
-        } else if let Some(session) = host_selected_session(s) {
-            (
-                format!(
-                    "{} · {} · 源 {}",
-                    session.endpoint(),
-                    session.presence,
-                    session.id
-                ),
-                t.text1,
-            )
-        } else if let Some(sub) = &s.host_subscription {
-            (
-                format!("等待会话 {} · 源 {}", sub.session_id, sub.session_id),
-                t.warn_ink,
-            )
-        } else if !s.host_running {
-            ("正在连接 Host…".to_string(), t.warn_ink)
-        } else {
-            ("未订阅会话（固定订阅首个串口会话）".to_string(), t.text2)
-        }
-    } else {
-        ("未发现设备".to_string(), t.text1)
-    };
-    let retry_label = if s.host_mode { "只读" } else { "重试" };
-    col()
-        .key("device-card")
-        .w_full()
-        .h(95.0)
-        .radius(12.0)
-        .fill(t.bg2)
-        .border(0.5, t.border1)
-        .pt(8.0)
-        .px(13.0)
-        .pb(9.0)
-        .gap(4.0)
-        .child(text("设备状态").font(tokens::UI_13_MED).color(t.text1))
-        .child(
-            text(subtitle)
-                .font(tokens::UI_13)
-                .color(subtitle_color)
-                .truncate(),
-        )
-        .child(
-            row()
-                .key("device-retry")
-                .h(30.0)
-                .w_full()
-                .radius(8.0)
-                .fill(t.bg1)
-                .border(0.5, t.border4)
-                .center()
-                .hover_fill(t.bg2)
-                .focusable(false)
-                .disabled(true)
-                .role("button")
-                .label("重试（原型未实现）")
-                .help("原型未实现")
-                .child(
-                    text(retry_label)
-                        .font(tokens::UI_13)
-                        .color(if s.host_mode { t.text3 } else { t.text1 }),
-                ),
-        )
 }
 
 fn empty_state(t: &tokens::Tokens) -> El {
