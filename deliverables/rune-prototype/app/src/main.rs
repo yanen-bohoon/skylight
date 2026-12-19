@@ -12,6 +12,7 @@
 
 mod display;
 mod serial;
+mod ssh;
 mod host_adapter;
 mod host_lifecycle;
 mod host_runtime;
@@ -73,6 +74,7 @@ struct State {
     perf_feed: f64,
     perf_accum: f64,
     perf_last: f64,
+    ssh: ssh::Panel,
     serial: serial::Panel,
     send: TextEdit,
     search: TextEdit,
@@ -229,6 +231,7 @@ impl Default for State {
             perf_feed,
             perf_accum: 0.0,
             perf_last: 0.0,
+            ssh: ssh::Panel::default(),
             serial: serial::Panel::default(),
             send: TextEdit::new(""),
             search: TextEdit::new(""),
@@ -445,6 +448,7 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         tx.instant();
         changed = true;
     }
+    ssh::sync(s);
     serial::sync_draft(s);
     serial::poll(s,now,tx);
     if more_host_events {

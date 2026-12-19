@@ -204,7 +204,7 @@ fn new_session_button(s: &State, t: &tokens::Tokens) -> El {
                 .color(t.text1),
         )
         .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-            if s.host_mode {s.serial.opening=!s.serial.opening;return;}
+            if s.host_mode {s.serial.opening=!s.serial.opening;s.ssh.form=false;s.ssh.password=TextEdit::new("").secure();return;}
             s.new_session_open = !s.new_session_open;
             s.selected = false;
             s.tab_open = false;
@@ -708,7 +708,7 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg0)
         .corners([16.0, 0.0, 0.0, 0.0])
         .clip_corners([16.0, 0.0, 0.0, 0.0]);
-    let body=if s.host_mode && (s.serial.opening || serial::target(s).is_some()) {body.child(serial_tools(s,t))}else{body};
+    let body=if s.ssh.form {body.child(ssh_form(s,t))}else if s.host_mode && (s.serial.opening || serial::target(s).is_some()) {body.child(serial_tools(s,t))}else{body};
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
         if s.host_mode {
@@ -718,6 +718,11 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             if let Some(banner) = host_action_error_banner(s, t) {
                 page = page.child(banner);
             }
+        }
+        if s.ssh.id.is_some() && s.ssh.id==s.host_selected{
+            let terminal=ssh_terminal(s,t);
+            if let Some(id)=&s.host_split{return page.child(row().grow(1.).min_h(0.).child(terminal).child(split_pane(s,id,t)))}
+            return page.child(terminal)
         }
         if s.flashing {
             page = page.child(flash_banner(t));
@@ -2443,7 +2448,7 @@ fn serial_tools(s: &State, t: &tokens::Tokens) -> El {
             .child(text(label).font(tokens::UI_12).color(t.text1))
     };
     if s.serial.opening {
-        return bar
+        return bar.child(button("ssh-new","SSH",|s|s.ssh.form=true))
             .child(text("串口").font(tokens::UI_12).color(t.text2))
             .child(
                 text_input(&s.serial.path, tokens::MONO_12)
@@ -2570,4 +2575,187 @@ fn vt_row(screen: &vt100::Screen, r: u16, t: &tokens::Tokens) -> El {
         );
     }
     line
+}
+
+fn ssh_button(t: &tokens::Tokens, key: &'static str, title: &'static str, f: fn(&mut State)) -> El {
+    row()
+        .key(key)
+        .h(28.)
+        .px(9.)
+        .radius(7.)
+        .center()
+        .fill(t.bg3)
+        .hover_fill(t.hover)
+        .role("button")
+        .label(title)
+        .on_press(move |s: &mut State, _: &mut rune::Tx| f(s))
+        .child(text(title).font(tokens::UI_12).color(t.text1))
+}
+fn ssh_form(s: &State, t: &tokens::Tokens) -> El {
+    use ssh::Op;
+    let p = &s.ssh;
+    let field = |edit: &TextEdit, key: &'static str, hint: &'static str, width: f32| {
+        text_input(edit, tokens::MONO_12)
+            .key(key)
+            .w(width)
+            .h(28.)
+            .px(6.)
+            .pt(4.)
+            .radius(6.)
+            .fill(t.bg3)
+            .color(t.text1)
+            .placeholder(hint, t.text3)
+    };
+    let mut form = row()
+        .items_center()
+        .gap(6.)
+        .h(36.)
+        .child(text("SSH").font(tokens::UI_13).color(t.text1))
+        .child(ssh_button(
+            t,
+            "ssh-mode",
+            if p.managed {
+                "安装托管密钥"
+            } else {
+                "已有档案"
+            },
+            |s| {
+                s.ssh.managed = !s.ssh.managed;
+                s.ssh.password = TextEdit::new("").secure();
+            },
+        ));
+    if p.managed {
+        form = form
+            .child(
+                field(&p.host, "ssh-host", "主机", 135.).on_edit(|s: &mut State| &mut s.ssh.host),
+            )
+            .child(field(&p.port, "ssh-port", "端口", 60.).on_edit(|s: &mut State| &mut s.ssh.port))
+            .child(field(&p.user, "ssh-user", "用户", 96.).on_edit(|s: &mut State| &mut s.ssh.user))
+            .child(
+                field(&p.password, "ssh-password", "首次安装密码", 130.)
+                    .secure()
+                    .on_edit(|s: &mut State| &mut s.ssh.password),
+            );
+    } else {
+        form = form
+            .child(
+                field(&p.profile, "ssh-profile", "档案 ID", 205.)
+                    .on_edit(|s: &mut State| &mut s.ssh.profile),
+            )
+            .child(ssh_button(t, "ssh-profiles", "列出档案", |s| {
+                ssh::request(s, Op::Profiles)
+            }))
+            .child(ssh_button(t, "ssh-changes", "主机密钥变更", |s| {
+                ssh::request(s, Op::Changes)
+            }));
+    }
+    col()
+        .fill(t.bg1)
+        .px(10.)
+        .child(
+            form.child(ssh_button(
+                t,
+                "ssh-open",
+                if p.managed {
+                    "安装并连接"
+                } else {
+                    "连接"
+                },
+                ssh::open,
+            ))
+            .child(ssh_button(t, "ssh-cancel", "取消", |s| {
+                s.ssh.form = false;
+                s.serial.opening = false;
+                s.ssh.password = TextEdit::new("").secure();
+            })),
+        )
+        .child(text(p.note.clone()).font(tokens::UI_12).color(t.text2))
+}
+fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
+    use ssh::Op;
+    let p = &s.ssh;
+    let screen = p.parser.screen();
+    let (rows, cols) = screen.size();
+    let tools = row()
+        .gap(5.)
+        .items_center()
+        .h(38.)
+        .child(
+            text(format!(
+                "SSH · {cols}×{rows} {} · {} · 排队 {}",
+                if screen.alternate_screen() { "ALT" } else { "" },
+                p.owner,
+                p.waiting
+            ))
+            .font(tokens::UI_12)
+            .color(t.accent),
+        )
+        .child(ssh_button(t, "ssh-interrupt", "中断", |s| {
+            ssh::request(s, Op::Interrupt)
+        }))
+        .child(ssh_button(t, "ssh-resize", "尺寸", |s| {
+            let op = if s.ssh.parser.screen().size().1 == 80 {
+                Op::Resize(100, 30)
+            } else {
+                Op::Resize(80, 24)
+            };
+            ssh::request(s, op)
+        }))
+        .child(ssh_button(t, "ssh-snapshot", "快照", |s| {
+            ssh::request(s, Op::Snapshot)
+        }))
+        .child(ssh_button(t, "ssh-read", "记录", |s| {
+            ssh::request(s, Op::Read)
+        }))
+        .child(ssh_button(t, "ssh-wait", "等待", |s| {
+            ssh::request(s, Op::Wait)
+        }))
+        .child(ssh_button(t, "ssh-guard", "命令守卫", |s| {
+            ssh::request(s, Op::Guard)
+        }));
+    let mut pane = col()
+        .key("ssh-vt")
+        .focusable(true)
+        .on_key(ssh::key)
+        .grow(1.)
+        .min_h(0.)
+        .fill(t.bg0);
+    for r in 0..rows.min(60) {
+        pane = pane.child(vt_row(screen, r, t));
+    }
+    let input = row()
+        .items_center()
+        .gap(6.)
+        .h(40.)
+        .child(
+            text_input(&p.input, tokens::MONO_12)
+                .key("ssh-input")
+                .grow(1.)
+                .h(28.)
+                .fill(t.bg3)
+                .radius(7.)
+                .px(6.)
+                .pt(4.)
+                .color(t.text1)
+                .placeholder("手动输入 · Enter 发送", t.text3)
+                .read_only(!p.connected)
+                .on_edit(|s: &mut State| &mut s.ssh.input)
+                .on_submit(|s: &mut State, _| ssh::submit(s, false)),
+        )
+        .child(
+            ssh_button(t, "ssh-send", "手动发送", |s| ssh::submit(s, false)).disabled(!p.connected),
+        )
+        .child(
+            ssh_button(t, "ssh-exec", "受守卫执行", |s| ssh::submit(s, true))
+                .disabled(!p.connected),
+        );
+    col()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .px(10.)
+        .child(tools)
+        .child(pane)
+        .child(text(p.note.clone()).font(tokens::UI_12).color(t.text2))
+        .child(input)
 }

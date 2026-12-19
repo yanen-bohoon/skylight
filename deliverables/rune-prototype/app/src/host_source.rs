@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-/// B3：会话控制和串口数据面。
+/// B4：会话、串口、SSH 终端和只读配置查询。
 const ALLOWED_RPC_ACTIONS: &[&str] = &[
     "host.status",
     "sessions.list",
@@ -27,6 +27,8 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
     "sessions.close",
     "sessions.retry",
         "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read",
+        "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
+        "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
 ];
 
 /// 客户端日志模型硬上限；snapshot 进入事件队列前也裁到这里，避免一次事件过大。
@@ -128,6 +130,8 @@ impl Default for LogStatus {
 
 #[derive(Debug)]
 pub enum HostEvent {
+    Ssh(String, &'static str, Result<Json,String>),
+    Pty(u64, crate::ssh::Frame),
     Serial(String, crate::serial::Op, Result<Json,String>),
     Status { running: bool, version: String },
     Sessions(Vec<SessionInfo>),
@@ -162,6 +166,7 @@ pub enum HostEvent {
 /// B2：会话控制命令。只允许会话模型动作；SSH 写动作仍不在白名单。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostCommand {
+    Ssh(String, crate::ssh::Op),
     Serial(String, crate::serial::Op),
     Activate(Option<String>),
     Rename { session_id: String, name: String },
@@ -227,8 +232,35 @@ fn run_commands(
     tx: SyncSender<HostEvent>,
     waker: Waker,
 ) {
+    // Slow exec/wait must never hold up human input or Ctrl+C.
+    let (slow, rx) = std::sync::mpsc::sync_channel::<(Endpoint,String,crate::ssh::Op)>(1);
+    let (events,wake)=(tx.clone(),waker.clone());
+    thread::spawn(move || while let Ok((ep,id,op))=rx.recv(){
+        ssh_rpc(&ep,id,op,&events);
+        wake();
+    });
+    let stream_generation=Arc::new(AtomicU64::new(0));
     while let Ok(command) = commands.recv() {
         let current = endpoint.lock().ok().and_then(|guard| guard.clone());
+        if let HostCommand::Ssh(id,op)=command {
+            use crate::ssh::Op;
+            if let Op::Watch(generation)=op {
+                stream_generation.store(generation,Ordering::SeqCst);
+                if !id.is_empty(){
+                    start_pty(endpoint.clone(),id,generation,stream_generation.clone(),tx.clone(),waker.clone());
+                }
+                continue
+            }
+            if let Some(ep)=current{
+                if matches!(op,Op::Exec(_)|Op::Wait|Op::Open(_)){
+                    if slow.try_send((ep,id,op)).is_err(){
+                        send_main(&tx,HostEvent::ActionError("SSH 操作队列已满".into()));
+                    }
+                }else{ssh_rpc(&ep,id,op,&tx);}
+            }else{send_main(&tx,HostEvent::ActionError("Host 尚未就绪".into()));}
+            waker();
+            continue
+        }
         if let HostCommand::Serial(id, op) = command {
             use crate::serial::Op;
             let result = current.as_ref().ok_or_else(|| "Host 尚未就绪".to_owned()).and_then(|ep| {
@@ -274,7 +306,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Serial(..) => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) => unreachable!(),
         HostCommand::Activate(target) => {
             let params = match target {
                 Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
@@ -301,7 +333,179 @@ fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     }
 }
 
-fn json_escape(text: &str) -> String {
+fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &SyncSender<HostEvent>) {
+    use crate::ssh::Op;
+    let (h, p, t) = (&ep.host, ep.port, &ep.token);
+    let sid = json_escape(&id);
+    let params = format!(r#"{{"sessionId":"{sid}"}}"#);
+    let (name, result) = match op {
+        Op::Open(options) => ("连接", rpc(h, p, t, "ssh.open", &options.0)),
+        Op::Write(bytes) => (
+            "输入",
+            rpc(
+                h,
+                p,
+                t,
+                "ssh.write",
+                &format!(r#"{{"sessionId":"{sid}","data":"{bytes}","encoding":"base64"}}"#),
+            ),
+        ),
+        Op::Exec(cmd) => (
+            "执行",
+            rpc(
+                h,
+                p,
+                t,
+                "ssh.exec",
+                &format!(
+                    r#"{{"sessionId":"{sid}","command":"{}","timeoutMs":6000,"maxChars":4096}}"#,
+                    json_escape(&cmd)
+                ),
+            ),
+        ),
+        Op::Snapshot => (
+            "快照",
+            rpc(
+                h,
+                p,
+                t,
+                "ssh.snapshot",
+                &format!(r#"{{"sessionId":"{sid}","maxRows":40,"maxChars":8192}}"#),
+            ),
+        ),
+        Op::Read => (
+            "记录",
+            rpc(
+                h,
+                p,
+                t,
+                "ssh.read",
+                &format!(r#"{{"sessionId":"{sid}","mode":"transcript","limit":20}}"#),
+            ),
+        ),
+        Op::Wait => (
+            "等待",
+            rpc(
+                h,
+                p,
+                t,
+                "ssh.wait",
+                &format!(r#"{{"sessionId":"{sid}","timeoutMs":2000}}"#),
+            ),
+        ),
+        Op::Interrupt => ("中断", rpc(h, p, t, "ssh.interrupt", &params)),
+        Op::Resize(cols, rows) => (
+            "尺寸",
+            rpc(
+                h,
+                p,
+                t,
+                "ssh.resize",
+                &format!(r#"{{"sessionId":"{sid}","cols":{cols},"rows":{rows}}}"#),
+            ),
+        ),
+        Op::Guard => ("守卫", rpc(h, p, t, "ssh.guard.get", "{}")),
+        Op::Profiles => ("档案", rpc(h, p, t, "ssh.profiles.list", "{}")),
+        Op::Changes => (
+            "主机密钥",
+            rpc(h, p, t, "ssh.hostkey.changes", r#"{"limit":10}"#),
+        ),
+        Op::Watch(_) => unreachable!(),
+    };
+    if name == "连接" && result.is_ok() {
+        if let Ok(list) = fetch_sessions(h, p, t) {
+            send_main(tx, HostEvent::Sessions(list));
+        }
+    }
+    send_main(tx, HostEvent::Ssh(id, name, result));
+}
+
+fn start_pty(
+    endpoint: SharedEndpoint,
+    id: String,
+    generation: u64,
+    active: Arc<AtomicU64>,
+    tx: SyncSender<HostEvent>,
+    wake: Waker,
+) {
+    use crate::ssh::Frame;
+    thread::spawn(move || {
+        let current = || active.load(Ordering::SeqCst) == generation;
+        let emit = |frame| {
+            let ok = tx.send(HostEvent::Pty(generation, frame)).is_ok();
+            wake();
+            ok
+        };
+        while current() {
+            let Some(ep) = endpoint.lock().ok().and_then(|g| g.clone()) else {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            };
+            let path = format!(
+                "/serialLog/ssh/terminal/stream?screen=1&sessionId={}&token={}",
+                percent(&id),
+                percent(&ep.token)
+            );
+            if let Ok(mut socket) = ws_connect(&ep.host, ep.port, &path) {
+                // Peek on idle connections so cancellation doesn't tear a partial frame.
+                while current() {
+                    if !endpoint.lock().ok().is_some_and(|g| {
+                        g.as_ref()
+                            .is_some_and(|e| e.token == ep.token && e.port == ep.port)
+                    }) {
+                        break;
+                    }
+                    let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+                    match socket.peek(&mut [0u8; 1]) {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Ok(1) => {}
+                        _ => break,
+                    }
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+                    let Ok(Some((opcode, data))) = ws_read_frame(&mut socket) else {
+                        break;
+                    };
+                    if opcode == 2 {
+                        for chunk in data.chunks(16384) {
+                            if !current() || !emit(Frame::Bytes(chunk.to_vec())) {
+                                return;
+                            }
+                        }
+                    } else {
+                        let Some(v) = std::str::from_utf8(&data)
+                            .ok()
+                            .and_then(|s| parse_json(s).ok())
+                        else {
+                            break;
+                        };
+                        let kind = v.get("type").and_then(Json::as_str);
+                        let reconnect = kind == Some("stats");
+                        let exit = kind == Some("exit");
+                        if !emit(Frame::Control(v)) || exit {
+                            return;
+                        }
+                        if reconnect {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !current() || !emit(Frame::Offline) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(900));
+        }
+    });
+}
+
+pub(crate) fn json_escape(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         match ch {
@@ -1280,12 +1484,20 @@ fn rpc(host: &str, port: u16, token: &str, action: &str, params: &str) -> Result
         "{{\"action\":\"{}\",\"params\":{},\"client\":{{\"kind\":\"shell\"}}}}",
         action, params
     );
-    let (status, text) = http_request(host, port, "/rpc", Some(token), Some(&body))?;
+    let (status, text) = if action=="ssh.open" {
+        http_request_with(host,port,"POST","/rpc",Some(token),Some(&body),Duration::from_secs(90))?
+    }else{
+        http_request(host, port, "/rpc", Some(token), Some(&body))?
+    };
     if status != 200 {
         return Err(format!("{action} HTTP {status}"));
     }
     let value = parse_json(&text).map_err(|error| format!("{action} JSON 无效: {error}"))?;
     if value.get("ok").and_then(Json::as_bool) != Some(true) {
+        if action.starts_with("ssh.") {
+            let code=value.get("error").and_then(|e|e.get("code")).and_then(Json::as_str).unwrap_or("ssh/unknown");
+            return Err(crate::ssh::failure(code));
+        }
         return Err(format!("{action} 失败: {}", text.chars().take(200).collect::<String>()));
     }
     Ok(value.get("value").cloned().unwrap_or(Json::Null))
@@ -1407,6 +1619,9 @@ fn ws_connect(host: &str, port: u16, path: &str) -> Result<TcpStream, String> {
 }
 
 fn ws_read_text(stream: &mut TcpStream) -> Result<Option<String>, String> {
+    Ok(ws_read_frame(stream)?.map(|(_,bytes)|String::from_utf8_lossy(&bytes).into_owned()))
+}
+fn ws_read_frame(stream: &mut TcpStream) -> Result<Option<(u8,Vec<u8>)>, String> {
     loop {
         let mut header = [0u8; 2];
         stream.read_exact(&mut header).map_err(|error| error.to_string())?;
@@ -1437,7 +1652,7 @@ fn ws_read_text(stream: &mut TcpStream) -> Result<Option<String>, String> {
             }
         }
         match opcode {
-            0x1 | 0x2 => return Ok(Some(String::from_utf8_lossy(&payload).to_string())),
+            0x1 | 0x2 => return Ok(Some((opcode,payload))),
             0x8 => return Ok(None),
             0x9 => {
                 let pong = masked_frame(0xA, &payload);
@@ -1742,8 +1957,8 @@ impl Parser<'_> {
 mod readonly_guard {
     use super::ALLOWED_RPC_ACTIONS;
 
-    /// B2 评审口径：Host 查询 + 会话模型控制（activate/rename/close/retry）。
-    /// SSH 写动作与 host.shutdown/host.restart 仍禁止；改动这里必须重新评审。
+    /// B4：会话、串口与 SSH 动作的精确集合。
+    /// 未授权 SSH 动作与 host.shutdown/host.restart 仍禁止；改动这里必须重新评审。
     const EXPECTED_RPC_ACTIONS: &[&str] = &[
         "host.status",
         "sessions.list",
@@ -1753,6 +1968,8 @@ mod readonly_guard {
         "sessions.close",
         "sessions.retry",
         "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read",
+        "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
+        "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
     ];
     /// host_source.rs 里静态出现的 rpc 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
     const EXPECTED_CALL_SITES: &[&str] = &[
@@ -1763,6 +1980,8 @@ mod readonly_guard {
         "sessions.close",
         "sessions.retry",
         "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read",
+        "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
+        "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
@@ -1774,8 +1993,7 @@ mod readonly_guard {
         "sessions.open",
         "host.shutdown",
         "host.restart",
-        "ssh.open",
-        "ssh.write",
+        "ssh.guard.set",
         "ssh.close",
     ];
 
@@ -1923,12 +2141,12 @@ mod readonly_guard {
     }
 
     #[test]
-    fn whitelist_is_exactly_b3_serial_actions() {
+    fn whitelist_is_exactly_b4_ssh_actions() {
         assert_eq!(ALLOWED_RPC_ACTIONS, EXPECTED_RPC_ACTIONS, "动作白名单被改动：新增动作必须重新评审");
     }
 
     #[test]
-    fn rpc_call_sites_stay_in_b3_whitelist() {
+    fn rpc_call_sites_stay_in_b4_whitelist() {
         let mut actions = rpc_call_actions(production_source());
         actions.sort();
         actions.dedup();

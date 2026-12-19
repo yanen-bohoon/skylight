@@ -534,6 +534,8 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             }
             normalize_split(s);
         }
+        HostEvent::Ssh(id,name,result)=>crate::ssh::receive(s,id,name,result),
+        HostEvent::Pty(generation,frame)=>crate::ssh::frame(s,generation,frame),
         HostEvent::Serial(id,op,result) => crate::serial::receive(s,id,op,result),
         HostEvent::ActionError(message) => {
             s.host_action_error = Some(message);

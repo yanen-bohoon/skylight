@@ -9,6 +9,7 @@ import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
 
+import { sshFixture } from './b4-ssh-fixture.mjs';
 const args = process.argv.slice(2);
 const arg = (name) => {
   const index = args.indexOf(name);
@@ -64,6 +65,7 @@ function sendReply(res, status, payload) {
 const ok = (value) => ({ ok: true, value });
 const fail = (code, message) => ({ ok: false, error: { code, message } });
 
+const ssh = args.includes('--ssh-loopback') ? sshFixture({sessions,setActive,broadcast,record,ok,fail}) : null;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (req.method === 'GET' && url.pathname === '/health') {
@@ -80,7 +82,11 @@ const server = http.createServer((req, res) => {
       let body;
       try { body = JSON.parse(raw); } catch { sendReply(res, 200, fail('host/internal', 'bad json')); return; }
       const { action, params = {} } = body;
-      record({ action: String(action), params });
+      record({ action: String(action), params: params.password === undefined ? params : {...params,password:'[redacted]'} });
+      if (ssh && action.startsWith('ssh.')) {
+        void ssh.rpc(action,params,body.client).then(result => sendReply(res,200,result));
+        return;
+      }
       if (args.includes('--serial-loopback') && action.startsWith('serial.')) {
         const reply = value => sendReply(res, 200, ok(value));
         if (action === 'serial.open' && params.path === 'FAKE-RX' && !logs.has('T')) {
@@ -187,6 +193,10 @@ server.on('upgrade', (req, socket, head) => {
   const queryToken = url.searchParams.get('token');
   if (queryToken !== token) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
   wss.handleUpgrade(req, socket, head, (ws) => {
+    if (ssh && url.pathname === '/serialLog/ssh/terminal/stream') {
+      ssh.attach(ws,url.searchParams);
+      return;
+    }
     if (url.pathname === '/events') {
       eventClients.add(ws);
       ws.on('close', () => eventClients.delete(ws));

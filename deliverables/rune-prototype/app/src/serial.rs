@@ -259,7 +259,14 @@ pub fn receive(s: &mut State, id: String, op: Op, result: Result<Json, String>) 
                             .unwrap_or("")
                     )
                 }
-                Op::Wait => format!("状态 {}",value.get("event").and_then(Json::as_str).or_else(||value.get("status").and_then(Json::as_str)).unwrap_or("在线")),
+                Op::Wait => format!(
+                    "状态 {}",
+                    value
+                        .get("event")
+                        .and_then(Json::as_str)
+                        .or_else(|| value.get("status").and_then(Json::as_str))
+                        .unwrap_or("在线")
+                ),
                 Op::Raw(_) => unreachable!(),
             };
             s.serial.note = format!("{id} · {msg}").chars().take(48).collect();
@@ -270,11 +277,16 @@ pub fn key(s: &mut State, ev: &KeyEvent, _: &mut rune::Tx) -> bool {
     if s.serial.vt.is_none() || s.serial.vt != target(s) {
         return false;
     }
-    let prefix = if s.serial.parser.screen().application_cursor() {
-        "\x1bO"
-    } else {
-        "\x1b["
+    let Some(data) = key_data(ev, s.serial.parser.screen().application_cursor()) else {
+        return false;
     };
+    if !data.is_empty() && data.len() <= 65536 {
+        request(s, Op::Write(STANDARD.encode(data)));
+    }
+    true
+}
+pub fn key_data(ev: &KeyEvent, application: bool) -> Option<String> {
+    let prefix = if application { "\x1bO" } else { "\x1b[" };
     let data = match &ev.key {
         Key::Text(t) if ev.mods.ctrl && t.len() == 1 => {
             ((t.as_bytes()[0] & 31) as char).to_string()
@@ -293,12 +305,9 @@ pub fn key(s: &mut State, ev: &KeyEvent, _: &mut rune::Tx) -> bool {
         Key::Left => format!("{prefix}D"),
         Key::Home => format!("{prefix}H"),
         Key::End => format!("{prefix}F"),
-        _ => return false,
+        _ => return None,
     };
-    if !data.is_empty() && data.len() <= 65536 {
-        request(s, Op::Write(STANDARD.encode(data)));
-    }
-    true
+    Some(data)
 }
 #[cfg(test)]
 mod tests {
