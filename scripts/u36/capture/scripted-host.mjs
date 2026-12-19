@@ -129,6 +129,16 @@ export class ScriptedHost {
       });
   }
 
+  /**
+   * 数据面心跳：给某会话推一条无副作用的 `ping` 帧。
+   *
+   * 客户端只把任何帧当作"链路还活着"的证据（重置静默计时），不认识 `ping` 类型，
+   * 不改状态也不重绘。长步骤/稳定等待期间用它避免把正常空闲误演成「数据流已中断」。
+   */
+  pingStream(sessionId) {
+    this.#deliver(`u36:stream:${sessionId}`, JSON.stringify({ type: 'ping' }));
+  }
+
   /** 订阅一条通道（主进程把帧转给渲染层）。 */
   subscribe(channel, listener) {
     // 崩溃之后没有"新连接"：不注册、也不发 reset。调用方按 close 处理这条连接。

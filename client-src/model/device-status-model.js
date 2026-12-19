@@ -237,6 +237,368 @@ export function focusDeviceOf(devices, activeSession) {
   return list[0];
 }
 
+/**
+ * 按会话把端点匹配到设备（调试提示的绑定入口）。
+ *
+ * 只认 Host 端点上的 `locator` / `bindingEvidence[].value` 与这个会话自己的
+ * `path`/`stableId` 字面相等，不看当前焦点、不按名字猜。多个不同设备同时命中
+ * 且没有唯一 `confirmed` 时返回 null——宁可这条 pane 不显示，也不把 A 的调试
+ * 状态挂到 B 上。
+ */
+export function deviceForSessionOf(devices, session) {
+  const list = Array.isArray(devices) ? devices.filter((device) => device !== null && typeof device === 'object') : [];
+  const keys = new Set([
+    typeof session?.path === 'string' ? session.path : '',
+    typeof session?.stableId === 'string' ? session.stableId : '',
+  ].filter((value) => value !== ''));
+  if (keys.size === 0) return null;
+  const matches = list.filter((device) => (Array.isArray(device.endpoints) ? device.endpoints : [])
+    .some((endpoint) => endpoint !== null && typeof endpoint === 'object' && endpoint.kind === 'serial' && (
+      keys.has(endpoint.locator)
+      || (Array.isArray(endpoint.bindingEvidence) ? endpoint.bindingEvidence : [])
+        .some((clue) => clue !== null && typeof clue === 'object' && keys.has(clue.value))
+    )));
+  if (matches.length === 0) return null;
+  const confirmed = matches.filter((device) => device.binding === 'confirmed');
+  const unique = new Set(matches.map((device) => (typeof device.deviceId === 'string' ? device.deviceId : '')));
+  if (unique.size === 1 && !unique.has('')) return matches[0];
+  if (confirmed.length === 1) return confirmed[0];
+  return null;
+}
+
+/**
+ * 调试反馈是否仍属于一个「在调试」的会话。
+ *
+ * `debug.session.close` 是 Host 侧唯一明确的正常解除信号（close 失败也按已解除处理，
+ * 避免提示永远挂着）；普通设备 RX 反馈（`source !== 'debug'`）不合成调试状态。
+ */
+export function paneDebugActiveOf(feedback) {
+  if (feedback === null || typeof feedback !== 'object') return false;
+  if (feedback.source !== 'debug') return false;
+  const action = typeof feedback.action === 'string' ? feedback.action : '';
+  if (action === 'debug.session.close') return false;
+  if (feedback.sessionState === 'closed' || feedback.sessionState === 'isolated') return false;
+  return true;
+}
+
+/**
+ * 该 pane 需要出现的局部提示类别。
+ *
+ * 普通调试（例如一次成功的 capture）只保留标题行的「调试中」；只有
+ * 等待、命中断点/观察点、恢复失败或明确 unknown 才多一条提示行。
+ */
+export function paneDebugHintOf(feedback) {
+  if (!paneDebugActiveOf(feedback)) return null;
+  const action = typeof feedback.action === 'string' ? feedback.action : '';
+  const phase = typeof feedback.phase === 'string' ? feedback.phase : '';
+  const result = feedback.result !== null && typeof feedback.result === 'object' ? feedback.result : {};
+  const core = typeof feedback.coreState === 'string'
+    ? feedback.coreState
+    : (typeof result.coreState === 'string' ? result.coreState : null);
+  const restoreRaw = feedback.restore ?? result.restore ?? null;
+  const restore = typeof restoreRaw === 'object' && restoreRaw !== null
+    ? restoreRaw.status ?? null
+    : restoreRaw;
+  const failed = phase === 'failed' || (typeof feedback.error === 'string' && feedback.error !== '');
+  // capture 也含「暂停后恢复」：restore 未确认/失败同样是恢复失败，不只看 resume。
+  // 其它失败不借「恢复失败」文案，交给 unknown 或仅保留「调试中」。
+  const restoreFailed = feedback.restoreFailed === true || result.restoreFailed === true;
+  if (restoreFailed || restore === 'unverified' || restore === 'failed') return 'resume-failed';
+  if (failed && /resume/.test(action)) return 'resume-failed';
+  if (phase === 'unknown' || phase === 'state_unknown') return 'unknown';
+  // 只把 Host 明确报的 unknown 当作未知；字段缺失保持「未提供」，不升级成结论。
+  if (core === 'unknown') return 'unknown';
+  if (phase === 'waiting' || phase === 'armed' || phase === 'queued' || phase === 'pending') return 'waiting';
+  if (core === 'halted' && /resume|step/.test(action)) return 'breakpoint';
+  return null;
+}
+
+/** 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现；空闲只读目录，调试中才读状态。 */
+export const PANE_DEBUG_POLL_MS = DEVICE_STATUS_POLL_MS;
+
+export const EMPTY_PANE_DEBUG_STATUS = Object.freeze({
+  status: 'idle',
+  sessions: Object.freeze([]),
+  bySession: Object.freeze({}),
+  devices: Object.freeze([]),
+  error: null,
+  observedAt: null,
+  pollMs: PANE_DEBUG_POLL_MS,
+});
+
+/**
+ * 按会话的调试提示模型（只读 `devices.list` / `devices.state`）。
+ *
+ * 与 `DeviceStatusModel` 的关键区别：设备按**每条会话自己的**端点匹配，不看
+ * `activeSessionId`。窗口不能发起调试，但 Agent 发起后必须自动展示，所以保留
+ * 一条只读的低频发现轮询——只对有串口会话且文档可见的窗口生效；`devices.state`
+ * 只在设备投影变化、调试进行中或用户展开/刷新时读取。它不调用任何调试动作，
+ * 也不新增调试会话。
+ */
+export class PaneDebugStatusModel {
+  #rpc;
+  #getSessions;
+  #setInterval;
+  #clearInterval;
+  #now;
+  #pollMs;
+  #snapshot = EMPTY_PANE_DEBUG_STATUS;
+  #listeners = new Set();
+  #timer = null;
+  #started = false;
+  #inFlight = null;
+  #lastFeedback = new Map();
+  #lastState = new Map();
+  #deviceSignatures = new Map();
+
+  constructor({
+    rpc,
+    getSessions = () => [],
+    setInterval: setIntervalImpl = (callback, ms) => setInterval(callback, ms),
+    clearInterval: clearIntervalImpl = (timer) => clearInterval(timer),
+    now = Date.now,
+    pollMs = PANE_DEBUG_POLL_MS,
+  } = {}) {
+    if (typeof rpc !== 'function') throw new TypeError('PaneDebugStatusModel needs rpc(action, params)');
+    this.#rpc = rpc;
+    this.#getSessions = typeof getSessions === 'function' ? getSessions : () => [];
+    this.#setInterval = setIntervalImpl;
+    this.#clearInterval = clearIntervalImpl;
+    this.#now = now;
+    this.#pollMs = Number.isInteger(pollMs) && pollMs > 0 ? pollMs : PANE_DEBUG_POLL_MS;
+  }
+
+  subscribe = (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    this.#listeners.add(listener);
+    return () => { this.#listeners.delete(listener); };
+  };
+
+  getSnapshot = () => this.#snapshot;
+
+  /** 打开时一次读取；有串口会话时才保留低频发现轮询（空窗口零请求）。 */
+  start = () => {
+    if (this.#started) return;
+    this.#started = true;
+    if (this.#serialSessions().length > 0) this.#startTimer();
+    void this.refresh();
+  };
+
+  stop = () => {
+    this.#started = false;
+    this.#stopTimer();
+  };
+
+  dispose = () => {
+    this.stop();
+    this.#listeners.clear();
+  };
+
+  #publish(patch) {
+    this.#snapshot = Object.freeze({ ...this.#snapshot, ...patch });
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(this.#snapshot);
+      } catch {
+        // 一个渲染订阅抛错不能把轮询弄停。
+      }
+    }
+  }
+
+  #serialSessions() {
+    const list = this.#getSessions();
+    if (!Array.isArray(list)) return [];
+    return list.filter((session) => session !== null && typeof session === 'object'
+      && typeof session.id === 'string' && session.id !== ''
+      && session.transport === 'serial' && session.terminal !== true);
+  }
+
+  #startTimer() {
+    if (this.#timer !== null) return;
+    const timer = this.#setInterval(() => {
+      if (!this.#started) return;
+      // 窗口不可见时不做发现轮询：没有观察者，读到的投影也没人看。
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (this.#serialSessions().length === 0) return;
+      void this.refresh();
+    }, this.#pollMs);
+    timer?.unref?.();
+    this.#timer = timer;
+  }
+
+  #stopTimer() {
+    if (this.#timer === null) return;
+    this.#clearInterval(this.#timer);
+    this.#timer = null;
+  }
+
+  #signatureOf(device) {
+    if (device === null || typeof device !== 'object') return '';
+    try {
+      const endpoints = Array.isArray(device.endpoints) ? device.endpoints : [];
+      const axes = device.axes !== null && typeof device.axes === 'object' ? device.axes : {};
+      // 只看身份/值/原因，不看时间戳：轴 TTL 过期时 Host 会用 now 重算 observedAt/validUntil，
+      // 值没变就不该把每个 2s 拍都变成一次 devices.state 读取。
+      return JSON.stringify({
+        binding: device.binding ?? null,
+        endpoints: endpoints.map((endpoint) => ({
+          kind: endpoint?.kind ?? null,
+          locator: endpoint?.locator ?? null,
+          binding: endpoint?.binding ?? null,
+          present: endpoint?.present ?? null,
+          deviceId: endpoint?.deviceId ?? null,
+          clues: Array.isArray(endpoint?.bindingEvidence)
+            ? endpoint.bindingEvidence.map((clue) => clue?.value ?? null)
+            : [],
+        })),
+        axes: Object.fromEntries(Object.entries(axes).map(([name, row]) => [name, {
+          value: row?.value ?? null,
+          reason: row?.unavailableReason ?? null,
+        }])),
+      });
+    } catch {
+      return '';
+    }
+  }
+
+  refresh = async ({ force = false } = {}) => {
+    if (this.#inFlight !== null) return this.#inFlight;
+    this.#inFlight = (async () => {
+      const sessions = this.#serialSessions();
+      if (sessions.length === 0) {
+        this.#stopTimer();
+        this.#lastFeedback.clear();
+        this.#lastState.clear();
+        this.#deviceSignatures.clear();
+        this.#publish({ ...EMPTY_PANE_DEBUG_STATUS, status: 'ready', observedAt: this.#now(), pollMs: this.#pollMs });
+        return this.#snapshot;
+      }
+      this.#startTimer();
+      let listed;
+      try {
+        listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+      } catch (error) {
+        listed = { ok: false, error: { code: 'transport/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+      }
+      const observedAt = this.#now();
+      if (listed === null || typeof listed !== 'object' || listed.ok !== true) {
+        // 列表读取失败只清展示数据、不停止发现轮询：有会话时下一拍继续重试，恢复后自动出现。
+        this.#lastFeedback.clear();
+        this.#lastState.clear();
+        this.#deviceSignatures.clear();
+        this.#publish({
+          ...EMPTY_PANE_DEBUG_STATUS,
+          status: 'unavailable',
+          error: failureOf(listed, 'device/query-failed'),
+          observedAt,
+          pollMs: this.#pollMs,
+        });
+        return this.#snapshot;
+      }
+      const devices = Array.isArray(listed.value?.devices) ? listed.value.devices : [];
+      const matches = sessions.map((session) => ({ session, device: deviceForSessionOf(devices, session) }));
+      const wanted = new Map();
+      for (const match of matches) {
+        const device = match.device;
+        if (device === null || typeof device.deviceId !== 'string' || device.deviceId === '') continue;
+        if (!wanted.has(device.deviceId)) wanted.set(device.deviceId, device);
+      }
+      const byDevice = new Map();
+      let readError = null;
+      for (const [deviceId, device] of wanted) {
+        const signature = this.#signatureOf(device);
+        const changed = this.#deviceSignatures.get(deviceId) !== signature;
+        this.#deviceSignatures.set(deviceId, signature);
+        const active = this.#lastFeedback.has(deviceId);
+        // 投影没变且没有进行中的调试时复用上一条读取：发现轮询只读目录，不刷状态。
+        // 手动刷新（展开/点刷新/窗口重新聚焦）用 force 显式重读。
+        if (!force && !changed && !active) {
+          const known = this.#lastState.get(deviceId) ?? null;
+          byDevice.set(deviceId, known ?? { feedback: null, evidenceRef: null, error: null });
+          continue;
+        }
+        let stateResult;
+        try {
+          stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
+        } catch (error) {
+          stateResult = { ok: false, error: { code: 'transport/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+        }
+        if (stateResult !== null && typeof stateResult === 'object' && stateResult.ok === true
+          && stateResult.value !== null && typeof stateResult.value === 'object'
+          && stateResult.value.deviceId === deviceId) {
+          const recent = stateResult.value.recent !== null && typeof stateResult.value.recent === 'object'
+            ? stateResult.value.recent
+            : null;
+          const raw = recent?.feedback ?? null;
+          const feedback = paneDebugActiveOf(raw) ? raw : null;
+          const evidenceRef = feedback !== null && feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
+            ? feedback.evidenceRef
+            : (recent?.evidenceRef !== null && typeof recent?.evidenceRef === 'object' ? recent.evidenceRef : null);
+          if (feedback === null) this.#lastFeedback.delete(deviceId);
+          else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
+          const record = { feedback, evidenceRef, error: null };
+          this.#lastState.set(deviceId, record);
+          byDevice.set(deviceId, record);
+        } else {
+          readError = failureOf(stateResult, 'device/query-failed');
+          // 一次读失败不清掉上一条真实反馈：保留并让渲染层如实标失效，不伪造新状态。
+          const kept = this.#lastState.get(deviceId) ?? { feedback: null, evidenceRef: null, error: null };
+          byDevice.set(deviceId, { ...kept, error: readError });
+        }
+      }
+      for (const deviceId of [...this.#lastFeedback.keys()]) {
+        if (!wanted.has(deviceId)) this.#lastFeedback.delete(deviceId);
+      }
+      for (const deviceId of [...this.#lastState.keys()]) {
+        if (!wanted.has(deviceId)) {
+          this.#lastState.delete(deviceId);
+          this.#deviceSignatures.delete(deviceId);
+        }
+      }
+      const views = [];
+      const bySession = {};
+      for (const { session, device } of matches) {
+        const deviceId = device !== null && typeof device.deviceId === 'string' ? device.deviceId : null;
+        const record = deviceId !== null ? byDevice.get(deviceId) ?? null : null;
+        const feedback = record?.feedback ?? null;
+        const view = Object.freeze({
+          sessionId: session.id,
+          deviceId,
+          feedback,
+          evidenceRef: record?.evidenceRef ?? null,
+          active: feedback !== null,
+          kind: paneDebugHintOf(feedback),
+          stale: feedback?.stale === true,
+          expired: feedback?.expired === true,
+          readError: record?.error ?? null,
+        });
+        bySession[session.id] = view;
+        views.push(view);
+      }
+      this.#publish({
+        status: 'ready',
+        sessions: Object.freeze(views),
+        bySession: Object.freeze(bySession),
+        devices: Object.freeze(devices),
+        error: readError,
+        observedAt,
+        pollMs: this.#pollMs,
+      });
+      return this.#snapshot;
+    })();
+    try {
+      return await this.#inFlight;
+    } finally {
+      this.#inFlight = null;
+    }
+  };
+}
+
+/** 组合根/面板用的工厂（与其它模型一致的 `new` 面）。 */
+export function createPaneDebugStatusModel(options) {
+  return new PaneDebugStatusModel(options);
+}
+
 function failureOf(result, fallbackCode) {
   const error = result !== null && typeof result === 'object' && result.error !== null && typeof result.error === 'object'
     ? result.error

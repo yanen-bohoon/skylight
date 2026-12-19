@@ -1,63 +1,18 @@
 /**
- * 紧凑设备状态摘要（阶段 4，item 104）。
+ * 按会话的调试提示（pane 标题行 + 局部提示行）。
  *
- * 纯渲染：不订阅、不发请求、不计算设备真相。输入是 `model/device-status-model` 的快照
- * 加上面板已经拿到的会话日志行；输出是一段可折叠的摘要条。所有实时值都带来源/观测时间
- * 或明确的「未知 / 未提供 / 未接入 / 未验证」。
+ * 纯渲染：输入是 `model/device-status-model` 的 `PaneDebugStatusModel` 单会话视图，
+ * 输出只属于该 pane 的节点。普通运行没有调试反馈就不渲染；有调试会话时标题行保留
+ * 一枚「调试中」细节块，只有等待/命中断点/恢复失败/未知才多一条局部提示。
  *
- * 渲染规则（设计与任务卡）：
- * - 五类徽标只按模型里的单张映射表（`deviceDisplayStateOf`）显示，UI 不另算优先级；
- * - 断线/过期时实时字段标「（已失效）」并保留最后观测时间；
- * - 当前操作者/动作/阶段/进度/等待原因在批次 2 前一律「未提供」；
- * - 最近验证「未验证（Host 无验证记录）」；外部编译 / IDE / 仪器「未接入」；
- * - 证据只跳 Host 引用（`log`/`raw` 字节游标）；没有引用就显示「无法定位」，不猜位置。
+ * A7 同源字段（operationId/observedAt/snapshotId/evidenceRef/core/restore/source，
+ * stale 与 expired 分开）保留在 `[data-sh-device-summary]` 里，用原生 details 元素
+ * 展开完整结果；没有引用就写「无法定位」，不猜。
  */
 
 import { formatHostTime, hostTimeDate } from '../lib/model-helpers.js';
 import { translateZh } from '../lib/i18n.js';
-
-const BINDING_LABEL_KEYS = Object.freeze({
-  confirmed: 'deviceBindingConfirmed',
-  candidate: 'deviceBindingCandidate',
-  ambiguous: 'deviceBindingAmbiguous',
-  offline: 'deviceBindingOffline',
-});
-
-const DISPLAY_LABEL_KEYS = Object.freeze({
-  'no-probe': 'deviceStateNoProbe',
-  'probe-only': 'deviceStateProbeOnly',
-  running: 'deviceStateRunning',
-  paused: 'deviceStatePaused',
-  disconnected: 'deviceStateDisconnected',
-  unknown: 'deviceStateUnknown',
-});
-
-/** 徽标颜色只作辅助：文字必须独立可读（灰度下也能分辨）。 */
-const DISPLAY_TONE = Object.freeze({
-  'no-probe': 'neutral',
-  'probe-only': 'info',
-  running: 'ok',
-  paused: 'warn',
-  disconnected: 'danger',
-  unknown: 'neutral',
-});
-
-const BINDING_TONE = Object.freeze({
-  confirmed: 'ok',
-  candidate: 'warn',
-  ambiguous: 'danger',
-  offline: 'danger',
-});
-
-export function bindingLabelOf(t, binding) {
-  const key = BINDING_LABEL_KEYS[binding];
-  return typeof key === 'string' ? t(key) : t('deviceBindingUnknown');
-}
-
-export function displayStateLabelOf(t, state) {
-  const key = DISPLAY_LABEL_KEYS[state];
-  return typeof key === 'string' ? t(key) : t('deviceStateUnknown');
-}
+import { paneDebugActiveOf } from '../model/device-status-model.js';
 
 /** 绝对时间（本地时区）：最后观测不能只给相对时间。 */
 export function absoluteTimeText(value) {
@@ -68,99 +23,75 @@ export function absoluteTimeText(value) {
     + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-/** 一条轴的原值文案：`cpu=unknown(target-absent)`；缺原因时只写 `cpu=unknown`。 */
-export function axisTextOf(row) {
-  const name = typeof row?.name === 'string' ? row.name : '';
-  const value = typeof row?.value === 'string' ? row.value : 'unknown';
-  const reason = typeof row?.unavailableReason === 'string' && row.unavailableReason !== ''
-    ? `(${row.unavailableReason})`
-    : '';
-  return `${name}=${value}${reason}`;
-}
-
-/** 六轴原值的一行摘要（值为 Host 原样，不做归并）。 */
-export function axisSummaryText(rows) {
-  const list = Array.isArray(rows) ? rows : [];
-  return list.map(axisTextOf).join(' · ');
-}
-
-/** 一条轴的证据行：source / observedAt / validUntil / reason / 最后观测。 */
-export function axisEvidenceText(row) {
-  const parts = [];
-  parts.push(axisTextOf(row));
-  if (typeof row?.source === 'string' && row.source !== '') parts.push(`source=${row.source}`);
-  if (Number.isFinite(row?.observedAt)) parts.push(`observedAt=${absoluteTimeText(row.observedAt) ?? formatHostTime(row.observedAt, '—')}`);
-  if (Number.isFinite(row?.validUntil)) parts.push(`validUntil=${absoluteTimeText(row.validUntil) ?? formatHostTime(row.validUntil, '—')}`);
-  if (row?.lastObservation !== null && typeof row?.lastObservation === 'object'
-    && Number.isFinite(row.lastObservation.observedAt)) {
-    parts.push(`lastObservation=${absoluteTimeText(row.lastObservation.observedAt) ?? formatHostTime(row.lastObservation.observedAt, '—')}`);
-  }
-  return parts.join(' · ');
-}
-
-function badge(h, { label, tone, dataName, value }) {
-  return h('span', {
-    className: 'sh-device-badge',
-    'data-sh-device-badge': dataName,
-    'data-sh-device-tone': tone,
-    [dataName]: value,
-    style: {
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: '4px',
-      padding: '1px 7px',
-      borderRadius: '999px',
-      border: '.5px solid var(--sh-border-3, var(--dsl-line-strong))',
-      font: 'var(--sh-font-12, 12px)',
-      whiteSpace: 'nowrap',
-    },
-  }, label);
-}
-
-function deviceStatusLine(h, key, children, data = {}) {
-  return h('div', {
-    key,
-    className: 'sh-device-status-line',
-    style: {
-      display: 'flex',
-      flexWrap: 'wrap',
-      alignItems: 'baseline',
-      gap: '6px 10px',
-      font: 'var(--sh-font-12, 12px)',
-      color: 'var(--sh-text-2, var(--dsl-text-2))',
-      minWidth: '0',
-    },
-    ...data,
-  }, ...children);
-}
-
-function feedbackFullTextOf(feedback, ref, t) {
+function fieldOf(feedback, key) {
+  if (feedback === null || typeof feedback !== 'object') return null;
+  if (feedback[key] !== undefined && feedback[key] !== null) return feedback[key];
   const result = feedback.result !== null && typeof feedback.result === 'object' ? feedback.result : {};
-  const pick = (key) => (
-    feedback[key] !== undefined && feedback[key] !== null
-      ? feedback[key]
-      : (result[key] !== undefined && result[key] !== null ? result[key] : null)
-  );
-  const observedAt = pick('observedAt') ?? (Number.isFinite(feedback.hostTime) ? feedback.hostTime : null);
+  return result[key] !== undefined && result[key] !== null ? result[key] : null;
+}
+
+function restoreOf(feedback) {
+  const value = fieldOf(feedback, 'restore');
+  if (value !== null && typeof value === 'object') {
+    return typeof value.status === 'string' ? value.status : 'unknown';
+  }
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * Host 的 `result.source`（real/simulated）优先；没有 result 的旧/替代后端按
+ * 反馈自带的 simulated/openocd 事实标注，最后才退回 source=debug，不冒充 real。
+ */
+function sourceOf(feedback) {
+  const result = feedback?.result !== null && typeof feedback?.result === 'object' ? feedback.result : {};
+  if (typeof result.source === 'string' && result.source !== '') return result.source;
+  if (feedback?.source === 'debug') {
+    if (feedback.simulated === true) return 'simulated';
+    if (feedback.openocd === true) return 'openocd';
+  }
+  return typeof feedback?.source === 'string' && feedback.source !== '' ? feedback.source : null;
+}
+
+function observedAtOf(feedback) {
+  if (Number.isFinite(feedback?.observedAt)) return feedback.observedAt;
+  if (Number.isFinite(feedback?.hostTime)) return feedback.hostTime;
+  return null;
+}
+
+function snapshotIdOf(feedback, ref) {
+  if (typeof feedback?.snapshotId === 'string' && feedback.snapshotId !== '') return feedback.snapshotId;
+  if (ref !== null && typeof ref === 'object' && typeof ref.snapshotId === 'string' && ref.snapshotId !== '') {
+    return ref.snapshotId;
+  }
+  return null;
+}
+
+/** 完整结果：所有 A7 字段原样列出，`stale` 与 `expired` 分开。 */
+export function feedbackFullTextOf(feedback, ref, t = translateZh) {
+  if (feedback === null || typeof feedback !== 'object') return '';
+  const operationId = fieldOf(feedback, 'operationId');
+  const observedAt = observedAtOf(feedback);
   const rows = [
-    ['operationId', pick('operationId')],
-    ['action', pick('action')],
-    ['phase', pick('phase')],
-    ['core', pick('coreState')],
-    ['restore', pick('restore')],
-    ['snapshotId', pick('snapshotId')],
-    ['snapshotState', pick('snapshotState')],
-    ['expired', pick('expired')],
-    ['expiredReason', pick('expiredReason')],
+    ['operationId', operationId],
+    ['action', fieldOf(feedback, 'action')],
+    ['phase', fieldOf(feedback, 'phase')],
+    ['core', fieldOf(feedback, 'coreState')],
+    ['coreState', fieldOf(feedback, 'coreState')],
+    ['restore', restoreOf(feedback)],
+    ['source', sourceOf(feedback)],
+    ['snapshotId', snapshotIdOf(feedback, ref)],
+    ['snapshotState', fieldOf(feedback, 'snapshotState')],
+    ['expired', fieldOf(feedback, 'expired')],
+    ['expiredReason', fieldOf(feedback, 'expiredReason')],
     ['observedAt', observedAt],
-    ['stale', pick('stale')],
-    ['staleReason', pick('staleReason')],
-    ['captureStatus', pick('captureStatus')],
-    ['before', pick('before')],
-    ['after', pick('after')],
-    ['stopId', pick('stopId')],
-    ['error', pick('error')],
-    ['warning', pick('warning')],
+    ['stale', fieldOf(feedback, 'stale')],
+    ['staleReason', fieldOf(feedback, 'staleReason')],
+    ['captureStatus', fieldOf(feedback, 'captureStatus')],
+    ['before', fieldOf(feedback, 'before')],
+    ['after', fieldOf(feedback, 'after')],
+    ['stopId', fieldOf(feedback, 'stopId')],
+    ['error', fieldOf(feedback, 'error')],
+    ['warning', fieldOf(feedback, 'warning')],
     ['evidenceRef', ref],
   ];
   const lines = [];
@@ -174,327 +105,173 @@ function feedbackFullTextOf(feedback, ref, t) {
   return lines.join('\n');
 }
 
-function feedbackNode(h, t, view) {
-  const feedback = view.recent !== null && typeof view.recent === 'object' && view.recent.feedback !== null
-    ? view.recent.feedback
-    : view.feedback;
-  const legacyRef = view.recent !== null && typeof view.recent === 'object' && view.recent.evidenceRef !== null
-    ? view.recent.evidenceRef
-    : (view.evidenceRef ?? null);
-  if (feedback === null || typeof feedback !== 'object') {
-    return deviceStatusLine(h, 'feedback', [t('deviceNoFeedback')], {
-      'data-sh-device-feedback': 'none',
-    });
+function evidenceTextOf(ref, snapshotId, operationId, t) {
+  if (ref === null || typeof ref !== 'object') return t('deviceEvidenceMissing');
+  if (ref.kind === 'snapshot') {
+    return `${t('deviceEvidence')}：snapshot · snapshotId=${ref.snapshotId ?? snapshotId ?? ''}`;
   }
+  if (ref.kind === 'operation') {
+    return `${t('deviceEvidence')}：operation · operationId=${ref.operationId ?? operationId ?? ''}`;
+  }
+  return `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`;
+}
+
+const HINT_COPY = Object.freeze({
+  waiting: Object.freeze({ title: 'debugHintWaitingTitle', body: 'debugHintWaitingBody' }),
+  breakpoint: Object.freeze({ title: 'debugHintBreakpointTitle', body: 'debugHintBreakpointBody' }),
+  'resume-failed': Object.freeze({ title: 'debugHintResumeFailedTitle', body: 'debugHintResumeFailedBody' }),
+  unknown: Object.freeze({ title: 'debugHintUnknownTitle', body: 'debugHintUnknownBody' }),
+});
+
+/**
+ * 单会话调试提示。
+ *
+ * 返回 `{ chip, hint }`：
+ * - `chip`：标题行里的「调试中」details 块（无调试反馈时为 null）；
+ * - `hint`：只有等待/命中断点/恢复失败/未知时才有的局部单条提示（其余为 null）。
+ *
+ * `view` 来自 `PaneDebugStatusModel` 快照；`sessionId` 由调用方按 pane 显式传入，
+ * 渲染层不再猜「当前焦点是谁」。
+ */
+export function renderPaneDebugStatus(h, view, handlers = {}) {
+  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
+  const none = Object.freeze({ chip: null, hint: null });
+  if (view === null || typeof view !== 'object' || view.active !== true
+    || view.feedback === null || typeof view.feedback !== 'object'
+    || !paneDebugActiveOf(view.feedback)) return none;
+  const feedback = view.feedback;
   const ref = feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
     ? feedback.evidenceRef
-    : legacyRef;
-  const debugFeedback = typeof feedback.operationId === 'string' || feedback.source === 'debug'
-    || feedback.snapshotId !== undefined || feedback.result !== undefined;
-  const observedAt = Number.isFinite(feedback.observedAt)
-    ? feedback.observedAt
-    : (Number.isFinite(feedback.hostTime) ? feedback.hostTime : null);
-  const time = observedAt !== null ? formatHostTime(observedAt, t('timeUnavailable')) : t('timeUnavailable');
-  const source = feedback.source === 'device'
-    ? 'device'
-    : feedback.source === 'debug' ? t('deviceFeedbackDebugSource') : t('deviceFeedbackUnknownSource');
-  const text = typeof feedback.text === 'string' ? feedback.text : '';
-  const staleFlag = debugFeedback ? feedback.stale === true : view.stale === true;
-  const staleTag = staleFlag ? ` ${t('deviceStaleSuffix')}` : '';
-  const expired = debugFeedback && feedback.expired === true;
+    : (view.evidenceRef !== null && typeof view.evidenceRef === 'object' ? view.evidenceRef : null);
+  const operationId = typeof feedback.operationId === 'string' && feedback.operationId !== ''
+    ? feedback.operationId
+    : null;
+  const observedAt = observedAtOf(feedback);
+  const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
+  const snapshotId = snapshotIdOf(feedback, ref);
+  const core = typeof feedback.coreState === 'string' && feedback.coreState !== '' ? feedback.coreState : null;
+  const restore = restoreOf(feedback);
+  const source = sourceOf(feedback);
+  const stale = feedback.stale === true;
+  const expired = feedback.expired === true;
   const expiredReason = typeof feedback.expiredReason === 'string' && feedback.expiredReason !== ''
     ? feedback.expiredReason
     : null;
-  const operationId = typeof feedback.operationId === 'string' && feedback.operationId !== '' ? feedback.operationId : null;
-  const snapshotId = typeof feedback.snapshotId === 'string' && feedback.snapshotId !== ''
-    ? feedback.snapshotId
-    : (ref !== null && typeof ref === 'object' && typeof ref.snapshotId === 'string' ? ref.snapshotId : null);
-  const observedText = observedAt !== null ? (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—')) : null;
-
-  let evidenceText = t('deviceEvidenceMissing');
-  if (ref !== null && typeof ref === 'object') {
-    if (ref.kind === 'snapshot') {
-      evidenceText = `${t('deviceEvidence')}：snapshot · snapshotId=${ref.snapshotId ?? snapshotId ?? ''}`;
-    } else if (ref.kind === 'operation') {
-      evidenceText = `${t('deviceEvidence')}：operation · operationId=${ref.operationId ?? operationId ?? ''}`;
-    } else {
-      evidenceText = `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`;
-    }
-  }
-  const evidenceTitle = ref !== null && typeof ref === 'object'
-    ? `${ref.kind} · ${ref.sessionId ?? ''} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`
-    : undefined;
+  const evidenceText = evidenceTextOf(ref, snapshotId, operationId, t);
   const openable = ref !== null && typeof ref === 'object' && (ref.kind === 'log' || ref.kind === 'raw');
-  const showDetails = debugFeedback || snapshotId !== null || ref !== null || typeof feedback.fullText === 'string';
-  const details = showDetails
-    ? h('details', {
-      key: 'feedback-details',
-      className: 'sh-device-feedback-details',
-      'data-sh-device-feedback-details': 'true',
-      style: { width: '100%', minWidth: '0' },
-    },
-      h('summary', {
-        key: 'summary',
-        style: { cursor: 'pointer', font: 'var(--sh-font-12, 12px)' },
-      }, t('deviceExpandResult')),
-      h('pre', {
-        key: 'full',
-        className: 'sh-device-feedback-full',
-        'data-sh-device-feedback-full': 'true',
-        style: {
-          whiteSpace: 'pre-wrap',
-          wordBreak: 'break-word',
-          margin: '4px 0 0',
-          font: 'var(--sh-font-12, 12px)',
-          color: 'var(--sh-text-2, var(--dsl-text-2))',
-        },
-      }, feedbackFullTextOf(feedback, ref, t)))
-    : null;
+  const fullText = feedbackFullTextOf(feedback, ref, t);
+  const refresh = typeof handlers.onRefresh === 'function' ? handlers.onRefresh : null;
+  const openEvidence = typeof handlers.onOpenEvidence === 'function' ? handlers.onOpenEvidence : null;
 
-  return deviceStatusLine(h, 'feedback', [
-    h('span', { key: 'label' }, t('deviceRecentFeedback')),
-    h('span', { key: 'badge', className: 'sh-device-source', 'data-sh-device-feedback-source': feedback.source ?? 'unknown' },
-      `[${source}] ${time}${staleTag}`),
-    operationId !== null
-      ? h('span', {
+  const summaryChildren = [
+    h('span', { key: 'tag', className: 'dsl-debug-chip-tag' }, t('debugActive')),
+    operationId === null
+      ? null
+      : h('span', {
         key: 'operation',
-        className: 'sh-device-operation',
         'data-sh-device-operation-id': operationId,
-        style: { whiteSpace: 'nowrap', font: 'var(--sh-font-12, 12px)' },
-      }, `${t('deviceFeedbackOperation')}：${operationId}`)
-      : null,
-    observedAt !== null
-      ? h('span', {
-        key: 'observed',
-        className: 'sh-device-observed-at',
-        'data-sh-device-feedback-observed-at': String(observedAt),
-        title: observedText ?? time,
-        style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-      }, `${t('deviceFeedbackObservedAt')}：${observedText ?? time}`)
-      : null,
-    snapshotId !== null
-      ? h('span', {
+        className: 'dsl-debug-chip-op',
+      }, operationId),
+    core === null ? null : h('span', { key: 'core', 'data-sh-device-core': core }, `core=${core}`),
+    restore === null ? null : h('span', { key: 'restore', 'data-sh-device-restore': restore }, `restore=${restore}`),
+    source === null ? null : h('span', { key: 'source', 'data-sh-device-source': source }, `source=${source}`),
+    snapshotId === null
+      ? null
+      : h('span', {
         key: 'snapshot',
-        className: 'sh-device-snapshot',
         'data-sh-device-snapshot-id': snapshotId,
-        style: { font: 'var(--sh-font-12, 12px)' },
-      }, `${t('deviceFeedbackSnapshot')}：${snapshotId}`)
-      : null,
+      }, `${t('deviceFeedbackSnapshot')} ${snapshotId}`),
+    observedAt === null
+      ? null
+      : h('span', {
+        key: 'observed',
+        'data-sh-device-feedback-observed-at': String(observedAt),
+        title: observedText ?? undefined,
+      }, `${t('deviceFeedbackObservedAt')} ${observedText ?? formatHostTime(observedAt, '—')}`),
+    h('span', { key: 'evidence', 'data-sh-device-evidence': ref === null ? 'missing' : ref.kind, title: fullText },
+      evidenceText),
     expired
       ? h('span', {
         key: 'expired',
-        className: 'sh-device-expired',
         'data-sh-device-feedback-expired': 'true',
         ...expiredReason === null ? {} : { 'data-sh-device-feedback-expired-reason': expiredReason },
-        style: { color: 'var(--sh-danger, #e04a4a)' },
+        className: 'dsl-debug-chip-expired',
       }, `${t('deviceFeedbackExpired')}${expiredReason === null ? '' : `（${expiredReason}）`}`)
       : null,
-    h('span', {
-      key: 'text',
-      className: 'sh-device-feedback-text',
-      title: text,
-      style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '52ch' },
-    }, text),
-    ref !== null && typeof ref === 'object'
+    stale
       ? h('span', {
-        key: 'evidence',
-        'data-sh-device-evidence': ref.kind,
-        title: evidenceTitle,
-        style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-      }, evidenceText)
-      : h('span', {
-        key: 'no-evidence',
-        'data-sh-device-evidence': 'missing',
-        style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-      }, t('deviceEvidenceMissing')),
-    openable && typeof view.onOpenEvidence === 'function'
+        key: 'stale',
+        'data-sh-device-feedback-stale': 'true',
+        className: 'dsl-debug-chip-stale',
+      }, t('deviceStaleSuffix'))
+      : null,
+  ].filter((part) => part !== null);
+
+  const chip = h('details', {
+    key: 'debug-chip',
+    className: 'dsl-debug-chip',
+    // A7 的稳定选择器：现在挂在所属 pane 的标题行，按会话绑定（见 data-dsh-debug-session）。
+    'data-sh-device-summary': 'true',
+    'data-sh-device-feedback-details': 'true',
+    'data-sh-device-session-id': view.sessionId,
+    'data-dsh-debug-session': view.sessionId,
+    'data-dsh-debug-kind': view.kind ?? 'debugging',
+    'data-sh-device-feedback-source': typeof feedback.source === 'string' ? feedback.source : 'unknown',
+    // 展开完整证据是按需刷新点：只重读设备投影，不发任何调试动作。
+    onToggle: (event) => {
+      const open = event !== null && typeof event === 'object'
+        && event.currentTarget !== null && event.currentTarget !== undefined
+        && event.currentTarget.open === true;
+      if (open && refresh !== null) refresh();
+    },
+  },
+    h('summary', { key: 'summary', className: 'dsl-debug-chip-summary', title: fullText }, summaryChildren),
+    h('pre', {
+      key: 'full',
+      className: 'dsl-debug-chip-full',
+      'data-sh-device-feedback-full': 'true',
+    }, fullText),
+    openable && openEvidence !== null
       ? h('button', {
-        key: 'open',
+        key: 'open-evidence',
         type: 'button',
         className: 'sh-btn',
         'data-sh-device-evidence-open': ref.kind,
-        onClick: () => view.onOpenEvidence(ref),
+        onClick: () => openEvidence(ref),
       }, ref.kind === 'log' ? t('deviceOpenInLog') : t('deviceOpenInHistory'))
       : null,
-    details,
-  ], { 'data-sh-device-feedback': 'present' });
-}
+    refresh === null
+      ? null
+      : h('button', {
+        key: 'refresh',
+        type: 'button',
+        className: 'sh-btn',
+        'data-sh-device-refresh': 'true',
+        onClick: () => refresh(),
+      }, t('deviceRefresh')),
+  );
 
-/**
- * 紧凑摘要条。`view` 为模型快照加上：
- * - `feedback` / `evidenceRef`：面板从当前会话日志得来的兜底反馈（Host `recent` 优先）；
- * - `onOpenEvidence(ref)` / `onRefresh()`：两个显式动作（打开现有日志/历史、重读投影）。
- */
-export function renderDeviceStatusSummary(h, view, handlers = {}) {
-  const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
-  const source = view !== null && typeof view === 'object' ? view : {};
-  const status = typeof source.status === 'string' ? source.status : 'idle';
-  const refresh = typeof handlers.onRefresh === 'function' ? handlers.onRefresh : null;
-  const frame = (children, data = {}) => h('section', {
-    className: 'sh-device-status',
-    'data-sh-device-status': status,
-    'data-sh-device-stale': source.stale === true ? 'true' : 'false',
-    ...data,
-    style: {
-      flex: 'none',
-      display: 'grid',
-      gap: '4px',
-      padding: '8px 12px',
-      border: '.5px solid var(--sh-border-4, var(--dsl-line))',
-      borderRadius: 'var(--sh-radius-4, 10px)',
-      background: 'var(--sh-bg-2, var(--dsl-bg-elev))',
-      color: 'var(--sh-text-1, var(--dsl-text))',
-      minWidth: '0',
+  const copy = HINT_COPY[view.kind] ?? null;
+  const hint = copy === null
+    ? null
+    : h('div', {
+      key: 'debug-hint',
+      className: `dsl-presence dsl-presence-debug dsl-presence-debug-${view.kind}`,
+      role: view.kind === 'resume-failed' ? 'alert' : 'status',
+      'aria-live': 'polite',
+      'data-dsh-debug-hint': view.kind,
+      'data-dsh-debug-session': view.sessionId,
+      'data-dsl-session-id': view.sessionId,
     },
-  }, ...children);
-
-  if (status === 'idle' || status === 'loading') {
-    return frame([
-      h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-      h('span', { key: 'loading' }, t('deviceStatusLoading')),
-    ], { 'data-sh-device-empty': 'loading' });
-  }
-  if (status === 'unavailable') {
-    const error = source.error !== null && typeof source.error === 'object' ? source.error : {};
-    return frame([
-      h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-      h('span', { key: 'copy', 'data-sh-device-unavailable': error.code ?? 'unavailable' }, t('deviceStatusUnavailable')),
-      typeof error.code === 'string' && error.code !== ''
-        ? h('span', { key: 'code', style: { color: 'var(--sh-text-3, var(--dsl-text-3))' } }, `${error.code}${error.message ? `: ${error.message}` : ''}`)
-        : null,
-      refresh !== null
-        ? h('button', { key: 'retry', type: 'button', className: 'sh-btn', 'data-sh-device-refresh': 'true', onClick: refresh }, t('retry'))
-        : null,
-    ], { 'data-sh-device-unavailable': 'true' });
-  }
-
-  const selected = source.selected !== null && typeof source.selected === 'object' ? source.selected : null;
-  if (selected === null) {
-    return frame([
-      h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-      h('span', { key: 'empty', 'data-sh-device-empty': 'true' }, t('deviceStatusEmpty')),
-      refresh !== null
-        ? h('button', { key: 'refresh', type: 'button', className: 'sh-btn', 'data-sh-device-refresh': 'true', onClick: refresh }, t('retry'))
-        : null,
-    ]);
-  }
-
-  const binding = typeof source.binding === 'string' ? source.binding : null;
-  const displayState = typeof source.displayState === 'string' ? source.displayState : 'unknown';
-  const displayLabel = displayStateLabelOf(t, displayState);
-  const conflict = source.conflict === true;
-  const alias = typeof selected.alias === 'string' && selected.alias !== '' ? selected.alias : null;
-  const deviceId = typeof selected.deviceId === 'string' ? selected.deviceId : '';
-  const rows = Array.isArray(source.axisRows) ? source.axisRows : [];
-  const staleReason = rows.find((row) => typeof row.unavailableReason === 'string' && row.unavailableReason !== '')?.unavailableReason ?? null;
-  // 证据缺口是 Host 的账（droppedLines/连接丢帧），不是设备故障；单独成一句，不并入「异常」。
-  const droppedLines = Number.isFinite(source.droppedLines) ? Math.max(0, Math.round(source.droppedLines)) : 0;
-  const streamGapLines = Number.isFinite(source.streamGapLines) ? Math.max(0, Math.round(source.streamGapLines)) : 0;
-  const hasGap = droppedLines > 0 || streamGapLines > 0;
-  const interfaceRow = rows.find((row) => row.name === 'interface') ?? null;
-  // 无板夹具：轴来源以 `fixture` 开头时必须在画面上标注「夹具模拟」，不能当成实机结果。
-  const fixture = rows.some((row) => typeof row.source === 'string' && row.source.startsWith('fixture'));
-  const capturedAt = absoluteTimeText(source.capturedAt);
-  const lastObserved = absoluteTimeText(source.lastObservedAt);
-  const staleTag = source.stale === true ? t('deviceStaleSuffix') : '';
-
-  const onlineText = interfaceRow === null
-    ? t('deviceOnlineEvidence') + '：' + t('deviceUnknown')
-    : [
-      `${t('deviceOnlineEvidence')}：interface=${interfaceRow.value}`,
-      interfaceRow.unavailableReason !== null ? `(${interfaceRow.unavailableReason})` : null,
-      interfaceRow.source !== null ? `source=${interfaceRow.source}` : null,
-      Number.isFinite(interfaceRow.observedAt) ? `observedAt=${absoluteTimeText(interfaceRow.observedAt) ?? formatHostTime(interfaceRow.observedAt, '—')}` : null,
-      Number.isFinite(interfaceRow.validUntil) ? `validUntil=${absoluteTimeText(interfaceRow.validUntil) ?? formatHostTime(interfaceRow.validUntil, '—')}` : null,
-    ].filter((part) => part !== null).join(' · ');
-
-  return frame([
-    h('div', {
-      key: 'head',
-      className: 'sh-device-status-head',
-      style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', minWidth: '0' },
-    },
-      h('span', { key: 'title', className: 'sh-device-status-title', 'data-sh-device-id': deviceId, style: { font: 'var(--sh-font-13-strong, 600 13px)' } },
-        `${t('deviceStatusHeading')} · ${alias ?? deviceId}`),
-      badge(h, {
-        label: binding === null ? t('deviceBindingUnknown') : bindingLabelOf(t, binding),
-        tone: BINDING_TONE[binding] ?? 'neutral',
-        dataName: 'data-sh-device-binding',
-        value: binding ?? 'unknown',
-      }),
-      badge(h, {
-        label: displayLabel,
-        tone: DISPLAY_TONE[displayState] ?? 'neutral',
-        dataName: 'data-sh-device-state',
-        value: displayState,
-      }),
-      conflict ? h('span', { key: 'conflict', 'data-sh-device-conflict': 'true', style: { color: 'var(--sh-danger, #e04a4a)' } }, t('deviceStateConflict')) : null,
-      fixture ? h('span', {
-        key: 'fixture',
-        className: 'sh-device-fixture',
-        'data-sh-device-fixture': 'true',
-        style: { color: 'var(--sh-warn, #e0a02a)' },
-      }, t('deviceFixtureTag')) : null,
-      source.stale === true
-        ? h('span', { key: 'stale', 'data-sh-device-stale-tag': 'true' }, `${t('deviceStaleSuffix')}${lastObserved !== null ? ` · ${t('deviceLastObserved')} ${lastObserved}` : ''}`)
-        : null,
-      capturedAt !== null
-        ? h('span', { key: 'captured', style: { color: 'var(--sh-text-3, var(--dsl-text-3))' } }, `${t('deviceCapturedAt')} ${capturedAt}`)
-        : null,
-      refresh !== null
-        ? h('button', {
-          key: 'refresh',
-          type: 'button',
-          className: 'sh-btn',
-          'data-sh-device-refresh': 'true',
-          onClick: refresh,
-        }, t('deviceRefresh'))
-        : null,
-    ),
-    deviceStatusLine(h, 'online', [onlineText], { 'data-sh-device-online': 'true' }),
-    deviceStatusLine(h, 'axes', [axisSummaryText(rows)], { 'data-sh-device-axes': 'true' }),
-    deviceStatusLine(h, 'operator', [
-      `${t('deviceOperator')} / ${t('deviceCurrentAction')} / ${t('devicePhase')} / ${t('deviceProgress')} / ${t('deviceWaitingReason')}：${t('deviceNotProvidedBatch2')}`,
-    ], { 'data-sh-device-operator': 'not-provided' }),
-    feedbackNode(h, t, { ...source, onOpenEvidence: handlers.onOpenEvidence }),
-    deviceStatusLine(h, 'verification', [
-      h('span', { key: 'label' }, `${t('deviceVerification')}：`),
-      h('span', { key: 'value', 'data-sh-device-verification': 'unverified' }, t('deviceUnverified')),
-      h('span', { key: 'exception-label' }, ` · ${t('deviceRecentException')}：`),
-      h('span', {
-        key: 'exception',
-        'data-sh-device-exception': source.error !== null && typeof source.error === 'object'
-          ? 'error'
-          : (source.stale === true ? 'stale' : (hasGap ? 'gap' : 'none')),
-      }, source.error !== null && typeof source.error === 'object' && typeof source.error.code === 'string'
-        ? source.error.code
-        : (source.stale === true
-          ? (binding === 'offline'
-            ? `${t('deviceStateDisconnected')}（binding=offline）`
-            : `${t('deviceStaleSuffix')}${staleReason !== null ? ` · ${staleReason}` : ''}`)
-          : (hasGap
-            ? `${t('deviceEvidenceGap')}：${droppedLines} 行 / ${streamGapLines} 连接丢帧`
-            : t('deviceNoException')))),
-    ]),
-    deviceStatusLine(h, 'external', [
-      `${t('deviceExternal')}：${t('deviceNotIntegrated')}`,
-    ], { 'data-sh-device-external': 'not-integrated' }),
-    h('details', { key: 'details', className: 'sh-device-status-details', 'data-sh-device-details': 'true' },
-      h('summary', { key: 'summary', style: { cursor: 'pointer', font: 'var(--sh-font-12, 12px)' } }, t('deviceExpandAxes')),
-      h('div', {
-        key: 'rows',
-        style: { display: 'grid', gap: '2px', paddingTop: '4px', font: 'var(--sh-font-12, 12px)', color: 'var(--sh-text-2, var(--dsl-text-2))' },
-      },
-        rows.map((row) => h('div', { key: row.name, 'data-sh-device-axis': row.name }, axisEvidenceText(row))),
-        source.selected !== null && typeof source.selected === 'object' && Array.isArray(source.selected.candidates)
-          ? h('div', { key: 'candidates', 'data-sh-device-candidates': String(source.selected.candidates.length) },
-            `${t('deviceCandidates')}：${source.selected.candidates.length}`)
-          : null,
+      h('span', { key: 'dot', className: `dsl-dot ${view.kind === 'resume-failed' ? 'dsl-dot-red' : 'dsl-dot-amber'}` }),
+      h('div', { key: 'main', className: 'dsl-presence-main' },
+        h('b', null, t(copy.title)),
+        h('span', { className: 'dsl-presence-sub' }, t(copy.body)),
+        operationId === null
+          ? null
+          : h('span', { className: 'dsl-presence-sub' }, `${t('deviceFeedbackOperation')}：${operationId}`),
       ),
-    ),
-  ], {
-    'data-sh-device-id': deviceId,
-    'data-sh-device-binding': binding ?? 'unknown',
-    'data-sh-device-state': displayState,
-  });
+    );
+
+  return Object.freeze({ chip, hint });
 }

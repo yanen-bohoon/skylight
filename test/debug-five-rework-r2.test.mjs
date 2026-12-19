@@ -19,7 +19,7 @@ import { summarizeExperiment, intervalsFromEvents } from '../host/debug-experime
 import { TOOLS, TOOL_NAMES, toolArgumentProblem } from '../host/mcp-face.js';
 import { actionHarness } from './action-harness.mjs';
 import { createElement as h, findAll, flattenText } from './client-harness.mjs';
-import { renderDeviceStatusSummary } from '../client-src/ui/device-status.js';
+import { renderPaneDebugStatus } from '../client-src/ui/device-status.js';
 import { translateZh } from '../client-src/lib/i18n.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
@@ -755,13 +755,14 @@ test('S11: UI renders operation id separately, full observedAt, expired/stale ta
       source: 'real', simulated: false,
     },
   };
-  const view = {
-    status: 'ready', stale: false, binding: 'confirmed', displayState: 'running',
-    selected: { deviceId: DEVICE, alias: 'S3', candidates: [] },
-    axes: {}, axisRows: [], capturedAt: T0, lastObservedAt: T0,
-    recent: { feedback, evidenceRef: feedback.evidenceRef },
-  };
-  const tree = renderDeviceStatusSummary(h, view, { t: translateZh });
+  // A7 选择器随信息搬迁到所属 pane：`[data-sh-device-summary]` 现在是单会话细节块。
+  const { chip, hint } = renderPaneDebugStatus(h, {
+    sessionId: 's1', deviceId: DEVICE, active: true, kind: null,
+    feedback, evidenceRef: feedback.evidenceRef, stale: true, expired: true,
+  }, { t: translateZh });
+  assert.ok(chip, '调试反馈必须渲染到所属会话的细节块');
+  assert.equal(hint, null, '成功 capture 只保留标题行「调试中」，不额外占行');
+  const tree = chip;
   const text = flattenText(tree);
   const opNode = findAll(tree, (node) => node?.props?.['data-sh-device-operation-id'] === 'op-long-0123456789');
   assert.ok(opNode.length >= 1, 'operation id 独立渲染，不被 52ch 截断隐藏');
@@ -774,30 +775,30 @@ test('S11: UI renders operation id separately, full observedAt, expired/stale ta
   const details = findAll(tree, (node) => node?.props?.['data-sh-device-feedback-details'] === 'true');
   assert.equal(details.length, 1, '可展开详情（原生 details：键盘/点击可展开）');
   assert.equal(details[0].type, 'details');
+  assert.equal(details[0].props['data-sh-device-summary'], 'true');
+  assert.equal(details[0].props['data-dsh-debug-session'], 's1');
   const summary = findAll(details[0], (node) => node?.type === 'summary');
   assert.ok(summary.length >= 1);
   const full = findAll(details[0], (node) => node?.props?.['data-sh-device-feedback-full'] === 'true');
   assert.equal(full.length, 1);
   const fullText = flattenText(details[0]);
   assert.ok(fullText.includes('FULL-EXPANDED-BODY'), '展开包含长摘要全文');
-  for (const needle of ['operationId=op-long-0123456789', 'snapshotId=snap-9', 'expired=true', 'observedAt=' + observedAt, 'restore=resumed', 'evidenceRef=']) {
+  for (const needle of ['operationId=op-long-0123456789', 'snapshotId=snap-9', 'expired=true', 'stale=true', 'observedAt=' + observedAt, 'core=running', 'restore=resumed', 'source=real', 'evidenceRef=']) {
     assert.ok(fullText.includes(needle), `完整结果缺 ${needle}`);
   }
-  // view.stale=true 但反馈本身未过期/stale 时不能冒充证据过期/失效。
-  const plainTree = renderDeviceStatusSummary(h, {
-    ...view,
-    stale: true,
-    recent: {
-      feedback: {
-        text: 'sensor ok', hostTime: T0 + 1, observedAt: T0 + 1, source: 'debug', sessionId: 'dbg-1',
-        operationId: 'op-fresh', stale: false, expired: false,
-        evidenceRef: { kind: 'operation', operationId: 'op-fresh', sessionId: 'dbg-1', observedAt: T0 + 1 },
-      },
-      evidenceRef: { kind: 'operation', operationId: 'op-fresh', sessionId: 'dbg-1', observedAt: T0 + 1 },
-    },
+  // 反馈本身未过期/stale 时不能冒充证据过期/失效。
+  const freshFeedback = {
+    text: 'sensor ok', hostTime: T0 + 1, observedAt: T0 + 1, source: 'debug', sessionId: 'dbg-1',
+    operationId: 'op-fresh', stale: false, expired: false,
+    evidenceRef: { kind: 'operation', operationId: 'op-fresh', sessionId: 'dbg-1', observedAt: T0 + 1 },
+  };
+  const plain = renderPaneDebugStatus(h, {
+    sessionId: 's1', active: true, kind: null, feedback: freshFeedback,
+    evidenceRef: freshFeedback.evidenceRef, stale: false, expired: false,
   }, { t: translateZh });
-  assert.equal(findAll(plainTree, (node) => node?.props?.['data-sh-device-feedback-expired'] === 'true').length, 0);
-  const plainFeedbackNodes = findAll(plainTree, (node) => node?.props?.['data-sh-device-feedback-source'] !== undefined);
+  assert.equal(findAll(plain.chip, (node) => node?.props?.['data-sh-device-feedback-expired'] === 'true').length, 0);
+  assert.equal(findAll(plain.chip, (node) => node?.props?.['data-sh-device-feedback-stale'] === 'true').length, 0);
+  const plainFeedbackNodes = findAll(plain.chip, (node) => node?.props?.['data-sh-device-feedback-source'] !== undefined);
   assert.ok(plainFeedbackNodes.length >= 1);
 });
 

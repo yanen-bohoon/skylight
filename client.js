@@ -696,59 +696,27 @@ window.__ModuleLoader__.load({
       presenceAbsenceMinutes: '{minutes} 分钟',
       presenceOfflineExpected: '设备离线（预期）',
       deviceOfflineEvent: '设备离线，等待重新出现',
-      // 阶段 4：一板一页紧凑摘要（只读设备投影）。
-      deviceStatusHeading: '设备状态',
-      deviceStatusLoading: '正在读取设备投影…',
-      deviceStatusUnavailable: '设备页未接入（Host 未提供设备投影）',
-      deviceStatusEmpty: '未发现设备',
-      deviceUnknown: '未知',
-      deviceBindingUnknown: '绑定：未提供',
-      deviceBindingConfirmed: '已确认',
-      deviceBindingCandidate: '候选',
-      deviceBindingAmbiguous: '歧义',
-      deviceBindingOffline: '离线',
-      deviceStateNoProbe: '无探针',
-      deviceStateProbeOnly: '仅探针',
-      deviceStateRunning: '真实运行',
-      deviceStatePaused: '已暂停',
-      deviceStateDisconnected: '断线',
-      deviceStateUnknown: '状态未知（轴不足/已过期）',
-      deviceStateConflict: '状态轴不一致',
-      deviceOnlineEvidence: '在线证据',
-      deviceOperator: '操作者',
-      deviceCurrentAction: '当前动作',
-      devicePhase: '阶段',
-      deviceProgress: '进度',
-      deviceWaitingReason: '等待原因',
-      deviceNotProvidedBatch2: '未提供（批次 2）',
-      deviceRecentFeedback: '最近设备反馈',
-      deviceNoFeedback: '尚未观测到设备输出（不代表设备无输出）',
-      deviceFeedbackUnknownSource: '来源未验证',
-      deviceFeedbackDebugSource: '调试',
-      deviceVerification: '最近验证',
-      deviceUnverified: '未验证（Host 无验证记录）',
-      deviceRecentException: '最近异常',
-      deviceNoException: '本会话未观测到异常（不代表设备无故障）',
-      deviceEvidenceGap: '证据缺口',
-      deviceExternal: '外部编译 / IDE / 仪器',
-      deviceNotIntegrated: '未接入',
+      // 阶段 4：按会话的调试提示（顶部常驻设备摘要已移除，信息归所属 pane）。
+      debugActive: '调试中',
+      debugHintWaitingTitle: '调试等待',
+      debugHintWaitingBody: '等待调试目标/命令进入可判定状态；只影响本会话。',
+      debugHintBreakpointTitle: 'CPU0 暂停（命中断点/观察点）',
+      debugHintBreakpointBody: '目标停在停止点；恢复运行后提示自动收起。',
+      debugHintResumeFailedTitle: '恢复运行失败',
+      debugHintResumeFailedBody: 'Host 未确认目标已恢复；请检查调试会话与目标状态。',
+      debugHintUnknownTitle: '调试状态未知',
+      debugHintUnknownBody: 'Host 未提供可判定的 CPU 状态，按未知如实标注，不猜测。',
       deviceStaleSuffix: '（已失效）',
-      deviceLastObserved: '最后观测',
       deviceEvidence: '证据',
       deviceEvidenceMissing: '无法定位到原始片段（证据引用未提供）',
       deviceOpenInLog: '在日志中打开',
       deviceOpenInHistory: '在历史中打开',
-      deviceCapturedAt: 'Host 设备投影',
-      deviceExpandAxes: '展开六轴原值与证据',
-      deviceExpandResult: '展开完整结果',
       deviceFeedbackExpired: '已过期',
       deviceFeedbackObservedAt: '观测时间',
       deviceFeedbackSnapshot: '快照',
       deviceFeedbackOperation: '操作',
       deviceFeedbackFullResult: 'text',
-      deviceCandidates: '候选端点',
       deviceRefresh: '刷新设备投影',
-      deviceFixtureTag: '夹具模拟，不是实机结果',
       presenceReconnecting: '正在重连',
       presenceLastSeen: '最后在线 {time}',
       presenceLastSeenUnknown: '最后在线时间未知',
@@ -1344,59 +1312,27 @@ window.__ModuleLoader__.load({
       presenceAbsenceMinutes: '{minutes} min',
       presenceOfflineExpected: 'Device offline (expected)',
       deviceOfflineEvent: 'Device offline; waiting for it to reappear',
-      // Phase 4: compact one-board summary (read-only device projection).
-      deviceStatusHeading: 'Device status',
-      deviceStatusLoading: 'Reading the device projection…',
-      deviceStatusUnavailable: 'Device page not integrated (host provides no device projection)',
-      deviceStatusEmpty: 'No devices discovered',
-      deviceUnknown: 'Unknown',
-      deviceBindingUnknown: 'Binding: not provided',
-      deviceBindingConfirmed: 'Confirmed',
-      deviceBindingCandidate: 'Candidate',
-      deviceBindingAmbiguous: 'Ambiguous',
-      deviceBindingOffline: 'Offline',
-      deviceStateNoProbe: 'No probe',
-      deviceStateProbeOnly: 'Probe only',
-      deviceStateRunning: 'Running',
-      deviceStatePaused: 'Paused',
-      deviceStateDisconnected: 'Disconnected',
-      deviceStateUnknown: 'Status unknown (insufficient or stale axes)',
-      deviceStateConflict: 'State axes disagree',
-      deviceOnlineEvidence: 'Online evidence',
-      deviceOperator: 'Operator',
-      deviceCurrentAction: 'Current action',
-      devicePhase: 'Phase',
-      deviceProgress: 'Progress',
-      deviceWaitingReason: 'Waiting reason',
-      deviceNotProvidedBatch2: 'Not provided (batch 2)',
-      deviceRecentFeedback: 'Latest device output',
-      deviceNoFeedback: 'No device output observed yet (not proof of silence)',
-      deviceFeedbackUnknownSource: 'Source unverified',
-      deviceFeedbackDebugSource: 'debug',
-      deviceVerification: 'Latest verification',
-      deviceUnverified: 'Unverified (no host verification record)',
-      deviceRecentException: 'Latest exception',
-      deviceNoException: 'No exception observed in this session (not proof of health)',
-      deviceEvidenceGap: 'Evidence gap',
-      deviceExternal: 'External compile / IDE / instruments',
-      deviceNotIntegrated: 'Not integrated',
+      // Phase 4: per-session debug hints (the persistent top device summary is gone).
+      debugActive: 'Debugging',
+      debugHintWaitingTitle: 'Debug waiting',
+      debugHintWaitingBody: 'Waiting for the debug target/command to reach a decidable state; this pane only.',
+      debugHintBreakpointTitle: 'CPU0 paused (breakpoint/watchpoint hit)',
+      debugHintBreakpointBody: 'The target is stopped; this hint clears after it resumes.',
+      debugHintResumeFailedTitle: 'Resume failed',
+      debugHintResumeFailedBody: 'The host did not confirm the target resumed; check the debug session and target state.',
+      debugHintUnknownTitle: 'Debug state unknown',
+      debugHintUnknownBody: 'The host provided no decidable CPU state; shown as unknown rather than guessed.',
       deviceStaleSuffix: ' (stale)',
-      deviceLastObserved: 'Last observed',
       deviceEvidence: 'Evidence',
       deviceEvidenceMissing: 'Cannot locate the source clip (no evidence reference)',
       deviceOpenInLog: 'Open in log',
       deviceOpenInHistory: 'Open in history',
-      deviceCapturedAt: 'Host device projection',
-      deviceExpandAxes: 'Expand raw axes and evidence',
-      deviceExpandResult: 'Expand full result',
       deviceFeedbackExpired: 'Expired',
       deviceFeedbackObservedAt: 'Observed at',
       deviceFeedbackSnapshot: 'Snapshot',
       deviceFeedbackOperation: 'Operation',
       deviceFeedbackFullResult: 'text',
-      deviceCandidates: 'Candidate endpoints',
       deviceRefresh: 'Refresh device projection',
-      deviceFixtureTag: 'Fixture simulation, not a real-board result',
       presenceReconnecting: 'Reconnecting',
       presenceLastSeen: 'Last seen {time}',
       presenceLastSeenUnknown: 'Last seen time unknown',
@@ -5030,6 +4966,368 @@ window.__ModuleLoader__.load({
         }
       }
       return list[0];
+    }
+
+    /**
+     * 按会话把端点匹配到设备（调试提示的绑定入口）。
+     *
+     * 只认 Host 端点上的 `locator` / `bindingEvidence[].value` 与这个会话自己的
+     * `path`/`stableId` 字面相等，不看当前焦点、不按名字猜。多个不同设备同时命中
+     * 且没有唯一 `confirmed` 时返回 null——宁可这条 pane 不显示，也不把 A 的调试
+     * 状态挂到 B 上。
+     */
+    function deviceForSessionOf(devices, session) {
+      const list = Array.isArray(devices) ? devices.filter((device) => device !== null && typeof device === 'object') : [];
+      const keys = new Set([
+        typeof session?.path === 'string' ? session.path : '',
+        typeof session?.stableId === 'string' ? session.stableId : '',
+      ].filter((value) => value !== ''));
+      if (keys.size === 0) return null;
+      const matches = list.filter((device) => (Array.isArray(device.endpoints) ? device.endpoints : [])
+        .some((endpoint) => endpoint !== null && typeof endpoint === 'object' && endpoint.kind === 'serial' && (
+          keys.has(endpoint.locator)
+          || (Array.isArray(endpoint.bindingEvidence) ? endpoint.bindingEvidence : [])
+            .some((clue) => clue !== null && typeof clue === 'object' && keys.has(clue.value))
+        )));
+      if (matches.length === 0) return null;
+      const confirmed = matches.filter((device) => device.binding === 'confirmed');
+      const unique = new Set(matches.map((device) => (typeof device.deviceId === 'string' ? device.deviceId : '')));
+      if (unique.size === 1 && !unique.has('')) return matches[0];
+      if (confirmed.length === 1) return confirmed[0];
+      return null;
+    }
+
+    /**
+     * 调试反馈是否仍属于一个「在调试」的会话。
+     *
+     * `debug.session.close` 是 Host 侧唯一明确的正常解除信号（close 失败也按已解除处理，
+     * 避免提示永远挂着）；普通设备 RX 反馈（`source !== 'debug'`）不合成调试状态。
+     */
+    function paneDebugActiveOf(feedback) {
+      if (feedback === null || typeof feedback !== 'object') return false;
+      if (feedback.source !== 'debug') return false;
+      const action = typeof feedback.action === 'string' ? feedback.action : '';
+      if (action === 'debug.session.close') return false;
+      if (feedback.sessionState === 'closed' || feedback.sessionState === 'isolated') return false;
+      return true;
+    }
+
+    /**
+     * 该 pane 需要出现的局部提示类别。
+     *
+     * 普通调试（例如一次成功的 capture）只保留标题行的「调试中」；只有
+     * 等待、命中断点/观察点、恢复失败或明确 unknown 才多一条提示行。
+     */
+    function paneDebugHintOf(feedback) {
+      if (!paneDebugActiveOf(feedback)) return null;
+      const action = typeof feedback.action === 'string' ? feedback.action : '';
+      const phase = typeof feedback.phase === 'string' ? feedback.phase : '';
+      const result = feedback.result !== null && typeof feedback.result === 'object' ? feedback.result : {};
+      const core = typeof feedback.coreState === 'string'
+        ? feedback.coreState
+        : (typeof result.coreState === 'string' ? result.coreState : null);
+      const restoreRaw = feedback.restore ?? result.restore ?? null;
+      const restore = typeof restoreRaw === 'object' && restoreRaw !== null
+        ? restoreRaw.status ?? null
+        : restoreRaw;
+      const failed = phase === 'failed' || (typeof feedback.error === 'string' && feedback.error !== '');
+      // capture 也含「暂停后恢复」：restore 未确认/失败同样是恢复失败，不只看 resume。
+      // 其它失败不借「恢复失败」文案，交给 unknown 或仅保留「调试中」。
+      const restoreFailed = feedback.restoreFailed === true || result.restoreFailed === true;
+      if (restoreFailed || restore === 'unverified' || restore === 'failed') return 'resume-failed';
+      if (failed && /resume/.test(action)) return 'resume-failed';
+      if (phase === 'unknown' || phase === 'state_unknown') return 'unknown';
+      // 只把 Host 明确报的 unknown 当作未知；字段缺失保持「未提供」，不升级成结论。
+      if (core === 'unknown') return 'unknown';
+      if (phase === 'waiting' || phase === 'armed' || phase === 'queued' || phase === 'pending') return 'waiting';
+      if (core === 'halted' && /resume|step/.test(action)) return 'breakpoint';
+      return null;
+    }
+
+    /** 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现；空闲只读目录，调试中才读状态。 */
+    const PANE_DEBUG_POLL_MS = DEVICE_STATUS_POLL_MS;
+
+    const EMPTY_PANE_DEBUG_STATUS = Object.freeze({
+      status: 'idle',
+      sessions: Object.freeze([]),
+      bySession: Object.freeze({}),
+      devices: Object.freeze([]),
+      error: null,
+      observedAt: null,
+      pollMs: PANE_DEBUG_POLL_MS,
+    });
+
+    /**
+     * 按会话的调试提示模型（只读 `devices.list` / `devices.state`）。
+     *
+     * 与 `DeviceStatusModel` 的关键区别：设备按**每条会话自己的**端点匹配，不看
+     * `activeSessionId`。窗口不能发起调试，但 Agent 发起后必须自动展示，所以保留
+     * 一条只读的低频发现轮询——只对有串口会话且文档可见的窗口生效；`devices.state`
+     * 只在设备投影变化、调试进行中或用户展开/刷新时读取。它不调用任何调试动作，
+     * 也不新增调试会话。
+     */
+    class PaneDebugStatusModel {
+      #rpc;
+      #getSessions;
+      #setInterval;
+      #clearInterval;
+      #now;
+      #pollMs;
+      #snapshot = EMPTY_PANE_DEBUG_STATUS;
+      #listeners = new Set();
+      #timer = null;
+      #started = false;
+      #inFlight = null;
+      #lastFeedback = new Map();
+      #lastState = new Map();
+      #deviceSignatures = new Map();
+
+      constructor({
+        rpc,
+        getSessions = () => [],
+        setInterval: setIntervalImpl = (callback, ms) => setInterval(callback, ms),
+        clearInterval: clearIntervalImpl = (timer) => clearInterval(timer),
+        now = Date.now,
+        pollMs = PANE_DEBUG_POLL_MS,
+      } = {}) {
+        if (typeof rpc !== 'function') throw new TypeError('PaneDebugStatusModel needs rpc(action, params)');
+        this.#rpc = rpc;
+        this.#getSessions = typeof getSessions === 'function' ? getSessions : () => [];
+        this.#setInterval = setIntervalImpl;
+        this.#clearInterval = clearIntervalImpl;
+        this.#now = now;
+        this.#pollMs = Number.isInteger(pollMs) && pollMs > 0 ? pollMs : PANE_DEBUG_POLL_MS;
+      }
+
+      subscribe = (listener) => {
+        if (typeof listener !== 'function') return () => {};
+        this.#listeners.add(listener);
+        return () => { this.#listeners.delete(listener); };
+      };
+
+      getSnapshot = () => this.#snapshot;
+
+      /** 打开时一次读取；有串口会话时才保留低频发现轮询（空窗口零请求）。 */
+      start = () => {
+        if (this.#started) return;
+        this.#started = true;
+        if (this.#serialSessions().length > 0) this.#startTimer();
+        void this.refresh();
+      };
+
+      stop = () => {
+        this.#started = false;
+        this.#stopTimer();
+      };
+
+      dispose = () => {
+        this.stop();
+        this.#listeners.clear();
+      };
+
+      #publish(patch) {
+        this.#snapshot = Object.freeze({ ...this.#snapshot, ...patch });
+        for (const listener of [...this.#listeners]) {
+          try {
+            listener(this.#snapshot);
+          } catch {
+            // 一个渲染订阅抛错不能把轮询弄停。
+          }
+        }
+      }
+
+      #serialSessions() {
+        const list = this.#getSessions();
+        if (!Array.isArray(list)) return [];
+        return list.filter((session) => session !== null && typeof session === 'object'
+          && typeof session.id === 'string' && session.id !== ''
+          && session.transport === 'serial' && session.terminal !== true);
+      }
+
+      #startTimer() {
+        if (this.#timer !== null) return;
+        const timer = this.#setInterval(() => {
+          if (!this.#started) return;
+          // 窗口不可见时不做发现轮询：没有观察者，读到的投影也没人看。
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          if (this.#serialSessions().length === 0) return;
+          void this.refresh();
+        }, this.#pollMs);
+        timer?.unref?.();
+        this.#timer = timer;
+      }
+
+      #stopTimer() {
+        if (this.#timer === null) return;
+        this.#clearInterval(this.#timer);
+        this.#timer = null;
+      }
+
+      #signatureOf(device) {
+        if (device === null || typeof device !== 'object') return '';
+        try {
+          const endpoints = Array.isArray(device.endpoints) ? device.endpoints : [];
+          const axes = device.axes !== null && typeof device.axes === 'object' ? device.axes : {};
+          // 只看身份/值/原因，不看时间戳：轴 TTL 过期时 Host 会用 now 重算 observedAt/validUntil，
+          // 值没变就不该把每个 2s 拍都变成一次 devices.state 读取。
+          return JSON.stringify({
+            binding: device.binding ?? null,
+            endpoints: endpoints.map((endpoint) => ({
+              kind: endpoint?.kind ?? null,
+              locator: endpoint?.locator ?? null,
+              binding: endpoint?.binding ?? null,
+              present: endpoint?.present ?? null,
+              deviceId: endpoint?.deviceId ?? null,
+              clues: Array.isArray(endpoint?.bindingEvidence)
+                ? endpoint.bindingEvidence.map((clue) => clue?.value ?? null)
+                : [],
+            })),
+            axes: Object.fromEntries(Object.entries(axes).map(([name, row]) => [name, {
+              value: row?.value ?? null,
+              reason: row?.unavailableReason ?? null,
+            }])),
+          });
+        } catch {
+          return '';
+        }
+      }
+
+      refresh = async ({ force = false } = {}) => {
+        if (this.#inFlight !== null) return this.#inFlight;
+        this.#inFlight = (async () => {
+          const sessions = this.#serialSessions();
+          if (sessions.length === 0) {
+            this.#stopTimer();
+            this.#lastFeedback.clear();
+            this.#lastState.clear();
+            this.#deviceSignatures.clear();
+            this.#publish({ ...EMPTY_PANE_DEBUG_STATUS, status: 'ready', observedAt: this.#now(), pollMs: this.#pollMs });
+            return this.#snapshot;
+          }
+          this.#startTimer();
+          let listed;
+          try {
+            listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+          } catch (error) {
+            listed = { ok: false, error: { code: 'transport/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+          }
+          const observedAt = this.#now();
+          if (listed === null || typeof listed !== 'object' || listed.ok !== true) {
+            // 列表读取失败只清展示数据、不停止发现轮询：有会话时下一拍继续重试，恢复后自动出现。
+            this.#lastFeedback.clear();
+            this.#lastState.clear();
+            this.#deviceSignatures.clear();
+            this.#publish({
+              ...EMPTY_PANE_DEBUG_STATUS,
+              status: 'unavailable',
+              error: failureOf(listed, 'device/query-failed'),
+              observedAt,
+              pollMs: this.#pollMs,
+            });
+            return this.#snapshot;
+          }
+          const devices = Array.isArray(listed.value?.devices) ? listed.value.devices : [];
+          const matches = sessions.map((session) => ({ session, device: deviceForSessionOf(devices, session) }));
+          const wanted = new Map();
+          for (const match of matches) {
+            const device = match.device;
+            if (device === null || typeof device.deviceId !== 'string' || device.deviceId === '') continue;
+            if (!wanted.has(device.deviceId)) wanted.set(device.deviceId, device);
+          }
+          const byDevice = new Map();
+          let readError = null;
+          for (const [deviceId, device] of wanted) {
+            const signature = this.#signatureOf(device);
+            const changed = this.#deviceSignatures.get(deviceId) !== signature;
+            this.#deviceSignatures.set(deviceId, signature);
+            const active = this.#lastFeedback.has(deviceId);
+            // 投影没变且没有进行中的调试时复用上一条读取：发现轮询只读目录，不刷状态。
+            // 手动刷新（展开/点刷新/窗口重新聚焦）用 force 显式重读。
+            if (!force && !changed && !active) {
+              const known = this.#lastState.get(deviceId) ?? null;
+              byDevice.set(deviceId, known ?? { feedback: null, evidenceRef: null, error: null });
+              continue;
+            }
+            let stateResult;
+            try {
+              stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
+            } catch (error) {
+              stateResult = { ok: false, error: { code: 'transport/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+            }
+            if (stateResult !== null && typeof stateResult === 'object' && stateResult.ok === true
+              && stateResult.value !== null && typeof stateResult.value === 'object'
+              && stateResult.value.deviceId === deviceId) {
+              const recent = stateResult.value.recent !== null && typeof stateResult.value.recent === 'object'
+                ? stateResult.value.recent
+                : null;
+              const raw = recent?.feedback ?? null;
+              const feedback = paneDebugActiveOf(raw) ? raw : null;
+              const evidenceRef = feedback !== null && feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
+                ? feedback.evidenceRef
+                : (recent?.evidenceRef !== null && typeof recent?.evidenceRef === 'object' ? recent.evidenceRef : null);
+              if (feedback === null) this.#lastFeedback.delete(deviceId);
+              else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
+              const record = { feedback, evidenceRef, error: null };
+              this.#lastState.set(deviceId, record);
+              byDevice.set(deviceId, record);
+            } else {
+              readError = failureOf(stateResult, 'device/query-failed');
+              // 一次读失败不清掉上一条真实反馈：保留并让渲染层如实标失效，不伪造新状态。
+              const kept = this.#lastState.get(deviceId) ?? { feedback: null, evidenceRef: null, error: null };
+              byDevice.set(deviceId, { ...kept, error: readError });
+            }
+          }
+          for (const deviceId of [...this.#lastFeedback.keys()]) {
+            if (!wanted.has(deviceId)) this.#lastFeedback.delete(deviceId);
+          }
+          for (const deviceId of [...this.#lastState.keys()]) {
+            if (!wanted.has(deviceId)) {
+              this.#lastState.delete(deviceId);
+              this.#deviceSignatures.delete(deviceId);
+            }
+          }
+          const views = [];
+          const bySession = {};
+          for (const { session, device } of matches) {
+            const deviceId = device !== null && typeof device.deviceId === 'string' ? device.deviceId : null;
+            const record = deviceId !== null ? byDevice.get(deviceId) ?? null : null;
+            const feedback = record?.feedback ?? null;
+            const view = Object.freeze({
+              sessionId: session.id,
+              deviceId,
+              feedback,
+              evidenceRef: record?.evidenceRef ?? null,
+              active: feedback !== null,
+              kind: paneDebugHintOf(feedback),
+              stale: feedback?.stale === true,
+              expired: feedback?.expired === true,
+              readError: record?.error ?? null,
+            });
+            bySession[session.id] = view;
+            views.push(view);
+          }
+          this.#publish({
+            status: 'ready',
+            sessions: Object.freeze(views),
+            bySession: Object.freeze(bySession),
+            devices: Object.freeze(devices),
+            error: readError,
+            observedAt,
+            pollMs: this.#pollMs,
+          });
+          return this.#snapshot;
+        })();
+        try {
+          return await this.#inFlight;
+        } finally {
+          this.#inFlight = null;
+        }
+      };
+    }
+
+    /** 组合根/面板用的工厂（与其它模型一致的 `new` 面）。 */
+    function createPaneDebugStatusModel(options) {
+      return new PaneDebugStatusModel(options);
     }
 
     function failureOf(result, fallbackCode) {
@@ -14087,6 +14385,78 @@ window.__ModuleLoader__.load({
       background: color-mix(in srgb, var(--dsl-muted) 5%, var(--dsl-surface));
     }
     .dsl-presence-frozen-unshown b { color: var(--dsl-muted); }
+    /* 调试中：标题行里的一枚细节块；普通运行没有它，展开时才临时撑高动作行。 */
+    .dsl-debug-chip {
+      flex: none;
+      min-width: 0;
+      max-width: 64ch;
+      font-size: 12px;
+      color: var(--dsl-muted);
+    }
+    .dsl-debug-chip > summary {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 6px;
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: 999px;
+      background: var(--dsl-surface);
+      white-space: nowrap;
+      overflow: hidden;
+      cursor: pointer;
+      list-style: none;
+    }
+    .dsl-debug-chip > summary::-webkit-details-marker { display: none; }
+    .dsl-debug-chip > summary:focus-visible { outline: 2px solid var(--dsl-primary); outline-offset: 1px; }
+    .dsl-debug-chip-tag { flex: none; color: var(--dsl-warn); font-weight: 600; }
+    .dsl-debug-chip-op { font-family: var(--dsl-font-mono); }
+    .dsl-debug-chip-expired { color: var(--dsl-danger); }
+    .dsl-debug-chip-stale { color: var(--dsl-warn); }
+    .dsl-debug-chip-full {
+      width: 100%;
+      max-height: 280px;
+      margin: 4px 0;
+      padding: 6px 8px;
+      overflow: auto;
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: var(--dsl-radius-md);
+      background: var(--dsl-surface);
+      color: var(--dsl-text);
+      font: var(--dsl-font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .dsl-debug-chip .sh-btn { width: auto; flex: none; }
+    .dsl-pane-actions:has(> .dsl-debug-chip[open]) {
+      height: auto;
+      flex-wrap: wrap;
+      align-items: flex-start;
+    }
+    .dsl-debug-chip[open] { flex: 1 1 100%; max-width: none; width: 100%; }
+    .dsl-debug-chip[open] > summary { height: auto; border-radius: var(--dsl-radius-md); white-space: normal; }
+    .dsl-presence-debug-waiting {
+      border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+      background: var(--dsl-warn-soft);
+    }
+    .dsl-presence-debug-waiting b { color: var(--dsl-warn); }
+    .dsl-presence-debug-breakpoint {
+      border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+      background: var(--dsl-warn-soft);
+    }
+    .dsl-presence-debug-breakpoint b { color: var(--dsl-warn); }
+    .dsl-presence-debug-resume-failed {
+      border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
+      background: var(--dsl-danger-soft);
+    }
+    .dsl-presence-debug-resume-failed b { color: var(--dsl-danger); }
+    .dsl-presence-debug-unknown {
+      border-bottom-color: color-mix(in srgb, var(--dsl-line) 90%, var(--dsl-muted));
+      background: color-mix(in srgb, var(--dsl-muted) 8%, var(--dsl-surface));
+    }
+    .dsl-presence-debug-unknown b { color: var(--dsl-muted); }
     .dsl-term-composer.dsl-offline .dsl-tc-input,
     .dsl-term-input-line.dsl-offline .dsl-term-entry { opacity: .7; }
     .dsl-term-composer.dsl-offline .dsl-tc-input:disabled { cursor: not-allowed; }
@@ -18558,6 +18928,9 @@ window.__ModuleLoader__.load({
       hidden = false,
       order = undefined,
       readOnly = false,
+      debug = null,
+      onOpenDebugEvidence = null,
+      onRefreshDebug = null,
     }) {
       const activate = () => {
         if (!active) logModel.activateSession(session.id);
@@ -18648,6 +19021,13 @@ window.__ModuleLoader__.load({
         }, t('retry')),
       );
       const presenceBits = presenceStatusBits(t, session);
+      // 调试提示只认这个 pane 自己的会话视图（`debug.sessionId === session.id` 由模型按端点
+      // 匹配得出）；标题行的「调试中」与 4 类局部提示都从这里出，不读当前焦点。
+      const paneDebug = renderPaneDebugStatus(h, debug, {
+        t,
+        onOpenEvidence: onOpenDebugEvidence,
+        onRefresh: onRefreshDebug,
+      });
       // 三条流提示语义不同，各自常驻、可以同时出现（评审 B1/S1/S2）：
       //   断流（一帧都收不到）、丢行（收到帧但中间少了行）、永久丢失（Host 缓冲溢出）。
       // 都不做成会自己消失的 toast，也不按帧往日志里追加行。
@@ -19042,6 +19422,8 @@ window.__ModuleLoader__.load({
         closeFailureNode,
         frozenNode,
         frozenUnshownNode,
+        // 调试提示与断线/缺口/冻结各自常驻，可以同时出现，不互相覆盖。
+        paneDebug.hint,
         errorNode,
         streamSilentNode,
         streamGapNode,
@@ -19056,6 +19438,8 @@ window.__ModuleLoader__.load({
             'RX ', h('b', null, formatRate(session.bytesPerSecond))),
           h('span', { className: 'dsl-pane-metric' },
             h('b', null, formatCount(session.lineCount)), ' ', t('rowsUnit')),
+          // 调试中：只在所属 pane 的标题行出现（不是新的常驻栏）。
+          paneDebug.chip,
           // The xterm view follows output by itself and renders no hex, so both
           // toggles only make sense for the log-list panes. Rendering them on an SSH
           // pane would be a control that cannot do anything.
@@ -26371,63 +26755,17 @@ window.__ModuleLoader__.load({
     // @client-src:end
     // @client-src:ui/device-status
     /**
-     * 紧凑设备状态摘要（阶段 4，item 104）。
+     * 按会话的调试提示（pane 标题行 + 局部提示行）。
      *
-     * 纯渲染：不订阅、不发请求、不计算设备真相。输入是 `model/device-status-model` 的快照
-     * 加上面板已经拿到的会话日志行；输出是一段可折叠的摘要条。所有实时值都带来源/观测时间
-     * 或明确的「未知 / 未提供 / 未接入 / 未验证」。
+     * 纯渲染：输入是 `model/device-status-model` 的 `PaneDebugStatusModel` 单会话视图，
+     * 输出只属于该 pane 的节点。普通运行没有调试反馈就不渲染；有调试会话时标题行保留
+     * 一枚「调试中」细节块，只有等待/命中断点/恢复失败/未知才多一条局部提示。
      *
-     * 渲染规则（设计与任务卡）：
-     * - 五类徽标只按模型里的单张映射表（`deviceDisplayStateOf`）显示，UI 不另算优先级；
-     * - 断线/过期时实时字段标「（已失效）」并保留最后观测时间；
-     * - 当前操作者/动作/阶段/进度/等待原因在批次 2 前一律「未提供」；
-     * - 最近验证「未验证（Host 无验证记录）」；外部编译 / IDE / 仪器「未接入」；
-     * - 证据只跳 Host 引用（`log`/`raw` 字节游标）；没有引用就显示「无法定位」，不猜位置。
+     * A7 同源字段（operationId/observedAt/snapshotId/evidenceRef/core/restore/source，
+     * stale 与 expired 分开）保留在 `[data-sh-device-summary]` 里，用原生 details 元素
+     * 展开完整结果；没有引用就写「无法定位」，不猜。
      */
 
-
-    const BINDING_LABEL_KEYS = Object.freeze({
-      confirmed: 'deviceBindingConfirmed',
-      candidate: 'deviceBindingCandidate',
-      ambiguous: 'deviceBindingAmbiguous',
-      offline: 'deviceBindingOffline',
-    });
-
-    const DISPLAY_LABEL_KEYS = Object.freeze({
-      'no-probe': 'deviceStateNoProbe',
-      'probe-only': 'deviceStateProbeOnly',
-      running: 'deviceStateRunning',
-      paused: 'deviceStatePaused',
-      disconnected: 'deviceStateDisconnected',
-      unknown: 'deviceStateUnknown',
-    });
-
-    /** 徽标颜色只作辅助：文字必须独立可读（灰度下也能分辨）。 */
-    const DISPLAY_TONE = Object.freeze({
-      'no-probe': 'neutral',
-      'probe-only': 'info',
-      running: 'ok',
-      paused: 'warn',
-      disconnected: 'danger',
-      unknown: 'neutral',
-    });
-
-    const BINDING_TONE = Object.freeze({
-      confirmed: 'ok',
-      candidate: 'warn',
-      ambiguous: 'danger',
-      offline: 'danger',
-    });
-
-    function bindingLabelOf(t, binding) {
-      const key = BINDING_LABEL_KEYS[binding];
-      return typeof key === 'string' ? t(key) : t('deviceBindingUnknown');
-    }
-
-    function displayStateLabelOf(t, state) {
-      const key = DISPLAY_LABEL_KEYS[state];
-      return typeof key === 'string' ? t(key) : t('deviceStateUnknown');
-    }
 
     /** 绝对时间（本地时区）：最后观测不能只给相对时间。 */
     function absoluteTimeText(value) {
@@ -26438,99 +26776,75 @@ window.__ModuleLoader__.load({
         + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
     }
 
-    /** 一条轴的原值文案：`cpu=unknown(target-absent)`；缺原因时只写 `cpu=unknown`。 */
-    function axisTextOf(row) {
-      const name = typeof row?.name === 'string' ? row.name : '';
-      const value = typeof row?.value === 'string' ? row.value : 'unknown';
-      const reason = typeof row?.unavailableReason === 'string' && row.unavailableReason !== ''
-        ? `(${row.unavailableReason})`
-        : '';
-      return `${name}=${value}${reason}`;
-    }
-
-    /** 六轴原值的一行摘要（值为 Host 原样，不做归并）。 */
-    function axisSummaryText(rows) {
-      const list = Array.isArray(rows) ? rows : [];
-      return list.map(axisTextOf).join(' · ');
-    }
-
-    /** 一条轴的证据行：source / observedAt / validUntil / reason / 最后观测。 */
-    function axisEvidenceText(row) {
-      const parts = [];
-      parts.push(axisTextOf(row));
-      if (typeof row?.source === 'string' && row.source !== '') parts.push(`source=${row.source}`);
-      if (Number.isFinite(row?.observedAt)) parts.push(`observedAt=${absoluteTimeText(row.observedAt) ?? formatHostTime(row.observedAt, '—')}`);
-      if (Number.isFinite(row?.validUntil)) parts.push(`validUntil=${absoluteTimeText(row.validUntil) ?? formatHostTime(row.validUntil, '—')}`);
-      if (row?.lastObservation !== null && typeof row?.lastObservation === 'object'
-        && Number.isFinite(row.lastObservation.observedAt)) {
-        parts.push(`lastObservation=${absoluteTimeText(row.lastObservation.observedAt) ?? formatHostTime(row.lastObservation.observedAt, '—')}`);
-      }
-      return parts.join(' · ');
-    }
-
-    function badge(h, { label, tone, dataName, value }) {
-      return h('span', {
-        className: 'sh-device-badge',
-        'data-sh-device-badge': dataName,
-        'data-sh-device-tone': tone,
-        [dataName]: value,
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '4px',
-          padding: '1px 7px',
-          borderRadius: '999px',
-          border: '.5px solid var(--sh-border-3, var(--dsl-line-strong))',
-          font: 'var(--sh-font-12, 12px)',
-          whiteSpace: 'nowrap',
-        },
-      }, label);
-    }
-
-    function deviceStatusLine(h, key, children, data = {}) {
-      return h('div', {
-        key,
-        className: 'sh-device-status-line',
-        style: {
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'baseline',
-          gap: '6px 10px',
-          font: 'var(--sh-font-12, 12px)',
-          color: 'var(--sh-text-2, var(--dsl-text-2))',
-          minWidth: '0',
-        },
-        ...data,
-      }, ...children);
-    }
-
-    function feedbackFullTextOf(feedback, ref, t) {
+    function fieldOf(feedback, key) {
+      if (feedback === null || typeof feedback !== 'object') return null;
+      if (feedback[key] !== undefined && feedback[key] !== null) return feedback[key];
       const result = feedback.result !== null && typeof feedback.result === 'object' ? feedback.result : {};
-      const pick = (key) => (
-        feedback[key] !== undefined && feedback[key] !== null
-          ? feedback[key]
-          : (result[key] !== undefined && result[key] !== null ? result[key] : null)
-      );
-      const observedAt = pick('observedAt') ?? (Number.isFinite(feedback.hostTime) ? feedback.hostTime : null);
+      return result[key] !== undefined && result[key] !== null ? result[key] : null;
+    }
+
+    function restoreOf(feedback) {
+      const value = fieldOf(feedback, 'restore');
+      if (value !== null && typeof value === 'object') {
+        return typeof value.status === 'string' ? value.status : 'unknown';
+      }
+      return typeof value === 'string' ? value : null;
+    }
+
+    /**
+     * Host 的 `result.source`（real/simulated）优先；没有 result 的旧/替代后端按
+     * 反馈自带的 simulated/openocd 事实标注，最后才退回 source=debug，不冒充 real。
+     */
+    function sourceOf(feedback) {
+      const result = feedback?.result !== null && typeof feedback?.result === 'object' ? feedback.result : {};
+      if (typeof result.source === 'string' && result.source !== '') return result.source;
+      if (feedback?.source === 'debug') {
+        if (feedback.simulated === true) return 'simulated';
+        if (feedback.openocd === true) return 'openocd';
+      }
+      return typeof feedback?.source === 'string' && feedback.source !== '' ? feedback.source : null;
+    }
+
+    function observedAtOf(feedback) {
+      if (Number.isFinite(feedback?.observedAt)) return feedback.observedAt;
+      if (Number.isFinite(feedback?.hostTime)) return feedback.hostTime;
+      return null;
+    }
+
+    function snapshotIdOf(feedback, ref) {
+      if (typeof feedback?.snapshotId === 'string' && feedback.snapshotId !== '') return feedback.snapshotId;
+      if (ref !== null && typeof ref === 'object' && typeof ref.snapshotId === 'string' && ref.snapshotId !== '') {
+        return ref.snapshotId;
+      }
+      return null;
+    }
+
+    /** 完整结果：所有 A7 字段原样列出，`stale` 与 `expired` 分开。 */
+    function feedbackFullTextOf(feedback, ref, t = translateZh) {
+      if (feedback === null || typeof feedback !== 'object') return '';
+      const operationId = fieldOf(feedback, 'operationId');
+      const observedAt = observedAtOf(feedback);
       const rows = [
-        ['operationId', pick('operationId')],
-        ['action', pick('action')],
-        ['phase', pick('phase')],
-        ['core', pick('coreState')],
-        ['restore', pick('restore')],
-        ['snapshotId', pick('snapshotId')],
-        ['snapshotState', pick('snapshotState')],
-        ['expired', pick('expired')],
-        ['expiredReason', pick('expiredReason')],
+        ['operationId', operationId],
+        ['action', fieldOf(feedback, 'action')],
+        ['phase', fieldOf(feedback, 'phase')],
+        ['core', fieldOf(feedback, 'coreState')],
+        ['coreState', fieldOf(feedback, 'coreState')],
+        ['restore', restoreOf(feedback)],
+        ['source', sourceOf(feedback)],
+        ['snapshotId', snapshotIdOf(feedback, ref)],
+        ['snapshotState', fieldOf(feedback, 'snapshotState')],
+        ['expired', fieldOf(feedback, 'expired')],
+        ['expiredReason', fieldOf(feedback, 'expiredReason')],
         ['observedAt', observedAt],
-        ['stale', pick('stale')],
-        ['staleReason', pick('staleReason')],
-        ['captureStatus', pick('captureStatus')],
-        ['before', pick('before')],
-        ['after', pick('after')],
-        ['stopId', pick('stopId')],
-        ['error', pick('error')],
-        ['warning', pick('warning')],
+        ['stale', fieldOf(feedback, 'stale')],
+        ['staleReason', fieldOf(feedback, 'staleReason')],
+        ['captureStatus', fieldOf(feedback, 'captureStatus')],
+        ['before', fieldOf(feedback, 'before')],
+        ['after', fieldOf(feedback, 'after')],
+        ['stopId', fieldOf(feedback, 'stopId')],
+        ['error', fieldOf(feedback, 'error')],
+        ['warning', fieldOf(feedback, 'warning')],
         ['evidenceRef', ref],
       ];
       const lines = [];
@@ -26544,329 +26858,175 @@ window.__ModuleLoader__.load({
       return lines.join('\n');
     }
 
-    function feedbackNode(h, t, view) {
-      const feedback = view.recent !== null && typeof view.recent === 'object' && view.recent.feedback !== null
-        ? view.recent.feedback
-        : view.feedback;
-      const legacyRef = view.recent !== null && typeof view.recent === 'object' && view.recent.evidenceRef !== null
-        ? view.recent.evidenceRef
-        : (view.evidenceRef ?? null);
-      if (feedback === null || typeof feedback !== 'object') {
-        return deviceStatusLine(h, 'feedback', [t('deviceNoFeedback')], {
-          'data-sh-device-feedback': 'none',
-        });
+    function evidenceTextOf(ref, snapshotId, operationId, t) {
+      if (ref === null || typeof ref !== 'object') return t('deviceEvidenceMissing');
+      if (ref.kind === 'snapshot') {
+        return `${t('deviceEvidence')}：snapshot · snapshotId=${ref.snapshotId ?? snapshotId ?? ''}`;
       }
+      if (ref.kind === 'operation') {
+        return `${t('deviceEvidence')}：operation · operationId=${ref.operationId ?? operationId ?? ''}`;
+      }
+      return `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`;
+    }
+
+    const HINT_COPY = Object.freeze({
+      waiting: Object.freeze({ title: 'debugHintWaitingTitle', body: 'debugHintWaitingBody' }),
+      breakpoint: Object.freeze({ title: 'debugHintBreakpointTitle', body: 'debugHintBreakpointBody' }),
+      'resume-failed': Object.freeze({ title: 'debugHintResumeFailedTitle', body: 'debugHintResumeFailedBody' }),
+      unknown: Object.freeze({ title: 'debugHintUnknownTitle', body: 'debugHintUnknownBody' }),
+    });
+
+    /**
+     * 单会话调试提示。
+     *
+     * 返回 `{ chip, hint }`：
+     * - `chip`：标题行里的「调试中」details 块（无调试反馈时为 null）；
+     * - `hint`：只有等待/命中断点/恢复失败/未知时才有的局部单条提示（其余为 null）。
+     *
+     * `view` 来自 `PaneDebugStatusModel` 快照；`sessionId` 由调用方按 pane 显式传入，
+     * 渲染层不再猜「当前焦点是谁」。
+     */
+    function renderPaneDebugStatus(h, view, handlers = {}) {
+      const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
+      const none = Object.freeze({ chip: null, hint: null });
+      if (view === null || typeof view !== 'object' || view.active !== true
+        || view.feedback === null || typeof view.feedback !== 'object'
+        || !paneDebugActiveOf(view.feedback)) return none;
+      const feedback = view.feedback;
       const ref = feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
         ? feedback.evidenceRef
-        : legacyRef;
-      const debugFeedback = typeof feedback.operationId === 'string' || feedback.source === 'debug'
-        || feedback.snapshotId !== undefined || feedback.result !== undefined;
-      const observedAt = Number.isFinite(feedback.observedAt)
-        ? feedback.observedAt
-        : (Number.isFinite(feedback.hostTime) ? feedback.hostTime : null);
-      const time = observedAt !== null ? formatHostTime(observedAt, t('timeUnavailable')) : t('timeUnavailable');
-      const source = feedback.source === 'device'
-        ? 'device'
-        : feedback.source === 'debug' ? t('deviceFeedbackDebugSource') : t('deviceFeedbackUnknownSource');
-      const text = typeof feedback.text === 'string' ? feedback.text : '';
-      const staleFlag = debugFeedback ? feedback.stale === true : view.stale === true;
-      const staleTag = staleFlag ? ` ${t('deviceStaleSuffix')}` : '';
-      const expired = debugFeedback && feedback.expired === true;
+        : (view.evidenceRef !== null && typeof view.evidenceRef === 'object' ? view.evidenceRef : null);
+      const operationId = typeof feedback.operationId === 'string' && feedback.operationId !== ''
+        ? feedback.operationId
+        : null;
+      const observedAt = observedAtOf(feedback);
+      const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
+      const snapshotId = snapshotIdOf(feedback, ref);
+      const core = typeof feedback.coreState === 'string' && feedback.coreState !== '' ? feedback.coreState : null;
+      const restore = restoreOf(feedback);
+      const source = sourceOf(feedback);
+      const stale = feedback.stale === true;
+      const expired = feedback.expired === true;
       const expiredReason = typeof feedback.expiredReason === 'string' && feedback.expiredReason !== ''
         ? feedback.expiredReason
         : null;
-      const operationId = typeof feedback.operationId === 'string' && feedback.operationId !== '' ? feedback.operationId : null;
-      const snapshotId = typeof feedback.snapshotId === 'string' && feedback.snapshotId !== ''
-        ? feedback.snapshotId
-        : (ref !== null && typeof ref === 'object' && typeof ref.snapshotId === 'string' ? ref.snapshotId : null);
-      const observedText = observedAt !== null ? (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—')) : null;
-
-      let evidenceText = t('deviceEvidenceMissing');
-      if (ref !== null && typeof ref === 'object') {
-        if (ref.kind === 'snapshot') {
-          evidenceText = `${t('deviceEvidence')}：snapshot · snapshotId=${ref.snapshotId ?? snapshotId ?? ''}`;
-        } else if (ref.kind === 'operation') {
-          evidenceText = `${t('deviceEvidence')}：operation · operationId=${ref.operationId ?? operationId ?? ''}`;
-        } else {
-          evidenceText = `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`;
-        }
-      }
-      const evidenceTitle = ref !== null && typeof ref === 'object'
-        ? `${ref.kind} · ${ref.sessionId ?? ''} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`
-        : undefined;
+      const evidenceText = evidenceTextOf(ref, snapshotId, operationId, t);
       const openable = ref !== null && typeof ref === 'object' && (ref.kind === 'log' || ref.kind === 'raw');
-      const showDetails = debugFeedback || snapshotId !== null || ref !== null || typeof feedback.fullText === 'string';
-      const details = showDetails
-        ? h('details', {
-          key: 'feedback-details',
-          className: 'sh-device-feedback-details',
-          'data-sh-device-feedback-details': 'true',
-          style: { width: '100%', minWidth: '0' },
-        },
-          h('summary', {
-            key: 'summary',
-            style: { cursor: 'pointer', font: 'var(--sh-font-12, 12px)' },
-          }, t('deviceExpandResult')),
-          h('pre', {
-            key: 'full',
-            className: 'sh-device-feedback-full',
-            'data-sh-device-feedback-full': 'true',
-            style: {
-              whiteSpace: 'pre-wrap',
-              wordBreak: 'break-word',
-              margin: '4px 0 0',
-              font: 'var(--sh-font-12, 12px)',
-              color: 'var(--sh-text-2, var(--dsl-text-2))',
-            },
-          }, feedbackFullTextOf(feedback, ref, t)))
-        : null;
+      const fullText = feedbackFullTextOf(feedback, ref, t);
+      const refresh = typeof handlers.onRefresh === 'function' ? handlers.onRefresh : null;
+      const openEvidence = typeof handlers.onOpenEvidence === 'function' ? handlers.onOpenEvidence : null;
 
-      return deviceStatusLine(h, 'feedback', [
-        h('span', { key: 'label' }, t('deviceRecentFeedback')),
-        h('span', { key: 'badge', className: 'sh-device-source', 'data-sh-device-feedback-source': feedback.source ?? 'unknown' },
-          `[${source}] ${time}${staleTag}`),
-        operationId !== null
-          ? h('span', {
+      const summaryChildren = [
+        h('span', { key: 'tag', className: 'dsl-debug-chip-tag' }, t('debugActive')),
+        operationId === null
+          ? null
+          : h('span', {
             key: 'operation',
-            className: 'sh-device-operation',
             'data-sh-device-operation-id': operationId,
-            style: { whiteSpace: 'nowrap', font: 'var(--sh-font-12, 12px)' },
-          }, `${t('deviceFeedbackOperation')}：${operationId}`)
-          : null,
-        observedAt !== null
-          ? h('span', {
-            key: 'observed',
-            className: 'sh-device-observed-at',
-            'data-sh-device-feedback-observed-at': String(observedAt),
-            title: observedText ?? time,
-            style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-          }, `${t('deviceFeedbackObservedAt')}：${observedText ?? time}`)
-          : null,
-        snapshotId !== null
-          ? h('span', {
+            className: 'dsl-debug-chip-op',
+          }, operationId),
+        core === null ? null : h('span', { key: 'core', 'data-sh-device-core': core }, `core=${core}`),
+        restore === null ? null : h('span', { key: 'restore', 'data-sh-device-restore': restore }, `restore=${restore}`),
+        source === null ? null : h('span', { key: 'source', 'data-sh-device-source': source }, `source=${source}`),
+        snapshotId === null
+          ? null
+          : h('span', {
             key: 'snapshot',
-            className: 'sh-device-snapshot',
             'data-sh-device-snapshot-id': snapshotId,
-            style: { font: 'var(--sh-font-12, 12px)' },
-          }, `${t('deviceFeedbackSnapshot')}：${snapshotId}`)
-          : null,
+          }, `${t('deviceFeedbackSnapshot')} ${snapshotId}`),
+        observedAt === null
+          ? null
+          : h('span', {
+            key: 'observed',
+            'data-sh-device-feedback-observed-at': String(observedAt),
+            title: observedText ?? undefined,
+          }, `${t('deviceFeedbackObservedAt')} ${observedText ?? formatHostTime(observedAt, '—')}`),
+        h('span', { key: 'evidence', 'data-sh-device-evidence': ref === null ? 'missing' : ref.kind, title: fullText },
+          evidenceText),
         expired
           ? h('span', {
             key: 'expired',
-            className: 'sh-device-expired',
             'data-sh-device-feedback-expired': 'true',
             ...expiredReason === null ? {} : { 'data-sh-device-feedback-expired-reason': expiredReason },
-            style: { color: 'var(--sh-danger, #e04a4a)' },
+            className: 'dsl-debug-chip-expired',
           }, `${t('deviceFeedbackExpired')}${expiredReason === null ? '' : `（${expiredReason}）`}`)
           : null,
-        h('span', {
-          key: 'text',
-          className: 'sh-device-feedback-text',
-          title: text,
-          style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '52ch' },
-        }, text),
-        ref !== null && typeof ref === 'object'
+        stale
           ? h('span', {
-            key: 'evidence',
-            'data-sh-device-evidence': ref.kind,
-            title: evidenceTitle,
-            style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-          }, evidenceText)
-          : h('span', {
-            key: 'no-evidence',
-            'data-sh-device-evidence': 'missing',
-            style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-          }, t('deviceEvidenceMissing')),
-        openable && typeof view.onOpenEvidence === 'function'
+            key: 'stale',
+            'data-sh-device-feedback-stale': 'true',
+            className: 'dsl-debug-chip-stale',
+          }, t('deviceStaleSuffix'))
+          : null,
+      ].filter((part) => part !== null);
+
+      const chip = h('details', {
+        key: 'debug-chip',
+        className: 'dsl-debug-chip',
+        // A7 的稳定选择器：现在挂在所属 pane 的标题行，按会话绑定（见 data-dsh-debug-session）。
+        'data-sh-device-summary': 'true',
+        'data-sh-device-feedback-details': 'true',
+        'data-sh-device-session-id': view.sessionId,
+        'data-dsh-debug-session': view.sessionId,
+        'data-dsh-debug-kind': view.kind ?? 'debugging',
+        'data-sh-device-feedback-source': typeof feedback.source === 'string' ? feedback.source : 'unknown',
+        // 展开完整证据是按需刷新点：只重读设备投影，不发任何调试动作。
+        onToggle: (event) => {
+          const open = event !== null && typeof event === 'object'
+            && event.currentTarget !== null && event.currentTarget !== undefined
+            && event.currentTarget.open === true;
+          if (open && refresh !== null) refresh();
+        },
+      },
+        h('summary', { key: 'summary', className: 'dsl-debug-chip-summary', title: fullText }, summaryChildren),
+        h('pre', {
+          key: 'full',
+          className: 'dsl-debug-chip-full',
+          'data-sh-device-feedback-full': 'true',
+        }, fullText),
+        openable && openEvidence !== null
           ? h('button', {
-            key: 'open',
+            key: 'open-evidence',
             type: 'button',
             className: 'sh-btn',
             'data-sh-device-evidence-open': ref.kind,
-            onClick: () => view.onOpenEvidence(ref),
+            onClick: () => openEvidence(ref),
           }, ref.kind === 'log' ? t('deviceOpenInLog') : t('deviceOpenInHistory'))
           : null,
-        details,
-      ], { 'data-sh-device-feedback': 'present' });
-    }
+        refresh === null
+          ? null
+          : h('button', {
+            key: 'refresh',
+            type: 'button',
+            className: 'sh-btn',
+            'data-sh-device-refresh': 'true',
+            onClick: () => refresh(),
+          }, t('deviceRefresh')),
+      );
 
-    /**
-     * 紧凑摘要条。`view` 为模型快照加上：
-     * - `feedback` / `evidenceRef`：面板从当前会话日志得来的兜底反馈（Host `recent` 优先）；
-     * - `onOpenEvidence(ref)` / `onRefresh()`：两个显式动作（打开现有日志/历史、重读投影）。
-     */
-    function renderDeviceStatusSummary(h, view, handlers = {}) {
-      const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
-      const source = view !== null && typeof view === 'object' ? view : {};
-      const status = typeof source.status === 'string' ? source.status : 'idle';
-      const refresh = typeof handlers.onRefresh === 'function' ? handlers.onRefresh : null;
-      const frame = (children, data = {}) => h('section', {
-        className: 'sh-device-status',
-        'data-sh-device-status': status,
-        'data-sh-device-stale': source.stale === true ? 'true' : 'false',
-        ...data,
-        style: {
-          flex: 'none',
-          display: 'grid',
-          gap: '4px',
-          padding: '8px 12px',
-          border: '.5px solid var(--sh-border-4, var(--dsl-line))',
-          borderRadius: 'var(--sh-radius-4, 10px)',
-          background: 'var(--sh-bg-2, var(--dsl-bg-elev))',
-          color: 'var(--sh-text-1, var(--dsl-text))',
-          minWidth: '0',
+      const copy = HINT_COPY[view.kind] ?? null;
+      const hint = copy === null
+        ? null
+        : h('div', {
+          key: 'debug-hint',
+          className: `dsl-presence dsl-presence-debug dsl-presence-debug-${view.kind}`,
+          role: view.kind === 'resume-failed' ? 'alert' : 'status',
+          'aria-live': 'polite',
+          'data-dsh-debug-hint': view.kind,
+          'data-dsh-debug-session': view.sessionId,
+          'data-dsl-session-id': view.sessionId,
         },
-      }, ...children);
-
-      if (status === 'idle' || status === 'loading') {
-        return frame([
-          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-          h('span', { key: 'loading' }, t('deviceStatusLoading')),
-        ], { 'data-sh-device-empty': 'loading' });
-      }
-      if (status === 'unavailable') {
-        const error = source.error !== null && typeof source.error === 'object' ? source.error : {};
-        return frame([
-          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-          h('span', { key: 'copy', 'data-sh-device-unavailable': error.code ?? 'unavailable' }, t('deviceStatusUnavailable')),
-          typeof error.code === 'string' && error.code !== ''
-            ? h('span', { key: 'code', style: { color: 'var(--sh-text-3, var(--dsl-text-3))' } }, `${error.code}${error.message ? `: ${error.message}` : ''}`)
-            : null,
-          refresh !== null
-            ? h('button', { key: 'retry', type: 'button', className: 'sh-btn', 'data-sh-device-refresh': 'true', onClick: refresh }, t('retry'))
-            : null,
-        ], { 'data-sh-device-unavailable': 'true' });
-      }
-
-      const selected = source.selected !== null && typeof source.selected === 'object' ? source.selected : null;
-      if (selected === null) {
-        return frame([
-          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-          h('span', { key: 'empty', 'data-sh-device-empty': 'true' }, t('deviceStatusEmpty')),
-          refresh !== null
-            ? h('button', { key: 'refresh', type: 'button', className: 'sh-btn', 'data-sh-device-refresh': 'true', onClick: refresh }, t('retry'))
-            : null,
-        ]);
-      }
-
-      const binding = typeof source.binding === 'string' ? source.binding : null;
-      const displayState = typeof source.displayState === 'string' ? source.displayState : 'unknown';
-      const displayLabel = displayStateLabelOf(t, displayState);
-      const conflict = source.conflict === true;
-      const alias = typeof selected.alias === 'string' && selected.alias !== '' ? selected.alias : null;
-      const deviceId = typeof selected.deviceId === 'string' ? selected.deviceId : '';
-      const rows = Array.isArray(source.axisRows) ? source.axisRows : [];
-      const staleReason = rows.find((row) => typeof row.unavailableReason === 'string' && row.unavailableReason !== '')?.unavailableReason ?? null;
-      // 证据缺口是 Host 的账（droppedLines/连接丢帧），不是设备故障；单独成一句，不并入「异常」。
-      const droppedLines = Number.isFinite(source.droppedLines) ? Math.max(0, Math.round(source.droppedLines)) : 0;
-      const streamGapLines = Number.isFinite(source.streamGapLines) ? Math.max(0, Math.round(source.streamGapLines)) : 0;
-      const hasGap = droppedLines > 0 || streamGapLines > 0;
-      const interfaceRow = rows.find((row) => row.name === 'interface') ?? null;
-      // 无板夹具：轴来源以 `fixture` 开头时必须在画面上标注「夹具模拟」，不能当成实机结果。
-      const fixture = rows.some((row) => typeof row.source === 'string' && row.source.startsWith('fixture'));
-      const capturedAt = absoluteTimeText(source.capturedAt);
-      const lastObserved = absoluteTimeText(source.lastObservedAt);
-      const staleTag = source.stale === true ? t('deviceStaleSuffix') : '';
-
-      const onlineText = interfaceRow === null
-        ? t('deviceOnlineEvidence') + '：' + t('deviceUnknown')
-        : [
-          `${t('deviceOnlineEvidence')}：interface=${interfaceRow.value}`,
-          interfaceRow.unavailableReason !== null ? `(${interfaceRow.unavailableReason})` : null,
-          interfaceRow.source !== null ? `source=${interfaceRow.source}` : null,
-          Number.isFinite(interfaceRow.observedAt) ? `observedAt=${absoluteTimeText(interfaceRow.observedAt) ?? formatHostTime(interfaceRow.observedAt, '—')}` : null,
-          Number.isFinite(interfaceRow.validUntil) ? `validUntil=${absoluteTimeText(interfaceRow.validUntil) ?? formatHostTime(interfaceRow.validUntil, '—')}` : null,
-        ].filter((part) => part !== null).join(' · ');
-
-      return frame([
-        h('div', {
-          key: 'head',
-          className: 'sh-device-status-head',
-          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', minWidth: '0' },
-        },
-          h('span', { key: 'title', className: 'sh-device-status-title', 'data-sh-device-id': deviceId, style: { font: 'var(--sh-font-13-strong, 600 13px)' } },
-            `${t('deviceStatusHeading')} · ${alias ?? deviceId}`),
-          badge(h, {
-            label: binding === null ? t('deviceBindingUnknown') : bindingLabelOf(t, binding),
-            tone: BINDING_TONE[binding] ?? 'neutral',
-            dataName: 'data-sh-device-binding',
-            value: binding ?? 'unknown',
-          }),
-          badge(h, {
-            label: displayLabel,
-            tone: DISPLAY_TONE[displayState] ?? 'neutral',
-            dataName: 'data-sh-device-state',
-            value: displayState,
-          }),
-          conflict ? h('span', { key: 'conflict', 'data-sh-device-conflict': 'true', style: { color: 'var(--sh-danger, #e04a4a)' } }, t('deviceStateConflict')) : null,
-          fixture ? h('span', {
-            key: 'fixture',
-            className: 'sh-device-fixture',
-            'data-sh-device-fixture': 'true',
-            style: { color: 'var(--sh-warn, #e0a02a)' },
-          }, t('deviceFixtureTag')) : null,
-          source.stale === true
-            ? h('span', { key: 'stale', 'data-sh-device-stale-tag': 'true' }, `${t('deviceStaleSuffix')}${lastObserved !== null ? ` · ${t('deviceLastObserved')} ${lastObserved}` : ''}`)
-            : null,
-          capturedAt !== null
-            ? h('span', { key: 'captured', style: { color: 'var(--sh-text-3, var(--dsl-text-3))' } }, `${t('deviceCapturedAt')} ${capturedAt}`)
-            : null,
-          refresh !== null
-            ? h('button', {
-              key: 'refresh',
-              type: 'button',
-              className: 'sh-btn',
-              'data-sh-device-refresh': 'true',
-              onClick: refresh,
-            }, t('deviceRefresh'))
-            : null,
-        ),
-        deviceStatusLine(h, 'online', [onlineText], { 'data-sh-device-online': 'true' }),
-        deviceStatusLine(h, 'axes', [axisSummaryText(rows)], { 'data-sh-device-axes': 'true' }),
-        deviceStatusLine(h, 'operator', [
-          `${t('deviceOperator')} / ${t('deviceCurrentAction')} / ${t('devicePhase')} / ${t('deviceProgress')} / ${t('deviceWaitingReason')}：${t('deviceNotProvidedBatch2')}`,
-        ], { 'data-sh-device-operator': 'not-provided' }),
-        feedbackNode(h, t, { ...source, onOpenEvidence: handlers.onOpenEvidence }),
-        deviceStatusLine(h, 'verification', [
-          h('span', { key: 'label' }, `${t('deviceVerification')}：`),
-          h('span', { key: 'value', 'data-sh-device-verification': 'unverified' }, t('deviceUnverified')),
-          h('span', { key: 'exception-label' }, ` · ${t('deviceRecentException')}：`),
-          h('span', {
-            key: 'exception',
-            'data-sh-device-exception': source.error !== null && typeof source.error === 'object'
-              ? 'error'
-              : (source.stale === true ? 'stale' : (hasGap ? 'gap' : 'none')),
-          }, source.error !== null && typeof source.error === 'object' && typeof source.error.code === 'string'
-            ? source.error.code
-            : (source.stale === true
-              ? (binding === 'offline'
-                ? `${t('deviceStateDisconnected')}（binding=offline）`
-                : `${t('deviceStaleSuffix')}${staleReason !== null ? ` · ${staleReason}` : ''}`)
-              : (hasGap
-                ? `${t('deviceEvidenceGap')}：${droppedLines} 行 / ${streamGapLines} 连接丢帧`
-                : t('deviceNoException')))),
-        ]),
-        deviceStatusLine(h, 'external', [
-          `${t('deviceExternal')}：${t('deviceNotIntegrated')}`,
-        ], { 'data-sh-device-external': 'not-integrated' }),
-        h('details', { key: 'details', className: 'sh-device-status-details', 'data-sh-device-details': 'true' },
-          h('summary', { key: 'summary', style: { cursor: 'pointer', font: 'var(--sh-font-12, 12px)' } }, t('deviceExpandAxes')),
-          h('div', {
-            key: 'rows',
-            style: { display: 'grid', gap: '2px', paddingTop: '4px', font: 'var(--sh-font-12, 12px)', color: 'var(--sh-text-2, var(--dsl-text-2))' },
-          },
-            rows.map((row) => h('div', { key: row.name, 'data-sh-device-axis': row.name }, axisEvidenceText(row))),
-            source.selected !== null && typeof source.selected === 'object' && Array.isArray(source.selected.candidates)
-              ? h('div', { key: 'candidates', 'data-sh-device-candidates': String(source.selected.candidates.length) },
-                `${t('deviceCandidates')}：${source.selected.candidates.length}`)
-              : null,
+          h('span', { key: 'dot', className: `dsl-dot ${view.kind === 'resume-failed' ? 'dsl-dot-red' : 'dsl-dot-amber'}` }),
+          h('div', { key: 'main', className: 'dsl-presence-main' },
+            h('b', null, t(copy.title)),
+            h('span', { className: 'dsl-presence-sub' }, t(copy.body)),
+            operationId === null
+              ? null
+              : h('span', { className: 'dsl-presence-sub' }, `${t('deviceFeedbackOperation')}：${operationId}`),
           ),
-        ),
-      ], {
-        'data-sh-device-id': deviceId,
-        'data-sh-device-binding': binding ?? 'unknown',
-        'data-sh-device-state': displayState,
-      });
+        );
+
+      return Object.freeze({ chip, hint });
     }
     // @client-src:end
     // @client-src:ui/panel
@@ -27178,7 +27338,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false, shellPaneOnly = false) {
+    function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false, shellPaneOnly = false, paneDebug = null) {
       const sessions = snapshot.panes
         .map(id => snapshot.sessions.find(session => session.id === id) ?? null)
         .filter(session => session !== null);
@@ -27201,6 +27361,10 @@ window.__ModuleLoader__.load({
         composerRefs: refs.composerRefs,
         order: orderOf.get(session.id),
         readOnly,
+        // 绑定只读会话 id：pane 显示什么由这条会话自己的视图决定，与当前焦点无关。
+        debug: paneDebug === null ? null : paneDebug.bySession?.[session.id] ?? null,
+        onOpenDebugEvidence: paneDebug === null ? null : paneDebug.onOpenEvidence,
+        onRefreshDebug: paneDebug === null ? null : paneDebug.onRefresh,
       });
       const paneNodes = [
         ...terminalSessions.map(session => renderTerminalPane({
@@ -27394,33 +27558,26 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 阶段 4：壳侧设备状态模型（模块级一份，与树/退出面同样延迟创建）。
+     * 按会话的调试提示模型（模块级一份，与树/退出面同样延迟创建）。
      *
-     * 只读小型设备投影（`devices.list` / `devices.state`）；当前会话只用来做焦点选择与
-     * 日志兜底反馈，不参与绑定/状态结论。没有接缝就没有模型（DSH 形态不渲染摘要）。
+     * 只读小型设备投影（`devices.list` / `devices.state`）；设备按**每条会话自己的**
+     * 端点匹配，会话 id 直接作为 pane 的绑定键——不看 `activeSessionId`。没有接缝
+     * 就没有模型（DSH 形态不渲染调试提示）。
      */
-    let shellDeviceStatusModel = null;
+    let shellPaneDebugModel = null;
 
-    function shellDeviceStatusOf(connectionSeam, logModel) {
-      if (shellDeviceStatusModel !== null) return shellDeviceStatusModel;
-      shellDeviceStatusModel = createDeviceStatusModel({
+    function shellPaneDebugOf(connectionSeam, logModel) {
+      if (shellPaneDebugModel !== null) return shellPaneDebugModel;
+      shellPaneDebugModel = createPaneDebugStatusModel({
         rpc: (action, params) => connectionSeam.rpc(action, params, {}),
-        getActiveSession: () => {
+        getSessions: () => {
           const snapshot = logModel.getSnapshot();
-          const activeId = snapshot !== null && typeof snapshot === 'object' ? snapshot.activeSessionId : null;
-          if (typeof activeId !== 'string' || activeId === '') return null;
-          const session = Array.isArray(snapshot.sessions)
-            ? snapshot.sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.id === activeId) ?? null
-            : null;
-          if (session === null) return null;
-          return {
-            id: session.id,
-            path: typeof session.path === 'string' ? session.path : '',
-            stableId: typeof session.stableId === 'string' ? session.stableId : '',
-          };
+          return snapshot !== null && typeof snapshot === 'object' && Array.isArray(snapshot.sessions)
+            ? snapshot.sessions
+            : [];
         },
       });
-      return shellDeviceStatusModel;
+      return shellPaneDebugModel;
     }
 
     /**
@@ -27908,19 +28065,45 @@ window.__ModuleLoader__.load({
         : (shellTheme === null ? null : shellTheme.getSnapshot());
       const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
       const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
-      // 阶段 4：壳侧设备摘要。没有接缝就没有模型（DSH 形态不渲染）；模型只读小型设备投影。
-      const deviceStatusModel = shellSeam === null ? null : shellDeviceStatusOf(shellSeam, logModel);
-      const deviceStatusSnapshot = deviceStatusModel === null
+      // 按会话的调试提示。没有接缝就没有模型（DSH 形态不渲染）；模型只读小型设备投影。
+      const paneDebugModel = shellSeam === null ? null : shellPaneDebugOf(shellSeam, logModel);
+      const paneDebugSnapshot = paneDebugModel === null
         ? null
         : (useSync !== null
-          ? useSync(deviceStatusModel.subscribe, deviceStatusModel.getSnapshot)
-          : deviceStatusModel.getSnapshot());
-      // 摘要挂载即开始（打开时一次 + 2s 低频轮询），卸载即停；没有 useEffect 的测试宿主不启动。
+          ? useSync(paneDebugModel.subscribe, paneDebugModel.getSnapshot)
+          : paneDebugModel.getSnapshot());
+      // 跟着串口会话集合走：开/关 tab 或端点变化时重读一次（发现轮询只读目录，state 按变化/进行中读取）。
+      const paneDebugSessionsKey = logSnapshot.sessions
+        .filter(session => session !== null && typeof session === 'object'
+          && session.transport === 'serial' && session.terminal !== true)
+        .map(session => `${session.id}\u0000${session.path}\u0000${session.stableId}`)
+        .join('\u0001');
       useEffectSafe(() => {
-        if (deviceStatusModel === null) return undefined;
-        deviceStatusModel.start();
-        return () => deviceStatusModel.stop();
-      }, [deviceStatusModel]);
+        if (paneDebugModel === null) return undefined;
+        paneDebugModel.start();
+        return () => paneDebugModel.stop();
+      }, [paneDebugModel]);
+      useEffectSafe(() => {
+        if (paneDebugModel === null) return undefined;
+        void paneDebugModel.refresh();
+        return undefined;
+      }, [paneDebugModel, paneDebugSessionsKey]);
+      // 窗口重新获得焦点时补读一次（只读发现轮询仅在有串口会话且文档可见时运行）。
+      useEffectSafe(() => {
+        if (paneDebugModel === null || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+          return undefined;
+        }
+        const onFocus = () => { void paneDebugModel.refresh(); };
+        window.addEventListener('focus', onFocus);
+        return () => window.removeEventListener('focus', onFocus);
+      }, [paneDebugModel]);
+      const paneDebugView = paneDebugModel === null || paneDebugSnapshot === null
+        ? null
+        : {
+          bySession: paneDebugSnapshot.bySession ?? {},
+          onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
+          onRefresh: () => { void paneDebugModel.refresh({ force: true }); },
+        };
       // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
       const quittingModel = quittingSurface === null ? null : quittingSurface.model;
       const quittingSnapshot = useSync !== null && quittingModel !== null
@@ -28145,25 +28328,8 @@ window.__ModuleLoader__.load({
               t,
               onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
             }),
-          // 阶段 4：紧凑设备状态摘要（选中会话区域上方；只读、可折叠，不占工作区网格）。
-          deviceStatusSnapshot === null
-            ? null
-            : h('div', {
-              key: 'sh-device-status-slot',
-              className: 'sh-device-status-slot',
-              'data-sh-device-summary': 'true',
-            }, renderDeviceStatusSummary(h, {
-              ...deviceStatusSnapshot,
-              // UI 只在 Host 的 recent 缺位时用当前会话日志兜底；来源不明的行标「来源未验证」。
-              feedback: lastDeviceFeedbackOf(logSnapshot.lines),
-              // 证据缺口用 Host 的账（不走客户端第二本账）：droppedLines 真丢、streamGapLines 连接丢帧。
-              droppedLines: Number.isFinite(logSnapshot.droppedLines) ? logSnapshot.droppedLines : 0,
-              streamGapLines: Number.isFinite(logSnapshot.streamGapLines) ? logSnapshot.streamGapLines : 0,
-            }, {
-              t,
-              onRefresh: () => { void deviceStatusModel.refresh({ forceState: true }); },
-              onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
-            })),
+          // 阶段 4 的顶部常驻设备摘要已移除：空间归还 `.dsl-split-area`。调试信息改由
+          // 每个 pane 自己的标题行/局部提示呈现（见 ui/terminal-view 的 paneDebug）。
           h('div', { className: workspaceClasses },
             // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
             // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
@@ -28205,7 +28371,7 @@ window.__ModuleLoader__.load({
                 logRefs: logRefs.current,
                 cliRefs: cliRefs.current,
                 composerRefs: composerRefs.current,
-              }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null),
+              }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null, paneDebugView),
           ),
         ),
         ),

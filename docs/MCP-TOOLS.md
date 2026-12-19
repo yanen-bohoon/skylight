@@ -749,10 +749,12 @@ Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开�
 - **S10 资源预算**：单会话活动 trace 上限 `maxTracesPerSession=2`（第三个 `busy/trace-limit`）；历史按
   TTL、条数（trace/plan/experiment 各 64）与全局 `maxHistoryBytes=1 MiB` 淘汰；`stats()` 分开报告活动
   定时器与历史字节；保留期内可读、淘汰后 `expired`；close/dispose 后不无限保留。
-- **S11 窗口摘要**：`devices.state.recent.feedback` 提供结构化 operationId/action/phase/core/restore/
+- **S11 窗口调试提示**：`devices.state.recent.feedback` 提供结构化 operationId/action/phase/core/restore/
   snapshotId/evidenceRef/observedAt/stale/expired/cleanup 等字段；`observedAt` 固定为操作真实完成时间，
-  不随查询重取 now；过期按快照存储裁决，不借 `view.stale`。既有 `[data-sh-device-summary]` 中保留完整
-  operation id，显示真实观测时间与过期/失效标记，并用原生 `<details>` 提供点击/键盘展开的完整结果。
+  不随查询重取 now；过期按快照存储裁决，不借 `view.stale`。顶部常驻设备摘要已移除；`[data-sh-device-summary]`
+  改挂在**所属会话 pane 的标题行**（绑定 `data-dsh-debug-session=<sessionId>`，按会话端点匹配设备，
+  不按当前焦点猜），显示完整 operation id、真实观测时间与过期/失效标记，并用原生 details 提供
+  点击/键盘展开的完整结果；普通运行不渲染该节点。
 - **S12 嵌套 schema**：`host/mcp-face.js` 在 12,288 B 内补 `items`/`include`（kind/core/names/address/
   length/depth/name/frame）、`filter.contains`、`trigger`、`collect`、`compare` 的 properties/required/
   enum/min/max，并修正 experiment 示例的 `generation` 与 `trigger.contains`；`toolArgumentProblem` 递归

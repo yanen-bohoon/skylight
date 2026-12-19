@@ -1,0 +1,1871 @@
+[
+  {
+    "id": "DS-SINGLE",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\.u36-probe\\final-before\\DS-SINGLE-device-summary-单会话-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "device-summary",
+    "state": "单会话",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 1,
+          "summaryTexts": [
+            "设备状态 · LoRa 发送板\n已确认\n真实运行\n夹具模拟，不是实机结果\nHost 设备投影 2025-10-09 16:53:20\n刷新设备投影\n在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[device] 16:53:19.500\n观测时间：2025-10-09 16:53:19\nLoRa RX: AT+SEND=0,5,HELLO → OK\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器："
+          ],
+          "summaryHtml": [
+            "<div class=\"sh-device-status-slot\" data-sh-device-summary=\"true\"><section class=\"sh-device-status\" data-sh-device-status=\"ready\" data-sh-device-stale=\"false\" data-sh-device-id=\"dev-lora-tx\" data-sh-device-binding=\"confirmed\" data-sh-device-state=\"running\" style=\"flex: 0 0 auto; display: grid; gap: 4px; padding: 8px 12px; border: .5px solid var(--sh-border-4, var(--dsl-line)); border-radius: var(--sh-radius-4, 10px); background: var(--sh-bg-2, var(--dsl-bg-elev)); color: var(--sh-text-1, var(--dsl-text)); min-width: 0px;\"><div class=\"sh-device-status-head\" style=\"display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0px;\"><span class=\"sh-device-status-title\" data-sh-device-id=\"dev-lora-tx\" style=\"font: var(--sh-font-13-strong, 600 13px);\">设备状态 · LoRa 发送板</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-binding\" data-sh-device-tone=\"ok\" data-sh-device-binding=\"confirmed\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">已确认</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-state\" data-sh-device-tone=\"ok\" data-sh-device-state=\"running\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">真实运行</span><span class=\"sh-device-fixture\" data-sh-device-fixture=\"true\" style=\"color: var(--sh-warn, #e0a02a);\">夹具模拟，不是实机结果</span><span style=\"color: var(--sh-text-3, var(--dsl-text-3));\">Host 设备投影 2025-10-09 16:53:20</span><button type=\"button\" class=\"sh-btn\" data-sh-device-refresh=\"true\">刷新设备投影</button></div><div class=\"sh-device-status-line\" data-sh-device-online=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49</div><div class=\"sh-device-status-line\" data-sh-device-axes=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">interface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle</di"
+          ],
+          "topSlotPresent": true,
+          "topSlotHeight": 202,
+          "documentHasEmptyDeviceText": false,
+          "debugHintCount": 0,
+          "debugChipCount": 0,
+          "panels": [
+            {
+              "id": "devices",
+              "rect": {
+                "x": 14,
+                "y": 551,
+                "width": 273,
+                "height": 304
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": null,
+              "logHeight": null,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s1",
+              "rect": {
+                "x": 302,
+                "y": 283,
+                "width": 1138,
+                "height": 617
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 302,
+                "y": 317,
+                "width": 1138,
+                "height": 546
+              },
+              "logHeight": 546,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            }
+          ],
+          "logHeightS1": 546,
+          "logRectS1": {
+            "x": 302,
+            "y": 317,
+            "width": 1138,
+            "height": 546
+          },
+          "splitAreaRect": {
+            "x": 302,
+            "y": 283,
+            "width": 1138,
+            "height": 617
+          },
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "selected": null,
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "selected": null,
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "devices.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.state",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "sessions.list",
+      "devices.list"
+    ],
+    "measures": {
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 317,
+          "width": 1138,
+          "height": 546
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 140
+        }
+      },
+      ".dsl-split-area": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "relative",
+        "parentChain": [
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app",
+          "div.dsl-panel-inner",
+          "section.dsl-panel.dsl-shell",
+          "main#sh-content-slot.sh-content"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 283,
+          "width": 1138,
+          "height": 617
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 142
+        }
+      },
+      ".dsl-pane": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "relative",
+        "parentChain": [
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app",
+          "div.dsl-panel-inner",
+          "section.dsl-panel.dsl-shell"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 283,
+          "width": 1138,
+          "height": 617
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 142
+        }
+      }
+    }
+  },
+  {
+    "id": "DS-NODEV",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\.u36-probe\\final-before\\DS-NODEV-device-summary-无设备-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "device-summary",
+    "state": "无设备",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 1,
+          "summaryTexts": [
+            "设备状态\n未发现设备\n重试"
+          ],
+          "summaryHtml": [
+            "<div class=\"sh-device-status-slot\" data-sh-device-summary=\"true\"><section class=\"sh-device-status\" data-sh-device-status=\"ready\" data-sh-device-stale=\"false\" style=\"flex: 0 0 auto; display: grid; gap: 4px; padding: 8px 12px; border: .5px solid var(--sh-border-4, var(--dsl-line)); border-radius: var(--sh-radius-4, 10px); background: var(--sh-bg-2, var(--dsl-bg-elev)); color: var(--sh-text-1, var(--dsl-text)); min-width: 0px;\"><span style=\"font: var(--sh-font-13-strong, 600 13px);\">设备状态</span><span data-sh-device-empty=\"true\">未发现设备</span><button type=\"button\" class=\"sh-btn\" data-sh-device-refresh=\"true\">重试</button></section></div>"
+          ],
+          "topSlotPresent": true,
+          "topSlotHeight": 95,
+          "documentHasEmptyDeviceText": true,
+          "debugHintCount": 0,
+          "debugChipCount": 0,
+          "panels": [
+            {
+              "id": "devices",
+              "rect": {
+                "x": 14,
+                "y": 551,
+                "width": 273,
+                "height": 304
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": null,
+              "logHeight": null,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s1",
+              "rect": {
+                "x": 302,
+                "y": 176,
+                "width": 1138,
+                "height": 724
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 302,
+                "y": 210,
+                "width": 1138,
+                "height": 653
+              },
+              "logHeight": 653,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            }
+          ],
+          "logHeightS1": 653,
+          "logRectS1": {
+            "x": 302,
+            "y": 210,
+            "width": 1138,
+            "height": 653
+          },
+          "splitAreaRect": {
+            "x": 302,
+            "y": 176,
+            "width": 1138,
+            "height": 724
+          },
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "selected": null,
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "selected": null,
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "devices.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "sessions.list",
+      "devices.list"
+    ],
+    "measures": {
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 210,
+          "width": 1138,
+          "height": 653
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 86
+        }
+      },
+      ".dsl-pane": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "relative",
+        "parentChain": [
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app",
+          "div.dsl-panel-inner",
+          "section.dsl-panel.dsl-shell"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 176,
+          "width": 1138,
+          "height": 724
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 88
+        }
+      }
+    }
+  },
+  {
+    "id": "DS-SPLIT-V",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\.u36-probe\\final-before\\DS-SPLIT-V-device-summary-双栏左右-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "device-summary",
+    "state": "双栏左右",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s2\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s2\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-sidebar-pane-cycle]",
+          "ok": true
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 1,
+          "summaryTexts": [
+            "设备状态 · LoRa 发送板\n已确认\n真实运行\n夹具模拟，不是实机结果\nHost 设备投影 2025-10-09 16:53:20\n刷新设备投影\n在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 16:53:19.800\n操作：op-lora-tx-01\n观测时间：2025-10-09 16:53:19\n[dbg] op=op-lora-tx-01 · action=debug.control.resume · phase=succeeded · core=halted · restore=none · se"
+          ],
+          "summaryHtml": [
+            "<div class=\"sh-device-status-slot\" data-sh-device-summary=\"true\"><section class=\"sh-device-status\" data-sh-device-status=\"ready\" data-sh-device-stale=\"false\" data-sh-device-id=\"dev-lora-tx\" data-sh-device-binding=\"confirmed\" data-sh-device-state=\"running\" style=\"flex: 0 0 auto; display: grid; gap: 4px; padding: 8px 12px; border: .5px solid var(--sh-border-4, var(--dsl-line)); border-radius: var(--sh-radius-4, 10px); background: var(--sh-bg-2, var(--dsl-bg-elev)); color: var(--sh-text-1, var(--dsl-text)); min-width: 0px;\"><div class=\"sh-device-status-head\" style=\"display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0px;\"><span class=\"sh-device-status-title\" data-sh-device-id=\"dev-lora-tx\" style=\"font: var(--sh-font-13-strong, 600 13px);\">设备状态 · LoRa 发送板</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-binding\" data-sh-device-tone=\"ok\" data-sh-device-binding=\"confirmed\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">已确认</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-state\" data-sh-device-tone=\"ok\" data-sh-device-state=\"running\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">真实运行</span><span class=\"sh-device-fixture\" data-sh-device-fixture=\"true\" style=\"color: var(--sh-warn, #e0a02a);\">夹具模拟，不是实机结果</span><span style=\"color: var(--sh-text-3, var(--dsl-text-3));\">Host 设备投影 2025-10-09 16:53:20</span><button type=\"button\" class=\"sh-btn\" data-sh-device-refresh=\"true\">刷新设备投影</button></div><div class=\"sh-device-status-line\" data-sh-device-online=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49</div><div class=\"sh-device-status-line\" data-sh-device-axes=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">interface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle</di"
+          ],
+          "topSlotPresent": true,
+          "topSlotHeight": 250,
+          "documentHasEmptyDeviceText": false,
+          "debugHintCount": 0,
+          "debugChipCount": 0,
+          "panels": [
+            {
+              "id": "devices",
+              "rect": {
+                "x": 14,
+                "y": 551,
+                "width": 273,
+                "height": 304
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": null,
+              "logHeight": null,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s1",
+              "rect": {
+                "x": 308,
+                "y": 337,
+                "width": 563,
+                "height": 557
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 308,
+                "y": 371,
+                "width": 563,
+                "height": 486
+              },
+              "logHeight": 486,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s2",
+              "rect": {
+                "x": 872,
+                "y": 337,
+                "width": 563,
+                "height": 557
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 872,
+                "y": 371,
+                "width": 563,
+                "height": 486
+              },
+              "logHeight": 486,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            }
+          ],
+          "logHeightS1": 486,
+          "logRectS1": {
+            "x": 308,
+            "y": 371,
+            "width": 563,
+            "height": 486
+          },
+          "splitAreaRect": {
+            "x": 302,
+            "y": 331,
+            "width": 1138,
+            "height": 569
+          },
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "selected": null,
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s2",
+              "selected": null,
+              "text": "human\nLoRa 接收\nCOM15 · 115200",
+              "dot": "sh-tree-dot"
+            },
+            {
+              "key": "s:s1",
+              "selected": null,
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "devices.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.state",
+      "sessions.activate",
+      "sessions.activate",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "sessions.list",
+      "devices.list"
+    ],
+    "measures": {
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 308,
+          "y": 371,
+          "width": 563,
+          "height": 486
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": -131,
+          "y": 164
+        }
+      },
+      "[data-dsl-log-session=\"s2\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-secondary-split",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 872,
+          "y": 371,
+          "width": 563,
+          "height": 486
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 433,
+          "y": 164
+        }
+      },
+      ".dsl-split-area": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "relative",
+        "parentChain": [
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app",
+          "div.dsl-panel-inner",
+          "section.dsl-panel.dsl-shell",
+          "main#sh-content-slot.sh-content"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 331,
+          "width": 1138,
+          "height": 569
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 166
+        }
+      }
+    }
+  },
+  {
+    "id": "DS-SPLIT-H",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\.u36-probe\\final-before\\DS-SPLIT-H-device-summary-双栏上下-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "device-summary",
+    "state": "双栏上下",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 1
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s2\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s2\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-sidebar-pane-cycle]",
+          "ok": true
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-sidebar-pane-cycle]",
+          "ok": true
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 1,
+          "summaryTexts": [
+            "设备状态 · LoRa 发送板\n已确认\n真实运行\n夹具模拟，不是实机结果\nHost 设备投影 2025-10-09 16:53:20\n刷新设备投影\n在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 16:53:19.800\n操作：op-lora-tx-01\n观测时间：2025-10-09 16:53:19\n[dbg] op=op-lora-tx-01 · action=debug.control.resume · phase=succeeded · core=halted · restore=none · se"
+          ],
+          "summaryHtml": [
+            "<div class=\"sh-device-status-slot\" data-sh-device-summary=\"true\"><section class=\"sh-device-status\" data-sh-device-status=\"ready\" data-sh-device-stale=\"false\" data-sh-device-id=\"dev-lora-tx\" data-sh-device-binding=\"confirmed\" data-sh-device-state=\"running\" style=\"flex: 0 0 auto; display: grid; gap: 4px; padding: 8px 12px; border: .5px solid var(--sh-border-4, var(--dsl-line)); border-radius: var(--sh-radius-4, 10px); background: var(--sh-bg-2, var(--dsl-bg-elev)); color: var(--sh-text-1, var(--dsl-text)); min-width: 0px;\"><div class=\"sh-device-status-head\" style=\"display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0px;\"><span class=\"sh-device-status-title\" data-sh-device-id=\"dev-lora-tx\" style=\"font: var(--sh-font-13-strong, 600 13px);\">设备状态 · LoRa 发送板</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-binding\" data-sh-device-tone=\"ok\" data-sh-device-binding=\"confirmed\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">已确认</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-state\" data-sh-device-tone=\"ok\" data-sh-device-state=\"running\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">真实运行</span><span class=\"sh-device-fixture\" data-sh-device-fixture=\"true\" style=\"color: var(--sh-warn, #e0a02a);\">夹具模拟，不是实机结果</span><span style=\"color: var(--sh-text-3, var(--dsl-text-3));\">Host 设备投影 2025-10-09 16:53:20</span><button type=\"button\" class=\"sh-btn\" data-sh-device-refresh=\"true\">刷新设备投影</button></div><div class=\"sh-device-status-line\" data-sh-device-online=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49</div><div class=\"sh-device-status-line\" data-sh-device-axes=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">interface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle</di"
+          ],
+          "topSlotPresent": true,
+          "topSlotHeight": 250,
+          "documentHasEmptyDeviceText": false,
+          "debugHintCount": 0,
+          "debugChipCount": 0,
+          "panels": [
+            {
+              "id": "devices",
+              "rect": {
+                "x": 14,
+                "y": 551,
+                "width": 273,
+                "height": 304
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": null,
+              "logHeight": null,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s1",
+              "rect": {
+                "x": 308,
+                "y": 337,
+                "width": 1126,
+                "height": 278
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 308,
+                "y": 371,
+                "width": 1126,
+                "height": 207
+              },
+              "logHeight": 207,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s2",
+              "rect": {
+                "x": 308,
+                "y": 616,
+                "width": 1126,
+                "height": 278
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 308,
+                "y": 650,
+                "width": 1126,
+                "height": 207
+              },
+              "logHeight": 207,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            }
+          ],
+          "logHeightS1": 207,
+          "logRectS1": {
+            "x": 308,
+            "y": 371,
+            "width": 1126,
+            "height": 207
+          },
+          "splitAreaRect": {
+            "x": 302,
+            "y": 331,
+            "width": 1138,
+            "height": 569
+          },
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "selected": null,
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s2",
+              "selected": null,
+              "text": "human\nLoRa 接收\nCOM15 · 115200",
+              "dot": "sh-tree-dot"
+            },
+            {
+              "key": "s:s1",
+              "selected": null,
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "devices.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.state",
+      "sessions.activate",
+      "sessions.activate",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "sessions.list",
+      "devices.list"
+    ],
+    "measures": {
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 308,
+          "y": 371,
+          "width": 1126,
+          "height": 207
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 25
+        }
+      },
+      "[data-dsl-log-session=\"s2\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-secondary-split",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 308,
+          "y": 650,
+          "width": 1126,
+          "height": 207
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 304
+        }
+      },
+      ".dsl-split-area": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "relative",
+        "parentChain": [
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app",
+          "div.dsl-panel-inner",
+          "section.dsl-panel.dsl-shell",
+          "main#sh-content-slot.sh-content"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 331,
+          "width": 1138,
+          "height": 569
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 166
+        }
+      }
+    }
+  },
+  {
+    "id": "DS-A7",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\.u36-probe\\final-before\\DS-A7-device-summary-A7同源-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "device-summary",
+    "state": "A7同源",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 1,
+          "summaryTexts": [
+            "设备状态 · LoRa 发送板\n已确认\n真实运行\n夹具模拟，不是实机结果\nHost 设备投影 2025-10-09 16:53:20\n刷新设备投影\n在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 16:53:19.880\n操作：op-a7-window-01\n观测时间：2025-10-09 16:53:19\n快照：snap-a7-01\n[dbg] op=op-a7-window-01 · action=debug.control.capture · phase=succeeded · core=running"
+          ],
+          "summaryHtml": [
+            "<div class=\"sh-device-status-slot\" data-sh-device-summary=\"true\"><section class=\"sh-device-status\" data-sh-device-status=\"ready\" data-sh-device-stale=\"false\" data-sh-device-id=\"dev-lora-tx\" data-sh-device-binding=\"confirmed\" data-sh-device-state=\"running\" style=\"flex: 0 0 auto; display: grid; gap: 4px; padding: 8px 12px; border: .5px solid var(--sh-border-4, var(--dsl-line)); border-radius: var(--sh-radius-4, 10px); background: var(--sh-bg-2, var(--dsl-bg-elev)); color: var(--sh-text-1, var(--dsl-text)); min-width: 0px;\"><div class=\"sh-device-status-head\" style=\"display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0px;\"><span class=\"sh-device-status-title\" data-sh-device-id=\"dev-lora-tx\" style=\"font: var(--sh-font-13-strong, 600 13px);\">设备状态 · LoRa 发送板</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-binding\" data-sh-device-tone=\"ok\" data-sh-device-binding=\"confirmed\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">已确认</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-state\" data-sh-device-tone=\"ok\" data-sh-device-state=\"running\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">真实运行</span><span class=\"sh-device-fixture\" data-sh-device-fixture=\"true\" style=\"color: var(--sh-warn, #e0a02a);\">夹具模拟，不是实机结果</span><span style=\"color: var(--sh-text-3, var(--dsl-text-3));\">Host 设备投影 2025-10-09 16:53:20</span><button type=\"button\" class=\"sh-btn\" data-sh-device-refresh=\"true\">刷新设备投影</button></div><div class=\"sh-device-status-line\" data-sh-device-online=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49</div><div class=\"sh-device-status-line\" data-sh-device-axes=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">interface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle</di"
+          ],
+          "topSlotPresent": true,
+          "topSlotHeight": 250,
+          "documentHasEmptyDeviceText": false,
+          "debugHintCount": 0,
+          "debugChipCount": 0,
+          "panels": [
+            {
+              "id": "devices",
+              "rect": {
+                "x": 14,
+                "y": 551,
+                "width": 273,
+                "height": 304
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": null,
+              "logHeight": null,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s1",
+              "rect": {
+                "x": 302,
+                "y": 331,
+                "width": 1138,
+                "height": 569
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 302,
+                "y": 365,
+                "width": 1138,
+                "height": 498
+              },
+              "logHeight": 498,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            }
+          ],
+          "logHeightS1": 498,
+          "logRectS1": {
+            "x": 302,
+            "y": 365,
+            "width": 1138,
+            "height": 498
+          },
+          "splitAreaRect": {
+            "x": 302,
+            "y": 331,
+            "width": 1138,
+            "height": 569
+          },
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "selected": null,
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "selected": null,
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "devices.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.state",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "sessions.list",
+      "devices.list"
+    ],
+    "measures": {
+      "[data-sh-device-summary]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-app",
+          "div.dsl-panel-inner",
+          "section.dsl-panel.dsl-shell",
+          "main#sh-content-slot.sh-content",
+          "div.sh-main",
+          "body.sh-root"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 40,
+          "width": 1138,
+          "height": 250
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": -285
+        }
+      },
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 365,
+          "width": 1138,
+          "height": 498
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 164
+        }
+      }
+    }
+  },
+  {
+    "id": "DS-A7-OPEN",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\.u36-probe\\final-before\\DS-A7-OPEN-device-summary-A7展开-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "device-summary",
+    "state": "A7展开",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-sh-device-feedback-details] summary",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-device-feedback-details] summary",
+          "ok": true
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 1,
+          "summaryTexts": [
+            "设备状态 · LoRa 发送板\n已确认\n真实运行\n夹具模拟，不是实机结果\nHost 设备投影 2025-10-09 16:53:20\n刷新设备投影\n在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 16:53:19.880\n操作：op-a7-window-01\n观测时间：2025-10-09 16:53:19\n快照：snap-a7-01\n[dbg] op=op-a7-window-01 · action=debug.control.capture · phase=succeeded · core=running"
+          ],
+          "summaryHtml": [
+            "<div class=\"sh-device-status-slot\" data-sh-device-summary=\"true\"><section class=\"sh-device-status\" data-sh-device-status=\"ready\" data-sh-device-stale=\"false\" data-sh-device-id=\"dev-lora-tx\" data-sh-device-binding=\"confirmed\" data-sh-device-state=\"running\" style=\"flex: 0 0 auto; display: grid; gap: 4px; padding: 8px 12px; border: .5px solid var(--sh-border-4, var(--dsl-line)); border-radius: var(--sh-radius-4, 10px); background: var(--sh-bg-2, var(--dsl-bg-elev)); color: var(--sh-text-1, var(--dsl-text)); min-width: 0px;\"><div class=\"sh-device-status-head\" style=\"display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0px;\"><span class=\"sh-device-status-title\" data-sh-device-id=\"dev-lora-tx\" style=\"font: var(--sh-font-13-strong, 600 13px);\">设备状态 · LoRa 发送板</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-binding\" data-sh-device-tone=\"ok\" data-sh-device-binding=\"confirmed\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">已确认</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-state\" data-sh-device-tone=\"ok\" data-sh-device-state=\"running\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">真实运行</span><span class=\"sh-device-fixture\" data-sh-device-fixture=\"true\" style=\"color: var(--sh-warn, #e0a02a);\">夹具模拟，不是实机结果</span><span style=\"color: var(--sh-text-3, var(--dsl-text-3));\">Host 设备投影 2025-10-09 16:53:20</span><button type=\"button\" class=\"sh-btn\" data-sh-device-refresh=\"true\">刷新设备投影</button></div><div class=\"sh-device-status-line\" data-sh-device-online=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49</div><div class=\"sh-device-status-line\" data-sh-device-axes=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">interface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle</di"
+          ],
+          "topSlotPresent": true,
+          "topSlotHeight": 560,
+          "documentHasEmptyDeviceText": false,
+          "debugHintCount": 0,
+          "debugChipCount": 0,
+          "panels": [
+            {
+              "id": "devices",
+              "rect": {
+                "x": 14,
+                "y": 551,
+                "width": 273,
+                "height": 304
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": null,
+              "logHeight": null,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s1",
+              "rect": {
+                "x": 302,
+                "y": 641,
+                "width": 1138,
+                "height": 259
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 302,
+                "y": 675,
+                "width": 1138,
+                "height": 188
+              },
+              "logHeight": 188,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            }
+          ],
+          "logHeightS1": 188,
+          "logRectS1": {
+            "x": 302,
+            "y": 675,
+            "width": 1138,
+            "height": 188
+          },
+          "splitAreaRect": {
+            "x": 302,
+            "y": 641,
+            "width": 1138,
+            "height": 259
+          },
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "selected": null,
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "selected": null,
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "devices.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.state",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "sessions.list",
+      "devices.list"
+    ],
+    "measures": {
+      "[data-sh-device-summary]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-app",
+          "div.dsl-panel-inner",
+          "section.dsl-panel.dsl-shell",
+          "main#sh-content-slot.sh-content",
+          "div.sh-main",
+          "body.sh-root"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 40,
+          "width": 1138,
+          "height": 560
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": -130
+        }
+      },
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 675,
+          "width": 1138,
+          "height": 188
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 319
+        }
+      }
+    }
+  },
+  {
+    "id": "DS-COEXIST",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\.u36-probe\\final-before\\DS-COEXIST-device-summary-提示并存-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "device-summary",
+    "state": "提示并存",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 1,
+          "summaryTexts": [
+            "设备状态 · LoRa 发送板\n已确认\n真实运行\n夹具模拟，不是实机结果\nHost 设备投影 2025-10-09 16:53:20\n刷新设备投影\n在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 16:53:19.800\n操作：op-lora-tx-01\n观测时间：2025-10-09 16:53:19\n[dbg] op=op-lora-tx-01 · action=debug.control.resume · phase=succeeded · core=halted · restore=none · se"
+          ],
+          "summaryHtml": [
+            "<div class=\"sh-device-status-slot\" data-sh-device-summary=\"true\"><section class=\"sh-device-status\" data-sh-device-status=\"ready\" data-sh-device-stale=\"false\" data-sh-device-id=\"dev-lora-tx\" data-sh-device-binding=\"confirmed\" data-sh-device-state=\"running\" style=\"flex: 0 0 auto; display: grid; gap: 4px; padding: 8px 12px; border: .5px solid var(--sh-border-4, var(--dsl-line)); border-radius: var(--sh-radius-4, 10px); background: var(--sh-bg-2, var(--dsl-bg-elev)); color: var(--sh-text-1, var(--dsl-text)); min-width: 0px;\"><div class=\"sh-device-status-head\" style=\"display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0px;\"><span class=\"sh-device-status-title\" data-sh-device-id=\"dev-lora-tx\" style=\"font: var(--sh-font-13-strong, 600 13px);\">设备状态 · LoRa 发送板</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-binding\" data-sh-device-tone=\"ok\" data-sh-device-binding=\"confirmed\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">已确认</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-state\" data-sh-device-tone=\"ok\" data-sh-device-state=\"running\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">真实运行</span><span class=\"sh-device-fixture\" data-sh-device-fixture=\"true\" style=\"color: var(--sh-warn, #e0a02a);\">夹具模拟，不是实机结果</span><span style=\"color: var(--sh-text-3, var(--dsl-text-3));\">Host 设备投影 2025-10-09 16:53:20</span><button type=\"button\" class=\"sh-btn\" data-sh-device-refresh=\"true\">刷新设备投影</button></div><div class=\"sh-device-status-line\" data-sh-device-online=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49</div><div class=\"sh-device-status-line\" data-sh-device-axes=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">interface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle</di"
+          ],
+          "topSlotPresent": true,
+          "topSlotHeight": 250,
+          "documentHasEmptyDeviceText": false,
+          "debugHintCount": 0,
+          "debugChipCount": 0,
+          "panels": [
+            {
+              "id": "devices",
+              "rect": {
+                "x": 14,
+                "y": 551,
+                "width": 273,
+                "height": 304
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": null,
+              "logHeight": null,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s1",
+              "rect": {
+                "x": 302,
+                "y": 331,
+                "width": 1138,
+                "height": 569
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 302,
+                "y": 530,
+                "width": 1138,
+                "height": 333
+              },
+              "logHeight": 333,
+              "presence": "waiting-device",
+              "offlineText": "等待设备唤醒\n最后在线 16:53:18\n已离线 10457 小时 27 分钟",
+              "streamGap": 1,
+              "streamLost": 1,
+              "streamFrozen": 0
+            }
+          ],
+          "logHeightS1": 333,
+          "logRectS1": {
+            "x": 302,
+            "y": 530,
+            "width": 1138,
+            "height": 333
+          },
+          "splitAreaRect": {
+            "x": 302,
+            "y": 331,
+            "width": 1138,
+            "height": 569
+          },
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "selected": null,
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "selected": null,
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "devices.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.state",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "sessions.list",
+      "devices.list"
+    ],
+    "measures": {
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 530,
+          "width": 1138,
+          "height": 333
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 246
+        }
+      }
+    }
+  },
+  {
+    "id": "DS-COEXIST-FROZEN",
+    "ok": true,
+    "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\devicebar-electron\\.u36-probe\\final-before\\DS-COEXIST-FROZEN-device-summary-冻结并存-1440x900.png",
+    "width": 1440,
+    "height": 900,
+    "viewport": "1440x900",
+    "page": "device-summary",
+    "state": "冻结并存",
+    "needs": "scripted",
+    "steps": {
+      "ok": true,
+      "results": [
+        {
+          "step": "until",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "click",
+          "selector": "[data-sh-tree-row=\"s:s1\"]",
+          "ok": true
+        },
+        {
+          "step": "until",
+          "selector": "[data-dsl-log-session=\"s1\"]",
+          "ok": true,
+          "waited": 0
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "click",
+          "selector": "[data-dsl-action=\"close-tab\"][data-dsl-session-id=\"s1\"]",
+          "ok": true
+        },
+        {
+          "step": "wait",
+          "ok": true
+        },
+        {
+          "step": "eval",
+          "ok": true,
+          "summaryCount": 1,
+          "summaryTexts": [
+            "设备状态 · LoRa 发送板\n已确认\n真实运行\n夹具模拟，不是实机结果\nHost 设备投影 2025-10-09 16:53:20\n刷新设备投影\n在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 16:53:19.800\n操作：op-lora-tx-01\n观测时间：2025-10-09 16:53:19\n[dbg] op=op-lora-tx-01 · action=debug.control.resume · phase=succeeded · core=halted · restore=none · se"
+          ],
+          "summaryHtml": [
+            "<div class=\"sh-device-status-slot\" data-sh-device-summary=\"true\"><section class=\"sh-device-status\" data-sh-device-status=\"ready\" data-sh-device-stale=\"false\" data-sh-device-id=\"dev-lora-tx\" data-sh-device-binding=\"confirmed\" data-sh-device-state=\"running\" style=\"flex: 0 0 auto; display: grid; gap: 4px; padding: 8px 12px; border: .5px solid var(--sh-border-4, var(--dsl-line)); border-radius: var(--sh-radius-4, 10px); background: var(--sh-bg-2, var(--dsl-bg-elev)); color: var(--sh-text-1, var(--dsl-text)); min-width: 0px;\"><div class=\"sh-device-status-head\" style=\"display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0px;\"><span class=\"sh-device-status-title\" data-sh-device-id=\"dev-lora-tx\" style=\"font: var(--sh-font-13-strong, 600 13px);\">设备状态 · LoRa 发送板</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-binding\" data-sh-device-tone=\"ok\" data-sh-device-binding=\"confirmed\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">已确认</span><span class=\"sh-device-badge\" data-sh-device-badge=\"data-sh-device-state\" data-sh-device-tone=\"ok\" data-sh-device-state=\"running\" style=\"display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: .5px solid var(--sh-border-3, var(--dsl-line-strong)); font: var(--sh-font-12, 12px); white-space: nowrap;\">真实运行</span><span class=\"sh-device-fixture\" data-sh-device-fixture=\"true\" style=\"color: var(--sh-warn, #e0a02a);\">夹具模拟，不是实机结果</span><span style=\"color: var(--sh-text-3, var(--dsl-text-3));\">Host 设备投影 2025-10-09 16:53:20</span><button type=\"button\" class=\"sh-btn\" data-sh-device-refresh=\"true\">刷新设备投影</button></div><div class=\"sh-device-status-line\" data-sh-device-online=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">在线证据：interface=online · source=fixture:session · observedAt=2025-10-09 16:53:19 · validUntil=2025-10-09 16:53:49</div><div class=\"sh-device-status-line\" data-sh-device-axes=\"true\" style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--sh-font-12, 12px); color: var(--sh-text-2, var(--dsl-text-2)); min-width: 0px;\">interface=online · probe=available · target=reachable · cpu=running · firmware=unknown · occupancy=idle</di"
+          ],
+          "topSlotPresent": true,
+          "topSlotHeight": 250,
+          "documentHasEmptyDeviceText": false,
+          "debugHintCount": 0,
+          "debugChipCount": 0,
+          "panels": [
+            {
+              "id": "devices",
+              "rect": {
+                "x": 14,
+                "y": 551,
+                "width": 273,
+                "height": 304
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": null,
+              "logHeight": null,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 0,
+              "streamLost": 0,
+              "streamFrozen": 0
+            },
+            {
+              "id": "s1",
+              "rect": {
+                "x": 302,
+                "y": 331,
+                "width": 1138,
+                "height": 569
+              },
+              "chipCount": 0,
+              "chipSession": null,
+              "chipText": null,
+              "chipHtml": null,
+              "chipDetailsOpen": null,
+              "hintKind": null,
+              "hintText": null,
+              "logRect": {
+                "x": 302,
+                "y": 493,
+                "width": 1138,
+                "height": 370
+              },
+              "logHeight": 370,
+              "presence": null,
+              "offlineText": null,
+              "streamGap": 1,
+              "streamLost": 1,
+              "streamFrozen": 1
+            }
+          ],
+          "logHeightS1": 370,
+          "logRectS1": {
+            "x": 302,
+            "y": 493,
+            "width": 1138,
+            "height": 370
+          },
+          "splitAreaRect": {
+            "x": 302,
+            "y": 331,
+            "width": 1138,
+            "height": 569
+          },
+          "treeRows": [
+            {
+              "key": "p:dsh-io-workbench",
+              "selected": null,
+              "text": "dsh-io-workbench",
+              "dot": null
+            },
+            {
+              "key": "s:s1",
+              "selected": null,
+              "text": "human\nLoRa 发送\nCOM18 · 115200",
+              "dot": "sh-tree-dot"
+            }
+          ],
+          "viewport": {
+            "width": 1440,
+            "height": 900
+          }
+        }
+      ]
+    },
+    "calls": [
+      "ssh.guard.get",
+      "ports.list",
+      "devices.list",
+      "sessions.list",
+      "ssh.profiles.list",
+      "devices.state",
+      "sessions.activate",
+      "sessions.list",
+      "devices.list",
+      "sessions.close",
+      "sessions.list",
+      "devices.list"
+    ],
+    "measures": {
+      "[data-dsl-log-session=\"s1\"]": {
+        "borderRadius": "0px",
+        "borderWidth": "0px",
+        "borderStyle": "none",
+        "inlineBorder": "",
+        "inlineRadius": "",
+        "position": "static",
+        "parentChain": [
+          "div.dsl-log-frame",
+          "div.dsl-pane.dsl-pane-active",
+          "div.dsl-split-area",
+          "main.dsl-terminal-card",
+          "div.dsl-workspace.dsl-workspace-solo",
+          "div.dsl-app"
+        ],
+        "rect": {
+          "x": 302,
+          "y": 493,
+          "width": 1138,
+          "height": 370
+        },
+        "viewport": {
+          "width": 1440,
+          "height": 900
+        },
+        "centerDelta": {
+          "x": 151,
+          "y": 228
+        }
+      }
+    }
+  }
+]

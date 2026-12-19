@@ -1350,6 +1350,78 @@ export const PANEL_CSS = `.dsl-panel,
   background: color-mix(in srgb, var(--dsl-muted) 5%, var(--dsl-surface));
 }
 .dsl-presence-frozen-unshown b { color: var(--dsl-muted); }
+/* 调试中：标题行里的一枚细节块；普通运行没有它，展开时才临时撑高动作行。 */
+.dsl-debug-chip {
+  flex: none;
+  min-width: 0;
+  max-width: 64ch;
+  font-size: 12px;
+  color: var(--dsl-muted);
+}
+.dsl-debug-chip > summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: var(--dsl-hairline) solid var(--dsl-line);
+  border-radius: 999px;
+  background: var(--dsl-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+  list-style: none;
+}
+.dsl-debug-chip > summary::-webkit-details-marker { display: none; }
+.dsl-debug-chip > summary:focus-visible { outline: 2px solid var(--dsl-primary); outline-offset: 1px; }
+.dsl-debug-chip-tag { flex: none; color: var(--dsl-warn); font-weight: 600; }
+.dsl-debug-chip-op { font-family: var(--dsl-font-mono); }
+.dsl-debug-chip-expired { color: var(--dsl-danger); }
+.dsl-debug-chip-stale { color: var(--dsl-warn); }
+.dsl-debug-chip-full {
+  width: 100%;
+  max-height: 280px;
+  margin: 4px 0;
+  padding: 6px 8px;
+  overflow: auto;
+  border: var(--dsl-hairline) solid var(--dsl-line);
+  border-radius: var(--dsl-radius-md);
+  background: var(--dsl-surface);
+  color: var(--dsl-text);
+  font: var(--dsl-font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dsl-debug-chip .sh-btn { width: auto; flex: none; }
+.dsl-pane-actions:has(> .dsl-debug-chip[open]) {
+  height: auto;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.dsl-debug-chip[open] { flex: 1 1 100%; max-width: none; width: 100%; }
+.dsl-debug-chip[open] > summary { height: auto; border-radius: var(--dsl-radius-md); white-space: normal; }
+.dsl-presence-debug-waiting {
+  border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+  background: var(--dsl-warn-soft);
+}
+.dsl-presence-debug-waiting b { color: var(--dsl-warn); }
+.dsl-presence-debug-breakpoint {
+  border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+  background: var(--dsl-warn-soft);
+}
+.dsl-presence-debug-breakpoint b { color: var(--dsl-warn); }
+.dsl-presence-debug-resume-failed {
+  border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
+  background: var(--dsl-danger-soft);
+}
+.dsl-presence-debug-resume-failed b { color: var(--dsl-danger); }
+.dsl-presence-debug-unknown {
+  border-bottom-color: color-mix(in srgb, var(--dsl-line) 90%, var(--dsl-muted));
+  background: color-mix(in srgb, var(--dsl-muted) 8%, var(--dsl-surface));
+}
+.dsl-presence-debug-unknown b { color: var(--dsl-muted); }
 .dsl-term-composer.dsl-offline .dsl-tc-input,
 .dsl-term-input-line.dsl-offline .dsl-term-entry { opacity: .7; }
 .dsl-term-composer.dsl-offline .dsl-tc-input:disabled { cursor: not-allowed; }
