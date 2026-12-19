@@ -1,6 +1,9 @@
 # Dependencies and build output
 node_modules/
 dist/
+# Rust 原型/前端：构建产物默认落 D:\rune-target；若漏传 --target-dir 会生成在 crate 下，
+# 不允许把这些中间产物误提交（合入准备，item 134）。
+target/
 *.tsbuildinfo
 
 # Local logs and recordings

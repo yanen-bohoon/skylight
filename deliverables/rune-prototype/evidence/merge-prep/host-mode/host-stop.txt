@@ -1,0 +1,3 @@
+SHUTDOWN_REQUESTED {"ok":true,"value":{"accepted":true,"total":0}}
+CLEANED D:\rune-merge-host\home
+STOPPED

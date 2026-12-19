@@ -1,0 +1,60 @@
+== headless/idle.json
+viewport=[1280.0, 820.0] scale=1.0 elements=58
+content_children=empty-state
+  device-card: count=0 MISSING
+  host-stream-banner: count=0 MISSING
+  tabs: count=0 MISSING
+  tab-active: count=0 MISSING
+  pane-actions: count=0 MISSING
+  session-row: count=0 MISSING
+  device-drawer: count=0 MISSING
+  device-COM20: count=0 MISSING
+  device-COM19: count=0 MISSING
+  device-manage: count=1 rect=[8.0, 778.0, 245.0, 36.0]
+  log-area: count=0 MISSING
+  log: count=0 MISSING
+  send-bar: count=0 MISSING
+  empty-state: count=1 rect=[302.0, 40.0, 978.0, 780.0]
+  sidebar: count=0 MISSING
+  tree: count=1 rect=[0.0, 180.0, 302.0, 0.0]
+
+== headless/log-active.json
+viewport=[1280.0, 820.0] scale=1.0 elements=220
+content_children=tabs, pane-actions, log-area, send-bar
+  device-card: count=0 MISSING
+  host-stream-banner: count=0 MISSING
+  tabs: count=1 rect=[302.0, 40.0, 978.0, 41.0]
+  tab-active: count=1 rect=[310.0, 45.0, 131.22, 30.0]
+  pane-actions: count=1 rect=[302.0, 81.0, 978.0, 34.0]
+  session-row: count=1 rect=[11.0, 206.0, 279.0, 46.0]
+  device-drawer: count=0 MISSING
+  device-COM20: count=0 MISSING
+  device-COM19: count=0 MISSING
+  device-manage: count=1 rect=[8.0, 778.0, 245.0, 36.0]
+  log-area: count=1 rect=[302.0, 115.0, 978.0, 668.0]
+  log: count=1 rect=[302.0, 115.0, 968.0, 648.0]
+  send-bar: count=1 rect=[302.0, 783.0, 978.0, 37.0]
+  empty-state: count=0 MISSING
+  sidebar: count=0 MISSING
+  tree: count=1 rect=[0.0, 172.0, 302.0, 80.0]
+
+== headless/device-drawer.json
+viewport=[1280.0, 820.0] scale=1.0 elements=78
+content_children=empty-state
+  device-card: count=0 MISSING
+  host-stream-banner: count=0 MISSING
+  tabs: count=0 MISSING
+  tab-active: count=0 MISSING
+  pane-actions: count=0 MISSING
+  session-row: count=0 MISSING
+  device-drawer: count=1 rect=[6.0, 452.0, 289.0, 320.0]
+  device-COM20: count=1 rect=[11.0, 459.0, 279.0, 44.0]
+  device-COM19: count=1 rect=[11.0, 511.0, 279.0, 44.0]
+  device-manage: count=1 rect=[8.0, 778.0, 245.0, 36.0]
+  log-area: count=0 MISSING
+  log: count=0 MISSING
+  send-bar: count=0 MISSING
+  empty-state: count=1 rect=[302.0, 40.0, 978.0, 780.0]
+  sidebar: count=0 MISSING
+  tree: count=1 rect=[0.0, 180.0, 302.0, 0.0]
+
