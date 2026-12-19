@@ -248,8 +248,9 @@ stream 设备侧是模拟夹具、Host 协议真实；滚动为离屏 headless `
 | `evidence/p4/REPORT.md`、`evidence/p4/SHA256SUMS.txt`、`evidence/p4/perf/README.md` | 第四批溢出复现/修复、Host 只读接入、性能原始数据；**32/32 OK**（`sha256sum -c`；第五批改 `REPORT.md` 后已同步更新该清单） |
 | `evidence/p5/REPORT.md`、`evidence/p5/SHA256SUMS.txt` | 第五批收口证据索引与校验清单；**12/12 OK**（`sha256sum -c`） |
 | `evidence/r2/REPORT.md` | **第六批/R2 整改**：S2 视觉重对照/分类度量/真实差异修复 + S3 真实交互 + 最小终端回放；度量、脚本回放、测试与未过阈值如实拆解 |
+| `evidence/r3/REPORT.md`、`METHOD.md`、`summary.md`、`rounds/` | **第七批/R3 整改**：S1 声明更正 + 性能工具修正 + 冻结后同负载交替复测（冻结提交 `c0f3457…`，Electron 0.4.0 安装版 vs Rune release 4 对 8 轮；原始 CSV/负载/构建/测试/缺口） |
 | `screenshots/README.md` | 截图画廊来源与实拍条件 |
-| `03-原型实施计划.md` | 阶段/风险/未覆盖项（已更新至 R2 第六批；临时阈值未改，未过项待 owner 拍板） |
+| `03-原型实施计划.md` | 阶段/风险/未覆盖项（已更新至 R3 第七批；临时阈值未改，未过项待 owner 拍板） |
 
 校验命令（WSL / Git Bash）：
 

@@ -165,15 +165,29 @@ public static class R3WinCheck {
   while ([DateTime]::UtcNow -lt $waitUntil) {
     if (Test-Path -LiteralPath $frameLog) {
       try {
-        foreach ($line in (Get-Content -LiteralPath $frameLog -ErrorAction SilentlyContinue)) {
+        $logLines = @(Get-Content -LiteralPath $frameLog -ErrorAction SilentlyContinue)
+        $rows = @()
+        $appStartEpoch = $null
+        foreach ($line in $logLines) {
           $parts = $line.Split(',')
-          if ($parts.Count -lt 2) { continue }
-          if ($parts[0] -eq 'ready' -and $readyMs -eq $null) { try { $readyMs = [int]$parts[2] } catch {} }
-          if ($parts[0] -eq 'enc' -and $firstEncoded -eq $null) {
-            try { $firstEncoded = [int64]$parts[3] - $createdEpoch } catch {}
+          if ($parts.Count -lt 4) { continue }
+          if (($parts[0] -eq 'ready' -or $parts[0] -eq 'enc') -and $appStartEpoch -eq $null) {
+            try {
+              $ep = [double]$parts[2]; $el = [double]$parts[3]
+              if ($ep -gt 0 -and $el -ge 0) { $appStartEpoch = $ep - $el }
+            } catch {}
           }
-          if ($parts[0] -eq 'pres' -and $parts[2] -ne '' -and $firstPresented -eq $null) {
-            try { $firstPresented = [int64]$parts[3] - $createdEpoch } catch {}
+          $rows += ,$parts
+        }
+        foreach ($parts in $rows) {
+          if ($parts[0] -eq 'ready' -and $readyMs -eq $null) { try { $readyMs = [int][double]$parts[3] } catch {} }
+          if ($parts[0] -eq 'enc' -and $firstEncoded -eq $null) {
+            try { $firstEncoded = [math]::Round([double]$parts[2] - $createdEpoch) } catch {}
+          }
+          if ($parts[0] -eq 'pres' -and $parts[11] -ne '' -and $firstPresented -eq $null) {
+            if ($null -ne $appStartEpoch) {
+              try { $firstPresented = [math]::Round($appStartEpoch + [double]$parts[11] - $createdEpoch) } catch {}
+            }
           }
         }
         if ($firstPresented -ne $null) { break }

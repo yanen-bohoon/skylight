@@ -56,7 +56,7 @@ const osInfo = (() => {
   try {
     const ps = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const raw = execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command',
-      '@{os=[System.Environment]::OSVersion.VersionString; caption=(Get-CimInstance Win32_OperatingSystem).Caption; gpu=@(Get-CimInstance Win32_VideoController | Select-Object Name,CurrentHorizontalResolution,CurrentVerticalResolution); cpu=@(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors)} | ConvertTo-Json -Depth 5 -Compress'], { encoding: 'utf8', windowsHide: true }).trim();
+      '[Console]::OutputEncoding=[Text.Encoding]::UTF8; @{os=[System.Environment]::OSVersion.VersionString; caption=(Get-CimInstance Win32_OperatingSystem).Caption; gpu=@(Get-CimInstance Win32_VideoController | Select-Object Name,CurrentHorizontalResolution,CurrentVerticalResolution); cpu=@(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors)} | ConvertTo-Json -Depth 5 -Compress'], { encoding: 'utf8', windowsHide: true }).trim();
     return JSON.parse(raw);
   } catch (error) { return { error: String(error?.message ?? error) }; }
 })();

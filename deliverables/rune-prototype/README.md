@@ -56,6 +56,8 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 | `evidence/p3/` | 设置/新建会话/设备抽屉/烧录中与浅色日志的闸门图/热图/度量；IME、复制、滚动条、2000 行、DPI、标题栏与 release/perf 骨架证据；说明见 `REPORT.md` |
 | `evidence/p4/` | 溢出稳定性复现/回归、Host 只读隔离接入（产品空 Host + fixture 流）与 release 性能原始数据；说明见 `REPORT.md` 与 `perf/README.md` |
 | `evidence/p5/` | 第五批收口证据：隔离护栏测试、隔离外目录前后快照、脚本所有权拒绝、只读守卫绿/变异红、全量测试；说明见 `REPORT.md` |
+| `evidence/r2/` | R2 整改：S2 视觉重对照/分类度量、S3 交互回放、最小终端回放；说明见 `REPORT.md` |
+| `evidence/r3/` | R3 整改：S1 声明更正、性能工具修正、冻结后同负载交替复测（Electron 0.4.0 安装版 vs Rune release，4 对 8 轮原始 CSV/摘要/方法/缺口）；说明见 `REPORT.md`、`METHOD.md` |
 | `screenshots/` | S01/S04/S05 安装版 0.4.0 实拍（深色闸门）；S02/S06 及 `-light` 为对照；R01–R08 为面板形态参考（非 0.4.0 壳） |
 
 ## 最终交付

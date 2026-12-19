@@ -1,0 +1,19 @@
+test_cli_exit_codes_and_tree_classification (__main__.CliTest) ... ok
+test_bad_mask_raises (__main__.MaskUnionTest) ... ok
+test_duplicate_mask_counted_once (__main__.MaskUnionTest) ... ok
+test_out_of_bounds_is_clipped (__main__.MaskUnionTest) ... ok
+test_overlapping_masks_count_union_once (__main__.MaskUnionTest) ... ok
+test_zero_or_negative_area_ignored (__main__.MaskUnionTest) ... ok
+test_full_mask_yields_zero_total_and_zero_ratio (__main__.MetricsTest) ... ok
+test_heatmap_darkens_same_pixels_and_reds_changed (__main__.MetricsTest) ... ok
+test_mask_overlap_does_not_shrink_denominator_twice (__main__.MetricsTest) ... ok
+test_mask_takes_precedence_over_text_box (__main__.MetricsTest) ... ok
+test_size_mismatch (__main__.MetricsTest) ... ok
+test_text_and_nontext_are_partitioned (__main__.MetricsTest) ... ok
+test_text_boxes_from_tree_uses_text_size_and_pad (__main__.MetricsTest) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.618s
+
+OK
+EXIT=0

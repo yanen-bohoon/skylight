@@ -92,7 +92,7 @@ for (const entry of runOrder.order ?? []) {
     && recompute.host_private_last === round.sampler?.memoryLast?.host_private
     && recompute.tree_private_last === round.sampler?.memoryLast?.tree_private
   );
-  rounds.push({ entry, dir, round, samplesRows: samples.length, csvRecompute: recompute, csvMatchesDeclared: csvMatches });
+  rounds.push({ entry, dir, round, pair: entry.pair, position: entry.position, samplesRows: samples.length, csvRecompute: recompute, csvMatchesDeclared: csvMatches });
 }
 
 const ok = rounds.filter(r => r.round && r.entry.exitCode === 0);
@@ -143,10 +143,10 @@ for (const label of labels) {
 
 // 配对差：Rune - Electron（同 pair 内）
 const pairs = [];
-const pairCount = runOrder.pairs ?? Math.max(...ok.map(r => r.round.pair ?? 0), 0);
+const pairCount = runOrder.pairs ?? Math.max(...ok.map(r => r.pair ?? 0), 0);
 for (let pair = 1; pair <= pairCount; pair += 1) {
-  const e = ok.find(r => r.round.pair === pair && r.round.app === 'electron');
-  const r = ok.find(x => x.round.pair === pair && x.round.app === 'rune');
+  const e = ok.find(r => r.pair === pair && r.round.app === 'electron');
+  const r = ok.find(x => x.pair === pair && x.round.app === 'rune');
   if (!e || !r) { pairs.push({ pair, incomplete: true }); continue; }
   const diffs = {};
   for (const def of metricDefs) {
@@ -171,7 +171,12 @@ for (const def of metricDefs) {
 
 // 一致性/有效性检查
 const loadConfigHashes = [...new Set(ok.map(r => r.round.config?.sha256))];
-const loadSamples = [...new Set(ok.map(r => r.round.load?.lineSamples?.first + '|' + r.round.load?.lineSamples?.mid + '|' + r.round.load?.lineSamples?.last))];
+const expectedLine = /^B\d{8} x{990}\r\n$/;
+const loadFirstSamples = [...new Set(ok.map(r => r.round.load?.lineSamples?.first))];
+const loadSamplesValid = ok.every(r => {
+  const ls = r.round.load?.lineSamples;
+  return ls && [ls.first, ls.mid, ls.last].every(line => typeof line === 'string' && expectedLine.test(line) && Buffer.byteLength(line) === 1002);
+});
 const validation = {
   roundsCompleted: ok.length,
   roundsPlanned: runOrder.plannedRounds,
@@ -180,7 +185,8 @@ const validation = {
   csvRecomputeDetail: rounds.filter(r => r.round).map(r => ({ tag: r.round.tag, app: r.round.app, pair: r.round.pair, matches: r.csvMatchesDeclared, rows: r.round.sampler?.rows, csvRows: r.csvRecompute?.rows })),
   loadConfigHashSingle: loadConfigHashes.length === 1,
   loadConfigHashes,
-  loadLineSamplesIdenticalAcrossRounds: loadSamples.length === 1,
+  loadLineSamplesValidAcrossRounds: loadSamplesValid,
+  loadFirstSampleIdenticalAcrossRounds: loadFirstSamples.length === 1,
   allRealUserDirsUnchanged: ok.every(r => r.round.isolation?.realUserDirsUnchanged === true),
   allLoadActualLinesPerSecondBetween: ok.every(r => (r.round.load?.actualLinesPerSecond ?? 0) >= 880 && (r.round.load?.actualLinesPerSecond ?? 0) <= 915),
   freezeCommitArg: runOrder.freezeCommitArg,
@@ -212,7 +218,7 @@ const summary = {
   pairs,
   paired,
   rounds: rounds.map(r => r.round ? ({
-    sequence: r.round.tag, pair: r.round.pair, app: r.round.app, tag: r.round.tag, outDir: r.dir,
+    sequence: r.entry.sequence, pair: r.pair, position: r.position, app: r.round.app, tag: r.round.tag, outDir: r.dir,
     commit: r.round.commit,
     load: r.round.load,
     loadWindow: {
@@ -255,7 +261,7 @@ lines.push(`- 配置：${runOrder.paths?.config?.path} SHA256=${runOrder.paths?.
 lines.push(`- Rune exe：${runOrder.paths?.runeExe?.path} bytes=${runOrder.paths?.runeExe?.bytes} SHA256=${runOrder.paths?.runeExe?.sha256}`);
 lines.push(`- Electron 安装版：${runOrder.paths?.installedElectron?.path} bytes=${runOrder.paths?.installedElectron?.bytes} SHA256=${runOrder.paths?.installedElectron?.sha256}`);
 lines.push(`- 环境：${runOrder.os?.caption ?? ''} / ${runOrder.os?.os ?? ''}；CPU=${runOrder.host?.cpus}（${runOrder.host?.logicalCpus} 逻辑核）；内存=${runOrder.host?.memoryBytes} B；GPU=${JSON.stringify(runOrder.os?.gpu ?? null)}`);
-lines.push(`- 校验：CSV 独立复算一致=${validation.allCsvRecomputeMatches}；配置哈希唯一=${validation.loadConfigHashSingle}；行样本各轮一致=${validation.loadLineSamplesIdenticalAcrossRounds}；真实用户目录未变=${validation.allRealUserDirsUnchanged}；实际行速率都在 880–915/s=${validation.allLoadActualLinesPerSecondBetween}`);
+lines.push(`- 校验：CSV 独立复算一致=${validation.allCsvRecomputeMatches}；配置哈希唯一=${validation.loadConfigHashSingle}；行样本格式/长度有效=${validation.loadLineSamplesValidAcrossRounds} 且首行各轮一致=${validation.loadFirstSampleIdenticalAcrossRounds}；真实用户目录未变=${validation.allRealUserDirsUnchanged}；实际行速率都在 880–915/s=${validation.allLoadActualLinesPerSecondBetween}`);
 lines.push('');
 lines.push('## 1. 每版中位数 [min, max]（4 轮；保留全部异常值）');
 lines.push('');
@@ -281,7 +287,7 @@ lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---
 for (const r of ok) {
   const m = r.round;
   const f = m.frames ?? {};
-  lines.push(`| ${m.tag} | ${m.pair} | ${m.app} | ${m.tag} | ${m.load?.actualLinesPerSecond ?? '—'} | ${m.load?.actualBytesPerSecond ?? '—'} | ${m.sampler?.memoryLast?.frontend_private ?? '—'} | ${m.sampler?.memoryLast?.host_private ?? '—'} | ${m.sampler?.memoryLast?.tree_private ?? '—'} | ${m.sampler?.endpointsFromCsv?.frontend_core_percent ?? '—'} | ${m.sampler?.endpointsFromCsv?.host_core_percent ?? '—'} | ${m.sampler?.endpointsFromCsv?.tree_core_percent ?? '—'} | ${f.displayedFrames ?? f.presentedWithTimestamp ?? '—'} | ${f.intervalsMs?.median ?? '—'} | ${f.intervalsMs?.p95 ?? '—'} | ${f.intervalsMs?.max ?? '—'} | ${m.sampler?.gpuLast?.frontend_gpu_dedicated ?? '—'} |`);
+  lines.push(`| ${m.tag} | ${r.pair} | ${m.app} | ${m.tag} | ${m.load?.actualLinesPerSecond ?? '—'} | ${m.load?.actualBytesPerSecond ?? '—'} | ${m.sampler?.memoryLast?.frontend_private ?? '—'} | ${m.sampler?.memoryLast?.host_private ?? '—'} | ${m.sampler?.memoryLast?.tree_private ?? '—'} | ${m.sampler?.endpointsFromCsv?.frontend_core_percent ?? '—'} | ${m.sampler?.endpointsFromCsv?.host_core_percent ?? '—'} | ${m.sampler?.endpointsFromCsv?.tree_core_percent ?? '—'} | ${f.displayedFrames ?? f.presentedWithTimestamp ?? '—'} | ${f.intervalsMs?.median ?? '—'} | ${f.intervalsMs?.p95 ?? '—'} | ${f.intervalsMs?.max ?? '—'} | ${m.sampler?.gpuLast?.frontend_gpu_dedicated ?? '—'} |`);
 }
 lines.push('');
 lines.push('## 4. 口径、不等价处与缺口（必须与数字一起读）');

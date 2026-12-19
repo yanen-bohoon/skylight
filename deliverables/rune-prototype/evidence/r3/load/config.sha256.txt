@@ -1,0 +1,6 @@
+path: scripts/runtime-perf/runtime-perf.longline.config.json
+sha256: 2170567b6b9469b344e4c438a4f67ca9be864e3b72159a8db926612ca3c1e720
+bytes: 5003
+lineBytes: 1002
+fillerLength: 990
+line: B + 8-digit id + ' ' + 990x'x' + CRLF

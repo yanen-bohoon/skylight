@@ -1,0 +1,434 @@
+{
+  "schema": "skylight-r3-run-order/1",
+  "startedAt": "2026-12-19T00:05:40.264Z",
+  "finishedAt": "2026-12-19T00:12:48.940Z",
+  "runTag": "r3-final",
+  "freezeCommitArg": "c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e",
+  "repoHeadAtStart": "c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e",
+  "worktreeCleanAtStart": true,
+  "node": "v24.15.0",
+  "execPath": "C:\\Program Files\\nodejs\\node.exe",
+  "platform": "win32",
+  "os": {
+    "caption": "Microsoft Windows 10 企业版 LTSC",
+    "gpu": [
+      {
+        "Name": "GameViewer Virtual Display Adapter",
+        "CurrentHorizontalResolution": null,
+        "CurrentVerticalResolution": null
+      },
+      {
+        "Name": "AMD Radeon R5 430",
+        "CurrentHorizontalResolution": 1920,
+        "CurrentVerticalResolution": 1080
+      }
+    ],
+    "os": "Microsoft Windows NT 10.0.19044.0",
+    "cpu": [
+      {
+        "Name": "AMD Ryzen Threadripper 1950X 16-Core Processor ",
+        "NumberOfLogicalProcessors": 32
+      }
+    ]
+  },
+  "host": {
+    "release": "10.0.19044",
+    "cpus": "AMD Ryzen Threadripper 1950X 16-Core Processor ",
+    "logicalCpus": 32,
+    "memoryBytes": 34227937280
+  },
+  "paths": {
+    "config": {
+      "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\scripts\\runtime-perf\\runtime-perf.longline.config.json",
+      "bytes": 5003,
+      "sha256": "2170567b6b9469b344e4c438a4f67ca9be864e3b72159a8db926612ca3c1e720"
+    },
+    "hostSnapshot": {
+      "root": "D:\\rune-r3-work\\host-snapshot",
+      "label": "R3HOST",
+      "commit": "c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e",
+      "tree": "af90072434d676de34028055bd2270e5cb1c9008",
+      "archiveSha256": "367756955213675b5604be1eb910e0b7be33a86f877f94749e959194915147cf"
+    },
+    "runeExe": {
+      "path": "D:/rune-target/release/rune-skylight-prototype.exe",
+      "bytes": 49991168,
+      "sha256": "31f5137b1776b437c8838cb44fc47f75e0665e70319018c27137a7223b1ffa4a"
+    },
+    "installedElectron": {
+      "path": "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight\\Skylight.exe",
+      "bytes": 247711232,
+      "sha256": "4387587ac3aa4124f0fadc2bbb20e6ccdda8cc583542a5e37f871dee61267438"
+    },
+    "scripts": {
+      "run-round.mjs": {
+        "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\r3\\run-round.mjs",
+        "bytes": 42717,
+        "sha256": "045fd2742cfd5680353b50c314a86ec119d8082df4895f19d6780194af87fd2c"
+      },
+      "window-facts.ps1": {
+        "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\r3\\window-facts.ps1",
+        "bytes": 2867,
+        "sha256": "40abef44ed80d5d36444b1c891e8f85908cfdc948d162ad18f095b74b2f1444a"
+      },
+      "suite.mjs": {
+        "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\r3\\suite.mjs",
+        "bytes": 9609,
+        "sha256": "df4dac956e8a7197b4e033499e744922c97e06eda88dec3db85976124f6631e5"
+      },
+      "summarize.mjs": {
+        "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\r3\\summarize.mjs",
+        "bytes": 23571,
+        "sha256": "71bb198a9d05a8ede05abf533808eeb4da92953ba820481dcc1e4d3cef4904e0"
+      }
+    },
+    "perfSampler": {
+      "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\perf-sampler.ps1",
+      "bytes": 7840,
+      "sha256": "8f7ce0bb105c5ede58bb40743f021b6c307233628cdd9f23370d16af4e4f18d3"
+    },
+    "perfScript": {
+      "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\perf-p4.ps1",
+      "bytes": 15308,
+      "sha256": "ba7e7785b33ac1fec98d49e9dc1049ba6651ccf71c66bfc83f19536989af436c"
+    },
+    "hostFixtureLoad": {
+      "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\host-fixture-load.mjs",
+      "bytes": 10283,
+      "sha256": "3c22b4d085e0de8353de86d1ab147e7696649adf4c391045a018bb90b1e8db0a"
+    }
+  },
+  "loadProfile": {
+    "linesPerSecond": 900,
+    "batchIntervalMs": 33,
+    "initialLines": 1000,
+    "durationSeconds": 20,
+    "sessionName": "log viewport simulated serial",
+    "project": "baseline-main",
+    "nominalCharsPerSecond": 900000,
+    "nominalBytesPerSecondIncludingCrlf": 901800,
+    "note": "R3 交替复测共用负载；实际吞吐按每轮 feed 响应累计字节与墙钟时间窗记录。"
+  },
+  "pairs": 4,
+  "plannedRounds": 8,
+  "plan": [
+    {
+      "sequence": 1,
+      "pair": 1,
+      "position": 1,
+      "app": "electron",
+      "tag": "p1-1-electron",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p1-1-electron",
+      "plannedOrder": "electron->rune"
+    },
+    {
+      "sequence": 2,
+      "pair": 1,
+      "position": 2,
+      "app": "rune",
+      "tag": "p1-2-rune",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p1-2-rune",
+      "plannedOrder": "electron->rune"
+    },
+    {
+      "sequence": 3,
+      "pair": 2,
+      "position": 1,
+      "app": "rune",
+      "tag": "p2-1-rune",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p2-1-rune",
+      "plannedOrder": "rune->electron"
+    },
+    {
+      "sequence": 4,
+      "pair": 2,
+      "position": 2,
+      "app": "electron",
+      "tag": "p2-2-electron",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p2-2-electron",
+      "plannedOrder": "rune->electron"
+    },
+    {
+      "sequence": 5,
+      "pair": 3,
+      "position": 1,
+      "app": "electron",
+      "tag": "p3-1-electron",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p3-1-electron",
+      "plannedOrder": "electron->rune"
+    },
+    {
+      "sequence": 6,
+      "pair": 3,
+      "position": 2,
+      "app": "rune",
+      "tag": "p3-2-rune",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p3-2-rune",
+      "plannedOrder": "electron->rune"
+    },
+    {
+      "sequence": 7,
+      "pair": 4,
+      "position": 1,
+      "app": "rune",
+      "tag": "p4-1-rune",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p4-1-rune",
+      "plannedOrder": "rune->electron"
+    },
+    {
+      "sequence": 8,
+      "pair": 4,
+      "position": 2,
+      "app": "electron",
+      "tag": "p4-2-electron",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p4-2-electron",
+      "plannedOrder": "rune->electron"
+    }
+  ],
+  "order": [
+    {
+      "sequence": 1,
+      "pair": 1,
+      "position": 1,
+      "app": "electron",
+      "tag": "p1-1-electron",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p1-1-electron",
+      "plannedOrder": "electron->rune",
+      "startedAt": "2026-12-19T00:05:40.264Z",
+      "endedAt": "2026-12-19T00:06:36.359Z",
+      "elapsedMs": 56095,
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\",\"last\":\"B00019007 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\"},\"batches\":434},\"frontend_private\":580501504,\"tree_private\":729145344,\"frontend_core_percent\":68.26,\"tree_core_percent\":76.04,\"frame_source\":\"CDP Tracing real window viz: Display::FrameDisplayed (actual display presentation completion)\",\"frame_interval_p50\":100.073,\"frame_interval_p95\":150.068,\"frames\":212,\"real_user_dirs_unchanged\":true,\"errors\":0,\"warnings\":0}\n",
+      "stderrTail": "",
+      "roundJson": "round.json",
+      "summary": {
+        "errors": 0,
+        "warnings": 0,
+        "frontendPrivate": 580501504,
+        "treePrivate": 729145344,
+        "frontendCorePercent": 68.26,
+        "treeCorePercent": 76.04,
+        "frameIntervalP50": 100.073,
+        "frameIntervalP95": 150.068,
+        "frames": 212
+      }
+    },
+    {
+      "sequence": 2,
+      "pair": 1,
+      "position": 2,
+      "app": "rune",
+      "tag": "p1-2-rune",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p1-2-rune",
+      "plannedOrder": "electron->rune",
+      "startedAt": "2026-12-19T00:06:38.366Z",
+      "endedAt": "2026-12-19T00:07:28.169Z",
+      "elapsedMs": 49803,
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\",\"last\":\"B00019014 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\"},\"batches\":432},\"frontend_private\":218505216,\"tree_private\":381849600,\"frontend_core_percent\":45.06,\"tree_core_percent\":51.2,\"frame_source\":\"Rune App::on_frame_presented (Windows DXGI presented_at)\",\"frame_interval_p50\":49.995,\"frame_interval_p95\":66.691,\"frames\":421,\"real_user_dirs_unchanged\":true,\"errors\":0,\"warnings\":0}\n",
+      "stderrTail": "",
+      "roundJson": "round.json",
+      "summary": {
+        "errors": 0,
+        "warnings": 0,
+        "frontendPrivate": 218505216,
+        "treePrivate": 381849600,
+        "frontendCorePercent": 45.06,
+        "treeCorePercent": 51.2,
+        "frameIntervalP50": 49.995,
+        "frameIntervalP95": 66.691,
+        "frames": 421
+      }
+    },
+    {
+      "sequence": 3,
+      "pair": 2,
+      "position": 1,
+      "app": "rune",
+      "tag": "p2-1-rune",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p2-1-rune",
+      "plannedOrder": "rune->electron",
+      "startedAt": "2026-12-19T00:07:30.170Z",
+      "endedAt": "2026-12-19T00:08:19.052Z",
+      "elapsedMs": 48882,
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\",\"last\":\"B00019019 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\"},\"batches\":429},\"frontend_private\":215900160,\"tree_private\":369668096,\"frontend_core_percent\":43.5,\"tree_core_percent\":49.57,\"frame_source\":\"Rune App::on_frame_presented (Windows DXGI presented_at)\",\"frame_interval_p50\":49.989,\"frame_interval_p95\":66.634,\"frames\":432,\"real_user_dirs_unchanged\":true,\"errors\":0,\"warnings\":0}\n",
+      "stderrTail": "",
+      "roundJson": "round.json",
+      "summary": {
+        "errors": 0,
+        "warnings": 0,
+        "frontendPrivate": 215900160,
+        "treePrivate": 369668096,
+        "frontendCorePercent": 43.5,
+        "treeCorePercent": 49.57,
+        "frameIntervalP50": 49.989,
+        "frameIntervalP95": 66.634,
+        "frames": 432
+      }
+    },
+    {
+      "sequence": 4,
+      "pair": 2,
+      "position": 2,
+      "app": "electron",
+      "tag": "p2-2-electron",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p2-2-electron",
+      "plannedOrder": "rune->electron",
+      "startedAt": "2026-12-19T00:08:21.057Z",
+      "endedAt": "2026-12-19T00:09:14.700Z",
+      "elapsedMs": 53643,
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\",\"last\":\"B00019003 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\"},\"batches\":428},\"frontend_private\":552890368,\"tree_private\":701140992,\"frontend_core_percent\":62.8,\"tree_core_percent\":71.22,\"frame_source\":\"CDP Tracing real window viz: Display::FrameDisplayed (actual display presentation completion)\",\"frame_interval_p50\":116.64,\"frame_interval_p95\":150.046,\"frames\":211,\"real_user_dirs_unchanged\":true,\"errors\":0,\"warnings\":0}\n",
+      "stderrTail": "",
+      "roundJson": "round.json",
+      "summary": {
+        "errors": 0,
+        "warnings": 0,
+        "frontendPrivate": 552890368,
+        "treePrivate": 701140992,
+        "frontendCorePercent": 62.8,
+        "treeCorePercent": 71.22,
+        "frameIntervalP50": 116.64,
+        "frameIntervalP95": 150.046,
+        "frames": 211
+      }
+    },
+    {
+      "sequence": 5,
+      "pair": 3,
+      "position": 1,
+      "app": "electron",
+      "tag": "p3-1-electron",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p3-1-electron",
+      "plannedOrder": "electron->rune",
+      "startedAt": "2026-12-19T00:09:16.707Z",
+      "endedAt": "2026-12-19T00:10:10.845Z",
+      "elapsedMs": 54138,
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\",\"last\":\"B00019012 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\"},\"batches\":428},\"frontend_private\":556748800,\"tree_private\":673304576,\"frontend_core_percent\":56.08,\"tree_core_percent\":63.81,\"frame_source\":\"CDP Tracing real window viz: Display::FrameDisplayed (actual display presentation completion)\",\"frame_interval_p50\":116.635,\"frame_interval_p95\":150.189,\"frames\":211,\"real_user_dirs_unchanged\":true,\"errors\":0,\"warnings\":0}\n",
+      "stderrTail": "",
+      "roundJson": "round.json",
+      "summary": {
+        "errors": 0,
+        "warnings": 0,
+        "frontendPrivate": 556748800,
+        "treePrivate": 673304576,
+        "frontendCorePercent": 56.08,
+        "treeCorePercent": 63.81,
+        "frameIntervalP50": 116.635,
+        "frameIntervalP95": 150.189,
+        "frames": 211
+      }
+    },
+    {
+      "sequence": 6,
+      "pair": 3,
+      "position": 2,
+      "app": "rune",
+      "tag": "p3-2-rune",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p3-2-rune",
+      "plannedOrder": "electron->rune",
+      "startedAt": "2026-12-19T00:10:12.855Z",
+      "endedAt": "2026-12-19T00:11:01.317Z",
+      "elapsedMs": 48462,
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\",\"last\":\"B00019035 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\"},\"batches\":429},\"frontend_private\":214618112,\"tree_private\":374407168,\"frontend_core_percent\":40.37,\"tree_core_percent\":46.55,\"frame_source\":\"Rune App::on_frame_presented (Windows DXGI presented_at)\",\"frame_interval_p50\":49.992,\"frame_interval_p95\":66.634,\"frames\":427,\"real_user_dirs_unchanged\":true,\"errors\":0,\"warnings\":0}\n",
+      "stderrTail": "",
+      "roundJson": "round.json",
+      "summary": {
+        "errors": 0,
+        "warnings": 0,
+        "frontendPrivate": 214618112,
+        "treePrivate": 374407168,
+        "frontendCorePercent": 40.37,
+        "treeCorePercent": 46.55,
+        "frameIntervalP50": 49.992,
+        "frameIntervalP95": 66.634,
+        "frames": 427
+      }
+    },
+    {
+      "sequence": 7,
+      "pair": 4,
+      "position": 1,
+      "app": "rune",
+      "tag": "p4-1-rune",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p4-1-rune",
+      "plannedOrder": "rune->electron",
+      "startedAt": "2026-12-19T00:11:03.319Z",
+      "endedAt": "2026-12-19T00:11:51.629Z",
+      "elapsedMs": 48310,
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\",\"last\":\"B00019008 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\"},\"batches\":429},\"frontend_private\":215916544,\"tree_private\":369512448,\"frontend_core_percent\":41.39,\"tree_core_percent\":48.1,\"frame_source\":\"Rune App::on_frame_presented (Windows DXGI presented_at)\",\"frame_interval_p50\":49.991,\"frame_interval_p95\":50.091,\"frames\":427,\"real_user_dirs_unchanged\":true,\"errors\":0,\"warnings\":0}\n",
+      "stderrTail": "",
+      "roundJson": "round.json",
+      "summary": {
+        "errors": 0,
+        "warnings": 0,
+        "frontendPrivate": 215916544,
+        "treePrivate": 369512448,
+        "frontendCorePercent": 41.39,
+        "treeCorePercent": 48.1,
+        "frameIntervalP50": 49.991,
+        "frameIntervalP95": 50.091,
+        "frames": 427
+      }
+    },
+    {
+      "sequence": 8,
+      "pair": 4,
+      "position": 2,
+      "app": "electron",
+      "tag": "p4-2-electron",
+      "outDir": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p4-2-electron",
+      "plannedOrder": "rune->electron",
+      "startedAt": "2026-12-19T00:11:53.632Z",
+      "endedAt": "2026-12-19T00:12:46.929Z",
+      "elapsedMs": 53297,
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\",\"last\":\"B00019004 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r\\n\"},\"batches\":428},\"frontend_private\":563781632,\"tree_private\":723386368,\"frontend_core_percent\":53.69,\"tree_core_percent\":60.23,\"frame_source\":\"CDP Tracing real window viz: Display::FrameDisplayed (actual display presentation completion)\",\"frame_interval_p50\":116.622,\"frame_interval_p95\":150.063,\"frames\":211,\"real_user_dirs_unchanged\":true,\"errors\":0,\"warnings\":0}\n",
+      "stderrTail": "",
+      "roundJson": "round.json",
+      "summary": {
+        "errors": 0,
+        "warnings": 0,
+        "frontendPrivate": 563781632,
+        "treePrivate": 723386368,
+        "frontendCorePercent": 53.69,
+        "treeCorePercent": 60.23,
+        "frameIntervalP50": 116.622,
+        "frameIntervalP95": 150.063,
+        "frames": 211
+      }
+    }
+  ],
+  "noiseBefore": {
+    "processCounts": [
+      {
+        "Name": "node",
+        "Count": 11
+      }
+    ],
+    "totalCpuPercent": 18,
+    "capturedAt": "2026-12-19T00:12:50.0421140Z"
+  },
+  "noiseAfter": {
+    "processCounts": [
+      {
+        "Name": "node",
+        "Count": 11
+      }
+    ],
+    "totalCpuPercent": 8,
+    "capturedAt": "2026-12-19T00:12:50.8128859Z"
+  }
+}
