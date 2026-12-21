@@ -97,3 +97,48 @@ rework-arch.txt 含变异 62/62，rework-expert.txt 为 3/3，17 工具 12,286 /
 rework-encoding.txt 6/6，沿用分批脚本。未跑全仓，未启动 Electron 或接触设备。管道测试隔离模拟启动顺序，
 没有启动完整生产主进程。强杀或断电可能留下锁文件，需确认无存活写者后人工处理，不自动抢锁。
 已发命令无法撤回，动作审计仍为尽力写入，未检验真机时序。
+
+## 复核返工 2
+
+基线 `5cd0274`，本轮在 WSL2 Linux、Node v24.15.0 复跑（`encoding.mjs` 因工作区 `.git`
+记录 Windows 路径，以 `GIT_DIR`/`GIT_WORK_TREE` 指向 worktree 元数据执行）。证据仍在同目录，
+前缀为 `rework2-`；复核员提交的报告与 `rereview-*` 文件未改动。
+
+1. **清理授权严格限定 cleanup/control**。`host/debug-grants.js` 新增 `isCleanupGrant`，要求
+   归一化后 `actions` 恰为 `[cleanup]`、`impact` 恰为 `[control]`；其他授权仍走通用
+   `evaluateGrant`，未改其语义。`host/debug-approvals.js` 的 `approve` 对包含 `cleanup` 的授权
+   执行同一检查，宽影响（`all`、`capture,control`）或多动作均以 `invalid_argument` 拒绝，
+   审计记 `blocked/invalid-approval`，不写入 `debug-approvals.json`。
+   `host/debug-tool-service.js` 在 `captureNow` 每次 `canClean` 时按当前落盘授权复核
+   `issuedAt`、精确范围与有效期，因此预先落盘的宽清理授权在使用时同样拒绝。
+   `docs/MCP-TOOLS.md` 同步说明签发与使用双重校验。
+2. **负例与回归**。`check.mjs` 新增 `wideAll`、`wideMixed`（签发拒绝）与 `persistedAll`、
+   `persistedMixed`（预置落盘宽授权）四阶段：在假探针执行 `halt` 后、回包前撤销主授权，
+   四组均 `tail=[]`（撤权后零命令、无 `reg`/`resume`）、`after=unknown`、`restore=preserved`、
+   `warning=manual-intervention-required`、审计 `clean` 使用 0 次；签发阶段另核对审计与落盘
+   均无 `clean`。原有 exact 清理仍为 `C C U C`、`resumed`、使用 1 次；普通 resume 与 capture
+   等授权语义未变。见 `rework2-check.txt`。`test/debug-grants.test.mjs` 增补 `isCleanupGrant`
+   与 `debug.approval` 签发负例，`test/debug-five-rework-r1.test.mjs` 增补已落盘宽授权在
+   `halt` 后主授权过期时使用拒绝、零命令负例。
+3. **变异红证**。`red.mjs` 新增 `wideAll`（去掉 `debug-approvals.js` 的清理范围校验）与
+   `persistedAll`（去掉 `debug-tool-service.js` 使用时的 `isCleanupGrant` 校验）两项内存变异；
+   前者使宽授权签发误通过，后者使落盘宽授权撤销后再次发出 `C C U C` 并 `resumed`，
+   两项均因目标断言失败退出 1。原 `eio`、`race`、`halt-none` 仍红。见 `rework2-red.txt`。
+4. **独立复跑**。未修改复核员 `rereview-check.mjs` 与 `rereview-*.txt`；通过扩展我方
+   `check.mjs`（对清理授权审批结果记录拒绝而非硬断言，成功断言保留在复核脚本会剥离的块内），
+   原样运行 `node deliverables/evidence/debug-preconditions/rereview-check.mjs` 退出 0，
+   `exact` 仍为 `C C U C`，`wildcard`/`mixed` 显示 `cleanApproval:"invalid_argument"`、
+   `tail:[]`、`after:"unknown"`、`restore:"preserved"`、`warning:"manual-intervention-required"`、
+   `cleanupUses:0`；`wrongImpact`、`twoActions` 同样签发拒绝。见 `rework2-rereview.txt`，
+   无需另建复现脚本。
+   - `check` 退出 0（`rework2-check.txt`）；`red` 退出 0（`rework2-red.txt`）；`expert` 2+1
+     全过且 `{"tools":17,"bytes":12286}`（`rework2-expert.txt`）；`encoding` 6/6
+     （`rework2-encoding.txt`）；`budget.mjs` 17 工具 12,286 / 12,288 B，余 2 B
+     （`rework2-budget.txt`）。
+   - 定向测试 120 过、0 失败、0 跳过（`rework2-tests.txt`，Linux 下 POSIX 0600 用例正常执行）；
+     架构含变异 62/62（`rework2-arch.txt`）。
+   - `SHA256.txt` 沿用 28 项清单并更新本轮变更项哈希，`sha256sum -c` 28/28 OK
+     （`rework2-sha256.txt`）；新增 `rework2-*` 证据、`host/debug-grants.js` 与测试文件
+     未加入该清单以保持 28/28 口径。
+5. **边界**。未接真实硬件、真实 OpenOCD、串口或 SSH；未打包、安装、推送或合并 main；
+   未改其他工作区与复核员报告/证据；强杀遗留锁人工确认语义不变；仅提交本轮实现、报告与证据。

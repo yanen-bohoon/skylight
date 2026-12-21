@@ -141,6 +141,16 @@ export function evaluateGrant(grant, { projectKey, deviceId, action, impact = nu
   return { ok: true };
 }
 
+/**
+ * 独立清理授权（`cleanupGrantRef`）的专用范围：归一化后动作恰为 [cleanup]，
+ * 影响恰为 [control]。其他授权仍使用通用 evaluateGrant 语义。
+ */
+export function isCleanupGrant(grant) {
+  return isPlainObject(grant)
+    && Array.isArray(grant.actions) && grant.actions.length === 1 && grant.actions[0] === 'cleanup'
+    && Array.isArray(grant.impact) && grant.impact.length === 1 && grant.impact[0] === 'control';
+}
+
 /** 按 id 找 grant；返回原始 grant 或 null。 */
 export function findGrant(grants, grantRef) {
   const id = textOf(grantRef);

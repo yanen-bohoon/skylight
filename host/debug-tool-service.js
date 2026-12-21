@@ -48,7 +48,7 @@ import {
 } from './debug-tools-contract.js';
 import { intervalsFromEvents, summarizeExperiment } from './debug-experiment-math.js';
 import { createSerialEventSource, serialTraceEventOf } from './debug-event-source.js';
-import { evaluateGrant, findGrant, loadGrants } from './debug-grants.js';
+import { evaluateGrant, findGrant, isCleanupGrant, loadGrants } from './debug-grants.js';
 import { loadElfFile } from './debug-elf.js';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -3225,14 +3225,21 @@ export function createDebugToolService({
         projectKey: scope.projectKey, deviceId: record.deviceId, action, impact, now: now(),
       }).ok;
     };
+    // 清理授权每次使用都按专用范围复核；预置落盘的宽影响/多动作清理授权同样拒绝。
+    const validCleanup = (original) => {
+      if (!original) return false;
+      const live = findGrant(grantsNow(), original.id);
+      return live?.issuedAt === original.issuedAt && isCleanupGrant(live) && evaluateGrant(live, {
+        projectKey: scope.projectKey, deviceId: record.deviceId, action: 'cleanup', impact: 'control', now: now(),
+      }).ok;
+    };
     let revoked = false;
     const canCapture = () => {
       if (!valid(grant, 'capture', 'capture')) revoked = true;
       return !revoked;
     };
     const canClean = (use = false) => {
-      if (!cleanup || cleanup.id === grant.id || cleanup.actions.length !== 1
-          || !valid(cleanup, 'cleanup', 'control')) return false;
+      if (!cleanup || cleanup.id === grant.id || !validCleanup(cleanup)) return false;
       if (use) recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
         sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
         requestId: params.requestId, stage: 'authorize-cleanup', ...grantUsed(cleanup, cleanup.id),

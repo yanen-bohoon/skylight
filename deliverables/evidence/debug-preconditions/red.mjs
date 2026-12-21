@@ -11,12 +11,15 @@ const mutations = {
   eio: ['if (ledgerLoadError || (ledgerFile', 'if ((ledgerFile'],
   race: ['if (!deferLedger) acquireLedger();', 'ownsLedger = true; loadRequestLedger();'],
   'halt-none': ['if (!valid(grant,', 'if (false && !valid(grant,'],
+  wideAll: ["|| (grant.actions.includes('cleanup') && !isCleanupGrant(grant))", '|| false', 'debug-approvals.js'],
+  persistedAll: ['live?.issuedAt === original.issuedAt && isCleanupGrant(live) && evaluateGrant(live, {',
+    'live?.issuedAt === original.issuedAt && evaluateGrant(live, {', 'debug-tool-service.js'],
 };
 if (process.env.A_NEGATIVE) {
   registerHooks({ load(url, context, next) {
     const result = next(url, context);
-    if (!url.endsWith('/host/debug-tool-service.js')) return result;
-    const [from, to] = mutations[process.env.A_NEGATIVE];
+    const [from, to, file = 'debug-tool-service.js'] = mutations[process.env.A_NEGATIVE];
+    if (!url.endsWith('/host/' + file)) return result;
     assert.ok(String(result.source).includes(from));
     let source = String(result.source).replace(from, to);
     if (process.env.A_NEGATIVE === 'race') source = source.replace('unlinkSync(lockFile);', '');

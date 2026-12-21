@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import cp from 'node:child_process';
 import { registerHooks, syncBuiltinESMExports } from 'node:module';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,10 +12,13 @@ import { fileURLToPath } from 'node:url';
 const [, , phase, home] = process.argv;
 if (!phase) {
   const root = mkdtempSync(join(tmpdir(), 'offline-A-'));
+  const isolated = new Set(['wideAll', 'wideMixed', 'persistedAll', 'persistedMixed']);
   try {
     for (const name of ['disabled', 'scope', 'external', 'race', 'restart', 'eio', 'reordered',
-      ...['entry', 'before', 'halt', 'read'].flatMap(key => [key + '-none', key + '-clean']), 'halt-resume']) {
-      const result = cp.spawnSync(process.execPath, [fileURLToPath(import.meta.url), name, name.includes('-') ? join(root, name) : root],
+      ...['entry', 'before', 'halt', 'read'].flatMap(key => [key + '-none', key + '-clean']), 'halt-resume',
+      ...isolated]) {
+      const result = cp.spawnSync(process.execPath, [fileURLToPath(import.meta.url), name,
+        name.includes('-') || isolated.has(name) ? join(root, name) : root],
         { stdio: 'inherit', timeout: 35000 });
       if (result.status !== 0) process.exitCode = 1;
     }
@@ -31,7 +34,8 @@ if (!phase) {
     return original(file, ...args);
   };
   const [point, right] = phase.split('-');
-  const trigger = { before: 'esp32s3.cpu0 curstate', halt: 'halt', read: 'reg pc' }[point];
+  const trigger = { before: 'esp32s3.cpu0 curstate', halt: 'halt', read: 'reg pc',
+    wideAll: 'halt', wideMixed: 'halt', persistedAll: 'halt', persistedMixed: 'halt' }[point];
   const mac = 'CC:68:C7:8D:B4:0C', deviceId = 'esp32s3:' + mac, projectKey = 'project-a';
   const port = { path: 'COM91', vendorId: '303A', productId: '1001', serialNumber: mac };
   let ports = [port, { ...port, path: 'COM92', serialNumber: 'AA:BB:CC:DD:EE:FF' },
@@ -118,9 +122,14 @@ if (!phase) {
       log({ reason });
     } else if (right) {
       check(await rpc('approve'));
-      if (right !== 'none') check(await rpc('approve', ROOT_TOKEN, 'shell', {
-        ...grant, id: 'clean', actions: [right === 'resume' ? 'resume' : 'cleanup'], impact: ['control'],
-      }));
+      let cleanApproval = null;
+      if (right !== 'none') {
+        cleanApproval = await rpc('approve', ROOT_TOKEN, 'shell', {
+          ...grant, id: 'clean', actions: [right === 'resume' ? 'resume' : 'cleanup'], impact: ['control'],
+        });
+        if (cleanApproval.ok !== true) log({ cleanApproval: cleanApproval.error?.code ?? 'rejected' });
+        else check(cleanApproval);
+      }
       const { sessionId, generation } = check(await call(open)).session;
       const request = { action: 'capture', sessionId, generation, requestId: phase, grantRef: grant.id,
         ...(right === 'none' ? {} : { cleanupGrantRef: 'clean' }),
@@ -140,6 +149,7 @@ if (!phase) {
       log({ tail, after: result.after, restore: result.restore, reason: result.error?.details?.reason });
       deny(result);
       const cleanup = right === 'clean' && ['halt','read'].includes(point);
+      if (right !== 'none') assert.equal(cleanApproval.ok, true, JSON.stringify(cleanApproval));
       const state = 'esp32s3.cpu0 curstate';
       assert.deepEqual(tail, cleanup ? [...(point === 'halt' ? [state] : []), state, 'resume', state] : []);
       if (cleanup) assert.equal(result.restore, 'resumed');
@@ -173,6 +183,58 @@ if (!phase) {
       }
       assert.equal(starts, 0);
       assert.equal(commands.length, 0);
+    } else if (['wideAll', 'wideMixed', 'persistedAll', 'persistedMixed'].includes(phase)) {
+      // 宽影响清理授权负例：签发拒绝（wide*）与已落盘宽授权使用时拒绝（persisted*）。
+      const persisted = phase.startsWith('persisted');
+      const impact = phase.endsWith('All') ? ['all'] : ['capture', 'control'];
+      check(await rpc('approve'));
+      if (persisted) {
+        const approvalsFile = join(home, 'debug-approvals.json');
+        const rows = JSON.parse(readFileSync(approvalsFile, 'utf8'));
+        const at = Date.now();
+        const wide = { id: 'clean', projectKey, deviceId, actions: ['cleanup'], impact,
+          scope: 'device', issuedAt: at, expiresAt: at + 300000 };
+        writeFileSync(approvalsFile, JSON.stringify([...rows, wide]) + '\n');
+      } else {
+        const denied = deny(await rpc('approve', ROOT_TOKEN, 'shell', {
+          ...grant, id: 'clean', actions: ['cleanup'], impact,
+        }));
+        assert.equal(denied.code, 'invalid_argument');
+        const approvalAudit = disk('host-audit').filter(row => row.action === 'debug.approval'
+          && row.details.grantId === 'clean' && row.outcome === 'blocked');
+        assert.ok(approvalAudit.length >= 1);
+        assert.equal(approvalAudit.at(-1).details.grantResult, 'invalid-approval');
+        const rows = JSON.parse(readFileSync(join(home, 'debug-approvals.json'), 'utf8'));
+        assert.ok(!rows.some(row => row.id === 'clean'));
+      }
+      const { sessionId, generation } = check(await call(open)).session;
+      const request = { action: 'capture', sessionId, generation, requestId: phase, grantRef: grant.id,
+        cleanupGrantRef: 'clean', maxPauseMs: 800, include: [{ kind: 'registers', names: ['pc'] }] };
+      const pending = call(request);
+      const deadline = Date.now() + 3000;
+      while (!commands.includes('halt') && Date.now() < deadline) await new Promise(done => setTimeout(done, 2));
+      assert.ok(commands.includes('halt'));
+      check(await rpc('revoke'));
+      const boundary = commands.length;
+      assert.equal(commands.at(-1), 'halt');
+      const result = await pending;
+      const tail = commands.slice(boundary);
+      const used = disk('host-audit').filter(row => row.details.grantId === 'clean' && row.details.grantResult === 'used');
+      log({ persisted, impact, tail, after: result.after, restore: result.restore,
+        warning: result.error?.details?.warning, reason: result.error?.details?.reason, cleanupUses: used.length });
+      deny(result);
+      assert.deepEqual(tail, []);
+      assert.equal(result.after, 'unknown');
+      assert.equal(result.restore, 'preserved');
+      assert.equal(result.error.details.reason, 'capture-authorization-lost');
+      assert.equal(result.error.details.warning, 'manual-intervention-required');
+      assert.equal(used.length, 0);
+      assert.ok(!commands.some(command => /^reg /.test(command)));
+      assert.ok(!commands.includes('resume'));
+      if (persisted) {
+        const rows = JSON.parse(readFileSync(join(home, 'debug-approvals.json'), 'utf8'));
+        assert.ok(rows.some(row => row.id === 'clean' && row.impact.join(',') === impact.join(',')));
+      }
     } else {
       if (['external','unknown'].includes(phase)) check(await rpc('approve'));
       assert.equal(starts, 0);

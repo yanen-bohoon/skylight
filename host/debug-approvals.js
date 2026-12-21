@@ -1,7 +1,7 @@
 // F1 管理入口只由开启调试门的组合根装配。开发 grant 文件和环境变量不参与生产授权。
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { normalizeGrant } from './debug-grants.js';
+import { isCleanupGrant, normalizeGrant } from './debug-grants.js';
 
 const actions = new Set(['connect', 'cleanup', 'open', 'capture', 'halt', 'resume', 'reset', 'step',
   'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment']);
@@ -58,7 +58,8 @@ export function createDebugApprovals({ home, audit, now }) {
       if (decision !== 'approve' || !grant || grant.projectKey !== projectKey
           || grant.id.length > 256 || grant.actions.some(action => !actions.has(action))
           || grant.expiresAt <= now() || rows.some(row => row.id === grant.id)
-          || !/^esp32s3:[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(grant.deviceId)) {
+          || !/^esp32s3:[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(grant.deviceId)
+          || (grant.actions.includes('cleanup') && !isCleanupGrant(grant))) {
         await record('blocked', 'invalid-approval', { id: raw?.id });
         return failure('invalid_argument');
       }
