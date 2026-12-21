@@ -613,6 +613,8 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.tree_hover_project = Some("demo".to_string());
         s.host_session_hover = Some("s2".to_string());
         s.host_menu = Some(("s2".to_string(), 205.0, 330.0));
+        s.hovercard_show = Some("s1".to_string());
+        s.hovercard_anchor = (300.0, 400.0);
         s.selected = false;
         s.tab_open = false;
         s.live = false;
@@ -1322,6 +1324,25 @@ mod tests {
         let (second, more_after) = take_host_events(Some(&rx), MAX_HOST_EVENTS_PER_POLL);
         assert_eq!(second.len(), 5);
         assert!(!more_after);
+    }
+
+    #[test]
+    fn r1_host_status_label_covers_all_old_states() {
+        let mut s = State::default();
+        s.host_mode = false;
+        assert_eq!(display::host_status_label(&s), "已连接");
+        s.host_mode = true;
+        assert_eq!(display::host_status_label(&s), "正在启动主机…");
+        s.host_running = true;
+        assert_eq!(display::host_status_label(&s), "已连接");
+        s.host_status.state = host_source::LogStreamState::Reconnecting;
+        s.host_status.reconnects = 2;
+        assert_eq!(display::host_status_label(&s), "正在重连（2/3）");
+        s.host_error = Some("boom".into());
+        assert_eq!(display::host_status_label(&s), "主机异常");
+        s.host_error = None;
+        s.host_stopped = true;
+        assert_eq!(display::host_status_label(&s), "已停止");
     }
 
     #[test]

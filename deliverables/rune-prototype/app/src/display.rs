@@ -159,7 +159,9 @@ fn sidebar(s: &State, t: &tokens::Tokens) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(section_header(s, t))
-        .child(tree(s, t));
+        // R1-18/19 复核：树区左右 8 = 旧 sidebar padding（section_header 改 pl12 → 绝对20；
+        // skeleton 8+8=16、tree_empty 12+8=20），树行 w_full 无 margin 随拖宽伸缩。
+        .child(col().w_full().px(8.0).child(tree(s, t)));
     inner = inner.child(body);
     inner = inner.child(sidebar_bottom(s, t));
     // R1 item 5：侧栏右缘 6px 拖宽带。
@@ -309,6 +311,7 @@ fn new_session_button(s: &State, t: &tokens::Tokens) -> El {
         .center()
         .gap(6.0)
         .hover_fill(t.bg3)
+        .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
         .opacity(if enabled { 1.0 } else { 0.6 })
         .focusable(enabled)
         .disabled(!enabled)
@@ -339,7 +342,7 @@ fn section_header(s: &State, t: &tokens::Tokens) -> El {
             .key("workspace-header")
             .w_full()
             .h(36.0)
-            .pl(20.0)
+            .pl(12.0)
             .pr(12.0)
             .items_center()
             .gap(4.0)
@@ -387,7 +390,7 @@ fn section_header(s: &State, t: &tokens::Tokens) -> El {
         .key("workspace-header")
         .w_full()
         .h(36.0)
-        .pl(20.0)
+        .pl(12.0)
         .pr(12.0)
         .items_center()
         .justify_between()
@@ -537,9 +540,8 @@ fn project_row(s: &State, t: &tokens::Tokens) -> El {
     };
     row()
         .key("project-row")
-        .w(286.0)
+        .w_full()
         .h(32.0)
-        .ml(8.0)
         .pl(12.0)
         .pr(8.0)
         .radius(12.0)
@@ -558,10 +560,8 @@ fn session_row(s: &State, t: &tokens::Tokens) -> El {
     let selected = s.selected;
     col()
         .key("session-row")
-        .w(279.0)
+        .w_full()
         .h(46.0)
-        .ml(11.0)
-        .mt(2.0)
         .pl(31.0)
         .pr(8.0)
         .py(3.0)
@@ -619,6 +619,11 @@ fn session_row(s: &State, t: &tokens::Tokens) -> El {
 fn host_selected_session(s: &State) -> Option<&host_source::SessionInfo> {
     let id = s.host_selected.as_deref()?;
     s.host_sessions.iter().find(|session| session.id == id)
+}
+
+fn is_rename_key(ev: &rune::KeyEvent) -> bool {
+    // 旧 rename.js:131-143 isRenameKey：无修饰的 F2 才开行内改名。
+    matches!(ev.key, rune::Key::Function(2)) && ev.mods.is_empty()
 }
 
 fn host_submit_inline_rename(s: &mut State, id: &str, name: String) {
@@ -745,9 +750,8 @@ fn host_project_row(s: &State, t: &tokens::Tokens, project: &str, count: usize, 
     };
     let mut row = row()
         .key(format!("host-project-{project}"))
-        .w(286.0)
+        .w_full()
         .h(32.0)
-        .mx(8.0)
         .pl(9.0)
         .pr(8.0)
         .radius(12.0)
@@ -844,9 +848,8 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
 
     let mut row_el = col()
         .key(format!("host-session-{}", session.id))
-        .w(286.0)
+        .w_full()
         .h(46.0)
-        .mx(8.0)
         .pl(31.0)
         .pr(8.0)
         .py(3.0)
@@ -925,7 +928,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
             s.host_menu = Some((id_for_menu.clone(), p.x, p.y));
         })
         .on_key(move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
-            if ev.key == rune::Key::Function(2) {
+            if is_rename_key(ev) {
                 if let Some(session) = s.host_sessions.iter().find(|x| x.id == id_for_key).cloned() {
                     s.host_menu = None;
                     s.host_rename_inline = Some((session.id.clone(), TextEdit::new(session.name.clone())));
@@ -1023,9 +1026,8 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
 fn host_optimistic_row(optimistic: &OptimisticOpen, t: &tokens::Tokens) -> El {
     let mut row_el = col()
         .key(format!("host-optimistic-{}", optimistic.id))
-        .w(286.0)
+        .w_full()
         .h(46.0)
-        .mx(8.0)
         .pl(31.0)
         .pr(8.0)
         .py(3.0)
@@ -2254,21 +2256,7 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
         }
         bar = bar.child(tab);
     }
-    if s.host_selected.is_some() {
-        bar = bar.child(el().grow(1.0)).child(
-            el().key("host-rename-open")
-                .h(26.0)
-                .px(8.0)
-                .radius(8.0)
-                .center()
-                .hover_fill(t.bg3)
-                .focusable(true)
-                .role("button")
-                .label("重命名当前会话")
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| host_open_rename(s))
-                .child(text("改名").font(tokens::UI_12).color(t.text2)),
-        );
-    }
+    // R1 22：旧版无标签条“改名”按钮（改名走右键菜单 / F2 行内）。
     bar
 }
 
