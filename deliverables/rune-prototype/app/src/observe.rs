@@ -471,13 +471,13 @@ pub fn record_key_of(feedback: &Json, evidence_ref: Option<&EvidenceRef>) -> Opt
     ))
 }
 
-fn notice_for(state: &str, reason: &str) -> String {
+fn notice_for(state: &str, _reason: &str) -> String {
     match state {
-        "expired" => format!("正文不可用（快照已过期 {reason}）"),
-        "evicted" => format!("正文不可用（快照已淘汰 {reason}）"),
-        "mismatch" => format!("正文不可用（作用域不匹配 {reason}）"),
-        "unknown" => format!("正文不可用（无法确认快照有效期 {reason}）"),
-        _ => format!("正文不可用（{reason}）"),
+        "expired" => "正文已过期".to_string(),
+        "evicted" => "正文已淘汰".to_string(),
+        "mismatch" => "正文不可用（作用域不匹配）".to_string(),
+        "unknown" => "正文不可用（有效期未知）".to_string(),
+        _ => "正文不可用".to_string(),
     }
 }
 
@@ -603,9 +603,9 @@ fn build_record(
         } else {
             snapshot_state = "available".to_string();
             body_notice = Some(if excerpt_omitted {
-                "正文不可用（Host 因预算省略快照摘要 excerptOmitted=true）".to_string()
+                "正文不可用".to_string()
             } else {
-                "正文不可用（Host 未附带快照摘要）".to_string()
+                "正文不可用".to_string()
             });
         }
     }
@@ -620,17 +620,11 @@ fn build_record(
     let mut experiment_excerpt: Option<Json> = None;
     let mut experiment_notice: Option<String> = None;
     if let Some(excerpt) = incoming_experiment.as_ref() {
-        let (available, state, reason) = excerpt_state(excerpt);
+        let (available, _state, _reason) = excerpt_state(excerpt);
         if available {
             experiment_excerpt = Some(excerpt.clone());
         } else {
-            let id = s(field(excerpt, "experimentId")).unwrap_or_default();
-            experiment_notice = Some(format!(
-                "复验正文不可用（experimentId={} state={} reason={}）",
-                if id.is_empty() { "-" } else { &id },
-                state,
-                reason.as_deref().unwrap_or("-")
-            ));
+            experiment_notice = Some("复验正文不可用".to_string());
         }
     } else if let Some(previous) = existing {
         experiment_excerpt = previous.experiment_excerpt.clone();
@@ -1247,7 +1241,7 @@ pub fn scene_lines(record: &OperationRecord) -> Vec<SceneLine> {
                 record
                     .body_notice
                     .clone()
-                    .unwrap_or_else(|| format!("正文不可用（快照 {} state={}）", snapshot_id, record.snapshot_state)),
+                    .unwrap_or_else(|| "正文不可用".to_string()),
             );
             push_line(
                 &mut lines,
@@ -1275,7 +1269,7 @@ pub fn scene_lines(record: &OperationRecord) -> Vec<SceneLine> {
         push_line(
             &mut lines,
             SceneTone::Warn,
-            "Host 预算省略：excerptOmitted=true（本拍未附带快照摘要）",
+            "快照摘要已省略",
         );
     }
     if let Some(excerpt) = record.experiment_excerpt.as_ref() {
@@ -1366,12 +1360,12 @@ pub fn reference_status_text(reference: &ReferenceView) -> String {
         return "操作引用（无快照正文）".to_string();
     }
     if reference.body_available {
-        "正文可用（Host 快照仍可读）".to_string()
+        "正文可用".to_string()
     } else {
         reference
             .body_notice
             .clone()
-            .unwrap_or_else(|| format!("正文不可用（state={}）", reference.snapshot_state))
+            .unwrap_or_else(|| "正文不可用".to_string())
     }
 }
 
@@ -1524,7 +1518,7 @@ mod tests {
         assert!(record.snapshot_excerpt.is_none());
         let lines = scene_lines(record);
         let text = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("正文不可用"));
+        assert!(text.contains("正文已过期"));
         assert!(text.contains("op=op-1"));
         assert!(!text.contains("0x42015a2b"), "过期后不得继续显示旧寄存器值：{text}");
     }
@@ -1570,7 +1564,7 @@ mod tests {
         assert_eq!(old_record.expired_reason.as_deref(), Some("snapshot-expired"));
         let lines = scene_lines(old_record);
         let text = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("正文不可用"), "{text}");
+        assert!(text.contains("正文已过期"), "{text}");
         assert!(text.contains("op=op-1"), "保留操作标识：{text}");
         assert!(!text.contains("0x42015a2b"), "不得继续显示旧值：{text}");
         // 归档引用同样保留标识并明确正文不可用。
@@ -1579,8 +1573,7 @@ mod tests {
         let reference = refs.iter().find(|reference| reference.operation_id.as_deref() == Some("op-1")).unwrap();
         assert_eq!(reference.snapshot_state, "expired");
         assert!(!reference.body_available);
-        assert!(reference_status_text(reference).contains("正文不可用"));
-        assert!(reference_status_text(reference).contains("snapshot-expired"));
+        assert!(reference_status_text(reference).contains("正文已过期"));
     }
 
     #[test]
@@ -1596,7 +1589,7 @@ mod tests {
         assert!(!record.body_available());
         assert_eq!(record.snapshot_state, "unknown");
         assert_eq!(record.expired_reason.as_deref(), Some("snapshot-validity-unknown"));
-        assert!(scene_lines(record).iter().any(|line| line.text.contains("无法确认")));
+        assert!(scene_lines(record).iter().any(|line| line.text.contains("有效期未知")));
     }
 
     #[test]

@@ -1,0 +1,46 @@
+✔ architecture: host/ never imports client-src/ (2851.859594ms)
+✔ architecture: client-src/ reaches host/ only through the shared kernel (1960.731458ms)
+✔ architecture: the L0 core imports only other L0 modules (250.556108ms)
+✔ architecture: scripts/ never imports client-src/ (2937.638586ms)
+✔ architecture: every client-src module is registered in the build REGIONS table (496.142014ms)
+✔ REGIONS: client-src/lib/transport.js is registered and client.js is regenerated (207.556906ms)
+✔ SHARED_KERNEL: host/protocol.js added, client-src imports nothing else from host/ (1316.444139ms)
+✔ architecture: host/ never imports scripts/ (2082.387245ms)
+✔ architecture: a client-src module imports every symbol it borrows (1861.745724ms)
+✔ architecture: the loader boundary is the only ambient module (16.8357ms)
+✔ architecture: the project-scope rule lives only in project-scope.js (1095.791215ms)
+✔ architecture: session kind is asked of the registry, never sniffed off a session (15.8227ms)
+✔ architecture: every session-registry lookup carries a scope (1364.963218ms)
+✔ architecture: nothing else may answer "which serial session?" (1574.885421ms)
+✔ architecture: only ssh-storage.js turns a dataDir into stored state (1584.050829ms)
+✔ architecture: serial open request rules live only in serial-open-options.js (1344.188239ms)
+✔ architecture: the error-code family boundary lives only in operation-result.js (41.905102ms)
+✔ architecture: waiting for a device is decided only in device-wait.js (41.343301ms)
+✔ architecture: a serial-open rule has exactly one home (3326.482799ms)
+✔ G1 shell isolation: shell/ imports only protocol.js and operation-result.js from host/ (510.554215ms)
+✔ G1 shell isolation: shell/ never imports serialport, ssh2, koffi or host/*transport* (454.651713ms)
+✔ G2 mcp isolation: mcp/ imports only mcp-face, protocol and operation-result (455.191614ms)
+✔ architecture: the retired flat /api/serialLog RPC surface stays out of production (4354.566117ms)
+✔ architecture: the packaged client carries no retired serialLog method dialect (1967.670051ms)
+✔ G3 single composition root: only app/ constructs SerialLogService, SshConnectService and SessionRegistry (3832.39949ms)
+✔ G4 action names from protocol: registry equals protocol, no name retyped elsewhere (5373.65248ms)
+✔ LAYERS: app/ host/ mcp/ shell/ client-src/ documented and enforced (6608.573798ms)
+✔ architecture: the documented L0 list matches the real core (15.845798ms)
+✔ architecture: serial-service never references the profile service (76.12609ms)
+✔ architecture: the session-service loopback flag is gone from the whole repo (10518.900079ms)
+✔ architecture: ssh-tool opens sessions only through the assembly module (17.620001ms)
+✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (75.598801ms)
+✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (3378.67865ms)
+✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (628.503042ms)
+✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (27499.520365ms)
+✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (45669.782803ms)
+✔ build-client.mjs 写 client.js 时显式指定 utf8 (8.0533ms)
+ℹ tests 37
+ℹ suites 0
+ℹ pass 37
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 137384.308857
+EXIT=0
