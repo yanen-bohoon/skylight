@@ -1,0 +1,35 @@
+B6 独立复跑（2026-12-21，复核 worker）
+=====================================
+
+入口：D:\rune-target\debug\rune-skylight-prototype.exe（唯一正式入口；未设 SKYLIGHT_SOURCE，
+      未用 --scene/--instance；仅用 --window-script 注入点击）
+脚本：deliverables\rune-prototype\scripts\b6-e2e.mjs（未修改）
+隔离：b6-fixture-host.mjs（真实 createMainHost/createHostServices + 假 OpenOCD/内存串口/SSH 投影）
+输出：deliverables\rune-prototype\evidence\b6-review\round{1,2}
+
+命令（Windows Node v24.15.0）：
+  & 'C:\Program Files\nodejs\node.exe' `
+    'C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\scripts\b6-e2e.mjs' `
+    --round 1 --out 'C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6-review'
+  & 'C:\Program Files\nodejs\node.exe' `
+    'C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\scripts\b6-e2e.mjs' `
+    --round 2 --out 'C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6-review'
+
+结果（本目录 summary.json 为原始记录）：
+  B6_E2E round=1 ok=true checks=19 failed=0
+  B6_E2E round=2 ok=true checks=36 failed=0
+
+关键结果（round2 summary.json -> cross16）：
+  operationsTotal=19, operationsReturned=16, operationsTruncated=true,
+  captureStillListed=false, inspectBeforeExpiryOk=true,
+  inspectAfterExpiry.ok=false / code=expired / details.reason=snapshot-expired
+  窗口侧 zeroDebugAudit.shellActions=[devices.list, devices.state]，
+  shellDebugCalls=[], hardwareShellCalls=[]
+  历史/归档 viewerActions 含 logs.sessions/logs.settings/logs.read/ssh.archive.get，
+  hardwareActions=[]
+
+几何：两轮全部 1296x828，窗口完整在 1920x1080 屏内（screenshots.log）。
+
+脱敏：脚本会把隔离 Host 的临时 loopback token 写进 summary.json/fixture.json；本目录提交前
+已把 token 替换为 <redacted-loopback-token>（与 B6 worker 证据同口径），其余字段未改动。
+临时 SKYLIGHT_HOME（D:\rune-b6\run-r*-...）在成功后被脚本自动清理。

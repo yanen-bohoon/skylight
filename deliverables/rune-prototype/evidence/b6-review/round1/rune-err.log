@@ -1,0 +1,3 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: first frame took 333 ms (setup 42 ms, init 2 ms, first view 78 ms, window and GPU 211 ms); the slowest is the first `view`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+FIRST_SCREEN_MS=501

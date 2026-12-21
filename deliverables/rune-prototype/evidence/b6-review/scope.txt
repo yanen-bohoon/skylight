@@ -1,0 +1,108 @@
+== git diff --stat e462542..344f79e (all) ==
+ ...256\236\346\226\275\346\212\245\345\221\212.md" |  125 +-
+ deliverables/rune-prototype/app/src/display.rs     | 1021 ++++-
+ deliverables/rune-prototype/app/src/history.rs     |  653 +++
+ .../rune-prototype/app/src/host_adapter.rs         |   18 +
+ deliverables/rune-prototype/app/src/host_source.rs |  466 +-
+ deliverables/rune-prototype/app/src/main.rs        |   19 +
+ deliverables/rune-prototype/app/src/observe.rs     | 1643 +++++++
+ deliverables/rune-prototype/evidence/b6/README.md  |  177 +
+ .../rune-prototype/evidence/b6/boundary.txt        |   70 +
+ .../rune-prototype/evidence/b6/cargo-build.txt     | 4532 +++++++++++++++++++
+ .../rune-prototype/evidence/b6/cargo-test.txt      | 4608 ++++++++++++++++++++
+ deliverables/rune-prototype/evidence/b6/guards.txt |   45 +
+ .../rune-prototype/evidence/b6/round1/actions.log  |   54 +
+ .../evidence/b6/round1/after-end-before-expand.png |  Bin 0 -> 47715 bytes
+ .../evidence/b6/round1/after-end-expanded.png      |  Bin 0 -> 78154 bytes
+ .../evidence/b6/round1/agent-idle.png              |  Bin 0 -> 43055 bytes
+ .../evidence/b6/round1/conversation-stop-final.png |  Bin 0 -> 78152 bytes
+ .../evidence/b6/round1/conversation-stop.png       |  Bin 0 -> 47684 bytes
+ .../rune-prototype/evidence/b6/round1/fixture.json |   20 +
+ .../evidence/b6/round1/history-archive.png         |  Bin 0 -> 164229 bytes
+ .../evidence/b6/round1/history-log.png             |  Bin 0 -> 158783 bytes
+ .../rune-prototype/evidence/b6/round1/host-err.log |    0
+ .../rune-prototype/evidence/b6/round1/host-out.log |    1 +
+ .../rune-prototype/evidence/b6/round1/mcp.log      |    4 +
+ .../rune-prototype/evidence/b6/round1/no-click.png |  Bin 0 -> 47680 bytes
+ .../evidence/b6/round1/round1-window.json          |   38 +
+ .../rune-prototype/evidence/b6/round1/rune-err.log |    2 +
+ .../rune-prototype/evidence/b6/round1/rune-out.log |    2 +
+ .../evidence/b6/round1/screenshots.log             |    8 +
+ .../rune-prototype/evidence/b6/round1/stats.json   |    1 +
+ .../rune-prototype/evidence/b6/round1/summary.json |  276 ++
+ .../rune-prototype/evidence/b6/round2/actions.log  |  165 +
+ .../evidence/b6/round2/agent-idle.png              |  Bin 0 -> 43055 bytes
+ .../evidence/b6/round2/cross16-expired.png         |  Bin 0 -> 98028 bytes
+ .../evidence/b6/round2/dual-pane.png               |  Bin 0 -> 106364 bytes
+ .../rune-prototype/evidence/b6/round2/fixture.json |   20 +
+ .../evidence/b6/round2/history-archive.png         |  Bin 0 -> 196809 bytes
+ .../evidence/b6/round2/history-log.png             |  Bin 0 -> 194168 bytes
+ .../rune-prototype/evidence/b6/round2/host-err.log |    0
+ .../rune-prototype/evidence/b6/round2/host-out.log |    1 +
+ .../rune-prototype/evidence/b6/round2/mcp.log      |   24 +
+ .../evidence/b6/round2/round2-window.json          |   50 +
+ .../rune-prototype/evidence/b6/round2/rune-err.log |    2 +
+ .../rune-prototype/evidence/b6/round2/rune-out.log |    2 +
+ .../evidence/b6/round2/screenshots.log             |    5 +
+ .../rune-prototype/evidence/b6/round2/stats.json   |    1 +
+ .../rune-prototype/evidence/b6/round2/summary.json |  330 ++
+ deliverables/rune-prototype/scripts/b6-e2e.mjs     |  656 +++
+ .../rune-prototype/scripts/b6-fixture-host.mjs     |  413 ++
+ deliverables/rune-prototype/scripts/b6-shot.ps1    |   98 +
+ 50 files changed, 15479 insertions(+), 71 deletions(-)
+
+== non-deliverables changes (expect empty) ==
+
+== Host/Electron production paths (expect empty) ==
+
+== changed files ==
+M	"deliverables/U-Rune\346\233\277\344\273\243\345\211\215\347\253\257-\345\256\236\346\226\275\346\212\245\345\221\212.md"
+M	deliverables/rune-prototype/app/src/display.rs
+A	deliverables/rune-prototype/app/src/history.rs
+M	deliverables/rune-prototype/app/src/host_adapter.rs
+M	deliverables/rune-prototype/app/src/host_source.rs
+M	deliverables/rune-prototype/app/src/main.rs
+A	deliverables/rune-prototype/app/src/observe.rs
+A	deliverables/rune-prototype/evidence/b6/README.md
+A	deliverables/rune-prototype/evidence/b6/boundary.txt
+A	deliverables/rune-prototype/evidence/b6/cargo-build.txt
+A	deliverables/rune-prototype/evidence/b6/cargo-test.txt
+A	deliverables/rune-prototype/evidence/b6/guards.txt
+A	deliverables/rune-prototype/evidence/b6/round1/actions.log
+A	deliverables/rune-prototype/evidence/b6/round1/after-end-before-expand.png
+A	deliverables/rune-prototype/evidence/b6/round1/after-end-expanded.png
+A	deliverables/rune-prototype/evidence/b6/round1/agent-idle.png
+A	deliverables/rune-prototype/evidence/b6/round1/conversation-stop-final.png
+A	deliverables/rune-prototype/evidence/b6/round1/conversation-stop.png
+A	deliverables/rune-prototype/evidence/b6/round1/fixture.json
+A	deliverables/rune-prototype/evidence/b6/round1/history-archive.png
+A	deliverables/rune-prototype/evidence/b6/round1/history-log.png
+A	deliverables/rune-prototype/evidence/b6/round1/host-err.log
+A	deliverables/rune-prototype/evidence/b6/round1/host-out.log
+A	deliverables/rune-prototype/evidence/b6/round1/mcp.log
+A	deliverables/rune-prototype/evidence/b6/round1/no-click.png
+A	deliverables/rune-prototype/evidence/b6/round1/round1-window.json
+A	deliverables/rune-prototype/evidence/b6/round1/rune-err.log
+A	deliverables/rune-prototype/evidence/b6/round1/rune-out.log
+A	deliverables/rune-prototype/evidence/b6/round1/screenshots.log
+A	deliverables/rune-prototype/evidence/b6/round1/stats.json
+A	deliverables/rune-prototype/evidence/b6/round1/summary.json
+A	deliverables/rune-prototype/evidence/b6/round2/actions.log
+A	deliverables/rune-prototype/evidence/b6/round2/agent-idle.png
+A	deliverables/rune-prototype/evidence/b6/round2/cross16-expired.png
+A	deliverables/rune-prototype/evidence/b6/round2/dual-pane.png
+A	deliverables/rune-prototype/evidence/b6/round2/fixture.json
+A	deliverables/rune-prototype/evidence/b6/round2/history-archive.png
+A	deliverables/rune-prototype/evidence/b6/round2/history-log.png
+A	deliverables/rune-prototype/evidence/b6/round2/host-err.log
+A	deliverables/rune-prototype/evidence/b6/round2/host-out.log
+A	deliverables/rune-prototype/evidence/b6/round2/mcp.log
+A	deliverables/rune-prototype/evidence/b6/round2/round2-window.json
+A	deliverables/rune-prototype/evidence/b6/round2/rune-err.log
+A	deliverables/rune-prototype/evidence/b6/round2/rune-out.log
+A	deliverables/rune-prototype/evidence/b6/round2/screenshots.log
+A	deliverables/rune-prototype/evidence/b6/round2/stats.json
+A	deliverables/rune-prototype/evidence/b6/round2/summary.json
+A	deliverables/rune-prototype/scripts/b6-e2e.mjs
+A	deliverables/rune-prototype/scripts/b6-fixture-host.mjs
+A	deliverables/rune-prototype/scripts/b6-shot.ps1

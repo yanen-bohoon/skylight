@@ -1,0 +1,55 @@
+== 1) app/src 中出现 "debug.*" 动作字面量的位置（应仅在测试/守卫字面量） ==
+deliverables/rune-prototype/app/src/host_source.rs:2694:        "debug.session",
+deliverables/rune-prototype/app/src/host_source.rs:2695:        "debug.inspect",
+deliverables/rune-prototype/app/src/host_source.rs:2696:        "debug.control",
+deliverables/rune-prototype/app/src/host_source.rs:2697:        "debug.trace",
+deliverables/rune-prototype/app/src/host_source.rs:2698:        "debug.experiment",
+deliverables/rune-prototype/app/src/host_source.rs:2866:            ALLOWED_RPC_ACTIONS.iter().all(|action| !action.starts_with("debug.")),
+deliverables/rune-prototype/app/src/host_source.rs:2923:            "debug.session",
+deliverables/rune-prototype/app/src/observe.rs:1429:          "operationKey":"op:{op}","operationId":"{op}","action":"debug.control.capture","phase":"succeeded",
+deliverables/rune-prototype/app/src/observe.rs:1501:        let update = parse_json(r#"{"text":"[dbg] op=op-1 · phase=succeeded","hostTime":1100,"observedAt":1100,"source":"debug","sessionId":"dbg-1","operationId":"op-1","action":"debug.control.capture","phase":"succeeded","snapshotId":"snap-1","snapshotState":"available","evidenceRef":null,"result":null}"#).unwrap();
+deliverables/rune-prototype/app/src/observe.rs:1585:        let fb = parse_json(r#"{"text":"[dbg] op=op-x","hostTime":1000,"observedAt":1000,"source":"debug","sessionId":"dbg-1","operationId":"op-x","action":"debug.control.capture","phase":"succeeded","snapshotId":"snap-x","snapshotState":"available","evidenceRef":null,"snapshotExcerpt":{"available":true,"snapshotId":"snap-x"},"result":null}"#).unwrap();
+deliverables/rune-prototype/app/src/observe.rs:1604:            action: "debug.experiment".to_string(),
+
+== 2) host_source.rs 中 rpc_envelope(...) 的动作实参 ==
+1809:fn rpc_envelope(
+1933:            rpc_envelope(host, port, token, "logs.sessions", &params, timeout)
+1935:        B6Op::LogsSettings => rpc_envelope(host, port, token, "logs.settings", "{}", timeout),
+1944:            rpc_envelope(host, port, token, "logs.read", &params, timeout)
+1948:            rpc_envelope(host, port, token, "logs.prune", &params, timeout)
+1952:            rpc_envelope(host, port, token, "ssh.archive.get", &params, timeout)
+1956:            rpc_envelope(host, port, token, "ssh.archive.now", &params, timeout)
+1982:        match rpc_envelope(&ep.host, ep.port, &ep.token, "devices.list", "{}", Duration::from_secs(10)) {
+1998:                    match rpc_envelope(&ep.host, ep.port, &ep.token, "devices.state", &params, Duration::from_secs(10)) {
+2813:    /// 所有 `rpc_envelope(...)` 调用的第 4 个参数（动作名）。
+2815:        call_actions(source, "rpc_envelope(", 12, 13)
+2919:        let error = super::rpc_envelope(
+
+== 3) display/main/history 中 debug 字样（应仅解释性文案） ==
+deliverables/rune-prototype/app/src/display.rs:711:// ────────────────────────────── B6：只读观测（窗口零 debug 请求） ──────────────────────────────
+deliverables/rune-prototype/app/src/display.rs:1064:        text("展开/收起只改本地视图；窗口侧零 debug.* 请求。")
+deliverables/rune-prototype/app/src/display.rs:2556:            .key("history-debug-head")
+deliverables/rune-prototype/app/src/display.rs:2563:        "history-debug-note".to_string(),
+deliverables/rune-prototype/app/src/display.rs:2570:            "history-debug-empty".to_string(),
+deliverables/rune-prototype/app/src/display.rs:2571:            "尚无调试引用（Agent 未发起时为空；窗口不主动发起 debug.*）".to_string(),
+deliverables/rune-prototype/app/src/main.rs:150:    /// 窗口零 `debug.*`，场景展开只读本地缓存、不发请求）。
+
+== 4) observe.rs 生产代码（cfg(test) 之前）是否出现 debug 动作调用 ==
+4: //! 窗口零 `debug.*`：本模块只把 Host 返回的事实做只读投影——合并同 `operationId` 的记录、
+
+== 5) ALLOWED_RPC_ACTIONS 定义 ==
+const ALLOWED_RPC_ACTIONS: &[&str] = &[
+    "host.status",
+    "sessions.list",
+    "sessions.get",
+    "sessions.activate",
+    "sessions.rename",
+    "sessions.close",
+    "sessions.retry",
+        "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read", "serial.flash",
+        "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
+        "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
+        "devices.list", "devices.state",
+        "logs.sessions", "logs.read", "logs.prune", "logs.settings",
+        "ssh.archive.get", "ssh.archive.now",
+];
