@@ -12,7 +12,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Node,
   [Parameter(Mandatory = $true)][string]$Install,
   [Parameter(Mandatory = $true)][string]$WorkRoot,
-  [string]$WindowTitle = 'Skylight Prototype'
+  [string]$WindowTitle = 'Skylight'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

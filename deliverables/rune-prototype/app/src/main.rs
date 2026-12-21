@@ -618,7 +618,7 @@ fn main() {
             "Consolas,Cascadia Mono,JetBrains Mono,Courier New,monospace",
         ),
         poll: Some(poll),
-        ..AppSpec::new("Skylight Prototype", (1280.0, 820.0), State::default, display::view)
+        ..AppSpec::new("Skylight", (1280.0, 820.0), State::default, display::view)
     });
     let app = app.titlebar(rune::Titlebar::new(40.0)).on_ready(move |_| {
         if let Some(start) = PROCESS_START.get() {

@@ -4,7 +4,7 @@
 param(
   [Parameter(Mandatory = $true)][int]$ProcessId,
   [string]$Out = '',
-  [string]$Title = 'Skylight Prototype',
+  [string]$Title = 'Skylight',
   [switch]$Close,
   [int]$TimeoutSeconds = 20
 )

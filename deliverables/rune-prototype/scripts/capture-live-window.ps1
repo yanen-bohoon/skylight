@@ -4,7 +4,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Exe,
   [Parameter(Mandatory = $true)][string]$OutDir,
-  [string]$WindowTitle = 'Skylight Prototype',
+  [string]$WindowTitle = 'Skylight',
   [string]$Scene = '',
   [string]$ScriptPath = ''
 )

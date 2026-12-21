@@ -99,7 +99,7 @@ function Save-Shot([int]$runePid, [string]$path) {
   $handle = 0
   for ($i = 0; $i -lt 120; $i++) {
     if ($null -eq (Get-Process -Id $runePid -ErrorAction SilentlyContinue)) { return $null }
-    $handle = [B7E2EWin]::Find([uint32]$runePid, 'Skylight Prototype')
+    $handle = [B7E2EWin]::Find([uint32]$runePid, 'Skylight')
     if ($handle -ne 0) { break }
     Start-Sleep -Milliseconds 100
   }

@@ -6,7 +6,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Exe,
   [Parameter(Mandatory = $true)][string]$Out,
   [string]$Scene = '',
-  [string]$WindowTitle = 'Skylight Prototype',
+  [string]$WindowTitle = 'Skylight',
   [int]$WaitMs = 2500,
   [string]$HomeDir = '',
   [switch]$KeepRunning

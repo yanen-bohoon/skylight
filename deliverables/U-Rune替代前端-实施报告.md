@@ -57,6 +57,12 @@
    （图形 + `明窗` + `Skylight`，142×24）替换旧 `DSH` + `PANE` 标识，host 状态胶囊与整行布局/交互保留；
    浅色用 Ink `#1F2328`、深色用 White。真实窗口深浅色截图、正式包内启动与 B7 包级 E2E **87/87** 均通过，
    Rust **75/75**、守卫 **37/37**；详见 §6.7 与 `deliverables/rune-prototype/evidence/b7-brand/`。
+7. **窗口标题收尾（2026-12-21）**：正式包窗口标题由 `Skylight Prototype` 改为 **`Skylight`**，
+   任务栏不再带 `Prototype` 尾巴；6 个脚本的默认/查找标题同步。Win32 `GetWindowText` 与
+   `tasklist /v` 双路取证为 `Skylight`；Rust **75/75**、守卫 **37/37**、B7 包级 E2E **87/87**；
+   正式包重建为 1045 文件 / 181,588,508 B，`明窗.exe` SHA-256
+   `e03e27524fbbbdc07e2de201a6497fe97313fa3ee9c341717d2e1541d04e30f7`。详见 §6.8 与
+   `deliverables/rune-prototype/evidence/b7-title/`。
 
 ## 1. 已复用/已完成的基线验证
 
@@ -127,7 +133,8 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
   `device-card` 命中 **0**；`log-active` 内容区子元素 = `tabs, pane-actions, log-area, send-bar`，
   `log-area` rect `(302,115,978,668)`、`tabs` `(302,40,978,41)`，与 R5 移除摘要栏后的基线一致；
   `device-drawer` 场景 COM20/COM19/设备管理入口均在。证据：`merge-prep/headless/`、`tree-verify.txt`。
-- **真实窗口**：`Skylight Prototype` 三场景截图（`merge-prep/window/`）。窗口原始捕获 1296×828（含 DWM 阴影边），
+- **真实窗口**：`Skylight Prototype` 三场景截图（`merge-prep/window/`；当时窗口标题，现已改为
+  `Skylight`，见 §6.8）。窗口原始捕获 1296×828（含 DWM 阴影边），
   另存 `window-crop.png`（按 (8,4,1280,820) 裁剪）便于阅读；样式/布局以 headless 1280×820 为准。
 - **真实 Host 只读接入**（新验证）：用仓库既有 `host-isolated.ps1` 在 `D:\rune-merge-host\home`、实例
   `mergeprep` 启动真实 Host（`app/main.mjs`，`--shell=never --instance=mergeprep`，version 0.4.0），
@@ -544,6 +551,11 @@ B7（已完成）──► B8（已完成；合入/推送/本机安装待 Owner 
   按实尺寸测量（胶囊 47×18、词标与胶囊间距 8 px、胶囊右侧余量约 90 px）采用 CN-EN，EN 104×24
   作为备用实现保留。真实窗口深浅色截图、正式包重建与包内启动、B7 包级 E2E 87/87 通过；
   详见 §6.7 与 `evidence/b7-brand/`。
+- **窗口标题收尾（2026-12-21）**：`app/src/main.rs` 的 `AppSpec::new` 标题由
+  `Skylight Prototype` 改为 `Skylight`；脚本 `b1-release-e2e.ps1`、`b2-window-e2e.ps1`、
+  `b6-shot.ps1`、`b7-brand-shot.ps1`、`capture-live-window.ps1` 的默认标题与 `b7-e2e.ps1` 的
+  窗口查找同步。Win32 `GetWindowText` / `tasklist /v` 实测 `Skylight`；Rust 75/75、守卫 37/37、
+  B7 包级 E2E 87/87；详见 §6.8 与 `evidence/b7-title/`。
 - **未改**：`host/`（Node Host）、`app/`（Node Host 组合根，除 `app/main.mjs` 的壳 import 与新增
   `app/window-show.mjs`）、`client-src/`、`client.js`、任何 Debug 线；`shell/` 源码仅做 re-export 调整。
 
@@ -592,6 +604,9 @@ B8 的 `evidence/b8/`（对红、守卫、九项 E2E、包校验与边界）。
 - 品牌替换：本提交（item 144：Skylight CN-EN 词标替换左上角 DSH/PANE，保留 host 状态胶囊；
   深浅色实尺寸截图与 EN 对照、正式包重建 + 包内启动截图、B7 包级 E2E 87/87；新增
   `scripts/b7-brand-shot.ps1`；证据 `evidence/b7-brand/`；HEAD 与工作区状态在 worker_done 中报告）。
+- 窗口标题收尾：本提交（正式包窗口标题 `Skylight Prototype` → `Skylight`，同步 6 个脚本默认/查找
+  标题；Win32/`tasklist` 标题取证、正式包重建 + 包内启动截图、B7 包级 E2E 87/87、Rust 75/75、
+  守卫 37/37；证据 `evidence/b7-title/`；HEAD 与工作区状态在 worker_done 中报告）。
 
 ### 6.5 B1 Host 运行时记录（Owner 定案：随包官方 Node.js LTS `node.exe`）
 
@@ -607,7 +622,7 @@ B8 的 `evidence/b8/`（对红、守卫、九项 E2E、包校验与边界）。
 | 验证结果 | 隔离目录 `D:\rune-b1-release\明窗 发布验证`（中文+空格）；PATH=`System32;Windows` 无 node；正常入口拉起/附着/关闭、单实例 exit 2、重连、MCP stdio 12 工具 + `serial_status`、CLI `status` 全通过 |
 | 原生 ABI | 同运行时下实际加载：`@serialport/bindings-cpp` prebuilt win32-x64 `.node`（serialport 13.0.0）、`koffi` 3.4.0、`ssh2` 1.17.0 `sshcrypto.node`、`cpu-features`；`require.resolve('electron')` 失败，Host/MCP 无静态 electron import |
 | 未决/后续 | B7 已落地整套更新/回滚（运行时+依赖+Host+Rune 同版本，不混版）；不再为 Electron ABI 构建原生件（Host 已改由随包 Node 承载） |
-| B7 落盘 | 便携包 + 安装/卸载/回滚脚本：`D:\rune-b7-release\明窗 0.4.0 正式包`（1045 文件 / 181,583,900 B；`明窗.exe` SHA-256 `12c658f5d4a56042ab52837d26cf9a1b650d6a970e8ac13e9f391c2b9193958b`）；`runtime/node.exe`+`LICENSE` 逐次 SHA-256 校验并随包；生产 `node_modules` 由 `npm ci --omit=dev` 生成并保留原生构建（cpu-features/sshcrypto）；安装/卸载/回滚在隔离目录验证（`evidence/b7/`） |
+| B7 落盘 | 便携包 + 安装/卸载/回滚脚本：`D:\rune-b7-release\明窗 0.4.0 正式包`（1045 文件 / 181,583,900 B；`明窗.exe` SHA-256 `12c658f5d4a56042ab52837d26cf9a1b650d6a970e8ac13e9f391c2b9193958b`）；`runtime/node.exe`+`LICENSE` 逐次 SHA-256 校验并随包；生产 `node_modules` 由 `npm ci --omit=dev` 生成并保留原生构建（cpu-features/sshcrypto）；安装/卸载/回滚在隔离目录验证（`evidence/b7/`）。本行为 B7 首次落盘记录；其后 item 144 与标题收尾各重建一次，最新包与哈希见 §6.7/§6.8 |
 
 ### 6.6 合入 main 差异清单（仓库瘦身口径，2026-12-19 专家/协调者要求）
 
@@ -658,6 +673,10 @@ B7-brand（item 144）新增 `deliverables/rune-prototype/scripts/b7-brand-shot.
 `deliverables/rune-prototype/evidence/b7-brand/**`（README、深浅色/对照/包内截图、构建/测试/E2E 日志）
 仅留分支，不随合入 main。品牌素材只在仓库外解包且已清理，仓库仅保留代码内嵌路径数据与证据截图，
 不新增图片/二进制资源或依赖；正式包仍在 `D:\rune-b7-release`，不入库。
+
+B7-title（窗口标题收尾）修改 `app/src/main.rs`（`AppSpec` 标题）与 6 个脚本的默认/查找标题，
+均随合入；`deliverables/rune-prototype/evidence/b7-title/**`（README、标题取证 JSON/截图、
+构建/测试/守卫/E2E 日志）仅留分支，不随合入 main。正式包仍在 `D:\rune-b7-release`，不入库。
 
 B3 增量沿用此规则，app/src/serial.rs 和 Cargo 依赖清单随合入，evidence/b3/ 全目录仅保留分支原件。上表体积是 B2 快照。
 
@@ -712,6 +731,40 @@ CN-EN 与胶囊间距达到 8 px，右侧仍有 90 px，未换行/挤压，故�
 - 证据：`deliverables/rune-prototype/evidence/b7-brand/`（README、深浅色/对照/包内截图、
   构建/测试/守卫/E2E 日志）。临时解包目录、探测截图与隔离运行目录已按 owner 交付前自清口径删除。
 
+### 6.8 窗口标题收尾（2026-12-21）
+
+**问题**：正式包窗口标题仍是 `Skylight Prototype`（`app/src/main.rs` 的 `AppSpec::new`）。
+Rune 使用自绘标题栏，界面不显示该字符串，但 Win32 窗口文本/任务栏会使用它，正式替代不应带
+`Prototype` 尾巴。
+
+**改动**：
+
+- `app/src/main.rs:621`：`AppSpec::new("Skylight Prototype", …)` → `AppSpec::new("Skylight", …)`。
+- 脚本默认/查找标题同步为 `Skylight`：`b1-release-e2e.ps1`、`b2-window-e2e.ps1`、
+  `b6-shot.ps1`、`b7-brand-shot.ps1`、`capture-live-window.ps1` 的默认参数，
+  以及 `b7-e2e.ps1` 的 `[B7E2EWin]::Find(..., 'Skylight')`。
+- 未改品牌、布局、交互、尺寸、Host/MCP/CLI、打包/安装脚本。
+
+**验证**（1920×1080 @96 DPI，100%）：
+
+- `cargo test --target-dir D:\rune-target`：**75 passed / 0 failed**；`cargo build` exit 0，
+  既有 12 warning、无新增；编码+架构守卫 **37/37**。
+- 标题取证：`Get-Process.MainWindowTitle`（Win32 `GetWindowText`）与 `tasklist /v /fo list`
+  同时显示 `Skylight`；`package-title-proof.png` 为正式包窗口与取证控制台同屏，
+  `window-title.json` 记录标题/进程/exe/窗口矩形。任务栏按钮可见文本在此环境回退为 exe 名
+  `明窗`；悬浮预览在远程桌面 + 常驻置顶窗口下无法稳定唤出，未作证据。
+- 正式包用 B7 脚本重建：**1045 文件 / 181,588,508 B**，`明窗.exe` SHA-256
+  `e03e27524fbbbdc07e2de201a6497fe97313fa3ee9c341717d2e1541d04e30f7`；`runtime/node.exe`
+  仍为 `3331e1ff…b4a5`，生产 `node_modules` 19 个顶层包。构建时改动未提交，
+  `package-build.json` 记录 `sourceHead=9a59a2a`、`sourceDirty=true`。
+- 包内正常入口启动显示 `明窗 Skylight` + `HOST 已连接`（`package-window.png`）。
+- B7 包级 E2E 在新标题下复跑：**87/87 checks passed**（隔离安装/卸载/回滚、MCP/CLI/ABI、
+  既有数据读取）；E2E 的窗口截图检查依赖 `Skylight` 标题查找，标题不符会直接失败。
+- 未验：未覆盖本机现有安装（未在本机安装正式包）；未 push、未合 main（待授权）。
+- 证据：`deliverables/rune-prototype/evidence/b7-title/`（README、标题取证 JSON/截图、
+  构建/测试/守卫/E2E 日志）。临时脚本、探索性全屏/Alt+Tab/任务栏截图与隔离目录已按
+  owner 交付前自清口径删除。
+
 ## 7. 替代验收台账（最终按项填写“已验/未验/缺口”）
 
 | 验收项 | 当前状态 | 已验（证据） | 未验/缺口 |
@@ -719,6 +772,7 @@ CN-EN 与胶囊间距达到 8 px，右侧仍有 90 px，未换行/挤压，故�
 | 正式入口（无开关）启动并拉起/连接真实 Host | ✅ 已验（B1、B7、B8） | `evidence/b1/release/*`、`evidence/b7/startup.json` + `install-start.png`、`evidence/b8/install/startup.json` + `startup-recapture.json`：正式包隔离安装后正常入口（无 `SKYLIGHT_SOURCE`/`--scene`/`--instance`）启动，随包 `runtime\node.exe` 拉起 `app\main.mjs --shell=never`，PATH 无系统 Node，关窗 Host 退出 | 未覆盖本机现有安装/真实用户环境（授权禁止）；真实硬件场景下的长期运行未验 |
 | 旧 Electron 前端不在正常启动/分发路径 | ✅ 已验（B7、B8） | `package.json` main/start/files/exports 与 electron-builder 段更新；正式包/安装目录无 `shell/`、`client.js`、`client-src/`、`node_modules/electron`、`build-client.mjs`、`electron.exe`；Host 无 shell 静态 import；`evidence/b8/install/b7-e2e.json` 逐项断言 87/87 | 旧 Electron 源码仍留仓库供既有契约测试/归档，不在分发路径；归档清理另行处理 |
 | 品牌标识（Skylight 词标替换左上角 DSH/PANE） | ✅ 已验（item 144） | 真实 Rune 窗口深/浅色实尺寸截图、1:1 与 3× 对照、与源 PNG 的 4× 对照；颜色采样深 `#FFFFFF` / 浅 `#1F2328`（520/520 核心像素）；正式包重建 + 包内正常入口截图；B7 包级 E2E **87/87**；cargo **75/75**、守卫 **37/37**；`evidence/b7-brand/` | 本机仅 1920×1080 @100% 实拍，其它 DPI 未验；未合 main、未 push（待 Owner 授权） |
+| 窗口标题（正式包不带 `Prototype`） | ✅ 已验（标题收尾） | `AppSpec` 标题改为 `Skylight`；Win32 `GetWindowText` 与 `tasklist /v` 双路实测 `Skylight`（`evidence/b7-title/window-title.json`、`package-title-proof.png`）；包内启动截图；B7 包级 E2E **87/87**；cargo **75/75**、守卫 **37/37**；新包 `明窗.exe` SHA-256 `e03e2752…1d04e30f7` | 未在本机安装正式包（任务要求不安装，由 Owner 安装）；未合 main、未 push（待 Owner 授权） |
 | 会话分栏：多会话、切换、恢复 | ✅ 已验（B2、B8，隔离 Host） | `evidence/b2/` + `evidence/b8/e2e/b2/run1|run2`：3 会话项目分组/标签/独立订阅/分栏/切换/改名/重试/关闭/重启恢复；`actions.log` 仅 sessions 读动作与 activate/rename/retry/close，无 serial/ssh 写 | 未用真实硬件做多会话；真实 Host + 真实设备数据下的分栏/恢复未验（驱动为隔离假 Host） |
 | 终端顶部无常驻设备摘要栏 | ✅ 已验（R5、B8） | `evidence/b8/e2e/headless/*`：idle / log-active / device-drawer 三场景 `device-card=0`；`log-active` 内容区仍为 `tabs, pane-actions, log-area, send-bar`，几何与 R5 基线一致；`device-drawer` 有 COM20/COM19/设备管理入口 | 无（替代时回归锁定；设备抽屉为按需入口，不是常驻摘要栏） |
 | 串口：发送、输入、归属/仲裁 | 🟡 部分已验（B3、B8，隔离回环） | `evidence/b3/` + `evidence/b8/e2e/b3/round1|round2`：`serial.open`、两次 `serial.write`（`hello\r\n`、`41 42 0d 0a`）、read/snapshot/wait/raw.read、关闭；回显、VT/ALT 屏、尺寸切换；窗口以 shell 身份提交 | 未接真实设备/驱动；Host 无串口 agent 租约/抢占/撤销契约，串口“仲裁”仅 SSH PTY 路径已验证；真实串口背压/热插拔未验 |
@@ -856,3 +910,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\
   - `install/b7-e2e.json`（87/87）、`install/install-file-list.txt`（1042 文件）、`install/startup.json`、
     `install/startup-recapture.json`、`install/install-start.png`、`install/uninstall.json`、`install/rollback.json`
   - 正式包在 `D:\rune-b7-release\明窗 0.4.0 正式包`，B8 隔离安装目录 `D:\rune-b8-install`（E2E 已清理，不入库）
+- B7-brand（item 144）：`deliverables/rune-prototype/evidence/b7-brand/README.md`（实现、版本选择、颜色/布局测量与复跑）
+  - `shots/`（CN-EN/EN 深浅色实尺寸）、`brand-compare-real-size.png`、`brand-compare-zoom3x.png`、`brand-vs-source-4x.png`
+  - `package-start.png`（正式包正常入口）、`measurements.txt`、`cargo-test.txt`（75/75）、`cargo-build.txt`、
+    `guards.txt`（37/37）、`package-build.json`/`package-manifest.json`/`package-build.log`
+  - `e2e/b7-e2e.json`（87/87）、`e2e/install-start.png`、`e2e.log`
+- B7-title（窗口标题收尾）：`deliverables/rune-prototype/evidence/b7-title/README.md`（改动、双路标题取证与复跑）
+  - `window-title.json`、`package-title-proof.png`、`package-title-console.png`、`package-window.png`
+  - `cargo-test.txt`（75/75）、`cargo-build.txt`、`guards.txt`（37/37）
+  - `package-build.json`（`明窗.exe` SHA-256 `e03e2752…1d04e30f7`）、`package-manifest.json`、
+    `e2e/b7-e2e.json`（87/87）、`e2e/install-start.png`、`e2e.log`

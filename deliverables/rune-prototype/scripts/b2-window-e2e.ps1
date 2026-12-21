@@ -7,7 +7,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Instance,
   [Parameter(Mandatory = $true)][string]$ScriptPath,
   [Parameter(Mandatory = $true)][string]$OutDir,
-  [string]$WindowTitle = 'Skylight Prototype',
+  [string]$WindowTitle = 'Skylight',
   [string]$ShotMs = '3600',
   [int]$TimeoutSeconds = 30
 )
