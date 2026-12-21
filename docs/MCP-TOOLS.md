@@ -703,13 +703,37 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 12 KB 预算：工具描述与参数级 description 已压缩，R2 补嵌套 schema 后 `JSON.stringify(TOOLS)`
 为 **12,286 B / 12,288 B（余 2 B）**；测量脚本：`scripts/debug-five/budget.mjs`。未修改 12,288 守卫、未删工具、未弱化校验。
 
-Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开动作与既有壳能力），五工具只经
+Phase 2A 入口决策：`/rpc` **不接受五工具执行动作**，五工具只经
 `/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。
 
 v1.3（item 131）存量清理：旧 D1 `sim.debug` / D4 `debug.openocd` 壳能力、驱动与专用服务已删除；
-`/rpc` 壳能力只剩只读 `devices.list` / `devices.state`，五工具关闭时也不会回退旧入口。窗口不发起/
+调试门关闭时 `/rpc` 壳能力只剩只读 `devices.list` / `devices.state`，不会回退旧入口。窗口不发起/
 控制/重试/代发调试，只消费已有证据（`devices.state.recent.feedback` 与日志/历史查看）；串口发送、
 SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机分工见 `docs/ARCHITECTURE.md` 评审规则。
+
+### A 隔离 Host 审批与预绑定（离线验证）
+
+调试门开启时，生产组合额外装配壳管理动作 `debug.approval`，不属于 MCP 或 41 个公开动作。
+只有 F1 核验的 root + shell 可用。经 `/rpc` 提交 `params.projectKey`、`decision` 和 `grant`。
+`approve` 需提供唯一 id、同项目 projectKey、规范大写 MAC 的 esp32s3 设备号 deviceId、
+actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 只需 grant.id 和外层项目键。
+决定记入原 host-audit.json，生效配置在隔离根 debug-approvals.json。生产组合忽略开发 grant 文件和环境授权。
+
+可为 `debug_control.capture` 单独签发同项目、同设备、仅含动作 `cleanup`、影响为 `control` 的授权，
+调用时通过可选的 `cleanupGrantRef` 指明，不能复用 `grantRef` 或用普通 `resume` 授权代替。
+签发与每次使用时都要求清理授权归一化后 `actions` 恰为 `[cleanup]`、`impact` 恰为 `[control]`；
+宽影响（如 `all` 或混入 `capture`）或多动作的清理授权在签发与使用时均拒绝，预先落盘的宽授权同样拒绝。
+旧版已落盘的含 `cleanup` 非专用记录不进入可用授权集合，普通 `grantRef` 与 `cleanupGrantRef` 均不可用；
+原始记录仍保留供查询、审计，并可通过 `revoke` 撤销。
+主授权失效后停止采集。清理授权仅允许核验本次暂停的归属、恢复仍属本次的停止并读回状态，
+不允许发起暂停或采集。缺少有效清理权时保留现场，收到 `manual-intervention-required` 时需人工检查。
+台账按隔离目录独占。异常退出可能遗留 `debug-request-ledger.json.lock`，须确认所有使用该目录的 Host
+均已退出并核对台账后再人工清理锁文件，保留原 JSON 台账。
+此接口只管理授权，没有窗口交互或设备命令。撤销后下一次干预重新验权。
+
+默认 probes 只返回本项目有连接授权、USB 303A:1001 且序列号为唯一完整 MAC 的候选。
+没有可信序列号时保持不可用。open 重新枚举并校验，按 adapter serial 选目标。
+重启后，旧进程未决的同项目、设备和请求号会阻止重新执行，即便登记序号或会话代次变化也需对账。
 
 ### 整改 R1（2026-12-19，仅离线修复与离线验证）
 

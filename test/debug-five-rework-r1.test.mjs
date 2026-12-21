@@ -781,6 +781,44 @@ test('S7 CLI default issue→active service evaluate works; revoke applies befor
   }
 });
 
+test('S7 cleanup grant: persisted wide impact [all]/[capture,control] rejected at use; zero commands after main grant expiry', async () => {
+  for (const [label, impact] of [['all', ['all']], ['mixed', ['capture', 'control']]]) {
+    let clock = T0;
+    const main = { ...DEFAULT_GRANT, id: 'g-main', expiresAt: T0 + 5000 };
+    const cleanup = {
+      id: 'clean-' + label, projectKey: PROJECT, deviceId: DEVICE,
+      actions: ['cleanup'], impact, scope: 'device', issuedAt: T0, expiresAt: T0 + 60_000,
+    };
+    const h = makeHarness({
+      now: () => clock, grants: [main, cleanup],
+      fakeEnv: { FAKE_DELAY_COMMAND: 'halt' }, requestTimeoutMs: 1000,
+    });
+    const { sessionId, generation } = await openSession(h, { grantRef: main.id });
+    const pending = h.call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'wide-clean-' + label,
+      grantRef: main.id, cleanupGrantRef: cleanup.id, include: includeRegs, maxPauseMs: 800,
+    });
+    const deadline = Date.now() + 3000;
+    while (!/\[fake\] cmd halt/.test(h.created[0].log()) && Date.now() < deadline) await sleep(2);
+    assert.match(h.created[0].log(), /\[fake\] cmd halt/);
+    clock = T0 + 6000;
+    const result = await pending;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'permission_denied');
+    assert.equal(result.error.details.reason, 'capture-authorization-lost');
+    assert.equal(result.error.details.warning, 'manual-intervention-required');
+    assert.equal(result.after, 'unknown');
+    assert.equal(result.restore, 'preserved');
+    const log = h.created[0].log();
+    assert.doesNotMatch(log, /\[fake\] cmd reg /, '宽清理授权不得读寄存器');
+    assert.doesNotMatch(log, /\[fake\] cmd resume/, '宽清理授权不得恢复现场');
+    const afterHalt = log.split(/\[fake\] cmd halt/).pop();
+    assert.doesNotMatch(afterHalt, /\[fake\] cmd esp32s3\.cpu0 curstate/, '宽清理授权不得再发状态核对命令');
+    await h.call('debug.session', { action: 'close', sessionId, generation });
+    await h.debugTools.dispose();
+  }
+});
+
 /* ───────────────────────── S8 + Standards 1 ───────────────────────── */
 
 test('S8/Standards1: concurrent close shares one verified cleanup; bp/wp removed and verified before shutdown', async () => {

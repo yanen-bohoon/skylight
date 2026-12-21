@@ -389,8 +389,8 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_control',
-    description: 'Control: capture preflight/halt/budget/resume (failed resume=restore_failed); changes need '
-      + 'requestId+grantRef; reset/step/bp/wp hw only; plan pure. Example: '
+    description: 'Capture preflight/halt/read/resume budget. Changes need '
+      + 'requestId+grantRef; reset/step/bp/wp hw only; pure plan. Example: '
       + 'debug_control({project:"d",action:"plan",sessionId:"s",generation:1}) → {ok,planId}.',
     inputSchema: withProject({
       type: 'object',
@@ -405,6 +405,7 @@ const TOOL_DEFINITIONS = [
         include: debugItemsSchema(24),
         resume: { type: 'string' },
         grantRef: { type: 'string' },
+        cleanupGrantRef: { type: 'string' },
         maxPauseMs: { type: 'integer', minimum: 50, maximum: 5000 },
         maxItems: { type: 'integer', minimum: 1, maximum: 32 },
         maxBytes: { type: 'integer', minimum: 4, maximum: 4096 },

@@ -48,7 +48,7 @@ import {
 } from './debug-tools-contract.js';
 import { intervalsFromEvents, summarizeExperiment } from './debug-experiment-math.js';
 import { createSerialEventSource, serialTraceEventOf } from './debug-event-source.js';
-import { evaluateGrant, findGrant, loadGrants } from './debug-grants.js';
+import { evaluateGrant, findGrant, isCleanupGrant, loadGrants } from './debug-grants.js';
 import { loadElfFile } from './debug-elf.js';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -218,6 +218,7 @@ function loadElfRegistry(env, elfs) {
  *   adapterFactory?: Function | null,
  *   enumerateProbes?: Function | null,
  *   grants?: Array<object>,
+ *   approvedGrants?: Function | null,
  *   elfs?: object | null,
  *   closeTimeoutMs?: number,
  *   openTimeoutMs?: number,
@@ -234,6 +235,8 @@ export function createDebugToolService({
   adapterFactory = null,
   enumerateProbes = null,
   grants = null,
+  approvedGrants = null,
+  deferLedger = false,
   elfs = null,
   closeTimeoutMs = undefined,
   openTimeoutMs = 20_000,
@@ -245,8 +248,8 @@ export function createDebugToolService({
   }
   const gateProblem = debugOpenOcdGateProblem(env);
   const active = enabled === true && gateProblem === null;
-  // grant 是隔离根/前缀环境里的配置：每次授权前重新加载，revoke 在下一次干预前生效。
-  const grantsNow = () => loadGrants({ env, grants });
+  // 生产组合只读 F1 审批状态。每次授权前重新加载，撤销在下一次干预前生效。
+  const grantsNow = approvedGrants ?? (() => loadGrants({ env, grants }));
   const elfRegistry = loadElfRegistry(env, elfs);
   const sessions = new Map();
   const closedSessions = new Map();
@@ -350,6 +353,12 @@ export function createDebugToolService({
     ? join(resolve(ledgerHome), 'debug-request-ledger.json')
     : null;
   const ledgerEntries = new Map();
+  // 登记序号、会话号及代次都可能在重启后重新分配。旧进程未决项只用于
+  // 阻止重放，不把别的主体的引用、结果或参数返回给新登记的客户端。
+  const unresolvedAfterRestart = new Set();
+  function restartKey(project, target, id) {
+    return JSON.stringify([project, target.split(/:session:|:probe:/, 1)[0], id]);
+  }
   let ledgerPersistError = null;
   let ledgerLoadError = null;
   const UNCERTAIN_OUTCOME_CODES = new Set(['state_unknown', 'restore_failed', 'timeout', 'cancelled', 'disconnected']);
@@ -366,7 +375,28 @@ export function createDebugToolService({
     return [...ledgerEntries.values()].map((entry) => ({ ...entry }));
   }
 
+  // The pipe may still be contested during service construction. Only the
+  // first writer in this home can load a snapshot and keep it through dispose.
+  const lockFile = ledgerFile + '.lock';
+  let ownsLedger = false;
+  let disposing = false;
+  function acquireLedger() {
+    if (ledgerFile === null || ownsLedger || ledgerLoadError || disposing) return;
+    try {
+      mkdirSync(dirname(ledgerFile), { recursive: true });
+      writeFileSync(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 });
+      ownsLedger = true;
+    } catch (error) {
+      ledgerLoadError = { ...ledgerErrorValue(error), ledger: ledgerFile };
+      return;
+    }
+    loadRequestLedger();
+  }
+
   function persistRequestLedger() {
+    if (ledgerLoadError || (ledgerFile !== null && !ownsLedger)) {
+      return { ok: false, error: ledgerLoadError ?? { message: 'ledger-not-owned' } };
+    }
     if (ledgerFile === null) return { ok: true, skipped: true };
     const temp = `${ledgerFile}.${instanceId}.tmp`;
     try {
@@ -388,11 +418,12 @@ export function createDebugToolService({
    * 台账不可读/形状损坏时保持 fail-closed：不把它当空台账继续执行有副作用动作。
    */
   function loadRequestLedger() {
-    if (ledgerFile === null || existsSync(ledgerFile) !== true) return;
+    if (!ownsLedger) return;
     let parsed = null;
     try {
       parsed = JSON.parse(readFileSync(ledgerFile, 'utf8'));
     } catch (error) {
+      if (error.code === 'ENOENT') return;
       ledgerLoadError = { ...ledgerErrorValue(error), ledger: ledgerFile };
       return;
     }
@@ -433,6 +464,10 @@ export function createDebugToolService({
           ?? (row.instanceId === instanceId ? 'previous-instance-in-flight' : 'previous-process-in-flight'),
       };
       loaded.set(entry.key, entry);
+      const project = entry.key.split('\u0000')[1];
+      if (project && entry.targetKey && entry.requestId) {
+        unresolvedAfterRestart.add(restartKey(project, entry.targetKey, entry.requestId));
+      }
     }
     for (const [key, entry] of loaded) ledgerEntries.set(key, entry);
     const persisted = persistRequestLedger();
@@ -509,7 +544,7 @@ export function createDebugToolService({
       || restore === 'unverified' || restore === 'unknown';
     const partial = captureStatus === 'partial';
     const afterUnknown = rawAfter === 'unknown' || value.state === 'unknown';
-    const uncertain = restoreFailed || afterUnknown || partial
+    const uncertain = restoreFailed || afterUnknown || partial || warning === 'manual-intervention-required'
       || warning === 'stop-ownership-unconfirmed' || warning === 'stop-ownership-lost'
       || (typeof details.reason === 'string'
         && /unknown|unconfirmed|unverified|timeout|cancel|disconnect|link|restore|partial/i.test(details.reason));
@@ -569,6 +604,8 @@ export function createDebugToolService({
         details: { reason: 'request-id-required', action },
       });
     }
+    if (disposing) return debugError('busy', 'Host closing', { executed: false });
+    acquireLedger();
     if (ledgerLoadError !== null) {
       return debugError('state_unknown', '幂等台账不可读，拒绝在未对账情况下执行有副作用操作', {
         stage: 'operation',
@@ -619,6 +656,12 @@ export function createDebugToolService({
         });
       }
       return reconcileLedgerEntry(ledgerEntry, id);
+    }
+    if (unresolvedAfterRestart.has(restartKey(projectKey, String(targetKey), id))) {
+      return debugError('state_unknown', '上次 Host 有同项目、设备和请求号的未决操作，请先对账', {
+        stage: 'operation', executed: false, retryable: false,
+        details: { reason: 'operation-reconciliation-required', requestId: id },
+      });
     }
     const operationId = textOf(ctx?.operationId);
     const entry = { digest, state: 'running', result: null, operationId };
@@ -1295,21 +1338,33 @@ export function createDebugToolService({
 
   /* ───────────────────────── debug_session ───────────────────────── */
 
-  async function defaultEnumerateProbes() {
+  async function defaultEnumerateProbes({ scope }) {
+    if (!active) return [];
     // 只读系统枚举：serialport.list() 不打开端口、不启动 OpenOCD；动态 import 避免
     // 默认关闭时把原生串口模块带进启动路径。
     try {
       const { SerialPort } = await import('serialport');
       const ports = await SerialPort.list();
-      return ports.map((port) => ({
+      const grants = grantsNow();
+      const candidates = ports.filter(port => String(port.vendorId).toUpperCase() === '303A'
+        && String(port.productId) === '1001' && textOf(port.path) !== null);
+      return candidates.filter(port => {
+        const mac = textOf(port.serialNumber)?.toUpperCase();
+        if (!mac || !MAC_PATTERN.test(mac)) return false;
+        // 在授权过滤和展示截断之前判重，不能隐藏歧义后再认领目标。
+        if (candidates.filter(other => other.path === port.path
+          || textOf(other.serialNumber)?.toUpperCase() === mac).length !== 1) return false;
+        return grants.some(grant => ['connect', 'open'].some(action => ['connect', 'control'].some(impact =>
+          evaluateGrant(grant, { projectKey: scope.projectKey, deviceId: `esp32s3:${mac}`, action, impact, now: now() }).ok)));
+      }).map((port) => ({
         probeRef: `usb-serial:${port.path}`,
         kind: 'usb-serial-function',
         locator: port.path,
         vendorId: port.vendorId ?? null,
         productId: port.productId ?? null,
         serialNumber: port.serialNumber ?? null,
-        manufacturer: port.manufacturer ?? null,
-        recognized: ['0483', '303A', '0403', '1366'].includes(String(port.vendorId ?? '').toUpperCase()),
+        recognized: true,
+        identitySource: 'usb-serial-number',
       }));
     } catch {
       return [];
@@ -1537,7 +1592,7 @@ export function createDebugToolService({
             ...impact === null ? {} : { impact },
             ...grantRef === null ? {} : { grantId: grantRef },
           },
-          next: 'issue a matching grant via scripts/debug-five/grant.mjs and retry',
+          next: approvedGrants ? 'request human approval via debug.approval' : 'issue a matching grant via scripts/debug-five/grant.mjs and retry',
         }),
       };
     }
@@ -1597,25 +1652,27 @@ export function createDebugToolService({
         details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
     }
+    const authorizeConnect = () => requireGrant(ctx, params, scope, {
+      auditAction: DEBUG_TOOL_ACTIONS.debug_session,
+      action: 'connect', deviceId: target.deviceId, impact: 'control',
+      actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
+    });
+    if (approvedGrants) {
+      const initial = authorizeConnect();
+      if (initial.failure !== undefined) return initial.failure;
+    }
     const probeBinding = await resolveProbeBinding(params, scope, target);
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
         reason: probeBinding.failure.error.details?.reason ?? 'probe-binding-failed',
         stage: probeBinding.failure.error.stage, requestId: params.requestId, deviceId: target.deviceId,
+        grantId: params.grantRef,
       });
       return probeBinding.failure;
     }
     const probe = probeBinding.binding;
     // S1：连接可能暂停或复位，必须在 spawn/连接/目标干预之前核对 connect 动作与 control 影响授权。
-    const auth = requireGrant(ctx, params, scope, {
-      auditAction: DEBUG_TOOL_ACTIONS.debug_session,
-      action: 'connect',
-      deviceId: target.deviceId,
-      impact: 'control',
-      actionAliases: ['open'],
-      impactAliases: ['connect'],
-      requestId: params.requestId,
-    });
+    const auth = authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
     // ELF 只接受受控引用（配置表里的 key），不接任意路径；解析失败在连接前拒绝。
     let loadedElf = null;
@@ -3059,7 +3116,7 @@ export function createDebugToolService({
   }
 
   async function actionCapture(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume', 'grantRef', 'maxPauseMs', 'maxItems', 'maxBytes'];
+    const allowed = ['requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes'];
     const unknown = unknownKeyProblem(params, allowed);
     if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
     if (textOf(params.requestId) === null) return debugError('invalid_argument', 'capture 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
@@ -3160,9 +3217,38 @@ export function createDebugToolService({
     }
     const initialRunId = record.runId;
     const initialStopId = record.stop?.stopId ?? null;
+    const cleanup = findGrant(grantsNow(), params.cleanupGrantRef);
+    const valid = (original, action, impact) => {
+      if (!original) return false;
+      const live = findGrant(grantsNow(), original.id);
+      return live?.issuedAt === original.issuedAt && evaluateGrant(live, {
+        projectKey: scope.projectKey, deviceId: record.deviceId, action, impact, now: now(),
+      }).ok;
+    };
+    // 清理授权每次使用都按专用范围复核；预置落盘的宽影响/多动作清理授权同样拒绝。
+    const validCleanup = (original) => {
+      if (!original) return false;
+      const live = findGrant(grantsNow(), original.id);
+      return live?.issuedAt === original.issuedAt && isCleanupGrant(live) && evaluateGrant(live, {
+        projectKey: scope.projectKey, deviceId: record.deviceId, action: 'cleanup', impact: 'control', now: now(),
+      }).ok;
+    };
+    let revoked = false;
+    const canCapture = () => {
+      if (!valid(grant, 'capture', 'capture')) revoked = true;
+      return !revoked;
+    };
+    const canClean = (use = false) => {
+      if (!cleanup || cleanup.id === grant.id || !validCleanup(cleanup)) return false;
+      if (use) recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+        sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+        requestId: params.requestId, stage: 'authorize-cleanup', ...grantUsed(cleanup, cleanup.id),
+      });
+      return true;
+    };
     // 预检：先确认链路与 CPU0 状态，不 halt；必需项不可得就到此为止。
     const preflight = await executeTracked(record, {
-      method: 'state',
+      method: 'state', params: { canCapture },
       operationId,
       signal: ctx?.signal ?? null,
       timeoutMs: requestTimeoutMs,
@@ -3198,6 +3284,7 @@ export function createDebugToolService({
     const reply = await executeTracked(record, {
       method: 'capture',
       params: {
+        canCapture, canClean,
         core: 0,
         registers: plan.registers,
         memory: plan.memory,
@@ -3260,6 +3347,7 @@ export function createDebugToolService({
         core: 0, reason: mapped.error.details?.reason ?? 'capture-failed', stage: mapped.error.stage,
         requestId: params.requestId,
         ...grantUsed(grant, params.grantRef),
+        ...(revoked ? { grantResult: 'revoked-or-expired' } : {}),
       });
       mark(record, 'debug.control.capture', 'failed', operationId, {
         snapshotId: snapshot?.snapshotId ?? null,
@@ -5510,6 +5598,7 @@ export function createDebugToolService({
   }
 
   async function dispose() {
+    disposing = true;
     const results = [];
     for (const record of [...sessions.values()]) {
       const scope = record.scope;
@@ -5556,11 +5645,15 @@ export function createDebugToolService({
       }
     }
     requestCache.clear();
-    persistRequestLedger();
+    if (ownsLedger) {
+      persistRequestLedger();
+      ownsLedger = false;
+      unlinkSync(lockFile);
+    }
     const failed = results.filter((result) => result?.ok !== true);
     return { ok: failed.length === 0, sessions: results.length, results, failed: failed.length };
   }
-  loadRequestLedger();
+  if (!deferLedger) acquireLedger();
   return Object.freeze({ command, feedbackFor, operationsFor, stats, dispose });
 }
 

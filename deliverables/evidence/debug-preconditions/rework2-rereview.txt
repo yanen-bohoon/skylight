@@ -1,0 +1,47 @@
+{ tools: 17, bytes: 12286 }
+seed {"phase":"unknown","pid":17378,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc"],"delta":7,"code":"restore_failed","reason":"link-unavailable-no-resume","ownership":"link-lost","after":"unknown","restore":"unverified"}
+{"phase":"contender","pid":17408,"lists":0,"starts":0,"commands":[],"reason":"request-ledger-unreadable"}
+EACCES {"phase":"eio","pid":17417,"lists":0,"starts":0,"commands":[],"reason":"request-ledger-unreadable"}
+{"phase":"eio","pid":17417,"lists":0,"starts":0,"commands":[],"unchanged":true}
+EIO {"phase":"eio","pid":17429,"lists":0,"starts":0,"commands":[],"reason":"request-ledger-unreadable"}
+{"phase":"eio","pid":17429,"lists":0,"starts":0,"commands":[],"unchanged":true}
+retry {"phase":"reordered","pid":17439,"lists":0,"starts":0,"commands":[],"beforeExplicitOpen":"stale_session"}
+{"phase":"reordered","pid":17439,"lists":1,"starts":1,"commands":["targets"],"delta":0,"code":"state_unknown","reason":"operation-reconciliation-required"}
+orphan {"phase":"contender","pid":17458,"lists":0,"starts":0,"commands":[],"reason":"request-ledger-unreadable"}
+exact {"phase":"halt-clean","pid":17488,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"tail":["esp32s3.cpu0 curstate","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"after":"running","restore":"resumed","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17488,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17488,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"cleanupUses":1}
+wildcard {"phase":"halt-clean","pid":17508,"lists":0,"starts":0,"commands":[],"cleanApproval":"invalid_argument"}
+{"phase":"halt-clean","pid":17508,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17508,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17508,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}
+mixed {"phase":"halt-clean","pid":17533,"lists":0,"starts":0,"commands":[],"cleanApproval":"invalid_argument"}
+{"phase":"halt-clean","pid":17533,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17533,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17533,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}
+wrongImpact {"phase":"halt-clean","pid":17555,"lists":0,"starts":0,"commands":[],"cleanApproval":"invalid_argument"}
+{"phase":"halt-clean","pid":17555,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17555,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17555,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}
+twoActions {"phase":"halt-clean","pid":17574,"lists":0,"starts":0,"commands":[],"cleanApproval":"invalid_argument"}
+{"phase":"halt-clean","pid":17574,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17574,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17574,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}
+wrongDevice {"phase":"halt-clean","pid":17593,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17593,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17593,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}
+ordinary {"phase":"halt-clean","pid":17612,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17612,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17612,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}
+restop {"phase":"read-clean","pid":17631,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg ps","esp32s3.cpu0 curstate"],"tail":["esp32s3.cpu0 curstate"],"after":"halted","restore":"unverified","reason":"stop-ownership-lost"}
+{"phase":"read-clean","pid":17631,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg ps","esp32s3.cpu0 curstate"],"warning":"stop-ownership-lost"}
+{"phase":"read-clean","pid":17631,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg ps","esp32s3.cpu0 curstate"],"cleanupUses":0}
+revokedClean {"phase":"halt-clean","pid":17650,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17650,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17650,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}
+wrongProject {"phase":"halt-clean","pid":17669,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17669,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17669,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}
+expired {"phase":"halt-clean","pid":17688,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","reason":"capture-authorization-lost"}
+{"phase":"halt-clean","pid":17688,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"warning":"manual-intervention-required"}
+{"phase":"halt-clean","pid":17688,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"cleanupUses":0}

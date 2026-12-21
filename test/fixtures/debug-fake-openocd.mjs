@@ -526,6 +526,7 @@ async function handle(script, socket) {
     return;
   }
   const result = await executeCommand(inner);
+  if (inner === process.env.FAKE_DELAY_COMMAND) await sleep(150);
   const branch = result.ok ? wrapper.okBranch : wrapper.errBranch;
   const evaluated = evaluateSet(branch, { __skylight_err: result.ok ? result.value : result.error });
   writeRaw(socket, evaluated.output);

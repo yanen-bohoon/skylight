@@ -2071,6 +2071,12 @@ export function createActionDispatcher({
     throw new TypeError('createActionDispatcher 需要 clientRegistry.authorize（唯一授权点）');
   }
   const rows = new Map(BOUND.map((row) => [row.action, row]));
+  const shellRows = new Map(SHELL_BOUND);
+  if (typeof services.debugApproval === 'function') {
+    shellRows.set('debug.approval', {
+      action: 'debug.approval', needsObject: true, P: {}, run: services.debugApproval,
+    });
+  }
   // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
   const operationRegistry = operations ?? createOperationRegistry({ now });
 
@@ -2252,7 +2258,7 @@ export function createActionDispatcher({
    * 且 `action: null` 的名字走这条路。公开 41 个动作与 `dispatchInternal()` 都不经过它。
    */
   function dispatchShell(body, options = {}) {
-    return runRequest(body, options, SHELL_BOUND, { internal: true });
+    return runRequest(body, options, shellRows, { internal: true });
   }
 
   /**
@@ -2276,9 +2282,9 @@ export function createActionDispatcher({
     /** 五工具动作名（阅读顺序 = 工具顺序）。 */
     debugActions: () => [...DEBUG_BOUND.keys()],
     /** 名字是否属于壳专用能力面（`/rpc` 用它选择分派口；不是授权判据）。 */
-    handlesShell: (action) => typeof action === 'string' && SHELL_BOUND.has(action),
+    handlesShell: (action) => typeof action === 'string' && shellRows.has(action),
     /** 壳专用能力名（阅读顺序 = 驱动声明顺序）。 */
-    shellActions: () => [...SHELL_BOUND.keys()],
+    shellActions: () => [...shellRows.keys()],
     /** 登记表（41 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
     actions: () => [...rows.keys()],
     /** 参数表（与 §4.4 一一对应的那张冻结表，同一个引用）。 */
