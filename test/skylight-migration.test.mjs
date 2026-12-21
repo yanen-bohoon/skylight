@@ -632,7 +632,7 @@ test('userData migration: locked shell merge failure restores moved entries and 
           error.code = 'EPERM';
           throw error;
         }
-        if (from.startsWith(`${legacy}/`)) {
+        if (from.startsWith(`${legacy}${sep}`)) {
           childRenames += 1;
           if (childRenames === 2) {
             const error = new Error('access denied');
@@ -649,6 +649,7 @@ test('userData migration: locked shell merge failure restores moved entries and 
   assert.equal(childRenames, 2);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /EACCES/);
+  assert.deepEqual(await readdir(current), ['GPUPersistentCache'], '已搬条目不残留在新目录');
   assert.equal(await readFile(join(current, 'GPUPersistentCache', 'entry'), 'utf8'), 'cache', '目标空壳保持原样');
   assert.equal(await readFile(join(legacy, 'Preferences'), 'utf8'), 'old-prefs', '已搬条目回滚，旧目录完整');
   assert.equal(await readFile(join(legacy, 'Local Storage', 'leveldb', '000005.ldb'), 'utf8'), 'old-data');

@@ -1,5 +1,8 @@
 # 明窗 GPU 进程内存专项诊断（runtime-gpu-diagnose）
 
+> **证据归档**　正式样本（1S）、探索样本（1E）、序列 CSV（1C）和部分截图（2G）已按方案 B 归档。快照根为 `D:\skylight-archive\20261219\c59d0b5276bff7a2d0f8248b46ee02346603d0ae`。
+> [恢复清单](../../deliverables/SL-20261219-c59d0b5.tsv.txt) 的 SHA256 为 `fce0308eb4aa0d30913727a278da6aad97e4ae12c2d15c86c549eafdcdba0f87`。请先按[归档清理清单](../../deliverables/U-仓库瘦身-证据归档清理清单.md)「执行结果」中的示例选择对应组，恢复到独立限权副本，再查看示例路径中的归档文件。
+
 只做隔离夹具里的诊断：复用 `scripts/runtime-perf/` 的 Host/壳/模拟串口，固定窗口与图形后端，逐 PID 采样
 `PrivateMemorySize64` / `WorkingSet64` 与 Windows GPU 性能计数器；不改产品代码、不安装/替换、不碰真实设备与用户配置。
 
