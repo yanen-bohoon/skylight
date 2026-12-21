@@ -44,6 +44,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.drawer_open {
         root = root.child(device_drawer(s, &t));
     }
+    if s.history.open {
+        root = root
+            .child(history_scrim(&t))
+            .child(history_dialog(s, &t));
+    }
     root
 }
 
@@ -230,21 +235,31 @@ fn section_header(s: &State, t: &tokens::Tokens) -> El {
                     icons::SEARCH,
                     t,
                     "搜索会话（原型未实现）",
-                    false,
+                    None,
                 ))
                 .child(header_icon(
                     "tree-history",
                     icons::HISTORY,
                     t,
-                    "历史会话（原型未实现）",
-                    false,
+                    "历史会话（日志与 SSH 归档）",
+                    Some(|s: &mut State, _tx: &mut rune::Tx| {
+                        s.settings_open = false;
+                        s.drawer_open = false;
+                        crate::history::open(s);
+                    }),
                 ))
                 .child(header_icon(
                     "tree-new",
                     icons::FOLDER_PLUS,
                     t,
                     "新建项目会话",
-                    true,
+                    Some(|s: &mut State, _tx: &mut rune::Tx| {
+                        s.new_session_open = !s.new_session_open;
+                        if s.new_session_open {
+                            s.selected = false;
+                            s.tab_open = false;
+                        }
+                    }),
                 )),
         )
 }
@@ -254,8 +269,9 @@ fn header_icon(
     path: &'static str,
     t: &tokens::Tokens,
     label: &'static str,
-    enabled: bool,
+    action: Option<fn(&mut State, &mut rune::Tx)>,
 ) -> El {
+    let enabled = action.is_some();
     let mut button = el().key(key)
         .size(28.0, 28.0)
         .radius(6.0)
@@ -267,14 +283,8 @@ fn header_icon(
         .help(if enabled { label } else { "原型未实现" })
         .disabled(!enabled)
         .child(icons::icon(path, 16.0, t.text2));
-    if enabled {
-        button = button.on_press(|s: &mut State, _tx: &mut rune::Tx| {
-            s.new_session_open = !s.new_session_open;
-            if s.new_session_open {
-                s.selected = false;
-                s.tab_open = false;
-            }
-        });
+    if let Some(handler) = action {
+        button = button.on_press(handler);
     }
     button
 }
@@ -698,6 +708,365 @@ fn host_stream_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
     )
 }
 
+// ────────────────────────────── B6：只读观测（窗口零 debug 请求） ──────────────────────────────
+
+/// 状态条 + 可展开记录 + 只读现场。全部内容来自 `devices.list`/`devices.state` 的本地投影；
+/// 展开/收起只改窗口状态，不向 Host 发任何请求。
+fn observation_block(s: &State, session_id: &str, t: &tokens::Tokens, compact: bool) -> Option<El> {
+    let session = host_session(s, session_id)?;
+    let reading = s.observe_reading.get(session_id).map(String::as_str);
+    let view = crate::observe::session_view(&s.observe, session, reading)?;
+    let open = s.observe_open.get(session_id).copied().unwrap_or(false);
+    let device_label = if view.device.alias.is_empty() {
+        view.device.device_id.clone()
+    } else {
+        format!("{} · {}", view.device.alias, view.device.device_id)
+    };
+    let latest = view
+        .state
+        .and_then(|info| info.feedback_text.clone().or_else(|| info.recent_text.clone()))
+        .or_else(|| {
+            view.records.last().map(|record| {
+                if record.text.is_empty() {
+                    format!("{} · {}", record.action, record.phase)
+                } else {
+                    record.text.clone()
+                }
+            })
+        })
+        .unwrap_or_else(|| "尚无调试反馈".to_string())
+        .replace('\n', " ");
+    let mut counts = format!("窗口 {} 条", view.records.len());
+    if let Some(total) = view.operations_total {
+        counts.push_str(&format!(
+            " · Host 最近窗口 {}/{}",
+            view.operations_returned.unwrap_or(0),
+            total
+        ));
+        if view.operations_truncated || view.records_truncated {
+            counts.push_str("（已截断）");
+        }
+    }
+    let reading_label = reading
+        .and_then(|key| view.records.iter().find(|record| record.key == key))
+        .map(|record| format!("展开中 {}", record.operation_label()))
+        .unwrap_or_default();
+    let toggle_key = format!("b6-strip-{session_id}");
+    let toggle_id = session_id.to_string();
+    let mut strip = row()
+        .key(format!("b6-strip-row-{session_id}"))
+        .w_full()
+        .h(30.0)
+        .fill(t.agent_soft)
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.agent.alpha(0.35))
+        .pl(if compact { 6.0 } else { 10.0 })
+        .pr(8.0)
+        .gap(if compact { 4.0 } else { 7.0 })
+        .items_center()
+        .child(icons::dot(6.0, if view.list_error.is_some() { t.warn } else { t.agent }))
+        .child(
+            text(if compact { "只读" } else { "只读观测" })
+                .font(tokens::UI_11_TIGHT)
+                .color(t.agent)
+                .max_lines(1),
+        )
+        .child(
+            text(device_label)
+                .font(tokens::UI_12_STRONG)
+                .color(t.text1)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .truncate(),
+        );
+    if compact {
+        strip = strip.child(
+            text(format!("{} 条", view.records.len()))
+                .font(tokens::MONO_11)
+                .color(t.text3)
+                .max_lines(1),
+        );
+    } else {
+        strip = strip
+            .child(
+                text(latest)
+                    .key(format!("b6-latest-{session_id}"))
+                    .font(tokens::UI_12)
+                    .color(t.text2)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .truncate(),
+            )
+            .child(
+                text(counts)
+                    .key(format!("b6-counts-{session_id}"))
+                    .font(tokens::MONO_11)
+                    .color(t.text3)
+                    .max_lines(1),
+            );
+        if !reading_label.is_empty() {
+            strip = strip.child(
+                text(reading_label)
+                    .font(tokens::MONO_11)
+                    .color(t.agent)
+                    .max_lines(1),
+            );
+        }
+    }
+    let mut block = col()
+        .key(format!("b6-observe-{session_id}"))
+        .w_full()
+        .fill(t.bg1)
+        .child(
+            strip.child(
+                el()
+                    .key(toggle_key)
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .border(0.5, t.border4)
+                    .center()
+                    .hover_fill(t.hover)
+                    .focusable(true)
+                    .role("button")
+                    .label(if open { "收起观测记录" } else { "展开观测记录" })
+                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                        let value = s.observe_open.entry(toggle_id.clone()).or_insert(false);
+                        *value = !*value;
+                    })
+                    .child(
+                        text(if open { "收起记录" } else { "展开记录" })
+                            .font(tokens::UI_11)
+                            .color(t.text1),
+                    ),
+            ),
+        );
+    if let Some(error) = view.list_error.as_ref() {
+        block = block.child(
+            text(format!("设备只读观测暂不可用：{error}"))
+                .key(format!("b6-list-error-{session_id}"))
+                .font(tokens::UI_11)
+                .color(t.warn_ink)
+                .max_lines(2)
+                .pl(10.0)
+                .pr(10.0)
+                .py(3.0),
+        );
+    }
+    if let Some(error) = view.state.and_then(|info| info.error.as_ref()) {
+        block = block.child(
+            text(format!("设备状态读取失败（保留上一拍）：{error}"))
+                .key(format!("b6-state-error-{session_id}"))
+                .font(tokens::UI_11)
+                .color(t.danger)
+                .max_lines(2)
+                .pl(10.0)
+                .pr(10.0)
+                .py(3.0),
+        );
+    }
+    if !open {
+        return Some(block);
+    }
+    let (visible, pinned) = crate::observe::visible_records(&view.records, reading);
+    let limit = if compact { 3 } else { 5 };
+    if visible.is_empty() {
+        block = block.child(
+            text("暂无调试操作记录（Agent 未发起时为空；窗口不会主动发起）")
+                .key(format!("b6-records-empty-{session_id}"))
+                .font(tokens::UI_11)
+                .color(t.text3)
+                .pl(10.0)
+                .py(4.0),
+        );
+    }
+    let mut rows = col().key(format!("b6-records-{session_id}")).w_full();
+    for record in visible.iter().take(limit) {
+        let selected = reading == Some(record.key.as_str());
+        let pinned_row = pinned && visible.first().is_some_and(|first| first.key == record.key);
+        let status = match record.snapshot_state.as_str() {
+            "available" if record.body_available() => "正文可用",
+            "expired" => "已过期",
+            "evicted" => "已淘汰",
+            "mismatch" => "不匹配",
+            "unknown" => "有效期未知",
+            "none" => "无快照",
+            _ => record.snapshot_state.as_str(),
+        };
+        let status_color = if record.body_available() {
+            t.success_ink
+        } else if record.snapshot_state == "none" {
+            t.text3
+        } else {
+            t.danger
+        };
+        let mut label = String::new();
+        if pinned_row {
+            label.push_str("已固定 · ");
+        }
+        label.push_str(&format!(
+            "{} · {} · {}",
+            crate::observe::format_ms(record.observed_at),
+            if record.action.is_empty() { "-" } else { &record.action },
+            if record.phase.is_empty() { "-" } else { &record.phase }
+        ));
+        if !record.text.is_empty() {
+            label.push_str(" · ");
+            label.push_str(&record.text.replace('\n', " "));
+        }
+        if let Some(notice) = record.body_notice.as_ref() {
+            label.push_str(" · ");
+            label.push_str(notice);
+        }
+        // 以记录 key 而不是行号做键：新增操作只会移动位置，展开目标不会串行。
+        let row_key = crate::observe::record_ui_key(session_id, &record.key);
+        let click_id = session_id.to_string();
+        let click_key = record.key.clone();
+        rows = rows.child(
+            row()
+                .key(row_key)
+                .w_full()
+                .min_h(24.0)
+                .px(10.0)
+                .py(2.0)
+                .gap(6.0)
+                .items_center()
+                .fill(if selected { t.agent_soft } else { t.bg1 })
+                .hover_fill(t.hover)
+                .focusable(true)
+                .role("button")
+                .label(format!("展开只读现场 {}", record.operation_label()))
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    let already = s
+                        .observe_reading
+                        .get(&click_id)
+                        .map(String::as_str)
+                        == Some(click_key.as_str());
+                    if already {
+                        s.observe_reading.remove(&click_id);
+                    } else {
+                        s.observe_reading.insert(click_id.clone(), click_key.clone());
+                    }
+                    s.observe_open.insert(click_id.clone(), true);
+                })
+                .child(icons::dot(
+                    5.0,
+                    if record.body_available() {
+                        t.success
+                    } else if record.snapshot_state == "none" {
+                        t.text3
+                    } else {
+                        t.danger
+                    },
+                ))
+                .child(
+                    text(label)
+                        .font(tokens::MONO_11)
+                        .color(if selected { t.text1 } else { t.text2 })
+                        .grow(1.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(text(status).font(tokens::UI_11).color(status_color).max_lines(1)),
+        );
+    }
+    block = block.child(rows);
+    if let Some(record) = reading.and_then(|key| view.records.iter().find(|record| record.key == key)) {
+        block = block.child(observation_scene(s, session_id, record, pinned, t, compact));
+    }
+    Some(block)
+}
+
+fn observation_scene(
+    s: &State,
+    session_id: &str,
+    record: &crate::observe::OperationRecord,
+    pinned: bool,
+    t: &tokens::Tokens,
+    compact: bool,
+) -> El {
+    let close_id = session_id.to_string();
+    let slug = crate::observe::record_key_slug(&record.key);
+    let mut scene = col()
+        .key(format!("b6-scene-{session_id}"))
+        .w_full()
+        .fill(t.bg2)
+        .border_sides([0.0, 0.5, 0.0, 0.0], t.border2)
+        .px(10.0)
+        .py(5.0)
+        .gap(2.0)
+        .child(
+            row()
+                .w_full()
+                .h(22.0)
+                .items_center()
+                .gap(6.0)
+                .child(icons::icon(icons::TERMINAL, 13.0, t.agent))
+                .child(
+                    text("只读现场（本地展开，零请求）")
+                        .font(tokens::UI_11_TIGHT)
+                        .color(t.agent),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(format!("op={}", record.operation_label()))
+                        .font(tokens::MONO_11)
+                        .color(t.text3)
+                        .max_lines(1),
+                )
+                .child(
+                    el()
+                        .key(format!("b6-scene-close-{session_id}"))
+                        .size(20.0, 20.0)
+                        .radius(5.0)
+                        .center()
+                        .hover_fill(t.hover)
+                        .focusable(true)
+                        .role("button")
+                        .label("收起只读现场")
+                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                            s.observe_reading.remove(&close_id);
+                        })
+                        .child(icons::icon(icons::CLOSE, 11.0, t.text2)),
+                ),
+        );
+    if pinned {
+        scene = scene.child(
+            text("该记录已滑出 Host 最近 16 条窗口：窗口侧保留引用，正文到期自动撤回，不显示旧值。")
+                .font(tokens::UI_11)
+                .color(t.warn_ink)
+                .max_lines(2),
+        );
+    }
+    let mut body = col()
+        .key(format!("b6-scene-body-{session_id}-{slug}"))
+        .w_full()
+        .max_h(if compact { 150.0 } else { 240.0 })
+        .scroll(ScrollSpec { stick_bottom: false });
+    for (index, line) in crate::observe::scene_lines(record).iter().enumerate() {
+        let color = match line.tone {
+            crate::observe::SceneTone::Normal => t.text1,
+            crate::observe::SceneTone::Muted => t.text3,
+            crate::observe::SceneTone::Warn => t.warn_ink,
+            crate::observe::SceneTone::Danger => t.danger,
+        };
+        body = body.child(
+            text(line.text.clone())
+                .key(format!("b6-scene-line-{session_id}-{slug}-{index}"))
+                .font(tokens::MONO_11)
+                .color(color)
+                .max_lines(2)
+                .selectable(true),
+        );
+    }
+    scene.child(body).child(
+        text("展开/收起只改本地视图；窗口侧零 debug.* 请求。")
+            .font(tokens::UI_11)
+            .color(t.text3),
+    )
+}
+
 fn content(s: &State, t: &tokens::Tokens) -> El {
     let body = col()
         .key("sh-content")
@@ -738,6 +1107,17 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         }
         if s.host_mode {
             if let Some(split_id) = s.host_split.clone() {
+                let mut active_pane = col()
+                    .key("pane-active")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .fill(t.bg0);
+                if let Some(id) = s.host_selected.as_deref() {
+                    if let Some(block) = observation_block(s, id, t, false) {
+                        active_pane = active_pane.child(block);
+                    }
+                }
                 page = page.child(
                     row()
                         .key("split-panes")
@@ -747,12 +1127,7 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                         .gap(0.5)
                         .fill(t.border1)
                         .child(
-                            col()
-                                .key("pane-active")
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .min_h(0.0)
-                                .fill(t.bg0)
+                            active_pane
                                 .child(pane_actions(s, t))
                                 .child(log_area(s, t))
                                 .child(send_bar(s, t)),
@@ -760,6 +1135,11 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                         .child(split_pane(s, &split_id, t)),
                 );
                 return page;
+            }
+            if let Some(id) = s.host_selected.as_deref() {
+                if let Some(block) = observation_block(s, id, t, false) {
+                    page = page.child(block);
+                }
             }
         }
         page.child(pane_actions(s, t))
@@ -902,6 +1282,7 @@ fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
                 )
                 .child(text("点击激活").font(tokens::UI_12).color(t.text3)),
         )
+        .child(observation_block(s, id, t, true).unwrap_or_else(|| col().key(format!("split-observe-none-{id}"))))
         .child(log)
         .child(
             row()
@@ -1879,6 +2260,608 @@ fn tc_select(key: &'static str, value: &'static str, t: &tokens::Tokens, dimmed:
 }
 
 // ────────────────────────── 设置弹层 ──────────────────────────
+
+// ────────────────────────── 历史 / 归档弹层（B6） ──────────────────────────
+
+fn history_scrim(t: &tokens::Tokens) -> El {
+    el()
+        .key("history-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .backdrop_blur(2.0)
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::history::close(s))
+}
+
+fn history_button<F, K>(
+    key: K,
+    label: impl Into<String>,
+    t: &tokens::Tokens,
+    enabled: bool,
+    action: F,
+) -> El
+where
+    K: rune::IntoMemoKey,
+    F: Fn(&mut State, &mut rune::Tx) + 'static,
+{
+    let label = label.into();
+    el()
+        .key(key)
+        .h(22.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(t.bg3)
+        .border(0.5, t.border4)
+        .center()
+        .hover_fill(t.hover)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .role("button")
+        .label(label.clone())
+        .on_press(action)
+        .child(text(label).font(tokens::UI_11).color(t.text1))
+}
+
+fn history_note_text(message: String, color: Color, t: &tokens::Tokens) -> El {
+    let _ = t;
+    text(message).font(tokens::UI_11).color(color).max_lines(3)
+}
+
+/// 动态插入/移除的说明行必须带 key，避免 Rune 把后续兄弟节点的状态错位复用。
+fn history_note(key: String, message: String, color: Color, t: &tokens::Tokens) -> El {
+    history_note_text(message, color, t).key(key)
+}
+
+fn settings_summary(settings: &crate::history::LogSettings) -> String {
+    let retention = settings
+        .retention_days
+        .map(|days| format!("{days:.0} 天"))
+        .unwrap_or_else(|| "-".to_string());
+    let fsync = settings
+        .fsync_interval_ms
+        .map(|ms| format!("{ms:.0}ms"))
+        .unwrap_or_else(|| "-".to_string());
+    let max_project = settings
+        .max_project_bytes
+        .map(|bytes| crate::history::format_bytes(bytes.max(0.0) as u64))
+        .unwrap_or_else(|| "-".to_string());
+    let compress = settings
+        .compress_on_close
+        .map(|flag| if flag { "开" } else { "关" })
+        .unwrap_or("-");
+    let prune = settings
+        .prune_interval_ms
+        .map(|ms| format!("{ms:.0}ms"))
+        .unwrap_or_else(|| "-".to_string());
+    format!("保留 {retention} · fsync {fsync} · 项目上限 {max_project} · 关闭压缩 {compress} · prune {prune}")
+}
+
+fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
+    let project = s
+        .history
+        .project_key
+        .clone()
+        .unwrap_or_else(|| "全部/未分类".to_string());
+    let settings_line = match s.history.settings.as_ref() {
+        Some(settings) => settings_summary(settings),
+        None => "logs.settings 读取中…".to_string(),
+    };
+    let settings_color = if s.history.settings_error.is_some() { t.danger } else { t.text3 };
+    let sessions = s.history.sessions.clone();
+    let selected_session = s.history.selected_session.clone();
+    let ssh_sessions: Vec<(String, String)> = s
+        .host_sessions
+        .iter()
+        .filter(|session| session.session_type == "ssh")
+        .map(|session| (session.id.clone(), session.name.clone()))
+        .collect();
+    let references = crate::observe::archive_references(&s.observe);
+
+    let mut left = col()
+        .key("history-left")
+        .w(330.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(6.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(
+            row()
+                .key("history-left-head")
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(text("日志会话（logs.sessions）").font(tokens::UI_12_STRONG).color(t.text1))
+                .child(el().grow(1.0))
+                .child(history_button(
+                    "history-refresh-left",
+                    "刷新",
+                    t,
+                    true,
+                    |s: &mut State, _tx: &mut rune::Tx| {
+                        crate::history::refresh_sessions(s);
+                        crate::history::refresh_settings(s);
+                    },
+                )),
+        )
+        .child(history_note(
+            "history-settings-line".to_string(),
+            settings_line,
+            settings_color,
+            t,
+        ));
+    if let Some(error) = s.history.settings_error.as_ref() {
+        left = left.child(history_note("history-settings-error".to_string(), format!("设置读取失败：{error}"), t.danger, t));
+    }
+    if let Some(error) = s.history.error.as_ref() {
+        left = left.child(history_note("history-sessions-error".to_string(), format!("会话列表失败：{error}"), t.danger, t));
+    }
+    if sessions.is_empty() {
+        left = left.child(history_note(
+            "history-sessions-empty".to_string(),
+            if s.history.sessions_loaded {
+                "没有可读日志会话（Host 归档为空）".to_string()
+            } else {
+                "读取日志会话列表…".to_string()
+            },
+            t.text3,
+            t,
+        ));
+    }
+    for session in &sessions {
+        let selected = selected_session.as_deref() == Some(session.session_id.as_str());
+        let sid = session.session_id.clone();
+        let dir = session.directory_name.clone();
+        let name = session.session_id.clone();
+        let row_key = format!("history-session-{}", session.session_id);
+        let detail = format!(
+            "{} · {} · {} · {} · {}",
+            session.session_id,
+            if session.path.is_empty() { "-" } else { &session.path },
+            crate::history::format_time(session.created_at),
+            crate::history::format_bytes(session.bytes),
+            if session.file_kind.is_empty() { "-" } else { &session.file_kind }
+        );
+        left = left.child(
+            row()
+                .key(row_key)
+                .w_full()
+                .min_h(30.0)
+                .px(8.0)
+                .py(3.0)
+                .gap(6.0)
+                .items_center()
+                .radius(6.0)
+                .fill(if selected { t.accent_soft } else { t.bg2 })
+                .hover_fill(t.hover)
+                .focusable(true)
+                .role("button")
+                .label(format!("读取日志会话 {}", session.session_id))
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    crate::history::read_session(s, &sid, &dir, &name);
+                })
+                .child(icons::icon(icons::HISTORY, 13.0, t.accent))
+                .child(
+                    text(detail)
+                        .font(tokens::MONO_11)
+                        .color(if selected { t.text1 } else { t.text2 })
+                        .max_lines(1)
+                        .truncate(),
+                ),
+        );
+    }
+    if let Some(error) = s.history.read_error.as_ref() {
+        left = left.child(history_note("history-read-error".to_string(), format!("日志读取失败：{error}"), t.danger, t));
+    }
+    left = left.child(
+        row()
+            .key("history-prune-row")
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(history_button("history-prune-dry", "prune 预演", t, true, |s: &mut State, _tx: &mut rune::Tx| {
+                crate::history::prune(s, true)
+            }))
+            .child(history_button("history-prune-run", "prune 执行", t, true, |s: &mut State, _tx: &mut rune::Tx| {
+                crate::history::prune(s, false)
+            }))
+            .child(
+                text("仅经 Host 动作；窗口不删文件")
+                    .font(tokens::UI_11)
+                    .color(t.text3),
+            ),
+    );
+    if let Some(notice) = s.history.prune_notice.as_ref() {
+        left = left.child(history_note("history-prune-notice".to_string(), notice.clone(), t.text2, t));
+    }
+    left = left.child(
+        row()
+            .key("history-ssh-head")
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(text("SSH 终端归档（ssh.archive.get/now）").font(tokens::UI_12_STRONG).color(t.text1)),
+    );
+    if ssh_sessions.is_empty() {
+        left = left.child(history_note(
+            "history-ssh-empty".to_string(),
+            "当前没有 SSH 会话；归档读取仍可查看 Host 已存归档。".to_string(),
+            t.text3,
+            t,
+        ));
+    }
+    for (id, name) in &ssh_sessions {
+        let get_id = id.clone();
+        let now_id = id.clone();
+        left = left.child(
+            row()
+                .key(format!("history-ssh-{id}"))
+                .w_full()
+                .min_h(26.0)
+                .items_center()
+                .gap(4.0)
+                .child(
+                    text(format!("{name} · {id}"))
+                        .font(tokens::MONO_11)
+                        .color(t.text2)
+                        .grow(1.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(history_button(
+                    format!("history-archive-get-{id}"),
+                    "读归档",
+                    t,
+                    true,
+                    move |s: &mut State, _tx: &mut rune::Tx| {
+                        crate::history::archive_get(s, &get_id);
+                    },
+                ))
+                .child(history_button(
+                    format!("history-archive-now-{id}"),
+                    "立即归档",
+                    t,
+                    true,
+                    move |s: &mut State, _tx: &mut rune::Tx| {
+                        crate::history::archive_now(s, &now_id);
+                    },
+                )),
+        );
+    }
+    if let Some(error) = s.history.archive_error.as_ref() {
+        left = left.child(history_note("history-archive-error".to_string(), format!("归档读取失败：{error}"), t.danger, t));
+    }
+    if let Some(notice) = s.history.archive_now_notice.as_ref() {
+        left = left.child(history_note("history-archive-now-notice".to_string(), notice.clone(), t.text2, t));
+    }
+    if let Some(archive) = s.history.archive.as_ref() {
+        left = left.child(history_note(
+            "history-archive-note".to_string(),
+            format!(
+                "归档 {} · {}@{}:{} · 行 {} · 输入 {} · 创建 {}",
+                archive.session_id,
+                archive.user,
+                archive.host,
+                archive.port,
+                archive.lines.len(),
+                archive.input_count,
+                crate::history::format_time(archive.created_at)
+            ),
+            t.success_ink,
+            t,
+        ));
+    }
+    left = left.child(
+        row()
+            .key("history-debug-head")
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(text("Debug 只读引用（本窗口）").font(tokens::UI_12_STRONG).color(t.text1)),
+    );
+    left = left.child(history_note(
+        "history-debug-note".to_string(),
+        "归档只承诺持久引用；正文是否可读取决于 Host 快照。引用失效时保留 operationId/快照标识并显示正文不可用。".to_string(),
+        t.text3,
+        t,
+    ));
+    if references.is_empty() {
+        left = left.child(history_note(
+            "history-debug-empty".to_string(),
+            "尚无调试引用（Agent 未发起时为空；窗口不主动发起 debug.*）".to_string(),
+            t.text3,
+            t,
+        ));
+    }
+    for reference in references.iter().take(12) {
+        let status = crate::observe::reference_status_text(reference);
+        let label = format!(
+            "op={} · snap={} · {} · {}",
+            reference.operation_id.as_deref().unwrap_or("-"),
+            reference.snapshot_id.as_deref().unwrap_or("-"),
+            if reference.action.is_empty() { "-" } else { &reference.action },
+            status
+        );
+        left = left.child(history_note(
+            format!(
+                "history-ref-{}",
+                crate::observe::record_key_slug(&format!(
+                    "{}|{}",
+                    reference.operation_id.as_deref().unwrap_or("-"),
+                    reference.snapshot_id.as_deref().unwrap_or("-")
+                ))
+            ),
+            label,
+            if reference.body_available { t.success_ink } else { t.warn_ink },
+            t,
+        ));
+    }
+
+    let right = history_viewer(s, t);
+    col()
+        .key("history-dialog")
+        .absolute(210.0, 56.0)
+        .w(860.0)
+        .h(700.0)
+        .radius(20.0)
+        .fill(t.bg2)
+        .border(0.5, t.border3)
+        .box_shadow(Shadow { x: 0.0, y: 8.0, blur: 24.0, spread: 0.0, color: Color::srgba(0x00000059), inset: false })
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            row()
+                .key("history-head")
+                .w_full()
+                .h(30.0)
+                .items_center()
+                .gap(8.0)
+                .child(icons::icon(icons::HISTORY, 16.0, t.text2))
+                .child(text("历史与归档").font(tokens::UI_16_MED).color(t.text1))
+                .child(text(format!("项目：{project}")).font(tokens::UI_11).color(t.text3))
+                .child(el().grow(1.0))
+                .child(history_button("history-refresh", "刷新", t, true, |s: &mut State, _tx: &mut rune::Tx| {
+                    crate::history::refresh_sessions(s);
+                    crate::history::refresh_settings(s);
+                }))
+                .child(
+                    el()
+                        .key("history-close")
+                        .size(26.0, 26.0)
+                        .radius(6.0)
+                        .center()
+                        .hover_fill(t.hover)
+                        .focusable(true)
+                        .role("button")
+                        .label("关闭历史")
+                        .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::history::close(s))
+                        .child(icons::icon(icons::CLOSE, 13.0, t.text2)),
+                ),
+        )
+        .child(
+            row()
+                .key("history-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .child(left)
+                .child(right),
+        )
+        .child(
+            text("只读历史查看：不连接串口/探针/OpenOCD，不写日志文件；prune 仅在点击后经 Host 动作执行。")
+                .font(tokens::UI_11)
+                .color(t.text3),
+        )
+}
+
+fn history_viewer(s: &State, t: &tokens::Tokens) -> El {
+    let mut right = col()
+        .key("history-viewer")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(6.0);
+    let archive_session = s.history.archive_session.clone();
+    let selected = s.history.selected_session.clone();
+    let archive = s.history.archive.as_ref();
+    if let Some(archive) = archive {
+        right = right.child(
+            row()
+                .key("history-archive-head")
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(format!(
+                        "SSH 归档 · {} · {}@{}:{} · {}×{}",
+                        archive.name,
+                        archive.user,
+                        archive.host,
+                        archive.port,
+                        archive.cols,
+                        archive.rows
+                    ))
+                    .font(tokens::UI_12_STRONG)
+                    .color(t.text1)
+                    .grow(1.0)
+                    .max_lines(1)
+                    .truncate(),
+                )
+                .child(history_button(
+                    "history-archive-refresh",
+                    "重新读取",
+                    t,
+                    true,
+                    move |s: &mut State, _tx: &mut rune::Tx| {
+                        if let Some(id) = s.history.archive_session.clone() {
+                            crate::history::archive_get(s, &id);
+                        }
+                    },
+                )),
+        );
+        right = right.child(
+            history_note_text(
+                format!(
+                    "创建 {} · 关闭 {} · 行 {} · 输入事件 {} · 归档只保留引用，正文由 Host 归档决定",
+                    crate::history::format_time(archive.created_at),
+                    crate::history::format_time(archive.closed_at),
+                    archive.lines.len(),
+                    archive.input_count
+                ),
+                t.text3,
+                t,
+            )
+            .key("history-archive-meta"),
+        );
+        let mut lines = col().key("history-archive-lines").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
+        for (index, line) in archive.lines.iter().take(1200).enumerate() {
+            lines = lines.child(
+                text(line.clone())
+                    .key(format!("history-archive-line-{index}"))
+                    .font(tokens::MONO_11)
+                    .color(t.text1)
+                    .selectable(true),
+            );
+        }
+        if archive.lines.len() > 1200 {
+            lines = lines.child(
+                history_note_text(
+                    format!("仅显示前 1200 行（共 {} 行）", archive.lines.len()),
+                    t.text3,
+                    t,
+                )
+                .key("history-archive-more"),
+            );
+        }
+        return right.child(lines);
+    }
+    let Some(session_id) = selected else {
+        return right
+            .child(
+                history_note_text(
+                    if archive_session.is_some() {
+                        "正在读取 SSH 归档…".to_string()
+                    } else {
+                        "从左侧选择日志会话或 SSH 归档。打开查看器不触碰硬件。".to_string()
+                    },
+                    t.text3,
+                    t,
+                )
+                .key("history-viewer-empty"),
+            );
+    };
+    let name = s
+        .history
+        .selected_name
+        .clone()
+        .unwrap_or_else(|| session_id.clone());
+    let directory = s.history.selected_directory.clone();
+    let reread_id = session_id.clone();
+    let reread_dir = directory.clone().unwrap_or_default();
+    let reread_name = name.clone();
+    right = right.child(
+        row()
+            .key("history-log-head")
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(
+                text(format!("日志 · {name}"))
+                    .font(tokens::UI_12_STRONG)
+                    .color(t.text1)
+                    .grow(1.0)
+                    .max_lines(1),
+            )
+            .child(history_button(
+                "history-read-more",
+                "继续读取",
+                t,
+                !s.history.eof && !s.history.read_pending,
+                |s: &mut State, _tx: &mut rune::Tx| crate::history::read_more(s),
+            ))
+            .child(history_button(
+                "history-reread",
+                "从头读取",
+                t,
+                !s.history.read_pending,
+                move |s: &mut State, _tx: &mut rune::Tx| {
+                    crate::history::read_session(s, &reread_id, &reread_dir, &reread_name);
+                },
+            )),
+    );
+    right = right.child(
+        history_note_text(
+            format!(
+                "已读 {} 行 · offset {} · eof={} · badLines={}{}",
+                s.history.lines.len(),
+                s.history.next_offset,
+                s.history.eof,
+                s.history.bad_lines,
+                if s.history.read_pending { " · 读取中…" } else { "" }
+            ),
+            t.text3,
+            t,
+        )
+        .key("history-log-meta"),
+    );
+    if let Some(error) = s.history.read_error.as_ref() {
+        right = right.child(
+            history_note_text(format!("读取失败：{error}"), t.danger, t)
+                .key("history-log-error"),
+        );
+    }
+    if s.history.lines.is_empty() {
+        right = right.child(
+            history_note_text(
+                if s.history.read_pending {
+                    "读取日志页…".to_string()
+                } else {
+                    "该页没有可显示的行。".to_string()
+                },
+                t.text3,
+                t,
+            )
+            .key("history-log-empty"),
+        );
+    }
+    let mut lines = col().key("history-log-lines").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
+    for (index, line) in s.history.lines.iter().take(1600).enumerate() {
+        let color = match line.s.as_str() {
+            "rx" => t.success_ink,
+            "tx" => t.accent_ink,
+            "flash" => t.warn_ink,
+            _ => t.text3,
+        };
+        let text_line = format!(
+            "[{}] {} {}",
+            crate::history::format_time(line.t),
+            line.s,
+            line.x.trim_end_matches('\n')
+        );
+        lines = lines.child(
+            text(text_line)
+                .key(format!("history-line-{index}"))
+                .font(tokens::MONO_11)
+                .color(color)
+                .max_lines(1)
+                .selectable(true),
+        );
+    }
+    if s.history.lines.len() > 1600 {
+        lines = lines.child(
+            history_note_text(
+                format!("仅显示前 1600 行（已读 {} 行）", s.history.lines.len()),
+                t.text3,
+                t,
+            )
+            .key("history-log-more"),
+        );
+    }
+    right.child(lines)
+}
 
 fn scrim(t: &tokens::Tokens) -> El {
     el()

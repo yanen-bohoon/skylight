@@ -18,6 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 /// B5：会话、串口（含烧录）、SSH 终端和只读配置查询。
+/// B6：壳专用 `devices.list`/`devices.state`（含 `recent`）与只读历史/归档
+/// （`logs.sessions/read/prune/settings`、`ssh.archive.get/now`）。
+/// 窗口不调用任何调试工具动作（`debug.*` 只由 Agent 经 `/mcp` 发起）。
 const ALLOWED_RPC_ACTIONS: &[&str] = &[
     "host.status",
     "sessions.list",
@@ -29,7 +32,13 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
         "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read", "serial.flash",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
+        "devices.list", "devices.state",
+        "logs.sessions", "logs.read", "logs.prune", "logs.settings",
+        "ssh.archive.get", "ssh.archive.now",
 ];
+
+/// B6：只读观测轮询间隔（与 Electron v1.3 `DEVICE_STATUS_POLL_MS` 同口径）。
+const DEVICE_POLL_MS: u64 = 2000;
 
 /// B5：`serial.flash` 的动作名（唯一调用点是 `flash_rpc`，带 `x-skylight-operation-id` 与取消重放）。
 const FLASH_ACTION: &str = "serial.flash";
@@ -54,6 +63,8 @@ pub struct SessionInfo {
     pub presence: String,
     pub active: bool,
     pub unread: bool,
+    /// B6：会话的 PnP 稳定标识（Host `sessions.list` 的 `stableId`），用于与会话端点线索匹配。
+    pub stable_id: String,
 }
 
 impl SessionInfo {
@@ -165,6 +176,16 @@ pub enum HostEvent {
     },
     /// B5：`serial.flash` 的结果（原始工具信封 `{ok,...}` 或传输错误）。
     Flash { request_id: u64, outcome: FlashRpcOutcome },
+    /// B6：`devices.list` 只读投影（壳专用；无任何调试动作调用）。
+    DeviceList { json: Json, at: f64 },
+    /// B6：某匹配设备的 `devices.state` 只读投影（含 `recent`）。
+    DeviceState { device_id: String, json: Json, at: f64 },
+    /// B6：单设备状态读取失败（保留上一拍数据并提示）。
+    DeviceStateError { device_id: String, message: String, at: f64 },
+    /// B6：设备列表轮询失败（保留上一拍数据并提示）。
+    DevicePollError { message: String, at: f64 },
+    /// B6：历史/归档只读请求的结果。
+    B6 { request_id: u64, outcome: B6Outcome },
     Error(String),
 }
 
@@ -193,6 +214,49 @@ pub enum FlashRpcOutcome {
     Transport(String),
 }
 
+/// B6：Host 信封 `{ok:false,error:{code,message}}` 或传输失败的结构化错误。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcFailure {
+    pub code: String,
+    pub message: String,
+    pub status: Option<u16>,
+    pub transport: bool,
+}
+
+/// B6：历史/归档只读请求种类（全部在动作白名单内，无写动作）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum B6Op {
+    LogsSessions { project_key: Option<String> },
+    LogsSettings,
+    LogsRead {
+        session_id: String,
+        directory_name: Option<String>,
+        offset_bytes: Option<u64>,
+        max_bytes: Option<u64>,
+        project_key: Option<String>,
+    },
+    LogsPrune {
+        project_key: Option<String>,
+        days: Option<u64>,
+        max_bytes: Option<u64>,
+        dry_run: bool,
+    },
+    SshArchiveGet { session_id: String },
+    SshArchiveNow { session_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct B6Request {
+    pub request_id: u64,
+    pub op: B6Op,
+}
+
+#[derive(Debug)]
+pub enum B6Outcome {
+    Value(Json),
+    Failure(RpcFailure),
+}
+
 /// B2/B5：会话控制与烧录命令。烧录走独立的单槽线程，不阻塞输入/会话命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostCommand {
@@ -204,6 +268,8 @@ pub(crate) enum HostCommand {
     Retry { session_id: String },
     Flash(FlashRequest),
     FlashCancel(u64),
+    /// B6：历史/归档只读请求（经独立单槽线程，不阻塞输入/会话命令）。
+    B6(B6Request),
 }
 
 #[derive(Clone, Debug)]
@@ -323,13 +389,24 @@ fn spawn_with_commands(
     commands: Option<Receiver<HostCommand>>,
 ) {
     let endpoint: SharedEndpoint = Arc::new(Mutex::new(None));
+    let shared_sessions: Arc<Mutex<Vec<SessionInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let worker_endpoint = Arc::clone(&endpoint);
+    let run_sessions = Arc::clone(&shared_sessions);
     let run_tx = tx.clone();
     let run_waker = waker.clone();
-    thread::spawn(move || run(source, run_tx, run_waker, worker_endpoint));
+    thread::spawn(move || run(source, run_tx, run_waker, worker_endpoint, run_sessions));
+    // B6：只读观测轮询线程（devices.list → 匹配会话的 devices.state），每 2s 一拍；
+    // 没有匹配设备时只发 devices.list，绝不调用任何调试工具动作。
+    let poll_endpoint = Arc::clone(&endpoint);
+    let poll_sessions = Arc::clone(&shared_sessions);
+    let poll_tx = tx.clone();
+    let poll_waker = waker.clone();
+    thread::spawn(move || device_poll_loop(poll_endpoint, poll_sessions, poll_tx, poll_waker));
     if let Some(receiver) = commands {
         let flash_control = Arc::new(FlashControl::new());
-        thread::spawn(move || run_commands(receiver, endpoint, tx, waker, flash_control));
+        thread::spawn(move || {
+            run_commands(receiver, endpoint, tx, waker, flash_control, shared_sessions)
+        });
     }
 }
 
@@ -339,6 +416,7 @@ fn run_commands(
     tx: SyncSender<HostEvent>,
     waker: Waker,
     flash_control: Arc<FlashControl>,
+    _shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
 ) {
     // Slow exec/wait must never hold up human input or Ctrl+C.
     let (slow, rx) = std::sync::mpsc::sync_channel::<(Endpoint,String,crate::ssh::Op)>(1);
@@ -355,6 +433,16 @@ fn run_commands(
             let outcome = flash_rpc(&ep, &request, &control);
             control.clear(request.request_id);
             send_main(&events, HostEvent::Flash { request_id: request.request_id, outcome });
+            wake();
+        });
+    }
+    // B6：历史/归档只读请求单独一条小队列线程，不阻塞会话命令与输入。
+    let (b6_tx, b6_rx) = std::sync::mpsc::sync_channel::<(Endpoint, B6Request)>(4);
+    {
+        let (events, wake) = (tx.clone(), waker.clone());
+        thread::spawn(move || while let Ok((ep, request)) = b6_rx.recv() {
+            let outcome = b6_rpc(&ep, &request);
+            send_main(&events, HostEvent::B6 { request_id: request.request_id, outcome });
             wake();
         });
     }
@@ -378,6 +466,41 @@ fn run_commands(
         }
         if let HostCommand::FlashCancel(request_id) = command {
             flash_control.cancel(request_id);
+            waker();
+            continue;
+        }
+        if let HostCommand::B6(request) = command {
+            let request_id = request.request_id;
+            match current {
+                Some(ep) => {
+                    if b6_tx.try_send((ep, request)).is_err() {
+                        send_main(
+                            &tx,
+                            HostEvent::B6 {
+                                request_id,
+                                outcome: B6Outcome::Failure(RpcFailure {
+                                    code: "window/busy".to_string(),
+                                    message: "历史请求队列已满".to_string(),
+                                    status: None,
+                                    transport: false,
+                                }),
+                            },
+                        );
+                    }
+                }
+                None => send_main(
+                    &tx,
+                    HostEvent::B6 {
+                        request_id,
+                        outcome: B6Outcome::Failure(RpcFailure {
+                            code: "host/not-ready".to_string(),
+                            message: "Host 尚未就绪".to_string(),
+                            status: None,
+                            transport: false,
+                        }),
+                    },
+                ),
+            }
             waker();
             continue;
         }
@@ -445,7 +568,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::Flash(..) | HostCommand::FlashCancel(..) => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::Flash(..) | HostCommand::FlashCancel(..) | HostCommand::B6(..) => unreachable!(),
         HostCommand::Activate(target) => {
             let params = match target {
                 Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
@@ -706,6 +829,7 @@ fn run(
     tx: SyncSender<HostEvent>,
     waker: Waker,
     shared_endpoint: SharedEndpoint,
+    shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
 ) {
     let mut last_error = String::new();
     let mut next_generation = 0u64;
@@ -761,6 +885,9 @@ fn run(
         }
         match fetch_sessions(&host, port, &discovered.token) {
             Ok(sessions) => {
+                if let Ok(mut guard) = shared_sessions.lock() {
+                    *guard = sessions.clone();
+                }
                 send_main(&tx, HostEvent::Sessions(sessions.clone()));
                 reconcile_subscriptions(
                     &mut subscriptions,
@@ -809,6 +936,9 @@ fn run(
                 }
                 match fetch_sessions(&host, port, &discovered.token) {
                     Ok(sessions) => {
+                        if let Ok(mut guard) = shared_sessions.lock() {
+                            *guard = sessions.clone();
+                        }
                         send_main(&tx, HostEvent::Sessions(sessions.clone()));
                         reconcile_subscriptions(
                             &mut subscriptions,
@@ -1390,6 +1520,7 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
             presence: row.get("presence").and_then(Json::as_str).unwrap_or("").to_string(),
             active: row.get("active").and_then(Json::as_bool).unwrap_or(false),
             unread: row.get("unread").and_then(Json::as_bool).unwrap_or(false),
+            stable_id: row.get("stableId").and_then(Json::as_str).unwrap_or("").to_string(),
         })
         .filter(|session| !session.id.is_empty())
         .collect())
@@ -1661,6 +1792,238 @@ fn rpc(host: &str, port: u16, token: &str, action: &str, params: &str) -> Result
 
 fn http_request(host: &str, port: u16, path: &str, token: Option<&str>, body: Option<&str>) -> Result<(u16, String), String> {
     http_request_with(host, port, "POST", path, token, body, Duration::from_secs(10))
+}
+
+// ────────────────────────────── B6：信封 RPC / 只读观测轮询 ──────────────────────────────
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+/// B6：`/rpc` 通用信封调用（只允许白名单动作，固定 `client.kind = "shell"`）。
+/// 与 `rpc` 的差异：保留 Host 的 `{ok:false,error:{code,message}}` 结构化错误，
+/// 供历史/归档查看器如实显示 `session/log-not-found`、`ssh/archive-not-found` 等错误码。
+fn rpc_envelope(
+    host: &str,
+    port: u16,
+    token: &str,
+    action: &str,
+    params: &str,
+    timeout: Duration,
+) -> Result<Json, RpcFailure> {
+    if !ALLOWED_RPC_ACTIONS.contains(&action) {
+        return Err(RpcFailure {
+            code: "guard/forbidden".to_string(),
+            message: format!("只读守卫：不允许的 Host 动作 {action}"),
+            status: None,
+            transport: false,
+        });
+    }
+    let body = format!(
+        "{{\"action\":\"{}\",\"params\":{},\"client\":{{\"kind\":\"shell\"}}}}",
+        action, params
+    );
+    let (status, text) = http_request_with(host, port, "POST", "/rpc", Some(token), Some(&body), timeout)
+        .map_err(|error| RpcFailure {
+            code: "host/transport".to_string(),
+            message: error,
+            status: None,
+            transport: true,
+        })?;
+    match parse_json(&text) {
+        Ok(value) => {
+            if status == 200 && value.get("ok").and_then(Json::as_bool) == Some(true) {
+                return Ok(value.get("value").cloned().unwrap_or(Json::Null));
+            }
+            if let Some(error) = value.get("error") {
+                let code = error
+                    .get("code")
+                    .and_then(Json::as_str)
+                    .unwrap_or("host/error")
+                    .to_string();
+                let message = error
+                    .get("message")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| text.chars().take(200).collect());
+                return Err(RpcFailure {
+                    code,
+                    message,
+                    status: Some(status),
+                    transport: false,
+                });
+            }
+            Err(RpcFailure {
+                code: if status == 200 { "host/error".to_string() } else { format!("http/{status}") },
+                message: text.chars().take(200).collect(),
+                status: Some(status),
+                transport: false,
+            })
+        }
+        Err(_) => Err(RpcFailure {
+            code: if status == 200 { "host/invalid-json".to_string() } else { format!("http/{status}") },
+            message: text.chars().take(200).collect(),
+            status: Some(status),
+            transport: false,
+        }),
+    }
+}
+
+fn b6_project_params(project_key: &Option<String>) -> String {
+    match project_key.as_deref().filter(|project| !project.is_empty()) {
+        Some(project) => format!("{{\"projectKey\":\"{}\"}}", json_escape(project)),
+        None => "{}".to_string(),
+    }
+}
+
+fn b6_read_params(
+    session_id: &str,
+    directory_name: Option<&str>,
+    offset_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    project_key: &Option<String>,
+) -> String {
+    let mut parts = vec![format!("\"sessionId\":\"{}\"", json_escape(session_id))];
+    if let Some(directory) = directory_name {
+        parts.push(format!("\"directoryName\":\"{}\"", json_escape(directory)));
+    }
+    if let Some(offset) = offset_bytes {
+        parts.push(format!("\"offsetBytes\":{offset}"));
+    }
+    if let Some(max_bytes) = max_bytes {
+        parts.push(format!("\"maxBytes\":{max_bytes}"));
+    }
+    // Host `logs.read` 的 `P_LOGS_READ` 表未列 projectKey，但处理器用 `projectKeyOf(ctx)`
+    // 从 `ctx.params.projectKey` 解析根作用域的项目；Host 不拒绝未知参数，这里如实附带。
+    if let Some(project) = project_key.as_deref().filter(|project| !project.is_empty()) {
+        parts.push(format!("\"projectKey\":\"{}\"", json_escape(project)));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+fn b6_prune_params(
+    project_key: &Option<String>,
+    days: Option<u64>,
+    max_bytes: Option<u64>,
+    dry_run: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(project) = project_key.as_deref().filter(|project| !project.is_empty()) {
+        parts.push(format!("\"projectKey\":\"{}\"", json_escape(project)));
+    }
+    if let Some(days) = days {
+        parts.push(format!("\"days\":{days}"));
+    }
+    if let Some(max_bytes) = max_bytes {
+        parts.push(format!("\"maxBytes\":{max_bytes}"));
+    }
+    parts.push(format!("\"dryRun\":{dry_run}"));
+    format!("{{{}}}", parts.join(","))
+}
+
+fn b6_rpc(ep: &Endpoint, request: &B6Request) -> B6Outcome {
+    let timeout = Duration::from_secs(20);
+    let (host, port, token) = (&ep.host, ep.port, &ep.token);
+    let result = match &request.op {
+        B6Op::LogsSessions { project_key } => {
+            let params = b6_project_params(project_key);
+            rpc_envelope(host, port, token, "logs.sessions", &params, timeout)
+        }
+        B6Op::LogsSettings => rpc_envelope(host, port, token, "logs.settings", "{}", timeout),
+        B6Op::LogsRead { session_id, directory_name, offset_bytes, max_bytes, project_key } => {
+            let params = b6_read_params(
+                session_id,
+                directory_name.as_deref(),
+                *offset_bytes,
+                *max_bytes,
+                project_key,
+            );
+            rpc_envelope(host, port, token, "logs.read", &params, timeout)
+        }
+        B6Op::LogsPrune { project_key, days, max_bytes, dry_run } => {
+            let params = b6_prune_params(project_key, *days, *max_bytes, *dry_run);
+            rpc_envelope(host, port, token, "logs.prune", &params, timeout)
+        }
+        B6Op::SshArchiveGet { session_id } => {
+            let params = format!("{{\"sessionId\":\"{}\"}}", json_escape(session_id));
+            rpc_envelope(host, port, token, "ssh.archive.get", &params, timeout)
+        }
+        B6Op::SshArchiveNow { session_id } => {
+            let params = format!("{{\"sessionId\":\"{}\"}}", json_escape(session_id));
+            rpc_envelope(host, port, token, "ssh.archive.now", &params, timeout)
+        }
+    };
+    match result {
+        Ok(value) => B6Outcome::Value(value),
+        Err(failure) => B6Outcome::Failure(failure),
+    }
+}
+
+/// B6：每拍 `devices.list` 一次，再对当前会话匹配到的设备各 `devices.state` 一次。
+/// 没有任何匹配设备时不会多发请求；全程只读，不触发调试会话/进程/硬件动作。
+fn device_poll_loop(
+    endpoint: SharedEndpoint,
+    shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
+    tx: SyncSender<HostEvent>,
+    waker: Waker,
+) {
+    let mut last_error = String::new();
+    loop {
+        let current = endpoint.lock().ok().and_then(|guard| guard.clone());
+        let Some(ep) = current else {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        let sessions = shared_sessions.lock().map(|guard| guard.clone()).unwrap_or_default();
+        let at = now_ms();
+        match rpc_envelope(&ep.host, ep.port, &ep.token, "devices.list", "{}", Duration::from_secs(10)) {
+            Ok(value) => {
+                last_error.clear();
+                let list = crate::observe::parse_device_list(&value);
+                let mut wanted: Vec<String> = Vec::new();
+                for session in sessions.iter().filter(|session| session.session_type == "serial") {
+                    if let Some(device) = crate::observe::device_for_session(&list, session) {
+                        if !wanted.contains(&device.device_id) {
+                            wanted.push(device.device_id.clone());
+                        }
+                    }
+                }
+                send_main(&tx, HostEvent::DeviceList { json: value, at });
+                for device_id in wanted {
+                    let params = format!("{{\"deviceId\":\"{}\"}}", json_escape(&device_id));
+                    let state_at = now_ms();
+                    match rpc_envelope(&ep.host, ep.port, &ep.token, "devices.state", &params, Duration::from_secs(10)) {
+                        Ok(json) => send_main(&tx, HostEvent::DeviceState { device_id, json, at: state_at }),
+                        Err(failure) => {
+                            let message = if failure.message.is_empty() {
+                                failure.code.clone()
+                            } else {
+                                format!("{}（{}）", failure.message, failure.code)
+                            };
+                            send_main(&tx, HostEvent::DeviceStateError { device_id, message, at: state_at });
+                        }
+                    }
+                }
+                (waker)();
+            }
+            Err(failure) => {
+                let message = if failure.message.is_empty() {
+                    failure.code.clone()
+                } else {
+                    format!("{}（{}）", failure.message, failure.code)
+                };
+                if message != last_error {
+                    last_error = message.clone();
+                    send_main(&tx, HostEvent::DevicePollError { message, at });
+                    (waker)();
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(DEVICE_POLL_MS));
+    }
 }
 
 enum FlashHttpError {
@@ -2052,7 +2415,7 @@ fn percent(text: &str) -> String {
     out
 }
 
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -2282,8 +2645,9 @@ impl Parser<'_> {
 mod readonly_guard {
     use super::ALLOWED_RPC_ACTIONS;
 
-    /// B5：会话、串口（含烧录）、SSH 动作的精确集合。
-    /// 未授权 SSH 动作与 host.shutdown/host.restart 仍禁止；改动这里必须重新评审。
+    /// B5/B6：会话、串口（含烧录）、SSH 动作、壳专用设备只读观测与历史/归档的精确集合。
+    /// 未授权 SSH 动作、`host.shutdown`/`host.restart` 与所有调试工具动作仍禁止；
+    /// 改动这里必须重新评审。
     const EXPECTED_RPC_ACTIONS: &[&str] = &[
         "host.status",
         "sessions.list",
@@ -2295,8 +2659,11 @@ mod readonly_guard {
         "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read", "serial.flash",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
+        "devices.list", "devices.state",
+        "logs.sessions", "logs.read", "logs.prune", "logs.settings",
+        "ssh.archive.get", "ssh.archive.now",
     ];
-    /// host_source.rs 里静态出现的 rpc 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
+    /// host_source.rs 里静态出现的 rpc / rpc_envelope 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
     const EXPECTED_CALL_SITES: &[&str] = &[
         "host.status",
         "sessions.list",
@@ -2307,10 +2674,14 @@ mod readonly_guard {
         "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
+        "devices.list", "devices.state",
+        "logs.sessions", "logs.read", "logs.prune", "logs.settings",
+        "ssh.archive.get", "ssh.archive.now",
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
     /// B5 起 `serial.flash` 经 `flash_rpc` 白名单放行，但只允许带 operationId 与取消重放。
+    /// B6 起调试五工具只允许 Agent 经 `/mcp` 发起：窗口侧生产代码不得出现任何 `debug.*` 动作名。
     const FORBIDDEN_TOKENS: &[&str] = &[
         "serial.close",
         "serial.reset",
@@ -2320,6 +2691,11 @@ mod readonly_guard {
         "host.restart",
         "ssh.guard.set",
         "ssh.close",
+        "debug.session",
+        "debug.inspect",
+        "debug.control",
+        "debug.trace",
+        "debug.experiment",
     ];
 
     /// 守卫只扫生产代码：`#[cfg(test)]` 之前的全文（守卫自己的字面量不参与）。
@@ -2431,11 +2807,20 @@ mod readonly_guard {
 
     /// 所有 `rpc(...)` 调用的第 4 个参数（动作名）。动态表达式记为 `<dynamic:…>`，测试按红处理。
     fn rpc_call_actions(source: &str) -> Vec<String> {
+        call_actions(source, "rpc(", 3, 4)
+    }
+
+    /// 所有 `rpc_envelope(...)` 调用的第 4 个参数（动作名）。
+    fn envelope_call_actions(source: &str) -> Vec<String> {
+        call_actions(source, "rpc_envelope(", 12, 13)
+    }
+
+    fn call_actions(source: &str, needle: &str, name_len: usize, args_start: usize) -> Vec<String> {
         let bytes = source.as_bytes();
         let mut actions = Vec::new();
         let mut from = 0usize;
-        while let Some(found) = find_from(bytes, b"rpc(", from) {
-            from = found + 4;
+        while let Some(found) = find_from(bytes, needle.as_bytes(), from) {
+            from = found + needle.len();
             // 注释里的 `rpc()` 不是调用（文档会提到它）。
             let line_start = source[..found].rfind('\n').map_or(0, |at| at + 1);
             if source[line_start..found].contains("//") {
@@ -2445,11 +2830,18 @@ mod readonly_guard {
             if before.ends_with("fn") {
                 continue; // 函数定义，不是调用
             }
-            if before.chars().last().is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
-                continue; // 更长标识符（如 myrpc()）
+            if before.chars().last().is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+                && found > 0
+                && {
+                    let prev = bytes[found - 1] as char;
+                    prev.is_alphanumeric() || prev == '_'
+                }
+            {
+                continue; // 更长标识符（如 myrpc()）；`match rpc(...)` 这种前面有空白的仍算调用
             }
-            let Some(close) = matching_paren(bytes, found + 3) else { continue };
-            let args = split_top_level(&source[found + 4..close]);
+            let open = found + name_len;
+            let Some(close) = matching_paren(bytes, open) else { continue };
+            let args = split_top_level(&source[found + args_start..close]);
             match args.get(3) {
                 Some(action) => {
                     let literals = string_literals(action);
@@ -2466,20 +2858,25 @@ mod readonly_guard {
     }
 
     #[test]
-    fn whitelist_is_exactly_b5_actions() {
+    fn whitelist_is_exactly_b6_actions() {
         assert_eq!(ALLOWED_RPC_ACTIONS, EXPECTED_RPC_ACTIONS, "动作白名单被改动：新增动作必须重新评审");
         assert!(ALLOWED_RPC_ACTIONS.contains(&super::FLASH_ACTION));
         assert_eq!(super::FLASH_ACTION, "serial.flash");
+        assert!(
+            ALLOWED_RPC_ACTIONS.iter().all(|action| !action.starts_with("debug.")),
+            "窗口侧白名单不得出现任何调试工具动作"
+        );
     }
 
     #[test]
-    fn rpc_call_sites_stay_in_b5_whitelist() {
+    fn rpc_call_sites_stay_in_b6_whitelist() {
         let mut actions = rpc_call_actions(production_source());
+        actions.extend(envelope_call_actions(production_source()));
         actions.sort();
         actions.dedup();
         let mut expected: Vec<String> = EXPECTED_CALL_SITES.iter().map(|action| action.to_string()).collect();
         expected.sort();
-        assert_eq!(actions, expected, "host_source.rs 的 rpc 调用出现白名单之外/无法静态判定的动作");
+        assert_eq!(actions, expected, "host_source.rs 的 rpc/rpc_envelope 调用出现白名单之外/无法静态判定的动作");
     }
 
     #[test]
@@ -2512,6 +2909,42 @@ mod readonly_guard {
         drop(listener);
         let error = super::rpc("127.0.0.1", port, "token", "serial.reset", "{}").unwrap_err();
         assert!(error.contains("只读守卫"), "写动作必须在发起连接前被拒绝，实际：{error}");
+    }
+
+    #[test]
+    fn rpc_envelope_rejects_debug_tool_action_before_network() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let error = super::rpc_envelope(
+            "127.0.0.1",
+            port,
+            "token",
+            "debug.session",
+            "{}",
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("只读守卫"), "调试动作必须在发起连接前被拒绝，实际：{}", error.message);
+        assert_eq!(error.code, "guard/forbidden");
+    }
+
+    #[test]
+    fn b6_param_builders_emit_expected_json() {
+        assert_eq!(super::b6_project_params(&Some("p".to_string())), r#"{"projectKey":"p"}"#);
+        assert_eq!(super::b6_project_params(&None), "{}");
+        assert_eq!(
+            super::b6_read_params("s1", Some("dir-1"), Some(100), Some(4096), &Some("p".to_string())),
+            r#"{"sessionId":"s1","directoryName":"dir-1","offsetBytes":100,"maxBytes":4096,"projectKey":"p"}"#
+        );
+        assert_eq!(
+            super::b6_read_params("s1", None, None, None, &None),
+            r#"{"sessionId":"s1"}"#
+        );
+        assert_eq!(
+            super::b6_prune_params(&Some("p".to_string()), None, None, true),
+            r#"{"projectKey":"p","dryRun":true}"#
+        );
     }
 }
 
@@ -2926,6 +3359,7 @@ mod r1_review_fixes {
             presence: "online".to_string(),
             active: false,
             unread: false,
+            stable_id: String::new(),
         }
     }
 

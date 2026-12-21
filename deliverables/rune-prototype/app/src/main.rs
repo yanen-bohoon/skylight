@@ -12,6 +12,8 @@
 
 mod display;
 mod flash;
+mod history;
+mod observe;
 mod serial;
 mod ssh;
 mod host_adapter;
@@ -144,6 +146,17 @@ struct State {
     host_dropped_lines: u64,
     /// 被丢弃的旧会话/旧代次/旧连接事件数（诊断用）。
     host_stale_discarded: u64,
+    /// B6：Debug 只读观测缓存（只消费 shell-only `devices.list`/`devices.state` 的 `recent`；
+    /// 窗口零 `debug.*`，场景展开只读本地缓存、不发请求）。
+    observe: observe::Store,
+    /// B6：每个会话当前展开的记录 key（本地 UI 状态；键为 sessionId；分栏各会话独立）。
+    observe_reading: std::collections::HashMap<String, String>,
+    /// B6：每个会话的记录面板是否展开（按需展开；纯本地切换，零请求）。
+    observe_open: std::collections::HashMap<String, bool>,
+    /// B6：历史/归档查看器状态。
+    history: history::HistoryState,
+    /// B6：历史/归档只读请求号。
+    b6_seq: u64,
 }
 
 /// 单个会话的日志视图状态（切换会话时与 State 的活动字段互换）。
@@ -289,6 +302,11 @@ impl Default for State {
             host_status: host_source::LogStatus::default(),
             host_dropped_lines: 0,
             host_stale_discarded: 0,
+            observe: observe::Store::default(),
+            observe_reading: std::collections::HashMap::new(),
+            observe_open: std::collections::HashMap::new(),
+            history: history::HistoryState::default(),
+            b6_seq: 0,
         }
     }
 }
@@ -768,6 +786,7 @@ mod tests {
             presence: "online".to_string(),
             active: false,
             unread: false,
+            stable_id: String::new(),
         }
     }
 

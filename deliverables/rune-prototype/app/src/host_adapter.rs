@@ -275,6 +275,7 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
         }
     }
     s.host_buffers.retain(|id, _| ids.contains(id));
+    s.observe_reading.retain(|id, _| ids.contains(id));
     s.host_action_error = None;
 
     let host_active = s
@@ -556,6 +557,23 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         }
         HostEvent::Flash { request_id, outcome } => {
             crate::flash::receive(s, request_id, outcome);
+        }
+        HostEvent::DeviceList { json, at } => {
+            crate::observe::apply_device_list(&mut s.observe, &json, &s.host_sessions, at);
+            let ids: Vec<String> = s.host_sessions.iter().map(|session| session.id.clone()).collect();
+            s.observe_reading.retain(|id, _| ids.contains(id));
+        }
+        HostEvent::DeviceState { device_id, json, at } => {
+            crate::observe::apply_device_state(&mut s.observe, &device_id, &json, at);
+        }
+        HostEvent::DeviceStateError { device_id, message, at } => {
+            crate::observe::apply_device_state_error(&mut s.observe, &device_id, message, at);
+        }
+        HostEvent::DevicePollError { message, at } => {
+            crate::observe::set_list_error(&mut s.observe, message, at);
+        }
+        HostEvent::B6 { request_id, outcome } => {
+            crate::history::apply_result(s, request_id, outcome);
         }
         HostEvent::Error(message) => {
             s.host_error = Some(message);
