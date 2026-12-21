@@ -390,7 +390,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'debug_control',
     description: 'Capture preflight/halt/read/resume budget. Changes need '
-      + 'requestId+grantRef; reset/step/bp/wp hw only; pure plan. Sample: '
+      + 'requestId+grantRef; reset/step/bp/wp hw only; pure plan. Example: '
       + 'debug_control({project:"d",action:"plan",sessionId:"s",generation:1}) → {ok,planId}.',
     inputSchema: withProject({
       type: 'object',

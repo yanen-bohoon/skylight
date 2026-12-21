@@ -1,0 +1,19 @@
+start_head=4c8b1901ff70fed09f0a4848490c0a5a2560bcd8
+main_head=0eedd6ab3f89f24b7ca24eb07ae5abf3ad91e35f
+main_branch=main
+main_status_lines=0
+changed_paths:
+deliverables/evidence/debug-preconditions/expert.mjs
+host/mcp-face.js
+test/mcp-face.test.mjs
+diff_stat:
+ deliverables/evidence/debug-preconditions/expert.mjs | 2 +-
+ host/mcp-face.js                                     | 2 +-
+ test/mcp-face.test.mjs                               | 2 +-
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+mcp_face_debug_control_description:
+393:      + 'requestId+grantRef; reset/step/bp/wp hw only; pure plan. Example: '
+tool_parameters_debug_control:
+76:    'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'planId', 'address',
+expert_expected_bytes:
+23:    if (name === 'budget.mjs' && JSON.parse(result.stdout).bytes !== 12287) process.exitCode = 1;

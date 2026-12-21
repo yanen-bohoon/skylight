@@ -20,6 +20,6 @@ try {
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);
     if (result.status !== 0) process.exitCode = 1;
-    if (name === 'budget.mjs' && JSON.parse(result.stdout).bytes !== 12286) process.exitCode = 1;
+    if (name === 'budget.mjs' && JSON.parse(result.stdout).bytes !== 12287) process.exitCode = 1;
   }
 } finally { rmSync(dir, { recursive: true, force: true }); }

@@ -1,0 +1,27 @@
+全量 npm test 对红（Windows / Node v24.15.0 / DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST）
+main  2024 tests / 2015 pass / 3 fail / 6 skip（沿用 main 0eedd6a 基线日志）
+branch 2028 tests / 2019 pass / 3 fail / 6 skip（修复后全量复跑）
+
+新增红（仅 branch）：0
+仅 main 红：0
+共同红 3 项：
+  - 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary => 未分批 test/encoding.test.mjs 的 git check-attr 报 ENAMETOOLONG（既有稳定红；分批 encoding.mjs 6/6）
+  - composition: every registered action reaches a real dependency (no *-unavailable) => host-composition.test.mjs:221 断言 false !== true（缺 projectKey，既有稳定红）
+  - serial_session open forwards presence options and permits an intermittent open without portPath => intermittent-tools.test.mjs:110 实参多出 agent/scope（既有稳定红）
+
+跳过项：共同 6，仅 branch 0，仅 main 0
+  - audit: file is 0600 # POSIX file mode only: Windows stat reports 666 and chmod only toggles the read-only bit; owner-only access there comes from writeFileAtomically(mode 0600) + the user profile ACL
+  - B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包 # 当前环境不强制 POSIX 文件权限（可能以 root 运行）
+  - @real-device serial round trip writes and reads back over 60s # no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)
+  - @real-device slow open over 15s is a hint, not a failure # no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)
+  - @real-ssh ssh exec returns real stdout and exitCode # no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)
+  - @real-ssh an agent command matching a guard rule is blocked and audited # no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)
+
+分支仍比 main 多 4 项测试，全部通过：
+  - S7 cleanup grant: persisted wide impact [all]/[capture,control] rejected at use; zero commands after main grant expiry
+  - cleanup grant scope: normalized actions exactly [cleanup] and impact exactly [control]
+  - debug.approval rejects wide cleanup grants at issuance; other grants keep generic impact semantics
+  - debug.approval usable grants exclude legacy multi-action cleanup records; raw record stays revocable and audited
+
+首轮复跑曾出现 real Electron userData 迁移用例单次红（newreds-npm-test-run1.txt）；单文件隔离复测 3/3 通过（newreds-real-electron-retest.txt），第二轮全量 2028/2019/3/6，已按环境波动归类，不列为新增稳定红。
+结论：新增红 0；合并树仅保留 main 同名的 3 项共同既有红，跳过 6 项一致。

@@ -73,7 +73,7 @@ const TOOL_PARAMETERS = {
   debug_inspect: ['project', 'action', 'snapshotId', 'sessionId', 'generation', 'live', 'grantRef', 'items'],
   debug_control: [
     'project', 'action', 'requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include',
-    'resume', 'grantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'planId', 'address',
+    'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'planId', 'address',
     'length', 'width', 'kind', 'type', 'resetType', 'level', 'access', 'handle',
   ],
   debug_trace: [

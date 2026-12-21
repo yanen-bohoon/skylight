@@ -8,6 +8,9 @@
 本轮未 push、未 `git merge --ff-only` 到 main、未打包/安装/替换、未接真实硬件/OpenOCD/
 串口/SSH、未跑 Rust 构建、未改 rune-recon 或其他工作区、未修改复核员报告/证据。
 
+2026-12-21 补充：前文记录的 2 项新增红已在文末「新增红修复（newreds）」中修复；
+修复后合并树全量为 2028 tests / 2019 pass / 3 fail / 6 skip，新增红 0。
+
 ## 合并
 
 - main 基点：`0eedd6ab3f89f24b7ca24eb07ae5abf3ad91e35f`
@@ -140,3 +143,54 @@ extra=0、`allCovered=true`；原断言 6/6 通过。SHA256 清单 41/41 全部�
 真机、强杀断电、多进程竞争、窗口审批交互（留 Rune）均未验；本轮未接真实硬件/OpenOCD/
 串口/SSH，未打包/安装/替换，未做性能实验，未跑 Rust 构建。新增 2 项红需先由协调者/
 复核员决定契约或工具面处理方案并补定点复核，之后再评估 ff 合入 main。
+
+## 新增红修复（newreds）
+
+起点 `4c8b1901ff70fed09f0a4848490c0a5a2560bcd8`（工作区干净），main 仍为
+`0eedd6ab3f89f24b7ca24eb07ae5abf3ad91e35f`（未移动）。本轮只对已评审契约做测试对齐，
+不新增/删除工具或权限：
+
+1. `host/mcp-face.js` 的 `debug_control` 描述把 `Sample:` 改回 `Example:`，保留 `6adbf82`
+   缩短后的其余文字；17 工具序列化由 12,286 变为 **12,287 / 12,288 B**（余 1 B），
+   未改其它工具描述或 schema。
+2. `test/mcp-face.test.mjs` 的 `TOOL_PARAMETERS.debug_control` 按 `host/mcp-face.js`
+   当前已评审属性顺序补入 `cleanupGrantRef`（`grantRef` 之后），`required` 与 enums 不变，
+   未加其它属性或工具；这是对 `6adbf82` 已评审契约的测试对齐。
+3. `deliverables/evidence/debug-preconditions/expert.mjs` 仅把内置预算期待值 12,286
+   更新为 12,287（无逻辑改动），与新的固定 17 工具字节一致；check/red/expert 场景未改。
+
+验证环境与上轮相同：Windows / Node v24.15.0 / `DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST`。
+证据均在 `deliverables/evidence/debug-preconditions/merge-verify/`，前缀 `newreds-`。
+
+- `node --test --test-isolation=none test/mcp-face.test.mjs`：30/30 通过
+  （`newreds-mcp-face.txt`）。
+- 全量 `npm test` 复跑：main 基线 2024 tests / 2015 pass / 3 fail / 6 skip（沿用同一
+  `0eedd6a` 日志），合并树 2028 tests / **2019 pass / 3 fail / 6 skip**；共同既有红仍为
+  `encoding` 未分批 ENAMETOOLONG、`host-composition` 缺 `projectKey`、`intermittent-tools`
+  多 `agent/scope`，**新增红 0**，跳过 6 项一致（`newreds-compare.txt` /
+  `newreds-npm-test.txt`）。首轮复跑曾出现 `real Electron: 目标已被 Electron 预建成纯缓存
+  空壳时仍迁移旧 userData` 单次红（`newreds-npm-test-run1.txt`），单文件隔离复测 3/3 通过
+  （`newreds-real-electron-retest.txt`），第二轮全量恢复 2019 过，按真实 Electron 环境波动
+  归类，不列为新增红。
+- 12KB 预算：17 工具 **12,287 / 12,288 B**，余 1 B（`newreds-budget.txt`）。
+- 架构含变异 62/62（`newreds-arch.txt`）；定向 debug 9 文件 121 项：120 过 / 0 失败 /
+  1 跳过（Windows POSIX 0600）（`newreds-targeted.txt`）。
+- `check` 退出 0（20 s），`red` 6 项变异全部红（8 s），`expert` 2+1 且 17 工具 12,287 B
+  （`newreds-check.txt` / `newreds-red.txt` / `newreds-expert.txt`）。
+- `encoding.mjs` 6/6；编码文件集覆盖证明 `trackedCount=2922`、37 批（36×80 + 42）、
+  missing=0、extra=0、顺序一致、`allCovered=true`（`newreds-encoding.txt` /
+  `newreds-encoding-coverage.txt`）。
+- SHA256 清单更新为 **57 项**，纳入本轮 `host/mcp-face.js`、`test/mcp-face.test.mjs`、
+  `expert.mjs`、本报告与稳定的 `newreds-*` 证据；`sha256sum -c` 57/57 OK
+  （`newreds-sha256.txt`）。`newreds-encoding.txt`、`newreds-encoding-coverage.txt`、
+  `newreds-rereview3-independent.txt`、`newreds-rereview3-adapted.txt` 与
+  `newreds-sha256.txt` 为运行后生成或自引用输出，不列入清单。
+- `rereview3-independent` 原件的清单预检要求每条同时等于冻结 `d94a549` blob 与本轮工作
+  副本；本轮 `host/mcp-face.js`、`expert.mjs` 已改动且新增文件不在 `d94a549`，原件按预期在
+  清单预检失败（`newreds-rereview3-independent.txt`），未改复核员文件。适配副本仅把清单
+  预检改为工作副本核对，跨版本场景与断言保持原件不变，退出 0
+  （`newreds-rereview3-adapted.txt` / `newreds-rereview3-adapted.mjs`），确认本轮改动未影响
+  旧版混合授权拒绝、清理撤权边界、撤销审计与普通授权路径。
+- 结论：新增红 0，仅剩 main 同名的 3 项既有红与 6 项一致跳过；满足申请 ff 的条件，但本轮
+  未执行 ff/push，等待 owner 授权。最终 HEAD 为本轮修复与验收提交，提交后工作区干净。
+
