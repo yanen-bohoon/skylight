@@ -1,0 +1,14 @@
+{
+    "ok":  true,
+    "target":  "D:\\rune-r4-install\\明窗 安装验证",
+    "removed":  true,
+    "shortcutsRemoved":  [
+                             "D:\\rune-r4-install\\desktop\\明窗.lnk",
+                             "D:\\rune-r4-install\\startmenu\\明窗.lnk"
+                         ],
+    "shortcutsAlreadyMissing":  [
+
+                                ],
+    "backup":  null,
+    "backupPurged":  false
+}

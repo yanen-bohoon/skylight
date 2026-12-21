@@ -1,0 +1,329 @@
+{
+  "round": 2,
+  "startedAt": 1797858397215,
+  "home": "D:\\rune-b6\\run-r2-2026-12-21T13-06-37-207Z",
+  "checks": [
+    {
+      "name": "sessions.activate A ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "agent idle round2: zero debug calls/session/adapter",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 open A ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 capture A ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 halt 0 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 resume 0 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 halt 1 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 resume 1 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 halt 2 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 resume 2 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 halt 3 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 resume 3 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 halt 4 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 resume 4 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 halt 5 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 resume 5 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 halt 6 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 resume 6 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 halt 7 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 resume 7 ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 close A ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "cross16: capture slid out of Host 16-op window",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "cross16: Host reports truncated window",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "cross16: snapshot still readable before expiry",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 open B ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 capture B ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 close B ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "dual-pane: window still zero debug calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "cross16: Host snapshot body expired after deadline",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "cross16: expired window still zero debug calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 history: log viewer opened",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "round2 history: zero hardware requests",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "guard: window zero debug.* shell calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "guard: window zero hardware shell calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "window script driven all taps",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "Rune logs no fatal error",
+      "ok": true,
+      "details": null
+    }
+  ],
+  "screenshots": {},
+  "actions": {
+    "total": 216,
+    "byEntry": {
+      "rpc": 26,
+      "shell": 166,
+      "debug": 24
+    },
+    "names": [
+      "debug.control",
+      "debug.inspect",
+      "debug.session",
+      "devices.list",
+      "devices.state",
+      "host.status",
+      "logs.read",
+      "logs.sessions",
+      "logs.settings",
+      "sessions.activate",
+      "sessions.list"
+    ],
+    "shellDebug": [],
+    "shellHardware": []
+  },
+  "mcp": {},
+  "host": {},
+  "rune": {
+    "pid": 34680,
+    "script": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round2\\round2-window.json",
+    "exited": true,
+    "scriptDone": true,
+    "out": "rune-script-window main\nrune-script-done 113.08 113.113\n",
+    "err": "rune: GPU \"AMD Radeon R5 430\" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display\nrune: first frame took 537 ms (setup 94 ms, init 2 ms, first view 95 ms, window and GPU 345 ms); the slowest is the first `view`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)\nFIRST_SCREEN_MS=1079\n"
+  },
+  "fixturePid": 21308,
+  "fixture": {
+    "pid": 21308,
+    "url": "http://127.0.0.1:52916",
+    "token": "q9sKR39cHY_BX94wxXB0Wu84W4z-Cv8QnMB7ZuTwnGQ",
+    "controlUrl": "http://127.0.0.1:52917",
+    "home": "D:\\rune-b6\\run-r2-2026-12-21T13-06-37-207Z",
+    "project": "rune-b6",
+    "mac": "CC:68:C7:8D:B4:0C",
+    "macB": "D4:11:22:33:44:55",
+    "deviceA": "esp32s3:CC:68:C7:8D:B4:0C",
+    "deviceB": "esp32s3:D4:11:22:33:44:55",
+    "probeA": "usb-jtag:CC:68:C7:8D:B4:0C",
+    "probeB": "usb-jtag:D4:11:22:33:44:55",
+    "grantA": "g-b6-a",
+    "grantB": "g-b6-b",
+    "sessionA": "serial-log-1",
+    "sessionB": "serial-log-2",
+    "sshSessionId": "ssh-fixture-1",
+    "startedAt": 1797858399203
+  },
+  "scenarios": {
+    "agentIdle": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round2\\agent-idle.png",
+      "debugCalls": 0,
+      "adapterSpawns": 0,
+      "debugSessions": 0
+    },
+    "dualPane": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round2\\dual-pane.png",
+      "windowDebugCalls": 23,
+      "windowActions": [
+        "devices.list",
+        "devices.state"
+      ]
+    },
+    "cross16Expired": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round2\\cross16-expired.png",
+      "windowDebugCalls": 23
+    },
+    "historyLog": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round2\\history-log.png",
+      "windowActions": [
+        "devices.list",
+        "devices.state"
+      ]
+    },
+    "historyArchive": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round2\\history-archive.png",
+      "windowActions": [
+        "devices.list",
+        "devices.state"
+      ],
+      "viewerActions": [
+        "devices.list",
+        "devices.state",
+        "host.status",
+        "logs.read",
+        "logs.sessions",
+        "logs.settings",
+        "sessions.list"
+      ],
+      "hardwareActions": []
+    }
+  },
+  "cross16": {
+    "captureOperationId": "b6-r2-capture-a",
+    "snapshotId": "snap-1",
+    "captureObservedAt": 1797857865302,
+    "captureExpiresAt": 1797858465300,
+    "operations": [],
+    "operationsTotal": 19,
+    "operationsReturned": 16,
+    "operationsTruncated": true,
+    "captureStillListed": false,
+    "inspectBeforeExpiryOk": true,
+    "inspectAfterExpiry": {
+      "ok": false,
+      "error": {
+        "code": "expired",
+        "message": "快照已过期",
+        "stage": "validate",
+        "executed": false,
+        "retryable": false,
+        "details": {
+          "reason": "snapshot-expired",
+          "snapshotId": "snap-1"
+        }
+      }
+    },
+    "references": {
+      "feedbackExpired": false,
+      "snapshotState": "none"
+    }
+  },
+  "zeroDebugAudit": {
+    "shellActions": [
+      "devices.list",
+      "devices.state"
+    ],
+    "shellDebugCalls": [],
+    "hardwareShellCalls": [],
+    "debugEntryCalls": 24,
+    "adapterSpawns": 2
+  },
+  "ok": true,
+  "finishedAt": 1797858518344,
+  "durationMs": 121129
+}

@@ -1,0 +1,5 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: first frame took 570 ms (setup 323 ms, init 2 ms, first view 56 ms, window and GPU 190 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+FIRST_SCREEN_MS=847
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-sidebar/#0/ssh-form-card/#2/ssh-profile (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/#1/#3/ssh-input (debug builds only; RUNE_A11Y_WARN=0 silences)

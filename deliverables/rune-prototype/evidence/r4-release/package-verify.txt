@@ -1,0 +1,28 @@
+packageRoot: /mnt/d/rune-b7-release/明窗 0.4.0 正式包
+totalFilesOnDisk: 1046 manifest.fileCount: 1045 match: True
+totalBytes: 182221341
+exeSha256: 6c09a435a62ffd21ed65707a008a9aa5904b0436785672be747f786ffcf22c3d
+exeSha256MatchesBuild: True
+sourceHead: 51ae34d21c1557608aa0b7366ae2147f838517ad sourceDirty: False
+nodeVersion: v24.15.0 nodeExeSha256: 3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5 nodeLicenseSha256: 8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c
+VERSION: {'product': 'Skylight', 'version': '0.4.0', 'sourceHead': '51ae34d21c1557608aa0b7366ae2147f838517ad', 'sourceDirty': 'False', 'builtAt': '2026-12-21T20:56:15.9619672+08:00', 'nodeVersion': 'v24.15.0', 'nodeExeSha256': '3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5', 'nodeLicenseSha256': '8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c'}
+package.json version: 0.4.0 main: app/main.mjs productName: Skylight
+manifestHashMismatches: 0
+forbidden: payload/shell False
+forbidden: payload/client.js False
+forbidden: payload/client-src False
+forbidden: payload/node_modules/electron False
+forbidden: payload/node_modules/electron-builder False
+forbidden: payload/scripts/build-client.mjs False
+electronExeCount: 0
+marker设置已保存: True
+marker只读观测记录: True
+marker正在退出: True
+oldTitleSkylightPrototype: 0 newTitleCount: 1
+targetReleaseExeMatches: True
+runtimeLICENSEExists: True nodeExists: True
+exists payload/app/main.mjs True
+exists payload/host/actions.js True
+exists payload/mcp/proxy.mjs True
+exists payload/scripts/serial-cli.mjs True
+productionTopLevel: 19

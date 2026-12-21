@@ -1,0 +1,7 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: first frame took 547 ms (setup 189 ms, init 1 ms, first view 141 ms, window and GPU 216 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+FIRST_SCREEN_MS=559
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/flash-scrim/flash-sheet/flash-panel/flash-form/flash-firmware (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/flash-scrim/flash-sheet/flash-panel/flash-form/flash-offset (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/flash-scrim/flash-sheet/flash-panel/flash-form/flash-chip (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/flash-scrim/flash-sheet/flash-panel/flash-form/flash-baud (debug builds only; RUNE_A11Y_WARN=0 silences)

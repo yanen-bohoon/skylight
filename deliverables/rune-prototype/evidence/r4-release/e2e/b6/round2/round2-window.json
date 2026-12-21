@@ -1,0 +1,60 @@
+[
+  {
+    "t": 5,
+    "type": "tap",
+    "key": "b6-chip-serial-log-1",
+    "wait_s": 0.6
+  },
+  {
+    "t": 9,
+    "type": "tap",
+    "key": "b6-rec-serial-log-1-op-b6-r2-capture-a",
+    "wait_s": 0.6
+  },
+  {
+    "t": 16,
+    "type": "tap",
+    "key": "layout-toggle",
+    "wait_s": 0.5
+  },
+  {
+    "t": 33,
+    "type": "tap",
+    "key": "tab-serial-log-2",
+    "wait_s": 0.5
+  },
+  {
+    "t": 34,
+    "type": "tap",
+    "key": "b6-chip-serial-log-2",
+    "wait_s": 0.5
+  },
+  {
+    "t": 38,
+    "type": "tap",
+    "key": "b6-rec-serial-log-2-op-b6-r2-capture-b",
+    "wait_s": 0.5
+  },
+  {
+    "t": 76,
+    "type": "tap",
+    "key": "tree-history",
+    "wait_s": 0.6
+  },
+  {
+    "t": 79,
+    "type": "tap",
+    "key": "history-session-serial-log-2",
+    "wait_s": 0.6
+  },
+  {
+    "t": 105,
+    "type": "tap",
+    "key": "shutdown-quit"
+  },
+  {
+    "t": 113,
+    "type": "tap",
+    "key": "shutdown-p12-exit"
+  }
+]

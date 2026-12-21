@@ -1,0 +1,7 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: first frame took 397 ms (setup 190 ms, init 1 ms, first view 44 ms, window and GPU 162 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+FIRST_SCREEN_MS=594
+rune: unkeyed sibling shift under "rune-frame/window/body/sh-sidebar/#0/new-session-card/new-session-body" (1 -> 5 unkeyed children; reused "rune-frame/window/body/sh-sidebar/#0/new-session-card/new-session-body/#0"): inserting or removing ahead of unkeyed siblings reassigns their identity; give dynamic siblings .key(...) (debug builds only)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-sidebar/#0/new-session-card/new-session-body/#1/#1/new-session-name (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-sidebar/#0/new-session-card/new-session-body/#2/#1/new-session-port (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-sidebar/#0/new-session-card/new-session-body/#4/#1/new-session-baud (debug builds only; RUNE_A11Y_WARN=0 silences)
