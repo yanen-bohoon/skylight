@@ -1,12 +1,15 @@
 # U-Rune 替代前端 · 差距清单与分批实施报告
 
-> 日期：2026-12-19 起；B7 更新 2026-12-21　分支：`rune-recon`　角色：集成/实施准备（单 worker）
+> 日期：2026-12-19 起；B8 更新 2026-12-21　分支：`rune-recon`　角色：集成/实施准备（单 worker）
 > 基线：`main` = `73120cf4386108dd919562fcb21afcdbd33b5a5f`；开工 HEAD = `fa2b64e264dae52a4a95828eab5ffb335463ac2c`；
 > `git merge-base main HEAD` = `73120cf`（`main` 是直系祖先，`main..HEAD` 共 15 个提交）。
 > B6 同步：main 已推进到 `0eedd6a`（v1.3 Debug 只读观测契约冻结），merge commit `e462542` 已并入本分支；
 > B6 代码与证据在该合并树上验证。
 > B7 同步：main 已推进到 `1ba8fb3`（调试 A 终验合入），merge commit `bb6937e` 已并入本分支；
 > B7 代码、包与证据在该合并树上生成（B7 证据按 §6.6 只留分支）。
+> B8 同步：main 仍为 `1ba8fb3`（`git merge-base main HEAD` = `1ba8fb3`，main 为直系祖先）；
+> B8 在 `rune-recon` `875ce8f` 上完成全量对红、九项隔离 E2E 与正式包隔离安装复核（证据 `evidence/b8/`），
+> 未合 main、未 push、未覆盖本机现有安装、未接真实硬件；合入/推送待 Owner 授权。
 > 任务更正：Owner 2026-12-19 明确“**合入 = 正式替代当前前端**”，撤销“保留默认前端、只并入独立原型”的上一版约束。
 
 ## 0. 结论（先看这里）
@@ -15,13 +18,17 @@
    只调用 `host.status` / `sessions.list`，只订阅首个串口会话的日志流；串口发送、SSH、烧录、Debug 只读、
    历史回看、多会话分栏/切换/恢复、完整终端均**未实现**（多处按钮明确禁用并标注“原型未实现”）。
    上述能力已由 B1–B6 分批补齐并做隔离验证，详见 §6.1。
-2. 到 B7 完成时，前端九项能力、正式构建/安装/卸载/回滚与入口切换均已有实现与隔离验证；剩余
-   **B8 全量回归与替代验收**（含 v1.3 冻结 Host 的新树全量复核）。真实硬件/真实 SSH 仍按原授权边界未验。
+2. **B8 已完成（2026-12-21）**：最终树（`875ce8f`，含 v1.3 冻结 Host）全量 `npm test`
+   **2039 tests / 2029 pass / 4 fail / 6 skipped**，无新增稳定红（4 红 = 2 条两树共同既有红 +
+   2 条全量连跑负载波动，单跑均绿）；Rust **74/74**、release 构建通过、编码+架构守卫 **37/37**、
+   12KB 工具预算 **12,287/12,288 B**；九项隔离 E2E 全部通过；正式包隔离安装/卸载/回滚 **87/87**。
+   证据 `evidence/b8/`。真实硬件/真实 SSH/真实 Agent CLI 仍按原授权边界未验（§7）；
+   **合 main、推送、覆盖本机现有安装待 Owner 授权**。
 3. **B7 已切换入口与打包**：`package.json` 的 `main`/`start`/`files` 不再指向 Electron 壳，Host
    入口不再静态 import `shell/`；正式包（便携目录 + 安装/卸载/回滚脚本）不再包含
    `shell/`、`client.js`、`client-src/` 或 Electron。旧 Electron 源码仍留在仓库供既有契约测试与
    归档，但不在正常启动/分发路径上。
-4. **B0–B7 已完成并提交**：B0 为基线证据/差距清单/计划；B1 为生产 Host 生命周期 + 随包官方 Node LTS
+4. **B0–B8 已完成并提交**：B0 为基线证据/差距清单/计划；B1 为生产 Host 生命周期 + 随包官方 Node LTS
    运行时适配（§6.1、§6.5）。B1 验证含：隔离发布目录、PATH 无系统 Node、中文与空格路径、Host 单实例与重连、
    MCP stdio（initialize/tools/list/serial_status）、CLI `status`、原生模块 ABI（serialport/koffi/ssh2）、
    缺运行时明确报错。B2 为多会话模型/标签/分栏/切换/恢复（§3 B2、§6.1）：隔离假 Host 下真实 Rune 窗口
@@ -35,11 +42,14 @@
    `cargo test` 74/74、构建通过、编码+架构守卫 37/37，证据 `evidence/b6/`。
    **B7** 完成入口切换与正式包：`package.json` 去掉 Electron 启动/分发路径、Host 去静态壳依赖、随包
    Node LTS + 生产依赖 + 原生件，便携包 + 安装/卸载/回滚脚本在隔离目录验证；`cargo test` 74/74、
-   release 构建、守卫 37/37、B7 定向 Node 测试 157/157，E2E 87/87，证据 `evidence/b7/`。下一批为
-   B8（全量回归与替代验收）。
-5. 最终替代验收**必须在含 `devicebar-electron` v1.3 只读投影冻结的新树上复核**；B6 已并入专家要求
+   release 构建、守卫 37/37、B7 定向 Node 测试 157/157，E2E 87/87，证据 `evidence/b7/`。
+   **B8** 完成全量回归与替代验收：main vs 最终树逐名对红（2039/2029/4/6，无新增稳定红）、
+   Rust 74/74、守卫 37/37、12KB 12,287/12,288 B、九项隔离 E2E、正式包隔离安装/卸载/回滚 87/87；
+   证据 `evidence/b8/`；合 main/推送/覆盖本机安装待 Owner 授权。
+5. 最终替代验收**已在含 `devicebar-electron` v1.3 只读投影冻结的新树上复核完成**（B8，最终树 `875ce8f`）；
+   B6 已并入专家要求
    （四场景、跨 16 条窗口级验证、归档引用语义、隔离 Host + 模拟探针、不得用 Electron 通过代替 Rune 验收，§3 B6/§4）。
-   B6 已在 main `0eedd6a` 的合并树上用真实 Rune 窗口 + 真实 `/mcp` 通道验证；未用真实 Agent CLI，
+   B6 已在 main `0eedd6a` 的合并树上用真实 Rune 窗口 + 真实 `/mcp` 通道验证，B8 在 `875ce8f` 两轮复跑；未用真实 Agent CLI，
    驱动方式与宿主契约差异在 `evidence/b6/README.md` 如实列明。
    另按专家/协调者仓库瘦身口径，§6.6 列出拟随合入/不随合入清单：原始 evidence 与批量截图原图不随合入进 main，
    分支原件保留至归档验收；源码/脚本/文档/必要视觉基准不误排。
@@ -125,10 +135,11 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
 
 ### 1.5 12KB 工具描述守卫
 
-全量测试中 `mcp-face` / `driver-contract` 的 `tools/list ≤ 12KB` 断言通过。当前树直接量：
-`JSON.stringify(host/mcp-face.js TOOLS)` = **11,791 B / 12,288 B**（12 个工具，最长描述 887 字符）。
-任务卡提到的 `12,286/12,288` 未在本树复现（可能是另一种外层信封/序列化口径）；无论口径如何，
-当前断言均通过，合并树未破坏该守卫。建议后续统一记录口径，避免误读。
+B8 最终树实测（**17 个工具** = 12 基础 + 5 debug）：`JSON.stringify(host/mcp-face.js TOOLS)` =
+**12,287 B / 12,288 B**（最长描述 406 字符），`mcp-face` / `driver-contract` 的 `tools/list ≤ 12KB`
+断言通过，但**仅余 1 B**；证据 `evidence/b8/tool-budget.json`。B0 时点的 11,791 B 是 debug 工具
+合入前的 12 工具值；任务卡提到的 12,286 与现测 12,287 相差 1 B，属序列化/口径细节，不再追不同口径。
+该守卫目前极紧：任何工具描述增 1 字节即红（§5、§7）。
 
 ## 2. 替代目标与现状差距
 
@@ -136,7 +147,7 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
 
 | # | 验收面 | 现有 Rune 原型 | 现 Electron/Host 能力（需保留/对齐） | 差距 |
 |---|---|---|---|---|
-| A | 正常启动与正式构建/分发入口 | **B1 + B7**：Rune 正常入口（无环境开关/无 `--scene`）即 Host 模式；release 只认 `<安装目录>\runtime\node.exe` + `app\main.mjs`；正式包 + 安装/卸载/回滚已落地 | 旧 `npm start`=Electron 壳与 electron-builder 分发已移除；`npm start` 改为 `cargo run`（开发期直开 Rune） | ✅ B7 已完成隔离安装验证（§3 B7、`evidence/b7/`）；全量替代验收归 B8 |
+| A | 正常启动与正式构建/分发入口 | **B1 + B7 + B8**：Rune 正常入口（无环境开关/无 `--scene`）即 Host 模式；release 只认 `<安装目录>\runtime\node.exe` + `app\main.mjs`；正式包 + 安装/卸载/回滚已落地 | 旧 `npm start`=Electron 壳与 electron-builder 分发已移除；`npm start` 改为 `cargo run`（开发期直开 Rune） | ✅ B7 隔离安装 + B8 独立复跑 87/87（§3 B7/B8、`evidence/b7/`、`evidence/b8/`） |
 | B | Host 进程接入（启动/连接/项目会话/事件/关闭） | **B1**：正常入口自建/附着 Host；L1–L5 探测、单实例、接管死锁、`--shell=never`、`host.shutdown` 仅对自有 Host；隔离 `SKYLIGHT_SOURCE=host` 只作测试遗留 | Host 为独立 Node 进程；壳负责锁、发现、hello、spawn、接管、`host.shutdown`、单实例语义 | ✅ B1 已验：spawn/attach/close E2E、单实例 exit 2、重连；只读数据面，写动作/会话切换归 B2+ |
 | C | 项目与会话模型 | `sessions.list` → 单行侧栏；固定订阅**首个串口会话**；SSH 会话不可选 | 项目分组、`sessions.get/activate/rename/close/retry`、打开顺序、重试、归档 | ❌⛔ 只读列表 + 固定首会话 |
 | D | 会话分栏（多会话、切换、恢复） | 单 tab、单日志区；`select_host_session` 对其他会话直接拒绝；布局键禁用“原型未实现” | 多 tab、左右/上下分屏、激活切换、会话恢复、SSH/串口混合 | ❌⛔ 无多会话状态机/分栏 UI/恢复 |
@@ -144,13 +155,16 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
 | F | 串口：发送、输入、归属/仲裁 | 发送按钮 `disabled(true)` 且标“原型未实现”；无 `serial.open/write/read/snapshot/wait/raw.read`；无输入仲裁 | 41 动作中的 SERIAL 7 个；人类/agent 输入仲裁、归属、队列、raw、日志上限 | ❌⛔ 无写路径/仲裁/终端输入 |
 | G | SSH：手动输入、仲裁、守卫/黑名单 | 仅设置里出现“SSH 命令黑名单”文案与新会话 SSH 类型卡（禁用）；无 SSH 终端/协议 | SSH 8 动作、PTY、输入仲裁、命令守卫/黑名单、profile/托管密钥/host key | ❌⛔ 完全缺失（含完整终端仿真） |
 | H | 烧录：入口、进度、日志、有界输出 | `flashing` 是**静态夹具场景**（黄条/烧录行/发送禁用）；无 `serial.flash` 调用、无进度/输出 | `serial.flash`、烧录窗口挂起/恢复、进度事件、有界输出、设备丢失语义 | ❌⛔ 纯视觉 |
-| I | Agent Debug 只读观测（v1.3） | **B6**：消费 `devices.list`/`devices.state.recent` 与 `snapshotExcerpt`/`experimentExcerpt`；状态条/终端事件/可展开只读现场；窗口零 `debug.*`，展开只走设备只读轮询 | Host 壳专用 `devices.list`/`devices.state`（含 `recent`）；v1.3 `snapshotExcerpt`/`experimentExcerpt`（`0eedd6a` 冻结） | 🟡 B6 已完成隔离验证（§6.1、`evidence/b6/`）；未验真实硬件与最终 v1.3 新树，B8 复核 |
+| I | Agent Debug 只读观测（v1.3） | **B6**：消费 `devices.list`/`devices.state.recent` 与 `snapshotExcerpt`/`experimentExcerpt`；状态条/终端事件/可展开只读现场；窗口零 `debug.*`，展开只走设备只读轮询 | Host 壳专用 `devices.list`/`devices.state`（含 `recent`）；v1.3 `snapshotExcerpt`/`experimentExcerpt`（`0eedd6a` 冻结） | ✅ B6 + B8 两轮复核（19/19、36/36，窗口 `debug.*`=0）；真实硬件/真实 Agent CLI 未验（§7） |
 | J | 历史回看（旧会话/旧现场） | **B6**：`logs.sessions/read/prune/settings`、`ssh.archive.get/now` 查看器；引用失效保留操作/快照标识并提示正文不可用 | 历史列表/日志读取/归档查看/SSH 归档；打开历史零硬件请求 | 🟡 B6 已验隔离路径；`prune`/`archive.now` 控件接入但本轮 E2E 未点击；未验真实 Host 归档与重启后正文持久化（本期不要求） |
 | K | 终端（VT/PTY/输入） | 仅 `terminal-replay` 最小只读一行回放（明确延期完整终端） | xterm.js（Client）+ `TerminalScreen`/PTY/按键编码/尺寸/altScreen | ❌⛔ 这是 F/G 的前置能力 |
 | L | Host/MCP/CLI 保持 | 未改 Host；只读接入 | `app/main.mjs`、`host/`、`/mcp`、`scripts/serial-cli.mjs` 必须保持 | ✅ 本轮未改（替代时必须保持） |
-| M | 测试/守卫/打包质量 | Rust 74 单测（B1–B6）；B1 release 隔离目录 E2E、编码+架构守卫 37 通过；B6 两轮正式入口 E2E 19/19、36/36；B7 正式包 E2E 87/87、定向 Node 157/157 | 1882 个 Node 测试、编码/架构/12KB 守卫、打包记录 | 🟡 基线可复用；B8 全量回归未做 |
+| M | 测试/守卫/打包质量 | Rust 74 单测（B1–B6）；B1 release 隔离目录 E2E、编码+架构守卫 37 通过；B6 两轮正式入口 E2E 19/19、36/36；B7 正式包 E2E 87/87、定向 Node 157/157；B8 最终树 2039 Node 测试（2029 pass / 4 红均既有或波动 / 6 skip）、九项 E2E、守卫 37/37、12KB 12,287/12,288 B | 2039 个 Node 测试（最终树）、编码/架构/12KB 守卫、打包记录 | ✅ B8 已完成全量回归/守卫/九项 E2E；波动红与 1 B 预算见 §7 |
 
-结论：A（入口/打包）已由 B7 关闭隔离验证缺口；B2–B6 已关闭 C–J 的隔离验证缺口。**B1–B7 已完成且入口/分发已切到 Rune；B8 全量替代验收前，不得据此合入 main 或覆盖真实用户安装。**
+结论：A（入口/打包）已由 B7 关闭隔离验证缺口；B2–B6 已关闭 C–J 的隔离验证缺口。**B8 已在含 v1.3
+冻结 Host 的最终树上完成全量回归、九项隔离 E2E 与安装/卸载/回滚复核**；B1–B8 全部完成，
+入口/分发已切到 Rune。**合入 main、push 与覆盖真实用户安装仍需 Owner 明确授权；**
+真实硬件/真实 SSH/真实 Agent CLI 按 §7 保留为未验项。
 
 ## 3. 分批实施计划（每批独立提交 + 定向测试）
 
@@ -229,9 +243,9 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
     → 关闭 Rune 重启后标签/改名/订阅/日志快照恢复 → 分栏关闭 B 后回退到 SSH 占位；
   - 假 Host 审计动作日志只有 `host.status`/`sessions.list` + `sessions.activate B/A`、`sessions.rename A`、
     `sessions.retry S`、`sessions.close B`，无 serial/ssh 写/重启动作。
-- 未验/缺口：正式入口 + 真实 Host 多会话联合 E2E 归 B8（B1/B7 已验正式入口/生命周期单会话，B2 UI 证据用隔离
-  假 Host，不接硬件、不碰真实 Host）；Host 断连重连期间多会话订阅重建已由 `plan_subscriptions/reconcile`
-  单测与 B1 生命周期重连覆盖，真窗口杀/重启假 Host 实拍列为 B8 回归项；SSH 终端（B4）、发送仲裁（B5）、
+- 未验/缺口：B8 已在最终树用隔离假 Host 复跑两轮（`evidence/b8/e2e/b2/`），覆盖切 B/分栏/改名/重试/
+  关 B 回退/重启恢复与动作日志；**仍未用真实硬件**做多会话。真实 Host 断连重连期间多会话订阅重建由
+  `plan_subscriptions/reconcile` 单测与 B1 生命周期重连覆盖；SSH 终端（B4）、发送仲裁（B5）、
   烧录/Debug/历史（B5/B6）不在本批。
 
 ### B3 串口数据面 + 完整终端
@@ -335,14 +349,45 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
     1280×820，无需窗口状态迁移。
   - 卸载：安装目录与桌面/开始菜单快捷方式移除，用户数据保留；回滚：`-Force` 安装保留旧树备份，
     `rollback.ps1` 恢复旧树并消费备份。E2E **87/87 checks passed**（`b7-e2e.json`）。
-- 未验/缺口：全量 `npm test` 与 v1.3 新树全量替代验收归 B8；未接真实硬件；未覆盖本机现有安装
-  （按授权禁止）；未 push/合 main；`npm start` 仅开发期便捷入口，正式启动以安装目录 `明窗.exe` 为准。
+- 未验/缺口：全量 `npm test` 与 v1.3 新树全量替代验收已由 B8 完成（`evidence/b8/`）；未接真实硬件；
+  未覆盖本机现有安装（按授权禁止）；未 push/合 main；`npm start` 仅开发期便捷入口，正式启动以安装目录
+  `明窗.exe` 为准。
 
-### B8 全量回归与替代验收
+### B8（已完成，2026-12-21）全量回归与替代验收
 
 - 范围：`npm test` 对照 main 基线（红项同名同因、无新增）；Rust 全量 + 新增集成测试；编码/架构/12KB
   守卫；真实隔离 Host 的九项逐项 E2E（无硬件）；安装/卸载/回滚；性能只引用既有数据（`evidence/r3`）。
 - 验收：按 §7 台账逐项“已验/未验/缺口”，未验如实保留；最终树包含 devicebar-electron v1.3 冻结后的 Host。
+- 验证（2026-12-21，最终树 `875ce8f`，main `1ba8fb3`，Windows Node v24.15.0，
+  `DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST`）：
+  - 全量对红：main **2028/2018/4/6**（281.1 s），最终树 **2039/2029/4/6**（343.3 s）。两树共同红
+    `host-composition`、`intermittent-tools`；main 独有 `encoding`（ENAMETOOLONG）在最终树因
+    `--stdin` 修复转绿；最终树另有 `debug-openocd-adapter`、`shell-smoke` 两条全量负载波动红，
+    单跑分别 14/14、1/1 通过；main 的 `userdata-migration-electron` 波动红单跑 3/3 通过。
+    最终树较 main 新增 11 个测试（B7 打包契约 + host-instance/host-isolation），无新增稳定红；
+    跳过 6 条两树同名同因。证据 `evidence/b8/test-compare.json`。
+  - Rust/守卫：`cargo test --target-dir D:\rune-target` **74/74**；`cargo build --release` 成功
+    （既有 12 warning）；编码+架构守卫 **37/37**；最终树 release exe 与正式包 `明窗.exe` 哈希一致
+    （SHA-256 `12c658f5…b9193958b`）。
+  - 12KB：17 工具 **12,287 B / 12,288 B**（余 1 B），断言通过但风险已记录（§5、§7）。
+  - 九项隔离 E2E（独立于 B7 自测重跑）：会话分栏两轮、无常驻摘要栏 headless 三场景
+    （`device-card=0`）、串口两轮（发送/回显/读取/VT）、SSH 两轮（人工抢占/排队撤销/守卫黑名单/尺寸/中断）、
+    烧录两轮（计划/确认、失败、严格与间歇设备丢失、安全点取消与重放、写入中取消未生效、8 KiB
+    尾部截断省略 58,797 字符）、Debug 只读两轮（19/19 + 36/36，窗口 `debug.*`=0、跨 16 条滑出/到期撤回、
+    双窗隔离）、历史/归档回看（硬件动作 0）、正式包正常入口、隔离安装/卸载/回滚 **87/87**。
+  - 安装：`D:\rune-b8-install\明窗 安装验证` 1042 文件；随包 `runtime\node.exe` + `app\main.mjs
+    --shell=never`；PATH 无系统 Node；MCP 17 工具 + `serial_status`、CLI `status`、原生 ABI 通过；
+    既有日志/SSH 档案原地读取且前后逐字节一致；卸载保留用户数据；回滚恢复旧树。
+  - 性能：只引用 `evidence/r3`（Rune 整树 WorkingSet 353.8 MB / CPU 48.8% / 帧间隔 p50 50.0 ms；
+    Electron 807.9 MB / 67.5% / 116.6 ms），未新增实验。
+  - 测试维护：`scripts/b5-window.ps1` 白名单补 `devices.list`（B6 起只读轮询），并新增可选
+    `-ScenarioPath`/`-ShotMs`（默认不变）以在负载较高的机器给最后一步留出确认时间；未改产品代码。
+  - 证据 `deliverables/rune-prototype/evidence/b8/`（README 逐项命令/结果/边界）。
+- 未验/缺口：真实硬件/串口/SSH/OpenOCD/esptool、真实 Agent CLI、真实用户环境升级/回滚、签名/公证、
+  强杀/断电/多进程竞争、`logs.prune`/`ssh.archive.now` 点击、串口 agent 租约（Host 无此契约）、
+  12KB 仅 1 B 余量、全量连跑波动红需 CI 隔离/重试；详见 `evidence/b8/README.md` §7 与 §7 台账。
+- 合入/回滚准备：拟随合入/不随合入清单与命令见 §6.6 与 `evidence/b8/README.md` §8；实际合 main、
+  push、覆盖本机安装均待 Owner 授权。
 
 ### 顺序与并行
 
@@ -350,7 +395,7 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
 B0 ──► B1 ──► B2 ──► B3 ──► B4
                      └────► B5
 B6（v1.3 契约已在 main 0eedd6a 冻结；已完成并合入 rune-recon）
-B7（已完成）──► B8
+B7（已完成）──► B8（已完成；合入/推送/本机安装待 Owner 授权）
 ```
 
 ## 4. 与 Debug 线（v1.3）的协调
@@ -359,8 +404,9 @@ B7（已完成）──► B8
   **同一 shell-only 只读契约**（`devices.state.recent` 的 `snapshotExcerpt`/`experimentExcerpt` 等），
   不另造一套、不在窗口调用 `debug.*`。
 - 当前 `main` 的 `host/device-actions.js` 已有 `devices.list`/`devices.state` 与 `recent`
-  （`feedback`/`evidenceRef`）；B6 已按冻结契约接入并在 `e462542` 合并树验证，最终 B8 仍在
-  含该线的新树上复核（Host 后续返工不自动等同已验证）。
+  （`feedback`/`evidenceRef`）；B6 已按冻结契约接入并在 `e462542` 合并树验证，B8 已在含该线的
+  `875ce8f` 最终树上复跑两轮（19/19、36/36，窗口 `debug.*`=0、跨 16 条到期撤回）；
+  Host 后续返工不自动等同于已验证。
 - **专家要求（2026-12-19）已写入 §3 B6**：正式入口与 Agent/MCP/Host 同运行期验证四场景
   （Agent 未发起 / 全程无人点击 / 结束后查看 / 对话停止）、双栏隔离/正文同源/展开零额外请求；
   跨最近 16 条窗口级用例（滑出保持展开、到期下一拍撤回正文并给缺失提示）；归档只承诺持久引用、
@@ -382,7 +428,9 @@ B7（已完成）──► B8
 4. **平台范围**：是否仅 Windows（现原型/Rune 依赖 Win32/Dx12；旧产品也有 POSIX 测试路径）。
 5. **仓库布局**：Rune 生产 crate 的最终路径/命名；B7 暂保留在 `deliverables/rune-prototype/app` 并由
    `b7-build-release.ps1` 组装；`deliverables/` 证据是否随版本继续入库（当前净增 24.5 MiB）。
-6. **12KB 守卫口径**：任务卡的 12,286 与本树测得的 11,791 需统一（当前断言均通过）。
+6. **12KB 守卫口径（B8 已量）**：17 工具 `JSON.stringify(TOOLS)` = 12,287 B / 预算 12,288 B，
+   仅余 **1 B**；任务卡的 12,286 与现测 12,287 相差 1 B，属序列化口径细节。当前断言通过，但后续任何
+   工具描述变更都需先复测，增 1 字节即红；如需扩工具/描述，应同步留出预算调整决策。
 7. **发布/回滚（B7 已落地隔离验证）**：版本号 0.4.0；安装/卸载/回滚脚本已产出并在隔离目录验证；
    签名/公证未做；升级通过“旧树整体备份 + rollback.ps1”恢复，不做双前端开关。
 
@@ -475,26 +523,43 @@ B7（已完成）──► B8
     隔离安装/正常启动（随包 Node、PATH 无系统 Node）、产物无 Electron/shell/client、MCP 17 工具 +
     serial_status、CLI status、原生 ABI（含 cpu-features/sshcrypto）、既有日志/SSH 档案原地读取、
     卸载删产物留数据、回滚恢复旧树。证据 `evidence/b7/`。
+- **B8**：
+  - 全量对红：main `1ba8fb3` 2028/2018/4/6；最终树 `875ce8f` 2039/2029/4/6；跳过 6 条同名同因；
+    共同稳定红 2 条（host-composition、intermittent-tools）；main 独有 encoding 在最终树转绿；
+    最终树 2 条全量负载波动（debug-openocd-adapter、shell-smoke）单跑均绿；无新增稳定红。
+  - Rust 74/74、release 构建成功、守卫 37/37、12KB 12,287/12,288 B（1 B 余量）、正式包哈希与
+    release 产物一致。
+  - 九项隔离 E2E 重跑：分栏两轮、headless 三场景 device-card=0、串口两轮、SSH 两轮、烧录两轮
+    （含 8 KiB 截断 58,797 字符）、Debug 只读 19/19+36/36（窗口 `debug.*`=0、跨 16 条到期撤回）、
+    历史/归档硬件动作 0、正式包正常入口、安装/卸载/回滚 87/87（1042 文件清单）。
+  - 测试维护：`scripts/b5-window.ps1` 白名单补 `devices.list`，新增可选 `-ScenarioPath`/`-ShotMs`
+    （默认行为不变）；未改产品代码。证据 `evidence/b8/`。
 - **未改**：`host/`（Node Host）、`app/`（Node Host 组合根，除 `app/main.mjs` 的壳 import 与新增
   `app/window-show.mjs`）、`client-src/`、`client.js`、任何 Debug 线；`shell/` 源码仅做 re-export 调整。
 
 ### 6.2 未开始
 
-- B8：全量回归与替代验收（`npm test` 对照 main 基线、Rust 全量、九项逐项 E2E、安装/卸载/回滚复核）。
-- 未执行合入 main、未 push、未安装替换、未接硬件、未跑专项性能、未修改 `devicebar-electron`/`debug-d0`。
+- B0–B8 均已完成；无下一实施批次。
+- 待 Owner 授权的动作（不属于 B8 实现）：合入 main、push、覆盖本机现有安装/升级、签名/公证、
+  真实硬件/真实 SSH/真实 Agent CLI 验收、归档清理。
+- 未执行：合入 main、push、安装替换、真实硬件、性能实验、修改 `devicebar-electron`/`debug-d0`。
 
 ### 6.3 断点（交给下一个 worker）
 
-从 **B8 全量回归与替代验收** 开始。B7 已完成入口切换与隔离打包，但**不得**据此直接替换本机安装或
-合入 main；B8 仍须在含 v1.3 冻结 Host 的新树上按 §7 台账逐项复核。建议先读：
+**B8 已完成，实施/验收链闭合。** 下一步不是新的实施批次，而是待 Owner 授权的发布动作：
+合入 main、push、本机安装替换/升级、签名/公证、真实硬件/真实 SSH/真实 Agent CLI 验收、归档清理。
+授权前**不得**据此直接覆盖本机安装或合 main。建议先读：
 
-1. 本报告 §3 B8、§6.5（随包 Node 运行时）、§6.6（合入差异清单）、§7 台账；
-2. `deliverables/rune-prototype/evidence/b7/README.md`（包布局、E2E 复跑、入口/迁移/回滚口径）；
-3. `package.json` 的入口与 `files`、`deliverables/rune-prototype/scripts/b7-*`；
-4. `app/main.mjs` 的 Host 入口、`app/window-show.mjs`、`shell/main.mjs` 的 re-export 边界。
+1. 本报告 §0、§3 B8、§6.5（随包 Node 运行时）、§6.6（合入差异清单）、§7 台账；
+2. `deliverables/rune-prototype/evidence/b8/README.md`（全量数字、九项 E2E 命令/证据、未验清单、合入/回滚命令）；
+3. `deliverables/rune-prototype/evidence/b7/README.md`（包布局、安装/卸载/回滚口径）；
+4. `package.json` 的入口与 `files`、`deliverables/rune-prototype/scripts/b7-*`、`b5-window.ps1` 的 B8 维护。
 
-B7 已交付的复用点：`b7-build-release.ps1`（正式包组装 + 逐文件清单）、`b7-package/*`（安装/卸载/回滚）、
-`b7-e2e.ps1`（隔离安装 + 正常入口 + MCP/CLI/ABI + 既有数据 + 卸载/回滚 87 项断言）。
+复用点：`b7-build-release.ps1`（正式包组装 + 逐文件清单）、`b7-package/*`（安装/卸载/回滚）、
+`b7-e2e.ps1`（隔离安装 + 正常入口 + MCP/CLI/ABI + 既有数据 + 卸载/回滚 87 项断言）、
+B8 的 `evidence/b8/`（对红、守卫、九项 E2E、包校验与边界）。
+已知风险：12KB 仅余 1 B；全量连跑有 `shell-smoke`/`debug-openocd-adapter`/`userdata-migration-electron`
+负载波动红（单跑绿），合入后的 CI 需隔离或重试；真实硬件/真实 SSH 仍未验。
 
 ### 6.4 提交
 
@@ -509,6 +574,10 @@ B7 已交付的复用点：`b7-build-release.ps1`（正式包组装 + 逐文件�
 - B7：本提交（入口切换：`package.json` 去 Electron main/start/dev/files、Host 去静态壳依赖
   `app/window-show.mjs`；正式包构建 + 随包 Node/生产依赖/原生件 + 安装/卸载/回滚脚本；隔离安装
   E2E 87/87、cargo 74/74、守卫 37/37、定向 Node 157/157；证据 `evidence/b7/`；HEAD 与工作区状态在
+  worker_done 中报告）。
+- B8：本提交（全量对红与九项替代验收：main/最终树 2028/2018/4/6 vs 2039/2029/4/6、Rust 74/74、
+  守卫 37/37、12KB 12,287/12,288 B、九项隔离 E2E、正式包隔离安装/卸载/回滚 87/87；
+  `scripts/b5-window.ps1` 白名单/测试节奏最小维护；证据 `evidence/b8/`；HEAD 与工作区状态在
   worker_done 中报告）。
 
 ### 6.5 B1 Host 运行时记录（Owner 定案：随包官方 Node.js LTS `node.exe`）
@@ -565,6 +634,12 @@ B7 新增 `app/window-show.mjs`、`deliverables/rune-prototype/scripts/b7-build-
 （README、E2E JSON、截图、包清单、安装目录清单、cargo/guards 日志）仅留分支，不随合入 main；
 正式包本体在 `D:\rune-b7-release`，不入库。
 
+B8 不新增生产源码；新增 `deliverables/rune-prototype/evidence/b8/**`（约 7.3 MiB：全量日志、
+对红 JSON、九项 E2E 截图/动作日志、包与安装清单）仅留分支，不随合入 main；`scripts/b5-window.ps1` 的
+`devices.list` 白名单与可选 `-ScenarioPath`/`-ShotMs` 维护随合入（仅测试脚本，默认行为不变）；
+本报告 §0/§1.5/§3 B8/§5/§6/§7 的 B8 更新随合入。正式包/安装目录在 `D:\rune-b7-release`、
+`D:\rune-b8-install`，均不入库。
+
 B3 增量沿用此规则，app/src/serial.rs 和 Cargo 依赖清单随合入，evidence/b3/ 全目录仅保留分支原件。上表体积是 B2 快照。
 
 **合入时逐项校验**：不误排 `app/src`、`icons`/UI 资源、`Cargo.toml`/`Cargo.lock`、`app/fixtures`、`scripts`、
@@ -575,19 +650,21 @@ B3 增量沿用此规则，app/src/serial.rs 和 Cargo 依赖清单随合入，e
 
 | 验收项 | 当前状态 | 已验（证据） | 未验/缺口 |
 |---|---|---|---|
-| 正式入口（无开关）启动并拉起/连接真实 Host | 🟡 部分已验（B1、B7） | `evidence/b1/release/*`（隔离发布目录、无系统 Node、中文/空格路径）；`evidence/b7/startup.json` + `install-start.png`：正式包隔离安装后正常入口启动，随包 `runtime\node.exe` 拉起 `app\main.mjs --shell=never`，关窗 Host 退出；PATH 无系统 Node | 全量替代验收（B8） |
-| 旧 Electron 前端不在正常启动/分发路径 | ✅ 已验（B7） | `package.json` main/start/files/exports 与 electron-builder 段更新；正式包/安装目录无 `shell/`、`client.js`、`client-src/`、`node_modules/electron`、`build-client.mjs`、`electron.exe`；Host 无 shell 静态 import；`b7-e2e.json` 逐项断言 87/87 | 旧 Electron 源码仍留仓库供测试/归档，不在分发路径；归档清理另行处理 |
-| 会话分栏：多会话、切换、恢复 | 🟡 部分已验（B2，隔离假 Host + 单测） | `evidence/b2/`：3 会话项目分组/标签/独立订阅/分栏/切换/改名/重试/关闭/重启恢复 7 张实拍 + `actions.log`；Rust 47/47；编码+架构守卫 37/37 | 正式入口 + 真实 Host 多会话联合 E2E、断连重连多订阅实拍归 B8 |
-| 终端顶部无常驻设备摘要栏 | ✅ 已验 | R5 证据 + 本轮 `--tree`：`device-card=0`，`tabs`/`log-area` 几何一致 | 替代时回归锁定（B8） |
-| 串口：发送、输入、归属/仲裁 | 🟡 B3 部分已验 | evidence/b3/ 假串口连接、文本与 HEX 回显、读取、快照、等待、VT 和关闭 | 真实设备未验，串口无租约契约，SSH 仲裁归 B4 |
-| SSH：手动输入、仲裁、守卫/黑名单 | 🟡 B4 已验隔离路径 | evidence/b4/ 两轮档案与托管请求、失败码、输入抢占/排队撤销、守卫/黑名单、尺寸/中断 | 未验生产 Host 与真实 SSH、真实密钥安装和指纹比对、完整 xterm 兼容性 |
-| 烧录：入口、进度、日志、有界输出 | 🟡 B5 已验隔离路径 | `evidence/b5/` 两轮真实窗口 + 内存假烧录传输：计划/确认（探针与直接写入）、失败码、严格/间歇设备丢失、安全点取消与写入中取消未生效、8 KiB 尾部截断与队列溢出、日志来源标记（烧录/AI）；`flashing` 场景改为真实数据驱动；Rust 62/62、守卫 37/37 | 未验真实 esptool/OpenOCD/串口/硬件；Host 无结构化进度与取消动作（取消=断开+重放，finish 策略）；presencePolicy 不可见；间歇设备回归未验；正式入口 + 真实 Host 联合验收归 B8 |
-| Agent Debug 只读（v1.3） | 🟡 B6 已验隔离路径 | `evidence/b6/`：真实 Rune 正式入口 + 隔离 Host + 模拟探针/假 OpenOCD + 真实 `/mcp` 驱动。round1 19/19 四场景（Agent 未发起/全程无人点击/结束后查看/对话停止）、同源正文、展开只增 `devices.list/state`；round2 36/36 双窗隔离、跨 16 条（Host 19 total/16 returned/truncated、capture 滑出后窗口仍固定展开、到期 `inspect` 返回 `expired`、下一拍撤回正文保留 op/snap 且不显示旧值、B 窗正文仍可用）；两轮窗口 `debug.*` shell=0；Rust 74/74、守卫 37/37 | 未验真实硬件/真实 Agent CLI（驱动为测试 MCP）；最终 v1.3 新树复核归 B8；真实硬件按原授权边界另行进行 |
-| 历史回看（旧会话/旧现场，不新增硬件请求） | 🟡 B6 已验隔离路径 | `evidence/b6/`：历史/归档查看器读 `logs.sessions/settings/read`、`ssh.archive.get`，打开/展开/读日志的窗口硬件动作 0；归档引用列出 `snap-2` 正文可用、`snap-1` 失效保留 operationId/snapshotId 并提示“正文不可用”；`logs.prune`/`ssh.archive.now` 控件已接入 | 本轮 E2E 未点击 prune/now；未验真实 Host 归档/SSH 与跨重启/淘汰后正文（本期明确不要求）；最终新树 B8 |
-| Host/MCP/CLI 保持 | ✅ B1、B7 已验（随包运行时） | 全量测试基线通过；B1：随包 Node 下 Host 单实例、MCP 12 工具 + `serial_status`、CLI `status`、原生模块 ABI（`evidence/b1/release/`）；B7：正式包内 MCP initialize/tools/list（17 工具 = 12 基础 + 5 debug）/`serial_status`、CLI `status`、原生 ABI（serialport/koffi/ssh2/ws + cpu-features/sshcrypto）、`electron` 不可解析（`evidence/b7/`） | 写路径回归与替代后全量回归；B8 |
-| 随包 Node 运行时（版本/签名/许可/隔离） | ✅ B1、B7 已验 | v24.15.0 win-x64 官方 zip SHA 一致、Authenticode Valid、LICENSE 随附、PATH 无 Node 隔离目录 E2E（§6.5）；B7 正式包 `runtime/node.exe`+`LICENSE` SHA-256 逐次校验、安装目录 E2E（`evidence/b7/package-build.json`、`startup.json`） | 安装包整套更新/回滚已在隔离目录验证；签名/公证未做 |
-| 设置/窗口状态迁移 | ✅ 已验（B7，最小迁移=原地读取） | `evidence/b7/`：预置日志会话与 SSH 档案在既有存储根被 Rune/Host 原地读取（历史对话框 + RPC），运行前后逐字节一致；旧 Electron `%APPDATA%\Skylight` 不导入、不删除；旧壳无窗口几何持久化，Rune 固定 1280×820，无窗口状态迁移 | 旧渲染层 localStorage 设置不迁移（明确保留给回滚）；真实用户数据未在证据中复制 |
-| 安装/卸载/回滚 | ✅ 已验（B7，隔离目录） | `evidence/b7/`：安装目录 1042 文件清单 + 快捷方式（桌面/开始菜单）+ 图标；卸载删安装产物/快捷方式、保留用户数据；`-Force` 保留旧版备份、`rollback.ps1` 恢复旧树；`b7-e2e.json` 87/87 | 未覆盖本机现有安装（授权禁止）；真实用户环境的升级/回滚待替代执行 |
+| 正式入口（无开关）启动并拉起/连接真实 Host | ✅ 已验（B1、B7、B8） | `evidence/b1/release/*`、`evidence/b7/startup.json` + `install-start.png`、`evidence/b8/install/startup.json` + `startup-recapture.json`：正式包隔离安装后正常入口（无 `SKYLIGHT_SOURCE`/`--scene`/`--instance`）启动，随包 `runtime\node.exe` 拉起 `app\main.mjs --shell=never`，PATH 无系统 Node，关窗 Host 退出 | 未覆盖本机现有安装/真实用户环境（授权禁止）；真实硬件场景下的长期运行未验 |
+| 旧 Electron 前端不在正常启动/分发路径 | ✅ 已验（B7、B8） | `package.json` main/start/files/exports 与 electron-builder 段更新；正式包/安装目录无 `shell/`、`client.js`、`client-src/`、`node_modules/electron`、`build-client.mjs`、`electron.exe`；Host 无 shell 静态 import；`evidence/b8/install/b7-e2e.json` 逐项断言 87/87 | 旧 Electron 源码仍留仓库供既有契约测试/归档，不在分发路径；归档清理另行处理 |
+| 会话分栏：多会话、切换、恢复 | ✅ 已验（B2、B8，隔离 Host） | `evidence/b2/` + `evidence/b8/e2e/b2/run1|run2`：3 会话项目分组/标签/独立订阅/分栏/切换/改名/重试/关闭/重启恢复；`actions.log` 仅 sessions 读动作与 activate/rename/retry/close，无 serial/ssh 写 | 未用真实硬件做多会话；真实 Host + 真实设备数据下的分栏/恢复未验（驱动为隔离假 Host） |
+| 终端顶部无常驻设备摘要栏 | ✅ 已验（R5、B8） | `evidence/b8/e2e/headless/*`：idle / log-active / device-drawer 三场景 `device-card=0`；`log-active` 内容区仍为 `tabs, pane-actions, log-area, send-bar`，几何与 R5 基线一致；`device-drawer` 有 COM20/COM19/设备管理入口 | 无（替代时回归锁定；设备抽屉为按需入口，不是常驻摘要栏） |
+| 串口：发送、输入、归属/仲裁 | 🟡 部分已验（B3、B8，隔离回环） | `evidence/b3/` + `evidence/b8/e2e/b3/round1|round2`：`serial.open`、两次 `serial.write`（`hello\r\n`、`41 42 0d 0a`）、read/snapshot/wait/raw.read、关闭；回显、VT/ALT 屏、尺寸切换；窗口以 shell 身份提交 | 未接真实设备/驱动；Host 无串口 agent 租约/抢占/撤销契约，串口“仲裁”仅 SSH PTY 路径已验证；真实串口背压/热插拔未验 |
+| SSH：手动输入、仲裁、守卫/黑名单 | 🟡 已验隔离路径（B4、B8） | `evidence/b4/` + `evidence/b8/e2e/b4/round1|round2`：档案/主机密钥失败、agent 租约排队、人工抢占撤销、`terminal/busy`、`custom:blocked-demo` 与 A10、100×30 resize/中断/等待/关闭；复用正式仲裁器与守卫 | 未连真实远端；生产 Host 完整鉴权、真实网络重连、远端密钥安装/指纹比对未验 |
+| 烧录：入口、进度、日志、有界输出 | 🟡 已验隔离路径（B5、B8） | `evidence/b5/` + `evidence/b8/e2e/b5/round1|round2`：计划/确认（探针与直接写入）、`flash/write-failed`、严格/间歇设备丢失、安全点取消 `session/aborted` + 同 operationId 重放、写入中取消未生效、8 KiB 尾部截断（省略 58,797 字符）与队列溢出、`烧录`/`AI` 来源标记 | 未接真实 esptool/OpenOCD/硬件；Host 无结构化进度/百分比与取消动作（取消=断开+重放，finish 策略）；`flash/timeout`、`flash/chip-mismatch` 仅单测；间歇设备回归未验 |
+| Agent Debug 只读（v1.3） | 🟡 已验隔离路径（B6、B8） | `evidence/b6/` + `evidence/b8/e2e/b6/round1|round2`：真实 Rune 正式入口 + 隔离 Host + 模拟探针 + 真实 `/mcp` 驱动；19/19 + 36/36；四场景、双窗隔离、跨 16 条滑出后仍展开、到期下一拍撤回正文并保留 op/snap、正文同源；两轮窗口侧 `debug.*` shell 请求 **0** | 未验真实硬件/真实 Agent CLI（驱动为测试 MCP）；真实硬件调试现场与真实 Agent 行为按原授权边界另行进行 |
+| 历史回看（旧会话/旧现场，不新增硬件请求） | 🟡 已验隔离路径（B6、B8） | `evidence/b6/` + `evidence/b8/e2e/b6/round*`：`logs.sessions/read/settings`、`ssh.archive.get`；历史/归档打开/展开/读日志期间窗口硬件动作 **0**；归档 `snap-2` 正文可用、`snap-1` 失效保留 operationId/snapshotId 并提示正文不可用；`evidence/b8/install/history-existing-data.png` 既有存储根原地读取 | `logs.prune`/`ssh.archive.now` 控件已接入但 E2E 未点击；未验真实 Host 归档/SSH 与跨重启/淘汰后正文持久化（本期明确不要求） |
+| Host/MCP/CLI 保持 | ✅ 已验（B1、B7、B8） | 全量测试基线；B1 随包 Node 下 Host 单实例/MCP 12 工具/CLI/ABI；B7 正式包 MCP 17 工具 + `serial_status`、CLI `status`、原生 ABI；B8 `evidence/b8/install/b7-e2e.json` 复跑 87/87（MCP/CLI/ABI 全通过） | 真实设备写路径与长时间运行未验；替代后全量回归需按要求复跑 |
+| 随包 Node 运行时（版本/签名/许可/隔离） | ✅ 已验（B1、B7、B8） | v24.15.0 win-x64 官方 zip SHA 一致、Authenticode Valid、LICENSE 随附、PATH 无 Node 隔离 E2E（§6.5）；B7/B8 正式包 `runtime/node.exe`+`LICENSE` SHA-256 逐次校验、安装目录 E2E（`evidence/b8/install/b7-e2e.json`、`package-sha.txt`） | 安装包签名/公证未做；企业分发策略未验 |
+| 设置/窗口状态迁移 | ✅ 已验（B7、B8，最小迁移=原地读取） | `evidence/b7/` + `evidence/b8/install/`：预置日志会话与 SSH 档案在既有存储根被 Rune/Host 原地读取，运行前后逐字节一致；旧 Electron `%APPDATA%\Skylight` 不导入、不删除；旧壳无窗口几何持久化，Rune 固定 1280×820，无窗口状态迁移 | 旧渲染层 localStorage 设置不迁移（明确保留给回滚）；真实用户数据未在证据中复制 |
+| 安装/卸载/回滚 | ✅ 已验（B7、B8，隔离目录） | `evidence/b7/` + `evidence/b8/install/`：安装 1042 文件清单 + 快捷方式；卸载删安装产物/快捷方式、保留用户数据；`-Force` 备份旧树、`rollback.ps1` 恢复并消费备份；B8 复跑 **87/87** | 未覆盖本机现有安装（授权禁止）；真实用户环境的升级/回滚待替代执行时验证 |
+| 全量回归、守卫与 12KB | ✅ 已验（B8） | main `1ba8fb3` 2028/2018/4/6 vs 最终树 `875ce8f` 2039/2029/4/6，跳过 6 条同名同因；无新增稳定红；Rust 74/74、守卫 37/37；12KB **12,287/12,288 B**（`evidence/b8/`） | 全量连跑有 `shell-smoke`/`debug-openocd-adapter`/`userdata-migration-electron` 负载波动红（单跑绿），CI 需隔离/重试；12KB 仅余 1 B，任何描述增长即红 |
+| 性能（只引用既有数据） | 🟡 已引用（R3） | `evidence/r3/summary.md`：Rune 整树 WorkingSet 353.8 MB / CPU 48.8% / 帧间隔 p50 50.0 ms；Electron 807.9 MB / 67.5% / 116.6 ms | 本批未新增专项性能实验；真实硬件/长时间负载性能未验 |
 
 ## 附录 A：本轮复跑命令
 
@@ -647,6 +724,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\
 powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\scripts\b7-e2e.ps1
 # 包内容：payload\{明窗.exe,runtime\node.exe+LICENSE,app,host,mcp,scripts\serial-cli.mjs,node_modules,icon}
 #         + install.ps1 / uninstall.ps1 / rollback.ps1 / README-安装与回滚.md + package-manifest.json
+
+# 9) B8 全量回归与替代验收（Windows Node v24.15.0；main 与最终树串行跑）
+cmd /c "cd /d C:\Users\Administrator\Documents\projects\dsh-io-workbench && set DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST&& npm test > D:\rune-b8\main-npm-test2.txt 2>&1"
+cmd /c "cd /d C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon && set DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST&& npm test > D:\rune-b8\final-npm-test.txt 2>&1"
+# 单跑波动红分类
+node --test --test-isolation=none test\userdata-migration-electron.test.mjs
+node --test --test-isolation=none test\debug-openocd-adapter.test.mjs
+node --test --test-isolation=none test\shell-smoke.test.mjs
+# Rust / 守卫 / 12KB（target 只显式传 D:\rune-target）
+Set-Location deliverables\rune-prototype\app; cargo test --target-dir D:\rune-target
+cargo build --release --target-dir D:\rune-target; Set-Location ..\..\..
+node --test --test-isolation=none test\encoding.test.mjs test\architecture.test.mjs
+node -e "import('./host/mcp-face.js').then(f=>console.log(Buffer.byteLength(JSON.stringify(f.TOOLS))))"
+# 九项 E2E（命令与逐项证据见 evidence\b8\README.md §4）
+powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\scripts\b7-e2e.ps1 `
+  -PackageRoot 'D:\rune-b7-release\明窗 0.4.0 正式包' -InstallRoot 'D:\rune-b8-install' `
+  -EvidenceOut '<repo>\deliverables\rune-prototype\evidence\b8\install'
+# 合入/回滚命令示例（待 Owner 授权，本批未执行）见 evidence\b8\README.md §8 与 §6.6。
 ```
 
 ## 附录 B：证据索引
@@ -684,3 +779,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\
   - `uninstall.json`、`rollback.json`、`cargo-test.txt`（74/74）、`cargo-build.txt`、`guards.txt`（37/37）、
     `node-tests-b7.txt`（157/157）、`environment.txt`、`scope.txt`、`boundary.txt`
   - 正式包本体在 `D:\rune-b7-release\明窗 0.4.0 正式包`（不入库）；安装测试目录 `D:\rune-b7-install` 已清理
+- B8：`deliverables/rune-prototype/evidence/b8/README.md`（全量对红、九项 E2E 命令/结果、未验清单、合入/回滚命令）
+  - `test-compare.json`（2028/2018/4/6 vs 2039/2029/4/6、逐名红项分类、跳过项）、`main-npm-test.txt`、`final-npm-test.txt`
+  - `main-userdata-alone.txt`、`final-debug-openocd-alone.txt`、`final-shell-smoke-alone.txt`（波动红单跑）
+  - `cargo-test.txt`（74/74）、`cargo-build.txt`、`guards.txt`（37/37）、`tool-budget.json`（12,287/12,288 B）
+  - `package-sha.txt`、`environment.txt`、`boundary.txt`
+  - `e2e/headless/`（三场景 `device-card=0`）、`e2e/b2/`、`e2e/b3/`、`e2e/b4/`、`e2e/b5/`（含 8 KiB 截断 58,797 字符）、
+    `e2e/b6/`（19/19、36/36，窗口 `debug.*`=0、跨 16 条到期撤回）
+  - `install/b7-e2e.json`（87/87）、`install/install-file-list.txt`（1042 文件）、`install/startup.json`、
+    `install/startup-recapture.json`、`install/install-start.png`、`install/uninstall.json`、`install/rollback.json`
+  - 正式包在 `D:\rune-b7-release\明窗 0.4.0 正式包`，B8 隔离安装目录 `D:\rune-b8-install`（E2E 已清理，不入库）

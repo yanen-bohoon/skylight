@@ -1,0 +1,2 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+FIRST_SCREEN_MS=269

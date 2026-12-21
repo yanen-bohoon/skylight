@@ -1,0 +1,5 @@
+agent-idle B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT D:\rune-b8\e2e\b6\round2\agent-idle.png 1296x828
+dual-pane B6_RECT 312,129 1296x822 screen=1920x1080 | B6_SHOT D:\rune-b8\e2e\b6\round2\dual-pane.png 1296x822
+cross16-expired B6_RECT 312,129 1296x822 screen=1920x1080 | B6_SHOT D:\rune-b8\e2e\b6\round2\cross16-expired.png 1296x822
+history-log B6_RECT 312,129 1296x822 screen=1920x1080 | B6_SHOT D:\rune-b8\e2e\b6\round2\history-log.png 1296x822
+history-archive B6_RECT 312,129 1296x822 screen=1920x1080 | B6_SHOT D:\rune-b8\e2e\b6\round2\history-archive.png 1296x822

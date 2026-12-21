@@ -1,0 +1,11 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: first frame took 290 ms (setup 121 ms, init 1 ms, first view 56 ms, window and GPU 113 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+FIRST_SCREEN_MS=395
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/serial-tools/serial-path (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/serial-tools/serial-baud (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/#0/#0/ssh-profile (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/#0/#0/ssh-host (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/#0/#0/ssh-port (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/#0/#0/ssh-user (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/#0/#0/ssh-password (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): rune-frame/window/body/sh-content/#1/#3/ssh-input (debug builds only; RUNE_A11Y_WARN=0 silences)

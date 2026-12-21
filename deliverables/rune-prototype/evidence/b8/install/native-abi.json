@@ -1,0 +1,1 @@
+{"node":"24.15.0","modules":"137","electron":"absent","loaded":{"serialport":"13.0.0","bindingsCpp":"13.0.0","koffi":"3.4.0","ssh2":"1.17.0","ws":"8.23.1"},"native":{"binding":true,"koffiLoad":true,"kernel32":true,"ssh2Client":true,"cpuFeatures":true,"sshCrypto":true,"wsServer":true,"serialportList":1}}

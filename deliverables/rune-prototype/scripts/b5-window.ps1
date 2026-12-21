@@ -1,4 +1,4 @@
-param([int]$Round = 1)
+param([int]$Round = 1, [string]$ScenarioPath = '', [string]$ShotMs = '')
 $ErrorActionPreference = 'Stop'
 $evidence = Join-Path $PSScriptRoot "..\evidence\b5"
 $out = Join-Path $evidence "round$Round"
@@ -9,9 +9,9 @@ $fake = Start-Process node -WindowStyle Hidden -PassThru -ArgumentList @("$PSScr
 try {
     Start-Sleep -Seconds 1
     if ($fake.HasExited -or !(Test-Path "$root\.host-isolated.json")) { throw 'Fake Host startup failed' }
-    $scenario = "b5-round$Round.json"
-    $shots = if ($Round -eq 2) { '7600,11000,12800,14200,19300,20700,25300,26800,31000,32500' } else { '8400,10200,11800,15000,18300,21200,23500,24600,27000,29500,32000,33000,37800,39500' }
-    & "$PSScriptRoot\b2-window-e2e.ps1" -Exe 'D:\rune-target\debug\rune-skylight-prototype.exe' -HostHome $root -Instance b5fake -ScriptPath "$PSScriptRoot\$scenario" -OutDir $out -ShotMs $shots
+    if ([string]::IsNullOrWhiteSpace($ScenarioPath)) { $ScenarioPath = Join-Path $PSScriptRoot "b5-round$Round.json" }
+    if ([string]::IsNullOrWhiteSpace($ShotMs)) { $ShotMs = if ($Round -eq 2) { '7600,11000,12800,14200,19300,20700,25300,26800,31000,32500' } else { '8400,10200,11800,15000,18300,21200,23500,24600,27000,29500,32000,33000,37800,39500' } }
+    & "$PSScriptRoot\b2-window-e2e.ps1" -Exe 'D:\rune-target\debug\rune-skylight-prototype.exe' -HostHome $root -Instance b5fake -ScriptPath $ScenarioPath -OutDir $out -ShotMs $ShotMs
     Copy-Item "$root\actions.log" "$out\actions.log"
     $events = Get-Content "$out\actions.log" | ForEach-Object { ConvertFrom-Json $_ }
     $settled = @($events | Where-Object { $_.event -eq 'flash.settled' })
@@ -41,7 +41,8 @@ try {
         if (@($settled | Where-Object { $_.outcome -eq 'flash/device-lost' -and $_.sessionId -eq 'B' -and $_.sessionState -eq 'open' -and $_.sessionPresence -eq 'offline' }).Count -lt 1) { throw 'Missing intermittent device-lost waiting-device state' }
         if (@($settled | Where-Object { $_.outcome -eq 'flash/firmware-missing' -and $_.action -eq 'plan' }).Count -lt 1) { throw 'Missing firmware-missing plan failure' }
     }
-    $allowed = @('host.status','sessions.list','sessions.get','sessions.activate','sessions.retry','serial.flash')
+    # devices.list is the B6 read-only device poll (every 2s), not a flash or serial write.
+    $allowed = @('host.status','sessions.list','sessions.get','sessions.activate','sessions.retry','serial.flash','devices.list')
     foreach ($e in $events) {
         if (-not $e.event -and $e.action -and ($allowed -notcontains $e.action)) { throw "Unexpected action $($e.action)" }
     }

@@ -1,0 +1,38 @@
+[
+  {
+    "t": 16,
+    "type": "tap",
+    "key": "b6-strip-serial-log-1",
+    "wait_s": 0.6
+  },
+  {
+    "t": 16.8,
+    "type": "tap",
+    "key": "b6-rec-serial-log-1-op-b6-r1-capture-a",
+    "wait_s": 0.6
+  },
+  {
+    "t": 26,
+    "type": "tap",
+    "key": "tree-history",
+    "wait_s": 0.6
+  },
+  {
+    "t": 27,
+    "type": "tap",
+    "key": "history-session-serial-log-1",
+    "wait_s": 0.6
+  },
+  {
+    "t": 32,
+    "type": "tap",
+    "key": "history-archive-get-ssh-fixture-1",
+    "wait_s": 0.6
+  },
+  {
+    "t": 34,
+    "type": "tap",
+    "key": "history-close",
+    "wait_s": 0.6
+  }
+]

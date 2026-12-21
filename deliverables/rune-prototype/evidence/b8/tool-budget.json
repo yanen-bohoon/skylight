@@ -1,0 +1,77 @@
+{
+  "toolCount": 17,
+  "jsonBytes": 12287,
+  "budgetBytes": 12288,
+  "ok": true,
+  "longestDescriptionChars": 406,
+  "tools": [
+    {
+      "name": "serial_status",
+      "chars": 83
+    },
+    {
+      "name": "serial_list",
+      "chars": 67
+    },
+    {
+      "name": "serial_open",
+      "chars": 160
+    },
+    {
+      "name": "serial_write",
+      "chars": 107
+    },
+    {
+      "name": "serial_read",
+      "chars": 167
+    },
+    {
+      "name": "serial_close",
+      "chars": 88
+    },
+    {
+      "name": "ssh_open",
+      "chars": 106
+    },
+    {
+      "name": "ssh_exec",
+      "chars": 143
+    },
+    {
+      "name": "ssh_close",
+      "chars": 74
+    },
+    {
+      "name": "serial_flash",
+      "chars": 257
+    },
+    {
+      "name": "serial_wait",
+      "chars": 349
+    },
+    {
+      "name": "serial_raw_read",
+      "chars": 227
+    },
+    {
+      "name": "debug_session",
+      "chars": 229
+    },
+    {
+      "name": "debug_inspect",
+      "chars": 304
+    },
+    {
+      "name": "debug_control",
+      "chars": 206
+    },
+    {
+      "name": "debug_trace",
+      "chars": 348
+    },
+    {
+      "name": "debug_experiment",
+      "chars": 406
+    }
+  ]
+}
