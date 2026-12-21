@@ -74,7 +74,7 @@ node deliverables\rune-prototype\scripts\b6-e2e.mjs --round 2 --out <repo>\deliv
 核对结果（`package-build.json`、`package-verify.txt`）：
 
 - 包路径：`D:\rune-b7-release\明窗 0.4.0 正式包`；`package-manifest.json` `fileCount=1045`、`totalBytes=182221341`，盘上实际 1046 个文件 = 1045 manifest 条目 + manifest 自身。
-- `payload\明窗.exe`：51,845,632 B，SHA-256 `6c09a435a62ffd21ed65707a008a9aa5904b0436785672be747f786ffcf22c3d`；与 `D:\rune-target\release\rune-skylight-prototype.exe` 一致。
+- `payload\明窗.exe`：51,918,848 B，SHA-256 `6c09a435a62ffd21ed65707a008a9aa5904b0436785672be747f786ffcf22c3d`；与 `D:\rune-target\release\rune-skylight-prototype.exe` 一致。
 - `payload\VERSION`：`product=Skylight`、`version=0.4.0`、`sourceHead=51ae34d…`、`sourceDirty=False`、`nodeVersion=v24.15.0`；`payload\package.json` `version=0.4.0`、`main=app/main.mjs`、`productName=Skylight`。
 - manifest 逐文件 SHA-256：**0 mismatch**；`payload/runtime/node.exe` SHA-256 `3331e1ff…b4a5`，`payload/runtime/LICENSE` `8efdacdc…220c`。
 - 旧 Electron 前端正常分发路径：`payload/shell`、`payload/client.js`、`payload/client-src`、`payload/node_modules/electron`、`payload/node_modules/electron-builder`、`payload/scripts/build-client.mjs` 全部 absent，`electron.exe` 0。
@@ -100,7 +100,7 @@ R1–R3 的 UI 改版中有 3 处是应用自身缺陷（不是选择器问题�
 | `b3-window.json` | 新建会话走侧栏内联卡：`new-session`→`new-session-choice-0`→`new-session-port` 贴 FAKE-RX→`new-session-create`（取代 `serial-path`/`serial-open`）；`serial-read`… 改走 `serial-tools-menu` 开 420 弹层；删 `serial-size`（R2 后无入口）。 |
 | `b4-window.json`→`r4-b4-actions.json` / `b4-managed.json`→`r4-b4-managed.json`（新） | 只把已删 `ssh-new` 改成 `new-session-choice-1`（经 §4.1 修复后打开 `ssh_form_card`）；其余 100% 原 B4 流程（profile 失败→demo-ok，managed 分支）。`b4-window.ps1` 加 `-EvidenceRoot`/`-ScenarioPath`。 |
 | `b5-round1.json` / `b5-round2.json` | `serial-flash` 前插 `serial-tools-menu`（R2 串口 38px 条→串口弹层），之后时间整体 +0.5s；round1 在 lost 后加 `tap x=500,y=700` 两次（先关 flash 全屏 scrim，再关仍开的串口菜单 scrim）→ `move host-session-A` → `host-retry-A` → 重开 `serial-flash`；避开 topbar 的 (20,20)。 |
-| `b6-e2e.mjs` | `b6-strip-*`→`b6-chip-*`（R2 33 胶囊在工具栏）；round1 `history-session-*` 27→29、`history-close` 34→36；round2 `history-session-*` 77→79、`tab-\${SESSION_B}`→`b6-chip-${SESSION_B}`；去 `history-archive-get-*`（R2/R3 后无此 UI 入口，见 §5）；shutdown 尾 tap 55/63、105/113；`scriptDone` 检查移到 `finishRune` 之后并加等 11s/12s（尾 tap 在 CloseMainWindow 后）。 |
+| `b6-e2e.mjs` | `b6-strip-*`→`b6-chip-*`（R2 33 胶囊在工具栏）；round1 `history-session-*` 27→29、`history-close` 34→36；round2 `history-session-*` 77→79、`tab-${SESSION_B}`→`b6-chip-${SESSION_B}`；去 `history-archive-get-*`（R2/R3 后无此 UI 入口，见 §4.4）；shutdown 尾 tap 55/63、105/113；`scriptDone` 检查移到 `finishRune` 之后并加等 11s/12s（尾 tap 在 CloseMainWindow 后）。 |
 | `b3-window.ps1` / `b5-window.ps1` | 加可选 `-EvidenceRoot`（默认原 evidence 路径不变），R4 输出不覆盖旧证据。 |
 
 新增 runner：`r4-run-b2.ps1`（B2 两轮）、`r4-run-b4.ps1`（B4 两轮）。`b4-window.ps1` 的 `-ScenarioPath` 修过拼接（原 `$PSScriptRoot\$scenario`）。
