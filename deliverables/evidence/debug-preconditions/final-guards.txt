@@ -1,0 +1,165 @@
+[mcp]
+✔ tools: exactly 17 names in v3 + v2.0 debug order (2.6141ms)
+✔ tools: required arrays and enums are identical to the frozen contract for all 17 (0.7461ms)
+✔ schema: withProject puts project first without mutating the source schema (0.346ms)
+✔ tools: explicit project is required and validated on every tool (0.9554ms)
+✔ tools: serial_open exposes intermittent-device fields with a conditional port rule (0.4329ms)
+✔ tools: only serial_open and ssh_open gained an optional name (0.2457ms)
+✔ tools: serial_read maxLines must be a positive integer and stays optional (0.303ms)
+✔ tools: serial_wait cross-field rules (exactly one of sessionId/stableId, enum, ranges) (0.4853ms)
+✔ tools: serial_read.include and serial_raw_read.mode enums keep the old defaults (0.4713ms)
+✔ tools: the v0 limitation paragraph is gone from every description (1.5032ms)
+✔ tools: description budget stays compressed (≤1200 chars each, TOOLS JSON ≤12KB) (0.3904ms)
+✔ map: each tool maps to the frozen host action (0.3754ms)
+✔ errors: mapping table is exact (0.3206ms)
+✔ errors: host-launch-failed never leaks to /rpc and host/start-failed never leaks to MCP (0.5867ms)
+✔ tools: serial_flash / serial_wait / serial_raw_read are the v3 additions in order (0.9038ms)
+✔ results: serial_open carries warnings and it is always empty (0.2674ms)
+✔ results: serial_flash raw success envelope is expanded without a value wrapper (0.3098ms)
+✔ init: serverInfo.version is 0.3.0, protocolVersion is still a date string, instructions mention the v3 changes (0.8669ms)
+✔ results: entries carry sessionType and keep kind as the chip class (7.0877ms)
+✔ results: serial_wait immediate hit flattens to status:current with observedAt and no event (5.6386ms)
+✔ errors: cli/* never appears in an MCP result (4.3017ms)
+✔ results: ssh_exec returns stdout, stderr:'', exitCode, exitCodeKnown (4.5231ms)
+✔ requests: project is explicit on every tool, identity fields never pass through (0.9857ms)
+✔ http: /mcp tools/list equals the proxy's (80.1073ms)
+✔ http: /mcp without a token answers host/unauthorized with HTTP 401, and so does a wrong token (16.3705ms)
+✔ http: tools/call returns the same JSON-RPC error codes as stdio (42.9089ms)
+✔ http: tools/call runs through the host action dispatcher (10.9281ms)
+✔ http: tools/call requires a project-scoped token and matching explicit project (14.0878ms)
+✔ http: initialize answers with the mcp-face initializeResult (5.2436ms)
+✔ http: a host-domain error through /mcp is byte-identical to face.mcpResult of the dispatcher result (4.8928ms)
+ℹ tests 30
+ℹ suites 0
+ℹ pass 30
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 332.0579
+[arch]
+✔ 缺口 1：括号包一层 `(…byKind(…)).at(-1)` 也红 (2.4615ms)
+✔ 缺口 2：把 byKind 拆成两条语句也红 (1.0635ms)
+✔ 缺口 3：`.at (-1)` 带空格也红 (0.2968ms)
+✔ 缺口 4：`length - 1` 只在下标位置算，合法用法不误伤 (0.9605ms)
+✔ 复评 B1：同语句 `.at(list.length - 1)` 必须红（收紧下标时不许连带丢掉） (0.4555ms)
+✔ 复评 N1：减号与数字之间可以有空白（`.at(- 1)` / `.slice(- 1)`） (0.2853ms)
+✔ 复评 N2：pop / findLast / reverse()[0] 都是同一语义，不能漏 (0.5168ms)
+✔ 原本就拦得住的写法继续拦：链式、跨行、slice(-1)[0] (0.3193ms)
+✔ 正常遍历整张列表不红：for-of、传参、按 path 查找 (0.7773ms)
+✔ G1 变异：壳 import 一个 host 服务就红（单/双引号、跨行多行 import 都算） (2.0695ms)
+✔ G1 变异：转义 / 模板插值 / 拼接拼出来的模块名也红（先解码再判） (1.1141ms)
+✔ G1 变异：静态 file: URL 绕开相对路径也红（含 new URL 包一层） (0.6726ms)
+✔ G1 变异：壳里拉原生设备包（require / createRequire / getBuiltinModule 换写法）也红 (0.669ms)
+✔ G1 变异：壳里 import host/*transport* 也红；两张纯数据表保持绿 (1.4952ms)
+✔ G2 变异：代理 import 白名单之外的 host 模块就红（转义 / 模板 / file: URL 都算） (0.5494ms)
+✔ G2 变异：白名单三张表绿；中间多一跳的别名解引用照样红 (0.3464ms)
+✔ G3 变异：别名 / 跨行 / 拼接 / 动态 import 拿到服务类也红（说得出名字就是缺口） (1.5124ms)
+✔ G3 不误伤：组合根里的三处 new 与散文里提到的类名都绿 (0.2556ms)
+✔ G3 变异：已登记的债按构造次数比对，多一处或少一处都红 (0.4435ms)
+✔ 解码器边界：说明符外层多包一层括号也要剥掉 (0.2489ms)
+✔ 旧路由变异：普通字面量 / \u / \u{} / \x / 拼接 / 常量模板都必须红 (0.6732ms)
+✔ 旧路由变异：createRequire 的嵌套括号与转义标识符也红 (0.7395ms)
+✔ 旧路由变异：直接 import / 动态 import + 转义标识符也红；正常文件绿 (0.4506ms)
+✔ 旧方法方言变异：26 个端点名整串命中才红，错误码不误伤 (1.1329ms)
+✔ 已知边界：变量拼出来的路由/方法名静态判不了（记录在案，不假装能拦） (0.2695ms)
+✔ G4 变异：第 42 个动作名写成字面量就红（转义 / 拼接 / 模板插值都算） (0.8251ms)
+✔ G4 不误伤：表里有的名字、文件名、别的族的名字都不红 (0.2575ms)
+✔ G4 变异：协议表与登记表对不上就红（42 动作 / 16 事件 / 缺行 / 多行） (0.4518ms)
+✔ LAYERS 变异：反向/跨层依赖就红（壳回指渲染层、主机依赖客户端、渲染层碰壳主进程） (0.6418ms)
+✔ LAYERS 变异：转义 / 模板 / file: URL 换写法也红 (0.4946ms)
+✔ LAYERS：登记的两条反向边绿，豁免不外溢到别的文件 (0.3516ms)
+✔ architecture: host/ never imports client-src/ (120.9187ms)
+✔ architecture: client-src/ reaches host/ only through the shared kernel (74.3672ms)
+✔ architecture: the L0 core imports only other L0 modules (7.8335ms)
+✔ architecture: scripts/ never imports client-src/ (82.1652ms)
+✔ architecture: every client-src module is registered in the build REGIONS table (4.2519ms)
+✔ REGIONS: client-src/lib/transport.js is registered and client.js is regenerated (11.5902ms)
+✔ SHARED_KERNEL: host/protocol.js added, client-src imports nothing else from host/ (69.5177ms)
+✔ architecture: host/ never imports scripts/ (84.7301ms)
+✔ architecture: a client-src module imports every symbol it borrows (109.0106ms)
+✔ architecture: the loader boundary is the only ambient module (0.747ms)
+✔ architecture: the project-scope rule lives only in project-scope.js (20.9066ms)
+✔ architecture: session kind is asked of the registry, never sniffed off a session (0.7298ms)
+✔ architecture: every session-registry lookup carries a scope (44.1296ms)
+✔ architecture: nothing else may answer "which serial session?" (62.8176ms)
+✔ architecture: only ssh-storage.js turns a dataDir into stored state (45.9419ms)
+✔ architecture: serial open request rules live only in serial-open-options.js (54.6933ms)
+✔ architecture: the error-code family boundary lives only in operation-result.js (2.8981ms)
+✔ architecture: waiting for a device is decided only in device-wait.js (1.7483ms)
+✔ architecture: a serial-open rule has exactly one home (28.724ms)
+✔ G1 shell isolation: shell/ imports only protocol.js and operation-result.js from host/ (37.7218ms)
+✔ G1 shell isolation: shell/ never imports serialport, ssh2, koffi or host/*transport* (42.3633ms)
+✔ G2 mcp isolation: mcp/ imports only mcp-face, protocol and operation-result (2.374ms)
+✔ architecture: the retired flat /api/serialLog RPC surface stays out of production (369.8313ms)
+✔ architecture: the packaged client carries no retired serialLog method dialect (212.5892ms)
+✔ G3 single composition root: only app/ constructs SerialLogService, SshConnectService and SessionRegistry (161.0306ms)
+✔ G4 action names from protocol: registry equals protocol, no name retyped elsewhere (207.469ms)
+✔ LAYERS: app/ host/ mcp/ shell/ client-src/ documented and enforced (338.1347ms)
+✔ architecture: the documented L0 list matches the real core (0.589ms)
+✔ architecture: serial-service never references the profile service (3.3949ms)
+✔ architecture: the session-service loopback flag is gone from the whole repo (88.0917ms)
+✔ architecture: ssh-tool opens sessions only through the assembly module (0.6021ms)
+ℹ tests 62
+ℹ suites 0
+ℹ pass 62
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2597.8695
+[expert]
+REVIEW_EXP_LIMIT {"accepted":64,"stats":{"enabled":true,"gate":"enabled","opening":false,"sessions":1,"closedSessions":0,"snapshots":0,"traces":0,"activeTraces":0,"totalTraces":0,"plans":64,"experiments":64,"activeExperiments":64,"totalExperiments":64,"timers":64,"activeTimers":64,"historyBytes":28736,"traceBytes":0,"experimentBytes":1728,"planBytes":27008,"subscriptions":64,"buffers":{"traces":0,"experiments":1728,"plans":27008,"total":28736},"requests":64,"ledgerEntries":0,"ledgerPersistError":null,"ledgerLoadError":null,"grants":1,"limits":{"maxTracesPerSession":2,"maxRetainedTraces":64,"maxRetainedPlans":64,"maxRetainedExperiments":64,"maxHistoryBytes":1048576,"traceRetentionMs":300000,"experimentRetentionMs":300000,"planRetentionMs":300000}}}
+✔ review S10 boundary: maxRetainedExperiments + 1 simultaneously armed (370.1605ms)
+REVIEW_UNKNOWN_RESTART {"first":{"ok":false,"code":"restore_failed","after":"unknown","restore":"unverified"},"ledger":{"v":1,"entries":[{"key":"client:1:mcp:agent\u0000project-a\u0000device:esp32s3:CC:68:C7:8D:B4:0C:session:dbg-1:gen:1\u0000review-unknown","digest":"cdd3bd71e89f62f1135ac8d237b0c0058561a4c1b869cdcb585438025fa6a045","requestId":"review-unknown","action":"debug.control","operationId":"op-34368-2","targetKey":"device:esp32s3:CC:68:C7:8D:B4:0C:session:dbg-1:gen:1","instanceId":"4a4931375ff32943","pid":34368,"state":"unknown","outcome":"restore_failed","code":"restore_failed","reason":"link-unavailable-no-resume","reference":"op-34368-2","restore":"unverified","after":"unknown","captureStatus":"failed","warning":"link-unavailable-no-resume","createdAt":1760000000000,"reconciledAt":null,"reconcileReason":null}]},"second":{"ok":false,"code":"state_unknown","reason":"operation-reconciliation-required"},"requests":0}
+✔ review S6: completed unknown capture remains reconcilable after restart (1886.105ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2264.7836
+REVIEW_SPLIT_STOP {"ok":false,"code":"state_unknown","ownership":"external","restore":"preserved","resume":false,"stopLines":["Info : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000","Info : [esp32s3.cpu0] halted due to breakpoint","Info : [esp32s3.cpu0] Target halted, PC=0x42015a2b, debug_reason=00000000"]}
+✔ review S2 split external reason overrides generic stop debug_reason default (225.7415ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 234.027
+{"tools":17,"bytes":12287}
+[encoding]
+✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (6.8401ms)
+✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (43.039ms)
+✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (45.1481ms)
+✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (2288.305ms)
+✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (1640.9668ms)
+✔ build-client.mjs 写 client.js 时显式指定 utf8 (1.1821ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4037.6552
+[coverage]
+{"tracked":2922,"batches":[80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,80,42],"unique":2922,"output":2922,"complete":true}
+✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (6.5808ms)
+✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (38.4026ms)
+✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (40.4359ms)
+✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (2318.7657ms)
+✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (1615.2457ms)
+✔ build-client.mjs 写 client.js 时显式指定 utf8 (0.7779ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4031.2504
