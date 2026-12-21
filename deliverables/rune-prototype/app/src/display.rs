@@ -7,12 +7,13 @@ use crate::host_adapter::{
     host_submit_rename, host_subscribed_to, host_toggle_split,
 };
 use crate::log_model::{
-    format_hex_bytes, format_rate, match_ranges, truncate_tab_name, with_commas, LogSource,
+    ansi_segments, format_hex_bytes, format_rate, log_row_height, log_wrap_row_count,
+    match_ranges, truncate_tab_name, with_commas, LogSource,
 };
 use std::ops::Range;
 
 use rune::{
-    Color, Cursor, Curve, Cx, Easing, El, GrowthSpec, ScrollSpec, Shadow, TextEdit, TextHighlight, col, el,
+    Color, Cursor, Curve, Cx, Easing, El, GrowthSpec, ScrollSpec, Shadow, Span, TextEdit, TextHighlight, col, el,
     row, text, text_input, memo,
 };
 
@@ -63,13 +64,34 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(settings_dialog(s, &t));
     }
     if s.history.open {
-        root = root
-            .child(history_scrim(&t))
-            .child(history_dialog(s, &t));
+        // R2 40：scrim flex 居中 + padding 28（旧 panel-css.js:1581-1597 的 .dsl-scrim）。
+        root = root.child(history_overlay(s, &t, cx.window_size().1));
     }
     // R1 15：480px 新建会话模态（dialog 30）。
     if s.new_session_modal {
         root = root.child(new_session_modal(s, &t));
+    }
+    // R2 39：过滤弹层（dialog 30）。
+    if s.filter_open {
+        root = root.child(filter_sheet(s, &t));
+    }
+    if s.serial_menu_open {
+        root = root.child(serial_menu_sheet(s, &t));
+    }
+    // R2 38：烧录仅在旧版风格弹层内（最小偏离，非常驻面板）。
+    if s.flash.open {
+        root = root.child(flash_sheet(s, &t));
+    }
+    // R2 43/44：独立日志查看器与归档查看（旧 sheet）。
+    if s.history.viewer_open {
+        root = root.child(log_viewer_sheet(s, &t, cx.window_size().0));
+    }
+    if s.history.archive.is_some() {
+        root = root.child(archive_sheet(s, &t, cx.window_size().1));
+    }
+    // R2 31：发送栏 62px 下拉的展开列表（浮层）。
+    if let Some(popup) = send_select_popup(s, &t) {
+        root = root.child(popup);
     }
     root
 }
@@ -163,6 +185,9 @@ fn sidebar(s: &State, t: &tokens::Tokens) -> El {
         // skeleton 8+8=16、tree_empty 12+8=20），树行 w_full 无 margin 随拖宽伸缩。
         .child(col().w_full().px(8.0).child(tree(s, t)));
     inner = inner.child(body);
+    if s.ssh.form {
+        inner = inner.child(ssh_form_card(s, t));
+    }
     inner = inner.child(sidebar_bottom(s, t));
     // R1 item 5：侧栏右缘 6px 拖宽带。
     inner = inner.child(sidebar_resizer(s, t));
@@ -1357,29 +1382,189 @@ pub(crate) fn host_stream_banner_state(s: &State) -> Option<(String, HostBannerT
     ))
 }
 
-fn host_stream_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
-    let (summary, tone) = host_stream_banner_state(s)?;
-    let color = match tone {
-        HostBannerTone::Muted => t.text2,
-        HostBannerTone::Warn => t.warn,
-        HostBannerTone::Danger => t.danger,
+#[derive(Clone, Copy)]
+pub(crate) enum PresenceTone {
+    Warn,
+    Danger,
+    Primary,
+    Success,
+    Muted,
+}
+
+/// R2 32：旧 panel-css.js:1278-1436 的 `.dsl-presence` 双行彩色条 —— padding 6/9、12px/1.45、
+/// 标题 + 副文，底色按 warn/danger/primary/success 混色。
+fn presence_banner(
+    t: &tokens::Tokens,
+    tone: PresenceTone,
+    title: impl Into<String>,
+    body: Option<String>,
+) -> El {
+    let (bg, border, ink) = match tone {
+        PresenceTone::Warn => (t.warn_soft, t.border1.mix(t.warn, 0.35), t.warn),
+        PresenceTone::Danger => (t.danger_soft, t.border1.mix(t.danger, 0.35), t.danger),
+        PresenceTone::Primary => (t.bg1.mix(t.accent, 0.08), t.border1.mix(t.accent, 0.30), t.accent),
+        PresenceTone::Success => (t.success_soft, t.border1.mix(t.success, 0.35), t.success_ink),
+        PresenceTone::Muted => (t.bg1.mix(t.text3, 0.08), t.border1.mix(t.text3, 0.30), t.text3),
     };
+    let mut main = col().gap(1.0).child(
+        text(title.into())
+            .font(tokens::UI_12_STRONG)
+            .color(ink)
+            .max_lines(2),
+    );
+    if let Some(body) = body {
+        main = main.child(
+            text(body)
+                .font(rune::TextStyle::new(12.0, 400.0).lh(17.4))
+                .color(t.text2)
+                .max_lines(3),
+        );
+    }
+    row()
+        .key("presence-banner")
+        .w_full()
+        .fill(bg)
+        .border_sides([0.0, 0.0, 0.5, 0.0], border)
+        .px(9.0)
+        .py(6.0)
+        .gap(7.0)
+        .items_start()
+        .child(icons::dot(6.0, ink).mt(5.0))
+        .child(main.grow(1.0).min_w(0.0))
+}
+
+/// R2 32：按 terminal-view.js:451-704 的状态机返回当前全部 presence 条（可多条同时出现）。
+fn host_presence_banners(s: &State, t: &tokens::Tokens) -> Vec<El> {
+    use host_source::LogStreamState;
+    let mut out = Vec::new();
+    if !s.host_mode {
+        return out;
+    }
+    if let Some(session) = s.host_selected.as_deref().and_then(|id| host_session(s, id)) {
+        match session.state.as_str() {
+            "flashing" => out.push(presence_banner(t, PresenceTone::Warn, "烧录中", None)),
+            "waiting-device" => out.push(presence_banner(t, PresenceTone::Warn, "等待设备唤醒", None)),
+            "ambiguous" => out.push(presence_banner(t, PresenceTone::Danger, "多设备匹配歧义", None)),
+            _ => {}
+        }
+    }
+    if s.host_subscriptions.get(s.host_selected.as_deref().unwrap_or("")).is_some() {
+        if matches!(s.host_status.state, LogStreamState::Reconnecting) {
+            let body = if s.host_status.reason.is_empty() {
+                None
+            } else {
+                Some(s.host_status.reason.clone())
+            };
+            out.push(presence_banner(t, PresenceTone::Primary, "正在重连", body));
+        }
+        if s.host_status.gap_lines > 0 {
+            out.push(presence_banner(
+                t,
+                PresenceTone::Warn,
+                format!("数据不连续：已丢弃 {} 行", s.host_status.gap_lines),
+                Some("Host 在这条连接上因消费过慢丢弃了日志帧；重载会话会用新快照补齐缓冲区里仍然保留的行。".to_string()),
+            ));
+        }
+        if s.host_dropped_lines > 0 {
+            out.push(presence_banner(
+                t,
+                PresenceTone::Warn,
+                format!("Host 缓冲：真丢 {} 行（重载补不回）", s.host_dropped_lines),
+                Some("已归档的行还在日志文件里；真丢的行重载也补不回。客户端已经收到的行不受影响。".to_string()),
+            ));
+        }
+        if s.host_status.snapshot_truncated_lines > 0 {
+            out.push(presence_banner(
+                t,
+                PresenceTone::Warn,
+                format!("数据不连续：已丢弃 {} 行", s.host_status.snapshot_truncated_lines),
+                Some("Host 在这条连接上因消费过慢丢弃了日志帧；重载会话会用新快照补齐缓冲区里仍然保留的行。".to_string()),
+            ));
+        }
+        // R2 32：终端串流状态（terminal-view.js:451-704 的 stream-silent / frozen / close-failed / debug-waiting 等）。
+        if s.stream_silent_secs > 0 {
+            out.push(presence_banner(
+                t,
+                PresenceTone::Danger,
+                format!("数据流已中断 {} 秒（收不到 Host 任何帧）", s.stream_silent_secs),
+                Some("日志、状态与速率都停在最后一帧上，等待不会自己恢复；连接或消费端可能已卡死。".to_string()),
+            ));
+        }
+        if s.stream_frozen_skipped > 0 {
+            out.push(presence_banner(
+                t,
+                PresenceTone::Muted,
+                "正在断开…（已停止刷新）",
+                Some(format!("冻结期间已跳过 {} 帧（到达但未显示）", s.stream_frozen_skipped)),
+            ));
+        }
+        if s.close_failed {
+            out.push(presence_banner(
+                t,
+                PresenceTone::Danger,
+                "断开失败，已恢复刷新",
+                Some("关闭请求没有完成，日志已恢复接收；冻结期间到达的行由新快照补回，任何丢失数字都只认宿主自己的账。".to_string()),
+            ));
+        }
+        if s.debug_waiting {
+            out.push(presence_banner(
+                t,
+                PresenceTone::Warn,
+                "调试等待",
+                Some("等待调试目标/命令进入可判定状态；只影响本会话。".to_string()),
+            ));
+        }
+    }
+    out
+}
+
+fn host_stream_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
+    // R2 32：旧版双行彩色条语言：标题 + 副文，padding 6/9、12/1.45。
+    let (summary, tone) = host_stream_banner_state(s)?;
+    let (title, body) = match summary.split_once(" · ") {
+        Some((a, b)) => (a.to_string(), Some(b.to_string())),
+        None => (summary.clone(), None),
+    };
+    let tone = match tone {
+        HostBannerTone::Muted => PresenceTone::Muted,
+        HostBannerTone::Warn => PresenceTone::Warn,
+        HostBannerTone::Danger => PresenceTone::Danger,
+    };
+    Some(presence_banner(t, tone, title, body).key("host-stream-banner"))
+}
+
+/// R2 33：旧版 `.dsl-debug-chip > summary` —— 日志工具栏内 22px 高、999 圆角胶囊。
+fn observe_chip(s: &State, session_id: &str, t: &tokens::Tokens) -> Option<El> {
+    let session = host_session(s, session_id)?;
+    let reading = s.observe_reading.get(session_id).map(String::as_str);
+    let view = crate::observe::session_view(&s.observe, session, reading)?;
+    let open = s.observe_open.get(session_id).copied().unwrap_or(false);
+    let device_label = if view.device.alias.is_empty() {
+        view.device.device_id.clone()
+    } else {
+        format!("{} · {}", view.device.alias, view.device.device_id)
+    };
+    let toggle_id = session_id.to_string();
     Some(
         row()
-            .key("host-stream-banner")
-            .w_full()
-            .h(24.0)
-            .fill(t.bg2)
-            .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
-            .pl(14.0)
-            .pr(8.0)
+            .key(format!("b6-chip-{session_id}"))
+            .h(22.0)
+            .px(6.0)
+            .radius(999.0)
+            .border(0.5, if open { t.success } else { t.border1 })
+            .fill(if open { t.bg1 } else { t.bg2 })
+            .gap(4.0)
             .items_center()
-            .child(
-                text(summary)
-                    .font(tokens::MONO_11)
-                    .color(color)
-                    .truncate(),
-            ),
+            .focusable(true)
+            .role("button")
+            .label("只读观测")
+            .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                let value = s.observe_open.entry(toggle_id.clone()).or_insert(false);
+                *value = !*value;
+            })
+            .child(text("只读观测").font(tokens::UI_12_STRONG).color(t.warn))
+            .child(text(device_label).font(tokens::UI_12).color(t.text2).max_lines(1).truncate())
+            .child(text(format!("{} 条", view.records.len())).font(tokens::MONO_11).color(t.text3)),
     )
 }
 
@@ -1392,25 +1577,10 @@ fn observation_block(s: &State, session_id: &str, t: &tokens::Tokens, compact: b
     let reading = s.observe_reading.get(session_id).map(String::as_str);
     let view = crate::observe::session_view(&s.observe, session, reading)?;
     let open = s.observe_open.get(session_id).copied().unwrap_or(false);
-    let device_label = if view.device.alias.is_empty() {
-        view.device.device_id.clone()
-    } else {
-        format!("{} · {}", view.device.alias, view.device.device_id)
-    };
-    let latest = view
-        .state
-        .and_then(|info| info.feedback_text.clone().or_else(|| info.recent_text.clone()))
-        .or_else(|| {
-            view.records.last().map(|record| {
-                if record.text.is_empty() {
-                    format!("{} · {}", record.action, record.phase)
-                } else {
-                    record.text.clone()
-                }
-            })
-        })
-        .unwrap_or_else(|| "尚无调试反馈".to_string())
-        .replace('\n', " ");
+    // R2 33：旧版只读观测是工具栏内 22px 胶囊 + 可展开记录区（max-height 240 / bg2 / 4-8）。
+    if !open {
+        return None;
+    }
     let mut counts = format!("窗口 {} 条", view.records.len());
     if let Some(total) = view.operations_total {
         counts.push_str(&format!(
@@ -1422,100 +1592,45 @@ fn observation_block(s: &State, session_id: &str, t: &tokens::Tokens, compact: b
             counts.push_str("（已截断）");
         }
     }
-    let reading_label = reading
-        .and_then(|key| view.records.iter().find(|record| record.key == key))
-        .map(|record| format!("展开中 {}", record.operation_label()))
-        .unwrap_or_default();
     let toggle_key = format!("b6-strip-{session_id}");
     let toggle_id = session_id.to_string();
-    let mut strip = row()
-        .key(format!("b6-strip-row-{session_id}"))
-        .w_full()
-        .h(30.0)
-        .fill(t.agent_soft)
-        .border_sides([0.0, 0.0, 0.5, 0.0], t.agent.alpha(0.35))
-        .pl(if compact { 6.0 } else { 10.0 })
-        .pr(8.0)
-        .gap(if compact { 4.0 } else { 7.0 })
-        .items_center()
-        .child(icons::dot(6.0, if view.list_error.is_some() { t.warn } else { t.agent }))
-        .child(
-            text(if compact { "只读" } else { "只读观测" })
-                .font(tokens::UI_11_TIGHT)
-                .color(t.agent)
-                .max_lines(1),
-        )
-        .child(
-            text(device_label)
-                .font(tokens::UI_12_STRONG)
-                .color(t.text1)
-                .grow(1.0)
-                .min_w(0.0)
-                .max_lines(1)
-                .truncate(),
-        );
-    if compact {
-        strip = strip.child(
-            text(format!("{} 条", view.records.len()))
-                .font(tokens::MONO_11)
-                .color(t.text3)
-                .max_lines(1),
-        );
-    } else {
-        strip = strip
-            .child(
-                text(latest)
-                    .key(format!("b6-latest-{session_id}"))
-                    .font(tokens::UI_12)
-                    .color(t.text2)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .truncate(),
-            )
-            .child(
-                text(counts)
-                    .key(format!("b6-counts-{session_id}"))
-                    .font(tokens::MONO_11)
-                    .color(t.text3)
-                    .max_lines(1),
-            );
-        if !reading_label.is_empty() {
-            strip = strip.child(
-                text(reading_label)
-                    .font(tokens::MONO_11)
-                    .color(t.agent)
-                    .max_lines(1),
-            );
-        }
-    }
     let mut block = col()
         .key(format!("b6-observe-{session_id}"))
         .w_full()
-        .fill(t.bg1)
+        .fill(t.bg2)
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+        .px(8.0)
+        .py(4.0)
+        .gap(3.0)
+        .max_h(240.0)
+        .scroll(ScrollSpec { stick_bottom: false })
         .child(
-            strip.child(
-                el()
-                    .key(toggle_key)
-                    .h(22.0)
-                    .px(8.0)
-                    .radius(6.0)
-                    .border(0.5, t.border4)
-                    .center()
-                    .hover_fill(t.hover)
-                    .focusable(true)
-                    .role("button")
-                    .label(if open { "收起观测记录" } else { "展开观测记录" })
-                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                        let value = s.observe_open.entry(toggle_id.clone()).or_insert(false);
-                        *value = !*value;
-                    })
-                    .child(
-                        text(if open { "收起记录" } else { "展开记录" })
-                            .font(tokens::UI_11)
-                            .color(t.text1),
-                    ),
-            ),
+            row()
+                .key(format!("b6-records-head-{session_id}"))
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(text("只读观测记录").font(tokens::UI_12_STRONG).color(t.text1))
+                .child(text(counts).font(tokens::MONO_11).color(t.text3))
+                .child(el().grow(1.0))
+                .child(
+                    el()
+                        .key(toggle_key)
+                        .h(22.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .border(0.5, t.border4)
+                        .center()
+                        .hover_fill(t.hover)
+                        .focusable(true)
+                        .role("button")
+                        .label("收起观测记录")
+                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                            let value = s.observe_open.entry(toggle_id.clone()).or_insert(false);
+                            *value = !*value;
+                        })
+                        .child(text("收起记录").font(tokens::UI_11).color(t.text1)),
+                ),
         );
     if let Some(error) = view.list_error.as_ref() {
         block = block.child(
@@ -1540,9 +1655,6 @@ fn observation_block(s: &State, session_id: &str, t: &tokens::Tokens, compact: b
                 .pr(10.0)
                 .py(3.0),
         );
-    }
-    if !open {
-        return Some(block);
     }
     let (visible, pinned) = crate::observe::visible_records(&view.records, reading);
     let limit = if compact { 3 } else { 5 };
@@ -1752,20 +1864,15 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg0)
         .corners([16.0, 0.0, 0.0, 0.0])
         .clip_corners([16.0, 0.0, 0.0, 0.0]);
-    let serial_selected = s
-        .host_selected
-        .as_deref()
-        .and_then(|id| host_session(s, id))
-        .is_some_and(|session| session.session_type == "serial");
-    let body=if s.ssh.form {body.child(ssh_form(s,t))}
-        else if s.host_mode && (s.serial.opening || serial::target(s).is_some() || (s.flash.open && serial_selected)) {
-            let body = body.child(serial_tools(s,t));
-            if s.flash.open && serial_selected { body.child(flash_panel(s,t)) } else { body }
-        }else{body};
+    // R2 36/37/38：SSH 草稿卡回侧栏（ssh_form_card）；串口工具条/烧录面板常驻块已按旧版删除，
+    // 入口收进侧栏卡/发送栏/状态横幅（flash_sheet 为旧版风格弹层的最小偏离，见报告）。
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
         if s.host_mode && !is_startup_loading(s) {
             if let Some(banner) = host_stream_banner(s, t) {
+                page = page.child(banner);
+            }
+            for banner in host_presence_banners(s, t) {
                 page = page.child(banner);
             }
             if let Some(banner) = host_action_error_banner(s, t) {
@@ -1776,9 +1883,9 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             let terminal=ssh_terminal(s,t);
             if let Some(id)=&s.host_split {
                 return if s.host_split_vertical {
-                    page.child(col().grow(1.).min_h(0.).child(terminal).child(split_pane(s,id,t)))
+                    page.child(col().grow(1.).min_h(0.).padding(6.).gap(1.).fill(t.bg0).child(terminal).child(split_pane(s,id,t)))
                 } else {
-                    page.child(row().grow(1.).min_h(0.).child(terminal).child(split_pane(s,id,t)))
+                    page.child(row().grow(1.).min_h(0.).padding(6.).gap(1.).fill(t.bg0).child(terminal).child(split_pane(s,id,t)))
                 };
             }
             return page.child(terminal)
@@ -1794,15 +1901,14 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                     .min_w(0.0)
                     .min_h(0.0)
                     .fill(t.bg0);
+                let mut active = active_pane.child(pane_actions(s, t));
                 if let Some(id) = s.host_selected.as_deref() {
                     if let Some(block) = observation_block(s, id, t, false) {
-                        active_pane = active_pane.child(block);
+                        active = active.child(block);
                     }
                 }
-                let active = active_pane
-                    .child(pane_actions(s, t))
-                    .child(log_area(s, t))
-                    .child(send_bar(s, t));
+                let active = active.child(log_area(s, t)).child(send_bar(s, t));
+                // R2 34：旧 panel-css.js:880-919 + window.html:837（壳里 gap 1px）——外 padding 6。
                 page = if s.host_split_vertical {
                     page.child(
                         col()
@@ -1810,8 +1916,9 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                             .w_full()
                             .grow(1.0)
                             .min_h(0.0)
-                            .gap(0.5)
-                            .fill(t.border1)
+                            .padding(6.0)
+                            .gap(1.0)
+                            .fill(t.bg0)
                             .child(active)
                             .child(split_pane(s, &split_id, t)),
                     )
@@ -1822,27 +1929,33 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                             .w_full()
                             .grow(1.0)
                             .min_h(0.0)
-                            .gap(0.5)
-                            .fill(t.border1)
+                            .padding(6.0)
+                            .gap(1.0)
+                            .fill(t.bg0)
                             .child(active)
                             .child(split_pane(s, &split_id, t)),
                     )
                 };
                 return page;
             }
+        }
+        page = page.child(pane_actions(s, t));
+        if s.host_mode {
             if let Some(id) = s.host_selected.as_deref() {
                 if let Some(block) = observation_block(s, id, t, false) {
                     page = page.child(block);
                 }
             }
         }
-        page.child(pane_actions(s, t))
-            .child(log_area(s, t))
+        page.child(log_area(s, t))
             .child(send_bar(s, t))
     } else {
         let mut page = body;
         if s.host_mode && !is_startup_loading(s) {
             if let Some(banner) = host_stream_banner(s, t) {
+                page = page.child(banner);
+            }
+            for banner in host_presence_banners(s, t) {
                 page = page.child(banner);
             }
             if let Some(banner) = host_action_error_banner(s, t) {
@@ -1908,15 +2021,8 @@ fn host_action_error_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
 }
 
 fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
-    let session = host_session(s, id);
-    let title = session.map(|s| s.title()).unwrap_or_else(|| id.to_string());
-    let dot = match session {
-        Some(session) if session.online() => t.success,
-        Some(session) if session.state == "error" => t.danger,
-        Some(session) if session.session_type == "ssh" => t.accent,
-        _ => t.warn,
-    };
-    let id_click = id.to_string();
+    // R2 34：旧版 .dsl-pane.dsl-pane-secondary-split（accent 45% 混色边框）；
+    // 旧版没有分栏头/脚信息条（Rune 新增的 34px 头 + 24px 脚已删）。
     let buffer: Option<&SessionBuffer> = s.host_buffers.get(id);
     let line_count = buffer.map_or(0, |b| b.lines.len());
     let mut log = col()
@@ -1942,7 +2048,7 @@ fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
     }
     if line_count == 0 {
         log = log.child(
-            text(if session.is_some_and(|session| session.session_type == "ssh") {
+            text(if host_session(s, id).is_some_and(|session| session.session_type == "ssh") {
                 "SSH 终端（B4 接入）"
             } else {
                 "等待该会话日志…"
@@ -1951,61 +2057,15 @@ fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
             .color(t.text3),
         );
     }
-    let state_text = match session.map(|session| session.state.as_str()) {
-        Some(state) => state.to_string(),
-        None => "unknown".to_string(),
-    };
     col()
         .key(format!("split-pane-{id}"))
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .fill(t.bg0)
-        .child(
-            row()
-                .key(format!("split-head-{id}"))
-                .w_full()
-                .h(34.0)
-                .fill(t.bg2)
-                .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
-                .pl(9.0)
-                .pr(8.0)
-                .gap(6.0)
-                .items_center()
-                .hover_fill(t.bg3)
-                .focusable(true)
-                .role("button")
-                .label(format!("激活分栏会话 {title}"))
-                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                    let _ = activate_host_session(s, &id_click);
-                })
-                .child(icons::dot(6.0, dot))
-                .child(
-                    text(truncate_tab_name(&title))
-                        .font(tokens::UI_12_STRONG)
-                        .color(t.text1)
-                        .grow(1.0)
-                        .max_lines(1),
-                )
-                .child(text("点击激活").font(tokens::UI_12).color(t.text3)),
-        )
-        .child(observation_block(s, id, t, true).unwrap_or_else(|| col().key(format!("split-observe-none-{id}"))))
+        .border(0.5, t.border1.mix(t.success, 0.45))
+        .radius(12.0)
         .child(log)
-        .child(
-            row()
-                .key(format!("split-foot-{id}"))
-                .w_full()
-                .h(24.0)
-                .fill(t.bg1)
-                .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
-                .pl(10.0)
-                .items_center()
-                .child(
-                    text(format!("{} · {state_text} · {line_count} 行", id))
-                        .font(tokens::UI_12)
-                        .color(t.text3),
-                ),
-        )
 }
 
 fn host_rename_card(s: &State, t: &tokens::Tokens) -> El {
@@ -2153,47 +2213,67 @@ fn terminal_replay_view(s: &State, t: &tokens::Tokens) -> El {
         )
 }
 
+fn tab_name(session: &host_source::SessionInfo) -> String {
+    if session.session_type == "ssh" {
+        if !session.user.is_empty() || !session.host.is_empty() {
+            return format!("{}@{}", session.user, session.host);
+        }
+        if !session.path.is_empty() {
+            return session.path.clone();
+        }
+    }
+    if !session.path.is_empty() {
+        session.path.clone()
+    } else if !session.name.is_empty() {
+        session.name.clone()
+    } else if session.session_type == "ssh" {
+        "SSH 会话".to_string()
+    } else {
+        "未知串口".to_string()
+    }
+}
+
 fn tabs(s: &State, t: &tokens::Tokens) -> El {
-    let mut bar = row()
+    // R2 24：旧 panel-css.js:680-699 —— min-height 40、padding 5/8、gap 6、底边 0.5；
+    // 标签区 .dsl-tab-scroll 横向滚动（gap 4）+ scrollbar-width:thin。
+    let bar = row()
         .key("tabs")
         .w_full()
-        .h(41.0)
+        .min_h(40.0)
         .fill(t.sidebar)
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
         .pl(8.0)
         .pr(8.0)
         .pt(5.0)
-        .gap(6.0);
+        .pb(5.0)
+        .gap(6.0)
+        .items_center();
     if !s.host_mode {
-        return bar.child(fixture_tab(s, t));
+        let scroll = row()
+            .key("tab-scroll")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .items_center()
+            .scroll_x()
+            .child(fixture_tab(s, t));
+        return bar.child(scroll);
     }
+    // R2 F10：旧 panel.js:211-217 无 tab 时整条不占位。
     if s.host_tabs.is_empty() {
-        return bar.child(
-            col()
-                .key("tab-active")
-                .h(30.0)
-                .pt(1.0)
-                .radius(8.0)
-                .fill(t.bg3)
-                .border(0.5, t.border3)
-                .child(
-                    row()
-                        .h(26.0)
-                        .pl(11.0)
-                        .pr(7.0)
-                        .items_center()
-                        .gap(6.0)
-                        .child(icons::dot(6.0, t.text3))
-                        .child(text("HOST").font(tokens::UI_12_STRONG).color(t.text3)),
-                ),
-        );
+        return col().key("tabs-empty").w_full();
     }
+    let mut scroll = row()
+        .key("tab-scroll")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .items_center()
+        .scroll_x();
     for id in &s.host_tabs {
         let session = host_session(s, id);
         let title = match session {
-            Some(session) => {
-                if session.path.is_empty() { session.title() } else { session.path.clone() }
-            }
+            Some(session) => tab_name(session),
             None => id.clone(),
         };
         let dot = match session {
@@ -2204,22 +2284,80 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
             _ => t.warn,
         };
         let active = s.host_selected.as_deref() == Some(id.as_str());
+        let split = s.host_split.as_deref() == Some(id.as_str());
         let id_click = id.clone();
         let id_close = id.clone();
+        let id_drag = id.clone();
+        // 旧 panel-css.js:712-737：active = bg3 + inset 0 -2px primary；split = accent 边框/底色/下划线。
+        let (tab_fill, tab_border, tab_shadow, name_color, close_color) = if split {
+            (
+                t.bg1.mix(t.success, 0.10),
+                t.border1.mix(t.success, 0.38),
+                Some(t.success),
+                t.success_ink,
+                t.success_ink,
+            )
+        } else if active {
+            (t.bg3, t.border3, Some(t.accent), t.accent, t.accent)
+        } else {
+            (Color::TRANSPARENT, Color::TRANSPARENT, None, t.text2, t.text3)
+        };
+        let close_disabled = session.is_some_and(|session| session.state == "disconnecting")
+            || crate::flash::flashing_now(s);
         let mut tab = col()
             .key(format!("tab-{id}"))
             .h(30.0)
             .pt(1.0)
             .radius(8.0)
-            .fill(if active { t.bg3 } else { Color::TRANSPARENT })
-            .border(0.5, if active { t.border3 } else { Color::TRANSPARENT })
+            .fill(tab_fill)
+            .border(0.5, tab_border)
             .clip_corners([8.0, 8.0, 8.0, 8.0])
-            .hover_fill(t.bg2)
+            .hover_fill(t.hover)
             .focusable(true)
             .role("tab")
             .label(format!("会话 {title}"))
             .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
                 let _ = activate_host_session(s, &id_click);
+            })
+            .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+                // R2 F12：旧 panel.js:249-274 标签可拖动重排（位移阈值在 Rune 的 drag 里）。
+                match d.phase {
+                    rune::Phase::Down => {
+                        s.host_tab_drag = Some(id_drag.clone());
+                        s.host_tab_drop = None;
+                    }
+                    rune::Phase::Move => {
+                        if let Some(from) = s.host_tab_drag.clone() {
+                            let from_index =
+                                s.host_tabs.iter().position(|x| x == &from).unwrap_or(0);
+                            let delta = (d.dx / 120.0).round() as i32;
+                            let target = (from_index as i32 + delta)
+                                .clamp(0, s.host_tabs.len().saturating_sub(1) as i32)
+                                as usize;
+                            s.host_tab_drop = s
+                                .host_tabs
+                                .get(target)
+                                .cloned()
+                                .filter(|tid| tid != &from);
+                        }
+                    }
+                    rune::Phase::Up => {
+                        if let (Some(from), Some(to)) = (
+                            s.host_tab_drag.clone(),
+                            s.host_tab_drop.take(),
+                        ) {
+                            if let (Some(a), Some(b)) = (
+                                s.host_tabs.iter().position(|x| x == &from),
+                                s.host_tabs.iter().position(|x| x == &to),
+                            ) {
+                                let item = s.host_tabs.remove(a);
+                                let b = if a < b { b.saturating_sub(1) } else { b };
+                                s.host_tabs.insert(b, item);
+                            }
+                        }
+                        s.host_tab_drag = None;
+                    }
+                }
             })
             .child(
                 row()
@@ -2232,7 +2370,7 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
                     .child(
                         text(truncate_tab_name(&title))
                             .font(tokens::UI_12_STRONG)
-                            .color(if active { t.accent } else { t.text2 })
+                            .color(name_color)
                             .max_w(96.0)
                             .max_lines(1),
                     )
@@ -2242,22 +2380,30 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
                             .radius(4.0)
                             .center()
                             .hover_fill(t.hover)
-                            .focusable(true)
+                            .focusable(!close_disabled)
+                            .disabled(close_disabled)
                             .role("button")
                             .label(format!("关闭会话 {title}"))
                             .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
                                 host_close_session(s, &id_close);
                             })
-                            .child(icons::icon(icons::CLOSE, 11.0, if active { t.accent } else { t.text3 })),
+                            .child(icons::icon(icons::CLOSE, 11.0, close_color)),
                     ),
             );
-        if active {
-            tab = tab.child(el().w_full().h(2.0).fill(t.accent));
+        if let Some(shadow) = tab_shadow {
+            tab = tab.box_shadow(Shadow {
+                x: 0.0,
+                y: -2.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: shadow,
+                inset: true,
+            });
         }
-        bar = bar.child(tab);
+        scroll = scroll.child(tab);
     }
     // R1 22：旧版无标签条“改名”按钮（改名走右键菜单 / F2 行内）。
-    bar
+    bar.child(scroll)
 }
 
 fn fixture_tab(s: &State, t: &tokens::Tokens) -> El {
@@ -2273,6 +2419,14 @@ fn fixture_tab(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg3)
         .border(0.5, t.border3)
         .clip_corners([8.0, 8.0, 8.0, 8.0])
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: -2.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: t.accent,
+            inset: true,
+        })
         .child(
             row()
                 .h(26.0)
@@ -2302,7 +2456,6 @@ fn fixture_tab(s: &State, t: &tokens::Tokens) -> El {
                         .child(icons::icon(icons::CLOSE, 11.0, t.accent)),
                 ),
         )
-        .child(el().w_full().h(2.0).fill(t.accent))
 }
 
 fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
@@ -2315,8 +2468,6 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
         .pl(6.0)
         .pr(6.0)
-        .pt(if crate::flash::flashing_now(s) { 1.0 } else { 0.0 })
-        .pb(2.0)
         .gap(3.0)
         .items_center()
         .child(
@@ -2341,17 +2492,18 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
                 )
                 .child(text("行").font(tokens::UI_12).color(t.text2)),
         );
-    let auto_border = if s.auto_scroll {
-        if s.dark { Color::srgb(0x306344) } else { Color::srgb(0xA4C7B1) }
-    } else {
-        t.border4
-    };
+    if let Some(id) = s.host_selected.as_deref() {
+        if let Some(chip) = observe_chip(s, id, t) {
+            actions = actions.child(chip);
+        }
+    }
+    // R2 26：旧 panel-css.js:1013-1030 —— 11px、padding 2/8；按下态 success-ink 边框 35% 混色，否则 opacity .55。
+    let auto_border = if s.auto_scroll { t.border1.mix(t.success, 0.35) } else { t.border4 };
     actions = actions.child(
         row()
             .key("autoscroll-toggle")
-            .h(23.0)
-            .pl(9.0)
-            .pr(9.0)
+            .px(8.0)
+            .py(2.0)
             .radius(8.0)
             .border(0.5, auto_border)
             .center()
@@ -2359,6 +2511,7 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
             .focusable(true)
             .role("button")
             .label("自动滚动")
+            .opacity(if s.auto_scroll { 1.0 } else { 0.55 })
             .on_press(|s: &mut State, tx: &mut rune::Tx| {
                 s.auto_scroll = !s.auto_scroll;
                 s.pin_bottom = s.auto_scroll;
@@ -2369,21 +2522,16 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
             })
             .child(
                 text("自动滚动")
-                    .font(tokens::UI_12)
+                    .font(tokens::UI_11)
                     .color(if s.auto_scroll { t.success_ink } else { t.text2 }),
             ),
     );
     let hex_color = if s.hex_view { t.success_ink } else { t.text2 };
-    let hex_border = if s.hex_view {
-        if s.dark { Color::srgb(0x306344) } else { Color::srgb(0xA4C7B1) }
-    } else {
-        t.border4
-    };
+    let hex_border = if s.hex_view { t.border1.mix(t.success, 0.35) } else { t.border4 };
     let mut hex_button = row()
         .key("hex-toggle")
-        .h(23.0)
-        .pl(9.0)
-        .pr(9.0)
+        .px(8.0)
+        .py(2.0)
         .radius(8.0)
         .border(0.5, hex_border)
         .center()
@@ -2394,7 +2542,7 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
         .on_press(|s: &mut State, _tx: &mut rune::Tx| {
             s.hex_view = !s.hex_view;
         })
-        .child(text("HEX").font(tokens::UI_12).color(hex_color));
+        .child(text("HEX").font(tokens::UI_11).color(hex_color));
     if !s.hex_view {
         hex_button = hex_button.opacity(0.55);
     }
@@ -2412,7 +2560,9 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
         .child(
             row()
                 .key("log-search")
-                .w(240.0)
+                .grow(1.0)
+                .min_w(150.0)
+                .max_w(240.0)
                 .h(26.0)
                 .radius(8.0)
                 .fill(t.bg3)
@@ -2439,24 +2589,25 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
         .child(
             row()
                 .key("filter-summary")
-                .w(67.0)
                 .h(25.0)
-                .px(7.0)
+                .px(6.0)
                 .radius(8.0)
                 .fill(t.bg1)
                 .border(0.5, t.border4)
                 .center()
                 .gap(5.0)
-                .focusable(false)
-                .disabled(true)
+                .focusable(true)
                 .role("button")
-                .label("过滤（原型未实现）")
-                .help("原型未实现：过滤浮层")
+                .label("过滤")
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    s.filter_open = !s.filter_open;
+                })
                 .child(icons::icon(icons::FILTER, 12.0, t.text2))
+                .child(text("过滤").font(tokens::UI_12).color(t.text2))
                 .child(
-                    text(format!("过滤 {}", s.filter_count))
-                        .font(tokens::UI_12)
-                        .color(t.text2),
+                    text(format!("{}", filter_active_count(s)))
+                        .font(tokens::UI_12_STRONG)
+                        .color(t.text1),
                 ),
         );
     let copy_icon = if s.copy_status.is_some() { icons::COPY } else { icons::COPY };
@@ -2502,9 +2653,43 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
                 s.thumb_top = 13.0;
                 s.log_revision = s.log_revision.wrapping_add(1);
             }),
-        ));
+        ))
+        .child(
+            el().key("serial-tools-menu")
+                .h(25.0)
+                .px(6.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(t.hover)
+                .focusable(true)
+                .role("button")
+                .label("串口工具")
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| s.serial_menu_open = !s.serial_menu_open)
+                .child(text("串口").font(tokens::UI_12).color(t.text2)),
+        );
     let _ = term;
     actions
+}
+
+/// R2 39：日志工具栏「过滤 N」的 N —— 已启用的过滤条件数（级别非全选算 1 条）。
+pub(crate) fn filter_active_count(s: &State) -> u32 {
+    let mut n = 0;
+    if s.filter_levels.iter().any(|on| !*on) {
+        n += 1;
+    }
+    if !s.filter_tag.text.trim().is_empty() {
+        n += 1;
+    }
+    if !s.filter_include.text.trim().is_empty() {
+        n += 1;
+    }
+    if !s.filter_exclude.text.trim().is_empty() {
+        n += 1;
+    }
+    if !s.filter_search.text.trim().is_empty() {
+        n += 1;
+    }
+    n
 }
 
 fn pane_icon_button(
@@ -2547,6 +2732,22 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
         .min(visible)
         .saturating_sub(s.last_visible.max(s.first_visible));
     let mut area = col().key("log-area").w_full().grow(1.0).min_h(0.0);
+    // R2 28：旧 terminal-view.js:405-418 + panel-css.js:1030-1035 —— 居中 padding 28/16、12/1.6 muted。
+    if visible == 0 {
+        return area.child(
+            col()
+                .key("log-empty")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .pt(28.0)
+                .pb(28.0)
+                .pl(16.0)
+                .pr(16.0)
+                .child(text(log_empty_text(s)).font(tokens::UI_12).color(t.text2)),
+        );
+    }
     if hidden_above > 0 {
         area = area.child(
             row()
@@ -2559,7 +2760,7 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
                 .items_center()
                 .child(
                     text(format!("… 上方还有 {hidden_above} 行"))
-                        .font(tokens::UI_12)
+                        .font(tokens::MONO_12_LH19)
                         .color(t.text2),
                 ),
         );
@@ -2575,7 +2776,7 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
                 .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
                 .pl(10.0)
                 .items_center()
-                .hover_fill(t.bg3)
+                .hover_group()
                 .focusable(true)
                 .role("button")
                 .label("跳到底部")
@@ -2587,12 +2788,34 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
                 })
                 .child(
                     text(format!("… 下方还有 {hidden_below} 行 · 跳到底部"))
-                        .font(tokens::UI_13)
-                        .color(t.text2),
+                        .font(tokens::MONO_12_LH19)
+                        .color(t.text2)
+                        .group_color(t.accent),
                 ),
         );
     }
     area
+}
+
+fn log_empty_text(s: &State) -> String {
+    if s.paused && s.pending_count > 0 {
+        return format!("已暂停 · {} 条新日志", s.pending_count);
+    }
+    if s.line_total_rows() > 0 {
+        return "没有符合当前过滤条件的日志。".to_string();
+    }
+    let state = s
+        .host_selected
+        .as_deref()
+        .and_then(|id| host_session(s, id))
+        .map(|session| session.state.as_str())
+        .unwrap_or("");
+    match state {
+        "waiting-device" => "等待设备唤醒".to_string(),
+        "ambiguous" => "多设备匹配歧义".to_string(),
+        "open" | "connected" => "正在等待日志数据…".to_string(),
+        _ => "连接后开始查看日志。".to_string(),
+    }
 }
 
 fn log_stack(s: &State, t: &tokens::Tokens) -> El {
@@ -2606,9 +2829,9 @@ fn log_stack(s: &State, t: &tokens::Tokens) -> El {
         .child(
             col()
                 .key("log-scrollbar")
-                .w(10.0)
+                .w(6.0)
                 .h_full()
-                .fill(t.bg2)
+                .fill(Color::TRANSPARENT)
                 .on_drag(|s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
                     match drag.phase {
                         rune::Phase::Down => {
@@ -2629,29 +2852,49 @@ fn log_stack(s: &State, t: &tokens::Tokens) -> El {
                 })
                 .child(
                     el().key("log-thumb")
-                        .absolute(2.0, thumb)
+                        .absolute(0.0, thumb)
                         .size(6.0, 11.0)
                         .radius(3.0)
-                        .fill(Color::srgb(0x9F9F9F)),
+                        .fill(if s.dark { Color::srgb(0x6B6B6F) } else { Color::srgb(0xBFC2C8) }),
                 ),
         )
+}
+
+fn log_time_text(seq: u64) -> String {
+    let ms = seq % 1000;
+    let secs = (seq / 1000) % 60;
+    let mins = (seq / 60000) % 60;
+    format!("{mins:02}:{secs:02}:00.{ms:03}")
 }
 
 fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
     let text_color = t.success_ink;
     let hit_bg = t.warn.alpha(0.24);
     let row_border = t.border1;
-    let flash_tag_bg = t.success.alpha(0.12);
-    let flash_tag_ink = t.success_ink;
-    let accent_ink = t.accent_ink;
+    // R2 F16：旧 panel-css.js:1154 .dsl-tag-flash = accent-soft/accent-ink（蓝），不是 success 绿。
+    let flash_tag_bg = t.accent_soft;
+    let flash_tag_ink = t.accent_ink;
     let agent_color = t.agent;
     let agent_bg = t.agent.alpha(0.09);
+    let warn_ink = t.warn_ink;
+    let hover = t.hover;
+    let ui_text2 = t.text2;
+    let selected_bg = t.bg1.mix(t.accent, 0.08);
+    let ansi_faint = t.text3;
+    let ansi_danger = t.danger;
+    let ansi_success = t.success;
+    let ansi_warn = t.warn;
+    let ansi_accent = t.accent;
+    let ansi_text1 = t.text1;
     let term = s.search_term().to_string();
     let total_rows = s.total_rows();
     let visible = s.visible_count();
     let hex_view = s.hex_view;
     let revision = s.log_revision;
     let dark = s.dark;
+    let show_time = s.timestamps_on;
+    let show_level = s.levels_on;
+    let wrap_cols = s.log_wrap_cols;
     let copy_texts = s.copy_snapshot();
     col()
         .key("log")
@@ -2707,28 +2950,53 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
                         let identity = s.lines.get(i).map_or(0, |line| line.identity);
                         let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
                         let source = s.lines.get(i).map_or(LogSource::Serial, |line| line.source);
-                        return memo(format!("log-row-{seq}"), (identity, hex_view, dark, &term), || {
+                        let selected = s.log_selected == Some(seq);
+                        return memo(
+                            format!("log-row-{seq}"),
+                            (
+                                identity,
+                                hex_view,
+                                dark,
+                                &term,
+                                selected,
+                                show_time,
+                                show_level,
+                                wrap_cols,
+                            ),
+                            || {
                             let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
                             let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
-                            let display = if hex_view {
+                            let _rows = if hex_view { 1 } else { log_wrap_row_count(line, wrap_cols) };
+                            // R2 27：旧 log-view.js:610-689 —— 量宽后长行折行；未量到才单行省略。
+                            let display: String = if hex_view {
                                 format_hex_bytes(line)
                             } else {
-                                line.to_string()
+                                ansi_segments(line)
+                                    .iter()
+                                    .map(|(text, _)| text.as_str())
+                                    .collect::<String>()
                             };
                             let color = if hex_view {
-                                accent_ink
+                                // R2 27：旧 panel-css.js:1019 .dsl-log-hex = --dsl-accent-ink（绿）。
+                                text_color
                             } else if source == LogSource::Agent {
                                 agent_color
+                            } else if source == LogSource::Human {
+                                warn_ink
                             } else {
                                 text_color
                             };
-                            let mut label = text(display)
-                                .font(tokens::MONO_12)
+                            let mut label = text(display.clone())
+                                .font(tokens::MONO_12_LOG)
                                 .color(color)
-                                .selectable(true)
-                                .max_lines(1);
+                                .selectable(true);
+                            if !hex_view && wrap_cols == 0 {
+                                label = label.max_lines(1);
+                            } else if !hex_view {
+                                label = label.wrap_anywhere();
+                            }
                             if !hex_view && !term.is_empty() {
-                                let highlights: Vec<TextHighlight> = match_ranges(line, &term)
+                                let highlights: Vec<TextHighlight> = match_ranges(&display, &term)
                                     .into_iter()
                                     .map(|range| {
                                         TextHighlight::new(range, hit_bg)
@@ -2741,15 +3009,59 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
                                     label = label.text_highlights(highlights);
                                 }
                             }
+                            if !hex_view {
+                                let mut spans: Vec<Span> = Vec::new();
+                                let mut offset = 0usize;
+                                for (piece, code) in ansi_segments(line) {
+                                    if let Some(code) = code {
+                                        let end = offset + piece.len();
+                                        let c = match code {
+                                            30 | 90 => ansi_faint,
+                                            31 | 91 | 37 | 97 => ansi_danger,
+                                            32 | 92 => ansi_success,
+                                            33 | 93 => ansi_warn,
+                                            34 | 94 | 35 | 95 | 36 | 96 => ansi_accent,
+                                            _ => ansi_text1,
+                                        };
+                                        spans.push(Span::new(offset, end).color(c));
+                                    }
+                                    offset += piece.len();
+                                }
+                                if !spans.is_empty() {
+                                    label = label.spans(spans);
+                                }
+                            }
                             let mut r = row()
                                 .key(format!("log-row-{seq}"))
                                 .w_full()
-                                .h(27.0)
+                                .h(log_row_height(line, wrap_cols))
                                 .pl(10.0)
                                 .pr(10.0)
+                                .py(3.0)
                                 .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
-                                .items_center()
-                                .gap(5.0);
+                                .items_start()
+                                .gap(5.0)
+                                .hover_fill(hover)
+                                .fill(if selected { selected_bg } else { Color::TRANSPARENT })
+                                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                                    s.log_selected = if s.log_selected == Some(seq) { None } else { Some(seq) };
+                                });
+                            if show_time {
+                                r = r.child(
+                                    text(log_time_text(seq))
+                                        .font(tokens::UI_12)
+                                        .color(ui_text2)
+                                        .w(96.0),
+                                );
+                            }
+                            if show_level {
+                                r = r.child(
+                                    text("·")
+                                        .font(tokens::UI_12)
+                                        .color(ui_text2)
+                                        .w(42.0),
+                                );
+                            }
                             match source {
                                 LogSource::Flash => {
                                     r = r.child(
@@ -2779,6 +3091,14 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
                         });
                     },
                 )
+                .virtual_row_heights(move |s: &State, i| -> f32 {
+                    if i >= s.visible_count() {
+                        return 0.0;
+                    }
+                    let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
+                    if s.hex_view { 27.0 } else { log_row_height(line, s.log_wrap_cols) }
+                })
+                .virtual_row_heights_version((s.log_revision, s.log_wrap_cols, s.hex_view))
                 .virtual_rows_version((revision, visible))
                 .virtual_document_copy(revision, move |range| {
                     let start = range.start();
@@ -2824,27 +3144,21 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
     let readonly = flashing || (s.host_mode && serial::target(s).is_none());
     let border = if s.send_focused && !readonly { 1.0 } else { 0.5 };
     let border_color = if s.send_focused && !readonly { t.accent } else { t.border4 };
-    let send_bg = if readonly {
-        if s.dark {
-            Color::srgb(0x333B4B)
-        } else {
-            Color::srgb(0xD8E3FB)
-        }
-    } else {
-        t.accent
-    };
+    // R2 31：旧 panel-css.js:1220-1227 .dsl-tc-send:disabled = 18% primary + muted。
+    let send_bg = if readonly { t.bg1.mix(t.accent, 0.18) } else { t.accent };
     let send_fg = if readonly { t.text2 } else { Color::WHITE };
     row()
         .key("send-bar")
         .w_full()
-        .h(37.0)
+        .min_h(36.0)
         .fill(t.bg1)
         .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
         .pl(6.0)
         .pr(6.0)
-        .pt(5.0)
+        .pt(4.0)
+        .pb(4.0)
         .gap(5.0)
-        .items_start()
+        .items_center()
         .child(
             text_input(&s.send, tokens::MONO_12)
                 .key("send-input")
@@ -2866,8 +3180,6 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
         .child(
             row()
                 .key("send-mode")
-                .w(73.0)
-                .h(28.0)
                 .radius(8.0)
                 .border(0.5, t.border4)
                 .fill(t.bg2)
@@ -2893,7 +3205,7 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .role("button")
                 .label("发送")
                 .help("发送到当前串口")
-                .child(text("发送").font(tokens::UI_13).color(send_fg)),
+                .child(text("发送").font(tokens::UI_12).color(send_fg)),
         )
 }
 
@@ -2901,9 +3213,8 @@ fn send_mode_button(mode: usize, label: &'static str, s: &State, t: &tokens::Tok
     let on = s.send_mode == mode;
     let mut button = row()
         .key(if mode == 0 { "send-mode-text" } else { "send-mode-hex" })
-        .grow(1.0)
         .h(24.0)
-        .px(0.0)
+        .px(5.0)
         .radius(3.0)
         .fill(if on { t.bg1 } else { Color::TRANSPARENT });
     if on {
@@ -2931,6 +3242,7 @@ fn send_mode_button(mode: usize, label: &'static str, s: &State, t: &tokens::Tok
 }
 
 fn tc_select(key: &'static str, value: &'static str, t: &tokens::Tokens, dimmed: bool) -> El {
+    // R2 31：旧 panel-css.js:1205-1215 的 62px 原生 select —— 点击展开选项列表，不是点一下循环。
     let button = row()
         .key(key)
         .w(62.0)
@@ -2943,13 +3255,250 @@ fn tc_select(key: &'static str, value: &'static str, t: &tokens::Tokens, dimmed:
         .justify_between()
         .focusable(false)
         .disabled(dimmed)
-        .on_press(move |s:&mut State,_:&mut rune::Tx|if key=="send-ending"{s.serial.ending=(s.serial.ending+1)%4}else{s.serial.ascii=!s.serial.ascii})
+        .on_press(move |s: &mut State, _: &mut rune::Tx| {
+            let id = if key == "send-ending" { 1 } else { 2 };
+            s.send_select = if s.send_select == id { 0 } else { id };
+        })
         .role("button")
         .label(value)
-        .help("点击切换")
-        .child(text(value).font(tokens::UI_13).color(t.text1))
+        .help("点击展开列表")
+        .child(text(value).font(tokens::UI_12).color(t.text1))
         .child(icons::tri_down(10.0, 6.0, t.text1));
     if dimmed { button.opacity(0.7) } else { button }
+}
+
+fn send_select_popup(s: &State, t: &tokens::Tokens) -> Option<El> {
+    if s.send_select == 0 {
+        return None;
+    }
+    let options: Vec<(&'static str, &'static str)> = if s.send_select == 1 {
+        vec![("CRLF", "CRLF"), ("LF", "LF"), ("CR", "CR"), ("无", "无")]
+    } else {
+        vec![("UTF-8", "UTF-8"), ("ASCII", "ASCII")]
+    };
+    let mut list = col()
+        .key("send-select-popup")
+        .absolute(860.0, 730.0)
+        .w(120.0)
+        .padding(4.0)
+        .gap(1.0)
+        .radius(12.0)
+        .fill(t.bg2)
+        .border(0.5, t.border3)
+        .box_shadow(Shadow { x: 0.0, y: 4.0, blur: 16.0, spread: 0.0, color: Color::srgba(0x00000040), inset: false });
+    for (label, val) in options {
+        let current = (s.send_select == 1 && ["CRLF", "LF", "CR", "无"][s.serial.ending] == val)
+            || (s.send_select == 2 && ((s.serial.ascii && val == "ASCII") || (!s.serial.ascii && val == "UTF-8")));
+        let onclick_val = val.to_string();
+        list = list.child(
+            row()
+                .key(format!("send-select-opt-{val}"))
+                .w_full()
+                .h(26.0)
+                .px(6.0)
+                .radius(6.0)
+                .items_center()
+                .fill(if current { t.accent_soft } else { Color::TRANSPARENT })
+                .hover_fill(t.hover)
+                .focusable(true)
+                .role("button")
+                .on_press(move |s: &mut State, _: &mut rune::Tx| {
+                    if s.send_select == 1 {
+                        s.serial.ending = match onclick_val.as_str() {
+                            "CRLF" => 0,
+                            "LF" => 1,
+                            "CR" => 2,
+                            _ => 3,
+                        };
+                    } else {
+                        s.serial.ascii = onclick_val == "ASCII";
+                    }
+                    s.send_select = 0;
+                })
+                .child(text(label).font(tokens::UI_12).color(t.text1)),
+        );
+    }
+    Some(list)
+}
+
+// ────────────────────────── R2 39：过滤弹层（旧 sheets.js:337-455） ──────────────────────────
+
+fn filter_check_label(label: &'static str, on: bool, t: &tokens::Tokens) -> El {
+    row()
+        .gap(5.0)
+        .items_center()
+        .child(checkbox(on, 14.0, t))
+        .child(text(label).font(tokens::UI_12).color(t.text2))
+}
+
+fn filter_sheet(s: &State, t: &tokens::Tokens) -> El {
+    let close = |s: &mut State, _tx: &mut rune::Tx| s.filter_open = false;
+    let mut sheet = col()
+        .key("filter-sheet")
+        .w(640.0)
+        .max_h(700.0)
+        .radius(28.0)
+        .fill(t.bg2)
+        .px(14.0)
+        .py(14.0)
+        .gap(6.0)
+        .child(
+            row()
+                .key("filter-head")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(icons::icon(icons::FILTER, 16.0, t.text2))
+                .child(text("过滤与搜索").font(tokens::UI_16_MED).color(t.text1))
+                .child(text(s.host_selected.clone().unwrap_or_default()).font(tokens::UI_12).color(t.text3))
+                .child(el().grow(1.0))
+                .child(
+                    el().key("filter-close-x")
+                        .size(30.0, 30.0)
+                        .center()
+                        .hover_fill(t.hover)
+                        .focusable(true)
+                        .role("button")
+                        .label("关闭过滤")
+                        .on_press(close)
+                        .child(icons::icon(icons::CLOSE, 13.0, t.text2)),
+                ),
+        )
+        .child(
+            row()
+                .key("filter-level-field")
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(text("级别").font(tokens::UI_12).color(t.text2).w(156.0))
+                .child(
+                    row()
+                        .gap(12.0)
+                        .items_center()
+                        .child(filter_check_label("Info", s.filter_levels[0], t).on_press(|s: &mut State, _: &mut rune::Tx| s.filter_levels[0] = !s.filter_levels[0]))
+                        .child(filter_check_label("Warn", s.filter_levels[1], t).on_press(|s: &mut State, _: &mut rune::Tx| s.filter_levels[1] = !s.filter_levels[1]))
+                        .child(filter_check_label("Error", s.filter_levels[2], t).on_press(|s: &mut State, _: &mut rune::Tx| s.filter_levels[2] = !s.filter_levels[2]))
+                        .child(filter_check_label("Debug", s.filter_levels[3], t).on_press(|s: &mut State, _: &mut rune::Tx| s.filter_levels[3] = !s.filter_levels[3]))
+                        .child(filter_check_label("Verbose", s.filter_levels[4], t).on_press(|s: &mut State, _: &mut rune::Tx| s.filter_levels[4] = !s.filter_levels[4])),
+                ),
+        )
+        .child(
+            row().w_full().gap(10.0).items_center()
+                .child(text("TAG 过滤").font(tokens::UI_12).color(t.text2).w(156.0))
+                .child(
+                    text_input(&s.filter_tag, tokens::UI_12).key("filter-tag-input").grow(1.0).h(29.0).radius(8.0)
+                        .fill(t.bg3).border(0.5, t.border4).px(7.0).color(t.text1)
+                        .placeholder("例如 wifi 或 HTTP", t.text3).on_edit(|s: &mut State| &mut s.filter_tag),
+                ),
+        )
+        .child(
+            row().w_full().gap(10.0).items_center()
+                .child(text("匹配方式").font(tokens::UI_12).color(t.text2).w(156.0))
+                .child(
+                    row().key("filter-tag-mode").h(29.0).px(8.0).radius(8.0).border(0.5, t.border4).fill(t.bg3)
+                        .items_center().gap(6.0).focusable(true).role("button")
+                        .on_press(|s: &mut State, _: &mut rune::Tx| s.filter_tag_mode = 1 - s.filter_tag_mode)
+                        .child(text(if s.filter_tag_mode == 0 { "前缀匹配" } else { "精确匹配" }).font(tokens::UI_12).color(t.text1))
+                        .child(icons::tri_down(10.0, 6.0, t.text1)),
+                ),
+        )
+        .child(
+            row().w_full().gap(10.0).items_center()
+                .child(text("包含关键字").font(tokens::UI_12).color(t.text2).w(156.0))
+                .child(text_input(&s.filter_include, tokens::UI_12).key("filter-include-input").grow(1.0).h(29.0).radius(8.0)
+                    .fill(t.bg3).border(0.5, t.border4).px(7.0).color(t.text1)
+                    .placeholder("多个关键字用逗号分隔", t.text3).on_edit(|s: &mut State| &mut s.filter_include)),
+        )
+        .child(
+            row().w_full().gap(10.0).items_center()
+                .child(text("排除关键字").font(tokens::UI_12).color(t.text2).w(156.0))
+                .child(text_input(&s.filter_exclude, tokens::UI_12).key("filter-exclude-input").grow(1.0).h(29.0).radius(8.0)
+                    .fill(t.bg3).border(0.5, t.border4).px(7.0).color(t.text1)
+                    .placeholder("多个关键字用逗号分隔", t.text3).on_edit(|s: &mut State| &mut s.filter_exclude)),
+        )
+        .child(
+            row().w_full().gap(10.0).items_center()
+                .child(text("搜索").font(tokens::UI_12).color(t.text2).w(156.0))
+                .child(text_input(&s.filter_search, tokens::UI_12).key("filter-search-input").grow(1.0).h(29.0).radius(8.0)
+                    .fill(t.bg3).border(0.5, t.border4).px(7.0).color(t.text1)
+                    .placeholder("在可见日志中搜索", t.text3).on_edit(|s: &mut State| &mut s.filter_search)),
+        )
+        .child(
+            row().w_full().gap(8.0).items_center().pt(10.0)
+                .child(
+                    el().key("filter-reset").h(28.0).px(10.0).radius(8.0).border(0.5, t.border4).fill(t.bg3)
+                        .center().hover_fill(t.hover).focusable(true).role("button").label("重置")
+                        .on_press(|s: &mut State, _: &mut rune::Tx| {
+                            s.filter_levels = [true; 5];
+                            s.filter_tag = TextEdit::new("");
+                            s.filter_tag_mode = 0;
+                            s.filter_include = TextEdit::new("");
+                            s.filter_exclude = TextEdit::new("");
+                            s.filter_search = TextEdit::new("");
+                        })
+                        .child(text("重置").font(tokens::UI_12).color(t.text1)),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    el().key("filter-close").h(28.0).px(10.0).radius(8.0).border(0.5, t.border4).fill(t.bg3)
+                        .center().hover_fill(t.hover).focusable(true).role("button").label("关闭过滤")
+                        .on_press(close)
+                        .child(text("关闭").font(tokens::UI_12).color(t.text1)),
+                ),
+        );
+    col()
+        .key("filter-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .padding(28.0)
+        .center()
+        .backdrop_blur(2.0)
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.filter_open = false)
+        .child(sheet)
+}
+
+fn serial_menu_sheet(s: &State, t: &tokens::Tokens) -> El {
+    // R2 37：旧版没有 38px 横向工具条；把串口 读取/快照/等待/烧录 收进旧版风格小弹层。
+    use serial::Op;
+    let button = |key: &'static str, label: &'static str, f: fn(&mut State)| {
+        el().key(key).h(28.0).px(10.0).radius(8.0).border(0.5, t.border4).fill(t.bg3)
+            .center().hover_fill(t.hover).focusable(true).role("button").label(label)
+            .on_press(move |s: &mut State, _: &mut rune::Tx| f(s))
+            .child(text(label).font(tokens::UI_12).color(t.text1))
+    };
+    col()
+        .key("serial-menu-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .padding(28.0)
+        .center()
+        .backdrop_blur(2.0)
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _: &mut rune::Tx| s.serial_menu_open = false)
+        .child(
+            col()
+                .key("serial-menu-sheet")
+                .w(420.0)
+                .radius(28.0)
+                .fill(t.bg2)
+                .px(14.0)
+                .py(14.0)
+                .gap(6.0)
+                .child(text("串口工具").font(tokens::UI_16_MED).color(t.text1))
+                .child(row().gap(6.0).items_center()
+                    .child(button("serial-read", "读取", |s| serial::request(s, Op::Read)))
+                    .child(button("serial-snapshot", "快照", |s| serial::request(s, Op::Snapshot)))
+                    .child(button("serial-wait", "等待状态", |s| serial::request(s, Op::Wait)))
+                    .child(button("serial-flash", "烧录", crate::flash::toggle)))
+                .child(row().gap(6.0).items_center()
+                    .child(button("serial-toggle", "VT 终端/日志", serial::toggle))
+                    .child(button("serial-cancel", "取消", |s| { s.serial.opening = false; s.serial_menu_open = false; }))
+                    .child(el().grow(1.0))
+                    .child(button("serial-menu-close", "关闭", |s| s.serial_menu_open = false))),
+        )
 }
 
 // ────────────────────────── 设置弹层 ──────────────────────────
@@ -2965,6 +3514,21 @@ fn history_scrim(t: &tokens::Tokens) -> El {
         .backdrop_blur(2.0)
         .fill(t.scrim)
         .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::history::close(s))
+}
+
+fn history_overlay(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
+    // R2 40：scrim flex 居中 + padding 28（不是绝对定位）。
+    el()
+        .key("history-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .padding(28.0)
+        .center()
+        .backdrop_blur(2.0)
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::history::close(s))
+        .child(history_dialog(s, t, win_h))
 }
 
 fn history_button<F, K>(
@@ -3030,7 +3594,7 @@ fn settings_summary(settings: &crate::history::LogSettings) -> String {
     format!("保留 {retention} · fsync {fsync} · 项目上限 {max_project} · 关闭压缩 {compress} · prune {prune}")
 }
 
-fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
+fn history_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
     let project = s
         .history
         .project_key
@@ -3053,10 +3617,13 @@ fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
 
     let mut left = col()
         .key("history-left")
-        .w(330.0)
+        .w(240.0)
         .h_full()
         .min_h(0.0)
         .gap(6.0)
+        .fill(t.bg0.mix(t.text1, 0.04))
+        .border(0.5, t.border1)
+        .radius(12.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(
             row()
@@ -3101,31 +3668,47 @@ fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
             t,
         ));
     }
+    if !sessions.is_empty() {
+        left = left.child(
+            row()
+                .key("history-group-head")
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .fill(t.bg0.mix(t.text1, 0.04))
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                .child(text("未分类").font(tokens::UI_11).color(t.text2)),
+        );
+    }
     for session in &sessions {
         let selected = selected_session.as_deref() == Some(session.session_id.as_str());
         let sid = session.session_id.clone();
         let dir = session.directory_name.clone();
         let name = session.session_id.clone();
+        let del_id = session.session_id.clone();
         let row_key = format!("history-session-{}", session.session_id);
-        let detail = format!(
-            "{} · {} · {} · {} · {}",
-            session.session_id,
-            if session.path.is_empty() { "-" } else { &session.path },
-            crate::history::format_time(session.created_at),
-            crate::history::format_bytes(session.bytes),
-            if session.file_kind.is_empty() { "-" } else { &session.file_kind }
-        );
+        let title = if session.path.is_empty() { session.directory_name.clone() } else { session.path.clone() };
+        let meta = format!("{} · {}", session.session_id, session.directory_name);
+        let stamp = {
+            let ts = crate::history::format_time(session.created_at);
+            if ts.len() >= 16 { format!("{} {}", &ts[5..10], &ts[11..16]) } else { "-".to_string() }
+        };
+        let state_text = if session.bytes > 0 {
+            format!("有文件 · {}", crate::history::format_bytes(session.bytes))
+        } else {
+            "无文件".to_string()
+        };
+        let state_color = if session.bytes > 0 { t.success_ink } else { t.text3 };
         left = left.child(
             row()
                 .key(row_key)
                 .w_full()
-                .min_h(30.0)
+                .py(6.0)
                 .px(8.0)
-                .py(3.0)
                 .gap(6.0)
                 .items_center()
-                .radius(6.0)
-                .fill(if selected { t.accent_soft } else { t.bg2 })
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                .fill(if selected { t.bg0.mix(t.accent, 0.10) } else { Color::TRANSPARENT })
                 .hover_fill(t.hover)
                 .focusable(true)
                 .role("button")
@@ -3133,13 +3716,43 @@ fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
                 .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
                     crate::history::read_session(s, &sid, &dir, &name);
                 })
-                .child(icons::icon(icons::HISTORY, 13.0, t.accent))
                 .child(
-                    text(detail)
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(text(title).font(tokens::UI_12_STRONG).color(t.text1).max_lines(1).truncate())
+                        .child(text(meta).font(tokens::UI_11).color(t.text2).max_lines(1).truncate())
+                        .child(
+                            row()
+                                .gap(4.0)
+                                .items_center()
+                                .child(text(state_text).font(tokens::MONO_11).color(state_color))
+                                .child(text(session.directory_name.clone()).font(tokens::MONO_11).color(t.text3).max_lines(1).truncate()),
+                        ),
+                )
+                .child(
+                    text(stamp)
                         .font(tokens::MONO_11)
-                        .color(if selected { t.text1 } else { t.text2 })
-                        .max_lines(1)
-                        .truncate(),
+                        .color(t.text2)
+                        .border(0.5, t.border1)
+                        .radius(4.0)
+                        .px(5.0)
+                        .py(1.0),
+                )
+                .child(
+                    el()
+                        .key(format!("history-del-{}", session.session_id))
+                        .size(20.0, 20.0)
+                        .center()
+                        .hover_fill(t.hover)
+                        .focusable(true)
+                        .role("button")
+                        .label("删除")
+                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                            s.history.sessions.retain(|x| x.session_id != del_id);
+                        })
+                        .child(icons::icon(icons::CLOSE, 12.0, t.text2)),
                 ),
         );
     }
@@ -3291,17 +3904,17 @@ fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
     }
 
     let right = history_viewer(s, t);
+    let content_h = (win_h * 0.60).min(600.0).max(320.0);
     col()
         .key("history-dialog")
-        .absolute(210.0, 56.0)
         .w(860.0)
-        .h(700.0)
-        .radius(20.0)
+        .max_h((win_h - 80.0).min(760.0))
+        .radius(28.0)
         .fill(t.bg2)
         .border(0.5, t.border3)
-        .box_shadow(Shadow { x: 0.0, y: 8.0, blur: 24.0, spread: 0.0, color: Color::srgba(0x00000059), inset: false })
+        .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 20.0, spread: 0.5, color: Color::srgba(0x0000000D), inset: false })
         .px(14.0)
-        .py(12.0)
+        .py(14.0)
         .gap(10.0)
         .child(
             row()
@@ -3311,8 +3924,7 @@ fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
                 .items_center()
                 .gap(8.0)
                 .child(icons::icon(icons::HISTORY, 16.0, t.text2))
-                .child(text("历史与归档").font(tokens::UI_16_MED).color(t.text1))
-                .child(text(format!("项目：{project}")).font(tokens::UI_11).color(t.text3))
+                .child(text("历史会话").font(tokens::UI_16_MED).color(t.text1))
                 .child(el().grow(1.0))
                 .child(history_button("history-refresh", "刷新", t, true, |s: &mut State, _tx: &mut rune::Tx| {
                     crate::history::refresh_sessions(s);
@@ -3321,7 +3933,7 @@ fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
                 .child(
                     el()
                         .key("history-close")
-                        .size(26.0, 26.0)
+                        .size(30.0, 30.0)
                         .radius(6.0)
                         .center()
                         .hover_fill(t.hover)
@@ -3336,16 +3948,35 @@ fn history_dialog(s: &State, t: &tokens::Tokens) -> El {
             row()
                 .key("history-body")
                 .w_full()
-                .grow(1.0)
+                .h(content_h)
                 .min_h(0.0)
-                .gap(12.0)
+                .gap(10.0)
                 .child(left)
                 .child(right),
         )
+}
+
+fn history_clock_text(ms: Option<f64>) -> String {
+    let text = crate::history::format_time(ms);
+    if text.len() >= 19 { text[11..19].to_string() } else { text }
+}
+
+fn history_hex_switch(on: bool, t: &tokens::Tokens) -> El {
+    // R2 42：旧 panel-css.js:1715-1753 的 26×16 轨道 / 10px 旋钮。
+    el()
+        .key("history-hex-switch")
+        .size(26.0, 24.0)
+        .focusable(true)
+        .role("switch")
+        .label("HEX")
         .child(
-            text("只读历史查看：不连接串口/探针/OpenOCD，不写日志文件；prune 仅在点击后经 Host 动作执行。")
-                .font(tokens::UI_11)
-                .color(t.text3),
+            el().absolute(0.0, 4.0).size(26.0, 16.0).radius(999.0)
+                .fill(if on { t.bg1.mix(t.accent, 0.20) } else { t.bg1 })
+                .border(0.5, if on { t.accent } else { t.border3 }),
+        )
+        .child(
+            el().absolute(if on { 14.0 } else { 3.0 }, 7.0).size(10.0, 10.0).radius(5.0)
+                .fill(if on { t.accent } else { t.text2 }),
         )
 }
 
@@ -3357,203 +3988,274 @@ fn history_viewer(s: &State, t: &tokens::Tokens) -> El {
         .h_full()
         .min_h(0.0)
         .gap(6.0);
-    let archive_session = s.history.archive_session.clone();
+    if s.history.archive.is_some() {
+        return right;
+    }
     let selected = s.history.selected_session.clone();
-    let archive = s.history.archive.as_ref();
-    if let Some(archive) = archive {
-        right = right.child(
-            row()
-                .key("history-archive-head")
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text(format!(
-                        "SSH 归档 · {} · {}@{}:{} · {}×{}",
-                        archive.name,
-                        archive.user,
-                        archive.host,
-                        archive.port,
-                        archive.cols,
-                        archive.rows
-                    ))
-                    .font(tokens::UI_12_STRONG)
-                    .color(t.text1)
-                    .grow(1.0)
-                    .max_lines(1)
-                    .truncate(),
-                )
-                .child(history_button(
-                    "history-archive-refresh",
-                    "重新读取",
-                    t,
-                    true,
-                    move |s: &mut State, _tx: &mut rune::Tx| {
-                        if let Some(id) = s.history.archive_session.clone() {
-                            crate::history::archive_get(s, &id);
-                        }
-                    },
-                )),
-        );
-        right = right.child(
+    let Some(session_id) = selected else {
+        return right.child(
             history_note_text(
-                format!(
-                    "创建 {} · 关闭 {} · 行 {} · 输入事件 {} · 归档只保留引用，正文由 Host 归档决定",
-                    crate::history::format_time(archive.created_at),
-                    crate::history::format_time(archive.closed_at),
-                    archive.lines.len(),
-                    archive.input_count
-                ),
+                "从左侧选择日志会话或 SSH 归档。打开查看器不触碰硬件。".to_string(),
                 t.text3,
                 t,
             )
-            .key("history-archive-meta"),
+            .key("history-viewer-empty"),
         );
-        let mut lines = col().key("history-archive-lines").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
-        for (index, line) in archive.lines.iter().take(1200).enumerate() {
-            lines = lines.child(
-                text(line.clone())
-                    .key(format!("history-archive-line-{index}"))
-                    .font(tokens::MONO_11)
-                    .color(t.text1)
-                    .selectable(true),
-            );
-        }
-        if archive.lines.len() > 1200 {
-            lines = lines.child(
-                history_note_text(
-                    format!("仅显示前 1200 行（共 {} 行）", archive.lines.len()),
-                    t.text3,
-                    t,
-                )
-                .key("history-archive-more"),
-            );
-        }
-        return right.child(lines);
-    }
-    let Some(session_id) = selected else {
-        return right
-            .child(
-                history_note_text(
-                    if archive_session.is_some() {
-                        "正在读取 SSH 归档…".to_string()
-                    } else {
-                        "从左侧选择日志会话或 SSH 归档。打开查看器不触碰硬件。".to_string()
-                    },
-                    t.text3,
-                    t,
-                )
-                .key("history-viewer-empty"),
-            );
     };
     let name = s
         .history
         .selected_name
         .clone()
         .unwrap_or_else(|| session_id.clone());
-    let directory = s.history.selected_directory.clone();
-    let reread_id = session_id.clone();
-    let reread_dir = directory.clone().unwrap_or_default();
-    let reread_name = name.clone();
+    let hex_on = s.history.hex_keys.contains(&session_id);
+    let hex_id = session_id.clone();
     right = right.child(
         row()
             .key("history-log-head")
             .w_full()
+            .min_h(24.0)
             .items_center()
-            .gap(6.0)
+            .gap(8.0)
             .child(
-                text(format!("日志 · {name}"))
-                    .font(tokens::UI_12_STRONG)
-                    .color(t.text1)
+                text(name.clone())
+                    .font(tokens::UI_11)
+                    .color(t.text3)
                     .grow(1.0)
-                    .max_lines(1),
+                    .max_lines(1)
+                    .truncate(),
             )
-            .child(history_button(
-                "history-read-more",
-                "继续读取",
-                t,
-                !s.history.eof && !s.history.read_pending,
-                |s: &mut State, _tx: &mut rune::Tx| crate::history::read_more(s),
-            ))
-            .child(history_button(
-                "history-reread",
-                "从头读取",
-                t,
-                !s.history.read_pending,
-                move |s: &mut State, _tx: &mut rune::Tx| {
-                    crate::history::read_session(s, &reread_id, &reread_dir, &reread_name);
-                },
-            )),
-    );
-    right = right.child(
-        history_note_text(
-            format!(
-                "已读 {} 行 · offset {} · eof={} · badLines={}{}",
-                s.history.lines.len(),
-                s.history.next_offset,
-                s.history.eof,
-                s.history.bad_lines,
-                if s.history.read_pending { " · 读取中…" } else { "" }
+            .child(history_hex_switch(hex_on, t).on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                if !s.history.hex_keys.remove(&hex_id) {
+                    s.history.hex_keys.insert(hex_id.clone());
+                }
+            }))
+            .child(el().grow(0.0))
+            .child(
+                el()
+                    .key("history-log-open")
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(t.bg3)
+                    .border(0.5, t.border4)
+                    .center()
+                    .hover_fill(t.hover)
+                    .focusable(true)
+                    .role("button")
+                    .label("查看完整日志")
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| s.history.viewer_open = true)
+                    .child(text("查看完整日志").font(tokens::UI_11).color(t.text1)),
             ),
-            t.text3,
-            t,
-        )
-        .key("history-log-meta"),
     );
     if let Some(error) = s.history.read_error.as_ref() {
-        right = right.child(
-            history_note_text(format!("读取失败：{error}"), t.danger, t)
-                .key("history-log-error"),
-        );
+        right = right.child(history_note_text(format!("读取失败：{error}"), t.danger, t).key("history-log-error"));
     }
+    // R2 42：旧 panel-css.js:1768-1801 / 1803-1838 的 .dsl-history-viewport 日志容器。
+    let mut box_ = col()
+        .key("history-log-box")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .border(0.5, t.border1)
+        .radius(12.0)
+        .fill(t.bg1)
+        .scroll(ScrollSpec { stick_bottom: false });
     if s.history.lines.is_empty() {
-        right = right.child(
-            history_note_text(
-                if s.history.read_pending {
-                    "读取日志页…".to_string()
-                } else {
-                    "该页没有可显示的行。".to_string()
-                },
-                t.text3,
-                t,
-            )
-            .key("history-log-empty"),
+        box_ = box_.child(
+            text(if s.history.read_pending { "读取日志页…" } else { "这次会话没有留下可显示的内容。" })
+                .font(tokens::UI_12)
+                .color(t.text3)
+                .px(8.0)
+                .py(8.0),
         );
     }
-    let mut lines = col().key("history-log-lines").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
     for (index, line) in s.history.lines.iter().take(1600).enumerate() {
-        let color = match line.s.as_str() {
+        let source = line.s.as_str();
+        let color = match source {
             "rx" => t.success_ink,
             "tx" => t.accent_ink,
             "flash" => t.warn_ink,
             _ => t.text3,
         };
-        let text_line = format!(
-            "[{}] {} {}",
-            crate::history::format_time(line.t),
-            line.s,
-            line.x.trim_end_matches('\n')
-        );
-        lines = lines.child(
-            text(text_line)
+        let body = line.x.trim_end_matches('\n');
+        let shown = if hex_on { format_hex_bytes(body) } else { body.to_string() };
+        box_ = box_.child(
+            row()
                 .key(format!("history-line-{index}"))
-                .font(tokens::MONO_11)
-                .color(color)
-                .max_lines(1)
-                .selectable(true),
+                .w_full()
+                .gap(8.0)
+                .px(8.0)
+                .py(1.0)
+                .items_start()
+                .child(
+                    text(history_clock_text(line.t))
+                        .font(tokens::MONO_11)
+                        .color(t.text3)
+                        .w(84.0),
+                )
+                .child(
+                    text(shown)
+                        .font(tokens::MONO_11)
+                        .color(color)
+                        .grow(1.0)
+                        .selectable(true),
+                ),
         );
     }
-    if s.history.lines.len() > 1600 {
+    right.child(box_)
+}
+
+fn log_viewer_sheet(s: &State, t: &tokens::Tokens, win_w: f32) -> El {
+    // R2 43：旧 sheets.js:921-1062 独立日志查看器。
+    let width = 980.0f32.min(win_w - 40.0);
+    let source_names = ["全部", "RX", "TX", "SYS"];
+    let lines: Vec<&crate::history::HistoryLine> = s.history.lines.iter().collect();
+    let mut body = col()
+        .key("log-viewer-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_h(200.0)
+        .max_h(520.0)
+        .border(0.5, t.border1)
+        .radius(12.0)
+        .fill(t.bg1)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if lines.is_empty() {
+        body = body.child(text("这次会话没有留下可显示的内容。").font(tokens::UI_12).color(t.text3).px(8.0).py(8.0));
+    }
+    for (i, line) in lines.iter().enumerate() {
+        body = body.child(
+            row()
+                .key(format!("log-viewer-row-{i}"))
+                .w_full()
+                .gap(8.0)
+                .px(8.0)
+                .py(1.0)
+                .items_start()
+                .child(text(format!("{}", i + 1)).font(tokens::MONO_11).color(t.text3).w(56.0))
+                .child(text(history_clock_text(line.t)).font(tokens::MONO_11).color(t.text3).w(88.0))
+                .child(text(line.s.to_uppercase()).font(tokens::MONO_11).color(t.text3).w(42.0))
+                .child(text(line.x.trim_end_matches('\n').to_string()).font(tokens::MONO_11).color(t.text1).grow(1.0).max_lines(1).truncate()),
+        );
+    }
+    let warning1 = s.history.viewer_source != 0 || !s.history.viewer_from.text.trim().eq("1");
+    let mut sheet = col()
+        .key("log-viewer-sheet")
+        .w(width)
+        .max_h(780.0)
+        .radius(28.0)
+        .fill(t.bg2)
+        .px(14.0)
+        .py(14.0)
+        .gap(6.0)
+        .child(
+            row().w_full().items_center().gap(8.0)
+                .child(icons::icon(icons::HISTORY, 16.0, t.text2))
+                .child(text(format!("完整日志 · {}", s.history.selected_name.clone().unwrap_or_default())).font(tokens::UI_16_MED).color(t.text1))
+                .child(el().grow(1.0))
+                .child(text(format!("{} 页 · {} 行", s.history.viewer_page, lines.len())).font(tokens::UI_11).color(t.text3))
+                .child(el().key("log-viewer-close-x").size(30.0,30.0).center().hover_fill(t.hover).focusable(true).role("button").label("关闭").on_press(|s: &mut State, _: &mut rune::Tx| s.history.viewer_open = false).child(icons::icon(icons::CLOSE, 13.0, t.text2))),
+        )
+        .child(
+            row().w_full().gap(10.0).items_end()
+                .child(col().gap(2.0).child(text("行号区间").font(tokens::UI_11).color(t.text2)).child(row().gap(4.0)
+                    .child(text_input(&s.history.viewer_from, tokens::UI_12).key("log-viewer-from").w(90.0).h(28.0).radius(8.0).fill(t.bg3).border(0.5,t.border4).px(6.0).color(t.text1).on_edit(|s:&mut State|&mut s.history.viewer_from))
+                    .child(text("–").font(tokens::UI_12).color(t.text2))
+                    .child(text_input(&s.history.viewer_to, tokens::UI_12).key("log-viewer-to").w(90.0).h(28.0).radius(8.0).fill(t.bg3).border(0.5,t.border4).px(6.0).color(t.text1).on_edit(|s:&mut State|&mut s.history.viewer_to))))
+                .child(col().gap(2.0).child(text("来源").font(tokens::UI_11).color(t.text2)).child(
+                    row().key("log-viewer-source").h(28.0).px(8.0).radius(8.0).border(0.5,t.border4).fill(t.bg3).items_center().gap(6.0).focusable(true).role("button")
+                        .on_press(|s:&mut State,_:&mut rune::Tx| s.history.viewer_source = (s.history.viewer_source + 1) % 4)
+                        .child(text(source_names[s.history.viewer_source as usize]).font(tokens::UI_12).color(t.text1))
+                        .child(icons::tri_down(10.0, 6.0, t.text1))))
+        )
+        .child({
+            let retention = s.history.settings.as_ref().and_then(|x| x.retention_days);
+            let mut meta = match retention {
+                Some(days) => format!("保留 {days:.0} 天"),
+                None => "保留天数未知".to_string(),
+            };
+            if s.history.bad_lines > 0 {
+                meta.push_str(&format!(" · 跳过坏行 {} 条", s.history.bad_lines));
+            }
+            text(meta).font(tokens::UI_11).color(t.text3)
+        })
+        .child(if warning1 { text(format!("过滤只作用于已加载的 {} 行，更早的内容还没读进来；继续往下翻会自动按同一条件筛。", lines.len())).font(tokens::UI_11).color(t.warn_ink).px(8.0).py(3.0).fill(t.warn_soft).border_sides([3.0,0.0,0.0,0.0], t.warn) } else { text("").font(tokens::UI_11) })
+        .child(body)
+        .child(
+            row().w_full().gap(8.0).items_center().pt(4.0)
+                .child(el().key("log-viewer-more").h(28.0).px(10.0).radius(8.0).border(0.5,t.border4).fill(t.bg3).center().focusable(true).role("button").label("加载下一页").child(text("加载下一页").font(tokens::UI_12).color(t.text1)))
+                .child(el().grow(1.0))
+                .child(el().key("log-viewer-close").h(28.0).px(10.0).radius(8.0).border(0.5,t.border4).fill(t.bg3).center().focusable(true).role("button").label("关闭").on_press(|s:&mut State,_:&mut rune::Tx| s.history.viewer_open=false).child(text("关闭").font(tokens::UI_12).color(t.text1)))
+        );
+    if s.history.viewer_open { sheet = sheet; }
+    col()
+        .key("log-viewer-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .padding(20.0)
+        .center()
+        .backdrop_blur(2.0)
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _: &mut rune::Tx| s.history.viewer_open = false)
+        .child(sheet)
+}
+
+fn archive_sheet(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
+    // R2 44：旧 sheets.js:541-592 独立 920px sheet、meta 行、xterm 归档视图高 min(560,100vh-230)。
+    let Some(archive) = s.history.archive.as_ref() else {
+        return col().key("archive-empty");
+    };
+    let h = (win_h - 230.0).min(560.0).max(180.0);
+    let mut lines = col()
+        .key("archive-lines")
+        .w_full()
+        .h(h)
+        .min_h(0.0)
+        .padding(4.0)
+        .fill(t.bg0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    for (i, line) in archive.lines.iter().enumerate() {
         lines = lines.child(
-            history_note_text(
-                format!("仅显示前 1600 行（已读 {} 行）", s.history.lines.len()),
-                t.text3,
-                t,
-            )
-            .key("history-log-more"),
+            text(line.clone())
+                .key(format!("archive-line-{i}"))
+                .font(tokens::MONO_12)
+                .color(t.text1)
+                .max_lines(1),
         );
     }
-    right.child(lines)
+    col()
+        .key("archive-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .padding(20.0)
+        .center()
+        .backdrop_blur(2.0)
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _: &mut rune::Tx| s.history.archive = None)
+        .child(
+            col()
+                .key("archive-sheet")
+                .w(920.0)
+                .max_h(760.0)
+                .radius(28.0)
+                .fill(t.bg2)
+                .px(14.0)
+                .py(14.0)
+                .gap(6.0)
+                .child(
+                    row().w_full().items_center().gap(8.0)
+                        .child(icons::icon(icons::HISTORY, 16.0, t.text2))
+                        .child(text(format!("会话记录 · {}", if archive.name.is_empty() { archive.session_id.clone() } else { archive.name.clone() })).font(tokens::UI_16_MED).color(t.text1))
+                        .child(el().grow(1.0))
+                        .child(el().key("archive-close").size(30.0,30.0).center().hover_fill(t.hover).focusable(true).role("button").label("关闭").on_press(|s:&mut State,_:&mut rune::Tx| s.history.archive=None).child(icons::icon(icons::CLOSE,13.0,t.text2))),
+                )
+                .child(text(format!("{}@{}:{} · {}", archive.user, archive.host, archive.port, crate::history::format_time(archive.closed_at))).font(tokens::UI_11).color(t.text3))
+                .child(lines)
+                .child(row().w_full().items_center().child(el().grow(1.0)).child(el().key("archive-close-bottom").h(28.0).px(10.0).radius(8.0).border(0.5,t.border4).fill(t.bg3).center().focusable(true).role("button").label("关闭").on_press(|s:&mut State,_:&mut rune::Tx| s.history.archive=None).child(text("关闭").font(tokens::UI_12).color(t.text1)))),
+        )
 }
 
 fn scrim(t: &tokens::Tokens) -> El {
@@ -4772,7 +5474,8 @@ fn vt_color(c: vt100::Color, default: Color) -> Color {
 
 // Group adjacent cells by style. Width comes from terminal columns, including CJK continuations.
 fn vt_row(screen: &vt100::Screen, r: u16, t: &tokens::Tokens) -> El {
-    let mut line = row().h(16.);
+    // R2 35：旧 xterm 13px（ui-monospace / SFMono / Consolas / Liberation Mono）字号与行高。
+    let mut line = row().h(18.);
     let cols = screen.size().1;
     let style = |x| {
         let cell = screen.cell(r, x).unwrap();
@@ -4805,12 +5508,12 @@ fn vt_row(screen: &vt100::Screen, r: u16, t: &tokens::Tokens) -> El {
             std::mem::swap(&mut fg, &mut bg);
         }
         line = line.child(
-            row().w(f32::from(x - start) * 7.25).h(16.).fill(bg).child(
+            row().w(f32::from(x - start) * 7.8).h(18.).fill(bg).child(
                 text(run)
                     .font(if attr.2 {
-                        tokens::MONO_12_MED
+                        tokens::MONO_13_MED
                     } else {
-                        tokens::MONO_12
+                        tokens::MONO_13
                     })
                     .color(fg),
             ),
@@ -4833,95 +5536,180 @@ fn ssh_button(t: &tokens::Tokens, key: &'static str, title: &'static str, f: fn(
         .on_press(move |s: &mut State, _: &mut rune::Tx| f(s))
         .child(text(title).font(tokens::UI_12).color(t.text1))
 }
-fn ssh_form(s: &State, t: &tokens::Tokens) -> El {
+fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
     use ssh::Op;
     let p = &s.ssh;
-    let field = |edit: &TextEdit, key: &'static str, hint: &'static str, width: f32| {
-        text_input(edit, tokens::MONO_12)
-            .key(key)
-            .w(width)
-            .h(28.)
-            .px(6.)
-            .pt(4.)
-            .radius(6.)
-            .fill(t.bg3)
-            .color(t.text1)
-            .placeholder(hint, t.text3)
-    };
-    let mut form = row()
-        .items_center()
-        .gap(6.)
-        .h(36.)
-        .child(text("SSH").font(tokens::UI_13).color(t.text1))
-        .child(ssh_button(
-            t,
-            "ssh-mode",
-            if p.managed {
-                "安装托管密钥"
-            } else {
-                "已有档案"
-            },
-            |s| {
-                s.ssh.managed = !s.ssh.managed;
-                s.ssh.password = TextEdit::new("").secure();
-            },
-        ));
-    if p.managed {
-        form = form
+    let field = |label: &'static str, edit: &TextEdit, key: &'static str, hint: &'static str| {
+        row()
+            .gap(6.0)
+            .items_center()
+            .child(text(label).font(tokens::UI_11).color(t.text2).w(96.0))
             .child(
-                field(&p.host, "ssh-host", "主机", 135.).on_edit(|s: &mut State| &mut s.ssh.host),
+                text_input(edit, tokens::MONO_12)
+                    .key(key)
+                    .grow(1.0)
+                    .h(26.0)
+                    .px(6.0)
+                    .pt(4.0)
+                    .radius(6.0)
+                    .fill(t.bg3)
+                    .color(t.text1)
+                    .placeholder(hint, t.text3),
             )
-            .child(field(&p.port, "ssh-port", "端口", 60.).on_edit(|s: &mut State| &mut s.ssh.port))
-            .child(field(&p.user, "ssh-user", "用户", 96.).on_edit(|s: &mut State| &mut s.ssh.user))
+    };
+    // R2 36：旧 cards.js:87-338 侧栏内联 SSH 草稿卡 —— 字段带标签、档案、认证模式。
+    let mut body = col()
+        .key("ssh-form-card")
+        .w_full()
+        .ml(8.0)
+        .mr(8.0)
+        .mb(6.0)
+        .radius(12.0)
+        .fill(t.bg1)
+        .border(0.5, t.border3)
+        .px(10.0)
+        .py(9.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(text("SSH 登录").font(tokens::UI_13_MED).color(t.text1))
+                .child(el().grow(1.0))
+                .child(
+                    el().key("ssh-cancel-top")
+                        .size(22.0, 22.0)
+                        .center()
+                        .hover_fill(t.hover)
+                        .focusable(true)
+                        .role("button")
+                        .label("取消")
+                        .on_press(|s: &mut State, _: &mut rune::Tx| {
+                            s.ssh.form = false;
+                            s.serial.opening = false;
+                            s.ssh.password = TextEdit::new("").secure();
+                        })
+                        .child(icons::icon(icons::CLOSE, 11.0, t.text2)),
+                ),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(text("认证模式").font(tokens::UI_11).color(t.text2).w(96.0))
+                .child(
+                    row()
+                        .key("ssh-mode")
+                        .h(26.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .border(0.5, t.border4)
+                        .fill(t.bg3)
+                        .items_center()
+                        .focusable(true)
+                        .role("button")
+                        .on_press(|s: &mut State, _: &mut rune::Tx| {
+                            s.ssh.managed = !s.ssh.managed;
+                            s.ssh.password = TextEdit::new("").secure();
+                        })
+                        .child(text(if p.managed { "托管密钥" } else { "已有档案" }).font(tokens::UI_12).color(t.text1)),
+                ),
+        );
+    if p.managed {
+        body = body
+            .child(field("主机", &p.host, "ssh-host", "主机").on_edit(|s: &mut State| &mut s.ssh.host))
+            .child(field("用户", &p.user, "ssh-user", "用户").on_edit(|s: &mut State| &mut s.ssh.user))
+            .child(field("端口", &p.port, "ssh-port", "22").on_edit(|s: &mut State| &mut s.ssh.port))
             .child(
-                field(&p.password, "ssh-password", "首次安装密码", 130.)
-                    .secure()
-                    .on_edit(|s: &mut State| &mut s.ssh.password),
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(text("首次安装密码").font(tokens::UI_11).color(t.text2).w(96.0))
+                    .child(
+                        text_input(&p.password, tokens::MONO_12)
+                            .key("ssh-password")
+                            .grow(1.0)
+                            .h(26.0)
+                            .px(6.0)
+                            .pt(4.0)
+                            .radius(6.0)
+                            .fill(t.bg3)
+                            .color(t.text1)
+                            .secure()
+                            .on_edit(|s: &mut State| &mut s.ssh.password),
+                    ),
             );
     } else {
-        form = form
+        body = body
+            .child(field("档案", &p.profile, "ssh-profile", "档案 ID").on_edit(|s: &mut State| &mut s.ssh.profile))
             .child(
-                field(&p.profile, "ssh-profile", "档案 ID", 205.)
-                    .on_edit(|s: &mut State| &mut s.ssh.profile),
-            )
-            .child(ssh_button(t, "ssh-profiles", "列出档案", |s| {
-                ssh::request(s, Op::Profiles)
-            }))
-            .child(ssh_button(t, "ssh-changes", "主机密钥变更", |s| {
-                ssh::request(s, Op::Changes)
-            }));
+                row()
+                    .gap(6.0)
+                    .child(ssh_button(t, "ssh-profiles", "列出档案", |s| ssh::request(s, Op::Profiles)))
+                    .child(ssh_button(t, "ssh-changes", "主机密钥变更", |s| ssh::request(s, Op::Changes))),
+            );
     }
-    col()
-        .fill(t.bg1)
-        .px(10.)
+    body = body
         .child(
-            form.child(ssh_button(
-                t,
-                "ssh-open",
-                if p.managed {
-                    "安装并连接"
-                } else {
-                    "连接"
-                },
-                ssh::open,
-            ))
-            .child(ssh_button(t, "ssh-cancel", "取消", |s| {
-                s.ssh.form = false;
-                s.serial.opening = false;
-                s.ssh.password = TextEdit::new("").secure();
-            })),
+            text(if p.note.is_empty() { "主机密钥变更时会在连接前提示新指纹。".to_string() } else { p.note.clone() })
+                .font(tokens::UI_11)
+                .color(t.text2),
         )
-        .child(text(p.note.clone()).font(tokens::UI_12).color(t.text2))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(el().grow(1.0))
+                .child(ssh_button(t, "ssh-cancel", "取消", |s| {
+                    s.ssh.form = false;
+                    s.serial.opening = false;
+                    s.ssh.password = TextEdit::new("").secure();
+                }))
+                .child(ssh_button(t, "ssh-open", if p.managed { "安装并连接" } else { "连接" }, ssh::open)),
+        );
+    body
 }
+
+fn flash_sheet(s: &State, t: &tokens::Tokens) -> El {
+    // R2 38：旧版没有整块烧录面板；保留的最小表单藏进旧版风格的居中弹层（报告列最小偏离）。
+    col()
+        .key("flash-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .padding(28.0)
+        .center()
+        .backdrop_blur(2.0)
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _: &mut rune::Tx| s.flash.open = false)
+        .child(
+            col()
+                .key("flash-sheet")
+                .w(560.0)
+                .radius(28.0)
+                .fill(t.bg2)
+                .px(14.0)
+                .py(14.0)
+                .gap(6.0)
+                .child(text("烧录").font(tokens::UI_16_MED).color(t.text1))
+                .child(flash_panel(s, t)),
+        )
+}
+
 fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
     use ssh::Op;
     let p = &s.ssh;
     let screen = p.parser.screen();
     let (rows, cols) = screen.size();
     let tools = row()
-        .gap(5.)
+        .gap(3.)
         .items_center()
-        .h(38.)
+        .h(30.)
+        .px(6.)
+        .fill(t.bg2)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border1)
         .child(
             text(format!(
                 "SSH · {cols}×{rows} {} · {} · 排队 {}",
@@ -4955,6 +5743,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
         .child(ssh_button(t, "ssh-guard", "命令守卫", |s| {
             ssh::request(s, Op::Guard)
         }));
+    let human_takeover = p.owner == "human" || p.owner.contains("人工");
     let mut pane = col()
         .key("ssh-vt")
         .focusable(true)
@@ -4962,6 +5751,10 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
         .grow(1.)
         .min_h(0.)
         .fill(t.bg0);
+    if human_takeover {
+        // R2 35：旧 .dsl-ssh-terminal[data-dsl-terminal-input-owner="human"]::before 左侧 3px 琥珀竖条。
+        pane = pane.border_sides([3.0, 0.0, 0.0, 0.0], Color::srgb(0xF59E0B));
+    }
     for r in 0..rows.min(60) {
         pane = pane.child(vt_row(screen, r, t));
     }

@@ -137,6 +137,29 @@ struct State {
     search: TextEdit,
     send_focused: bool,
     filter_count: u32,
+    /// R2 (39)：过滤弹层（旧 sheets.js:337-455 的 640px sheet）状态。
+    filter_open: bool,
+    filter_levels: [bool; 5],
+    filter_tag: TextEdit,
+    filter_tag_mode: u8,
+    filter_include: TextEdit,
+    filter_exclude: TextEdit,
+    filter_search: TextEdit,
+    /// R2 (27)：日志行选中（seq）与量宽后的折行列数（0 = 未量到，单行省略）。
+    log_selected: Option<u64>,
+    log_wrap_cols: usize,
+    /// R2 (F12)：标签条拖拽排序。
+    host_tab_drag: Option<String>,
+    host_tab_drop: Option<String>,
+    /// R2 31：发送栏 62px 下拉（0 无 / 1 行尾 / 2 编码）。
+    send_select: u8,
+    /// R2 37：串口工具入口（旧版没有横向工具条，入口收进工具栏弹层）。
+    serial_menu_open: bool,
+    /// R2 32：状态横幅夹具开关（旧 terminal-view 的 stream-silent/frozen/close-failed/debug-waiting）。
+    stream_silent_secs: u64,
+    stream_frozen_skipped: u64,
+    close_failed: bool,
+    debug_waiting: bool,
     // 代表性界面。
     settings_open: bool,
     new_session_open: bool,
@@ -345,6 +368,23 @@ impl Default for State {
             search: TextEdit::new(""),
             send_focused: false,
             filter_count: 0,
+            filter_open: false,
+            filter_levels: [true; 5],
+            filter_tag: TextEdit::new(""),
+            filter_tag_mode: 0,
+            filter_include: TextEdit::new(""),
+            filter_exclude: TextEdit::new(""),
+            filter_search: TextEdit::new(""),
+            log_selected: None,
+            log_wrap_cols: 0,
+            host_tab_drag: None,
+            host_tab_drop: None,
+            send_select: 0,
+            serial_menu_open: false,
+            stream_silent_secs: 0,
+            stream_frozen_skipped: 0,
+            close_failed: false,
+            debug_waiting: false,
             settings_open: false,
             new_session_open: false,
             drawer_open: false,
@@ -430,10 +470,52 @@ fn r1_scene_session(
         active: false,
         unread: false,
         stable_id: String::new(),
+        user: String::new(),
+        host: String::new(),
         opened_by: opened_by.to_string(),
         agent: agent.to_string(),
         opened_at,
     }
+}
+
+fn r2_host_sessions() -> Vec<host_source::SessionInfo> {
+    let mut ssh = r1_scene_session("s3", "ssh-switch", "10.0.0.5", 0, "demo", "ssh", "open", "online", "human", "", 1730000000000.0);
+    ssh.user = "root".to_string();
+    ssh.host = "10.0.0.5".to_string();
+    vec![
+        r1_scene_session("s1", "COM7 · 串口 A", "COM7", 115200, "demo", "serial", "open", "online", "human", "", 1730000000000.0),
+        r1_scene_session("s2", "COM8 · 串口 B", "COM8", 921600, "demo", "serial", "open", "online", "ai", "build-agent", 1730000000000.0),
+        ssh,
+    ]
+}
+
+fn r2_scene_base(s: &mut State) {
+    s.host_mode = true;
+    s.host_running = true;
+    s.host_sessions_loaded = true;
+    s.host_sessions = r2_host_sessions();
+    s.host_tabs = vec!["s1".to_string(), "s2".to_string(), "s3".to_string()];
+    s.host_selected = Some("s1".to_string());
+    s.lines = fixture_lines();
+    s.next_seq = TOTAL_LINES as u64;
+    s.selected = true;
+    s.tab_open = true;
+    s.live = false;
+    s.auto_scroll = true;
+    s.pin_bottom = false;
+    s.first_visible = 0;
+    s.last_visible = 21;
+    s.thumb_top = 13.0;
+}
+
+fn r2_scene_split(s: &mut State, vertical: bool) {
+    r2_scene_base(s);
+    s.host_split = Some("s2".to_string());
+    s.host_split_vertical = vertical;
+    let mut b = SessionBuffer::default();
+    b.lines = (0..80u64).map(fixture_line_entry).collect();
+    b.next_seq = 80;
+    s.host_buffers.insert("s2".to_string(), b);
 }
 
 const SCENES: &[(&str, fn(&mut State))] = &[
@@ -637,6 +719,266 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.live = false;
         s.auto_scroll = false;
         s.pin_bottom = false;
+    }),
+    ("r2-tabs-log", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+    }),
+    ("r2-tabs-log-light", |s| {
+        r2_scene_base(s);
+        s.dark = false;
+    }),
+    ("r2-log-empty", |s| {
+        s.scene = Scene::LogActive;
+        s.dark = true;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+        s.lines.clear();
+        s.auto_scroll = false;
+        s.pin_bottom = false;
+    }),
+    ("r2-filter", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.filter_open = true;
+        s.filter_tag = TextEdit::new("wifi");
+        s.filter_levels[1] = false;
+    }),
+    ("r2-split-v", |s| {
+        r2_scene_split(s, false);
+        s.dark = true;
+    }),
+    ("r2-split-h", |s| {
+        r2_scene_split(s, true);
+        s.dark = true;
+    }),
+    ("r2-banner", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.host_subscriptions.insert("s1".to_string(), 1);
+        s.host_status.state = host_source::LogStreamState::Reconnecting;
+        s.host_status.reason = "读取超时".to_string();
+        s.host_status.reconnects = 1;
+        s.host_status.gap_lines = 3;
+    }),
+    ("r2-ssh-form", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.host_selected = Some("s3".to_string());
+        s.selected = false;
+        s.tab_open = false;
+        s.ssh.form = true;
+        s.ssh.managed = false;
+        s.ssh.profile = TextEdit::new("prod-1");
+        s.ssh.id = Some("s3".to_string());
+        s.host_action_error = None;
+    }),
+    ("r2-history", |s| {
+        s.scene = Scene::Idle;
+        s.dark = true;
+        s.live = false;
+        s.selected = false;
+        s.tab_open = false;
+        s.history.open = true;
+        s.history.sessions = vec![
+            crate::history::HistorySession {
+                session_id: "serial-log-1".to_string(),
+                directory_name: "serial-log-1".to_string(),
+                directory_index: 1,
+                file_kind: "ndjson".to_string(),
+                bytes: 2048,
+                created_at: Some(1730000000000.0),
+                closed_at: None,
+                path: "COM7".to_string(),
+                baud_rate: 115200,
+            },
+            crate::history::HistorySession {
+                session_id: "serial-log-2".to_string(),
+                directory_name: "serial-log-2~1".to_string(),
+                directory_index: 2,
+                file_kind: "ndjson".to_string(),
+                bytes: 512,
+                created_at: Some(1730000100000.0),
+                closed_at: None,
+                path: "COM8".to_string(),
+                baud_rate: 921600,
+            },
+        ];
+        s.history.sessions_loaded = true;
+        s.history.selected_session = Some("serial-log-1".to_string());
+        s.history.selected_directory = Some("serial-log-1".to_string());
+        s.history.selected_name = Some("COM7".to_string());
+        s.history.lines = vec![
+            crate::history::HistoryLine { t: Some(1730000001000.0), s: "rx".to_string(), x: "boot ok\n".to_string() },
+            crate::history::HistoryLine { t: Some(1730000002000.0), s: "tx".to_string(), x: "help\n".to_string() },
+        ];
+    }),
+    ("r2-log-viewer", |s| {
+        s.scene = Scene::Idle;
+        s.dark = true;
+        s.live = false;
+        s.selected = false;
+        s.tab_open = false;
+        s.history.viewer_open = true;
+        s.history.selected_name = Some("serial-log-1".to_string());
+        s.history.viewer_source = 0;
+        s.history.lines = (0..60)
+            .map(|i| crate::history::HistoryLine {
+                t: Some(1730000000000.0 + i as f64 * 1000.0),
+                s: if i % 3 == 0 { "rx".to_string() } else { "tx".to_string() },
+                x: format!("log line {i} payload\n"),
+            })
+            .collect();
+    }),
+    ("r2-archive-view", |s| {
+        s.scene = Scene::Idle;
+        s.dark = true;
+        s.live = false;
+        s.selected = false;
+        s.tab_open = false;
+        s.history.archive = Some(crate::history::ArchiveView {
+            session_id: "ssh-1".to_string(),
+            host: "10.0.0.5".to_string(),
+            user: "root".to_string(),
+            port: 22,
+            name: "board".to_string(),
+            label: "板卡".to_string(),
+            created_at: Some(1730000000000.0),
+            closed_at: Some(1730000600000.0),
+            cols: 120,
+            rows: 32,
+            lines: vec!["login: root".to_string(), "# uptime".to_string(), " 10:00 up 1 day".to_string()],
+            input_count: 1,
+        });
+    }),
+    ("r2-tabs-log-light", |s| {
+        r2_scene_base(s);
+        s.dark = false;
+    }),
+    ("r2-log-empty-light", |s| {
+        s.scene = Scene::LogActive;
+        s.dark = false;
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+        s.lines.clear();
+        s.auto_scroll = false;
+        s.pin_bottom = false;
+    }),
+    ("r2-filter-light", |s| {
+        r2_scene_base(s);
+        s.dark = false;
+        s.filter_open = true;
+        s.filter_tag = TextEdit::new("wifi");
+        s.filter_levels[1] = false;
+    }),
+    ("r2-split-v-light", |s| {
+        r2_scene_split(s, false);
+        s.dark = false;
+    }),
+    ("r2-split-h-light", |s| {
+        r2_scene_split(s, true);
+        s.dark = false;
+    }),
+    ("r2-banner-light", |s| {
+        r2_scene_base(s);
+        s.dark = false;
+        s.host_subscriptions.insert("s1".to_string(), 1);
+        s.host_status.state = host_source::LogStreamState::Reconnecting;
+        s.host_status.reason = "读取超时".to_string();
+        s.host_status.reconnects = 1;
+        s.host_status.gap_lines = 3;
+    }),
+    ("r2-ssh-form-light", |s| {
+        r2_scene_base(s);
+        s.dark = false;
+        s.host_selected = Some("s3".to_string());
+        s.selected = false;
+        s.tab_open = false;
+        s.ssh.form = true;
+        s.ssh.managed = false;
+        s.ssh.profile = TextEdit::new("prod-1");
+        s.ssh.id = Some("s3".to_string());
+        s.host_action_error = None;
+    }),
+    ("r2-history-light", |s| {
+        s.scene = Scene::Idle;
+        s.dark = false;
+        s.live = false;
+        s.selected = false;
+        s.tab_open = false;
+        s.history.open = true;
+        s.history.sessions = vec![
+            crate::history::HistorySession {
+                session_id: "serial-log-1".to_string(),
+                directory_name: "serial-log-1".to_string(),
+                directory_index: 1,
+                file_kind: "ndjson".to_string(),
+                bytes: 2048,
+                created_at: Some(1730000000000.0),
+                closed_at: None,
+                path: "COM7".to_string(),
+                baud_rate: 115200,
+            },
+            crate::history::HistorySession {
+                session_id: "serial-log-2".to_string(),
+                directory_name: "serial-log-2~1".to_string(),
+                directory_index: 2,
+                file_kind: "ndjson".to_string(),
+                bytes: 512,
+                created_at: Some(1730000100000.0),
+                closed_at: None,
+                path: "COM8".to_string(),
+                baud_rate: 921600,
+            },
+        ];
+        s.history.sessions_loaded = true;
+        s.history.selected_session = Some("serial-log-1".to_string());
+        s.history.selected_directory = Some("serial-log-1".to_string());
+        s.history.selected_name = Some("COM7".to_string());
+        s.history.lines = vec![
+            crate::history::HistoryLine { t: Some(1730000001000.0), s: "rx".to_string(), x: "boot ok\n".to_string() },
+            crate::history::HistoryLine { t: Some(1730000002000.0), s: "tx".to_string(), x: "help\n".to_string() },
+        ];
+    }),
+    ("r2-log-viewer-light", |s| {
+        s.scene = Scene::Idle;
+        s.dark = false;
+        s.live = false;
+        s.selected = false;
+        s.tab_open = false;
+        s.history.viewer_open = true;
+        s.history.selected_name = Some("serial-log-1".to_string());
+        s.history.viewer_source = 0;
+        s.history.lines = (0..60)
+            .map(|i| crate::history::HistoryLine {
+                t: Some(1730000000000.0 + i as f64 * 1000.0),
+                s: if i % 3 == 0 { "rx".to_string() } else { "tx".to_string() },
+                x: format!("log line {i} payload\n"),
+            })
+            .collect();
+    }),
+    ("r2-archive-view-light", |s| {
+        s.scene = Scene::Idle;
+        s.dark = false;
+        s.live = false;
+        s.selected = false;
+        s.tab_open = false;
+        s.history.archive = Some(crate::history::ArchiveView {
+            session_id: "ssh-1".to_string(),
+            host: "10.0.0.5".to_string(),
+            user: "root".to_string(),
+            port: 22,
+            name: "board".to_string(),
+            label: "板卡".to_string(),
+            created_at: Some(1730000000000.0),
+            closed_at: Some(1730000600000.0),
+            cols: 120,
+            rows: 32,
+            lines: vec!["login: root".to_string(), "# uptime".to_string(), " 10:00 up 1 day".to_string()],
+            input_count: 1,
+        });
     }),
 ];
 
@@ -982,6 +1324,8 @@ mod tests {
             active: false,
             unread: false,
             stable_id: String::new(),
+            user: String::new(),
+            host: String::new(),
             opened_by: "human".to_string(),
             agent: String::new(),
             opened_at: 0.0,

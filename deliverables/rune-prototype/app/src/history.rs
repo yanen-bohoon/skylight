@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 
 use crate::host_source::{self, B6Op, B6Outcome, B6Request, HostCommand, Json, RpcFailure};
 use crate::State;
+use rune::TextEdit;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistorySession {
@@ -85,6 +86,14 @@ pub struct HistoryState {
     pub archive_error: Option<String>,
     pub archive_now_notice: Option<String>,
     pub error: Option<String>,
+    /// R2 42：历史右侧 HEX 滑块的状态（按会话 key 记）。
+    pub hex_keys: std::collections::HashSet<String>,
+    /// R2 43：独立日志查看器（旧 sheets.js:921-1062）。
+    pub viewer_open: bool,
+    pub viewer_from: TextEdit,
+    pub viewer_to: TextEdit,
+    pub viewer_source: u8,
+    pub viewer_page: u32,
 }
 
 impl Default for HistoryState {
@@ -118,6 +127,12 @@ impl Default for HistoryState {
             archive_error: None,
             archive_now_notice: None,
             error: None,
+            hex_keys: std::collections::HashSet::new(),
+            viewer_open: false,
+            viewer_from: TextEdit::new("1"),
+            viewer_to: TextEdit::new(""),
+            viewer_source: 0,
+            viewer_page: 1,
         }
     }
 }

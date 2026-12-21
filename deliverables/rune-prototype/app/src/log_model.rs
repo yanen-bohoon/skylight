@@ -225,3 +225,123 @@ pub(crate) fn truncate_tab_name(value: &str) -> String {
         value.to_string()
     }
 }
+
+/// R2 27：旧 model-helpers.js `parseAnsiSegments` 的 SGR 配色子集。
+/// 返回（去转义后的文本段, 颜色码 30-37/90-97）。
+pub(crate) fn ansi_segments(text: &str) -> Vec<(String, Option<u8>)> {
+    let chars: Vec<char> = text.chars().collect();
+    if !chars.iter().any(|c| (*c as u32) < 0x20 && *c != '\t' && *c != '\n') {
+        return vec![(text.to_string(), None)];
+    }
+    let mut out: Vec<(String, Option<u8>)> = Vec::new();
+    let mut plain = String::new();
+    let mut color: Option<u8> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\u{1b}' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '[' {
+                let mut end = i + 2;
+                while end < chars.len() && (chars[end] as u32) < 0x40 {
+                    end += 1;
+                }
+                if end >= chars.len() {
+                    break;
+                }
+                if chars[end] == 'm' {
+                    if !plain.is_empty() {
+                        out.push((std::mem::take(&mut plain), color));
+                    }
+                    let raw: String = chars[i + 2..end].iter().collect();
+                    let codes: Vec<u8> = if raw.is_empty() {
+                        vec![0]
+                    } else {
+                        raw.split(';')
+                            .map(|x| x.parse::<u8>().unwrap_or(0))
+                            .collect()
+                    };
+                    for code in codes {
+                        if code == 0 || code == 39 {
+                            color = None;
+                        } else if (30..=37).contains(&code) || (90..=97).contains(&code) {
+                            color = Some(code);
+                        }
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+            if next == ']' {
+                let mut end = i + 2;
+                while end < chars.len() && chars[end] != '\u{7}' {
+                    if chars[end] == '\u{1b}' && end + 1 < chars.len() && chars[end + 1] == '\\' {
+                        break;
+                    }
+                    end += 1;
+                }
+                i = (end + 2).min(chars.len());
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if c == '\u{8}' {
+            plain.pop();
+            i += 1;
+            continue;
+        }
+        if (c as u32) < 0x20 && c != '\t' && c != '\n' {
+            i += 1;
+            continue;
+        }
+        plain.push(c);
+        i += 1;
+    }
+    if !plain.is_empty() {
+        out.push((plain, color));
+    }
+    out.retain(|(text, _)| !text.is_empty());
+    out
+}
+
+/// R2 27：折行占几行（CJK 按 2 格、tab 按 8 格，与旧 log-view.js visualLength 一致）。
+pub(crate) fn visual_length(text: &str) -> usize {
+    let mut width = 0usize;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code == 9 {
+            width += 8;
+        } else if (0x1100..=0x115f).contains(&code)
+            || (0x2e80..=0xa4cf).contains(&code)
+            || (0xac00..=0xd7a3).contains(&code)
+            || (0xf900..=0xfaff).contains(&code)
+            || (0xfe30..=0xfe4f).contains(&code)
+            || (0xff00..=0xff60).contains(&code)
+            || (0xffe0..=0xffe6).contains(&code)
+        {
+            width += 2;
+        } else {
+            width += 1;
+        }
+    }
+    width
+}
+
+/// R2 27：已量到列宽（log_wrap_cols > 0）时按列数贪心折行，否则 1 行（单行省略）。
+pub(crate) fn log_wrap_row_count(text: &str, cols: usize) -> usize {
+    if cols == 0 {
+        return 1;
+    }
+    let width = visual_length(text).max(1);
+    width.div_ceil(cols).max(1)
+}
+
+pub(crate) fn log_row_height(text: &str, cols: usize) -> f32 {
+    let rows = log_wrap_row_count(text, cols);
+    if rows <= 1 {
+        27.0
+    } else {
+        27.0 + (rows - 1) as f32 * 19.8
+    }
+}

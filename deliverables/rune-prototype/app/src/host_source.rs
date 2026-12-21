@@ -65,6 +65,9 @@ pub struct SessionInfo {
     pub unread: bool,
     /// B6：会话的 PnP 稳定标识（Host `sessions.list` 的 `stableId`），用于与会话端点线索匹配。
     pub stable_id: String,
+    /// R2 (F13)：SSH 标签名 `user@host` 的 Host 投影字段。
+    pub user: String,
+    pub host: String,
     /// R1（item 19）：来源徽标 / 悬停浮窗的 Host 投影字段。
     pub opened_by: String,
     pub agent: String,
@@ -1526,6 +1529,8 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
             active: row.get("active").and_then(Json::as_bool).unwrap_or(false),
             unread: row.get("unread").and_then(Json::as_bool).unwrap_or(false),
             stable_id: row.get("stableId").and_then(Json::as_str).unwrap_or("").to_string(),
+            user: row.get("user").and_then(Json::as_str).unwrap_or("").to_string(),
+            host: row.get("host").and_then(Json::as_str).unwrap_or("").to_string(),
             opened_by: row.get("openedBy").and_then(Json::as_str).unwrap_or("human").to_string(),
             agent: row.get("agent").and_then(Json::as_str).unwrap_or("").to_string(),
             opened_at: row.get("openedAt").and_then(Json::as_f64).unwrap_or(0.0),
@@ -3368,6 +3373,8 @@ mod r1_review_fixes {
             active: false,
             unread: false,
             stable_id: String::new(),
+            user: String::new(),
+            host: String::new(),
             opened_by: "human".to_string(),
             agent: String::new(),
             opened_at: 0.0,

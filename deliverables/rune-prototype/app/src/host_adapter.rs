@@ -11,7 +11,8 @@ use crate::log_model::{LogLine, LogSource};
 use crate::{HOST_EVENT_QUEUE, MAX_LINES, SessionBuffer, State};
 
 pub(crate) fn setup_host(s: &mut State, waker: Waker) {
-    if !s.host_mode {
+    // R2 截图夹具：场景已把 host_running 置真（静态 Host 投影），不要再拉起真实 Host。
+    if !s.host_mode || s.host_running {
         return;
     }
     let (tx, rx) = sync_channel(HOST_EVENT_QUEUE);

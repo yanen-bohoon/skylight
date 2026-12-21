@@ -153,5 +153,11 @@ pub const UI_16_MED: rune::TextStyle = rune::TextStyle::new(16.0, 500.0).lh(24.0
 pub const MONO_11: rune::TextStyle = rune::TextStyle::new(11.0, 400.0).lh(16.0).mono();
 pub const MONO_12: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(18.0).mono();
 pub const MONO_12_MED: rune::TextStyle = rune::TextStyle::new(12.0, 500.0).lh(18.0).mono();
+/// R2 27/29：旧 panel-css.js:1008-1010 的 12px/1.65 行高（19.8）与 29 的 12px/19px 提示条。
+pub const MONO_12_LOG: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(19.8).mono();
+pub const MONO_12_LH19: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(19.0).mono();
 pub const MONO_12_STRONG: rune::TextStyle = rune::TextStyle::new(12.0, 600.0).lh(12.0).mono();
 pub const MONO_12_STRONG18: rune::TextStyle = rune::TextStyle::new(12.0, 600.0).lh(18.0).mono();
+/// R2 35：SSH 终端 xterm 13px 字号。
+pub const MONO_13: rune::TextStyle = rune::TextStyle::new(13.0, 400.0).lh(18.0).mono();
+pub const MONO_13_MED: rune::TextStyle = rune::TextStyle::new(13.0, 500.0).lh(18.0).mono();
