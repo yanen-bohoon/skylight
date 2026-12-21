@@ -4,23 +4,32 @@ import { createElement as h, findAll, flattenText, boot } from './client-harness
 import {
   DEVICE_STATUS_POLL_MS,
   DeviceStatusModel,
+  PaneDebugStatusModel,
   deviceAxisConflictOf,
   deviceDisplayStateOf,
+  deviceForSessionOf,
   deviceLastObservedAt,
   deviceStaleOf,
   focusDeviceOf,
   lastDeviceFeedbackOf,
+  paneDebugActiveOf,
+  paneDebugHintOf,
 } from '../client-src/model/device-status-model.js';
 import {
-  renderDeviceStatusSummary,
+  feedbackFullTextOf,
+  renderPaneDebugStatus,
 } from '../client-src/ui/device-status.js';
+import { EMPTY_SESSION_VIEW } from '../client-src/model/session-view.js';
+import { renderTerminalPane } from '../client-src/ui/terminal-view.js';
+import { renderTerminal } from '../client-src/ui/panel.js';
 import { translateZh } from '../client-src/lib/i18n.js';
 
 /**
- * 阶段 4（item 104）4B：现有窗口里的紧凑设备状态摘要。
+ * 设备投影（阶段 4）与按会话的调试提示。
  *
- * 覆盖五类状态（含未知/轴冲突）、绑定四态、未提供/未接入/未验证标签、断线失效与最后观测、
- * 证据跳转、2s 轮询只读小型设备投影（不拉日志/raw），以及未接入时的降级文案。
+ * 顶部常驻摘要已移除：设备/调试信息只在所属 pane 的标题行呈现。这里覆盖
+ * 六轴/绑定映射、按会话端点匹配、空闲不轮询、4 类局部提示、A7 结构化字段
+ * 展开，以及「绑定不依赖当前焦点」的双栏用例。
  */
 
 const T0 = 1_760_000_000_000;
@@ -88,7 +97,7 @@ function disconnectedAxes() {
   }));
 }
 
-/* ─────────────────────────── 五类状态映射 ─────────────────────────── */
+/* ─────────────────────────── 设备模型（保留） ─────────────────────────── */
 
 test('4B: 六轴按单张表映射五类状态（夹具五类 + 未知/冲突）', () => {
   const noProbe = axesOf({ interface: 'online', probe: 'absent', target: 'unknown', cpu: 'unknown', firmware: 'unknown', occupancy: 'unknown' });
@@ -133,9 +142,7 @@ test('4B: 绑定四态与 CPU 未知/断线失效的判定', () => {
   assert.equal(deviceStaleOf(running, { binding: 'confirmed' }), false);
 });
 
-/* ─────────────────────────── 焦点选择与反馈 ─────────────────────────── */
-
-test('4B: 焦点设备按当前会话端点选择（导航），否则第一台；最近反馈排除 TX/事件', () => {
+test('4B: 焦点选择与反馈兜底仍保持原语义（不再用于 pane 绑定）', () => {
   const devices = [
     { deviceId: 'a', endpoints: [{ kind: 'serial', locator: 'COM7' }] },
     { deviceId: 'b', endpoints: [{ kind: 'serial', locator: 'COM3', bindingEvidence: [{ value: 'PNP-B' }] }] },
@@ -156,13 +163,11 @@ test('4B: 焦点设备按当前会话端点选择（导航），否则第一台�
   assert.equal(lastDeviceFeedbackOf([{ text: 'tx', direction: 'tx' }]), null);
 });
 
-/* ─────────────────────────── 模型轮询 ─────────────────────────── */
-
-function fakeRpc({ fail = false, stateValue = null } = {}) {
+/** 旧 DeviceStatusModel 的单测夹具（行为未变，只是面板不再挂载它）。 */
+function fakeRpc() {
   const calls = [];
   const rpc = async (action, params) => {
     calls.push({ action, params });
-    if (fail) return { ok: false, error: { code: 'host/internal', message: '未知动作 devices.list' } };
     if (action === 'devices.list') {
       return {
         ok: true,
@@ -184,7 +189,7 @@ function fakeRpc({ fail = false, stateValue = null } = {}) {
     if (action === 'devices.state') {
       return {
         ok: true,
-        value: stateValue ?? {
+        value: {
           deviceId: 'board-1',
           alias: 'NUCLEO',
           binding: 'confirmed',
@@ -204,7 +209,7 @@ function fakeRpc({ fail = false, stateValue = null } = {}) {
   return { rpc, calls };
 }
 
-test('4B: 打开时一次 + 2s 轮询只读小型设备投影，不拉日志/raw/归档', async () => {
+test('4B: 旧 DeviceStatusModel 的只读投影行为不变（不再由面板挂载）', async () => {
   const { rpc, calls } = fakeRpc();
   const timers = [];
   const model = new DeviceStatusModel({
@@ -218,250 +223,633 @@ test('4B: 打开时一次 + 2s 轮询只读小型设备投影，不拉日志/raw
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(timers.length, 1);
   assert.equal(timers[0].ms, DEVICE_STATUS_POLL_MS);
-  assert.equal(timers[0].ms, 2000);
-  assert.deepEqual(calls.map((call) => call.action), ['devices.list', 'devices.state'], '打开时一次目录 + 选中设备状态');
-
-  // 轮询一拍：只再读 devices.list；选中设备没变时不重复 devices.state。
-  timers[0].callback();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.map((call) => call.action), ['devices.list', 'devices.state', 'devices.list']);
-
-  const snapshot = model.getSnapshot();
-  assert.equal(snapshot.status, 'ready');
-  assert.equal(snapshot.selected.deviceId, 'board-1');
-  assert.equal(snapshot.binding, 'confirmed');
-  assert.equal(snapshot.displayState, 'running');
-  assert.equal(snapshot.recent.feedback.text, 'sensor ok');
-  assert.deepEqual(snapshot.recent.evidenceRef, { kind: 'raw', sessionId: 'serial-7', byteOffset: 64, at: T0 });
-  assert.equal(snapshot.stale, false);
-
-  const forbidden = calls.filter((call) => /logs|raw|snapshot|serial\.read/.test(call.action));
-  assert.deepEqual(forbidden, [], '摘要轮询不拉完整日志/raw/归档');
-
+  assert.deepEqual(calls.map((call) => call.action), ['devices.list', 'devices.state']);
+  assert.equal(model.getSnapshot().selected.deviceId, 'board-1');
   model.stop();
   model.dispose();
 });
 
-test('4B: 读入口未接 → 设备页未接入；成功后的轮询失败保留最后数据并标失效', async () => {
-  const unavailable = new DeviceStatusModel({
-    rpc: async () => ({ ok: false, error: { code: 'host/internal', message: '未知动作 devices.list' } }),
-    now: () => T0,
-  });
-  await unavailable.refresh();
-  assert.equal(unavailable.getSnapshot().status, 'unavailable');
-  assert.equal(unavailable.getSnapshot().error.code, 'host/internal');
-  assert.equal(unavailable.getSnapshot().stale, true);
-  assert.equal(unavailable.getSnapshot().selected, null);
-  unavailable.dispose();
+/* ─────────────────────────── 按会话匹配与提示类别 ─────────────────────────── */
 
-  // 先成功再失败：保留最后一份设备/状态，但标 stale，不把旧值当实时值。
-  let fail = false;
-  const base = fakeRpc();
-  const model = new DeviceStatusModel({
-    rpc: async (action, params) => (fail
-      ? { ok: false, error: { code: 'transport/rpc-failed', message: 'host gone' } }
-      : base.rpc(action, params)),
+const TX_DEVICE = Object.freeze({
+  deviceId: 'dev-tx',
+  binding: 'confirmed',
+  endpoints: [{
+    kind: 'serial',
+    locator: 'COM18',
+    binding: 'confirmed',
+    present: true,
+    bindingEvidence: [{ kind: 'pnp', value: 'PNP-TX' }, { kind: 'session-port', value: 'COM18' }],
+  }],
+});
+
+const RX_DEVICE = Object.freeze({
+  deviceId: 'dev-rx',
+  binding: 'confirmed',
+  endpoints: [{
+    kind: 'serial',
+    locator: 'COM15',
+    binding: 'confirmed',
+    present: true,
+    bindingEvidence: [{ kind: 'pnp', value: 'PNP-RX' }, { kind: 'session-port', value: 'COM15' }],
+  }],
+});
+
+const S1 = Object.freeze({ id: 's1', transport: 'serial', terminal: false, path: 'COM18', stableId: 'PNP-TX' });
+const S2 = Object.freeze({ id: 's2', transport: 'serial', terminal: false, path: 'COM15', stableId: 'PNP-RX' });
+
+function debugFeedback(overrides = {}) {
+  const observedAt = overrides.observedAt ?? T0;
+  return {
+    text: '[dbg] op=op-tx · action=debug.control.resume · phase=succeeded · core=halted · restore=none · source=real',
+    hostTime: observedAt,
+    observedAt,
+    source: 'debug',
+    sessionId: 'dbg-1',
+    operationId: 'op-tx',
+    action: 'debug.control.resume',
+    phase: 'succeeded',
+    coreState: 'halted',
+    restore: 'none',
+    stale: false,
+    expired: false,
+    evidenceRef: { kind: 'operation', operationId: 'op-tx', sessionId: 'dbg-1', observedAt },
+    result: {
+      operationId: 'op-tx',
+      action: 'debug.control.resume',
+      phase: 'succeeded',
+      coreState: 'halted',
+      restore: 'none',
+      observedAt,
+      source: 'real',
+      simulated: false,
+      evidenceRef: { kind: 'operation', operationId: 'op-tx', sessionId: 'dbg-1', observedAt },
+    },
+    ...overrides,
+  };
+}
+
+function paneRpc(states) {
+  const calls = [];
+  const rpc = async (action, params) => {
+    calls.push({ action, params });
+    if (action === 'devices.list') return { ok: true, value: { devices: [TX_DEVICE, RX_DEVICE] } };
+    if (action === 'devices.state') {
+      const state = states[params.deviceId];
+      if (state === undefined) return { ok: false, error: { code: 'device/not-found', message: params.deviceId } };
+      return { ok: true, value: { deviceId: params.deviceId, ...state } };
+    }
+    return { ok: false, error: { code: 'serialLog/unknown-endpoint', message: action } };
+  };
+  return { rpc, calls };
+}
+
+test('pane debug: 端点匹配每台设备；多设备命中歧义时不猜', () => {
+  assert.equal(deviceForSessionOf([TX_DEVICE, RX_DEVICE], S1).deviceId, 'dev-tx');
+  assert.equal(deviceForSessionOf([TX_DEVICE, RX_DEVICE], S2).deviceId, 'dev-rx');
+  assert.equal(deviceForSessionOf([TX_DEVICE, RX_DEVICE], { id: 's3', path: 'COM9', stableId: '' }), null);
+  const ambiguous = [
+    { deviceId: 'a', binding: 'candidate', endpoints: [{ kind: 'serial', locator: 'COM18' }] },
+    { deviceId: 'b', binding: 'candidate', endpoints: [{ kind: 'serial', locator: 'COM18' }] },
+  ];
+  assert.equal(deviceForSessionOf(ambiguous, S1), null, '两个不同设备同端点：不猜');
+  assert.equal(deviceForSessionOf([
+    { deviceId: 'a', binding: 'candidate', endpoints: [{ kind: 'serial', locator: 'COM18' }] },
+    { deviceId: 'b', binding: 'confirmed', endpoints: [{ kind: 'serial', locator: 'COM18' }] },
+  ], S1).deviceId, 'b', '唯一 confirmed 可以消歧');
+});
+
+test('pane debug: 只有真实调试反馈才算在调试；close 即解除，设备输出不算', () => {
+  assert.equal(paneDebugActiveOf(debugFeedback()), true);
+  assert.equal(paneDebugActiveOf(debugFeedback({ action: 'debug.session.close' })), false);
+  assert.equal(paneDebugActiveOf(debugFeedback({ source: 'device' })), false);
+  assert.equal(paneDebugActiveOf(null), false);
+
+  assert.equal(paneDebugHintOf(debugFeedback({ coreState: 'running', action: 'debug.control.resume', restore: 'resumed' })), null,
+    '成功 capture/resume 只留「调试中」');
+  assert.equal(paneDebugHintOf(debugFeedback({ phase: 'armed', coreState: 'running' })), 'waiting');
+  assert.equal(paneDebugHintOf(debugFeedback({ coreState: 'halted', action: 'debug.control.resume' })), 'breakpoint');
+  assert.equal(paneDebugHintOf(debugFeedback({ coreState: 'halted', action: 'debug.control.halt' })), null,
+    '手动 halt 不是命中断点');
+  assert.equal(paneDebugHintOf(debugFeedback({
+    action: 'debug.control.capture', phase: 'failed', coreState: 'halted', restore: 'unverified', error: 'restore_failed',
+  })), 'resume-failed');
+  assert.equal(paneDebugHintOf(debugFeedback({ coreState: 'unknown', action: 'debug.session.open' })), 'unknown');
+  assert.equal(paneDebugHintOf(debugFeedback({ coreState: null, action: 'debug.session.open' })), null,
+    '字段缺失保持未提供，不升级成 unknown');
+});
+
+test('pane debug: 反馈按会话端点绑定，接收端不串台、不按当前焦点选择', async () => {
+  const { rpc, calls } = paneRpc({
+    'dev-tx': { recent: { feedback: debugFeedback(), evidenceRef: debugFeedback().evidenceRef } },
+    'dev-rx': { recent: { feedback: { text: 'RX ready', hostTime: T0, source: 'device', sessionId: 's2' }, evidenceRef: null } },
+  });
+  const model = new PaneDebugStatusModel({
+    rpc,
+    getSessions: () => [S1, S2],
     now: () => T0,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
   });
   await model.refresh();
+  assert.deepEqual(calls.map((call) => `${call.action}:${call.params.deviceId ?? ''}`), [
+    'devices.list:',
+    'devices.state:dev-tx',
+    'devices.state:dev-rx',
+  ]);
+  const snapshot = model.getSnapshot();
+  assert.equal(snapshot.bySession.s1.deviceId, 'dev-tx');
+  assert.equal(snapshot.bySession.s1.active, true);
+  assert.equal(snapshot.bySession.s1.feedback.operationId, 'op-tx');
+  assert.equal(snapshot.bySession.s2.deviceId, 'dev-rx');
+  assert.equal(snapshot.bySession.s2.active, false, '普通设备输出不是调试提示');
+  assert.equal(snapshot.bySession.s2.feedback, null);
+  model.dispose();
+});
+
+test('pane debug: 空闲保留只读发现轮询，但每拍只读一次目录+一次状态（有界更新）', async () => {
+  let active = false;
+  let occupancy = 'idle';
+  const timers = [];
+  const cleared = [];
+  const calls = [];
+  const rpc = async (action, params) => {
+    calls.push({ action, params });
+    if (action === 'devices.list') {
+      return {
+        ok: true,
+        value: {
+          devices: [{
+            ...TX_DEVICE,
+            axes: { occupancy: { value: occupancy, source: 'fixture' } },
+          }],
+        },
+      };
+    }
+    if (action === 'devices.state') {
+      return {
+        ok: true,
+        value: {
+          deviceId: params.deviceId,
+          recent: active ? { feedback: debugFeedback(), evidenceRef: debugFeedback().evidenceRef } : { feedback: null, evidenceRef: null },
+        },
+      };
+    }
+    return { ok: false, error: { code: 'x', message: action } };
+  };
+  const model = new PaneDebugStatusModel({
+    rpc,
+    getSessions: () => [S1],
+    now: () => T0,
+    setInterval: (callback, ms) => { timers.push({ callback, ms }); return { unref() {} }; },
+    clearInterval: (timer) => { cleared.push(timer); },
+  });
+  model.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers.length, 1, '有串口会话才挂低频发现轮询');
+  assert.equal(timers[0].ms, DEVICE_STATUS_POLL_MS);
+  assert.deepEqual(calls.map((call) => call.action), ['devices.list', 'devices.state']);
+
+  // 一拍空闲轮询：目录仍读一次，状态也必须读一次——P1 不能再按设备目录签名跳读，
+  // 否则两次刷新之间完成的整轮调试会漏报、快照 TTL 过期也不会撤回。
+  timers[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls.map((call) => call.action), ['devices.list', 'devices.state', 'devices.list', 'devices.state']);
+  assert.deepEqual(calls.filter((call) => /logs|raw|snapshot|serial\.read/.test(call.action)), []);
+  assert.equal(calls.filter((call) => call.action === 'devices.state').length, 2, '每拍每设备至多一次 state');
+
+  // 手动刷新（点刷新/展开证据）同样只读同一对入口。
+  await model.refresh({ force: true });
+  assert.equal(calls.at(-1).action, 'devices.state', '显式刷新读状态');
+  assert.equal(calls.filter((call) => call.action === 'devices.state').length, 3, '显式刷新不放大 state 读取');
+
+  // 调试进行中：每拍都读 state（跟随进度/失效时间）。
+  active = true;
+  occupancy = 'busy';
+  timers[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.getSnapshot().bySession.s1.active, true);
+  timers[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.at(-1).action, 'devices.state', '调试进行中持续读状态');
+  assert.equal(calls.filter((call) => call.action === 'devices.state').length, 5, '每拍一次、无额外扫描');
+
+  // 解除：Host 的反馈变回普通设备输出，下一拍清掉提示。
+  active = false;
+  occupancy = 'idle';
+  timers[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.getSnapshot().bySession.s1.active, false, '正常解除即收起');
+  model.stop();
+  model.dispose();
+
+  // 空窗口：一个串口会话都没有时不发请求、不挂定时器（旧实现挂载即 2s 轮询）。
+  const idleCalls = [];
+  const idle = new PaneDebugStatusModel({
+    rpc: async (action, params) => {
+      idleCalls.push({ action, params });
+      return { ok: true, value: {} };
+    },
+    getSessions: () => [],
+    now: () => T0,
+    setInterval: () => { throw new Error('empty window must not start a timer'); },
+    clearInterval: () => {},
+  });
+  idle.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(idleCalls, [], '没有串口会话就没有设备读取');
+  idle.dispose();
+});
+
+test('pane debug: 轴时间戳变化不影响每拍有界 state 读取；列表失败保留只读重试', async () => {
+  let tick = 0;
+  let failing = false;
+  let active = false;
+  const calls = [];
+  const timers = [];
+  const rpc = async (action, params) => {
+    calls.push(action);
+    if (action === 'devices.list') {
+      if (failing) return { ok: false, error: { code: 'device/query-failed', message: 'boom' } };
+      tick += 1;
+      return {
+        ok: true,
+        value: {
+          devices: [{
+            ...TX_DEVICE,
+            axes: { occupancy: { value: 'idle', observedAt: T0 + tick, validUntil: T0 + tick + 1000, unavailableReason: null } },
+          }],
+        },
+      };
+    }
+    if (action === 'devices.state') {
+      return {
+        ok: true,
+        value: {
+          deviceId: params.deviceId,
+          recent: active ? { feedback: debugFeedback(), evidenceRef: null } : { feedback: null, evidenceRef: null },
+        },
+      };
+    }
+    return { ok: false, error: { code: 'x', message: action } };
+  };
+  const model = new PaneDebugStatusModel({
+    rpc,
+    getSessions: () => [S1],
+    now: () => T0,
+    setInterval: (callback, ms) => { const timer = { callback, ms, cleared: false }; timers.push(timer); return timer; },
+    clearInterval: (timer) => { if (timer) timer.cleared = true; },
+  });
+  model.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['devices.list', 'devices.state']);
+
+  // Host 在轴 TTL 过期后会按 now 重算 observedAt/validUntil；P1 的有界更新要求
+  // 每拍仍读一次 state——设备目录时间戳变化与否都不能成为跳读依据。
+  timers[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['devices.list', 'devices.state', 'devices.list', 'devices.state']);
+  assert.equal(calls.filter((action) => action === 'devices.state').length, 2, '每拍一次 state，无额外扫描');
+
+  // 列表读取失败：如实 unavailable（不伪造视图），但保留发现轮询以便恢复。
+  failing = true;
+  timers[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.getSnapshot().status, 'unavailable');
+  assert.deepEqual(model.getSnapshot().bySession, {});
+  assert.equal(timers[0].cleared, false, '有会话时列表失败不停止只读重试');
+  failing = false;
+  active = true;
+  timers[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(model.getSnapshot().status, 'ready');
-  fail = true;
-  await model.refresh();
-  const stale = model.getSnapshot();
-  assert.equal(stale.status, 'ready');
-  assert.equal(stale.stale, true);
-  assert.equal(stale.selected.deviceId, 'board-1', '最后一份好数据仍可读');
-  assert.equal(stale.error.code, 'transport/rpc-failed');
+  assert.equal(model.getSnapshot().bySession.s1.active, true, '恢复后自动重新展示');
   model.dispose();
 });
 
 /* ─────────────────────────── 渲染 ─────────────────────────── */
 
-function viewOf(overrides = {}) {
-  const device = {
-    deviceId: 'board-1',
-    alias: 'NUCLEO',
-    binding: 'confirmed',
-    endpoints: [{ kind: 'serial', locator: 'COM3', binding: 'confirmed', present: true }],
-    candidates: [{ endpointId: 'serial:PNP-A' }],
-    history: [],
-    axes: RUNNING_AXES,
-  };
-  const axes = overrides.axes ?? device.axes;
-  const binding = overrides.binding ?? device.binding;
-  const display = deviceDisplayStateOf(axes, { binding, endpoints: device.endpoints });
+function fullFeedback() {
+  const observedAt = T0 + 1234;
+  const fullText = '[dbg] op=op-long-0123456789 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real · extra-detail-for-expansion';
   return {
-    status: 'ready',
-    devices: [device],
-    selected: { ...device, binding, axes },
-    binding,
-    axes,
-    axisRows: Object.entries(axes).map(([name, value]) => ({ name, ...value })),
-    displayState: display.state,
-    conflict: display.conflict,
-    recent: overrides.recent ?? null,
-    stale: overrides.stale ?? deviceStaleOf(axes, { binding }),
-    capturedAt: T0,
-    observedAt: T0,
-    lastObservedAt: overrides.lastObservedAt ?? deviceLastObservedAt(axes),
-    error: overrides.error ?? null,
-    pollMs: DEVICE_STATUS_POLL_MS,
+    text: fullText,
+    fullText: `${fullText} FULL-EXPANDED-BODY`,
+    hostTime: observedAt,
+    observedAt,
+    source: 'debug',
+    sessionId: 'dbg-1',
+    operationId: 'op-long-0123456789',
+    action: 'debug.control.capture',
+    phase: 'succeeded',
+    coreState: 'running',
+    restore: 'resumed',
+    snapshotId: 'snap-9',
+    snapshotState: 'expired',
+    expired: true,
+    expiredReason: 'snapshot-expired',
+    stale: true,
+    staleReason: 'observed-older-than-5s',
+    captureStatus: 'complete',
+    evidenceRef: { kind: 'snapshot', snapshotId: 'snap-9', sessionId: 'dbg-1', expired: true, reason: 'snapshot-expired' },
+    result: {
+      operationId: 'op-long-0123456789', action: 'debug.control.capture', phase: 'succeeded',
+      coreState: 'running', restore: 'resumed', snapshotId: 'snap-9', snapshotState: 'expired',
+      expired: true, expiredReason: 'snapshot-expired', observedAt, hostTime: observedAt,
+      stale: true, staleReason: 'observed-older-than-5s', captureStatus: 'complete',
+      source: 'real', simulated: false,
+    },
+  };
+}
+
+function paneView(overrides = {}) {
+  const feedback = overrides.feedback === undefined ? fullFeedback() : overrides.feedback;
+  return {
+    sessionId: overrides.sessionId ?? 's1',
+    deviceId: 'dev-tx',
+    feedback,
+    evidenceRef: overrides.evidenceRef === undefined ? feedback?.evidenceRef ?? null : overrides.evidenceRef,
+    active: feedback !== null,
+    kind: overrides.kind ?? null,
+    stale: feedback?.stale === true,
+    expired: feedback?.expired === true,
+    readError: null,
     ...overrides,
   };
 }
 
-test('4B: 渲染八组摘要与「未提供/未接入/未验证」标签，未验证不画成功', () => {
-  const tree = renderDeviceStatusSummary(h, viewOf(), { t: translateZh });
-  const text = flattenText(tree);
-  assert.ok(text.includes('设备状态'), text);
-  assert.ok(text.includes('NUCLEO'));
-  assert.ok(text.includes('已确认'), '绑定四态之一');
-  assert.ok(text.includes('真实运行'), '五类徽标文字');
-  assert.ok(text.includes('interface=online'));
-  assert.ok(text.includes('probe=available'));
-  assert.ok(text.includes('cpu=running'));
-  assert.ok(text.includes('未提供（批次 2）'), '操作者/动作/阶段/进度/等待原因');
-  assert.ok(text.includes('未验证（Host 无验证记录）'), '最近验证');
-  assert.ok(text.includes('未接入'), '外部编译/IDE/仪器');
-  assert.ok(text.includes('夹具模拟，不是实机结果'), '夹具来源必须在画面上标注模拟');
-  assert.ok(text.includes('尚未观测到设备输出'), '没有反馈时如实说没有');
-  assert.equal(text.includes('通过'), false, '未验证不得写成通过');
+test('pane debug: A7 同源字段独立渲染，stale/expired 分开，原生 details 可展开', () => {
+  const tree = renderPaneDebugStatus(h, paneView(), { t: translateZh });
+  const chip = tree.chip;
+  assert.ok(chip, '有调试反馈就有标题行细节块');
+  assert.equal(tree.hint, null, '成功 capture 不额外占一行');
+  assert.equal(chip.type, 'details');
+  assert.equal(chip.props['data-sh-device-summary'], 'true');
+  assert.equal(chip.props['data-sh-device-feedback-details'], 'true');
+  assert.equal(chip.props['data-dsh-debug-session'], 's1');
+  assert.equal(findAll(chip, (node) => node?.props?.['data-sh-device-operation-id'] === 'op-long-0123456789').length, 1);
+  assert.equal(findAll(chip, (node) => node?.props?.['data-sh-device-feedback-observed-at'] === String(T0 + 1234)).length, 1);
+  assert.equal(findAll(chip, (node) => node?.props?.['data-sh-device-snapshot-id'] === 'snap-9').length, 1);
+  assert.equal(findAll(chip, (node) => node?.props?.['data-sh-device-feedback-expired'] === 'true').length, 1);
+  assert.equal(findAll(chip, (node) => node?.props?.['data-sh-device-feedback-stale'] === 'true').length, 1);
+  const text = flattenText(chip);
+  for (const needle of ['op-long-0123456789', 'core=running', 'restore=resumed', 'source=real', 'snapshot · snapshotId=snap-9', '已过期', '（已失效）']) {
+    assert.ok(text.includes(needle), `标题行缺 ${needle}`);
+  }
+  const full = findAll(chip, (node) => node?.props?.['data-sh-device-feedback-full'] === 'true');
+  assert.equal(full.length, 1);
+  const fullText = flattenText(full[0]);
+  for (const needle of [
+    'operationId=op-long-0123456789', 'snapshotId=snap-9', `observedAt=${T0 + 1234}`,
+    'evidenceRef=', 'expired=true', 'stale=true', 'core=running', 'restore=resumed', 'source=real',
+  ]) {
+    assert.ok(fullText.includes(needle), `完整结果缺 ${needle}`);
+  }
+  assert.ok(fullText.includes('FULL-EXPANDED-BODY'), '展开包含完整原文');
 });
 
-test('4B: 断线立即标失效并保留最后观测；CPU 无目标时显示未知/轴冲突，不是已暂停', () => {
-  const axes = disconnectedAxes();
-  const tree = renderDeviceStatusSummary(h, viewOf({
-    axes,
-    binding: 'offline',
-    stale: true,
-    lastObservedAt: deviceLastObservedAt(axes),
+test('pane debug: 没有证据引用就写「无法定位」，不猜位置', () => {
+  const feedback = fullFeedback();
+  delete feedback.evidenceRef;
+  feedback.snapshotId = null;
+  const tree = renderPaneDebugStatus(h, paneView({ feedback, evidenceRef: null }), { t: translateZh });
+  assert.ok(flattenText(tree.chip).includes('无法定位到原始片段（证据引用未提供）'));
+  assert.equal(findAll(tree.chip, (node) => node?.props?.['data-sh-device-evidence-open'] !== undefined).length, 0);
+});
+
+test('pane debug: 替代后端没有 result.source 时按 simulated/openocd 如实标注', () => {
+  const simulated = renderPaneDebugStatus(h, paneView({
+    feedback: { ...fullFeedback(), result: undefined, simulated: true, source: 'debug' },
+    evidenceRef: null,
   }), { t: translateZh });
-  const text = flattenText(tree);
-  assert.ok(text.includes('断线'), '五类状态徽标');
-  assert.ok(text.includes('（已失效）'));
-  assert.ok(text.includes('最后观测'), '保留最后观测时间');
-  assert.equal(text.includes('真实运行'), false);
-  assert.equal(text.includes('在线证据：interface=online'), false, '断线后不能继续显示在线');
-
-  const cpuUnknown = axesOf({
-    interface: 'online', probe: 'available', target: 'unknown', cpu: 'halted', firmware: 'unknown', occupancy: 'busy',
-  });
-  const conflictTree = renderDeviceStatusSummary(h, viewOf({ axes: cpuUnknown, binding: 'confirmed' }), { t: translateZh });
-  const conflictText = flattenText(conflictTree);
-  assert.ok(conflictText.includes('状态轴不一致'));
-  assert.ok(conflictText.includes('cpu=halted'), '轴原值仍展示');
-  assert.equal(conflictText.includes('已暂停'), false, '无目标时不得报已暂停');
-
-  // 证据缺口是 Host 的账，单独成句，不叫「设备故障」。
-  const gapText = flattenText(renderDeviceStatusSummary(h, viewOf({ droppedLines: 2, streamGapLines: 3 }), { t: translateZh }));
-  assert.ok(gapText.includes('证据缺口：2 行 / 3 连接丢帧'));
-  assert.equal(gapText.includes('设备故障'), false);
+  assert.ok(flattenText(simulated.chip).includes('source=simulated'));
+  const openocd = renderPaneDebugStatus(h, paneView({
+    feedback: { ...fullFeedback(), result: undefined, simulated: false, openocd: true, source: 'debug' },
+    evidenceRef: null,
+  }), { t: translateZh });
+  assert.ok(flattenText(openocd.chip).includes('source=openocd'));
 });
 
-test('4B: 证据引用可跳到现有日志/历史（Host 形状的 log/raw 游标）', () => {
+test('pane debug: 4 类状态才出现局部单条提示，文字不冒充结论', () => {
+  for (const [kind, needle] of [
+    ['waiting', '调试等待'],
+    ['breakpoint', 'CPU0 暂停'],
+    ['resume-failed', '恢复运行失败'],
+    ['unknown', '调试状态未知'],
+  ]) {
+    const tree = renderPaneDebugStatus(h, paneView({ kind }), { t: translateZh });
+    assert.ok(tree.chip, `${kind}: 标题行仍保留「调试中」`);
+    assert.ok(tree.hint, `${kind}: 需要局部提示`);
+    assert.equal(tree.hint.props['data-dsh-debug-hint'], kind);
+    assert.equal(tree.hint.props['data-dsh-debug-session'], 's1');
+    assert.ok(flattenText(tree.hint).includes(needle), `${kind} 文案：${flattenText(tree.hint)}`);
+  }
+});
+
+test('pane debug: 无调试/非调试/已解除时不渲染任何节点', () => {
+  assert.deepEqual(renderPaneDebugStatus(h, null), { chip: null, hint: null });
+  assert.equal(renderPaneDebugStatus(h, paneView({ feedback: null })).chip, null);
+  assert.equal(renderPaneDebugStatus(h, paneView({ feedback: { ...fullFeedback(), source: 'device' }, active: true })).chip, null,
+    '普通设备输出不合成调试提示');
+  assert.equal(renderPaneDebugStatus(h, paneView({ feedback: { ...fullFeedback(), action: 'debug.session.close' }, active: true })).chip, null,
+    '正常解除即收起');
+});
+
+test('pane debug: 证据跳转与刷新只走显式回调', () => {
   const ref = { kind: 'raw', sessionId: 'serial-7', byteOffset: 64, at: T0 };
   const opened = [];
-  const tree = renderDeviceStatusSummary(h, viewOf({
-    recent: {
-      feedback: { text: 'sensor ok', hostTime: T0 + 1, source: 'device', sessionId: 'serial-7' },
-      evidenceRef: ref,
-    },
-  }), { t: translateZh, onOpenEvidence: (value) => opened.push(value) });
-  const text = flattenText(tree);
-  assert.ok(text.includes('byteOffset=64'), '锚点条显示 Host 字节游标');
-  assert.ok(text.includes('sensor ok'));
-  const button = findAll(tree, (node) => node?.props?.['data-sh-device-evidence-open'] === 'raw')
-    .find((node) => node.type === 'button');
-  assert.ok(button, '有 Host 引用才出现跳转按钮');
-  button.props.onClick();
+  let refreshed = 0;
+  const feedback = { ...fullFeedback(), evidenceRef: ref };
+  const tree = renderPaneDebugStatus(h, paneView({ feedback, evidenceRef: ref }), {
+    t: translateZh,
+    onOpenEvidence: (value) => opened.push(value),
+    onRefresh: () => { refreshed += 1; },
+  });
+  const open = findAll(tree.chip, (node) => node.type === 'button'
+    && node.props?.['data-sh-device-evidence-open'] === 'raw')[0];
+  assert.ok(open);
+  open.props.onClick();
   assert.deepEqual(opened, [ref]);
-
-  // log 引用同样可用；没有引用时按钮不出现。
-  const logRef = { kind: 'log', sessionId: 'serial-7', offsetBytes: 128, directoryName: 'serial-7~2', at: T0 };
-  const logTree = renderDeviceStatusSummary(h, viewOf({
-    recent: {
-      feedback: { text: 'ok', hostTime: T0, source: 'device', sessionId: 'serial-7' },
-      evidenceRef: logRef,
-    },
-  }), { t: translateZh, onOpenEvidence: () => {} });
-  assert.ok(flattenText(logTree).includes('offsetBytes=128'));
-  assert.ok(flattenText(logTree).includes('在日志中打开'));
-
-  const noRefTree = renderDeviceStatusSummary(h, viewOf({
-    recent: { feedback: { text: 'ok', hostTime: T0, source: 'device' }, evidenceRef: null },
-  }), { t: translateZh, onOpenEvidence: () => {} });
-  assert.equal(findAll(noRefTree, (node) => node?.props?.['data-sh-device-evidence-open'] !== undefined).length, 0);
-  assert.ok(flattenText(noRefTree).includes('无法定位到原始片段（证据引用未提供）'), '没有 Host 引用就不猜位置');
+  const refresh = findAll(tree.chip, (node) => node.type === 'button'
+    && node.props?.['data-sh-device-refresh'] === 'true')[0];
+  assert.ok(refresh);
+  refresh.props.onClick();
+  assert.equal(refreshed, 1);
+  tree.chip.props.onToggle({ currentTarget: { open: true } });
+  assert.equal(refreshed, 2, '展开证据时按需刷新一次');
+  tree.chip.props.onToggle({ currentTarget: { open: false } });
+  assert.equal(refreshed, 2, '收起不触发刷新');
 });
 
-test('4B: 五类徽标与绑定四态都以文字呈现（颜色只作辅助）', () => {
-  const fixtures = [
-    ['无探针', axesOf({ interface: 'online', probe: 'absent', target: 'unknown', cpu: 'unknown', firmware: 'unknown', occupancy: 'unknown' })],
-    ['仅探针', axesOf({ interface: 'offline', probe: 'available', target: 'absent', cpu: 'unknown', firmware: 'unknown', occupancy: 'unknown' })],
-    ['真实运行', RUNNING_AXES],
-    ['已暂停', PAUSED_AXES],
-    ['断线', disconnectedAxes()],
-  ];
-  for (const [label, axes] of fixtures) {
-    const binding = label === '断线' ? 'offline' : 'confirmed';
-    const text = flattenText(renderDeviceStatusSummary(h, viewOf({
-      axes,
-      binding,
-      stale: label === '断线',
-      lastObservedAt: label === '断线' ? deviceLastObservedAt(axes) : null,
-    }), { t: translateZh }));
-    assert.ok(text.includes(label), `五类徽标必须有文字：${label}`);
+/* ─────────────────────────── pane 绑定（不按焦点） ─────────────────────────── */
+
+function sessionOf(overrides = {}) {
+  return {
+    ...EMPTY_SESSION_VIEW,
+    id: 's1',
+    transport: 'serial',
+    path: 'COM18',
+    stableId: 'PNP-TX',
+    state: 'connected',
+    lineCount: 0,
+    visibleLines: [],
+    ...overrides,
+  };
+}
+
+const silentLogModel = {
+  getSettings: () => ({}),
+  jumpLogToTail: () => {},
+  setLogViewport: () => {},
+  toggleLine: () => {},
+  setCopyStatus: () => {},
+  updateSendDraft: () => {},
+};
+
+/**
+ * `ui/terminal-view` 在 bundle 里从加载器边界拿环境 `h`；单独 import 时没有这个绑定。
+ * 这层 helper 只为直接调用它的用例补上环境名，调用完立刻还原（不影响其它测试文件）。
+ */
+function withAmbientH(callback) {
+  const previous = globalThis.h;
+  globalThis.h = h;
+  try {
+    return callback();
+  } finally {
+    if (previous === undefined) delete globalThis.h;
+    else globalThis.h = previous;
   }
-  for (const [binding, label] of [
-    ['confirmed', '已确认'],
-    ['candidate', '候选'],
-    ['ambiguous', '歧义'],
-    ['offline', '离线'],
-  ]) {
-    const text = flattenText(renderDeviceStatusSummary(h, viewOf({
-      axes: binding === 'offline' ? disconnectedAxes() : RUNNING_AXES,
-      binding,
-      stale: binding === 'offline',
-    }), { t: translateZh }));
-    assert.ok(text.includes(label), `绑定四态必须有文字：${label}`);
-  }
+}
+
+function paneOf(session, extra = {}) {
+  return withAmbientH(() => renderTerminalPane({
+    t: translateZh,
+    logModel: silentLogModel,
+    session,
+    active: false,
+    secondary: false,
+    sendMode: 'composer',
+    focusSearch: () => {},
+    logRefs: new Map(),
+    cliRefs: new Map(),
+    composerRefs: new Map(),
+    ...extra,
+  }));
+}
+
+test('pane debug: 双栏按 session.id 绑定，当前焦点/激活态不决定显示谁', () => {
+  const txFeedback = { ...debugFeedback(), operationId: 'op-tx', action: 'debug.control.resume', coreState: 'halted' };
+  const rxFeedback = { ...debugFeedback(), operationId: 'op-rx', action: 'debug.control.resume', coreState: 'halted' };
+  const txPane = paneOf(sessionOf({ id: 's1' }), {
+    active: false,
+    debug: paneView({ sessionId: 's1', feedback: txFeedback, evidenceRef: txFeedback.evidenceRef, kind: 'breakpoint' }),
+  });
+  const rxPane = paneOf(sessionOf({ id: 's2', path: 'COM15', stableId: 'PNP-RX' }), {
+    active: true,
+    debug: paneView({ sessionId: 's2', feedback: rxFeedback, evidenceRef: rxFeedback.evidenceRef, kind: 'breakpoint' }),
+  });
+  const txChips = findAll(txPane, (node) => node?.props?.['data-sh-device-summary'] === 'true');
+  const rxChips = findAll(rxPane, (node) => node?.props?.['data-sh-device-summary'] === 'true');
+  assert.equal(txChips.length, 1);
+  assert.equal(rxChips.length, 1);
+  assert.equal(txChips[0].props['data-dsh-debug-session'], 's1');
+  assert.equal(rxChips[0].props['data-dsh-debug-session'], 's2');
+  const operationOf = (chip) => findAll(chip, (node) => node?.props?.['data-sh-device-operation-id'] !== undefined)[0]
+    ?.props?.['data-sh-device-operation-id'];
+  assert.equal(operationOf(txChips[0]), 'op-tx');
+  assert.equal(operationOf(rxChips[0]), 'op-rx', '接收端只显示自己的 operation id');
+  assert.equal(findAll(txPane, (node) => node?.props?.['data-dsh-debug-hint'] === 'breakpoint').length, 1);
+  assert.equal(findAll(rxPane, (node) => node?.props?.['data-dsh-debug-hint'] === 'breakpoint').length, 1);
+
+  // 只有发送端有调试反馈：即便接收端是 active，发送端仍显示、接收端不显示。
+  const txOnly = paneOf(sessionOf({ id: 's1' }), {
+    active: false,
+    debug: paneView({ sessionId: 's1', feedback: txFeedback, evidenceRef: txFeedback.evidenceRef, kind: 'breakpoint' }),
+  });
+  const rxClean = paneOf(sessionOf({ id: 's2', path: 'COM15', stableId: 'PNP-RX' }), {
+    active: true,
+    debug: null,
+  });
+  assert.equal(findAll(txOnly, (node) => node?.props?.['data-sh-device-summary'] === 'true').length, 1);
+  assert.equal(findAll(rxClean, (node) => node?.props?.['data-sh-device-summary'] === 'true').length, 0,
+    '焦点在接收端不能把发送端的调试信息搬过来');
 });
 
-test('4B: 设备页未接入时显示降级文案，不伪造设备/状态', () => {
-  const tree = renderDeviceStatusSummary(h, {
-    status: 'unavailable',
-    stale: true,
-    error: { code: 'host/internal', message: '未知动作 devices.list' },
-    devices: [],
-    selected: null,
-  }, { t: translateZh });
-  const text = flattenText(tree);
-  assert.ok(text.includes('设备页未接入（Host 未提供设备投影）'));
-  assert.ok(text.includes('host/internal'));
-  assert.equal(text.includes('真实运行'), false);
-  assert.equal(text.includes('已确认'), false);
-
-  const empty = flattenText(renderDeviceStatusSummary(h, {
-    status: 'ready',
-    devices: [],
-    selected: null,
-    stale: false,
-    error: null,
-  }, { t: translateZh }));
-  assert.ok(empty.includes('未发现设备'));
+test('pane debug: 与流缺口/丢行/冻结提示并存，互不覆盖', () => {
+  const session = sessionOf({
+    streamGapLines: 3,
+    streamFrozen: true,
+    droppedLines: 2,
+    archivedLines: 1,
+  });
+  const feedback = { ...debugFeedback(), coreState: 'halted', action: 'debug.control.resume' };
+  const pane = paneOf(session, {
+    debug: paneView({ sessionId: 's1', feedback, evidenceRef: feedback.evidenceRef, kind: 'breakpoint' }),
+  });
+  assert.equal(findAll(pane, (node) => node?.props?.['data-dsl-stream-gap'] === 's1').length, 1);
+  assert.equal(findAll(pane, (node) => node?.props?.['data-dsl-stream-lost'] === 's1').length, 1);
+  assert.equal(findAll(pane, (node) => node?.props?.['data-dsl-stream-frozen'] === 's1').length, 1);
+  assert.equal(findAll(pane, (node) => node?.props?.['data-dsh-debug-hint'] === 'breakpoint').length, 1);
 });
 
-test('4B: 摘要挂在现有窗口的选中会话区域（main 槽），不是完整设备页', () => {
+test('面板分栏绑定：每个 pane 只取自己 session.id 的调试视图，不按 activeSessionId 复制', () => {
+  const tx = { ...debugFeedback(), operationId: 'op-tx-2', action: 'debug.control.resume', coreState: 'halted' };
+  const rx = { ...debugFeedback(), operationId: 'op-rx-2', action: 'debug.control.resume', coreState: 'halted' };
+  const refs = { logRefs: new Map(), cliRefs: new Map(), composerRefs: new Map() };
+  const snapshot = {
+    panes: ['s1', 's2'],
+    tabs: ['s1', 's2'],
+    sessions: [sessionOf({ id: 's1' }), sessionOf({ id: 's2', path: 'COM15', stableId: 'PNP-RX' })],
+    activeSessionId: 's2',
+    splitSessionId: 's1',
+    layout: 'split-v',
+    sendMode: 'composer',
+  };
+  const operationOf = (chip) => findAll(chip, (node) => node?.props?.['data-sh-device-operation-id'] !== undefined)[0]
+    ?.props?.['data-sh-device-operation-id'];
+  const panesOf = (tree) => Object.fromEntries(findAll(tree, (node) => node?.props?.['data-dsl-pane'] !== undefined)
+    .map((node) => [node.props['data-dsl-pane'], node]));
+  const chipOf = (pane) => findAll(pane, (node) => node?.props?.['data-sh-device-summary'] === 'true')[0] ?? null;
+  const render = (bySession) => withAmbientH(() => renderTerminal(
+    translateZh,
+    snapshot,
+    null,
+    silentLogModel,
+    () => {},
+    refs,
+    null,
+    false,
+    false,
+    { bySession, onOpenEvidence: () => {}, onRefresh: () => {} },
+  ));
+
+  const both = panesOf(render({
+    s1: paneView({ sessionId: 's1', feedback: tx, evidenceRef: tx.evidenceRef, kind: 'breakpoint' }),
+    s2: paneView({ sessionId: 's2', feedback: rx, evidenceRef: rx.evidenceRef, kind: 'breakpoint' }),
+  }));
+  assert.ok(chipOf(both.s1), '发送端 pane 有自己的调试块（即使焦点在 s2）');
+  assert.ok(chipOf(both.s2), '接收端 pane 有自己的调试块');
+  assert.equal(chipOf(both.s1).props['data-dsh-debug-session'], 's1');
+  assert.equal(chipOf(both.s2).props['data-dsh-debug-session'], 's2');
+  assert.equal(operationOf(chipOf(both.s1)), 'op-tx-2');
+  assert.equal(operationOf(chipOf(both.s2)), 'op-rx-2');
+
+  const onlyTx = panesOf(render({
+    s1: paneView({ sessionId: 's1', feedback: tx, evidenceRef: tx.evidenceRef, kind: 'breakpoint' }),
+  }));
+  assert.ok(chipOf(onlyTx.s1), '发送端保留自己的提示');
+  assert.equal(chipOf(onlyTx.s2), null, 'activeSessionId=s2 时不能把 s1 的调试信息搬到接收端');
+});
+
+/* ─────────────────────────── 面板不再挂常驻摘要 ─────────────────────────── */
+
+test('阶段 4 常驻摘要已移除：壳面板顶部不再有设备摘要节点', () => {
   const booted = boot();
   const injected = booted.main.options.inject();
   const tree = booted.main.component({ ...injected, t: translateZh });
-  const slots = findAll(tree, (node) => node?.props?.['data-sh-device-summary'] === 'true');
-  assert.equal(slots.length, 1, '壳模式的会话页只挂一份设备摘要');
-  const text = flattenText(slots[0]);
-  assert.ok(text.includes('设备状态'));
-  assert.ok(text.includes('正在读取设备投影…'), '没有 useEffect 的测试宿主不启动轮询，初始态如实显示');
-  // 摘要不是设备页/四视图：没有日志/历史/调试 tab。
-  assert.equal(findAll(slots[0], (node) => node?.props?.['data-sh-device-tab'] !== undefined).length, 0);
+  assert.equal(findAll(tree, (node) => node?.props?.['data-sh-device-summary'] === 'true').length, 0,
+    '顶部常驻设备摘要必须整块消失（任何状态都不占行）');
+  assert.equal(findAll(tree, (node) => node?.props?.className === 'sh-device-status-slot').length, 0);
+  assert.equal(flattenText(tree).includes('设备状态'), false);
   booted.logModel.dispose?.();
 });
-

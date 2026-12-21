@@ -1,0 +1,79 @@
+{
+  "schema": "skylight-runtime-retest-sha256/1",
+  "generatedAt": "2026-12-18T10:48:24.473Z",
+  "root": "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/deliverables/evidence/debug-d1",
+  "fileCount": 14,
+  "totalBytes": 360660,
+  "files": [
+    {
+      "path": "d1-e2e.json",
+      "bytes": 6263,
+      "sha256": "ff0a59bb249fc6abfc149f3bc051bc9ba3827d375171fc7cab102efc4783a404"
+    },
+    {
+      "path": "d1-e2e.log",
+      "bytes": 235,
+      "sha256": "915052f6c3a4c01fc01dba2744ffe21f04e9692f4710a2d59fcc0854dac88283"
+    },
+    {
+      "path": "d1-mcp-exchange.json",
+      "bytes": 55217,
+      "sha256": "4a10a20bb0832c0ca1eaf328c02d98dfc9114796e93b40efb7da1884897c64a1"
+    },
+    {
+      "path": "mcp-budget-13.json",
+      "bytes": 2889,
+      "sha256": "00f5fb03821ecdcd94d6d9205b307fd3d3472ed60d79695afc549ad148ace5c5"
+    },
+    {
+      "path": "mcp-budget-13.md",
+      "bytes": 1196,
+      "sha256": "3155849a841b128f2d3614a75c553788db336ca6c9d2c94620557903a9f2e388"
+    },
+    {
+      "path": "mutations.json",
+      "bytes": 16724,
+      "sha256": "2e05dc9656fdf4e0178bd4b97d9668fa7033866c4ccb3ad4b08d64a64ee06ebe"
+    },
+    {
+      "path": "mutations.txt",
+      "bytes": 12484,
+      "sha256": "5629c71b9630934df99bc28cf461b4fd2f395a15f82c590ff312777ee071b401"
+    },
+    {
+      "path": "negatives.json",
+      "bytes": 4135,
+      "sha256": "413840ddc1cf885dcdc65465ad92f63c45a7faedf8bfd9214a427fce5ac3df30"
+    },
+    {
+      "path": "npm-test-summary.txt",
+      "bytes": 287,
+      "sha256": "2ab2c2b9d00bd773a29c324ca6fc42a92dce0baac7c252ced1302cc795349ac6"
+    },
+    {
+      "path": "npm-test.log",
+      "bytes": 191428,
+      "sha256": "7e9d3178f779df7229ff011732a6e91cb797a5d5aa64149d959e5390ddb6fc90"
+    },
+    {
+      "path": "real-tool-check.json",
+      "bytes": 1985,
+      "sha256": "e4b4bf20b2ba432b89ba80497e9d156b02e44745906f74896f9650e5186d430b"
+    },
+    {
+      "path": "resource-3state.json",
+      "bytes": 18108,
+      "sha256": "ba63812bafe2302a64a3d7bef41c4ffb68f66e628abc453eccb98ff8ff551385"
+    },
+    {
+      "path": "validation.json",
+      "bytes": 823,
+      "sha256": "174eca9065d21dcfb8b44245b2a268ab7e148bcada1e7f9fbc9539058a341f72"
+    },
+    {
+      "path": "window-device-summary.png",
+      "bytes": 48886,
+      "sha256": "15ba7a3cd37b7c20b3c8e2bad359fb6611a4f0a11be4d9b38b5afe50a783e749"
+    }
+  ]
+}

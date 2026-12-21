@@ -1,5 +1,8 @@
 # GPU 内存专项定位报告（明窗 Skylight 0.4.0）
 
+> **证据归档**　正式样本（1S）、探索样本（1E）、序列 CSV（1C）和部分截图（2G）已按方案 B 归档。快照根为 `D:\skylight-archive\20261219\c59d0b5276bff7a2d0f8248b46ee02346603d0ae`。
+> [恢复清单](SL-20261219-c59d0b5.tsv.txt) 的 SHA256 为 `fce0308eb4aa0d30913727a278da6aad97e4ae12c2d15c86c549eafdcdba0f87`。请先按[归档清理清单](U-仓库瘦身-证据归档清理清单.md)「执行结果」中的示例选择对应组，恢复到独立限权副本，再查看示例路径中的归档文件。
+
 - 诊断对象：A = `ce1a8b47ddeb6390a5899f0d9d76cbbeee4afc40`（整改前）；B = `f1630e0252bc4f6054f33adf46f40b464a3259e3`（阶段 0–4 收口，即当前产品代码）。
 - 当前版本核对：交付时 main `e661d9998eb45e593ea389b88d03a8a7698dcf1f`；`git diff f1630e0..HEAD -- app host mcp shell client-src package.json package-lock.json` 为空，`version-check.json` 记录 `productTreeEqual=true`。因此本报告的“当前版本”就是 B 快照。
 - 执行环境：Windows 10.0.19044，AMD Ryzen Threadripper 1950X（16C/32T），31.88 GiB；Electron `44.12.2`（Chromium/Node 版本见 `run.json`），控制器 Node `24.15.0`；ANGLE D3D11 / AMD Radeon R5 430 `27.20.11044.3005`。

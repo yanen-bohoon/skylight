@@ -1,0 +1,1 @@
+{"available":true,"versionOk":true,"matchesExpected":true,"scriptsPresent":5,"scripts":5,"file":"C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-d4\\real-tool-check.json"}

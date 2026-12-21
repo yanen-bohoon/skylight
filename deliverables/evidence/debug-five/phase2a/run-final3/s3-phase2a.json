@@ -1,0 +1,2572 @@
+{
+  "version": 1,
+  "date": "2026-12-18T16:59:35.121Z",
+  "project": "debug-five-phase2a",
+  "device": "esp32s3:CC:68:C7:8D:B4:0C",
+  "com": "COM19",
+  "tool": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+  "steps": [
+    {
+      "name": "probes",
+      "at": "2026-12-18T16:59:44.974Z",
+      "ok": true,
+      "value": {
+        "source": "system-enumeration",
+        "touchedHardware": false,
+        "startedOpenOcd": false,
+        "openedSerial": false,
+        "capturedAt": 1797613184971,
+        "enabled": true,
+        "gate": "enabled",
+        "probes": [
+          {
+            "probeRef": "usb-serial:COM19",
+            "kind": "usb-serial-function",
+            "locator": "COM19",
+            "vendorId": "303A",
+            "productId": "1001",
+            "serialNumber": "7&2A87C208&0&0000",
+            "manufacturer": "Microsoft",
+            "recognized": true
+          }
+        ],
+        "unenumerated": null,
+        "limitations": "system enumeration only; HID/CMSIS-DAP debug interfaces may not appear here"
+      }
+    },
+    {
+      "name": "open",
+      "at": "2026-12-18T16:59:45.777Z",
+      "ok": true,
+      "value": {
+        "operationId": "op-2a-open",
+        "status": "succeeded",
+        "session": {
+          "sessionId": "dbg-1",
+          "generation": 1,
+          "runId": "run-1",
+          "source": "real",
+          "simulated": false,
+          "state": "open",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "endpointGeneration": 1,
+          "openedAt": 1797613185769,
+          "observedAt": 1797613185770,
+          "stop": {
+            "stopId": "stop-1",
+            "reason": "connect_halt",
+            "owner": "host-connect",
+            "at": 1797613185770,
+            "cores": {
+              "0": {
+                "before": "unknown",
+                "after": "halted",
+                "haltedByUs": false,
+                "at": 1797613185770
+              }
+            }
+          },
+          "cores": [
+            {
+              "core": 0,
+              "state": "halted",
+              "source": "openocd",
+              "observedAt": 1797613185770
+            },
+            {
+              "core": 1,
+              "state": "unknown",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "reason": "examined-not-operated"
+            }
+          ],
+          "onClose": "leave",
+          "owner": {
+            "actor": "agent",
+            "kind": "mcp"
+          }
+        },
+        "target": {
+          "mac": "CC:68:C7:8D:B4:0C",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+          "targets": [
+            "esp32s3.cpu0",
+            "esp32s3.cpu1"
+          ],
+          "toolVersion": "v0.12.0-esp32-20240318",
+          "cpu0Reachable": true,
+          "cpu0Examined": true,
+          "cpu1Examination": "succeeded",
+          "dualCoreClaim": false
+        },
+        "pauseImpact": {
+          "haltedDuringConnect": true,
+          "resetCause": {
+            "code": 3,
+            "text": "Software core reset"
+          },
+          "automaticResume": false,
+          "note": "target was halted during connect; original state unknown, so the service will not auto-resume"
+        },
+        "elf": {
+          "ref": "receiver",
+          "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+          "size": 219484,
+          "machine": "xtensa",
+          "buildId": null,
+          "symbolCount": 2299,
+          "match": {
+            "verified": false,
+            "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+          }
+        },
+        "authorization": {
+          "scheme": "project token + action grantRef",
+          "grants": 1
+        },
+        "capabilities": {
+          "source": "measured",
+          "capturedAt": 1797613185772,
+          "dimensions": {
+            "hardware": {
+              "status": "declared",
+              "detail": "ESP32-S3 CPU0 via OpenOCD; no dual-core claim"
+            },
+            "driver": {
+              "status": "implemented",
+              "detail": "OpenOCD adapter; capture/live-read/state/reset/step/breakpoint/watchpoint implemented; software breakpoints rejected"
+            },
+            "device": {
+              "status": "observed",
+              "detail": "this session"
+            },
+            "callable": {
+              "status": "available",
+              "reason": null
+            }
+          },
+          "cores": [
+            {
+              "core": 0,
+              "status": "available",
+              "reason": null,
+              "actions": {
+                "capture": "requires_approval",
+                "read": "requires_approval",
+                "registers": "requires_halt",
+                "memory": "requires_halt",
+                "halt": "requires_approval",
+                "resume": "requires_approval",
+                "reset": "requires_approval",
+                "step": "requires_approval",
+                "breakpoint": "requires_approval",
+                "watchpoint": "requires_approval"
+              },
+              "readRanges": [
+                {
+                  "start": "0x3fc88000",
+                  "end": "0x3fcf0000",
+                  "label": "dram"
+                },
+                {
+                  "start": "0x40370000",
+                  "end": "0x403e0000",
+                  "label": "iram"
+                }
+              ],
+              "breakpointSlots": {
+                "used": 0,
+                "total": "unknown",
+                "observedAccepted": 6,
+                "note": "hardware IVA breakpoints only; software breakpoints are rejected"
+              },
+              "watchpointSlots": {
+                "used": 0,
+                "total": "unknown",
+                "observedAccepted": 2,
+                "note": "observed 2 hardware watchpoints accepted on S3; a third failed"
+              },
+              "faultRegisters": [
+                "epc1",
+                "exccause",
+                "excvaddr"
+              ],
+              "resetTypes": [
+                "halt",
+                "run",
+                "init"
+              ],
+              "sampling": "push events only; no polling/halt-resume sampling"
+            },
+            {
+              "core": 1,
+              "status": "unknown",
+              "reason": "examined by OpenOCD, but this unit does not operate CPU1 or claim dual-core",
+              "actions": {}
+            }
+          ],
+          "traceSources": [
+            {
+              "source": "serial_event",
+              "status": "available",
+              "detail": "existing serial session RX events; host clock"
+            },
+            {
+              "source": "rtt",
+              "status": "unsupported",
+              "reason": "not verified on this board/firmware"
+            },
+            {
+              "source": "swo",
+              "status": "unsupported",
+              "reason": "not verified on this board/firmware"
+            }
+          ],
+          "symbols": {
+            "elf": {
+              "ref": "receiver",
+              "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+              "match": {
+                "verified": false,
+                "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+              }
+            },
+            "variables": "elf-symbol-unverified",
+            "tasks": "pxCurrentTCB-pointer-only",
+            "stack": "raw-words"
+          },
+          "experiment": {
+            "plan": "available",
+            "runtime": "unsupported",
+            "reason": "experiment runtime is not implemented in this unit"
+          },
+          "authorization": {
+            "scheme": "project token + action-scoped grantRef",
+            "grants": 1,
+            "requiredFor": [
+              "capture",
+              "halt",
+              "resume",
+              "reset",
+              "step",
+              "breakpoint",
+              "watchpoint",
+              "inspect-live",
+              "trace",
+              "experiment"
+            ]
+          }
+        },
+        "device": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "projectKey": "debug-five-phase2a",
+          "binding": "confirmed",
+          "control": {
+            "allowed": true,
+            "code": null,
+            "reason": null
+          },
+          "endpoints": [
+            {
+              "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+              "kind": "probe",
+              "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+              "generation": 1,
+              "binding": "confirmed",
+              "present": true
+            }
+          ],
+          "axes": {
+            "interface": {
+              "value": "online",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "ttlMs": 30000,
+              "validUntil": 1797613215770,
+              "unavailableReason": null,
+              "lastObservation": null
+            },
+            "probe": {
+              "value": "available",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "ttlMs": 10000,
+              "validUntil": 1797613195770,
+              "unavailableReason": null,
+              "lastObservation": null
+            },
+            "target": {
+              "value": "reachable",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "ttlMs": 5000,
+              "validUntil": 1797613190770,
+              "unavailableReason": null,
+              "lastObservation": null
+            },
+            "cpu": {
+              "value": "halted",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "ttlMs": 5000,
+              "validUntil": 1797613190770,
+              "unavailableReason": null,
+              "lastObservation": null
+            },
+            "firmware": {
+              "value": "unknown",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "ttlMs": 60000,
+              "validUntil": 1797613245770,
+              "unavailableReason": "image-unverified",
+              "lastObservation": null
+            },
+            "occupancy": {
+              "value": "busy",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "ttlMs": 5000,
+              "validUntil": 1797613190770,
+              "unavailableReason": null,
+              "lastObservation": null
+            }
+          },
+          "capturedAt": 1797613185772
+        },
+        "runtime": {
+          "pid": 66956,
+          "tclPort": 50591,
+          "source": "openocd"
+        },
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "open-contention",
+      "at": "2026-12-18T16:59:45.792Z",
+      "ok": false,
+      "error": {
+        "code": "busy",
+        "message": "已有活跃调试会话；一个 Host 同时只开一个探针会话",
+        "stage": "preflight",
+        "executed": false,
+        "retryable": false,
+        "details": {
+          "reason": "session-limit",
+          "maxSessions": 1
+        }
+      }
+    },
+    {
+      "name": "state-after-open",
+      "at": "2026-12-18T16:59:46.361Z",
+      "ok": true,
+      "value": {
+        "action": "state",
+        "session": {
+          "sessionId": "dbg-1",
+          "generation": 1,
+          "runId": "run-1",
+          "source": "real",
+          "simulated": false,
+          "state": "open",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "endpointGeneration": 1,
+          "openedAt": 1797613185769,
+          "observedAt": 1797613185770,
+          "stop": {
+            "stopId": "stop-1",
+            "reason": "connect_halt",
+            "owner": "host-connect",
+            "at": 1797613185770,
+            "cores": {
+              "0": {
+                "before": "unknown",
+                "after": "halted",
+                "haltedByUs": false,
+                "at": 1797613185770
+              }
+            }
+          },
+          "cores": [
+            {
+              "core": 0,
+              "state": "halted",
+              "source": "openocd",
+              "observedAt": 1797613185770
+            },
+            {
+              "core": 1,
+              "state": "unknown",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "reason": "examined-not-operated"
+            }
+          ],
+          "onClose": "leave",
+          "owner": {
+            "actor": "agent",
+            "kind": "mcp"
+          }
+        },
+        "observedAt": 1797613185770,
+        "stale": false,
+        "reason": "cache",
+        "refreshed": false,
+        "probe": {
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "generation": 1,
+          "link": "online"
+        },
+        "link": {
+          "state": "online",
+          "source": "openocd"
+        },
+        "target": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "mac": "CC:68:C7:8D:B4:0C",
+          "cpu0Examined": true,
+          "cpu1Examination": "succeeded",
+          "dualCoreClaim": false
+        },
+        "cores": [
+          {
+            "core": 0,
+            "state": "halted",
+            "source": "openocd",
+            "observedAt": 1797613185770
+          },
+          {
+            "core": 1,
+            "state": "unknown",
+            "source": "openocd",
+            "observedAt": 1797613185770,
+            "reason": "examined-not-operated"
+          }
+        ],
+        "stop": {
+          "stopId": "stop-1",
+          "reason": "connect_halt",
+          "owner": "host-connect",
+          "at": 1797613185770,
+          "cores": {
+            "0": {
+              "before": "unknown",
+              "after": "halted",
+              "haltedByUs": false,
+              "at": 1797613185770
+            }
+          }
+        },
+        "stopEvents": [],
+        "resources": {
+          "occupancy": "busy",
+          "pendingOperation": null,
+          "snapshots": 0,
+          "traces": 0
+        },
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "capabilities",
+      "at": "2026-12-18T16:59:46.368Z",
+      "ok": true,
+      "value": {
+        "source": "measured",
+        "capturedAt": 1797613186366,
+        "dimensions": {
+          "hardware": {
+            "status": "declared",
+            "detail": "ESP32-S3 CPU0 via OpenOCD; no dual-core claim"
+          },
+          "driver": {
+            "status": "implemented",
+            "detail": "OpenOCD adapter; capture/live-read/state/reset/step/breakpoint/watchpoint implemented; software breakpoints rejected"
+          },
+          "device": {
+            "status": "observed",
+            "detail": "this session"
+          },
+          "callable": {
+            "status": "available",
+            "reason": null
+          }
+        },
+        "cores": [
+          {
+            "core": 0,
+            "status": "available",
+            "reason": null,
+            "actions": {
+              "capture": "requires_approval",
+              "read": "requires_approval",
+              "registers": "requires_halt",
+              "memory": "requires_halt",
+              "halt": "requires_approval",
+              "resume": "requires_approval",
+              "reset": "requires_approval",
+              "step": "requires_approval",
+              "breakpoint": "requires_approval",
+              "watchpoint": "requires_approval"
+            },
+            "readRanges": [
+              {
+                "start": "0x3fc88000",
+                "end": "0x3fcf0000",
+                "label": "dram"
+              },
+              {
+                "start": "0x40370000",
+                "end": "0x403e0000",
+                "label": "iram"
+              }
+            ],
+            "breakpointSlots": {
+              "used": 0,
+              "total": "unknown",
+              "observedAccepted": 6,
+              "note": "hardware IVA breakpoints only; software breakpoints are rejected"
+            },
+            "watchpointSlots": {
+              "used": 0,
+              "total": "unknown",
+              "observedAccepted": 2,
+              "note": "observed 2 hardware watchpoints accepted on S3; a third failed"
+            },
+            "faultRegisters": [
+              "epc1",
+              "exccause",
+              "excvaddr"
+            ],
+            "resetTypes": [
+              "halt",
+              "run",
+              "init"
+            ],
+            "sampling": "push events only; no polling/halt-resume sampling"
+          },
+          {
+            "core": 1,
+            "status": "unknown",
+            "reason": "examined by OpenOCD, but this unit does not operate CPU1 or claim dual-core",
+            "actions": {}
+          }
+        ],
+        "traceSources": [
+          {
+            "source": "serial_event",
+            "status": "available",
+            "detail": "existing serial session RX events; host clock"
+          },
+          {
+            "source": "rtt",
+            "status": "unsupported",
+            "reason": "not verified on this board/firmware"
+          },
+          {
+            "source": "swo",
+            "status": "unsupported",
+            "reason": "not verified on this board/firmware"
+          }
+        ],
+        "symbols": {
+          "elf": {
+            "ref": "receiver",
+            "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+            "match": {
+              "verified": false,
+              "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+            }
+          },
+          "variables": "elf-symbol-unverified",
+          "tasks": "pxCurrentTCB-pointer-only",
+          "stack": "raw-words"
+        },
+        "experiment": {
+          "plan": "available",
+          "runtime": "unsupported",
+          "reason": "experiment runtime is not implemented in this unit"
+        },
+        "authorization": {
+          "scheme": "project token + action-scoped grantRef",
+          "grants": 1,
+          "requiredFor": [
+            "capture",
+            "halt",
+            "resume",
+            "reset",
+            "step",
+            "breakpoint",
+            "watchpoint",
+            "inspect-live",
+            "trace",
+            "experiment"
+          ]
+        }
+      }
+    },
+    {
+      "name": "resume-after-connect-halt",
+      "at": "2026-12-18T16:59:46.375Z",
+      "ok": true,
+      "value": {
+        "action": "resume",
+        "operationId": "op-29900-5",
+        "core": 0,
+        "changed": false,
+        "alreadyRunning": true,
+        "after": "running",
+        "stopId": "stop-1",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "capture",
+      "at": "2026-12-18T16:59:46.459Z",
+      "ok": true,
+      "value": {
+        "operationId": "op-2a-capture",
+        "status": "succeeded",
+        "snapshotId": "snap-1",
+        "capture": "complete",
+        "core": 0,
+        "before": "running",
+        "after": "running",
+        "stopId": "stop-2",
+        "restore": {
+          "status": "resumed",
+          "haltedByUs": true,
+          "readBack": "running"
+        },
+        "haltDurationMs": 16,
+        "missing": [
+          {
+            "kind": "tasks",
+            "reason": "symbol-not-found",
+            "suggestion": "ELF receiver has no pxCurrentTCBs/pxCurrentTCB symbol"
+          }
+        ],
+        "budgetExhausted": false,
+        "consistency": {
+          "capturedWhileHalted": true,
+          "dmaOrOtherCoreMayWrite": true,
+          "note": "CPU0 halt does not stop DMA or CPU1; snapshot consistency is limited to the captured moment"
+        },
+        "completeness": "complete",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "inspect-snapshot",
+      "at": "2026-12-18T16:59:46.469Z",
+      "ok": true,
+      "value": {
+        "action": "read",
+        "source": "snapshot",
+        "snapshotId": "snap-1",
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "stopId": "stop-2",
+        "observedAt": 1797613186457,
+        "consistency": {
+          "capturedWhileHalted": true,
+          "dmaOrOtherCoreMayWrite": true,
+          "note": "CPU0 halt does not stop DMA or CPU1; snapshot consistency is limited to the captured moment"
+        },
+        "completeness": "complete",
+        "items": [
+          {
+            "kind": "registers",
+            "core": 0,
+            "status": "ok",
+            "values": {
+              "pc": "0x42015a1a",
+              "ps": "0x00060920",
+              "a1": "0x3fcdb1a0"
+            }
+          },
+          {
+            "kind": "memory",
+            "core": 0,
+            "status": "ok",
+            "address": "0x3fc8a190",
+            "length": 16,
+            "endian": "little",
+            "values": [
+              "0x1",
+              "0x1",
+              "0x0",
+              "0x0"
+            ],
+            "bytes": [
+              "0x01",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x01",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x00",
+              "0x00"
+            ]
+          },
+          {
+            "kind": "stack",
+            "core": 0,
+            "status": "ok",
+            "pointer": "0x3fcdb1a0",
+            "depth": 8,
+            "endian": "little",
+            "words": [
+              "0x40002544",
+              "0x3f",
+              "0x3e8",
+              "0x3fc8a18c",
+              "0x377a670a",
+              "0x5b429da0",
+              "0xc65a7ff6",
+              "0xf9ba7c5b"
+            ],
+            "unwind": {
+              "frame": 0,
+              "frames": 1,
+              "note": "raw stack words only; DWARF/CFI unwinding is not performed"
+            }
+          },
+          {
+            "kind": "variable",
+            "core": 0,
+            "status": "ok",
+            "name": "ESP_HAL_WAKE_LOCK_COUNT",
+            "frame": 0,
+            "address": "0x3fc8a190",
+            "size": 4,
+            "endian": "little",
+            "value": "0x00000001",
+            "bytes": [
+              "0x01",
+              "0x00",
+              "0x00",
+              "0x00"
+            ],
+            "symbol": {
+              "name": "ESP_HAL_WAKE_LOCK_COUNT",
+              "address": "0x3fc8a190",
+              "size": 4,
+              "type": "OBJECT",
+              "elfRef": "receiver",
+              "elfSha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+              "match": {
+                "verified": false,
+                "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+              }
+            },
+            "symbolMatch": {
+              "verified": false,
+              "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+            }
+          },
+          {
+            "kind": "tasks",
+            "core": 0,
+            "status": "not_captured",
+            "reason": "symbol-not-captured",
+            "suggestion": "capture include tasks with an elfRef containing pxCurrentTCB"
+          },
+          {
+            "kind": "variable",
+            "core": 0,
+            "status": "not_captured",
+            "name": "not_in_elf",
+            "frame": 0,
+            "reason": "symbol-not-captured",
+            "suggestion": "capture include variable name:not_in_elf frame:0 with an elfRef"
+          }
+        ],
+        "summary": {
+          "requested": 6,
+          "ok": 4,
+          "notCaptured": 2,
+          "failed": 0
+        }
+      }
+    },
+    {
+      "name": "live-read-running",
+      "at": "2026-12-18T16:59:49.195Z",
+      "ok": false,
+      "error": {
+        "code": "needs_halt",
+        "message": "目标未确认停止，实时读拒绝隐式暂停",
+        "stage": "precheck",
+        "executed": true,
+        "retryable": false,
+        "reference": "dbg-1",
+        "next": "call debug_control halt first, then retry the read",
+        "details": {
+          "reason": "needs-halt",
+          "stage": "precheck",
+          "before": "running",
+          "operationId": "op-29900-7"
+        }
+      }
+    },
+    {
+      "name": "halt",
+      "at": "2026-12-18T16:59:49.255Z",
+      "ok": true,
+      "value": {
+        "action": "halt",
+        "operationId": "op-29900-8",
+        "core": 0,
+        "changed": true,
+        "alreadyHalted": false,
+        "before": "running",
+        "after": "halted",
+        "stopId": "stop-3",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "live-read-halted",
+      "at": "2026-12-18T16:59:49.269Z",
+      "ok": true,
+      "value": {
+        "action": "read",
+        "source": "live",
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "stopId": "stop-3",
+        "observedAt": 1797613189265,
+        "consistency": {
+          "capturedWhileHalted": true,
+          "dmaOrOtherCoreMayWrite": true
+        },
+        "items": [
+          {
+            "kind": "registers",
+            "core": 0,
+            "status": "ok",
+            "values": {
+              "pc": "0x42015a12",
+              "ps": "0x00060920",
+              "a1": "0x3fcdb1a0"
+            }
+          },
+          {
+            "kind": "fault",
+            "core": 0,
+            "status": "ok",
+            "values": {
+              "epc1": "0x42015210",
+              "exccause": "0x00000000",
+              "excvaddr": "0x00000000"
+            }
+          }
+        ],
+        "summary": {
+          "requested": 2,
+          "ok": 2,
+          "notCaptured": 0,
+          "failed": 0
+        }
+      }
+    },
+    {
+      "name": "resume-halted-read",
+      "at": "2026-12-18T16:59:49.287Z",
+      "ok": true,
+      "value": {
+        "action": "resume",
+        "operationId": "op-29900-10",
+        "core": 0,
+        "changed": true,
+        "alreadyRunning": false,
+        "after": "running",
+        "stopId": "stop-3",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "reset-halt",
+      "at": "2026-12-18T16:59:49.605Z",
+      "ok": true,
+      "value": {
+        "action": "reset",
+        "operationId": "op-2a-reset",
+        "resetType": "halt",
+        "before": "running",
+        "after": "halted",
+        "expectedState": "halted",
+        "pc": "0x40000400",
+        "stopId": "stop-4",
+        "rebind": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "targets": [
+            "esp32s3.cpu0",
+            "esp32s3.cpu1"
+          ],
+          "cpu0Examined": true,
+          "basis": "targets table + curstate"
+        },
+        "crossCore": {
+          "cpu1": "unknown",
+          "note": "reset may affect both targets; CPU1 state is not claimed"
+        },
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "step",
+      "at": "2026-12-18T16:59:49.744Z",
+      "ok": true,
+      "value": {
+        "action": "step",
+        "operationId": "op-2a-step",
+        "level": "instruction",
+        "beforePc": "0x4004883b",
+        "afterPc": "0x4004883e",
+        "changed": true,
+        "after": "halted",
+        "stopId": "stop-6",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "breakpoint-set",
+      "at": "2026-12-18T16:59:49.758Z",
+      "ok": true,
+      "value": {
+        "action": "breakpoint_set",
+        "handle": "bp-1",
+        "address": "0x4004883e",
+        "length": 2,
+        "type": "hw",
+        "owner": {
+          "actor": "agent",
+          "kind": "mcp"
+        },
+        "slots": {
+          "used": 1,
+          "total": "unknown",
+          "observedAccepted": 6
+        },
+        "listed": true,
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "resume-for-bp-hit",
+      "at": "2026-12-18T16:59:49.772Z",
+      "ok": true,
+      "value": {
+        "action": "resume",
+        "operationId": "op-29900-14",
+        "core": 0,
+        "changed": true,
+        "alreadyRunning": false,
+        "after": "running",
+        "stopId": "stop-6",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "state-after-bp",
+      "at": "2026-12-18T16:59:49.941Z",
+      "ok": true,
+      "value": {
+        "action": "state",
+        "session": {
+          "sessionId": "dbg-1",
+          "generation": 1,
+          "runId": "run-1",
+          "source": "real",
+          "simulated": false,
+          "state": "open",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "endpointGeneration": 1,
+          "openedAt": 1797613185769,
+          "observedAt": 1797613189939,
+          "stop": {
+            "stopId": "stop-7",
+            "reason": "breakpoint_hit",
+            "owner": "hardware",
+            "at": 1797613189939,
+            "cores": {
+              "0": {
+                "before": "running",
+                "after": "halted",
+                "haltedByUs": false,
+                "at": 1797613189939
+              }
+            }
+          },
+          "cores": [
+            {
+              "core": 0,
+              "state": "halted",
+              "source": "openocd",
+              "observedAt": 1797613189939
+            },
+            {
+              "core": 1,
+              "state": "unknown",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "reason": "examined-not-operated"
+            }
+          ],
+          "onClose": "leave",
+          "owner": {
+            "actor": "agent",
+            "kind": "mcp"
+          }
+        },
+        "observedAt": 1797613189939,
+        "stale": false,
+        "reason": "cache",
+        "refreshed": true,
+        "probe": {
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "generation": 1,
+          "link": "online"
+        },
+        "link": {
+          "state": "online",
+          "source": "openocd"
+        },
+        "target": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "mac": "CC:68:C7:8D:B4:0C",
+          "cpu0Examined": true,
+          "cpu1Examination": "succeeded",
+          "dualCoreClaim": false
+        },
+        "cores": [
+          {
+            "core": 0,
+            "state": "halted",
+            "source": "openocd",
+            "observedAt": 1797613189939
+          },
+          {
+            "core": 1,
+            "state": "unknown",
+            "source": "openocd",
+            "observedAt": 1797613185770,
+            "reason": "examined-not-operated"
+          }
+        ],
+        "stop": {
+          "stopId": "stop-7",
+          "reason": "breakpoint_hit",
+          "owner": "hardware",
+          "at": 1797613189939,
+          "cores": {
+            "0": {
+              "before": "running",
+              "after": "halted",
+              "haltedByUs": false,
+              "at": 1797613189939
+            }
+          }
+        },
+        "stopEvents": [
+          {
+            "stopId": "stop-3",
+            "reason": "manual_halt",
+            "core": 0,
+            "at": 1797613189252,
+            "source": "real"
+          },
+          {
+            "stopId": "stop-4",
+            "reason": "reset",
+            "core": 0,
+            "at": 1797613189603,
+            "source": "real",
+            "resetType": "halt",
+            "pc": "0x40000400"
+          },
+          {
+            "stopId": "stop-5",
+            "reason": "manual_halt",
+            "core": 0,
+            "at": 1797613189679,
+            "source": "real"
+          },
+          {
+            "stopId": "stop-6",
+            "reason": "step",
+            "core": 0,
+            "at": 1797613189743,
+            "source": "real",
+            "pc": "0x4004883e"
+          },
+          {
+            "stopId": "stop-7",
+            "reason": "breakpoint_hit",
+            "core": 0,
+            "at": 1797613189939,
+            "source": "state",
+            "pc": "0x4004883e",
+            "handle": "bp-1",
+            "address": "0x4004883e"
+          }
+        ],
+        "resources": {
+          "occupancy": "busy",
+          "pendingOperation": null,
+          "snapshots": 1,
+          "traces": 0
+        },
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "resume-after-bp-hit",
+      "at": "2026-12-18T16:59:49.970Z",
+      "ok": true,
+      "value": {
+        "action": "resume",
+        "operationId": "op-29900-17",
+        "core": 0,
+        "changed": true,
+        "alreadyRunning": false,
+        "after": "running",
+        "stopId": "stop-7",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "watchpoint-set",
+      "at": "2026-12-18T16:59:50.037Z",
+      "ok": true,
+      "value": {
+        "action": "watchpoint_set",
+        "handle": "wp-1",
+        "address": "0x3fc8a190",
+        "length": 4,
+        "access": "w",
+        "owner": {
+          "actor": "agent",
+          "kind": "mcp"
+        },
+        "slots": {
+          "used": 1,
+          "total": "unknown",
+          "observedAccepted": 2
+        },
+        "listed": true,
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "resume-last",
+      "at": "2026-12-18T16:59:50.061Z",
+      "ok": true,
+      "value": {
+        "action": "resume",
+        "operationId": "op-29900-20",
+        "core": 0,
+        "changed": true,
+        "alreadyRunning": false,
+        "after": "running",
+        "stopId": "stop-8",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "reset-run",
+      "at": "2026-12-18T16:59:50.325Z",
+      "ok": true,
+      "value": {
+        "action": "reset",
+        "operationId": "op-29900-21",
+        "resetType": "run",
+        "before": "running",
+        "after": "running",
+        "expectedState": null,
+        "pc": null,
+        "stopId": "stop-9",
+        "rebind": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "targets": [
+            "esp32s3.cpu0",
+            "esp32s3.cpu1"
+          ],
+          "cpu0Examined": true,
+          "basis": "targets table + curstate"
+        },
+        "crossCore": {
+          "cpu1": "unknown",
+          "note": "reset may affect both targets; CPU1 state is not claimed"
+        },
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "a8-reset-no-grant",
+      "at": "2026-12-18T16:59:50.329Z",
+      "ok": false,
+      "error": {
+        "code": "permission_denied",
+        "message": "动作 reset 需要有效 grantRef",
+        "stage": "authorize",
+        "executed": false,
+        "retryable": false,
+        "next": "issue a matching grant via scripts/debug-five/grant.mjs and retry",
+        "details": {
+          "reason": "grant-missing",
+          "grantAction": "reset",
+          "impact": "reset"
+        }
+      }
+    },
+    {
+      "name": "close",
+      "at": "2026-12-18T16:59:50.378Z",
+      "ok": true,
+      "value": {
+        "action": "close",
+        "closed": true,
+        "alreadyClosed": false,
+        "session": {
+          "sessionId": "dbg-1",
+          "generation": 1,
+          "runId": "run-1",
+          "source": "real",
+          "simulated": false,
+          "state": "closed",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "endpointGeneration": 1,
+          "openedAt": 1797613185769,
+          "observedAt": 1797613190376,
+          "stop": {
+            "stopId": "stop-9",
+            "reason": "reset",
+            "owner": "host-reset",
+            "at": 1797613190324,
+            "cores": {
+              "0": {
+                "before": "running",
+                "after": "running",
+                "haltedByUs": false,
+                "at": 1797613190324
+              }
+            }
+          },
+          "cores": [
+            {
+              "core": 0,
+              "state": "running",
+              "source": "openocd",
+              "observedAt": 1797613190324
+            },
+            {
+              "core": 1,
+              "state": "unknown",
+              "source": "openocd",
+              "observedAt": 1797613185770,
+              "reason": "examined-not-operated"
+            }
+          ],
+          "onClose": "leave",
+          "owner": {
+            "actor": "agent",
+            "kind": "mcp"
+          }
+        },
+        "cleanup": {
+          "tracesStopped": [],
+          "experimentsCancelled": [],
+          "breakpointsRemoved": [],
+          "watchpointsRemoved": [],
+          "debugRegisterCleanup": {
+            "ok": true,
+            "errors": []
+          },
+          "subscriptionsReleased": 0,
+          "manualPause": "not_applicable",
+          "adapterClosed": true,
+          "runClosed": true
+        },
+        "finalCores": [
+          {
+            "core": 0,
+            "state": "running",
+            "source": "openocd",
+            "observedAt": 1797613190324
+          },
+          {
+            "core": 1,
+            "state": "unknown",
+            "source": "openocd",
+            "observedAt": 1797613185770,
+            "reason": "examined-not-operated"
+          }
+        ],
+        "finalStateUnknown": false,
+        "observedAt": 1797613190377,
+        "restartRequired": false,
+        "source": "real",
+        "simulated": false
+      }
+    }
+  ],
+  "checks": [
+    {
+      "name": "COM19/MI_00/PnP present",
+      "ok": true
+    },
+    {
+      "name": "MI_02 present",
+      "ok": true
+    },
+    {
+      "name": "no other openocd/electron/skylight process",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "real tool hash",
+      "ok": true,
+      "detail": {
+        "bytes": 4131328,
+        "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878"
+      }
+    },
+    {
+      "name": "script board/esp32s3-builtin.cfg present",
+      "ok": true
+    },
+    {
+      "name": "script interface/esp_usb_jtag.cfg present",
+      "ok": true
+    },
+    {
+      "name": "script target/esp32s3.cfg present",
+      "ok": true
+    },
+    {
+      "name": "serial COM19 pre/open + RX ready",
+      "ok": true,
+      "detail": {
+        "opened": true,
+        "rxReady": 1
+      }
+    },
+    {
+      "name": "grant config file written",
+      "ok": true
+    },
+    {
+      "name": "MCP project token registered",
+      "ok": true
+    },
+    {
+      "name": "debug_session.probes ok",
+      "ok": true
+    },
+    {
+      "name": "probes did not start OpenOCD",
+      "ok": true
+    },
+    {
+      "name": "open ok",
+      "ok": true
+    },
+    {
+      "name": "open records real identity",
+      "ok": true
+    },
+    {
+      "name": "open has no dual-core claim and records CPU1 examination truthfully",
+      "ok": true
+    },
+    {
+      "name": "open ELF loaded unverified",
+      "ok": true
+    },
+    {
+      "name": "connection pause/reset truthfully recorded",
+      "ok": true
+    },
+    {
+      "name": "open process is real OpenOCD",
+      "ok": true
+    },
+    {
+      "name": "A2 same-device contention returns busy before second OpenOCD",
+      "ok": true
+    },
+    {
+      "name": "A2 contention did not start second OpenOCD",
+      "ok": true,
+      "detail": [
+        {
+          "Id": 66956,
+          "ProcessName": "openocd",
+          "Path": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe"
+        }
+      ]
+    },
+    {
+      "name": "state after open ok",
+      "ok": true
+    },
+    {
+      "name": "CPU1 state remains unknown (not operated)",
+      "ok": true
+    },
+    {
+      "name": "capabilities four dimensions",
+      "ok": true
+    },
+    {
+      "name": "capture ok",
+      "ok": true
+    },
+    {
+      "name": "capture restores running core",
+      "ok": true
+    },
+    {
+      "name": "capture reports pause duration",
+      "ok": true
+    },
+    {
+      "name": "inspect snapshot ok",
+      "ok": true
+    },
+    {
+      "name": "snapshot PC/PS/A1 read",
+      "ok": true
+    },
+    {
+      "name": "ELF variable decoded unverified",
+      "ok": true
+    },
+    {
+      "name": "uncaptured variable is not_captured",
+      "ok": true
+    },
+    {
+      "name": "tasks absent from current firmware is not_captured",
+      "ok": true
+    },
+    {
+      "name": "window is ready with device summary",
+      "ok": true
+    },
+    {
+      "name": "window shows same capture operationId",
+      "ok": true,
+      "detail": {
+        "text": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-19 00:59:47\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-19 00:59:45 · validUntil=2026-12-19 01:00:15\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 00:59:47.524\n[dbg] op=op-2a-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source="
+      }
+    },
+    {
+      "name": "window shows core/restore/source consistent with MCP",
+      "ok": true
+    },
+    {
+      "name": "live read on running core refuses needs_halt",
+      "ok": true
+    },
+    {
+      "name": "halt ok",
+      "ok": true
+    },
+    {
+      "name": "live read on halted core ok",
+      "ok": true
+    },
+    {
+      "name": "resume after live read ok",
+      "ok": true
+    },
+    {
+      "name": "reset halt ok and rebind evidence",
+      "ok": true
+    },
+    {
+      "name": "reset has stopId/cross-core note",
+      "ok": true
+    },
+    {
+      "name": "reset stopId event visible",
+      "ok": true
+    },
+    {
+      "name": "resume after reset ok",
+      "ok": true
+    },
+    {
+      "name": "halt before step ok",
+      "ok": true
+    },
+    {
+      "name": "instruction step ok with pc change",
+      "ok": true
+    },
+    {
+      "name": "hardware breakpoint set by handle",
+      "ok": true
+    },
+    {
+      "name": "breakpoint hit stopId event",
+      "ok": true,
+      "detail": {
+        "cores": [
+          {
+            "core": 0,
+            "state": "halted",
+            "source": "openocd",
+            "observedAt": 1797613189939
+          },
+          {
+            "core": 1,
+            "state": "unknown",
+            "source": "openocd",
+            "observedAt": 1797613185770,
+            "reason": "examined-not-operated"
+          }
+        ],
+        "stopEvents": [
+          {
+            "stopId": "stop-3",
+            "reason": "manual_halt",
+            "core": 0,
+            "at": 1797613189252,
+            "source": "real"
+          },
+          {
+            "stopId": "stop-4",
+            "reason": "reset",
+            "core": 0,
+            "at": 1797613189603,
+            "source": "real",
+            "resetType": "halt",
+            "pc": "0x40000400"
+          },
+          {
+            "stopId": "stop-5",
+            "reason": "manual_halt",
+            "core": 0,
+            "at": 1797613189679,
+            "source": "real"
+          },
+          {
+            "stopId": "stop-6",
+            "reason": "step",
+            "core": 0,
+            "at": 1797613189743,
+            "source": "real",
+            "pc": "0x4004883e"
+          },
+          {
+            "stopId": "stop-7",
+            "reason": "breakpoint_hit",
+            "core": 0,
+            "at": 1797613189939,
+            "source": "state",
+            "pc": "0x4004883e",
+            "handle": "bp-1",
+            "address": "0x4004883e"
+          }
+        ]
+      }
+    },
+    {
+      "name": "breakpoint removed",
+      "ok": true
+    },
+    {
+      "name": "halt before watchpoint ok",
+      "ok": true
+    },
+    {
+      "name": "hardware watchpoint set by handle",
+      "ok": true
+    },
+    {
+      "name": "watchpoint removed",
+      "ok": true
+    },
+    {
+      "name": "reset run ok and leaves CPU0 running",
+      "ok": true
+    },
+    {
+      "name": "A8 no-grant reset denied",
+      "ok": true
+    },
+    {
+      "name": "A8 wrong core denied",
+      "ok": true
+    },
+    {
+      "name": "A8 stale stopId denied",
+      "ok": true
+    },
+    {
+      "name": "A8 unsafe memory denied",
+      "ok": true
+    },
+    {
+      "name": "A8 experiment capture without grant denied",
+      "ok": true
+    },
+    {
+      "name": "A8 breakpoint without grant denied",
+      "ok": true
+    },
+    {
+      "name": "close ok",
+      "ok": true
+    },
+    {
+      "name": "close reports final cores",
+      "ok": true
+    },
+    {
+      "name": "close removes own debug registers",
+      "ok": true
+    },
+    {
+      "name": "no own OpenOCD process after close",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "Tcl port refused after close",
+      "ok": true,
+      "detail": {
+        "tcpPort": 50591,
+        "tcpAfter": "ECONNREFUSED"
+      }
+    },
+    {
+      "name": "closed session is stale",
+      "ok": true
+    },
+    {
+      "name": "serial COM19 post/open and RX ready",
+      "ok": true,
+      "detail": {
+        "opened": true,
+        "rxReady": 2
+      }
+    },
+    {
+      "name": "audit records debug actions",
+      "ok": true
+    },
+    {
+      "name": "audit carries capture operationId and grant denials",
+      "ok": true,
+      "detail": {
+        "operationIds": [
+          "op-2a-open",
+          "op-29900-3",
+          "op-29900-5",
+          "op-2a-capture",
+          "op-29900-6",
+          "op-29900-8",
+          "op-29900-9",
+          "op-29900-10",
+          "op-2a-reset",
+          "op-29900-11",
+          "op-29900-12",
+          "op-29900-13",
+          "op-2a-step",
+          "op-2a-bp",
+          "op-29900-14",
+          "op-29900-15",
+          "op-29900-16",
+          "op-29900-17",
+          "op-29900-18",
+          "op-2a-wp",
+          "op-29900-19",
+          "op-29900-20",
+          "op-29900-21",
+          "op-29900-22",
+          "op-29900-26",
+          "op-29900-27",
+          "op-2a-close"
+        ],
+        "denials": [
+          {
+            "action": "debug.control",
+            "reason": "grant-missing",
+            "grantResult": "grant-missing"
+          },
+          {
+            "action": "debug.experiment",
+            "reason": "grant-missing",
+            "grantResult": "grant-missing"
+          },
+          {
+            "action": "debug.control",
+            "reason": "grant-missing",
+            "grantResult": "grant-missing"
+          }
+        ]
+      }
+    },
+    {
+      "name": "devices.state recent.feedback exists",
+      "ok": true
+    },
+    {
+      "name": "feedback carries real source",
+      "ok": true
+    },
+    {
+      "name": "host stopped and no OpenOCD process",
+      "ok": true,
+      "detail": []
+    }
+  ],
+  "preflight": {
+    "pnp": [
+      {
+        "Status": "OK",
+        "Class": "USBDevice",
+        "FriendlyName": "USB JTAG/serial debug unit",
+        "InstanceId": "USB\\VID_303A&PID_1001&MI_02\\7&2A87C208&0&0002",
+        "Service": "WinUSB"
+      },
+      {
+        "Status": "OK",
+        "Class": "USB",
+        "FriendlyName": "USB Composite Device",
+        "InstanceId": "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C",
+        "Service": "usbccgp"
+      },
+      {
+        "Status": "OK",
+        "Class": "Ports",
+        "FriendlyName": "USB �����豸 (COM19)",
+        "InstanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+        "Service": "usbser"
+      }
+    ],
+    "processes": []
+  },
+  "grant": {
+    "file": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-2a-C42FwB\\debug-grants.json",
+    "count": 1,
+    "grant": {
+      "id": "g-phase2a",
+      "projectKey": "debug-five-phase2a",
+      "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+      "actions": [
+        "capture",
+        "halt",
+        "resume",
+        "reset",
+        "step",
+        "breakpoint",
+        "watchpoint",
+        "inspect",
+        "trace",
+        "experiment"
+      ],
+      "impact": [
+        "all"
+      ],
+      "scope": "device",
+      "issuedAt": 1797613184310,
+      "expiresAt": 1797620384310
+    }
+  },
+  "host": {
+    "pid": 29900,
+    "url": "http://127.0.0.1:50586",
+    "discovery": "host-29900-vsnypfet.json",
+    "home": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-2a-C42FwB",
+    "logs": {
+      "stdout": "",
+      "stderr": ""
+    }
+  },
+  "mcp": {
+    "clientId": 1,
+    "project": "debug-five-phase2a"
+  },
+  "open": {
+    "sessionId": "dbg-1",
+    "generation": 1,
+    "runId": "run-1",
+    "pid": 66956,
+    "tclPort": 50591,
+    "target": {
+      "mac": "CC:68:C7:8D:B4:0C",
+      "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+      "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+      "targets": [
+        "esp32s3.cpu0",
+        "esp32s3.cpu1"
+      ],
+      "toolVersion": "v0.12.0-esp32-20240318",
+      "cpu0Reachable": true,
+      "cpu0Examined": true,
+      "cpu1Examination": "succeeded",
+      "dualCoreClaim": false
+    },
+    "pauseImpact": {
+      "haltedDuringConnect": true,
+      "resetCause": {
+        "code": 3,
+        "text": "Software core reset"
+      },
+      "automaticResume": false,
+      "note": "target was halted during connect; original state unknown, so the service will not auto-resume"
+    },
+    "elf": {
+      "ref": "receiver",
+      "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+      "size": 219484,
+      "machine": "xtensa",
+      "buildId": null,
+      "symbolCount": 2299,
+      "match": {
+        "verified": false,
+        "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+      }
+    },
+    "axes": {
+      "interface": {
+        "value": "online",
+        "source": "openocd",
+        "observedAt": 1797613185770,
+        "ttlMs": 30000,
+        "validUntil": 1797613215770,
+        "unavailableReason": null,
+        "lastObservation": null
+      },
+      "probe": {
+        "value": "available",
+        "source": "openocd",
+        "observedAt": 1797613185770,
+        "ttlMs": 10000,
+        "validUntil": 1797613195770,
+        "unavailableReason": null,
+        "lastObservation": null
+      },
+      "target": {
+        "value": "reachable",
+        "source": "openocd",
+        "observedAt": 1797613185770,
+        "ttlMs": 5000,
+        "validUntil": 1797613190770,
+        "unavailableReason": null,
+        "lastObservation": null
+      },
+      "cpu": {
+        "value": "halted",
+        "source": "openocd",
+        "observedAt": 1797613185770,
+        "ttlMs": 5000,
+        "validUntil": 1797613190770,
+        "unavailableReason": null,
+        "lastObservation": null
+      },
+      "firmware": {
+        "value": "unknown",
+        "source": "openocd",
+        "observedAt": 1797613185770,
+        "ttlMs": 60000,
+        "validUntil": 1797613245770,
+        "unavailableReason": "image-unverified",
+        "lastObservation": null
+      },
+      "occupancy": {
+        "value": "busy",
+        "source": "openocd",
+        "observedAt": 1797613185770,
+        "ttlMs": 5000,
+        "validUntil": 1797613190770,
+        "unavailableReason": null,
+        "lastObservation": null
+      }
+    }
+  },
+  "capture": {
+    "ok": true,
+    "value": {
+      "operationId": "op-2a-capture",
+      "status": "succeeded",
+      "snapshotId": "snap-1",
+      "capture": "complete",
+      "core": 0,
+      "before": "running",
+      "after": "running",
+      "stopId": "stop-2",
+      "restore": {
+        "status": "resumed",
+        "haltedByUs": true,
+        "readBack": "running"
+      },
+      "haltDurationMs": 16,
+      "missing": [
+        {
+          "kind": "tasks",
+          "reason": "symbol-not-found",
+          "suggestion": "ELF receiver has no pxCurrentTCBs/pxCurrentTCB symbol"
+        }
+      ],
+      "budgetExhausted": false,
+      "consistency": {
+        "capturedWhileHalted": true,
+        "dmaOrOtherCoreMayWrite": true,
+        "note": "CPU0 halt does not stop DMA or CPU1; snapshot consistency is limited to the captured moment"
+      },
+      "completeness": "complete",
+      "source": "real",
+      "simulated": false
+    }
+  },
+  "window": {
+    "status": "ready",
+    "reason": null,
+    "hasSlot": true,
+    "showsDevice": true,
+    "operationIdVisible": true,
+    "coreStateVisible": true,
+    "restoreVisible": true,
+    "sourceRealVisible": true,
+    "text": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-19 00:59:47\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-19 00:59:45 · validUntil=2026-12-19 01:00:15\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 00:59:47.524\n[dbg] op=op-2a-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "body": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-19 00:59:47\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-19 00:59:45 · validUntil=2026-12-19 01:00:15\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 00:59:47.524\n[dbg] op=op-2a-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "logs": {
+      "stdout": "\r\n",
+      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:50600/devtools/browser/ba08d0bb-7db0-4f7c-b11c-01238475d47f\r\n"
+    },
+    "port": 50600,
+    "pid": 40936,
+    "exit": null
+  },
+  "cleanup": {
+    "processes": [],
+    "tcpAfter": "ECONNREFUSED",
+    "pidAlive": false
+  },
+  "serial": {
+    "pre": {
+      "label": "pre",
+      "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-five\\phase2a\\run-final3\\serial-pre.txt",
+      "exit": 0,
+      "opened": true,
+      "openFailed": 0,
+      "disconnected": 0,
+      "rxReady": 1,
+      "bytes": 197,
+      "text": "# OPEN at=2026-12-18T16:59:41.3621931Z attempt=1\r\n# CHUNK at=2026-12-18T16:59:41.4002188Z chars=30\nRX ready EWM22M 115200 frames=\n# END at=2026-12-18T16:59:44.2663518Z totalChars=30 disconnects=0\r\n"
+    },
+    "post": {
+      "label": "post",
+      "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-five\\phase2a\\run-final3\\serial-post.txt",
+      "exit": 0,
+      "opened": true,
+      "openFailed": 0,
+      "disconnected": 0,
+      "rxReady": 2,
+      "bytes": 292,
+      "text": "# OPEN at=2026-12-18T16:59:51.8524385Z attempt=1\r\n# CHUNK at=2026-12-18T16:59:51.8724385Z chars=30\nRX ready EWM22M 115200 frames=\n# CHUNK at=2026-12-18T16:59:55.8313394Z chars=46\nRX ready EWM22M 115200 frames=0 uart_errors=0\n# END at=2026-12-18T16:59:56.7910840Z totalChars=76 disconnects=0\r\n"
+    }
+  },
+  "audit": {
+    "file": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-2a-C42FwB\\ssh\\host-audit.json",
+    "hasDebugRows": true,
+    "bytes": 11575,
+    "operationIds": [
+      "op-2a-open",
+      "op-29900-3",
+      "op-29900-5",
+      "op-2a-capture",
+      "op-29900-6",
+      "op-29900-8",
+      "op-29900-9",
+      "op-29900-10",
+      "op-2a-reset",
+      "op-29900-11",
+      "op-29900-12",
+      "op-29900-13",
+      "op-2a-step",
+      "op-2a-bp",
+      "op-29900-14",
+      "op-29900-15",
+      "op-29900-16",
+      "op-29900-17",
+      "op-29900-18",
+      "op-2a-wp",
+      "op-29900-19",
+      "op-29900-20",
+      "op-29900-21",
+      "op-29900-22",
+      "op-29900-26",
+      "op-29900-27",
+      "op-2a-close"
+    ],
+    "grantDenials": [
+      {
+        "action": "debug.control",
+        "reason": "grant-missing",
+        "grantResult": "grant-missing"
+      },
+      {
+        "action": "debug.experiment",
+        "reason": "grant-missing",
+        "grantResult": "grant-missing"
+      },
+      {
+        "action": "debug.control",
+        "reason": "grant-missing",
+        "grantResult": "grant-missing"
+      }
+    ],
+    "rows": [
+      {
+        "at": 1797613189679,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "halt",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stopId": "stop-5",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-halt-step",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-29900-13"
+        }
+      },
+      {
+        "at": 1797613189743,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "step",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stopId": "stop-6",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-step",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-2a-step"
+        }
+      },
+      {
+        "at": 1797613189755,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "breakpoint-set",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-bp",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-2a-bp"
+        }
+      },
+      {
+        "at": 1797613189770,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "resume",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stopId": "stop-6",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-resume-hit",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-29900-14"
+        }
+      },
+      {
+        "at": 1797613189939,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.session",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "state-refresh",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "operationId": "op-29900-15"
+        }
+      },
+      {
+        "at": 1797613189952,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "breakpoint-remove",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-bp-remove",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-29900-16"
+        }
+      },
+      {
+        "at": 1797613189967,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "resume",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stopId": "stop-7",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-resume-after-hit",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-29900-17"
+        }
+      },
+      {
+        "at": 1797613190023,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "halt",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stopId": "stop-8",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-halt-wp",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-29900-18"
+        }
+      },
+      {
+        "at": 1797613190033,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "watchpoint-set",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-wp",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-2a-wp"
+        }
+      },
+      {
+        "at": 1797613190043,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "watchpoint-remove",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-wp-remove",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-29900-19"
+        }
+      },
+      {
+        "at": 1797613190060,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "resume",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stopId": "stop-8",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-resume-last",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "operationId": "op-29900-20"
+        }
+      },
+      {
+        "at": 1797613190324,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "reset",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stopId": "stop-9",
+          "core": 0,
+          "stage": "complete",
+          "requestId": "req-2a-reset-run",
+          "grantId": "g-phase2a",
+          "grantResult": "used",
+          "resetType": "run",
+          "operationId": "op-29900-21"
+        }
+      },
+      {
+        "at": 1797613190328,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "blocked",
+        "code": "permission_denied",
+        "details": {
+          "reason": "grant-missing",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stage": "authorize",
+          "requestId": "req-2a-reset-denied",
+          "grantResult": "grant-missing",
+          "operationId": "op-29900-22"
+        }
+      },
+      {
+        "at": 1797613190353,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.experiment",
+        "outcome": "blocked",
+        "code": "permission_denied",
+        "details": {
+          "reason": "grant-missing",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stage": "authorize",
+          "grantResult": "grant-missing",
+          "operationId": "op-29900-26"
+        }
+      },
+      {
+        "at": 1797613190357,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.control",
+        "outcome": "blocked",
+        "code": "permission_denied",
+        "details": {
+          "reason": "grant-missing",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "stage": "authorize",
+          "requestId": "req-2a-bp-denied",
+          "grantResult": "grant-missing",
+          "operationId": "op-29900-27"
+        }
+      },
+      {
+        "at": 1797613190377,
+        "actor": "agent",
+        "clientKind": "mcp",
+        "clientPid": 29900,
+        "sessionId": "dbg-1",
+        "sessionType": "device",
+        "project": "debug-five-phase2a",
+        "action": "debug.session",
+        "outcome": "succeeded",
+        "code": null,
+        "details": {
+          "reason": "close",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "runId": "run-1",
+          "operationId": "op-2a-close"
+        }
+      }
+    ]
+  },
+  "feedback": {
+    "ok": true,
+    "value": {
+      "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+      "projectKey": "debug-five-phase2a",
+      "alias": "ESP32-S3 CC:68:C7:8D:B4:0C",
+      "identityEvidence": [
+        {
+          "kind": "device-identity",
+          "value": "CC:68:C7:8D:B4:0C",
+          "source": "openocd",
+          "observedAt": 1797613185763
+        }
+      ],
+      "binding": "confirmed",
+      "control": {
+        "allowed": true,
+        "code": null,
+        "reason": null
+      },
+      "endpoints": [
+        {
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "projectKey": "debug-five-phase2a",
+          "kind": "probe",
+          "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+          "generation": 1,
+          "binding": "confirmed",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "present": true,
+          "bindingEvidence": [
+            {
+              "kind": "device-identity",
+              "value": "CC:68:C7:8D:B4:0C",
+              "source": "openocd",
+              "observedAt": 1797613185763
+            }
+          ],
+          "observedAt": 1797613185763,
+          "source": "openocd"
+        }
+      ],
+      "candidates": [],
+      "history": [],
+      "axes": {
+        "interface": {
+          "value": "online",
+          "source": "openocd",
+          "observedAt": 1797613185770,
+          "ttlMs": 30000,
+          "validUntil": 1797613215770,
+          "unavailableReason": null,
+          "lastObservation": null
+        },
+        "probe": {
+          "value": "unknown",
+          "source": "host:ttl",
+          "observedAt": 1797613196853,
+          "ttlMs": 0,
+          "validUntil": 1797613196853,
+          "unavailableReason": "stale",
+          "lastObservation": {
+            "value": "available",
+            "source": "openocd",
+            "observedAt": 1797613185770
+          }
+        },
+        "target": {
+          "value": "unknown",
+          "source": "host:ttl",
+          "observedAt": 1797613196853,
+          "ttlMs": 0,
+          "validUntil": 1797613196853,
+          "unavailableReason": "stale",
+          "lastObservation": {
+            "value": "reachable",
+            "source": "openocd",
+            "observedAt": 1797613185770
+          }
+        },
+        "cpu": {
+          "value": "unknown",
+          "source": "openocd",
+          "observedAt": 1797613190376,
+          "ttlMs": 5000,
+          "validUntil": 1797613195376,
+          "unavailableReason": "debug-closed",
+          "lastObservation": {
+            "value": "running",
+            "source": "openocd",
+            "observedAt": 1797613190324
+          }
+        },
+        "firmware": {
+          "value": "unknown",
+          "source": "openocd",
+          "observedAt": 1797613185770,
+          "ttlMs": 60000,
+          "validUntil": 1797613245770,
+          "unavailableReason": "image-unverified",
+          "lastObservation": null
+        },
+        "occupancy": {
+          "value": "unknown",
+          "source": "host:ttl",
+          "observedAt": 1797613196853,
+          "ttlMs": 0,
+          "validUntil": 1797613196853,
+          "unavailableReason": "stale",
+          "lastObservation": {
+            "value": "idle",
+            "source": "openocd",
+            "observedAt": 1797613190376
+          }
+        }
+      },
+      "capturedAt": 1797613196853,
+      "recent": {
+        "feedback": {
+          "text": "[dbg] op=op-2a-close · action=debug.session.close · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real",
+          "hostTime": 1797613196853,
+          "source": "debug",
+          "sessionId": "dbg-1",
+          "operationId": "op-2a-close",
+          "phase": "succeeded",
+          "step": 1,
+          "steps": 1
+        },
+        "evidenceRef": null,
+        "capturedAt": 1797613196853
+      }
+    }
+  },
+  "hostShutdown": {
+    "shutdown": {
+      "ok": true,
+      "value": {
+        "accepted": true,
+        "total": 0
+      }
+    },
+    "exit": 0
+  },
+  "finalProcesses": [],
+  "ok": true,
+  "failures": []
+}

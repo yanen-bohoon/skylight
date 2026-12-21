@@ -1,0 +1,51 @@
+{
+  "schema": "skylight-debug-s3-phase-b-resource-sampling/1",
+  "generatedAt": "2026-12-18T13:16:50.863Z",
+  "samples": 1,
+  "summary": {
+    "openSamplePresent": false,
+    "closedSamplePresent": false,
+    "exactlyOneProcessWhileOpen": true,
+    "listenerLoopbackOnly": true,
+    "tcpPortOpenWhileOpen": true,
+    "fixedPortsClosed": true,
+    "zeroRuntimeAfterClose": true,
+    "pidGoneAfterClose": true,
+    "portClosedAfterClose": true,
+    "noOpenOcdAfterClose": true
+  },
+  "rows": [
+    {
+      "seq": 1,
+      "at": "2026-12-18T13:16:13.807Z",
+      "phase": "host-only-before-open",
+      "serviceStats": {
+        "source": "openocd",
+        "simulated": false,
+        "enabled": true,
+        "gate": "enabled",
+        "sessions": 0,
+        "totalSessions": 0,
+        "timers": 0,
+        "listeners": 0,
+        "processes": 0,
+        "pending": 0,
+        "opening": false,
+        "isolated": 0,
+        "stranded": 0
+      },
+      "os": {
+        "timestamp": "2026-12-18T13:16:13.6888782Z",
+        "targetPid": 0,
+        "openocd": [],
+        "electron": [],
+        "skylight": [],
+        "listeners": [],
+        "fixedPortListeners": []
+      },
+      "pid": null,
+      "pidAlive": null,
+      "tcp": null
+    }
+  ]
+}

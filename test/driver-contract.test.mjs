@@ -318,7 +318,7 @@ test('production: the port capability owns the frozen action and keeps the froze
 
 test('production: no MCP tool is added and the description budget is untouched', () => {
   assert.deepEqual(DRIVER_REGISTRY.mcpMapping(), [], '默认不向 MCP/Agent 暴露能力');
-  assert.equal(TOOL_NAMES.length, 12, '冻结算术：12 个工具');
+  assert.equal(TOOL_NAMES.length, 17, '冻结算术：12 既有 + v2.0 五工具');
   for (const tool of TOOL_NAMES) {
     assert.ok(Object.hasOwn(TOOL_ACTIONS, tool), `工具 ${tool} 必须有动作映射`);
   }

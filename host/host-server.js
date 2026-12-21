@@ -411,6 +411,8 @@ export function createHostServer({
       // 阶段 4：壳专用能力（能力声明 entries: ['shell']）走同一条管线，但只有
       // `dispatchShell` 认得它们；公开 41 动作与 /mcp 仍只走 `dispatch`。名字判断
       // 只是选路，不是授权：令牌/身份/能力检查仍由 dispatchShell 里的分派器执行。
+      // v2.0 五工具不从公开 /rpc 动作面进入（/rpc 仍只认 41 个公开动作与壳能力）；
+      // MCP 工具走 /mcp 的 tools/call，再进 dispatchDebug。见 Phase 2A §8.1。
       const shellAction = typeof body?.action === 'string'
         && typeof dispatcher.handlesShell === 'function'
         && dispatcher.handlesShell(body.action) === true
@@ -477,8 +479,16 @@ export function createHostServer({
       return mcpReply(id, mcpResult(failure(INTERNAL, '动作面尚未装配'), tool.name));
     }
     try {
-      const result = await dispatcher.dispatch(
-        { ...rpcRequest(tool.name, args), client: { kind: 'mcp' } },
+      const request = { ...rpcRequest(tool.name, args), client: { kind: 'mcp' } };
+      // 五个 debug 工具各自映射到独立的 debug.* 动作，走 dispatchDebug 这张登记表；
+      // 仍然是同一个 runRequest（令牌/作用域/身份/操作登记），不是第二套授权。
+      const run = typeof dispatcher.handlesDebug === 'function'
+        && dispatcher.handlesDebug(request.action) === true
+        && typeof dispatcher.dispatchDebug === 'function'
+        ? dispatcher.dispatchDebug
+        : dispatcher.dispatch;
+      const result = await run.call(dispatcher,
+        request,
         {
           token,
           operationId: operation?.operationId,

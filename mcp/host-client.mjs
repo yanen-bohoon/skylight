@@ -183,6 +183,52 @@ export function createHostClient({
      * @param {object} params
      * @param {{ signal?: AbortSignal | null, operationId?: string, deadlineAt?: number }} [options]
      */
+    async mcp({ url, token }, toolName, args, options = {}) {
+      const deadlineAt = Number.isFinite(options?.deadlineAt) ? options.deadlineAt : Date.now() + deadlineMs;
+      const answer = await postJson(fetchImpl, url, ENDPOINTS.MCP, {
+        token,
+        body: {
+          jsonrpc: '2.0',
+          id: `proxy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+          method: 'tools/call',
+          params: { name: toolName, arguments: args },
+        },
+        signal: options?.signal ?? null,
+        operationId: options?.operationId,
+        deadlineAt,
+        deadlineMs,
+      });
+      if (answer.kind === 'cancelled') return { kind: 'cancelled' };
+      if (answer.kind === 'deadline') return { kind: 'deadline' };
+      if (answer.kind === 'unreachable') {
+        warn(`[mcp] /mcp 连不上：${answer.message}`);
+        return { kind: 'unreachable' };
+      }
+      const payload = answer.payload;
+      if (payload?.error !== undefined) {
+        return { kind: 'response', result: { ok: false, error: errorOf(payload, 'MCP tools/call 失败') } };
+      }
+      const content = payload?.result?.content;
+      const text = Array.isArray(content) && content[0] !== null && typeof content[0] === 'object' ? content[0].text : null;
+      if (typeof text !== 'string') {
+        return { kind: 'response', result: failure('host/internal', '/mcp 的 tools/call 没有内容') };
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        return { kind: 'response', result: failure('host/internal', '/mcp 的 tools/call 内容不是 JSON') };
+      }
+      if (parsed !== null && typeof parsed === 'object' && parsed.ok === true) {
+        const { ok, ...value } = parsed;
+        return { kind: 'response', result: { ok: true, value } };
+      }
+      if (parsed !== null && typeof parsed === 'object' && parsed.ok === false) {
+        return { kind: 'response', result: parsed };
+      }
+      return { kind: 'response', result: { ok: true, value: parsed } };
+    },
+
     async rpc({ url, token }, action, params, options = {}) {
       const deadlineAt = Number.isFinite(options?.deadlineAt) ? options.deadlineAt : Date.now() + deadlineMs;
       const answer = await postJson(fetchImpl, url, ENDPOINTS.RPC, {

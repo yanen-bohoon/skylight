@@ -1,0 +1,17 @@
+encoding (R3 working tree, explicit worktree git env for WSL)
+command: GIT_DIR=<worktree gitdir> GIT_WORK_TREE=. node --test --test-isolation=none test/encoding.test.mjs
+✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (39.279889ms)
+✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (1532.490947ms)
+✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (241.460828ms)
+✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (17629.506701ms)
+✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (40834.592742ms)
+✔ build-client.mjs 写 client.js 时显式指定 utf8 (7.804205ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 60380.97769
+exit_code: 0

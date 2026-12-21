@@ -1,0 +1,30 @@
+Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)
+Licensed under GNU GPL v2
+For bug reports, read
+	http://openocd.org/doc/doxygen/bugs.html
+Info : only one transport option; autoselecting 'jtag'
+Info : esp_usb_jtag: VID set to 0x303a and PID to 0x1001
+Info : esp_usb_jtag: capabilities descriptor set to 0x2000
+Info : Listening on port 51373 for tcl connections
+Info : telnet server disabled
+Info : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)
+Info : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255
+Info : clock speed 40000 kHz
+Info : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)
+Info : JTAG tap: esp32s3.cpu1 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)
+Info : [esp32s3.cpu0] Examination succeed
+Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000
+Error: [esp32s3.cpu1] Examination failed
+Warn : target esp32s3.cpu1 examination failed
+Info : gdb port disabled
+Info : gdb port disabled
+Info : accepting 'tcl' connection on tcp/0
+##SKYLIGHT-OK:    TargetName         Type       Endian TapName            State       
+--  ------------------ ---------- ------ ------------------ ------------
+ 0  esp32s3.cpu0       esp32s3    little esp32s3.cpu0       running
+ 1* esp32s3.cpu1       esp32s3    little esp32s3.cpu1       running
+Info : [esp32s3.cpu0] Target halted, PC=0x42015A1A, debug_reason=00000000
+Info : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)
+Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000
+Error: [esp32s3.cpu1] Examination failed
+

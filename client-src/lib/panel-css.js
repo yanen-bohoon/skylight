@@ -1350,6 +1350,202 @@ export const PANEL_CSS = `.dsl-panel,
   background: color-mix(in srgb, var(--dsl-muted) 5%, var(--dsl-surface));
 }
 .dsl-presence-frozen-unshown b { color: var(--dsl-muted); }
+/* 调试中：标题行里的一枚细节块；普通运行没有它，展开时才临时撑高动作行。 */
+.dsl-debug-chip {
+  flex: none;
+  min-width: 0;
+  max-width: 64ch;
+  font-size: 12px;
+  color: var(--dsl-muted);
+}
+.dsl-debug-chip > summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: var(--dsl-hairline) solid var(--dsl-line);
+  border-radius: 999px;
+  background: var(--dsl-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+  list-style: none;
+}
+.dsl-debug-chip > summary::-webkit-details-marker { display: none; }
+.dsl-debug-chip > summary:focus-visible { outline: 2px solid var(--dsl-primary); outline-offset: 1px; }
+.dsl-debug-chip-tag { flex: none; color: var(--dsl-warn); font-weight: 600; }
+.dsl-debug-chip-op { font-family: var(--dsl-font-mono); }
+.dsl-debug-chip-expired { color: var(--dsl-danger); }
+.dsl-debug-chip-stale { color: var(--dsl-warn); }
+.dsl-debug-chip-full {
+  width: 100%;
+  max-height: 280px;
+  margin: 4px 0;
+  padding: 6px 8px;
+  overflow: auto;
+  border: var(--dsl-hairline) solid var(--dsl-line);
+  border-radius: var(--dsl-radius-md);
+  background: var(--dsl-surface);
+  color: var(--dsl-text);
+  font: var(--dsl-font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dsl-debug-chip .sh-btn { width: auto; flex: none; }
+.dsl-pane-actions:has(> .dsl-debug-chip[open]) {
+  height: auto;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.dsl-debug-chip[open] { flex: 1 1 100%; max-width: none; width: 100%; }
+.dsl-debug-chip[open] > summary { height: auto; border-radius: var(--dsl-radius-md); white-space: normal; }
+.dsl-presence-debug-waiting {
+  border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+  background: var(--dsl-warn-soft);
+}
+.dsl-presence-debug-waiting b { color: var(--dsl-warn); }
+.dsl-presence-debug-breakpoint {
+  border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+  background: var(--dsl-warn-soft);
+}
+.dsl-presence-debug-breakpoint b { color: var(--dsl-warn); }
+.dsl-presence-debug-resume-failed {
+  border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
+  background: var(--dsl-danger-soft);
+}
+.dsl-presence-debug-resume-failed b { color: var(--dsl-danger); }
+.dsl-presence-debug-unknown {
+  border-bottom-color: color-mix(in srgb, var(--dsl-line) 90%, var(--dsl-muted));
+  background: color-mix(in srgb, var(--dsl-muted) 8%, var(--dsl-surface));
+}
+.dsl-presence-debug-unknown b { color: var(--dsl-muted); }
+.dsl-presence-debug-stopping {
+  border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+  background: var(--dsl-warn-soft);
+}
+.dsl-presence-debug-stopping b { color: var(--dsl-warn); }
+.dsl-presence-debug-cleanup-failed,
+.dsl-presence-debug-restore-unverified {
+  border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
+  background: var(--dsl-danger-soft);
+}
+.dsl-presence-debug-cleanup-failed b,
+.dsl-presence-debug-restore-unverified b { color: var(--dsl-danger); }
+/* 过程记录：条件出现，普通运行不渲染；行内 details 点击就地展开只读现场。 */
+.dsl-debug-records {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 240px;
+  padding: 4px 8px;
+  overflow: auto;
+  border-bottom: var(--dsl-hairline) solid var(--dsl-line);
+  background: var(--dsl-surface-muted);
+  font-size: 12px;
+}
+/* 收起时只占一条目高度；展开阅读现场时给足空间，不把源码/缺口区挤进 240px 滚动条。 */
+.dsl-debug-records:has(.dsl-debug-record[open]) { max-height: min(60vh, 560px); }
+.dsl-debug-records-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsl-muted);
+}
+.dsl-debug-records-title { color: var(--dsl-heading); font-weight: 600; }
+.dsl-debug-records-count { font-variant-numeric: tabular-nums; }
+/* P2：集合级省略提示（Host 原总数 > 窗口拿到条数），不藏截断事实。 */
+.dsl-debug-records-truncated { color: var(--dsl-muted); line-height: 1.35; }
+.dsl-debug-records-list { display: flex; flex-direction: column; gap: 2px; }
+.dsl-debug-record {
+  border: var(--dsl-hairline) solid var(--dsl-line);
+  border-radius: var(--dsl-radius-md);
+  background: var(--dsl-surface);
+}
+.dsl-debug-record > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  cursor: pointer;
+  list-style: none;
+}
+.dsl-debug-record > summary::-webkit-details-marker { display: none; }
+.dsl-debug-record > summary:focus-visible { outline: 2px solid var(--dsl-primary); outline-offset: 1px; }
+.dsl-debug-record-time { color: var(--dsl-muted); font-family: var(--dsl-font-mono); }
+.dsl-debug-record-action { font-family: var(--dsl-font-mono); color: var(--dsl-text); }
+.dsl-debug-record-phase { color: var(--dsl-muted); }
+.dsl-debug-record-tag { font-weight: 600; }
+.dsl-debug-record-tag-stopping { color: var(--dsl-warn); }
+.dsl-debug-record-tag-cleanup-complete { color: var(--dsl-success-ink); }
+.dsl-debug-record-tag-cleanup-failed,
+.dsl-debug-record-tag-restore-unverified { color: var(--dsl-danger); }
+.dsl-debug-record-tag-unknown { color: var(--dsl-muted); }
+.dsl-debug-scene {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: var(--dsl-hairline) solid var(--dsl-line);
+}
+.dsl-debug-scene-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 1px 8px;
+  margin: 0;
+}
+.dsl-debug-scene-row { display: contents; }
+.dsl-debug-scene-fields dt { color: var(--dsl-muted); }
+.dsl-debug-scene-fields dd {
+  margin: 0;
+  min-width: 0;
+  font-family: var(--dsl-font-mono);
+  overflow-wrap: anywhere;
+}
+.dsl-debug-scene-gaps { display: flex; flex-direction: column; gap: 4px; }
+.dsl-debug-scene-gap { display: flex; flex-direction: column; gap: 1px; }
+.dsl-debug-scene-gap b { color: var(--dsl-muted); font-weight: 600; }
+.dsl-debug-scene-gap span { color: var(--dsl-text); }
+/* B1：有快照摘要时按段展示源码/变量/寄存器/内存；高度交给外层记录区滚动，不嵌套第二层裁切。 */
+.dsl-debug-scene-snapshot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 6px;
+  border: var(--dsl-hairline) solid var(--dsl-line);
+  border-radius: var(--dsl-radius-md);
+  background: var(--dsl-surface);
+}
+.dsl-debug-scene-snapshot-section { display: flex; flex-direction: column; gap: 1px; }
+.dsl-debug-scene-snapshot-label { color: var(--dsl-muted); font-weight: 600; }
+.dsl-debug-scene-value {
+  font-family: var(--dsl-font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  color: var(--dsl-text);
+}
+.dsl-debug-scene-full {
+  width: 100%;
+  max-height: 200px;
+  margin: 0;
+  padding: 5px 7px;
+  overflow: auto;
+  border: var(--dsl-hairline) solid var(--dsl-line);
+  border-radius: var(--dsl-radius-md);
+  background: var(--dsl-surface);
+  color: var(--dsl-text);
+  font: var(--dsl-font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dsl-debug-scene .sh-btn { width: auto; flex: none; }
 .dsl-term-composer.dsl-offline .dsl-tc-input,
 .dsl-term-input-line.dsl-offline .dsl-term-entry { opacity: .7; }
 .dsl-term-composer.dsl-offline .dsl-tc-input:disabled { cursor: not-allowed; }

@@ -366,6 +366,44 @@ function serialSessionsOf(ctx, endpoints) {
   return matched;
 }
 
+/** 有界操作列表上限：与 Host 服务 `operationsFor` 的内部上限同口径（多取不放大）。 */
+const SHELL_DEBUG_OPERATION_LIMIT = 16;
+
+function debugExcerptOf(value) {
+  // Host 服务已把摘要构造为 JSON 安全、深冻结的普通对象；这里只做顶层校验与冻结，
+  // 不把服务内部引用直接交给窗口层，也不在窗口读取路径上补读/调用调试动作。
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? Object.freeze({ ...value })
+    : null;
+}
+
+/**
+ * 窗口只读调试操作小列表（N1）：只读 `debugTools.operationsFor` 的内存副本。
+ * 老 Host 没有这个方法时返回 null，窗口按原 feedback 单条路径工作。
+ */
+function debugOperationsOf(debug, { projectKey, deviceId, now }) {
+  if (debug === null || debug === undefined || typeof debug.operationsFor !== 'function') return null;
+  try {
+    const listed = debug.operationsFor({ projectKey, deviceId, now, limit: SHELL_DEBUG_OPERATION_LIMIT });
+    if (listed === null || typeof listed !== 'object') return null;
+    const operations = Array.isArray(listed.operations) ? listed.operations : [];
+    return Object.freeze({
+      operations: Object.freeze(operations
+        .slice(0, SHELL_DEBUG_OPERATION_LIMIT)
+        .filter((operation) => operation !== null && typeof operation === 'object')
+        .map((operation) => Object.freeze({ ...operation }))),
+      truncated: listed.truncated === true,
+      limit: Number.isInteger(listed.limit) ? listed.limit : SHELL_DEBUG_OPERATION_LIMIT,
+      // P2：保留 Host 的原总数与省略条数；窗口据此显示「最近 N 次 / 共 M 次」，
+      // 不再把截断后的列表当成全集。
+      total: Number.isInteger(listed.total) ? listed.total : null,
+      omitted: Number.isInteger(listed.omitted) ? listed.omitted : null,
+    });
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 壳侧 `devices.state` 的附加小投影：最近一条设备输出 + 该会话最新的 raw 字节游标。
  *
@@ -374,6 +412,77 @@ function serialSessionsOf(ctx, endpoints) {
  * 不生成第二条真相。
  */
 export function recentProjectionOf(ctx, view) {
+  // 五工具调试服务把最近一条 operation id/动作/阶段/进度压成一行 feedback，复用既有
+  // `recent.feedback` 字段与窗口摘要；不是第二套日志/新 DOM。窗口只消费已有证据，
+  // 不发起/控制/重试调试；旧 D1/D4 壳入口的 feedback 已随 v1.3 清理删除。
+  const debug = ctx?.services?.debugTools;
+  if (debug !== null && debug !== undefined && typeof debug.feedbackFor === 'function') {
+    try {
+      const feedback = debug.feedbackFor({
+        projectKey: view?.projectKey,
+        deviceId: view?.deviceId,
+        now: typeof ctx.now === 'function' ? ctx.now() : Date.now(),
+      });
+      if (feedback !== null && typeof feedback === 'object' && typeof feedback.text === 'string' && feedback.text !== '') {
+        const observedAt = Number.isFinite(feedback.observedAt)
+          ? feedback.observedAt
+          : (Number.isFinite(feedback.hostTime) ? feedback.hostTime : null);
+        const evidenceRef = feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
+          ? Object.freeze({ ...feedback.evidenceRef })
+          : null;
+        const result = feedback.result !== null && typeof feedback.result === 'object'
+          ? Object.freeze({ ...feedback.result, evidenceRef: feedback.result.evidenceRef ?? evidenceRef })
+          : null;
+        const now = typeof ctx.now === 'function' ? ctx.now() : Date.now();
+        const debugOperations = debugOperationsOf(debug, {
+          projectKey: view?.projectKey,
+          deviceId: view?.deviceId,
+          now,
+        });
+        return Object.freeze({
+          feedback: Object.freeze({
+            text: feedbackTextOf(feedback.text),
+            hostTime: observedAt,
+            observedAt,
+            source: 'debug',
+            sessionId: typeof feedback.sessionId === 'string' ? feedback.sessionId : null,
+            operationKey: typeof feedback.operationKey === 'string' ? feedback.operationKey : null,
+            operationId: typeof feedback.operationId === 'string' ? feedback.operationId : null,
+            action: typeof feedback.action === 'string' ? feedback.action : null,
+            phase: typeof feedback.phase === 'string' ? feedback.phase : null,
+            coreState: typeof feedback.coreState === 'string' ? feedback.coreState : null,
+            restore: typeof feedback.restore === 'string' ? feedback.restore : null,
+            snapshotId: typeof feedback.snapshotId === 'string' ? feedback.snapshotId : null,
+            snapshotState: typeof feedback.snapshotState === 'string' ? feedback.snapshotState : null,
+            snapshotExpiresAt: Number.isFinite(feedback.snapshotExpiresAt) ? feedback.snapshotExpiresAt : null,
+            expired: feedback.expired === true,
+            expiredReason: typeof feedback.expiredReason === 'string' ? feedback.expiredReason : null,
+            stale: feedback.stale === true,
+            staleReason: typeof feedback.staleReason === 'string' ? feedback.staleReason : null,
+            captureStatus: typeof feedback.captureStatus === 'string' ? feedback.captureStatus : null,
+            before: typeof feedback.before === 'string' ? feedback.before : null,
+            after: typeof feedback.after === 'string' ? feedback.after : null,
+            stopId: typeof feedback.stopId === 'string' ? feedback.stopId : null,
+            error: typeof feedback.error === 'string' ? feedback.error : null,
+            warning: typeof feedback.warning === 'string' ? feedback.warning : null,
+            evidenceRef,
+            result,
+            // v1.3 B1：只读现场正文摘要（Host 已有快照）；无摘要时保持 null，窗口不编值。
+            snapshotExcerpt: debugExcerptOf(feedback.snapshotExcerpt),
+            experimentExcerpt: debugExcerptOf(feedback.experimentExcerpt),
+            simulated: false,
+            step: Number.isInteger(feedback.step) ? feedback.step : null,
+            steps: Number.isInteger(feedback.steps) ? feedback.steps : null,
+          }),
+          evidenceRef,
+          debugOperations,
+          capturedAt: observedAt ?? now,
+        });
+      }
+    } catch {
+      // 调试反馈失败时继续走既有串口反馈路径，不阻断设备摘要。
+    }
+  }
   const matched = serialSessionsOf(ctx, view?.endpoints);
   let best = null;
   for (const { projection, session } of matched) {

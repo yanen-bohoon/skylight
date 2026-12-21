@@ -97,9 +97,15 @@ export function stepScript(step) {
 export async function runSteps(run, steps, log = () => {}, hostStep = null) {
   const results = [];
   for (const step of steps) {
-    if (step.kind === 'hostEvent' && typeof hostStep === 'function') {
+    // 只推进主进程内的剧本夹具，不向窗口派发事件或请求。
+    if (step.kind === 'fixture') {
+      await step.run();
+      results.push({ step: step.kind, phase: step.phase });
+      continue;
+    }
+    if ((step.kind === 'hostEvent' || step.kind === 'hostCalls') && typeof hostStep === 'function') {
       const outcome = await hostStep(step);
-      results.push({ step: 'hostEvent', type: step.event, ...(outcome ?? {}) });
+      results.push({ step: step.kind, type: step.event, ...(outcome ?? {}) });
       if (outcome !== null && typeof outcome === 'object' && outcome.ok === false) return { ok: false, step, results };
       continue;
     }

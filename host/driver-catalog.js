@@ -6,7 +6,7 @@
  * （重复驱动 id / 重复能力名 / 重复动作 / 非法入口 / 冻结动作表之外的名字 /
  * 不存在的 MCP 工具）全部在 `assembleDriverRegistry()` 里完成。
  *
- * 默认不新增 MCP 工具：注册表把 `TOOL_ACTIONS` 的**现有** 12 个工具名与动作映射
+ * 默认不新增 MCP 工具：注册表把 `TOOL_ACTIONS` 的**既有**工具名与动作映射（v2.0 五工具不占驱动映射）
  * 交给装配器，任何能力声明的 `mcp.tool` 必须已经存在且指向同一个动作，否则装配失败。
  */
 
@@ -23,6 +23,7 @@ export const DRIVERS = Object.freeze([
   demoProbeDriver,
   // 阶段 4：devices.list / devices.state 的壳只读入口（action: null，entries: ['shell']）。
   deviceProjectionDriver,
+  // v1.3 起旧 D1 sim.debug / D4 debug.openocd 壳能力已删除；真实调试只经 v2.0 五工具。
 ]);
 
 export const DRIVER_REGISTRY = assembleDriverRegistry({

@@ -1,0 +1,75 @@
+{
+  "schema": "skylight-debug-d4-real-tool-check/1",
+  "generatedAt": "2026-12-18T12:40:26.828Z",
+  "platform": "win32",
+  "command": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+  "available": true,
+  "bytes": 4131328,
+  "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878",
+  "expectedVersion": "v0.12.0-esp32-20240318",
+  "version": {
+    "attempted": true,
+    "ok": true,
+    "matchesExpected": true,
+    "output": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)\r\nLicensed under GNU GPL v2\r\nFor bug reports, read\r\n\thttp://openocd.org/doc/doxygen/bugs.html",
+    "error": null,
+    "actual": "v0.12.0-esp32-20240318",
+    "exitCode": 0
+  },
+  "scripts": [
+    {
+      "relative": "board/esp32s3-builtin.cfg",
+      "exists": true,
+      "bytes": 411,
+      "sha256": "62f5bb4f81cf28455bab48d158227c3f4f280dcaab0838e0472c4249e7696611"
+    },
+    {
+      "relative": "interface/esp_usb_jtag.cfg",
+      "exists": true,
+      "bytes": 213,
+      "sha256": "3e67427070e6cc2b8a66db24f9e1b4aa871de2df6f6bb6ea0471fbe922fcd645"
+    },
+    {
+      "relative": "target/esp32s3.cfg",
+      "exists": true,
+      "bytes": 2105,
+      "sha256": "e0fdfb026acd3153e7a323110ec50acb9bfed420317bd58cc21418cc6757c385"
+    },
+    {
+      "relative": "target/esp_common.cfg",
+      "exists": true,
+      "bytes": 16880,
+      "sha256": "1602a5b9dc1c32bf155b6fd356e93b104dbf19ad58c07a226131cf191e758451"
+    },
+    {
+      "relative": "target/xtensa-core-esp32s3.cfg",
+      "exists": true,
+      "bytes": 8143,
+      "sha256": "dd8efa7799d0523073acc4b7ee8ad65624627912e3b26cf942a2e912f9a6962c"
+    }
+  ],
+  "scriptsRoot": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+  "tclProtocol": {
+    "framing": "0x1A (ASCII SUB) terminates both command and response",
+    "tclPort": "tcl_port 0 is auto-assign, not disabled; actual port parsed from \"Listening on port <n> for tcl connections\"",
+    "gdbPort": "disabled",
+    "telnetPort": "disabled",
+    "bindTo": "127.0.0.1"
+  },
+  "executed": [
+    "--version"
+  ],
+  "notExecuted": [
+    "init",
+    "examine",
+    "reset",
+    "halt",
+    "resume",
+    "shutdown",
+    "read_memory",
+    "load",
+    "flash"
+  ],
+  "boardConnected": false,
+  "boundary": "只读版本/配置存在性与 SHA256；未连接探针/目标、未枚举 USB/COM、未安装/下载/改驱动。"
+}

@@ -1,0 +1,1736 @@
+{
+  "schema": "skylight-debug-s3-phase-b-e2e/1",
+  "phase": "B",
+  "generatedAt": "2026-12-18T14:18:33.557Z",
+  "platform": "win32",
+  "node": "v24.15.0",
+  "workspace": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0",
+  "tool": {
+    "kind": "real-openocd",
+    "command": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+    "scriptsDir": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+    "expectedVersion": "v0.12.0-esp32-20240318",
+    "expectedBytes": 4131328,
+    "expectedSha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878",
+    "realOpenOcdExecuted": true,
+    "boardConnected": true,
+    "realDeviceVerified": true,
+    "note": "Phase B 使用真实 ESP-IDF OpenOCD + 真实 USB-JTAG 探针/板；不设 SKYLIGHT_OPENOCD_PREFIX_ARGS。",
+    "bytes": 4131328,
+    "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878",
+    "version": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)"
+  },
+  "windowRequested": true,
+  "demo": {
+    "requested": true,
+    "holdMs": 600000,
+    "windowRectRequested": {
+      "x": 240,
+      "y": 70,
+      "width": 1440,
+      "height": 900
+    },
+    "windowBeforeOpen": true,
+    "foregroundRequested": true,
+    "windowPlacement": {
+      "found": true,
+      "pid": 25868,
+      "hwnd": 3742092,
+      "title": "Skylight",
+      "visible": true,
+      "iconic": false,
+      "foreground": true,
+      "foregroundHandle": 3742092,
+      "rect": {
+        "left": 240,
+        "top": 70,
+        "width": 1440,
+        "height": 900
+      },
+      "screen": {
+        "width": 1920,
+        "height": 1080
+      }
+    },
+    "desktopScreenshots": [
+      {
+        "file": "desktop-window-before-open.png",
+        "bytes": 256937
+      },
+      {
+        "file": "desktop-window-open.png",
+        "bytes": 277926
+      },
+      {
+        "file": "desktop-window-run.png",
+        "bytes": 278015
+      },
+      {
+        "file": "desktop-window-hold-end.png",
+        "bytes": 277935
+      }
+    ],
+    "hold": {
+      "requestedMs": 600000,
+      "startedAt": "2026-12-18T14:19:20.251Z",
+      "samples": [
+        {
+          "at": "2026-12-18T14:20:20.267Z",
+          "elapsedMs": 60007,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:21:20.286Z",
+          "elapsedMs": 120028,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:22:20.313Z",
+          "elapsedMs": 180050,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:23:20.330Z",
+          "elapsedMs": 240070,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:24:20.342Z",
+          "elapsedMs": 300081,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:25:20.361Z",
+          "elapsedMs": 360104,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:26:20.376Z",
+          "elapsedMs": 420119,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:27:20.402Z",
+          "elapsedMs": 480140,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:28:20.420Z",
+          "elapsedMs": 540161,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        },
+        {
+          "at": "2026-12-18T14:29:20.265Z",
+          "elapsedMs": 600004,
+          "serviceStats": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 1,
+            "processes": 1,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          },
+          "sessionState": "open",
+          "commandOperationId": "op-d4-real-run",
+          "commandState": "succeeded",
+          "pidAlive": true,
+          "tcp": "open",
+          "windowAlive": true,
+          "hostAlive": true,
+          "rpcError": null
+        }
+      ],
+      "completed": true,
+      "interruptedBy": null,
+      "endedAt": "2026-12-18T14:29:20.267Z"
+    }
+  },
+  "preflight": {
+    "at": "2026-12-18T14:19:04.524Z",
+    "tool": {
+      "command": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+      "exists": true,
+      "bytes": 4131328,
+      "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878",
+      "version": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)",
+      "versionOk": true,
+      "versionMatches": true,
+      "scriptsDir": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+      "scripts": [
+        {
+          "relative": "board/esp32s3-builtin.cfg",
+          "exists": true,
+          "bytes": 411,
+          "sha256": "62f5bb4f81cf28455bab48d158227c3f4f280dcaab0838e0472c4249e7696611",
+          "expected": {
+            "bytes": 411,
+            "sha256": "62f5bb4f81cf28455bab48d158227c3f4f280dcaab0838e0472c4249e7696611"
+          },
+          "match": true
+        },
+        {
+          "relative": "interface/esp_usb_jtag.cfg",
+          "exists": true,
+          "bytes": 213,
+          "sha256": "3e67427070e6cc2b8a66db24f9e1b4aa871de2df6f6bb6ea0471fbe922fcd645",
+          "expected": {
+            "bytes": 213,
+            "sha256": "3e67427070e6cc2b8a66db24f9e1b4aa871de2df6f6bb6ea0471fbe922fcd645"
+          },
+          "match": true
+        },
+        {
+          "relative": "target/esp32s3.cfg",
+          "exists": true,
+          "bytes": 2105,
+          "sha256": "e0fdfb026acd3153e7a323110ec50acb9bfed420317bd58cc21418cc6757c385",
+          "expected": {
+            "bytes": 2105,
+            "sha256": "e0fdfb026acd3153e7a323110ec50acb9bfed420317bd58cc21418cc6757c385"
+          },
+          "match": true
+        },
+        {
+          "relative": "target/esp_common.cfg",
+          "exists": true,
+          "bytes": 16880,
+          "sha256": "1602a5b9dc1c32bf155b6fd356e93b104dbf19ad58c07a226131cf191e758451",
+          "expected": {
+            "bytes": 16880,
+            "sha256": "1602a5b9dc1c32bf155b6fd356e93b104dbf19ad58c07a226131cf191e758451"
+          },
+          "match": true
+        },
+        {
+          "relative": "target/xtensa-core-esp32s3.cfg",
+          "exists": true,
+          "bytes": 8143,
+          "sha256": "dd8efa7799d0523073acc4b7ee8ad65624627912e3b26cf942a2e912f9a6962c",
+          "expected": {
+            "bytes": 8143,
+            "sha256": "dd8efa7799d0523073acc4b7ee8ad65624627912e3b26cf942a2e912f9a6962c"
+          },
+          "match": true
+        }
+      ],
+      "versionExit": 0,
+      "hashMatch": true,
+      "scriptsMatch": true
+    },
+    "isolation": {
+      "SKYLIGHT_HOME": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-e7eSEn",
+      "SKYLIGHT_DEBUG_OPENOCD": "1",
+      "SKYLIGHT_OPENOCD_PATH": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+      "SKYLIGHT_OPENOCD_SCRIPTS": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+      "SKYLIGHT_OPENOCD_PREFIX_ARGS": null,
+      "SKYLIGHT_DEBUG_SIM": null,
+      "HOME": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-e7eSEn",
+      "APPDATA": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-e7eSEn\\appdata",
+      "LOCALAPPDATA": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-e7eSEn\\localappdata",
+      "TEMP": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-e7eSEn\\tmp",
+      "IO_WORKBENCH_SHELL_SPAWN": "never",
+      "gateProblem": null,
+      "enabled": true,
+      "homeIsRealUserRoot": false
+    },
+    "pnp": {
+      "timestamp": "2026-12-18T14:18:34.1258353Z",
+      "devices": [
+        {
+          "instanceId": "USB\\VID_303A&PID_1001&MI_02\\7&2A87C208&0&0002",
+          "status": "OK",
+          "class": "USBDevice",
+          "friendlyName": "USB JTAG/serial debug unit",
+          "problem": "CM_PROB_NONE",
+          "service": "WinUSB",
+          "present": true,
+          "DEVPKEY_Device_DriverInfPath": "oem37.inf",
+          "DEVPKEY_Device_DriverProvider": "libwdi",
+          "DEVPKEY_Device_DriverVersion": "6.1.7600.16386",
+          "DEVPKEY_Device_DriverDesc": "USB JTAG debug unit"
+        },
+        {
+          "instanceId": "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C",
+          "status": "OK",
+          "class": "USB",
+          "friendlyName": "USB Composite Device",
+          "problem": "CM_PROB_NONE",
+          "service": "usbccgp",
+          "present": true,
+          "DEVPKEY_Device_DriverInfPath": "usb.inf",
+          "DEVPKEY_Device_DriverProvider": "Microsoft",
+          "DEVPKEY_Device_DriverVersion": "10.0.19041.6456",
+          "DEVPKEY_Device_DriverDesc": "USB Composite Device"
+        },
+        {
+          "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+          "status": "OK",
+          "class": "Ports",
+          "friendlyName": "USB 串行设备 (COM19)",
+          "problem": "CM_PROB_NONE",
+          "service": "usbser",
+          "present": true,
+          "DEVPKEY_Device_DriverInfPath": "usbser.inf",
+          "DEVPKEY_Device_DriverProvider": "Microsoft",
+          "DEVPKEY_Device_DriverVersion": "10.0.19041.3636",
+          "DEVPKEY_Device_DriverDesc": "USB 串行设备"
+        }
+      ],
+      "com19": [
+        {
+          "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+          "status": "OK",
+          "present": true,
+          "problem": "CM_PROB_NONE",
+          "service": "usbser",
+          "friendlyName": "USB 串行设备 (COM19)"
+        }
+      ],
+      "fixedPortListeners": []
+    },
+    "processes": {
+      "timestamp": "2026-12-18T14:18:57.0395771Z",
+      "targetPid": 0,
+      "openocd": [],
+      "electron": [],
+      "skylight": [],
+      "listeners": [],
+      "fixedPortListeners": []
+    },
+    "serial": {
+      "file": "serial-pre.txt",
+      "opened": true,
+      "openFailed": 0,
+      "rxReady": 3,
+      "disconnected": 0,
+      "bootLoaderLines": 0,
+      "note": "OpenOCD 前打开/关闭 COM19；打开成功证明当时没有其他进程持有该端口。"
+    },
+    "passed": true
+  },
+  "open": {
+    "operationId": "op-d4-real-open",
+    "source": "openocd",
+    "simulated": false,
+    "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+    "mac": "CC:68:C7:8D:B4:0C",
+    "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+    "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+    "binding": "confirmed",
+    "toolVersion": "v0.12.0-esp32-20240318",
+    "tclPort": 52282,
+    "pid": 37012,
+    "cpu0Examined": true,
+    "cpu1Examination": "failed",
+    "dualCoreClaim": false,
+    "resetCause": {
+      "code": 21,
+      "text": "USB UART reset"
+    },
+    "haltedDuringConnect": true,
+    "haltedPc": "0x42015a15",
+    "serialRelation": {
+      "unified": false,
+      "note": "debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed"
+    },
+    "runId": "run-1",
+    "runtime": {
+      "pid": 37012,
+      "tclPort": 52282,
+      "toolVersion": "v0.12.0-esp32-20240318",
+      "args": [
+        "-s",
+        "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+        "-c",
+        "gdb_port disabled",
+        "-c",
+        "telnet_port disabled",
+        "-c",
+        "tcl_port 0",
+        "-c",
+        "bindto 127.0.0.1",
+        "-f",
+        "board/esp32s3-builtin.cfg"
+      ],
+      "source": "openocd",
+      "startup": {
+        "waitedForExam": true,
+        "waitMs": 112,
+        "connectionLogSettleMs": 132,
+        "connectionLogsObserved": true
+      },
+      "connectionEvidence": {
+        "cpu0Examined": true,
+        "cpu1Examination": "failed",
+        "haltedDuringConnect": true,
+        "haltedPc": "0x42015a15",
+        "resetCause": {
+          "code": 21,
+          "text": "USB UART reset"
+        }
+      },
+      "logTail": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)\r\nLicensed under GNU GPL v2\r\nFor bug reports, read\r\n\thttp://openocd.org/doc/doxygen/bugs.html\r\nInfo : only one transport option; autoselecting 'jtag'\r\nInfo : esp_usb_jtag: VID set to 0x303a and PID to 0x1001\r\nInfo : esp_usb_jtag: capabilities descriptor set to 0x2000\r\nInfo : Listening on port 52282 for tcl connections\r\nInfo : telnet server disabled\r\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\r\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\r\nInfo : clock speed 40000 kHz\r\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)\r\nInfo : JTAG tap: esp32s3.cpu1 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)\r\nInfo : [esp32s3.cpu0] Examination succeed\r\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\r\nError: [esp32s3.cpu1] Examination failed\r\nWarn : target esp32s3.cpu1 examination failed\r\nInfo : gdb port disabled\r\nInfo : gdb port disabled\r\nInfo : accepting 'tcl' connection on tcp/0\r\n##SKYLIGHT-OK:    TargetName         Type       Endian TapName            State       \r\n--  ------------------ ---------- ------ ------------------ ------------\r\n 0  esp32s3.cpu0       esp32s3    little esp32s3.cpu0       running\r\n 1* esp32s3.cpu1       esp32s3    little esp32s3.cpu1       running\r\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A15, debug_reason=00000000\r\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\r\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\r\nError: [esp32s3.cpu1] Examination failed\r\n"
+    },
+    "startup": {
+      "waitedForExam": true,
+      "waitMs": 112,
+      "connectionLogSettleMs": 132,
+      "connectionLogsObserved": true
+    },
+    "connectionEvidence": {
+      "cpu0Examined": true,
+      "cpu1Examination": "failed",
+      "haltedDuringConnect": true,
+      "haltedPc": "0x42015a15",
+      "resetCause": {
+        "code": 21,
+        "text": "USB UART reset"
+      }
+    },
+    "axes": {
+      "interface": "online",
+      "probe": "available",
+      "target": "reachable",
+      "cpu": "halted",
+      "firmware": "unknown",
+      "occupancy": "busy"
+    },
+    "axisSources": {
+      "interface": "openocd",
+      "probe": "openocd",
+      "target": "openocd",
+      "cpu": "openocd",
+      "firmware": "openocd",
+      "occupancy": "openocd"
+    }
+  },
+  "stateAfterOpen": {
+    "operationId": "dev-mcp-openocd-13484-1",
+    "summary": {
+      "sessionId": "openocd-debug-1",
+      "state": "open",
+      "generation": 1,
+      "projectKey": "debug-s3-phase-b",
+      "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+      "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+      "endpointGeneration": 1,
+      "runId": "run-1",
+      "source": "openocd",
+      "simulated": false,
+      "isolated": false,
+      "restartRequired": false,
+      "recovery": null,
+      "openedAt": 1797603550704,
+      "closedAt": null,
+      "closeReason": null,
+      "command": null,
+      "progress": null,
+      "counters": {
+        "commands": 0,
+        "succeeded": 0,
+        "cancelled": 0,
+        "failed": 0
+      },
+      "cursor": {
+        "next": 1,
+        "earliest": 1,
+        "retained": 0,
+        "dropped": 0
+      }
+    },
+    "axes": {
+      "interface": "online",
+      "probe": "available",
+      "target": "reachable",
+      "cpu": "halted",
+      "firmware": "unknown",
+      "occupancy": "busy"
+    },
+    "axisSources": {
+      "interface": "openocd",
+      "probe": "openocd",
+      "target": "openocd",
+      "cpu": "openocd",
+      "firmware": "openocd",
+      "occupancy": "openocd"
+    },
+    "target": {
+      "source": "openocd",
+      "toolKind": "openocd",
+      "toolVersion": "v0.12.0-esp32-20240318",
+      "mac": "CC:68:C7:8D:B4:0C",
+      "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+      "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+      "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+      "target": "esp32s3.cpu0",
+      "targets": [
+        "TargetName",
+        "Type",
+        "Endian",
+        "TapName",
+        "State",
+        "--",
+        "------------------",
+        "----------",
+        "------",
+        "------------------",
+        "------------",
+        "0",
+        "esp32s3.cpu0",
+        "esp32s3",
+        "little",
+        "esp32s3.cpu0",
+        "running",
+        "1*",
+        "esp32s3.cpu1",
+        "esp32s3",
+        "little",
+        "esp32s3.cpu1",
+        "running"
+      ],
+      "cpu0Reachable": true,
+      "cpu0Examined": true,
+      "cpu1Examination": "failed",
+      "dualCoreClaim": false,
+      "resetCause": {
+        "code": 21,
+        "text": "USB UART reset"
+      },
+      "haltedDuringConnect": true,
+      "haltedPc": "0x42015a15",
+      "tclPort": 52282,
+      "pid": 37012,
+      "startup": {
+        "waitedForExam": true,
+        "waitMs": 112,
+        "connectionLogSettleMs": 132,
+        "connectionLogsObserved": true
+      },
+      "serialRelation": {
+        "unified": false,
+        "note": "debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed"
+      }
+    },
+    "restartRequired": false,
+    "recovery": null
+  },
+  "run": {
+    "operationId": "op-d4-real-run",
+    "halted": true,
+    "resumed": true,
+    "registers": {
+      "pc": "0x42015a1a",
+      "ps": "0x00060920",
+      "a1": "0x3fcdb1a0"
+    },
+    "targetStateUnknown": false,
+    "cpu1Examination": "failed",
+    "dualCoreClaim": false,
+    "resetCause": {
+      "code": 21,
+      "text": "USB UART reset"
+    },
+    "haltedDuringConnect": true,
+    "haltedPc": "0x42015a15",
+    "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+    "sessionId": "openocd-debug-1",
+    "timeline": [
+      {
+        "at": "2026-12-18T14:19:14.375Z",
+        "elapsedMs": 42,
+        "operationId": "op-d4-real-run",
+        "state": "running",
+        "step": 0,
+        "steps": 1
+      },
+      {
+        "at": "2026-12-18T14:19:14.396Z",
+        "elapsedMs": 63,
+        "operationId": "op-d4-real-run",
+        "state": "succeeded",
+        "step": 1,
+        "steps": 1,
+        "via": "host-rpc-after-run"
+      }
+    ],
+    "durationMs": 63,
+    "via": "dev-mcp"
+  },
+  "stateAfterRun": {
+    "operationId": "dev-mcp-openocd-13484-2",
+    "commandOperationId": "op-d4-real-run",
+    "commandState": "succeeded",
+    "progress": {
+      "step": 1,
+      "steps": 1,
+      "percent": 100
+    },
+    "axes": {
+      "interface": "online",
+      "probe": "available",
+      "target": "reachable",
+      "cpu": "running",
+      "firmware": "unknown",
+      "occupancy": "busy"
+    },
+    "axisSources": {
+      "interface": "openocd",
+      "probe": "openocd",
+      "target": "openocd",
+      "cpu": "openocd",
+      "firmware": "openocd",
+      "occupancy": "openocd"
+    },
+    "occupancy": "busy"
+  },
+  "read": {
+    "operationId": "dev-mcp-openocd-13484-3",
+    "nextCursor": 4,
+    "earliestCursor": 1,
+    "dropped": 0,
+    "phases": [
+      "started",
+      "progress",
+      "succeeded"
+    ],
+    "operationIds": [
+      "op-d4-real-run"
+    ],
+    "entries": [
+      {
+        "cursor": 1,
+        "at": 1797603554343,
+        "operationId": "op-d4-real-run",
+        "phase": "started",
+        "step": 0,
+        "steps": 1,
+        "note": null
+      },
+      {
+        "cursor": 2,
+        "at": 1797603554385,
+        "operationId": "op-d4-real-run",
+        "phase": "progress",
+        "step": 1,
+        "steps": 1,
+        "note": null
+      },
+      {
+        "cursor": 3,
+        "at": 1797603554386,
+        "operationId": "op-d4-real-run",
+        "phase": "succeeded",
+        "step": 1,
+        "steps": 1,
+        "note": null
+      }
+    ]
+  },
+  "window": {
+    "status": "ready",
+    "pid": 25868,
+    "port": 52249,
+    "screenshots": [
+      "desktop-window-before-open.png",
+      "window-s3-open.png",
+      "desktop-window-open.png",
+      "window-s3-device-summary.png",
+      "desktop-window-run.png",
+      "window-s3-hold-end.png",
+      "desktop-window-hold-end.png",
+      "window-s3-after-close.png"
+    ],
+    "note": "真实 Electron 窗口只读既有 devices.state.recent.feedback；不新增调试 DOM、不轮询。演示模式在 open 前启动窗口并置于前台。",
+    "placement": {
+      "found": true,
+      "pid": 25868,
+      "hwnd": 3742092,
+      "title": "Skylight",
+      "visible": true,
+      "iconic": false,
+      "foreground": true,
+      "foregroundHandle": 3742092,
+      "rect": {
+        "left": 240,
+        "top": 70,
+        "width": 1440,
+        "height": 900
+      },
+      "screen": {
+        "width": 1920,
+        "height": 1080
+      }
+    },
+    "beforeOpen": {
+      "text": "设备状态\n未发现设备\n重试",
+      "body": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态\n未发现设备\n重试",
+      "hasDeviceSummary": true
+    },
+    "afterOpen": {
+      "text": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n已暂停\nHost 设备投影 2026-12-18 22:19:12\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:19:10 · validUntil=2026-12-18 22:19:40\ninterface=online · probe=available · target=reachable · cpu=halted · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:19:12.315\n[ocd] debug op=op-d4-real-open · action=debug.open · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+      "body": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n已暂停\nHost 设备投影 2026-12-18 22:19:12\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:19:10 · validUntil=2026-12-18 22:19:40\ninterface=online · probe=available · target=reachable · cpu=halted · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:19:12.315\n[ocd] debug op=op-d4-real-open · action=debug.open · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+      "hasDeviceSummary": true,
+      "showsDevice": true,
+      "operationIdVisible": true,
+      "showsOpenOcdFeedback": true
+    },
+    "afterRun": {
+      "text": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-18 22:19:14\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:19:14 · validUntil=2026-12-18 22:19:44\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:19:14.445\n[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+      "body": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-18 22:19:14\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:19:14 · validUntil=2026-12-18 22:19:44\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:19:14.445\n[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+      "hasDeviceSummary": true,
+      "showsDevice": true,
+      "operationIdVisible": true,
+      "showsOpenOcdFeedback": true
+    },
+    "holdEnd": {
+      "text": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-18 22:29:18\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:19:14 · validUntil=2026-12-18 22:19:44\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:19:14.445\n[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+      "body": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-18 22:29:18\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:19:14 · validUntil=2026-12-18 22:19:44\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:19:14.445\n[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+      "hasDeviceSummary": true,
+      "showsDevice": true,
+      "operationIdVisible": true
+    },
+    "afterClose": {
+      "text": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-18 22:29:22\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:19:14 · validUntil=2026-12-18 22:19:44\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:19:14.445\n[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+      "body": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-18 22:29:22\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:19:14 · validUntil=2026-12-18 22:19:44\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:19:14.445\n[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+      "hasDeviceSummary": true,
+      "showsDevice": true
+    },
+    "exit": null,
+    "logs": {
+      "stdout": "\r\n",
+      "stderr": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:52249/devtools/browser/3d4a571b-7a31-4819-a3f3-92a2f5a1d2de\r\n"
+    }
+  },
+  "close": {
+    "operationId": "op-d4-real-close",
+    "closed": true,
+    "summaryState": "closed",
+    "targetState": "unverified",
+    "occupancy": "idle",
+    "restartRequired": false,
+    "recovery": null,
+    "statsAfterClose": {
+      "source": "openocd",
+      "simulated": false,
+      "enabled": true,
+      "gate": "enabled",
+      "sessions": 0,
+      "totalSessions": 1,
+      "timers": 0,
+      "listeners": 0,
+      "processes": 0,
+      "pending": 0,
+      "opening": false,
+      "isolated": 0,
+      "stranded": 0
+    },
+    "pid": 37012,
+    "pidAliveAfterClose": false,
+    "tcpPort": 52282,
+    "tcpPortAfterClose": "ECONNREFUSED",
+    "deviceAxesAfterClose": {
+      "interface": {
+        "value": "unknown",
+        "reason": "stale",
+        "source": "host:ttl"
+      },
+      "probe": {
+        "value": "unknown",
+        "reason": "stale",
+        "source": "host:ttl"
+      },
+      "target": {
+        "value": "unknown",
+        "reason": "stale",
+        "source": "host:ttl"
+      },
+      "cpu": {
+        "value": "unknown",
+        "reason": "debug-closed",
+        "source": "openocd"
+      },
+      "firmware": {
+        "value": "unknown",
+        "reason": "image-unverified",
+        "source": "openocd"
+      },
+      "occupancy": {
+        "value": "idle",
+        "reason": null,
+        "source": "openocd"
+      }
+    },
+    "feedbackAfterClose": "[ocd] debug op=op-d4-real-run · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd",
+    "os": {
+      "timestamp": "2026-12-18T14:29:23.5962978Z",
+      "targetPid": 37012,
+      "openocd": [],
+      "electron": [
+        {
+          "id": 17696,
+          "name": "electron",
+          "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+        },
+        {
+          "id": 25868,
+          "name": "electron",
+          "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+        },
+        {
+          "id": 28092,
+          "name": "electron",
+          "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+        },
+        {
+          "id": 57728,
+          "name": "electron",
+          "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+        }
+      ],
+      "skylight": [],
+      "listeners": [],
+      "fixedPortListeners": []
+    }
+  },
+  "crossSurface": {
+    "operationId": "op-d4-real-run",
+    "hostRpcVisible": true,
+    "mcpVisible": true,
+    "windowVisible": true,
+    "windowRequested": true,
+    "windowStatus": "ready"
+  },
+  "serial": {
+    "pre": {
+      "file": "serial-pre.txt",
+      "opened": true,
+      "openFailed": 0,
+      "rxReady": 3,
+      "disconnected": 0,
+      "bootLoaderLines": 0,
+      "note": "OpenOCD 前打开/关闭 COM19；打开成功证明当时没有其他进程持有该端口。"
+    },
+    "post": {
+      "file": "serial-post.txt",
+      "opened": true,
+      "openFailed": 0,
+      "rxReady": 3,
+      "disconnected": 0,
+      "bootLoaderLines": 0,
+      "bytes": 388,
+      "note": "关闭 OpenOCD 后重开 COM19 捕获 RX ready；不刷写、不 reset。"
+    }
+  },
+  "resources": {
+    "samples": [
+      {
+        "seq": 1,
+        "at": "2026-12-18T14:19:06.992Z",
+        "phase": "host-only-before-open",
+        "serviceStats": {
+          "source": "openocd",
+          "simulated": false,
+          "enabled": true,
+          "gate": "enabled",
+          "sessions": 0,
+          "totalSessions": 0,
+          "timers": 0,
+          "listeners": 0,
+          "processes": 0,
+          "pending": 0,
+          "opening": false,
+          "isolated": 0,
+          "stranded": 0
+        },
+        "os": {
+          "timestamp": "2026-12-18T14:19:06.8368111Z",
+          "targetPid": 0,
+          "openocd": [],
+          "electron": [],
+          "skylight": [],
+          "listeners": [],
+          "fixedPortListeners": []
+        },
+        "pid": null,
+        "pidAlive": null,
+        "tcp": null
+      },
+      {
+        "seq": 2,
+        "at": "2026-12-18T14:19:13.609Z",
+        "phase": "open-idle",
+        "serviceStats": {
+          "source": "openocd",
+          "simulated": false,
+          "enabled": true,
+          "gate": "enabled",
+          "sessions": 1,
+          "totalSessions": 1,
+          "timers": 0,
+          "listeners": 1,
+          "processes": 1,
+          "pending": 0,
+          "opening": false,
+          "isolated": 0,
+          "stranded": 0
+        },
+        "os": {
+          "timestamp": "2026-12-18T14:19:13.5004969Z",
+          "targetPid": 37012,
+          "openocd": [
+            {
+              "id": 37012,
+              "name": "openocd",
+              "path": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+              "parentPid": 35560
+            }
+          ],
+          "electron": [
+            {
+              "id": 17696,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 25868,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 28092,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 57728,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            }
+          ],
+          "skylight": [],
+          "listeners": [
+            {
+              "localAddress": "127.0.0.1",
+              "localPort": 52282,
+              "owningProcess": 37012
+            }
+          ],
+          "fixedPortListeners": []
+        },
+        "pid": 37012,
+        "pidAlive": true,
+        "tcp": "open",
+        "statsAtOpen": {
+          "pid": 37012,
+          "tclPort": 52282,
+          "toolVersion": "v0.12.0-esp32-20240318",
+          "args": [
+            "-s",
+            "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+            "-c",
+            "gdb_port disabled",
+            "-c",
+            "telnet_port disabled",
+            "-c",
+            "tcl_port 0",
+            "-c",
+            "bindto 127.0.0.1",
+            "-f",
+            "board/esp32s3-builtin.cfg"
+          ],
+          "source": "openocd",
+          "startup": {
+            "waitedForExam": true,
+            "waitMs": 112,
+            "connectionLogSettleMs": 132,
+            "connectionLogsObserved": true
+          },
+          "connectionEvidence": {
+            "cpu0Examined": true,
+            "cpu1Examination": "failed",
+            "haltedDuringConnect": true,
+            "haltedPc": "0x42015a15",
+            "resetCause": {
+              "code": 21,
+              "text": "USB UART reset"
+            }
+          },
+          "logTail": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)\r\nLicensed under GNU GPL v2\r\nFor bug reports, read\r\n\thttp://openocd.org/doc/doxygen/bugs.html\r\nInfo : only one transport option; autoselecting 'jtag'\r\nInfo : esp_usb_jtag: VID set to 0x303a and PID to 0x1001\r\nInfo : esp_usb_jtag: capabilities descriptor set to 0x2000\r\nInfo : Listening on port 52282 for tcl connections\r\nInfo : telnet server disabled\r\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\r\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\r\nInfo : clock speed 40000 kHz\r\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)\r\nInfo : JTAG tap: esp32s3.cpu1 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)\r\nInfo : [esp32s3.cpu0] Examination succeed\r\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\r\nError: [esp32s3.cpu1] Examination failed\r\nWarn : target esp32s3.cpu1 examination failed\r\nInfo : gdb port disabled\r\nInfo : gdb port disabled\r\nInfo : accepting 'tcl' connection on tcp/0\r\n##SKYLIGHT-OK:    TargetName         Type       Endian TapName            State       \r\n--  ------------------ ---------- ------ ------------------ ------------\r\n 0  esp32s3.cpu0       esp32s3    little esp32s3.cpu0       running\r\n 1* esp32s3.cpu1       esp32s3    little esp32s3.cpu1       running\r\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A15, debug_reason=00000000\r\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\r\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\r\nError: [esp32s3.cpu1] Examination failed\r\n"
+        }
+      },
+      {
+        "seq": 3,
+        "at": "2026-12-18T14:19:17.406Z",
+        "phase": "run-issued",
+        "serviceStats": {
+          "source": "openocd",
+          "simulated": false,
+          "enabled": true,
+          "gate": "enabled",
+          "sessions": 1,
+          "totalSessions": 1,
+          "timers": 1,
+          "listeners": 2,
+          "processes": 1,
+          "pending": 1,
+          "opening": false,
+          "isolated": 0,
+          "stranded": 0
+        },
+        "os": {
+          "timestamp": "2026-12-18T14:19:17.2907496Z",
+          "targetPid": 37012,
+          "openocd": [
+            {
+              "id": 37012,
+              "name": "openocd",
+              "path": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+              "parentPid": 35560
+            }
+          ],
+          "electron": [
+            {
+              "id": 17696,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 25868,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 28092,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 57728,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            }
+          ],
+          "skylight": [],
+          "listeners": [
+            {
+              "localAddress": "127.0.0.1",
+              "localPort": 52282,
+              "owningProcess": 37012
+            }
+          ],
+          "fixedPortListeners": []
+        },
+        "pid": 37012,
+        "pidAlive": true,
+        "tcp": "open",
+        "runSettledWhenSampled": true
+      },
+      {
+        "seq": 4,
+        "at": "2026-12-18T14:19:20.250Z",
+        "phase": "run-done",
+        "serviceStats": {
+          "source": "openocd",
+          "simulated": false,
+          "enabled": true,
+          "gate": "enabled",
+          "sessions": 1,
+          "totalSessions": 1,
+          "timers": 0,
+          "listeners": 1,
+          "processes": 1,
+          "pending": 0,
+          "opening": false,
+          "isolated": 0,
+          "stranded": 0
+        },
+        "os": {
+          "timestamp": "2026-12-18T14:19:20.1575545Z",
+          "targetPid": 37012,
+          "openocd": [
+            {
+              "id": 37012,
+              "name": "openocd",
+              "path": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+              "parentPid": 35560
+            }
+          ],
+          "electron": [
+            {
+              "id": 17696,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 25868,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 28092,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 57728,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            }
+          ],
+          "skylight": [],
+          "listeners": [
+            {
+              "localAddress": "127.0.0.1",
+              "localPort": 52282,
+              "owningProcess": 37012
+            }
+          ],
+          "fixedPortListeners": []
+        },
+        "pid": 37012,
+        "pidAlive": true,
+        "tcp": "open"
+      },
+      {
+        "seq": 5,
+        "at": "2026-12-18T14:29:23.701Z",
+        "phase": "closed",
+        "serviceStats": {
+          "source": "openocd",
+          "simulated": false,
+          "enabled": true,
+          "gate": "enabled",
+          "sessions": 0,
+          "totalSessions": 1,
+          "timers": 0,
+          "listeners": 0,
+          "processes": 0,
+          "pending": 0,
+          "opening": false,
+          "isolated": 0,
+          "stranded": 0
+        },
+        "os": {
+          "timestamp": "2026-12-18T14:29:23.5962978Z",
+          "targetPid": 37012,
+          "openocd": [],
+          "electron": [
+            {
+              "id": 17696,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 25868,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 28092,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            },
+            {
+              "id": 57728,
+              "name": "electron",
+              "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+            }
+          ],
+          "skylight": [],
+          "listeners": [],
+          "fixedPortListeners": []
+        },
+        "pid": 37012,
+        "pidAlive": false,
+        "tcp": "ECONNREFUSED"
+      }
+    ],
+    "summary": {
+      "openSamplePresent": true,
+      "closedSamplePresent": true,
+      "exactlyOneProcessWhileOpen": true,
+      "listenerLoopbackOnly": true,
+      "tcpPortOpenWhileOpen": true,
+      "fixedPortsClosed": true,
+      "zeroRuntimeAfterClose": true,
+      "pidGoneAfterClose": true,
+      "portClosedAfterClose": true,
+      "noOpenOcdAfterClose": true
+    },
+    "open": {
+      "seq": 2,
+      "at": "2026-12-18T14:19:13.609Z",
+      "phase": "open-idle",
+      "serviceStats": {
+        "source": "openocd",
+        "simulated": false,
+        "enabled": true,
+        "gate": "enabled",
+        "sessions": 1,
+        "totalSessions": 1,
+        "timers": 0,
+        "listeners": 1,
+        "processes": 1,
+        "pending": 0,
+        "opening": false,
+        "isolated": 0,
+        "stranded": 0
+      },
+      "os": {
+        "timestamp": "2026-12-18T14:19:13.5004969Z",
+        "targetPid": 37012,
+        "openocd": [
+          {
+            "id": 37012,
+            "name": "openocd",
+            "path": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+            "parentPid": 35560
+          }
+        ],
+        "electron": [
+          {
+            "id": 17696,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 25868,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 28092,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 57728,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          }
+        ],
+        "skylight": [],
+        "listeners": [
+          {
+            "localAddress": "127.0.0.1",
+            "localPort": 52282,
+            "owningProcess": 37012
+          }
+        ],
+        "fixedPortListeners": []
+      },
+      "pid": 37012,
+      "pidAlive": true,
+      "tcp": "open",
+      "statsAtOpen": {
+        "pid": 37012,
+        "tclPort": 52282,
+        "toolVersion": "v0.12.0-esp32-20240318",
+        "args": [
+          "-s",
+          "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\share\\openocd\\scripts",
+          "-c",
+          "gdb_port disabled",
+          "-c",
+          "telnet_port disabled",
+          "-c",
+          "tcl_port 0",
+          "-c",
+          "bindto 127.0.0.1",
+          "-f",
+          "board/esp32s3-builtin.cfg"
+        ],
+        "source": "openocd",
+        "startup": {
+          "waitedForExam": true,
+          "waitMs": 112,
+          "connectionLogSettleMs": 132,
+          "connectionLogsObserved": true
+        },
+        "connectionEvidence": {
+          "cpu0Examined": true,
+          "cpu1Examination": "failed",
+          "haltedDuringConnect": true,
+          "haltedPc": "0x42015a15",
+          "resetCause": {
+            "code": 21,
+            "text": "USB UART reset"
+          }
+        },
+        "logTail": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)\r\nLicensed under GNU GPL v2\r\nFor bug reports, read\r\n\thttp://openocd.org/doc/doxygen/bugs.html\r\nInfo : only one transport option; autoselecting 'jtag'\r\nInfo : esp_usb_jtag: VID set to 0x303a and PID to 0x1001\r\nInfo : esp_usb_jtag: capabilities descriptor set to 0x2000\r\nInfo : Listening on port 52282 for tcl connections\r\nInfo : telnet server disabled\r\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\r\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\r\nInfo : clock speed 40000 kHz\r\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)\r\nInfo : JTAG tap: esp32s3.cpu1 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)\r\nInfo : [esp32s3.cpu0] Examination succeed\r\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\r\nError: [esp32s3.cpu1] Examination failed\r\nWarn : target esp32s3.cpu1 examination failed\r\nInfo : gdb port disabled\r\nInfo : gdb port disabled\r\nInfo : accepting 'tcl' connection on tcp/0\r\n##SKYLIGHT-OK:    TargetName         Type       Endian TapName            State       \r\n--  ------------------ ---------- ------ ------------------ ------------\r\n 0  esp32s3.cpu0       esp32s3    little esp32s3.cpu0       running\r\n 1* esp32s3.cpu1       esp32s3    little esp32s3.cpu1       running\r\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A15, debug_reason=00000000\r\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\r\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\r\nError: [esp32s3.cpu1] Examination failed\r\n"
+      }
+    },
+    "runIssued": {
+      "seq": 3,
+      "at": "2026-12-18T14:19:17.406Z",
+      "phase": "run-issued",
+      "serviceStats": {
+        "source": "openocd",
+        "simulated": false,
+        "enabled": true,
+        "gate": "enabled",
+        "sessions": 1,
+        "totalSessions": 1,
+        "timers": 1,
+        "listeners": 2,
+        "processes": 1,
+        "pending": 1,
+        "opening": false,
+        "isolated": 0,
+        "stranded": 0
+      },
+      "os": {
+        "timestamp": "2026-12-18T14:19:17.2907496Z",
+        "targetPid": 37012,
+        "openocd": [
+          {
+            "id": 37012,
+            "name": "openocd",
+            "path": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+            "parentPid": 35560
+          }
+        ],
+        "electron": [
+          {
+            "id": 17696,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 25868,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 28092,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 57728,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          }
+        ],
+        "skylight": [],
+        "listeners": [
+          {
+            "localAddress": "127.0.0.1",
+            "localPort": 52282,
+            "owningProcess": 37012
+          }
+        ],
+        "fixedPortListeners": []
+      },
+      "pid": 37012,
+      "pidAlive": true,
+      "tcp": "open",
+      "runSettledWhenSampled": true
+    },
+    "runDone": {
+      "seq": 4,
+      "at": "2026-12-18T14:19:20.250Z",
+      "phase": "run-done",
+      "serviceStats": {
+        "source": "openocd",
+        "simulated": false,
+        "enabled": true,
+        "gate": "enabled",
+        "sessions": 1,
+        "totalSessions": 1,
+        "timers": 0,
+        "listeners": 1,
+        "processes": 1,
+        "pending": 0,
+        "opening": false,
+        "isolated": 0,
+        "stranded": 0
+      },
+      "os": {
+        "timestamp": "2026-12-18T14:19:20.1575545Z",
+        "targetPid": 37012,
+        "openocd": [
+          {
+            "id": 37012,
+            "name": "openocd",
+            "path": "C:\\Espressif\\tools\\openocd-esp32\\v0.12.0-esp32-20240318\\openocd-esp32\\bin\\openocd.exe",
+            "parentPid": 35560
+          }
+        ],
+        "electron": [
+          {
+            "id": 17696,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 25868,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 28092,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          },
+          {
+            "id": 57728,
+            "name": "electron",
+            "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\node_modules\\electron\\dist\\electron.exe"
+          }
+        ],
+        "skylight": [],
+        "listeners": [
+          {
+            "localAddress": "127.0.0.1",
+            "localPort": 52282,
+            "owningProcess": 37012
+          }
+        ],
+        "fixedPortListeners": []
+      },
+      "pid": 37012,
+      "pidAlive": true,
+      "tcp": "open"
+    }
+  },
+  "pnpPost": {
+    "timestamp": "2026-12-18T14:29:45.6673365Z",
+    "devices": [
+      {
+        "instanceId": "USB\\VID_303A&PID_1001&MI_02\\7&2A87C208&0&0002",
+        "status": "OK",
+        "class": "USBDevice",
+        "friendlyName": "USB JTAG/serial debug unit",
+        "problem": "CM_PROB_NONE",
+        "service": "WinUSB",
+        "present": true,
+        "DEVPKEY_Device_DriverInfPath": "oem37.inf",
+        "DEVPKEY_Device_DriverProvider": "libwdi",
+        "DEVPKEY_Device_DriverVersion": "6.1.7600.16386",
+        "DEVPKEY_Device_DriverDesc": "USB JTAG debug unit"
+      },
+      {
+        "instanceId": "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C",
+        "status": "OK",
+        "class": "USB",
+        "friendlyName": "USB Composite Device",
+        "problem": "CM_PROB_NONE",
+        "service": "usbccgp",
+        "present": true,
+        "DEVPKEY_Device_DriverInfPath": "usb.inf",
+        "DEVPKEY_Device_DriverProvider": "Microsoft",
+        "DEVPKEY_Device_DriverVersion": "10.0.19041.6456",
+        "DEVPKEY_Device_DriverDesc": "USB Composite Device"
+      },
+      {
+        "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+        "status": "OK",
+        "class": "Ports",
+        "friendlyName": "USB 串行设备 (COM19)",
+        "problem": "CM_PROB_NONE",
+        "service": "usbser",
+        "present": true,
+        "DEVPKEY_Device_DriverInfPath": "usbser.inf",
+        "DEVPKEY_Device_DriverProvider": "Microsoft",
+        "DEVPKEY_Device_DriverVersion": "10.0.19041.3636",
+        "DEVPKEY_Device_DriverDesc": "USB 串行设备"
+      }
+    ],
+    "com19": [
+      {
+        "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+        "status": "OK",
+        "present": true,
+        "problem": "CM_PROB_NONE",
+        "service": "usbser",
+        "friendlyName": "USB 串行设备 (COM19)"
+      }
+    ],
+    "fixedPortListeners": []
+  },
+  "processesPost": {
+    "timestamp": "2026-12-18T14:29:32.6473167Z",
+    "targetPid": 0,
+    "openocd": [],
+    "electron": [],
+    "skylight": [],
+    "listeners": [],
+    "fixedPortListeners": []
+  },
+  "host": {
+    "pid": 35560,
+    "discoveryFile": "host-35560-jiftwz3h.json",
+    "url": "http://127.0.0.1:52246",
+    "skylightHome": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-e7eSEn",
+    "realTool": true,
+    "tokenStored": false
+  },
+  "hostExit": {
+    "exit": 0,
+    "shutdown": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "value": {
+          "accepted": true,
+          "total": 0
+        }
+      }
+    },
+    "killed": false
+  },
+  "mcp": {
+    "serverName": "skylight-debug-openocd-dev-mcp",
+    "serverVersion": "0.0.0-dev",
+    "toolCount": 1,
+    "toolNames": [
+      "debug"
+    ],
+    "action": "debug.openocd",
+    "gate": "SKYLIGHT_DEBUG_OPENOCD=1 && isolated SKYLIGHT_HOME && explicit SKYLIGHT_OPENOCD_PATH",
+    "notProductSurface": "stdio dev server under scripts/debug-d4; host/mcp-face.js TOOLS/ACTION_LIST unchanged",
+    "stderr": "",
+    "exit": {
+      "code": null,
+      "signal": "SIGTERM",
+      "stderr": ""
+    }
+  },
+  "e2ePass": true,
+  "stopReason": null,
+  "logs": "[S3-B] isolated home: C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-e7eSEn\n[S3-B] preflight: tool hash/version/scripts\n[S3-B] preflight: isolation gate\n[S3-B] preflight: PnP\n[S3-B] preflight: processes\n[S3-B] preflight: serial COM19 before OpenOCD\n[S3-B] preflight passed\n[S3-B] starting isolated host (real OpenOCD enabled)\n[S3-B] starting isolated dev MCP\n[S3-B] starting visible Electron window before open\n[S3-B] window placement {\"found\":true,\"pid\":25868,\"hwnd\":3742092,\"title\":\"Skylight\",\"visible\":true,\"iconic\":false,\"foreground\":true,\"foregroundHandle\":3742092,\"rect\":{\"left\":240,\"top\":70,\"width\":1440,\"height\":900},\"screen\":{\"width\":1920,\"height\":1080}}\n[S3-B] open via dev MCP (op-d4-real-open)\n[S3-B] open ok: mac=CC:68:C7:8D:B4:0C pid=37012 tclPort=52282 cpu1=failed\n[S3-B] state via dev MCP after open\n[S3-B] run via dev MCP (op-d4-real-run)\n[S3-B] run ok: resumed=true pc=0x42015a1a\n[S3-B] holding debug session open for 600000 ms (target running; window visible)\n[S3-B] hold 60s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 120s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 180s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 240s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 300s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 360s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 420s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 480s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 540s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold 600s: sessions=1 processes=1 pending=0 command=succeeded pidAlive=true tcp=open windowAlive=true hostAlive=true\n[S3-B] hold completed; closing debug session\n[S3-B] close via dev MCP (op-d4-real-close)\n[S3-B] cross-surface ok: {\"operationId\":\"op-d4-real-run\",\"hostRpcVisible\":true,\"mcpVisible\":true,\"windowVisible\":true,\"windowRequested\":true,\"windowStatus\":\"ready\"}\n[S3-B] post: reopening COM19",
+  "flags": {
+    "realOpenOcdExecuted": true,
+    "boardConnected": true,
+    "realDeviceVerified": true,
+    "fakeToolUsed": false
+  },
+  "isolatedHome": {
+    "path": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-s3-phase-b-e7eSEn",
+    "createdAt": "2026-12-18T14:18:33.562Z",
+    "removedAt": "2026-12-18T14:30:05.783Z"
+  },
+  "hostLogs": {
+    "stdout": "",
+    "stderr": ""
+  },
+  "cleanup": {
+    "openocdAfterHostExit": [],
+    "ownOpenocdKilled": [],
+    "note": "只按记录 pid 或父进程 pid 回收；不按映像名扫、不杀未知进程。"
+  },
+  "postChecks": {
+    "com19Present": true,
+    "compositeOk": true,
+    "openocdProcesses": [],
+    "electronProcesses": [],
+    "fixedPortListeners": []
+  },
+  "finishedAt": "2026-12-18T14:30:05.745Z"
+}

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import {
-  chmod,
+import { syncBuiltinESMExports } from 'node:module';
+import fsPromises, {
   cp as nodeCp,
   mkdir,
   mkdtemp,
@@ -1201,9 +1201,17 @@ test('concurrency: failing to clean a dead lock reports failed instead of throwi
   await seed(join(legacyRoot, 'ssh', 'ssh-profiles.json'), '{"version":1,"projects":{}}');
   await seed(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), '{"sessionId":"sess"}');
   await writeLockRecord(newRoot, { pid: findDeadPid(), token: 'dead-readonly', startedAt: Date.now() });
-  // 目录不可写：清理死锁的 rename（退役）会 EACCES；必须只告警并返回 failed，不能抛给启动流程。
-  await chmod(newRoot, 0o555);
+  // Windows 和特权用户下 chmod 不保证拒绝 rename。锁独立于数据迁移钩子，只拦截退役。
+  const lockPath = join(newRoot, STORAGE_LOCK_PATH_NAME);
+  const originalRename = fsPromises.rename;
+  const rename = t.mock.method(fsPromises, 'rename', async (from, to) => {
+    if (from === lockPath && to.startsWith(`${lockPath}.stale-`)) {
+      throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+    }
+    return originalRename(from, to);
+  });
   try {
+    syncBuiltinESMExports();
     const warnings = [];
     const result = await migrateStorageRoot({
       env: { SKYLIGHT_HOME: newRoot },
@@ -1217,10 +1225,13 @@ test('concurrency: failing to clean a dead lock reports failed instead of throwi
     assert.equal(result.logs, 'failed');
     assert.equal(result.markerWritten, false);
     assert.ok(warnings.some((message) => message.includes('清理失效迁移锁失败') && message.includes('EACCES')));
+    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).token, 'dead-readonly');
+    assert.deepEqual(await readdir(newRoot), [STORAGE_LOCK_PATH_NAME]);
     assert.equal(await readFile(join(legacyRoot, 'ssh', 'ssh-profiles.json'), 'utf8'), '{"version":1,"projects":{}}');
     assert.equal(await readFile(join(legacyRoot, 'logs', 'proj', 'sess', 'meta.json'), 'utf8'), '{"sessionId":"sess"}');
   } finally {
-    await chmod(newRoot, 0o755);
+    rename.mock.restore();
+    syncBuiltinESMExports();
   }
 });
 

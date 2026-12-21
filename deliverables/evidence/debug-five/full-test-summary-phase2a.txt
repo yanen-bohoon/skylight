@@ -1,0 +1,22 @@
+Phase 2A 全量 npm test（2026-12-18）
+命令：GIT_DIR=<worktree gitdir> GIT_WORK_TREE=<worktree> npm test
+
+ℹ tests 1949
+ℹ suites 0
+ℹ pass 1932
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 10
+ℹ todo 0
+ℹ duration_ms 397738.677364
+
+失败用例（7 红，与基线同名）：
+✖ composition: every registered action reaches a real dependency (no *-unavailable) (40.700204ms)
+✖ composition: profiles, guard and log settings are real files, not placeholders (35.818403ms)
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.8026ms)
+✖ serial_session open forwards presence options and permits an intermittent open without portPath (3.4433ms)
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.7109ms)
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (8.586801ms)
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.5414ms)
+
+结论：1949 总 / 1932 过 / 7 红 / 10 跳过；7 红为 ensure-electron 4、host-composition 2、intermittent-tools 1，均非本单元新增。

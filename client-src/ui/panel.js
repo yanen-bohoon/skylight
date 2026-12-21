@@ -21,8 +21,7 @@ import { createShutdownSurface, renderShutdownSheet, SHUTDOWN_PHASE } from './sh
 import { createShellWiring, shellViewOf } from './shell-wiring.js';
 import { renderTerminalPane, syncPaneActionRows } from './terminal-view.js';
 import { createSessionTreeView } from './tree.js';
-import { renderDeviceStatusSummary } from './device-status.js';
-import { createDeviceStatusModel, lastDeviceFeedbackOf } from '../model/device-status-model.js';
+import { createPaneDebugStatusModel } from '../model/device-status-model.js';
 import { activeSearchInput } from './ui-state.js';
 
 /**
@@ -327,7 +326,7 @@ function renderTerminalEmpty(t, snapshot, logModel, readOnly = false, shellPaneO
   );
 }
 
-function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false, shellPaneOnly = false) {
+export function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false, shellPaneOnly = false, paneDebug = null) {
   const sessions = snapshot.panes
     .map(id => snapshot.sessions.find(session => session.id === id) ?? null)
     .filter(session => session !== null);
@@ -350,6 +349,11 @@ function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, 
     composerRefs: refs.composerRefs,
     order: orderOf.get(session.id),
     readOnly,
+    // 绑定只读会话 id：pane 显示什么由这条会话自己的视图决定，与当前焦点无关。
+    debug: paneDebug === null ? null : paneDebug.bySession?.[session.id] ?? null,
+    onOpenDebugEvidence: paneDebug === null ? null : paneDebug.onOpenEvidence,
+    onRefreshDebug: paneDebug === null ? null : paneDebug.onRefresh,
+    onToggleDebugRecord: paneDebug === null ? null : paneDebug.onToggleRecord,
   });
   const paneNodes = [
     ...terminalSessions.map(session => renderTerminalPane({
@@ -543,33 +547,26 @@ function shellUseSync() {
 }
 
 /**
- * 阶段 4：壳侧设备状态模型（模块级一份，与树/退出面同样延迟创建）。
+ * 按会话的调试提示模型（模块级一份，与树/退出面同样延迟创建）。
  *
- * 只读小型设备投影（`devices.list` / `devices.state`）；当前会话只用来做焦点选择与
- * 日志兜底反馈，不参与绑定/状态结论。没有接缝就没有模型（DSH 形态不渲染摘要）。
+ * 只读小型设备投影（`devices.list` / `devices.state`）；设备按**每条会话自己的**
+ * 端点匹配，会话 id 直接作为 pane 的绑定键——不看 `activeSessionId`。没有接缝
+ * 就没有模型（DSH 形态不渲染调试提示）。
  */
-let shellDeviceStatusModel = null;
+let shellPaneDebugModel = null;
 
-function shellDeviceStatusOf(connectionSeam, logModel) {
-  if (shellDeviceStatusModel !== null) return shellDeviceStatusModel;
-  shellDeviceStatusModel = createDeviceStatusModel({
+function shellPaneDebugOf(connectionSeam, logModel) {
+  if (shellPaneDebugModel !== null) return shellPaneDebugModel;
+  shellPaneDebugModel = createPaneDebugStatusModel({
     rpc: (action, params) => connectionSeam.rpc(action, params, {}),
-    getActiveSession: () => {
+    getSessions: () => {
       const snapshot = logModel.getSnapshot();
-      const activeId = snapshot !== null && typeof snapshot === 'object' ? snapshot.activeSessionId : null;
-      if (typeof activeId !== 'string' || activeId === '') return null;
-      const session = Array.isArray(snapshot.sessions)
-        ? snapshot.sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.id === activeId) ?? null
-        : null;
-      if (session === null) return null;
-      return {
-        id: session.id,
-        path: typeof session.path === 'string' ? session.path : '',
-        stableId: typeof session.stableId === 'string' ? session.stableId : '',
-      };
+      return snapshot !== null && typeof snapshot === 'object' && Array.isArray(snapshot.sessions)
+        ? snapshot.sessions
+        : [];
     },
   });
-  return shellDeviceStatusModel;
+  return shellPaneDebugModel;
 }
 
 /**
@@ -1057,19 +1054,48 @@ function SerialLogPanel(props) {
     : (shellTheme === null ? null : shellTheme.getSnapshot());
   const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
   const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
-  // 阶段 4：壳侧设备摘要。没有接缝就没有模型（DSH 形态不渲染）；模型只读小型设备投影。
-  const deviceStatusModel = shellSeam === null ? null : shellDeviceStatusOf(shellSeam, logModel);
-  const deviceStatusSnapshot = deviceStatusModel === null
+  // 按会话的调试提示。没有接缝就没有模型（DSH 形态不渲染）；模型只读小型设备投影。
+  const paneDebugModel = shellSeam === null ? null : shellPaneDebugOf(shellSeam, logModel);
+  const paneDebugSnapshot = paneDebugModel === null
     ? null
     : (useSync !== null
-      ? useSync(deviceStatusModel.subscribe, deviceStatusModel.getSnapshot)
-      : deviceStatusModel.getSnapshot());
-  // 摘要挂载即开始（打开时一次 + 2s 低频轮询），卸载即停；没有 useEffect 的测试宿主不启动。
+      ? useSync(paneDebugModel.subscribe, paneDebugModel.getSnapshot)
+      : paneDebugModel.getSnapshot());
+  // 跟着串口会话集合走：开/关 tab 或端点变化时重读一次（发现轮询每拍只读一次
+  // devices.list + 每设备一次 devices.state，有界但不再按设备签名跳读）。
+  const paneDebugSessionsKey = logSnapshot.sessions
+    .filter(session => session !== null && typeof session === 'object'
+      && session.transport === 'serial' && session.terminal !== true)
+    .map(session => `${session.id}\u0000${session.path}\u0000${session.stableId}`)
+    .join('\u0001');
   useEffectSafe(() => {
-    if (deviceStatusModel === null) return undefined;
-    deviceStatusModel.start();
-    return () => deviceStatusModel.stop();
-  }, [deviceStatusModel]);
+    if (paneDebugModel === null) return undefined;
+    paneDebugModel.start();
+    return () => paneDebugModel.stop();
+  }, [paneDebugModel]);
+  useEffectSafe(() => {
+    if (paneDebugModel === null) return undefined;
+    void paneDebugModel.refresh();
+    return undefined;
+  }, [paneDebugModel, paneDebugSessionsKey]);
+  // 窗口重新获得焦点时补读一次（只读发现轮询仅在有串口会话且文档可见时运行）。
+  useEffectSafe(() => {
+    if (paneDebugModel === null || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return undefined;
+    }
+    const onFocus = () => { void paneDebugModel.refresh(); };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [paneDebugModel]);
+  const paneDebugView = paneDebugModel === null || paneDebugSnapshot === null
+    ? null
+    : {
+      bySession: paneDebugSnapshot.bySession ?? {},
+      onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
+      onRefresh: () => { void paneDebugModel.refresh({ force: true }); },
+      // 展开/收起过程记录只是本地阅读动作：只改模型里的阅读键，不发任何 Host 请求。
+      onToggleRecord: (sessionId, key, open) => { paneDebugModel.toggleReadingRecord(sessionId, key, open); },
+    };
   // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
   const quittingModel = quittingSurface === null ? null : quittingSurface.model;
   const quittingSnapshot = useSync !== null && quittingModel !== null
@@ -1294,25 +1320,8 @@ function SerialLogPanel(props) {
           t,
           onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
         }),
-      // 阶段 4：紧凑设备状态摘要（选中会话区域上方；只读、可折叠，不占工作区网格）。
-      deviceStatusSnapshot === null
-        ? null
-        : h('div', {
-          key: 'sh-device-status-slot',
-          className: 'sh-device-status-slot',
-          'data-sh-device-summary': 'true',
-        }, renderDeviceStatusSummary(h, {
-          ...deviceStatusSnapshot,
-          // UI 只在 Host 的 recent 缺位时用当前会话日志兜底；来源不明的行标「来源未验证」。
-          feedback: lastDeviceFeedbackOf(logSnapshot.lines),
-          // 证据缺口用 Host 的账（不走客户端第二本账）：droppedLines 真丢、streamGapLines 连接丢帧。
-          droppedLines: Number.isFinite(logSnapshot.droppedLines) ? logSnapshot.droppedLines : 0,
-          streamGapLines: Number.isFinite(logSnapshot.streamGapLines) ? logSnapshot.streamGapLines : 0,
-        }, {
-          t,
-          onRefresh: () => { void deviceStatusModel.refresh({ forceState: true }); },
-          onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
-        })),
+      // 阶段 4 的顶部常驻设备摘要已移除：空间归还 `.dsl-split-area`。调试信息改由
+      // 每个 pane 自己的标题行/局部提示呈现（见 ui/terminal-view 的 paneDebug）。
       h('div', { className: workspaceClasses },
         // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
         // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
@@ -1354,7 +1363,7 @@ function SerialLogPanel(props) {
             logRefs: logRefs.current,
             cliRefs: cliRefs.current,
             composerRefs: composerRefs.current,
-          }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null),
+          }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null, paneDebugView),
       ),
     ),
     ),

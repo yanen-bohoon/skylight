@@ -1,5 +1,5 @@
 /**
- * 主机组合根：把 §4.4 的 39 个动作实际依赖的服务**真的造出来**（§2.1 L5）。
+ * 主机组合根：把 §4.4 的 41 个动作实际依赖的服务**真的造出来**（§2.1 L5）。
  *
  * 这一层只做三件事：解析目录、`new` 实例、把实例按动作面的名字交出去。**不写业务逻辑**，
  * 也不 import 旧的 `index.js`（那是 DSH 插件形态的装配，§8.3 会退役）——这里照它同样的
@@ -17,6 +17,8 @@ import { listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
+import { debugOpenOcdEnabled } from '../host/debug-gate.js';
+import { createDebugToolService } from '../host/debug-tool-service.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -203,6 +205,18 @@ export function createHostServices({
   // 仍然保留（DeviceService #syncSessions），两条路都到位。
   devices.attachSessionService(serial);
 
+  // ⑦ v2.0 五工具：唯一真实调试执行入口。默认关闭（三条门见 host/debug-gate.js）；
+  //    关闭时只是不建适配器/进程/计时器/监听的普通对象。v1.3 起旧 D1 sim.debug /
+  //    D4 debug.openocd 壳入口与专用服务已删除，五工具关闭时不再回退到旧入口。
+  const debugTools = createDebugToolService({
+    enabled: debugOpenOcdEnabled(env),
+    devices,
+    serial,
+    audit: hostAudit,
+    env,
+    now,
+  });
+
   return {
     sessions: serial,
     ssh,
@@ -213,10 +227,12 @@ export function createHostServices({
     flash,
     audit: hostAudit,
     devices,
+    debugTools,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {
       archive.stopPruneTimer?.();
+      await debugTools.dispose?.();
       devices.dispose?.();
       await serial.dispose();
     },

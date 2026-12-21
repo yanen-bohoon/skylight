@@ -13,6 +13,7 @@ import { ClearGlyph, CopyGlyph, FilterGlyph, PauseGlyph, PlayGlyph, RefreshGlyph
 import { CONNECTION_ERROR_INFO } from '../lib/error-copy.js';
 import { SSH_TERMINAL_CSS, connectionErrorInfo, copyLogText,
    copyStatusLabel, formatCount, formatRate, presenceStatusBits, renderLogViewport, sendErrorLabel } from './log-view.js';
+import { renderPaneDebugRecords, renderPaneDebugStatus } from './device-status.js';
 import { SshTerminalControls } from './terminal-input.js';
 import { createSshTerminalOptions, defaultLoadXterm, readSshTerminalTheme } from './terminal-runtime.js';
 import { activeSearchInput } from './ui-state.js';
@@ -336,6 +337,10 @@ export function renderTerminalPane({
   hidden = false,
   order = undefined,
   readOnly = false,
+  debug = null,
+  onOpenDebugEvidence = null,
+  onRefreshDebug = null,
+  onToggleDebugRecord = null,
 }) {
   const activate = () => {
     if (!active) logModel.activateSession(session.id);
@@ -426,6 +431,18 @@ export function renderTerminalPane({
     }, t('retry')),
   );
   const presenceBits = presenceStatusBits(t, session);
+  // 调试提示只认这个 pane 自己的会话视图（`debug.sessionId === session.id` 由模型按端点
+  // 匹配得出）；标题行的「调试中」与 4 类局部提示都从这里出，不读当前焦点。
+  const paneDebug = renderPaneDebugStatus(h, debug, {
+    t,
+    onOpenEvidence: onOpenDebugEvidence,
+    onRefresh: onRefreshDebug,
+  });
+  const paneDebugRecords = renderPaneDebugRecords(h, debug, {
+    t,
+    onOpenEvidence: onOpenDebugEvidence,
+    onToggleRecord: onToggleDebugRecord,
+  });
   // 三条流提示语义不同，各自常驻、可以同时出现（评审 B1/S1/S2）：
   //   断流（一帧都收不到）、丢行（收到帧但中间少了行）、永久丢失（Host 缓冲溢出）。
   // 都不做成会自己消失的 toast，也不按帧往日志里追加行。
@@ -820,6 +837,8 @@ export function renderTerminalPane({
     closeFailureNode,
     frozenNode,
     frozenUnshownNode,
+    // 调试提示与断线/缺口/冻结各自常驻，可以同时出现，不互相覆盖。
+    paneDebug.hint,
     errorNode,
     streamSilentNode,
     streamGapNode,
@@ -834,6 +853,8 @@ export function renderTerminalPane({
         'RX ', h('b', null, formatRate(session.bytesPerSecond))),
       h('span', { className: 'dsl-pane-metric' },
         h('b', null, formatCount(session.lineCount)), ' ', t('rowsUnit')),
+      // 调试中：只在所属 pane 的标题行出现（不是新的常驻栏）。
+      paneDebug.chip,
       // The xterm view follows output by itself and renders no hex, so both
       // toggles only make sense for the log-list panes. Rendering them on an SSH
       // pane would be a control that cannot do anything.
@@ -924,6 +945,9 @@ export function renderTerminalPane({
     ),
     terminalView !== null
       ? terminalView
+      : paneDebugRecords,
+    terminalView !== null
+      ? null
       : renderLogViewport({ t, logModel, session, emptyNode, children: cliNode, logRefs }),
     composerNode,
   );

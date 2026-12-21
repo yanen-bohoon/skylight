@@ -34,7 +34,7 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 | `host/actions.js` | L4 | L0–L3 | 动作分发：`动作名 → 服务方法`，每个动作自己的参数解析与错误包装。登记表按族按下标取 `protocol.js` 的名字，一个字都不重写 |
 | `host/operation-registry.js` | L4 | 无 | 操作登记表：请求号 → 进行中/已知终态、统一期限与取消信号、`abortable`/`finish` 两类收尾策略。只做生命周期，不 import 服务 |
 | `host/host-server.js` | L4 | L0–L3 | HTTP/WS 挂载：`/health` `/rpc` `/events` `/mcp`，并把 `stream.js` / `ssh-terminal-stream.js` 挂到主机自己的服务器上 |
-| `host/mcp-face.js` | L4 | L0 | 12 个工具的 schema、参数校验、`工具名 → 动作名` 映射、MCP 结果形状。主机与代理都 import 它，所以它不许 import 任何服务（工具面不认识会话）；只依赖 L0（含 `flash-parameters`、`project-scope`、`serial-event`） |
+| `host/mcp-face.js` | L4 | L0 | 17 个工具（12 既有 + v2.0 五工具）的 schema、参数校验、`工具名 → 动作名` 映射、MCP 结果形状。主机与代理都 import 它，所以它不许 import 任何服务（工具面不认识会话）；只依赖 L0（含 `flash-parameters`、`project-scope`、`serial-event`） |
 | `host/host-audit.js` | L3 | L0–L1 | 主机级审计文档 `host-audit.json`（打开/关闭/改名/agent 写入/烧录/退出主机 + 守卫命中），环形保留 2000 条。SSH 域审计仍归 `ssh-audit.json`，两者不重叠 |
 | `host/client-registry.js` | L4 | L0（外加登记过的 `app/announce.mjs` 一条） | 令牌 → 作用域的绑定表：`register` 发项目级令牌、`scopeOf(token)` 解析权威作用域、`revoke`。不 import 任何服务，只回答"这把令牌能看哪个项目" |
 
@@ -168,7 +168,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 1. 驱动文件放 `host/drivers/<name>.js`：文件内 `defineCapability(...)`，再 `defineDriver(...)`。驱动特有的安全检查（芯片/寄存器/命令词表）写在 `handler` 里，公共层不解析它们。
 2. 在 `host/driver-catalog.js` 的 `DRIVERS` 里加一行——这是驱动目录之外**唯一**因新增同类驱动而改的公共文件。
 3. 能力拥有公开动作时：动作名仍只从 `host/protocol.js` 取（G4）；在 `host/actions.js` 对应族加一行 `capabilityRow(ACTION_NAMES.<族>[i])`，不写参数表与处理器。
-4. MCP 默认不新增工具。显式 `mcp: { tool }` 只能引用 `host/mcp-face.js` 的 `TOOL_ACTIONS` 里已存在、且原本就映射到同一个动作的工具；12 个工具与描述预算守卫不变。
+4. MCP 默认不新增工具。显式 `mcp: { tool }` 只能引用 `host/mcp-face.js` 的 `TOOL_ACTIONS` 里已存在、且原本就映射到同一个动作的工具；17 个工具与描述预算守卫不变；v2.0 五工具走独立 `debug.*` 动作表，不占 41 个公开动作。
 5. `front: { action }` 只是只读映射，声明前端经哪个冻结动作调这个能力（例如 `client-src/lib/transport.js` 的 `PORT_LIST_ACTION`）；不改 UI，也不从 Host 侧 import `client-src/`。
 6. 测试：契约负例放 `test/driver-contract.test.mjs`，行为差分放 `test/ports-differential.test.mjs`（迁移样例）。
 
@@ -211,7 +211,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 
 ### MCP 显式项目（K3）
 
-MCP 面**不推导默认项目**：12 个工具的 `inputSchema` 都由 `withProject` 把必填 `project` 放第一位（复用 L0 `projectKeyProblem`：trim 1..512、拒绝 `__proto__`/`constructor`/`prototype`、不做路径规范化）；工具不暴露 `projectKey`/`agent`/`scope`，`rpcRequest` 把 `project` 映射为 `params.projectKey` 并剥掉身份字段。Host 不把客户端自报的 `projectKey` 当授权：`/client/register` 的 `kind:'mcp'` 必须带合法项目（否则 400 `session/validation-failed`），`/rpc` 与 `/mcp` 的 `mcp` 调用必须是项目级令牌（`scope.level === 'project'`）且 `params.projectKey` 提示与令牌绑定逐字一致，否则 `session/scope-required`。Proxy 从工具参数取 `project`，用 root token 按项目调 `/client/register` 换项目级令牌（按 URL+项目缓存、in-flight 去重、LRU 32、401/重启清空重注册一次），root token 绝不用于 `/rpc`；可选 `--allow-project` / `SKYLIGHT_ALLOWED_PROJECTS`（旧名 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 兼容回退）逐字白名单。`uncategorized` 仅作 shell/CLI 等非 MCP 入口的兼容默认保留。
+MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withProject` 把必填 `project` 放第一位（复用 L0 `projectKeyProblem`：trim 1..512、拒绝 `__proto__`/`constructor`/`prototype`、不做路径规范化）；工具不暴露 `projectKey`/`agent`/`scope`，`rpcRequest` 把 `project` 映射为 `params.projectKey` 并剥掉身份字段。Host 不把客户端自报的 `projectKey` 当授权：`/client/register` 的 `kind:'mcp'` 必须带合法项目（否则 400 `session/validation-failed`），`/rpc` 与 `/mcp` 的 `mcp` 调用必须是项目级令牌（`scope.level === 'project'`）且 `params.projectKey` 提示与令牌绑定逐字一致，否则 `session/scope-required`。Proxy 从工具参数取 `project`，用 root token 按项目调 `/client/register` 换项目级令牌（按 URL+项目缓存、in-flight 去重、LRU 32、401/重启清空重注册一次），root token 绝不用于 `/rpc`；可选 `--allow-project` / `SKYLIGHT_ALLOWED_PROJECTS`（旧名 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 兼容回退）逐字白名单。`uncategorized` 仅作 shell/CLI 等非 MCP 入口的兼容默认保留。
 
 ### 新增一个 SSH 失败码
 
@@ -269,6 +269,8 @@ MCP 面**不推导默认项目**：12 个工具的 `inputSchema` 都由 `withPro
 3. 新增的跨半引用走的是两条通道之一吗？
 4. 新增的错误码进 Client 的错误表了吗？
 5. 这是不是"第三种 X"？现有代码里有没有一张谓词表要跟着改？有的话，先抽扩展点再新增。
+
+**人机分工（v1.3 起与上面五问一起答）**：逐项写明操作由谁发起、人需要看什么、人工操作的具体便利、与 Agent 同时操作时如何避免冲突。串口/SSH 这类直接输入可保留人工入口；需要持续掌控设备执行状态的调试由 Agent 执行，人只观测并通过对话调整。
 
 ### 什么时候该拆一个文件
 

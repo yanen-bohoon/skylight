@@ -1,0 +1,11 @@
+openocd_processes=0
+PORTS=COM19
+
+Status Name                       DeviceID                                     
+------ ----                       --------                                     
+OK     USB JTAG/serial debug unit USB\VID_303A&PID_1001&MI_02\7&2A87C208&0&0002
+OK     USB Composite Device       USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C      
+OK     USB 串行设备 (COM19)           USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000
+
+
+

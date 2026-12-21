@@ -26,6 +26,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOOL_NAMES = [
   'serial_status', 'serial_list', 'serial_open', 'serial_write', 'serial_read', 'serial_close',
   'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait', 'serial_raw_read',
+  'debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment',
 ];
 
 const TOOL_ACTIONS = {
@@ -41,6 +42,11 @@ const TOOL_ACTIONS = {
   serial_flash: protocol.ACTION_NAMES.SERIAL[4], // serial.flash
   serial_wait: protocol.ACTION_NAMES.SERIAL[5], // serial.wait
   serial_raw_read: protocol.ACTION_NAMES.SERIAL[6], // serial.raw.read
+  debug_session: 'debug.session',
+  debug_inspect: 'debug.inspect',
+  debug_control: 'debug.control',
+  debug_trace: 'debug.trace',
+  debug_experiment: 'debug.experiment',
 };
 
 /** §4.7 表 1–9 加 v3 的 serial_flash / serial_wait；所有工具显式 `project` 排第一。 */
@@ -60,6 +66,24 @@ const TOOL_PARAMETERS = {
   ],
   serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs'],
   serial_raw_read: ['project', 'sessionId', 'byteOffset', 'maxBytes', 'mode'],
+  debug_session: [
+    'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
+    'sessionId', 'generation', 'refresh', 'onClose', 'reason',
+  ],
+  debug_inspect: ['project', 'action', 'snapshotId', 'sessionId', 'generation', 'live', 'grantRef', 'items'],
+  debug_control: [
+    'project', 'action', 'requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include',
+    'resume', 'grantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'planId', 'address',
+    'length', 'width', 'kind', 'type', 'resetType', 'level', 'access', 'handle',
+  ],
+  debug_trace: [
+    'project', 'action', 'requestId', 'grantRef', 'sessionId', 'generation', 'source', 'streamRef', 'filter',
+    'durationMs', 'maxEvents', 'intervalMs', 'traceId', 'after', 'limit',
+  ],
+  debug_experiment: [
+    'project', 'action', 'requestId', 'sessionId', 'generation', 'planId', 'experimentId', 'trigger',
+    'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef',
+  ],
 };
 
 const REQUIRED = {
@@ -75,21 +99,26 @@ const REQUIRED = {
   serial_flash: ['project', 'action'],
   serial_wait: ['project'],
   serial_raw_read: ['project', 'sessionId'],
+  debug_session: ['project', 'action'],
+  debug_inspect: ['project', 'action', 'items'],
+  debug_control: ['project', 'action'],
+  debug_trace: ['project', 'action'],
+  debug_experiment: ['project', 'action'],
 };
 
 const PROJECT = 'proj-A';
 
 const byName = () => new Map(face.TOOLS.map((tool) => [tool.name, tool]));
 
-test('tools: exactly 12 names in v3 order', () => {
-  assert.equal(face.TOOLS.length, 12);
+test('tools: exactly 17 names in v3 + v2.0 debug order', () => {
+  assert.equal(face.TOOLS.length, 17);
   assert.deepEqual(face.TOOLS.map((tool) => tool.name), TOOL_NAMES);
   assert.deepEqual([...face.TOOL_NAMES], TOOL_NAMES);
   assert.ok(Object.isFrozen(face.TOOLS));
   for (const tool of face.TOOLS) assert.equal(tool.inputSchema.type, 'object');
 });
 
-test('tools: required arrays and enums are identical to the frozen contract for all 12', () => {
+test('tools: required arrays and enums are identical to the frozen contract for all 17', () => {
   const tools = byName();
   for (const name of TOOL_NAMES) {
     const tool = tools.get(name);
@@ -98,7 +127,7 @@ test('tools: required arrays and enums are identical to the frozen contract for 
     for (const [key, property] of Object.entries(tool.inputSchema.properties)) {
       assert.equal(typeof property.type, 'string', `${name}.${key} must declare a type`);
     }
-    // 显式 project 必须是属性与 required 的第一项，所有 12 个工具一致。
+    // 显式 project 必须是属性与 required 的第一项，所有 17 个工具一致。
     assert.equal(Object.keys(tool.inputSchema.properties)[0], 'project', `${name} project must be first property`);
     assert.equal(tool.inputSchema.required[0], 'project', `${name} project must be first required`);
   }
@@ -119,6 +148,8 @@ test('tools: required arrays and enums are identical to the frozen contract for 
   assert.deepEqual(enums, [
     'serial_open.dataBits', 'serial_open.stopBits', 'serial_open.parity',
     'serial_read.include', 'serial_flash.action', 'serial_wait.event', 'serial_raw_read.mode',
+    'debug_session.action', 'debug_inspect.action', 'debug_control.action', 'debug_trace.action',
+    'debug_experiment.action',
   ]);
 });
 
@@ -130,9 +161,24 @@ test('schema: withProject puts project first without mutating the source schema'
   assert.deepEqual(Object.keys(base.properties), ['a'], 'withProject must not mutate its input');
   assert.deepEqual(base.required, ['a']);
 
-  // serial_flash 的 schema 就是 withProject(FLASH_PARAMETERS)：共享的 L0 表本身不被改动。
+  // serial_flash 的 schema 来自 withProject(FLASH_PARAMETERS)，但参数级 description 在
+  // 导出时被剥掉以守住 12 KB；参数名/类型/必填/枚举仍逐项相等，共享的 L0 表本身不被改动。
   const flash = byName().get('serial_flash');
-  assert.deepEqual(flash.inputSchema, face.withProject(FLASH_PARAMETERS));
+  const expectedFlash = face.withProject(FLASH_PARAMETERS);
+  assert.deepEqual(Object.keys(flash.inputSchema.properties), Object.keys(expectedFlash.properties));
+  assert.deepEqual(flash.inputSchema.required, expectedFlash.required);
+  for (const [key, property] of Object.entries(expectedFlash.properties)) {
+    const actual = flash.inputSchema.properties[key];
+    assert.equal(actual.type, property.type, key);
+    assert.deepEqual(actual.enum, property.enum, key);
+    assert.equal(actual.default, property.default, key);
+    assert.equal(actual.minimum, property.minimum, key);
+  }
+  assert.deepEqual(
+    Object.keys(FLASH_PARAMETERS.properties),
+    Object.keys(expectedFlash.properties).filter((key) => key !== 'project'),
+    'FLASH_PARAMETERS 未被改写',
+  );
   assert.equal(flash.inputSchema.additionalProperties, false);
   assert.ok(!Object.hasOwn(FLASH_PARAMETERS.properties, 'project'), 'FLASH_PARAMETERS 保持 L0 原样');
   assert.deepEqual(FLASH_PARAMETERS.required, ['action']);
@@ -451,13 +497,24 @@ test('map: each tool maps to the frozen host action', () => {
     serial_flash: 'serial.flash',
     serial_wait: 'serial.wait',
     serial_raw_read: 'serial.raw.read',
+    debug_session: 'debug.session',
+    debug_inspect: 'debug.inspect',
+    debug_control: 'debug.control',
+    debug_trace: 'debug.trace',
+    debug_experiment: 'debug.experiment',
   };
   assert.deepEqual({ ...face.TOOL_ACTIONS }, expected);
   assert.deepEqual({ ...TOOL_ACTIONS }, expected);
   assert.deepEqual(Object.keys(face.TOOL_ACTIONS), TOOL_NAMES);
-  // G4：每个动作名都来自 host/protocol.js 的常量表，这里不存在第二份字面量。
+  // 既有 12 个动作名来自 host/protocol.js；五个 debug 动作是 v2.0 独立的 debug.* 表，
+  // 不占 41 个公开动作，也不存在第六个万能入口。
   for (const [name, action] of Object.entries(face.TOOL_ACTIONS)) {
-    assert.ok(protocol.ACTION_LIST.includes(action), `${name} → ${action} is not a frozen action`);
+    if (name.startsWith('debug_')) {
+      assert.match(action, /^debug\./);
+      assert.equal(protocol.ACTION_LIST.includes(action), false, `${name} 不得挤进 41 个公开动作`);
+    } else {
+      assert.ok(protocol.ACTION_LIST.includes(action), `${name} → ${action} is not a frozen action`);
+    }
   }
   assert.equal(face.TOOL_ACTIONS.serial_flash, protocol.ACTION_NAMES.SERIAL[4]);
   assert.equal(face.TOOL_ACTIONS.serial_wait, protocol.ACTION_NAMES.SERIAL[5]);
@@ -508,8 +565,8 @@ test('errors: host-launch-failed never leaks to /rpc and host/start-failed never
 });
 
 test('tools: serial_flash / serial_wait / serial_raw_read are the v3 additions in order', () => {
-  assert.equal(face.TOOLS.length, 12, 'MCP 面 12 个工具（9 旧 + serial_flash + serial_wait + serial_raw_read）');
-  assert.equal(face.TOOL_NAMES.length, 12);
+  assert.equal(face.TOOLS.length, 17, 'MCP 面 17 个工具（12 旧 + v2.0 五工具）');
+  assert.equal(face.TOOL_NAMES.length, 17);
   assert.deepEqual([...face.TOOL_NAMES], TOOL_NAMES, '顺序：9 旧工具后追加 serial_flash、serial_wait，第二批追加 serial_raw_read');
 
   // ① 名字层面：唯一的烧录形态工具是 serial_flash；唯一的原始字节导出工具是 serial_raw_read。
@@ -541,7 +598,8 @@ test('tools: serial_flash / serial_wait / serial_raw_read are the v3 additions i
   assert.deepEqual({ ...face.TOOL_ACTIONS }, TOOL_ACTIONS);
 
   // ③ 参数层面：烧录字段只出现在 serial_flash；参数 schema 不带内联原始字节字段。
-  const flashFieldNames = ['action', 'portPath', 'firmwarePath', 'offset', 'expectedChip'];
+  // `action` 是所有工具共有的动作词，不算烧录专属字段；这里只查烧录独有的四个。
+  const flashFieldNames = ['portPath', 'firmwarePath', 'offset', 'expectedChip'];
   for (const tool of face.TOOLS) {
     for (const field of flashFieldNames) {
       const shouldHave = tool.name === 'serial_flash';

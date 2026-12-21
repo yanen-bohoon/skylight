@@ -696,52 +696,125 @@ window.__ModuleLoader__.load({
       presenceAbsenceMinutes: '{minutes} 分钟',
       presenceOfflineExpected: '设备离线（预期）',
       deviceOfflineEvent: '设备离线，等待重新出现',
-      // 阶段 4：一板一页紧凑摘要（只读设备投影）。
-      deviceStatusHeading: '设备状态',
-      deviceStatusLoading: '正在读取设备投影…',
-      deviceStatusUnavailable: '设备页未接入（Host 未提供设备投影）',
-      deviceStatusEmpty: '未发现设备',
-      deviceUnknown: '未知',
-      deviceBindingUnknown: '绑定：未提供',
-      deviceBindingConfirmed: '已确认',
-      deviceBindingCandidate: '候选',
-      deviceBindingAmbiguous: '歧义',
-      deviceBindingOffline: '离线',
-      deviceStateNoProbe: '无探针',
-      deviceStateProbeOnly: '仅探针',
-      deviceStateRunning: '真实运行',
-      deviceStatePaused: '已暂停',
-      deviceStateDisconnected: '断线',
-      deviceStateUnknown: '状态未知（轴不足/已过期）',
-      deviceStateConflict: '状态轴不一致',
-      deviceOnlineEvidence: '在线证据',
-      deviceOperator: '操作者',
-      deviceCurrentAction: '当前动作',
-      devicePhase: '阶段',
-      deviceProgress: '进度',
-      deviceWaitingReason: '等待原因',
-      deviceNotProvidedBatch2: '未提供（批次 2）',
-      deviceRecentFeedback: '最近设备反馈',
-      deviceNoFeedback: '尚未观测到设备输出（不代表设备无输出）',
-      deviceFeedbackUnknownSource: '来源未验证',
-      deviceVerification: '最近验证',
-      deviceUnverified: '未验证（Host 无验证记录）',
-      deviceRecentException: '最近异常',
-      deviceNoException: '本会话未观测到异常（不代表设备无故障）',
-      deviceEvidenceGap: '证据缺口',
-      deviceExternal: '外部编译 / IDE / 仪器',
-      deviceNotIntegrated: '未接入',
+      // 阶段 4：按会话的调试提示（顶部常驻设备摘要已移除，信息归所属 pane）。
+      debugActive: '调试中',
+      debugHintWaitingTitle: '调试等待',
+      debugHintWaitingBody: '等待调试目标/命令进入可判定状态；只影响本会话。',
+      debugHintBreakpointTitle: 'CPU0 暂停（命中断点/观察点）',
+      debugHintBreakpointBody: '目标停在停止点；恢复运行后提示自动收起。',
+      debugHintResumeFailedTitle: '恢复运行失败',
+      debugHintResumeFailedBody: 'Host 未确认目标已恢复；请检查调试会话与目标状态。',
+      debugHintUnknownTitle: '调试状态未知',
+      debugHintUnknownBody: 'Host 未提供可判定的 CPU 状态，按未知如实标注，不猜测。',
+      debugHintStoppingTitle: '停止中',
+      debugHintStoppingBody: '已请求停止，等待 Host 清理确认；确认前不显示停止完成。',
+      debugHintCleanupFailedTitle: '清理未确认',
+      debugHintCleanupFailedBody: 'Host 未确认清理完成；不显示停止完成，也不擅自恢复。',
+      debugHintRestoreUnverifiedTitle: '恢复未确认',
+      debugHintRestoreUnverifiedBody: 'Host 未确认目标恢复；不显示停止完成，也不擅自恢复。',
+      debugRecordsTitle: '过程记录',
+      debugRecordActive: '调试操作',
+      debugRecordStopping: '停止中',
+      debugRecordCleanupComplete: '清理完成',
+      debugRecordCleanupFailed: '清理未确认',
+      debugRecordRestoreUnverified: '恢复未确认',
+      debugRecordStopUnknown: '停止状态未知',
+      debugRecordExpired: '已过期',
+      debugRecordStale: '已失效',
+      debugSceneOperation: '操作号',
+      debugSceneSession: '调试会话',
+      debugSceneGeneration: '代次',
+      debugSceneAction: '动作',
+      debugScenePhase: '阶段',
+      debugSceneTime: '时间',
+      debugSceneCore: '核',
+      debugSceneStop: '停止原因',
+      debugSceneStopId: '停止编号',
+      debugSceneStopState: '停止/清理状态',
+      debugSceneCleanup: '清理结果',
+      debugSceneCompleteness: '完整性',
+      debugSceneRestore: '恢复结果',
+      debugSceneSource: '来源',
+      debugSceneBeforeAfter: '前后状态',
+      debugSceneEvidence: '证据引用',
+      debugSceneError: '错误',
+      debugSceneWarning: '告警',
+      debugSceneSourceContext: '源码位置及上下文',
+      debugSceneVariables: '已采变量与插桩值',
+      debugSceneRegisters: '硬件寄存器原值与位域',
+      debugSceneBitfields: '寄存器位域',
+      debugSceneReverify: '复验',
+      debugSceneReverifyCondition: '条件',
+      debugSceneReverifyResult: '结果',
+      debugSceneReverifyAnomaly: '异常',
+      debugSceneReverifyEvidence: '相关现场',
+      debugSceneNotProvided: '未提供',
+      debugSceneExpired: '已过期，无法回看',
+      debugSceneEvicted: '已淘汰，无法回看',
+      debugGapSource: '未采集：窗口只读通道不提供源码位置及上下文（快照未含 DWARF/行表）。',
+      debugGapSourceUnmatched: '无法匹配：未提供快照或证据引用；窗口只读通道不提供源码位置。',
+      debugGapNoSnapshot: '未采集：本操作没有快照。',
+      debugGapVariables: '未提供：Host 未返回该快照摘要（旧 Host 或非 capture 操作）；仍可用 MCP debug_inspect.read 读取变量与插桩值。',
+      debugGapRegisters: '未提供：Host 未返回该快照摘要（旧 Host 或非 capture 操作）；仍可用 MCP debug_inspect.read 读取寄存器原值。',
+      debugGapBitfields: '未提供：Host 未提供寄存器位域定义，无法验证位域。',
+      debugGapStopReason: '未提供：只读反馈不含停止原因。',
+      debugGapReverifyCondition: '未提供：只读反馈不含复验条件/触发配置。',
+      debugGapReverifyResult: '未提供：只读反馈不含判定结果（verdict/pass/计数）',
+      debugGapReverifyAnomaly: '未提供：只读反馈不含异常样本/异常计数。',
+      debugGapReverifyEvidence: '未提供：只读反馈不含相关现场引用。',
+      debugSceneSnapshot: '快照摘要',
+      debugSceneSourcePc: 'PC',
+      debugSceneSourceSymbol: '最近符号',
+      debugSceneSourceLine: '行号/上下文',
+      debugSceneSourceLineGap: '未采集：Host 仅解析 ELF 符号表，不含 DWARF/行表，无法给出源码行号/上下文。',
+      debugSceneSourcePcGap: '未采集：本快照未包含 pc 寄存器。',
+      debugSceneSourceSymbolGap: '未采集：Host 无法从 ELF 符号表定位 PC 附近的符号。',
+      debugSceneVariablesEmpty: '未采集：本次 capture 未包含变量。',
+      debugSceneTasks: '任务/TCB 指针',
+      debugSceneTasksEmpty: '未采集：本次 capture 未包含任务。',
+      debugSceneRegistersEmpty: '未采集：本次 capture 未包含寄存器。',
+      debugSceneMemory: '内存小切片',
+      debugSceneMemoryEmpty: '未采集：本次 capture 未包含内存切片。',
+      debugSceneStack: '栈字',
+      debugSceneStopReasonUnmatched: '未匹配：Host 停止事件里没有该 stopId。',
+      debugSceneSnapshotMismatch: '无法匹配：快照与会话/代次作用域不一致。',
+      debugSceneSnapshotUnavailable: '未提供：Host 未返回该快照摘要（旧 Host 或非 capture 操作）；仍可用 MCP debug_inspect.read 读取。',
+      debugSceneExcerptOmitted: '摘要超预算未附带（本次响应的 16 KiB 摘要预算已用完，旧操作只保留元数据）；可用 MCP debug_inspect.read 按 snapshotId 读取完整正文。',
+      debugSceneVariablesTruncated: '集合截断：共 {total} 个变量，仅显示前 {shown} 个。',
+      debugSceneRegistersTruncated: '集合截断：共 {total} 个寄存器，仅显示前 {shown} 个。',
+      debugSceneTasksTruncated: '集合截断：共 {total} 个任务，仅显示前 {shown} 个。',
+      debugSceneMissingTruncated: '集合截断：共 {total} 项缺失，仅显示前 {shown} 项。',
+      debugSceneValidityUnknown: '无法确认快照是否仍有效，正文已隐藏。',
+      debugSceneOpsTruncated: '窗口已收录 {returned} 条，共 {total} 条。',
+      debugSceneExperimentState: '状态',
+      debugSceneExperimentVerdict: '判定',
+      debugSceneExperimentCounts: '计数',
+      debugSceneExperimentAbnormal: '异常样本',
+      debugSceneExperimentNone: '无',
+      debugSceneExperimentUnavailable: '未提供：Host 未返回该实验摘要。',
+      debugSceneExperimentEvicted: '已淘汰：实验摘要已不在 Host。',
+      debugSceneExperimentMismatch: '无法匹配：实验与会话/代次作用域不一致。',
+      debugSceneExperimentRunning: '进行中：Host 尚无判定结果。',
+      debugSceneNotCapturedShort: '未采集',
+      debugSceneSymbolNearestOnly: '（最近符号，不包含 PC）',
+      debugSceneValueFirst8: '仅前 8 字节',
+      debugSceneTruncated: '截断',
+      debugCleanupStopping: '清理中（Host 尚未确认完成）',
+      debugCleanupComplete: '清理完成（Host phase=succeeded；逐项清理明细未提供）',
+      debugCleanupFailed: '清理未确认（Host phase=failed）',
+      debugCleanupRestoreUnverified: '清理完成，但恢复未确认（Host phase=succeeded）',
+      debugCleanupUnknown: '清理状态未知（未收到 Host 确认）',
       deviceStaleSuffix: '（已失效）',
-      deviceLastObserved: '最后观测',
       deviceEvidence: '证据',
       deviceEvidenceMissing: '无法定位到原始片段（证据引用未提供）',
       deviceOpenInLog: '在日志中打开',
       deviceOpenInHistory: '在历史中打开',
-      deviceCapturedAt: 'Host 设备投影',
-      deviceExpandAxes: '展开六轴原值与证据',
-      deviceCandidates: '候选端点',
+      deviceFeedbackExpired: '已过期',
+      deviceFeedbackObservedAt: '观测时间',
+      deviceFeedbackSnapshot: '快照',
+      deviceFeedbackOperation: '操作',
+      deviceFeedbackFullResult: 'text',
       deviceRefresh: '刷新设备投影',
-      deviceFixtureTag: '夹具模拟，不是实机结果',
       presenceReconnecting: '正在重连',
       presenceLastSeen: '最后在线 {time}',
       presenceLastSeenUnknown: '最后在线时间未知',
@@ -1337,52 +1410,125 @@ window.__ModuleLoader__.load({
       presenceAbsenceMinutes: '{minutes} min',
       presenceOfflineExpected: 'Device offline (expected)',
       deviceOfflineEvent: 'Device offline; waiting for it to reappear',
-      // Phase 4: compact one-board summary (read-only device projection).
-      deviceStatusHeading: 'Device status',
-      deviceStatusLoading: 'Reading the device projection…',
-      deviceStatusUnavailable: 'Device page not integrated (host provides no device projection)',
-      deviceStatusEmpty: 'No devices discovered',
-      deviceUnknown: 'Unknown',
-      deviceBindingUnknown: 'Binding: not provided',
-      deviceBindingConfirmed: 'Confirmed',
-      deviceBindingCandidate: 'Candidate',
-      deviceBindingAmbiguous: 'Ambiguous',
-      deviceBindingOffline: 'Offline',
-      deviceStateNoProbe: 'No probe',
-      deviceStateProbeOnly: 'Probe only',
-      deviceStateRunning: 'Running',
-      deviceStatePaused: 'Paused',
-      deviceStateDisconnected: 'Disconnected',
-      deviceStateUnknown: 'Status unknown (insufficient or stale axes)',
-      deviceStateConflict: 'State axes disagree',
-      deviceOnlineEvidence: 'Online evidence',
-      deviceOperator: 'Operator',
-      deviceCurrentAction: 'Current action',
-      devicePhase: 'Phase',
-      deviceProgress: 'Progress',
-      deviceWaitingReason: 'Waiting reason',
-      deviceNotProvidedBatch2: 'Not provided (batch 2)',
-      deviceRecentFeedback: 'Latest device output',
-      deviceNoFeedback: 'No device output observed yet (not proof of silence)',
-      deviceFeedbackUnknownSource: 'Source unverified',
-      deviceVerification: 'Latest verification',
-      deviceUnverified: 'Unverified (no host verification record)',
-      deviceRecentException: 'Latest exception',
-      deviceNoException: 'No exception observed in this session (not proof of health)',
-      deviceEvidenceGap: 'Evidence gap',
-      deviceExternal: 'External compile / IDE / instruments',
-      deviceNotIntegrated: 'Not integrated',
+      // Phase 4: per-session debug hints (the persistent top device summary is gone).
+      debugActive: 'Debugging',
+      debugHintWaitingTitle: 'Debug waiting',
+      debugHintWaitingBody: 'Waiting for the debug target/command to reach a decidable state; this pane only.',
+      debugHintBreakpointTitle: 'CPU0 paused (breakpoint/watchpoint hit)',
+      debugHintBreakpointBody: 'The target is stopped; this hint clears after it resumes.',
+      debugHintResumeFailedTitle: 'Resume failed',
+      debugHintResumeFailedBody: 'The host did not confirm the target resumed; check the debug session and target state.',
+      debugHintUnknownTitle: 'Debug state unknown',
+      debugHintUnknownBody: 'The host provided no decidable CPU state; shown as unknown rather than guessed.',
+      debugHintStoppingTitle: 'Stopping',
+      debugHintStoppingBody: 'Stop requested; waiting for the host to confirm cleanup. Stop is not reported complete before confirmation.',
+      debugHintCleanupFailedTitle: 'Cleanup unconfirmed',
+      debugHintCleanupFailedBody: 'The host did not confirm cleanup; stop is not reported complete and nothing is auto-resumed.',
+      debugHintRestoreUnverifiedTitle: 'Restore unconfirmed',
+      debugHintRestoreUnverifiedBody: 'The host did not confirm the target resumed; stop is not reported complete and nothing is auto-resumed.',
+      debugRecordsTitle: 'Process record',
+      debugRecordActive: 'Debug action',
+      debugRecordStopping: 'Stopping',
+      debugRecordCleanupComplete: 'Cleanup complete',
+      debugRecordCleanupFailed: 'Cleanup unconfirmed',
+      debugRecordRestoreUnverified: 'Restore unconfirmed',
+      debugRecordStopUnknown: 'Stop state unknown',
+      debugRecordExpired: 'Expired',
+      debugRecordStale: 'Stale',
+      debugSceneOperation: 'Operation',
+      debugSceneSession: 'Debug session',
+      debugSceneGeneration: 'Generation',
+      debugSceneAction: 'Action',
+      debugScenePhase: 'Phase',
+      debugSceneTime: 'Time',
+      debugSceneCore: 'Core',
+      debugSceneStop: 'Stop reason',
+      debugSceneStopId: 'Stop ID',
+      debugSceneStopState: 'Stop/cleanup state',
+      debugSceneCleanup: 'Cleanup result',
+      debugSceneCompleteness: 'Completeness',
+      debugSceneRestore: 'Restore result',
+      debugSceneSource: 'Source',
+      debugSceneBeforeAfter: 'Before/after',
+      debugSceneEvidence: 'Evidence ref',
+      debugSceneError: 'Error',
+      debugSceneWarning: 'Warning',
+      debugSceneSourceContext: 'Source location and context',
+      debugSceneVariables: 'Captured variables and instrumentation values',
+      debugSceneRegisters: 'Raw hardware registers and bitfields',
+      debugSceneBitfields: 'Register bitfields',
+      debugSceneReverify: 'Re-verification',
+      debugSceneReverifyCondition: 'Condition',
+      debugSceneReverifyResult: 'Result',
+      debugSceneReverifyAnomaly: 'Anomaly',
+      debugSceneReverifyEvidence: 'Related scene',
+      debugSceneNotProvided: 'Not provided',
+      debugSceneExpired: 'Expired; cannot review',
+      debugSceneEvicted: 'Evicted; cannot review',
+      debugGapSource: 'Not captured: the window read channel does not provide source locations/context (the snapshot has no DWARF/line table).',
+      debugGapSourceUnmatched: 'Cannot match: no snapshot or evidence reference was provided; the window read channel does not provide source locations.',
+      debugGapNoSnapshot: 'Not captured: this operation has no snapshot.',
+      debugGapVariables: 'Not provided: the Host returned no excerpt for this snapshot (older Host or a non-capture operation); MCP debug_inspect.read can still read variables and instrumentation values.',
+      debugGapRegisters: 'Not provided: the Host returned no excerpt for this snapshot (older Host or a non-capture operation); MCP debug_inspect.read can still read raw registers.',
+      debugGapBitfields: 'Not provided: the Host provides no register bitfield definitions, so bitfields cannot be verified.',
+      debugGapStopReason: 'Not provided: the read-only feedback has no stop reason.',
+      debugGapReverifyCondition: 'Not provided: the read-only feedback has no re-verification condition/trigger configuration.',
+      debugGapReverifyResult: 'Not provided: the read-only feedback has no verdict/pass/counts',
+      debugGapReverifyAnomaly: 'Not provided: the read-only feedback has no anomalous samples/counts.',
+      debugGapReverifyEvidence: 'Not provided: the read-only feedback has no related scene reference.',
+      debugSceneSnapshot: 'Snapshot excerpt',
+      debugSceneSourcePc: 'PC',
+      debugSceneSourceSymbol: 'Nearest symbol',
+      debugSceneSourceLine: 'Line/context',
+      debugSceneSourceLineGap: 'Not captured: the Host only parses the ELF symbol table (no DWARF/line table), so source line/context is unavailable.',
+      debugSceneSourcePcGap: 'Not captured: this snapshot did not include the pc register.',
+      debugSceneSourceSymbolGap: 'Not captured: the Host cannot resolve a symbol near PC from the ELF symbol table.',
+      debugSceneVariablesEmpty: 'Not captured: this capture did not include variables.',
+      debugSceneTasks: 'Tasks/TCB pointer',
+      debugSceneTasksEmpty: 'Not captured: this capture did not include tasks.',
+      debugSceneRegistersEmpty: 'Not captured: this capture did not include registers.',
+      debugSceneMemory: 'Memory slice',
+      debugSceneMemoryEmpty: 'Not captured: this capture did not include memory slices.',
+      debugSceneStack: 'Stack words',
+      debugSceneStopReasonUnmatched: 'Not matched: the Host stop events contain no such stopId.',
+      debugSceneSnapshotMismatch: 'Cannot match: snapshot scope differs from the session/generation.',
+      debugSceneSnapshotUnavailable: 'Not provided: the Host returned no excerpt for this snapshot (older Host or a non-capture operation); MCP debug_inspect.read can still read it.',
+      debugSceneExcerptOmitted: 'Excerpt omitted by the size budget (this response used its 16 KiB excerpt budget; older operations keep metadata only); use MCP debug_inspect.read with the snapshotId for the full body.',
+      debugSceneVariablesTruncated: 'Collection truncated: {total} variables total, showing the first {shown}.',
+      debugSceneRegistersTruncated: 'Collection truncated: {total} registers total, showing the first {shown}.',
+      debugSceneTasksTruncated: 'Collection truncated: {total} tasks total, showing the first {shown}.',
+      debugSceneMissingTruncated: 'Collection truncated: {total} missing items total, showing the first {shown}.',
+      debugSceneValidityUnknown: 'Snapshot validity is unknown. Contents hidden.',
+      debugSceneOpsTruncated: 'This window has collected {returned} of {total} operations.',
+      debugSceneExperimentState: 'State',
+      debugSceneExperimentVerdict: 'Verdict',
+      debugSceneExperimentCounts: 'Counts',
+      debugSceneExperimentAbnormal: 'Anomalous samples',
+      debugSceneExperimentNone: 'none',
+      debugSceneExperimentUnavailable: 'Not provided: the Host returned no excerpt for this experiment.',
+      debugSceneExperimentEvicted: 'Evicted: the experiment excerpt is no longer on the Host.',
+      debugSceneExperimentMismatch: 'Cannot match: experiment scope differs from the session/generation.',
+      debugSceneExperimentRunning: 'Running: the Host has no verdict yet.',
+      debugSceneNotCapturedShort: 'Not captured',
+      debugSceneSymbolNearestOnly: ' (nearest symbol, does not contain PC)',
+      debugSceneValueFirst8: 'first 8 bytes only',
+      debugSceneTruncated: 'truncated',
+      debugCleanupStopping: 'Cleaning up (the Host has not confirmed completion)',
+      debugCleanupComplete: 'Cleanup complete (Host phase=succeeded; itemized cleanup details not provided)',
+      debugCleanupFailed: 'Cleanup unconfirmed (Host phase=failed)',
+      debugCleanupRestoreUnverified: 'Cleanup complete, but restore unconfirmed (Host phase=succeeded)',
+      debugCleanupUnknown: 'Cleanup state unknown (no Host confirmation)',
       deviceStaleSuffix: ' (stale)',
-      deviceLastObserved: 'Last observed',
       deviceEvidence: 'Evidence',
       deviceEvidenceMissing: 'Cannot locate the source clip (no evidence reference)',
       deviceOpenInLog: 'Open in log',
       deviceOpenInHistory: 'Open in history',
-      deviceCapturedAt: 'Host device projection',
-      deviceExpandAxes: 'Expand raw axes and evidence',
-      deviceCandidates: 'Candidate endpoints',
+      deviceFeedbackExpired: 'Expired',
+      deviceFeedbackObservedAt: 'Observed at',
+      deviceFeedbackSnapshot: 'Snapshot',
+      deviceFeedbackOperation: 'Operation',
+      deviceFeedbackFullResult: 'text',
       deviceRefresh: 'Refresh device projection',
-      deviceFixtureTag: 'Fixture simulation, not a real-board result',
       presenceReconnecting: 'Reconnecting',
       presenceLastSeen: 'Last seen {time}',
       presenceLastSeenUnknown: 'Last seen time unknown',
@@ -5016,6 +5162,698 @@ window.__ModuleLoader__.load({
         }
       }
       return list[0];
+    }
+
+    /**
+     * 按会话把端点匹配到设备（调试提示的绑定入口）。
+     *
+     * 只认 Host 端点上的 `locator` / `bindingEvidence[].value` 与这个会话自己的
+     * `path`/`stableId` 字面相等，不看当前焦点、不按名字猜。多个不同设备同时命中
+     * 且没有唯一 `confirmed` 时返回 null——宁可这条 pane 不显示，也不把 A 的调试
+     * 状态挂到 B 上。
+     */
+    function deviceForSessionOf(devices, session) {
+      const list = Array.isArray(devices) ? devices.filter((device) => device !== null && typeof device === 'object') : [];
+      const keys = new Set([
+        typeof session?.path === 'string' ? session.path : '',
+        typeof session?.stableId === 'string' ? session.stableId : '',
+      ].filter((value) => value !== ''));
+      if (keys.size === 0) return null;
+      const matches = list.filter((device) => (Array.isArray(device.endpoints) ? device.endpoints : [])
+        .some((endpoint) => endpoint !== null && typeof endpoint === 'object' && endpoint.kind === 'serial' && (
+          keys.has(endpoint.locator)
+          || (Array.isArray(endpoint.bindingEvidence) ? endpoint.bindingEvidence : [])
+            .some((clue) => clue !== null && typeof clue === 'object' && keys.has(clue.value))
+        )));
+      if (matches.length === 0) return null;
+      const confirmed = matches.filter((device) => device.binding === 'confirmed');
+      const unique = new Set(matches.map((device) => (typeof device.deviceId === 'string' ? device.deviceId : '')));
+      if (unique.size === 1 && !unique.has('')) return matches[0];
+      if (confirmed.length === 1) return confirmed[0];
+      return null;
+    }
+
+    /**
+     * 调试反馈是否仍属于一个「在调试」的会话。
+     *
+     * `debug.session.close` 是 Host 侧唯一明确的正常解除信号（close 失败也按已解除处理，
+     * 避免提示永远挂着）；普通设备 RX 反馈（`source !== 'debug'`）不合成调试状态。
+     */
+    function paneDebugActiveOf(feedback) {
+      if (feedback === null || typeof feedback !== 'object') return false;
+      if (feedback.source !== 'debug') return false;
+      const action = typeof feedback.action === 'string' ? feedback.action : '';
+      if (action === 'debug.session.close') return false;
+      if (feedback.sessionState === 'closed' || feedback.sessionState === 'isolated') return false;
+      return true;
+    }
+
+    /**
+     * 该 pane 需要出现的局部提示类别。
+     *
+     * 普通调试（例如一次成功的 capture）只保留标题行的「调试中」；只有
+     * 等待、命中断点/观察点、恢复失败或明确 unknown 才多一条提示行。
+     */
+    function paneDebugHintOf(feedback) {
+      if (!paneDebugActiveOf(feedback)) return null;
+      const action = typeof feedback.action === 'string' ? feedback.action : '';
+      const phase = typeof feedback.phase === 'string' ? feedback.phase : '';
+      const result = feedback.result !== null && typeof feedback.result === 'object' ? feedback.result : {};
+      const core = typeof feedback.coreState === 'string'
+        ? feedback.coreState
+        : (typeof result.coreState === 'string' ? result.coreState : null);
+      const restoreRaw = feedback.restore ?? result.restore ?? null;
+      const restore = typeof restoreRaw === 'object' && restoreRaw !== null
+        ? restoreRaw.status ?? null
+        : restoreRaw;
+      const failed = phase === 'failed' || (typeof feedback.error === 'string' && feedback.error !== '');
+      // capture 也含「暂停后恢复」：restore 未确认/失败同样是恢复失败，不只看 resume。
+      // 其它失败不借「恢复失败」文案，交给 unknown 或仅保留「调试中」。
+      const restoreFailed = feedback.restoreFailed === true || result.restoreFailed === true;
+      if (restoreFailed || restore === 'unverified' || restore === 'failed') return 'resume-failed';
+      if (failed && /resume/.test(action)) return 'resume-failed';
+      if (phase === 'unknown' || phase === 'state_unknown') return 'unknown';
+      // 只把 Host 明确报的 unknown 当作未知；字段缺失保持「未提供」，不升级成结论。
+      if (core === 'unknown') return 'unknown';
+      if (phase === 'waiting' || phase === 'armed' || phase === 'queued' || phase === 'pending') return 'waiting';
+      if (core === 'halted' && /resume|step/.test(action)) return 'breakpoint';
+      return null;
+    }
+
+    function recordTextOf(value) {
+      return typeof value === 'string' && value !== '' ? value : null;
+    }
+
+    function recordExcerptOf(value) {
+      return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    }
+
+    function recordResultOf(feedback) {
+      return feedback !== null && typeof feedback === 'object'
+        && feedback.result !== null && typeof feedback.result === 'object'
+        ? feedback.result
+        : {};
+    }
+
+    function recordObservedAtOf(feedback) {
+      if (Number.isFinite(feedback?.observedAt)) return feedback.observedAt;
+      if (Number.isFinite(feedback?.hostTime)) return feedback.hostTime;
+      return null;
+    }
+
+    function recordRestoreOf(feedback) {
+      const result = recordResultOf(feedback);
+      const raw = feedback?.restore ?? result.restore ?? null;
+      if (raw !== null && typeof raw === 'object') return recordTextOf(raw.status) ?? 'unknown';
+      return recordTextOf(raw);
+    }
+
+    function shortTextHash(text) {
+      let hash = 5381;
+      for (let index = 0; index < text.length; index += 1) {
+        hash = ((hash * 33) + text.charCodeAt(index)) >>> 0;
+      }
+      return hash.toString(36);
+    }
+
+    /**
+     * 一条过程记录的稳定键：同一 operationId 的重复采样/阶段推进合并为一条；
+     * 没有 operationId 的旧/替代后端按动作/阶段/时间/快照/文本哈希区分。
+     */
+    function paneDebugRecordKeyOf(feedback, evidenceRef = null) {
+      if (feedback === null || typeof feedback !== 'object') return null;
+      const result = recordResultOf(feedback);
+      const operationId = recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId);
+      if (operationId !== null) return `op:${operationId}`;
+      // 没有 operationId 的旧/替代调用：Host 只读投影给稳定键时用它合并阶段推进。
+      const operationKey = recordTextOf(feedback.operationKey);
+      if (operationKey !== null) return `host:${operationKey}`;
+      const ref = evidenceRef !== null && typeof evidenceRef === 'object'
+        ? evidenceRef
+        : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
+      const action = recordTextOf(feedback.action) ?? recordTextOf(result.action) ?? '';
+      const phase = recordTextOf(feedback.phase) ?? recordTextOf(result.phase) ?? '';
+      const observedAt = recordObservedAtOf(feedback);
+      const snapshotId = recordTextOf(feedback.snapshotId) ?? recordTextOf(ref?.snapshotId) ?? '';
+      const sessionId = recordTextOf(feedback.sessionId) ?? recordTextOf(result.sessionId) ?? '';
+      const text = typeof feedback.text === 'string' ? feedback.text : '';
+      return `fb:${action}|${phase}|${observedAt ?? ''}|${snapshotId}|${sessionId}|${shortTextHash(text)}`;
+    }
+
+    /**
+     * 停止/清理状态（仅 `debug.session.close` 记录）。
+     *
+     * 窗口只按 Host 实际反馈判定：未收到终态（stopping/pending/…）显示「停止中」，
+     * 终态 failed 显示「清理未确认」，终态 succeeded 但恢复未确认/最终核未知时显示
+     * 「恢复未确认」——都不冒充「已停止」，也不提供任何恢复动作。
+     */
+    function paneDebugStopStateOf(feedback) {
+      if (feedback === null || typeof feedback !== 'object' || feedback.source !== 'debug') return null;
+      const result = recordResultOf(feedback);
+      const action = recordTextOf(feedback.action) ?? recordTextOf(result.action);
+      if (action !== 'debug.session.close') return null;
+      const phase = recordTextOf(feedback.phase) ?? recordTextOf(result.phase);
+      const coreState = recordTextOf(feedback.coreState) ?? recordTextOf(result.coreState);
+      const restore = recordRestoreOf(feedback);
+      const error = recordTextOf(feedback.error) ?? recordTextOf(result.error);
+      const restoreFailed = feedback.restoreFailed === true || result.restoreFailed === true
+        || restore === 'unverified' || restore === 'failed' || error === 'restore_failed';
+      if (phase === 'succeeded' || phase === 'completed') {
+        if (restoreFailed || coreState === 'unknown') {
+          return Object.freeze({
+            state: 'restore-unverified',
+            confirmed: true,
+            cleanup: 'complete',
+            restore: restore ?? null,
+            coreState: coreState ?? null,
+          });
+        }
+        return Object.freeze({
+          state: 'cleanup-complete',
+          confirmed: true,
+          cleanup: 'complete',
+          restore: restore ?? null,
+          coreState: coreState ?? null,
+        });
+      }
+      if (phase === 'failed' || phase === 'error') {
+        return Object.freeze({
+          state: 'cleanup-failed',
+          confirmed: false,
+          cleanup: 'failed',
+          restore: restore ?? null,
+          coreState: coreState ?? null,
+        });
+      }
+      if (phase === 'pending' || phase === 'waiting' || phase === 'armed'
+        || phase === 'queued' || phase === 'closing' || phase === 'stopping' || phase === 'running') {
+        return Object.freeze({
+          state: 'stopping',
+          confirmed: false,
+          cleanup: 'in-progress',
+          restore: restore ?? null,
+          coreState: coreState ?? null,
+        });
+      }
+      return Object.freeze({
+        state: 'unknown',
+        confirmed: false,
+        cleanup: null,
+        restore: restore ?? null,
+        coreState: coreState ?? null,
+      });
+    }
+
+    /**
+     * 把一条 Host 调试反馈转成只读过程记录（不新增任何调试字段，只保留 Host 给的事实）。
+     * `firstSeenAt/lastSeenAt` 是窗口侧观测时间，用于稳定排序与合并。
+     */
+    function paneDebugRecordOf(feedback, evidenceRef = null, {
+      deviceId = null,
+      at = null,
+      firstSeenAt = null,
+      snapshotExcerpt = null,
+      experimentExcerpt = null,
+    } = {}) {
+      if (feedback === null || typeof feedback !== 'object') return null;
+      const key = paneDebugRecordKeyOf(feedback, evidenceRef);
+      if (key === null) return null;
+      const result = recordResultOf(feedback);
+      const ref = evidenceRef !== null && typeof evidenceRef === 'object'
+        ? evidenceRef
+        : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
+      return Object.freeze({
+        key,
+        deviceId: recordTextOf(deviceId),
+        debugSessionId: recordTextOf(feedback.sessionId) ?? recordTextOf(result.sessionId),
+        // 代次/运行号只透传 Host 已有事实，用于按目标/会话/代次关联；缺就留 null，不推断。
+        generation: Number.isInteger(feedback.generation)
+          ? feedback.generation
+          : (Number.isInteger(result.generation) ? result.generation : null),
+        runId: recordTextOf(feedback.runId) ?? recordTextOf(result.runId),
+        operationId: recordTextOf(feedback.operationId) ?? recordTextOf(result.operationId),
+        action: recordTextOf(feedback.action) ?? recordTextOf(result.action),
+        phase: recordTextOf(feedback.phase) ?? recordTextOf(result.phase),
+        observedAt: recordObservedAtOf(feedback),
+        active: paneDebugActiveOf(feedback),
+        stop: paneDebugStopStateOf(feedback),
+        // v1.3 B1：Host 只读投影附带的现场正文摘要；缺省保持 null，渲染层据此如实标缺口。
+        snapshotExcerpt: recordExcerptOf(snapshotExcerpt) ?? recordExcerptOf(feedback.snapshotExcerpt),
+        experimentExcerpt: recordExcerptOf(experimentExcerpt) ?? recordExcerptOf(feedback.experimentExcerpt),
+        // P2：Host 因 16 KiB 预算只返回元数据、没有摘要时，窗口要显示「超预算」而不是
+        // 笼统的「旧 Host/非 capture 操作」；不伪造正文。
+        excerptOmitted: feedback.excerptOmitted === true,
+        feedback,
+        evidenceRef: ref,
+        firstSeenAt: Number.isFinite(firstSeenAt) ? firstSeenAt : (Number.isFinite(at) ? at : null),
+        lastSeenAt: Number.isFinite(at) ? at : null,
+      });
+    }
+
+    /** 每条设备最多保留的过程记录数（窗口侧只读缓存，超出丢最旧）。 */
+    const PANE_DEBUG_RECORD_LIMIT = 64;
+
+    /**
+     * 按会话调试提示的轮询间隔：有串口会话且文档可见时做只读发现。
+     *
+     * 每一拍都会为「与串口会话匹配的设备」各读一次 `devices.state`（每设备每拍最多一次）；
+     * 这是 v1.3 专家复审返工的有界更新保证——不能靠设备目录签名跳过状态读取，否则两次
+     * 轮询之间完成的整轮调试（open→capture→复验→close）会整轮漏报，快照 TTL 过期也不会撤回。
+     */
+    const PANE_DEBUG_POLL_MS = DEVICE_STATUS_POLL_MS;
+
+    const EMPTY_PANE_DEBUG_STATUS = Object.freeze({
+      status: 'idle',
+      sessions: Object.freeze([]),
+      bySession: Object.freeze({}),
+      devices: Object.freeze([]),
+      error: null,
+      observedAt: null,
+      pollMs: PANE_DEBUG_POLL_MS,
+    });
+
+    /**
+     * 按会话的调试提示模型（只读 `devices.list` / `devices.state`）。
+     *
+     * 与 `DeviceStatusModel` 的关键区别：设备按**每条会话自己的**端点匹配，不看
+     * `activeSessionId`。窗口不能发起调试，但 Agent 发起后必须自动展示，所以保留
+     * 一条只读的低频发现轮询——只对有串口会话且文档可见的窗口生效。**每一拍都读一次
+     * `devices.state`**（每设备每拍至多一次，有界）：Host 的操作列表和快照 TTL 状态
+     * 只有读状态才能看到；不能因为设备目录签名没变就跳过，否则短调试会整轮漏报。
+     * 它不调用任何调试动作，也不新增调试会话。
+     */
+    class PaneDebugStatusModel {
+      #rpc;
+      #getSessions;
+      #setInterval;
+      #clearInterval;
+      #now;
+      #pollMs;
+      #snapshot = EMPTY_PANE_DEBUG_STATUS;
+      #listeners = new Set();
+      #timer = null;
+      #started = false;
+      #inFlight = null;
+      #lastFeedback = new Map();
+      #lastState = new Map();
+      #records = new Map();
+      #reading = new Map();
+      #lastViews = [];
+
+      constructor({
+        rpc,
+        getSessions = () => [],
+        setInterval: setIntervalImpl = (callback, ms) => setInterval(callback, ms),
+        clearInterval: clearIntervalImpl = (timer) => clearInterval(timer),
+        now = Date.now,
+        pollMs = PANE_DEBUG_POLL_MS,
+      } = {}) {
+        if (typeof rpc !== 'function') throw new TypeError('PaneDebugStatusModel needs rpc(action, params)');
+        this.#rpc = rpc;
+        this.#getSessions = typeof getSessions === 'function' ? getSessions : () => [];
+        this.#setInterval = setIntervalImpl;
+        this.#clearInterval = clearIntervalImpl;
+        this.#now = now;
+        this.#pollMs = Number.isInteger(pollMs) && pollMs > 0 ? pollMs : PANE_DEBUG_POLL_MS;
+      }
+
+      subscribe = (listener) => {
+        if (typeof listener !== 'function') return () => {};
+        this.#listeners.add(listener);
+        return () => { this.#listeners.delete(listener); };
+      };
+
+      getSnapshot = () => this.#snapshot;
+
+      /**
+       * 记录展开/收起只是本地阅读动作：不读写 Host、不刷新、不改变调试状态。
+       * 每个 pane 会话只保留一个「正在阅读」的记录键；新事件到达不会改写它。
+       */
+      toggleReadingRecord = (sessionId, key, open = true) => {
+        if (typeof sessionId !== 'string' || sessionId === '') return;
+        const next = new Map(this.#reading);
+        if (open === false) {
+          if (key === undefined || key === null || next.get(sessionId) === key) next.delete(sessionId);
+          else return;
+        } else if (typeof key === 'string' && key !== '') {
+          next.set(sessionId, key);
+        } else {
+          return;
+        }
+        this.#reading = next;
+        this.#republishViews();
+      };
+
+      setReadingRecord = (sessionId, key) => {
+        this.toggleReadingRecord(sessionId, key, true);
+      };
+
+      clearReadingRecord = (sessionId) => {
+        this.toggleReadingRecord(sessionId, null, false);
+      };
+
+      #republishViews() {
+        if (this.#lastViews.length === 0) return;
+        const views = this.#lastViews.map((view) => Object.freeze({
+          ...view,
+          readingKey: this.#reading.get(view.sessionId) ?? null,
+        }));
+        const bySession = {};
+        for (const view of views) bySession[view.sessionId] = view;
+        this.#publish({
+          sessions: Object.freeze(views),
+          bySession: Object.freeze(bySession),
+        });
+      }
+
+      #rememberRecord(deviceId, feedback, evidenceRef, at, excerpts = {}) {
+        if (typeof deviceId !== 'string' || deviceId === '') return;
+        if (feedback === null || typeof feedback !== 'object' || feedback.source !== 'debug') return;
+        const key = paneDebugRecordKeyOf(feedback, evidenceRef);
+        if (key === null) return;
+        const list = this.#records.get(deviceId) ?? [];
+        const index = list.findIndex((record) => record.key === key);
+        const existing = index >= 0 ? list[index] : null;
+        // 新投影带摘要就用新的（含 expired/evicted 状态）；本次没带（旧 Host/非 capture 操作）
+        // 则保留窗口已缓存的同一操作摘要，避免轮询抖动把已看到的现场擦掉。
+        const incomingSnapshotExcerpt = recordExcerptOf(excerpts.snapshotExcerpt)
+          ?? recordExcerptOf(feedback.snapshotExcerpt);
+        const snapshotExcerpt = incomingSnapshotExcerpt
+          ?? recordExcerptOf(existing?.snapshotExcerpt)
+          ?? null;
+        const incomingExperimentExcerpt = recordExcerptOf(excerpts.experimentExcerpt)
+          ?? recordExcerptOf(feedback.experimentExcerpt);
+        const experimentExcerpt = incomingExperimentExcerpt
+          ?? recordExcerptOf(existing?.experimentExcerpt)
+          ?? null;
+        const next = paneDebugRecordOf(feedback, evidenceRef, {
+          deviceId,
+          at,
+          firstSeenAt: existing?.firstSeenAt ?? at,
+          snapshotExcerpt,
+          experimentExcerpt,
+        });
+        if (next === null) return;
+        let updated;
+        if (index >= 0) {
+          updated = list.slice();
+          updated[index] = next;
+        } else {
+          updated = [...list, next];
+        }
+        while (updated.length > PANE_DEBUG_RECORD_LIMIT) updated.shift();
+        this.#records.set(deviceId, Object.freeze(updated));
+        return incomingSnapshotExcerpt === null ? null : key;
+      }
+
+      // 本拍未重新裁决的快照（含滑出最近 16 条的记录）只在有效期内保留正文。
+      #validateCachedSnapshots(deviceId, fresh) {
+        const list = this.#records.get(deviceId);
+        if (!list) return;
+        const now = this.#now();
+        const checked = list.map((record) => {
+          const { snapshotExcerpt: excerpt, evidenceRef: ref, feedback } = record;
+          if (excerpt?.available !== true) return record;
+          const state = feedback.snapshotState ?? feedback.result?.snapshotState;
+          const invalid = state === 'evicted' || state === 'expired' || feedback.expired === true || ref?.expired === true;
+          const deadline = excerpt.expiresAt ?? ref?.expiresAt;
+          const trusted = Number.isFinite(deadline) && Number.isFinite(now) && now >= record.lastSeenAt;
+          if (!invalid && (fresh.has(record.key) || (trusted && now <= deadline))) return record;
+          const snapshotState = state === 'evicted' ? 'evicted' : (invalid || trusted ? 'expired' : 'unknown');
+          const expired = snapshotState !== 'unknown';
+          const reason = snapshotState === 'evicted' ? 'snapshot-not-found'
+            : (expired ? 'snapshot-expired' : 'snapshot-validity-unknown');
+          const snapshotExcerpt = Object.freeze({ available: false, snapshotId: excerpt.snapshotId, state: snapshotState, reason });
+          const evidenceRef = ref && Object.freeze({ ...ref, expired, reason });
+          const patch = { snapshotState, expired, expiredReason: expired ? reason : null, snapshotExcerpt, evidenceRef };
+          const result = feedback.result && Object.freeze({ ...feedback.result, ...patch });
+          return Object.freeze({ ...record, snapshotExcerpt, evidenceRef, feedback: Object.freeze({ ...feedback, ...patch, result }) });
+        });
+        this.#records.set(deviceId, Object.freeze(checked));
+      }
+
+      #recordsFor(deviceId) {
+        if (typeof deviceId !== 'string' || deviceId === '') return Object.freeze([]);
+        const list = this.#records.get(deviceId);
+        if (!Array.isArray(list) || list.length === 0) return Object.freeze([]);
+        // 按 Host 观测时间升序（同时间保持先来后到）；只读副本，不改内部顺序。
+        const sorted = list.slice().sort((left, right) => {
+          const leftAt = Number.isFinite(left.observedAt) ? left.observedAt : (left.firstSeenAt ?? 0);
+          const rightAt = Number.isFinite(right.observedAt) ? right.observedAt : (right.firstSeenAt ?? 0);
+          if (leftAt !== rightAt) return leftAt - rightAt;
+          return (left.firstSeenAt ?? 0) - (right.firstSeenAt ?? 0);
+        });
+        return Object.freeze(sorted);
+      }
+
+      /** 打开时一次读取；有串口会话时才保留低频发现轮询（空窗口零请求）。 */
+      start = () => {
+        if (this.#started) return;
+        this.#started = true;
+        if (this.#serialSessions().length > 0) this.#startTimer();
+        void this.refresh();
+      };
+
+      stop = () => {
+        this.#started = false;
+        this.#stopTimer();
+      };
+
+      dispose = () => {
+        this.stop();
+        this.#listeners.clear();
+      };
+
+      #publish(patch) {
+        this.#snapshot = Object.freeze({ ...this.#snapshot, ...patch });
+        for (const listener of [...this.#listeners]) {
+          try {
+            listener(this.#snapshot);
+          } catch {
+            // 一个渲染订阅抛错不能把轮询弄停。
+          }
+        }
+      }
+
+      #serialSessions() {
+        const list = this.#getSessions();
+        if (!Array.isArray(list)) return [];
+        return list.filter((session) => session !== null && typeof session === 'object'
+          && typeof session.id === 'string' && session.id !== ''
+          && session.transport === 'serial' && session.terminal !== true);
+      }
+
+      #startTimer() {
+        if (this.#timer !== null) return;
+        const timer = this.#setInterval(() => {
+          if (!this.#started) return;
+          // 窗口不可见时不做发现轮询：没有观察者，读到的投影也没人看。
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          if (this.#serialSessions().length === 0) return;
+          void this.refresh();
+        }, this.#pollMs);
+        timer?.unref?.();
+        this.#timer = timer;
+      }
+
+      #stopTimer() {
+        if (this.#timer === null) return;
+        this.#clearInterval(this.#timer);
+        this.#timer = null;
+      }
+
+      /**
+       * 一次发现刷新：`devices.list` 一次 + 每台与串口会话匹配的设备各一次 `devices.state`。
+       *
+       * 不按设备目录签名跳读状态（P1）：签名恒定不代表没有新的调试操作或快照 TTL 变化；
+       * 跳读会让轮询之间完成的整轮调试漏报、过期现场不撤回。更新仍有界——每设备每拍至多
+       * 一次 state，且只读 `devices.*`。
+       */
+      refresh = async () => {
+        if (this.#inFlight !== null) return this.#inFlight;
+        this.#inFlight = (async () => {
+          const sessions = this.#serialSessions();
+          if (sessions.length === 0) {
+            this.#stopTimer();
+            this.#lastFeedback.clear();
+            this.#lastState.clear();
+            this.#records.clear();
+            this.#reading.clear();
+            this.#lastViews = [];
+            this.#publish({ ...EMPTY_PANE_DEBUG_STATUS, status: 'ready', observedAt: this.#now(), pollMs: this.#pollMs });
+            return this.#snapshot;
+          }
+          this.#startTimer();
+          let listed;
+          try {
+            listed = await this.#rpc(DEVICE_READ_ACTION_NAMES.LIST, {});
+          } catch (error) {
+            listed = { ok: false, error: { code: 'transport/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+          }
+          const observedAt = this.#now();
+          if (listed === null || typeof listed !== 'object' || listed.ok !== true) {
+            // 列表读取失败只清展示数据、不停止发现轮询：有会话时下一拍继续重试，恢复后自动出现。
+            this.#lastFeedback.clear();
+            this.#lastState.clear();
+            this.#lastViews = [];
+            this.#publish({
+              ...EMPTY_PANE_DEBUG_STATUS,
+              status: 'unavailable',
+              error: failureOf(listed, 'device/query-failed'),
+              observedAt,
+              pollMs: this.#pollMs,
+            });
+            return this.#snapshot;
+          }
+          const devices = Array.isArray(listed.value?.devices) ? listed.value.devices : [];
+          const matches = sessions.map((session) => ({ session, device: deviceForSessionOf(devices, session) }));
+          const wanted = new Map();
+          for (const match of matches) {
+            const device = match.device;
+            if (device === null || typeof device.deviceId !== 'string' || device.deviceId === '') continue;
+            if (!wanted.has(device.deviceId)) wanted.set(device.deviceId, device);
+          }
+          const byDevice = new Map();
+          let readError = null;
+          for (const [deviceId] of wanted) {
+            const fresh = new Set();
+            let stateResult;
+            try {
+              stateResult = await this.#rpc(DEVICE_READ_ACTION_NAMES.STATE, { deviceId });
+            } catch (error) {
+              stateResult = { ok: false, error: { code: 'transport/rpc-failed', message: error instanceof Error ? error.message : String(error) } };
+            }
+            if (stateResult !== null && typeof stateResult === 'object' && stateResult.ok === true
+              && stateResult.value !== null && typeof stateResult.value === 'object'
+              && stateResult.value.deviceId === deviceId) {
+              const recent = stateResult.value.recent !== null && typeof stateResult.value.recent === 'object'
+                ? stateResult.value.recent
+                : null;
+              const raw = recent?.feedback ?? null;
+              const feedback = paneDebugActiveOf(raw) ? raw : null;
+              const evidenceRef = feedback !== null && feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
+                ? feedback.evidenceRef
+                : (recent?.evidenceRef !== null && typeof recent?.evidenceRef === 'object' ? recent.evidenceRef : null);
+              // v1.3 N1：Host 的有界操作列表按时间顺序合并；即使 2s 轮询漏掉某次操作，
+              // 只要它还在 Host 的最近列表里就能补进过程记录（含旧 capture 的现场摘要）。
+              const operations = Array.isArray(recent?.debugOperations?.operations)
+                ? recent.debugOperations.operations.slice(0, PANE_DEBUG_RECORD_LIMIT)
+                : [];
+              // Host 单拍统计与窗口累计覆盖分开保留。
+              const operationsTotal = Number.isInteger(recent?.debugOperations?.total)
+                ? recent.debugOperations.total
+                : null;
+              const operationsLimit = Number.isInteger(recent?.debugOperations?.limit)
+                ? recent.debugOperations.limit
+                : null;
+              const operationsTruncated = recent?.debugOperations?.truncated === true;
+              for (const operation of operations.slice().reverse()) {
+                if (operation === null || typeof operation !== 'object') continue;
+                const operationRef = operation.evidenceRef !== null && typeof operation.evidenceRef === 'object'
+                  ? operation.evidenceRef
+                  : null;
+                fresh.add(this.#rememberRecord(deviceId, operation, operationRef, this.#now()));
+              }
+              // 过程记录保留全部调试反馈（含关闭/结束后的旧现场）；active 只决定标题行提示。
+              fresh.add(this.#rememberRecord(deviceId, raw, evidenceRef, this.#now()));
+              if (feedback === null) this.#lastFeedback.delete(deviceId);
+              else this.#lastFeedback.set(deviceId, { feedback, evidenceRef });
+              const record = {
+                feedback,
+                evidenceRef,
+                error: null,
+                operationsTotal,
+                operationsReturned: recent?.debugOperations?.returned ?? operations.length,
+                operationsLimit,
+                operationsTruncated,
+              };
+              this.#lastState.set(deviceId, record);
+              byDevice.set(deviceId, record);
+            } else {
+              readError = failureOf(stateResult, 'device/query-failed');
+              // 一次读失败不清掉上一条真实反馈：保留并让渲染层如实标失效，不伪造新状态。
+              const kept = this.#lastState.get(deviceId) ?? {
+                feedback: null,
+                evidenceRef: null,
+                error: null,
+                operationsTotal: null,
+                operationsLimit: null,
+                operationsTruncated: false,
+              };
+              byDevice.set(deviceId, { ...kept, error: readError });
+            }
+            this.#validateCachedSnapshots(deviceId, fresh);
+          }
+          for (const deviceId of [...this.#lastFeedback.keys()]) {
+            if (!wanted.has(deviceId)) this.#lastFeedback.delete(deviceId);
+          }
+          for (const deviceId of [...this.#lastState.keys()]) {
+            if (!wanted.has(deviceId)) this.#lastState.delete(deviceId);
+          }
+          for (const deviceId of [...this.#records.keys()]) {
+            if (!wanted.has(deviceId)) this.#records.delete(deviceId);
+          }
+          const sessionIds = new Set(sessions.map((session) => session.id));
+          for (const sessionId of [...this.#reading.keys()]) {
+            if (!sessionIds.has(sessionId)) this.#reading.delete(sessionId);
+          }
+          const views = [];
+          for (const { session, device } of matches) {
+            const deviceId = device !== null && typeof device.deviceId === 'string' ? device.deviceId : null;
+            const record = deviceId !== null ? byDevice.get(deviceId) ?? null : null;
+            const feedback = record?.feedback ?? null;
+            const records = this.#recordsFor(deviceId);
+            // P2：Host 报的原总数可能大于窗口拿到的条数（环形/每拍上限/窗口 64 条上限）；
+            // 视图如实带上总数与截断标记，UI 才能显示集合级省略提示。
+            const recordsTotal = Number.isInteger(record?.operationsTotal)
+              ? Math.max(record.operationsTotal, records.length)
+              : records.length;
+            const view = Object.freeze({
+              sessionId: session.id,
+              deviceId,
+              feedback,
+              evidenceRef: record?.evidenceRef ?? null,
+              active: feedback !== null,
+              kind: paneDebugHintOf(feedback),
+              stale: feedback?.stale === true,
+              expired: feedback?.expired === true,
+              readError: record?.error ?? null,
+              records,
+              recordsTotal,
+              recordsLimit: Number.isInteger(record?.operationsLimit) ? record.operationsLimit : null,
+              operationsTotal: record?.operationsTotal ?? null,
+              operationsReturned: record?.operationsReturned ?? 0,
+              operationsTruncated: record?.operationsTruncated === true,
+              recordsTruncated: recordsTotal > records.length,
+              readingKey: this.#reading.get(session.id) ?? null,
+            });
+            views.push(view);
+          }
+          this.#lastViews = views;
+          const bySession = {};
+          for (const view of views) bySession[view.sessionId] = view;
+          this.#publish({
+            status: 'ready',
+            sessions: Object.freeze(views),
+            bySession: Object.freeze(bySession),
+            devices: Object.freeze(devices),
+            error: readError,
+            observedAt,
+            pollMs: this.#pollMs,
+          });
+          return this.#snapshot;
+        })();
+        try {
+          return await this.#inFlight;
+        } finally {
+          this.#inFlight = null;
+        }
+      };
+    }
+
+    /** 组合根/面板用的工厂（与其它模型一致的 `new` 面）。 */
+    function createPaneDebugStatusModel(options) {
+      return new PaneDebugStatusModel(options);
     }
 
     function failureOf(result, fallbackCode) {
@@ -14073,6 +14911,202 @@ window.__ModuleLoader__.load({
       background: color-mix(in srgb, var(--dsl-muted) 5%, var(--dsl-surface));
     }
     .dsl-presence-frozen-unshown b { color: var(--dsl-muted); }
+    /* 调试中：标题行里的一枚细节块；普通运行没有它，展开时才临时撑高动作行。 */
+    .dsl-debug-chip {
+      flex: none;
+      min-width: 0;
+      max-width: 64ch;
+      font-size: 12px;
+      color: var(--dsl-muted);
+    }
+    .dsl-debug-chip > summary {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 6px;
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: 999px;
+      background: var(--dsl-surface);
+      white-space: nowrap;
+      overflow: hidden;
+      cursor: pointer;
+      list-style: none;
+    }
+    .dsl-debug-chip > summary::-webkit-details-marker { display: none; }
+    .dsl-debug-chip > summary:focus-visible { outline: 2px solid var(--dsl-primary); outline-offset: 1px; }
+    .dsl-debug-chip-tag { flex: none; color: var(--dsl-warn); font-weight: 600; }
+    .dsl-debug-chip-op { font-family: var(--dsl-font-mono); }
+    .dsl-debug-chip-expired { color: var(--dsl-danger); }
+    .dsl-debug-chip-stale { color: var(--dsl-warn); }
+    .dsl-debug-chip-full {
+      width: 100%;
+      max-height: 280px;
+      margin: 4px 0;
+      padding: 6px 8px;
+      overflow: auto;
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: var(--dsl-radius-md);
+      background: var(--dsl-surface);
+      color: var(--dsl-text);
+      font: var(--dsl-font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .dsl-debug-chip .sh-btn { width: auto; flex: none; }
+    .dsl-pane-actions:has(> .dsl-debug-chip[open]) {
+      height: auto;
+      flex-wrap: wrap;
+      align-items: flex-start;
+    }
+    .dsl-debug-chip[open] { flex: 1 1 100%; max-width: none; width: 100%; }
+    .dsl-debug-chip[open] > summary { height: auto; border-radius: var(--dsl-radius-md); white-space: normal; }
+    .dsl-presence-debug-waiting {
+      border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+      background: var(--dsl-warn-soft);
+    }
+    .dsl-presence-debug-waiting b { color: var(--dsl-warn); }
+    .dsl-presence-debug-breakpoint {
+      border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+      background: var(--dsl-warn-soft);
+    }
+    .dsl-presence-debug-breakpoint b { color: var(--dsl-warn); }
+    .dsl-presence-debug-resume-failed {
+      border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
+      background: var(--dsl-danger-soft);
+    }
+    .dsl-presence-debug-resume-failed b { color: var(--dsl-danger); }
+    .dsl-presence-debug-unknown {
+      border-bottom-color: color-mix(in srgb, var(--dsl-line) 90%, var(--dsl-muted));
+      background: color-mix(in srgb, var(--dsl-muted) 8%, var(--dsl-surface));
+    }
+    .dsl-presence-debug-unknown b { color: var(--dsl-muted); }
+    .dsl-presence-debug-stopping {
+      border-bottom-color: color-mix(in srgb, var(--dsl-warn) 35%, var(--dsl-line));
+      background: var(--dsl-warn-soft);
+    }
+    .dsl-presence-debug-stopping b { color: var(--dsl-warn); }
+    .dsl-presence-debug-cleanup-failed,
+    .dsl-presence-debug-restore-unverified {
+      border-bottom-color: color-mix(in srgb, var(--dsl-danger) 35%, var(--dsl-line));
+      background: var(--dsl-danger-soft);
+    }
+    .dsl-presence-debug-cleanup-failed b,
+    .dsl-presence-debug-restore-unverified b { color: var(--dsl-danger); }
+    /* 过程记录：条件出现，普通运行不渲染；行内 details 点击就地展开只读现场。 */
+    .dsl-debug-records {
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      max-height: 240px;
+      padding: 4px 8px;
+      overflow: auto;
+      border-bottom: var(--dsl-hairline) solid var(--dsl-line);
+      background: var(--dsl-surface-muted);
+      font-size: 12px;
+    }
+    /* 收起时只占一条目高度；展开阅读现场时给足空间，不把源码/缺口区挤进 240px 滚动条。 */
+    .dsl-debug-records:has(.dsl-debug-record[open]) { max-height: min(60vh, 560px); }
+    .dsl-debug-records-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--dsl-muted);
+    }
+    .dsl-debug-records-title { color: var(--dsl-heading); font-weight: 600; }
+    .dsl-debug-records-count { font-variant-numeric: tabular-nums; }
+    /* P2：集合级省略提示（Host 原总数 > 窗口拿到条数），不藏截断事实。 */
+    .dsl-debug-records-truncated { color: var(--dsl-muted); line-height: 1.35; }
+    .dsl-debug-records-list { display: flex; flex-direction: column; gap: 2px; }
+    .dsl-debug-record {
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: var(--dsl-radius-md);
+      background: var(--dsl-surface);
+    }
+    .dsl-debug-record > summary {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 6px;
+      cursor: pointer;
+      list-style: none;
+    }
+    .dsl-debug-record > summary::-webkit-details-marker { display: none; }
+    .dsl-debug-record > summary:focus-visible { outline: 2px solid var(--dsl-primary); outline-offset: 1px; }
+    .dsl-debug-record-time { color: var(--dsl-muted); font-family: var(--dsl-font-mono); }
+    .dsl-debug-record-action { font-family: var(--dsl-font-mono); color: var(--dsl-text); }
+    .dsl-debug-record-phase { color: var(--dsl-muted); }
+    .dsl-debug-record-tag { font-weight: 600; }
+    .dsl-debug-record-tag-stopping { color: var(--dsl-warn); }
+    .dsl-debug-record-tag-cleanup-complete { color: var(--dsl-success-ink); }
+    .dsl-debug-record-tag-cleanup-failed,
+    .dsl-debug-record-tag-restore-unverified { color: var(--dsl-danger); }
+    .dsl-debug-record-tag-unknown { color: var(--dsl-muted); }
+    .dsl-debug-scene {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 6px 8px;
+      border-top: var(--dsl-hairline) solid var(--dsl-line);
+    }
+    .dsl-debug-scene-fields {
+      display: grid;
+      grid-template-columns: max-content minmax(0, 1fr);
+      gap: 1px 8px;
+      margin: 0;
+    }
+    .dsl-debug-scene-row { display: contents; }
+    .dsl-debug-scene-fields dt { color: var(--dsl-muted); }
+    .dsl-debug-scene-fields dd {
+      margin: 0;
+      min-width: 0;
+      font-family: var(--dsl-font-mono);
+      overflow-wrap: anywhere;
+    }
+    .dsl-debug-scene-gaps { display: flex; flex-direction: column; gap: 4px; }
+    .dsl-debug-scene-gap { display: flex; flex-direction: column; gap: 1px; }
+    .dsl-debug-scene-gap b { color: var(--dsl-muted); font-weight: 600; }
+    .dsl-debug-scene-gap span { color: var(--dsl-text); }
+    /* B1：有快照摘要时按段展示源码/变量/寄存器/内存；高度交给外层记录区滚动，不嵌套第二层裁切。 */
+    .dsl-debug-scene-snapshot {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 4px 6px;
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: var(--dsl-radius-md);
+      background: var(--dsl-surface);
+    }
+    .dsl-debug-scene-snapshot-section { display: flex; flex-direction: column; gap: 1px; }
+    .dsl-debug-scene-snapshot-label { color: var(--dsl-muted); font-weight: 600; }
+    .dsl-debug-scene-value {
+      font-family: var(--dsl-font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+      color: var(--dsl-text);
+    }
+    .dsl-debug-scene-full {
+      width: 100%;
+      max-height: 200px;
+      margin: 0;
+      padding: 5px 7px;
+      overflow: auto;
+      border: var(--dsl-hairline) solid var(--dsl-line);
+      border-radius: var(--dsl-radius-md);
+      background: var(--dsl-surface);
+      color: var(--dsl-text);
+      font: var(--dsl-font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .dsl-debug-scene .sh-btn { width: auto; flex: none; }
     .dsl-term-composer.dsl-offline .dsl-tc-input,
     .dsl-term-input-line.dsl-offline .dsl-term-entry { opacity: .7; }
     .dsl-term-composer.dsl-offline .dsl-tc-input:disabled { cursor: not-allowed; }
@@ -18544,6 +19578,10 @@ window.__ModuleLoader__.load({
       hidden = false,
       order = undefined,
       readOnly = false,
+      debug = null,
+      onOpenDebugEvidence = null,
+      onRefreshDebug = null,
+      onToggleDebugRecord = null,
     }) {
       const activate = () => {
         if (!active) logModel.activateSession(session.id);
@@ -18634,6 +19672,18 @@ window.__ModuleLoader__.load({
         }, t('retry')),
       );
       const presenceBits = presenceStatusBits(t, session);
+      // 调试提示只认这个 pane 自己的会话视图（`debug.sessionId === session.id` 由模型按端点
+      // 匹配得出）；标题行的「调试中」与 4 类局部提示都从这里出，不读当前焦点。
+      const paneDebug = renderPaneDebugStatus(h, debug, {
+        t,
+        onOpenEvidence: onOpenDebugEvidence,
+        onRefresh: onRefreshDebug,
+      });
+      const paneDebugRecords = renderPaneDebugRecords(h, debug, {
+        t,
+        onOpenEvidence: onOpenDebugEvidence,
+        onToggleRecord: onToggleDebugRecord,
+      });
       // 三条流提示语义不同，各自常驻、可以同时出现（评审 B1/S1/S2）：
       //   断流（一帧都收不到）、丢行（收到帧但中间少了行）、永久丢失（Host 缓冲溢出）。
       // 都不做成会自己消失的 toast，也不按帧往日志里追加行。
@@ -19028,6 +20078,8 @@ window.__ModuleLoader__.load({
         closeFailureNode,
         frozenNode,
         frozenUnshownNode,
+        // 调试提示与断线/缺口/冻结各自常驻，可以同时出现，不互相覆盖。
+        paneDebug.hint,
         errorNode,
         streamSilentNode,
         streamGapNode,
@@ -19042,6 +20094,8 @@ window.__ModuleLoader__.load({
             'RX ', h('b', null, formatRate(session.bytesPerSecond))),
           h('span', { className: 'dsl-pane-metric' },
             h('b', null, formatCount(session.lineCount)), ' ', t('rowsUnit')),
+          // 调试中：只在所属 pane 的标题行出现（不是新的常驻栏）。
+          paneDebug.chip,
           // The xterm view follows output by itself and renders no hex, so both
           // toggles only make sense for the log-list panes. Rendering them on an SSH
           // pane would be a control that cannot do anything.
@@ -19132,6 +20186,9 @@ window.__ModuleLoader__.load({
         ),
         terminalView !== null
           ? terminalView
+          : paneDebugRecords,
+        terminalView !== null
+          ? null
           : renderLogViewport({ t, logModel, session, emptyNode, children: cliNode, logRefs }),
         composerNode,
       );
@@ -26357,63 +27414,17 @@ window.__ModuleLoader__.load({
     // @client-src:end
     // @client-src:ui/device-status
     /**
-     * 紧凑设备状态摘要（阶段 4，item 104）。
+     * 按会话的调试提示（pane 标题行 + 局部提示行）。
      *
-     * 纯渲染：不订阅、不发请求、不计算设备真相。输入是 `model/device-status-model` 的快照
-     * 加上面板已经拿到的会话日志行；输出是一段可折叠的摘要条。所有实时值都带来源/观测时间
-     * 或明确的「未知 / 未提供 / 未接入 / 未验证」。
+     * 纯渲染：输入是 `model/device-status-model` 的 `PaneDebugStatusModel` 单会话视图，
+     * 输出只属于该 pane 的节点。普通运行没有调试反馈就不渲染；有调试会话时标题行保留
+     * 一枚「调试中」细节块，只有等待/命中断点/恢复失败/未知才多一条局部提示。
      *
-     * 渲染规则（设计与任务卡）：
-     * - 五类徽标只按模型里的单张映射表（`deviceDisplayStateOf`）显示，UI 不另算优先级；
-     * - 断线/过期时实时字段标「（已失效）」并保留最后观测时间；
-     * - 当前操作者/动作/阶段/进度/等待原因在批次 2 前一律「未提供」；
-     * - 最近验证「未验证（Host 无验证记录）」；外部编译 / IDE / 仪器「未接入」；
-     * - 证据只跳 Host 引用（`log`/`raw` 字节游标）；没有引用就显示「无法定位」，不猜位置。
+     * A7 同源字段（operationId/observedAt/snapshotId/evidenceRef/core/restore/source，
+     * stale 与 expired 分开）保留在 `[data-sh-device-summary]` 里，用原生 details 元素
+     * 展开完整结果；没有引用就写「无法定位」，不猜。
      */
 
-
-    const BINDING_LABEL_KEYS = Object.freeze({
-      confirmed: 'deviceBindingConfirmed',
-      candidate: 'deviceBindingCandidate',
-      ambiguous: 'deviceBindingAmbiguous',
-      offline: 'deviceBindingOffline',
-    });
-
-    const DISPLAY_LABEL_KEYS = Object.freeze({
-      'no-probe': 'deviceStateNoProbe',
-      'probe-only': 'deviceStateProbeOnly',
-      running: 'deviceStateRunning',
-      paused: 'deviceStatePaused',
-      disconnected: 'deviceStateDisconnected',
-      unknown: 'deviceStateUnknown',
-    });
-
-    /** 徽标颜色只作辅助：文字必须独立可读（灰度下也能分辨）。 */
-    const DISPLAY_TONE = Object.freeze({
-      'no-probe': 'neutral',
-      'probe-only': 'info',
-      running: 'ok',
-      paused: 'warn',
-      disconnected: 'danger',
-      unknown: 'neutral',
-    });
-
-    const BINDING_TONE = Object.freeze({
-      confirmed: 'ok',
-      candidate: 'warn',
-      ambiguous: 'danger',
-      offline: 'danger',
-    });
-
-    function bindingLabelOf(t, binding) {
-      const key = BINDING_LABEL_KEYS[binding];
-      return typeof key === 'string' ? t(key) : t('deviceBindingUnknown');
-    }
-
-    function displayStateLabelOf(t, state) {
-      const key = DISPLAY_LABEL_KEYS[state];
-      return typeof key === 'string' ? t(key) : t('deviceStateUnknown');
-    }
 
     /** 绝对时间（本地时区）：最后观测不能只给相对时间。 */
     function absoluteTimeText(value) {
@@ -26424,299 +27435,984 @@ window.__ModuleLoader__.load({
         + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
     }
 
-    /** 一条轴的原值文案：`cpu=unknown(target-absent)`；缺原因时只写 `cpu=unknown`。 */
-    function axisTextOf(row) {
-      const name = typeof row?.name === 'string' ? row.name : '';
-      const value = typeof row?.value === 'string' ? row.value : 'unknown';
-      const reason = typeof row?.unavailableReason === 'string' && row.unavailableReason !== ''
-        ? `(${row.unavailableReason})`
-        : '';
-      return `${name}=${value}${reason}`;
+    function fieldOf(feedback, key) {
+      if (feedback === null || typeof feedback !== 'object') return null;
+      if (feedback[key] !== undefined && feedback[key] !== null) return feedback[key];
+      const result = feedback.result !== null && typeof feedback.result === 'object' ? feedback.result : {};
+      return result[key] !== undefined && result[key] !== null ? result[key] : null;
     }
 
-    /** 六轴原值的一行摘要（值为 Host 原样，不做归并）。 */
-    function axisSummaryText(rows) {
-      const list = Array.isArray(rows) ? rows : [];
-      return list.map(axisTextOf).join(' · ');
-    }
-
-    /** 一条轴的证据行：source / observedAt / validUntil / reason / 最后观测。 */
-    function axisEvidenceText(row) {
-      const parts = [];
-      parts.push(axisTextOf(row));
-      if (typeof row?.source === 'string' && row.source !== '') parts.push(`source=${row.source}`);
-      if (Number.isFinite(row?.observedAt)) parts.push(`observedAt=${absoluteTimeText(row.observedAt) ?? formatHostTime(row.observedAt, '—')}`);
-      if (Number.isFinite(row?.validUntil)) parts.push(`validUntil=${absoluteTimeText(row.validUntil) ?? formatHostTime(row.validUntil, '—')}`);
-      if (row?.lastObservation !== null && typeof row?.lastObservation === 'object'
-        && Number.isFinite(row.lastObservation.observedAt)) {
-        parts.push(`lastObservation=${absoluteTimeText(row.lastObservation.observedAt) ?? formatHostTime(row.lastObservation.observedAt, '—')}`);
+    function restoreOf(feedback) {
+      const value = fieldOf(feedback, 'restore');
+      if (value !== null && typeof value === 'object') {
+        return typeof value.status === 'string' ? value.status : 'unknown';
       }
-      return parts.join(' · ');
-    }
-
-    function badge(h, { label, tone, dataName, value }) {
-      return h('span', {
-        className: 'sh-device-badge',
-        'data-sh-device-badge': dataName,
-        'data-sh-device-tone': tone,
-        [dataName]: value,
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '4px',
-          padding: '1px 7px',
-          borderRadius: '999px',
-          border: '.5px solid var(--sh-border-3, var(--dsl-line-strong))',
-          font: 'var(--sh-font-12, 12px)',
-          whiteSpace: 'nowrap',
-        },
-      }, label);
-    }
-
-    function deviceStatusLine(h, key, children, data = {}) {
-      return h('div', {
-        key,
-        className: 'sh-device-status-line',
-        style: {
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'baseline',
-          gap: '6px 10px',
-          font: 'var(--sh-font-12, 12px)',
-          color: 'var(--sh-text-2, var(--dsl-text-2))',
-          minWidth: '0',
-        },
-        ...data,
-      }, ...children);
-    }
-
-    function feedbackNode(h, t, view) {
-      const feedback = view.recent !== null && typeof view.recent === 'object' && view.recent.feedback !== null
-        ? view.recent.feedback
-        : view.feedback;
-      const ref = view.recent !== null && typeof view.recent === 'object' && view.recent.evidenceRef !== null
-        ? view.recent.evidenceRef
-        : (view.evidenceRef ?? null);
-      if (feedback === null || typeof feedback !== 'object') {
-        return deviceStatusLine(h, 'feedback', [t('deviceNoFeedback')], {
-          'data-sh-device-feedback': 'none',
-        });
-      }
-      const time = Number.isFinite(feedback.hostTime) ? formatHostTime(feedback.hostTime, t('timeUnavailable')) : t('timeUnavailable');
-      const source = feedback.source === 'device' ? 'device' : t('deviceFeedbackUnknownSource');
-      const text = typeof feedback.text === 'string' ? feedback.text : '';
-      const staleTag = view.stale === true ? ` ${t('deviceStaleSuffix')}` : '';
-      return deviceStatusLine(h, 'feedback', [
-        h('span', { key: 'label' }, t('deviceRecentFeedback')),
-        h('span', { key: 'badge', className: 'sh-device-source', 'data-sh-device-feedback-source': feedback.source ?? 'unknown' },
-          `[${source}] ${time}${staleTag}`),
-        h('span', {
-          key: 'text',
-          className: 'sh-device-feedback-text',
-          title: text,
-          style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '52ch' },
-        }, text),
-        ref !== null && typeof ref === 'object'
-          ? h('span', {
-            key: 'evidence',
-            'data-sh-device-evidence': ref.kind,
-            title: `${ref.kind} · ${ref.sessionId ?? ''} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`,
-            style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-          }, `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`)
-          : h('span', {
-            key: 'no-evidence',
-            'data-sh-device-evidence': 'missing',
-            style: { color: 'var(--sh-text-3, var(--dsl-text-3))' },
-          }, t('deviceEvidenceMissing')),
-        ref !== null && typeof ref === 'object' && typeof view.onOpenEvidence === 'function'
-          ? h('button', {
-            key: 'open',
-            type: 'button',
-            className: 'sh-btn',
-            'data-sh-device-evidence-open': ref.kind,
-            onClick: () => view.onOpenEvidence(ref),
-          }, ref.kind === 'log' ? t('deviceOpenInLog') : t('deviceOpenInHistory'))
-          : null,
-      ], { 'data-sh-device-feedback': 'present' });
+      return typeof value === 'string' ? value : null;
     }
 
     /**
-     * 紧凑摘要条。`view` 为模型快照加上：
-     * - `feedback` / `evidenceRef`：面板从当前会话日志得来的兜底反馈（Host `recent` 优先）；
-     * - `onOpenEvidence(ref)` / `onRefresh()`：两个显式动作（打开现有日志/历史、重读投影）。
+     * Host 的 `result.source`（real/simulated）优先；没有 result 的旧/替代后端按
+     * 反馈自带的 simulated/openocd 事实标注，最后才退回 source=debug，不冒充 real。
      */
-    function renderDeviceStatusSummary(h, view, handlers = {}) {
+    function sourceOf(feedback) {
+      const result = feedback?.result !== null && typeof feedback?.result === 'object' ? feedback.result : {};
+      if (typeof result.source === 'string' && result.source !== '') return result.source;
+      if (feedback?.source === 'debug') {
+        if (feedback.simulated === true) return 'simulated';
+        if (feedback.openocd === true) return 'openocd';
+      }
+      return typeof feedback?.source === 'string' && feedback.source !== '' ? feedback.source : null;
+    }
+
+    function observedAtOf(feedback) {
+      if (Number.isFinite(feedback?.observedAt)) return feedback.observedAt;
+      if (Number.isFinite(feedback?.hostTime)) return feedback.hostTime;
+      return null;
+    }
+
+    function snapshotIdOf(feedback, ref) {
+      if (typeof feedback?.snapshotId === 'string' && feedback.snapshotId !== '') return feedback.snapshotId;
+      if (ref !== null && typeof ref === 'object' && typeof ref.snapshotId === 'string' && ref.snapshotId !== '') {
+        return ref.snapshotId;
+      }
+      return null;
+    }
+
+    /** 完整结果：所有 A7 字段原样列出，`stale` 与 `expired` 分开。 */
+    function feedbackFullTextOf(feedback, ref, t = translateZh) {
+      if (feedback === null || typeof feedback !== 'object') return '';
+      const operationId = fieldOf(feedback, 'operationId');
+      const observedAt = observedAtOf(feedback);
+      const rows = [
+        ['operationId', operationId],
+        ['action', fieldOf(feedback, 'action')],
+        ['phase', fieldOf(feedback, 'phase')],
+        ['sessionId', fieldOf(feedback, 'sessionId')],
+        ['generation', fieldOf(feedback, 'generation')],
+        ['runId', fieldOf(feedback, 'runId')],
+        ['core', fieldOf(feedback, 'coreState')],
+        ['coreState', fieldOf(feedback, 'coreState')],
+        ['restore', restoreOf(feedback)],
+        ['source', sourceOf(feedback)],
+        ['snapshotId', snapshotIdOf(feedback, ref)],
+        ['snapshotState', fieldOf(feedback, 'snapshotState')],
+        ['expired', fieldOf(feedback, 'expired')],
+        ['expiredReason', fieldOf(feedback, 'expiredReason')],
+        ['observedAt', observedAt],
+        ['stale', fieldOf(feedback, 'stale')],
+        ['staleReason', fieldOf(feedback, 'staleReason')],
+        ['captureStatus', fieldOf(feedback, 'captureStatus')],
+        ['before', fieldOf(feedback, 'before')],
+        ['after', fieldOf(feedback, 'after')],
+        ['stopId', fieldOf(feedback, 'stopId')],
+        ['error', fieldOf(feedback, 'error')],
+        ['warning', fieldOf(feedback, 'warning')],
+        ['evidenceRef', ref],
+      ];
+      const lines = [];
+      for (const [key, value] of rows) {
+        if (value === null || value === undefined) continue;
+        lines.push(`${key}=${typeof value === 'object' ? JSON.stringify(value) : String(value)}`);
+      }
+      const fullText = typeof feedback.fullText === 'string' ? feedback.fullText
+        : (typeof feedback.text === 'string' ? feedback.text : '');
+      if (fullText !== '') lines.push(`${t('deviceFeedbackFullResult') ?? 'text'}=${fullText}`);
+      return lines.join('\n');
+    }
+
+    function evidenceTextOf(ref, snapshotId, operationId, t) {
+      if (ref === null || typeof ref !== 'object') return t('deviceEvidenceMissing');
+      if (ref.kind === 'snapshot') {
+        return `${t('deviceEvidence')}：snapshot · snapshotId=${ref.snapshotId ?? snapshotId ?? ''}`;
+      }
+      if (ref.kind === 'operation') {
+        return `${t('deviceEvidence')}：operation · operationId=${ref.operationId ?? operationId ?? ''}`;
+      }
+      return `${t('deviceEvidence')}：${ref.kind} · ${ref.kind === 'log' ? `offsetBytes=${ref.offsetBytes ?? 0}` : `byteOffset=${ref.byteOffset ?? 0}`}`;
+    }
+
+    const HINT_COPY = Object.freeze({
+      waiting: Object.freeze({ title: 'debugHintWaitingTitle', body: 'debugHintWaitingBody' }),
+      breakpoint: Object.freeze({ title: 'debugHintBreakpointTitle', body: 'debugHintBreakpointBody' }),
+      'resume-failed': Object.freeze({ title: 'debugHintResumeFailedTitle', body: 'debugHintResumeFailedBody' }),
+      unknown: Object.freeze({ title: 'debugHintUnknownTitle', body: 'debugHintUnknownBody' }),
+    });
+
+    const STOP_HINT_COPY = Object.freeze({
+      stopping: Object.freeze({ title: 'debugHintStoppingTitle', body: 'debugHintStoppingBody' }),
+      'cleanup-failed': Object.freeze({ title: 'debugHintCleanupFailedTitle', body: 'debugHintCleanupFailedBody' }),
+      'restore-unverified': Object.freeze({ title: 'debugHintRestoreUnverifiedTitle', body: 'debugHintRestoreUnverifiedBody' }),
+      unknown: Object.freeze({ title: 'debugHintUnknownTitle', body: 'debugHintUnknownBody' }),
+    });
+
+    function stopHintKindOf(stop) {
+      if (stop === null || typeof stop !== 'object') return null;
+      if (stop.state === 'stopping' || stop.state === 'cleanup-failed' || stop.state === 'restore-unverified') return stop.state;
+      if (stop.state === 'unknown') return 'unknown';
+      return null;
+    }
+
+    function stopStateTextOf(stop, t) {
+      if (stop === null || typeof stop !== 'object') return null;
+      if (stop.state === 'stopping') return `${t('debugRecordStopping')}（${t('debugCleanupStopping')}）`;
+      if (stop.state === 'cleanup-complete') return t('debugRecordCleanupComplete');
+      if (stop.state === 'cleanup-failed') return t('debugRecordCleanupFailed');
+      if (stop.state === 'restore-unverified') return t('debugRecordRestoreUnverified');
+      if (stop.state === 'unknown') return t('debugRecordStopUnknown');
+      return null;
+    }
+
+    function stopTagOf(stop, t) {
+      if (stop === null || typeof stop !== 'object') return null;
+      if (stop.state === 'stopping') return t('debugRecordStopping');
+      if (stop.state === 'cleanup-complete') return t('debugRecordCleanupComplete');
+      if (stop.state === 'cleanup-failed') return t('debugRecordCleanupFailed');
+      if (stop.state === 'restore-unverified') return t('debugRecordRestoreUnverified');
+      if (stop.state === 'unknown') return t('debugRecordStopUnknown');
+      return null;
+    }
+
+    function cleanupTextOf(stop, t) {
+      if (stop === null || typeof stop !== 'object') return null;
+      if (stop.state === 'stopping') return t('debugCleanupStopping');
+      if (stop.state === 'cleanup-complete') return t('debugCleanupComplete');
+      if (stop.state === 'cleanup-failed') return t('debugCleanupFailed');
+      if (stop.state === 'restore-unverified') return t('debugCleanupRestoreUnverified');
+      return t('debugCleanupUnknown');
+    }
+
+    function renderStopHint(h, view, record, t) {
+      const stop = record !== null && record.stop !== null && record.stop !== undefined
+        ? record.stop
+        : (view.feedback !== null && typeof view.feedback === 'object' ? paneDebugStopStateOf(view.feedback) : null);
+      const kind = stopHintKindOf(stop);
+      if (kind === null) return null;
+      const copy = STOP_HINT_COPY[kind];
+      const dotClass = kind === 'stopping' ? 'dsl-dot-amber' : (kind === 'unknown' ? 'dsl-dot-gray' : 'dsl-dot-red');
+      const operationId = record?.operationId ?? (view.feedback?.operationId ?? null);
+      const phase = record?.phase ?? (view.feedback?.phase ?? null);
+      const generation = Number.isInteger(record?.generation) ? record.generation : null;
+      return h('div', {
+        key: 'debug-hint',
+        className: `dsl-presence dsl-presence-debug dsl-presence-debug-${kind}`,
+        role: kind === 'stopping' || kind === 'unknown' ? 'status' : 'alert',
+        'aria-live': 'polite',
+        'data-dsh-debug-hint': kind,
+        'data-dsh-debug-session': view.sessionId,
+        'data-dsh-debug-generation': generation === null ? undefined : String(generation),
+        'data-dsl-session-id': view.sessionId,
+      },
+        h('span', { key: 'dot', className: `dsl-dot ${dotClass}` }),
+        h('div', { key: 'main', className: 'dsl-presence-main' },
+          h('b', null, t(copy.title)),
+          h('span', { className: 'dsl-presence-sub' }, t(copy.body)),
+          phase === null ? null : h('span', { className: 'dsl-presence-sub' }, `phase=${phase}`),
+          operationId === null
+            ? null
+            : h('span', { className: 'dsl-presence-sub' }, `${t('deviceFeedbackOperation')}：${operationId}`),
+        ),
+      );
+    }
+
+    function renderInactiveStopHint(h, view, t) {
+      const records = Array.isArray(view.records) ? view.records : [];
+      const latest = records.length > 0 ? records[records.length - 1] : null;
+      return renderStopHint(h, view, latest, t);
+    }
+
+    /**
+     * 单会话调试提示。
+     *
+     * 返回 `{ chip, hint }`：
+     * - `chip`：标题行里的「调试中」details 块（无调试反馈时为 null）；
+     * - `hint`：只有等待/命中断点/恢复失败/未知时才有的局部单条提示（其余为 null）。
+     *
+     * `view` 来自 `PaneDebugStatusModel` 快照；`sessionId` 由调用方按 pane 显式传入，
+     * 渲染层不再猜「当前焦点是谁」。
+     */
+    function renderPaneDebugStatus(h, view, handlers = {}) {
       const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
-      const source = view !== null && typeof view === 'object' ? view : {};
-      const status = typeof source.status === 'string' ? source.status : 'idle';
+      const none = Object.freeze({ chip: null, hint: null });
+      if (view === null || typeof view !== 'object') return none;
+      const active = view.active === true
+        && view.feedback !== null && typeof view.feedback === 'object'
+        && paneDebugActiveOf(view.feedback);
+      if (!active) {
+        // 调试结束/停止后标题行不保留「调试中」，但停止中/清理失败/恢复未确认仍需一条局部提示。
+        const stopHint = renderInactiveStopHint(h, view, t);
+        return stopHint === null ? none : Object.freeze({ chip: null, hint: stopHint });
+      }
+      const feedback = view.feedback;
+      const ref = feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object'
+        ? feedback.evidenceRef
+        : (view.evidenceRef !== null && typeof view.evidenceRef === 'object' ? view.evidenceRef : null);
+      const operationId = typeof feedback.operationId === 'string' && feedback.operationId !== ''
+        ? feedback.operationId
+        : null;
+      const observedAt = observedAtOf(feedback);
+      const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
+      const snapshotId = snapshotIdOf(feedback, ref);
+      const core = typeof feedback.coreState === 'string' && feedback.coreState !== '' ? feedback.coreState : null;
+      const generation = Number.isInteger(fieldOf(feedback, 'generation')) ? fieldOf(feedback, 'generation') : null;
+      const restore = restoreOf(feedback);
+      const source = sourceOf(feedback);
+      const stale = feedback.stale === true;
+      const expired = feedback.expired === true;
+      const expiredReason = typeof feedback.expiredReason === 'string' && feedback.expiredReason !== ''
+        ? feedback.expiredReason
+        : null;
+      const evidenceText = evidenceTextOf(ref, snapshotId, operationId, t);
+      const openable = ref !== null && typeof ref === 'object' && (ref.kind === 'log' || ref.kind === 'raw');
+      const fullText = feedbackFullTextOf(feedback, ref, t);
       const refresh = typeof handlers.onRefresh === 'function' ? handlers.onRefresh : null;
-      const frame = (children, data = {}) => h('section', {
-        className: 'sh-device-status',
-        'data-sh-device-status': status,
-        'data-sh-device-stale': source.stale === true ? 'true' : 'false',
-        ...data,
-        style: {
-          flex: 'none',
-          display: 'grid',
-          gap: '4px',
-          padding: '8px 12px',
-          border: '.5px solid var(--sh-border-4, var(--dsl-line))',
-          borderRadius: 'var(--sh-radius-4, 10px)',
-          background: 'var(--sh-bg-2, var(--dsl-bg-elev))',
-          color: 'var(--sh-text-1, var(--dsl-text))',
-          minWidth: '0',
+      const openEvidence = typeof handlers.onOpenEvidence === 'function' ? handlers.onOpenEvidence : null;
+
+      const summaryChildren = [
+        h('span', { key: 'tag', className: 'dsl-debug-chip-tag' }, t('debugActive')),
+        operationId === null
+          ? null
+          : h('span', {
+            key: 'operation',
+            'data-sh-device-operation-id': operationId,
+            className: 'dsl-debug-chip-op',
+          }, operationId),
+        core === null ? null : h('span', { key: 'core', 'data-sh-device-core': core }, `core=${core}`),
+        restore === null ? null : h('span', { key: 'restore', 'data-sh-device-restore': restore }, `restore=${restore}`),
+        source === null ? null : h('span', { key: 'source', 'data-sh-device-source': source }, `source=${source}`),
+        snapshotId === null
+          ? null
+          : h('span', {
+            key: 'snapshot',
+            'data-sh-device-snapshot-id': snapshotId,
+          }, `${t('deviceFeedbackSnapshot')} ${snapshotId}`),
+        observedAt === null
+          ? null
+          : h('span', {
+            key: 'observed',
+            'data-sh-device-feedback-observed-at': String(observedAt),
+            title: observedText ?? undefined,
+          }, `${t('deviceFeedbackObservedAt')} ${observedText ?? formatHostTime(observedAt, '—')}`),
+        h('span', { key: 'evidence', 'data-sh-device-evidence': ref === null ? 'missing' : ref.kind, title: fullText },
+          evidenceText),
+        expired
+          ? h('span', {
+            key: 'expired',
+            'data-sh-device-feedback-expired': 'true',
+            ...expiredReason === null ? {} : { 'data-sh-device-feedback-expired-reason': expiredReason },
+            className: 'dsl-debug-chip-expired',
+          }, `${t('deviceFeedbackExpired')}${expiredReason === null ? '' : `（${expiredReason}）`}`)
+          : null,
+        stale
+          ? h('span', {
+            key: 'stale',
+            'data-sh-device-feedback-stale': 'true',
+            className: 'dsl-debug-chip-stale',
+          }, t('deviceStaleSuffix'))
+          : null,
+      ].filter((part) => part !== null);
+
+      const chip = h('details', {
+        key: 'debug-chip',
+        className: 'dsl-debug-chip',
+        // A7 的稳定选择器：现在挂在所属 pane 的标题行，按会话绑定（见 data-dsh-debug-session）。
+        'data-sh-device-summary': 'true',
+        'data-sh-device-feedback-details': 'true',
+        'data-sh-device-session-id': view.sessionId,
+        'data-dsh-debug-session': view.sessionId,
+        'data-dsh-debug-generation': generation === null ? undefined : String(generation),
+        'data-dsh-debug-kind': view.kind ?? 'debugging',
+        'data-sh-device-feedback-source': typeof feedback.source === 'string' ? feedback.source : 'unknown',
+        // 展开完整证据是按需刷新点：只重读设备投影，不发任何调试动作。
+        onToggle: (event) => {
+          const open = event !== null && typeof event === 'object'
+            && event.currentTarget !== null && event.currentTarget !== undefined
+            && event.currentTarget.open === true;
+          if (open && refresh !== null) refresh();
         },
-      }, ...children);
+      },
+        h('summary', { key: 'summary', className: 'dsl-debug-chip-summary', title: fullText }, summaryChildren),
+        h('pre', {
+          key: 'full',
+          className: 'dsl-debug-chip-full',
+          'data-sh-device-feedback-full': 'true',
+        }, fullText),
+        openable && openEvidence !== null
+          ? h('button', {
+            key: 'open-evidence',
+            type: 'button',
+            className: 'sh-btn',
+            'data-sh-device-evidence-open': ref.kind,
+            onClick: () => openEvidence(ref),
+          }, ref.kind === 'log' ? t('deviceOpenInLog') : t('deviceOpenInHistory'))
+          : null,
+        refresh === null
+          ? null
+          : h('button', {
+            key: 'refresh',
+            type: 'button',
+            className: 'sh-btn',
+            'data-sh-device-refresh': 'true',
+            onClick: () => refresh(),
+          }, t('deviceRefresh')),
+      );
 
-      if (status === 'idle' || status === 'loading') {
-        return frame([
-          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-          h('span', { key: 'loading' }, t('deviceStatusLoading')),
-        ], { 'data-sh-device-empty': 'loading' });
-      }
-      if (status === 'unavailable') {
-        const error = source.error !== null && typeof source.error === 'object' ? source.error : {};
-        return frame([
-          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-          h('span', { key: 'copy', 'data-sh-device-unavailable': error.code ?? 'unavailable' }, t('deviceStatusUnavailable')),
-          typeof error.code === 'string' && error.code !== ''
-            ? h('span', { key: 'code', style: { color: 'var(--sh-text-3, var(--dsl-text-3))' } }, `${error.code}${error.message ? `: ${error.message}` : ''}`)
-            : null,
-          refresh !== null
-            ? h('button', { key: 'retry', type: 'button', className: 'sh-btn', 'data-sh-device-refresh': 'true', onClick: refresh }, t('retry'))
-            : null,
-        ], { 'data-sh-device-unavailable': 'true' });
-      }
-
-      const selected = source.selected !== null && typeof source.selected === 'object' ? source.selected : null;
-      if (selected === null) {
-        return frame([
-          h('span', { key: 'title', style: { font: 'var(--sh-font-13-strong, 600 13px)' } }, t('deviceStatusHeading')),
-          h('span', { key: 'empty', 'data-sh-device-empty': 'true' }, t('deviceStatusEmpty')),
-          refresh !== null
-            ? h('button', { key: 'refresh', type: 'button', className: 'sh-btn', 'data-sh-device-refresh': 'true', onClick: refresh }, t('retry'))
-            : null,
-        ]);
-      }
-
-      const binding = typeof source.binding === 'string' ? source.binding : null;
-      const displayState = typeof source.displayState === 'string' ? source.displayState : 'unknown';
-      const displayLabel = displayStateLabelOf(t, displayState);
-      const conflict = source.conflict === true;
-      const alias = typeof selected.alias === 'string' && selected.alias !== '' ? selected.alias : null;
-      const deviceId = typeof selected.deviceId === 'string' ? selected.deviceId : '';
-      const rows = Array.isArray(source.axisRows) ? source.axisRows : [];
-      const staleReason = rows.find((row) => typeof row.unavailableReason === 'string' && row.unavailableReason !== '')?.unavailableReason ?? null;
-      // 证据缺口是 Host 的账（droppedLines/连接丢帧），不是设备故障；单独成一句，不并入「异常」。
-      const droppedLines = Number.isFinite(source.droppedLines) ? Math.max(0, Math.round(source.droppedLines)) : 0;
-      const streamGapLines = Number.isFinite(source.streamGapLines) ? Math.max(0, Math.round(source.streamGapLines)) : 0;
-      const hasGap = droppedLines > 0 || streamGapLines > 0;
-      const interfaceRow = rows.find((row) => row.name === 'interface') ?? null;
-      // 无板夹具：轴来源以 `fixture` 开头时必须在画面上标注「夹具模拟」，不能当成实机结果。
-      const fixture = rows.some((row) => typeof row.source === 'string' && row.source.startsWith('fixture'));
-      const capturedAt = absoluteTimeText(source.capturedAt);
-      const lastObserved = absoluteTimeText(source.lastObservedAt);
-      const staleTag = source.stale === true ? t('deviceStaleSuffix') : '';
-
-      const onlineText = interfaceRow === null
-        ? t('deviceOnlineEvidence') + '：' + t('deviceUnknown')
-        : [
-          `${t('deviceOnlineEvidence')}：interface=${interfaceRow.value}`,
-          interfaceRow.unavailableReason !== null ? `(${interfaceRow.unavailableReason})` : null,
-          interfaceRow.source !== null ? `source=${interfaceRow.source}` : null,
-          Number.isFinite(interfaceRow.observedAt) ? `observedAt=${absoluteTimeText(interfaceRow.observedAt) ?? formatHostTime(interfaceRow.observedAt, '—')}` : null,
-          Number.isFinite(interfaceRow.validUntil) ? `validUntil=${absoluteTimeText(interfaceRow.validUntil) ?? formatHostTime(interfaceRow.validUntil, '—')}` : null,
-        ].filter((part) => part !== null).join(' · ');
-
-      return frame([
-        h('div', {
-          key: 'head',
-          className: 'sh-device-status-head',
-          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', minWidth: '0' },
+      const copy = HINT_COPY[view.kind] ?? null;
+      const hint = copy === null
+        ? null
+        : h('div', {
+          key: 'debug-hint',
+          className: `dsl-presence dsl-presence-debug dsl-presence-debug-${view.kind}`,
+          role: view.kind === 'resume-failed' ? 'alert' : 'status',
+          'aria-live': 'polite',
+          'data-dsh-debug-hint': view.kind,
+          'data-dsh-debug-session': view.sessionId,
+          'data-dsh-debug-generation': generation === null ? undefined : String(generation),
+          'data-dsl-session-id': view.sessionId,
         },
-          h('span', { key: 'title', className: 'sh-device-status-title', 'data-sh-device-id': deviceId, style: { font: 'var(--sh-font-13-strong, 600 13px)' } },
-            `${t('deviceStatusHeading')} · ${alias ?? deviceId}`),
-          badge(h, {
-            label: binding === null ? t('deviceBindingUnknown') : bindingLabelOf(t, binding),
-            tone: BINDING_TONE[binding] ?? 'neutral',
-            dataName: 'data-sh-device-binding',
-            value: binding ?? 'unknown',
-          }),
-          badge(h, {
-            label: displayLabel,
-            tone: DISPLAY_TONE[displayState] ?? 'neutral',
-            dataName: 'data-sh-device-state',
-            value: displayState,
-          }),
-          conflict ? h('span', { key: 'conflict', 'data-sh-device-conflict': 'true', style: { color: 'var(--sh-danger, #e04a4a)' } }, t('deviceStateConflict')) : null,
-          fixture ? h('span', {
-            key: 'fixture',
-            className: 'sh-device-fixture',
-            'data-sh-device-fixture': 'true',
-            style: { color: 'var(--sh-warn, #e0a02a)' },
-          }, t('deviceFixtureTag')) : null,
-          source.stale === true
-            ? h('span', { key: 'stale', 'data-sh-device-stale-tag': 'true' }, `${t('deviceStaleSuffix')}${lastObserved !== null ? ` · ${t('deviceLastObserved')} ${lastObserved}` : ''}`)
-            : null,
-          capturedAt !== null
-            ? h('span', { key: 'captured', style: { color: 'var(--sh-text-3, var(--dsl-text-3))' } }, `${t('deviceCapturedAt')} ${capturedAt}`)
-            : null,
-          refresh !== null
-            ? h('button', {
-              key: 'refresh',
-              type: 'button',
-              className: 'sh-btn',
-              'data-sh-device-refresh': 'true',
-              onClick: refresh,
-            }, t('deviceRefresh'))
-            : null,
-        ),
-        deviceStatusLine(h, 'online', [onlineText], { 'data-sh-device-online': 'true' }),
-        deviceStatusLine(h, 'axes', [axisSummaryText(rows)], { 'data-sh-device-axes': 'true' }),
-        deviceStatusLine(h, 'operator', [
-          `${t('deviceOperator')} / ${t('deviceCurrentAction')} / ${t('devicePhase')} / ${t('deviceProgress')} / ${t('deviceWaitingReason')}：${t('deviceNotProvidedBatch2')}`,
-        ], { 'data-sh-device-operator': 'not-provided' }),
-        feedbackNode(h, t, { ...source, onOpenEvidence: handlers.onOpenEvidence }),
-        deviceStatusLine(h, 'verification', [
-          h('span', { key: 'label' }, `${t('deviceVerification')}：`),
-          h('span', { key: 'value', 'data-sh-device-verification': 'unverified' }, t('deviceUnverified')),
-          h('span', { key: 'exception-label' }, ` · ${t('deviceRecentException')}：`),
-          h('span', {
-            key: 'exception',
-            'data-sh-device-exception': source.error !== null && typeof source.error === 'object'
-              ? 'error'
-              : (source.stale === true ? 'stale' : (hasGap ? 'gap' : 'none')),
-          }, source.error !== null && typeof source.error === 'object' && typeof source.error.code === 'string'
-            ? source.error.code
-            : (source.stale === true
-              ? (binding === 'offline'
-                ? `${t('deviceStateDisconnected')}（binding=offline）`
-                : `${t('deviceStaleSuffix')}${staleReason !== null ? ` · ${staleReason}` : ''}`)
-              : (hasGap
-                ? `${t('deviceEvidenceGap')}：${droppedLines} 行 / ${streamGapLines} 连接丢帧`
-                : t('deviceNoException')))),
-        ]),
-        deviceStatusLine(h, 'external', [
-          `${t('deviceExternal')}：${t('deviceNotIntegrated')}`,
-        ], { 'data-sh-device-external': 'not-integrated' }),
-        h('details', { key: 'details', className: 'sh-device-status-details', 'data-sh-device-details': 'true' },
-          h('summary', { key: 'summary', style: { cursor: 'pointer', font: 'var(--sh-font-12, 12px)' } }, t('deviceExpandAxes')),
-          h('div', {
-            key: 'rows',
-            style: { display: 'grid', gap: '2px', paddingTop: '4px', font: 'var(--sh-font-12, 12px)', color: 'var(--sh-text-2, var(--dsl-text-2))' },
-          },
-            rows.map((row) => h('div', { key: row.name, 'data-sh-device-axis': row.name }, axisEvidenceText(row))),
-            source.selected !== null && typeof source.selected === 'object' && Array.isArray(source.selected.candidates)
-              ? h('div', { key: 'candidates', 'data-sh-device-candidates': String(source.selected.candidates.length) },
-                `${t('deviceCandidates')}：${source.selected.candidates.length}`)
-              : null,
+          h('span', { key: 'dot', className: `dsl-dot ${view.kind === 'resume-failed' ? 'dsl-dot-red' : 'dsl-dot-amber'}` }),
+          h('div', { key: 'main', className: 'dsl-presence-main' },
+            h('b', null, t(copy.title)),
+            h('span', { className: 'dsl-presence-sub' }, t(copy.body)),
+            operationId === null
+              ? null
+              : h('span', { className: 'dsl-presence-sub' }, `${t('deviceFeedbackOperation')}：${operationId}`),
           ),
-        ),
+        );
+
+      return Object.freeze({ chip, hint });
+    }
+
+    /* ───────────────────────── 过程记录与只读现场 ───────────────────────── */
+
+    function sceneGapNode(h, key, label, state, text) {
+      return h('div', {
+        key: `gap-${key}`,
+        className: 'dsl-debug-scene-gap',
+        'data-dsh-scene-gap': key,
+        'data-dsh-scene-gap-state': state,
+      },
+        h('b', null, label),
+        h('span', null, text),
+      );
+    }
+
+    function sceneFieldRow(h, key, label, value, attrs = {}) {
+      return h('div', {
+        key: `field-${key}`,
+        className: 'dsl-debug-scene-row',
+        'data-dsh-scene-field': key,
+      },
+        h('dt', null, label),
+        h('dd', attrs, value),
+      );
+    }
+
+    function snapshotStateTextOf(state, reason, t) {
+      if (state === 'expired') return `${t('debugSceneExpired')}${reason === null ? '' : `（${reason}）`}`;
+      if (state === 'evicted') return `${t('debugSceneEvicted')}${reason === null ? '' : `（${reason}）`}`;
+      if (state === 'unknown') return t('debugSceneValidityUnknown');
+      if (state === 'mismatch') return t('debugSceneSnapshotMismatch');
+      return t('debugSceneSnapshotUnavailable');
+    }
+
+    function sceneSnapshotSection(h, key, label, children, attrs = {}) {
+      return h('section', {
+        key: `snapshot-${key}`,
+        className: 'dsl-debug-scene-snapshot-section',
+        'data-dsh-scene-snapshot-section': key,
+        ...attrs,
+      },
+        h('b', { key: 'label', className: 'dsl-debug-scene-snapshot-label' }, label),
+        ...(Array.isArray(children) ? children : [children]).filter((child) => child !== null && child !== undefined),
+      );
+    }
+
+    function sceneValueLine(h, key, text, attrs = {}) {
+      return h('div', { key, className: 'dsl-debug-scene-value', ...attrs }, text);
+    }
+
+    function symbolTextOf(source, t) {
+      const symbol = source?.symbol ?? null;
+      if (symbol === null) {
+        return source?.captured === false ? t('debugSceneSourcePcGap') : t('debugSceneSourceSymbolGap');
+      }
+      const offset = Number.isInteger(symbol.offset) ? `+0x${symbol.offset.toString(16)}` : '';
+      const nearest = symbol.containsPc === false ? t('debugSceneSymbolNearestOnly') : '';
+      return `${symbol.name ?? '?'}${offset}${nearest}`;
+    }
+
+    /**
+     * 快照正文（B1）：只渲染 Host 只读投影给的有界 `snapshotExcerpt`。
+     * 有值就显示原值；行号/上下文单独标“未采集”，与变量/寄存器的“未提供”分开。
+     */
+    function renderSnapshotExcerpt(h, excerpt, t) {
+      const source = excerpt.source !== null && typeof excerpt.source === 'object' ? excerpt.source : {};
+      const elf = source.elf !== null && typeof source.elf === 'object' ? source.elf : null;
+      const registerItems = Array.isArray(excerpt.registers?.items) ? excerpt.registers.items : [];
+      const variableItems = Array.isArray(excerpt.variables?.items) ? excerpt.variables.items : [];
+      const taskItems = Array.isArray(excerpt.tasks?.items) ? excerpt.tasks.items : [];
+      const memoryBlocks = Array.isArray(excerpt.memory) ? excerpt.memory : [];
+      const missingRegisters = Array.isArray(excerpt.missing)
+        ? excerpt.missing.filter((item) => item?.kind === 'register' && typeof item?.name === 'string')
+        : [];
+      const sections = [];
+
+      sections.push(sceneSnapshotSection(h, 'source', t('debugSceneSourceContext'), [
+        sceneValueLine(h, 'pc',
+          source.captured === true
+            ? `${t('debugSceneSourcePc')} ${source.pc} · ${t('debugSceneSourceSymbol')} ${symbolTextOf(source, t)}`
+            : t('debugSceneSourcePcGap'),
+          {
+            'data-dsh-scene-source-pc': typeof source.pc === 'string' ? source.pc : 'not-captured',
+            'data-dsh-scene-source-symbol': typeof source.symbol?.name === 'string' ? source.symbol.name : 'not-captured',
+          }),
+        elf === null
+          ? null
+          : sceneValueLine(h, 'elf',
+            `ELF ${elf.ref ?? '—'} · sha256=${typeof elf.sha256 === 'string' ? elf.sha256.slice(0, 12) : '—'}… · `
+            + `match=${elf.match?.verified === true ? 'verified' : 'unverified'}`,
+            { 'data-dsh-scene-source-elf': typeof elf.ref === 'string' ? elf.ref : 'unknown' }),
+        sceneValueLine(h, 'line',
+          source.line?.available === true
+            ? `${t('debugSceneSourceLine')} ${source.line.text ?? ''}`
+            : t('debugSceneSourceLineGap'),
+          { 'data-dsh-scene-source-line': source.line?.available === true ? 'available' : 'not-captured' }),
       ], {
-        'data-sh-device-id': deviceId,
-        'data-sh-device-binding': binding ?? 'unknown',
-        'data-sh-device-state': displayState,
-      });
+        'data-dsh-scene-source': source.captured === true ? 'available' : 'not-captured',
+      }));
+
+      sections.push(sceneSnapshotSection(h, 'variables', t('debugSceneVariables'),
+        variableItems.length === 0
+          ? [sceneValueLine(h, 'empty', t('debugSceneVariablesEmpty'), { 'data-dsh-scene-variables-gap': 'not-captured' })]
+          : [
+            ...variableItems.map((item) => sceneValueLine(h, `var-${item.name ?? item.address ?? 'x'}`,
+              `${item.name ?? '?'} = ${item.status === 'ok' ? (item.value ?? '—') : t('debugSceneNotCapturedShort')}`
+              + `（${item.address ?? '—'} · size=${item.size ?? '—'}${item.truncatedValue === true ? ' · ' + t('debugSceneValueFirst8') : ''}`
+              + `${item.symbolMatch === null || item.symbolMatch === undefined ? '' : ` · match=${item.symbolMatch}`}）`,
+              {
+                'data-dsh-scene-variable': item.name ?? 'unknown',
+                'data-dsh-scene-variable-state': item.status ?? 'unknown',
+                ...typeof item.value === 'string' ? { 'data-dsh-scene-variable-value': item.value } : {},
+              })),
+            // P2：集合级截断要写清「共 N 个、只显示前 M 个」，别让有界摘要看起来像全集。
+            ...excerpt.variables?.truncated === true
+              ? [sceneValueLine(h, 'variables-truncated',
+                t('debugSceneVariablesTruncated', {
+                  total: Number.isInteger(excerpt.variables.total) ? excerpt.variables.total : variableItems.length,
+                  shown: variableItems.length,
+                }),
+                { 'data-dsh-scene-variables-truncated': 'true' })]
+              : [],
+          ],
+        { 'data-dsh-scene-variables': variableItems.length > 0 ? 'available' : 'not-captured' }));
+
+      sections.push(sceneSnapshotSection(h, 'registers', t('debugSceneRegisters'),
+        registerItems.length === 0
+          ? [sceneValueLine(h, 'empty', t('debugSceneRegistersEmpty'), { 'data-dsh-scene-registers-gap': 'not-captured' })]
+          : [
+            ...registerItems.map((item) => sceneValueLine(h, `reg-${item.name}`,
+              `${item.name} = ${item.value}`,
+              {
+                'data-dsh-scene-register': item.name,
+                'data-dsh-scene-register-value': item.value,
+              })),
+            ...excerpt.registers?.truncated === true
+              ? [sceneValueLine(h, 'registers-truncated',
+                t('debugSceneRegistersTruncated', {
+                  total: Number.isInteger(excerpt.registers.total) ? excerpt.registers.total : registerItems.length,
+                  shown: registerItems.length,
+                }),
+                { 'data-dsh-scene-registers-truncated': 'true' })]
+              : [],
+            ...missingRegisters.length === 0
+              ? []
+              : [sceneValueLine(h, 'missing',
+                `${t('debugSceneNotCapturedShort')}：${missingRegisters.map((item) => `${item.name}（${item.reason ?? '—'}）`).join('、')}`,
+                { 'data-dsh-scene-registers-missing': missingRegisters.map((item) => item.name).join(',') })],
+            // P2：missing 自身也有条数上限；只在确有省略时补集合级提示。
+            ...Number.isInteger(excerpt.missingTotal) && Array.isArray(excerpt.missing) && excerpt.missingTotal > excerpt.missing.length
+              ? [sceneValueLine(h, 'missing-truncated',
+                t('debugSceneMissingTruncated', {
+                  total: excerpt.missingTotal,
+                  shown: excerpt.missing.length,
+                }),
+                { 'data-dsh-scene-missing-truncated': 'true' })]
+              : [],
+          ],
+        { 'data-dsh-scene-registers': registerItems.length > 0 ? 'available' : 'not-captured' }));
+
+      if (taskItems.length > 0) {
+        sections.push(sceneSnapshotSection(h, 'tasks', t('debugSceneTasks'), [
+          ...taskItems.map((item, index) => sceneValueLine(h, `task-${index}`,
+            item.status === 'ok'
+              ? `TCB ${item.currentTcbPointer ?? '—'}（${item.note ?? 'CPU0 current-TCB pointer'}）`
+              : `未采集：${item.status ?? 'unknown'}`,
+            {
+              'data-dsh-scene-task': String(index),
+              'data-dsh-scene-task-value': item.currentTcbPointer ?? 'not-captured',
+            })),
+          ...excerpt.tasks?.truncated === true
+            ? [sceneValueLine(h, 'tasks-truncated',
+              t('debugSceneTasksTruncated', {
+                total: Number.isInteger(excerpt.tasks.total) ? excerpt.tasks.total : taskItems.length,
+                shown: taskItems.length,
+              }),
+              { 'data-dsh-scene-tasks-truncated': 'true' })]
+            : [],
+        ], { 'data-dsh-scene-tasks': 'available' }));
+      }
+
+      if (memoryBlocks.length > 0) {
+        sections.push(sceneSnapshotSection(h, 'memory', t('debugSceneMemory'),
+          memoryBlocks.map((block, index) => sceneValueLine(h, `mem-${index}`,
+            `${block.address ?? '—'} · ${block.capturedBytes ?? 0}/${block.length ?? 0}B`
+            + `${block.truncated === true ? t('debugSceneTruncated') : ''}：${Array.isArray(block.bytes) ? block.bytes.join(' ') : ''}`,
+            {
+              'data-dsh-scene-memory': String(index),
+              'data-dsh-scene-memory-address': block.address ?? 'unknown',
+              'data-dsh-scene-memory-bytes': Array.isArray(block.bytes) ? block.bytes.join(' ') : '',
+            })),
+          { 'data-dsh-scene-memory-state': 'available' }));
+      } else {
+        sections.push(sceneSnapshotSection(h, 'memory', t('debugSceneMemory'),
+          [sceneValueLine(h, 'empty', t('debugSceneMemoryEmpty'), { 'data-dsh-scene-memory-gap': 'not-captured' })],
+          { 'data-dsh-scene-memory-state': 'not-captured' }));
+      }
+
+      if (excerpt.stack !== null && excerpt.stack !== undefined) {
+        const stack = excerpt.stack;
+        sections.push(sceneSnapshotSection(h, 'stack', t('debugSceneStack'),
+          [sceneValueLine(h, 'stack',
+            `${stack.pointer ?? '—'} · depth=${stack.depth ?? 0}${stack.truncated === true ? t('debugSceneTruncated') : ''}：`
+            + `${Array.isArray(stack.words) ? stack.words.join(' ') : ''}`,
+            { 'data-dsh-scene-stack': 'available' })],
+          { 'data-dsh-scene-stack-state': 'available' }));
+      }
+
+      return sections;
+    }
+
+    /** 复验正文（B1）：条件/判定/计数/异常样本引用，全部来自 Host 已有实验摘要。 */
+    function renderExperimentExcerpt(h, excerpt, t) {
+      if (excerpt.available !== true) {
+        const state = excerpt.state === 'expired' || excerpt.state === 'evicted'
+          ? 'evicted'
+          : (excerpt.state === 'mismatch' ? 'mismatch' : 'not-provided');
+        const text = state === 'evicted' ? t('debugSceneExperimentEvicted')
+          : state === 'mismatch' ? t('debugSceneExperimentMismatch')
+            : t('debugSceneExperimentUnavailable');
+        return [
+          sceneGapNode(h, 'reverify-condition', `${t('debugSceneReverify')} · ${t('debugSceneReverifyCondition')}`, state, text),
+          sceneGapNode(h, 'reverify-result', `${t('debugSceneReverify')} · ${t('debugSceneReverifyResult')}`, state, text),
+          sceneGapNode(h, 'reverify-anomaly', `${t('debugSceneReverify')} · ${t('debugSceneReverifyAnomaly')}`, state, text),
+        ];
+      }
+      const conditions = excerpt.conditions !== null && typeof excerpt.conditions === 'object' ? excerpt.conditions : {};
+      const compare = conditions.compare !== null && typeof conditions.compare === 'object' ? conditions.compare : {};
+      const trigger = conditions.trigger !== null && typeof conditions.trigger === 'object' ? conditions.trigger : {};
+      const counts = excerpt.counts !== null && typeof excerpt.counts === 'object' ? excerpt.counts : {};
+      const samples = Array.isArray(excerpt.abnormal?.samples) ? excerpt.abnormal.samples : [];
+      const conditionText = `${compare.metric ?? '—'} ${compare.op ?? '—'} ${compare.threshold ?? '—'}`
+        + ` · repeat=${conditions.repeat ?? '—'} · requiredEvents=${conditions.requiredEvents ?? '—'}`
+        + ` · timeoutMs=${conditions.timeoutMs ?? '—'} · onGap=${conditions.onGap ?? '—'}`
+        + ` · trigger.contains=${trigger.contains ?? '—'}`;
+      const resultText = excerpt.verdict === null || excerpt.verdict === undefined
+        ? `${t('debugSceneExperimentState')} ${excerpt.state ?? '—'} · ${t('debugSceneExperimentRunning')}`
+        : `${t('debugSceneExperimentState')} ${excerpt.state ?? '—'} · ${t('debugSceneExperimentVerdict')} `
+          + `${excerpt.verdict} · pass=${excerpt.pass === null || excerpt.pass === undefined ? '—' : String(excerpt.pass)}`;
+      const countText = `${t('debugSceneExperimentCounts')} valid=${counts.valid ?? '—'}`
+        + ` · abnormal=${counts.abnormal ?? '—'} · invalid=${counts.invalid ?? '—'}`
+        + ` · passed=${counts.passed ?? '—'} · events=${counts.events ?? '—'}`;
+      const abnormalText = `${t('debugSceneExperimentAbnormal')} count=${excerpt.abnormal?.count ?? 0}`
+        + (samples.length === 0 ? `（${t('debugSceneExperimentNone')}）` : `：${samples.map((sample) => (
+          `${sample.ref ?? '—'} Δ=${sample.deltaMs ?? '—'}ms`
+        )).join('；')}`);
+      return [
+        sceneSnapshotSection(h, 'experiment-condition', `${t('debugSceneReverify')} · ${t('debugSceneReverifyCondition')}`,
+          [sceneValueLine(h, 'condition', conditionText, { 'data-dsh-scene-experiment-condition': conditionText })],
+          { 'data-dsh-scene-experiment': 'available' }),
+        sceneSnapshotSection(h, 'experiment-result', `${t('debugSceneReverify')} · ${t('debugSceneReverifyResult')}`,
+          [sceneValueLine(h, 'result', resultText, {
+            'data-dsh-scene-experiment-result': `${excerpt.verdict ?? 'pending'}|${excerpt.pass === null || excerpt.pass === undefined ? 'null' : String(excerpt.pass)}`,
+          })],
+          { 'data-dsh-scene-experiment-result-state': excerpt.verdict === null || excerpt.verdict === undefined ? 'pending' : 'available' }),
+        sceneSnapshotSection(h, 'experiment-counts', `${t('debugSceneReverify')} · ${t('debugSceneExperimentCounts')}`,
+          [sceneValueLine(h, 'counts', countText, { 'data-dsh-scene-experiment-counts': countText })],
+          {}),
+        sceneSnapshotSection(h, 'experiment-anomaly', `${t('debugSceneReverify')} · ${t('debugSceneReverifyAnomaly')}`,
+          [sceneValueLine(h, 'anomaly', abnormalText, {
+            'data-dsh-scene-experiment-abnormal': String(excerpt.abnormal?.count ?? 0),
+            'data-dsh-scene-experiment-sample-ref': samples[0]?.ref ?? '',
+          })],
+          {}),
+      ];
+    }
+
+    function renderDebugRecordScene(h, record, { t, onOpenEvidence }) {
+      const feedback = record.feedback !== null && typeof record.feedback === 'object' ? record.feedback : {};
+      const ref = record.evidenceRef !== null && typeof record.evidenceRef === 'object'
+        ? record.evidenceRef
+        : (feedback.evidenceRef !== null && typeof feedback.evidenceRef === 'object' ? feedback.evidenceRef : null);
+      const operationId = record.operationId ?? fieldOf(feedback, 'operationId');
+      const debugSessionId = record.debugSessionId ?? fieldOf(feedback, 'sessionId');
+      const generationRaw = Number.isInteger(record.generation) ? record.generation : fieldOf(feedback, 'generation');
+      const generation = Number.isInteger(generationRaw) ? generationRaw : null;
+      const action = record.action ?? fieldOf(feedback, 'action');
+      const phase = record.phase ?? fieldOf(feedback, 'phase');
+      const observedAt = record.observedAt ?? observedAtOf(feedback);
+      const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
+      const core = fieldOf(feedback, 'coreState');
+      const restore = restoreOf(feedback);
+      const source = sourceOf(feedback);
+      const snapshotId = snapshotIdOf(feedback, ref);
+      const snapshotState = fieldOf(feedback, 'snapshotState');
+      const expired = fieldOf(feedback, 'expired') === true || ref?.expired === true
+        || snapshotState === 'expired' || snapshotState === 'evicted';
+      const expiredReason = fieldOf(feedback, 'expiredReason') ?? ref?.reason ?? null;
+      const stale = fieldOf(feedback, 'stale') === true;
+      const captureStatus = fieldOf(feedback, 'captureStatus');
+      const before = fieldOf(feedback, 'before');
+      const after = fieldOf(feedback, 'after');
+      const stopId = fieldOf(feedback, 'stopId');
+      const error = fieldOf(feedback, 'error');
+      const warning = fieldOf(feedback, 'warning');
+      const stop = record.stop ?? paneDebugStopStateOf(feedback);
+      // B1：优先渲染 Host 只读投影带回的快照/实验正文；只有投影明确 unavailable 或缺失时才保留缺口。
+      const snapshotExcerpt = record.snapshotExcerpt !== null && typeof record.snapshotExcerpt === 'object'
+        ? record.snapshotExcerpt
+        : null;
+      const experimentExcerpt = record.experimentExcerpt !== null && typeof record.experimentExcerpt === 'object'
+        ? record.experimentExcerpt
+        : null;
+      // P2：Host 明确说「摘要因 16 KiB 预算未附带」时，缺口文案要说明预算原因，
+      // 不能写成「旧 Host 或非 capture 操作」；仍不伪造任何正文。
+      const excerptOmitted = record.excerptOmitted === true || feedback.excerptOmitted === true;
+      const excerptAvailable = snapshotExcerpt?.available === true;
+      const excerptState = snapshotExcerpt !== null && snapshotExcerpt.available === false
+        ? (typeof snapshotExcerpt.state === 'string' ? snapshotExcerpt.state : 'unavailable')
+        : null;
+      const excerptReason = snapshotExcerpt !== null && typeof snapshotExcerpt.reason === 'string'
+        ? snapshotExcerpt.reason
+        : null;
+      const stopReason = excerptAvailable && snapshotExcerpt.stop !== null && typeof snapshotExcerpt.stop === 'object'
+        ? snapshotExcerpt.stop
+        : null;
+      const stopReasonText = stopReason === null
+        ? t('debugGapStopReason')
+        : (typeof stopReason.reason === 'string' && stopReason.reason !== ''
+          ? `${stopReason.reason}${typeof stopReason.stopId === 'string' ? `（${stopReason.stopId}）` : ''}`
+          : (stopReason.matched === false ? t('debugSceneStopReasonUnmatched') : t('debugSceneNotProvided')));
+      const stopReasonState = stopReason === null
+        ? 'not-provided'
+        : (typeof stopReason.reason === 'string' && stopReason.reason !== ''
+          ? 'captured'
+          : (stopReason.matched === false ? 'unmatched' : 'not-captured'));
+      const completenessParts = [];
+      if (captureStatus !== null) completenessParts.push(`captureStatus=${captureStatus}`);
+      if (snapshotState !== null && snapshotState !== 'none') completenessParts.push(`snapshotState=${snapshotState}`);
+      if (excerptAvailable) {
+        if (typeof snapshotExcerpt.completeness === 'string' && snapshotExcerpt.completeness !== '') {
+          completenessParts.push(`completeness=${snapshotExcerpt.completeness}`);
+        }
+        const consistency = snapshotExcerpt.consistency;
+        if (consistency !== null && typeof consistency === 'object') {
+          if (consistency.capturedWhileHalted === true) completenessParts.push('capturedWhileHalted=true');
+          if (consistency.dmaOrOtherCoreMayWrite === true) completenessParts.push('dmaOrOtherCoreMayWrite=true');
+        }
+      }
+      const completeness = completenessParts.length > 0
+        ? completenessParts.join(' · ')
+        : t('debugSceneNotProvided');
+      const evidenceText = evidenceTextOf(ref, snapshotId, operationId, t);
+      const openable = ref !== null && ref.kind !== undefined && (ref.kind === 'log' || ref.kind === 'raw');
+      const fullText = feedbackFullTextOf(feedback, ref, t);
+      const snapshotKnown = snapshotId !== null || (ref !== null && ref.kind === 'snapshot');
+      const snapshotExpiredState = snapshotState === 'evicted' || expiredReason === 'snapshot-not-found'
+        ? 'evicted'
+        : ((expired || snapshotState === 'expired') ? 'expired' : null);
+
+      const rows = [
+        sceneFieldRow(h, 'operation', t('debugSceneOperation'),
+          operationId ?? t('debugSceneNotProvided'),
+          operationId === null ? {} : { 'data-dsh-scene-operation-id': operationId }),
+        sceneFieldRow(h, 'session', t('debugSceneSession'),
+          debugSessionId ?? t('debugSceneNotProvided'),
+          debugSessionId === null ? {} : { 'data-dsh-scene-session': debugSessionId }),
+        sceneFieldRow(h, 'generation', t('debugSceneGeneration'),
+          generation === null ? t('debugSceneNotProvided') : String(generation),
+          generation === null ? {} : { 'data-dsh-scene-generation': String(generation) }),
+        sceneFieldRow(h, 'action', t('debugSceneAction'),
+          action ?? t('debugSceneNotProvided'),
+          action === null ? {} : { 'data-dsh-scene-action': action }),
+        sceneFieldRow(h, 'phase', t('debugScenePhase'),
+          phase ?? t('debugSceneNotProvided'),
+          phase === null ? {} : { 'data-dsh-scene-phase': phase }),
+        sceneFieldRow(h, 'time', t('debugSceneTime'),
+          observedText ?? t('debugSceneNotProvided'),
+          observedAt === null ? {} : { 'data-dsh-scene-observed-at': String(observedAt) }),
+        sceneFieldRow(h, 'core', t('debugSceneCore'),
+          core ?? t('debugSceneNotProvided'),
+          core === null ? {} : { 'data-dsh-scene-core': core }),
+        sceneFieldRow(h, 'before-after', t('debugSceneBeforeAfter'),
+          before !== null || after !== null
+            ? `${before ?? t('debugSceneNotProvided')} → ${after ?? t('debugSceneNotProvided')}`
+            : t('debugSceneNotProvided'),
+          { 'data-dsh-scene-before-after': `${before ?? ''}|${after ?? ''}` }),
+        sceneFieldRow(h, 'stop-id', t('debugSceneStopId'),
+          stopId ?? t('debugSceneNotProvided'),
+          stopId === null ? {} : { 'data-dsh-scene-stop-id': stopId }),
+        // 有快照摘要就给 Host 实际记录的停止原因；没有摘要时如实写缺口，不把
+        // before/after 或 action 猜成停止原因。
+        sceneFieldRow(h, 'stop-reason', t('debugSceneStop'),
+          stopReasonText,
+          { 'data-dsh-scene-stop-reason': stopReasonState }),
+        sceneFieldRow(h, 'completeness', t('debugSceneCompleteness'),
+          completeness,
+          { 'data-dsh-scene-completeness': captureStatus ?? (snapshotState ?? 'not-provided') }),
+        sceneFieldRow(h, 'restore', t('debugSceneRestore'),
+          restore ?? t('debugSceneNotProvided'),
+          restore === null ? {} : { 'data-dsh-scene-restore': restore }),
+        sceneFieldRow(h, 'source', t('debugSceneSource'),
+          source ?? t('debugSceneNotProvided'),
+          source === null ? {} : { 'data-dsh-scene-source': source }),
+        sceneFieldRow(h, 'evidence', t('debugSceneEvidence'), evidenceText,
+          { 'data-dsh-scene-evidence': ref === null ? 'missing' : ref.kind }),
+      ];
+      if (error !== null) {
+        rows.push(sceneFieldRow(h, 'error', t('debugSceneError'), String(error), { 'data-dsh-scene-error': String(error) }));
+      }
+      if (warning !== null) {
+        rows.push(sceneFieldRow(h, 'warning', t('debugSceneWarning'), String(warning), { 'data-dsh-scene-warning': String(warning) }));
+      }
+      if (stop !== null) {
+        rows.push(sceneFieldRow(h, 'stop-state', t('debugSceneStopState'),
+          stopStateTextOf(stop, t) ?? t('debugSceneNotProvided'),
+          { 'data-dsh-scene-stop-state': stop.state }));
+        rows.push(sceneFieldRow(h, 'cleanup', t('debugSceneCleanup'),
+          cleanupTextOf(stop, t) ?? t('debugSceneNotProvided'),
+          { 'data-dsh-scene-cleanup': stop.cleanup ?? 'unknown' }));
+      }
+
+      const gaps = [];
+      const snapshotSections = [];
+      if (excerptAvailable) {
+        snapshotSections.push(...renderSnapshotExcerpt(h, snapshotExcerpt, t));
+      } else {
+        const unavailableState = excerptState === 'expired' || excerptState === 'evicted' || excerptState === 'mismatch' || excerptState === 'unknown'
+          ? excerptState
+          : null;
+        const unavailableText = unavailableState === null
+          ? null
+          : snapshotStateTextOf(unavailableState, excerptReason, t);
+        const omittedGap = excerptOmitted && unavailableState === null;
+        if (snapshotKnown || ref !== null) {
+          gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'),
+            omittedGap ? 'omitted' : (unavailableState ?? 'not-captured'),
+            omittedGap ? t('debugSceneExcerptOmitted') : (unavailableText ?? t('debugGapSource'))));
+        } else {
+          gaps.push(sceneGapNode(h, 'source-context', t('debugSceneSourceContext'), 'unmatched', t('debugGapSourceUnmatched')));
+        }
+        const contentGapState = omittedGap
+          ? 'omitted'
+          : (unavailableState !== null
+            ? unavailableState
+            : (snapshotExpiredState !== null ? snapshotExpiredState : (snapshotKnown ? 'not-provided' : 'not-captured')));
+        const contentGapText = contentGapState === 'omitted'
+          ? t('debugSceneExcerptOmitted')
+          : (contentGapState === 'expired' || contentGapState === 'evicted' || contentGapState === 'unknown'
+            ? snapshotStateTextOf(contentGapState, expiredReason, t)
+            : (contentGapState === 'mismatch'
+              ? t('debugSceneSnapshotMismatch')
+              : (snapshotKnown ? t('debugGapVariables') : t('debugGapNoSnapshot'))));
+        gaps.push(sceneGapNode(h, 'variables', t('debugSceneVariables'), contentGapState, contentGapText));
+        const registerGapText = contentGapState === 'omitted'
+          ? t('debugSceneExcerptOmitted')
+          : (contentGapState === 'expired' || contentGapState === 'evicted' || contentGapState === 'unknown'
+            ? snapshotStateTextOf(contentGapState, expiredReason, t)
+            : (contentGapState === 'mismatch'
+              ? t('debugSceneSnapshotMismatch')
+              : (snapshotKnown ? t('debugGapRegisters') : t('debugGapNoSnapshot'))));
+        gaps.push(sceneGapNode(h, 'registers', t('debugSceneRegisters'), contentGapState, registerGapText));
+      }
+      // 位域定义不在 Host 快照里：无论寄存器是否可见都不推断位域，单独如实标注。
+      gaps.push(sceneGapNode(h, 'bitfields', t('debugSceneBitfields'), 'not-provided', t('debugGapBitfields')));
+
+      const reverify = typeof action === 'string' && /(^|[._-])experiment/i.test(action);
+      if (reverify) {
+        if (experimentExcerpt !== null) {
+          const experimentNodes = renderExperimentExcerpt(h, experimentExcerpt, t);
+          if (experimentExcerpt.available === true) snapshotSections.push(...experimentNodes);
+          else gaps.push(...experimentNodes);
+        } else {
+          gaps.push(sceneGapNode(h, 'reverify-condition', `${t('debugSceneReverify')} · ${t('debugSceneReverifyCondition')}`,
+            'not-provided', t('debugGapReverifyCondition')));
+          gaps.push(sceneGapNode(h, 'reverify-result', `${t('debugSceneReverify')} · ${t('debugSceneReverifyResult')}`,
+            'not-provided', `${t('debugGapReverifyResult')}（phase=${phase ?? t('debugSceneNotProvided')}）`));
+          gaps.push(sceneGapNode(h, 'reverify-anomaly', `${t('debugSceneReverify')} · ${t('debugSceneReverifyAnomaly')}`,
+            'not-provided', t('debugGapReverifyAnomaly')));
+        }
+        gaps.push(sceneGapNode(h, 'reverify-evidence', `${t('debugSceneReverify')} · ${t('debugSceneReverifyEvidence')}`,
+          ref === null ? 'not-provided' : 'provided',
+          ref === null ? t('debugGapReverifyEvidence') : evidenceText));
+      }
+
+      return h('div', {
+        key: 'scene',
+        className: 'dsl-debug-scene',
+        'data-dsh-debug-scene': 'true',
+        'data-dsh-debug-scene-key': record.key,
+        'data-dsh-debug-scene-operation-id': operationId ?? undefined,
+        'data-dsh-debug-scene-session': debugSessionId ?? undefined,
+        'data-dsh-debug-scene-generation': generation === null ? undefined : String(generation),
+        'data-dsh-debug-scene-snapshot-id': snapshotId ?? undefined,
+        'data-dsh-debug-scene-snapshot-excerpt': excerptAvailable
+          ? 'available'
+          : (excerptState ?? 'missing'),
+        'data-dsh-debug-scene-expired': expired ? 'true' : undefined,
+        'data-dsh-debug-scene-stale': stale ? 'true' : undefined,
+      },
+        h('dl', { key: 'fields', className: 'dsl-debug-scene-fields' }, ...rows),
+        snapshotSections.length === 0
+          ? null
+          : h('div', {
+            key: 'snapshot',
+            className: 'dsl-debug-scene-snapshot',
+            'data-dsh-scene-snapshot': excerptAvailable ? 'available' : (excerptState ?? 'missing'),
+          }, ...snapshotSections),
+        h('div', { key: 'gaps', className: 'dsl-debug-scene-gaps' }, ...gaps),
+        h('pre', {
+          key: 'full',
+          className: 'dsl-debug-scene-full',
+          'data-dsh-debug-scene-full': 'true',
+        }, fullText),
+        openable && typeof onOpenEvidence === 'function'
+          ? h('button', {
+            key: 'open-evidence',
+            type: 'button',
+            className: 'sh-btn',
+            'data-dsh-debug-record-evidence-open': ref.kind,
+            onClick: () => onOpenEvidence(ref),
+          }, ref.kind === 'log' ? t('deviceOpenInLog') : t('deviceOpenInHistory'))
+          : null,
+      );
+    }
+
+    function renderDebugRecord(h, record, { t, sessionId, open, onOpenEvidence, onToggleRecord }) {
+      const feedback = record.feedback !== null && typeof record.feedback === 'object' ? record.feedback : {};
+      const observedAt = record.observedAt ?? observedAtOf(feedback);
+      const observedText = observedAt === null ? null : (absoluteTimeText(observedAt) ?? formatHostTime(observedAt, '—'));
+      const core = fieldOf(feedback, 'coreState');
+      const restore = restoreOf(feedback);
+      const snapshotState = fieldOf(feedback, 'snapshotState');
+      const expired = fieldOf(feedback, 'expired') === true || snapshotState === 'expired' || snapshotState === 'evicted';
+      const stale = fieldOf(feedback, 'stale') === true;
+      const stop = record.stop ?? paneDebugStopStateOf(feedback);
+      const stopTag = stopTagOf(stop, t);
+      const summaryChildren = [
+        h('span', {
+          key: 'time',
+          className: 'dsl-debug-record-time',
+          ...(observedAt === null ? {} : { 'data-dsh-debug-record-observed-at': String(observedAt) }),
+        }, observedText ?? t('debugSceneNotProvided')),
+        h('span', { key: 'action', className: 'dsl-debug-record-action' }, record.action ?? t('debugSceneNotProvided')),
+        record.phase === null
+          ? null
+          : h('span', { key: 'phase', className: 'dsl-debug-record-phase' }, record.phase),
+        record.operationId === null
+          ? null
+          : h('span', { key: 'operation', className: 'dsl-debug-chip-op' }, record.operationId),
+        core === null ? null : h('span', { key: 'core' }, `core=${core}`),
+        restore === null ? null : h('span', { key: 'restore' }, `restore=${restore}`),
+        record.active === true
+          ? h('span', { key: 'active', className: 'dsl-debug-chip-tag' }, t('debugRecordActive'))
+          : null,
+        stopTag === null
+          ? null
+          : h('span', {
+            key: 'stop',
+            className: `dsl-debug-record-tag dsl-debug-record-tag-${stop.state}`,
+            'data-dsh-debug-record-stop-state': stop.state,
+          }, stopTag),
+        expired ? h('span', { key: 'expired', className: 'dsl-debug-chip-expired' }, t('debugRecordExpired')) : null,
+        stale ? h('span', { key: 'stale', className: 'dsl-debug-chip-stale' }, t('debugRecordStale')) : null,
+      ].filter((part) => part !== null);
+
+      const detailsProps = {
+        key: record.key,
+        className: 'dsl-debug-record',
+        'data-dsh-debug-record': 'true',
+        'data-dsh-debug-record-key': record.key,
+        'data-dsh-debug-record-session': sessionId,
+        'data-dsh-debug-record-generation': Number.isInteger(record.generation) ? String(record.generation) : undefined,
+        'data-dsh-debug-record-operation-id': record.operationId ?? undefined,
+        'data-dsh-debug-record-action': record.action ?? undefined,
+        'data-dsh-debug-record-phase': record.phase ?? undefined,
+      };
+      if (typeof onToggleRecord === 'function') {
+        detailsProps.open = open === true;
+        detailsProps.onToggle = (event) => {
+          const nextOpen = event !== null && typeof event === 'object'
+            && event.currentTarget !== null && event.currentTarget !== undefined
+            && event.currentTarget.open === true;
+          onToggleRecord(sessionId, record.key, nextOpen);
+        };
+      }
+      return h('details', detailsProps,
+        h('summary', { key: 'summary', className: 'dsl-debug-record-summary' }, ...summaryChildren),
+        renderDebugRecordScene(h, record, { t, onOpenEvidence }),
+      );
+    }
+
+    /**
+     * 右栏过程记录（挂在所属会话 pane 内、终端时间线之上；普通运行没有记录时不渲染）。
+     * 每条记录是一个原生 details：点击就地展开只读现场，展开/收起只走本地阅读状态。
+     */
+    function renderPaneDebugRecords(h, view, handlers = {}) {
+      if (view === null || typeof view !== 'object') return null;
+      const records = Array.isArray(view.records) ? view.records : [];
+      if (records.length === 0) return null;
+      const t = typeof handlers.t === 'function' ? handlers.t : translateZh;
+      const sessionId = view.sessionId;
+      const readingKey = typeof view.readingKey === 'string' ? view.readingKey : null;
+      const onOpenEvidence = typeof handlers.onOpenEvidence === 'function' ? handlers.onOpenEvidence : null;
+      const onToggleRecord = typeof handlers.onToggleRecord === 'function' ? handlers.onToggleRecord : null;
+      // P2：Host 原总数可能大于窗口拿到的条数（环形/每拍上限/窗口上限）；有省略就明说。
+      const recordsTotal = Number.isInteger(view.recordsTotal)
+        ? Math.max(view.recordsTotal, records.length)
+        : records.length;
+      const recordsTruncated = recordsTotal > records.length;
+      return h('section', {
+        key: 'debug-records',
+        className: 'dsl-debug-records',
+        'data-dsh-debug-records': 'true',
+        'data-dsh-debug-record-session': sessionId,
+        'aria-label': t('debugRecordsTitle'),
+      },
+        h('div', { key: 'head', className: 'dsl-debug-records-head' },
+          h('b', { className: 'dsl-debug-records-title' }, t('debugRecordsTitle')),
+          h('span', {
+            className: 'dsl-debug-records-count',
+            'data-dsh-debug-record-count': String(records.length),
+          }, String(records.length)),
+        ),
+        recordsTruncated
+          ? h('div', {
+            key: 'truncated',
+            className: 'dsl-debug-records-truncated',
+            'data-dsh-debug-records-truncated': 'true',
+            'data-dsh-debug-records-total': String(recordsTotal),
+          }, t('debugSceneOpsTruncated', { returned: records.length, total: recordsTotal }))
+          : null,
+        h('div', { key: 'list', className: 'dsl-debug-records-list' },
+          ...records.map((record) => renderDebugRecord(h, record, {
+            t,
+            sessionId,
+            open: readingKey !== null && readingKey === record.key,
+            onOpenEvidence,
+            onToggleRecord,
+          })),
+        ),
+      );
     }
     // @client-src:end
     // @client-src:ui/panel
@@ -27028,7 +28724,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false, shellPaneOnly = false) {
+    function renderTerminal(t, snapshot, portSnapshot, logModel, focusSearch, refs, tabScrollRef, readOnly = false, shellPaneOnly = false, paneDebug = null) {
       const sessions = snapshot.panes
         .map(id => snapshot.sessions.find(session => session.id === id) ?? null)
         .filter(session => session !== null);
@@ -27051,6 +28747,11 @@ window.__ModuleLoader__.load({
         composerRefs: refs.composerRefs,
         order: orderOf.get(session.id),
         readOnly,
+        // 绑定只读会话 id：pane 显示什么由这条会话自己的视图决定，与当前焦点无关。
+        debug: paneDebug === null ? null : paneDebug.bySession?.[session.id] ?? null,
+        onOpenDebugEvidence: paneDebug === null ? null : paneDebug.onOpenEvidence,
+        onRefreshDebug: paneDebug === null ? null : paneDebug.onRefresh,
+        onToggleDebugRecord: paneDebug === null ? null : paneDebug.onToggleRecord,
       });
       const paneNodes = [
         ...terminalSessions.map(session => renderTerminalPane({
@@ -27244,33 +28945,26 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 阶段 4：壳侧设备状态模型（模块级一份，与树/退出面同样延迟创建）。
+     * 按会话的调试提示模型（模块级一份，与树/退出面同样延迟创建）。
      *
-     * 只读小型设备投影（`devices.list` / `devices.state`）；当前会话只用来做焦点选择与
-     * 日志兜底反馈，不参与绑定/状态结论。没有接缝就没有模型（DSH 形态不渲染摘要）。
+     * 只读小型设备投影（`devices.list` / `devices.state`）；设备按**每条会话自己的**
+     * 端点匹配，会话 id 直接作为 pane 的绑定键——不看 `activeSessionId`。没有接缝
+     * 就没有模型（DSH 形态不渲染调试提示）。
      */
-    let shellDeviceStatusModel = null;
+    let shellPaneDebugModel = null;
 
-    function shellDeviceStatusOf(connectionSeam, logModel) {
-      if (shellDeviceStatusModel !== null) return shellDeviceStatusModel;
-      shellDeviceStatusModel = createDeviceStatusModel({
+    function shellPaneDebugOf(connectionSeam, logModel) {
+      if (shellPaneDebugModel !== null) return shellPaneDebugModel;
+      shellPaneDebugModel = createPaneDebugStatusModel({
         rpc: (action, params) => connectionSeam.rpc(action, params, {}),
-        getActiveSession: () => {
+        getSessions: () => {
           const snapshot = logModel.getSnapshot();
-          const activeId = snapshot !== null && typeof snapshot === 'object' ? snapshot.activeSessionId : null;
-          if (typeof activeId !== 'string' || activeId === '') return null;
-          const session = Array.isArray(snapshot.sessions)
-            ? snapshot.sessions.find((entry) => entry !== null && typeof entry === 'object' && entry.id === activeId) ?? null
-            : null;
-          if (session === null) return null;
-          return {
-            id: session.id,
-            path: typeof session.path === 'string' ? session.path : '',
-            stableId: typeof session.stableId === 'string' ? session.stableId : '',
-          };
+          return snapshot !== null && typeof snapshot === 'object' && Array.isArray(snapshot.sessions)
+            ? snapshot.sessions
+            : [];
         },
       });
-      return shellDeviceStatusModel;
+      return shellPaneDebugModel;
     }
 
     /**
@@ -27758,19 +29452,48 @@ window.__ModuleLoader__.load({
         : (shellTheme === null ? null : shellTheme.getSnapshot());
       const portSnapshot = useSync !== null ? useSync(portModel.subscribe, portModel.getSnapshot) : portModel.getSnapshot();
       const logSnapshot = useSync !== null ? useSync(logModel.subscribe, logModel.getSnapshot) : logModel.getSnapshot();
-      // 阶段 4：壳侧设备摘要。没有接缝就没有模型（DSH 形态不渲染）；模型只读小型设备投影。
-      const deviceStatusModel = shellSeam === null ? null : shellDeviceStatusOf(shellSeam, logModel);
-      const deviceStatusSnapshot = deviceStatusModel === null
+      // 按会话的调试提示。没有接缝就没有模型（DSH 形态不渲染）；模型只读小型设备投影。
+      const paneDebugModel = shellSeam === null ? null : shellPaneDebugOf(shellSeam, logModel);
+      const paneDebugSnapshot = paneDebugModel === null
         ? null
         : (useSync !== null
-          ? useSync(deviceStatusModel.subscribe, deviceStatusModel.getSnapshot)
-          : deviceStatusModel.getSnapshot());
-      // 摘要挂载即开始（打开时一次 + 2s 低频轮询），卸载即停；没有 useEffect 的测试宿主不启动。
+          ? useSync(paneDebugModel.subscribe, paneDebugModel.getSnapshot)
+          : paneDebugModel.getSnapshot());
+      // 跟着串口会话集合走：开/关 tab 或端点变化时重读一次（发现轮询每拍只读一次
+      // devices.list + 每设备一次 devices.state，有界但不再按设备签名跳读）。
+      const paneDebugSessionsKey = logSnapshot.sessions
+        .filter(session => session !== null && typeof session === 'object'
+          && session.transport === 'serial' && session.terminal !== true)
+        .map(session => `${session.id}\u0000${session.path}\u0000${session.stableId}`)
+        .join('\u0001');
       useEffectSafe(() => {
-        if (deviceStatusModel === null) return undefined;
-        deviceStatusModel.start();
-        return () => deviceStatusModel.stop();
-      }, [deviceStatusModel]);
+        if (paneDebugModel === null) return undefined;
+        paneDebugModel.start();
+        return () => paneDebugModel.stop();
+      }, [paneDebugModel]);
+      useEffectSafe(() => {
+        if (paneDebugModel === null) return undefined;
+        void paneDebugModel.refresh();
+        return undefined;
+      }, [paneDebugModel, paneDebugSessionsKey]);
+      // 窗口重新获得焦点时补读一次（只读发现轮询仅在有串口会话且文档可见时运行）。
+      useEffectSafe(() => {
+        if (paneDebugModel === null || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+          return undefined;
+        }
+        const onFocus = () => { void paneDebugModel.refresh(); };
+        window.addEventListener('focus', onFocus);
+        return () => window.removeEventListener('focus', onFocus);
+      }, [paneDebugModel]);
+      const paneDebugView = paneDebugModel === null || paneDebugSnapshot === null
+        ? null
+        : {
+          bySession: paneDebugSnapshot.bySession ?? {},
+          onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
+          onRefresh: () => { void paneDebugModel.refresh({ force: true }); },
+          // 展开/收起过程记录只是本地阅读动作：只改模型里的阅读键，不发任何 Host 请求。
+          onToggleRecord: (sessionId, key, open) => { paneDebugModel.toggleReadingRecord(sessionId, key, open); },
+        };
       // P6 的六个状态就住在接缝的控制器里（不另建容器）：这里只订阅它换一份快照。
       const quittingModel = quittingSurface === null ? null : quittingSurface.model;
       const quittingSnapshot = useSync !== null && quittingModel !== null
@@ -27995,25 +29718,8 @@ window.__ModuleLoader__.load({
               t,
               onRetry: () => { if (eventsWiring !== null) eventsWiring.retry(); },
             }),
-          // 阶段 4：紧凑设备状态摘要（选中会话区域上方；只读、可折叠，不占工作区网格）。
-          deviceStatusSnapshot === null
-            ? null
-            : h('div', {
-              key: 'sh-device-status-slot',
-              className: 'sh-device-status-slot',
-              'data-sh-device-summary': 'true',
-            }, renderDeviceStatusSummary(h, {
-              ...deviceStatusSnapshot,
-              // UI 只在 Host 的 recent 缺位时用当前会话日志兜底；来源不明的行标「来源未验证」。
-              feedback: lastDeviceFeedbackOf(logSnapshot.lines),
-              // 证据缺口用 Host 的账（不走客户端第二本账）：droppedLines 真丢、streamGapLines 连接丢帧。
-              droppedLines: Number.isFinite(logSnapshot.droppedLines) ? logSnapshot.droppedLines : 0,
-              streamGapLines: Number.isFinite(logSnapshot.streamGapLines) ? logSnapshot.streamGapLines : 0,
-            }, {
-              t,
-              onRefresh: () => { void deviceStatusModel.refresh({ forceState: true }); },
-              onOpenEvidence: (ref) => { openDeviceEvidence(ref, logModel); },
-            })),
+          // 阶段 4 的顶部常驻设备摘要已移除：空间归还 `.dsl-split-area`。调试信息改由
+          // 每个 pane 自己的标题行/局部提示呈现（见 ui/terminal-view 的 paneDebug）。
           h('div', { className: workspaceClasses },
             // U25：壳给了接缝（`connectionSeam`）就画 P1 三层树（它自己订阅 /events，不读这里的模型）；
             // 宿主里没有接缝时仍用原来的 rail（会话卡由树行承接，UI §4.2 说明）。
@@ -28055,7 +29761,7 @@ window.__ModuleLoader__.load({
                 logRefs: logRefs.current,
                 cliRefs: cliRefs.current,
                 composerRefs: composerRefs.current,
-              }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null),
+              }, tabScrollRef, shellSeam !== null && shellView.readOnly, shellSeam !== null, paneDebugView),
           ),
         ),
         ),

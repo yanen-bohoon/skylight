@@ -1,8 +1,8 @@
 import { app, BrowserWindow, ipcMain, session } from 'electron';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { appendFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join, resolve } from 'node:path';
 import { ScriptedHost } from './scripted-host.mjs';
 import { runSteps } from './steps.mjs';
 
@@ -32,8 +32,15 @@ const ONLY = (argOf('only', '') ?? '').split(',').map((item) => item.trim()).fil
 const REPORT = argOf('report', '.u36-shots.json');
 const LOG = argOf('log', '.u36-shots.log');
 const STABLE_MS = Number.parseInt(argOf('stable', '1000'), 10) || 1000;
-
-const { SCENARIOS } = await import('./scenarios.mjs');
+// 证据对比用：`--root` 指定要加载的页面根（例如基线 commit 的临时副本），不写死仓库根；
+// `--scenarios` 换一组剧本。都不传时行为与此前完全一致。
+const APP_ROOT_ARG = argOf('root', '');
+const APP_ROOT = APP_ROOT_ARG === '' ? ROOT : pathToFileURL(`${resolve(APP_ROOT_ARG).replace(/[\\/]+$/, '')}/`);
+const appAt = (path) => fileURLToPath(new URL(path, APP_ROOT));
+const SCENARIOS_ARG = argOf('scenarios', '');
+const { SCENARIOS } = SCENARIOS_ARG === ''
+  ? await import('./scenarios.mjs')
+  : await import(pathToFileURL(resolve(SCENARIOS_ARG)).href);
 
 /** 文件名：`<编号>-<页面>-<状态>-<视口>.png`（§10）。 */
 export function fileNameOf(scenario) {
@@ -103,9 +110,9 @@ async function seedStorage(window, pairs) {
 /** 确保当前文档是一个能写 localStorage 的 file:// 页面（同一目录、同一源）。 */
 async function ensureSeedOrigin(window) {
   if (window.webContents.getURL() === '' || window.webContents.getURL().startsWith('about:')) {
-    await window.loadFile(at('shell/drive-seed.html')).catch(async () => {
-      await writeFile(at('shell/drive-seed.html'), '<!doctype html><meta charset="utf-8"><title>seed</title>');
-      await window.loadFile(at('shell/drive-seed.html'));
+    await window.loadFile(appAt('shell/drive-seed.html')).catch(async () => {
+      await writeFile(appAt('shell/drive-seed.html'), '<!doctype html><meta charset="utf-8"><title>seed</title>');
+      await window.loadFile(appAt('shell/drive-seed.html'));
     });
   }
 }
@@ -142,7 +149,7 @@ async function tryRun(window, code) {
 
 /** 把驱动页装进窗口：先写一份带驱动脚本的临时页（与 `window.html` 同目录，相对路径不变），再 `loadFile`。 */
 async function loadDrive(window, viewport, index) {
-  const html = await readFile(at('shell/window.html'), 'utf8');
+  const html = await readFile(appAt('shell/window.html'), 'utf8');
   const boot = await readFile(at('scripts/u36/capture/drive-boot.js'), 'utf8');
   const marker = '<script src="vendor/react.production.min.js"></script>';
   // 驱动页与原窗口页唯一的差别：boot 脚本插在 React **之前**（它要先把接缝挂好），
@@ -153,9 +160,9 @@ async function loadDrive(window, viewport, index) {
   // 就有两份 React 与两份 client.js。所以剩余部分只含"真窗口页自己的结尾"。
   const page = html.replace(marker, `<script src="drive-boot.js"></script>\n  ${marker}`);
   const file = drivePageOf(viewport, index);
-  await writeFile(at(`shell/${file}`), page);
-  await writeFile(at('shell/drive-boot.js'), boot);
-  await window.loadFile(at(`shell/${file}`), { query: { w: String(viewport.width), h: String(viewport.height) } });
+  await writeFile(appAt(`shell/${file}`), page);
+  await writeFile(appAt('shell/drive-boot.js'), boot);
+  await window.loadFile(appAt(`shell/${file}`), { query: { w: String(viewport.width), h: String(viewport.height) } });
   const ready = await run(window, `new Promise((resolve) => {
     const started = Date.now();
     const tick = () => {
@@ -262,6 +269,16 @@ async function captureScenario(scenario, window, index) {
     holdEvents: scenario.holdEvents === true,
     streams: scenario.streams ?? null,
   });
+  // 真实 Host 的串口数据面每秒有 stats 心跳；剧本主机默认只发首帧，长步骤会把
+  // 正常空闲误演成「数据流已中断 N 秒」。这里每 400ms 推一条无副作用的 ping，
+  // 只让客户端刷新"链路还活着"的计时，不改任何状态、不触发重绘。
+  const pinger = setInterval(() => {
+    if (host === null || host.crashed === true) return;
+    for (const row of scenario.sessions ?? []) {
+      if (typeof row?.id === 'string') host.pingStream(row.id);
+    }
+  }, 400);
+  pinger.unref?.();
   try {
     // 每张图自己的前置条件：先清掉上一张留下的 localStorage（设备表 / 历史 / 展开记忆）。
     await clearStorage(window);
@@ -289,6 +306,10 @@ async function captureScenario(scenario, window, index) {
       await host.crash();
     }
     const steps = await runSteps((code) => tryRun(window, code), scenario.steps ?? [], () => {}, async (step) => {
+      // 证据用：记录当前 Host 调用快照（不产生新请求），用于证明展开/收起等阅读动作零请求。
+      if (step.kind === 'hostCalls') {
+        return { ok: true, calls: host.calls.map((entry) => entry.action), count: host.calls.length };
+      }
       host.publish(step.event, step.data ?? {});
       return { ok: true };
     });
@@ -316,6 +337,7 @@ async function captureScenario(scenario, window, index) {
     const measures = await measure(window, scenario.measure).catch(() => null);
     return { ok: true, steps, calls: host.calls.map((entry) => entry.action), measures };
   } finally {
+    clearInterval(pinger);
     const finished = host;
     host = null;
     await finished.stop();

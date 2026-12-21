@@ -1,0 +1,1419 @@
+{
+  "schema": "skylight-debug-d1-mcp-exchange/1",
+  "generatedAt": "2026-12-18T10:40:03.415Z",
+  "operationId": "op-d1-e2e-run",
+  "devMcp": [
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2024-11-05",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "skylight-debug-d1-e2e",
+            "version": "1.0.0"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocolVersion": "2024-11-05",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "skylight-debug-dev-mcp",
+            "version": "0.0.0-dev"
+          },
+          "instructions": "Isolated dev-only MCP entry for D1 evidence. It exposes one debug tool that forwards sim.debug to the real Host; it is not the stable MCP surface."
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "tools": [
+            {
+              "name": "debug",
+              "description": "Isolated development-only debug tool. It forwards one sim.debug command to the real Host over /rpc with the shell identity and returns the Host result plus the operation id. Not part of the stable 12-tool MCP face; disabled unless SKYLIGHT_DEBUG_SIM=1 and an isolated SKYLIGHT_HOME are set.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "projectKey": {
+                    "type": "string"
+                  },
+                  "command": {
+                    "type": "string",
+                    "enum": [
+                      "probe",
+                      "open",
+                      "state",
+                      "read",
+                      "cancel",
+                      "close",
+                      "run",
+                      "stats"
+                    ]
+                  },
+                  "deviceId": {
+                    "type": "string"
+                  },
+                  "endpointId": {
+                    "type": "string"
+                  },
+                  "generation": {
+                    "type": "integer"
+                  },
+                  "bootEpoch": {
+                    "type": "integer"
+                  },
+                  "steps": {
+                    "type": "integer"
+                  },
+                  "intervalMs": {
+                    "type": "integer"
+                  },
+                  "cursor": {
+                    "type": "integer"
+                  },
+                  "maxEntries": {
+                    "type": "integer"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string",
+                    "description": "Dev-only: Host operation id header; echoed in the response."
+                  }
+                },
+                "required": [
+                  "projectKey",
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "open",
+            "projectKey": "debug-d1",
+            "deviceId": "sim-board-1",
+            "operationId": "op-d1-open-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d1-open-1\",\"tool\":\"debug\",\"result\":{\"ok\":true,\"value\":{\"simulated\":true,\"summary\":{\"sessionId\":\"sim-debug-1\",\"state\":\"open\",\"generation\":1,\"projectKey\":\"debug-d1\",\"deviceId\":\"sim-board-1\",\"endpointId\":\"sim-probe:sim-board-1\",\"endpointGeneration\":1,\"runId\":\"run-1\",\"source\":\"simulated\",\"simulated\":true,\"isolated\":false,\"openedAt\":1797590401054,\"closedAt\":null,\"closeReason\":null,\"command\":null,\"progress\":null,\"counters\":{\"commands\":0,\"succeeded\":0,\"cancelled\":0,\"failed\":0},\"cursor\":{\"next\":1,\"earliest\":1,\"retained\":0,\"dropped\":0}},\"run\":{\"runId\":\"run-1\",\"projectKey\":\"debug-d1\",\"deviceRefs\":[\"sim-board-1\"],\"startedAt\":1797590401053,\"bootEpoch\":0,\"outcome\":\"running\",\"evidenceRefs\":[],\"sessionId\":null,\"endedAt\":null},\"endpoint\":{\"endpointId\":\"sim-probe:sim-board-1\",\"generation\":1},\"device\":{\"deviceId\":\"sim-board-1\",\"projectKey\":\"debug-d1\",\"binding\":\"confirmed\",\"control\":{\"allowed\":true,\"code\":null,\"reason\":null},\"endpoints\":[{\"endpointId\":\"sim-probe:sim-board-1\",\"kind\":\"probe\",\"locator\":\"sim://probe/sim-board-1\",\"generation\":1,\"binding\":\"confirmed\",\"present\":true}],\"axes\":{\"interface\":{\"value\":\"online\",\"source\":\"sim:debug\",\"observedAt\":1797590401052,\"ttlMs\":30000,\"validUntil\":1797590431052,\"unavailableReason\":null,\"lastObservation\":null},\"probe\":{\"value\":\"available\",\"source\":\"sim:debug\",\"observedAt\":1797590401052,\"ttlMs\":10000,\"validUntil\":1797590411052,\"unavailableReason\":null,\"lastObservation\":null},\"target\":{\"value\":\"reachable\",\"source\":\"sim:debug\",\"observedAt\":1797590401052,\"ttlMs\":5000,\"validUntil\":1797590406052,\"unavailableReason\":null,\"lastObservation\":null},\"cpu\":{\"value\":\"running\",\"source\":\"sim:debug\",\"observedAt\":1797590401053,\"ttlMs\":5000,\"validUntil\":1797590406053,\"unavailableReason\":null,\"lastObservation\":null},\"firmware\":{\"value\":\"unknown\",\"source\":\"sim:debug\",\"observedAt\":1797590401053,\"ttlMs\":60000,\"validUntil\":1797590461053,\"unavailableReason\":\"simulated\",\"lastObservation\":null},\"occupancy\":{\"value\":\"busy\",\"source\":\"sim:debug\",\"observedAt\":1797590401053,\"ttlMs\":5000,\"validUntil\":1797590406053,\"unavailableReason\":null,\"lastObservation\":null}},\"capturedAt\":1797590401054},\"binding\":\"confirmed\"}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d1-open-1",
+            "tool": "debug",
+            "result": {
+              "ok": true,
+              "value": {
+                "simulated": true,
+                "summary": {
+                  "sessionId": "sim-debug-1",
+                  "state": "open",
+                  "generation": 1,
+                  "projectKey": "debug-d1",
+                  "deviceId": "sim-board-1",
+                  "endpointId": "sim-probe:sim-board-1",
+                  "endpointGeneration": 1,
+                  "runId": "run-1",
+                  "source": "simulated",
+                  "simulated": true,
+                  "isolated": false,
+                  "openedAt": 1797590401054,
+                  "closedAt": null,
+                  "closeReason": null,
+                  "command": null,
+                  "progress": null,
+                  "counters": {
+                    "commands": 0,
+                    "succeeded": 0,
+                    "cancelled": 0,
+                    "failed": 0
+                  },
+                  "cursor": {
+                    "next": 1,
+                    "earliest": 1,
+                    "retained": 0,
+                    "dropped": 0
+                  }
+                },
+                "run": {
+                  "runId": "run-1",
+                  "projectKey": "debug-d1",
+                  "deviceRefs": [
+                    "sim-board-1"
+                  ],
+                  "startedAt": 1797590401053,
+                  "bootEpoch": 0,
+                  "outcome": "running",
+                  "evidenceRefs": [],
+                  "sessionId": null,
+                  "endedAt": null
+                },
+                "endpoint": {
+                  "endpointId": "sim-probe:sim-board-1",
+                  "generation": 1
+                },
+                "device": {
+                  "deviceId": "sim-board-1",
+                  "projectKey": "debug-d1",
+                  "binding": "confirmed",
+                  "control": {
+                    "allowed": true,
+                    "code": null,
+                    "reason": null
+                  },
+                  "endpoints": [
+                    {
+                      "endpointId": "sim-probe:sim-board-1",
+                      "kind": "probe",
+                      "locator": "sim://probe/sim-board-1",
+                      "generation": 1,
+                      "binding": "confirmed",
+                      "present": true
+                    }
+                  ],
+                  "axes": {
+                    "interface": {
+                      "value": "online",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401052,
+                      "ttlMs": 30000,
+                      "validUntil": 1797590431052,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "probe": {
+                      "value": "available",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401052,
+                      "ttlMs": 10000,
+                      "validUntil": 1797590411052,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "target": {
+                      "value": "reachable",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401052,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590406052,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "cpu": {
+                      "value": "running",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401053,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590406053,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "firmware": {
+                      "value": "unknown",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401053,
+                      "ttlMs": 60000,
+                      "validUntil": 1797590461053,
+                      "unavailableReason": "simulated",
+                      "lastObservation": null
+                    },
+                    "occupancy": {
+                      "value": "busy",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401053,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590406053,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    }
+                  },
+                  "capturedAt": 1797590401054
+                },
+                "binding": "confirmed"
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "run",
+            "projectKey": "debug-d1",
+            "deviceId": "sim-board-1",
+            "steps": 32,
+            "intervalMs": 1000,
+            "operationId": "op-d1-e2e-run"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d1-e2e-run\",\"tool\":\"debug\",\"result\":{\"ok\":false,\"error\":{\"code\":\"session/aborted\",\"message\":\"operation cancelled\",\"details\":{\"reason\":\"caller\",\"operationId\":\"op-d1-e2e-run\"}},\"cancelled\":true}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d1-e2e-run",
+            "tool": "debug",
+            "result": {
+              "ok": false,
+              "error": {
+                "code": "session/aborted",
+                "message": "operation cancelled",
+                "details": {
+                  "reason": "caller",
+                  "operationId": "op-d1-e2e-run"
+                }
+              },
+              "cancelled": true
+            }
+          },
+          "isError": true
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "state",
+            "projectKey": "debug-d1",
+            "deviceId": "sim-board-1",
+            "operationId": "op-d1-state-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d1-state-1\",\"tool\":\"debug\",\"result\":{\"ok\":true,\"value\":{\"simulated\":true,\"summary\":{\"sessionId\":\"sim-debug-1\",\"state\":\"open\",\"generation\":1,\"projectKey\":\"debug-d1\",\"deviceId\":\"sim-board-1\",\"endpointId\":\"sim-probe:sim-board-1\",\"endpointGeneration\":1,\"runId\":\"run-1\",\"source\":\"simulated\",\"simulated\":true,\"isolated\":false,\"openedAt\":1797590401054,\"closedAt\":null,\"closeReason\":null,\"command\":{\"operationId\":\"op-d1-e2e-run\",\"state\":\"running\",\"step\":1,\"steps\":32,\"startedAt\":1797590401091,\"endedAt\":null,\"cancelReason\":null},\"progress\":{\"step\":1,\"steps\":32,\"percent\":3},\"counters\":{\"commands\":1,\"succeeded\":0,\"cancelled\":0,\"failed\":0},\"cursor\":{\"next\":3,\"earliest\":1,\"retained\":2,\"dropped\":0}},\"device\":{\"deviceId\":\"sim-board-1\",\"projectKey\":\"debug-d1\",\"binding\":\"confirmed\",\"control\":{\"allowed\":true,\"code\":null,\"reason\":null},\"endpoints\":[{\"endpointId\":\"sim-probe:sim-board-1\",\"kind\":\"probe\",\"locator\":\"sim://probe/sim-board-1\",\"generation\":1,\"binding\":\"confirmed\",\"present\":true}],\"axes\":{\"interface\":{\"value\":\"online\",\"source\":\"sim:debug\",\"observedAt\":1797590401090,\"ttlMs\":30000,\"validUntil\":1797590431090,\"unavailableReason\":null,\"lastObservation\":null},\"probe\":{\"value\":\"available\",\"source\":\"sim:debug\",\"observedAt\":1797590401090,\"ttlMs\":10000,\"validUntil\":1797590411090,\"unavailableReason\":null,\"lastObservation\":null},\"target\":{\"value\":\"reachable\",\"source\":\"sim:debug\",\"observedAt\":1797590401090,\"ttlMs\":5000,\"validUntil\":1797590406090,\"unavailableReason\":null,\"lastObservation\":null},\"cpu\":{\"value\":\"running\",\"source\":\"sim:debug\",\"observedAt\":1797590402093,\"ttlMs\":5000,\"validUntil\":1797590407093,\"unavailableReason\":null,\"lastObservation\":null},\"firmware\":{\"value\":\"unknown\",\"source\":\"sim:debug\",\"observedAt\":1797590402093,\"ttlMs\":60000,\"validUntil\":1797590462093,\"unavailableReason\":\"simulated\",\"lastObservation\":{\"value\":\"unknown\",\"source\":\"sim:debug\",\"observedAt\":1797590401053}},\"occupancy\":{\"value\":\"busy\",\"source\":\"sim:debug\",\"observedAt\":1797590402093,\"ttlMs\":5000,\"validUntil\":1797590407093,\"unavailableReason\":null,\"lastObservation\":null}},\"capturedAt\":1797590402099}}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d1-state-1",
+            "tool": "debug",
+            "result": {
+              "ok": true,
+              "value": {
+                "simulated": true,
+                "summary": {
+                  "sessionId": "sim-debug-1",
+                  "state": "open",
+                  "generation": 1,
+                  "projectKey": "debug-d1",
+                  "deviceId": "sim-board-1",
+                  "endpointId": "sim-probe:sim-board-1",
+                  "endpointGeneration": 1,
+                  "runId": "run-1",
+                  "source": "simulated",
+                  "simulated": true,
+                  "isolated": false,
+                  "openedAt": 1797590401054,
+                  "closedAt": null,
+                  "closeReason": null,
+                  "command": {
+                    "operationId": "op-d1-e2e-run",
+                    "state": "running",
+                    "step": 1,
+                    "steps": 32,
+                    "startedAt": 1797590401091,
+                    "endedAt": null,
+                    "cancelReason": null
+                  },
+                  "progress": {
+                    "step": 1,
+                    "steps": 32,
+                    "percent": 3
+                  },
+                  "counters": {
+                    "commands": 1,
+                    "succeeded": 0,
+                    "cancelled": 0,
+                    "failed": 0
+                  },
+                  "cursor": {
+                    "next": 3,
+                    "earliest": 1,
+                    "retained": 2,
+                    "dropped": 0
+                  }
+                },
+                "device": {
+                  "deviceId": "sim-board-1",
+                  "projectKey": "debug-d1",
+                  "binding": "confirmed",
+                  "control": {
+                    "allowed": true,
+                    "code": null,
+                    "reason": null
+                  },
+                  "endpoints": [
+                    {
+                      "endpointId": "sim-probe:sim-board-1",
+                      "kind": "probe",
+                      "locator": "sim://probe/sim-board-1",
+                      "generation": 1,
+                      "binding": "confirmed",
+                      "present": true
+                    }
+                  ],
+                  "axes": {
+                    "interface": {
+                      "value": "online",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401090,
+                      "ttlMs": 30000,
+                      "validUntil": 1797590431090,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "probe": {
+                      "value": "available",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401090,
+                      "ttlMs": 10000,
+                      "validUntil": 1797590411090,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "target": {
+                      "value": "reachable",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401090,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590406090,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "cpu": {
+                      "value": "running",
+                      "source": "sim:debug",
+                      "observedAt": 1797590402093,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590407093,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "firmware": {
+                      "value": "unknown",
+                      "source": "sim:debug",
+                      "observedAt": 1797590402093,
+                      "ttlMs": 60000,
+                      "validUntil": 1797590462093,
+                      "unavailableReason": "simulated",
+                      "lastObservation": {
+                        "value": "unknown",
+                        "source": "sim:debug",
+                        "observedAt": 1797590401053
+                      }
+                    },
+                    "occupancy": {
+                      "value": "busy",
+                      "source": "sim:debug",
+                      "observedAt": 1797590402093,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590407093,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    }
+                  },
+                  "capturedAt": 1797590402099
+                }
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "cancel",
+            "projectKey": "debug-d1",
+            "deviceId": "sim-board-1",
+            "operationId": "op-d1-cancel-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d1-cancel-1\",\"tool\":\"debug\",\"result\":{\"ok\":true,\"value\":{\"simulated\":true,\"cancel\":{\"cancelled\":true,\"operationId\":\"op-d1-e2e-run\",\"reason\":\"caller\"},\"summary\":{\"sessionId\":\"sim-debug-1\",\"state\":\"open\",\"generation\":1,\"projectKey\":\"debug-d1\",\"deviceId\":\"sim-board-1\",\"endpointId\":\"sim-probe:sim-board-1\",\"endpointGeneration\":1,\"runId\":\"run-1\",\"source\":\"simulated\",\"simulated\":true,\"isolated\":false,\"openedAt\":1797590401054,\"closedAt\":null,\"closeReason\":null,\"command\":{\"operationId\":\"op-d1-e2e-run\",\"state\":\"running\",\"step\":2,\"steps\":32,\"startedAt\":1797590401091,\"endedAt\":null,\"cancelReason\":\"caller\"},\"progress\":{\"step\":2,\"steps\":32,\"percent\":6},\"counters\":{\"commands\":1,\"succeeded\":0,\"cancelled\":0,\"failed\":0},\"cursor\":{\"next\":5,\"earliest\":1,\"retained\":4,\"dropped\":0}}}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d1-cancel-1",
+            "tool": "debug",
+            "result": {
+              "ok": true,
+              "value": {
+                "simulated": true,
+                "cancel": {
+                  "cancelled": true,
+                  "operationId": "op-d1-e2e-run",
+                  "reason": "caller"
+                },
+                "summary": {
+                  "sessionId": "sim-debug-1",
+                  "state": "open",
+                  "generation": 1,
+                  "projectKey": "debug-d1",
+                  "deviceId": "sim-board-1",
+                  "endpointId": "sim-probe:sim-board-1",
+                  "endpointGeneration": 1,
+                  "runId": "run-1",
+                  "source": "simulated",
+                  "simulated": true,
+                  "isolated": false,
+                  "openedAt": 1797590401054,
+                  "closedAt": null,
+                  "closeReason": null,
+                  "command": {
+                    "operationId": "op-d1-e2e-run",
+                    "state": "running",
+                    "step": 2,
+                    "steps": 32,
+                    "startedAt": 1797590401091,
+                    "endedAt": null,
+                    "cancelReason": "caller"
+                  },
+                  "progress": {
+                    "step": 2,
+                    "steps": 32,
+                    "percent": 6
+                  },
+                  "counters": {
+                    "commands": 1,
+                    "succeeded": 0,
+                    "cancelled": 0,
+                    "failed": 0
+                  },
+                  "cursor": {
+                    "next": 5,
+                    "earliest": 1,
+                    "retained": 4,
+                    "dropped": 0
+                  }
+                }
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "read",
+            "projectKey": "debug-d1",
+            "deviceId": "sim-board-1",
+            "cursor": 0,
+            "operationId": "op-d1-read-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d1-read-1\",\"tool\":\"debug\",\"result\":{\"ok\":true,\"value\":{\"simulated\":true,\"entries\":[{\"cursor\":1,\"at\":1797590401092,\"operationId\":\"op-d1-e2e-run\",\"phase\":\"started\",\"step\":0,\"steps\":32,\"note\":null},{\"cursor\":2,\"at\":1797590402093,\"operationId\":\"op-d1-e2e-run\",\"phase\":\"progress\",\"step\":1,\"steps\":32,\"note\":null},{\"cursor\":3,\"at\":1797590403102,\"operationId\":\"op-d1-e2e-run\",\"phase\":\"progress\",\"step\":2,\"steps\":32,\"note\":null},{\"cursor\":4,\"at\":1797590403347,\"operationId\":\"op-d1-e2e-run\",\"phase\":\"cancel-requested\",\"step\":2,\"steps\":32,\"note\":\"caller\"},{\"cursor\":5,\"at\":1797590403349,\"operationId\":\"op-d1-e2e-run\",\"phase\":\"cancelled\",\"step\":2,\"steps\":32,\"note\":\"session/aborted\"}],\"nextCursor\":6,\"earliestCursor\":1,\"dropped\":0}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d1-read-1",
+            "tool": "debug",
+            "result": {
+              "ok": true,
+              "value": {
+                "simulated": true,
+                "entries": [
+                  {
+                    "cursor": 1,
+                    "at": 1797590401092,
+                    "operationId": "op-d1-e2e-run",
+                    "phase": "started",
+                    "step": 0,
+                    "steps": 32,
+                    "note": null
+                  },
+                  {
+                    "cursor": 2,
+                    "at": 1797590402093,
+                    "operationId": "op-d1-e2e-run",
+                    "phase": "progress",
+                    "step": 1,
+                    "steps": 32,
+                    "note": null
+                  },
+                  {
+                    "cursor": 3,
+                    "at": 1797590403102,
+                    "operationId": "op-d1-e2e-run",
+                    "phase": "progress",
+                    "step": 2,
+                    "steps": 32,
+                    "note": null
+                  },
+                  {
+                    "cursor": 4,
+                    "at": 1797590403347,
+                    "operationId": "op-d1-e2e-run",
+                    "phase": "cancel-requested",
+                    "step": 2,
+                    "steps": 32,
+                    "note": "caller"
+                  },
+                  {
+                    "cursor": 5,
+                    "at": 1797590403349,
+                    "operationId": "op-d1-e2e-run",
+                    "phase": "cancelled",
+                    "step": 2,
+                    "steps": 32,
+                    "note": "session/aborted"
+                  }
+                ],
+                "nextCursor": 6,
+                "earliestCursor": 1,
+                "dropped": 0
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "close",
+            "projectKey": "debug-d1",
+            "deviceId": "sim-board-1",
+            "operationId": "op-d1-close-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d1-close-1\",\"tool\":\"debug\",\"result\":{\"ok\":true,\"value\":{\"simulated\":true,\"closed\":true,\"alreadyClosed\":false,\"summary\":{\"sessionId\":\"sim-debug-1\",\"state\":\"closed\",\"generation\":1,\"projectKey\":\"debug-d1\",\"deviceId\":\"sim-board-1\",\"endpointId\":\"sim-probe:sim-board-1\",\"endpointGeneration\":1,\"runId\":\"run-1\",\"source\":\"simulated\",\"simulated\":true,\"isolated\":false,\"openedAt\":1797590401054,\"closedAt\":1797590403384,\"closeReason\":\"caller\",\"command\":{\"sequence\":1,\"operationId\":\"op-d1-e2e-run\",\"state\":\"cancelled\",\"step\":2,\"steps\":32,\"startedAt\":1797590401091,\"endedAt\":1797590403349,\"cancelReason\":\"caller\"},\"progress\":{\"step\":2,\"steps\":32,\"percent\":6},\"counters\":{\"commands\":1,\"succeeded\":0,\"cancelled\":1,\"failed\":0},\"cursor\":{\"next\":7,\"earliest\":1,\"retained\":6,\"dropped\":0}},\"device\":{\"deviceId\":\"sim-board-1\",\"projectKey\":\"debug-d1\",\"binding\":\"confirmed\",\"control\":{\"allowed\":true,\"code\":null,\"reason\":null},\"endpoints\":[{\"endpointId\":\"sim-probe:sim-board-1\",\"kind\":\"probe\",\"locator\":\"sim://probe/sim-board-1\",\"generation\":1,\"binding\":\"confirmed\",\"present\":true}],\"axes\":{\"interface\":{\"value\":\"online\",\"source\":\"sim:debug\",\"observedAt\":1797590401090,\"ttlMs\":30000,\"validUntil\":1797590431090,\"unavailableReason\":null,\"lastObservation\":null},\"probe\":{\"value\":\"available\",\"source\":\"sim:debug\",\"observedAt\":1797590401090,\"ttlMs\":10000,\"validUntil\":1797590411090,\"unavailableReason\":null,\"lastObservation\":null},\"target\":{\"value\":\"reachable\",\"source\":\"sim:debug\",\"observedAt\":1797590401090,\"ttlMs\":5000,\"validUntil\":1797590406090,\"unavailableReason\":null,\"lastObservation\":null},\"cpu\":{\"value\":\"unknown\",\"source\":\"sim:debug\",\"observedAt\":1797590403384,\"ttlMs\":5000,\"validUntil\":1797590408384,\"unavailableReason\":\"debug-closed\",\"lastObservation\":{\"value\":\"running\",\"source\":\"sim:debug\",\"observedAt\":1797590403102}},\"firmware\":{\"value\":\"unknown\",\"source\":\"sim:debug\",\"observedAt\":1797590403102,\"ttlMs\":60000,\"validUntil\":1797590463102,\"unavailableReason\":\"simulated\",\"lastObservation\":{\"value\":\"unknown\",\"source\":\"sim:debug\",\"observedAt\":1797590401053}},\"occupancy\":{\"value\":\"idle\",\"source\":\"sim:debug\",\"observedAt\":1797590403385,\"ttlMs\":5000,\"validUntil\":1797590408385,\"unavailableReason\":null,\"lastObservation\":null}},\"capturedAt\":1797590403385}}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d1-close-1",
+            "tool": "debug",
+            "result": {
+              "ok": true,
+              "value": {
+                "simulated": true,
+                "closed": true,
+                "alreadyClosed": false,
+                "summary": {
+                  "sessionId": "sim-debug-1",
+                  "state": "closed",
+                  "generation": 1,
+                  "projectKey": "debug-d1",
+                  "deviceId": "sim-board-1",
+                  "endpointId": "sim-probe:sim-board-1",
+                  "endpointGeneration": 1,
+                  "runId": "run-1",
+                  "source": "simulated",
+                  "simulated": true,
+                  "isolated": false,
+                  "openedAt": 1797590401054,
+                  "closedAt": 1797590403384,
+                  "closeReason": "caller",
+                  "command": {
+                    "sequence": 1,
+                    "operationId": "op-d1-e2e-run",
+                    "state": "cancelled",
+                    "step": 2,
+                    "steps": 32,
+                    "startedAt": 1797590401091,
+                    "endedAt": 1797590403349,
+                    "cancelReason": "caller"
+                  },
+                  "progress": {
+                    "step": 2,
+                    "steps": 32,
+                    "percent": 6
+                  },
+                  "counters": {
+                    "commands": 1,
+                    "succeeded": 0,
+                    "cancelled": 1,
+                    "failed": 0
+                  },
+                  "cursor": {
+                    "next": 7,
+                    "earliest": 1,
+                    "retained": 6,
+                    "dropped": 0
+                  }
+                },
+                "device": {
+                  "deviceId": "sim-board-1",
+                  "projectKey": "debug-d1",
+                  "binding": "confirmed",
+                  "control": {
+                    "allowed": true,
+                    "code": null,
+                    "reason": null
+                  },
+                  "endpoints": [
+                    {
+                      "endpointId": "sim-probe:sim-board-1",
+                      "kind": "probe",
+                      "locator": "sim://probe/sim-board-1",
+                      "generation": 1,
+                      "binding": "confirmed",
+                      "present": true
+                    }
+                  ],
+                  "axes": {
+                    "interface": {
+                      "value": "online",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401090,
+                      "ttlMs": 30000,
+                      "validUntil": 1797590431090,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "probe": {
+                      "value": "available",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401090,
+                      "ttlMs": 10000,
+                      "validUntil": 1797590411090,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "target": {
+                      "value": "reachable",
+                      "source": "sim:debug",
+                      "observedAt": 1797590401090,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590406090,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "cpu": {
+                      "value": "unknown",
+                      "source": "sim:debug",
+                      "observedAt": 1797590403384,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590408384,
+                      "unavailableReason": "debug-closed",
+                      "lastObservation": {
+                        "value": "running",
+                        "source": "sim:debug",
+                        "observedAt": 1797590403102
+                      }
+                    },
+                    "firmware": {
+                      "value": "unknown",
+                      "source": "sim:debug",
+                      "observedAt": 1797590403102,
+                      "ttlMs": 60000,
+                      "validUntil": 1797590463102,
+                      "unavailableReason": "simulated",
+                      "lastObservation": {
+                        "value": "unknown",
+                        "source": "sim:debug",
+                        "observedAt": 1797590401053
+                      }
+                    },
+                    "occupancy": {
+                      "value": "idle",
+                      "source": "sim:debug",
+                      "observedAt": 1797590403385,
+                      "ttlMs": 5000,
+                      "validUntil": 1797590408385,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    }
+                  },
+                  "capturedAt": 1797590403385
+                }
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    }
+  ],
+  "hostRpc": [
+    {
+      "name": "devices.state (before run)",
+      "request": {
+        "action": "devices.state",
+        "params": {
+          "deviceId": "sim-board-1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "deviceId": "sim-board-1",
+            "projectKey": "debug-d1",
+            "alias": "[sim] sim-board-1",
+            "identityEvidence": [
+              {
+                "kind": "board-id",
+                "value": "sim:sim-board-1",
+                "source": "sim:debug",
+                "observedAt": 1797590401050
+              }
+            ],
+            "binding": "confirmed",
+            "control": {
+              "allowed": true,
+              "code": null,
+              "reason": null
+            },
+            "endpoints": [
+              {
+                "endpointId": "sim-probe:sim-board-1",
+                "projectKey": "debug-d1",
+                "kind": "probe",
+                "locator": "sim://probe/sim-board-1",
+                "generation": 1,
+                "binding": "confirmed",
+                "deviceId": "sim-board-1",
+                "present": true,
+                "bindingEvidence": [
+                  {
+                    "kind": "user-binding",
+                    "value": "sim-board-1",
+                    "source": "sim:debug",
+                    "observedAt": 1797590401051
+                  }
+                ],
+                "observedAt": 1797590401051,
+                "source": "sim:debug"
+              }
+            ],
+            "candidates": [],
+            "history": [],
+            "axes": {
+              "interface": {
+                "value": "online",
+                "source": "sim:debug",
+                "observedAt": 1797590401052,
+                "ttlMs": 30000,
+                "validUntil": 1797590431052,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "probe": {
+                "value": "available",
+                "source": "sim:debug",
+                "observedAt": 1797590401052,
+                "ttlMs": 10000,
+                "validUntil": 1797590411052,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "target": {
+                "value": "reachable",
+                "source": "sim:debug",
+                "observedAt": 1797590401052,
+                "ttlMs": 5000,
+                "validUntil": 1797590406052,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "cpu": {
+                "value": "running",
+                "source": "sim:debug",
+                "observedAt": 1797590401053,
+                "ttlMs": 5000,
+                "validUntil": 1797590406053,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "firmware": {
+                "value": "unknown",
+                "source": "sim:debug",
+                "observedAt": 1797590401053,
+                "ttlMs": 60000,
+                "validUntil": 1797590461053,
+                "unavailableReason": "simulated",
+                "lastObservation": null
+              },
+              "occupancy": {
+                "value": "busy",
+                "source": "sim:debug",
+                "observedAt": 1797590401053,
+                "ttlMs": 5000,
+                "validUntil": 1797590406053,
+                "unavailableReason": null,
+                "lastObservation": null
+              }
+            },
+            "capturedAt": 1797590401079,
+            "recent": {
+              "feedback": {
+                "text": "[sim] debug op=- · action=debug.run · phase=open · progress=0/0 · session=sim-debug-1 · source=simulated",
+                "hostTime": 1797590401083,
+                "source": "debug",
+                "sessionId": "sim-debug-1",
+                "operationId": null,
+                "phase": "open",
+                "step": 0,
+                "steps": 0
+              },
+              "evidenceRef": null,
+              "capturedAt": 1797590401084
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sim.debug state (during run, Host /rpc)",
+      "request": {
+        "action": "sim.debug",
+        "params": {
+          "command": "state",
+          "projectKey": "debug-d1",
+          "deviceId": "sim-board-1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "simulated": true,
+            "summary": {
+              "sessionId": "sim-debug-1",
+              "state": "open",
+              "generation": 1,
+              "projectKey": "debug-d1",
+              "deviceId": "sim-board-1",
+              "endpointId": "sim-probe:sim-board-1",
+              "endpointGeneration": 1,
+              "runId": "run-1",
+              "source": "simulated",
+              "simulated": true,
+              "isolated": false,
+              "openedAt": 1797590401054,
+              "closedAt": null,
+              "closeReason": null,
+              "command": {
+                "operationId": "op-d1-e2e-run",
+                "state": "running",
+                "step": 1,
+                "steps": 32,
+                "startedAt": 1797590401091,
+                "endedAt": null,
+                "cancelReason": null
+              },
+              "progress": {
+                "step": 1,
+                "steps": 32,
+                "percent": 3
+              },
+              "counters": {
+                "commands": 1,
+                "succeeded": 0,
+                "cancelled": 0,
+                "failed": 0
+              },
+              "cursor": {
+                "next": 3,
+                "earliest": 1,
+                "retained": 2,
+                "dropped": 0
+              }
+            },
+            "device": {
+              "deviceId": "sim-board-1",
+              "projectKey": "debug-d1",
+              "binding": "confirmed",
+              "control": {
+                "allowed": true,
+                "code": null,
+                "reason": null
+              },
+              "endpoints": [
+                {
+                  "endpointId": "sim-probe:sim-board-1",
+                  "kind": "probe",
+                  "locator": "sim://probe/sim-board-1",
+                  "generation": 1,
+                  "binding": "confirmed",
+                  "present": true
+                }
+              ],
+              "axes": {
+                "interface": {
+                  "value": "online",
+                  "source": "sim:debug",
+                  "observedAt": 1797590401090,
+                  "ttlMs": 30000,
+                  "validUntil": 1797590431090,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "probe": {
+                  "value": "available",
+                  "source": "sim:debug",
+                  "observedAt": 1797590401090,
+                  "ttlMs": 10000,
+                  "validUntil": 1797590411090,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "target": {
+                  "value": "reachable",
+                  "source": "sim:debug",
+                  "observedAt": 1797590401090,
+                  "ttlMs": 5000,
+                  "validUntil": 1797590406090,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "cpu": {
+                  "value": "running",
+                  "source": "sim:debug",
+                  "observedAt": 1797590402093,
+                  "ttlMs": 5000,
+                  "validUntil": 1797590407093,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "firmware": {
+                  "value": "unknown",
+                  "source": "sim:debug",
+                  "observedAt": 1797590402093,
+                  "ttlMs": 60000,
+                  "validUntil": 1797590462093,
+                  "unavailableReason": "simulated",
+                  "lastObservation": {
+                    "value": "unknown",
+                    "source": "sim:debug",
+                    "observedAt": 1797590401053
+                  }
+                },
+                "occupancy": {
+                  "value": "busy",
+                  "source": "sim:debug",
+                  "observedAt": 1797590402093,
+                  "ttlMs": 5000,
+                  "validUntil": 1797590407093,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                }
+              },
+              "capturedAt": 1797590402094
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sim.debug state (after close)",
+      "request": {
+        "action": "sim.debug",
+        "params": {
+          "command": "state",
+          "projectKey": "debug-d1",
+          "deviceId": "sim-board-1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "simulated": true,
+            "summary": {
+              "sessionId": "sim-debug-1",
+              "state": "closed",
+              "generation": 1,
+              "projectKey": "debug-d1",
+              "deviceId": "sim-board-1",
+              "endpointId": "sim-probe:sim-board-1",
+              "endpointGeneration": 1,
+              "runId": "run-1",
+              "source": "simulated",
+              "simulated": true,
+              "isolated": false,
+              "openedAt": 1797590401054,
+              "closedAt": 1797590403384,
+              "closeReason": "caller",
+              "command": {
+                "sequence": 1,
+                "operationId": "op-d1-e2e-run",
+                "state": "cancelled",
+                "step": 2,
+                "steps": 32,
+                "startedAt": 1797590401091,
+                "endedAt": 1797590403349,
+                "cancelReason": "caller"
+              },
+              "progress": {
+                "step": 2,
+                "steps": 32,
+                "percent": 6
+              },
+              "counters": {
+                "commands": 1,
+                "succeeded": 0,
+                "cancelled": 1,
+                "failed": 0
+              },
+              "cursor": {
+                "next": 7,
+                "earliest": 1,
+                "retained": 6,
+                "dropped": 0
+              }
+            },
+            "device": {
+              "deviceId": "sim-board-1",
+              "projectKey": "debug-d1",
+              "binding": "confirmed",
+              "control": {
+                "allowed": true,
+                "code": null,
+                "reason": null
+              },
+              "endpoints": [
+                {
+                  "endpointId": "sim-probe:sim-board-1",
+                  "kind": "probe",
+                  "locator": "sim://probe/sim-board-1",
+                  "generation": 1,
+                  "binding": "confirmed",
+                  "present": true
+                }
+              ],
+              "axes": {
+                "interface": {
+                  "value": "online",
+                  "source": "sim:debug",
+                  "observedAt": 1797590401090,
+                  "ttlMs": 30000,
+                  "validUntil": 1797590431090,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "probe": {
+                  "value": "available",
+                  "source": "sim:debug",
+                  "observedAt": 1797590401090,
+                  "ttlMs": 10000,
+                  "validUntil": 1797590411090,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "target": {
+                  "value": "reachable",
+                  "source": "sim:debug",
+                  "observedAt": 1797590401090,
+                  "ttlMs": 5000,
+                  "validUntil": 1797590406090,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "cpu": {
+                  "value": "unknown",
+                  "source": "sim:debug",
+                  "observedAt": 1797590403384,
+                  "ttlMs": 5000,
+                  "validUntil": 1797590408384,
+                  "unavailableReason": "debug-closed",
+                  "lastObservation": {
+                    "value": "running",
+                    "source": "sim:debug",
+                    "observedAt": 1797590403102
+                  }
+                },
+                "firmware": {
+                  "value": "unknown",
+                  "source": "sim:debug",
+                  "observedAt": 1797590403102,
+                  "ttlMs": 60000,
+                  "validUntil": 1797590463102,
+                  "unavailableReason": "simulated",
+                  "lastObservation": {
+                    "value": "unknown",
+                    "source": "sim:debug",
+                    "observedAt": 1797590401053
+                  }
+                },
+                "occupancy": {
+                  "value": "idle",
+                  "source": "sim:debug",
+                  "observedAt": 1797590403385,
+                  "ttlMs": 5000,
+                  "validUntil": 1797590408385,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                }
+              },
+              "capturedAt": 1797590403397
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "devices.state (after close)",
+      "request": {
+        "action": "devices.state",
+        "params": {
+          "deviceId": "sim-board-1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "deviceId": "sim-board-1",
+            "projectKey": "debug-d1",
+            "alias": "[sim] sim-board-1",
+            "identityEvidence": [
+              {
+                "kind": "board-id",
+                "value": "sim:sim-board-1",
+                "source": "sim:debug",
+                "observedAt": 1797590401050
+              }
+            ],
+            "binding": "confirmed",
+            "control": {
+              "allowed": true,
+              "code": null,
+              "reason": null
+            },
+            "endpoints": [
+              {
+                "endpointId": "sim-probe:sim-board-1",
+                "projectKey": "debug-d1",
+                "kind": "probe",
+                "locator": "sim://probe/sim-board-1",
+                "generation": 1,
+                "binding": "confirmed",
+                "deviceId": "sim-board-1",
+                "present": true,
+                "bindingEvidence": [
+                  {
+                    "kind": "user-binding",
+                    "value": "sim-board-1",
+                    "source": "sim:debug",
+                    "observedAt": 1797590401051
+                  }
+                ],
+                "observedAt": 1797590401051,
+                "source": "sim:debug"
+              }
+            ],
+            "candidates": [],
+            "history": [],
+            "axes": {
+              "interface": {
+                "value": "online",
+                "source": "sim:debug",
+                "observedAt": 1797590401090,
+                "ttlMs": 30000,
+                "validUntil": 1797590431090,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "probe": {
+                "value": "available",
+                "source": "sim:debug",
+                "observedAt": 1797590401090,
+                "ttlMs": 10000,
+                "validUntil": 1797590411090,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "target": {
+                "value": "reachable",
+                "source": "sim:debug",
+                "observedAt": 1797590401090,
+                "ttlMs": 5000,
+                "validUntil": 1797590406090,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "cpu": {
+                "value": "unknown",
+                "source": "sim:debug",
+                "observedAt": 1797590403384,
+                "ttlMs": 5000,
+                "validUntil": 1797590408384,
+                "unavailableReason": "debug-closed",
+                "lastObservation": {
+                  "value": "running",
+                  "source": "sim:debug",
+                  "observedAt": 1797590403102
+                }
+              },
+              "firmware": {
+                "value": "unknown",
+                "source": "sim:debug",
+                "observedAt": 1797590403102,
+                "ttlMs": 60000,
+                "validUntil": 1797590463102,
+                "unavailableReason": "simulated",
+                "lastObservation": {
+                  "value": "unknown",
+                  "source": "sim:debug",
+                  "observedAt": 1797590401053
+                }
+              },
+              "occupancy": {
+                "value": "idle",
+                "source": "sim:debug",
+                "observedAt": 1797590403385,
+                "ttlMs": 5000,
+                "validUntil": 1797590408385,
+                "unavailableReason": null,
+                "lastObservation": null
+              }
+            },
+            "capturedAt": 1797590403404,
+            "recent": {
+              "feedback": {
+                "text": "[sim] debug op=op-d1-e2e-run · action=debug.run · phase=cancelled · progress=2/32 · session=sim-debug-1 · source=simulated",
+                "hostTime": 1797590403404,
+                "source": "debug",
+                "sessionId": "sim-debug-1",
+                "operationId": "op-d1-e2e-run",
+                "phase": "cancelled",
+                "step": 2,
+                "steps": 32
+              },
+              "evidenceRef": null,
+              "capturedAt": 1797590403404
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sim.debug stats (after close)",
+      "request": {
+        "action": "sim.debug",
+        "params": {
+          "command": "stats",
+          "projectKey": "debug-d1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "simulated": true,
+            "enabled": true,
+            "sessions": 0,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 0,
+            "processes": 0,
+            "pending": 0
+          }
+        }
+      }
+    }
+  ]
+}

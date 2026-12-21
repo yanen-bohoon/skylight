@@ -1,0 +1,84 @@
+{
+  "ok": true,
+  "results": [
+    {
+      "id": "M0-baseline-unmutated",
+      "item": "control",
+      "expected": "pass",
+      "exitCode": 0,
+      "passed": true
+    },
+    {
+      "id": "M1-S1-connect-grant",
+      "item": "S1",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "S1: open requires connect/control grant before spawn; no grant/read-only/wrong probe/device/ambiguous reject"
+      ]
+    },
+    {
+      "id": "M2-S2-stop-ownership",
+      "item": "S2",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "S2 race-probe: external breakpoint wins stop before halt -> no resume, ownership preserved",
+        "S2 external stop between precheck and halt is not adopted as our halt"
+      ]
+    },
+    {
+      "id": "M3-S3-reset-run-rotation",
+      "item": "S3",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "S3 reset rotates runId; old plan/control stale; old snapshot stays readable marked stale"
+      ]
+    },
+    {
+      "id": "M4-S4-capture-budget-preflight",
+      "item": "S4",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "S4 maxBytes/maxItems pre-pause rejection and actual adapter budget enforcement"
+      ]
+    },
+    {
+      "id": "M5-S7-grant-impact-required",
+      "item": "S7",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "S7 grants: explicit impact validation, no TypeError, expiry boundary"
+      ]
+    },
+    {
+      "id": "M6-S8-close-shared-promise",
+      "item": "S8/Standards1",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "S8/Standards1: concurrent close shares one verified cleanup; bp/wp removed and verified before shutdown"
+      ]
+    },
+    {
+      "id": "M7-S8-dispose-bypass-cleanup",
+      "item": "S8",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "S8 dispose reuses business cleanup: removes/verifies bp/wp before shutdown",
+        "S8 remove failure: close/dispose report failure with repair reference, never success; still-listed likewise"
+      ]
+    }
+  ]
+}

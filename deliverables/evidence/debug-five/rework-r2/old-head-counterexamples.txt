@@ -1,0 +1,282 @@
+R2 旧 HEAD 反例（临时 git archive f3607da + R2 测试套件；工作区 debug-d0）
+command: node --test --test-isolation=none test/debug-five-rework-r2.test.mjs
+
+✖ S5: trace exclusive-after cursor reads 1,2,3 with limit=1; empty read keeps position; repeat page same; two readers independent (115.4648ms)
+✖ S6: trace/experiment start retries return original operation; conflict on params; source/plan not re-executed (88.1957ms)
+✖ S6: idempotency cache isolated by trusted principal (two project tokens same requestId) (87.9135ms)
+✖ S6: restart reconciliation marks in-flight ledger unknown and refuses auto-replay before hardware (121.720201ms)
+✖ S9: final-event gap with onGap fail -> failed/gap_failed/audit failed (never completed+gap_failed+success); passed=valid-abnormal (86.9731ms)
+✖ S9: monotonic clock preferred; wall rollback marked invalid (never clamped to 0); clock label matches (1.108ms)
+✖ S9: late events after terminal update counts without rewriting samples; timeout/cancel retain samples (87.0874ms)
+✖ S9: unsubscribe failure keeps cleaning/cleanup error and audit failure (trace and experiment) (85.1029ms)
+✖ S10: maxTracesPerSession=2 rejects third active trace; different streams; stop frees slot (84.3408ms)
+✖ S10: retained history TTL expiry -> expired; thousands start/stop and plan expire capped by bytes/counts; dispose clears (458.601701ms)
+✖ S11: feedback returns structured op/snapshot/evidence + real observedAt; stale/expired separate from view.stale (106.6373ms)
+✖ S11: UI renders operation id separately, full observedAt, expired/stale tags, expandable full result and evidence ref (3.0887ms)
+✖ S12: nested schemas discoverable/validated before resources; 12KB guard; capabilities list shapes (1.0771ms)
+✖ S13: offline resource evidence includes offline close+owned bp/wp cleanup; real hardware 60s remains unverified (0.4548ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 0
+ℹ fail 14
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1911.719804
+
+✖ failing tests:
+
+test at test/debug-five-rework-r2.test.mjs:179:1
+✖ S5: trace exclusive-after cursor reads 1,2,3 with limit=1; empty read keeps position; repeat page same; two readers independent (115.4648ms)
+  AssertionError [ERR_ASSERTION]: 空读保持已有消费位置
+  
+  1 !== 0
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:194:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:248:1
+✖ S6: trace/experiment start retries return original operation; conflict on params; source/plan not re-executed (88.1957ms)
+  AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"busy","message":"该串口流已有活动 trace；一个来源只允许一个生产者","stage":"preflight","executed":false,"retryable":true,"details":{"reason":"source-busy","traceId":"trace-1"}}}
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:265:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:299:1
+✖ S6: idempotency cache isolated by trusted principal (two project tokens same requestId) (87.9135ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'busy'
+  - 'request_conflict'
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:319:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'busy',
+    expected: 'request_conflict',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:324:1
+✖ S6: restart reconciliation marks in-flight ledger unknown and refuses auto-replay before hardware (121.720201ms)
+  Error: ENOENT: no such file or directory, open '/tmp/skylight-debug-r2-QsVYep/debug-request-ledger.json'
+      at readFileSync (node:fs:441:20)
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:340:29)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    errno: -2,
+    code: 'ENOENT',
+    syscall: 'open',
+    path: '/tmp/skylight-debug-r2-QsVYep/debug-request-ledger.json'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:365:1
+✖ S9: final-event gap with onGap fail -> failed/gap_failed/audit failed (never completed+gap_failed+success); passed=valid-abnormal (86.9731ms)
+  AssertionError [ERR_ASSERTION]: 最后一条触发缺口先判 onGap，不再报 completed
+  + actual - expected
+  
+  + 'completed'
+  - 'failed'
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:381:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 'completed',
+    expected: 'failed',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:409:1
+✖ S9: monotonic clock preferred; wall rollback marked invalid (never clamped to 0); clock label matches (1.108ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  true !== false
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:414:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:451:1
+✖ S9: late events after terminal update counts without rewriting samples; timeout/cancel retain samples (87.0874ms)
+  AssertionError [ERR_ASSERTION]: 迟到事件计数同步到已发布结果
+  
+  0 !== 2
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:470:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 0,
+    expected: 2,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:514:1
+✖ S9: unsubscribe failure keeps cleaning/cleanup error and audit failure (trace and experiment) (85.1029ms)
+  AssertionError [ERR_ASSERTION]: 释放失败保留 cleaning
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:527:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:561:1
+✖ S10: maxTracesPerSession=2 rejects third active trace; different streams; stop frees slot (84.3408ms)
+  AssertionError [ERR_ASSERTION]: {"ok":true,"value":{"action":"start","traceId":"trace-3","state":"running","source":"serial_event","streamRef":"serial-3","sessionId":"dbg-1","generation":1,"runId":"run-1","clock":"host-monotonic","precision":"millisecond host arrival time","actualInterval":"push-events","dataRatePerSecond":0,"maxEvents":16,"produced":0,"retained":0,"retainedRange":{"from":1,"to":0},"nextCursor":1,"lost":{"bufferOverwrite":0,"sourceLost":"unknown","filtered":0,"pausedSampling":0},"filter":null,"stopReason":null,"stoppedAt":null,"startedAt":1760000000000,"durationMs":60000}}
+  
+  true !== false
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:573:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:591:1
+✖ S10: retained history TTL expiry -> expired; thousands start/stop and plan expire capped by bytes/counts; dispose clears (458.601701ms)
+  AssertionError [ERR_ASSERTION]: {"enabled":true,"gate":"enabled","opening":false,"sessions":1,"closedSessions":0,"snapshots":0,"traces":0,"totalTraces":2000,"plans":0,"experiments":0,"totalExperiments":0,"timers":0,"requests":1,"grants":1}
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:622:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:668:1
+✖ S11: feedback returns structured op/snapshot/evidence + real observedAt; stale/expired separate from view.stale (106.6373ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + undefined
+  - 'snap-1'
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:681:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    expected: 'snap-1',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:727:1
+✖ S11: UI renders operation id separately, full observedAt, expired/stale tags, expandable full result and evidence ref (3.0887ms)
+  AssertionError [ERR_ASSERTION]: operation id 独立渲染，不被 52ch 截断隐藏
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:767:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:806:1
+✖ S12: nested schemas discoverable/validated before resources; 12KB guard; capabilities list shapes (1.0771ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  undefined !== 32
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:812:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    expected: 32,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/debug-five-rework-r2.test.mjs:916:1
+✖ S13: offline resource evidence includes offline close+owned bp/wp cleanup; real hardware 60s remains unverified (0.4548ms)
+  AssertionError [ERR_ASSERTION]: 资源采样模板脚本存在
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///tmp/skylight-r2-old-c32w/test/debug-five-rework-r2.test.mjs:917:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+exit_code: 1

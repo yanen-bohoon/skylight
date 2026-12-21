@@ -1,4 +1,4 @@
-# MCP 工具面：12 个工具的参数、返回与错误码
+# MCP 工具面：17 个工具的参数、返回与错误码
 
 本文是 MCP 工具面的**说明文档**。工具名、参数名、必填、枚举与默认值的唯一契约仍在
 `host/mcp-face.js` 的 `TOOLS` 表；本文只把工具描述里放不下的长流程、完整字段与错误码集中到一处，
@@ -6,7 +6,7 @@
 
 - MCP 协议版本：`2024-11-05` / `2025-03-26` / `2025-06-18`（初始化时回落到最新）
 - `SERVER_INFO`：`{ name: "skylight", version: MCP_SERVER_VERSION }`（当前 0.3.0）
-- 工具面共 12 个工具，顺序即 `tools/list` 顺序
+- 工具面共 17 个工具（12 既有 + v2.0 五工具），顺序即 `tools/list` 顺序
 - stdio 代理（`mcp/proxy.mjs`）与主机 `POST /mcp` 交出同一份 `TOOLS`
 
 ## 目录
@@ -665,3 +665,208 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 6553
 
 错误对象形状固定为 `{ code, message, details? }`；`details` 的具体字段随错误而定，例如
 `session/closed` 带 `details.status: "session-closed"`，`session/cursor-expired` 带 `details.oldestCursor`。
+
+## v2.0 五工具（debug_session / debug_inspect / debug_control / debug_trace / debug_experiment）
+
+五工具是独立公开入口，各有独立动作；不存在第六个万能 `debug` 命令。完整行为与验收以
+`specs/debug-five-tools-contract.md` 的 v2.0 原文与附录为准。默认关闭真实调试：五个工具
+始终出现在 `tools/list`，但 `open` 在隔离门未启用时返回 `unsupported`（`details.reason:
+"debug-disabled"`），不构造适配器、不启动进程。
+
+- `debug_session`：`probes`（只读系统枚举，不启动 OpenOCD/不开串口）、`open`（显式连接，
+  需要 `deviceRef/probeRef/profileRef/requestId`，可带受控 `elfRef`）、`state`（默认缓存，
+  `refresh:true` 显式刷新链路）、`capabilities`（硬件/驱动/实机/当前可调用四维，含硬件槽）、
+  `close`（幂等，移除自有断点/观察点并逐项清理；手动暂停不无条件 resume）。
+- `debug_inspect.read`：`snapshotId` 或 `sessionId+generation`（实时读需 `grantRef action=inspect`）
+  二选一。历史快照只从同一次 capture 解析，缺项 `not_captured`、过期 `expired`，绝不访问
+  当前硬件补读；变量/任务按同一快照里的 ELF 符号本地解码，未证明固件匹配时 `verified:false`。
+  实时读只对已验证停止的核，运行核 `needs_halt`；不隐式 pause/reset/连接。
+- `debug_control`：`capture` 在一条本地操作内完成预检→记录原状态→条件 halt→预算采集→
+  只恢复本次暂停的核→读回核实；恢复未确认时顶层 `restore_failed`。`halt/resume/reset/step/
+  breakpoint_*/watchpoint_*` 都要 `requestId` 与 action-scoped `grantRef`。`reset` 用
+  `resetType:halt|run|init`；`step` 只做指令级，source level 缺 DWARF 明确 unsupported；
+  断点/观察点只用硬件槽、返回自有句柄、close 前移除并核验，软件断点明确拒绝（不写内存）。`plan` 只计算。
+- `debug_trace`：`start` 需要 `grantRef action=trace`；只接真实 `serial_event`（既有串口会话 RX 事件），有界环形缓冲、独立游标、
+  覆盖/过滤/源丢失区分；RTT 当前标 `unknown`（OpenOCD/固件通道未验），SWO 在 S3 上
+  `unsupported`，不拿 Host 日志冒充硬件跟踪，禁止循环 halt/resume。
+- `debug_experiment`：`plan` 规范化声明式条件/采集/比较/预算，返回指纹、有效期、缺失条件；
+  拒绝任意脚本、递归、未授权 capture。首个事件只建立基准（6 个事件 = 5 个间隔）；缺口间隔
+  无效、无样本不判通过、超时保留样本、时钟标为 `host-observed`。`start` 先完成全部校验再
+  真实运行：先注册监听/起始游标再 armed，按 serial_event 触发收集 `event_interval_ms`，超时保留样本、取消释放订阅、缺口无效、无样本不通过；`start` 需 `grantRef action=experiment`。计划含 capture 时同一 grant 还需覆盖 capture，但 capture 采集本身仍明确 `unsupported`。
+
+错误码：`invalid_argument / unsupported / permission_denied / request_conflict / busy /
+stale_session / stale_stop / needs_halt / unsafe_read / not_captured / expired / timeout /
+disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `stage`、`executed`、
+`retryable`、`reference`、`next`。五工具的返回摘要还带 `source: "real"`、`simulated:false`、
+`operationId`、适用的 `sessionId/generation/runId/stopId/snapshotId/traceId/planId`。
+
+12 KB 预算：工具描述与参数级 description 已压缩，R2 补嵌套 schema 后 `JSON.stringify(TOOLS)`
+为 **12,286 B / 12,288 B（余 2 B）**；测量脚本：`scripts/debug-five/budget.mjs`。未修改 12,288 守卫、未删工具、未弱化校验。
+
+Phase 2A 入口决策：`/rpc` **不接受** `debug.*`（仍只认 41 个公开动作与既有壳能力），五工具只经
+`/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。
+
+v1.3（item 131）存量清理：旧 D1 `sim.debug` / D4 `debug.openocd` 壳能力、驱动与专用服务已删除；
+`/rpc` 壳能力只剩只读 `devices.list` / `devices.state`，五工具关闭时也不会回退旧入口。窗口不发起/
+控制/重试/代发调试，只消费已有证据（`devices.state.recent.feedback` 与日志/历史查看）；串口发送、
+SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机分工见 `docs/ARCHITECTURE.md` 评审规则。
+
+### 整改 R1（2026-12-19，仅离线修复与离线验证）
+
+- **S1 连接授权与探针选择**：`open` 现在必须先有覆盖 `action:"connect"`、`impact:"control"` 的有效
+  `grantRef`（可暂停/复位的连接不再允许无授权或只读授权）；`probeRef` 必须命中受控枚举里唯一、
+  身份可无损确认、与 `deviceRef` MAC 一致的候选，并转成适配器 `adapter serial <MAC>` 物理选择
+  参数；无 grant、只读 grant、错设备、错 probeRef、身份未知或目标不唯一均在 spawn/连接/目标命令前拒绝。
+- **S2 停止归属**：`capture` 由适配器日志停止台账关联“本次 halt”的 `debug-request` 停止身份；
+  并发断点/故障/复位/未知停止不接管、不 resume，保留现场并在顶层告警；清理前复核同一停止身份。
+  `inspect.read` 实时读前后比对停止身份而非仅 `halted` 状态，期间重新停止返回 `stale_stop`。
+- **S3 运行身份**：`reset` 与已证实固件变化创建新 `runId`，旧计划标 `stale`、旧 run 的 capture/control
+  与 `experiment.start` 拒绝；旧 snapshot 仍可按 `snapshotId` 历史读取并标 `staleRun:true/currentRunId`。
+- **S4 采集状态与预算**：独立 `capture: not_started|partial|failed|complete` 与 restore 状态；
+  `maxItems/maxBytes` 与剩余暂停预算实际执行（必需项超限在暂停前 `capture-budget-exceeded` 拒绝）；
+  读超时/取消/断连不盲 resume，顶层 `restore_failed` 且不标 complete。
+- **S7 grant 边界**：grant 必须显式绑定 `impact`（`all` 或合法影响）；缺省/非法 impact 明确拒绝，
+  `evaluateGrant` 不再抛 TypeError；开发 CLI 默认 impact=`all`。活动 Host 每次干预前重新加载 grant，
+  隔离根 `revoke` 在下一次干预前生效（无需重启）。**`scripts/debug-five/grant.mjs` 仅用于隔离开发
+  验证，不是正式 F1 人机审批/撤销入口；正式 F1 审批与审计撤销另行设计。**
+- **S8/Standards 1 关闭清理**：业务 close 入口即标 closing、停止新命令，所有并发 close 共享同一
+  清理 Promise：取消/等待在途采集与恢复 → 移除自有断点/观察点并读回核验 → 释放订阅 → 关闭进程 →
+  发布同一结论；移除未核验/失败不报成功，顶层 `state_unknown` 并保留 `repair` 修复引用。Host
+  `dispose` 复用同一业务清理，不绕过硬件清理。
+
+
+### 整改 R2（2026-12-19，仅离线修复与离线验证）
+
+- **S5 trace 游标**：统一 exclusive-after 语义。`read(after,limit)` 返回严格晚于 `after` 的时间；`nextCursor`
+  是最后已交付的 seq（空读保持原消费位置 `after`，不跳到 `nextSeq+1`）；重复同 `after` 返回同页由调用方
+  按 seq 去重；状态与停止响应给出 `cursorSemantics`。两个读者共享生产者但各自携带游标。历史 2B JSON 中
+  `1→3` 漏 seq2 的反例按新语义复验。
+- **S6 统一幂等生命周期**：`open`/`capture`/控制动作/`trace.start`/`experiment.start` 按可信客户端主体
+  （验证后的 token clientId/root 身份）+ 项目 + 目标（会话/代次/设备）+ `requestId` 登记；同号同参数返回
+  原 operation 与结果，参数不同 `request_conflict`；`requestCache` 淘汰跳过在途项；隔离根
+  `debug-request-ledger.json` 保存未确认在途项，进程重启后先对账为 `state_unknown`，不自动重放。
+  `trace.start` 与 `experiment.start` 都要求 `requestId`。
+- **S9 experiment 终态/计数/时钟/清理**：先判最终样本有效性与 `onGap` 再决终态（最后一条触发缺口时
+  `state`/`reason`/`verdict`/审计一致，不再出现 completed+gap_failed+audit success）；计数补
+  `passed = valid - abnormal`（`counts.passed`/`passed`）；时间优先 `hostMonotonic`，只用墙钟时标
+  `host-observed`，墙钟回拨 `deltaMs:null/clock-rollback` 不夹 0；终态后迟到/重复事件进入 `lateAudit`
+  窗口并同步计数但不改写样本；`unsubscribe` 失败保留 `cleaning`/`cleanupError` 且审计记失败。
+- **S10 资源预算**：单会话活动 trace 上限 `maxTracesPerSession=2`（第三个 `busy/trace-limit`）；历史按
+  TTL、条数（trace/plan/experiment 各 64）与全局 `maxHistoryBytes=1 MiB` 淘汰；`stats()` 分开报告活动
+  定时器与历史字节；保留期内可读、淘汰后 `expired`；close/dispose 后不无限保留。
+- **S11 窗口调试提示**：`devices.state.recent.feedback` 提供结构化 operationId/action/phase/core/restore/
+  snapshotId/evidenceRef/observedAt/stale/expired/cleanup 等字段；`observedAt` 固定为操作真实完成时间，
+  不随查询重取 now；过期按快照存储裁决，不借 `view.stale`。顶部常驻设备摘要已移除；`[data-sh-device-summary]`
+  改挂在**所属会话 pane 的标题行**（绑定 `data-dsh-debug-session=<sessionId>`，按会话端点匹配设备，
+  不按当前焦点猜），显示完整 operation id、真实观测时间与过期/失效标记，并用原生 details 提供
+  点击/键盘展开的完整结果；普通运行不渲染该节点。
+- **S11（v1.3 item 130）过程记录与只读现场**：所属 pane 的终端时间线上方增加只读「过程记录」，
+  消费同一 `devices.state.recent.feedback`，并读取新增的有界 `recent.debugOperations` 小列表
+  （最近 16 次操作的元数据，补回 2s 轮询之间完成的动作）：同一 operationId 的重复采样/阶段推进
+  合并为一条；点击记录用原生 details 就地展开当时的时间/核/停止编号/停止原因/完整性/恢复/证据
+  引用，新事件不抢占正在阅读的旧记录，展开/收起零 Host 请求。`recent.feedback` 与操作列表条目
+  可附带 Host 已有快照的有界 `snapshotExcerpt`（源码 PC + 最近 ELF 符号、变量/任务、寄存器
+  原值、内存小切片、停止原因、完整性/一致性；Host 无 DWARF/行表时行号/上下文单独标「未采集」）
+  与实验 `experimentExcerpt`（条件、verdict/pass、有效/异常/无效计数、异常样本引用）。投影按
+  项目/设备/会话/代次裁剪并设条目/字节上限，过期/淘汰/未匹配如实返回；窗口只读这些内存副本，
+  不新建调试会话、不向目标发命令、窗口侧仍零 `debug.*` 调用，发起/控制/重试只由获授权 Agent
+  经 MCP 五工具执行。
+- **S11 返工（v1.3 专家复审，2026-12-19）**：有串口会话且文档可见时，既有 2s 发现轮询每拍读一次
+  `devices.list` + 每台匹配设备各一次 `devices.state`（每拍每设备至多一次，有界；不按设备目录签名
+  跳读），保证两次刷新之间完成的整轮调试（open→capture→复验→close）自动补齐、快照 TTL 到期后
+  过期现场自动撤回；没有新增常驻扫描或计时器，窗口仍零 `debug.*`。`devices.state.recent.debugOperations`
+  保留 Host 原始 `total`/`omitted`/`truncated`（单记录 16 条环形截断同样如实标记），窗口与 UI 显示
+  「最近 N 次/共 M 次」；变量/寄存器/任务/缺失集合的截断与单次响应 16 KiB 预算省略分别给出集合级
+  提示，不把有界摘要当全集。持久归档（`host-audit.json`）按契约只存 `operationId`/`snapshotId` 等
+  白名单引用，正文仍在 Host 快照存储；证据以「重新打开归档 → 按 snapshotId 经 MCP 读回同一正文」
+  核对，不把内存审计替身当持久归档。
+- **S12 嵌套 schema**：`host/mcp-face.js` 在 12,288 B 内补 `items`/`include`（kind/core/names/address/
+  length/depth/name/frame）、`filter.contains`、`trigger`、`collect`、`compare` 的 properties/required/
+  enum/min/max，并修正 experiment 示例的 `generation` 与 `trigger.contains`；`toolArgumentProblem` 递归
+  校验嵌套形状，在主机动作/资源之前拒绝；`debug_session.capabilities.parameters` 列出同一形状。
+- **S13 资源模板与分类**：见 `deliverables/U-调试专项-五工具-整改R2.md`；本单元仅假 OpenOCD/隔离 Host
+  离线采样，真实 S3 60 秒与真实硬件残留 bp/wp 核验标未验。
+
+### 整改 R3（2026-12-19，仅离线修复与离线验证）
+
+- **S2 拆分停止原因**：停止日志台账先提取明确原因（`watchpoint/breakpoint/fault/reset/debug-request`）
+  与通用默认值 `debug_reason=00000000`；明确外部原因优先于默认值。原因行与停止行可跨行、跨分块、
+  跨 stdout/stderr 或乱序到达，按相邻同一停止事件关联；多个原因冲突、原因缺失或归属不确定时
+  **不认领停止**，不发 `reg`/`resume`，保留 `halted/unknown` 现场并顶层 `stop-ownership-unconfirmed` 告警。
+  清理前与实时读前后除 stop seq/reset 计数外还比对停止原因，原因被改写同样按归属变化处理。
+- **S6 未确认台账保留**：`open`/`capture`/控制动作/`trace.start`/`experiment.start` 的持久台账
+  （隔离根 `debug-request-ledger.json`）只在“确定完成且无未决副作用”时移除；`restore_failed`、
+  `after:unknown`、`restore:unverified`、`partial`、超时、取消、断连、异常或进程退出时仍在途的项
+  保留 `state: unknown|partial` 与 `outcome/code/reason/reference` 供复查。重启后同主体/项目/目标/请求号
+  先对账，返回 `state_unknown` + `details.reason: "operation-reconciliation-required"`，不新增硬件请求；
+  不同请求号/主体/参数仍按既有幂等规则处理（异参 `request_conflict`）。确定结果只保留在本进程
+  `requestCache`，不写入持久台账，因此重启后同号不会返回旧结果，而是要求重新发起新请求号。
+- **落盘/读取失败 fail-closed**：台账写入失败时，在登记阶段直接拒绝（`state_unknown` +
+  `details.reason: "request-ledger-persist-failed"`，`executed:false`，明确“未登记/未执行”），
+  不把未持久化当作已登记；执行后清理写入失败会保留保守 `unknown` 标记并把 `ledgerPersistError`
+  附在结果上。台账 JSON 不可读/形状损坏时返回 `request-ledger-unreadable` 并拒绝有副作用动作，
+  不把损坏台账当成空台账继续执行；`stats()` 暴露 `ledgerPersistError`/`ledgerLoadError`。
+- **边界**：以上仍是隔离开发组合的本地文件语义，**不是正式 F1 审批/审计撤销链，也不是产品级持久
+  幂等存储**。正式 F1/产品闭环需另行确定多进程锁、崩溃一致性、保留/清理与人工对账流程；本单元
+  不接设备，真实 S3 的崩溃/断电/物理副作用未验。
+
+#### 五工具嵌套参数形状（与 `tools/list` 及 `debug_session.capabilities.parameters` 同源）
+
+```json
+{
+  "items": {
+    "required": ["kind"],
+    "properties": {
+      "kind": {"enum": ["registers", "memory", "stack", "fault", "variable", "tasks"]},
+      "core": {"type": "integer", "enum": [0, 1]},
+      "names": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string"}},
+      "address": {"type": "string", "pattern": "^0x[0-9a-fA-F]+$"},
+      "length": {"type": "integer", "minimum": 1, "maximum": 256},
+      "depth": {"type": "integer", "minimum": 1, "maximum": 16},
+      "name": {"type": "string"},
+      "frame": {"type": "integer", "minimum": 0, "maximum": 16}
+    }
+  },
+  "include": {"sameItem": "items", "maxItems": 24},
+  "filter": {"required": ["contains"], "properties": {"contains": {"type": "string", "minLength": 1, "maxLength": 128}}},
+  "trigger": {
+    "required": ["source", "streamRef", "contains"],
+    "properties": {
+      "source": {"type": "string", "enum": ["serial_event"]},
+      "streamRef": {"type": "string", "minLength": 1},
+      "contains": {"type": "string", "minLength": 1, "maxLength": 128},
+      "gapThresholdMs": {"type": "integer", "minimum": 1, "maximum": 600000}
+    }
+  },
+  "collect": {"type": "array", "minItems": 1, "maxItems": 24, "items": {"type": "object", "required": ["kind"], "properties": {"kind": {"enum": ["event_interval_ms", "capture", "snapshot"]}}}},
+  "compare": {
+    "required": ["metric", "op", "threshold"],
+    "properties": {
+      "metric": {"type": "string", "enum": ["event_interval_ms"]},
+      "op": {"type": "string", "enum": ["gt", "gte", "lt", "lte", "eq"]},
+      "threshold": {"type": "number"}
+    }
+  },
+  "bounds": {
+    "maxEvents": {"minimum": 4, "maximum": 4096},
+    "durationMs": {"minimum": 1000, "maximum": 600000},
+    "after": {"minimum": 0},
+    "limit": {"minimum": 1, "maximum": 512},
+    "repeat": {"minimum": 1, "maximum": 100},
+    "timeoutMs": {"minimum": 1000, "maximum": 600000},
+    "maxPauseMs": {"minimum": 50, "maximum": 5000},
+    "maxItems": {"minimum": 1, "maximum": 32},
+    "maxBytes": {"minimum": 4, "maximum": 4096}
+  }
+}
+```
+
+`debug_control.include` 与 `debug_inspect.items` 共用上表 `items` 形状（`include.maxItems=24`，
+`items.maxItems=32`）。`experiment` 合法示例包含 `generation` 与 `trigger.contains`：
+
+```json
+{"project":"demo","action":"plan","sessionId":"dbg-1","generation":1,
+ "trigger":{"source":"serial_event","streamRef":"s1","contains":"RX ready"},
+ "collect":[{"kind":"event_interval_ms"}],
+ "compare":{"metric":"event_interval_ms","op":"gt","threshold":2000}}
+```

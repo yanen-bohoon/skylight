@@ -1,0 +1,97 @@
+{
+  "schema": "skylight-debug-mcp-budget/1",
+  "generatedAt": "2026-12-18T10:24:54.696Z",
+  "budgetBytes": 12288,
+  "toolCount": 12,
+  "toolNames": [
+    "serial_status",
+    "serial_list",
+    "serial_open",
+    "serial_write",
+    "serial_read",
+    "serial_close",
+    "ssh_open",
+    "ssh_exec",
+    "ssh_close",
+    "serial_flash",
+    "serial_wait",
+    "serial_raw_read"
+  ],
+  "toolActionCount": 12,
+  "publicActionCount": 41,
+  "baseline": {
+    "jsonBytes": 11791,
+    "marginBytes": 497,
+    "marginPercent": 4.04,
+    "descriptionChars": 5267,
+    "longestDescription": {
+      "name": "serial_raw_read",
+      "length": 887
+    }
+  },
+  "candidates": {
+    "full-empty-description": {
+      "entryBytes": 481,
+      "totalBytes": 12273,
+      "fits": true,
+      "overflowBytes": 0,
+      "requiredSavingsBytes": 0
+    },
+    "full-240-char-description": {
+      "entryBytes": 723,
+      "totalBytes": 12515,
+      "fits": false,
+      "overflowBytes": 227,
+      "requiredSavingsBytes": 227
+    },
+    "full-15-char-description": {
+      "entryBytes": 496,
+      "totalBytes": 12288,
+      "fits": true,
+      "overflowBytes": 0,
+      "requiredSavingsBytes": 0
+    },
+    "action-only-240-char-description": {
+      "entryBytes": 517,
+      "totalBytes": 12309,
+      "fits": false,
+      "overflowBytes": 21,
+      "requiredSavingsBytes": 21
+    },
+    "action-only-empty-description": {
+      "entryBytes": 275,
+      "totalBytes": 12067,
+      "fits": true,
+      "overflowBytes": 0,
+      "requiredSavingsBytes": 0
+    }
+  },
+  "minimumViable": {
+    "entryBytes": 481,
+    "totalBytes": 12273,
+    "fits": true,
+    "overflowBytes": 0,
+    "requiredSavingsBytes": 0
+  },
+  "compression": {
+    "exampleClauseChars": 1176,
+    "repeatedProjectRequiredPhrases": 9,
+    "sessionIdDescriptionRepeats": 6,
+    "afterDroppingExamplesBytes": 10615,
+    "afterDroppingExamplesTotalWithFull240": 11339,
+    "note": "删 Example 会改动 12 条公开描述与既有描述断言，属于需评审的冻结面变更；本轮不实施。"
+  },
+  "publicActionSurface": {
+    "currentCount": 41,
+    "requiredForMcpTool": "新增公开动作名并写进 ACTION_LIST / TOOL_ACTIONS；F7 装配期要求 mcp.tool 已存在且映射同一动作。",
+    "requiresFrozenContractReview": true
+  },
+  "conclusion": {
+    "fitsWithUsableDescription": false,
+    "fitsWithEmptyDescription": true,
+    "fitsOnlyAtZeroMarginWith15Chars": true,
+    "actionOnlyWouldFitButIsNotCompliant": true,
+    "publicMcpItemPassed": false,
+    "reason": "带可用描述（240 字符）时超预算 227 B；只有 0–15 字符描述才在字节上贴边（15 字符恰好 12,288 B，零余量）。即便如此，第 13 个工具还必须新增公开动作名（ACTION_LIST 41→42）与 TOOL_ACTIONS 映射，属于待评审的冻结面扩展；本轮不实施，公开 MCP 项单列未通过。"
+  }
+}
