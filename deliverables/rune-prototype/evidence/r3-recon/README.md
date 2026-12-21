@@ -101,3 +101,5 @@
   - `r3-main-dark` / `r3-main-light`：浅色主题主屏对照
 - 校验证实：`cargo test` 新增 4 单测（theme 2、settings_save、on_close_request）；theme 持久化用 `SKYLIGHT_APPEARANCE_FILE` 实跑（tap appearance-0 → file=light → 重启 scene idle 像素白=light）。
 - 复核：`D:/rune-parity-loop.md` 已修待复核（46–82 + F18–F20）
+
+提交：`56d9633`（rune-recon，R3 整改；工作树干净）。
