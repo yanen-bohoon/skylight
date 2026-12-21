@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -109,6 +110,44 @@ test('debug.approval rejects wide cleanup grants at issuance; other grants keep 
     const blocked = records.filter(row => row.outcome === 'blocked');
     assert.equal(blocked.length, 3);
     assert.ok(blocked.every(row => row.details.grantResult === 'invalid-approval'));
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('debug.approval usable grants exclude legacy multi-action cleanup records; raw record stays revocable and audited', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'skylight-approvals-legacy-'));
+  const records = [];
+  const file = join(home, 'debug-approvals.json');
+  const base = {
+    projectKey: 'p', deviceId: 'esp32s3:CC:68:C7:8D:B4:0C', scope: 'device',
+    issuedAt: T0, expiresAt: T0 + 60_000,
+  };
+  const legacy = { ...base, id: 'clean', actions: ['cleanup', 'capture'], impact: ['all'] };
+  const wideSingle = { ...base, id: 'clean-wide', actions: ['cleanup'], impact: ['all'] };
+  const exact = { ...base, id: 'clean-exact', actions: ['cleanup'], impact: ['control'] };
+  const ordinary = { ...base, id: 'capture-all', actions: ['capture'], impact: ['all'] };
+  writeFileSync(file, JSON.stringify([legacy, wideSingle, exact, ordinary]) + '\n');
+  const approvals = createDebugApprovals({
+    home, now: () => T0, audit: { record: async row => { records.push(row); } },
+  });
+  try {
+    assert.deepEqual(approvals.grants().map(grant => grant.id).sort(), ['capture-all', 'clean-exact']);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).map(grant => grant.id).sort(),
+      ['capture-all', 'clean', 'clean-exact', 'clean-wide']);
+    const revoked = await approvals.decide({
+      params: { projectKey: 'p', decision: 'revoke', grant: { id: 'clean' } },
+      identity: { root: true, kind: 'shell', actor: 'human' },
+      client: { pid: 1 },
+    });
+    assert.equal(revoked.ok, true, JSON.stringify(revoked));
+    assert.equal(revoked.value.revoked, 'clean');
+    const row = records.find(record => record.action === 'debug.approval' && record.details.grantResult === 'revoked');
+    assert.equal(row.details.grantId, 'clean');
+    assert.equal(row.details.actions, 'cleanup,capture');
+    assert.equal(row.details.impact, 'all');
+    assert.ok(!JSON.parse(readFileSync(file, 'utf8')).some(grant => grant.id === 'clean'));
+    assert.deepEqual(approvals.grants().map(grant => grant.id).sort(), ['capture-all', 'clean-exact']);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

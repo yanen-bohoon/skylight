@@ -723,6 +723,8 @@ actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 
 调用时通过可选的 `cleanupGrantRef` 指明，不能复用 `grantRef` 或用普通 `resume` 授权代替。
 签发与每次使用时都要求清理授权归一化后 `actions` 恰为 `[cleanup]`、`impact` 恰为 `[control]`；
 宽影响（如 `all` 或混入 `capture`）或多动作的清理授权在签发与使用时均拒绝，预先落盘的宽授权同样拒绝。
+旧版已落盘的含 `cleanup` 非专用记录不进入可用授权集合，普通 `grantRef` 与 `cleanupGrantRef` 均不可用；
+原始记录仍保留供查询、审计，并可通过 `revoke` 撤销。
 主授权失效后停止采集。清理授权仅允许核验本次暂停的归属、恢复仍属本次的停止并读回状态，
 不允许发起暂停或采集。缺少有效清理权时保留现场，收到 `manual-intervention-required` 时需人工检查。
 台账按隔离目录独占。异常退出可能遗留 `debug-request-ledger.json.lock`，须确认所有使用该目录的 Host

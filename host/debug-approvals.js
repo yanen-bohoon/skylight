@@ -79,7 +79,11 @@ export function createDebugApprovals({ home, audit, now }) {
     }
   }
   function grants() {
-    try { return read(); } catch { return []; }
+    // 原始记录仍由 read()/decide() 保留用于查询、撤销与审计；返回可用授权时排除
+    // 旧版签出的含 cleanup 非专用记录，避免其作为普通 grantRef 发起采集。
+    try {
+      return read().filter(grant => !grant.actions.includes('cleanup') || isCleanupGrant(grant));
+    } catch { return []; }
   }
   return { decide, grants };
 }

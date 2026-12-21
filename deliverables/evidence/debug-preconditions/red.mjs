@@ -12,8 +12,10 @@ const mutations = {
   race: ['if (!deferLedger) acquireLedger();', 'ownsLedger = true; loadRequestLedger();'],
   'halt-none': ['if (!valid(grant,', 'if (false && !valid(grant,'],
   wideAll: ["|| (grant.actions.includes('cleanup') && !isCleanupGrant(grant))", '|| false', 'debug-approvals.js'],
-  persistedAll: ['live?.issuedAt === original.issuedAt && isCleanupGrant(live) && evaluateGrant(live, {',
-    'live?.issuedAt === original.issuedAt && evaluateGrant(live, {', 'debug-tool-service.js'],
+  persistedAll: ["return isPlainObject(grant)\n    && Array.isArray(grant.actions) && grant.actions.length === 1 && grant.actions[0] === 'cleanup'\n    && Array.isArray(grant.impact) && grant.impact.length === 1 && grant.impact[0] === 'control';",
+    'return true;', 'debug-grants.js'],
+  oldMain: ["return read().filter(grant => !grant.actions.includes('cleanup') || isCleanupGrant(grant));",
+    'return read();', 'debug-approvals.js'],
 };
 if (process.env.A_NEGATIVE) {
   registerHooks({ load(url, context, next) {

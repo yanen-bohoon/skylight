@@ -12,7 +12,8 @@ import { fileURLToPath } from 'node:url';
 const [, , phase, home] = process.argv;
 if (!phase) {
   const root = mkdtempSync(join(tmpdir(), 'offline-A-'));
-  const isolated = new Set(['wideAll', 'wideMixed', 'persistedAll', 'persistedMixed']);
+  const isolated = new Set(['wideAll', 'wideMixed', 'persistedAll', 'persistedMixed',
+    'oldMain', 'oldCleanup', 'oldRevoke', 'oldOrdinary']);
   try {
     for (const name of ['disabled', 'scope', 'external', 'race', 'restart', 'eio', 'reordered',
       ...['entry', 'before', 'halt', 'read'].flatMap(key => [key + '-none', key + '-clean']), 'halt-resume',
@@ -35,7 +36,8 @@ if (!phase) {
   };
   const [point, right] = phase.split('-');
   const trigger = { before: 'esp32s3.cpu0 curstate', halt: 'halt', read: 'reg pc',
-    wideAll: 'halt', wideMixed: 'halt', persistedAll: 'halt', persistedMixed: 'halt' }[point];
+    wideAll: 'halt', wideMixed: 'halt', persistedAll: 'halt', persistedMixed: 'halt',
+    oldCleanup: 'halt' }[point];
   const mac = 'CC:68:C7:8D:B4:0C', deviceId = 'esp32s3:' + mac, projectKey = 'project-a';
   const port = { path: 'COM91', vendorId: '303A', productId: '1001', serialNumber: mac };
   let ports = [port, { ...port, path: 'COM92', serialNumber: 'AA:BB:CC:DD:EE:FF' },
@@ -234,6 +236,121 @@ if (!phase) {
       if (persisted) {
         const rows = JSON.parse(readFileSync(join(home, 'debug-approvals.json'), 'utf8'));
         assert.ok(rows.some(row => row.id === 'clean' && row.impact.join(',') === impact.join(',')));
+      }
+    } else if (['oldMain', 'oldCleanup', 'oldRevoke', 'oldOrdinary'].includes(phase)) {
+      // 旧版签出的多动作清理授权 [cleanup,capture]+[all]：新版生产 grants() 不得让其作为
+      // 普通 grantRef 或 cleanupGrantRef 使用；原始落盘记录保留，撤销仍可用。
+      const approvalsFile = join(home, 'debug-approvals.json');
+      const oldRecord = () => {
+        const at = Date.now();
+        return { id: 'clean', projectKey, deviceId, actions: ['cleanup', 'capture'], impact: ['all'],
+          scope: 'device', issuedAt: at, expiresAt: at + 300000 };
+      };
+      const seedOld = () => {
+        const rows = JSON.parse(readFileSync(approvalsFile, 'utf8'));
+        const record = oldRecord();
+        writeFileSync(approvalsFile, JSON.stringify([...rows.filter(row => row.id !== 'clean'), record]) + '\n');
+        return record;
+      };
+      if (phase === 'oldRevoke') {
+        writeFileSync(approvalsFile, JSON.stringify([oldRecord()]) + '\n');
+        const revoked = check(await rpc('revoke', ROOT_TOKEN, 'shell', { id: 'clean' }));
+        assert.equal(revoked.value.revoked, 'clean');
+        const audit = disk('host-audit').filter(row => row.action === 'debug.approval'
+          && row.outcome === 'succeeded' && row.details.grantResult === 'revoked');
+        assert.equal(audit.length, 1);
+        assert.equal(audit[0].details.grantId, 'clean');
+        assert.equal(audit[0].details.actions, 'cleanup,capture');
+        assert.equal(audit[0].details.impact, 'all');
+        const remaining = JSON.parse(readFileSync(approvalsFile, 'utf8'));
+        assert.ok(!remaining.some(row => row.id === 'clean'));
+        const exact = check(await rpc('approve', ROOT_TOKEN, 'shell', {
+          ...grant, id: 'clean', actions: ['cleanup'], impact: ['control'],
+        }));
+        assert.equal(exact.value.grant.id, 'clean');
+        log({ revoked: revoked.value.revoked, auditActions: audit[0].details.actions,
+          auditImpact: audit[0].details.impact, reapproved: exact.value.grant.actions });
+      } else if (phase === 'oldOrdinary') {
+        check(await rpc('approve'));
+        check(await rpc('approve', ROOT_TOKEN, 'shell', {
+          ...grant, id: 'clean', actions: ['capture'], impact: ['all'],
+        }));
+        const { sessionId, generation } = check(await call(open)).session;
+        check(await rpc('revoke'));
+        const boundary = commands.length;
+        const result = await call({ action: 'capture', sessionId, generation, requestId: phase,
+          grantRef: 'clean', maxPauseMs: 800, include: [{ kind: 'registers', names: ['pc'] }] });
+        const tail = commands.slice(boundary);
+        const stored = JSON.parse(readFileSync(approvalsFile, 'utf8')).find(row => row.id === 'clean').actions;
+        log({ tail, stored, ok: result.ok, after: result.after, restore: result.restore?.status });
+        check(result);
+        assert.deepEqual(stored, ['capture']);
+        assert.equal(result.after, 'running');
+        assert.equal(result.restore.status, 'resumed');
+        assert.ok(tail.includes('halt') && tail.includes('reg pc') && tail.includes('resume'));
+      } else {
+        check(await rpc('approve'));
+        seedOld();
+        const { sessionId, generation } = check(await call(open)).session;
+        if (phase === 'oldMain') {
+          check(await rpc('revoke'));
+          const boundary = commands.length;
+          const result = await call({ action: 'capture', sessionId, generation, requestId: phase,
+            grantRef: 'clean', maxPauseMs: 800, include: [{ kind: 'registers', names: ['pc'] }] });
+          const tail = commands.slice(boundary);
+          const stored = JSON.parse(readFileSync(approvalsFile, 'utf8')).find(row => row.id === 'clean');
+          const used = disk('host-audit').filter(row => row.details.grantId === 'clean'
+            && row.details.grantResult === 'used' && row.details.stage === 'authorize-cleanup');
+          log({ tail, ok: result.ok, code: result.error?.code, reason: result.error?.details?.reason,
+            next: result.error?.next, storedActions: stored.actions, storedImpact: stored.impact,
+            cleanupUses: used.length });
+          const error = deny(result);
+          assert.equal(error.code, 'permission_denied');
+          assert.equal(error.details.reason, 'grant-not-found');
+          assert.match(error.next, /request human approval/);
+          assert.deepEqual(tail, []);
+          assert.ok(!commands.some(command => /^(halt|reg |resume)/.test(command)));
+          assert.deepEqual(stored.actions, ['cleanup', 'capture']);
+          assert.deepEqual(stored.impact, ['all']);
+          assert.equal(used.length, 0);
+          let blocked = [];
+          for (let attempt = 0; attempt < 100; attempt += 1) {
+            blocked = disk('host-audit').filter(row => row.action === 'debug.control'
+              && row.outcome === 'blocked' && row.details.grantId === 'clean');
+            if (blocked.some(row => row.details.grantResult === 'grant-not-found')) break;
+            await new Promise(done => setTimeout(done, 2));
+          }
+          assert.ok(blocked.some(row => row.details.grantResult === 'grant-not-found'));
+        } else {
+          const pending = call({ action: 'capture', sessionId, generation, requestId: phase,
+            grantRef: grant.id, cleanupGrantRef: 'clean', maxPauseMs: 800,
+            include: [{ kind: 'registers', names: ['pc'] }] });
+          const deadline = Date.now() + 3000;
+          while (!commands.includes('halt') && Date.now() < deadline) await new Promise(done => setTimeout(done, 2));
+          assert.ok(commands.includes('halt'));
+          check(await rpc('revoke'));
+          const boundary = commands.length;
+          assert.equal(commands.at(-1), 'halt');
+          const result = await pending;
+          const tail = commands.slice(boundary);
+          const stored = JSON.parse(readFileSync(approvalsFile, 'utf8')).find(row => row.id === 'clean');
+          const used = disk('host-audit').filter(row => row.details.grantId === 'clean'
+            && row.details.grantResult === 'used' && row.details.stage === 'authorize-cleanup');
+          log({ tail, after: result.after, restore: result.restore, warning: result.error?.details?.warning,
+            reason: result.error?.details?.reason, storedActions: stored.actions,
+            storedImpact: stored.impact, cleanupUses: used.length });
+          deny(result);
+          assert.deepEqual(tail, []);
+          assert.equal(result.after, 'unknown');
+          assert.equal(result.restore, 'preserved');
+          assert.equal(result.error.details.reason, 'capture-authorization-lost');
+          assert.equal(result.error.details.warning, 'manual-intervention-required');
+          assert.equal(used.length, 0);
+          assert.ok(!commands.some(command => /^reg /.test(command)));
+          assert.ok(!commands.includes('resume'));
+          assert.deepEqual(stored.actions, ['cleanup', 'capture']);
+          assert.deepEqual(stored.impact, ['all']);
+        }
       }
     } else {
       if (['external','unknown'].includes(phase)) check(await rpc('approve'));

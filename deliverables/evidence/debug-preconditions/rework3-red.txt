@@ -1,0 +1,23 @@
+eio 1 {"phase":"eio","pid":24362,"lists":0,"starts":0,"commands":[],"reason":"request-ledger-unreadable"}  [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+... Skipped lines
+
++ Buffer(21) [Uint8Array] [
+- Buffer(702) [Uint8Ar
+race 1 {"phase":"unknown","pid":24384,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc"],"delta":7,"code":"restore_failed","reason":"link-unavailable-no-resume","ownership":"link-lost","after":"unknown","restore":"unverified"}
+{"phase":"contender","pid":24403,"lists":0,"starts":0,"commands":[],"reason":"request-ledger-unreadable"}  [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+... Skipped lines
+
++ Buffer(21) [Uint8Array] [
+- Buffer(702) [Uint8Ar
+halt-none 1 {"phase":"halt-none","pid":24411,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"tail":["esp32s3.cpu0 curstate","reg pc","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"after":"running","restore":{"status":"resumed","haltedByUs":true,"readBack":"running","ownership":"owned","stopIdentity":{"seq":2,"reason":"debug-request","pc":"0x42015a2b","at":1797818232360,"line":"Info : [esp32s3.cpu0] Target halted due to debug-request, PC=0x42015a2b"}}}  [ERR_ASSERTION]: {"ok":true,"operationId":"op-24411-3","status":"succeeded","runId":"run-1","observedAt":1797818232525,"snapshotId":"snap-1","capture
+wideAll 1   [ERR_ASSERTION]: {"ok":true,"value":{"grant":{"id":"clean","projectKey":"project-a","deviceId":"esp32s3:CC:68:C7:8D:B4:0C","actions":["cleanup"],"imp
+persistedAll 1 {"phase":"persistedAll","pid":24455,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"persisted":true,"impact":["all"],"tail":["esp32s3.cpu0 curstate","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"after":"running","restore":"resumed","warning":"manual-intervention-required","reason":"capture-authorization-lost","cleanupUses":0}  [ERR_ASSERTION]: Expected values to be strictly deep-equal:
++ actual - expected
+
++ [
++   'esp32s3.cpu0 curstate',
++   'esp32s3.cpu0 curstate',
++   'r
+oldMain 1 {"phase":"oldMain","pid":24483,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"tail":["targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"ok":true,"storedActions":["cleanup","capture"],"storedImpact":["all"],"cleanupUses":0}  [ERR_ASSERTION]: {"ok":true,"operationId":"op-24483-4","status":"succeeded","runId":"run-1","observedAt":1797818239225,"snapshotId":"snap-1","capture

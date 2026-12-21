@@ -142,3 +142,53 @@ rework-encoding.txt 6/6，沿用分批脚本。未跑全仓，未启动 Electron
      未加入该清单以保持 28/28 口径。
 5. **边界**。未接真实硬件、真实 OpenOCD、串口或 SSH；未打包、安装、推送或合并 main；
    未改其他工作区与复核员报告/证据；强杀遗留锁人工确认语义不变；仅提交本轮实现、报告与证据。
+
+## 复核返工 3
+
+基线 `b051bf7`，本轮在 WSL2 Linux、Node v24.15.0 复跑（`encoding.mjs` 与跨版本脚本的
+`git show` 使用 `GIT_DIR`/`GIT_WORK_TREE` 指向 worktree 元数据）。证据仍在同目录，前缀为
+`rework3-`；复核员提交的报告与 `rereview2-*` 文件未改动。
+
+1. **旧版多动作清理授权不再作为普通主授权**。`host/debug-approvals.js` 的 `grants()` 在返回
+   可用授权记录时排除含 `cleanup` 且 `!isCleanupGrant` 的归一化记录（例如旧版签出的
+   `[cleanup,capture]` + `[all]`）；`read()`/`decide()` 仍读取全部原始落盘记录，撤销、审计与
+   落盘查询保留原记录，`revoke` 仍可移除并按原 actions/impact 记审计。未改 `evaluateGrant`
+   通用语义、MCP 工具面或窗口入口；`docs/MCP-TOOLS.md` 补充旧记录过滤与保留说明。
+2. **跨版本回归**。`check.mjs` 新增 `oldMain`、`oldCleanup`、`oldRevoke`、`oldOrdinary`：
+   预置旧版 `[cleanup,capture]`+`[all]` 记录后，新版普通 `grantRef=clean` 返回
+   `permission_denied/grant-not-found`、`next=request human approval via debug.approval`，
+   撤权后 `tail=[]`、无 halt/reg/resume、`cleanupUses=0`、原始记录仍在且审计记 blocked；
+   `cleanupGrantRef=clean` 在 halt 后撤主授权同样 `tail=[]`、`after=unknown`、
+   `restore=preserved`、`warning=manual-intervention-required`、`cleanupUses=0`、无 reg/resume；
+   `oldRevoke` 撤销成功，审计保留 `cleanup,capture` / `all`，落盘移除后同 ID 可重新签发精确
+   cleanup 授权；`oldOrdinary` 的 `[capture]`+`[all]` 对照仍成功（`after=running`、
+   `restore=resumed`，实际发出 halt/reg pc/resume）。见 `rework3-check.txt`。
+   `rework3-boundary.mjs` 临时加载 `6adbf82` 的 `host/debug-approvals.js` 走正式审批路径签出
+   `test-A` 与旧 `clean`，新进程全部模块来自本轮：`primary` 普通 `grantRef` 被拒且零新增命令，
+   `cleanupPath` 清理路径被拒并保留现场，`revoke` 成功且审计完整，`ordinary` 仍成功；见
+   `rework3-boundary.txt`。`test/debug-grants.test.mjs` 增补可用列表过滤、原始记录保留与撤销
+   审计单测。
+3. **变异红证**。`red.mjs` 新增 `oldMain` 变异：去掉 `grants()` 新过滤后，`oldMain` 的旧混合
+   记录作为普通 `grantRef` 成功发起采集（tail 发出 targets/halt/reg pc/resume 等命令），
+   断言失败退出 1。`persistedAll` 变异改为让 `isCleanupGrant` 恒真，仍使落盘宽授权撤权后
+   发出 `C C U C` 并 `resumed` 而红；原 `eio`、`race`、`halt-none`、`wideAll` 仍红。
+   见 `rework3-red.txt`。
+4. **独立复跑**。
+   - `check` 退出 0（`rework3-check.txt`）；`red` 退出 0，6 项变异均红（`rework3-red.txt`）；
+     `expert` 2+1 全过且 `{"tools":17,"bytes":12286}`（`rework3-expert.txt`）；`encoding` 6/6
+     （`rework3-encoding.txt`）；`budget.mjs` 17 工具 12,286 / 12,288 B，余 2 B
+     （`rework3-budget.txt`）；`rereview-check` 退出 0，exact 仍 `C C U C`，wildcard/mixed
+     仍拒签零命令（`rework3-rereview-check.txt`）。
+   - 定向测试 121 过、0 失败、0 跳过（`rework3-tests.txt`）；架构含变异 62/62
+     （`rework3-arch.txt`）。
+   - 原样运行复核员 `rereview2-boundary.mjs` 退出 1：其开头断言 `SHA256.txt` 每一行同时等于
+     `git show 8c39855:<path>` 与本轮工作副本；本轮按要求更新清单并把改动文件纳入后，旧提交
+     字节与新工作副本必然不一致，且新文件不在 `8c39855`。未修改复核员文件，失败输出见
+     `rework3-rereview2-boundary.txt`；同场景由 `rework3-boundary.mjs` 复现并断言
+     `primary`/`old` 被拒、`ordinary` 成功、`revoke` 可用。
+   - `SHA256.txt` 更新为 41 项，覆盖本轮改动文件、`host/debug-grants.js`、相关测试、新脚本与
+     证据；`sha256sum -c` 41/41 OK（`rework3-sha256.txt`）。自引用的
+     `rework3-boundary.txt` 与 `rework3-sha256.txt` 自身不列入清单。
+5. **边界**。未接真实硬件、真实 OpenOCD、串口或 SSH；未打包、安装、推送或合并 main；
+   未改其他工作区与复核员报告/证据；不扩大权限或工具面；强杀遗留锁人工确认语义不变；
+   仅提交本轮实现、报告与证据。
