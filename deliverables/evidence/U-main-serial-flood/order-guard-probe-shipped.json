@@ -1,2 +1,0 @@
-{"check":"late-subscriber-duplicates","queuedLineOccurrences":1,"lateFrames":["snapshot"],"earlyDataFrames":1}
-{"check":"tx-order","dataLineOrder":["rx-before-tx","TX"],"rxBeforeTx":true}

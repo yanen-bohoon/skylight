@@ -1,8 +1,0 @@
-{ verified: 41, tools: 17, bytes: 12286 }
-{"phase":"old","pid":32832,"lists":0,"starts":0,"commands":[],"actions":["cleanup","capture"],"impact":["all"],"issued":true,"stored":["test-A","clean"]}
-{"phase":"primary","pid":31716,"lists":1,"starts":1,"commands":["targets"],"tail":[],"stored":["cleanup","capture"],"storedImpact":["all"],"ok":false,"code":"permission_denied","reason":"grant-not-found","next":"request human approval via debug.approval","cleanupUses":0}
-{"phase":"cleanupPath","pid":32992,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt"],"tail":[],"after":"unknown","restore":"preserved","warning":"manual-intervention-required","reason":"capture-authorization-lost","stored":["cleanup","capture"],"cleanupUses":0}
-{"phase":"old","pid":34088,"lists":0,"starts":0,"commands":[],"actions":["cleanup","capture"],"impact":["all"],"issued":true,"stored":["test-A","clean"]}
-{"phase":"revoke","pid":13088,"lists":0,"starts":0,"commands":[],"revoked":"clean","auditActions":"cleanup,capture","auditImpact":"all","remaining":["test-A"]}
-{"phase":"ordinary","pid":27616,"lists":1,"starts":1,"commands":["targets","targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"tail":["targets","esp32s3.cpu0 curstate","targets esp32s3.cpu0","esp32s3.cpu0 curstate","halt","esp32s3.cpu0 curstate","reg pc","esp32s3.cpu0 curstate","resume","esp32s3.cpu0 curstate"],"stored":["capture"],"ok":true,"after":"running","restore":"resumed"}
-exit=0 elapsed_s=4

@@ -1,6 +1,0 @@
-== npm test 20261218-142147.867 ==
-Now: 2026-12-18T14:21:47.9322421+08:00
-EXITCODE: 1
-DURATION_MS: 270704
-STDOUT_LOG: C:\Users\Administrator\AppData\Local\Temp\skylight-release-20261218\scripts\..\logs\npm-test-20261218-142147.867.out.log
-STDERR_LOG: C:\Users\Administrator\AppData\Local\Temp\skylight-release-20261218\scripts\..\logs\npm-test-20261218-142147.867.err.log

@@ -1,7 +1,0 @@
-{"id":"case","actions":["Cleanup","capture"],"impact":["all"],"visible":true,"cleanup":false,"action":"capture","result":{"ok":true}}
-{"id":"mixed","actions":["cleanup","capture"],"impact":["all"],"visible":false,"cleanup":false,"action":"capture","result":{"ok":false,"reason":"grant-missing"}}
-{"id":"exact","actions":["cleanup"],"impact":["control"],"visible":true,"cleanup":true,"action":"cleanup","result":{"ok":true}}
-{"id":"resume","actions":["resume"],"impact":["control"],"visible":true,"cleanup":false,"action":"resume","result":{"ok":true}}
-{"id":"resumeAll","actions":["resume"],"impact":["all"],"visible":true,"cleanup":false,"action":"resume","result":{"ok":true}}
-{"id":"capture","actions":["capture"],"impact":["all"],"visible":true,"cleanup":false,"action":"capture","result":{"ok":true}}
-{"id":"connect","actions":["connect"],"impact":["control"],"visible":true,"cleanup":false,"action":"connect","result":{"ok":true}}

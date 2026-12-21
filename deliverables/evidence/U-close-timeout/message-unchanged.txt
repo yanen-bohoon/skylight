@@ -1,2 +1,0 @@
-﻿byte-identical-to-9e9db7c: true
-vendor/current message: 串口关闭超时：驱动仍握有串口句柄，这次断开没有真正完成。请稍后再试一次；仍然失败请重新插拔设备或重启宿主。

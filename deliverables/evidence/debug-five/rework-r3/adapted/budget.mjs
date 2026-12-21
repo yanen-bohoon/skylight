@@ -1,1 +1,0 @@
-import {TOOLS} from 'file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/host/mcp-face.js'; console.log(JSON.stringify({tools:TOOLS.length,bytes:Buffer.byteLength(JSON.stringify(TOOLS))}));

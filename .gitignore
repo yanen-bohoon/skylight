@@ -25,6 +25,10 @@ id_ed25519
 /PRD.md
 /issues/
 
+# 过程文档、验收报告、证据与截图不入库（归档在仓库外）
+# 代码不放 deliverables；Rune 源码合入前先迁到正式源码目录，不要落在 deliverables/ 下
+deliverables/
+
 # OS and editor noise
 .DS_Store
 Thumbs.db

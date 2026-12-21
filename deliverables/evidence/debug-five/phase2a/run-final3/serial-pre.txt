@@ -1,4 +1,0 @@
-# OPEN at=2026-12-18T16:59:41.3621931Z attempt=1
-# CHUNK at=2026-12-18T16:59:41.4002188Z chars=30
-RX ready EWM22M 115200 frames=
-# END at=2026-12-18T16:59:44.2663518Z totalChars=30 disconnects=0

@@ -1,7 +1,0 @@
-source: test/encoding.test.mjs (from npm-test-full.txt)
-✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (17.4254ms)
-✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (899.853282ms)
-✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (145.813897ms)
-✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (10650.516826ms)
-✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (30524.573408ms)
-✔ build-client.mjs 写 client.js 时显式指定 utf8 (4.143599ms)

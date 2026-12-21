@@ -1,6 +1,0 @@
-design-input sha256:
-b53ea8777380e928c5f3eff4bd7df168852e4d7d52d560f409b44f6ed85c6aca  deliverables/design-input/明窗-Debug五工具实施规格-v2.0.md
-contract sha256:
-e0af87f898d96c597b9f34db22e5d4ba8c6adb0055862c80940c162f30fe54f9  specs/debug-five-tools-contract.md
-contract lines:
-292 specs/debug-five-tools-contract.md

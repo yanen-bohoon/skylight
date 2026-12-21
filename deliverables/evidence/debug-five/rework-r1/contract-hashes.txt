@@ -1,2 +1,0 @@
-afcaae96ee900b15446a1623bf6ebd607f6147718560ce9bbbb14e2f852fffb6  specs/debug-five-tools-contract.md
-b53ea8777380e928c5f3eff4bd7df168852e4d7d52d560f409b44f6ed85c6aca  deliverables/design-input/明窗-Debug五工具实施规格-v2.0.md

@@ -1,3 +1,0 @@
-[shell] userData 迁移失败（Failed to get 'appData' path），继续启动
-
-DevTools listening on ws://127.0.0.1:52249/devtools/browser/3d4a571b-7a31-4819-a3f3-92a2f5a1d2de

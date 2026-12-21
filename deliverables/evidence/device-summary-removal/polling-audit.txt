@@ -1,7 +1,0 @@
-统计口径：模拟 10 秒（初始一次 + 5 个 2s 拍），只数 devices.list / devices.state。
-旧 DeviceStatusModel · 空窗口: start=[devices.list,devices.state:dev-tx] 10s-total=7 calls=[devices.list,devices.state:dev-tx,devices.list,devices.list,devices.list,devices.list,devices.list] timer=2000ms
-旧 DeviceStatusModel · 1 串口会话空闲（焦点在会话）: start=[devices.list,devices.state:dev-tx] 10s-total=7 calls=[devices.list,devices.state:dev-tx,devices.list,devices.list,devices.list,devices.list,devices.list] timer=2000ms
-新 PaneDebugStatusModel · 空窗口: start=[无] 10s-total=0 calls=[无] timer=none
-新 PaneDebugStatusModel · 1 串口会话空闲: start=[devices.list,devices.state:dev-tx] 10s-total=7 calls=[devices.list,devices.state:dev-tx,devices.list,devices.list,devices.list,devices.list,devices.list] timer=2000ms
-新 PaneDebugStatusModel · 1 串口会话调试进行中: start=[devices.list,devices.state:dev-tx] 10s-total=12 calls=[devices.list,devices.state:dev-tx,devices.list,devices.state:dev-tx,devices.list,devices.state:dev-tx,devices.list,devices.state:dev-tx,devices.list,devices.state:dev-tx,devices.list,devices.state:dev-tx] timer=2000ms
-新 PaneDebugStatusModel · 1 串口会话调试中但窗口隐藏: start=[devices.list,devices.state:dev-tx] 10s-total=2 calls=[devices.list,devices.state:dev-tx] timer=2000ms

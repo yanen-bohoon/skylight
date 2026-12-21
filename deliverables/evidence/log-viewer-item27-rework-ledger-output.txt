@@ -1,8 +1,0 @@
-﻿
-=== 4a. 窗口 1（进程 1）：清理删掉一个目录，台账写进 localStorage 文件 ===
-  台账（文件里）= {"serial-log-1":{"reason":"retention","bytes":2048,"sessionId":"serial-log-1","at":1797048143574}}
-  [PASS] 窗口 1 已把「保留期到期」写进持久台账
-=== 4b. 窗口 2（进程 2，同一份 localStorage 文件）：仍分得清「已删除」与「无记录」 ===
-  新进程渲染出来的行：state=deleted 文本=「保留期到期已删除 · 原 2.0 KB serial-log-1」
-  [PASS] 刷新/新窗口之后仍是「已删除」，没有退回「无文件」
-  [PASS] 原因仍是「保留期到期」

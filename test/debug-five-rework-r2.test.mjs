@@ -230,7 +230,7 @@ test('S5: trace exclusive-after cursor reads 1,2,3 with limit=1; empty read keep
   assert.deepEqual(first.value.events.map((e) => e.seq), [1], '空读后新增首事件不漏');
 
   // 历史 2B JSON 反例：readB(nextCursor=2) 回传后 readC 首条 seq=3 漏 seq2；新语义下 after=1 得 2。
-  const historical = JSON.parse(readFileSync('deliverables/evidence/debug-five/phase2b/run-final/s3-phase2b.json', 'utf8'));
+  const historical = JSON.parse(readFileSync('test/fixtures/debug-five/s3-phase2b.json', 'utf8'));
   const readB = historical.steps.find((s) => s.name === 'trace-readB')?.value ?? historical.trace?.readB ?? null;
   const readC = historical.trace?.readC ?? null;
   assert.ok(readC !== null && Array.isArray(readC.events), '历史 2B JSON 仍包含双读者反例');
@@ -920,8 +920,8 @@ test('S12: nested schemas discoverable/validated before resources; 12KB guard; c
 test('S13: offline resource evidence includes offline close+owned bp/wp cleanup; real hardware 60s remains unverified', () => {
   assert.equal(existsSync('scripts/debug-five/resources-r2.mjs'), true, '资源采样模板脚本存在');
   assert.equal(existsSync('scripts/debug-five/run-r2-window.mjs'), true, '真实 Electron 窗口证据脚本存在');
-  const reportPath = 'deliverables/U-调试专项-五工具-整改R2.md';
-  const resourcePath = 'deliverables/evidence/debug-five/rework-r2/resources.json';
+  const reportPath = 'test/fixtures/debug-five/U-调试专项-五工具-整改R2.md';
+  const resourcePath = 'test/fixtures/debug-five/resources.json';
   const report = readFileSync(reportPath, 'utf8');
   const resource = JSON.parse(readFileSync(resourcePath, 'utf8'));
   assert.ok(report.includes('未验') && report.includes('离线'));
