@@ -1,0 +1,28 @@
+R3 补充真实窗口/脚本校验记录（2026-12-21）
+
+1) 设置保存（真实脚本链路）
+   exe: D:\rune-target\debug\rune-skylight-prototype.exe --scene settings --script <tap settings-save> --tree
+   result: element tree contains text 设置已保存（settings-saved 节点）；默认 State 合法数字 → settings_status=1
+   invalid: display::settings_save unit → settings_status=2 + message
+
+2) 主题持久化
+   env SKYLIGHT_APPEARANCE_FILE=C:\Users\Administrator\AppData\Local\Temp\r3-theme-test.txt
+   scene settings + script tap appearance-0 → file content: light
+   再次启动（同一 env, --scene idle）→ 截图像素 (600,500)=#FFFFFF 白 = light（启动读取生效）
+   （色：dark bg0 #151517 → light bg0 #FFFFFF）
+
+3) 窗口关闭 / 退出
+   unit test r3_close_request_opens_confirm_before_close: host_mode → on_close_request = Defer, shutdown_phase=1/entry=1；
+   host_mode=false → Close（正常 on_close 保留）。
+   on_close_request 接入 App::on_close_request（main.rs:1460）；shutdown_poll → phase 4/P12 → tx.close_window()。
+   Host 清理仍走 host_adapter::on_close → HostControl::shutdown("window-close")。
+
+4) 设备列表
+   device-drawer scene 用 r3_device_fixture() 注入 2 DeviceView（测试入口）；
+   生产 view 只遍历 s.observe.devices（Host devices.list，observe::Store）——空时 list 为空列。
+   截图 r3-device-drawer 显示 COM20（绿点）/COM19（灰点）、连接/删除可点。
+
+5) cargo
+   cargo test --target-dir D:\rune-target: 80 passed / 0 failed (see cargo-test.txt)
+   cargo build --target-dir D:\rune-target: success (cargo-build.txt)
+   node --test architecture+encoding: 37/37 (guards.txt)

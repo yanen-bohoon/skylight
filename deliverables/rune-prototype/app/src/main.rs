@@ -12,10 +12,12 @@
 
 mod display;
 mod flash;
+mod guard;
 mod history;
 mod observe;
 mod serial;
 mod ssh;
+mod theme;
 mod host_adapter;
 mod host_lifecycle;
 mod host_runtime;
@@ -178,6 +180,34 @@ struct State {
     max_bytes: TextEdit,
     retention: TextEdit,
     blacklist: [bool; 4],
+    // R3（48/49/F20）：设置保存结果、设置加载失败条数、守卫二级弹层与守卫快照。
+    settings_status: u8, // 0 idle / 1 saved / 2 error
+    settings_status_message: String,
+    settings_load_errors: u32,
+    guard: guard::GuardState,
+    guard_class: Option<usize>,
+    guard_custom_input: TextEdit,
+    // R3（50）：关主机确认 / 退出中 / P12 停态流程。
+    shutdown_phase: u8, // 0 idle / 1 confirm / 2 stopping / 3 stopping-failed / 4 stopped / 5 timeout
+    shutdown_entry: u8, // 0 none / 1 window-close / 2 power
+    shutdown_done: u32,
+    shutdown_total: u32,
+    shutdown_failed: u32,
+    shutdown_error: String,
+    shutdown_error_line: String,
+    shutdown_failed_name: String,
+    shutdown_stopped_reason: String,
+    shutdown_started_at: f64,
+    shutdown_deadline: f64,
+    // R3（51）：改名反馈（失败 toast + 行左 2px danger 竖条）。
+    rename_pending: Option<String>,
+    rename_pending_name: String,
+    rename_pending_at: f64,
+    rename_failed: Option<String>,
+    toast_text: String,
+    toast_reason: String,
+    toast_session: String,
+    toast_deadline: f64,
     new_session_type: u8,
     // S3：本地交互。
     paused: bool,
@@ -303,9 +333,20 @@ impl Default for State {
                 && !source.eq_ignore_ascii_case("fixture")
                 && perf_feed == 0.0);
         let recording = terminal_replay::load_recording();
+        // R3 61：生产入口启动先读持久化外观（旧 shell/theme.js:34-40）；场景夹具不用文件。
+        let appearance_choice = match crate::theme::load_mode() {
+            Some(mode) => mode,
+            None if host_mode => crate::theme::MODE_SYSTEM,
+            None => 1,
+        };
+        let dark = match appearance_choice {
+            crate::theme::MODE_LIGHT => false,
+            crate::theme::MODE_DARK => true,
+            _ => true,
+        };
         Self {
             scene: Scene::LogActive,
-            dark: true,
+            dark,
             sidebar_open: true,
             sidebar_width: 302.0,
             sidebar_resizing: false,
@@ -391,7 +432,7 @@ impl Default for State {
             fixture_flashing: false,
             flash: flash::Panel::default(),
             rx_bps: 0,
-            appearance_choice: 1,
+            appearance_choice,
             scope_choice: 0,
             send_mode_choice: 0,
             parse_on: true,
@@ -401,6 +442,31 @@ impl Default for State {
             max_bytes: TextEdit::new("33554432"),
             retention: TextEdit::new(""),
             blacklist: [true, false, false, false],
+            settings_status: 0,
+            settings_status_message: String::new(),
+            settings_load_errors: 0,
+            guard: guard::GuardState::default(),
+            guard_class: None,
+            guard_custom_input: TextEdit::new(""),
+            shutdown_phase: 0,
+            shutdown_entry: 0,
+            shutdown_done: 0,
+            shutdown_total: 0,
+            shutdown_failed: 0,
+            shutdown_error: String::new(),
+            shutdown_error_line: String::new(),
+            shutdown_failed_name: String::new(),
+            shutdown_stopped_reason: String::new(),
+            shutdown_started_at: 0.0,
+            shutdown_deadline: 0.0,
+            rename_pending: None,
+            rename_pending_name: String::new(),
+            rename_pending_at: 0.0,
+            rename_failed: None,
+            toast_text: String::new(),
+            toast_reason: String::new(),
+            toast_session: String::new(),
+            toast_deadline: 0.0,
             new_session_type: 0,
             paused: false,
             pending_count: 0,
@@ -518,6 +584,64 @@ fn r2_scene_split(s: &mut State, vertical: bool) {
     s.host_buffers.insert("s2".to_string(), b);
 }
 
+// ────────────────────────── R3 截图/夹具数据（只在 --scene 入口） ──────────────────────────
+
+fn r3_guard_fixture(s: &mut State) {
+    use crate::guard::GuardRule;
+    let rule = |id: &str, class: &str, title: &str, usage: &str| GuardRule {
+        id: id.to_string(),
+        class: class.to_string(),
+        title: title.to_string(),
+        usage: usage.to_string(),
+    };
+    s.guard.rules = vec![
+        rule("A1", "A", "rm -rf / · ~ · . · *", "删除根目录、家目录或整个当前目录"),
+        rule("A2", "A", "rm -rf /etc /usr /System …", "删除系统目录或用户目录"),
+        rule("A3", "A", "rm * · rm ./*", "通配删除当前目录的全部内容"),
+        rule("A4", "A", "find / -delete · find ~ -exec rm", "从根或家目录批量删除"),
+        rule("B1", "B", "git reset --hard · git clean -fdx", "丢弃工作区改动"),
+        rule("B2", "B", "git push --force · branch -D main", "强推或删除主分支"),
+        rule("C1", "C", "cat ~/.ssh/id_* · cat .env", "读取私钥或凭据"),
+        rule("C2", "C", "env · printenv · set", "导出环境变量"),
+    ];
+    s.guard.counts.insert("A1".to_string(), 3);
+    s.guard.counts.insert("A2".to_string(), 1);
+    s.guard.counts.insert("B1".to_string(), 2);
+    s.guard.counts.insert("C1".to_string(), 7);
+    s.guard.counts.insert("custom:sudo rm -rf /var/log".to_string(), 2);
+    s.guard.custom = vec!["sudo rm -rf /var/log".to_string()];
+}
+
+fn r3_device_fixture() -> Vec<observe::DeviceView> {
+    let ep = |locator: &str, present: bool| observe::EndpointView {
+        endpoint_id: format!("ep-{locator}"),
+        kind: "serial".to_string(),
+        locator: locator.to_string(),
+        binding: String::new(),
+        device_id: Some(format!("dev-{locator}")),
+        present,
+        binding_evidence: Vec::new(),
+    };
+    vec![
+        observe::DeviceView {
+            device_id: "dev-com20".to_string(),
+            project_key: "demo".to_string(),
+            alias: "COM20".to_string(),
+            binding: String::new(),
+            endpoints: vec![ep("COM20", true)],
+            identity_values: Vec::new(),
+        },
+        observe::DeviceView {
+            device_id: "dev-com19".to_string(),
+            project_key: "demo".to_string(),
+            alias: "COM19".to_string(),
+            binding: String::new(),
+            endpoints: vec![ep("COM19", false)],
+            identity_values: Vec::new(),
+        },
+    ]
+}
+
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("idle", |s| {
         s.scene = Scene::Idle;
@@ -590,6 +714,17 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.selected = false;
         s.tab_open = false;
         s.live = false;
+        // R3 54：设备列表夹具只在测试场景入口（生产视图只读 Host devices.list）。
+        s.observe.devices = r3_device_fixture();
+    }),
+    ("device-drawer-light", |s| {
+        s.scene = Scene::DeviceDrawer;
+        s.dark = false;
+        s.drawer_open = true;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        s.observe.devices = r3_device_fixture();
     }),
     ("flashing", |s| {
         // B5：夹具场景走与 Host 相同的行模型（source=agent/flash），不再追加合成进度行。
@@ -980,11 +1115,154 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             input_count: 1,
         });
     }),
+    // ── R3 截图场景（--scene，仅测试入口） ──
+    ("r3-guard-a", |s| {
+        s.dark = true;
+        s.settings_open = true;
+        s.appearance_choice = 1;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        r3_guard_fixture(s);
+        s.guard_class = Some(0);
+    }),
+    ("r3-guard-a-light", |s| {
+        s.dark = false;
+        s.settings_open = true;
+        s.appearance_choice = 0;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        r3_guard_fixture(s);
+        s.guard_class = Some(0);
+    }),
+    ("r3-guard-custom", |s| {
+        s.dark = true;
+        s.settings_open = true;
+        s.appearance_choice = 1;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        r3_guard_fixture(s);
+        s.guard_class = Some(3);
+    }),
+    ("r3-guard-custom-light", |s| {
+        s.dark = false;
+        s.settings_open = true;
+        s.appearance_choice = 0;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        r3_guard_fixture(s);
+        s.guard_class = Some(3);
+    }),
+    ("r3-shutdown-confirm", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.shutdown_phase = 1;
+        s.shutdown_entry = 1;
+        if let Some(x) = s.host_sessions.get_mut(1) {
+            x.opened_by = "agent".to_string();
+            x.presence = "flashing".to_string();
+        }
+    }),
+    ("r3-shutdown-confirm-light", |s| {
+        r2_scene_base(s);
+        s.dark = false;
+        s.shutdown_phase = 1;
+        s.shutdown_entry = 1;
+        if let Some(x) = s.host_sessions.get_mut(1) {
+            x.opened_by = "agent".to_string();
+            x.presence = "flashing".to_string();
+        }
+    }),
+    ("r3-shutdown-stopping", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.shutdown_phase = 2;
+        s.shutdown_entry = 1;
+        s.shutdown_done = 1;
+        s.shutdown_total = 3;
+    }),
+    ("r3-shutdown-p12", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.shutdown_phase = 4;
+        s.shutdown_stopped_reason = "shutdown".to_string();
+    }),
+    ("r3-shutdown-timeout", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.shutdown_phase = 5;
+        s.shutdown_stopped_reason = "shutdown-timeout".to_string();
+    }),
+    ("r3-rename-toast", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.toast_text = "改名失败".to_string();
+        s.toast_reason = "名称已被占用".to_string();
+        s.toast_session = "s1".to_string();
+        s.toast_deadline = 1.0e9;
+        s.rename_failed = Some("s1".to_string());
+    }),
+    ("r3-rename-toast-light", |s| {
+        r2_scene_base(s);
+        s.dark = false;
+        s.toast_text = "改名失败".to_string();
+        s.toast_reason = "名称已被占用".to_string();
+        s.toast_session = "s1".to_string();
+        s.toast_deadline = 1.0e9;
+        s.rename_failed = Some("s1".to_string());
+    }),
+    ("r3-settings-loaderror", |s| {
+        s.dark = true;
+        s.settings_open = true;
+        s.appearance_choice = 1;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        s.settings_load_errors = 2;
+    }),
+    ("r3-disabled", |s| {
+        // 禁用态截图：Host 出错 → 新会话按钮（.6）+ 布局键（.6）等 disabled 可见。
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.host_error = Some("host/not-running: 演示禁用态".to_string());
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+    }),
 ];
 
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = false;
     s.now = now;
+    // R3 51：改名 3s 无回执 → 回滚 + 失败竖条 + toast（旧 rename.js: 3s/4s）。
+    if s.rename_pending.is_some() && now >= s.rename_pending_at {
+        if let Some(id) = s.rename_pending.take() {
+            s.rename_failed = Some(id.clone());
+            s.toast_text = "改名失败".to_string();
+            s.toast_reason = "未收到主机回执".to_string();
+            s.toast_session = id;
+            s.toast_deadline = now + 4.0;
+            changed = true;
+        }
+    }
+    if s.toast_deadline > 0.0 {
+        if now >= s.toast_deadline {
+            s.toast_text.clear();
+            s.toast_reason.clear();
+            s.toast_session.clear();
+            s.toast_deadline = 0.0;
+            changed = true;
+        } else {
+            tx.wake_at(s.toast_deadline);
+        }
+    }
+    if host_adapter::shutdown_poll(s, now, tx) {
+        changed = true;
+    }
     // R1（item 21）：悬停详情浮窗 0.8s 延迟 / 200ms 宽限。
     if let Some((id, due)) = s.hovercard_pending.clone() {
         if now >= due {
@@ -1147,17 +1425,21 @@ fn main() {
         scenes: SCENES,
         min_size: Some((1024.0, 640.0)),
         setup: Some(setup_host),
-        // 参考 CSS 的字体栈是 Inter/HarmonyOS/PingFang/YaHei 与 Cascadia/JetBrains/Consolas；
-        // 本机实际只有 Microsoft YaHei 与 Consolas（02 号文档 §7 风险 14），Chromium 也回退到它们。
-        // Rune 用内置 Inter 兜底会让拉丁字形宽度偏离参考，这里直接列实际命中的系统字体。
+        // R3 57：旧壳字体栈照抄（shell/tokens.mjs:101-102）：
+        // UI Inter → HarmonyOS Sans SC → PingFang SC → Microsoft YaHei → system-ui；
+        // mono Cascadia Mono → JetBrains Mono → Consolas → ui-monospace。
+        // 本机只装了 Microsoft YaHei / Consolas（其余缺），逐级回退恰好落回这两个。
         families: (
-            "Microsoft YaHei,Microsoft YaHei UI,Segoe UI,sans-serif",
-            "Consolas,Cascadia Mono,JetBrains Mono,Courier New,monospace",
+            "Inter,HarmonyOS Sans SC,PingFang SC,Microsoft YaHei,system-ui,sans-serif",
+            "Cascadia Mono,JetBrains Mono,Consolas,ui-monospace,monospace",
         ),
         poll: Some(poll),
         ..AppSpec::new("Skylight", (1280.0, 820.0), State::default, display::view)
     });
-    let app = app.titlebar(rune::Titlebar::new(40.0)).on_ready(move |_| {
+    let app = app
+        .color_scheme(crate::theme::initial_color_scheme())
+        .titlebar(rune::Titlebar::new(40.0))
+        .on_ready(move |_| {
         if let Some(start) = PROCESS_START.get() {
             eprintln!("FIRST_SCREEN_MS={}", start.elapsed().as_millis());
             if let Some(log) = &r3_log_ready {
@@ -1173,7 +1455,9 @@ fn main() {
         }
     });
     // B1：关窗时只关闭本进程拉起的 Host；附着到别人的 Host 不动。
+    // R3 50：窗口 × 不再直通 on_close——先进确认/进度流程（旧 shutdown.js P6/P12）。
     let app = app
+        .on_close_request(host_adapter::on_close_request)
         .on_close(|s: &mut State, _tx: &mut rune::Tx| host_adapter::on_close(s))
         // headless 截图/证据：--settle 等到 Host 接入完成（或明确报错）再取帧，避免拍到"连接中"。
         .settle_ready(Duration::from_secs(20), |s: &State| {
@@ -1879,5 +2163,31 @@ mod tests {
         assert_eq!(s.terminal_cols, 80);
         assert!(s.terminal_rows >= 2);
         assert!(!s.terminal_alt_screen);
+    }
+
+    #[test]
+    fn r3_settings_save_sets_saved_or_error() {
+        let mut s = State::default();
+        display::settings_save(&mut s);
+        assert_eq!(s.settings_status, 1);
+        s.max_lines = TextEdit::new("1");
+        display::settings_save(&mut s);
+        assert_eq!(s.settings_status, 2);
+        assert!(!s.settings_status_message.is_empty());
+    }
+
+    #[test]
+    fn r3_close_request_opens_confirm_before_close() {
+        let mut s = State::default();
+        s.host_mode = true;
+        let mut tx = rune::Tx::default();
+        let response = host_adapter::on_close_request(&mut s, &mut tx);
+        assert!(matches!(response, rune::CloseResponse::Defer));
+        assert_eq!(s.shutdown_phase, 1);
+        assert_eq!(s.shutdown_entry, 1);
+        s.shutdown_phase = 0;
+        s.host_mode = false;
+        let response = host_adapter::on_close_request(&mut s, &mut tx);
+        assert!(matches!(response, rune::CloseResponse::Close));
     }
 }

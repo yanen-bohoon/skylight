@@ -2,6 +2,7 @@
 //! 会话控制命令（activate/rename/close/retry）与有界队列批取。
 use rune::{TextEdit, Waker};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
 
@@ -51,6 +52,87 @@ pub(crate) fn on_close(s: &mut State) {
     if let Some(control) = s.host_control.take() {
         control.shutdown("window-close");
     }
+}
+
+// ────────────────────────────── R3 50：关主机确认 / 退出中 / P12 ──────────────────────────────
+
+static SHUTDOWN_FINISHED: AtomicBool = AtomicBool::new(false);
+
+/// `App::on_close_request`：窗口 × 先弹 P6 确认（旧 shutdown.js:436-491 的 confirm）。
+/// 确认后由 `shutdown_begin` 走 host.shutdown 的 stopping → stopped 状态机；P12 的
+/// [退出] 用 `Tx::close_window()` 收尾（编程关闭绕过本 hook，正常走 on_close）。
+pub(crate) fn on_close_request(s: &mut State, _tx: &mut rune::Tx) -> rune::CloseResponse {
+    if !s.host_mode {
+        return rune::CloseResponse::Close;
+    }
+    if s.shutdown_phase == 0 {
+        s.shutdown_phase = 1;
+        s.shutdown_entry = 1;
+        s.shutdown_done = 0;
+        s.shutdown_total = 0;
+        s.shutdown_failed = 0;
+        s.shutdown_error.clear();
+        s.shutdown_error_line.clear();
+        s.shutdown_failed_name.clear();
+        s.shutdown_stopped_reason.clear();
+        s.shutdown_started_at = 0.0;
+        s.shutdown_deadline = 0.0;
+    }
+    rune::CloseResponse::Defer
+}
+
+/// 确认弹层的 [退出主机]（旧 shutdown.js 的 actions.quit → phase stopping）。
+pub(crate) fn shutdown_begin(s: &mut State) {
+    if s.shutdown_phase != 1 && s.shutdown_phase != 3 {
+        return;
+    }
+    s.shutdown_phase = 2;
+    s.shutdown_started_at = s.now;
+    s.shutdown_deadline = s.now + 60.0;
+    s.shutdown_done = 0;
+    s.shutdown_total = 0;
+    s.shutdown_failed = 0;
+    SHUTDOWN_FINISHED.store(false, Ordering::Relaxed);
+    let control = s.host_control.clone();
+    std::thread::spawn(move || {
+        if let Some(control) = control {
+            control.shutdown("window-close");
+        }
+        SHUTDOWN_FINISHED.store(true, Ordering::Relaxed);
+    });
+}
+
+pub(crate) fn shutdown_cancel(s: &mut State) {
+    if s.shutdown_phase == 1 || s.shutdown_phase == 3 {
+        s.shutdown_phase = 0;
+    }
+}
+
+/// P12 的 [退出]：直接关窗（编程关闭不再经过 on_close_request）。
+pub(crate) fn shutdown_exit(s: &mut State, tx: &mut rune::Tx) {
+    s.shutdown_phase = 0;
+    tx.close_window();
+}
+
+/// 每帧推进退出状态机（60s 无 host.stopped → timeout，旧 §4.3 S4）。
+pub(crate) fn shutdown_poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
+    if s.shutdown_phase != 2 {
+        return false;
+    }
+    if SHUTDOWN_FINISHED.load(Ordering::Relaxed) || s.host_stopped {
+        s.shutdown_phase = 4;
+        if s.shutdown_stopped_reason.is_empty() {
+            s.shutdown_stopped_reason = "shutdown".to_string();
+        }
+        return true;
+    }
+    if now >= s.shutdown_deadline {
+        s.shutdown_phase = 5;
+        s.shutdown_stopped_reason = "shutdown-timeout".to_string();
+        return true;
+    }
+    tx.wake_at((now + 0.1).min(s.shutdown_deadline));
+    false
 }
 
 pub(crate) fn host_subscribed_to(s: &State, id: &str) -> bool {
@@ -219,6 +301,9 @@ pub(crate) fn host_submit_rename(s: &mut State) {
         s.host_action_error = Some("改名后的名字必须是 1–40 个字符".to_string());
         return;
     }
+    s.rename_pending = Some(id.clone());
+    s.rename_pending_name = name.clone();
+    s.rename_pending_at = s.now + 3.0;
     send_command(s, HostCommand::Rename { session_id: id, name });
 }
 
@@ -279,6 +364,16 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
     s.host_optimistic
         .retain(|o| !list.iter().any(|session| session.name == o.name || session.path == o.name));
     s.host_sessions = list;
+    // R3 51：改名回执（新名到达）→ 清 pending / 旧失败；失败经 ActionError 或 3s 超时。
+    if let Some(id) = s.rename_pending.clone() {
+        if s.host_sessions
+            .iter()
+            .any(|session| session.id == id && session.name == s.rename_pending_name)
+        {
+            s.rename_pending = None;
+            s.rename_failed = None;
+        }
+    }
     let ids: Vec<String> = s.host_sessions.iter().map(|session| session.id.clone()).collect();
     s.host_tabs.retain(|id| ids.contains(id));
     for id in &ids {
@@ -562,7 +657,16 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         HostEvent::Pty(generation,frame)=>crate::ssh::frame(s,generation,frame),
         HostEvent::Serial(id,op,result) => crate::serial::receive(s,id,op,result),
         HostEvent::ActionError(message) => {
-            s.host_action_error = Some(message);
+            // R3 51：改名失败走底部 toast + 行左 danger 竖条（旧 rename.js:461-487）。
+            if let Some(id) = s.rename_pending.take() {
+                s.rename_failed = Some(id.clone());
+                s.toast_text = "改名失败".to_string();
+                s.toast_reason = message;
+                s.toast_session = id;
+                s.toast_deadline = s.now + 4.0;
+            } else {
+                s.host_action_error = Some(message);
+            }
         }
         HostEvent::LogState { session_id, generation, connection, status } => {
             apply_log_state(s, &session_id, generation, connection, status);
@@ -592,6 +696,21 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         }
         HostEvent::B6 { request_id, outcome } => {
             crate::history::apply_result(s, request_id, outcome);
+        }
+        HostEvent::HostStopping { done, total, failed } => {
+            // R3 50：退出中进度只信 host.stopping（旧 shutdown.js 契约 §4.5 E2）。
+            if s.shutdown_phase == 2 || s.shutdown_phase == 3 {
+                s.shutdown_done = done;
+                s.shutdown_total = total;
+                s.shutdown_failed = failed;
+            }
+        }
+        HostEvent::HostStopped { reason } => {
+            // R3 50：host.stopped → P12 停止态（旧 shutdown.js: SHUTDOWN_PHASE.stopped/timeout）。
+            s.shutdown_stopped_reason = reason;
+            if s.shutdown_phase >= 1 && s.shutdown_phase < 4 {
+                s.shutdown_phase = 4;
+            }
         }
         HostEvent::Error(message) => {
             s.host_error = Some(message);

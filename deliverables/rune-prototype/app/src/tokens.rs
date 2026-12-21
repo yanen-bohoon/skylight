@@ -137,6 +137,8 @@ pub fn light() -> Tokens {
 // 字阶：字号 / 字重 / 行高。与参考 CSS 的 token 一致（壳 14/20，弹层 12/18 与 13/20，日志 12/18）。
 // 字体栈与 shell/window.html、panel-css.js 相同：本机命中 Microsoft YaHei（UI）与 Consolas（mono）。
 pub const UI_10_STRONG: rune::TextStyle = rune::TextStyle::new(10.0, 600.0).lh(16.0);
+/// R3 58：旧 panel-css.js:1996,2003 的 10.5px 小字（补梯）。
+pub const UI_10_5: rune::TextStyle = rune::TextStyle::new(10.5, 400.0).lh(14.0);
 pub const UI_11: rune::TextStyle = rune::TextStyle::new(11.0, 500.0).lh(14.0);
 pub const UI_11_TIGHT: rune::TextStyle = rune::TextStyle::new(11.0, 500.0).lh(11.0);
 pub const UI_12: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(18.0);
@@ -150,7 +152,12 @@ pub const UI_14_LH22: rune::TextStyle = rune::TextStyle::new(14.0, 400.0).lh(22.
 pub const UI_14_MED: rune::TextStyle = rune::TextStyle::new(14.0, 500.0).lh(20.0);
 pub const UI_14_MED22: rune::TextStyle = rune::TextStyle::new(14.0, 500.0).lh(22.0);
 pub const UI_16_MED: rune::TextStyle = rune::TextStyle::new(16.0, 500.0).lh(24.0);
+/// R3 58：旧 shell/tokens.mjs:88-100 的 18/24 阶梯（品牌 600 18/24；品牌已矢量）。
+pub const UI_18_24: rune::TextStyle = rune::TextStyle::new(18.0, 400.0).lh(24.0);
+pub const UI_18_24_STRONG: rune::TextStyle = rune::TextStyle::new(18.0, 600.0).lh(24.0);
 pub const MONO_11: rune::TextStyle = rune::TextStyle::new(11.0, 400.0).lh(16.0).mono();
+/// R3 58：旧 panel-css.js:2046 的 11.5px/1.45 mono。
+pub const MONO_11_5: rune::TextStyle = rune::TextStyle::new(11.5, 400.0).lh(16.7).mono();
 pub const MONO_12: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(18.0).mono();
 pub const MONO_12_MED: rune::TextStyle = rune::TextStyle::new(12.0, 500.0).lh(18.0).mono();
 /// R2 27/29：旧 panel-css.js:1008-1010 的 12px/1.65 行高（19.8）与 29 的 12px/19px 提示条。

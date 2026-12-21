@@ -20,7 +20,15 @@ use rune::{
 use crate::Scene;
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = if s.dark { tokens::dark() } else { tokens::light() };
+    // R3 61：跟随系统 = 读系统偏好（`cx.system_dark()` 是 `prefers-color-scheme` 的 Rune 等价）。
+    crate::theme::set_system_dark(cx.system_dark());
+    let t = if crate::theme::is_dark(s) { tokens::dark() } else { tokens::light() };
+    // R3 63：旧 window.html:210 :focus-visible = 2px solid --sh-focus；按钮 offset 1（251,268,306）。
+    // Rune 的 focus_ring 只在键盘焦点画（等价 :focus-visible），默认 offset 1 覆盖按钮。
+    // 旧 panel-css.js:105-108 的面板 2px primary 60% = accent 60%（panel_focus 见下）。
+    let _panel_focus = t.accent.alpha(0.6);
+    cx.foreground(t.text1);
+    cx.focus_ring(2.0, 1.0, t.focus);
     // R1-NEW-01：旧版 Electron titleBarOverlay（shell/main.mjs:115-124）：底色=侧栏色（顶栏已铺），
     // symbolColor=--sh-text-2、高度=titlebar 40 - 1 = 39（不盖顶栏底部发丝线）。Rune 的 caption
     // buttons 默认黑/白，这里按旧版把符号色与高度设到同一值。
@@ -50,7 +58,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // R1 F2：旧版 z token（tokens.mjs:154-158）menu20 < hovercard25 < context-menu28 < dialog30
     // < toast40。Rune 无 z-index，根视图的后加子节点在上——按旧 z 从低到高追加。
     if s.drawer_open {
-        root = root.child(device_drawer(s, &t));
+        root = root.child(device_drawer(s, &t, cx.window_size().1));
     }
     if s.hovercard_show.is_some() {
         root = root.child(host_hovercard(s, &t));
@@ -59,9 +67,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(host_context_menu(s, &t));
     }
     if s.settings_open {
-        root = root
-            .child(scrim(&t))
-            .child(settings_dialog(s, &t));
+        root = root.child(settings_overlay(s, &t, cx.window_size().1));
+        if s.guard_class.is_some() {
+            root = root.child(guard_sheet(s, &t, cx.window_size().1));
+        }
     }
     if s.history.open {
         // R2 40：scrim flex 居中 + padding 28（旧 panel-css.js:1581-1597 的 .dsl-scrim）。
@@ -92,6 +101,14 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // R2 31：发送栏 62px 下拉的展开列表（浮层）。
     if let Some(popup) = send_select_popup(s, &t) {
         root = root.child(popup);
+    }
+    // R3 50：关主机确认 / 退出中 / P12（dialog 30，最后追加在最上层）。
+    if s.shutdown_phase > 0 {
+        root = root.child(shutdown_sheet(s, &t));
+    }
+    // R3 65/51：底部居中 toast（z-toast 40，最后）。
+    if let Some(toast) = rename_toast(s, &t, cx.window_size().0) {
+        root = root.child(toast);
     }
     root
 }
@@ -138,6 +155,11 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
                     s.settings_open = !s.settings_open;
                     if s.settings_open {
                         s.drawer_open = false;
+                        // R3 49：旧 setSettingsOpen 打开时 refreshGuard / refreshSettings。
+                        crate::ssh::request(s, crate::ssh::Op::Guard);
+                        crate::history::refresh_settings(s);
+                    } else {
+                        s.guard_class = None;
                     }
                 })
                 .child(text("设置").font(tokens::UI_14).color(t.text2).group_color(t.text1)),
@@ -234,7 +256,7 @@ fn sidebar_resizer(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn brand_row(s: &State, t: &tokens::Tokens) -> El {
-    let brand_color = if s.dark { Color::WHITE } else { t.text1 };
+    let brand_color = if crate::theme::is_dark(s) { Color::WHITE } else { t.text1 };
     row()
         .key("brand")
         .w_full()
@@ -482,6 +504,8 @@ fn header_icon(
         .label(label)
         .help(if enabled { label } else { "原型未实现" })
         .disabled(!enabled)
+        // R3 64：图标键禁用 .6 透明度（旧 .sh-icon-btn:disabled）。
+        .opacity(if enabled { 1.0 } else { 0.6 })
         .child(icons::icon(path, 16.0, t.text2).group_color(t.text1));
     if let Some(handler) = action {
         button = button.on_press(handler);
@@ -542,6 +566,7 @@ fn tree_empty(s: &State, t: &tokens::Tokens) -> El {
                 .h(24.0)
                 .focusable(enabled)
                 .disabled(!enabled)
+                .opacity(if enabled { 1.0 } else { 0.6 })
                 .role("button")
                 .label("新建会话")
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| {
@@ -656,6 +681,9 @@ fn host_submit_inline_rename(s: &mut State, id: &str, name: String) {
         s.host_action_error = Some("名称不能为空".into());
         return;
     }
+    s.rename_pending = Some(id.to_string());
+    s.rename_pending_name = name.clone();
+    s.rename_pending_at = s.now + 3.0;
     if let Some(tx) = &s.host_cmd {
         let _ = tx.try_send(host_source::HostCommand::Rename {
             session_id: id.to_string(),
@@ -832,6 +860,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
     let id_for_drag = session.id.clone();
     let editing = s.host_rename_inline.as_ref().is_some_and(|(eid, _)| eid == &session.id);
     let failed = session.state == "error";
+    let rename_failed = s.rename_failed.as_deref() == Some(session.id.as_str());
     let dragging = s.host_drag_id.as_deref() == Some(session.id.as_str());
     let is_drop = s.host_drop_id.as_deref() == Some(session.id.as_str());
     let accessibility = format!("{}（{}）", session.title(), session.endpoint());
@@ -891,6 +920,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
             let _ = activate_host_session(s, &id);
             s.host_menu = None;
             s.host_rename_inline = None;
+            s.rename_failed = None;
         })
         .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
             // R1 item 20：旧 tree.js:1500-1508 的拖动排序。
@@ -966,8 +996,12 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         row_el = row_el.border_sides([0.0, 2.0, 0.0, 0.0], t.accent);
     }
     if failed {
-        // 旧 tree.js:1549：失败行左侧 danger 竖条。
-        row_el = row_el.border_sides([2.0, 0.0, 0.0, 0.0], t.danger);
+        // 旧 tree.js:1549：失败行左侧 danger 竖条（border_sides 顺序 [top,right,bottom,left]）。
+        row_el = row_el.border_sides([0.0, 0.0, 0.0, 2.0], t.danger);
+    }
+    if rename_failed {
+        // R3 51：改名失败行左侧 2px danger 竖条（旧 tree.js:1549，保留到下一次点击）。
+        row_el = row_el.border_sides([0.0, 0.0, 0.0, 2.0], t.danger);
     }
     let mut top = row()
         .h(20.0)
@@ -1079,7 +1113,7 @@ fn host_optimistic_row(optimistic: &OptimisticOpen, t: &tokens::Tokens) -> El {
         )
         .child(text(optimistic.project.clone()).font(tokens::UI_12).color(t.text3));
     if optimistic.state == 1 {
-        row_el = row_el.border_sides([2.0, 0.0, 0.0, 0.0], t.danger);
+        row_el = row_el.border_sides([0.0, 0.0, 0.0, 2.0], t.danger);
     }
     row_el
 }
@@ -1090,7 +1124,7 @@ fn host_context_menu(s: &State, t: &tokens::Tokens) -> El {
     let _name = host_session(s, &id).map(|session| session.title()).unwrap_or_default();
     let px = x.clamp(12.0, 1280.0 - 12.0 - 150.0);
     let py = y.clamp(12.0, 820.0 - 12.0 - 44.0);
-    let fill = if s.dark { Color::srgba(0x303136A3) } else { Color::srgba(0xFCFDFEB3) };
+    let fill = if crate::theme::is_dark(s) { Color::srgba(0x303136A3) } else { Color::srgba(0xFCFDFEB3) };
     let menu = col()
         .key("tree-context-menu")
         .absolute(px, py)
@@ -1113,7 +1147,7 @@ fn host_context_menu(s: &State, t: &tokens::Tokens) -> El {
                 .gap(6.0)
                 .radius(12.0)
                 .items_center()
-                .hover_fill(if s.dark { Color::srgba(0xFFFFFF14) } else { Color::srgba(0x2631480F) })
+                .hover_fill(if crate::theme::is_dark(s) { Color::srgba(0xFFFFFF14) } else { Color::srgba(0x2631480F) })
                 .focusable(true)
                 .role("menuitem")
                 .label("重命名")
@@ -1123,9 +1157,9 @@ fn host_context_menu(s: &State, t: &tokens::Tokens) -> El {
                         s.host_rename_inline = Some((session.id.clone(), TextEdit::new(session.name.clone())));
                     }
                 })
-                .child(text("✎").font(tokens::UI_14).color(if s.dark { Color::srgb(0xEBEEF2) } else { t.text1 }))
-                .child(text("重命名").font(tokens::UI_13).color(if s.dark { Color::srgb(0xF9FAFB) } else { t.text1 }).grow(1.0))
-                .child(text("F2").font(tokens::UI_11).color(if s.dark { Color::srgb(0x81858C) } else { t.text3 })),
+                .child(text("✎").font(tokens::UI_14).color(if crate::theme::is_dark(s) { Color::srgb(0xEBEEF2) } else { t.text1 }))
+                .child(text("重命名").font(tokens::UI_13).color(if crate::theme::is_dark(s) { Color::srgb(0xF9FAFB) } else { t.text1 }).grow(1.0))
+                .child(text("F2").font(tokens::UI_11).color(if crate::theme::is_dark(s) { Color::srgb(0x81858C) } else { t.text3 })),
         );
     menu
 }
@@ -1159,11 +1193,12 @@ fn host_hovercard(s: &State, t: &tokens::Tokens) -> El {
     let project = if session.project.is_empty() || session.project == "未分类" { String::new() } else { session.project.clone() };
     let time = relative_time_label(session.opened_at);
     let (state_label, dot_color) = if session.state == "error" {
-        ("异常", Color::srgb(0xF25A5A))
+        // R3 62：浅色 --sh-hovercard-dot-error #EC1313 / --sh-hovercard-dot-idle #D4D4D4。
+        ("异常", if t.dark { Color::srgb(0xF25A5A) } else { Color::srgb(0xEC1313) })
     } else if session.online() {
-        ("已连接", Color::srgb(0x22C55E))
+        ("已连接", t.success)
     } else {
-        ("空闲", Color::srgb(0x545557))
+        ("空闲", if t.dark { Color::srgb(0x545557) } else { Color::srgb(0xD4D4D4) })
     };
     let mut card = col()
         .key("sh-hovercard")
@@ -1272,6 +1307,7 @@ fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
                 .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
                 .focusable(can_split)
                 .disabled(!can_split)
+                .opacity(if can_split { 1.0 } else { 0.6 })
                 .role("button")
                 .label(if can_split { if split_on { "退出分栏" } else { "左右分栏" } } else { "切换布局（需要至少两个会话）" })
                 .help(if can_split { "左右分栏" } else { "需要至少两个会话" })
@@ -2138,7 +2174,8 @@ fn host_rename_card(s: &State, t: &tokens::Tokens) -> El {
 fn flash_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
     let (summary, tone) = crate::flash::banner_state(s)?;
     let (ink, fill, border) = match tone {
-        crate::flash::BannerTone::Warn => (t.warn, t.warn.alpha(0.12), Color::srgb(0x7D581B)),
+        // R3 60：旧 #7D581B 是深色下的固定色；改主题混色（浅色下随 warn/bg2 自动对比）。
+        crate::flash::BannerTone::Warn => (t.warn, t.warn.alpha(0.12), t.warn.mix(t.bg2, 0.4)),
         crate::flash::BannerTone::Danger => (t.danger, t.danger.alpha(0.12), t.danger.alpha(0.4)),
         crate::flash::BannerTone::Muted => (t.text2, t.bg2, t.border1),
     };
@@ -2382,6 +2419,7 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
                             .hover_fill(t.hover)
                             .focusable(!close_disabled)
                             .disabled(close_disabled)
+                            .opacity(if close_disabled { 0.6 } else { 1.0 })
                             .role("button")
                             .label(format!("关闭会话 {title}"))
                             .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
@@ -2450,6 +2488,7 @@ fn fixture_tab(s: &State, t: &tokens::Tokens) -> El {
                         .hover_fill(t.hover)
                         .focusable(false)
                         .disabled(true)
+                        .opacity(0.6)
                         .role("button")
                         .label("关闭会话（原型未实现）")
                         .help("原型未实现")
@@ -2855,7 +2894,7 @@ fn log_stack(s: &State, t: &tokens::Tokens) -> El {
                         .absolute(0.0, thumb)
                         .size(6.0, 11.0)
                         .radius(3.0)
-                        .fill(if s.dark { Color::srgb(0x6B6B6F) } else { Color::srgb(0xBFC2C8) }),
+                        .fill(if crate::theme::is_dark(s) { Color::srgb(0x6B6B6F) } else { Color::srgb(0xBFC2C8) }),
                 ),
         )
 }
@@ -2891,7 +2930,7 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
     let visible = s.visible_count();
     let hex_view = s.hex_view;
     let revision = s.log_revision;
-    let dark = s.dark;
+    let dark = crate::theme::is_dark(s);
     let show_time = s.timestamps_on;
     let show_level = s.levels_on;
     let wrap_cols = s.log_wrap_cols;
@@ -3174,7 +3213,8 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .placeholder(s.send_placeholder(), t.text3)
                 .placeholder_font(tokens::UI_12)
                 .read_only(readonly)
-                .opacity(if flashing { 0.7 } else { 1.0 })
+                // R3 64：旧 .dsl-input:disabled 的 .75（readonly 同一态）。
+                .opacity(if flashing { 0.7 } else if readonly { 0.75 } else { 1.0 })
                 .on_edit(|s: &mut State| &mut s.send).on_submit(|s: &mut State,_|serial::send(s)),
         )
         .child(
@@ -3264,7 +3304,7 @@ fn tc_select(key: &'static str, value: &'static str, t: &tokens::Tokens, dimmed:
         .help("点击展开列表")
         .child(text(value).font(tokens::UI_12).color(t.text1))
         .child(icons::tri_down(10.0, 6.0, t.text1));
-    if dimmed { button.opacity(0.7) } else { button }
+    if dimmed { button.opacity(0.75) } else { button }
 }
 
 fn send_select_popup(s: &State, t: &tokens::Tokens) -> Option<El> {
@@ -3554,6 +3594,7 @@ where
         .hover_fill(t.hover)
         .focusable(enabled)
         .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.6 })
         .role("button")
         .label(label.clone())
         .on_press(action)
@@ -3600,21 +3641,8 @@ fn history_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         .project_key
         .clone()
         .unwrap_or_else(|| "全部/未分类".to_string());
-    let settings_line = match s.history.settings.as_ref() {
-        Some(settings) => settings_summary(settings),
-        None => "logs.settings 读取中…".to_string(),
-    };
-    let settings_color = if s.history.settings_error.is_some() { t.danger } else { t.text3 };
     let sessions = s.history.sessions.clone();
     let selected_session = s.history.selected_session.clone();
-    let ssh_sessions: Vec<(String, String)> = s
-        .host_sessions
-        .iter()
-        .filter(|session| session.session_type == "ssh")
-        .map(|session| (session.id.clone(), session.name.clone()))
-        .collect();
-    let references = crate::observe::archive_references(&s.observe);
-
     let mut left = col()
         .key("history-left")
         .w(240.0)
@@ -3643,16 +3671,7 @@ fn history_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
                         crate::history::refresh_settings(s);
                     },
                 )),
-        )
-        .child(history_note(
-            "history-settings-line".to_string(),
-            settings_line,
-            settings_color,
-            t,
-        ));
-    if let Some(error) = s.history.settings_error.as_ref() {
-        left = left.child(history_note("history-settings-error".to_string(), format!("设置读取失败：{error}"), t.danger, t));
-    }
+        );
     if let Some(error) = s.history.error.as_ref() {
         left = left.child(history_note("history-sessions-error".to_string(), format!("会话列表失败：{error}"), t.danger, t));
     }
@@ -3759,150 +3778,6 @@ fn history_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
     if let Some(error) = s.history.read_error.as_ref() {
         left = left.child(history_note("history-read-error".to_string(), format!("日志读取失败：{error}"), t.danger, t));
     }
-    left = left.child(
-        row()
-            .key("history-prune-row")
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .child(history_button("history-prune-dry", "prune 预演", t, true, |s: &mut State, _tx: &mut rune::Tx| {
-                crate::history::prune(s, true)
-            }))
-            .child(history_button("history-prune-run", "prune 执行", t, true, |s: &mut State, _tx: &mut rune::Tx| {
-                crate::history::prune(s, false)
-            }))
-            .child(
-                text("仅经 Host 动作；窗口不删文件")
-                    .font(tokens::UI_11)
-                    .color(t.text3),
-            ),
-    );
-    if let Some(notice) = s.history.prune_notice.as_ref() {
-        left = left.child(history_note("history-prune-notice".to_string(), notice.clone(), t.text2, t));
-    }
-    left = left.child(
-        row()
-            .key("history-ssh-head")
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .child(text("SSH 终端归档（ssh.archive.get/now）").font(tokens::UI_12_STRONG).color(t.text1)),
-    );
-    if ssh_sessions.is_empty() {
-        left = left.child(history_note(
-            "history-ssh-empty".to_string(),
-            "当前没有 SSH 会话；归档读取仍可查看 Host 已存归档。".to_string(),
-            t.text3,
-            t,
-        ));
-    }
-    for (id, name) in &ssh_sessions {
-        let get_id = id.clone();
-        let now_id = id.clone();
-        left = left.child(
-            row()
-                .key(format!("history-ssh-{id}"))
-                .w_full()
-                .min_h(26.0)
-                .items_center()
-                .gap(4.0)
-                .child(
-                    text(format!("{name} · {id}"))
-                        .font(tokens::MONO_11)
-                        .color(t.text2)
-                        .grow(1.0)
-                        .max_lines(1)
-                        .truncate(),
-                )
-                .child(history_button(
-                    format!("history-archive-get-{id}"),
-                    "读归档",
-                    t,
-                    true,
-                    move |s: &mut State, _tx: &mut rune::Tx| {
-                        crate::history::archive_get(s, &get_id);
-                    },
-                ))
-                .child(history_button(
-                    format!("history-archive-now-{id}"),
-                    "立即归档",
-                    t,
-                    true,
-                    move |s: &mut State, _tx: &mut rune::Tx| {
-                        crate::history::archive_now(s, &now_id);
-                    },
-                )),
-        );
-    }
-    if let Some(error) = s.history.archive_error.as_ref() {
-        left = left.child(history_note("history-archive-error".to_string(), format!("归档读取失败：{error}"), t.danger, t));
-    }
-    if let Some(notice) = s.history.archive_now_notice.as_ref() {
-        left = left.child(history_note("history-archive-now-notice".to_string(), notice.clone(), t.text2, t));
-    }
-    if let Some(archive) = s.history.archive.as_ref() {
-        left = left.child(history_note(
-            "history-archive-note".to_string(),
-            format!(
-                "归档 {} · {}@{}:{} · 行 {} · 输入 {} · 创建 {}",
-                archive.session_id,
-                archive.user,
-                archive.host,
-                archive.port,
-                archive.lines.len(),
-                archive.input_count,
-                crate::history::format_time(archive.created_at)
-            ),
-            t.success_ink,
-            t,
-        ));
-    }
-    left = left.child(
-        row()
-            .key("history-debug-head")
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .child(text("Debug 只读引用（本窗口）").font(tokens::UI_12_STRONG).color(t.text1)),
-    );
-    left = left.child(history_note(
-        "history-debug-note".to_string(),
-        "归档只承诺持久引用；正文是否可读取决于 Host 快照。引用失效时保留 operationId/快照标识并显示正文不可用。".to_string(),
-        t.text3,
-        t,
-    ));
-    if references.is_empty() {
-        left = left.child(history_note(
-            "history-debug-empty".to_string(),
-            "尚无调试引用（Agent 未发起时为空；窗口不主动发起 debug.*）".to_string(),
-            t.text3,
-            t,
-        ));
-    }
-    for reference in references.iter().take(12) {
-        let status = crate::observe::reference_status_text(reference);
-        let label = format!(
-            "op={} · snap={} · {} · {}",
-            reference.operation_id.as_deref().unwrap_or("-"),
-            reference.snapshot_id.as_deref().unwrap_or("-"),
-            if reference.action.is_empty() { "-" } else { &reference.action },
-            status
-        );
-        left = left.child(history_note(
-            format!(
-                "history-ref-{}",
-                crate::observe::record_key_slug(&format!(
-                    "{}|{}",
-                    reference.operation_id.as_deref().unwrap_or("-"),
-                    reference.snapshot_id.as_deref().unwrap_or("-")
-                ))
-            ),
-            label,
-            if reference.body_available { t.success_ink } else { t.warn_ink },
-            t,
-        ));
-    }
-
     let right = history_viewer(s, t);
     let content_h = (win_h * 0.60).min(600.0).max(320.0);
     col()
@@ -4258,22 +4133,27 @@ fn archive_sheet(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         )
 }
 
-fn scrim(t: &tokens::Tokens) -> El {
+/// R3 46：旧 `panel-css.js:1593-1616` 的 `.dsl-scrim`——fixed 全窗、padding 28、flex 垂直居中、
+/// `backdrop-filter: blur(2px)` + `--sh-scrim`。设置卡不再用绝对坐标 (360,92)。
+fn settings_overlay(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
     el()
-        .key("scrim")
+        .key("settings-scrim")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
+        .padding(28.0)
+        .center()
         .backdrop_blur(2.0)
         .fill(t.scrim)
         .on_press(|s: &mut State, _tx: &mut rune::Tx| {
             s.settings_open = false;
-            s.drawer_open = false;
+            s.guard_class = None;
         })
+        .child(settings_dialog(s, t, win_h))
 }
 
-fn settings_dialog(s: &State, t: &tokens::Tokens) -> El {
-    let selected_border = if s.dark {
+fn settings_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
+    let selected_border = if crate::theme::is_dark(s) {
         Color::srgb(0x979DA6)
     } else {
         Color::srgb(0x61666B)
@@ -4282,8 +4162,8 @@ fn settings_dialog(s: &State, t: &tokens::Tokens) -> El {
     let send_mode = ["发送栏", "命令行"][s.send_mode_choice.min(1)];
     col()
         .key("settings")
-        .absolute(360.0, 92.0)
         .w(560.0)
+        .max_h((win_h - 56.0).max(0.0))
         .radius(28.0)
         .fill(t.bg2)
         .box_shadow(Shadow {
@@ -4348,14 +4228,13 @@ fn settings_dialog(s: &State, t: &tokens::Tokens) -> El {
                         .key("appearance")
                         .w_full()
                         .pt(16.0)
-                        .pb(17.0)
+                        .pb(16.0)
                         .gap(8.0)
                         .border_sides([0.0, 0.0, 0.5, 0.0], t.border2)
                         .child(text("外观").font(tokens::UI_14_LH22).color(t.text1))
                         .child(
                             row()
                                 .w_full()
-                                .h(81.0)
                                 .gap(8.0)
                                 .child(appearance_card(0, "浅色", s, t, selected_border))
                                 .child(appearance_card(1, "深色", s, t, selected_border))
@@ -4421,7 +4300,8 @@ fn settings_dialog(s: &State, t: &tokens::Tokens) -> El {
                         .on_edit(|s: &mut State| &mut s.retention),
                     t,
                 ))
-                .child(guard_section(s, t)),
+                .child(guard_section(s, t))
+                .child(settings_status_line(s, t)),
         )
         .child(
             row()
@@ -4434,22 +4314,92 @@ fn settings_dialog(s: &State, t: &tokens::Tokens) -> El {
                     row()
                         .key("settings-save")
                         .h(30.0)
-                        .px(11.0)
+                        .px(10.0)
                         .radius(8.0)
+                        .border(0.5, t.accent)
                         .fill(t.accent)
+                        .hover_fill(t.accent_hover)
                         .center()
-                        .focusable(false)
-                        .disabled(true)
+                        .focusable(true)
                         .role("button")
-                        .label("保存设置（原型未实现）")
-                        .help("原型未实现：只读原型不写 Host 设置")
+                        .label("保存设置")
+                        .on_press(|s: &mut State, _tx: &mut rune::Tx| settings_save(s))
                         .child(
                             text("保存设置")
-                                .font(tokens::UI_13)
+                                .font(tokens::UI_12)
                                 .color(Color::WHITE),
                         ),
                 ),
         )
+}
+
+/// R3 48：旧 `sheets.js:188-194` 的 `dsl-sheet-status` 三行：loadErrors 红字、保存失败、已保存。
+fn settings_status_line(s: &State, t: &tokens::Tokens) -> El {
+    let mut line = col().key("settings-status").w_full();
+    if s.settings_load_errors > 0 {
+        line = line.child(
+            text(format!("{} 项本地设置无效，已恢复默认值。", s.settings_load_errors))
+                .key("settings-load-errors")
+                .font(tokens::UI_12)
+                .color(t.danger),
+        );
+    }
+    if s.settings_status == 2 {
+        line = line.child(
+            text(format!("设置保存失败。 {}", s.settings_status_message))
+                .key("settings-save-failed")
+                .font(tokens::UI_12)
+                .color(t.danger),
+        );
+    } else if s.settings_status == 1 {
+        line = line.child(
+            text("设置已保存。")
+                .key("settings-saved")
+                .font(tokens::UI_12)
+                .color(t.success),
+        );
+    }
+    line
+}
+
+/// R3 48：保存设置（旧 `serial-log-model.js:4658` 的 saveSettings）：本地草稿校验后保存并回文字。
+/// Host 没有设置写入契约（`logs.settings` 只读，host/actions.js:2028-2035）；旧版保存本来也是
+/// localStorage 的本地设置存储（serial-log-settings-store.js），不经 Host。
+pub(crate) fn settings_save(s: &mut State) {
+    let parse_num = |text: &str| -> Option<f64> {
+        let value = text.trim();
+        if value.is_empty() { return None; }
+        value.parse::<f64>().ok()
+    };
+    if let Some(value) = parse_num(&s.max_lines.text) {
+        if !(1000.0..=1_000_000.0).contains(&value) {
+            s.settings_status = 2;
+            s.settings_status_message = "最大日志行数必须是 1000–1000000 的数字".to_string();
+            return;
+        }
+    } else {
+        s.settings_status = 2;
+        s.settings_status_message = "最大日志行数必须是 1000–1000000 的数字".to_string();
+        return;
+    }
+    if let Some(value) = parse_num(&s.max_bytes.text) {
+        if !(1_048_576.0..=268_435_456.0).contains(&value) {
+            s.settings_status = 2;
+            s.settings_status_message = "最大日志字节数必须是 1048576–268435456 的数字".to_string();
+            return;
+        }
+    } else {
+        s.settings_status = 2;
+        s.settings_status_message = "最大日志字节数必须是 1048576–268435456 的数字".to_string();
+        return;
+    }
+    if !s.retention.text.trim().is_empty() && parse_num(&s.retention.text).is_none() {
+        s.settings_status = 2;
+        s.settings_status_message = "日志保留天数必须是数字".to_string();
+        return;
+    }
+    s.settings_status = 1;
+    s.settings_status_message.clear();
 }
 
 fn appearance_card(
@@ -4460,17 +4410,17 @@ fn appearance_card(
     selected_border: Color,
 ) -> El {
     let selected = s.appearance_choice == choice;
-    let cube = if s.dark {
+    let cube = if crate::theme::is_dark(s) {
         Color::srgb(0x353638)
     } else {
         Color::srgb(0xF5F6F7)
     };
-    let selected_fill = if s.dark {
+    let selected_fill = if crate::theme::is_dark(s) {
         Color::srgb(0x43454A)
     } else {
         Color::srgb(0xEBEEF2)
     };
-    let hover = if s.dark {
+    let hover = if crate::theme::is_dark(s) {
         Color::srgba(0xFFFFFF14)
     } else {
         Color::srgba(0x2631480F)
@@ -4478,29 +4428,30 @@ fn appearance_card(
     col()
         .key(format!("appearance-{choice}"))
         .grow(1.0)
-        .h(81.0)
+        // R3 47（旧 panel-css.js:501-550）：padding 20px 12px、内容垂直居中、
+        // gap 4、14/22 字号、圆角 20——不再固定 81 高/顶对齐。
+        .px(12.0)
+        .pt(20.0)
+        .pb(20.0)
         .radius(20.0)
         .fill(if selected { selected_fill } else { cube })
         .border(0.5, if selected { selected_border } else { Color::TRANSPARENT })
         .items_center()
-        .pt(20.0)
+        .justify_center()
         .gap(4.0)
         .hover_fill(hover)
         .focusable(true)
         .role("button")
         .label(label)
-        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-            s.appearance_choice = choice;
-            s.dark = choice != 0;
-        })
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| crate::theme::choose(s, tx, choice))
         .child(icons::theme(choice, 16.0, t.text1))
-        .child(text(label).font(tokens::UI_13).color(t.text1))
+        .child(text(label).font(tokens::UI_14_LH22).color(t.text1))
 }
 
 fn field_row(label: &'static str, control: El, t: &tokens::Tokens) -> El {
     row()
         .w_full()
-        .h(29.0)
+        .min_h(29.0)
         .mb(4.0)
         .items_center()
         .gap(8.0)
@@ -4518,7 +4469,7 @@ fn check_field_row(
     row()
         .key(key)
         .w_full()
-        .h(29.0)
+        .min_h(29.0)
         .mb(4.0)
         .items_center()
         .gap(8.0)
@@ -4555,7 +4506,8 @@ fn select_control(key: &'static str, value: &'static str, t: &tokens::Tokens) ->
 }
 
 fn guard_section(s: &State, t: &tokens::Tokens) -> El {
-    let mut options = row().w_full().mt(8.0).gap(14.0).items_center();
+    // R3 49：旧 sheets.js:220-335 的四个文字链接 + 复选框；F18 flex-wrap。
+    let mut options = row().w_full().mt(8.0).gap(14.0).items_center().flex_wrap();
     for (index, label) in ["A类", "B类", "C类", "自定义"].iter().enumerate() {
         let on = s.blacklist[index];
         options = options.child(
@@ -4564,14 +4516,26 @@ fn guard_section(s: &State, t: &tokens::Tokens) -> El {
                 .h(18.0)
                 .gap(6.0)
                 .items_center()
-                .focusable(true)
-                .role("checkbox")
-                .label(*label)
-                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                    s.blacklist[index] = !s.blacklist[index];
-                })
-                .child(text(*label).font(tokens::UI_12).color(t.text1))
-                .child(checkbox(on, 14.0, t)),
+                .child(
+                    text(*label)
+                        .key(format!("blacklist-link-{index}"))
+                        .font(tokens::UI_12)
+                        .color(t.text1)
+                        .focusable(true)
+                        .role("button")
+                        .label(*label)
+                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| s.guard_class = Some(index)),
+                )
+                .child(
+                    el().key(format!("blacklist-check-{index}"))
+                        .focusable(true)
+                        .role("checkbox")
+                        .label(*label)
+                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                            s.blacklist[index] = !s.blacklist[index];
+                        })
+                        .child(checkbox(on, 14.0, t)),
+                ),
         );
     }
     col()
@@ -4584,31 +4548,186 @@ fn guard_section(s: &State, t: &tokens::Tokens) -> El {
         .child(options)
 }
 
-fn checkbox(on: bool, size: f32, t: &tokens::Tokens) -> El {
-    if on {
-        let fill = if size >= 14.0 {
-            t.accent
-        } else if t.dark {
-            Color::srgb(0x99C8FF)
+fn guard_class_title(index: usize) -> &'static str {
+    ["A类 · 硬拦截", "B类 · 拦截，需人工执行", "C类 · 只记录", "自定义 · 全量匹配"][index]
+}
+
+/// R3 49 / 75：守卫规则二级弹层（旧 sheets.js:244-335）。z-index 60 的 `.dsl-guard-scrim`。
+fn guard_sheet(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
+    let Some(index) = s.guard_class else { return el(); };
+    let class = ["A", "B", "C", "custom"][index.min(3)];
+    // 滚动容器要有确定高度（Rune 的 scroll 需边界），取旧 max-height 的可视区再减头行。
+    let body_h = ((win_h - 80.0).min(640.0) - 70.0).max(80.0);
+    let mut body = col().key("guard-body").w_full().max_h(body_h).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
+    if class == "custom" {
+        if s.guard.custom.is_empty() {
+            body = body.child(text("还没有自定义命令").font(tokens::UI_12).color(t.text2).pt(8.0).pb(8.0));
         } else {
-            Color::srgb(0x0075FF)
-        };
-        let ink = if t.dark { Color::srgb(0x3B3B3B) } else { Color::WHITE };
-        el()
-            .size(size, size)
-            .radius(2.5)
-            .fill(fill)
-            .center()
-            .child(icons::check_mark(size, ink))
+            let mut list = col().w_full().gap(4.0).mb(8.0);
+            for command in &s.guard.custom {
+                list = list.child(
+                    row()
+                        .key(format!("guard-custom-{command}"))
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(text(command.clone()).font(tokens::MONO_11).color(t.text1).grow(1.0))
+                        .child(text(crate::guard::custom_count(s, command).to_string()).font(tokens::UI_12).color(t.text2))
+                        .child(
+                            el().key(format!("guard-custom-remove-{command}"))
+                                .h(28.0)
+                                .px(10.0)
+                                .radius(8.0)
+                                .border(0.5, t.border4)
+                                .fill(t.bg1)
+                                .center()
+                                .focusable(true)
+                                .role("button")
+                                .label("删除")
+                                .on_press({
+                                    let command = command.clone();
+                                    move |s: &mut State, _tx: &mut rune::Tx| {
+                                        s.guard.custom.retain(|item| item != &command);
+                                    }
+                                })
+                                .child(text("删除").font(tokens::UI_12).color(t.text1)),
+                        ),
+                );
+            }
+            body = body.child(list);
+        }
+        body = body.child(
+            row()
+                .key("guard-custom-row")
+                .w_full()
+                .gap(6.0)
+                .mt(8.0)
+                .child(
+                    text_input(&s.guard_custom_input, tokens::UI_12)
+                        .key("guard-custom-input")
+                        .h(29.0)
+                        .grow(1.0)
+                        .radius(8.0)
+                        .fill(t.bg3)
+                        .border(0.5, t.border4)
+                        .px(8.0)
+                        .color(t.text1)
+                        .placeholder("输入一条完整命令", t.text3)
+                        .on_edit(|s: &mut State| &mut s.guard_custom_input),
+                )
+                .child(
+                    el().key("guard-custom-add")
+                        .h(28.0)
+                        .px(10.0)
+                        .radius(8.0)
+                        .border(0.5, t.border4)
+                        .fill(t.bg1)
+                        .center()
+                        .focusable(true)
+                        .role("button")
+                        .label("添加")
+                        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                            let text = s.guard_custom_input.text.trim().to_string();
+                            if !text.is_empty() && !s.guard.custom.contains(&text) {
+                                s.guard.custom.push(text);
+                                s.guard_custom_input = TextEdit::new("");
+                            }
+                        })
+                        .child(text("添加").font(tokens::UI_12).color(t.text1)),
+                ),
+        );
     } else {
-        let bg = if t.dark { Color::srgb(0x3B3B3B) } else { Color::WHITE };
-        let line = if t.dark { Color::srgb(0x858585) } else { Color::srgb(0x767676) };
-        el()
-            .size(size, size)
-            .radius(2.5)
-            .fill(bg)
-            .border(1.0, line)
+        let rules = crate::guard::rules_of(s, class);
+        // sticky 表头：表头在滚动容器之外固定在上方（旧 thead th position:sticky）。
+        body = body.child(
+            row()
+                .key("guard-table-head")
+                .w_full()
+                .gap(8.0)
+                .px(8.0)
+                .py(6.0)
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.border2)
+                .child(text("拦截项").font(tokens::UI_12).color(t.text2).grow(1.0))
+                .child(text("用途").font(tokens::UI_12).color(t.text2).w(200.0))
+                .child(text("历史拦截次数").font(tokens::UI_12).color(t.text2).w(84.0)),
+        );
+        for rule in rules {
+            body = body.child(
+                row()
+                    .key(format!("guard-rule-{}", rule.id))
+                    .w_full()
+                    .gap(8.0)
+                    .px(8.0)
+                    .py(7.0)
+                    .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                    .items_start()
+                    .child(text(rule.title.clone()).font(tokens::MONO_11).color(t.text1).grow(1.0))
+                    .child(text(rule.usage.clone()).font(tokens::UI_12).color(t.text2).w(200.0))
+                    .child(text(crate::guard::count(s, &rule.id).to_string()).font(tokens::UI_12).color(t.text2).w(84.0)),
+            );
+        }
     }
+    el()
+        .key("guard-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .padding(28.0)
+        .center()
+        .backdrop_blur(2.0)
+        .fill(t.scrim)
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.guard_class = None)
+        .child(
+            col()
+                .key("guard-sheet")
+                .w(560.0)
+                .max_h((win_h - 80.0).min(640.0).max(0.0))
+                .radius(28.0)
+                .fill(t.bg2)
+                .padding(14.0)
+                .child(
+                    row()
+                        .key("guard-head")
+                        .w_full()
+                        .h(30.0)
+                        .items_center()
+                        .gap(8.0)
+                        .mb(10.0)
+                        .child(text(guard_class_title(index.min(3)).to_string()).font(tokens::UI_16_MED).color(t.text1))
+                        .child(el().grow(1.0))
+                        .child(
+                            el().key("guard-close")
+                                .size(30.0, 30.0)
+                                .radius(8.0)
+                                .center()
+                                .hover_fill(t.hover)
+                                .focusable(true)
+                                .role("button")
+                                .label("关闭")
+                                .on_press(|s: &mut State, _tx: &mut rune::Tx| s.guard_class = None)
+                                .child(icons::icon(icons::CLOSE, 17.0, t.text2)),
+                        ),
+                )
+                .child(body),
+        )
+}
+
+fn checkbox(on: bool, size: f32, t: &tokens::Tokens) -> El {
+    // R3 48/60：旧 sheets.js:121-147 的 <input type=checkbox> 未设 accent-color → 系统原生外观。
+    // Rune 无原生 checkbox 控件：按 Windows 11 系统控件形态重画（13×13、1px 边、选中主色底+勾），
+    // 全部走主题 token（浅色自动反白），不再用 2.5px 自绘方块/固定 #99C8FF #0075FF。
+    let (fill, border, ink) = if on {
+        (t.accent, t.accent, t.bg0)
+    } else {
+        (t.bg1, t.text3, t.bg0)
+    };
+    el()
+        .size(size, size)
+        .radius(3.0)
+        .fill(fill)
+        .border(1.0, border)
+        .center()
+        .child(if on { icons::check_mark(size, ink) } else { el() })
 }
 
 fn number_input<'a>(edit: &'a TextEdit, key: &'static str, t: &tokens::Tokens) -> El {
@@ -4624,6 +4743,351 @@ fn number_input<'a>(edit: &'a TextEdit, key: &'static str, t: &tokens::Tokens) -
         .pt(5.0)
         .color(t.text1)
         .placeholder_font(tokens::UI_13)
+}
+
+// ────────────────────────── R3 50/51/65：关主机确认 + 改名 toast ──────────────────────────
+
+fn shutdown_card_shadow(t: &tokens::Tokens) -> [Shadow; 3] {
+    // 旧 --sh-elevation-prominent（window.html）三层：0 0 0 .5px border-l4 + 0 3 8 4% + 0 0 20 5%
+    [
+        Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.border4, inset: false },
+        Shadow { x: 0.0, y: 3.0, blur: 8.0, spread: 0.0, color: Color::srgba(0x0000000A), inset: false },
+        Shadow { x: 0.0, y: 0.0, blur: 20.0, spread: 0.0, color: Color::srgba(0x0000000D), inset: false },
+    ]
+}
+
+fn shutdown_button(key: &str, label: String, danger: bool, enabled: bool, t: &tokens::Tokens) -> El {
+    let mut b = row()
+        .key(key.to_string())
+        .h(30.0)
+        .px(10.0)
+        .radius(8.0)
+        .border(0.5, if danger { t.danger } else { t.border4 })
+        .fill(if danger { t.danger } else { t.bg1 })
+        .center()
+        .focusable(enabled)
+        .role("button")
+        .label(label.clone())
+        .child(text(label).font(tokens::UI_12).color(if danger { Color::WHITE } else { t.text1 }));
+    if enabled {
+        b = b.hover_fill(if danger { t.danger } else { t.bg2 });
+    } else {
+        b = b.disabled(true).opacity(0.6);
+    }
+    b
+}
+
+fn shutdown_confirm_card(s: &State, t: &tokens::Tokens) -> El {
+    // 旧 shutdown.js:436-491 的 P6：440px、r28、bg1、warning 条、分组会话清单、Agent/烧录徽标。
+    let cut: Vec<&host_source::SessionInfo> = s
+        .host_sessions
+        .iter()
+        .filter(|x| matches!(x.state.as_str(), "opening" | "open" | "closing"))
+        .collect();
+    let agent_count = cut
+        .iter()
+        .filter(|x| matches!(x.opened_by.as_str(), "agent" | "ai") && x.state == "open")
+        .count();
+    let flash_count = cut.iter().filter(|x| x.session_type == "serial" && x.presence == "flashing").count();
+    let stopping = s.shutdown_phase == 2 || s.shutdown_phase == 3;
+    let failed = s.shutdown_phase == 3;
+
+    let mut body = col().w_full().px(16.0).pb(12.0).gap(0.0).scroll(ScrollSpec { stick_bottom: false });
+    body = body.child(text("退出后所有会话会被剪断，正在进行的烧录与租约立即中断。").font(tokens::UI_12).color(t.text2));
+    if cut.is_empty() {
+        body = body.child(text("当前没有会话").key("shutdown-empty").font(tokens::UI_12).color(t.text2).pt(4.0));
+    } else {
+        body = body.child(
+            text(format!("将被剪断的会话（{}）", cut.len()))
+                .font(tokens::UI_11)
+                .color(t.text3)
+                .mt(10.0)
+                .mb(4.0),
+        );
+        // 按 project + agent 分组（旧 cutListOf 的分组语义）。
+        let mut keys: Vec<(String, String)> = Vec::new();
+        for x in &cut {
+            let k = (x.project.clone(), x.agent.clone());
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        for (project, agent) in keys {
+            body = body.child(
+                text(format!("{project} · {}", if agent.is_empty() { "—" } else { agent.as_str() }))
+                    .font(tokens::UI_11)
+                    .color(t.text3)
+                    .mt(10.0)
+                    .mb(4.0),
+            );
+            for x in cut.iter().filter(|x| x.project == project && x.agent == agent) {
+                let mut row_el = row()
+                    .key(format!("shutdown-row-{}", x.id))
+                    .w_full()
+                    .items_center()
+                    .gap(6.0)
+                    .py(3.0)
+                    .child(text(x.title()).font(tokens::UI_12).color(t.text1).grow(1.0).truncate())
+                    .child(text(x.endpoint()).font(tokens::UI_12).color(t.text3));
+                if matches!(x.opened_by.as_str(), "agent" | "ai") && x.state == "open" {
+                    row_el = row_el.child(
+                        text("Agent 在用")
+                            .font(tokens::UI_11)
+                            .color(t.accent)
+                            .px(6.0)
+                            .radius(999.0)
+                            .fill(t.accent_soft),
+                    );
+                }
+                if x.session_type == "serial" && x.presence == "flashing" {
+                    row_el = row_el.child(
+                        text("烧录中").font(tokens::UI_11).color(t.warn).px(6.0).radius(999.0).fill(t.warn_soft),
+                    );
+                }
+                body = body.child(row_el);
+            }
+        }
+        if flash_count > 0 {
+            body = body.child(text("正在进行的烧录会被中断。").font(tokens::UI_12).color(t.text2).mt(8.0));
+        }
+    }
+    if failed {
+        body = body.child(
+            text(format!(
+                "退出失败：{} 未能关闭{}",
+                if s.shutdown_failed_name.is_empty() { "会话" } else { &s.shutdown_failed_name },
+                if s.shutdown_error_line.is_empty() { String::new() } else { format!(" 原因：{}", s.shutdown_error_line) }
+            ))
+            .font(tokens::UI_12)
+            .color(t.danger)
+            .mt(8.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(6.0)
+            .fill(t.danger_soft)
+            .border(0.5, t.danger),
+        );
+    }
+
+    let mut card = col()
+        .key("shutdown-card")
+        .w(440.0)
+        .max_h(656.0)
+        .radius(28.0)
+        .fill(t.bg1)
+        .gap(0.0)
+        .child(text("退出主机？").font(tokens::UI_16_MED).color(t.text1).px(16.0).pt(14.0).pb(10.0));
+    if agent_count > 0 {
+        card = card.child(
+            text(format!("有 {agent_count} 个 Agent 会话正在使用，退出会剪断它们"))
+                .font(tokens::UI_12)
+                .color(t.warn)
+                .mx(16.0)
+                .mb(8.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(t.warn_soft)
+                .border(0.5, t.warn),
+        );
+    }
+    card = card.child(body).child(
+        row()
+            .key("shutdown-foot")
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .px(16.0)
+            .py(12.0)
+            .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+            .child(if stopping && !failed { el() } else {
+                shutdown_button("shutdown-cancel", "取消".to_string(), false, true, t)
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_cancel(s))
+            })
+            .child(if stopping && !failed {
+                shutdown_button(
+                    "shutdown-quit",
+                    format!("正在退出…（{}/{}）", s.shutdown_done, s.shutdown_total),
+                    true,
+                    false,
+                    t,
+                )
+            } else {
+                shutdown_button(
+                    if failed { "shutdown-retry" } else { "shutdown-quit" },
+                    if failed { "重试".to_string() } else { "退出主机".to_string() },
+                    true,
+                    true,
+                    t,
+                )
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_begin(s))
+            }),
+    );
+    for shadow in shutdown_card_shadow(t) {
+        card = card.box_shadow(shadow);
+    }
+    el()
+        .key("shutdown-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(t.scrim)
+        .child(card)
+}
+
+fn shutdown_p12_card(s: &State, t: &tokens::Tokens) -> El {
+    // 旧 shutdown.js:549-647 的 P12：420px、圆角 28、bg1；⚠ 图标、标题、正文、code 行、退出。
+    let timed_out = s.shutdown_phase == 5;
+    let reason = if timed_out || s.shutdown_stopped_reason == "shutdown-timeout" {
+        "退出超时：主机未在 60 秒内停止".to_string()
+    } else {
+        String::new()
+    };
+    let code_line = if timed_out {
+        "shutdown-timeout · 退出超时：主机未在 60 秒内停止".to_string()
+    } else {
+        s.shutdown_stopped_reason.clone()
+    };
+    let mut card = col()
+        .key("shutdown-p12")
+        .w(420.0)
+        .radius(28.0)
+        .fill(t.bg1)
+        .child(text("⚠").font(tokens::UI_14).color(t.text1).center().pt(14.0))
+        .child(
+            text("主机已停止")
+                .key("shutdown-p12-title")
+                .font(tokens::UI_16_MED)
+                .color(t.text1)
+                .center()
+                .pt(10.0)
+                .pb(10.0),
+        )
+        .child(text("串口与 SSH 由主机提供；主机停止后这些会话已全部断开。").font(tokens::UI_12).color(t.text2).px(16.0).pb(12.0));
+    if !reason.is_empty() {
+        card = card.child(text(reason).font(tokens::UI_12).color(t.text1).px(16.0).pb(6.0));
+    }
+    if !code_line.is_empty() {
+        card = card.child(
+            text(code_line)
+                .key("shutdown-p12-code")
+                .font(tokens::MONO_12)
+                .color(t.text1)
+                .mx(16.0)
+                .mb(8.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(t.bg2),
+        );
+    }
+    card = card.child(
+        row()
+            .key("shutdown-p12-foot")
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .px(16.0)
+            .py(12.0)
+            .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+            .child(shutdown_button("shutdown-p12-exit", "退出".to_string(), false, true, t).on_press(
+                |s: &mut State, tx: &mut rune::Tx| crate::host_adapter::shutdown_exit(s, tx),
+            )),
+    );
+    for shadow in shutdown_card_shadow(t) {
+        card = card.box_shadow(shadow);
+    }
+    el()
+        .key("shutdown-p12-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(t.scrim)
+        .child(card)
+}
+
+fn shutdown_sheet(s: &State, t: &tokens::Tokens) -> El {
+    if s.shutdown_phase == 4 || s.shutdown_phase == 5 {
+        shutdown_p12_card(s, t)
+    } else {
+        shutdown_confirm_card(s, t)
+    }
+}
+
+/// R3 65：通用底部居中 toast 系统（旧 rename.js:461-487）。r16 / bg2 / shadow-3 / 12px。
+fn rename_toast(s: &State, t: &tokens::Tokens, win_w: f32) -> Option<El> {
+    if s.toast_text.is_empty() {
+        return None;
+    }
+    let shadow = if t.dark {
+        Color::srgba(0x00000073)
+    } else {
+        Color::srgba(0x0F172A1F)
+    };
+    let mut line = row().items_center().gap(4.0).w_full();
+    line = line.child(text(s.toast_text.clone()).font(tokens::UI_12).color(t.text1));
+    if !s.toast_reason.is_empty() {
+        line = line.child(text(format!(" · {}", s.toast_reason)).font(tokens::UI_12).color(t.text2));
+    }
+    line = line.child(el().grow(1.0));
+    if !s.toast_session.is_empty() {
+        line = line.child(
+            text("重试")
+                .key("rename-toast-retry")
+                .font(tokens::UI_12)
+                .color(t.accent)
+                .focusable(true)
+                .role("button")
+                .label("重试")
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    if let Some(session) = s.host_sessions.iter().find(|x| x.id == s.toast_session).cloned() {
+                        s.host_rename_inline = Some((session.id.clone(), TextEdit::new(session.name.clone())));
+                        s.toast_text.clear();
+                        s.toast_reason.clear();
+                        s.toast_session.clear();
+                        s.toast_deadline = 0.0;
+                    }
+                }),
+        );
+    }
+    line = line.child(
+        text("知道了")
+            .key("rename-toast-dismiss")
+            .font(tokens::UI_12)
+            .color(t.accent)
+            .focusable(true)
+            .role("button")
+            .label("知道了")
+            .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                s.toast_text.clear();
+                s.toast_reason.clear();
+                s.toast_session.clear();
+                s.toast_deadline = 0.0;
+            }),
+    );
+    Some(
+        col()
+            .key("toast-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .justify_end()
+            .items_center()
+            .pb(16.0)
+            .child(
+                row().key("rename-toast")
+                    .w(420.0)
+                    .max_w((win_w - 32.0).max(0.0))
+                    .px(12.0)
+                    .py(8.0)
+                    .radius(16.0)
+                    .fill(t.bg2)
+                    .box_shadow(Shadow { x: 0.0, y: 12.0, blur: 32.0, spread: 0.0, color: shadow, inset: false })
+                    .child(line),
+            ),
+    )
 }
 
 // ────────────────────────── 新建会话 / 设备抽屉 ──────────────────────────
@@ -5089,13 +5553,20 @@ fn new_session_modal_type(s: &State, kind: u8, label: &'static str, t: &tokens::
         .child(text(label).font(tokens::UI_12).color(t.text1))
 }
 
-fn device_drawer(_s: &State, t: &tokens::Tokens) -> El {
+/// R3 53：旧 window.html:743-809 的 .sh-device-panel——320 高、max-height 52vh、
+/// 距侧栏边 6、r16、0.5px 边框、shadow-1、padding 4；贴设备入口上方弹出（不是固定 y=452）。
+/// 打开时 translateY(8px) scale(.98) + 淡入 180ms（Rune Transition 的进入动画等价）。
+fn device_drawer(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
+    let h = 320.0f32.min(win_h * 0.52);
+    // 侧栏底部一行：36 高 + margin 4/6 → 抽屉底 = 窗口底 - 6 - 36 - 6（旧 bottom:100%+6）。
+    let y = (win_h - 6.0 - 36.0 - 6.0 - h).max(0.0);
+    let w = (s.sidebar_width - 12.0).max(0.0);
     let shadow = Shadow {
         x: 0.0,
         y: 8.0,
         blur: 24.0,
         spread: 0.0,
-        color: Color::srgba(0x00000059),
+        color: if t.dark { Color::srgba(0x00000059) } else { Color::srgba(0x0F172A1A) },
         inset: false,
     };
     let inset = Shadow {
@@ -5106,72 +5577,96 @@ fn device_drawer(_s: &State, t: &tokens::Tokens) -> El {
         color: t.border2,
         inset: true,
     };
+    let mut list = col().w_full().grow(1.0).pt(2.0).pb(4.0).gap(8.0);
+    // R3 54：空列表不画任何内容；数据来自 Host devices.list（observe::Store.devices）。
+    for device in &s.observe.devices {
+        list = list.child(device_row(device, t));
+    }
     col()
         .key("device-drawer")
-        .absolute(6.0, 452.0)
-        .w(289.0)
-        .h(320.0)
+        .absolute(6.0, y)
+        .w(w)
+        .h(h)
         .radius(16.0)
         .fill(t.bg2)
         .border(0.5, t.border3)
         .box_shadow(shadow)
         .box_shadow(inset)
-        .padding(5.0)
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .pt(2.0)
-                .pb(4.0)
-                .gap(8.0)
-                .child(device_row("COM20", "COM20", t))
-                .child(device_row("COM19", "COM19", t)),
+        .padding(4.0)
+        .origin(0.5, 1.0)
+        .transition(
+            rune::Transition::offset(0.0, 8.0)
+                .combined(rune::Transition::scale(0.98))
+                .combined(rune::Transition::opacity()),
         )
+        .transition_motion(
+            Curve::tween(0.18, Easing::EASE_OUT),
+            Curve::tween(0.18, Easing::EASE_OUT),
+        )
+        .child(list)
 }
 
-fn device_row(title: &'static str, endpoint: &'static str, t: &tokens::Tokens) -> El {
-    row()
-        .key(format!("device-{title}"))
+fn device_row(device: &crate::observe::DeviceView, t: &tokens::Tokens) -> El {
+    // R3 52：旧 panel.js:54-96 + panel-css.js:295-335 的 .dsl-reusable-item。
+    let title = if device.alias.is_empty() { device.device_id.clone() } else { device.alias.clone() };
+    let endpoint = device
+        .endpoints
+        .first()
+        .map(|e| e.locator.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| device.binding.clone());
+    let connected = device.endpoints.iter().any(|e| e.present);
+    let mut row_el = row()
+        .key(format!("device-{}", device.device_id))
         .w_full()
-        .h(44.0)
+        .min_h(44.0)
         .pl(10.0)
         .pr(10.0)
         .gap(8.0)
         .items_center()
-        .child(el().size(6.0, 6.0))
+        .radius(12.0)
+        .fill(if connected { t.bg2 } else { t.bg1 })
+        .border(
+            0.5,
+            if connected { t.border3.mix(t.accent, 0.32) } else { t.border3 },
+        )
+        .child(icons::dot(6.0, if connected { t.success } else { t.text3 }))
         .child(
             col()
                 .grow(1.0)
                 .gap(1.0)
-                .child(
-                    text(title)
-                        .font(tokens::UI_14)
-                        .color(t.text1)
-                        .truncate(),
-                )
-                .child(
-                    text(endpoint)
-                        .font(tokens::UI_12_LH20)
-                        .color(t.text1)
-                        .truncate(),
-                ),
-        )
-        .child(device_action("连接", title, t))
-        .child(device_action("删除", title, t))
+                .child(text(title).font(tokens::MONO_12_MED).color(t.text1).truncate())
+                .child(text(endpoint).font(tokens::UI_12).color(t.text2).truncate()),
+        );
+    let device_id = device.device_id.clone();
+    let locator = device.endpoints.first().map(|e| e.locator.clone()).unwrap_or_default();
+    row_el = row_el.child(
+        device_action("连接", t).on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            open_new_session_card(s);
+            s.new_session_stage = 1;
+            s.new_session_port = TextEdit::new(locator.clone());
+        }),
+    );
+    row_el = row_el.child(
+        device_action("删除", t).on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.observe.devices.retain(|d| d.device_id != device_id);
+        }),
+    );
+    row_el
 }
 
-fn device_action(label: &'static str, title: &'static str, t: &tokens::Tokens) -> El {
+fn device_action(label: &'static str, t: &tokens::Tokens) -> El {
+    // 旧 .dsl-btn.dsl-small：24 高、px7、11px 文字、透明底；Host 有契约，恢复可点。
     row()
         .h(24.0)
         .px(7.0)
         .radius(8.0)
         .center()
-        .focusable(false)
-        .disabled(true)
+        .hover_fill(t.hover)
+        .focusable(true)
         .role("button")
-        .label(format!("{label}（原型未实现）"))
-        .help("原型未实现")
-        .child(text(label).font(tokens::UI_11).color(t.text1))
+        .label(label)
+        .child(text(label).font(tokens::UI_11).color(t.text2))
 }
 
 fn flash_button(t: &tokens::Tokens, key: &'static str, title: &'static str, f: fn(&mut State)) -> El {
@@ -5264,12 +5759,13 @@ fn flash_panel(s: &State, t: &tokens::Tokens) -> El {
         .w_full()
         .items_center()
         .gap(6.)
-        .child(flash_button(t, "flash-plan", "生成计划", crate::flash::plan).disabled(busy))
+        .child(flash_button(t, "flash-plan", "生成计划", crate::flash::plan).disabled(busy).opacity(if busy { 0.6 } else { 1.0 }))
         .child(
             flash_button(t, "flash-start", "确认烧录", crate::flash::start)
-                .disabled(busy || !p.plan_matches()),
+                .disabled(busy || !p.plan_matches())
+                .opacity(if busy || !p.plan_matches() { 0.6 } else { 1.0 }),
         )
-        .child(flash_button(t, "flash-cancel", "取消烧录", crate::flash::cancel).disabled(!can_cancel))
+        .child(flash_button(t, "flash-cancel", "取消烧录", crate::flash::cancel).disabled(!can_cancel).opacity(if can_cancel { 1.0 } else { 0.6 }))
         .child(
             text(crate::flash::status_line(s))
                 .key("flash-status")
@@ -5753,7 +6249,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg0);
     if human_takeover {
         // R2 35：旧 .dsl-ssh-terminal[data-dsl-terminal-input-owner="human"]::before 左侧 3px 琥珀竖条。
-        pane = pane.border_sides([3.0, 0.0, 0.0, 0.0], Color::srgb(0xF59E0B));
+        pane = pane.border_sides([0.0, 0.0, 0.0, 3.0], Color::srgb(0xF59E0B));
     }
     for r in 0..rows.min(60) {
         pane = pane.child(vt_row(screen, r, t));
@@ -5774,15 +6270,17 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
                 .color(t.text1)
                 .placeholder("手动输入 · Enter 发送", t.text3)
                 .read_only(!p.connected)
+                .opacity(if p.connected { 1.0 } else { 0.75 })
                 .on_edit(|s: &mut State| &mut s.ssh.input)
                 .on_submit(|s: &mut State, _| ssh::submit(s, false)),
         )
         .child(
-            ssh_button(t, "ssh-send", "手动发送", |s| ssh::submit(s, false)).disabled(!p.connected),
+            ssh_button(t, "ssh-send", "手动发送", |s| ssh::submit(s, false)).disabled(!p.connected).opacity(if p.connected { 1.0 } else { 0.6 }),
         )
         .child(
             ssh_button(t, "ssh-exec", "受守卫执行", |s| ssh::submit(s, true))
-                .disabled(!p.connected),
+                .disabled(!p.connected)
+                .opacity(if p.connected { 1.0 } else { 0.6 }),
         );
     col()
         .grow(1.)

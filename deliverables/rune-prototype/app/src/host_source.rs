@@ -193,6 +193,10 @@ pub enum HostEvent {
     DevicePollError { message: String, at: f64 },
     /// B6：历史/归档只读请求的结果。
     B6 { request_id: u64, outcome: B6Outcome },
+    /// R3 50：`host.stopping{done,total,failed}`（旧 shutdown.js 的退出中进度）。
+    HostStopping { done: u32, total: u32, failed: u32 },
+    /// R3 50：`host.stopped{reason}`（旧 shutdown.js 的 P12 收尾）。
+    HostStopped { reason: String },
     Error(String),
 }
 
@@ -937,6 +941,25 @@ fn run(
                 let kind = frame.get("type").and_then(Json::as_str).unwrap_or("");
                 if !(kind.starts_with("session.") || kind == "sessions.reset" || kind.starts_with("host.")) {
                     continue;
+                }
+                // R3 50：旧 shutdown.js 的退出进度只来自 host.stopping / host.stopped 两个事件。
+                if kind == "host.stopping" {
+                    let data = frame.get("data");
+                    let num = |key: &str| {
+                        data.and_then(|d| d.get(key)).and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u32
+                    };
+                    send_main(&tx, HostEvent::HostStopping { done: num("done"), total: num("total"), failed: num("failed") });
+                    (waker)();
+                }
+                if kind == "host.stopped" {
+                    let reason = frame
+                        .get("data")
+                        .and_then(|d| d.get("reason"))
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    send_main(&tx, HostEvent::HostStopped { reason });
+                    (waker)();
                 }
                 if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
                     let (running, version) = project_host_status(&value);

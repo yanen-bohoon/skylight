@@ -297,6 +297,8 @@ pub fn receive(s: &mut State, id: String, name: &str, result: Result<Json, Strin
         "主机密钥" => format!("最近 {} 条变更", items(&v, "changes").len()),
         "守卫" => {
             let g = v.get("guard").unwrap_or(&Json::Null);
+            // R3 49：守卫快照进 state，供二级规则表/使用计数/自定义增删（旧 sheets.js:220-335）。
+            crate::guard::apply_snapshot(s, g);
             let enabled = g.get("enabled").unwrap_or(&Json::Null);
             format!(
                 "启用 {} · 自定义 {} 条",
