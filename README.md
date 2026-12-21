@@ -349,6 +349,13 @@ Host 在 `bufferedAmount > 8 MiB` 时为保护自己而丢弃**除快照外**的
 
 ## 安装与启动
 
+> **B7 入口切换（2026-12-21）**：正式启动/分发已改为 Rune（安装目录 `明窗.exe`）+ 随包
+> `runtime\node.exe` 拉起的 Host；正式包、安装/卸载/回滚与隔离验证见
+> `deliverables/rune-prototype/scripts/b7-*` 与 `deliverables/rune-prototype/evidence/b7/`。
+> `npm start` 已改为 `cargo run` 直接开发期启动 Rune；下文关于 Electron 壳
+> （`electron shell/main.mjs`、`npm run dev`、`shell/`、`client.js`）的内容是切换前的开发/测试
+> 说明，旧壳不在安装产物与正常启动路径上。
+
 Skylight 是独立设备工作台：桌面壳（Electron）+ 主机（Node）+ 内置 MCP 服务器。直接安装运行即可，不依赖其他宿主，也不需要作为插件安装。
 
 ### 前置条件

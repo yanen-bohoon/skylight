@@ -20,7 +20,7 @@ import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { resolveSshDataDirectory } from '../host/ssh-storage.js';
-import { createWindowShow } from '../shell/main.mjs';
+import { createWindowShow } from './window-show.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
 import { migrateLauncherPrefs, migrateStorageRoot } from './migrate.mjs';

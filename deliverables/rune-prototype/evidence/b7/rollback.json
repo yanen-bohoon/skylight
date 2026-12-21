@@ -1,0 +1,24 @@
+{
+    "install":  {
+                    "ok":  true,
+                    "target":  "D:\\rune-b7-install\\明窗 回滚验证",
+                    "version":  "0.4.0",
+                    "backup":  "D:\\rune-b7-install\\明窗 回滚验证.rune-backup-20261221-140146",
+                    "shortcuts":  [
+
+                                  ],
+                    "files":  1041,
+                    "manifest":  "D:\\rune-b7-install\\明窗 回滚验证\\install-manifest.json"
+                },
+    "rollback":  {
+                     "ok":  true,
+                     "target":  "D:\\rune-b7-install\\明窗 回滚验证",
+                     "restoredFrom":  "D:\\rune-b7-install\\明窗 回滚验证.rune-backup-20261221-140146",
+                     "restored":  true,
+                     "shortcutsRemoved":  [
+
+                                          ]
+                 },
+    "restored":  true,
+    "backupGone":  true
+}

@@ -1,0 +1,24 @@
+date=2026-12-21T06:03:28+00:00
+branch=rune-recon
+head=bb6937e49d97db2d5252e2fcf6fe67a84c5a0430
+main=1ba8fb3be189ea60d3a052e69426b4aa89f9dbbf
+mergeBase=1ba8fb3be189ea60d3a052e69426b4aa89f9dbbf
+mergeCommit=bb6937e (main 1ba8fb3 -> rune-recon)
+cargo=cargo 1.100.1 (3acc79c0c 2026-11-05)
+nodeWindows=v24.15.0
+nodeLinux=v24.15.0
+targetDir=D:\rune-target
+packageRoot=D:\rune-b7-release\明窗 0.4.0 正式包
+installRoot=D:\rune-b7-install (cleaned after evidence)
+powershell=5.1.19041.7291
+worktreeStatus:
+ M app/main.mjs
+ M package-lock.json
+ M package.json
+ M shell/main.mjs
+ M test/manifest.test.mjs
+?? app/window-show.mjs
+?? deliverables/rune-prototype/evidence/b7/
+?? deliverables/rune-prototype/scripts/b7-build-release.ps1
+?? deliverables/rune-prototype/scripts/b7-e2e.ps1
+?? deliverables/rune-prototype/scripts/b7-package/

@@ -1,0 +1,14 @@
+B7 boundary (2026-12-21)
+
+- Did not install over or modify the machine's existing Skylight installation.
+  All install/uninstall/rollback runs used D:\rune-b7-install and D:\rune-b7-quick,
+  and those test directories were removed afterwards.
+- Did not push; did not merge --ff-only or merge into main; did not create worktrees.
+- Did not touch real hardware, serial ports, SSH targets, or OpenOCD. The Hosts
+  started by the E2E had no sessions and performed no serial/SSH action.
+- Rune was built only with --target-dir D:\rune-target. The formal package was
+  assembled under D:\rune-b7-release.
+- Did not modify other workspaces or branches (devicebar-electron / debug-d0).
+- Evidence is branch-only per the report's §6.6 merge list; it is not intended
+  to be merged into main.
+- The existing Electron userData (%APPDATA%\Skylight) was not opened or modified.
