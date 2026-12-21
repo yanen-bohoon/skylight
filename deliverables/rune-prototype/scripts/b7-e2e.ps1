@@ -306,7 +306,10 @@ try {
   $env:SKYLIGHT_HOME = $homeStart
   $startOut = Join-Path $work 'start-rune.out.log'
   $startErr = Join-Path $work 'start-rune.err.log'
-  $runeStart = Start-Process -FilePath (Join-Path $installA $exeName) -PassThru -RedirectStandardOutput $startOut -RedirectStandardError $startErr
+  # R3 50：关窗走 P6 确认 -> 退出中 -> P12；CloseMainWindow 后由窗口脚本点「退出主机」再点 P12「退出」。
+  $startupScript = Join-Path $work 'b7-startup-shutdown.json'
+  Write-Text $startupScript '[{"t":30.0,"type":"tap","key":"shutdown-quit"},{"t":38.0,"type":"tap","key":"shutdown-p12-exit"}]'
+  $runeStart = Start-Process -FilePath (Join-Path $installA $exeName) -ArgumentList ('--window-script "' + $startupScript + '"') -PassThru -RedirectStandardOutput $startOut -RedirectStandardError $startErr
   $disc = Wait-Discovery $homeStart 40
   if ($null -eq $disc) { throw 'A: Rune did not spawn a Host' }
   $facts = Host-Facts ([int]$disc.Data.pid)
@@ -323,7 +326,7 @@ try {
     [ordered]@{ pid = [int]$_.ProcessId; exe = [string]$_.ExecutablePath; commandLine = [string]$_.CommandLine }
   })
   $childIsNode = @($children | Where-Object { $_.ExecutablePath -and (Norm ([string]$_.ExecutablePath)) -eq (Norm $bundledNode) }).Count -ge 1
-  $closeStart = Stop-Rune $runeStart 25
+  $closeStart = Stop-Rune $runeStart 60
   $hostExited = $false
   for ($i = 0; $i -lt 150; $i++) {
     if ($null -eq (Get-Process -Id ([int]$disc.Data.pid) -ErrorAction SilentlyContinue)) { $hostExited = $true; break }
@@ -488,7 +491,7 @@ out.native.wsServer = typeof ws.Server === 'function';
   Save-Json (Join-Path $EvidenceOut 'existing-data-before.json') $hashesBefore
 
   $historyScript = Join-Path $work 'b7-history.json'
-  Write-Text $historyScript '[{"t":3.0,"type":"tap","key":"tree-history","wait_s":2.5},{"t":6.0,"type":"tap","key":"history-session-seed-history","wait_s":2.0}]'
+  Write-Text $historyScript '[{"t":3.0,"type":"tap","key":"tree-history","wait_s":2.5},{"t":6.0,"type":"tap","key":"history-session-seed-history","wait_s":2.0},{"t":30.0,"type":"tap","key":"shutdown-quit"},{"t":38.0,"type":"tap","key":"shutdown-p12-exit"}]'
   $env:SKYLIGHT_HOME = $homeHistory
   $historyOut = Join-Path $work 'history-rune.out.log'
   $historyErr = Join-Path $work 'history-rune.err.log'
@@ -505,7 +508,7 @@ out.native.wsServer = typeof ws.Server === 'function';
   Check $seededProfile 'existing SSH profile is listed from the unchanged storage root'
   Check ($null -ne $historyShot -and $historyShot.ok) 'Rune history screenshot captured'
   Save-Json (Join-Path $EvidenceOut 'history-rpc.json') ([ordered]@{ logsSessions = $logsAnswer; sshProfiles = $profilesAnswer })
-  $closeHistory = Stop-Rune $runeHistory 25
+  $closeHistory = Stop-Rune $runeHistory 60
   $historyHostExited = $false
   for ($i = 0; $i -lt 150; $i++) {
     if ($null -eq (Get-Process -Id ([int]$discHistory.Data.pid) -ErrorAction SilentlyContinue)) { $historyHostExited = $true; break }

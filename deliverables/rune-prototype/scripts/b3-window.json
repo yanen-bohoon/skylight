@@ -1,107 +1,119 @@
 [
-  {
-    "t": 2.2,
-    "type": "tap",
-    "key": "new-session",
-    "wait_s": 3
-  },
-  {
-    "t": 2.75,
-    "type": "tap",
-    "key": "serial-path",
-    "wait_s": 3
-  },
-  {
-    "t": 3.3000000000000003,
-    "type": "paste",
-    "text": "FAKE-RX"
-  },
-  {
-    "t": 3.8500000000000005,
-    "type": "tap",
-    "key": "serial-open",
-    "wait_s": 3
-  },
-  {
-    "t": 4.15,
-    "type": "tap",
-    "key": "tab-T",
-    "wait_s": 3
-  },
-  {
-    "t": 4.4,
-    "type": "tap",
-    "key": "send-input",
-    "wait_s": 3
-  },
-  {
-    "t": 4.95,
-    "type": "paste",
-    "text": "hello"
-  },
-  {
-    "t": 5.5,
-    "type": "tap",
-    "key": "send-button",
-    "wait_s": 3
-  },
-  {
-    "t": 6.050000000000001,
-    "type": "tap",
-    "key": "send-mode-hex",
-    "wait_s": 3
-  },
-  {
-    "t": 6.6000000000000005,
-    "type": "tap",
-    "key": "send-input",
-    "wait_s": 3
-  },
-  {
-    "t": 7.15,
-    "type": "paste",
-    "text": "41420d0a"
-  },
-  {
-    "t": 7.7,
-    "type": "tap",
-    "key": "send-button",
-    "wait_s": 3
-  },
-  {
-    "t": 8.25,
-    "type": "tap",
-    "key": "serial-read",
-    "wait_s": 3
-  },
-  {
-    "t": 8.8,
-    "type": "tap",
-    "key": "serial-snapshot",
-    "wait_s": 3
-  },
-  {
-    "t": 9.350000000000001,
-    "type": "tap",
-    "key": "serial-wait",
-    "wait_s": 3
-  },
-  {
-    "t": 9.900000000000002,
-    "type": "tap",
-    "key": "serial-toggle",
-    "wait_s": 3
-  },
-  {
-    "t": 10.45,
-    "type": "tap",
-    "key": "serial-size",
-    "wait_s": 3
-  },
-  {
-    "t": 14.0,
-    "type": "tap",
-    "key": "tab-close-T",
-    "wait_s": 3
-  }
+ {
+  "t": 2.2,
+  "type": "tap",
+  "key": "new-session",
+  "wait_s": 3
+ },
+ {
+  "t": 2.6,
+  "type": "tap",
+  "key": "new-session-choice-0",
+  "wait_s": 3
+ },
+ {
+  "t": 3.1,
+  "type": "tap",
+  "key": "new-session-port",
+  "wait_s": 3
+ },
+ {
+  "t": 3.2,
+  "type": "paste",
+  "text": "FAKE-RX"
+ },
+ {
+  "t": 3.9,
+  "type": "tap",
+  "key": "new-session-create",
+  "wait_s": 3
+ },
+ {
+  "t": 4.5,
+  "type": "tap",
+  "key": "tab-T",
+  "wait_s": 3
+ },
+ {
+  "t": 4.8,
+  "type": "tap",
+  "key": "send-input",
+  "wait_s": 3
+ },
+ {
+  "t": 5.3,
+  "type": "paste",
+  "text": "hello"
+ },
+ {
+  "t": 5.8,
+  "type": "tap",
+  "key": "send-button",
+  "wait_s": 3
+ },
+ {
+  "t": 6.3,
+  "type": "tap",
+  "key": "send-mode-hex",
+  "wait_s": 3
+ },
+ {
+  "t": 6.8,
+  "type": "tap",
+  "key": "send-input",
+  "wait_s": 3
+ },
+ {
+  "t": 7.3,
+  "type": "paste",
+  "text": "41420d0a"
+ },
+ {
+  "t": 7.8,
+  "type": "tap",
+  "key": "send-button",
+  "wait_s": 3
+ },
+ {
+  "t": 8.3,
+  "type": "tap",
+  "key": "serial-tools-menu",
+  "wait_s": 3
+ },
+ {
+  "t": 8.8,
+  "type": "tap",
+  "key": "serial-read",
+  "wait_s": 3
+ },
+ {
+  "t": 9.3,
+  "type": "tap",
+  "key": "serial-snapshot",
+  "wait_s": 3
+ },
+ {
+  "t": 9.8,
+  "type": "tap",
+  "key": "serial-wait",
+  "wait_s": 3
+ },
+ {
+  "t": 10.3,
+  "type": "tap",
+  "key": "serial-toggle",
+  "wait_s": 3
+ },
+ {
+  "t": 11.0,
+  "type": "tap",
+  "key": "serial-menu-close",
+  "wait_s": 3
+ },
+ {
+  "t": 14.0,
+  "type": "tap",
+  "key": "tab-close-T",
+  "wait_s": 3
+ }
 ]

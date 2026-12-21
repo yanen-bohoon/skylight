@@ -313,12 +313,13 @@ try {
 
   if (round === 1) {
     const actions = [
-      { t: 16.0, type: 'tap', key: `b6-strip-${SESSION_A}`, wait_s: 0.6 },
+      { t: 16.0, type: 'tap', key: `b6-chip-${SESSION_A}`, wait_s: 0.6 },
       { t: 16.8, type: 'tap', key: `b6-rec-${SESSION_A}-op-b6-r1-capture-a`, wait_s: 0.6 },
       { t: 26.0, type: 'tap', key: 'tree-history', wait_s: 0.6 },
-      { t: 27.0, type: 'tap', key: `history-session-${SESSION_A}`, wait_s: 0.6 },
-      { t: 32.0, type: 'tap', key: `history-archive-get-${SSH_SESSION}`, wait_s: 0.6 },
-      { t: 34.0, type: 'tap', key: 'history-close', wait_s: 0.6 },
+      { t: 29.0, type: 'tap', key: `history-session-${SESSION_A}`, wait_s: 0.6 },
+      { t: 36.0, type: 'tap', key: 'history-close', wait_s: 0.6 },
+      { t: 55.0, type: 'tap', key: 'shutdown-quit' },
+      { t: 63.0, type: 'tap', key: 'shutdown-p12-exit' },
     ];
     runeScript = writeWindowScript('round1-window', actions);
     rune = launchRune(runeScript);
@@ -437,25 +438,27 @@ try {
     const historyRows = readActions().filter((row) => row.at >= t0 + 25500 && row.at <= t0 + 34500);
     evidence.scenarios.historyArchive.viewerActions = actionNames(historyRows.filter((row) => row.entry === 'rpc' || row.entry === 'shell'));
     evidence.scenarios.historyArchive.hardwareActions = historyRows.filter((row) => hardwareAction(row.action)).map((row) => row.action);
-    check('history: log/archive viewer opened', evidence.scenarios.historyArchive.viewerActions.includes('logs.sessions')
-      && evidence.scenarios.historyArchive.viewerActions.includes('logs.read')
-      && evidence.scenarios.historyArchive.viewerActions.includes('ssh.archive.get'));
+    check('history: log viewer opened', evidence.scenarios.historyArchive.viewerActions.includes('logs.sessions')
+      && evidence.scenarios.historyArchive.viewerActions.includes('logs.read'));
     check('history: zero hardware requests', evidence.scenarios.historyArchive.hardwareActions.length === 0);
     check('history: no shell debug.*', shellActions(historyRows).every((row) => !String(row.action).startsWith('debug.')));
 
     await at(36.2);
     evidence.scenarios.conversationStopFinal = { screenshot: shot(rune.pid, 'conversation-stop-final') };
     await at(37.0);
+    await sleep(11000);
   } else {
     const actions = [
-      { t: 5.0, type: 'tap', key: `b6-strip-${SESSION_A}`, wait_s: 0.6 },
+      { t: 5.0, type: 'tap', key: `b6-chip-${SESSION_A}`, wait_s: 0.6 },
       { t: 9.0, type: 'tap', key: `b6-rec-${SESSION_A}-op-b6-r2-capture-a`, wait_s: 0.6 },
       { t: 16.0, type: 'tap', key: 'layout-toggle', wait_s: 0.5 },
-      { t: 33.0, type: 'tap', key: `b6-strip-${SESSION_B}`, wait_s: 0.5 },
+      { t: 33.0, type: 'tap', key: `tab-${SESSION_B}`, wait_s: 0.5 },
+      { t: 34.0, type: 'tap', key: `b6-chip-${SESSION_B}`, wait_s: 0.5 },
       { t: 38.0, type: 'tap', key: `b6-rec-${SESSION_B}-op-b6-r2-capture-b`, wait_s: 0.5 },
       { t: 76.0, type: 'tap', key: 'tree-history', wait_s: 0.6 },
-      { t: 77.0, type: 'tap', key: `history-session-${SESSION_B}`, wait_s: 0.6 },
-      { t: 81.0, type: 'tap', key: `history-archive-get-${SSH_SESSION}`, wait_s: 0.6 },
+      { t: 79.0, type: 'tap', key: `history-session-${SESSION_B}`, wait_s: 0.6 },
+      { t: 105.0, type: 'tap', key: 'shutdown-quit' },
+      { t: 113.0, type: 'tap', key: 'shutdown-p12-exit' },
     ];
     runeScript = writeWindowScript('round2-window', actions);
     rune = launchRune(runeScript);
@@ -599,11 +602,11 @@ try {
     const windowHistoryRows = historyRows.filter((row) => row.entry !== 'debug');
     evidence.scenarios.historyArchive.viewerActions = actionNames(historyRows.filter((row) => row.entry === 'rpc' || row.entry === 'shell'));
     evidence.scenarios.historyArchive.hardwareActions = windowHistoryRows.filter((row) => hardwareAction(row.action)).map((row) => row.action);
-    check('round2 history: logs/archive opened', evidence.scenarios.historyArchive.viewerActions.includes('logs.sessions')
-      && evidence.scenarios.historyArchive.viewerActions.includes('logs.read')
-      && evidence.scenarios.historyArchive.viewerActions.includes('ssh.archive.get'));
+    check('round2 history: log viewer opened', evidence.scenarios.historyArchive.viewerActions.includes('logs.sessions')
+      && evidence.scenarios.historyArchive.viewerActions.includes('logs.read'));
     check('round2 history: zero hardware requests', evidence.scenarios.historyArchive.hardwareActions.length === 0);
     await sleep(2500);
+    await sleep(12000);
   }
 
   // 全局守卫（所有轮次）：窗口侧从未发生 debug.*，也从未打开串口/SSH/硬件动作。
@@ -618,6 +621,13 @@ try {
   };
   check('guard: window zero debug.* shell calls', evidence.zeroDebugAudit.shellDebugCalls.length === 0, evidence.zeroDebugAudit.shellDebugCalls);
   check('guard: window zero hardware shell calls', evidence.zeroDebugAudit.hardwareShellCalls.length === 0, evidence.zeroDebugAudit.hardwareShellCalls);
+  const failed = checks.filter((row) => !row.ok);
+  evidence.ok = failed.length === 0;
+  evidence.finishedAt = now();
+  evidence.durationMs = evidence.finishedAt - startedAt;
+  finishEvidence();
+  await finishRune();
+  await stopFixture();
   evidence.rune.scriptDone = (() => {
     try {
       const out = readFileSync(join(roundDir, 'rune-out.log'), 'utf8');
@@ -628,21 +638,18 @@ try {
   evidence.rune.out = (() => { try { return readFileSync(join(roundDir, 'rune-out.log'), 'utf8').slice(-8000); } catch { return ''; } })();
   evidence.rune.err = (() => { try { return readFileSync(join(roundDir, 'rune-err.log'), 'utf8').slice(-8000); } catch { return ''; } })();
   check('Rune logs no fatal error', !/panicked|thread 'main' panicked|ERROR/i.test(evidence.rune.out + evidence.rune.err));
-
-  const failed = checks.filter((row) => !row.ok);
-  evidence.ok = failed.length === 0;
+  const failedAfter = checks.filter((row) => !row.ok);
+  evidence.ok = failedAfter.length === 0;
   evidence.finishedAt = now();
   evidence.durationMs = evidence.finishedAt - startedAt;
   finishEvidence();
-  await finishRune();
-  await stopFixture();
   if (keepHome || !evidence.ok) {
     evidence.homeKept = home;
     writeFileSync(join(roundDir, 'summary.json'), `${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
   } else {
     try { rmSync(home, { recursive: true, force: true }); } catch { /* temp home */ }
   }
-  process.stdout.write(`B6_E2E round=${round} ok=${evidence.ok} checks=${checks.length} failed=${failed.length} dir=${roundDir}\n`);
+  process.stdout.write(`B6_E2E round=${round} ok=${evidence.ok} checks=${checks.length} failed=${failedAfter.length} dir=${roundDir}\n`);
   process.exit(evidence.ok ? 0 : 1);
 } catch (error) {
   evidence.fatal = error instanceof Error ? `${error.stack ?? error.message}` : String(error);

@@ -405,7 +405,7 @@ fn section_header(s: &State, t: &tokens::Tokens) -> El {
                     .color(t.text1)
                     .placeholder("搜索会话", t.text3)
                     .on_edit(|s: &mut State| &mut s.tree_search)
-                    .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                    .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
                         if ev.key == rune::Key::Escape {
                             s.tree_search_open = false;
                             s.tree_search = TextEdit::new("");
@@ -878,7 +878,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
             .border_dash(4.0, 3.0)
             .color(t.text1)
             .on_edit(|s: &mut State| &mut s.host_rename_inline.as_mut().expect("rename").1)
-            .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
                 match ev.key {
                     rune::Key::Enter => {
                         let Some((sid, edit)) = s.host_rename_inline.take() else { return true };
@@ -5317,7 +5317,12 @@ fn new_session_choice(kind: u8, label: &'static str, t: &tokens::Tokens) -> El {
         .role("button")
         .label(label)
         .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-            s.new_session_stage = if kind == 0 { 1 } else { 2 };
+            if kind == 0 {
+                s.new_session_stage = 1;
+            } else {
+                s.ssh.form = true;
+                s.new_session_open = false;
+            }
             s.new_session_error = None;
         })
         .child(if kind == 0 { icons::icon(icons::TERMINAL, 18.0, t.accent) } else { icons::serial_log(18.0, t.accent) })
@@ -6035,7 +6040,7 @@ fn ssh_button(t: &tokens::Tokens, key: &'static str, title: &'static str, f: fn(
 fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
     use ssh::Op;
     let p = &s.ssh;
-    let field = |label: &'static str, edit: &TextEdit, key: &'static str, hint: &'static str| {
+    let field = |label: &'static str, edit: &TextEdit, key: &'static str, hint: &'static str, on_edit: fn(&mut State) -> &mut TextEdit| {
         row()
             .gap(6.0)
             .items_center()
@@ -6050,7 +6055,8 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
                     .radius(6.0)
                     .fill(t.bg3)
                     .color(t.text1)
-                    .placeholder(hint, t.text3),
+                    .placeholder(hint, t.text3)
+                    .on_edit(on_edit),
             )
     };
     // R2 36：旧 cards.js:87-338 侧栏内联 SSH 草稿卡 —— 字段带标签、档案、认证模式。
@@ -6114,9 +6120,9 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
         );
     if p.managed {
         body = body
-            .child(field("主机", &p.host, "ssh-host", "主机").on_edit(|s: &mut State| &mut s.ssh.host))
-            .child(field("用户", &p.user, "ssh-user", "用户").on_edit(|s: &mut State| &mut s.ssh.user))
-            .child(field("端口", &p.port, "ssh-port", "22").on_edit(|s: &mut State| &mut s.ssh.port))
+            .child(field("主机", &p.host, "ssh-host", "主机", |s: &mut State| &mut s.ssh.host))
+            .child(field("用户", &p.user, "ssh-user", "用户", |s: &mut State| &mut s.ssh.user))
+            .child(field("端口", &p.port, "ssh-port", "22", |s: &mut State| &mut s.ssh.port))
             .child(
                 row()
                     .gap(6.0)
@@ -6138,7 +6144,7 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
             );
     } else {
         body = body
-            .child(field("档案", &p.profile, "ssh-profile", "档案 ID").on_edit(|s: &mut State| &mut s.ssh.profile))
+            .child(field("档案", &p.profile, "ssh-profile", "档案 ID", |s: &mut State| &mut s.ssh.profile))
             .child(
                 row()
                     .gap(6.0)

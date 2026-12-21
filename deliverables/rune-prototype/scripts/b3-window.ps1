@@ -1,6 +1,6 @@
-param([int]$Round = 1)
+param([int]$Round = 1, [string]$EvidenceRoot = '')
 $ErrorActionPreference = 'Stop'
-$evidence = Join-Path $PSScriptRoot "..\evidence\b3"
+$evidence = if ([string]::IsNullOrWhiteSpace($EvidenceRoot)) { Join-Path $PSScriptRoot "..\evidence\b3" } else { $EvidenceRoot }
 $out = Join-Path $evidence "round$Round"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $root = "D:\rune-b3\$([guid]::NewGuid())"

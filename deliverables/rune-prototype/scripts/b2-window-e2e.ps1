@@ -58,11 +58,21 @@ $env:SKYLIGHT_INSTANCE = $Instance
 Remove-Item Env:SKYLIGHT_DISCOVERY -ErrorAction SilentlyContinue
 
 $watch = [System.Diagnostics.Stopwatch]::StartNew()
-Note 'launch'
-$p = Start-Process -FilePath $Exe -ArgumentList @('--window-script', $ScriptPath) -PassThru -RedirectStandardOutput (Join-Path $OutDir 'rune-out.log') -RedirectStandardError (Join-Path $OutDir 'rune-err.log')
-Note ('pid=' + $p.Id)
 $shots = @()
 $sorted = @($ShotMs.Split(',') | ForEach-Object { [int]$_.Trim() } | Sort-Object)
+# R3 50: after CloseMainWindow the window shows P6 confirm -> host stop progress -> P12.
+# Append two shutdown taps to a copy of the action script (absolute times from first frame).
+$lastShotMs = ($sorted | Measure-Object -Maximum).Maximum
+$exitScript = Join-Path $OutDir 'b2-window-exit.json'
+$srcEvents = (Get-Content -LiteralPath $ScriptPath -Raw -Encoding UTF8).Trim()
+if (-not $srcEvents.EndsWith(']')) { throw 'unexpected window script JSON' }
+$quitAt = [Math]::Round($lastShotMs / 1000.0 + 3.0, 2)
+$exitAt = [Math]::Round($lastShotMs / 1000.0 + 11.0, 2)
+$exitScriptText = $srcEvents.Substring(0, $srcEvents.Length - 1).TrimEnd() + ',{"t":' + $quitAt + ',"type":"tap","key":"shutdown-quit"},{"t":' + $exitAt + ',"type":"tap","key":"shutdown-p12-exit"}]'
+[IO.File]::WriteAllText($exitScript, $exitScriptText, (New-Object System.Text.UTF8Encoding -ArgumentList $false))
+Note 'launch'
+$p = Start-Process -FilePath $Exe -ArgumentList @('--window-script', $exitScript) -PassThru -RedirectStandardOutput (Join-Path $OutDir 'rune-out.log') -RedirectStandardError (Join-Path $OutDir 'rune-err.log')
+Note ('pid=' + $p.Id)
 foreach ($ms in $sorted) {
   $wait = $ms - $watch.ElapsedMilliseconds
   Note ('shot schedule ms=' + $ms + ' wait=' + $wait)
