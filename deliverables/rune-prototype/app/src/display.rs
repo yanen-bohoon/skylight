@@ -7,7 +7,7 @@ use crate::host_adapter::{
     host_submit_rename, host_subscribed_to, host_toggle_split,
 };
 use crate::log_model::{
-    format_hex_bytes, format_rate, match_ranges, truncate_tab_name, with_commas,
+    format_hex_bytes, format_rate, match_ranges, truncate_tab_name, with_commas, LogSource,
 };
 use std::ops::Range;
 
@@ -708,7 +708,16 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg0)
         .corners([16.0, 0.0, 0.0, 0.0])
         .clip_corners([16.0, 0.0, 0.0, 0.0]);
-    let body=if s.ssh.form {body.child(ssh_form(s,t))}else if s.host_mode && (s.serial.opening || serial::target(s).is_some()) {body.child(serial_tools(s,t))}else{body};
+    let serial_selected = s
+        .host_selected
+        .as_deref()
+        .and_then(|id| host_session(s, id))
+        .is_some_and(|session| session.session_type == "serial");
+    let body=if s.ssh.form {body.child(ssh_form(s,t))}
+        else if s.host_mode && (s.serial.opening || serial::target(s).is_some() || (s.flash.open && serial_selected)) {
+            let body = body.child(serial_tools(s,t));
+            if s.flash.open && serial_selected { body.child(flash_panel(s,t)) } else { body }
+        }else{body};
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
         if s.host_mode {
@@ -724,8 +733,8 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             if let Some(id)=&s.host_split{return page.child(row().grow(1.).min_h(0.).child(terminal).child(split_pane(s,id,t)))}
             return page.child(terminal)
         }
-        if s.flashing {
-            page = page.child(flash_banner(t));
+        if let Some(banner) = flash_banner(s, t) {
+            page = page.child(banner);
         }
         if s.host_mode {
             if let Some(split_id) = s.host_split.clone() {
@@ -978,18 +987,33 @@ fn host_rename_card(s: &State, t: &tokens::Tokens) -> El {
         )
 }
 
-fn flash_banner(t: &tokens::Tokens) -> El {
-    row()
-        .key("flash-banner")
-        .w_full()
-        .h(30.0)
-        .fill(t.warn.alpha(0.12))
-        .border_sides([0.0, 0.0, 0.5, 0.0], Color::srgb(0x7D581B))
-        .pl(9.0)
-        .gap(7.0)
-        .items_center()
-        .child(icons::dot(6.0, t.warn))
-        .child(text("烧录中").font(tokens::UI_12_MED).color(t.warn))
+fn flash_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
+    let (summary, tone) = crate::flash::banner_state(s)?;
+    let (ink, fill, border) = match tone {
+        crate::flash::BannerTone::Warn => (t.warn, t.warn.alpha(0.12), Color::srgb(0x7D581B)),
+        crate::flash::BannerTone::Danger => (t.danger, t.danger.alpha(0.12), t.danger.alpha(0.4)),
+        crate::flash::BannerTone::Muted => (t.text2, t.bg2, t.border1),
+    };
+    Some(
+        row()
+            .key("flash-banner")
+            .w_full()
+            .h(30.0)
+            .fill(fill)
+            .border_sides([0.0, 0.0, 0.5, 0.0], border)
+            .pl(9.0)
+            .pr(8.0)
+            .gap(7.0)
+            .items_center()
+            .child(icons::dot(6.0, ink))
+            .child(
+                text(summary)
+                    .key("flash-banner-text")
+                    .font(tokens::UI_12_MED)
+                    .color(ink)
+                    .truncate(),
+            ),
+    )
 }
 
 fn empty_state(t: &tokens::Tokens) -> El {
@@ -1087,6 +1111,7 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
         let dot = match session {
             Some(session) if session.online() => t.success,
             Some(session) if session.state == "error" => t.danger,
+            Some(session) if session.presence == "suspended" => t.accent,
             Some(session) if session.session_type == "ssh" => t.accent,
             _ => t.warn,
         };
@@ -1164,7 +1189,7 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
 fn fixture_tab(s: &State, t: &tokens::Tokens) -> El {
     let (tab_label, tab_dot) = (
         "BENCH-SIMULATED".to_string(),
-        if s.flashing { t.accent } else { t.success },
+        if crate::flash::flashing_now(s) { t.accent } else { t.success },
     );
     col()
         .key("tab-active")
@@ -1216,7 +1241,7 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
         .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
         .pl(6.0)
         .pr(6.0)
-        .pt(if s.flashing { 1.0 } else { 0.0 })
+        .pt(if crate::flash::flashing_now(s) { 1.0 } else { 0.0 })
         .pb(2.0)
         .gap(3.0)
         .items_center()
@@ -1447,11 +1472,6 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
         .len()
         .min(visible)
         .saturating_sub(s.last_visible.max(s.first_visible));
-    let hidden_below = if s.flashing {
-        s.total_rows().saturating_sub(s.last_visible.max(s.first_visible).min(s.total_rows()))
-    } else {
-        hidden_below
-    };
     let mut area = col().key("log-area").w_full().grow(1.0).min_h(0.0);
     if hidden_above > 0 {
         area = area.child(
@@ -1550,7 +1570,6 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
     let flash_tag_bg = t.success.alpha(0.12);
     let flash_tag_ink = t.success_ink;
     let accent_ink = t.accent_ink;
-    let text1_color = t.text1;
     let agent_color = t.agent;
     let agent_bg = t.agent.alpha(0.09);
     let term = s.search_term().to_string();
@@ -1559,7 +1578,6 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
     let hex_view = s.hex_view;
     let revision = s.log_revision;
     let dark = s.dark;
-    let flashing = s.flashing;
     let copy_texts = s.copy_snapshot();
     col()
         .key("log")
@@ -1604,106 +1622,90 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
                         if i < visible {
                             let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
                             format!("log-{seq}").into()
-                        } else if s.flashing {
-                            if i == visible {
-                                "log-workflow".into()
-                            } else {
-                                format!("log-flash-{}", (i - visible - 1) * 10).into()
-                            }
                         } else {
                             format!("log-extra-{i}").into()
                         }
                     },
                     move |s: &State, i| {
-                        if i < visible {
-                            let identity = s.lines.get(i).map_or(0, |line| line.identity);
-                            let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
-                            return memo(format!("log-row-{seq}"), (identity, hex_view, dark, &term), || {
-                                let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
-                                let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
-                                let display = if hex_view {
-                                    format_hex_bytes(line)
-                                } else {
-                                    line.to_string()
-                                };
-                                let color = if hex_view { accent_ink } else { text_color };
-                                let mut label = text(display)
-                                    .font(tokens::MONO_12)
-                                    .color(color)
-                                    .selectable(true)
-                                    .max_lines(1);
-                                if !hex_view && !term.is_empty() {
-                                    let highlights: Vec<TextHighlight> = match_ranges(line, &term)
-                                        .into_iter()
-                                        .map(|range| {
-                                            TextHighlight::new(range, hit_bg)
-                                                .pad(0.0)
-                                                .radius(2.0)
-                                                .vpad(0.0)
-                                        })
-                                        .collect();
-                                    if !highlights.is_empty() {
-                                        label = label.text_highlights(highlights);
-                                    }
-                                }
-                                row()
-                                    .key(format!("log-row-{seq}"))
-                                    .w_full()
-                                    .h(27.0)
-                                    .pl(10.0)
-                                    .pr(10.0)
-                                    .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
-                                    .items_center()
-                                    .child(label)
-                            });
+                        if i >= visible {
+                            return row().key(format!("log-extra-{i}")).h(0.0);
                         }
-                        if i == visible {
-                            return row()
-                                .key("log-workflow")
+                        let identity = s.lines.get(i).map_or(0, |line| line.identity);
+                        let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
+                        let source = s.lines.get(i).map_or(LogSource::Serial, |line| line.source);
+                        return memo(format!("log-row-{seq}"), (identity, hex_view, dark, &term), || {
+                            let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
+                            let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
+                            let display = if hex_view {
+                                format_hex_bytes(line)
+                            } else {
+                                line.to_string()
+                            };
+                            let color = if hex_view {
+                                accent_ink
+                            } else if source == LogSource::Agent {
+                                agent_color
+                            } else {
+                                text_color
+                            };
+                            let mut label = text(display)
+                                .font(tokens::MONO_12)
+                                .color(color)
+                                .selectable(true)
+                                .max_lines(1);
+                            if !hex_view && !term.is_empty() {
+                                let highlights: Vec<TextHighlight> = match_ranges(line, &term)
+                                    .into_iter()
+                                    .map(|range| {
+                                        TextHighlight::new(range, hit_bg)
+                                            .pad(0.0)
+                                            .radius(2.0)
+                                            .vpad(0.0)
+                                    })
+                                    .collect();
+                                if !highlights.is_empty() {
+                                    label = label.text_highlights(highlights);
+                                }
+                            }
+                            let mut r = row()
+                                .key(format!("log-row-{seq}"))
                                 .w_full()
                                 .h(27.0)
                                 .pl(10.0)
                                 .pr(10.0)
-                                .fill(agent_bg)
                                 .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
                                 .items_center()
-                                .child(
-                                    text("benchmark-simulation started; serial session suspended for esptool.")
-                                        .font(tokens::MONO_12)
-                                        .color(agent_color)
-                                        .selectable(true)
-                                        .max_lines(1),
-                                );
-                        }
-                        let percent = (i - visible - 1) * 10;
-                        row()
-                            .key(format!("log-flash-{percent}"))
-                            .w_full()
-                            .h(27.0)
-                            .pl(10.0)
-                            .pr(10.0)
-                            .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
-                            .items_center()
-                            .gap(5.0)
-                            .child(
-                                row()
-                                    .h(18.0)
-                                    .px(4.0)
-                                    .radius(4.0)
-                                    .fill(flash_tag_bg)
-                                    .center()
-                                    .child(text("烧录").font(tokens::MONO_12_STRONG18).color(flash_tag_ink)),
-                            )
-                            .child(
-                                text(format!("SIMULATED {percent}%"))
-                                    .font(tokens::MONO_12)
-                                    .color(text1_color)
-                                    .selectable(true)
-                                    .max_lines(1),
-                            )
+                                .gap(5.0);
+                            match source {
+                                LogSource::Flash => {
+                                    r = r.child(
+                                        row()
+                                            .h(18.0)
+                                            .px(4.0)
+                                            .radius(4.0)
+                                            .fill(flash_tag_bg)
+                                            .center()
+                                            .child(text("烧录").font(tokens::MONO_12_STRONG18).color(flash_tag_ink)),
+                                    );
+                                }
+                                LogSource::Agent => {
+                                    r = r.fill(agent_bg).child(
+                                        row()
+                                            .h(18.0)
+                                            .px(4.0)
+                                            .radius(4.0)
+                                            .fill(agent_bg)
+                                            .center()
+                                            .child(text("AI").font(tokens::MONO_12_STRONG18).color(agent_color)),
+                                    );
+                                }
+                                _ => {}
+                            }
+                            r.child(label)
+                        });
                     },
                 )
-                .virtual_rows_version((revision, visible, flashing))
+                .virtual_rows_version((revision, visible))
                 .virtual_document_copy(revision, move |range| {
                     let start = range.start();
                     let end = range.end();
@@ -1744,7 +1746,8 @@ fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn send_bar(s: &State, t: &tokens::Tokens) -> El {
-    let readonly = s.flashing || (s.host_mode && serial::target(s).is_none());
+    let flashing = crate::flash::flashing_now(s);
+    let readonly = flashing || (s.host_mode && serial::target(s).is_none());
     let border = if s.send_focused && !readonly { 1.0 } else { 0.5 };
     let border_color = if s.send_focused && !readonly { t.accent } else { t.border4 };
     let send_bg = if readonly {
@@ -1783,7 +1786,7 @@ fn send_bar(s: &State, t: &tokens::Tokens) -> El {
                 .placeholder(s.send_placeholder(), t.text3)
                 .placeholder_font(tokens::UI_12)
                 .read_only(readonly)
-                .opacity(if s.flashing { 0.7 } else { 1.0 })
+                .opacity(if flashing { 0.7 } else { 1.0 })
                 .on_edit(|s: &mut State| &mut s.send).on_submit(|s: &mut State,_|serial::send(s)),
         )
         .child(
@@ -2423,6 +2426,190 @@ fn device_action(label: &'static str, title: &'static str, t: &tokens::Tokens) -
         .child(text(label).font(tokens::UI_11).color(t.text1))
 }
 
+fn flash_button(t: &tokens::Tokens, key: &'static str, title: &'static str, f: fn(&mut State)) -> El {
+    row()
+        .key(key)
+        .h(26.)
+        .px(9.)
+        .radius(7.)
+        .center()
+        .fill(t.bg3)
+        .hover_fill(t.hover)
+        .role("button")
+        .label(title)
+        .on_press(move |s: &mut State, _: &mut rune::Tx| f(s))
+        .child(text(title).font(tokens::UI_12).color(t.text1))
+}
+
+/// B5 烧录面板：计划/校验/确认、取消（安全点）、结果与有界输出摘要。
+/// 进度不合成百分比：只展示 Host 真实会话 presence、日志流里的烧录/工作流来源行计数与结果回包。
+fn flash_panel(s: &State, t: &tokens::Tokens) -> El {
+    let p = &s.flash;
+    let busy = p.busy();
+    let field = |edit: &TextEdit, key: &'static str, hint: &'static str, width: Option<f32>| {
+        let mut input = text_input(edit, tokens::MONO_12)
+            .key(key)
+            .h(26.)
+            .px(6.)
+            .pt(4.)
+            .radius(6.)
+            .fill(t.bg3)
+            .color(t.text1)
+            .placeholder(hint, t.text3);
+        if let Some(w) = width {
+            input = input.w(w);
+        } else {
+            input = input.grow(1.0);
+        }
+        input
+    };
+    let form = row()
+        .key("flash-form")
+        .w_full()
+        .items_center()
+        .gap(6.)
+        .child(text("烧录").font(tokens::UI_12_MED).color(t.text1))
+        .child(
+            field(&p.firmware, "flash-firmware", "固件路径（如 firmware/ok.bin）", None).on_edit(
+                |s: &mut State| {
+                    s.flash.invalidate_plan();
+                    &mut s.flash.firmware
+                },
+            ),
+        )
+        .child(
+            field(&p.offset, "flash-offset", "偏移 0x10000", Some(110.)).on_edit(|s: &mut State| {
+                s.flash.invalidate_plan();
+                &mut s.flash.offset
+            }),
+        )
+        .child(
+            field(&p.chip, "flash-chip", "期望芯片（可选）", Some(120.)).on_edit(|s: &mut State| {
+                s.flash.invalidate_plan();
+                &mut s.flash.chip
+            }),
+        )
+        .child(
+            field(&p.baud, "flash-baud", "波特率", Some(78.)).on_edit(|s: &mut State| {
+                s.flash.invalidate_plan();
+                &mut s.flash.baud
+            }),
+        )
+        .child(
+            row()
+                .key("flash-verify")
+                .h(26.)
+                .px(6.)
+                .gap(4.)
+                .radius(6.)
+                .items_center()
+                .hover_fill(t.hover)
+                .role("checkbox")
+                .label("校验")
+                .on_press(|s: &mut State, _: &mut rune::Tx| crate::flash::toggle_verify(s))
+                .child(checkbox(p.verify, 14.0, t))
+                .child(text("校验").font(tokens::UI_12).color(t.text1)),
+        );
+    let can_cancel = busy && p.in_flight_action() == Some("flash") && !p.cancel_requested();
+    let actions = row()
+        .key("flash-actions")
+        .w_full()
+        .items_center()
+        .gap(6.)
+        .child(flash_button(t, "flash-plan", "生成计划", crate::flash::plan).disabled(busy))
+        .child(
+            flash_button(t, "flash-start", "确认烧录", crate::flash::start)
+                .disabled(busy || !p.plan_matches()),
+        )
+        .child(flash_button(t, "flash-cancel", "取消烧录", crate::flash::cancel).disabled(!can_cancel))
+        .child(
+            text(crate::flash::status_line(s))
+                .key("flash-status")
+                .font(tokens::UI_12)
+                .color(t.text2)
+                .truncate(),
+        );
+    let mut panel = col()
+        .key("flash-panel")
+        .w_full()
+        .fill(t.bg1)
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+        .px(10.)
+        .pt(6.)
+        .pb(7.)
+        .gap(4.)
+        .child(form)
+        .child(actions);
+    if !p.note.is_empty() {
+        panel = panel.child(
+            row()
+                .key("flash-note-row")
+                .w_full()
+                .h(18.0)
+                .items_center()
+                .child(
+                    text(p.note.clone())
+                        .key("flash-note")
+                        .font(tokens::UI_12)
+                        .color(t.warn_ink)
+                        .max_lines(1),
+                ),
+        );
+    }
+    if let Some(plan) = &p.plan {
+        if p.plan_matches() {
+            for (i, line) in crate::flash::plan_lines(plan).into_iter().enumerate() {
+                panel = panel.child(
+                    row()
+                        .key(format!("flash-plan-row-{i}"))
+                        .w_full()
+                        .h(18.0)
+                        .items_center()
+                        .child(
+                            text(line)
+                                .key(format!("flash-plan-line-{i}"))
+                                .font(tokens::MONO_11)
+                                .color(t.text2)
+                                .selectable(true)
+                                .max_lines(1),
+                        ),
+                );
+            }
+        }
+    }
+    if let Some(outcome) = &p.outcome {
+        let color = if outcome.ok {
+            if outcome.cancel_not_honored {
+                t.warn_ink
+            } else {
+                t.success_ink
+            }
+        } else if outcome.cancelled {
+            t.warn_ink
+        } else {
+            t.danger
+        };
+        for (i, line) in crate::flash::result_lines(outcome).into_iter().enumerate() {
+            panel = panel.child(
+                row()
+                    .key(format!("flash-result-row-{i}"))
+                    .w_full()
+                    .h(18.0)
+                    .items_center()
+                    .child(
+                        text(line)
+                            .key(format!("flash-result-line-{i}"))
+                            .font(tokens::MONO_11)
+                            .color(color)
+                            .selectable(true)
+                            .max_lines(1),
+                    ),
+            );
+        }
+    }
+    panel
+}
+
 fn serial_tools(s: &State, t: &tokens::Tokens) -> El {
     use serial::Op;
     let bar = row()
@@ -2492,7 +2679,16 @@ fn serial_tools(s: &State, t: &tokens::Tokens) -> El {
         }))
         .child(button("serial-wait", "等待状态", |s| {
             serial::request(s, Op::Wait)
-        }));
+        }))
+        .child(button(
+            "serial-flash",
+            if s.flash.open {
+                "收起烧录"
+            } else {
+                "烧录"
+            },
+            crate::flash::toggle,
+        ));
     if s.serial.vt.is_some() {
         bar = bar.child(button("serial-size", "切换尺寸", |s| {
             let screen = s.serial.parser.screen_mut();

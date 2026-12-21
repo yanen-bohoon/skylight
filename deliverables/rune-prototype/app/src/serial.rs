@@ -58,7 +58,7 @@ impl Default for Panel {
 pub fn target(s: &State) -> Option<String> {
     let id = s.host_selected.as_ref()?;
     let session = host_session(s, id)?;
-    (s.host_mode && !s.flashing && session.session_type == "serial" && session.online())
+    (s.host_mode && session.session_type == "serial" && session.online())
         .then(|| id.clone())
 }
 fn enqueue(s: &mut State, id: String, op: Op) -> bool {

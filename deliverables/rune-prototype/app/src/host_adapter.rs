@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
 
 use crate::host_lifecycle::{self, HostControl};
-use crate::host_source::{self, HostCommand, HostEvent, LogStatus, SessionInfo};
-use crate::log_model::LogLine;
+use crate::host_source::{self, HostCommand, HostEvent, LogEntry, LogStatus, SessionInfo};
+use crate::log_model::{LogLine, LogSource};
 use crate::{HOST_EVENT_QUEUE, MAX_LINES, SessionBuffer, State};
 
 pub(crate) fn setup_host(s: &mut State, waker: Waker) {
@@ -322,6 +322,7 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
         }
     }
     normalize_split(s);
+    crate::flash::sync(s);
 }
 
 fn event_generation_ok(s: &State, session_id: &str, generation: u64) -> bool {
@@ -334,29 +335,33 @@ fn apply_buffer_log_state(s: &mut State, id: &str, connection: u64, status: LogS
     buffer.host_status = status;
 }
 
-fn apply_buffer_log_reset(s: &mut State, id: &str, connection: u64, lines: Vec<(u64, String)>) {
+fn log_line_of(entry: LogEntry) -> LogLine {
+    LogLine::with_source(entry.seq, entry.text, LogSource::from_host(&entry.source))
+}
+
+fn apply_buffer_log_reset(s: &mut State, id: &str, connection: u64, lines: Vec<LogEntry>) {
     let buffer = s.host_buffers.entry(id.to_string()).or_default();
     buffer.host_connection = connection;
-    let next_seq = lines.iter().fold(1u64, |acc, (seq, _)| acc.max(seq.saturating_add(1)));
+    let next_seq = lines.iter().fold(1u64, |acc, entry| acc.max(entry.seq.saturating_add(1)));
     let trimmed = lines.len().saturating_sub(MAX_LINES);
     buffer.host_dropped_lines += trimmed as u64;
     buffer.lines = lines
         .into_iter()
         .skip(trimmed)
-        .map(|(seq, text)| LogLine::new(seq, text))
+        .map(log_line_of)
         .collect();
     buffer.next_seq = next_seq;
     buffer.pending_count = if buffer.paused { buffer.lines.len() } else { 0 };
     s.log_revision = s.log_revision.wrapping_add(1);
 }
 
-fn apply_buffer_log_append(s: &mut State, id: &str, connection: u64, lines: Vec<(u64, String)>) {
+fn apply_buffer_log_append(s: &mut State, id: &str, connection: u64, lines: Vec<LogEntry>) {
     let buffer = s.host_buffers.entry(id.to_string()).or_default();
     buffer.host_connection = connection;
     let added = lines.len();
-    for (seq, text) in lines {
-        buffer.next_seq = buffer.next_seq.max(seq.saturating_add(1));
-        buffer.lines.push_back(LogLine::new(seq, text));
+    for entry in lines {
+        buffer.next_seq = buffer.next_seq.max(entry.seq.saturating_add(1));
+        buffer.lines.push_back(log_line_of(entry));
     }
     if buffer.lines.len() > MAX_LINES {
         let excess = buffer.lines.len() - MAX_LINES;
@@ -391,7 +396,7 @@ fn apply_log_state(s: &mut State, session_id: &str, generation: u64, connection:
     }
 }
 
-fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection: u64, lines: Vec<(u64, String)>) {
+fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection: u64, lines: Vec<LogEntry>) {
     if !event_generation_ok(s, session_id, generation) || connection == 0 {
         s.host_stale_discarded += 1;
         return;
@@ -402,13 +407,13 @@ fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection:
             return;
         }
         s.host_connection = connection;
-        let next_seq = lines.iter().fold(1u64, |acc, (seq, _)| acc.max(seq.saturating_add(1)));
+        let next_seq = lines.iter().fold(1u64, |acc, entry| acc.max(entry.seq.saturating_add(1)));
         let trimmed = lines.len().saturating_sub(MAX_LINES);
         s.host_dropped_lines += trimmed as u64;
         s.lines = lines
             .into_iter()
             .skip(trimmed)
-            .map(|(seq, text)| LogLine::new(seq, text))
+            .map(log_line_of)
             .collect();
         s.next_seq = next_seq;
         s.pending_count = if s.paused { s.lines.len() } else { 0 };
@@ -432,7 +437,7 @@ fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection:
     }
 }
 
-fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection: u64, lines: Vec<(u64, String)>) {
+fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection: u64, lines: Vec<LogEntry>) {
     if !event_generation_ok(s, session_id, generation) || connection == 0 {
         s.host_stale_discarded += 1;
         return;
@@ -444,9 +449,9 @@ fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection
         }
         s.host_connection = connection;
         let added = lines.len();
-        for (seq, text) in lines {
-            s.next_seq = s.next_seq.max(seq.saturating_add(1));
-            s.lines.push_back(LogLine::new(seq, text));
+        for entry in lines {
+            s.next_seq = s.next_seq.max(entry.seq.saturating_add(1));
+            s.lines.push_back(log_line_of(entry));
         }
         if s.lines.len() > MAX_LINES {
             let excess = s.lines.len() - MAX_LINES;
@@ -548,6 +553,9 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         }
         HostEvent::LogAppend { session_id, generation, connection, lines } => {
             apply_log_append(s, &session_id, generation, connection, lines);
+        }
+        HostEvent::Flash { request_id, outcome } => {
+            crate::flash::receive(s, request_id, outcome);
         }
         HostEvent::Error(message) => {
             s.host_error = Some(message);

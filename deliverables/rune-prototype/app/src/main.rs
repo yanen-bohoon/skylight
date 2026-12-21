@@ -11,6 +11,7 @@
 //! - 本文件：共享状态定义、场景夹具、轮询循环、可选的 R3 帧日志与测试。
 
 mod display;
+mod flash;
 mod serial;
 mod ssh;
 mod host_adapter;
@@ -84,7 +85,9 @@ struct State {
     settings_open: bool,
     new_session_open: bool,
     drawer_open: bool,
-    flashing: bool,
+    /// 夹具场景 `--scene flashing` 的视觉标记；Host 模式的烧录中状态来自会话投影 presence。
+    fixture_flashing: bool,
+    flash: flash::Panel,
     rx_bps: u32,
     appearance_choice: usize,
     scope_choice: usize,
@@ -240,7 +243,8 @@ impl Default for State {
             settings_open: false,
             new_session_open: false,
             drawer_open: false,
-            flashing: false,
+            fixture_flashing: false,
+            flash: flash::Panel::default(),
             rx_bps: 0,
             appearance_choice: 1,
             scope_choice: 0,
@@ -364,18 +368,33 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.live = false;
     }),
     ("flashing", |s| {
+        // B5：夹具场景走与 Host 相同的行模型（source=agent/flash），不再追加合成进度行。
         s.scene = Scene::Flashing;
         s.dark = true;
         s.selected = true;
         s.tab_open = true;
-        s.flashing = true;
+        s.fixture_flashing = true;
         s.rx_bps = 78;
         s.live = false;
         s.auto_scroll = true;
         s.pin_bottom = true;
         s.pending_bottom = true;
+        let mut seq = s.next_seq;
+        for (text, source) in [
+            ("Flash plan ready: C:\\rune-fixture\\app.bin (65536 bytes, SHA-256 fixture) to COM20 at 0x10000 with esp32s3.", LogSource::Agent),
+            ("flash started; serial session suspended for esptool.", LogSource::Agent),
+            ("esptool.py v4.7.0", LogSource::Flash),
+            ("Connecting....", LogSource::Flash),
+            ("Chip is ESP32-S3 (revision v0.2)", LogSource::Flash),
+            ("Writing at 0x00010000... (25 %)", LogSource::Flash),
+            ("Writing at 0x00010000... (50 %)", LogSource::Flash),
+        ] {
+            s.lines.push_back(LogLine::with_source(seq, text.to_string(), source));
+            seq += 1;
+        }
+        s.next_seq = seq;
         s.first_visible = 983;
-        s.last_visible = 1003;
+        s.last_visible = s.lines.len();
         s.thumb_top = 524.0;
         s.send_focused = false;
     }),
@@ -450,6 +469,7 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     }
     ssh::sync(s);
     serial::sync_draft(s);
+    flash::sync(s);
     serial::poll(s,now,tx);
     if more_host_events {
         tx.wake_at(now + 1.0 / 60.0);
@@ -788,6 +808,18 @@ mod tests {
         );
     }
 
+    fn log_entries(lines: Vec<(u64, String)>) -> Vec<host_source::LogEntry> {
+        lines
+            .into_iter()
+            .map(|(seq, text)| host_source::LogEntry {
+                seq,
+                text,
+                source: String::new(),
+                kind: String::new(),
+            })
+            .collect()
+    }
+
     fn log_reset(
         s: &mut State,
         id: &str,
@@ -801,7 +833,7 @@ mod tests {
                 session_id: id.to_string(),
                 generation,
                 connection,
-                lines,
+                lines: log_entries(lines),
             },
         );
     }
@@ -819,7 +851,7 @@ mod tests {
                 session_id: id.to_string(),
                 generation,
                 connection,
-                lines,
+                lines: log_entries(lines),
             },
         );
     }
@@ -1224,13 +1256,29 @@ mod tests {
     }
 
     #[test]
+    fn flashing_scene_is_real_data_driven_without_synthetic_rows() {
+        let mut s = State::default();
+        // 夹具场景路径：正常启动默认是 Host 模式，`--scene flashing` 会走 host_mode=false。
+        s.host_mode = false;
+        let scene = SCENES.iter().find(|(name, _)| *name == "flashing").expect("flashing scene").1;
+        scene(&mut s);
+        assert!(s.fixture_flashing);
+        assert!(crate::flash::flashing_now(&s));
+        assert_eq!(s.total_rows(), s.visible_count(), "烧录场景不追加合成进度行");
+        assert!(s.lines.iter().any(|line| line.source == crate::log_model::LogSource::Flash));
+        assert!(s.lines.iter().any(|line| line.source == crate::log_model::LogSource::Agent));
+        assert!(s.lines.iter().all(|line| !line.text.contains("SIMULATED")));
+        assert_eq!(s.flash_line_count(), 5);
+    }
+
+    #[test]
     fn copy_payload_joins_lines_without_ui_chrome() {
         let mut s = State::default();
         s.lines = vec![
             LogLine::new(1, "line one".into()),
             LogLine::new(2, "line two".into()),
         ].into();
-        s.flashing = false;
+        s.fixture_flashing = false;
         assert_eq!(s.copy_payload(), "line one\nline two");
         s.paused = true;
         s.pending_count = 1;

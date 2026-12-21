@@ -15,12 +15,15 @@
 3. 本轮**没有改动生产启动/分发入口与打包**：Electron 仍是默认构建/分发前端，Rune 仍在 `deliverables/`；
    但 B1 已让 Rune 以正常入口（无 `SKYLIGHT_SOURCE`/无 `--scene`）自行拉起/接管真实 Host 并干净关闭。
    入口切换与打包仍归 B7（门禁 B1–B6 完成 + Owner 授权）。
-4. **B0、B1、B2 已完成并提交**：B0 为基线证据/差距清单/计划；B1 为生产 Host 生命周期 + 随包官方 Node LTS
+4. **B0–B5 已完成并提交**：B0 为基线证据/差距清单/计划；B1 为生产 Host 生命周期 + 随包官方 Node LTS
    运行时适配（§6.1、§6.5）。B1 验证含：隔离发布目录、PATH 无系统 Node、中文与空格路径、Host 单实例与重连、
    MCP stdio（initialize/tools/list/serial_status）、CLI `status`、原生模块 ABI（serialport/koffi/ssh2）、
    缺运行时明确报错。B2 为多会话模型/标签/分栏/切换/恢复（§3 B2、§6.1）：隔离假 Host 下真实 Rune 窗口
    3 会话（2 串口 + 1 SSH）项目分组、独立日志缓冲、分栏、改名/重试/关闭、重启恢复；`cargo test` 47/47、
-   编码+架构守卫 37/37。B3 串口与 VT 验证进度见 §6，B4 SSH 已完成隔离验证，下一批为 B5。
+   编码+架构守卫 37/37。B3 串口与 VT、B4 SSH、B5 烧录均已完成隔离验证（§6.1）：B5 接入 `serial.flash`
+   计划/确认、日志来源标记（烧录/AI）与有界输出、窗口挂起/恢复、安全点取消与严格/间歇设备丢失呈现，
+   `flashing` 场景改为真实数据驱动；`cargo test` 62/62、构建通过、编码+架构守卫 37/37。下一批为 B6
+   （Debug 只读 + 历史，门禁 `devicebar-electron` v1.3 契约冻结）。
 5. 最终替代验收**必须在含 `devicebar-electron` v1.3 只读投影冻结的新树上复核**；B6 已并入专家要求
    （四场景、跨 16 条窗口级验证、归档引用语义、隔离 Host + 模拟探针、不得用 Electron 通过代替 Rune 验收，§3 B6/§4）。
    另按专家/协调者仓库瘦身口径，§6.6 列出拟随合入/不随合入清单：原始 evidence 与批量截图原图不随合入进 main，
@@ -232,12 +235,17 @@ main 基线在同一工作区临时 checkout 到 `73120cf4` 测得（不建 work
 - 验收：本机 SSH 测试替身/回环（不接真实远端），覆盖守卫/黑名单/失败码/中断/尺寸；不产生真实网络
   设备请求。规模：XL（依赖 B3 终端内核）。
 
-### B5 烧录
+### B5（已完成，2026-12-21）烧录
 
 - 范围：`serial.flash` 入口（计划/校验/确认）、进度事件、烧录日志与有界输出、烧录窗口挂起/恢复、
   设备丢失语义；`flashing` 场景改为真实数据驱动。
 - 验收：模拟烧录传输（无真实 OpenOCD/设备）覆盖进度/取消/失败/有界输出；日志来源标记。
   规模：L。
+- 验证（2026-12-21）：`app/src/flash.rs` + `host_source.rs` 唯一 `flash_rpc`（带 `x-skylight-operation-id`）
+  接入 `serial.flash`（原始工具信封，不包 `value`）；日志行保留 `source`（烧录/AI）与 `kind`；两轮真实窗口 +
+  内存假烧录传输覆盖计划/确认、失败、严格/间歇设备丢失、安全点取消与写入中取消未生效、8 KiB 尾部截断与
+  队列溢出；`flashing` 场景改为带来源行驱动、无合成进度行。`cargo test` 62/62、构建通过、守卫 37/37；
+  证据 `evidence/b5/README.md`。
 
 ### B6 Debug 只读观测 + 历史回看
 
@@ -348,23 +356,49 @@ B7（B1–B6 完成 + Owner 授权）──► B8
   - 档案连接和首次托管安装交给 Host。密码控件掩码，提交清空，诊断仅显示失败码及本地说明。ssh-failure.js 五码均有单测。
   - cargo test 52/52、构建通过、编码与架构 37/37。两轮真实窗口 + 本机假 Host/内存 PTY 见 `evidence/b4/README.md`。复用正式仲裁器与守卫，覆盖人工抢占、排队撤销、A10 与自定义黑名单、主机密钥失败、中断和尺寸。
   - 未验真实远端、主机密钥比对与密钥安装、生产 Host 完整鉴权链、全部 xterm 扩展和真实断网重连。档案/密钥变更/守卫提供默认项目或全局只读摘要，不修改策略。
+- **B5**：新增 `app/src/flash.rs`（计划/确认/取消与结果状态机、参数只发契约字段、8 KiB 回包尾部与截断说明、
+  失败码中文标签、严格/间歇设备丢失呈现）；`host_source.rs` 白名单新增 `serial.flash`，唯一调用点 `flash_rpc`
+  走独立单槽线程、原始 `{ok,...}` 信封、`x-skylight-operation-id`、取消=断开 `/rpc` 后同请求号重放；日志流
+  保留 Host 行 `source`/`kind`。`log_model.rs` 的 `LogLine` 携带来源，删除旧合成进度行；`display.rs` 日志
+  按来源显示“烧录”/“AI”标记，新增烧录面板、挂起/设备丢失横幅与只读发送栏；`main.rs` 的 `flashing` 夹具场景
+  改为带来源的真实行模型。假 Host 新增 `--flash-fixture`（`b5-flash-fixture.mjs`，纯内存模拟，无子进程/
+  串口/OpenOCD）；`b2-fake-host.mjs` 日志帧支持 `{text,source,kind}`；`b2-window-e2e.ps1` 将 Rune
+  stdout/stderr 落到 `rune-out.log`/`rune-err.log` 以核对脚本完整回放。
+  - 验证：cargo test 62/62、cargo build 通过、编码与架构守卫 37/37。两轮真实窗口 + 内存假烧录传输见
+    `evidence/b5/README.md`：第一轮严格会话 A（带 expectedChip 探针）覆盖计划/成功、`flash/write-failed`、
+    `flash/device-lost`→`error/offline`→`sessions.retry` 恢复、安全点取消 `session/aborted`+同请求号重放、
+    huge.bin 截断（省略 58797 字符）与队列溢出；第二轮间歇会话 B（直接写入）覆盖 `flash/firmware-missing`、
+    成功、写入阶段取消未生效（`cancelRequested:true` 且 `outcome:ok`）、截断与 `flash/device-lost`→
+    `open/offline`（waiting-device）。两轮 `actions.log` 仅 `host.status`/`sessions.list`/`sessions.activate`/
+    `sessions.retry`/`serial.flash`，无 `serial.open/write`、SSH 或策略写入。
+  - 契约缺口（只记录、未改 Host）：无结构化进度事件/百分比（进度=来源日志行+presence+结果）；取消不是动作
+    （断开+重放，finish 策略写入中不中断）；回包不包 `value`；会话投影不含 presencePolicy（按结果状态区分
+    严格/间歇）；间歇设备回归与 `serial.wait` 未模拟；未接真实 esptool/OpenOCD/串口/硬件。
 - **未改**：`app/`（Node Host）、`host/`、`shell/`、`client-src/`、`client.js`、`package.json` 启动/打包、任何 Debug 线。
 
 ### 6.2 未开始
 
-- B5–B8：烧录、Debug 只读与历史、入口/打包切换、全量替代验收。
+- B6–B8：Debug 只读与历史、入口/打包切换、全量替代验收。
 - 未执行合入 main、未 push、未安装替换、未接硬件、未跑专项性能、未修改 `devicebar-electron`/`debug-d0`。
 
 ### 6.3 断点（交给下一个 worker）
 
-从 **B5 烧录** 开始，先核对 serial.flash 参数、进度、取消和设备丢失语义。建议先读：
+从 **B6 Debug 只读观测 + 历史回看** 开始。**门禁：`devicebar-electron` v1.3 契约冻结**（未冻结前不接
+`debug.*`，只做契约核对与隔离 Host/模拟探针准备）；B6 必须走 Rune 正式入口并与 Agent/MCP/Host 同运行期，
+覆盖专家五项要求（四场景、跨最近 16 条窗口级用例、归档引用语义、隔离 Host+模拟探针、不以 Electron 代验）。
+建议先读：
 
-1. 本报告 §2/§3（B5 范围与验收）、§3 B6 专家五项要求、§6.5（运行时记录）、§6.6（合入差异清单）；
-2. `CONTEXT.md`（Host/动作面/事件面/会话/串口/终端定义）；
-3. `host/flash-tool.js`、`host/serial-session.js`、`host/actions.js`、`host/host-events.js`；
-4. `deliverables/rune-prototype/app/src/{host_adapter.rs,host_source.rs,host_lifecycle.rs,display.rs,main.rs}` 与
-   `deliverables/rune-prototype/evidence/b4/README.md`（B4 复跑命令与证据）；
-5. `deliverables/rune-prototype/evidence/b1/README.md`（B1 复跑命令与证据）。
+1. 本报告 §2/§3（B6 范围与专家五项要求）、§4（与 Debug 线 v1.3 协调）、§6.5（运行时记录）、§6.6（合入差异清单）；
+2. `CONTEXT.md`（Host/动作面/事件面/会话/串口/终端/Debug 投影定义）；
+3. `host/` 的 Debug 只读与日志/归档动作（`devices.list`/`devices.state`、`logs.sessions/read/prune/settings`、
+   `ssh.archive.get/now`）与事件面；`devicebar-electron` v1.3 冻结文档（待合入新树）；
+4. `deliverables/rune-prototype/app/src/{host_adapter.rs,host_source.rs,host_lifecycle.rs,display.rs,main.rs,flash.rs}`
+   与 `deliverables/rune-prototype/evidence/b5/README.md`（B5 复跑命令、契约缺口与证据）；
+5. `deliverables/rune-prototype/evidence/b4/README.md`、`evidence/b1/README.md`（SSH 与运行时复跑/证据）。
+
+B5 已交付的复用点：`host_source.rs` 白名单/守卫模式（`serial.flash` 唯一调用点与 operationId 重放）、
+`LogLine` 来源标记与日志流有界队列/背压、`display.rs` 横幅/面板/只读发送栏模式、`b2-fake-host.mjs`
+（`--flash-fixture` 内存传输与 actions.log 断言模式）、`b5-window.ps1` 两轮窗口 E2E 脚本模式。
 
 ### 6.4 提交
 
@@ -374,6 +408,7 @@ B7（B1–B6 完成 + Owner 授权）──► B8
 
 - B3：`d65596e`（串口数据面与 VT 终端）。
 - B4：本提交（SSH 终端、仲裁与守卫隔离验证）。
+- B5：本提交（烧录：serial.flash 计划/确认、来源日志与有界输出、安全点取消、设备丢失与 `flashing` 场景真实数据驱动；证据 `evidence/b5/`）。
 
 ### 6.5 B1 Host 运行时记录（Owner 定案：随包官方 Node.js LTS `node.exe`）
 
@@ -414,6 +449,9 @@ B7（B1–B6 完成 + Owner 授权）──► B8
 
 B4 新增 app/src/ssh.rs、scripts/b4-ssh-fixture.mjs、b4-window.ps1 和两份窗口 JSON 随合入，evidence/b4/** 全部仅留分支。
 
+B5 新增 app/src/flash.rs、scripts/b5-flash-fixture.mjs、b5-window.ps1、b5-round1.json、b5-round2.json 随合入；
+scripts/b2-fake-host.mjs 与 b2-window-e2e.ps1 的 B5 增量随合入；evidence/b5/** 全部仅留分支。
+
 B3 增量沿用此规则，app/src/serial.rs 和 Cargo 依赖清单随合入，evidence/b3/ 全目录仅保留分支原件。上表体积是 B2 快照。
 
 **合入时逐项校验**：不误排 `app/src`、`icons`/UI 资源、`Cargo.toml`/`Cargo.lock`、`app/fixtures`、`scripts`、
@@ -430,7 +468,7 @@ B3 增量沿用此规则，app/src/serial.rs 和 Cargo 依赖清单随合入，e
 | 终端顶部无常驻设备摘要栏 | ✅ 已验 | R5 证据 + 本轮 `--tree`：`device-card=0`，`tabs`/`log-area` 几何一致 | 替代时回归锁定（B8） |
 | 串口：发送、输入、归属/仲裁 | 🟡 B3 部分已验 | evidence/b3/ 假串口连接、文本与 HEX 回显、读取、快照、等待、VT 和关闭 | 真实设备未验，串口无租约契约，SSH 仲裁归 B4 |
 | SSH：手动输入、仲裁、守卫/黑名单 | 🟡 B4 已验隔离路径 | evidence/b4/ 两轮档案与托管请求、失败码、输入抢占/排队撤销、守卫/黑名单、尺寸/中断 | 未验生产 Host 与真实 SSH、真实密钥安装和指纹比对、完整 xterm 兼容性 |
-| 烧录：入口、进度、日志、有界输出 | ❌ 未开始 | 静态 `flashing` 场景 | `serial.flash`/进度/有界输出；B5 |
+| 烧录：入口、进度、日志、有界输出 | 🟡 B5 已验隔离路径 | `evidence/b5/` 两轮真实窗口 + 内存假烧录传输：计划/确认（探针与直接写入）、失败码、严格/间歇设备丢失、安全点取消与写入中取消未生效、8 KiB 尾部截断与队列溢出、日志来源标记（烧录/AI）；`flashing` 场景改为真实数据驱动；Rust 62/62、守卫 37/37 | 未验真实 esptool/OpenOCD/串口/硬件；Host 无结构化进度与取消动作（取消=断开+重放，finish 策略）；presencePolicy 不可见；间歇设备回归未验；正式入口 + 真实 Host 联合验收归 B7/B8 |
 | Agent Debug 只读（v1.3） | ❌ 未开始 | 无 `devices.*` 调用 | 壳专用契约 + v1.3 冻结；B6 含四场景/跨 16 条/归档引用/隔离 Host+模拟探针/不以 Electron 代验 |
 | 历史回看（旧会话/旧现场，不新增硬件请求） | ❌ 未开始 | 历史按钮禁用 | `logs.*`/归档/零硬件请求断言；B6 |
 | Host/MCP/CLI 保持 | ✅ B1 已验（随包运行时） | 全量测试基线通过；B1：随包 Node 下 Host 单实例、MCP 12 工具 + `serial_status`、CLI `status`、原生模块 ABI（`evidence/b1/release/`） | 写路径回归与替代后全量回归；B8 |
@@ -500,3 +538,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\
   - `screenshots/01-initial-three-sessions.png` … `07-close-b-fallback-split-ssh.png`
   - `actions.log`、`cargo-test.txt`（47/47）、`cargo-build.txt`、`guards.txt`（37/37）
   - `run1/`、`run2/` 的 `progress.log` + `b2-window.json`；`scripts/` 窗口脚本副本
+- B3：`deliverables/rune-prototype/evidence/b3/README.md`（串口数据面 + VT 隔离验证）
+- B4：`deliverables/rune-prototype/evidence/b4/README.md`（SSH 终端、仲裁与守卫隔离验证）
+- B5：`deliverables/rune-prototype/evidence/b5/README.md`（烧录：serial.flash、来源日志、有界输出、取消与设备丢失）
+  - `cargo-test.txt`（62/62）、`cargo-build.txt`、`guards.txt`（37/37）、`boundary.txt`
+  - `round1/`、`round2/`：`actions.log`、`fake.log`、`progress.log`、`rune-out.log`/`rune-err.log`、`b2-window.json` 与截图

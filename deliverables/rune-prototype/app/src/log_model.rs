@@ -6,25 +6,52 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{LINE_BYTES, MAX_LINES, State, TOTAL_LINES};
 
+/// 日志行来源（B5）：保留 Host 日志流的 `source`，窗口按它显示来源标记。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogSource {
+    Serial,
+    Flash,
+    Agent,
+    Human,
+    Device,
+}
+
+impl LogSource {
+    pub(crate) fn from_host(value: &str) -> Self {
+        match value {
+            "flash" => Self::Flash,
+            "agent" => Self::Agent,
+            "human" => Self::Human,
+            "device" => Self::Device,
+            _ => Self::Serial,
+        }
+    }
+}
+
 /// 稳态行：`seq` 是模型里的稳定行号（溢出丢最旧行后存活行不变，虚拟行 key 用它）。
 #[derive(Clone)]
 pub(crate) struct LogLine {
     pub(crate) seq: u64,
     pub(crate) text: Rc<String>,
     pub(crate) identity: u64,
+    pub(crate) source: LogSource,
 }
 
 impl LogLine {
     pub(crate) fn new(seq: u64, text: String) -> Self {
+        Self::with_source(seq, text, LogSource::Serial)
+    }
+
+    pub(crate) fn with_source(seq: u64, text: String, source: LogSource) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        Self { seq, text: Rc::new(text), identity: NEXT_ID.fetch_add(1, Ordering::Relaxed) }
+        Self { seq, text: Rc::new(text), identity: NEXT_ID.fetch_add(1, Ordering::Relaxed), source }
     }
 }
 
 /// Only the current document is cached; selection owns its frozen Rc independently.
 #[derive(Default)]
 pub(crate) struct CopySnapshot {
-    cache: RefCell<Option<((u64, usize, bool), Rc<Vec<Rc<String>>>)>>,
+    cache: RefCell<Option<((u64, usize), Rc<Vec<Rc<String>>>)>>,
 }
 
 pub(crate) fn fixture_line(index: usize) -> String {
@@ -51,12 +78,17 @@ impl State {
     }
 
     pub(crate) fn total_rows(&self) -> usize {
-        self.visible_count() + if self.flashing { 3 } else { 0 }
+        self.visible_count()
     }
 
     /// 头部「N 行」按现有版模型口径显示缓冲总行数（暂停时也包含待显示的新日志）。
     pub(crate) fn line_total_rows(&self) -> usize {
-        self.lines.len() + if self.flashing { 3 } else { 0 }
+        self.lines.len()
+    }
+
+    /// B5：当前缓冲里来自烧录（`source:"flash"`）的行数（真实数据，非合成进度）。
+    pub(crate) fn flash_line_count(&self) -> usize {
+        self.lines.iter().filter(|line| line.source == LogSource::Flash).count()
     }
 
     pub(crate) fn append_line(&mut self) {
@@ -87,21 +119,6 @@ impl State {
         self.log_revision = self.log_revision.wrapping_add(1);
     }
 
-    pub(crate) fn row_text(&self, i: usize) -> String {
-        let visible = self.visible_count();
-        if i < visible {
-            return self.lines.get(i).map(|line| line.text.as_ref().clone()).unwrap_or_default();
-        }
-        if self.flashing {
-            if i == visible {
-                return "benchmark-simulation started; serial session suspended for esptool.".to_string();
-            }
-            let percent = (i - visible - 1) * 10;
-            return format!("SIMULATED {percent}%");
-        }
-        String::new()
-    }
-
     pub(crate) fn copy_payload(&self) -> String {
         let rows = self.copy_snapshot();
         let mut out = String::new();
@@ -113,16 +130,12 @@ impl State {
     }
 
     pub(crate) fn copy_snapshot(&self) -> Rc<Vec<Rc<String>>> {
-        let key = (self.log_revision, self.visible_count(), self.flashing);
+        let key = (self.log_revision, self.visible_count());
         let mut cache = self.copy_snapshot.cache.borrow_mut();
         if let Some((old, rows)) = cache.as_ref() {
             if *old == key { return rows.clone(); }
         }
-        let mut rows: Vec<_> = self.lines.iter().take(key.1).map(|line| line.text.clone()).collect();
-        if self.flashing {
-            for i in key.1..self.total_rows() { rows.push(Rc::new(self.row_text(i))); }
-        }
-        let rows = Rc::new(rows);
+        let rows = Rc::new(self.lines.iter().take(key.1).map(|line| line.text.clone()).collect::<Vec<_>>());
         *cache = Some((key, rows.clone()));
         rows
     }
@@ -132,10 +145,10 @@ impl State {
     }
 
     pub(crate) fn send_placeholder(&self) -> &'static str {
-        if self.host_mode && crate::serial::target(self).is_none() {
-            "当前会话不可发送"
-        } else if self.flashing {
+        if crate::flash::flashing_now(self) {
             "烧录中，串口暂停，不能发送"
+        } else if self.host_mode && crate::serial::target(self).is_none() {
+            "当前会话不可发送"
         } else {
             "输入要发送的内容…"
         }

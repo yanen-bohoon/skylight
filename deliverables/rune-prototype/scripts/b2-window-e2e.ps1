@@ -59,7 +59,7 @@ Remove-Item Env:SKYLIGHT_DISCOVERY -ErrorAction SilentlyContinue
 
 $watch = [System.Diagnostics.Stopwatch]::StartNew()
 Note 'launch'
-$p = Start-Process -FilePath $Exe -ArgumentList @('--window-script', $ScriptPath) -PassThru
+$p = Start-Process -FilePath $Exe -ArgumentList @('--window-script', $ScriptPath) -PassThru -RedirectStandardOutput (Join-Path $OutDir 'rune-out.log') -RedirectStandardError (Join-Path $OutDir 'rune-err.log')
 Note ('pid=' + $p.Id)
 $shots = @()
 $sorted = @($ShotMs.Split(',') | ForEach-Object { [int]$_.Trim() } | Sort-Object)

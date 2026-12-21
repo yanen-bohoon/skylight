@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
 
 import { sshFixture } from './b4-ssh-fixture.mjs';
+import { flashFixture } from './b5-flash-fixture.mjs';
 const args = process.argv.slice(2);
 const arg = (name) => {
   const index = args.indexOf(name);
@@ -41,6 +42,26 @@ let rxBytes = Buffer.from('\x1b[?1049h\x1b[2J\x1b[HRune B3   FAKE-RX\r\n');
 const eventClients = new Set();
 const logClients = new Map(); // sessionId -> Set<ws>
 
+// B5: log entries may be plain strings (B2-B4) or `{text, source, kind}` objects (flash/agent).
+function logRow(entry, seq) {
+  if (typeof entry === 'string') return { seq, text: entry };
+  return {
+    seq,
+    text: String(entry.text ?? ''),
+    ...(entry.source ? { source: String(entry.source) } : {}),
+    ...(entry.kind ? { kind: String(entry.kind) } : {}),
+  };
+}
+function pushLog(sessionId, entry) {
+  const lines = logs.get(sessionId);
+  if (!lines) return;
+  lines.push(entry);
+  const frame = JSON.stringify({ type: 'data', lines: [logRow(entry, lines.length)] });
+  for (const ws of logClients.get(sessionId) || []) {
+    if (ws.readyState === 1) ws.send(frame);
+  }
+}
+
 function record(entry) {
   appendFileSync(actionsLog, `${JSON.stringify({ at: Date.now(), ...entry })}\n`);
 }
@@ -66,6 +87,7 @@ const ok = (value) => ({ ok: true, value });
 const fail = (code, message) => ({ ok: false, error: { code, message } });
 
 const ssh = args.includes('--ssh-loopback') ? sshFixture({sessions,setActive,broadcast,record,ok,fail}) : null;
+const flash = args.includes('--flash-fixture') ? flashFixture({sessions,pushLog,record,broadcast}) : null;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (req.method === 'GET' && url.pathname === '/health') {
@@ -82,7 +104,16 @@ const server = http.createServer((req, res) => {
       let body;
       try { body = JSON.parse(raw); } catch { sendReply(res, 200, fail('host/internal', 'bad json')); return; }
       const { action, params = {} } = body;
-      record({ action: String(action), params: params.password === undefined ? params : {...params,password:'[redacted]'} });
+      const operationIdHeader = req.headers['x-skylight-operation-id'];
+      record({
+        action: String(action),
+        params: params.password === undefined ? params : {...params,password:'[redacted]'},
+        ...(operationIdHeader ? { operationId: String(operationIdHeader) } : {}),
+      });
+      if (flash && action === 'serial.flash') {
+        void flash.handleFlashRequest({ req, res, headers: req.headers, body, sendReply });
+        return;
+      }
       if (ssh && action.startsWith('ssh.')) {
         void ssh.rpc(action,params,body.client).then(result => sendReply(res,200,result));
         return;
@@ -212,7 +243,7 @@ server.on('upgrade', (req, socket, head) => {
       ws.on('close', () => set.delete(ws));
       ws.send(JSON.stringify({
         type: 'snapshot',
-        lines: lines.map((text, index) => ({ seq: index + 1, text })),
+        lines: lines.map((entry, index) => logRow(entry, index + 1)),
         streamSeq: lines.length,
         streamLines: lines.length,
         streamDroppedLines: 0,
@@ -245,21 +276,18 @@ server.listen(0, '127.0.0.1', () => {
     pid: process.pid,
     startedAt: new Date().toISOString(),
   }));
+  const streaming = (id) => {
+    const session = sessions.find((s) => s.id === id);
+    return session !== undefined && session.state === 'open' && session.presence === 'online';
+  };
   setInterval(() => {
     if (sessions.find((s) => s.id === 'A')) {
       tick += 1;
-      const lines = logs.get('A');
-      lines.push(`A tick ${tick}`);
-      for (const ws of logClients.get('A') || []) {
-        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'data', lines: [{ seq: lines.length, text: lines[lines.length - 1] }] }));
-      }
+      // B5: a suspended/offline session has handed the port to esptool or lost the device.
+      if (streaming('A')) pushLog('A', `A tick ${tick}`);
     }
     if (tick % 2 === 0 && sessions.find((s) => s.id === 'B')) {
-      const lines = logs.get('B');
-      lines.push(`B tick ${tick}`);
-      for (const ws of logClients.get('B') || []) {
-        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'data', lines: [{ seq: lines.length, text: lines[lines.length - 1] }] }));
-      }
+      if (streaming('B')) pushLog('B', `B tick ${tick}`);
     }
   }, 400).unref();
   process.stdout.write(`B2_FAKE_HOST pid=${process.pid} url=${url} home=${home} instance=${instance}\n`);

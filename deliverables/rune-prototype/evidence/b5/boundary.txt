@@ -1,0 +1,63 @@
+# B5 boundary checks (fake Host / in-memory flash fixture; no real hardware/OpenOCD/serial)
+
+## 1. Fixture/scripts transport imports (expected: no matches)
+no matches in b5-flash-fixture.mjs / b5-window.ps1 / b5-round*.json (comments excluded)
+b2-fake-host.mjs imports:
+6:import http from 'node:http';
+7:import { randomBytes } from 'node:crypto';
+8:import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+9:import { join } from 'node:path';
+10:import { WebSocketServer } from 'ws';
+12:import { sshFixture } from './b4-ssh-fixture.mjs';
+13:import { flashFixture } from './b5-flash-fixture.mjs';
+b5-flash-fixture.mjs imports:
+10:import { createHash } from 'node:crypto';
+
+## 2. node syntax check
+b5-flash-fixture.mjs syntax ok
+b2-fake-host.mjs syntax ok
+
+## 3. RPC actions recorded in both rounds (only whitelist + fixture events)
+-- round1
+rpc actions: {'host.status': 14, 'sessions.list': 16, 'sessions.activate': 1, 'serial.flash': 11, 'sessions.retry': 1}
+fixture events: {'flash.settled': 10, 'flash.cancel.requested': 1, 'flash.replayed': 1}
+  settled: plan ok cancelled=False cancelRequested=False A/open/online truncated=None
+  settled: flash ok cancelled=False cancelRequested=False A/open/online truncated=None
+  settled: plan ok cancelled=False cancelRequested=False A/open/online truncated=None
+  settled: flash flash/write-failed cancelled=False cancelRequested=False A/open/online truncated=None
+  settled: plan ok cancelled=False cancelRequested=False A/open/online truncated=None
+  settled: flash flash/device-lost cancelled=False cancelRequested=False A/error/offline truncated=None
+  settled: plan ok cancelled=False cancelRequested=False A/open/online truncated=None
+  settled: flash session/aborted cancelled=True cancelRequested=True A/open/online truncated=None
+  settled: plan ok cancelled=False cancelRequested=False A/open/online truncated=None
+  settled: flash ok cancelled=False cancelRequested=False A/open/online truncated=True
+-- round2
+rpc actions: {'host.status': 11, 'sessions.list': 12, 'sessions.activate': 1, 'serial.flash': 13}
+fixture events: {'flash.settled': 9, 'flash.cancel.requested': 1, 'flash.replayed': 1}
+  settled: plan flash/firmware-missing cancelled=False cancelRequested=False B/open/online truncated=None
+  settled: plan ok cancelled=False cancelRequested=False B/open/online truncated=None
+  settled: flash ok cancelled=False cancelRequested=False B/open/online truncated=None
+  settled: plan ok cancelled=False cancelRequested=False B/open/online truncated=None
+  settled: flash ok cancelled=False cancelRequested=True B/open/online truncated=None
+  settled: plan ok cancelled=False cancelRequested=False B/open/online truncated=None
+  settled: flash ok cancelled=False cancelRequested=False B/open/online truncated=True
+  settled: plan ok cancelled=False cancelRequested=False B/open/online truncated=None
+  settled: flash flash/device-lost cancelled=False cancelRequested=False B/open/offline truncated=None
+
+## 4. app/src synthetic progress check (expected: only BENCH-SIMULATED fixture labels)
+app/src/main.rs:1270:        assert!(s.lines.iter().all(|line| !line.text.contains("SIMULATED")));
+app/src/display.rs:178:            "数据源：夹具（BENCH-SIMULATED）"
+app/src/display.rs:381:            text("BENCH-SIMULATED · 921600")
+app/src/display.rs:1191:        "BENCH-SIMULATED".to_string(),
+
+## 5. serial.flash literal occurrences in host_source.rs production section
+production occurrences of "serial.flash": 2
+flash_rpc calls flash_http_post: True
+
+## 6. evidence script/state check: rune-out logs
+-- round1
+rune-script-window main
+rune-script-done 33.28 33.286
+-- round2
+rune-script-window main
+rune-script-done 28.68 28.709
