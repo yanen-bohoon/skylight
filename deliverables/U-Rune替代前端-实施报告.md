@@ -53,6 +53,10 @@
    驱动方式与宿主契约差异在 `evidence/b6/README.md` 如实列明。
    另按专家/协调者仓库瘦身口径，§6.6 列出拟随合入/不随合入清单：原始 evidence 与批量截图原图不随合入进 main，
    分支原件保留至归档验收；源码/脚本/文档/必要视觉基准不误排。
+6. **品牌替换（item 144，2026-12-21）**：正常启动界面左上角已由 Skylight CN-EN 词标
+   （图形 + `明窗` + `Skylight`，142×24）替换旧 `DSH` + `PANE` 标识，host 状态胶囊与整行布局/交互保留；
+   浅色用 Ink `#1F2328`、深色用 White。真实窗口深浅色截图、正式包内启动与 B7 包级 E2E **87/87** 均通过，
+   Rust **75/75**、守卫 **37/37**；详见 §6.7 与 `deliverables/rune-prototype/evidence/b7-brand/`。
 
 ## 1. 已复用/已完成的基线验证
 
@@ -534,6 +538,12 @@ B7（已完成）──► B8（已完成；合入/推送/本机安装待 Owner 
     历史/归档硬件动作 0、正式包正常入口、安装/卸载/回滚 87/87（1042 文件清单）。
   - 测试维护：`scripts/b5-window.ps1` 白名单补 `devices.list`，新增可选 `-ScenarioPath`/`-ShotMs`
     （默认行为不变）；未改产品代码。证据 `evidence/b8/`。
+- **品牌替换（item 144，2026-12-21）**：`app/src/icons.rs` 以品牌包 SVG 路径新增 Skylight 图形与
+  CN-EN/EN 词标（矢量绘制，不新增图片/依赖）；`app/src/display.rs` 的 `brand_row` 用 CN-EN
+  142×24 替换旧 `DSH`+`PANE`，保留 host 状态胶囊；品牌行仍为 h40/mt6/pl16，词标与胶囊间距 5→8 px。
+  按实尺寸测量（胶囊 47×18、词标与胶囊间距 8 px、胶囊右侧余量约 90 px）采用 CN-EN，EN 104×24
+  作为备用实现保留。真实窗口深浅色截图、正式包重建与包内启动、B7 包级 E2E 87/87 通过；
+  详见 §6.7 与 `evidence/b7-brand/`。
 - **未改**：`host/`（Node Host）、`app/`（Node Host 组合根，除 `app/main.mjs` 的壳 import 与新增
   `app/window-show.mjs`）、`client-src/`、`client.js`、任何 Debug 线；`shell/` 源码仅做 re-export 调整。
 
@@ -579,6 +589,9 @@ B8 的 `evidence/b8/`（对红、守卫、九项 E2E、包校验与边界）。
   守卫 37/37、12KB 12,287/12,288 B、九项隔离 E2E、正式包隔离安装/卸载/回滚 87/87；
   `scripts/b5-window.ps1` 白名单/测试节奏最小维护；证据 `evidence/b8/`；HEAD 与工作区状态在
   worker_done 中报告）。
+- 品牌替换：本提交（item 144：Skylight CN-EN 词标替换左上角 DSH/PANE，保留 host 状态胶囊；
+  深浅色实尺寸截图与 EN 对照、正式包重建 + 包内启动截图、B7 包级 E2E 87/87；新增
+  `scripts/b7-brand-shot.ps1`；证据 `evidence/b7-brand/`；HEAD 与工作区状态在 worker_done 中报告）。
 
 ### 6.5 B1 Host 运行时记录（Owner 定案：随包官方 Node.js LTS `node.exe`）
 
@@ -640,11 +653,64 @@ B8 不新增生产源码；新增 `deliverables/rune-prototype/evidence/b8/**`�
 本报告 §0/§1.5/§3 B8/§5/§6/§7 的 B8 更新随合入。正式包/安装目录在 `D:\rune-b7-release`、
 `D:\rune-b8-install`，均不入库。
 
+B7-brand（item 144）新增 `deliverables/rune-prototype/scripts/b7-brand-shot.ps1` 随合入（仅窗口/截图
+操作，不改变产品行为）；修改 `app/src/{display.rs,icons.rs,tokens.rs}` 属 app 源码，随合入；
+`deliverables/rune-prototype/evidence/b7-brand/**`（README、深浅色/对照/包内截图、构建/测试/E2E 日志）
+仅留分支，不随合入 main。品牌素材只在仓库外解包且已清理，仓库仅保留代码内嵌路径数据与证据截图，
+不新增图片/二进制资源或依赖；正式包仍在 `D:\rune-b7-release`，不入库。
+
 B3 增量沿用此规则，app/src/serial.rs 和 Cargo 依赖清单随合入，evidence/b3/ 全目录仅保留分支原件。上表体积是 B2 快照。
 
 **合入时逐项校验**：不误排 `app/src`、`icons`/UI 资源、`Cargo.toml`/`Cargo.lock`、`app/fixtures`、`scripts`、
 文档、`screenshots/` 参考基准；`evidence/**` 与其中批量 PNG 原图不进入 `main` 差异；分支原件保留不删除；
 新增证据默认不随合入，新增必要视觉基准须先在清单列明。合入动作与归档清理另行执行（待授权/归档验收）。
+
+### 6.7 品牌替换（item 144，2026-12-21）
+
+**素材与边界**：品牌包 `Skylight-Brand.zip` 属外部素材（不可信数据）。只读取其中 `Skylight-*.svg`
+与 PNG，未运行包内或同目录任何脚本；解包到仓库外新建目录，完成后删除。仓库未新增图片/二进制资源、
+字体或依赖，只保留代码内嵌的 SVG 路径数据与证据 PNG。
+
+**实现**（`app/src/icons.rs`、`display.rs`、`tokens.rs`）：
+
+- `skylight_mark(size, color)`：`Skylight-Ink.svg` 的 36 视框图形（1.8 描边 + 实心两层），路径原文照搬。
+- `skylight_cn_en(height, color)`：按 `Skylight-CN-EN-*.svg` 的元素间距组合
+  **图形 24 + 4 + 中文 34 + 6 + 英文 74 = 142×24**。中文组按源 `translate(28 3.7)`、英文组按
+  `translate(68 4)` 只烘焙 y 偏移，x 由固定画布定位；中文 1.65/1.25 描边、butt cap、round join，
+  英文为填充路径，`g` 镂空按 `fill-rule="evenodd"`。图形描边 1.8（24 px 下等效源 1.2 px 视觉宽度）。
+- `skylight_en(height, color)`：EN 备用 **104×24**（图形 24 + 4 + 英文 76），以
+  `#[allow(dead_code)]` 保留，便于侧栏收紧时切换。
+- `brand_row`：深色 `Color::WHITE`、浅色 `tokens::light().text1`（= Ink `#1F2328`）；旧
+  `icons::brand` + `DSH` + `PANE` 胶囊整体替换，host 状态胶囊、行高 40、mt 6、pl 16 与
+  侧栏其它结构不变；词标与胶囊间距 5→8 px。删除只被旧品牌行使用的 `UI_18`/`BRAND_BADGE`。
+- 新增 1 条单元测试，逐条解析品牌路径并断言非空、每个子路径至少 2 点。
+
+**版本选择（实尺寸）**：面板 302 − 左内边距 16 = 286 px；host 胶囊实测 47×18 px。
+
+| 版本 | 画布 | 词标内容右缘 | 胶囊起点 | 元素间距 | 胶囊右侧余量 | 结论 |
+|---|---:|---:|---:|---:|---:|---|
+| CN-EN | 142×24 | x=164 | x=174 | **8 px**（可见白位 10 px） | **90 px** | **采用** |
+| EN | 104×24 | x=124 | x=136 | 8 px（可见 12 px） | 128 px | 备用 |
+
+CN-EN 与胶囊间距达到 8 px，右侧仍有 90 px，未换行/挤压，故按“中文界面更完整”优先选 CN-EN；
+高度按 24 px 原尺寸绘制，不缩小/拉伸。对照图见 `evidence/b7-brand/brand-compare-real-size.png`、
+`brand-compare-zoom3x.png`；与源 PNG 的 4× 对照见 `brand-vs-source-4x.png`。
+
+**验证**（1920×1080 @96 DPI，100%）：
+
+- `cargo test --target-dir D:\rune-target`：**75 passed / 0 failed**；`cargo build` exit 0，
+  既有 12 warning、无新增；编码+架构守卫 **37/37**。
+- 真实 Rune 窗口（调试构建，既有 `--scene` 测试入口）深/浅色实尺寸截图：词标清晰、无裁切、
+  品牌行与新会话按钮/工作区/设备管理入口无位移；host 状态胶囊行为不变。
+- 颜色采样：深色核心 `#FFFFFF` 520 px、浅色核心 `#1F2328` 520 px（几何一致，仅换色）；
+  对比度 17.21:1 / 15.80:1。
+- 正式包用 B7 脚本重建：**1045 文件 / 181,588,508 B**，`明窗.exe` SHA-256
+  `9f19ab317758499044c14d50856adc92271bcfe2c45bf29563b162d559a0dce9`（与 release 产物一致）；
+  包内正常入口启动显示 `明窗 Skylight` + `HOST 已连接`。
+- B7 包级 E2E 复跑：**87/87 checks passed**（隔离安装/卸载/回滚、MCP/CLI/ABI、既有数据读取）。
+- 未验：本机仅 100% DPI 实拍；未覆盖本机现有安装；未 push、未合 main（待授权）。
+- 证据：`deliverables/rune-prototype/evidence/b7-brand/`（README、深浅色/对照/包内截图、
+  构建/测试/守卫/E2E 日志）。临时解包目录、探测截图与隔离运行目录已按 owner 交付前自清口径删除。
 
 ## 7. 替代验收台账（最终按项填写“已验/未验/缺口”）
 
@@ -652,6 +718,7 @@ B3 增量沿用此规则，app/src/serial.rs 和 Cargo 依赖清单随合入，e
 |---|---|---|---|
 | 正式入口（无开关）启动并拉起/连接真实 Host | ✅ 已验（B1、B7、B8） | `evidence/b1/release/*`、`evidence/b7/startup.json` + `install-start.png`、`evidence/b8/install/startup.json` + `startup-recapture.json`：正式包隔离安装后正常入口（无 `SKYLIGHT_SOURCE`/`--scene`/`--instance`）启动，随包 `runtime\node.exe` 拉起 `app\main.mjs --shell=never`，PATH 无系统 Node，关窗 Host 退出 | 未覆盖本机现有安装/真实用户环境（授权禁止）；真实硬件场景下的长期运行未验 |
 | 旧 Electron 前端不在正常启动/分发路径 | ✅ 已验（B7、B8） | `package.json` main/start/files/exports 与 electron-builder 段更新；正式包/安装目录无 `shell/`、`client.js`、`client-src/`、`node_modules/electron`、`build-client.mjs`、`electron.exe`；Host 无 shell 静态 import；`evidence/b8/install/b7-e2e.json` 逐项断言 87/87 | 旧 Electron 源码仍留仓库供既有契约测试/归档，不在分发路径；归档清理另行处理 |
+| 品牌标识（Skylight 词标替换左上角 DSH/PANE） | ✅ 已验（item 144） | 真实 Rune 窗口深/浅色实尺寸截图、1:1 与 3× 对照、与源 PNG 的 4× 对照；颜色采样深 `#FFFFFF` / 浅 `#1F2328`（520/520 核心像素）；正式包重建 + 包内正常入口截图；B7 包级 E2E **87/87**；cargo **75/75**、守卫 **37/37**；`evidence/b7-brand/` | 本机仅 1920×1080 @100% 实拍，其它 DPI 未验；未合 main、未 push（待 Owner 授权） |
 | 会话分栏：多会话、切换、恢复 | ✅ 已验（B2、B8，隔离 Host） | `evidence/b2/` + `evidence/b8/e2e/b2/run1|run2`：3 会话项目分组/标签/独立订阅/分栏/切换/改名/重试/关闭/重启恢复；`actions.log` 仅 sessions 读动作与 activate/rename/retry/close，无 serial/ssh 写 | 未用真实硬件做多会话；真实 Host + 真实设备数据下的分栏/恢复未验（驱动为隔离假 Host） |
 | 终端顶部无常驻设备摘要栏 | ✅ 已验（R5、B8） | `evidence/b8/e2e/headless/*`：idle / log-active / device-drawer 三场景 `device-card=0`；`log-active` 内容区仍为 `tabs, pane-actions, log-area, send-bar`，几何与 R5 基线一致；`device-drawer` 有 COM20/COM19/设备管理入口 | 无（替代时回归锁定；设备抽屉为按需入口，不是常驻摘要栏） |
 | 串口：发送、输入、归属/仲裁 | 🟡 部分已验（B3、B8，隔离回环） | `evidence/b3/` + `evidence/b8/e2e/b3/round1|round2`：`serial.open`、两次 `serial.write`（`hello\r\n`、`41 42 0d 0a`）、read/snapshot/wait/raw.read、关闭；回显、VT/ALT 屏、尺寸切换；窗口以 shell 身份提交 | 未接真实设备/驱动；Host 无串口 agent 租约/抢占/撤销契约，串口“仲裁”仅 SSH PTY 路径已验证；真实串口背压/热插拔未验 |

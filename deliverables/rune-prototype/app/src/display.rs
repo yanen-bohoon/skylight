@@ -130,26 +130,9 @@ fn brand_row(s: &State, t: &tokens::Tokens) -> El {
         .mt(6.0)
         .items_center()
         .pl(16.0)
-        .gap(5.0)
-        .child(
-            row()
-                .mt(1.0)
-                .items_center()
-                .gap(5.0)
-                .child(icons::brand(24.0, brand_color))
-                .child(text("DSH").font(tokens::UI_18).color(brand_color))
-                .child(
-                    row()
-                        .key("brand-pane")
-                        .h(18.0)
-                        .px(7.0)
-                        .radius(4.0)
-                        .fill(brand_color)
-                        .center()
-                        .child(text("PANE").font(tokens::BRAND_BADGE).color(t.bg0)),
-                ),
-        )
-        .child(el().ml(2.0).child(host_status_pill(s, t)))
+        .gap(8.0)
+        .child(icons::skylight_cn_en(24.0, brand_color).mt(1.0))
+        .child(host_status_pill(s, t))
 }
 
 fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
