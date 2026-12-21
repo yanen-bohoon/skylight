@@ -229,8 +229,14 @@ pub(crate) fn host_toggle_split(s: &mut State) {
     if !s.host_mode {
         return;
     }
+    // R1 item 8：单栏 → 左右分栏 → 上下分栏 → 单栏。
     if s.host_split.is_some() {
+        if !s.host_split_vertical {
+            s.host_split_vertical = true;
+            return;
+        }
         s.host_split = None;
+        s.host_split_vertical = false;
         return;
     }
     let active = s.host_selected.as_deref();
@@ -240,6 +246,7 @@ pub(crate) fn host_toggle_split(s: &mut State) {
         .find(|id| Some(id.as_str()) != active && s.host_sessions.iter().any(|session| &session.id == *id))
         .cloned();
     s.host_split = other;
+    s.host_split_vertical = false;
 }
 
 /// 分栏第一屏只能有一个会话：如果分栏目标变成活动会话，自动换成另一个 tab。
@@ -265,7 +272,11 @@ fn normalize_split(s: &mut State) {
 }
 
 fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
+    s.host_sessions_loaded = true;
     let previous = s.host_selected.clone();
+    // R1 item 20：真实会话到达后清掉对应乐观「打开中」行。
+    s.host_optimistic
+        .retain(|o| !list.iter().any(|session| session.name == o.name || session.path == o.name));
     s.host_sessions = list;
     let ids: Vec<String> = s.host_sessions.iter().map(|session| session.id.clone()).collect();
     s.host_tabs.retain(|id| ids.contains(id));
@@ -476,6 +487,12 @@ fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection
 pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
     match event {
         HostEvent::Status { running, version } => {
+            if !running && s.host_running {
+                s.host_stopped = true;
+            }
+            if running {
+                s.host_stopped = false;
+            }
             s.host_running = running;
             s.host_version = version;
             if running {

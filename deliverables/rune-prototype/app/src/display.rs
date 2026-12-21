@@ -12,14 +12,22 @@ use crate::log_model::{
 use std::ops::Range;
 
 use rune::{
-    Color, Cx, El, GrowthSpec, ScrollSpec, Shadow, TextEdit, TextHighlight, col, el, row, text,
-    text_input, memo,
+    Color, Cursor, Curve, Cx, Easing, El, GrowthSpec, ScrollSpec, Shadow, TextEdit, TextHighlight, col, el,
+    row, text, text_input, memo,
 };
 
 use crate::Scene;
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = if s.dark { tokens::dark() } else { tokens::light() };
+    // R1-NEW-01：旧版 Electron titleBarOverlay（shell/main.mjs:115-124）：底色=侧栏色（顶栏已铺），
+    // symbolColor=--sh-text-2、高度=titlebar 40 - 1 = 39（不盖顶栏底部发丝线）。Rune 的 caption
+    // buttons 默认黑/白，这里按旧版把符号色与高度设到同一值。
+    cx.caption_color(t.text2);
+    cx.titlebar_height(39.0);
+    // R1 F6：旧 panel-css.js:104 button { cursor:pointer } 与各禁用 not-allowed 的全局默认。
+    cx.press_cursor(Cursor::Pointer);
+    cx.disabled_cursor(Cursor::NotAllowed);
     let trailing = cx.chrome_insets().trailing.max(138.0);
     let mut root = col()
         .key("window")
@@ -33,21 +41,35 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                // R1 item 3：`.sh-main` 铺侧栏底色，内容区左上 16px 圆角缺口露出侧栏色。
+                .fill(t.sidebar)
                 .child(sidebar(s, &t))
                 .child(content(s, &t)),
         );
+    // R1 F2：旧版 z token（tokens.mjs:154-158）menu20 < hovercard25 < context-menu28 < dialog30
+    // < toast40。Rune 无 z-index，根视图的后加子节点在上——按旧 z 从低到高追加。
+    if s.drawer_open {
+        root = root.child(device_drawer(s, &t));
+    }
+    if s.hovercard_show.is_some() {
+        root = root.child(host_hovercard(s, &t));
+    }
+    if s.host_menu.is_some() {
+        root = root.child(host_context_menu(s, &t));
+    }
     if s.settings_open {
         root = root
             .child(scrim(&t))
             .child(settings_dialog(s, &t));
     }
-    if s.drawer_open {
-        root = root.child(device_drawer(s, &t));
-    }
     if s.history.open {
         root = root
             .child(history_scrim(&t))
             .child(history_dialog(s, &t));
+    }
+    // R1 15：480px 新建会话模态（dialog 30）。
+    if s.new_session_modal {
+        root = root.child(new_session_modal(s, &t));
     }
     root
 }
@@ -65,14 +87,17 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
         .child(
             el().key("sidebar-toggle")
                 .size(28.0, 28.0)
-                .radius(6.0)
+                // R1 item 2：旧版 .sh-topbar-toggle 圆角 8（不是 6）。
+                .radius(8.0)
                 .center()
                 .hover_fill(t.hover)
+                .hover_group()
+                .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
                 .focusable(true)
                 .role("button")
                 .label(if s.sidebar_open { "收起侧栏" } else { "展开侧栏" })
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| s.sidebar_open = !s.sidebar_open)
-                .child(icons::icon_stroke(icons::TOGGLE, 17.0, t.text2, 1.7)),
+                .child(icons::icon_stroke(icons::TOGGLE, 17.0, t.text2, 1.7).group_color(t.text1)),
         )
         .child(
             row()
@@ -82,6 +107,8 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
                 .radius(6.0)
                 .center()
                 .hover_fill(t.hover)
+                .hover_group()
+                .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
                 .focusable(true)
                 .role("button")
                 .label("设置")
@@ -91,34 +118,92 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
                         s.drawer_open = false;
                     }
                 })
-                .child(text("设置").font(tokens::UI_14).color(t.text2)),
+                .child(text("设置").font(tokens::UI_14).color(t.text2).group_color(t.text1)),
         )
         .child(el().key("titlebar-drag").h_full().grow(1.0).window_drag())
         .child(el().key("titlebar-system-inset").w(trailing).h_full())
 }
 
 fn sidebar(s: &State, t: &tokens::Tokens) -> El {
-    let width = if s.sidebar_open { 302.0 } else { 0.0 };
+    let width = if s.sidebar_open { s.sidebar_width } else { 0.0 };
     let mut sb = col()
         .key("sh-sidebar")
-        .w(width)
         .h_full()
+        .min_h(0.0)
         .min_w(0.0)
         .fill(t.sidebar)
-        .border_sides([0.0, 0.5, 0.0, 0.0], t.border1)
-        .clip_x()
+        .border_sides([0.0, if s.sidebar_open { 0.5 } else { 0.0 }, 0.0, 0.0], t.border1)
+        .clip_x();
+    // R1 item 4：展开/收起 180ms 宽度过渡（拖动时直接跟手，不走动画）。
+    sb = if s.sidebar_resizing {
+        sb.w(width)
+    } else {
+        sb.animated_width(width, Curve::ease_in_out(0.18))
+    };
+    let mut inner = col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        // R1 item 4：收起时子项 visibility:hidden。
+        .opacity(if s.sidebar_open { 1.0 } else { 0.0 })
         .child(brand_row(s, t))
         .child(new_session_button(s, t));
     if s.new_session_open {
-        sb = sb.child(new_session_card(s, t));
+        inner = inner.child(new_session_card(s, t));
     }
-    if s.host_rename.is_some() {
-        sb = sb.child(host_rename_card(s, t));
-    }
-    sb.child(section_header(s, t))
-        .child(tree(s, t))
-        .child(el().grow(1.0))
-        .child(sidebar_bottom(s, t))
+    // R1 item 6：`.sh-sidebar-body` 是树（含树头）的滚动容器，底部一行固定不被挤压。
+    let body = col()
+        .key("sh-sidebar-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(section_header(s, t))
+        .child(tree(s, t));
+    inner = inner.child(body);
+    inner = inner.child(sidebar_bottom(s, t));
+    // R1 item 5：侧栏右缘 6px 拖宽带。
+    inner = inner.child(sidebar_resizer(s, t));
+    sb.child(inner)
+}
+
+/// R1 item 5：旧 `shell/window.html:513-535` 的 `.sh-sidebar-resizer`（6px 拖宽带，
+// 悬停/拖动露 1px accent 线，双击复位 302；拖动 240..560）。
+fn sidebar_resizer(s: &State, t: &tokens::Tokens) -> El {
+    let visible = s.sidebar_resizer_hover || s.sidebar_resizing;
+    // R1 F7：旧 ::after 是 absolute right:0 width:1（贴侧栏最右缘），并 80ms transition。
+    let line = el()
+        .key("sidebar-resizer-line")
+        .absolute(5.0, 0.0)
+        .w(1.0)
+        .h_full()
+        .fill(t.accent)
+        .opacity(if visible { 1.0 } else { 0.0 })
+        .opacity_motion(Curve::tween(0.08, Easing::EASE_OUT));
+    el().key("sidebar-resizer")
+        .absolute((s.sidebar_width - 6.0).max(0.0), 0.0)
+        .w(6.0)
+        .h_full()
+        .cursor(Cursor::ResizeColumn)
+        .on_hover_change(|s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            s.sidebar_resizer_hover = over;
+        })
+        .on_drag(|s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| match d.phase {
+            rune::Phase::Down => {
+                s.sidebar_drag_base = s.sidebar_width;
+                s.sidebar_resizing = true;
+            }
+            rune::Phase::Move => {
+                s.sidebar_width = (s.sidebar_drag_base + d.dx).clamp(240.0, 560.0).round();
+            }
+            rune::Phase::Up => {
+                s.sidebar_resizing = false;
+            }
+        })
+        .on_double_press(|s: &mut State, _tx: &mut rune::Tx| {
+            s.sidebar_width = 302.0;
+        })
+        .child(line)
 }
 
 fn brand_row(s: &State, t: &tokens::Tokens) -> El {
@@ -130,24 +215,47 @@ fn brand_row(s: &State, t: &tokens::Tokens) -> El {
         .mt(6.0)
         .items_center()
         .pl(16.0)
-        .gap(8.0)
+        // R1 item 9：旧版品牌内 gap 5、HOST 胶囊再 margin-left 2（--sh-sidebar-brand gap 5 + .sh-chip margin-left 2）。
+        .gap(5.0)
         .child(icons::skylight_cn_en(24.0, brand_color).mt(1.0))
-        .child(host_status_pill(s, t))
+        .child(host_status_pill(s, t).ml(2.0))
+}
+
+/// R1 item 10：旧版 `shell-wiring.js:85-112` + `i18n.js:602-607` 的 HOST 胶囊文案/颜色。
+/// 逐状态覆盖：已连接 / 正在启动主机… / 正在重连（N/3） / 主机异常 / 已停止。
+pub(crate) fn host_status_label(s: &State) -> String {
+    if s.startup_skeleton {
+        "正在启动主机…".to_string()
+    } else if !s.host_mode {
+        "已连接".to_string()
+    } else if s.host_error.is_some() {
+        "主机异常".to_string()
+    } else if s.host_stopped {
+        "已停止".to_string()
+    } else if !s.host_running {
+        "正在启动主机…".to_string()
+    } else if s.host_status.state == host_source::LogStreamState::Reconnecting {
+        let attempt = s.host_status.reconnects.clamp(1, 3);
+        format!("正在重连（{attempt}/3）")
+    } else {
+        "已连接".to_string()
+    }
 }
 
 fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
-    let (label, ink, fill) = if !s.host_mode {
-        ("已连接".to_string(), t.shell_success_ink, t.success_soft)
-    } else if let Some(_error) = &s.host_error {
-        ("HOST 错误".to_string(), t.danger, t.danger_soft)
-    } else if !s.host_running {
-        ("HOST 连接中".to_string(), t.warn_ink, t.warn_soft)
-    } else if s.host_status.state == host_source::LogStreamState::Reconnecting {
-        ("HOST 重连中".to_string(), t.warn_ink, t.warn_soft)
-    } else if s.host_legacy {
-        ("HOST 隔离".to_string(), t.shell_success_ink, t.success_soft)
+    let label = host_status_label(s);
+    let (ink, fill) = if s.startup_skeleton {
+        (t.warn_ink, t.warn_soft)
+    } else if !s.host_mode {
+        (t.shell_success_ink, t.success_soft)
+    } else if s.host_error.is_some() {
+        (t.danger_ink, t.danger_soft)
+    } else if s.host_stopped {
+        (t.text3, t.bg3)
+    } else if !s.host_running || s.host_status.state == host_source::LogStreamState::Reconnecting {
+        (t.warn_ink, t.warn_soft)
     } else {
-        ("HOST 已连接".to_string(), t.shell_success_ink, t.success_soft)
+        (t.shell_success_ink, t.success_soft)
     };
     row()
         .key("host-status")
@@ -156,22 +264,41 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
         .radius(9.0)
         .fill(fill)
         .center()
-        .help(if s.host_mode {
-            if s.host_legacy {
-                "数据源：Host（隔离实例；discovery/rpc/events）"
-            } else {
-                "数据源：Host（生产入口；discovery/rpc/events；串口可写）"
-            }
-        } else {
-            "数据源：夹具（BENCH-SIMULATED）"
-        })
+        .help(if s.host_mode { "数据源：Host（生产入口）" } else { "数据源：夹具（BENCH-SIMULATED）" })
         .child(text(label).font(tokens::UI_11_TIGHT).color(ink))
 }
 
+/// 新会话入口可用：旧版 `shellView.hostRunning = !crashed && !stopped && phase !== loading`。
+fn host_can_new_session(s: &State) -> bool {
+    !s.host_mode || (s.host_running && s.host_error.is_none() && !s.host_stopped)
+}
+
+fn reset_new_session_draft(s: &mut State) {
+    s.new_session_stage = 0;
+    s.new_session_project = 0;
+    s.new_session_name = TextEdit::new("");
+    s.new_session_port = TextEdit::new("");
+    s.new_session_baud = TextEdit::new("115200");
+    s.new_session_presence = 0;
+    s.new_session_stable = TextEdit::new("");
+    s.new_session_advanced = false;
+    s.new_session_error = None;
+}
+
+fn open_new_session_card(s: &mut State) {
+    reset_new_session_draft(s);
+    s.new_session_open = true;
+    s.new_session_modal = false;
+    s.selected = false;
+    s.tab_open = false;
+}
+
 fn new_session_button(s: &State, t: &tokens::Tokens) -> El {
+    let enabled = host_can_new_session(s);
+    let fg = if enabled { t.text1 } else { t.text3 };
     row()
         .key("new-session")
-        .w(277.0)
+        .w(278.0)
         .h(38.0)
         .ml(12.0)
         .mt(6.0)
@@ -182,30 +309,86 @@ fn new_session_button(s: &State, t: &tokens::Tokens) -> El {
         .center()
         .gap(6.0)
         .hover_fill(t.bg3)
-        .focusable(true)
+        .opacity(if enabled { 1.0 } else { 0.6 })
+        .focusable(enabled)
+        .disabled(!enabled)
         .role("button")
         .label("新会话")
-        .child(icons::icon16(icons::NEW_CHAT, 16.0, t.text1, 1.0))
+        .child(icons::icon16(icons::NEW_CHAT, 16.0, fg, 1.0))
         .child(
             text("新会话")
                 .font(tokens::UI_14_MED22)
-                .color(t.text1),
+                .color(fg),
         )
         .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-            if s.host_mode {s.serial.opening=!s.serial.opening;s.ssh.form=false;s.ssh.password=TextEdit::new("").secure();return;}
-            s.new_session_open = !s.new_session_open;
-            s.selected = false;
-            s.tab_open = false;
+            if !host_can_new_session(s) {
+                return;
+            }
+            if s.new_session_open {
+                s.new_session_open = false;
+            } else {
+                open_new_session_card(s);
+            }
         })
 }
 
 fn section_header(s: &State, t: &tokens::Tokens) -> El {
+    // R1 item 17：旧版树头 padding 0 4px 0 12px（+ 侧栏 8 → 20/12）；搜索可展开输入框。
+    if s.tree_search_open {
+        return row()
+            .key("workspace-header")
+            .w_full()
+            .h(36.0)
+            .pl(20.0)
+            .pr(12.0)
+            .items_center()
+            .gap(4.0)
+            .child(
+                text_input(&s.tree_search, tokens::UI_14)
+                    .key("tree-search-input")
+                    .grow(1.0)
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .border(0.5, t.border3)
+                    .fill(Color::TRANSPARENT)
+                    .color(t.text1)
+                    .placeholder("搜索会话", t.text3)
+                    .on_edit(|s: &mut State| &mut s.tree_search)
+                    .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                        if ev.key == rune::Key::Escape {
+                            s.tree_search_open = false;
+                            s.tree_search = TextEdit::new("");
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+            )
+            .child(
+                el().key("tree-search-close")
+                    .size(28.0, 28.0)
+                    .radius(8.0)
+                    .center()
+                    .hover_fill(t.hover)
+                    .hover_group()
+                    .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
+                    .focusable(true)
+                    .role("button")
+                    .label("关闭搜索")
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                        s.tree_search_open = false;
+                        s.tree_search = TextEdit::new("");
+                    })
+                    .child(icons::icon(icons::CLOSE, 14.0, t.text2).group_color(t.text1)),
+            );
+    }
     row()
         .key("workspace-header")
         .w_full()
         .h(36.0)
         .pl(20.0)
-        .pr(13.0)
+        .pr(12.0)
         .items_center()
         .justify_between()
         .child(text("工作区").font(tokens::UI_14).color(t.text3))
@@ -217,8 +400,8 @@ fn section_header(s: &State, t: &tokens::Tokens) -> El {
                     "tree-search",
                     icons::SEARCH,
                     t,
-                    "搜索会话（原型未实现）",
-                    None,
+                    "搜索会话",
+                    Some(|s: &mut State, _tx: &mut rune::Tx| s.tree_search_open = true),
                 ))
                 .child(header_icon(
                     "tree-history",
@@ -237,11 +420,14 @@ fn section_header(s: &State, t: &tokens::Tokens) -> El {
                     t,
                     "新建项目会话",
                     Some(|s: &mut State, _tx: &mut rune::Tx| {
-                        s.new_session_open = !s.new_session_open;
-                        if s.new_session_open {
-                            s.selected = false;
-                            s.tab_open = false;
-                        }
+                        // R1 item 15：树头“新建项目”打开旧版 480px 居中模态，不再切侧栏卡。
+                        reset_new_session_draft(s);
+                        s.new_session_modal = true;
+                        s.new_session_modal_type = 0;
+                        s.new_session_stage = 1;
+                        s.new_session_open = false;
+                        s.selected = false;
+                        s.tab_open = false;
                     }),
                 )),
         )
@@ -257,15 +443,18 @@ fn header_icon(
     let enabled = action.is_some();
     let mut button = el().key(key)
         .size(28.0, 28.0)
-        .radius(6.0)
+        // R1 item 17：旧版 .sh-tree-head-btn 圆角 8。
+        .radius(8.0)
         .center()
         .hover_fill(t.hover)
+        .hover_group()
+        .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
         .focusable(enabled)
         .role("button")
         .label(label)
         .help(if enabled { label } else { "原型未实现" })
         .disabled(!enabled)
-        .child(icons::icon(path, 16.0, t.text2));
+        .child(icons::icon(path, 16.0, t.text2).group_color(t.text1));
     if let Some(handler) = action {
         button = button.on_press(handler);
     }
@@ -273,18 +462,67 @@ fn header_icon(
 }
 
 fn tree(s: &State, t: &tokens::Tokens) -> El {
-    if s.host_mode {
+    if s.startup_skeleton {
+        return col().key("tree").w_full().child(tree_skeleton(t));
+    }
+    if s.host_mode || s.preview_host_tree {
         return host_tree(s, t);
     }
-    if !s.selected && !s.tab_open {
-        return col().key("tree").w_full().mt(8.0);
-    }
-    let mut tree = col().key("tree").w_full();
+    // R1 item 23：旧版空态不是空列——未选中时也保留树（项目/会话）；Host 空树另有空态块。
+    let mut tree = col().key("tree").w_full().gap(2.0);
     tree = tree.child(project_row(s, t));
     if s.project_open {
         tree = tree.child(session_row(s, t));
     }
     tree
+}
+
+/// R1 item 7：旧 `tree.js:1910-1928` 的 6 行启动骨架（行高 46、左 8、6px 点 + 8px 条 bg3）。
+fn tree_skeleton(t: &tokens::Tokens) -> El {
+    let mut out = col().key("tree-skeleton").w_full();
+    for index in 0..6usize {
+        out = out.child(
+            row()
+                .key(format!("tree-skeleton-{index}"))
+                .w_full()
+                .h(46.0)
+                .pl(8.0)
+                .items_center()
+                .gap(8.0)
+                .child(el().size(6.0, 6.0).radius(3.0).fill(t.border3))
+                .child(
+                    el().h(8.0)
+                        .w(64.0 + (index % 3) as f32 * 18.0)
+                        .radius(4.0)
+                        .fill(t.bg3),
+                ),
+        );
+    }
+    out
+}
+
+/// R1 item 23：旧版空态容器（padding 16/12）只留新建动作。
+fn tree_empty(s: &State, t: &tokens::Tokens) -> El {
+    let enabled = host_can_new_session(s);
+    el()
+        .key("tree-empty")
+        .w_full()
+        .px(12.0)
+        .py(16.0)
+        .child(
+            el().key("tree-empty-new")
+                .h(24.0)
+                .focusable(enabled)
+                .disabled(!enabled)
+                .role("button")
+                .label("新建会话")
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    if host_can_new_session(s) {
+                        open_new_session_card(s);
+                    }
+                })
+                .child(text("新建会话").font(tokens::UI_13).color(if enabled { t.accent } else { t.text3 })),
+        )
 }
 
 fn project_row(s: &State, t: &tokens::Tokens) -> El {
@@ -383,143 +621,591 @@ fn host_selected_session(s: &State) -> Option<&host_source::SessionInfo> {
     s.host_sessions.iter().find(|session| session.id == id)
 }
 
-fn host_tree(s: &State, t: &tokens::Tokens) -> El {
-    let mut tree = col().key("tree").w_full().mt(8.0).gap(2.0);
-    if s.host_sessions.is_empty() {
-        return tree;
+fn host_submit_inline_rename(s: &mut State, id: &str, name: String) {
+    if name.is_empty() {
+        s.host_action_error = Some("名称不能为空".into());
+        return;
     }
-    let mut projects: Vec<&str> = Vec::new();
+    if let Some(tx) = &s.host_cmd {
+        let _ = tx.try_send(host_source::HostCommand::Rename {
+            session_id: id.to_string(),
+            name,
+        });
+    }
+}
+
+fn is_startup_loading(s: &State) -> bool {
+    s.startup_skeleton || (s.host_mode && !s.host_sessions_loaded && s.host_error.is_none())
+}
+
+fn origin_badge(session: &host_source::SessionInfo, t: &tokens::Tokens) -> (String, Color, Color) {
+    if session.opened_by == "human" || session.agent.is_empty() {
+        // 旧 tree.js:1316-1323：human 与无 agent 的 ai 都走 human 琥珀档。
+        return if session.opened_by == "human" {
+            ("human".to_string(), t.human_soft, t.human)
+        } else {
+            ("ai".to_string(), t.human_soft, t.human)
+        };
+    }
+    let mut hash: u32 = 0;
+    for ch in session.agent.chars() {
+        hash = hash.wrapping_mul(31).wrapping_add(ch as u32);
+    }
+    let tones = [
+        (t.agent_soft, t.agent),
+        (t.accent_soft, t.accent),
+        (t.success_soft, t.success),
+        (t.warn_soft, t.warn),
+    ];
+    let (bg, fg) = tones[(hash as usize) % tones.len()];
+    let label: String = session.agent.to_lowercase().chars().take(5).collect();
+    (label, bg, fg)
+}
+
+fn session_state_dot(session: &host_source::SessionInfo, t: &tokens::Tokens) -> Color {
+    match session.state.as_str() {
+        "opening" => t.warn,
+        "closing" => t.border3,
+        "error" => t.danger,
+        _ => t.success,
+    }
+}
+
+fn host_tree(s: &State, t: &tokens::Tokens) -> El {
+    let mut tree = col().key("tree").w_full().gap(2.0);
+    if is_startup_loading(s) {
+        return tree.child(tree_skeleton(t));
+    }
+    if s.host_sessions.is_empty() {
+        return tree.child(tree_empty(s, t));
+    }
+    let query = if s.tree_search_open { s.tree_search.text.trim().to_lowercase() } else { String::new() };
+    let searching = !query.is_empty();
+    // 旧 tree.js:204-210：displayName + endpointLabel + project + agent 四段匹配。
+    let matches = |session: &host_source::SessionInfo| {
+        query.is_empty()
+            || format!("{} {} {} {}", session.title(), session.endpoint(), session.project, session.agent)
+                .to_lowercase()
+                .contains(&query)
+    };
+    let mut projects: Vec<String> = Vec::new();
     for session in &s.host_sessions {
-        let project = if session.project.is_empty() { "未分类" } else { session.project.as_str() };
+        if !matches(session) {
+            continue;
+        }
+        let project = if session.project.is_empty() { "未分类".to_string() } else { session.project.clone() };
         if !projects.contains(&project) {
             projects.push(project);
         }
     }
     for project in projects {
-        tree = tree.child(
-            row()
-                .key(format!("host-project-{project}"))
-                .w(280.0)
-                .h(32.0)
-                .mx(10.0)
-                .pl(16.0)
-                .pr(8.0)
-                .radius(8.0)
-                .items_center()
-                .gap(8.0)
-                .child(icons::folder_open(16.0, t.accent))
-                .child(text(project.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1)),
-        );
-        for session in s.host_sessions.iter().filter(|session| {
-            let key = if session.project.is_empty() { "未分类" } else { session.project.as_str() };
-            key == project
-        }) {
-            tree = tree.child(host_session_row(s, session, t));
+        let in_project: Vec<&host_source::SessionInfo> = s
+            .host_sessions
+            .iter()
+            .filter(|session| {
+                let key = if session.project.is_empty() { "未分类" } else { session.project.as_str() };
+                key == project && matches(session)
+            })
+            .collect();
+        let count = in_project.len();
+        // 旧 tree.js:961：搜索时全展开（SEARCH_EXPANDED_MEMORY），不藏命中行。
+        let expanded = searching || !s.host_project_collapsed.contains(&project);
+        let child_active = in_project
+            .iter()
+            .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()));
+        tree = tree.child(host_project_row(s, t, &project, count, expanded, child_active));
+        if expanded {
+            for session in in_project {
+                tree = tree.child(host_session_row(s, session, t));
+            }
         }
+    }
+    // R1 item 20：乐观「打开中」行（旧 tree.js:1550,1573-1580）。
+    for optimistic in &s.host_optimistic {
+        tree = tree.child(host_optimistic_row(optimistic, t));
     }
     tree
 }
 
-fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
-    let subscribed = host_subscribed_to(s, &session.id);
-    let selected = s.host_selected.as_deref() == Some(session.id.as_str());
-    let dot = if session.online() {
-        t.success
-    } else if session.state == "error" {
-        t.danger
-    } else if session.presence == "suspended" {
-        t.accent
+fn host_project_row(s: &State, t: &tokens::Tokens, project: &str, count: usize, expanded: bool, child_active: bool) -> El {
+    let hovered = s.tree_hover_project.as_deref() == Some(project);
+    let project_for_toggle = project.to_string();
+    let project_for_hover = project.to_string();
+    let icon_color = if child_active { t.accent } else { t.text3 };
+    // 旧 window.html:467-475：文件夹常驻，悬停换三角（展开时旋转 90°）；文件夹只在子会话被选中时 accent。
+    let lead = if hovered {
+        let tri = icons::tri_down(8.0, 7.0, t.text3);
+        el().w(16.0).h(20.0).center().child(if expanded { tri } else { tri.rotate(-std::f32::consts::FRAC_PI_2) })
     } else {
-        t.warn
+        el().w(16.0).h(20.0).center().child(if expanded {
+            icons::folder_open(16.0, icon_color)
+        } else {
+            icons::icon16(icons::FOLDER_CLOSED, 16.0, icon_color, 1.0)
+        })
     };
-    let id = session.id.clone();
-    let id_for_close = session.id.clone();
-    let id_for_retry = session.id.clone();
-    let tag = if session.session_type == "ssh" {
-        "SSH"
-    } else if subscribed {
-        "已订阅"
-    } else {
-        "连接中"
-    };
-    let accessibility = format!("{}（{tag}）", session.title());
     let mut row = row()
-        .key(format!("host-session-{}", session.id))
-        .w(280.0)
-        .h(42.0)
-        .mx(10.0)
-        .pl(12.0)
+        .key(format!("host-project-{project}"))
+        .w(286.0)
+        .h(32.0)
+        .mx(8.0)
+        .pl(9.0)
         .pr(8.0)
         .radius(12.0)
-        .fill(if selected { t.hover } else { Color::TRANSPARENT })
+        .fill(if hovered { t.hover } else { Color::TRANSPARENT })
+        .items_center()
+        .gap(6.0)
         .hover_fill(t.hover)
         .focusable(true)
         .role("treeitem")
-        .label(accessibility)
+        .label(project.to_string())
         .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-            let _ = activate_host_session(s, &id);
+            if s.host_project_collapsed.contains(&project_for_toggle) {
+                s.host_project_collapsed.remove(&project_for_toggle);
+            } else {
+                s.host_project_collapsed.insert(project_for_toggle.clone());
+            }
         })
-        .child(icons::dot(6.0, dot))
-        .child(
-            col()
-                .grow(1.0)
-                .gap(1.0)
-                .child(
-                    text(session.title())
-                        .font(tokens::UI_14)
-                        .color(t.text1)
-                        .truncate(),
-                )
-                .child(
-                    text(format!("{} · {}", session.endpoint(), tag))
-                        .font(tokens::UI_12)
-                        .color(t.text2)
-                        .truncate(),
-                ),
-        );
-    if session.state == "error" {
+        .on_hover_change(move |s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            if over {
+                s.tree_hover_project = Some(project_for_hover.clone());
+            } else if s.tree_hover_project.as_deref() == Some(project_for_hover.as_str()) {
+                s.tree_hover_project = None;
+            }
+        })
+        .child(lead)
+        .child(text(project.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1).grow(1.0));
+    if hovered {
+        // 旧 window.html:450-456：计数与 ⋯ 只在悬停出现。
+        row = row.child(text(count.to_string()).font(tokens::UI_11).color(t.text3));
         row = row.child(
-            el().key(format!("host-retry-{}", session.id))
-                .h(24.0)
-                .px(6.0)
-                .radius(6.0)
+            el().key(format!("host-project-menu-{project}"))
+                .size(20.0, 20.0)
                 .center()
-                .hover_fill(t.hover)
-                .focusable(true)
                 .role("button")
-                .label(format!("重试 {}", session.title()))
-                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                    host_retry_session(s, &id_for_retry);
-                })
-                .child(text("重试").font(tokens::UI_12).color(t.warn)),
-        );
-    }
-    if session.state != "closing" {
-        row = row.child(
-            el().key(format!("host-close-row-{}", session.id))
-                .size(24.0, 24.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(t.hover)
-                .focusable(true)
-                .role("button")
-                .label(format!("关闭 {}", session.title()))
-                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                    host_close_session(s, &id_for_close);
-                })
-                .child(icons::icon(icons::CLOSE, 11.0, t.text3)),
+                .label(format!("{} 菜单", project))
+                .child(text("⋯").font(tokens::UI_14).color(t.text3)),
         );
     }
     row
 }
 
+fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
+    let selected = s.host_selected.as_deref() == Some(session.id.as_str());
+    let hovered = s.host_session_hover.as_deref() == Some(session.id.as_str());
+    let dot = session_state_dot(session, t);
+    let (origin_label, origin_bg, origin_fg) = origin_badge(session, t);
+    let id = session.id.clone();
+    let id_for_hover = session.id.clone();
+    let id_for_menu = session.id.clone();
+    let id_for_key = session.id.clone();
+    let id_for_close = session.id.clone();
+    let id_for_retry = session.id.clone();
+    let id_for_drag = session.id.clone();
+    let editing = s.host_rename_inline.as_ref().is_some_and(|(eid, _)| eid == &session.id);
+    let failed = session.state == "error";
+    let dragging = s.host_drag_id.as_deref() == Some(session.id.as_str());
+    let is_drop = s.host_drop_id.as_deref() == Some(session.id.as_str());
+    let accessibility = format!("{}（{}）", session.title(), session.endpoint());
+
+    let name_node: El = if editing {
+        let edit = &s.host_rename_inline.as_ref().expect("rename").1;
+        text_input(edit, tokens::UI_14_MED)
+            .key(format!("host-rename-inline-{}", session.id))
+            .w(240.0)
+            .h(22.0)
+            .px(6.0)
+            .radius(4.0)
+            .fill(t.bg1)
+            .border(1.0, t.accent)
+            .border_dash(4.0, 3.0)
+            .color(t.text1)
+            .on_edit(|s: &mut State| &mut s.host_rename_inline.as_mut().expect("rename").1)
+            .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                match ev.key {
+                    rune::Key::Enter => {
+                        let Some((sid, edit)) = s.host_rename_inline.take() else { return true };
+                        host_submit_inline_rename(s, &sid, edit.text.trim().to_string());
+                        true
+                    }
+                    rune::Key::Escape => {
+                        s.host_rename_inline = None;
+                        true
+                    }
+                    _ => false,
+                }
+            })
+    } else {
+        text(session.title())
+            .font(tokens::UI_14_MED)
+            .color(t.text1)
+            .truncate()
+            .grow(1.0)
+    };
+
+    let mut row_el = col()
+        .key(format!("host-session-{}", session.id))
+        .w(286.0)
+        .h(46.0)
+        .mx(8.0)
+        .pl(31.0)
+        .pr(8.0)
+        .py(3.0)
+        .radius(12.0)
+        .fill(if selected || hovered { t.hover } else { Color::TRANSPARENT })
+        .hover_fill(t.hover)
+        .justify_center()
+        .gap(1.0)
+        .focusable(true)
+        .role("treeitem")
+        .label(accessibility)
+        .opacity(if dragging { 0.45 } else if session.state == "opening" { 0.7 } else { 1.0 })
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            let _ = activate_host_session(s, &id);
+            s.host_menu = None;
+            s.host_rename_inline = None;
+        })
+        .on_drag(move |s: &mut State, d: &mut rune::Drag, _tx: &mut rune::Tx| {
+            // R1 item 20：旧 tree.js:1500-1508 的拖动排序。
+            match d.phase {
+                rune::Phase::Down => {
+                    s.host_drag_id = Some(id_for_drag.clone());
+                    s.host_drag_from = s.host_sessions.iter().position(|x| x.id == id_for_drag).unwrap_or(0);
+                }
+                rune::Phase::Move => {
+                    if s.host_drag_id.is_some() {
+                        let delta = (d.dy / 48.0).round() as i32;
+                        let target = (s.host_drag_from as i32 + delta).clamp(0, s.host_sessions.len().saturating_sub(1) as i32) as usize;
+                        let target_id = s.host_sessions.get(target).map(|x| x.id.clone());
+                        s.host_drop_id = target_id.filter(|tid| tid != &id_for_drag);
+                    }
+                }
+                rune::Phase::Up => {
+                    if let Some(target_id) = s.host_drop_id.take() {
+                        if let (Some(from), Some(to)) = (
+                            s.host_sessions.iter().position(|x| x.id == id_for_drag),
+                            s.host_sessions.iter().position(|x| *x.id == target_id),
+                        ) {
+                            let item = s.host_sessions.remove(from);
+                            let to = if from < to { to.saturating_sub(1) } else { to };
+                            s.host_sessions.insert(to, item);
+                        }
+                    }
+                    s.host_drag_id = None;
+                }
+            }
+        })
+        .on_hover_change(move |s: &mut State, over: bool, tx: &mut rune::Tx| {
+            if over {
+                s.host_session_hover = Some(id_for_hover.clone());
+                if s.hovercard_show.as_deref() == Some(id_for_hover.as_str()) {
+                    s.hovercard_hide_at = None;
+                } else if s.hovercard_pending.as_ref().map(|(i, _)| i) != Some(&id_for_hover) {
+                    s.hovercard_pending = Some((id_for_hover.clone(), s.now + 0.8));
+                    s.hovercard_show = None;
+                    tx.wake_at(s.now + 0.8);
+                }
+            } else {
+                if s.host_session_hover.as_deref() == Some(id_for_hover.as_str()) {
+                    s.host_session_hover = None;
+                }
+                if s.hovercard_pending.as_ref().is_some_and(|(i, _)| i == &id_for_hover) {
+                    s.hovercard_pending = None;
+                }
+                if s.hovercard_show.as_deref() == Some(id_for_hover.as_str()) {
+                    s.hovercard_hide_at = Some(s.now + 0.2);
+                    tx.wake_at(s.now + 0.2);
+                }
+            }
+        })
+        .on_pointer_move_local(move |s: &mut State, ev: rune::PointerEvent, _tx: &mut rune::Tx| {
+            // 旧 placeHoverCard 的锚点取行矩形；这里用指针窗坐标近似。
+            s.hovercard_anchor = (if ev.window_x > 0.0 { ev.window_x } else { s.sidebar_width }, ev.window_y);
+        })
+        .on_secondary_press(move |s: &mut State, p: rune::PointerPress, _tx: &mut rune::Tx| {
+            s.host_menu = Some((id_for_menu.clone(), p.x, p.y));
+        })
+        .on_key(move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+            if ev.key == rune::Key::Function(2) {
+                if let Some(session) = s.host_sessions.iter().find(|x| x.id == id_for_key).cloned() {
+                    s.host_menu = None;
+                    s.host_rename_inline = Some((session.id.clone(), TextEdit::new(session.name.clone())));
+                }
+                return true;
+            }
+            false
+        });
+    if is_drop {
+        row_el = row_el.border_sides([0.0, 2.0, 0.0, 0.0], t.accent);
+    }
+    if failed {
+        // 旧 tree.js:1549：失败行左侧 danger 竖条。
+        row_el = row_el.border_sides([2.0, 0.0, 0.0, 0.0], t.danger);
+    }
+    let mut top = row()
+        .h(20.0)
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(
+            el().key("origin-badge")
+                .h(16.0)
+                .min_w(16.0)
+                .px(5.0)
+                .radius(5.0)
+                .fill(origin_bg)
+                .center()
+                .child(text(origin_label).font(tokens::UI_10_STRONG).color(origin_fg)),
+        )
+        .child(el().w(16.0).h(20.0).center().child(icons::dot(6.0, dot)))
+        .child(name_node);
+    if session.state == "opening" {
+        top = top.child(
+            el().key("tree-opening-pill")
+                .px(6.0)
+                .h(18.0)
+                .radius(9.0)
+                .fill(t.bg3)
+                .center()
+                .child(text("打开中").font(tokens::UI_11).color(t.warn)),
+        );
+    }
+    if failed {
+        top = top.child(
+            el().key("tree-error-pill")
+                .px(6.0)
+                .h(18.0)
+                .radius(9.0)
+                .fill(t.bg3)
+                .center()
+                .child(text("打开失败").font(tokens::UI_11).color(t.danger)),
+        );
+    }
+    if hovered && !editing {
+        // R1 item 20：行尾关闭/重试只在 hover 出现，不破坏旧行布局。
+        if failed {
+            top = top.child(
+                el().key(format!("host-retry-{}", session.id))
+                    .h(20.0)
+                    .px(6.0)
+                    .radius(6.0)
+                    .center()
+                    .hover_fill(t.hover)
+                    .focusable(true)
+                    .role("button")
+                    .label(format!("重试 {}", session.title()))
+                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| host_retry_session(s, &id_for_retry))
+                    .child(text("重试").font(tokens::UI_11).color(t.warn)),
+            );
+        }
+        if session.state != "closing" {
+            top = top.child(
+                el().key(format!("host-close-row-{}", session.id))
+                    .size(20.0, 20.0)
+                    .radius(4.0)
+                    .center()
+                    .hover_fill(t.hover)
+                    .focusable(true)
+                    .role("button")
+                    .label(format!("关闭 {}", session.title()))
+                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| host_close_session(s, &id_for_close))
+                    .child(icons::icon(icons::CLOSE, 11.0, t.text3)),
+            );
+        }
+    }
+    row_el.child(top).child(
+        text(session.endpoint())
+            .font(tokens::UI_12)
+            .color(t.text3)
+            .truncate(),
+    )
+}
+
+fn host_optimistic_row(optimistic: &OptimisticOpen, t: &tokens::Tokens) -> El {
+    let mut row_el = col()
+        .key(format!("host-optimistic-{}", optimistic.id))
+        .w(286.0)
+        .h(46.0)
+        .mx(8.0)
+        .pl(31.0)
+        .pr(8.0)
+        .py(3.0)
+        .radius(12.0)
+        .opacity(0.7)
+        .justify_center()
+        .gap(1.0)
+        .child(
+            row()
+                .h(20.0)
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(icons::dot(6.0, if optimistic.state == 1 { t.danger } else { t.warn }))
+                .child(text(optimistic.name.clone()).font(tokens::UI_14_MED).color(t.text1).truncate())
+                .child(
+                    el().px(6.0)
+                        .h(18.0)
+                        .radius(9.0)
+                        .fill(t.bg3)
+                        .center()
+                        .child(text(if optimistic.state == 1 { "打开失败" } else { "打开中" }).font(tokens::UI_11).color(if optimistic.state == 1 { t.danger } else { t.warn })),
+                ),
+        )
+        .child(text(optimistic.project.clone()).font(tokens::UI_12).color(t.text3));
+    if optimistic.state == 1 {
+        row_el = row_el.border_sides([2.0, 0.0, 0.0, 0.0], t.danger);
+    }
+    row_el
+}
+
+/// R1 item 22：旧 `shell/window.html:634-699` 的会话行右键毛玻璃菜单（只有“重命名 F2”）。
+fn host_context_menu(s: &State, t: &tokens::Tokens) -> El {
+    let (id, x, y) = s.host_menu.as_ref().cloned().unwrap_or_default();
+    let _name = host_session(s, &id).map(|session| session.title()).unwrap_or_default();
+    let px = x.clamp(12.0, 1280.0 - 12.0 - 150.0);
+    let py = y.clamp(12.0, 820.0 - 12.0 - 44.0);
+    let fill = if s.dark { Color::srgba(0x303136A3) } else { Color::srgba(0xFCFDFEB3) };
+    let menu = col()
+        .key("tree-context-menu")
+        .absolute(px, py)
+        .w(150.0)
+        .padding(4.0)
+        .radius(16.0)
+        .fill(fill)
+        .backdrop_blur(rune::BackdropBlur::new(40.0).saturate(1.5))
+        .box_shadow(Shadow { x: 0.0, y: 3.0, blur: 8.0, spread: 0.0, color: Color::srgba(0x0000000A), inset: false })
+        .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 20.0, spread: 0.0, color: Color::srgba(0x0000000D), inset: false })
+        .transition(rune::Transition::opacity())
+        .transition_motion(rune::Curve::tween(0.04, rune::Easing::EASE_OUT), rune::Curve::tween(0.04, rune::Easing::EASE_OUT))
+        .child(
+            row()
+                .key("tree-context-menu-rename")
+                .w_full()
+                .h(34.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(12.0)
+                .items_center()
+                .hover_fill(if s.dark { Color::srgba(0xFFFFFF14) } else { Color::srgba(0x2631480F) })
+                .focusable(true)
+                .role("menuitem")
+                .label("重命名")
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    if let Some(session) = s.host_sessions.iter().find(|x| x.id == id).cloned() {
+                        s.host_menu = None;
+                        s.host_rename_inline = Some((session.id.clone(), TextEdit::new(session.name.clone())));
+                    }
+                })
+                .child(text("✎").font(tokens::UI_14).color(if s.dark { Color::srgb(0xEBEEF2) } else { t.text1 }))
+                .child(text("重命名").font(tokens::UI_13).color(if s.dark { Color::srgb(0xF9FAFB) } else { t.text1 }).grow(1.0))
+                .child(text("F2").font(tokens::UI_11).color(if s.dark { Color::srgb(0x81858C) } else { t.text3 })),
+        );
+    menu
+}
+
+fn relative_time_label(opened_at: f64) -> String {
+    if opened_at <= 0.0 {
+        return String::new();
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(opened_at);
+    let seconds = ((now_ms - opened_at) / 1000.0).max(0.0) as u64;
+    if seconds < 60 { "刚刚".into() }
+    else if seconds < 3600 { format!("{} 分钟前", seconds / 60) }
+    else if seconds < 86400 { format!("{} 小时前", seconds / 3600) }
+    else { format!("{} 天前", seconds / 86400) }
+}
+
+/// R1 item 21：旧 `shell/window.html:542-631` 的 244px 会话悬停详情浮窗（固定深色面）。
+fn host_hovercard(s: &State, t: &tokens::Tokens) -> El {
+    let id = s.hovercard_show.as_deref().unwrap_or("");
+    let Some(session) = host_session(s, id) else {
+        return el().key("sh-hovercard");
+    };
+    let _ = t;
+    let text1 = Color::srgb(0xFFFFFF);
+    let text2 = Color::srgb(0xCFD3D6);
+    let text3 = Color::srgb(0xADB2B8);
+    let divider = Color::srgba(0xFFFFFF1F);
+    let project = if session.project.is_empty() || session.project == "未分类" { String::new() } else { session.project.clone() };
+    let time = relative_time_label(session.opened_at);
+    let (state_label, dot_color) = if session.state == "error" {
+        ("异常", Color::srgb(0xF25A5A))
+    } else if session.online() {
+        ("已连接", Color::srgb(0x22C55E))
+    } else {
+        ("空闲", Color::srgb(0x545557))
+    };
+    let mut card = col()
+        .key("sh-hovercard")
+        .absolute(0.0, 0.0)
+        .w(244.0)
+        .px(16.0)
+        .py(12.0)
+        .radius(16.0)
+        .fill(Color::srgb(0x2C2C2E))
+        .box_shadow(Shadow { x: 0.0, y: 12.0, blur: 32.0, spread: 0.0, color: Color::srgba(0x00000014), inset: false })
+        .gap(8.0)
+        .on_hover_change(|s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            if over {
+                s.hovercard_hide_at = None;
+            } else {
+                s.hovercard_hide_at = Some(s.now + 0.2);
+            }
+        })
+        .child(text(session.title()).font(rune::TextStyle::new(14.0, 400.0).lh(20.0)).color(text1))
+        .child(text(session.path.clone()).font(rune::TextStyle::new(12.0, 400.0).lh(16.0)).color(text2));
+    if !project.is_empty() {
+        card = card.child(text(project).font(rune::TextStyle::new(12.0, 400.0).lh(16.0)).color(text2));
+    }
+    if !time.is_empty() {
+        card = card.child(text(time).font(rune::TextStyle::new(12.0, 400.0).lh(16.0)).color(text2));
+    }
+    card = card.child(
+        row()
+            .gap(8.0)
+            .items_center()
+            .child(icons::dot(10.0, dot_color))
+            .child(text(state_label).font(rune::TextStyle::new(12.0, 400.0).lh(20.0)).color(text3)),
+    );
+    let detail = |label: &'static str, value: String| -> El {
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(text(label).font(rune::TextStyle::new(12.0, 400.0).lh(16.0)).color(text3))
+            .child(text(value).font(rune::TextStyle::new(12.0, 400.0).lh(16.0)).color(text2).grow(1.0))
+    };
+    let source = if session.opened_by == "human" { "人工" } else if session.agent.is_empty() { "AI" } else { session.agent.as_str() };
+    let details = col()
+        .w_full()
+        .pt(8.0)
+        .gap(6.0)
+        .border_sides([0.0, 0.5, 0.0, 0.0], divider)
+        .child(detail("端口", session.path.clone()))
+        .child(detail("串口参数", format!("{} · 8N1", session.baud)))
+        .child(detail("存在策略", "严格".to_string()))
+        .child(detail("来源", source.to_string()));
+    card = card.child(details);
+    // 旧 placeHoverCard：优先锚点右侧、放不下翻左/贴底/上下（视口 1280×820、边距 8）。
+    let anchor = s.hovercard_anchor;
+    let width = 244.0f32;
+    let height = 176.0f32;
+    let left = if anchor.0 + width + 8.0 <= 1280.0 - 8.0 { anchor.0 + 8.0 } else { (anchor.0 - width - 8.0).max(8.0) };
+    let top = if anchor.1 + height <= 820.0 - 8.0 { anchor.1.max(8.0) } else { (820.0 - 8.0 - height).max(8.0) };
+    card.absolute(left, top)
+}
+
 fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
     row()
         .key("sidebar-bottom")
-        .w(302.0)
+        .w_full()
         .h(36.0)
         .pl(8.0)
-        .pr(9.0)
+        .pr(8.0)
+        // R1 F8：旧 .sh-device-drawer margin: 4px 0 6px（--sh-space-2 / --sh-space-3）。
+        .mt(4.0)
         .mb(6.0)
         .items_center()
         .gap(4.0)
@@ -535,12 +1221,14 @@ fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
                 .gap(6.0)
                 .items_center()
                 .hover_fill(t.bg3)
+                .hover_group()
+                .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
                 .focusable(true)
                 .role("button")
                 .label("设备管理")
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| s.drawer_open = !s.drawer_open)
-                .child(icons::icon_stroke(icons::DEVICE_TOGGLE, 16.0, t.text2, 1.6))
-                .child(text("设备管理").font(tokens::UI_14).color(t.text2)),
+                .child(icons::icon_stroke(icons::DEVICE_TOGGLE, 16.0, t.text2, 1.6).group_color(t.text1))
+                .child(text("设备管理").font(tokens::UI_14).color(t.text2).group_color(t.text1)),
         )
         .child({
             let can_split = s.host_mode && s.host_tabs.len() > 1;
@@ -553,6 +1241,8 @@ fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
                 .border(0.5, t.border3)
                 .center()
                 .hover_fill(t.bg3)
+                .hover_group()
+                .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
                 .focusable(can_split)
                 .disabled(!can_split)
                 .role("button")
@@ -564,7 +1254,7 @@ fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
                     16.0,
                     if can_split { t.text2 } else { t.text3 },
                     1.8,
-                ))
+                ).group_color(t.text1))
         })
 }
 
@@ -1072,7 +1762,7 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         }else{body};
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
-        if s.host_mode {
+        if s.host_mode && !is_startup_loading(s) {
             if let Some(banner) = host_stream_banner(s, t) {
                 page = page.child(banner);
             }
@@ -1082,7 +1772,13 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         }
         if s.ssh.id.is_some() && s.ssh.id==s.host_selected{
             let terminal=ssh_terminal(s,t);
-            if let Some(id)=&s.host_split{return page.child(row().grow(1.).min_h(0.).child(terminal).child(split_pane(s,id,t)))}
+            if let Some(id)=&s.host_split {
+                return if s.host_split_vertical {
+                    page.child(col().grow(1.).min_h(0.).child(terminal).child(split_pane(s,id,t)))
+                } else {
+                    page.child(row().grow(1.).min_h(0.).child(terminal).child(split_pane(s,id,t)))
+                };
+            }
             return page.child(terminal)
         }
         if let Some(banner) = flash_banner(s, t) {
@@ -1101,22 +1797,35 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                         active_pane = active_pane.child(block);
                     }
                 }
-                page = page.child(
-                    row()
-                        .key("split-panes")
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .gap(0.5)
-                        .fill(t.border1)
-                        .child(
-                            active_pane
-                                .child(pane_actions(s, t))
-                                .child(log_area(s, t))
-                                .child(send_bar(s, t)),
-                        )
-                        .child(split_pane(s, &split_id, t)),
-                );
+                let active = active_pane
+                    .child(pane_actions(s, t))
+                    .child(log_area(s, t))
+                    .child(send_bar(s, t));
+                page = if s.host_split_vertical {
+                    page.child(
+                        col()
+                            .key("split-panes")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .gap(0.5)
+                            .fill(t.border1)
+                            .child(active)
+                            .child(split_pane(s, &split_id, t)),
+                    )
+                } else {
+                    page.child(
+                        row()
+                            .key("split-panes")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .gap(0.5)
+                            .fill(t.border1)
+                            .child(active)
+                            .child(split_pane(s, &split_id, t)),
+                    )
+                };
                 return page;
             }
             if let Some(id) = s.host_selected.as_deref() {
@@ -1130,7 +1839,7 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             .child(send_bar(s, t))
     } else {
         let mut page = body;
-        if s.host_mode {
+        if s.host_mode && !is_startup_loading(s) {
             if let Some(banner) = host_stream_banner(s, t) {
                 page = page.child(banner);
             }
@@ -1138,12 +1847,25 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                 page = page.child(banner);
             }
         }
-        if s.scene == Scene::TerminalReplay {
+        if is_startup_loading(s) {
+            // R1 item 7：旧 shell/window.html:909-911 + panel.js:1357-1361 的「正在启动主机…」。
+            page.child(startup_placeholder(t))
+        } else if s.scene == Scene::TerminalReplay {
             page.child(terminal_replay_view(s, t))
         } else {
             page.child(empty_state(t))
         }
     }
+}
+
+fn startup_placeholder(t: &tokens::Tokens) -> El {
+    col()
+        .key("startup-placeholder")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .child(text("正在启动主机…").font(tokens::UI_12).color(t.text3))
 }
 
 fn host_action_error_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
@@ -3217,94 +3939,464 @@ fn number_input<'a>(edit: &'a TextEdit, key: &'static str, t: &tokens::Tokens) -
 // ────────────────────────── 新建会话 / 设备抽屉 ──────────────────────────
 
 fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
-    col()
+    // R1 item 14：旧 choose 卡（client-src/ui/cards.js:490-502）——容器 r12 / 0.5px border-strong /
+    // bg-1，summary 最小高 44、px 10、蓝点 + 12/500 标题；body 7/10/10；无 accent 外框、无灰 header、
+    // 高度自适应、选项可点。
+    let mut card = col()
         .key("new-session-card")
-        .w(285.0)
-        .h(162.0)
+        .w(286.0)
         .ml(8.0)
         .mb(8.0)
-        .pt(1.0)
         .radius(12.0)
         .fill(t.bg1)
-        .border(0.5, t.accent)
+        .border(0.5, t.border3)
         .clip_corners([12.0, 12.0, 12.0, 12.0])
         .child(
             row()
-                .key("new-session-head")
+                .key("new-session-summary")
                 .w_full()
-                .h(45.0)
-                .fill(t.bg2)
-                .border_sides([0.0, 0.0, 0.5, 0.0], Color::srgba(0xFFFFFF05))
+                .h(44.0)
                 .pl(10.0)
                 .pr(10.0)
                 .gap(8.0)
                 .items_center()
                 .child(icons::dot(6.0, t.accent))
                 .child(text("新建会话").font(tokens::UI_12_MED).color(t.text1)),
+        );
+    let mut body = col()
+        .key("new-session-body")
+        .w_full()
+        .px(10.0)
+        .pt(7.0)
+        .pb(10.0)
+        .gap(6.0)
+        .border_sides([0.0, 0.5, 0.0, 0.0], t.border1);
+    let stage = s.new_session_stage;
+    if stage == 0 {
+        body = body
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(new_session_choice(0, "COM 口连接", t))
+                    .child(new_session_choice(1, "SSH 远程登录", t)),
+            )
+            .child(
+                row()
+                    .key("new-session-actions")
+                    .w_full()
+                    .items_center()
+                    .justify_end()
+                    .gap(6.0)
+                    .child(new_session_action("new-session-cancel", "取消", false, t, |s| {
+                        s.new_session_open = false;
+                    })),
+            );
+    } else if stage == 1 {
+        body = body
+            .child(new_session_field("项目", text("不分组").font(tokens::UI_12).color(t.text1), t))
+            .child(new_session_field(
+                "名称",
+                text_input(&s.new_session_name, tokens::UI_12)
+                    .key("new-session-name")
+                    .w_full()
+                    .h(28.0)
+                    .px(7.0)
+                    .radius(8.0)
+                    .fill(t.bg3)
+                    .border(0.5, t.border4)
+                    .color(t.text1)
+                    .placeholder("会话名称（可选）", t.text3)
+                    .on_edit(|s: &mut State| &mut s.new_session_name),
+                t,
+            ))
+            .child(new_session_field(
+                "端口",
+                text_input(&s.new_session_port, tokens::UI_12)
+                    .key("new-session-port")
+                    .w_full()
+                    .h(28.0)
+                    .px(7.0)
+                    .radius(8.0)
+                    .fill(t.bg3)
+                    .border(0.5, t.border4)
+                    .color(t.text1)
+                    .placeholder("如 COM3", t.text3)
+                    .on_edit(|s: &mut State| &mut s.new_session_port),
+                t,
+            ))
+            .child(new_session_field(
+                "存在策略",
+                text(if s.new_session_presence == 0 { "strict（严格）" } else { "intermittent（间歇）" })
+                    .font(tokens::UI_12)
+                    .color(t.text1),
+                t,
+            ))
+            .child(new_session_field(
+                "波特率",
+                text_input(&s.new_session_baud, tokens::UI_12)
+                    .key("new-session-baud")
+                    .w_full()
+                    .h(28.0)
+                    .px(7.0)
+                    .radius(8.0)
+                    .fill(t.bg3)
+                    .border(0.5, t.border4)
+                    .color(t.text1)
+                    .on_edit(|s: &mut State| &mut s.new_session_baud),
+                t,
+            ))
+            .child(
+                el()
+                    .key("new-session-advanced-toggle")
+                    .focusable(true)
+                    .role("button")
+                    .label("高级项")
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| s.new_session_advanced = !s.new_session_advanced)
+                    .child(text(if s.new_session_advanced { "▾ 高级项" } else { "▸ 高级项" }).font(tokens::UI_12).color(t.text3)),
+            );
+        if s.new_session_advanced {
+            body = body.child(new_session_field("数据位", text("8").font(tokens::UI_12).color(t.text1), t));
+            body = body.child(new_session_field("校验", text("none").font(tokens::UI_12).color(t.text1), t));
+            body = body.child(new_session_field("停止位", text("1").font(tokens::UI_12).color(t.text1), t));
+            body = body.child(new_session_field("流控", text("none").font(tokens::UI_12).color(t.text1), t));
+        }
+        if let Some(error) = &s.new_session_error {
+            body = body.child(text(error.clone()).font(tokens::UI_12).color(t.danger));
+        }
+        body = body.child(
+            row()
+                .key("new-session-actions")
+                .w_full()
+                .items_center()
+                .justify_end()
+                .gap(6.0)
+                .child(new_session_action("new-session-back", "返回", false, t, |s| {
+                    s.new_session_stage = 0;
+                }))
+                .child(new_session_action("new-session-create", "创建", true, t, |s| {
+                    submit_new_session(s);
+                })),
+        );
+    } else {
+        body = body
+            .child(new_session_field(
+                "主机",
+                text_input(&s.new_session_port, tokens::UI_12)
+                    .key("new-session-ssh-host")
+                    .w_full()
+                    .h(28.0)
+                    .px(7.0)
+                    .radius(8.0)
+                    .fill(t.bg3)
+                    .border(0.5, t.border4)
+                    .color(t.text1)
+                    .placeholder("主机名或 IP", t.text3)
+                    .on_edit(|s: &mut State| &mut s.new_session_port),
+                t,
+            ))
+            .child(new_session_field(
+                "端口",
+                text("22").font(tokens::UI_12).color(t.text1),
+                t,
+            ))
+            .child(new_session_field(
+                "用户",
+                text_input(&s.new_session_name, tokens::UI_12)
+                    .key("new-session-ssh-user")
+                    .w_full()
+                    .h(28.0)
+                    .px(7.0)
+                    .radius(8.0)
+                    .fill(t.bg3)
+                    .border(0.5, t.border4)
+                    .color(t.text1)
+                    .placeholder("用户名", t.text3)
+                    .on_edit(|s: &mut State| &mut s.new_session_name),
+                t,
+            ))
+            .child(new_session_field(
+                "密码",
+                text_input(&s.new_session_stable, tokens::UI_12)
+                    .key("new-session-ssh-password")
+                    .w_full()
+                    .h(28.0)
+                    .px(7.0)
+                    .radius(8.0)
+                    .fill(t.bg3)
+                    .border(0.5, t.border4)
+                    .color(t.text1)
+                    .placeholder("首次安装密码", t.text3)
+                    .on_edit(|s: &mut State| &mut s.new_session_stable),
+                t,
+            ))
+            .child(
+                row()
+                    .key("new-session-actions")
+                    .w_full()
+                    .items_center()
+                    .justify_end()
+                    .gap(6.0)
+                    .child(new_session_action("new-session-back", "返回", false, t, |s| {
+                        s.new_session_stage = 0;
+                    }))
+                    .child(new_session_action("new-session-create", "连接", true, t, |s| {
+                        submit_new_session(s);
+                    })),
+            );
+    }
+    card = card.child(body);
+    card
+}
+
+fn new_session_choice(kind: u8, label: &'static str, t: &tokens::Tokens) -> El {
+    el()
+        .key(format!("new-session-choice-{kind}"))
+        .grow(1.0)
+        .px(9.0)
+        .py(9.0)
+        .radius(12.0)
+        .fill(t.bg2)
+        .border(0.5, t.border2)
+        .hover_fill(t.accent_soft)
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.new_session_stage = if kind == 0 { 1 } else { 2 };
+            s.new_session_error = None;
+        })
+        .child(if kind == 0 { icons::icon(icons::TERMINAL, 18.0, t.accent) } else { icons::serial_log(18.0, t.accent) })
+        .child(text(label.to_string()).font(tokens::UI_12_MED).color(t.text1))
+}
+
+fn new_session_action(
+    key: &'static str,
+    label: &'static str,
+    primary: bool,
+    t: &tokens::Tokens,
+    f: fn(&mut State),
+) -> El {
+    el()
+        .key(key)
+        .h(30.0)
+        .px(10.0)
+        .radius(8.0)
+        .border(0.5, if primary { t.accent } else { t.border4 })
+        .fill(if primary { t.accent } else { t.bg1 })
+        .center()
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| f(s))
+        .child(text(label).font(tokens::UI_12).color(if primary { Color::WHITE } else { t.text1 }))
+}
+
+fn new_session_field(label: &'static str, control: El, t: &tokens::Tokens) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(el().w(64.0).child(text(label).font(tokens::UI_12).color(t.text2)))
+        .child(col().grow(1.0).child(control))
+}
+
+fn submit_new_session(s: &mut State) {
+    if s.new_session_stage == 1 {
+        let path = s.new_session_port.text.trim().to_string();
+        let baud: u32 = s.new_session_baud.text.trim().parse().unwrap_or(0);
+        if path.is_empty() || baud == 0 {
+            s.new_session_error = Some("请填写串口路径和正整数波特率".into());
+            return;
+        }
+        let name = s.new_session_name.text.trim();
+        let json = format!(
+            "{{\"path\":\"{}\",\"baudRate\":{},\"name\":\"{}\"}}",
+            host_source::json_escape(&path),
+            baud,
+            host_source::json_escape(name)
+        );
+        if s.host_mode {
+            if let Some(tx) = &s.host_cmd {
+                if tx.try_send(host_source::HostCommand::Serial(String::new(), serial::Op::OpenJson(json))).is_ok() {
+                    s.ns_seq += 1;
+                    s.host_optimistic.push(OptimisticOpen {
+                        id: format!("ns-{}", s.ns_seq),
+                        name: if name.is_empty() { path.clone() } else { name.to_string() },
+                        project: "未分类".into(),
+                        session_type: "serial".into(),
+                        state: 0,
+                        reason: String::new(),
+                    });
+                    s.new_session_open = false;
+                    s.new_session_modal = false;
+                    s.new_session_error = None;
+                } else {
+                    s.new_session_error = Some("Host 命令队列已满".into());
+                }
+            }
+        } else {
+            s.new_session_open = false;
+            s.new_session_modal = false;
+        }
+    } else if s.new_session_stage == 2 {
+        let host = s.new_session_port.text.trim().to_string();
+        let user = s.new_session_name.text.trim().to_string();
+        let password = s.new_session_stable.text.clone();
+        if host.is_empty() || user.is_empty() {
+            s.new_session_error = Some("请填写 SSH 主机和用户".into());
+            return;
+        }
+        let json = format!(
+            "{{\"host\":\"{}\",\"user\":\"{}\",\"port\":22,\"managedKey\":true,\"password\":\"{}\"}}",
+            host_source::json_escape(&host),
+            host_source::json_escape(&user),
+            host_source::json_escape(&password)
+        );
+        if s.host_mode {
+            if let Some(tx) = &s.host_cmd {
+                if tx.try_send(host_source::HostCommand::Ssh(String::new(), ssh::Op::Open(ssh::Options(json)))).is_ok() {
+                    s.ns_seq += 1;
+                    s.host_optimistic.push(OptimisticOpen {
+                        id: format!("ns-{}", s.ns_seq),
+                        name: format!("{user}@{host}"),
+                        project: "未分类".into(),
+                        session_type: "ssh".into(),
+                        state: 0,
+                        reason: String::new(),
+                    });
+                    s.new_session_open = false;
+                    s.new_session_modal = false;
+                    s.new_session_error = None;
+                } else {
+                    s.new_session_error = Some("Host 命令队列已满".into());
+                }
+            }
+        } else {
+            s.new_session_open = false;
+            s.new_session_modal = false;
+        }
+    }
+}
+
+/// R1 item 15：旧 client-src/ui/new-session.js:811-823,1085-1117 的 480px 居中模态。
+fn new_session_modal(s: &State, t: &tokens::Tokens) -> El {
+    let mut body = col()
+        .key("new-session-modal-body")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(el().w(96.0).child(text("分支").font(tokens::UI_12).color(t.text2)))
+                .child(text("未分类（不借枝）").font(tokens::UI_12).color(t.text1)),
         )
         .child(
+            row()
+                .gap(8.0)
+                .child(new_session_modal_type(s, 0, "串口", t))
+                .child(new_session_modal_type(s, 1, "SSH", t)),
+        );
+    if s.new_session_modal_type == 0 {
+        body = body
+            .child(new_session_field("项目", text("不分组").font(tokens::UI_12).color(t.text1), t))
+            .child(new_session_field("端口", text_input(&s.new_session_port, tokens::UI_12).key("new-session-modal-port").w_full().h(28.0).px(7.0).radius(8.0).fill(t.bg3).border(0.5, t.border4).color(t.text1).placeholder("如 COM3", t.text3).on_edit(|s: &mut State| &mut s.new_session_port), t))
+            .child(new_session_field("波特率", text_input(&s.new_session_baud, tokens::UI_12).key("new-session-modal-baud").w_full().h(28.0).px(7.0).radius(8.0).fill(t.bg3).border(0.5, t.border4).color(t.text1).on_edit(|s: &mut State| &mut s.new_session_baud), t))
+            .child(new_session_field("存在策略", text("strict（严格）").font(tokens::UI_12).color(t.text1), t))
+            .child(
+                el().key("new-session-modal-advanced").focusable(true).role("button").label("高级项")
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| s.new_session_advanced = !s.new_session_advanced)
+                    .child(text(if s.new_session_advanced { "▾ 高级项" } else { "▸ 高级项" }).font(tokens::UI_12).color(t.text3)),
+            );
+        if s.new_session_advanced {
+            body = body.child(new_session_field("数据位", text("8").font(tokens::UI_12).color(t.text1), t));
+            body = body.child(new_session_field("校验", text("none").font(tokens::UI_12).color(t.text1), t));
+            body = body.child(new_session_field("停止位", text("1").font(tokens::UI_12).color(t.text1), t));
+            body = body.child(new_session_field("流控", text("none").font(tokens::UI_12).color(t.text1), t));
+        }
+    } else {
+        body = body
+            .child(new_session_field("主机", text_input(&s.new_session_port, tokens::UI_12).key("new-session-modal-host").w_full().h(28.0).px(7.0).radius(8.0).fill(t.bg3).border(0.5, t.border4).color(t.text1).placeholder("主机名或 IP", t.text3).on_edit(|s: &mut State| &mut s.new_session_port), t))
+            .child(new_session_field("端口", text("22").font(tokens::UI_12).color(t.text1), t))
+            .child(new_session_field("用户", text_input(&s.new_session_name, tokens::UI_12).key("new-session-modal-user").w_full().h(28.0).px(7.0).radius(8.0).fill(t.bg3).border(0.5, t.border4).color(t.text1).placeholder("用户名", t.text3).on_edit(|s: &mut State| &mut s.new_session_name), t))
+            .child(new_session_field("密码", text_input(&s.new_session_stable, tokens::UI_12).key("new-session-modal-password").w_full().h(28.0).px(7.0).radius(8.0).fill(t.bg3).border(0.5, t.border4).color(t.text1).placeholder("首次安装密码", t.text3).on_edit(|s: &mut State| &mut s.new_session_stable), t));
+    }
+    body = body.child(new_session_field("名称", text_input(&s.new_session_name, tokens::UI_12).key("new-session-modal-name").w_full().h(28.0).px(7.0).radius(8.0).fill(t.bg3).border(0.5, t.border4).color(t.text1).placeholder("会话名称（可选）", t.text3).on_edit(|s: &mut State| &mut s.new_session_name), t));
+    if let Some(error) = &s.new_session_error {
+        body = body.child(text(error.clone()).font(tokens::UI_12).color(t.danger));
+    }
+    col()
+        .key("new-session-modal-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.scrim)
+        .items_center()
+        .pt(96.0)
+        .child(
             col()
-                .key("new-session-body")
-                .w_full()
-                .grow(1.0)
-                .px(11.0)
-                .pt(7.0)
-                .pb(10.0)
-                .gap(6.0)
+                .key("new-session-modal")
+                .w(480.0)
+                .max_h(590.0)
+                .radius(28.0)
+                .fill(t.bg2)
+                .border(0.5, t.border4)
                 .child(
                     row()
+                        .key("new-session-modal-head")
                         .w_full()
-                        .h(60.0)
-                        .gap(6.0)
-                        .child(new_type_card(0, icons::TERMINAL, "COM 口连接", t, true))
-                        .child(new_type_card(1, icons::TERMINAL, "SSH 远程登录", t, false)),
+                        .h(48.0)
+                        .pl(16.0)
+                        .pr(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                        .child(text("新建会话").font(tokens::UI_16_MED).color(t.text1)),
                 )
+                .child(body)
                 .child(
                     row()
-                        .key("new-session-cancel")
+                        .key("new-session-modal-foot")
                         .w_full()
-                        .h(30.0)
-                        .mt(2.0)
-                        .radius(8.0)
-                        .border(0.5, t.border4)
-                        .fill(t.bg1)
-                        .center()
-                        .hover_fill(t.bg2)
-                        .focusable(true)
-                        .role("button")
-                        .label("取消")
-                        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.new_session_open = false)
-                        .child(text("取消").font(tokens::UI_13).color(t.text1)),
+                        .h(52.0)
+                        .pl(16.0)
+                        .pr(16.0)
+                        .gap(8.0)
+                        .justify_end()
+                        .items_center()
+                        .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+                        .child(new_session_action("new-session-modal-cancel", "取消", false, t, |s| {
+                            s.new_session_modal = false;
+                        }))
+                        .child(new_session_action("new-session-modal-create", "创建", true, t, |s| {
+                            submit_new_session(s);
+                            s.new_session_modal = false;
+                        })),
                 ),
         )
 }
 
-fn new_type_card(
-    kind: u8,
-    icon: &'static str,
-    label: &'static str,
-    t: &tokens::Tokens,
-    terminal_icon: bool,
-) -> El {
-    let _ = kind;
-    col()
-        .key(format!("new-type-{kind}"))
+fn new_session_modal_type(s: &State, kind: u8, label: &'static str, t: &tokens::Tokens) -> El {
+    let active = s.new_session_modal_type == kind;
+    el()
+        .key(format!("new-session-modal-type-{kind}"))
         .grow(1.0)
-        .h(60.0)
-        .radius(12.0)
-        .fill(t.bg2)
-        .border(0.5, t.border2)
-        .pl(10.0)
-        .pt(10.0)
-        .gap(4.0)
-        .hover_fill(t.bg3)
-        .focusable(false)
-        .disabled(true)
+        .h(48.0)
+        .radius(8.0)
+        .border(0.5, if active { t.accent } else { t.border2 })
+        .fill(t.bg1)
+        .center()
+        .focusable(true)
         .role("button")
-        .label(format!("{label}（原型未实现）"))
-        .help("原型未实现：需要写 Host")
-        .child(if terminal_icon { icons::icon(icon, 18.0, t.accent) } else { icons::serial_log(18.0, t.accent) })
-        .child(text(label).font(tokens::UI_12_MED).color(t.text1))
+        .label(label)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.new_session_modal_type = kind;
+            s.new_session_stage = if kind == 0 { 1 } else { 2 };
+        })
+        .child(text(label).font(tokens::UI_12).color(t.text1))
 }
 
 fn device_drawer(_s: &State, t: &tokens::Tokens) -> El {

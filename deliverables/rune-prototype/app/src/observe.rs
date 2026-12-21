@@ -1393,6 +1393,9 @@ mod tests {
             active: false,
             unread: false,
             stable_id: stable_id.to_string(),
+            opened_by: "human".to_string(),
+            agent: String::new(),
+            opened_at: 0.0,
         }
     }
 

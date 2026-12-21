@@ -48,10 +48,64 @@ enum Scene {
     TerminalReplay,
 }
 
+/// R1（item 20）：新建会话的乐观行（旧 tree.js:1550,1573-1580 的「打开中」胶囊）。
+#[derive(Clone)]
+struct OptimisticOpen {
+    id: String,
+    name: String,
+    project: String,
+    session_type: String,
+    state: u8, // 0 = opening, 1 = error
+    reason: String,
+}
+
 struct State {
     scene: Scene,
     dark: bool,
     sidebar_open: bool,
+    /// R1（item 4-5）：侧栏宽度（默认 302，可拖 240..560，双击复位）与拖动状态。
+    sidebar_width: f32,
+    sidebar_resizing: bool,
+    sidebar_resizer_hover: bool,
+    sidebar_drag_base: f32,
+    /// R1（item 7）：启动骨架/「正在启动主机…」的夹具开关；Host 模式用 host_sessions_loaded。
+    startup_skeleton: bool,
+    host_sessions_loaded: bool,
+    host_stopped: bool,
+    /// R1 截图夹具：非 Host 模式也渲染 host_tree（只给 --scene r1-tree-hover）。
+    preview_host_tree: bool,
+    /// R1（item 18）：项目展开状态（缺省展开）。
+    host_project_collapsed: std::collections::HashSet<String>,
+    tree_hover_project: Option<String>,
+    /// R1（item 20-22）：树行 hover / 悬停详情浮窗 / 右键菜单 / 行内改名。
+    host_session_hover: Option<String>,
+    hovercard_show: Option<String>,
+    hovercard_pending: Option<(String, f64)>,
+    hovercard_hide_at: Option<f64>,
+    hovercard_anchor: (f32, f32),
+    host_menu: Option<(String, f32, f32)>,
+    host_rename_inline: Option<(String, TextEdit)>,
+    host_drag_id: Option<String>,
+    host_drag_from: usize,
+    host_drop_id: Option<String>,
+    host_optimistic: Vec<OptimisticOpen>,
+    tree_search_open: bool,
+    tree_search: TextEdit,
+    /// R1（item 12-16）：侧栏内联新建会话草稿 / 480px 新建模态。
+    new_session_stage: u8,
+    new_session_project: usize,
+    new_session_name: TextEdit,
+    new_session_port: TextEdit,
+    new_session_baud: TextEdit,
+    new_session_presence: u8,
+    new_session_stable: TextEdit,
+    new_session_advanced: bool,
+    new_session_error: Option<String>,
+    new_session_modal: bool,
+    new_session_modal_type: u8,
+    ns_seq: u64,
+    /// 最近一帧的时钟（hover 计时用）。
+    now: f64,
     project_open: bool,
     selected: bool,
     tab_open: bool,
@@ -133,6 +187,8 @@ struct State {
     /// B2：已打开的会话 tab（按 Host 打开顺序）与分栏第二会话。
     host_tabs: Vec<String>,
     host_split: Option<String>,
+    /// R1 item 8：旧版布局键三态循环（单栏→左右分栏→上下分栏→单栏）。
+    host_split_vertical: bool,
     /// B2：非当前会话的日志缓冲（当前会话用 s.lines 等字段；切换时存取）。
     host_buffers: std::collections::HashMap<String, SessionBuffer>,
     /// B2：会话控制命令发送端（activate/rename/close/retry）。
@@ -228,6 +284,42 @@ impl Default for State {
             scene: Scene::LogActive,
             dark: true,
             sidebar_open: true,
+            sidebar_width: 302.0,
+            sidebar_resizing: false,
+            sidebar_resizer_hover: false,
+            sidebar_drag_base: 302.0,
+            startup_skeleton: false,
+            host_sessions_loaded: false,
+            host_stopped: false,
+            preview_host_tree: false,
+            host_project_collapsed: std::collections::HashSet::new(),
+            tree_hover_project: None,
+            host_session_hover: None,
+            hovercard_show: None,
+            hovercard_pending: None,
+            hovercard_hide_at: None,
+            hovercard_anchor: (0.0, 0.0),
+            host_menu: None,
+            host_rename_inline: None,
+            host_drag_id: None,
+            host_drag_from: 0,
+            host_drop_id: None,
+            host_optimistic: Vec::new(),
+            tree_search_open: false,
+            tree_search: TextEdit::new(""),
+            new_session_stage: 0,
+            new_session_project: 0,
+            new_session_name: TextEdit::new(""),
+            new_session_port: TextEdit::new(""),
+            new_session_baud: TextEdit::new("115200"),
+            new_session_presence: 0,
+            new_session_stable: TextEdit::new(""),
+            new_session_advanced: false,
+            new_session_error: None,
+            new_session_modal: false,
+            new_session_modal_type: 0,
+            ns_seq: 0,
+            now: 0.0,
             project_open: true,
             selected: !host_mode,
             tab_open: !host_mode,
@@ -294,6 +386,7 @@ impl Default for State {
             host_subscriptions: std::collections::HashMap::new(),
             host_tabs: Vec::new(),
             host_split: None,
+            host_split_vertical: false,
             host_buffers: std::collections::HashMap::new(),
             host_cmd: None,
             host_action_error: None,
@@ -311,6 +404,37 @@ impl Default for State {
     }
 }
 
+
+fn r1_scene_session(
+    id: &str,
+    name: &str,
+    path: &str,
+    baud: u64,
+    project: &str,
+    session_type: &str,
+    state: &str,
+    presence: &str,
+    opened_by: &str,
+    agent: &str,
+    opened_at: f64,
+) -> host_source::SessionInfo {
+    host_source::SessionInfo {
+        id: id.to_string(),
+        name: name.to_string(),
+        path: path.to_string(),
+        baud,
+        project: project.to_string(),
+        session_type: session_type.to_string(),
+        state: state.to_string(),
+        presence: presence.to_string(),
+        active: false,
+        unread: false,
+        stable_id: String::new(),
+        opened_by: opened_by.to_string(),
+        agent: agent.to_string(),
+        opened_at,
+    }
+}
 
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("idle", |s| {
@@ -463,6 +587,46 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.thumb_top = 524.0;
         s.send_focused = true;
     }),
+    ("r1-startup", |s| {
+        // R1 screenshot 场景：启动骨架 + 内容区「正在启动主机…」。
+        s.scene = Scene::Idle;
+        s.startup_skeleton = true;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        s.auto_scroll = false;
+        s.pin_bottom = false;
+        s.pending_bottom = false;
+    }),
+    ("r1-tree-hover", |s| {
+        // R1 screenshot 场景：Host 树 hover + 右键菜单。
+        s.scene = Scene::Idle;
+        s.preview_host_tree = true;
+        s.host_sessions_loaded = true;
+        s.host_running = true;
+        s.host_sessions = vec![
+            r1_scene_session("s1", "COM7 · 串口 A", "COM7", 115200, "demo", "serial", "open", "online", "human", "", 1730000000000.0),
+            r1_scene_session("s2", "COM8 · 串口 B", "COM8", 921600, "demo", "serial", "open", "online", "ai", "build-agent", 1730000000000.0),
+            r1_scene_session("s3", "ssh-switch", "10.0.0.5", 0, "demo", "ssh", "open", "online", "human", "", 1730000000000.0),
+        ];
+        s.host_selected = Some("s1".to_string());
+        s.tree_hover_project = Some("demo".to_string());
+        s.host_session_hover = Some("s2".to_string());
+        s.host_menu = Some(("s2".to_string(), 205.0, 330.0));
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+    }),
+    ("r1-new-modal", |s| {
+        s.scene = Scene::NewSession;
+        s.dark = true;
+        s.new_session_modal = true;
+        s.new_session_modal_type = 0;
+        s.new_session_stage = 1;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+    }),
     ("terminal-replay", |s| {
         s.scene = Scene::TerminalReplay;
         s.dark = true;
@@ -476,6 +640,30 @@ const SCENES: &[(&str, fn(&mut State))] = &[
 
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = false;
+    s.now = now;
+    // R1（item 21）：悬停详情浮窗 0.8s 延迟 / 200ms 宽限。
+    if let Some((id, due)) = s.hovercard_pending.clone() {
+        if now >= due {
+            s.hovercard_pending = None;
+            if s.host_session_hover.as_deref() == Some(id.as_str()) {
+                s.hovercard_show = Some(id);
+                changed = true;
+            }
+        } else {
+            tx.wake_at(due);
+        }
+    }
+    if let Some(due) = s.hovercard_hide_at {
+        if now >= due {
+            s.hovercard_hide_at = None;
+            if s.host_session_hover.is_none() {
+                s.hovercard_show = None;
+                changed = true;
+            }
+        } else {
+            tx.wake_at(due);
+        }
+    }
     let (host_events, more_host_events) =
         take_host_events(s.host_rx.as_ref(), MAX_HOST_EVENTS_PER_POLL);
     if !host_events.is_empty() {
@@ -593,7 +781,12 @@ fn open_r3_frame_log(path: &str) -> Option<std::rc::Rc<std::cell::RefCell<R3Fram
     }
 }
 
+/// R1 F5：旧 shell/main.mjs:783-784 BrowserWindow 的 icon 用 shell/icon.png（256×256 位图）。
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../../shell/icon.png");
+
 fn main() {
+    // R1 F5：Windows 任务栏 / Alt+Tab 窗口图标与旧版 icon.png 一致。
+    let _ = rune::set_app_icon(APP_ICON_PNG.to_vec());
     let _ = PROCESS_START.set(std::time::Instant::now());
     let start = PROCESS_START
         .get()
@@ -787,6 +980,9 @@ mod tests {
             active: false,
             unread: false,
             stable_id: String::new(),
+            opened_by: "human".to_string(),
+            agent: String::new(),
+            opened_at: 0.0,
         }
     }
 
@@ -1018,10 +1214,15 @@ mod tests {
         assert_eq!(s.host_selected.as_deref(), Some("B"), "Host active 优先作为活动会话");
         host_toggle_split(&mut s);
         assert_eq!(s.host_split.as_deref(), Some("A"), "分栏第二会话取另一个 tab");
+        assert!(!s.host_split_vertical, "第一档左右分栏");
         assert!(select_host_session(&mut s, "A"));
         assert_eq!(s.host_split.as_deref(), Some("B"), "分栏自动对调，保持两屏不同会话");
         host_toggle_split(&mut s);
+        assert_eq!(s.host_split.as_deref(), Some("B"), "第二档仍分栏");
+        assert!(s.host_split_vertical, "第二档上下分栏");
+        host_toggle_split(&mut s);
         assert!(s.host_split.is_none());
+        assert!(!s.host_split_vertical);
 
         // Host 广播 active 切换到 A：自动跟随，并保留旧活动缓冲。
         subscribe(&mut s, "A", 1);

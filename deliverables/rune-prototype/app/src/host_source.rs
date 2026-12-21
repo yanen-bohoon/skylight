@@ -65,6 +65,10 @@ pub struct SessionInfo {
     pub unread: bool,
     /// B6：会话的 PnP 稳定标识（Host `sessions.list` 的 `stableId`），用于与会话端点线索匹配。
     pub stable_id: String,
+    /// R1（item 19）：来源徽标 / 悬停浮窗的 Host 投影字段。
+    pub opened_by: String,
+    pub agent: String,
+    pub opened_at: f64,
 }
 
 impl SessionInfo {
@@ -530,6 +534,7 @@ fn run_commands(
                 let id = json_escape(&id);
                 match &op {
                     Op::Open(baud) => rpc(h,p,t,"serial.open",&format!(r#"{{"path":"{id}","baudRate":{baud}}}"#)),
+                    Op::OpenJson(json) => rpc(h,p,t,"serial.open",json),
                     Op::Write(data) => rpc(h,p,t,"serial.write",&format!(r#"{{"sessionId":"{id}","encoding":"base64","data":"{data}"}}"#)),
                     Op::Read => rpc(h,p,t,"serial.read",&format!(r#"{{"sessionId":"{id}","maxLines":32,"maxBytes":8192}}"#)),
                     Op::Snapshot => rpc(h,p,t,"serial.snapshot",&format!(r#"{{"sessionId":"{id}","maxLines":32}}"#)),
@@ -537,7 +542,7 @@ fn run_commands(
                     Op::Raw(offset) => rpc(h,p,t,"serial.raw.read",&format!(r#"{{"sessionId":"{id}","byteOffset":{offset},"maxBytes":32768}}"#)),
                 }
             });
-            if matches!(op,Op::Open(_)) && result.is_ok() {
+            if matches!(op,Op::Open(_) | Op::OpenJson(_)) && result.is_ok() {
                 if let Some(ep)=current {
                     if let Ok(list)=fetch_sessions(&ep.host,ep.port,&ep.token) {
                         send_main(&tx,HostEvent::Sessions(list));
@@ -1521,6 +1526,9 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
             active: row.get("active").and_then(Json::as_bool).unwrap_or(false),
             unread: row.get("unread").and_then(Json::as_bool).unwrap_or(false),
             stable_id: row.get("stableId").and_then(Json::as_str).unwrap_or("").to_string(),
+            opened_by: row.get("openedBy").and_then(Json::as_str).unwrap_or("human").to_string(),
+            agent: row.get("agent").and_then(Json::as_str).unwrap_or("").to_string(),
+            opened_at: row.get("openedAt").and_then(Json::as_f64).unwrap_or(0.0),
         })
         .filter(|session| !session.id.is_empty())
         .collect())
@@ -3360,6 +3368,9 @@ mod r1_review_fixes {
             active: false,
             unread: false,
             stable_id: String::new(),
+            opened_by: "human".to_string(),
+            agent: String::new(),
+            opened_at: 0.0,
         }
     }
 

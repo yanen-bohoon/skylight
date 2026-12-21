@@ -6,6 +6,8 @@ use rune::{Key, KeyEvent};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Open(u32),
+    /// R1：旧 sidebar 新建会话卡带项目/名称/存在策略等完整参数的 serial.open。
+    OpenJson(String),
     Write(String),
     Read,
     Snapshot,
@@ -230,7 +232,7 @@ pub fn receive(s: &mut State, id: String, op: Op, result: Result<Json, String>) 
         Err(e) => s.host_action_error = Some(format!("{id} · {e}")),
         Ok(value) => {
             let msg = match op {
-                Op::Open(_) => {
+                Op::Open(_) | Op::OpenJson(_) => {
                     if let Some(id) = value
                         .get("session")
                         .and_then(|v| v.get("id"))
