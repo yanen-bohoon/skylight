@@ -189,7 +189,7 @@ fn enqueue(s: &mut State, request: FlashRequest) -> bool {
         Some(tx) => match tx.try_send(HostCommand::Flash(request)) {
             Ok(()) => true,
             Err(_) => {
-                s.host_action_error = Some("烧录队列已满（同时只允许一个烧录请求）或 Host 未就绪".into());
+                s.host_action_error = Some("烧录队列已满或 Host 未就绪".into());
                 false
             }
         },
@@ -254,7 +254,7 @@ pub(crate) fn plan(s: &mut State) {
         s.flash.plan = None;
         s.flash.outcome = None;
         s.flash.device_lost = false;
-        s.flash.note = "正在生成烧录计划（Host 校验固件与参数）…".into();
+        s.flash.note = "正在生成烧录计划…".into();
     }
 }
 
@@ -267,13 +267,13 @@ pub(crate) fn start(s: &mut State) {
         return;
     }
     let Some(plan) = s.flash.plan.clone() else {
-        s.flash.note = "请先生成烧录计划（计划成功后才能确认烧录）".into();
+        s.flash.note = "请先生成烧录计划".into();
         return;
     };
     let fields = s.flash.fields();
     if fields != plan.fields {
         s.flash.plan = None;
-        s.flash.note = "字段已修改，请重新生成计划后再确认".into();
+        s.flash.note = "字段已修改，请重新生成计划".into();
         return;
     }
     let params = match fields.params_json("flash") {
@@ -302,7 +302,7 @@ pub(crate) fn start(s: &mut State) {
         });
         s.flash.outcome = None;
         s.flash.device_lost = false;
-        s.flash.note = "烧录请求已发送，等待 Host 挂起串口会话…".into();
+        s.flash.note = "烧录请求已发送…".into();
     }
 }
 
@@ -311,7 +311,7 @@ pub(crate) fn cancel(s: &mut State) {
         return;
     };
     if request.action != "flash" {
-        s.flash.note = "计划请求不进入烧录窗口，不支持取消".into();
+        s.flash.note = "计划请求不支持取消".into();
         return;
     }
     if request.cancel_requested {
@@ -324,7 +324,7 @@ pub(crate) fn cancel(s: &mut State) {
     if let Some(tx) = &s.host_cmd {
         let _ = tx.try_send(HostCommand::FlashCancel(request_id));
     }
-    s.flash.note = "已请求取消（Host 仅在写入前安全点生效；写入开始后不中断本次烧录）".into();
+    s.flash.note = "已请求取消".into();
 }
 
 /// 选中串口会话的 presence / 设备丢失迁移（由 `apply_sessions` 与 `poll` 调用）。
@@ -400,7 +400,7 @@ pub(crate) fn receive(s: &mut State, request_id: u64, outcome: FlashRpcOutcome) 
             s.flash.note = if cancelled_before_send {
                 "已取消：请求尚未发送到 Host".into()
             } else {
-                "烧录请求未取得 Host 结果（见结果行）".into()
+                "烧录请求未取得 Host 结果".into()
             };
         }
         FlashRpcOutcome::Result { json, status: _, cancelled } => {
@@ -414,9 +414,9 @@ pub(crate) fn receive(s: &mut State, request_id: u64, outcome: FlashRpcOutcome) 
                 if let Some(plan) = parse_plan(&json, &inflight.fields) {
                     s.flash.plan = Some(plan);
                     s.flash.note = if inflight.cancel_requested {
-                        "计划已生成（取消请求未生效：plan 不进入烧录窗口）".into()
+                        "计划已生成 · 取消未生效".into()
                     } else {
-                        "计划已生成（固件大小与 SHA-256 由 Host 校验）；确认后才会写入".into()
+                        "计划已生成".into()
                     };
                 } else {
                     let mut failed = Outcome::simple(false, "plan", "flash/invalid-plan", "Host 返回的 plan 缺少必要字段");
@@ -430,7 +430,7 @@ pub(crate) fn receive(s: &mut State, request_id: u64, outcome: FlashRpcOutcome) 
                 let mut parsed = parse_outcome(true, &action, &json, false);
                 parsed.cancel_not_honored = inflight.cancel_requested && inflight.action == "flash";
                 s.flash.note = if parsed.cancel_not_honored {
-                    "已请求取消，但 Host 在写入开始后不中断本次烧录：本次已完成".into()
+                    "已请求取消 · 本次已完成".into()
                 } else if action == "erase" {
                     "擦除完成".into()
                 } else {
@@ -461,7 +461,7 @@ pub(crate) fn receive(s: &mut State, request_id: u64, outcome: FlashRpcOutcome) 
                 s.flash.device_lost = true;
             }
             s.flash.note = if parsed.cancelled {
-                "已取消：Host 在安全点确认，未写入".into()
+                "已取消：未写入".into()
             } else if code == "flash/device-lost" {
                 format!("设备丢失（{code}）：{}", failure_label(&code))
             } else {
@@ -644,7 +644,7 @@ pub(crate) fn result_lines(outcome: &Outcome) -> Vec<String> {
         }
         lines.push(head);
         if outcome.cancel_not_honored {
-            lines.push("取消请求未生效：写入已开始，Host 按 finish 策略完成本次烧录".into());
+            lines.push("取消未生效：写入已开始".into());
         }
     } else if outcome.cancelled {
         lines.push(format!(
@@ -690,7 +690,7 @@ pub(crate) fn status_line(s: &State) -> String {
     if let Some(request) = &p.request {
         if request.action == "flash" {
             if request.cancel_requested {
-                parts.push("已请求取消（写入前安全点生效；写入开始后不中断）".to_string());
+                parts.push("已请求取消".to_string());
             } else {
                 parts.push("烧录请求进行中 · 等待 Host 响应".to_string());
             }
@@ -706,7 +706,7 @@ pub(crate) fn status_line(s: &State) -> String {
     parts.push(format!("本会话烧录输出 {flash_lines} 行"));
     if let Some(outcome) = &p.outcome {
         if outcome.ok && outcome.cancel_not_honored {
-            parts.push("取消未生效（写入已开始）".to_string());
+            parts.push("取消未生效".to_string());
         }
     }
     parts.join(" · ")
@@ -740,12 +740,12 @@ pub(crate) fn banner_state(s: &State) -> Option<(String, BannerTone)> {
         }
         if s.flash.cancel_requested() {
             return Some((
-                "烧录中 · 已请求取消（Host 在写入前安全点生效；写入开始后不中断）".to_string(),
+                "烧录中 · 已请求取消".to_string(),
                 BannerTone::Warn,
             ));
         }
         return Some((
-            "烧录中 · 串口已挂起（Host 未提供百分比进度，esptool 输出实时写入日志）".to_string(),
+            "烧录中 · 串口已挂起".to_string(),
             BannerTone::Warn,
         ));
     }
@@ -753,7 +753,7 @@ pub(crate) fn banner_state(s: &State) -> Option<(String, BannerTone)> {
         return None;
     }
     if s.flash.in_flight_action() == Some("flash") {
-        return Some(("烧录请求已发送 · 等待 Host 挂起串口会话…".to_string(), BannerTone::Muted));
+        return Some(("烧录请求已发送".to_string(), BannerTone::Muted));
     }
     if s.flash.device_lost {
         let Some(id) = s.host_selected.as_deref() else {
@@ -765,17 +765,33 @@ pub(crate) fn banner_state(s: &State) -> Option<(String, BannerTone)> {
         if session.session_type == "serial" && !session.online() {
             if session.state == "error" {
                 return Some((
-                    "设备丢失 · 严格会话已置错误（device/offline），请重试会话".to_string(),
+                    "设备丢失 · 严格会话已置错误".to_string(),
                     BannerTone::Danger,
                 ));
             }
             return Some((
-                format!("设备丢失 · 会话保留并等待设备（{} / {}）", session.state, session.presence),
+                format!("设备丢失 · 等待设备（{} / {}）", session.state, session.presence),
                 BannerTone::Warn,
             ));
         }
     }
     None
+}
+
+/// ui-copy 截图场景：把 Panel 置为「烧录中 · 已请求取消」的界面状态（--scene 入口专用）。
+pub(crate) fn scene_mark_cancel_requested(s: &mut State) {
+    s.flash.request = Some(InFlight {
+        request_id: 0,
+        action: "flash".to_string(),
+        operation_id: "ui-copy".to_string(),
+        fields: s.flash.fields(),
+        cancel_requested: true,
+    });
+}
+
+/// ui-copy 截图场景：让 Panel 归属当前选中会话，避免首帧 sync 清掉夹具状态。
+pub(crate) fn scene_claim_owner(s: &mut State) {
+    s.flash.owner = s.host_selected.clone();
 }
 
 #[cfg(test)]
@@ -907,6 +923,6 @@ mod tests {
         let mut outcome = parse_outcome(true, "flash", &crate::host_source::parse_json(r#"{"ok":true,"action":"flash"}"#).unwrap(), false);
         outcome.cancel_not_honored = true;
         let lines = result_lines(&outcome);
-        assert!(lines.iter().any(|line| line.contains("取消请求未生效")));
+        assert!(lines.iter().any(|line| line.contains("取消未生效")));
     }
 }

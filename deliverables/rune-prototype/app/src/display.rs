@@ -313,7 +313,7 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
         .radius(9.0)
         .fill(fill)
         .center()
-        .help(if s.host_mode { "数据源：Host（生产入口）" } else { "数据源：夹具（BENCH-SIMULATED）" })
+        .help(if s.host_mode { "数据源：Host" } else { "数据源：夹具" })
         .child(text(label).font(tokens::UI_11_TIGHT).color(ink))
 }
 
@@ -457,7 +457,7 @@ fn section_header(s: &State, t: &tokens::Tokens) -> El {
                     "tree-history",
                     icons::HISTORY,
                     t,
-                    "历史会话（日志与 SSH 归档）",
+                    "历史会话",
                     Some(|s: &mut State, _tx: &mut rune::Tx| {
                         s.settings_open = false;
                         s.drawer_open = false;
@@ -502,7 +502,7 @@ fn header_icon(
         .focusable(enabled)
         .role("button")
         .label(label)
-        .help(if enabled { label } else { "原型未实现" })
+        .help(if enabled { label } else { "不可用" })
         .disabled(!enabled)
         // R3 64：图标键禁用 .6 透明度（旧 .sh-icon-btn:disabled）。
         .opacity(if enabled { 1.0 } else { 0.6 })
@@ -1309,7 +1309,7 @@ fn sidebar_bottom(s: &State, t: &tokens::Tokens) -> El {
                 .disabled(!can_split)
                 .opacity(if can_split { 1.0 } else { 0.6 })
                 .role("button")
-                .label(if can_split { if split_on { "退出分栏" } else { "左右分栏" } } else { "切换布局（需要至少两个会话）" })
+                .label(if can_split { if split_on { "退出分栏" } else { "左右分栏" } } else { "切换布局" })
                 .help(if can_split { "左右分栏" } else { "需要至少两个会话" })
                 .on_press(|s: &mut State, _tx: &mut rune::Tx| host_toggle_split(s))
                 .child(icons::icon_stroke(
@@ -1498,15 +1498,15 @@ fn host_presence_banners(s: &State, t: &tokens::Tokens) -> Vec<El> {
                 t,
                 PresenceTone::Warn,
                 format!("数据不连续：已丢弃 {} 行", s.host_status.gap_lines),
-                Some("Host 在这条连接上因消费过慢丢弃了日志帧；重载会话会用新快照补齐缓冲区里仍然保留的行。".to_string()),
+                None,
             ));
         }
         if s.host_dropped_lines > 0 {
             out.push(presence_banner(
                 t,
                 PresenceTone::Warn,
-                format!("Host 缓冲：真丢 {} 行（重载补不回）", s.host_dropped_lines),
-                Some("已归档的行还在日志文件里；真丢的行重载也补不回。客户端已经收到的行不受影响。".to_string()),
+                format!("Host 缓冲：真丢 {} 行", s.host_dropped_lines),
+                None,
             ));
         }
         if s.host_status.snapshot_truncated_lines > 0 {
@@ -1514,7 +1514,7 @@ fn host_presence_banners(s: &State, t: &tokens::Tokens) -> Vec<El> {
                 t,
                 PresenceTone::Warn,
                 format!("数据不连续：已丢弃 {} 行", s.host_status.snapshot_truncated_lines),
-                Some("Host 在这条连接上因消费过慢丢弃了日志帧；重载会话会用新快照补齐缓冲区里仍然保留的行。".to_string()),
+                None,
             ));
         }
         // R2 32：终端串流状态（terminal-view.js:451-704 的 stream-silent / frozen / close-failed / debug-waiting 等）。
@@ -1522,8 +1522,8 @@ fn host_presence_banners(s: &State, t: &tokens::Tokens) -> Vec<El> {
             out.push(presence_banner(
                 t,
                 PresenceTone::Danger,
-                format!("数据流已中断 {} 秒（收不到 Host 任何帧）", s.stream_silent_secs),
-                Some("日志、状态与速率都停在最后一帧上，等待不会自己恢复；连接或消费端可能已卡死。".to_string()),
+                format!("数据流已中断 {} 秒", s.stream_silent_secs),
+                None,
             ));
         }
         if s.stream_frozen_skipped > 0 {
@@ -1539,7 +1539,7 @@ fn host_presence_banners(s: &State, t: &tokens::Tokens) -> Vec<El> {
                 t,
                 PresenceTone::Danger,
                 "断开失败，已恢复刷新",
-                Some("关闭请求没有完成，日志已恢复接收；冻结期间到达的行由新快照补回，任何丢失数字都只认宿主自己的账。".to_string()),
+                None,
             ));
         }
         if s.debug_waiting {
@@ -1547,7 +1547,7 @@ fn host_presence_banners(s: &State, t: &tokens::Tokens) -> Vec<El> {
                 t,
                 PresenceTone::Warn,
                 "调试等待",
-                Some("等待调试目标/命令进入可判定状态；只影响本会话。".to_string()),
+                None,
             ));
         }
     }
@@ -1646,7 +1646,7 @@ fn observation_block(s: &State, session_id: &str, t: &tokens::Tokens, compact: b
                 .w_full()
                 .items_center()
                 .gap(6.0)
-                .child(text("只读观测记录").font(tokens::UI_12_STRONG).color(t.text1))
+                .child(text("只读观测").font(tokens::UI_12_STRONG).color(t.text1))
                 .child(text(counts).font(tokens::MONO_11).color(t.text3))
                 .child(el().grow(1.0))
                 .child(
@@ -1682,7 +1682,7 @@ fn observation_block(s: &State, session_id: &str, t: &tokens::Tokens, compact: b
     }
     if let Some(error) = view.state.and_then(|info| info.error.as_ref()) {
         block = block.child(
-            text(format!("设备状态读取失败（保留上一拍）：{error}"))
+            text(format!("设备状态读取失败：{error}"))
                 .key(format!("b6-state-error-{session_id}"))
                 .font(tokens::UI_11)
                 .color(t.danger)
@@ -1696,7 +1696,7 @@ fn observation_block(s: &State, session_id: &str, t: &tokens::Tokens, compact: b
     let limit = if compact { 3 } else { 5 };
     if visible.is_empty() {
         block = block.child(
-            text("暂无调试操作记录（Agent 未发起时为空；窗口不会主动发起）")
+            text("暂无调试操作记录")
                 .key(format!("b6-records-empty-{session_id}"))
                 .font(tokens::UI_11)
                 .color(t.text3)
@@ -1827,7 +1827,7 @@ fn observation_scene(
                 .gap(6.0)
                 .child(icons::icon(icons::TERMINAL, 13.0, t.agent))
                 .child(
-                    text("只读现场（本地展开，零请求）")
+                    text("只读现场")
                         .font(tokens::UI_11_TIGHT)
                         .color(t.agent),
                 )
@@ -1856,7 +1856,7 @@ fn observation_scene(
         );
     if pinned {
         scene = scene.child(
-            text("该记录已滑出 Host 最近 16 条窗口：窗口侧保留引用，正文到期自动撤回，不显示旧值。")
+            text("已滑出 Host 最近 16 条窗口 · 正文到期自动撤回")
                 .font(tokens::UI_11)
                 .color(t.warn_ink)
                 .max_lines(2),
@@ -1883,11 +1883,7 @@ fn observation_scene(
                 .selectable(true),
         );
     }
-    scene.child(body).child(
-        text("展开/收起只改本地视图；窗口侧零 debug.* 请求。")
-            .font(tokens::UI_11)
-            .color(t.text3),
-    )
+    scene.child(body)
 }
 
 fn content(s: &State, t: &tokens::Tokens) -> El {
@@ -2085,7 +2081,7 @@ fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
     if line_count == 0 {
         log = log.child(
             text(if host_session(s, id).is_some_and(|session| session.session_type == "ssh") {
-                "SSH 终端（B4 接入）"
+                "SSH 终端"
             } else {
                 "等待该会话日志…"
             })
@@ -2490,8 +2486,8 @@ fn fixture_tab(s: &State, t: &tokens::Tokens) -> El {
                         .disabled(true)
                         .opacity(0.6)
                         .role("button")
-                        .label("关闭会话（原型未实现）")
-                        .help("原型未实现")
+                        .label("关闭会话")
+                        .help("不可用")
                         .child(icons::icon(icons::CLOSE, 11.0, t.accent)),
                 ),
         )
@@ -3659,7 +3655,7 @@ fn history_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
                 .w_full()
                 .items_center()
                 .gap(6.0)
-                .child(text("日志会话（logs.sessions）").font(tokens::UI_12_STRONG).color(t.text1))
+                .child(text("日志会话").font(tokens::UI_12_STRONG).color(t.text1))
                 .child(el().grow(1.0))
                 .child(history_button(
                     "history-refresh-left",
@@ -3679,7 +3675,7 @@ fn history_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         left = left.child(history_note(
             "history-sessions-empty".to_string(),
             if s.history.sessions_loaded {
-                "没有可读日志会话（Host 归档为空）".to_string()
+                "没有可读日志会话".to_string()
             } else {
                 "读取日志会话列表…".to_string()
             },
@@ -3870,7 +3866,7 @@ fn history_viewer(s: &State, t: &tokens::Tokens) -> El {
     let Some(session_id) = selected else {
         return right.child(
             history_note_text(
-                "从左侧选择日志会话或 SSH 归档。打开查看器不触碰硬件。".to_string(),
+                "从左侧选择日志会话或 SSH 归档。".to_string(),
                 t.text3,
                 t,
             )
@@ -4055,7 +4051,7 @@ fn log_viewer_sheet(s: &State, t: &tokens::Tokens, win_w: f32) -> El {
             }
             text(meta).font(tokens::UI_11).color(t.text3)
         })
-        .child(if warning1 { text(format!("过滤只作用于已加载的 {} 行，更早的内容还没读进来；继续往下翻会自动按同一条件筛。", lines.len())).font(tokens::UI_11).color(t.warn_ink).px(8.0).py(3.0).fill(t.warn_soft).border_sides([3.0,0.0,0.0,0.0], t.warn) } else { text("").font(tokens::UI_11) })
+        .child(if warning1 { text(format!("过滤只作用于已加载的 {} 行", lines.len())).font(tokens::UI_11).color(t.warn_ink).px(8.0).py(3.0).fill(t.warn_soft).border_sides([3.0,0.0,0.0,0.0], t.warn) } else { text("").font(tokens::UI_11) })
         .child(body)
         .child(
             row().w_full().gap(8.0).items_center().pt(4.0)
@@ -4964,7 +4960,7 @@ fn shutdown_p12_card(s: &State, t: &tokens::Tokens) -> El {
                 .pt(10.0)
                 .pb(10.0),
         )
-        .child(text("串口与 SSH 由主机提供；主机停止后这些会话已全部断开。").font(tokens::UI_12).color(t.text2).px(16.0).pb(12.0));
+        .child(text("串口与 SSH 会话已全部断开。").font(tokens::UI_12).color(t.text2).px(16.0).pb(12.0));
     if !reason.is_empty() {
         card = card.child(text(reason).font(tokens::UI_12).color(t.text1).px(16.0).pb(6.0));
     }

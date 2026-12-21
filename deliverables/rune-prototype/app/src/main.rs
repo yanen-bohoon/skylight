@@ -1233,6 +1233,226 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.tab_open = false;
         s.live = false;
     }),
+    // ── ui-copy 文案收敛截图场景（--scene 仅测试入口） ──
+    ("ui-copy-gap-banner", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.host_subscriptions.insert("s1".to_string(), 1);
+        s.host_status.gap_lines = 3;
+    }),
+    ("ui-copy-archived-banner", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.host_subscriptions.insert("s1".to_string(), 1);
+        s.host_status.snapshot_truncated_lines = 2;
+        s.host_status.snapshot_archived_lines = 4;
+    }),
+    ("ui-copy-frozen-banner", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.host_subscriptions.insert("s1".to_string(), 1);
+        s.stream_silent_secs = 42;
+        s.stream_frozen_skipped = 5;
+        s.close_failed = true;
+        s.debug_waiting = true;
+    }),
+    ("ui-copy-filter-scope", |s| {
+        s.scene = Scene::Idle;
+        s.dark = true;
+        s.live = false;
+        s.selected = false;
+        s.tab_open = false;
+        s.history.viewer_open = true;
+        s.history.selected_name = Some("serial-log-1".to_string());
+        s.history.viewer_source = 1;
+        s.history.lines = (0..60)
+            .map(|i| crate::history::HistoryLine {
+                t: Some(1730000000000.0 + i as f64 * 1000.0),
+                s: if i % 3 == 0 { "rx".to_string() } else { "tx".to_string() },
+                x: format!("log line {i} payload\n"),
+            })
+            .collect();
+    }),
+    ("ui-copy-observe-empty", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.observe.devices = vec![crate::observe::DeviceView {
+            device_id: "dev-com7".to_string(),
+            project_key: "demo".to_string(),
+            alias: "COM7".to_string(),
+            binding: String::new(),
+            endpoints: vec![crate::observe::EndpointView {
+                endpoint_id: "ep-com7".to_string(),
+                kind: "serial".to_string(),
+                locator: "COM7".to_string(),
+                binding: String::new(),
+                device_id: Some("dev-com7".to_string()),
+                present: true,
+                binding_evidence: Vec::new(),
+            }],
+            identity_values: Vec::new(),
+        }];
+        s.observe_open.insert("s1".to_string(), true);
+    }),
+    ("ui-copy-observe-expired", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.observe.devices = vec![crate::observe::DeviceView {
+            device_id: "dev-com7".to_string(),
+            project_key: "demo".to_string(),
+            alias: "COM7".to_string(),
+            binding: String::new(),
+            endpoints: vec![crate::observe::EndpointView {
+                endpoint_id: "ep-com7".to_string(),
+                kind: "serial".to_string(),
+                locator: "COM7".to_string(),
+                binding: String::new(),
+                device_id: Some("dev-com7".to_string()),
+                present: true,
+                binding_evidence: Vec::new(),
+            }],
+            identity_values: Vec::new(),
+        }];
+        s.observe_open.insert("s1".to_string(), true);
+        s.observe_reading.insert("s1".to_string(), "op:op-1".to_string());
+        s.observe.records.insert(
+            "dev-com7".to_string(),
+            vec![crate::observe::OperationRecord {
+                key: "op:op-1".to_string(),
+                device_id: "dev-com7".to_string(),
+                operation_id: Some("op-1".to_string()),
+                operation_key: None,
+                action: "debug.control.capture".to_string(),
+                phase: "succeeded".to_string(),
+                core_state: None,
+                restore: None,
+                session_id: Some("s1".to_string()),
+                observed_at: Some(1000.0),
+                host_time: Some(1000.0),
+                snapshot_id: Some("snap-1".to_string()),
+                snapshot_state: "expired".to_string(),
+                snapshot_expires_at: None,
+                expired: true,
+                expired_reason: Some("snapshot-expired".to_string()),
+                stale: false,
+                stale_reason: None,
+                capture_status: None,
+                before: None,
+                after: None,
+                stop_id: None,
+                error: None,
+                warning: None,
+                simulated: false,
+                text: String::new(),
+                evidence_ref: None,
+                result: None,
+                snapshot_excerpt: None,
+                experiment_excerpt: None,
+                experiment_notice: None,
+                excerpt_omitted: false,
+                body_notice: Some("正文已过期".to_string()),
+                first_seen_at: 1000.0,
+                last_seen_at: 1000.0,
+            }],
+        );
+    }),
+    ("ui-copy-history-empty", |s| {
+        s.scene = Scene::Idle;
+        s.dark = true;
+        s.live = false;
+        s.selected = false;
+        s.tab_open = false;
+        s.history.open = true;
+        s.history.sessions_loaded = true;
+    }),
+    ("ui-copy-flash-plan", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        crate::flash::scene_claim_owner(s);
+        s.flash.open = true;
+        s.flash.firmware = TextEdit::new("C:\\rune-fixture\\app.bin");
+        s.flash.offset = TextEdit::new("0x10000");
+        s.flash.chip = TextEdit::new("esp32s3");
+        s.flash.baud = TextEdit::new("115200");
+        s.flash.plan = Some(crate::flash::Plan {
+            firmware_path: "C:\\rune-fixture\\app.bin".to_string(),
+            size: 65536,
+            sha256: "a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718".to_string(),
+            port: "COM7".to_string(),
+            chip: "esp32s3".to_string(),
+            offset: "0x10000".to_string(),
+            baud_rate: 115200,
+            verify: true,
+            command_preview: "python -m esptool write_flash 0x10000 C:\\rune-fixture\\app.bin".to_string(),
+            fields: crate::flash::Fields {
+                firmware: "C:\\rune-fixture\\app.bin".to_string(),
+                offset: "0x10000".to_string(),
+                chip: "esp32s3".to_string(),
+                baud: "115200".to_string(),
+                verify: true,
+            },
+        });
+        s.flash.note = "计划已生成".to_string();
+    }),
+    ("ui-copy-flash-cancel", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        crate::flash::scene_claim_owner(s);
+        s.flash.open = true;
+        if let Some(session) = s.host_sessions.get_mut(0) {
+            session.presence = "suspended".to_string();
+        }
+        crate::flash::scene_mark_cancel_requested(s);
+        s.flash.note = "已请求取消".to_string();
+        s.flash.outcome = Some(crate::flash::Outcome {
+            ok: false,
+            action: "flash".to_string(),
+            code: "session/aborted".to_string(),
+            message: String::new(),
+            cancelled: true,
+            cancel_not_honored: false,
+            verification: String::new(),
+            duration_ms: None,
+            exit_code: None,
+            output_truncated: false,
+            output_omitted_chars: 0,
+            stdout_chars: 0,
+            stderr_chars: 0,
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+        });
+    }),
+    ("ui-copy-flash-device-lost", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        crate::flash::scene_claim_owner(s);
+        s.flash.open = true;
+        if let Some(session) = s.host_sessions.get_mut(0) {
+            session.state = "error".to_string();
+            session.presence = "offline".to_string();
+        }
+        s.flash.device_lost = true;
+        s.flash.note = "设备丢失".to_string();
+    }),
+    ("ui-copy-settings-saved", |s| {
+        s.dark = true;
+        s.settings_open = true;
+        s.appearance_choice = 1;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        s.settings_status = 1;
+    }),
+    ("ui-copy-settings-error", |s| {
+        s.dark = true;
+        s.settings_open = true;
+        s.appearance_choice = 1;
+        s.selected = false;
+        s.tab_open = false;
+        s.live = false;
+        s.settings_status = 2;
+        s.settings_status_message = "最大日志行数必须是 1000–1000000 的数字".to_string();
+    }),
 ];
 
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
