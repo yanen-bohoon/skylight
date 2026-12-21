@@ -100,6 +100,6 @@
   - `r3-settings-loaderror`：F20 设置加载错误行
   - `r3-main-dark` / `r3-main-light`：浅色主题主屏对照
 - 校验证实：`cargo test` 新增 4 单测（theme 2、settings_save、on_close_request）；theme 持久化用 `SKYLIGHT_APPEARANCE_FILE` 实跑（tap appearance-0 → file=light → 重启 scene idle 像素白=light）。
-- 复核：`D:/rune-parity-loop.md` 已修待复核（46–82 + F18–F20）
+- 复核：`D:/rune-parity-loop.md` 已关闭（复核 2026-12-21，找不同 worker 逐条读源码抽查通过，全 12 区域复扫 0 新增 → 全量收敛）
 
-提交：`56d9633`（rune-recon，R3 整改；工作树干净）。
+提交：`56d9633`（rune-recon，R3 整改；HEAD `497abbe` 只补 README 一行）；工作树干净。
