@@ -1,0 +1,154 @@
+{
+  "main": {
+    "file": "deliverables/evidence/debug-preconditions/merge-verify/main-npm-test.txt",
+    "summary": {
+      "tests": 2024,
+      "suites": 0,
+      "pass": 2015,
+      "fail": 3,
+      "cancelled": 0,
+      "skipped": 6,
+      "todo": 0,
+      "duration_ms": 304314.3735
+    },
+    "failed": [
+      {
+        "name": "每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary",
+        "reason": "AssertionError [ERR_ASSERTION]: git check-attr 没能启动：ENAMETOOLONG | + actual - expected | + Error: spawnSync git ENAMETOOLONG"
+      },
+      {
+        "name": "composition: every registered action reaches a real dependency (no *-unavailable)",
+        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal: | false !== true"
+      },
+      {
+        "name": "serial_session open forwards presence options and permits an intermittent open without portPath",
+        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal: | + actual - expected | ["
+      }
+    ],
+    "skipped": [
+      {
+        "name": "audit: file is 0600",
+        "reason": "POSIX file mode only: Windows stat reports 666 and chmod only toggles the read-only bit; owner-only access there comes from writeFileAtomically(mode 0600) + the user profile ACL"
+      },
+      {
+        "name": "B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包",
+        "reason": "当前环境不强制 POSIX 文件权限（可能以 root 运行）"
+      },
+      {
+        "name": "@real-device serial round trip writes and reads back over 60s",
+        "reason": "no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)"
+      },
+      {
+        "name": "@real-device slow open over 15s is a hint, not a failure",
+        "reason": "no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)"
+      },
+      {
+        "name": "@real-ssh ssh exec returns real stdout and exitCode",
+        "reason": "no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)"
+      },
+      {
+        "name": "@real-ssh an agent command matching a guard rule is blocked and audited",
+        "reason": "no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)"
+      }
+    ]
+  },
+  "branch": {
+    "file": "deliverables/evidence/debug-preconditions/merge-verify/branch-npm-test.txt",
+    "summary": {
+      "tests": 2028,
+      "suites": 0,
+      "pass": 2017,
+      "fail": 5,
+      "cancelled": 0,
+      "skipped": 6,
+      "todo": 0,
+      "duration_ms": 303529.2631
+    },
+    "failed": [
+      {
+        "name": "每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary",
+        "reason": "AssertionError [ERR_ASSERTION]: git check-attr 没能启动：ENAMETOOLONG | + actual - expected | + Error: spawnSync git ENAMETOOLONG"
+      },
+      {
+        "name": "composition: every registered action reaches a real dependency (no *-unavailable)",
+        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal: | false !== true"
+      },
+      {
+        "name": "serial_session open forwards presence options and permits an intermittent open without portPath",
+        "reason": "AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal: | + actual - expected | ["
+      },
+      {
+        "name": "tools: required arrays and enums are identical to the frozen contract for all 17",
+        "reason": "AssertionError [ERR_ASSERTION]: debug_control properties | + actual - expected | ... Skipped lines"
+      },
+      {
+        "name": "tools: the v0 limitation paragraph is gone from every description",
+        "reason": "AssertionError [ERR_ASSERTION]: debug_control must keep its usage example"
+      }
+    ],
+    "skipped": [
+      {
+        "name": "audit: file is 0600",
+        "reason": "POSIX file mode only: Windows stat reports 666 and chmod only toggles the read-only bit; owner-only access there comes from writeFileAtomically(mode 0600) + the user profile ACL"
+      },
+      {
+        "name": "B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包",
+        "reason": "当前环境不强制 POSIX 文件权限（可能以 root 运行）"
+      },
+      {
+        "name": "@real-device serial round trip writes and reads back over 60s",
+        "reason": "no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)"
+      },
+      {
+        "name": "@real-device slow open over 15s is a hint, not a failure",
+        "reason": "no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)"
+      },
+      {
+        "name": "@real-ssh ssh exec returns real stdout and exitCode",
+        "reason": "no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)"
+      },
+      {
+        "name": "@real-ssh an agent command matching a guard rule is blocked and audited",
+        "reason": "no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)"
+      }
+    ]
+  },
+  "redOnlyMain": [],
+  "redOnlyBranch": [
+    "tools: required arrays and enums are identical to the frozen contract for all 17",
+    "tools: the v0 limitation paragraph is gone from every description"
+  ],
+  "redCommon": [
+    "每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary",
+    "composition: every registered action reaches a real dependency (no *-unavailable)",
+    "serial_session open forwards presence options and permits an intermittent open without portPath"
+  ],
+  "skipOnlyMain": [],
+  "skipOnlyBranch": [],
+  "skipCommon": [
+    {
+      "name": "audit: file is 0600",
+      "reason": "POSIX file mode only: Windows stat reports 666 and chmod only toggles the read-only bit; owner-only access there comes from writeFileAtomically(mode 0600) + the user profile ACL"
+    },
+    {
+      "name": "B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包",
+      "reason": "当前环境不强制 POSIX 文件权限（可能以 root 运行）"
+    },
+    {
+      "name": "@real-device serial round trip writes and reads back over 60s",
+      "reason": "no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)"
+    },
+    {
+      "name": "@real-device slow open over 15s is a hint, not a failure",
+      "reason": "no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)"
+    },
+    {
+      "name": "@real-ssh ssh exec returns real stdout and exitCode",
+      "reason": "no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)"
+    },
+    {
+      "name": "@real-ssh an agent command matching a guard rule is blocked and audited",
+      "reason": "no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)"
+    }
+  ]
+}
