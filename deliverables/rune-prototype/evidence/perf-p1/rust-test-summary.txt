@@ -1,0 +1,35 @@
+## P1 Rust tests
+cmd: cargo test --offline --target-dir D:\rune-target  (cwd: deliverables/rune-prototype/app)
+exit: 0
+test result: ok. 113 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+## P1 targeted tests (all ok)
+test event_hub::tests::adaptive_policy_scales_with_pressure ... ok
+test event_hub::tests::single_event_over_total_line_budget_stays_queued_not_dropped ... ok
+test event_hub::tests::control_events_are_bounded_and_accounted ... ok
+test event_hub::tests::session_queues_are_isolated_and_fair_round_robin ... ok
+test event_hub::tests::flood_session_never_starves_other_and_drains_progressively ... ok
+test event_hub::tests::per_session_overflow_is_accounted_explicitly ... ok
+test event_hub::tests::log_frame_truncation_is_accounted_against_snapshot_limit ... ok
+test event_hub::tests::drain_merges_publish_chunks_up_to_adaptive_coalesce_limit ... ok
+test event_hub::tests::publish_coalesces_tail_appends_and_bounds_memory ... ok
+test ssh::tests::redact ... ok
+test ssh::tests::codes ... ok
+test tests::hidden_window_pauses_redraw_keeps_applying_and_resyncs_on_show ... ok
+test tests::adaptive_pacing_gates_backlog_and_bounds_work_per_pump ... ok
+test tests::hidden_overflow_is_accounted_and_reported_after_show ... ok
+test tests::host_event_hub_fair_and_background_updates_do_not_redraw_active_log ... ok
+test vt::tests::blank_snapshot_has_rows_and_cols ... ok
+test tests::split_session_changes_are_marked_only_for_split_region ... ok
+test tests::per_session_overflow_is_accounted_and_visible_in_banner ... ok
+test vt::tests::alternate_screen_cursor_and_application_mode_survive_snapshot ... ok
+test vt::tests::parses_chunked_bytes_off_ui_thread_and_publishes_styled_runs ... ok
+test vt::tests::serial_raw_decodes_and_validates_on_worker_and_reports_offset ... ok
+test vt::tests::reset_message_and_generation_gate_drop_stale_bytes ... ok
+test ssh::tests::stream_generation_and_ownership ... ok
+
+## Build
+cmd: cargo build --offline --target-dir D:\rune-target
+exit: 0
+warning: `rune-skylight-prototype` (bin "rune-skylight-prototype") generated 52 warnings (run `cargo fix --bin "rune-skylight-prototype" -p rune-skylight-prototype` to apply 6 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 28.73s

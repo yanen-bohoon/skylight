@@ -19,6 +19,7 @@ use rune::{
 };
 
 use crate::Scene;
+use crate::vt::{VtColor, VtSnapshot};
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // R3 61：跟随系统 = 读系统偏好（`cx.system_dark()` 是 `prefers-color-scheme` 的 Rune 等价）。
@@ -3006,6 +3007,20 @@ fn startup_placeholder(t: &tokens::Tokens) -> El {
 }
 
 fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
+    // P1 局部刷新：副栏只在该会话缓冲版本/主题/类型变化时重建（不再每帧重建最多 120 行）。
+    let buffer = s.host_buffers.get(id);
+    let revision = buffer.map_or(0, |b| b.revision.wrapping_add(1));
+    let line_count = buffer.map_or(0, |b| b.lines.len());
+    let is_ssh = host_session(s, id).is_some_and(|session| session.session_type == "ssh");
+    let dark = crate::theme::is_dark(s);
+    memo(
+        format!("split-pane-{id}"),
+        (revision, line_count, is_ssh, dark),
+        || split_pane_inner(s, id, t),
+    )
+}
+
+fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
     // R2 34：旧版 .dsl-pane.dsl-pane-secondary-split（accent 45% 混色边框）；
     // 旧版没有分栏头/脚信息条（Rune 新增的 34px 头 + 24px 脚已删）。
     let buffer: Option<&SessionBuffer> = s.host_buffers.get(id);
@@ -3762,15 +3777,50 @@ fn pane_icon_button(
     button
 }
 
+fn serial_vt_pane(s: &State, t: &tokens::Tokens) -> El {
+    let screen = &s.serial.screen;
+    let mut pane = col()
+        .key("serial-vt")
+        .grow(1.)
+        .min_h(0.)
+        .fill(t.bg0)
+        .padding(8.)
+        .focusable(true)
+        .on_key(serial::key);
+    let (rows, cols) = (screen.rows, screen.cols);
+    let (y, x) = screen.cursor;
+    pane = pane.child(
+        text(format!(
+            "VT {cols}×{rows} · {} · 光标 {},{}",
+            if screen.alternate_screen { "ALT" } else { "主屏" },
+            y + 1,
+            x + 1
+        ))
+        .font(tokens::UI_12)
+        .color(t.accent),
+    );
+    for r in 0..rows {
+        pane = pane.child(vt_row(screen, r, t));
+    }
+    pane
+}
+
 fn log_area(s: &State, t: &tokens::Tokens) -> El {
-    if s.serial.vt.is_some() && s.serial.vt==serial::target(s){
-        let screen=s.serial.parser.screen();
-        let mut pane=col().key("serial-vt").grow(1.).min_h(0.).fill(t.bg0).padding(8.).focusable(true).on_key(serial::key);
-        let (rows,cols)=screen.size();
-        let (y,x)=screen.cursor_position();
-        pane=pane.child(text(format!("VT {cols}×{rows} · {} · 光标 {},{}",if screen.alternate_screen(){"ALT"}else{"主屏"},y+1,x+1)).font(tokens::UI_12).color(t.accent));
-        for r in 0..rows {pane=pane.child(vt_row(screen,r,t));}
-        return pane;
+    if s.serial.vt.is_some() && s.serial.vt == serial::target(s) {
+        // P1 局部刷新：VT 面板只在后台快照版本变化/主题变化时重建。
+        let screen = &s.serial.screen;
+        return memo(
+            "serial-vt",
+            (
+                screen.revision,
+                screen.rows,
+                screen.cols,
+                screen.alternate_screen,
+                crate::theme::is_dark(s),
+                s.serial.vt.clone(),
+            ),
+            || serial_vt_pane(s, t),
+        );
     }
     let hidden_above = s.first_visible;
     let visible = s.visible_count();
@@ -3916,6 +3966,36 @@ fn log_time_text(seq: u64) -> String {
 }
 
 fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
+    // P1 局部刷新：主日志视口只在活动会话日志版本/显示设置/主题/选中行变化时重建；
+    // 背景会话的日志追加不会递增活动 log_revision，因此不会重算这里。
+    let dark = crate::theme::is_dark(s);
+    let visible = s.visible_count();
+    // 嵌套元组保持 Hash 支持（单层元组上限 12 项）。
+    let version = (
+        (
+            s.log_revision,
+            visible,
+            s.total_rows(),
+            s.log_wrap_cols,
+            s.hex_view,
+            s.parse_on,
+            s.timestamps_on,
+            s.levels_on,
+        ),
+        (
+            s.pin_bottom,
+            s.log_selected,
+            dark,
+            s.search_term().to_string(),
+            s.auto_scroll,
+            s.follow_suspended,
+            s.host_mode,
+        ),
+    );
+    memo("log", version, || log_viewport_inner(s, t))
+}
+
+fn log_viewport_inner(s: &State, t: &tokens::Tokens) -> El {
     let text_color = t.success_ink;
     let hit_bg = t.warn.alpha(0.24);
     let row_border = t.border1;
@@ -7938,11 +8018,10 @@ fn serial_tools(s: &State, t: &tokens::Tokens) -> El {
         ));
     if s.serial.vt.is_some() {
         bar = bar.child(button("serial-size", "切换尺寸", |s| {
-            let screen = s.serial.parser.screen_mut();
-            if screen.size().1 == 80 {
-                screen.set_size(30, 100)
+            if s.serial.screen.cols == 80 {
+                serial::resize(s, 30, 100)
             } else {
-                screen.set_size(24, 80)
+                serial::resize(s, 24, 80)
             }
         }));
     }
@@ -7953,69 +8032,45 @@ fn serial_tools(s: &State, t: &tokens::Tokens) -> El {
     )
 }
 
-fn vt_color(c: vt100::Color, default: Color) -> Color {
+fn vt_color(c: VtColor, default: Color) -> Color {
     let rgb = match c {
-        vt100::Color::Default => return default,
-        vt100::Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
-        vt100::Color::Idx(n @ 0..=15) => [
+        VtColor::Default => return default,
+        VtColor::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        VtColor::Indexed(n @ 0..=15) => [
             0x151820, 0xcc4747, 0x249457, 0xb18c27, 0x5077d0, 0xa653b0, 0x308d9f, 0xbfc3cc,
             0x747c88, 0xff6666, 0x4ed780, 0xffdf61, 0x669eff, 0xee88ff, 0x56d9e7, 0xffffff,
         ][n as usize],
-        vt100::Color::Idx(n @ 16..=231) => {
+        VtColor::Indexed(n @ 16..=231) => {
             let v = n - 16;
             let component = |i: u8| [0, 95, 135, 175, 215, 255][i as usize];
             u32::from_be_bytes([0, component(v / 36), component(v / 6 % 6), component(v % 6)])
         }
-        vt100::Color::Idx(n) => u32::from(8 + (n - 232) * 10) * 0x010101,
+        VtColor::Indexed(n) => u32::from(8 + (n - 232) * 10) * 0x010101,
     };
     Color::srgb(rgb)
 }
 
-// Group adjacent cells by style. Width comes from terminal columns, including CJK continuations.
-fn vt_row(screen: &vt100::Screen, r: u16, t: &tokens::Tokens) -> El {
+// P1：后台快照已按“相邻同风格”合并成 run，并把光标反色/反显解析完；UI 只拼行。
+fn vt_row(snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
     // R2 35：旧 xterm 13px（ui-monospace / SFMono / Consolas / Liberation Mono）字号与行高。
     let mut line = row().h(18.);
-    let cols = screen.size().1;
-    let style = |x| {
-        let cell = screen.cell(r, x).unwrap();
-        (
-            cell.fgcolor(),
-            cell.bgcolor(),
-            cell.bold(),
-            cell.inverse() ^ (!screen.hide_cursor() && screen.cursor_position() == (r, x)),
-        )
-    };
-    let mut x = 0;
-    while x < cols {
-        let start = x;
-        let attr = style(x);
-        let mut run = String::new();
-        while x < cols && style(x) == attr {
-            let c = screen.cell(r, x).unwrap();
-            if !c.is_wide_continuation() {
-                run.push_str(if c.contents().is_empty() {
-                    " "
-                } else {
-                    c.contents()
-                });
-            }
-            x += 1;
-        }
-        let mut fg = vt_color(attr.0, t.text1);
-        let mut bg = vt_color(attr.1, t.bg0);
-        if attr.3 {
-            std::mem::swap(&mut fg, &mut bg);
-        }
+    for run in snapshot.row_runs(r) {
+        let fg = vt_color(run.style.fg, t.text1);
+        let bg = vt_color(run.style.bg, t.bg0);
         line = line.child(
-            row().w(f32::from(x - start) * 7.8).h(18.).fill(bg).child(
-                text(run)
-                    .font(if attr.2 {
-                        tokens::MONO_13_MED
-                    } else {
-                        tokens::MONO_13
-                    })
-                    .color(fg),
-            ),
+            row()
+                .w(f32::from(run.cols) * 7.8)
+                .h(18.)
+                .fill(bg)
+                .child(
+                    text(run.text.clone())
+                        .font(if run.style.bold {
+                            tokens::MONO_13_MED
+                        } else {
+                            tokens::MONO_13
+                        })
+                        .color(fg),
+                ),
         );
     }
     line
@@ -8370,8 +8425,8 @@ fn flash_sheet(s: &State, t: &tokens::Tokens) -> El {
 fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
     use ssh::Op;
     let p = &s.ssh;
-    let screen = p.parser.screen();
-    let (rows, cols) = screen.size();
+    let screen = &s.ssh.screen;
+    let (rows, cols) = (screen.rows, screen.cols);
     let tools = row()
         .gap(3.)
         .items_center()
@@ -8382,7 +8437,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
         .child(
             text(format!(
                 "SSH · {cols}×{rows} {} · {} · 排队 {}",
-                if screen.alternate_screen() { "ALT" } else { "" },
+                if screen.alternate_screen { "ALT" } else { "" },
                 p.owner,
                 p.waiting
             ))
@@ -8393,7 +8448,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
             ssh::request(s, Op::Interrupt)
         }))
         .child(ssh_button(t, "ssh-resize", "尺寸", |s| {
-            let op = if s.ssh.parser.screen().size().1 == 80 {
+            let op = if s.ssh.screen.cols == 80 {
                 Op::Resize(100, 30)
             } else {
                 Op::Resize(80, 24)
@@ -8424,9 +8479,20 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
         // R2 35：旧 .dsl-ssh-terminal[data-dsl-terminal-input-owner="human"]::before 左侧 3px 琥珀竖条。
         pane = pane.border_sides([0.0, 0.0, 0.0, 3.0], Color::srgb(0xF59E0B));
     }
-    for r in 0..rows.min(60) {
-        pane = pane.child(vt_row(screen, r, t));
-    }
+    // P1 局部刷新：终端行只在后台快照/主题变化时重建。
+    let dark = crate::theme::is_dark(s);
+    let generation = p.generation;
+    pane = pane.child(memo(
+        "ssh-vt-grid",
+        (generation, screen.revision, screen.rows, screen.cols, dark),
+        || {
+            let mut grid = col().w_full();
+            for r in 0..s.ssh.screen.rows.min(60) {
+                grid = grid.child(vt_row(&s.ssh.screen, r, t));
+            }
+            grid
+        },
+    ));
     let input = row()
         .items_center()
         .gap(6.)

@@ -1,0 +1,63 @@
+# Commands run from repo root on current tree
+## 1) deleted legacy symbols
+$ grep -rnE "HOST_EVENT_QUEUE|MAX_HOST_EVENTS_PER_POLL|take_host_events|host_rx|status_with_queue|sync_channel\(256\)|sync_channel\(HOST_EVENT_QUEUE\)|send_main.*SyncSender" deliverables/rune-prototype/app/src/
+(no matches)
+
+## 2) foreground VT parsing removed from serial/ssh
+$ grep -rnE "parser\.process|parser: vt100::Parser" deliverables/rune-prototype/app/src/serial.rs deliverables/rune-prototype/app/src/ssh.rs
+(no matches)
+
+## 3) vt100 parser lives only in background worker
+$ grep -rn "vt100::Parser\\|parser.process" deliverables/rune-prototype/app/src/
+deliverables/rune-prototype/app/src/vt.rs:494:    let mut parser = vt100::Parser::new(24, 80, 0);
+deliverables/rune-prototype/app/src/vt.rs:529:                    parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+deliverables/rune-prototype/app/src/vt.rs:540:                    parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+deliverables/rune-prototype/app/src/vt.rs:541:                    parser.process(&bytes);
+deliverables/rune-prototype/app/src/vt.rs:556:                        parser.process(&bytes);
+deliverables/rune-prototype/app/src/vt.rs:609:    parser: &mut vt100::Parser,
+deliverables/rune-prototype/app/src/vt.rs:635:        parser.process(&bytes);
+
+## 4) tx.instant only on visibility restore
+$ grep -rn "tx.instant()" deliverables/rune-prototype/app/src/
+deliverables/rune-prototype/app/src/main.rs:469:            tx.instant();
+
+## 5) remaining sync_channel uses are bounded command/RPC channels only
+deliverables/rune-prototype/app/src/host_adapter.rs:5:use std::sync::mpsc::sync_channel;
+deliverables/rune-prototype/app/src/host_adapter.rs:22:    let (cmd_tx, cmd_rx) = sync_channel::<HostCommand>(32);
+deliverables/rune-prototype/app/src/host_source.rs:561:    let (slow, rx) = std::sync::mpsc::sync_channel::<(Endpoint,String,crate::ssh::Op)>(1);
+deliverables/rune-prototype/app/src/host_source.rs:567:    let (flash_tx, flash_rx) = std::sync::mpsc::sync_channel::<(Endpoint, FlashRequest)>(1);
+deliverables/rune-prototype/app/src/host_source.rs:577:    let (b6_tx, b6_rx) = std::sync::mpsc::sync_channel::<(Endpoint, B6Request)>(4);
+deliverables/rune-prototype/app/src/host_source.rs:586:    let (ports_tx, ports_rx) = std::sync::mpsc::sync_channel::<(Endpoint, u64)>(2);
+deliverables/rune-prototype/app/src/host_source.rs:595:    let (projects_tx, projects_rx) = std::sync::mpsc::sync_channel::<(Endpoint, ProjectCommand)>(4);
+
+## 6) EventHub routing / shared queue replacements
+deliverables/rune-prototype/app/src/event_hub.rs:201:pub(crate) struct EventHub {
+deliverables/rune-prototype/app/src/event_hub.rs:213:pub(crate) fn session_key(event: &HostEvent) -> Option<&str> {
+deliverables/rune-prototype/app/src/event_hub.rs:250:pub(crate) struct EventSink {
+deliverables/rune-prototype/app/src/event_hub.rs:251:    hub: Arc<EventHub>,
+deliverables/rune-prototype/app/src/event_hub.rs:254:impl EventSink {
+deliverables/rune-prototype/app/src/event_hub.rs:255:    pub(crate) fn new(hub: Arc<EventHub>) -> Self {
+deliverables/rune-prototype/app/src/event_hub.rs:265:impl EventHub {
+deliverables/rune-prototype/app/src/event_hub.rs:287:        let key = session_key(&event).map(str::to_owned);
+deliverables/rune-prototype/app/src/event_hub.rs:544:            .find_map(session_key)
+deliverables/rune-prototype/app/src/event_hub.rs:566:        let hub = EventHub::new(None);
+deliverables/rune-prototype/app/src/event_hub.rs:611:        let hub = EventHub::new(None);
+deliverables/rune-prototype/app/src/event_hub.rs:638:        let hub = EventHub::new(None);
+deliverables/rune-prototype/app/src/event_hub.rs:666:        let hub = EventHub::new(None);
+deliverables/rune-prototype/app/src/event_hub.rs:706:        let hub = EventHub::new(None);
+deliverables/rune-prototype/app/src/event_hub.rs:731:        let hub = EventHub::new(None);
+deliverables/rune-prototype/app/src/event_hub.rs:758:        let hub = EventHub::new(None);
+deliverables/rune-prototype/app/src/event_hub.rs:818:        let hub = EventHub::new(None);
+deliverables/rune-prototype/app/src/host_adapter.rs:8:use crate::event_hub::{EventHub, EventSink};
+deliverables/rune-prototype/app/src/host_adapter.rs:20:    let hub = EventHub::new(Some(waker.clone()));
+deliverables/rune-prototype/app/src/host_adapter.rs:21:    let tx = EventSink::new(Arc::clone(&hub));
+deliverables/rune-prototype/app/src/host_source.rs:8:use crate::event_hub::EventSink;
+deliverables/rune-prototype/app/src/host_source.rs:501:    tx: EventSink,
+deliverables/rune-prototype/app/src/host_source.rs:513:    tx: EventSink,
+deliverables/rune-prototype/app/src/host_source.rs:525:    tx: EventSink,
+deliverables/rune-prototype/app/src/host_source.rs:556:    tx: EventSink,
+deliverables/rune-prototype/app/src/host_source.rs:838:fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
+deliverables/rune-prototype/app/src/host_source.rs:930:    tx: EventSink,
+deliverables/rune-prototype/app/src/host_source.rs:1056:fn send_main(tx: &EventSink, event: HostEvent) {
+deliverables/rune-prototype/app/src/host_source.rs:1057:    // 所有事件统一进 EventHub：会话事件按会话分队列，其余走控制队列；溢出显式记账。
+deliverables/rune-prototype/app/src/host_source.rs:1063:    tx: EventSink,

@@ -1,29 +1,33 @@
 //! Host 适配层（B2）：全部已订阅会话的日志事件路由、会话 tab/分栏状态、
-//! 会话控制命令（activate/rename/close/retry）与有界队列批取。
+//! 会话控制命令（activate/rename/close/retry）、Host 事件投影与按区域标记脏状态。
 use rune::{TextEdit, Waker};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::sync_channel;
 use std::thread;
+
+use crate::event_hub::{EventHub, EventSink};
 
 use crate::host_lifecycle::{self, HostControl};
 use crate::host_source::{self, HostCommand, HostEvent, LogEntry, LogStatus, SessionInfo};
 use crate::log_model::{LogLine, LogSource};
-use crate::{HOST_EVENT_QUEUE, MAX_LINES, SessionBuffer, State};
+use crate::{MAX_LINES, SessionBuffer, State, region};
 
 pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     // R2 截图夹具：场景已把 host_running 置真（静态 Host 投影），不要再拉起真实 Host。
     if !s.host_mode || s.host_running {
         return;
     }
-    let (tx, rx) = sync_channel(HOST_EVENT_QUEUE);
+    let hub = EventHub::new(Some(waker.clone()));
+    let tx = EventSink::new(Arc::clone(&hub));
     let (cmd_tx, cmd_rx) = sync_channel::<HostCommand>(32);
-    s.host_rx = Some(rx);
+    s.host_hub = Some(hub);
+    s.waker = Some(waker);
     s.host_cmd = Some(cmd_tx);
     if s.host_legacy {
         // 旧的隔离只读路径（R1）：要求 SKYLIGHT_HOME/INSTANCE + `.host-isolated.json`，
         // 保留给定向测试与历史证据；正常入口不走这里。B2 起也接受会话控制命令。
         let discovery = std::env::var("SKYLIGHT_DISCOVERY").ok();
-        host_source::spawn(discovery, tx, waker, cmd_rx);
+        host_source::spawn(discovery, tx, cmd_rx);
         return;
     }
     // 生产入口：先解析/拉起/附着 Host（可能耗时），不能阻塞 UI 线程，因此整体放到后台线程。
@@ -35,12 +39,11 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
             // 窗口可能在启动期间关闭：install 返回 false 时它会关掉刚拉起的 Host，
             // 这里不能再起数据面线程（否则会连一个正在退出的 Host）。
             if control.install(session) {
-                host_source::spawn_resolved(discovery.url, discovery.token, discovery.pid, tx, waker, cmd_rx);
+                host_source::spawn_resolved(discovery.url, discovery.token, discovery.pid, tx, cmd_rx);
             }
         }
         Err(error) => {
-            let _ = tx.send(HostEvent::Error(error));
-            (waker)();
+            tx.publish(HostEvent::Error(error));
         }
     });
 }
@@ -49,7 +52,7 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
 /// 不发 `host.shutdown`、不杀子进程。Host 由自己判空闲退出（最后客户端离开且无续跑任务）。
 pub(crate) fn on_close(s: &mut State) {
     s.host_cmd = None;
-    s.host_rx = None;
+    s.host_hub = None;
     if let Some(control) = s.host_control.take() {
         control.disconnect();
     }
@@ -214,6 +217,7 @@ fn save_active_buffer(s: &mut State) {
         first_visible: s.first_visible,
         last_visible: s.last_visible,
         thumb_top: s.thumb_top,
+        revision: s.log_revision,
     };
     s.host_buffers.insert(id, buffer);
 }
@@ -224,6 +228,11 @@ fn load_active_buffer(s: &mut State, id: &str) {
     s.next_seq = buffer.next_seq;
     s.host_connection = buffer.host_connection;
     s.host_status = buffer.host_status;
+    if let Some(drops) = s.host_queue_drops.get(id).copied() {
+        // 背景会话在缓冲建立前/溢出期间记录的队列缺口，切回活动视图时也要可见。
+        s.host_status.queue_dropped_events = s.host_status.queue_dropped_events.max(drops.dropped_events);
+        s.host_status.queue_dropped_lines = s.host_status.queue_dropped_lines.max(drops.dropped_lines);
+    }
     s.host_dropped_lines = buffer.host_dropped_lines;
     s.pending_count = buffer.pending_count;
     s.paused = buffer.paused;
@@ -234,6 +243,7 @@ fn load_active_buffer(s: &mut State, id: &str) {
     s.last_visible = buffer.last_visible;
     s.thumb_top = buffer.thumb_top;
     s.log_revision = s.log_revision.wrapping_add(1);
+    s.mark_dirty(region::LOG | region::SIDEBAR | region::STATUS | region::TERMINAL | region::SEND | region::OVERLAY);
 }
 
 /// 清空当前活动视图（不影响其他会话的缓冲）。
@@ -253,11 +263,16 @@ pub(crate) fn clear_host_log(s: &mut State) {
     s.last_visible = buffer.last_visible;
     s.thumb_top = buffer.thumb_top;
     s.log_revision = s.log_revision.wrapping_add(1);
+    s.mark_dirty(region::LOG | region::SIDEBAR | region::STATUS | region::TERMINAL | region::SEND | region::OVERLAY);
 }
 
 fn reset_buffer(s: &mut State, id: &str) {
     if let Some(buffer) = s.host_buffers.get_mut(id) {
-        *buffer = SessionBuffer::default();
+        let revision = buffer.revision.wrapping_add(1);
+        *buffer = SessionBuffer { revision, ..SessionBuffer::default() };
+        if s.host_split.as_deref() == Some(id) {
+            s.mark_dirty(region::SPLIT);
+        }
     }
 }
 
@@ -309,6 +324,7 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
     load_active_buffer(s, id);
     s.selected = true;
     s.tab_open = true;
+    s.mark_dirty(region::LOG | region::SIDEBAR | region::STATUS | region::TERMINAL | region::SEND | region::OVERLAY | region::TOPBAR | region::SPLIT);
     true
 }
 
@@ -481,6 +497,7 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
     }
     normalize_split(s);
     crate::flash::sync(s);
+    s.mark_dirty(region::SIDEBAR | region::TOPBAR | region::STATUS | region::LOG | region::SPLIT | region::TERMINAL | region::SEND | region::OBSERVE | region::OVERLAY);
 }
 
 fn event_generation_ok(s: &State, session_id: &str, generation: u64) -> bool {
@@ -488,9 +505,18 @@ fn event_generation_ok(s: &State, session_id: &str, generation: u64) -> bool {
 }
 
 fn apply_buffer_log_state(s: &mut State, id: &str, connection: u64, status: LogStatus) {
+    let drops = s.host_queue_drops.get(id).copied().unwrap_or_default();
+    let split_visible = s.host_split.as_deref() == Some(id);
     let buffer = s.host_buffers.entry(id.to_string()).or_default();
     buffer.host_connection = connection;
+    let mut status = status;
+    status.queue_dropped_events = status.queue_dropped_events.max(drops.dropped_events);
+    status.queue_dropped_lines = status.queue_dropped_lines.max(drops.dropped_lines);
     buffer.host_status = status;
+    buffer.revision = buffer.revision.wrapping_add(1);
+    if split_visible {
+        s.mark_dirty(region::SPLIT);
+    }
 }
 
 fn log_line_of(entry: LogEntry) -> LogLine {
@@ -511,7 +537,10 @@ fn apply_buffer_log_reset(s: &mut State, id: &str, connection: u64, lines: Vec<L
         .collect();
     buffer.next_seq = next_seq;
     buffer.pending_count = if buffer.paused { buffer.lines.len() } else { 0 };
-    s.log_revision = s.log_revision.wrapping_add(1);
+    buffer.revision = buffer.revision.wrapping_add(1);
+    if s.host_split.as_deref() == Some(id) {
+        s.mark_dirty(region::SPLIT);
+    }
 }
 
 fn apply_buffer_log_append(s: &mut State, id: &str, connection: u64, lines: Vec<LogEntry>) {
@@ -530,7 +559,10 @@ fn apply_buffer_log_append(s: &mut State, id: &str, connection: u64, lines: Vec<
     if buffer.paused {
         buffer.pending_count = buffer.pending_count.saturating_add(added).min(MAX_LINES);
     }
-    s.log_revision = s.log_revision.wrapping_add(1);
+    buffer.revision = buffer.revision.wrapping_add(1);
+    if s.host_split.as_deref() == Some(id) {
+        s.mark_dirty(region::SPLIT);
+    }
 }
 
 fn apply_log_state(s: &mut State, session_id: &str, generation: u64, connection: u64, status: LogStatus) {
@@ -544,7 +576,12 @@ fn apply_log_state(s: &mut State, session_id: &str, generation: u64, connection:
             return;
         }
         s.host_connection = connection;
+        let drops = s.host_queue_drops.get(session_id).copied().unwrap_or_default();
+        let mut status = status;
+        status.queue_dropped_events = status.queue_dropped_events.max(drops.dropped_events);
+        status.queue_dropped_lines = status.queue_dropped_lines.max(drops.dropped_lines);
         s.host_status = status;
+        s.mark_dirty(region::STATUS | region::TOPBAR | region::SIDEBAR);
     } else {
         let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);
         if connection < current {
@@ -586,6 +623,7 @@ fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection:
             s.last_visible = s.lines.len();
             s.thumb_top = 13.0;
         }
+        s.mark_dirty(region::LOG | region::SPLIT | region::STATUS);
     } else {
         let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);
         if connection < current {
@@ -621,6 +659,7 @@ fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection
             s.pending_count = s.pending_count.saturating_add(added).min(MAX_LINES);
         }
         s.log_revision = s.log_revision.wrapping_add(1);
+        s.mark_dirty(region::LOG | region::SPLIT | region::STATUS);
     } else {
         let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);
         if connection < current {
@@ -645,8 +684,15 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             if running {
                 s.host_error = None;
             }
+            s.mark_dirty(region::TOPBAR | region::SIDEBAR | region::STATUS);
         }
-        HostEvent::Sessions(list) => apply_sessions(s, list),
+        HostEvent::Sessions(list) => {
+            apply_sessions(s, list);
+            s.mark_dirty(
+                region::TOPBAR | region::SIDEBAR | region::STATUS | region::LOG | region::SPLIT
+                    | region::TERMINAL | region::SEND | region::OBSERVE | region::OVERLAY,
+            );
+        }
         HostEvent::Subscription { session_id, generation } => match session_id {
             Some(id) => {
                 if s.host_subscriptions.get(&id).copied() == Some(generation) {
@@ -661,6 +707,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                 if s.host_selected.is_none() && s.host_sessions.iter().any(|session| session.id == id) {
                     select_host_session(s, &id);
                 }
+                s.mark_dirty(region::SIDEBAR | region::TOPBAR | region::STATUS | region::LOG | region::SPLIT | region::TERMINAL | region::OVERLAY);
             }
             None => {
                 s.host_subscriptions.clear();
@@ -675,6 +722,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     s.selected = false;
                     s.tab_open = false;
                 }
+                s.mark_dirty(region::SIDEBAR | region::TOPBAR | region::STATUS | region::LOG | region::SPLIT | region::TERMINAL | region::OVERLAY);
             }
         },
         HostEvent::Unsubscribed { session_id } => {
@@ -703,10 +751,20 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                 }
             }
             normalize_split(s);
+            s.mark_dirty(region::SIDEBAR | region::TOPBAR | region::STATUS | region::LOG | region::SPLIT | region::TERMINAL | region::OVERLAY);
         }
-        HostEvent::Ssh(id,name,result)=>crate::ssh::receive(s,id,name,result),
-        HostEvent::Pty(generation,frame)=>crate::ssh::frame(s,generation,frame),
-        HostEvent::Serial(id,op,result) => crate::serial::receive(s,id,op,result),
+        HostEvent::Ssh(id, name, result) => {
+            crate::ssh::receive(s, id, name, result);
+            s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::SIDEBAR | region::TOPBAR | region::OVERLAY);
+        }
+        HostEvent::Pty(_, generation, frame) => {
+            crate::ssh::frame(s, generation, frame);
+            s.mark_dirty(region::TERMINAL | region::STATUS);
+        }
+        HostEvent::Serial(id, op, result) => {
+            crate::serial::receive(s, id, op, result);
+            s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::LOG | region::SIDEBAR | region::TOPBAR | region::OVERLAY);
+        }
         HostEvent::ActionError(message) => {
             // R3 51 / AUD-0406：改名失败走底部 toast 列表 + 行左 danger 竖条（旧 rename.js:461-487）。
             if let Some(id) = s.rename_pending.take() {
@@ -716,6 +774,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             } else {
                 s.host_action_error = Some(message);
             }
+            s.mark_dirty(region::OVERLAY | region::STATUS | region::SIDEBAR | region::TOPBAR);
         }
         HostEvent::LogState { session_id, generation, connection, status } => {
             apply_log_state(s, &session_id, generation, connection, status);
@@ -728,11 +787,13 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         }
         HostEvent::Flash { request_id, outcome } => {
             crate::flash::receive(s, request_id, outcome);
+            s.mark_dirty(region::OVERLAY | region::STATUS | region::SIDEBAR | region::LOG | region::SPLIT | region::TOPBAR);
         }
         HostEvent::DeviceList { json, at } => {
             crate::observe::apply_device_list(&mut s.observe, &json, &s.host_sessions, at);
             let ids: Vec<String> = s.host_sessions.iter().map(|session| session.id.clone()).collect();
             s.observe_reading.retain(|id, _| ids.contains(id));
+            s.mark_dirty(region::OBSERVE | region::STATUS | region::SIDEBAR);
         }
         HostEvent::Ports { request_id, outcome } => {
             // 只认最新一轮请求（旧响应直接丢）；失败保留上一拍目录，只记录原因。
@@ -753,18 +814,23 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     });
                 }
             }
+            s.mark_dirty(region::SIDEBAR | region::OVERLAY | region::SEND);
         }
         HostEvent::DeviceState { device_id, json, at } => {
             crate::observe::apply_device_state(&mut s.observe, &device_id, &json, at);
+            s.mark_dirty(region::OBSERVE | region::SIDEBAR);
         }
         HostEvent::DeviceStateError { device_id, message, at } => {
             crate::observe::apply_device_state_error(&mut s.observe, &device_id, message, at);
+            s.mark_dirty(region::OBSERVE | region::SIDEBAR);
         }
         HostEvent::DevicePollError { message, at } => {
             crate::observe::set_list_error(&mut s.observe, message, at);
+            s.mark_dirty(region::OBSERVE | region::STATUS | region::SIDEBAR);
         }
         HostEvent::B6 { request_id, outcome } => {
             crate::history::apply_result(s, request_id, outcome);
+            s.mark_dirty(region::OVERLAY | region::OBSERVE | region::SIDEBAR);
         }
         HostEvent::ProjectsList { request_id, outcome } => {
             if request_id != s.projects_seq {
@@ -783,6 +849,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     }
                 }
             }
+            s.mark_dirty(region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR);
         }
         HostEvent::ProjectCreated { request_id, outcome } => {
             match outcome {
@@ -807,6 +874,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     s.project_dialog.error = Some(message);
                 }
             }
+            s.mark_dirty(region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR);
         }
         HostEvent::HostStopping { done, total, failed } => {
             // 显式停止的进度只信 host.stopping（等待时原处显示）。
@@ -815,37 +883,25 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                 s.shutdown_total = total;
                 s.shutdown_failed = failed;
             }
+            s.mark_dirty(region::OVERLAY | region::STATUS);
         }
         HostEvent::HostStopped { reason } => {
             // 成功由 shutdown_poll 自动关窗；这里不再切 P12。
             s.host_stopped = true;
             s.host_running = false;
             s.shutdown_stopped_reason = reason;
+            s.mark_dirty(region::OVERLAY | region::TOPBAR | region::SIDEBAR | region::STATUS);
         }
         HostEvent::Occupancy { exclusive, reasons } => {
             s.host_occupancy_known = true;
             s.host_occupancy_exclusive = exclusive;
             s.host_occupancy_reasons = reasons;
+            s.mark_dirty(region::TOPBAR | region::STATUS | region::SIDEBAR | region::OVERLAY);
         }
         HostEvent::Error(message) => {
             s.host_error = Some(message);
             s.host_running = false;
+            s.mark_dirty(region::TOPBAR | region::SIDEBAR | region::STATUS | region::OVERLAY);
         }
     }
-}
-
-pub(crate) fn take_host_events(
-    rx: Option<&Receiver<HostEvent>>,
-    limit: usize,
-) -> (Vec<HostEvent>, bool) {
-    let mut events = Vec::new();
-    let Some(rx) = rx else { return (events, false) };
-    while events.len() < limit {
-        match rx.try_recv() {
-            Ok(event) => events.push(event),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-            | Err(std::sync::mpsc::TryRecvError::Disconnected) => return (events, false),
-        }
-    }
-    (events, true)
 }

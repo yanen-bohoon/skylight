@@ -213,8 +213,10 @@ GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50
 | `main.rs` | 982 | 共享 `State` 聚合格、场景/夹具、`poll`、R3 env-gated 帧日志、`main`、测试 |
 | `display.rs` | 2042 | 展示层：`view`、顶栏/侧栏/树/日志视口/弹层/抽屉视图构建 |
 | `log_model.rs` | 190 | 日志模型：稳定 `seq` 行、追加/溢出、暂停/复制/搜索/HEX 投影与格式化、夹具行 |
-| `host_adapter.rs` | 202 | Host 适配：事件来源/代次/连接过滤、日志/状态投影、有界队列批取 |
-| `host_source.rs` | 2168 | Host 只读协议/发现/解析；`project_host_status` 统一 `host.status` JSON 投影（两处调用去重） |
+| `event_hub.rs` | — | P1 总线：每会话独立有界队列 + 控制队列、公平轮转/自适应合帧、按会话溢出记账 |
+| `vt.rs` | — | P1 后台 VT：独立解析线程、有界输入队列 + 背压、不可变 run 快照、串口 raw 解码校验 |
+| `host_adapter.rs` | 202 | Host 适配：事件来源/代次/连接过滤、日志/状态投影、按区域脏标记 |
+| `host_source.rs` | 2168 | Host 只读协议/发现/解析；`project_host_status` 统一 `host.status` JSON 投影（两处调用去重）；事件统一发布到 `EventSink` |
 
 验证：`cargo test --offline --target-dir "D:\rune-target" --bin rune-skylight-prototype` 30 passed（既有 29 + 投影单测 1）；
 readonly 4/4、overflow 1/1；11 个 headless 场景快照中 9 场景 PNG/JSON 与 `evidence/r2/proto/` 逐字节一致，terminal-replay 一致，
@@ -226,3 +228,12 @@ readonly 4/4、overflow 1/1；11 个 headless 场景快照中 9 场景 PNG/JSON 
 - `host_stream_banner` 改为按需：正常「已连接」与未订阅收起；连接中/重连中（stale）/Host 错误/缺口/截断/归档/重基线/重连计数/重复/忽略帧/服务端与客户端丢行/队列溢出仍显示，证据不丢。
 - 保留 tab 栏、在线圆点、悬浮 label/help、设备抽屉、发送/搜索/复制/暂停/HEX/滚动/追尾；多会话分栏等仍标「原型未实现」。
 - 证据：`../evidence/r5-devicebar/`；报告：`../REPORT-设备摘要栏移除.md`。
+
+
+## P1 性能改造（2026-12-22）
+
+- 事件总线：`event_hub.rs` 按会话独立有界队列（事件 256 / 行 4096，尾部 Append 分块合并 256 行）与控制队列 256；轮转公平批取，单轮总预算/单会话配额有界；溢出累计 `queue_dropped_events/lines` 合并进 `LogStatus` 并显示在既有缺口横幅；自适应高负载降频（50ms）与更大合并（1024 行）。
+- 局部刷新：`poll` 仅在脏区域/定时器/输入变化时返回重绘；主日志视口、分栏副栏、串口 VT、SSH 终端网格各自按版本 memo；后台会话日志只推进缓冲版本，不再使活动日志失效。
+- 后台 VT：串口 raw base64 解码/校验与 vt100 解析、SSH 终端字节/屏幕快照全部在 `vt.rs` 线程；UI 只消费不可变 `VtSnapshot`（预分组样式 run）；会话切换/重连用代次重置丢弃旧命令；有界队列满时有界背压，失败显式报错不静默丢字节。
+- 隐藏/最小化：`on_visibility` + `Tx::window_visible`；隐藏时继续收事件/解析/追加缓冲但不提交绘制，恢复时一次全量对齐重绘；隐藏期间队列溢出照常记账并在恢复后可见。
+- 隔离复跑：`SKYLIGHT_P1_METRICS=1` 输出 `P1_METRICS ...` 指标行；证据见 `../evidence/perf-p1/README.md`。

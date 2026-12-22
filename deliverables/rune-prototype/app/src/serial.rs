@@ -1,4 +1,5 @@
 use super::*;
+use crate::vt::{VtSnapshot, VtWorker};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use host_source::{HostCommand, Json};
 use rune::{Key, KeyEvent};
@@ -33,7 +34,10 @@ pub struct Panel {
     pub ascii: bool,
     pub note: String,
     pub vt: Option<String>,
-    pub parser: vt100::Parser,
+    /// P1：VT 后台解析线程与最新快照；前台只读快照（不做 vt100 解析/解码）。
+    pub vt_worker: VtWorker,
+    pub screen: std::sync::Arc<VtSnapshot>,
+    vt_generation: u64,
     offset: u64,
     busy: bool,
     next: f64,
@@ -50,7 +54,9 @@ impl Default for Panel {
             ascii: false,
             note: String::new(),
             vt: None,
-            parser: vt100::Parser::new(24, 80, 0),
+            vt_worker: VtWorker::default(),
+            screen: std::sync::Arc::new(VtSnapshot::blank(24, 80)),
+            vt_generation: 0,
             offset: 0,
             busy: false,
             next: 0.,
@@ -140,96 +146,165 @@ pub fn send(s: &mut State) {
         Err(code) => s.send_error = Some(code.to_string()),
     }
 }
+/// 启动/重建面板的 VT 后台解析器，并把代次推进（旧代次排队字节/结果作废）。
+fn reset_vt(s: &mut State, rows: u16, cols: u16) {
+    let generation = s.serial.vt_generation.wrapping_add(1);
+    s.serial.vt_generation = generation;
+    s.serial.vt_worker.ensure_started(s.waker.clone());
+    s.serial.vt_worker.reset(generation, rows, cols);
+    s.serial.screen = std::sync::Arc::new(VtSnapshot::blank(rows, cols));
+    s.serial.offset = 0;
+    s.serial.busy = false;
+    s.serial.next = 0.;
+    s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::SEND | region::TOPBAR);
+}
 pub fn toggle(s: &mut State) {
     s.serial.vt = if s.serial.vt.is_some() {
         None
     } else {
         target(s)
     };
-    s.serial.parser = vt100::Parser::new(24, 80, 0);
-    s.serial.offset = 0;
-    s.serial.next = 0.;
+    reset_vt(s, 24, 80);
+}
+pub fn resize(s: &mut State, rows: u16, cols: u16) {
+    let rows = rows.max(1);
+    let cols = cols.max(1);
+    if s.serial
+        .vt_worker
+        .resize(s.serial.vt_generation, rows, cols)
+    {
+        s.serial.screen = std::sync::Arc::new(VtSnapshot::blank(rows, cols));
+        s.serial.note.clear();
+    } else {
+        s.serial.note = "终端解析队列拥堵，尺寸未更新".into();
+    }
+    s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG);
 }
 pub fn sync_draft(s: &mut State) {
     if !s.host_mode {
         return;
     }
-    let panel = &mut s.serial;
-    if panel.owner != s.host_selected {
-        if let Some(id) = panel.owner.take() {
-            panel.drafts.insert(
-                id,
-                Draft {
-                    text: s.send.text.clone(),
-                    mode: s.send_mode,
-                    ending: panel.ending,
-                    ascii: panel.ascii,
-                },
-            );
+    let waker = s.waker.clone();
+    let mut reset = false;
+    {
+        let panel = &mut s.serial;
+        if panel.owner != s.host_selected {
+            if let Some(id) = panel.owner.take() {
+                panel.drafts.insert(
+                    id,
+                    Draft {
+                        text: s.send.text.clone(),
+                        mode: s.send_mode,
+                        ending: panel.ending,
+                        ascii: panel.ascii,
+                    },
+                );
+            }
+            panel.owner = s.host_selected.clone();
+            let d = panel
+                .owner
+                .as_ref()
+                .and_then(|id| panel.drafts.remove(id))
+                .unwrap_or_default();
+            s.send = TextEdit::new(d.text);
+            s.send_mode = d.mode;
+            panel.ending = d.ending;
+            panel.ascii = d.ascii;
+            panel.vt = None;
+            panel.note.clear();
+            let generation = panel.vt_generation.wrapping_add(1);
+            panel.vt_generation = generation;
+            panel.vt_worker.ensure_started(waker);
+            panel.vt_worker.reset(generation, 24, 80);
+            panel.screen = std::sync::Arc::new(VtSnapshot::blank(24, 80));
+            panel.offset = 0;
+            panel.busy = false;
+            panel.next = 0.;
+            reset = true;
         }
-        panel.owner = s.host_selected.clone();
-        let d = panel
-            .owner
-            .as_ref()
-            .and_then(|id| panel.drafts.remove(id))
-            .unwrap_or_default();
-        s.send = TextEdit::new(d.text);
-        s.send_mode = d.mode;
-        panel.ending = d.ending;
-        panel.ascii = d.ascii;
-        panel.vt = None;
-        panel.note.clear();
+        panel
+            .drafts
+            .retain(|id, _| s.host_sessions.iter().any(|h| &h.id == id));
     }
-    panel
-        .drafts
-        .retain(|id, _| s.host_sessions.iter().any(|h| &h.id == id));
+    if reset {
+        s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::SEND | region::TOPBAR);
+    }
 }
-pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) {
+/// 消费 VT 后台线程的快照与串口 raw 结果（只搬运不可变快照/元数据，不做解析）。
+pub fn poll_worker(s: &mut State) -> bool {
+    let mut dirty = false;
+    if let Some(snapshot) = s
+        .serial
+        .vt_worker
+        .take_new_snapshot(s.serial.screen.revision)
+    {
+        let active = s.serial.vt.is_some();
+        s.serial.screen = snapshot;
+        if active {
+            s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG);
+            dirty = true;
+        }
+    }
+    for outcome in s.serial.vt_worker.take_outcomes() {
+        if s.serial.vt.as_ref() != Some(&outcome.session_id)
+            || s.serial.vt_generation != outcome.generation
+            || s.serial.offset != outcome.offset
+        {
+            continue;
+        }
+        s.serial.busy = false;
+        if let Some(error) = outcome.error {
+            s.serial.vt = None;
+            s.serial.offset = outcome.offset;
+            s.host_action_error = Some(error);
+            s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::TOPBAR | region::SEND);
+            dirty = true;
+            continue;
+        }
+        s.serial.offset = outcome.new_offset;
+        if outcome.lost > 0. {
+            s.serial.note = format!("归档缺失 {} B", outcome.lost);
+        }
+        s.mark_dirty(region::STATUS | region::TERMINAL | region::LOG);
+        dirty = true;
+    }
+    dirty
+}
+pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
+    let mut dirty = poll_worker(s);
     let Some(id) = s.serial.vt.clone() else {
-        return;
+        return dirty;
     };
     if target(s) != Some(id.clone()) {
         s.serial.vt = None;
-        return;
+        s.serial.busy = false;
+        s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::SEND);
+        dirty = true;
+        return dirty;
     }
     if !s.serial.busy && now >= s.serial.next {
         s.serial.busy = enqueue(s, id, Op::Raw(s.serial.offset));
         s.serial.next = now + 0.15;
     }
     tx.wake_at(now + 0.15);
+    dirty
 }
 pub fn receive(s: &mut State, id: String, op: Op, result: Result<Json, String>) {
     if let Op::Raw(offset) = op {
-        s.serial.busy = false;
         if s.serial.vt.as_ref() != Some(&id) || s.serial.offset != offset {
+            s.serial.busy = false;
             return;
         }
-        let page = result.and_then(|v| {
-            let bytes = STANDARD
-                .decode(v.get("bytes").and_then(Json::as_str).unwrap_or("!"))
-                .map_err(|_| "RX base64 无效".to_owned())?;
-            if bytes.len() > 32768
-                || v.get("byteOffset").and_then(Json::as_f64) != Some(offset as f64)
-            {
-                return Err("RX 页越界".into());
-            }
-            Ok((
-                bytes,
-                v.get("lostBytes").and_then(Json::as_f64).unwrap_or(0.),
-            ))
-        });
-        match page {
-            Ok((bytes, lost)) => {
-                s.serial.parser.process(&bytes);
-                s.serial.offset += bytes.len() as u64;
-                if lost > 0. {
-                    s.serial.note = format!("归档缺失 {lost} B")
-                }
-            }
-            Err(e) => {
-                s.serial.vt = None;
-                s.host_action_error = Some(e)
-            }
+        // P1：base64 解码与 vt100 解析都在后台 VT 线程；前台只转交原始结果。
+        let generation = s.serial.vt_generation;
+        if !s
+            .serial
+            .vt_worker
+            .send_serial_raw(generation, id, offset, result)
+        {
+            s.serial.busy = false;
+            s.host_action_error = Some("VT 后台队列不可用".into());
+            s.mark_dirty(region::STATUS | region::TERMINAL | region::TOPBAR);
         }
         return;
     }
@@ -294,7 +369,7 @@ pub fn key(s: &mut State, ev: &KeyEvent, _: &mut rune::Tx) -> bool {
     if s.serial.vt.is_none() || s.serial.vt != target(s) {
         return false;
     }
-    let Some(data) = key_data(ev, s.serial.parser.screen().application_cursor()) else {
+    let Some(data) = key_data(ev, s.serial.screen.application_cursor) else {
         return false;
     };
     if !data.is_empty() && data.len() <= 65536 {
@@ -338,15 +413,5 @@ mod tests {
             assert!(encode(bad, true, 0, false).is_err())
         }
         assert!(encode(&"x".repeat(65537), false, 3, false).is_err());
-    }
-    #[test]
-    fn vt_chunks_and_alt() {
-        let mut p = Panel::default().parser;
-        p.process(b"hello\x1b[?104");
-        p.process(b"9h\x1b[Htest");
-        assert!(p.screen().alternate_screen());
-        assert_eq!(p.screen().contents(), "test");
-        p.process(b"\x1b[?1049l");
-        assert_eq!(p.screen().contents(), "hello");
     }
 }

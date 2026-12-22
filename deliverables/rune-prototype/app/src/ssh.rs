@@ -1,4 +1,5 @@
 use super::*;
+use crate::vt::{VtSnapshot, VtWorker};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use host_source::{HostCommand, Json, json_escape};
 use rune::{KeyEvent, Tx};
@@ -55,13 +56,15 @@ pub struct Panel {
     pub waiting: usize,
     pub connected: bool,
     pub id: Option<String>,
-    pub parser: vt100::Parser,
+    /// P1：SSH 终端 VT 后台解析线程与最新不可变快照（前台只读快照）。
+    pub vt_worker: VtWorker,
+    pub screen: std::sync::Arc<VtSnapshot>,
     /// 旧 SSH 草稿卡：连接中（按钮「正在登录…」禁用）、来源、密钥状态、结构化错误。
     pub connecting: bool,
     pub origin: String,
     pub collapsed: bool,
     pub error: Option<String>,
-    generation: u64,
+    pub(crate) generation: u64,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -83,7 +86,8 @@ impl Default for Panel {
             waiting: 0,
             connected: false,
             id: None,
-            parser: vt100::Parser::new(24, 80, 0),
+            vt_worker: VtWorker::default(),
+            screen: std::sync::Arc::new(VtSnapshot::blank(24, 80)),
             connecting: false,
             origin: "human".into(),
             collapsed: false,
@@ -130,6 +134,7 @@ pub fn sync(s: &mut State) {
     if !enqueue(s, id.clone().unwrap_or_default(), Op::Watch(next)) {
         return;
     }
+    let waker = s.waker.clone();
     let p = &mut s.ssh;
     p.generation = next;
     p.id = id;
@@ -137,8 +142,11 @@ pub fn sync(s: &mut State) {
     p.owner = "同步中".into();
     p.waiting = 0;
     p.input = TextEdit::new("");
-    p.parser = vt100::Parser::new(24, 80, 0);
+    p.vt_worker.ensure_started(waker);
+    p.vt_worker.reset(next, 24, 80);
+    p.screen = std::sync::Arc::new(VtSnapshot::blank(24, 80));
     p.note.clear();
+    s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::TOPBAR | region::SIDEBAR);
 }
 pub fn open(s: &mut State) {
     let p = &mut s.ssh;
@@ -243,7 +251,7 @@ pub fn key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
     if !s.ssh.connected {
         return false;
     }
-    let Some(data) = serial::key_data(ev, s.ssh.parser.screen().application_cursor()) else {
+    let Some(data) = serial::key_data(ev, s.ssh.screen.application_cursor) else {
         return false;
     };
     if !data.is_empty() && data.len() <= 65536 {
@@ -275,15 +283,27 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
         Frame::Offline => {
             p.connected = false;
             p.owner = "重连中".into();
+            s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND);
         }
-        Frame::Bytes(bytes) => p.parser.process(&bytes),
+        // P1：字节流交给后台 VT 线程（有界输入队列 + 顺序解析），前台不做 vt100 解析。
+        Frame::Bytes(bytes) => {
+            if !p.vt_worker.send_bytes(generation, bytes) {
+                p.connected = false;
+                p.note = "终端解析队列不可用，屏幕可能未同步".into();
+                s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::LOG);
+            }
+        }
         Frame::Control(v) => match field(&v, "type") {
             "ready" => {
                 if let Some(input) = v.get("session").and_then(|session| session.get("input")) {
                     owner(p, input)
                 }
+                s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND);
             }
-            "input-state" => owner(p, &v),
+            "input-state" => {
+                owner(p, &v);
+                s.mark_dirty(region::STATUS | region::SEND);
+            }
             "screen" | "resize" => {
                 let size = |key, default| {
                     v.get(key)
@@ -294,21 +314,34 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
                 };
                 let (rows, cols) = (size("rows", 24), size("cols", 80));
                 if field(&v, "type") == "screen" {
-                    p.parser = vt100::Parser::new(rows, cols, 0);
-                    p.parser.process(field(&v, "snapshot").as_bytes());
-                    p.connected = v.get("error").is_none()
-                        && !matches!(field(&v, "state"), "error" | "disconnected");
-                    if !p.connected {
-                        p.connecting = false;
-                        p.note = "屏幕不可用或会话已断开".into()
+                    let queued = p.vt_worker.screen_snapshot(
+                        generation,
+                        rows,
+                        cols,
+                        field(&v, "snapshot").as_bytes().to_vec(),
+                    );
+                    if queued {
+                        p.screen = std::sync::Arc::new(VtSnapshot::blank(rows, cols));
+                        p.connected = v.get("error").is_none()
+                            && !matches!(field(&v, "state"), "error" | "disconnected");
+                        if !p.connected {
+                            p.connecting = false;
+                            p.note = "屏幕不可用或会话已断开".into();
+                        }
+                    } else {
+                        p.connected = false;
+                        p.note = "终端解析队列不可用，未能重建屏幕".into();
                     }
-                } else {
-                    p.parser.screen_mut().set_size(rows, cols)
+                } else if !p.vt_worker.resize(generation, rows, cols) {
+                    p.connecting = false;
+                    p.note = "终端解析队列不可用，尺寸未应用".into();
                 }
+                s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::LOG);
             }
             "stats" => {
                 p.note = "输出有缺口，正在恢复屏幕".into();
-                p.connected = false
+                p.connected = false;
+                s.mark_dirty(region::STATUS | region::SEND | region::TERMINAL);
             }
             "exit" | "state"
                 if field(&v, "type") == "exit"
@@ -317,11 +350,23 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
                 p.connected = false;
                 p.connecting = false;
                 p.owner = "已断开".into();
+                s.mark_dirty(region::STATUS | region::SEND | region::TERMINAL);
             }
             _ => {}
         },
     }
 }
+
+/// 前台消费后台解析好的 SSH 屏幕快照（有更新时替换并标记终端区域脏）。
+pub fn poll_worker(s: &mut State) -> bool {
+    if let Some(snapshot) = s.ssh.vt_worker.take_new_snapshot(s.ssh.screen.revision) {
+        s.ssh.screen = snapshot;
+        s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG);
+        return true;
+    }
+    false
+}
+
 pub fn receive(s: &mut State, id: String, name: &str, result: Result<Json, String>) {
     if !id.is_empty() && s.ssh.id.as_ref() != Some(&id) {
         return;
@@ -400,13 +445,32 @@ pub fn receive(s: &mut State, id: String, name: &str, result: Result<Json, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn wait_snapshot(s: &mut State) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            poll_worker(s);
+            s.ssh.vt_worker.wait_idle_for_test();
+            poll_worker(s);
+            if !s.ssh.screen.contents().is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("等待 SSH 屏幕快照超时");
+    }
+
     #[test]
     fn stream_generation_and_ownership() {
         let mut s = State::default();
         s.ssh.id = Some("X".into());
         s.ssh.generation = 4;
+        s.ssh.vt_worker.ensure_started(None);
+        s.ssh.vt_worker.reset(4, 24, 80);
         frame(&mut s, 3, Frame::Bytes(b"stale".to_vec()));
-        assert!(s.ssh.parser.screen().contents().is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        poll_worker(&mut s);
+        assert!(s.ssh.screen.contents().is_empty());
+        // 后台线程从未收到 stale（generation 不匹配）；screen 快照重建屏幕。
         frame(
             &mut s,
             4,
@@ -419,8 +483,9 @@ mod tests {
         );
         frame(&mut s, 4, Frame::Bytes(vec![0xe4]));
         frame(&mut s, 4, Frame::Bytes(vec![0xb8, 0xad]));
-        assert_eq!(s.ssh.parser.screen().contents(), "hi中");
-        assert_eq!(s.ssh.parser.screen().size(), (30, 100));
+        wait_snapshot(&mut s);
+        assert_eq!(s.ssh.screen.contents(), "hi中");
+        assert_eq!((s.ssh.screen.rows, s.ssh.screen.cols), (30, 100));
         frame(
             &mut s,
             4,

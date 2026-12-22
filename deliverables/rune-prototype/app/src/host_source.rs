@@ -5,14 +5,14 @@
 //!   `skylight/host-<pid>-<token8>.json`；显式 `SKYLIGHT_DISCOVERY` 也必须在同一目录且 pid 一致；
 //! - 不按修改时间挑「最新 discovery」；URL 只接受回环地址（127.0.0.1 / ::1）。
 
-use rune::Waker;
+use crate::event_hub::EventSink;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -46,7 +46,7 @@ const DEVICE_POLL_MS: u64 = 2000;
 const FLASH_ACTION: &str = "serial.flash";
 
 /// 客户端日志模型硬上限；snapshot 进入事件队列前也裁到这里，避免一次事件过大。
-const MAX_SNAPSHOT_LINES: usize = 2000;
+pub(crate) const MAX_SNAPSHOT_LINES: usize = 2000;
 
 /// 回环 URL 的唯一合法形式提示；`split_url` 的报错文案与它保持一致。
 const LOOPBACK_URL_HINT: &str =
@@ -258,7 +258,7 @@ impl Default for LogStatus {
 #[derive(Debug)]
 pub enum HostEvent {
     Ssh(String, &'static str, Result<Json,String>),
-    Pty(u64, crate::ssh::Frame),
+    Pty(String, u64, crate::ssh::Frame),
     Serial(String, crate::serial::Op, Result<Json,String>),
     Status { running: bool, version: String },
     /// 自带 Host 的运行期占用快照（`host.status.host.occupancy`）。
@@ -498,11 +498,10 @@ impl FlashControl {
 /// 后台启动 Host 数据面（含多会话订阅与会话控制命令）；数据通过有界 `tx` 回传。
 pub fn spawn(
     discovery: Option<String>,
-    tx: SyncSender<HostEvent>,
-    waker: Waker,
+    tx: EventSink,
     commands: Receiver<HostCommand>,
 ) {
-    spawn_with_commands(DiscoverySource::Legacy { explicit: discovery }, tx, waker, Some(commands));
+    spawn_with_commands(DiscoverySource::Legacy { explicit: discovery }, tx, Some(commands));
 }
 
 /// B1/B2：生产入口的生命周期模块已经把 discovery 解析/校验完（hello + /health + 发现文件），
@@ -511,22 +510,19 @@ pub(crate) fn spawn_resolved(
     url: String,
     token: String,
     pid: u32,
-    tx: SyncSender<HostEvent>,
-    waker: Waker,
+    tx: EventSink,
     commands: Receiver<HostCommand>,
 ) {
     spawn_with_commands(
         DiscoverySource::Fixed(Discovery { url, token, pid }),
         tx,
-        waker,
         Some(commands),
     );
 }
 
 fn spawn_with_commands(
     source: DiscoverySource,
-    tx: SyncSender<HostEvent>,
-    waker: Waker,
+    tx: EventSink,
     commands: Option<Receiver<HostCommand>>,
 ) {
     let endpoint: SharedEndpoint = Arc::new(Mutex::new(None));
@@ -534,19 +530,17 @@ fn spawn_with_commands(
     let worker_endpoint = Arc::clone(&endpoint);
     let run_sessions = Arc::clone(&shared_sessions);
     let run_tx = tx.clone();
-    let run_waker = waker.clone();
-    thread::spawn(move || run(source, run_tx, run_waker, worker_endpoint, run_sessions));
+    thread::spawn(move || run(source, run_tx, worker_endpoint, run_sessions));
     // B6：只读观测轮询线程（devices.list → 匹配会话的 devices.state），每 2s 一拍；
     // 没有匹配设备时只发 devices.list，绝不调用任何调试工具动作。
     let poll_endpoint = Arc::clone(&endpoint);
     let poll_sessions = Arc::clone(&shared_sessions);
     let poll_tx = tx.clone();
-    let poll_waker = waker.clone();
-    thread::spawn(move || device_poll_loop(poll_endpoint, poll_sessions, poll_tx, poll_waker));
+    thread::spawn(move || device_poll_loop(poll_endpoint, poll_sessions, poll_tx));
     if let Some(receiver) = commands {
         let flash_control = Arc::new(FlashControl::new());
         thread::spawn(move || {
-            run_commands(receiver, endpoint, tx, waker, flash_control, shared_sessions)
+            run_commands(receiver, endpoint, tx, flash_control, shared_sessions)
         });
     }
 }
@@ -559,53 +553,48 @@ enum ProjectCommand {
 fn run_commands(
     commands: Receiver<HostCommand>,
     endpoint: SharedEndpoint,
-    tx: SyncSender<HostEvent>,
-    waker: Waker,
+    tx: EventSink,
     flash_control: Arc<FlashControl>,
     _shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
 ) {
     // Slow exec/wait must never hold up human input or Ctrl+C.
     let (slow, rx) = std::sync::mpsc::sync_channel::<(Endpoint,String,crate::ssh::Op)>(1);
-    let (events,wake)=(tx.clone(),waker.clone());
+    let events = tx.clone();
     thread::spawn(move || while let Ok((ep,id,op))=rx.recv(){
         ssh_rpc(&ep,id,op,&events);
-        wake();
     });
     // B5：烧录单独一条单槽线程；取消命令由本循环直接处理，不等烧录返回。
     let (flash_tx, flash_rx) = std::sync::mpsc::sync_channel::<(Endpoint, FlashRequest)>(1);
     {
-        let (events, wake, control) = (tx.clone(), waker.clone(), Arc::clone(&flash_control));
+        let (events, control) = (tx.clone(), Arc::clone(&flash_control));
         thread::spawn(move || while let Ok((ep, request)) = flash_rx.recv() {
             let outcome = flash_rpc(&ep, &request, &control);
             control.clear(request.request_id);
             send_main(&events, HostEvent::Flash { request_id: request.request_id, outcome });
-            wake();
         });
     }
     // B6：历史/归档只读请求单独一条小队列线程，不阻塞会话命令与输入。
     let (b6_tx, b6_rx) = std::sync::mpsc::sync_channel::<(Endpoint, B6Request)>(4);
     {
-        let (events, wake) = (tx.clone(), waker.clone());
+        let events = tx.clone();
         thread::spawn(move || while let Ok((ep, request)) = b6_rx.recv() {
             let outcome = b6_rpc(&ep, &request);
             send_main(&events, HostEvent::B6 { request_id: request.request_id, outcome });
-            wake();
         });
     }
     // R5 §5：端口目录轮询也走独立单槽线程；丢弃过期请求由主线程按 request_id 过滤。
     let (ports_tx, ports_rx) = std::sync::mpsc::sync_channel::<(Endpoint, u64)>(2);
     {
-        let (events, wake) = (tx.clone(), waker.clone());
+        let events = tx.clone();
         thread::spawn(move || while let Ok((ep, request_id)) = ports_rx.recv() {
             let outcome = rpc_envelope(&ep.host, ep.port, &ep.token, "ports.list", "{}", Duration::from_secs(10));
             send_main(&events, HostEvent::Ports { request_id, outcome });
-            wake();
         });
     }
     // 项目注册表读写也走独立单槽线程，避免阻塞会话命令；请求由主线程按 request_id 过滤。
     let (projects_tx, projects_rx) = std::sync::mpsc::sync_channel::<(Endpoint, ProjectCommand)>(4);
     {
-        let (events, wake) = (tx.clone(), waker.clone());
+        let events = tx.clone();
         thread::spawn(move || while let Ok((ep, command)) = projects_rx.recv() {
             match command {
                 ProjectCommand::List { request_id } => {
@@ -629,7 +618,6 @@ fn run_commands(
                     send_main(&events, HostEvent::ProjectCreated { request_id, outcome });
                 }
             }
-            wake();
         });
     }
     let stream_generation=Arc::new(AtomicU64::new(0));
@@ -647,12 +635,10 @@ fn run_commands(
                 }
                 None => send_main(&tx, HostEvent::ActionError("Host 尚未就绪".into())),
             }
-            waker();
             continue;
         }
         if let HostCommand::FlashCancel(request_id) = command {
             flash_control.cancel(request_id);
-            waker();
             continue;
         }
         if let HostCommand::B6(request) = command {
@@ -687,7 +673,6 @@ fn run_commands(
                     },
                 ),
             }
-            waker();
             continue;
         }
         let project_failure = |code: &str, message: &str| RpcFailure {
@@ -717,7 +702,6 @@ fn run_commands(
                     },
                 ),
             }
-            waker();
             continue;
         }
         if let HostCommand::ProjectCreate { request_id, name, folders } = command {
@@ -741,7 +725,6 @@ fn run_commands(
                     },
                 ),
             }
-            waker();
             continue;
         }
         if let HostCommand::PortsList { request_id } = command {
@@ -762,7 +745,6 @@ fn run_commands(
                     },
                 ),
             }
-            waker();
             continue;
         }
         if let HostCommand::Ssh(id,op)=command {
@@ -770,7 +752,7 @@ fn run_commands(
             if let Op::Watch(generation)=op {
                 stream_generation.store(generation,Ordering::SeqCst);
                 if !id.is_empty(){
-                    start_pty(endpoint.clone(),id,generation,stream_generation.clone(),tx.clone(),waker.clone());
+                    start_pty(endpoint.clone(),id,generation,stream_generation.clone(),tx.clone());
                 }
                 continue
             }
@@ -781,7 +763,6 @@ fn run_commands(
                     }
                 }else{ssh_rpc(&ep,id,op,&tx);}
             }else{send_main(&tx,HostEvent::ActionError("Host 尚未就绪".into()));}
-            waker();
             continue
         }
         if let HostCommand::Serial(id, op) = command {
@@ -807,13 +788,11 @@ fn run_commands(
                 }
             }
             send_main(&tx,HostEvent::Serial(id,op,result));
-            (waker)();
-            continue;
+                continue;
         }
         let Some(ep) = current else {
             send_main(&tx, HostEvent::ActionError("Host 尚未就绪".to_string()));
-            (waker)();
-            continue;
+                continue;
         };
         let outcome = run_one_command(&ep, command);
         match outcome {
@@ -824,7 +803,6 @@ fn run_commands(
             }
             Err(error) => send_main(&tx, HostEvent::ActionError(error)),
         }
-        (waker)();
     }
 }
 
@@ -857,7 +835,7 @@ fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     }
 }
 
-fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &SyncSender<HostEvent>) {
+fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
     use crate::ssh::Op;
     let (h, p, t) = (&ep.host, ep.port, &ep.token);
     let sid = json_escape(&id);
@@ -949,17 +927,12 @@ fn start_pty(
     id: String,
     generation: u64,
     active: Arc<AtomicU64>,
-    tx: SyncSender<HostEvent>,
-    wake: Waker,
+    tx: EventSink,
 ) {
     use crate::ssh::Frame;
     thread::spawn(move || {
         let current = || active.load(Ordering::SeqCst) == generation;
-        let emit = |frame| {
-            let ok = tx.send(HostEvent::Pty(generation, frame)).is_ok();
-            wake();
-            ok
-        };
+        let emit = |frame| tx.publish(HostEvent::Pty(id.clone(), generation, frame));
         while current() {
             let Some(ep) = endpoint.lock().ok().and_then(|g| g.clone()) else {
                 thread::sleep(Duration::from_millis(500));
@@ -1080,16 +1053,14 @@ impl DiscoverySource {
     }
 }
 
-fn send_main(tx: &SyncSender<HostEvent>, event: HostEvent) {
-    // 控制事件（订阅/状态/会话/错误）走阻塞 send，队列满时给 UI 反压而不是静默丢订阅；
-    // 日志数据帧在 LogEmitter 里走 try_send，溢出计入缺口统计。
-    let _ = tx.send(event);
+fn send_main(tx: &EventSink, event: HostEvent) {
+    // 所有事件统一进 EventHub：会话事件按会话分队列，其余走控制队列；溢出显式记账。
+    tx.publish(event);
 }
 
 fn run(
     source: DiscoverySource,
-    tx: SyncSender<HostEvent>,
-    waker: Waker,
+    tx: EventSink,
     shared_endpoint: SharedEndpoint,
     shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
 ) {
@@ -1111,8 +1082,7 @@ fn run(
                 if error != last_error {
                     send_main(&tx, HostEvent::Error(error.clone()));
                     last_error = error;
-                    (waker)();
-                }
+                            }
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -1121,16 +1091,14 @@ fn run(
             Ok(pair) => pair,
             Err(error) => {
                 send_main(&tx, HostEvent::Error(error));
-                (waker)();
-                return;
+                        return;
             }
         };
         let endpoint = (host.clone(), port, discovered.token.clone());
         if last_endpoint.as_ref() != Some(&endpoint) {
             if last_endpoint.is_some() || !subscriptions.is_empty() {
                 cancel_all_subscriptions(&mut subscriptions, &mut next_generation, &tx);
-                (waker)();
-            }
+                    }
             last_endpoint = Some(endpoint);
         }
         if let Ok(mut guard) = shared_endpoint.lock() {
@@ -1145,8 +1113,7 @@ fn run(
             let (exclusive, reasons) = project_host_occupancy(&value);
             send_main(&tx, HostEvent::Status { running, version });
             send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
-            (waker)();
-        }
+            }
         match fetch_sessions(&host, port, &discovered.token) {
             Ok(sessions) => {
                 if let Ok(mut guard) = shared_sessions.lock() {
@@ -1161,16 +1128,13 @@ fn run(
                     port,
                     &discovered.token,
                     &tx,
-                    &waker,
                 );
-                (waker)();
-            }
+                    }
             Err(error) => {
                 if error != last_error {
                     send_main(&tx, HostEvent::Error(error.clone()));
                     last_error = error;
-                    (waker)();
-                }
+                            }
             }
         }
         // /events：首帧 sessions.reset；之后任何 session/host 事件都重新拉一次快照并核对订阅。
@@ -1188,8 +1152,7 @@ fn run(
                     if error != last_error {
                         send_main(&tx, HostEvent::Error(error.clone()));
                         last_error = error;
-                        (waker)();
-                    }
+                                    }
                     thread::sleep(Duration::from_secs(1));
                     break;
                 }
@@ -1207,8 +1170,7 @@ fn run(
                         data.and_then(|d| d.get(key)).and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u32
                     };
                     send_main(&tx, HostEvent::HostStopping { done: num("done"), total: num("total"), failed: num("failed") });
-                    (waker)();
-                }
+                            }
                 if kind == "host.stopped" {
                     let reason = frame
                         .get("data")
@@ -1217,8 +1179,7 @@ fn run(
                         .unwrap_or("")
                         .to_string();
                     send_main(&tx, HostEvent::HostStopped { reason });
-                    (waker)();
-                }
+                            }
                 if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
                     let (running, version) = project_host_status(&value);
                     let (exclusive, reasons) = project_host_occupancy(&value);
@@ -1239,7 +1200,6 @@ fn run(
                             port,
                             &discovered.token,
                             &tx,
-                            &waker,
                         );
                     }
                     Err(error) => {
@@ -1249,8 +1209,7 @@ fn run(
                         }
                     }
                 }
-                (waker)();
-            }
+                    }
             thread::sleep(Duration::from_secs(1));
         }
     }
@@ -1259,7 +1218,7 @@ fn run(
 fn cancel_all_subscriptions(
     subscriptions: &mut HashMap<String, (u64, Arc<AtomicU64>)>,
     next_generation: &mut u64,
-    tx: &SyncSender<HostEvent>,
+    tx: &EventSink,
 ) {
     for (_, (_, active)) in subscriptions.drain() {
         active.store(0, Ordering::SeqCst);
@@ -1303,8 +1262,7 @@ fn reconcile_subscriptions(
     host: &str,
     port: u16,
     token: &str,
-    tx: &SyncSender<HostEvent>,
-    waker: &Waker,
+    tx: &EventSink,
 ) {
     let current: Vec<String> = subscriptions.keys().cloned().collect();
     let (subscribe, unsubscribe) = plan_subscriptions(&current, sessions);
@@ -1333,7 +1291,6 @@ fn reconcile_subscriptions(
             generation,
             active.clone(),
             tx.clone(),
-            waker.clone(),
         );
         subscriptions.insert(session_id, (generation, active));
     }
@@ -1544,48 +1501,18 @@ impl StreamTracker {
 }
 
 struct LogEmitter {
-    tx: SyncSender<HostEvent>,
-    dropped_events: u64,
-    dropped_lines: u64,
+    sink: EventSink,
 }
 
 impl LogEmitter {
-    fn new(tx: SyncSender<HostEvent>) -> Self {
-        Self {
-            tx,
-            dropped_events: 0,
-            dropped_lines: 0,
-        }
+    fn new(sink: EventSink) -> Self {
+        Self { sink }
     }
 
-    fn send(&mut self, mut event: HostEvent) -> bool {
-        if let HostEvent::LogReset { lines, .. } | HostEvent::LogAppend { lines, .. } = &mut event {
-            let excess = lines.len().saturating_sub(MAX_SNAPSHOT_LINES);
-            if excess > 0 {
-                lines.drain(..excess);
-                self.dropped_lines += excess as u64;
-            }
-        }
-        let lines = match &event {
-            HostEvent::LogReset { lines, .. } | HostEvent::LogAppend { lines, .. } => lines.len() as u64,
-            _ => 0,
-        };
-        match self.tx.try_send(event) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.dropped_events += 1;
-                self.dropped_lines += lines;
-                false
-            }
-        }
+    /// 发布日志事件；单帧行数截断与队列溢出由 EventHub 按会话统一记账。
+    fn send(&mut self, event: HostEvent) -> bool {
+        self.sink.publish(event)
     }
-}
-
-fn status_with_queue(tracker: &StreamTracker, emitter: &LogEmitter) -> LogStatus {
-    let mut status = tracker.status.clone();
-    status.queue_dropped_events = emitter.dropped_events;
-    status.queue_dropped_lines = emitter.dropped_lines;
-    status
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1597,7 +1524,7 @@ fn emit_status_if_changed(
     generation: u64,
     connection: u64,
 ) -> bool {
-    let status = status_with_queue(tracker, emitter);
+    let status = tracker.status.clone();
     if last_sent.as_ref() == Some(&status) {
         return false;
     }
@@ -1621,8 +1548,7 @@ fn start_log(
     session_id: String,
     generation: u64,
     active: Arc<AtomicU64>,
-    tx: SyncSender<HostEvent>,
-    waker: Waker,
+    tx: EventSink,
 ) {
     thread::spawn(move || {
         let mut tracker = StreamTracker::new(MAX_SNAPSHOT_LINES);
@@ -1654,7 +1580,6 @@ fn start_log(
                         generation,
                         connection,
                     );
-                    (waker)();
                     thread::sleep(Duration::from_secs(1));
                     continue;
                 }
@@ -1668,7 +1593,6 @@ fn start_log(
                 generation,
                 connection,
             );
-            (waker)();
             loop {
                 if active.load(Ordering::SeqCst) != generation {
                     return;
@@ -1690,14 +1614,12 @@ fn start_log(
                                     generation,
                                     connection,
                                 );
-                                (waker)();
                                 continue;
                             }
                         };
                         let result = tracker.process(&frame);
-                        let mut notify = false;
                         if result.status_changed || result.snapshot.is_some() {
-                            notify |= emit_status_if_changed(
+                            emit_status_if_changed(
                                 &tracker,
                                 &mut emitter,
                                 &mut last_status,
@@ -1707,7 +1629,6 @@ fn start_log(
                             );
                         }
                         if let Some(lines) = result.snapshot {
-                            notify = true;
                             emitter.send(HostEvent::LogReset {
                                 session_id: session_id.clone(),
                                 generation,
@@ -1716,7 +1637,6 @@ fn start_log(
                             });
                         }
                         if !result.append.is_empty() {
-                            notify = true;
                             emitter.send(HostEvent::LogAppend {
                                 session_id: session_id.clone(),
                                 generation,
@@ -1724,21 +1644,6 @@ fn start_log(
                                 lines: result.append,
                             });
                         }
-                        // 入队失败由 emitter 累计；补发一次状态，把队列溢出计数带出去。
-                        if last_status.as_ref().is_none_or(|status|
-                            status.queue_dropped_events != emitter.dropped_events ||
-                            status.queue_dropped_lines != emitter.dropped_lines
-                        ) {
-                            notify |= emit_status_if_changed(
-                                &tracker,
-                                &mut emitter,
-                                &mut last_status,
-                                &session_id,
-                                generation,
-                                connection,
-                            );
-                        }
-                        if notify { (waker)(); }
                     }
                     Ok(None) => {
                         if active.load(Ordering::SeqCst) != generation {
@@ -1753,7 +1658,6 @@ fn start_log(
                             generation,
                             connection,
                         );
-                        (waker)();
                         thread::sleep(Duration::from_secs(1));
                         break;
                     }
@@ -1770,7 +1674,6 @@ fn start_log(
                             generation,
                             connection,
                         );
-                        (waker)();
                         thread::sleep(Duration::from_secs(1));
                         break;
                     }
@@ -2302,8 +2205,7 @@ fn b6_rpc(ep: &Endpoint, request: &B6Request) -> B6Outcome {
 fn device_poll_loop(
     endpoint: SharedEndpoint,
     shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
-    tx: SyncSender<HostEvent>,
-    waker: Waker,
+    tx: EventSink,
 ) {
     let mut last_error = String::new();
     loop {
@@ -2342,8 +2244,7 @@ fn device_poll_loop(
                         }
                     }
                 }
-                (waker)();
-            }
+                    }
             Err(failure) => {
                 let message = if failure.message.is_empty() {
                     failure.code.clone()
@@ -2353,8 +2254,7 @@ fn device_poll_loop(
                 if message != last_error {
                     last_error = message.clone();
                     send_main(&tx, HostEvent::DevicePollError { message, at });
-                    (waker)();
-                }
+                            }
             }
         }
         thread::sleep(Duration::from_millis(DEVICE_POLL_MS));
@@ -3692,51 +3592,6 @@ mod r1_review_fixes {
         assert_eq!(appended[0].source, "flash");
         assert_eq!(appended[0].text, "Writing");
         assert_eq!(appended[0].kind, "");
-    }
-
-    #[test]
-    fn bounded_queue_counts_overflow_events_and_lines() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<HostEvent>(1);
-        let mut emitter = LogEmitter::new(tx);
-        assert!(emitter.send(HostEvent::Status { running: true, version: "0.4.0".into() }));
-        assert!(!emitter.send(HostEvent::LogAppend {
-            session_id: "A".into(),
-            generation: 1,
-            connection: 1,
-            lines: vec![log_entry(1, "a"), log_entry(2, "b")],
-        }));
-        assert!(!emitter.send(HostEvent::LogReset {
-            session_id: "A".into(),
-            generation: 1,
-            connection: 1,
-            lines: vec![log_entry(3, "c"), log_entry(4, "d"), log_entry(5, "e")],
-        }));
-        assert_eq!(emitter.dropped_events, 2);
-        assert_eq!(emitter.dropped_lines, 5);
-        match rx.try_recv().unwrap() {
-            HostEvent::Status { running, .. } => assert!(running),
-            other => panic!("unexpected first event: {other:?}"),
-        }
-        let tracker = StreamTracker::new(2000);
-        let status = status_with_queue(&tracker, &emitter);
-        assert_eq!(status.queue_dropped_events, 2);
-        assert_eq!(status.queue_dropped_lines, 5);
-    }
-
-    #[test]
-    fn queued_append_retains_bounded_tail_and_accounts_discarded_prefix() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let mut emitter = LogEmitter::new(tx);
-        assert!(emitter.send(HostEvent::LogAppend {
-            session_id: "fixture".into(), generation: 1, connection: 1,
-            lines: (0..MAX_SNAPSHOT_LINES as u64 + 7).map(|seq| log_entry(seq, &format!("中文{seq}"))).collect(),
-        }));
-        let HostEvent::LogAppend { lines, .. } = rx.recv().unwrap() else { panic!("append") };
-        assert_eq!(lines.len(), MAX_SNAPSHOT_LINES);
-        assert_eq!(lines.first().unwrap().seq, 7);
-        assert_eq!(lines.last().unwrap().seq, MAX_SNAPSHOT_LINES as u64 + 6);
-        assert_eq!(emitter.dropped_lines, 7);
-        assert_eq!(emitter.dropped_events, 0);
     }
 
     // ── S4-1/6：纯事件夹具（A/B/SSH、关闭重建、断线、重复与跳号）──
