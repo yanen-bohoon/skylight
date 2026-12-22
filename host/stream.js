@@ -41,6 +41,13 @@ export const DISPLAY_FLUSH_POLL_MS = 20;
  * `stats` is counted as well: the session emits it once a second even while
  * the port is idle, which is what guarantees that a connection that recovers
  * from a stall receives the accounting within one stats interval.
+ *
+ * `streamDroppedControlFrames` is additive: it counts only dropped frames that
+ * do not occupy `streamSeq` (state/event/error/dropped). Coalesced data frames
+ * advance `streamSeq` over several offered entries, so the old
+ * `seqDelta - 1` estimate can no longer tell whether `streamDroppedFrames`
+ * grew because of non-counted control frames; clients use this counter for
+ * `streamStateStale`.
  */
 const COUNTED_FRAME_TYPES = Object.freeze(['data', 'snapshot', 'stats']);
 
@@ -244,12 +251,14 @@ export function registerSerialLogStream({
         let streamSeq = 0;
         let streamLines = 0;
         let streamDroppedFrames = 0;
+        let streamDroppedControlFrames = 0;
         // 本连接显示层丢行账本：只影响这条显示流，绝不写进会话归档账本。
         const streamLedger = new DroppedLineLedger();
         const accountingOf = () => ({
           streamSeq,
           streamLines,
           streamDroppedFrames,
+          streamDroppedControlFrames,
           streamDroppedLines: streamLedger.dropped,
         });
 
@@ -358,8 +367,10 @@ export function registerSerialLogStream({
             const [entry] = pending.splice(index, 1);
             pendingControlEntries -= 1;
             pendingControlBytes -= entry.bytes;
-            // 整帧被显示缓冲挤掉：控制帧不带 data 行，只计帧数，行账不动。
+            // 整帧被显示缓冲挤掉：控制帧不带 data 行，只计帧数，行账不动；
+            // 不占 streamSeq 的控制帧另计，供客户端 stale 判据在合帧后仍准确。
             streamDroppedFrames += 1;
+            if (!entry.counted) streamDroppedControlFrames += 1;
           }
         };
 
@@ -480,6 +491,7 @@ export function registerSerialLogStream({
                 streamSeq: first.seq,
                 streamLines: first.linesTotal,
                 streamDroppedFrames,
+                streamDroppedControlFrames,
                 streamDroppedLines: streamLedger.dropped,
               }
               : first.frame;

@@ -293,3 +293,33 @@ test('显示缓冲: 控制帧有界，快照只保留最新一份；正常速率
     assert.equal(frame.streamDroppedLines, 0);
   });
 });
+
+test('显示缓冲: 合帧与控制帧裁剪并存时 streamDroppedControlFrames 独立计数', async () => {
+  const { ws, listener } = await connect();
+  ws.bufferedAmount = STALLED;
+  for (let batch = 0; batch < 5; batch += 1) {
+    listener({ type: 'data', lines: linesOf(100, `m${batch}`) });
+  }
+  for (let index = 0; index < 129; index += 1) {
+    listener({ type: 'state', state: 'connected' });
+  }
+  ws.bufferedAmount = 0;
+  assert.equal(await waitFor(() => dataFrames(ws).length > 0), true);
+  await sleep(30);
+  const frames = parsed(ws);
+  const data = dataFrames(ws);
+  assert.equal(data.length, 1, '连续 data 合并成 1 帧');
+  assert.equal(data[0].lines.length, 500);
+  assert.equal(data[0].streamSeq, 6, '合并帧带最后 data 的序号');
+  assert.equal(data[0].streamLines, 500);
+  assert.equal(data[0].streamDroppedLines, 0);
+  assert.equal(data[0].streamDroppedFrames, 1, '裁掉 1 条旧 state 控制帧');
+  assert.equal(data[0].streamDroppedControlFrames, 1, '非计数控制帧丢弃单独计数');
+  assert.equal(frames.filter((frame) => frame.type === 'state').length, 128, '控制队列上限 128');
+  listener(statsFrame(500));
+  await sleep(10);
+  const last = parsed(ws).at(-1);
+  assert.equal(last.type, 'stats');
+  assert.equal(last.streamDroppedControlFrames, 1, '后续 counted 帧继续带控制帧丢弃计数');
+  assert.equal(last.streamSeq, 7);
+});

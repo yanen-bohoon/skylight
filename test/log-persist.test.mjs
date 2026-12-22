@@ -1799,7 +1799,10 @@ test('总账一致（P2-1）：首批被拒的行只算一次，会话与写入�
     const stats = writer.stats();
     assert.ok(stats.linesRejected > 0, '必须真的触发队列硬上限');
     const persistence = session.getPersistenceStats();
-    assert.equal(persistence.rejectedLines, stats.linesLost, '溢出场景：会话总账必须等于写入器总账');
+    assert.equal(persistence.rejectedLines, stats.linesRejected, '溢出场景：会话永久丢失只等于已确认拒收');
+    assert.equal(session.getStats().droppedLines, stats.linesRejected);
+    assert.equal(stats.linesLost, stats.pendingLines + stats.linesRejected, 'writer 风险口径把 pending 单列后合计');
+    assert.equal(persistence.rejectedLines < stats.linesLost, true, 'accepted-pending 不得提前算作永久丢失');
     assert.ok(persistence.rejectedLines > 0);
     await session.close();
     writer.dispose();

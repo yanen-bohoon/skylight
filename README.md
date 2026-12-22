@@ -294,7 +294,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 ### 新增字段（只新增，不改既有字段语义）
 
-`data`、`snapshot`、`stats` 三种帧各新增 4 个字段，都是**本连接**的累计值，由 `host/stream.js` 的每连接显示队列维护：
+`data`、`snapshot`、`stats` 三种帧各新增 5 个字段，都是**本连接**的累计值，由 `host/stream.js` 的每连接显示队列维护：
 
 | 字段 | 语义 |
 |---|---|
@@ -302,10 +302,11 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 | `streamLines` | 本连接累计提供的日志行数。只累加 `data` 帧的行（快照里的行是重发，不计入） |
 | `streamDroppedFrames` | 本连接因待发队列超限被裁掉的帧数（整帧被裁的 `control`/`snapshot` 与 `data` 都算；`state`/`event`/`dropped` 这类不占序号的帧也在内） |
 | `streamDroppedLines` | 本连接被裁掉的 `data` 行数。只含 `data` 帧的行，所以它和用 `streamLines` 算出来的缺口严格相等 |
+| `streamDroppedControlFrames` | 本连接被裁掉的**不占序号**控制帧数（`state`/`event`/`error`/`dropped`）；用于客户端在合帧导致 `streamSeq` 跳号时仍能准确判断 `streamStateStale` |
 
 既有字段（`data.lines`、`snapshot.lines`/`droppedLines`、`stats.*`、`state.*`）语义一个都没动；`stats.droppedLines` 仍然是环形缓冲丢的行，`streamDroppedLines` 是显示层丢的行，两件事不混，归档/行落盘的 `dropped` 帧与 `droppedLines` 也不会把显示丢弃算进去。正常速率（未越过 socket 1 MiB 高水位）下帧数与改前相同——计数只是字段，不发额外的帧；只有慢消费者才进入待发队列，超过待发上限时按连接显式裁剪（可合帧），占用有上限。
 
-可复核口径（评审 S6）：`node scripts/bench-stream-backpressure.mjs` 的 `normalRate` 段里，150 行/秒、7 行/帧、跑 3 s，每个 `data` 帧各发一次，`sent = 1 个订阅快照 + data 帧数 + 1 个 `stats` 心跳`（不发额外帧；定时器实测帧数随机器速度略有差异）；同段还打印 `notices`/`silentNotices`（都应为 0）与 `bufferedMiB`。换成改前的 `host/stream.js` 跑同一输入，帧型序列相同（唯一差异是 4 个新字段）。
+可复核口径（评审 S6）：`node scripts/bench-stream-backpressure.mjs` 的 `normalRate` 段里，150 行/秒、7 行/帧、跑 3 s，每个 `data` 帧各发一次，`sent = 1 个订阅快照 + data 帧数 + 1 个 `stats` 心跳`（不发额外帧；定时器实测帧数随机器速度略有差异）；同段还打印 `notices`/`silentNotices`（都应为 0）与 `bufferedMiB`。换成改前的 `host/stream.js` 跑同一输入，帧型序列相同（唯一差异是 5 个新增字段）。
 
 ### 客户端怎么「一定」发现：两个判据，互不依赖
 
@@ -317,7 +318,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 只要有任何一帧送达，缺口就能算出来；恢复后送达的**第一帧**就带最新计数（`stats` 心跳每秒一帧，串口空闲也有）。这条判据**不存在「提示帧自己被丢」的失败模式**。
 
-**(b) 没帧 → 用「多久没收到帧」判据（评审 B1）。** 只有 (a) 是不够的：消费者永久零读取、或链路半开（缓冲永远排不空）时，`data`/`stats` 全被同一个闸门丢掉，客户端一帧都收不到——任何「由帧带出来的账」都不会到达，界面会停在「速率 1.2 MB/s、日志不动、零提示」的假活着状态。所以客户端另外维护 `streamLastFrameAt`（开流时起算、收到任何一帧就刷新），复用已有的 1 s ticker 检查：
+**(b) 没帧 → 用「多久没收到帧」判据（评审 B1）。** 只有 (a) 是不够的：消费者永久零读取、或链路半开（缓冲永远排不空）时，`data`/`stats` 全被同一个发送高水位和待发队列裁剪挡住/裁掉，客户端一帧都收不到——任何「由帧带出来的账」都不会到达，界面会停在「速率 1.2 MB/s、日志不动、零提示」的假活着状态。所以客户端另外维护 `streamLastFrameAt`（开流时起算、收到任何一帧就刷新），复用已有的 1 s ticker 检查：
 
 - 判据：`state === 'connected'` 且距最后一帧 ≥ **3 s**（`STREAM_SILENT_TIMEOUT_MS`）→ 显示「数据流已中断 N 秒」。
 - 为什么是 3 s：Host 连接期间每秒一帧 `stats`，串口空闲也发；3 s 等于连丢 3 个心跳，比一次长重绘（渲染预算是 200 行量级、最坏百毫秒）宽得多，又能赶在用户以为「日志只是没输出」之前点名。判据跑在 1 s ticker 上，所以提示最初出现在 3–4 s（实测 3.06 s）。
@@ -333,13 +334,13 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 | Host 缓冲已溢出：N 行不可恢复（`data-dsl-stream-lost`） | 既有 `droppedLines > 0` | 环形缓冲已把这些行挤掉，重载也补不回 | 无（信息提示） |
 
 - 三条各自常驻、互不覆盖：静默→恢复的瞬间会同时看到「已中断 N 秒」和「已丢弃 M 行」，后者消失时机由各自的证据决定。
-- 丢行提示里还会附一行 `data-dsl-stream-stale`：「期间有状态帧被丢弃，状态与错误原因可能不同步」；判据是 Host 的 `streamDroppedFrames` 增量大于 `streamSeq` 缺口（等于有「不占序号」的 `state`/`event` 帧被丢），一帧完整 `state` 到达即解除。
+- 丢行提示里还会附一行 `data-dsl-stream-stale`：「期间有状态帧被丢弃，状态与错误原因可能不同步」；新 Host 直接用 `streamDroppedControlFrames` 的增量判断（不占序号的 `state`/`event`/`error`/`dropped` 帧被裁就置位；合帧让 `streamSeq` 跳号也不会漏报）。旧 Host 没这个字段时退回既有判据：`streamDroppedFrames` 增量大于 `streamSeq` 缺口。一帧完整 `state` 到达即解除。
 - 提示用 `role="status"` + `aria-live="polite"`：计数最多每秒更新一次，不用 `alert`，免得读屏器逐帧播报。
 
 ### 重连 / 重订阅 / 清空的语义
 
 - 计数是**本连接累计**：每次 WebSocket 升级从 `streamSeq = 1`、`streamLines = 0` 开始，第一帧是快照。客户端把快照当重新定基（整段换成 Host 环形缓冲的内容），所以**重连不会被报成断流**；也**不会漏报**——停摆期间丢的行只要还在缓冲里，重订阅的快照会把它们带回来。
-- **重载的顺序（评审 S3）**：`reloadStream` 只清基线（`streamSeq`/`streamLines`/`streamDroppedFrames`），**不清缺口**；缺口由「新快照到达」来清。开流失败（Host 不可达 / 握手失败）时返回 `false`，提示与计数原地保留——否则一次失败的重载会把唯一证据抹掉。
+- **重载的顺序（评审 S3）**：`reloadStream` 只清基线（`streamSeq`/`streamLines`/`streamDroppedFrames`/`streamDroppedControlFrames`），**不清缺口**；缺口由「新快照到达」来清。开流失败（Host 不可达 / 握手失败）时返回 `false`，提示与计数原地保留——否则一次失败的重载会把唯一证据抹掉。
 - **永久丢失去哪看（评审 S1）**：环形缓冲溢出后，被挤掉的行重载也补不回，所以 `droppedLines`（既有字段、Host 累计）现在有独立提示；重载后它**继续显示**，不会因为换了个快照就看起来补齐了。
 - **清空日志（评审 S4）**：清空是对「已经发生的丢失」做一个了结——丢行提示与 `streamGapLines` 复位，但流基线保留（否则清空后的下一帧会被当成新基线，把之后的缺口吞掉）。「不可恢复」提示不受清空影响：那些行确实已经不在 Host 缓冲里。
 
@@ -460,8 +461,8 @@ node mcp/proxy.mjs
 - **分页读契约**（`logs.read`）：`{ bytes, eof, badLines, nextOffsetBytes }`。一页只含**完整行**（`maxBytes` 比一行小时自动放大到那一行），`bytes` 是 base64；撕裂写留下的坏行（有换行但 JSON 非法）会被**跳过并计入 `badLines`**，前后行照常返回；下一页起点用 `nextOffsetBytes`，不要用 `bytes.length`。
 - **`serial_raw_read` 的读取与安全边界**：按 `raw.bin` 的**文件偏移**分页（`byteOffset`/`maxBytes`，一页最多 1 MiB），活跃与已关闭会话走同一条项目作用域解析：项目 key 先哈希成目录名，再对会话目录与 `raw.bin` 做 realpath + 「必须是项目目录的直接子项」校验。`sessionId` 必须先过安全目录名校验（拒绝 `..`、`/`、`\`、空名）；`raw.bin` 若是符号链接/junction 或不是普通文件，按 `logs/raw-not-found` 处理，**绝不顺着链接读项目外**。默认/base64 响应与所有错误消息只含不透明 `fileRef`（`raw://<sessionId>/raw.bin`）与会话内的偏移/计数，不含宿主绝对路径、日志根或目录名；只有显式 `mode:"file"` 才返回该会话三个固定文件的 `paths`（`rawBin`/`rawIndex`/`rawMeta`，供本地 agent 直接读，MCP 载荷零字节）。跨项目一律 `session/not-found`；请求里没有客户端可传的路径字段。
 - **权限边界**：`logs.prune` 与 `logs.read` 的项目作用域**只由令牌给**（项目级令牌只能清/读绑定项目；root 未指定项目时落 `uncategorized`）。payload 里的 `projectKey` 只是提示：与令牌绑定值不一致 → `session/scope-required`（伪造的 key 一个字节也读不到、一个目录也删不掉）。
-- **统计口径**：`acceptedLines`（已入队）/ `persistedLines`（已写进文件）/ `durableLines`（已 fsync）三个数分开；只有第三个能叫「已经持久化」。`linesLost = (accepted − persisted) + rejected`。真实落后另看 `configuredFsyncInterval` / `lastDurableAt` / `durabilityLag` / `inFlightBytes`（见上一条）。
-- **`queue-overflow` 里的 `lostLines` 是快照，不是总账**：写队列到 8 MiB 时只告警一次，那一行里的 `lostLines` 是「截至那一刻」的数；写入器随后仍在拒行（实测告警里 80000、最终 160000）。任何「一共丢了多少」的展示都必须取最终汇总（prune 汇总 + `persistence.lostLines`），不许拿告警里的数当总数。
+- **统计口径**：`acceptedLines`（已入队）/ `persistedLines`（已写进文件）/ `durableLines`（已 fsync）三个数分开；只有第三个能叫「已经持久化」。会话诊断 `persistence.rejectedLines` = 已确认永久丢失（排队溢出拒收 + 确定性写失败/排空超时/关闭失败丢失的待写行）；写入器 `stats()` 的 `linesRejected` = 已确认拒收量，`pendingLines = accepted − persisted` 是仍可继续落盘的待写/在途量，`linesLost = pendingLines + linesRejected` 是风险口径，恢复排空后 `linesLost === linesRejected`。真实落后另看 `configuredFsyncInterval` / `lastDurableAt` / `durabilityLag` / `inFlightBytes`（见上一条）。
+- **`queue-overflow` 里的 `lostLines` 只含已确认拒收，不含仍可落盘的 pending**：写队列到 8 MiB 时只告警一次，`lostLines` = 当时已确认拒收量（`writer.stats().linesRejected`），另外单列 `pendingLines`（已接纳、仍在队列里继续排空的行）。pending 不会计入会话单调 `droppedLines` / `persistence.rejectedLines`，只有 `logs/write-failed`、`logs/drain-timeout`、关闭失败等确定性丢失才把当时待写行计入永久丢失。告警是当时快照（后续拒行仍会增加）；要报「一共丢了多少」取最终汇总：会话 `getStats().droppedLines` / `getPersistenceStats().rejectedLines` / 写入器 `stats().linesRejected`（恢复排空后三者相等），或 prune 汇总；不存在 `persistence.lostLines` 字段。
 - **`MIN_DRAIN_TIMEOUT_MS = 1000` 是静默钳位**：`logDrainTimeoutMs` 传小于 1000 或大于 30000 的值会**整段退回默认 5000**（不是钳到边界）。想用 500 ms 快速造超时的验收脚本会实际等 5 秒。
 - **容量按未压缩算**：压缩只在 `archive.closeSession(sessionId)` 触发（`writer.close()` 自己**不压缩**），所以「当前占用」在会话关闭前看到的是未压缩大小；关闭压缩之后才是压缩后大小。
 
@@ -500,7 +501,7 @@ node scripts/build-client.mjs
 # 改了 host/esp-log.js 后同步两半并校验
 node scripts/sync-esp-log.mjs
 
-# 背压/断流实测：停摆 → 触顶丢帧 → 恢复（真 host/stream.js + 真 client.js，消费者是模拟的）
+# 慢显示消费者/断流实测：停摆 → 高水位后显式裁剪 → 恢复（真 host/stream.js + 真 client.js，消费者是模拟的）
 node scripts/bench-stream-backpressure.mjs
 ```
 

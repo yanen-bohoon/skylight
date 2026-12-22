@@ -1,0 +1,20 @@
+command: npm test
+exitCode: 1 (9 pre-existing baseline failures only)
+ℹ tests 2056
+ℹ suites 0
+ℹ pass 2037
+ℹ fail 9
+ℹ cancelled 0
+ℹ skipped 10
+ℹ todo 0
+
+失败项（与基线 605c5f3 相同的 9 条）:
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (4.9159ms)
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (1.5685ms)
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.9611ms)
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.6467ms)
+✖ composition: every registered action reaches a real dependency (no *-unavailable) (35.2509ms)
+✖ composition: profiles, guard and log settings are real files, not placeholders (26.7368ms)
+✖ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移 (6.6487ms)
+✖ serial_session open forwards presence options and permits an intermittent open without portPath (1.5779ms)
+✖ icon.svg is a small, well-formed SVG asset (5.771599ms)

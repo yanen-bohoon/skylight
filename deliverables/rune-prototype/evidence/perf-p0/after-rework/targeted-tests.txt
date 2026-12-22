@@ -1,0 +1,17 @@
+command: node --test --test-isolation=none test/consumer-isolation.test.mjs test/stream-backpressure.test.mjs test/stream-gap-client.test.mjs test/dropped-ledger-client.test.mjs test/dropped-ledger.test.mjs test/serial-session.test.mjs test/log-persist.test.mjs test/log-durability.test.mjs test/raw-bytes.test.mjs test/stream.test.mjs test/project-isolation.test.mjs test/serial-transport.test.mjs test/serial-service.test.mjs
+exitCode: 0
+ℹ tests 227
+ℹ suites 0
+ℹ pass 227
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 37256.067806
+
+新增/相关回归用例:
+✔ SerialSession: 单个 chunk 一次 10000 行按 2000 行 / 256 KiB 硬上限切分 (22.192501ms)
+✔ 多订阅者/多会话隔离：一个慢 WS 连接不影响其他订阅者和其他会话 (336.3388ms)
+✔ 显示缓冲: 合帧与控制帧裁剪并存时 streamDroppedControlFrames 独立计数 (48.727802ms)
+✔ 状态帧被丢: 合帧让 streamSeq 跳号时仍用 streamDroppedControlFrames 识别 stale (11.62782ms)
+✔ 队列溢出后恢复（B2 独立复现）：pending 变 durable 后会话/诊断总账回落为真实拒收 (372.921501ms)

@@ -113,7 +113,8 @@ export const DEFAULT_MAX_PROJECT_BYTES = 2 * 1024 * 1024 * 1024;
  *
  * 落盘积压只留在写队列里，不再反向暂停串口采集：采集继续，归档队列有界。正常情况下
  * 磁盘跟得上，队列很小；磁盘真的卡住时队列最多涨到 8 MiB，再往后的行**明确拒绝并
- * 计入 `linesLost` / `linesRejected`**，通过既有 `dropped` / `logs/queue-overflow`
+ * 计入 `linesRejected`**（writer 风险口径 `linesLost = pendingLines + linesRejected`，
+ * 已收下的 pending 仍继续排空落盘），通过既有 `dropped` / `logs/queue-overflow`
  * 契约显式报告，绝不无限涨内存，也不静默丢弃。
  */
 export const MAX_PERSIST_QUEUE_BYTES = 8 * 1024 * 1024;
@@ -700,9 +701,10 @@ export class SessionLogWriter {
    *   字节 + 已写进文件但还没 fsync 的字节（`bytesWritten - bytesDurable`）。
    *   失败后排队中的行被拒/丢弃，不再算作在途。
    *
-   * `linesLost` = **这一会话里没能进文件的行数**：已收下但没写成的
-   * （`linesAccepted - linesPersisted`）+ 落盘已失败后被拒的（`linesRejected`）。
-   * 目录被删/磁盘满时这个数必须真的涨，不许是 0。
+   * `linesLost` = **这一会话里还没进文件的行数**：待写/在途的 `pendingLines`
+   * （`linesAccepted - linesPersisted`）+ 确认被拒/确定性失败丢失的 `linesRejected`。
+   * 队列溢出时 `pendingLines` 仍可继续落盘，不计入会话单调 `persistLost`；
+   * 恢复排空后 `linesLost === linesRejected`。目录被删/磁盘满时这个数必须真的涨，不许是 0。
    */
   stats() {
     const pending = Math.max(0, this.#linesAccepted - this.#linesPersisted);
@@ -711,6 +713,7 @@ export class SessionLogWriter {
       linesPersisted: this.#linesPersisted,
       linesDurable: this.#linesDurable,
       linesRejected: this.#ledger.dropped,
+      pendingLines: pending,
       linesLost: pending + this.#ledger.dropped,
       bytesQueued: this.#bytesQueued,
       bytesWritten: this.#bytesWritten,
@@ -817,10 +820,16 @@ export class SessionLogWriter {
         this.#queueOverflowed = true;
         reported = true;
         try {
+          // `lostLines` 只报已确认拒收量：accepted-pending 仍在有界队列里，
+          // 磁盘恢复后还能写成 durable，不能提前写进会话单调 persistLost。
+          // pending 作为独立风险字段交给诊断；只有确定性失败（write-failed/
+          // drain-timeout/close 失败）才把 pending 计入永久丢失。
+          const pendingLines = Math.max(0, this.#linesAccepted - this.#linesPersisted);
           this.#onFailure?.({
             code: 'logs/queue-overflow',
-            message: `写队列已达硬上限 ${MAX_PERSIST_QUEUE_BYTES} 字节，新行将被明确拒收并计入丢失`,
-            lostLines: Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#ledger.dropped,
+            message: `写队列已达硬上限 ${MAX_PERSIST_QUEUE_BYTES} 字节，新行将被明确拒收并计入丢失；已收下的行继续排空落盘`,
+            lostLines: this.#ledger.dropped,
+            pendingLines,
           });
         } catch {
           // 上报失败不该反过来把写入路径弄坏。

@@ -1,6 +1,6 @@
-// 背压丢帧的可观测性实测：消费者停摆 → 触顶丢帧 → 消费者恢复。
+// 慢显示消费者丢帧的可观测性实测：消费者停摆 → 越过 1 MiB 高水位进待发队列并显式裁剪 → 消费者恢复。
 //
-// 走的都是真代码：Host 侧是 `host/stream.js` 的发送闸门与记账，Client 侧是
+// 走的都是真代码：Host 侧是 `host/stream.js` 的每连接待发队列与记账，Client 侧是
 // `client.js` 里的真实模型与面板渲染。只有“消费者”是模拟的（用 bufferedAmount
 // 的涨落代表浏览器读取积压），因为这里不接真机、也不动桌面端。
 //
@@ -48,7 +48,7 @@ function createHostStream(onSend = null) {
   class FakeWebSocketServer {
     handleUpgrade(request, socket, head, callback) {
       ws = new HostWebSocket();
-      // 订阅快照在 handleUpgrade 回调里立刻发出（快照不受闸门限制），所以
+      // 订阅快照在 handleUpgrade 回调里立刻发出（快照不经高水位判断），所以
       // 转发钩子必须在构造时就接好，否则客户端看不到基线快照。
       if (typeof onSend === 'function') ws.onSend = onSend;
       callback(ws);
@@ -133,7 +133,7 @@ async function main() {
     ws.bufferedAmount = Math.max(0, ws.bufferedAmount - DRAIN_BYTES_PER_TICK);
   }, TICK_MS);
 
-  // 0.65 MB/s 这一档（见 README 表：约 12.9 s 触顶）。实测定时器节奏约 24 fps，
+  // 0.65 MB/s 这一档：写满 1 MiB socket 高水位后进入每连接待发队列。实测定时器节奏约 24 fps，
   // 一帧 242 行 × 80 字符 ≈ 27 KB，正好落在 0.65 MB/s 量级。
   const linesPerFrame = 242;
   const beforeCount = () => ws.sent.length;
@@ -142,7 +142,7 @@ async function main() {
   let firstDropAt = null;
   await new Promise((resolve) => {
     const timeout = setTimeout(() => {
-      at('hard timeout: the gate never recovered');
+      at('hard timeout: the display queue never drained');
       clearInterval(produce);
       resolve();
     }, HARD_TIMEOUT_MS);
@@ -295,12 +295,12 @@ async function main() {
   );
   const silentWs = silent.socket();
   const silentSubscription = silent.subscriptions[0];
-  // 先送一帧 stats（闸门未顶，能过），把 RX 速率留在界面上；之后不再有帧，
+  // 先送一帧 stats（低于高水位，能过），把 RX 速率留在界面上；之后不再有帧，
   // 这块「还显示 1.2 MB/s 的旧值」正是评审说的误导。
   silentSubscription.listener({
     type: 'stats', bytesPerSecond: 1200, linesPerSecond: 150, totalBytes: 0, totalLines: 0, droppedLines: 0,
   });
-  // 快照已经穿过发送闸门送达；从这里开始把缓冲钉死，
+  // 快照已经送达；从这里开始把缓冲钉死在高水位以上，
   // 之后的每一帧都被丢掉，客户端再也收不到任何东西。
   silentWs.bufferedAmount = 8 * 1024 * 1024 + 1;
   const sentAtPin = silentWs.sent.length;
@@ -342,7 +342,7 @@ async function main() {
   };
 
   // 恢复：消费者把积压读空，恢复后第一帧把整段账带回来。生产继续跑，
-  // 否则闸门后面根本没有帧可送。
+  // 否则待发队列后面根本没有帧可送。
   silentWs.bufferedAmount = 0;
   silenceAt('consumer drains; next frame should carry the accounting');
   let recoveredGap = null;

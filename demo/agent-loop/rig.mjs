@@ -2,7 +2,7 @@
  * 无板演示的虚拟串口板（演示专用，不进入 Host 生产驱动面）。
  *
  * 只实现 `SerialSession` 需要的既有 transport 接缝（open/close/onData/onError/onClose/
- * setSignals/write/pauseReading/resumeReading），并通过一个假的端口目录（`catalog.list()`）
+ * setSignals/write），并通过一个假的端口目录（`catalog.list()`）
  * 让 Host 的串口打开/重连路径按真实代码走：
  *
  * - 板上电之前，目录为空 → `serial.open` 得到 `port/not-found`，间歇会话停在等待设备；
@@ -82,7 +82,6 @@ class DemoTransport {
   #dataListener = null;
   #errorListener = null;
   #closeListener = null;
-  #paused = false;
   #responseTimer = null;
 
   constructor({ rig, path, ordinal, now }) {
@@ -142,15 +141,6 @@ class DemoTransport {
     // 虚拟板不关心 DTR/RTS；调用本身代表 Host 走完了真实打开路径。
   }
 
-  pauseReading() {
-    this.#paused = true;
-    return true;
-  }
-
-  resumeReading() {
-    this.#paused = false;
-  }
-
   async write(data) {
     if (!this.openedAt || this.closed) {
       const error = new Error('virtual port is not open');
@@ -172,7 +162,6 @@ class DemoTransport {
   }
 
   emitData(chunk) {
-    if (this.#paused) return;
     this.#dataListener?.(chunk);
   }
 

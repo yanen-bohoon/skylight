@@ -422,6 +422,201 @@ test('慢显示消费者隔离：无流控采集不暂停，归档行+raw完整�
   }
 });
 
+test('多订阅者/多会话隔离：一个慢 WS 连接不影响其他订阅者和其他会话', async () => {
+  const directory = tempDir('multi-session');
+  const archive = new SerialLogArchive({
+    directory,
+    rawEnabled: false,
+    compressOnClose: false,
+    now: () => FIXED_NOW,
+  });
+  const transportA = new PushTransport();
+  const transportB = new PushTransport();
+  const sessionA = new SerialSession({
+    id: 'iso-multi-a',
+    path: 'COM18',
+    baudRate: 921600,
+    transport: transportA,
+    maxLines: 100000,
+    maxBytes: 64 * 1024 * 1024,
+    statsIntervalMs: 60000,
+  });
+  const sessionB = new SerialSession({
+    id: 'iso-multi-b',
+    path: 'COM19',
+    baudRate: 921600,
+    transport: transportB,
+    maxLines: 100000,
+    maxBytes: 64 * 1024 * 1024,
+    statsIntervalMs: 60000,
+  });
+  try {
+    const writerA = await attachLogPersister({
+      archive,
+      session: sessionA,
+      sessionId: sessionA.id,
+      projectKey: PROJECT,
+      path: 'COM18',
+      baudRate: 921600,
+      createdAt: FIXED_NOW,
+      now: () => FIXED_NOW,
+    });
+    const writerB = await attachLogPersister({
+      archive,
+      session: sessionB,
+      sessionId: sessionB.id,
+      projectKey: PROJECT,
+      path: 'COM19',
+      baudRate: 921600,
+      createdAt: FIXED_NOW,
+      now: () => FIXED_NOW,
+    });
+    await sessionA.open();
+    await sessionB.open();
+
+    const sessionsById = new Map([[sessionA.id, sessionA], [sessionB.id, sessionB]]);
+    const routes = [];
+    const sockets = [];
+    class MultiWebSocketServer {
+      handleUpgrade(request, socket, head, callback) {
+        const ws = new FakeWebSocket();
+        sockets.push(ws);
+        callback(ws);
+      }
+
+      close() {}
+    }
+    registerSerialLogStream({
+      webServer: { registerUpgrade(route) { routes.push(route); return () => {}; } },
+      connection: { admitConnection: () => ({ peer: { id: 'multi' }, release: () => {} }) },
+      service: {
+        subscribe(sessionId, listener, options) {
+          assert.deepEqual(options?.scope, GLOBAL_SCOPE);
+          return sessionsById.get(sessionId).subscribe(listener);
+        },
+      },
+      WebSocketServer: MultiWebSocketServer,
+      scopeOfRequest: () => GLOBAL_SCOPE,
+      flushPollMs: 5,
+    });
+    const openWs = async (sessionId) => {
+      await routes[0].handler(
+        { url: `/serialLog/stream?sessionId=${sessionId}` },
+        { write() {}, once() {}, destroy() {} },
+        Buffer.alloc(0),
+      );
+      const ws = sockets.at(-1);
+      assert.equal(ws.sent.length, 1, '每个连接先收到自己的快照');
+      return ws;
+    };
+    const slowA = await openWs(sessionA.id);
+    const fastA = await openWs(sessionA.id);
+    const fastB = await openWs(sessionB.id);
+    slowA.bufferedAmount = 2 * 1024 * 1024;
+
+    const directA = [];
+    const directB = [];
+    sessionA.subscribe((frame) => {
+      if (frame.type === 'data') for (const line of frame.lines) directA.push(line.text);
+    });
+    sessionB.subscribe((frame) => {
+      if (frame.type === 'data') for (const line of frame.lines) directB.push(line.text);
+    });
+    const chunkOf = (tag, start, count) => {
+      let text = '';
+      for (let index = 0; index < count; index += 1) {
+        text += `${tag}${String(start + index).padStart(5, '0')} ${'q'.repeat(48)}\n`;
+      }
+      return Buffer.from(text, 'utf8');
+    };
+    const chunksA = 24;
+    const perChunkA = 500;
+    for (let chunk = 0; chunk < chunksA; chunk += 1) {
+      transportA.deviceWrite(chunkOf('A', chunk * perChunkA, perChunkA));
+      sessionA.flushPendingData();
+    }
+    const chunksB = 4;
+    const perChunkB = 500;
+    for (let chunk = 0; chunk < chunksB; chunk += 1) {
+      transportB.deviceWrite(chunkOf('B', chunk * perChunkB, perChunkB));
+      sessionB.flushPendingData();
+    }
+    const totalA = chunksA * perChunkA;
+    const totalB = chunksB * perChunkB;
+    const dataTexts = (ws) => ws.sent
+      .map((payload) => JSON.parse(payload))
+      .filter((frame) => frame.type === 'data')
+      .flatMap((frame) => frame.lines)
+      .map((line) => line.text);
+    const lastCounted = (ws) => ws.sent
+      .map((payload) => JSON.parse(payload))
+      .filter((frame) => typeof frame.streamSeq === 'number')
+      .at(-1);
+
+    // 同会话快连接、另一会话快连接、两路直接订阅者都完整收到，不被慢连接拖累。
+    const fastALines = dataTexts(fastA);
+    const fastBLines = dataTexts(fastB);
+    assert.equal(fastALines.length, totalA, '同会话快连接收到全部 12000 行');
+    assert.equal(fastBLines.length, totalB, '另一会话快连接收到全部 2000 行');
+    assert.deepEqual(fastALines, directA, '同会话直接订阅者逐行一致');
+    assert.deepEqual(fastBLines, directB, '另一会话直接订阅者逐行一致');
+    assert.equal(fastALines[0].startsWith('A00000 '), true);
+    assert.equal(fastALines.at(-1).startsWith('A11999 '), true);
+    assert.equal(lastCounted(fastA).streamDroppedLines, 0);
+    assert.equal(lastCounted(fastB).streamDroppedLines, 0);
+    assert.equal(slowA.sent.length, 1, '慢连接停摆期间只发过快照，其余进入自己的有界队列');
+    assert.equal(sessionA.getStats().totalLines, totalA);
+    assert.equal(sessionB.getStats().totalLines, totalB);
+    assert.equal(sessionA.getStats().droppedLines, 0);
+    assert.equal(sessionB.getStats().droppedLines, 0);
+
+    // 两个会话归档都完整；慢连接显示丢弃不进会话账本。
+    await writerA.flush();
+    await writerB.flush();
+    const persistA = sessionA.getPersistenceStats();
+    const persistB = sessionB.getPersistenceStats();
+    assert.equal(persistA.acceptedLines, totalA);
+    assert.equal(persistA.persistedLines, totalA);
+    assert.equal(persistA.durableLines, totalA);
+    assert.equal(persistA.rejectedLines, 0);
+    assert.equal(persistB.acceptedLines, totalB);
+    assert.equal(persistB.persistedLines, totalB);
+    assert.equal(persistB.durableLines, totalB);
+    assert.equal(persistB.rejectedLines, 0);
+
+    // 慢连接恢复后仅冲刷有界待发量，缺口显式且与客户端累计算法一致。
+    slowA.bufferedAmount = 0;
+    await waitFor(() => slowA.sent.length > 1, '慢连接恢复冲刷', 2000);
+    await sleep(40);
+    const slowFrames = slowA.sent.map((payload) => JSON.parse(payload));
+    const slowData = slowFrames.filter((frame) => frame.type === 'data');
+    const slowLines = slowData.reduce((sum, frame) => sum + frame.lines.length, 0);
+    assert.equal(slowLines, DISPLAY_PENDING_MAX_LINES, '恢复后只送出有界上限 8000 行');
+    const slowLast = slowData.at(-1);
+    assert.equal(slowLast.streamLines, totalA);
+    assert.equal(slowLast.streamDroppedLines, totalA - slowLines);
+    assert.equal(slowLast.streamDroppedControlFrames, 0);
+    let previous = slowFrames[0];
+    let clientGap = 0;
+    for (const frame of slowData) {
+      clientGap += frame.streamLines - previous.streamLines - frame.lines.length;
+      previous = frame;
+    }
+    assert.equal(clientGap, totalA - slowLines, '慢连接客户端累计缺口与 Host 记账一致');
+    assert.equal(sessionA.getStats().droppedLines, 0, '慢连接显示丢弃不污染会话归档账本');
+    assert.equal(sessionA.getPersistenceStats().persistedLines, totalA);
+
+    for (const ws of sockets) ws.emit('close');
+    await sessionA.close();
+    await sessionB.close();
+    writerA.dispose();
+    writerB.dispose();
+  } finally {
+    archive.dispose();
+    cleanup(directory);
+  }
+});
+
 test('落盘积压隔离：行写队列卡住时采集继续，队列有界、拒收与丢失显式上报，Agent 快照仍完整', async () => {
   const directory = tempDir('line-backlog');
   const { fileSystem, release } = fsWithGatedWrite('lines.ndjson');
@@ -475,17 +670,27 @@ test('落盘积压隔离：行写队列卡住时采集继续，队列有界、�
     // 写队列有界；采集没有被暂停，步骤也没有卡在磁盘上。
     const writerStats = writer.stats();
     assert.ok(writerStats.linesRejected > 0, '8 MiB 队列装不下后明确拒收');
-    assert.ok(writerStats.queuedBytes <= MAX_PERSIST_QUEUE_BYTES);
-    assert.ok(writerStats.queuedBytes <= writerStats.maxQueuedBytes);
+    assert.ok(writerStats.pendingLines > 0, '已接纳但未写出的 pending 单独可读');
+    assert.equal(writerStats.pendingLines, writerStats.linesAccepted - writerStats.linesPersisted);
+    assert.equal(writerStats.queuedBytes <= MAX_PERSIST_QUEUE_BYTES, true);
+    assert.equal(writerStats.queuedBytes <= writerStats.maxQueuedBytes, true);
     assert.equal(transport.deliveredChunks, chunks, '所有输入都已交付会话');
     assert.equal(session.getStats().totalLines, totalLines, '串口读取一行没停');
     assert.equal(session.getStats().droppedLines > 0, true, '拒收的行显式进真丢总账');
-    assert.equal(session.getPersistenceStats().failure.code, 'logs/queue-overflow');
+    const persistenceDuring = session.getPersistenceStats();
+    assert.equal(persistenceDuring.failure.code, 'logs/queue-overflow');
+    // 溢出告警只把确认拒收计入会话永久丢失；accepted-pending 仍可写盘，不算丢。
+    assert.equal(session.getStats().droppedLines, writerStats.linesRejected, '挂起期间会话真丢 = 已确认拒收');
+    assert.equal(persistenceDuring.rejectedLines, writerStats.linesRejected, '诊断 rejectedLines 不含 pending');
+    assert.equal(writerStats.linesLost, writerStats.pendingLines + writerStats.linesRejected);
+    assert.ok(session.getStats().droppedLines < writerStats.linesLost, 'pending 不能被永久算成已丢');
     const dropped = droppedFrames.filter((frame) => frame.cause === 'persist-failed');
     assert.equal(dropped.length, 1, '第一次溢出显式上报 dropped 帧');
     assert.ok(dropped[0].count > 0);
     assert.equal(dropped[0].total, dropped[0].count, '第一次溢出时显式报出当时已丢行数');
-    assert.equal(session.getStats().droppedLines, writerStats.linesLost, '后续拒收逐批补记后与写入器总账一致');
+    assert.equal(dropped[0].count <= writerStats.linesRejected, true, '告警只报当时已确认拒收量');
+    assert.match(dropped[0].message, /继续排空落盘/);
+    assert.doesNotMatch(dropped[0].message, /已停止写盘/);
 
     // Agent 读取不受落盘积压影响：会话环形缓冲里数据完整。
     const snapshot = session.getSnapshot();
@@ -500,14 +705,101 @@ test('落盘积压隔离：行写队列卡住时采集继续，队列有界、�
     assert.equal(read.value.lineCount, totalLines);
     assert.equal(read.value.dropped, 0);
 
-    // 磁盘恢复后：已收下的队列排空成 durable，拒收的仍是明确记账的丢失。
+    // 磁盘恢复后：已收下的队列排空成 durable，拒收的仍是明确记账的丢失；
+    // 会话/诊断最终总账必须与写入器一致，不能永久多报 pending 行。
     release();
     await writer.flush();
     const after = writer.stats();
+    const persistenceAfter = session.getPersistenceStats();
     assert.equal(after.linesPersisted, after.linesAccepted);
     assert.equal(after.linesDurable, after.linesAccepted);
+    assert.equal(after.pendingLines, 0);
     assert.equal(after.linesLost, after.linesRejected);
     assert.ok(after.linesRejected > 0);
+    assert.equal(after.linesAccepted, 13000, '8 MiB 队列容纳 13 批共 13000 行');
+    assert.equal(after.linesRejected, 3000, '其余 3 批共 3000 行明确拒收');
+    assert.equal(session.getStats().droppedLines, after.linesRejected, '恢复后会话 droppedLines 只剩真实拒收');
+    assert.equal(persistenceAfter.rejectedLines, after.linesRejected, '恢复后 persistence.rejectedLines 对齐');
+    assert.equal(persistenceAfter.rejectedLines, session.getStats().droppedLines);
+    assert.equal(persistenceAfter.persistedLines, persistenceAfter.acceptedLines, 'accepted 行全部已写盘');
+    assert.equal(persistenceAfter.persistedLines, after.linesPersisted);
+    assert.equal(persistenceAfter.durableLines, persistenceAfter.persistedLines);
+    await session.close();
+    writer.dispose();
+  } finally {
+    archive.dispose();
+    cleanup(directory);
+  }
+});
+
+test('队列溢出后恢复（B2 独立复现）：pending 变 durable 后会话/诊断总账回落为真实拒收', async () => {
+  const directory = tempDir('overflow-recover');
+  const { fileSystem, release } = fsWithGatedWrite('lines.ndjson');
+  const archive = new SerialLogArchive({
+    directory,
+    fileSystem,
+    compressOnClose: false,
+    now: () => FIXED_NOW,
+  });
+  const transport = new PushTransport();
+  try {
+    const session = new SerialSession({
+      id: 'iso-overflow-recover',
+      path: 'COM18',
+      baudRate: 921600,
+      transport,
+      maxLines: 100000,
+      maxBytes: 64 * 1024 * 1024,
+      statsIntervalMs: 60000,
+    });
+    const writer = await attachLogPersister({
+      archive,
+      session,
+      sessionId: 'iso-overflow-recover',
+      projectKey: PROJECT,
+      path: 'COM18',
+      baudRate: 921600,
+      createdAt: FIXED_NOW,
+      now: () => FIXED_NOW,
+    });
+    await session.open();
+    const frames = [];
+    session.subscribe((frame) => { if (frame.type === 'dropped') frames.push(frame); });
+    const lineBody = 'w'.repeat(560);
+    for (let batch = 0; batch < 17; batch += 1) {
+      let text = '';
+      for (let index = 0; index < 1000; index += 1) text += `C${batch}-${index}-${lineBody}\n`;
+      transport.deviceWrite(Buffer.from(text, 'utf8'));
+      session.flushPendingData();
+    }
+    const hung = writer.stats();
+    assert.equal(hung.linesAccepted, 13000);
+    assert.equal(hung.linesRejected, 4000);
+    assert.equal(hung.pendingLines, 13000);
+    assert.equal(hung.linesLost, 17000, '挂起时 writer 风险口径=待写+已拒');
+    assert.equal(session.getStats().droppedLines, 4000, '会话永久丢失只含已确认拒收 4000');
+    assert.equal(session.getPersistenceStats().rejectedLines, 4000);
+    assert.equal(session.getPersistenceStats().acceptedLines, 13000);
+    assert.equal(session.getPersistenceStats().persistedLines, 0);
+    assert.equal(frames.filter((frame) => frame.cause === 'persist-failed').length, 1);
+    assert.equal(frames.find((frame) => frame.cause === 'persist-failed').count, 1000, '首次告警只报首批拒收');
+
+    release();
+    await writer.flush();
+    const done = writer.stats();
+    const diagnostics = session.getPersistenceStats();
+    assert.equal(done.linesAccepted, 13000);
+    assert.equal(done.linesPersisted, 13000);
+    assert.equal(done.linesDurable, 13000);
+    assert.equal(done.pendingLines, 0);
+    assert.equal(done.linesRejected, 4000);
+    assert.equal(done.linesLost, 4000);
+    assert.equal(session.getStats().droppedLines, 4000, '13000 行 durable 后不得仍报 17000');
+    assert.equal(session.getPersistenceStats().rejectedLines, 4000);
+    assert.equal(diagnostics.persistedLines, diagnostics.acceptedLines);
+    assert.equal(diagnostics.rejectedLines, done.linesRejected);
+    assert.equal(session.getSnapshot().lines.length, 17000);
+    assert.equal(fs.readFileSync(writer.filePath, 'utf8').trimEnd().split('\n').length, 13000);
     await session.close();
     writer.dispose();
   } finally {

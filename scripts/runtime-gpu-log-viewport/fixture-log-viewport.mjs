@@ -85,8 +85,12 @@ const [{ createMainHost }, { createHostServices }, { SerialSession }, { GLOBAL_S
 ]);
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+// 新 Host 不再调用它们，paused 保持 false、pending 保持空，stats 口径不变。
 class Device {
   opened = false;
+  paused = false;
+  pending = [];
   delivered = 0;
   async open() { this.opened = true; }
   async close() { this.opened = false; }
@@ -95,7 +99,9 @@ class Device {
   onClose() { return () => {}; }
   async write(b) { return { bytesWritten: b.length }; }
   async setSignals() {}
-  feed(b) { if (this.opened) { this.delivered += b.length; this.data?.(b); } }
+  pauseReading() { this.paused = true; return true; }
+  resumeReading() { this.paused = false; for (const b of this.pending.splice(0)) this.feed(b); return true; }
+  feed(b) { if (this.paused) this.pending.push(b); else if (this.opened) { this.delivered += b.length; this.data?.(b); } }
 }
 
 const home = process.env.SKYLIGHT_HOME;
@@ -239,7 +245,7 @@ process.on('message', async ({ id, command, count = 0, first = 0, delay = 0 }) =
         ...statsOf(sessionOf()),
         device: device === undefined
           ? null
-          : { deliveredBytes: device.delivered, opened: device.opened },
+          : { deliveredBytes: device.delivered, queuedChunks: device.pending.length, paused: device.paused, opened: device.opened },
       };
     } else if (command === 'stop') {
       const session = sessionOf();

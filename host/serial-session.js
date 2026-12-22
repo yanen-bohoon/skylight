@@ -552,7 +552,9 @@ export class SerialSession {
       count,
       total: figure.droppedLines,
       archivedLines: figure.archivedLines,
-      message: `日志落盘失败，已停止写盘：${message}`,
+      message: code === 'logs/queue-overflow'
+        ? `日志写队列已满，新行被明确拒收（已收下的行仍继续排空落盘）：${message}`
+        : `日志落盘失败，已停止写盘：${message}`,
     });
   }
 

@@ -267,7 +267,7 @@ export class RawLogWriter {
     return this.stats();
   }
 
-  /** 插件卸载：不等落盘，放开读取并关句柄。 */
+  /** 插件卸载：不等落盘，清空待写队列并关句柄。 */
   dispose() {
     this.#clearFsyncTimer();
     this.#closed = true;

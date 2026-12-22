@@ -7,7 +7,7 @@ import { SerialSession } from '../host/serial-session.js';
  * 丢行账本：一个口径，两个数。
  *
  * - 可补回（归档）= 已落盘：环形缓冲挤出，但该行已经先写进归档文件。
- * - 真丢（丢弃）= 不可补回：暂停溢出、暂停中被清空、落盘失败，以及任何
+ * - 真丢（丢弃）= 不可补回：写队列溢出被拒、落盘失败、显式清空，以及任何
  *   「没进归档就被挤出」的行。
  *
  * 顺序本身是口径的一半：`#appendLines` 先 `#persistLines` 再 `buffer.append`，
@@ -140,13 +140,13 @@ test('DroppedLineLedger: 没有写入器裁定的行被挤出时直接计入真�
   assert.equal(ledger.dropped, 2);
 });
 
-test('DroppedLineLedger: 暂停溢出与暂停中清空直接计入真丢，不进归档', () => {
+test('DroppedLineLedger: 显式丢行与零值不制造假账，不进归档', () => {
   const ledger = new DroppedLineLedger();
   ledger.decide('archived', 2);
   ledger.evict(2);
   ledger.lose(3);
   assert.equal(ledger.archived, 2);
-  assert.equal(ledger.dropped, 3, '暂停里丢的字节没有归档副本，只能算真丢');
+  assert.equal(ledger.dropped, 3, '显式丢的行没有归档副本，只能算真丢');
 
   ledger.lose(0);
   assert.equal(ledger.dropped, 3, '0 不制造一次假账');
