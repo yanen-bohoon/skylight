@@ -327,3 +327,35 @@ ALL_ICON_FRAMES_MATCH_BUILD_ICO=True
 - 测试：`cargo test` 84 passed；新增/更新 `port_catalog_projects_com19_into_picker`、
   `baud_items_prepends_current_value`、`project_items_sorted_and_keeps_current`、
   `new_session_validation_errors_match_old_copy`。
+
+### 10.4 正式包实机验证（代码/进程/PE 级，无截图）
+
+在 `D:\rune-b7-release\明窗 0.4.0 正式包\payload` 上以隔离根
+`SKYLIGHT_HOME=%TEMP%\r5prod`、`SKYLIGHT_INSTANCE=r5prod` 启动
+`runtime\node.exe app\main.mjs --shell=auto --instance r5prod`（真实正式包 Host）：
+
+```
+MARKER pid=24664 url=http://127.0.0.1:59968
+STATUS1 {"ok":true,"value":{"host":{"state":"running","pid":24664,"startedAt":1797907436310,
+  "protocol":2,"version":"0.4.0","shell":{"attached":true,"pid":24664,"windowOpen":true}},"sessions":[]}}
+RUNE pid=25884 parent=24664
+HOSTS count=1 pids=24664
+WINDOW_SHOW {"ok":true,"value":{"open":true,"spawned":false,"attached":true}}
+AFTER_SECOND rune_count=2 pids=25884,4312 hosts=1 host_pids=24664 lock_pid=24664 lock_pid2=24664 host_alive=True
+```
+
+结论：Host 启动后拉起的 Rune 进程是 `payload\明窗.exe`（子进程，parent=Host pid）；
+`host.status` 报 `shell.attached=true / windowOpen=true`；`host.window.show` 返回
+`spawned=false, attached=true`；第二次直接启动 `明窗.exe` 后 Host 进程仍只有 1 个、
+lock pid 未变、两个 Rune 进程都附着到同一 Host。测试进程与 `%TEMP%\r5prod` 已在
+finally 中清理。
+
+正式包 `payload\明窗.exe` 的 PE 检查（与 release exe 同一 SHA-256）：
+
+```
+sha256 0e3cda356548e342d79540798b206299c3f92546eb29d0aee5469f2485e54296
+bytes 52131328
+subsystem 2
+resource_types {3: 7, 14: 1}
+rt_group_icon [1] rt_icon_count 7 frames_match 7 / 7
+```
