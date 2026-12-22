@@ -1,27 +1,29 @@
-# Commands run from repo root on current tree
-## 1) deleted legacy symbols
-$ grep -rnE "HOST_EVENT_QUEUE|MAX_HOST_EVENTS_PER_POLL|take_host_events|host_rx|status_with_queue|sync_channel\(256\)|sync_channel\(HOST_EVENT_QUEUE\)|send_main.*SyncSender" deliverables/rune-prototype/app/src/
+# Grep proof：Rune P1 返工后当前树（rune-recon；命令从仓库根执行）
+
+## 1) 已删除的旧共享事件队列/64 切片/旧 LogEmitter 薄包装符号
+$ grep -rnE "HOST_EVENT_QUEUE|MAX_HOST_EVENTS_PER_POLL|take_host_events|host_rx|status_with_queue|sync_channel\(256\)|sync_channel\(HOST_EVENT_QUEUE\)|send_main.*SyncSender|struct LogEmitter|LogEmitter::new|emitter\.send" deliverables/rune-prototype/app/src
 (no matches)
 
-## 2) foreground VT parsing removed from serial/ssh
+## 2) 前台 VT 解析已移出 serial/ssh
 $ grep -rnE "parser\.process|parser: vt100::Parser" deliverables/rune-prototype/app/src/serial.rs deliverables/rune-prototype/app/src/ssh.rs
 (no matches)
 
-## 3) vt100 parser lives only in background worker
-$ grep -rn "vt100::Parser\\|parser.process" deliverables/rune-prototype/app/src/
-deliverables/rune-prototype/app/src/vt.rs:494:    let mut parser = vt100::Parser::new(24, 80, 0);
-deliverables/rune-prototype/app/src/vt.rs:529:                    parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
-deliverables/rune-prototype/app/src/vt.rs:540:                    parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
-deliverables/rune-prototype/app/src/vt.rs:541:                    parser.process(&bytes);
-deliverables/rune-prototype/app/src/vt.rs:556:                        parser.process(&bytes);
-deliverables/rune-prototype/app/src/vt.rs:609:    parser: &mut vt100::Parser,
-deliverables/rune-prototype/app/src/vt.rs:635:        parser.process(&bytes);
+## 3) vt100 parser/process 仅存在于后台 vt.rs worker
+$ grep -rn "vt100::Parser\|parser\.process" deliverables/rune-prototype/app/src
+deliverables/rune-prototype/app/src/vt.rs:510:    let mut parser = vt100::Parser::new(24, 80, 0);
+deliverables/rune-prototype/app/src/vt.rs:554:                    parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+deliverables/rune-prototype/app/src/vt.rs:566:                    parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+deliverables/rune-prototype/app/src/vt.rs:567:                    parser.process(&bytes);
+deliverables/rune-prototype/app/src/vt.rs:582:                        parser.process(&bytes);
+deliverables/rune-prototype/app/src/vt.rs:659:    parser: &mut vt100::Parser,
+deliverables/rune-prototype/app/src/vt.rs:685:        parser.process(&bytes);
 
-## 4) tx.instant only on visibility restore
-$ grep -rn "tx.instant()" deliverables/rune-prototype/app/src/
-deliverables/rune-prototype/app/src/main.rs:469:            tx.instant();
+## 4) tx.instant() 仅用于恢复显示对齐
+$ grep -rn "tx.instant()" deliverables/rune-prototype/app/src
+deliverables/rune-prototype/app/src/main.rs:457:            tx.instant();
 
-## 5) remaining sync_channel uses are bounded command/RPC channels only
+## 5) 剩余 sync_channel 仅为既有有界命令/RPC 通道（不含 Host 事件总线）
+$ grep -rn "sync_channel" deliverables/rune-prototype/app/src
 deliverables/rune-prototype/app/src/host_adapter.rs:5:use std::sync::mpsc::sync_channel;
 deliverables/rune-prototype/app/src/host_adapter.rs:22:    let (cmd_tx, cmd_rx) = sync_channel::<HostCommand>(32);
 deliverables/rune-prototype/app/src/host_source.rs:561:    let (slow, rx) = std::sync::mpsc::sync_channel::<(Endpoint,String,crate::ssh::Op)>(1);
@@ -29,35 +31,142 @@ deliverables/rune-prototype/app/src/host_source.rs:567:    let (flash_tx, flash_
 deliverables/rune-prototype/app/src/host_source.rs:577:    let (b6_tx, b6_rx) = std::sync::mpsc::sync_channel::<(Endpoint, B6Request)>(4);
 deliverables/rune-prototype/app/src/host_source.rs:586:    let (ports_tx, ports_rx) = std::sync::mpsc::sync_channel::<(Endpoint, u64)>(2);
 deliverables/rune-prototype/app/src/host_source.rs:595:    let (projects_tx, projects_rx) = std::sync::mpsc::sync_channel::<(Endpoint, ProjectCommand)>(4);
+deliverables/rune-prototype/app/src/main.rs:3455:        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
+deliverables/rune-prototype/app/src/main.rs:3505:        let (command_tx, _command_rx) = std::sync::mpsc::sync_channel(64);
+deliverables/rune-prototype/app/src/main.rs:3582:        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(64);
+deliverables/rune-prototype/app/src/serial.rs:463:        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
 
-## 6) EventHub routing / shared queue replacements
-deliverables/rune-prototype/app/src/event_hub.rs:201:pub(crate) struct EventHub {
-deliverables/rune-prototype/app/src/event_hub.rs:213:pub(crate) fn session_key(event: &HostEvent) -> Option<&str> {
-deliverables/rune-prototype/app/src/event_hub.rs:250:pub(crate) struct EventSink {
-deliverables/rune-prototype/app/src/event_hub.rs:251:    hub: Arc<EventHub>,
-deliverables/rune-prototype/app/src/event_hub.rs:254:impl EventSink {
-deliverables/rune-prototype/app/src/event_hub.rs:255:    pub(crate) fn new(hub: Arc<EventHub>) -> Self {
-deliverables/rune-prototype/app/src/event_hub.rs:265:impl EventHub {
-deliverables/rune-prototype/app/src/event_hub.rs:287:        let key = session_key(&event).map(str::to_owned);
-deliverables/rune-prototype/app/src/event_hub.rs:544:            .find_map(session_key)
-deliverables/rune-prototype/app/src/event_hub.rs:566:        let hub = EventHub::new(None);
-deliverables/rune-prototype/app/src/event_hub.rs:611:        let hub = EventHub::new(None);
-deliverables/rune-prototype/app/src/event_hub.rs:638:        let hub = EventHub::new(None);
-deliverables/rune-prototype/app/src/event_hub.rs:666:        let hub = EventHub::new(None);
-deliverables/rune-prototype/app/src/event_hub.rs:706:        let hub = EventHub::new(None);
-deliverables/rune-prototype/app/src/event_hub.rs:731:        let hub = EventHub::new(None);
-deliverables/rune-prototype/app/src/event_hub.rs:758:        let hub = EventHub::new(None);
-deliverables/rune-prototype/app/src/event_hub.rs:818:        let hub = EventHub::new(None);
-deliverables/rune-prototype/app/src/host_adapter.rs:8:use crate::event_hub::{EventHub, EventSink};
-deliverables/rune-prototype/app/src/host_adapter.rs:20:    let hub = EventHub::new(Some(waker.clone()));
-deliverables/rune-prototype/app/src/host_adapter.rs:21:    let tx = EventSink::new(Arc::clone(&hub));
-deliverables/rune-prototype/app/src/host_source.rs:8:use crate::event_hub::EventSink;
-deliverables/rune-prototype/app/src/host_source.rs:501:    tx: EventSink,
-deliverables/rune-prototype/app/src/host_source.rs:513:    tx: EventSink,
-deliverables/rune-prototype/app/src/host_source.rs:525:    tx: EventSink,
-deliverables/rune-prototype/app/src/host_source.rs:556:    tx: EventSink,
-deliverables/rune-prototype/app/src/host_source.rs:838:fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
-deliverables/rune-prototype/app/src/host_source.rs:930:    tx: EventSink,
-deliverables/rune-prototype/app/src/host_source.rs:1056:fn send_main(tx: &EventSink, event: HostEvent) {
-deliverables/rune-prototype/app/src/host_source.rs:1057:    // 所有事件统一进 EventHub：会话事件按会话分队列，其余走控制队列；溢出显式记账。
-deliverables/rune-prototype/app/src/host_source.rs:1063:    tx: EventSink,
+## 6) F4 清理：无残留 dirty_bits/region_rev/sessions_with_backlog/serial_tools/serial::resize/Shutdown/hide_cursor 字段/push_blocking/旧计数
+$ grep -rnE "dirty_bits|region_rev|sessions_with_backlog|serial_tools|serial::resize|VtCommand::Shutdown|dropped_stale_commands|processed_commands_for_test|fn is_started|fn lock_shared|push_blocking|pub\(crate\) hide_cursor" deliverables/rune-prototype/app/src/*.rs
+(no matches)
+
+（`app/README.md` 与证据文本中保留这些名字仅是说明「已删除」；代码中无命中。另核对 `vt.rs` 中 `revision: 0` 无命中，快照 revision 恒由 `NEXT_SNAPSHOT_REVISION.fetch_add(1)` 生成；`hide_cursor` 仅作为 `screen.hide_cursor()` 局部变量计算反色，不再是 `VtSnapshot` 字段。）
+
+## 7) 当前 EventHub 路由/代次重置/空队列回收
+$ grep -nE "pub\(crate\) struct EventHub|pub\(crate\) fn session_key|pub\(crate\) fn adaptive_limits|pub\(crate\) fn drain|fn clear_session|empty_without_drops|Subscription" deliverables/rune-prototype/app/src/event_hub.rs | head -40
+77:pub(crate) fn adaptive_limits(
+197:    fn clear_session(&mut self, id: &str) {
+210:pub(crate) struct EventHub {
+222:pub(crate) fn session_key(event: &HostEvent) -> Option<&str> {
+224:        HostEvent::Subscription {
+298:            HostEvent::Subscription {
+306:            HostEvent::Subscription {
+425:    pub(crate) fn drain(&self, limits: &DrainLimits) -> DrainResult {
+536:            let empty_without_drops = queue.events.is_empty()
+539:            if empty_without_drops {
+905:        hub.publish(HostEvent::Subscription {
+923:            HostEvent::Subscription { .. }
+957:        hub.publish(HostEvent::Subscription {
+1010:        hub.publish(HostEvent::Subscription {
+
+## 8) VT 代次/非阻塞/锁外解析/串口 raw 恢复/显式错误
+$ grep -nE "pub\(crate\) struct VtWorker|pub\(crate\) fn reset|fn try_push|fn take_new_snapshot|fn take_outcomes|try_lock|fn vt_worker_loop|snapshot_from_screen|VtSnapshot::blank|parse_delay|set_parse_delay_for_test" deliverables/rune-prototype/app/src/vt.rs | head -60
+10://! （`take_new_snapshot`/`take_outcomes` 使用 try_lock，避免 UI 被后台发布短暂阻塞。）
+134:fn snapshot_from_screen(screen: &vt100::Screen, generation: u64) -> VtSnapshot {
+263:    parse_delay_ms: u64,
+267:pub(crate) struct VtWorker {
+313:                snapshot: Arc::new(VtSnapshot::blank(0, 24, 80)),
+321:                parse_delay_ms: 0,
+336:    pub(crate) fn reset(&mut self, generation: u64, rows: u16, cols: u16) {
+344:        inner.snapshot = Arc::new(VtSnapshot::blank(generation, rows, cols));
+403:    fn try_push(&mut self, command: VtCommand) -> bool {
+426:    /// UI 轮询：只接受当前代次且 revision 更新的快照；使用 try_lock，后台解析/发布期间
+428:    pub(crate) fn take_new_snapshot(
+435:        let inner = match lock.try_lock() {
+449:    /// 轮询串口结果；try_lock 避免 UI 等待后台短临界区。
+450:    pub(crate) fn take_outcomes(&self) -> Vec<SerialRawOutcome> {
+455:        let mut inner = match lock.try_lock() {
+464:    pub(crate) fn set_parse_delay_for_test(&self, delay_ms: u64) {
+469:            .parse_delay_ms = delay_ms;
+508:fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
+530:        let parse_delay_ms = inner.parse_delay_ms;
+540:        if parse_delay_ms > 0 {
+541:            thread::sleep(std::time::Duration::from_millis(parse_delay_ms));
+620:        let snapshot = changed.then(|| Arc::new(snapshot_from_screen(parser.screen(), current_generation)));
+828:        worker.set_parse_delay_for_test(120);
+832:        worker.set_parse_delay_for_test(0);
+923:        worker.set_parse_delay_for_test(120);
+958:        worker.set_parse_delay_for_test(0);
+973:        worker.set_parse_delay_for_test(80);
+985:        worker.set_parse_delay_for_test(0);
+994:        let blank = VtSnapshot::blank(3, 2, 5);
+1000:        let other = VtSnapshot::blank(4, 2, 5);
+
+## 9) UI 代次写回/超时与溢出可见性/N1/N4/N7 锚点
+$ grep -rnE "take_new_snapshot|reset_vt|recover_from_control_drops|SERIAL_RAW_TIMEOUT_S|note_queue_overflow|host_control_drops|host_projects_requested = true|projects != s.host_projects|host_queue_drops\.remove|host_queue_drops\.clear|max\(1\.0 / 60\.0\)|pending_dirty" deliverables/rune-prototype/app/src | head -100
+deliverables/rune-prototype/app/src/display.rs:2417:    if s.host_control_drops.dropped_events > 0 || s.host_control_drops.dropped_lines > 0 {
+deliverables/rune-prototype/app/src/display.rs:2420:            s.host_control_drops.dropped_events, s.host_control_drops.dropped_lines
+deliverables/rune-prototype/app/src/host_adapter.rs:707:                s.host_queue_drops.remove(&id);
+deliverables/rune-prototype/app/src/host_adapter.rs:726:                s.host_queue_drops.clear();
+deliverables/rune-prototype/app/src/host_adapter.rs:744:            s.host_queue_drops.remove(&session_id);
+deliverables/rune-prototype/app/src/host_adapter.rs:862:                    if projects != s.host_projects {
+deliverables/rune-prototype/app/src/host_adapter.rs:896:                        s.host_projects_requested = true;
+deliverables/rune-prototype/app/src/main.rs:360:    host_control_drops: event_hub::QueueDrops,
+deliverables/rune-prototype/app/src/main.rs:363:    pending_dirty: u32,
+deliverables/rune-prototype/app/src/main.rs:439:        self.pending_dirty |= regions;
+deliverables/rune-prototype/app/src/main.rs:493:                crate::ssh::note_queue_overflow(self, id, merged);
+deliverables/rune-prototype/app/src/main.rs:497:        let previous = self.host_control_drops;
+deliverables/rune-prototype/app/src/main.rs:500:            self.host_control_drops.dropped_events = control.dropped_events;
+deliverables/rune-prototype/app/src/main.rs:508:            self.host_control_drops.dropped_lines = control.dropped_lines;
+deliverables/rune-prototype/app/src/main.rs:516:            let control = self.host_control_drops;
+deliverables/rune-prototype/app/src/main.rs:517:            crate::serial::recover_from_control_drops(self, control);
+deliverables/rune-prototype/app/src/main.rs:869:            host_control_drops: event_hub::QueueDrops::default(),
+deliverables/rune-prototype/app/src/main.rs:870:            pending_dirty: 0,
+deliverables/rune-prototype/app/src/main.rs:1902:        std::mem::take(&mut s.pending_dirty) != 0
+deliverables/rune-prototype/app/src/main.rs:1904:        s.hidden_dirty |= std::mem::take(&mut s.pending_dirty);
+deliverables/rune-prototype/app/src/main.rs:1995:                let elapsed = (now - s.perf.last_drain_at).max(1.0 / 60.0);
+deliverables/rune-prototype/app/src/main.rs:2054:                let interval = next_limits.refresh_interval.max(1.0 / 60.0);
+deliverables/rune-prototype/app/src/main.rs:2073:                s.host_projects_requested = true;
+deliverables/rune-prototype/app/src/main.rs:2170:    if s.pending_dirty != 0 {
+deliverables/rune-prototype/app/src/main.rs:2181:        s.hidden_dirty |= std::mem::take(&mut s.pending_dirty);
+deliverables/rune-prototype/app/src/main.rs:2186:    s.pending_dirty = 0;
+deliverables/rune-prototype/app/src/main.rs:3439:        s.pending_dirty = 0;
+deliverables/rune-prototype/app/src/main.rs:3445:        assert_eq!(s.pending_dirty, region::SPLIT);
+deliverables/rune-prototype/app/src/main.rs:3446:        assert_eq!(s.pending_dirty & region::OBSERVE, 0);
+deliverables/rune-prototype/app/src/main.rs:3478:        assert_eq!(s.host_control_drops.dropped_events, 2);
+deliverables/rune-prototype/app/src/main.rs:3591:        s.pending_dirty = 0;
+deliverables/rune-prototype/app/src/main.rs:3595:        assert_eq!(s.pending_dirty, 0);
+deliverables/rune-prototype/app/src/main.rs:3605:        assert_eq!(s.pending_dirty, 0);
+deliverables/rune-prototype/app/src/main.rs:3623:        assert_ne!(s.pending_dirty, 0);
+deliverables/rune-prototype/app/src/main.rs:3626:        s.pending_dirty = 0;
+deliverables/rune-prototype/app/src/main.rs:3634:        assert_eq!(s.pending_dirty, 0);
+deliverables/rune-prototype/app/src/main.rs:3647:        s.pending_dirty = 0;
+deliverables/rune-prototype/app/src/serial.rs:8:const SERIAL_RAW_TIMEOUT_S: f64 = 1.0;
+deliverables/rune-prototype/app/src/serial.rs:155:fn reset_vt(s: &mut State, rows: u16, cols: u16) {
+deliverables/rune-prototype/app/src/serial.rs:173:    reset_vt(s, 24, 80);
+deliverables/rune-prototype/app/src/serial.rs:235:            .take_new_snapshot(s.serial.screen.revision, generation)
+deliverables/rune-prototype/app/src/serial.rs:290:    if s.serial.busy && now - s.serial.busy_since >= SERIAL_RAW_TIMEOUT_S {
+deliverables/rune-prototype/app/src/serial.rs:316:pub(crate) fn recover_from_control_drops(s: &mut State, drops: crate::event_hub::QueueDrops) -> bool {
+deliverables/rune-prototype/app/src/serial.rs:538:        // 重建/重连：reset_vt 推进代次并立即清空本地屏幕，旧代次快照不得写回。
+deliverables/rune-prototype/app/src/serial.rs:539:        reset_vt(&mut s, 24, 80);
+deliverables/rune-prototype/app/src/serial.rs:674:        assert!(recover_from_control_drops(&mut s, drops));
+deliverables/rune-prototype/app/src/ssh.rs:386:        .take_new_snapshot(s.ssh.screen.revision, generation)
+deliverables/rune-prototype/app/src/ssh.rs:398:pub(crate) fn note_queue_overflow(s: &mut State, id: &str, drops: crate::event_hub::QueueDrops) -> bool {
+deliverables/rune-prototype/app/src/ssh.rs:658:    fn note_queue_overflow_is_visible_for_active_ssh() {
+deliverables/rune-prototype/app/src/ssh.rs:666:        assert!(note_queue_overflow(&mut s, "X", drops));
+deliverables/rune-prototype/app/src/vt.rs:10://! （`take_new_snapshot`/`take_outcomes` 使用 try_lock，避免 UI 被后台发布短暂阻塞。）
+deliverables/rune-prototype/app/src/vt.rs:428:    pub(crate) fn take_new_snapshot(
+deliverables/rune-prototype/app/src/vt.rs:722:        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
+deliverables/rune-prototype/app/src/vt.rs:734:        let snapshot = worker.take_new_snapshot(rev, 1).expect("snapshot2");
+deliverables/rune-prototype/app/src/vt.rs:748:        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
+deliverables/rune-prototype/app/src/vt.rs:761:            .take_new_snapshot(snapshot.revision, 1)
+deliverables/rune-prototype/app/src/vt.rs:774:        let old = worker.take_new_snapshot(0, 1).expect("old snapshot");
+deliverables/rune-prototype/app/src/vt.rs:780:            .take_new_snapshot(old.revision, 2)
+deliverables/rune-prototype/app/src/vt.rs:787:            worker.take_new_snapshot(0, 1).is_none(),
+deliverables/rune-prototype/app/src/vt.rs:796:            .take_new_snapshot(blank.revision, 2)
+deliverables/rune-prototype/app/src/vt.rs:806:            .take_new_snapshot(snapshot.revision, 2)
+deliverables/rune-prototype/app/src/vt.rs:816:            .take_new_snapshot(snapshot.revision, 2)
+deliverables/rune-prototype/app/src/vt.rs:833:        let blank = worker.take_new_snapshot(0, 2).expect("new blank");
+deliverables/rune-prototype/app/src/vt.rs:838:            worker.take_new_snapshot(blank.revision, 2).is_none(),
+deliverables/rune-prototype/app/src/vt.rs:844:            .take_new_snapshot(blank.revision, 2)
+deliverables/rune-prototype/app/src/vt.rs:868:        let snapshot = worker.take_new_snapshot(0, 7).expect("snapshot");
+deliverables/rune-prototype/app/src/vt.rs:880:            .take_new_snapshot(snapshot.revision, 7)
+deliverables/rune-prototype/app/src/vt.rs:912:        let snapshot = worker.take_new_snapshot(0, 7).expect("snapshot");
+deliverables/rune-prototype/app/src/vt.rs:922:        let baseline = worker.take_new_snapshot(0, 1).expect("baseline");
+deliverables/rune-prototype/app/src/vt.rs:930:            .take_new_snapshot(baseline.revision, 1)
+deliverables/rune-prototype/app/src/vt.rs:960:        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
+deliverables/rune-prototype/app/src/vt.rs:972:        let baseline = worker.take_new_snapshot(0, 1).expect("baseline");
+deliverables/rune-prototype/app/src/vt.rs:978:            .take_new_snapshot(baseline.revision, 1)
+deliverables/rune-prototype/app/src/vt.rs:987:        let snapshot = worker.take_new_snapshot(0, 1).expect("large snapshot");
+
+说明：`vt.rs` 中 `hide_cursor` 仅作为 `screen.hide_cursor()` 局部变量用于计算反色样式，不再存入 `VtSnapshot` 字段；`blank` 恒通过 `NEXT_SNAPSHOT_REVISION.fetch_add(1)` 取唯一 revision。

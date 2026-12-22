@@ -87,7 +87,7 @@ impl Default for Panel {
             connected: false,
             id: None,
             vt_worker: VtWorker::default(),
-            screen: std::sync::Arc::new(VtSnapshot::blank(24, 80)),
+            screen: std::sync::Arc::new(VtSnapshot::blank(0, 24, 80)),
             connecting: false,
             origin: "human".into(),
             collapsed: false,
@@ -135,6 +135,10 @@ pub fn sync(s: &mut State) {
         return;
     }
     let waker = s.waker.clone();
+    let overflow = id
+        .as_ref()
+        .and_then(|id| s.host_queue_drops.get(id).copied())
+        .filter(|drops| drops.dropped_events > 0 || drops.dropped_lines > 0);
     let p = &mut s.ssh;
     p.generation = next;
     p.id = id;
@@ -144,8 +148,14 @@ pub fn sync(s: &mut State) {
     p.input = TextEdit::new("");
     p.vt_worker.ensure_started(waker);
     p.vt_worker.reset(next, 24, 80);
-    p.screen = std::sync::Arc::new(VtSnapshot::blank(24, 80));
+    p.screen = std::sync::Arc::new(VtSnapshot::blank(next, 24, 80));
     p.note.clear();
+    if let Some(drops) = overflow {
+        p.note = format!(
+            "终端队列溢出 {} 事件/{} 行",
+            drops.dropped_events, drops.dropped_lines
+        );
+    }
     s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::TOPBAR | region::SIDEBAR);
 }
 pub fn open(s: &mut State) {
@@ -288,9 +298,11 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
         // P1：字节流交给后台 VT 线程（有界输入队列 + 顺序解析），前台不做 vt100 解析。
         Frame::Bytes(bytes) => {
             if !p.vt_worker.send_bytes(generation, bytes) {
+                // F2：非阻塞投递失败必须显式进入错误状态，等待 screen 快照/重连恢复；
+                // 不静默丢字节，也不让 UI 线程等待。
                 p.connected = false;
-                p.note = "终端解析队列不可用，屏幕可能未同步".into();
-                s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::LOG);
+                p.note = "终端解析队列满，屏幕可能未同步，请重建屏幕或重连".into();
+                s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::LOG | region::TOPBAR);
             }
         }
         Frame::Control(v) => match field(&v, "type") {
@@ -320,21 +332,26 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
                         cols,
                         field(&v, "snapshot").as_bytes().to_vec(),
                     );
+                    // 立即以当前代次的新空白快照替换本地屏幕：即使后台尚未处理新快照，
+                    // 也绝不继续显示旧代次/旧回放内容；poll_worker 只接受 revision 更新的结果。
+                    p.screen = std::sync::Arc::new(VtSnapshot::blank(generation, rows, cols));
                     if queued {
-                        p.screen = std::sync::Arc::new(VtSnapshot::blank(rows, cols));
                         p.connected = v.get("error").is_none()
                             && !matches!(field(&v, "state"), "error" | "disconnected");
                         if !p.connected {
                             p.connecting = false;
                             p.note = "屏幕不可用或会话已断开".into();
+                        } else if p.note.starts_with("终端解析队列") {
+                            p.note.clear();
                         }
                     } else {
                         p.connected = false;
-                        p.note = "终端解析队列不可用，未能重建屏幕".into();
+                        p.connecting = false;
+                        p.note = "终端解析队列满，未能重建屏幕".into();
                     }
                 } else if !p.vt_worker.resize(generation, rows, cols) {
                     p.connecting = false;
-                    p.note = "终端解析队列不可用，尺寸未应用".into();
+                    p.note = "终端解析队列满，尺寸未应用".into();
                 }
                 s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::LOG);
             }
@@ -357,14 +374,40 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
     }
 }
 
-/// 前台消费后台解析好的 SSH 屏幕快照（有更新时替换并标记终端区域脏）。
+/// 前台消费后台解析好的 SSH 屏幕快照：仅当 SSH 面板激活且代次匹配时写回。
 pub fn poll_worker(s: &mut State) -> bool {
-    if let Some(snapshot) = s.ssh.vt_worker.take_new_snapshot(s.ssh.screen.revision) {
-        s.ssh.screen = snapshot;
-        s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG);
-        return true;
+    if s.ssh.id.is_none() {
+        return false;
+    }
+    let generation = s.ssh.generation;
+    if let Some(snapshot) = s
+        .ssh
+        .vt_worker
+        .take_new_snapshot(s.ssh.screen.revision, generation)
+    {
+        if snapshot.generation == generation {
+            s.ssh.screen = snapshot;
+            s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG);
+            return true;
+        }
     }
     false
+}
+
+/// F3：SSH 会话队列溢出时在终端 note/顶部状态条可见（不依赖日志 stream 订阅）。
+pub(crate) fn note_queue_overflow(s: &mut State, id: &str, drops: crate::event_hub::QueueDrops) -> bool {
+    if s.ssh.id.as_deref() != Some(id) || s.host_selected.as_deref() != Some(id) {
+        return false;
+    }
+    if drops.dropped_events == 0 && drops.dropped_lines == 0 {
+        return false;
+    }
+    s.ssh.note = format!(
+        "终端队列溢出 {} 事件/{} 行",
+        drops.dropped_events, drops.dropped_lines
+    );
+    s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::TOPBAR);
+    true
 }
 
 pub fn receive(s: &mut State, id: String, name: &str, result: Result<Json, String>) {
@@ -466,6 +509,7 @@ mod tests {
         s.ssh.generation = 4;
         s.ssh.vt_worker.ensure_started(None);
         s.ssh.vt_worker.reset(4, 24, 80);
+        s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(4, 24, 80));
         frame(&mut s, 3, Frame::Bytes(b"stale".to_vec()));
         std::thread::sleep(std::time::Duration::from_millis(20));
         poll_worker(&mut s);
@@ -499,6 +543,130 @@ mod tests {
         frame(&mut s, 4, Frame::Offline);
         assert!(!s.ssh.connected);
     }
+    #[test]
+    fn reset_reconnect_and_screen_replay_never_show_old_content() {
+        let mut s = State::default();
+        s.ssh.id = Some("X".into());
+        s.ssh.generation = 1;
+        s.ssh.connected = true;
+        s.ssh.vt_worker.ensure_started(None);
+        s.ssh.vt_worker.reset(1, 24, 80);
+        s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(1, 24, 80));
+        frame(&mut s, 1, Frame::Bytes(b"old-content".to_vec()));
+        wait_snapshot(&mut s);
+        assert_eq!(s.ssh.screen.contents(), "old-content");
+
+        // 重置/重连到新代次后，立即及后台空闲后都不得显示旧内容。
+        s.ssh.generation = 2;
+        s.ssh.vt_worker.reset(2, 24, 80);
+        s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(2, 24, 80));
+        poll_worker(&mut s);
+        assert_eq!(s.ssh.generation, 2);
+        assert!(s.ssh.screen.contents().is_empty());
+        s.ssh.vt_worker.wait_idle_for_test();
+        poll_worker(&mut s);
+        assert!(
+            s.ssh.screen.contents().is_empty(),
+            "旧代次内容不得泄漏到重置后的屏幕"
+        );
+
+        // 当前代次已有输出，再收到 screen 回放：本地先清空；后台旧快照即使 revision 不同
+        // 也不能因为“不同”而覆盖新空白（必须要求 revision 更新）。
+        frame(&mut s, 2, Frame::Bytes(b"old-gen2".to_vec()));
+        wait_snapshot(&mut s);
+        assert_eq!(s.ssh.screen.contents(), "old-gen2");
+        let replay = host_source::parse_json(
+            r#"{"type":"screen","rows":24,"cols":80,"snapshot":"replayed"}"#,
+        )
+        .unwrap();
+        frame(&mut s, 2, Frame::Control(replay));
+        assert_eq!(
+            s.ssh.screen.contents(),
+            "",
+            "screen 回放必须先清空本地旧画面"
+        );
+        poll_worker(&mut s); // 后台尚未处理但旧 worker 快照可能仍在；不得写回 old-gen2
+        assert_ne!(s.ssh.screen.contents(), "old-gen2");
+        s.ssh.vt_worker.wait_idle_for_test();
+        poll_worker(&mut s);
+        assert_eq!(s.ssh.screen.contents(), "replayed");
+        assert!(s.ssh.connected);
+    }
+
+    #[test]
+    fn queue_overflow_sets_explicit_error_and_screen_recovers() {
+        let mut s = State::default();
+        s.ssh.id = Some("X".into());
+        s.ssh.generation = 1;
+        s.ssh.connected = true;
+        s.ssh.vt_worker.ensure_started(None);
+        s.ssh.vt_worker.reset(1, 24, 80);
+        s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(1, 24, 80));
+        s.ssh.vt_worker.set_parse_delay_for_test(120);
+        assert!(s.ssh.vt_worker.send_bytes(1, b"warm".to_vec()));
+        assert!(s.ssh.vt_worker.wait_busy_for_test(std::time::Duration::from_secs(2)));
+        for _ in 0..crate::vt::VT_QUEUE_MAX_COMMANDS {
+            assert!(s.ssh.vt_worker.send_bytes(1, vec![b'a'; 16]));
+        }
+        let started = std::time::Instant::now();
+        frame(&mut s, 1, Frame::Bytes(b"overflow".to_vec()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(80),
+            "队列满时 frame 必须非阻塞显式失败: {:?}",
+            started.elapsed()
+        );
+        assert!(!s.ssh.connected);
+        assert!(s.ssh.note.contains("解析队列满"));
+        s.ssh.vt_worker.set_parse_delay_for_test(0);
+        s.ssh.vt_worker.wait_idle_for_test();
+        // 通过 Host screen 快照恢复：显式错误清除、连接状态恢复、新画面生效。
+        frame(
+            &mut s,
+            1,
+            Frame::Control(
+                host_source::parse_json(
+                    r#"{"type":"screen","rows":24,"cols":80,"snapshot":"recovered"}"#,
+                )
+                .unwrap(),
+            ),
+        );
+        assert!(s.ssh.connected);
+        assert!(s.ssh.note.is_empty());
+        s.ssh.vt_worker.wait_idle_for_test();
+        poll_worker(&mut s);
+        assert_eq!(s.ssh.screen.contents(), "recovered");
+    }
+
+    #[test]
+    fn poll_worker_ignores_stale_generation_snapshot() {
+        let mut s = State::default();
+        s.ssh.id = Some("X".into());
+        s.ssh.generation = 1;
+        s.ssh.vt_worker.ensure_started(None);
+        s.ssh.vt_worker.reset(1, 24, 80);
+        s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(1, 24, 80));
+        frame(&mut s, 1, Frame::Bytes(b"stale-gen".to_vec()));
+        s.ssh.vt_worker.wait_idle_for_test();
+        // 切换到新代次但先不 reset worker：旧代次快照必须被拒绝。
+        s.ssh.generation = 2;
+        s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(2, 24, 80));
+        assert!(!poll_worker(&mut s));
+        assert!(s.ssh.screen.contents().is_empty());
+    }
+
+    #[test]
+    fn note_queue_overflow_is_visible_for_active_ssh() {
+        let mut s = State::default();
+        s.ssh.id = Some("X".into());
+        s.host_selected = Some("X".into());
+        let drops = crate::event_hub::QueueDrops {
+            dropped_events: 3,
+            dropped_lines: 7,
+        };
+        assert!(note_queue_overflow(&mut s, "X", drops));
+        assert!(s.ssh.note.contains("3 事件/7 行"));
+    }
+
     #[test]
     fn codes() {
         for code in [

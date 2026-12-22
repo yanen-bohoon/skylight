@@ -358,12 +358,9 @@ struct State {
     /// 订阅会话的队列溢出累计（显式按会话记账，合并进 LogStatus.queue_dropped_*）。
     host_queue_drops: std::collections::HashMap<String, event_hub::QueueDrops>,
     host_control_drops: event_hub::QueueDrops,
-    /// P1：脏区域标记（按 Region 位；事件只标记受影响区域）。
-    dirty_bits: u32,
-    /// 自上次 poll 以来被标记脏的区域（用于决定是否需要提交一帧）。
+    /// 自上次 poll 以来被标记脏的区域（仅作局部刷新标签/是否需要提交一帧；
+    /// 当前仅 LOG/SPLIT/VT 等按数据版本 memo，侧栏/顶栏/状态栏尚未逐个 memo，见 README）。
     pending_dirty: u32,
-    /// 每个区域的内容版本（供局部刷新 memo 版本与诊断）。
-    region_rev: [u64; region::COUNT],
     /// 隐藏期间累积的脏区域；恢复显示时一次性重绘并对齐。
     hidden_dirty: u32,
     /// P1：隐藏/最小化状态（Rune on_visibility + Tx::window_visible 同步）。
@@ -437,18 +434,9 @@ impl State {
         id
     }
 
-    /// 标记受影响区域为脏：更新区域内容版本（memo 失效的精确依据）并记录本次待刷新区域。
+    /// 标记受影响区域为脏：记录本次待刷新区域标签（是否重绘由数据版/待刷新位决定）。
     pub(crate) fn mark_dirty(&mut self, regions: u32) {
-        if regions == 0 {
-            return;
-        }
-        self.dirty_bits |= regions;
         self.pending_dirty |= regions;
-        for (index, rev) in self.region_rev.iter_mut().enumerate() {
-            if regions & (1 << index) != 0 {
-                *rev = rev.wrapping_add(1);
-            }
-        }
     }
 
     /// P1：隐藏/最小化切换。隐藏时只暂停非必要绘制（poll 不返回 changed、不请求即时帧），
@@ -502,28 +490,35 @@ impl State {
                     .queue_dropped_lines_total
                     .saturating_add(merged.dropped_lines - previous.dropped_lines);
                 self.merge_drops_into_status(id, merged);
+                crate::ssh::note_queue_overflow(self, id, merged);
                 changed = true;
             }
         }
         let previous = self.host_control_drops;
+        let mut control_changed = false;
         if control.dropped_events > previous.dropped_events {
             self.host_control_drops.dropped_events = control.dropped_events;
             self.perf.queue_dropped_events_total = self
                 .perf
                 .queue_dropped_events_total
                 .saturating_add(control.dropped_events - previous.dropped_events);
-            changed = true;
+            control_changed = true;
         }
         if control.dropped_lines > previous.dropped_lines {
             self.host_control_drops.dropped_lines = control.dropped_lines;
             self.perf.queue_dropped_lines_total = self
-                .perf
-                .queue_dropped_lines_total
+                .perf.queue_dropped_lines_total
                 .saturating_add(control.dropped_lines - previous.dropped_lines);
+            control_changed = true;
+        }
+        if control_changed {
+            // 控制队列溢出必须可见，并让可能丢失回执的串口 raw 请求复位重试。
+            let control = self.host_control_drops;
+            crate::serial::recover_from_control_drops(self, control);
             changed = true;
         }
         if changed {
-            self.mark_dirty(region::STATUS | region::SIDEBAR | region::LOG | region::SPLIT | region::TOPBAR);
+            self.mark_dirty(region::STATUS | region::SIDEBAR | region::LOG | region::SPLIT | region::TOPBAR | region::TERMINAL);
         }
         changed
     }
@@ -872,9 +867,7 @@ impl Default for State {
             host_hub: None,
             host_queue_drops: std::collections::HashMap::new(),
             host_control_drops: event_hub::QueueDrops::default(),
-            dirty_bits: region::ALL,
             pending_dirty: 0,
-            region_rev: [1; region::COUNT],
             hidden_dirty: 0,
             window_visible: true,
             waker: None,
@@ -1999,7 +1992,7 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             s.perf.last_pressure = pressure;
             s.perf.last_refresh_interval = limits.refresh_interval;
             if s.perf.last_drain_at > 0.0 {
-                let elapsed = (now - s.perf.last_drain_at).max(0.001);
+                let elapsed = (now - s.perf.last_drain_at).max(1.0 / 60.0);
                 let delta = result
                     .published_events
                     .saturating_sub(s.perf.last_drain_published_events) as f64;
@@ -2068,10 +2061,17 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     }
     // 项目注册表：host 数据面就绪后拉一次（启动时/重连后；创建成功后再刷新）。
     if s.host_mode && s.host_running && s.host_cmd.is_some() && !s.host_projects_requested {
-        s.host_projects_requested = true;
-        s.projects_seq += 1;
+        let request_id = s.projects_seq + 1;
         if let Some(command_tx) = &s.host_cmd {
-            let _ = command_tx.try_send(host_source::HostCommand::ProjectsList { request_id: s.projects_seq });
+            if command_tx
+                .try_send(host_source::HostCommand::ProjectsList { request_id })
+                .is_ok()
+            {
+                s.projects_seq = request_id;
+                // N4：仅在启动/重连/创建后请求一次并保持 latch；响应到达后不再清 false，
+                // 否则下一帧立刻重发 ProjectsList 形成永久控制事件/重绘回环。
+                s.host_projects_requested = true;
+            }
         }
     }
     // R5 §5：新建会话卡/480 模态的串口步骤打开期间，每 1500ms 请求一次 `ports.list`。
@@ -2184,7 +2184,6 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     }
     // 本轮脏区域已并入 changed；清空待绘制标记，避免下一轮空散/误判重绘。
     s.pending_dirty = 0;
-    s.dirty_bits = 0;
     if changed {
         s.perf.render_ticks = s.perf.render_ticks.saturating_add(1);
     }
@@ -3435,20 +3434,225 @@ mod tests {
         assert!(host_adapter::select_host_session(&mut s, "A"));
         host_adapter::host_toggle_split(&mut s);
         assert_eq!(s.host_split.as_deref(), Some("B"));
-        let hub = attach_hub(&mut s);
+        let _hub = attach_hub(&mut s);
         let mut tx = rune::Tx::default();
-        let split_before = s.region_rev[region::SPLIT.trailing_zeros() as usize];
-        let observe_before = s.region_rev[region::OBSERVE.trailing_zeros() as usize];
-        hub.publish(hub_log_state("B", 2, 1));
-        hub.publish(hub_append("B", 2, std::iter::once(1)));
         s.pending_dirty = 0;
-        let changed = poll(&mut s, 1.1, &mut tx);
-        assert!(changed, "副栏变化需要更新");
+        host_adapter::apply_host_event(&mut s, hub_log_state("B", 2, 1));
+        host_adapter::apply_host_event(&mut s, hub_append("B", 2, std::iter::once(1)));
         assert_eq!(s.host_split.as_deref(), Some("B"));
         assert_eq!(s.host_buffers["B"].lines.len(), 1);
-        // 副栏脏区域被标记，未受影响区域不失效（不是全量 ALL）。
-        assert!(s.region_rev[region::SPLIT.trailing_zeros() as usize] > split_before, "SPLIT 区域版本推进");
-        assert_eq!(s.region_rev[region::OBSERVE.trailing_zeros() as usize], observe_before, "OBSERVE 区域未失效");
+        // 副栏变化只标记 SPLIT 区域；未受影响的 OBSERVE 等其它区域不被标记（不是全量 ALL）。
+        assert_eq!(s.pending_dirty, region::SPLIT);
+        assert_eq!(s.pending_dirty & region::OBSERVE, 0);
+        let changed = poll(&mut s, 1.1, &mut tx);
+        assert!(changed, "待刷新区域存在时 poll 需要提交一帧");
     }
 
+    #[test]
+    fn control_overflow_is_visible_and_recovers_serial_busy() {
+        let mut s = host_state();
+        s.host_running = true;
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
+        s.host_cmd = Some(command_tx);
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![host_si("A", "serial")]),
+        );
+        subscribe(&mut s, "A", 1);
+        let hub = attach_hub(&mut s);
+        let mut tx = rune::Tx::default();
+        // 串口 VT 激活且有一个已发出的 Raw 请求等待回执。
+        s.serial.vt = Some("A".into());
+        s.serial.vt_generation = 1;
+        s.serial.busy = true;
+        s.serial.busy_since = 1.0;
+        s.serial.next = 1.0;
+        for _ in 0..(event_hub::CONTROL_QUEUE_MAX_EVENTS + 2) {
+            hub.publish(host_source::HostEvent::Occupancy {
+                exclusive: true,
+                reasons: Vec::new(),
+            });
+        }
+        let changed = poll(&mut s, 2.0, &mut tx);
+        assert!(changed, "控制队列溢出必须触发重绘");
+        assert_eq!(s.host_control_drops.dropped_events, 2);
+        assert!(s.serial.note.contains("控制队列溢出"), "note={}", s.serial.note);
+        assert!(s
+            .host_action_error
+            .as_deref()
+            .is_some_and(|error| error.contains("控制队列溢出")));
+        // 丢失的 Raw 回执复位 busy 后同一轮已重试发送。
+        assert!(s.serial.busy);
+        assert_eq!(s.serial.busy_since, 2.0);
+        let mut retried_raw = false;
+        while let Ok(command) = command_rx.try_recv() {
+            if let host_source::HostCommand::Serial(id, serial::Op::Raw(offset)) = command {
+                assert_eq!(id, "A");
+                assert_eq!(offset, 0);
+                retried_raw = true;
+            }
+        }
+        assert!(retried_raw, "控制队列溢出后必须重试 Op::Raw");
+        let (banner, tone) = display::host_stream_banner_state(&s).expect("控制溢出横幅");
+        assert!(banner.contains("控制队列溢出 2 事件/0 行"), "banner={banner}");
+        assert!(matches!(tone, display::HostBannerTone::Warn));
+    }
+
+    #[test]
+    fn ssh_overflow_is_visible_without_log_subscription() {
+        let mut s = host_state();
+        s.host_running = true;
+        let (command_tx, _command_rx) = std::sync::mpsc::sync_channel(64);
+        s.host_cmd = Some(command_tx);
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![host_si("A", "ssh")]),
+        );
+        let hub = attach_hub(&mut s);
+        let mut tx = rune::Tx::default();
+        // attach_hub 的空 poll 会调用 ssh::sync 绑定 active SSH 面板（Watch 命令）。
+        assert_eq!(s.ssh.id.as_deref(), Some("A"));
+        assert!(!s.host_subscriptions.contains_key("A"), "SSH 不依赖日志 stream 订阅");
+        let overflow = event_hub::SESSION_QUEUE_MAX_EVENTS as u64 + 4;
+        for generation in 0..overflow {
+            hub.publish(hub_append(
+                "A",
+                generation + 1,
+                std::iter::once(generation + 1),
+            ));
+        }
+        let changed = poll(&mut s, 2.0, &mut tx);
+        assert!(changed);
+        let drops = s.host_queue_drops.get("A").copied().expect("SSH 队列溢出记账");
+        assert_eq!(drops.dropped_events, 4);
+        assert!(s.ssh.note.contains("终端队列溢出 4 事件"), "note={}", s.ssh.note);
+        let (banner, tone) = display::host_stream_banner_state(&s).expect("SSH 溢出横幅");
+        assert!(banner.contains("SSH 终端 A · 队列溢出 4 事件"), "banner={banner}");
+        assert!(matches!(tone, display::HostBannerTone::Warn));
+    }
+
+    #[test]
+    fn ui_drop_map_clears_on_subscription_generation_and_unsubscribe() {
+        let mut s = host_state();
+        s.host_running = true;
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![host_si("A", "serial")]),
+        );
+        subscribe(&mut s, "A", 1);
+        let hub = attach_hub(&mut s);
+        let mut tx = rune::Tx::default();
+        let overflow = event_hub::SESSION_QUEUE_MAX_EVENTS as u64 + 3;
+        for generation in 0..overflow {
+            hub.publish(hub_append("A", generation + 1, std::iter::once(generation + 1)));
+        }
+        poll(&mut s, 2.0, &mut tx);
+        assert_eq!(s.host_queue_drops["A"].dropped_events, 3);
+
+        // 新订阅代次清除旧溢出账本与状态条残留。
+        hub.publish(host_source::HostEvent::Subscription {
+            session_id: Some("A".into()),
+            generation: 2,
+        });
+        poll(&mut s, 2.1, &mut tx);
+        assert!(!s.host_queue_drops.contains_key("A"));
+        assert_eq!(s.host_status.queue_dropped_events, 0);
+        let banner = display::host_stream_banner_state(&s).map(|(text, _)| text).unwrap_or_default();
+        assert!(!banner.contains("队列溢出 3"), "banner={banner}");
+
+        // 新代次再次溢出后 Unsubscribed 清除 UI 映射。
+        for generation in 0..overflow {
+            hub.publish(hub_append("A", generation + 10, std::iter::once(generation + 1)));
+        }
+        poll(&mut s, 2.2, &mut tx);
+        assert_eq!(s.host_queue_drops["A"].dropped_events, 3);
+        hub.publish(host_source::HostEvent::Unsubscribed {
+            session_id: "A".into(),
+        });
+        poll(&mut s, 2.3, &mut tx);
+        assert!(!s.host_queue_drops.contains_key("A"));
+        assert!(!s.host_subscriptions.contains_key("A"));
+        assert_eq!(s.host_status.queue_dropped_events, 0);
+    }
+
+    #[test]
+    fn projects_list_requests_once_and_same_response_does_not_mark_dirty() {
+        let mut s = host_state();
+        s.host_running = true;
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(64);
+        s.host_cmd = Some(command_tx);
+        let _hub = attach_hub(&mut s);
+        let request_id = match command_rx.try_recv().expect("初始 ProjectsList 请求") {
+            host_source::HostCommand::ProjectsList { request_id } => request_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(s.host_projects_requested);
+        let mut tx = rune::Tx::default();
+        s.pending_dirty = 0;
+        let changed = poll(&mut s, 1.1, &mut tx);
+        assert!(!changed, "请求已 latch，下一帧不得重发/重绘");
+        assert!(command_rx.try_recv().is_err(), "不得形成 ProjectsList 回环");
+        assert_eq!(s.pending_dirty, 0);
+
+        // 响应列表未变化：不标记脏、保持 latch、不再请求。
+        host_adapter::apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectsList {
+                request_id,
+                outcome: Ok(Vec::new()),
+            },
+        );
+        assert_eq!(s.pending_dirty, 0);
+        assert!(s.host_projects_requested);
+        assert!(!poll(&mut s, 1.2, &mut tx));
+        assert!(command_rx.try_recv().is_err());
+
+        // 列表变化才标记脏；重复同列表不再标记。
+        let project = host_source::ProjectInfo {
+            key: "p1".into(),
+            name: "P1".into(),
+            folders: vec!["D:\\work".into()],
+        };
+        host_adapter::apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectsList {
+                request_id,
+                outcome: Ok(vec![project.clone()]),
+            },
+        );
+        assert_ne!(s.pending_dirty, 0);
+        assert_eq!(s.host_projects, vec![project.clone()]);
+        poll(&mut s, 1.3, &mut tx);
+        s.pending_dirty = 0;
+        host_adapter::apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectsList {
+                request_id,
+                outcome: Ok(vec![project]),
+            },
+        );
+        assert_eq!(s.pending_dirty, 0);
+    }
+
+    #[test]
+    fn adjacent_one_event_polls_do_not_spike_arrival_pressure() {
+        let mut s = host_state();
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![host_si("A", "serial")]),
+        );
+        subscribe(&mut s, "A", 1);
+        let hub = attach_hub(&mut s);
+        let mut tx = rune::Tx::default();
+        s.pending_dirty = 0;
+        hub.publish(hub_append("A", 1, std::iter::once(1)));
+        // 相邻两帧仅 1ms：旧 elapsed.max(0.001) 会算出 1000/s 假尖峰；下限 1/60s 后 <=60/s。
+        poll(&mut s, 1.001, &mut tx);
+        assert!(
+            s.perf.arrival_rate_per_s <= 65.0,
+            "arrival={}",
+            s.perf.arrival_rate_per_s
+        );
+        assert_eq!(s.perf.last_pressure, event_hub::Pressure::Low);
+    }
 }

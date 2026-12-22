@@ -4,6 +4,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use host_source::{HostCommand, Json};
 use rune::{Key, KeyEvent};
 
+/// 串口 raw 请求等待回执的上限（秒）；超时后显式报错并重试，避免 `busy` 永久卡死。
+const SERIAL_RAW_TIMEOUT_S: f64 = 1.0;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Open(u32),
@@ -37,10 +40,11 @@ pub struct Panel {
     /// P1：VT 后台解析线程与最新快照；前台只读快照（不做 vt100 解析/解码）。
     pub vt_worker: VtWorker,
     pub screen: std::sync::Arc<VtSnapshot>,
-    vt_generation: u64,
+    pub(crate) vt_generation: u64,
     offset: u64,
-    busy: bool,
-    next: f64,
+    pub(crate) busy: bool,
+    pub(crate) busy_since: f64,
+    pub(crate) next: f64,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -55,10 +59,11 @@ impl Default for Panel {
             note: String::new(),
             vt: None,
             vt_worker: VtWorker::default(),
-            screen: std::sync::Arc::new(VtSnapshot::blank(24, 80)),
+            screen: std::sync::Arc::new(VtSnapshot::blank(0, 24, 80)),
             vt_generation: 0,
             offset: 0,
             busy: false,
+            busy_since: 0.,
             next: 0.,
         }
     }
@@ -152,9 +157,10 @@ fn reset_vt(s: &mut State, rows: u16, cols: u16) {
     s.serial.vt_generation = generation;
     s.serial.vt_worker.ensure_started(s.waker.clone());
     s.serial.vt_worker.reset(generation, rows, cols);
-    s.serial.screen = std::sync::Arc::new(VtSnapshot::blank(rows, cols));
+    s.serial.screen = std::sync::Arc::new(VtSnapshot::blank(generation, rows, cols));
     s.serial.offset = 0;
     s.serial.busy = false;
+    s.serial.busy_since = 0.;
     s.serial.next = 0.;
     s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::SEND | region::TOPBAR);
 }
@@ -165,20 +171,6 @@ pub fn toggle(s: &mut State) {
         target(s)
     };
     reset_vt(s, 24, 80);
-}
-pub fn resize(s: &mut State, rows: u16, cols: u16) {
-    let rows = rows.max(1);
-    let cols = cols.max(1);
-    if s.serial
-        .vt_worker
-        .resize(s.serial.vt_generation, rows, cols)
-    {
-        s.serial.screen = std::sync::Arc::new(VtSnapshot::blank(rows, cols));
-        s.serial.note.clear();
-    } else {
-        s.serial.note = "终端解析队列拥堵，尺寸未更新".into();
-    }
-    s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG);
 }
 pub fn sync_draft(s: &mut State) {
     if !s.host_mode {
@@ -216,9 +208,10 @@ pub fn sync_draft(s: &mut State) {
             panel.vt_generation = generation;
             panel.vt_worker.ensure_started(waker);
             panel.vt_worker.reset(generation, 24, 80);
-            panel.screen = std::sync::Arc::new(VtSnapshot::blank(24, 80));
+            panel.screen = std::sync::Arc::new(VtSnapshot::blank(generation, 24, 80));
             panel.offset = 0;
             panel.busy = false;
+            panel.busy_since = 0.;
             panel.next = 0.;
             reset = true;
         }
@@ -233,16 +226,19 @@ pub fn sync_draft(s: &mut State) {
 /// 消费 VT 后台线程的快照与串口 raw 结果（只搬运不可变快照/元数据，不做解析）。
 pub fn poll_worker(s: &mut State) -> bool {
     let mut dirty = false;
-    if let Some(snapshot) = s
-        .serial
-        .vt_worker
-        .take_new_snapshot(s.serial.screen.revision)
-    {
-        let active = s.serial.vt.is_some();
-        s.serial.screen = snapshot;
-        if active {
-            s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG);
-            dirty = true;
+    // F1：仅在 VT 激活且快照代次与当前面板代次一致时写回，绝不把旧代次快照写进新代次。
+    if s.serial.vt.is_some() {
+        let generation = s.serial.vt_generation;
+        if let Some(snapshot) = s
+            .serial
+            .vt_worker
+            .take_new_snapshot(s.serial.screen.revision, generation)
+        {
+            if snapshot.generation == generation {
+                s.serial.screen = snapshot;
+                s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG);
+                dirty = true;
+            }
         }
     }
     for outcome in s.serial.vt_worker.take_outcomes() {
@@ -253,9 +249,11 @@ pub fn poll_worker(s: &mut State) -> bool {
             continue;
         }
         s.serial.busy = false;
+        s.serial.busy_since = 0.;
         if let Some(error) = outcome.error {
             s.serial.vt = None;
             s.serial.offset = outcome.offset;
+            s.serial.note = format!("RX 解析失败：{error}");
             s.host_action_error = Some(error);
             s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::TOPBAR | region::SEND);
             dirty = true;
@@ -264,6 +262,11 @@ pub fn poll_worker(s: &mut State) -> bool {
         s.serial.offset = outcome.new_offset;
         if outcome.lost > 0. {
             s.serial.note = format!("归档缺失 {} B", outcome.lost);
+        } else if s.serial.note.starts_with("串口 RX")
+            || s.serial.note.starts_with("控制队列溢出")
+            || s.serial.note.starts_with("VT 后台")
+        {
+            s.serial.note.clear();
         }
         s.mark_dirty(region::STATUS | region::TERMINAL | region::LOG);
         dirty = true;
@@ -278,21 +281,65 @@ pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     if target(s) != Some(id.clone()) {
         s.serial.vt = None;
         s.serial.busy = false;
+        s.serial.busy_since = 0.;
         s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::SEND);
         dirty = true;
         return dirty;
     }
+    // F3：Raw 回执丢失/被丢弃时不能永久卡死 busy；超时后复位并显式报错重试。
+    if s.serial.busy && now - s.serial.busy_since >= SERIAL_RAW_TIMEOUT_S {
+        s.serial.busy = false;
+        s.serial.busy_since = 0.;
+        s.serial.next = 0.;
+        s.serial.note = "串口 RX 回执超时，重试中".into();
+        s.host_action_error = Some("串口 RX 回执丢失，已重试".into());
+        s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::TOPBAR);
+        dirty = true;
+    }
     if !s.serial.busy && now >= s.serial.next {
         s.serial.busy = enqueue(s, id, Op::Raw(s.serial.offset));
+        if s.serial.busy {
+            s.serial.busy_since = now;
+        } else {
+            s.serial.busy_since = 0.;
+            s.serial.note = "串口 RX 请求发送失败，将重试".into();
+            s.mark_dirty(region::STATUS | region::LOG);
+            dirty = true;
+        }
         s.serial.next = now + 0.15;
     }
     tx.wake_at(now + 0.15);
     dirty
 }
+
+/// F3：控制队列溢出导致串口 raw 回执可能丢失时，显式记录并复位 busy 让下一轮重试。
+pub(crate) fn recover_from_control_drops(s: &mut State, drops: crate::event_hub::QueueDrops) -> bool {
+    if s.serial.vt.is_none() {
+        return false;
+    }
+    if s.serial.busy {
+        s.serial.busy = false;
+        s.serial.busy_since = 0.;
+        s.serial.next = 0.;
+        s.serial.note = format!(
+            "控制队列溢出（{} 事件/{} 行），串口 RX 回执丢失，已重试",
+            drops.dropped_events, drops.dropped_lines
+        );
+        s.host_action_error = Some("控制队列溢出，串口 RX 回执可能丢失，已重试".into());
+        s.mark_dirty(region::TERMINAL | region::STATUS | region::LOG | region::TOPBAR | region::SEND);
+    } else {
+        s.serial.note = format!(
+            "控制队列溢出 {} 事件/{} 行",
+            drops.dropped_events, drops.dropped_lines
+        );
+        s.mark_dirty(region::STATUS | region::LOG);
+    }
+    true
+}
 pub fn receive(s: &mut State, id: String, op: Op, result: Result<Json, String>) {
     if let Op::Raw(offset) = op {
+        // 非当前激活会话/偏移的迟到回执直接忽略，不能误清当前请求的 busy。
         if s.serial.vt.as_ref() != Some(&id) || s.serial.offset != offset {
-            s.serial.busy = false;
             return;
         }
         // P1：base64 解码与 vt100 解析都在后台 VT 线程；前台只转交原始结果。
@@ -303,9 +350,16 @@ pub fn receive(s: &mut State, id: String, op: Op, result: Result<Json, String>) 
             .send_serial_raw(generation, id, offset, result)
         {
             s.serial.busy = false;
+            s.serial.busy_since = 0.;
+            s.serial.next = 0.;
+            s.serial.note = "VT 后台队列满，RX 页未处理，将重试".into();
             s.host_action_error = Some("VT 后台队列不可用".into());
-            s.mark_dirty(region::STATUS | region::TERMINAL | region::TOPBAR);
+            s.mark_dirty(region::STATUS | region::TERMINAL | region::TOPBAR | region::LOG);
+            return;
         }
+        // 回执已转交后台解析；保持 busy，直到后台 outcome 在 poll_worker 中推进 offset。
+        s.serial.busy = true;
+        s.serial.busy_since = s.now;
         return;
     }
     match result {
@@ -404,6 +458,61 @@ pub fn key_data(ev: &KeyEvent, application: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn serial_state() -> (State, std::sync::mpsc::Receiver<HostCommand>) {
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_selected = Some("S".into());
+        s.host_sessions.push(host_source::SessionInfo {
+            id: "S".into(),
+            name: "S".into(),
+            path: "/dev/ttyS0".into(),
+            baud: 115200,
+            project: String::new(),
+            session_type: "serial".into(),
+            state: "open".into(),
+            presence: "online".into(),
+            active: true,
+            unread: false,
+            stable_id: String::new(),
+            user: String::new(),
+            host: String::new(),
+            opened_by: "human".into(),
+            agent: String::new(),
+            opened_at: 0.0,
+            data_bits: 8,
+            parity: "none".into(),
+            stop_bits: 1,
+            flow: "none".into(),
+            presence_policy: "strict".into(),
+            port: 0,
+            external: false,
+            error_code: String::new(),
+            error_message: String::new(),
+            host_key_notice: false,
+            key_status: String::new(),
+        });
+        s.host_cmd = Some(command_tx);
+        (s, command_rx)
+    }
+
+    fn wait_screen(s: &mut State, expected: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            s.serial.vt_worker.wait_idle_for_test();
+            poll_worker(s);
+            if s.serial.screen.contents() == expected {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!(
+            "等待串口屏幕 {expected:?} 超时，实际 {:?}",
+            s.serial.screen.contents()
+        );
+    }
+
     #[test]
     fn send_bytes() {
         assert!(encode("中", false, 0, true).is_err());
@@ -413,5 +522,171 @@ mod tests {
             assert!(encode(bad, true, 0, false).is_err())
         }
         assert!(encode(&"x".repeat(65537), false, 3, false).is_err());
+    }
+
+    #[test]
+    fn reset_switch_and_inactive_poll_never_show_stale_screen() {
+        let mut s = State::default();
+        s.serial.vt = Some("A".into());
+        s.serial.vt_generation = 1;
+        s.serial.vt_worker.ensure_started(None);
+        s.serial.vt_worker.reset(1, 24, 80);
+        s.serial.screen = std::sync::Arc::new(VtSnapshot::blank(1, 24, 80));
+        assert!(s.serial.vt_worker.send_bytes(1, b"old".to_vec()));
+        wait_screen(&mut s, "old");
+
+        // 重建/重连：reset_vt 推进代次并立即清空本地屏幕，旧代次快照不得写回。
+        reset_vt(&mut s, 24, 80);
+        assert_eq!(s.serial.vt_generation, 2);
+        assert_eq!(s.serial.screen.generation, 2);
+        assert!(s.serial.screen.contents().is_empty());
+        poll_worker(&mut s);
+        s.serial.vt_worker.wait_idle_for_test();
+        poll_worker(&mut s);
+        assert!(
+            s.serial.screen.contents().is_empty(),
+            "reset 后旧内容不得显示"
+        );
+
+        assert!(s.serial.vt_worker.send_bytes(2, b"new".to_vec()));
+        wait_screen(&mut s, "new");
+
+        // 非激活（VT 关闭）时后台即使产生新快照也不得写回面板 screen。
+        s.serial.vt = None;
+        assert!(s.serial.vt_worker.send_bytes(2, b"hidden".to_vec()));
+        s.serial.vt_worker.wait_idle_for_test();
+        poll_worker(&mut s);
+        assert_eq!(s.serial.screen.contents(), "new");
+    }
+
+    #[test]
+    fn sync_draft_switch_starts_new_generation_blank() {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_selected = Some("A".into());
+        sync_draft(&mut s);
+        assert!(s.serial.vt.is_none());
+        assert_eq!(s.serial.screen.generation, s.serial.vt_generation);
+        assert!(s.serial.screen.contents().is_empty());
+        let old_revision = s.serial.screen.revision;
+        let old_generation = s.serial.vt_generation;
+        s.host_selected = Some("B".into());
+        sync_draft(&mut s);
+        assert!(s.serial.vt_generation > old_generation);
+        assert_eq!(s.serial.screen.generation, s.serial.vt_generation);
+        assert!(s.serial.screen.revision > old_revision);
+        assert!(s.serial.screen.contents().is_empty());
+        assert!(!s.serial.busy);
+        assert_eq!(s.serial.offset, 0);
+    }
+
+    #[test]
+    fn raw_outcome_advances_offset_and_reports_explicit_error() {
+        let mut s = State::default();
+        s.serial.vt = Some("A".into());
+        s.serial.vt_generation = 7;
+        s.serial.offset = 0;
+        s.serial.busy = true;
+        s.serial.vt_worker.ensure_started(None);
+        s.serial.vt_worker.reset(7, 24, 80);
+        s.serial.vt_worker.wait_idle_for_test();
+        s.serial.screen = std::sync::Arc::new(VtSnapshot::blank(7, 24, 80));
+        let page = host_source::parse_json(
+            r#"{"bytes":"aGVsbG8=","byteOffset":0,"lostBytes":12}"#,
+        )
+        .unwrap();
+        assert!(s.serial.vt_worker.send_serial_raw(7, "A".into(), 0, Ok(page)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.serial.offset != 5 && std::time::Instant::now() < deadline {
+            s.serial.vt_worker.wait_idle_for_test();
+            poll_worker(&mut s);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.serial.offset, 5);
+        assert!(!s.serial.busy);
+        assert!(s.serial.note.contains("归档缺失 12"));
+        wait_screen(&mut s, "hello");
+
+        let bad = host_source::parse_json(
+            r#"{"bytes":"aGVsbG8=","byteOffset":99}"#,
+        )
+        .unwrap();
+        assert!(s.serial.vt_worker.send_serial_raw(7, "A".into(), 5, Ok(bad)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while s.serial.vt.is_some() && std::time::Instant::now() < deadline {
+            s.serial.vt_worker.wait_idle_for_test();
+            poll_worker(&mut s);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(s.serial.vt.is_none(), "解析错误后显式停用并报错");
+        assert_eq!(s.serial.offset, 5);
+        assert!(!s.serial.busy);
+        assert!(s.serial.note.contains("RX 解析失败"));
+        assert!(s
+            .host_action_error
+            .as_deref()
+            .is_some_and(|error| error.contains("RX 页越界")));
+    }
+
+    #[test]
+    fn raw_timeout_resets_busy_and_retries_with_visible_error() {
+        let (mut s, command_rx) = serial_state();
+        s.serial.vt = Some("S".into());
+        s.serial.vt_generation = 1;
+        s.serial.offset = 0;
+        s.serial.busy = true;
+        s.serial.busy_since = 0.0;
+        s.serial.next = 0.0;
+        let mut tx = rune::Tx::default();
+        let changed = poll(&mut s, 2.0, &mut tx);
+        assert!(changed);
+        assert!(s.serial.note.contains("超时"));
+        assert!(s
+            .host_action_error
+            .as_deref()
+            .is_some_and(|error| error.contains("丢失")));
+        assert!(s.serial.busy, "超时后同一轮立即重试");
+        assert_eq!(s.serial.busy_since, 2.0);
+        match command_rx.try_recv().expect("重试发送 Op::Raw") {
+            HostCommand::Serial(id, Op::Raw(offset)) => {
+                assert_eq!(id, "S");
+                assert_eq!(offset, 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // busy 已恢复时不会在同一超时周期重复发送。
+        let _ = poll(&mut s, 2.1, &mut tx);
+        assert!(command_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn control_queue_overflow_resets_busy_and_retries() {
+        let (mut s, command_rx) = serial_state();
+        s.serial.vt = Some("S".into());
+        s.serial.vt_generation = 1;
+        s.serial.busy = true;
+        s.serial.busy_since = 0.5;
+        s.serial.next = 0.5;
+        let drops = crate::event_hub::QueueDrops {
+            dropped_events: 2,
+            dropped_lines: 0,
+        };
+        assert!(recover_from_control_drops(&mut s, drops));
+        assert!(!s.serial.busy);
+        assert!(s.serial.note.contains("控制队列溢出"));
+        assert!(s
+            .host_action_error
+            .as_deref()
+            .is_some_and(|error| error.contains("控制队列溢出")));
+        let mut tx = rune::Tx::default();
+        poll(&mut s, 1.0, &mut tx);
+        assert!(s.serial.busy);
+        match command_rx.try_recv().expect("恢复后重试 Op::Raw") {
+            HostCommand::Serial(id, Op::Raw(offset)) => {
+                assert_eq!(id, "S");
+                assert_eq!(offset, 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

@@ -1,118 +1,122 @@
-# P1 性能改造证据（Rune 侧）
+# P1 性能改造证据（Rune 侧，含独立复核返工）
 
-- 分支：`rune-recon`；基线：`605c5f3`。
-- 范围：仅 `deliverables/rune-prototype/app/src/*.rs`、`app/README.md`、`README.md` 证据索引、`evidence/perf-p1/**`；未改 `host/**`、`test/**`、`mcp/**`，未改 `Cargo.toml`（无新依赖）。
-- 约束：构建/测试均显式 `--offline --target-dir D:\rune-target`；不接真实串口/SSH/硬件；不安装/重启/杀桌面明窗或宿主进程；不截图；临时运行目录位于 `D:\rune-p1-runtime` 并在取证后删除。
+- 分支：`rune-recon`；基线：`605c5f3`；P1 原实现：`1507618`；独立复核记录：`2414b00`（`REVIEW-p1.md` 未修改）。
+- 当前树：基于 `2414b00` 的返工提交（新 SHA 见 `git log -1` / `worker_done` 交付）。
+- 范围：仅 `deliverables/rune-prototype/app/src/*.rs`、`app/README.md`、`README.md` 证据索引、`evidence/perf-p1/**` 证据文本；未改 `host/**`、`test/**`、`mcp/**`，未改 `Cargo.toml`（无新依赖），未改 `REVIEW-p1.md`。
+- 约束：构建/测试均显式 `--offline --target-dir D:\rune-target`；不接真实串口/SSH/硬件；不安装/重启/杀桌面明窗或宿主进程；不截图；临时运行目录 `D:\rune-p1-rework-389b48` 取证后已删除。
+- 本文已按复核报告返工更新；**第 9 节**逐条对应 F1–F4 与 N1–N9 的处置与验证结果。
 
 ## 1. 设计摘要
 
-### 1.1 每会话独立有界队列 + 公平调度（`src/event_hub.rs`）
+### 1.1 每会话独立有界队列 + 公平调度 + 代次重置（`src/event_hub.rs`）
 
 - 取代基线共享 `sync_channel(256)` `host_rx` 与 `take_host_events` 每轮固定 64 条：
-  - `EventHub`（`event_hub.rs:201`）内部按 `session_key`（`event_hub.rs:213`）把日志订阅/状态/追加、SSH 终端帧、Pty 帧路由到**每会话独立 `SessionQueue`**；其余（Host 状态、会话列表、串口 RPC 回执、错误等）进入**控制队列**。
+  - `EventHub`（`event_hub.rs:210`）按 `session_key`（`event_hub.rs:222`）把日志订阅/状态/追加、SSH 终端帧、Pty 帧路由到**每会话独立 `SessionQueue`**；其余（Host 状态、会话列表、串口 RPC 回执、错误等）进入**控制队列**。
   - 单会话双上限：事件 `SESSION_QUEUE_MAX_EVENTS=256`、日志行 `SESSION_QUEUE_MAX_LINES=4096`；控制队列 `CONTROL_QUEUE_MAX_EVENTS=256`。
-  - 发布侧对同会话连续、同代次同连接的 `LogAppend` 做尾部合并，按 `SESSION_APPEND_COALESCE_LINES=256` 行分块（`event_hub.rs:282`）；单帧超过 `MAX_SNAPSHOT_LINES=2000` 的尾部保留、截断行数显式计入该会话 `dropped_lines`。
-  - 队列满时丢最旧事件并累计到该会话 `QueueDrops { dropped_events, dropped_lines }`；控制队列同样独立记账。
-  - `drain`（`event_hub.rs:395`）：控制队列先取至多 `control_events`；会话按轮转游标公平分配，每会话受 `per_session_events/lines` 与总预算 `max_total_*` 双重约束；单个大事件在空批时允许越过总行预算一次并留在下一轮，避免饿死；超出预算的积压留给下一轮，`has_remaining` 决定后续泵送时刻。
-  - 唤醒合并：`EventHub.wake()` 用 `wake_pending` 原子标记，洪泛发布只触发一次 UI 唤醒；`poll` 泵送前 `clear_wake`。
-- 显式缺口对用户可见：`State::apply_queue_drops`（`main.rs:478`）把累计值按 `max` 合并进 `host_queue_drops`、活动/缓冲 `LogStatus.queue_dropped_events/lines`，并标记 `STATUS/SIDEBAR/LOG/SPLIT/TOPBAR`；既有 `host_stream_banner_state` 显示「队列溢出 N 事件/M 行」并置 warn（测试 `per_session_overflow_is_accounted_and_visible_in_banner`）。
+  - 发布侧对同会话连续、同代次同连接的 `LogAppend` 做尾部合并，按 `SESSION_APPEND_COALESCE_LINES=256` 行分块；单帧超过 `MAX_SNAPSHOT_LINES=2000` 的尾部保留、截断行数显式计入该会话 `dropped_lines`。
+  - 队列满丢最旧事件并累计 `QueueDrops { dropped_events, dropped_lines }`；控制队列同样独立记账。
+  - **N1**：`publish` 收到 `Subscription{Some(id)}`、`Unsubscribed{id}` 时清空该会话旧事件和旧 drop 账本；`Subscription{None}` 清空全部会话队列与游标；UI 侧 `host_adapter` 同步移除 `host_queue_drops` 对应项并清除 SSH 旧溢出 note。
+  - **N2**：`drain`（`event_hub.rs:425`）结束后回收「无事件且无 drop 账本」的 `SessionQueue`，按旧索引换算并修正 `rr_cursor`；有未展示 drop 账本的会话保留。
+  - `drain` 控制队列先取至多 `control_events`；会话按轮转游标公平分配（单会话配额 + 总预算双约束）；空批允许单个大事件越过总行预算一次；`has_remaining` 决定后续泵送时刻。`QueueDepth` 已删除未使用的 `sessions_with_backlog`。
+- **F3 可见性**：`State::apply_queue_drops`（`main.rs:466`）把累计值按 `max` 合并进 `host_queue_drops`、活动/缓冲 `LogStatus.queue_dropped_events/lines`；控制队列溢出同样进入 `host_control_drops` 并触发 `display::host_stream_banner_state`（`display.rs:2314`）的「控制队列溢出 N 事件/M 行」；SSH 会话队列溢出即使没有日志 `host_subscriptions` 订阅，也通过 `host_queue_drops`/`host_status` 进入状态条，并由 `ssh::note_queue_overflow`（`ssh.rs:398`）写入 SSH 终端 note。`serial::recover_from_control_drops`（`serial.rs:316`）在控制队列溢出时复位可能丢失回执的 `serial.busy` 并显式报错重试。
 
-### 1.2 脏区域局部刷新
+### 1.2 脏区域局部刷新（实际边界如实记录）
 
-- `region` 位定义（`main.rs:590` 起）：`TOPBAR/SIDEBAR/LOG/SPLIT/TERMINAL/STATUS/SEND/OVERLAY/OBSERVE`；`State::mark_dirty`（`main.rs:441`）累加 `dirty_bits`/`pending_dirty` 并推进按区域 `region_rev`。
-- 事件投影只标记相关区域：例如 `LogAppend` 活动会话只标 `LOG|SPLIT|STATUS`，后台会话只推进该会话缓冲 `revision`（仅当该会话在分栏时标 `SPLIT`），不再递增活动 `log_revision`；`Pty` 只标 `TERMINAL|STATUS`；`SSH RPC`、串口 RPC、状态、会话列表各有对应位（`host_adapter.rs` `apply_host_event` / `apply_buffer_*`）。
-- `poll` 仅在 `pending_dirty`、定时器/交互变化或本区域数据版本变化时返回 `true`；动作/后台缓冲更新不再产生无条件 `changed`。
-- view 层按重区域 memo：
-  - `log_viewport`（`display.rs:3968`）按 `log_revision/可见行数/总行数/wrap/HEX/解析/时间/等级/选中/搜索/主题/滚动跟随等` 版本 memo，根 key 保持 `"log"`；行级已有 `log-row-{seq}` memo。
-  - `split_pane`（`display.rs:3009`）按副栏缓冲 `revision+1/行数/是否 SSH/主题` memo，不再每帧重建最多 120 行。
-  - `serial_vt_pane`（`display.rs:3780`）按 `VtSnapshot` 的 `revision/rows/cols/alternate/主题/vt 目标` memo。
-  - `ssh_terminal`（`display.rs:8425`）终端网格按 `generation/snapshot revision/rows/cols/主题` memo。
+- `region` 位仍定义 `TOPBAR/SIDEBAR/LOG/SPLIT/TERMINAL/STATUS/SEND/OVERLAY/OBSERVE`；`State::mark_dirty`（`main.rs:438`）只累积 `pending_dirty` 标签；`poll` 以 `pending_dirty`/数据版本/定时器决定是否提交一帧。**已删除**只写不读的 `dirty_bits` 与未接入 memo 的 `region_rev`，不再宣称它们驱动局部刷新。
+- 事件投影只标记相关区域：活动 `LogAppend` 标 `LOG|SPLIT|STATUS`，后台会话只推进该会话缓冲 `revision`（仅分栏时标 `SPLIT`），不递增活动 `log_revision`；`Pty` 标 `TERMINAL|STATUS`；SSH/串口 RPC、状态、会话列表各有对应位。
+- 当前**实际**按数据版本 memo 的区域：
+  - `log_viewport` 按 `log_revision/可见行数/总行数/wrap/HEX/解析/时间/等级/选中/搜索/主题/滚动跟随` 等版本 memo，根 key 保持 `"log"`；行级 `log-row-{seq}`。
+  - `split_pane` 按副栏缓冲 `revision+1/行数/是否 SSH/主题` memo。
+  - `serial_vt_pane` 按 `VtSnapshot` 的 `revision/generation/rows/cols/alternate/主题/vt 目标` memo。
+  - `ssh_terminal` 终端网格按 `generation/snapshot revision/generation/rows/cols/主题` memo。
+- **未完成边界（P2）**：侧栏/顶栏/状态栏仍随提交整树重建，未做区域级 memo；本文件与 `app/README.md` 均不再声称全部区域已 memo。
+- **N4**：`HostEvent::ProjectsList` 响应不再把 `host_projects_requested` 置 false；`poll` 仅在启动/重连/创建后发一次并 latch，发送失败才释放 latch；响应仅在列表变化（或对话框可见错误）时标脏。`ProjectCreated` 刷新请求成功即保持 latch，避免回环。修复后 fake Host 运行 `renders=29/240`（返工前 `183/240`）。
 
-### 1.3 VT 解析移出 UI 前台（`src/vt.rs`）
+### 1.3 后台 VT 解析移出 UI 前台（`src/vt.rs`）
 
-- `VtWorker`（`vt.rs:261`）懒启动每面板独立后台线程（`vt_worker_loop`，`vt.rs:492`），Drop 时发 shutdown 并 join；共享队列有界：命令数 `128`、字节数 `512 KiB`。
-- UI 不再持有 `vt100::Parser`：`serial::Panel`（`serial.rs:37`）与 `ssh::Panel`（`ssh.rs:59`）改为 `vt_worker: VtWorker + screen: Arc<VtSnapshot>`；快照是不可变 `VtSnapshot`，行按同样式单元格预分组为 `VtRun`（`snapshot_from_screen`，`vt.rs:129`），光标/反色/粗体/CJK 宽度在后台完成；`contents()` 保留测试/诊断语义。
-- 串口 raw 路径：`serial::receive` 只把原始 `Result<Json,String>` 交给 `send_serial_raw`（`vt.rs:392`）；worker 内完成 base64 解码、32 KiB/offset 校验、`lostBytes` 解析与 `parser.process`，产出 `SerialRawOutcome`；UI `serial::poll_worker`（`serial.rs:234`）按 `session/generation/offset` 校验后推进 offset/note/error，错误显式 `host_action_error` 并关闭 VT。
-- SSH 路径：`ssh::frame` 把 `Bytes` 交给 `send_bytes`（`vt.rs:384`）、屏幕重建交给 `screen_snapshot`、resize 交给 `resize`；后台按代次顺序执行，旧代次字节在 `Reset` 清队列/代次门控丢弃并计数；`ssh::poll_worker`（`ssh.rs:361`）只搬运新快照。
-- 不静默丢字节：`send_bytes/screen_snapshot/resize` 队列满时有界等待（条件变量背压）；等待超时/后台不可用时返回 `false`，调用方把状态置为显式错误/note（`terminal 解析队列不可用…`）并标记脏区域，而不是静默丢字节。单个命令大于字节上限时允许在空队列中通过，避免自我阻塞（队列总内存仍有界）。
-- 会话切换/重连：`serial::reset_vt`（`serial.rs:150`）与 `ssh::sync` 推进 generation，`VtWorker::reset` 清空旧命令/结果并插入 `Reset`；`serial::sync_draft` 切换 owner 时重置面板。
+- `VtWorker`（`vt.rs:267`）懒启动每面板独立后台线程（`vt_worker_loop`，`vt.rs:508`），Drop 时置 shutdown 并 join；共享队列有界：命令数 `128`、字节数 `512 KiB`。
+- UI 不再持有 `vt100::Parser`：`serial::Panel` 与 `ssh::Panel` 用 `vt_worker: VtWorker + screen: Arc<VtSnapshot>`；快照是不可变 `VtSnapshot`，行按同样式单元格预分组为 `VtRun`（`snapshot_from_screen`，`vt.rs:134`）；`hide_cursor` 只作为计算反色样式的局部变量，不再暴露为字段。
+- **F1 代次/快照**：`VtSnapshot` 含 `generation` 与全局单调 `revision`；`VtSnapshot::blank(generation, rows, cols)` 也通过全局原子取唯一 revision（不再用 0 当跨代次哨兵）。`VtWorker::reset` 同步清空旧队列/旧结果、更新 `inner.generation`，并以新 generation/新 revision 立即发布空快照；后台发布快照/结果前校验 `inner.generation == current_generation`，reset 期间旧批次的快照/结果被丢弃。`take_new_snapshot(seen_revision, expected_generation)` 只返回 `generation` 匹配且 `revision > seen_revision` 的快照；UI `serial::poll_worker` 仅在 `vt.is_some()` 且代次匹配时写回，SSH `poll_worker` 仅在 `ssh.id` 存在且代次匹配时写回，SSH `screen` 回放会先用当前代次新空白快照替换本地屏幕。
+- **F2 锁与投递**：`vt_worker_loop` 只在弹出批次/追加结果时短锁；`parser.process`、`snapshot_from_screen`（含大尺寸样式构建）全部在锁外执行，完成后再短锁发布。全部 UI 投递（`send_bytes`/`screen_snapshot`/`resize`/`send_serial_raw`）走 `try_push` 非阻塞：队列满/关闭立即返回 `false`，不等待、不静默丢字节；调用方显式置错误状态（SSH `connected=false` + note，可由 screen 快照恢复；串口 raw 进错误/重试）。`take_new_snapshot`/`take_outcomes` 使用 `try_lock`，后台解析/发布期间 UI poll 不会被锁阻塞。
+- 串口 raw 路径：`serial::receive` 只把原始 `Result<Json,String>` 交给 `send_serial_raw`，后台完成 base64 解码、32 KiB/offset 校验、`lostBytes` 解析与 `parser.process`，产出 `SerialRawOutcome`；worker 对重试窗口内重复 offset 页不二次解析；UI `serial::poll_worker` 按 `session/generation/offset` 校验后推进 offset/note/error，错误显式 `host_action_error` 并关闭 VT。
+- **F3 Raw 回执恢复**：`serial` 记录 `busy_since`；等待回执超过 `SERIAL_RAW_TIMEOUT_S=1.0s` 自动复位 `busy`、写显式 note/error 并立即重试；控制队列溢出增加时也触发 `recover_from_control_drops` 复位并重试；迟到/不匹配的 raw 回执不再误清当前 `busy`。
+- **F4 清理**：SSH 仍使用 `VtWorker::resize` 真实用户路径；基线 dead 的 `display::serial_tools` 与串口 `serial::resize`（含清 note 问题 N5）已整体删除；`VtCommand::Shutdown`、未读 `dropped_stale_commands`/`processed_commands`、`is_started`/`lock_shared`/`processed_commands_for_test`、快照 `hide_cursor` 字段均已删除。`LogEmitter` 薄包装已删除，`host_source` 直接调用 `EventSink::publish`。
 
-### 1.4 负载自适应合帧
+### 1.4 负载自适应合帧与到达率（N7）
 
-- `adaptive_limits`（`event_hub.rs:76`）按队列深度、行数、到达率、上一帧 apply 耗时给出 `Pressure::{Low,Medium,High}` 与 `DrainLimits`：
-  - Low：96 事件/1536 行总预算、每会话 16/512、合并 256、`refresh_interval=0`（即时）；
-  - Medium：同量级预算但合并 512、刷新间隔 `1/30s`；
-  - High：72 事件/1536 行总预算、每会话 12/384、合并 1024、刷新间隔 `50ms`。
-- `poll` 在未到 `next_pump_at` 且压力非 Low 时只做轻量闸门轮询（`gated_polls`），`wake_at(next_pump_at)` 延后；到达后继续推进积压（`adaptive_pacing_gates_backlog_and_bounds_work_per_pump`）。发布侧分块 + 取出侧自适应合并共同限制单事件大小/事件数，内存受双上限约束。
+- `adaptive_limits`（`event_hub.rs:77`）按队列深度、行数、到达率、上一帧 apply 耗时给出 `Pressure::{Low,Medium,High}` 与 `DrainLimits`（Low 96 事件/1536 行总预算、每会话 16/512、合并 256、即时；Medium 合并 512、30Hz；High 72 事件/1536 行、每会话 12/384、合并 1024、20Hz）。
+- `poll` 在未到 `next_pump_at` 且压力非 Low 时只做轻量闸门轮询，`wake_at(next_pump_at)` 延后。到达率时间窗下限由 `0.001s` 改为 `1/60s`，相邻帧 1 个事件不再被算成 1000/s 假尖峰（`adjacent_one_event_polls_do_not_spike_arrival_pressure`）。
 
 ### 1.5 隐藏/最小化暂停绘制、恢复同步
 
-- `App::on_visibility(window_visibility)` + `poll` 中 `Tx::window_visible()` 兜底同步；`State::set_window_visible`（`main.rs:456`）：
-  - 隐藏：`hide_count++`，清 `hidden_dirty`；`poll` 继续收事件、应用投影（含后台缓冲/VT worker 结果，`hidden_events_applied` 计数），但不提交绘制（`poll` 返回 `false`，`pending_dirty` 累积到 `hidden_dirty`）。
-  - 恢复：`show_count++`，把 `hidden_dirty | ALL` 标脏、`next_pump_at=0`，`tx.instant(); tx.request_poll()` 触发一次对齐当前缓冲/快照的全量重绘；`poll` 把 pending 并入 changed。
-  - 隐藏期间队列仍按同一有界策略运行；溢出通过 `apply_queue_drops` 进入 `host_status`，显示时横幅可见（`hidden_overflow_is_accounted_and_reported_after_show`）。
+- `App::on_visibility(window_visibility)` + `poll` 中 `Tx::window_visible()` 兜底同步；`State::set_window_visible`（`main.rs:444`）：
+  - 隐藏：清 `hidden_dirty`；`poll` 继续收事件/投影/解析但不提交绘制（返回 false，`pending_dirty` 累积到 `hidden_dirty`）。
+  - 恢复：`hidden_dirty | ALL` 标脏、`next_pump_at=0`，`tx.instant(); tx.request_poll()` 触发一次对齐重绘。
+  - 隐藏期间队列仍按同一有界策略运行；溢出通过 `apply_queue_drops` 进入状态并在显示后可见（`hidden_overflow_is_accounted_and_reported_after_show`）。
 
 ### 1.6 兼容性
 
-- 现有 UI 风格/交互/文本未改动；`streamSeq/streamLines/streamDroppedLines/dropped/gap_lines/queue_dropped_events/queue_dropped_lines` 字段语义沿用；Host 分段 gzip/raw 索引读取路径与协议解析未动（`host_source.rs` 仅做事件生产签名/唤醒调用替换与旧 emitter 删除）；`Cargo.toml` 无变更（`vt100`/`base64` 仍在后台 `vt.rs` 使用）。
+- 现有 UI 风格/交互/文本未改动；既有 stream/缺口字段语义沿用；Host 协议解析未改；`Cargo.toml` 无变更（`vt100`/`base64` 仍在后台 `vt.rs` 使用）。
 
-## 2. 新增入口
+## 2. 入口索引（当前树）
 
 | 入口 | 位置 | 说明 |
 |---|---|---|
-| `event_hub::EventHub` / `EventSink` | `src/event_hub.rs:201` / `:250` | 每会话+控制有界队列、发布合并、唤醒合并 |
-| `event_hub::session_key` | `src/event_hub.rs:213` | 事件归属路由 |
-| `event_hub::adaptive_limits` | `src/event_hub.rs:76` | 负载分档与预算/节流参数 |
-| `EventHub::drain` | `src/event_hub.rs:395` | 轮转公平批取 + 取出侧合帧 + 累计缺口 |
-| `vt::VtWorker` | `src/vt.rs:261` | 每面板后台 VT 线程/有界队列/背压/代次重置 |
-| `vt::snapshot_from_screen` | `src/vt.rs:129` | 后台把 `vt100::Screen` 转为预分组 run 的不可变快照 |
-| `vt_worker_loop` / `send_bytes` / `send_serial_raw` | `src/vt.rs:492` / `:384` / `:392` | 后台解析循环、SSH 字节/串口 raw 投递 |
-| `serial::poll_worker` / `serial::resize` | `src/serial.rs:234` / `:169` | UI 消费串口快照/结果、VT 尺寸切换 |
-| `ssh::poll_worker` | `src/ssh.rs:361` | UI 消费 SSH 快照 |
-| `State::mark_dirty` / `set_window_visible` / `apply_queue_drops` | `src/main.rs:441` / `:456` / `:478` | 区域脏标记、可见性切换、缺口记账 |
-| `window_visibility` 钩子 | `src/main.rs:1895` | 注册到 `App::on_visibility` |
-| `poll` | `src/main.rs:1899` | EventHub 泵送、自适应闸门、隐藏暂停、VT 结果消费 |
-| `display::log_viewport` / `split_pane` / `serial_vt_pane` / `ssh_terminal` memo | `src/display.rs:3968` / `:3009` / `:3780` / `:8425` | 局部重算边界 |
-| `SKYLIGHT_P1_METRICS` 指标日志 | `src/main.rs:2194` / `:2202` | 可选 stderr `P1_METRICS ...`（默认关闭，不参与渲染） |
+| `event_hub::EventHub` / `EventSink` | `src/event_hub.rs:210` / `:259` | 每会话+控制有界队列、发布合并、唤醒合并、代次重置 |
+| `event_hub::session_key` | `src/event_hub.rs:222` | 事件归属路由 |
+| `event_hub::adaptive_limits` | `src/event_hub.rs:77` | 负载分档与预算/节流参数 |
+| `EventHub::drain` | `src/event_hub.rs:425` | 轮转公平批取 + 取出侧合帧 + 累计缺口 + 空队列回收 |
+| `vt::VtWorker` | `src/vt.rs:267` | 每面板后台 VT 线程/有界队列/非阻塞投递/代次校验 |
+| `vt::snapshot_from_screen` | `src/vt.rs:134` | 锁外把 `vt100::Screen` 转成预分组 run 快照 |
+| `VtWorker::reset` / `try_push` / `take_new_snapshot` | `src/vt.rs:336` / `:403` / `:428` | 新代次空快照/非阻塞入队/短锁轮询 |
+| `vt_worker_loop` / `send_bytes` / `send_serial_raw` | `src/vt.rs:508` / `:380` / `:388` | 后台解析循环、SSH 字节/串口 raw 投递 |
+| `serial::poll_worker` / `recover_from_control_drops` | `src/serial.rs:227` / `:316` | UI 消费串口快照/结果、溢出复位重试 |
+| `ssh::poll_worker` / `note_queue_overflow` | `src/ssh.rs:378` / `:398` | UI 消费 SSH 快照、SSH 队列溢出 note |
+| `State::mark_dirty` / `set_window_visible` / `apply_queue_drops` | `src/main.rs:438` / `:444` / `:466` | 待刷新标签、可见性切换、缺口记账 |
+| `poll` / `log_p1_metrics` | `src/main.rs:1892` / `:2201` | EventHub 泵送、自适应闸门、隐藏暂停、VT 结果消费、指标 |
+| `display::host_stream_banner_state` | `src/display.rs:2314` | 日志/SSH/控制队列溢出与连接异常横幅 |
+| `display::log_viewport` / `split_pane` / `serial_vt_pane` / `ssh_terminal` memo | `src/display.rs` | 实际局部重算边界 |
+| `SKYLIGHT_P1_METRICS` | `src/main.rs:2201` | 可选 stderr `P1_METRICS ...`（默认关闭） |
 
-## 3. 删除/替换清单（基线 `605c5f3`）
+## 3. 删除/替换清单（基线 `605c5f3` + 返工清理）
 
-| 删除项 | 基线位置 | 替代 |
+| 删除/替换项 | 位置/原状 | 替代/结果 |
 |---|---|---|
-| `HOST_EVENT_QUEUE = 256` 共享通道 | `main.rs:463`, `host_adapter.rs:18` | `EventHub` 每会话/控制队列 |
-| `MAX_HOST_EVENTS_PER_POLL = 64` | `main.rs:464` | `adaptive_limits` 总/单会话预算 |
-| `take_host_events` 固定 64 切片 | `host_adapter.rs:837` | `EventHub::drain` 轮转批取 |
-| `State.host_rx: Option<Receiver<HostEvent>>` | `main.rs:355` | `State.host_hub: Option<Arc<EventHub>>` + `waker` |
-| `HostEvent::Pty(u64, Frame)`（无会话归属） | `host_source.rs` | `HostEvent::Pty(String, u64, Frame)` 按会话路由 |
-| `LogEmitter` 全局 `try_send` 丢事件累计 + `status_with_queue` 补发状态 | `host_source.rs:1503-1584` | `LogEmitter { sink: EventSink }` 统一发布；缺口由 `EventHub` 按会话记账，UI `apply_queue_drops` 合并 |
-| `send_main` 阻塞 `send`（控制/日志分离口径） | `host_source.rs` | 所有事件统一 `EventSink::publish`（非阻塞、显式记账） |
-| 生产线程各自 `(waker)()` 唤醒调用 | `host_source.rs` 全链路 | `EventHub::wake` 合并唤醒 |
-| `serial::Panel.parser: vt100::Parser` + 前台 base64/解析/校验 | `serial.rs:36`, `serial.rs:receive` | `vt_worker + screen: Arc<VtSnapshot>`，解码/解析在 `vt.rs` |
-| `ssh::Panel.parser: vt100::Parser` + 前台 `parser.process` | `ssh.rs:58`, `ssh.rs:frame` | `vt_worker + screen: Arc<VtSnapshot>` |
-| 旧单测：`poll_batch_limits_host_events`、`bounded_queue_counts_overflow_events_and_lines`、`queued_append_retains_bounded_tail_and_accounts_discarded_prefix`、`serial::tests::vt_chunks_and_alt` | `main.rs` / `host_source.rs` / `serial.rs` | 迁移到 `event_hub::tests::*`（9 项）、`vt::tests::*`（5 项）、`ssh::tests::stream_generation_and_ownership` 与 `main.rs` 新集成测试 |
-| 旧 `host_adapter` / `host_source` 注释与模块说明中的「有界队列批取」 | `app/README.md:216`, `host_adapter.rs:2` | 更新为 EventHub/脏区域说明 |
-| 无条件事件驱动 `tx.instant()` + `changed=true` 主路径 | 基线 `poll` 事件处理 | 仅保留 `set_window_visible(true)` 恢复显示时的一次 `tx.instant()`（`main.rs:469`） |
+| 共享 `sync_channel(256)` `host_rx`、固定 64 片 `take_host_events`、`HOST_EVENT_QUEUE`/`MAX_HOST_EVENTS_PER_POLL` | 基线 main/host_adapter | `EventHub` 每会话/控制队列 + `adaptive_limits` + `drain` |
+| `HostEvent::Pty(u64, Frame)` 无会话归属 | host_source | `HostEvent::Pty(String, u64, Frame)` 按会话路由 |
+| 旧全局队列溢出补发 `status_with_queue` 等 | host_source | `EventHub`/`apply_queue_drops` 按会话与控制队列记账；横幅/SSH note 可见 |
+| `LogEmitter` 薄包装（`send` 返回值曾被忽略） | host_source | 直接调用 `EventSink::publish`（返工已删除包装） |
+| 前台 `serial::Panel.parser` / `ssh::Panel.parser` 与 `parser.process` | serial/ssh | `vt_worker + screen: Arc<VtSnapshot>`，解析仅在 `vt.rs` 后台 |
+| `dirty_bits` / `region_rev` 未接入状态 | main.rs | 删除；仅保留 `pending_dirty` 标签与实际数据版 memo |
+| `VtCommand::Shutdown`、`dropped_stale_commands`、`processed_commands*`、`is_started`、`lock_shared`、快照 `hide_cursor` 字段 | vt.rs | 删除；`generation` 保留并用于快照发布/代次校验 |
+| `display::serial_tools` + 不可达 `serial::resize`（含清 note） | display/serial | 删除基线 dead UI 与死路径（N5 随之消除）；SSH `VtWorker::resize` 保留为真实用户路径 |
+| `QueueDepth.sessions_with_backlog` | event_hub.rs | 删除 |
+| 无条件事件驱动 `tx.instant()` + `changed=true` 主路径 | 基线 poll | 仅保留 `set_window_visible(true)` 的一次 `tx.instant()` |
+| `ProjectsList` 每帧重发/无条件标脏 | host_adapter/main | 单次请求 latch；列表变化才标脏（N4） |
+| 旧测试 `poll_batch_limits_host_events` 等 | 基线 | 迁移/扩充到 `event_hub`、`vt`、`serial`、`ssh`、`main` 新测试 |
 
-Grep 证明见 [`grep-proof.txt`](grep-proof.txt)：旧符号当前源码 0 命中；`vt100::Parser`/`parser.process` 仅存在于 `src/vt.rs` 后台 worker；`tx.instant()` 仅出现在 `main.rs:469` 恢复显示分支。剩余 `sync_channel` 仅为既有有界命令/RPC 通道（如 `HostCommand` 32、SSH/烧录/B6 控制队列），不承载 Host 事件总线。
+Grep 证明见 [`grep-proof.txt`](grep-proof.txt)：旧共享队列/64 切片/前台 parser/旧符号当前源码 0 命中；`vt100::Parser`/`parser.process` 仅 `vt.rs` 后台；`tx.instant()` 仅可见性恢复；F4 清理符号无代码残留。
 
 ## 4. 测试命令与结果
 
-### Rust（最终树，离线，target 在 D 盘）
+### Rust（当前最终树，离线，target 在 D 盘）
 
 ```text
 cd deliverables/rune-prototype/app
 cargo test --offline --target-dir D:\rune-target
-# test result: ok. 113 passed; 0 failed; 1 ignored
+# test result: ok. 134 passed; 0 failed; 1 ignored (既有 live Host 只读测试)
 cargo build --offline --target-dir D:\rune-target
-# Finished dev profile ...; exit 0（既有 warnings 52 条均为旧代码未使用项，无新增 P1 告警）
+# exit 0；rune-skylight-prototype 47 warnings（返工前 52）
+# 无 P1/返工新增 dead_code/unused 告警：vt.rs/event_hub.rs/serial_tools/serial::resize/LogEmitter 告警已随清理消失
 ```
 
-P1 直接相关单测 23 项全部通过，清单见 [`rust-test-summary.txt`](rust-test-summary.txt)，覆盖：
+P1/返工直接相关测试（完整清单见 [`rust-test-summary.txt`](rust-test-summary.txt)）覆盖：
 
-- `event_hub::tests::*`：会话隔离与轮转公平、洪泛不饿死安静会话、发布合帧/内存有界、按会话溢出记账、单帧超限截断记账、控制队列上限记账、单事件超总行预算不丢、自适应分档、取出侧自适应合并上限。
-- `vt::tests::*`：后台分块字节/样式 run、CJK 跨块、alt-screen/光标/应用光标键、reset 代次门控过时命令、串口 raw 后台解码/offset/lost/错误、空快照。
-- `ssh::tests::stream_generation_and_ownership`：SSH 代次过滤/屏幕快照/尺寸。
-- `tests::*`（`main.rs`）：EventHub 公平与背景缓冲不重绘活动日志、按会话溢出横幅可见、隐藏暂停/恢复对齐、隐藏溢出恢复后可见、自适应闸门与单轮预算、分栏只标 `SPLIT` 区域。
+- `event_hub::tests::*`（12 项）：隔离与轮转公平、洪泛不饿死、发布合并/内存有界、按会话溢出记账、单帧截断记账、控制队列上限、单事件超总行预算不丢、自适应分档、取出侧合并、Subscription 代次/Unsubscribed/None 清空旧队列与 drop、空队列回收与游标公平。
+- `vt::tests::*`（9 项）：分块字节/样式 run、CJK 跨块、alt-screen/光标/应用光标键、reset 代次门控旧字节、reset 期间旧代次不重发、串口 raw 解码/offset/lost/错误、重复 offset 不二次解析、非阻塞投递/队列满显式拒绝/poll 有界、大尺寸 400×1000 快照锁外构建、blank 唯一 revision/generation。
+- `serial::tests::*`（6 项）：发送编码、reset/开关/非激活 poll 不显示旧画面、sync_draft 切换新代次空白、raw 成功推进 offset 与错误显式停用、raw 超时复位 busy 重试、控制队列溢出复位 busy 重试。
+- `ssh::tests::*`（6 项）：代次过滤/所有权、reset/重连/screen 回放不显示旧内容、队列满显式错误与 screen 恢复、stale generation 快照拒绝、SSH 队列溢出 note 可见、错误码/脱敏。
+- `tests::*`（main.rs，含新增）：EventHub 公平与背景不重绘活动日志、按会话溢出横幅、隐藏暂停/恢复对齐、隐藏溢出恢复后可见、自适应闸门与单轮预算、分栏只标 SPLIT、控制队列溢出横幅+串口 busy 恢复、SSH 无日志订阅时溢出横幅/note、UI drop 映射代次/退订清理、ProjectsList 单次请求与无变化不脏、相邻帧 1 事件无到达率尖峰、主机路径既有测试。
 
 ### JS 护栏
 
@@ -121,59 +125,83 @@ node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.
 # tests 37 / pass 37 / fail 0
 ```
 
-（结果见 [`js-guard-summary.txt`](js-guard-summary.txt)。）
+（原始输出见 [`js-guard-summary.txt`](js-guard-summary.txt)。）
 
 ## 5. 运行时路径与回归数据（隔离、非截图）
 
-### 5.1 隔离 fake Host + 真实 debug 可执行文件 headless
+### 5.1 隔离 fake Host + 真实 debug 可执行文件 headless（N4 修复后复跑）
 
-- 启动既有 `scripts/b2-fake-host.mjs`（Windows Node；隔离 home `D:\rune-p1-runtime\host-home`，实例 `p1`；仅本机 loopback，不接串口/SSH）。
-- 运行 `D:\rune-target\debug\rune-skylight-prototype.exe`（**Host 正式入口路径**：`SKYLIGHT_SOURCE=host` + `SKYLIGHT_HOME` + `SKYLIGHT_INSTANCE`，无 `--scene`），headless 离屏 `--frames 240 --size 1280x820 --scale 1 --trace ...`，`SKYLIGHT_P1_METRICS=1` 输出指标。
-- 退出码 0；240 帧；stderr 原始记录见 [`runtime-host-headless.log`](runtime-host-headless.log)：
+- 环境：2026-12-22 在本机 `D:\rune-p1-rework-389b48` 独立临时目录；Windows Node `C:\Program Files\nodejs\node.exe` 启动既有 `scripts/b2-fake-host.mjs --home D:\rune-p1-rework-389b48\host-home --instance rework`（仅 loopback，不接串口/SSH/硬件；fake PID 9904 取证后按精确 PID 停止，未碰桌面宿主）。
+- 运行：`D:\rune-target\debug\rune-skylight-prototype.exe`，环境 `SKYLIGHT_SOURCE=host`、`SKYLIGHT_HOME=D:\rune-p1-rework-389b48\host-home`、`SKYLIGHT_INSTANCE=rework`、`SKYLIGHT_P1_METRICS=1`（Windows 子进程经 PowerShell 环境继承设置），参数 `--frames 240 --size 1280x820 --scale 1 --trace D:\rune-p1-rework-389b48\trace-host.json`。
+- 退出码 0；stderr 原始记录见 [`runtime-host-headless.log`](runtime-host-headless.log)：
 
-| 指标 | 首次采样 | 末次采样 | 说明 |
-|---|---:|---:|---|
-| `drains` | 1 | 184 | 泵送持续运行，fake Host snapshot + 400ms tick 事件均经 EventHub 进入 |
-| `events` / `lines` | 14 / 67 | 248 / 117 | 首轮含 A/B snapshot，后续 tick 追加 |
-| `backlog_max` (events/lines) | 14/67 | 14/67 | 低负载，无积压 |
-| `pressure` | Low | Low | 低负载不额外闸门 |
-| `apply_ms` | 0.305 | 0.033 | 首次含 snapshot 应用；后续 0.015–0.033 |
-| `renders` | 0 | 183 | 仅在事件让视图变脏时提交重绘（240 帧中非每帧） |
-| `queue_drops` (events/lines) | 0/0 | 0/0 | 无溢出，正常数据未丢 |
-| `gated_polls` | 0 | 0 | 低负载无节流 |
+| 指标 | 首次采样 (now=0) | now=1.017 | now=2.033 | 末次采样 (now=3.050) | 说明 |
+|---|---:|---:|---:|---:|---|
+| `drains` | 1 | 62 | 123 | 184 | 空闲帧仍按定时器轻量泵送 |
+| `events` / `lines` | 17 / 45 | 34 / 64 | 48 / 78 | 61 / 91 | fake Host snapshot + 400ms tick |
+| `drained_last` / `lines_last` | 17 / 45 | 0 / 0 | 0 / 0 | 0 / 0 | 空闲轮无事件不标脏 |
+| `backlog_max` | 17/45 | 17/45 | 17/45 | 17/45 | 低负载无积压 |
+| `backlog_last` | 17 | 0 | 0 | 0 | 当轮清空 |
+| `pressure` / `gated_polls` | Low / 0 | Low / 0 | Low / 0 | Low / 0 | 无节流 |
+| `apply_ms` | 0.283 | 0.013 | 0.016 | 0.013 | 首次含 snapshot |
+| `renders` | 0 | 11 | 20 | 29 | **240 帧仅 29 次重绘**（修复 ProjectsList 回环前为 183/240） |
+| `queue_drops` | 0/0 | 0/0 | 0/0 | 0/0 | 无溢出 |
+| `arrival_s` | 0.0 | 10.3 | 26.4 | 7.7 | 1/60s 下限后的平滑到达率，未出现邻帧假尖峰 |
 
-- 采用 fake Host 以保持「不接真实硬件、不碰桌面宿主」边界；运行结束后按精确 PID 停止 fake Host 并清理 `D:\rune-p1-runtime`。
+- N4 验证：修复前旧日志同一 fake Host 路径 `renders=183/240`（几乎每帧）；修复后 `renders=29/240`，且空闲轮 `drained_last=0`、无 ProjectsList 重复控制事件。
+- 当前 debug 首帧日志含 Rune 框架告警 `poll blocked 1069 ms (CPU 19 ms) on the main thread... (debug builds only)`；对照静态场景也有同类告警（见下），属本次环境 debug 首帧 GPU 初始化/驱动等待的框架提示，已原样保留在日志中（未用 `RUNE_PERF_WARN=0` 掩盖）；不是 P1 事件循环持续阻塞。
 
-### 5.2 静态场景 headless（验证空闲不重绘）
+### 5.2 静态场景 headless（空闲不重绘）
 
-- `--scene log-2000 --frames 60 --size 1280x820 --scale 1`（无 Host 事件）；退出码 0；`P1_METRICS` 两次采样均 `renders=0`、`drains=0`、`events=0`、`queue_drops=0/0`（[`runtime-static-headless.log`](runtime-static-headless.log)）。说明无变化时 `poll` 不再无条件要求重绘。
+- `SKYLIGHT_P1_METRICS=1` 运行 `--scene log-2000 --frames 60 --size 1280x820 --scale 1 --trace D:\rune-p1-rework-389b48\trace-static.json`；退出码 0；[`runtime-static-headless.log`](runtime-static-headless.log)：两次采样均 `renders=0`、`drains=0`、`events=0`、`queue_drops=0/0`、`pressure=Low`。日志同样保留一条 debug 首帧 `poll blocked 1079 ms (CPU 16 ms)` 框架告警（首帧 GPU 初始化等待，CPU 16ms；非持续空闲轮询）。
 
 ### 5.3 度量边界
 
 - 以上为 **debug/headless 离屏** 运行（Rune 虚拟时钟），不是真实窗口帧间隔，也不作为 CPU/帧耗时提升的度量；`--frames` 强制离屏绘制，CPU/帧耗时不具代表性。本证据仅用于验证**运行时路径、事件批取、局部重绘与缺口统计路径**不崩溃且按预期计数。
-- 真实窗口/最小化由 OS 驱动的可见性事件未在本轮 UI 运行中触发；隐藏/恢复行为由单元测试通过 `window_visibility`/`Tx.window_hidden` 与 `poll` 状态机验证。
+- 真实 Windows 最小化/遮挡的 OS 可见性回调、真实串口/SSH、真实 release 性能收益未在本次运行中验证（详见第 6 节）。
 
 ## 6. 模拟/真实、已测/未测边界
 
 | 范围 | 已测（模拟/单测/隔离 headless） | 未测/边界 |
 |---|---|---|
-| Host 事件总线/公平/预算/溢出 | `event_hub` + `main` 集成单测；fake Host headless 实跑低负载路径 | 真实多会话洪泛/极端到达率下的真实 Host 长稳压测未做；溢出测试注入模拟事件 |
-| 自适应合帧/降频 | 单测验证 High 档闸门、单轮预算、合并块拆分与高负载合并 | 真实 release 窗口高负载帧率/延迟收益未测量；`refresh_interval` 为 50ms 档 |
-| 局部刷新 | 单测验证背景缓冲不推进活动 `log_revision`、分栏 `SPLIT` 区域版本独立、无事件静态 `renders=0`；headless 无 memo 根 key 警告 | 未做真实滚动/选择/悬浮交互的像素级或帧耗时对比（按规则不截图）；侧栏/顶栏仍整树重建（备忘在 P2） |
-| 后台 VT | `vt` 单测覆盖分块字节、CJK、alt-screen、代次重置、串口 raw 解码/offset/lost/错误；`ssh` 单测代次/快照 | 真实串口 raw RPC/真实 SSH PTY 未接；超过 5s 队列拥堵的显式报错路径仅有代码路径，无长稳压力注入；VT 队列背压可能短暂阻塞调用线程（有 5s 上限并显式失败） |
-| 隐藏/最小化 | 单测覆盖隐藏继续应用事件、不返回重绘、恢复 `instant+request_poll` 对齐、隐藏溢出恢复后横幅可见 | 未在真实 Windows 最小化/遮挡事件下采集 OS 可见性回调时序；未调用真实桌面窗口脚本 |
-| 兼容性/回归 | 既有 113 项 Rust 测试（含协议投影/只读守卫/overflow/历史观察等）与 JS 37 项护栏全过；Host 分段 gzip/raw 索引读取源码未改 | 真实 Host 多进程拉起/嵌入式宿主生命周期未在本轮运行（按任务不安装/不重启/不杀宿主）；未做 release 性能复测 |
+| Host 事件总线/公平/预算/溢出 | `event_hub` + `main` 集成单测；fake Host headless 低负载实跑；控制队列/SSH 溢出单测 | 真实多会话洪泛与极端到达率长稳压测未做；溢出/重启用注入事件验证 |
+| N1/N2 代次清理/队列回收 | `event_hub` 代次重置/回收/游标公平测试；`main` UI drop 映射清理测试 | 真实 Host 重连长链路未单独实跑 |
+| N4 ProjectsList 回环 | `projects_list_requests_once...` 单测；fake Host 复跑 `renders=29/240` | fake Host 仅两个 serial 会话，未覆盖项目创建对话框交互实跑 |
+| N7 到达率尖峰 | `adjacent_one_event_polls_do_not_spike_arrival_pressure` 单测 | 隐藏窗口下真实 OS 回调时序未实测 |
+| 局部刷新 | 单测验证后台缓冲不推进活动日志版本、分栏 SPLIT 标签、静态 `renders=0`；headless 无 memo 根 key 警告 | 未做真实滚动/选择/悬浮的像素或帧耗时对比（按规则不截图）；侧栏/顶栏/状态栏未 memo（P2） |
+| 后台 VT | `vt` 单测覆盖锁外解析、非阻塞入队/队列满显式拒绝、大尺寸 400×1000 快照、代次重置、raw 解码/offset/lost/错误/重复页；`ssh`/`serial` 代次与错误恢复单测 | 真实串口 raw RPC/真实 SSH PTY 未接；未做持续数秒高频 PTY 压力实跑；测试用 cfg(test) 延迟钩子确定性验证锁外/背压 |
+| F3 溢出可见性/Raw 恢复 | 控制队列溢出横幅+串口 busy 复位测试、SSH 无订阅溢出横幅/note 测试、Raw 超时/控制溢出重试测试 | 真实 Host 控制通道丢失/重放未实跑 |
+| 隐藏/最小化 | 单测覆盖隐藏继续应用事件、不返回重绘、恢复 `instant+request_poll` 对齐、隐藏溢出恢复后可见 | 未在真实 Windows 最小化/整窗遮挡 OS 回调下采集时序；未调用真实桌面窗口脚本 |
+| 兼容性/回归 | Rust 134 项（1 ignored 既有 live Host）与 JS 37 项全过；Host 分段 gzip/raw 索引读取源码未改 | 与 Host P0 合并后的联合运行、真实 Host 多进程拉起/生命周期未本轮验证 |
 
 ## 7. 剩余风险与 P2 建议
 
-1. **每会话溢出计数为累计值**：同 session id 重新订阅后 `host_queue_drops`/`EventHub SessionQueue.drops` 不按代次重置，可能在新订阅上仍显示历史累计溢出；P2 可在 `Subscription` 新代次时按会话重置（需与缓冲状态同步），并继续保留上一代用户在缓冲区中的历史证据口径确认。
-2. **VT 背压位置**：当前 SSH 字节/屏幕命令从 UI `apply_host_event` 投递，队列满时 UI 线程有界等待（5s 超时后显式报错）。P2 可改为 Host 生产线程直接投递到对应 worker（或 UI 侧非阻塞双缓冲 + 显式重同步），把背压从 UI 线程移走。
-3. **局部重建边界**：日志视口/分栏/串口 VT/SSH 网格已 memo；侧栏 `host_tree`、顶栏、状态栏仍随每次提交构建（元素量小），P2 可按 `region_rev[SIDEBAR/TOPBAR/STATUS]` 与必要交互/主题状态包 memo，并做真实交互树/性能复测。
-4. **真实环境压测与观测**：P2 在隔离 fake Host 上增加高到达率洪泛与隐藏/恢复场景的 release 采样（复用 `perf-p4.ps1` 口径，不截图），对 `P1_METRICS` 指标做基线对比；补充真实 Windows 可见性回调日志。
-5. **串口 raw 轮询间隔**：仍保持 150ms 轮询节奏与现有 `byteOffset` 语义；若 Host 侧支持推送可减少空轮询（属 Host/P2 协同项）。
+1. **局部重建边界（N3/P2）**：日志视口/分栏/串口 VT/SSH 网格已 memo；侧栏、顶栏、状态栏仍随每次提交构建（元素量小），P2 可再做区域 memo 并做真实交互树/性能复测。
+2. **真实环境压测与观测（N9）**：真实 Windows 最小化/遮挡 OS 可见性回调、真实串口/SSH、release 性能收益、与 Host P0 合并后的联合运行均未在本次验证；P2 建议在隔离 fake Host 上补高到达率长稳与 release 采样，并保持不截图。
+3. **VT 压力边界**：UI 投递已非阻塞且队列满显式错误；但真实 Host 高频 PTY 长稳下的重同步策略（例如自动请求 screen 快照而非等待用户/重连）可在后续 Host/P2 协同中完善；本次以显式 `connected=false` + note + screen 快照恢复测试覆盖。
+4. **串口 raw 轮询**：仍保持 150ms 轮询节奏与 `byteOffset` 语义；若 Host 侧支持推送可减少空轮询（属 Host/P2 协同项）。
+5. **debug 首帧框架告警**：当前环境 debug 首帧 GPU 初始化产生一条 `poll blocked` 框架提示（CPU 16–19ms），已在证据日志保留；不代表 release/持续帧表现，需在 release/真实窗口复测时对照。
 
 ## 8. 文件索引
 
 - 实现：`deliverables/rune-prototype/app/src/event_hub.rs`、`vt.rs`、`main.rs`、`host_source.rs`、`host_adapter.rs`、`serial.rs`、`ssh.rs`、`display.rs`。
 - 文档：`deliverables/rune-prototype/app/README.md`（P1 模块/说明）、`deliverables/rune-prototype/README.md`（证据索引）。
-- 证据：`runtime-host-headless.log`、`runtime-static-headless.log`、`rust-test-summary.txt`、`js-guard-summary.txt`、`grep-proof.txt`、本文件。
+- 证据：`runtime-host-headless.log`、`runtime-static-headless.log`、`rust-test-summary.txt`、`js-guard-summary.txt`、`grep-proof.txt`、`REVIEW-p1.md`（只读复核记录，未改）、本文件。
+
+## 9. 复核返工处置（F1–F4 / N1–N9）
+
+| 项 | 处置 | 验证/证据 |
+|---|---|---|
+| **F1** VT reset 旧快照/跨代泄漏 | `VtSnapshot` 增加 `generation`；全局唯一 revision（blank 也取新 revision，不再 rev0 哨兵）；`reset` 同步发布新 generation/revision 空快照并清队列/结果；worker 发布前校验 generation，reset 期间旧批次丢弃；`take_new_snapshot(seen_rev, expected_gen)` 要求代次匹配且 revision 更新；串口/SSH `poll_worker` 仅在激活且代次匹配时写回；SSH screen 回放先置新代次空白；串口 inactive 不写回 | `vt::tests::reset_message_and_generation_gate_drop_stale_bytes`、`reset_during_background_parse_never_republishes_old_generation`、`blank_snapshot...`；`ssh::tests::reset_reconnect_and_screen_replay_never_show_old_content`、`poll_worker_ignores_stale_generation_snapshot`；`serial::tests::reset_switch_and_inactive_poll_never_show_stale_screen`、`sync_draft_switch_starts_new_generation_blank` |
+| **F2** VT 持锁 + UI 5s 阻塞 | worker 仅取批/发布短锁，`parser.process`/`snapshot_from_screen` 锁外；`try_push` 非阻塞，队列满/关闭返回 false，SSH 置 `connected=false`+note 可被 screen 快照恢复，串口置显式错误；`take_new_snapshot`/`take_outcomes` 用 `try_lock`；无 `push_blocking`/5s 等待 | `vt::tests::ui_poll_and_enqueue_never_wait_for_background_parse_and_queue_rejects_explicitly`、`large_surface_snapshot_is_built_off_lock_so_poll_stays_bounded`；`ssh::tests::queue_overflow_sets_explicit_error_and_screen_recovers` |
+| **F3** 控制/SSH 溢出不可见 + Raw 卡死 | 控制队列累计进入 `host_stream_banner_state`（「控制队列溢出 N 事件/M 行」）并触发串口 recovery；SSH 会话溢出不依赖 `host_subscriptions`，由 `host_queue_drops`/`host_status` 进横幅 + `ssh::note_queue_overflow` 写 SSH note；`serial.busy` 加 1s 超时 watchdog + 控制溢出 recovery，迟到回执不误清 busy，重复 raw 页不二次解析；SSH 队列满显式错误并支持 screen 恢复 | `tests::control_overflow_is_visible_and_recovers_serial_busy`、`tests::ssh_overflow_is_visible_without_log_subscription`、`tests::per_session_overflow_is_accounted_and_visible_in_banner`；`serial::tests::raw_timeout_resets_busy_and_retries_with_visible_error`、`control_queue_overflow_resets_busy_and_retries`；`ssh::tests::queue_overflow_sets_explicit_error_and_screen_recovers`、`note_queue_overflow_is_visible_for_active_ssh` |
+| **F4** 死状态/死代码/文档失真 | 删除 `dirty_bits`、`region_rev`、未用 `QueueDepth.sessions_with_backlog`；删除 `VtCommand::Shutdown`、未读计数、`is_started`/`lock_shared`/`processed_commands_for_test`、快照 `hide_cursor` 字段（generation 保留并实际用于发布/查询校验）；删除 `display::serial_tools` 与 `serial::resize`；删除 `LogEmitter` 直接 `EventSink::publish`；更新 `app/README.md` 行数/测试数/实际 memo 边界与 `evidence/perf-p1` 全部旧声明 | `cargo build` 47 warnings（前 52）无 P1 新增 dead_code/unused；`grep-proof.txt` 无 F4 代码残留；`app/README.md` 模块行数/验证更新；`tests::split_session_changes_are_marked_only_for_split_region` 改为验证 `pending_dirty` 标签；`rust-test-summary.txt` |
+| **N1** 溢出计数按订阅代次重置 | EventHub `Subscription{Some}`/`Unsubscribed`/`Subscription{None}` 清旧队列与 drop；UI `host_adapter` 移除 `host_queue_drops` id/全清并清 SSH 旧溢出 note | `event_hub::tests::subscription_generation_reset_and_unsubscribe_clear_old_queue_and_drops`、`subscription_none_clears_all_session_queues_and_drops`；`tests::ui_drop_map_clears_on_subscription_generation_and_unsubscribe` |
+| **N2** 空 SessionQueue 回收 | `drain` 后移除非空/有 drop 之外的会话；按旧游标换算保留队列游标，不破坏公平轮转 | `event_hub::tests::empty_session_queues_are_reclaimed_and_rr_cursor_stays_fair` |
+| **N3** 侧栏/顶栏/状态栏未 memo | 如实记录边界：只有日志/分栏/串口 VT/SSH 网格按版本 memo；侧栏/顶栏/状态栏整树重建留 P2；删除误导性 `region_rev` 声明 | 见本文 §1.2、§6、§7；`app/README.md` 同步 |
+| **N4** ProjectsList 回环污染 | 请求 latch 仅启动/重连/创建后发一次；响应不再清 latch，仅在列表变化/对话框错误时标脏；ProjectCreated 刷新成功保持 latch | `tests::projects_list_requests_once_and_same_response_does_not_mark_dirty`；复跑指标 `renders=29/240`（返工前 183/240） |
+| **N5** serial resize 清 note | `serial::resize` 与唯一 dead 调用 `serial_tools` 已删除，清 note 路径不存在；SSH resize 失败仅置 note 不清归档缺失 | `grep-proof.txt` 无 `serial::resize`/`serial_tools`；见 §3 删除清单 |
+| **N6** `poll_worker` 非激活覆盖 screen | 并入 F1：串口 `poll_worker` 仅在 `vt.is_some()` 且代次匹配时写回；非激活快照被忽略 | `serial::tests::reset_switch_and_inactive_poll_never_show_stale_screen` |
+| **N7** 到达率短窗口尖峰 | `elapsed.max(1.0/60.0)`；避免邻帧 1 事件变 1000/s | `tests::adjacent_one_event_polls_do_not_spike_arrival_pressure` |
+| **N8** 测试缺口 | 补 F1/F2/F3、raw offset/error/timeout、控制/SSH 可见性、N1/N2/N4/N7 以及 1000 列大尺寸/队列满显式失败测试 | 见 §4 与 §9 各行测试名；134 passed |
+| **N9** 未验证边界 | 如实保留：真实 Windows 最小化/遮挡 OS 回调、真实串口/SSH/硬件、release 性能收益、与 Host P0 合并后联合运行均未实测；见 §6、§7 | 本文件 §6/§7；`rust-test-summary.txt`/`runtime-*.log` 仅 debug/离屏/模拟 |

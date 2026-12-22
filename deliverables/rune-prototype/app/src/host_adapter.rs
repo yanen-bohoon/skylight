@@ -448,6 +448,7 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
         }
     }
     s.host_buffers.retain(|id, _| ids.contains(id));
+    s.host_queue_drops.retain(|id, _| ids.contains(id));
     s.observe_reading.retain(|id, _| ids.contains(id));
     s.host_action_error = None;
 
@@ -683,6 +684,9 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             s.host_version = version;
             if running {
                 s.host_error = None;
+            } else {
+                // 重连后重新拉取项目注册表（就绪时 poll 只发一次并 latch）。
+                s.host_projects_requested = false;
             }
             s.mark_dirty(region::TOPBAR | region::SIDEBAR | region::STATUS);
         }
@@ -699,6 +703,13 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     return;
                 }
                 s.host_subscriptions.insert(id.clone(), generation);
+                // N1：新订阅代次清空旧溢出账本，避免旧计数污染新代次状态条。
+                s.host_queue_drops.remove(&id);
+                if s.ssh.id.as_deref() == Some(id.as_str())
+                    && s.ssh.note.starts_with("终端队列溢出")
+                {
+                    s.ssh.note.clear();
+                }
                 if s.host_selected.as_deref() == Some(id.as_str()) {
                     clear_host_log(s);
                 } else {
@@ -712,6 +723,8 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             None => {
                 s.host_subscriptions.clear();
                 s.host_buffers.clear();
+                s.host_queue_drops.clear();
+                s.host_projects_requested = false;
                 clear_host_log(s);
                 let active_present = s
                     .host_selected
@@ -728,6 +741,12 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         HostEvent::Unsubscribed { session_id } => {
             s.host_subscriptions.remove(&session_id);
             s.host_buffers.remove(&session_id);
+            s.host_queue_drops.remove(&session_id);
+            if s.ssh.id.as_deref() == Some(session_id.as_str())
+                && s.ssh.note.starts_with("终端队列溢出")
+            {
+                s.ssh.note.clear();
+            }
             s.host_tabs.retain(|id| id != &session_id);
             if s.host_split.as_deref() == Some(session_id.as_str()) {
                 s.host_split = None;
@@ -836,9 +855,17 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             if request_id != s.projects_seq {
                 return;
             }
-            s.host_projects_requested = false;
+            // N4：响应后保持 host_projects_requested latch，不立即重发 ProjectsList。
+            // 只有列表实际变化（或对话框可见错误）时才标记脏，避免每帧空重绘污染指标。
             match outcome {
-                Ok(projects) => s.host_projects = projects,
+                Ok(projects) => {
+                    if projects != s.host_projects {
+                        s.host_projects = projects;
+                        s.mark_dirty(
+                            region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR,
+                        );
+                    }
+                }
                 Err(failure) => {
                     if s.project_dialog.open {
                         s.project_dialog.error = Some(if failure.message.is_empty() {
@@ -846,10 +873,12 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                         } else {
                             format!("{}（{}）", failure.message, failure.code)
                         });
+                        s.mark_dirty(
+                            region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR,
+                        );
                     }
                 }
             }
-            s.mark_dirty(region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR);
         }
         HostEvent::ProjectCreated { request_id, outcome } => {
             match outcome {
@@ -858,11 +887,16 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                         s.host_projects.push(project);
                     }
                     s.project_dialog.close();
-                    s.host_projects_requested = false;
-                    s.projects_seq += 1;
-                    let request_id = s.projects_seq;
-                    if let Some(tx) = &s.host_cmd {
-                        let _ = tx.try_send(HostCommand::ProjectsList { request_id });
+                    let request_id = s.projects_seq + 1;
+                    let sent = s.host_cmd.as_ref().is_some_and(|tx| {
+                        tx.try_send(HostCommand::ProjectsList { request_id }).is_ok()
+                    });
+                    if sent {
+                        s.projects_seq = request_id;
+                        s.host_projects_requested = true;
+                    } else {
+                        // 发送失败则由 poll 下一帧重试；成功则保持 latch，避免重复请求。
+                        s.host_projects_requested = false;
                     }
                 }
                 Err(failure) => {
@@ -889,6 +923,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             // 成功由 shutdown_poll 自动关窗；这里不再切 P12。
             s.host_stopped = true;
             s.host_running = false;
+            s.host_projects_requested = false;
             s.shutdown_stopped_reason = reason;
             s.mark_dirty(region::OVERLAY | region::TOPBAR | region::SIDEBAR | region::STATUS);
         }
@@ -901,6 +936,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         HostEvent::Error(message) => {
             s.host_error = Some(message);
             s.host_running = false;
+            s.host_projects_requested = false;
             s.mark_dirty(region::TOPBAR | region::SIDEBAR | region::STATUS | region::OVERLAY);
         }
     }

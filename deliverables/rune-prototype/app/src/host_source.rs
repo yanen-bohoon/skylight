@@ -1500,25 +1500,10 @@ impl StreamTracker {
     }
 }
 
-struct LogEmitter {
-    sink: EventSink,
-}
-
-impl LogEmitter {
-    fn new(sink: EventSink) -> Self {
-        Self { sink }
-    }
-
-    /// 发布日志事件；单帧行数截断与队列溢出由 EventHub 按会话统一记账。
-    fn send(&mut self, event: HostEvent) -> bool {
-        self.sink.publish(event)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_status_if_changed(
     tracker: &StreamTracker,
-    emitter: &mut LogEmitter,
+    sink: &EventSink,
     last_sent: &mut Option<LogStatus>,
     session_id: &str,
     generation: u64,
@@ -1528,7 +1513,7 @@ fn emit_status_if_changed(
     if last_sent.as_ref() == Some(&status) {
         return false;
     }
-    let sent = emitter.send(HostEvent::LogState {
+    let sent = sink.publish(HostEvent::LogState {
         session_id: session_id.to_string(),
         generation,
         connection,
@@ -1552,7 +1537,6 @@ fn start_log(
 ) {
     thread::spawn(move || {
         let mut tracker = StreamTracker::new(MAX_SNAPSHOT_LINES);
-        let mut emitter = LogEmitter::new(tx);
         let mut last_status: Option<LogStatus> = None;
         let mut connection = 0u64;
         loop {
@@ -1574,7 +1558,7 @@ fn start_log(
                     tracker.mark_reconnecting(format!("连接失败: {error}"));
                     emit_status_if_changed(
                         &tracker,
-                        &mut emitter,
+                        &tx,
                         &mut last_status,
                         &session_id,
                         generation,
@@ -1587,7 +1571,7 @@ fn start_log(
             tracker.mark_connecting();
             emit_status_if_changed(
                 &tracker,
-                &mut emitter,
+                &tx,
                 &mut last_status,
                 &session_id,
                 generation,
@@ -1608,7 +1592,7 @@ fn start_log(
                                 tracker.note_malformed();
                                 emit_status_if_changed(
                                     &tracker,
-                                    &mut emitter,
+                                    &tx,
                                     &mut last_status,
                                     &session_id,
                                     generation,
@@ -1621,7 +1605,7 @@ fn start_log(
                         if result.status_changed || result.snapshot.is_some() {
                             emit_status_if_changed(
                                 &tracker,
-                                &mut emitter,
+                                &tx,
                                 &mut last_status,
                                 &session_id,
                                 generation,
@@ -1629,7 +1613,7 @@ fn start_log(
                             );
                         }
                         if let Some(lines) = result.snapshot {
-                            emitter.send(HostEvent::LogReset {
+                            tx.publish(HostEvent::LogReset {
                                 session_id: session_id.clone(),
                                 generation,
                                 connection,
@@ -1637,7 +1621,7 @@ fn start_log(
                             });
                         }
                         if !result.append.is_empty() {
-                            emitter.send(HostEvent::LogAppend {
+                            tx.publish(HostEvent::LogAppend {
                                 session_id: session_id.clone(),
                                 generation,
                                 connection,
@@ -1652,7 +1636,7 @@ fn start_log(
                         tracker.mark_reconnecting("日志流已关闭".to_string());
                         emit_status_if_changed(
                             &tracker,
-                            &mut emitter,
+                            &tx,
                             &mut last_status,
                             &session_id,
                             generation,
@@ -1668,7 +1652,7 @@ fn start_log(
                         tracker.mark_reconnecting(format!("读取失败: {error}"));
                         emit_status_if_changed(
                             &tracker,
-                            &mut emitter,
+                            &tx,
                             &mut last_status,
                             &session_id,
                             generation,

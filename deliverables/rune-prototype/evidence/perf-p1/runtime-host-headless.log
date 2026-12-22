@@ -1,10 +1,11 @@
 rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU a window would get (it drives the primary display)
-P1_METRICS now=0.000 drains=1 events=14 lines=67 drained_last=14 lines_last=67 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/67 backlog_last=14 apply_ms=0.305 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=47 renders=0 queue_drops=0/0
-P1_METRICS now=0.017 drains=2 events=18 lines=69 drained_last=4 lines_last=2 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/67 backlog_last=4 apply_ms=0.043 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=47 renders=1 queue_drops=0/0
-P1_METRICS now=1.017 drains=62 events=93 lines=84 drained_last=1 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/67 backlog_last=1 apply_ms=0.015 arrival_s=73.3 pressure=Low refresh_s=0.000 coalesced=0 max_batch=47 renders=61 queue_drops=0/0
-P1_METRICS now=2.033 drains=123 events=169 lines=99 drained_last=1 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/67 backlog_last=1 apply_ms=0.015 arrival_s=69.3 pressure=Low refresh_s=0.000 coalesced=0 max_batch=47 renders=122 queue_drops=0/0
-P1_METRICS now=3.050 drains=184 events=248 lines=117 drained_last=3 lines_last=2 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/67 backlog_last=3 apply_ms=0.033 arrival_s=100.1 pressure=Low refresh_s=0.000 coalesced=0 max_batch=47 renders=183 queue_drops=0/0
-rune: 240 frames in 17.57 s wall (13.7 frames/s)
-rune: 240 frames at 60 fps, gpu init 239.0 ms, first frame 300.33 ms, frame cpu mean 52.315 ms p50 48.428 p95 80.814 max 300.325, 1181 instances
-rune: frame cpu p99 84.851 ms, over budget 239 of 239 frames after the first (16.67 ms a frame at 60 fps)
-rune: animating frames 0 (cpu p50 0.000 p95 0.000 ms), at-rest frames 239 (the window draws none; forced cpu p50 48.416 p95 80.602 ms), layout nodes 381, glyphs 330
+P1_METRICS now=0.000 drains=1 events=17 lines=45 drained_last=17 lines_last=45 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=17/45 backlog_last=17 apply_ms=0.283 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=32 renders=0 queue_drops=0/0
+rune: `poll` blocked 1069 ms (CPU 19 ms) on the main thread: move IO off it with `rune::Latest` or a thread. (debug builds only; RUNE_PERF_WARN=0 silences)
+P1_METRICS now=0.017 drains=2 events=20 lines=49 drained_last=3 lines_last=4 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=17/45 backlog_last=3 apply_ms=0.039 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=32 renders=1 queue_drops=0/0
+P1_METRICS now=1.017 drains=62 events=34 lines=64 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=17/45 backlog_last=0 apply_ms=0.013 arrival_s=10.3 pressure=Low refresh_s=0.000 coalesced=0 max_batch=32 renders=11 queue_drops=0/0
+P1_METRICS now=2.033 drains=123 events=48 lines=78 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=17/45 backlog_last=0 apply_ms=0.016 arrival_s=26.4 pressure=Low refresh_s=0.000 coalesced=0 max_batch=32 renders=20 queue_drops=0/0
+P1_METRICS now=3.050 drains=184 events=61 lines=91 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=17/45 backlog_last=0 apply_ms=0.013 arrival_s=7.7 pressure=Low refresh_s=0.000 coalesced=0 max_batch=32 renders=29 queue_drops=0/0
+rune: 240 frames in 16.53 s wall (14.5 frames/s)
+rune: 240 frames at 60 fps, gpu init 483.3 ms, first frame 1386.86 ms, frame cpu mean 44.660 ms p50 37.786 p95 68.210 max 1386.857, 1181 instances
+rune: frame cpu p99 101.961 ms, over budget 239 of 239 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 0 (cpu p50 0.000 p95 0.000 ms), at-rest frames 239 (the window draws none; forced cpu p50 37.782 p95 68.073 ms), layout nodes 378, glyphs 330

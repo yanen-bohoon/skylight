@@ -210,17 +210,16 @@ GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50
 
 | 模块 | 行数 | 职责 |
 |---|---:|---|
-| `main.rs` | 982 | 共享 `State` 聚合格、场景/夹具、`poll`、R3 env-gated 帧日志、`main`、测试 |
-| `display.rs` | 2042 | 展示层：`view`、顶栏/侧栏/树/日志视口/弹层/抽屉视图构建 |
-| `log_model.rs` | 190 | 日志模型：稳定 `seq` 行、追加/溢出、暂停/复制/搜索/HEX 投影与格式化、夹具行 |
-| `event_hub.rs` | — | P1 总线：每会话独立有界队列 + 控制队列、公平轮转/自适应合帧、按会话溢出记账 |
-| `vt.rs` | — | P1 后台 VT：独立解析线程、有界输入队列 + 背压、不可变 run 快照、串口 raw 解码校验 |
-| `host_adapter.rs` | 202 | Host 适配：事件来源/代次/连接过滤、日志/状态投影、按区域脏标记 |
-| `host_source.rs` | 2168 | Host 只读协议/发现/解析；`project_host_status` 统一 `host.status` JSON 投影（两处调用去重）；事件统一发布到 `EventSink` |
+| `main.rs` | 3658 | 共享 `State` 聚合格、场景/夹具、`poll`、P1 事件泵送/隐藏状态、R3 env-gated 帧日志、`main`、测试 |
+| `display.rs` | 8625 | 展示层：`view`、顶栏/侧栏/树/日志视口/弹层/抽屉视图构建与 P1 局部 memo |
+| `log_model.rs` | 449 | 日志模型：稳定 `seq` 行、追加/溢出、暂停/复制/搜索/HEX 投影与格式化、夹具行 |
+| `event_hub.rs` | 1020 | P1 总线：每会话独立有界队列 + 控制队列、公平轮转/自适应合帧、按会话溢出记账/代次重置/空队列回收 |
+| `vt.rs` | 1003 | P1 后台 VT：独立解析线程、有界输入队列（UI 非阻塞投递）、锁外解析/快照构建、代次校验快照、串口 raw 解码校验 |
+| `host_adapter.rs` | 943 | Host 适配：事件来源/代次/连接过滤、日志/状态投影、按区域脏标记、订阅 drops 清理/ProjectsList latch |
+| `host_source.rs` | 3915 | Host 只读协议/发现/解析；`project_host_status` 统一 `host.status` JSON 投影（两处调用去重）；事件直接发布到 `EventSink`（已删除 LogEmitter 薄包装） |
 
-验证：`cargo test --offline --target-dir "D:\rune-target" --bin rune-skylight-prototype` 30 passed（既有 29 + 投影单测 1）；
-readonly 4/4、overflow 1/1；11 个 headless 场景快照中 9 场景 PNG/JSON 与 `evidence/r2/proto/` 逐字节一致，terminal-replay 一致，
-5 个确定性交互树与 r2 一致。详见 `../evidence/r4/REPORT.md` 与 `../整改处理表.md`。
+验证：当前树 `cargo test --offline --target-dir "D:\rune-target"` 134 passed / 0 failed / 1 ignored（R4 历史 30 passed 见 `../evidence/r4/REPORT.md`）；
+readonly/overflow 等既有守卫与 P1/返工新增用例全过；JS 护栏 37/37。P1 返工证据与运行指标见 `../evidence/perf-p1/README.md`。
 
 ## R5：移除终端顶部常驻设备摘要栏
 
@@ -230,10 +229,11 @@ readonly 4/4、overflow 1/1；11 个 headless 场景快照中 9 场景 PNG/JSON 
 - 证据：`../evidence/r5-devicebar/`；报告：`../REPORT-设备摘要栏移除.md`。
 
 
-## P1 性能改造（2026-12-22）
+## P1 性能改造（2026-12-22，含独立复核返工）
 
-- 事件总线：`event_hub.rs` 按会话独立有界队列（事件 256 / 行 4096，尾部 Append 分块合并 256 行）与控制队列 256；轮转公平批取，单轮总预算/单会话配额有界；溢出累计 `queue_dropped_events/lines` 合并进 `LogStatus` 并显示在既有缺口横幅；自适应高负载降频（50ms）与更大合并（1024 行）。
-- 局部刷新：`poll` 仅在脏区域/定时器/输入变化时返回重绘；主日志视口、分栏副栏、串口 VT、SSH 终端网格各自按版本 memo；后台会话日志只推进缓冲版本，不再使活动日志失效。
-- 后台 VT：串口 raw base64 解码/校验与 vt100 解析、SSH 终端字节/屏幕快照全部在 `vt.rs` 线程；UI 只消费不可变 `VtSnapshot`（预分组样式 run）；会话切换/重连用代次重置丢弃旧命令；有界队列满时有界背压，失败显式报错不静默丢字节。
+- 事件总线：`event_hub.rs` 按会话独立有界队列（事件 256 / 行 4096，尾部 Append 分块合并 256 行）与控制队列 256；轮转公平批取，单轮总预算/单会话配额有界；溢出累计 `queue_dropped_events/lines` 合并进 `LogStatus` 并显示在既有缺口横幅；控制队列溢出与 SSH 会话队列溢出也有用户可见出口（横幅/SSH note，不依赖日志 stream 订阅）。`Subscription` 新代次 / `Unsubscribed` / Host 端点切换会清空旧会话队列与旧 drop 账本；空且无 drop 的 SessionQueue 在 drain 时回收并同步修正轮转游标。
+- 局部刷新：`poll` 仅在 `pending_dirty`/定时器/交互变化或数据版本变化时返回重绘；实际按数据版本 memo 的区域为日志视口、分栏副栏、串口 VT、SSH 终端网格；后台会话日志只推进缓冲版本，不再使活动日志失效。`dirty_bits`/`region_rev` 已删除，不再宣称未接入的侧栏/顶栏/状态栏 memo（留待 P2）。`ProjectsList` 仅在启动/重连/创建后单次请求并保持 latch，响应只在列表变化时标脏，避免空闲每帧重绘。
+- 后台 VT：串口 raw base64 解码/校验与 vt100 解析、SSH 终端字节/屏幕快照全部在 `vt.rs` 线程；后台只在取批/发布时短锁，解析与快照构建（含大尺寸 1000 列样式构建）在锁外完成；UI 只消费不可变 `VtSnapshot`（预分组样式 run），`take_new_snapshot`/`take_outcomes` 使用 `try_lock`。UI 投递（`send_bytes`/`screen_snapshot`/`resize`）完全非阻塞，队列满时立即返回 false 并由调用方设置可见错误状态/重同步；无 5 秒等待。`reset` 立即以新 generation/新 revision 发布空快照，UI 仅在 VT 激活、代次匹配且 revision 更新时写回；串口 raw 回执超时或控制队列溢出会复位 `busy` 并显式报错重试；已删除基线 dead 的 `serial_tools`/`serial::resize` 路径。
 - 隐藏/最小化：`on_visibility` + `Tx::window_visible`；隐藏时继续收事件/解析/追加缓冲但不提交绘制，恢复时一次全量对齐重绘；隐藏期间队列溢出照常记账并在恢复后可见。
-- 隔离复跑：`SKYLIGHT_P1_METRICS=1` 输出 `P1_METRICS ...` 指标行；证据见 `../evidence/perf-p1/README.md`。
+- 自适应到达率：`poll` 的到达率时间窗下限为 1/60s，避免相邻帧把 1 个事件算成 1000/s 的假尖峰。
+- 隔离复跑：`SKYLIGHT_P1_METRICS=1` 输出 `P1_METRICS ...` 指标行；整改后 fake Host headless `renders=29/240`（修复前 183/240），静态场景 `renders=0`；证据与 F1–F4/N1–N9 逐条处置见 `../evidence/perf-p1/README.md`。

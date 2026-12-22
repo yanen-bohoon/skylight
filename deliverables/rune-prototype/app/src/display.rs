@@ -2309,84 +2309,139 @@ pub(crate) enum HostBannerTone {
 }
 
 /// 只有异常/证据性状态才返回内容；正常「已连接」与未订阅都不占常驻行。
+/// F3：控制队列溢出对所有界面可见；SSH 会话没有日志 stream 订阅时，其会话队列溢出
+/// 也必须从 host_queue_drops / host_status 直接汇总到状态条，不依赖串口订阅存在。
 pub(crate) fn host_stream_banner_state(s: &State) -> Option<(String, HostBannerTone)> {
     use host_source::LogStreamState;
     if !s.host_mode {
         return None;
     }
+    let control_overflow = (s.host_control_drops.dropped_events > 0
+        || s.host_control_drops.dropped_lines > 0)
+        .then(|| {
+            format!(
+                "控制队列溢出 {} 事件/{} 行",
+                s.host_control_drops.dropped_events, s.host_control_drops.dropped_lines
+            )
+        });
     if let Some(error) = &s.host_error {
-        return Some((format!("Host 连接失败：{error}"), HostBannerTone::Danger));
+        let mut text = format!("Host 连接失败：{error}");
+        if let Some(control) = &control_overflow {
+            text.push_str(" · ");
+            text.push_str(control);
+        }
+        return Some((text, HostBannerTone::Danger));
     }
     if !s.host_running {
-        return Some(("正在连接 Host…".to_string(), HostBannerTone::Muted));
+        let mut text = "正在连接 Host…".to_string();
+        let tone = if control_overflow.is_some() {
+            HostBannerTone::Warn
+        } else {
+            HostBannerTone::Muted
+        };
+        if let Some(control) = &control_overflow {
+            text.push_str(" · ");
+            text.push_str(control);
+        }
+        return Some((text, tone));
     }
-    let active_id = s.host_selected.as_deref()?;
-    if !s.host_subscriptions.contains_key(active_id) {
-        return None;
-    }
+    let active_id = s.host_selected.as_deref();
+    let ssh_active = active_id.is_some_and(|id| {
+        host_session(s, id).is_some_and(|session| session.session_type == "ssh")
+    });
+    let active_drops = active_id
+        .and_then(|id| s.host_queue_drops.get(id).copied())
+        .unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    let mut warn = false;
+    let mut evidential = false;
     let st = &s.host_status;
-    let state_text = match st.state {
-        LogStreamState::Connecting => "连接中",
-        LogStreamState::Streaming => "已连接",
-        LogStreamState::Reconnecting => "重连中（stale）",
-    };
-    let mut parts = vec![format!(
-        "订阅源 {} · 日志流：{}",
-        active_id, state_text
-    )];
-    if matches!(st.state, LogStreamState::Reconnecting) && !st.reason.is_empty() {
-        parts.push(st.reason.clone());
-    }
-    if st.reconnects > 0 {
-        parts.push(format!("重连 {}", st.reconnects));
-    }
-    if st.snapshot_rebaseline {
-        parts.push("snapshot 重新基线（无 since 回放）".to_string());
-    }
-    if st.snapshot_truncated_lines > 0 || st.snapshot_archived_lines > 0 {
+    let subscribed = active_id.is_some_and(|id| s.host_subscriptions.contains_key(id));
+    if subscribed {
+        let active_id = active_id.unwrap_or_default();
+        let state_text = match st.state {
+            LogStreamState::Connecting => "连接中",
+            LogStreamState::Streaming => "已连接",
+            LogStreamState::Reconnecting => "重连中（stale）",
+        };
         parts.push(format!(
-            "snapshot 截断 {} 行/归档 {} 行",
-            st.snapshot_truncated_lines, st.snapshot_archived_lines
+            "订阅源 {} · 日志流：{}",
+            active_id, state_text
         ));
+        if matches!(st.state, LogStreamState::Reconnecting) && !st.reason.is_empty() {
+            parts.push(st.reason.clone());
+        }
+        if st.reconnects > 0 {
+            parts.push(format!("重连 {}", st.reconnects));
+        }
+        if st.snapshot_rebaseline {
+            parts.push("snapshot 重新基线（无 since 回放）".to_string());
+        }
+        if st.snapshot_truncated_lines > 0 || st.snapshot_archived_lines > 0 {
+            parts.push(format!(
+                "snapshot 截断 {} 行/归档 {} 行",
+                st.snapshot_truncated_lines, st.snapshot_archived_lines
+            ));
+        }
+        if st.gap_lines > 0 {
+            parts.push(format!("缺口 {} 行", st.gap_lines));
+        }
+        if st.duplicate_seq > 0 {
+            parts.push(format!("重复 {} 行", st.duplicate_seq));
+        }
+        if st.ignored_frames > 0 {
+            parts.push(format!(
+                "忽略帧 {}（{}）",
+                st.ignored_frames, st.last_ignored_type
+            ));
+        }
+        if st.server_dropped_lines > 0 {
+            parts.push(format!("服务端丢行 {}", st.server_dropped_lines));
+        }
+        if s.host_dropped_lines > 0 {
+            parts.push(format!("客户端丢行 {}", s.host_dropped_lines));
+        }
+        let dropped_events = st.queue_dropped_events.max(active_drops.dropped_events);
+        let dropped_lines = st.queue_dropped_lines.max(active_drops.dropped_lines);
+        if dropped_events > 0 || dropped_lines > 0 {
+            parts.push(format!(
+                "队列溢出 {} 事件/{} 行",
+                dropped_events, dropped_lines
+            ));
+        }
+        warn = matches!(st.state, LogStreamState::Reconnecting)
+            || st.snapshot_truncated_lines > 0
+            || st.gap_lines > 0
+            || st.duplicate_seq > 0
+            || st.ignored_frames > 0
+            || st.server_dropped_lines > 0
+            || s.host_dropped_lines > 0
+            || dropped_events > 0
+            || dropped_lines > 0;
+        evidential = warn
+            || matches!(st.state, LogStreamState::Connecting)
+            || st.reconnects > 0
+            || st.snapshot_rebaseline
+            || st.snapshot_archived_lines > 0;
+    } else if ssh_active {
+        let dropped_events = st.queue_dropped_events.max(active_drops.dropped_events);
+        let dropped_lines = st.queue_dropped_lines.max(active_drops.dropped_lines);
+        if dropped_events > 0 || dropped_lines > 0 {
+            parts.push(format!(
+                "SSH 终端 {} · 队列溢出 {} 事件/{} 行",
+                active_id.unwrap_or_default(),
+                dropped_events,
+                dropped_lines
+            ));
+            warn = true;
+            evidential = true;
+        }
     }
-    if st.gap_lines > 0 {
-        parts.push(format!("缺口 {} 行", st.gap_lines));
+    if let Some(control) = &control_overflow {
+        parts.push(control.clone());
+        warn = true;
+        evidential = true;
     }
-    if st.duplicate_seq > 0 {
-        parts.push(format!("重复 {} 行", st.duplicate_seq));
-    }
-    if st.ignored_frames > 0 {
-        parts.push(format!(
-            "忽略帧 {}（{}）",
-            st.ignored_frames, st.last_ignored_type
-        ));
-    }
-    if st.server_dropped_lines > 0 {
-        parts.push(format!("服务端丢行 {}", st.server_dropped_lines));
-    }
-    if s.host_dropped_lines > 0 {
-        parts.push(format!("客户端丢行 {}", s.host_dropped_lines));
-    }
-    if st.queue_dropped_events > 0 || st.queue_dropped_lines > 0 {
-        parts.push(format!(
-            "队列溢出 {} 事件/{} 行",
-            st.queue_dropped_events, st.queue_dropped_lines
-        ));
-    }
-    let warn = matches!(st.state, LogStreamState::Reconnecting)
-        || st.snapshot_truncated_lines > 0
-        || st.gap_lines > 0
-        || st.duplicate_seq > 0
-        || st.ignored_frames > 0
-        || st.server_dropped_lines > 0
-        || s.host_dropped_lines > 0
-        || st.queue_dropped_events > 0
-        || st.queue_dropped_lines > 0;
-    let evidential = warn
-        || matches!(st.state, LogStreamState::Connecting)
-        || st.reconnects > 0
-        || st.snapshot_rebaseline
-        || st.snapshot_archived_lines > 0;
     if !evidential {
         return None;
     }
@@ -3813,6 +3868,7 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
             "serial-vt",
             (
                 screen.revision,
+                screen.generation,
                 screen.rows,
                 screen.cols,
                 screen.alternate_screen,
@@ -7926,112 +7982,6 @@ fn flash_panel(s: &State, t: &tokens::Tokens) -> El {
     panel
 }
 
-fn serial_tools(s: &State, t: &tokens::Tokens) -> El {
-    use serial::Op;
-    let bar = row()
-        .key("serial-tools")
-        .w_full()
-        .h(38.)
-        .items_center()
-        .px(10.)
-        .gap(6.)
-        .fill(t.bg1);
-    let button = |id: &'static str, label: &'static str, f: fn(&mut State)| {
-        row()
-            .key(id)
-            .h(26.)
-            .px(9.)
-            .radius(7.)
-            .fill(t.bg3)
-            .hover_fill(dsl_hover(t))
-            .center()
-            .role("button")
-            .label(label)
-            .on_press(move |s: &mut State, _: &mut rune::Tx| f(s))
-            .child(text(label).font(tokens::UI_12).color(t.text1))
-    };
-    if s.serial.opening {
-        return bar.child(button("ssh-new","SSH",|s|{
-            s.ssh.form = true;
-            ssh::request(s, ssh::Op::Profiles);
-        }))
-            .child(text("串口").font(tokens::UI_12).color(t.text2))
-            .child(
-                text_input(&s.serial.path, tokens::MONO_12)
-                    .key("serial-path")
-                    .w(180.)
-                    .h(DSL_CONTROL_H)
-                    .px(8.)
-                    .radius(8.)
-                    .border(0.5, t.border4)
-                    .fill(t.bg3)
-                    .color(t.text1)
-                    .align_y(Align::Center)
-                    .on_edit(|s: &mut State| &mut s.serial.path),
-            )
-            .child(text("波特率").font(tokens::UI_12).color(t.text2))
-            .child(
-                text_input(&s.serial.baud, tokens::MONO_12)
-                    .key("serial-baud")
-                    .w(90.)
-                    .h(DSL_CONTROL_H)
-                    .px(8.)
-                    .radius(8.)
-                    .border(0.5, t.border4)
-                    .fill(t.bg3)
-                    .color(t.text1)
-                    .align_y(Align::Center)
-                    .on_edit(|s: &mut State| &mut s.serial.baud),
-            )
-            .child(button("serial-open", "连接", serial::open))
-            .child(button("serial-cancel", "取消", |s| {
-                s.serial.opening = false
-            }));
-    }
-    let mut bar = bar
-        .child(button(
-            "serial-toggle",
-            if s.serial.vt.is_some() {
-                "日志"
-            } else {
-                "VT 终端"
-            },
-            serial::toggle,
-        ))
-        .child(button("serial-read", "读取", |s| {
-            serial::request(s, Op::Read)
-        }))
-        .child(button("serial-snapshot", "快照", |s| {
-            serial::request(s, Op::Snapshot)
-        }))
-        .child(button("serial-wait", "等待状态", |s| {
-            serial::request(s, Op::Wait)
-        }))
-        .child(button(
-            "serial-flash",
-            if s.flash.open {
-                "收起烧录"
-            } else {
-                "烧录"
-            },
-            crate::flash::toggle,
-        ));
-    if s.serial.vt.is_some() {
-        bar = bar.child(button("serial-size", "切换尺寸", |s| {
-            if s.serial.screen.cols == 80 {
-                serial::resize(s, 30, 100)
-            } else {
-                serial::resize(s, 24, 80)
-            }
-        }));
-    }
-    bar.child(
-        text(s.serial.note.clone())
-            .font(tokens::UI_12)
-            .color(t.text2),
-    )
-}
-
 fn vt_color(c: VtColor, default: Color) -> Color {
     let rgb = match c {
         VtColor::Default => return default,
@@ -8484,7 +8434,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
     let generation = p.generation;
     pane = pane.child(memo(
         "ssh-vt-grid",
-        (generation, screen.revision, screen.rows, screen.cols, dark),
+        (generation, screen.revision, screen.generation, screen.rows, screen.cols, dark),
         || {
             let mut grid = col().w_full();
             for r in 0..s.ssh.screen.rows.min(60) {

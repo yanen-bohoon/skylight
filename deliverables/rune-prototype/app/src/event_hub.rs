@@ -5,6 +5,8 @@
 //! - 非会话事件（主机状态/会话列表/端口/项目/设备观测/串口 RPC 结果等）走控制队列；
 //! - 每轮按轮转 + 每会话配额公平取出，单轮总工作量（事件数/行数）有界；
 //! - 队列溢出按会话显式累计 `dropped_events/dropped_lines`，控制队列溢出同样显式记账；
+//! - 订阅代次切换 / Unsubscribed / Host 端点切换会清空旧队列与旧 drop 记账；
+//! - 空且无 drop 账本的会话队列在 drain 后回收，并同步修正轮转游标；
 //! - 发布侧合并同会话连续 `LogAppend`（行合并、内存有界），并按队列深度/到达率/帧耗时
 //!   给出自适应合帧参数（低负载即时、积压时降频并合并更大批次）；
 //! - 唤醒合并（wake_pending），避免洪泛时每个事件都唤醒 UI。
@@ -39,7 +41,6 @@ pub(crate) struct QueueDepth {
     pub(crate) session_events: usize,
     pub(crate) session_lines: usize,
     pub(crate) control_events: usize,
-    pub(crate) sessions_with_backlog: usize,
 }
 
 impl QueueDepth {
@@ -181,19 +182,27 @@ impl HubInner {
     fn depth(&self) -> QueueDepth {
         let mut session_events = 0;
         let mut session_lines = 0;
-        let mut sessions_with_backlog = 0;
         for queue in &self.sessions {
             session_events += queue.events.len();
             session_lines += queue.queued_lines;
-            if !queue.events.is_empty() {
-                sessions_with_backlog += 1;
-            }
         }
         QueueDepth {
             session_events,
             session_lines,
             control_events: self.control.len(),
-            sessions_with_backlog,
+        }
+    }
+
+    /// 代次切换/退订时清空该会话的旧事件与旧溢出账本，防止污染新代次。
+    fn clear_session(&mut self, id: &str) {
+        if let Some(index) = self.sessions.iter().position(|queue| queue.id == id) {
+            self.sessions.remove(index);
+            if index < self.rr_cursor {
+                self.rr_cursor = self.rr_cursor.saturating_sub(1);
+            }
+            if self.rr_cursor >= self.sessions.len() {
+                self.rr_cursor = 0;
+            }
         }
     }
 }
@@ -285,9 +294,30 @@ impl EventHub {
         self.published_events.fetch_add(1, Ordering::Relaxed);
         self.published_lines.fetch_add(lines as u64, Ordering::Relaxed);
         let key = session_key(&event).map(str::to_owned);
+        let reset_session = match &event {
+            HostEvent::Subscription {
+                session_id: Some(id), ..
+            } => Some(id.clone()),
+            HostEvent::Unsubscribed { session_id } => Some(session_id.clone()),
+            _ => None,
+        };
+        let reset_all = matches!(
+            &event,
+            HostEvent::Subscription {
+                session_id: None,
+                ..
+            }
+        );
         let mut accepted = true;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if reset_all {
+                inner.sessions.clear();
+                inner.rr_cursor = 0;
+            }
+            if let Some(id) = reset_session.as_deref() {
+                inner.clear_session(id);
+            }
             match key {
                 Some(id) => {
                     let index = match inner.sessions.iter().position(|queue| queue.id == id) {
@@ -497,6 +527,29 @@ impl EventHub {
             })
             .map(|queue| (queue.id.clone(), queue.drops))
             .collect();
+        // N2：回收空且无 drop 账本的会话队列；保留仍有未展示 overflow 账本的会话。
+        // 轮转游标按旧索引换算到保留后的队列，避免回收破坏公平性。
+        let old_cursor = inner.rr_cursor;
+        let mut removed_before = 0usize;
+        let mut kept = Vec::with_capacity(inner.sessions.len());
+        for (index, queue) in inner.sessions.drain(..).enumerate() {
+            let empty_without_drops = queue.events.is_empty()
+                && queue.drops.dropped_events == 0
+                && queue.drops.dropped_lines == 0;
+            if empty_without_drops {
+                if index < old_cursor {
+                    removed_before += 1;
+                }
+            } else {
+                kept.push(queue);
+            }
+        }
+        inner.sessions = kept;
+        inner.rr_cursor = if inner.sessions.is_empty() {
+            0
+        } else {
+            old_cursor.saturating_sub(removed_before) % inner.sessions.len()
+        };
         let control_drops = inner.control_drops;
         let depth_after = inner.depth();
         DrainResult {
@@ -781,7 +834,6 @@ mod tests {
             session_events: 2,
             session_lines: 10,
             control_events: 0,
-            sessions_with_backlog: 1,
         };
         let (pressure, low) = adaptive_limits(low_depth, 20.0, 0.5);
         assert_eq!(pressure, Pressure::Low);
@@ -791,7 +843,6 @@ mod tests {
             session_events: 40,
             session_lines: 400,
             control_events: 0,
-            sessions_with_backlog: 1,
         };
         let (pressure, medium) = adaptive_limits(medium_depth, 300.0, 2.0);
         assert_eq!(pressure, Pressure::Medium);
@@ -801,7 +852,6 @@ mod tests {
             session_events: 200,
             session_lines: 3000,
             control_events: 0,
-            sessions_with_backlog: 2,
         };
         let (pressure, high) = adaptive_limits(high_depth, 2000.0, 20.0);
         assert_eq!(pressure, Pressure::High);
@@ -842,5 +892,129 @@ mod tests {
         let batch = &high.sessions[0];
         assert_eq!(batch.events.len(), 1, "高负载下合并为单事件");
         assert_eq!(event_lines(&batch.events[0]), 600);
+    }
+
+    #[test]
+    fn subscription_generation_reset_and_unsubscribe_clear_old_queue_and_drops() {
+        let hub = EventHub::new(None);
+        // 旧代次溢出，产生旧 drop 账本。
+        for seq in 0..(SESSION_QUEUE_MAX_EVENTS as u64 + 3) {
+            hub.publish(append("A", seq + 1, [seq]));
+        }
+        // 新代次订阅：旧队列/旧 drop 记账全部清空，不能污染新代次。
+        hub.publish(HostEvent::Subscription {
+            session_id: Some("A".to_string()),
+            generation: 100,
+        });
+        let reset = hub.drain(&DrainLimits {
+            max_total_events: 10_000,
+            max_total_lines: 10_000,
+            per_session_events: 10_000,
+            per_session_lines: 10_000,
+            control_events: 10,
+            coalesce_lines: 1024,
+            refresh_interval: 0.0,
+        });
+        assert!(reset.drops.is_empty(), "旧溢出账本不得带到新代次: {:?}", reset.drops);
+        assert_eq!(reset.sessions.len(), 1);
+        assert_eq!(reset.sessions[0].events.len(), 1);
+        assert!(matches!(
+            reset.sessions[0].events[0],
+            HostEvent::Subscription { .. }
+        ));
+
+        // 新代次事件正常记账；Unsubscribed 再次清空旧队列与 drop。
+        for seq in 0..(SESSION_QUEUE_MAX_EVENTS as u64 + 2) {
+            hub.publish(append("A", 100 + seq, [seq]));
+        }
+        hub.publish(HostEvent::Unsubscribed {
+            session_id: "A".to_string(),
+        });
+        let unsub = hub.drain(&DrainLimits {
+            max_total_events: 10_000,
+            max_total_lines: 10_000,
+            per_session_events: 10_000,
+            per_session_lines: 10_000,
+            control_events: 10,
+            coalesce_lines: 1,
+            refresh_interval: 0.0,
+        });
+        assert!(unsub.drops.is_empty());
+        assert_eq!(unsub.sessions.len(), 1);
+        assert!(matches!(
+            unsub.sessions[0].events[0],
+            HostEvent::Unsubscribed { .. }
+        ));
+    }
+
+    #[test]
+    fn subscription_none_clears_all_session_queues_and_drops() {
+        let hub = EventHub::new(None);
+        for seq in 0..(SESSION_QUEUE_MAX_EVENTS as u64 + 2) {
+            hub.publish(append("A", seq + 1, [seq]));
+        }
+        hub.publish(append("B", 1, [1]));
+        hub.publish(HostEvent::Subscription {
+            session_id: None,
+            generation: 9,
+        });
+        assert_eq!(hub.depth().session_events, 0);
+        let result = hub.drain(&test_limits());
+        assert!(result.sessions.is_empty());
+        assert!(result.drops.is_empty());
+        assert_eq!(result.control.len(), 1);
+    }
+
+    #[test]
+    fn empty_session_queues_are_reclaimed_and_rr_cursor_stays_fair() {
+        let hub = EventHub::new(None);
+        hub.publish(append("A", 1, [1]));
+        hub.publish(append("B", 2, [2]));
+        hub.publish(append("C", 3, [3]));
+        let one = DrainLimits {
+            max_total_events: 1,
+            max_total_lines: 4096,
+            per_session_events: 1,
+            per_session_lines: 64,
+            control_events: 16,
+            coalesce_lines: 8,
+            refresh_interval: 0.0,
+        };
+        let order: Vec<String> = (0..3)
+            .map(|_| {
+                let result = hub.drain(&one);
+                let batch = &result.sessions[0];
+                batch_id(batch).to_string()
+            })
+            .collect();
+        assert_eq!(order, ["A", "B", "C"], "回收空队列后轮转仍按公平顺序推进");
+        let inner = hub.inner.lock().unwrap();
+        assert!(inner.sessions.is_empty(), "空且无 drop 的会话队列应被回收");
+        drop(inner);
+
+        // A 有未展示 drop 账本时保留；订阅代次切换后清除并最终回收。
+        for seq in 0..(SESSION_QUEUE_MAX_EVENTS as u64 + 1) {
+            hub.publish(append("A", seq + 1, [seq]));
+        }
+        let with_drops = hub.drain(&DrainLimits {
+            max_total_events: 10_000,
+            max_total_lines: 10_000,
+            per_session_events: 10_000,
+            per_session_lines: 10_000,
+            control_events: 16,
+            coalesce_lines: 1,
+            refresh_interval: 0.0,
+        });
+        assert!(!with_drops.drops.is_empty());
+        assert_eq!(hub.inner.lock().unwrap().sessions.len(), 1);
+        hub.publish(HostEvent::Subscription {
+            session_id: Some("A".to_string()),
+            generation: 999,
+        });
+        let after = hub.drain(&test_limits());
+        assert!(after.drops.is_empty());
+        assert_eq!(hub.inner.lock().unwrap().sessions.len(), 0);
+        let after_event = hub.drain(&test_limits());
+        assert!(after_event.sessions.is_empty());
     }
 }

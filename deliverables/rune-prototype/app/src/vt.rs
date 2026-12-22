@@ -2,9 +2,12 @@
 //!
 //! 串口 raw 页的 base64 解码、`vt100` 解析/重排，以及 SSH 终端字节/屏幕快照解析全部放到
 //! 独立后台线程执行；UI 线程只消费不可变快照（行已按样式合并成 run）和串口 raw 结果，
-//! 不再在前台做任何 VT 解析或 base64 解码。输入队列有界（命令数 + 字节数双上限），
-//! 满时对必须送达的字节流施加背压（阻塞等待）而不是静默丢字节；切换会话/重连/resize
-//! 通过带代次的 `Reset`/`Resize` 命令顺序执行，旧代次字节与旧结果被明确丢弃。
+//! 不再在前台做任何 VT 解析或 base64 解码。输入队列有界（命令数 + 字节数双上限）；
+//! UI 投递完全非阻塞，队列满时返回失败，由调用方显式设置可见错误/状态，不静默丢字节。
+//! 后台线程只在取批次/发布结果的短临界区内持锁，解析与快照构建都在锁外执行。
+//! 切换会话/重连/resize 通过代次校验；reset 立即以新 revision/代次发布空快照，旧代次
+//! 排队命令与旧结果被丢弃，UI 只接受当前代次且 revision 更新的快照。
+//! （`take_new_snapshot`/`take_outcomes` 使用 try_lock，避免 UI 被后台发布短暂阻塞。）
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +28,7 @@ const VT_BATCH_COMMANDS: usize = 32;
 /// 串口 raw 单页上限（与旧前台校验一致）。
 const VT_RAW_PAGE_MAX_BYTES: usize = 32_768;
 
+/// 全局单调递增的快照 revision；空白快照也占用新 revision，绝不复用 0 作为跨代次哨兵。
 static NEXT_SNAPSHOT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,17 +67,18 @@ pub(crate) struct VtRun {
 #[derive(Clone, Debug)]
 pub(crate) struct VtSnapshot {
     pub(crate) revision: u64,
+    /// 产生该快照的终代会话代次；UI 写回前必须与当前代次匹配。
+    pub(crate) generation: u64,
     pub(crate) rows: u16,
     pub(crate) cols: u16,
     pub(crate) alternate_screen: bool,
-    pub(crate) hide_cursor: bool,
     pub(crate) cursor: (u16, u16),
     pub(crate) application_cursor: bool,
     rows_runs: Vec<Vec<VtRun>>,
 }
 
 impl VtSnapshot {
-    pub(crate) fn blank(rows: u16, cols: u16) -> Self {
+    pub(crate) fn blank(generation: u64, rows: u16, cols: u16) -> Self {
         let rows = rows.max(1);
         let cols = cols.max(1);
         let style = VtStyle {
@@ -81,20 +86,20 @@ impl VtSnapshot {
             bg: VtColor::Default,
             bold: false,
         };
-        let runs = vec![vec![VtRun {
+        let runs = vec![VtRun {
             text: " ".repeat(cols as usize),
             cols,
             style,
-        }]];
+        }];
         Self {
-            revision: 0,
+            revision: NEXT_SNAPSHOT_REVISION.fetch_add(1, Ordering::Relaxed),
+            generation,
             rows,
             cols,
             alternate_screen: false,
-            hide_cursor: true,
             cursor: (0, 0),
             application_cursor: false,
-            rows_runs: (0..rows).map(|_| runs[0].clone()).collect(),
+            rows_runs: (0..rows).map(|_| runs.clone()).collect(),
         }
     }
 
@@ -126,7 +131,7 @@ impl VtSnapshot {
     }
 }
 
-fn snapshot_from_screen(screen: &vt100::Screen) -> VtSnapshot {
+fn snapshot_from_screen(screen: &vt100::Screen, generation: u64) -> VtSnapshot {
     let (rows, cols) = screen.size();
     let cursor = screen.cursor_position();
     let hide_cursor = screen.hide_cursor();
@@ -184,10 +189,10 @@ fn snapshot_from_screen(screen: &vt100::Screen) -> VtSnapshot {
     }
     VtSnapshot {
         revision: NEXT_SNAPSHOT_REVISION.fetch_add(1, Ordering::Relaxed),
+        generation,
         rows,
         cols,
         alternate_screen: screen.alternate_screen(),
-        hide_cursor,
         cursor,
         application_cursor: screen.application_cursor(),
         rows_runs,
@@ -232,7 +237,6 @@ enum VtCommand {
         offset: u64,
         result: Result<Json, String>,
     },
-    Shutdown,
 }
 
 impl VtCommand {
@@ -249,12 +253,14 @@ struct VtShared {
     queued_bytes: usize,
     snapshot: Arc<VtSnapshot>,
     outcomes: VecDeque<SerialRawOutcome>,
+    /// UI 当前期望的代次；reset 同步更新，后台发布结果时校验，旧代次结果丢弃。
     generation: u64,
     waker: Option<Waker>,
-    busy: bool,
     shutdown: bool,
-    processed_commands: u64,
-    dropped_stale_commands: u64,
+    #[cfg(test)]
+    busy: bool,
+    #[cfg(test)]
+    parse_delay_ms: u64,
 }
 
 /// 每个终端面板一个后台解析线程（懒启动、Drop 时停止）。
@@ -304,14 +310,15 @@ impl VtWorker {
             Mutex::new(VtShared {
                 queue: VecDeque::new(),
                 queued_bytes: 0,
-                snapshot: Arc::new(VtSnapshot::blank(24, 80)),
+                snapshot: Arc::new(VtSnapshot::blank(0, 24, 80)),
                 outcomes: VecDeque::new(),
                 generation: 0,
                 waker,
-                busy: false,
                 shutdown: false,
-                processed_commands: 0,
-                dropped_stale_commands: 0,
+                #[cfg(test)]
+                busy: false,
+                #[cfg(test)]
+                parse_delay_ms: 0,
             }),
             Condvar::new(),
         ));
@@ -324,46 +331,35 @@ impl VtWorker {
         self.handle = Some(handle);
     }
 
-    pub(crate) fn is_started(&self) -> bool {
-        self.shared.is_some()
-    }
-
-    fn lock_shared(&self) -> Option<std::sync::MutexGuard<'_, VtShared>> {
-        let shared = self.shared.as_ref()?;
-        let (lock, _) = &**shared;
-        Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
     /// 重置解析器到指定代次/尺寸，并丢弃尚未处理的旧命令（切换会话/重连/开关 VT）。
+    /// 立即以新 revision、新 generation 发布空快照，避免旧快照在新代次继续可见。
     pub(crate) fn reset(&mut self, generation: u64, rows: u16, cols: u16) {
         let Some(shared) = self.shared.clone() else { return };
-        {
-            let (lock, cv) = &*shared;
-            let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-            // 旧代次的排队字节/结果在此明确丢弃（会话切换/重连）。
-            inner.dropped_stale_commands = inner
-                .dropped_stale_commands
-                .saturating_add(inner.queue.len() as u64);
-            inner.queue.clear();
-            inner.queued_bytes = 0;
-            inner.outcomes.clear();
-            inner.queue.push_back(VtCommand::Reset {
-                generation,
-                rows,
-                cols,
-            });
-            cv.notify_all();
-        }
+        let (lock, cv) = &*shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.queue.clear();
+        inner.queued_bytes = 0;
+        inner.outcomes.clear();
+        inner.generation = generation;
+        inner.snapshot = Arc::new(VtSnapshot::blank(generation, rows, cols));
+        inner.queue.push_back(VtCommand::Reset {
+            generation,
+            rows,
+            cols,
+        });
+        cv.notify_all();
     }
 
+    /// 非阻塞投递 resize；队列满/后台不可用时返回 `false`，由 UI 设置可见错误。
     pub(crate) fn resize(&mut self, generation: u64, rows: u16, cols: u16) -> bool {
-        self.push_blocking(VtCommand::Resize {
+        self.try_push(VtCommand::Resize {
             generation,
             rows,
             cols,
         })
     }
 
+    /// 非阻塞投递屏幕快照重建；队列满/后台不可用时返回 `false`。
     pub(crate) fn screen_snapshot(
         &mut self,
         generation: u64,
@@ -371,7 +367,7 @@ impl VtWorker {
         cols: u16,
         bytes: Vec<u8>,
     ) -> bool {
-        self.push_blocking(VtCommand::Snapshot {
+        self.try_push(VtCommand::Snapshot {
             generation,
             rows,
             cols,
@@ -379,16 +375,16 @@ impl VtWorker {
         })
     }
 
-    /// 投递终端字节流。队列满时有界等待后台消费（背压）；若后台不可用/等待超时
-    /// 返回 `false` 由调用方显式报错，而不是静默丢字节。
+    /// 非阻塞投递终端字节流。队列满时立即返回 `false`，由调用方显式报错/恢复，
+    /// 不在 UI 线程等待，也不静默丢字节。
     pub(crate) fn send_bytes(&mut self, generation: u64, bytes: Vec<u8>) -> bool {
         if bytes.is_empty() {
             return true;
         }
-        self.push_blocking(VtCommand::Bytes { generation, bytes })
+        self.try_push(VtCommand::Bytes { generation, bytes })
     }
 
-    /// 投递串口 raw 页结果（含 base64 原文；解码与校验在后台完成）。
+    /// 非阻塞投递串口 raw 页结果（含 base64 原文；解码与校验在后台完成）。
     pub(crate) fn send_serial_raw(
         &mut self,
         generation: u64,
@@ -396,76 +392,96 @@ impl VtWorker {
         offset: u64,
         result: Result<Json, String>,
     ) -> bool {
-        let Some(shared) = self.shared.clone() else {
-            return false;
-        };
-        let (lock, cv) = &*shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.shutdown {
-            return false;
-        }
-        if inner.queue.len() >= VT_QUEUE_MAX_COMMANDS {
-            return false;
-        }
-        inner.queue.push_back(VtCommand::SerialRaw {
+        self.try_push(VtCommand::SerialRaw {
             generation,
             session_id,
             offset,
             result,
-        });
-        cv.notify_all();
-        true
+        })
     }
 
-    fn push_blocking(&mut self, command: VtCommand) -> bool {
+    fn try_push(&mut self, command: VtCommand) -> bool {
         self.ensure_started(None);
-        let Some(shared) = self.shared.clone() else { return false };
-        let (lock, cv) = &*shared;
+        let Some(shared) = self.shared.as_ref() else {
+            return false;
+        };
+        let (lock, cv) = &**shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = command.bytes_len();
-        while !inner.shutdown
-            && (inner.queue.len() >= VT_QUEUE_MAX_COMMANDS
-                || (bytes > 0
-                    && !inner.queue.is_empty()
-                    && inner.queued_bytes + bytes > VT_QUEUE_MAX_BYTES))
-        {
-            // 有界等待：后台线程正常解析时这里几乎不会阻塞；超时返回失败由调用方显式报错。
-            let (guard, timeout) = cv
-                .wait_timeout(inner, std::time::Duration::from_secs(5))
-                .unwrap_or_else(|e| e.into_inner());
-            inner = guard;
-            if timeout.timed_out() {
-                return false;
-            }
-        }
         if inner.shutdown {
             return false;
         }
-        inner.queued_bytes += bytes;
+        let bytes = command.bytes_len();
+        if inner.queue.len() >= VT_QUEUE_MAX_COMMANDS {
+            return false;
+        }
+        if bytes > 0 && inner.queued_bytes.saturating_add(bytes) > VT_QUEUE_MAX_BYTES {
+            return false;
+        }
+        inner.queued_bytes = inner.queued_bytes.saturating_add(bytes);
         inner.queue.push_back(command);
         cv.notify_all();
         true
     }
 
-    /// UI 轮询：若有新快照则取回；没有则返回 `None`（避免 UI 每帧加锁）。
-    pub(crate) fn take_new_snapshot(&self, seen_revision: u64) -> Option<Arc<VtSnapshot>> {
+    /// UI 轮询：只接受当前代次且 revision 更新的快照；使用 try_lock，后台解析/发布期间
+    /// 不会阻塞 UI。没有新快照或锁被短暂占用时返回 `None`。
+    pub(crate) fn take_new_snapshot(
+        &self,
+        seen_revision: u64,
+        expected_generation: u64,
+    ) -> Option<Arc<VtSnapshot>> {
         let shared = self.shared.as_ref()?;
         let (lock, _) = &**shared;
-        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.snapshot.revision != seen_revision {
+        let inner = match lock.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if inner.snapshot.generation == expected_generation
+            && inner.snapshot.revision > seen_revision
+        {
             Some(Arc::clone(&inner.snapshot))
         } else {
             None
         }
     }
 
+    /// 轮询串口结果；try_lock 避免 UI 等待后台短临界区。
     pub(crate) fn take_outcomes(&self) -> Vec<SerialRawOutcome> {
         let Some(shared) = self.shared.as_ref() else {
             return Vec::new();
         };
         let (lock, _) = &**shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = match lock.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+        };
         inner.outcomes.drain(..).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_parse_delay_for_test(&self, delay_ms: u64) {
+        let Some(shared) = self.shared.as_ref() else { return };
+        let (lock, _) = &**shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .parse_delay_ms = delay_ms;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_busy_for_test(&self, timeout: std::time::Duration) -> bool {
+        let Some(shared) = self.shared.as_ref() else { return false };
+        let (lock, cv) = &**shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let start = std::time::Instant::now();
+        while !inner.busy && !inner.shutdown && start.elapsed() < timeout {
+            let (guard, _) = cv
+                .wait_timeout(inner, std::time::Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner());
+            inner = guard;
+        }
+        inner.busy
     }
 
     #[cfg(test)]
@@ -474,18 +490,18 @@ impl VtWorker {
         let (lock, cv) = &**shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         let start = std::time::Instant::now();
-        while (!inner.queue.is_empty() || inner.busy) && start.elapsed() < std::time::Duration::from_secs(5) {
+        while (!inner.queue.is_empty() || inner.busy)
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
             let (guard, _) = cv
                 .wait_timeout(inner, std::time::Duration::from_millis(20))
                 .unwrap_or_else(|e| e.into_inner());
             inner = guard;
         }
-        assert!(inner.queue.is_empty() && !inner.busy, "VT 后台未在超时内空闲");
-    }
-
-    #[cfg(test)]
-    pub(crate) fn processed_commands_for_test(&self) -> u64 {
-        self.lock_shared().map_or(0, |inner| inner.processed_commands)
+        assert!(
+            inner.queue.is_empty() && !inner.busy,
+            "VT 后台未在超时内空闲"
+        );
     }
 }
 
@@ -493,6 +509,7 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
     let (lock, cv) = &*shared;
     let mut parser = vt100::Parser::new(24, 80, 0);
     let mut current_generation = 0u64;
+    let mut raw_next_offset = 0u64;
     loop {
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         while inner.queue.is_empty() && !inner.shutdown {
@@ -501,7 +518,6 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
         if inner.shutdown {
             return;
         }
-        inner.busy = true;
         let mut batch = Vec::new();
         while batch.len() < VT_BATCH_COMMANDS {
             let Some(command) = inner.queue.pop_front() else {
@@ -510,24 +526,34 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
             inner.queued_bytes = inner.queued_bytes.saturating_sub(command.bytes_len());
             batch.push(command);
         }
+        #[cfg(test)]
+        let parse_delay_ms = inner.parse_delay_ms;
+        #[cfg(test)]
+        {
+            inner.busy = true;
+        }
         cv.notify_all();
+        drop(inner);
+
+        // 解析与快照构建都在锁外进行；只有取批次/发布结果时短暂持锁。
+        #[cfg(test)]
+        if parse_delay_ms > 0 {
+            thread::sleep(std::time::Duration::from_millis(parse_delay_ms));
+        }
         let mut changed = false;
         let mut outcomes: Vec<SerialRawOutcome> = Vec::new();
         for command in batch {
-            inner.processed_commands = inner.processed_commands.saturating_add(1);
             match command {
-                VtCommand::Shutdown => {
-                    inner.shutdown = true;
-                }
                 VtCommand::Reset {
                     generation,
                     rows,
                     cols,
                 } => {
                     current_generation = generation;
-                    inner.generation = generation;
+                    raw_next_offset = 0;
                     parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
-                    changed = true;
+                    // reset 已同步发布新代次空快照；只有后续字节/控制命令才需要发布新快照。
+                    changed = false;
                 }
                 VtCommand::Snapshot {
                     generation,
@@ -536,7 +562,7 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
                     bytes,
                 } => {
                     current_generation = generation;
-                    inner.generation = generation;
+                    raw_next_offset = 0;
                     parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
                     parser.process(&bytes);
                     changed = true;
@@ -555,8 +581,6 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
                     if generation == current_generation {
                         parser.process(&bytes);
                         changed = true;
-                    } else {
-                        inner.dropped_stale_commands = inner.dropped_stale_commands.saturating_add(1);
                     }
                 }
                 VtCommand::SerialRaw {
@@ -565,6 +589,18 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
                     offset,
                     result,
                 } => {
+                    if generation == current_generation && offset < raw_next_offset {
+                        // 重试窗口内重复送达的同一页：不重复解析，也不推进 offset。
+                        outcomes.push(SerialRawOutcome {
+                            generation,
+                            session_id,
+                            offset,
+                            new_offset: raw_next_offset,
+                            lost: 0.0,
+                            error: None,
+                        });
+                        continue;
+                    }
                     let outcome = decode_serial_raw(
                         generation,
                         current_generation,
@@ -574,25 +610,39 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
                         &mut parser,
                     );
                     if generation == current_generation && outcome.error.is_none() {
+                        raw_next_offset = outcome.new_offset;
                         changed = true;
                     }
                     outcomes.push(outcome);
                 }
             }
         }
-        if changed {
-            let snapshot = Arc::new(snapshot_from_screen(parser.screen()));
-            inner.snapshot = snapshot;
+        let snapshot = changed.then(|| Arc::new(snapshot_from_screen(parser.screen(), current_generation)));
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.shutdown {
+            return;
         }
-        for outcome in outcomes {
-            inner.outcomes.push_back(outcome);
+        // reset 在后台处理期间切换了代次：丢弃旧代次快照/结果，绝不覆盖新代次空白快照。
+        let accepted = inner.generation == current_generation;
+        if accepted {
+            if let Some(snapshot) = snapshot {
+                inner.snapshot = snapshot;
+            }
+            for outcome in outcomes {
+                if outcome.generation == current_generation {
+                    inner.outcomes.push_back(outcome);
+                }
+            }
         }
-        inner.busy = false;
+        #[cfg(test)]
+        {
+            inner.busy = false;
+        }
         let waker = inner.waker.clone();
         let has_work = !inner.queue.is_empty();
         cv.notify_all();
         drop(inner);
-        if waker.is_some() && (changed || has_work) {
+        if waker.is_some() && (has_work || (accepted && changed)) {
             if let Some(waker) = waker {
                 (waker)();
             }
@@ -646,27 +696,42 @@ fn decode_serial_raw(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    fn wait_outcomes(worker: &VtWorker, expected: usize) -> Vec<SerialRawOutcome> {
+        let start = Instant::now();
+        loop {
+            worker.wait_idle_for_test();
+            let outcomes = worker.take_outcomes();
+            if outcomes.len() >= expected || start.elapsed() > Duration::from_secs(2) {
+                return outcomes;
+            }
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn parses_chunked_bytes_off_ui_thread_and_publishes_styled_runs() {
         let mut worker = VtWorker::default();
         worker.ensure_started(None);
         worker.reset(1, 24, 80);
-        worker.send_bytes(1, b"\x1b[31mhi\x1b[0m".to_vec());
+        assert!(worker.send_bytes(1, b"\x1b[31mhi\x1b[0m".to_vec()));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(0).expect("snapshot");
+        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
+        assert_eq!(snapshot.generation, 1);
         assert_eq!(snapshot.contents(), "hi");
         let runs = snapshot.row_runs(0);
         assert_eq!(runs[0].text, "hi");
         assert_eq!(runs[0].style.fg, VtColor::Indexed(1));
         // CJK 跨块字节不得拆坏（vt100 流式解析）。
         let rev = snapshot.revision;
-        worker.send_bytes(1, vec![0xe4]);
-        worker.send_bytes(1, vec![0xb8]);
-        worker.send_bytes(1, vec![0xad]);
+        assert!(worker.send_bytes(1, vec![0xe4]));
+        assert!(worker.send_bytes(1, vec![0xb8]));
+        assert!(worker.send_bytes(1, vec![0xad]));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(rev).expect("snapshot2");
+        let snapshot = worker.take_new_snapshot(rev, 1).expect("snapshot2");
         assert_eq!(snapshot.contents(), "hi中");
     }
 
@@ -675,9 +740,12 @@ mod tests {
         let mut worker = VtWorker::default();
         worker.ensure_started(None);
         worker.reset(1, 24, 80);
-        worker.send_bytes(1, b"hello\x1b[?1049h\x1b[2J\x1b[Htest\x1b[?1h".to_vec());
+        assert!(worker.send_bytes(
+            1,
+            b"hello\x1b[?1049h\x1b[2J\x1b[Htest\x1b[?1h".to_vec()
+        ));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(0).expect("snapshot");
+        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
         assert!(snapshot.alternate_screen);
         assert_eq!(snapshot.contents(), "test");
         assert!(snapshot.application_cursor);
@@ -687,9 +755,11 @@ mod tests {
         assert_eq!(run.style.fg, VtColor::Default);
         assert_eq!(run.style.bg, VtColor::Default);
         // 离开 alt 屏后恢复主屏。
-        worker.send_bytes(1, b"\x1b[?1049l\x1b[?1l".to_vec());
+        assert!(worker.send_bytes(1, b"\x1b[?1049l\x1b[?1l".to_vec()));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(snapshot.revision).expect("snapshot3");
+        let snapshot = worker
+            .take_new_snapshot(snapshot.revision, 1)
+            .expect("snapshot3");
         assert!(!snapshot.alternate_screen);
         assert!(!snapshot.application_cursor);
     }
@@ -699,34 +769,81 @@ mod tests {
         let mut worker = VtWorker::default();
         worker.ensure_started(None);
         worker.reset(1, 24, 80);
-        worker.send_bytes(1, b"old".to_vec());
+        assert!(worker.send_bytes(1, b"old".to_vec()));
         worker.wait_idle_for_test();
-        let old = worker.take_new_snapshot(0).expect("old snapshot");
+        let old = worker.take_new_snapshot(0, 1).expect("old snapshot");
         assert_eq!(old.contents(), "old");
 
-        // 切换到新代次：旧代次字节被丢弃；Reset 清空屏幕。
+        // 切换到新代次：立即得到新代次+新 revision 的空快照，旧内容不泄漏。
         worker.reset(2, 30, 100);
-        worker.send_bytes(1, b"stale".to_vec());
-        worker.send_bytes(2, b"new".to_vec());
+        let blank = worker
+            .take_new_snapshot(old.revision, 2)
+            .expect("blank after reset");
+        assert_eq!(blank.generation, 2);
+        assert!(blank.revision > old.revision);
+        assert_eq!(blank.contents(), "");
+        assert_eq!((blank.rows, blank.cols), (30, 100));
+        assert!(
+            worker.take_new_snapshot(0, 1).is_none(),
+            "旧代次请求不得取到新代次快照"
+        );
+
+        // 旧代次字节被丢弃；新代次字节生效。
+        assert!(worker.send_bytes(1, b"stale".to_vec()));
+        assert!(worker.send_bytes(2, b"new".to_vec()));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(old.revision).expect("new snapshot");
+        let snapshot = worker
+            .take_new_snapshot(blank.revision, 2)
+            .expect("new snapshot");
+        assert_eq!(snapshot.generation, 2);
         assert_eq!(snapshot.contents(), "new");
         assert_eq!((snapshot.rows, snapshot.cols), (30, 100));
 
         // 屏幕快照控制（SSH `type:screen`）：重建解析器并喂入快照字节。
-        worker.screen_snapshot(2, 40, 120, b"\x1b[32mok\x1b[0m".to_vec());
+        assert!(worker.screen_snapshot(2, 40, 120, b"\x1b[32mok\x1b[0m".to_vec()));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(snapshot.revision).expect("screen snapshot");
+        let snapshot = worker
+            .take_new_snapshot(snapshot.revision, 2)
+            .expect("screen snapshot");
         assert_eq!(snapshot.contents(), "ok");
         assert_eq!((snapshot.rows, snapshot.cols), (40, 120));
         assert_eq!(snapshot.row_runs(0)[0].style.fg, VtColor::Indexed(2));
 
         // resize 只改当前代次尺寸。
-        worker.resize(2, 24, 80);
+        assert!(worker.resize(2, 24, 80));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(snapshot.revision).expect("resized");
+        let snapshot = worker
+            .take_new_snapshot(snapshot.revision, 2)
+            .expect("resized");
         assert_eq!((snapshot.rows, snapshot.cols), (24, 80));
         assert_eq!(snapshot.contents(), "ok");
+    }
+
+    #[test]
+    fn reset_during_background_parse_never_republishes_old_generation() {
+        let mut worker = VtWorker::default();
+        worker.ensure_started(None);
+        worker.reset(1, 24, 80);
+        worker.wait_idle_for_test();
+        worker.set_parse_delay_for_test(120);
+        assert!(worker.send_bytes(1, b"old-content".to_vec()));
+        assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
+        worker.reset(2, 24, 80);
+        worker.set_parse_delay_for_test(0);
+        let blank = worker.take_new_snapshot(0, 2).expect("new blank");
+        assert_eq!(blank.generation, 2);
+        assert_eq!(blank.contents(), "");
+        worker.wait_idle_for_test();
+        assert!(
+            worker.take_new_snapshot(blank.revision, 2).is_none(),
+            "旧代次解析结果不得发布到新代次"
+        );
+        assert!(worker.send_bytes(2, b"fresh".to_vec()));
+        worker.wait_idle_for_test();
+        let fresh = worker
+            .take_new_snapshot(blank.revision, 2)
+            .expect("fresh snapshot");
+        assert_eq!(fresh.contents(), "fresh");
     }
 
     #[test]
@@ -740,8 +857,7 @@ mod tests {
         )
         .unwrap();
         assert!(worker.send_serial_raw(7, "A".to_string(), 0, Ok(page)));
-        worker.wait_idle_for_test();
-        let outcomes = worker.take_outcomes();
+        let outcomes = wait_outcomes(&worker, 1);
         assert_eq!(outcomes.len(), 1);
         let outcome = &outcomes[0];
         assert_eq!(outcome.generation, 7);
@@ -749,7 +865,7 @@ mod tests {
         assert_eq!(outcome.new_offset, 5);
         assert_eq!(outcome.lost, 12.0);
         assert!(outcome.error.is_none());
-        let snapshot = worker.take_new_snapshot(0).expect("snapshot");
+        let snapshot = worker.take_new_snapshot(0, 7).expect("snapshot");
         assert_eq!(snapshot.contents(), "hello");
 
         let page = crate::host_source::parse_json(
@@ -757,12 +873,11 @@ mod tests {
         )
         .unwrap();
         assert!(worker.send_serial_raw(7, "A".to_string(), 5, Ok(page)));
-        worker.wait_idle_for_test();
-        let outcomes = worker.take_outcomes();
+        let outcomes = wait_outcomes(&worker, 1);
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].new_offset, 10);
         let snapshot = worker
-            .take_new_snapshot(snapshot.revision)
+            .take_new_snapshot(snapshot.revision, 7)
             .expect("snapshot2");
         assert_eq!(snapshot.contents(), "hellohello");
 
@@ -772,19 +887,117 @@ mod tests {
         )
         .unwrap();
         assert!(worker.send_serial_raw(7, "A".to_string(), 10, Ok(bad)));
-        worker.wait_idle_for_test();
-        let outcomes = worker.take_outcomes();
+        let outcomes = wait_outcomes(&worker, 1);
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].error.as_deref(), Some("RX 页越界"));
         assert_eq!(outcomes[0].new_offset, 10);
     }
 
     #[test]
-    fn blank_snapshot_has_rows_and_cols() {
-        let blank = VtSnapshot::blank(2, 5);
+    fn duplicate_serial_raw_page_is_not_parsed_twice() {
+        let mut worker = VtWorker::default();
+        worker.ensure_started(None);
+        worker.reset(7, 24, 80);
+        worker.wait_idle_for_test();
+        let page = crate::host_source::parse_json(
+            r#"{"bytes":"aGVsbG8=","byteOffset":0}"#,
+        )
+        .unwrap();
+        assert!(worker.send_serial_raw(7, "A".to_string(), 0, Ok(page.clone())));
+        assert!(worker.send_serial_raw(7, "A".to_string(), 0, Ok(page)));
+        let outcomes = wait_outcomes(&worker, 2);
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|o| o.error.is_none()));
+        assert_eq!(outcomes[1].new_offset, 5);
+        let snapshot = worker.take_new_snapshot(0, 7).expect("snapshot");
+        assert_eq!(snapshot.contents(), "hello", "重复页不得二次写入解析器");
+    }
+
+    #[test]
+    fn ui_poll_and_enqueue_never_wait_for_background_parse_and_queue_rejects_explicitly() {
+        let mut worker = VtWorker::default();
+        worker.ensure_started(None);
+        worker.reset(1, 24, 80);
+        worker.wait_idle_for_test();
+        let baseline = worker.take_new_snapshot(0, 1).expect("baseline");
+        worker.set_parse_delay_for_test(120);
+        assert!(worker.send_bytes(1, b"warm".to_vec()));
+        assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
+
+        // 后台处理大输入期间，UI 轮询/投递都必须立即可返回。
+        let started = Instant::now();
+        assert!(worker
+            .take_new_snapshot(baseline.revision, 1)
+            .is_none());
+        assert!(worker.take_outcomes().is_empty());
+        assert!(worker.send_bytes(1, b"tail".to_vec()));
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "UI 轮询/投递被后台解析阻塞: {:?}",
+            started.elapsed()
+        );
+
+        // 后台仍忙时填满命令队列；队列满必须显式返回 false，不能等待或静默吞掉。
+        let started = Instant::now();
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        for _ in 0..(VT_QUEUE_MAX_COMMANDS + 16) {
+            if worker.send_bytes(1, vec![b'a'; 16]) {
+                accepted += 1;
+            } else {
+                rejected += 1;
+            }
+        }
+        assert!(accepted >= VT_QUEUE_MAX_COMMANDS - 1);
+        assert!(rejected > 0, "队列满必须显式拒绝");
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "队列满时投递被阻塞: {:?}",
+            started.elapsed()
+        );
+        worker.set_parse_delay_for_test(0);
+        worker.wait_idle_for_test();
+        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
+        assert_eq!(snapshot.generation, 1);
+        assert_eq!((snapshot.rows, snapshot.cols), (24, 80));
+        assert!(!snapshot.contents().is_empty(), "已接受的队列命令应被处理");
+    }
+
+    #[test]
+    fn large_surface_snapshot_is_built_off_lock_so_poll_stays_bounded() {
+        let mut worker = VtWorker::default();
+        worker.ensure_started(None);
+        worker.reset(1, 24, 80);
+        worker.wait_idle_for_test();
+        let baseline = worker.take_new_snapshot(0, 1).expect("baseline");
+        worker.set_parse_delay_for_test(80);
+        assert!(worker.screen_snapshot(1, 400, 1000, b"head".to_vec()));
+        assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
+        let started = Instant::now();
+        assert!(worker
+            .take_new_snapshot(baseline.revision, 1)
+            .is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "大尺寸快照构建期间 UI 轮询有界: {:?}",
+            started.elapsed()
+        );
+        worker.set_parse_delay_for_test(0);
+        worker.wait_idle_for_test();
+        let snapshot = worker.take_new_snapshot(0, 1).expect("large snapshot");
+        assert_eq!((snapshot.rows, snapshot.cols), (400, 1000));
+        assert_eq!(snapshot.contents(), "head");
+    }
+
+    #[test]
+    fn blank_snapshot_has_rows_cols_generation_and_unique_revision() {
+        let blank = VtSnapshot::blank(3, 2, 5);
+        assert_eq!(blank.generation, 3);
         assert_eq!(blank.rows, 2);
         assert_eq!(blank.cols, 5);
-        assert!(blank.hide_cursor);
+        assert!(blank.revision > 0);
         assert_eq!(blank.contents(), "");
+        let other = VtSnapshot::blank(4, 2, 5);
+        assert!(other.revision > blank.revision);
     }
 }
