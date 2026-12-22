@@ -1,0 +1,230 @@
+# R5 owner 验收缺陷修复：代码/构建产物级证据
+
+日期：2026-12-22
+分支：`rune-recon`
+基线：`7fe7d3b`
+验证口径：owner 最新口径「禁止截图验证，改代码级验证；修完协调者装桌面」。
+本文件不含截图；所有结论都给出源码位置、常量值、构建产物解析或真实 Host 调用输出。
+
+## 0. 汇总
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test` | 81 passed / 0 failed（含 R5 新增 COM19 选择器测试与 live Host 测试） |
+| `cargo build --release` | 通过 |
+| 编码 + 架构守卫 | 37/37 passed |
+| release PE subsystem | **2（GUI）**，见 §1 |
+| 真实 Host `ports.list` | 调用成功；本机 COM19 当前是 PnP phantom（Present=False），枚举返回 `[]`；协议级注入 COM19 后 Rune 生产解析路径返回 `COM19`，见 §5 |
+| 正式包 | `D:\rune-b7-release\明窗 0.4.0 正式包`；sourceHead 与 `明窗.exe` SHA-256 见交付消息（本文件不随后续构建改写，避免工作树变脏） |
+
+构建命令：
+
+```powershell
+cargo test --target-dir D:\rune-target
+cargo build --release --target-dir D:\rune-target
+node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\scripts\b7-build-release.ps1
+```
+
+## 1. 双击快捷方式弹控制台（P0）
+
+代码：
+
+- `app/src/main.rs:14`：
+  `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`
+  debug/test 保持控制台；release 链接为 GUI 子系统。
+- `app/src/main.rs:1694` `stderr_diagnostics_enabled()`：
+  `cfg!(debug_assertions) || SKYLIGHT_STDERR_LOG 非空 || SKYLIGHT_R3_FRAME_LOG 非空`。
+- `app/src/main.rs:1752`（R3 帧日志打开失败）与 `app/src/main.rs:1808`（`FIRST_SCREEN_MS`）
+  都被 `if stderr_diagnostics_enabled()` 包住；release 且未设环境变量时不输出。
+- `app/src/host_lifecycle.rs:602`：Host 关闭超时提示同样被该判断包住。
+- `perf-p4.ps1` 仍通过 `SKYLIGHT_R3_FRAME_LOG` 显式开启，脚本用法不变。
+
+构建产物解析（release exe）：
+
+```
+PE offset 0x78 magic 0x4550
+Optional magic 0x20b Subsystem 2
+```
+
+`Subsystem 2` 即 `IMAGE_SUBSYSTEM_WINDOWS_GUI`；快捷方式/`Start-Process` 启动不再分配控制台。
+未修改 `D:\rune-vendor` 下 `rune-gpu`。
+
+## 2. 图标仍是旧 DSH 蓝橙（P0）
+
+品牌源：`C:\Users\Administrator\Skylight-design-92a08\Brand\Skylight-White.svg` /
+`Skylight-Ink.svg`（深色圆角方底 `#1B1B1C` + 白色 Skylight 图形）。
+
+产物：
+
+- `build/icon.ico`：30,644 bytes，7 帧，全部 PNG 压缩，尺寸
+  `16/24/32/48/64/128/256`，32bpp。
+- `icon.svg`：256×256，`rect rx=56 fill=#1B1B1C` + 品牌路径（`translate(30 30) scale(5.44444)`）。
+- `shell/icon.png`：256×256 RGBA，深色圆角底 + 白色品牌图形（`main.rs APP_ICON_PNG`）。
+- `scripts/generate-icon.mjs`：改为直接渲染新 `icon.svg`，可重复生成。
+- `b7-build-release.ps1:74-75` 把仓库根 `build/icon.ico`、`icon.svg` 复制到
+  payload/`icon/`；`install.ps1` 的快捷方式 `IconLocation` 指向 `icon\icon.ico,0`，无需改安装器。
+
+仓库内无旧图标备份文件（仅当前 `build/icon.ico`、`icon.svg`、`shell/icon.png` 三份产物）。
+
+## 3. 所有单行输入文字不垂直居中（P0）
+
+统一控件（`display.rs`）：
+
+- `display.rs:119`：`const DSL_CONTROL_H: f32 = 29.0;`
+- `display.rs:122` `input_control()`：高 29、`px(8)`、`radius(8)`、`fill(bg3)`、
+  `border(0.5, border4)`、`color(text1)`、**`align_y(Align::Center)`**。
+- `display.rs:134` `dsl_field()`：58px 标签列、`min_h(DSL_CONTROL_H)`、`mb(4)`、gap 8。
+- `tokens.rs`：`UI_12_TNUM = TextStyle::new(12.0, 400.0).lh(18.0).features("'tnum' 1")`
+  （tabular-nums）。
+
+逐处替换（均使用 `align_y(Align::Center)`，不再用 `.pt(4)`/`.pt(5)` 硬顶）：
+
+- 新建会话卡：项目/端口/在线策略/波特率下拉（`display.rs:5660-5715`）、会话名称输入。
+- 480 模态：端口/波特率/在线策略/稳定 ID/缺席超时/高级项/SSH 字段/名称
+  （`display.rs:6080-6250`）。
+- SSH 卡：项目/认证方式/配置档案/名称/主机/用户/端口/身份文件/密码
+  （`display.rs:6830-6940`）。
+- 树搜索 `display.rs:1031`、改名输入 `display.rs:1486`、日志查看器行号区间
+  `display.rs:4549-4551`（w90，input_control）、发送栏 `display.rs:3790`、
+  过滤弹层四个输入 `display.rs:3940-3974`、烧录字段、串口工具路径/波特率、
+  SSH 终端输入 `display.rs:7095+`。
+- 设置字段 `number_input` 同步改为 29 高 + `align_y(Center)`。
+
+## 4. 新建会话卡与旧版没对齐（P0）
+
+侧栏卡（`display.rs:5616` `new_session_card`）：
+
+- 宽度 `sidebar_width - 16`、左/下 margin 8；summary 高 44、`px(10)`、gap 8、6px 蓝点、
+  12/500「新建会话」、`cursor: default`。
+- body `px(10) pt(7) pb(10)`、gap 6、顶部 `border_sides([0.5,0,0,0])` 分隔线。
+- 字段行：`dsl_field` 58px 标签、`min_h(29)`、`mb(4)`、gap 8；控件 29 高、`px(8)`、
+  radius 8、border 0.5 `border4`、bg `bg3`、`UI_12_TNUM`、垂直居中。
+- 字段与文案：
+  - 项目：真实下拉，默认「不分组（默认）」（`project_label`/`project_items`）。
+  - 名称：文本输入，placeholder「例如：Mac 生产机 · 重启排查」，`max_len(40)`。
+  - 端口：真实下拉，数据来自 `s.ports`；空项「选择检测到的 COM 口」；无端口
+    「（没有检测到串口）」（`selected_port_label`，`display.rs:255-265`）；选项
+    `path · name`（无 name 用 path）；chevron 由 `icons::select_chevron` 画两条 4px 线。
+  - 在线策略：下拉「严格在线 / 间歇设备」。
+  - 波特率：下拉 `9600/19200/38400/57600/115200/230400/460800/921600`，默认 115200。
+- 侧栏卡**没有高级项**：卡内无「高级」文字与 4 行假高级字段；高级只保留在 480 模态。
+- 按钮：`返回`、`创建会话`；`.dsl-btn` 高 30、`px(10)`、radius 8、12px；actions 右对齐
+  gap 6、`mt(2)`；连接中显示 `连接中…` 且 `disabled(true).opacity(0.6)`。
+- 错误：`请选择端口` / `请选择波特率` / `间歇设备必须填写稳定 ID` 等，danger 12px。
+
+480 模态（`display.rs:6045` `new_session_modal`）：
+
+- 遮罩 `backdrop_blur(2.0)`、`pt(win_h * 0.12)`、水平居中；卡片宽 480、
+  `max_h(win_h * 0.72)`、radius 28、`shutdown_card_shadow` 三层 prominent 阴影。
+- body `px(16) py(12) gap(10)`；字段行 96px 标签、`mb(2)`、29px 控件。
+- 分支行是真实下拉（`NewSessionModalBranch`，末项「未分类（不借枝）」）。
+- 类型卡文案「▣ COM 口」「▣ SSH 远程登录」，选中 accent 边框。
+- 串口顺序：端口（下拉 + ⟳ 刷新）/ 波特率 / 在线策略 / 间歇时稳定 ID + 缺席超时 /
+  高级（数据位/校验/停止位/流控下拉 + RTS/DTR 复选）/ 名称（可选）。
+- SSH 顺序：SSH 档案下拉 / 主机 / 端口输入 / 用户 / 认证方式下拉 / 一次性口令或身份文件 /
+  名称（可选）。
+- 字段标签：侧栏卡「会话名称」、模态「名称（可选）」；按钮「取消 / 创建会话」。
+
+## 5. 检测不到本机 COM 口（P0）
+
+Host 契约接入：
+
+- `host_source.rs:38`：只读白名单加入 `"ports.list"`；无未定义动作。
+- `host_source.rs:115` `parse_ports(value)`：读 `value.ports`，`path` 必需，
+  `name` 缺失回退 path，`inUse` 读 bool；输出 `PortInfo{path,name,manufacturer,stable_id,kind,in_use}`。
+- `host_source.rs:325` `HostCommand::PortsList` 独立线程，`rpc_envelope(..., "ports.list", "{}", 10s)`
+  走原始 `{ok,value}` 信封；`HostEvent::Ports` 回主线程。
+- `main.rs:372` `PORT_POLL_INTERVAL_S = 1.5`；`main.rs:1597-1611` 仅在新会话卡 stage=1
+  或模态串口类型打开时每 1500ms 请求一次并 `tx.wake_at`；关闭即停。
+- `host_adapter.rs` 按 `request_id == ports_seq` 丢弃过期回包；失败写入 `ports_error`。
+- 侧栏端口下拉不因 `inUse` 禁用；480 模态端口下拉禁用 `inUse`（`port_items(s, false/true)`）。
+- 无手填兜底：端口只能从 `ports.list` 下拉选择；设备抽屉「连接」把端点 path/stableId
+  填入草稿。
+
+验证 1：真实运行中的 Host（未注入，实际硬件枚举）
+
+```
+R5_PORTS=[]
+test result: ok. 1 passed
+```
+
+说明：本机当前 `Get-PnpDevice -Class Ports` 只列出 phantom 端口（COM19
+`Present=False`、`Problem=CM_PROB_PHANTOM`），`SerialPort.list()` 返回 `[]`，所以真实
+Host 的 `ports.list` 也是空数组。这不是 Rune 硬编码或过滤：同一 Host 在注入端口目录后
+立即返回 COM19。
+
+验证 2：真实 Host 进程 + 端口目录注入 COM19（只替换 catalog.list 的数据源，HTTP/RPC/
+dispatcher/动作面/protocol 都是生产 Host），Rune 用生产 `rpc_envelope` + `parse_ports`：
+
+```
+R5_PORTS=[("COM19", "USB 串行设备 (COM19)", false)]
+test result: ok. 1 passed
+```
+
+验证 3：UI 选择器投影测试（`display.rs` `r5_tests`）：
+
+```
+port_catalog_projects_com19_into_picker ... ok
+```
+
+断言：`port_items` 出现 value=`COM19`、label=`COM19 · USB 串行设备 (COM19)`；
+`selected_port_label` 显示同一标签；选中后 `stableId` 写入
+`USB\VID_303A&PID_1001&MI_00\R5FIXTURE`。
+
+Live 测试入口：`host_source.rs:3030` `live_ports_list_uses_production_parse_path`，
+默认 `#[ignore]`；验证时设置 `R5_HOST_URL`/`R5_HOST_TOKEN` 后
+`cargo test -- --ignored live_ports_list`。
+
+## 6. 树头三键与重复新建入口（P0）
+
+- `display.rs:1079` 搜索键 label/help/aria = `搜索会话`。
+- `display.rs:1086` 历史键 = `历史`（不是「历史会话」）。
+- `display.rs:1097` 新建项目键 = `新建项目`（不是「新建会话/新建项目会话」），点击打开
+  480px 模态。
+- 顺序保持 搜索会话 → 历史 → 新建项目，图标 SearchGlyph/HistoryGlyph/FolderPlusGlyph 16。
+- 搜索输入框 placeholder `搜索会话`，Escape 关闭（`display.rs:1032` + `on_input_key`）。
+- `display.rs:1184` `tree_empty` 只剩空容器 `el().key("tree-empty").w_full().px(12).py(16)`，
+  不再画「新建会话」链接；空树唯一入口是侧栏大按钮与树头「新建项目」。
+- 侧栏大按钮可见文案仍是「新会话」，a11y label 改为「新建会话」（`display.rs:983`）。
+
+## 7. 设置下拉变点击循环（P0）
+
+- 旧 `select_control` 点击循环已删除（全文件无 `fn select_control`）。
+- 统一下拉组件：
+  - `display.rs:153` `dropdown_trigger`：29 高、`pl(8) pr(11)`、radius 8、当前值
+    `UI_12_TNUM` 垂直居中、右侧 `select_chevron`。
+  - `display.rs:658` `dropdown_overlay`：整屏透明 scrim 点外关闭；选项浮层
+    `anchored(anchor, Bottom, Start, 4)`；当前项 accent_soft；禁用项 .6；最多同时一个。
+  - `main.rs:1765` 全局 Escape 关闭下拉。
+- 已改用真实下拉的控件：
+  - 设置：范围（全部项目/当前项目/当前会话）、发送方式（发送栏/命令行）。
+  - 过滤：标签模式（前缀/精确）。
+  - 历史日志查看器：来源（全部/RX/TX/SYS）。
+  - 发送栏：行尾（CRLF/LF/CR/无）、编码（UTF-8/ASCII）。
+  - 新建会话卡/模态：项目、端口、在线策略、波特率、分支、SSH 档案、认证方式、
+    数据位/校验/停止位/流控、缺席超时。
+  - SSH 卡：项目、认证方式（临时密码/已有密钥/托管密钥）、配置档案。
+- 说明：发送栏的 `发送栏/命令行` 与编码旧版是段选/选择语义；R5 统一为同一浮层组件，
+  不再点击循环。
+
+## 8. 回归与守卫
+
+```
+cargo test --target-dir D:\rune-target
+test result: ok. 81 passed; 0 failed
+
+node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+tests 37 / pass 37 / fail 0
+```
+
+`.gitattributes` 补齐 `*.tsv text eol=lf`、`*.sha256 text eol=lf`，修复 ui-copy 证据
+文件未钉住导致的编码守卫失败（基线遗留）。
+
+## 9. 已知限制（如实记录）
+
+1. 本机 COM19 当前是 phantom PnP 记录（未插设备），真实 Host `ports.list` 返回 `[]`；
+   COM19 的协议级验证使用真实 Host + 注入 catalog 数据，非硬编码。插上设备后同一路径
+   会直接列出实际端口。
+2. 旧 `.sh-tree-row` 的 `background-clip: padding-box` 让行背景左右各缩 3px；Rune 无对应
+   属性，当前保留 3px 透明边框占位（内容位置正确），背景铺满边框盒属于平台渲染差异。

@@ -30,13 +30,24 @@ pub enum Frame {
     Bytes(Vec<u8>),
     Offline,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileOption {
+    pub id: String,
+    pub alias: String,
+    pub key_status: String,
+}
 pub struct Panel {
     pub form: bool,
-    pub managed: bool,
+    /// R5 §7：旧 SSH_AUTH_MODES 顺序 legacy=0 / external=1 / managed=2。
+    pub auth_mode: u8,
+    pub project: String,
+    pub name: TextEdit,
     pub profile: TextEdit,
+    pub profiles: Vec<ProfileOption>,
     pub host: TextEdit,
     pub user: TextEdit,
     pub port: TextEdit,
+    pub identity: TextEdit,
     pub password: TextEdit,
     pub input: TextEdit,
     pub note: String,
@@ -51,11 +62,15 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             form: false,
-            managed: false,
+            auth_mode: 0,
+            project: String::new(),
+            name: TextEdit::new(""),
             profile: TextEdit::new(""),
+            profiles: Vec::new(),
             host: TextEdit::new(""),
             user: TextEdit::new(""),
             port: TextEdit::new("22"),
+            identity: TextEdit::new(""),
             password: TextEdit::new("").secure(),
             input: TextEdit::new(""),
             note: String::new(),
@@ -118,34 +133,60 @@ pub fn sync(s: &mut State) {
 }
 pub fn open(s: &mut State) {
     let p = &mut s.ssh;
-    let opts = if p.managed {
-        let Ok(port @ 1..) = p.port.text.parse::<u16>() else {
-            s.host_action_error = Some("SSH 端口无效".into());
-            return;
-        };
-        if p.host.text.trim().is_empty()
-            || p.user.text.trim().is_empty()
-            || p.password.text.is_empty()
-        {
-            s.host_action_error = Some("托管密钥需要主机、用户与首次安装密码".into());
-            return;
-        }
-        format!(
-            r#"{{"host":"{}","user":"{}","port":{port},"managedKey":true,"password":"{}"}}"#,
-            json_escape(p.host.text.trim()),
-            json_escape(p.user.text.trim()),
-            json_escape(&p.password.text)
-        )
-    } else {
-        if p.profile.text.trim().is_empty() {
-            s.host_action_error = Some("请填写 SSH 档案 ID".into());
-            return;
-        }
-        format!(
-            r#"{{"profileId":"{}"}}"#,
-            json_escape(p.profile.text.trim())
-        )
+    let host = p.host.text.trim().to_string();
+    let user = p.user.text.trim().to_string();
+    if host.is_empty() || user.is_empty() {
+        s.host_action_error = Some("请填写 SSH 主机和用户".into());
+        return;
+    }
+    let Ok(port @ 1..=65535) = p.port.text.trim().parse::<u16>() else {
+        s.host_action_error = Some("SSH 端口无效".into());
+        return;
     };
+    let mut fields: Vec<String> = vec![
+        format!(r#""host":"{}""#, json_escape(&host)),
+        format!(r#""user":"{}""#, json_escape(&user)),
+        format!(r#""port":{port}"#),
+    ];
+    if !p.project.trim().is_empty() {
+        fields.push(format!(r#""projectKey":"{}""#, json_escape(p.project.trim())));
+    }
+    if !p.name.text.trim().is_empty() {
+        fields.push(format!(r#""name":"{}""#, json_escape(p.name.text.trim())));
+    }
+    match p.auth_mode {
+        2 => {
+            if !p.profile.text.trim().is_empty() {
+                fields.push(format!(r#""profileId":"{}""#, json_escape(p.profile.text.trim())));
+                if !p.password.text.is_empty() {
+                    fields.push(format!(r#""password":"{}""#, json_escape(&p.password.text)));
+                }
+            } else {
+                if p.password.text.is_empty() {
+                    s.host_action_error = Some("托管密钥需要主机、用户与首次安装密码".into());
+                    return;
+                }
+                fields.push(r#""managedKey":true"#.to_string());
+                fields.push(format!(r#""password":"{}""#, json_escape(&p.password.text)));
+            }
+        }
+        1 => {
+            if p.identity.text.trim().is_empty() {
+                s.host_action_error = Some("已有密钥需要身份文件".into());
+                return;
+            }
+            fields.push(format!(r#""identityFile":"{}""#, json_escape(p.identity.text.trim())));
+            if !p.password.text.is_empty() {
+                fields.push(format!(r#""password":"{}""#, json_escape(&p.password.text)));
+            }
+        }
+        _ => {
+            if !p.password.text.is_empty() {
+                fields.push(format!(r#""password":"{}""#, json_escape(&p.password.text)));
+            }
+        }
+    }
+    let opts = format!("{{{}}}", fields.join(","));
     p.password = TextEdit::new("").secure();
     if enqueue(s, String::new(), Op::Open(Options(opts))) {
         s.ssh.note = "正在连接…".into();
@@ -288,12 +329,23 @@ pub fn receive(s: &mut State, id: String, name: &str, result: Result<Json, Strin
             }
             "已连接".into()
         }
-        "档案" => items(&v, "profiles")
-            .iter()
-            .map(|v| field(v, "id"))
-            .take(6)
-            .collect::<Vec<_>>()
-            .join(" · "),
+        "档案" => {
+            s.ssh.profiles = items(&v, "profiles")
+                .iter()
+                .filter_map(|profile| {
+                    let id = field(profile, "id").trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    Some(ProfileOption {
+                        id: id.to_string(),
+                        alias: field(profile, "alias").to_string(),
+                        key_status: field(profile, "keyStatus").to_string(),
+                    })
+                })
+                .collect();
+            format!("{} 个档案", s.ssh.profiles.len())
+        }
         "主机密钥" => format!("最近 {} 条变更", items(&v, "changes").len()),
         "守卫" => {
             let g = v.get("guard").unwrap_or(&Json::Null);

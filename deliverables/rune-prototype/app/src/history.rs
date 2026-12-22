@@ -94,6 +94,8 @@ pub struct HistoryState {
     pub viewer_to: TextEdit,
     pub viewer_source: u8,
     pub viewer_page: u32,
+    /// 旧 archive-viewer 的 `droppedOldest`：Host 报告的最旧行丢弃数（没有报告就是 0）。
+    pub viewer_dropped: u64,
 }
 
 impl Default for HistoryState {
@@ -133,6 +135,7 @@ impl Default for HistoryState {
             viewer_to: TextEdit::new(""),
             viewer_source: 0,
             viewer_page: 1,
+            viewer_dropped: 0,
         }
     }
 }
@@ -408,6 +411,7 @@ pub fn read_session(s: &mut State, session_id: &str, directory_name: &str, name:
     s.history.next_offset = 0;
     s.history.eof = false;
     s.history.bad_lines = 0;
+    s.history.viewer_dropped = 0;
     s.history.read_error = None;
     s.history.read_pending = true;
     let request = send(
@@ -536,6 +540,12 @@ pub fn apply_result(s: &mut State, request_id: u64, outcome: B6Outcome) {
                             .saturating_add(bad)
                             .saturating_add(num_of(&value, "badLines").unwrap_or(0.0).max(0.0) as u64);
                         s.history.eof = bool_of(&value, "eof").unwrap_or(true);
+                        let dropped = ["dropped", "droppedOldest", "droppedLines"]
+                            .into_iter()
+                            .find_map(|key| num_of(&value, key))
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        s.history.viewer_dropped = s.history.viewer_dropped.saturating_add(dropped as u64);
                         s.history.next_offset = num_of(&value, "nextOffsetBytes")
                             .unwrap_or(s.history.next_offset as f64)
                             .max(0.0) as u64;

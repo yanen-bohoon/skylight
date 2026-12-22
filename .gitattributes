@@ -162,3 +162,6 @@ scripts/debug-d0/s2-summarize.py text eol=lf
 Cargo.lock text eol=lf
 *.jsonl text eol=lf
 *.py text eol=lf
+# ui-copy 证据表/校验清单是文本，编码守卫要求按 LF 钉住。
+*.tsv text eol=lf
+*.sha256 text eol=lf

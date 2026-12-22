@@ -599,11 +599,13 @@ fn shutdown_session(mut session: HostSession, reason: &str) {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    eprintln!(
-        "[host] host.shutdown {}ms 未退出，终止本进程拉起的 Host pid={}",
-        SHUTDOWN_TIMEOUT_MS,
-        child.id()
-    );
+    if crate::stderr_diagnostics_enabled() {
+        eprintln!(
+            "[host] host.shutdown {}ms 未退出，终止本进程拉起的 Host pid={}",
+            SHUTDOWN_TIMEOUT_MS,
+            child.id()
+        );
+    }
     let _ = child.kill();
     let _ = child.wait();
 }

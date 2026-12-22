@@ -685,6 +685,26 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             let ids: Vec<String> = s.host_sessions.iter().map(|session| session.id.clone()).collect();
             s.observe_reading.retain(|id, _| ids.contains(id));
         }
+        HostEvent::Ports { request_id, outcome } => {
+            // 只认最新一轮请求（旧响应直接丢）；失败保留上一拍目录，只记录原因。
+            if request_id != s.ports_seq {
+                return;
+            }
+            match outcome {
+                Ok(value) => {
+                    s.ports = host_source::parse_ports(&value);
+                    s.ports_error = None;
+                    // 选择值已不在目录里时保留旧值（卡片会把它补成第一项，旧卡片同样处理）。
+                }
+                Err(failure) => {
+                    s.ports_error = Some(if failure.message.is_empty() {
+                        failure.code
+                    } else {
+                        format!("{}（{}）", failure.message, failure.code)
+                    });
+                }
+            }
+        }
         HostEvent::DeviceState { device_id, json, at } => {
             crate::observe::apply_device_state(&mut s.observe, &device_id, &json, at);
         }

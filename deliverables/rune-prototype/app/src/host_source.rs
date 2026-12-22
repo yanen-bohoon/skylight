@@ -35,6 +35,7 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
+        "ports.list",
 ];
 
 /// B6：只读观测轮询间隔（与 Electron v1.3 `DEVICE_STATUS_POLL_MS` 同口径）。
@@ -96,6 +97,43 @@ impl SessionInfo {
     pub fn online(&self) -> bool {
         self.state == "open" && self.presence == "online"
     }
+}
+
+/// R5 §5：`ports.list` 的单个端口（Host `serial-port-catalog.js` 形状的只读子集）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortInfo {
+    pub path: String,
+    /// 旧版卡片标签 `path · name`；Host 没给 friendlyName 时回落 path。
+    pub name: String,
+    pub manufacturer: String,
+    pub stable_id: String,
+    pub kind: String,
+    pub in_use: bool,
+}
+
+/// 解析 `ports.list` 的 `value.ports`（无参数动作；只读枚举，不打开任何端口）。
+pub(crate) fn parse_ports(value: &Json) -> Vec<PortInfo> {
+    let Some(rows) = value.get("ports").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    let text = |row: &Json, key: &str| row.get(key).and_then(Json::as_str).unwrap_or("").to_string();
+    rows.iter()
+        .filter_map(|row| {
+            let path = text(row, "path");
+            if path.is_empty() {
+                return None;
+            }
+            let name = text(row, "name");
+            Some(PortInfo {
+                name: if name.is_empty() { path.clone() } else { name },
+                path,
+                manufacturer: text(row, "manufacturer"),
+                stable_id: text(row, "stableId"),
+                kind: text(row, "kind"),
+                in_use: row.get("inUse").and_then(Json::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +223,8 @@ pub enum HostEvent {
     Flash { request_id: u64, outcome: FlashRpcOutcome },
     /// B6：`devices.list` 只读投影（壳专用；无任何调试动作调用）。
     DeviceList { json: Json, at: f64 },
+    /// R5 §5：`ports.list` 的原始信封结果（只读端口目录）。
+    Ports { request_id: u64, outcome: Result<Json, RpcFailure> },
     /// B6：某匹配设备的 `devices.state` 只读投影（含 `recent`）。
     DeviceState { device_id: String, json: Json, at: f64 },
     /// B6：单设备状态读取失败（保留上一拍数据并提示）。
@@ -281,6 +321,8 @@ pub(crate) enum HostCommand {
     FlashCancel(u64),
     /// B6：历史/归档只读请求（经独立单槽线程，不阻塞输入/会话命令）。
     B6(B6Request),
+    /// R5 §5：新建会话打开期间的端口目录轮询（只读 `ports.list`，独立线程）。
+    PortsList { request_id: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -457,6 +499,16 @@ fn run_commands(
             wake();
         });
     }
+    // R5 §5：端口目录轮询也走独立单槽线程；丢弃过期请求由主线程按 request_id 过滤。
+    let (ports_tx, ports_rx) = std::sync::mpsc::sync_channel::<(Endpoint, u64)>(2);
+    {
+        let (events, wake) = (tx.clone(), waker.clone());
+        thread::spawn(move || while let Ok((ep, request_id)) = ports_rx.recv() {
+            let outcome = rpc_envelope(&ep.host, ep.port, &ep.token, "ports.list", "{}", Duration::from_secs(10));
+            send_main(&events, HostEvent::Ports { request_id, outcome });
+            wake();
+        });
+    }
     let stream_generation=Arc::new(AtomicU64::new(0));
     while let Ok(command) = commands.recv() {
         let current = endpoint.lock().ok().and_then(|guard| guard.clone());
@@ -504,6 +556,27 @@ fn run_commands(
                     HostEvent::B6 {
                         request_id,
                         outcome: B6Outcome::Failure(RpcFailure {
+                            code: "host/not-ready".to_string(),
+                            message: "Host 尚未就绪".to_string(),
+                            status: None,
+                            transport: false,
+                        }),
+                    },
+                ),
+            }
+            waker();
+            continue;
+        }
+        if let HostCommand::PortsList { request_id } = command {
+            match current {
+                Some(ep) => {
+                    let _ = ports_tx.try_send((ep, request_id));
+                }
+                None => send_main(
+                    &tx,
+                    HostEvent::Ports {
+                        request_id,
+                        outcome: Err(RpcFailure {
                             code: "host/not-ready".to_string(),
                             message: "Host 尚未就绪".to_string(),
                             status: None,
@@ -580,7 +653,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::Flash(..) | HostCommand::FlashCancel(..) | HostCommand::B6(..) => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::Flash(..) | HostCommand::FlashCancel(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } => unreachable!(),
         HostCommand::Activate(target) => {
             let params = match target {
                 Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
@@ -2698,6 +2771,7 @@ mod readonly_guard {
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
+        "ports.list",
     ];
     /// host_source.rs 里静态出现的 rpc / rpc_envelope 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
     const EXPECTED_CALL_SITES: &[&str] = &[
@@ -2713,6 +2787,7 @@ mod readonly_guard {
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
+        "ports.list",
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
@@ -2945,6 +3020,35 @@ mod readonly_guard {
         drop(listener);
         let error = super::rpc("127.0.0.1", port, "token", "serial.reset", "{}").unwrap_err();
         assert!(error.contains("只读守卫"), "写动作必须在发起连接前被拒绝，实际：{error}");
+    }
+
+    /// R5 §5 现场验证：对真实运行中的 Host 调 `ports.list`，再用 Rune 的生产解析路径
+    /// `parse_ports` 读回。默认忽略；验证时传 `R5_HOST_URL`/`R5_HOST_TOKEN` 后跑
+    /// `cargo test -- --ignored live_ports_list`。
+    #[test]
+    #[ignore = "live Host: set R5_HOST_URL and R5_HOST_TOKEN"]
+    fn live_ports_list_uses_production_parse_path() {
+        let url = std::env::var("R5_HOST_URL").expect("R5_HOST_URL");
+        let token = std::env::var("R5_HOST_TOKEN").expect("R5_HOST_TOKEN");
+        let rest = url.strip_prefix("http://").expect("http url");
+        let (host, port) = rest.rsplit_once(':').expect("host:port");
+        let value = super::rpc_envelope(
+            host,
+            port.parse().expect("port"),
+            &token,
+            "ports.list",
+            "{}",
+            std::time::Duration::from_secs(10),
+        )
+        .expect("ports.list");
+        let ports = super::parse_ports(&value);
+        println!(
+            "R5_PORTS={:?}",
+            ports
+                .iter()
+                .map(|port| (port.path.clone(), port.name.clone(), port.in_use))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -142,6 +142,9 @@ pub const UI_10_5: rune::TextStyle = rune::TextStyle::new(10.5, 400.0).lh(14.0);
 pub const UI_11: rune::TextStyle = rune::TextStyle::new(11.0, 500.0).lh(14.0);
 pub const UI_11_TIGHT: rune::TextStyle = rune::TextStyle::new(11.0, 500.0).lh(11.0);
 pub const UI_12: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(18.0);
+/// R5 §3/§4：旧 `.dsl-input/.dsl-select` 的 `font-variant-numeric: tabular-nums`（12px 输入/下拉）。
+pub const UI_12_TNUM: rune::TextStyle =
+    rune::TextStyle::new(12.0, 400.0).lh(18.0).features("'tnum' 1");
 pub const UI_12_LH20: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(20.0);
 pub const UI_12_MED: rune::TextStyle = rune::TextStyle::new(12.0, 500.0).lh(18.0);
 pub const UI_12_STRONG: rune::TextStyle = rune::TextStyle::new(12.0, 600.0).lh(18.0);

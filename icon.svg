@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
-  <rect x="4.2" y="6.4" width="27.6" height="23.2" rx="4.6" stroke="#4f9cb5" stroke-width="1.8"/>
-  <path d="M8.2 9.4v1.7M11.4 9.4v1.1M14.6 9.4v1.7M17.8 9.4v1.1M21 9.4v1.7M24.2 9.4v1.1M27.4 9.4v1.7" stroke="#4f9cb5" stroke-width="1" stroke-linecap="round" opacity=".55"/>
-  <path d="M7.6 20.6h3.1l1.9-4.3 2.6 7.5 2.3-5.4 1.7 2.2h2.4" stroke="#4f9cb5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M23.4 14.1v10.7l2.7-2.4 1.5 3.4 1.9-.8-1.5-3.4h3.2z" fill="#e2a24f"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <title>明窗 Skylight</title>
+  <rect width="256" height="256" rx="56" fill="#1B1B1C"/>
+  <g transform="translate(30 30) scale(5.44444)">
+    <path d="M4.4 25C4 24.3 4 23.7 4.3 22.3L6.8 10.6C7.4 7.8 9 6.4 11.9 6.4H27.9C30.7 6.4 32.1 8.1 31.5 10.9L28.4 25.4C27.8 28.2 26.2 29.6 23.3 29.6H19.9" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M19 11H27L22.49 19H19.9L18.96 15.95Q18.65 14.95 17.98 15.75L15.25 19H13.26ZM5 30.5L11.82 21H15.72Q16.15 21 16.42 20.67L17.78 19.05L18.18 20.35Q18.38 21 19.05 21H21.36L16 30.5Z" fill="#FFFFFF"/>
+  </g>
 </svg>

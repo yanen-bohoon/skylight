@@ -30,6 +30,8 @@ pub const PLAY: &str = "m8 5 10 7-10 7V5Z";
 pub const CLEAR: &str = "M5 7h14M9 7V5.5h6V7m-8 0 .8 12h8.4L17 7 M10 10.5v5M14 10.5v5";
 /// `FilterGlyph`。
 pub const FILTER: &str = "M4 5h16l-6.5 7.5V19l-3 1v-7.5L4 5Z";
+/// `RenameGlyph`：24 视框铅笔（旧右键菜单 14px 线性图标）。
+pub const RENAME: &str = "M4 20h4l10-10-4-4L4 16v4Z M13.5 6.5l4 4";
 /// `CloseGlyph`。
 pub const CLOSE: &str = "m6 6 12 12M18 6 6 18";
 /// `ChevronGlyph`。
@@ -216,6 +218,15 @@ pub fn tri_down(w: f32, h: f32, color: Color) -> El {
         .view_box(w, h)
         .fill_svg(&path, color);
     canvas(shape).size(w, h)
+}
+
+/// R5 §4/§7：旧 `.dsl-select` 的 chevron——`appearance:none` + 两个 4px 渐变箭头，
+/// 拼成宽 8、高 4 的 V（`background-position: right 11px/7px, top 13px`）。
+pub fn select_chevron(color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(8.0, 4.0)
+        .stroke_svg("M0.5 0.5L4 3.5L7.5 0.5", 1.0, LineCap::Butt, color);
+    canvas(shape).size(8.0, 4.0)
 }
 
 /// 原生复选框的勾（13 网格路径，描边约 1.7px）。

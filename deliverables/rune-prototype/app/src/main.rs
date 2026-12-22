@@ -10,6 +10,9 @@
 //! - `host_adapter`：Host 事件 → 状态投影；
 //! - 本文件：共享状态定义、场景夹具、轮询循环、可选的 R3 帧日志与测试。
 
+// R5 §1：release 是 GUI 子系统（PE subsystem=2），不弹控制台；debug/test 保持控制台可看日志。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod display;
 mod flash;
 mod guard;
@@ -61,6 +64,36 @@ struct OptimisticOpen {
     reason: String,
 }
 
+/// R5 §7：所有旧版 `<select>` 语义控件的浮层列表身份（点击展开选项，不是点一下切下一个值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropdownId {
+    SettingsScope,
+    SettingsSendMode,
+    FilterTagMode,
+    HistoryViewerSource,
+    NewSessionProject,
+    NewSessionPort,
+    NewSessionPresence,
+    NewSessionBaud,
+    NewSessionModalProject,
+    NewSessionModalPort,
+    NewSessionModalPresence,
+    NewSessionModalBaud,
+    NewSessionDataBits,
+    NewSessionParity,
+    NewSessionStopBits,
+    NewSessionFlow,
+    NewSessionModalAuthMode,
+    NewSessionModalProfile,
+    NewSessionModalBranch,
+    NewSessionAbsence,
+    SshProject,
+    SshAuthMode,
+    SshProfile,
+    SendEnding,
+    SendEncoding,
+}
+
 struct State {
     scene: Scene,
     dark: bool,
@@ -94,18 +127,43 @@ struct State {
     tree_search_open: bool,
     tree_search: TextEdit,
     /// R1（item 12-16）：侧栏内联新建会话草稿 / 480px 新建模态。
+    /// R5 §4：项目/端口/在线策略/波特率都是旧版 select（下拉弹层），项目留空 = 不分组（默认）。
     new_session_stage: u8,
-    new_session_project: usize,
+    new_session_project: String,
     new_session_name: TextEdit,
-    new_session_port: TextEdit,
-    new_session_baud: TextEdit,
-    new_session_presence: u8,
+    new_session_port: String,
+    new_session_port_stable: String,
     new_session_stable: TextEdit,
+    new_session_baud: u32,
+    new_session_presence: u8,
+    new_session_host: TextEdit,
+    new_session_user: TextEdit,
+    new_session_ssh_port: TextEdit,
+    new_session_password: TextEdit,
+    new_session_identity: TextEdit,
+    new_session_auth_mode: u8,
+    new_session_profile: String,
+    new_session_data_bits: u8,
+    new_session_parity: u8,
+    new_session_stop_bits: u8,
+    new_session_flow: u8,
+    new_session_absence: u32,
+    new_session_rts: bool,
+    new_session_dtr: bool,
     new_session_advanced: bool,
     new_session_error: Option<String>,
+    new_session_connecting: bool,
+    new_session_connect_at: f64,
     new_session_modal: bool,
     new_session_modal_type: u8,
     ns_seq: u64,
+    /// R5 §5：新建会话打开期间每 1500ms 拉一次 `ports.list` 的本机串口目录。
+    ports: Vec<host_source::PortInfo>,
+    ports_seq: u64,
+    ports_poll_at: f64,
+    ports_error: Option<String>,
+    /// R5 §7：当前展开的旧版 select 浮层（同一时刻只开一个）。
+    dropdown_open: Option<DropdownId>,
     /// 最近一帧的时钟（hover 计时用）。
     now: f64,
     project_open: bool,
@@ -153,8 +211,6 @@ struct State {
     /// R2 (F12)：标签条拖拽排序。
     host_tab_drag: Option<String>,
     host_tab_drop: Option<String>,
-    /// R2 31：发送栏 62px 下拉（0 无 / 1 行尾 / 2 编码）。
-    send_select: u8,
     /// R2 37：串口工具入口（旧版没有横向工具条，入口收进工具栏弹层）。
     serial_menu_open: bool,
     /// R2 32：状态横幅夹具开关（旧 terminal-view 的 stream-silent/frozen/close-failed/debug-waiting）。
@@ -312,6 +368,8 @@ const MAX_LINES: usize = 2000;
 /// Host 事件队列容量（有界）与每帧最多处理事件数（批量上限）。
 const HOST_EVENT_QUEUE: usize = 256;
 const MAX_HOST_EVENTS_PER_POLL: usize = 64;
+/// R5 §5：与旧版 `PORT_POLL_INTERVAL_MS` 同口径（1500ms）。
+const PORT_POLL_INTERVAL_S: f64 = 1.5;
 
 impl Default for State {
     fn default() -> Self {
@@ -372,17 +430,39 @@ impl Default for State {
             tree_search_open: false,
             tree_search: TextEdit::new(""),
             new_session_stage: 0,
-            new_session_project: 0,
+            new_session_project: String::new(),
             new_session_name: TextEdit::new(""),
-            new_session_port: TextEdit::new(""),
-            new_session_baud: TextEdit::new("115200"),
-            new_session_presence: 0,
+            new_session_port: String::new(),
+            new_session_port_stable: String::new(),
             new_session_stable: TextEdit::new(""),
+            new_session_baud: 115200,
+            new_session_presence: 0,
+            new_session_host: TextEdit::new(""),
+            new_session_user: TextEdit::new(""),
+            new_session_ssh_port: TextEdit::new("22"),
+            new_session_password: TextEdit::new("").secure(),
+            new_session_identity: TextEdit::new(""),
+            new_session_auth_mode: 1,
+            new_session_profile: String::new(),
+            new_session_data_bits: 8,
+            new_session_parity: 0,
+            new_session_stop_bits: 1,
+            new_session_flow: 0,
+            new_session_absence: 0,
+            new_session_rts: false,
+            new_session_dtr: false,
             new_session_advanced: false,
             new_session_error: None,
+            new_session_connecting: false,
+            new_session_connect_at: 0.0,
             new_session_modal: false,
             new_session_modal_type: 0,
             ns_seq: 0,
+            ports: Vec::new(),
+            ports_seq: 0,
+            ports_poll_at: 0.0,
+            ports_error: None,
+            dropdown_open: None,
             now: 0.0,
             project_open: true,
             selected: !host_mode,
@@ -420,7 +500,6 @@ impl Default for State {
             log_wrap_cols: 0,
             host_tab_drag: None,
             host_tab_drop: None,
-            send_select: 0,
             serial_menu_open: false,
             stream_silent_secs: 0,
             stream_frozen_skipped: 0,
@@ -904,7 +983,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.selected = false;
         s.tab_open = false;
         s.ssh.form = true;
-        s.ssh.managed = false;
+        s.ssh.auth_mode = 2;
         s.ssh.profile = TextEdit::new("prod-1");
         s.ssh.id = Some("s3".to_string());
         s.host_action_error = None;
@@ -1032,7 +1111,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.selected = false;
         s.tab_open = false;
         s.ssh.form = true;
-        s.ssh.managed = false;
+        s.ssh.auth_mode = 2;
         s.ssh.profile = TextEdit::new("prod-1");
         s.ssh.id = Some("s3".to_string());
         s.host_action_error = None;
@@ -1515,6 +1594,51 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         tx.instant();
         changed = true;
     }
+    // R5 §5：新建会话卡/480 模态的串口步骤打开期间，每 1500ms 请求一次 `ports.list`。
+    let serial_draft_ports = (s.new_session_open && s.new_session_stage == 1)
+        || (s.new_session_modal && s.new_session_modal_type == 0);
+    if s.host_mode && serial_draft_ports && s.host_cmd.is_some() {
+        if s.ports_poll_at <= 0.0 {
+            s.ports_poll_at = now;
+        }
+        if now >= s.ports_poll_at {
+            s.ports_seq += 1;
+            let request_id = s.ports_seq;
+            if let Some(command_tx) = &s.host_cmd {
+                let _ = command_tx.try_send(host_source::HostCommand::PortsList { request_id });
+            }
+            s.ports_poll_at = now + PORT_POLL_INTERVAL_S;
+        }
+        tx.wake_at(s.ports_poll_at);
+    } else {
+        s.ports_poll_at = 0.0;
+    }
+    // R5 §4：卡片/模态在提交后显示「连接中…」，Host 会话出现（或 8s 无回执）即收尾。
+    if s.new_session_connecting {
+        let ssh = s.new_session_modal && s.new_session_modal_type == 1;
+        let key = if ssh {
+            s.new_session_host.text.trim().to_string()
+        } else {
+            s.new_session_port.clone()
+        };
+        let opened = !key.is_empty()
+            && s.host_sessions.iter().any(|session| {
+                session.state != "error"
+                    && (session.path == key || (ssh && session.host == key))
+            });
+        if opened {
+            s.new_session_connecting = false;
+            s.new_session_open = false;
+            s.new_session_modal = false;
+            changed = true;
+        } else if s.now >= s.new_session_connect_at {
+            s.new_session_connecting = false;
+            s.new_session_error = Some("连接超时：Host 未回报会话".to_string());
+            changed = true;
+        } else {
+            tx.wake_at(s.new_session_connect_at);
+        }
+    }
     ssh::sync(s);
     serial::sync_draft(s);
     flash::sync(s);
@@ -1564,6 +1688,14 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
 }
 
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// R5 §1：release 的 GUI 进程没有控制台；诊断输出只在 debug 构建、显式
+/// `SKYLIGHT_STDERR_LOG` 或性能帧日志（`SKYLIGHT_R3_FRAME_LOG`，perf-p4 的既有用法）下写 stderr。
+pub(crate) fn stderr_diagnostics_enabled() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var_os("SKYLIGHT_STDERR_LOG").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("SKYLIGHT_R3_FRAME_LOG").is_some_and(|value| !value.is_empty())
+}
 
 /// R3 性能复测用的可选真窗口帧日志（仅设置 `SKYLIGHT_R3_FRAME_LOG` 时打开/注册回调；
 /// 未设置时应用路径不打开文件、不注册 frame hook，避免影响正常原型运行）。
@@ -1617,7 +1749,9 @@ fn open_r3_frame_log(path: &str) -> Option<std::rc::Rc<std::cell::RefCell<R3Fram
             Some(std::rc::Rc::new(std::cell::RefCell::new(log)))
         }
         Err(error) => {
-            eprintln!("R3_FRAME_LOG_OPEN_FAILED path={path} error={error}");
+            if stderr_diagnostics_enabled() {
+                eprintln!("R3_FRAME_LOG_OPEN_FAILED path={path} error={error}");
+            }
             None
         }
     }
@@ -1625,6 +1759,15 @@ fn open_r3_frame_log(path: &str) -> Option<std::rc::Rc<std::cell::RefCell<R3Fram
 
 /// R1 F5：旧 shell/main.mjs:783-784 BrowserWindow 的 icon 用 shell/icon.png（256×256 位图）。
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../../shell/icon.png");
+
+/// R5 §7：下拉浮层的键盘关闭（Esc）；没有打开的下拉时不消费按键。
+fn escape_dropdown(s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
+    if ev.key == rune::Key::Escape && s.dropdown_open.is_some() {
+        s.dropdown_open = None;
+        return true;
+    }
+    false
+}
 
 fn main() {
     // R1 F5：Windows 任务栏 / Alt+Tab 窗口图标与旧版 icon.png 一致。
@@ -1654,6 +1797,7 @@ fn main() {
             "Cascadia Mono,JetBrains Mono,Consolas,ui-monospace,monospace",
         ),
         poll: Some(poll),
+        on_key: Some(escape_dropdown),
         ..AppSpec::new("Skylight", (1280.0, 820.0), State::default, display::view)
     });
     let app = app
@@ -1661,7 +1805,9 @@ fn main() {
         .titlebar(rune::Titlebar::new(40.0))
         .on_ready(move |_| {
         if let Some(start) = PROCESS_START.get() {
-            eprintln!("FIRST_SCREEN_MS={}", start.elapsed().as_millis());
+            if stderr_diagnostics_enabled() {
+                eprintln!("FIRST_SCREEN_MS={}", start.elapsed().as_millis());
+            }
             if let Some(log) = &r3_log_ready {
                 let mut fields = vec![
                     "ready".to_string(),
