@@ -32,7 +32,7 @@ impl LogSource {
 #[derive(Clone)]
 pub(crate) struct LogLine {
     pub(crate) seq: u64,
-    pub(crate) text: Rc<String>,
+    pub(crate) text: Rc<str>,
     pub(crate) identity: u64,
     pub(crate) source: LogSource,
     /// 旧 log-view.js formatHostTime(line.hostTime)：Host 行时间戳（epoch ms）。
@@ -48,7 +48,7 @@ impl LogLine {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             seq,
-            text: Rc::new(text),
+            text: Rc::from(text),
             identity: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             source,
             host_time: None,
@@ -153,7 +153,7 @@ pub(crate) fn format_host_time(ms: Option<f64>) -> String {
 /// Only the current document is cached; selection owns its frozen Rc independently.
 #[derive(Default)]
 pub(crate) struct CopySnapshot {
-    cache: RefCell<Option<((u64, usize), Rc<Vec<Rc<String>>>)>>,
+    cache: RefCell<Option<((u64, usize), Rc<Vec<Rc<str>>>)>>,
 }
 
 pub(crate) fn fixture_line(index: usize) -> String {
@@ -199,6 +199,7 @@ impl State {
         self.lines.push_back(fixture_line_entry(seq));
         if self.lines.len() > MAX_LINES {
             self.lines.pop_front();
+            self.log_key_revision = self.log_key_revision.wrapping_add(1);
         }
         if self.paused {
             self.pending_count = self.pending_count.saturating_add(1).min(MAX_LINES);
@@ -214,6 +215,7 @@ impl State {
         self.lines.push_back(LogLine::new(seq, text));
         if self.lines.len() > MAX_LINES {
             self.lines.pop_front();
+            self.log_key_revision = self.log_key_revision.wrapping_add(1);
         }
         if self.paused {
             self.pending_count = self.pending_count.saturating_add(1).min(MAX_LINES);
@@ -231,7 +233,7 @@ impl State {
         out
     }
 
-    pub(crate) fn copy_snapshot(&self) -> Rc<Vec<Rc<String>>> {
+    pub(crate) fn copy_snapshot(&self) -> Rc<Vec<Rc<str>>> {
         let key = (self.log_revision, self.visible_count());
         let mut cache = self.copy_snapshot.cache.borrow_mut();
         if let Some((old, rows)) = cache.as_ref() {

@@ -20,6 +20,7 @@ mod guard;
 mod history;
 mod observe;
 mod projects;
+mod rows;
 mod serial;
 mod ssh;
 mod theme;
@@ -225,6 +226,11 @@ struct State {
     tab_open: bool,
     lines: std::collections::VecDeque<LogLine>,
     copy_snapshot: CopySnapshot,
+    /// P2：主副栏统一行缓存（RefCell 以适配 &State 视图构建）与主日志 key 拓扑版本。
+    row_cache: std::cell::RefCell<rows::RowCache>,
+    /// P2：终端网格（串口 VT / SSH）行缓存。
+    vt_row_cache: std::cell::RefCell<rows::VtRowCache>,
+    log_key_revision: u64,
     next_seq: u64,
     /// 交互模式下持续追加；场景下关闭，保证截图确定性。
     live: bool,
@@ -439,6 +445,17 @@ impl State {
         self.pending_dirty |= regions;
     }
 
+    /// P2：每帧开始同步主题（主题切换清理依赖主题的已构建行元素）。
+    pub(crate) fn begin_render_frame(&self, dark: bool) {
+        self.row_cache.borrow_mut().begin_frame(dark);
+        self.vt_row_cache.borrow_mut().begin_frame(dark);
+    }
+
+    /// P2：会话切换/清空时清空日志行缓存（主副栏共用）。
+    pub(crate) fn clear_log_row_cache(&self) {
+        self.row_cache.borrow_mut().clear();
+    }
+
     /// P1：隐藏/最小化切换。隐藏时只暂停非必要绘制（poll 不返回 changed、不请求即时帧），
     /// 采集/解析/状态应用继续；恢复显示时标记全部区域并从当前缓冲/快照同步重绘。
     pub(crate) fn set_window_visible(&mut self, visible: bool, tx: &mut rune::Tx) {
@@ -532,7 +549,6 @@ impl State {
             apply(&mut self.host_status);
         } else if let Some(buffer) = self.host_buffers.get_mut(session_id) {
             apply(&mut buffer.host_status);
-            buffer.revision = buffer.revision.wrapping_add(1);
         }
     }
 }
@@ -553,8 +569,8 @@ struct SessionBuffer {
     first_visible: usize,
     last_visible: usize,
     thumb_top: f32,
-    /// 该会话日志缓冲的内容版本（只在本会话日志变化时递增，供分栏局部重绘）。
-    revision: u64,
+    /// P2：分栏虚拟行 key 拓扑版本（仅在行集合/顺序变化时递增，状态变化不递增）。
+    lines_revision: u64,
 }
 
 impl Default for SessionBuffer {
@@ -573,7 +589,7 @@ impl Default for SessionBuffer {
             first_visible: 0,
             last_visible: 0,
             thumb_top: 13.0,
-            revision: 0,
+            lines_revision: 0,
         }
     }
 }
@@ -764,6 +780,14 @@ impl Default for State {
             tab_open: !host_mode,
             lines: if host_mode { Default::default() } else { fixture_lines() },
             copy_snapshot: CopySnapshot::default(),
+            row_cache: std::cell::RefCell::new(rows::RowCache::new(
+                rows::ROW_CACHE_CAPACITY,
+                rows::CONTENT_CACHE_CAPACITY,
+            )),
+            vt_row_cache: std::cell::RefCell::new(rows::VtRowCache::new(
+                rows::VT_ROW_CACHE_CAPACITY,
+            )),
+            log_key_revision: 0,
             next_seq: if host_mode { 1 } else { TOTAL_LINES as u64 },
             live: !host_mode && perf_feed == 0.0,
             next_append: 0.0,
@@ -2226,6 +2250,44 @@ fn log_p1_metrics(s: &State) {
         p.queue_dropped_events_total,
         p.queue_dropped_lines_total,
     );
+    // P2：主副栏统一行缓存 / 终端行缓存命中与有界统计（同一开关，不参与渲染）。
+    let row_cache = s.row_cache.borrow();
+    let rows = row_cache.stats();
+    let row_len = row_cache.row_len();
+    let content_len = row_cache.content_len();
+    let vt_cache = s.vt_row_cache.borrow();
+    let vt = vt_cache.stats();
+    let vt_len = vt_cache.len();
+    eprintln!(
+        "P2_METRICS now={:.3} log_rows={}/{}/{} main_rows={}/{} split_rows={}/{} content={}/{} log_cache_len={}/{} log_evict={}/{} log_clears={} row_theme_clears={} vt_rows={}/{}/{} serial_rows={}/{} ssh_rows={}/{} vt_len={} vt_evict={} vt_gen_purges={} vt_theme_clears={}",
+        s.now,
+        rows.row_hits,
+        rows.row_misses,
+        rows.row_hits.saturating_add(rows.row_misses),
+        rows.main_row_hits,
+        rows.main_row_misses,
+        rows.split_row_hits,
+        rows.split_row_misses,
+        rows.content_hits,
+        rows.content_misses,
+        row_len,
+        content_len,
+        rows.row_evictions,
+        rows.content_evictions,
+        rows.row_clears,
+        rows.theme_clears,
+        vt.hits,
+        vt.misses,
+        vt.hits.saturating_add(vt.misses),
+        vt.serial_hits,
+        vt.serial_misses,
+        vt.ssh_hits,
+        vt.ssh_misses,
+        vt_len,
+        vt.evictions,
+        vt.generation_purges,
+        vt.theme_clears,
+    );
 }
 
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -2439,7 +2501,7 @@ mod tests {
         s.append_line();
         let current = s.copy_snapshot();
         assert_eq!(current.len(), MAX_LINES);
-        assert_eq!(frozen[0].as_str(), fixture_line(0));
+        assert_eq!(frozen[0].as_ref(), fixture_line(0));
         assert!(Rc::ptr_eq(&current[0], &frozen[1]));
         s.lines.clear();
         s.lines.push_back(LogLine::new(0, "中文😀 replacement".into()));
@@ -2734,7 +2796,7 @@ mod tests {
 
         assert!(select_host_session(&mut s, "B"));
         assert_eq!(s.lines.len(), 2);
-        assert_eq!(s.lines[1].text.as_str(), "b2");
+        assert_eq!(s.lines[1].text.as_ref(), "b2");
         log_append(&mut s, "A", 1, 1, vec![(2, "a2".into())]);
         assert_eq!(s.lines.len(), 2, "活动会话 B 不受 A 事件影响");
         assert_eq!(s.host_buffers["A"].lines.len(), 2);
@@ -2744,7 +2806,7 @@ mod tests {
 
         assert!(select_host_session(&mut s, "A"));
         assert_eq!(s.lines.len(), 2);
-        assert_eq!(s.lines[1].text.as_str(), "a2");
+        assert_eq!(s.lines[1].text.as_ref(), "a2");
 
         assert!(select_host_session(&mut s, "S"), "SSH 会话可作为 tab 选中（终端 B4）");
         assert!(s.lines.is_empty());
@@ -2768,7 +2830,7 @@ mod tests {
         assert!(!s.host_subscriptions.contains_key("A"));
         assert_eq!(s.host_selected.as_deref(), Some("B"));
         assert_eq!(s.lines.len(), 1);
-        assert_eq!(s.lines[0].text.as_str(), "b1");
+        assert_eq!(s.lines[0].text.as_ref(), "b1");
 
         log_append(&mut s, "A", 1, 1, vec![(2, "stale-a".into())]);
         assert_eq!(s.host_selected.as_deref(), Some("B"));
@@ -3279,7 +3341,7 @@ mod tests {
         assert_eq!(s.lines.len(), 80, "洪泛会话本轮行上限内完整推进");
         assert_eq!(s.host_buffers["B"].lines.len(), 3, "安静会话同轮推进且不丢");
         assert_eq!(
-            s.host_buffers["B"].lines[2].text.as_str(),
+            s.host_buffers["B"].lines[2].text.as_ref(),
             "B3",
             "安静会话事件完整"
         );
@@ -3287,11 +3349,11 @@ mod tests {
 
         // 仅背景会话(buffer B)变化：更新缓冲但不递增活动日志版本，不触发重绘。
         let active_revision = s.log_revision;
-        let b_revision = s.host_buffers["B"].revision;
+        let b_revision = s.host_buffers["B"].lines_revision;
         hub.publish(hub_append("B", 2, std::iter::once(4)));
         let changed_background = poll(&mut s, 1.2, &mut tx);
         assert_eq!(s.host_buffers["B"].lines.len(), 4);
-        assert!(s.host_buffers["B"].revision > b_revision, "缓冲自身版本推进");
+        assert!(s.host_buffers["B"].lines_revision > b_revision, "背景缓冲行版本推进");
         assert_eq!(s.log_revision, active_revision, "背景会话不使活动日志失效");
         assert!(!changed_background, "背景缓冲变化不应全量重绘");
     }
@@ -3829,5 +3891,107 @@ mod tests {
                 host_source::HostEvent::Sessions(vec![host_si("A", "serial")]),
             );
         }
+    }
+
+    #[test]
+    fn p2_log_key_revision_and_row_cache_clear_on_overflow_reset_switch_clear() {
+        use std::rc::Rc;
+        let mut s = host_state();
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![host_si("A", "serial"), host_si("B", "serial")]),
+        );
+        subscribe(&mut s, "A", 1);
+        subscribe(&mut s, "B", 2);
+        log_state(&mut s, "A", 1, 1, host_source::LogStatus::default());
+        log_append(&mut s, "A", 1, 1, vec![(1, "a1".into())]);
+        let base = s.log_key_revision;
+        // 普通追加：key 前缀不变，append-only 版本不推进。
+        log_append(&mut s, "A", 1, 1, vec![(2, "a2".into())]);
+        assert_eq!(s.log_key_revision, base);
+
+        // 溢出丢最旧行：key 下标整体前移，必须推进 key 拓扑版本触发全量重核。
+        let big: Vec<(u64, String)> = (3..2003).map(|i| (i, format!("x{i}"))).collect();
+        log_append(&mut s, "A", 1, 1, big);
+        assert_eq!(s.lines.len(), MAX_LINES);
+        assert!(s.log_key_revision > base, "溢出必须推进 log_key_revision");
+        let after_overflow = s.log_key_revision;
+
+        // 重置（新行集合）同样推进版本并清缓存。
+        log_reset(&mut s, "A", 1, 2, vec![(1, "reset".into())]);
+        assert!(s.log_key_revision > after_overflow);
+        assert_eq!(s.lines.len(), 1);
+
+        // 清空活动日志：推进版本 + 清空行/内容缓存。
+        let line = LogLine::new(1, "cached".into());
+        let ck = crate::rows::main_content_key(&line, false, true, 0);
+        let content = Rc::new(crate::rows::build_content(&line, ck));
+        s.row_cache.borrow_mut().insert_content(ck, content);
+        assert_eq!(s.row_cache.borrow().content_len(), 1);
+        let before_clear = s.log_key_revision;
+        host_adapter::clear_host_log(&mut s);
+        assert_ne!(s.log_key_revision, before_clear);
+        assert_eq!(s.row_cache.borrow().content_len(), 0);
+        assert_eq!(s.row_cache.borrow().row_len(), 0);
+
+        // 会话切换：推进版本 + 清空缓存（不把旧会话行缓存带入新会话）。
+        log_append(&mut s, "A", 1, 3, vec![(1, "a".into())]);
+        let line2 = LogLine::new(2, "cached2".into());
+        let ck2 = crate::rows::main_content_key(&line2, false, true, 0);
+        s.row_cache
+            .borrow_mut()
+            .insert_content(ck2, Rc::new(crate::rows::build_content(&line2, ck2)));
+        let before_switch = s.log_key_revision;
+        assert!(host_adapter::select_host_session(&mut s, "B"));
+        assert_ne!(s.log_key_revision, before_switch);
+        assert_eq!(s.row_cache.borrow().content_len(), 0);
+        assert_eq!(s.row_cache.borrow().row_len(), 0);
+    }
+
+    #[test]
+    fn p2_split_lines_revision_tracks_only_line_changes() {
+        let mut s = host_state();
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![host_si("A", "serial"), host_si("B", "serial")]),
+        );
+        subscribe(&mut s, "A", 1);
+        subscribe(&mut s, "B", 2);
+        assert!(host_adapter::select_host_session(&mut s, "A"));
+        host_adapter::host_toggle_split(&mut s);
+        assert_eq!(s.host_split.as_deref(), Some("B"));
+        let _hub = attach_hub(&mut s);
+        host_adapter::apply_host_event(&mut s, hub_log_state("B", 2, 1));
+        let lines_rev = s.host_buffers["B"].lines_revision;
+
+        // 仅状态变化：状态已应用，但分栏行版本不变（副栏无需重排/重核 key）。
+        let mut changed_status = host_source::LogStatus::default();
+        changed_status.state = host_source::LogStreamState::Streaming;
+        changed_status.ignored_frames = 9;
+        host_adapter::apply_host_event(
+            &mut s,
+            host_source::HostEvent::LogState {
+                session_id: "B".to_string(),
+                generation: 2,
+                connection: 1,
+                status: changed_status,
+            },
+        );
+        assert_eq!(s.host_buffers["B"].host_status.ignored_frames, 9);
+        assert_eq!(s.host_buffers["B"].lines_revision, lines_rev);
+
+        // 追加：分栏行版本推进。
+        host_adapter::apply_host_event(&mut s, hub_append("B", 2, std::iter::once(1)));
+        assert_eq!(s.host_buffers["B"].lines.len(), 1);
+        assert_eq!(s.host_buffers["B"].lines_revision, lines_rev.wrapping_add(1));
+
+        // 重置：分栏行版本再推进。
+        let before_reset = s.host_buffers["B"].lines_revision;
+        log_reset(&mut s, "B", 2, 1, vec![(1, "b".into())]);
+        assert_eq!(s.host_buffers["B"].lines.len(), 1);
+        assert_eq!(
+            s.host_buffers["B"].lines_revision,
+            before_reset.wrapping_add(1)
+        );
     }
 }

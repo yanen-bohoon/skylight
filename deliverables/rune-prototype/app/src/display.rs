@@ -7,15 +7,19 @@ use crate::host_adapter::{
     host_submit_rename, host_toggle_split,
 };
 use crate::log_model::{
-    ansi_segments, format_hex_bytes, format_host_time, format_rate, log_row_height,
-    log_wrap_row_count, match_ranges, parse_esp_log_line, truncate_tab_name, with_commas,
-    LogSource,
+    format_hex_bytes, format_host_time, format_rate, truncate_tab_name, with_commas, LogSource,
+};
+use crate::rows::{
+    build_content, build_highlights, build_spans, highlight_ranges, main_content_key,
+    split_content_key, ContentKey, RowContent, RowEntry, RowFont, RowKey, RowLineKey, RowScope,
+    VtPane, VtRowKey,
 };
 use std::ops::Range;
+use std::rc::Rc;
 
 use rune::{
-    Align, Color, Cursor, Curve, Cx, Easing, El, GrowthSpec, ScrollSpec, Shadow, Side, Span, TextEdit, TextHighlight, col, el,
-    rich, row, text, text_input, memo,
+    Align, Color, Cursor, Curve, Cx, Easing, El, GrowthSpec, ScrollSpec, Shadow, Side, Span, TextEdit, col, el,
+    memo, rich, row, text, text_input,
 };
 
 use crate::Scene;
@@ -24,7 +28,10 @@ use crate::vt::{VtColor, VtSnapshot};
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // R3 61：跟随系统 = 读系统偏好（`cx.system_dark()` 是 `prefers-color-scheme` 的 Rune 等价）。
     crate::theme::set_system_dark(cx.system_dark());
-    let t = if crate::theme::is_dark(s) { tokens::dark() } else { tokens::light() };
+    let dark = crate::theme::is_dark(s);
+    let t = if dark { tokens::dark() } else { tokens::light() };
+    // P2：主题切换时仅清理依赖主题的已构建行元素（主副栏/终端共用）。
+    s.begin_render_frame(dark);
     // R3 63：旧 window.html:210 :focus-visible = 2px solid --sh-focus；按钮 offset 1（251,268,306）。
     // Rune 的 focus_ring 只在键盘焦点画（等价 :focus-visible），默认 offset 1 覆盖按钮。
     // 旧 panel-css.js:105-108 的面板 2px primary 60% = accent 60%（panel_focus 见下）。
@@ -3061,16 +3068,357 @@ fn startup_placeholder(t: &tokens::Tokens) -> El {
         .child(text("正在启动主机…").font(tokens::UI_12).color(t.text3))
 }
 
+/// P2：统一行构建规格（主日志/副栏共用同一行缓存与模型）。
+struct RowSpec {
+    scope: RowScope,
+    line_key: RowLineKey,
+    content_key: ContentKey,
+    font: RowFont,
+    wrap_cols: usize,
+    show_time: bool,
+    show_level: bool,
+    selected: bool,
+    dark: bool,
+}
+
+/// 虚构行 key 的栈上格式化缓冲（≤22 字节时 Rune 直接内联存储，零堆分配）。
+struct StackKey {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl StackKey {
+    fn new() -> Self {
+        Self { buf: [0; 128], len: 0 }
+    }
+
+    fn push_str(&mut self, value: &str) -> bool {
+        let bytes = value.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return false;
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        true
+    }
+
+    fn push_u64(&mut self, mut value: u64) -> bool {
+        let mut digits = [0u8; 20];
+        let mut index = digits.len();
+        loop {
+            index -= 1;
+            digits[index] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        let bytes = &digits[index..];
+        if self.len + bytes.len() > self.buf.len() {
+            return false;
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).expect("ASCII row key")
+    }
+}
+
+fn emit_log_key(seq: u64, emit: &mut dyn FnMut(&str)) {
+    let mut key = StackKey::new();
+    if key.push_str("log-") && key.push_u64(seq) {
+        emit(key.as_str());
+    } else {
+        let key = format!("log-{seq}");
+        emit(&key);
+    }
+}
+
+fn emit_split_key(id: &str, index: usize, emit: &mut dyn FnMut(&str)) {
+    let mut key = StackKey::new();
+    if key.push_str("split-line-")
+        && key.push_str(id)
+        && key.push_str("-")
+        && key.push_u64(index as u64)
+    {
+        emit(key.as_str());
+    } else {
+        let key = format!("split-line-{id}-{index}");
+        emit(&key);
+    }
+}
+
+fn row_font_style(font: RowFont) -> rune::TextStyle {
+    match font {
+        RowFont::Mono12Log => tokens::MONO_12_LOG,
+        RowFont::Mono12 => tokens::MONO_12,
+    }
+}
+
+/// 取/建不可变行内容投影（主副栏共享，主题无关）。
+fn cached_content(s: &State, line: &LogLine, key: ContentKey) -> Rc<RowContent> {
+    let mut cache = s.row_cache.borrow_mut();
+    if let Some(content) = cache.get_content(&key) {
+        return content;
+    }
+    let content = Rc::new(build_content(line, key));
+    cache.insert_content(key, Rc::clone(&content));
+    content
+}
+
+/// 主日志与副栏唯一的行元素入口：命中缓存直接复用已构建 El，未命中才构建并入缓存。
+fn log_row_el(
+    s: &State,
+    t: &tokens::Tokens,
+    line: &LogLine,
+    spec: RowSpec,
+    term: Option<&Rc<str>>,
+) -> El {
+    let content = cached_content(s, line, spec.content_key);
+    let ranges = match term {
+        Some(term) if spec.scope == RowScope::Main => highlight_ranges(&content, term),
+        _ => Vec::new(),
+    };
+    let highlight = if ranges.is_empty() { None } else { term.cloned() };
+    let row_key = RowKey {
+        content: spec.content_key,
+        line: spec.line_key.clone(),
+        font: spec.font,
+        show_time: spec.show_time,
+        show_level: spec.show_level,
+        dark: spec.dark,
+        selected: spec.selected,
+        highlight,
+    };
+    if let Some(entry) = s.row_cache.borrow_mut().get_row(&row_key) {
+        return entry.el.clone();
+    }
+    let el = match spec.scope {
+        RowScope::Split => build_split_row_el(t, &content, &spec),
+        RowScope::Main => build_main_row_el(t, line, &content, &spec, &ranges),
+    };
+    let entry = Rc::new(RowEntry { el: el.clone() });
+    s.row_cache.borrow_mut().insert_row(row_key, entry);
+    el
+}
+
+fn build_split_row_el(t: &tokens::Tokens, content: &RowContent, spec: &RowSpec) -> El {
+    // 行根 key 由虚拟行 key 回调（`split-line-{会话}-{缓冲枚举下标}`）统一写入；
+    // 缓存条目只依赖会话 + 行身份，溢出导致下标前移时仍可复用。
+    text(Rc::clone(&content.display))
+        .font(row_font_style(spec.font))
+        .color(t.success_ink)
+        .max_lines(1)
+        .selectable(true)
+}
+
+fn build_main_row_el(
+    t: &tokens::Tokens,
+    line: &LogLine,
+    content: &RowContent,
+    spec: &RowSpec,
+    ranges: &[Range<usize>],
+) -> El {
+    let hex_view = content.hex;
+    let source = content.source;
+    let seq = line.seq;
+    let text_color = t.success_ink;
+    let hit_bg = t.warn.alpha(0.24);
+    let row_border = t.border1;
+    // R2 F16：旧 panel-css.js:1154 .dsl-tag-flash = accent-soft/accent-ink（蓝），不是 success 绿。
+    let flash_tag_bg = t.accent_soft;
+    let flash_tag_ink = t.accent_ink;
+    let agent_color = t.agent;
+    let agent_bg = t.agent.alpha(0.09);
+    // 旧 .dsl-log-row.dsl-source-human：bg warn 10%，msg warn-ink。
+    let human_bg = t.warn.alpha(0.10);
+    let warn_ink = t.warn_ink;
+    // 旧 --dsl-hover=bg2（面板侧）。
+    let hover = dsl_hover(t);
+    let ui_text2 = t.text2;
+    let selected_bg = t.bg1.mix(t.accent, 0.08);
+    let ansi_text1 = t.text1;
+    // 旧 .dsl-log-level 18×18 + .dsl-lv-i/w/e/d/v 分色。
+    let level_plain_bg = t.bg2;
+    let level_i = (t.accent, t.accent.alpha(0.10));
+    let level_w = (t.warn, t.warn_soft);
+    let level_e = (t.danger, t.danger_soft);
+    let level_d = (t.text2, t.bg2);
+    let level_v = (t.agent, t.agent_soft);
+    let color = if hex_view {
+        // R2 27：旧 panel-css.js:1019 .dsl-log-hex = --dsl-accent-ink（绿）。
+        text_color
+    } else if source == LogSource::Agent {
+        agent_color
+    } else if source == LogSource::Human {
+        warn_ink
+    } else if source == LogSource::Flash {
+        // 旧 flash 行动向 sys，消息保持 text。
+        ansi_text1
+    } else {
+        text_color
+    };
+    let mut label = text(Rc::clone(&content.display))
+        .font(row_font_style(spec.font))
+        .color(color)
+        .selectable(true);
+    if !hex_view && spec.wrap_cols == 0 {
+        label = label.max_lines(1);
+    } else if !hex_view {
+        label = label.wrap_anywhere();
+    }
+    if !ranges.is_empty() {
+        // 旧 .dsl-hit：bg warn 24%，文字回到 text。
+        label = label.text_highlights(build_highlights(ranges, hit_bg, ansi_text1));
+    }
+    if !hex_view {
+        let spans = build_spans(content, t);
+        if !spans.is_empty() {
+            label = label.spans_shared(spans);
+        }
+    }
+    let row_fill = if source == LogSource::Human {
+        human_bg
+    } else if source == LogSource::Agent {
+        agent_bg
+    } else if spec.selected {
+        selected_bg
+    } else {
+        Color::TRANSPARENT
+    };
+    let mut r = row()
+        .w_full()
+        .h(content.row_height)
+        .pl(10.0)
+        .pr(10.0)
+        .py(3.0)
+        .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
+        .items_start()
+        // 旧 grid 96/42/42/1fr 无 column-gap。
+        .gap(0.0)
+        .hover_fill(hover)
+        .hover_motion(
+            Curve::tween(0.08, Easing::EASE_OUT),
+            Curve::tween(0.08, Easing::EASE_OUT),
+        )
+        .fill(row_fill)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            s.log_selected = if s.log_selected == Some(seq) { None } else { Some(seq) };
+        });
+    if spec.show_time {
+        // 旧 formatHostTime(line.hostTime)：Host 时间戳，缺省 --:--:--.---。
+        r = r.child(
+            text(format_host_time(line.host_time))
+                .font(tokens::UI_12)
+                .color(ui_text2)
+                .w(96.0)
+                .pt(1.0),
+        );
+    }
+    if spec.show_level {
+        let (level_fg, level_bg) = match content.level {
+            Some('I') => level_i,
+            Some('W') => level_w,
+            Some('E') => level_e,
+            Some('D') => level_d,
+            Some('V') => level_v,
+            _ => (ui_text2, level_plain_bg),
+        };
+        r = r.child(
+            row()
+                .w(42.0)
+                .items_start()
+                .child(
+                    row()
+                        .size(18.0, 18.0)
+                        .mt(1.0)
+                        .radius(3.0)
+                        .fill(level_bg)
+                        .center()
+                        .child(
+                            text(
+                                content
+                                    .level
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "·".to_string()),
+                            )
+                            .font(tokens::MONO_12_STRONG18)
+                            .color(level_fg),
+                        ),
+                ),
+        );
+    }
+    let mut message = row().grow(1.0).min_w(0.0).items_start().gap(0.0);
+    if source == LogSource::Flash {
+        // 旧 .dsl-log-msg .dsl-tag-flash：accent-soft/accent-ink，18px 标签。
+        message = message.child(
+            row()
+                .h(18.0)
+                .px(4.0)
+                .mr(5.0)
+                .radius(4.0)
+                .fill(flash_tag_bg)
+                .center()
+                .child(
+                    text("烧录")
+                        .font(tokens::MONO_12_STRONG18)
+                        .color(flash_tag_ink),
+                ),
+        );
+    }
+    if let Some(parsed) = content.parsed.as_ref() {
+        // 旧 .dsl-log-msg .dsl-tag：(deviceTime) 灰底标签，随后 `tag: `。
+        message = message.child(
+            row()
+                .h(18.0)
+                .px(4.0)
+                .mr(5.0)
+                .radius(4.0)
+                .fill(level_plain_bg)
+                .center()
+                .child(
+                    text(format!("({})", parsed.device_time))
+                        .font(tokens::MONO_12_STRONG18)
+                        .color(ansi_text1),
+                ),
+        );
+        message = message.child(
+            text(format!("{}: ", parsed.tag))
+                .font(row_font_style(spec.font))
+                .color(color)
+                .selectable(true),
+        );
+    }
+    if hex_view {
+        message = message.scroll_x();
+    }
+    r.child(message.child(label))
+}
+
+/// 副栏窗口：最多最新 120 行（返回（起始枚举下标, 行数））。
+fn split_window(line_count: usize) -> (usize, usize) {
+    let count = line_count.min(120);
+    (line_count - count, count)
+}
+
+fn split_empty_label(is_ssh: bool) -> &'static str {
+    if is_ssh { "SSH 终端" } else { "等待该会话日志…" }
+}
+
 fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
-    // P1 局部刷新：副栏只在该会话缓冲版本/主题/类型变化时重建（不再每帧重建最多 120 行）。
+    // 视图级 memo 只负责在副栏数据/主题未变时复用整个已构建视图（不承担行构建）；
+    // 行元素仍全部由统一 RowCache 构建/复用。
     let buffer = s.host_buffers.get(id);
-    let revision = buffer.map_or(0, |b| b.revision.wrapping_add(1));
     let line_count = buffer.map_or(0, |b| b.lines.len());
+    let lines_revision = buffer.map_or(0, |b| b.lines_revision);
     let is_ssh = host_session(s, id).is_some_and(|session| session.session_type == "ssh");
     let dark = crate::theme::is_dark(s);
     memo(
         format!("split-pane-{id}"),
-        (revision, line_count, is_ssh, dark),
+        (lines_revision, line_count, is_ssh, dark),
         || split_pane_inner(s, id, t),
     )
 }
@@ -3078,8 +3426,12 @@ fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
 fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
     // R2 34：旧版 .dsl-pane.dsl-pane-secondary-split（accent 45% 混色边框）；
     // 旧版没有分栏头/脚信息条（Rune 新增的 34px 头 + 24px 脚已删）。
+    // P2：副栏改为虚拟行 + 统一行缓存；窗口仍最多最新 120 行，行 key 语义不变
+    // （`split-line-{会话}-{缓冲枚举下标}`），行文本零拷贝共享 `LogLine.text`。
     let buffer: Option<&SessionBuffer> = s.host_buffers.get(id);
     let line_count = buffer.map_or(0, |b| b.lines.len());
+    let dark = crate::theme::is_dark(s);
+    let theme = *t;
     let mut log = col()
         .key(format!("split-log-{id}"))
         .w_full()
@@ -3087,29 +3439,63 @@ fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
         .min_h(0.0)
         .px(10.0)
         .pt(6.0)
-        .gap(2.0);
-    if let Some(buffer) = buffer {
-        let skip = buffer.lines.len().saturating_sub(120);
-        for (seq, line) in buffer.lines.iter().enumerate().skip(skip) {
-            log = log.child(
-                text(line.text.to_string())
-                    .key(format!("split-line-{id}-{seq}"))
-                    .font(tokens::MONO_12)
-                    .color(t.success_ink)
-                    .max_lines(1)
-                    .selectable(true),
-            );
-        }
-    }
+        .gap(2.0)
+        .scroll(ScrollSpec { stick_bottom: false });
     if line_count == 0 {
         log = log.child(
-            text(if host_session(s, id).is_some_and(|session| session.session_type == "ssh") {
-                "SSH 终端"
-            } else {
-                "等待该会话日志…"
-            })
+            text(split_empty_label(
+                host_session(s, id).is_some_and(|session| session.session_type == "ssh"),
+            ))
             .font(tokens::UI_12)
             .color(t.text3),
+        );
+    } else {
+        let (window_start, window_count) = split_window(line_count);
+        let version = buffer.map_or(0, |b| b.lines_revision);
+        let id_rc: Rc<str> = Rc::from(id);
+        let key_id = Rc::clone(&id_rc);
+        let build_id = Rc::clone(&id_rc);
+        log = log.child(
+            col()
+                .key(format!("split-rows-{id}"))
+                .w_full()
+                .growth(GrowthSpec::default())
+                .gap(2.0)
+                .virtual_rows_key_with(
+                    window_count,
+                    18.0,
+                    move |_: &State, i, emit| {
+                        emit_split_key(key_id.as_ref(), window_start + i, emit);
+                    },
+                    move |s: &State, i| {
+                        let index = window_start + i;
+                        let Some(buffer) = s.host_buffers.get(build_id.as_ref()) else {
+                            return row().h(0.0);
+                        };
+                        let Some(line) = buffer.lines.get(index) else {
+                            return row().h(0.0);
+                        };
+                        log_row_el(
+                            s,
+                            &theme,
+                            line,
+                            RowSpec {
+                                scope: RowScope::Split,
+                                line_key: RowLineKey::Split { id: Rc::clone(&build_id) },
+                                content_key: split_content_key(line),
+                                font: RowFont::Mono12,
+                                wrap_cols: 0,
+                                show_time: false,
+                                show_level: false,
+                                selected: false,
+                                dark,
+                            },
+                            None,
+                        )
+                    },
+                )
+                .virtual_rows_version(version)
+                .virtual_overscan(0.5, 0.25),
         );
     }
     col()
@@ -3751,6 +4137,8 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
                     s.last_visible = 0;
                     s.thumb_top = 13.0;
                     s.log_revision = s.log_revision.wrapping_add(1);
+                    s.log_key_revision = s.log_key_revision.wrapping_add(1);
+                    s.clear_log_row_cache();
                 }),
             )),
     );
@@ -3855,7 +4243,7 @@ fn serial_vt_pane(s: &State, t: &tokens::Tokens) -> El {
         .color(t.accent),
     );
     for r in 0..rows {
-        pane = pane.child(vt_row(screen, r, t));
+        pane = pane.child(vt_row(s, VtPane::Serial, screen, r, t));
     }
     // P1/R-F2：串口 VT 状态/错误（超时、解析失败、队列满、控制队列溢出）接入现有终端
     // 提示行样式；错误沿用 danger，普通 note 沿用既有 text2。直接展示现有 note/error 文案。
@@ -3881,8 +4269,9 @@ fn serial_vt_pane(s: &State, t: &tokens::Tokens) -> El {
 
 fn log_area(s: &State, t: &tokens::Tokens) -> El {
     if s.serial.vt.is_some() && s.serial.vt == serial::target(s) {
-        // P1 局部刷新：VT 面板只在后台快照版本变化/主题变化时重建。
+        // 视图级 memo 复用整块面板；行元素由终端行缓存按快照行签名复用。
         let screen = &s.serial.screen;
+        let dark = crate::theme::is_dark(s);
         return memo(
             "serial-vt",
             (
@@ -3891,7 +4280,7 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
                 screen.rows,
                 screen.cols,
                 screen.alternate_screen,
-                crate::theme::is_dark(s),
+                dark,
                 s.serial.vt.clone(),
                 s.serial.note.clone(),
                 s.host_action_error.clone(),
@@ -4043,74 +4432,47 @@ fn log_time_text(seq: u64) -> String {
 }
 
 fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
-    // P1 局部刷新：主日志视口只在活动会话日志版本/显示设置/主题/选中行变化时重建；
-    // 背景会话的日志追加不会递增活动 log_revision，因此不会重算这里。
+    // P2：主日志视口使用统一行缓存 + 虚拟行（append-only / 版本化 key）。
+    // 视图级 memo 只做“这些输入未变则复用整棵视口”的门卫；行元素由 RowCache 增量构建。
     let dark = crate::theme::is_dark(s);
-    let visible = s.visible_count();
-    // 嵌套元组保持 Hash 支持（单层元组上限 12 项）。
+    let term: Option<Rc<str>> = {
+        let term = s.search_term();
+        if term.is_empty() { None } else { Some(Rc::<str>::from(term)) }
+    };
     let version = (
         (
             s.log_revision,
-            visible,
-            s.total_rows(),
+            s.visible_count(),
+            s.log_key_revision,
             s.log_wrap_cols,
             s.hex_view,
             s.parse_on,
             s.timestamps_on,
             s.levels_on,
-        ),
-        (
             s.pin_bottom,
             s.log_selected,
             dark,
-            s.search_term().to_string(),
-            s.auto_scroll,
-            s.follow_suspended,
-            s.host_mode,
         ),
+        term.clone(),
     );
-    memo("log", version, || log_viewport_inner(s, t))
+    memo("log", version, || log_viewport_inner(s, t, term, dark))
 }
 
-fn log_viewport_inner(s: &State, t: &tokens::Tokens) -> El {
-    let text_color = t.success_ink;
-    let hit_bg = t.warn.alpha(0.24);
-    let row_border = t.border1;
-    // R2 F16：旧 panel-css.js:1154 .dsl-tag-flash = accent-soft/accent-ink（蓝），不是 success 绿。
-    let flash_tag_bg = t.accent_soft;
-    let flash_tag_ink = t.accent_ink;
-    let agent_color = t.agent;
-    let agent_bg = t.agent.alpha(0.09);
-    // 旧 .dsl-log-row.dsl-source-human：bg warn 10%，msg warn-ink。
-    let human_bg = t.warn.alpha(0.10);
-    let warn_ink = t.warn_ink;
-    // 旧 --dsl-hover=bg2（面板侧）。
-    let hover = dsl_hover(t);
-    let ui_text2 = t.text2;
-    let selected_bg = t.bg1.mix(t.accent, 0.08);
-    let ansi_faint = t.text3;
-    let ansi_danger = t.danger;
-    let ansi_success = t.success;
-    let ansi_warn = t.warn;
-    let ansi_accent = t.accent;
-    let ansi_text1 = t.text1;
-    // 旧 .dsl-log-level 18×18 + .dsl-lv-i/w/e/d/v 分色。
-    let level_plain_bg = t.bg2;
-    let level_i = (t.accent, t.accent.alpha(0.10));
-    let level_w = (t.warn, t.warn_soft);
-    let level_e = (t.danger, t.danger_soft);
-    let level_d = (t.text2, t.bg2);
-    let level_v = (t.agent, t.agent_soft);
-    let term = s.search_term().to_string();
+fn log_viewport_inner(
+    s: &State,
+    t: &tokens::Tokens,
+    term: Option<Rc<str>>,
+    dark: bool,
+) -> El {
+    let theme = *t;
     let total_rows = s.total_rows();
-    let visible = s.visible_count();
     let hex_view = s.hex_view;
     let parse_on = s.parse_on;
-    let revision = s.log_revision;
-    let dark = crate::theme::is_dark(s);
     let show_time = s.timestamps_on;
     let show_level = s.levels_on;
     let wrap_cols = s.log_wrap_cols;
+    let revision = s.log_revision;
+    let key_revision = s.log_key_revision;
     let copy_texts = s.copy_snapshot();
     col()
         .key("log")
@@ -4147,257 +4509,48 @@ fn log_viewport_inner(s: &State, t: &tokens::Tokens) -> El {
                 .pb(0.0)
                 .growth(GrowthSpec::default())
                 .selection_group(true)
-                .virtual_rows(
+                .virtual_rows_key_with(
                     total_rows,
                     27.0,
-                    |s: &State, i| {
-                        let visible = s.visible_count();
-                        if i < visible {
-                            let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
-                            format!("log-{seq}").into()
-                        } else {
-                            format!("log-extra-{i}").into()
-                        }
+                    |s: &State, i, emit| {
+                        let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
+                        emit_log_key(seq, emit);
                     },
                     move |s: &State, i| {
-                        if i >= visible {
-                            return row().key(format!("log-extra-{i}")).h(0.0);
-                        }
-                        let identity = s.lines.get(i).map_or(0, |line| line.identity);
-                        let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
-                        let source = s.lines.get(i).map_or(LogSource::Serial, |line| line.source);
-                        let selected = s.log_selected == Some(seq);
-                        return memo(
-                            format!("log-row-{seq}"),
-                            (
-                                identity,
-                                hex_view,
-                                dark,
-                                &term,
-                                selected,
-                                show_time,
-                                show_level,
-                                wrap_cols,
-                                parse_on,
-                            ),
-                            || {
-                            let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
-                            let seq = s.lines.get(i).map_or(i as u64, |line| line.seq);
-                            let host_time = s.lines.get(i).and_then(|line| line.host_time);
-                            // 旧 log-view.js:555/621：非 rawMode（Rune parse_on）时 parseEspLogLine，
-                            // 输出 `(deviceTime) tag: message`；未识别行按原文渲染。
-                            let parsed = if !hex_view && parse_on {
-                                parse_esp_log_line(line)
-                            } else {
-                                None
-                            };
-                            let display: String = if hex_view {
-                                format_hex_bytes(line)
-                            } else if let Some(parsed) = parsed.as_ref() {
-                                format!("({}) {}: {}", parsed.device_time, parsed.tag, parsed.message)
-                            } else {
-                                ansi_segments(line)
-                                    .iter()
-                                    .map(|(text, _)| text.as_str())
-                                    .collect::<String>()
-                            };
-                            let _rows = if hex_view { 1 } else { log_wrap_row_count(&display, wrap_cols) };
-                            // 旧 level 计算：解析行用解析级别；未解析时 agent/flash=V、human=W、其余空。
-                            let level: Option<char> = if hex_view {
-                                None
-                            } else if let Some(parsed) = parsed.as_ref() {
-                                Some(parsed.level)
-                            } else {
-                                match source {
-                                    LogSource::Agent | LogSource::Flash => Some('V'),
-                                    LogSource::Human => Some('W'),
-                                    _ => None,
-                                }
-                            };
-                            let color = if hex_view {
-                                // R2 27：旧 panel-css.js:1019 .dsl-log-hex = --dsl-accent-ink（绿）。
-                                text_color
-                            } else if source == LogSource::Agent {
-                                agent_color
-                            } else if source == LogSource::Human {
-                                warn_ink
-                            } else if source == LogSource::Flash {
-                                // 旧 flash 行动向 sys，消息保持 text。
-                                ansi_text1
-                            } else {
-                                text_color
-                            };
-                            let mut label = text(display.clone())
-                                .font(tokens::MONO_12_LOG)
-                                .color(color)
-                                .selectable(true);
-                            if !hex_view && wrap_cols == 0 {
-                                label = label.max_lines(1);
-                            } else if !hex_view {
-                                label = label.wrap_anywhere();
-                            }
-                            if !hex_view && !term.is_empty() {
-                                // 旧 .dsl-hit：bg warn 24%，文字回到 text。
-                                let highlights: Vec<TextHighlight> = match_ranges(&display, &term)
-                                    .into_iter()
-                                    .map(|range| {
-                                        TextHighlight::new(range, hit_bg)
-                                            .color(ansi_text1)
-                                            .pad(0.0)
-                                            .radius(2.0)
-                                            .vpad(0.0)
-                                    })
-                                    .collect();
-                                if !highlights.is_empty() {
-                                    label = label.text_highlights(highlights);
-                                }
-                            }
-                            if !hex_view {
-                                let mut spans: Vec<Span> = Vec::new();
-                                let mut offset = 0usize;
-                                for (piece, code) in ansi_segments(line) {
-                                    if let Some(code) = code {
-                                        let end = offset + piece.len();
-                                        let c = match code {
-                                            30 | 90 => ansi_faint,
-                                            31 | 91 | 37 | 97 => ansi_danger,
-                                            32 | 92 => ansi_success,
-                                            33 | 93 => ansi_warn,
-                                            34 | 94 | 35 | 95 | 36 | 96 => ansi_accent,
-                                            _ => ansi_text1,
-                                        };
-                                        spans.push(Span::new(offset, end).color(c));
-                                    }
-                                    offset += piece.len();
-                                }
-                                if !spans.is_empty() {
-                                    label = label.spans(spans);
-                                }
-                            }
-                            let row_fill = if source == LogSource::Human {
-                                human_bg
-                            } else if source == LogSource::Agent {
-                                agent_bg
-                            } else if selected {
-                                selected_bg
-                            } else {
-                                Color::TRANSPARENT
-                            };
-                            let mut r = row()
-                                .key(format!("log-row-{seq}"))
-                                .w_full()
-                                .h(log_row_height(&display, wrap_cols))
-                                .pl(10.0)
-                                .pr(10.0)
-                                .py(3.0)
-                                .border_sides([0.0, 0.0, 0.5, 0.0], row_border)
-                                .items_start()
-                                // 旧 grid 96/42/42/1fr 无 column-gap。
-                                .gap(0.0)
-                                .hover_fill(hover)
-                                .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
-                                .fill(row_fill)
-                                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                                    s.log_selected = if s.log_selected == Some(seq) { None } else { Some(seq) };
-                                });
-                            if show_time {
-                                // 旧 formatHostTime(line.hostTime)：Host 时间戳，缺省 --:--:--.---。
-                                r = r.child(
-                                    text(format_host_time(host_time))
-                                        .font(tokens::UI_12)
-                                        .color(ui_text2)
-                                        .w(96.0)
-                                        .pt(1.0),
-                                );
-                            }
-                            if show_level {
-                                let (level_fg, level_bg) = match level {
-                                    Some('I') => level_i,
-                                    Some('W') => level_w,
-                                    Some('E') => level_e,
-                                    Some('D') => level_d,
-                                    Some('V') => level_v,
-                                    _ => (ui_text2, level_plain_bg),
-                                };
-                                r = r.child(
-                                    row()
-                                        .w(42.0)
-                                        .items_start()
-                                        .child(
-                                            row()
-                                                .size(18.0, 18.0)
-                                                .mt(1.0)
-                                                .radius(3.0)
-                                                .fill(level_bg)
-                                                .center()
-                                                .child(
-                                                    text(level.map(|c| c.to_string()).unwrap_or_else(|| "·".to_string()))
-                                                        .font(tokens::MONO_12_STRONG18)
-                                                        .color(level_fg),
-                                                ),
-                                        ),
-                                );
-                            }
-                            let mut message = row().grow(1.0).min_w(0.0).items_start().gap(0.0);
-                            if source == LogSource::Flash {
-                                // 旧 .dsl-log-msg .dsl-tag-flash：accent-soft/accent-ink，18px 标签。
-                                message = message.child(
-                                    row()
-                                        .h(18.0)
-                                        .px(4.0)
-                                        .mr(5.0)
-                                        .radius(4.0)
-                                        .fill(flash_tag_bg)
-                                        .center()
-                                        .child(text("烧录").font(tokens::MONO_12_STRONG18).color(flash_tag_ink)),
-                                );
-                            }
-                            if let Some(parsed) = parsed.as_ref() {
-                                // 旧 .dsl-log-msg .dsl-tag：(deviceTime) 灰底标签，随后 `tag: `。
-                                message = message.child(
-                                    row()
-                                        .h(18.0)
-                                        .px(4.0)
-                                        .mr(5.0)
-                                        .radius(4.0)
-                                        .fill(level_plain_bg)
-                                        .center()
-                                        .child(
-                                            text(format!("({})", parsed.device_time))
-                                                .font(tokens::MONO_12_STRONG18)
-                                                .color(ansi_text1),
-                                        ),
-                                );
-                                message = message.child(
-                                    text(format!("{}: ", parsed.tag))
-                                        .font(tokens::MONO_12_LOG)
-                                        .color(color)
-                                        .selectable(true),
-                                );
-                            }
-                            if hex_view {
-                                message = message.scroll_x();
-                            }
-                            r.child(message.child(label))
-                        });
+                        let Some(line) = s.lines.get(i) else {
+                            return row().h(0.0);
+                        };
+                        let spec = RowSpec {
+                            scope: RowScope::Main,
+                            line_key: RowLineKey::Main { seq: line.seq },
+                            content_key: main_content_key(line, hex_view, parse_on, wrap_cols),
+                            font: RowFont::Mono12Log,
+                            wrap_cols,
+                            show_time,
+                            show_level,
+                            selected: s.log_selected == Some(line.seq),
+                            dark,
+                        };
+                        log_row_el(s, &theme, line, spec, term.as_ref())
                     },
                 )
                 .virtual_row_heights(move |s: &State, i| -> f32 {
                     if i >= s.visible_count() {
                         return 0.0;
                     }
-                    let line = s.lines.get(i).map(|line| line.text.as_str()).unwrap_or("");
                     if s.hex_view {
-                        27.0
-                    } else {
-                        log_row_height(
-                            &rendered_log_text(line, false, s.parse_on),
-                            s.log_wrap_cols,
-                        )
+                        return 27.0;
                     }
+                    let Some(line) = s.lines.get(i) else {
+                        return 0.0;
+                    };
+                    let key = main_content_key(line, false, s.parse_on, s.log_wrap_cols);
+                    cached_content(s, line, key).row_height
                 })
-                .virtual_row_heights_version((s.log_revision, s.log_wrap_cols, s.hex_view))
-                .virtual_rows_version((revision, visible))
+                .virtual_row_heights_version((parse_on, hex_view, wrap_cols))
+                .virtual_rows_append_only()
+                .virtual_rows_version(key_revision)
+                .virtual_overscan(0.5, 0.25)
                 .virtual_document_copy(revision, move |range| {
                     let start = range.start();
                     let end = range.end();
@@ -4435,22 +4588,6 @@ fn log_viewport_inner(s: &State, t: &tokens::Tokens) -> El {
                     }
                 }),
         )
-}
-
-/// 日志行在视口里实际渲染的文本（ESP 解析前缀 / HEX 展开 / ANSI 剥离），行高与内容共用。
-fn rendered_log_text(line: &str, hex_view: bool, parse_on: bool) -> String {
-    if hex_view {
-        return format_hex_bytes(line);
-    }
-    if parse_on {
-        if let Some(parsed) = parse_esp_log_line(line) {
-            return format!("({}) {}: {}", parsed.device_time, parsed.tag, parsed.message);
-        }
-    }
-    ansi_segments(line)
-        .iter()
-        .map(|(text, _)| text.as_str())
-        .collect()
 }
 
 fn send_bar(s: &State, t: &tokens::Tokens) -> El {
@@ -8022,7 +8159,28 @@ fn vt_color(c: VtColor, default: Color) -> Color {
 }
 
 // P1：后台快照已按“相邻同风格”合并成 run，并把光标反色/反显解析完；UI 只拼行。
-fn vt_row(snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
+// P2：终端行按（面板、代次、行号、列数、后台行签名、主题）缓存；未变化的行复用 El。
+fn vt_row(s: &State, pane: VtPane, snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
+    let dark = crate::theme::is_dark(s);
+    let key = VtRowKey {
+        pane,
+        generation: snapshot.generation,
+        row: r,
+        cols: snapshot.cols,
+        signature: snapshot.row_signature(r),
+        dark,
+    };
+    let mut cache = s.vt_row_cache.borrow_mut();
+    cache.note_generation(pane, snapshot.generation);
+    if let Some(el) = cache.get(&key) {
+        return el;
+    }
+    let el = build_vt_row(snapshot, r, t);
+    cache.insert(key, el.clone());
+    el
+}
+
+fn build_vt_row(snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
     // R2 35：旧 xterm 13px（ui-monospace / SFMono / Consolas / Liberation Mono）字号与行高。
     let mut line = row().h(18.);
     for run in snapshot.row_runs(r) {
@@ -8034,7 +8192,7 @@ fn vt_row(snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
                 .h(18.)
                 .fill(bg)
                 .child(
-                    text(run.text.clone())
+                    text(Rc::<str>::from(run.text.as_ref()))
                         .font(if run.style.bold {
                             tokens::MONO_13_MED
                         } else {
@@ -8450,7 +8608,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
         // R2 35：旧 .dsl-ssh-terminal[data-dsl-terminal-input-owner="human"]::before 左侧 3px 琥珀竖条。
         pane = pane.border_sides([0.0, 0.0, 0.0, 3.0], Color::srgb(0xF59E0B));
     }
-    // P1 局部刷新：终端行只在后台快照/主题变化时重建。
+    // 视图级 memo 复用整块网格；行元素由终端行缓存按快照行签名复用。
     let dark = crate::theme::is_dark(s);
     let generation = p.generation;
     pane = pane.child(memo(
@@ -8459,7 +8617,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
         || {
             let mut grid = col().w_full();
             for r in 0..s.ssh.screen.rows.min(60) {
-                grid = grid.child(vt_row(&s.ssh.screen, r, t));
+                grid = grid.child(vt_row(s, VtPane::Ssh, &s.ssh.screen, r, t));
             }
             grid
         },
@@ -8642,5 +8800,271 @@ mod r5_tests {
         assert_eq!(error.title, "间歇设备缺少稳定 ID");
         assert_eq!(error.body, "间歇设备必须绑定稳定的设备标识；请选择带序列号或 PnP ID 的端口。");
         assert_eq!(error.code, "device/stable-id-required · intermittent presence requires a stableId");
+    }
+}
+
+#[cfg(test)]
+mod p2_tests {
+    use super::*;
+    use crate::vt::snapshot_for_test;
+
+    fn main_spec(
+        line: &LogLine,
+        selected: bool,
+        show_time: bool,
+        show_level: bool,
+        wrap_cols: usize,
+        dark: bool,
+    ) -> RowSpec {
+        RowSpec {
+            scope: RowScope::Main,
+            line_key: RowLineKey::Main { seq: line.seq },
+            content_key: main_content_key(line, false, true, wrap_cols),
+            font: RowFont::Mono12Log,
+            wrap_cols,
+            show_time,
+            show_level,
+            selected,
+            dark,
+        }
+    }
+
+    fn split_spec(line: &LogLine, id: &str, _index: usize, dark: bool) -> RowSpec {
+        RowSpec {
+            scope: RowScope::Split,
+            line_key: RowLineKey::Split { id: Rc::from(id) },
+            content_key: split_content_key(line),
+            font: RowFont::Mono12,
+            wrap_cols: 0,
+            show_time: false,
+            show_level: false,
+            selected: false,
+            dark,
+        }
+    }
+
+    #[test]
+    fn split_window_placeholder_and_key_emission_match_p1_semantics() {
+        assert_eq!(split_window(0), (0, 0));
+        assert_eq!(split_window(80), (0, 80));
+        assert_eq!(split_window(120), (0, 120));
+        assert_eq!(split_window(121), (1, 120));
+        assert_eq!(split_window(500), (380, 120), "副栏只保留最新 120 行");
+        assert_eq!(split_empty_label(true), "SSH 终端");
+        assert_eq!(split_empty_label(false), "等待该会话日志…");
+
+        let mut emitted = String::new();
+        emit_log_key(0, &mut |key| emitted = key.to_string());
+        assert_eq!(emitted, "log-0");
+        emit_log_key(u64::MAX, &mut |key| emitted = key.to_string());
+        assert_eq!(emitted, format!("log-{}", u64::MAX));
+        emit_split_key("s2", 80, &mut |key| emitted = key.to_string());
+        assert_eq!(emitted, "split-line-s2-80");
+        // 超长会话 id 走 fallback 仍生成相同语义 key。
+        let long_id = "x".repeat(200);
+        emit_split_key(&long_id, 7, &mut |key| emitted = key.to_string());
+        assert_eq!(emitted, format!("split-line-{long_id}-7"));
+    }
+
+    #[test]
+    fn split_rows_use_shared_row_cache_and_zero_copy_raw_text() {
+        let s = crate::State::default();
+        let t = tokens::dark();
+        s.begin_render_frame(true);
+        let line = LogLine::new(1, "a\u{1b}[31mred\u{1b}[0mz".to_string());
+        let spec = split_spec(&line, "s2", 5, true);
+
+        let _first = log_row_el(&s, &t, &line, spec, None);
+        let stats = s.row_cache.borrow().stats();
+        assert_eq!(stats.split_row_misses, 1);
+        assert_eq!(stats.split_row_hits, 0);
+        assert_eq!(stats.content_misses, 1);
+        let content = cached_content(&s, &line, split_content_key(&line));
+        assert!(Rc::ptr_eq(&content.display, &line.text), "副栏行文本零拷贝共享 LogLine.text");
+        assert_eq!(content.display.as_ref(), "a\u{1b}[31mred\u{1b}[0mz", "副栏不剥 ANSI（旧行为）");
+
+        let spec_again = split_spec(&line, "s2", 5, true);
+        let _second = log_row_el(&s, &t, &line, spec_again, None);
+        let stats = s.row_cache.borrow().stats();
+        assert_eq!(stats.split_row_misses, 1, "相同副栏行命中缓存");
+        assert_eq!(stats.split_row_hits, 1);
+        assert_eq!(stats.content_misses, 1);
+        assert!(stats.content_hits >= 2);
+
+        // 副栏窗口平移/缓冲下标变化（换到另一个虚拟槽位）时，同一行身份仍命中行缓存；
+        // 根 key 由虚拟行 key 回调按当前下标写入。
+        let _moved = log_row_el(&s, &t, &line, split_spec(&line, "s2", 77, true), None);
+        let stats = s.row_cache.borrow().stats();
+        assert_eq!(stats.split_row_misses, 1);
+        assert_eq!(stats.split_row_hits, 2);
+
+        // 同一行在主日志作用域走独立内容投影（剥 ANSI），不与副栏缓存混用。
+        let _main = log_row_el(&s, &t, &line, main_spec(&line, false, false, false, 0, true), None);
+        let main_content = cached_content(
+            &s,
+            &line,
+            main_content_key(&line, false, true, 0),
+        );
+        assert_eq!(main_content.display.as_ref(), "aredz");
+        assert!(!Rc::ptr_eq(&main_content.display, &content.display));
+        let stats = s.row_cache.borrow().stats();
+        assert_eq!(stats.main_row_misses, 1);
+        assert_eq!(stats.split_row_misses, 1);
+
+        // 副栏窗口/版本来自缓冲行版本；SessionBuffer.lines_revision 在行变更时推进。
+        let buffer = crate::SessionBuffer::default();
+        assert_eq!(buffer.lines_revision, 0);
+    }
+
+    #[test]
+    fn main_row_cache_is_incremental_across_selection_search_and_theme() {
+        let s = crate::State::default();
+        let t = tokens::dark();
+        s.begin_render_frame(true);
+        let line = LogLine::new(1, crate::log_model::fixture_line(0));
+        let base_spec = |selected: bool, show_time: bool, show_level: bool, wrap_cols: usize, dark: bool| {
+            main_spec(&line, selected, show_time, show_level, wrap_cols, dark)
+        };
+
+        let _base = log_row_el(&s, &t, &line, base_spec(false, false, false, 0, true), None);
+        let stats = s.row_cache.borrow().stats();
+        assert_eq!(stats.main_row_misses, 1);
+        assert_eq!(stats.content_misses, 1);
+        let content = cached_content(&s, &line, main_content_key(&line, false, true, 0));
+        assert!(Rc::ptr_eq(&content.display, &line.text), "主日志普通行零拷贝共享 Rc");
+
+        // 无搜索词/未命中搜索词：同一行元素直接命中缓存；命中词才使行元素失效。
+        let _hit = log_row_el(&s, &t, &line, base_spec(false, false, false, 0, true), None);
+        assert_eq!(s.row_cache.borrow().stats().main_row_hits, 1);
+        let no_match = Rc::<str>::from("zz-not-found");
+        let _non_hit = log_row_el(
+            &s,
+            &t,
+            &line,
+            base_spec(false, false, false, 0, true),
+            Some(&no_match),
+        );
+        assert_eq!(s.row_cache.borrow().stats().main_row_hits, 2);
+        assert_eq!(s.row_cache.borrow().stats().main_row_misses, 1);
+        let match_term = Rc::<str>::from("xxxx");
+        assert!(!highlight_ranges(&content, &match_term).is_empty());
+        let _matched = log_row_el(
+            &s,
+            &t,
+            &line,
+            base_spec(false, false, false, 0, true),
+            Some(&match_term),
+        );
+        assert_eq!(s.row_cache.borrow().stats().main_row_misses, 2, "命中搜索行重建元素");
+        let _matched_again = log_row_el(
+            &s,
+            &t,
+            &line,
+            base_spec(false, false, false, 0, true),
+            Some(&match_term),
+        );
+        assert_eq!(s.row_cache.borrow().stats().main_row_hits, 3);
+        assert_eq!(s.row_cache.borrow().stats().content_misses, 1, "搜索不重建内容投影");
+        let other_term = Rc::<str>::from("yyyy-not-found");
+        let _other_non_hit = log_row_el(
+            &s,
+            &t,
+            &line,
+            base_spec(false, false, false, 0, true),
+            Some(&other_term),
+        );
+        assert_eq!(
+            s.row_cache.borrow().stats().main_row_hits,
+            4,
+            "切换搜索词时未命中行仍复用无高亮条目"
+        );
+        assert_eq!(s.row_cache.borrow().stats().main_row_misses, 2);
+
+        // 选中/时间列/级别列只改行元素，不改内容投影。
+        for _ in 0..3 {
+            let _ = log_row_el(&s, &t, &line, base_spec(true, true, true, 0, true), None);
+        }
+        let stats = s.row_cache.borrow().stats();
+        assert_eq!(stats.main_row_misses, 3);
+        assert_eq!(stats.content_misses, 1, "选中/列开关仍复用内容投影");
+
+        // 折行列数变化进入内容键：内容与行元素都重建一次。
+        let _ = log_row_el(&s, &t, &line, base_spec(false, false, false, 40, true), None);
+        let stats = s.row_cache.borrow().stats();
+        assert_eq!(stats.content_misses, 2);
+        assert_eq!(stats.main_row_misses, 4);
+
+        // 主题切换：行元素清空但内容保留；重建时内容命中。
+        let contents_before = s.row_cache.borrow().content_len();
+        s.begin_render_frame(false);
+        assert_eq!(s.row_cache.borrow().row_len(), 0);
+        assert_eq!(s.row_cache.borrow().content_len(), contents_before);
+        let t_light = tokens::light();
+        let _ = log_row_el(&s, &t_light, &line, base_spec(false, false, false, 0, false), None);
+        let stats = s.row_cache.borrow().stats();
+        assert_eq!(stats.theme_clears, 1);
+        assert_eq!(stats.main_row_misses, 5);
+        assert_eq!(stats.content_misses, 2, "主题切换不重建行内容");
+    }
+
+    #[test]
+    fn vt_row_cache_rebuilds_only_changed_rows_and_reuses_large_grid() {
+        let s = crate::State::default();
+        let t = tokens::dark();
+        s.begin_render_frame(true);
+
+        // 24x80：光标从着色单元格移走，只有该行签名变化，其余 23 行复用。
+        let base = b"\x1b[31mhello\x1b[0m\x1b[1;3H";
+        let snap1 = snapshot_for_test(1, 24, 80, base);
+        let mut moved = base.to_vec();
+        moved.extend_from_slice(b"\x1b[2;5H");
+        let snap2 = snapshot_for_test(1, 24, 80, &moved);
+        let changed_rows: Vec<u16> = (0..24)
+            .filter(|&r| snap1.row_signature(r) != snap2.row_signature(r))
+            .collect();
+        assert_eq!(changed_rows, vec![0], "只有原光标着色行签名变化");
+        for r in 0..24 {
+            let _ = vt_row(&s, VtPane::Ssh, &snap1, r, &t);
+        }
+        let stats = s.vt_row_cache.borrow().stats();
+        assert_eq!(stats.ssh_misses, 24);
+        for r in 0..24 {
+            let _ = vt_row(&s, VtPane::Ssh, &snap1, r, &t);
+        }
+        assert_eq!(s.vt_row_cache.borrow().stats().ssh_hits, 24);
+        for r in 0..24 {
+            let _ = vt_row(&s, VtPane::Ssh, &snap2, r, &t);
+        }
+        let stats = s.vt_row_cache.borrow().stats();
+        assert_eq!(stats.ssh_misses, 25, "光标移动只重建 1 行");
+        assert_eq!(stats.ssh_hits, 47);
+
+        // 400x1000 大网格：初始 400 行构建一次；光标移走/单行变化只重建 1 行。
+        let large_base = b"\x1b[1;1H\x1b[31mA\x1b[200;10H\x1b[32mB\x1b[200;10H";
+        let large1 = snapshot_for_test(1, 400, 1000, large_base);
+        let mut large_moved = large_base.to_vec();
+        large_moved.extend_from_slice(b"\x1b[300;700H");
+        let large2 = snapshot_for_test(1, 400, 1000, &large_moved);
+        let changed: Vec<u16> = (0..400)
+            .filter(|&r| large1.row_signature(r) != large2.row_signature(r))
+            .collect();
+        assert_eq!(changed, vec![199], "大网格单行签名变化");
+        for r in 0..400 {
+            let _ = vt_row(&s, VtPane::Serial, &large1, r, &t);
+        }
+        let stats = s.vt_row_cache.borrow().stats();
+        assert_eq!(stats.serial_misses, 400);
+        assert_eq!(stats.serial_hits, 0);
+        for r in 0..400 {
+            let _ = vt_row(&s, VtPane::Serial, &large1, r, &t);
+        }
+        assert_eq!(s.vt_row_cache.borrow().stats().serial_hits, 400);
+        for r in 0..400 {
+            let _ = vt_row(&s, VtPane::Serial, &large2, r, &t);
+        }
+        let stats = s.vt_row_cache.borrow().stats();
+        assert_eq!(stats.serial_misses, 401, "400x1000 仅重建变化行");
+        assert_eq!(stats.serial_hits, 799);
+        assert!(s.vt_row_cache.borrow().len() <= crate::rows::VT_ROW_CACHE_CAPACITY);
     }
 }

@@ -1,0 +1,14 @@
+# JS 护栏（P2 最终树，含 b2-fake-host.mjs 修改与 evidence/perf-p2 入索引后重跑）
+$ node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (134.1985ms)
+✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (15828.720423ms)
+✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (46317.345802ms)
+✔ build-client.mjs 写 client.js 时显式指定 utf8 (3.1221ms)
+ℹ tests 37
+ℹ suites 0
+ℹ pass 37
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 75246.517827

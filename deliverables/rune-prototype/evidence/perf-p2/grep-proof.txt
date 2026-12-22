@@ -1,0 +1,177 @@
+# P2 grep 证明（基线 8aabe77 -> 当前树）
+
+## 1. 新入口/类型（当前树）
+$ grep -nE "pub\\(crate\\) (const (ROW_CACHE|CONTENT_CACHE|VT_ROW_CACHE)|struct (RowKey|RowContent|RowCache|VtRowCache)|fn (build_content|main_content_key|split_content_key))" deliverables/rune-prototype/app/src/rows.rs
+24:pub(crate) const ROW_CACHE_CAPACITY: usize = 512;
+25:pub(crate) const CONTENT_CACHE_CAPACITY: usize = 4096;
+26:pub(crate) const VT_ROW_CACHE_CAPACITY: usize = 2048;
+62:pub(crate) struct RowKey {
+89:pub(crate) struct RowContent {
+106:pub(crate) fn build_content(line: &LogLine, key: ContentKey) -> RowContent {
+189:pub(crate) fn main_content_key(
+204:pub(crate) fn split_content_key(line: &LogLine) -> ContentKey {
+340:pub(crate) struct RowCacheStats {
+355:pub(crate) struct RowCache {
+470:pub(crate) struct VtRowCacheStats {
+482:pub(crate) struct VtRowCache {
+
+$ grep -nE "^(fn (emit_log_key|emit_split_key|cached_content|log_row_el|build_split_row_el|build_main_row_el|split_window|split_empty_label|split_pane|split_pane_inner|log_viewport|log_viewport_inner|vt_row|build_vt_row|serial_vt_pane|log_area|ssh_terminal))" deliverables/rune-prototype/app/src/display.rs
+3130:fn emit_log_key(seq: u64, emit: &mut dyn FnMut(&str)) {
+3140:fn emit_split_key(id: &str, index: usize, emit: &mut dyn FnMut(&str)) {
+3162:fn cached_content(s: &State, line: &LogLine, key: ContentKey) -> Rc<RowContent> {
+3173:fn log_row_el(
+3208:fn build_split_row_el(t: &tokens::Tokens, content: &RowContent, spec: &RowSpec) -> El {
+3218:fn build_main_row_el(
+3402:fn split_window(line_count: usize) -> (usize, usize) {
+3407:fn split_empty_label(is_ssh: bool) -> &'static str {
+3411:fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
+3426:fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
+4223:fn serial_vt_pane(s: &State, t: &tokens::Tokens) -> El {
+4270:fn log_area(s: &State, t: &tokens::Tokens) -> El {
+4434:fn log_viewport(s: &State, t: &tokens::Tokens) -> El {
+4461:fn log_viewport_inner(
+8163:fn vt_row(s: &State, pane: VtPane, snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
+8183:fn build_vt_row(snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
+8554:fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
+
+$ grep -nE "pub\\(crate\\) fn (begin_render_frame|clear_log_row_cache)|log_key_revision:|vt_row_cache:|row_cache:|lines_revision:" deliverables/rune-prototype/app/src/main.rs | head -20
+230:    row_cache: std::cell::RefCell<rows::RowCache>,
+232:    vt_row_cache: std::cell::RefCell<rows::VtRowCache>,
+233:    log_key_revision: u64,
+449:    pub(crate) fn begin_render_frame(&self, dark: bool) {
+455:    pub(crate) fn clear_log_row_cache(&self) {
+573:    lines_revision: u64,
+592:            lines_revision: 0,
+783:            row_cache: std::cell::RefCell::new(rows::RowCache::new(
+787:            vt_row_cache: std::cell::RefCell::new(rows::VtRowCache::new(
+790:            log_key_revision: 0,
+
+$ grep -n "row_signature" deliverables/rune-prototype/app/src/vt.rs
+67:fn row_signature_of(runs: &[VtRun]) -> u64 {
+110:    row_signatures: Vec<u64>,
+127:        let signature = row_signature_of(&runs);
+137:            row_signatures: vec![signature; rows as usize],
+149:    pub(crate) fn row_signature(&self, row: u16) -> u64 {
+150:        self.row_signatures.get(row as usize).copied().unwrap_or(0)
+230:    let row_signatures = rows_runs.iter().map(|runs| row_signature_of(runs)).collect();
+240:        row_signatures,
+1113:    fn p2_row_signatures_track_color_cursor_wide_chars_and_alternate_screen() {
+1116:        let sig = |s: &VtSnapshot, r: u16| s.row_signature(r);
+
+## 2. 基线中存在的旧路径（证明已定位到待删内容）
+$ git show HEAD:deliverables/rune-prototype/app/src/display.rs | grep -nE "log-row-|log-extra-|rendered_log_text|virtual_rows\\(|text\\(line\\.text\\.to_string\\(\\)\\)|split-line-\\{id\\}-\\{seq\\}|vt_row\\(|buffer\\.revision"
+3095:                text(line.text.to_string())
+3096:                    .key(format!("split-line-{id}-{seq}"))
+3858:        pane = pane.child(vt_row(screen, r, t));
+4150:                .virtual_rows(
+4159:                            format!("log-extra-{i}").into()
+4164:                            return row().key(format!("log-extra-{i}")).h(0.0);
+4171:                            format!("log-row-{seq}"),
+4287:                                .key(format!("log-row-{seq}"))
+4394:                            &rendered_log_text(line, false, s.parse_on),
+4441:fn rendered_log_text(line: &str, hex_view: bool, parse_on: bool) -> String {
+8025:fn vt_row(snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
+8462:                grid = grid.child(vt_row(&s.ssh.screen, r, t));
+
+## 3. 当前树中旧路径无残留（以下命令均无输出）
+$ grep -RnE "rendered_log_text|log-extra-|memo\\(format!\\(\"log-row-|virtual_rows\\(|text\\(line\\.text\\.to_string\\(\\)\\)|split-line-\\{id\\}-\\{seq\\}|buffer\\.revision|fn vt_row\\(snapshot" deliverables/rune-prototype/app/src
+
+$ grep -RnE "log-row-|split-line-.*index|RowLineKey::Split \\{ id:.*index" deliverables/rune-prototype/app/src/display.rs deliverables/rune-prototype/app/src/rows.rs
+deliverables/rune-prototype/app/src/display.rs:3149:        let key = format!("split-line-{id}-{index}");
+
+## 4. 单一实现/单一入口证明
+$ grep -Rn "fn ansi_segments\\|fn parse_esp_log_line\\|fn log_row_height\\|fn log_wrap_row_count\\|fn match_ranges" deliverables/rune-prototype/app/src
+deliverables/rune-prototype/app/src/log_model.rs:74:pub(crate) fn parse_esp_log_line(raw: &str) -> Option<EspLogLine<'_>> {
+deliverables/rune-prototype/app/src/log_model.rs:282:pub(crate) fn match_ranges(text: &str, term: &str) -> Vec<Range<usize>> {
+deliverables/rune-prototype/app/src/log_model.rs:335:pub(crate) fn ansi_segments(text: &str) -> Vec<(String, Option<u8>)> {
+deliverables/rune-prototype/app/src/log_model.rs:436:pub(crate) fn log_wrap_row_count(text: &str, cols: usize) -> usize {
+deliverables/rune-prototype/app/src/log_model.rs:444:pub(crate) fn log_row_height(text: &str, cols: usize) -> f32 {
+
+$ grep -Rn "build_content(\\|cached_content(\\|log_row_el(\\|build_main_row_el(\\|build_split_row_el(" deliverables/rune-prototype/app/src --include=*.rs | grep -v "^.*tests\\|#\\[test\\]"
+deliverables/rune-prototype/app/src/main.rs:3928:        let content = Rc::new(crate::rows::build_content(&line, ck));
+deliverables/rune-prototype/app/src/main.rs:3943:            .insert_content(ck2, Rc::new(crate::rows::build_content(&line2, ck2)));
+deliverables/rune-prototype/app/src/display.rs:3162:fn cached_content(s: &State, line: &LogLine, key: ContentKey) -> Rc<RowContent> {
+deliverables/rune-prototype/app/src/display.rs:3167:    let content = Rc::new(build_content(line, key));
+deliverables/rune-prototype/app/src/display.rs:3173:fn log_row_el(
+deliverables/rune-prototype/app/src/display.rs:3180:    let content = cached_content(s, line, spec.content_key);
+deliverables/rune-prototype/app/src/display.rs:3200:        RowScope::Split => build_split_row_el(t, &content, &spec),
+deliverables/rune-prototype/app/src/display.rs:3201:        RowScope::Main => build_main_row_el(t, line, &content, &spec, &ranges),
+deliverables/rune-prototype/app/src/display.rs:3208:fn build_split_row_el(t: &tokens::Tokens, content: &RowContent, spec: &RowSpec) -> El {
+deliverables/rune-prototype/app/src/display.rs:3218:fn build_main_row_el(
+deliverables/rune-prototype/app/src/display.rs:3478:                        log_row_el(
+deliverables/rune-prototype/app/src/display.rs:4534:                        log_row_el(s, &theme, line, spec, term.as_ref())
+deliverables/rune-prototype/app/src/display.rs:4548:                    cached_content(s, line, key).row_height
+deliverables/rune-prototype/app/src/display.rs:8877:        let _first = log_row_el(&s, &t, &line, spec, None);
+deliverables/rune-prototype/app/src/display.rs:8882:        let content = cached_content(&s, &line, split_content_key(&line));
+deliverables/rune-prototype/app/src/display.rs:8887:        let _second = log_row_el(&s, &t, &line, spec_again, None);
+deliverables/rune-prototype/app/src/display.rs:8896:        let _moved = log_row_el(&s, &t, &line, split_spec(&line, "s2", 77, true), None);
+deliverables/rune-prototype/app/src/display.rs:8902:        let _main = log_row_el(&s, &t, &line, main_spec(&line, false, false, false, 0, true), None);
+deliverables/rune-prototype/app/src/display.rs:8903:        let main_content = cached_content(
+deliverables/rune-prototype/app/src/display.rs:8929:        let _base = log_row_el(&s, &t, &line, base_spec(false, false, false, 0, true), None);
+deliverables/rune-prototype/app/src/display.rs:8933:        let content = cached_content(&s, &line, main_content_key(&line, false, true, 0));
+deliverables/rune-prototype/app/src/display.rs:8937:        let _hit = log_row_el(&s, &t, &line, base_spec(false, false, false, 0, true), None);
+deliverables/rune-prototype/app/src/display.rs:8940:        let _non_hit = log_row_el(
+deliverables/rune-prototype/app/src/display.rs:8951:        let _matched = log_row_el(
+deliverables/rune-prototype/app/src/display.rs:8959:        let _matched_again = log_row_el(
+deliverables/rune-prototype/app/src/display.rs:8969:        let _other_non_hit = log_row_el(
+deliverables/rune-prototype/app/src/display.rs:8985:            let _ = log_row_el(&s, &t, &line, base_spec(true, true, true, 0, true), None);
+deliverables/rune-prototype/app/src/display.rs:8992:        let _ = log_row_el(&s, &t, &line, base_spec(false, false, false, 40, true), None);
+deliverables/rune-prototype/app/src/display.rs:9003:        let _ = log_row_el(&s, &t_light, &line, base_spec(false, false, false, 0, false), None);
+deliverables/rune-prototype/app/src/rows.rs:106:pub(crate) fn build_content(line: &LogLine, key: ContentKey) -> RowContent {
+deliverables/rune-prototype/app/src/rows.rs:611:        let content = build_content(&line, key);
+deliverables/rune-prototype/app/src/rows.rs:620:        let split = build_content(&line, split_content_key(&line));
+deliverables/rune-prototype/app/src/rows.rs:629:        let ansi_content = build_content(&ansi, content_key(&ansi, false, true, 0));
+deliverables/rune-prototype/app/src/rows.rs:642:        let ansi_split = build_content(&ansi, split_content_key(&ansi));
+deliverables/rune-prototype/app/src/rows.rs:648:        let parsed = build_content(&esp, content_key(&esp, false, true, 0));
+deliverables/rune-prototype/app/src/rows.rs:655:        let raw = build_content(&esp, content_key(&esp, false, false, 0));
+deliverables/rune-prototype/app/src/rows.rs:661:        let hex = build_content(&esp, content_key(&esp, true, true, 0));
+deliverables/rune-prototype/app/src/rows.rs:666:        assert_eq!(build_content(&human, content_key(&human, false, true, 0)).level, Some('W'));
+deliverables/rune-prototype/app/src/rows.rs:668:        assert_eq!(build_content(&agent, content_key(&agent, false, true, 0)).level, Some('V'));
+deliverables/rune-prototype/app/src/rows.rs:670:        assert_eq!(build_content(&flash, content_key(&flash, false, true, 0)).level, Some('V'));
+deliverables/rune-prototype/app/src/rows.rs:674:        let single = build_content(&long, content_key(&long, false, true, 0));
+deliverables/rune-prototype/app/src/rows.rs:676:        let wrapped = build_content(&long, content_key(&long, false, true, 40));
+deliverables/rune-prototype/app/src/rows.rs:688:        let content = Rc::new(build_content(&line, ck));
+deliverables/rune-prototype/app/src/rows.rs:746:            let content = Rc::new(build_content(line, keys[i]));
+deliverables/rune-prototype/app/src/rows.rs:793:            cache.insert_content(ck, Rc::new(build_content(&line, ck)));
+
+$ grep -Rn "vt_row(" deliverables/rune-prototype/app/src/display.rs
+deliverables/rune-prototype/app/src/display.rs:4246:        pane = pane.child(vt_row(s, VtPane::Serial, screen, r, t));
+deliverables/rune-prototype/app/src/display.rs:8163:fn vt_row(s: &State, pane: VtPane, snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
+deliverables/rune-prototype/app/src/display.rs:8178:    let el = build_vt_row(snapshot, r, t);
+deliverables/rune-prototype/app/src/display.rs:8183:fn build_vt_row(snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
+deliverables/rune-prototype/app/src/display.rs:8620:                grid = grid.child(vt_row(s, VtPane::Ssh, &s.ssh.screen, r, t));
+deliverables/rune-prototype/app/src/display.rs:9027:            let _ = vt_row(&s, VtPane::Ssh, &snap1, r, &t);
+deliverables/rune-prototype/app/src/display.rs:9032:            let _ = vt_row(&s, VtPane::Ssh, &snap1, r, &t);
+deliverables/rune-prototype/app/src/display.rs:9036:            let _ = vt_row(&s, VtPane::Ssh, &snap2, r, &t);
+deliverables/rune-prototype/app/src/display.rs:9053:            let _ = vt_row(&s, VtPane::Serial, &large1, r, &t);
+deliverables/rune-prototype/app/src/display.rs:9059:            let _ = vt_row(&s, VtPane::Serial, &large1, r, &t);
+deliverables/rune-prototype/app/src/display.rs:9063:            let _ = vt_row(&s, VtPane::Serial, &large2, r, &t);
+
+$ grep -Rn "memo(" deliverables/rune-prototype/app/src/display.rs
+deliverables/rune-prototype/app/src/display.rs:3419:    memo(
+deliverables/rune-prototype/app/src/display.rs:4275:        return memo(
+deliverables/rune-prototype/app/src/display.rs:4458:    memo("log", version, || log_viewport_inner(s, t, term, dark))
+deliverables/rune-prototype/app/src/display.rs:8614:    pane = pane.child(memo(
+
+## 5. 零拷贝共享（普通行文本 Rc 复用）
+$ grep -n "Rc::clone(&line.text)\\|Rc::clone(&content.display)" deliverables/rune-prototype/app/src/rows.rs deliverables/rune-prototype/app/src/display.rs
+deliverables/rune-prototype/app/src/rows.rs:110:            display: Rc::clone(&line.text),
+deliverables/rune-prototype/app/src/rows.rs:163:        Rc::clone(&line.text)
+deliverables/rune-prototype/app/src/display.rs:3211:    text(Rc::clone(&content.display))
+deliverables/rune-prototype/app/src/display.rs:3264:    let mut label = text(Rc::clone(&content.display))
+
+## 6. 禁区未改动（host/** test/** mcp/**；Cargo.toml 未列入改动）
+$ git diff --name-only HEAD -- host test mcp Cargo.toml deliverables/rune-prototype/app/Cargo.toml
+
+## 7. 当前改动文件
+$ git status --short
+ M deliverables/rune-prototype/README.md
+ M deliverables/rune-prototype/app/README.md
+ M deliverables/rune-prototype/app/src/display.rs
+ M deliverables/rune-prototype/app/src/host_adapter.rs
+ M deliverables/rune-prototype/app/src/log_model.rs
+ M deliverables/rune-prototype/app/src/main.rs
+ M deliverables/rune-prototype/app/src/vt.rs
+ M deliverables/rune-prototype/scripts/b2-fake-host.mjs
+?? deliverables/rune-prototype/app/src/rows.rs
+?? deliverables/rune-prototype/evidence/perf-p2/

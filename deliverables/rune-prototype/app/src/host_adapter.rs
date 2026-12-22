@@ -217,7 +217,7 @@ fn save_active_buffer(s: &mut State) {
         first_visible: s.first_visible,
         last_visible: s.last_visible,
         thumb_top: s.thumb_top,
-        revision: s.log_revision,
+        lines_revision: s.log_key_revision,
     };
     s.host_buffers.insert(id, buffer);
 }
@@ -243,6 +243,8 @@ fn load_active_buffer(s: &mut State, id: &str) {
     s.last_visible = buffer.last_visible;
     s.thumb_top = buffer.thumb_top;
     s.log_revision = s.log_revision.wrapping_add(1);
+    s.log_key_revision = s.log_key_revision.wrapping_add(1);
+    s.clear_log_row_cache();
     s.mark_dirty(region::LOG | region::SIDEBAR | region::STATUS | region::TERMINAL | region::SEND | region::OVERLAY);
 }
 
@@ -263,16 +265,19 @@ pub(crate) fn clear_host_log(s: &mut State) {
     s.last_visible = buffer.last_visible;
     s.thumb_top = buffer.thumb_top;
     s.log_revision = s.log_revision.wrapping_add(1);
+    s.log_key_revision = s.log_key_revision.wrapping_add(1);
+    s.clear_log_row_cache();
     s.mark_dirty(region::LOG | region::SIDEBAR | region::STATUS | region::TERMINAL | region::SEND | region::OVERLAY);
 }
 
 fn reset_buffer(s: &mut State, id: &str) {
     if let Some(buffer) = s.host_buffers.get_mut(id) {
-        let revision = buffer.revision.wrapping_add(1);
-        *buffer = SessionBuffer { revision, ..SessionBuffer::default() };
-        if s.host_split.as_deref() == Some(id) {
-            s.mark_dirty(region::SPLIT);
-        }
+        let lines_revision = buffer.lines_revision.wrapping_add(1);
+        *buffer = SessionBuffer { lines_revision, ..SessionBuffer::default() };
+    }
+    if s.host_split.as_deref() == Some(id) {
+        s.clear_log_row_cache();
+        s.mark_dirty(region::SPLIT);
     }
 }
 
@@ -514,7 +519,6 @@ fn apply_buffer_log_state(s: &mut State, id: &str, connection: u64, status: LogS
     status.queue_dropped_events = status.queue_dropped_events.max(drops.dropped_events);
     status.queue_dropped_lines = status.queue_dropped_lines.max(drops.dropped_lines);
     buffer.host_status = status;
-    buffer.revision = buffer.revision.wrapping_add(1);
     if split_visible {
         s.mark_dirty(region::SPLIT);
     }
@@ -538,7 +542,7 @@ fn apply_buffer_log_reset(s: &mut State, id: &str, connection: u64, lines: Vec<L
         .collect();
     buffer.next_seq = next_seq;
     buffer.pending_count = if buffer.paused { buffer.lines.len() } else { 0 };
-    buffer.revision = buffer.revision.wrapping_add(1);
+    buffer.lines_revision = buffer.lines_revision.wrapping_add(1);
     if s.host_split.as_deref() == Some(id) {
         s.mark_dirty(region::SPLIT);
     }
@@ -560,7 +564,7 @@ fn apply_buffer_log_append(s: &mut State, id: &str, connection: u64, lines: Vec<
     if buffer.paused {
         buffer.pending_count = buffer.pending_count.saturating_add(added).min(MAX_LINES);
     }
-    buffer.revision = buffer.revision.wrapping_add(1);
+    buffer.lines_revision = buffer.lines_revision.wrapping_add(1);
     if s.host_split.as_deref() == Some(id) {
         s.mark_dirty(region::SPLIT);
     }
@@ -615,6 +619,8 @@ fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection:
         s.next_seq = next_seq;
         s.pending_count = if s.paused { s.lines.len() } else { 0 };
         s.log_revision = s.log_revision.wrapping_add(1);
+        s.log_key_revision = s.log_key_revision.wrapping_add(1);
+        s.clear_log_row_cache();
         let following = s.auto_scroll && s.pin_bottom;
         if following {
             s.pin_bottom = true;
@@ -651,15 +657,21 @@ fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection
             s.next_seq = s.next_seq.max(entry.seq.saturating_add(1));
             s.lines.push_back(log_line_of(entry));
         }
+        let mut overflowed = false;
         if s.lines.len() > MAX_LINES {
             let excess = s.lines.len() - MAX_LINES;
             s.lines.drain(0..excess);
             s.host_dropped_lines += excess as u64;
+            overflowed = excess > 0;
         }
         if s.paused {
             s.pending_count = s.pending_count.saturating_add(added).min(MAX_LINES);
         }
         s.log_revision = s.log_revision.wrapping_add(1);
+        if overflowed {
+            // 键前缀在溢出丢最旧行后整体前移，需要让虚拟列表全量重核 key。
+            s.log_key_revision = s.log_key_revision.wrapping_add(1);
+        }
         s.mark_dirty(region::LOG | region::SPLIT | region::STATUS);
     } else {
         let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);

@@ -1,0 +1,72 @@
+# 树对齐（基线 8aabe77 vs P2 最终）
+
+## static log-2000（--scene log-2000 --frames 60 --tree）
+$ python3 trees/compare-trees.py trees/static-base-tree.json trees/static-after-tree.json
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+
+## split r2-split-v（--scene r2-split-v --frames 120 --tree）
+$ python3 trees/compare-trees.py trees/split-base-tree.json trees/split-after-tree.json split
+log_rows: base_visible=24 after_visible=24 visible_keys_equal=True subtree_diffs=0
+split_rows: base_visible=37 after_visible=37 visible_keys_equal=True subtree_diffs=0
+structural: base_els=447 after_els=321 missing_or_changed=1 added=1
+  DIFF ('rune-frame/window/body/sh-content/split-panes/split-pane-s2/split-log-s2', 'changed', {'clips': (None, True)})
+  ADDED ('rune-frame/window/body/sh-content/split-panes/split-pane-s2/split-log-s2/split-rows-s2', {'role': 'group', 'rect': [801.5, 92.0, 462.5, 1598.0], 'opacity': 1.0, 'layerOpacity': 1.0, 'scale': 1.0, 'blur': 0.0, 'backdropBlur': 0.0, 'radius': 0.0, 'focusable': False, 'focused': False, 'focusVisible': False, 'inert': False, 'loopPhase': None, 'fill': '#00000000', 'key': 'split-rows-s2', 'baseline': 104.0})
+
+## 交互脚本（--scene log-2000 --frames 180 --script <repo>/scripts/<json> --tree）
+### script-clear
+log_rows: base_visible=0 after_visible=0 visible_keys_equal=True subtree_diffs=0
+structural: base_els=124 after_els=124 missing_or_changed=0 added=0
+### script-copy-crossline
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-copy-freeze-scroll
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=485 after_els=275 missing_or_changed=3 added=0
+  DIFF ('rune-frame/window/body/sh-content/log-area/log-stack', 'changed', {'baseline': (365.0, 764.0)})
+  DIFF ('rune-frame/window/body/sh-content/log-area/log-stack/log', 'changed', {'baseline': (365.0, 1310.0)})
+  DIFF ('rune-frame/window/body/sh-content/log-area/log-stack/log/log-rows', 'changed', {'baseline': (-1135.0, -190.0)})
+### script-copy-selectall
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-copy-toolbar
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=349 after_els=241 missing_or_changed=0 added=0
+### script-follow-back
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=485 after_els=275 missing_or_changed=2 added=0
+  DIFF ('rune-frame/window/body/sh-content/log-area/log-stack/log', 'changed', {'baseline': (1877.0, 2822.0)})
+  DIFF ('rune-frame/window/body/sh-content/log-area/log-stack/log/log-rows', 'changed', {'baseline': (-1123.0, -178.0)})
+### script-follow-off
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-freeze-roundtrip
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-hex
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-pause
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-resume
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-search
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=349 after_els=241 missing_or_changed=0 added=0
+### script-hover
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-select
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### script-theme (--scene settings --script interaction-theme.json)
+log_rows: base_visible=0 after_visible=0 visible_keys_equal=True subtree_diffs=0
+structural: base_els=155 after_els=155 missing_or_changed=0 added=0
+### script-overflow-copyall (--scene log-overflow --script r2-interaction-copy-overflow-all.json)
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0
+### scroll (--scene log-2000 --frames 420 --script interaction-scroll-loop.json)
+log_rows: base_visible=25 after_visible=25 visible_keys_equal=True subtree_diffs=0
+structural: base_els=348 after_els=240 missing_or_changed=0 added=0

@@ -58,9 +58,41 @@ pub(crate) struct VtStyle {
 /// 同一行里相邻同风格单元格合并成的片段；`cols` 是终端列宽（CJK 占 2 列）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VtRun {
-    pub(crate) text: String,
+    pub(crate) text: Arc<str>,
     pub(crate) cols: u16,
     pub(crate) style: VtStyle,
+}
+
+/// P2：行渲染签名（列宽、样式、文本字节）；只有签名变化的行需要重建行元素。
+fn row_signature_of(runs: &[VtRun]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut hash, &(runs.len() as u32).to_le_bytes());
+    for run in runs {
+        mix(&mut hash, &run.cols.to_le_bytes());
+        let style = run.style;
+        let (tag, r, g, b) = match style.fg {
+            VtColor::Default => (0u8, 0u8, 0u8, 0u8),
+            VtColor::Indexed(index) => (1, index, 0, 0),
+            VtColor::Rgb(r, g, b) => (2, r, g, b),
+        };
+        mix(&mut hash, &[tag, r, g, b]);
+        let (tag, r, g, b) = match style.bg {
+            VtColor::Default => (0u8, 0u8, 0u8, 0u8),
+            VtColor::Indexed(index) => (1, index, 0, 0),
+            VtColor::Rgb(r, g, b) => (2, r, g, b),
+        };
+        mix(&mut hash, &[tag, r, g, b]);
+        mix(&mut hash, &[u8::from(style.bold)]);
+        mix(&mut hash, &(run.text.len() as u32).to_le_bytes());
+        mix(&mut hash, run.text.as_bytes());
+    }
+    hash
 }
 
 /// 不可变屏幕快照：UI 只读它来绘制、查询光标/应用光标键模式。
@@ -75,6 +107,7 @@ pub(crate) struct VtSnapshot {
     pub(crate) cursor: (u16, u16),
     pub(crate) application_cursor: bool,
     rows_runs: Vec<Vec<VtRun>>,
+    row_signatures: Vec<u64>,
 }
 
 impl VtSnapshot {
@@ -87,10 +120,11 @@ impl VtSnapshot {
             bold: false,
         };
         let runs = vec![VtRun {
-            text: " ".repeat(cols as usize),
+            text: Arc::from(" ".repeat(cols as usize)),
             cols,
             style,
         }];
+        let signature = row_signature_of(&runs);
         Self {
             revision: NEXT_SNAPSHOT_REVISION.fetch_add(1, Ordering::Relaxed),
             generation,
@@ -100,6 +134,7 @@ impl VtSnapshot {
             cursor: (0, 0),
             application_cursor: false,
             rows_runs: (0..rows).map(|_| runs.clone()).collect(),
+            row_signatures: vec![signature; rows as usize],
         }
     }
 
@@ -108,6 +143,11 @@ impl VtSnapshot {
             .get(row as usize)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// 行渲染签名（颜色/反显/粗体/列宽/文本变化时会改变；光标反显计入样式）。
+    pub(crate) fn row_signature(&self, row: u16) -> u64 {
+        self.row_signatures.get(row as usize).copied().unwrap_or(0)
     }
 
     /// 测试/诊断用：与旧 `vt100::Screen::contents()` 相同的可见文本（去行尾空格、去尾部空行）。
@@ -180,13 +220,14 @@ fn snapshot_from_screen(screen: &vt100::Screen, generation: u64) -> VtSnapshot {
                 col += 1;
             }
             runs.push(VtRun {
-                text,
+                text: Arc::from(text),
                 cols: col - start,
                 style,
             });
         }
         rows_runs.push(runs);
     }
+    let row_signatures = rows_runs.iter().map(|runs| row_signature_of(runs)).collect();
     VtSnapshot {
         revision: NEXT_SNAPSHOT_REVISION.fetch_add(1, Ordering::Relaxed),
         generation,
@@ -196,7 +237,21 @@ fn snapshot_from_screen(screen: &vt100::Screen, generation: u64) -> VtSnapshot {
         cursor,
         application_cursor: screen.application_cursor(),
         rows_runs,
+        row_signatures,
     }
+}
+
+/// P2 测试辅助：从字节直接构建快照（与后台路径共用 `snapshot_from_screen`）。
+#[cfg(test)]
+pub(crate) fn snapshot_for_test(
+    generation: u64,
+    rows: u16,
+    cols: u16,
+    bytes: &[u8],
+) -> VtSnapshot {
+    let mut parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+    parser.process(bytes);
+    snapshot_from_screen(parser.screen(), generation)
 }
 
 /// 串口 raw 页在后台完成解码/解析后的结果（UI 据此推进 offset / 错误 / 归档缺失提示）。
@@ -745,7 +800,7 @@ mod tests {
         assert_eq!(snapshot.generation, 1);
         assert_eq!(snapshot.contents(), "hi");
         let runs = snapshot.row_runs(0);
-        assert_eq!(runs[0].text, "hi");
+        assert_eq!(runs[0].text.as_ref(), "hi");
         assert_eq!(runs[0].style.fg, VtColor::Indexed(1));
         // CJK 跨块字节不得拆坏（vt100 流式解析）。
         let rev = snapshot.revision;
@@ -1052,5 +1107,48 @@ mod tests {
         assert_eq!(blank.contents(), "");
         let other = VtSnapshot::blank(4, 2, 5);
         assert!(other.revision > blank.revision);
+    }
+
+    #[test]
+    fn p2_row_signatures_track_color_cursor_wide_chars_and_alternate_screen() {
+        let base = snapshot_for_test(1, 4, 10, b"hi");
+        let same = snapshot_for_test(2, 4, 10, b"hi");
+        let sig = |s: &VtSnapshot, r: u16| s.row_signature(r);
+        for r in 0..4 {
+            assert_eq!(sig(&base, r), sig(&same, r), "相同内容/样式/光标行签名一致");
+        }
+        assert_ne!(sig(&base, 0), sig(&base, 1), "文本行与空白行签名不同");
+
+        let red = snapshot_for_test(1, 4, 10, b"\x1b[31mhi\x1b[0m");
+        assert_ne!(sig(&base, 0), sig(&red, 0));
+        assert_eq!(sig(&base, 1), sig(&red, 1), "未变化行签名不变");
+
+        // 反显 + 颜色：fg/bg 互换后的有效样式进入签名（默认色反显互换后无视觉差异）。
+        let reverse = snapshot_for_test(1, 4, 10, b"\x1b[31;7mhi\x1b[0m");
+        assert_ne!(sig(&red, 0), sig(&reverse, 0));
+
+        // 光标反显落在着色单元格上改变该行样式签名。
+        let cursor_on_colored = snapshot_for_test(1, 4, 10, b"\x1b[31mhi\x1b[1;1H");
+        assert_ne!(sig(&red, 0), sig(&cursor_on_colored, 0));
+
+        // 宽字符（CJK 2 列）保留 cols 与文本，签名变化。
+        let wide = snapshot_for_test(1, 4, 10, "中".as_bytes());
+        assert_ne!(sig(&base, 0), sig(&wide, 0));
+        let run = &wide.row_runs(0)[0];
+        assert!(run.text.starts_with('中'));
+        assert_eq!(run.cols, 10);
+
+        // 备用屏：alternate_screen 标记与内容/签名同步变化。
+        let alt = snapshot_for_test(1, 4, 10, b"\x1b[?1049hALT");
+        assert!(alt.alternate_screen);
+        assert_ne!(sig(&base, 0), sig(&alt, 0));
+        assert_eq!(alt.contents(), "ALT");
+        assert_eq!(sig(&base, 1), sig(&alt, 1));
+
+        // 空白快照所有行签名一致。
+        let blank = VtSnapshot::blank(1, 4, 10);
+        for r in 0..4 {
+            assert_eq!(sig(&blank, r), sig(&blank, 0));
+        }
     }
 }

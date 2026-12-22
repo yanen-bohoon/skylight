@@ -210,16 +210,17 @@ GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50
 
 | 模块 | 行数 | 职责 |
 |---|---:|---|
-| `main.rs` | 3833 | 共享 `State` 聚合格、场景/夹具、`poll`、P1 事件泵送/隐藏状态、R3 env-gated 帧日志、`main`、测试 |
-| `display.rs` | 8646 | 展示层：`view`、顶栏/侧栏/树/日志视口/弹层/抽屉视图构建与 P1 局部 memo |
-| `log_model.rs` | 449 | 日志模型：稳定 `seq` 行、追加/溢出、暂停/复制/搜索/HEX 投影与格式化、夹具行 |
+| `main.rs` | 3997 | 共享 `State` 聚合格、场景/夹具、`poll`、P1 事件泵送/隐藏状态、P2 行缓存/VT 行缓存与 key 版本、R3 env-gated 帧日志、`main`、测试 |
+| `display.rs` | 9070 | 展示层：`view`、顶栏/侧栏/树/日志视口/弹层/抽屉；P2 主/副栏统一行入口与虚拟行、VT 行缓存入口、视图外壳 memo |
+| `log_model.rs` | 451 | 日志模型：稳定 `seq` 行（`Rc<str>` 行文本）、追加/溢出、暂停/复制/搜索/HEX 投影与格式化、夹具行 |
+| `rows.rs` | 872 | P2 统一行管线：不可变 `RowContent` 投影、`RowKey`/`RowLineKey`、有界 LRU `RowCache`（行元素 512 / 内容 4096）、`VtRowCache`（2048）与统计 |
 | `event_hub.rs` | 1062 | P1 总线：每会话独立有界队列 + 控制队列、公平轮转/自适应合帧、按会话溢出记账/代次重置/空队列回收 |
-| `vt.rs` | 1056 | P1 后台 VT：独立解析线程、有界输入队列（UI 非阻塞投递）、锁外解析/快照构建、代次校验快照、串口 raw 解码校验 |
-| `host_adapter.rs` | 953 | Host 适配：事件来源/代次/连接过滤、日志/状态投影、按区域脏标记、订阅 drops 清理/ProjectsList latch |
+| `vt.rs` | 1154 | P1/P2 后台 VT：独立解析线程、有界输入队列（UI 非阻塞投递）、锁外解析/快照构建、代次校验快照、`VtRun.text: Arc<str>` 与每行 FNV-1a 签名、串口 raw 解码校验 |
+| `host_adapter.rs` | 965 | Host 适配：事件来源/代次/连接过滤、日志/状态投影、按区域脏标记、`lines_revision`/行缓存清理、订阅 drops 清理/ProjectsList latch |
 | `host_source.rs` | 3915 | Host 只读协议/发现/解析；`project_host_status` 统一 `host.status` JSON 投影（两处调用去重）；事件直接发布到 `EventSink`（已删除 LogEmitter 薄包装） |
 
-验证：当前树 `cargo test --offline --target-dir "D:\rune-target"` 143 passed / 0 failed / 1 ignored（R4 历史 30 passed 见 `../evidence/r4/REPORT.md`）；
-readonly/overflow 等既有守卫与 P1/返工新增用例全过；JS 护栏 37/37。P1 返工证据与运行指标见 `../evidence/perf-p1/README.md`。
+验证：当前树（P2 后）`cargo test --offline --target-dir "D:\rune-target"` 155 passed / 0 failed / 1 ignored（R4 历史 30 passed 见 `../evidence/r4/REPORT.md`）；
+readonly/overflow 等既有守卫与 P1/P2 新增用例全过；JS 护栏 37/37。P1 返工证据与运行指标见 `../evidence/perf-p1/README.md`，P2 见 `../evidence/perf-p2/README.md`。
 
 ## R5：移除终端顶部常驻设备摘要栏
 
@@ -232,8 +233,19 @@ readonly/overflow 等既有守卫与 P1/返工新增用例全过；JS 护栏 37/
 ## P1 性能改造（2026-12-22，含独立复核返工）
 
 - 事件总线：`event_hub.rs` 按会话独立有界队列（事件 256 / 行 4096，尾部 Append 分块合并 256 行）与控制队列 256；轮转公平批取，单轮总预算/单会话配额有界；溢出累计 `queue_dropped_events/lines` 合并进 `LogStatus` 并显示在既有缺口横幅；控制队列溢出与 SSH 会话队列溢出也有用户可见出口（横幅/SSH note，不依赖日志 stream 订阅）。`Subscription` 新代次 / `Unsubscribed` 清对应会话队列与 drop；Host 端点切换（`Subscription{None}`）清空所有会话队列、控制队列与控制 drop 账本，UI 同步清 `host_queue_drops`/`host_control_drops` 与旧溢出 note/error；SSH 非订阅会话在 `ssh::sync` 切走/切回/重连时按 id 清 `host_queue_drops` 与 EventHub 会话队列；空且无 drop 的 SessionQueue 在 drain 时回收并同步修正轮转游标。
-- 局部刷新：`poll` 仅在 `pending_dirty`/定时器/交互变化或数据版本变化时返回重绘；实际按数据版本 memo 的区域为日志视口、分栏副栏、串口 VT（含可见 note/error）、SSH 终端网格；后台会话日志只推进缓冲版本，不再使活动日志失效。`dirty_bits`/`region_rev` 已删除，不再宣称未接入的侧栏/顶栏/状态栏 memo（留待 P2）。`ProjectsList` 仅在启动/重连/创建后单次请求并保持 latch，响应只在列表变化时标脏，避免空闲每帧重绘。
+- 局部刷新：`poll` 仅在 `pending_dirty`/定时器/交互变化或数据版本变化时返回重绘；实际按数据版本 memo 的区域为日志视口、分栏副栏、串口 VT（含可见 note/error）、SSH 终端网格；后台会话日志只推进缓冲版本，不再使活动日志失效。`dirty_bits`/`region_rev` 已删除，不再宣称未接入的侧栏/顶栏/状态栏 memo（P2 范围为主副栏日志行与 VT 网格，侧栏/顶栏/状态栏仍未 memo，留待后续）。`ProjectsList` 仅在启动/重连/创建后单次请求并保持 latch，响应只在列表变化时标脏，避免空闲每帧重绘。
 - 后台 VT：串口 raw base64 解码/校验与 vt100 解析、SSH 终端字节/屏幕快照全部在 `vt.rs` 线程；后台只在取批/发布时短锁，解析与快照构建（含大尺寸 1000 列样式构建）在锁外完成；UI 只消费不可变 `VtSnapshot`（预分组样式 run），`take_new_snapshot`/`take_outcomes` 使用 `try_lock`。UI 投递（`send_bytes`/`screen_snapshot`/`resize`/`send_serial_raw`）完全非阻塞，队列满时立即返回 false 并由调用方设置可见错误状态/重同步；无 5 秒等待。串口/SSH 的 Host 代次与 VT epoch 分离：`reset`/重连及 SSH `screen` 回放推进 VT epoch 并重建 worker/清旧命令，旧 epoch 在途结果作废；UI 仅在 active（串口 `target(s) == vt`）且 epoch/revision 匹配时写回。串口 `Op::Raw` 携带 offset+generation+请求 token，`receive` 仅接受当前 token；watchdog 首次 1s 超时后换新 token 重试并把超时指数延长到 2/4/8s，旧 token 迟到回执忽略；串口 VT 超时/解析失败/队列满/控制溢出 note 与 error 在串口 VT 面板以既有终端提示样式可见（串口 raw 慢 Host 残余风险见证据 README）；已删除基线 dead 的 `serial_tools`/`serial::resize` 路径。
 - 隐藏/最小化：`on_visibility` + `Tx::window_visible`；隐藏时继续收事件/解析/追加缓冲但不提交绘制，恢复时一次全量对齐重绘；隐藏期间队列溢出照常记账并在恢复后可见。
 - 自适应到达率：`poll` 的到达率时间窗下限为 1/60s，避免相邻帧把 1 个事件算成 1000/s 的假尖峰。
 - 隔离复跑：`SKYLIGHT_P1_METRICS=1` 输出 `P1_METRICS ...` 指标行；r2 复跑 fake Host headless `renders=27/240`（r1 返工 29/240，修复回环前 183/240），`projects.list=1`、`queue_drops=0/0`，静态场景 `renders=0`；证据与 R-F1/R-F2/非阻塞项逐条处置见 `../evidence/perf-p1/README.md`。
+
+## P2 性能改造（2026-12-22）：主副栏统一增量渲染
+
+- 统一行管线（`rows.rs` + `display.rs::log_row_el`）：主日志与分栏副栏共用同一 `RowCache` 实例和同一行入口 `log_row_el`，行内容先经 `cached_content`（`RowContent`，主题无关；普通文本直接 `Rc::clone(&line.text)` 零拷贝，ANSI 颜色码/ESP 解析/折行高度只算一次）。`RowKey` 包含作用域、`ContentKey`（行 `identity`/hex/parse/wrap_cols）、`RowLineKey`（主日志 `seq`、副栏会话 `id`）、字体、时间/级别列、深浅主题、选中、搜索词；`RowCache` 为固定容量 LRU：行元素 512、内容 4096；主题变化只清行元素保留内容，会话切换/清空/重置/pane-clear 清空全部。
+- 虚拟行与 key：主日志 `log_viewport_inner` 改用 `virtual_rows_key_with`（key 回调 `emit_log_key` 输出 `log-{seq}`，栈缓冲无分配）并保留 `virtual_rows_append_only` / `virtual_rows_version(log_key_revision)` / `virtual_row_heights*` / `virtual_document_copy`；副栏 `split_pane_inner` 仍取最新 ≤120 行窗口，改用 `virtual_rows_key_with`（key 回调 `emit_split_key` 输出旧语义 `split-line-{会话}-{缓冲枚举下标}`），`virtual_rows_version(lines_revision)`，不再每帧构建全部 120 行。行根 key 由虚拟行运行时按回调写入（缓存行不内嵌 key）。
+- 失效拓扑：`log_key_revision` 只在行身份拓扑变化时递增（活动日志溢出丢弃、reset/load/clear、pane-clear；普通 append 不递增），`SessionBuffer.lines_revision` 只在副栏行集合/顺序变化时递增（不随状态更新）；`begin_render_frame(dark)` 在主题切换时清行元素/VT 行缓存；`clear_log_row_cache` 在会话切换/清空/重置时清主副栏行缓存。旧 `SessionBuffer.revision` 已删除。
+- 视图外壳 memo：保留 `memo("log", ...)`、`memo("split-pane-{id}", ...)`、`memo("serial-vt", ...)`、`memo("ssh-vt-grid", ...)` 仅作为“输入未变则复用整棵视图外壳”的门卫；旧逐行 `memo(format!("log-row-{seq}"), ...)`、旧 `rendered_log_text`、旧 `log-extra` 分支、旧副栏直接循环 `text(line.text.to_string())` 已全部删除，行元素统一只经 `log_row_el`/`RowCache`（VT 只经 `vt_row`/`VtRowCache`）。
+- 终端网格：`VtRun.text` 改为 `Arc<str>`（后台线程共享），`VtSnapshot` 在后台 `VtWorker` 生成时计算每行 FNV-1a 签名（颜色/反显/粗体/列宽/文本）；UI 线程 `vt_row(s, pane, snapshot, r, t)` 以（面板、代次、行号、列数、行签名、主题）查 `VtRowCache`（容量 2048），命中直接复用 El，未命中才 `build_vt_row`；代次变化只清该面板旧代次，主题变化清空；UI 线程不解析 VT 字节/屏幕。
+- 副栏行为边界（有意）：为使 Rune 虚拟行拥有滚动视口，副栏 `split-log-{id}` 改为 `ScrollSpec{stick_bottom:false}` 滚动容器（旧树为直接裁剪）；前 37 个可见行文本/颜色/字体/rect/key 与旧树逐一相等，但滚轮在副栏上可滚动 120 行窗口（旧版滚轮不滚动）。这是启用虚拟行的必要差异，见证据树对齐。
+- 指标与测试：`SKYLIGHT_P1_METRICS=1` 除既有 `P1_METRICS` 外追加 `P2_METRICS`（`log_rows=命中/未命中/总`、`main_rows`/`split_rows`、`content`、`log_cache_len=行/内容`、`log_evict`、`log_clears`、`row_theme_clears`、`vt_rows`/`serial_rows`/`ssh_rows`、`vt_len`/`vt_evict`/`vt_gen_purges`/`vt_theme_clears`）。新增 12 个 P2 单测覆盖内容投影等价、行缓存复用/选项隔离/LRU/主题/容量、副栏零拷贝/槽位平移复用、主行增量/搜索/选中/主题、VT 签名（颜色/光标/宽字符/alt screen）与 24×80 光标移动、400×1000 网格单行变化复用；当前树 155 passed / 0 failed / 1 ignored，构建 47 warnings（与基线相同）。
+- 覆盖边界/未验证：本批只在 debug/headless 离屏（强制绘制）验证，不是 release/真实窗口/真机帧耗时；400×1000 大网格通过合成 `VtSnapshot` 单测验证，未在真实窗口 400×1000 尺寸运行；OS 剪贴板与真实鼠标未测（沿用脚本树比对）；ASCII-only 绘制按要求延期；侧栏/顶栏/状态栏未纳入 P2 视图 memo；过滤器浮层仍是本地草稿（不筛选行，既有行为），搜索只高亮不筛选；极端洪泛（400 行/s）受 headless 强制重绘影响明显，见 `../evidence/perf-p2/README.md` 边界。完整前后数据、树对齐、双栏洪泛与未验项见 [`../evidence/perf-p2/README.md`](../evidence/perf-p2/README.md)。

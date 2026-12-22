@@ -290,5 +290,19 @@ server.listen(0, '127.0.0.1', () => {
       if (streaming('B')) pushLog('B', `B tick ${tick}`);
     }
   }, 400).unref();
+  // P2 双栏洪泛模拟（仅显式传 --flood-session；默认行为不变）。
+  const floodSession = arg('--flood-session');
+  if (floodSession) {
+    const floodLines = Math.max(1, Number(arg('--flood-lines') || 20));
+    const floodEvery = Math.max(5, Number(arg('--flood-every-ms') || 100));
+    let floodTick = 0;
+    setInterval(() => {
+      if (!streaming(floodSession)) return;
+      for (let i = 0; i < floodLines; i += 1) {
+        floodTick += 1;
+        pushLog(floodSession, `${floodSession} flood ${floodTick} ${'x'.repeat(96)}`);
+      }
+    }, floodEvery).unref();
+  }
   process.stdout.write(`B2_FAKE_HOST pid=${process.pid} url=${url} home=${home} instance=${instance}\n`);
 });

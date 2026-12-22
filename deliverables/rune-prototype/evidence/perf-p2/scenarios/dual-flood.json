@@ -1,0 +1,14 @@
+{"events":[
+ {"t":0.8,"type":"tap","key":"layout-toggle"},
+ {"t":1.0,"type":"wheel","x":560,"y":420,"dy":-270},
+ {"t":1.2,"type":"tap","key":"pane-copy"},
+ {"t":1.4,"type":"wheel","x":560,"y":420,"dy":270},
+ {"t":1.6,"type":"tap","key":"log-search-input"},
+ {"t":1.7,"type":"paste","text":"A tick"},
+ {"t":2.0,"type":"wheel","x":560,"y":420,"dy":-270},
+ {"t":2.2,"type":"tap","key":"log-search-input"},
+ {"t":2.3,"type":"paste","text":" "},
+ {"t":2.5,"type":"wheel","x":560,"y":420,"dy":-540},
+ {"t":2.7,"type":"wheel","x":560,"y":420,"dy":540},
+ {"t":2.8,"type":"mark","name":"end"}
+]}

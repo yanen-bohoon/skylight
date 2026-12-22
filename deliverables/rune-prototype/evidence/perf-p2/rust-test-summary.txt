@@ -1,0 +1,21 @@
+# cargo test --offline --target-dir D:\rune-target（P2 最终树）
+$ cd deliverables/rune-prototype/app && cargo test --offline --target-dir "D:\\rune-target"
+running 156 tests
+test result: ok. 155 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+## P2 新增/相关测试用例（全部 ok）
+test display::p2_tests::split_window_placeholder_and_key_emission_match_p1_semantics ... ok
+test display::p2_tests::split_rows_use_shared_row_cache_and_zero_copy_raw_text ... ok
+test display::p2_tests::main_row_cache_is_incremental_across_selection_search_and_theme ... ok
+test rows::tests::content_projection_matches_p1_main_and_split_semantics ... ok
+test rows::tests::row_cache_is_bounded_lru_and_theme_clear_keeps_contents ... ok
+test rows::tests::row_cache_reuses_entries_and_isolates_render_options ... ok
+test rows::tests::vt_row_cache_is_bounded_and_purges_old_generation_only ... ok
+test tests::p2_split_lines_revision_tracks_only_line_changes ... ok
+test tests::p2_log_key_revision_and_row_cache_clear_on_overflow_reset_switch_clear ... ok
+test vt::tests::p2_row_signatures_track_color_cursor_wide_chars_and_alternate_screen ... ok
+test rows::tests::caches_respect_configured_capacity_under_large_workloads ... ok
+test display::p2_tests::vt_row_cache_rebuilds_only_changed_rows_and_reuses_large_grid ... ok
+
+## 测试构建警告（bin test）
+warning: `rune-skylight-prototype` (bin "rune-skylight-prototype" test) generated 43 warnings (run `cargo fix --bin "rune-skylight-prototype" -p rune-skylight-prototype --tests` to apply 7 suggestions)
