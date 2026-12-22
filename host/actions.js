@@ -1964,6 +1964,20 @@ function runHostStatus(ctx) {
         pid: Number.isInteger(reported?.shell?.pid) ? reported.shell.pid : null,
         windowOpen: reported?.shell?.windowOpen === true,
       },
+      ...(reported?.liveness === null || reported?.liveness === undefined ? {} : {
+        occupancy: {
+          exclusive: reported.liveness.exclusive === true,
+          reasons: Array.isArray(reported.liveness.reasons) ? reported.liveness.reasons : [],
+          tasks: Array.isArray(reported.liveness.tasks) ? reported.liveness.tasks : [],
+          clients: Array.isArray(reported.liveness.clients)
+            ? reported.liveness.clients.map((client) => ({
+              kind: client.kind,
+              known: client.known === true,
+              activeOps: Number.isInteger(client.activeOps) ? client.activeOps : 0,
+            }))
+            : [],
+        },
+      }),
     },
     sessions: Array.isArray(listed) ? withActive(service, ctx.scope, listed) : [],
   });

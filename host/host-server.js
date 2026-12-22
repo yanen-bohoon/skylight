@@ -4,7 +4,8 @@
  * 只做传输：监听 `127.0.0.1` 的临时端口（内核分配，实际端口只出现在发现文件里）、解析请求、
  * 挑令牌、把动作交给 `host/actions.js` 的分派器，再把结果包成 §4.1 的信封。路由知识只有五条：
  * `/health` 免 token、`/rpc` 要 token、`/mcp` 要 token（`?token=`）、`/client/register` 只认
- * root token、`/events` 是 WS upgrade（`?token=`）。业务判断一律不在这里。
+ * root token、`/events` 是 WS upgrade（`?token=`）。
+ * 占用/停止闸门由组合根注入的 `liveness` 决定，本文件只做传输与调用。
  *
  * `clientTokenOf(req)` 是**本文件内的纯读取辅助函数**（§4.1 v5-3）：只提取、不校验、不查表、
  * 不抛越权错，缺失返回 `undefined`。校验与解析交给 `client-registry.scopeOf()`，那是唯一授权点。
@@ -45,6 +46,7 @@ import { registerSshTerminalStream } from './ssh-terminal-stream.js';
 export const STATUS_OK = 200;
 export const STATUS_BAD_REQUEST = 400;
 export const STATUS_UNAUTHORIZED = 401;
+export const STATUS_CONFLICT = 409;
 export const STATUS_NOT_FOUND = 404;
 export const STATUS_INTERNAL = 500;
 
@@ -302,6 +304,8 @@ export function createHostServer({
   port = HOST_LISTEN_PORT,
   now = Date.now,
   log = (message) => console.warn(message),
+  liveness = null,
+  occupancyContext = () => ({}),
 } = {}) {
   const startedAt = now();
   const codeVersion = version ?? hostVersion();
@@ -313,6 +317,7 @@ export function createHostServer({
   const shellConnections = new Set();
   let attachedShell = null;
   let hostState = 'starting';
+  let transientSeq = 0;
   let server = null;
   let listening = null;
   let wsServer = null;
@@ -377,6 +382,49 @@ export function createHostServer({
     }
   }
 
+  /** 新连接闸门：停止受理后所有业务入口一律 409，避免新客户端抢入。 */
+  function gateFailure() {
+    return {
+      status: STATUS_CONFLICT,
+      body: failure('host/shutting-down', '主机正在停止，拒绝新连接'),
+    };
+  }
+
+  function registeredRecord(token) {
+    try {
+      return clientRegistry?.authorize?.(token)?.record ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 记录客户端占用：项目级令牌（登记的 mcp/cli）算持久客户端；root token 的 shell 请求
+   * 是本应用自己的面板，不算"其他客户端"；root token 自报 cli/mcp 是其他客户端，只在其
+   * 请求在飞期间算占用（它没有持久连接）。
+   */
+  function isAppShellRequest(token, claimedKind) {
+    if (scopeOfToken(token)?.level !== 'global') return false;
+    return claimedKind === undefined || claimedKind === 'shell';
+  }
+
+  function touchClient(token, { record = undefined } = {}) {
+    if (liveness === null || typeof token !== 'string' || token === '') return;
+    // root token 不产生持久占用：shell 是本应用面板，cli/mcp 是瞬时请求（走 transient 操作）。
+    if (scopeOfToken(token)?.level === 'global') return;
+    liveness.touch(token, { record: record === undefined ? registeredRecord(token) : record });
+  }
+
+  function beginTransientOperation({ token, operationId, claimedKind }) {
+    if (liveness === null || typeof operationId !== 'string' || operationId === '') return;
+    if (isAppShellRequest(token, claimedKind)) return;
+    liveness.operationBegin(operationId, {
+      token: scopeOfToken(token)?.level === 'global' ? null : token,
+      clientId: null,
+      kind: claimedKind ?? 'cli',
+    });
+  }
+
   /* ── 四个路由 ── */
 
   function handleHealth(response) {
@@ -405,8 +453,18 @@ export function createHostServer({
         if (token === undefined) return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
         return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '请求体不是合法的 JSON'));
       }
+      if (liveness !== null && !liveness.admitsNewConnection()) {
+        return sendJson(response, STATUS_CONFLICT, failure('host/shutting-down', '主机正在停止，拒绝新请求'));
+      }
       if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
         return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
+      }
+      touchClient(token, { claimedKind: body?.client?.kind });
+      const transientId = operation.operationId ?? `req:${++transientSeq}`;
+      const tracksTransient = scopeOfToken(token)?.level === 'global'
+        && !isAppShellRequest(token, body?.client?.kind);
+      if (tracksTransient) {
+        beginTransientOperation({ token, operationId: transientId, claimedKind: body?.client?.kind });
       }
       // 阶段 4：壳专用能力（能力声明 entries: ['shell']）走同一条管线，但只有
       // `dispatchShell` 认得它们；公开 41 动作与 /mcp 仍只走 `dispatch`。名字判断
@@ -418,12 +476,17 @@ export function createHostServer({
         && dispatcher.handlesShell(body.action) === true
         && typeof dispatcher.dispatchShell === 'function';
       const run = shellAction ? dispatcher.dispatchShell : dispatcher.dispatch;
-      const result = await run.call(dispatcher, body, {
-        token,
-        operationId: operation.operationId,
-        deadlineAt: operation.deadlineAt,
-        signal: operation.signal,
-      });
+      let result;
+      try {
+        result = await run.call(dispatcher, body, {
+          token,
+          operationId: operation.operationId,
+          deadlineAt: operation.deadlineAt,
+          signal: operation.signal,
+        });
+      } finally {
+        if (tracksTransient) liveness?.operationEnd?.(transientId);
+      }
       return sendJson(response, actionHttpStatus(result), result);
     } finally {
       operation.dispose();
@@ -512,6 +575,10 @@ export function createHostServer({
     if (scopeOfToken(token) === null) {
       return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
     }
+    if (liveness !== null && !liveness.admitsNewConnection()) {
+      return sendJson(response, STATUS_CONFLICT, failure('host/shutting-down', '主机正在停止，拒绝新请求'));
+    }
+    touchClient(token, { claimedKind: 'mcp' });
     // F2：MCP 工具调用也走同一条操作上下文（断连=取消；期限/请求号从同一组头读）。
     const operation = requestOperationOf(request, response);
     try {
@@ -589,12 +656,16 @@ export function createHostServer({
       }
     }
     try {
+      if (liveness !== null && !liveness.admitsNewConnection()) {
+        return sendJson(response, STATUS_CONFLICT, failure('host/shutting-down', '主机正在停止，拒绝新注册'));
+      }
       const registered = clientRegistry.register({
         kind: body.kind,
         projectKey,
         agent: body.agent ?? null,
         pid: body.pid ?? null,
       });
+      touchClient(registered.token, { record: registered.record });
       // 响应只有这三件：令牌绝不回显在错误里，也不带进别的字段。
       return sendJson(response, STATUS_OK, {
         clientId: registered.clientId,
@@ -608,11 +679,15 @@ export function createHostServer({
 
   /** `/events`：WS upgrade，`?token=` 鉴权；首帧 reset 与回放由 U8 的 `subscribe()` 保证。 */
   async function handleEventsUpgrade(request, socket, head) {
-    const scope = scopeOfToken(clientTokenOf(request));
+    const token = clientTokenOf(request);
+    const scope = scopeOfToken(token);
     if (scope === null) return rejectUpgrade(socket, STATUS_UNAUTHORIZED);
+    if (liveness !== null && scope.level === 'global' && !liveness.admitsNewConnection()) {
+      return rejectUpgrade(socket, STATUS_CONFLICT);
+    }
     if (events === null || typeof events?.subscribe !== 'function') return rejectUpgrade(socket, STATUS_INTERNAL);
-
     const query = eventsQueryOf(request);
+    touchClient(token, { record: null });
     wsServer ??= new (await loadWebSocketServer(WebSocketServer))({ noServer: true });
     wsServer.handleUpgrade(request, socket, head, (ws) => {
       // 壳自报 `client=shell&shellPid=<pid>&window=open|hidden`：主机只记录、不遥控窗口。
@@ -693,8 +768,10 @@ export function createHostServer({
     if (service === null || typeof service !== 'object') return [];
     const connection = {
       async admitConnection(request) {
-        const scope = scopeOfToken(clientTokenOf(request));
+        const token = clientTokenOf(request);
+        const scope = scopeOfToken(token);
         if (scope === null) return { rejection: STATUS_UNAUTHORIZED };
+        if (liveness !== null && !liveness.admitsNewConnection()) return { rejection: STATUS_CONFLICT };
         return { peer: null, release: () => {} };
       },
     };
@@ -821,13 +898,22 @@ export function createHostServer({
     attach({ dispatcher: wired } = {}) {
       if (wired !== null && wired !== undefined) dispatcher = wired;
     },
+    /** 新连接闸门与占用快照（组合根注入）。 */
+    liveness,
     /** 宿主状态机（U5 写）：`starting` / `running` / `stopping` / `stopped`。 */
     setState(state) { hostState = state; },
     shellStatus,
     /** 给分派器用的宿主绑定（`host.status` 的 `shell` 与宿主三字段）。 */
     bindings: {
       shellStatus,
-      hostStatus: () => ({ ...hostSnapshot(), shell: shellStatus() }),
+      hostStatus: () => ({
+        ...hostSnapshot(),
+        shell: shellStatus(),
+        liveness: liveness?.snapshot({
+          shellAttached: shellConnections.size > 0,
+          ...(occupancyContext() ?? {}),
+        }) ?? null,
+      }),
     },
     /** 供测试与诊断观察：当前挂载的 upgrade 路由。 */
     upgradePaths: () => [...upgradeRoutes.keys()],

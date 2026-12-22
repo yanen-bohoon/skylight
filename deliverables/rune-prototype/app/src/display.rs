@@ -106,7 +106,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dropdown) = dropdown_overlay(s, &t) {
         root = root.child(dropdown);
     }
-    // R3 50：关主机确认 / 退出中 / P12（dialog 30，最后追加在最上层）。
+    // 顶部菜单：显式「停止主机并退出」入口。
+    if let Some(menu) = app_menu_overlay(s, &t, cx.window_size().0) {
+        root = root.child(menu);
+    }
+    // 显式停止的精简 P6 确认/进度/失败卡（关窗不走这里；P12 已删除）。
     if s.shutdown_phase > 0 {
         root = root.child(shutdown_sheet(s, &t, cx.window_size().1));
     }
@@ -879,6 +883,28 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
                     }
                 })
                 .child(text("设置").font(tokens::UI_14).color(t.text2).group_color(t.text1)),
+        )
+        .child(
+            row()
+                .key("app-menu-button")
+                .h(26.0)
+                .px(12.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(t.hover)
+                .hover_group()
+                .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
+                .focusable(true)
+                .role("button")
+                .label("菜单")
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    s.app_menu_open = !s.app_menu_open;
+                    if s.app_menu_open {
+                        s.settings_open = false;
+                        s.guard_class = None;
+                    }
+                })
+                .child(text("菜单").font(tokens::UI_14).color(t.text2).group_color(t.text1)),
         )
         .child(el().key("titlebar-drag").h_full().grow(1.0).window_drag())
         .child(el().key("titlebar-system-inset").w(trailing).h_full())
@@ -6153,169 +6179,131 @@ fn shutdown_button(key: &str, label: String, danger: bool, enabled: bool, t: &to
 }
 
 fn shutdown_confirm_card(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
-    // 旧 shutdown.js:436-491 的 P6：440px、r28、bg1、warning 条、分组会话清单、Agent/烧录徽标。
+    // 显式「停止主机并退出」的唯一确认/进度/失败卡（精简 P6；P12 已删除）：
+    // 确认时只列实际会被断开的会话；等待时原处显示进度；失败/超时留在原窗口可重试或只关窗。
+    let stopping = s.shutdown_phase == 2;
+    let failed = s.shutdown_phase == 3;
     let cut: Vec<&host_source::SessionInfo> = s
         .host_sessions
         .iter()
         .filter(|x| matches!(x.state.as_str(), "opening" | "open" | "closing"))
         .collect();
-    let agent_count = cut
-        .iter()
-        .filter(|x| matches!(x.opened_by.as_str(), "agent" | "ai") && x.state == "open")
-        .count();
-    let flash_count = cut.iter().filter(|x| x.session_type == "serial" && x.presence == "flashing").count();
-    let stopping = s.shutdown_phase == 2 || s.shutdown_phase == 3;
-    let failed = s.shutdown_phase == 3;
+    let title = if stopping {
+        "正在停止主机…"
+    } else if failed {
+        "无法停止主机"
+    } else {
+        "停止主机并退出？"
+    };
 
     let mut body = col().w_full().px(16.0).pb(12.0).gap(0.0).scroll(ScrollSpec { stick_bottom: false });
-    body = body.child(text("退出后所有会话会被剪断，正在进行的烧录与租约立即中断。").font(tokens::UI_12).color(t.text2));
-    if cut.is_empty() {
-        body = body.child(text("当前没有会话").key("shutdown-empty").font(tokens::UI_12).color(t.text2).pt(4.0));
-    } else {
+    if failed {
+        let message = if s.shutdown_error.is_empty() {
+            "主机没有停止，窗口保持打开。".to_string()
+        } else {
+            s.shutdown_error.clone()
+        };
         body = body.child(
-            text(format!("将被剪断的会话（{}）", cut.len()))
-                .font(tokens::UI_11)
-                .color(t.text3)
-                .mt(10.0)
-                .mb(4.0),
+            text(message)
+                .key("shutdown-error")
+                .font(tokens::UI_12)
+                .color(t.danger)
+                .wrap_anywhere(),
         );
-        // 按 project + agent 分组（旧 cutListOf 的分组语义）。
-        let mut keys: Vec<(String, String)> = Vec::new();
-        for x in &cut {
-            let k = (x.project.clone(), x.agent.clone());
-            if !keys.contains(&k) {
-                keys.push(k);
-            }
-        }
-        for (project, agent) in keys {
+    } else if stopping {
+        body = body.child(
+            text(format!("正在关闭会话并停止主机…（{}/{}）", s.shutdown_done, s.shutdown_total))
+                .key("shutdown-progress")
+                .font(tokens::UI_12)
+                .color(t.text2),
+        );
+        if s.shutdown_failed > 0 {
             body = body.child(
-                text(format!("{project} · {}", if agent.is_empty() { "—" } else { agent.as_str() }))
+                text(format!("已有 {} 个会话关闭失败", s.shutdown_failed))
                     .font(tokens::UI_11)
                     .color(t.text3)
-                    .mt(10.0)
-                    .mb(4.0),
+                    .pt(6.0),
             );
-            for x in cut.iter().filter(|x| x.project == project && x.agent == agent) {
-                let mut row_el = row()
+        }
+    } else {
+        body = body.child(
+            text(format!("将断开以下 {} 个会话并退出主机：", cut.len()))
+                .font(tokens::UI_12)
+                .color(t.text2)
+                .pb(6.0),
+        );
+        for x in cut.iter().take(8) {
+            body = body.child(
+                row()
                     .key(format!("shutdown-row-{}", x.id))
                     .w_full()
                     .items_center()
                     .gap(6.0)
                     .py(3.0)
                     .child(text(x.title()).font(tokens::UI_13).color(t.text1).grow(1.0).truncate())
-                    .child(text(x.endpoint()).font(tokens::UI_13).color(t.text3));
-                if matches!(x.opened_by.as_str(), "agent" | "ai") && x.state == "open" {
-                    row_el = row_el.child(
-                        text("Agent 在用")
-                            .font(tokens::UI_11)
-                            .color(t.accent)
-                            .px(6.0)
-                            .radius(999.0)
-                            .fill(t.accent_soft),
-                    );
-                }
-                if x.session_type == "serial" && x.presence == "flashing" {
-                    row_el = row_el.child(
-                        text("烧录中").font(tokens::UI_11).color(t.warn).px(6.0).radius(999.0).fill(t.warn_soft),
-                    );
-                }
-                body = body.child(row_el);
-            }
+                    .child(text(x.endpoint()).font(tokens::UI_11).color(t.text3)),
+            );
         }
-        if flash_count > 0 {
-            body = body.child(text("正在进行的烧录会被中断。").font(tokens::UI_12).color(t.text2).mt(8.0));
+        if cut.len() > 8 {
+            body = body.child(
+                text(format!("另有 {} 个会话", cut.len() - 8))
+                    .font(tokens::UI_11)
+                    .color(t.text3)
+                    .pt(4.0),
+            );
         }
     }
-    if failed {
-        // 旧 shutdown.js:608-611：标题/原因/失败计数三行，各自独立。
-        let mut block = col()
-            .w_full()
-            .mt(8.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(2.0)
-            .radius(6.0)
-            .fill(t.danger_soft)
-            .border(0.5, t.danger)
+
+    let mut foot = row()
+        .key("shutdown-foot")
+        .w_full()
+        .justify_end()
+        .gap(8.0)
+        .px(16.0)
+        .py(12.0)
+        .border_sides([0.5, 0.0, 0.0, 0.0], t.border1);
+    if stopping {
+        foot = foot.child(shutdown_button("shutdown-quit", "正在停止…".to_string(), true, false, t));
+    } else if failed {
+        foot = foot
             .child(
-                text(format!(
-                    "退出失败：{} 未能关闭",
-                    if s.shutdown_failed_name.is_empty() { "会话" } else { &s.shutdown_failed_name }
-                ))
-                .font(tokens::UI_12)
-                .color(t.danger),
+                shutdown_button("shutdown-close-window", "只关窗".to_string(), false, true, t)
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| crate::host_adapter::shutdown_close_window(s, tx)),
+            )
+            .child(
+                shutdown_button("shutdown-retry", "重试".to_string(), true, true, t)
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_begin(s)),
             );
-        if !s.shutdown_error_line.is_empty() {
-            block = block.child(
-                text(format!("原因：{}", s.shutdown_error_line))
-                    .font(tokens::UI_12)
-                    .color(t.danger),
+    } else {
+        foot = foot
+            .child(
+                shutdown_button("shutdown-cancel", "取消".to_string(), false, true, t)
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_cancel(s)),
+            )
+            .child(
+                shutdown_button("shutdown-quit", "停止并退出".to_string(), true, true, t)
+                    .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_begin(s)),
             );
-        }
-        if s.shutdown_failed > 0 {
-            block = block.child(
-                text(format!("共 {} 个会话未能关闭", s.shutdown_failed))
-                    .font(tokens::UI_12)
-                    .color(t.danger),
-            );
-        }
-        body = body.child(block);
     }
 
     let mut card = col()
         .key("shutdown-card")
-        .w(440.0)
+        .w(380.0)
         .max_h((win_h * 0.8).max(160.0))
-        .radius(28.0)
+        .radius(20.0)
         .fill(t.bg1)
         .gap(0.0)
-        .child(text("退出主机？").font(tokens::UI_16_MED).color(t.text1).px(16.0).pt(14.0).pb(10.0));
-    if agent_count > 0 {
-        card = card.child(
-            text(format!("有 {agent_count} 个 Agent 会话正在使用，退出会剪断它们"))
-                .font(tokens::UI_12)
-                .color(t.warn)
-                .mx(16.0)
-                .mb(8.0)
-                .px(10.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(t.warn_soft)
-                .border(0.5, t.warn),
-        );
-    }
-    card = card.child(body).child(
-        row()
-            .key("shutdown-foot")
-            .w_full()
-            .justify_end()
-            .gap(8.0)
-            .px(16.0)
-            .py(12.0)
-            .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
-            .child(if stopping && !failed { el() } else {
-                shutdown_button("shutdown-cancel", "取消".to_string(), false, true, t)
-                    .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_cancel(s))
-            })
-            .child(if stopping && !failed {
-                shutdown_button(
-                    "shutdown-quit",
-                    format!("正在退出…（{}/{}）", s.shutdown_done, s.shutdown_total),
-                    true,
-                    false,
-                    t,
-                )
-            } else {
-                shutdown_button(
-                    if failed { "shutdown-retry" } else { "shutdown-quit" },
-                    if failed { "重试".to_string() } else { "退出主机".to_string() },
-                    true,
-                    true,
-                    t,
-                )
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_begin(s))
-            }),
-    );
+        .child(
+            text(title)
+                .key("shutdown-title")
+                .font(tokens::UI_16_MED)
+                .color(t.text1)
+                .px(16.0)
+                .pt(14.0)
+                .pb(10.0),
+        )
+        .child(body)
+        .child(foot);
     for shadow in shutdown_card_shadow(t) {
         card = card.box_shadow(shadow);
     }
@@ -6329,118 +6317,79 @@ fn shutdown_confirm_card(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         .child(card)
 }
 
-fn shutdown_p12_card(s: &State, t: &tokens::Tokens) -> El {
-    // 旧 shutdown.js:493-539 的 P12：420px、圆角 28、bg1；⚠ 28px、标题/正文、code 行、退出。
-    let timed_out = s.shutdown_phase == 5;
-    // 旧 U36 B3：启动失败与「主机已停止」共用一张卡，只有标题/副文不同。
-    let start_failed = !timed_out
-        && s.shutdown_phase == 4
-        && s.shutdown_stopped_reason == "startup-failed";
-    let code_line = if timed_out {
-        "shutdown-timeout · 退出超时：主机未在 60 秒内停止".to_string()
-    } else if start_failed {
-        s.shutdown_error.clone()
-    } else {
-        s.shutdown_stopped_reason.clone()
-    };
-    let title = if start_failed { "主机启动失败" } else { "主机已停止" };
-    let body_text = if start_failed {
-        "串口与 SSH 由主机提供；主机未启动时无法打开会话。"
-    } else {
-        "串口与 SSH 由主机提供；主机停止后这些会话已全部断开。"
-    };
-    let mut card = col()
-        .key("shutdown-p12")
-        .w(420.0)
-        .radius(28.0)
-        .fill(t.bg1)
+fn shutdown_sheet(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
+    shutdown_confirm_card(s, t, win_h)
+}
+
+/// 顶部「菜单」浮层：唯一入口「停止主机并退出」；不满足权限/独占条件时禁用并就地说明原因。
+fn app_menu_overlay(s: &State, t: &tokens::Tokens, win_w: f32) -> Option<El> {
+    if !s.app_menu_open {
+        return None;
+    }
+    let enabled = host_adapter::stop_menu_enabled(s);
+    let reason = host_adapter::stop_menu_reason(s);
+    let mut item = row()
+        .key("app-menu-stop")
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .radius(8.0)
+        .items_center()
         .child(
-            // 旧 ⚠ font 28px/1、padding 14px 0 0。
-            text("⚠")
-                .font(rune::TextStyle::new(28.0, 400.0).lh(28.0))
-                .color(t.text1)
-                .center()
-                .pt(14.0),
-        )
-        .child(
-            text(title)
-                .key("shutdown-p12-title")
-                .font(tokens::UI_16_MED)
-                .color(t.text1)
-                .center()
-                // 旧 STYLE.head padding 14px 16px 10px + textAlign center。
-                .px(16.0)
-                .pt(14.0)
-                .pb(10.0),
-        )
-        .child(
-            text(body_text)
-                .key("shutdown-p12-body")
-                .font(tokens::UI_13)
-                .color(t.text2)
-                .px(16.0)
-                .pb(12.0),
+            text("停止主机并退出")
+                .font(tokens::UI_12)
+                .color(if enabled { t.text1 } else { t.text3 }),
         );
-    if !code_line.is_empty() {
+    if enabled {
+        item = item
+            .hover_fill(t.hover)
+            .focusable(true)
+            .role("button")
+            .label("停止主机并退出")
+            .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                s.app_menu_open = false;
+                host_adapter::stop_host_and_exit(s);
+            });
+    } else {
+        item = item.disabled(true).opacity(0.75);
+    }
+    let mut card = col()
+        .key("app-menu-card")
+        .w(300.0)
+        .padding(6.0)
+        .radius(12.0)
+        .fill(t.bg2)
+        .border(0.5, t.border3)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 4.0,
+            blur: 16.0,
+            spread: 0.0,
+            color: if t.dark { Color::srgba(0x00000066) } else { Color::srgba(0x0F172A26) },
+            inset: false,
+        })
+        .child(item);
+    if !enabled && !reason.is_empty() {
         card = card.child(
-            text(code_line)
-                .key("shutdown-p12-code")
-                .font(tokens::MONO_12_STRONG18)
-                .color(t.text1)
-                .mx(16.0)
-                .mb(8.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(t.bg2)
-                // 旧 word-break: break-all；mono 12/18。
+            text(reason)
+                .key("app-menu-stop-reason")
+                .font(tokens::UI_11)
+                .color(t.text3)
+                .px(10.0)
+                .pt(4.0)
+                .pb(4.0)
                 .wrap_anywhere(),
         );
     }
-    let mut foot = row()
-        .key("shutdown-p12-foot")
-        .w_full()
-        .justify_end()
-        .gap(8.0)
-        .px(16.0)
-        .py(12.0)
-        .border_sides([0.5, 0.0, 0.0, 0.0], t.border1);
-    if start_failed {
-        // 旧 actions.retry：主机启动失败时给一个重试键（重新走启动流程）。
-        foot = foot.child(
-            shutdown_button("shutdown-p12-retry", "重试".to_string(), false, true, t).on_press(
-                |s: &mut State, _tx: &mut rune::Tx| {
-                    s.shutdown_phase = 0;
-                    s.shutdown_stopped_reason.clear();
-                    s.host_error = None;
-                    s.host_stopped = false;
-                },
-            ),
-        );
-    }
-    card = card.child(foot.child(shutdown_button("shutdown-p12-exit", "退出".to_string(), false, true, t).on_press(
-        |s: &mut State, tx: &mut rune::Tx| crate::host_adapter::shutdown_exit(s, tx),
-    )));
-    for shadow in shutdown_card_shadow(t) {
-        card = card.box_shadow(shadow);
-    }
-    el()
-        .key("shutdown-p12-overlay")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        // 旧 --sh-scrim：深 rgba(0,0,0,.50) / 浅 rgba(0,0,0,.32)。
-        .fill(shell_scrim(t))
-        .child(card)
-}
-
-fn shutdown_sheet(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
-    if s.shutdown_phase == 4 || s.shutdown_phase == 5 {
-        shutdown_p12_card(s, t)
-    } else {
-        shutdown_confirm_card(s, t, win_h)
-    }
+    Some(
+        el()
+            .key("app-menu-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .on_press(|s: &mut State, _tx: &mut rune::Tx| s.app_menu_open = false)
+            .child(el().absolute((win_w - 312.0).max(8.0), 44.0).child(card)),
+    )
 }
 
 /// R3 65 / AUD-0406：通用底部居中 toast 列表（旧 rename.js:461-487、585-640）。

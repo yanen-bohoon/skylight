@@ -211,6 +211,8 @@ pub enum HostEvent {
     Pty(u64, crate::ssh::Frame),
     Serial(String, crate::serial::Op, Result<Json,String>),
     Status { running: bool, version: String },
+    /// 自带 Host 的运行期占用快照（`host.status.host.occupancy`）。
+    Occupancy { exclusive: bool, reasons: Vec<String> },
     Sessions(Vec<SessionInfo>),
     /// B2：某会话已订阅（`Some`，带代次）；`None` 表示 Host 端点变化，全部订阅已清空。
     Subscription { session_id: Option<String>, generation: u64 },
@@ -253,7 +255,7 @@ pub enum HostEvent {
     B6 { request_id: u64, outcome: B6Outcome },
     /// R3 50：`host.stopping{done,total,failed}`（旧 shutdown.js 的退出中进度）。
     HostStopping { done: u32, total: u32, failed: u32 },
-    /// R3 50：`host.stopped{reason}`（旧 shutdown.js 的 P12 收尾）。
+    /// 显式停止成功事件（`host.stopped{reason}`）：Rune 收到后自动关窗。
     HostStopped { reason: String },
     Error(String),
 }
@@ -994,7 +996,9 @@ fn run(
         }
         if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
             let (running, version) = project_host_status(&value);
+            let (exclusive, reasons) = project_host_occupancy(&value);
             send_main(&tx, HostEvent::Status { running, version });
+            send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
             (waker)();
         }
         match fetch_sessions(&host, port, &discovered.token) {
@@ -1071,7 +1075,9 @@ fn run(
                 }
                 if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
                     let (running, version) = project_host_status(&value);
+                    let (exclusive, reasons) = project_host_occupancy(&value);
                     send_main(&tx, HostEvent::Status { running, version });
+                    send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
                 }
                 match fetch_sessions(&host, port, &discovered.token) {
                     Ok(sessions) => {
@@ -1643,6 +1649,20 @@ fn project_host_status(value: &Json) -> (bool, String) {
         .unwrap_or("")
         .to_string();
     (running, version)
+}
+
+/// 唯一的 host.status 占用投影：独占与否 + 就地说明原因。
+fn project_host_occupancy(value: &Json) -> (bool, Vec<String>) {
+    let Some(occupancy) = value.get("host").and_then(|host| host.get("occupancy")) else {
+        return (false, vec!["占用情况未知".to_string()]);
+    };
+    let exclusive = occupancy.get("exclusive").and_then(Json::as_bool).unwrap_or(false);
+    let reasons = occupancy
+        .get("reasons")
+        .and_then(Json::as_array)
+        .map(|items| items.iter().filter_map(Json::as_str).map(str::to_string).collect())
+        .unwrap_or_else(|| vec!["占用情况未知".to_string()]);
+    (exclusive, reasons)
 }
 
 fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>, String> {
@@ -3654,6 +3674,15 @@ mod r1_review_fixes {
         assert_eq!(project_host_status(&stopped), (false, String::new()));
         let missing = parse_json("{}").unwrap();
         assert_eq!(project_host_status(&missing), (false, String::new()));
+    }
+
+    #[test]
+    fn project_host_occupancy_reads_exclusive_and_reasons() {
+        let value = parse_json(r#"{"host":{"occupancy":{"exclusive":true,"reasons":[]}}}"#).unwrap();
+        assert_eq!(project_host_occupancy(&value), (true, Vec::<String>::new()));
+        let shared = parse_json(r#"{"host":{"occupancy":{"exclusive":false,"reasons":["仍有 1 个其他客户端连接（mcp）","烧录进行中"]}}}"#).unwrap();
+        assert_eq!(project_host_occupancy(&shared), (false, vec!["仍有 1 个其他客户端连接（mcp）".to_string(), "烧录进行中".to_string()]));
+        assert_eq!(project_host_occupancy(&parse_json("{}").unwrap()), (false, vec!["占用情况未知".to_string()]));
     }
 
 

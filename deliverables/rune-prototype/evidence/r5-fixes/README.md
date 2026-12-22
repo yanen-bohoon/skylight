@@ -520,3 +520,87 @@ tests 10 / pass 10 / fail 0
 
 正式包在提交后由 `b7-build-release.ps1` 重建；新包 SHA-256 与 sourceHead 见交付消息。
 不截图；临时文件已清理。
+
+## 13. 嵌入式 Host 方案（替代三选一旧路线，2026-12-22）
+
+### 13.1 关窗只断开窗口
+
+- `app/src/host_adapter.rs`：`on_close_request` 一律返回 `CloseResponse::Close`（关窗不再进入 P6/停止状态机）；
+  `on_close` 只清空 `host_cmd/host_rx` 并调用 `HostControl::disconnect()`。
+- `app/src/host_lifecycle.rs`：删除 `shutdown_session` 与旧 `HostControl::shutdown`；`disconnect()` 仅丢弃会话句柄，
+  **不发 `host.shutdown`、不杀子进程**；`install()` 在窗口已关闭的竞态下也只丢句柄。
+  `host.shutdown` 唯一出口是显式菜单动作调用的 `HostControl::send_stop()`。
+- 守卫测试 `lifecycle_module_only_writes_host_shutdown` 额外断言 `disconnect` 与 `on_close`/`on_close_request`
+  源码块不含 `request_stop`、`host.shutdown`、`.kill(`、`shutdown_phase`。
+
+### 13.2 Host 自行判空闲退出 + 占用复核
+
+- 新模块 `host/host-liveness.js`：按运行期事实统计占用（**不看启动参数、不看 `openedBy`**）：
+  - 项目级令牌登记的 MCP/CLI 客户端（`pid` 进程存活才计入）；
+  - root CLI 请求在飞期间的瞬时占用；
+  - 受保护任务：串口烧录 `presence === 'suspended'`、调试工具活动 trace/experiment/opening。
+  - `beginStop()` 在同一同步调用内完成占用复核 + 关闭新连接闸门；不满足返回拒绝；
+  - 空闲判定：`!shellAttached && exclusive && idle`（闲置会话不阻止回收）。
+- `host/host-server.js`：注入 `liveness`；停止受理后 `/rpc`、`/mcp`、`/client/register`、`/events`、
+  两条流 upgrade 全部返回冲突（`STATUS_CONFLICT`）或拒绝；root token 的 shell 请求不记为其他客户端。
+- `host/actions.js`：`host.status` 嵌套输出 `host.occupancy { exclusive, reasons, tasks, clients }`（顶层键不变）。
+- `app/main.mjs`：`createMainHost` 注入 liveness 与 `protectedWorkOf`；`requestShutdown` 先原子复核；
+  显式停止先回 `accepted` 再排空；空闲退出在最后客户端离开且无受保护任务后自然 `host.stopped` + 清理发现文件/锁。
+  `mcp/proxy.mjs` stdin EOF 后显式退出，避免池化 keep-alive socket 拖住进程。
+
+### 13.3 Rune 菜单与精简 P6（删除 P12）
+
+- 顶栏新增「菜单」按钮与浮层（`display.rs` `app_menu_overlay`），唯一项「停止主机并退出」：
+  仅当 `host.occupancy` 已上报、独占且无禁用原因时可点；否则禁用并就地显示原因
+  （MCP/其他客户端连接、烧录/调试任务进行中、占用情况未知）。
+- `host_adapter.rs`：`stop_host_and_exit` 无会话影响时直接执行；有影响只弹一次精简 P6
+  （列实际会话清单，按钮「取消 / 停止并退出」）。
+- 等待时原处显示 `host.stopping` 进度（`done/total`）；成功收到 `host.stopped` 自动 `tx.close_window()`；
+  失败/60s 超时留在原窗口显示原因，可「重试」或「只关窗」。`shutdown_p12_card` 与 P12 状态
+  （phase 4/5）已删除；`r3-shutdown-p12` 场景删除，`r3-shutdown-timeout` 改为 phase 3 失败卡。
+- Host 原子复核拒绝时，Rune 保持窗口并展示 Host 返回的 `host/human-only · 原因`。
+
+### 13.4 自动化测试（验收 a–e）
+
+`test/host-liveness.test.mjs`（真实 `createMainHost` + HTTP/WS）：
+
+- a：MCP 登记且进程存活 → 关窗后 Host 存活、MCP `sessions.list` 仍 200；
+- b：独占空闲关窗 → Host 自行 `stopped`、发现文件清理；
+- c：`presence:'suspended'` 烧录会话 → 关窗后 Host 继续运行；
+- d：关窗重开 → 重附着同一 Host（pid/startedAt 不变）；
+- e/e2：MCP 连接时 `host.shutdown` 返回 `host/human-only` 原子拒绝；受理后新 `/rpc` 与新注册返回 409；
+- 退出码/状态机：`cargo test` 新增关窗直关且不进状态机、菜单权限/独占/未知占用禁用原因、
+  无影响直接执行、有影响只弹一次 P6、超时留在原窗口可重试/只关窗、成功自动关窗不显示 P12。
+
+### 13.5 真实进程验证（Node Host 进程，非截图）
+
+- 真 Host 子进程（`node app/main.mjs --shell=never`，隔离 `SKYLIGHT_HOME`）：
+  - b：独占开窗→关窗，Host `exitCode=0`、`skylight/` 目录残留 0 文件；
+  - a/d：MCP 存活时关窗 Host 存活、MCP 调用 200；重开窗 `pid` 不变（复用原 Host）；
+  - e：MCP 连接时 `host.shutdown` 返回 400 `host/human-only`「仍有 1 个其他客户端连接（mcp）」，Host 存活；
+    MCP 离开后 Host 自行退出；
+  - 显式停止：独占时 `host.shutdown` 200 accepted → 进程退出 0。
+- 受保护烧录进程验证：`occupancy.exclusive=false, tasks=["烧录进行中"]`；关窗后 Host 存活；
+  `host.shutdown` 返回 400 `host/human-only`「烧录进行中」。
+
+### 13.6 回归
+
+```
+cargo test --offline --target-dir D:\rune-target
+test result: ok. 91 passed; 0 failed; 1 ignored
+
+node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+tests 37 / pass 37 / fail 0
+
+node --test --test-isolation=none test/host-liveness.test.mjs
+tests 8 / pass 8 / fail 0
+
+node --test --test-isolation=none test/host-entry.test.mjs
+tests 3 / pass 3 / fail 0
+```
+
+完整 `npm test` 中与本改动无关的既有环境/基线失败（Linux Electron 安装、udevadm 缺失、
+icon.svg 旧断言、mcp projectKey 提示、隔离路径断言）保持未改动；本改动相关套件
+（`host-contract` 42/42、`client-identity`、`host-lock`、`shell-window-show` 10/10）通过。
+正式包在提交后由 `b7-build-release.ps1` 重建；新包 SHA-256 与 sourceHead 见交付消息。
+不截图；临时文件已清理。

@@ -11,6 +11,7 @@ import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
 import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { createHostServer, hostVersion } from '../host/host-server.js';
+import { createHostLiveness, defaultIsProcessAlive, protectedWorkOf } from '../host/host-liveness.js';
 import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
@@ -550,6 +551,8 @@ export async function createMainHost({
   readLock,
   isProcessAlive,
   hello,
+  idleGraceMs = 1500,
+  idleExitDelayMs = 900,
   warn = (message) => console.warn(message),
 } = {}) {
   if (shellMode !== 'never' && shellMode !== 'auto') {
@@ -580,6 +583,13 @@ export async function createMainHost({
   const paths = resolveLockPaths({ directory: resolvedDirectory, instance });
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
+  const aliveProbe = isProcessAlive === undefined ? defaultIsProcessAlive : isProcessAlive;
+  const protectedWork = () => protectedWorkOf({
+    sessions: host.services?.sessions,
+    debug: host.services?.debugTools,
+    operations: host.operations,
+  });
+  const liveness = createHostLiveness({ isProcessAlive: aliveProbe, now, idleGraceMs });
   const host = {
     state: 'starting',
     pid: process.pid,
@@ -593,6 +603,7 @@ export async function createMainHost({
     lock: null,
     registry: new SessionRegistry(),
     clients,
+    liveness,
     events: new HostEvents({ now, snapshot: (scope) => eventsSnapshotOf(host, scope) }),
     dispatcher: null,
     serial: null,
@@ -730,6 +741,8 @@ export async function createMainHost({
       service: wired?.sessions ?? null,
       events: host.events,
       host: () => ({ state: host.state, pid: process.pid, startedAt: host.startedAt, version: hostVersion() }),
+      liveness,
+      occupancyContext: () => ({ protectedWork: protectedWork() }),
       log: warn,
     })
     : createServer({ clientRegistry: clients, events: host.events, now });
@@ -743,7 +756,23 @@ export async function createMainHost({
       // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 只认
       // dispatcher 验证后的 identity/capability：非人类能力给 `host/human-only`，关闭中
       // 再来的给 `host/shutting-down`——都由 U5 判；不把 body.client 交给它。
-      shutdown: ({ identity, reason }) => host.shutdown.request(identity, { reason }),
+      shutdown: async ({ identity, reason }) => {
+        const accepted = await host.requestShutdown(identity, { reason });
+        // S2 先回 accepted，S3/S4 在写回响应后跑；失败留在原窗口由显式停止状态机说明。
+        if (accepted?.ok === true && accepted.value?.alreadyStopping !== true) {
+          setImmediate(() => {
+            host.runShutdown(identity, { reason }).then(
+              (result) => host.onShutdownDone?.(result),
+              (error) => {
+                liveness.cancelStop();
+                warn(`[host] 关闭流程失败：${error?.code ?? error?.message ?? error}`);
+                host.onShutdownFailed?.(error);
+              },
+            );
+          });
+        }
+        return accepted;
+      },
       // §4.4 A：没注入起窗能力（`--shell=never`）时**不加**这个键——动作层如实回 host/internal。
       ...(windowShow === null ? {} : {
         show: async () => {
@@ -822,12 +851,23 @@ export async function createMainHost({
     startedAt: host.startedAt,
   });
 
-  /** S1 的门：只有验证后的人类能力（root shell）能进 S2（§4.3 S2 / F9 / F1）。 */
-  host.requestShutdown = (caller, options) => host.shutdown.request(caller, options);
+  /** S1 的门：人类能力 + 原子占用复核 + 新连接闸门。 */
+  host.requestShutdown = async (caller, options) => {
+    if (caller?.capabilities?.shutdownHost !== true) return host.shutdown.request(caller, options);
+    if (host.shutdown.stopping) return host.shutdown.request(caller, options);
+    const gate = liveness.beginStop({ shellAttached: hostShellStatus().attached === true, protectedWork: protectedWork() });
+    if (gate.ok !== true) return { ok: false, error: { code: gate.code, message: gate.message } };
+    const accepted = await host.shutdown.request(caller, options);
+    if (accepted.ok !== true) liveness.cancelStop();
+    return accepted;
+  };
 
   /** S2–S4 → 清发现文件与租约 → 关管道；返回 `{exitCode}`（超时也是 0）。 */
   host.runShutdown = async (caller, options = {}) => {
-    const accepted = await host.shutdown.request(caller, options);
+    // 内部/自然空闲退出：跳过占用闸门（此时本来就没有占用者）。
+    const accepted = options?.internal === true
+      ? await host.shutdown.request(caller, options)
+      : await host.requestShutdown(caller, options);
     if (accepted.ok === false) return accepted;
     const result = await host.shutdown.run(options);
     // S4：host.stopped 已经在 run() 里发过，这里才关 socket。
@@ -836,6 +876,92 @@ export async function createMainHost({
   };
 
   host.dispose = () => closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
+
+  /**
+   * 自带 Host 自行判空闲退出：最后客户端离开且无需要续跑的任务时，
+   * 经过短暂去抖（避免窗口重开时把刚要退的 Host 杀掉）后自然停机。
+   * 关窗本身不触发任何停机：只发本窗口的 /events 断开事件。
+   */
+  let idleTimer = null;
+  let idleExitHook = null;
+  const evaluateIdle = () => {
+    if (host.state !== 'running' || host.shutdown.stopping) return;
+    const projected = liveness.snapshot({
+      shellAttached: hostShellStatus().attached === true,
+      protectedWork: protectedWork(),
+    });
+    if (!projected.canIdleExit) {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      return;
+    }
+    if (idleTimer !== null) return;
+    idleTimer = setTimeout(async () => {
+      idleTimer = null;
+      if (host.state !== 'running' || host.shutdown.stopping) return;
+      const current = liveness.snapshot({
+        shellAttached: hostShellStatus().attached === true,
+        protectedWork: protectedWork(),
+      });
+      if (!current.canIdleExit) return;
+      // 内部停机：与显式停止不同，不需要原子占用闸门（此刻已经确认空闲）。
+      const accepted = await host.shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'idle' });
+      if (accepted.ok !== true) return;
+      host.shutdown.run({ reason: 'idle' }).then(
+        async (result) => {
+          await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
+          if (idleExitHook !== null) idleExitHook(result);
+          host.onShutdownDone?.(result);
+        },
+        (error) => {
+          liveness.cancelStop();
+          warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
+        },
+      );
+    }, idleExitDelayMs);
+    idleTimer.unref?.();
+  };
+  /** 进程入口注入的退出调度（测试可传 stub，默认 process.exitCode）。 */
+  host.onIdleExit = (callback) => { idleExitHook = callback; };
+  const originalShutdownRequest = host.shutdown.request;
+  host.shutdown.request = (...args) => {
+    const result = originalShutdownRequest(...args);
+    if (result?.ok === true && idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    return result;
+  };
+  liveness.onOccupancyChange?.(() => {
+    if (host.state !== 'running') return;
+    host.events.publish('host.state', { host: { state: host.state, pid: process.pid, startedAt: host.startedAt } });
+    evaluateIdle();
+  });
+  const originalEventsPublish = host.events.publish?.bind(host.events);
+  if (originalEventsPublish) {
+    host.events.publish = (type, data) => {
+      const result = originalEventsPublish(type, data);
+      evaluateIdle();
+      return result;
+    };
+  }
+  // /events 连接断开不经过事件总线：用短周期空闲巡检兜住最后一条连接的离开。
+  const idlePoll = setInterval(evaluateIdle, 500);
+  idlePoll.unref?.();
+  const disposeOriginal = host.dispose;
+  host.dispose = () => {
+    if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
+    clearInterval(idlePoll);
+    return disposeOriginal();
+  };
+  const runShutdownOriginal = host.runShutdown;
+  host.runShutdown = async (...args) => {
+    if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
+    clearInterval(idlePoll);
+    return runShutdownOriginal(...args);
+  };
   return host;
 }
 
@@ -995,28 +1121,24 @@ function shellModeFrom(argv = []) {
  * 关闭放到 `setImmediate`（同一轮里响应已写回 socket）。
  */
 function installShutdownRunner(host) {
-  const request = host.shutdown.request;
-  const run = (client, options) => {
-    host.runShutdown(client, options).then(
-      (result) => { process.exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : 0; },
-      (error) => {
-        // 关闭流程自己失败：如实报错，不假装 0；进程是否还有句柄由 closeShared 的收尾决定。
-        process.stderr.write(`[host] 关闭流程失败：${error?.code ?? error?.message ?? error}\n`);
-        process.exitCode = 1;
-      },
-    );
+  // 关闭流程本身由 createMainHost 的显式停止/空闲退出路径排程；这里只接退出码。
+  host.onShutdownDone = (result) => {
+    process.exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : 0;
   };
-  host.shutdown.request = async (caller, options) => {
-    const accepted = await request(caller, options);
-    // runShutdown 自己会再 request 一次（这次回 alreadyStopping），不要在这里排第二次。
-    if (accepted?.ok === true && accepted.value?.alreadyStopping !== true) {
-      setImmediate(() => run(caller, options));
-    }
-    return accepted;
+  host.onShutdownFailed = (error) => {
+    process.stderr.write(`[host] 关闭流程失败：${error?.code ?? error?.message ?? error}\n`);
+    process.exitCode = 1;
   };
   // createMainHost 返回到这里之间有一个极小的窗口：受理若已经发生（stopping 已置位），
   // 补跑一次，关闭不会因为安装晚了一步而永远不开始。这是主机自己的已知人类身份。
-  if (host.shutdown.stopping) setImmediate(() => run(ROOT_SHELL_IDENTITY, {}));
+  if (host.shutdown.stopping) {
+    setImmediate(() => {
+      host.runShutdown(ROOT_SHELL_IDENTITY, {}).then(
+        (result) => host.onShutdownDone?.(result),
+        (error) => host.onShutdownFailed?.(error),
+      );
+    });
+  }
 }
 
 /**

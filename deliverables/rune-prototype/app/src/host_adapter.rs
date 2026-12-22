@@ -2,7 +2,6 @@
 //! 会话控制命令（activate/rename/close/retry）与有界队列批取。
 use rune::{TextEdit, Waker};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
 
@@ -46,42 +45,85 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     });
 }
 
-/// 窗口关闭：只有本进程拉起的 Host 才发 `host.shutdown`；附着到别人的 Host 不动。
-/// 由 `App::on_close` 调用（同步、最多等待约 5s，失败才终止自己拉起的子进程）。
+/// 关窗（×/Alt+F4/系统关窗/析构）：只断开本窗口的 Host 订阅与连接；
+/// 不发 `host.shutdown`、不杀子进程。Host 由自己判空闲退出（最后客户端离开且无续跑任务）。
 pub(crate) fn on_close(s: &mut State) {
+    s.host_cmd = None;
+    s.host_rx = None;
     if let Some(control) = s.host_control.take() {
-        control.shutdown("window-close");
+        control.disconnect();
     }
 }
 
-// ────────────────────────────── R3 50：关主机确认 / 退出中 / P12 ──────────────────────────────
+// ────────────────────────────── 显式「停止主机并退出」/ 精简 P6（嵌入式 Host 方案）──────────────────────────────
 
-static SHUTDOWN_FINISHED: AtomicBool = AtomicBool::new(false);
+/// 窗口 ×/Alt+F4/系统关窗一律直接关窗：不弹确认、不发停机。
+pub(crate) fn on_close_request(_s: &mut State, _tx: &mut rune::Tx) -> rune::CloseResponse {
+    rune::CloseResponse::Close
+}
 
-/// `App::on_close_request`：窗口 × 先弹 P6 确认（旧 shutdown.js:436-491 的 confirm）。
-/// 确认后由 `shutdown_begin` 走 host.shutdown 的 stopping → stopped 状态机；P12 的
-/// [退出] 用 `Tx::close_window()` 收尾（编程关闭绕过本 hook，正常走 on_close）。
-pub(crate) fn on_close_request(s: &mut State, _tx: &mut rune::Tx) -> rune::CloseResponse {
+/// 菜单「停止主机并退出」可执行的唯一判据：本应用有停止权限 + Host 独占且占用已知。
+pub(crate) fn stop_menu_enabled(s: &State) -> bool {
+    s.host_mode
+        && s.host_running
+        && s.host_occupancy_known
+        && s.host_occupancy_exclusive
+        && s.host_occupancy_reasons.is_empty()
+        && s.shutdown_phase == 0
+}
+
+/// 菜单禁用时就地说明原因；未知占用一律保守禁用。
+pub(crate) fn stop_menu_reason(s: &State) -> String {
     if !s.host_mode {
-        return rune::CloseResponse::Close;
+        return "当前不是 Host 模式".to_string();
     }
-    if s.shutdown_phase == 0 {
-        s.shutdown_phase = 1;
-        s.shutdown_entry = 1;
-        s.shutdown_done = 0;
-        s.shutdown_total = 0;
-        s.shutdown_failed = 0;
-        s.shutdown_error.clear();
-        s.shutdown_error_line.clear();
-        s.shutdown_failed_name.clear();
-        s.shutdown_stopped_reason.clear();
-        s.shutdown_started_at = 0.0;
-        s.shutdown_deadline = 0.0;
+    if !s.host_running {
+        return "主机未运行".to_string();
     }
-    rune::CloseResponse::Defer
+    if !s.host_occupancy_known {
+        return "占用情况未知".to_string();
+    }
+    if !s.host_occupancy_reasons.is_empty() {
+        return s.host_occupancy_reasons.join("；");
+    }
+    if !s.host_occupancy_exclusive {
+        return "当前不独占".to_string();
+    }
+    String::new()
 }
 
-/// 确认弹层的 [退出主机]（旧 shutdown.js 的 actions.quit → phase stopping）。
+/// 显式停止会断开的会话数（P6 只在有实际影响时出现一次）。
+pub(crate) fn stop_impact_count(s: &State) -> usize {
+    s.host_sessions
+        .iter()
+        .filter(|x| matches!(x.state.as_str(), "opening" | "open" | "closing"))
+        .count()
+}
+
+fn reset_shutdown_fields(s: &mut State) {
+    s.shutdown_done = 0;
+    s.shutdown_total = 0;
+    s.shutdown_failed = 0;
+    s.shutdown_error.clear();
+    s.shutdown_stopped_reason.clear();
+    s.shutdown_started_at = 0.0;
+    s.shutdown_deadline = 0.0;
+}
+
+/// 菜单点击：独占已知且有影响 → 精简 P6 确认一次；无影响 → 直接执行。
+pub(crate) fn stop_host_and_exit(s: &mut State) {
+    if !stop_menu_enabled(s) {
+        return;
+    }
+    reset_shutdown_fields(s);
+    s.shutdown_entry = 2;
+    s.shutdown_phase = 1;
+    if stop_impact_count(s) == 0 {
+        shutdown_begin(s);
+    }
+}
+
+/// P6 的 [停止并退出] / 失败后的 [重试]：进入停止进度。
 pub(crate) fn shutdown_begin(s: &mut State) {
     if s.shutdown_phase != 1 && s.shutdown_phase != 3 {
         return;
@@ -92,14 +134,12 @@ pub(crate) fn shutdown_begin(s: &mut State) {
     s.shutdown_done = 0;
     s.shutdown_total = 0;
     s.shutdown_failed = 0;
-    SHUTDOWN_FINISHED.store(false, Ordering::Relaxed);
+    s.shutdown_error.clear();
     let control = s.host_control.clone();
-    std::thread::spawn(move || {
-        if let Some(control) = control {
-            control.shutdown("window-close");
-        }
-        SHUTDOWN_FINISHED.store(true, Ordering::Relaxed);
-    });
+    if let Some(control) = control {
+        control.begin_stop_attempt();
+        std::thread::spawn(move || control.request_stop("menu"));
+    }
 }
 
 pub(crate) fn shutdown_cancel(s: &mut State) {
@@ -108,27 +148,37 @@ pub(crate) fn shutdown_cancel(s: &mut State) {
     }
 }
 
-/// P12 的 [退出]：直接关窗（编程关闭不再经过 on_close_request）。
-pub(crate) fn shutdown_exit(s: &mut State, tx: &mut rune::Tx) {
+/// 失败/超时后只关窗：走正常关窗路径（断订阅、不断主机、不杀子进程）。
+pub(crate) fn shutdown_close_window(s: &mut State, tx: &mut rune::Tx) {
     s.shutdown_phase = 0;
     tx.close_window();
 }
 
-/// 每帧推进退出状态机（60s 无 host.stopped → timeout，旧 §4.3 S4）。
+/// 每帧推进显式停止状态机：等待时原处显示进度，成功自动关窗，失败/超时留在原窗口。
 pub(crate) fn shutdown_poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     if s.shutdown_phase != 2 {
         return false;
     }
-    if SHUTDOWN_FINISHED.load(Ordering::Relaxed) || s.host_stopped {
-        s.shutdown_phase = 4;
-        if s.shutdown_stopped_reason.is_empty() {
-            s.shutdown_stopped_reason = "shutdown".to_string();
-        }
+    if s.host_stopped {
+        s.shutdown_phase = 0;
+        s.host_running = false;
+        reset_shutdown_fields(s);
+        tx.close_window();
         return true;
     }
+    if let Some(control) = &s.host_control {
+        if let Some(result) = control.take_stop_result() {
+            if let Err(message) = result {
+                s.shutdown_phase = 3;
+                s.shutdown_error = message;
+                return true;
+            }
+        }
+    }
     if now >= s.shutdown_deadline {
-        s.shutdown_phase = 5;
+        s.shutdown_phase = 3;
         s.shutdown_stopped_reason = "shutdown-timeout".to_string();
+        s.shutdown_error = "shutdown-timeout · 停止超时：主机未在 60 秒内停止".to_string();
         return true;
     }
     tx.wake_at((now + 0.1).min(s.shutdown_deadline));
@@ -717,19 +767,23 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             crate::history::apply_result(s, request_id, outcome);
         }
         HostEvent::HostStopping { done, total, failed } => {
-            // R3 50：退出中进度只信 host.stopping（旧 shutdown.js 契约 §4.5 E2）。
-            if s.shutdown_phase == 2 || s.shutdown_phase == 3 {
+            // 显式停止的进度只信 host.stopping（等待时原处显示）。
+            if s.shutdown_phase == 2 {
                 s.shutdown_done = done;
                 s.shutdown_total = total;
                 s.shutdown_failed = failed;
             }
         }
         HostEvent::HostStopped { reason } => {
-            // R3 50：host.stopped → P12 停止态（旧 shutdown.js: SHUTDOWN_PHASE.stopped/timeout）。
+            // 成功由 shutdown_poll 自动关窗；这里不再切 P12。
+            s.host_stopped = true;
+            s.host_running = false;
             s.shutdown_stopped_reason = reason;
-            if s.shutdown_phase >= 1 && s.shutdown_phase < 4 {
-                s.shutdown_phase = 4;
-            }
+        }
+        HostEvent::Occupancy { exclusive, reasons } => {
+            s.host_occupancy_known = true;
+            s.host_occupancy_exclusive = exclusive;
+            s.host_occupancy_reasons = reasons;
         }
         HostEvent::Error(message) => {
             s.host_error = Some(message);
