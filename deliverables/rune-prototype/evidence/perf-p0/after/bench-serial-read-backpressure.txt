@@ -1,0 +1,52 @@
+{
+  "inputs": {
+    "totalLines": 30000,
+    "lineChars": 80,
+    "linesPerChunk": 500,
+    "rawInputBytes": 2460000,
+    "displaySocketHighWatermarkBytes": 1048576,
+    "displayPendingMaxLines": 8000,
+    "displayPendingMaxBytes": 1048576,
+    "stalledBufferedBytes": 2097152
+  },
+  "acquisition": {
+    "transportDeliveredChunks": 60,
+    "transportDeliveredBytes": 2460000,
+    "sessionTotalLines": 30000,
+    "sessionTotalBytes": 2400000,
+    "sessionDroppedLines": 0,
+    "sessionArchivedLines": 0,
+    "noPauseApiOnTransport": true,
+    "noHoldApiOnSession": true
+  },
+  "archive": {
+    "acceptedLines": 30000,
+    "persistedLines": 30000,
+    "durableLines": 30000,
+    "rejectedLines": 0,
+    "archivedFileLines": 30000,
+    "archivedFileMatchesSequence": true,
+    "rawStreamBytes": 2460000,
+    "rawPersistedBytes": 2460000,
+    "rawLostBytes": 0,
+    "rawGaps": 0,
+    "rawFileMatchesInput": true
+  },
+  "display": {
+    "framesSent": 5,
+    "dataFrames": 4,
+    "deliveredLines": 8000,
+    "maxDataFrameLines": 2000,
+    "reportedDroppedLines": 22000,
+    "reportedDroppedFrames": 44,
+    "clientComputedGap": 22000,
+    "boundedByPendingLineCap": true,
+    "droppedExplicitlyAtCap": true
+  },
+  "memory": {
+    "baselineHeapMB": 6.24,
+    "afterBurstHeapMB": 30.55,
+    "deltaHeapMB": 24.31,
+    "retainedSessionBufferBytes": 2400000
+  }
+}

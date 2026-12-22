@@ -9,8 +9,8 @@ import { registerSerialLogStream } from '../host/stream.js';
 import { SERIAL_LOG_STREAM_PATH } from '../host/stream-paths.js';
 import { boot, byClass, flattenText, makeRouter, prepare, renderPanel, sessionList } from '../test/client-harness.mjs';
 
-// 0.65 MB/s 这一档（见 README 表：约 12.9 s 触顶）：帧小一点，客户端解析不成为
-// 瓶颈，触顶时间与真实链路同一量级。
+// 慢显示消费者：socket 发送缓冲 1 MiB 高水位，超过后进入本连接有界待发队列
+// （8000 行 / 1 MiB），再超才按最旧行丢弃并显式计入连接账。
 const STALL_EXTRA_MS = 2000;
 const HARD_TIMEOUT_MS = 60000;
 const DRAIN_BYTES_PER_TICK = 1.6 * 1024 * 1024;
@@ -79,7 +79,7 @@ const sleep = ms => new Promise(resolve => { setTimeout(resolve, ms); });
 
 async function openClientStream() {
   const router = makeRouter({
-    'serialLog/session/list': { ok: true, value: { sessions: sessionList(['s1']) } },
+    'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } },
   });
   const booted = await prepare(boot({ router }));
   // 真实面板通过 useSyncExternalStore 订阅；静默判据挂在 1 s ticker 上，
@@ -164,7 +164,7 @@ async function main() {
       } else {
         if (firstDropAt === null) {
           firstDropAt = Date.now();
-          at(`bufferedAmount crossed 8MiB → first drop (${(ws.bufferedAmount / 1024 / 1024).toFixed(1)} MiB)`);
+          at(`bufferedAmount reached 1MiB high watermark → display queueing (${(ws.bufferedAmount / 1024 / 1024).toFixed(1)} MiB)`);
         }
         droppedFrames += 1;
       }
@@ -179,18 +179,36 @@ async function main() {
       }
     }, FRAME_MS);
   });
-  clearInterval(drainTimer);
   at('stop producing');
 
-  // 每秒一次 stats 心跳同样带计数；这里补一帧，确认恢复后即使没有数据也有账。
+  // 让消费者继续排空，直到恢复后合帧的待发队列也送完；心跳同样带计数。
+  draining = true;
   subscription.listener({ type: 'stats', bytesPerSecond: 0, linesPerSecond: 0, totalBytes: 0, totalLines: 0, droppedLines: 0 });
-  const heartbeat = JSON.parse(ws.sent.at(-1));
+  await sleep(DRAIN_BYTES_PER_TICK > 0 ? 400 : 100);
+  clearInterval(drainTimer);
+  await sleep(80);
+
+  const sentFrames = ws.sent.map((payload) => JSON.parse(payload));
+  let dataLines = 0;
+  let countedGap = 0;
+  let previousCounted = null;
+  let lastCounted = null;
+  for (const frame of sentFrames) {
+    if (frame.type === 'data' && Array.isArray(frame.lines)) dataLines += frame.lines.length;
+    if (typeof frame.streamSeq !== 'number') continue;
+    if (previousCounted !== null && frame.streamSeq > previousCounted.streamSeq) {
+      countedGap += frame.streamLines - previousCounted.streamLines - (frame.lines?.length ?? 0);
+    }
+    previousCounted = frame;
+    lastCounted = frame;
+  }
+  deliveredLines = dataLines;
+  recoveryFrame = lastCounted;
+  const heartbeat = sentFrames.at(-1);
+  const expectedGap = countedGap;
 
   const notice = noticesOf(client.booted);
   const clientSession = streamSession(client.booted);
-  const expectedGap = deliveredLines === 0 ? offeredLines : lastDeliveredBeforeStall === null
-    ? 0
-    : recoveryFrame.streamLines - lastDeliveredBeforeStall.streamLines - (recoveryFrame.lines?.length ?? 0);
 
   const report = {
     phase: 'stall → drop → recover',
@@ -204,10 +222,10 @@ async function main() {
       ? 0
       : +(offeredBytes / (firstDropAt - t0) / 1000).toFixed(2),
     hostReported: {
-      streamSeq: recoveryFrame.streamSeq,
-      streamLines: recoveryFrame.streamLines,
-      streamDroppedFrames: recoveryFrame.streamDroppedFrames,
-      streamDroppedLines: recoveryFrame.streamDroppedLines,
+      streamSeq: recoveryFrame?.streamSeq ?? null,
+      streamLines: recoveryFrame?.streamLines ?? null,
+      streamDroppedFrames: recoveryFrame?.streamDroppedFrames ?? null,
+      streamDroppedLines: recoveryFrame?.streamDroppedLines ?? null,
     },
     previousDelivered: lastDeliveredBeforeStall === null ? null : {
       streamSeq: lastDeliveredBeforeStall.streamSeq,
@@ -217,9 +235,9 @@ async function main() {
     clientComputedGap: expectedGap,
     clientNotice: { notices: notice.gap.count, text: notice.gap.text, streamGapLines: clientSession.streamGapLines },
     heartbeatAfterRecovery: {
-      streamSeq: heartbeat.streamSeq,
-      streamDroppedFrames: heartbeat.streamDroppedFrames,
-      streamDroppedLines: heartbeat.streamDroppedLines,
+      streamSeq: heartbeat?.streamSeq ?? null,
+      streamDroppedFrames: heartbeat?.streamDroppedFrames ?? null,
+      streamDroppedLines: heartbeat?.streamDroppedLines ?? null,
     },
   };
 
@@ -266,7 +284,7 @@ async function main() {
     lastFrame: JSON.parse(normalWs.sent.at(-1)),
   };
 
-  // 永久静默（评审 B1）：闸门钉死在 8 MiB 之上，Host 一帧都不再送——这是
+  // 永久静默（评审 B1）：socket 发送缓冲钉死在高水位之上，Host 一帧都不再送——这是
   // 「提示帧自己也会被丢」的极端，只能靠客户端自己的超时判据发现。
   const clientSilent = await openClientStream();
   const silent = createHostStream(payload => clientSilent.socket.message(payload));
@@ -282,7 +300,7 @@ async function main() {
   silentSubscription.listener({
     type: 'stats', bytesPerSecond: 1200, linesPerSecond: 150, totalBytes: 0, totalLines: 0, droppedLines: 0,
   });
-  // 快照已经穿透闸门送达（它是唯一被豁免的帧型）；从这里开始把缓冲钉死，
+  // 快照已经穿过发送闸门送达；从这里开始把缓冲钉死，
   // 之后的每一帧都被丢掉，客户端再也收不到任何东西。
   silentWs.bufferedAmount = 8 * 1024 * 1024 + 1;
   const sentAtPin = silentWs.sent.length;
@@ -290,13 +308,13 @@ async function main() {
   const silenceT0 = Date.now();
   const silenceAt = label => silenceEvents.push({ ms: Date.now() - silenceT0, label });
   const silentBaseline = JSON.parse(silentWs.sent.at(-1));
-  silenceAt(`pinned at 8MiB+1 after the subscription snapshot (streamSeq ${silentBaseline.streamSeq})`);
+  silenceAt(`pinned above display high watermark after the subscription snapshot (streamSeq ${silentBaseline.streamSeq})`);
   let silentNoticeAt = null;
   let silentProduce = null;
   const silenceDeadline = 7000;
   await new Promise((resolve) => {
     silentProduce = setInterval(() => {
-      silentSubscription.listener({ type: 'data', lines: linesFor(9, 50) });
+      silentSubscription.listener({ type: 'data', lines: linesFor(9, 200) });
       silentSubscription.listener({
         type: 'stats', bytesPerSecond: 1, linesPerSecond: 1, totalBytes: 0, totalLines: 0, droppedLines: 0,
       });

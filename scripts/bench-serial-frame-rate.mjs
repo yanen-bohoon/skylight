@@ -8,6 +8,7 @@
  */
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialSession } from '../host/serial-session.js';
+import { GLOBAL_SCOPE } from '../host/project-scope.js';
 
 const SECONDS = Number(process.argv[2] ?? 6);
 const MBPS = Number(process.argv[3] ?? 2);
@@ -51,7 +52,7 @@ const unsubscribe = service.subscribe(session.id, (frame) => {
     received.lines += frame.lines.length;
     received.bytes += JSON.stringify(frame).length;
   }
-});
+}, { scope: GLOBAL_SCOPE });
 
 let maxLagMs = 0;
 let lastTick = Date.now();
@@ -82,7 +83,7 @@ unsubscribe();
 
 // Can the panel still disconnect after a flood?
 const closeStart = process.hrtime.bigint();
-await service.close(session.id);
+await service.close(session.id, { scope: GLOBAL_SCOPE });
 const closeMs = Number(process.hrtime.bigint() - closeStart) / 1e6;
 
 console.log(JSON.stringify({

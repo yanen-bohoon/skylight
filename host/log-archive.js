@@ -24,8 +24,8 @@ import {
  * 串口会话日志落盘 + 保留期清理 + 容量治理。
  *
  * 这一层存在的唯一理由：收数据不再依赖界面。行在装配出来的那一刻就进本模块的
- * 写队列，和 WebSocket / 面板渲染完全解耦；队列满时按既有源头回压按住串口读，
- * 而不是丢行。
+ * 有界写队列，和 WebSocket / 面板渲染完全解耦；队列满时整批明确拒收并计入丢失，
+ * 绝不反向暂停串口采集，也不静默丢行。
  *
  * 文件格式是冻结契约（item 27 的前端查看器按它读），改一处就是换一份契约：
  *
@@ -63,7 +63,7 @@ export const DEFAULT_LOG_RETENTION_DAYS = 3;
  * 每行一次 fsync 会让磁盘变成收数据的天花板，而这正是本卡要解耦的东西。
  *
  * 取 1 秒而不是 10 秒：崩溃时最坏丢的是最近 1 秒内的行（115200 约 25 KB、
- * 1 Mbaud 约 216 KB，都小于写队列 256 KiB 高水位），所以「为省 fsync 而攒队列」
+ * 1 Mbaud 约 216 KB，远小于写队列 8 MiB 上限），所以「为省 fsync 而攒队列」
  * 没有意义——崩溃安全的边界就是 1 秒窗口。
  */
 export const DEFAULT_FSYNC_INTERVAL_MS = 1000;
@@ -72,27 +72,10 @@ export const DEFAULT_FSYNC_INTERVAL_MS = 1000;
  * fsync 间隔的合法区间（契约，守门用例断言默认值落在区间内）。
  *
  * 下限 200 ms：再小就是「每几行一次 fsync」，磁盘吞吐会压住收数据。
- * 上限 5000 ms：再大，崩溃窗口就超过写队列高水位能吸收的量（1 Mbaud 5 s ≈ 1 MB）。
+ * 上限 5000 ms：再大，单次 sync 间隔内的未确认量就超过单批写预算（1 Mbaud 5 s ≈ 1 MB）。
  */
 export const MIN_FSYNC_INTERVAL_MS = 200;
 export const MAX_FSYNC_INTERVAL_MS = 5000;
-
-/**
- * 写队列高/低水位。
- *
- * 高水位 256 KiB：比一次 fsync 窗口（1 Mbaud 约 216 KB）略大，正常磁盘根本填不满，
- * 只有磁盘真的卡住才会触发；触发后按住串口读，字节停在驱动缓冲里，一行不丢。
- * 低水位 64 KiB 拉出 4:1 回滞，避免队列在阈值上抖动 pause/resume。
- *
- * 已知边界（写进 README，不藏）：`host/read-backpressure.js` 的
- * `PAUSED_READ_CAPACITY_BYTES` 是 68 KiB，所以按住读取能吸收的时长 = 68 KiB ÷ 码率。
- * 高码率下「一行不丢」只在磁盘卡顿不超过「攒满高水位 + 吸收容量」时成立；
- * 超过之后驱动侧开始丢字节，由既有的 `read-paused-overflow` 告警发出来（不静默）。
- * 注意：`host/read-backpressure.js` 到上限会先放行一个窗口再告警，所以长停摆下
- * 真丢的只是计时器迟到的那几毫秒，不再是「按住多久就丢多久」。
- */
-export const PERSIST_QUEUE_HIGH_WATERMARK_BYTES = 256 * 1024;
-export const PERSIST_QUEUE_LOW_WATERMARK_BYTES = 64 * 1024;
 
 /** 分页读的默认/最大块：一次 256 KiB 够查看器渲染几千行，又不至于卡住 Host。 */
 export const DEFAULT_LOG_READ_MAX_BYTES = 256 * 1024;
@@ -128,10 +111,10 @@ export const DEFAULT_MAX_PROJECT_BYTES = 2 * 1024 * 1024 * 1024;
 /**
  * 写队列的硬内存上限：8 MiB / 会话。
  *
- * 正常情况下 256 KiB 高水位就会按住串口读，队列根本不会涨到这么大。这个上限只在
- * 「回压也救不了」时生效（例如传输层不支持暂停、或消费者是同步假串口）：到顶之后
- * 新行**明确拒绝并计入 `linesLost`**，绝不允许内存无限涨——这是评审 P1-5 要求的那条闸。
- * 8 MiB ≈ 1 Mbaud 下 37 个 fsync 窗口，足够扛住任何一次正常磁盘抖动。
+ * 落盘积压只留在写队列里，不再反向暂停串口采集：采集继续，归档队列有界。正常情况下
+ * 磁盘跟得上，队列很小；磁盘真的卡住时队列最多涨到 8 MiB，再往后的行**明确拒绝并
+ * 计入 `linesLost` / `linesRejected`**，通过既有 `dropped` / `logs/queue-overflow`
+ * 契约显式报告，绝不无限涨内存，也不静默丢弃。
  */
 export const MAX_PERSIST_QUEUE_BYTES = 8 * 1024 * 1024;
 
@@ -141,14 +124,14 @@ export const MAX_PERSIST_QUEUE_BYTES = 8 * 1024 * 1024;
  * 排空循环不再把「当前队列里所有行」拼成一个巨大 buffer 一次写掉。F6 要求 fsync
  * 在**安全的串行点**发生：批次边界就是这样的点（上一批已写完、下一批还没开始）。
  * 批太大时，一次慢写会把 sync 推到很久以后；按 256 KiB 切批后，积压再深也能在
- * 「写完当前批」时立刻 sync。256 KiB 与回压高水位相同，正常盘上只是一次小写。
+ * 「写完当前批」时立刻 sync。256 KiB 是单批预算，正常盘上只是一次小写。
  */
 export const MAX_PERSIST_BATCH_BYTES = 256 * 1024;
 
 /**
  * `close()` / `flush()` 等写队列排空的上限：默认 5 秒。
  *
- * 依据：1 Mbaud 下满队列（256 KiB 高水位）在正常盘上约 1.2 s 排空，5 s 是 4 倍余量；
+ * 依据：每批最多 256 KiB，正常盘上一批写盘远小于 1 s；即使队列积压也按批推进并逐批 sync，5 s 给足余量；
  * 超过 5 s 基本可以判定盘卡死（网络盘/坏道/杀软），此时**如实报失败**并把没写成的行
  * 计进 `linesLost`，不能假装写完、也不能让「断开」永远转圈。
  */
@@ -613,7 +596,6 @@ export class SessionLogWriter {
   #filePath;
   #fsyncIntervalMs;
   #now;
-  #onBackpressure;
   #onFailure;
   #onClosed;
   #handle = null;
@@ -639,7 +621,6 @@ export class SessionLogWriter {
   #closed = false;
   #closedNotified = false;
   #failed = null;
-  #backpressured = false;
   #linesAccepted = 0;
   #linesPersisted = 0;
   #linesDurable = 0;
@@ -665,7 +646,6 @@ export class SessionLogWriter {
     fsyncIntervalMs = DEFAULT_FSYNC_INTERVAL_MS,
     drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
     now = Date.now,
-    onBackpressure = null,
     onFailure = null,
     onClosed = null,
   } = {}) {
@@ -685,7 +665,6 @@ export class SessionLogWriter {
       : DEFAULT_DRAIN_TIMEOUT_MS;
     this.#now = typeof now === 'function' ? now : Date.now;
     this.#startedAt = this.#now();
-    this.#onBackpressure = typeof onBackpressure === 'function' ? onBackpressure : null;
     this.#onFailure = typeof onFailure === 'function' ? onFailure : null;
     this.#onClosed = typeof onClosed === 'function' ? onClosed : null;
   }
@@ -746,7 +725,6 @@ export class SessionLogWriter {
       inFlightBytes: this.#inFlightBytes(),
       drainTimeoutMs: this.#drainTimeoutMs,
       drainTimedOut: this.#drainTimedOut,
-      backpressured: this.#backpressured,
       failed: this.failed,
     };
   }
@@ -829,13 +807,11 @@ export class SessionLogWriter {
       buffers.push(buffer);
       bytes += buffer.length;
     }
-    // 硬内存上限：高水位回压按不住的时候（传输层不支持暂停、或生产者是同步假串口），
-    // 队列不许无限涨。到顶就把这一批明确拒掉并记进 linesLost，同时发一次告警——
-    // 这比 OOM 诚实，也比「假装收下」诚实。
+    // 硬内存上限：落盘积压只留在有界写队列里，不反向暂停串口采集。到顶就把
+    // 这一批明确拒掉并记进 linesLost，同时发一次告警——这比 OOM 诚实，也比
+    // 「假装收下」诚实；之后被拒的批次由会话侧按 `reported:false` 补记。
     if (this.#queuedBytes + bytes > MAX_PERSIST_QUEUE_BYTES) {
       this.#ledger.lose(lines.length);
-      // 只有触发这次告警的那一批算进上报的 `lostLines`；之后被拒的批次由会话侧
-      // 按 `reported:false` 自己补记（否则会话总账会比写入器少）。
       let reported = false;
       if (!this.#queueOverflowed) {
         this.#queueOverflowed = true;
@@ -843,7 +819,7 @@ export class SessionLogWriter {
         try {
           this.#onFailure?.({
             code: 'logs/queue-overflow',
-            message: `写队列已达硬上限 ${MAX_PERSIST_QUEUE_BYTES} 字节，回压仍不够，新行将被丢弃`,
+            message: `写队列已达硬上限 ${MAX_PERSIST_QUEUE_BYTES} 字节，新行将被明确拒收并计入丢失`,
             lostLines: Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#ledger.dropped,
           });
         } catch {
@@ -858,14 +834,6 @@ export class SessionLogWriter {
     this.#linesAccepted += lines.length;
     // 接纳时刻是真实落后计时的起点：sync 掉多少行就从队头扣多少行。
     this.#undurable.push({ lines: lines.length, at: this.#now() });
-    if (!this.#backpressured && this.#queuedBytes >= PERSIST_QUEUE_HIGH_WATERMARK_BYTES) {
-      this.#backpressured = true;
-      try {
-        this.#onBackpressure?.(true);
-      } catch {
-        // 回压只是「按住读取」，它自己失败不该把落盘弄坏。
-      }
-    }
     void this.#drain();
     return { accepted: lines.length, rejected: 0 };
   }
@@ -920,14 +888,6 @@ export class SessionLogWriter {
     // 的语义）；`#reportFailure` 已把没写成的行记进 linesLost。
     await this.#syncNow();
     this.#closed = true;
-    if (this.#backpressured) {
-      this.#backpressured = false;
-      try {
-        this.#onBackpressure?.(false);
-      } catch {
-        // 关闭时放开读取是尽力而为。
-      }
-    }
     await this.#writeMeta({ closedAt: this.#now() });
     await this.#removeLease();
     const handle = this.#handle;
@@ -952,14 +912,6 @@ export class SessionLogWriter {
     const handle = this.#handle;
     this.#handle = null;
     this.#clearQueue();
-    if (this.#backpressured) {
-      this.#backpressured = false;
-      try {
-        this.#onBackpressure?.(false);
-      } catch {
-        // 同上。
-      }
-    }
     this.#notifyClosed();
     void this.#removeLease();
     if (handle === null) return Promise.resolve();
@@ -1063,7 +1015,7 @@ export class SessionLogWriter {
    * 从队头取一批，最多 `MAX_PERSIST_BATCH_BYTES` 字节。
    *
    * 只推进 `#queueHead`，正常路径不搬运数组；取空或头指针积得太多时才压缩。
-   * `#queuedBytes` 跟着减去取走的字节，回压/硬上限看到的始终是**还没被取走**的量。
+   * `#queuedBytes` 跟着减去取走的字节，硬上限看到的始终是**还没被取走**的量。
    *
    * @returns {{ batch: Buffer[], bytes: number }}
    */
@@ -1129,7 +1081,6 @@ export class SessionLogWriter {
           // 整批已进文件：字节从「正在写」转入「已写未 sync」（#bytesWritten）。
           this.#batchInFlightBytes = 0;
           this.#dirty = true;
-          this.#maybeReleaseBackpressure();
           // 排队列还没排空时也要先把「到点 sync」的定时器挂上：否则持续积压下
           // 写循环永远不结束（队列一直非空），定时器根本没机会被安排，sync 会
           // 被无限后推。定时器到点只置 `#fsyncDue`，由下一个批次边界消费。
@@ -1152,7 +1103,6 @@ export class SessionLogWriter {
       } catch (error) {
         this.#reportFailure(error, 'logs/write-failed');
         this.#clearQueue();
-        this.#maybeReleaseBackpressure();
       } finally {
         this.#draining = false;
         this.#drainPromise = null;
@@ -1195,17 +1145,6 @@ export class SessionLogWriter {
         continue;
       }
       await this.#drainLoop();
-    }
-  }
-
-  #maybeReleaseBackpressure() {
-    if (!this.#backpressured) return;
-    if (this.#queuedBytes > PERSIST_QUEUE_LOW_WATERMARK_BYTES) return;
-    this.#backpressured = false;
-    try {
-      this.#onBackpressure?.(false);
-    } catch {
-      // 放开读取失败只意味着口子还按着；下一次 after-drain 还会再放一次。
     }
   }
 
@@ -1608,8 +1547,6 @@ export class SerialLogArchive {
    *   path?: string,
    *   baudRate?: number,
    *   createdAt?: number,
-   *   onBackpressure?: (stalled: boolean) => void,
-   *   onRawBackpressure?: (stalled: boolean) => void,
    *   onFailure?: (failure: { code: string, message: string, lostLines?: number }) => void,
    * }} options
    * @returns {Promise<SessionLogWriter>}
@@ -1621,8 +1558,6 @@ export class SerialLogArchive {
     path = '',
     baudRate = null,
     createdAt = null,
-    onBackpressure = null,
-    onRawBackpressure = null,
     onFailure = null,
   } = {}) {
     if (!isSafeLogSegment(sessionId)) {
@@ -1655,7 +1590,6 @@ export class SerialLogArchive {
       fsyncIntervalMs: this.#fsyncIntervalMs,
       drainTimeoutMs: this.#drainTimeoutMs,
       now: this.#now,
-      onBackpressure,
       onFailure,
       onClosed: () => {
         if (holder.writer !== null && this.#writers.get(sessionId) === holder.writer) {
@@ -1676,7 +1610,6 @@ export class SerialLogArchive {
           maxBytes: this.#rawMaxBytesPerSession,
           fsyncIntervalMs: this.#rawFsyncIntervalMs,
           now: this.#now,
-          onBackpressure: onRawBackpressure,
         });
         await raw.open();
         this.#rawWriters.set(sessionId, { writer: raw, projectKey, directory: writer.directory });
@@ -1732,7 +1665,6 @@ export class SerialLogArchive {
     if (entry.writer === null) {
       return {
         append: () => {},
-        noteStreamLoss: () => {},
         stats: () => ({
           available: false,
           reason: 'open-failed',
@@ -1750,7 +1682,6 @@ export class SerialLogArchive {
     }
     return {
       append: (chunk) => entry.writer.append(chunk),
-      noteStreamLoss: (bytes) => entry.writer.noteStreamLoss(bytes),
       stats: () => entry.writer.stats(),
     };
   }

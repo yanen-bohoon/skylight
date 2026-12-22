@@ -1,0 +1,58 @@
+# old-symbol grep (工作区树，排除 deliverables/evidence/perf-p0)
+## ReadBackpressureGate
+(no matches)
+## PAUSED_READ_CAPACITY_BYTES
+(no matches)
+## READ_SAFE_WINDOW_RELEASE_MS
+(no matches)
+## readBackpressureTransition
+(no matches)
+## read-backpressure
+scripts/bench-serial-read-backpressure.mjs:8://   node scripts/bench-serial-read-backpressure.mjs [lines] [lineChars]
+docs/ARCHITECTURE.md:107:6. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`，每格是「文件 + 类名 + 构造次数」，次数对不上（多一处或少一处）都要销账。扫描集是**产品入口与五层**（`app/` `host/` `mcp/` `shell/` `client-src/`），**不含 `scripts/`**：`scripts/bench-serial-frame-rate.mjs` 与 `scripts/bench-serial-read-backpressure.mjs` 是开发基准 harness，不在进程入口集合里，不参与 G3。债②（`host/serial-service.js` 的默认 `SessionRegistry`）由 **U38** 承接：删默认值、改为构造注入（或显式 `requireRegistry`），并从 `COMPOSITION_ROOT_DEBT` 删掉该格；在那之前守卫按构造次数兜住文件内新增。
+## getReadBackpressure
+test/raw-bytes.test.mjs:771:    assert.equal(typeof session.getReadBackpressure, 'undefined', 'raw 积压不再反向按读取');
+## holdReading
+scripts/bench-serial-read-backpressure.mjs:148:  const peer = { pauseReading: transport.pauseReading, sessionHoldReading: session.holdReading };
+test/consumer-isolation.test.mjs:306:    assert.equal(session.holdReading, undefined, '会话不再暴露按名暂停读取');
+test/log-persist.test.mjs:439:    assert.equal(typeof session.holdReading, 'undefined', '会话不再暴露按名暂停读取的入口');
+## releaseReading
+(no matches)
+## setConsumerBackpressure
+test/project-isolation.test.mjs:387:  assert.equal(typeof service.setConsumerBackpressure, 'undefined', '迫使串口暂停的入口已删除');
+## pauseReading
+scripts/bench-serial-read-backpressure.mjs:148:  const peer = { pauseReading: transport.pauseReading, sessionHoldReading: session.holdReading };
+scripts/bench-serial-read-backpressure.mjs:220:      noPauseApiOnTransport: peer.pauseReading === undefined,
+test/consumer-isolation.test.mjs:305:    assert.equal(transport.pauseReading, undefined, '传输层没有暂停读取接口');
+test/log-persist.test.mjs:440:    assert.equal(typeof transport.pauseReading, 'undefined', '假传输也没有暂停读取口');
+test/raw-bytes.test.mjs:772:    assert.equal(typeof transport.pauseReading, 'undefined', '传输层没有暂停读接口');
+## resumeReading
+(no matches)
+## onRawBackpressure
+test/log-persist.test.mjs:1926:  assert.equal(opened.onRawBackpressure, undefined);
+## onBackpressure
+test/log-persist.test.mjs:1925:  assert.equal(opened.onBackpressure, undefined);
+## noteStreamLoss
+(no matches)
+## PERSIST_QUEUE_HIGH_WATERMARK_BYTES
+(no matches)
+## PERSIST_QUEUE_LOW_WATERMARK_BYTES
+(no matches)
+## RAW_QUEUE_HIGH_WATERMARK_BYTES
+(no matches)
+## RAW_QUEUE_LOW_WATERMARK_BYTES
+(no matches)
+## read-paused-overflow
+(no matches)
+## close-while-paused
+(no matches)
+## suspend-while-paused
+(no matches)
+## lost-while-paused
+(no matches)
+## watermarkPollMs
+(no matches)
+## checkWatermark
+(no matches)
+## pushBackpressure
+(no matches)

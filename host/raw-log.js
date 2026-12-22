@@ -29,9 +29,7 @@ export const RAW_META_FILE = 'raw.meta.json';
 /** owner 决定：每会话 256 MiB；项目总容量仍与文本日志共用 2 GiB。 */
 export const DEFAULT_RAW_MAX_BYTES_PER_SESSION = 256 * 1024 * 1024;
 
-/** raw 队列沿用行日志的量级（§4.5）：256 KiB 回压、64 KiB 释放、8 MiB 硬上限。 */
-export const RAW_QUEUE_HIGH_WATERMARK_BYTES = 256 * 1024;
-export const RAW_QUEUE_LOW_WATERMARK_BYTES = 64 * 1024;
+/** raw 写队列的硬上限：8 MiB。装不下时整块明确拒收并记入 lostBytes/gaps，不暂停串口读。 */
 export const RAW_QUEUE_MAX_BYTES = 8 * 1024 * 1024;
 
 /** 单次 `serial_raw_read` 的默认/最大块；base64 后仍受 MCP 报文大小约束。 */
@@ -89,7 +87,6 @@ export class RawLogWriter {
   #maxQueueBytes;
   #fsyncIntervalMs;
   #now;
-  #onBackpressure;
   #createdAt;
   #binHandle = null;
   #indexHandle = null;
@@ -101,7 +98,6 @@ export class RawLogWriter {
   #dirty = false;
   #closed = false;
   #failed = null;
-  #backpressured = false;
   #fileOffset = 0;
   #streamOffset = 0;
   #lostBytes = 0;
@@ -121,7 +117,6 @@ export class RawLogWriter {
    *   maxQueueBytes?: number,
    *   fsyncIntervalMs?: number,
    *   now?: () => number,
-   *   onBackpressure?: ((stalled: boolean) => void) | null,
    * }} options
    */
   constructor({
@@ -132,7 +127,6 @@ export class RawLogWriter {
     maxQueueBytes = RAW_QUEUE_MAX_BYTES,
     fsyncIntervalMs = 1000,
     now = Date.now,
-    onBackpressure = null,
   } = {}) {
     if (typeof directory !== 'string' || directory.trim() === '') {
       throw new TypeError('RawLogWriter requires a session directory');
@@ -151,7 +145,6 @@ export class RawLogWriter {
       ? fsyncIntervalMs
       : 1000;
     this.#now = typeof now === 'function' ? now : Date.now;
-    this.#onBackpressure = typeof onBackpressure === 'function' ? onBackpressure : null;
     this.#createdAt = this.#now();
   }
 
@@ -239,26 +232,11 @@ export class RawLogWriter {
         });
         this.#queuedBytes += accepted;
         this.#dirty = true;
-        this.#maybeHoldReading();
         this.#scheduleDrain();
         this.#scheduleFsync();
       }
     }
     if (accepted < buffer.length) this.#recordLoss(start + accepted, buffer.length - accepted);
-  }
-
-  /**
-   * 回压丢读的估计字节（由 `SerialSession.#reportReadOverflow` 上报）。
-   *
-   * 这些字节没进过 `#handleData`，但对逻辑 RX 流而言确实到达过；补进 streamOffset
-   * 才能让 `streamBytes ≈ persistedBytes + lostBytes` 的校验关系成立。
-   */
-  noteStreamLoss(bytes) {
-    const count = Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes) : 0;
-    if (count <= 0) return;
-    const start = this.#streamOffset;
-    this.#streamOffset += count;
-    this.#recordLoss(start, count);
   }
 
   /**
@@ -284,7 +262,6 @@ export class RawLogWriter {
     this.#clearFsyncTimer();
     this.#closedAt = this.#now();
     this.#closed = true;
-    this.#releaseReading();
     await this.#writeMeta(this.#closedAt);
     await this.#closeHandles();
     return this.stats();
@@ -296,7 +273,6 @@ export class RawLogWriter {
     this.#closed = true;
     this.#queue = [];
     this.#queuedBytes = 0;
-    this.#releaseReading();
     const bin = this.#binHandle;
     const index = this.#indexHandle;
     this.#binHandle = null;
@@ -321,7 +297,7 @@ export class RawLogWriter {
       truncated: this.#truncated,
       repairedBytes: this.#repairedBytes,
       queuedBytes: this.#queuedBytes,
-      backpressured: this.#backpressured,
+      maxQueuedBytes: this.#maxQueueBytes,
       closed: this.#closed,
       failed: this.#failed === null ? null : { ...this.#failed },
     };
@@ -363,33 +339,6 @@ export class RawLogWriter {
     this.#queueMeta();
   }
 
-  #maybeHoldReading() {
-    if (this.#backpressured) return;
-    if (this.#queuedBytes < RAW_QUEUE_HIGH_WATERMARK_BYTES) return;
-    this.#backpressured = true;
-    try {
-      this.#onBackpressure?.(true);
-    } catch {
-      // 回压失败只意味着队列靠硬上限兜底，不许把采集路径弄坏。
-    }
-  }
-
-  #maybeReleaseReading() {
-    if (!this.#backpressured) return;
-    if (this.#queuedBytes > RAW_QUEUE_LOW_WATERMARK_BYTES) return;
-    this.#releaseReading();
-  }
-
-  #releaseReading() {
-    if (!this.#backpressured) return;
-    this.#backpressured = false;
-    try {
-      this.#onBackpressure?.(false);
-    } catch {
-      // 放开读取失败下一次排空还会再放。
-    }
-  }
-
   #scheduleDrain() {
     if (this.#drainPromise !== null || this.#closed) return;
     if (this.#queue.length === 0) return;
@@ -425,7 +374,6 @@ export class RawLogWriter {
           this.#fail(error, batch);
           break;
         }
-        this.#maybeReleaseReading();
       }
     } finally {
       this.#draining = false;
@@ -443,7 +391,6 @@ export class RawLogWriter {
     this.#queue = [];
     this.#queuedBytes = 0;
     for (const item of queued) this.#recordLoss(item.streamOffset, item.buffer.length);
-    this.#releaseReading();
     this.#queueMeta();
   }
 

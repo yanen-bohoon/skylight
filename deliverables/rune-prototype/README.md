@@ -65,6 +65,7 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 | `evidence/r2/` | R2 整改：S2 视觉重对照/分类度量、S3 交互回放、最小终端回放；说明见 `REPORT.md` |
 | `evidence/r3/` | R3 整改：S1 声明更正、性能工具修正、冻结后同负载交替复测（Electron 0.4.0 安装版 vs Rune release，4 对 8 轮原始 CSV/摘要/方法/缺口）；说明见 `REPORT.md`、`METHOD.md` |
 | `evidence/r4/` | R4 整改：Standards 2 分层拆分与投影去重、逐项复验（cargo/node/img-diff/npm、专家反例前后、S01 命令前后、纯色区、哈希清单、快照/交互抽查）；说明见 `REPORT.md`、`复验清单.md` |
+| `evidence/perf-p0/` | P0 隔离：慢 WS 消费者/落盘积压不暂停串口采集；设计、删除/审计、隔离回归与前后基准；说明见 `perf-p0/README.md` |
 | `screenshots/` | S01/S04/S05 安装版 0.4.0 实拍（深色闸门）；S02/S06 及 `-light` 为对照；R01–R08 为面板形态参考（非 0.4.0 壳） |
 
 ## 最终交付

@@ -87,8 +87,6 @@ const [{ createMainHost }, { createHostServices }, { SerialSession }, { GLOBAL_S
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 class Device {
   opened = false;
-  paused = false;
-  pending = [];
   delivered = 0;
   async open() { this.opened = true; }
   async close() { this.opened = false; }
@@ -97,9 +95,7 @@ class Device {
   onClose() { return () => {}; }
   async write(b) { return { bytesWritten: b.length }; }
   async setSignals() {}
-  pauseReading() { this.paused = true; return true; }
-  resumeReading() { this.paused = false; for (const b of this.pending.splice(0)) this.feed(b); return true; }
-  feed(b) { if (this.paused) this.pending.push(b); else if (this.opened) { this.delivered += b.length; this.data?.(b); } }
+  feed(b) { if (this.opened) { this.delivered += b.length; this.data?.(b); } }
 }
 
 const home = process.env.SKYLIGHT_HOME;
@@ -243,7 +239,7 @@ process.on('message', async ({ id, command, count = 0, first = 0, delay = 0 }) =
         ...statsOf(sessionOf()),
         device: device === undefined
           ? null
-          : { deliveredBytes: device.delivered, queuedChunks: device.pending.length, paused: device.paused, opened: device.opened },
+          : { deliveredBytes: device.delivered, opened: device.opened },
       };
     } else if (command === 'stop') {
       const session = sessionOf();

@@ -1,0 +1,284 @@
+{
+  "inputs": {
+    "baudRate": 115200,
+    "driverCapacityBytes": 4194304,
+    "highWatermarkBytes": 1048576,
+    "lowWatermarkBytes": 262144,
+    "safePauseMs": 6044
+  },
+  "events": [
+    {
+      "ms": 0,
+      "label": "start: consumer drains, device pours"
+    },
+    {
+      "ms": 379,
+      "label": "paused at buffered=1030.4 KiB (high watermark 1024 KiB)"
+    },
+    {
+      "ms": 840,
+      "label": "resumed at buffered=125.5 KiB (low watermark 256 KiB)"
+    }
+  ],
+  "pauseSequence": [
+    {
+      "ms": 5,
+      "bufferedKiB": 57.4,
+      "readPaused": false,
+      "driverPendingKiB": 0,
+      "sessionTotalKiB": 39.1,
+      "framesSent": 2
+    },
+    {
+      "ms": 227,
+      "bufferedKiB": 629.7,
+      "readPaused": false,
+      "driverPendingKiB": 0,
+      "sessionTotalKiB": 429.7,
+      "framesSent": 12
+    },
+    {
+      "ms": 379,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 0,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 400,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 40,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 422,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 80.1,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 442,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 120.1,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 463,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 160.2,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 484,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 200.2,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 505,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 240.2,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 526,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 280.3,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 546,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 320.3,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 566,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 360.4,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 586,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 400.4,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 607,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 440.4,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 629,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 480.5,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 649,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 520.5,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 669,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 560.5,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 689,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 600.6,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 710,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 640.6,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 731,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 680.7,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 752,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 720.7,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 773,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 760.7,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 795,
+      "bufferedKiB": 1030.4,
+      "readPaused": true,
+      "driverPendingKiB": 800.8,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 814,
+      "bufferedKiB": 6.4,
+      "readPaused": true,
+      "driverPendingKiB": 800.8,
+      "sessionTotalKiB": 703.1,
+      "framesSent": 19
+    },
+    {
+      "ms": 840,
+      "bufferedKiB": 125.5,
+      "readPaused": true,
+      "driverPendingKiB": 0,
+      "sessionTotalKiB": 1484.4,
+      "framesSent": 24
+    },
+    {
+      "ms": 861,
+      "bufferedKiB": 0,
+      "readPaused": false,
+      "driverPendingKiB": 0,
+      "sessionTotalKiB": 1484.4,
+      "framesSent": 24
+    }
+  ],
+  "paused": {
+    "ms": 379,
+    "bufferedKiB": 1030.4,
+    "readPaused": true,
+    "driverPendingBytes": 0,
+    "sessionTotalBytes": 720000,
+    "framesSent": 19,
+    "pausedAt": 1797945588582
+  },
+  "resumed": {
+    "ms": 840,
+    "bufferedKiB": 125.5,
+    "readPaused": true,
+    "driverPendingBytes": 0,
+    "sessionTotalBytes": 1520000,
+    "framesSent": 24,
+    "episode": {
+      "pausedAt": 1797945588582,
+      "resumedAt": 1797945589028,
+      "pausedMs": 446,
+      "bytesRead": 0,
+      "reason": "released"
+    }
+  },
+  "sequence": {
+    "written": 19000,
+    "received": 19000,
+    "snapshotLines": 0,
+    "digestExpected": "9c5c9a3f",
+    "digestReceived": "9c5c9a3f",
+    "firstMismatch": null,
+    "identical": true
+  },
+  "rawBytes": {
+    "deliveredCalls": 19,
+    "deliveredBytes": 1558000,
+    "deliveredWhilePaused": 0,
+    "deliveredCallsWhilePaused": 0
+  },
+  "totals": {
+    "linesWritten": 19000,
+    "linesReceived": 19000,
+    "continuous": true,
+    "droppedLines": 0,
+    "droppedFrames": 0,
+    "driverOverflowBytes": 0,
+    "pauseCount": 2,
+    "resumeCount": 2,
+    "holdCountAfter": 0
+  }
+}
+FAIL: 一次停摆应当只按一次、只放一次
