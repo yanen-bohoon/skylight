@@ -312,8 +312,12 @@ impl EventHub {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if reset_all {
+                // N1：端点切换清空所有旧会话队列/账本与控制队列/控制 drop 账本；
+                // 本次 Subscription{None} 事件随后入队，新端点事件重新开始记账。
                 inner.sessions.clear();
                 inner.rr_cursor = 0;
+                inner.control.clear();
+                inner.control_drops = QueueDrops::default();
             }
             if let Some(id) = reset_session.as_deref() {
                 inner.clear_session(id);
@@ -410,6 +414,14 @@ impl EventHub {
 
     pub(crate) fn clear_wake(&self) {
         self.wake_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// 非订阅会话（SSH 终端）代次/会话切换时清空该会话旧事件与旧 drop 账本。
+    pub(crate) fn reset_session(&self, id: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear_session(id);
     }
 
     pub(crate) fn depth(&self) -> QueueDepth {
@@ -954,15 +966,45 @@ mod tests {
             hub.publish(append("A", seq + 1, [seq]));
         }
         hub.publish(append("B", 1, [1]));
+        // 端点切换前控制队列也溢出了旧 drop 账本。
+        for index in 0..(CONTROL_QUEUE_MAX_EVENTS + 3) {
+            hub.publish(HostEvent::Error(format!("old-{index}")));
+        }
         hub.publish(HostEvent::Subscription {
             session_id: None,
             generation: 9,
         });
         assert_eq!(hub.depth().session_events, 0);
+        assert_eq!(hub.depth().control_events, 1, "旧控制事件清空，仅剩本次切换事件");
         let result = hub.drain(&test_limits());
         assert!(result.sessions.is_empty());
         assert!(result.drops.is_empty());
+        assert_eq!(result.control_drops, QueueDrops::default());
         assert_eq!(result.control.len(), 1);
+        assert!(matches!(result.control[0], HostEvent::Subscription { .. }));
+    }
+
+    #[test]
+    fn reset_session_clears_non_subscribed_ssh_queue_and_drops() {
+        let hub = EventHub::new(None);
+        for seq in 0..(SESSION_QUEUE_MAX_EVENTS as u64 + 4) {
+            hub.publish(HostEvent::Pty(
+                "S".to_string(),
+                1,
+                crate::ssh::Frame::Bytes(vec![seq as u8]),
+            ));
+        }
+        hub.publish(HostEvent::Pty(
+            "S".to_string(),
+            1,
+            crate::ssh::Frame::Bytes(vec![7]),
+        ));
+        assert_eq!(hub.depth().session_events, SESSION_QUEUE_MAX_EVENTS);
+        hub.reset_session("S");
+        assert_eq!(hub.depth().session_events, 0);
+        let result = hub.drain(&test_limits());
+        assert!(result.sessions.is_empty());
+        assert!(result.drops.is_empty(), "旧 drop 账本必须随会话重置清空");
     }
 
     #[test]

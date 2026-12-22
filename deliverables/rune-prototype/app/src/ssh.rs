@@ -64,7 +64,11 @@ pub struct Panel {
     pub origin: String,
     pub collapsed: bool,
     pub error: Option<String>,
+    /// Host PTY 流代次：用于 Host 侧帧/快照所有权过滤（Watch/Frame 仍用 Host 代次）。
     pub(crate) generation: u64,
+    /// VT 屏幕 epoch：与 Host 流代次分离；reset/重连及 `screen` 回放都会推进该 epoch 并重建
+    /// worker，旧 epoch 的在途解析结果一律作废（R-F1）。
+    pub(crate) vt_generation: u64,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -93,6 +97,7 @@ impl Default for Panel {
             collapsed: false,
             error: None,
             generation: 0,
+            vt_generation: 0,
         }
     }
 }
@@ -135,27 +140,27 @@ pub fn sync(s: &mut State) {
         return;
     }
     let waker = s.waker.clone();
-    let overflow = id
-        .as_ref()
-        .and_then(|id| s.host_queue_drops.get(id).copied())
-        .filter(|drops| drops.dropped_events > 0 || drops.dropped_lines > 0);
+    // N1：SSH 不依赖日志订阅，切走/切回/重连时清掉旧会话的溢出账本与 EventHub 队列，
+    // 避免旧「终端队列溢出」note 在新代次里重现。
+    for stale in [s.ssh.id.as_deref(), id.as_deref()].into_iter().flatten() {
+        s.host_queue_drops.remove(stale);
+        if let Some(hub) = s.host_hub.clone() {
+            hub.reset_session(stale);
+        }
+    }
+    let vt_generation = s.ssh.vt_generation.wrapping_add(1);
     let p = &mut s.ssh;
     p.generation = next;
+    p.vt_generation = vt_generation;
     p.id = id;
     p.connected = false;
     p.owner = "同步中".into();
     p.waiting = 0;
     p.input = TextEdit::new("");
     p.vt_worker.ensure_started(waker);
-    p.vt_worker.reset(next, 24, 80);
-    p.screen = std::sync::Arc::new(VtSnapshot::blank(next, 24, 80));
+    p.vt_worker.reset(vt_generation, 24, 80);
+    p.screen = std::sync::Arc::new(VtSnapshot::blank(vt_generation, 24, 80));
     p.note.clear();
-    if let Some(drops) = overflow {
-        p.note = format!(
-            "终端队列溢出 {} 事件/{} 行",
-            drops.dropped_events, drops.dropped_lines
-        );
-    }
     s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::TOPBAR | region::SIDEBAR);
 }
 pub fn open(s: &mut State) {
@@ -297,7 +302,7 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
         }
         // P1：字节流交给后台 VT 线程（有界输入队列 + 顺序解析），前台不做 vt100 解析。
         Frame::Bytes(bytes) => {
-            if !p.vt_worker.send_bytes(generation, bytes) {
+            if !p.vt_worker.send_bytes(p.vt_generation, bytes) {
                 // F2：非阻塞投递失败必须显式进入错误状态，等待 screen 快照/重连恢复；
                 // 不静默丢字节，也不让 UI 线程等待。
                 p.connected = false;
@@ -326,15 +331,20 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
                 };
                 let (rows, cols) = (size("rows", 24), size("cols", 80));
                 if field(&v, "type") == "screen" {
+                    // R-F1：screen 回放推进独立 VT epoch 并重建 worker/清空旧命令，
+                    // 回放前在途的同 Host 代次旧快照因 epoch 不匹配被丢弃。
+                    let replay_epoch = p.vt_generation.wrapping_add(1);
+                    p.vt_generation = replay_epoch;
+                    p.vt_worker.reset(replay_epoch, rows, cols);
                     let queued = p.vt_worker.screen_snapshot(
-                        generation,
+                        replay_epoch,
                         rows,
                         cols,
                         field(&v, "snapshot").as_bytes().to_vec(),
                     );
-                    // 立即以当前代次的新空白快照替换本地屏幕：即使后台尚未处理新快照，
-                    // 也绝不继续显示旧代次/旧回放内容；poll_worker 只接受 revision 更新的结果。
-                    p.screen = std::sync::Arc::new(VtSnapshot::blank(generation, rows, cols));
+                    // 立即以新 epoch 的空白快照替换本地屏幕；旧 epoch/revision 较低的
+                    // 在途解析结果不得覆盖回放空白，直到新 epoch 的 replay 快照到达。
+                    p.screen = std::sync::Arc::new(VtSnapshot::blank(replay_epoch, rows, cols));
                     if queued {
                         p.connected = v.get("error").is_none()
                             && !matches!(field(&v, "state"), "error" | "disconnected");
@@ -349,7 +359,7 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
                         p.connecting = false;
                         p.note = "终端解析队列满，未能重建屏幕".into();
                     }
-                } else if !p.vt_worker.resize(generation, rows, cols) {
+                } else if !p.vt_worker.resize(p.vt_generation, rows, cols) {
                     p.connecting = false;
                     p.note = "终端解析队列满，尺寸未应用".into();
                 }
@@ -379,7 +389,7 @@ pub fn poll_worker(s: &mut State) -> bool {
     if s.ssh.id.is_none() {
         return false;
     }
-    let generation = s.ssh.generation;
+    let generation = s.ssh.vt_generation;
     if let Some(snapshot) = s
         .ssh
         .vt_worker
@@ -507,8 +517,10 @@ mod tests {
         let mut s = State::default();
         s.ssh.id = Some("X".into());
         s.ssh.generation = 4;
+        s.ssh.vt_generation = 4;
         s.ssh.vt_worker.ensure_started(None);
         s.ssh.vt_worker.reset(4, 24, 80);
+        s.ssh.vt_worker.wait_idle_for_test();
         s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(4, 24, 80));
         frame(&mut s, 3, Frame::Bytes(b"stale".to_vec()));
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -548,9 +560,11 @@ mod tests {
         let mut s = State::default();
         s.ssh.id = Some("X".into());
         s.ssh.generation = 1;
+        s.ssh.vt_generation = 1;
         s.ssh.connected = true;
         s.ssh.vt_worker.ensure_started(None);
         s.ssh.vt_worker.reset(1, 24, 80);
+        s.ssh.vt_worker.wait_idle_for_test();
         s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(1, 24, 80));
         frame(&mut s, 1, Frame::Bytes(b"old-content".to_vec()));
         wait_snapshot(&mut s);
@@ -558,6 +572,7 @@ mod tests {
 
         // 重置/重连到新代次后，立即及后台空闲后都不得显示旧内容。
         s.ssh.generation = 2;
+        s.ssh.vt_generation = 2;
         s.ssh.vt_worker.reset(2, 24, 80);
         s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(2, 24, 80));
         poll_worker(&mut s);
@@ -598,9 +613,11 @@ mod tests {
         let mut s = State::default();
         s.ssh.id = Some("X".into());
         s.ssh.generation = 1;
+        s.ssh.vt_generation = 1;
         s.ssh.connected = true;
         s.ssh.vt_worker.ensure_started(None);
         s.ssh.vt_worker.reset(1, 24, 80);
+        s.ssh.vt_worker.wait_idle_for_test();
         s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(1, 24, 80));
         s.ssh.vt_worker.set_parse_delay_for_test(120);
         assert!(s.ssh.vt_worker.send_bytes(1, b"warm".to_vec()));
@@ -641,17 +658,82 @@ mod tests {
     fn poll_worker_ignores_stale_generation_snapshot() {
         let mut s = State::default();
         s.ssh.id = Some("X".into());
-        s.ssh.generation = 1;
-        s.ssh.vt_worker.ensure_started(None);
-        s.ssh.vt_worker.reset(1, 24, 80);
-        s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(1, 24, 80));
-        frame(&mut s, 1, Frame::Bytes(b"stale-gen".to_vec()));
-        s.ssh.vt_worker.wait_idle_for_test();
-        // 切换到新代次但先不 reset worker：旧代次快照必须被拒绝。
         s.ssh.generation = 2;
+        s.ssh.vt_generation = 2;
+        s.ssh.vt_worker.ensure_started(None);
+        // 旧 epoch worker 先发布空快照；开始解析旧字节后，再为本 epoch 创建 blank，
+        // 让旧快照完成时取得比 blank 更大的全局 revision（隔离 generation 谓词）。
+        s.ssh.vt_worker.reset(1, 24, 80);
+        s.ssh.vt_worker.wait_idle_for_test();
+        s.ssh.vt_worker.set_parse_delay_for_test(150);
+        assert!(s.ssh.vt_worker.send_bytes(1, b"stale-gen".to_vec()));
+        assert!(s.ssh.vt_worker.wait_busy_for_test(std::time::Duration::from_secs(2)));
         s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(2, 24, 80));
+        let blank_revision = s.ssh.screen.revision;
+        s.ssh.vt_worker.set_parse_delay_for_test(0);
+        s.ssh.vt_worker.wait_idle_for_test();
+        // 旧快照 revision 大于 blank revision，但 generation 不匹配必须拒绝。
+        assert!(
+            s.ssh
+                .vt_worker
+                .take_new_snapshot(blank_revision, 2)
+                .is_none(),
+            "generation 不匹配时即使 revision 更大也不得返回旧快照"
+        );
         assert!(!poll_worker(&mut s));
         assert!(s.ssh.screen.contents().is_empty());
+        assert_eq!(s.ssh.screen.revision, blank_revision);
+    }
+
+    #[test]
+    fn screen_replay_while_worker_busy_advances_epoch_and_never_shows_old_bytes() {
+        let mut s = State::default();
+        s.ssh.id = Some("X".into());
+        s.ssh.generation = 1;
+        s.ssh.vt_generation = 1;
+        s.ssh.connected = true;
+        s.ssh.vt_worker.ensure_started(None);
+        s.ssh.vt_worker.reset(1, 24, 80);
+        s.ssh.vt_worker.wait_idle_for_test();
+        s.ssh.screen = std::sync::Arc::new(VtSnapshot::blank(1, 24, 80));
+        s.ssh.vt_worker.set_parse_delay_for_test(150);
+        frame(&mut s, 1, Frame::Bytes(b"old-content".to_vec()));
+        assert!(s.ssh.vt_worker.wait_busy_for_test(std::time::Duration::from_secs(2)));
+        let old_epoch = s.ssh.vt_generation;
+
+        // worker 正在锁外处理旧 Bytes 时收到同 Host 代次的 screen 回放。
+        let replay = host_source::parse_json(
+            r#"{"type":"screen","rows":24,"cols":80,"snapshot":"replayed"}"#,
+        )
+        .unwrap();
+        frame(&mut s, 1, Frame::Control(replay));
+        assert!(s.ssh.vt_generation > old_epoch, "screen 回放必须推进 VT epoch");
+        assert_eq!(s.ssh.generation, 1, "Host 流代次不变（所有权过滤仍用 Host 代次）");
+        assert_eq!(s.ssh.screen.generation, s.ssh.vt_generation);
+        assert!(s.ssh.screen.contents().is_empty());
+
+        // 保留 parse_delay：旧代码下旧批次完成后会先发布旧快照，随后 replay 批次仍延迟
+        // 150ms，测试循环可稳定观察到旧内容覆盖回放空白（旧实现必红）；新 epoch 下旧批次
+        // 被丢弃，循环始终只看到空白直到 replay 快照到达。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            poll_worker(&mut s);
+            let contents = s.ssh.screen.contents();
+            assert_ne!(
+                contents, "old-content",
+                "screen 回放后任何一次 poll_worker 都不得看到旧内容"
+            );
+            if contents == "replayed" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "等待回放屏幕超时，当前 {contents:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.ssh.screen.contents(), "replayed");
+        assert_eq!(s.ssh.screen.generation, s.ssh.vt_generation);
     }
 
     #[test]

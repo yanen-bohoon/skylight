@@ -724,6 +724,16 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                 s.host_subscriptions.clear();
                 s.host_buffers.clear();
                 s.host_queue_drops.clear();
+                s.host_control_drops = Default::default();
+                if s.serial.note.starts_with("控制队列溢出") {
+                    s.serial.note.clear();
+                }
+                if s.host_action_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("控制队列溢出"))
+                {
+                    s.host_action_error = None;
+                }
                 s.host_projects_requested = false;
                 clear_host_log(s);
                 let active_present = s

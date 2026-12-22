@@ -1,9 +1,9 @@
-## P1 rework Rust tests (final tree)
+## P1 second rework Rust tests (final tree)
 cmd: cargo test --offline --target-dir D:\rune-target  (cwd: deliverables/rune-prototype/app)
 exit: 0
-test result: ok. 134 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.69s
+test result: ok. 143 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out (running 144 tests)
 
-## P1/rework targeted tests (all ok)
+## P1/rework2 targeted tests (all ok)
 test event_hub::tests::adaptive_policy_scales_with_pressure
 test event_hub::tests::control_events_are_bounded_and_accounted
 test event_hub::tests::drain_merges_publish_chunks_up_to_adaptive_coalesce_limit
@@ -12,22 +12,27 @@ test event_hub::tests::flood_session_never_starves_other_and_drains_progressivel
 test event_hub::tests::log_frame_truncation_is_accounted_against_snapshot_limit
 test event_hub::tests::per_session_overflow_is_accounted_explicitly
 test event_hub::tests::publish_coalesces_tail_appends_and_bounds_memory
+test event_hub::tests::reset_session_clears_non_subscribed_ssh_queue_and_drops
 test event_hub::tests::session_queues_are_isolated_and_fair_round_robin
 test event_hub::tests::single_event_over_total_line_budget_stays_queued_not_dropped
 test event_hub::tests::subscription_generation_reset_and_unsubscribe_clear_old_queue_and_drops
 test event_hub::tests::subscription_none_clears_all_session_queues_and_drops
 test serial::tests::control_queue_overflow_resets_busy_and_retries
 test serial::tests::raw_outcome_advances_offset_and_reports_explicit_error
-test serial::tests::raw_timeout_resets_busy_and_retries_with_visible_error
+test serial::tests::raw_queue_full_reports_explicit_error_and_recovers_with_new_token
 test serial::tests::reset_switch_and_inactive_poll_never_show_stale_screen
+test serial::tests::reset_then_late_old_raw_zero_response_is_ignored
 test serial::tests::send_bytes
+test serial::tests::slow_host_over_one_second_does_not_pile_up_raw_requests
 test serial::tests::sync_draft_switch_starts_new_generation_blank
+test serial::tests::watchdog_retry_issues_new_token_and_ignores_old_response
 test ssh::tests::codes
 test ssh::tests::note_queue_overflow_is_visible_for_active_ssh
 test ssh::tests::poll_worker_ignores_stale_generation_snapshot
 test ssh::tests::queue_overflow_sets_explicit_error_and_screen_recovers
 test ssh::tests::redact
 test ssh::tests::reset_reconnect_and_screen_replay_never_show_old_content
+test ssh::tests::screen_replay_while_worker_busy_advances_epoch_and_never_shows_old_bytes
 test ssh::tests::stream_generation_and_ownership
 test tests::adaptive_pacing_gates_backlog_and_bounds_work_per_pump
 test tests::adjacent_one_event_polls_do_not_spike_arrival_pressure
@@ -52,6 +57,7 @@ test tests::overflow_keeps_stable_line_keys
 test tests::pause_freezes_visible_rows_and_resume_releases_pending
 test tests::pending_count_stays_bounded_during_overflow
 test tests::per_session_overflow_is_accounted_and_visible_in_banner
+test tests::projects_created_refreshes_and_failure_keeps_dialog_error
 test tests::projects_list_requests_once_and_same_response_does_not_mark_dirty
 test tests::r1_host_status_label_covers_all_old_states
 test tests::r3_close_request_closes_directly_without_stop_confirm
@@ -61,16 +67,19 @@ test tests::search_matches_case_insensitive_ranges
 test tests::snapshot_does_not_interrupt_scrolled_view
 test tests::split_session_changes_are_marked_only_for_split_region
 test tests::ssh_overflow_is_visible_without_log_subscription
+test tests::ssh_sync_switch_clears_old_drop_ledger_and_overflow_note
 test tests::stop_menu_requires_permission_exclusive_known_occupancy
 test tests::stop_success_auto_closes_without_p12
 test tests::stop_timeout_stays_in_window_with_retry_and_close
 test tests::stop_with_impact_shows_compact_p6_once_then_stops
 test tests::stop_without_impact_executes_directly_without_p6
+test tests::subscription_none_clears_control_drop_ui_state
 test tests::terminal_replay_recording_loads_and_draws_one_line
 test tests::ui_drop_map_clears_on_subscription_generation_and_unsubscribe
 test vt::tests::alternate_screen_cursor_and_application_mode_survive_snapshot
 test vt::tests::blank_snapshot_has_rows_cols_generation_and_unique_revision
 test vt::tests::duplicate_serial_raw_page_is_not_parsed_twice
+test vt::tests::large_snapshot_build_does_not_block_send_bytes_or_take_outcomes
 test vt::tests::large_surface_snapshot_is_built_off_lock_so_poll_stays_bounded
 test vt::tests::parses_chunked_bytes_off_ui_thread_and_publishes_styled_runs
 test vt::tests::reset_during_background_parse_never_republishes_old_generation
@@ -82,6 +91,6 @@ test vt::tests::ui_poll_and_enqueue_never_wait_for_background_parse_and_queue_re
 cmd: cargo build --offline --target-dir D:\rune-target
 exit: 0
 warning: `rune-skylight-prototype` (bin "rune-skylight-prototype") generated 47 warnings (run `cargo fix --bin "rune-skylight-prototype" -p rune-skylight-prototype` to apply 6 suggestions)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 24.32s
-# 说明：app crate 告警 47 条（返工前 52 条），均为既有旧代码未使用项；无 P1/返工新增 dead_code/unused 告警
-# （vt.rs/event_hub.rs/serial_tools/serial::resize/LogEmitter/dirty_bits/region_rev 相关 P1 告警已随清理消失）。
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 19.84s
+# 说明：app crate 告警 47 条（与 r1 返工持平，不高于 47）；均为既有旧路径未使用项；
+# 无 P1/r2 新增 dead_code/unused 告警（新增测试钩子 snapshot_build_delay 仅在 cfg(test) 使用）。

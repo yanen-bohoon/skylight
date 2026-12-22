@@ -3486,7 +3486,7 @@ mod tests {
         assert_eq!(s.serial.busy_since, 2.0);
         let mut retried_raw = false;
         while let Ok(command) = command_rx.try_recv() {
-            if let host_source::HostCommand::Serial(id, serial::Op::Raw(offset)) = command {
+            if let host_source::HostCommand::Serial(id, serial::Op::Raw { offset, .. }) = command {
                 assert_eq!(id, "A");
                 assert_eq!(offset, 0);
                 retried_raw = true;
@@ -3654,5 +3654,180 @@ mod tests {
             s.perf.arrival_rate_per_s
         );
         assert_eq!(s.perf.last_pressure, event_hub::Pressure::Low);
+    }
+
+    #[test]
+    fn ssh_sync_switch_clears_old_drop_ledger_and_overflow_note() {
+        let mut s = host_state();
+        s.host_running = true;
+        let (command_tx, _command_rx) = std::sync::mpsc::sync_channel(64);
+        s.host_cmd = Some(command_tx);
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![host_si("A", "ssh"), host_si("B", "serial")]),
+        );
+        s.host_selected = Some("A".into());
+        let hub = attach_hub(&mut s);
+        assert_eq!(s.ssh.id.as_deref(), Some("A"));
+        let first_generation = s.ssh.generation;
+        let overflow = event_hub::SESSION_QUEUE_MAX_EVENTS as u64 + 4;
+        for generation in 0..overflow {
+            hub.publish(hub_append(
+                "A",
+                generation + 1,
+                std::iter::once(generation + 1),
+            ));
+        }
+        let mut tx = rune::Tx::default();
+        poll(&mut s, 2.0, &mut tx);
+        assert_eq!(s.host_queue_drops["A"].dropped_events, 4);
+        assert!(s.ssh.note.contains("终端队列溢出 4 事件"), "note={}", s.ssh.note);
+        assert!(hub.depth().session_events > 0, "旧 SSH 会话仍有积压队列");
+
+        // 切走：清掉旧 SSH 会话队列/账本/note。
+        s.host_selected = Some("B".into());
+        poll(&mut s, 2.1, &mut tx);
+        assert!(s.ssh.id.is_none());
+        assert!(!s.host_queue_drops.contains_key("A"));
+        assert!(s.ssh.note.is_empty(), "切走后旧溢出 note 必须清掉: {}", s.ssh.note);
+        assert_eq!(hub.depth().session_events, 0, "EventHub 旧 SSH 会话队列应清空");
+
+        // 离开期间同 id 又积累了旧账本/队列；切回同一 id 的新代次也不得重现旧 note。
+        hub.publish(hub_append("A", 99, std::iter::once(99)));
+        s.host_queue_drops.insert(
+            "A".into(),
+            event_hub::QueueDrops {
+                dropped_events: 4,
+                dropped_lines: 4,
+            },
+        );
+        s.host_selected = Some("A".into());
+        poll(&mut s, 2.2, &mut tx);
+        assert_eq!(s.ssh.id.as_deref(), Some("A"));
+        assert!(s.ssh.generation > first_generation);
+        assert!(!s.host_queue_drops.contains_key("A"));
+        assert_eq!(hub.depth().session_events, 0);
+        assert!(s.ssh.note.is_empty(), "切回新代次不得显示旧溢出 note: {}", s.ssh.note);
+    }
+
+    #[test]
+    fn projects_created_refreshes_and_failure_keeps_dialog_error() {
+        let mut s = host_state();
+        s.host_running = true;
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
+        s.host_cmd = Some(command_tx);
+        let _hub = attach_hub(&mut s);
+        while command_rx.try_recv().is_ok() {}
+
+        let project = host_source::ProjectInfo {
+            key: "p1".into(),
+            name: "P1".into(),
+            folders: vec!["D:\\work".into()],
+        };
+        s.project_dialog.open_new();
+        s.project_dialog.submitting = true;
+        s.project_dialog.last_request = 1;
+        s.pending_dirty = 0;
+        host_adapter::apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectCreated {
+                request_id: 1,
+                outcome: Ok(project.clone()),
+            },
+        );
+        assert!(!s.project_dialog.open, "创建成功关闭对话框");
+        assert!(!s.project_dialog.submitting);
+        assert_eq!(s.host_projects, vec![project.clone()]);
+        assert!(s.host_projects_requested, "创建成功后保持/置位刷新 latch");
+        assert_ne!(s.pending_dirty, 0);
+        let refresh_id = match command_rx.try_recv().expect("创建成功后请求 ProjectsList") {
+            host_source::HostCommand::ProjectsList { request_id } => request_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(refresh_id, s.projects_seq);
+        let mut tx = rune::Tx::default();
+        poll(&mut s, 1.2, &mut tx);
+        assert!(command_rx.try_recv().is_err(), "刷新 latch 保持，不得形成回环");
+
+        // 失败路径：请求号匹配时显示对话框错误并结束 submitting。
+        s.project_dialog.open_new();
+        s.project_dialog.submitting = true;
+        s.project_dialog.last_request = 7;
+        s.pending_dirty = 0;
+        let failure = host_source::RpcFailure {
+            code: "project/duplicate".into(),
+            message: "项目名称已存在".into(),
+            status: Some(409),
+            transport: false,
+        };
+        host_adapter::apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectCreated {
+                request_id: 7,
+                outcome: Err(failure.clone()),
+            },
+        );
+        assert!(s.project_dialog.open);
+        assert!(!s.project_dialog.submitting);
+        assert_eq!(
+            s.project_dialog.error.as_deref(),
+            Some("项目名称已存在")
+        );
+        assert_ne!(s.pending_dirty, 0);
+
+        // 旧请求号的迟到失败不得覆盖当前对话框错误/状态。
+        s.project_dialog.submitting = true;
+        s.project_dialog.error = Some("当前错误".into());
+        host_adapter::apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectCreated {
+                request_id: 6,
+                outcome: Err(failure),
+            },
+        );
+        assert!(s.project_dialog.submitting);
+        assert_eq!(s.project_dialog.error.as_deref(), Some("当前错误"));
+    }
+
+    #[test]
+    fn subscription_none_clears_control_drop_ui_state() {
+        let mut s = host_state();
+        s.host_running = true;
+        assume_host_sessions(&mut s);
+        s.host_control_drops = event_hub::QueueDrops {
+            dropped_events: 2,
+            dropped_lines: 3,
+        };
+        s.serial.note = "控制队列溢出 2 事件/3 行".into();
+        s.host_queue_drops.insert(
+            "A".into(),
+            event_hub::QueueDrops {
+                dropped_events: 1,
+                dropped_lines: 1,
+            },
+        );
+        host_adapter::apply_host_event(
+            &mut s,
+            host_source::HostEvent::Subscription {
+                session_id: None,
+                generation: 9,
+            },
+        );
+        assert_eq!(s.host_control_drops, event_hub::QueueDrops::default());
+        assert!(!s.serial.note.contains("控制队列溢出"), "note={}", s.serial.note);
+        assert!(s.host_queue_drops.is_empty());
+        let banner = display::host_stream_banner_state(&s)
+            .map(|(text, _)| text)
+            .unwrap_or_default();
+        assert!(!banner.contains("控制队列溢出"), "banner={banner}");
+    }
+
+    fn assume_host_sessions(s: &mut State) {
+        if s.host_sessions.is_empty() {
+            apply_host_event(
+                s,
+                host_source::HostEvent::Sessions(vec![host_si("A", "serial")]),
+            );
+        }
     }
 }

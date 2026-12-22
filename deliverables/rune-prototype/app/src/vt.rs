@@ -261,6 +261,8 @@ struct VtShared {
     busy: bool,
     #[cfg(test)]
     parse_delay_ms: u64,
+    #[cfg(test)]
+    snapshot_build_delay_ms: u64,
 }
 
 /// 每个终端面板一个后台解析线程（懒启动、Drop 时停止）。
@@ -319,6 +321,8 @@ impl VtWorker {
                 busy: false,
                 #[cfg(test)]
                 parse_delay_ms: 0,
+                #[cfg(test)]
+                snapshot_build_delay_ms: 0,
             }),
             Condvar::new(),
         ));
@@ -470,6 +474,15 @@ impl VtWorker {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_snapshot_build_delay_for_test(&self, delay_ms: u64) {
+        let Some(shared) = self.shared.as_ref() else { return };
+        let (lock, _) = &**shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_build_delay_ms = delay_ms;
+    }
+
+    #[cfg(test)]
     pub(crate) fn wait_busy_for_test(&self, timeout: std::time::Duration) -> bool {
         let Some(shared) = self.shared.as_ref() else { return false };
         let (lock, cv) = &**shared;
@@ -528,6 +541,8 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
         }
         #[cfg(test)]
         let parse_delay_ms = inner.parse_delay_ms;
+        #[cfg(test)]
+        let snapshot_build_delay_ms = inner.snapshot_build_delay_ms;
         #[cfg(test)]
         {
             inner.busy = true;
@@ -617,7 +632,14 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
                 }
             }
         }
-        let snapshot = changed.then(|| Arc::new(snapshot_from_screen(parser.screen(), current_generation)));
+        let snapshot = changed.then(|| {
+            // 测试钩子：模拟大尺寸快照构建耗时（仍在锁外构建，不持有 UI 所需互斥锁）。
+            #[cfg(test)]
+            if snapshot_build_delay_ms > 0 {
+                thread::sleep(std::time::Duration::from_millis(snapshot_build_delay_ms));
+            }
+            Arc::new(snapshot_from_screen(parser.screen(), current_generation))
+        });
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         if inner.shutdown {
             return;
@@ -987,6 +1009,37 @@ mod tests {
         let snapshot = worker.take_new_snapshot(0, 1).expect("large snapshot");
         assert_eq!((snapshot.rows, snapshot.cols), (400, 1000));
         assert_eq!(snapshot.contents(), "head");
+    }
+
+    #[test]
+    fn large_snapshot_build_does_not_block_send_bytes_or_take_outcomes() {
+        let mut worker = VtWorker::default();
+        worker.ensure_started(None);
+        worker.reset(1, 24, 80);
+        worker.wait_idle_for_test();
+        let baseline = worker.take_new_snapshot(0, 1).expect("baseline");
+        worker.set_snapshot_build_delay_for_test(120);
+        assert!(worker.screen_snapshot(1, 400, 1000, b"head".to_vec()));
+        assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
+
+        // 大表面快照构建期间（锁外），UI 的 send_bytes / take_outcomes / take_new_snapshot
+        // 都必须立即返回且不丢状态。
+        let started = Instant::now();
+        assert!(worker
+            .take_new_snapshot(baseline.revision, 1)
+            .is_none());
+        assert!(worker.take_outcomes().is_empty());
+        assert!(worker.send_bytes(1, b"tail".to_vec()));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "大快照构建期间 UI 投递/取结果被阻塞: {:?}",
+            started.elapsed()
+        );
+        worker.set_snapshot_build_delay_for_test(0);
+        worker.wait_idle_for_test();
+        let snapshot = worker.take_new_snapshot(0, 1).expect("large snapshot");
+        assert_eq!((snapshot.rows, snapshot.cols), (400, 1000));
+        assert_eq!(snapshot.contents(), "headtail");
     }
 
     #[test]

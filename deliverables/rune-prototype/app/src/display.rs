@@ -3857,6 +3857,25 @@ fn serial_vt_pane(s: &State, t: &tokens::Tokens) -> El {
     for r in 0..rows {
         pane = pane.child(vt_row(screen, r, t));
     }
+    // P1/R-F2：串口 VT 状态/错误（超时、解析失败、队列满、控制队列溢出）接入现有终端
+    // 提示行样式；错误沿用 danger，普通 note 沿用既有 text2。直接展示现有 note/error 文案。
+    let note = if !s.serial.note.is_empty() {
+        s.serial.note.clone()
+    } else {
+        s.host_action_error.clone().unwrap_or_default()
+    };
+    if !note.is_empty() {
+        let error = ["失败", "超时", "溢出", "队列满", "不可用", "越界", "丢失"]
+            .iter()
+            .any(|marker| note.contains(marker));
+        pane = pane.child(
+            text(note)
+                .key("serial-vt-note")
+                .font(tokens::UI_12)
+                .color(if error { t.danger } else { t.text2 })
+                .max_lines(1),
+        );
+    }
     pane
 }
 
@@ -3874,6 +3893,8 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
                 screen.alternate_screen,
                 crate::theme::is_dark(s),
                 s.serial.vt.clone(),
+                s.serial.note.clone(),
+                s.host_action_error.clone(),
             ),
             || serial_vt_pane(s, t),
         );

@@ -777,7 +777,7 @@ fn run_commands(
                     Op::Read => rpc(h,p,t,"serial.read",&format!(r#"{{"sessionId":"{id}","maxLines":32,"maxBytes":8192}}"#)),
                     Op::Snapshot => rpc(h,p,t,"serial.snapshot",&format!(r#"{{"sessionId":"{id}","maxLines":32}}"#)),
                     Op::Wait => rpc(h,p,t,"serial.wait",&format!(r#"{{"sessionId":"{id}","timeoutMs":500}}"#)),
-                    Op::Raw(offset) => rpc(h,p,t,"serial.raw.read",&format!(r#"{{"sessionId":"{id}","byteOffset":{offset},"maxBytes":32768}}"#)),
+                    Op::Raw { offset, .. } => rpc(h,p,t,"serial.raw.read",&format!(r#"{{"sessionId":"{id}","byteOffset":{offset},"maxBytes":32768}}"#)),
                 }
             });
             if matches!(op,Op::Open(_) | Op::OpenJson(_)) && result.is_ok() {
