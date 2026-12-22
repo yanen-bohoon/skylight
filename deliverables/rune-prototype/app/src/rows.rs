@@ -262,35 +262,87 @@ pub(crate) fn build_spans(content: &RowContent, t: &crate::tokens::Tokens) -> Rc
         .into()
 }
 
-/// 固定容量 LRU：哈希表 + 单调 tick；容量满时淘汰最久未用项。
+/// 固定容量 O(1) LRU：哈希表索引 + 侵入式双向链表；容量满时淘汰表尾最久未用项。
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 struct LruMap<K, V> {
     capacity: usize,
-    tick: u64,
-    map: HashMap<K, (V, u64)>,
+    map: HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
 }
 
 impl<K: Eq + Hash + Clone, V> LruMap<K, V> {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            tick: 0,
             map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            len: 0,
         }
     }
 
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("live LRU node");
+            (node.prev, node.next)
+        };
+        if let Some(prev) = prev {
+            self.nodes[prev].as_mut().expect("live LRU prev").next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(next) = next {
+            self.nodes[next].as_mut().expect("live LRU next").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(head) = old_head {
+            self.nodes[head].as_mut().expect("live LRU head").prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if self.head != Some(idx) {
+            self.unlink(idx);
+            self.push_front(idx);
+        }
     }
 
     fn get_touch(&mut self, key: &K) -> Option<V>
     where
         V: Clone,
     {
-        let tick = self.next_tick();
-        let (value, at) = self.map.get_mut(key)?;
-        *at = tick;
-        Some(value.clone())
+        let idx = *self.map.get(key)?;
+        let value = self.nodes[idx].as_ref()?.value.clone();
+        self.touch(idx);
+        Some(value)
     }
 
     /// 插入/替换；若淘汰了旧项返回 true。
@@ -298,40 +350,72 @@ impl<K: Eq + Hash + Clone, V> LruMap<K, V> {
         if self.capacity == 0 {
             return false;
         }
-        let tick = self.next_tick();
-        if let Some((slot, at)) = self.map.get_mut(&key) {
-            *slot = value;
-            *at = tick;
+        if let Some(&idx) = self.map.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.value = value;
+            }
+            self.touch(idx);
             return false;
         }
-        let mut evicted = false;
-        if self.map.len() >= self.capacity {
-            let oldest = self
-                .map
-                .iter()
-                .min_by_key(|(_, (_, at))| *at)
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                self.map.remove(&oldest);
-                evicted = true;
-            }
+        let evicted = self.len >= self.capacity;
+        let idx = if evicted {
+            let tail = self.tail.expect("capacity > 0 with full LRU has tail");
+            self.unlink(tail);
+            let old = self.nodes[tail].take().expect("live LRU tail");
+            self.map.remove(&old.key);
+            tail
+        } else {
+            self.free.pop().unwrap_or_else(|| {
+                self.nodes.push(None);
+                self.nodes.len() - 1
+            })
+        };
+        self.nodes[idx] = Some(LruNode {
+            key: key.clone(),
+            value,
+            prev: None,
+            next: None,
+        });
+        self.map.insert(key, idx);
+        self.push_front(idx);
+        if !evicted {
+            self.len += 1;
         }
-        self.map.insert(key, (value, tick));
         evicted
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) -> usize {
-        let before = self.map.len();
-        self.map.retain(|key, _| keep(key));
-        before - self.map.len()
+        let before = self.len;
+        let mut dead = Vec::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let Some(node) = node {
+                if !keep(&node.key) {
+                    dead.push(idx);
+                }
+            }
+        }
+        for idx in dead {
+            self.unlink(idx);
+            if let Some(node) = self.nodes[idx].take() {
+                self.map.remove(&node.key);
+                self.free.push(idx);
+                self.len -= 1;
+            }
+        }
+        before - self.len
     }
 
     fn len(&self) -> usize {
-        self.map.len()
+        self.len
     }
 
     fn clear(&mut self) {
         self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+        self.len = 0;
     }
 }
 
@@ -780,6 +864,45 @@ mod tests {
         assert_eq!(cache.row_len(), 0);
         assert_eq!(cache.content_len(), 0);
         assert_eq!(cache.stats().row_clears, 1);
+    }
+
+    #[test]
+    fn lru_map_refreshes_on_get_and_update_evicts_tail_in_constant_order() {
+        let mut lru = LruMap::new(3);
+        assert!(!lru.insert("a", 1));
+        assert!(!lru.insert("b", 2));
+        assert!(!lru.insert("c", 3));
+        assert_eq!(lru.get_touch(&"a"), Some(1));
+        // 访问 a 后，b 成为最久未用；插入 d 淘汰 b。
+        assert!(lru.insert("d", 4));
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.get_touch(&"b"), None);
+        assert_eq!(lru.get_touch(&"a"), Some(1));
+        assert_eq!(lru.get_touch(&"c"), Some(3));
+        assert_eq!(lru.get_touch(&"d"), Some(4));
+
+        // 替换已有键更新值并移到最新，不淘汰。
+        assert!(!lru.insert("c", 30));
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.get_touch(&"c"), Some(30));
+
+        // retain 删除不保留项并回收槽位；后续插入不增长容量。
+        assert_eq!(lru.retain(|key| *key != "a"), 1);
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.get_touch(&"a"), None);
+        assert!(!lru.insert("e", 5));
+        assert!(lru.insert("f", 6), "满容量插入淘汰最久未用的 d");
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.get_touch(&"d"), None);
+        assert_eq!(lru.get_touch(&"f"), Some(6));
+
+        // 容量 0 不存储；clear 全部释放。
+        let mut empty = LruMap::<&str, i32>::new(0);
+        assert!(!empty.insert("x", 1));
+        assert_eq!(empty.len(), 0);
+        lru.clear();
+        assert_eq!(lru.len(), 0);
+        assert_eq!(lru.get_touch(&"e"), None);
     }
 
     #[test]

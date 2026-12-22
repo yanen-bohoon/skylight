@@ -18,8 +18,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{
-    Align, Color, Cursor, Curve, Cx, Easing, El, GrowthSpec, ScrollSpec, Shadow, Side, Span, TextEdit, col, el,
-    memo, rich, row, text, text_input,
+    Align, Color, Cursor, Curve, Cx, Easing, El, GrowthSpec, OverscrollBehavior, ScrollSpec, Shadow, Side,
+    Span, TextEdit, WheelEvent, col, el, memo, rich, row, text, text_input,
 };
 
 use crate::Scene;
@@ -3423,6 +3423,12 @@ fn split_pane(s: &State, id: &str, t: &tokens::Tokens) -> El {
     )
 }
 
+/// P2 返工 A1：`virtual_rows` 需要 `.scroll()` 视口，但副栏在 Rune 基线中响应滚轮为 no-op。
+/// 在视口根部消耗滚轮，并禁止 overscroll 链式传给外层；保留虚拟行布局但保持基线交互。
+fn split_wheel_noop(_: &mut State, _: WheelEvent, _: &mut rune::Tx) -> bool {
+    true
+}
+
 fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
     // R2 34：旧版 .dsl-pane.dsl-pane-secondary-split（accent 45% 混色边框）；
     // 旧版没有分栏头/脚信息条（Rune 新增的 34px 头 + 24px 脚已删）。
@@ -3440,7 +3446,10 @@ fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
         .px(10.0)
         .pt(6.0)
         .gap(2.0)
-        .scroll(ScrollSpec { stick_bottom: false });
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_wheel(split_wheel_noop)
+        .overscroll_behavior(OverscrollBehavior::None)
+        .scroll_drag_pointer_kinds(std::iter::empty::<rune::PointerKind>());
     if line_count == 0 {
         log = log.child(
             text(split_empty_label(
@@ -4547,7 +4556,7 @@ fn log_viewport_inner(
                     let key = main_content_key(line, false, s.parse_on, s.log_wrap_cols);
                     cached_content(s, line, key).row_height
                 })
-                .virtual_row_heights_version((parse_on, hex_view, wrap_cols))
+                .virtual_row_heights_version((parse_on, hex_view, wrap_cols, key_revision))
                 .virtual_rows_append_only()
                 .virtual_rows_version(key_revision)
                 .virtual_overscan(0.5, 0.25)
@@ -8807,6 +8816,7 @@ mod r5_tests {
 mod p2_tests {
     use super::*;
     use crate::vt::snapshot_for_test;
+    use std::collections::VecDeque;
 
     fn main_spec(
         line: &LogLine,
@@ -9005,6 +9015,176 @@ mod p2_tests {
         assert_eq!(stats.theme_clears, 1);
         assert_eq!(stats.main_row_misses, 5);
         assert_eq!(stats.content_misses, 2, "主题切换不重建行内容");
+    }
+
+    fn split_wheel_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        col()
+            .key("split-wheel-root")
+            .w_full()
+            .h_full()
+            .child(split_pane(s, "B", &tokens::dark()))
+    }
+
+    fn visible_split_keys(rt: &rune::Runtime<State>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.visible[3] > 0.0)
+            .filter_map(|e| e.key)
+            .filter(|key| key.starts_with("split-line-B-"))
+            .collect()
+    }
+
+    #[test]
+    fn split_wheel_is_consumed_and_keeps_visible_rows_unchanged() {
+        let mut s = crate::State::default();
+        s.appearance_choice = crate::theme::MODE_DARK;
+        s.dark = true;
+        let lines: VecDeque<LogLine> = (0..200u64)
+            .map(|i| LogLine::new(i + 1, format!("split row {i}")))
+            .collect();
+        s.host_buffers.insert(
+            "B".to_string(),
+            SessionBuffer {
+                lines,
+                next_seq: 201,
+                lines_revision: 2,
+                ..Default::default()
+            },
+        );
+        // 处理器直接消耗滚轮。
+        assert!(split_wheel_noop(
+            &mut s,
+            WheelEvent::new(0.0, -360.0),
+            &mut rune::Tx::default()
+        ));
+        let mut rt = rune::Runtime::new(
+            s,
+            split_wheel_view,
+            (500.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let before = visible_split_keys(&rt);
+        assert!(!before.is_empty(), "副栏虚拟行应在视口内可见");
+        assert_eq!(before.first().map(String::as_str), Some("split-line-B-80"));
+        assert!(
+            before.iter().all(|key| {
+                key.strip_prefix("split-line-B-")
+                    .and_then(|idx| idx.parse::<usize>().ok())
+                    .is_some_and(|idx| idx >= 80)
+            }),
+            "只显示最新 120 行窗口"
+        );
+        let before_rects: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("split-line-B-80"))
+            .map(|e| e.rect)
+            .collect();
+        assert!(!before_rects.is_empty());
+
+        // 两次 -360 滚轮并推进 60 帧：Rune 基线副栏不滚动，可见范围与位置不变。
+        rt.wheel_event(WheelEvent::new(0.0, -360.0).at(250.0, 200.0));
+        rt.frame(1.0 / 60.0);
+        rt.wheel_event(WheelEvent::new(0.0, -360.0).at(250.0, 200.0));
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after = visible_split_keys(&rt);
+        assert_eq!(after, before, "副栏可见行保持 80.. 窗口起点不变");
+        let after_rects: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("split-line-B-80"))
+            .map(|e| e.rect)
+            .collect();
+        assert_eq!(after_rects, before_rects, "副栏行位置不随滚轮移动");
+        // 无可见/可拖拽新滚动条元素。
+        let scrollbars: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.visible[3] > 0.0 && e.role.contains("scrollbar"))
+            .filter_map(|e| e.key)
+            .collect();
+        assert!(scrollbars.is_empty(), "副栏不出现可见滚动条: {scrollbars:?}");
+    }
+
+    fn log_heights_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        col()
+            .key("log-heights-root")
+            .w_full()
+            .h_full()
+            .child(log_viewport(s, &tokens::dark()))
+    }
+
+    fn element_rect(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect
+    }
+
+    #[test]
+    fn row_heights_version_includes_log_key_revision_for_same_length_reset() {
+        let mut s = crate::State::default();
+        s.appearance_choice = crate::theme::MODE_DARK;
+        s.dark = true;
+        s.parse_on = true;
+        s.hex_view = false;
+        s.log_wrap_cols = 10;
+        s.pin_bottom = false;
+        s.log_revision = 1;
+        s.log_key_revision = 0;
+        let long = "0123456789".repeat(10);
+        let long_height = crate::log_model::log_row_height(&long, 10);
+        let short_height = crate::log_model::log_row_height("short", 10);
+        assert!(long_height > short_height);
+        let count = 50u64;
+        s.lines = (1..=count)
+            .map(|seq| LogLine::new(seq, "short".to_string()))
+            .collect();
+        let mut rt = rune::Runtime::new(
+            s,
+            log_heights_view,
+            (500.0, 300.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let rows_before = element_rect(&rt, "log-rows");
+        assert!(
+            (rows_before[3] - count as f32 * short_height).abs() < 0.5,
+            "初始总高度 {} vs {}",
+            rows_before[3],
+            count as f32 * short_height
+        );
+
+        // 同长度重置：50 条行身份/文本替换但 seq 不变（key 仍为 log-1..log-50），
+        // 仅末尾离屏行变长且 wrap_cols>0；log_key_revision 推进必须触发高度全量重算。
+        rt.update(|s, _| {
+            s.lines = (1..=count)
+                .map(|seq| {
+                    let text = if seq == count {
+                        "0123456789".repeat(10)
+                    } else {
+                        "short".to_string()
+                    };
+                    LogLine::new(seq, text)
+                })
+                .collect();
+            s.log_revision = s.log_revision.wrapping_add(1);
+            s.log_key_revision = s.log_key_revision.wrapping_add(1);
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let rows_after = element_rect(&rt, "log-rows");
+        let expected = (count - 1) as f32 * short_height + long_height;
+        assert!(
+            (rows_after[3] - expected).abs() < 0.5,
+            "离屏行改高后总高度应重算为 {expected}，实际 {}",
+            rows_after[3]
+        );
     }
 
     #[test]
