@@ -36,7 +36,7 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
             // 窗口可能在启动期间关闭：install 返回 false 时它会关掉刚拉起的 Host，
             // 这里不能再起数据面线程（否则会连一个正在退出的 Host）。
             if control.install(session) {
-                host_source::spawn_resolved(discovery.url, discovery.token, tx, waker, cmd_rx);
+                host_source::spawn_resolved(discovery.url, discovery.token, discovery.pid, tx, waker, cmd_rx);
             }
         }
         Err(error) => {

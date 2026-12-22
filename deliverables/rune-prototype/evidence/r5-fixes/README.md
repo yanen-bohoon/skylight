@@ -253,6 +253,9 @@ tests 37 / pass 37 / fail 0
   `Probe::Attached(HostSession { owned: false, .. })`，不会进入 `spawn_host()`；
   只有无 hello 且锁主人已死（L2）才拉起 Host。`owned=false` 时关窗不关闭 Host
   （`host_lifecycle.rs:570`）。
+- Rune 作为壳的注册：`host_adapter.rs:39` 把 `discovery.pid` 传给 `spawn_resolved`；
+  `host_source.rs:999` 的 `/events` 查询串带 `client=shell&shellPid=<host pid>&window=open`，
+  Host 据此把 `host.status.host.shell.attached` 置真并在 `host.window.show` 时跳过重复拉起。
 
 ### 10.2 `明窗.exe` 内嵌图标（PE RT_GROUP_ICON / RT_ICON）
 

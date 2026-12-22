@@ -423,12 +423,13 @@ pub fn spawn(
 pub(crate) fn spawn_resolved(
     url: String,
     token: String,
+    pid: u32,
     tx: SyncSender<HostEvent>,
     waker: Waker,
     commands: Receiver<HostCommand>,
 ) {
     spawn_with_commands(
-        DiscoverySource::Fixed(Discovery { url, token }),
+        DiscoverySource::Fixed(Discovery { url, token, pid }),
         tx,
         waker,
         Some(commands),
@@ -996,7 +997,13 @@ fn run(
         }
         // /events：首帧 sessions.reset；之后任何 session/host 事件都重新拉一次快照并核对订阅。
         loop {
-            let path = format!("/events?token={}", percent(&discovered.token));
+            // R5 后续：旧壳注册为 `client=shell&shellPid=<host pid>&window=open`，Host 据此
+            // 报 host.status.shell.attached=true 并在 host.window.show 时跳过重复拉起。
+            let path = format!(
+                "/events?client=shell&shellPid={}&window=open&token={}",
+                discovered.pid,
+                percent(&discovered.token)
+            );
             let mut stream = match ws_connect(&host, port, &path) {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -1641,6 +1648,8 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
 struct Discovery {
     url: String,
     token: String,
+    /// Host 进程 pid（旧壳 `/events` 的 `shellPid` 报的是主机 pid，见 shell/main.mjs:195）。
+    pid: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -1834,7 +1843,7 @@ fn read_discovery(path: &Path, home: &Path, marker: &IsolationMarker) -> Result<
         return Err("discovery 不在 SKYLIGHT_HOME/skylight 下".to_string());
     }
     let _ = split_url(&url)?;
-    Ok(Discovery { url, token })
+    Ok(Discovery { url, token, pid: pid.min(u32::MAX as u64) as u32 })
 }
 
 fn load_discovery(explicit: Option<&str>, home: &Path, instance: &str) -> Result<Discovery, String> {
