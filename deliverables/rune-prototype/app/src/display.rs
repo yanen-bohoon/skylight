@@ -572,7 +572,7 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
         SshProfile => (
             "ssh-profile",
             240.0,
-            profile_items(s, "新建档案"),
+            profile_items(s, "新建托管密钥"),
             s.ssh.profile.text.clone(),
         ),
         SendEnding => (
@@ -6857,7 +6857,7 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
                 .w_full()
                 .items_center()
                 .gap(6.0)
-                .child(text("SSH 登录").font(tokens::UI_13_MED).color(t.text1))
+                .child(text("SSH 远程登录").font(tokens::UI_13_MED).color(t.text1))
                 .child(el().grow(1.0))
                 .child(
                     el().key("ssh-cancel-top")
@@ -6895,13 +6895,13 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
             dropdown_trigger(
                 crate::DropdownId::SshProfile,
                 "ssh-profile",
-                if p.profile.text.is_empty() { "新建档案".to_string() } else { p.profile.text.clone() },
+                if p.profile.text.is_empty() { "新建托管密钥".to_string() } else { p.profile.text.clone() },
                 t,
             ),
             t,
         ))
         .child(field(
-            "名称",
+            "会话名称",
             input_control(&p.name, tokens::UI_12_TNUM, t)
                 .key("ssh-name")
                 .grow(1.0)
@@ -6939,7 +6939,7 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
         ));
     if p.auth_mode != 2 {
         body = body.child(field(
-            "身份文件",
+            "身份文件（可选）",
             input_control(&p.identity, tokens::UI_12_TNUM, t)
                 .key("ssh-identity")
                 .grow(1.0)
@@ -6949,12 +6949,12 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
         ));
     }
     body = body.child(field(
-        if p.auth_mode == 2 { "一次性口令" } else { "密码（可选）" },
+        if p.auth_mode == 2 { "一次性密码（仅用于安装密钥）" } else { "密码（可选）" },
         input_control(&p.password, tokens::UI_12_TNUM, t)
             .key("ssh-password")
             .grow(1.0)
             .secure()
-            .placeholder(if p.auth_mode == 2 { "首次连接需要一次性口令" } else { "服务器密码" }, t.text3)
+            .placeholder(if p.auth_mode == 2 { "首次连接密码" } else { "服务器密码" }, t.text3)
             .on_edit(|s: &mut State| &mut s.ssh.password),
         t,
     ));
