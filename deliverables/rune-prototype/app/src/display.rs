@@ -52,7 +52,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .min_h(0.0)
                 // R1 item 3：`.sh-main` 铺侧栏底色，内容区左上 16px 圆角缺口露出侧栏色。
                 .fill(t.sidebar)
-                .child(sidebar(s, &t))
+                .child(sidebar(s, &t, cx.window_size().1))
                 .child(content(s, &t)),
         );
     // R1 F2：旧版 z token（tokens.mjs:154-158）menu20 < hovercard25 < context-menu28 < dialog30
@@ -149,7 +149,9 @@ fn dsl_field(label: &'static str, control: El, t: &tokens::Tokens) -> El {
         .child(control.grow(1.0))
 }
 
-/// 旧 `.dsl-select` 的收起态：当前值 + 两条 4px 箭头（右侧 11px 内边距，29px 高里垂直居中）。
+/// 旧 `.dsl-select` 的收起态：padding-left 8 / padding-right 24（旧 padding-right:24px），
+/// 文本区右界留到 24px，8px 箭头贴右 7px（旧两枚 4×4 三角占 15..7 from right）。
+/// 旧 `.dsl-select:hover` 不改背景（只保持 border-color），所以没有 hover_fill。
 fn dropdown_trigger(
     id: crate::DropdownId,
     key: &'static str,
@@ -161,13 +163,12 @@ fn dropdown_trigger(
         .h(DSL_CONTROL_H)
         .grow(1.0)
         .pl(8.0)
-        .pr(11.0)
+        .pr(7.0)
         .radius(8.0)
         .fill(t.bg3)
         .border(0.5, t.border4)
         .items_center()
         .justify_between()
-        .hover_fill(t.bg4)
         .focusable(true)
         .role("button")
         .label(value.clone())
@@ -179,6 +180,7 @@ fn dropdown_trigger(
                 .font(tokens::UI_12_TNUM)
                 .color(t.text1)
                 .grow(1.0)
+                .pr(9.0)
                 .max_lines(1)
                 .truncate()
                 .align_y(Align::Center),
@@ -243,6 +245,7 @@ fn dropdown_available(s: &State, id: crate::DropdownId) -> bool {
     }
 }
 
+/// 旧新建会话卡选项标签：`path · name`（name 缺省回落 path）。
 fn port_display_label(port: &host_source::PortInfo) -> String {
     if port.name.is_empty() || port.name == port.path {
         port.path.clone()
@@ -251,18 +254,34 @@ fn port_display_label(port: &host_source::PortInfo) -> String {
     }
 }
 
-fn selected_port_label(s: &State) -> String {
+/// 旧 480 模态选项标签：`path · manufacturer || name`（manufacturer 优先）。
+fn port_modal_display_label(port: &host_source::PortInfo) -> String {
+    let detail = if !port.manufacturer.is_empty() { &port.manufacturer } else { &port.name };
+    if detail.is_empty() || detail == &port.path {
+        port.path.clone()
+    } else {
+        format!("{} · {}", port.path, detail)
+    }
+}
+
+/// 侧栏卡空项恒为「选择检测到的 COM 口」；480 模态空项按 ports 是否为空
+/// 显示「（没有检测到串口）」/「请选择端口」（旧 new-session.js:888-896）。
+fn port_placeholder(s: &State, modal: bool) -> &'static str {
+    if modal {
+        if s.ports.is_empty() { "（没有检测到串口）" } else { "请选择端口" }
+    } else {
+        "选择检测到的 COM 口"
+    }
+}
+
+fn selected_port_label(s: &State, modal: bool) -> String {
     if let Some(port) = s.ports.iter().find(|port| port.path == s.new_session_port) {
-        return port_display_label(port);
+        return if modal { port_modal_display_label(port) } else { port_display_label(port) };
     }
     if !s.new_session_port.is_empty() {
         return s.new_session_port.clone();
     }
-    if s.ports.is_empty() {
-        "（没有检测到串口）".to_string()
-    } else {
-        "选择检测到的 COM 口".to_string()
-    }
+    port_placeholder(s, modal).to_string()
 }
 
 fn project_label(s: &State) -> String {
@@ -281,30 +300,43 @@ fn ssh_project_label(s: &State) -> String {
     }
 }
 
+/// 旧 `#newSessionProjects`：会话项目 + 当前选择，排除空/未分类，按 localeCompare 排序。
 fn project_items(s: &State) -> Vec<DropdownItem> {
     let mut items = vec![item("", "不分组（默认）")];
-    let mut seen: Vec<String> = Vec::new();
+    let mut projects: Vec<String> = Vec::new();
     for session in &s.host_sessions {
         let project = session.project.trim();
-        if project.is_empty() || project == "未分类" || seen.iter().any(|value| value == project) {
+        if project.is_empty() || project == "未分类" || projects.iter().any(|value| value == project) {
             continue;
         }
-        seen.push(project.to_string());
-        items.push(item(project, project));
+        projects.push(project.to_string());
+    }
+    let current = s.new_session_project.trim();
+    if !current.is_empty()
+        && current != "未分类"
+        && !projects.iter().any(|value| value == current)
+    {
+        projects.push(current.to_string());
+    }
+    projects.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    for project in projects {
+        items.push(item(project.clone(), project));
     }
     items
 }
 
-fn port_items(s: &State, disable_in_use: bool) -> Vec<DropdownItem> {
-    let mut items = vec![item(
-        "",
-        if s.ports.is_empty() { "（没有检测到串口）" } else { "选择检测到的 COM 口" },
-    )];
+fn port_items(s: &State, disable_in_use: bool, modal: bool) -> Vec<DropdownItem> {
+    let mut items = vec![item("", port_placeholder(s, modal))];
     if !s.new_session_port.is_empty() && !s.ports.iter().any(|port| port.path == s.new_session_port) {
         items.push(item(s.new_session_port.clone(), s.new_session_port.clone()));
     }
     for port in &s.ports {
-        let mut entry = item(port.path.clone(), port_display_label(port));
+        let label = if modal { port_modal_display_label(port) } else { port_display_label(port) };
+        let mut entry = item(port.path.clone(), label);
         entry.disabled = disable_in_use && port.in_use;
         items.push(entry);
     }
@@ -419,11 +451,15 @@ fn new_session_profile_label(s: &State) -> String {
     }
 }
 
-fn baud_items() -> Vec<DropdownItem> {
-    [9600u32, 19200, 38400, 57600, 115200, 230400, 460800, 921600]
-        .into_iter()
-        .map(|rate| item(rate.to_string(), rate.to_string()))
-        .collect()
+fn baud_items(current: u32) -> Vec<DropdownItem> {
+    let rates = [9600u32, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
+    let mut items: Vec<DropdownItem> = Vec::new();
+    // 旧 `BAUD_RATES.includes(card.baudRate) ? BAUD_RATES : [card.baudRate, ...BAUD_RATES]`。
+    if !rates.contains(&current) {
+        items.push(item(current.to_string(), current.to_string()));
+    }
+    items.extend(rates.into_iter().map(|rate| item(rate.to_string(), rate.to_string())));
+    items
 }
 
 fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<DropdownItem>, String) {
@@ -462,7 +498,7 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
         NewSessionPort => (
             "new-session-port",
             240.0,
-            port_items(s, false),
+            port_items(s, false, false),
             s.new_session_port.clone(),
         ),
         NewSessionPresence => (
@@ -474,7 +510,7 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
         NewSessionBaud => (
             "new-session-baud",
             160.0,
-            baud_items(),
+            baud_items(s.new_session_baud),
             s.new_session_baud.to_string(),
         ),
         NewSessionModalProject => (
@@ -486,7 +522,7 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
         NewSessionModalPort => (
             "new-session-modal-port",
             280.0,
-            port_items(s, true),
+            port_items(s, true, true),
             s.new_session_port.clone(),
         ),
         NewSessionModalPresence => (
@@ -498,7 +534,7 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
         NewSessionModalBaud => (
             "new-session-modal-baud",
             180.0,
-            baud_items(),
+            baud_items(s.new_session_baud),
             s.new_session_baud.to_string(),
         ),
         NewSessionDataBits => (
@@ -590,6 +626,45 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
     }
 }
 
+/// 旧 `selectNewSessionPort`（serial-log-model.js:3336-3354）：写 path/name/stableId/kind，
+/// 并按 kind 重置 baudRate（native→115200；bridge→settings.defaultBaudRate ?? 115200，
+/// 本原型未持久化该设置所以同样回落 115200）、presencePolicy='strict'、autoReconnect。
+fn select_new_session_port(s: &mut State, port: Option<&host_source::PortInfo>, value: &str) {
+    if let Some(port) = port {
+        s.new_session_port = port.path.clone();
+        s.new_session_port_name = if port.name.is_empty() { port.path.clone() } else { port.name.clone() };
+        s.new_session_port_stable = if port.stable_id.is_empty() {
+            port.path.clone()
+        } else {
+            port.stable_id.clone()
+        };
+        s.new_session_port_kind = if port.kind == "native" || port.kind == "bridge" {
+            port.kind.clone()
+        } else {
+            "unknown".into()
+        };
+        s.new_session_stable = TextEdit::new(s.new_session_port_stable.clone());
+        s.new_session_baud = 115200;
+        s.new_session_presence = 0;
+        s.new_session_auto_reconnect = port.kind == "native";
+    } else if value.is_empty() {
+        s.new_session_port.clear();
+        s.new_session_port_name.clear();
+        s.new_session_port_stable.clear();
+        s.new_session_port_kind = "unknown".into();
+        s.new_session_stable = TextEdit::new("");
+        s.new_session_auto_reconnect = false;
+    } else {
+        // 端口目录里暂时没有当前值（例如刚拔掉）：保留手填路径，不伪造 kind/native 重连。
+        s.new_session_port = value.to_string();
+        s.new_session_port_name = value.to_string();
+        s.new_session_port_stable = value.to_string();
+        s.new_session_port_kind = "unknown".into();
+        s.new_session_stable = TextEdit::new(value.to_string());
+        s.new_session_auto_reconnect = false;
+    }
+}
+
 fn apply_dropdown_pick(s: &mut State, id: crate::DropdownId, value: &str) {
     use crate::DropdownId::*;
     match id {
@@ -601,23 +676,8 @@ fn apply_dropdown_pick(s: &mut State, id: crate::DropdownId, value: &str) {
             s.new_session_project = value.to_string();
         }
         NewSessionPort | NewSessionModalPort => {
-            if value.is_empty() {
-                s.new_session_port.clear();
-                s.new_session_port_stable.clear();
-                s.new_session_stable = TextEdit::new("");
-            } else if let Some(port) = s.ports.iter().find(|port| port.path == value) {
-                s.new_session_port = port.path.clone();
-                s.new_session_port_stable = if port.stable_id.is_empty() {
-                    port.path.clone()
-                } else {
-                    port.stable_id.clone()
-                };
-                s.new_session_stable = TextEdit::new(s.new_session_port_stable.clone());
-            } else {
-                s.new_session_port = value.to_string();
-                s.new_session_port_stable = value.to_string();
-                s.new_session_stable = TextEdit::new(value.to_string());
-            }
+            let port = s.ports.iter().find(|port| port.path == value).cloned();
+            select_new_session_port(s, port.as_ref(), value);
         }
         NewSessionPresence | NewSessionModalPresence => {
             s.new_session_presence = value.parse().unwrap_or(0).min(1);
@@ -775,7 +835,7 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
         .child(el().key("titlebar-system-inset").w(trailing).h_full())
 }
 
-fn sidebar(s: &State, t: &tokens::Tokens) -> El {
+fn sidebar(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
     let width = if s.sidebar_open { s.sidebar_width } else { 0.0 };
     let mut sb = col()
         .key("sh-sidebar")
@@ -799,8 +859,23 @@ fn sidebar(s: &State, t: &tokens::Tokens) -> El {
         .opacity(if s.sidebar_open { 1.0 } else { 0.0 })
         .child(brand_row(s, t))
         .child(new_session_button(s, t));
-    if s.new_session_open {
-        inner = inner.child(new_session_card(s, t));
+    // 旧 window.html:886/537-539：#sh-sidebar-sheet-slot 位于新建会话按钮与树之间，
+    // 容器 max-height 60% + overflow-y:auto；卡片叠放间距 8（卡自身 mb 8）。
+    if s.new_session_open || s.ssh.form {
+        let mut sheet = col()
+            .key("sh-sidebar-sheet")
+            .w_full()
+            // 顶栏 40 高，侧栏内容高度 = 窗口高 - 40；60% 相对侧栏内容区。
+            .max_h(((win_h - 40.0).max(0.0) * 0.6).max(0.0))
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false });
+        if s.new_session_open {
+            sheet = sheet.child(new_session_card(s, t));
+        }
+        if s.ssh.form {
+            sheet = sheet.child(ssh_form_card(s, t));
+        }
+        inner = inner.child(sheet);
     }
     // R1 item 6：`.sh-sidebar-body` 是树（含树头）的滚动容器，底部一行固定不被挤压。
     let body = col()
@@ -814,9 +889,6 @@ fn sidebar(s: &State, t: &tokens::Tokens) -> El {
         // skeleton 8+8=16、tree_empty 12+8=20），树行 w_full 无 margin 随拖宽伸缩。
         .child(col().w_full().px(8.0).child(tree(s, t)));
     inner = inner.child(body);
-    if s.ssh.form {
-        inner = inner.child(ssh_form_card(s, t));
-    }
     inner = inner.child(sidebar_bottom(s, t));
     // R1 item 5：侧栏右缘 6px 拖宽带。
     inner = inner.child(sidebar_resizer(s, t));
@@ -934,10 +1006,13 @@ fn reset_new_session_draft(s: &mut State) {
     s.new_session_project.clear();
     s.new_session_name = TextEdit::new("");
     s.new_session_port.clear();
+    s.new_session_port_name.clear();
     s.new_session_port_stable.clear();
+    s.new_session_port_kind = "unknown".into();
     s.new_session_stable = TextEdit::new("");
     s.new_session_baud = 115200;
     s.new_session_presence = 0;
+    s.new_session_auto_reconnect = false;
     s.new_session_host = TextEdit::new("");
     s.new_session_user = TextEdit::new("");
     s.new_session_ssh_port = TextEdit::new("22");
@@ -5634,6 +5709,7 @@ fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
                 .pr(10.0)
                 .gap(8.0)
                 .items_center()
+                .hover_fill(t.bg2)
                 .cursor(Cursor::Default)
                 .child(icons::dot(6.0, t.accent))
                 .child(text("新建会话").font(tokens::UI_12_MED).color(t.text1)),
@@ -5665,7 +5741,7 @@ fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
                     .mt(2.0)
                     .child(new_session_action("new-session-cancel", "取消", false, t, |s| {
                         s.new_session_open = false;
-                    })),
+                    }).w_full()),
             );
     } else {
         body = body
@@ -5686,7 +5762,7 @@ fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
             ))
             .child(dsl_field(
                 "端口",
-                dropdown_trigger(crate::DropdownId::NewSessionPort, "new-session-port", selected_port_label(s), t),
+                dropdown_trigger(crate::DropdownId::NewSessionPort, "new-session-port", selected_port_label(s, false), t),
                 t,
             ))
             .child(dsl_field(
@@ -5710,8 +5786,7 @@ fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
                 t,
             ));
         if let Some(error) = &s.new_session_error {
-            // 旧 `.dsl-error`：12px danger，连接失败/校验失败都走这里。
-            body = body.child(text(error.clone()).font(tokens::UI_12_TNUM).color(t.danger));
+            body = body.child(new_session_error_box(error, t));
         }
         body = body.child(
             row()
@@ -5723,31 +5798,58 @@ fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
                 .mt(2.0)
                 .child(new_session_action("new-session-back", "返回", false, t, |s| {
                     s.new_session_stage = 0;
-                }))
+                }).grow(1.0))
                 .child(new_session_action_state(
                     "new-session-create",
-                    if s.new_session_connecting { "连接中…" } else { "创建会话" },
+                    if s.new_session_connecting { "正在连接…" } else { "创建会话" },
                     true,
                     !s.new_session_connecting,
                     t,
                     |s| submit_new_session(s),
-                )),
+                ).grow(1.0)),
         );
     }
     card = card.child(body);
     card
 }
 
+/// 旧 `.dsl-error`：margin 2 0 6; padding 7 8; hairline danger 35% + line; r8;
+/// bg danger-soft(10%)；`<b>title</b>` 12/500 danger + `<span>body</span>` 12 danger +
+/// `<code>code · message</code>` mono 11 muted。
+fn new_session_error_box(error: &crate::SessionError, t: &tokens::Tokens) -> El {
+    let mut box_el = col()
+        .key("new-session-error")
+        .w_full()
+        .mt(2.0)
+        .mb(6.0)
+        .px(8.0)
+        .py(7.0)
+        .radius(8.0)
+        .border(0.5, t.border1.mix(t.danger, 0.35))
+        .fill(t.danger_soft)
+        .child(text(error.title.clone()).font(tokens::UI_12_MED).color(t.danger))
+        .child(text(error.body.clone()).font(tokens::UI_12_TNUM).color(t.danger));
+    if !error.code.is_empty() {
+        box_el = box_el.child(text(error.code.clone()).font(tokens::MONO_11).color(t.text3));
+    }
+    box_el
+}
+
 fn new_session_choice(kind: u8, label: &'static str, t: &tokens::Tokens) -> El {
-    el()
+    // 旧 `.dsl-new-session-choice`：flex-direction: column; align-items: flex-start; gap: 4px;
+    // hover { border-color: primary; background: color-mix(primary 8%, bg1) }。
+    col()
         .key(format!("new-session-choice-{kind}"))
         .grow(1.0)
+        .items_start()
+        .gap(4.0)
         .px(9.0)
         .py(9.0)
         .radius(12.0)
         .fill(t.bg2)
         .border(0.5, t.border2)
-        .hover_fill(t.accent_soft)
+        .hover_fill(t.bg1.mix(t.accent, 0.08))
+        .hover_border(t.accent)
         .focusable(true)
         .role("button")
         .label(label)
@@ -5795,7 +5897,12 @@ fn new_session_action_state(
         .role("button")
         .label(label);
     if enabled {
-        button = button.hover_fill(if primary { t.accent } else { t.bg2 });
+        button = if primary {
+            // 旧 `.dsl-btn.dsl-primary:hover` → accent_hover #5686FE（背景与边框都变）。
+            button.hover_fill(t.accent_hover).hover_border(t.accent_hover)
+        } else {
+            button.hover_fill(t.bg2)
+        };
     } else {
         button = button.disabled(true).opacity(0.6);
     }
@@ -5917,11 +6024,13 @@ fn submit_new_session(s: &mut State) {
         let host = s.new_session_host.text.trim().to_string();
         let user = s.new_session_user.text.trim().to_string();
         let Ok(port) = s.new_session_ssh_port.text.trim().parse::<u16>() else {
-            s.new_session_error = Some("请选择端口".into());
+            s.new_session_error = Some(crate::SessionError::message("请选择端口"));
             return;
         };
         if host.is_empty() || user.is_empty() || port == 0 {
-            s.new_session_error = Some(if host.is_empty() { "主机不能为空" } else { "用户不能为空" }.into());
+            s.new_session_error = Some(crate::SessionError::message(
+                if host.is_empty() { "主机不能为空" } else { "用户不能为空" },
+            ));
             return;
         }
         let name = s.new_session_name.text.trim().to_string();
@@ -5945,7 +6054,7 @@ fn submit_new_session(s: &mut State) {
                     }
                 } else {
                     if s.new_session_password.text.is_empty() {
-                        s.new_session_error = Some("托管密钥需要一次性口令".into());
+                        s.new_session_error = Some(crate::SessionError::message("托管密钥需要一次性口令"));
                         return;
                     }
                     fields.push(r#""managedKey":true"#.to_string());
@@ -5954,7 +6063,7 @@ fn submit_new_session(s: &mut State) {
             }
             1 => {
                 if s.new_session_identity.text.trim().is_empty() {
-                    s.new_session_error = Some("请填写身份文件".into());
+                    s.new_session_error = Some(crate::SessionError::message("请填写身份文件"));
                     return;
                 }
                 fields.push(format!(r#""identityFile":"{}""#, host_source::json_escape(s.new_session_identity.text.trim())));
@@ -5964,7 +6073,7 @@ fn submit_new_session(s: &mut State) {
         let json = format!("{{{}}}", fields.join(","));
         if s.host_mode {
             let Some(tx) = &s.host_cmd else {
-                s.new_session_error = Some("Host 未连接".into());
+                s.new_session_error = Some(crate::SessionError::message("Host 未连接"));
                 return;
             };
             if tx.try_send(host_source::HostCommand::Ssh(String::new(), ssh::Op::Open(ssh::Options(json)))).is_ok() {
@@ -5981,7 +6090,7 @@ fn submit_new_session(s: &mut State) {
                 s.new_session_connecting = true;
                 s.new_session_connect_at = s.now + 15.0;
             } else {
-                s.new_session_error = Some("Host 命令队列已满".into());
+                s.new_session_error = Some(crate::SessionError::message("Host 命令队列已满"));
             }
         } else {
             s.new_session_open = false;
@@ -5991,37 +6100,43 @@ fn submit_new_session(s: &mut State) {
         return;
     }
     let path = s.new_session_port.trim().to_string();
-    if path.is_empty() {
-        s.new_session_error = Some("请选择端口".into());
-        return;
-    }
-    if s.new_session_baud == 0 {
-        s.new_session_error = Some("请选择波特率".into());
-        return;
-    }
     let name = s.new_session_name.text.trim().to_string();
     let policy = if s.new_session_presence == 0 { "strict" } else { "intermittent" };
+    // 旧 submitNewSession 的两条校验（顺序固定）：空 path 且非间歇才报 validation-failed；
+    // 间歇不要求 path，只要求 stableId（device/stable-id-required）。
+    if path.is_empty() && policy != "intermittent" {
+        s.new_session_error = Some(crate::SessionError::validation("COM port path is required"));
+        return;
+    }
+    let stable = if !s.new_session_stable.text.trim().is_empty() {
+        s.new_session_stable.text.trim().to_string()
+    } else if !s.new_session_port_stable.is_empty() {
+        s.new_session_port_stable.clone()
+    } else {
+        path.clone()
+    };
+    if policy == "intermittent" && (stable.is_empty() || stable.chars().count() > 128) {
+        s.new_session_error = Some(crate::SessionError::stable_id());
+        return;
+    }
+    let kind = if s.new_session_port_kind.is_empty() { "unknown" } else { s.new_session_port_kind.as_str() };
+    let auto_reconnect = s.new_session_auto_reconnect || policy == "intermittent";
     let mut fields: Vec<String> = vec![
         format!(r#""path":"{}""#, host_source::json_escape(&path)),
+        format!(r#""kind":"{}""#, host_source::json_escape(kind)),
         format!(r#""baudRate":{}"#, s.new_session_baud),
         format!(r#""presencePolicy":"{policy}""#),
+        format!(r#""autoReconnect":{auto_reconnect}"#),
         format!(r#""dataBits":{}"#, s.new_session_data_bits),
         format!(r#""parity":"{}""#, parity_label(s.new_session_parity)),
         format!(r#""stopBits":{}"#, s.new_session_stop_bits),
         format!(r#""flow":"{}""#, flow_label(s.new_session_flow)),
     ];
-    if policy == "intermittent" {
-        let stable = if !s.new_session_stable.text.trim().is_empty() {
-            s.new_session_stable.text.trim().to_string()
-        } else if s.new_session_port_stable.is_empty() { path.clone() } else { s.new_session_port_stable.clone() };
-        if stable.is_empty() || stable.chars().count() > 128 {
-            s.new_session_error = Some("间歇设备必须填写稳定 ID".into());
-            return;
-        }
+    if !stable.is_empty() {
         fields.push(format!(r#""stableId":"{}""#, host_source::json_escape(&stable)));
-        if s.new_session_absence > 0 {
-            fields.push(format!(r#""absenceTimeoutMs":{}"#, s.new_session_absence));
-        }
+    }
+    if policy == "intermittent" && s.new_session_absence > 0 {
+        fields.push(format!(r#""absenceTimeoutMs":{}"#, s.new_session_absence));
     }
     if s.new_session_rts {
         fields.push(r#""rts":true"#.to_string());
@@ -6038,7 +6153,7 @@ fn submit_new_session(s: &mut State) {
     let json = format!("{{{}}}", fields.join(","));
     if s.host_mode {
         let Some(tx) = &s.host_cmd else {
-            s.new_session_error = Some("Host 未连接".into());
+            s.new_session_error = Some(crate::SessionError::message("Host 未连接"));
             return;
         };
         if tx.try_send(host_source::HostCommand::Serial(String::new(), serial::Op::OpenJson(json))).is_ok() {
@@ -6055,7 +6170,7 @@ fn submit_new_session(s: &mut State) {
             s.new_session_connecting = true;
             s.new_session_connect_at = s.now + 15.0;
         } else {
-            s.new_session_error = Some("Host 命令队列已满".into());
+            s.new_session_error = Some(crate::SessionError::message("Host 命令队列已满"));
         }
     } else {
         s.new_session_open = false;
@@ -6105,7 +6220,7 @@ fn new_session_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
                     .child(dropdown_trigger(
                         crate::DropdownId::NewSessionModalPort,
                         "new-session-modal-port",
-                        selected_port_label(s),
+                        selected_port_label(s, true),
                         t,
                     ))
                     .child(new_session_ports_refresh(t)),
@@ -6249,7 +6364,7 @@ fn new_session_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         t,
     ));
     if let Some(error) = &s.new_session_error {
-        body = body.child(text(error.clone()).font(tokens::UI_12_TNUM).color(t.danger));
+        body = body.child(new_session_error_box(error, t));
     }
     col()
         .key("new-session-modal-overlay")
@@ -6420,14 +6535,8 @@ fn device_row(device: &crate::observe::DeviceView, t: &tokens::Tokens) -> El {
         device_action("连接", t).on_press(move |s: &mut State, _tx: &mut rune::Tx| {
             open_new_session_card(s);
             s.new_session_stage = 1;
-            s.new_session_port = locator.clone();
-            s.new_session_port_stable = s
-                .ports
-                .iter()
-                .find(|port| port.path == locator)
-                .map(|port| if port.stable_id.is_empty() { port.path.clone() } else { port.stable_id.clone() })
-                .unwrap_or_else(|| locator.clone());
-            s.new_session_stable = TextEdit::new(s.new_session_port_stable.clone());
+            let port = s.ports.iter().find(|port| port.path == locator).cloned();
+            select_new_session_port(s, port.as_ref(), &locator);
             s.ports_poll_at = 0.0;
         }),
     );
@@ -6845,7 +6954,7 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
         .key("ssh-form-card")
         .w((s.sidebar_width - 16.0).max(0.0))
         .ml(8.0)
-        .mb(6.0)
+        .mb(8.0)
         .radius(12.0)
         .fill(t.bg1)
         .border(0.5, t.border3)
@@ -7135,7 +7244,8 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
 mod r5_tests {
     use super::*;
 
-    /// R5 §5：Host `ports.list` 的 COM19 进入新建卡/模态的下拉选项，标签是 `path · name`。
+    /// R5 §5：Host `ports.list` 的 COM19 进入新建卡/模态的下拉选项，标签分别是
+    /// `path · name`（卡）和 `path · manufacturer || name`（480 模态）。
     #[test]
     fn port_catalog_projects_com19_into_picker() {
         let mut s = crate::State::default();
@@ -7147,17 +7257,99 @@ mod r5_tests {
             kind: "native".into(),
             in_use: false,
         }];
-        let items = port_items(&s, false);
+        let items = port_items(&s, false, false);
         assert!(
             items.iter().any(|item| item.value == "COM19"
                 && item.label == "COM19 · USB 串行设备 (COM19)"),
             "端口下拉应出现 COM19：{:?}",
             items.iter().map(|item| (&item.value, &item.label)).collect::<Vec<_>>()
         );
+        assert_eq!(items[0].label, "选择检测到的 COM 口");
+        let modal_items = port_items(&s, true, true);
+        assert_eq!(modal_items[0].label, "请选择端口");
+        assert!(modal_items.iter().any(|item| item.value == "COM19" && item.label == "COM19 · Espressif"));
         s.new_session_port = "COM19".into();
         s.new_session_port_stable = "USB\\VID_303A&PID_1001&MI_00\\R5FIXTURE".into();
-        assert_eq!(selected_port_label(&s), "COM19 · USB 串行设备 (COM19)");
+        assert_eq!(selected_port_label(&s, false), "COM19 · USB 串行设备 (COM19)");
+        assert_eq!(selected_port_label(&s, true), "COM19 · Espressif");
         apply_dropdown_pick(&mut s, crate::DropdownId::NewSessionPort, "COM19");
         assert_eq!(s.new_session_port_stable, "USB\\VID_303A&PID_1001&MI_00\\R5FIXTURE");
+        assert_eq!(s.new_session_port_name, "USB 串行设备 (COM19)");
+        assert_eq!(s.new_session_port_kind, "native");
+        assert_eq!(s.new_session_baud, 115200);
+        assert_eq!(s.new_session_presence, 0);
+        assert!(s.new_session_auto_reconnect);
+        s.ports.clear();
+        s.new_session_port.clear();
+        assert_eq!(selected_port_label(&s, false), "选择检测到的 COM 口");
+        assert_eq!(selected_port_label(&s, true), "（没有检测到串口）");
+        let modal_empty = port_items(&s, true, true);
+        assert_eq!(modal_empty[0].label, "（没有检测到串口）");
+        let card_empty = port_items(&s, false, false);
+        assert_eq!(card_empty[0].label, "选择检测到的 COM 口");
+    }
+
+    /// 审计 A9：当前波特率不在 8 个常用档位时前置当前值。
+    #[test]
+    fn baud_items_prepends_current_value() {
+        let items = baud_items(250000);
+        assert_eq!(items.len(), 9);
+        assert_eq!(items[0].value, "250000");
+        assert_eq!(items[1].value, "9600");
+        let items = baud_items(115200);
+        assert_eq!(items.len(), 8);
+        assert_eq!(items[0].value, "9600");
+    }
+
+    /// 审计 A13：项目候选按名称排序，并保留当前选择。
+    #[test]
+    fn project_items_sorted_and_keeps_current() {
+        let mut s = crate::State::default();
+        let session = |id: &str, project: &str| host_source::SessionInfo {
+            id: id.into(),
+            name: String::new(),
+            path: String::new(),
+            baud: 0,
+            project: project.into(),
+            session_type: String::new(),
+            state: String::new(),
+            presence: String::new(),
+            active: false,
+            unread: false,
+            stable_id: String::new(),
+            user: String::new(),
+            host: String::new(),
+            opened_by: String::new(),
+            agent: String::new(),
+            opened_at: 0.0,
+        };
+        s.host_sessions = vec![
+            session("1", "zeta"),
+            session("2", "Alpha"),
+            session("3", "beta"),
+        ];
+        s.new_session_project = "gamma".into();
+        let values: Vec<String> = project_items(&s).into_iter().map(|item| item.value).collect();
+        assert_eq!(values, vec!["", "Alpha", "beta", "gamma", "zeta"]);
+    }
+
+    /// 审计 A7：旧 submitNewSession 的校验顺序与错误文案。
+    #[test]
+    fn new_session_validation_errors_match_old_copy() {
+        let mut s = crate::State::default();
+        s.new_session_error = None;
+        submit_new_session(&mut s);
+        let error = s.new_session_error.clone().expect("空 path 严格在线应报错");
+        assert_eq!(error.title, "连接错误");
+        assert_eq!(error.body, "无法打开会话。");
+        assert_eq!(error.code, "session/validation-failed · COM port path is required");
+
+        s.new_session_error = None;
+        s.new_session_presence = 1;
+        submit_new_session(&mut s);
+        let error = s.new_session_error.clone().expect("间歇缺 stableId 应报错");
+        assert_eq!(error.title, "间歇设备缺少稳定 ID");
+        assert_eq!(error.body, "间歇设备必须绑定稳定的设备标识；请选择带序列号或 PnP ID 的端口。");
+        assert_eq!(error.code, "device/stable-id-required · intermittent presence requires a stableId");
     }
 }

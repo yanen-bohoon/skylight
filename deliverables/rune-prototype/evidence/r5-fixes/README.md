@@ -193,8 +193,9 @@ Live 测试入口：`host_source.rs:3030` `live_ports_list_uses_production_parse
 
 - 旧 `select_control` 点击循环已删除（全文件无 `fn select_control`）。
 - 统一下拉组件：
-  - `display.rs:153` `dropdown_trigger`：29 高、`pl(8) pr(11)`、radius 8、当前值
-    `UI_12_TNUM` 垂直居中、右侧 `select_chevron`。
+  - `display.rs:153` `dropdown_trigger`：29 高、`pl(8) pr(7)`、文本子项 `pr(9)`（文本内容右界
+    距右 24px，8px 箭头右缘距右 7px）、radius 8、当前值 `UI_12_TNUM` 垂直居中、右侧
+    `select_chevron`；无 hover 背景变化（旧 `.dsl-select:hover` 只保持边框色）。
   - `display.rs:658` `dropdown_overlay`：整屏透明 scrim 点外关闭；选项浮层
     `anchored(anchor, Bottom, Start, 4)`；当前项 accent_soft；禁用项 .6；最多同时一个。
   - `main.rs:1765` 全局 Escape 关闭下拉。
@@ -213,7 +214,7 @@ Live 测试入口：`host_source.rs:3030` `live_ports_list_uses_production_parse
 
 ```
 cargo test --target-dir D:\rune-target
-test result: ok. 81 passed; 0 failed
+test result: ok. 84 passed; 0 failed; 1 ignored
 
 node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
 tests 37 / pass 37 / fail 0
@@ -286,3 +287,43 @@ ALL_ICON_FRAMES_MATCH_BUILD_ICO=True
 ```
 
 同一 release exe 的 PE subsystem 仍为 `2`（GUI）。
+
+### 10.3 新建会话卡二次逐行审计（A1–A19 / B15–B17 / C18–C19）
+
+- 新建会话卡（`display.rs` `new_session_card` / `new_session_choice` /
+  `new_session_action_state` / `new_session_error_box`）：
+  - A1 选项卡改 `col().items_start().gap(4)`（图标在上、文字在下、左对齐）。
+  - A2 选项卡 hover：边框 `t.accent`，底色 `t.bg1.mix(t.accent, 0.08)`（非 hover 保持
+    `border2` / `bg2`）。
+  - A3 按钮宽度：choose 阶段「取消」`w_full()`；com 阶段「返回」「创建会话」各
+    `grow(1.0)` 等分铺满。
+  - A4/C19 主按钮 hover：`hover_fill(t.accent_hover)` + `hover_border(t.accent_hover)`。
+  - A5 卡头 summary hover：`hover_fill(t.bg2)`。
+  - A6 错误盒：`mt2 mb6 px8 py7 radius8 border(0.5, border1.mix(danger, 0.35))
+    fill(danger_soft)`，三段 `<b>` 12/500 danger、`<span>` 12 danger、`<code>` mono 11
+    muted。
+  - A7 校验：空 path 且非间歇 → `SessionError::validation("COM port path is required")`
+    （`连接错误` / `无法打开会话。` / `session/validation-failed · COM port path is required`）；
+    间歇缺 stableId → `SessionError::stable_id()`（`间歇设备缺少稳定 ID` / i18n body /
+    `device/stable-id-required · intermittent presence requires a stableId`）；间歇不要求
+    path；删除波特率非零校验；请求体补 `kind`、`autoReconnect`（间歇强制 true）与
+    strict 下已选端口的 `stableId`。
+  - A8 卡片连接中文案：`正在连接…`。
+  - A9 `baud_items(current)`：当前值不在 8 档常用速率时前置当前值（卡与模态共用）。
+  - A10 `dropdown_trigger` 去掉 `hover_fill(bg4)`；A11 `pr(7)` + 文本 `pr(9)`，箭头右缘
+    7px、文本内容右界 24px。
+  - A12 `select_new_session_port`（`apply_dropdown_pick` 与设备抽屉共用）：写
+    path/name/stableId/kind，按 kind 重置 baudRate（native/bridge 均 115200，本原型未
+    持久化 `settings.defaultBaudRate`）、`presencePolicy='strict'`、
+    `autoReconnect = kind == "native"`。
+  - A13 `project_items`：会话项目 + 当前选择，按名称排序（忽略大小写近似
+    localeCompare）。
+  - A14/C18 端口空项与选项标签：卡片首项恒为「选择检测到的 COM 口」、选项
+    `path · name`；480 模态首项按空列表显示「（没有检测到串口）」/「请选择端口」、
+    选项 `path · manufacturer || name`。
+- 侧栏（B15–B17）：`sh-sidebar-sheet` 槽移到「新会话按钮」与树之间，`max_h = (窗口高
+  - 40) * 60%` + `scroll`；`new_session_card` / `ssh_form_card` 同槽按 mb 8 叠放；
+  `ssh_form_card` mb 6 → 8。
+- 测试：`cargo test` 84 passed；新增/更新 `port_catalog_projects_com19_into_picker`、
+  `baud_items_prepends_current_value`、`project_items_sorted_and_keeps_current`、
+  `new_session_validation_errors_match_old_copy`。

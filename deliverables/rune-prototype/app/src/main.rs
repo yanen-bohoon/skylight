@@ -64,6 +64,43 @@ struct OptimisticOpen {
     reason: String,
 }
 
+/// 新建会话卡的错误盒（旧 `.dsl-error`：`<b>title</b><span>body</span><code>code · message</code>`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionError {
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) code: String,
+}
+
+impl SessionError {
+    /// 旧 `error-copy.js`：`session/validation-failed` 默认「连接错误」+「无法打开会话。」。
+    pub(crate) fn validation(message: &str) -> Self {
+        Self {
+            title: "连接错误".into(),
+            body: "无法打开会话。".into(),
+            code: format!("session/validation-failed · {message}"),
+        }
+    }
+
+    /// 旧 `device/stable-id-required`（i18n errorStableIdTitle / errorStableIdBody）。
+    pub(crate) fn stable_id() -> Self {
+        Self {
+            title: "间歇设备缺少稳定 ID".into(),
+            body: "间歇设备必须绑定稳定的设备标识；请选择带序列号或 PnP ID 的端口。".into(),
+            code: "device/stable-id-required · intermittent presence requires a stableId".into(),
+        }
+    }
+
+    /// 本地校验/Host 错误：标题「连接错误」，正文是具体原因（没有错误码时不画 code 行）。
+    pub(crate) fn message(message: &str) -> Self {
+        Self {
+            title: "连接错误".into(),
+            body: message.into(),
+            code: String::new(),
+        }
+    }
+}
+
 /// R5 §7：所有旧版 `<select>` 语义控件的浮层列表身份（点击展开选项，不是点一下切下一个值）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DropdownId {
@@ -132,10 +169,13 @@ struct State {
     new_session_project: String,
     new_session_name: TextEdit,
     new_session_port: String,
+    new_session_port_name: String,
     new_session_port_stable: String,
+    new_session_port_kind: String,
     new_session_stable: TextEdit,
     new_session_baud: u32,
     new_session_presence: u8,
+    new_session_auto_reconnect: bool,
     new_session_host: TextEdit,
     new_session_user: TextEdit,
     new_session_ssh_port: TextEdit,
@@ -151,7 +191,7 @@ struct State {
     new_session_rts: bool,
     new_session_dtr: bool,
     new_session_advanced: bool,
-    new_session_error: Option<String>,
+    new_session_error: Option<SessionError>,
     new_session_connecting: bool,
     new_session_connect_at: f64,
     new_session_modal: bool,
@@ -433,10 +473,13 @@ impl Default for State {
             new_session_project: String::new(),
             new_session_name: TextEdit::new(""),
             new_session_port: String::new(),
+            new_session_port_name: String::new(),
             new_session_port_stable: String::new(),
+            new_session_port_kind: "unknown".into(),
             new_session_stable: TextEdit::new(""),
             new_session_baud: 115200,
             new_session_presence: 0,
+            new_session_auto_reconnect: false,
             new_session_host: TextEdit::new(""),
             new_session_user: TextEdit::new(""),
             new_session_ssh_port: TextEdit::new("22"),
@@ -1633,7 +1676,7 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             changed = true;
         } else if s.now >= s.new_session_connect_at {
             s.new_session_connecting = false;
-            s.new_session_error = Some("连接超时：Host 未回报会话".to_string());
+            s.new_session_error = Some(SessionError::message("连接超时：Host 未回报会话"));
             changed = true;
         } else {
             tx.wake_at(s.new_session_connect_at);
