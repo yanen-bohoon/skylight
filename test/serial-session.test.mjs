@@ -256,6 +256,68 @@ test('SerialSession: a burst larger than the frame cap flushes early and stays o
   await session.close();
 });
 
+test('SerialSession: 单个 chunk 一次 10000 行按 2000 行 / 256 KiB 硬上限切分', async () => {
+  const transport = new FakeTransport();
+  const session = new SerialSession({
+    id: 'flood-10k',
+    path: 'COM23',
+    baudRate: 921600,
+    transport,
+    statsIntervalMs: 60000,
+  });
+  await session.open();
+  const frames = [];
+  session.subscribe((frame) => {
+    if (frame.type === 'data') frames.push(frame);
+  });
+
+  // 一个 chunk 一次一万行：行数硬上限 2000 行/帧，且切帧不丢行、不乱序。
+  let burst = '';
+  for (let index = 0; index < 10000; index += 1) burst += `burst-${index}-${'x'.repeat(70)}\n`;
+  transport.emitData(Buffer.from(burst, 'utf8'));
+  session.flushPendingData();
+  assert.equal(frames.length >= 5, true, '一万行必须切成至少 5 帧');
+  for (const frame of frames) {
+    assert.equal(frame.lines.length <= 2000, true, `一帧 ${frame.lines.length} 行，超过 2000 行硬上限`);
+    const bytes = frame.lines.reduce((sum, line) => sum + Buffer.byteLength(line.text, 'utf8'), 0);
+    assert.equal(bytes <= 256 * 1024, true, `一帧 ${bytes} 字节，超过 256 KiB 硬上限`);
+  }
+  const all = frames.flatMap((frame) => frame.lines);
+  assert.equal(all.length, 10000, '切帧不能丢行');
+  assert.equal(all[0].text.startsWith('burst-0-'), true);
+  assert.equal(all.at(-1).text.startsWith('burst-9999-'), true);
+  await session.close();
+
+  // 长行场景单独撞 256 KiB 字节上限：每行约 600 字节，一帧装不满 2000 行也必须提前切。
+  const transport2 = new FakeTransport();
+  const session2 = new SerialSession({
+    id: 'flood-bytes',
+    path: 'COM24',
+    baudRate: 921600,
+    transport: transport2,
+    statsIntervalMs: 60000,
+  });
+  await session2.open();
+  const wideFrames = [];
+  session2.subscribe((frame) => {
+    if (frame.type === 'data') wideFrames.push(frame);
+  });
+  let wide = '';
+  for (let index = 0; index < 1000; index += 1) wide += `wide-${index}-${'y'.repeat(590)}\n`;
+  transport2.emitData(Buffer.from(wide, 'utf8'));
+  session2.flushPendingData();
+  assert.equal(wideFrames.length >= 3, true, '约 600 KiB 的长行数据必须切成多帧');
+  for (const frame of wideFrames) {
+    assert.equal(frame.lines.length <= 2000, true);
+    const bytes = frame.lines.reduce((sum, line) => sum + Buffer.byteLength(line.text, 'utf8'), 0);
+    assert.equal(bytes <= 256 * 1024, true, `长行帧 ${bytes} 字节超过 256 KiB 硬上限`);
+  }
+  const wideLines = wideFrames.flatMap((frame) => frame.lines);
+  assert.equal(wideLines.length, 1000, '字节上限切帧也不能丢行');
+  assert.equal(wideLines.at(-1).text.startsWith('wide-999-'), true);
+  await session2.close();
+});
+
 test('SerialSession: the 33 ms tick sends the coalesced frame without a test flush', async () => {
   const transport = new FakeTransport();
   const session = new SerialSession({

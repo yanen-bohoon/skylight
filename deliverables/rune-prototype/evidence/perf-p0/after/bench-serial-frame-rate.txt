@@ -1,0 +1,1 @@
+{"seconds":6,"targetMbPerSecond":2,"fedMbPerSecond":1.91,"framesEmitted":341,"framesPerSecond":57,"linesEmitted":375888,"wireBytes":25565184,"wireMbPerSecond":4.06,"maxEventLoopLagMs":13,"closeMs":1.24}

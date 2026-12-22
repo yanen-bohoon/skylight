@@ -55,20 +55,6 @@ export class SerialTransport {
     throw new Error('SerialTransport.onClose must be implemented');
   }
 
-  /**
-   * 源头回压：按住接收，让字节停在驱动缓冲里（串口是一个流，支持暂停）。
-   *
-   * 返回 false 表示这次没有停住——端口没开，或这个实现没有可暂停的读。
-   * 默认实现就是「停不住」，这样只实现读/写的假传输层不会被回压流程要求
-   * 额外的能力。
-   */
-  pauseReading() {
-    return false;
-  }
-
-  /** 放开接收；与 pauseReading() 成对，可重复调用。 */
-  resumeReading() {}
-
   async setSignals() {
     throw new Error('SerialTransport.setSignals must be implemented');
   }
@@ -153,7 +139,6 @@ export class SerialPortTransport extends SerialTransport {
   #errorListeners = new Set();
   #closeListeners = new Set();
   #portListeners = [];
-  #readingPaused = false;
   closeTimeoutMs;
 
   constructor({
@@ -236,7 +221,6 @@ export class SerialPortTransport extends SerialTransport {
       ? new this.SerialPortClass(options)
       : this.portFactory(options);
     this.#port = port;
-    this.#readingPaused = false;
 
     const onData = (chunk) => {
       for (const listener of this.#dataListeners) listener(chunk);
@@ -279,12 +263,8 @@ export class SerialPortTransport extends SerialTransport {
   }
 
   async close() {
-    // 关闭前先放开接收，否则暂停中的流会让 close 流程卡在等待上。注意：放开之后
-    // 紧跟着的 #discardReceive 会 PurgeComm(PURGE_RXCLEAR) 把驱动里已收到、还没
-    // 交出的字节丢掉——这是本类「断开就是立刻放手」的既有语义，不是「会读出来」。
-    // 暂停中关闭因此会丢尾巴，丢多少由会话侧按码率估算后记进 dropped 账
-    // （host/serial-session.js 的 #accountPausedClose）。
-    this.resumeReading();
+    // 关闭就是立刻放手：紧跟着的 #discardReceive 会 PurgeComm(PURGE_RXCLEAR) 把
+    // 驱动里已收到、还没交出的字节丢掉——这是本类既有的 close 语义。
     const port = this.#port;
     if (port === null) return;
 
@@ -472,29 +452,6 @@ export class SerialPortTransport extends SerialTransport {
     if (typeof listener !== 'function') throw new TypeError('onClose requires a function');
     this.#closeListeners.add(listener);
     return () => this.#closeListeners.delete(listener);
-  }
-
-  /**
-   * 按住接收。SerialPort 本身就是一个 Duplex 流：`pause()` 之后 Node 不再发起
-   * 新的 `_read`，绑定层的 pending read 也就不会再要字节，数据停在驱动 RX
-   * 缓冲里——这是「传输中途不丢帧」的前提。
-   *
-   * 已经在暂停时返回 false：重复调用不该被记成再一次暂停。
-   */
-  pauseReading() {
-    const port = this.#port;
-    if (port === null || typeof port.pause !== 'function' || this.#readingPaused) return false;
-    port.pause();
-    this.#readingPaused = true;
-    return true;
-  }
-
-  resumeReading() {
-    if (!this.#readingPaused) return;
-    this.#readingPaused = false;
-    const port = this.#port;
-    if (port === null || typeof port.resume !== 'function') return;
-    port.resume();
   }
 
   async setSignals({ dtr, rts } = {}) {

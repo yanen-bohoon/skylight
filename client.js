@@ -9214,6 +9214,7 @@ window.__ModuleLoader__.load({
         record.streamSeq = null;
         record.streamLines = null;
         record.streamDroppedFrames = null;
+        record.streamDroppedControlFrames = null;
         this.#publish();
         return true;
       };
@@ -9703,6 +9704,9 @@ window.__ModuleLoader__.load({
           // 上一次送达帧里的 Host 丢弃帧数：用来识别“被丢的不只是计数的 data/stats，
           // 还有不带行的 state 帧”，那意味着状态/错误原因可能不同步。
           streamDroppedFrames: null,
+          // 不占 streamSeq 的控制帧（state/event/error/dropped）累计丢弃数。合帧会让
+          // streamSeq 跳号，旧 `seq - prevSeq - 1` 判据会漏报，改用它直接判增量。
+          streamDroppedControlFrames: null,
           streamStateStale: false,
           // 点「断开」那一刻就冻结（见 closeSession）：冻结期间 data/event/stats/
           // dropped 只计数、不落盘也不重绘；state/error/snapshot 照收。
@@ -10191,15 +10195,21 @@ window.__ModuleLoader__.load({
         const rebase = frame.type === 'snapshot' || record.streamSeq === null || seq <= record.streamSeq;
         const lostFrames = rebase ? 0 : seq - record.streamSeq - 1;
         const lostLines = rebase ? 0 : totalLines - record.streamLines - frameLines;
-        // 两个 Host 计数一起看：占序号的帧（data/stats）缺口由 lostFrames 解释，
-        // 而被丢的 state/event 帧不占序号。丢帧总数的增量大于序号缺口，就说明
-        // 有不带行的帧没到，状态与错误原因可能不同步（评审 S2）。
+        // 新 Host 直接给出不占序号的非计数控制帧累计丢弃数：合帧会让 seq 跳号，
+        // 不能再用 seq 缺口估算控制帧是否被丢。旧 Host 没这个字段时退回旧判据。
         const droppedFrames = Number(frame.streamDroppedFrames);
-        if (!rebase && Number.isFinite(droppedFrames) && record.streamDroppedFrames !== null
-          && droppedFrames - record.streamDroppedFrames > lostFrames) {
-          record.streamStateStale = true;
+        const droppedControlFrames = Number(frame.streamDroppedControlFrames);
+        const hasDroppedControl = Number.isFinite(droppedControlFrames);
+        if (!rebase) {
+          if (hasDroppedControl && record.streamDroppedControlFrames !== null) {
+            if (droppedControlFrames > record.streamDroppedControlFrames) record.streamStateStale = true;
+          } else if (!hasDroppedControl && Number.isFinite(droppedFrames) && record.streamDroppedFrames !== null
+            && droppedFrames - record.streamDroppedFrames > lostFrames) {
+            record.streamStateStale = true;
+          }
         }
         if (Number.isFinite(droppedFrames)) record.streamDroppedFrames = droppedFrames;
+        if (hasDroppedControl) record.streamDroppedControlFrames = droppedControlFrames;
         record.streamSeq = seq;
         record.streamLines = totalLines;
         if (frame.type === 'snapshot') {

@@ -172,7 +172,7 @@ function fsWithRawRepairFailure(message) {
   };
 }
 
-/** 只把 raw.bin 的写变慢：用来把 raw 队列顶到高水位，验证回压令牌。 */
+/** 只把 raw.bin 的写变慢：用来验证落盘积压不反向暂停采集。 */
 function fsWithSlowRawWrite(delayMs) {
   const base = baseLogFs();
   return {
@@ -247,7 +247,6 @@ class RawTransport {
     this.boot = boot;
     this.opened = false;
     this.closed = false;
-    this.paused = false;
     this.dataListener = null;
     this.errorListener = null;
     this.closeListener = null;
@@ -268,15 +267,6 @@ class RawTransport {
   }
 
   async setSignals() {}
-
-  pauseReading() {
-    this.paused = true;
-    return true;
-  }
-
-  resumeReading() {
-    this.paused = false;
-  }
 
   onData(listener) {
     this.dataListener = listener;
@@ -766,30 +756,34 @@ test('M3-3 队列硬上限：整块丢弃也必须计数，不许静默', async 
 
 /* ───────────────────────── M3-4 ───────────────────────── */
 
-test('M3-4 回压：raw 队列越过高水位按住读取，排空后放开 raw-persist 令牌', async () => {
-  const directory = tempDir('backpressure');
+test('M3-4 落盘积压隔离：raw 写慢不暂停采集，队列有界，排空后无缺口', async () => {
+  const directory = tempDir('raw-slow-write');
   const archive = makeArchive(directory, { fileSystem: fsWithSlowRawWrite(150) });
   try {
     const { transport, session } = await attachRawSession(archive, { sessionId: 'serial-raw-bp' });
     const chunk = Buffer.alloc(300 * 1024, 0x61);
+    const tail = Buffer.from('tail');
+    const persister = archive.rawPersisterOf('serial-raw-bp');
     transport.emitBytes(chunk);
 
-    assert.ok(
-      session.getReadBackpressure().holds.includes('raw-persist'),
-      'raw 队列过 256 KiB 必须按住读取，而不是丢字节',
-    );
-    assert.equal(transport.paused, true, '回压必须真的落到串口读取上');
+    const during = persister.stats();
+    assert.equal(during.queuedBytes <= during.maxQueuedBytes, true, 'raw 待写队列必须有界');
+    assert.equal(typeof session.getReadBackpressure, 'undefined', 'raw 积压不再反向按读取');
+    assert.equal(typeof transport.pauseReading, 'undefined', '传输层没有暂停读接口');
+
+    // 采集继续：写盘还没完时再喂一段也能收下，队列仍受上限约束。
+    transport.emitBytes(tail);
+    assert.equal(persister.stats().queuedBytes <= persister.stats().maxQueuedBytes, true);
 
     await waitFor(
-      () => !session.getReadBackpressure().holds.includes('raw-persist'),
-      'raw 排空后释放令牌',
+      () => persister.stats().persistedBytes === chunk.length + tail.length,
+      '队列排空、全部落盘',
       8000,
     );
-    assert.deepEqual(session.getReadBackpressure().holds, [], '排空后两条管线都不许再按住读取');
-    assert.equal(transport.paused, false);
-
-    const persister = archive.rawPersisterOf('serial-raw-bp');
-    await waitFor(() => persister.stats().persistedBytes === chunk.length, '字节全部落盘', 8000);
+    const done = persister.stats();
+    assert.equal(done.streamBytes, chunk.length + tail.length);
+    assert.equal(done.lostBytes, 0, '正常慢盘不丢字节');
+    assert.deepEqual(done.gaps, []);
 
     await session.close();
     await archive.closeSession('serial-raw-bp');
@@ -799,30 +793,27 @@ test('M3-4 回压：raw 队列越过高水位按住读取，排空后放开 raw-
   }
 });
 
-test('M3-4 回压丢读：noteStreamLoss 补逻辑流偏移并记 gap', async () => {
-  const directory = tempDir('stream-loss');
-  const writer = new RawLogWriter({ directory, sessionId: 'raw-stream-loss', fsyncIntervalMs: 60000 });
+test('M3-4 raw 队列硬上限：装不下时记 stale gap，后续按流偏移继续且可从摘要读出', async () => {
+  const directory = tempDir('raw-queue-loss');
+  const writer = new RawLogWriter({
+    directory,
+    sessionId: 'raw-queue-loss',
+    fsyncIntervalMs: 60000,
+    maxQueueBytes: 1024,
+  });
   try {
     await writer.open();
-    writer.append(Buffer.from('AAAA'));
-    writer.noteStreamLoss(6); // 驱动侧丢读的估计字节：没进过 append
-    writer.append(Buffer.from('BB'));
+    writer.append(Buffer.alloc(1024, 0x41));
+    writer.append(Buffer.alloc(100, 0x42));
+    writer.append(Buffer.from('CC'));
     await writer.flush();
-
     const stats = writer.stats();
-    assert.equal(stats.streamBytes, 12, '逻辑流必须包含没到达 append 的字节');
-    assert.equal(stats.persistedBytes, 6);
-    assert.equal(stats.lostBytes, 6);
-    assert.equal(stats.lostChunks, 1);
-    assert.deepEqual(stats.gaps, [{ streamOffset: 4, bytes: 6 }]);
+    assert.equal(stats.streamBytes, 1126);
+    assert.equal(stats.persistedBytes, 1024);
+    assert.equal(stats.lostBytes, 102, '装不下的 100B 与新到的 2B 都必须计入 lostBytes');
+    assert.equal(stats.lostChunks, 2);
+    assert.deepEqual(stats.gaps, [{ streamOffset: 1024, bytes: 102 }]);
     await writer.close();
-
-    const raw = fs.readFileSync(rawPath(directory));
-    assert.equal(raw.toString('utf8'), 'AAAABB');
-    const reopened = await repairRawFiles({ directory, sessionId: 'raw-stream-loss', now: () => FIXED_NOW });
-    assert.equal(reopened.streamBytes, 12, '重启后 gap 必须还能从索引/meta 复原');
-    assert.equal(reopened.lostBytes, 6);
-    assert.deepEqual(reopened.gaps, [{ streamOffset: 4, bytes: 6 }]);
   } finally {
     cleanup(directory);
   }

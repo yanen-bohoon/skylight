@@ -33,7 +33,6 @@ export async function attachLogPersister({
   now = Date.now,
 }) {
   if (archive === null || archive === undefined || typeof session?.setLinePersister !== 'function') return null;
-  const persistToken = 'log-persist';
   let writer;
   try {
     writer = await archive.openSession({
@@ -43,16 +42,7 @@ export async function attachLogPersister({
       path: typeof path === 'string' ? path : '',
       baudRate,
       createdAt: Number.isFinite(createdAt) ? createdAt : now(),
-      // 队列满时按住串口读（复用既有源头回压），一行不丢；排空后放开。
-      onBackpressure: (stalled) => {
-        if (stalled === true) session.holdReading?.(persistToken);
-        else session.releaseReading?.(persistToken);
-      },
-      // raw 队列有独立回压令牌：两条管线的排空速度不同，共用一个令牌会互相拖死。
-      onRawBackpressure: (stalled) => {
-        if (stalled === true) session.holdReading?.('raw-persist');
-        else session.releaseReading?.('raw-persist');
-      },
+      // 落盘积压只留在有界写队列里：装不下时明确拒收并记账，不再反向暂停串口采集。
       onFailure: (failure) => {
         session.notePersistFailure?.(failure, failure?.lostLines ?? 0);
       },

@@ -514,8 +514,6 @@ test('内部状态接口：SerialSession.getPersistenceStats 原样带出新水�
       async close() { this.closeListener?.(); },
       async write() { return { bytesWritten: 0 }; },
       async setSignals() {},
-      pauseReading() { return true; },
-      resumeReading() {},
       onData(listener) { this.dataListener = listener; return () => { this.dataListener = null; }; },
       onError() { return () => {}; },
       onClose(listener) { this.closeListener = listener; return () => { this.closeListener = null; }; },

@@ -1463,26 +1463,6 @@ export class SerialLogService {
   }
 
   /**
-   * 源头回压：一条流连接的消费者收不动时，按住它订阅的那个会话的串口读取。
-   *
-   * `consumerToken` 区分消费者，所以慢消费者只影响自己的会话：另一个会话的
-   * 按名是另一套，照常读。会话已经关掉时返回 false——没有可暂停的读取，
-   * 也不是错误：客户端断开和会话关闭本来就并行发生。
-   *
-   * @param {string} sessionId
-   * @param {string} consumerToken
-   * @param {boolean} stalled
-   * @param {{ scope: object }} options
-   * @returns {boolean} 这一次调用是否真的改变了读取状态
-   */
-  setConsumerBackpressure(sessionId, consumerToken, stalled, { scope } = {}) {
-    const session = this.#registry.session(sessionId, { scope: requireScope(scope) });
-    if (session === null) return false;
-    if (stalled === true) return session.holdReading?.(consumerToken) === true;
-    return session.releaseReading?.(consumerToken) === true;
-  }
-
-  /**
    * Write bytes to one open session. An out-of-scope id fails exactly like an
    * unknown one: `session/not-found`.
    *

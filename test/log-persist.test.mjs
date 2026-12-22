@@ -100,15 +100,11 @@ async function seedClosedSession(archive, {
   return writer.directory;
 }
 
-/**
- * 一条只抬数据的假串口：够 SerialSession 工作，也支持暂停/恢复读取，
- * 好验证回压真的落在串口读取上。
- */
+/** 一条只抬数据的假串口：够 SerialSession 工作。 */
 class FakeTransport {
   constructor() {
     this.opened = false;
     this.closed = false;
-    this.paused = false;
     this.dataListener = null;
     this.errorListener = null;
     this.closeListener = null;
@@ -128,15 +124,6 @@ class FakeTransport {
   }
 
   async setSignals() {}
-
-  pauseReading() {
-    this.paused = true;
-    return true;
-  }
-
-  resumeReading() {
-    this.paused = false;
-  }
 
   onData(listener) {
     this.dataListener = listener;
@@ -447,13 +434,13 @@ test('落盘不依赖界面：一行不订阅也把 10 万行写全，droppedLin
       transport.emitData(chunk);
     }
 
-    // 泵得比磁盘快，队列一定越过高水位：这一刻按住的必须是串口读取，不是丢行。
-    assert.equal(writer.stats().backpressured, true, '队列满时必须按住读取（回压），而不是丢行');
-    assert.deepEqual(session.getReadBackpressure().holds, ['log-persist']);
+    // 泵得比磁盘快，行先进入有界写队列；落盘积压不反向暂停串口读取。
+    assert.equal(writer.stats().queuedBytes > 0, true, '同步泵入 10 万行后应有待写队列');
+    assert.equal(typeof session.holdReading, 'undefined', '会话不再暴露按名暂停读取的入口');
+    assert.equal(typeof transport.pauseReading, 'undefined', '假传输也没有暂停读取口');
 
-    // 排空即放开：暂停期间字节停在驱动里，一行没丢。
     await writer.flush();
-    assert.equal(session.getReadBackpressure().holdCount, 0, '排空后必须放开读取');
+    assert.equal(writer.stats().queuedBytes, 0, '排空后队列清零，一行不少');
     await session.close();
     await writer.close();
 
@@ -1812,7 +1799,10 @@ test('总账一致（P2-1）：首批被拒的行只算一次，会话与写入�
     const stats = writer.stats();
     assert.ok(stats.linesRejected > 0, '必须真的触发队列硬上限');
     const persistence = session.getPersistenceStats();
-    assert.equal(persistence.rejectedLines, stats.linesLost, '溢出场景：会话总账必须等于写入器总账');
+    assert.equal(persistence.rejectedLines, stats.linesRejected, '溢出场景：会话永久丢失只等于已确认拒收');
+    assert.equal(session.getStats().droppedLines, stats.linesRejected);
+    assert.equal(stats.linesLost, stats.pendingLines + stats.linesRejected, 'writer 风险口径把 pending 单列后合计');
+    assert.equal(persistence.rejectedLines < stats.linesLost, true, 'accepted-pending 不得提前算作永久丢失');
     assert.ok(persistence.rejectedLines > 0);
     await session.close();
     writer.dispose();
@@ -1899,7 +1889,7 @@ test('小页（P2-3）：maxBytes 小于一行时只返回一整行，不放大�
   }
 });
 
-test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底时钟可注入', async () => {
+test('共享挂接：不挂读取暂停、失败带丢失行数、兜底时钟可注入', async () => {
   const events = [];
   let opened;
   const writer = {
@@ -1912,8 +1902,6 @@ test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底�
       persister.appendLines(['a', 'b']);
       events.push(['stats', persister.stats().appendedLines]);
     },
-    holdReading: (token) => events.push(['hold', token]),
-    releaseReading: (token) => events.push(['release', token]),
     notePersistFailure: (failure, lostLines) => events.push(['failure', failure.code, lostLines]),
   };
   const archive = {
@@ -1936,9 +1924,9 @@ test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底�
   assert.equal(attached, writer);
   assert.equal(opened.createdAt, FIXED_NOW, '没给 createdAt 时必须用注入的时钟，不许读墙钟');
 
-  // 队列满/排空是同一条回压分支的两侧：token 必须与串口读取那边一致。
-  opened.onBackpressure(true);
-  opened.onBackpressure(false);
+  // 落盘积压不再向会话要读取暂停令牌：openSession 只收失败上报与归档配置。
+  assert.equal(opened.onBackpressure, undefined);
+  assert.equal(opened.onRawBackpressure, undefined);
   opened.onFailure({ code: 'logs/write-failed', message: 'disk full', lostLines: 7 });
   opened.onFailure({ code: 'logs/fsync-failed', message: 'sync' });
 
@@ -1946,8 +1934,6 @@ test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底�
     ['persister', 'function', 'function'],
     ['append', 2],
     ['stats', 3],
-    ['hold', 'log-persist'],
-    ['release', 'log-persist'],
     ['failure', 'logs/write-failed', 7],
     ['failure', 'logs/fsync-failed', 0],
   ]);

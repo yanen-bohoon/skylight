@@ -56,6 +56,8 @@ const [{ createMainHost }, { createHostServices }, { SerialSession }, { GLOBAL_S
 ]);
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+// 新 Host 不再调用它们，paused 保持 false、pending 保持空，stats 口径不变。
 class Device {
   opened = false;
   paused = false;
