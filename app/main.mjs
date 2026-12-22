@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { homedir } from 'node:os';
@@ -406,18 +406,35 @@ async function defaultListen({ pipe, url = null, hello }) {
 }
 
 /**
- * 壳的进程入口：`electron shell/main.mjs`（打包后是应用目录的 main）。主机只把 exe 与入口
- * 交给它，不复制壳的启动逻辑。
+ * 开发仓库布局的壳入口：`electron shell/main.mjs`。正式包没有 shell/ 与 electron，
+ * 产品布局改由安装根下的 `明窗.exe` 直接起 Rune 壳（见 `productShellExecutable`）。
  */
 const SHELL_ENTRY = fileURLToPath(new URL('../shell/main.mjs', import.meta.url));
 
 /**
+ * 产品布局的壳可执行文件：`app/` 的兄弟目录（安装根/payload 根）下的 `明窗.exe`。
+ * 正式包把 app/、host/、mcp/、runtime/ 与 明窗.exe 平铺在 payload 根，主机由
+ * `runtime/node.exe app/main.mjs` 拉起，所以 `import.meta.url` 的上一级就是安装根。
+ */
+export const PRODUCT_SHELL_EXECUTABLE = fileURLToPath(new URL('../明窗.exe', import.meta.url));
+
+/** 存在安装根的 `明窗.exe` 就是产品布局；否则回退开发仓库的 Electron 壳。 */
+export function productShellExecutable({ exists = existsSync, candidate = PRODUCT_SHELL_EXECUTABLE } = {}) {
+  try {
+    return exists(candidate) ? candidate : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
  * 主机侧「拉起一个壳进程」（§4.3 M7、§4.4 A `host.window.show`）。
  *
- * 主机有两种跑法：代理/CLI 下是 node，壳拉起的 `--shell=never` 主机则是 ELECTRON_RUN_AS_NODE
- * 的 electron.exe。前者从 `electron` 包取 exe 路径；后者本身就是 electron.exe，直接复用
- * `process.execPath`。两条路都**不能**让子进程继承 `ELECTRON_RUN_AS_NODE`——那样壳会以 Node
- * 模式启动，窗口永远不会出现。
+ * 产品布局：直接 spawn 安装根下的 `明窗.exe`（Rune GUI 子系统，无控制台、无 Electron）。
+ * 开发仓库：代理/CLI 下是 node，壳拉起的 `--shell=never` 主机则是 ELECTRON_RUN_AS_NODE
+ * 的 electron.exe；前者从 `electron` 包取 exe 路径，后者复用 `process.execPath`。
+ * 两条路都**不能**让子进程继承 `ELECTRON_RUN_AS_NODE`——那样壳会以 Node 模式启动，
+ * 窗口永远不会出现。
  */
 async function resolveShellExecutable() {
   if (process.versions.electron !== undefined) return process.execPath;
@@ -433,15 +450,27 @@ async function resolveShellExecutable() {
  * spawn 壳并等到系统**真的接受**了这次启动：`spawn()` 只排队，失败是异步的 `error` 事件
  * （ENOENT/EACCES），不等它就会把「没拉起来」报成 spawned:true。
  */
-export async function spawnShellProcess({ spawn = nodeSpawn, env = process.env, executable } = {}) {
-  const command = executable ?? await resolveShellExecutable();
+export async function spawnShellProcess({
+  spawn = nodeSpawn,
+  env = process.env,
+  executable,
+  exists = existsSync,
+} = {}) {
+  const product = executable === undefined ? productShellExecutable({ exists }) : '';
+  const productLaunch = product !== '';
+  const command = executable ?? (productLaunch ? product : await resolveShellExecutable());
+  // 产品布局的 明窗.exe 自己就是壳，不需要 electron 入口脚本；显式 executable 与开发仓库
+  // 仍走 `electron shell/main.mjs --shell=auto`。
+  const args = productLaunch ? [] : [SHELL_ENTRY, '--shell=auto'];
   const childEnv = { ...env };
   delete childEnv.ELECTRON_RUN_AS_NODE;
-  const child = spawn(command, [SHELL_ENTRY, '--shell=auto'], {
+  const child = spawn(command, args, {
     env: childEnv,
     detached: true,
     // 壳有自己的窗口与日志：不让它继承主机的 stdio（detached 后主机退出也不拖住壳）。
     stdio: 'ignore',
+    // 产品布局的 明窗.exe 是 GUI 子系统；windowsHide 再兜一层，确保没有控制台闪窗。
+    ...(productLaunch ? { windowsHide: true } : {}),
   });
   await new Promise((resolve, reject) => {
     child.once('spawn', resolve);

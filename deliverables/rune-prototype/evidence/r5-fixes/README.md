@@ -229,3 +229,57 @@ tests 37 / pass 37 / fail 0
    会直接列出实际端口。
 2. 旧 `.sh-tree-row` 的 `background-clip: padding-box` 让行背景左右各缩 3px；Rune 无对应
    属性，当前保留 3px 透明边框占位（内容位置正确），背景铺满边框盒属于平台渲染差异。
+
+## 10. 正式包实机缺陷修复（Host 壳启动 / exe 内嵌图标）
+
+### 10.1 `--shell=auto` 在产品布局启动安装根 `明窗.exe`
+
+- `app/main.mjs:419` `PRODUCT_SHELL_EXECUTABLE = new URL('../明窗.exe', import.meta.url)`：
+  正式包 payload 根把 `app/`、`host/`、`mcp/`、`runtime/` 与 `明窗.exe` 平铺，所以
+  `app/main.mjs` 的上一级就是安装根，`../明窗.exe` 是 `app/` 的兄弟文件。
+- `app/main.mjs:422` `productShellExecutable({ exists })`：存在即产品布局；否则回退开发
+  仓库的 Electron 壳。
+- `app/main.mjs:453` `spawnShellProcess()`：
+  - 产品布局：`command = PRODUCT_SHELL_EXECUTABLE`、`args = []`（Rune 不需要 Electron
+    入口脚本）、`detached: true`、`stdio: 'ignore'`、`windowsHide: true`；等待子进程
+    `spawn` 事件（`error` 事件 reject，不会被吞成 `spawned:true`），再 `unref()`。
+  - 开发仓库：保留原 `electron shell/main.mjs --shell=auto`（显式 `executable` 或
+    `resolveShellExecutable()` 取 electron 包 exe）。
+  - 两条路都从子进程 env 删除 `ELECTRON_RUN_AS_NODE`，不改写调用方 env。
+- 测试 `test/shell-window-show.test.mjs`：新增 3 条用例覆盖产品布局命令/参数/`detached`/
+  `stdio`/`windowsHide`/等 `spawn` 事件、spawn 失败 reject、开发 Electron 回退。
+- Rune 侧附着：`host_lifecycle.rs:105` `ensure_host()` 先 `probe_existing()`；
+  `host_lifecycle.rs:240` 先走命名管道 `hello`（L1），成功即返回
+  `Probe::Attached(HostSession { owned: false, .. })`，不会进入 `spawn_host()`；
+  只有无 hello 且锁主人已死（L2）才拉起 Host。`owned=false` 时关窗不关闭 Host
+  （`host_lifecycle.rs:570`）。
+
+### 10.2 `明窗.exe` 内嵌图标（PE RT_GROUP_ICON / RT_ICON）
+
+- 新增 `deliverables/rune-prototype/app/build.rs`：
+  - `build.rs:10` `main()` 只在 Windows 目标运行；`build.rs:20` 取仓库根
+    `build/icon.ico`（`cargo:rerun-if-changed`）。
+  - `build.rs:37` 用 Windows SDK `rc.exe` 编译 `1 ICON "<icon.ico>"` 为
+    `$OUT_DIR/skylight_icon.res`；`build.rs:58` `find_rc()` 支持 `RC` 环境变量，
+    否则扫描 `Windows Kits\10\bin\<版本>\<arch>\rc.exe`（按目标架构选 x64/arm64/x86）。
+  - `build.rs:54` `cargo:rustc-link-arg-bins=<res>` 把 `.res` 交给 MSVC 链接器。
+- 未引入额外 crate，未改 vendor。
+
+PE 资源解析（release `rune-skylight-prototype.exe`）：
+
+```
+resource types: Counter({3: 7, 14: 1})
+RT_GROUP_ICON: [((14, 1, 1033), 104)]
+group entries 7: id=1 16x16 bpp=32 bytes=719 ... id=7 256x256 bpp=32 bytes=14280
+RT_ICON (3,1..7) 全部为 PNG 帧，字节与 build/icon.ico 的 7 帧逐帧相等：
+16x16 sha256=639c025e0012051a -> RT_ICON id=1
+24x24 sha256=cccc935dc9c0393c -> RT_ICON id=2
+32x32 sha256=8bb370ea1f5e99dd -> RT_ICON id=3
+48x48 sha256=9cd38036b4ce0582 -> RT_ICON id=4
+64x64 sha256=b9d58404f421fd33 -> RT_ICON id=5
+128x128 sha256=cac65dba4fbe5b94 -> RT_ICON id=6
+256x256 sha256=af4440183ca59d2a -> RT_ICON id=7
+ALL_ICON_FRAMES_MATCH_BUILD_ICO=True
+```
+
+同一 release exe 的 PE subsystem 仍为 `2`（GUI）。
