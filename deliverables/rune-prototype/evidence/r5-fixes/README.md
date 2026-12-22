@@ -604,3 +604,66 @@ icon.svg 旧断言、mcp projectKey 提示、隔离路径断言）保持未改�
 （`host-contract` 42/42、`client-identity`、`host-lock`、`shell-window-show` 10/10）通过。
 正式包在提交后由 `b7-build-release.ps1` 重建；新包 SHA-256 与 sourceHead 见交付消息。
 不截图；临时文件已清理。
+
+## 14. 审计 5 项 Host 侧 DIFF 修复（2026-12-22）
+
+按专家新方案更新后的逐行审计（HEAD `b64ad9e5`）5 项 DIFF 全部修复，均补自动化正/负例：
+
+- **AUD-0453 受保护任务·未收尾有界操作**：`app/main.mjs` 的 `protectedWork` 不再读未赋值的
+  `host.operations`，改为接真实动作分派器的 `operationStats()`（`host/actions.js` 透传
+  `operationRegistry.stats(options)`）。查询状态/停止控制本身（`host.status`、`host.shutdown`）
+  的在飞操作从受保护任务里排除，避免自计数导致永不独占/自己拒绝自己；其余业务操作进行中时
+  `tasks` 报「有 N 个进行中的操作」，阻止空闲退出并使停止被原子拒绝。
+- **AUD-0455 `/rpc` 鉴权前占用登记**：`host/host-server.js` 先 `scopeOfToken(token)` 通过后才
+  `touchClient`；`touchClient` 自身也拒绝未通过令牌校验或无登记记录的调用，不再把非法/未知令牌
+  记成 `record:null` 的永久存活幻影客户端。
+- **AUD-0456 `/events` 闸门仅 global**：`handleEventsUpgrade` 去掉 `scope.level === 'global'`
+  限制，停止受理后所有作用域（含项目级令牌）的新 `/events` 一律 `409 Conflict` 拒绝握手。
+- **AUD-0458 空闲退出未关闸**：`app/main.mjs` 空闲退出不再直接调用 `host.shutdown.request`，
+  改走 `host.requestShutdown()`（与显式停止同一拍 `beginStop` 原子复核 + 关新连接闸门）；
+  受理后重开窗口/新客户端在 drain 期间的 `/rpc`、`/mcp`、`/client/register`、`/events`
+  全部 409，失败/拒绝会回滚闸门。
+- **AUD-0468 客户端进程退出不刷新占用**：`host/host-liveness.js` 新增 `refresh()`，巡检时
+  比对存活客户端的占用签名、清理已退出进程的登记并在变化时触发监听；`app/main.mjs` 每 500ms
+  巡检调用 `refresh()`，经既有监听发布 `host.state`，Rune `host_source` 收到后重拉
+  `host.status` 刷新 `host.occupancy` 与停止菜单可用状态。
+
+### 14.1 自动化测试
+
+```
+node --test --test-isolation=none test/host-liveness.test.mjs
+tests 14 / pass 14 / fail 0
+  （新增 AUD-0453 正例+控制自计数负例、AUD-0455 非法/未知令牌负例且仍能空闲退出、
+    AUD-0458 空闲退出 drain 期间四入口 409、AUD-0456 项目级令牌 /events 409、
+    AUD-0468 进程退出 host.state 刷新及 refresh 无变化不重复通知）
+
+node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+tests 37 / pass 37 / fail 0
+
+node --test --test-isolation=none test/host-contract.test.mjs   42/42
+node --test --test-isolation=none test/host-entry.test.mjs      3/3
+node --test --test-isolation=none test/host-events.test.mjs     17/17
+node --test --test-isolation=none test/host-rpc.test.mjs        24/24
+node --test --test-isolation=none test/operation-lifecycle.test.mjs 7/7
+node --test --test-isolation=none test/host-service-map.test.mjs 5/5
+node --test --test-isolation=none test/host-scope.test.mjs      12/12
+node --test --test-isolation=none test/host-retired-endpoints.test.mjs 2/2
+node --test --test-isolation=none test/host-events-snapshot.test.mjs 3/3
+node --test --test-isolation=none test/host-lock.test.mjs       21 pass / 5 skipped
+node --test --test-isolation=none test/client-identity.test.mjs 8/8
+node --test --test-isolation=none test/client-registry.test.mjs 7/7
+node --test --test-isolation=none test/mcp-proxy.test.mjs       23/23
+node --test --test-isolation=none test/shell-close-cleanup.test.mjs 11/11
+node --test --test-isolation=none test/shell-window-show.test.mjs 10/10
+```
+
+`host-composition` 的 `profiles/guard/log settings` 用例在当前 Linux 环境因 `udevadm ENOENT`
+（真实端口枚举依赖）失败，与本次 Host 改动无关；`host-lock` 5 条 skipped 保持基线。
+
+```
+cargo test --offline --target-dir D:\rune-target --manifest-path deliverables/rune-prototype/app/Cargo.toml
+test result: ok. 91 passed; 0 failed; 1 ignored
+```
+
+正式包在提交后由 `b7-build-release.ps1` 重建；新包 SHA-256 与 sourceHead 见交付消息。
+不截图；临时文件已清理。

@@ -2310,7 +2310,7 @@ export function createActionDispatcher({
     internalParams: () => INTERNAL_ACTION_PARAMS,
     internalActionFor: (action) => (INTERNAL_BOUND.has(action) ? INTERNAL_ACTION_PARAMS[action] : undefined),
     /** F2 诊断：进行中/保留终态/仍然挂着的计时器与外部信号监听（取消后应回零）。 */
-    operationStats: () => operationRegistry.stats(),
+    operationStats: (options) => operationRegistry.stats(options),
   };
 }
 

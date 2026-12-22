@@ -41,7 +41,8 @@ export function createHostLiveness({
   let gateClosed = false;
   let lastOccupiedAt = now();
   let changeListener = null;
-  let lastSignature = '';
+
+  const alive = (pid) => (Number.isInteger(pid) && pid > 0 ? isProcessAlive(pid) === true : true);
 
   function signature() {
     const clientKey = [...sessions.entries()]
@@ -51,6 +52,8 @@ export function createHostLiveness({
       .join(',');
     return `${clientKey}|ops:${operations.size}|gate:${gateClosed ? 1 : 0}`;
   }
+
+  let lastSignature = signature();
 
   function notifyChange() {
     const next = signature();
@@ -62,8 +65,6 @@ export function createHostLiveness({
   function onOccupancyChange(listener) {
     changeListener = typeof listener === 'function' ? listener : null;
   }
-
-  const alive = (pid) => (Number.isInteger(pid) && pid > 0 ? isProcessAlive(pid) === true : true);
 
   function touch(token, { clientId = null, record = null } = {}) {
     if (typeof token !== 'string' || token === '') return null;
@@ -82,6 +83,24 @@ export function createHostLiveness({
 
   function leave(token) {
     if (typeof token === 'string' && sessions.delete(token)) notifyChange();
+  }
+
+  /**
+   * 巡检占用变化：客户端进程退出不会主动调用 leave，只能由定时巡检比对签名。
+   * 先移除已退出进程的登记，再在签名变化时通知监听者（组合根据此发布 host.state，
+   * 让已打开窗口重新拉取 host.status/occupancy 并刷新停止菜单）；纯读场景仍走 snapshot。
+   */
+  function refresh() {
+    let pruned = false;
+    for (const [token, entry] of [...sessions.entries()]) {
+      if (entry.record !== null && !alive(entry.record.pid)) {
+        sessions.delete(token);
+        pruned = true;
+      }
+    }
+    const before = lastSignature;
+    notifyChange();
+    return pruned || lastSignature !== before;
   }
 
   function operationBegin(operationId, { token = null, clientId = null, kind = 'rpc' } = {}) {
@@ -192,6 +211,7 @@ export function createHostLiveness({
   return Object.freeze({
     touch,
     leave,
+    refresh,
     operationBegin,
     operationEnd,
     snapshot,

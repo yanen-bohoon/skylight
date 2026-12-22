@@ -77,6 +77,40 @@ function advance(env, ms) {
   env.host.events.publish('host.state', { host: { state: 'running' } });
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 直接发起一次 WS upgrade，返回握手状态码（101 表示连接成功）。 */
+function wsUpgradeStatus(url) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const ws = new WebSocket(url);
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      try { ws.terminate?.(); } catch { /* 已关闭 */ }
+      resolve(status);
+    };
+    ws.once('open', () => finish(101));
+    ws.once('unexpected-response', (_request, response) => {
+      response.resume?.();
+      finish(response.statusCode);
+    });
+    ws.once('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+  });
+}
+
+async function waitFor(predicate, label, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+    await sleep(10);
+  }
+}
+
 test('a: 共享时关窗不中断 Agent（MCP 仍连着 Host 存活）', async () => {
   const env = await fixture();
   try {
@@ -259,4 +293,213 @@ test('liveness: 进程退出后残留登记不再算占用；未知 pid 保守�
 test('liveness: defaultIsProcessAlive handles current pid and dead pid', () => {
   assert.equal(defaultIsProcessAlive(process.pid), true);
   assert.equal(defaultIsProcessAlive(0), true, '未知 pid 保守算活着');
+});
+
+test('AUD-0453: 进行中的有界操作进入受保护任务；状态/停止控制本身不计入', async () => {
+  let releaseList = null;
+  const gate = new Promise((resolve) => { releaseList = resolve; });
+  let entered = null;
+  const enteredList = new Promise((resolve) => { entered = resolve; });
+  const env = await fixture({
+    services: () => ({
+      sessions: {
+        listSessions: () => [],
+        getSession: () => null,
+        subscribe: () => () => {},
+        dispose: async () => {},
+      },
+      catalog: {
+        list: async () => {
+          entered();
+          await gate;
+          return [];
+        },
+      },
+    }),
+  });
+  try {
+    const baseline = await env.rpc('host.status', {});
+    assert.equal(baseline.body.value.host.occupancy.exclusive, true, 'host.status 自身不算进行中的操作');
+    assert.deepEqual(baseline.body.value.host.occupancy.tasks, []);
+
+    const pending = env.rpc('ports.list', {});
+    await enteredList;
+    const status = await env.rpc('host.status', {});
+    const occupancy = status.body.value.host.occupancy;
+    assert.equal(occupancy.exclusive, false, '有在飞操作时不是独占');
+    assert.equal(occupancy.tasks.includes('有 1 个进行中的操作'), true, '操作数只算真正的业务操作');
+    assert.equal(occupancy.reasons.some((reason) => reason.includes('进行中的操作')), true);
+
+    const denied = await env.rpc('host.shutdown', { reason: 'menu' });
+    assert.equal(denied.status, 400);
+    assert.equal(denied.body.error.code, 'host/human-only', '进行中的操作使显式停止被原子拒绝');
+    assert.match(denied.body.error.message, /进行中的操作/);
+    assert.equal(env.host.state, 'running');
+    await sleep(650);
+    assert.equal(env.host.state, 'running', '进行中的操作阻止空闲退出（跨过巡检与去抖）');
+
+    releaseList([]);
+    const finished = await pending;
+    assert.equal(finished.status, 200);
+    const after = await env.rpc('host.status', {});
+    assert.equal(after.body.value.host.occupancy.exclusive, true, '操作收尾后恢复独占');
+    assert.deepEqual(after.body.value.host.occupancy.tasks, []);
+  } finally {
+    releaseList([]);
+    await env.cleanup();
+  }
+});
+
+test('AUD-0455: 非法/未知令牌的 /rpc 不产生幻影占用，Host 仍能空闲退出', async () => {
+  const env = await fixture();
+  try {
+    const ws = await env.shellEvents();
+    const badTokens = ['bad-token', 'A'.repeat(43)];
+    for (const bad of badTokens) {
+      const denied = await env.rpc('host.status', {}, bad);
+      assert.equal(denied.status, 401, `非法令牌 ${bad.slice(0, 8)}… 必须 401`);
+    }
+    assert.equal(env.host.liveness.snapshot().clients.length, 0, '未授权调用不得留下占用');
+    const status = await env.rpc('host.status', {});
+    assert.equal(status.body.value.host.occupancy.exclusive, true, '非法令牌不影响独占判定');
+    assert.deepEqual(status.body.value.host.occupancy.tasks, []);
+
+    ws.close();
+    const result = await env.waitIdleExit();
+    assert.ok(result !== null, '没有幻影占用后最后客户端离开即可空闲退出');
+    assert.equal(env.host.state, 'stopped');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('AUD-0458: 空闲退出受理时同样关上闸门，drain 期间新连接收到 409', async () => {
+  let release = null;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const env = await fixture();
+  try {
+    env.host.registry.add({
+      id: 'idle-slow-1',
+      kind: 'serial',
+      session: { close: () => gate, getInfo: () => ({ id: 'idle-slow-1', openedAt: 1 }) },
+      meta: { projectKey: null, openedAt: 1 },
+    });
+    const ws = await env.shellEvents();
+    ws.close();
+    await waitFor(
+      () => env.host.liveness.gateClosed === true && env.host.shutdown.stopping === true,
+      'idle shutdown accepted',
+    );
+    assert.equal(env.host.state, 'running', '慢会话尚未关完，Host 仍在 drain');
+    const lateRpc = await env.rpc('sessions.list', {});
+    assert.equal(lateRpc.status, 409, '空闲退出受理后新 /rpc 返回 409');
+    const lateRegister = await env.register('mcp', 777);
+    assert.equal(lateRegister.status, 409, '空闲退出受理后新注册返回 409');
+    const lateMcp = await fetch(`${env.host.url}${ENDPOINTS.MCP}?${TOKEN_QUERY}=${env.host.token}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(lateMcp.status, 409, '空闲退出受理后新 /mcp 返回 409');
+    const lateEvents = await wsUpgradeStatus(
+      `${env.host.url.replace('http://', 'ws://')}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${env.host.token}&client=shell`,
+    );
+    assert.equal(lateEvents, 409, '空闲退出受理后新 /events 返回 409');
+    assert.equal(env.host.state, 'running');
+  } finally {
+    release();
+    await env.cleanup();
+  }
+});
+
+test('AUD-0456: 停止受理后项目级令牌的 /events 同样被闸门拒绝 409', async () => {
+  let release = null;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const env = await fixture();
+  try {
+    env.host.registry.add({
+      id: 'project-events-slow-1',
+      kind: 'serial',
+      session: { close: () => gate, getInfo: () => ({ id: 'project-events-slow-1', openedAt: 1 }) },
+      meta: { projectKey: null, openedAt: 1 },
+    });
+    // pid 不在 alive 集合里：登记记录存在但进程已退出，不算占用，仍可用其令牌打 /events。
+    const registered = await env.register('mcp', 987654);
+    assert.equal(registered.status, 200);
+    const accepted = await env.rpc('host.shutdown', { reason: 'menu' });
+    assert.equal(accepted.status, 200);
+    await waitFor(
+      () => env.host.liveness.gateClosed === true && env.host.shutdown.stopping === true,
+      'explicit shutdown accepted',
+    );
+    const projectEvents = await wsUpgradeStatus(
+      `${env.host.url.replace('http://', 'ws://')}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${registered.body.token}&client=cli`,
+    );
+    assert.equal(projectEvents, 409, '项目级令牌 /events 不能绕过停止闸门');
+    const rootEvents = await wsUpgradeStatus(
+      `${env.host.url.replace('http://', 'ws://')}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${env.host.token}&client=shell`,
+    );
+    assert.equal(rootEvents, 409, 'root 令牌 /events 同样被拒绝');
+    assert.equal(env.host.state, 'running');
+  } finally {
+    release();
+    await env.cleanup();
+  }
+});
+
+test('AUD-0468: 客户端进程退出后巡检比对占用签名并发布 host.state', async () => {
+  const env = await fixture();
+  try {
+    const pid = 43211;
+    env.alive.add(pid);
+    const ws = await env.shellEvents();
+    const frames = [];
+    ws.on('message', (data) => {
+      try {
+        frames.push(JSON.parse(String(data)));
+      } catch {
+        // 非 JSON 帧忽略
+      }
+    });
+    const registered = await env.register('mcp', pid);
+    assert.equal(registered.status, 200);
+    const before = await env.rpc('host.status', {});
+    assert.equal(before.body.value.host.occupancy.exclusive, false, '活着的 MCP 占用 Host');
+
+    const mark = frames.length;
+    env.alive.delete(pid);
+    await waitFor(
+      () => frames.slice(mark).some((frame) => frame?.type === 'host.state'),
+      'host.state after client process exit',
+    );
+    const after = await env.rpc('host.status', {});
+    assert.equal(after.body.value.host.occupancy.exclusive, true, '进程退出后占用快照刷新为独占');
+    assert.deepEqual(after.body.value.host.occupancy.reasons, []);
+    ws.close();
+    const result = await env.waitIdleExit();
+    assert.ok(result !== null, '已退出的客户端不再阻止 Host 空闲退出');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('liveness: refresh 在客户端进程退出时通知变化，无变化不重复通知', () => {
+  let clock = 1000;
+  const alive = new Set([22]);
+  const snapshots = [];
+  const unit = createHostLiveness({
+    now: () => clock,
+    isProcessAlive: (pid) => alive.has(pid),
+    idleGraceMs: 0,
+  });
+  unit.onOccupancyChange(() => snapshots.push(unit.snapshot()));
+  unit.touch('mcp-1', { record: { kind: 'mcp', pid: 22 } });
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].exclusive, false);
+  alive.delete(22);
+  clock += 100;
+  assert.equal(unit.refresh(), true);
+  assert.equal(snapshots.length, 2);
+  assert.equal(snapshots[1].exclusive, true);
+  assert.equal(unit.refresh(), false, '签名无变化时不重复通知');
 });

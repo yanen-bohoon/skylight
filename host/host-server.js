@@ -266,7 +266,8 @@ function eventsQueryOf(request) {
 function rejectUpgrade(socket, status) {
   const reason = status === STATUS_UNAUTHORIZED
     ? 'Unauthorized'
-    : status === STATUS_NOT_FOUND ? 'Not Found' : 'Forbidden';
+    : status === STATUS_NOT_FOUND ? 'Not Found'
+      : status === STATUS_CONFLICT ? 'Conflict' : 'Forbidden';
   try {
     socket.write?.(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   } finally {
@@ -410,9 +411,15 @@ export function createHostServer({
 
   function touchClient(token, { record = undefined } = {}) {
     if (liveness === null || typeof token !== 'string' || token === '') return;
+    // 只有通过注册表令牌校验的调用才允许改变占用：未知/非法 token 若先 touch 成
+    // `record:null`，会被 snapshot 当成永久存活的未知客户端（作用域永远不独占）。
+    const scope = scopeOfToken(token);
+    if (scope === null) return;
     // root token 不产生持久占用：shell 是本应用面板，cli/mcp 是瞬时请求（走 transient 操作）。
-    if (scopeOfToken(token)?.level === 'global') return;
-    liveness.touch(token, { record: record === undefined ? registeredRecord(token) : record });
+    if (scope.level === 'global') return;
+    const resolved = record === undefined ? registeredRecord(token) : record;
+    if (resolved === null || resolved === undefined) return;
+    liveness.touch(token, { record: resolved });
   }
 
   function beginTransientOperation({ token, operationId, claimedKind }) {
@@ -459,9 +466,11 @@ export function createHostServer({
       if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
         return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
       }
-      touchClient(token, { claimedKind: body?.client?.kind });
+      // 先确认令牌能解析出作用域，再登记占用；非法令牌交给分派器回 401，不留下占用。
+      const callerScope = scopeOfToken(token);
+      if (callerScope !== null) touchClient(token, { claimedKind: body?.client?.kind });
       const transientId = operation.operationId ?? `req:${++transientSeq}`;
-      const tracksTransient = scopeOfToken(token)?.level === 'global'
+      const tracksTransient = callerScope?.level === 'global'
         && !isAppShellRequest(token, body?.client?.kind);
       if (tracksTransient) {
         beginTransientOperation({ token, operationId: transientId, claimedKind: body?.client?.kind });
@@ -682,12 +691,12 @@ export function createHostServer({
     const token = clientTokenOf(request);
     const scope = scopeOfToken(token);
     if (scope === null) return rejectUpgrade(socket, STATUS_UNAUTHORIZED);
-    if (liveness !== null && scope.level === 'global' && !liveness.admitsNewConnection()) {
+    if (liveness !== null && !liveness.admitsNewConnection()) {
       return rejectUpgrade(socket, STATUS_CONFLICT);
     }
     if (events === null || typeof events?.subscribe !== 'function') return rejectUpgrade(socket, STATUS_INTERNAL);
     const query = eventsQueryOf(request);
-    touchClient(token, { record: null });
+    touchClient(token);
     wsServer ??= new (await loadWebSocketServer(WebSocketServer))({ noServer: true });
     wsServer.handleUpgrade(request, socket, head, (ws) => {
       // 壳自报 `client=shell&shellPid=<pid>&window=open|hidden`：主机只记录、不遥控窗口。

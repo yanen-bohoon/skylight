@@ -16,7 +16,7 @@ import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
-import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { ACTION_NAMES, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
@@ -584,10 +584,16 @@ export async function createMainHost({
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
   const aliveProbe = isProcessAlive === undefined ? defaultIsProcessAlive : isProcessAlive;
+  // 受保护任务里的"未收尾的有界操作"来自真实动作分派器的登记表；但读取占用快照
+  // 和发起停止控制本身就是 `/rpc host.status` / `/rpc host.shutdown`，它们不能把
+  // 自己的在飞操作算成受保护任务（否则快照永远不独占、`beginStop` 永远被自己拒绝）。
+  const controlOperations = Object.freeze([ACTION_NAMES.HOST[0], ACTION_NAMES.HOST[1]]);
   const protectedWork = () => protectedWorkOf({
     sessions: host.services?.sessions,
     debug: host.services?.debugTools,
-    operations: host.operations,
+    operations: {
+      stats: () => host.dispatcher?.operationStats?.({ excludeActions: controlOperations }) ?? { active: 0 },
+    },
   });
   const liveness = createHostLiveness({ isProcessAlive: aliveProbe, now, idleGraceMs });
   const host = {
@@ -906,9 +912,21 @@ export async function createMainHost({
         protectedWork: protectedWork(),
       });
       if (!current.canIdleExit) return;
-      // 内部停机：与显式停止不同，不需要原子占用闸门（此刻已经确认空闲）。
-      const accepted = await host.shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'idle' });
-      if (accepted.ok !== true) return;
+      // 内部空闲退出同样走原子复核 + 关上闸门（AUD-0458）：受理后重开窗口/新客户端
+      // 只能收到 409 host/shutting-down，不能在 drain 期间抢入刚停下的 Host。
+      let accepted;
+      try {
+        accepted = await host.requestShutdown(ROOT_SHELL_IDENTITY, { reason: 'idle' });
+      } catch (error) {
+        liveness.cancelStop();
+        warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
+        return;
+      }
+      if (accepted.ok !== true) {
+        liveness.cancelStop();
+        return;
+      }
+      if (accepted.value?.alreadyStopping === true) return;
       host.shutdown.run({ reason: 'idle' }).then(
         async (result) => {
           await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
@@ -947,8 +965,12 @@ export async function createMainHost({
       return result;
     };
   }
-  // /events 连接断开不经过事件总线：用短周期空闲巡检兜住最后一条连接的离开。
-  const idlePoll = setInterval(evaluateIdle, 500);
+  // /events 连接断开不经过事件总线：用短周期巡检兜住最后一条连接的离开；
+  // 同一拍也 refresh 占用签名，让已退出客户端进程的变化及时发布 host.state。
+  const idlePoll = setInterval(() => {
+    if (host.state === 'running' && !host.shutdown.stopping) liveness.refresh();
+    evaluateIdle();
+  }, 500);
   idlePoll.unref?.();
   const disposeOriginal = host.dispose;
   host.dispose = () => {
