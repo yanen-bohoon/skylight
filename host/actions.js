@@ -2094,6 +2094,46 @@ export function createActionDispatcher({
   // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
   const operationRegistry = operations ?? createOperationRegistry({ now });
 
+  /**
+   * 把请求参数里的项目提示（`projectKey` 与 `scope.projectKey`）交由注册表解析。
+   * 只读克隆，不改调用方请求对象；非路径/未命中/注册表缺席/读取失败都保持原值。
+   */
+  async function resolveProjectHints(body, registryServices) {
+    const projects = registryServices?.projects;
+    if (projects === null || typeof projects !== 'object'
+      || typeof projects.resolveProjectInput !== 'function') {
+      return body;
+    }
+    const params = isPlainObject(body.params) ? body.params : null;
+    if (params === null) return body;
+    const resolveOne = async (value) => {
+      if (typeof value !== 'string') return value;
+      try {
+        const resolved = await projects.resolveProjectInput(value);
+        return typeof resolved === 'string' ? resolved : value;
+      } catch {
+        return value;
+      }
+    };
+    let nextParams = params;
+    let changed = false;
+    if (Object.hasOwn(params, 'projectKey')) {
+      const resolved = await resolveOne(params.projectKey);
+      if (resolved !== params.projectKey) {
+        nextParams = { ...nextParams, projectKey: resolved };
+        changed = true;
+      }
+    }
+    if (isPlainObject(nextParams.scope) && Object.hasOwn(nextParams.scope, 'projectKey')) {
+      const resolved = await resolveOne(nextParams.scope.projectKey);
+      if (resolved !== nextParams.scope.projectKey) {
+        nextParams = { ...nextParams, scope: { ...nextParams.scope, projectKey: resolved } };
+        changed = true;
+      }
+    }
+    return changed ? { ...body, params: nextParams } : body;
+  }
+
   const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null) => ({
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
@@ -2133,8 +2173,8 @@ export function createActionDispatcher({
   async function runRequest(body, options = {}, registry, { internal = false } = {}) {
     const source = options !== null && typeof options === 'object' ? options : {};
     const { token } = source;
-    const request = isPlainObject(body) ? body : {};
-    const client = isPlainObject(request.client) ? request.client : {};
+    const rawRequest = isPlainObject(body) ? body : {};
+    const client = isPlainObject(rawRequest.client) ? rawRequest.client : {};
 
     // ① 令牌先于一切（含参数）：没有令牌的调用方不该从错误文案里读出参数规则。
     //    这里只做**形状**判断（§4.1：43 字符 base64url），真正的解析在第 ⑤ 步、只做一次。
@@ -2148,10 +2188,15 @@ export function createActionDispatcher({
     }
 
     // ③ 41 个之外的请求是主机侧的问题，不是参数错。
-    const row = typeof request.action === 'string' ? registry.get(request.action) : undefined;
+    const row = typeof rawRequest.action === 'string' ? registry.get(rawRequest.action) : undefined;
     if (row === undefined) {
-      return failure(INTERNAL, `${internal === true ? '未知内部动作' : '未知动作'} ${String(request.action)}`);
+      return failure(INTERNAL, `${internal === true ? '未知内部动作' : '未知动作'} ${String(rawRequest.action)}`);
     }
+
+    // ③a owner 2026-12-22：工具/RPC 的 `project`（映射为 projectKey 提示）若是已注册项目的源文件夹
+    //     路径，统一在任何校验/授权/处理器之前解析成项目键；非路径/未命中保持原值。解析失败原样
+    //     继续走既有授权，绝不放宽令牌作用域。
+    const request = await resolveProjectHints(rawRequest, services);
 
     // ④ 参数形状：只有一个码（B1）。Δ1 的级别白名单在这里，所以 `level:'session'` 先报形状错，
     //    不会被越权码盖住（"显式拒绝"与"级别不对"是两件事，壳要能分开排查）。

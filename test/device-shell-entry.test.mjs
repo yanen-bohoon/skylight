@@ -244,7 +244,7 @@ test('4A: 设备读落 host-audit（谁/项目/设备/时间），同一轮询�
       assert.equal(document.entries.length, 3);
       assert.equal(document.entries.at(-1).at, T0 + 30_001);
       // 公开 41 动作的审计词汇没有被设备读污染。
-      assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state'], '壳能力名单精确到名字（v1.3 起旧 D1/D4 调试入口已删除）');
+      assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete'], '壳能力名单精确到名字（设备投影 + 项目注册表）');
       assert.deepEqual(INTERNAL_ACTION_NAMES.DEVICES, ['devices.list', 'devices.state']);
     } finally {
       await rm(directory, { recursive: true, force: true });

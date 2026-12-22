@@ -36,6 +36,7 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
         "ports.list",
+        "projects.list", "projects.create",
 ];
 
 /// B6：只读观测轮询间隔（与 Electron v1.3 `DEVICE_STATUS_POLL_MS` 同口径）。
@@ -154,6 +155,55 @@ pub(crate) fn parse_ports(value: &Json) -> Vec<PortInfo> {
         .collect()
 }
 
+/// 持久化项目注册表投影（壳专用 `projects.list`/`projects.create`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectInfo {
+    pub key: String,
+    pub name: String,
+    pub folders: Vec<String>,
+}
+
+fn parse_project_row(row: &Json) -> Option<ProjectInfo> {
+    let key = row.get("key").and_then(Json::as_str).unwrap_or("").trim().to_string();
+    if key.is_empty() {
+        return None;
+    }
+    let name = row.get("name").and_then(Json::as_str).unwrap_or("").trim().to_string();
+    let folders = row
+        .get("folders")
+        .and_then(Json::as_array)
+        .map(|values| values.iter().filter_map(Json::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    Some(ProjectInfo {
+        name: if name.is_empty() { key.clone() } else { name },
+        key,
+        folders,
+    })
+}
+
+/// 解析 `projects.list` 的 `value.projects`。
+pub(crate) fn parse_projects(value: &Json) -> Vec<ProjectInfo> {
+    let Some(rows) = value.get("projects").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    rows.iter().filter_map(parse_project_row).collect()
+}
+
+/// 解析 `projects.create` 的 `value.project`。
+pub(crate) fn parse_project(value: &Json) -> Option<ProjectInfo> {
+    value.get("project").and_then(parse_project_row)
+}
+
+/// 构造 `projects.create` 参数（名称与源文件夹都由 Host 再次校验与规范化）。
+pub(crate) fn project_create_params(name: &str, folders: &[String]) -> String {
+    let folders = folders
+        .iter()
+        .map(|folder| format!("\"{}\"", json_escape(folder)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"name\":\"{}\",\"folders\":[{}]}}", json_escape(name), folders)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogStreamState {
     Connecting,
@@ -245,6 +295,10 @@ pub enum HostEvent {
     DeviceList { json: Json, at: f64 },
     /// R5 §5：`ports.list` 的原始信封结果（只读端口目录）。
     Ports { request_id: u64, outcome: Result<Json, RpcFailure> },
+    /// 项目注册表列表结果（壳专用 `projects.list`）。
+    ProjectsList { request_id: u64, outcome: Result<Vec<ProjectInfo>, RpcFailure> },
+    /// 项目创建结果（壳专用 `projects.create`）。
+    ProjectCreated { request_id: u64, outcome: Result<ProjectInfo, RpcFailure> },
     /// B6：某匹配设备的 `devices.state` 只读投影（含 `recent`）。
     DeviceState { device_id: String, json: Json, at: f64 },
     /// B6：单设备状态读取失败（保留上一拍数据并提示）。
@@ -353,6 +407,9 @@ pub(crate) enum HostCommand {
     B6(B6Request),
     /// R5 §5：新建会话打开期间的端口目录轮询（只读 `ports.list`，独立线程）。
     PortsList { request_id: u64 },
+    /// 项目注册表查询与创建（壳专用，经独立单槽线程，不阻塞会话命令）。
+    ProjectsList { request_id: u64 },
+    ProjectCreate { request_id: u64, name: String, folders: Vec<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -494,6 +551,11 @@ fn spawn_with_commands(
     }
 }
 
+enum ProjectCommand {
+    List { request_id: u64 },
+    Create { request_id: u64, name: String, folders: Vec<String> },
+}
+
 fn run_commands(
     commands: Receiver<HostCommand>,
     endpoint: SharedEndpoint,
@@ -537,6 +599,36 @@ fn run_commands(
         thread::spawn(move || while let Ok((ep, request_id)) = ports_rx.recv() {
             let outcome = rpc_envelope(&ep.host, ep.port, &ep.token, "ports.list", "{}", Duration::from_secs(10));
             send_main(&events, HostEvent::Ports { request_id, outcome });
+            wake();
+        });
+    }
+    // 项目注册表读写也走独立单槽线程，避免阻塞会话命令；请求由主线程按 request_id 过滤。
+    let (projects_tx, projects_rx) = std::sync::mpsc::sync_channel::<(Endpoint, ProjectCommand)>(4);
+    {
+        let (events, wake) = (tx.clone(), waker.clone());
+        thread::spawn(move || while let Ok((ep, command)) = projects_rx.recv() {
+            match command {
+                ProjectCommand::List { request_id } => {
+                    let outcome = rpc_envelope(
+                        &ep.host, ep.port, &ep.token, "projects.list", "{}", Duration::from_secs(10),
+                    )
+                    .map(|value| parse_projects(&value));
+                    send_main(&events, HostEvent::ProjectsList { request_id, outcome });
+                }
+                ProjectCommand::Create { request_id, name, folders } => {
+                    let params = project_create_params(&name, &folders);
+                    let outcome = rpc_envelope(
+                        &ep.host, ep.port, &ep.token, "projects.create", &params, Duration::from_secs(10),
+                    )
+                    .and_then(|value| parse_project(&value).ok_or_else(|| RpcFailure {
+                        code: "host/invalid-json".to_string(),
+                        message: "projects.create 响应缺少 project".to_string(),
+                        status: Some(200),
+                        transport: false,
+                    }));
+                    send_main(&events, HostEvent::ProjectCreated { request_id, outcome });
+                }
+            }
             wake();
         });
     }
@@ -592,6 +684,60 @@ fn run_commands(
                             status: None,
                             transport: false,
                         }),
+                    },
+                ),
+            }
+            waker();
+            continue;
+        }
+        let project_failure = |code: &str, message: &str| RpcFailure {
+            code: code.to_string(),
+            message: message.to_string(),
+            status: None,
+            transport: false,
+        };
+        if let HostCommand::ProjectsList { request_id } = command {
+            match current {
+                Some(ep) => {
+                    if projects_tx.try_send((ep, ProjectCommand::List { request_id })).is_err() {
+                        send_main(
+                            &tx,
+                            HostEvent::ProjectsList {
+                                request_id,
+                                outcome: Err(project_failure("window/busy", "项目请求队列已满")),
+                            },
+                        );
+                    }
+                }
+                None => send_main(
+                    &tx,
+                    HostEvent::ProjectsList {
+                        request_id,
+                        outcome: Err(project_failure("host/not-ready", "Host 尚未就绪")),
+                    },
+                ),
+            }
+            waker();
+            continue;
+        }
+        if let HostCommand::ProjectCreate { request_id, name, folders } = command {
+            match current {
+                Some(ep) => {
+                    if projects_tx.try_send((ep, ProjectCommand::Create { request_id, name, folders })).is_err() {
+                        send_main(
+                            &tx,
+                            HostEvent::ProjectCreated {
+                                request_id,
+                                outcome: Err(project_failure("window/busy", "项目请求队列已满")),
+                            },
+                        );
+                    }
+                }
+                None => send_main(
+                    &tx,
+                    HostEvent::ProjectCreated {
+                        request_id,
+                        outcome: Err(project_failure("host/not-ready", "Host 尚未就绪")),
                     },
                 ),
             }
@@ -684,7 +830,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::Flash(..) | HostCommand::FlashCancel(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::Flash(..) | HostCommand::FlashCancel(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } => unreachable!(),
         HostCommand::Activate(target) => {
             let params = match target {
                 Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
@@ -2852,6 +2998,7 @@ mod readonly_guard {
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
         "ports.list",
+        "projects.list", "projects.create",
     ];
     /// host_source.rs 里静态出现的 rpc / rpc_envelope 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
     const EXPECTED_CALL_SITES: &[&str] = &[
@@ -2868,6 +3015,7 @@ mod readonly_guard {
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
         "ports.list",
+        "projects.list", "projects.create",
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
@@ -3128,6 +3276,32 @@ mod readonly_guard {
                 .iter()
                 .map(|port| (port.path.clone(), port.name.clone(), port.in_use))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn project_parsing_and_create_params_are_escaped() {
+        let value = super::parse_json(
+            r#"{"projects":[{"key":"embedded-a","name":"嵌入式 A","folders":["C:\\Work\\EmbA"]},{"key":"legacy"}]}"#,
+        )
+        .unwrap();
+        let projects = super::parse_projects(&value);
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].key, "embedded-a");
+        assert_eq!(projects[0].name, "嵌入式 A");
+        assert_eq!(projects[0].folders, vec!["C:\\Work\\EmbA"]);
+        assert_eq!(projects[1].name, "legacy");
+        assert!(projects[1].folders.is_empty());
+        let created = super::parse_json(
+            r#"{"project":{"key":"project","name":"项目","folders":["C:\\Work\\\"A"]}}"#,
+        )
+        .unwrap();
+        let parsed = super::parse_project(&created).unwrap();
+        assert_eq!(parsed.name, "项目");
+        assert_eq!(parsed.folders, vec!["C:\\Work\\\"A"]);
+        assert_eq!(
+            super::project_create_params("项目 \"A\"", &["C:\\Work\\A".to_string()]),
+            r#"{"name":"项目 \"A\"","folders":["C:\\Work\\A"]}"#
         );
     }
 

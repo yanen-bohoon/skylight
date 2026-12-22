@@ -306,6 +306,7 @@ export function createHostServer({
   now = Date.now,
   log = (message) => console.warn(message),
   liveness = null,
+  projects = null,
   occupancyContext = () => ({}),
 } = {}) {
   const startedAt = now();
@@ -649,7 +650,18 @@ export function createHostServer({
     // U7 裁定 A：端点层的 `project?` 别名成 `projectKey`（`register()` 入参保持 projectKey）。
     // `kind:'mcp'` 必须显式给合法项目键（v3 §5.4.3）：缺省/空白/保留名/`uncategorized` 都不接受。
     // `kind:'cli'` 保留 `resolveProjectKey` 的 `uncategorized` 兼容默认。
-    const requestedProject = body.projectKey ?? body.project;
+    let requestedProject = body.projectKey ?? body.project;
+    // owner 2026-12-22：注册时若 project 传入已注册项目的源文件夹路径，先解析为项目键再校验/绑定；
+    // 注册仍只认 root token（上面已验），解析失败/未命中保持原值走原校验，不放宽鉴权。
+    if (typeof requestedProject === 'string' && projects !== null
+      && typeof projects.resolveProjectInput === 'function') {
+      try {
+        const resolved = await projects.resolveProjectInput(requestedProject);
+        if (typeof resolved === 'string') requestedProject = resolved;
+      } catch {
+        // 保持原值：让既有的参数校验/注册流程按原样处理。
+      }
+    }
     let projectKey;
     if (body.kind === 'mcp') {
       const problem = mcpProjectKeyProblem(requestedProject);

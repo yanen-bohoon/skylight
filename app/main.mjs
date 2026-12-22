@@ -748,6 +748,7 @@ export async function createMainHost({
       events: host.events,
       host: () => ({ state: host.state, pid: process.pid, startedAt: host.startedAt, version: hostVersion() }),
       liveness,
+      projects: wired?.projects ?? null,
       occupancyContext: () => ({ protectedWork: protectedWork() }),
       log: warn,
     })

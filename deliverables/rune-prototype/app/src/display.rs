@@ -81,6 +81,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.new_session_modal {
         root = root.child(new_session_modal(s, &t, cx.window_size().1));
     }
+    // 独立「创建项目」对话框（dialog 30）。
+    if s.project_dialog.open {
+        root = root.child(project_create_dialog(s, &t, cx.window_size().1));
+    }
     // R2 39：过滤弹层（dialog 30）。
     if s.filter_open {
         root = root.child(filter_sheet(s, &t));
@@ -338,46 +342,49 @@ fn selected_port_label(s: &State, modal: bool) -> String {
 }
 
 fn project_label(s: &State) -> String {
-    if s.new_session_project.is_empty() {
-        "不分组（默认）".to_string()
-    } else {
-        s.new_session_project.clone()
-    }
+    crate::projects::project_choice_label(&s.new_session_project, &s.host_projects)
 }
 
 fn ssh_project_label(s: &State) -> String {
-    if s.ssh.project.is_empty() {
-        "不分组（默认）".to_string()
-    } else {
-        s.ssh.project.clone()
-    }
+    crate::projects::project_choice_label(&s.ssh.project, &s.host_projects)
 }
 
-/// 旧 `#newSessionProjects`：会话项目 + 当前选择，排除空/未分类，按 localeCompare 排序。
+/// 旧 `#newSessionProjects`：注册项目（含 0 会话）+ 会话项目 + 当前选择，
+/// 排除空/未分组，用注册名显示并按名称排序；永不把原始 `uncategorized` 画出去。
 fn project_items(s: &State) -> Vec<DropdownItem> {
     let mut items = vec![item("", "不分组（默认）")];
-    let mut projects: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for project in &s.host_projects {
+        if !keys.contains(&project.key) {
+            keys.push(project.key.clone());
+        }
+    }
     for session in &s.host_sessions {
-        let project = session.project.trim();
-        if project.is_empty() || project == "未分类" || projects.iter().any(|value| value == project) {
+        let key = crate::projects::project_group_key(&session.project);
+        if key == crate::projects::UNCATEGORIZED_KEY || keys.contains(&key) {
             continue;
         }
-        projects.push(project.to_string());
+        keys.push(key);
     }
-    let current = s.new_session_project.trim();
-    if !current.is_empty()
-        && current != "未分类"
-        && !projects.iter().any(|value| value == current)
-    {
-        projects.push(current.to_string());
+    let current = crate::projects::project_group_key(&s.new_session_project);
+    if current != crate::projects::UNCATEGORIZED_KEY && !keys.contains(&current) {
+        keys.push(current);
     }
-    projects.sort_by(|a, b| {
-        a.to_lowercase()
-            .cmp(&b.to_lowercase())
+    let current_ssh = crate::projects::project_group_key(&s.ssh.project);
+    if current_ssh != crate::projects::UNCATEGORIZED_KEY && !keys.contains(&current_ssh) {
+        keys.push(current_ssh);
+    }
+    keys.sort_by(|a, b| {
+        let left = crate::projects::project_display_name(a, &s.host_projects);
+        let right = crate::projects::project_display_name(b, &s.host_projects);
+        left.to_lowercase()
+            .cmp(&right.to_lowercase())
+            .then_with(|| left.cmp(&right))
             .then_with(|| a.cmp(b))
     });
-    for project in projects {
-        items.push(item(project.clone(), project));
+    for key in keys {
+        let label = crate::projects::project_display_name(&key, &s.host_projects);
+        items.push(item(key, label));
     }
     items
 }
@@ -450,7 +457,7 @@ fn profile_items(s: &State, empty_label: &'static str) -> Vec<DropdownItem> {
 }
 
 fn branch_items(s: &State) -> Vec<DropdownItem> {
-    let mut items = vec![item("", "未分类（不借枝）")];
+    let mut items = vec![item("", "未分组（不借枝）")];
     for option in project_items(s).into_iter().skip(1) {
         items.push(option);
     }
@@ -458,10 +465,10 @@ fn branch_items(s: &State) -> Vec<DropdownItem> {
 }
 
 fn branch_label(s: &State) -> String {
-    if s.new_session_project.is_empty() {
-        "未分类（不借枝）".to_string()
+    if crate::projects::project_group_key(&s.new_session_project) == crate::projects::UNCATEGORIZED_KEY {
+        "未分组（不借枝）".to_string()
     } else {
-        s.new_session_project.clone()
+        crate::projects::project_display_name(&s.new_session_project, &s.host_projects)
     }
 }
 
@@ -1254,16 +1261,9 @@ fn section_header(s: &State, t: &tokens::Tokens) -> El {
                     "tree-new",
                     icons::FOLDER_PLUS,
                     t,
-                    "新建项目",
+                    "创建项目",
                     Some(|s: &mut State, _tx: &mut rune::Tx| {
-                        // R1 item 15：树头“新建项目”打开旧版 480px 居中模态，不再切侧栏卡。
-                        reset_new_session_draft(s);
-                        s.new_session_modal = true;
-                        s.new_session_modal_type = 0;
-                        s.new_session_stage = 1;
-                        s.new_session_open = false;
-                        s.selected = false;
-                        s.tab_open = false;
+                        s.project_dialog.open_new();
                     }),
                 )),
         )
@@ -1501,44 +1501,60 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
     if is_startup_loading(s) {
         return tree.child(tree_skeleton(t));
     }
-    if s.host_sessions.is_empty() {
+    if s.host_sessions.is_empty() && s.host_projects.is_empty() {
         return tree.child(tree_empty(s, t));
     }
     let query = if s.tree_search_open { s.tree_search.text.trim().to_lowercase() } else { String::new() };
     let searching = !query.is_empty();
     // 旧 tree.js:204-210：displayName + endpointLabel + project + agent 四段匹配。
     let matches = |session: &host_source::SessionInfo| {
-        query.is_empty()
-            || format!("{} {} {} {}", session.title(), session.endpoint(), session.project, session.agent)
-                .to_lowercase()
-                .contains(&query)
+        if query.is_empty() {
+            return true;
+        }
+        let label = crate::projects::project_display_name(&session.project, &s.host_projects);
+        format!("{} {} {} {}", session.title(), session.endpoint(), label, session.agent)
+            .to_lowercase()
+            .contains(&query)
     };
-    let mut projects: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for project in &s.host_projects {
+        keys.push(project.key.clone());
+    }
     for session in &s.host_sessions {
         if !matches(session) {
             continue;
         }
-        let project = if session.project.is_empty() { "未分类".to_string() } else { session.project.clone() };
-        if !projects.contains(&project) {
-            projects.push(project);
+        let key = crate::projects::project_group_key(&session.project);
+        if !keys.contains(&key) {
+            keys.push(key);
         }
     }
-    for project in projects {
+    // 注册项目始终显示（含 0 会话）；未分组只在有会话时才占一行（旧版树口径）。
+    let has_ungrouped = s.host_sessions.iter().any(|session| {
+        crate::projects::project_group_key(&session.project) == crate::projects::UNCATEGORIZED_KEY
+            && matches(session)
+    });
+    if has_ungrouped && !keys.iter().any(|key| key == crate::projects::UNCATEGORIZED_KEY) {
+        keys.push(crate::projects::UNCATEGORIZED_KEY.to_string());
+    }
+    keys.retain(|key| !searching || key == crate::projects::UNCATEGORIZED_KEY || {
+        let label = crate::projects::project_display_name(key, &s.host_projects);
+        label.to_lowercase().contains(&query)
+    });
+    for key in keys {
+        let label = crate::projects::project_display_name(&key, &s.host_projects);
         let in_project: Vec<&host_source::SessionInfo> = s
             .host_sessions
             .iter()
-            .filter(|session| {
-                let key = if session.project.is_empty() { "未分类" } else { session.project.as_str() };
-                key == project && matches(session)
-            })
+            .filter(|session| crate::projects::project_group_key(&session.project) == key && matches(session))
             .collect();
         let count = in_project.len();
         // 旧 tree.js:961：搜索时全展开（SEARCH_EXPANDED_MEMORY），不藏命中行。
-        let expanded = searching || !s.host_project_collapsed.contains(&project);
+        let expanded = searching || !s.host_project_collapsed.contains(&key);
         let child_active = in_project
             .iter()
             .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()));
-        tree = tree.child(host_project_row(s, t, &project, count, expanded, child_active));
+        tree = tree.child(host_project_row(s, t, &key, &label, count, expanded, child_active));
         if expanded {
             for session in in_project {
                 tree = tree.child(host_session_row(s, session, t));
@@ -1552,7 +1568,15 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
     tree
 }
 
-fn host_project_row(s: &State, t: &tokens::Tokens, project: &str, count: usize, expanded: bool, child_active: bool) -> El {
+fn host_project_row(
+    s: &State,
+    t: &tokens::Tokens,
+    project: &str,
+    label: &str,
+    count: usize,
+    expanded: bool,
+    child_active: bool,
+) -> El {
     let hovered = s.tree_hover_project.as_deref() == Some(project);
     let project_for_toggle = project.to_string();
     let project_for_hover = project.to_string();
@@ -1598,7 +1622,7 @@ fn host_project_row(s: &State, t: &tokens::Tokens, project: &str, count: usize, 
             }
         })
         .child(lead)
-        .child(text(project.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1).grow(1.0));
+        .child(text(label.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1).grow(1.0));
     if hovered {
         // 旧 window.html:450-456：计数与 ⋯ 只在悬停出现。
         row = row.child(text(count.to_string()).font(tokens::UI_11).color(t.text3));
@@ -2030,11 +2054,11 @@ fn host_hovercard(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El {
     } else {
         "—".to_string()
     };
-    // 旧 path 槽显示 info.project（未分类不占一行）；不再把 endpoint/path 单独画一行。
-    let project = if session.project.is_empty() || session.project == "未分类" {
+    // 旧 path 槽显示 info.project（未分组不占一行）；注册项目显示名称而非键。
+    let project = if crate::projects::project_group_key(&session.project) == crate::projects::UNCATEGORIZED_KEY {
         String::new()
     } else {
-        session.project.clone()
+        crate::projects::project_display_name(&session.project, &s.host_projects)
     };
     let time = relative_time_label(session.opened_at);
     let (state_label, dot_color) = hover_status_row(t, &session.state);
@@ -4767,7 +4791,7 @@ fn history_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         );
     }
     for (group_key, label, group) in [
-        ("uncategorized", "未分类", &uncategorized),
+        ("uncategorized", crate::projects::UNGROUPED_LABEL, &uncategorized),
         ("com", "COM", &com),
         ("ssh", "SSH", &ssh),
     ] {
@@ -6725,6 +6749,244 @@ fn new_session_action_state(
         .child(text(label).font(tokens::UI_12).color(if primary { Color::WHITE } else { t.text1 }))
 }
 
+/// 独立「创建项目」对话框：项目名称 + 源文件夹（本机原生文件夹选择器）+ 本地校验。
+fn project_create_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
+    let dialog = &s.project_dialog;
+    let mut body = col()
+        .key("project-create-body")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(10.0)
+        .child(
+            row()
+                .key("project-create-name")
+                .w_full()
+                .h(34.0)
+                .radius(8.0)
+                .fill(t.bg3)
+                .border(1.0, t.accent)
+                .items_center()
+                .px(10.0)
+                .gap(8.0)
+                .child(icons::icon16(icons::FOLDER_CLOSED, 16.0, t.text2, 1.0))
+                .child(
+                    text_input(&dialog.name, tokens::UI_12)
+                        .key("project-create-name-input")
+                        .grow(1.0)
+                        .h(30.0)
+                        .fill(Color::TRANSPARENT)
+                        .color(t.text1)
+                        .align_y(Align::Center)
+                        .placeholder("项目名称", t.text3)
+                        .max_len(40)
+                        .on_edit(|s: &mut State| &mut s.project_dialog.name),
+                ),
+        )
+        .child(text("源文件夹").font(tokens::UI_12_MED).color(t.text2))
+        .child(
+            col()
+                .key("project-create-folders-box")
+                .w_full()
+                .min_h(116.0)
+                .radius(10.0)
+                .fill(t.bg2)
+                .border(1.0, t.border3)
+                .border_dash(5.0, 4.0)
+                .items_center()
+                .justify_center()
+                .px(12.0)
+                .py(12.0)
+                .gap(10.0)
+                .child(
+                    text("在此电脑上添加文件夹 ▾")
+                        .key("project-create-add-hint")
+                        .font(tokens::UI_12)
+                        .color(t.text2),
+                )
+                .child(
+                    row()
+                        .key("project-create-add-folders")
+                        .h(28.0)
+                        .px(10.0)
+                        .radius(8.0)
+                        .fill(t.bg3)
+                        .border(0.5, t.border4)
+                        .hover_fill(t.hover)
+                        .items_center()
+                        .gap(6.0)
+                        .focusable(!dialog.submitting)
+                        .role("button")
+                        .label("添加")
+                        .disabled(dialog.submitting)
+                        .on_press(|_s: &mut State, tx: &mut rune::Tx| {
+                            tx.open_folders(
+                                rune::FileDialogOptions { title: "添加源文件夹".into(), ..Default::default() },
+                                |s: &mut crate::State,
+                                 result: rune::FileDialogFilesResult,
+                                 _tx: &mut rune::Tx| {
+                                    match result {
+                                        Ok(Some(paths)) => {
+                                            let picked: Vec<String> = paths
+                                                .iter()
+                                                .map(|path| path.to_string_lossy().into_owned())
+                                                .collect();
+                                            s.project_dialog.add_folders(&picked);
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            s.project_dialog.error = Some(format!("选择文件夹失败：{error}"));
+                                        }
+                                    }
+                                },
+                            );
+                        })
+                        .child(icons::icon16(icons::FOLDER_PLUS, 15.0, t.text1, 1.0))
+                        .child(text("添加").font(tokens::UI_12).color(t.text1)),
+                ),
+        );
+    if !dialog.folders.is_empty() {
+        for (index, folder) in dialog.folders.iter().enumerate() {
+            let display = folder.clone();
+            body = body.child(
+                row()
+                    .key(format!("project-create-folder-{index}"))
+                    .w_full()
+                    .min_h(30.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(t.bg3)
+                    .items_center()
+                    .gap(6.0)
+                    .child(icons::icon16(icons::FOLDER_CLOSED, 14.0, t.text2, 1.0))
+                    .child(text(display).font(tokens::UI_12).color(t.text1).truncate().grow(1.0))
+                    .child(
+                        el()
+                            .key(format!("project-create-folder-remove-{index}"))
+                            .size(20.0, 20.0)
+                            .center()
+                            .hover_fill(t.hover)
+                            .focusable(!dialog.submitting)
+                            .role("button")
+                            .label("移除文件夹")
+                            .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                                s.project_dialog.remove_folder(index);
+                            })
+                            .child(icons::icon(icons::CLOSE, 12.0, t.text2)),
+                    ),
+            );
+        }
+    }
+    if let Some(error) = &dialog.error {
+        body = body.child(
+            new_session_error_box(
+                &crate::SessionError::message(error),
+                t,
+            ),
+        );
+    }
+    let can_submit = !dialog.submitting;
+    col()
+        .key("project-create-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.bg0.alpha(0.72))
+        .backdrop_blur(2.0)
+        .items_center()
+        .pt((win_h * 0.12).max(12.0))
+        .child(
+            col()
+                .key("project-create-modal")
+                .w(520.0)
+                .max_h((win_h * 0.78).max(220.0))
+                .radius(24.0)
+                .fill(t.bg2)
+                .box_shadow(shutdown_card_shadow(t)[0])
+                .box_shadow(shutdown_card_shadow(t)[1])
+                .box_shadow(shutdown_card_shadow(t)[2])
+                .child(
+                    row()
+                        .key("project-create-head")
+                        .w_full()
+                        .h(52.0)
+                        .pl(20.0)
+                        .pr(16.0)
+                        .items_center()
+                        .justify_between()
+                        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                        .child(text("创建项目").font(tokens::UI_16_MED).color(t.text1))
+                        .child(
+                            el()
+                                .key("project-create-close")
+                                .size(28.0, 28.0)
+                                .radius(8.0)
+                                .center()
+                                .hover_fill(t.hover)
+                                .focusable(true)
+                                .role("button")
+                                .label("关闭")
+                                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                                    s.project_dialog.close();
+                                })
+                                .child(icons::icon(icons::CLOSE, 16.0, t.text2)),
+                        ),
+                )
+                .child(body)
+                .child(
+                    row()
+                        .key("project-create-foot")
+                        .w_full()
+                        .h(56.0)
+                        .pl(16.0)
+                        .pr(16.0)
+                        .gap(8.0)
+                        .justify_end()
+                        .items_center()
+                        .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+                        .child(new_session_action("project-create-cancel", "取消", false, t, |s| {
+                            s.project_dialog.close();
+                        }))
+                        .child(new_session_action_state(
+                            "project-create-submit",
+                            if dialog.submitting { "创建中…" } else { "创建项目" },
+                            true,
+                            can_submit,
+                            t,
+                            |s| submit_project_create(s),
+                        )),
+                ),
+        )
+}
+
+/// 本地校验通过后发 `projects.create`（壳专用动作）；错误留在对话框内。
+fn submit_project_create(s: &mut State) {
+    if s.project_dialog.submitting {
+        return;
+    }
+    match s.project_dialog.validate(&s.host_projects) {
+        Ok((name, folders)) => {
+            s.project_dialog.error = None;
+            let Some(tx) = &s.host_cmd else {
+                s.project_dialog.error = Some("Host 未连接".to_string());
+                return;
+            };
+            s.projects_seq += 1;
+            s.project_dialog.last_request = s.projects_seq;
+            s.project_dialog.submitting = true;
+            if tx.try_send(host_source::HostCommand::ProjectCreate {
+                request_id: s.projects_seq,
+                name,
+                folders,
+            }).is_err() {
+                s.project_dialog.submitting = false;
+                s.project_dialog.error = Some("Host 命令队列已满".to_string());
+            }
+        }
+        Err(error) => s.project_dialog.error = Some(error),
+    }
+}
+
 /// 480px 模态的字段行：旧 SHEET_STYLE.row = 96px 标签列 + gap 8 + 29px 控件、mb 2。
 fn modal_field(label: &'static str, control: El, t: &tokens::Tokens) -> El {
     row()
@@ -6895,7 +7157,7 @@ fn submit_new_session(s: &mut State) {
                 s.host_optimistic.push(OptimisticOpen {
                     id: format!("ns-{}", s.ns_seq),
                     name: if name.is_empty() { format!("{user}@{host}") } else { name },
-                    project: if s.new_session_project.is_empty() { "未分类".into() } else { s.new_session_project.clone() },
+                    project: crate::projects::project_choice_label(&s.new_session_project, &s.host_projects),
                     session_type: "ssh".into(),
                     state: 0,
                     reason: String::new(),
@@ -6975,7 +7237,7 @@ fn submit_new_session(s: &mut State) {
             s.host_optimistic.push(OptimisticOpen {
                 id: format!("ns-{}", s.ns_seq),
                 name: if name.is_empty() { path.clone() } else { name },
-                project: if s.new_session_project.is_empty() { "未分类".into() } else { s.new_session_project.clone() },
+                project: crate::projects::project_choice_label(&s.new_session_project, &s.host_projects),
                 session_type: "serial".into(),
                 state: 0,
                 reason: String::new(),
@@ -8266,7 +8528,8 @@ mod r5_tests {
         assert_eq!(items[0].value, "9600");
     }
 
-    /// 审计 A13：项目候选按名称排序，并保留当前选择。
+    /// 审计 A13：项目候选按名称排序，并保留当前选择；注册项目 0 会话也出现，
+    /// 显示注册名而非键，空/uncategorized 永不直接暴露。
     #[test]
     fn project_items_sorted_and_keeps_current() {
         let mut s = crate::State::default();
@@ -8305,8 +8568,23 @@ mod r5_tests {
             session("3", "beta"),
         ];
         s.new_session_project = "gamma".into();
-        let values: Vec<String> = project_items(&s).into_iter().map(|item| item.value).collect();
-        assert_eq!(values, vec!["", "Alpha", "beta", "gamma", "zeta"]);
+        s.host_projects.push(host_source::ProjectInfo {
+            key: "embedded-a".into(),
+            name: "嵌入式 A".into(),
+            folders: vec!["C:\\Work\\EmbA".into()],
+        });
+        let items = project_items(&s);
+        let values: Vec<String> = items.iter().map(|item| item.value.clone()).collect();
+        assert_eq!(values, vec!["", "Alpha", "beta", "gamma", "zeta", "embedded-a"]);
+        assert_eq!(items[0].label, "不分组（默认）");
+        assert_eq!(items.last().unwrap().label, "嵌入式 A");
+        assert_eq!(branch_items(&s)[0].label, "未分组（不借枝）");
+        assert_eq!(branch_label(&s), "gamma");
+        s.new_session_project.clear();
+        assert_eq!(branch_label(&s), "未分组（不借枝）");
+        s.new_session_project = "uncategorized".into();
+        assert_eq!(project_label(&s), "未分组");
+        assert_eq!(branch_label(&s), "未分组（不借枝）");
     }
 
     /// 审计 A7：旧 submitNewSession 的校验顺序与错误文案。

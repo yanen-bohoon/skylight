@@ -766,6 +766,48 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         HostEvent::B6 { request_id, outcome } => {
             crate::history::apply_result(s, request_id, outcome);
         }
+        HostEvent::ProjectsList { request_id, outcome } => {
+            if request_id != s.projects_seq {
+                return;
+            }
+            s.host_projects_requested = false;
+            match outcome {
+                Ok(projects) => s.host_projects = projects,
+                Err(failure) => {
+                    if s.project_dialog.open {
+                        s.project_dialog.error = Some(if failure.message.is_empty() {
+                            failure.code
+                        } else {
+                            format!("{}（{}）", failure.message, failure.code)
+                        });
+                    }
+                }
+            }
+        }
+        HostEvent::ProjectCreated { request_id, outcome } => {
+            match outcome {
+                Ok(project) => {
+                    if !s.host_projects.iter().any(|entry| entry.key == project.key) {
+                        s.host_projects.push(project);
+                    }
+                    s.project_dialog.close();
+                    s.host_projects_requested = false;
+                    s.projects_seq += 1;
+                    let request_id = s.projects_seq;
+                    if let Some(tx) = &s.host_cmd {
+                        let _ = tx.try_send(HostCommand::ProjectsList { request_id });
+                    }
+                }
+                Err(failure) => {
+                    if request_id != s.project_dialog.last_request {
+                        return;
+                    }
+                    s.project_dialog.submitting = false;
+                    let message = if failure.message.is_empty() { failure.code } else { failure.message };
+                    s.project_dialog.error = Some(message);
+                }
+            }
+        }
         HostEvent::HostStopping { done, total, failed } => {
             // 显式停止的进度只信 host.stopping（等待时原处显示）。
             if s.shutdown_phase == 2 {

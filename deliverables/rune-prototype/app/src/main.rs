@@ -18,6 +18,7 @@ mod flash;
 mod guard;
 mod history;
 mod observe;
+mod projects;
 mod serial;
 mod ssh;
 mod theme;
@@ -383,6 +384,11 @@ struct State {
     history: history::HistoryState,
     /// B6：历史/归档只读请求号。
     b6_seq: u64,
+    /// 持久化项目注册表（壳专用 `projects.list`/`projects.create`，与会话项目键解耦）。
+    host_projects: Vec<host_source::ProjectInfo>,
+    host_projects_requested: bool,
+    projects_seq: u64,
+    project_dialog: projects::ProjectDialog,
 }
 
 /// 旧 rename.js `RENAME_TOAST_MS = 4_000`。
@@ -678,6 +684,10 @@ impl Default for State {
             observe_open: std::collections::HashMap::new(),
             history: history::HistoryState::default(),
             b6_seq: 0,
+            host_projects: Vec::new(),
+            host_projects_requested: false,
+            projects_seq: 0,
+            project_dialog: projects::ProjectDialog::default(),
         }
     }
 }
@@ -1734,6 +1744,14 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         }
         tx.instant();
         changed = true;
+    }
+    // 项目注册表：host 数据面就绪后拉一次（启动时/重连后；创建成功后再刷新）。
+    if s.host_mode && s.host_running && s.host_cmd.is_some() && !s.host_projects_requested {
+        s.host_projects_requested = true;
+        s.projects_seq += 1;
+        if let Some(command_tx) = &s.host_cmd {
+            let _ = command_tx.try_send(host_source::HostCommand::ProjectsList { request_id: s.projects_seq });
+        }
     }
     // R5 §5：新建会话卡/480 模态的串口步骤打开期间，每 1500ms 请求一次 `ports.list`。
     let serial_draft_ports = (s.new_session_open && s.new_session_stage == 1)
