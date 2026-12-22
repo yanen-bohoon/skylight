@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use rune::{
     Align, Color, Cursor, Curve, Cx, Easing, El, GrowthSpec, ScrollSpec, Shadow, Side, Span, TextEdit, TextHighlight, col, el,
-    row, text, text_input, memo,
+    rich, row, text, text_input, memo,
 };
 
 use crate::Scene;
@@ -5814,10 +5814,21 @@ fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
 }
 
 /// 旧 `.dsl-error`：margin 2 0 6; padding 7 8; hairline danger 35% + line; r8;
-/// bg danger-soft(10%)；`<b>title</b>` 12/500 danger + `<span>body</span>` 12 danger +
-/// `<code>code · message</code>` mono 11 muted。
+/// bg danger-soft(10%)；`<b>title</b>`（block，12/500 danger）+ `<span>body</span>` 与
+/// `<code> code · message</code>` 是行内兄弟（同一行流式排布、可换行）；
+/// code 为 mono 11、`--dsl-muted`=text2、`overflow-wrap:anywhere`。
 fn new_session_error_box(error: &crate::SessionError, t: &tokens::Tokens) -> El {
-    let mut box_el = col()
+    let mut line = error.body.clone();
+    let mut spans = Vec::new();
+    if !error.code.is_empty() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        let code_start = line.len();
+        line.push_str(&error.code);
+        spans.push(Span::new(code_start, line.len()).mono().size(11.0).color(t.text2));
+    }
+    col()
         .key("new-session-error")
         .w_full()
         .mt(2.0)
@@ -5828,11 +5839,13 @@ fn new_session_error_box(error: &crate::SessionError, t: &tokens::Tokens) -> El 
         .border(0.5, t.border1.mix(t.danger, 0.35))
         .fill(t.danger_soft)
         .child(text(error.title.clone()).font(tokens::UI_12_MED).color(t.danger))
-        .child(text(error.body.clone()).font(tokens::UI_12_TNUM).color(t.danger));
-    if !error.code.is_empty() {
-        box_el = box_el.child(text(error.code.clone()).font(tokens::MONO_11).color(t.text3));
-    }
-    box_el
+        .child(
+            rich(line, spans)
+                .font(tokens::UI_12_TNUM)
+                .color(t.danger)
+                .w_full()
+                .wrap_anywhere(),
+        )
 }
 
 fn new_session_choice(kind: u8, label: &'static str, t: &tokens::Tokens) -> El {

@@ -300,8 +300,9 @@ ALL_ICON_FRAMES_MATCH_BUILD_ICO=True
   - A4/C19 主按钮 hover：`hover_fill(t.accent_hover)` + `hover_border(t.accent_hover)`。
   - A5 卡头 summary hover：`hover_fill(t.bg2)`。
   - A6 错误盒：`mt2 mb6 px8 py7 radius8 border(0.5, border1.mix(danger, 0.35))
-    fill(danger_soft)`，三段 `<b>` 12/500 danger、`<span>` 12 danger、`<code>` mono 11
-    muted。
+    fill(danger_soft)`；`<b>` title 12/500 danger 为 block 行，`<span>` body 12 danger 与
+    `<code>` code 在同一行内流式排布（Rune `rich` + `Span`：code mono 11 / `t.text2` /
+    `wrap_anywhere()` 任意断行）。
   - A7 校验：空 path 且非间歇 → `SessionError::validation("COM port path is required")`
     （`连接错误` / `无法打开会话。` / `session/validation-failed · COM port path is required`）；
     间歇缺 stableId → `SessionError::stable_id()`（`间歇设备缺少稳定 ID` / i18n body /
