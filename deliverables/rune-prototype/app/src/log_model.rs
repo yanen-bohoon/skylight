@@ -35,6 +35,8 @@ pub(crate) struct LogLine {
     pub(crate) text: Rc<String>,
     pub(crate) identity: u64,
     pub(crate) source: LogSource,
+    /// 旧 log-view.js formatHostTime(line.hostTime)：Host 行时间戳（epoch ms）。
+    pub(crate) host_time: Option<f64>,
 }
 
 impl LogLine {
@@ -44,8 +46,108 @@ impl LogLine {
 
     pub(crate) fn with_source(seq: u64, text: String, source: LogSource) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        Self { seq, text: Rc::new(text), identity: NEXT_ID.fetch_add(1, Ordering::Relaxed), source }
+        Self {
+            seq,
+            text: Rc::new(text),
+            identity: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            source,
+            host_time: None,
+        }
     }
+
+    pub(crate) fn with_host_time(mut self, host_time: Option<f64>) -> Self {
+        self.host_time = host_time;
+        self
+    }
+}
+
+/// 旧 host/esp-log.js parseEspLogLine 的解析结果。
+pub(crate) struct EspLogLine<'a> {
+    pub(crate) level: char,
+    pub(crate) device_time: u64,
+    pub(crate) tag: &'a str,
+    pub(crate) message: &'a str,
+}
+
+/// 旧 ESP_LOG_PATTERN：`^[^\r\n]*?([IWEDV])\s*\(\s*(\d+)\s*\)\s*([^:\r\n]+?)\s*:\s*([\s\S]*)$`。
+/// 未识别、boot/bootloader/panic 标签按旧版返回 None（原文渲染）。
+pub(crate) fn parse_esp_log_line(raw: &str) -> Option<EspLogLine<'_>> {
+    let bytes = raw.as_bytes();
+    for (i, byte) in bytes.iter().enumerate() {
+        let level = match *byte {
+            b'I' | b'W' | b'E' | b'D' | b'V' => *byte as char,
+            _ => continue,
+        };
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'(' {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let digits_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == digits_start {
+            continue;
+        }
+        let device_time = raw[digits_start..j].parse::<u64>().ok()?;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b')' {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let tag_start = j;
+        while j < bytes.len() && bytes[j] != b':' && bytes[j] != b'\r' && bytes[j] != b'\n' {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b':' {
+            continue;
+        }
+        let tag = raw[tag_start..j].trim();
+        if tag.is_empty() || matches!(tag.to_ascii_lowercase().as_str(), "boot" | "bootloader" | "panic") {
+            return None;
+        }
+        let mut message_start = j + 1;
+        while message_start < bytes.len() && bytes[message_start].is_ascii_whitespace() {
+            message_start += 1;
+        }
+        return Some(EspLogLine {
+            level,
+            device_time,
+            tag,
+            message: &raw[message_start..],
+        });
+    }
+    None
+}
+
+/// 旧 formatHostTime：毫秒 → `HH:MM:SS.mmm`（本地时区不可得时与 format_time 同为 UTC 基准）。
+pub(crate) fn format_host_time(ms: Option<f64>) -> String {
+    let Some(ms) = ms.filter(|value| value.is_finite()) else {
+        return "--:--:--.---".to_string();
+    };
+    let total = ms.floor() as i64;
+    let day_ms = total.rem_euclid(86_400_000);
+    let millis = day_ms % 1000;
+    let seconds = day_ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        seconds / 3600,
+        (seconds % 3600) / 60,
+        seconds % 60,
+        millis
+    )
 }
 
 /// Only the current document is cached; selection owns its frozen Rc independently.

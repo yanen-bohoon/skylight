@@ -313,6 +313,10 @@ struct State {
     at_bottom: Option<bool>,
     follow_suspended: bool,
     copy_status: Option<&'static str>,
+    /// 旧 serial-log-model.js COPY_TTL_MS=2500：复制提示 2.5s 后自动消失。
+    copy_deadline: f64,
+    /// 旧 terminal-view.js sendError：发送失败提示（code 供 title 属性）。
+    send_error: Option<String>,
     log_revision: u64,
     // 最小终端回放（固定 TerminalScreen 录制）。
     terminal_lines: Vec<String>,
@@ -597,6 +601,8 @@ impl Default for State {
             at_bottom: None,
             follow_suspended: false,
             copy_status: None,
+            copy_deadline: 0.0,
+            send_error: None,
             log_revision: 1,
             terminal_lines: recording.lines,
             terminal_cols: recording.cols,
@@ -663,6 +669,17 @@ fn r1_scene_session(
         opened_by: opened_by.to_string(),
         agent: agent.to_string(),
         opened_at,
+        data_bits: 8,
+        parity: "none".to_string(),
+        stop_bits: 1,
+        flow: "none".to_string(),
+        presence_policy: "strict".to_string(),
+        port: 0,
+        external: false,
+        error_code: String::new(),
+        error_message: String::new(),
+        host_key_notice: false,
+        key_status: String::new(),
     }
 }
 
@@ -1602,6 +1619,16 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             tx.wake_at(s.toast_deadline);
         }
     }
+    // 旧 serial-log-model.js setCopyStatus：复制成功提示 2500ms 自动消失。
+    if s.copy_deadline > 0.0 {
+        if now >= s.copy_deadline {
+            s.copy_status = None;
+            s.copy_deadline = 0.0;
+            changed = true;
+        } else {
+            tx.wake_at(s.copy_deadline);
+        }
+    }
     if host_adapter::shutdown_poll(s, now, tx) {
         changed = true;
     }
@@ -2022,6 +2049,17 @@ mod tests {
             opened_by: "human".to_string(),
             agent: String::new(),
             opened_at: 0.0,
+            data_bits: 8,
+            parity: "none".to_string(),
+            stop_bits: 1,
+            flow: "none".to_string(),
+            presence_policy: "strict".to_string(),
+            port: 0,
+            external: false,
+            error_code: String::new(),
+            error_message: String::new(),
+            host_key_notice: false,
+            key_status: String::new(),
         }
     }
 
@@ -2070,6 +2108,7 @@ mod tests {
                 text,
                 source: String::new(),
                 kind: String::new(),
+                host_time: None,
             })
             .collect()
     }

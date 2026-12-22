@@ -73,6 +73,24 @@ pub struct SessionInfo {
     pub opened_by: String,
     pub agent: String,
     pub opened_at: f64,
+    /// 旧悬停卡「串口参数」行：Host `sessions.list` 的帧参数（`dataBits/parity/stopBits/flow`）。
+    pub data_bits: u8,
+    pub parity: String,
+    pub stop_bits: u8,
+    pub flow: String,
+    /// 旧悬停卡「在线策略 / 稳定 ID」行：Host 的 `presencePolicy`（缺省 strict）与 `stableId`。
+    pub presence_policy: String,
+    /// SSH 端口（旧悬停卡 SSH 详情行）。
+    pub port: u64,
+    /// 旧 `card.external`：宿主投影有 `external:true` 时悬停卡多一行「外部」。
+    pub external: bool,
+    /// 旧 `card.error.code/message`：悬停卡与草稿卡的结构化错误块。
+    pub error_code: String,
+    pub error_message: String,
+    /// 旧 `card.hostKeyNotice`：SSH 连接前的主机指纹变更提示。
+    pub host_key_notice: bool,
+    /// 旧 SSH 卡片 `.dsl-key-status`：Host `sessions.list` 的 `keyStatus`。
+    pub key_status: String,
 }
 
 impl SessionInfo {
@@ -247,6 +265,16 @@ pub struct LogEntry {
     pub text: String,
     pub source: String,
     pub kind: String,
+    /// 旧 log-view.js line.hostTime（Host 行时间戳，epoch ms）。
+    pub host_time: Option<f64>,
+}
+
+fn log_host_time(row: &Json) -> Option<f64> {
+    match row.get("hostTime") {
+        Some(Json::Number(n)) => Some(*n).filter(|v| v.is_finite()),
+        Some(Json::String(text)) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
 }
 
 /// B5：一次烧录请求。`params` 是 `serial.flash` 的完整参数对象 JSON（由 `flash` 模块构造）。
@@ -1279,7 +1307,7 @@ impl StreamTracker {
             valid += 1;
             let source = row.get("source").and_then(Json::as_str).unwrap_or("");
             let kind = row.get("kind").and_then(Json::as_str).unwrap_or("");
-            retained.push_back((seq, text, source, kind));
+            retained.push_back((seq, text, source, kind, log_host_time(row)));
             if retained.len() > self.max_lines { retained.pop_front(); }
         }
         let frame_dropped = nonneg_u64(frame.get("droppedLines")).unwrap_or(0);
@@ -1287,11 +1315,12 @@ impl StreamTracker {
         let trimmed = valid.saturating_sub(self.max_lines);
         let lines: Vec<LogEntry> = retained
             .into_iter()
-            .map(|(seq, text, source, kind)| LogEntry {
+            .map(|(seq, text, source, kind, host_time)| LogEntry {
                 seq,
                 text: strip_ansi(text),
                 source: source.to_string(),
                 kind: kind.to_string(),
+                host_time,
             })
             .collect();
         let rebaseline = self.first_snapshot_seen;
@@ -1343,6 +1372,7 @@ impl StreamTracker {
                 text: strip_ansi(text),
                 source: source.to_string(),
                 kind: kind.to_string(),
+                host_time: log_host_time(row),
             });
             last = Some(seq);
             next = seq.saturating_add(1);
@@ -1637,6 +1667,27 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
             opened_by: row.get("openedBy").and_then(Json::as_str).unwrap_or("human").to_string(),
             agent: row.get("agent").and_then(Json::as_str).unwrap_or("").to_string(),
             opened_at: row.get("openedAt").and_then(Json::as_f64).unwrap_or(0.0),
+            data_bits: row.get("dataBits").and_then(Json::as_f64).unwrap_or(8.0) as u8,
+            parity: row.get("parity").and_then(Json::as_str).unwrap_or("none").to_string(),
+            stop_bits: row.get("stopBits").and_then(Json::as_f64).unwrap_or(1.0) as u8,
+            flow: row.get("flow").and_then(Json::as_str).unwrap_or("none").to_string(),
+            presence_policy: row.get("presencePolicy").and_then(Json::as_str).unwrap_or("strict").to_string(),
+            port: row.get("port").and_then(Json::as_f64).unwrap_or(0.0) as u64,
+            external: row.get("external").and_then(Json::as_bool).unwrap_or(false),
+            error_code: row
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            error_message: row
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            host_key_notice: row.get("hostKeyNotice").is_some_and(|value| !matches!(value, Json::Null)),
+            key_status: row.get("keyStatus").and_then(Json::as_str).unwrap_or("").to_string(),
         })
         .filter(|session| !session.id.is_empty())
         .collect())
@@ -3331,7 +3382,7 @@ mod r1_review_fixes {
     }
 
     fn log_entry(seq: u64, text: &str) -> LogEntry {
-        LogEntry { seq, text: text.to_string(), source: String::new(), kind: String::new() }
+        LogEntry { seq, text: text.to_string(), source: String::new(), kind: String::new(), host_time: None }
     }
 
     fn data_json(lines: &[(Option<u64>, &str)], extra: &str) -> Json {
@@ -3514,6 +3565,17 @@ mod r1_review_fixes {
             opened_by: "human".to_string(),
             agent: String::new(),
             opened_at: 0.0,
+            data_bits: 8,
+            parity: "none".to_string(),
+            stop_bits: 1,
+            flow: "none".to_string(),
+            presence_policy: "strict".to_string(),
+            port: 0,
+            external: false,
+            error_code: String::new(),
+            error_message: String::new(),
+            host_key_notice: false,
+            key_status: String::new(),
         }
     }
 

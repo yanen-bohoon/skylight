@@ -1392,6 +1392,17 @@ mod tests {
             opened_by: "human".to_string(),
             agent: String::new(),
             opened_at: 0.0,
+            data_bits: 8,
+            parity: "none".to_string(),
+            stop_bits: 1,
+            flow: "none".to_string(),
+            presence_policy: "strict".to_string(),
+            port: 0,
+            external: false,
+            error_code: String::new(),
+            error_message: String::new(),
+            host_key_notice: false,
+            key_status: String::new(),
         }
     }
 

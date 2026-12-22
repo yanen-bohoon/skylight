@@ -445,6 +445,7 @@ fn apply_buffer_log_state(s: &mut State, id: &str, connection: u64, status: LogS
 
 fn log_line_of(entry: LogEntry) -> LogLine {
     LogLine::with_source(entry.seq, entry.text, LogSource::from_host(&entry.source))
+        .with_host_time(entry.host_time)
 }
 
 fn apply_buffer_log_reset(s: &mut State, id: &str, connection: u64, lines: Vec<LogEntry>) {

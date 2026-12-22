@@ -360,3 +360,118 @@ subsystem 2
 resource_types {3: 7, 14: 1}
 rt_group_icon [1] rt_icon_count 7 frames_match 7 / 7
 ```
+
+## 11. 全组件同粒度深查（167 行 DIFF，2026-12-22）
+
+清单：`D:/rune-line-audit.tsv`（状态=DIFF，AUD-0282..0447 及 CSS 翻转行）与
+`D:/rune-line-audit.md` §3.1/§3.2；按旧 `panel-css.js` / `cards.js` / `sheets.js` /
+`shutdown.js` / `log-view.js` / `host/esp-log.js` 逐行对照修复。
+
+### 11.1 面板悬停令牌（CSS-0805/0806/1289/1402/1403/1429/1430/1558/1723/1884/2266/2371）
+
+- 新增 `display.rs dsl_hover(t)`：面板 `.dsl-*` 悬停统一 `t.bg2`；壳 `.sh-*` 仍用
+  `t.hover`（顶栏、侧栏树、侧栏底部、壳按钮未动）。
+- 转换：标签 hover/关闭、面板图标键（25×25 r8 + hover bg2 + 图标 group_color text1）、
+  过滤摘要/串口工具（bg1 底 + hover bg2）、日志行、发送栏分段、设置/过滤/历史/守卫/
+  日志查看器/归档/SSH/设备/烧录/观测记录等按钮。
+- `.dsl-autoscroll-toggle` / HEX 开关按旧 CSS 无 :hover，已移除悬停底色。
+- 不涉及 vendor；`D:\rune-vendor\rune-gpu` 未修改。
+
+### 11.2 弹层遮罩 / 阴影 / 尺寸（AUD-0286..0295、0309..0316、0072/0077/0082/0085..0088、0375..0391）
+
+- `panel_scrim()`：`bg0` 72% + `backdrop_blur(2)` + `padding 28/16` + 顶部对齐 +
+  `overflow auto`；设置、过滤、历史、日志查看器、归档、守卫、烧录、串口菜单统一使用。
+- `apply_elevation_prominent()`：旧三层（0 0 0 .5px border4 + 0 3 8 4% + 0 0 20 5%）；
+  设置/过滤/历史/查看器/归档/守卫复用。
+- 宽度：设置 `min(560,100%)`、过滤 `min(640,100%)`、历史 860、查看器
+  `min(980,100vw-40)` 且 max-h `min(780,100vh-70)`、归档 `min(920,100vw-40)`。
+- 查看器/归档/历史/过滤三态（loading「…」/错误/空）与 `关闭记录` 文案、按钮
+  h30 px10 bg1 border4 hover bg2 已按旧 CSS。
+
+### 11.3 标签页（AUD-0318..0325）
+
+- 单行 30 高、`pl10 pr6`、gap6；非激活 400、active/split 600。
+- 状态点按旧 `dotClassForState`：open/connected 绿；closing/closed/disconnected 灰
+  （border2）；connecting/reconnecting/flashing/resuming/disconnecting 蓝（accent）；
+  ambiguous/error 红；其余琥珀。
+- 非激活 hover `bg2` + 文字 group text1；active/split 不挂悬停；关闭键 hover
+  `border1` + 图标 text1；非激活关闭图标 text2。
+- 关闭禁用 = `disconnecting` 或主机只读（`host_read_only`：host_error/host_stopped）。
+
+### 11.4 操作条 / 发送栏 / 日志视口（AUD-0090..0093、0327..0355）
+
+- 操作条 `min-height 34` + `flex_wrap`，三个图标键成组；搜索 svg text2、文本起点 26px；
+  复制提示 2500ms 自动消失（`copy_deadline`），发送失败按旧 `sendErrorLabel` 映射 code
+  显示 danger 文案并带 code title。
+- 发送栏：输入 h28 px7 mono12、focus 1px accent offset -1；分段选中态 elevation-soft
+  三层；行尾/编码选择器固定 62×28 px4；发送 h28 px8，hover accent_hover。
+- 日志视口：行 grid 96/42/42/1fr 无 gap；级别 18×18 盒（.dsl-lv-i/w/e/d/v 分色）；
+  `parse_on` 时 `parseEspLogLine` 输出 `(deviceTime) tag: message`（boot/bootloader/panic
+  不解析），未解析级别 agent/flash=V、human=W、设备=·；human 行 warn 10% 底、agent 行
+  agent 9% 底且不渲染 AI 徽标；命中高亮 bg warn24 + 文字 text1；hex 行横向滚动。
+- `LogLine.host_time` 由 Host `hostTime` 解析，`format_host_time` 输出
+  `HH:MM:SS.mmm`，缺省 `--:--:--.---`。
+
+### 11.5 历史 / 查看器 / 归档（AUD-0357..0391）
+
+- 左列改为旧 `historyBrowser` 结构：无「日志会话」标题/刷新键，按未分类/COM/SSH 分组，
+  空态「暂无已归档会话」；entry padding 6 8 gap6、主名 500 12/18 mono、副文 10px、
+  hover bg2、选中 primary 10% + inset 2px；状态徽标 archived/none/unrecorded；
+  徽标 10/14 mono、删除键 30×30 r8；分组头 sticky。
+- 右侧标题 11/14 text2、HEX 标签 11px + 26×24 开关、`查看完整日志` h28 px10 bg1；
+  日志行 84px + 1fr gap8，时间用 `formatHostTime`，ANSI/控制符清理，设备行绿色、
+  agent/human 行底色；视口 border2 r12 bg1。
+- 清理提示 `prune_notice` 与落盘索引错误各一行；查看器覆盖范围/过滤范围两条警告文案
+  完整；归档 body bg2 border2、行 padding、来源 color/fill、meta 2 0 8。
+
+### 11.6 关主机 / 改名 toast / 设备 / 观测 / 空态（AUD-0392..0406、0409..0411、0443/0444）
+
+- P6：`max_h=80vh`、行 13px、失败块标题「退出失败：{name} 未能关闭」+「原因：{line}」+
+  「共 {count} 个会话未能关闭」；危险键 hover `danger 82% + bg0`；壳遮罩
+  `rgba(0,0,0,.50)`/`.32`。
+- P12：⚠ 28px/1、head 14/16/10 居中、正文「串口与 SSH 由主机提供；主机停止后这些会话
+  已全部断开。」、启动失败变体「主机启动失败」+「…主机未启动时无法打开会话。」+ 重试键、
+  code mono 12/18 可断行。
+- 改名 toast 按钮 margin-left 8。设备抽屉 busy 绿点/border2 灰点、普通 hover bg2+text1、
+  删除 hover danger-soft+danger、busy「已连接」disabled。观测胶囊 22px pill bg1、
+  标签「调试」+ op + 过期；场景 bg2 px10 py5。空态 padding24 gap10 art42 opacity .45。
+- 移除旧版不存在的「会话操作失败」顶部条。
+
+### 11.7 SSH 草稿卡（AUD-0414..0421、0099）
+
+- summary 44px：拖柄（hover 0→.75）、状态点、`user@host` 主名、「SSH 远程登录」副文、
+  密钥状态徽标（h18 px6 r4 10.5；managed/external/warn 三色）、来源徽标（h20 px6 r4
+  12/600；Human/Agent）、连接中标签、chevron；body padding 9 10 10 gap6、标签 96px。
+- `.dsl-btn` h30 px10 border4 r8 bg1 hover bg2；主键 accent/accent_hover、禁用 .6；
+  connecting 文案「正在登录…」且禁用。结构化错误 danger 11/1.45（title/body/code）；
+  hostkey 警示 7/8 padding warn38% 底。删除「列出档案/主机密钥变更」两键与说明行、
+  删除草稿卡关闭 X；summary 点击折叠 body。
+- 会话树 SSH 行补 `.dsl-key-status` 徽标与 hostkey 警示点。
+
+### 11.8 悬停卡 / 上下文菜单 / 壳（AUD-0029、0424..0443）
+
+- 悬停卡 244px、padding 12 16、r16、深色 #2C2C2E、三层阴影、overflow-x hidden；
+  标题 `displayName || label || endpoint || —`；项目槽；状态行（已连接/连接中/断开中/
+  错误/已断开/空闲 + external 外部）；SSH host/user/port；串口端口/参数
+  （baud · 8N1 + RTS/CTS）/在线策略（严格在线/间歇设备）/稳定 ID/来源（Agent/Human）；
+  详情 space-between + 值右对齐；hostKeyNotice 与 error 两行；`max_h=win_h-16` + scroll，
+  按锚点/视口夹取。
+- 右键菜单三层阴影含 0.5px 外描边；浅色 label/icon/shortcut = #0F1115/#353638/#ADB2B8。
+- 侧栏新会话按钮随侧栏宽度伸缩（sidebar_width-24，margin 6/4），禁用不触发 hover；
+  布局键无 disabled 透明度；上下文菜单/观测/空态见上。
+
+### 11.9 回归
+
+```
+cargo test --target-dir D:\rune-target
+test result: ok. 84 passed; 0 failed; 1 ignored
+
+node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+tests 37 / pass 37 / fail 0
+
+node --test test/shell-window-show.test.mjs
+tests 10 / pass 10 / fail 0
+```
+
+正式包由 `b7-build-release.ps1` 在提交后重建；新包 SHA-256 与 sourceHead 见交付消息
+（本文件不随后续构建改写，保持工作树干净、`sourceDirty=false`）。不截图；临时文件已清理。

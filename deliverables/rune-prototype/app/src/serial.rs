@@ -91,14 +91,18 @@ pub fn request(s: &mut State, op: Op) {
         enqueue(s, id, op);
     }
 }
-fn encode(text: &str, hex: bool, ending: usize, ascii: bool) -> Result<Vec<u8>, String> {
-    if text.is_empty() || text.len() > 196608 {
-        return Err("内容为空或超长".into());
+fn encode(text: &str, hex: bool, ending: usize, ascii: bool) -> Result<Vec<u8>, &'static str> {
+    // 返回旧 sendErrorLabel 的 code（display.rs send_error_label 负责文案）。
+    if text.is_empty() {
+        return Err("serialLog/empty-payload");
+    }
+    if text.len() > 196608 {
+        return Err("serialLog/invalid-encoding");
     }
     let bytes = if hex {
         let digits: Vec<_> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
         if digits.is_empty() || digits.len() % 2 != 0 || !digits.iter().all(u8::is_ascii_hexdigit) {
-            return Err("HEX 需要完整字节".into());
+            return Err("serialLog/invalid-hex");
         }
         digits
             .chunks_exact(2)
@@ -110,17 +114,18 @@ fn encode(text: &str, hex: bool, ending: usize, ascii: bool) -> Result<Vec<u8>, 
     } else {
         let msg = format!("{}{}", text, ["\r\n", "\n", "\r", ""][ending]);
         if ascii && !msg.is_ascii() {
-            return Err("ASCII 只能发送 7 位字符".into());
+            return Err("serialLog/non-ascii");
         }
         msg.into_bytes()
     };
     if bytes.len() > 65536 {
-        return Err("单次最多 64 KiB".into());
+        return Err("serialLog/invalid-encoding");
     }
     Ok(bytes)
 }
 pub fn send(s: &mut State) {
     let Some(id) = target(s) else { return };
+    s.send_error = None;
     match encode(
         &s.send.text,
         s.send_mode == 1,
@@ -132,7 +137,7 @@ pub fn send(s: &mut State) {
                 s.send = TextEdit::new("")
             }
         }
-        Err(e) => s.host_action_error = Some(e),
+        Err(code) => s.send_error = Some(code.to_string()),
     }
 }
 pub fn toggle(s: &mut State) {
@@ -229,8 +234,18 @@ pub fn receive(s: &mut State, id: String, op: Op, result: Result<Json, String>) 
         return;
     }
     match result {
-        Err(e) => s.host_action_error = Some(format!("{id} · {e}")),
+        Err(e) => {
+            if matches!(op, Op::Write(_)) {
+                // 旧 terminal-view.js sendErrorLabel：写失败落面板操作条，不进顶部错误条。
+                s.send_error = Some(e);
+            } else {
+                s.host_action_error = Some(format!("{id} · {e}"));
+            }
+        }
         Ok(value) => {
+            if matches!(&op, Op::Write(_)) {
+                s.send_error = None;
+            }
             let msg = match op {
                 Op::Open(_) | Op::OpenJson(_) => {
                     if let Some(id) = value

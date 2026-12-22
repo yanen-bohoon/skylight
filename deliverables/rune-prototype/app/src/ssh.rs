@@ -56,6 +56,11 @@ pub struct Panel {
     pub connected: bool,
     pub id: Option<String>,
     pub parser: vt100::Parser,
+    /// 旧 SSH 草稿卡：连接中（按钮「正在登录…」禁用）、来源、密钥状态、结构化错误。
+    pub connecting: bool,
+    pub origin: String,
+    pub collapsed: bool,
+    pub error: Option<String>,
     generation: u64,
 }
 impl Default for Panel {
@@ -79,6 +84,10 @@ impl Default for Panel {
             connected: false,
             id: None,
             parser: vt100::Parser::new(24, 80, 0),
+            connecting: false,
+            origin: "human".into(),
+            collapsed: false,
+            error: None,
             generation: 0,
         }
     }
@@ -136,11 +145,11 @@ pub fn open(s: &mut State) {
     let host = p.host.text.trim().to_string();
     let user = p.user.text.trim().to_string();
     if host.is_empty() || user.is_empty() {
-        s.host_action_error = Some("请填写 SSH 主机和用户".into());
+        p.error = Some("ssh/host-required · 请填写 SSH 主机和用户".into());
         return;
     }
     let Ok(port @ 1..=65535) = p.port.text.trim().parse::<u16>() else {
-        s.host_action_error = Some("SSH 端口无效".into());
+        p.error = Some("ssh/invalid-port · SSH 端口无效".into());
         return;
     };
     let mut fields: Vec<String> = vec![
@@ -163,7 +172,7 @@ pub fn open(s: &mut State) {
                 }
             } else {
                 if p.password.text.is_empty() {
-                    s.host_action_error = Some("托管密钥需要主机、用户与首次安装密码".into());
+                    p.error = Some("ssh/password-required · 托管密钥需要主机、用户与首次安装密码".into());
                     return;
                 }
                 fields.push(r#""managedKey":true"#.to_string());
@@ -172,7 +181,7 @@ pub fn open(s: &mut State) {
         }
         1 => {
             if p.identity.text.trim().is_empty() {
-                s.host_action_error = Some("已有密钥需要身份文件".into());
+                p.error = Some("ssh/identity-required · 已有密钥需要身份文件".into());
                 return;
             }
             fields.push(format!(r#""identityFile":"{}""#, json_escape(p.identity.text.trim())));
@@ -188,8 +197,11 @@ pub fn open(s: &mut State) {
     }
     let opts = format!("{{{}}}", fields.join(","));
     p.password = TextEdit::new("").secure();
+    p.error = None;
     if enqueue(s, String::new(), Op::Open(Options(opts))) {
-        s.ssh.note = "正在连接…".into();
+        s.ssh.connecting = true;
+        s.ssh.origin = "human".into();
+        s.ssh.note = "正在登录…".into();
     }
 }
 pub fn request(s: &mut State, op: Op) {
@@ -287,6 +299,7 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
                     p.connected = v.get("error").is_none()
                         && !matches!(field(&v, "state"), "error" | "disconnected");
                     if !p.connected {
+                        p.connecting = false;
                         p.note = "屏幕不可用或会话已断开".into()
                     }
                 } else {
@@ -302,6 +315,7 @@ pub fn frame(s: &mut State, generation: u64, frame: Frame) {
                     || matches!(field(&v, "state"), "error" | "disconnected") =>
             {
                 p.connected = false;
+                p.connecting = false;
                 p.owner = "已断开".into();
             }
             _ => {}
@@ -315,13 +329,16 @@ pub fn receive(s: &mut State, id: String, name: &str, result: Result<Json, Strin
     let v = match result {
         Ok(v) => v,
         Err(e) => {
+            s.ssh.connecting = false;
             s.ssh.note = e.clone();
-            s.host_action_error = Some(e);
+            s.ssh.error = Some(e);
             return;
         }
     };
     let msg = match name {
         "连接" => {
+            s.ssh.connecting = false;
+            s.ssh.error = None;
             if let Some(session) = v.get("session") {
                 activate_host_session(s, field(session, "id"));
                 s.ssh.form = false;
