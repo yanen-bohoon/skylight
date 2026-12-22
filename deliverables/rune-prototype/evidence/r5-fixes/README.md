@@ -336,13 +336,13 @@ ALL_ICON_FRAMES_MATCH_BUILD_ICO=True
 `runtime\node.exe app\main.mjs --shell=auto --instance r5prod`（真实正式包 Host）：
 
 ```
-MARKER pid=24664 url=http://127.0.0.1:59968
-STATUS1 {"ok":true,"value":{"host":{"state":"running","pid":24664,"startedAt":1797907436310,
-  "protocol":2,"version":"0.4.0","shell":{"attached":true,"pid":24664,"windowOpen":true}},"sessions":[]}}
-RUNE pid=25884 parent=24664
-HOSTS count=1 pids=24664
+MARKER pid=6400 url=http://127.0.0.1:64481
+STATUS1 {"ok":true,"value":{"host":{"state":"running","pid":6400,"startedAt":1797908331210,
+  "protocol":2,"version":"0.4.0","shell":{"attached":true,"pid":6400,"windowOpen":true}},"sessions":[]}}
+RUNE pid=33740 parent=6400
+HOSTS count=1 pids=6400
 WINDOW_SHOW {"ok":true,"value":{"open":true,"spawned":false,"attached":true}}
-AFTER_SECOND rune_count=2 pids=25884,4312 hosts=1 host_pids=24664 lock_pid=24664 lock_pid2=24664 host_alive=True
+AFTER_SECOND rune_count=2 pids=33740,34300 hosts=1 host_pids=6400 lock_pid=6400 lock_pid2=6400 host_alive=True
 ```
 
 结论：Host 启动后拉起的 Rune 进程是 `payload\明窗.exe`（子进程，parent=Host pid）；
@@ -354,8 +354,8 @@ finally 中清理。
 正式包 `payload\明窗.exe` 的 PE 检查（与 release exe 同一 SHA-256）：
 
 ```
-sha256 0e3cda356548e342d79540798b206299c3f92546eb29d0aee5469f2485e54296
-bytes 52131328
+sha256 db3d6e2c42da54a2fc083e99e22205295989f26291ae05efcdd205fcfc72ec1e
+bytes 52134400
 subsystem 2
 resource_types {3: 7, 14: 1}
 rt_group_icon [1] rt_icon_count 7 frames_match 7 / 7
