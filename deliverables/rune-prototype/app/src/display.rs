@@ -111,7 +111,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(shutdown_sheet(s, &t, cx.window_size().1));
     }
     // R3 65/51：底部居中 toast（z-toast 40，最后）。
-    if let Some(toast) = rename_toast(s, &t, cx.window_size().0) {
+    if let Some(toast) = rename_toasts(s, &t, cx.window_size().0) {
         root = root.child(toast);
     }
     root
@@ -5431,8 +5431,9 @@ fn archive_sheet(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El {
         .w_full()
         .h(h)
         .min_h(0.0)
-        // 旧 .dsl-archive-lines：padding 8 10、12/1.5 mono、white-space pre（横向滚动）。
-        .padding(8.0)
+        // 旧 .dsl-archive-lines：padding 8px 10px、12/1.5 mono、white-space pre（横向滚动）。
+        .px(10.0)
+        .py(8.0)
         .fill(t.bg2)
         .scroll_xy();
     match archive {
@@ -6442,9 +6443,11 @@ fn shutdown_sheet(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
     }
 }
 
-/// R3 65：通用底部居中 toast 系统（旧 rename.js:461-487）。r16 / bg2 / shadow-3 / 12px。
-fn rename_toast(s: &State, t: &tokens::Tokens, win_w: f32) -> Option<El> {
-    if s.toast_text.is_empty() {
+/// R3 65 / AUD-0406：通用底部居中 toast 列表（旧 rename.js:461-487、585-640）。
+/// 旧 snapshot.toasts 可同时悬挂多条：底部 16、列排 gap8、居中、每条 420/max win-32、
+/// px12 py8 r16 bg2 shadow-3 12px；text + ` · reason` + 重试（有 sessionId）+ 知道了。
+fn rename_toasts(s: &State, t: &tokens::Tokens, win_w: f32) -> Option<El> {
+    if s.rename_toasts.is_empty() {
         return None;
     }
     let shadow = if t.dark {
@@ -6452,49 +6455,76 @@ fn rename_toast(s: &State, t: &tokens::Tokens, win_w: f32) -> Option<El> {
     } else {
         Color::srgba(0x0F172A1F)
     };
-    let mut line = row().items_center().gap(4.0).w_full();
-    line = line.child(text(s.toast_text.clone()).font(tokens::UI_12).color(t.text1));
-    if !s.toast_reason.is_empty() {
-        line = line.child(text(format!(" · {}", s.toast_reason)).font(tokens::UI_12).color(t.text2));
-    }
-    line = line.child(el().grow(1.0));
-    if !s.toast_session.is_empty() {
+    let mut list = col().key("rename-toasts").items_center().gap(8.0);
+    for toast in &s.rename_toasts {
+        let toast_id = toast.id;
+        let mut line = row().items_center().flex_wrap();
+        line = line.child(text(toast.text.clone()).font(tokens::UI_12).color(t.text1));
+        if !toast.reason.is_empty() {
+            line = line.child(
+                text(format!(" · {}", toast.reason))
+                    .font(tokens::UI_12)
+                    .color(t.text1),
+            );
+        }
+        // 旧版：只有带回滚目标（sessionId）的 toast 才给「重试」，点了重新打开同一行编辑器。
+        if !toast.session_id.is_empty() {
+            let session_id = toast.session_id.clone();
+            line = line.child(
+                text("重试")
+                    .key(format!("rename-toast-retry-{toast_id}"))
+                    .ml(8.0)
+                    .font(tokens::UI_12)
+                    .color(t.accent)
+                    .focusable(true)
+                    .role("button")
+                    .label("重试")
+                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                        if let Some(session) =
+                            s.host_sessions.iter().find(|x| x.id == session_id).cloned()
+                        {
+                            s.host_rename_inline =
+                                Some((session.id.clone(), TextEdit::new(session.name.clone())));
+                            s.rename_toasts.retain(|toast| toast.id != toast_id);
+                        }
+                    }),
+            );
+        }
         line = line.child(
-            text("重试")
-                .key("rename-toast-retry")
+            text("知道了")
+                .key(format!("rename-toast-dismiss-{toast_id}"))
                 .ml(8.0)
                 .font(tokens::UI_12)
                 .color(t.accent)
                 .focusable(true)
                 .role("button")
-                .label("重试")
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                    if let Some(session) = s.host_sessions.iter().find(|x| x.id == s.toast_session).cloned() {
-                        s.host_rename_inline = Some((session.id.clone(), TextEdit::new(session.name.clone())));
-                        s.toast_text.clear();
-                        s.toast_reason.clear();
-                        s.toast_session.clear();
-                        s.toast_deadline = 0.0;
-                    }
+                .label("知道了")
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    s.rename_toasts.retain(|toast| toast.id != toast_id);
                 }),
         );
+        // 旧 className 的 failed/normal 分支在 Rune 里落到 key 上（无独立配色，旧 CSS 亦无差异规则）。
+        let key = format!(
+            "rename-toast-{toast_id}-{}",
+            if toast.failed { "failed" } else { "normal" }
+        );
+        list = list.child(
+            row()
+                .key(key)
+                .w(420.0)
+                .max_w((win_w - 32.0).max(0.0))
+                .px(12.0)
+                .py(8.0)
+                .radius(16.0)
+                .fill(t.bg2)
+                .box_shadow(Shadow { x: 0.0, y: 12.0, blur: 32.0, spread: 0.0, color: shadow, inset: false })
+                .role("status")
+                // 旧 RENAME_STYLE.toast `pointer-events:auto`：toast 本体挡住点击；
+                // 容器不注册 hit，等价旧容器 `pointer-events:none`（空隙可点穿）。
+                .hit()
+                .child(line),
+        );
     }
-    line = line.child(
-        text("知道了")
-            .key("rename-toast-dismiss")
-            .ml(8.0)
-            .font(tokens::UI_12)
-            .color(t.accent)
-            .focusable(true)
-            .role("button")
-            .label("知道了")
-            .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                s.toast_text.clear();
-                s.toast_reason.clear();
-                s.toast_session.clear();
-                s.toast_deadline = 0.0;
-            }),
-    );
     Some(
         col()
             .key("toast-overlay")
@@ -6504,17 +6534,7 @@ fn rename_toast(s: &State, t: &tokens::Tokens, win_w: f32) -> Option<El> {
             .justify_end()
             .items_center()
             .pb(16.0)
-            .child(
-                row().key("rename-toast")
-                    .w(420.0)
-                    .max_w((win_w - 32.0).max(0.0))
-                    .px(12.0)
-                    .py(8.0)
-                    .radius(16.0)
-                    .fill(t.bg2)
-                    .box_shadow(Shadow { x: 0.0, y: 12.0, blur: 32.0, spread: 0.0, color: shadow, inset: false })
-                    .child(line),
-            ),
+            .child(list),
     )
 }
 

@@ -658,13 +658,11 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         HostEvent::Pty(generation,frame)=>crate::ssh::frame(s,generation,frame),
         HostEvent::Serial(id,op,result) => crate::serial::receive(s,id,op,result),
         HostEvent::ActionError(message) => {
-            // R3 51：改名失败走底部 toast + 行左 danger 竖条（旧 rename.js:461-487）。
+            // R3 51 / AUD-0406：改名失败走底部 toast 列表 + 行左 danger 竖条（旧 rename.js:461-487）。
             if let Some(id) = s.rename_pending.take() {
                 s.rename_failed = Some(id.clone());
-                s.toast_text = "改名失败".to_string();
-                s.toast_reason = message;
-                s.toast_session = id;
-                s.toast_deadline = s.now + 4.0;
+                let now = s.now;
+                s.push_rename_toast("改名失败", message, true, id, now);
             } else {
                 s.host_action_error = Some(message);
             }

@@ -131,6 +131,18 @@ pub(crate) enum DropdownId {
     SendEncoding,
 }
 
+/// AUD-0406：旧 rename.js `snapshot.toasts` 的单条记录 —— 标题/原因/失败标记/回滚目标，
+/// 同时可存在多条，各自 4s 自动消失。
+#[derive(Clone)]
+struct RenameToast {
+    id: u64,
+    text: String,
+    reason: String,
+    failed: bool,
+    session_id: String,
+    deadline: f64,
+}
+
 struct State {
     scene: Scene,
     dark: bool,
@@ -295,15 +307,15 @@ struct State {
     shutdown_stopped_reason: String,
     shutdown_started_at: f64,
     shutdown_deadline: f64,
-    // R3（51）：改名反馈（失败 toast + 行左 2px danger 竖条）。
+    // R3（51）/ AUD-0406：改名反馈（失败 toast 列表 + 行左 2px danger 竖条）。
     rename_pending: Option<String>,
     rename_pending_name: String,
     rename_pending_at: f64,
     rename_failed: Option<String>,
-    toast_text: String,
-    toast_reason: String,
-    toast_session: String,
-    toast_deadline: f64,
+    /// 旧 rename.js `snapshot.toasts`：可同时悬挂多条（id/text/reason/failed/sessionId），
+    /// 每条独立 4s 自动消失。
+    rename_toasts: Vec<RenameToast>,
+    rename_toast_seq: u64,
     new_session_type: u8,
     // S3：本地交互。
     paused: bool,
@@ -366,6 +378,33 @@ struct State {
     history: history::HistoryState,
     /// B6：历史/归档只读请求号。
     b6_seq: u64,
+}
+
+/// 旧 rename.js `RENAME_TOAST_MS = 4_000`。
+const RENAME_TOAST_SECS: f64 = 4.0;
+
+impl State {
+    /// AUD-0406：旧 rename.js `toast()` —— 追加一条提示而不是覆盖上一条；返回新 id。
+    fn push_rename_toast(
+        &mut self,
+        text: &str,
+        reason: String,
+        failed: bool,
+        session_id: String,
+        now: f64,
+    ) -> u64 {
+        self.rename_toast_seq += 1;
+        let id = self.rename_toast_seq;
+        self.rename_toasts.push(RenameToast {
+            id,
+            text: text.to_string(),
+            reason,
+            failed,
+            session_id,
+            deadline: now + RENAME_TOAST_SECS,
+        });
+        id
+    }
 }
 
 /// 单个会话的日志视图状态（切换会话时与 State 的活动字段互换）。
@@ -589,10 +628,8 @@ impl Default for State {
             rename_pending_name: String::new(),
             rename_pending_at: 0.0,
             rename_failed: None,
-            toast_text: String::new(),
-            toast_reason: String::new(),
-            toast_session: String::new(),
-            toast_deadline: 0.0,
+            rename_toasts: Vec::new(),
+            rename_toast_seq: 0,
             new_session_type: 0,
             paused: false,
             pending_count: 0,
@@ -1338,19 +1375,54 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("r3-rename-toast", |s| {
         r2_scene_base(s);
         s.dark = true;
-        s.toast_text = "改名失败".to_string();
-        s.toast_reason = "名称已被占用".to_string();
-        s.toast_session = "s1".to_string();
-        s.toast_deadline = 1.0e9;
+        s.push_rename_toast(
+            "改名失败",
+            "名称已被占用".to_string(),
+            true,
+            "s1".to_string(),
+            0.0,
+        );
+        if let Some(toast) = s.rename_toasts.last_mut() {
+            toast.deadline = 1.0e9;
+        }
         s.rename_failed = Some("s1".to_string());
     }),
     ("r3-rename-toast-light", |s| {
         r2_scene_base(s);
         s.dark = false;
-        s.toast_text = "改名失败".to_string();
-        s.toast_reason = "名称已被占用".to_string();
-        s.toast_session = "s1".to_string();
-        s.toast_deadline = 1.0e9;
+        s.push_rename_toast(
+            "改名失败",
+            "名称已被占用".to_string(),
+            true,
+            "s1".to_string(),
+            0.0,
+        );
+        if let Some(toast) = s.rename_toasts.last_mut() {
+            toast.deadline = 1.0e9;
+        }
+        s.rename_failed = Some("s1".to_string());
+    }),
+    // AUD-0406：多条 toast 同时悬挂（旧 snapshot.toasts 列表）——第二条无 sessionId，故无「重试」。
+    ("r3-rename-toasts", |s| {
+        r2_scene_base(s);
+        s.dark = true;
+        s.push_rename_toast(
+            "改名失败",
+            "名称已被占用".to_string(),
+            true,
+            "s1".to_string(),
+            0.0,
+        );
+        s.push_rename_toast(
+            "改名失败",
+            "未收到主机回执".to_string(),
+            true,
+            String::new(),
+            0.0,
+        );
+        for toast in &mut s.rename_toasts {
+            toast.deadline = 1.0e9;
+        }
         s.rename_failed = Some("s1".to_string());
     }),
     ("r3-settings-loaderror", |s| {
@@ -1597,26 +1669,23 @@ const SCENES: &[(&str, fn(&mut State))] = &[
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = false;
     s.now = now;
-    // R3 51：改名 3s 无回执 → 回滚 + 失败竖条 + toast（旧 rename.js: 3s/4s）。
+    // R3 51 / AUD-0406：改名 3s 无回执 → 回滚 + 失败竖条 + 追加一条 toast（旧 rename.js: 3s/4s）。
     if s.rename_pending.is_some() && now >= s.rename_pending_at {
         if let Some(id) = s.rename_pending.take() {
             s.rename_failed = Some(id.clone());
-            s.toast_text = "改名失败".to_string();
-            s.toast_reason = "未收到主机回执".to_string();
-            s.toast_session = id;
-            s.toast_deadline = now + 4.0;
+            s.push_rename_toast("改名失败", "未收到主机回执".to_string(), true, id, now);
             changed = true;
         }
     }
-    if s.toast_deadline > 0.0 {
-        if now >= s.toast_deadline {
-            s.toast_text.clear();
-            s.toast_reason.clear();
-            s.toast_session.clear();
-            s.toast_deadline = 0.0;
+    // 每条 toast 各自 4s 到期移除；下一个唤醒点取最早 deadline。
+    if !s.rename_toasts.is_empty() {
+        let before = s.rename_toasts.len();
+        s.rename_toasts.retain(|toast| now < toast.deadline);
+        if s.rename_toasts.len() != before {
             changed = true;
-        } else {
-            tx.wake_at(s.toast_deadline);
+        }
+        if let Some(deadline) = s.rename_toasts.iter().map(|toast| toast.deadline).reduce(f64::min) {
+            tx.wake_at(deadline);
         }
     }
     // 旧 serial-log-model.js setCopyStatus：复制成功提示 2500ms 自动消失。
@@ -1985,6 +2054,35 @@ mod tests {
         assert_eq!(s.visible_count(), 0);
     }
     use super::*;
+
+    /// AUD-0406：旧 snapshot.toasts 语义 —— 追加不覆盖、id 递增、各自 4s 计时。
+    #[test]
+    fn rename_toasts_accumulate_and_expire_independently() {
+        let mut s = State::default();
+        let first = s.push_rename_toast(
+            "改名失败",
+            "名称已被占用".to_string(),
+            true,
+            "s1".to_string(),
+            0.0,
+        );
+        let second = s.push_rename_toast(
+            "改名失败",
+            "未收到主机回执".to_string(),
+            true,
+            String::new(),
+            1.0,
+        );
+        assert_eq!(s.rename_toasts.len(), 2);
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(s.rename_toasts[0].deadline, RENAME_TOAST_SECS);
+        assert_eq!(s.rename_toasts[1].deadline, 1.0 + RENAME_TOAST_SECS);
+        assert!(s.rename_toasts[0].failed);
+        assert!(s.rename_toasts[1].session_id.is_empty());
+        s.rename_toasts.retain(|toast| 4.5 < toast.deadline);
+        assert_eq!(s.rename_toasts.len(), 1);
+        assert_eq!(s.rename_toasts[0].id, second);
+    }
 
     /// 回归：环形缓冲溢出丢最旧行后，存活行的 seq（虚拟行 key）不得变。
     #[test]

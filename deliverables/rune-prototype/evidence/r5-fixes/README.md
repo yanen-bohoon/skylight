@@ -475,3 +475,48 @@ tests 10 / pass 10 / fail 0
 
 正式包由 `b7-build-release.ps1` 在提交后重建；新包 SHA-256 与 sourceHead 见交付消息
 （本文件不随后续构建改写，保持工作树干净、`sourceDirty=false`）。不截图；临时文件已清理。
+
+## 12. 复审剩余 2 行（AUD-0388 / AUD-0406，2026-12-22）
+
+### 12.1 AUD-0388 归档行内边距
+
+- 旧 `.dsl-archive-lines`（`client-src/lib/panel-css.js:1893`）为 `padding: 8px 10px`。
+- Rune `archive_sheet` 原 `.padding(8.0)`（四边 8）改为 `.px(10.0).py(8.0)`
+  （`deliverables/rune-prototype/app/src/display.rs` 的 `archive-lines`，纵向 8 / 横向 10）。
+
+### 12.2 AUD-0406 改名 toast 改为多行列表
+
+- 旧模型（`client-src/ui/rename.js:240-279,585-640`）：`snapshot.toasts` 是数组，
+  `toast()` 追加 `{id,text,reason,failed,sessionId}` 而不是覆盖；每条各自
+  `RENAME_TOAST_MS = 4000` 后按 id 移除；「知道了」只移除本条，「重试」重新打开
+  该行编辑器。
+- Rune 模型：`State.rename_toasts: Vec<RenameToast>` + `rename_toast_seq`；每条含
+  `id/text/reason/failed/session_id/deadline`。改名超时/主机失败均调用
+  `push_rename_toast` 追加，`poll` 用 `retain(now < deadline)` 独立到期，并
+  `wake_at` 最早 deadline。旧单条 `toast_text/toast_reason/toast_session/toast_deadline`
+  已移除。
+- Rune 渲染：`rename_toasts()` 画底部 16px 居中的列（gap 8、align center），每条
+  420 宽 / `max_w=win_w-32`、`px12 py8`、r16、bg2、shadow-3、12px；
+  内容为 `text` + ` · reason` + 有 `sessionId` 时的「重试」+「知道了」，按钮
+  margin-left 8、accent、继承 12px。重试重新打开同一 host 会话的行内编辑器，
+  两个按钮都只作用于当前 toast 的 id。旧容器 `z-toast=40` 由根视图最后追加保证；
+  旧容器 `pointer-events:none` 对应容器不注册点击（空隙可点穿），每条 toast 本体
+  用 `hit()` 对应旧 `pointer-events:auto`。
+- 场景：`r3-rename-toast` / `-light` 改为单条列表项；新增 `r3-rename-toasts`
+  同时展示两条（第二条无 sessionId，因此无「重试」）。
+
+### 12.3 回归
+
+```
+cargo test --offline --target-dir D:\rune-target
+test result: ok. 85 passed; 0 failed; 1 ignored
+
+node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+tests 37 / pass 37 / fail 0
+
+node --test test/shell-window-show.test.mjs
+tests 10 / pass 10 / fail 0
+```
+
+正式包在提交后由 `b7-build-release.ps1` 重建；新包 SHA-256 与 sourceHead 见交付消息。
+不截图；临时文件已清理。
