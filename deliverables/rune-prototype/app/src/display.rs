@@ -118,14 +118,6 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dropdown) = dropdown_overlay(s, &t) {
         root = root.child(dropdown);
     }
-    // 顶部菜单：显式「停止主机并退出」入口。
-    if let Some(menu) = app_menu_overlay(s, &t, cx.window_size().0) {
-        root = root.child(menu);
-    }
-    // 显式停止的精简 P6 确认/进度/失败卡（关窗不走这里；P12 已删除）。
-    if s.shutdown_phase > 0 {
-        root = root.child(shutdown_sheet(s, &t, cx.window_size().1));
-    }
     // R3 65/51：底部居中 toast（z-toast 40，最后）。
     if let Some(toast) = rename_toasts(s, &t, cx.window_size().0) {
         root = root.child(toast);
@@ -310,19 +302,55 @@ fn dropdown_available(s: &State, id: crate::DropdownId) -> bool {
     }
 }
 
-/// 旧新建会话卡选项标签：`path · name`（name 缺省回落 path）。
+/// 端口名可能已带 ` (COM19)`/`(COM19)`/`（COM19）` 尾缀（Windows 友好名如
+/// `USB 串行设备 (COM19)`）：显示时去掉该尾缀，避免与前面的 path 重复。
+/// 去后为空或只剩 path 时回落到 path；其余保持原样。仅用于显示层，不改存储值。
+fn port_label_detail<'a>(path: &'a str, detail: &'a str) -> &'a str {
+    let path = path.trim();
+    if path.is_empty() || detail.is_empty() {
+        return detail;
+    }
+    let trimmed = detail.trim_end();
+    let lower_path = path.to_lowercase();
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        let Some(rest) = trimmed.strip_suffix(close) else { continue };
+        if rest.len() < path.len() + open.len_utf8() {
+            continue;
+        }
+        let split = rest.len() - path.len();
+        if !rest.is_char_boundary(split) {
+            continue;
+        }
+        let (prefix, candidate) = rest.split_at(split);
+        if candidate.to_lowercase() != lower_path {
+            continue;
+        }
+        let Some(head) = prefix.strip_suffix(open) else { continue };
+        let head = head.strip_suffix(' ').unwrap_or(head);
+        let head = head.strip_suffix('　').unwrap_or(head);
+        if head.is_empty() || head.eq_ignore_ascii_case(path) {
+            return path;
+        }
+        return head;
+    }
+    detail
+}
+
+/// 旧新建会话卡选项标签：`path · name`（name 去重后缺省回落 path）。
 fn port_display_label(port: &host_source::PortInfo) -> String {
-    if port.name.is_empty() || port.name == port.path {
+    let detail = port_label_detail(&port.path, &port.name);
+    if detail.is_empty() || detail == port.path {
         port.path.clone()
     } else {
-        format!("{} · {}", port.path, port.name)
+        format!("{} · {}", port.path, detail)
     }
 }
 
-/// 旧 480 模态选项标签：`path · manufacturer || name`（manufacturer 优先）。
+/// 旧 480 模态选项标签：`path · manufacturer || name`（manufacturer 优先；回落 name 同样去重）。
 fn port_modal_display_label(port: &host_source::PortInfo) -> String {
-    let detail = if !port.manufacturer.is_empty() { &port.manufacturer } else { &port.name };
-    if detail.is_empty() || detail == &port.path {
+    let raw = if !port.manufacturer.is_empty() { &port.manufacturer } else { &port.name };
+    let detail = port_label_detail(&port.path, raw);
+    if detail.is_empty() || detail == port.path {
         port.path.clone()
     } else {
         format!("{} · {}", port.path, detail)
@@ -898,28 +926,6 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
                     }
                 })
                 .child(text("设置").font(tokens::UI_14).color(t.text2).group_color(t.text1)),
-        )
-        .child(
-            row()
-                .key("app-menu-button")
-                .h(26.0)
-                .px(12.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(t.hover)
-                .hover_group()
-                .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
-                .focusable(true)
-                .role("button")
-                .label("菜单")
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                    s.app_menu_open = !s.app_menu_open;
-                    if s.app_menu_open {
-                        s.settings_open = false;
-                        s.guard_class = None;
-                    }
-                })
-                .child(text("菜单").font(tokens::UI_14).color(t.text2).group_color(t.text1)),
         )
         .child(el().key("titlebar-drag").h_full().grow(1.0).window_drag())
         .child(el().key("titlebar-system-inset").w(trailing).h_full())
@@ -6484,241 +6490,6 @@ fn shutdown_card_shadow(t: &tokens::Tokens) -> [Shadow; 3] {
     ]
 }
 
-fn shutdown_button(key: &str, label: String, danger: bool, enabled: bool, t: &tokens::Tokens) -> El {
-    let mut b = row()
-        .key(key.to_string())
-        .h(30.0)
-        .px(10.0)
-        .radius(8.0)
-        .border(0.5, if danger { t.danger } else { t.border4 })
-        .fill(if danger { t.danger } else { t.bg1 })
-        .center()
-        .focusable(enabled)
-        .role("button")
-        .label(label.clone())
-        .child(text(label).font(tokens::UI_12).color(if danger { Color::WHITE } else { t.text1 }));
-    if enabled {
-        b = b.hover_fill(if danger { t.danger.mix(t.bg0, 0.18) } else { t.bg2 });
-    } else {
-        b = b.disabled(true).opacity(0.6);
-    }
-    b
-}
-
-fn shutdown_confirm_card(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
-    // 显式「停止主机并退出」的唯一确认/进度/失败卡（精简 P6；P12 已删除）：
-    // 确认时只列实际会被断开的会话；等待时原处显示进度；失败/超时留在原窗口可重试或只关窗。
-    let stopping = s.shutdown_phase == 2;
-    let failed = s.shutdown_phase == 3;
-    let cut: Vec<&host_source::SessionInfo> = s
-        .host_sessions
-        .iter()
-        .filter(|x| matches!(x.state.as_str(), "opening" | "open" | "closing"))
-        .collect();
-    let title = if stopping {
-        "正在停止主机…"
-    } else if failed {
-        "无法停止主机"
-    } else {
-        "停止主机并退出？"
-    };
-
-    let mut body = col().w_full().px(16.0).pb(12.0).gap(0.0).scroll(ScrollSpec { stick_bottom: false });
-    if failed {
-        let message = if s.shutdown_error.is_empty() {
-            "主机没有停止，窗口保持打开。".to_string()
-        } else {
-            s.shutdown_error.clone()
-        };
-        body = body.child(
-            text(message)
-                .key("shutdown-error")
-                .font(tokens::UI_12)
-                .color(t.danger)
-                .wrap_anywhere(),
-        );
-    } else if stopping {
-        body = body.child(
-            text(format!("正在关闭会话并停止主机…（{}/{}）", s.shutdown_done, s.shutdown_total))
-                .key("shutdown-progress")
-                .font(tokens::UI_12)
-                .color(t.text2),
-        );
-        if s.shutdown_failed > 0 {
-            body = body.child(
-                text(format!("已有 {} 个会话关闭失败", s.shutdown_failed))
-                    .font(tokens::UI_11)
-                    .color(t.text3)
-                    .pt(6.0),
-            );
-        }
-    } else {
-        body = body.child(
-            text(format!("将断开以下 {} 个会话并退出主机：", cut.len()))
-                .font(tokens::UI_12)
-                .color(t.text2)
-                .pb(6.0),
-        );
-        for x in cut.iter().take(8) {
-            body = body.child(
-                row()
-                    .key(format!("shutdown-row-{}", x.id))
-                    .w_full()
-                    .items_center()
-                    .gap(6.0)
-                    .py(3.0)
-                    .child(text(x.title()).font(tokens::UI_13).color(t.text1).grow(1.0).truncate())
-                    .child(text(x.endpoint()).font(tokens::UI_11).color(t.text3)),
-            );
-        }
-        if cut.len() > 8 {
-            body = body.child(
-                text(format!("另有 {} 个会话", cut.len() - 8))
-                    .font(tokens::UI_11)
-                    .color(t.text3)
-                    .pt(4.0),
-            );
-        }
-    }
-
-    let mut foot = row()
-        .key("shutdown-foot")
-        .w_full()
-        .justify_end()
-        .gap(8.0)
-        .px(16.0)
-        .py(12.0)
-        .border_sides([0.5, 0.0, 0.0, 0.0], t.border1);
-    if stopping {
-        foot = foot.child(shutdown_button("shutdown-quit", "正在停止…".to_string(), true, false, t));
-    } else if failed {
-        foot = foot
-            .child(
-                shutdown_button("shutdown-close-window", "只关窗".to_string(), false, true, t)
-                    .on_press(|s: &mut State, tx: &mut rune::Tx| crate::host_adapter::shutdown_close_window(s, tx)),
-            )
-            .child(
-                shutdown_button("shutdown-retry", "重试".to_string(), true, true, t)
-                    .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_begin(s)),
-            );
-    } else {
-        foot = foot
-            .child(
-                shutdown_button("shutdown-cancel", "取消".to_string(), false, true, t)
-                    .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_cancel(s)),
-            )
-            .child(
-                shutdown_button("shutdown-quit", "停止并退出".to_string(), true, true, t)
-                    .on_press(|s: &mut State, _tx: &mut rune::Tx| crate::host_adapter::shutdown_begin(s)),
-            );
-    }
-
-    let mut card = col()
-        .key("shutdown-card")
-        .w(380.0)
-        .max_h((win_h * 0.8).max(160.0))
-        .radius(20.0)
-        .fill(t.bg1)
-        .gap(0.0)
-        .child(
-            text(title)
-                .key("shutdown-title")
-                .font(tokens::UI_16_MED)
-                .color(t.text1)
-                .px(16.0)
-                .pt(14.0)
-                .pb(10.0),
-        )
-        .child(body)
-        .child(foot);
-    for shadow in shutdown_card_shadow(t) {
-        card = card.box_shadow(shadow);
-    }
-    el()
-        .key("shutdown-overlay")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .fill(shell_scrim(t))
-        .child(card)
-}
-
-fn shutdown_sheet(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
-    shutdown_confirm_card(s, t, win_h)
-}
-
-/// 顶部「菜单」浮层：唯一入口「停止主机并退出」；不满足权限/独占条件时禁用并就地说明原因。
-fn app_menu_overlay(s: &State, t: &tokens::Tokens, win_w: f32) -> Option<El> {
-    if !s.app_menu_open {
-        return None;
-    }
-    let enabled = host_adapter::stop_menu_enabled(s);
-    let reason = host_adapter::stop_menu_reason(s);
-    let mut item = row()
-        .key("app-menu-stop")
-        .w_full()
-        .h(32.0)
-        .px(10.0)
-        .radius(8.0)
-        .items_center()
-        .child(
-            text("停止主机并退出")
-                .font(tokens::UI_12)
-                .color(if enabled { t.text1 } else { t.text3 }),
-        );
-    if enabled {
-        item = item
-            .hover_fill(t.hover)
-            .focusable(true)
-            .role("button")
-            .label("停止主机并退出")
-            .on_press(|s: &mut State, _tx: &mut rune::Tx| {
-                s.app_menu_open = false;
-                host_adapter::stop_host_and_exit(s);
-            });
-    } else {
-        item = item.disabled(true).opacity(0.75);
-    }
-    let mut card = col()
-        .key("app-menu-card")
-        .w(300.0)
-        .padding(6.0)
-        .radius(12.0)
-        .fill(t.bg2)
-        .border(0.5, t.border3)
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 4.0,
-            blur: 16.0,
-            spread: 0.0,
-            color: if t.dark { Color::srgba(0x00000066) } else { Color::srgba(0x0F172A26) },
-            inset: false,
-        })
-        .child(item);
-    if !enabled && !reason.is_empty() {
-        card = card.child(
-            text(reason)
-                .key("app-menu-stop-reason")
-                .font(tokens::UI_11)
-                .color(t.text3)
-                .px(10.0)
-                .pt(4.0)
-                .pb(4.0)
-                .wrap_anywhere(),
-        );
-    }
-    Some(
-        el()
-            .key("app-menu-overlay")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .on_press(|s: &mut State, _tx: &mut rune::Tx| s.app_menu_open = false)
-            .child(el().absolute((win_w - 312.0).max(8.0), 44.0).child(card)),
-    )
-}
-
 /// R3 65 / AUD-0406：通用底部居中 toast 列表（旧 rename.js:461-487、585-640）。
 /// 旧 snapshot.toasts 可同时悬挂多条：底部 16、列排 gap8、居中、每条 420/max win-32、
 /// px12 py8 r16 bg2 shadow-3 12px；text + ` · reason` + 重试（有 sessionId）+ 知道了。
@@ -8691,8 +8462,8 @@ mod r5_tests {
         let items = port_items(&s, false, false);
         assert!(
             items.iter().any(|item| item.value == "COM19"
-                && item.label == "COM19 · USB 串行设备 (COM19)"),
-            "端口下拉应出现 COM19：{:?}",
+                && item.label == "COM19 · USB 串行设备"),
+            "端口下拉应出现 COM19（去掉重复的 (COM19) 尾缀）：{:?}",
             items.iter().map(|item| (&item.value, &item.label)).collect::<Vec<_>>()
         );
         assert_eq!(items[0].label, "选择检测到的 COM 口");
@@ -8701,7 +8472,7 @@ mod r5_tests {
         assert!(modal_items.iter().any(|item| item.value == "COM19" && item.label == "COM19 · Espressif"));
         s.new_session_port = "COM19".into();
         s.new_session_port_stable = "USB\\VID_303A&PID_1001&MI_00\\R5FIXTURE".into();
-        assert_eq!(selected_port_label(&s, false), "COM19 · USB 串行设备 (COM19)");
+        assert_eq!(selected_port_label(&s, false), "COM19 · USB 串行设备");
         assert_eq!(selected_port_label(&s, true), "COM19 · Espressif");
         apply_dropdown_pick(&mut s, crate::DropdownId::NewSessionPort, "COM19");
         assert_eq!(s.new_session_port_stable, "USB\\VID_303A&PID_1001&MI_00\\R5FIXTURE");
@@ -8718,6 +8489,35 @@ mod r5_tests {
         assert_eq!(modal_empty[0].label, "（没有检测到串口）");
         let card_empty = port_items(&s, false, false);
         assert_eq!(card_empty[0].label, "选择检测到的 COM 口");
+    }
+
+    /// 端口显示标签去重：name/manufacturer 回落名带 ` (COM19)` / `(COM19)` / `（COM19）`
+    /// 尾缀时只保留路径一次；不匹配尾缀与纯 path 保持原样；仅影响显示不改存储名。
+    #[test]
+    fn port_labels_strip_duplicate_path_suffix() {
+        let port = |name: &str, manufacturer: &str| host_source::PortInfo {
+            path: "COM19".into(),
+            name: name.into(),
+            manufacturer: manufacturer.into(),
+            stable_id: String::new(),
+            kind: "native".into(),
+            in_use: false,
+        };
+        assert_eq!(port_display_label(&port("USB 串行设备 (COM19)", "")), "COM19 · USB 串行设备");
+        assert_eq!(port_display_label(&port("USB 串行设备(COM19)", "")), "COM19 · USB 串行设备");
+        assert_eq!(port_display_label(&port("USB 串行设备（COM19）", "")), "COM19 · USB 串行设备");
+        assert_eq!(port_display_label(&port("usb 串行设备 (com19)", "")), "COM19 · usb 串行设备");
+        assert_eq!(port_display_label(&port("USB 串行设备", "")), "COM19 · USB 串行设备");
+        assert_eq!(port_display_label(&port("COM19", "")), "COM19");
+        assert_eq!(port_display_label(&port(" (COM19)", "")), "COM19");
+        assert_eq!(port_display_label(&port("COM19 (COM19)", "")), "COM19");
+        assert_eq!(port_display_label(&port("", "")), "COM19");
+        // 模态：manufacturer 优先；为空回落 name 时同样去重；manufacturer 本身含尾缀也去重。
+        assert_eq!(port_modal_display_label(&port("USB 串行设备 (COM19)", "Espressif")), "COM19 · Espressif");
+        assert_eq!(port_modal_display_label(&port("USB 串行设备 (COM19)", "")), "COM19 · USB 串行设备");
+        assert_eq!(port_modal_display_label(&port("USB 串行设备（COM19）", "")), "COM19 · USB 串行设备");
+        assert_eq!(port_modal_display_label(&port("COM19", "")), "COM19");
+        assert_eq!(port_modal_display_label(&port("USB 串行设备 (COM20)", "")), "COM19 · USB 串行设备 (COM20)");
     }
 
     /// 审计 A9：当前波特率不在 8 个常用档位时前置当前值。

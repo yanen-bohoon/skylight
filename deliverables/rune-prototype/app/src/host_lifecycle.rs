@@ -55,7 +55,6 @@ pub(crate) struct HostControl {
 struct ControlState {
     session: Option<HostSession>,
     closing: bool,
-    stop_result: Option<Result<(), String>>,
 }
 
 impl HostControl {
@@ -64,13 +63,12 @@ impl HostControl {
             state: Mutex::new(ControlState {
                 session: None,
                 closing: false,
-                stop_result: None,
             }),
         }
     }
 
     /// 安装成功启动的会话。返回 `false` 表示窗口已经在关闭：调用方不要再起数据面线程；
-    /// 只丢掉句柄，绝不发 `host.shutdown`、绝不杀子进程（Host 自行判空闲退出）。
+    /// 只丢掉句柄，绝不发停机 RPC、绝不杀子进程（Host 自行判空闲退出）。
     pub(crate) fn install(&self, session: HostSession) -> bool {
         let mut state = match self.state.lock() {
             Ok(state) => state,
@@ -96,78 +94,6 @@ impl HostControl {
             state.session.take()
         };
         drop(session);
-    }
-
-    /// 显式停止前清空上一次结果。
-    pub(crate) fn begin_stop_attempt(&self) {
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.stop_result = None;
-    }
-
-    /// 读取显式停止 RPC 的结果（仅由 `shutdown_poll` 消费一次）。
-    pub(crate) fn take_stop_result(&self) -> Option<Result<(), String>> {
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.stop_result.take()
-    }
-
-    /// 显式「停止主机并退出」的唯一出口：向当前连接的 Host 发 `host.shutdown`。
-    /// 仅由菜单动作触发的后台线程调用；`on_close` 与析构路径永远不会走到这里。
-    pub(crate) fn request_stop(&self, reason: &str) {
-        let result = self.send_stop(reason);
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.stop_result = Some(result);
-    }
-
-    fn send_stop(&self, reason: &str) -> Result<(), String> {
-        let discovery = {
-            let state = match self.state.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.session.as_ref().map(|session| session.discovery.clone())
-        };
-        let Some(discovery) = discovery else {
-            return Err("host/not-connected · 本窗口没有连接到主机".to_string());
-        };
-        let (host, port) = host_source::split_url(&discovery.url)?;
-        let body = format!(
-            "{{\"action\":\"host.shutdown\",\"params\":{{\"reason\":\"{}\"}},\"client\":{{\"kind\":\"shell\"}}}}",
-            json_escape(reason)
-        );
-        let (status, text) = host_source::http_request_with(
-            &host,
-            port,
-            "POST",
-            "/rpc",
-            Some(&discovery.token),
-            Some(&body),
-            Duration::from_millis(HEALTH_TIMEOUT_MS),
-        )?;
-        let value = host_source::parse_json(&text)
-            .map_err(|error| format!("host/transport · 停止响应无效：{error}"))?;
-        if status == 200 && value.get("ok").and_then(host_source::Json::as_bool) == Some(true) {
-            return Ok(());
-        }
-        let code = value
-            .get("error")
-            .and_then(|error| error.get("code"))
-            .and_then(host_source::Json::as_str)
-            .unwrap_or("host/error");
-        let message = value
-            .get("error")
-            .and_then(|error| error.get("message"))
-            .and_then(host_source::Json::as_str)
-            .unwrap_or("主机拒绝了停止请求");
-        Err(format!("{code} · {message}"))
     }
 }
 
@@ -645,21 +571,6 @@ fn health_pid(discovery: &ResolvedDiscovery) -> Result<u32, String> {
     positive_integer(value.get("pid")).ok_or_else(|| "/health 缺少合法 pid".to_string())
 }
 
-fn json_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out
-}
 
 // ────────────────────────────── 平台原语 ──────────────────────────────
 
@@ -961,25 +872,29 @@ mod tests {
         assert!(parse_lock(r#"{"v":1,"pid":-1}"#).is_err(), "负 pid 必须拒绝");
     }
 
-    /// 嵌入 Host 方案守卫：`host.shutdown` 只允许出现在显式停止 `send_stop` 里；
-    /// 关窗/析构 `disconnect` 绝不发停机、绝不杀子进程（Host 自行判空闲退出）。
+    /// 嵌入 Host 方案守卫：关窗/析构只断开连接，绝不发停机 RPC、绝不杀子进程
+    /// （Host 自行判空闲退出）；生命周期模块不再提供显式停止 RPC。
     #[test]
-    fn lifecycle_module_only_writes_host_shutdown() {
+    fn lifecycle_module_only_disconnects_on_close() {
         let source = include_str!("host_lifecycle.rs");
         let production = match source.find("#[cfg(test)]") {
             Some(at) => &source[..at],
             None => source,
         };
         assert!(
-            production.contains("host.shutdown"),
-            "生命周期必须保留显式停止的唯一出口"
+            !production.contains("host.shutdown"),
+            "已移除显式停止入口，生命周期不得再发 host.shutdown"
+        );
+        assert!(
+            !production.contains("request_stop"),
+            "已移除显式停止入口，生命周期不得保留 request_stop"
         );
         assert!(!production.contains("fn shutdown_session"), "旧的关窗强杀停机函数必须删除");
         let disconnect_at = production.find("pub(crate) fn disconnect(&self)").expect("disconnect 必须存在");
         let disconnect_end = production[disconnect_at..]
-            .find("pub(crate) fn begin_stop_attempt")
+            .find("\n}\n")
             .map(|offset| disconnect_at + offset)
-            .expect("begin_stop_attempt 必须紧跟 disconnect");
+            .expect("disconnect 必须在 impl 末尾");
         let disconnect_body = &production[disconnect_at..disconnect_end];
         assert!(!disconnect_body.contains("request_stop"), "disconnect 不得发显式停止");
         assert!(!disconnect_body.contains("shutdown"), "disconnect 不得发 host.shutdown");
@@ -991,19 +906,20 @@ mod tests {
         };
         let on_close_at = adapter_prod.find("pub(crate) fn on_close(s: &mut State)").expect("on_close 必须存在");
         let on_close_end = adapter_prod[on_close_at..]
-            .find("// ────────────────────────────── 显式")
+            .find("pub(crate) fn on_close_request")
             .map(|offset| on_close_at + offset)
-            .expect("显式停止段必须紧跟 on_close");
+            .expect("on_close_request 必须紧跟 on_close");
         let on_close_body = &adapter_prod[on_close_at..on_close_end];
         assert!(!on_close_body.contains("request_stop"), "关窗路径不得发停止 RPC");
         assert!(!on_close_body.contains("shutdown"), "关窗路径不得发 host.shutdown");
         let close_req_at = adapter_prod.find("pub(crate) fn on_close_request").expect("on_close_request 必须存在");
         let close_req_end = adapter_prod[close_req_at..]
-            .find("pub(crate) fn stop_menu_enabled")
+            .find("pub(crate) fn host_subscribed_to")
             .map(|offset| close_req_at + offset)
-            .expect("stop_menu_enabled 必须存在");
+            .expect("host_subscribed_to 必须紧跟 on_close_request");
         let close_req_body = &adapter_prod[close_req_at..close_req_end];
         assert!(!close_req_body.contains("shutdown_phase"), "关窗请求不得进入确认/停止状态机");
+        assert!(!adapter_prod.contains("stop_menu_"), "已删除的停止菜单链路不得残留");
         for forbidden in [
             "serial.open",
             "serial.write",

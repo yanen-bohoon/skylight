@@ -303,23 +303,6 @@ struct State {
     guard: guard::GuardState,
     guard_class: Option<usize>,
     guard_custom_input: TextEdit,
-    // 显式「停止主机并退出」状态机：0 idle / 1 精简 P6 确认 / 2 停止中（原处进度）/ 3 失败或超时。
-    // 关窗（×/Alt+F4/系统关窗）与析构不进入这里。
-    shutdown_phase: u8,
-    shutdown_entry: u8, // 0 none / 2 menu
-    shutdown_done: u32,
-    shutdown_total: u32,
-    shutdown_failed: u32,
-    shutdown_error: String,
-    shutdown_stopped_reason: String,
-    shutdown_started_at: f64,
-    shutdown_deadline: f64,
-    /// Host 占用快照（`host.status.host.occupancy`）：未知时保守禁用停止。
-    host_occupancy_known: bool,
-    host_occupancy_exclusive: bool,
-    host_occupancy_reasons: Vec<String>,
-    /// 顶部「菜单」浮层（「停止主机并退出」入口）。
-    app_menu_open: bool,
     // R3（51）/ AUD-0406：改名反馈（失败 toast 列表 + 行左 2px danger 竖条）。
     rename_pending: Option<String>,
     rename_pending_name: String,
@@ -846,19 +829,6 @@ impl Default for State {
             guard: guard::GuardState::default(),
             guard_class: None,
             guard_custom_input: TextEdit::new(""),
-            shutdown_phase: 0,
-            shutdown_entry: 0,
-            shutdown_done: 0,
-            shutdown_total: 0,
-            shutdown_failed: 0,
-            shutdown_error: String::new(),
-            shutdown_stopped_reason: String::new(),
-            shutdown_started_at: 0.0,
-            shutdown_deadline: 0.0,
-            host_occupancy_known: false,
-            host_occupancy_exclusive: false,
-            host_occupancy_reasons: Vec::new(),
-            app_menu_open: false,
             rename_pending: None,
             rename_pending_name: String::new(),
             rename_pending_at: 0.0,
@@ -1579,41 +1549,6 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         r3_guard_fixture(s);
         s.guard_class = Some(3);
     }),
-    ("r3-shutdown-confirm", |s| {
-        r2_scene_base(s);
-        s.dark = true;
-        s.shutdown_phase = 1;
-        s.shutdown_entry = 1;
-        if let Some(x) = s.host_sessions.get_mut(1) {
-            x.opened_by = "agent".to_string();
-            x.presence = "flashing".to_string();
-        }
-    }),
-    ("r3-shutdown-confirm-light", |s| {
-        r2_scene_base(s);
-        s.dark = false;
-        s.shutdown_phase = 1;
-        s.shutdown_entry = 1;
-        if let Some(x) = s.host_sessions.get_mut(1) {
-            x.opened_by = "agent".to_string();
-            x.presence = "flashing".to_string();
-        }
-    }),
-    ("r3-shutdown-stopping", |s| {
-        r2_scene_base(s);
-        s.dark = true;
-        s.shutdown_phase = 2;
-        s.shutdown_entry = 1;
-        s.shutdown_done = 1;
-        s.shutdown_total = 3;
-    }),
-    ("r3-shutdown-timeout", |s| {
-        r2_scene_base(s);
-        s.dark = true;
-        s.shutdown_phase = 3;
-        s.shutdown_stopped_reason = "shutdown-timeout".to_string();
-        s.shutdown_error = "shutdown-timeout · 停止超时：主机未在 60 秒内停止".to_string();
-    }),
     ("r3-rename-toast", |s| {
         r2_scene_base(s);
         s.dark = true;
@@ -1960,10 +1895,6 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         } else {
             tx.wake_at(s.copy_deadline);
         }
-    }
-    if host_adapter::shutdown_poll(s, now, tx) {
-        s.mark_dirty(region::OVERLAY | region::TOPBAR | region::STATUS);
-        changed = true;
     }
     // R1（item 21）：悬停详情浮窗 0.8s 延迟 / 200ms 宽限。
     if let Some((id, due)) = s.hovercard_pending.clone() {
@@ -2365,9 +2296,8 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../../../../shell/icon.png");
 
 /// R5 §7：下拉浮层的键盘关闭（Esc）；没有打开的下拉时不消费按键。
 fn escape_dropdown(s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
-    if ev.key == rune::Key::Escape && (s.dropdown_open.is_some() || s.app_menu_open) {
+    if ev.key == rune::Key::Escape && s.dropdown_open.is_some() {
         s.dropdown_open = None;
-        s.app_menu_open = false;
         return true;
     }
     false
@@ -2427,7 +2357,7 @@ fn main() {
         }
     });
     // 嵌入式 Host：关窗（×/Alt+F4/系统关窗）只断开本窗口订阅与连接，不发 host.shutdown、不杀子进程；
-    // Host 自行判空闲退出，重开窗口复用原 Host。显式「停止主机并退出」只在菜单里。
+    // Host 自行判空闲退出，重开窗口复用原 Host。
     let app = app
         .on_close_request(host_adapter::on_close_request)
         .on_close(|s: &mut State, _tx: &mut rune::Tx| host_adapter::on_close(s))
@@ -3181,102 +3111,13 @@ mod tests {
         let mut tx = rune::Tx::default();
         let response = host_adapter::on_close_request(&mut s, &mut tx);
         assert!(matches!(response, rune::CloseResponse::Close));
-        assert_eq!(s.shutdown_phase, 0, "关窗不进入确认/停止状态机");
-        // 析构/关窗路径只断开，不发停止 RPC、不推进 shutdown。
+        // 析构/关窗路径只断开，不发停止 RPC。
         host_adapter::on_close(&mut s);
-        assert_eq!(s.shutdown_phase, 0);
         assert!(s.host_cmd.is_none());
         assert!(s.host_hub.is_none());
         assert!(s.host_control.is_none());
     }
 
-    #[test]
-    fn stop_menu_requires_permission_exclusive_known_occupancy() {
-        let mut s = State::default();
-        assert!(!host_adapter::stop_menu_enabled(&s), "非 Host 模式禁用");
-        s.host_mode = true;
-        s.host_running = true;
-        assert!(!host_adapter::stop_menu_enabled(&s), "占用未知时禁用");
-        assert_eq!(host_adapter::stop_menu_reason(&s), "占用情况未知");
-        s.host_occupancy_known = true;
-        s.host_occupancy_exclusive = false;
-        s.host_occupancy_reasons = vec!["仍有 1 个其他客户端连接（mcp）".to_string()];
-        assert!(!host_adapter::stop_menu_enabled(&s));
-        assert!(host_adapter::stop_menu_reason(&s).contains("mcp"));
-        s.host_occupancy_reasons = vec!["烧录进行中".to_string()];
-        assert!(!host_adapter::stop_menu_enabled(&s));
-        assert!(host_adapter::stop_menu_reason(&s).contains("烧录"));
-        s.host_occupancy_reasons.clear();
-        s.host_occupancy_exclusive = true;
-        assert!(host_adapter::stop_menu_enabled(&s), "独占且已知时可执行");
-        assert_eq!(host_adapter::stop_menu_reason(&s), "");
-    }
-
-    #[test]
-    fn stop_without_impact_executes_directly_without_p6() {
-        let mut s = State::default();
-        s.host_mode = true;
-        s.host_running = true;
-        s.host_occupancy_known = true;
-        s.host_occupancy_exclusive = true;
-        host_adapter::stop_host_and_exit(&mut s);
-        assert_eq!(s.shutdown_phase, 2, "无影响直接执行，不弹 P6");
-        assert_eq!(s.shutdown_entry, 2);
-        assert!(s.host_control.is_none());
-    }
-
-    #[test]
-    fn stop_with_impact_shows_compact_p6_once_then_stops() {
-        let mut s = State::default();
-        s.host_mode = true;
-        s.host_running = true;
-        s.host_occupancy_known = true;
-        s.host_occupancy_exclusive = true;
-        s.host_sessions.push(host_si("s1", "serial"));
-        host_adapter::stop_host_and_exit(&mut s);
-        assert_eq!(s.shutdown_phase, 1, "有实际影响时只弹一次确认");
-        assert_eq!(host_adapter::stop_impact_count(&s), 1);
-        host_adapter::shutdown_begin(&mut s);
-        assert_eq!(s.shutdown_phase, 2);
-    }
-
-    #[test]
-    fn stop_timeout_stays_in_window_with_retry_and_close() {
-        let mut s = State::default();
-        s.host_mode = true;
-        s.host_running = true;
-        s.host_occupancy_known = true;
-        s.host_occupancy_exclusive = true;
-        s.now = 100.0;
-        s.shutdown_phase = 1;
-        host_adapter::shutdown_begin(&mut s);
-        assert_eq!(s.shutdown_phase, 2);
-        assert_eq!(s.shutdown_deadline, 160.0);
-        let mut tx = rune::Tx::default();
-        assert!(!host_adapter::shutdown_poll(&mut s, 159.0, &mut tx));
-        assert!(host_adapter::shutdown_poll(&mut s, 160.0, &mut tx));
-        assert_eq!(s.shutdown_phase, 3, "超时留在原窗口说明，不切 P12");
-        assert!(s.shutdown_error.contains("shutdown-timeout"));
-        host_adapter::shutdown_begin(&mut s);
-        assert_eq!(s.shutdown_phase, 2, "可重试");
-        host_adapter::shutdown_close_window(&mut s, &mut tx);
-        assert_eq!(s.shutdown_phase, 0, "也可只关窗");
-    }
-
-    #[test]
-    fn stop_success_auto_closes_without_p12() {
-        let mut s = State::default();
-        s.host_mode = true;
-        s.host_running = true;
-        s.host_occupancy_known = true;
-        s.host_occupancy_exclusive = true;
-        s.shutdown_phase = 2;
-        s.host_stopped = true;
-        let mut tx = rune::Tx::default();
-        assert!(host_adapter::shutdown_poll(&mut s, 1.0, &mut tx));
-        assert_eq!(s.shutdown_phase, 0, "成功后自动关窗，不显示 P12");
-        assert!(!s.host_running);
-    }
     fn hub_append(session: &str, generation: u64, seqs: impl Iterator<Item = u64>) -> host_source::HostEvent {
         host_source::HostEvent::LogAppend {
             session_id: session.to_string(),

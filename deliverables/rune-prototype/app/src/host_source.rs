@@ -1385,6 +1385,16 @@ impl StreamTracker {
         match kind {
             "snapshot" => self.process_snapshot(frame),
             "data" => self.process_data(frame),
+            // `stats` 是 Host 周期性状态帧，属于正常流，不计入「忽略帧」、不触发警告；
+            // 仍要把它携带的 streamLines/streamDroppedLines 计入流记账（语义不变）。
+            "stats" => {
+                let changed = self.apply_stream_accounting(frame, 0);
+                FrameResult {
+                    snapshot: None,
+                    append: Vec::new(),
+                    status_changed: changed,
+                }
+            }
             _ => {
                 let label = if kind.is_empty() { "<missing>" } else { kind };
                 self.note_ignored(label);
@@ -3510,9 +3520,9 @@ mod r1_review_fixes {
         assert_eq!(tracker.status.gap_lines, 0);
 
         let ignored_frames: Vec<Json> = vec![
-            parse_json("{\"type\":\"stats\",\"totalLines\":2}").unwrap(),
             parse_json("{\"type\":\"state\",\"state\":\"connected\"}").unwrap(),
             parse_json("{\"type\":\"dropped\",\"count\":1}").unwrap(),
+            parse_json("{\"type\":\"ping\"}").unwrap(),
         ];
         for frame in &ignored_frames {
             let result = tracker.process(frame);
@@ -3521,9 +3531,25 @@ mod r1_review_fixes {
             assert!(result.append.is_empty());
         }
         assert_eq!(tracker.status.ignored_frames, 3);
-        assert_eq!(tracker.status.last_ignored_type, "dropped");
+        assert_eq!(tracker.status.last_ignored_type, "ping");
         tracker.note_malformed();
         assert_eq!(tracker.status.ignored_frames, 4);
+
+        // Host 周期性 `stats` 状态帧不是异常：不计忽略帧，也不改写 last_ignored_type。
+        let stats = parse_json("{\"type\":\"stats\",\"totalLines\":2}").unwrap();
+        let stats_result = tracker.process(&stats);
+        assert!(!stats_result.status_changed, "无流记账变化时 stats 不触发状态变更");
+        assert!(stats_result.snapshot.is_none());
+        assert!(stats_result.append.is_empty());
+        assert_eq!(tracker.status.ignored_frames, 4);
+        assert_eq!(tracker.status.last_ignored_type, "<malformed>");
+        // stats 仍参与流记账：streamDroppedLines 增长时标 status_changed，但不算忽略帧。
+        let stats_dropped = parse_json("{\"type\":\"stats\",\"streamDroppedLines\":3}").unwrap();
+        let stats_dropped_result = tracker.process(&stats_dropped);
+        assert!(stats_dropped_result.status_changed);
+        assert_eq!(tracker.status.server_dropped_lines, 3);
+        assert_eq!(tracker.status.ignored_frames, 4);
+        assert_eq!(tracker.status.last_ignored_type, "<malformed>");
 
         let ok = tracker.process(&data_json(&[(Some(3), "c")], ""));
         assert_eq!(ok.append.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3]);
@@ -3656,10 +3682,12 @@ mod r1_review_fixes {
         tracker.process(&data_json(&[(Some(11), "A11-dup")], ""));
         let gap = tracker.process(&data_json(&[(Some(14), "A14")], ""));
         assert_eq!(gap.append.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![14]);
-        tracker.process(&parse_json("{\"type\":\"stats\"}").unwrap());
+        let stats = tracker.process(&parse_json("{\"type\":\"stats\"}").unwrap());
+        assert!(!stats.status_changed);
         assert_eq!(tracker.status.duplicate_seq, 1);
         assert_eq!(tracker.status.gap_lines, 2);
-        assert_eq!(tracker.status.ignored_frames, 1);
+        assert_eq!(tracker.status.ignored_frames, 0, "stats 是正常状态帧，不计忽略帧");
+        assert_eq!(tracker.status.last_ignored_type, "");
         tracker.mark_reconnecting("断线".to_string());
         let rebaseline = tracker.process(&snapshot_json(&[(Some(20), "A20")], "\"droppedLines\":5"));
         assert!(tracker.status.snapshot_rebaseline);
