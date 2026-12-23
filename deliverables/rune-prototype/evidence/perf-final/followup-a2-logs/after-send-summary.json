@@ -1,0 +1,43 @@
+{
+  "fixedTotal": 8000,
+  "floodSession": "B",
+  "floodLinesPerBatch": 20,
+  "everyMs": 50,
+  "floodBatches": 400,
+  "floodLinesSent": 8000,
+  "floodFirstBatchAtMs": 1797985428908,
+  "floodLastBatchAtMs": 1797985448942,
+  "floodSpanMs": 20034,
+  "actualRatePerSec": 398.32285115303984,
+  "allLinesRatePerSec": 398.32702648874726,
+  "batchGapMinMs": 49,
+  "batchGapP50Ms": 50,
+  "batchGapP95Ms": 51,
+  "batchGapMaxMs": 52,
+  "batchGapOver100Ms": 0,
+  "tickLinesA": 50,
+  "tickLinesB": 25,
+  "snapshotEvents": [
+    {
+      "sessionId": "B",
+      "lines": 12,
+      "at": 1797985428858
+    },
+    {
+      "sessionId": "A",
+      "lines": 30,
+      "at": 1797985428864
+    }
+  ],
+  "snapshotLinesBySession": {
+    "B": 12,
+    "A": 30
+  },
+  "deliveredBySession": {
+    "B": 8037,
+    "A": 80
+  },
+  "deliveredTotal": 8117,
+  "targetWrittenAtMs": 1797985448944,
+  "firstBatchScheduledAtMs": 1797985428858
+}

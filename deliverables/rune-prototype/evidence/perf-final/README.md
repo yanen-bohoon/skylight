@@ -198,3 +198,5 @@ PATH="/mnt/c/Users/Administrator/.cargo/bin:$PATH" cargo.exe build --offline --t
 #   Rune exit 0（events=8, renders=2, queue_drops=0/0）；Host 之后自行空闲退出。
 # 清理：D:\rune-final-verify、D:\rune-final-base 与本次 /tmp 日志已删除；按 PID 停止 fake Host 并确认无残留；未碰桌面进程。
 ```
+
+后续跟进：[`followup-a2.md`](followup-a2.md)（专家意见跟进一-A：A2 现有记录核对与固定输入对照，结论：现有记录不足、固定输入对照非阻塞）。

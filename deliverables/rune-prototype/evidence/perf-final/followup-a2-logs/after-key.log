@@ -1,0 +1,19 @@
+# runs/fixed-after/rune.err 关键行摘录（完整文件未入库；A2_* 为临时埋点，仅本对照使用）
+# floodFirstBatchAtMs=1797985428908 floodLastBatchAtMs=1797985448942 t0=1797985428822
+# --- 首批水位/首个 A2（启动+快照+洪泛开始）
+A2_METRICS epoch_ms=1797985428822 elapsed_ms=0.0 now=0.000 lines=0 events=0 drains=1 backlog_events=0 max_backlog=0/0 hub=0/0/0 renders=0 queue_drops=0/0 target=
+# --- 洪泛结束（最后一批）后首个轮询 A2 与同 now P1/P2
+A2_METRICS epoch_ms=1797985449393 elapsed_ms=20571.3 now=1.233 lines=8117 events=108 drains=77 backlog_events=2 max_backlog=14/403 hub=0/0/0 renders=25 queue_drops=0/0 target=8117
+P1_METRICS now=1.233 drains=77 events=108 lines=8117 drained_last=2 lines_last=182 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/403 backlog_last=2 apply_ms=0.147 arrival_s=18194.8 pressure=High refresh_s=0.050 coalesced=20 max_batch=401 renders=25 queue_drops=0/0
+P2_METRICS now=1.233 log_rows=8203/1234/9437 main_rows=3846/79 split_rows=4357/1155 content=8385/1234 log_cache_len=512/1234 log_evict=722/0 log_clears=4 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0
+# --- A2_REACHED（lines>=target 且 hub=0/0/0、backlog_events=0）与同 now P1/P2
+A2_REACHED epoch_ms=1797985450254 elapsed_ms=21431.5 now=1.250 lines=8117 events=108 drains=78 renders=26 queue_drops=0/0 target=8117
+P1_METRICS now=1.250 drains=78 events=108 lines=8117 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/403 backlog_last=0 apply_ms=0.013 arrival_s=12736.3 pressure=High refresh_s=0.050 coalesced=20 max_batch=401 renders=26 queue_drops=0/0
+P2_METRICS now=1.250 log_rows=8595/1290/9885 main_rows=4018/80 split_rows=4577/1210 content=8778/1290 log_cache_len=512/1290 log_evict=778/0 log_clears=4 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0
+# --- A2_STOP（now>=2.9 且静默>=2s，准备由监督器精确终止）与同 now P1/P2
+A2_STOP epoch_ms=1797985453958 elapsed_ms=25135.8 now=2.917 lines=8117 events=108 drains=183 renders=26 queue_drops=0/0 target=8117 reason=caught_up
+P1_METRICS now=2.917 drains=183 events=108 lines=8117 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/403 backlog_last=0 apply_ms=0.021 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=20 max_batch=401 renders=26 queue_drops=0/0
+P2_METRICS now=2.917 log_rows=10096/1345/11441 main_rows=4639/135 split_rows=5457/1210 content=10334/1290 log_cache_len=512/1290 log_evict=833/0 log_clears=4 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0
+# --- 文件末尾最后一条完整 P1/P2（A2_STOP 后监督器宽限期内；非结束指标）
+P1_METRICS now=5.300 drains=183 events=108 lines=8117 drained_last=0 lines_last=0 gated=0 hidden_polls=142 hidden_events=0 hides=1 shows=0 backlog_max=14/403 backlog_last=0 apply_ms=0.021 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=20 max_batch=401 renders=26 queue_drops=0/0
+P2_METRICS now=5.283 log_rows=10196/1345/11541 main_rows=4684/135 split_rows=5512/1210 content=10434/1290 log_cache_len=512/1290 log_evict=833/0 log_clears=4 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0

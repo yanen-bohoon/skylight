@@ -1,0 +1,36 @@
+# 补充摘录：重复对照（倒序 after→base）与动作/帧统计；均来自 runs/ 下临时产物
+
+## fixed-after-2
+send batches=400 lines=8000 span_ms=20038 rate=398.243/s gaps(min/p50/p95/max)=49/50/51/52 over100=0 delivered=8117 ticksA/B=50/25
+last_batch->reach_ms=1559 reach->stop_ms=3736
+A2_REACHED epoch_ms=1797985542064 elapsed_ms=21694.5 now=1.267 lines=8117 events=112 drains=79 renders=27 queue_drops=0/0 target=8117
+A2_STOP epoch_ms=1797985545800 elapsed_ms=25430.3 now=2.917 lines=8117 events=112 drains=183 renders=27 queue_drops=0/0 target=8117 reason=caught_up
+last P1: P1_METRICS now=5.283 drains=183 events=112 lines=8117 drained_last=0 lines_last=0 gated=0 hidden_polls=141 hidden_events=0 hides=1 shows=0 backlog_max=14/425 backlog_last=0 apply_ms=0.008 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=21 max_batch=422 renders=27 queue_drops=0/0
+last P2: P2_METRICS now=5.283 log_rows=10555/1400/11955 main_rows=4857/135 split_rows=5698/1265 content=10791/1345 log_cache_len=512/1345 log_evict=888/0 log_clears=4 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0
+
+## fixed-base-2
+send batches=400 lines=8000 span_ms=20036 rate=398.283/s gaps(min/p50/p95/max)=49/50/51/51 over100=0 delivered=8117 ticksA/B=50/25
+last_batch->reach_ms=11042 reach->stop_ms=2954
+A2_REACHED epoch_ms=1797985581191 elapsed_ms=31161.9 now=1.817 lines=8117 events=85 drains=72 renders=19 queue_drops=0/0 target=8117
+A2_STOP epoch_ms=1797985584145 elapsed_ms=34115.3 now=2.917 lines=8117 events=88 drains=140 renders=20 queue_drops=0/0 target=8117 reason=caught_up
+last P1: P1_METRICS now=6.300 drains=140 events=88 lines=8117 drained_last=0 lines_last=0 gated=43 hidden_polls=202 hidden_events=0 hides=1 shows=0 backlog_max=14/2941 backlog_last=0 apply_ms=0.007 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=15 max_batch=512 renders=20 queue_drops=0/0
+
+## 动作帧（主对照；t/帧/now 为脚本虚拟调度；elapsed_ms 为该帧首个轮询墙钟；未报 script 失败）
+layout-toggle t=0.8 frame=48 | base: now=0.800 elapsed=1116.5ms renders=4 hub=0/0/0 | after: now=0.800 elapsed=1209.6ms renders=4 hub=0/0/0
+wheel-up t=1.0 frame=60 | base: now=1.000 elapsed=6781.8ms renders=7 hub=3/651/0 | after: now=1.000 elapsed=7930.5ms renders=11 hub=0/0/0
+pane-copy t=1.2 frame=72 | base: now=1.200 elapsed=13038.4ms renders=10 hub=7/1603/0 | after: now=1.200 elapsed=18797.5ms renders=23 hub=0/0/0
+wheel-down t=1.4 frame=84 | base: now=1.400 elapsed=18640.9ms renders=13 hub=10/2314/0 | after: now=1.400 elapsed=21819.1ms renders=26 hub=0/0/0
+search-focus t=1.6 frame=96 | base: now=1.600 elapsed=24594.3ms renders=16 hub=6/1380/0 | after: now=1.600 elapsed=22396.8ms renders=26 hub=0/0/0
+paste-A tick t=1.7 frame=102 | base: now=1.700 elapsed=28171.2ms renders=18 hub=4/868/0 | after: now=1.700 elapsed=22674.2ms renders=26 hub=0/0/0
+wheel-up2 t=2.0 frame=120 | base: now=2.000 elapsed=32425.8ms renders=21 hub=0/0/0 | after: now=2.000 elapsed=23498.5ms renders=26 hub=0/0/0
+search-focus2 t=2.2 frame=132 | base: now=2.200 elapsed=33017.8ms renders=21 hub=0/0/0 | after: now=2.200 elapsed=23971.4ms renders=26 hub=0/0/0
+paste-space t=2.3 frame=138 | base: now=2.300 elapsed=33380.7ms renders=21 hub=0/0/0 | after: now=2.300 elapsed=24253.5ms renders=26 hub=0/0/0
+wheel-up540 t=2.5 frame=150 | base: now=2.500 elapsed=33476.6ms renders=21 hub=0/0/0 | after: now=2.500 elapsed=24328.2ms renders=26 hub=0/0/0
+wheel-down540 t=2.7 frame=162 | base: now=2.700 elapsed=34217.5ms renders=21 hub=0/0/0 | after: now=2.700 elapsed=24572.6ms renders=26 hub=0/0/0
+mark-end t=2.8 frame=168 | base: now=2.800 elapsed=34665.8ms renders=21 hub=0/0/0 | after: now=2.800 elapsed=24949.3ms renders=26 hub=0/0/0
+
+## 帧统计（SKYLIGHT_R3_FRAME_LOG frames.log，kind=enc outcome=Drawn；update_ms 为每帧更新/绘制耗时，含 headless 强制绘制；prestop=启动→A2_STOP）
+fixed-base flood: frames=83 span_ms=18366 dt_p50/p95/max=33/1735/1988 update_ms(mean/p50/p95/max)=223.6/33.273/1734.466/1987.957
+fixed-base prestop: frames=175 span_ms=34857 dt_p50/p95/max=54/1728/1988 update_ms(mean/p50/p95/max)=199.4/54.349/1727.762/1987.957
+fixed-after flood: frames=72 span_ms=19380 dt_p50/p95/max=33/958/1005 update_ms(mean/p50/p95/max)=272.3/33.094/957.931/1005.021
+fixed-after prestop: frames=175 span_ms=25071 dt_p50/p95/max=42/915/1005 update_ms(mean/p50/p95/max)=143.5/42.427/915.363/1005.021
