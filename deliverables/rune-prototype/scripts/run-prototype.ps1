@@ -12,6 +12,7 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $app = Join-Path $repo 'deliverables\rune-prototype\app'
 $env:CARGO_TARGET_DIR = 'D:\rune-target'
 if ($Build) {
+  & (Join-Path $PSScriptRoot 'dx12/prepare.ps1')
   Push-Location $app
   try { cargo build; if ($LASTEXITCODE -ne 0) { throw "cargo build exit $LASTEXITCODE" } }
   finally { Pop-Location }
